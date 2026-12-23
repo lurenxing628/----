@@ -12,13 +12,28 @@ from core.services.personnel.operator_qualification import OperatorQualification
 from data.repositories.workbench_resource_metrics_repo import WorkbenchResourceMetricsRepository
 
 AVAILABILITY_BASIS = "enabled_authorized_matching"
-RESOURCE_KEYS = {"op_type": "op_type_id", "machine": "machine_id", "operator": "operator_id",
-         "supplier": "supplier_id", "machine_group": "group_id", "shift_profile": "profile_id"}
+RESOURCE_KEYS = {
+    "op_type": "op_type_id",
+    "machine": "machine_id",
+    "operator": "operator_id",
+    "supplier": "supplier_id",
+    "machine_group": "group_id",
+    "shift_profile": "profile_id",
+}
 _INTERNAL = {"op_type", "machine_capabilities", "machine", "operator", "operator_profiles", "skills", "authorizations"}
 _EXTERNAL = {"op_type", "supplier", "supplier_profiles", "capabilities", "policies"}
 READ_FACTS = {
     "machine": {"machine", "machine_capabilities", "op_type", "groups", "machine_group"},
-    "operator": {"operator", "operator_profiles", "skills", "authorizations", "op_type", "machine", "shift_profile", "shift_pattern"},
+    "operator": {
+        "operator",
+        "operator_profiles",
+        "skills",
+        "authorizations",
+        "op_type",
+        "machine",
+        "shift_profile",
+        "shift_pattern",
+    },
     "supplier": _EXTERNAL,
     "machine_group": {"machine_group", "groups", "machine"},
     "shift_profile": {"shift_profile", "shift_pattern", "operator_profiles", "operator"},
@@ -73,8 +88,10 @@ class WorkbenchResourceMetricsService:
                 self.load_facts([kind + "_profiles"])
                 key = kind + "_id"
                 self.profiles[kind] = {row[key]: row for row in self.facts[kind + "_profiles"]}
-            self.statuses[kind] = {code: public_resource_status(kind, row["status"], self.profiles.get(kind, {}).get(code))
-                                   for code, row in self.kind_records(kind).items()}
+            self.statuses[kind] = {
+                code: public_resource_status(kind, row["status"], self.profiles.get(kind, {}).get(code))
+                for code, row in self.kind_records(kind).items()
+            }
         return self.statuses[kind]
 
     def _active_qualifications(self):
@@ -178,12 +195,16 @@ class WorkbenchResourceMetricsService:
         return counts
 
     def _internal_counts(self, codes):
-        return {"linked_machines": len(set().union(*(self.linked_machines[code] for code in codes))),
-                "available_operators": len(set().union(*(self.available_operators[code] for code in codes))),
-                "without_machines": sum(not self.linked_machines[code] for code in codes)}
+        return {
+            "linked_machines": len(set().union(*(self.linked_machines[code] for code in codes))),
+            "available_operators": len(set().union(*(self.available_operators[code] for code in codes))),
+            "without_machines": sum(not self.linked_machines[code] for code in codes),
+        }
 
     def _policy_counts(self, external):
-        modes = Counter(self.policies[code]["default_merge_mode"] if code in self.policies else "unset" for code in external)
+        modes = Counter(
+            self.policies[code]["default_merge_mode"] if code in self.policies else "unset" for code in external
+        )
         return {"merged": modes["merged"], "separate": modes["separate"], "merge_mode_unset": modes["unset"]}
 
     def summary_metrics(self, status_counts):
@@ -194,5 +215,7 @@ class WorkbenchResourceMetricsService:
         return {"scope": "all", "groups": groups}
 
     def _op_type_summary(self, category):
-        codes = [code for code, row in self.kind_records("op_type").items() if supports_source(row["category"], category)]
+        codes = [
+            code for code, row in self.kind_records("op_type").items() if supports_source(row["category"], category)
+        ]
         return self.op_type_metrics(codes, scope="all")

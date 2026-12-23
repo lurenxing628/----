@@ -35,7 +35,8 @@ PY_SUPPRESS_RE = re.compile(
     FORMAT_SKIP.pattern + r"|\bnoqa\b|(?:type|pyright):\s*ignore|\b(?:TODO|FIXME|HACK|XXX)\b", re.IGNORECASE | re.ASCII
 )
 JS_SUPPRESS_RE = re.compile(
-    r"biome-ignore(?:-all|-start)?\s+format\b|eslint-disable|@ts-ignore|@ts-expect-error|\b(?:TODO|FIXME|HACK|XXX)\b", re.IGNORECASE | re.ASCII
+    r"biome-ignore(?:-all|-start)?\s+format\b|eslint-disable|@ts-ignore|@ts-expect-error|\b(?:TODO|FIXME|HACK|XXX)\b",
+    re.IGNORECASE | re.ASCII,
 )
 
 JS, TAG, TEXT, TEMPLATE = "js", "tag", "text", "template"
@@ -60,10 +61,25 @@ _JS_GAP_TOKEN_RE = re.compile(
     r"|([^\sA-Za-z_$.\[\]?0-9]+|\?)"
 )
 _CONTROL_WORDS = frozenset({"if", "while", "for", "with", "switch", "catch"})
-_JS_REGEX_AFTER_WORDS = frozenset({
-    "return", "typeof", "case", "default", "do", "else", "in", "of", "new", "delete", "void", "throw", "instanceof",
-    "yield", "await",
-})
+_JS_REGEX_AFTER_WORDS = frozenset(
+    {
+        "return",
+        "typeof",
+        "case",
+        "default",
+        "do",
+        "else",
+        "in",
+        "of",
+        "new",
+        "delete",
+        "void",
+        "throw",
+        "instanceof",
+        "yield",
+        "await",
+    }
+)
 
 
 def _python_comments(text: str) -> List[Tuple[int, str]]:
@@ -129,13 +145,16 @@ class _JsLexer:
 
     def run(self) -> List[Tuple[int, str]]:
         steps: Dict[str, Callable[[Match[str]], None]] = {
-            JS: self._js, TAG: self._tag, TEXT: self._text, TEMPLATE: self._template,
+            JS: self._js,
+            TAG: self._tag,
+            TEXT: self._text,
+            TEMPLATE: self._template,
         }
         while True:
             token = _MODE_TOKEN_RE[self.mode].search(self.text, self.index)
             if token is None:
                 if self.mode == JS:
-                    self._emit_gap_tokens(self.text[self.index:], self.index)
+                    self._emit_gap_tokens(self.text[self.index :], self.index)
                 return self.comments
             steps[self.mode](token)
 
@@ -150,7 +169,7 @@ class _JsLexer:
 
     def _js(self, token: Match[str]) -> None:
         value, start = token.group(), token.start()
-        gap = self.text[self.index:start]
+        gap = self.text[self.index : start]
         self._emit_gap_tokens(gap, self.index)
         if value[0] in "/(<":
             kind, word = _tail(gap)

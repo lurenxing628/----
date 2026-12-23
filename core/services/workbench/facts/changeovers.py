@@ -21,11 +21,25 @@ from .decision_read_models import span_bounds
 from .resource_intervals import OccupancyKey, occupancy_key
 
 #: An occupied row's labels a resource detail and a changeover event show.
-_ROW_LABELS = ("row_ref", "operation_ref", "batch_ref", "batch_label", "process_label", "process_type_ref",
-               "process_type_label", "retention_reason")
+_ROW_LABELS = (
+    "row_ref",
+    "operation_ref",
+    "batch_ref",
+    "batch_label",
+    "process_label",
+    "process_type_ref",
+    "process_type_label",
+    "retention_reason",
+)
 #: An archived operation's labels a changeover predecessor no row holds shows.
-_OPERATION_LABELS = ("operation_ref", "batch_ref", "batch_label", "process_label", "process_type_ref",
-                     "process_type_label")
+_OPERATION_LABELS = (
+    "operation_ref",
+    "batch_ref",
+    "batch_label",
+    "process_label",
+    "process_type_ref",
+    "process_type_label",
+)
 
 
 def has_valid_execution_reports(record: Mapping[str, Any]) -> bool:
@@ -72,10 +86,20 @@ def unarranged_actual_arrangements(facts, occupied_by_op) -> List[ChangeoverArra
             continue
         kind = facts.operation_type_labels(facts.operation(ref)["op_type_id"])
         for idx, (seg_start, seg_end, machine, _operator) in enumerate(segments):
-            arrangements.append(ChangeoverArrangement(
-                machine_ref=machine["ref"], machine_label=machine["label"], operation_ref=ref, row_ref=None,
-                segment_index=idx, type_ref=kind["process_type_ref"], type_label=kind["process_type_label"],
-                start=seg_start, end=seg_end, sort_key=_background_sort_key(ref, idx)))
+            arrangements.append(
+                ChangeoverArrangement(
+                    machine_ref=machine["ref"],
+                    machine_label=machine["label"],
+                    operation_ref=ref,
+                    row_ref=None,
+                    segment_index=idx,
+                    type_ref=kind["process_type_ref"],
+                    type_label=kind["process_type_label"],
+                    start=seg_start,
+                    end=seg_end,
+                    sort_key=_background_sort_key(ref, idx),
+                )
+            )
     return arrangements
 
 
@@ -101,8 +125,13 @@ def encode_actual_background(facts, occupied_by_op: Mapping[str, Sequence[Occupi
             if key not in machine_positions:
                 machine_positions[key] = len(machines)
                 machines.append(list(key))
-            for column, value in (("operation", position), ("segment_index", index), ("start_us", datetime_to_us(start)),
-                                  ("end_us", datetime_to_us(end)), ("machine", machine_positions[key])):
+            for column, value in (
+                ("operation", position),
+                ("segment_index", index),
+                ("start_us", datetime_to_us(start)),
+                ("end_us", datetime_to_us(end)),
+                ("machine", machine_positions[key]),
+            ):
                 segments[column].append(value)
     return {"machines": machines, "operations": operations, "segments": segments}
 
@@ -111,8 +140,11 @@ def background_entries_outside(background: Mapping[str, Any], operation_refs: Ab
     """The entries of the run's ``background`` (``encode_actual_background``) of operations outside ``operation_refs``:
     those a side arranging ``operation_refs`` holds no row of (``encode_side_occupancy``)."""
     refs = background["operations"]["operation_ref"]
-    return [entry for entry, operation in enumerate(background["segments"]["operation"])
-            if refs[operation] not in operation_refs]
+    return [
+        entry
+        for entry, operation in enumerate(background["segments"]["operation"])
+        if refs[operation] not in operation_refs
+    ]
 
 
 class ActualBackground:
@@ -128,10 +160,17 @@ class ActualBackground:
         ref, index = operations["operation_ref"][operation], segments["segment_index"][entry]
         machine_ref, machine_label = self._machines[segments["machine"][entry]]
         return ChangeoverArrangement(
-            machine_ref=machine_ref, machine_label=machine_label, operation_ref=ref, row_ref=None, segment_index=index,
-            type_ref=operations["process_type_ref"][operation], type_label=operations["process_type_label"][operation],
-            start=us_to_datetime(segments["start_us"][entry]), end=us_to_datetime(segments["end_us"][entry]),
-            sort_key=_background_sort_key(ref, index))
+            machine_ref=machine_ref,
+            machine_label=machine_label,
+            operation_ref=ref,
+            row_ref=None,
+            segment_index=index,
+            type_ref=operations["process_type_ref"][operation],
+            type_label=operations["process_type_label"][operation],
+            start=us_to_datetime(segments["start_us"][entry]),
+            end=us_to_datetime(segments["end_us"][entry]),
+            sort_key=_background_sort_key(ref, index),
+        )
 
     @cached_property
     def _positions(self) -> Dict[str, int]:
@@ -166,8 +205,10 @@ def encode_side_occupancy(occupancy, intervals, task_intervals, background_entri
     rows: Dict[str, List[Any]] = {column: [] for column in _ROW_LABELS}
     row_positions: Dict[str, int] = {}
     row_spans: List[List[Tuple[datetime, datetime]]] = []
-    segments: Dict[str, List[Any]] = {column: [] for column in (
-        "row", "start_us", "end_us", "machine", "operator", "segment_index", "display_segment_index")}
+    segments: Dict[str, List[Any]] = {
+        column: []
+        for column in ("row", "start_us", "end_us", "machine", "operator", "segment_index", "display_segment_index")
+    }
     for task in occupancy:
         row_ref = task["row_ref"]
         if row_ref not in row_positions:
@@ -178,10 +219,14 @@ def encode_side_occupancy(occupancy, intervals, task_intervals, background_entri
         start, end = intervals[occupancy_key(task)]
         row_spans[row_positions[row_ref]].append((start, end))
         for column, value in (
-                ("row", row_positions[row_ref]), ("start_us", datetime_to_us(start)), ("end_us", datetime_to_us(end)),
-                ("machine", _intern("machine", task["machine"], resources, resource_positions)),
-                ("operator", _intern("operator", task["operator"], resources, resource_positions)),
-                ("segment_index", task["segment_index"]), ("display_segment_index", task["display_segment_index"])):
+            ("row", row_positions[row_ref]),
+            ("start_us", datetime_to_us(start)),
+            ("end_us", datetime_to_us(end)),
+            ("machine", _intern("machine", task["machine"], resources, resource_positions)),
+            ("operator", _intern("operator", task["operator"], resources, resource_positions)),
+            ("segment_index", task["segment_index"]),
+            ("display_segment_index", task["display_segment_index"]),
+        ):
             segments[column].append(value)
     rows["bounds_us"] = [[datetime_to_us(value) for value in span_bounds(spans)] for spans in row_spans]
     return {"resources": resources, "rows": rows, "segments": segments, "background": list(background_entries)}
@@ -200,8 +245,9 @@ class SideOccupancy:
         #: background's content never reaches it.
         self.has_background: bool = bool(self._background)
 
-    def occupancy(self, low: datetime, high: datetime) -> Tuple[
-            List[Dict[str, Any]], Dict[OccupancyKey, Tuple[datetime, datetime]], FrozenSet[OccupancyKey]]:
+    def occupancy(
+        self, low: datetime, high: datetime
+    ) -> Tuple[List[Dict[str, Any]], Dict[OccupancyKey, Tuple[datetime, datetime]], FrozenSet[OccupancyKey]]:
         """The occupancy rows overlapping ``[low, high)`` in the shape ``expand_resource_tasks`` gives what a resource
         index reads, their intervals by ``occupancy_key`` and the keys of those that are actual report segments."""
         low_us, high_us = datetime_to_us(low), datetime_to_us(high)
@@ -216,14 +262,23 @@ class SideOccupancy:
             machine, operator = segments["machine"][index], segments["operator"][index]
             start, end = us_to_datetime(start_us), us_to_datetime(end_us)
             row_ref = rows["row_ref"][row]
-            result.append({
-                "row_ref": row_ref, "operation_ref": rows["operation_ref"][row], "batch_ref": rows["batch_ref"][row],
-                "batch_label": rows["batch_label"][row], "process_label": rows["process_label"][row],
-                "retention_reason": rows["retention_reason"][row], "source": SourceType.INTERNAL.value,
-                "segment_index": segment_index, "display_segment_index": segments["display_segment_index"][index],
-                "start": start.isoformat(), "end": end.isoformat(),
-                "machine": None if machine is None else resources[machine],
-                "operator": None if operator is None else resources[operator]})
+            result.append(
+                {
+                    "row_ref": row_ref,
+                    "operation_ref": rows["operation_ref"][row],
+                    "batch_ref": rows["batch_ref"][row],
+                    "batch_label": rows["batch_label"][row],
+                    "process_label": rows["process_label"][row],
+                    "retention_reason": rows["retention_reason"][row],
+                    "source": SourceType.INTERNAL.value,
+                    "segment_index": segment_index,
+                    "display_segment_index": segments["display_segment_index"][index],
+                    "start": start.isoformat(),
+                    "end": end.isoformat(),
+                    "machine": None if machine is None else resources[machine],
+                    "operator": None if operator is None else resources[operator],
+                }
+            )
             intervals[row_ref, segment_index] = (start, end)
             if segment_index is not None:
                 actual.add((row_ref, segment_index))
@@ -233,14 +288,19 @@ class SideOccupancy:
         """The side's occupancy rows of ``batch_refs`` (and of ``operation_refs`` unless None) holding no machine."""
         rows = self._rows
         return sum(
-            1 for row, machine in zip(self._segments["row"], self._segments["machine"])
-            if machine is None and rows["batch_ref"][row] in batch_refs
-            and (operation_refs is None or rows["operation_ref"][row] in operation_refs))
+            1
+            for row, machine in zip(self._segments["row"], self._segments["machine"])
+            if machine is None
+            and rows["batch_ref"][row] in batch_refs
+            and (operation_refs is None or rows["operation_ref"][row] in operation_refs)
+        )
 
     def batch_operation_refs(self, batch_refs: AbstractSet[str]) -> FrozenSet[str]:
         """The operations of ``batch_refs`` this side occupies time for."""
         rows = self._rows
-        return frozenset(ref for ref, batch_ref in zip(rows["operation_ref"], rows["batch_ref"]) if batch_ref in batch_refs)
+        return frozenset(
+            ref for ref, batch_ref in zip(rows["operation_ref"], rows["batch_ref"]) if batch_ref in batch_refs
+        )
 
     @cached_property
     def _row_positions(self) -> Dict[str, int]:
@@ -263,12 +323,17 @@ class SideOccupancy:
         segment_index = segments["segment_index"][ordinal]
         return ChangeoverArrangement(
             machine_ref=None if machine is None else machine["ref"],
-            machine_label=None if machine is None else machine["label"], operation_ref=operation_ref,
-            row_ref=row_ref, segment_index=segment_index, type_ref=rows["process_type_ref"][row],
-            type_label=rows["process_type_label"][row], start=us_to_datetime(segments["start_us"][ordinal]),
+            machine_label=None if machine is None else machine["label"],
+            operation_ref=operation_ref,
+            row_ref=row_ref,
+            segment_index=segment_index,
+            type_ref=rows["process_type_ref"][row],
+            type_label=rows["process_type_label"][row],
+            start=us_to_datetime(segments["start_us"][ordinal]),
             end=us_to_datetime(segments["end_us"][ordinal]),
             sort_key=(operation_ref, row_ref, -1 if segment_index is None else segment_index),
-            display_segment_index=segments["display_segment_index"][ordinal])
+            display_segment_index=segments["display_segment_index"][ordinal],
+        )
 
     def changeover_input(self, background: ActualBackground) -> ChangeoverInput:
         """This side's arrangements as a changeover scan reads them: each occupancy segment in its saved columns, then
@@ -280,10 +345,14 @@ class SideOccupancy:
         operation_refs = [rows["operation_ref"][row] for row in segments["row"]]
         machine_refs = [None if machine is None else resources[machine]["ref"] for machine in segments["machine"]]
         type_refs = [rows["process_type_ref"][row] for row in segments["row"]]
-        kinds = [arrangement_kind(rows["row_ref"][row], index)
-                 for row, index in zip(segments["row"], segments["segment_index"])]
-        sort_keys = [(rows["operation_ref"][row], rows["row_ref"][row], -1 if index is None else index)
-                     for row, index in zip(segments["row"], segments["segment_index"])]
+        kinds = [
+            arrangement_kind(rows["row_ref"][row], index)
+            for row, index in zip(segments["row"], segments["segment_index"])
+        ]
+        sort_keys = [
+            (rows["operation_ref"][row], rows["row_ref"][row], -1 if index is None else index)
+            for row, index in zip(segments["row"], segments["segment_index"])
+        ]
         history, operations, machines = background._segments, background._operations, background._machines
         background_kind = arrangement_kind(None, None)
         for entry in entries:
@@ -300,9 +369,16 @@ class SideOccupancy:
         def arrangement(index: int) -> ChangeoverArrangement:
             return self._arrangement(index) if index < count else background.arrangement(entries[index - count])
 
-        return ChangeoverInput(start_us=start_us, end_us=end_us, operation_refs=operation_refs,
-                               machine_refs=machine_refs, type_refs=type_refs, kinds=kinds, sort_keys=sort_keys,
-                               arrangement=arrangement)
+        return ChangeoverInput(
+            start_us=start_us,
+            end_us=end_us,
+            operation_refs=operation_refs,
+            machine_refs=machine_refs,
+            type_refs=type_refs,
+            kinds=kinds,
+            sort_keys=sort_keys,
+            arrangement=arrangement,
+        )
 
 
 #: A run without valid historical work, and what the official side reads: it saves no background entry.

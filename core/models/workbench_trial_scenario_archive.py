@@ -40,7 +40,11 @@ class EncodedScenario:
 
 def check_scenario_bytes(size: int) -> int:
     if size > MAX_TRIAL_BYTES:
-        reject("query_too_large", f"这次试调的数据超过 {MAX_TRIAL_BYTES // (1024 * 1024)} MB 上限，没有读取。请缩小批次范围。", 413)
+        reject(
+            "query_too_large",
+            f"这次试调的数据超过 {MAX_TRIAL_BYTES // (1024 * 1024)} MB 上限，没有读取。请缩小批次范围。",
+            413,
+        )
     return size
 
 
@@ -97,8 +101,10 @@ def encode_scenario_resources(resources: Dict[str, Any]) -> Tuple[str, int]:
 
 
 def validate_scenario_resources(resources: Any) -> Dict[str, Any]:
-    if type(resources) is not dict or set(resources) != SCENARIO_RESOURCE_KEYS or any(
-        type(resources[key]) is not list for key in SCENARIO_RESOURCE_KEYS
+    if (
+        type(resources) is not dict
+        or set(resources) != SCENARIO_RESOURCE_KEYS
+        or any(type(resources[key]) is not list for key in SCENARIO_RESOURCE_KEYS)
     ):
         reject("trial_snapshot_invalid", _INVALID_SCENARIO)
     return resources
@@ -155,8 +161,7 @@ def scenario_snapshot(
 
 def _frozen_refs_valid(frozen: Any) -> bool:
     """A saved scenario records the operations it kept for the hold window as distinct stored refs."""
-    return (type(frozen) is list and all(is_ref(ref) for ref in frozen)
-            and len(frozen) == len(set(frozen)))
+    return type(frozen) is list and all(is_ref(ref) for ref in frozen) and len(frozen) == len(set(frozen))
 
 
 def _freeze_policy_valid(policy: Any) -> bool:

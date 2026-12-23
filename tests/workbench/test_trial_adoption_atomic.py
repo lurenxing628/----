@@ -45,7 +45,9 @@ def test_two_connections_concurrently_replay_one_trial_adoption(trial_case):
     assert sorted(item["replayed"] for item in results) == [False, True]
     assert len({item["receipt_ref"] for item in results}) == 1
     assert case.conn.execute("SELECT COUNT(*) FROM ScheduleHistory").fetchone()[0] == 2
-    assert case.conn.execute("SELECT COUNT(*) FROM OperationLogs WHERE action='adopt_trial_scenario'").fetchone()[0] == 1
+    assert (
+        case.conn.execute("SELECT COUNT(*) FROM OperationLogs WHERE action='adopt_trial_scenario'").fetchone()[0] == 1
+    )
 
 
 def test_same_key_trial_adoption_replays_when_scheduler_lock_is_taken_after_concurrent_commit(trial_case, monkeypatch):
@@ -103,9 +105,11 @@ def test_adoption_history_entry_digests_the_checked_scenario_with_one_archive_re
             "scenario_header_without_resources",
             "iter_scenario_rows",
         ):
+
             def counted(repo, ref, _read=getattr(WorkbenchTrialRepository, name), _name=name):
                 reads.append(_name)
                 return _read(repo, ref)
+
             patch.setattr(WorkbenchTrialRepository, name, counted)
         adopted = service(case.conn).adopt(saved["scenario_ref"], token, KEY, INTENT)
     assert adopted["ok"] and not adopted["replayed"], adopted
@@ -119,21 +123,21 @@ def test_adoption_history_entry_digests_the_checked_scenario_with_one_archive_re
     ]
     entry = case.conn.execute(
         "SELECT entry_ref, objective_json, static_condition_digest, default_7d_calendar_digest"
-        " FROM WorkbenchHistoryEntries WHERE request_key=?", (KEY,),
+        " FROM WorkbenchHistoryEntries WHERE request_key=?",
+        (KEY,),
     ).fetchone()
     case.conn.execute("BEGIN")
     with candidate_read_snapshot(case.conn):
         scenario = load_verified_scenario(case.conn, saved["scenario_ref"])
     case.conn.rollback()
-    packet = TrialPacket(saved["scenario_ref"], scenario.saved, scenario.head, scenario.rows,
-                         scenario.origin)
-    objective, static_digest, calendar_digest = extract_entry_condition_digests(
-        packet, history_window_bounds(packet)
-    )
+    packet = TrialPacket(saved["scenario_ref"], scenario.saved, scenario.head, scenario.rows, scenario.origin)
+    objective, static_digest, calendar_digest = extract_entry_condition_digests(packet, history_window_bounds(packet))
     # 核对没有改动它读出的方案：条目与重新读出的存档算出同一份目标与条件摘要（日历摘要随各行起止与资源变化）。
     assert calendar_digest is not None
     assert (entry["objective_json"], entry["static_condition_digest"], entry["default_7d_calendar_digest"]) == (
-        canonical_json(objective), static_digest, calendar_digest
+        canonical_json(objective),
+        static_digest,
+        calendar_digest,
     )
 
 
@@ -159,7 +163,9 @@ def test_save_and_adopt_write_lock_encodes_no_schedule_instant_and_no_history_ob
     key = "sa-encode-commit-01"
     with observe_adoption_encodings(case.conn, monkeypatch) as log:
         committed = one_step.save_and_adopt(
-            draft["draft_ref"], previewed["write_context"]["write_token"], key,
+            draft["draft_ref"],
+            previewed["write_context"]["write_token"],
+            key,
             {"name": "一步采用", "declared_operator": "计划员"},
         )
     assert committed["result"] == "committed", committed
@@ -172,15 +178,11 @@ def test_all_frozen_scenario_with_live_violation_blocks_as_constraint_unproven(t
     saved = saved_scenario(case, changed=False, suffix="frozen-01")
     clean_preview = service(case.conn).preview(saved["scenario_ref"])
     assert clean_preview["validation"]["can_adopt"] is False
-    assert [row["code"] for row in clean_preview["write_context"]["blocked_reasons"]] == [
-        "scenario_nothing_to_adopt"
-    ]
+    assert [row["code"] for row in clean_preview["write_context"]["blocked_reasons"]] == ["scenario_nothing_to_adopt"]
 
     case.conn.execute("UPDATE Operators SET status='inactive' WHERE operator_id='O1'")
     case.conn.commit()
-    frozen_invalid = saved_scenario(
-        case, {"base": {"plan_ref": case.plan_ref(1)}}, changed=False, suffix="frozen-02"
-    )
+    frozen_invalid = saved_scenario(case, {"base": {"plan_ref": case.plan_ref(1)}}, changed=False, suffix="frozen-02")
     violated_preview = service(case.conn).preview(frozen_invalid["scenario_ref"])
     assert violated_preview["validation"]["status"] == "blocked"
     assert violated_preview["validation"]["can_adopt"] is False
@@ -200,30 +202,49 @@ def test_all_frozen_scenario_with_live_violation_blocks_as_constraint_unproven(t
     case.conn.execute("UPDATE Operators SET status='active' WHERE operator_id='O1'")
     case.batch("B2", due_date="2026-09-25")
     b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
-    publish_official_plan(case.conn, 2, [
-        {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
-         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:00:00"},
-        {"op_id": b2_op, "machine_id": "M2", "operator_id": "O2",
-         "start_time": "2026-09-15T08:00:00", "end_time": "2026-09-15T11:00:00"},
-    ])
+    publish_official_plan(
+        case.conn,
+        2,
+        [
+            {
+                "op_id": case.op_id,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T08:00:00",
+                "end_time": "2026-09-09T11:00:00",
+            },
+            {
+                "op_id": b2_op,
+                "machine_id": "M2",
+                "operator_id": "O2",
+                "start_time": "2026-09-15T08:00:00",
+                "end_time": "2026-09-15T11:00:00",
+            },
+        ],
+    )
     case.conn.commit()
     mixed_draft = create(case, {"base": {"plan_ref": case.plan_ref(2)}}, key="cq-trial-create-mixed-01")
     b2_index = next(idx for idx, row in enumerate(mixed_draft["tasks"]) if row["batch_id"] == "B2")
     mixed_changed = changed(
-        case, mixed_draft, start="2026-09-15T13:00:00", machine="M3", operator="O3",
-        task=b2_index, key="cq-trial-change-mixed-01",
+        case,
+        mixed_draft,
+        start="2026-09-15T13:00:00",
+        machine="M3",
+        operator="O3",
+        task=b2_index,
+        key="cq-trial-change-mixed-01",
     )
     mixed_saved = trial_service(case.conn).save(
-        mixed_changed["draft_ref"], {"name": "Mixed frozen and live"},
-        mixed_changed["write_context"]["write_token"], "cq-trial-save-mixed-01",
+        mixed_changed["draft_ref"],
+        {"name": "Mixed frozen and live"},
+        mixed_changed["write_context"]["write_token"],
+        "cq-trial-save-mixed-01",
     )["data"]
     live_token = preview(case, mixed_saved)
     case.conn.execute("UPDATE Operators SET status='inactive' WHERE operator_id='O1'")
     case.conn.commit()
     with pytest.raises(WorkbenchCommandRejected) as rejected:
-        service(case.conn).adopt(
-            mixed_saved["scenario_ref"], live_token, "trial-adopt-frozen-violation-01", INTENT
-        )
+        service(case.conn).adopt(mixed_saved["scenario_ref"], live_token, "trial-adopt-frozen-violation-01", INTENT)
     assert rejected.value.code == "scenario_constraint_unproven"
 
 
@@ -237,23 +258,50 @@ def test_adopted_trial_records_hold_window_retention_by_the_candidate_rule(trial
     case.config(freeze_window_enabled="yes", freeze_window_days=3)
     case.batch("B2", due_date="2026-09-25")
     b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
-    publish_official_plan(case.conn, 1, [
-        {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
-         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:00:00"},
-        {"op_id": b2_op, "machine_id": "M2", "operator_id": "O2",
-         "start_time": "2026-09-15T08:00:00", "end_time": "2026-09-15T11:00:00"},
-    ])
+    publish_official_plan(
+        case.conn,
+        1,
+        [
+            {
+                "op_id": case.op_id,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T08:00:00",
+                "end_time": "2026-09-09T11:00:00",
+            },
+            {
+                "op_id": b2_op,
+                "machine_id": "M2",
+                "operator_id": "O2",
+                "start_time": "2026-09-15T08:00:00",
+                "end_time": "2026-09-15T11:00:00",
+            },
+        ],
+    )
     case.conn.commit()
     draft = create(case, {"base": {"plan_ref": case.plan_ref(1)}}, key="cq-trial-create-held-01")
     b2_index = next(idx for idx, row in enumerate(draft["tasks"]) if row["batch_id"] == "B2")
-    moved = changed(case, draft, start="2026-09-15T13:00:00", machine="M3", operator="O3", task=b2_index,
-                    key="cq-trial-change-held-01")
-    saved = trial_service(case.conn).save(moved["draft_ref"], {"name": "Held B1, moved B2"},
-                                          moved["write_context"]["write_token"], "cq-trial-save-held-01")["data"]
+    moved = changed(
+        case,
+        draft,
+        start="2026-09-15T13:00:00",
+        machine="M3",
+        operator="O3",
+        task=b2_index,
+        key="cq-trial-change-held-01",
+    )
+    saved = trial_service(case.conn).save(
+        moved["draft_ref"],
+        {"name": "Held B1, moved B2"},
+        moved["write_context"]["write_token"],
+        "cq-trial-save-held-01",
+    )["data"]
     adopted = service(case.conn).adopt(saved["scenario_ref"], preview(case, saved), KEY, INTENT)
     version = adopted["data"]["official_plan"]["version"]
     assert dict(case.conn.execute("SELECT op_id,retention_reason FROM Schedule WHERE version=?", (version,))) == {
-        case.op_id: "hold_window", b2_op: "none"}
+        case.op_id: "hold_window",
+        b2_op: "none",
+    }
 
 
 def test_adoption_records_a_new_slot_type_name_as_the_scenario_saved_it(trial_case):
@@ -263,11 +311,17 @@ def test_adoption_records_a_new_slot_type_name_as_the_scenario_saved_it(trial_ca
     case.conn.commit()
     saved = saved_scenario(case, official(case))
     service(case.conn).adopt(saved["scenario_ref"], preview(case, saved), KEY, INTENT)
-    assert [row[0] for row in case.conn.execute(
-        "SELECT op_type_label FROM Schedule WHERE version=(SELECT MAX(version) FROM Schedule)")] == [" Turning "]
+    assert [
+        row[0]
+        for row in case.conn.execute(
+            "SELECT op_type_label FROM Schedule WHERE version=(SELECT MAX(version) FROM Schedule)"
+        )
+    ] == [" Turning "]
 
 
-def test_adoption_preview_omits_scope_complete_and_token_expiring_outside_the_lock_writes_nothing(trial_case, monkeypatch):
+def test_adoption_preview_omits_scope_complete_and_token_expiring_outside_the_lock_writes_nothing(
+    trial_case, monkeypatch
+):
     """采用预检不输出恒真死字段 scope_complete；写票受理后在锁外备好正式计划期间过期：写锁内 confirm_live 拒
     stale_write，不写正式计划与回执。"""
     from core.services.workbench.trial import adoption as trial_adoption_mod
@@ -404,6 +458,7 @@ def test_trial_adoption_phase2_holds_no_lock_and_unrelated_drift_is_retried_once
         def command():
             with case.app.app_context():
                 return service(conn).adopt(saved["scenario_ref"], token, key, INTENT)
+
         return command
 
     try:
@@ -425,7 +480,9 @@ def test_trial_adoption_phase2_holds_no_lock_and_unrelated_drift_is_retried_once
         writer.close()
 
 
-def test_trial_draft_change_phase2_holds_no_lock_and_unrelated_drift_is_retried_once_then_stale(trial_case, monkeypatch):
+def test_trial_draft_change_phase2_holds_no_lock_and_unrelated_drift_is_retried_once_then_stale(
+    trial_case, monkeypatch
+):
     """改稿的第二阶段（按读出的现场排出改动与顺延）零事务、零 SQL：DELETE 模式下另一连接此时立刻拿写锁提交成功；
     连推两轮写入标记 409 snapshot_stale 且草稿修订号与改动记录都不变，只推一轮则锁外重读一次后照常提交。"""
     from core.services.workbench.trial import service as trial_service_mod
@@ -433,8 +490,13 @@ def test_trial_draft_change_phase2_holds_no_lock_and_unrelated_drift_is_retried_
     case = trial_case
     assert case.conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
     draft = create(case, key="phase2-change-create")
-    value = {"task_ref": draft["tasks"][0]["task_ref"], "machine_ref": case.ref("machine", "M2"),
-             "operator_ref": case.ref("operator", "O2"), "start": "2026-09-09T13:00:00", "cascade_downstream": False}
+    value = {
+        "task_ref": draft["tasks"][0]["task_ref"],
+        "machine_ref": case.ref("machine", "M2"),
+        "operator_ref": case.ref("operator", "O2"),
+        "start": "2026-09-09T13:00:00",
+        "cascade_downstream": False,
+    }
     token = draft["write_context"]["write_token"]
     conn, writer = connect(case.path), _concurrent_writer(case)
     held = _HeldPhase2(conn, trial_service_mod.plan_edit)
@@ -453,6 +515,7 @@ def test_trial_draft_change_phase2_holds_no_lock_and_unrelated_drift_is_retried_
         def command():
             with case.app.app_context():
                 return trial_service(conn).change(draft["draft_ref"], value, token, key)
+
         return command
 
     try:
@@ -476,5 +539,3 @@ def test_trial_draft_change_phase2_holds_no_lock_and_unrelated_drift_is_retried_
 
 _WITHDRAWN = "试调方案里的批次已在当前正式计划撤出，请基于当前正式计划重新试调。"
 _BASELINE_CHANGED = "正式计划已更新，请基于当前正式计划重新试调。"
-
-

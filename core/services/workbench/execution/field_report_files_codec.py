@@ -46,27 +46,27 @@ from core.shared.strict_parse import ILLEGAL_XML_CHARS_RE, decimal_integral_span
 
 from .field_report_files_xml import check_package
 
-MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-_NUMBER_FIELDS = ('completed_quantity', 'effective_processing_hours')
+MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+_NUMBER_FIELDS = ("completed_quantity", "effective_processing_hours")
 # 编号列：数字格按编号原语转成文字（Excel 常把纯数字批号、单号、设备人员编号存成数字），之后只见到文字。
-_CODE_FIELDS = ('report_no', 'batch_id', 'machine_label', 'operator_label')
+_CODE_FIELDS = ("report_no", "batch_id", "machine_label", "operator_label")
 
 
 def reject(message: str) -> NoReturn:
-    raise WorkbenchCommandRejected('invalid_input', message, 422)
+    raise WorkbenchCommandRejected("invalid_input", message, 422)
 
 
-_TIME_FORMAT_MESSAGE = '实际时间请按 2026-09-13 08:30 这样填，需要时可以带秒，例如 08:30:15。'
-_DATE_ONLY_MESSAGE = '实际时间不能只有日期，请填写时分。'
-_INVALID_SERIAL_MESSAGE = 'Excel 里的日期时间填得不对。'
+_TIME_FORMAT_MESSAGE = "实际时间请按 2026-09-13 08:30 这样填，需要时可以带秒，例如 08:30:15。"
+_DATE_ONLY_MESSAGE = "实际时间不能只有日期，请填写时分。"
+_INVALID_SERIAL_MESSAGE = "Excel 里的日期时间填得不对。"
 
 
 def _require_datetime_display(number_format, numeric_value):
     """格子按实际生效的那段格式要同时显示年月日和时分：只显示日期的读出来是午夜零点，不能当成填了 00:00。"""
     kind = serial_datetime_kind(number_format, numeric_value)
-    if kind == 'date':
+    if kind == "date":
         reject(_DATE_ONLY_MESSAGE)
-    if kind != 'datetime':
+    if kind != "datetime":
         reject(_TIME_FORMAT_MESSAGE)
 
 
@@ -88,14 +88,14 @@ def _serial_timestamp(raw_cell, number_format, epoch, parsed_times: Dict[str, da
     nearest_second = int(exact_seconds.to_integral_value(rounding=ROUND_HALF_UP))
     # 按 IEEE-754 双精度与 openpyxl %.16g 写出误差动态定界：整秒放行，超出容差或接近次日零点的小数秒一律拒收。
     if nearest_second >= 86400 or abs(exact_seconds - nearest_second) > excel_serial_second_tolerance(float(raw_cell)):
-        reject('实际时间最多填到秒，例如 2026-09-13 08:30 或 2026-09-13 08:30:15。')
+        reject("实际时间最多填到秒，例如 2026-09-13 08:30 或 2026-09-13 08:30:15。")
     if epoch == WINDOWS_EPOCH and day_part < 60:
         day_part += 1
     try:
         converted = epoch + timedelta(days=day_part, seconds=nearest_second)
     except OverflowError:
         reject(_INVALID_SERIAL_MESSAGE)
-    iso_text = converted.isoformat(timespec='seconds')
+    iso_text = converted.isoformat(timespec="seconds")
     parsed_times[iso_text] = converted
     return iso_text
 
@@ -106,7 +106,7 @@ def _local_timestamp(text, pattern, *, allow_space):
         reject(_TIME_FORMAT_MESSAGE)
     parsed = stored_local_iso_datetime(text, allow_space=allow_space, allow_minutes_only=True)
     if parsed is None:
-        reject('实际时间不是有效的日期时间。')
+        reject("实际时间不是有效的日期时间。")
     return parsed
 
 
@@ -122,31 +122,31 @@ def _timestamp(value, cell, raw_cell, epoch, read_errors, parsed_times: Dict[str
     if type(raw_cell) is str:
         # <c t="d"> 原生日期时间格按原文核对：工厂本地时间不带时区，带 Z、+08:00、小数秒或时长的都不收。
         text = raw_cell.strip()
-        if re.fullmatch(r'\d{4}-\d\d-\d\d', text, re.ASCII):
+        if re.fullmatch(r"\d{4}-\d\d-\d\d", text, re.ASCII):
             reject(_DATE_ONLY_MESSAGE)
-        parsed = _local_timestamp(text, r'\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d)?', allow_space=False)
+        parsed = _local_timestamp(text, r"\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d)?", allow_space=False)
         from openpyxl.utils.datetime import to_excel
 
         serial = to_excel(parsed, epoch)
         if is_invalid_excel_date_serial(serial, epoch):
             reject(_INVALID_SERIAL_MESSAGE)
         number_format = _read_cell_number_format(cell, read_errors)
-        if number_format and number_format.strip().lower() not in ('general', '@'):
+        if number_format and number_format.strip().lower() not in ("general", "@"):
             # 显式设了样式的原生格，Excel 按样式显示：设成 yyyy-mm-dd 的格子看不到时分，和数字格一样拒绝。
             _require_datetime_display(number_format, serial)
-        iso_text = parsed.isoformat(timespec='seconds')
+        iso_text = parsed.isoformat(timespec="seconds")
         parsed_times[iso_text] = parsed
         return iso_text
     if type(value) is not str:
         reject(_TIME_FORMAT_MESSAGE)
-    parsed = _local_timestamp(value.strip(), r'\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?::\d\d)?', allow_space=True)
-    iso_text = parsed.isoformat(timespec='seconds')
+    parsed = _local_timestamp(value.strip(), r"\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?::\d\d)?", allow_space=True)
+    iso_text = parsed.isoformat(timespec="seconds")
     parsed_times[iso_text] = parsed
     return iso_text
 
 
 def _corrupt_xlsx(exc: BaseException) -> NoReturn:
-    raise WorkbenchCommandRejected('invalid_input', '这个 XLSX 文件读不开，请确认文件没有损坏。', 422) from exc
+    raise WorkbenchCommandRejected("invalid_input", "这个 XLSX 文件读不开，请确认文件没有损坏。", 422) from exc
 
 
 def _read_cell_raw(cell, read_errors):
@@ -169,12 +169,12 @@ def _value(cell, field, raw_cell, epoch, read_errors, parsed_times: Dict[str, da
     """公式格读 Excel 保存的计算结果，和直接填的值走同一套核对；没保存结果的公式格已在读格前按坐标报错。"""
     is_error, raw_value = _read_cell_raw(cell, read_errors)
     if is_error or type(raw_value) is bool:
-        reject('这一格不能是 Excel 的错误值或「是/否」，请直接填实际值。')
+        reject("这一格不能是 Excel 的错误值或「是/否」，请直接填实际值。")
     if raw_value is None or (type(raw_value) is str and not raw_value.strip()):
-        return None if field in FIELDS[3:7] else ''
+        return None if field in FIELDS[3:7] else ""
     if field in _NUMBER_FIELDS:
         return _numeric(raw_value, cell, field, raw_cell, read_errors)
-    if field in ('actual_start', 'actual_end'):
+    if field in ("actual_start", "actual_end"):
         return _timestamp(raw_value, cell, raw_cell, epoch, read_errors, parsed_times)
     if field in _CODE_FIELDS:
         try:
@@ -182,25 +182,25 @@ def _value(cell, field, raw_cell, epoch, read_errors, parsed_times: Dict[str, da
         except ExcelCellDecodeError:
             reject(CODE_CELL_MESSAGE)
     elif type(raw_value) is not str:
-        reject('这一格要填文字，不能填数字或日期。')
+        reject("这一格要填文字，不能填数字或日期。")
     if len(raw_value) > XLSX_MAX_CELL_CHARS:
-        reject('这一格的文字超过了 Excel 单元格能放的长度。')
+        reject("这一格的文字超过了 Excel 单元格能放的长度。")
     if ILLEGAL_XML_CHARS_RE.search(raw_value) is not None:
-        reject('这一格含有 Excel 不支持的隐藏字符，请改掉后重新导入。')
-    return raw_value.strip() if field in ('operation_scope', 'report_no') else raw_value
+        reject("这一格含有 Excel 不支持的隐藏字符，请改掉后重新导入。")
+    return raw_value.strip() if field in ("operation_scope", "report_no") else raw_value
 
 
 def _exact_decimal_quantity(decimal: Decimal, *, scale10: int = 0) -> int:
     if decimal.is_zero():
         return 0
     if decimal.is_signed():
-        reject('数量和工时要填 0 或大于 0 的有效数字。')
+        reject("数量和工时要填 0 或大于 0 的有效数字。")
     span = decimal_integral_span(decimal, scale10=scale10)
     if span is None or span > 16:
-        reject('本次完成数量要填 0 或正整数。')
+        reject("本次完成数量要填 0 或正整数。")
     integer = int(scaled_decimal(decimal, scale10))
     if integer > (1 << 53) - 1:
-        reject('本次完成数量要填 0 或正整数。')
+        reject("本次完成数量要填 0 或正整数。")
     return integer
 
 
@@ -211,34 +211,34 @@ def _numeric(raw_value, cell, field, raw_cell, read_errors):
         number_format = _read_cell_number_format(cell, read_errors)
         numeric_value = float(raw_cell)
         kind = serial_datetime_kind(number_format, numeric_value)
-        if kind not in ('other', 'percent'):
-            reject('数量和工时要填 0 或大于 0 的数字。')
-        scale10 = 2 if kind == 'percent' else 0
-        if field == 'completed_quantity':
+        if kind not in ("other", "percent"):
+            reject("数量和工时要填 0 或大于 0 的数字。")
+        scale10 = 2 if kind == "percent" else 0
+        if field == "completed_quantity":
             return _exact_decimal_quantity(raw_cell, scale10=scale10)
         if raw_cell.is_zero():
             return 0.0
         if raw_cell.is_signed():
-            reject('数量和工时要填 0 或大于 0 的有效数字。')
+            reject("数量和工时要填 0 或大于 0 的有效数字。")
         number = round(float(scaled_decimal(raw_cell, scale10)), 10) if scale10 else numeric_value
         if not math.isfinite(number) or number <= 0:
-            reject('数量和工时要填 0 或大于 0 的有效数字。')
+            reject("数量和工时要填 0 或大于 0 的有效数字。")
         return number
-    if type(raw_value) is not str or not re.fullmatch(r'\d+(?:\.\d+)?', raw_value.strip()):
-        reject('数量和工时要填 0 或大于 0 的数字。')
+    if type(raw_value) is not str or not re.fullmatch(r"\d+(?:\.\d+)?", raw_value.strip()):
+        reject("数量和工时要填 0 或大于 0 的数字。")
     decimal = Decimal(raw_value.strip())
-    if field == 'completed_quantity':
+    if field == "completed_quantity":
         return _exact_decimal_quantity(decimal)
     if decimal.is_zero():
         return 0.0
     number = float(decimal)
     if not math.isfinite(number) or number <= 0:
-        reject('数量和工时要填 0 或大于 0 的有效数字。')
+        reject("数量和工时要填 0 或大于 0 的有效数字。")
     return number
 
 
 def _header_error(message, _row, _field):
-    return WorkbenchCommandRejected('invalid_input', message, 422)
+    return WorkbenchCommandRejected("invalid_input", message, 422)
 
 
 def _column_fields(header_values):
@@ -252,10 +252,10 @@ def _read_header_values(cells, uncached_cols, read_errors):
     values = []
     for index, cell in enumerate(cells):
         if index in uncached_cols:
-            reject(f'表头第 {index + 1} 列：{UNCACHED_FORMULA_MESSAGE}')
+            reject(f"表头第 {index + 1} 列：{UNCACHED_FORMULA_MESSAGE}")
         is_error, raw_value = _read_cell_raw(cell, read_errors)
         if is_error:
-            reject(f'表头第 {index + 1} 列是 Excel 错误值，没有导入。请照模板里的列名填写。')
+            reject(f"表头第 {index + 1} 列是 Excel 错误值，没有导入。请照模板里的列名填写。")
         values.append(raw_value)
     return values
 
@@ -273,34 +273,35 @@ def _has_extra_column_content(cells, header_count, uncached_cols, read_errors) -
     return False
 
 
-def _decode_row(cells, number, fields, raw_cells, uncached_cols, epoch, read_errors,
-                parsed_times: Dict[str, datetime]):
+def _decode_row(cells, number, fields, raw_cells, uncached_cols, epoch, read_errors, parsed_times: Dict[str, datetime]):
     """一行的各项取值、格错误与是否实际有内容或格错：读不出的格不给取值，问题记在 ``errors``；没写到的列取值为 None。"""
-    row = {'row': number, 'values': {}, 'errors': []}
+    row = {"row": number, "values": {}, "errors": []}
     for index, field in enumerate(fields):
         if field is None:
             continue
         if index in uncached_cols:
-            row['errors'].append({'row': number, 'field': field, 'message': UNCACHED_FORMULA_MESSAGE})
+            row["errors"].append({"row": number, "field": field, "message": UNCACHED_FORMULA_MESSAGE})
             continue
         if index >= len(cells):
-            row['values'][field] = None
+            row["values"][field] = None
             continue
         try:
-            row['values'][field] = _value(cells[index], field, raw_cells.get((number, index)), epoch, read_errors,
-                                          parsed_times)
+            row["values"][field] = _value(
+                cells[index], field, raw_cells.get((number, index)), epoch, read_errors, parsed_times
+            )
         except WorkbenchCommandRejected as exc:
-            row['errors'].append({'row': number, 'field': field, 'message': str(exc)})
+            row["errors"].append({"row": number, "field": field, "message": str(exc)})
     if _has_extra_column_content(cells, len(fields), uncached_cols, read_errors):
-        row['errors'].append({'row': number, 'field': 'columns',
-                              'message': '这一行有表头之外的多余列，没有导入。请删掉多余的列。'})
-    has_content = bool(row['errors']) or any(value not in (None, '') for value in row['values'].values())
+        row["errors"].append(
+            {"row": number, "field": "columns", "message": "这一行有表头之外的多余列，没有导入。请删掉多余的列。"}
+        )
+    has_content = bool(row["errors"]) or any(value not in (None, "") for value in row["values"].values())
     return row, has_content
 
 
 def decode_reports(content, *, parsed_times: Dict[str, datetime]):
     if type(content) is not bytes or not content or len(content) > BYTE_LIMIT:
-        reject('请选择不超过 8 MB 的 XLSX 文件。')
+        reject("请选择不超过 8 MB 的 XLSX 文件。")
     raw_cells, uncached_by_row, last_payload_row = check_package(content)
     read_errors = xlsx_read_errors()
     try:
@@ -333,13 +334,14 @@ def decode_reports(content, *, parsed_times: Dict[str, datetime]):
             except read_errors as exc:
                 _corrupt_xlsx(exc)
             try:
-                row, has_content = _decode_row(cells, number, fields, raw_cells, uncached_by_row.get(number, ()),
-                                               epoch, read_errors, parsed_times)
+                row, has_content = _decode_row(
+                    cells, number, fields, raw_cells, uncached_by_row.get(number, ()), epoch, read_errors, parsed_times
+                )
             except _CorruptXlsxError as exc:
                 _corrupt_xlsx(exc.__cause__ or exc)
             if has_content:
                 if number > ROW_LIMIT + 1:
-                    reject(f'最多允许 {ROW_LIMIT} 行，且原始行号不能重复或倒序。')
+                    reject(f"最多允许 {ROW_LIMIT} 行，且原始行号不能重复或倒序。")
                 rows.append(row)
                 last_content_len = len(rows)
             elif number <= ROW_LIMIT + 1:
@@ -353,7 +355,7 @@ def decode_reports(content, *, parsed_times: Dict[str, datetime]):
 
 def _check_export_cell(value):
     if has_invalid_xlsx_text(value):
-        reject('导出内容含有 Excel 不支持的隐藏字符，或超过单元格 32767 字上限，没有导出。')
+        reject("导出内容含有 Excel 不支持的隐藏字符，或超过单元格 32767 字上限，没有导出。")
     return value
 
 
@@ -372,12 +374,12 @@ def _append_report(sheet, row):
 def _style(page, is_report):
     from openpyxl.styles import Alignment, Color, Font, PatternFill
 
-    header_font, header_fill = Font(bold=True, color='FFFFFF'), PatternFill('solid', fgColor=Color(rgb='38625A'))
-    body_alignment = Alignment(vertical='top', wrap_text=True)
+    header_font, header_fill = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor=Color(rgb="38625A"))
+    body_alignment = Alignment(vertical="top", wrap_text=True)
     # 每张表都从 A1 的表头写起，整张表就是 A1 到最后一行的最后一格。
     rows = tuple(page.iter_rows())
-    page.freeze_panes = 'A2'
-    page.auto_filter.ref = 'A1:' + rows[-1][-1].coordinate
+    page.freeze_panes = "A2"
+    page.auto_filter.ref = "A1:" + rows[-1][-1].coordinate
     for cell in rows[0]:
         cell.font = header_font
         cell.fill = header_fill
@@ -387,7 +389,7 @@ def _style(page, is_report):
             mark_xlsx_text_cell(cell, cell.value)
             cell.alignment = body_alignment
     if is_report:
-        page.column_dimensions['J'].width = 48
+        page.column_dimensions["J"].width = 48
 
 
 def encode_reports(rows, *, summaries, metadata):
@@ -396,13 +398,13 @@ def encode_reports(rows, *, summaries, metadata):
 
     book = Workbook()
     sheet = cast(Worksheet, book.active)
-    sheet.title = '报工记录'
+    sheet.title = "报工记录"
     sheet.append(EXPORT_HEADERS)
     for row in rows:
         _append_report(sheet, row)
     # 模板和导出都带说明表，位置固定在数据表后面；回导时它会被当成多余的表忽略。
     append_instruction_sheet(book, table_descriptor())
-    for title, values in [('工序汇总', summaries), ('录入信息', metadata)]:
+    for title, values in [("工序汇总", summaries), ("录入信息", metadata)]:
         if values:
             extra = book.create_sheet(title)
             for row in values:

@@ -96,7 +96,9 @@ class SystemConfigService:
     def parse_auto_backup(cls, stored_values: Mapping[str, Any]) -> AutoBackupConfig:
         return AutoBackupConfig(
             enabled=cls.parse_yes_no_value("auto_backup_enabled", stored_values.get("auto_backup_enabled")),
-            interval_minutes=cls.parse_int_value("auto_backup_interval_minutes", stored_values.get("auto_backup_interval_minutes"), default=60),
+            interval_minutes=cls.parse_int_value(
+                "auto_backup_interval_minutes", stored_values.get("auto_backup_interval_minutes"), default=60
+            ),
         )
 
     @classmethod
@@ -120,9 +122,7 @@ class SystemConfigService:
     @classmethod
     def parse_auto_log_cleanup(cls, stored_values: Mapping[str, Any]) -> AutoLogCleanupConfig:
         return AutoLogCleanupConfig(
-            enabled=cls.parse_yes_no_value(
-                "auto_log_cleanup_enabled", stored_values.get("auto_log_cleanup_enabled")
-            ),
+            enabled=cls.parse_yes_no_value("auto_log_cleanup_enabled", stored_values.get("auto_log_cleanup_enabled")),
             keep_days=cls.parse_int_value(
                 "auto_log_cleanup_keep_days", stored_values.get("auto_log_cleanup_keep_days"), default=30
             ),
@@ -134,9 +134,7 @@ class SystemConfigService:
         )
 
     def is_auto_backup_enabled(self) -> bool:
-        value = self.parse_yes_no_value(
-            "auto_backup_enabled", self.repo.get_value("auto_backup_enabled")
-        )
+        value = self.parse_yes_no_value("auto_backup_enabled", self.repo.get_value("auto_backup_enabled"))
         return value == YesNo.YES.value
 
     def snapshot_with_storage(self, backup_keep_days_default: int) -> Tuple[SystemConfigSnapshot, Dict[str, Any]]:

@@ -33,9 +33,13 @@ from .system_log_snapshots import resolve_log_snapshot, retain_log_snapshot
 
 
 def file_capabilities(blocked_reason, *, can_restore):
-    return {"create": not blocked_reason, "delete": not blocked_reason,
-            "restore": not blocked_reason and can_restore, "blocked_reason": blocked_reason,
-            "restore_reason": blocked_reason or ("" if can_restore else RESTORE_DISABLED)}
+    return {
+        "create": not blocked_reason,
+        "delete": not blocked_reason,
+        "restore": not blocked_reason and can_restore,
+        "blocked_reason": blocked_reason,
+        "restore_reason": blocked_reason or ("" if can_restore else RESTORE_DISABLED),
+    }
 
 
 def capture_backup_journal(event_journal):
@@ -65,12 +69,17 @@ class AdmittedCollectionRequest:
 def admit_collection_request(kind, *, require_snapshot: bool = False) -> AdmittedCollectionRequest:
     """轻量纯内存准入：先验查询参数、必填 snapshot_ref、票据存活与精确 scope，通过后再扫维护日志或开事务；
     日志续页在此只解析一次暂存票并直接带出暂存窗口。"""
-    arguments = single_value_arguments(QUERY_FIELDS, message="筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。")
+    arguments = single_value_arguments(
+        QUERY_FIELDS, message="筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。"
+    )
     token = arguments.get("snapshot_ref")
     if (require_snapshot or token is not None) and not token:
         raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
     query = query_input(arguments, kind)
-    scope = {"kind": "system." + kind, **{key: value for key, value in query.items() if key not in ("page", "page_size")}}
+    scope = {
+        "kind": "system." + kind,
+        **{key: value for key, value in query.items() if key not in ("page", "page_size")},
+    }
     scope_text = content_text(scope)
     binding = None
     log_window = None
@@ -87,14 +96,25 @@ def admit_collection_request(kind, *, require_snapshot: bool = False) -> Admitte
 
 
 def collection(kind, *, admitted: AdmittedCollectionRequest, event_journal=None, journal_records=None):
-    query, scope, scope_text, token, binding = admitted.query, admitted.scope, admitted.scope_text, admitted.token, admitted.binding
+    query, scope, scope_text, token, binding = (
+        admitted.query,
+        admitted.scope,
+        admitted.scope_text,
+        admitted.token,
+        admitted.binding,
+    )
     if admitted.log_window is not None:
         rows, sources, snapshot = admitted.log_window
         return rows, sources, query, snapshot
     as_of = binding.as_of if binding is not None else current_snapshot_time()
     if kind == "backups":
-        rows, sources = maintenance_records(g.db, current_app.config["BACKUP_DIR"], event_journal,
-                                            journal_records=journal_records, record_kind=query["record_kind"])
+        rows, sources = maintenance_records(
+            g.db,
+            current_app.config["BACKUP_DIR"],
+            event_journal,
+            journal_records=journal_records,
+            record_kind=query["record_kind"],
+        )
     else:
         rows, sources = log_records(g.db, current_app.config["LOG_DIR"], current_app.logger)
     filtered = filter_records(rows, query)
@@ -125,23 +145,28 @@ def system_collection(kind):
     pages = page_count(count, size)
     if page > pages:
         raise WorkbenchCommandRejected("invalid_input", "翻页位置已失效，请回到第 1 页重新查询。", 400)
-    page_rows = rows[(page - 1) * size:page * size]
+    page_rows = rows[(page - 1) * size : page * size]
     if kind == "backups":
         public = []
         for row in page_rows:
             item = {key: value for key, value in row.items() if not key.startswith("_")}
             if row["record_kind"] == "backup_file":
-                reference = issue_context("backup", {"filename": row["filename"], "signature": row["_signature"]}, database=database)
+                reference = issue_context(
+                    "backup", {"filename": row["filename"], "signature": row["_signature"]}, database=database
+                )
                 item["backup_ref"] = reference
                 item["write_context"] = {"write_token": issue_context("file", reference, database=database)}
             public.append(item)
     else:
         public = page_rows
-    data = {"rows": public, "page": {"number": page, "size": size, "total": count, "pages": pages},
-            "sources": sources}
+    data = {"rows": public, "page": {"number": page, "size": size, "total": count, "pages": pages}, "sources": sources}
     if kind == "backups":
-        data.update({"capabilities": capabilities,
-                     "create_context": {"write_token": issue_context("create", {}, database=database)}})
+        data.update(
+            {
+                "capabilities": capabilities,
+                "create_context": {"write_token": issue_context("create", {}, database=database)},
+            }
+        )
     return query_success(data, snapshot)
 
 
@@ -151,8 +176,13 @@ def system_config_read():
         raise WorkbenchCommandRejected("invalid_input", "读取设置不需要筛选条件。请刷新页面后重试。", 400)
     as_of = current_snapshot_time()
     with TransactionManager(g.db).transaction():
-        data, fingerprint = SystemConfigWorkspace(g.db, current_app.logger, current_app.config["BACKUP_KEEP_DAYS"]).snapshot()
-    data["stored_values"] = {key: public_system_text(value, 256) if value is not None else None for key, value in data["stored_values"].items()}
+        data, fingerprint = SystemConfigWorkspace(
+            g.db, current_app.logger, current_app.config["BACKUP_KEEP_DAYS"]
+        ).snapshot()
+    data["stored_values"] = {
+        key: public_system_text(value, 256) if value is not None else None
+        for key, value in data["stored_values"].items()
+    }
     database = read_journal(journal().readiness, purpose="read").database_scope
     data["write_context"] = {"write_token": issue_context("config", fingerprint, database=database)}
     return query_payload(data, as_of)

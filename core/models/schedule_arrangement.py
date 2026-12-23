@@ -44,7 +44,11 @@ class SchedulePointEvidence:
     def matches(self, row: ValidatedScheduleRow) -> bool:
         """见证与这条自制安排完全吻合：同一工序、同一设备人员，起止都落在见证时刻。"""
         return row.source == SourceType.INTERNAL.value and (
-            row.op_id, row.start_time, row.end_time, row.machine_id, row.operator_id
+            row.op_id,
+            row.start_time,
+            row.end_time,
+            row.machine_id,
+            row.operator_id,
         ) == (self.op_id, self.at, self.at, self.machine_id, self.operator_id)
 
 
@@ -187,7 +191,9 @@ def admit_schedule_rows(parsed: ParsedScheduleRows, point_proven: Callable[[int]
         if row.start_time == row.end_time and not point_proven(k):
             position = parsed.positions[k]
             identity = _result_identity(row, index=position)
-            errors.append((position, f"{identity}: start_time must be earlier than end_time without verified point evidence"))
+            errors.append(
+                (position, f"{identity}: start_time must be earlier than end_time without verified point evidence")
+            )
             continue
         op_id = row.op_id
         if op_id in scheduled_op_ids:

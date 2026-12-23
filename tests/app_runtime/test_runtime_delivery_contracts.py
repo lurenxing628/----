@@ -262,7 +262,9 @@ def _make_lock_deps(tmp_path: Path, events: List[str], *, prelaunch_log_dir: Pat
     )
 
 
-def test_same_db_exclusive_lock_blocks_second_instance_and_invalid_pid_fails_closed(tmp_path: Path, monkeypatch) -> None:
+def test_same_db_exclusive_lock_blocks_second_instance_and_invalid_pid_fails_closed(
+    tmp_path: Path, monkeypatch
+) -> None:
     db = tmp_path / "shared" / "db" / "aps.db"
     logs1 = tmp_path / "inst1-logs"
     logs2 = tmp_path / "inst2-logs"
@@ -319,7 +321,9 @@ def test_same_db_exclusive_lock_blocks_second_instance_and_invalid_pid_fails_clo
 
 
 @pytest.mark.parametrize("delta,keyword", [(-1, "低于当前程序支持版本"), (1, "高于当前程序支持版本")])
-def test_app_main_rejects_incompatible_schema_version_and_releases_locks(tmp_path: Path, monkeypatch, delta: int, keyword: str) -> None:
+def test_app_main_rejects_incompatible_schema_version_and_releases_locks(
+    tmp_path: Path, monkeypatch, delta: int, keyword: str
+) -> None:
     runtime_dir = tmp_path / "runtime"
     runtime_dir.mkdir()
     anchor = runtime_dir / "app.py"
@@ -496,12 +500,23 @@ def test_local_http_clients_bypass_system_proxy_for_loopback(tmp_path: Path, mon
 
         base = f"http://127.0.0.1:{app_srv.server_port}"
         assert probe_runtime_health_result(base, timeout_s=2.0).ok
-        assert _request_runtime_shutdown(
-            {"host": "127.0.0.1", "port": app_srv.server_port, "shutdown_token": "tok-123", "runtime_dir": str(tmp_path)}
-        ) is True
+        assert (
+            _request_runtime_shutdown(
+                {
+                    "host": "127.0.0.1",
+                    "port": app_srv.server_port,
+                    "shutdown_token": "tok-123",
+                    "runtime_dir": str(tmp_path),
+                }
+            )
+            is True
+        )
         assert SampleClient(base, timeout=2.0).get("/api/workbench/v1/ping") == {"pong": True}
         assert json.loads(validate_dist_exe._http_get_text(base + "/system/health", timeout=2.0))["status"] == "ok"
-        assert validate_dist_exe._http_get_bytes(base + "/static/workbench/app/main.js", timeout=2.0) == b"console.log('ok');"
+        assert (
+            validate_dist_exe._http_get_bytes(base + "/static/workbench/app/main.js", timeout=2.0)
+            == b"console.log('ok');"
+        )
         assert validate_dist_exe._http_get_page(base + "/retired", timeout=2.0)[:2] == (404, "not found")
         assert proxy_hits == []
         assert len(app_hits) == 6

@@ -24,8 +24,16 @@ from .resource_streaming import measure_streamed
 from .resource_summary import resource_summary
 
 _DISPLAY_SEGMENT_FIELDS = (
-    "row_ref", "start", "end", "machine", "operator", "supplier",
-    "source", "retention_reason", "data_gaps", "occupied_segments",
+    "row_ref",
+    "start",
+    "end",
+    "machine",
+    "operator",
+    "supplier",
+    "source",
+    "retention_reason",
+    "data_gaps",
+    "occupied_segments",
 )
 _IDENTITY_KINDS = ("machine", "operator", "supplier")
 
@@ -44,8 +52,7 @@ def build_operation_catalog_rows(facts, refs, disposition, *, standard_efforts) 
         saved_id = operation["machine_id"]
         saved_ref = facts.entity_ref("machine", saved_id) if saved_id is not None else None
         saved_machine = (
-            {"ref": saved_ref, "label": facts.related("Machines", saved_id)["name"]}
-            if saved_id is not None else None
+            {"ref": saved_ref, "label": facts.related("Machines", saved_id)["name"]} if saved_id is not None else None
         )
         execution = facts.execution[ref]
         disp = disposition[ref]
@@ -64,18 +71,26 @@ def build_operation_catalog_rows(facts, refs, disposition, *, standard_efforts) 
             "disposition": {"status": disp["status"], "issues": disp["issues"]},
             "execution_constraints": {
                 key: execution[key]
-                for key in ("execution_state", "known_completed_quantity", "remaining_quantity",
-                            "data_quality", "first_actual_start", "confirmed_finish")
+                for key in (
+                    "execution_state",
+                    "known_completed_quantity",
+                    "remaining_quantity",
+                    "data_quality",
+                    "first_actual_start",
+                    "confirmed_finish",
+                )
             },
         }
-        rows.append({
-            "operation_ref": ref,
-            "batch_ref": labels["batch_ref"],
-            "batch_label": labels["batch_label"],
-            "sequence": labels["sequence"],
-            "saved_machine_ref": saved_ref,
-            "label": label_dict,
-        })
+        rows.append(
+            {
+                "operation_ref": ref,
+                "batch_ref": labels["batch_ref"],
+                "batch_label": labels["batch_label"],
+                "sequence": labels["sequence"],
+                "saved_machine_ref": saved_ref,
+                "label": label_dict,
+            }
+        )
     return rows
 
 
@@ -96,20 +111,23 @@ def build_side_batch_rows(side_key: str, batch_refs, delivery_items, selected_ta
         detail = {"delivery": item, "task_bounds_us": _task_bounds_us(batch_tasks, intervals) if batch_tasks else None}
         if side_key != "official":
             detail["last_operations"] = last_operations(item, batch_tasks)
-        rows.append({
-            "side_key": side_key,
-            "batch_ref": ref,
-            "batch_label": item["batch_id"],
-            "status": item["completion_state"],
-            "deferred_count": item["deferred_operation_count"] or 0,
-            "unplanned_count": item["ordinary_unscheduled_operation_count"] or 0,
-            "detail": detail,
-        })
+        rows.append(
+            {
+                "side_key": side_key,
+                "batch_ref": ref,
+                "batch_label": item["batch_id"],
+                "status": item["completion_state"],
+                "deferred_count": item["deferred_operation_count"] or 0,
+                "unplanned_count": item["ordinary_unscheduled_operation_count"] or 0,
+                "detail": detail,
+            }
+        )
     return rows
 
 
-def build_side_operation_rows(side_key: str, refs, arrangements, intervals, prep_rows,
-                              deferred_refs, remaining_refs) -> List[Dict[str, Any]]:
+def build_side_operation_rows(
+    side_key: str, refs, arrangements, intervals, prep_rows, deferred_refs, remaining_refs
+) -> List[Dict[str, Any]]:
     """``arrangements`` maps each operation to its one arranged task (``by_operation``). An arranged row keeps its
     comparison keys as columns (``resource_identity_token`` and the source) and every machine and operator it
     occupies, the row's own and its occupied segments'."""
@@ -119,37 +137,49 @@ def build_side_operation_rows(side_key: str, refs, arrangements, intervals, prep
         task = arrangements.get(ref)
         prep = prep_by_ref[ref]
         if task is not None:
-            seg = {**{k: task[k] for k in _DISPLAY_SEGMENT_FIELDS},
-                   **{k: task[k] for k in ("event_kind", "occupies_resources") if k in task}}
+            seg = {
+                **{k: task[k] for k in _DISPLAY_SEGMENT_FIELDS},
+                **{k: task[k] for k in ("event_kind", "occupies_resources") if k in task},
+            }
             span = intervals[seg["row_ref"]]
             start_us, end_us = datetime_to_us(span[0]), datetime_to_us(span[1])
             seg["duration_seconds"] = (end_us - start_us) / 1_000_000.0
-            comparison = {**{kind + "_identity": resource_identity_token(seg, kind) for kind in _IDENTITY_KINDS},
-                          "source": seg["source"]}
-            res_refs = sorted({seg[kind]["ref"] for kind in ("machine", "operator") if seg[kind] is not None}
-                              | {segment[kind]["ref"] for segment in seg["occupied_segments"]
-                                 for kind in ("machine", "operator") if segment[kind] is not None})
+            comparison = {
+                **{kind + "_identity": resource_identity_token(seg, kind) for kind in _IDENTITY_KINDS},
+                "source": seg["source"],
+            }
+            res_refs = sorted(
+                {seg[kind]["ref"] for kind in ("machine", "operator") if seg[kind] is not None}
+                | {
+                    segment[kind]["ref"]
+                    for segment in seg["occupied_segments"]
+                    for kind in ("machine", "operator")
+                    if segment[kind] is not None
+                }
+            )
             arrangement = {"segment": seg, "bounds_us": _task_bounds_us((seg,), intervals)}
         else:
             start_us = end_us = arrangement = None
             comparison = dict.fromkeys([kind + "_identity" for kind in _IDENTITY_KINDS] + ["source"])
             res_refs = []
-        rows.append({
-            "side_key": side_key,
-            "operation_ref": ref,
-            "arranged": 1 if task is not None else 0,
-            "deferred": 1 if ref in deferred_refs else 0,
-            "allocation_state": prep["allocation_state"],
-            "is_remaining": 1 if ref in remaining_refs else 0,
-            "start_us": start_us,
-            "end_us": end_us,
-            **comparison,
-            "resource_refs": res_refs,
-            "setup_us": prep["setup_standard_us"],
-            "required_us": prep["required_standard_us"],
-            "arrangement": arrangement,
-            "preparation": {k: v for k, v in prep.items() if k not in ("operation_ref", "arranged")},
-        })
+        rows.append(
+            {
+                "side_key": side_key,
+                "operation_ref": ref,
+                "arranged": 1 if task is not None else 0,
+                "deferred": 1 if ref in deferred_refs else 0,
+                "allocation_state": prep["allocation_state"],
+                "is_remaining": 1 if ref in remaining_refs else 0,
+                "start_us": start_us,
+                "end_us": end_us,
+                **comparison,
+                "resource_refs": res_refs,
+                "setup_us": prep["setup_standard_us"],
+                "required_us": prep["required_standard_us"],
+                "arrangement": arrangement,
+                "preparation": {k: v for k, v in prep.items() if k not in ("operation_ref", "arranged")},
+            }
+        )
     return rows
 
 
@@ -167,8 +197,16 @@ def _view_signature(tasks, start: datetime, end: datetime, intervals):
     )
 
 
-def _side_indexes(archived_cal, tasks_by_view, intervals, actual_refs, available: bool, start: datetime,
-                  end: datetime, budget: OccupancyBudget) -> Dict[str, ResourceTaskIndex]:
+def _side_indexes(
+    archived_cal,
+    tasks_by_view,
+    intervals,
+    actual_refs,
+    available: bool,
+    start: datetime,
+    end: datetime,
+    budget: OccupancyBudget,
+) -> Dict[str, ResourceTaskIndex]:
     """Deduplicated ``ResourceTaskIndex`` per view on one side: views with identical in-window occupying rows share one
     index and one measured window fold."""
     by_sig: Dict[Any, ResourceTaskIndex] = {}
@@ -179,8 +217,14 @@ def _side_indexes(archived_cal, tasks_by_view, intervals, actual_refs, available
         idx = by_sig.get(sig)
         if idx is None:
             idx = ResourceTaskIndex(
-                tasks, start, end, calendar=archived_cal, cross_window=True,
-                work_available=available, task_intervals=intervals, actual_occupancy_refs=actual_refs,
+                tasks,
+                start,
+                end,
+                calendar=archived_cal,
+                cross_window=True,
+                work_available=available,
+                task_intervals=intervals,
+                actual_occupancy_refs=actual_refs,
                 budget=budget,
             )
             by_sig[sig] = idx
@@ -188,8 +232,9 @@ def _side_indexes(archived_cal, tasks_by_view, intervals, actual_refs, available
     return view_index
 
 
-def _assemble_side_cohorts(view_index: Dict[str, ResourceTaskIndex], available: bool, modes, off_res, cand_res,
-                           rows_by_pair):
+def _assemble_side_cohorts(
+    view_index: Dict[str, ResourceTaskIndex], available: bool, modes, off_res, cand_res, rows_by_pair
+):
     """One side's default-window cohorts (``{mode}:{view}``) assembled from the shared cohort window rows."""
     cohorts = {}
     for view in RUN_RESOURCE_VIEW_VALUES:
@@ -216,8 +261,9 @@ def _assemble_side_cohorts(view_index: Dict[str, ResourceTaskIndex], available: 
     return cohorts
 
 
-def precompute_default_resource_cohorts(archived_cal: ArchivedCalendar, context_resources, start: datetime,
-                                        end: datetime, official_pack, candidate_packs):
+def precompute_default_resource_cohorts(
+    archived_cal: ArchivedCalendar, context_resources, start: datetime, end: datetime, official_pack, candidate_packs
+):
     """The official side's and each candidate's default-window cohorts on the admitted calendar ``archived_cal``;
     deduplicated across same-side identical views and streamed through one shared ``measure_streamed`` pass."""
     cand_res, off_res = {}, {}
@@ -225,22 +271,37 @@ def precompute_default_resource_cohorts(archived_cal: ArchivedCalendar, context_
         # 与读取侧 DecisionSource.resource_catalog 同一份目录：同次候选比较只含各候选，正式计划比较再加正式侧。
         pools = [pack["resource_views"][view]["resources"] for pack in candidate_packs]
         cand_res[view] = resource_catalog(pools, context_resources)
-        off_res[view] = resource_catalog(pools + [official_pack["resource_views"][view]["resources"]], context_resources)
+        off_res[view] = resource_catalog(
+            pools + [official_pack["resource_views"][view]["resources"]], context_resources
+        )
     all_res = {r["ref"]: r for v in RUN_RESOURCE_VIEW_VALUES for r in off_res[v]}
     budget = OccupancyBudget()
-    norm_cals = {resource["ref"]: ResourceCalendar(calendar["days"])
-                 for resource, calendar in archived_cal.project(list(all_res.values()), start, end,
-                                                                need_pieces=False).resources}
+    norm_cals = {
+        resource["ref"]: ResourceCalendar(calendar["days"])
+        for resource, calendar in archived_cal.project(list(all_res.values()), start, end, need_pieces=False).resources
+    }
     official_indexes = _side_indexes(
-        archived_cal, official_pack["tasks_by_view"], official_pack["intervals"],
-        official_pack["actual_refs"], official_pack["available"], start, end, budget,
+        archived_cal,
+        official_pack["tasks_by_view"],
+        official_pack["intervals"],
+        official_pack["actual_refs"],
+        official_pack["available"],
+        start,
+        end,
+        budget,
     )
     candidate_indexes = [
         (
             pack["candidate_ref"],
             _side_indexes(
-                archived_cal, pack["tasks_by_view"], pack["intervals"],
-                pack["actual_refs"], True, start, end, budget,
+                archived_cal,
+                pack["tasks_by_view"],
+                pack["intervals"],
+                pack["actual_refs"],
+                True,
+                start,
+                end,
+                budget,
             ),
         )
         for pack in candidate_packs

@@ -113,9 +113,13 @@ def _task_needs(capture, tasks) -> _TaskNeeds:
             start = task["start_time"]
             if start < task["end_time"] and start < earliest:
                 earliest = start
-        downtimes = downtimes or planned_machine_span(
-            task["source"], task["machine_id"], task["start_time"], task["end_time"], completed=completed
-        ) is not None
+        downtimes = (
+            downtimes
+            or planned_machine_span(
+                task["source"], task["machine_id"], task["start_time"], task["end_time"], completed=completed
+            )
+            is not None
+        )
     return _TaskNeeds(work_calendar, downtimes, earliest)
 
 
@@ -184,8 +188,12 @@ def read_admission_facts(
     chassis_batch_ids = facts.capture.active_chassis_batch_ids(live_version or 0)
     if live_version != official_version(archived):
         return _stale_admission(
-            _BASELINE_CHANGED, facts, live_version=live_version or 0, selected=selected,
-            chassis_batch_ids=chassis_batch_ids, matched=False,
+            _BASELINE_CHANGED,
+            facts,
+            live_version=live_version or 0,
+            selected=selected,
+            chassis_batch_ids=chassis_batch_ids,
+            matched=False,
         ), []
     try:
         matched = facts.capture.matches_recorded(capture["revisions"])
@@ -195,8 +203,12 @@ def read_admission_facts(
     baseline = official_baseline(facts.capture)
     if not same(baseline, archived.baseline):
         return _stale_admission(
-            _BASELINE_CHANGED, facts, live_version=live_version or 0, selected=selected,
-            chassis_batch_ids=chassis_batch_ids, matched=matched,
+            _BASELINE_CHANGED,
+            facts,
+            live_version=live_version or 0,
+            selected=selected,
+            chassis_batch_ids=chassis_batch_ids,
+            matched=matched,
         ), []
     tasks = load_tasks()
     if not matched and not same_work_scope(
@@ -213,15 +225,22 @@ def read_admission_facts(
         ready_check=capture["input"].settings["ready_check"],
     ):
         return _stale_admission(
-            _STALE_FACTS_MESSAGE, facts, live_version=live_version or 0, selected=selected,
-            chassis_batch_ids=chassis_batch_ids, matched=False,
+            _STALE_FACTS_MESSAGE,
+            facts,
+            live_version=live_version or 0,
+            selected=selected,
+            chassis_batch_ids=chassis_batch_ids,
+            matched=False,
         ), []
     closeout_by_batch = closeout_scope(facts.capture.table("BatchOperations"), selected, chassis_batch_ids)
     facts.materialize_preflight()
     needs = _task_needs(capture, tasks)
-    facts.capture.materialize((
-        *(CAPTURE_CALENDAR_TABLES if needs.work_calendar else ()), *(("MachineDowntimes",) if needs.downtimes else ()),
-    ))
+    facts.capture.materialize(
+        (
+            *(CAPTURE_CALENDAR_TABLES if needs.work_calendar else ()),
+            *(("MachineDowntimes",) if needs.downtimes else ()),
+        )
+    )
     if matched:
         execution = archived.execution_archive
         facts.materialize_ledger_facts(operation_refs=execution.by_ref, resource_refs=execution.resource_refs())
@@ -325,9 +344,19 @@ def _require_official_baseline(baseline, projections):
     identity = projections.plan_identity
     if baseline["version"] is None:
         if identity is not None:
-            raise CandidateAdoptionBlocked("empty_baseline_inconsistent", "系统里还没有正式计划，但报工记录上挂着计划编号，对不上，不能采用。请联系维护人员核对。")
+            raise CandidateAdoptionBlocked(
+                "empty_baseline_inconsistent",
+                "系统里还没有正式计划，但报工记录上挂着计划编号，对不上，不能采用。请联系维护人员核对。",
+            )
         return
-    if (not isinstance(identity, dict) or identity.get("plan_ref") != baseline["plan_ref"]
-            or identity.get("version") != baseline["version"] or identity.get("kind") != "official"
-            or identity.get("is_current_official") is not True or identity.get("completeness") != "complete"):
-        raise CandidateAdoptionBlocked("baseline_not_current_official", "排产时对照的那份计划已经不是当前正式计划，不能采用。请重新做排产检查。")
+    if (
+        not isinstance(identity, dict)
+        or identity.get("plan_ref") != baseline["plan_ref"]
+        or identity.get("version") != baseline["version"]
+        or identity.get("kind") != "official"
+        or identity.get("is_current_official") is not True
+        or identity.get("completeness") != "complete"
+    ):
+        raise CandidateAdoptionBlocked(
+            "baseline_not_current_official", "排产时对照的那份计划已经不是当前正式计划，不能采用。请重新做排产检查。"
+        )

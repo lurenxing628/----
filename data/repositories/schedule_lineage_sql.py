@@ -25,14 +25,19 @@ _PLANNED_BASIS_ROW = planned_basis_row_predicate("")
 
 def is_planned_basis_row(row: Mapping[str, Any]) -> bool:
     """已读出的排程行 ``row`` 自身就是计划基准行：与 ``planned_basis_row_predicate`` 同一条件、同一组枚举值。"""
-    return (row["basis_kind"] == ScheduleBasisKind.PLANNED.value
-            and row["retention_reason"] != RetentionReason.WIP_CONTINUATION.value)
+    return (
+        row["basis_kind"] == ScheduleBasisKind.PLANNED.value
+        and row["retention_reason"] != RetentionReason.WIP_CONTINUATION.value
+    )
 
 
 def latest_planned_row_id_sql(operation_ref_sql: str) -> str:
     return (
-        "SELECT id FROM Schedule WHERE operation_ref = " + operation_ref_sql
-        + " AND " + _PLANNED_BASIS_ROW + " AND version <= ? ORDER BY version DESC LIMIT 1"
+        "SELECT id FROM Schedule WHERE operation_ref = "
+        + operation_ref_sql
+        + " AND "
+        + _PLANNED_BASIS_ROW
+        + " AND version <= ? ORDER BY version DESC LIMIT 1"
     )
 
 
@@ -40,8 +45,11 @@ def has_planned_basis_sql(operation_ref_sql: str) -> str:
     """判断工序在 ``version <= ?`` 是否存在计划基准行（保留 ``LIMIT 1`` 防止全历史 ``LIST SUBQUERY``，
     不写无效 ``ORDER BY``）。参数 1 个：(version,)。"""
     return (
-        "SELECT 1 FROM Schedule WHERE operation_ref = " + operation_ref_sql
-        + " AND " + _PLANNED_BASIS_ROW + " AND version <= ? LIMIT 1"
+        "SELECT 1 FROM Schedule WHERE operation_ref = "
+        + operation_ref_sql
+        + " AND "
+        + _PLANNED_BASIS_ROW
+        + " AND version <= ? LIMIT 1"
     )
 
 
@@ -56,6 +64,7 @@ def planned_basis_join_sql() -> str:
 
 def last_appearance_row_id_sql(operation_ref_sql: str) -> str:
     return (
-        "SELECT id FROM Schedule WHERE operation_ref = " + operation_ref_sql
+        "SELECT id FROM Schedule WHERE operation_ref = "
+        + operation_ref_sql
         + " AND version <= ? ORDER BY version DESC LIMIT 1"
     )

@@ -30,12 +30,21 @@ class ResourceRelationRequest:
 
     def __post_init__(self):
         if type(self.relation) is not str or self.relation not in RELATION_KINDS:
-            raise WorkbenchCommandRejected("invalid_input", "关联类型填得不对，列表没有打开。请选择设备、人员或供应商。", 400)
+            raise WorkbenchCommandRejected(
+                "invalid_input", "关联类型填得不对，列表没有打开。请选择设备、人员或供应商。", 400
+            )
         ResourcePageRequest(RELATION_KINDS[self.relation], query=self.query, number=self.number, size=self.size)
 
     def scope(self, parent_ref):
-        return {"kind": "op_type_relations", "parent_ref": parent_ref, "relation": self.relation,
-                "query": self.query, "size": self.size, "sort": "business_code", "direction": "asc"}
+        return {
+            "kind": "op_type_relations",
+            "parent_ref": parent_ref,
+            "relation": self.relation,
+            "query": self.query,
+            "size": self.size,
+            "sort": "business_code",
+            "direction": "asc",
+        }
 
 
 class WorkbenchResourceRelationService:
@@ -45,13 +54,19 @@ class WorkbenchResourceRelationService:
 
     def _parent(self, kind, ref, relation):
         if kind != "op_type":
-            raise WorkbenchCommandRejected("entity_not_found", "这个工种记录已失效，列表没有打开。请从工种列表重新选择。", 404)
+            raise WorkbenchCommandRejected(
+                "entity_not_found", "这个工种记录已失效，列表没有打开。请从工种列表重新选择。", 404
+            )
         parent = self.repo.parent(ref) if is_ref(ref) else None
         if parent is None:
             raise WorkbenchCommandRejected("entity_not_found", "这个工种已经删除了。请从工种列表重新选择。", 404)
-        allowed = (("machines", "operators") if supports_source(parent["category"], "internal") else ()) + (("suppliers",) if supports_source(parent["category"], "external") else ())
+        allowed = (("machines", "operators") if supports_source(parent["category"], "internal") else ()) + (
+            ("suppliers",) if supports_source(parent["category"], "external") else ()
+        )
         if relation not in allowed:
-            raise WorkbenchCommandRejected("invalid_input", "这个工种的归属看不了这一类关联，查询范围没有变。请换一个关联类型。", 400)
+            raise WorkbenchCommandRejected(
+                "invalid_input", "这个工种的归属看不了这一类关联，查询范围没有变。请换一个关联类型。", 400
+            )
         identity = WorkbenchEntityIdentity(parent["ref"], "op_type", parent["entity_key"], parent["revision"], True)
         return identity, parent
 
@@ -70,8 +85,7 @@ class WorkbenchResourceRelationService:
 
     @staticmethod
     def _qualifications(records, skills):
-        profiles = [{"operator_id": code, "skills_declared": row["skills_declared"]}
-                    for code, row in records.items()]
+        profiles = [{"operator_id": code, "skills_declared": row["skills_declared"]} for code, row in records.items()]
         return OperatorQualificationService.project_facts(profiles, skills)
 
     def _page(self, parent, query):
@@ -92,11 +106,26 @@ class WorkbenchResourceRelationService:
             for row in facts["authorizations"]:
                 authorizations[row["operator_id"]].append(row)
         entities = [
-            relation_entity(row, query.relation, parent.entity_key, qualifications,
-                            authorizations[row["business_code"]] if query.relation == "operators" else ())
+            relation_entity(
+                row,
+                query.relation,
+                parent.entity_key,
+                qualifications,
+                authorizations[row["business_code"]] if query.relation == "operators" else (),
+            )
             for row in page_rows
         ]
-        return {"parent_ref": parent.ref, "parent_kind": "op_type", "relation": query.relation,
-                "basis": dict(RELATION_BASIS[query.relation]), "entities": entities,
-                "page": {"number": query.number, "size": query.size, "total": total, "pages": pages,
-                         "sort": [{"field": "business_code", "direction": "asc"}]}}
+        return {
+            "parent_ref": parent.ref,
+            "parent_kind": "op_type",
+            "relation": query.relation,
+            "basis": dict(RELATION_BASIS[query.relation]),
+            "entities": entities,
+            "page": {
+                "number": query.number,
+                "size": query.size,
+                "total": total,
+                "pages": pages,
+                "sort": [{"field": "business_code", "direction": "asc"}],
+            },
+        }

@@ -115,8 +115,10 @@ class ReportResourceValidator:
             if operator_id not in self._skills_loaded:
                 self._read_skills(sorted(self._pending_operators(self._skills_loaded) | {operator_id}))
             self.operator_qualifications.update(
-                OperatorQualificationService.project_facts(self._skill_profiles[operator_id],
-                                                           self._skill_rows.get(operator_id, [])))
+                OperatorQualificationService.project_facts(
+                    self._skill_profiles[operator_id], self._skill_rows.get(operator_id, [])
+                )
+            )
         return self.operator_qualifications[operator_id]
 
     def _authorized_pairs_for(self, operator_id):
@@ -150,8 +152,16 @@ class ReportResourceValidator:
             )
         return entity.entity_key
 
-    def validate(self, operation, values, *, temporary_cover: bool, grant_permission: bool,
-                 previous: Optional[Mapping[str, Any]], from_file: bool) -> Optional[MachineGrant]:
+    def validate(
+        self,
+        operation,
+        values,
+        *,
+        temporary_cover: bool,
+        grant_permission: bool,
+        previous: Optional[Mapping[str, Any]],
+        from_file: bool,
+    ) -> Optional[MachineGrant]:
         """Check a report's ``values`` and its ``temporary_cover`` flag; ``previous`` is the report's latest revision
         for a supplement or correction, None for a new report.
 
@@ -163,17 +173,27 @@ class ReportResourceValidator:
         # An existing report is evidence for its original actual resources, interval and cover. Maintaining
         # quantity/hours/remark must retain their permanent identities, but must not reapply today's capabilities,
         # current active status, or permissions.
-        if previous is not None and temporary_cover == previous["temporary_cover"] and all(
-                values[field] == previous["values"][field] for field in _ACTUAL_EVIDENCE):
+        if (
+            previous is not None
+            and temporary_cover == previous["temporary_cover"]
+            and all(values[field] == previous["values"][field] for field in _ACTUAL_EVIDENCE)
+        ):
             self.resolve(values["actual_machine_ref"], "machine")
             self.resolve(values["actual_operator_ref"], "operator")
             return None  # Historical validation never fills the current-qualification cache.
         machine_changed = previous is None or values["actual_machine_ref"] != previous["values"]["actual_machine_ref"]
-        operator_changed = previous is None or values["actual_operator_ref"] != previous["values"]["actual_operator_ref"]
+        operator_changed = (
+            previous is None or values["actual_operator_ref"] != previous["values"]["actual_operator_ref"]
+        )
         machine = self.resolve(values["actual_machine_ref"], "machine", require_recordable_now=machine_changed)
         operator = self.resolve(values["actual_operator_ref"], "operator", require_recordable_now=operator_changed)
-        key = (operation["source"], operation["op_type_id"], values["actual_machine_ref"], values["actual_operator_ref"],
-               temporary_cover)
+        key = (
+            operation["source"],
+            operation["op_type_id"],
+            values["actual_machine_ref"],
+            values["actual_operator_ref"],
+            temporary_cover,
+        )
         if key in self.checked:
             return None
         work_type = operation["op_type_id"]
@@ -181,13 +201,23 @@ class ReportResourceValidator:
             reject("填的设备工种和这道工序对不上。请到资料总览核对设备工种。", "constraint_conflict", 409)
         skills = None if operator is None else self._qualification(operator)
         if operator is not None and not has_work_type_qualification(skills, work_type):
-            reject(f"人员“{operator}”登记的技能里没有这道工序的工种“{work_type or '未填写'}”。请换人，或先核对技能登记。",
-                   "constraint_conflict", 409)
-        if (operator is not None and machine is not None
-                and not has_machine_authorization(self._authorized_pairs_for(operator), operator, machine)):
+            reject(
+                f"人员“{operator}”登记的技能里没有这道工序的工种“{work_type or '未填写'}”。请换人，或先核对技能登记。",
+                "constraint_conflict",
+                409,
+            )
+        if (
+            operator is not None
+            and machine is not None
+            and not has_machine_authorization(self._authorized_pairs_for(operator), operator, machine)
+        ):
             if skills is None:
-                reject(f"人员“{operator}”还没有设备“{machine}”的操作授权，也没有登记技能。"
-                       "请先在人员或设备资料里维护技能或授权，再来报工。", "constraint_conflict", 409)
+                reject(
+                    f"人员“{operator}”还没有设备“{machine}”的操作授权，也没有登记技能。"
+                    "请先在人员或设备资料里维护技能或授权，再来报工。",
+                    "constraint_conflict",
+                    409,
+                )
             if temporary_cover:
                 return None
             if grant_permission:
@@ -197,8 +227,12 @@ class ReportResourceValidator:
                 if from_file
                 else "可以选择「仅本次临时顶班」，或「永久加入授权并提交」；也可以先到人员或设备资料里加授权。"
             )
-            reject(f"人员“{operator}”的技能能做这道工序，但还没有设备“{machine}”的操作授权。" + guidance,
-                   "operator_machine_not_authorized", 409, fields=("actual_operator_ref", "actual_machine_ref"))
+            reject(
+                f"人员“{operator}”的技能能做这道工序，但还没有设备“{machine}”的操作授权。" + guidance,
+                "operator_machine_not_authorized",
+                409,
+                fields=("actual_operator_ref", "actual_machine_ref"),
+            )
         if temporary_cover:
             # 顶班记的是当时缺授权临时顶的班：原顶班报工没换设备人员，之后加了授权也还是那次顶班，不进缓存。
             if previous is not None and previous["temporary_cover"] and keeps_actual_pair(values, previous):

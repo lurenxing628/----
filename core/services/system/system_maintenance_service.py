@@ -124,7 +124,11 @@ class SystemMaintenanceService:
         )
         job_states: Dict[str, SystemJobState] = (
             {item.job_key: item for item in job_repo.list_all()}
-            if (active_backup_cfg is not None or active_backup_cleanup_cfg is not None or active_log_cleanup_cfg is not None)
+            if (
+                active_backup_cfg is not None
+                or active_backup_cleanup_cfg is not None
+                or active_log_cleanup_cfg is not None
+            )
             else {}
         )
         backup_due = active_backup_cfg is not None and cls._is_due(
@@ -161,11 +165,15 @@ class SystemMaintenanceService:
     @staticmethod
     def _log_config_errors(plan: _MaintenancePlan, logger) -> None:
         if plan.backup_cfg_error is not None:
-            safe_log(logger, "error", f"自动备份配置无效，已跳过本轮自动备份并暂停本轮自动清理备份：{plan.backup_cfg_error}")
+            safe_log(
+                logger, "error", f"自动备份配置无效，已跳过本轮自动备份并暂停本轮自动清理备份：{plan.backup_cfg_error}"
+            )
         if plan.backup_cleanup_cfg_error is not None:
             safe_log(logger, "error", f"自动清理备份配置无效，已跳过本轮自动清理备份：{plan.backup_cleanup_cfg_error}")
         if plan.log_cleanup_cfg_error is not None:
-            safe_log(logger, "error", f"自动清理操作日志配置无效，已跳过本轮自动清理操作日志：{plan.log_cleanup_cfg_error}")
+            safe_log(
+                logger, "error", f"自动清理操作日志配置无效，已跳过本轮自动清理操作日志：{plan.log_cleanup_cfg_error}"
+            )
 
     @staticmethod
     def _log_backup_cleanup_paused(logger) -> None:

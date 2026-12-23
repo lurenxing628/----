@@ -16,10 +16,14 @@ from .write_context import admit_write_context, issue_write_context
 
 
 def _service():
-    return WorkbenchCalibrationAdoptionService(g.db,
+    return WorkbenchCalibrationAdoptionService(
+        g.db,
         integration_enabled=current_app.config.get("WORKBENCH_CALIBRATION_ADOPTION_ENABLED") is True,
-        context_factory=issue_write_context, context_admitter=admit_write_context, clock=wall_clock(current_app),
-        admission=PLAN_READ_SLOTS.slot)
+        context_factory=issue_write_context,
+        context_admitter=admit_write_context,
+        clock=wall_clock(current_app),
+        admission=PLAN_READ_SLOTS.slot,
+    )
 
 
 _REJECTED = "提交的内容不完整或有多余项，还没有采用。请刷新页面后重新填写。"
@@ -32,8 +36,12 @@ def calibration_adoption_preview(suggestion_ref):
         rejecter(_REJECTED)()
     data = _service().preview(suggestion_ref)
     # 采用预览靠写入凭据防并发，没有可回绑的读取快照。
-    return query_success(data, unbound_snapshot(data["generated_at"]), byte_limit=MAX_RESPONSE_BYTES,
-        too_large_message="这次要读的采用明细超过 8 MB，还没有采用。请缩小范围后重试。")
+    return query_success(
+        data,
+        unbound_snapshot(data["generated_at"]),
+        byte_limit=MAX_RESPONSE_BYTES,
+        too_large_message="这次要读的采用明细超过 8 MB，还没有采用。请缩小范围后重试。",
+    )
 
 
 @api_endpoint

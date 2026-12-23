@@ -21,8 +21,17 @@ from web.routes.workbench.reports import register_report_routes
 from web.runtime_host import install_wall_clock
 
 EXPECTED_HEADERS = [
-    "批次", "工序", "计划开始", "实际开始", "开工偏差",
-    "计划结束", "实际结束", "完工偏差", "计划资源", "实际资源", "现场反馈状态",
+    "批次",
+    "工序",
+    "计划开始",
+    "实际开始",
+    "开工偏差",
+    "计划结束",
+    "实际结束",
+    "完工偏差",
+    "计划资源",
+    "实际资源",
+    "现场反馈状态",
 ]
 
 
@@ -92,7 +101,11 @@ def test_report_date_limit_and_execution_review_xlsx_canonical_labels(write_only
         assert [cell.value for cell in ws[1]] == EXPECTED_HEADERS
         assert (ws["I2"].value, ws["J2"].value) == ("一号设备 / 张三", "二号设备 / 李四")
         all_text = "\n".join(
-            str(cell.value) for sheet in wb.worksheets for r in sheet.iter_rows() for cell in r if cell.value is not None
+            str(cell.value)
+            for sheet in wb.worksheets
+            for r in sheet.iter_rows()
+            for cell in r
+            if cell.value is not None
         )
         assert "旧计划资源" not in all_text and "旧实际资源" not in all_text
     finally:
@@ -106,9 +119,9 @@ def test_analytics_cohort_pagination_snapshot_binding_and_correction_history(led
     update_schedule_rows(case.conn, 2, where="op_id = ?", params=(case.op_id,), end_time="2026-09-09T23:59:59.123456")
     case.conn.commit()
 
-    created = case.command(
-        "create", case.task(2, others[0]), case.values(5, remark="initial", report_no="000123")
-    )["data"]["rows"][0]
+    created = case.command("create", case.task(2, others[0]), case.values(5, remark="initial", report_no="000123"))[
+        "data"
+    ]["rows"][0]
     first_report = case.report_projection(created["report_ref"])
     case.command(
         "correct",
@@ -139,7 +152,10 @@ def test_analytics_cohort_pagination_snapshot_binding_and_correction_history(led
     assert detail.status_code == 200 and detail.get_json()["data"]["detail"]["operation"] == page2["data"]["rows"][0]
 
     excluded = client.get(url, query_string={"query": "no-such-op"}).get_json()
-    outside = client.get(f"{url}/operations/{op_ref}", query_string={"query": "no-such-op", "snapshot_ref": excluded["meta"]["snapshot_ref"]})
+    outside = client.get(
+        f"{url}/operations/{op_ref}",
+        query_string={"query": "no-such-op", "snapshot_ref": excluded["meta"]["snapshot_ref"]},
+    )
     assert outside.status_code == 404 and outside.get_json()["error"]["code"] == "entity_not_found"
 
     # 更正历史在 records 列表、详情与 CSV 导出保持一致
@@ -150,7 +166,11 @@ def test_analytics_cohort_pagination_snapshot_binding_and_correction_history(led
 
     rec_export = client.get(
         f"{url}/export",
-        query_string={"topic": "records", "format": "csv", "snapshot_ref": records_list.get_json()["meta"]["snapshot_ref"]},
+        query_string={
+            "topic": "records",
+            "format": "csv",
+            "snapshot_ref": records_list.get_json()["meta"]["snapshot_ref"],
+        },
     )
     assert rec_export.status_code == 200
     csv_rows = list(csv.DictReader(StringIO(rec_export.data.decode("utf-8-sig"))))
@@ -159,11 +179,16 @@ def test_analytics_cohort_pagination_snapshot_binding_and_correction_history(led
     assert case.conn.total_changes == before_changes
 
     # 范围漂移或底层数据变更使旧快照失效（409 snapshot_stale）
-    drift = client.get(url, query_string={"page": 2, "size": 10, "batch_ref": case.ref("batch", "B1"), "snapshot_ref": token})
+    drift = client.get(
+        url, query_string={"page": 2, "size": 10, "batch_ref": case.ref("batch", "B1"), "snapshot_ref": token}
+    )
     assert drift.status_code == 409 and drift.get_json()["error"]["code"] == "snapshot_stale"
     update_schedule_rows(case.conn, 2, where="op_id = ?", params=(case.op_id,), end_time="2026-09-09T23:59:59.234567")
     case.conn.commit()
-    stale = client.get(f"{url}/export", query_string={**dates, "format": "csv", "snapshot_ref": dated.get_json()["meta"]["snapshot_ref"]})
+    stale = client.get(
+        f"{url}/export",
+        query_string={**dates, "format": "csv", "snapshot_ref": dated.get_json()["meta"]["snapshot_ref"]},
+    )
     assert stale.status_code == 409 and stale.get_json()["error"]["code"] == "snapshot_stale"
 
 
@@ -196,7 +221,13 @@ def test_external_frozen_supplier_unassigned_literal_none_and_padded_name_bounda
         [
             {"op_id": case.op_id, "machine_id": "None", "operator_id": "None", "start_time": START, "end_time": END},
             {"op_id": unassigned_op, "machine_id": None, "operator_id": None, "start_time": START, "end_time": END},
-            {"op_id": pad_op, "machine_id": "M1", "operator_id": "O1", "start_time": END, "end_time": "2026-09-09T11:00:00"},
+            {
+                "op_id": pad_op,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": END,
+                "end_time": "2026-09-09T11:00:00",
+            },
             {"op_id": ext_supplied, "machine_id": None, "operator_id": None, "start_time": START, "end_time": END},
             {"op_id": ext_unsupplied, "machine_id": None, "operator_id": None, "start_time": START, "end_time": END},
         ],
@@ -208,10 +239,16 @@ def test_external_frozen_supplier_unassigned_literal_none_and_padded_name_bounda
     case.command(
         "create",
         case.task(2, case.op_id),
-        case.values(10, actual_machine_ref=case.ref("machine", "None"), actual_operator_ref=case.ref("operator", "None")),
+        case.values(
+            10, actual_machine_ref=case.ref("machine", "None"), actual_operator_ref=case.ref("operator", "None")
+        ),
     )
     case.command("create", case.task(2, ext_supplied), case.external_values(10))
-    case.command("create", case.task(2, ext_unsupplied), case.external_values(10, actual_start=END, actual_end="2026-09-09T11:00:00"))
+    case.command(
+        "create",
+        case.task(2, ext_unsupplied),
+        case.external_values(10, actual_start=END, actual_end="2026-09-09T11:00:00"),
+    )
 
     client, url = _make_review_client(case.conn), "/api/workbench/v1/analytics"
     delivery = client.get(url).get_json()["data"]
@@ -221,10 +258,18 @@ def test_external_frozen_supplier_unassigned_literal_none_and_padded_name_bounda
     assert by_label["OP1 / Turning"]["machine_label"] == "Literal None Machine"
     assert by_label["OP-UNASSIGNED / Turning"]["machine_label"] == "未填写"
     assert "OP-PAD /  A " in by_label
-    assert (by_label["OP-EXT-S / 电镀"]["supplier_label"], by_label["OP-EXT-S / 电镀"]["actual_machine_label"]) == ("电镀一厂", "不适用")
-    assert (by_label["OP-EXT-N / 电镀"]["supplier_label"], by_label["OP-EXT-N / 电镀"]["actual_operator_label"]) == (None, "不适用")
+    assert (by_label["OP-EXT-S / 电镀"]["supplier_label"], by_label["OP-EXT-S / 电镀"]["actual_machine_label"]) == (
+        "电镀一厂",
+        "不适用",
+    )
+    assert (by_label["OP-EXT-N / 电镀"]["supplier_label"], by_label["OP-EXT-N / 电镀"]["actual_operator_label"]) == (
+        None,
+        "不适用",
+    )
 
-    unassigned_only = client.get(url, query_string={"resource_type": "machine", "resource_ref": "unassigned"}).get_json()["data"]
+    unassigned_only = client.get(
+        url, query_string={"resource_type": "machine", "resource_ref": "unassigned"}
+    ).get_json()["data"]
     assert [row["operation_label"] for row in unassigned_only["rows"]] == ["OP-UNASSIGNED / Turning"]
 
     machines_rows = client.get(url, query_string={"topic": "machines"}).get_json()["data"]["rows"]

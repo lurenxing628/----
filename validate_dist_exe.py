@@ -55,8 +55,21 @@ _STATIC_BUNDLE_ANCHORS = (
 )
 
 _WORKBENCH_VIEWS = (
-    "dashboard", "process", "batches", "run", "analysis", "gantt", "delay",
-    "field", "fieldgantt", "review", "reports", "calib", "basedata", "system", "trial",
+    "dashboard",
+    "process",
+    "batches",
+    "run",
+    "analysis",
+    "gantt",
+    "delay",
+    "field",
+    "fieldgantt",
+    "review",
+    "reports",
+    "calib",
+    "basedata",
+    "system",
+    "trial",
 )
 _RETIRED_PAGE_PATHS = ("/personnel/", "/equipment/", "/process/", "/scheduler/", "/system/backup")
 
@@ -133,8 +146,11 @@ def _assert_workbench_page(base_url: str, path: str, view: str) -> None:
     status, body, final_url = _http_get_page(base_url + path)
     print(f"[validate] GET {path} -> {status}")
     target, origin = urllib.parse.urlsplit(final_url), urllib.parse.urlsplit(base_url)
-    if (status != 200 or (target.scheme, target.netloc) != (origin.scheme, origin.netloc)
-            or target.path not in ("/workbench", "/workbench/trial")):
+    if (
+        status != 200
+        or (target.scheme, target.netloc) != (origin.scheme, origin.netloc)
+        or target.path not in ("/workbench", "/workbench/trial")
+    ):
         raise RuntimeError(f"工作台入口响应不正确：{path} -> {status} {final_url}")
     markup = _PageMarkup()
     markup.feed(body)
@@ -145,8 +161,13 @@ def _assert_workbench_page(base_url: str, path: str, view: str) -> None:
         boot = json.loads("".join(markup.boot_parts))
     except ValueError as exc:
         raise RuntimeError(f"工作台引导配置不是有效 JSON：{path}") from exc
-    if (not isinstance(boot, dict) or boot.get("schema_version") != 1 or boot.get("view") != view
-            or not isinstance(boot.get("enabled_views"), list) or view not in boot["enabled_views"]):
+    if (
+        not isinstance(boot, dict)
+        or boot.get("schema_version") != 1
+        or boot.get("view") != view
+        or not isinstance(boot.get("enabled_views"), list)
+        or view not in boot["enabled_views"]
+    ):
         raise RuntimeError(f"工作台引导配置与请求视图不一致：{path}")
     for asset in markup.assets:
         parts = urllib.parse.urlsplit(asset)
@@ -154,8 +175,9 @@ def _assert_workbench_page(base_url: str, path: str, view: str) -> None:
             raise RuntimeError(f"工作台引用了非本机交付资源：{asset}")
     styles = {urllib.parse.urlsplit(asset).path for asset in markup.style_assets}
     scripts = {urllib.parse.urlsplit(asset).path for asset in markup.script_assets}
-    missing = ["/" + rel for rel in _STATIC_BUNDLE_ANCHORS
-               if "/" + rel not in (styles if rel.endswith(".css") else scripts)]
+    missing = [
+        "/" + rel for rel in _STATIC_BUNDLE_ANCHORS if "/" + rel not in (styles if rel.endswith(".css") else scripts)
+    ]
     if missing:
         raise RuntimeError(f"工作台 HTML 未引用关键脚本或样式：{missing}")
 
@@ -318,7 +340,7 @@ def _assert_solver_bundled(exe_dir: str) -> None:
         raise RuntimeError(f"离线包缺少计算内核或为空文件：{PORTABLE_SOLVER_REL_PATH}")
     data = path.read_bytes()
     (pe_offset,) = struct.unpack_from("<I", data, 0x3C)
-    if data[:2] != b"MZ" or data[pe_offset:pe_offset + 4] != b"PE\0\0":
+    if data[:2] != b"MZ" or data[pe_offset : pe_offset + 4] != b"PE\0\0":
         raise RuntimeError(f"计算内核不是 PE 可执行文件：{PORTABLE_SOLVER_REL_PATH}")
     (machine,) = struct.unpack_from("<H", data, pe_offset + 4)
     optional_header = pe_offset + 24
@@ -336,7 +358,8 @@ def _assert_solver_bundled(exe_dir: str) -> None:
         problems.append(f"Subsystem={subsystem}，应为 3（控制台）")
     if problems:
         raise RuntimeError(
-            f"计算内核不能在 Win7 x64 上运行：{PORTABLE_SOLVER_REL_PATH}：" + "；".join(problems)
+            f"计算内核不能在 Win7 x64 上运行：{PORTABLE_SOLVER_REL_PATH}："
+            + "；".join(problems)
             + "。请用 Win7 兼容 Go 1.27 工具链按 GOOS=windows GOARCH=amd64 重新运行 build_win7_onedir.bat。"
         )
 
@@ -383,7 +406,7 @@ def _build_isolated_env(shared_data_root: Optional[str] = None) -> Dict[str, str
 
 def main() -> int:
     if len(sys.argv) < 2:
-        print("用法：python validate_dist_exe.py \"dist\\\\排产系统\\\\排产系统.exe\"")
+        print('用法：python validate_dist_exe.py "dist\\\\排产系统\\\\排产系统.exe"')
         return 2
 
     exe_path = os.path.abspath(sys.argv[1])
@@ -520,7 +543,9 @@ def main() -> int:
                     else:
                         print(f"[validate] 警告：临时隔离目录清理失败：{cleanup_e}")
     if exit_code == 0:
-        print("[validate] 验收通过：exe 冷启动、运行时契约、工作台 HTML 引导、值班台数据读取、旧入口退役、static 关键载荷与计算内核均正常。")
+        print(
+            "[validate] 验收通过：exe 冷启动、运行时契约、工作台 HTML 引导、值班台数据读取、旧入口退役、static 关键载荷与计算内核均正常。"
+        )
     return exit_code
 
 

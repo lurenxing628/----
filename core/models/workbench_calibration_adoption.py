@@ -26,8 +26,12 @@ def adoption_input(value) -> Dict[str, str]:
             continue
         text = value[key]
         if not is_filled_text(text, limit):
-            raise WorkbenchCommandRejected("invalid_input", "请填写经办人（最多 100 字）；采用原因可以不填，填写时最多 2000 字。", 422,
-                                           fields=(key,))
+            raise WorkbenchCommandRejected(
+                "invalid_input",
+                "请填写经办人（最多 100 字）；采用原因可以不填，填写时最多 2000 字。",
+                422,
+                fields=(key,),
+            )
         result[key] = text.strip()
     return result
 

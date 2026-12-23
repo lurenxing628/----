@@ -22,15 +22,29 @@ from core.services.workbench.facts.export_names import export_stamp
 from core.services.workbench.facts.process_file_xml import preserve_carriage_returns
 from core.shared.strict_json import canonical_json
 
-COLUMNS = (("part_no", "图号"), ("part_name", "零件名称"), ("sequence", "工序号"),
-           ("operation_label", "工序名称"), ("source", "工序来源"), ("template_operation_ref", "模板工序编号"),
-           ("template_revision", "模板版本"), ("template_snapshot", "模板数据版本"),
-           ("old_unit_hours", "旧单件定额（小时）"), ("suggested_unit_hours", "建议单件定额（小时）"),
-           ("deviation_percent", "偏差百分比"), ("deviation_basis", "偏差计算状态"),
-           ("sample_count", "可用完工记录数"), ("candidate_count", "待核对完工记录数"),
-           ("sample_refs", "完工记录编号"), ("sample_revisions", "完工记录版本"),
-           ("exclusion_reasons", "剔除原因"), ("method_version", "计算方法编号"),
-           ("generated_at", "生成时间"), ("as_of", "数据截至"), ("snapshot_ref", "数据版本编号"))
+COLUMNS = (
+    ("part_no", "图号"),
+    ("part_name", "零件名称"),
+    ("sequence", "工序号"),
+    ("operation_label", "工序名称"),
+    ("source", "工序来源"),
+    ("template_operation_ref", "模板工序编号"),
+    ("template_revision", "模板版本"),
+    ("template_snapshot", "模板数据版本"),
+    ("old_unit_hours", "旧单件定额（小时）"),
+    ("suggested_unit_hours", "建议单件定额（小时）"),
+    ("deviation_percent", "偏差百分比"),
+    ("deviation_basis", "偏差计算状态"),
+    ("sample_count", "可用完工记录数"),
+    ("candidate_count", "待核对完工记录数"),
+    ("sample_refs", "完工记录编号"),
+    ("sample_revisions", "完工记录版本"),
+    ("exclusion_reasons", "剔除原因"),
+    ("method_version", "计算方法编号"),
+    ("generated_at", "生成时间"),
+    ("as_of", "数据截至"),
+    ("snapshot_ref", "数据版本编号"),
+)
 
 
 # 偏差计算状态的中文写法；接口仍返回这四个代码。
@@ -74,7 +88,11 @@ def _cell(key, value):
 
 
 def _column_filter_text(column, rule):
-    return COLUMN_FILTER_MODE_LABELS[rule["mode"]] + " " + "、".join(filter_value_label(column, key) for key in rule["values"])
+    return (
+        COLUMN_FILTER_MODE_LABELS[rule["mode"]]
+        + " "
+        + "、".join(filter_value_label(column, key) for key in rule["values"])
+    )
 
 
 def scope_text(query_scope, rows):
@@ -92,7 +110,10 @@ def scope_text(query_scope, rows):
         items.append(("状态", CALIBRATION_STATUS_FILTER_LABELS[query_scope["status"]]))
     if query_scope["deviation"] != "all":
         items.append(("偏差", CALIBRATION_DEVIATION_FILTER_LABELS[query_scope["deviation"]]))
-    items += [("排序", CALIBRATION_SORT_LABELS[query_scope["sort"]]), ("顺序", SORT_DIRECTION_LABELS[query_scope["direction"]])]
+    items += [
+        ("排序", CALIBRATION_SORT_LABELS[query_scope["sort"]]),
+        ("顺序", SORT_DIRECTION_LABELS[query_scope["direction"]]),
+    ]
     # 没有列筛选时范围里不带这个键；“全选”存成不显示、没有值，页面也不当作已筛选。
     for column, rule in query_scope.get("column_filters", {}).items():
         if rule["mode"] == "include" or rule["values"]:
@@ -149,10 +170,14 @@ def export_calibration(query_scope, source_constraints, rows, snapshot, format_n
     if format_name == "csv":
         mime = _csv(values, headers, output)
     else:
-        metadata_rows = (("数据来源", "生产库"), ("数据截至", local_time_text(snapshot["as_of"])),
-                         ("数据版本编号", snapshot["snapshot_ref"]), ("筛选范围", scope),
-                         ("来源限制", messages_text([item["message"] for item in source_constraints])),
-                         ("采用与修改", "请在工时校准页面预检并采用；模板定额以后还可以修改，已有批次和历史计划保留原值。"))
+        metadata_rows = (
+            ("数据来源", "生产库"),
+            ("数据截至", local_time_text(snapshot["as_of"])),
+            ("数据版本编号", snapshot["snapshot_ref"]),
+            ("筛选范围", scope),
+            ("来源限制", messages_text([item["message"] for item in source_constraints])),
+            ("采用与修改", "请在工时校准页面预检并采用；模板定额以后还可以修改，已有批次和历史计划保留原值。"),
+        )
         mime = _xlsx(values, headers, output, metadata_rows)
     if output.tell() > MAX_EXPORT_BYTES:
         raise WorkbenchCommandRejected("export_too_large", EXPORT_TOO_LARGE_MESSAGE, 413)

@@ -14,7 +14,12 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Union
 
 PERSISTED_RECEIPT_KEYS = (
-    "result_persisted", "state", "error", "candidates", "selection", "operation_effort",
+    "result_persisted",
+    "state",
+    "error",
+    "candidates",
+    "selection",
+    "operation_effort",
 )
 FAILED_RECEIPT_KEYS = ("state", "result_persisted", "candidates", "error")
 FAILED_RECEIPT_OPTIONAL_KEYS = ("diagnostic",)
@@ -30,8 +35,12 @@ class PersistedReceipt:
 
     def document(self) -> Dict[str, Any]:
         return {
-            "result_persisted": True, "state": self.state, "error": None, "candidates": self.candidates,
-            "selection": self.selection, "operation_effort": self.operation_effort,
+            "result_persisted": True,
+            "state": self.state,
+            "error": None,
+            "candidates": self.candidates,
+            "selection": self.selection,
+            "operation_effort": self.operation_effort,
         }
 
     def operation_effort_for(self, candidate_ref: str) -> Dict[str, Any]:

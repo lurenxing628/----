@@ -39,9 +39,11 @@ def _status(kind):
 def _relation(name, *, missing=None):
     return TableColumn(
         name,
-        lambda row: relation_cell(row.relation_names(name))
-        if missing is None
-        else relation_cell(row.relation_names(name), missing=missing),
+        lambda row: (
+            relation_cell(row.relation_names(name))
+            if missing is None
+            else relation_cell(row.relation_names(name), missing=missing)
+        ),
     )
 
 
@@ -51,7 +53,9 @@ def _resource(kind, key, *columns):
 
 _COLUMNS: Dict[str, Tuple[TableColumn, ...]] = {
     "material": (
-        _text("business_code", "material_id"), _text("label", "name"), _text("spec", "spec"),
+        _text("business_code", "material_id"),
+        _text("label", "name"),
+        _text("spec", "spec"),
         TableColumn("stock_qty", lambda row: number_cell(row.stock, row.raw["unit"]), SqlOrder("stock_qty", "number")),
         TableColumn("status", lambda row: status_cell("material", row.raw["status"]), _STATUS_ORDER),
     ),
@@ -67,13 +71,22 @@ _COLUMNS: Dict[str, Tuple[TableColumn, ...]] = {
             SqlOrder("max_concurrent_machines", "number"),
         ),
     ),
-    "supplier": _resource("supplier", "supplier_id", _relation("op_type_refs"), TableColumn(
-        "default_days", lambda row: number_cell(us_to_days(row.raw["default_ext_us"]), "天"),
-        SqlOrder("default_ext_us", "number"))),
+    "supplier": _resource(
+        "supplier",
+        "supplier_id",
+        _relation("op_type_refs"),
+        TableColumn(
+            "default_days",
+            lambda row: number_cell(us_to_days(row.raw["default_ext_us"]), "天"),
+            SqlOrder("default_ext_us", "number"),
+        ),
+    ),
     "machine_group": _resource("machine_group", "group_id"),
     "shift_profile": _resource("shift_profile", "profile_id"),
     "op_type": (
-        _text("business_code", "op_type_id"), _text("label", "name"), _text("remark", "remark"),
+        _text("business_code", "op_type_id"),
+        _text("label", "name"),
+        _text("remark", "remark"),
         # 工种没有启停状态：按状态排序时全部平手，按编号排。
         TableColumn("status", lambda row: text_cell(None), _STATUS_ORDER),
         TableColumn("available_machines", lambda row: count_cell(row.availability("machines"), "台")),

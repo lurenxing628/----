@@ -12,7 +12,9 @@ from core.services.workbench.facts.candidate_read_source import RunArchive, load
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.preflight_dependencies import material_deferred_reasons
 
-_TRIAL_FACTS_INVALID = "试调草稿保存的现场资料已损坏，不能继续核对或采用，正式计划没有改变。请从当前正式计划重新发起试调。"
+_TRIAL_FACTS_INVALID = (
+    "试调草稿保存的现场资料已损坏，不能继续核对或采用，正式计划没有改变。请从当前正式计划重新发起试调。"
+)
 
 
 @dataclass(frozen=True)
@@ -101,14 +103,9 @@ class CandidateTrialSource:
         facts, settings = self.facts, self.settings
         # Every selected ref is an archived batch's (``AdmissionBaseline``). The delivery comparison and the
         # unplanned list keep the archive's ref order, the order these batches' refs were created.
-        selected = {
-            ref: facts.related("Batches", facts.batch_id(ref))
-            for ref in settings["batch_refs"]
-        }
+        selected = {ref: facts.related("Batches", facts.batch_id(ref)) for ref in settings["batch_refs"]}
         batches = {
-            ref: selected[ref]
-            for (kind, _), ref in facts.entity_refs.items()
-            if kind == "batch" and ref in selected
+            ref: selected[ref] for (kind, _), ref in facts.entity_refs.items() if kind == "batch" and ref in selected
         }
         by_batch: Dict[str, list] = defaultdict(list)
         for operation in facts.tables["BatchOperations"].values():
@@ -118,9 +115,7 @@ class CandidateTrialSource:
         source_closed_out_refs = frozenset(refs[op_id] for op_id in self.closed_out_op_ids)
         return batches, by_batch, refs, source_deferred, source_closed_out_refs, batches
 
-    def unarranged_context(
-        self, ref: str, member: Mapping[str, Any], execution: Mapping[str, Any]
-    ) -> Dict[str, Any]:
+    def unarranged_context(self, ref: str, member: Mapping[str, Any], execution: Mapping[str, Any]) -> Dict[str, Any]:
         """Bind one unarranged member's source-time execution and run disposition (``RunArchive.disposition`` already
         verified full coverage over the run's admitted operations)."""
         return {**member, "execution": execution, "disposition": self.disposition[ref]}

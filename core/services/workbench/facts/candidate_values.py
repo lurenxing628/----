@@ -7,14 +7,21 @@ from core.shared.strict_parse import is_exact_non_negative_number, wire_int
 
 
 def corrupt() -> NoReturn:
-    reject("candidate_artifact_invalid", "这次排产保存的结果缺失或不一致，请到「排产记录」核对；仍有问题请联系维护人员。", 500)
+    reject(
+        "candidate_artifact_invalid",
+        "这次排产保存的结果缺失或不一致，请到「排产记录」核对；仍有问题请联系维护人员。",
+        500,
+    )
 
 
 def gap(field, code):
-    texts = {"not_recorded": "排产时没有记下这一项。", "invalid_stored_value": "排产时记下的这一项格式不对。",
-             "blob_metadata": "排产时这一项的记录格式无法显示，请联系维护人员核对。",
-             "source_missing": "排产时的原始记录已不存在。",
-             "undefined_metric": "排产时未计算此指标。"}
+    texts = {
+        "not_recorded": "排产时没有记下这一项。",
+        "invalid_stored_value": "排产时记下的这一项格式不对。",
+        "blob_metadata": "排产时这一项的记录格式无法显示，请联系维护人员核对。",
+        "source_missing": "排产时的原始记录已不存在。",
+        "undefined_metric": "排产时未计算此指标。",
+    }
     return {"field": field, "code": code, "message": texts[code]}
 
 

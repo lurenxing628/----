@@ -56,7 +56,9 @@ def _pending_successor_blocker_copy(
     seed_clause = ""
     if mandatory_seed is not None:
         seed_seq, seed_label, seed_basis = mandatory_seed
-        seed_clause = f"；同时同批后道第 {seed_seq} 道（{seed_label}）{_SEED_DESCRIPTIONS[seed_basis]}依赖该前道，不能跳过"
+        seed_clause = (
+            f"；同时同批后道第 {seed_seq} 道（{seed_label}）{_SEED_DESCRIPTIONS[seed_basis]}依赖该前道，不能跳过"
+        )
     if external_lead is not None:
         lead_days, earliest_end_text = external_lead
         return (
@@ -100,7 +102,10 @@ def _pending_paused_warning_copy(
 #: 开始的合并外协组成员）不会早于前道确认完工：报工写入口对全部传递前后道拦截实际完工晚于实际开工，合并外协组的实际周期
 #: 止点也是同组已报成员的确认完工，所以倒置里没有已完工与合并外协周期两种依据。
 _PRED_FINISH = {
-    wire_codec.PF_FINISH_CONTINUATION: ("execution_continuation_downstream_before_eta", "正在加工，预计 {finish} 才完工"),
+    wire_codec.PF_FINISH_CONTINUATION: (
+        "execution_continuation_downstream_before_eta",
+        "正在加工，预计 {finish} 才完工",
+    ),
     wire_codec.PF_FINISH_BATCH_PINNED: ("locked_predecessor_finish_conflict", "因所在批次已钉死保持原安排至 {finish}"),
     wire_codec.PF_FINISH_HOLD_WINDOW: ("locked_predecessor_finish_conflict", "因不重排时段保持原安排至 {finish}"),
 }
@@ -143,7 +148,13 @@ _SUCCESSOR_STARTS = {
 
 
 def _precedence_blocker_copy(
-    *, start_text: str, finish_text: str, start_basis: int, pred_basis: int, pred_seq: int, pred_label: str,
+    *,
+    start_text: str,
+    finish_text: str,
+    start_basis: int,
+    pred_basis: int,
+    pred_seq: int,
+    pred_label: str,
 ) -> Tuple[str, str]:
     """已开工后道早于前道固定完工（``PfOrderViolationRow``）的 (阻断码, 文案)：主句按后道的固定首开依据 ``start_basis``，
     前道说明、阻断码与指引按前道完工依据 ``pred_basis``。"""
@@ -168,7 +179,9 @@ def _external_lead(row: Mapping[str, Any], chain: PfChainRow, lower_us: int) -> 
 
 
 def fixed_execution_precedence_reasons(
-    rows: Sequence[Dict[str, Any]], response: PreflightResponse, chain: Sequence[PfChainRow],
+    rows: Sequence[Dict[str, Any]],
+    response: PreflightResponse,
+    chain: Sequence[PfChainRow],
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """返回 (阻断, 提醒)：``rows`` 是与本帧工序表对齐的任务行，``chain`` 是它们的链路行；固定后道倒置同时记进该行的问题。"""
     blockers: List[Dict[str, Any]] = []
@@ -179,10 +192,15 @@ def fixed_execution_precedence_reasons(
             f"但后道第 {seed_row['sequence']} 道（{seed_row['label']}）{_SEED_DESCRIPTIONS[skip.seed_basis]}，不能跳过前道单独排。"
             f"请补齐第 {row['sequence']} 道资料、调整跳过规则或核对现场报工。"
         )
-        blockers.append(issue(
-            "mandatory_seed_predecessor_skipped", message, **_identity(row),
-            successor_operation_ref=seed_row["operation_ref"], successor_sequence=seed_row["sequence"],
-        ))
+        blockers.append(
+            issue(
+                "mandatory_seed_predecessor_skipped",
+                message,
+                **_identity(row),
+                successor_operation_ref=seed_row["operation_ref"],
+                successor_sequence=seed_row["sequence"],
+            )
+        )
     for violation in response.order_violations:
         row, pred_row = rows[violation.row_idx], rows[violation.pred_row_idx]
         code, message = _precedence_blocker_copy(
@@ -209,11 +227,16 @@ def fixed_execution_precedence_reasons(
             succ_basis=block.succ_basis,
             mandatory_seed=None if seed_row is None else (seed_row["sequence"], seed_row["label"], block.seed_basis),
         )
-        blockers.append(issue(
-            "predecessor_window_blocked_by_fixed_successor", message, **_identity(row),
-            successor_operation_ref=succ_row["operation_ref"], successor_sequence=succ_row["sequence"],
-            successor_start=succ_start_text,
-        ))
+        blockers.append(
+            issue(
+                "predecessor_window_blocked_by_fixed_successor",
+                message,
+                **_identity(row),
+                successor_operation_ref=succ_row["operation_ref"],
+                successor_sequence=succ_row["sequence"],
+                successor_start=succ_start_text,
+            )
+        )
     warnings: List[Dict[str, Any]] = []
     for paused in response.paused_warnings:
         row, succ_row = rows[paused.row_idx], rows[paused.succ_row_idx]
@@ -228,9 +251,14 @@ def fixed_execution_precedence_reasons(
             succ_label=succ_row["label"],
             succ_start_text=succ_start_text,
         )
-        warnings.append(issue(
-            "predecessor_window_paused_successor_warning", message, **_identity(row),
-            successor_operation_ref=succ_row["operation_ref"], successor_sequence=succ_row["sequence"],
-            successor_start=succ_start_text,
-        ))
+        warnings.append(
+            issue(
+                "predecessor_window_paused_successor_warning",
+                message,
+                **_identity(row),
+                successor_operation_ref=succ_row["operation_ref"],
+                successor_sequence=succ_row["sequence"],
+                successor_start=succ_start_text,
+            )
+        )
     return blockers, warnings

@@ -15,7 +15,10 @@ from core.services.workbench.run.baseline_retention_seeds import (
 
 
 def prepare_baseline_fill_seeds(
-    business, baseline_fill_op_ids: FrozenSet[int], *, plan_rows: Mapping[int, Mapping[str, Any]],
+    business,
+    baseline_fill_op_ids: FrozenSet[int],
+    *,
+    plan_rows: Mapping[int, Mapping[str, Any]],
 ) -> List[Dict[str, Any]]:
     """把底盘保留工序集合一次物化为种子（底盘原安排照抄正式计划行）。"""
     return materialize_baseline_retention_seeds(

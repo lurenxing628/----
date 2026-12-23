@@ -47,13 +47,25 @@ def _seed_base(conn) -> None:
     )
     ensure_history_head(conn, 6, schedule_time="2026-05-04T08:00:00")
     insert_schedule_row(
-        conn, 6, 10, "2026-05-04T08:00:00", "2026-05-04T09:00:00",
-        schedule_id=70, machine_id="M-ADOPTED", operator_id="O-ADOPTED",
+        conn,
+        6,
+        10,
+        "2026-05-04T08:00:00",
+        "2026-05-04T09:00:00",
+        schedule_id=70,
+        machine_id="M-ADOPTED",
+        operator_id="O-ADOPTED",
     )
     ensure_history_head(conn, 7, schedule_time="2026-05-05T08:00:00")
     insert_schedule_row(
-        conn, 7, 10, "2026-05-05T08:00:00", "2026-05-05T09:00:00",
-        schedule_id=80, machine_id="M-ADOPTED", operator_id="O-ADOPTED",
+        conn,
+        7,
+        10,
+        "2026-05-05T08:00:00",
+        "2026-05-05T09:00:00",
+        schedule_id=80,
+        machine_id="M-ADOPTED",
+        operator_id="O-ADOPTED",
     )
 
 
@@ -92,9 +104,14 @@ def test_scheduled_batch_deletion_is_rejected_and_preserves_current_official_ide
     try:
         client = batch_route_client(conn)
         # 删除只走批量预览与确认：在当前正式计划里的批次，批量删除预检就被拒绝。
-        rejected = client.post(BASE + "/bulk-preview", json={
-            "scope": {}, "snapshot_ref": list_data(client)["meta"]["snapshot_ref"],
-            "input": {"action": "delete", "refs": [ref_for(client, key="B1")], "patch": {}}})
+        rejected = client.post(
+            BASE + "/bulk-preview",
+            json={
+                "scope": {},
+                "snapshot_ref": list_data(client)["meta"]["snapshot_ref"],
+                "input": {"action": "delete", "refs": [ref_for(client, key="B1")], "patch": {}},
+            },
+        )
         assert assert_error(rejected, "constraint_conflict", 409)["error"]["message"] == BLOCKER_MESSAGES["in_plan"]
         assert _is_current_official(conn, VERSION) is True
     finally:

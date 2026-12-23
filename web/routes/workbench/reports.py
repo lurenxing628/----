@@ -83,16 +83,16 @@ def _read(export=False, operation_ref=None):
             data["columns"] = public_columns(topic)
         snapshot = snap.export_snapshot()
         # 读事务和读额度都已释放：文件只用已读出的结果生成；CSV 在发送时边编码边输出，不挡别人提交写入。
-        return download_response(
-            export_table(reader.engine, data, rows, snapshot, format_name, decision), snapshot
-        )
+        return download_response(export_table(reader.engine, data, rows, snapshot, format_name, decision), snapshot)
     else:
         for _ in range(3):
             facts = cached_report_facts(reader, scope, snap, include_choices=True)
             hydrate = (
-                (lambda rep_refs, revs=facts["revisions"]: _hydrate_record_page(
-                    reader, rep_refs, expected_revisions=revs
-                ))
+                (
+                    lambda rep_refs, revs=facts["revisions"]: _hydrate_record_page(
+                        reader, rep_refs, expected_revisions=revs
+                    )
+                )
                 if topic == "records"
                 else None
             )
@@ -106,7 +106,11 @@ def _read(export=False, operation_ref=None):
         else:
             raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
         data["columns"] = public_columns(topic)
-        data["exports"] = {"url": "/api/workbench/v1/analytics/export", "formats": ["csv", "xlsx"], "scope": "all_filtered_rows"}
+        data["exports"] = {
+            "url": "/api/workbench/v1/analytics/export",
+            "formats": ["csv", "xlsx"],
+            "scope": "all_filtered_rows",
+        }
     return query_success_issued_bytes(
         encode_json_bytes(data),
         snapshot=snap.rebound,
@@ -135,5 +139,7 @@ def analytics_operation(operation_ref):
 def register_report_routes(bp):
     bp.add_url_rule("/api/workbench/v1/analytics", view_func=analytics, methods=["GET"])
     bp.add_url_rule("/api/workbench/v1/analytics/export", view_func=analytics_export, methods=["GET"])
-    bp.add_url_rule("/api/workbench/v1/analytics/operations/<operation_ref>", view_func=analytics_operation, methods=["GET"])
+    bp.add_url_rule(
+        "/api/workbench/v1/analytics/operations/<operation_ref>", view_func=analytics_operation, methods=["GET"]
+    )
     register_report_catalog_routes(bp)

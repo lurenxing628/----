@@ -34,4 +34,3 @@ class ConfigRepository(BaseRepository):
             """,
             rows,
         )
-

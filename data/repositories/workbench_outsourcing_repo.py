@@ -101,15 +101,11 @@ class WorkbenchOutsourcingRepository:
 
     def receipt_facts(self, refs) -> Dict[str, RawReceiptFacts]:
         """Read headers, sorted members and inline latest status for these receipt refs once."""
-        captured: Dict[str, RawReceiptFacts] = {
-            ref: {"header": None, "latest": None} for ref in refs
-        }
+        captured: Dict[str, RawReceiptFacts] = {ref: {"header": None, "latest": None} for ref in refs}
         rows = {
             row["outsourcing_ref"]: row
             for row in self.conn.execute(
-                "SELECT "
-                + _RECEIPT_READ_COLUMNS
-                + " FROM WorkbenchOutsourcingReceipts "
+                "SELECT " + _RECEIPT_READ_COLUMNS + " FROM WorkbenchOutsourcingReceipts "
                 "WHERE outsourcing_ref IN (SELECT value FROM json_each(?))",
                 (json.dumps(list(captured)),),
             )
@@ -127,9 +123,7 @@ class WorkbenchOutsourcingRepository:
     def all_receipt_facts(self, limit: int):
         """Read up to limit + 1 receipt rows; return (count_or_overflow, decoded_map)."""
         rows = self.conn.execute(
-            "SELECT "
-            + _RECEIPT_READ_COLUMNS
-            + " FROM WorkbenchOutsourcingReceipts ORDER BY outsourcing_ref LIMIT ?",
+            "SELECT " + _RECEIPT_READ_COLUMNS + " FROM WorkbenchOutsourcingReceipts ORDER BY outsourcing_ref LIMIT ?",
             (limit + 1,),
         ).fetchall()
         if len(rows) > limit or not rows:
@@ -213,8 +207,7 @@ class WorkbenchOutsourcingRepository:
     def earliest_arrival_at(self, ref: str) -> Optional[str]:
         """Earliest physical arrival timestamp recorded on this receipt, or None if no arrival row exists."""
         return self.conn.execute(
-            "SELECT MIN(arrival_at) FROM WorkbenchOutsourcingFacts "
-            "WHERE outsourcing_ref=? AND arrival_at IS NOT NULL",
+            "SELECT MIN(arrival_at) FROM WorkbenchOutsourcingFacts WHERE outsourcing_ref=? AND arrival_at IS NOT NULL",
             (ref,),
         ).fetchone()[0]
 

@@ -71,12 +71,14 @@ def _prepare_adoption(evidence: CandidateAdoptionEvidence, intent, request_key, 
         frozen_resource=partial(generation_resource, evidence.generation_facts),
     )
     digests = prepare_run_entry_digests(
-        evidence.run_ref, evidence.capture, evidence.generation_facts, evidence.receipt, evidence.candidate,
+        evidence.run_ref,
+        evidence.capture,
+        evidence.generation_facts,
+        evidence.receipt,
+        evidence.candidate,
         evidence.tasks,
     )
-    return _PreparedCandidateAdoption(
-        evidence.candidate_ref, evidence.run_ref, request_key, provenance, plan, digests
-    )
+    return _PreparedCandidateAdoption(evidence.candidate_ref, evidence.run_ref, request_key, provenance, plan, digests)
 
 
 def _write_adoption_in_tx(conn, prepared: _PreparedCandidateAdoption) -> WorkbenchCommandOutcome:
@@ -84,8 +86,12 @@ def _write_adoption_in_tx(conn, prepared: _PreparedCandidateAdoption) -> Workben
     plan = {**written.official_plan, "source_run_ref": prepared.run_ref}
     return WorkbenchCommandOutcome(
         "committed",
-        {"candidate_ref": prepared.candidate_ref, "run_ref": prepared.run_ref, "official_plan": plan,
-         "row_count": written.row_count},
+        {
+            "candidate_ref": prepared.candidate_ref,
+            "run_ref": prepared.run_ref,
+            "official_plan": plan,
+            "row_count": written.row_count,
+        },
         after_receipt=lambda receipt_ref, committed_at_utc: record_adoption_entry(
             conn,
             request_key=prepared.request_key,
@@ -118,9 +124,7 @@ class WorkbenchRunCandidateAdoptionService(AdoptionCommandHost):
                 raise
             reason = {"code": exc.code, "message": str(exc), "severity": "blocker"}
             issues = (
-                exc.conflicts
-                if exc.conflicts and exc.conflicts[0]["code"] == exc.code
-                else [reason, *exc.conflicts]
+                exc.conflicts if exc.conflicts and exc.conflicts[0]["code"] == exc.code else [reason, *exc.conflicts]
             )
             return {
                 "candidate_ref": candidate_ref,
@@ -132,8 +136,11 @@ class WorkbenchRunCandidateAdoptionService(AdoptionCommandHost):
                     "blocked_reasons": issues,
                 },
             }
-        return {"candidate_ref": candidate_ref, "run_ref": evidence.run_ref,
-                **self._preview_result(candidate_ref, evidence, warnings=())}
+        return {
+            "candidate_ref": candidate_ref,
+            "run_ref": evidence.run_ref,
+            **self._preview_result(candidate_ref, evidence, warnings=()),
+        }
 
     def adopt(self, candidate_ref, write_token, request_key, value):
         validate_run_ref(candidate_ref)
@@ -149,5 +156,11 @@ class WorkbenchRunCandidateAdoptionService(AdoptionCommandHost):
                 evidence, intent, request_key, application_operator=getpass.getuser(), adopted_at=loaded.evaluated_at
             ), loaded.facts.stamp
 
-        return self._execute_adoption(candidate_ref, write_token, request_key, intent, prefetch=prefetch,
-                                      write=partial(_write_adoption_in_tx, self.conn))
+        return self._execute_adoption(
+            candidate_ref,
+            write_token,
+            request_key,
+            intent,
+            prefetch=prefetch,
+            write=partial(_write_adoption_in_tx, self.conn),
+        )

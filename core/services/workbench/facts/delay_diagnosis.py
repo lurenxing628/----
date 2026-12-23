@@ -203,18 +203,20 @@ class DelayDiagnosisRequest:
                 if seg.operator_key is not None:
                     self._operator_keys.add(seg.operator_key)
         idx = len(self._targets)
-        self._targets.append(_RegisteredTarget(
-            dlv_batch_idx=dlv_batch_idx,
-            source_idx=source_idx,
-            batch_ref=batch_ref,
-            basis=basis,
-            nodes=ordered,
-            missing=missing,
-            deferred_ops=tuple(deferred_ops),
-            unplanned_ops=tuple(unplanned_ops),
-            actual_candidates=tuple(actual_candidates),
-            unresolved_reason=unresolved_reason,
-        ))
+        self._targets.append(
+            _RegisteredTarget(
+                dlv_batch_idx=dlv_batch_idx,
+                source_idx=source_idx,
+                batch_ref=batch_ref,
+                basis=basis,
+                nodes=ordered,
+                missing=missing,
+                deferred_ops=tuple(deferred_ops),
+                unplanned_ops=tuple(unplanned_ops),
+                actual_candidates=tuple(actual_candidates),
+                unresolved_reason=unresolved_reason,
+            )
+        )
         return idx
 
     def contribute(self, frame: ProjectFrame) -> None:
@@ -271,12 +273,14 @@ class DelayDiagnosisRequest:
         delay_gates: List[DelayGateInputRow] = []
 
         for target in self._targets:
-            delay_targets.append(DelayTargetInputRow(
-                target.dlv_batch_idx,
-                target.source_idx,
-                len(target.nodes),
-                target.missing,
-            ))
+            delay_targets.append(
+                DelayTargetInputRow(
+                    target.dlv_batch_idx,
+                    target.source_idx,
+                    len(target.nodes),
+                    target.missing,
+                )
+            )
             pos_by_op = {node.operation_ref: local_idx for local_idx, node in enumerate(target.nodes)}
             group_ids: Dict[str, int] = {}
             for node in target.nodes:
@@ -325,19 +329,21 @@ class DelayDiagnosisRequest:
                     )
                     self._segment_resources[(target.source_idx, seg_arr_idx)] = seg.resources
                     delay_node_segments.append(DelayNodeSegmentInputRow(seg_arr_idx, seg.is_actual))
-                delay_nodes.append(DelayNodeInputRow(
-                    arrangement_idx=arr_idx,
-                    pred_count=len(local_preds),
-                    gate_count=len(local_gates),
-                    group_plus_one=group_plus_one,
-                    role=node.role,
-                    urgent=node.urgent,
-                    has_work=node.work_us is not None,
-                    work_us=0 if node.work_us is None else node.work_us,
-                    has_first_start=node.first_start_us is not None,
-                    first_start_us=0 if node.first_start_us is None else node.first_start_us,
-                    seg_count=len(node.segments),
-                ))
+                delay_nodes.append(
+                    DelayNodeInputRow(
+                        arrangement_idx=arr_idx,
+                        pred_count=len(local_preds),
+                        gate_count=len(local_gates),
+                        group_plus_one=group_plus_one,
+                        role=node.role,
+                        urgent=node.urgent,
+                        has_work=node.work_us is not None,
+                        work_us=0 if node.work_us is None else node.work_us,
+                        has_first_start=node.first_start_us is not None,
+                        first_start_us=0 if node.first_start_us is None else node.first_start_us,
+                        seg_count=len(node.segments),
+                    )
+                )
 
         assert min_us is not None and max_us is not None
         first_day, last_day = _bounded_policy_days(min_us, max_us)
@@ -367,16 +373,16 @@ class DelayDiagnosisRequest:
         results_by_target: Dict[int, Dict[str, Any]] = {}
         for res in response.delay_results:
             target = self._targets[res.target_idx]
-            buckets = response.delay_buckets[bucket_cursor:bucket_cursor + res.bucket_count]
+            buckets = response.delay_buckets[bucket_cursor : bucket_cursor + res.bucket_count]
             bucket_cursor += res.bucket_count
-            proofs = response.delay_proofs[proof_cursor:proof_cursor + res.proof_count]
+            proofs = response.delay_proofs[proof_cursor : proof_cursor + res.proof_count]
             proof_cursor += res.proof_count
-            focuses = response.delay_focuses[focus_cursor:focus_cursor + res.focus_count]
+            focuses = response.delay_focuses[focus_cursor : focus_cursor + res.focus_count]
             focus_cursor += res.focus_count
 
             focus_members: List[List[Union[DelayArrangementMeta, DelayNodeSpec]]] = []
             for focus in focuses:
-                raw_members = response.delay_focus_members[member_cursor:member_cursor + focus.member_count]
+                raw_members = response.delay_focus_members[member_cursor : member_cursor + focus.member_count]
                 member_cursor += focus.member_count
                 if focus.kind in (DELAY_FOCUS_MACHINE, DELAY_FOCUS_OPERATOR):
                     resolved: List[Union[DelayArrangementMeta, DelayNodeSpec]] = [
@@ -399,8 +405,7 @@ class DelayDiagnosisRequest:
                 and row["delivery_source"] == "planned"
             ):
                 focus_resources = [
-                    self._segment_resources[(target.source_idx, focus.arrangement_idx)]
-                    for focus in focuses
+                    self._segment_resources[(target.source_idx, focus.arrangement_idx)] for focus in focuses
                 ]
                 diag = format_kernel_planned_diagnosis(
                     basis=target.basis,

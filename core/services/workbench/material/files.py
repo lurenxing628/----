@@ -96,7 +96,9 @@ class WorkbenchMaterialFileService:
             if len(repeated) > 1:
                 numbers = ", ".join(str(row["row"]) for row in repeated)
                 for row in repeated:
-                    reject_action_row(row, "同一编号在文件中重复，涉及行：" + numbers, field="business_code", code="duplicate_entry")
+                    reject_action_row(
+                        row, "同一编号在文件中重复，涉及行：" + numbers, field="business_code", code="duplicate_entry"
+                    )
         return MaterialPreview.build("material.import", request, rows, notices, source=prepared), planned
 
     def _import_row(self, source, captured):
@@ -117,8 +119,12 @@ class WorkbenchMaterialFileService:
         row["action"] = "create" if raw is None else "update"
         identity = None
         if raw is None:
-            row["expected"] = {"identity": None, "material": None, "requirements": [],
-                               "identity_history": captured["identity_history"].get(code, [])}
+            row["expected"] = {
+                "identity": None,
+                "material": None,
+                "requirements": [],
+                "identity_history": captured["identity_history"].get(code, []),
+            }
             try:
                 admit_decoded_business_code(code, label="物料编号")
             except ValidationError as exc:
@@ -142,7 +148,9 @@ class WorkbenchMaterialFileService:
     def _normalize_values(action, code, values, raw):
         if raw is None:
             payload = {
-                "fields": {key: value for key, value in values.items() if key not in ("business_code", "label", "created_at")},
+                "fields": {
+                    key: value for key, value in values.items() if key not in ("business_code", "label", "created_at")
+                },
             }
             if "label" in values:
                 payload["label"] = values["label"]
@@ -152,8 +160,7 @@ class WorkbenchMaterialFileService:
         fields = {
             key: value
             for key, value in values.items()
-            if key not in ("business_code", "label", "created_at")
-            and (type(value) is bool or value != raw[key])
+            if key not in ("business_code", "label", "created_at") and (type(value) is bool or value != raw[key])
         }
         payload = {"fields": fields}
         if "label" in values and values["label"] != raw["name"]:
@@ -165,7 +172,9 @@ class WorkbenchMaterialFileService:
         normalized = row["input"]
         if raw is None:
             row["result"] = "new"
-            return PreparedMaterialChange("create", None, row["business_code"], build_create_material_values(normalized))
+            return PreparedMaterialChange(
+                "create", None, row["business_code"], build_create_material_values(normalized)
+            )
         try:
             diff = resolve_material_update_changes(normalized, raw)
         except WorkbenchCommandRejected as exc:
@@ -183,8 +192,10 @@ class WorkbenchMaterialFileService:
         current, planned = self._prepare_import(preview.source)
         body = preview.check_current(current)
         outcomes = self.adapter.apply_prepared_many([change for _row, change in planned])
-        results = [{"row": row["row"], "result": outcome.result, **outcome.data}
-                   for (row, _change), outcome in zip(planned, outcomes)]
+        results = [
+            {"row": row["row"], "result": outcome.result, **outcome.data}
+            for (row, _change), outcome in zip(planned, outcomes)
+        ]
         result = "committed" if any(row["result"] == "committed" for row in results) else "unchanged"
         return WorkbenchCommandOutcome(result, {"rows": results, "summary": body["summary"]})
 

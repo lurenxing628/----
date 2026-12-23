@@ -133,7 +133,15 @@ def close_workbook(wb, *, saved: bool = False) -> None:
 
 
 _OVERDUE_HEADERS = [
-    "类别", "批次号", "图号", "名称", "数量", "交期", "完工/截至时间", "超期(天)", "超期(小时)",
+    "类别",
+    "批次号",
+    "图号",
+    "名称",
+    "数量",
+    "交期",
+    "完工/截至时间",
+    "超期(天)",
+    "超期(小时)",
     *DELAY_DIAGNOSIS_EXPORT_HEADERS,
 ]
 _EXECUTION_REVIEW_HEADERS = [
@@ -193,12 +201,24 @@ def export_overdue_xlsx(
             _append_row(ws, _OVERDUE_HEADERS)
         append = append_write_only_row if write_only else _append_row
         for item in items:
-            append(ws, [item["bucket_label"], item["batch_id"], item["part_no"],
-                        item["part_name"], item["quantity"], item["due_date"],
-                        item["finish_time"] or item["as_of_time"],
-                        item["delay_days"], item["delay_hours"],
-                        item["delay_summary"], item["delay_explanation"],
-                        item["delay_gap_text"], item["delay_suggestion"]])
+            append(
+                ws,
+                [
+                    item["bucket_label"],
+                    item["batch_id"],
+                    item["part_no"],
+                    item["part_name"],
+                    item["quantity"],
+                    item["due_date"],
+                    item["finish_time"] or item["as_of_time"],
+                    item["delay_days"],
+                    item["delay_hours"],
+                    item["delay_summary"],
+                    item["delay_explanation"],
+                    item["delay_gap_text"],
+                    item["delay_suggestion"],
+                ],
+            )
         if not write_only:
             _format_sheet(ws)
 
@@ -227,17 +247,35 @@ def export_utilization_xlsx(
             ("operator", "人员负荷", ["工号", "姓名"], operators),
         ):
             sheet = wb.create_sheet(title)
-            header = labels + ["班表内占用(小时)", "任务数", "可用工时(小时)", "整窗占用率(%)",
-                               "累计负荷(小时)", "重叠负荷(小时)", "班表外占用(小时)", "计算方式版本", "计算说明"]
+            header = labels + [
+                "班表内占用(小时)",
+                "任务数",
+                "可用工时(小时)",
+                "整窗占用率(%)",
+                "累计负荷(小时)",
+                "重叠负荷(小时)",
+                "班表外占用(小时)",
+                "计算方式版本",
+                "计算说明",
+            ]
             if write_only:
                 append_write_only_row(sheet, header, is_header=True)
             else:
                 _append_row(sheet, header)
             for row in rows:
-                values = [row[kind + "_id"], row[kind + "_name"], row["hours"],
-                          row["task_count"], row["capacity_hours"], row["utilization_percent"],
-                          row["summed_load_hours"], row["overlap_hours"], row["outside_calendar_hours"],
-                          row["metric_version"], row["availability_note"]]
+                values = [
+                    row[kind + "_id"],
+                    row[kind + "_name"],
+                    row["hours"],
+                    row["task_count"],
+                    row["capacity_hours"],
+                    row["utilization_percent"],
+                    row["summed_load_hours"],
+                    row["overlap_hours"],
+                    row["outside_calendar_hours"],
+                    row["metric_version"],
+                    row["availability_note"],
+                ]
                 if write_only:
                     append_write_only_row(sheet, values)
                 else:
@@ -271,9 +309,17 @@ def export_downtime_impact_xlsx(
             _append_row(ws, header)
         append = append_write_only_row if write_only else _append_row
         for row in machines:
-            append(ws, [row["machine_id"], row["machine_name"], row["downtime_hours"],
-                        row["downtime_count"], row["schedule_overlap_hours"],
-                        row["schedule_overlap_count"]])
+            append(
+                ws,
+                [
+                    row["machine_id"],
+                    row["machine_name"],
+                    row["downtime_hours"],
+                    row["downtime_count"],
+                    row["schedule_overlap_hours"],
+                    row["schedule_overlap_count"],
+                ],
+            )
         if not write_only:
             _format_sheet(ws)
 

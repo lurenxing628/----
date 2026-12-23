@@ -43,11 +43,8 @@ class RuntimeEndpointReadResult:
             ENDPOINT_STATUS_INVALID,
             ENDPOINT_STATUS_UNREADABLE,
         }
-        return (
-            self.incomplete
-            or self.host_status in uncertain_statuses
-            or self.port_status in uncertain_statuses
-        )
+        return self.incomplete or self.host_status in uncertain_statuses or self.port_status in uncertain_statuses
+
 
 def read_runtime_endpoint_files_result(state_dir: str) -> RuntimeEndpointReadResult:
     host_path, port_path, _db_path, _contract_path = state_contract_paths(state_dir)
@@ -101,5 +98,7 @@ def _read_endpoint_text(path: str) -> Tuple[str, str]:
     except FileNotFoundError:
         return "", ENDPOINT_STATUS_MISSING
     except (OSError, UnicodeError) as exc:
-        launcher_log_warning(None, "读取运行时端点文件失败：path=%s error=%s", path, exc, state_dir=os.path.dirname(path))
+        launcher_log_warning(
+            None, "读取运行时端点文件失败：path=%s error=%s", path, exc, state_dir=os.path.dirname(path)
+        )
         return "", ENDPOINT_STATUS_UNREADABLE

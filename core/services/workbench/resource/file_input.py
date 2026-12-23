@@ -111,7 +111,9 @@ class ResourceFileInput:
 
     def _changes(self, values, before, stored, category):
         if self.kind == "op_type" and "category" in values and not supports_source(values["category"], category):
-            raise ValidationError("文件里的归属和这次导入选的归属不一样，这一行没有导入。请分开导入自制和外协工种。", field="category")
+            raise ValidationError(
+                "文件里的归属和这次导入选的归属不一样，这一行没有导入。请分开导入自制和外协工种。", field="category"
+            )
         # 状态在解码时已换成代号（页面叫法「在岗」「启用」也一样），和原值一样就是没改。
         changes = {}
         for key, value in values.items():
@@ -165,15 +167,22 @@ class ResourceFileInput:
         if self.kind == "op_type":
             changes.setdefault("category", category)
         elif "status" not in changes and "status" not in errored_fields:
-            raise ValidationError("新增的记录必须填状态，这一行没有导入。请在" + _column(self.kind, "status") + "里填好状态。", field="status")
+            raise ValidationError(
+                "新增的记录必须填状态，这一行没有导入。请在" + _column(self.kind, "status") + "里填好状态。",
+                field="status",
+            )
         if self.kind == "operator" and "max_concurrent_machines" not in errored_fields:
             changes.setdefault("max_concurrent_machines", 1)
 
     def _clear_fields(self, changes):
         for key, value in changes.items():
             if value is None and key not in NULLABLE:
-                raise ValidationError(_column(self.kind, key) + "不能用 \\N 清除，这一行没有导入。"
-                                      + ("要移除全部工种，请填‘清除’。" if key in MULTI_CODES else ""), field=key)
+                raise ValidationError(
+                    _column(self.kind, key)
+                    + "不能用 \\N 清除，这一行没有导入。"
+                    + ("要移除全部工种，请填‘清除’。" if key in MULTI_CODES else ""),
+                    field=key,
+                )
 
     def _relation(self, value, field, kind, target_category):
         """文件里选的关联编号对应的永久编号，以及签进预检的关联资料（``related_fact``）。"""
@@ -188,15 +197,26 @@ class ResourceFileInput:
 
     def _selected_code(self, code, kind, field, target_category):
         if not code.strip(PYTHON38_ISSPACE_CHARS):
-            raise ValidationError(_column(self.kind, field) + "要填准确的编号，不能填空格或名称，这一行没有导入。请改填编号。", field=field)
+            raise ValidationError(
+                _column(self.kind, field) + "要填准确的编号，不能填空格或名称，这一行没有导入。请改填编号。",
+                field=field,
+            )
         identity = self.preparation.find_identity(kind, code)
         if identity is None:
             if has_surrounding_py_space(code):
-                raise ValidationError(_column(self.kind, field) + "要填准确的编号，不能填空格或名称，这一行没有导入。请改填编号。", field=field)
+                raise ValidationError(
+                    _column(self.kind, field) + "要填准确的编号，不能填空格或名称，这一行没有导入。请改填编号。",
+                    field=field,
+                )
             path_key = f"op_type_{target_category}" if kind == "op_type" else kind
             entry_path = MAINTENANCE_ENTRY_PATHS[path_key]
             raise ValidationError(
-                _column(self.kind, field) + "里的编号 " + code + " 在资料里找不到，这一行没有导入。请先在「" + entry_path + "」新增它，或者改填已有编号。",
+                _column(self.kind, field)
+                + "里的编号 "
+                + code
+                + " 在资料里找不到，这一行没有导入。请先在「"
+                + entry_path
+                + "」新增它，或者改填已有编号。",
                 field=field,
             )
         return self.preparation.facts.raw_related(kind, identity.entity_key)
@@ -216,7 +236,11 @@ def proposed_fields(kind, code, before, payload, related):
             after[field] = sorted(item["identity"]["entity_key"] for item in facts)
         else:
             after[field] = facts["identity"]["entity_key"] if facts else None
-    if kind == "op_type" and not supports_source(after["category"], "external") and "default_merge_mode" not in payload["fields"]:
+    if (
+        kind == "op_type"
+        and not supports_source(after["category"], "external")
+        and "default_merge_mode" not in payload["fields"]
+    ):
         after["default_merge_mode"] = None
     if before is not None:
         # Server-generated timestamp and changed relation provenance are not known until commit.

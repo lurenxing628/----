@@ -23,8 +23,10 @@ from core.services.workbench.run.input_external import (
 from core.services.workbench.run.schedule_row_constraints import Segment
 
 #: 一道已报工工序的执行没有通过排产的台账守卫（``ledger_execution_blocked``）：未完工、资料不完整、时段不能表示或资源不可用。
-_LEDGER_UNPROVEN = ("已有报工工序的实际时间或资源没有通过校验。这不阻止新增或保留试调草稿，"
-                    "但草稿会标记为当前不能正式采用；请核对现场记录后重新发起试调，仍不行请联系维护人员。")
+_LEDGER_UNPROVEN = (
+    "已有报工工序的实际时间或资源没有通过校验。这不阻止新增或保留试调草稿，"
+    "但草稿会标记为当前不能正式采用；请核对现场记录后重新发起试调，仍不行请联系维护人员。"
+)
 #: 一道已整批结案工序用过的实际设备或人员找不到永久编号（``_closed_out_anchor``）。
 _RESOURCE_MISSING = "已开工工序的实际时间或资源不完整，请检查现场记录后重新发起试调。"
 
@@ -100,8 +102,14 @@ def _seed_anchor(seed, refs):
 def _merged_anchor(start, end):
     """An unreported merged external member fixed at its group's proven actual cycle, on no internal resource."""
     return {
-        "arrangement": {"start": start.isoformat(), "end": end.isoformat(), "machine_id": None, "machine_ref": None,
-                        "operator_id": None, "operator_ref": None},
+        "arrangement": {
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "machine_id": None,
+            "machine_ref": None,
+            "operator_id": None,
+            "operator_ref": None,
+        },
         "basis": "merged_external_actuals",
         "message": "合并外协组已有实际记录，整组按同一实际周期固定。",
     }
@@ -150,8 +158,7 @@ def _operation_problems(
 ) -> List[Dict[str, Any]]:
     """逐道工序只生成一次执行阻断原因与定位：有试调行时带 ``task_ref``，无试调行时带 ``batch_id`` 并在文案前写清工序编码。"""
     entries: List[Tuple[str, int, str, str]] = [
-        (batch_id, op_id, "execution_anchor_unproven", _RESOURCE_MISSING)
-        for batch_id, op_id in closed_unproven
+        (batch_id, op_id, "execution_anchor_unproven", _RESOURCE_MISSING) for batch_id, op_id in closed_unproven
     ]
     open_blocked = frozenset(open_blocked_ids)
     for op_id, fact in chassis_facts.items():
@@ -301,8 +308,10 @@ def _continuation_tails(chassis_facts: Mapping[int, ExecutionFact], refs) -> Dic
     预计完工，占实际设备人员；资源按同一快照的现场永久编号（``refs``）给出。"""
     return {
         op_id: (
-            cast(datetime, fact.continuation_tail_start), cast(datetime, fact.continuation_eta),
-            refs[("machine", fact.actual_machine_id)], refs[("operator", fact.actual_operator_id)],
+            cast(datetime, fact.continuation_tail_start),
+            cast(datetime, fact.continuation_eta),
+            refs[("machine", fact.actual_machine_id)],
+            refs[("operator", fact.actual_operator_id)],
         )
         for op_id, fact in chassis_facts.items()
         if fact.disposition_kind == "continuation"

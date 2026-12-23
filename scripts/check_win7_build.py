@@ -1,4 +1,5 @@
 """Fail before deleting build/dist when the Win7 build environment is incomplete."""
+
 from __future__ import annotations
 
 import ctypes

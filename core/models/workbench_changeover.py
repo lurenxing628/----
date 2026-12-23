@@ -45,7 +45,9 @@ class ChangeoverArrangement:
 ChangeoverPhysicalKey = Tuple[Optional[str], str, datetime, datetime]
 
 
-def segment_key(machine_ref: Optional[str], operation_ref: str, start: datetime, end: datetime) -> ChangeoverPhysicalKey:
+def segment_key(
+    machine_ref: Optional[str], operation_ref: str, start: datetime, end: datetime
+) -> ChangeoverPhysicalKey:
     """物理身份的唯一形状：安排的（``physical_key``），以及在保存处读到的实占段的（报工占用段、无行持有的历史段）。"""
     return machine_ref, operation_ref, start, end
 

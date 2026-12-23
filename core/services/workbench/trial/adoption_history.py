@@ -16,7 +16,13 @@ def history_scope(scenario_ref, status, size):
     reference(scenario_ref)
     if status not in ("all", "current", "historical") or type(size) is not int or not 1 <= size <= 50:
         reject("invalid_input", "采用记录的状态筛选或每页条数不对，请重新选择。", 400)
-    return {"source": "production", "kind": "trial_adoption_history", "scenario_ref": scenario_ref, "status": status, "size": size}
+    return {
+        "source": "production",
+        "kind": "trial_adoption_history",
+        "scenario_ref": scenario_ref,
+        "status": status,
+        "size": size,
+    }
 
 
 class WorkbenchTrialAdoptionHistoryService:

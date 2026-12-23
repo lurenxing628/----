@@ -2,6 +2,7 @@
 
 Run with ``python -m scripts.ready_portable_delivery PAYLOAD DATABASE README OUTPUT``.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -34,8 +35,9 @@ OLD_DELIVERY_FILES = {"install.cmd", "install.ps1", "sampleon.cmd", "sampleoff.c
 
 def write_archive(output: Path, files: Sequence[PayloadFile], maximum_bytes: int) -> int:
     """Write a normal Deflate ZIP and enforce the exclusive limit on its actual bytes."""
-    with zipfile.ZipFile(str(output), "w", compression=zipfile.ZIP_DEFLATED,
-                         compresslevel=6, allowZip64=False) as archive:
+    with zipfile.ZipFile(
+        str(output), "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6, allowZip64=False
+    ) as archive:
         for source, relative in files:
             archive.write(str(source), relative)
     size = output.stat().st_size
@@ -89,8 +91,14 @@ def archive_groups(files: Sequence[PayloadFile], temporary: Path, maximum_bytes:
     return groups
 
 
-def write_ready_portable_delivery(payload: Path, database: Path, readme: Path, output: Path,
-                                  name: str = "APS_Win7_x64", maximum_bytes: int = DELIVERY_MAX_BYTES) -> List[Path]:
+def write_ready_portable_delivery(
+    payload: Path,
+    database: Path,
+    readme: Path,
+    output: Path,
+    name: str = "APS_Win7_x64",
+    maximum_bytes: int = DELIVERY_MAX_BYTES,
+) -> List[Path]:
     """Produce all ordinary ZIP parts and their common Win7-readable instructions."""
     payload, database, readme, output = (path.resolve() for path in (payload, database, readme, output))
     maximum_bytes = admit_delivery_max_bytes(maximum_bytes)
@@ -145,8 +153,9 @@ def main() -> int:
     parser.add_argument("--maximum-bytes", type=int, default=DELIVERY_MAX_BYTES)
     args = parser.parse_args()
     try:
-        archives = write_ready_portable_delivery(args.payload, args.database, args.readme, args.output,
-                                                  args.name, args.maximum_bytes)
+        archives = write_ready_portable_delivery(
+            args.payload, args.database, args.readme, args.output, args.name, args.maximum_bytes
+        )
     except (BackupIntegrityError, OSError, sqlite3.Error, ValueError, zipfile.LargeZipFile) as exc:
         parser.exit(1, "[ready portable] " + str(exc) + "\n")
     for path in archives:

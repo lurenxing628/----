@@ -71,15 +71,22 @@ def occupying_tasks(tasks, low, high, *, task_intervals):
 
 
 def identity_issue(kind):
-    return {"code": "resource_identity_unknown", "message": "保存任务缺少永久资源身份，资源汇总保留覆盖缺口。",
-            "field": kind, "kind": kind}
+    return {
+        "code": "resource_identity_unknown",
+        "message": "保存任务缺少永久资源身份，资源汇总保留覆盖缺口。",
+        "field": kind,
+        "kind": kind,
+    }
 
 
 def resource_identity_issues(tasks, start: datetime, end: datetime, *, task_intervals):
     """One window's missing resource identities, read from its occupancy rows without building calendar geometry."""
-    return [identity_issue(kind)
-            for task, _ in occupying_tasks(tasks, start, end, task_intervals=task_intervals)
-            for kind in KINDS if task[kind] is None]
+    return [
+        identity_issue(kind)
+        for task, _ in occupying_tasks(tasks, start, end, task_intervals=task_intervals)
+        for kind in KINDS
+        if task[kind] is None
+    ]
 
 
 class OccupancyDetail(NamedTuple):
@@ -170,21 +177,34 @@ class OccupancyQueries:
         self._rows.append(OccRowInputRow(arrangement, source, actual, rank, segment))
         return len(self._rows) - 1
 
-    def subject(self, source: int, kind: str, key: str, *, segments: bool = False, multi_only: bool = False,
-                conflict_segments: bool = False, day_cells: bool = False) -> int:
+    def subject(
+        self,
+        source: int,
+        kind: str,
+        key: str,
+        *,
+        segments: bool = False,
+        multi_only: bool = False,
+        conflict_segments: bool = False,
+        day_cells: bool = False,
+    ) -> int:
         """One resource on one source; registering it again adds what the new call asks for (its segments stay
         multi-operation only while every caller asking for segments wants only those)."""
         operator = kind == "operator"
         index = (self.frame.operators if operator else self.frame.machines)[key]
         handle = self._subjects.setdefault((source, operator, index), len(self._subject_rows))
         if handle == len(self._subject_rows):
-            self._subject_rows.append(OccSubjectInputRow(source, operator, index, segments, multi_only and segments,
-                                                         conflict_segments, day_cells))
+            self._subject_rows.append(
+                OccSubjectInputRow(
+                    source, operator, index, segments, multi_only and segments, conflict_segments, day_cells
+                )
+            )
             return handle
         row = self._subject_rows[handle]
         self._subject_rows[handle] = row._replace(
             need_segments=row.need_segments or segments,
-            segments_multi_only=(row.segments_multi_only or not row.need_segments) and (multi_only or not segments)
+            segments_multi_only=(row.segments_multi_only or not row.need_segments)
+            and (multi_only or not segments)
             and (row.need_segments or segments),
             need_conflict_segments=row.need_conflict_segments or conflict_segments,
             need_day_cells=row.need_day_cells or day_cells,
@@ -207,7 +227,9 @@ class OccupancyQueries:
         self._order = sorted(range(len(self._subject_rows)), key=lambda handle: self._subject_rows[handle][:3])
         position = {handle: rank for rank, handle in enumerate(self._order)}
         self.frame.add(
-            BIT_PLAN_OCCUPANCY, occ_sources=self._sources, occ_rows=self._rows,
+            BIT_PLAN_OCCUPANCY,
+            occ_sources=self._sources,
+            occ_rows=self._rows,
             occ_subjects=[self._subject_rows[handle] for handle in self._order],
             occ_queries=[query._replace(subject_idx=position[subject]) for subject, query in self._queries],
         )
@@ -227,13 +249,16 @@ class OccupancyQueries:
             facts = facts_by_position[rank]
             segments = tuple(OccupancySegment(*row) for row in reader.take("occ_segments", facts.segment_count))
             conflicts = tuple(
-                OccupancyConflictSegment(row.start_us, row.end_us, row.layers, reader.ops("occ_conflict_segment_ops",
-                                                                                          row.op_count))
-                for row in reader.take("occ_conflict_segments", facts.conflict_segment_count))
+                OccupancyConflictSegment(
+                    row.start_us, row.end_us, row.layers, reader.ops("occ_conflict_segment_ops", row.op_count)
+                )
+                for row in reader.take("occ_conflict_segments", facts.conflict_segment_count)
+            )
             subjects[handle] = OccupancySubject(segments, facts.segments_truncated, conflicts, ())
         for rank, handle in enumerate(self._order):
             subjects[handle] = subjects[handle]._replace(
-                day_cells=tuple(reader.take("occ_day_cells", facts_by_position[rank].day_cell_count)))
+                day_cells=tuple(reader.take("occ_day_cells", facts_by_position[rank].day_cell_count))
+            )
         reader.finish(len(self._queries), len(self._order))
         return OccupancyResult(queries, subjects)
 
@@ -260,7 +285,7 @@ class _Reader:
     def take(self, table: str, count: int) -> Sequence[Any]:
         start = self.cursor[table]
         self.cursor[table] = start + count
-        return self._tables[table][start:start + count]
+        return self._tables[table][start : start + count]
 
     def ops(self, table: str, count: int) -> Tuple[int, ...]:
         return tuple(row.op_idx for row in self.take(table, count))
@@ -270,15 +295,21 @@ class _Reader:
         details = tuple(OccupancyDetail(*row) for row in self.take("occ_details", measures.detail_count))
         spans: Dict[int, List[ConflictSpan]] = {OCC_SPAN_CALENDAR: [], OCC_SPAN_RESERVATION: []}
         for row in self.take("occ_spans", measures.span_count):
-            spans[row.kind].append(ConflictSpan(
-                row.start_us, row.end_us, self.ops("occ_span_ops", row.op_count),
-                tuple(item.row_rank for item in self.take("occ_span_row_ranks", row.row_count))))
+            spans[row.kind].append(
+                ConflictSpan(
+                    row.start_us,
+                    row.end_us,
+                    self.ops("occ_span_ops", row.op_count),
+                    tuple(item.row_rank for item in self.take("occ_span_row_ranks", row.row_count)),
+                )
+            )
         return OccupancyCell(measures, details, tuple(spans[OCC_SPAN_CALENDAR]), tuple(spans[OCC_SPAN_RESERVATION]))
 
     def finish(self, queries: int, subjects: int) -> None:
         response = self.response
         if (len(response.occ_query_facts), len(response.occ_subject_facts)) != (queries, subjects) or any(
-                self.cursor[table] != len(rows) for table, rows in self._tables.items()):
+            self.cursor[table] != len(rows) for table, rows in self._tables.items()
+        ):
             raise KernelProtocolError("aps-solver 的计划占用响应行数与登记的查询对不上")
 
 
@@ -300,6 +331,12 @@ class OccupancyResult:
 
 def format_conflict_spans(spans: Sequence[ConflictSpan], operation_refs: Sequence[str], row_refs: Sequence[str]):
     """Conflict spans as public rows; ``operation_refs``/``row_refs`` name the indexes and ranks the frame used."""
-    return [{"start": us_to_iso(span.start_us), "end": us_to_iso(span.end_us),
-             "operation_refs": [operation_refs[op] for op in span.ops],
-             "row_refs": [row_refs[rank] for rank in span.ranks]} for span in spans]
+    return [
+        {
+            "start": us_to_iso(span.start_us),
+            "end": us_to_iso(span.end_us),
+            "operation_refs": [operation_refs[op] for op in span.ops],
+            "row_refs": [row_refs[rank] for rank in span.ranks],
+        }
+        for span in spans
+    ]

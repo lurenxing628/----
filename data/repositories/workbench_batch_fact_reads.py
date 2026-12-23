@@ -10,12 +10,27 @@ from .base_repo import BaseRepository
 from .sqlite_rows import raw_table_select_sql
 
 BATCH_FACT_TABLES = (
-    "Batches", "BatchOperations", "Parts", "PartOperations", "ExternalGroups",
-    "BatchMaterials", "BatchMaterialStages", "BatchMaterialArrivals",
-    "BatchQuantitySplits", "Materials",
-    "Machines", "MachineOpTypes", "Operators", "OperatorMachine", "OperatorSkill",
-    "OpTypes", "Suppliers", "WorkbenchSupplierOpTypes", "WorkbenchOperatorProfiles",
-    "WorkbenchEntityRefs", "BatchExternalContexts",
+    "Batches",
+    "BatchOperations",
+    "Parts",
+    "PartOperations",
+    "ExternalGroups",
+    "BatchMaterials",
+    "BatchMaterialStages",
+    "BatchMaterialArrivals",
+    "BatchQuantitySplits",
+    "Materials",
+    "Machines",
+    "MachineOpTypes",
+    "Operators",
+    "OperatorMachine",
+    "OperatorSkill",
+    "OpTypes",
+    "Suppliers",
+    "WorkbenchSupplierOpTypes",
+    "WorkbenchOperatorProfiles",
+    "WorkbenchEntityRefs",
+    "BatchExternalContexts",
 )
 #: ``gap_check_tables`` 的工序行在原表各列之外多读的台账读数，只供列表“工序缺项”判定用。
 _EXECUTION_GAP_COLUMNS = ("rep_cnt", "known_qty", "records_complete")
@@ -100,7 +115,9 @@ def _readiness_subset(readiness: Mapping[str, Any], batch_ids: Collection[str]) 
     req_ids = {row["id"] for row in materials}
     return {
         "BatchMaterials": materials,
-        "BatchMaterialArrivals": [row for row in readiness["BatchMaterialArrivals"] if row["requirement_id"] in req_ids],
+        "BatchMaterialArrivals": [
+            row for row in readiness["BatchMaterialArrivals"] if row["requirement_id"] in req_ids
+        ],
     }
 
 
@@ -173,15 +190,40 @@ class BatchFactReads(BaseRepository):
             else []
         )
         return {
-            "Machines": self._fetch_union_by_rowid("Machines", (), [("machine_id IN (SELECT value FROM json_each(?))", machine_ids)], ordered=ordered),
-            "MachineOpTypes": self._fetch_union_by_rowid("MachineOpTypes", (), [("machine_id IN (SELECT value FROM json_each(?))", machine_ids)], ordered=ordered),
-            "Operators": self._fetch_union_by_rowid("Operators", (), [("operator_id IN (SELECT value FROM json_each(?))", operator_ids)], ordered=ordered),
+            "Machines": self._fetch_union_by_rowid(
+                "Machines", (), [("machine_id IN (SELECT value FROM json_each(?))", machine_ids)], ordered=ordered
+            ),
+            "MachineOpTypes": self._fetch_union_by_rowid(
+                "MachineOpTypes", (), [("machine_id IN (SELECT value FROM json_each(?))", machine_ids)], ordered=ordered
+            ),
+            "Operators": self._fetch_union_by_rowid(
+                "Operators", (), [("operator_id IN (SELECT value FROM json_each(?))", operator_ids)], ordered=ordered
+            ),
             "OperatorMachine": operator_machines,
-            "OperatorSkill": self._fetch_union_by_rowid("OperatorSkill", (), [("operator_id IN (SELECT value FROM json_each(?))", operator_ids)], ordered=ordered),
-            "WorkbenchOperatorProfiles": self._fetch_union_by_rowid("WorkbenchOperatorProfiles", (), [("operator_id IN (SELECT value FROM json_each(?))", operator_ids)], ordered=ordered),
-            "OpTypes": self._fetch_union_by_rowid("OpTypes", (), [("op_type_id IN (SELECT value FROM json_each(?))", op_type_ids)], ordered=ordered),
-            "Suppliers": self._fetch_union_by_rowid("Suppliers", (), [("supplier_id IN (SELECT value FROM json_each(?))", supplier_ids)], ordered=ordered),
-            "WorkbenchSupplierOpTypes": self._fetch_union_by_rowid("WorkbenchSupplierOpTypes", (), [("supplier_id IN (SELECT value FROM json_each(?))", supplier_ids)], ordered=ordered),
+            "OperatorSkill": self._fetch_union_by_rowid(
+                "OperatorSkill",
+                (),
+                [("operator_id IN (SELECT value FROM json_each(?))", operator_ids)],
+                ordered=ordered,
+            ),
+            "WorkbenchOperatorProfiles": self._fetch_union_by_rowid(
+                "WorkbenchOperatorProfiles",
+                (),
+                [("operator_id IN (SELECT value FROM json_each(?))", operator_ids)],
+                ordered=ordered,
+            ),
+            "OpTypes": self._fetch_union_by_rowid(
+                "OpTypes", (), [("op_type_id IN (SELECT value FROM json_each(?))", op_type_ids)], ordered=ordered
+            ),
+            "Suppliers": self._fetch_union_by_rowid(
+                "Suppliers", (), [("supplier_id IN (SELECT value FROM json_each(?))", supplier_ids)], ordered=ordered
+            ),
+            "WorkbenchSupplierOpTypes": self._fetch_union_by_rowid(
+                "WorkbenchSupplierOpTypes",
+                (),
+                [("supplier_id IN (SELECT value FROM json_each(?))", supplier_ids)],
+                ordered=ordered,
+            ),
         }
 
     def _fetch_entity_refs_by_refs(
@@ -202,7 +244,7 @@ class BatchFactReads(BaseRepository):
         if active_only:
             clauses.append("r.active = 1")
         return self.fetchall(
-            'SELECT r.* FROM json_each(?) AS j '
+            "SELECT r.* FROM json_each(?) AS j "
             'CROSS JOIN "WorkbenchEntityRefs" AS r '
             f"ON {' AND '.join(clauses)} "
             "ORDER BY r.rowid",
@@ -215,9 +257,7 @@ class BatchFactReads(BaseRepository):
         *,
         seed_rows: Sequence[Dict[str, Any]] = (),
     ) -> List[Dict[str, Any]]:
-        seeded_active = {
-            (row["kind"], row["entity_key"]) for row in seed_rows if row["active"]
-        }
+        seeded_active = {(row["kind"], row["entity_key"]) for row in seed_rows if row["active"]}
         unique_pairs = sorted(
             {
                 pair
@@ -229,7 +269,7 @@ class BatchFactReads(BaseRepository):
         )
         fetched = (
             self.fetchall(
-                'SELECT r.* FROM json_each(?) AS p '
+                "SELECT r.* FROM json_each(?) AS p "
                 'CROSS JOIN "WorkbenchEntityRefs" AS r '
                 "ON r.kind = json_extract(p.value, '$[0]') "
                 "AND r.entity_key = json_extract(p.value, '$[1]') "
@@ -281,9 +321,7 @@ class BatchFactReads(BaseRepository):
             inspection, owner_keys = _inspection_subset(inspected, batch_ids)
             machine_ids, operator_ids, supplier_ids, op_type_ids = owner_keys
         material_tables = (
-            self.material_readiness_tables(batch_ids)
-            if readiness is None
-            else _readiness_subset(readiness, batch_ids)
+            self.material_readiness_tables(batch_ids) if readiness is None else _readiness_subset(readiness, batch_ids)
         )
         req_ids = [row["id"] for row in material_tables["BatchMaterials"]]
         material_ids = {row["material_id"] for row in material_tables["BatchMaterials"]}
@@ -304,7 +342,9 @@ class BatchFactReads(BaseRepository):
         ]
         return {
             "Batches": batches,
-            "Parts": self._fetch_union_by_rowid("Parts", (), [("part_no IN (SELECT value FROM json_each(?))", part_nos)]),
+            "Parts": self._fetch_union_by_rowid(
+                "Parts", (), [("part_no IN (SELECT value FROM json_each(?))", part_nos)]
+            ),
             "PartOperations": [],
             "ExternalGroups": [],
             **material_tables,

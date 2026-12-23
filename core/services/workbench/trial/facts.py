@@ -65,7 +65,9 @@ def read_execution_facts(
 
 def project_execution_facts(
     facts: TrialExecutionFacts,
-) -> Tuple[AdmittedExecutionProjections, Dict[str, Dict[str, Any]], Dict[str, ReportedExecution], Dict[str, Dict[str, Any]]]:
+) -> Tuple[
+    AdmittedExecutionProjections, Dict[str, Dict[str, Any]], Dict[str, ReportedExecution], Dict[str, Dict[str, Any]]
+]:
     """``facts`` 的投影：(准入范围与结案闭包的全部执行投影, 准入范围的执行快照, 准入范围的已报工投影, 准入范围的台账工序行)。
     全部投影交给结案判定；快照、已报工投影与工序行只留准入范围，比较基准不变。"""
     projections = project_loaded_fact_map(facts.loaded)

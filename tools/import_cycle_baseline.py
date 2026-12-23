@@ -72,9 +72,7 @@ class CycleBaselineComparison:
     @property
     def has_new(self) -> bool:
         return (
-            any(self.new_cycles.values())
-            or any(self.new_edges.values())
-            or bool(self.new_unresolved_dynamic_imports)
+            any(self.new_cycles.values()) or any(self.new_edges.values()) or bool(self.new_unresolved_dynamic_imports)
         )
 
     @property
@@ -227,10 +225,7 @@ def load_baseline(path: str, *, expected_scope: str) -> Optional[CycleBaseline]:
 
 
 def _payload_rows(cycles: CycleMap) -> List[dict]:
-    return [
-        {"members": signature.split("|"), "edges": sorted(edges)}
-        for signature, edges in sorted(cycles.items())
-    ]
+    return [{"members": signature.split("|"), "edges": sorted(edges)} for signature, edges in sorted(cycles.items())]
 
 
 def _unresolved_payload_rows(counts: Dict[UnresolvedDynamicKey, int]) -> List[dict]:
@@ -267,19 +262,11 @@ def write_baseline(path: str, result: dict, *, scope: str) -> None:
 
 def _baseline_supersets(signature: str, baseline: CycleMap) -> List[str]:
     members = set(signature.split("|"))
-    return [
-        baseline_signature
-        for baseline_signature in baseline
-        if members <= set(baseline_signature.split("|"))
-    ]
+    return [baseline_signature for baseline_signature in baseline if members <= set(baseline_signature.split("|"))]
 
 
 def _new_cycle_signatures(current: CycleMap, baseline: CycleMap) -> Set[str]:
-    return {
-        signature
-        for signature in current
-        if not _baseline_supersets(signature, baseline)
-    }
+    return {signature for signature in current if not _baseline_supersets(signature, baseline)}
 
 
 def _new_edges(current: CycleMap, baseline: CycleMap) -> Set[CycleEdge]:
@@ -334,9 +321,7 @@ def compare_with_baseline(path: str, result: dict, *, expected_scope: str) -> Cy
         baseline_missing=False,
         new_cycles={name: _new_cycle_signatures(cycles, baseline.cycles[name]) for name, cycles in current.items()},
         new_edges={name: _new_edges(cycles, baseline.cycles[name]) for name, cycles in current.items()},
-        new_unresolved_dynamic_imports=_new_unresolved_dynamic_imports(
-            result, baseline.unresolved_dynamic_imports
-        ),
+        new_unresolved_dynamic_imports=_new_unresolved_dynamic_imports(result, baseline.unresolved_dynamic_imports),
     )
 
 

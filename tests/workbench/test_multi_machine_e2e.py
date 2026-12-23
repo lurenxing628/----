@@ -54,7 +54,14 @@ def _setup(case, hours, *, downtime=None):
         conn.execute(
             "INSERT INTO MachineDowntimes(machine_id,scope_type,scope_value,start_time,end_time,"
             "start_us,end_us,reason_code,status) VALUES (?,'machine',?,?,?,?,?,'maintenance','active')",
-            (machine, machine, START.isoformat(" "), until.isoformat(" "), datetime_to_us(START), datetime_to_us(until)),
+            (
+                machine,
+                machine,
+                START.isoformat(" "),
+                until.isoformat(" "),
+                datetime_to_us(START),
+                datetime_to_us(until),
+            ),
         )
     conn.commit()
     return case.settings(*batches, start_date=DAY.date().isoformat(), end_date="2026-09-15")
@@ -62,7 +69,9 @@ def _setup(case, hours, *, downtime=None):
 
 def _adopt(case, ref, version=1):
     token = candidate_adopt_preview(case, ref)
-    result = candidate_adopt_service(case.conn).adopt(ref, token, f"multi-machine-adopt-{version}", CANDIDATE_ADOPT_INTENT)
+    result = candidate_adopt_service(case.conn).adopt(
+        ref, token, f"multi-machine-adopt-{version}", CANDIDATE_ADOPT_INTENT
+    )
     assert result["result"] == "committed", result
     plan = result["data"]["official_plan"]
     assert plan["version"] == version
@@ -83,7 +92,9 @@ def _check_load(case, plan_ref, *, capacity, occupied, ratio, start=DAY, end=DAY
 
 
 def _edge_types(conn, version):
-    (edges,) = conn.execute("SELECT critical_edges_json FROM ScheduleCriticalChain WHERE version=?", (version,)).fetchone()
+    (edges,) = conn.execute(
+        "SELECT critical_edges_json FROM ScheduleCriticalChain WHERE version=?", (version,)
+    ).fetchone()
     return {e["edge_type"] for e in json.loads(edges)}
 
 
@@ -93,10 +104,15 @@ def test_k2_parallel_schedule_adopt_report_and_invariants(job_case):
     ref = refs[0]
     store = CandidateStore(case.conn)
     assert sorted((t["machine_id"], t["operator_id"], t["start_time"], t["end_time"]) for t in store.tasks(ref)) == [
-        ("M1", "O1", START, NOON), ("M2", "O1", START, NOON),
+        ("M1", "O1", START, NOON),
+        ("M2", "O1", START, NOON),
     ]
     metrics = store.candidate(ref)["artifact"]["metrics"]
-    assert (metrics["operator_used_count"], metrics["operator_busy_hours_total"], metrics["operator_util_avg"]) == (1, 8, 1)
+    assert (metrics["operator_used_count"], metrics["operator_busy_hours_total"], metrics["operator_util_avg"]) == (
+        1,
+        8,
+        1,
+    )
 
     response = candidate_api(case).get(
         f"{SCHEDULING_BASE}/runs/{run_ref}/decision", query_string={"selected_candidate_ref": ref}
@@ -136,7 +152,8 @@ def test_k2_unsaturated_sequential_gantt_emits_no_operator_edge(job_case):
     _, refs = compute(case, _setup(case, (4, 4), downtime=("M2", NOON)))
     tasks = CandidateStore(case.conn).tasks(refs[0])
     assert sorted((t["machine_id"], t["start_time"], t["end_time"]) for t in tasks) == [
-        ("M1", START, NOON), ("M2", NOON, END),
+        ("M1", START, NOON),
+        ("M2", NOON, END),
     ]
     _adopt(case, refs[0])
     assert "operator" not in _edge_types(case.conn, 1)
@@ -160,9 +177,13 @@ def test_k3_to_k2_downgrade_replan_s5_and_safe_adoption(job_case):
     assert conflict["code"] == "locked_capacity_exceeded"
     assert "人员 O1" in conflict["message"] and "同时看管 2 台设备" in conflict["message"]
 
-    ref = next(c["candidate_ref"] for c in store.candidate_manifest(run_ref) if c["strategy_role"] == "rush_minimal_shift")
+    ref = next(
+        c["candidate_ref"] for c in store.candidate_manifest(run_ref) if c["strategy_role"] == "rush_minimal_shift"
+    )
     assert sorted((t["start_time"], t["end_time"]) for t in store.tasks(ref)) == [
-        (START, NOON), (START, NOON), (NOON, END),
+        (START, NOON),
+        (START, NOON),
+        (NOON, END),
     ]
     plan = _adopt(case, ref, version=2)
     assert "operator" in _edge_types(case.conn, 2)
@@ -175,7 +196,9 @@ def test_preflight_pinned_staggered_k3_to_k2_downgrade_blocker_contract(job_case
     _, refs = compute(case, settings)
     tasks = CandidateStore(case.conn).tasks(refs[0])
     assert sorted((t["machine_id"], t["start_time"], t["end_time"]) for t in tasks) == [
-        ("M1", START, DAY.replace(hour=11)), ("M2", START, NOON), ("M3", DAY.replace(hour=10), DAY.replace(hour=14)),
+        ("M1", START, DAY.replace(hour=11)),
+        ("M2", START, NOON),
+        ("M3", DAY.replace(hour=10), DAY.replace(hour=14)),
     ]
     _adopt(case, refs[0])
 

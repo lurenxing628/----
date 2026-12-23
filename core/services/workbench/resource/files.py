@@ -61,12 +61,7 @@ class WorkbenchResourceFileService:
         category = request["category"] if self.kind == "op_type" else None
         source, notices = prepared.parsed()
         # 编号列在读文件时已转成文字；没有编号（留空、\N 或这一格已报错）的行不参与查库。
-        codes = sorted({
-            code
-            for item in source
-            for code in (item["values"].get("business_code"),)
-            if code is not None
-        })
+        codes = sorted({code for item in source for code in (item["values"].get("business_code"),) if code is not None})
         file_labels = (
             {
                 item["row"]: item["values"]["label"].strip(PYTHON38_ISSPACE_CHARS)
@@ -89,13 +84,17 @@ class WorkbenchResourceFileService:
         inputs = ResourceFileInput(self.reader, preparation)
         adapter = self.adapter
         prepare_change = (
-            (lambda code, identity, payload, state, related: adapter.prepare_import(
-                code, identity, payload, state, related=related
-            ))
+            (
+                lambda code, identity, payload, state, related: adapter.prepare_import(
+                    code, identity, payload, state, related=related
+                )
+            )
             if isinstance(adapter, WorkbenchSupplierService)
-            else (lambda code, identity, payload, state, related: adapter.prepare_import(
-                code, identity, payload, state, preparation, related=related
-            ))
+            else (
+                lambda code, identity, payload, state, related: adapter.prepare_import(
+                    code, identity, payload, state, preparation, related=related
+                )
+            )
         )
         planned = [
             self._import_row(
@@ -120,8 +119,12 @@ class WorkbenchResourceFileService:
                 if value is not None:
                     selected.setdefault(kind, set()).update(value if field in MULTI_CODES else (value,))
         names = {"op_type": {label for label in file_labels.values() if label}} if self.kind == "op_type" else {}
-        return self.reader.preparation(codes={self.kind: set(codes)}, selected_codes=selected,
-            names=names, machine_authorizations=(self.kind == "machine"))
+        return self.reader.preparation(
+            codes={self.kind: set(codes)},
+            selected_codes=selected,
+            names=names,
+            machine_authorizations=(self.kind == "machine"),
+        )
 
     @staticmethod
     def _duplicates(rows, field, file_labels):
@@ -144,7 +147,12 @@ class WorkbenchResourceFileService:
             if len(repeated) > 1 and value in explicit:
                 numbers = ", ".join(str(row["row"]) for row in repeated)
                 for row in repeated:
-                    reject_action_row(row, "文件里有重复的编号或名称，这些行都没有导入：第 " + numbers + " 行。请去掉重复项后重新上传。", field=field, code="duplicate_entry")
+                    reject_action_row(
+                        row,
+                        "文件里有重复的编号或名称，这些行都没有导入：第 " + numbers + " 行。请去掉重复项后重新上传。",
+                        field=field,
+                        code="duplicate_entry",
+                    )
 
     def _import_row(
         self, source, category, preparation, identities, states, histories, inputs, file_labels, prepare_change
@@ -177,10 +185,17 @@ class WorkbenchResourceFileService:
                 state = states[code]
                 raw = state["supplier"] if self.kind == "supplier" else state["record"]
                 expected = {"state": state}
-                authorizations = preparation.authorizations(self.kind, code) if self.kind in ("machine", "operator") else ()
-                row.update(entity_ref=identity.ref, expected=expected,
-                           before=flat_resource(self.kind, identity, preparation.export_state(self.kind, code), authorizations),
-                           reference_count=reference_count(self.kind, state))
+                authorizations = (
+                    preparation.authorizations(self.kind, code) if self.kind in ("machine", "operator") else ()
+                )
+                row.update(
+                    entity_ref=identity.ref,
+                    expected=expected,
+                    before=flat_resource(
+                        self.kind, identity, preparation.export_state(self.kind, code), authorizations
+                    ),
+                    reference_count=reference_count(self.kind, state),
+                )
                 check_category(self.kind, raw, category)
             normalized, related = inputs.normalize(
                 row["action"],
@@ -217,13 +232,26 @@ class WorkbenchResourceFileService:
         if before is None:
             row["result"] = "new"
             return
-        row["changes"] = {key: {"before": before[key], "after": row["after"][key]} for key in WRITABLE[self.kind]
-                          if key in row["after"] and not same_value(before[key], row["after"][key])}
+        row["changes"] = {
+            key: {"before": before[key], "after": row["after"][key]}
+            for key in WRITABLE[self.kind]
+            if key in row["after"] and not same_value(before[key], row["after"][key])
+        }
         if self.kind == "operator" and row["after"]["skills_declared"] != before["skills_declared"]:
-            row["changes"]["skills_declared"] = {"before": before["skills_declared"], "after": row["after"]["skills_declared"]}
+            row["changes"]["skills_declared"] = {
+                "before": before["skills_declared"],
+                "after": row["after"]["skills_declared"],
+            }
         row["result"] = "update" if row["changes"] else "unchanged"
-        row["requires_confirmation"] = bool(row["changes"] and (row["related"] or row["reference_count"]
-                                            or set(row["changes"]) & {"status", "default_days", "default_merge_mode", "category", "max_concurrent_machines"}))
+        row["requires_confirmation"] = bool(
+            row["changes"]
+            and (
+                row["related"]
+                or row["reference_count"]
+                or set(row["changes"])
+                & {"status", "default_days", "default_merge_mode", "category", "max_concurrent_machines"}
+            )
+        )
 
     def confirm_import(self, preview, *, now: datetime):
         if not self.conn.in_transaction:
@@ -248,8 +276,7 @@ class WorkbenchResourceFileService:
             if self.kind == "op_type" and request.category is not None and identities:
                 repo = WorkbenchResourceTableRepository(self.conn, self.reader.logger)
                 rows = {
-                    row["op_type_id"]: row
-                    for row in repo.raw_rows("op_type", [item.entity_key for item in identities])
+                    row["op_type_id"]: row for row in repo.raw_rows("op_type", [item.entity_key for item in identities])
                 }
                 for identity in identities:
                     check_category(self.kind, rows[identity.entity_key], request.category)
@@ -283,8 +310,6 @@ class WorkbenchResourceFileService:
             code = identity.entity_key
             state = resource_export_state(facts, self.kind, code)
             authorizations = (
-                facts.grouped("authorizations", auth_key)[code]
-                if self.kind in ("machine", "operator")
-                else ()
+                facts.grouped("authorizations", auth_key)[code] if self.kind in ("machine", "operator") else ()
             )
             yield file_resource(self.kind, identity, state, authorizations)

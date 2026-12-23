@@ -15,7 +15,8 @@ from core.services.workbench.facts.delivery_projection import (
 
 
 def common_completed_refs(
-    old: Mapping[str, Mapping[str, Any]], after: Mapping[str, Mapping[str, Any]],
+    old: Mapping[str, Mapping[str, Any]],
+    after: Mapping[str, Mapping[str, Any]],
 ) -> List[str]:
     """The batches both sides' delivery rows schedule completely by plan (not closed out), in permanent ref order."""
     return sorted(
@@ -62,8 +63,9 @@ def common_completed_delivery_from_summaries(
     cohort_reason = _cohort_reason(refs, old_summary, new_summary)
     metric_deltas = {}
     for key in ("overdue_count", "total_tardiness_hours"):
-        delta = metric_delta(METRIC_DEFINITIONS_BY_KEY[key], new_values[key], old_values[key],
-                             delivery_comparable=comparable)
+        delta = metric_delta(
+            METRIC_DEFINITIONS_BY_KEY[key], new_values[key], old_values[key], delivery_comparable=comparable
+        )
         if cohort_reason is not None:
             delta["reason"] = cohort_reason
         metric_deltas[key] = delta

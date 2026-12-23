@@ -45,7 +45,10 @@ from .projection import build_delivery_observation, category, delivery, project_
 _TARGETS = {
     "delivery": (("gantt",), (("plan_ref", "plan_ref"), ("selected_batch_ref", "batch_ref"))),
     "downtime": (("gantt",), (("plan_ref", "plan_ref"), ("selected_task_ref", "task_ref"))),
-    "actual": (("fieldgantt", "field"), (("plan_ref", "plan_ref"), ("task_ref", "task_ref"), ("operation_ref", "operation_ref"))),
+    "actual": (
+        ("fieldgantt", "field"),
+        (("plan_ref", "plan_ref"), ("task_ref", "task_ref"), ("operation_ref", "operation_ref")),
+    ),
     "material": (("batches",), (("batch_ref", "batch_ref"),)),
 }
 
@@ -122,12 +125,14 @@ def _category_counts(categories, observations_by_category, stored):
             if explicit_gap is not None:
                 gaps.append(explicit_gap)
             elif row["risk"]["active"] is None and row["risk"]["code"] != "due_not_applicable":
-                gaps.append({
-                    "source_ref": row["anchor_ref"],
-                    "subject": row["subject"],
-                    "code": row["risk"]["code"],
-                    "message": row["risk"]["message"],
-                })
+                gaps.append(
+                    {
+                        "source_ref": row["anchor_ref"],
+                        "subject": row["subject"],
+                        "code": row["risk"]["code"],
+                        "message": row["risk"]["message"],
+                    }
+                )
         summary["evaluation_gaps"] = gaps
         summary.update(handling_counts(handled_by_category[name]))
     return categories
@@ -293,9 +298,7 @@ class WorkbenchDashboardService:
         facts = DashboardFacts(self.conn, as_of).load()
         stored, identities = read_stored(self.repo)
         handled_material_refs = {
-            identity["batch_ref"]
-            for identity in identities.values()
-            if identity["category"] == "material"
+            identity["batch_ref"] for identity in identities.values() if identity["category"] == "material"
         }
         # 齐套要按批次查来源编号，留在读快照里提取不可变事实；交期、报工、停机在 project() 里只用已读出的事实。
         with query_only(self.conn):
@@ -332,9 +335,7 @@ class WorkbenchDashboardService:
         for name in ("actual", "downtime"):
             found, categories[name] = facts.observations(name)
             observations_by_category[name] = found
-        observations_by_category["material"] = [
-            project_material_batch_fact(fact) for fact in sources.material.facts
-        ]
+        observations_by_category["material"] = [project_material_batch_fact(fact) for fact in sources.material.facts]
         categories["material"] = material_category_summary(sources.material)
         external_summary, external_items = sources.external
         categories["candidate"] = category(facts.candidates["state"], issues=facts.candidates["issues"])
@@ -431,9 +432,7 @@ class WorkbenchDashboardService:
     def selected(data, query):
         term = query.query.strip().casefold()
         selected = [
-            item
-            for item in data["items"]
-            if matches(item["category"], item["subject"], item["handling"], query, term)
+            item for item in data["items"] if matches(item["category"], item["subject"], item["handling"], query, term)
         ]
 
         def key(item):
@@ -528,7 +527,9 @@ class WorkbenchDashboardService:
             pagination,
             query,
             check_item_ref,
-            in_scope=any(entry.item_ref == check_item_ref for entry in selected) if check_item_ref is not None else False,
+            in_scope=any(entry.item_ref == check_item_ref for entry in selected)
+            if check_item_ref is not None
+            else False,
         )
 
     def prepare_workspace(
@@ -547,17 +548,30 @@ class WorkbenchDashboardService:
             selected, query.number, query.size, [{"field": query.sort, "direction": query.direction}]
         )
         return self._workspace_result(
-            data["plan"], data["as_of"], data["categories"], data["candidate_catalog"],
-            items, pagination, query, check_item_ref,
-            in_scope=any(item["item_ref"] == check_item_ref for item in selected) if check_item_ref is not None else False,
+            data["plan"],
+            data["as_of"],
+            data["categories"],
+            data["candidate_catalog"],
+            items,
+            pagination,
+            query,
+            check_item_ref,
+            in_scope=any(item["item_ref"] == check_item_ref for item in selected)
+            if check_item_ref is not None
+            else False,
         )
 
     def _workspace_result(
         self, plan, as_of_text, categories, catalog, page_items, pagination, query, check_item_ref, *, in_scope: bool
     ):
         result: Dict[str, Any] = {
-            "plan": plan, "as_of": as_of_text, "categories": categories, "candidate_catalog": catalog,
-            "items": [self.public_item(item) for item in page_items], "page": pagination, "scope": query.scope(),
+            "plan": plan,
+            "as_of": as_of_text,
+            "categories": categories,
+            "candidate_catalog": catalog,
+            "items": [self.public_item(item) for item in page_items],
+            "page": pagination,
+            "scope": query.scope(),
         }
         if check_item_ref is not None:
             result["checked_item"] = {"item_ref": check_item_ref, "in_scope": in_scope}

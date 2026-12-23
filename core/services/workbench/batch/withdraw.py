@@ -50,7 +50,9 @@ class WorkbenchBatchWithdrawService:
         self.clock = clock
         self.actor_provider = actor_provider
 
-    def apply(self, located: LocatedWithdrawal, payload: Mapping[str, Any], *, request_key: str) -> WorkbenchCommandOutcome:
+    def apply(
+        self, located: LocatedWithdrawal, payload: Mapping[str, Any], *, request_key: str
+    ) -> WorkbenchCommandOutcome:
         """在当前正式版登记撤出这一批；``request_key`` 是本命令回执的请求键。撤出最后一批也只写这条登记，版本归档与
         活表都不动。"""
         withdrawn_at = self.clock().isoformat(timespec="seconds")
@@ -67,6 +69,10 @@ class WorkbenchBatchWithdrawService:
         prune_batches(self.conn, (located.ref,))
         return WorkbenchCommandOutcome(
             "committed",
-            {"entity_ref": located.ref, "business_code": located.batch_id, "version": located.version,
-             "withdrawn_at": withdrawn_at},
+            {
+                "entity_ref": located.ref,
+                "business_code": located.batch_id,
+                "version": located.version,
+                "withdrawn_at": withdrawn_at,
+            },
         )

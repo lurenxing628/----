@@ -19,30 +19,60 @@ def _scope_ref(index: int) -> str:
 def _target(direction: SolveDirection) -> Dict[str, Any]:
     order = ["failed_ops", *OBJECTIVE_SPECS[direction.objective].metric_keys]
     return {
-        "objective_status": direction.status, "allotted_decodes": direction.allotted_decodes,
-        "consumed_decodes": direction.consumed_decodes, "first_improvement_seq": direction.first_improvement_seq,
-        "last_improvement_seq": direction.last_improvement_seq, "winner_reason_code": direction.winner_reason_code,
-        "event_total_count": direction.event_total_count, "field_order": order,
-        "stages": [{"phase": span.phase, "first_seq": span.first_seq, "last_seq": span.last_seq,
-                    "decodes": span.decodes, "improvements": span.improvements} for span in direction.stages],
-        "points": [{"seq": point.seq, "phase": point.phase, "search_objective": point.search_objective,
-                    "scope_ref": _scope_ref(point.scope_index), "flags": list(point.flags),
-                    "score": score_display_values(order, point.score)} for point in direction.points],
+        "objective_status": direction.status,
+        "allotted_decodes": direction.allotted_decodes,
+        "consumed_decodes": direction.consumed_decodes,
+        "first_improvement_seq": direction.first_improvement_seq,
+        "last_improvement_seq": direction.last_improvement_seq,
+        "winner_reason_code": direction.winner_reason_code,
+        "event_total_count": direction.event_total_count,
+        "field_order": order,
+        "stages": [
+            {
+                "phase": span.phase,
+                "first_seq": span.first_seq,
+                "last_seq": span.last_seq,
+                "decodes": span.decodes,
+                "improvements": span.improvements,
+            }
+            for span in direction.stages
+        ],
+        "points": [
+            {
+                "seq": point.seq,
+                "phase": point.phase,
+                "search_objective": point.search_objective,
+                "scope_ref": _scope_ref(point.scope_index),
+                "flags": list(point.flags),
+                "score": score_display_values(order, point.score),
+            }
+            for point in direction.points
+        ],
     }
 
 
 def saved_process(outcome: SolveOutcome, config) -> Dict[str, Any]:
     """``outcome`` 在运行配置 ``config`` 下保存的共同优化过程（契约第 6 节；范围成员待结果准备换成永久编号）。"""
     return {
-        "version": UNIFIED_PROCESS_VERSION, "primary_objective": config.objective,
+        "version": UNIFIED_PROCESS_VERSION,
+        "primary_objective": config.objective,
         "target_objectives": [direction.objective for direction in outcome.directions],
-        "search_depth_tier": config.search_depth_tier, "elapsed_ms": outcome.elapsed_us // 1000,
-        "stop_reason": outcome.stop_reason, "budget_decodes": outcome.budget_decodes,
-        "consumed_decodes": outcome.consumed_decodes, "reused_decodes": outcome.reused_decodes,
+        "search_depth_tier": config.search_depth_tier,
+        "elapsed_ms": outcome.elapsed_us // 1000,
+        "stop_reason": outcome.stop_reason,
+        "budget_decodes": outcome.budget_decodes,
+        "consumed_decodes": outcome.consumed_decodes,
+        "reused_decodes": outcome.reused_decodes,
         "first_complete_seq": outcome.first_complete_seq,
         "targets": {direction.objective: _target(direction) for direction in outcome.directions},
-        "scopes": {_scope_ref(index): {"objective_scope": scope.objective_scope,
-                                      "components_known": scope.components_known, "is_complete": scope.is_complete,
-                                      "scheduled_operation_ids": scope.op_ids, "complete_batch_ids": scope.batch_ids}
-                   for index, scope in enumerate(outcome.scopes)},
+        "scopes": {
+            _scope_ref(index): {
+                "objective_scope": scope.objective_scope,
+                "components_known": scope.components_known,
+                "is_complete": scope.is_complete,
+                "scheduled_operation_ids": scope.op_ids,
+                "complete_batch_ids": scope.batch_ids,
+            }
+            for index, scope in enumerate(outcome.scopes)
+        },
     }

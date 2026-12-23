@@ -3,6 +3,7 @@
 词表决策：.codestable/compound/2026-09-13-decision-ui-copy-glossary.md。
 前端对应 frontend/workbench/app/WorkbenchTerms.js，两边句式保持一致。
 """
+
 import re
 from datetime import datetime, timedelta, timezone
 

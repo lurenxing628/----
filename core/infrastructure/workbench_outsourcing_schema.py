@@ -20,24 +20,42 @@ UNRETURNED_PREDICATE = "confirmed_state != '" + _RETURNED + "'"
 def workbench_outsourcing_objects():
     objects = {
         "WorkbenchOutsourcingReceipts": """CREATE TABLE WorkbenchOutsourcingReceipts (
-            outsourcing_ref """ + _REF.format("outsourcing_ref") + """ PRIMARY KEY,
-            target_kind TEXT NOT NULL """ + enum_check("target_kind", OUTSOURCING_TARGET_KIND_VALUES) + """,
+            outsourcing_ref """
+        + _REF.format("outsourcing_ref")
+        + """ PRIMARY KEY,
+            target_kind TEXT NOT NULL """
+        + enum_check("target_kind", OUTSOURCING_TARGET_KIND_VALUES)
+        + """,
             batch_ref TEXT NOT NULL, supplier_ref TEXT NOT NULL,
             origin_json TEXT NOT NULL, identity_json TEXT NOT NULL, created_at TEXT NOT NULL,
-            latest_fact_ref """ + _REF.format("latest_fact_ref") + """,
+            latest_fact_ref """
+        + _REF.format("latest_fact_ref")
+        + """,
             history_count INTEGER NOT NULL CHECK(typeof(history_count)='integer' AND history_count>0),
             sent TEXT NOT NULL, planned TEXT NOT NULL, returned TEXT,
-            confirmed_state TEXT NOT NULL """ + _CONFIRMED_STATE + """,
-            declared_operator TEXT NOT NULL """ + nonblank_text_check("declared_operator") + """,
-            local_operator TEXT NOT NULL """ + nonblank_text_check("local_operator") + """,
-            reason TEXT NOT NULL """ + nonblank_text_check("reason") + """,
+            confirmed_state TEXT NOT NULL """
+        + _CONFIRMED_STATE
+        + """,
+            declared_operator TEXT NOT NULL """
+        + nonblank_text_check("declared_operator")
+        + """,
+            local_operator TEXT NOT NULL """
+        + nonblank_text_check("local_operator")
+        + """,
+            reason TEXT NOT NULL """
+        + nonblank_text_check("reason")
+        + """,
             recorded_at TEXT NOT NULL,
             returned_quantity INTEGER NOT NULL DEFAULT 0 CHECK(typeof(returned_quantity)='integer'
-                AND returned_quantity>=0 AND (confirmed_state IN """ + _ARRIVED_STATES + """ OR returned_quantity=0)),
+                AND returned_quantity>=0 AND (confirmed_state IN """
+        + _ARRIVED_STATES
+        + """ OR returned_quantity=0)),
             last_arrival_at TEXT,
             CHECK(planned>=sent AND (returned IS NULL OR returned>=sent)),
             CHECK(sent<=recorded_at AND (returned IS NULL OR returned<=recorded_at)),
-            CHECK((confirmed_state='""" + _RETURNED + """')=(returned IS NOT NULL)),
+            CHECK((confirmed_state='"""
+        + _RETURNED
+        + """')=(returned IS NOT NULL)),
             FOREIGN KEY(batch_ref) REFERENCES WorkbenchEntityRefs(ref),
             FOREIGN KEY(supplier_ref) REFERENCES WorkbenchEntityRefs(ref)
         )""",
@@ -64,20 +82,32 @@ def workbench_outsourcing_objects():
             "ON BatchOperations(batch_id COLLATE NOCASE, piece_id COLLATE NOCASE, seq, id) WHERE source='external'"
         ),
         "WorkbenchOutsourcingFacts": """CREATE TABLE WorkbenchOutsourcingFacts (
-            fact_ref """ + _REF.format("fact_ref") + """ PRIMARY KEY, outsourcing_ref TEXT NOT NULL,
+            fact_ref """
+        + _REF.format("fact_ref")
+        + """ PRIMARY KEY, outsourcing_ref TEXT NOT NULL,
             sequence INTEGER NOT NULL CHECK(typeof(sequence)='integer' AND sequence>0), previous_fact_ref TEXT,
             sent TEXT NOT NULL, planned TEXT NOT NULL, returned TEXT,
-            confirmed_state TEXT NOT NULL """ + _CONFIRMED_STATE + """,
-            declared_operator TEXT NOT NULL """ + nonblank_text_check("declared_operator") + """,
-            local_operator TEXT NOT NULL """ + nonblank_text_check("local_operator") + """,
-            reason TEXT NOT NULL """ + nonblank_text_check("reason") + """, recorded_at TEXT NOT NULL,
+            confirmed_state TEXT NOT NULL """
+        + _CONFIRMED_STATE
+        + """,
+            declared_operator TEXT NOT NULL """
+        + nonblank_text_check("declared_operator")
+        + """,
+            local_operator TEXT NOT NULL """
+        + nonblank_text_check("local_operator")
+        + """,
+            reason TEXT NOT NULL """
+        + nonblank_text_check("reason")
+        + """, recorded_at TEXT NOT NULL,
             before_json TEXT NOT NULL, request_key TEXT NOT NULL UNIQUE,
             arrival_at TEXT,
             arrival_quantity INTEGER NOT NULL DEFAULT 0 CHECK(typeof(arrival_quantity)='integer' AND arrival_quantity>=0),
             UNIQUE(outsourcing_ref,sequence), UNIQUE(previous_fact_ref),
             CHECK(planned>=sent AND (returned IS NULL OR returned>=sent)),
             CHECK(sent<=recorded_at AND (returned IS NULL OR returned<=recorded_at)),
-            CHECK((confirmed_state='""" + _RETURNED + """')=(returned IS NOT NULL)),
+            CHECK((confirmed_state='"""
+        + _RETURNED
+        + """')=(returned IS NOT NULL)),
             FOREIGN KEY(outsourcing_ref) REFERENCES WorkbenchOutsourcingReceipts(outsourcing_ref),
             FOREIGN KEY(previous_fact_ref) REFERENCES WorkbenchOutsourcingFacts(fact_ref),
             FOREIGN KEY(request_key) REFERENCES WorkbenchCommandReceipts(request_key) DEFERRABLE INITIALLY DEFERRED)""",
@@ -115,7 +145,12 @@ def workbench_outsourcing_objects():
         for event in ("UPDATE", "DELETE"):
             name = "wb_outsourcing_" + suffix.lower() + "_no_" + event.lower()
             objects[name] = (
-                "CREATE TRIGGER " + name + " BEFORE " + event + " ON " + table +
-                " BEGIN SELECT RAISE(ABORT,'outsourcing evidence is permanent'); END"
+                "CREATE TRIGGER "
+                + name
+                + " BEFORE "
+                + event
+                + " ON "
+                + table
+                + " BEGIN SELECT RAISE(ABORT,'outsourcing evidence is permanent'); END"
             )
     return objects

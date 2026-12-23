@@ -15,8 +15,12 @@ from .sqlite_rows import batch_execution_summary_sql
 from .workbench_batch_fact_reads import BatchFactReads, resource_owner_keys
 
 _SORT_EXPRESSIONS = {
-    "business_code": "bd.batch_id", "plan_code": "bd.plan_code", "part_no": "bd.part_no", "quantity": "bd.quantity",
-    "due_date": "bd.norm_due", "priority": rank_sql("bd.priority", BATCH_PRIORITY_RANKS),
+    "business_code": "bd.batch_id",
+    "plan_code": "bd.plan_code",
+    "part_no": "bd.part_no",
+    "quantity": "bd.quantity",
+    "due_date": "bd.norm_due",
+    "priority": rank_sql("bd.priority", BATCH_PRIORITY_RANKS),
     "status": rank_sql("bd.derived_status", BATCH_STATUS_RANKS),
 }
 _FACET_COLUMNS = {
@@ -36,7 +40,7 @@ _UNCLOSED_COMPLETED_SQL = (
     " AND bd.batch_id IN (" + active_chassis_batch_ids_sql('(SELECT MAX(version) FROM "ScheduleHistory")') + ")"
     " AND (bd.last_actual_end > ? OR EXISTS ("
     ' SELECT 1 FROM "BatchOperations" o'
-    ' JOIN "BatchExternalContexts" c ON c.operation_id = o.id AND c.merge_mode = \'merged\''
+    " JOIN \"BatchExternalContexts\" c ON c.operation_id = o.id AND c.merge_mode = 'merged'"
     " AND c.group_id IS NOT NULL AND c.group_ref IS NOT NULL AND c.part_no = bd.part_no AND c.sequence = o.seq"
     ' JOIN "WorkbenchPlanSourceRefs" r ON r.active = 1'
     " AND r.source_key = CAST(o.id AS TEXT)"
@@ -104,7 +108,13 @@ def _scalar_filter_clauses(
             clauses.append(clause)
     if "quantity" in column_filters:
         items = column_filters["quantity"]
-        ints = sorted({int(v) for v in items if (type(v) is int or (type(v) is float and v.is_integer())) and 0 <= v <= JS_SAFE_INT_MAX})
+        ints = sorted(
+            {
+                int(v)
+                for v in items
+                if (type(v) is int or (type(v) is float and v.is_integer())) and 0 <= v <= JS_SAFE_INT_MAX
+            }
+        )
         clause = _in_clause("b.quantity", ints, params)
         if clause is None:
             return None
@@ -157,7 +167,7 @@ def _build_candidate_batches_cte(
         " SELECT b.batch_id, r.ref AS batch_ref, b.plan_code, b.part_no,"
         f" b.quantity, {norm_due_sql} AS norm_due, b.priority, b.ready_status"
         ' FROM "Batches" b JOIN "Parts" p ON p.part_no = b.part_no'
-        f' CROSS JOIN "WorkbenchEntityRefs" r ON r.kind=\'batch\' AND r.active=1 AND r.entity_key=b.batch_id{base_where})'
+        f" CROSS JOIN \"WorkbenchEntityRefs\" r ON r.kind='batch' AND r.active=1 AND r.entity_key=b.batch_id{base_where})"
     )
     return candidate_cte, derived_clauses, params
 
@@ -177,9 +187,7 @@ def _stage1_derived_sql(candidate_cte: str, derived_clauses: Sequence[str]) -> T
 
 
 class WorkbenchBatchListRepository(BatchFactReads):
-    def _count_stage1_built(
-        self, candidate_cte: str, derived_clauses: Sequence[str], params: Sequence[Any]
-    ) -> int:
+    def _count_stage1_built(self, candidate_cte: str, derived_clauses: Sequence[str], params: Sequence[Any]) -> int:
         if not derived_clauses:
             return int(self.fetchvalue(f"{candidate_cte} SELECT COUNT(*) FROM candidate_batches", tuple(params)))
         cte_sql, derived_where = _stage1_derived_sql(candidate_cte, derived_clauses)
@@ -229,9 +237,7 @@ class WorkbenchBatchListRepository(BatchFactReads):
         candidate_cte, derived_clauses, params = built
         return self._count_stage1_built(candidate_cte, derived_clauses, params)
 
-    def query_export_refs_stage1(
-        self, query_filter: Mapping[str, Any], *, max_rows: int
-    ) -> Tuple[int, List[str]]:
+    def query_export_refs_stage1(self, query_filter: Mapping[str, Any], *, max_rows: int) -> Tuple[int, List[str]]:
         built = _build_candidate_batches_cte(query_filter)
         if built is None:
             return 0, []
@@ -257,9 +263,7 @@ class WorkbenchBatchListRepository(BatchFactReads):
             )
         return total, [item["batch_ref"] for item in rows]
 
-    def query_facet_values_stage1(
-        self, query_filter: Mapping[str, Any], field: str, *, max_values: int
-    ) -> List[Any]:
+    def query_facet_values_stage1(self, query_filter: Mapping[str, Any], field: str, *, max_values: int) -> List[Any]:
         built = _build_candidate_batches_cte(query_filter)
         if built is None:
             return []
@@ -336,8 +340,8 @@ class WorkbenchBatchListRepository(BatchFactReads):
 
     def gap_check_tables(self, batch_ids: Sequence[str]) -> Dict[str, Any]:
         operations = self.fetchall(
-            'SELECT o.*, COALESCE(oes.active_report_count,0) AS rep_cnt, '
-            'COALESCE(oes.known_completed_quantity,0) AS known_qty, '
+            "SELECT o.*, COALESCE(oes.active_report_count,0) AS rep_cnt, "
+            "COALESCE(oes.known_completed_quantity,0) AS known_qty, "
             "CASE WHEN o.source='external' THEN COALESCE(oes.external_complete_flag,0) "
             'ELSE COALESCE(oes.internal_complete_flag,0) END AS records_complete FROM "BatchOperations" o '
             'CROSS JOIN "WorkbenchPlanSourceRefs" psr ON psr.active=1 AND psr.source_key=CAST(o.id AS TEXT) '
@@ -355,4 +359,8 @@ class WorkbenchBatchListRepository(BatchFactReads):
         """批次清单导出（``BatchExportProjection.export_entity``）读的全部事实：批次身份、批次头、三态 ``batch_statuses`` 与物料齐套两表，不读 ``Parts``、工序行与台账明细。"""
         tables = self._scoped_batch_headers(target_refs)
         batch_ids = [row["batch_id"] for row in tables["Batches"]]
-        return {**tables, "batch_statuses": self.batch_statuses(batch_ids), **self.material_readiness_tables(batch_ids, ordered=False)}
+        return {
+            **tables,
+            "batch_statuses": self.batch_statuses(batch_ids),
+            **self.material_readiness_tables(batch_ids, ordered=False),
+        }

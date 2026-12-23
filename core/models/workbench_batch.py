@@ -60,8 +60,10 @@ def text(value, field, *, nullable=False, limit=2000):
 
 _CODE_LABELS = {"business_code": "批次号", "plan_code": "计划号"}
 #: 只填了空格时怎么改：批次号留空才按“计划号-图号”生成，计划号留空就是不带计划号。
-_BLANK_REMEDIES = {"business_code": "要按“计划号-图号”生成批次号就留空，否则请填写正式批号。",
-                   "plan_code": "不带计划号就留空，否则请填写计划号。"}
+_BLANK_REMEDIES = {
+    "business_code": "要按“计划号-图号”生成批次号就留空，否则请填写正式批号。",
+    "plan_code": "不带计划号就留空，否则请填写计划号。",
+}
 
 
 def is_blank(value: str) -> bool:
@@ -108,7 +110,9 @@ def normalize_batch_fields(fields):
             value = date_value(value, path)
         elif key == "remark":
             value = text(value, path, nullable=True)
-        elif value not in (BATCH_PRIORITY_VALUES if key == "priority" else READY_STATUS_VALUES) or not isinstance(value, str):
+        elif value not in (BATCH_PRIORITY_VALUES if key == "priority" else READY_STATUS_VALUES) or not isinstance(
+            value, str
+        ):
             raise ValidationError("请选择有效选项。", field=path)
         normalized[key] = value
     return normalized
@@ -133,8 +137,12 @@ def normalize_batch_input(action, payload):
     plan_code = entry_code(payload.get("plan_code"), "plan_code", "请重新输入。")
     if business_code is None and plan_code is None:
         raise ValidationError("请填写批次号，或填写计划号由系统按“计划号-图号”生成批次号。", field="business_code")
-    return {"fields": normalized_fields, "business_code": business_code, "plan_code": plan_code,
-            "part_ref": public_ref(payload["part_ref"])}
+    return {
+        "fields": normalized_fields,
+        "business_code": business_code,
+        "plan_code": plan_code,
+        "part_ref": public_ref(payload["part_ref"]),
+    }
 
 
 #: 逐道改工序能改的时长项（公开键）准入后写入的 BatchOperations 整数微秒列。
@@ -144,7 +152,9 @@ _OPERATION_DURATIONS = {"setup_hours": "setup_us", "unit_hours": "unit_us", "ext
 def normalize_operation_input(payload):
     """逐道改工序的输入：引用照收；工时（小时）与本序外协周期（天）准入成整数微秒，按写入的列交出；``None`` 是清空。"""
     object_fields(payload, ("operation_ref", "fields"), ("operation_ref", "fields"))
-    fields = object_fields(payload["fields"], ("machine_ref", "operator_ref", "supplier_ref", "setup_hours", "unit_hours", "external_days"))
+    fields = object_fields(
+        payload["fields"], ("machine_ref", "operator_ref", "supplier_ref", "setup_hours", "unit_hours", "external_days")
+    )
     if not fields:
         raise ValidationError("至少修改一项工序资料。", field="fields")
     normalized = {}
@@ -163,7 +173,9 @@ def normalize_operation_input(payload):
         else:
             if type(value) not in (int, float):
                 raise ValidationError("请输入有效的非负有限数字。", field=path)
-            normalized[column] = admit_work_us(value, field=path, label="换型工时" if key == "setup_hours" else "单件工时")
+            normalized[column] = admit_work_us(
+                value, field=path, label="换型工时" if key == "setup_hours" else "单件工时"
+            )
     return {"operation_ref": public_ref(payload["operation_ref"]), "fields": normalized}
 
 

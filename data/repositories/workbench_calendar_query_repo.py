@@ -32,7 +32,8 @@ class WorkbenchCalendarQueryRepository(BaseRepository):
         is a valid date key.
         """
         return self.fetchall(
-            "SELECT * FROM WorkCalendar WHERE date >= ? AND date <= ? ORDER BY date", (start_date, end_date))
+            "SELECT * FROM WorkCalendar WHERE date >= ? AND date <= ? ORDER BY date", (start_date, end_date)
+        )
 
     def identity_rows(self, start_date: str, end_date: str) -> List[Dict[str, Any]]:
         """All calendar refs in the range, including tombstones (absent -> created -> deleted ABA)."""
@@ -46,7 +47,8 @@ class WorkbenchCalendarQueryRepository(BaseRepository):
         """某个人在这段日期里的个人日历原始行；与上面的全局读取同一条事务由调用方持有。"""
         return self.fetchall(
             "SELECT * FROM OperatorCalendar WHERE operator_id = ? AND date >= ? AND date <= ? ORDER BY date",
-            (operator_id, start_date, end_date))
+            (operator_id, start_date, end_date),
+        )
 
     def operator_identity_rows(self, operator_id: str, start_date: str, end_date: str) -> List[Dict[str, Any]]:
         """个人日历的身份记录含墓碑。复合键是"工号:日期"，工号一致时按日期排序等价于按键排序。"""

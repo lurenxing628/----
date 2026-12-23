@@ -46,7 +46,9 @@ class DowntimeHits(NamedTuple):
 
 def is_downtime_assessed(raw_task, exited) -> bool:
     """停机评估的资格：本厂计划任务、仍在用（未退出当前正式计划）。"""
-    return raw_task["source"] == "internal" and raw_task["basis_kind"] == "planned" and raw_task["task_ref"] not in exited
+    return (
+        raw_task["source"] == "internal" and raw_task["basis_kind"] == "planned" and raw_task["task_ref"] not in exited
+    )
 
 
 def _scan(facts, raw_tasks, *, need_hit_details) -> ProjectResponse:
@@ -61,29 +63,31 @@ def _scan(facts, raw_tasks, *, need_hit_details) -> ProjectResponse:
     for raw_task in raw_tasks:
         if raw_task["machine_id"] is not None:
             machine_index.setdefault(raw_task["machine_id"], len(machine_index))
-    response = default_kernel_session().project(ProjectRequest(
-        output_mask=BIT_DOWNTIME_OVERLAP,
-        mode=PROJECT_MODE_TASK_INTERSECTION_SCAN,
-        need_hit_details=need_hit_details,
-        max_intersections=MAX_FACT_ROWS,
-        machine_count=len(machine_index),
-        operator_count=0,
-        window_start_us=0,
-        window_end_excl_us=0,
-        downtimes=[
-            DowntimeInputRow(machine_index[row["machine_id"]], row["start_us"], row["end_us"], row["id"])
-            for row in downtimes
-        ],
-        tasks=[
-            TaskInputRow(False, 0, raw_task["start_us"], raw_task["end_us"])
-            if raw_task["machine_id"] is None
-            else TaskInputRow(True, machine_index[raw_task["machine_id"]], raw_task["start_us"], raw_task["end_us"])
-            for raw_task in raw_tasks
-        ],
-        gantt_tasks=[],
-        gantt_predecessors=[],
-        gantt_segments=[],
-    ))
+    response = default_kernel_session().project(
+        ProjectRequest(
+            output_mask=BIT_DOWNTIME_OVERLAP,
+            mode=PROJECT_MODE_TASK_INTERSECTION_SCAN,
+            need_hit_details=need_hit_details,
+            max_intersections=MAX_FACT_ROWS,
+            machine_count=len(machine_index),
+            operator_count=0,
+            window_start_us=0,
+            window_end_excl_us=0,
+            downtimes=[
+                DowntimeInputRow(machine_index[row["machine_id"]], row["start_us"], row["end_us"], row["id"])
+                for row in downtimes
+            ],
+            tasks=[
+                TaskInputRow(False, 0, raw_task["start_us"], raw_task["end_us"])
+                if raw_task["machine_id"] is None
+                else TaskInputRow(True, machine_index[raw_task["machine_id"]], raw_task["start_us"], raw_task["end_us"])
+                for raw_task in raw_tasks
+            ],
+            gantt_tasks=[],
+            gantt_predecessors=[],
+            gantt_segments=[],
+        )
+    )
     if response.limit_exceeded:
         reject_query_too_large()
     return response

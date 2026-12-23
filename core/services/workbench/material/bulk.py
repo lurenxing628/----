@@ -83,6 +83,8 @@ class WorkbenchMaterialBulkService:
         current, planned = self._prepare_delete(preview.as_dict()["request"])
         preview.check_current(current)
         outcomes = self.adapter.apply_prepared_many([change for _row, change in planned])
-        results = [{"row": row["row"], "result": outcome.result, **outcome.data}
-                   for (row, _change), outcome in zip(planned, outcomes)]
+        results = [
+            {"row": row["row"], "result": outcome.result, **outcome.data}
+            for (row, _change), outcome in zip(planned, outcomes)
+        ]
         return WorkbenchCommandOutcome("committed", {"rows": results, "deleted_count": len(results)})

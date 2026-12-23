@@ -62,9 +62,17 @@ class ResourceChangePreparation:
             if kind == "op_type":
                 dependencies = self.facts.repo.assigned_counts(kind, pending)
                 profiles = self.facts.raw_lookup("policies", "op_type_id")
-                current.update({code: {"identity": asdict(self.identity_by_code(kind, code)),
-                    "record": self.facts.raw_record(kind, code), "profile": profiles.get(code),
-                    "dependencies": dependencies[code]} for code in pending})
+                current.update(
+                    {
+                        code: {
+                            "identity": asdict(self.identity_by_code(kind, code)),
+                            "record": self.facts.raw_record(kind, code),
+                            "profile": profiles.get(code),
+                            "dependencies": dependencies[code],
+                        }
+                        for code in pending
+                    }
+                )
             else:
                 current.update(resource_table_states(self.facts, kind, pending))
         return {code: current[code] for code in codes}

@@ -18,21 +18,43 @@ from core.models.workbench_table_descriptor import (
 
 COLUMNS = {
     "route": ("business_code", "label", "route_raw", "remark"),
-    "hours": ("business_code", "sequence", "op_type_name", "source", "setup_hours", "unit_hours",
-              "external_days", "group_start", "group_end", "group_total_days"),
+    "hours": (
+        "business_code",
+        "sequence",
+        "op_type_name",
+        "source",
+        "setup_hours",
+        "unit_hours",
+        "external_days",
+        "group_start",
+        "group_end",
+        "group_total_days",
+    ),
 }
 LABELS = {
-    "business_code": "图号", "label": "名称", "route_raw": "工艺路线", "remark": "备注",
-    "sequence": "工序", "op_type_name": "工种", "source": "归属", "setup_hours": "换型时间(h)",
-    "unit_hours": "单件工时(h)", "external_days": "外协周期(天)", "group_start": "外协组起序",
-    "group_end": "外协组止序", "group_total_days": "合并周期(天)",
+    "business_code": "图号",
+    "label": "名称",
+    "route_raw": "工艺路线",
+    "remark": "备注",
+    "sequence": "工序",
+    "op_type_name": "工种",
+    "source": "归属",
+    "setup_hours": "换型时间(h)",
+    "unit_hours": "单件工时(h)",
+    "external_days": "外协周期(天)",
+    "group_start": "外协组起序",
+    "group_end": "外协组止序",
+    "group_total_days": "合并周期(天)",
 }
 REQUIRED = {"route": ("business_code",), "hours": ("business_code", "sequence")}
 INTEGER_FIELDS = frozenset(("sequence", "group_start", "group_end"))
 NUMBER_FIELDS = frozenset(("setup_hours", "unit_hours", "external_days", "group_total_days"))
 SOURCE_LABELS = SOURCE_TYPE_LABELS
 #: 导入入口认中文叫法，也认存储代号本身。
-SOURCE_VALUES = {**{label: code for code, label in SOURCE_LABELS.items()}, **{code: code for code in SOURCE_TYPE_VALUES}}
+SOURCE_VALUES = {
+    **{label: code for code, label in SOURCE_LABELS.items()},
+    **{code: code for code in SOURCE_TYPE_VALUES},
+}
 
 
 DISPLAY_NAMES = {"route": "零件工艺路线", "hours": "零件工序工时"}
@@ -42,14 +64,17 @@ ENUMS = {"source": tuple(SOURCE_LABELS.values())}
 #: 图号和名称在两张表里含义不同：路线表能新建零件，工时表只改已有工序，所以两份提示不能共用。
 _KIND_HINTS = {
     "route": {
-        "business_code": ("零件图号，例如 P-001；已有零件按原值精确匹配，系统里没有这个图号就新增一个零件（新建图号不能有首尾空格）",
-                          "留空、填了小数或日期、新建图号有首尾空格、或同一份文件里出现了两次"),
-        "label": ("零件名称；新增零件时必须填，已有的留空保持原样",
-                  "新增零件时留空，或填了系统不接受的字符"),
+        "business_code": (
+            "零件图号，例如 P-001；已有零件按原值精确匹配，系统里没有这个图号就新增一个零件（新建图号不能有首尾空格）",
+            "留空、填了小数或日期、新建图号有首尾空格、或同一份文件里出现了两次",
+        ),
+        "label": ("零件名称；新增零件时必须填，已有的留空保持原样", "新增零件时留空，或填了系统不接受的字符"),
     },
     "hours": {
-        "business_code": ("已存在的零件图号，例如 P-001；按原值精确匹配已有零件，工时导入不会新增零件",
-                          "留空、填了小数或日期、或这个图号在系统里找不到"),
+        "business_code": (
+            "已存在的零件图号，例如 P-001；按原值精确匹配已有零件，工时导入不会新增零件",
+            "留空、填了小数或日期、或这个图号在系统里找不到",
+        ),
     },
 }
 _VALUE_HINTS = {
@@ -66,7 +91,7 @@ _VALUE_HINTS = {
     "group_start": "外协组的起始工序号，只用来核对原记录",
     "group_end": "外协组的结束工序号，只用来核对原记录",
     "group_total_days": "整个合并外协组共用的天数（大于 0、不超过 36500），只在第一道工序填一次，其余成员留空；"
-                        "同组没列出的工序也按它排产；不新增组或改范围",
+    "同组没列出的工序也按它排产；不新增组或改范围",
 }
 _ERROR_HINTS = {
     "business_code": "留空、或这个图号在系统里找不到",
@@ -111,22 +136,28 @@ _CARRY_OVER = {
     "route": carry_over_by_code(
         label_note="导完核对工种、归属与供应商",
         extra_rule="新库会按文字重新解析每条工艺路线，旧库里未解析的路线草稿也在这时解析，解析不通过的行要改好路线再预检。"
-                   "工序记的是建路线时的工种名：旧库后来改过名的工种，按新库当前的工种名匹配，对不上的按“工种还没登记”保存。"
-                   "路线文件不带归属和供应商，新库按工种类别带出归属（自制和外协都可的工种留空），只有一家可用供应商时才带出供应商；"
-                   "导完请核对每道工序的工种、归属与供应商。"),
+        "工序记的是建路线时的工种名：旧库后来改过名的工种，按新库当前的工种名匹配，对不上的按“工种还没登记”保存。"
+        "路线文件不带归属和供应商，新库按工种类别带出归属（自制和外协都可的工种留空），只有一家可用供应商时才带出供应商；"
+        "导完请核对每道工序的工种、归属与供应商。",
+    ),
     "hours": carry_over_by_code(
         label_note="先导入工艺路线；对照旧库核对外协组及手工设过的归属、供应商",
         extra_rule="这张表只改已有工序，要先导入零件工艺路线、由路线在新库生成工序，但不能导完路线就原样直接导："
-                   "新库导入路线时会按默认规则自动合并外协组，导入工序工时前请先在新库工艺页面对照旧库核对外协组"
-                   "（包括旧库手工设过或改过工序归属、供应商、手工调整过外协组范围，或手工解除过默认合并改为单道计周期的，"
-                   "都要先在新库页面按原记录设好或解除自动合并），再导入工序工时。"
-                   "预检会逐行核对工种、归属和文件里填出的外协组起止，对不上的行不导入；归属没设齐的工序也改不了工时。"),
+        "新库导入路线时会按默认规则自动合并外协组，导入工序工时前请先在新库工艺页面对照旧库核对外协组"
+        "（包括旧库手工设过或改过工序归属、供应商、手工调整过外协组范围，或手工解除过默认合并改为单道计周期的，"
+        "都要先在新库页面按原记录设好或解除自动合并），再导入工序工时。"
+        "预检会逐行核对工种、归属和文件里填出的外协组起止，对不上的行不导入；归属没设齐的工序也改不了工时。",
+    ),
 }
 _SAMPLE_ROWS = {
-    "route": (("P-001", "法兰盘", "10: 车削；20: 钻孔；30: 热处理", "常规件"),
-              ("P-002", "轴套", "10: 车削；20: 磨削", "")),
-    "hours": (("P-001", "10", "车削", "自制", "0.5", "0.25", "", "", "", ""),
-              ("P-001", "30", "热处理", "外协", "", "", "", "30", "40", "5")),
+    "route": (
+        ("P-001", "法兰盘", "10: 车削；20: 钻孔；30: 热处理", "常规件"),
+        ("P-002", "轴套", "10: 车削；20: 磨削", ""),
+    ),
+    "hours": (
+        ("P-001", "10", "车削", "自制", "0.5", "0.25", "", "", "", ""),
+        ("P-001", "30", "热处理", "外协", "", "", "", "30", "40", "5"),
+    ),
 }
 
 
@@ -135,17 +166,19 @@ def table_descriptor(kind):
     columns = []
     for field in file_columns(kind):
         value_hint, error_hint = _KIND_HINTS[kind].get(field, (_VALUE_HINTS[field], _ERROR_HINTS[field]))
-        columns.append({
-            "key": field,
-            "label": LABELS[field],
-            "required": field in REQUIRED[kind],
-            # 工艺文件没有只读参考列：核对用的列本身也要填，只是改不动原记录。
-            "readonly": False,
-            "value_hint": value_hint,
-            "error_hint": error_hint,
-            "enum": ENUMS.get(field),
-            "nullable": field in NULLABLE,
-        })
+        columns.append(
+            {
+                "key": field,
+                "label": LABELS[field],
+                "required": field in REQUIRED[kind],
+                # 工艺文件没有只读参考列：核对用的列本身也要填，只是改不动原记录。
+                "readonly": False,
+                "value_hint": value_hint,
+                "error_hint": error_hint,
+                "enum": ENUMS.get(field),
+                "nullable": field in NULLABLE,
+            }
+        )
     return {
         "table_id": kind,
         "display_name": DISPLAY_NAMES[kind],

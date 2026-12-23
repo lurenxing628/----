@@ -46,7 +46,12 @@ def _window_fields(value):
     if end <= start:
         raise WorkbenchCommandRejected("invalid_input", "停机结束必须晚于开始。", 422)
     reason, detail = value.get("reason_code"), value.get("reason_detail")
-    if type(reason) is not str or reason not in MACHINE_DOWNTIME_REASON_VALUES or detail is not None and type(detail) is not str:
+    if (
+        type(reason) is not str
+        or reason not in MACHINE_DOWNTIME_REASON_VALUES
+        or detail is not None
+        and type(detail) is not str
+    ):
         raise WorkbenchCommandRejected("invalid_input", "请选择停机原因，并使用文字填写说明。", 422)
     return {
         "start_us": datetime_to_us(start),

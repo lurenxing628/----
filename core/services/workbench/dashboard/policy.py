@@ -66,4 +66,3 @@ def read_history(repo, item_ref, number, size, *, total):
             "sort": [{"field": "sequence", "direction": "desc"}],
         },
     }
-

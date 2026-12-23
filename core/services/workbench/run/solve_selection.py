@@ -39,25 +39,32 @@ def rejection_error(card: SolveCard, *, business) -> CandidateRunInputError:
     rejection = card.rejection
     assert rejection is not None
     if rejection.code == POINT_DURATION_NONZERO:
-        return CandidateRunInputError(POINT_DURATION_NONZERO, POINT_DURATION_NONZERO_MESSAGE,
-                                      issues=[issue(POINT_DURATION_NONZERO, POINT_DURATION_NONZERO_MESSAGE)])
+        return CandidateRunInputError(
+            POINT_DURATION_NONZERO,
+            POINT_DURATION_NONZERO_MESSAGE,
+            issues=[issue(POINT_DURATION_NONZERO, POINT_DURATION_NONZERO_MESSAGE)],
+        )
     if rejection.code == "candidate_predecessor_blocked_by_fixed_successor":
         assert rejection.successor_start is not None and rejection.successor_basis is not None
         ops = {op.id: op for op in business.operations}
         return predecessor_blocked_by_fixed_successor(
-            ops[rejection.op_id], ops[rejection.successor_op_id],
-            successor_basis=rejection.successor_basis, successor_start=rejection.successor_start,
+            ops[rejection.op_id],
+            ops[rejection.successor_op_id],
+            successor_basis=rejection.successor_basis,
+            successor_start=rejection.successor_start,
         )
     return empty_candidate_rejection(
-        business, failure_details=failure_details(card, business=business, card_business=business))
+        business, failure_details=failure_details(card, business=business, card_business=business)
+    )
 
 
 # ---------------------------------------------------------------------------------------------------------------------
 # A 卡底盘原安排可行性冲突
 
 
-def fill_issue_conflicts(issues: Sequence[Union[SolveSeedIssue, SolveHeldConflict]], *, business,
-                         plan_rows) -> List[Dict[str, Any]]:
+def fill_issue_conflicts(
+    issues: Sequence[Union[SolveSeedIssue, SolveHeldConflict]], *, business, plan_rows
+) -> List[Dict[str, Any]]:
     """A 卡底盘原安排可行性问题按 S0、S1、S2～S5 原序写成公开冲突：S0 与预检种子判定同码同文（``held_problem``），S1～S5
     （含集合容量超限 ``locked_capacity_exceeded``）与底盘可行性复核同码同文。底盘候选都是过了业务准备分类的待排工序（资料无缺口、
     齐套无阻断），S0 的物料到齐日取本次处置行，齐套日取批次。"""
@@ -65,20 +72,26 @@ def fill_issue_conflicts(issues: Sequence[Union[SolveSeedIssue, SolveHeldConflic
         return []
     facts = business.facts
     raw_ops = facts.capture.index("BatchOperations", "id")
-    seeds = {seed["op_id"]: seed for seed in prepare_baseline_fill_seeds(
-        business, frozenset(item.op_id for item in issues), plan_rows=plan_rows)}
+    seeds = {
+        seed["op_id"]: seed
+        for seed in prepare_baseline_fill_seeds(business, frozenset(item.op_id for item in issues), plan_rows=plan_rows)
+    }
     seed_issue_ids = {item.op_id for item in issues if isinstance(item, SolveSeedIssue)}
-    material_days = {row["op_id"]: row["material_ready_date"] for row in business.dispositions
-                     if row["op_id"] in seed_issue_ids}
+    material_days = {
+        row["op_id"]: row["material_ready_date"] for row in business.dispositions if row["op_id"] in seed_issue_ids
+    }
     operators = facts.capture.resource_facts().operators
     conflicts = []
     for item in issues:
         op = raw_ops[item.op_id]
         if isinstance(item, SolveSeedIssue):
             problem = held_problem(
-                HeldSeedLabel(seeds[item.op_id], None), item, start=business.start,
+                HeldSeedLabel(seeds[item.op_id], None),
+                item,
+                start=business.start,
                 pred=None if item.related_op_id is None else raw_ops[item.related_op_id],
-                material_day=material_days[item.op_id], ready_day=business.batches[op["batch_id"]].ready_date,
+                material_day=material_days[item.op_id],
+                ready_day=business.batches[op["batch_id"]].ready_date,
                 field_messages=(),
             )
         elif item.code == "execution_resource_interval_unknown":
@@ -92,9 +105,7 @@ def fill_issue_conflicts(issues: Sequence[Union[SolveSeedIssue, SolveHeldConflic
     return conflicts
 
 
-def _held_conflict_message(
-    item: SolveHeldConflict, held: str, *, operators: Mapping[str, Mapping[str, Any]]
-) -> str:
+def _held_conflict_message(item: SolveHeldConflict, held: str, *, operators: Mapping[str, Mapping[str, Any]]) -> str:
     """S1 执行实占重叠、S3 硬底占用冲突、S4 硬底端点冲突与 S5 集合容量超限的原文案。"""
     if item.code == "locked_execution_resource_overlap":
         assert item.resource is not None and item.at_us is not None and item.until_us is not None
@@ -133,8 +144,14 @@ def _primary_score(card: SolveCard, primary: str) -> Tuple[int, ...]:
     return tuple(exact[name] for name in ("failed_ops", *OBJECTIVE_SPECS[primary].metric_keys))
 
 
-def _primary_winner_relation(cards: Sequence[SolveCard], candidates: Mapping[int, ComputedCandidate], *, selected: int,
-                             winner: Optional[int], primary: str) -> str:
+def _primary_winner_relation(
+    cards: Sequence[SolveCard],
+    candidates: Mapping[int, ComputedCandidate],
+    *,
+    selected: int,
+    winner: Optional[int],
+    primary: str,
+) -> str:
     """主方向赢家卡 ``winner`` 与推荐卡 ``selected`` 的关系，按内核的方向序分层判定：没有赢家是 ``unavailable``，同一张卡
     是 ``same_candidate``；内核只在覆盖层最高的卡里比评分，赢家覆盖层更高是 ``broader_coverage``（不比评分），同层时
     精确评分相同是 ``tied``（内核按卡序取前者），更小是 ``strictly_better``。"""
@@ -142,7 +159,10 @@ def _primary_winner_relation(cards: Sequence[SolveCard], candidates: Mapping[int
         return "unavailable"
     if winner == selected:
         return "same_candidate"
-    winner_tier, selected_tier = _coverage_tier(candidates[winner], primary), _coverage_tier(candidates[selected], primary)
+    winner_tier, selected_tier = (
+        _coverage_tier(candidates[winner], primary),
+        _coverage_tier(candidates[selected], primary),
+    )
     if winner_tier > selected_tier:
         return "broader_coverage"
     if winner_tier == selected_tier:
@@ -154,9 +174,16 @@ def _primary_winner_relation(cards: Sequence[SolveCard], candidates: Mapping[int
     raise RuntimeError(f"Solve direction winner {winner} does not rank ahead of the recommended card {selected}")
 
 
-def strategy_cards(cards: Sequence[SolveCard], candidates: Mapping[int, ComputedCandidate], *, selected: int,
-                   winner: Optional[int], primary: str, conflicts: List[Dict[str, Any]],
-                   rejections: Mapping[int, CandidateRunInputError]) -> Dict[str, Any]:
+def strategy_cards(
+    cards: Sequence[SolveCard],
+    candidates: Mapping[int, ComputedCandidate],
+    *,
+    selected: int,
+    winner: Optional[int],
+    primary: str,
+    conflicts: List[Dict[str, Any]],
+    rejections: Mapping[int, CandidateRunInputError],
+) -> Dict[str, Any]:
     """A/B/C 三张策略卡（出卡序）的说明：A、B 卡的可用性与原因，B 卡的切点结论与急单交付，B、C 卡的复用来源，以及主方向
     赢家卡 ``winner`` 与推荐卡 ``selected`` 的关系（赢家的候选身份只写在选择结果顶层的 ``objective_winners``）；
     ``candidates`` 是有效卡发布的候选，``rejections`` 是带拒绝行的卡的业务拒绝。内核按 B→C 推荐，有推荐卡才出卡：C 卡总是
@@ -172,7 +199,8 @@ def strategy_cards(cards: Sequence[SolveCard], candidates: Mapping[int, Computed
     return {
         _INSERT_ONLY: {"available": a_available, "reason": a_reason, "conflicts": conflicts},
         _RUSH: {
-            "available": card_b.plan is not None, "cut_status": card_b.cut_status,
+            "available": card_b.plan is not None,
+            "cut_status": card_b.cut_status,
             "unmet_rush_batch_ids": [row.batch_id for row in rush],
             "unknown_rush_batch_ids": sorted(row.batch_id for row in rush if row.unknown),
             "reused_from_role": card_b.reused_from,
@@ -186,8 +214,9 @@ def strategy_cards(cards: Sequence[SolveCard], candidates: Mapping[int, Computed
             "comparison_mode": "candidates" if a_available else "admission_official",
             "reference_candidate_key": candidates[0].key if a_available else None,
         },
-        "primary_winner_relation": _primary_winner_relation(cards, candidates, selected=selected, winner=winner,
-                                                           primary=primary),
+        "primary_winner_relation": _primary_winner_relation(
+            cards, candidates, selected=selected, winner=winner, primary=primary
+        ),
     }
 
 
@@ -196,9 +225,14 @@ def representatives(index: int, directions: Iterable[SolveDirection]) -> List[st
     return [direction.objective for direction in directions if direction.winner_card_index == index]
 
 
-def build_selection(selected: ComputedCandidate, directions: Sequence[SolveDirection], *,
-                    winners: Dict[str, Optional[str]], primary: str,
-                    cards_meta: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+def build_selection(
+    selected: ComputedCandidate,
+    directions: Sequence[SolveDirection],
+    *,
+    winners: Dict[str, Optional[str]],
+    primary: str,
+    cards_meta: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
     """保存的选择结果：推荐候选、各方向赢家（``winners`` 是方向赢家的候选身份）与原因、主目标评分与评分范围；有底盘时带
     策略卡说明，推荐原因是策略卡推荐。"""
     evaluations = selected.artifact["evaluations"]
@@ -212,10 +246,15 @@ def build_selection(selected: ComputedCandidate, directions: Sequence[SolveDirec
         reason = "primary_objective_best_in_completed_scope" if known else "partial_scope_score_unavailable"
     targets = [direction.objective for direction in directions]
     return {
-        "primary_objective": primary, "target_objectives": targets, "selected_candidate_key": selected.key,
+        "primary_objective": primary,
+        "target_objectives": targets,
+        "selected_candidate_key": selected.key,
         "objective_winners": winners,
         "objective_winner_reasons": {direction.objective: direction.winner_reason_code for direction in directions},
         "objective_field_order": {target: evaluations[target]["field_order"] for target in targets},
-        "selected_score": evaluations[primary]["score"], "reason_code": reason, "scoring_scope": scope,
-        "evidence_state": "complete" if complete and known else "partial", "strategy_cards": cards_meta,
+        "selected_score": evaluations[primary]["score"],
+        "reason_code": reason,
+        "scoring_scope": scope,
+        "evidence_state": "complete" if complete and known else "partial",
+        "strategy_cards": cards_meta,
     }

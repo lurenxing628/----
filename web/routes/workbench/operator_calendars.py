@@ -27,8 +27,11 @@ from .request_json import command_body, single_value_arguments
 from .resource_action_context import BODY, PAGE_STALE_MESSAGE, json_body, read_endpoint
 from .write_context import admit_write_context, issue_write_context
 
-ACTIONS = {"upsert": "operator.calendar_upsert", "delete": "operator.calendar_delete",
-           "range": "operator.calendar_range"}
+ACTIONS = {
+    "upsert": "operator.calendar_upsert",
+    "delete": "operator.calendar_delete",
+    "range": "operator.calendar_range",
+}
 
 
 def _reader():
@@ -45,8 +48,12 @@ def _operator_state(reader, ref):
 
 
 def _month_input():
-    return calendar_month_query(single_value_arguments(
-        {"year", "month", "snapshot_ref"}, message="个人日历的查询条件有重复或不支持的项，当前月份没有变化。请刷新页面后重新选择月份。"))
+    return calendar_month_query(
+        single_value_arguments(
+            {"year", "month", "snapshot_ref"},
+            message="个人日历的查询条件有重复或不支持的项，当前月份没有变化。请刷新页面后重新选择月份。",
+        )
+    )
 
 
 def _range_binding(resource_state, request, days):
@@ -67,17 +74,26 @@ def operator_calendar_month(ref):
     with TransactionManager(g.db).transaction():
         identity, resource_state = _operator_state(reader, ref)
         revisions = read_source_revisions(g.db, OPERATOR_CALENDAR_SOURCE_KEYS)
-        snapshot = bind_read_snapshot({"kind": "operator_calendar", "ref": ref, **values},
-                                      {"operator": resource_state, "revisions": revisions},
-                                      token, as_of=as_of, binding=read_binding)
+        snapshot = bind_read_snapshot(
+            {"kind": "operator_calendar", "ref": ref, **values},
+            {"operator": resource_state, "revisions": revisions},
+            token,
+            as_of=as_of,
+            binding=read_binding,
+        )
         service = _service(identity.entity_key)
         month = service.month(**values, as_of=as_of)
         days = []
         for day in month["days"]:
-            public = {**WorkbenchOperatorCalendarService.public_day(day), "default_periods": month["default_periods"],
-                      **{key: day[key] for key in ("day", "weekday", "is_weekend", "is_today")}}
+            public = {
+                **WorkbenchOperatorCalendarService.public_day(day),
+                "default_periods": month["default_periods"],
+                **{key: day[key] for key in ("day", "weekday", "is_weekend", "is_today")},
+            }
             days.append(public)
-        data = {key: month[key] for key in ("year", "month", "as_of", "time_basis", "previous_month", "next_month", "stats")}
+        data = {
+            key: month[key] for key in ("year", "month", "as_of", "time_basis", "previous_month", "next_month", "stats")
+        }
         data.update(operator_ref=ref, days=days)
         # 月读只签单日保存与清除；范围设置与清除的能力和令牌只由范围预检签发，确认端也只认那一份。
         data["write_context"] = issue_write_context(
@@ -139,9 +155,15 @@ def operator_calendar_range_preview(ref):
     with TransactionManager(g.db).transaction():
         identity, resource_state = _operator_state(reader, ref)
         preview = _service(identity.entity_key).preview_range(request_range)
-        data = {"operator_ref": ref, "range": public_request, "counts": preview["counts"], "days": preview["days"],
-                "write_context": issue_write_context(ref, [ACTIONS["range"]],
-                                                     _range_binding(resource_state, public_request, preview["facts"]))}
+        data = {
+            "operator_ref": ref,
+            "range": public_request,
+            "counts": preview["counts"],
+            "days": preview["days"],
+            "write_context": issue_write_context(
+                ref, [ACTIONS["range"]], _range_binding(resource_state, public_request, preview["facts"])
+            ),
+        }
     return query_success(data, unbound_snapshot(as_of))
 
 
@@ -171,7 +193,12 @@ def register_operator_calendar_routes(bp):
     base = "/api/workbench/v1/entities/operator/<ref>/calendar"
     bp.add_url_rule(base + "/month", view_func=operator_calendar_month, methods=["GET"])
     for action in ("upsert", "delete"):
-        bp.add_url_rule(base + "/" + action, endpoint="operator_calendar_" + action,
-                        view_func=operator_calendar_command, defaults={"action": action}, methods=["POST"])
+        bp.add_url_rule(
+            base + "/" + action,
+            endpoint="operator_calendar_" + action,
+            view_func=operator_calendar_command,
+            defaults={"action": action},
+            methods=["POST"],
+        )
     bp.add_url_rule(base + "/range-preview", view_func=operator_calendar_range_preview, methods=["POST"])
     bp.add_url_rule(base + "/range-confirm", view_func=operator_calendar_range_confirm, methods=["POST"])

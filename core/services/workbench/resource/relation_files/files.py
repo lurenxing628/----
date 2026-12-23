@@ -84,8 +84,10 @@ class WorkbenchRelationFileService:
         source, notices = prepared.parsed()
         # 人员和设备两端都只是这次选中的资料：按编号捕获身份与关联资料，不当写入主体去读档案、技能和班次。
         # 两端编号在读文件时已转成文字；留空、\N 或这一格已报错的不参与查库。
-        codes = {entity: {item["values"][field] for item in source
-                          if item["values"].get(field) is not None} for field, entity in _ENTITY_OF.items()}
+        codes = {
+            entity: {item["values"][field] for item in source if item["values"].get(field) is not None}
+            for field, entity in _ENTITY_OF.items()
+        }
         preparation = self.reader.preparation(selected_codes=codes)
         rows = [self._parse_row(item) for item in source]
         self._reject_duplicate_pairs(rows)
@@ -143,7 +145,9 @@ class WorkbenchRelationFileService:
             if values[key] is None:
                 reject_action_row(row, label + "不能为空，不能用 \\N 清除；留空表示保持原样。", field=key)
             elif values[key] not in _IMPORT_CODES[key]:
-                reject_action_row(row, "“" + label + "”只能填：" + " / ".join(EXPORT_LABELS[key].values()) + "。", field=key)
+                reject_action_row(
+                    row, "“" + label + "”只能填：" + " / ".join(EXPORT_LABELS[key].values()) + "。", field=key
+                )
             else:
                 row["input"][key] = _IMPORT_CODES[key][values[key]]
         return row
@@ -159,8 +163,14 @@ class WorkbenchRelationFileService:
             if len(repeated) > 1:
                 numbers = ", ".join(str(item["row"]) for item in repeated)
                 for item in repeated:
-                    reject_action_row(item, "文件里有重复的工号和设备编号组合，这些行都没有导入：第 " + numbers
-                                      + " 行。请去掉重复项后重新上传。", field="machine_code", code="duplicate_entry")
+                    reject_action_row(
+                        item,
+                        "文件里有重复的工号和设备编号组合，这些行都没有导入：第 "
+                        + numbers
+                        + " 行。请去掉重复项后重新上传。",
+                        field="machine_code",
+                        code="duplicate_entry",
+                    )
 
     def _resolve_entities(self, row, preparation) -> Tuple[Optional[str], Optional[str]]:
         """按这一行认出的编号在系统里找两端的人员与设备，返回找到的（工号, 设备编号），没认出或找不到的一端为 None；
@@ -177,7 +187,9 @@ class WorkbenchRelationFileService:
                 message = (
                     "编号不能有首尾空格，请修正后重新导入。"
                     if has_surrounding_py_space(code)
-                    else "系统里找不到这个编号，这一行没有导入。请先在「" + MAINTENANCE_ENTRY_PATHS[entity] + "」维护好再导入。"
+                    else "系统里找不到这个编号，这一行没有导入。请先在「"
+                    + MAINTENANCE_ENTRY_PATHS[entity]
+                    + "」维护好再导入。"
                 )
                 reject_action_row(row, message, field=key)
         if not _blocked(row):
@@ -194,9 +206,12 @@ class WorkbenchRelationFileService:
             reject_action_row(row, "系统里没有这条关系，不能删除。请核对工号和设备编号。", field="action")
             return
         operator, machine = diff.key
-        row.update(before=None if diff.before is None else _shown_link(operator, machine, diff.before),
-                   after=None if diff.after is None else _shown_link(operator, machine, diff.after),
-                   result=diff.result, changes=diff.changes)
+        row.update(
+            before=None if diff.before is None else _shown_link(operator, machine, diff.before),
+            after=None if diff.after is None else _shown_link(operator, machine, diff.after),
+            result=diff.result,
+            changes=diff.changes,
+        )
 
     def confirm_import(self, preview):
         if not self.conn.in_transaction:
@@ -205,11 +220,18 @@ class WorkbenchRelationFileService:
         body = preview.check_current(current)
         rows = body["rows"]
         self.domain.apply_changes(changes)
-        results = [{"row": row["row"], "business_code": row["business_code"],
-                    "result": "unchanged" if row["result"] == "unchanged" else "committed"} for row in rows]
+        results = [
+            {
+                "row": row["row"],
+                "business_code": row["business_code"],
+                "result": "unchanged" if row["result"] == "unchanged" else "committed",
+            }
+            for row in rows
+        ]
         changed = any(item["result"] == "committed" for item in results)
-        return WorkbenchCommandOutcome("committed" if changed else "unchanged",
-                                       {"rows": results, "summary": body["summary"]})
+        return WorkbenchCommandOutcome(
+            "committed" if changed else "unchanged", {"rows": results, "summary": body["summary"]}
+        )
 
     # ---------- 导出 ----------
 
@@ -255,13 +277,15 @@ class WorkbenchRelationFileService:
             # 用户点一下下拉就改了值，想照原样填回 normal 又会被数据校验拒掉。
             # 库里两列只存规范代号（值域约束），直接下标。
             # “操作”留空：原样导回就是按原值更新，什么也不变。
-            rows.append({
-                "operator_code": link["operator_id"],
-                "machine_code": link["machine_id"],
-                "skill_level": EXPORT_LABELS["skill_level"][link["skill_level"]],
-                "is_primary": EXPORT_LABELS["is_primary"][link["is_primary"]],
-                "action": "",
-            })
+            rows.append(
+                {
+                    "operator_code": link["operator_id"],
+                    "machine_code": link["machine_id"],
+                    "skill_level": EXPORT_LABELS["skill_level"][link["skill_level"]],
+                    "is_primary": EXPORT_LABELS["is_primary"][link["is_primary"]],
+                    "action": "",
+                }
+            )
         if facts is not None:
             operators = facts.metrics.kind_records("operator")
             facts.ensure_raw_rows("machine", [row["machine_code"] for row in rows])

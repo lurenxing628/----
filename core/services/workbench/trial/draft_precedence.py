@@ -48,13 +48,17 @@ class DraftPrecedence:
         for row in rows:
             op_ref = row["operation_ref"]
             group, start = group_keys[op_ref], intervals.rows[op_ref].start
-            self.edges.extend(_PredEdge(row, None, pred_ref, start, bounds.get((pred_ref, group)))
-                              for pred_ref in row["original"]["predecessor_operation_refs"])
+            self.edges.extend(
+                _PredEdge(row, None, pred_ref, start, bounds.get((pred_ref, group)))
+                for pred_ref in row["original"]["predecessor_operation_refs"]
+            )
         self.row_edge_count = len(self.edges)
         for node in unarranged_started:
             group = group_keys[node.operation_ref]
-            self.edges.extend(_PredEdge(None, node, pred_ref, node.first_actual_start, bounds.get((pred_ref, group)))
-                              for pred_ref in node.predecessor_operation_refs)
+            self.edges.extend(
+                _PredEdge(None, node, pred_ref, node.first_actual_start, bounds.get((pred_ref, group)))
+                for pred_ref in node.predecessor_operation_refs
+            )
         grouped: Dict[Any, List[Mapping[str, Any]]] = {}
         for row in rows:
             key = group_keys[row["operation_ref"]]
@@ -73,12 +77,18 @@ class DraftPrecedence:
         return {
             "pred_row_edge_count": self.row_edge_count,
             "pred_edges": [
-                EvalPredEdgeRow(datetime_to_us(edge.start), self._presence(edge.pred_ref), edge.bound is not None,
-                                0 if edge.bound is None else datetime_to_us(edge.bound.finish))
+                EvalPredEdgeRow(
+                    datetime_to_us(edge.start),
+                    self._presence(edge.pred_ref),
+                    edge.bound is not None,
+                    0 if edge.bound is None else datetime_to_us(edge.bound.finish),
+                )
                 for edge in self.edges
             ],
             "split_groups": [EvalCountRow(count) for count in self.split_counts],
-            "split_members": [EvalSpanRow(datetime_to_us(start), datetime_to_us(end)) for start, end in self.split_spans],
+            "split_members": [
+                EvalSpanRow(datetime_to_us(start), datetime_to_us(end)) for start, end in self.split_spans
+            ],
         }
 
     def _presence(self, pred_ref: str) -> int:
@@ -92,8 +102,14 @@ class DraftPrecedence:
         for item in response.pred_issues:
             if item.code == VIOLATION_EXTERNAL_GROUP_SPLIT:
                 previous, current = self.split_rows[item.idx - 1], self.split_rows[item.idx]
-                found.append(issue("external_group_split", "合并外协组的工序必须保持同一周期。",
-                                   current["task_ref"], previous["task_ref"]))
+                found.append(
+                    issue(
+                        "external_group_split",
+                        "合并外协组的工序必须保持同一周期。",
+                        current["task_ref"],
+                        previous["task_ref"],
+                    )
+                )
             else:
                 found.append(self._edge_issue(item.code, self.edges[item.idx]))
         return found
@@ -103,8 +119,9 @@ class DraftPrecedence:
             related = cast("AncestorBound", edge.bound).task_ref
             if edge.row is not None:
                 return issue("precedence_violation", "后序开工早于前序完工。", edge.row["task_ref"], related)
-            return _node_issue(edge.node, "precedence_violation", "{label}已实际开工，前序完工不能晚于它的实际开工时间。",
-                               related)
+            return _node_issue(
+                edge.node, "precedence_violation", "{label}已实际开工，前序完工不能晚于它的实际开工时间。", related
+            )
         inactive = code == VIOLATION_PREDECESSOR_INACTIVE
         name = "predecessor_inactive" if inactive else "predecessor_missing"
         related = self.topology.inactive_predecessors[edge.pred_ref] if inactive else None

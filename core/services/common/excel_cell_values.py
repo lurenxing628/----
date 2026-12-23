@@ -46,25 +46,25 @@ _PERCENT_DECIMALS = 10
 _IMPLIED_BUILTIN_FORMATS = {
     **dict.fromkeys((27, 36, 50, 52, 57), 'yyyy"年"m"月"'),
     **dict.fromkeys((28, 29, 51, 53, 54, 58), 'm"月"d"日"'),
-    30: 'm-d-yy',
+    30: "m-d-yy",
     31: 'yyyy"年"m"月"d"日"',
     32: 'h"时"mm"分"',
     33: 'h"时"mm"分"ss"秒"',
     **dict.fromkeys((34, 55), '上午/下午h"时"mm"分"'),
     **dict.fromkeys((35, 56), '上午/下午h"时"mm"分"ss"秒"'),
-    67: '0%',
-    68: '0.00%',
-    71: 'd/m/yyyy',
-    72: 'd-mmm-yy',
-    73: 'd-mmm',
-    74: 'mmm-yy',
-    75: 'h:mm',
-    76: 'h:mm:ss',
-    77: 'd/m/yyyy h:mm',
-    78: 'mm:ss',
-    79: '[h]:mm:ss',
-    80: 'mm:ss.0',
-    81: 'd/m/yy',
+    67: "0%",
+    68: "0.00%",
+    71: "d/m/yyyy",
+    72: "d-mmm-yy",
+    73: "d-mmm",
+    74: "mmm-yy",
+    75: "h:mm",
+    76: "h:mm:ss",
+    77: "d/m/yyyy h:mm",
+    78: "mm:ss",
+    79: "[h]:mm:ss",
+    80: "mm:ss.0",
+    81: "d/m/yy",
 }
 
 
@@ -259,7 +259,7 @@ class ExcelCellDecodeError(ValueError):
 
 
 #: Excel 只保 15 位有效数字：更长的数字格在 Excel 里已经失真，不当编号收。
-_CODE_FLOAT_LIMIT = 10 ** 15
+_CODE_FLOAT_LIMIT = 10**15
 
 
 def code_cell_text(value: Any) -> str:

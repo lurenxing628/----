@@ -59,13 +59,21 @@ def check_candidate_payload(business, payload):
             seed["operator_id"],
             seed["source"],
         ):
-            fail("protected_seed_changed", "这次排产改动或漏掉了要保持原安排的工序，结果没有保存。请重新做排产检查后再排。", op_id=op_id)
+            fail(
+                "protected_seed_changed",
+                "这次排产改动或漏掉了要保持原安排的工序，结果没有保存。请重新做排产检查后再排。",
+                op_id=op_id,
+            )
     end = datetime.combine(business.end_date + timedelta(days=1), datetime.min.time())
     for row in by_id.values():
         seed = seeds.get(row.op_id)
         if seed is None:
             if row.start_time < business.start or row.start_time >= end or row.end_time > end:
-                fail("candidate_outside_window", "这次排产把工序排到了选定的日期范围之外，结果没有保存。请放宽排产起止日期后重试。", op_id=row.op_id)
+                fail(
+                    "candidate_outside_window",
+                    "这次排产把工序排到了选定的日期范围之外，结果没有保存。请放宽排产起止日期后重试。",
+                    op_id=row.op_id,
+                )
         # 合并外协组实绩周期优先于钉死与沿用原计划：组成员的保留原安排在种子准备时已核过与组实绩周期一致
         # （``with_merged_actual_group_seeds``），按组实绩成立，不受起日限制（与预检 ``RetainedSeedCheck`` 同一口径）。
         elif (
@@ -135,15 +143,21 @@ def _validate_chain(business, by_id):
                 if bound is not None:
                     op_by_id = {op.id: op for op in business.operations}
                     raise predecessor_blocked_by_fixed_successor(
-                        op_by_id[pred_op_id], op_by_id[bound.op_id],
-                        successor_basis=bound.basis, successor_start=bound.start,
+                        op_by_id[pred_op_id],
+                        op_by_id[bound.op_id],
+                        successor_basis=bound.basis,
+                        successor_start=bound.start,
                     )
         code, message = _CHAIN_FAILURES[violation.kind]
         fail(code, message, op_id=violation.op_id)
 
 
 def predecessor_blocked_by_fixed_successor(
-    pred: BatchOperation, succ: BatchOperation, *, successor_basis: str, successor_start: datetime,
+    pred: BatchOperation,
+    succ: BatchOperation,
+    *,
+    successor_basis: str,
+    successor_start: datetime,
 ) -> CandidateRunInputError:
     """在待排范围内的前道 ``pred`` 受同批固定后道 ``succ``（按 ``successor_basis`` 保留、从 ``successor_start`` 开工）的
     时间上限所限未能排入时的确定性业务拒绝，只构造不抛。"""
@@ -155,7 +169,8 @@ def predecessor_blocked_by_fixed_successor(
         "结果没有保存。请到现场记录补录前道实际报工、更正或撤销误登记的后道报工，或调整排产开始日期/保留约束。"
     )
     return CandidateRunInputError(
-        code, message,
+        code,
+        message,
         issues=[issue(code, message, op_id=pred.id, batch_id=pred.batch_id, successor_op_id=succ.id)],
     )
 
@@ -183,8 +198,11 @@ def point_basis(business, row, operations, dispositions) -> PointBasis:
     if row.op_id not in guard.execution_completed_op_ids:
         return PointBasis(evidence, False)
     fact = guard.execution_facts[row.op_id]
-    return PointBasis(evidence, (row.start_time, row.end_time, row.machine_id, row.operator_id) == (
-        fact.actual_start_time, fact.actual_end_time, fact.actual_machine_id, fact.actual_operator_id))
+    return PointBasis(
+        evidence,
+        (row.start_time, row.end_time, row.machine_id, row.operator_id)
+        == (fact.actual_start_time, fact.actual_end_time, fact.actual_machine_id, fact.actual_operator_id),
+    )
 
 
 def empty_candidate_rejection(business, *, failure_details) -> CandidateRunInputError:
@@ -204,7 +222,8 @@ def empty_candidate_rejection(business, *, failure_details) -> CandidateRunInput
 
 
 def _missing_internal_resource_text(
-    operations: Sequence[BatchOperation], missing_resources: Mapping[int, Tuple[str, ...]],
+    operations: Sequence[BatchOperation],
+    missing_resources: Mapping[int, Tuple[str, ...]],
 ) -> str:
     """缺设备/人员的自制工序按批次、工序号排序，最多列出 10 条，其余只报条数；没有缺的返回空串。``missing_resources``
     是这次排产按保留预设记下的每道自制参排工序所缺的资源名（``run_input_rows._mutable_scope``）。"""

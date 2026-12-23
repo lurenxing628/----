@@ -241,7 +241,10 @@ def condition_pair(
     all_rows,
 ):
     before_side, after_side, cond_analysis = _analyzed_condition_pair(
-        reader, before_descriptor, after_descriptor, _shared_window(query, descriptor=after_descriptor, reader=reader),
+        reader,
+        before_descriptor,
+        after_descriptor,
+        _shared_window(query, descriptor=after_descriptor, reader=reader),
         cache,
     )
     return materialize_history_conditions(
@@ -283,8 +286,10 @@ def _digest_condition_states(reader, reference_descriptor, after_descriptor, que
     pair = (reference_descriptor, after_descriptor)
     statics = [descriptor["static_condition_digest"] for descriptor in pair]
     windowed = [descriptor["default_7d_calendar_digest"] for descriptor in pair]
-    default_windows = reader.common_window is None and query["resource_window_days"] == 7 and all(
-        reader.window_bounds(reader.metric_packet(descriptor), 7) == window for descriptor in pair
+    default_windows = (
+        reader.common_window is None
+        and query["resource_window_days"] == 7
+        and all(reader.window_bounds(reader.metric_packet(descriptor), 7) == window for descriptor in pair)
     )
     if None not in statics and (statics[0] != statics[1] or default_windows and None not in windowed):
         state = "equal" if statics[0] == statics[1] and windowed[0] == windowed[1] else "different"
@@ -320,7 +325,9 @@ def _trend_condition_gate(reader, reference_descriptor, after_descriptor, query,
     return cond_analysis["state"], objective_state
 
 
-def trend_projection(reader, entries, descriptors, reference, reference_descriptor, query, definitions, cache, *, range_facts):
+def trend_projection(
+    reader, entries, descriptors, reference, reference_descriptor, query, definitions, cache, *, range_facts
+):
     points, previous, previous_allowed = [], None, {}
     for entry in sorted(entries, key=chronological_key):
         state, allowed = "not_compared", {}
@@ -359,7 +366,10 @@ def trend_projection(reader, entries, descriptors, reference, reference_descript
             for key in query["metric_keys"]
         }
         points.append(
-            {key: entry[key] for key in ("entry_ref", "occurred_at", "time_basis", "label", "state", "metrics", "scope")}
+            {
+                key: entry[key]
+                for key in ("entry_ref", "occurred_at", "time_basis", "label", "state", "metrics", "scope")
+            }
         )
         points[-1].update(
             resource_window=entry["reading_context"]["resource_window"],

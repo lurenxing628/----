@@ -36,9 +36,7 @@ class PublishedVersion:
 
     @cached_property
     def _row_names(self) -> Dict[Tuple[str, str], Optional[str]]:
-        return {
-            (row["task_ref"], kind): row[kind + "_label"] for row in self._rows for kind in ("machine", "operator")
-        }
+        return {(row["task_ref"], kind): row[kind + "_label"] for row in self._rows for kind in ("machine", "operator")}
 
     @cached_property
     def _seeds(self) -> Dict[str, Tuple[Tuple[Tuple[datetime, datetime, str, str], ...], Dict[Tuple[str, str], str]]]:
@@ -187,9 +185,7 @@ class OfficialTrialSource:
             members.sort(key=lambda op: op["id"])
         return batches, by_batch, refs, source_deferred, frozenset(), source_batch_heads
 
-    def unarranged_context(
-        self, ref: str, member: Mapping[str, Any], execution: Mapping[str, Any]
-    ) -> Dict[str, Any]:
+    def unarranged_context(self, ref: str, member: Mapping[str, Any], execution: Mapping[str, Any]) -> Dict[str, Any]:
         """Bind one unarranged member's source-time execution; official plan sources carry no dispositions."""
         return {**member, "execution": execution}
 

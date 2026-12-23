@@ -19,17 +19,27 @@ from core.models.enums import (
 )
 
 #: 停用时只有这一种原因单独成为对外状态：人员请假、供应商待复核；其余原因和没登记原因都算停用。
-SPECIAL_INACTIVE_REASONS = {"operator": OperatorInactiveReason.LEAVE.value, "supplier": SupplierInactiveReason.PENDING_REVIEW.value}
+SPECIAL_INACTIVE_REASONS = {
+    "operator": OperatorInactiveReason.LEAVE.value,
+    "supplier": SupplierInactiveReason.PENDING_REVIEW.value,
+}
 
 _STORED_STATUS_VALUES = {
-    "machine": MACHINE_STATUS_VALUES, "operator": OPERATOR_STATUS_VALUES, "supplier": SUPPLIER_STATUS_VALUES,
-    "machine_group": MACHINE_GROUP_STATUS_VALUES, "shift_profile": SHIFT_PROFILE_STATUS_VALUES,
+    "machine": MACHINE_STATUS_VALUES,
+    "operator": OPERATOR_STATUS_VALUES,
+    "supplier": SUPPLIER_STATUS_VALUES,
+    "machine_group": MACHINE_GROUP_STATUS_VALUES,
+    "shift_profile": SHIFT_PROFILE_STATUS_VALUES,
 }
 
 #: 每类资料能有的对外状态（存储状态加上按停用原因推出的那一种），按业务顺序排；表单、导入文件、列表筛选和计数共用。
 PUBLIC_STATUS_VALUES = {
-    kind: tuple(sorted(values + ((SPECIAL_INACTIVE_REASONS[kind],) if kind in SPECIAL_INACTIVE_REASONS else ()),
-                       key=RESOURCE_STATUS_RANKS.__getitem__))
+    kind: tuple(
+        sorted(
+            values + ((SPECIAL_INACTIVE_REASONS[kind],) if kind in SPECIAL_INACTIVE_REASONS else ()),
+            key=RESOURCE_STATUS_RANKS.__getitem__,
+        )
+    )
     for kind, values in _STORED_STATUS_VALUES.items()
 }
 

@@ -86,7 +86,10 @@ class AppLogger:
             base_filename = handler.baseFilename
             if base_filename:
                 existing_files.add(os.path.abspath(str(base_filename)))
-        has_console = any(isinstance(handler, logging.StreamHandler) and not isinstance(handler, logging.FileHandler) for handler in handlers)
+        has_console = any(
+            isinstance(handler, logging.StreamHandler) and not isinstance(handler, logging.FileHandler)
+            for handler in handlers
+        )
         return (not has_console) or expected_log not in existing_files or expected_error_log not in existing_files
 
     def _reset_handlers(self) -> None:
@@ -133,8 +136,7 @@ class AppLogger:
         )
         handler.setLevel(logging.ERROR)
         formatter = logging.Formatter(
-            "%(asctime)s [%(levelname)s] %(name)s [%(filename)s:%(lineno)d]:\n"
-            "  %(message)s\n",
+            "%(asctime)s [%(levelname)s] %(name)s [%(filename)s:%(lineno)d]:\n  %(message)s\n",
             datefmt="%Y-%m-%d %H:%M:%S",
         )
         handler.setFormatter(formatter)

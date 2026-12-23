@@ -25,9 +25,11 @@ def _admit_query(request):
     """在扫描 .system-journal 前先校验查询参数与非空 32 位十六进制编号；返回 None 表示省略 reference，
     空串表示显式传空，非空表示已通过格式校验的维护记录编号。"""
     args = request.args
-    if (set(args) - {"reference", "download", "view"}
-            or any(len(args.getlist(key)) != 1 for key in args)
-            or args.get("download", "") not in ("", "diagnostic")):
+    if (
+        set(args) - {"reference", "download", "view"}
+        or any(len(args.getlist(key)) != 1 for key in args)
+        or args.get("download", "") not in ("", "diagnostic")
+    ):
         raise WorkbenchCommandRejected("invalid_input", "这一页只能查看，查询条件不对，没有执行任何操作。", 400)
     if "reference" in args:
         reference = args["reference"].strip()
@@ -127,11 +129,19 @@ def recovery_response(environ, journal_factory, status, observe_job, format_resu
         explicit_reference = _admit_query(request)
     except WorkbenchCommandRejected as exc:
         data = {
-            "host": status, "result": None, "query_error": str(exc), "active_error": None,
-            "history_error": None, "query": {"reference": ""},
-            "recent_records": [], "scope": "read_only_maintenance", "result_source": "external_maintenance_journal",
-            "database_checked_by_page": False, "history_limit": 20,
-            "action_origin": ORIGIN_LABELS["unconfirmed"], "source_facts": [],
+            "host": status,
+            "result": None,
+            "query_error": str(exc),
+            "active_error": None,
+            "history_error": None,
+            "query": {"reference": ""},
+            "recent_records": [],
+            "scope": "read_only_maintenance",
+            "result_source": "external_maintenance_journal",
+            "database_checked_by_page": False,
+            "history_limit": 20,
+            "action_origin": ORIGIN_LABELS["unconfirmed"],
+            "source_facts": [],
             "note": "这一页只显示本次读到的维护状态，不含数据库内容和完整日志；打开这一页不会改动任何数据。",
         }
         return _page(data, None, exc.status, history_loaded=False)
@@ -152,19 +162,35 @@ def recovery_response(environ, journal_factory, status, observe_job, format_resu
             history_records[synced_row["job_ref"]] = synced_row
         rows = _recent_records(journal, history_records.values())
     operation = result["operation"] if result and result["kind"] == "file_operation" else None
-    data = {"host": status, "result": result, "query_error": error or None, "active_error": active_error or None,
-            "history_error": history_error or None,
-            "query": {"reference": reference},
-            "recent_records": rows, "scope": "read_only_maintenance", "result_source": "external_maintenance_journal",
-            "database_checked_by_page": False, "history_limit": 20,
-            "action_origin": operation["action_origin"] if operation else ORIGIN_LABELS["unconfirmed"],
-            "source_facts": operation["source_facts"] if operation else [],
-            "note": "这一页只显示本次读到的维护状态，不含数据库内容和完整日志；打开这一页不会改动任何数据。"}
+    data = {
+        "host": status,
+        "result": result,
+        "query_error": error or None,
+        "active_error": active_error or None,
+        "history_error": history_error or None,
+        "query": {"reference": reference},
+        "recent_records": rows,
+        "scope": "read_only_maintenance",
+        "result_source": "external_maintenance_journal",
+        "database_checked_by_page": False,
+        "history_limit": 20,
+        "action_origin": operation["action_origin"] if operation else ORIGIN_LABELS["unconfirmed"],
+        "source_facts": operation["source_facts"] if operation else [],
+        "note": "这一页只显示本次读到的维护状态，不含数据库内容和完整日志；打开这一页不会改动任何数据。",
+    }
     if request.args.get("download") == "diagnostic":
         # 与工作台里的「导出维护诊断」同名：维护诊断.json；ASCII 备用名给不认 UTF-8 文件名的浏览器。
-        headers = {**_HEADERS, "Content-Disposition": ("attachment; filename=\"maintenance-diagnostic.json\"; "
-                                                       "filename*=UTF-8''" + quote(DIAGNOSTIC_FILENAME))}
-        return Response(json.dumps(data, ensure_ascii=True, indent=2, allow_nan=False), content_type="application/json", headers=headers)
+        headers = {
+            **_HEADERS,
+            "Content-Disposition": (
+                "attachment; filename=\"maintenance-diagnostic.json\"; filename*=UTF-8''" + quote(DIAGNOSTIC_FILENAME)
+            ),
+        }
+        return Response(
+            json.dumps(data, ensure_ascii=True, indent=2, allow_nan=False),
+            content_type="application/json",
+            headers=headers,
+        )
     if synced_row is None:
         active_operation = None
     elif operation and operation["job_ref"] == synced_row["job_ref"]:
@@ -187,11 +213,24 @@ def _page(data, active_operation, code, *, history_loaded):
     root = Path(runtime_base_dir(anchor_file=str(Path(__file__).resolve().parents[2] / "app.py")))
     templates = Environment(loader=FileSystemLoader(str(root / "templates")), autoescape=select_autoescape(("html",)))
     html = templates.get_template("workbench/recovery.html").render(
-        host=status, result=result, operation=operation, error=page_error, history_error=data["history_error"],
+        host=status,
+        result=result,
+        operation=operation,
+        error=page_error,
+        history_error=data["history_error"],
         history_loaded=history_loaded,
-        rows=data["recent_records"], reference=data["query"]["reference"], uncertain=uncertain,
-        action_origin=data["action_origin"], source_facts=data["source_facts"])
+        rows=data["recent_records"],
+        reference=data["query"]["reference"],
+        uncertain=uncertain,
+        action_origin=data["action_origin"],
+        source_facts=data["source_facts"],
+    )
     # img-src data: 只为页面里内联的图标；维护期间 /static 不可用，所以图标不走外部地址。
-    headers = {**_HEADERS, "Content-Security-Policy": ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-                                                       "img-src data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")}
+    headers = {
+        **_HEADERS,
+        "Content-Security-Policy": (
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+            "img-src data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+        ),
+    }
     return Response(html, status=code, content_type="text/html; charset=utf-8", headers=headers)

@@ -14,7 +14,9 @@ from data.repositories.part_operation_repo import PartOperationRepository
 def exact_operations(payload, operations):
     active = {row["ref"]: row for row in operations if row["status"] == "active"}
     if not active or set(active) != {row["ref"] for row in payload["operations"]}:
-        raise WorkbenchCommandRejected("operation_set_mismatch", "必须完整提交当前有效工序，不能遗漏、重复或包含其他模板及停用工序。")
+        raise WorkbenchCommandRejected(
+            "operation_set_mismatch", "必须完整提交当前有效工序，不能遗漏、重复或包含其他模板及停用工序。"
+        )
     return active
 
 
@@ -22,7 +24,9 @@ def _related(identities, ref, kind):
     # ``identities`` holds active identities alone: the template rows' own and the shared dictionaries' active ones.
     current = identities.get(ref)
     if current is None or current.kind != kind:
-        raise WorkbenchCommandRejected("invalid_relation", "所选工种或供应商记录不存在、已失效，或者选错了类型。请刷新后重新选择。", 422)
+        raise WorkbenchCommandRejected(
+            "invalid_relation", "所选工种或供应商记录不存在、已失效，或者选错了类型。请刷新后重新选择。", 422
+        )
     return current.entity_key
 
 
@@ -30,8 +34,10 @@ def supplier_index(references):
     """Each supplier row of ``references`` by id, with the ``inactive_reason`` of its profile, ``None`` for a supplier
     without one; source confirmations and default segments judge a supplier by it."""
     reasons = {row["supplier_id"]: row["inactive_reason"] for row in references["WorkbenchSupplierProfiles"]}
-    return {row["supplier_id"]: dict(row, inactive_reason=reasons.get(row["supplier_id"]))
-            for row in references["Suppliers"]}
+    return {
+        row["supplier_id"]: dict(row, inactive_reason=reasons.get(row["supplier_id"]))
+        for row in references["Suppliers"]
+    }
 
 
 def source_catalog(references):
@@ -54,11 +60,16 @@ def require_supplier(operation, supplier_key, type_key, catalog):
     if supplier["status"] != "active" or supplier["inactive_reason"] is not None:
         raise WorkbenchCommandRejected("supplier_unavailable", prefix + "未启用，请重新选择。", 422, fields=(path,))
     if type_key is None or not supports_source(types[type_key]["category"], "external"):
-        raise WorkbenchCommandRejected("source_category_mismatch", "工序 {} 请先选定有效外协工种。".format(operation["seq"]), 422,
-                                       fields=(path,))
+        raise WorkbenchCommandRejected(
+            "source_category_mismatch", "工序 {} 请先选定有效外协工种。".format(operation["seq"]), 422, fields=(path,)
+        )
     if (supplier_key, type_key) not in capabilities:
-        raise WorkbenchCommandRejected("supplier_capability_mismatch", prefix + "不能承接" + types[type_key]["name"] + "，请改选承接此工种的供应商。", 422,
-                                       fields=(path,))
+        raise WorkbenchCommandRejected(
+            "supplier_capability_mismatch",
+            prefix + "不能承接" + types[type_key]["name"] + "，请改选承接此工种的供应商。",
+            422,
+            fields=(path,),
+        )
 
 
 def prepare_source(payload, operations, identities, *, catalog):
@@ -69,7 +80,9 @@ def prepare_source(payload, operations, identities, *, catalog):
         old = active[row["ref"]]
         type_key = _related(identities, row["op_type_ref"], "op_type")
         if row["source"] != "external" and not supports_source(types[type_key]["category"], row["source"]):
-            raise WorkbenchCommandRejected("source_category_mismatch", "所选工种类别必须匹配本序归属，不能通过本序操作修改全局工种类别。", 422)
+            raise WorkbenchCommandRejected(
+                "source_category_mismatch", "所选工种类别必须匹配本序归属，不能通过本序操作修改全局工种类别。", 422
+            )
         supplier_key = None
         if row["source"] == "external":
             supplier_key = _related(identities, row["supplier_ref"], "supplier")
@@ -118,8 +131,14 @@ def source_group_changes(changes, operations, groups, *, include_issues: bool):
             if include_issues:
                 affected_issues[group["group_id"]] = external_group_issues(group, members)
         elif not group_suppliers_consistent(group, (row[2] for row in values)):
-            raise WorkbenchCommandRejected("group_supplier_mismatch", "外协段 {} 至 {} 的供应商必须一致。请整段更换供应商，或先在工时定额页拆分外协段。".format(group["start_seq"], group["end_seq"]), 422,
-                                           fields=tuple("operations." + row["ref"] + ".supplier_ref" for row in members))
+            raise WorkbenchCommandRejected(
+                "group_supplier_mismatch",
+                "外协段 {} 至 {} 的供应商必须一致。请整段更换供应商，或先在工时定额页拆分外协段。".format(
+                    group["start_seq"], group["end_seq"]
+                ),
+                422,
+                fields=tuple("operations." + row["ref"] + ".supplier_ref" for row in members),
+            )
         elif group["merge_mode"] == "merged" and group["supplier_id"] != values[0][2]:
             updates.append((group["group_id"], values[0][2]))
     return affected, updates, affected_issues
@@ -129,7 +148,9 @@ def _merged_hours_groups(payload, active, groups):
     active_groups = {row["ext_group_id"] for row in active.values() if row["ext_group_id"] is not None}
     merged = {row["ref"]: row for row in groups if row["group_id"] in active_groups and row["merge_mode"] == "merged"}
     if set(merged) != {row["ref"] for row in payload["groups"]}:
-        raise WorkbenchCommandRejected("group_set_mismatch", "必须完整提供当前有效合并外协组的总周期，不能包含逐序组或其他组。")
+        raise WorkbenchCommandRejected(
+            "group_set_mismatch", "必须完整提供当前有效合并外协组的总周期，不能包含逐序组或其他组。"
+        )
     return merged
 
 
@@ -141,12 +162,20 @@ def _hours_fields(row, old, merged_keys):
         # The effective value is the group total. Preserve the member's prior value
         # as the starting point if the user later dissolves this stage.
         if row["ext_us"] is not None and row["ext_us"] != old["ext_us"]:
-            raise WorkbenchCommandRejected("group_cycle_only", "工序 {} 使用整段外协周期，请修改外协段总周期；逐序旧周期不会参与当前排产。".format(old["seq"]), 422,
-                                           fields=("operations." + old["ref"] + ".external_days",))
+            raise WorkbenchCommandRejected(
+                "group_cycle_only",
+                "工序 {} 使用整段外协周期，请修改外协段总周期；逐序旧周期不会参与当前排产。".format(old["seq"]),
+                422,
+                fields=("operations." + old["ref"] + ".external_days",),
+            )
         return {}
     if "ext_us" in row and row["ext_us"] is None:
-        raise WorkbenchCommandRejected("external_days_required", "不是合并组的外协工序必须填正数周期，不能留空。", 422,
-                                       fields=("operations." + old["ref"] + ".external_days",))
+        raise WorkbenchCommandRejected(
+            "external_days_required",
+            "不是合并组的外协工序必须填正数周期，不能留空。",
+            422,
+            fields=("operations." + old["ref"] + ".external_days",),
+        )
     return {key: value for key, value in row.items() if key != "ref"}
 
 
@@ -156,9 +185,14 @@ def prepare_hours(payload, operations, groups):
     active = exact_operations(payload, operations)
     merged = _merged_hours_groups(payload, active, groups)
     merged_keys = {row["group_id"] for row in merged.values()}
-    updates = [(active[row["ref"]], _hours_fields(row, active[row["ref"]], merged_keys)) for row in payload["operations"]]
-    group_updates = [(merged[row["ref"]], row["total_us"]) for row in payload["groups"]
-                     if merged[row["ref"]]["total_us"] != row["total_us"]]
+    updates = [
+        (active[row["ref"]], _hours_fields(row, active[row["ref"]], merged_keys)) for row in payload["operations"]
+    ]
+    group_updates = [
+        (merged[row["ref"]], row["total_us"])
+        for row in payload["groups"]
+        if merged[row["ref"]]["total_us"] != row["total_us"]
+    ]
     return updates, group_updates
 
 

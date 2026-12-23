@@ -31,4 +31,3 @@ class SupplierRepository(BaseRepository):
 
     def delete(self, supplier_id: str) -> None:
         self.execute("DELETE FROM Suppliers WHERE supplier_id = ?", (supplier_id,))
-

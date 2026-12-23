@@ -72,7 +72,9 @@ def _build_schema_exec_script(sql: str) -> str:
     return "BEGIN;\n" + clean_sql + "\nCOMMIT;\n"
 
 
-def ensure_schema_on_connection(conn: sqlite3.Connection, logger: logging.Logger, schema_path: Optional[str] = None) -> None:
+def ensure_schema_on_connection(
+    conn: sqlite3.Connection, logger: logging.Logger, schema_path: Optional[str] = None
+) -> None:
     """空库（还没有任何表的新库文件）按 schema.sql 建成当前版本；非空库按当前库准入 require_current_database
     核对版本与结构，旧版本、新版本或结构走样的库以 MigrationContractError 阻断启动，不迁移、不补齐。"""
     try:

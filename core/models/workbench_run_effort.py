@@ -67,16 +67,38 @@ class OperationEffort:
 _RUNTIME_HOURS = ("setup_standard", "processing_standard", "required_standard")
 _STANDARD_HOURS = ("setup_standard", "unit_standard", "standard_total")
 #: 运行需求项的存储键到公开键：值与缺口（``data_gaps[*].field``）同用这一张表换名；整项需求缺口这类不是字段的名字原样。
-_RUNTIME_PUBLIC_KEYS = {**{name + "_us": name + "_hours" for name in _RUNTIME_HOURS}, "external_cycle_us": "external_cycle_days"}
+_RUNTIME_PUBLIC_KEYS = {
+    **{name + "_us": name + "_hours" for name in _RUNTIME_HOURS},
+    "external_cycle_us": "external_cycle_days",
+}
 _STANDARD_STORED = frozenset(name + "_us" for name in _STANDARD_HOURS)
 #: 一条保存的运行需求项的全部键：``OperationEffort.to_dict`` 的字段加写入时补上的工序永久编号（``result_preparation``）。
 #: 归档读取按这张表核对一次键集（``saved_operation_efforts``），之后按键直接读。
-RUNTIME_EFFORT_ITEM_KEYS = frozenset((
-    "op_id", "batch_id", "piece_id", "source", "target_quantity", "remaining_quantity", "setup_standard_us",
-    "processing_standard_us", "required_standard_us", "setup_state", "requirement_role", "quantity_basis",
-    "execution_target_quantity", "execution_quantity_basis", "external_cycle_us", "external_group_id",
-    "external_merge_mode", "effort_basis", "data_gaps", "slot_quantity", "operation_ref",
-))
+RUNTIME_EFFORT_ITEM_KEYS = frozenset(
+    (
+        "op_id",
+        "batch_id",
+        "piece_id",
+        "source",
+        "target_quantity",
+        "remaining_quantity",
+        "setup_standard_us",
+        "processing_standard_us",
+        "required_standard_us",
+        "setup_state",
+        "requirement_role",
+        "quantity_basis",
+        "execution_target_quantity",
+        "execution_quantity_basis",
+        "external_cycle_us",
+        "external_group_id",
+        "external_merge_mode",
+        "effort_basis",
+        "data_gaps",
+        "slot_quantity",
+        "operation_ref",
+    )
+)
 
 
 def hours_or_none(us: Optional[int]) -> Optional[float]:
@@ -104,7 +126,9 @@ def public_effort_item(item: Mapping[str, Any]) -> Dict[str, Any]:
     for name in _RUNTIME_HOURS:
         result[name + "_hours"] = hours_or_none(item[name + "_us"])
     result["external_cycle_days"] = days_or_none(item["external_cycle_us"])
-    result["data_gaps"] = [dict(gap, field=_RUNTIME_PUBLIC_KEYS.get(gap["field"], gap["field"])) for gap in item["data_gaps"]]
+    result["data_gaps"] = [
+        dict(gap, field=_RUNTIME_PUBLIC_KEYS.get(gap["field"], gap["field"])) for gap in item["data_gaps"]
+    ]
     return result
 
 

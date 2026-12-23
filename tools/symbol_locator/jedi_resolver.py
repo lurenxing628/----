@@ -3,6 +3,7 @@
 jedi 跑在工具解释器(系统 python3.14),只读 Py3.8 源码;jedi 不可用时返回 None,由上层降级。
 顶层不 import jedi——否则 .venv(3.8,无 jedi)导入本包即崩。
 """
+
 from __future__ import annotations
 
 import os
@@ -15,6 +16,7 @@ Hit = Tuple[Optional[str], int, Optional[str]]
 def available() -> bool:
     try:
         import jedi  # noqa: F401
+
         return True
     except Exception:
         return False

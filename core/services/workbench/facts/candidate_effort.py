@@ -17,12 +17,23 @@ def candidate_operation_effort_projection(source):
         operation, execution = facts.operation(ref), facts.execution[ref]
         saved, task = runtime.get(ref), arranged.get(ref)
         original_source = saved["source"] if saved is not None else (task if task is not None else operation)["source"]
-        standard = {**archived_standard_effort(operation, execution),
-                    "evidence_source": {"kind": "admission", "run_ref": source.run["run_ref"]}}
+        standard = {
+            **archived_standard_effort(operation, execution),
+            "evidence_source": {"kind": "admission", "run_ref": source.run["run_ref"]},
+        }
         result[ref] = project_operation_effort(
-            saved, standard,
-            allocation_state=operation_allocation(saved, arranged=task is not None, source=original_source,
-                                                  deferred=facts.operations[ref] in deferred, available=True),
-            source_available=True, source=original_source, execution=execution,
-            evidence_source={"kind": "run", "run_ref": source.run["run_ref"]})
+            saved,
+            standard,
+            allocation_state=operation_allocation(
+                saved,
+                arranged=task is not None,
+                source=original_source,
+                deferred=facts.operations[ref] in deferred,
+                available=True,
+            ),
+            source_available=True,
+            source=original_source,
+            execution=execution,
+            evidence_source={"kind": "run", "run_ref": source.run["run_ref"]},
+        )
     return result

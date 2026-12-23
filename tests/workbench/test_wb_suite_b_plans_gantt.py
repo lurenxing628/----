@@ -44,14 +44,26 @@ def _write_plan_version(
         "plan_start_time, plan_end_time, end_includes_point) "
         "VALUES (?, ?, ?, '2026-09-08T12:00:00', ?, ?, ?, '调度员', 'tester', 'seed', 'candidate_adoption', ?, "
         "'seed', ?, 'admission_official', '2026-09-08T12:00:00', 0, "
-        "'{\"start_date\":\"2026-09-09\",\"end_date\":\"2026-09-30\",\"ready_check\":true,\"material_strategy\":\"strict\"}', "
+        '\'{"start_date":"2026-09-09","end_date":"2026-09-30","ready_check":true,"material_strategy":"strict"}\', '
         "?, ?, 0)",
-        (version, plan_ref, start_iso, len(batch_ids), len(op_rows), f"seed-plan-v{version}", new_ref(), new_ref(), start_iso, end_iso),
+        (
+            version,
+            plan_ref,
+            start_iso,
+            len(batch_ids),
+            len(op_rows),
+            f"seed-plan-v{version}",
+            new_ref(),
+            new_ref(),
+            start_iso,
+            end_iso,
+        ),
     )
     heads = []
     for bid in batch_ids:
         b = conn.execute(
-            "SELECT r.ref AS batch_ref, b.batch_id, " + ", ".join("b." + c for c in VERSION_HEAD_FIELDS)
+            "SELECT r.ref AS batch_ref, b.batch_id, "
+            + ", ".join("b." + c for c in VERSION_HEAD_FIELDS)
             + " FROM Batches b JOIN WorkbenchEntityRefs r ON r.kind='batch' AND r.active=1 AND r.entity_key=b.batch_id "
             "WHERE b.batch_id=?",
             (bid,),
@@ -62,11 +74,21 @@ def _write_plan_version(
         heads.append(h)
     ScheduleVersionArchiveRepository(conn).create(version, encode_version_batches(heads), ())
 
-    m_ref = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='machine' AND entity_key='PM1' AND active=1").fetchone()[0]
-    o_ref = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='operator' AND entity_key='PO1' AND active=1").fetchone()[0]
-    s_ref = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='supplier' AND entity_key='PS1' AND active=1").fetchone()[0]
-    ot_in = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='op_type' AND entity_key='PT-IN' AND active=1").fetchone()[0]
-    ot_ext = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='op_type' AND entity_key='PT-EXT' AND active=1").fetchone()[0]
+    m_ref = conn.execute(
+        "SELECT ref FROM WorkbenchEntityRefs WHERE kind='machine' AND entity_key='PM1' AND active=1"
+    ).fetchone()[0]
+    o_ref = conn.execute(
+        "SELECT ref FROM WorkbenchEntityRefs WHERE kind='operator' AND entity_key='PO1' AND active=1"
+    ).fetchone()[0]
+    s_ref = conn.execute(
+        "SELECT ref FROM WorkbenchEntityRefs WHERE kind='supplier' AND entity_key='PS1' AND active=1"
+    ).fetchone()[0]
+    ot_in = conn.execute(
+        "SELECT ref FROM WorkbenchEntityRefs WHERE kind='op_type' AND entity_key='PT-IN' AND active=1"
+    ).fetchone()[0]
+    ot_ext = conn.execute(
+        "SELECT ref FROM WorkbenchEntityRefs WHERE kind='op_type' AND entity_key='PT-EXT' AND active=1"
+    ).fetchone()[0]
 
     task_refs: List[str] = []
     op_rel: Dict[str, List[str]] = {}
@@ -90,9 +112,18 @@ def _write_plan_version(
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 4, 4, 4, 'run_admission', "
             "?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', 'planned', ?)",
             (
-                version, tref, op_id, op_code, op_ref, s_iso, e_iso,
-                datetime_to_us(datetime.fromisoformat(s_iso)), datetime_to_us(datetime.fromisoformat(e_iso)),
-                bid, prio, seq,
+                version,
+                tref,
+                op_id,
+                op_code,
+                op_ref,
+                s_iso,
+                e_iso,
+                datetime_to_us(datetime.fromisoformat(s_iso)),
+                datetime_to_us(datetime.fromisoformat(e_iso)),
+                bid,
+                prio,
+                seq,
                 "热处理" if is_ext else "车削",
                 ot_ext if is_ext else ot_in,
                 "热处理" if is_ext else "车削",
@@ -111,7 +142,10 @@ def _write_plan_version(
                 STAMP,
             ),
         )
-    conn.execute("INSERT INTO ScheduleVersionRelations(version, predecessor_refs_json) VALUES (?, ?)", (version, json.dumps(op_rel)))
+    conn.execute(
+        "INSERT INTO ScheduleVersionRelations(version, predecessor_refs_json) VALUES (?, ?)",
+        (version, json.dumps(op_rel)),
+    )
     conn.execute(
         "INSERT INTO ScheduleCriticalChain(version, critical_task_refs_json, critical_edges_json) VALUES (?, ?, '[]')",
         (version, json.dumps([task_refs[0]])),
@@ -189,9 +223,7 @@ def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[str
     return path, (p1, p2)
 
 
-def test_official_plan_list_workspace_tasks_gantt_capacity_baseline_export(
-    env: Tuple[Any, Path, str, str]
-) -> None:
+def test_official_plan_list_workspace_tasks_gantt_capacity_baseline_export(env: Tuple[Any, Path, str, str]) -> None:
     client, _, p1, p2 = env
     # 1) 计划列表按版本展示全部正式版
     plans = client.get(f"{API}/plans")
@@ -236,8 +268,12 @@ def test_official_plan_list_workspace_tasks_gantt_capacity_baseline_export(
 def test_actual_gantt_workspace_and_export_with_real_reports(env: Tuple[Any, Path, str, str]) -> None:
     client, db_path, _, p2 = env
     with closing(open_test_connection(str(db_path))) as conn:
-        m_ref = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='machine' AND entity_key='PM1' AND active=1").fetchone()[0]
-        o_ref = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='operator' AND entity_key='PO1' AND active=1").fetchone()[0]
+        m_ref = conn.execute(
+            "SELECT ref FROM WorkbenchEntityRefs WHERE kind='machine' AND entity_key='PM1' AND active=1"
+        ).fetchone()[0]
+        o_ref = conn.execute(
+            "SELECT ref FROM WorkbenchEntityRefs WHERE kind='operator' AND entity_key='PO1' AND active=1"
+        ).fetchone()[0]
 
     # 读现场工作台拿合法写票并提交自制报工
     tasks_resp = client.post(f"{API}/execution/tasks", json={})

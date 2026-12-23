@@ -8,14 +8,25 @@ from .archived_calendar import ArchivedCalendar
 def calendar_from_sources(sources, *, schema_version, identities, plan_ref, start: datetime, end: datetime):
     """Use one captured calendar source for both task checks and resource analysis."""
     profiles = sources["profiles"]
-    tables = {"SchemaVersion": schema_version, "WorkbenchCalendarDefaults": sources["defaults"],
-              "WorkCalendar": sources["global"], "OperatorCalendar": sources["personal"],
-              "WorkbenchOperatorProfiles": [{key: row[key] for key in ("operator_id", "shift_profile_id")} for row in profiles],
-              "WorkbenchShiftProfiles": sources["shift_profiles"], "WorkbenchShiftPatternDays": sources["patterns"],
-              "Machines": sources["machines"], "Operators": sources["operators"],
-              "MachineDowntimes": sources["downtimes"],
-              "WorkbenchEntityRefs": [{"kind": kind, "entity_key": key, "ref": ref}
-                                       for kind in ("machine", "operator") for key, ref in identities[kind]]}
-    return ArchivedCalendar(tables, source_ref=plan_ref,
-                            coverage=(start, end),
-                            metadata_basis="current_transaction_snapshot")
+    tables = {
+        "SchemaVersion": schema_version,
+        "WorkbenchCalendarDefaults": sources["defaults"],
+        "WorkCalendar": sources["global"],
+        "OperatorCalendar": sources["personal"],
+        "WorkbenchOperatorProfiles": [
+            {key: row[key] for key in ("operator_id", "shift_profile_id")} for row in profiles
+        ],
+        "WorkbenchShiftProfiles": sources["shift_profiles"],
+        "WorkbenchShiftPatternDays": sources["patterns"],
+        "Machines": sources["machines"],
+        "Operators": sources["operators"],
+        "MachineDowntimes": sources["downtimes"],
+        "WorkbenchEntityRefs": [
+            {"kind": kind, "entity_key": key, "ref": ref}
+            for kind in ("machine", "operator")
+            for key, ref in identities[kind]
+        ],
+    }
+    return ArchivedCalendar(
+        tables, source_ref=plan_ref, coverage=(start, end), metadata_basis="current_transaction_snapshot"
+    )

@@ -149,7 +149,7 @@ def _summary(downtime_us: int, machine_count: int = 1) -> wire.ProjectRequest:
         machine_count=machine_count,
         operator_count=0,
         window_start_us=0,
-        window_end_excl_us=10 ** 9,
+        window_end_excl_us=10**9,
         downtimes=[wire.DowntimeInputRow(machine, 0, downtime_us, machine) for machine in range(machine_count)],
         tasks=[wire.TaskInputRow(True, machine, 0, downtime_us) for machine in range(machine_count)],
         gantt_tasks=[],
@@ -198,18 +198,42 @@ def _seed_check(seed_op_idx: int = 1) -> wire.PreflightRequest:
         **calendar,
         pf_ops=[wire.PfOpRow(1, 1, 0, 0, False, 0, 0), wire.PfOpRow(2, 2, 1, 1, False, 0, 1)],
         pf_preds=[wire.PfIndexRow(0)],
-        pf_chain=[_external_chain(wire.PF_PROTECTED, mandatory=True), _external_chain(wire.PF_ELIGIBLE, mandatory=False)],
+        pf_chain=[
+            _external_chain(wire.PF_PROTECTED, mandatory=True),
+            _external_chain(wire.PF_ELIGIBLE, mandatory=False),
+        ],
         pf_ledger=[wire.PfLedgerRow(0, wire.PF_LEDGER_COMPLETED, True, 40, 40, 100, False, 0, False, 0, 0)],
-        pf_seeds=[wire.PfSeedRow(
-            seed_op_idx, wire.PF_SEED_BATCH_PINNED, 50, 60, True, False, 0, False, 0, False, 0,
-            False, False, False, 0, False, 0, False, 0,
-        )],
+        pf_seeds=[
+            wire.PfSeedRow(
+                seed_op_idx,
+                wire.PF_SEED_BATCH_PINNED,
+                50,
+                60,
+                True,
+                False,
+                0,
+                False,
+                0,
+                False,
+                0,
+                False,
+                False,
+                False,
+                0,
+                False,
+                0,
+                False,
+                0,
+            )
+        ],
     )
 
 
 def _assert_gantt_chain(response):
     assert response.gantt_critical_tasks == [wire.GanttCriticalTaskRow(0), wire.GanttCriticalTaskRow(1)]
-    assert response.gantt_critical_edges == [wire.GanttCriticalEdgeRow(0, 1, wire.GANTT_EDGE_PROCESS, False, 0, False, 0)]
+    assert response.gantt_critical_edges == [
+        wire.GanttCriticalEdgeRow(0, 1, wire.GANTT_EDGE_PROCESS, False, 0, False, 0)
+    ]
     assert (response.machine_impacts, response.task_overlaps, response.task_hits) == ([], [], [])
 
 
@@ -245,6 +269,7 @@ def test_calls_inside_read_or_write_transactions_are_rejected_before_any_lock_or
     conn = sqlite3.connect(str(tmp_path / "kernel-tx.sqlite"))
     session = _session(solver_exe, tmp_path)
     try:
+
         def violations():
             for begin_immediate in (False, True):
                 with TransactionManager(conn).transaction(begin_immediate=begin_immediate):
@@ -324,8 +349,9 @@ def test_concurrent_callers_each_receive_their_own_response(solver_exe, tmp_path
     results = {}
 
     def worker(index):
-        results[index] = [session.project(_summary(1000 + index * 10 + round_, machine_count=1 + index % 3))
-                          for round_ in range(25)]
+        results[index] = [
+            session.project(_summary(1000 + index * 10 + round_, machine_count=1 + index % 3)) for round_ in range(25)
+        ]
 
     try:
         threads = [threading.Thread(target=worker, args=(index,)) for index in range(8)]
@@ -383,7 +409,8 @@ def test_externally_killed_process_is_replaced_idle_or_in_flight(solver_exe, tmp
         assert [generation for generation, _ in _events(kernel_log, _STARTED)] == [1, 2, 3]
         discarded = _events(kernel_log, _DISCARDED)
         assert [(generation, returncode) for generation, _, returncode in discarded] == [
-            (1, _KILLED_EXTERNALLY), (2, _KILLED_EXTERNALLY)
+            (1, _KILLED_EXTERNALLY),
+            (2, _KILLED_EXTERNALLY),
         ]
         assert discarded[1][1].startswith("KernelProtocolError")
     finally:
@@ -460,8 +487,13 @@ def test_parent_and_child_processes_keep_their_own_default_session_and_stderr_lo
         written = line * (kernel_session._STDERR_LOG_LIMIT_BYTES // len(line) + 1)
         with open(parent_log, "ab") as stream:
             stream.write(written)
-        child = subprocess.Popen([sys.executable, "-c", _CHILD_SESSION], cwd=str(kernel_session._REPO_ROOT),
-                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        child = subprocess.Popen(
+            [sys.executable, "-c", _CHILD_SESSION],
+            cwd=str(kernel_session._REPO_ROOT),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
         child.stdin.write(base64.b64encode(pickle.dumps(_summary(71))).decode() + "\n")
         child.stdin.flush()
         started = json.loads(child.stdout.readline())
@@ -602,7 +634,9 @@ def test_fuzz_patrol_finds_native_targets_in_every_domain_package_and_passes_the
     assert set(listed) >= _FUZZ_DOMAIN_PACKAGES, completed.stdout
     targets = [name for names in listed.values() for name in names.split()]
     assert len(targets) >= 14 and all(name.startswith("Fuzz") for name in targets), completed.stdout
-    summary = re.findall(r"^\[solver-go-fuzz\] 种子语料通过：(\d+)/(\d+) 个目标，(\d+) 条种子$", completed.stdout, re.MULTILINE)
+    summary = re.findall(
+        r"^\[solver-go-fuzz\] 种子语料通过：(\d+)/(\d+) 个目标，(\d+) 条种子$", completed.stdout, re.MULTILINE
+    )
     assert len(summary) == 1, completed.stdout
     passed, selected, seeds = (int(value) for value in summary[0])
     assert passed == selected == len(targets), completed.stdout

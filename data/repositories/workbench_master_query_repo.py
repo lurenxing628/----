@@ -11,11 +11,28 @@ from .base_repo import BaseRepository
 from .sqlite_rows import raw_table_select_sql
 
 MASTER_OVERVIEW_TABLES = (
-    "Parts", "PartOperations", "ExternalGroups", "OpTypes", "Machines", "Operators", "Materials", "Suppliers", "WorkCalendar",
-    "OperatorSkill", "OperatorMachine", "WorkbenchOperatorProfiles", "WorkbenchSupplierOpTypes",
-    "WorkbenchSupplierProfiles", "WorkbenchMachineGroupMembers", "WorkbenchMachineGroups",
-    "WorkbenchShiftProfiles", "WorkbenchOpTypePolicies",
-    "Batches", "BatchMaterials", "BatchMaterialArrivals", "MachineOpTypes",
+    "Parts",
+    "PartOperations",
+    "ExternalGroups",
+    "OpTypes",
+    "Machines",
+    "Operators",
+    "Materials",
+    "Suppliers",
+    "WorkCalendar",
+    "OperatorSkill",
+    "OperatorMachine",
+    "WorkbenchOperatorProfiles",
+    "WorkbenchSupplierOpTypes",
+    "WorkbenchSupplierProfiles",
+    "WorkbenchMachineGroupMembers",
+    "WorkbenchMachineGroups",
+    "WorkbenchShiftProfiles",
+    "WorkbenchOpTypePolicies",
+    "Batches",
+    "BatchMaterials",
+    "BatchMaterialArrivals",
+    "MachineOpTypes",
     "WorkbenchEntityRefs",
 )
 

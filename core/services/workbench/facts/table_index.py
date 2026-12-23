@@ -20,9 +20,14 @@ class ResourceTableIndex:
         self.rows, self.cells = rows, cells
 
     def filter_keys(self, query):
-        filters = [(column, condition["mode"], set(condition["values"])) for column, condition in query.column_filters.items()]
-        return [code for code in self.rows if all(
-            (self.cells[code][column].key in values) == (mode == "include") for column, mode, values in filters)]
+        filters = [
+            (column, condition["mode"], set(condition["values"])) for column, condition in query.column_filters.items()
+        ]
+        return [
+            code
+            for code in self.rows
+            if all((self.cells[code][column].key in values) == (mode == "include") for column, mode, values in filters)
+        ]
 
     def order_keys(self, keys, query):
         # Stable two-pass ordering retains business-code ASC for equal cell values in either direction.
@@ -54,14 +59,23 @@ class ResourceTableIndex:
         pages = page_count(total, size)
         if number > pages:
             raise WorkbenchCommandRejected("snapshot_stale", "翻页位置已失效，请回到第 1 页重新查询。")
-        values = [{key: row[key] for key in ("key", "label", "count")} for row in selected[(number - 1) * size:number * size]]
-        return {"column": column, "options": values, "row_count": len(self.rows),
-                "page": {"number": number, "size": size, "total": total, "pages": pages}}
+        values = [
+            {key: row[key] for key in ("key", "label", "count")}
+            for row in selected[(number - 1) * size : number * size]
+        ]
+        return {
+            "column": column,
+            "options": values,
+            "row_count": len(self.rows),
+            "page": {"number": number, "size": size, "total": total, "pages": pages},
+        }
 
     def facet_selection(self, column, search):
         # 超上限在排序前就拒绝；没超时全选的值仍按筛选列表的顺序给出。
         options = self._options(column, search)
         if len(options) > MAX_FACET_KEYS:
-            raise WorkbenchCommandRejected("capacity_exceeded", "搜索命中的不同值超过50000个，请缩小范围后重试；未截断结果。", 413)
+            raise WorkbenchCommandRejected(
+                "capacity_exceeded", "搜索命中的不同值超过50000个，请缩小范围后重试；未截断结果。", 413
+            )
         keys = [row["key"] for row in _ordered(options)]
         return {"column": column, "keys": keys, "total": len(keys)}

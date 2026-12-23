@@ -16,7 +16,11 @@ GroupIdentity = Tuple[str, str, Optional[str]]
 
 
 def merged_group_identity(
-    batch_id: str, piece_id: Optional[str], *, merge_mode: Optional[str], group_id: Optional[str],
+    batch_id: str,
+    piece_id: Optional[str],
+    *,
+    merge_mode: Optional[str],
+    group_id: Optional[str],
 ) -> Optional[GroupIdentity]:
     """One cycle identity for enriched inputs and verified frozen-group projections.
 
@@ -30,7 +34,9 @@ def merged_group_identity(
 def _actual_group_conflict(op_id):
     return ValidationError(
         "同一个合并外协组的实际记录和保持安排起止不一致，系统已停止排产，没有写入新结果。",
-        field="seed_results", details={"reason": "execution_merged_group_split", "op_id": op_id})
+        field="seed_results",
+        details={"reason": "execution_merged_group_split", "op_id": op_id},
+    )
 
 
 def merged_actual_group_intervals(group_identities, execution_seed_results):
@@ -66,15 +72,28 @@ def with_merged_actual_group_seeds(
     by_id = {seed["op_id"]: seed for seed in seed_results}
     for op_id, seed in by_id.items():
         identity = groups.get(op_id)
-        if op_id not in actual_op_ids and identity in intervals and (seed["start_time"], seed["end_time"]) != intervals[identity]:
+        if (
+            op_id not in actual_op_ids
+            and identity in intervals
+            and (seed["start_time"], seed["end_time"]) != intervals[identity]
+        ):
             raise _actual_group_conflict(op_id)
     for op in reschedulable_ops:
         identity = groups.get(op.id)
         if identity not in intervals or op.id in by_id:
             continue
         start, end = intervals[identity]
-        seed_results.append({"op_id": op.id, "source": op.source, "machine_id": None, "operator_id": None,
-                             "start_time": start, "end_time": end, "seed_source": MERGED_EXECUTION_GROUP_SOURCE})
+        seed_results.append(
+            {
+                "op_id": op.id,
+                "source": op.source,
+                "machine_id": None,
+                "operator_id": None,
+                "start_time": start,
+                "end_time": end,
+                "seed_source": MERGED_EXECUTION_GROUP_SOURCE,
+            }
+        )
     return seed_results
 
 
@@ -87,9 +106,14 @@ def verified_external_contexts(checks, batches, operations) -> Dict[int, Mapping
     for op in operations:
         if op.source != "external":
             continue
-        context, problem = checks.external_context(op.id, part_no=batches[op.batch_id].part_no, sequence=op.seq,
-                                                   supplier_id=op.supplier_id, batch_id=op.batch_id,
-                                                   piece_id=op.piece_id)
+        context, problem = checks.external_context(
+            op.id,
+            part_no=batches[op.batch_id].part_no,
+            sequence=op.seq,
+            supplier_id=op.supplier_id,
+            batch_id=op.batch_id,
+            piece_id=op.piece_id,
+        )
         if context is None:
             fail("external_context_invalid", problem, op_id=op.id)
         verified[op.id] = context
@@ -125,15 +149,19 @@ def _merged_groups(facts, op_ids, members):
 
 def execution_groups(facts, operations):
     """工序模型 ``operations`` 的外协组身份（``_merged_groups``）。"""
-    return _merged_groups(facts, (op.id for op in operations),
-                          ((op.id, op.source, op.batch_id, op.piece_id, op.seq) for op in operations))
+    return _merged_groups(
+        facts, (op.id for op in operations), ((op.id, op.source, op.batch_id, op.piece_id, op.seq) for op in operations)
+    )
 
 
 def execution_row_groups(facts, operations):
     """BatchOperations 行 ``operations`` 的外协组身份（``_merged_groups``）：预检推导合并外协周期与试调结案锚取组周期
     共用。"""
-    return _merged_groups(facts, (op["id"] for op in operations),
-                          ((op["id"], op["source"], op["batch_id"], op["piece_id"], op["seq"]) for op in operations))
+    return _merged_groups(
+        facts,
+        (op["id"] for op in operations),
+        ((op["id"], op["source"], op["batch_id"], op["piece_id"], op["seq"]) for op in operations),
+    )
 
 
 def cycle_wire(span):

@@ -59,7 +59,9 @@ def _outcome(row, context, origin, template) -> str:
         return "remove"
     if _content(row, context) == _content(template.row, template.context):
         return "keep"
-    if origin["template_revision"] == template.row["template_revision"] and segment(context) == segment(template.context):
+    if origin["template_revision"] == template.row["template_revision"] and segment(context) == segment(
+        template.context
+    ):
         # 模板自出生以来没变，差异只能来自批次单独修改。
         return "keep_batch"
     clean = origin["source_eligible"] and not origin["instance_modified"]
@@ -170,8 +172,11 @@ class SyncPlan:
 
     @property
     def deleted_ids(self) -> List[int]:
-        return [step.row["id"] for step in self.steps
-                if step.row is not None and (step.uses_template or step.outcome == "remove")]
+        return [
+            step.row["id"]
+            for step in self.steps
+            if step.row is not None and (step.uses_template or step.outcome == "remove")
+        ]
 
 
 def _problem(code, message):
@@ -224,12 +229,18 @@ def plan_sync(facts, relations, batch_ref, prepared, selection, *, quantity) -> 
 def _choice_problems(steps, choices):
     pending = {step.operation_ref for step in steps if step.outcome == "choose"}
     problems = [
-        _problem("choice_missing", "第 " + str(step.sequence) + " 道（" + step.label + "）工艺改了，批次也改过这道工序或改过数量，"
-                 "请选用新工艺还是保留批次现状。")
-        for step in steps if step.outcome == "choose" and step.choice is None
+        _problem(
+            "choice_missing",
+            "第 " + str(step.sequence) + " 道（" + step.label + "）工艺改了，批次也改过这道工序或改过数量，"
+            "请选用新工艺还是保留批次现状。",
+        )
+        for step in steps
+        if step.outcome == "choose" and step.choice is None
     ]
     if set(choices) - pending:
-        problems.append(_problem("choice_unexpected", "提交的工序选择里有不需要选的工序，资料可能已变化。请按这次预检重新选择。"))
+        problems.append(
+            _problem("choice_unexpected", "提交的工序选择里有不需要选的工序，资料可能已变化。请按这次预检重新选择。")
+        )
     return problems
 
 
@@ -250,19 +261,35 @@ def _material_moves(relations, batch_ref, index: _Index, selected, problems) -> 
         expected.add(row_key)
         name = index.material_names[requirement["material_id"]]
         if row_key not in selected:
-            problems.append(_problem("material_choice_missing", "物料“" + name + "”用在第 " + str(source.sequence)
-                                     + " 道，这道工序更新后会删除。请选它改用在哪道工序，或改为开工前用料。"))
+            problems.append(
+                _problem(
+                    "material_choice_missing",
+                    "物料“"
+                    + name
+                    + "”用在第 "
+                    + str(source.sequence)
+                    + " 道，这道工序更新后会删除。请选它改用在哪道工序，或改为开工前用料。",
+                )
+            )
             moves.append(MaterialMove(requirement, row_key, source, "choose", None, False))
             continue
         key = selected[row_key]
         if key is not None and key not in index.positions:
-            problems.append(_problem("material_target_invalid", "物料“" + name + "”选的去处不在更新后的工序里，请重新选择。"))
+            problems.append(
+                _problem("material_target_invalid", "物料“" + name + "”选的去处不在更新后的工序里，请重新选择。")
+            )
             moves.append(MaterialMove(requirement, row_key, source, "choose", None, False))
             continue
-        moves.append(MaterialMove(requirement, row_key, source, "choose", None if key is None else index.positions[key], True))
+        moves.append(
+            MaterialMove(requirement, row_key, source, "choose", None if key is None else index.positions[key], True)
+        )
     if set(selected) - expected:
-        problems.append(_problem("material_choice_unexpected",
-                                 "提交的用料去处里有不需要改的物料需求，资料可能已变化。请按这次预检重新选择。"))
+        problems.append(
+            _problem(
+                "material_choice_unexpected",
+                "提交的用料去处里有不需要改的物料需求，资料可能已变化。请按这次预检重新选择。",
+            )
+        )
     return moves
 
 
@@ -277,13 +304,25 @@ def _merged_segment_problems(steps):
         if merged is None or merged.merge_mode != "merged" or merged in checked:
             continue
         checked.add(merged)
-        outside = [other for other in placed if merged.start_sequence <= other.sequence <= merged.end_sequence
-                   and other.final_segment != merged]
+        outside = [
+            other
+            for other in placed
+            if merged.start_sequence <= other.sequence <= merged.end_sequence and other.final_segment != merged
+        ]
         if outside:
-            problems.append(_problem(
-                "merged_segment_split", "第 " + str(merged.start_sequence) + "～" + str(merged.end_sequence)
-                + " 道是一个合并外协段，" + "、".join(map(_describe, outside)) + "不在这一段里，会把这一段拆开。"
-                "请对这些工序改选用新工艺。"))
+            problems.append(
+                _problem(
+                    "merged_segment_split",
+                    "第 "
+                    + str(merged.start_sequence)
+                    + "～"
+                    + str(merged.end_sequence)
+                    + " 道是一个合并外协段，"
+                    + "、".join(map(_describe, outside))
+                    + "不在这一段里，会把这一段拆开。"
+                    "请对这些工序改选用新工艺。",
+                )
+            )
     return problems
 
 
@@ -314,7 +353,9 @@ def _material_position_problems(relations, index: _Index, moves):
             target = move.target
         else:
             continue
-        placed.append((requirement, target, (requirement["material_id"], None if target is None else target.template_ref)))
+        placed.append(
+            (requirement, target, (requirement["material_id"], None if target is None else target.template_ref))
+        )
     repeated = repeated_material_positions(position for _requirement, _target, position in placed)
     problems, reported = [], set()
     for requirement, target, position in placed:
@@ -322,7 +363,14 @@ def _material_position_problems(relations, index: _Index, moves):
             continue
         reported.add(position)
         where = "开工前" if target is None else _describe(target)
-        problems.append(_problem(
-            "material_position_conflict", "物料“" + index.material_names[requirement["material_id"]] + "”更新后有多条需求都用在"
-            + where + "，同一物料在同一处只能有一条需求。请改选其中一条的去处。"))
+        problems.append(
+            _problem(
+                "material_position_conflict",
+                "物料“"
+                + index.material_names[requirement["material_id"]]
+                + "”更新后有多条需求都用在"
+                + where
+                + "，同一物料在同一处只能有一条需求。请改选其中一条的去处。",
+            )
+        )
     return problems

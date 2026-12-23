@@ -24,8 +24,10 @@ def material_row(raw):
     if stock is not None and not is_stored_number(stock):
         cause = ValueError("Materials material_id={!r} stock_qty={!r}".format(raw["material_id"], stock))
         raise WorkbenchCommandRejected(
-            "storage_failure", "物料「{}」的库存数量不是有效数字或超出有效范围，请核对原资料。".format(raw["material_id"]),
-            500) from cause
+            "storage_failure",
+            "物料「{}」的库存数量不是有效数字或超出有效范围，请核对原资料。".format(raw["material_id"]),
+            500,
+        ) from cause
     return MaterialRow(raw, raw["ref"], stock)
 
 

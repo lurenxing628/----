@@ -32,7 +32,10 @@ def require_template_demand(templates: Sequence[Mapping[str, Any]], quantity: in
     for row in templates:
         if row["source"] == "internal":
             total_internal_demand_us(
-                row["setup_us"], row["unit_us"], quantity, field="fields.quantity",
+                row["setup_us"],
+                row["unit_us"],
+                quantity,
+                field="fields.quantity",
                 subject="零件工艺第 " + str(row["seq"]) + " 道（" + row["op_type_name"] + "）",
             )
 
@@ -55,14 +58,16 @@ class TemplateGeneration:
     def __init__(self, conn, tables: Mapping[str, Any]):
         self._writer = TemplateLineageWriter(conn)
         self._prepared: Dict[str, List[Any]] = defaultdict(list)
-        for template in self._writer.prepare_templates(tables["PartOperations"], facts=tables,
-                                                       groups={row["group_id"]: row for row in tables["ExternalGroups"]}):
+        for template in self._writer.prepare_templates(
+            tables["PartOperations"], facts=tables, groups={row["group_id"]: row for row in tables["ExternalGroups"]}
+        ):
             self._prepared[template.row["part_no"]].append(template)
 
     def write(self, targets: Sequence[Tuple[str, str]]) -> Dict[str, int]:
         """``targets`` 是 ``(批次号, 图号)``；返回每个批次生成的道数。"""
         self._writer.copy_prepared_templates(
-            [TemplateCopyTarget(batch_id, self._prepared[part_no]) for batch_id, part_no in targets])
+            [TemplateCopyTarget(batch_id, self._prepared[part_no]) for batch_id, part_no in targets]
+        )
         return {batch_id: len(self._prepared[part_no]) for batch_id, part_no in targets}
 
 
@@ -75,13 +80,16 @@ def create_batches(
     提醒。"""
     ready = [project_part_workflow(part)["ready"] for _change, part in creations]
     generated = [(change, part) for (change, part), settled in zip(creations, ready) if settled]
-    tables = WorkbenchBatchEntryRepository(service.conn).template_tables({part["part_no"] for _change, part in generated})
+    tables = WorkbenchBatchEntryRepository(service.conn).template_tables(
+        {part["part_no"] for _change, part in generated}
+    )
     templates = templates_by_part(tables["PartOperations"])
     for change, part in generated:
         require_template_demand(templates[part["part_no"]], cast(Batch, change.created).quantity)
     outcomes = service.apply_prepared_many([change for change, _part in creations])
     counts = TemplateGeneration(service.conn, tables).write(
-        [(change.business_code, part["part_no"]) for change, part in generated])
+        [(change.business_code, part["part_no"]) for change, part in generated]
+    )
     for (change, _part), outcome, settled in zip(creations, outcomes, ready):
         outcome.data["operation_count"] = counts[change.business_code] if settled else 0
         if not settled:

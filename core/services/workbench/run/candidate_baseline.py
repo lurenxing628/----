@@ -28,8 +28,16 @@ from .candidates import load_scoped_candidate
 def candidate_interval(task, interval):
     """One arranged task as a comparison side (``RunBaselineComparison``), whichever side it is on."""
     fields = (
-        "row_ref", "start", "end", "source", "machine", "operator", "supplier",
-        "retention_reason", "data_gaps", "occupied_segments",
+        "row_ref",
+        "start",
+        "end",
+        "source",
+        "machine",
+        "operator",
+        "supplier",
+        "retention_reason",
+        "data_gaps",
+        "occupied_segments",
     )
     hours = (interval[1] - interval[0]).total_seconds() / 3600
     result = {
@@ -241,7 +249,9 @@ class WorkbenchRunCandidateBaselineQueryService:
     def _dto(run, candidate, admission, rows, count, scope):
         available = any(row["comparison_available"] for row in rows)
         captured = admission.baseline["version"] is not None
-        reason = None if available else baseline_reason("no_comparable_operations" if captured else "no_admission_baseline")
+        reason = (
+            None if available else baseline_reason("no_comparable_operations" if captured else "no_admission_baseline")
+        )
         return {
             "candidate": candidate,
             "generation": {
@@ -268,7 +278,6 @@ class WorkbenchRunCandidateBaselineQueryService:
             "delta_basis": "candidate_minus_admission_baseline",
             "duration_basis": "elapsed_wall_clock_hours_not_effective_processing",
             "data_gaps": [
-                baseline_reason(code)
-                for code in ("effective_hours_not_recorded", "not_an_optimization_score")
+                baseline_reason(code) for code in ("effective_hours_not_recorded", "not_an_optimization_score")
             ],
         }

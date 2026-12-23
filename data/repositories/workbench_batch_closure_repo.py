@@ -10,9 +10,7 @@ from .workbench_batch_fact_reads import BATCH_FACT_TABLES, BatchFactReads
 
 class WorkbenchBatchClosureRepository(BatchFactReads):
     def _all_outsourcing_receipt_counts(self) -> Dict[str, int]:
-        rows = self.fetchall(
-            'SELECT batch_ref, COUNT(*) AS cnt FROM "WorkbenchOutsourcingReceipts" GROUP BY batch_ref'
-        )
+        rows = self.fetchall('SELECT batch_ref, COUNT(*) AS cnt FROM "WorkbenchOutsourcingReceipts" GROUP BY batch_ref')
         return {row["batch_ref"]: row["cnt"] for row in rows}
 
     def whole_tables(self) -> Dict[str, Any]:
@@ -23,8 +21,12 @@ class WorkbenchBatchClosureRepository(BatchFactReads):
         return tables
 
     def closure_batch_tables(
-        self, target_refs: Sequence[str], *, include_batch_codes: bool = False,
-        readiness: Optional[Mapping[str, Any]] = None, inspected: Optional[Mapping[str, Any]] = None,
+        self,
+        target_refs: Sequence[str],
+        *,
+        include_batch_codes: bool = False,
+        readiness: Optional[Mapping[str, Any]] = None,
+        inspected: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
         """``target_refs`` 这些批次的完整关联闭包。``readiness`` 与 ``inspected`` 是同一读事务里列表判有效齐套与“工序缺项”
         已读出的 ``material_readiness_tables`` 与 ``gap_check_tables``，覆盖这些批次；给了哪份就从中切出这些批次的物料齐套

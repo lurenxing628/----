@@ -26,49 +26,120 @@ from .resource_projection import RESOURCE_METRIC_VERSION
 from .resource_summary import HOUR_FIELDS, resource_metric_known, us_key
 from .run_history_projection import failure_reason, job_clocks
 
-OPERATION_MEMBERS = frozenset(("operation_refs", "admission_operation_refs", "expected_operation_refs",
-    "scheduled_operation_refs", "deferred_operation_refs", "unplanned_operation_refs", "covered_operation_refs"))
-BATCH_MEMBERS = frozenset(("batch_refs", "covered_batch_refs", "complete_batch_refs", "incomplete_batch_refs",
-    "ordinary_incomplete_batch_refs", "deferred_batch_refs", "unknown_batch_refs", "closed_out_batch_refs"))
-_PREPARATION_ALLOCATION_MEMBERS = frozenset(("new_schedule", "retained", "execution", "completed", "external",
-                                          "unplanned", "deferred", "unknown"))
-ARRANGEMENT_COLUMNS = (
-    "row_ref", "operation_ref", "batch_ref", "batch_label", "process_label", "process_type_ref", "process_type_label",
-    "start", "end", "machine_resource_index", "operator_resource_index", "supplier_resource_index", "source",
-    "retention_reason", "event_kind", "occupies_resources", "data_gaps",
+OPERATION_MEMBERS = frozenset(
+    (
+        "operation_refs",
+        "admission_operation_refs",
+        "expected_operation_refs",
+        "scheduled_operation_refs",
+        "deferred_operation_refs",
+        "unplanned_operation_refs",
+        "covered_operation_refs",
+    )
 )
-ZERO_AVAILABLE_CAPACITY_REASON = {"code": "zero_available_capacity", "message": "共同资源窗口内没有正容量，占用率不适用。"}
-DELTA_FIELDS = ("available_hours", "occupied_hours", "summed_load_hours", "outside_calendar_hours", "overlap_hours",
-                "utilization_ratio", "demand_ratio", "peak_utilization", "span_occupied_hours", "span_summed_hours",
-                "span_overlap_hours", "overlap_span_hours")
+BATCH_MEMBERS = frozenset(
+    (
+        "batch_refs",
+        "covered_batch_refs",
+        "complete_batch_refs",
+        "incomplete_batch_refs",
+        "ordinary_incomplete_batch_refs",
+        "deferred_batch_refs",
+        "unknown_batch_refs",
+        "closed_out_batch_refs",
+    )
+)
+_PREPARATION_ALLOCATION_MEMBERS = frozenset(
+    ("new_schedule", "retained", "execution", "completed", "external", "unplanned", "deferred", "unknown")
+)
+ARRANGEMENT_COLUMNS = (
+    "row_ref",
+    "operation_ref",
+    "batch_ref",
+    "batch_label",
+    "process_label",
+    "process_type_ref",
+    "process_type_label",
+    "start",
+    "end",
+    "machine_resource_index",
+    "operator_resource_index",
+    "supplier_resource_index",
+    "source",
+    "retention_reason",
+    "event_kind",
+    "occupies_resources",
+    "data_gaps",
+)
+ZERO_AVAILABLE_CAPACITY_REASON = {
+    "code": "zero_available_capacity",
+    "message": "共同资源窗口内没有正容量，占用率不适用。",
+}
+DELTA_FIELDS = (
+    "available_hours",
+    "occupied_hours",
+    "summed_load_hours",
+    "outside_calendar_hours",
+    "overlap_hours",
+    "utilization_ratio",
+    "demand_ratio",
+    "peak_utilization",
+    "span_occupied_hours",
+    "span_summed_hours",
+    "span_overlap_hours",
+    "overlap_span_hours",
+)
 _RATIO_NUMERATORS = {"utilization_ratio": "occupied_us", "demand_ratio": "summed_load_us"}
 
 
 def resource_ratio_deltas(before: Mapping[str, Any], after: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
     """Each ratio's exact difference between two sides of one resource window, period or kind summary."""
-    idle = all(side["state"] == "not_applicable" or side["state"] == "complete" and side["available_hours"] == 0
-               for side in (before, after))
+    idle = all(
+        side["state"] == "not_applicable" or side["state"] == "complete" and side["available_hours"] == 0
+        for side in (before, after)
+    )
     result = {}
     for field in ("utilization_ratio", "demand_ratio", "peak_utilization"):
         reference, selected = before[field], after[field]
         state = "not_applicable" if idle else "unavailable" if reference is None or selected is None else "comparable"
         num = _RATIO_NUMERATORS.get(field)
-        value = (None if state != "comparable" else
-                 ratio_difference(after[num], after["available_us"], before[num], before["available_us"])
-                 if num is not None else selected - reference)
-        result[field] = {"value": value, "state": state, "direction": "equal" if value == 0 else "neutral",
-                         "reference_value": reference, "selected_value": selected,
-                         "reason": ZERO_AVAILABLE_CAPACITY_REASON if idle else None}
+        value = (
+            None
+            if state != "comparable"
+            else ratio_difference(after[num], after["available_us"], before[num], before["available_us"])
+            if num is not None
+            else selected - reference
+        )
+        result[field] = {
+            "value": value,
+            "state": state,
+            "direction": "equal" if value == 0 else "neutral",
+            "reference_value": reference,
+            "selected_value": selected,
+            "reason": ZERO_AVAILABLE_CAPACITY_REASON if idle else None,
+        }
     return result
 
 
-def compared_resources(before: Mapping[str, Any], after: Mapping[str, Any], fields: Sequence[str] = DELTA_FIELDS,
-                       *, extra_metric_deltas: Optional[Mapping[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
+def compared_resources(
+    before: Mapping[str, Any],
+    after: Mapping[str, Any],
+    fields: Sequence[str] = DELTA_FIELDS,
+    *,
+    extra_metric_deltas: Optional[Mapping[str, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
     """Both sides of one resource window, period or kind summary, sharing one exact ratio-difference calculation."""
     metric_deltas = resource_ratio_deltas(before, after)
-    deltas = {key: metric_deltas[key]["value"] if key in metric_deltas else None if before[key] is None or after[key] is None
-              else us_to_hours(after[us_key(key)] - before[us_key(key)])
-              if key in HOUR_FIELDS else after[key] - before[key] for key in fields}
+    deltas = {
+        key: metric_deltas[key]["value"]
+        if key in metric_deltas
+        else None
+        if before[key] is None or after[key] is None
+        else us_to_hours(after[us_key(key)] - before[us_key(key)])
+        if key in HOUR_FIELDS
+        else after[key] - before[key]
+        for key in fields
+    }
     if extra_metric_deltas:
         metric_deltas.update(extra_metric_deltas)
         deltas.update({key: item["value"] for key, item in extra_metric_deltas.items()})
@@ -76,7 +147,8 @@ def compared_resources(before: Mapping[str, Any], after: Mapping[str, Any], fiel
 
 
 ALL_RESOURCE_METRIC_KEYS: FrozenSet[str] = frozenset(
-    kind + "_" + field for kind in ("machine", "operator") for field, *_ in RESOURCE_METRICS)
+    kind + "_" + field for kind in ("machine", "operator") for field, *_ in RESOURCE_METRICS
+)
 
 
 def build_resource_metrics_from_summaries(
@@ -94,29 +166,67 @@ def build_resource_metrics_from_summaries(
         for field in wanted_fields:
             value = summary[field]
             missing_work = summary["unknown_workload_count"] > 0 or not work_available
-            empty = (total == 0 and not missing_work
-                     or field == "balance_cv" and summary["balance_state"] == "not_applicable"
-                     or field == "utilization_ratio" and summary["available_hours"] == 0 and not missing_work)
-            known_refs = [row["ref"] for row in kind_resources if resource_metric_known(window_rows_by_ref[row["ref"]], field)]
+            empty = (
+                total == 0
+                and not missing_work
+                or field == "balance_cv"
+                and summary["balance_state"] == "not_applicable"
+                or field == "utilization_ratio"
+                and summary["available_hours"] == 0
+                and not missing_work
+            )
+            known_refs = [
+                row["ref"] for row in kind_resources if resource_metric_known(window_rows_by_ref[row["ref"]], field)
+            ]
             unknown = total - len(known_refs)
-            state = "not_applicable" if empty else "complete" if value is not None else "partial" if known_refs else "unavailable"
+            state = (
+                "not_applicable"
+                if empty
+                else "complete"
+                if value is not None
+                else "partial"
+                if known_refs
+                else "unavailable"
+            )
             if field == "balance_cv":
                 state = summary["balance_state"]
             reason = (
-                summary["balance_reason"] if field == "balance_cv" else
-                {"code": "resource_evidence_incomplete", "message": "归档班表、任务时间或资源身份缺项，显示可核对的已知小计。"}
-                if value is None and not empty else
-                ZERO_AVAILABLE_CAPACITY_REASON if field == "utilization_ratio" and empty else None
+                summary["balance_reason"]
+                if field == "balance_cv"
+                else {
+                    "code": "resource_evidence_incomplete",
+                    "message": "归档班表、任务时间或资源身份缺项，显示可核对的已知小计。",
+                }
+                if value is None and not empty
+                else ZERO_AVAILABLE_CAPACITY_REASON
+                if field == "utilization_ratio" and empty
+                else None
             )
-            item = metric_value(value, total=total, unknown=unknown, subtotal=summary["known_" + field], state=state,
-                                scope="fixed_resource_window", reason=reason, metric_version=RESOURCE_METRIC_VERSION, member_unit=kind)
-            item.update(covered_resource_refs=known_refs, issues=summary["issues"],
-                        unknown_workload_count=summary["unknown_workload_count"])
+            item = metric_value(
+                value,
+                total=total,
+                unknown=unknown,
+                subtotal=summary["known_" + field],
+                state=state,
+                scope="fixed_resource_window",
+                reason=reason,
+                metric_version=RESOURCE_METRIC_VERSION,
+                member_unit=kind,
+            )
+            item.update(
+                covered_resource_refs=known_refs,
+                issues=summary["issues"],
+                unknown_workload_count=summary["unknown_workload_count"],
+            )
             if field in HOUR_FIELDS:
                 item["value_us"] = summary[us_key(field)]
             if field == "utilization_ratio":
-                item.update({name: summary[name] for name in (
-                    "numerator_hours", "denominator_hours", "numerator_us", "denominator_us")})
+                item.update(
+                    {
+                        name: summary[name]
+                        for name in ("numerator_hours", "denominator_hours", "numerator_us", "denominator_us")
+                    }
+                )
             result[prefix + field] = item
     return result
 
@@ -134,17 +244,26 @@ def resource_catalog(pools, saved_resources) -> List[Dict[str, Any]]:
             identity = row["kind"], row["ref"]
             if identity not in labels:
                 labels[identity] = row["label"]
-    return [{"kind": kind, "ref": ref, "label": labels[kind, ref], "saved_id": saved_ids.get((kind, ref))}
-            for kind, ref in sorted(labels)]
+    return [
+        {"kind": kind, "ref": ref, "label": labels[kind, ref], "saved_id": saved_ids.get((kind, ref))}
+        for kind, ref in sorted(labels)
+    ]
 
 
 def build_changeover_metrics(summary: Mapping[str, Any]) -> Dict[str, Any]:
     """Both changeover metrics of one side's counts (``ChangeoverScan.summary``), counted in its window's members
     (``covered_operation_refs``) and its unknown work; a side without saved arrangements (no known count) is one
     unknown with that reason, a known sequence with gaps or overlaps another."""
-    reason = (None if summary["state"] == "complete" else
-              {"code": "arrangements_unavailable", "message": ARRANGEMENTS_UNAVAILABLE_MESSAGE} if summary["known_count"] is None
-              else {"code": "changeover_sequence_incomplete", "message": "部分实际设备序列缺少工种身份、时间或存在重叠，切换统计保留已知小计。"})
+    reason = (
+        None
+        if summary["state"] == "complete"
+        else {"code": "arrangements_unavailable", "message": ARRANGEMENTS_UNAVAILABLE_MESSAGE}
+        if summary["known_count"] is None
+        else {
+            "code": "changeover_sequence_incomplete",
+            "message": "部分实际设备序列缺少工种身份、时间或存在重叠，切换统计保留已知小计。",
+        }
+    )
     covered = summary["covered_operation_refs"]
     unknown = summary["unknown_count"]
     values = {}
@@ -152,9 +271,17 @@ def build_changeover_metrics(summary: Mapping[str, Any]) -> Dict[str, Any]:
         ("type_changeover_count", summary["count"], summary["known_count"]),
         ("changed_machine_count", summary["changed_machine_count"], summary["known_changed_machine_count"]),
     ):
-        item = metric_value(value, total=max(len(covered), unknown), unknown=unknown, subtotal=subtotal,
-                            state=summary["state"], scope="fixed_changeover_window", reason=reason,
-                            metric_version=summary["metric_version"], member_unit="operation")
+        item = metric_value(
+            value,
+            total=max(len(covered), unknown),
+            unknown=unknown,
+            subtotal=subtotal,
+            state=summary["state"],
+            scope="fixed_changeover_window",
+            reason=reason,
+            metric_version=summary["metric_version"],
+            member_unit="operation",
+        )
         item["covered_operation_refs"] = covered
         values[name] = item
     return values
@@ -176,8 +303,11 @@ def span_bounds(spans):
 
 def task_bounds(tasks, intervals):
     spans = [intervals[row["row_ref"]] for row in tasks]
-    spans.extend((datetime.fromisoformat(seg["start"]), datetime.fromisoformat(seg["end"]))
-                 for row in tasks for seg in row["occupied_segments"])
+    spans.extend(
+        (datetime.fromisoformat(seg["start"]), datetime.fromisoformat(seg["end"]))
+        for row in tasks
+        for seg in row["occupied_segments"]
+    )
     return span_bounds(spans)
 
 
@@ -198,7 +328,8 @@ def group_internal_resource_rows(rows: Sequence[Dict[str, Any]]) -> Dict[str, Li
 
 
 def window_overlap_bounds(
-    rows: Sequence[Dict[str, Any]], intervals: Mapping[OccupancyKey, Tuple[datetime, datetime]],
+    rows: Sequence[Dict[str, Any]],
+    intervals: Mapping[OccupancyKey, Tuple[datetime, datetime]],
     window_bounds: Tuple[datetime, datetime],
 ) -> Optional[Tuple[datetime, datetime]]:
     low, high = window_bounds
@@ -222,14 +353,20 @@ class Memberships:
             if len(set(refs)) != len(refs):
                 corrupt()
             for values in sets:
-                if type(values) is not list or any(type(index) is not int or not 0 <= index < len(refs) for index in values):
+                if type(values) is not list or any(
+                    type(index) is not int or not 0 <= index < len(refs) for index in values
+                ):
                     corrupt()
 
     def refs(self, value, kind):
         if type(value) is list:
             return value
-        if (type(value) is not dict or set(value) != {"membership_kind", "membership_index"} or
-                value["membership_kind"] != kind or type(value["membership_index"]) is not int):
+        if (
+            type(value) is not dict
+            or set(value) != {"membership_kind", "membership_index"}
+            or value["membership_kind"] != kind
+            or type(value["membership_index"]) is not int
+        ):
             corrupt()
         index = value["membership_index"]
         sets = self.value[kind + "_sets"]
@@ -278,7 +415,9 @@ def _resolve_resource(index: Any, kind: str, resources: List[Dict[str, Any]]) ->
 
 
 def _row_segments(
-    row: Mapping[str, Any], interval: Tuple[datetime, datetime], actual: Optional[Tuple[OccupiedSegmentTuple, ...]],
+    row: Mapping[str, Any],
+    interval: Tuple[datetime, datetime],
+    actual: Optional[Tuple[OccupiedSegmentTuple, ...]],
 ) -> Tuple[ArrangementSegment, ...]:
     """One task row's ordered ``ArrangementSegment`` tuple over its ``interval`` and its ``actual`` occupancies."""
     history = () if not actual else tuple(HistorySegment(s, e, m, o) for s, e, m, o in actual)
@@ -294,9 +433,14 @@ def _row_segments(
 
 def analysis_arrangements(value):
     """Restore compact analysis rows with their resource labels and occupied segments, and their intervals."""
-    if (type(value) is not dict or set(value) != {"columns", "rows", "resource_values", "actual_occupancies"} or
-            type(value["columns"]) is not list or type(value["rows"]) is not list or
-            type(value["resource_values"]) is not list or type(value["actual_occupancies"]) is not dict):
+    if (
+        type(value) is not dict
+        or set(value) != {"columns", "rows", "resource_values", "actual_occupancies"}
+        or type(value["columns"]) is not list
+        or type(value["rows"]) is not list
+        or type(value["resource_values"]) is not list
+        or type(value["actual_occupancies"]) is not dict
+    ):
         corrupt()
     columns = value["columns"]
     if columns != list(ARRANGEMENT_COLUMNS):
@@ -304,8 +448,12 @@ def analysis_arrangements(value):
     result, intervals = [], {}
     resources = value["resource_values"]
     for item in resources:
-        if (type(item) is not dict or set(item) != {"kind", "ref", "label"} or
-                item["kind"] not in ("machine", "operator", "supplier") or type(item["label"]) is not str):
+        if (
+            type(item) is not dict
+            or set(item) != {"kind", "ref", "label"}
+            or item["kind"] not in ("machine", "operator", "supplier")
+            or type(item["label"]) is not str
+        ):
             corrupt()
         reference(item["ref"], stored=True)
     rows_by_ref: Dict[str, Dict[str, Any]] = {}
@@ -381,15 +529,17 @@ def expand_resource_tasks(
                 actual_idx += 1
             else:
                 seg_index = None
-            expanded.append({
-                **task,
-                "segment_index": seg_index,
-                "display_segment_index": seg.index if has_display_segments else None,
-                "start": seg.start.isoformat(),
-                "end": seg.end.isoformat(),
-                "machine": seg.machine,
-                "operator": seg.operator,
-            })
+            expanded.append(
+                {
+                    **task,
+                    "segment_index": seg_index,
+                    "display_segment_index": seg.index if has_display_segments else None,
+                    "start": seg.start.isoformat(),
+                    "end": seg.end.isoformat(),
+                    "machine": seg.machine,
+                    "operator": seg.operator,
+                }
+            )
             expanded_intervals[row_ref, seg_index] = (seg.start, seg.end)
     return expanded, expanded_intervals, frozenset(actual_refs)
 
@@ -443,25 +593,44 @@ def public_run_head(head, admission, header):
     """The directory DTO from validated lifecycle and saved small claims."""
     candidates = _head_candidates(head, admission, header)
     state = head["state"]
-    return {"run_ref": head["run_ref"], "state": state,
-        "accepted_at": head["accepted_at"], "started_at": head["started_at"], "finished_at": head["finished_at"],
-        "candidate_count": len(candidates), "task_count": sum(row["task_count"] for row in candidates),
-        "task_count_basis": "persisted_rows_across_candidates", "counts_final": state in RUN_TERMINAL_STATES,
+    return {
+        "run_ref": head["run_ref"],
+        "state": state,
+        "accepted_at": head["accepted_at"],
+        "started_at": head["started_at"],
+        "finished_at": head["finished_at"],
+        "candidate_count": len(candidates),
+        "task_count": sum(row["task_count"] for row in candidates),
+        "task_count_basis": "persisted_rows_across_candidates",
+        "counts_final": state in RUN_TERMINAL_STATES,
         "scope_summary": admission["scope_summary"],
-        "error": failure_reason(head, header)}
+        "error": failure_reason(head, header),
+    }
 
 
 def public_job_head(head, admission, header):
     """Keep the job status payload's exact shape from its saved small claims."""
     candidates = _head_candidates(head, admission, header)
-    scope = {**admission["scope_summary"],
-        **{field: admission[field] for field in ("batches", "operation_count", "objective_label")}}
-    return {"run_ref": head["run_ref"], "job_ref": head["run_ref"], "state": head["state"],
-        "candidates": [{field: candidate[field] for field in ("candidate_ref", "label", "task_count", "selected")}
-                       for candidate in candidates],
-        "result_persisted": bool(header and header["result_persisted"]), "scope_summary": scope,
-        "accepted_at": head["accepted_at"], "started_at": head["started_at"], "finished_at": head["finished_at"],
-        "receipt_ref": head["receipt_ref"], "error": failure_reason(head, header)}
+    scope = {
+        **admission["scope_summary"],
+        **{field: admission[field] for field in ("batches", "operation_count", "objective_label")},
+    }
+    return {
+        "run_ref": head["run_ref"],
+        "job_ref": head["run_ref"],
+        "state": head["state"],
+        "candidates": [
+            {field: candidate[field] for field in ("candidate_ref", "label", "task_count", "selected")}
+            for candidate in candidates
+        ],
+        "result_persisted": bool(header and header["result_persisted"]),
+        "scope_summary": scope,
+        "accepted_at": head["accepted_at"],
+        "started_at": head["started_at"],
+        "finished_at": head["finished_at"],
+        "receipt_ref": head["receipt_ref"],
+        "error": failure_reason(head, header),
+    }
 
 
 def public_job_status(row):

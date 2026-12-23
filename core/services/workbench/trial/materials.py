@@ -46,8 +46,11 @@ def run_window(source):
     """The run dates that left stage work pending, as the source recorded them."""
     settings = source.settings
     # 来源记下的不重排时段随起止日一起带给正式计划；来源没设的不补，按交付设置推算。
-    return {"start_date": settings["start_date"], "end_date": settings["end_date"],
-            **({"hold_window": settings["hold_window"]} if "hold_window" in settings else {})}
+    return {
+        "start_date": settings["start_date"],
+        "end_date": settings["end_date"],
+        **({"hold_window": settings["hold_window"]} if "hold_window" in settings else {}),
+    }
 
 
 def adoption_input(origin, *, current_bounds: Tuple[datetime, datetime]) -> AdmittedRunInput:

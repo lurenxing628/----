@@ -32,7 +32,10 @@ class PreparedExecutionArchive:
 
 def _exact_fields(value, cls) -> None:
     if not isinstance(value, dict) or value.keys() != SNAPSHOT_KEYS[cls]:
-        fail("execution_snapshot_invalid", "存下来的报工记录内容不完整，这次排产没有开始。请刷新重试；仍不行请联系维护人员。")
+        fail(
+            "execution_snapshot_invalid",
+            "存下来的报工记录内容不完整，这次排产没有开始。请刷新重试；仍不行请联系维护人员。",
+        )
 
 
 def prepare_execution_projections(payload) -> PreparedExecutionArchive:
@@ -42,28 +45,46 @@ def prepare_execution_projections(payload) -> PreparedExecutionArchive:
     readers, while workers materialize their DTOs through the adapter below.
     """
     if not isinstance(payload, list):
-        fail("execution_snapshot_invalid", "存下来的工序执行记录格式不对，这次排产没有开始。请刷新重试；仍不行请联系维护人员。")
+        fail(
+            "execution_snapshot_invalid",
+            "存下来的工序执行记录格式不对，这次排产没有开始。请刷新重试；仍不行请联系维护人员。",
+        )
     by_ref: Dict[str, Dict[str, Any]] = {}
     for value in payload:
         _exact_fields(value, ExecutionProjection)
         reports = value["reports"]
         if not isinstance(reports, list):
-            fail("execution_snapshot_invalid", "存下来的逐次报工格式不对，这次排产没有开始。请刷新重试；仍不行请联系维护人员。")
+            fail(
+                "execution_snapshot_invalid",
+                "存下来的逐次报工格式不对，这次排产没有开始。请刷新重试；仍不行请联系维护人员。",
+            )
         for report in reports:
             _exact_fields(report, ProductionReport)
         open_pause = value["open_pause"]
         if open_pause is not None:
             _exact_fields(open_pause, OperationOpenPause)
             if not all(type(open_pause[key]) is str for key in SNAPSHOT_KEYS[OperationOpenPause]):
-                fail("execution_snapshot_invalid", "存下来的暂停让机记录格式不对，这次排产没有开始。请刷新重试；仍不行请联系维护人员。")
+                fail(
+                    "execution_snapshot_invalid",
+                    "存下来的暂停让机记录格式不对，这次排产没有开始。请刷新重试；仍不行请联系维护人员。",
+                )
         finish_estimate = value["finish_estimate"]
         if finish_estimate is not None and type(finish_estimate) is not str:
-            fail("execution_snapshot_invalid", "存下来的预计完工记录格式不对，这次排产没有开始。请刷新重试；仍不行请联系维护人员。")
+            fail(
+                "execution_snapshot_invalid",
+                "存下来的预计完工记录格式不对，这次排产没有开始。请刷新重试；仍不行请联系维护人员。",
+            )
         if type(value["has_effective_pause"]) is not bool:
-            fail("execution_snapshot_invalid", "存下来的暂停标记格式不对，这次排产没有开始。请刷新重试；仍不行请联系维护人员。")
+            fail(
+                "execution_snapshot_invalid",
+                "存下来的暂停标记格式不对，这次排产没有开始。请刷新重试；仍不行请联系维护人员。",
+            )
         ref = value["operation_ref"]
         if not isinstance(ref, str) or ref in by_ref:
-            fail("execution_snapshot_invalid", "存下来的工序编号不对或者有重复，这次排产没有开始。请刷新重试；仍不行请联系维护人员。")
+            fail(
+                "execution_snapshot_invalid",
+                "存下来的工序编号不对或者有重复，这次排产没有开始。请刷新重试；仍不行请联系维护人员。",
+            )
         by_ref[ref] = value
     plan_identity = payload[0]["plan_identity"] if payload else None
     return PreparedExecutionArchive(by_ref=by_ref, plan_identity=plan_identity)

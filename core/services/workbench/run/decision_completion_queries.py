@@ -50,17 +50,22 @@ def _batch_row(source, key, item, remaining, empty_metrics):
         unplanned_count = len(remaining["unplanned_operation_refs"])
         deferred_count = len(remaining["deferred_operation_refs"])
         metrics = public_preparation_metrics(remaining["metrics"])
-    return {"batch_ref": item["batch_ref"], "batch_label": item["batch_id"],
-            "part_no": item["part_no"], "part_label": item["part_label"], "quantity": item["quantity"],
-            "completion_state": item["completion_state"],
-            "schedule_complete": item["schedule_complete"],
-            "delivery_source": item["delivery_source"],
-            "scheduled_operation_count": item["scheduled_operation_count"],
-            "unplanned_operation_count": unplanned_count,
-            "deferred_operation_count": deferred_count,
-            "remaining_work": {"operation_count": count, "metrics": metrics},
-            "issues": item["issues"],
-            "remaining_drill": _remaining_drill(source, key, count > 0, batch_ref=item["batch_ref"])}
+    return {
+        "batch_ref": item["batch_ref"],
+        "batch_label": item["batch_id"],
+        "part_no": item["part_no"],
+        "part_label": item["part_label"],
+        "quantity": item["quantity"],
+        "completion_state": item["completion_state"],
+        "schedule_complete": item["schedule_complete"],
+        "delivery_source": item["delivery_source"],
+        "scheduled_operation_count": item["scheduled_operation_count"],
+        "unplanned_operation_count": unplanned_count,
+        "deferred_operation_count": deferred_count,
+        "remaining_work": {"operation_count": count, "metrics": metrics},
+        "issues": item["issues"],
+        "remaining_drill": _remaining_drill(source, key, count > 0, batch_ref=item["batch_ref"]),
+    }
 
 
 @dataclass(frozen=True)
@@ -100,14 +105,24 @@ def completion_batches(source, filters, completion_page: CompletionPage):
     # 页内没有剩余工序的批次（已排齐、已结案退出）共用同一份空汇总，每页只算一次。
     empty_metrics = public_preparation_metrics(preparation_metrics([]))
     items = [_batch_row(source, key, item, remaining.get(item["batch_ref"]), empty_metrics) for item in selected]
-    return {"run_ref": source.run["run_ref"], "scope": source.scope, "baseline": source.baseline,
-            "candidate": {"candidate_ref": key, "label": candidate["label"]},
-            "source": {"role": "completion_anchor", "grain": "full_admission_per_candidate_batch",
-                       "candidate_ref": key, "available": True, "reason": None},
-            "filters": filters, "items": items,
-            "page": page_dict(page, size, total, has_more=offset + size < total),
-            "summary": compact_completion(scope, _remaining_drill(source, key, has_remaining)),
-            "metric_version": METRIC_VERSION}
+    return {
+        "run_ref": source.run["run_ref"],
+        "scope": source.scope,
+        "baseline": source.baseline,
+        "candidate": {"candidate_ref": key, "label": candidate["label"]},
+        "source": {
+            "role": "completion_anchor",
+            "grain": "full_admission_per_candidate_batch",
+            "candidate_ref": key,
+            "available": True,
+            "reason": None,
+        },
+        "filters": filters,
+        "items": items,
+        "page": page_dict(page, size, total, has_more=offset + size < total),
+        "summary": compact_completion(scope, _remaining_drill(source, key, has_remaining)),
+        "metric_version": METRIC_VERSION,
+    }
 
 
 def load_completion_batches(

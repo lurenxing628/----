@@ -11,9 +11,11 @@ def ledger_unavailable(reason, *, op_id=None) -> AppError:
     details = {"reason": reason}
     if op_id is not None:
         details["op_id"] = op_id
-    return AppError(ErrorCode.SCHEDULE_CONFLICT,
-                    "报工记录还没有准备好，或和排产任务对不上，系统无法用这些记录确认排产约束。请刷新重试；仍不行请联系维护人员。",
-                    details=details)
+    return AppError(
+        ErrorCode.SCHEDULE_CONFLICT,
+        "报工记录还没有准备好，或和排产任务对不上，系统无法用这些记录确认排产约束。请刷新重试；仍不行请联系维护人员。",
+        details=details,
+    )
 
 
 def ledger_read_snapshot(conn):

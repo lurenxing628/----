@@ -174,7 +174,9 @@ def run_auto_backup_cleanup(
             job_repo=job_repo,
             job_key=job_key,
             last_run_time=now,
-            last_run_detail=canonical_json({"removed_count": removed, "status": status, "time_cost_ms": time_cost_ms, **meta}),
+            last_run_detail=canonical_json(
+                {"removed_count": removed, "status": status, "time_cost_ms": time_cost_ms, **meta}
+            ),
             logger=logger,
         )
         return True
@@ -254,7 +256,9 @@ def run_auto_log_cleanup(
             job_repo=job_repo,
             job_key=job_key,
             last_run_time=now,
-            last_run_detail=canonical_json({"deleted_count": deleted, "status": status, "time_cost_ms": time_cost_ms, **meta}),
+            last_run_detail=canonical_json(
+                {"deleted_count": deleted, "status": status, "time_cost_ms": time_cost_ms, **meta}
+            ),
             logger=logger,
         )
         return True

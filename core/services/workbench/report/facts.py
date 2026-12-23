@@ -74,10 +74,16 @@ class WorkbenchReportFacts:
             # 按编号排序：筛选选项按名称稳定排序，同名资源的先后取这里的顺序。
             identities = plan_context.active_map(kind, sorted(keys))
             if set(identities) != keys:
-                raise WorkbenchCommandRejected("identity_missing", "有批次或实际用到的设备人员在资料里查不到编号，分析没有生成。请到资料总览核对后重试。")
+                raise WorkbenchCommandRejected(
+                    "identity_missing",
+                    "有批次或实际用到的设备人员在资料里查不到编号，分析没有生成。请到资料总览核对后重试。",
+                )
             # 批次按编号显示；设备、人员按计划行带出的现用名称显示，名称没填时显示「名称未填写」。
-            labels = ({key: key for key in keys} if kind == "batch" else
-                      {row[column]: row[kind + "_name"] or "名称未填写" for row in rows if row[column] is not None})
+            labels = (
+                {key: key for key in keys}
+                if kind == "batch"
+                else {row[column]: row[kind + "_name"] or "名称未填写" for row in rows if row[column] is not None}
+            )
             maps[kind] = {key: {"ref": identity.ref, "label": labels[key]} for key, identity in identities.items()}
         return maps
 
@@ -98,11 +104,7 @@ class WorkbenchReportFacts:
                 if unmatched_ops
                 else set()
             )
-            rows = [
-                row
-                for row in non_external
-                if row[column] == expected_key or row["operation_ref"] in actual_hits
-            ]
+            rows = [row for row in non_external if row[column] == expected_key or row["operation_ref"] in actual_hits]
         return rows
 
     def read(
@@ -129,10 +131,12 @@ class WorkbenchReportFacts:
         ledger_reader = ExecutionLedgerService(self.conn, current_plan_provider=None)
         with ledger_reader.read_snapshot(plan_catalog=plan_context.catalog) as ledger_scope:
             # 正式计划、批次工序与报工台账各表的写入均由触发器推进 REPORT_SOURCE_KEYS 中的来源修订：指纹只绑计划编号与来源修订。
-            fingerprint = content_text({
-                "plan_ref": scope.plan_ref,
-                "revisions": revisions,
-            })
+            fingerprint = content_text(
+                {
+                    "plan_ref": scope.plan_ref,
+                    "revisions": revisions,
+                }
+            )
             # 续绑核对在前：旧票换了计划版本或改了范围一律先报数据已更新；再核对选的是不是当前正式计划，
             # 再拦手填超过 62 天的完工日、核对筛选记录，都在读明细之前。
             bind_snapshot(scope.scope(), fingerprint)
@@ -152,13 +156,19 @@ class WorkbenchReportFacts:
             resource_identity = None
             if scope.resource_ref and scope.resource_ref != "unassigned":
                 resource_identity = plan_context.entity_by_ref(scope.resource_ref)
-                if resource_identity is None or resource_identity.kind != scope.resource_type or not resource_identity.active:
+                if (
+                    resource_identity is None
+                    or resource_identity.kind != scope.resource_type
+                    or not resource_identity.active
+                ):
                     raise WorkbenchCommandRejected("entity_not_found", "筛选记录已失效或类型不符，请重新选择。", 404)
             for kind, ref in (("machine", scope.actual_machine_ref), ("operator", scope.actual_operator_ref)):
                 if ref and ref != "unassigned":
                     actual_identity = plan_context.entity_by_ref(ref)
                     if actual_identity is None or actual_identity.kind != kind:
-                        raise WorkbenchCommandRejected("entity_not_found", "筛选记录已失效或类型不符，请重新选择。", 404)
+                        raise WorkbenchCommandRejected(
+                            "entity_not_found", "筛选记录已失效或类型不符，请重新选择。", 404
+                        )
             # 读整个分析范围的几次读取（整窗明细、整范围的选项目录）共用这里算一次的已结案退出 V 的批次；
             # 单批次不取整范围选项目录（如按批次导出 CSV）时把批次条件直接下推，单道工序详情不碰整个范围则不算它。
             batch_id = batch.entity_key if batch else None
@@ -179,7 +189,11 @@ class WorkbenchReportFacts:
                     actual_operator_ref=scope.actual_operator_ref,
                 )
                 if len(all_rows) > MAX_WINDOW_OPERATIONS:
-                    raise WorkbenchCommandRejected("query_too_large", "这个范围的正式计划工序太多，一次读不完，没有生成结果。请缩小计划完工日期范围后重试。", 413)
+                    raise WorkbenchCommandRejected(
+                        "query_too_large",
+                        "这个范围的正式计划工序太多，一次读不完，没有生成结果。请缩小计划完工日期范围后重试。",
+                        413,
+                    )
                 rows = (
                     self._prefilter_rows(all_rows, scope, resource_identity)
                     if scope.query.strip() or scope.resource_ref

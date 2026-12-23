@@ -41,7 +41,10 @@ def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[()]
     path = clone_schema_db(tmp_path_factory.mktemp("seed") / "template.db")
     with closing(open_test_connection(str(path))) as conn:
         conn.execute("BEGIN")
-        conn.execute("INSERT INTO OpTypes(op_type_id, name, category, remark, created_at) VALUES ('DT1', '车削', 'internal', '', ?)", (STAMP,))
+        conn.execute(
+            "INSERT INTO OpTypes(op_type_id, name, category, remark, created_at) VALUES ('DT1', '车削', 'internal', '', ?)",
+            (STAMP,),
+        )
         conn.execute(
             "INSERT INTO Machines(machine_id, name, category, status, remark, team_id, created_at, updated_at) "
             "VALUES ('DM1', '数控车1', 'precision', 'active', '', 'T1', ?, ?)",
@@ -102,14 +105,15 @@ def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[()]
             "plan_start_time, plan_end_time, end_includes_point) "
             "VALUES (1, ?, '2026-09-09T08:00:00', '2026-09-08T12:00:00', 2, 2, 'seed-dash-v1', '调度员', 'tester', "
             "'seed', 'candidate_adoption', ?, 'seed', ?, 'admission_official', '2026-09-08T12:00:00', 0, "
-            "'{\"start_date\":\"2026-09-09\",\"end_date\":\"2026-09-30\",\"ready_check\":true,\"material_strategy\":\"strict\"}', "
+            '\'{"start_date":"2026-09-09","end_date":"2026-09-30","ready_check":true,"material_strategy":"strict"}\', '
             "'2026-09-09T08:00:00', '2026-09-09T12:00:00', 0)",
             (plan_ref, new_ref(), new_ref()),
         )
         heads = []
         for bid in ("DB1", "DB-NODUE"):
             b = conn.execute(
-                "SELECT r.ref AS batch_ref, b.batch_id, " + ", ".join("b." + c for c in VERSION_HEAD_FIELDS)
+                "SELECT r.ref AS batch_ref, b.batch_id, "
+                + ", ".join("b." + c for c in VERSION_HEAD_FIELDS)
                 + " FROM Batches b JOIN WorkbenchEntityRefs r ON r.kind='batch' AND r.active=1 AND r.entity_key=b.batch_id "
                 "WHERE b.batch_id=?",
                 (bid,),
@@ -119,9 +123,15 @@ def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[()]
                 h[c] = b[c]
             heads.append(h)
         ScheduleVersionArchiveRepository(conn).create(1, encode_version_batches(heads), ())
-        ot_ref = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='op_type' AND entity_key='DT1' AND active=1").fetchone()[0]
-        m_ref = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='machine' AND entity_key='DM1' AND active=1").fetchone()[0]
-        o_ref = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='operator' AND entity_key='DO1' AND active=1").fetchone()[0]
+        ot_ref = conn.execute(
+            "SELECT ref FROM WorkbenchEntityRefs WHERE kind='op_type' AND entity_key='DT1' AND active=1"
+        ).fetchone()[0]
+        m_ref = conn.execute(
+            "SELECT ref FROM WorkbenchEntityRefs WHERE kind='machine' AND entity_key='DM1' AND active=1"
+        ).fetchone()[0]
+        o_ref = conn.execute(
+            "SELECT ref FROM WorkbenchEntityRefs WHERE kind='operator' AND entity_key='DO1' AND active=1"
+        ).fetchone()[0]
         task_refs = []
         op_refs_map: Dict[str, Any] = {}
         for op_id, op_code, bid, prio, qty, s_iso, e_iso in (
@@ -143,9 +153,23 @@ def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[()]
                 "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 1, '车削', ?, '车削', 'internal', 0, 1800000000, "
                 "?, ?, ?, 'run_admission', 'DM1', ?, '数控车1', 'DO1', ?, '李工', 'none', 'planned', ?)",
                 (
-                    tref, op_id, op_code, op_ref, s_iso, e_iso,
-                    datetime_to_us(datetime.fromisoformat(s_iso)), datetime_to_us(datetime.fromisoformat(e_iso)),
-                    bid, prio, ot_ref, qty, qty, qty, m_ref, o_ref, STAMP,
+                    tref,
+                    op_id,
+                    op_code,
+                    op_ref,
+                    s_iso,
+                    e_iso,
+                    datetime_to_us(datetime.fromisoformat(s_iso)),
+                    datetime_to_us(datetime.fromisoformat(e_iso)),
+                    bid,
+                    prio,
+                    ot_ref,
+                    qty,
+                    qty,
+                    qty,
+                    m_ref,
+                    o_ref,
+                    STAMP,
                 ),
             )
         import json
@@ -185,7 +209,13 @@ def test_dashboard_list_detail_transition_backward_guard_history_and_replay(env:
     fwd_body = {
         "request_key": "wb-suite-b-dash-fwd-0001",
         "write_token": item["write_context"]["write_token"],
-        "input": {"target_status": "following", "owner": "调度员", "deadline": "2026-09-12", "action": "核对进度", "remark": None},
+        "input": {
+            "target_status": "following",
+            "owner": "调度员",
+            "deadline": "2026-09-12",
+            "action": "核对进度",
+            "remark": None,
+        },
     }
     fwd = client.post(url + "/transition", json=fwd_body)
     assert fwd.status_code == 200 and fwd.get_json()["result"] == "committed"
@@ -205,7 +235,13 @@ def test_dashboard_list_detail_transition_backward_guard_history_and_replay(env:
         json={
             "request_key": "wb-suite-b-dash-res-0001",
             "write_token": fresh_item["write_context"]["write_token"],
-            "input": {"target_status": "awaiting_verification", "owner": "调度员", "deadline": "2026-09-12", "action": "已协调", "remark": "完成"},
+            "input": {
+                "target_status": "awaiting_verification",
+                "owner": "调度员",
+                "deadline": "2026-09-12",
+                "action": "已协调",
+                "remark": "完成",
+            },
         },
     )
     assert res.status_code == 200, res.get_json()
@@ -217,7 +253,13 @@ def test_dashboard_list_detail_transition_backward_guard_history_and_replay(env:
         json={
             "request_key": "wb-suite-b-dash-back-bad",
             "write_token": res_item["write_context"]["write_token"],
-            "input": {"target_status": "following", "owner": "调度员", "deadline": "2026-09-12", "action": "重查", "remark": "   "},
+            "input": {
+                "target_status": "following",
+                "owner": "调度员",
+                "deadline": "2026-09-12",
+                "action": "重查",
+                "remark": "   ",
+            },
         },
     )
     assert bad_back.status_code == 422 and bad_back.get_json()["error"]["code"] == "invalid_input"
@@ -227,7 +269,13 @@ def test_dashboard_list_detail_transition_backward_guard_history_and_replay(env:
         json={
             "request_key": "wb-suite-b-dash-back-ok1",
             "write_token": res_item["write_context"]["write_token"],
-            "input": {"target_status": "following", "owner": "调度员", "deadline": "2026-09-12", "action": "重查", "remark": "客户复核"},
+            "input": {
+                "target_status": "following",
+                "owner": "调度员",
+                "deadline": "2026-09-12",
+                "action": "重查",
+                "remark": "客户复核",
+            },
         },
     )
     assert ok_back.status_code == 200, ok_back.get_json()
@@ -283,7 +331,14 @@ def test_delivery_kernel_due_matrix_and_saved_comparison_contract(
     due: Optional[str], state: str, risk: str, issue: Optional[str]
 ) -> None:
     def _make(d: Any, finish: str = "2026-10-13T12:00:00", missing: bool = False) -> DeliveryBatch:
-        head = {"batch_id": "B1", "part_no": "P1", "part_name": "零件", "quantity": 3, "priority": "urgent", "due_date": d}
+        head = {
+            "batch_id": "B1",
+            "part_no": "P1",
+            "part_name": "零件",
+            "quantity": 3,
+            "priority": "urgent",
+            "due_date": d,
+        }
         ops = frozenset({"op-1", "op-2"} if missing else {"op-1"})
         tasks = (DeliveryTask("op-1", datetime_to_us(datetime.fromisoformat(finish))),)
         return DeliveryBatch(head, parse_stored_due_date(d), "batch-ref-1", ops, tasks, False, ())

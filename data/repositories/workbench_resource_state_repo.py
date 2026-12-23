@@ -6,9 +6,13 @@ from core.models.calendar_periods import encode_periods
 
 from .base_repo import BaseRepository
 
-RESOURCE_KEYS = {"op_type": ("OpTypes", "op_type_id"), "machine": ("Machines", "machine_id"),
-                 "operator": ("Operators", "operator_id"), "machine_group": ("WorkbenchMachineGroups", "group_id"),
-                 "shift_profile": ("WorkbenchShiftProfiles", "profile_id")}
+RESOURCE_KEYS = {
+    "op_type": ("OpTypes", "op_type_id"),
+    "machine": ("Machines", "machine_id"),
+    "operator": ("Operators", "operator_id"),
+    "machine_group": ("WorkbenchMachineGroups", "group_id"),
+    "shift_profile": ("WorkbenchShiftProfiles", "profile_id"),
+}
 
 
 class WorkbenchResourceStateRepository(BaseRepository):
@@ -24,14 +28,19 @@ class WorkbenchResourceStateRepository(BaseRepository):
         if group_id is None:
             self.execute("DELETE FROM WorkbenchMachineGroupMembers WHERE machine_id=?", (machine_id,))
         else:
-            self.execute("""INSERT INTO WorkbenchMachineGroupMembers(machine_id,group_id) VALUES (?,?)
-                ON CONFLICT(machine_id) DO UPDATE SET group_id=excluded.group_id""", (machine_id, group_id))
+            self.execute(
+                """INSERT INTO WorkbenchMachineGroupMembers(machine_id,group_id) VALUES (?,?)
+                ON CONFLICT(machine_id) DO UPDATE SET group_id=excluded.group_id""",
+                (machine_id, group_id),
+            )
 
     def set_operator_profile(self, operator_id, *, shift_profile_id, skills_declared, inactive_reason):
-        self.execute("""INSERT INTO WorkbenchOperatorProfiles(operator_id,shift_profile_id,skills_declared,inactive_reason)
+        self.execute(
+            """INSERT INTO WorkbenchOperatorProfiles(operator_id,shift_profile_id,skills_declared,inactive_reason)
             VALUES (?,?,?,?) ON CONFLICT(operator_id) DO UPDATE SET shift_profile_id=excluded.shift_profile_id,
             skills_declared=excluded.skills_declared,inactive_reason=excluded.inactive_reason""",
-                     (operator_id, shift_profile_id, skills_declared, inactive_reason))
+            (operator_id, shift_profile_id, skills_declared, inactive_reason),
+        )
 
     def replace_skills(self, operator_id, existing, desired):
         removed = [(operator_id, code) for code in sorted(set(existing) - set(desired))]
@@ -45,8 +54,11 @@ class WorkbenchResourceStateRepository(BaseRepository):
         if mode is None:
             self.execute("DELETE FROM WorkbenchOpTypePolicies WHERE op_type_id=?", (code,))
         else:
-            self.execute("""INSERT INTO WorkbenchOpTypePolicies(op_type_id,default_merge_mode) VALUES (?,?)
-                ON CONFLICT(op_type_id) DO UPDATE SET default_merge_mode=excluded.default_merge_mode""", (code, mode))
+            self.execute(
+                """INSERT INTO WorkbenchOpTypePolicies(op_type_id,default_merge_mode) VALUES (?,?)
+                ON CONFLICT(op_type_id) DO UPDATE SET default_merge_mode=excluded.default_merge_mode""",
+                (code, mode),
+            )
 
     def insert_catalog(self, kind, code, fields):
         table, key = RESOURCE_KEYS[kind]
@@ -56,7 +68,10 @@ class WorkbenchResourceStateRepository(BaseRepository):
 
     def update_catalog(self, kind, code, fields):
         table, key = RESOURCE_KEYS[kind]
-        self.execute(f"UPDATE {table} SET {','.join(name+'=?' for name in fields)} WHERE {key}=?", list(fields.values()) + [code])
+        self.execute(
+            f"UPDATE {table} SET {','.join(name + '=?' for name in fields)} WHERE {key}=?",
+            list(fields.values()) + [code],
+        )
 
     def delete_catalog(self, kind, code):
         table, key = RESOURCE_KEYS[kind]

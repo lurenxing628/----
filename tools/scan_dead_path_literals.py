@@ -48,22 +48,59 @@ BASELINE_NOTE = "失效仓库路径字面量棘轮基线：删文件必须同步
 #: 仓库顶层目录。首段不在这里的字符串不当成仓库路径，避免把 URL 片段、
 #: 包名、SQL 里的斜杠误判成路径。.codestable/ 与 .limcode/ 含按白名单局部忽略的
 #: 本机历史归档目录，不纳入全仓字面量存在性扫描。
-REPO_TOP_DIRS = frozenset({
-    "core", "web", "data", "tools", "scripts", "tests", "static", "templates",
-    "frontend", "assets", "docs", "开发文档",
-    "templates_excel", ".github", "solver_go",
-})
+REPO_TOP_DIRS = frozenset(
+    {
+        "core",
+        "web",
+        "data",
+        "tools",
+        "scripts",
+        "tests",
+        "static",
+        "templates",
+        "frontend",
+        "assets",
+        "docs",
+        "开发文档",
+        "templates_excel",
+        ".github",
+        "solver_go",
+    }
+)
 
 #: 运行时才生成的目录，源码里写它们的路径是正常的，不算失效。
 RUNTIME_PREFIXES = (
-    "evidence/", "db/", "logs/", "backups/", "tmp/", "dist/", "build/",
-    "user-data/", "output/",
+    "evidence/",
+    "db/",
+    "logs/",
+    "backups/",
+    "tmp/",
+    "dist/",
+    "build/",
+    "user-data/",
+    "output/",
 )
 
 #: 当成仓库路径的字符串必须带的扩展名。
 PATH_LITERAL_EXTENSIONS = (
-    "py", "js", "jsx", "cjs", "json", "html", "css", "md", "xlsx", "txt", "bat", "yaml", "yml", "cfg",
-    "toml", "ini", "go", "mod",
+    "py",
+    "js",
+    "jsx",
+    "cjs",
+    "json",
+    "html",
+    "css",
+    "md",
+    "xlsx",
+    "txt",
+    "bat",
+    "yaml",
+    "yml",
+    "cfg",
+    "toml",
+    "ini",
+    "go",
+    "mod",
 )
 _EXTENSION = re.compile(r"\.(" + "|".join(PATH_LITERAL_EXTENSIONS) + r")$")
 #: 判定结果取决于哪些路径存在：顶层目录 × 扩展名。门禁规格把它登记为只看存在性的输入
@@ -120,8 +157,13 @@ def scan(repo_root: str) -> Dict[str, Any]:
         for literal in sorted(by_literal):
             lines = sorted(by_literal[literal])
             entries.append({"path": rel_path, "kind": literal, "count": len(lines), "lines": lines})
-    return {"rule": RULE, "scan_roots": list(SCAN_ROOTS), "file_count": len(files), "entries": entries,
-            "total": sum(int(entry["count"]) for entry in entries)}
+    return {
+        "rule": RULE,
+        "scan_roots": list(SCAN_ROOTS),
+        "file_count": len(files),
+        "entries": entries,
+        "total": sum(int(entry["count"]) for entry in entries),
+    }
 
 
 def render_text(result: Dict[str, Any]) -> str:
@@ -130,7 +172,9 @@ def render_text(result: Dict[str, Any]) -> str:
     for entry in entries:
         path = str(entry["path"])
         by_file[path] = by_file.get(path, 0) + int(entry["count"])
-    lines = [f"[{RULE}] 扫描 {result['file_count']} 个文件，失效路径字面量 {result['total']} 处，涉及 {len(by_file)} 个文件"]
+    lines = [
+        f"[{RULE}] 扫描 {result['file_count']} 个文件，失效路径字面量 {result['total']} 处，涉及 {len(by_file)} 个文件"
+    ]
     for path in sorted(by_file, key=lambda item: (-by_file[item], item))[:15]:
         samples = [str(entry["kind"]) for entry in entries if str(entry["path"]) == path][:3]
         lines.append(f"  {by_file[path]:3d}  {path}  ({', '.join(samples)})")

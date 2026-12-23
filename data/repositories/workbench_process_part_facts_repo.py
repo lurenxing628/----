@@ -46,8 +46,11 @@ class WorkbenchProcessPartFactsRepository(BaseRepository):
         if not snapshots:
             return by_ref
         encoded_codes = json.dumps(list(snapshots))
-        for field, table, order in (("operations", "PartOperations", "id"), ("groups", "ExternalGroups", "group_id"),
-                                     ("batches", "Batches", "batch_id")):
+        for field, table, order in (
+            ("operations", "PartOperations", "id"),
+            ("groups", "ExternalGroups", "group_id"),
+            ("batches", "Batches", "batch_id"),
+        ):
             for row in self.fetchall(
                 raw_table_select_sql(table) + " WHERE part_no IN (SELECT value FROM json_each(?)) ORDER BY " + order,
                 (encoded_codes,),

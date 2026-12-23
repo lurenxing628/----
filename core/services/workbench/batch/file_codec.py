@@ -71,9 +71,19 @@ def read_batch_file(content):
         # 多表提示与其余 11 张表同一句话，见 core/models/workbench_table_descriptor.py。
         warnings = extra_sheet_notice(state["sheets"])
         if STATUS_HEADER in reference_columns:
-            warnings.append({"code": "reference_column_ignored", "message": "文件中的“状态”仅供参考，不导入；批次状态按报工记录计算，新批次从未开工开始。"})
+            warnings.append(
+                {
+                    "code": "reference_column_ignored",
+                    "message": "文件中的“状态”仅供参考，不导入；批次状态按报工记录计算，新批次从未开工开始。",
+                }
+            )
         if EFFECTIVE_READY_HEADER in reference_columns:
-            warnings.append({"code": "reference_column_ignored", "message": "文件中的“当前有效齐套（只读）”仅供参考，不导入；“维护齐套标记”保留原维护值，不会被有效齐套覆盖。"})
+            warnings.append(
+                {
+                    "code": "reference_column_ignored",
+                    "message": "文件中的“当前有效齐套（只读）”仅供参考，不导入；“维护齐套标记”保留原维护值，不会被有效齐套覆盖。",
+                }
+            )
         return rows, warnings
     finally:
         source.close()
@@ -85,9 +95,7 @@ def _read_data_row(line, values, cell_errors, headers):
         if index < len(headers) and headers[index] in HEADERS:
             raw_message = cell_errors[index]
             message = (
-                raw_message
-                if raw_message == _READ_MESSAGES.xlsx_error
-                else f"“{headers[index]}”不合法：{raw_message}"
+                raw_message if raw_message == _READ_MESSAGES.xlsx_error else f"“{headers[index]}”不合法：{raw_message}"
             )
             if message not in errors:
                 errors.append(message)
@@ -137,7 +145,9 @@ def write_batch_file(rows):
     for number, row in enumerate(rows, 2):
         for index, value in enumerate(row, 1):
             if has_invalid_xlsx_text(value):
-                raise ValidationError("这段文字里有 Excel 放不了的字符，或者太长；系统没有删除或截断内容。", field="file")
+                raise ValidationError(
+                    "这段文字里有 Excel 放不了的字符，或者太长；系统没有删除或截断内容。", field="file"
+                )
             cell = sheet.cell(number, index, value)
             mark_xlsx_text_cell(cell, value)
     sheet.auto_filter.ref = "A1:" + get_column_letter(len(headers)) + str(max(1, len(rows) + 1))

@@ -58,12 +58,19 @@ def saved_operation_efforts(
                 raise
             on_corrupt()
         op_id = item["op_id"]
-        if (ref in result or type(op_id) is not int or op_id < 1 or item["source"] not in (SourceType.INTERNAL.value, SourceType.EXTERNAL.value)
-                or item["effort_basis"] != basis or item["requirement_role"] not in roles
-                or item["setup_state"] not in states or item["quantity_basis"] not in bases
-                or item["execution_quantity_basis"] not in bases
-                or (identities is not None and identities.get(ref) != op_id)
-                or (known_identities is not None and ref in known_identities and known_identities[ref] != op_id)):
+        if (
+            ref in result
+            or type(op_id) is not int
+            or op_id < 1
+            or item["source"] not in (SourceType.INTERNAL.value, SourceType.EXTERNAL.value)
+            or item["effort_basis"] != basis
+            or item["requirement_role"] not in roles
+            or item["setup_state"] not in states
+            or item["quantity_basis"] not in bases
+            or item["execution_quantity_basis"] not in bases
+            or (identities is not None and identities.get(ref) != op_id)
+            or (known_identities is not None and ref in known_identities and known_identities[ref] != op_id)
+        ):
             on_corrupt()
         for field in _DURATIONS:
             # Whole non-negative microseconds (setup + unit × quantity, or the external cycle).
@@ -91,10 +98,23 @@ def archived_standard_effort(operation, execution):
     setup, unit = operation["setup_us"], operation["unit_us"]
     target = execution["target_quantity"]
     internal = operation["source"] == SourceType.INTERNAL.value
-    total = (standard_demand_us(setup, unit, target)
-             if internal and setup is not None and unit is not None and type(target) is int else None)
-    return {"basis": "archived_operation_standard", "setup_standard_us": setup if internal else None,
-            "unit_standard_us": unit if internal else None, "target_quantity": target, "remaining_quantity": execution["remaining_quantity"],
-            "standard_total_us": total, "state": "complete" if total is not None else "not_applicable" if not internal else "unavailable",
-            "reason": None if total is not None else {"code": "external_cycle" if not internal else "standard_effort_missing",
-                "message": "外协按周期安排。" if not internal else "归档工序标准工时或执行目标量缺失。"}}
+    total = (
+        standard_demand_us(setup, unit, target)
+        if internal and setup is not None and unit is not None and type(target) is int
+        else None
+    )
+    return {
+        "basis": "archived_operation_standard",
+        "setup_standard_us": setup if internal else None,
+        "unit_standard_us": unit if internal else None,
+        "target_quantity": target,
+        "remaining_quantity": execution["remaining_quantity"],
+        "standard_total_us": total,
+        "state": "complete" if total is not None else "not_applicable" if not internal else "unavailable",
+        "reason": None
+        if total is not None
+        else {
+            "code": "external_cycle" if not internal else "standard_effort_missing",
+            "message": "外协按周期安排。" if not internal else "归档工序标准工时或执行目标量缺失。",
+        },
+    }

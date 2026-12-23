@@ -8,7 +8,9 @@ from core.models.workbench_resource_table_query import SqlOrder
 
 def rank_sql(expression: str, ranks: Mapping[str, int]) -> str:
     """``expression`` 由仓储常量拼出，``ranks`` 取 enums 的 ``*_RANKS``；SQL 与 Python 排序用同一份序号。"""
-    return "CASE (" + expression + ")" + "".join(f" WHEN '{value}' THEN {rank}" for value, rank in ranks.items()) + " END"
+    return (
+        "CASE (" + expression + ")" + "".join(f" WHEN '{value}' THEN {rank}" for value, rank in ranks.items()) + " END"
+    )
 
 
 def order_by(order: SqlOrder, direction: str, *, alias: str, status: str, code: str) -> str:

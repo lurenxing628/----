@@ -95,12 +95,30 @@ def _seed_base(conn) -> None:
         conn,
         11,
         [
-            {"id": 110, "op_id": 10, "machine_id": "M1", "operator_id": "O1",
-             "start_time": "2026-05-04T08:00:00", "end_time": "2026-05-04T09:00:00"},
-            {"id": 120, "op_id": 20, "machine_id": "M1", "operator_id": "O1",
-             "start_time": "2026-05-04T10:00:00", "end_time": "2026-05-04T11:00:00"},
-            {"id": 140, "op_id": 40, "machine_id": "M2", "operator_id": "O2",
-             "start_time": "2026-05-04T08:00:00", "end_time": "2026-05-04T09:00:00"},
+            {
+                "id": 110,
+                "op_id": 10,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-05-04T08:00:00",
+                "end_time": "2026-05-04T09:00:00",
+            },
+            {
+                "id": 120,
+                "op_id": 20,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-05-04T10:00:00",
+                "end_time": "2026-05-04T11:00:00",
+            },
+            {
+                "id": 140,
+                "op_id": 40,
+                "machine_id": "M2",
+                "operator_id": "O2",
+                "start_time": "2026-05-04T08:00:00",
+                "end_time": "2026-05-04T09:00:00",
+            },
         ],
     )
 
@@ -119,8 +137,11 @@ def test_overdue_official_source_remains_strict(tmp_path):
         repo = SchedulePlanQueryRepository(conn)
         resolution = SchedulePlanQueryService(repo).resolve_existing_plan(repo.get_history_row(VERSION))
         rows = repo.list_overdue_base_rows(version=resolution.version)
-        scheduled = next(row for row in rows if row['batch_id'] == 'B_SCHEDULED')
-        assert (scheduled['finish_us'], scheduled['finish_basis']) == (datetime_to_us(datetime(2026, 5, 4, 11, 0)), 'planned')
+        scheduled = next(row for row in rows if row["batch_id"] == "B_SCHEDULED")
+        assert (scheduled["finish_us"], scheduled["finish_basis"]) == (
+            datetime_to_us(datetime(2026, 5, 4, 11, 0)),
+            "planned",
+        )
         assert _snapshot(conn) == before
     finally:
         conn.close()
@@ -149,12 +170,30 @@ def test_overdue_allow_points_recognizes_zero_duration_point_event_batches(tmp_p
             conn,
             11,
             [
-                {"id": 150, "op_id": 50, "machine_id": "M1", "operator_id": "O1",
-                 "start_time": "2026-05-04T12:00:00", "end_time": "2026-05-04T12:00:00"},
-                {"id": 160, "op_id": 60, "machine_id": "M1", "operator_id": "O1",
-                 "start_time": "2026-05-04T08:00:00", "end_time": "2026-05-04T09:00:00"},
-                {"id": 170, "op_id": 70, "machine_id": "M1", "operator_id": "O1",
-                 "start_time": "2026-05-04T15:30:00", "end_time": "2026-05-04T15:30:00"},
+                {
+                    "id": 150,
+                    "op_id": 50,
+                    "machine_id": "M1",
+                    "operator_id": "O1",
+                    "start_time": "2026-05-04T12:00:00",
+                    "end_time": "2026-05-04T12:00:00",
+                },
+                {
+                    "id": 160,
+                    "op_id": 60,
+                    "machine_id": "M1",
+                    "operator_id": "O1",
+                    "start_time": "2026-05-04T08:00:00",
+                    "end_time": "2026-05-04T09:00:00",
+                },
+                {
+                    "id": 170,
+                    "op_id": 70,
+                    "machine_id": "M1",
+                    "operator_id": "O1",
+                    "start_time": "2026-05-04T15:30:00",
+                    "end_time": "2026-05-04T15:30:00",
+                },
             ],
         )
         conn.commit()
@@ -169,6 +208,9 @@ def test_overdue_allow_points_recognizes_zero_duration_point_event_batches(tmp_p
         by_label = {}
         for item in items:
             by_label.setdefault(item["bucket_label"], set()).add(item["batch_id"])
-        assert by_label == {"预计超期": {"B_SCHEDULED", "B_PURE_POINT", "B_TAIL_POINT"}, "未排程超期": {"B_UNSCHEDULED"}}
+        assert by_label == {
+            "预计超期": {"B_SCHEDULED", "B_PURE_POINT", "B_TAIL_POINT"},
+            "未排程超期": {"B_UNSCHEDULED"},
+        }
     finally:
         conn.close()

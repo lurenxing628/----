@@ -43,15 +43,22 @@ def resource_export_state(facts: ResourceTableFacts, kind, code):
 
 
 def _supplier_export_state(facts: ResourceTableFacts, code, raw):
-    supplier = dict(raw, profile=facts.raw_lookup("supplier_profiles", "supplier_id").get(code),
-                    op_type_codes=facts.supplier_types(code))
+    supplier = dict(
+        raw,
+        profile=facts.raw_lookup("supplier_profiles", "supplier_id").get(code),
+        op_type_codes=facts.supplier_types(code),
+    )
     return {"supplier": supplier}
 
 
 def _authorization(row):
-    return {"machine_code": row["machine_id"], "operator_code": row["operator_id"],
-            "skill_level": row["skill_level"], "is_primary": row["is_primary"],
-            "created_at": local_created_at(row["created_at"])}
+    return {
+        "machine_code": row["machine_id"],
+        "operator_code": row["operator_id"],
+        "skill_level": row["skill_level"],
+        "is_primary": row["is_primary"],
+        "created_at": local_created_at(row["created_at"]),
+    }
 
 
 def flat_resource(kind, identity, state, authorizations):
@@ -77,19 +84,31 @@ def flat_resource(kind, identity, state, authorizations):
 
 
 def _operator_fields(state):
-    return {"skill_codes": [row["op_type_id"] for row in state["skills"]],
-            "shift_profile_code": state["shift_profile_code"],
-            "skills_declared": skills_are_declared(state["profile"]["skills_declared"] if state["profile"] else None,
-                                                   bool(state["skills"])),
-            "inactive_reason": state["profile"]["inactive_reason"] if state["profile"] else None,
-            "skill_details": [{"op_type_code": row["op_type_id"], "skill_level": row["skill_level"],
-                               "is_primary": row["is_primary"], "created_at": local_created_at(row["created_at"])}
-                              for row in state["skills"]]}
+    return {
+        "skill_codes": [row["op_type_id"] for row in state["skills"]],
+        "shift_profile_code": state["shift_profile_code"],
+        "skills_declared": skills_are_declared(
+            state["profile"]["skills_declared"] if state["profile"] else None, bool(state["skills"])
+        ),
+        "inactive_reason": state["profile"]["inactive_reason"] if state["profile"] else None,
+        "skill_details": [
+            {
+                "op_type_code": row["op_type_id"],
+                "skill_level": row["skill_level"],
+                "is_primary": row["is_primary"],
+                "created_at": local_created_at(row["created_at"]),
+            }
+            for row in state["skills"]
+        ],
+    }
 
 
 def _supplier_fields(raw):
-    return {"default_days": us_to_days(raw["default_ext_us"]), "op_type_codes": raw["op_type_codes"],
-            "inactive_reason": raw["profile"]["inactive_reason"] if raw["profile"] else None}
+    return {
+        "default_days": us_to_days(raw["default_ext_us"]),
+        "op_type_codes": raw["op_type_codes"],
+        "inactive_reason": raw["profile"]["inactive_reason"] if raw["profile"] else None,
+    }
 
 
 def file_resource(kind, identity, state, authorizations):
@@ -106,8 +125,16 @@ def _reference_text(key, value):
     """明细逐条逐项写“项目：值”，一条也没有写“未选”；技能级别、是否主要、停用原因、是否写中文；没有值写“未填写”。
     与 ResourceMaterialPreview.jsx、ResourceFileContract.js 里同一格的写法一致。"""
     if key in RESOURCE_DETAIL_FIELD_LABELS:
-        return detail_text([[(label, _DETAIL_VALUE_LABELS[field][item[field]] if field in _DETAIL_VALUE_LABELS else item[field])
-                             for field, label in RESOURCE_DETAIL_FIELD_LABELS[key].items()] for item in value], empty="未选")
+        return detail_text(
+            [
+                [
+                    (label, _DETAIL_VALUE_LABELS[field][item[field]] if field in _DETAIL_VALUE_LABELS else item[field])
+                    for field, label in RESOURCE_DETAIL_FIELD_LABELS[key].items()
+                ]
+                for item in value
+            ],
+            empty="未选",
+        )
     if key == "skills_declared":
         # 新导出已把未声明人员的“技能工种编号”写成空格；只读列继续写出“是 / 否”供核对，并兼容旧导出“清除 + 否”。
         return boolean_text(value)

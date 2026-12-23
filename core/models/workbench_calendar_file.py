@@ -18,29 +18,61 @@ MAX_RANGE_DAYS = 1096
 CALENDAR_KINDS = ("work_calendar", "operator_calendar")
 
 WRITABLE: Dict[str, Tuple[str, ...]] = {
-    "work_calendar": ("date", "day_type", "shift_start", "shift_end", "efficiency", "allow_normal", "allow_urgent", "remark"),
+    "work_calendar": (
+        "date",
+        "day_type",
+        "shift_start",
+        "shift_end",
+        "efficiency",
+        "allow_normal",
+        "allow_urgent",
+        "remark",
+    ),
     # 工作时段（班次起止 + 工作时段数）是唯一的时间事实，工时由系统算出来，所以工时是只读列，不在可写列里。
-    "operator_calendar": ("operator_code", "date", "day_type", "shift_start", "shift_end", "efficiency",
-                          "allow_normal", "allow_urgent", "remark"),
+    "operator_calendar": (
+        "operator_code",
+        "date",
+        "day_type",
+        "shift_start",
+        "shift_end",
+        "efficiency",
+        "allow_normal",
+        "allow_urgent",
+        "remark",
+    ),
 }
 READONLY: Dict[str, Tuple[str, ...]] = {
-    "work_calendar": ("shift_hours",), "operator_calendar": ("operator_label", "shift_hours"),
+    "work_calendar": ("shift_hours",),
+    "operator_calendar": ("operator_label", "shift_hours"),
 }
 REQUIRED: Dict[str, Tuple[str, ...]] = {
-    "work_calendar": ("date",), "operator_calendar": ("operator_code", "date"),
+    "work_calendar": ("date",),
+    "operator_calendar": ("operator_code", "date"),
 }
 NUMERIC: Dict[str, Tuple[str, ...]] = {
-    "work_calendar": ("efficiency",), "operator_calendar": ("efficiency",),
+    "work_calendar": ("efficiency",),
+    "operator_calendar": ("efficiency",),
 }
 NULLABLE: Dict[str, Tuple[str, ...]] = {"work_calendar": ("remark",), "operator_calendar": ("remark",)}
 DATE_FIELDS: Dict[str, Tuple[str, ...]] = {"work_calendar": ("date",), "operator_calendar": ("date",)}
-CLOCK_FIELDS: Dict[str, Tuple[str, ...]] = {"work_calendar": ("shift_start", "shift_end"), "operator_calendar": ("shift_start", "shift_end")}
+CLOCK_FIELDS: Dict[str, Tuple[str, ...]] = {
+    "work_calendar": ("shift_start", "shift_end"),
+    "operator_calendar": ("shift_start", "shift_end"),
+}
 CODE_FIELDS: Dict[str, Tuple[str, ...]] = {"work_calendar": (), "operator_calendar": ("operator_code",)}
 
 LABELS = {
-    "date": "日期", "day_type": "类型", "shift_hours": "可排工时（小时）", "efficiency": "效率（%）",
-    "allow_normal": "允许普通件", "allow_urgent": "允许急件", "remark": "备注",
-    "operator_code": "工号", "operator_label": "人员姓名", "shift_start": "班次开始", "shift_end": "班次结束",
+    "date": "日期",
+    "day_type": "类型",
+    "shift_hours": "可排工时（小时）",
+    "efficiency": "效率（%）",
+    "allow_normal": "允许普通件",
+    "allow_urgent": "允许急件",
+    "remark": "备注",
+    "operator_code": "工号",
+    "operator_label": "人员姓名",
+    "shift_start": "班次开始",
+    "shift_end": "班次结束",
 }
 #: 文件里写中文，落库写英文。留空表示这一项不改。
 ENUMS = {
@@ -50,10 +82,20 @@ ENUMS = {
 }
 #: 领域层字段名对应的界面字段名；两个日历服务的 proposed_row 收的都是各自的界面字段名。
 UI_FIELDS = {
-    "work_calendar": {"day_type": "type", "efficiency": "eff",
-                      "allow_normal": "allowNormal", "allow_urgent": "allowUrgent", "remark": "note"},
-    "operator_calendar": {"day_type": "type", "efficiency": "eff",
-                          "allow_normal": "allowNormal", "allow_urgent": "allowUrgent", "remark": "note"},
+    "work_calendar": {
+        "day_type": "type",
+        "efficiency": "eff",
+        "allow_normal": "allowNormal",
+        "allow_urgent": "allowUrgent",
+        "remark": "note",
+    },
+    "operator_calendar": {
+        "day_type": "type",
+        "efficiency": "eff",
+        "allow_normal": "allowNormal",
+        "allow_urgent": "allowUrgent",
+        "remark": "note",
+    },
 }
 SHEET_NAMES = {"work_calendar": "工作日历", "operator_calendar": "个人日历"}
 DISPLAY_NAMES = {"work_calendar": "工作日历", "operator_calendar": "个人日历"}
@@ -61,21 +103,31 @@ DISPLAY_NAMES = {"work_calendar": "工作日历", "operator_calendar": "个人�
 #: 两类日历文件的列说明、通用规则、预检提示和上传页共用下面这些事实，每件事只在这里写一次。
 #: 工作时段是一整套一起保存的（PERIOD_SET_RULE）：时段各列不套用“留空保持原样”，
 #: 留空、清除和改类型怎么处理都从这一条推出来；逐格保存的只有类型、效率、两项许可和备注。
-PERIOD_SET_RULE = ("工作时段整套保存：时段各列（班次开始、班次结束、工作时段数，以及第 2～8 段的开始、结束和开始日期）"
-                   "只要有一格有内容，这一天就只按本行写出的时段保存，本行没写的段不会保留；"
-                   "只改其中一段时，其余要保留的段也要照原样写上")
+PERIOD_SET_RULE = (
+    "工作时段整套保存：时段各列（班次开始、班次结束、工作时段数，以及第 2～8 段的开始、结束和开始日期）"
+    "只要有一格有内容，这一天就只按本行写出的时段保存，本行没写的段不会保留；"
+    "只改其中一段时，其余要保留的段也要照原样写上"
+)
 ONE_PERIOD_RULE = "只填班次起止、不填工作时段数时，按一段导入"
-PERIOD_COUNT_RULE = ("填了工作时段数就按段数导入：第 1 段用班次开始和班次结束列，第 2 段起填对应的第几段列，"
-                     "段数以外的段（包括开始日期）都要留空；填 0 表示没有工作时段；"
-                     "第 2～8 段有任何一格填了内容，就必须填工作时段数")
-HOLIDAY_TO_WORKDAY_RULE = ("原来是假期的日子把类型改成工作日时，必须同时填班次起止或工作时段数，否则这一行不导入；"
-                           "工作时段数填 0 表示明确安排 0 工时的工作日")
-EFFICIENCY_BLANK_RULE = ("效率留空时，已登记过的日期保持原效率；没登记过的日期类型填假期时取排产设置里的假期工作效率，"
-                         "其余按 100%")
-GLOBAL_PERMISSION_BLANK_RULE = ("两项许可留空时，已登记过的日期保持原值；没登记过的日期按「是」保存，"
-                                "只有类型也留空的周末按「否」保存（见通用规则里尚未登记的周末那条）")
-PERSONAL_PERMISSION_BLANK_RULE = ("两项许可留空时，已登记过的日期保持原值，没登记过的日期按「是」保存；"
-                                  "这一天按假期保存时一律为否，填是不导入")
+PERIOD_COUNT_RULE = (
+    "填了工作时段数就按段数导入：第 1 段用班次开始和班次结束列，第 2 段起填对应的第几段列，"
+    "段数以外的段（包括开始日期）都要留空；填 0 表示没有工作时段；"
+    "第 2～8 段有任何一格填了内容，就必须填工作时段数"
+)
+HOLIDAY_TO_WORKDAY_RULE = (
+    "原来是假期的日子把类型改成工作日时，必须同时填班次起止或工作时段数，否则这一行不导入；"
+    "工作时段数填 0 表示明确安排 0 工时的工作日"
+)
+EFFICIENCY_BLANK_RULE = (
+    "效率留空时，已登记过的日期保持原效率；没登记过的日期类型填假期时取排产设置里的假期工作效率，其余按 100%"
+)
+GLOBAL_PERMISSION_BLANK_RULE = (
+    "两项许可留空时，已登记过的日期保持原值；没登记过的日期按「是」保存，"
+    "只有类型也留空的周末按「否」保存（见通用规则里尚未登记的周末那条）"
+)
+PERSONAL_PERMISSION_BLANK_RULE = (
+    "两项许可留空时，已登记过的日期保持原值，没登记过的日期按「是」保存；这一天按假期保存时一律为否，填是不导入"
+)
 #: \N 只有备注能填；其余可填写的列填了，预检拒绝时说的也是这句。只读列导入时不看，填什么都不拒。
 NULL_ONLY_FOR_REMARK = "\\N 只用来清除备注，其他可填写的列不能填"
 #: 文件日期跨度的口径：最早到最晚两头都算，通用规则和预检拒绝共用。
@@ -108,7 +160,10 @@ _VALUE_HINTS = {
         "operator_code": "已存在的人员工号，例如 OP001",
         "date": _DATE_HINT,
         "day_type": "工作日 / 假期；留空保持原样，这一天原来没配置过就按工作日处理",
-        "shift_start": "24 小时制的 HH:MM，例如 09:00，和班次结束成对填写，是这一天的第 1 段；" + PERIOD_SET_RULE + "；" + _SEE_RULES,
+        "shift_start": "24 小时制的 HH:MM，例如 09:00，和班次结束成对填写，是这一天的第 1 段；"
+        + PERIOD_SET_RULE
+        + "；"
+        + _SEE_RULES,
         "shift_end": "24 小时制的 HH:MM，和班次开始成对填写；不晚于开始表示次日",
         "efficiency": "大于 0 且不超过 200 的数字，按百分比填，最多两位小数；" + EFFICIENCY_BLANK_RULE,
         "allow_normal": "是 / 否；" + PERSONAL_PERMISSION_BLANK_RULE,
@@ -124,7 +179,7 @@ _DATE_ERROR_TAIL = "；" + FILE_SPAN_TEXT + "超过 " + str(MAX_RANGE_DAYS) + " 
 _ERROR_HINTS = {
     "work_calendar": {
         "shift_start": "填了工作时段数（不是 0）却没填班次开始，只填了班次结束，原来是假期的日子改成工作日却没填工作时段，"
-                       "或者不是 08:00 这样的时刻",
+        "或者不是 08:00 这样的时刻",
         "shift_end": "只填了班次开始没填结束，或者不是 16:00 这样的时刻",
         "date": _DATE_ERROR_HEAD + "或同一个日期在文件里出现了多次" + _DATE_ERROR_TAIL,
         "day_type": "填了工作日和假期以外的词",
@@ -139,7 +194,7 @@ _ERROR_HINTS = {
         "date": _DATE_ERROR_HEAD + "或同一个人同一个日期在文件里出现了多次" + _DATE_ERROR_TAIL,
         "day_type": "填了工作日和假期以外的词",
         "shift_start": "这一天按假期保存却留着时段，新增上班或从假期改成上班的日子没填工作时段，"
-                       "填了工作时段数（不是 0）却没填班次开始，只填了班次结束，或者不是 09:00 这样的时刻",
+        "填了工作时段数（不是 0）却没填班次开始，只填了班次结束，或者不是 09:00 这样的时刻",
         "shift_end": "只填了班次开始没填结束，或者不是 17:30 这样的时刻",
         "efficiency": "不是数字、不大于 0、大于 200 或超过两位小数",
         "allow_normal": "填了是和否以外的词，或这一天按假期保存却填了是",
@@ -149,15 +204,27 @@ _ERROR_HINTS = {
         "shift_hours": "这一列不校验",
     },
 }
-_PERIOD_COUNT_ERROR = "不是 0 至 8 的整数，第 2～8 段填了内容却没填段数，填了段数以外的段，或者各段重叠、倒序、跨越超过 24 小时"
+_PERIOD_COUNT_ERROR = (
+    "不是 0 至 8 的整数，第 2～8 段填了内容却没填段数，填了段数以外的段，或者各段重叠、倒序、跨越超过 24 小时"
+)
 _PERIOD_COUNT_ERRORS = {
     "work_calendar": _PERIOD_COUNT_ERROR,
     "operator_calendar": _PERIOD_COUNT_ERROR + "，或这一天按假期保存却留着时段",
 }
 _SPAN_EXAMPLE_START = date(2026, 1, 1)
-_LIMIT_RULE = ("一次最多导入 " + str(IMPORT_ROW_LIMIT) + " 行；" + FILE_SPAN_TEXT + "不能超过 " + str(MAX_RANGE_DAYS)
-               + " 天，例如最早是 " + _SPAN_EXAMPLE_START.isoformat() + "，最晚只能到 "
-               + (_SPAN_EXAMPLE_START + timedelta(days=MAX_RANGE_DAYS - 1)).isoformat() + "。")
+_LIMIT_RULE = (
+    "一次最多导入 "
+    + str(IMPORT_ROW_LIMIT)
+    + " 行；"
+    + FILE_SPAN_TEXT
+    + "不能超过 "
+    + str(MAX_RANGE_DAYS)
+    + " 天，例如最早是 "
+    + _SPAN_EXAMPLE_START.isoformat()
+    + "，最晚只能到 "
+    + (_SPAN_EXAMPLE_START + timedelta(days=MAX_RANGE_DAYS - 1)).isoformat()
+    + "。"
+)
 _HOURS_RULE = "工时不用填，由工作时段算出来；导出时带出这一天的可排工时供核对，排不了产的日子是 0。"
 _PERIOD_FILL_RULE = "工作时段的填法：" + ONE_PERIOD_RULE + "；" + PERIOD_COUNT_RULE + "。"
 _NULL_RULE = NULL_ONLY_FOR_REMARK + "，填了这一行不导入。"
@@ -180,13 +247,15 @@ _GENERAL_RULES = {
         GLOBAL_PERMISSION_BLANK_RULE + "。",
         EFFICIENCY_BLANK_RULE + "。",
         _NULL_RULE,
-        "这一天原来没配置过、类型又留空时，按这个日期的默认规则定：平日按工作日保存。" + WEEKEND_DEFAULT_RULE
+        "这一天原来没配置过、类型又留空时，按这个日期的默认规则定：平日按工作日保存。"
+        + WEEKEND_DEFAULT_RULE
         + "只填了日期、其余各列都空的行什么都不改，也不会新增设置。",
     ),
     "operator_calendar": (
         _LIMIT_RULE,
         "只填这个人有特殊安排的日期，正常上班的日子不用填；按每人每天一行填满一整年，"
-        + str(IMPORT_ROW_LIMIT // 365 + 1) + " 个人就会超过行数上限。",
+        + str(IMPORT_ROW_LIMIT // 365 + 1)
+        + " 个人就会超过行数上限。",
         "某个人某一天填进来以后，这一天就整天按这里的安排排产，不再套用他的班次轮换，也不看全局工作日历。",
         _HOURS_RULE,
         PERIOD_SET_RULE + "。",
@@ -208,7 +277,10 @@ _GENERAL_RULES = {
 _CARRY_OVER = {
     "work_calendar": carry_over_by_code(),
     "operator_calendar": carry_over_by_code(
-        extra_rule="多人一起导出时行数可能超过单次导入 " + str(IMPORT_ROW_LIMIT) + " 行的上限，超了请按人员或日期范围分几次导出、分批导入。"),
+        extra_rule="多人一起导出时行数可能超过单次导入 "
+        + str(IMPORT_ROW_LIMIT)
+        + " 行的上限，超了请按人员或日期范围分几次导出、分批导入。"
+    ),
 }
 _SAMPLE_ROWS: Dict[str, Tuple[Tuple[str, ...], ...]] = {
     "work_calendar": (
@@ -230,13 +302,20 @@ for _kind in CALENDAR_KINDS:
     CLOCK_FIELDS[_kind] += PERIOD_CLOCKS
     for _key in PERIOD_COLUMNS:
         LABELS[_key] = period_column_label(_key)
-        _VALUE_HINTS[_kind][_key] = ("0 至 8；" + "；".join((PERIOD_COUNT_RULE, ONE_PERIOD_RULE, _SEE_RULES))
-                                   if _key == "period_count"
-                                   else "当天 / 次日；留空按当天；段数以外的段要留空" if _key in PERIOD_DAYS
-                                   else "HH:MM；工作时段数包含这一段时必须填，段数以外的段要留空")
-        _ERROR_HINTS[_kind][_key] = (_PERIOD_COUNT_ERRORS[_kind] if _key == "period_count"
-                                   else "填了当天和次日以外的词" if _key in PERIOD_DAYS
-                                   else "工作时段数包含这一段却没填，或者不是 13:00 这样的时刻")
+        _VALUE_HINTS[_kind][_key] = (
+            "0 至 8；" + "；".join((PERIOD_COUNT_RULE, ONE_PERIOD_RULE, _SEE_RULES))
+            if _key == "period_count"
+            else "当天 / 次日；留空按当天；段数以外的段要留空"
+            if _key in PERIOD_DAYS
+            else "HH:MM；工作时段数包含这一段时必须填，段数以外的段要留空"
+        )
+        _ERROR_HINTS[_kind][_key] = (
+            _PERIOD_COUNT_ERRORS[_kind]
+            if _key == "period_count"
+            else "填了当天和次日以外的词"
+            if _key in PERIOD_DAYS
+            else "工作时段数包含这一段却没填，或者不是 13:00 这样的时刻"
+        )
     _SAMPLE_ROWS[_kind] = tuple(tuple(row) + ("",) * len(PERIOD_COLUMNS) for row in _SAMPLE_ROWS[_kind])
 for _key in PERIOD_DAYS:
     ENUMS[_key] = {"当天": "当天", "次日": "次日"}
@@ -286,15 +365,21 @@ def table_descriptor(kind: str) -> Dict[str, Any]:
         "sheet_name": SHEET_NAMES[kind],
         "file_stem": DISPLAY_NAMES[kind],
         # 标签就是文件里真正的表头，读取器按它认列，不能和 public_columns 不一致。
-        "columns": [{"key": item["key"], "label": item["label"],
-                     "required": item["key"] in REQUIRED[kind],
-                     "readonly": item["key"] in READONLY[kind],
-                     "value_hint": _VALUE_HINTS[kind][item["key"]],
-                     "error_hint": _ERROR_HINTS[kind][item["key"]],
-                     "enum": tuple(ENUMS[item["key"]]) if item["key"] in ENUMS
-                     and item["key"] not in READONLY[kind] else None,
-                     "nullable": item["key"] in NULLABLE[kind]}
-                    for item in public_columns(kind)],
+        "columns": [
+            {
+                "key": item["key"],
+                "label": item["label"],
+                "required": item["key"] in REQUIRED[kind],
+                "readonly": item["key"] in READONLY[kind],
+                "value_hint": _VALUE_HINTS[kind][item["key"]],
+                "error_hint": _ERROR_HINTS[kind][item["key"]],
+                "enum": tuple(ENUMS[item["key"]])
+                if item["key"] in ENUMS and item["key"] not in READONLY[kind]
+                else None,
+                "nullable": item["key"] in NULLABLE[kind],
+            }
+            for item in public_columns(kind)
+        ],
         "general_rules": _GENERAL_RULES[kind],
         "carry_over": _CARRY_OVER[kind],
         "sample_rows": _SAMPLE_ROWS[kind],

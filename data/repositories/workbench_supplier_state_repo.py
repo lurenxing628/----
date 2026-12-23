@@ -19,9 +19,13 @@ class WorkbenchSupplierStateRepository(BaseRepository):
 
     def write_reason(self, code, reason, *, exists):
         if not exists:
-            self.execute("INSERT INTO WorkbenchSupplierProfiles(supplier_id, inactive_reason) VALUES (?, ?)", (code, reason))
+            self.execute(
+                "INSERT INTO WorkbenchSupplierProfiles(supplier_id, inactive_reason) VALUES (?, ?)", (code, reason)
+            )
         else:
-            self.execute("UPDATE WorkbenchSupplierProfiles SET inactive_reason = ? WHERE supplier_id = ?", (reason, code))
+            self.execute(
+                "UPDATE WorkbenchSupplierProfiles SET inactive_reason = ? WHERE supplier_id = ?", (reason, code)
+            )
 
     def replace_op_types(self, code, existing, desired):
         removed = [(code, op_type_id) for op_type_id in sorted(set(existing) - set(desired))]

@@ -41,7 +41,9 @@ def selection_basis(saved, candidates):
         return _unselected_basis()
     by_ref = {row["candidate_ref"]: row for row in candidates}
     selected = saved["selected_candidate_ref"]
-    if selected not in by_ref or any(ref is not None and ref not in by_ref for ref in saved["objective_winners"].values()):
+    if selected not in by_ref or any(
+        ref is not None and ref not in by_ref for ref in saved["objective_winners"].values()
+    ):
         corrupt()
     check_selection_facts(saved)
     strategy_cards = saved["strategy_cards"]
@@ -55,7 +57,17 @@ def selection_basis(saved, candidates):
 
 
 def _unselected_basis():
-    return {"primary_objective": None, "target_objectives": [], "selected_candidate_ref": None, "objective_winners": {},
-            "objective_winner_reasons": {}, "objective_field_order": {}, "selected_score": [],
-            "reason_code": None, "scoring_scope": None, "evidence_state": "unavailable",
-            "strategy_cards": None, "explanation": unselected_explanation()}
+    return {
+        "primary_objective": None,
+        "target_objectives": [],
+        "selected_candidate_ref": None,
+        "objective_winners": {},
+        "objective_winner_reasons": {},
+        "objective_field_order": {},
+        "selected_score": [],
+        "reason_code": None,
+        "scoring_scope": None,
+        "evidence_state": "unavailable",
+        "strategy_cards": None,
+        "explanation": unselected_explanation(),
+    }

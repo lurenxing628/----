@@ -84,11 +84,7 @@ def canonical_call_ast(node: object) -> str:
     if isinstance(node, ast.Constant):
         return f"Constant(value={node.value!a})"
     if isinstance(node, ast.AST):
-        fields = [
-            f"{name}={canonical_call_ast(value)}"
-            for name, value in ast.iter_fields(node)
-            if name != "ctx"
-        ]
+        fields = [f"{name}={canonical_call_ast(value)}" for name, value in ast.iter_fields(node) if name != "ctx"]
         return f"{node.__class__.__name__}({', '.join(fields)})"
     if isinstance(node, list):
         return f"[{', '.join(canonical_call_ast(item) for item in node)}]"
@@ -108,7 +104,8 @@ def loader_import_bindings(node: ast.AST) -> List[Tuple[str, Optional[str]]]:
     }
     return [
         (alias.asname or alias.name, kinds.get((node.module or "", alias.name)) if node.level == 0 else None)
-        for alias in node.names if alias.name != "*"
+        for alias in node.names
+        if alias.name != "*"
     ]
 
 
@@ -155,7 +152,9 @@ def _parameter_names(scope: ast.AST) -> Set[str]:
     if not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
         return set()
     args = scope.args
-    parameters = args.posonlyargs + args.args + args.kwonlyargs + [arg for arg in (args.vararg, args.kwarg) if arg is not None]
+    parameters = (
+        args.posonlyargs + args.args + args.kwonlyargs + [arg for arg in (args.vararg, args.kwarg) if arg is not None]
+    )
     return {arg.arg for arg in parameters}
 
 
@@ -182,7 +181,8 @@ def import_scope(scope: ast.AST) -> ImportScope:
     wildcard = any(isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names) for node in nodes)
     candidates = {name: set(kinds) for name, kinds in trusted.items()}
     aliases = {
-        name: kinds[0] for name, kinds in trusted.items()
+        name: kinds[0]
+        for name, kinds in trusted.items()
         if len(set(kinds)) == 1 and writes[name] == len(kinds) and not wildcard
     }
     assignments = {} if wildcard else _single_assignments(scope, writes)
@@ -209,7 +209,9 @@ def _single_assignments(scope: ast.AST, writes: Dict[str, int]) -> Dict[str, ast
     return assignments
 
 
-def static_import_value(node: ast.AST, values: Dict[str, StaticValue], aliases: Dict[str, str]) -> Optional[StaticValue]:
+def static_import_value(
+    node: ast.AST, values: Dict[str, StaticValue], aliases: Dict[str, str]
+) -> Optional[StaticValue]:
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
     if isinstance(node, ast.Name):
@@ -244,7 +246,9 @@ def _static_path_call(node: ast.Call, values: Dict[str, StaticValue], aliases: D
     return None
 
 
-def _static_parent(node: ast.Subscript, values: Dict[str, StaticValue], aliases: Dict[str, str]) -> Optional[StaticPath]:
+def _static_parent(
+    node: ast.Subscript, values: Dict[str, StaticValue], aliases: Dict[str, str]
+) -> Optional[StaticPath]:
     if not isinstance(node.value, ast.Attribute) or node.value.attr != "parents":
         return None
     base = static_import_value(node.value.value, values, aliases)

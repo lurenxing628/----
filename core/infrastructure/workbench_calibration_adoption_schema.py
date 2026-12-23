@@ -10,21 +10,34 @@ def _immutable_triggers(table, stem):
     result = {}
     for event in ("update", "delete"):
         name = stem + "_no_" + event
-        result[name] = ("CREATE TRIGGER " + name + " BEFORE " + event.upper() + " ON " + table +
-                        " BEGIN SELECT RAISE(ABORT,'calibration adoption is immutable'); END")
+        result[name] = (
+            "CREATE TRIGGER "
+            + name
+            + " BEFORE "
+            + event.upper()
+            + " ON "
+            + table
+            + " BEGIN SELECT RAISE(ABORT,'calibration adoption is immutable'); END"
+        )
     return result
 
 
 def objects():
     result = {
         ADOPTIONS: """CREATE TABLE WorkbenchCalibrationAdoptions (
-            adoption_ref """ + _REF.format("adoption_ref") + """ PRIMARY KEY,
+            adoption_ref """
+        + _REF.format("adoption_ref")
+        + """ PRIMARY KEY,
             template_operation_ref TEXT NOT NULL REFERENCES WorkbenchEntityRefs(ref),
             request_key TEXT NOT NULL UNIQUE,
             template_revision_before INTEGER NOT NULL CHECK(typeof(template_revision_before)='integer' AND template_revision_before>0),
             template_revision_after INTEGER NOT NULL CHECK(typeof(template_revision_after)='integer' AND template_revision_after>=template_revision_before),
-            old_unit_us INTEGER """ + nullable_demand_us_check("old_unit_us") + """,
-            new_unit_us INTEGER NOT NULL """ + demand_us_check("new_unit_us") + """,
+            old_unit_us INTEGER """
+        + nullable_demand_us_check("old_unit_us")
+        + """,
+            new_unit_us INTEGER NOT NULL """
+        + demand_us_check("new_unit_us")
+        + """,
             reason TEXT NOT NULL CHECK(length(trim(reason)) BETWEEN 1 AND 2000),
             declared_operator TEXT NOT NULL CHECK(length(trim(declared_operator)) BETWEEN 1 AND 100),
             application_operator TEXT NOT NULL CHECK(length(trim(application_operator)) BETWEEN 1 AND 512),
@@ -35,7 +48,7 @@ def objects():
             FOREIGN KEY(request_key) REFERENCES WorkbenchCommandReceipts(request_key) DEFERRABLE INITIALLY DEFERRED
         )""",
         "idx_wb_calibration_adoption_template": "CREATE INDEX idx_wb_calibration_adoption_template "
-            "ON WorkbenchCalibrationAdoptions(template_operation_ref)",
+        "ON WorkbenchCalibrationAdoptions(template_operation_ref)",
     }
     result.update(_immutable_triggers(ADOPTIONS, "wb_calibration_adoption"))
     return result

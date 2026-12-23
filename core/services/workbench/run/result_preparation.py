@@ -35,19 +35,32 @@ def _candidate_tasks(candidate, identities):
     for row in candidate.payload.schedule_rows:
         if row.op_id not in identities:
             raise ValueError("Candidate operation identity is missing")
-        tasks.append({"row_ref": new_ref(), "operation_ref": identities[row.op_id], "op_id": row.op_id,
-                      "source": row.source, "machine_id": row.machine_id, "operator_id": row.operator_id,
-                      "start_time": row.start_time, "end_time": row.end_time,
-                      "retention_reason": retention_reason(
-                          basis[row.op_id], retention_source=retention_sources[row.op_id]
-                      )})
+        tasks.append(
+            {
+                "row_ref": new_ref(),
+                "operation_ref": identities[row.op_id],
+                "op_id": row.op_id,
+                "source": row.source,
+                "machine_id": row.machine_id,
+                "operator_id": row.operator_id,
+                "start_time": row.start_time,
+                "end_time": row.end_time,
+                "retention_reason": retention_reason(basis[row.op_id], retention_source=retention_sources[row.op_id]),
+            }
+        )
     return tasks
 
 
 def _prepare_candidate(candidate, identities):
-    return {"candidate_ref": new_ref(), "key": candidate.key, "sequence": candidate.sequence,
-            "strategy_role": candidate.strategy_role, "label": candidate.label, "artifact": candidate.artifact,
-            "tasks": _candidate_tasks(candidate, identities)}
+    return {
+        "candidate_ref": new_ref(),
+        "key": candidate.key,
+        "sequence": candidate.sequence,
+        "strategy_role": candidate.strategy_role,
+        "label": candidate.label,
+        "artifact": candidate.artifact,
+        "tasks": _candidate_tasks(candidate, identities),
+    }
 
 
 def _operation_effort(computation, rows, identities):
@@ -94,8 +107,10 @@ def _prepare_result_artifacts(computation, identities, *, batch_refs):
         candidates_by_ref={row["candidate_ref"]: row for row in receipt_candidates},
     )
     process = computation.process
-    saved_process = {**process, "scopes": {key: _scope_references(scope, identities, batch_refs)
-                                           for key, scope in process["scopes"].items()}}
+    saved_process = {
+        **process,
+        "scopes": {key: _scope_references(scope, identities, batch_refs) for key, scope in process["scopes"].items()},
+    }
     return rows, receipt, saved_process
 
 
@@ -108,24 +123,28 @@ def _selection_references(selection, rows):
     refs = {row["key"]: row["candidate_ref"] for row in rows}
     value = {name: item for name, item in selection.items() if name != "selected_candidate_key"}
     value["selected_candidate_ref"] = refs[selection["selected_candidate_key"]]
-    value["objective_winners"] = {target: _ref(refs, winner)
-                                  for target, winner in selection["objective_winners"].items()}
+    value["objective_winners"] = {
+        target: _ref(refs, winner) for target, winner in selection["objective_winners"].items()
+    }
     cards = selection["strategy_cards"]
     if cards is not None:
         comparison = cards["default_comparison"]
         value["strategy_cards"] = {
             **cards,
-            "default_comparison": {"comparison_mode": comparison["comparison_mode"],
-                                   "reference_candidate_ref": _ref(refs, comparison["reference_candidate_key"])},
+            "default_comparison": {
+                "comparison_mode": comparison["comparison_mode"],
+                "reference_candidate_ref": _ref(refs, comparison["reference_candidate_key"]),
+            },
         }
     return value
 
 
 def _scope_references(scope, identities, batch_refs):
-    return {**{key: value for key, value in scope.items()
-               if key not in ("scheduled_operation_ids", "complete_batch_ids")},
-            "scheduled_operation_refs": [identities[op_id] for op_id in scope["scheduled_operation_ids"]],
-            "complete_batch_refs": [batch_refs[batch_id] for batch_id in scope["complete_batch_ids"]]}
+    return {
+        **{key: value for key, value in scope.items() if key not in ("scheduled_operation_ids", "complete_batch_ids")},
+        "scheduled_operation_refs": [identities[op_id] for op_id in scope["scheduled_operation_ids"]],
+        "complete_batch_refs": [batch_refs[batch_id] for batch_id in scope["complete_batch_ids"]],
+    }
 
 
 def _with_rush_machine_changes(receipt, changes):
@@ -136,9 +155,11 @@ def _with_rush_machine_changes(receipt, changes):
         return receipt
     rush = cards[_RUSH]
     roles = {row["strategy_role"]: row["candidate_ref"] for row in receipt.candidates}
-    count = sum(
-        summary.machine_change_count for summary in changes.batch_summaries("official", roles[_RUSH]).values()
-    ) if rush["available"] else 0
+    count = (
+        sum(summary.machine_change_count for summary in changes.batch_summaries("official", roles[_RUSH]).values())
+        if rush["available"]
+        else 0
+    )
     selection = {**receipt.selection, "strategy_cards": {**cards, _RUSH: {**rush, "machine_change_count": count}}}
     return replace(receipt, selection=selection)
 
@@ -180,20 +201,29 @@ def prepare_run_result(computation, *, run, capture, admission, facts, dispositi
             "unplanned_reason_summary": unplanned_summary,
         }
     models = build_decision_read_models(
-        run, capture, receipt, candidates, packets,
-        facts=facts, admission=admission, process=process, disposition=disposition,
+        run,
+        capture,
+        receipt,
+        candidates,
+        packets,
+        facts=facts,
+        admission=admission,
+        process=process,
+        disposition=disposition,
         original_infeasible_batch_refs=computation.original_infeasible_batch_refs,
     )
     changes = RunOperationChanges(models["operation_catalog"], models["side_operations"])
     # 换设备工序数要等读模型算出各侧工序才有：先回填回执与表头的选择结果，再一次编码。
     receipt = _with_rush_machine_changes(receipt, changes)
     models["run_model"]["header"]["selection"] = receipt.selection
-    encoded_impacts = tuple(encode_impact_rows(build_published_run_impact_rows(models["impact_context"],
-                                                                              changes=changes)))
+    encoded_impacts = tuple(
+        encode_impact_rows(build_published_run_impact_rows(models["impact_context"], changes=changes))
+    )
     selected_ref = receipt.selection["selected_candidate_ref"]
     selected_cand = next(row for row in candidates if row["candidate_ref"] == selected_ref)
     entry_digests = prepare_run_entry_digests(
         run["run_ref"], capture, facts, receipt, selected_cand, selected_cand["tasks"]
     )
-    return PreparedRunResult(encode_candidate_rows(candidates), receipt, encode_decision_read_models(models),
-                             entry_digests, encoded_impacts)
+    return PreparedRunResult(
+        encode_candidate_rows(candidates), receipt, encode_decision_read_models(models), entry_digests, encoded_impacts
+    )

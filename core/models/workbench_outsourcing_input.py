@@ -63,8 +63,12 @@ def target_input(target):
     members = [reference(ref) for ref in members]
     if len(set(members)) != len(members) or (target["kind"] == "single") != (len(members) == 1):
         reject("单工序只能选一项；合并发出至少两项，成员不可重复。")
-    return {"kind": target["kind"], "batch_ref": reference(target["batch_ref"]),
-            "supplier_ref": reference(target["supplier_ref"]), "operation_refs": sorted(members)}
+    return {
+        "kind": target["kind"],
+        "batch_ref": reference(target["batch_ref"]),
+        "supplier_ref": reference(target["supplier_ref"]),
+        "operation_refs": sorted(members),
+    }
 
 
 def normalize_input(payload, *, parsed_times: Dict[str, datetime]) -> Dict[str, Any]:
@@ -85,7 +89,9 @@ def normalize_input(payload, *, parsed_times: Dict[str, datetime]) -> Dict[str, 
         reject("外协登记缺少必填项或含有多余项，这次登记没有保存。请刷新页面后重试。", status=400)
     if arriving and counting:
         reject("到货登记和件数更正请分两次提交。", status=400)
-    result: Dict[str, Any] = {"declared_operator": text(payload["declared_operator"], "declared_operator", "经办人", 200)}
+    result: Dict[str, Any] = {
+        "declared_operator": text(payload["declared_operator"], "declared_operator", "经办人", 200)
+    }
     if "reason" in payload:
         result["reason"] = text(payload["reason"], "reason", "本次核实或更正原因")
     if creating:
@@ -157,13 +163,18 @@ def receipt_times(
 
     ``before`` 是已有登记的最新记录，新增登记为 None；已有登记修改实际发出时间时，``earliest_arrival_at`` 是该登记
     已有实收到货里最早的一笔，新发出时间必须严格早于它。"""
+
     def at(key, value):
         return factory_time(value, key, parsed_times=parsed_times)
 
     sent, planned = at("sent", _current(before, payload, "sent")), at("planned", _current(before, payload, "planned"))
     if planned < sent:
         reject("计划回厂不能早于实际发出时间。", fields=("planned",))
-    previous = None if before is None or before["last_arrival_at"] is None else at("last_arrival_at", before["last_arrival_at"])
+    previous = (
+        None
+        if before is None or before["last_arrival_at"] is None
+        else at("last_arrival_at", before["last_arrival_at"])
+    )
     # 每个要晚于实际发出的到货时刻，记在出错时要指出的字段上；保留的上一次到货或历史最早实收到货只会因改了发出时间而不再晚于它。
     later: Dict[str, datetime] = {}
     if "last_arrival_at" in payload:
@@ -222,17 +233,24 @@ def receipt_record(before, payload, *, target_quantity: int) -> ReceiptRecord:
     else:
         count, last = before_count, None if before is None else before["last_arrival_at"]
     if count > target_quantity:
-        reject(f"累计回厂 {count} 件，超过应回的 {target_quantity} 件。请核对件数。",
-               fields=("arrival_quantity" if arriving else "returned_quantity",))
+        reject(
+            f"累计回厂 {count} 件，超过应回的 {target_quantity} 件。请核对件数。",
+            fields=("arrival_quantity" if arriving else "returned_quantity",),
+        )
     if count and "confirmedState" in payload:
         reject("已有到货件数时，状态按到货件数自动推出，不能再选确认状态。", fields=("confirmedState",))
     if count == 0:
         state = _state_before_arrival(before, payload)
     else:
         state = _RETURNED if count == target_quantity else OutsourcingConfirmedState.PARTIALLY_RETURNED.value
-    values = {"sent": _current(before, payload, "sent"), "planned": _current(before, payload, "planned"),
-              "returned": last if state == _RETURNED else None, "confirmedState": state,
-              "returned_quantity": count, "last_arrival_at": last}
+    values = {
+        "sent": _current(before, payload, "sent"),
+        "planned": _current(before, payload, "planned"),
+        "returned": last if state == _RETURNED else None,
+        "confirmedState": state,
+        "returned_quantity": count,
+        "last_arrival_at": last,
+    }
     if "reason" in payload:
         reason = payload["reason"]
     elif before is not None and any(key in payload and payload[key] != before[key] for key in _CORRECTED_FIELDS):
@@ -240,5 +258,10 @@ def receipt_record(before, payload, *, target_quantity: int) -> ReceiptRecord:
     else:
         reason = "外协回厂登记" if arriving else "外协发出登记" if before is None else "外协核实登记"
     last_before = None if before is None else before["last_arrival_at"]
-    return ReceiptRecord(values, payload["arrival_quantity"] if arriving else 0, payload["arrival_at"] if arriving else None,
-                         reason, values["sent"] if last_before is None else last_before)
+    return ReceiptRecord(
+        values,
+        payload["arrival_quantity"] if arriving else 0,
+        payload["arrival_at"] if arriving else None,
+        reason,
+        values["sent"] if last_before is None else last_before,
+    )

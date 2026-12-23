@@ -91,7 +91,9 @@ def normalize_input(action, payload):
     allowed = {"reason"} if action == "reopen" else set(HANDLING_FIELDS) | {"target_status"}
     required = {"reason"} if action == "reopen" else {"target_status"}
     if not keys_conform(payload, required, allowed):
-        raise WorkbenchCommandRejected("invalid_input", "处置内容缺少必填项或含有多余项，这次处置没有保存。请刷新页面后重试。", 400)
+        raise WorkbenchCommandRejected(
+            "invalid_input", "处置内容缺少必填项或含有多余项，这次处置没有保存。请刷新页面后重试。", 400
+        )
     result = {key: _text(key, value, required) for key, value in payload.items()}
     for key in required:
         if not result[key]:
@@ -114,7 +116,10 @@ def _dates(value, now):
     completed = value["completed_at"]
     if completed is not None:
         try:
-            if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]", completed) is None:
+            if (
+                re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]", completed)
+                is None
+            ):
                 raise ValueError()
             parsed = datetime.fromisoformat(completed)
             if parsed > now:
@@ -143,8 +148,9 @@ def validate_handling(value, now, *, required_fields):
         _reject_missing(missing, _missing_message(missing, value["status"]))
     _dates(value, now)
     if value["status"] == "closed":
-        if re.fullmatch(r"(已处理|已完成|完成|已核实|已关闭|关闭|ok|done)[。.!！\s]*",
-                        value["completion_evidence"], re.IGNORECASE):
+        if re.fullmatch(
+            r"(已处理|已完成|完成|已核实|已关闭|关闭|ok|done)[。.!！\s]*", value["completion_evidence"], re.IGNORECASE
+        ):
             invalid("completion_evidence", "请填写具体完成结果，不能只写已处理或已完成。")
 
 

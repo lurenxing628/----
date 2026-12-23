@@ -13,4 +13,3 @@ class Part:
     route_raw: Optional[str] = None
     route_parsed: str = YesNo.NO.value  # yes/no
     remark: Optional[str] = None
-

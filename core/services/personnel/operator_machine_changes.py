@@ -39,8 +39,11 @@ class OperatorMachineDiff:
         """修改已有关系时变了的属性；新增与删除看整条关系的前后。"""
         if self.before is None or self.after is None:
             return {}
-        return {key: {"before": self.before[key], "after": self.after[key]}
-                for key in LINK_FIELDS if self.before[key] != self.after[key]}
+        return {
+            key: {"before": self.before[key], "after": self.after[key]}
+            for key in LINK_FIELDS
+            if self.before[key] != self.after[key]
+        }
 
 
 @dataclass(frozen=True)
@@ -55,13 +58,19 @@ class OperatorMachineChanges:
 
     @property
     def updated(self) -> Tuple[OperatorMachine, ...]:
-        return tuple(OperatorMachine(diff.key[0], diff.key[1], diff.after["skill_level"], diff.after["is_primary"])
-                     for diff in self.diffs.values() if diff.after is not None and diff.result == "update")
+        return tuple(
+            OperatorMachine(diff.key[0], diff.key[1], diff.after["skill_level"], diff.after["is_primary"])
+            for diff in self.diffs.values()
+            if diff.after is not None and diff.result == "update"
+        )
 
     @property
     def added(self) -> Tuple[OperatorMachine, ...]:
-        return tuple(OperatorMachine(diff.key[0], diff.key[1], diff.after["skill_level"], diff.after["is_primary"])
-                     for diff in self.diffs.values() if diff.after is not None and diff.result == "new")
+        return tuple(
+            OperatorMachine(diff.key[0], diff.key[1], diff.after["skill_level"], diff.after["is_primary"])
+            for diff in self.diffs.values()
+            if diff.after is not None and diff.result == "new"
+        )
 
 
 def prepare_operator_machine_changes(
@@ -69,8 +78,7 @@ def prepare_operator_machine_changes(
     requested: Mapping[LinkKey, Optional[Mapping[str, str]]],
 ) -> OperatorMachineChanges:
     """``current_rows`` 是请求涉及的人员或设备现有的授权行；``requested`` 以 ``(工号, 设备编号)`` 为键。"""
-    current = {(row["operator_id"], row["machine_id"]): {key: row[key] for key in LINK_FIELDS}
-               for row in current_rows}
+    current = {(row["operator_id"], row["machine_id"]): {key: row[key] for key in LINK_FIELDS} for row in current_rows}
     diffs = {}
     for key, patch in requested.items():
         before = current.get(key)

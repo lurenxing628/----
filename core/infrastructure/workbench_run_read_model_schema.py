@@ -51,7 +51,8 @@ def objects():
             detail_json TEXT NOT NULL,
             PRIMARY KEY(run_ref, side_key, batch_ref),
             FOREIGN KEY(run_ref) REFERENCES WorkbenchRunJobs(run_ref))""".format(
-                _REF.format("run_ref"), finish_us=nullable_time_us_check("finish_us")),
+            _REF.format("run_ref"), finish_us=nullable_time_us_check("finish_us")
+        ),
         "WorkbenchRunOperationCatalog": """CREATE TABLE WorkbenchRunOperationCatalog (
             run_ref {},
             operation_ref TEXT NOT NULL,
@@ -62,7 +63,8 @@ def objects():
             label_json TEXT NOT NULL,
             PRIMARY KEY(run_ref, operation_ref),
             FOREIGN KEY(run_ref) REFERENCES WorkbenchRunJobs(run_ref))""".format(
-                _REF.format("run_ref"), sequence=positive_count_check("sequence")),
+            _REF.format("run_ref"), sequence=positive_count_check("sequence")
+        ),
         "WorkbenchRunSideOperations": """CREATE TABLE WorkbenchRunSideOperations (
             run_ref {},
             side_key TEXT NOT NULL,
@@ -84,36 +86,49 @@ def objects():
             preparation_json TEXT NOT NULL,
             PRIMARY KEY(run_ref, side_key, operation_ref),
             FOREIGN KEY(run_ref) REFERENCES WorkbenchRunJobs(run_ref))""".format(
-                _REF.format("run_ref"), start_us=nullable_time_us_check("start_us"), end_us=nullable_time_us_check("end_us"),
-                arranged=flag_check("arranged"), deferred=flag_check("deferred"), is_remaining=flag_check("is_remaining"),
-                source=nullable_enum_check("source", SOURCE_TYPE_VALUES),
-                setup_us=nullable_demand_us_check("setup_us"), required_us=nullable_demand_us_check("required_us")),
+            _REF.format("run_ref"),
+            start_us=nullable_time_us_check("start_us"),
+            end_us=nullable_time_us_check("end_us"),
+            arranged=flag_check("arranged"),
+            deferred=flag_check("deferred"),
+            is_remaining=flag_check("is_remaining"),
+            source=nullable_enum_check("source", SOURCE_TYPE_VALUES),
+            setup_us=nullable_demand_us_check("setup_us"),
+            required_us=nullable_demand_us_check("required_us"),
+        ),
         "WorkbenchRunCatalogMachines": """CREATE TABLE WorkbenchRunCatalogMachines (
             run_ref {},
             machine_ref TEXT NOT NULL,
             label TEXT,
             PRIMARY KEY(run_ref, machine_ref),
-            FOREIGN KEY(run_ref) REFERENCES WorkbenchRunJobs(run_ref))""".format(
-                _REF.format("run_ref")),
+            FOREIGN KEY(run_ref) REFERENCES WorkbenchRunJobs(run_ref))""".format(_REF.format("run_ref")),
         "idx_wb_run_input": "CREATE INDEX idx_wb_run_input ON WorkbenchRunJobs(input_ref)",
         "idx_wb_run_candidate_model_run": "CREATE INDEX idx_wb_run_candidate_model_run "
-            "ON WorkbenchRunCandidateReadModels(run_ref,candidate_ref)",
+        "ON WorkbenchRunCandidateReadModels(run_ref,candidate_ref)",
         "idx_wb_run_accepted": "CREATE INDEX idx_wb_run_accepted ON WorkbenchRunJobs(accepted_at,run_ref)",
         "idx_wb_run_op_cat_batch": "CREATE INDEX idx_wb_run_op_cat_batch "
-            "ON WorkbenchRunOperationCatalog(run_ref, batch_ref)",
+        "ON WorkbenchRunOperationCatalog(run_ref, batch_ref)",
         "idx_wb_run_side_ops_alloc": "CREATE INDEX idx_wb_run_side_ops_alloc "
-            "ON WorkbenchRunSideOperations(run_ref, side_key, allocation_state)",
+        "ON WorkbenchRunSideOperations(run_ref, side_key, allocation_state)",
     }
     for table in READ_MODEL_TABLES:
-        stem = table[len("Workbench"):].lower()
+        stem = table[len("Workbench") :].lower()
         # 决策读模型受理时写入，终态时只补写一次运行结论，其余读模型写入后不再改。
         for event in ("DELETE",) if table == "WorkbenchRunDecisionReadModels" else ("UPDATE", "DELETE"):
             name = "wb_" + stem + "_no_" + event.lower()
-            definitions[name] = "CREATE TRIGGER " + name + " BEFORE " + event + " ON " + table + \
-                " BEGIN SELECT RAISE(ABORT,'run read model is permanent'); END"
+            definitions[name] = (
+                "CREATE TRIGGER "
+                + name
+                + " BEFORE "
+                + event
+                + " ON "
+                + table
+                + " BEGIN SELECT RAISE(ABORT,'run read model is permanent'); END"
+            )
     admitted = ("run_ref", "scope_json", "calendar_json", "official_arrangements_json", "official_occupancy_json")
     definitions["wb_rundecisionreadmodels_finish_once"] = """CREATE TRIGGER wb_rundecisionreadmodels_finish_once
         BEFORE UPDATE ON WorkbenchRunDecisionReadModels WHEN OLD.header_json IS NOT NULL OR NEW.header_json IS NULL OR {}
         BEGIN SELECT RAISE(ABORT,'run read model is permanent'); END""".format(
-            " OR ".join(f"NEW.{column} IS NOT OLD.{column}" for column in admitted))
+        " OR ".join(f"NEW.{column} IS NOT OLD.{column}" for column in admitted)
+    )
     return definitions

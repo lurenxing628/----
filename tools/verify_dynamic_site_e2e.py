@@ -26,8 +26,12 @@ DEFAULT_START_DATE = "2026-09-07"
 
 def _arguments(argv: Optional[Sequence[str]]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="五分厂样板动态现场端到端运行时自证（真实 HTTP + 真实 Go 求解器）。")
-    parser.add_argument("--start-date", type=date.fromisoformat, default=date.fromisoformat(DEFAULT_START_DATE),
-                        help="排产起日，周末顺延到周一（以建库写入的排产窗口起日为准），默认 " + DEFAULT_START_DATE + "（周一）")
+    parser.add_argument(
+        "--start-date",
+        type=date.fromisoformat,
+        default=date.fromisoformat(DEFAULT_START_DATE),
+        help="排产起日，周末顺延到周一（以建库写入的排产窗口起日为准），默认 " + DEFAULT_START_DATE + "（周一）",
+    )
     parser.add_argument("--work-dir", help="仓库之外、不存在或为空的工作目录；省略时在系统临时目录新建")
     parser.add_argument("--keep-work-dir", action="store_true", help="成功后也保留工作目录")
     return parser.parse_args(argv)

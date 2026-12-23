@@ -35,14 +35,21 @@ class ProjectFrame:
         """登记查询窗口 ``[start_us, end_excl_us)``（点窗口两端相等），同一窗口只占一行。"""
         return self._windows.setdefault((start_us, end_excl_us), len(self._windows))
 
-    def arrangement(self, start_us: int, end_us: int, op_idx: int,
-                    machine_key: Optional[str], operator_key: Optional[str]) -> int:
+    def arrangement(
+        self, start_us: int, end_us: int, op_idx: int, machine_key: Optional[str], operator_key: Optional[str]
+    ) -> int:
         """登记一条完整未裁剪的安排，返回它在安排表里的下标。"""
-        self._arrangements.append(ArrangementInputRow(
-            start_us, end_us, op_idx,
-            machine_key is not None, 0 if machine_key is None else self.machines[machine_key],
-            operator_key is not None, 0 if operator_key is None else self.operators[operator_key],
-        ))
+        self._arrangements.append(
+            ArrangementInputRow(
+                start_us,
+                end_us,
+                op_idx,
+                machine_key is not None,
+                0 if machine_key is None else self.machines[machine_key],
+                operator_key is not None,
+                0 if operator_key is None else self.operators[operator_key],
+            )
+        )
         return len(self._arrangements) - 1
 
     def calendar(self, encoder: CalendarEncoder) -> None:
@@ -63,14 +70,16 @@ class ProjectFrame:
         if self._calendar is not None:
             first_day, last_day = self._horizon()
             fields.update(self._calendar(first_day, last_day, self.machine_keys, self.operator_keys))
-        return default_kernel_session().project(ProjectRequest(
-            output_mask=self._mask,
-            machine_count=len(self.machine_keys),
-            operator_count=len(self.operator_keys),
-            windows=[WindowInputRow(start, end) for start, end in self._windows],
-            arrangements=self._arrangements,
-            **fields,
-        ))
+        return default_kernel_session().project(
+            ProjectRequest(
+                output_mask=self._mask,
+                machine_count=len(self.machine_keys),
+                operator_count=len(self.operator_keys),
+                windows=[WindowInputRow(start, end) for start, end in self._windows],
+                arrangements=self._arrangements,
+                **fields,
+            )
+        )
 
     def _horizon(self) -> Tuple[int, int]:
         days = list(self._policy_days)

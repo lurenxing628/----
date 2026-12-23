@@ -18,12 +18,19 @@ def normalize_process_filters(*, process_candidate_ref=None, objective=None, sor
         reject("invalid_input", "过程排序条件无效，请重新选择。", 422)
     if process_candidate_ref is not None:
         reference(process_candidate_ref)
-    return {"section": "process", "process_candidate_ref": process_candidate_ref, "objective": objective,
-            "sort": sort, "order": order}
+    return {
+        "section": "process",
+        "process_candidate_ref": process_candidate_ref,
+        "objective": objective,
+        "sort": sort,
+        "order": order,
+    }
 
 
 def _shared_projection(source, process, anchor, objective, *, shared):
-    candidates = [source.saved_candidate_catalog(row["candidate_ref"], fields=PROCESS_CANDIDATE_FIELDS) for row in source.rows]
+    candidates = [
+        source.saved_candidate_catalog(row["candidate_ref"], fields=PROCESS_CANDIDATE_FIELDS) for row in source.rows
+    ]
     candidate = next(row for row in candidates if row["candidate_ref"] == anchor)
     return project_unified_process(
         process, objective=objective, candidate=candidate, candidates=candidates, shared=shared
@@ -62,12 +69,20 @@ def process_details(source, filters, *, page: int = 1, size: int = 20):
     """One page of the resolved view's records projected from the saved process."""
     offset = (page - 1) * size
     process = source.saved_process
-    saved = _shared_projection(source, process, filters["process_candidate_ref"], filters["objective"],
-                               shared=prepare_unified_process(process))
+    saved = _shared_projection(
+        source, process, filters["process_candidate_ref"], filters["objective"], shared=prepare_unified_process(process)
+    )
     rows = _ordered_points(saved["progress"]["points"], filters)
-    return {"run_ref": source.run["run_ref"], "capture_ref": source.run["run_ref"], "scope": source.scope, "baseline": source.baseline,
-            **saved, "items": rows[offset:offset + size],
-            "page": page_dict(page, size, len(rows), has_more=offset + size < len(rows)), "filters": filters}
+    return {
+        "run_ref": source.run["run_ref"],
+        "capture_ref": source.run["run_ref"],
+        "scope": source.scope,
+        "baseline": source.baseline,
+        **saved,
+        "items": rows[offset : offset + size],
+        "page": page_dict(page, size, len(rows), has_more=offset + size < len(rows)),
+        "filters": filters,
+    }
 
 
 def process_export_records(source, filters, *, include_all_objectives):
@@ -78,11 +93,16 @@ def process_export_records(source, filters, *, include_all_objectives):
     process = source.saved_process
     shared = prepare_unified_process(process)
     saved = _shared_projection(source, process, filters["process_candidate_ref"], filters["objective"], shared=shared)
-    selected = {**saved, "progress": {**saved["progress"], "points": _ordered_points(saved["progress"]["points"], filters)}}
-    return {"process": process,
-            "shared": shared,
-            "export_objectives": process["target_objectives"] if include_all_objectives else [filters["objective"]],
-            "projected": selected}
+    selected = {
+        **saved,
+        "progress": {**saved["progress"], "points": _ordered_points(saved["progress"]["points"], filters)},
+    }
+    return {
+        "process": process,
+        "shared": shared,
+        "export_objectives": process["target_objectives"] if include_all_objectives else [filters["objective"]],
+        "projected": selected,
+    }
 
 
 def load_process_details(

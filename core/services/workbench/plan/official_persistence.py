@@ -318,17 +318,19 @@ def prepare_official_plan(
             if seg_end > plan_end:
                 plan_end = seg_end
             machine, operator = frozen_resource("machine", m_id), frozen_resource("operator", o_id)
-            frozen_segment_items.append({
-                "operation_ref": operation_ref,
-                "segment_index": segment_index,
-                "start_us": datetime_to_us(seg_start),
-                "end_us": datetime_to_us(seg_end),
-                "machine_ref": machine.ref,
-                "machine_label": machine.label,
-                "operator_ref": operator.ref,
-                "operator_label": operator.label,
-                "report_ref": seg_report_ref,
-            })
+            frozen_segment_items.append(
+                {
+                    "operation_ref": operation_ref,
+                    "segment_index": segment_index,
+                    "start_us": datetime_to_us(seg_start),
+                    "end_us": datetime_to_us(seg_end),
+                    "machine_ref": machine.ref,
+                    "machine_label": machine.label,
+                    "operator_ref": operator.ref,
+                    "operator_label": operator.label,
+                    "report_ref": seg_report_ref,
+                }
+            )
         if row.source == "internal":
             history_items = tuple(
                 HistorySegment(seg_start, seg_end, m_id, o_id, seg_report_ref)
@@ -349,11 +351,13 @@ def prepare_official_plan(
                 if row.start_time == row.end_time
                 else ((row.start_time, row.end_time, row.machine_id, row.operator_id),)
             )
-        chain_tasks.append({
-            "task_ref": task_ref,
-            "operation_ref": operation_ref,
-            "resource_segments": resource_segments,
-        })
+        chain_tasks.append(
+            {
+                "task_ref": task_ref,
+                "operation_ref": operation_ref,
+                "resource_segments": resource_segments,
+            }
+        )
         task_intervals[task_ref] = (row.start_time, row.end_time)
 
     critical_task_refs, critical_edges = compute_critical_chain(
@@ -368,8 +372,9 @@ def prepare_official_plan(
     material_policy = _material_policy(prepared.settings, run_window)
     deferred_op_ids = sorted(deferred_reasons)
     # 结案批次的工序全部台账完工，不会待料；新计划的批次就是保留行与待料工序所属的批次。
-    version_batch_ids = sorted({ops_by_id[op_id].batch_id for op_id in deferred_op_ids}
-                               | {ops_by_id[row.op_id].batch_id for row in retained})
+    version_batch_ids = sorted(
+        {ops_by_id[op_id].batch_id for op_id in deferred_op_ids} | {ops_by_id[row.op_id].batch_id for row in retained}
+    )
     # 批次头冻结来源归档（候选采用取受理归档，试调采用取草稿归档）的存储原文（交期按存储文本写入，回看按同一条严格
     # 规则解析原文），不取业务准备的批次模型（``prepared.batches``）。
     stored_batches = adoption_labels["batches"]
@@ -437,9 +442,7 @@ def prepare_official_plan(
         "baseline_captured_task_count": provenance["baseline_captured_task_count"],
         "material_policy_json": canonical_json(material_policy),
         "operation_effort_json": (
-            canonical_json(provenance["operation_effort"])
-            if provenance["operation_effort"] is not None
-            else None
+            canonical_json(provenance["operation_effort"]) if provenance["operation_effort"] is not None else None
         ),
         "plan_start_time": plan_start_time,
         "plan_end_time": plan_end_time,

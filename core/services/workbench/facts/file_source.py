@@ -134,7 +134,9 @@ def _data_sheet_part(archive, workbook_part) -> Optional[str]:
     if sheet is None:
         return None
     relations = ElementTree.fromstring(archive.read(posixpath.join(folder, "_rels", name + ".rels")))
-    target = {rel.attrib["Id"]: rel.attrib["Target"] for rel in relations.iter(_PACKAGE_REL)}[sheet.attrib[_SHEET_REL_ID]]
+    target = {rel.attrib["Id"]: rel.attrib["Target"] for rel in relations.iter(_PACKAGE_REL)}[
+        sheet.attrib[_SHEET_REL_ID]
+    ]
     return posixpath.normpath(target[1:] if target.startswith("/") else posixpath.join(folder, target))
 
 
@@ -159,7 +161,9 @@ def _check_xlsx_package(content, error) -> Set[Tuple[int, int]]:
             or "macroEnabled.main+xml" in item.attrib.get("ContentType", "")
         ]
         if [item.attrib.get("ContentType", "") for item in workbooks] != [_WORKBOOK_TYPE]:
-            raise error("这个文件不是标准 XLSX 工作簿，只改扩展名或带宏的模板都不行。请用 Excel 另存为 xlsx 后重新上传。")
+            raise error(
+                "这个文件不是标准 XLSX 工作簿，只改扩展名或带宏的模板都不行。请用 Excel 另存为 xlsx 后重新上传。"
+            )
         data_part = _data_sheet_part(archive, workbooks[0].attrib["PartName"].lstrip("/"))
         uncached: Set[Tuple[int, int]] = set()
         for item in types:

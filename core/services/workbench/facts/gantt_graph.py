@@ -36,13 +36,22 @@ def frozen_process_relations(operations, batches, refs):
 
 
 def unavailable_graph(scope, reason):
-    return {"state": "unavailable", "reason": reason, "scope": scope, "nodes": [],
-            "critical_task_refs": [], "critical_edges": []}
+    return {
+        "state": "unavailable",
+        "reason": reason,
+        "scope": scope,
+        "nodes": [],
+        "critical_task_refs": [],
+        "critical_edges": [],
+    }
 
 
 def _critical_edge_dto(tasks, edge):
-    dto = {"from_task_ref": tasks[edge.from_task_idx]["task_ref"], "to_task_ref": tasks[edge.to_task_idx]["task_ref"],
-           "edge_type": _EDGE_TYPES[edge.edge_kind]}
+    dto = {
+        "from_task_ref": tasks[edge.from_task_idx]["task_ref"],
+        "to_task_ref": tasks[edge.to_task_idx]["task_ref"],
+        "edge_type": _EDGE_TYPES[edge.edge_kind],
+    }
     if edge.has_from_segment:
         dto["from_segment"] = edge.from_segment
     if edge.has_to_segment:
@@ -93,38 +102,57 @@ def _critical_chain(tasks, relations, task_intervals, operators_by_key):
         pred_offset = len(predecessors)
         predecessors.extend(
             GanttPredecessorInputRow(by_operation[parent])
-            for parent in relations[task["operation_ref"]] if parent in by_operation
+            for parent in relations[task["operation_ref"]]
+            if parent in by_operation
         )
         raw_segments = task["resource_segments"]
-        gantt_tasks.append(GanttTaskInputRow(
-            datetime_to_us(start), datetime_to_us(end), sort_ranks[idx],
-            pred_offset, len(predecessors) - pred_offset, len(segments), len(raw_segments),
-        ))
+        gantt_tasks.append(
+            GanttTaskInputRow(
+                datetime_to_us(start),
+                datetime_to_us(end),
+                sort_ranks[idx],
+                pred_offset,
+                len(predecessors) - pred_offset,
+                len(segments),
+                len(raw_segments),
+            )
+        )
         for seg_start, seg_end, machine, operator in raw_segments:
             has_machine, machine_idx = _resource_slot(machines, machine)
             has_operator, operator_idx = _resource_slot(operators, operator)
-            segments.append(GanttSegmentInputRow(
-                datetime_to_us(seg_start), datetime_to_us(seg_end), has_machine, machine_idx, has_operator, operator_idx,
-            ))
+            segments.append(
+                GanttSegmentInputRow(
+                    datetime_to_us(seg_start),
+                    datetime_to_us(seg_end),
+                    has_machine,
+                    machine_idx,
+                    has_operator,
+                    operator_idx,
+                )
+            )
     cal_operators = [static_operator_row(operators_by_key.get(key)) for key in operators]
-    response = default_kernel_session().project(ProjectRequest(
-        output_mask=BIT_GANTT_GRAPH,
-        mode=PROJECT_MODE_GANTT_CRITICAL_CHAIN,
-        need_hit_details=False,
-        max_intersections=0,
-        machine_count=len(machines),
-        operator_count=len(operators),
-        window_start_us=0,
-        window_end_excl_us=0,
-        cal_operators=cal_operators,
-        downtimes=[],
-        tasks=[],
-        gantt_tasks=gantt_tasks,
-        gantt_predecessors=predecessors,
-        gantt_segments=segments,
-    ))
-    return ([tasks[row.task_idx]["task_ref"] for row in response.gantt_critical_tasks],
-            [_critical_edge_dto(tasks, edge) for edge in response.gantt_critical_edges])
+    response = default_kernel_session().project(
+        ProjectRequest(
+            output_mask=BIT_GANTT_GRAPH,
+            mode=PROJECT_MODE_GANTT_CRITICAL_CHAIN,
+            need_hit_details=False,
+            max_intersections=0,
+            machine_count=len(machines),
+            operator_count=len(operators),
+            window_start_us=0,
+            window_end_excl_us=0,
+            cal_operators=cal_operators,
+            downtimes=[],
+            tasks=[],
+            gantt_tasks=gantt_tasks,
+            gantt_predecessors=predecessors,
+            gantt_segments=segments,
+        )
+    )
+    return (
+        [tasks[row.task_idx]["task_ref"] for row in response.gantt_critical_tasks],
+        [_critical_edge_dto(tasks, edge) for edge in response.gantt_critical_edges],
+    )
 
 
 def compute_critical_chain(tasks, relations, *, task_intervals, operators):
@@ -140,10 +168,14 @@ def build_gantt_graph(tasks, relations, *, scope, task_intervals, operators):
     critical_task_refs, critical_edges = compute_critical_chain(
         tasks, relations, task_intervals=task_intervals, operators=operators
     )
-    return {"state": "available", "reason": None, "scope": scope,
-            "nodes": [_node_dto(task, relations[task["operation_ref"]]) for task in tasks],
-            "critical_task_refs": critical_task_refs,
-            "critical_edges": critical_edges}
+    return {
+        "state": "available",
+        "reason": None,
+        "scope": scope,
+        "nodes": [_node_dto(task, relations[task["operation_ref"]]) for task in tasks],
+        "critical_task_refs": critical_task_refs,
+        "critical_edges": critical_edges,
+    }
 
 
 def gantt_graph_summary(scope, node_count, *, nodes_complete):
@@ -215,11 +247,17 @@ def project_official_gantt_graph(
 
 
 def _graph_node(task, batch_id, piece_id, resource_segments):
-    return {"task_ref": task["row_ref"], "operation_ref": task["operation_ref"],
-            "batch_id": batch_id, "piece_id": piece_id,
-            "sequence": task["sequence"], "process_label": task["process_label"],
-            "start": task["start"], "end": task["end"],
-            "resource_segments": resource_segments}
+    return {
+        "task_ref": task["row_ref"],
+        "operation_ref": task["operation_ref"],
+        "batch_id": batch_id,
+        "piece_id": piece_id,
+        "sequence": task["sequence"],
+        "process_label": task["process_label"],
+        "start": task["start"],
+        "end": task["end"],
+        "resource_segments": resource_segments,
+    }
 
 
 def candidate_gantt_graph(tasks, facts, resource_keys, *, task_intervals):
@@ -302,8 +340,7 @@ def official_gantt_graph(tasks, facts, *, task_intervals):
                 history=frozen_history_segments(frozen_by_op.get(task["operation_ref"])),
             )
             resource_segments = tuple(
-                (seg.start, seg.end, _resource_ref(seg.machine), _resource_ref(seg.operator))
-                for seg in expanded
+                (seg.start, seg.end, _resource_ref(seg.machine), _resource_ref(seg.operator)) for seg in expanded
             )
         else:
             resource_segments = (
@@ -318,6 +355,9 @@ def official_gantt_graph(tasks, facts, *, task_intervals):
         if kind == "operator" and key in facts.tables["Operators"]
     }
     return build_gantt_graph(
-        nodes, facts.baseline_archive.relations, scope="admission_official",
-        task_intervals=task_intervals, operators=operators_by_ref,
+        nodes,
+        facts.baseline_archive.relations,
+        scope="admission_official",
+        task_intervals=task_intervals,
+        operators=operators_by_ref,
     )

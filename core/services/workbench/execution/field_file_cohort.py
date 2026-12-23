@@ -43,15 +43,17 @@ class FieldFileCohortService:
     ) -> FieldFileTargets:
         """``task_refs`` 是待核对行的任务编号，``blank_number_task_refs`` 是其中空单号行的任务编号。"""
         sources = self.queries.file_source_tasks(task_refs) if task_refs else {}
-        operations = list(dict.fromkeys(row['operation_ref'] for row in sources.values()))
+        operations = list(dict.fromkeys(row["operation_ref"] for row in sources.values()))
         current = self.ledger.current_task_map(ledger_scope, operations)
-        blank_operations = list(dict.fromkeys(
-            sources[ref]['operation_ref'] for ref in task_refs if ref in blank_number_task_refs and ref in sources
-        ))
+        blank_operations = list(
+            dict.fromkeys(
+                sources[ref]["operation_ref"] for ref in task_refs if ref in blank_number_task_refs and ref in sources
+            )
+        )
         content_indexes, before_projections = self._content_indexes(ledger_scope, blank_operations)
         return FieldFileTargets(
             sources=sources,
-            current_tasks={ref: row['task_ref'] for ref, row in current.items()},
+            current_tasks={ref: row["task_ref"] for ref, row in current.items()},
             content_indexes=content_indexes,
             before_projections=before_projections,
         )
@@ -65,10 +67,10 @@ class FieldFileCohortService:
         facts = self.ledger.load(ledger_scope, operations, include_history=True)
         projections = {ref: project_loaded_operation(facts, ref) for ref in operations}
         content_facts = {
-            'active_reports': {
-                ref: [facts['reports'][ref][report.report_ref][-1] for report in projection.reports]
+            "active_reports": {
+                ref: [facts["reports"][ref][report.report_ref][-1] for report in projection.reports]
                 for ref, projection in projections.items()
             },
-            'projections': projections,
+            "projections": projections,
         }
         return {ref: generated_report_content_index(content_facts, ref) for ref in operations}, projections

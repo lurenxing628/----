@@ -91,17 +91,19 @@ class _CachedPlanEntry:
 
 
 def _arguments(allowed):
-    single_value_arguments(allowed, message="计划的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。")
+    single_value_arguments(
+        allowed, message="计划的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。"
+    )
 
 
 def _response(data, snapshot):
-    return query_success(data, snapshot, byte_limit=MAX_WINDOW_RESPONSE_BYTES,
-        too_large_message=_TOO_LARGE_MESSAGE)
+    return query_success(data, snapshot, byte_limit=MAX_WINDOW_RESPONSE_BYTES, too_large_message=_TOO_LARGE_MESSAGE)
 
 
 def _response_bytes(data_bytes: bytes, snapshot):
-    return query_success_bytes(data_bytes, snapshot, byte_limit=MAX_WINDOW_RESPONSE_BYTES,
-        too_large_message=_TOO_LARGE_MESSAGE)
+    return query_success_bytes(
+        data_bytes, snapshot, byte_limit=MAX_WINDOW_RESPONSE_BYTES, too_large_message=_TOO_LARGE_MESSAGE
+    )
 
 
 def _plan_version_key(state: Mapping[str, int]) -> Tuple[int, ...]:
@@ -185,9 +187,7 @@ def _cached_plan_read(
             if preload_window_index and scope.window is not None
             else None
         )
-        reader = WorkbenchPlanQueryService(
-            g.db, current_app.logger, delivery_cache=OfficialVersionDeliveryCache(cache)
-        )
+        reader = WorkbenchPlanQueryService(g.db, current_app.logger, delivery_cache=OfficialVersionDeliveryCache(cache))
 
         admit_binding: Optional[Callable[[Tuple[str, Tuple[str, bytes]]], Any]] = None
         if token is not None:
@@ -247,9 +247,7 @@ def _cached_plan_read(
         entry.data_bytes,
         snapshot=None,
         as_of_text=as_of_text,
-        issue_snapshot=lambda: issue_read_facts_text(
-            entry.scope_text, entry.state_fingerprint, as_of=as_of_text
-        ),
+        issue_snapshot=lambda: issue_read_facts_text(entry.scope_text, entry.state_fingerprint, as_of=as_of_text),
         byte_limit=MAX_WINDOW_RESPONSE_BYTES,
         too_large_message=_TOO_LARGE_MESSAGE,
     )
@@ -261,7 +259,9 @@ def _cursor(scope_dict):
     if token is None:
         return None, snapshot
     try:
-        payload = resolve_public_token(_CURSOR_SCOPE, token, message="翻页位置已失效，请回到第 1 页重新查询。", field="cursor")
+        payload = resolve_public_token(
+            _CURSOR_SCOPE, token, message="翻页位置已失效，请回到第 1 页重新查询。", field="cursor"
+        )
     except ValidationError as exc:
         raise WorkbenchCommandRejected("snapshot_stale", "翻页位置已失效，请回到第 1 页重新查询。") from exc
     if payload["scope"] != scope_dict or (snapshot is not None and snapshot != payload["snapshot_ref"]):
@@ -274,7 +274,9 @@ def plan_list():
     _arguments(("collection", "size", "cursor", "snapshot_ref"))
     size = request.args.get("size", "20")
     if re.fullmatch(r"[1-9][0-9]?", size) is None:
-        raise WorkbenchCommandRejected("invalid_input", "每页数量要填 1 至 50 的整数，列表没有变化。请回到第 1 页重新查询。", 400)
+        raise WorkbenchCommandRejected(
+            "invalid_input", "每页数量要填 1 至 50 的整数，列表没有变化。请回到第 1 页重新查询。", 400
+        )
     scope = PlanCatalogScope(request.args.get("collection", "history"), int(size))
     scope_dict = scope.scope()
     seek, token = _cursor(scope_dict)
@@ -292,7 +294,9 @@ def plan_list():
         data["page"]["next_cursor"] = None
         if next_seek is not None:
             binding = {"scope": scope_dict, "snapshot_ref": snapshot["snapshot_ref"], "seek": next_seek}
-            data["page"]["next_cursor"] = issue_public_token(_CURSOR_SCOPE, binding, key=(snapshot["snapshot_ref"], next_seek), ttl_seconds=PLAN_READ_TTL_SECONDS)
+            data["page"]["next_cursor"] = issue_public_token(
+                _CURSOR_SCOPE, binding, key=(snapshot["snapshot_ref"], next_seek), ttl_seconds=PLAN_READ_TTL_SECONDS
+            )
     return _response(data, snapshot)
 
 
@@ -328,9 +332,7 @@ def plan_baseline(plan_ref):
         scope,
         (scope.plan_ref, scope.range_start, scope.range_end, page, size),
         token=token,
-        load_fn=lambda reader, context, _window_index: reader.baseline_comparison(
-            context, scope, page=page, size=size
-        ),
+        load_fn=lambda reader, context, _window_index: reader.baseline_comparison(context, scope, page=page, size=size),
     )
 
 
@@ -396,7 +398,9 @@ def plan_export(plan_ref):
     _arguments(("format", "range_start", "range_end", "snapshot_ref"))
     fmt, token = request.args.get("format"), request.args.get("snapshot_ref")
     if fmt not in ("csv", "xlsx") or not token:
-        raise WorkbenchCommandRejected("invalid_input", "没有选好导出格式，或数据已更新，没有开始下载。请点「刷新」后重新点「导出计划」。", 400)
+        raise WorkbenchCommandRejected(
+            "invalid_input", "没有选好导出格式，或数据已更新，没有开始下载。请点「刷新」后重新点「导出计划」。", 400
+        )
     scope = PlanReadScope(plan_ref, request.args.get("range_start"), request.args.get("range_end"))
     resolve_plan_version(g.db, scope.plan_ref, logger=current_app.logger)
     scope_text = content_text(scope.scope())
@@ -415,8 +419,13 @@ def plan_export(plan_ref):
             loaded = reader.export_workspace(context, scope)
         data = loaded.project()
     download = write_plan_export(data, snapshot, fmt)
-    response = send_file(BytesIO(download.content), mimetype=download.mime_type, as_attachment=True,
-                         download_name=download.filename, max_age=0)
+    response = send_file(
+        BytesIO(download.content),
+        mimetype=download.mime_type,
+        as_attachment=True,
+        download_name=download.filename,
+        max_age=0,
+    )
     response.headers["X-Workbench-Row-Count"] = str(download.row_count)
     response.headers["X-Workbench-Snapshot-Ref"] = snapshot["snapshot_ref"]
     response.headers["X-Workbench-Plan-Ref"] = scope.plan_ref
@@ -425,7 +434,9 @@ def plan_export(plan_ref):
 
 def register_plan_read_routes(bp):
     bp.add_url_rule("/api/workbench/v1/plans", view_func=plan_list, methods=["GET"])
-    bp.add_url_rule("/api/workbench/v1/plans/<plan_ref>", endpoint="plan_detail", view_func=plan_workspace, methods=["GET"])
+    bp.add_url_rule(
+        "/api/workbench/v1/plans/<plan_ref>", endpoint="plan_detail", view_func=plan_workspace, methods=["GET"]
+    )
     bp.add_url_rule("/api/workbench/v1/plans/<plan_ref>/workspace", view_func=plan_workspace, methods=["GET"])
     bp.add_url_rule("/api/workbench/v1/plans/<plan_ref>/tasks", view_func=plan_tasks, methods=["GET"])
     bp.add_url_rule("/api/workbench/v1/plans/<plan_ref>/gantt-graph", view_func=plan_gantt_graph, methods=["GET"])

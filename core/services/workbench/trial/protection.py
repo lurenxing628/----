@@ -71,9 +71,7 @@ def prepare_frozen_arrangements(active_rows, live, *, hold: HoldWindowSpec) -> R
     facts = live["preflight_facts"]
     batches_by_id = live["capture"].index("Batches", "batch_id")
     pinned_batch_ids = frozenset(
-        batch_id
-        for batch_id in live["chassis"].batch_ids
-        if batches_by_id[batch_id]["pinned"]
+        batch_id for batch_id in live["chassis"].batch_ids if batches_by_id[batch_id]["pinned"]
     )
     if hold.mode != "default":
         hold_bounds = hold.bounds
@@ -96,9 +94,7 @@ def prepare_frozen_arrangements(active_rows, live, *, hold: HoldWindowSpec) -> R
     if hold_bounds is not None and window_basis is not None:
         op_refs = facts.operation_refs
         window_rows_by_op_id: Optional[Dict[int, Mapping[str, Any]]] = {
-            op.id: window_basis[op_refs[op.id]]
-            for op in operations
-            if op_refs[op.id] in window_basis
+            op.id: window_basis[op_refs[op.id]] for op in operations if op_refs[op.id] in window_basis
         }
     else:
         window_rows_by_op_id = None
@@ -146,8 +142,10 @@ def pinned_issue(row, seed, *, changed):
 def keeps_frozen(row, seed, span):
     """Whether the row still holds the frozen arrangement; ``span`` is its admitted current interval."""
     current = row["current"]
-    return ((current["machine_id"], current["operator_id"]) == (seed["machine_id"], seed["operator_id"])
-            and span == (seed["start_time"], seed["end_time"]))
+    return (current["machine_id"], current["operator_id"]) == (seed["machine_id"], seed["operator_id"]) and span == (
+        seed["start_time"],
+        seed["end_time"],
+    )
 
 
 def kept_hold_arrangements(
@@ -239,6 +237,8 @@ def member_left_issue(code, task_ref):
     """Why the row ``task_ref`` holds no current work: out of the trial since the draft was created
     (``TrialOrigin.exit_reasons``), or its operation deleted or replaced since (``IDENTITY_CHANGED``)."""
     return issue(*_EXITED[code], task_ref)
+
+
 _EXECUTION_UNPROVEN = ("execution_unproven", "这道工序的报工记录有问题，不能用试调改安排。请到现场记录核对后重试。")
 _EXECUTION_PROTECTED = ("execution_protected", "这道工序已经开工、报工或完工，不能用试调改安排。")
 _EXECUTION_CONTINUATION = ("execution_protected", "这道工序正在连续占机到预计完工，不能用试调改安排。")
@@ -328,6 +328,7 @@ class TrialProtection:
     def _pinned(self, row):
         pinned_seed = self.pinned.get(row["original"]["operation"]["id"])
         return pinned_issue(row, pinned_seed, changed=False) if pinned_seed is not None else None
+
     def _execution(self, row):
         """A row the source or its draft fixed at completed actuals no longer stands once that completion is not the
         live one (the draft's verdict is ``TrialLiveWork.standing_completions``); a row fixed at its merged external
@@ -363,9 +364,8 @@ class TrialProtection:
             )
         fact = self.dispositions.get(op_id)
         fact_kind = None if fact is None else fact.disposition_kind
-        if (
-            (anchor_is_continuation and fact_kind != "continuation")
-            or (source_is_continuation and fact_kind not in ("continuation", "paused"))
+        if (anchor_is_continuation and fact_kind != "continuation") or (
+            source_is_continuation and fact_kind not in ("continuation", "paused")
         ):
             return issue(
                 "scenario_execution_anchor_outdated",

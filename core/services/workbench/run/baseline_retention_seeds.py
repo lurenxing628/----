@@ -27,15 +27,17 @@ def materialize_baseline_retention_seeds(
     for oid in selected_op_ids:
         row = plan_rows[oid]
         start, end = row_interval(row)
-        results.append({
-            "op_id": oid,
-            "machine_id": row["machine_id"],
-            "operator_id": row["operator_id"],
-            "start_time": start,
-            "end_time": end,
-            "source": op_by_id[oid].source,
-            "seed_source": seed_source,
-        })
+        results.append(
+            {
+                "op_id": oid,
+                "machine_id": row["machine_id"],
+                "operator_id": row["operator_id"],
+                "start_time": start,
+                "end_time": end,
+                "source": op_by_id[oid].source,
+                "seed_source": seed_source,
+            }
+        )
     results.sort(key=lambda item: (item["start_time"], item["op_id"]))
     return results
 
@@ -71,8 +73,4 @@ def select_baseline_fill_op_ids(
     """底盘保留选择规则：硬底之外、非暂停且在上一版在用底盘排程行里有原安排的全部可释放老工序。"""
     if not to_schedule_operations or not plan_rows:
         return frozenset()
-    return frozenset(
-        op.id
-        for op in to_schedule_operations
-        if op.id in plan_rows and op.id not in paused_op_ids
-    )
+    return frozenset(op.id for op in to_schedule_operations if op.id in plan_rows and op.id not in paused_op_ids)

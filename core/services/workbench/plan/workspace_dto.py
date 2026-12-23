@@ -43,8 +43,9 @@ class _CapacityFrame:
     ``detailed`` asks for the calendar's windows and every occupancy segment (the capacity page), else only the
     multi-operation segments (the workspace summary). Other contributors may join ``frame`` before it runs."""
 
-    def __init__(self, calendar: PlanCalendarRead, *, selected: SelectedPlanContext, occupancy: VersionOccupancy,
-                 detailed: bool) -> None:
+    def __init__(
+        self, calendar: PlanCalendarRead, *, selected: SelectedPlanContext, occupancy: VersionOccupancy, detailed: bool
+    ) -> None:
         self.calendar, self.selected, self.occupancy, self.detailed = calendar, selected, occupancy, detailed
         self.frame = ProjectFrame(calendar.ids["machine"], calendar.ids["operator"])
         self.frame.calendar(
@@ -56,20 +57,28 @@ class _CapacityFrame:
         self.queries = plan_calendar_queries(self.days, calendar, selected=selected)
         if self.queries is not None:
             self.days.submit(need_pieces=detailed, need_owned=False)
-        self.plan_occupancy = PlanOccupancy(self.frame, selected=selected, occupancy=occupancy,
-                                            sources=calendar.rows, include_segments=detailed)
+        self.plan_occupancy = PlanOccupancy(
+            self.frame, selected=selected, occupancy=occupancy, sources=calendar.rows, include_segments=detailed
+        )
 
     def dtos(self, response: ProjectResponse, *, scope, resources) -> _Capacity:
         """The calendar and occupancy DTOs from the response of ``frame``."""
         calendar_dto, calendar_facts = plan_calendar_dto(
-            self.calendar, self.queries, self.days.decode(response), scope=scope, resources=resources,
-            selected=self.selected, occupancy=self.occupancy, include_windows=self.detailed,
+            self.calendar,
+            self.queries,
+            self.days.decode(response),
+            scope=scope,
+            resources=resources,
+            selected=self.selected,
+            occupancy=self.occupancy,
+            include_windows=self.detailed,
         )
         return calendar_dto, self.plan_occupancy.dto(response, calendar_facts, scope=scope)
 
 
-def plan_capacity_projections(calendar: PlanCalendarRead, *, scope, resources, selected: SelectedPlanContext,
-                              occupancy: VersionOccupancy) -> _Capacity:
+def plan_capacity_projections(
+    calendar: PlanCalendarRead, *, scope, resources, selected: SelectedPlanContext, occupancy: VersionOccupancy
+) -> _Capacity:
     """The selection's calendar and occupancy DTOs from one kernel frame of their own (``_CapacityFrame``)."""
     capacity = _CapacityFrame(calendar, selected=selected, occupancy=occupancy, detailed=True)
     return capacity.dtos(capacity.frame.run(), scope=scope, resources=resources)

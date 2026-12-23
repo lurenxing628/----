@@ -50,8 +50,7 @@ _PRESCRIPTION_SUFFIX: Dict[str, Tuple[str, str]] = {
         "禁止手填字节估算常数、用包装函数绕过或将裸 dict/list 塞入长期缓存",
     ),
     RULE_CACHE_02: (
-        "已编码响应直接用 len(bytes)，结构化读模型走有界快照槽 "
-        "CachedValue.structured_snapshot 或 wave_only",
+        "已编码响应直接用 len(bytes)，结构化读模型走有界快照槽 CachedValue.structured_snapshot 或 wave_only",
         "禁止在路由、读模型构造器或辅助函数中反射遍历对象图或手搓内存会计",
     ),
 }

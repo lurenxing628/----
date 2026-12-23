@@ -145,6 +145,7 @@ _RULES = {code: name for name, code in DISPATCH_RULE_CODES.items()}
 # ---------------------------------------------------------------------------------------------------------------------
 # 解码
 
+
 def _wide(hi: int, lo: int) -> int:
     return (hi << 64) | lo
 
@@ -163,16 +164,24 @@ def _origin(card: wire_codec.SolveCardRow) -> SolveOrigin:
             if card.atc_k_num != 2 * card.atc_k_den:
                 rule = f"atc:k={card.atc_k_num / card.atc_k_den!r}"
     return SolveOrigin(
-        _OBJECTIVES[card.origin_objective], SOLVE_STAGE_CODES[card.origin_stage], _STRATEGIES[card.sort_strategy],
-        _DISPATCH_MODES[card.dispatch_mode], rule,
+        _OBJECTIVES[card.origin_objective],
+        SOLVE_STAGE_CODES[card.origin_stage],
+        _STRATEGIES[card.sort_strategy],
+        _DISPATCH_MODES[card.dispatch_mode],
+        rule,
     )
 
 
 def _rejection(row: wire_codec.SolveCardRejectionRow, op_ids: Sequence[int]) -> SolveRejection:
     code = row.code
     if code == wire_codec.SOLVE_REJECT_PRED_BLOCKED_BY_FIXED:
-        return SolveRejection(_REJECTION_CODES[code], op_ids[row.op_idx], op_ids[row.succ_op_idx],
-                              us_to_datetime(row.succ_start_us), _FIXED_BASES[row.succ_basis])
+        return SolveRejection(
+            _REJECTION_CODES[code],
+            op_ids[row.op_idx],
+            op_ids[row.succ_op_idx],
+            us_to_datetime(row.succ_start_us),
+            _FIXED_BASES[row.succ_basis],
+        )
     if code == wire_codec.SOLVE_REJECT_POINT_DURATION_NONZERO:
         return SolveRejection(_REJECTION_CODES[code], op_ids[row.op_idx], None, None, None)
     return SolveRejection(_REJECTION_CODES[code], None, None, None, None)
@@ -181,16 +190,18 @@ def _rejection(row: wire_codec.SolveCardRejectionRow, op_ids: Sequence[int]) -> 
 def _held_issue(row: wire_codec.HeldIssueRow, directory: SolveDirectory) -> SolveSeedIssue:
     """A 卡 S0 问题：种子判定码原样交预检同一个复原函数；前道完工冲突的前道换成工序编号。"""
     related = directory.op_ids[row.related_op_idx] if row.code == wire_codec.PF_SEED_PREDECESSOR_FINISH else None
-    return SolveSeedIssue(directory.fill_op_ids[row.held_idx], row.code, row.gaps, related, row.pred_basis, row.at_us,
-                          row.until_us)
+    return SolveSeedIssue(
+        directory.fill_op_ids[row.held_idx], row.code, row.gaps, related, row.pred_basis, row.at_us, row.until_us
+    )
 
 
 def _fill_issue(row: wire_codec.SolveFillIssueRow, directory: SolveDirectory) -> SolveHeldConflict:
     code, op_id = row.code, directory.fill_op_ids[row.fill_idx]
     if code in (wire_codec.SOLVE_FILL_EXECUTION_OVERLAP, wire_codec.SOLVE_FILL_CAPACITY_EXCEEDED):
         resources = directory.operators if row.is_operator else directory.machines
-        return SolveHeldConflict(op_id, _HELD_CONFLICT_CODES[code], (row.is_operator, resources[row.resource_idx]),
-                                 row.at_us, row.until_us)
+        return SolveHeldConflict(
+            op_id, _HELD_CONFLICT_CODES[code], (row.is_operator, resources[row.resource_idx]), row.at_us, row.until_us
+        )
     return SolveHeldConflict(op_id, _HELD_CONFLICT_CODES[code], None, None, None)
 
 
@@ -204,44 +215,72 @@ def _cards(response: wire_codec.SolveResponse, directory: SolveDirectory) -> Tup
         plan = None
         if card.pub_status == wire_codec.SOLVE_PUB_VALID:
             plan = SolvePlan(
-                card.first_found_seq, _origin(card),
+                card.first_found_seq,
+                _origin(card),
                 SolveMetrics(
-                    _OBJECTIVE_SCOPES[card.completion_kind], card.failed_ops, card.overdue_count,
+                    _OBJECTIVE_SCOPES[card.completion_kind],
+                    card.failed_ops,
+                    card.overdue_count,
                     _wide(card.total_tardiness_hi, card.total_tardiness_lo),
-                    _wide(card.weighted_tardiness_hi, card.weighted_tardiness_lo), card.makespan_us,
+                    _wide(card.weighted_tardiness_hi, card.weighted_tardiness_lo),
+                    card.makespan_us,
                     card.changeover_count,
                 ),
                 SolveResourceFacts(
-                    card.makespan_internal_us, card.machine_used_count, card.operator_used_count,
-                    card.operator_used_capacity_total, card.machine_busy_us_total, card.operator_busy_us_total,
+                    card.makespan_internal_us,
+                    card.machine_used_count,
+                    card.operator_used_count,
+                    card.operator_used_capacity_total,
+                    card.machine_busy_us_total,
+                    card.operator_busy_us_total,
                     card.operator_effective_busy_us_total,
                 ),
                 tuple(directory.fill_op_ids[row.fill_idx] for row in islice(fills, card.fill_count)),
-                tuple(SolveRushBatch(directory.batch_ids[row.batch_idx], row.unknown)
-                      for row in islice(rushes, card.rush_count)),
-                tuple(SolveResult(op_ids[row.op_idx], machines[row.machine_idx] if row.has_machine else None,
-                                  operators[row.operator_idx] if row.has_operator else None,
-                                  us_to_datetime(row.start_us), us_to_datetime(row.end_us))
-                      for row in islice(results, card.result_count)),
+                tuple(
+                    SolveRushBatch(directory.batch_ids[row.batch_idx], row.unknown)
+                    for row in islice(rushes, card.rush_count)
+                ),
+                tuple(
+                    SolveResult(
+                        op_ids[row.op_idx],
+                        machines[row.machine_idx] if row.has_machine else None,
+                        operators[row.operator_idx] if row.has_operator else None,
+                        us_to_datetime(row.start_us),
+                        us_to_datetime(row.end_us),
+                    )
+                    for row in islice(results, card.result_count)
+                ),
             )
         card_failures = tuple(
-            SolveFailure(op_ids[row.op_idx], _FAILURE_CODES[row.code],
-                         _optional_at(row.has_estimated_end, row.estimated_end_us),
-                         op_ids[row.source_op_idx] if row.has_source_op else None)
+            SolveFailure(
+                op_ids[row.op_idx],
+                _FAILURE_CODES[row.code],
+                _optional_at(row.has_estimated_end, row.estimated_end_us),
+                op_ids[row.source_op_idx] if row.has_source_op else None,
+            )
             for row in islice(failures, card.failure_count)
         )
         card_pre = tuple(
-            SolvePreExclusion(op_ids[row.op_idx], _PRE_EXCLUSION_CODES[row.code],
-                              _optional_at(row.has_estimated_end, row.estimated_end_us),
-                              _optional_at(row.has_deadline, row.deadline_us),
-                              op_ids[row.root_op_idx] if row.has_root_op else None)
+            SolvePreExclusion(
+                op_ids[row.op_idx],
+                _PRE_EXCLUSION_CODES[row.code],
+                _optional_at(row.has_estimated_end, row.estimated_end_us),
+                _optional_at(row.has_deadline, row.deadline_us),
+                op_ids[row.root_op_idx] if row.has_root_op else None,
+            )
             for row in islice(pre_rows, card.pre_excluded_count)
         )
-        cards.append(SolveCard(
-            _CARD_ROLES[card.role], _CARD_ROLES[card.reused_from] if card.has_reused_from else None,
-            _CUT_STATUSES[card.cut_status], plan, card_failures, card_pre,
-            _rejection(next(rejections), op_ids) if card.has_rejection else None,
-        ))
+        cards.append(
+            SolveCard(
+                _CARD_ROLES[card.role],
+                _CARD_ROLES[card.reused_from] if card.has_reused_from else None,
+                _CUT_STATUSES[card.cut_status],
+                plan,
+                card_failures,
+                card_pre,
+                _rejection(next(rejections), op_ids) if card.has_rejection else None,
+            )
+        )
     return tuple(cards)
 
 
@@ -249,43 +288,70 @@ def _directions(response: wire_codec.SolveResponse) -> Tuple[SolveDirection, ...
     stages, points, scores = iter(response.proc_stages), iter(response.proc_points), iter(response.proc_point_scores)
     directions = []
     for row in response.proc_directions:
-        directions.append(SolveDirection(
-            _OBJECTIVES[row.objective], _DIRECTION_STATUSES[row.status], row.allotted_decodes, row.consumed_decodes,
-            row.first_improvement_seq if row.has_improvement else None,
-            row.last_improvement_seq if row.has_improvement else None,
-            row.winner_card_idx if row.has_winner else None, _WINNER_REASONS[row.winner_reason],
-            row.event_total_count,
-            tuple(SolveStageSpan(SOLVE_STAGE_CODES[stage.stage], stage.first_seq, stage.last_seq, stage.decodes,
-                                 stage.improvements) for stage in islice(stages, row.stage_count)),
-            tuple(SolveProcessPoint(
-                point.seq, SOLVE_STAGE_CODES[point.stage], _OBJECTIVES[point.origin_objective], point.scope_idx,
-                tuple(name for bit, name in _POINT_FLAGS if point.flags & bit),
-                tuple(_wide(score.hi, score.lo) for score in islice(scores, point.score_count)),
-            ) for point in islice(points, row.point_count)),
-        ))
+        directions.append(
+            SolveDirection(
+                _OBJECTIVES[row.objective],
+                _DIRECTION_STATUSES[row.status],
+                row.allotted_decodes,
+                row.consumed_decodes,
+                row.first_improvement_seq if row.has_improvement else None,
+                row.last_improvement_seq if row.has_improvement else None,
+                row.winner_card_idx if row.has_winner else None,
+                _WINNER_REASONS[row.winner_reason],
+                row.event_total_count,
+                tuple(
+                    SolveStageSpan(
+                        SOLVE_STAGE_CODES[stage.stage],
+                        stage.first_seq,
+                        stage.last_seq,
+                        stage.decodes,
+                        stage.improvements,
+                    )
+                    for stage in islice(stages, row.stage_count)
+                ),
+                tuple(
+                    SolveProcessPoint(
+                        point.seq,
+                        SOLVE_STAGE_CODES[point.stage],
+                        _OBJECTIVES[point.origin_objective],
+                        point.scope_idx,
+                        tuple(name for bit, name in _POINT_FLAGS if point.flags & bit),
+                        tuple(_wide(score.hi, score.lo) for score in islice(scores, point.score_count)),
+                    )
+                    for point in islice(points, row.point_count)
+                ),
+            )
+        )
     return tuple(directions)
 
 
 def _scopes(response: wire_codec.SolveResponse, directory: SolveDirectory) -> Tuple[SolveScope, ...]:
     ops, batches = iter(response.proc_scope_ops), iter(response.proc_scope_batches)
     return tuple(
-        SolveScope(_OBJECTIVE_SCOPES[row.objective_scope], row.components_known, row.is_complete,
-                   tuple(directory.op_ids[item.op_idx] for item in islice(ops, row.op_count)),
-                   tuple(directory.batch_ids[item.batch_idx] for item in islice(batches, row.batch_count)))
+        SolveScope(
+            _OBJECTIVE_SCOPES[row.objective_scope],
+            row.components_known,
+            row.is_complete,
+            tuple(directory.op_ids[item.op_idx] for item in islice(ops, row.op_count)),
+            tuple(directory.batch_ids[item.batch_idx] for item in islice(batches, row.batch_count)),
+        )
         for row in response.proc_scopes
     )
 
 
-def decode_solve_outcome(response: wire_codec.SolveResponse, directory: SolveDirectory, *,
-                         elapsed_us: int) -> SolveOutcome:
+def decode_solve_outcome(
+    response: wire_codec.SolveResponse, directory: SolveDirectory, *, elapsed_us: int
+) -> SolveOutcome:
     """终帧 ``response`` 按编码时的身份目录 ``directory`` 一次定型；``elapsed_us`` 是终帧观测的整次用时。"""
     return SolveOutcome(
         cards=_cards(response, directory),
         selected_card_index=response.selected_card_idx if response.has_selected_card else None,
         directions=_directions(response),
         scopes=_scopes(response, directory),
-        fill_issues=(*(_held_issue(row, directory) for row in response.held_issues),
-                     *(_fill_issue(row, directory) for row in response.solve_fill_issues)),
+        fill_issues=(
+            *(_held_issue(row, directory) for row in response.held_issues),
+            *(_fill_issue(row, directory) for row in response.solve_fill_issues),
+        ),
         budget_decodes=response.proc_budget_decodes,
         consumed_decodes=response.proc_consumed_decodes,
         reused_decodes=response.proc_reused_decodes,

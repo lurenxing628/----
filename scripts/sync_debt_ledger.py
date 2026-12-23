@@ -58,7 +58,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
     upsert_risk_parser = subparsers.add_parser("upsert-risk", help="新增或覆盖 accepted_risks 条目")
     upsert_risk_parser.add_argument("--id", required=True, help="风险 id")
-    upsert_risk_parser.add_argument("--entry-id", action="append", dest="entry_ids", required=True, help="引用的主条目 id，可重复传入")
+    upsert_risk_parser.add_argument(
+        "--entry-id", action="append", dest="entry_ids", required=True, help="引用的主条目 id，可重复传入"
+    )
     upsert_risk_parser.add_argument("--owner", required=True, help="责任人")
     upsert_risk_parser.add_argument("--reason", required=True, help="接受原因")
     upsert_risk_parser.add_argument("--review-after", required=True, help="复核时点")

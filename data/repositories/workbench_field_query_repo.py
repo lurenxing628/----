@@ -39,17 +39,26 @@ _LIVE_TASK_SOURCES = (
 )
 _ARCHIVED_TASK_SOURCES = "JOIN ScheduleVersionBatches vb ON vb.version = s.version AND vb.batch_id = s.batch_id"
 _EXEC_STATE_SQL = sql_execution_state_expr(
-    target_sql="ct.target_qty", rep_cnt_sql="ct.rep_cnt", known_qty_sql="ct.known_qty", unk_qty_sql="ct.unk_qty",
-    records_complete_sql="ct.records_complete", any_end_sql="ct.any_end",
+    target_sql="ct.target_qty",
+    rep_cnt_sql="ct.rep_cnt",
+    known_qty_sql="ct.known_qty",
+    unk_qty_sql="ct.unk_qty",
+    records_complete_sql="ct.records_complete",
+    any_end_sql="ct.any_end",
 )
 
 
 def _missing_report_fields_sql(external_sql: str) -> str:
     """有效报工 ``r`` 缺了它那道工序的必填项（``required_report_fields``）的条件；``external_sql`` 为真表示那道工序是外协。
     外协只看起止与数量，自制另要有效工时与实际设备人员。"""
-    return (" OR ".join("r." + key + " IS NULL" for key in required_report_fields("external"))
-            + " OR (NOT (" + external_sql + ") AND ("
-            + " OR ".join("r." + key + " IS NULL" for key in EXTERNAL_EXCLUDED_FIELDS) + "))")
+    return (
+        " OR ".join("r." + key + " IS NULL" for key in required_report_fields("external"))
+        + " OR (NOT ("
+        + external_sql
+        + ") AND ("
+        + " OR ".join("r." + key + " IS NULL" for key in EXTERNAL_EXCLUDED_FIELDS)
+        + "))"
+    )
 
 
 _TASK_MISSING_REPORT_FIELDS_SQL = _missing_report_fields_sql("evaluated_tasks.source = 'external'")
@@ -141,10 +150,20 @@ def _evaluated_cte_sql(
         params.append(task_ref)
     if archived:
         task_sources, source_sql, target_sql, part_name_sql, pinned_sql = (
-            _ARCHIVED_TASK_SOURCES, "s.source", _ARCHIVED_TARGET_QTY_SQL, "vb.part_name", "0")
+            _ARCHIVED_TASK_SOURCES,
+            "s.source",
+            _ARCHIVED_TARGET_QTY_SQL,
+            "vb.part_name",
+            "0",
+        )
     else:
         task_sources, source_sql, target_sql, part_name_sql, pinned_sql = (
-            _LIVE_TASK_SOURCES, "bo.source", _LIVE_TARGET_QTY_SQL, "pt.part_name", "b.pinned")
+            _LIVE_TASK_SOURCES,
+            "bo.source",
+            _LIVE_TARGET_QTY_SQL,
+            "pt.part_name",
+            "b.pinned",
+        )
     if finish_bounds_us is not None:
         clauses.append("p.end_us >= ? AND p.end_us <= ?")
         params.extend(finish_bounds_us)
@@ -188,8 +207,7 @@ def _evaluated_cte_sql(
         "LEFT JOIN Parts pt ON pt.part_no = b.part_no" if not archived and (include_page_columns or has_query) else ""
     )
     resource_search_joins = (
-        "LEFT JOIN machine_search pms ON pms.ref = pm_ref.ref "
-        "LEFT JOIN operator_search pos ON pos.ref = po_ref.ref"
+        "LEFT JOIN machine_search pms ON pms.ref = pm_ref.ref LEFT JOIN operator_search pos ON pos.ref = po_ref.ref"
         if has_query
         else ""
     )
@@ -404,9 +422,7 @@ class WorkbenchFieldQueryRepository(BaseRepository):
         """当前正式计划 ``version`` 下已结案退出的批次里，批次号在 ``batch_ids`` 之中、含搜索词 ``query``（不分大小写）
         的前 ``limit`` 批，按批次号。先用 ``NOT EXISTS`` 排除在用底盘批次再执行 ``aps_casefold`` 与台账聚合。
         每批带它最后一次排入的正式计划：(batch_id, last_version, last_plan_ref)。"""
-        clauses: List[str] = [
-            "NOT EXISTS (" + ACTIVE_CHASSIS_BATCH_IDS_SQL + " AND v.batch_id = b.batch_id)"
-        ]
+        clauses: List[str] = ["NOT EXISTS (" + ACTIVE_CHASSIS_BATCH_IDS_SQL + " AND v.batch_id = b.batch_id)"]
         params: List[Any] = [version]
         if batch_ids is not None:
             clauses.append("b.batch_id IN (SELECT value FROM json_each(?))")
@@ -538,9 +554,7 @@ class WorkbenchFieldQueryRepository(BaseRepository):
         )[0]
         return row["task_cnt"], row["template_row_sum"]
 
-    def incomplete_template_reports(
-        self, targets: Sequence[Tuple[str, int]]
-    ) -> Dict[str, List[Dict[str, Any]]]:
+    def incomplete_template_reports(self, targets: Sequence[Tuple[str, int]]) -> Dict[str, List[Dict[str, Any]]]:
         """按 idx_wb_exec_reports_active_op 精确读回待补齐有效报工，按 (recorded_at, report_no) 升序分组。"""
         rows = self.fetchall(
             f"""
@@ -588,8 +602,17 @@ class WorkbenchFieldQueryRepository(BaseRepository):
             archived=archived,
             incomplete_only=incomplete_only,
         )
-        columns = ["task_ref", "operation_ref", "batch_id", "piece_id", "seq", "op_type_name",
-                   "planned_machine_ref", "planned_operator_ref", "source"]
+        columns = [
+            "task_ref",
+            "operation_ref",
+            "batch_id",
+            "piece_id",
+            "seq",
+            "op_type_name",
+            "planned_machine_ref",
+            "planned_operator_ref",
+            "source",
+        ]
         if incomplete_only:
             columns += ["rep_cnt", "records_complete"]
         if archived:
@@ -625,11 +648,18 @@ class WorkbenchFieldQueryRepository(BaseRepository):
         """按 ``Schedule(task_ref)`` 唯一索引点查本页展示列，并严格按传入 ``task_refs`` 顺序返回。"""
         if archived:
             task_sources, source_sql, part_name_sql, pinned_sql, part_joins = (
-                _ARCHIVED_TASK_SOURCES, "s.source", "vb.part_name", "0", ""
+                _ARCHIVED_TASK_SOURCES,
+                "s.source",
+                "vb.part_name",
+                "0",
+                "",
             )
         else:
             task_sources, source_sql, part_name_sql, pinned_sql, part_joins = (
-                _LIVE_TASK_SOURCES, "bo.source", "pt.part_name", "b.pinned",
+                _LIVE_TASK_SOURCES,
+                "bo.source",
+                "pt.part_name",
+                "b.pinned",
                 "LEFT JOIN Parts pt ON pt.part_no = b.part_no",
             )
         return self.fetchall(

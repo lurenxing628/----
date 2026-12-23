@@ -92,7 +92,10 @@ class SlotWork(NamedTuple):
 
 
 def slot_work(
-    original: Mapping[str, Any], arrangement: Mapping[str, Any], operator_id: Optional[str], duration: Mapping[str, Any],
+    original: Mapping[str, Any],
+    arrangement: Mapping[str, Any],
+    operator_id: Optional[str],
+    duration: Mapping[str, Any],
 ) -> Union[SlotWork, WorkRejection]:
     """``duration``（``original_duration``）落在 ``arrangement`` 上要做的工：自制工序要有设备和人员，零标准工时只认零准备、
     零单件的真点事件，不成时交回拒绝值（``WorkRejection``）。``operator_id`` 是 ``arrangement`` 所选永久人员在现场的业务键，
@@ -195,14 +198,18 @@ def _forward(frame: EvalFrame, work: SlotWork, start_us: int) -> None:
 
 def _adjustment_row(frame: EvalFrame, adjustment: Adjustment, start_us: int) -> EvalAdjustmentRow:
     work = adjustment.work
-    return EvalAdjustmentRow(start_us, work.external, work.urgent, frame.operator_ref(work.operator_id)[1], work.work_us)
+    return EvalAdjustmentRow(
+        start_us, work.external, work.urgent, frame.operator_ref(work.operator_id)[1], work.work_us
+    )
 
 
 def _adjustment_rejection(adjustment: Adjustment, outcome: int) -> WorkbenchCommandRejected:
     """内核没能把 ``adjustment`` 落到真实日历上（``ADJUST_CALENDAR_UNPROVEN`` / ``ADJUST_POINT_CALENDAR_CONFLICT``）的拒绝。"""
     if outcome == ADJUST_POINT_CALENDAR_CONFLICT:
         return WorkbenchCommandRejected("point_calendar_conflict", _POINT_OFF_SHIFT, 422)
-    return WorkbenchCommandRejected("calendar_unproven", _UNPROVEN_POINT if adjustment.work.point else UNPROVEN_WORK, 422)
+    return WorkbenchCommandRejected(
+        "calendar_unproven", _UNPROVEN_POINT if adjustment.work.point else UNPROVEN_WORK, 422
+    )
 
 
 def _reject_cascade(batch_id: str, piece_id: Optional[str], seq: int, op_type_name: str, reason: str) -> NoReturn:
@@ -216,7 +223,9 @@ def _reject_cascade(batch_id: str, piece_id: Optional[str], seq: int, op_type_na
 
 
 def _batch_predecessors(
-    validator: TrialValidator, batch_id: str, row_refs: AbstractSet[str],
+    validator: TrialValidator,
+    batch_id: str,
+    row_refs: AbstractSet[str],
 ) -> Tuple[Mapping[str, Sequence[str]], Dict[str, datetime]]:
     """The batch's direct predecessor refs by operation ref and the confirmed finishes of its operations without an
     active row (``row_refs``): straight from the draft's rows of the batch, its retired ones included, when every
@@ -226,7 +235,8 @@ def _batch_predecessors(
     if all(origin.refs_by_op_id[op["id"]] in origin.arranged_refs for op in origin.operations[batch_id]):
         batch_preds: Mapping[str, Sequence[str]] = {
             row["operation_ref"]: row["original"]["predecessor_operation_refs"]
-            for row in validator.rows if row["original"]["batch"]["batch_id"] == batch_id
+            for row in validator.rows
+            if row["original"]["batch"]["batch_id"] == batch_id
         }
     else:
         batch_preds = source_predecessors_by_ref(origin, validator.source_predecessors, batch_id=batch_id)
@@ -239,7 +249,10 @@ def _admit_pushed(validator: TrialValidator, row: Dict[str, Any], facts: TrialRo
     current = row["current"]
     try:
         return validator.admit_adjustment(
-            row, machine_ref=current["machine_ref"], operator_ref=current["operator_ref"], start=None,
+            row,
+            machine_ref=current["machine_ref"],
+            operator_ref=current["operator_ref"],
+            start=None,
             original=(facts.original.span, facts.original.witness),
         )
     except WorkbenchCommandRejected as exc:
@@ -315,11 +328,17 @@ class _Cascade:
             else:
                 node = self.started.get(ref)
                 started = None if node is None else node.first_actual_start
-            ops.append(EvalCascadeOpRow(
-                group is not None, 0 if group is None else group, len(self.batch_preds[ref]),
-                outside is not None, 0 if outside is None else datetime_to_us(outside),
-                started is not None, 0 if started is None else datetime_to_us(started),
-            ))
+            ops.append(
+                EvalCascadeOpRow(
+                    group is not None,
+                    0 if group is None else group,
+                    len(self.batch_preds[ref]),
+                    outside is not None,
+                    0 if outside is None else datetime_to_us(outside),
+                    started is not None,
+                    0 if started is None else datetime_to_us(started),
+                )
+            )
         requested = cast(Adjustment, self.admissions[self.primary_idx]).arrangement
         current = self.primary_row["current"]
         return {
@@ -330,9 +349,8 @@ class _Cascade:
             "cascade_ops": ops,
             "cascade_preds": [EvalIndexRow(op_index[pred]) for ref in self.op_refs for pred in self.batch_preds[ref]],
             "cascade_primary_row": self.primary_idx,
-            "cascade_primary_unchanged": (requested["machine_ref"], requested["operator_ref"]) == (
-                current["machine_ref"], current["operator_ref"]
-            ),
+            "cascade_primary_unchanged": (requested["machine_ref"], requested["operator_ref"])
+            == (current["machine_ref"], current["operator_ref"]),
         }
 
     def _row(self, frame: EvalFrame, op_idx: int, row, admission) -> EvalCascadeRow:
@@ -350,18 +368,33 @@ class _Cascade:
         else:
             work = admission.work
             external, urgent, operator_idx, work_us = (
-                work.external, work.urgent, frame.operator_ref(work.operator_id)[1], work.work_us
+                work.external,
+                work.urgent,
+                frame.operator_ref(work.operator_id)[1],
+                work.work_us,
             )
         paused = self.validator.paused_remainders.get(row["operation_ref"])
         return EvalCascadeRow(
-            op_idx, datetime_to_us(span[0]), datetime_to_us(span[1]), datetime_to_us(finish),
-            datetime_to_us(settled_start), self.validator.check_protection(row) is not None, blocked,
-            external, urgent, operator_idx, work_us,
-            paused is not None, 0 if paused is None else datetime_to_us(paused.pause_release_at),
+            op_idx,
+            datetime_to_us(span[0]),
+            datetime_to_us(span[1]),
+            datetime_to_us(finish),
+            datetime_to_us(settled_start),
+            self.validator.check_protection(row) is not None,
+            blocked,
+            external,
+            urgent,
+            operator_idx,
+            work_us,
+            paused is not None,
+            0 if paused is None else datetime_to_us(paused.pause_release_at),
         )
 
     def outcome(
-        self, response: EvalResponse, primary_edited: EditedRow, edited: Dict[str, EditedRow],
+        self,
+        response: EvalResponse,
+        primary_edited: EditedRow,
+        edited: Dict[str, EditedRow],
     ) -> Tuple[Dict[str, Span], Tuple[ChangedRow, ...]]:
         """Every active row's current span after the cascade and the cascaded changes; each pushed row's
         ``EditedRow`` goes into ``edited``."""
@@ -409,7 +442,10 @@ def plan_edit(
         reject("task_not_in_draft", "这条工序不属于当前试调草稿，没有调整。请回到本草稿重新选择。", 404)
     # 先核被拖行的保护、资源与工时，被拒时其余行一行都不解析。
     primary = validator.admit_adjustment(
-        primary_row, machine_ref=intent.machine_ref, operator_ref=intent.operator_ref, start=intent.start,
+        primary_row,
+        machine_ref=intent.machine_ref,
+        operator_ref=intent.operator_ref,
+        start=intent.start,
         original=original_interval(primary_row),
     )
     cascade = _Cascade.admit(validator, primary_row, primary) if intent.cascade_downstream else None
@@ -425,7 +461,9 @@ def plan_edit(
             frame.cascade_from(start_us)
         cascade_fields = cascade.fields(frame)
     response = frame.run(
-        validator.calendar, adjustments=[_adjustment_row(frame, primary, start_us)], **cascade_fields,
+        validator.calendar,
+        adjustments=[_adjustment_row(frame, primary, start_us)],
+        **cascade_fields,
     )
     result = response.adjust_results[0]
     if result.outcome != ADJUST_APPLIED:
@@ -469,7 +507,8 @@ def replay_adjustments(validator: TrialValidator, adjustments: Sequence[Tuple[Ad
         wire_rows.append(_adjustment_row(frame, adjustment, start_us))
     response = frame.run(validator.calendar, adjustments=wire_rows)
     return [
-        adjustment.estimated(start, result) if result.outcome == ADJUST_APPLIED
+        adjustment.estimated(start, result)
+        if result.outcome == ADJUST_APPLIED
         else _adjustment_rejection(adjustment, result.outcome)
         for (adjustment, start), result in zip(adjustments, response.adjust_results)
     ]

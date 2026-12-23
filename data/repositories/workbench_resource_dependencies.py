@@ -12,26 +12,40 @@ class Dependency(NamedTuple):
 
 
 DEPENDENCIES = {
-    "op_type": (Dependency("machine_capabilities", "MachineOpTypes", "op_type_id"),
-                Dependency("skills", "OperatorSkill", "op_type_id"),
-                Dependency("supplier_capabilities", "WorkbenchSupplierOpTypes", "op_type_id"),
-                Dependency("part_operations", "PartOperations", "op_type_id"),
-                Dependency("batch_operations", "BatchOperations", "op_type_id")),
-    "machine": (Dependency("batch_operations", "BatchOperations", "machine_id"),
-                Dependency("schedule", "Schedule", "machine_id"),
-                Dependency("OperatorMachine.machine_id", "OperatorMachine", "machine_id"),
-                Dependency("MachineDowntimes.machine_id", "MachineDowntimes", "machine_id"),
-                Dependency("WorkbenchProductionReportRevisions.actual_machine_ref",
-                           "WorkbenchProductionReportRevisions", "actual_machine_ref")),
-    "operator": (Dependency("batch_operations", "BatchOperations", "operator_id"),
-                 Dependency("schedule", "Schedule", "operator_id"),
-                 Dependency("OperatorMachine.operator_id", "OperatorMachine", "operator_id"),
-                 Dependency("OperatorCalendar.operator_id", "OperatorCalendar", "operator_id"),
-                 Dependency("WorkbenchProductionReportRevisions.actual_operator_ref",
-                            "WorkbenchProductionReportRevisions", "actual_operator_ref")),
-    "supplier": (Dependency("part_operations", "PartOperations", "supplier_id"),
-                 Dependency("batch_operations", "BatchOperations", "supplier_id"),
-                 Dependency("external_groups", "ExternalGroups", "supplier_id")),
+    "op_type": (
+        Dependency("machine_capabilities", "MachineOpTypes", "op_type_id"),
+        Dependency("skills", "OperatorSkill", "op_type_id"),
+        Dependency("supplier_capabilities", "WorkbenchSupplierOpTypes", "op_type_id"),
+        Dependency("part_operations", "PartOperations", "op_type_id"),
+        Dependency("batch_operations", "BatchOperations", "op_type_id"),
+    ),
+    "machine": (
+        Dependency("batch_operations", "BatchOperations", "machine_id"),
+        Dependency("schedule", "Schedule", "machine_id"),
+        Dependency("OperatorMachine.machine_id", "OperatorMachine", "machine_id"),
+        Dependency("MachineDowntimes.machine_id", "MachineDowntimes", "machine_id"),
+        Dependency(
+            "WorkbenchProductionReportRevisions.actual_machine_ref",
+            "WorkbenchProductionReportRevisions",
+            "actual_machine_ref",
+        ),
+    ),
+    "operator": (
+        Dependency("batch_operations", "BatchOperations", "operator_id"),
+        Dependency("schedule", "Schedule", "operator_id"),
+        Dependency("OperatorMachine.operator_id", "OperatorMachine", "operator_id"),
+        Dependency("OperatorCalendar.operator_id", "OperatorCalendar", "operator_id"),
+        Dependency(
+            "WorkbenchProductionReportRevisions.actual_operator_ref",
+            "WorkbenchProductionReportRevisions",
+            "actual_operator_ref",
+        ),
+    ),
+    "supplier": (
+        Dependency("part_operations", "PartOperations", "supplier_id"),
+        Dependency("batch_operations", "BatchOperations", "supplier_id"),
+        Dependency("external_groups", "ExternalGroups", "supplier_id"),
+    ),
 }
 
 

@@ -82,8 +82,9 @@ class TemplateSourceFacts:
         for op in active_operations:
             if op["ext_group_id"] is not None:
                 members.setdefault(op["ext_group_id"], []).append(op)
-        self.group_issues = {key: external_group_issues(group, members.get(key, []))
-                             for key, group in self.groups.items()}
+        self.group_issues = {
+            key: external_group_issues(group, members.get(key, [])) for key, group in self.groups.items()
+        }
         self._supplier_facts = {}
 
     def group_of(self, op):
@@ -102,9 +103,11 @@ class TemplateSourceFacts:
             return cached
         supplier = self.suppliers[supplier_id]
         profile = self.profiles.get(supplier_id)
-        fact = {"status": supplier["status"],
-                "inactive_reason": profile["inactive_reason"] if profile else None,
-                "capable": op_type_id is not None and op_type_id in self.capabilities[supplier_id]}
+        fact = {
+            "status": supplier["status"],
+            "inactive_reason": profile["inactive_reason"] if profile else None,
+            "capable": op_type_id is not None and op_type_id in self.capabilities[supplier_id],
+        }
         self._supplier_facts[key] = fact
         return fact
 
@@ -154,8 +157,11 @@ class SupplierAvailability:
         type none serves has no key. A supplier without a profile has no inactive reason."""
         catalogs = self._read()
         reasons = {row["supplier_id"]: row["inactive_reason"] for row in catalogs["WorkbenchSupplierProfiles"]}
-        available = {row["supplier_id"] for row in catalogs["Suppliers"]
-                     if supplier_available(row["status"], reasons.get(row["supplier_id"]))}
+        available = {
+            row["supplier_id"]
+            for row in catalogs["Suppliers"]
+            if supplier_available(row["status"], reasons.get(row["supplier_id"]))
+        }
         candidates: Dict[str, List[str]] = defaultdict(list)
         for row in catalogs["WorkbenchSupplierOpTypes"]:
             if row["supplier_id"] in available:
@@ -175,10 +181,14 @@ class SupplierAvailability:
         if op["op_type_id"] is None:
             return _pending("op_type_required", "还没选定工种：请到归属页选定工种；工种还没登记的，先新增工种。", None)
         if op["source"] is None:
-            return _pending("source_choice_required", "待选自制或外协：这个工种自制、外协都可以，请到归属页选择。", None)
+            return _pending(
+                "source_choice_required", "待选自制或外协：这个工种自制、外协都可以，请到归属页选择。", None
+            )
         if op["source"] != "external" or op["supplier_id"] is not None:
             return None
         count = len(self.candidates_of(op["op_type_id"]))
         if count == 0:
-            return _pending("no_supplier_available", "暂无可用供应商承接：请先登记能承接这个工种的供应商，或改用其他工种。", 0)
+            return _pending(
+                "no_supplier_available", "暂无可用供应商承接：请先登记能承接这个工种的供应商，或改用其他工种。", 0
+            )
         return _pending("supplier_choice_required", f"待选供应商：有 {count} 家可选，请到归属页选择。", count)

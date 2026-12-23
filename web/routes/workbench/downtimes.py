@@ -44,20 +44,27 @@ def machine_downtime_command(ref, action):
         ticket.confirm(state)
         return state, row
 
-    return json_response(WorkbenchCommandService(g.db, current_app.logger).execute(
-        request_key=body["request_key"],
-        action=name,
-        context_ref=ref,
-        normalized_input=payload,
-        admit_ticket=lambda: admit_write_context(body["write_token"], ref, name),
-        guard=guard,
-        mutate=lambda checked: service.apply_normalized(ref, action, payload, checked[0], checked[1]),
-    ))
+    return json_response(
+        WorkbenchCommandService(g.db, current_app.logger).execute(
+            request_key=body["request_key"],
+            action=name,
+            context_ref=ref,
+            normalized_input=payload,
+            admit_ticket=lambda: admit_write_context(body["write_token"], ref, name),
+            guard=guard,
+            mutate=lambda checked: service.apply_normalized(ref, action, payload, checked[0], checked[1]),
+        )
+    )
 
 
 def register_downtime_routes(bp):
     base = "/api/workbench/v1/entities/machine/<ref>/downtimes"
     bp.add_url_rule(base, view_func=machine_downtimes, methods=["GET"])
     for action in ("create", "update", "cancel"):
-        bp.add_url_rule(base + "/" + action, endpoint="machine_downtime_" + action, view_func=machine_downtime_command,
-                        defaults={"action": action}, methods=["POST"])
+        bp.add_url_rule(
+            base + "/" + action,
+            endpoint="machine_downtime_" + action,
+            view_func=machine_downtime_command,
+            defaults={"action": action},
+            methods=["POST"],
+        )

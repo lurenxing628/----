@@ -18,7 +18,9 @@ from tools.quality_gate_shared import QualityGateError
 
 PATH = "web/bootstrap/content_sample.py"
 # 静默回退漂移报错的四段处方行：规则码、位置、事实、源头修法、禁止修法。
-SF_DRIFT_LINE = re.compile(r"\[SF-DRIFT\] (?P<place>[^｜]+)｜事实：(?P<fact>[^｜]+)｜源头修法：[^｜]+｜禁止修法：[^｜]+")
+SF_DRIFT_LINE = re.compile(
+    r"\[SF-DRIFT\] (?P<place>[^｜]+)｜事实：(?P<fact>[^｜]+)｜源头修法：[^｜]+｜禁止修法：[^｜]+"
+)
 
 
 def _write(root, rel_path, source):
@@ -28,13 +30,7 @@ def _write(root, rel_path, source):
 
 
 def _handler_source(message="before"):
-    return (
-        "def sample():\n"
-        "    try:\n"
-        "        work()\n"
-        "    except Exception:\n"
-        f"        logger.warning({message!r})\n"
-    )
+    return f"def sample():\n    try:\n        work()\n    except Exception:\n        logger.warning({message!r})\n"
 
 
 def _scan(root, source, rel_path=PATH):
@@ -188,7 +184,10 @@ def test_current_content_comparison_preserves_old_id_and_detects_literal_change(
     ledger_tools.save_ledger(ctx.ledger_path, stored)
     _stub_startup_samples(monkeypatch, 1)
     assert operations.validate_ledger_against_current_scan(ctx.repo_root, stored) == {"samples": {"count": 1}}
-    assert operations.refresh_auto_fields(ctx.repo_root, copy.deepcopy(stored))["accepted_risks"] == stored["accepted_risks"]
+    assert (
+        operations.refresh_auto_fields(ctx.repo_root, copy.deepcopy(stored))["accepted_risks"]
+        == stored["accepted_risks"]
+    )
     assert scan.run_strict_silent_fallback_gate(ctx, emit_json=False) == 0
 
     _write(tmp_path, PATH, _handler_source("after"))
@@ -214,7 +213,8 @@ _NEW_STARTUP_SWALLOW = "def other():\n    try:\n        work()\n    except Excep
 def _scan_new_startup_swallow(root):
     current = sorted(_scan(root, _handler_source("first") + "\n\n" + _NEW_STARTUP_SWALLOW), key=silent_entry_key)
     assert [(entry["symbol"], entry["fallback_kind"]) for entry in current] == [
-        ("other", "silent_swallow"), ("sample", "observable_degrade"),
+        ("other", "silent_swallow"),
+        ("sample", "observable_degrade"),
     ]
     return current
 
@@ -341,14 +341,38 @@ _IO_HANDLER = "    except Exception:\n        logger.warning('failed')\n"
             "        key = read_fixed_text(path).strip()\n        size = len(key)\n" + _IO_HANDLER,
             "broad_io_boundary",
         ),
-        ("import sys\n\ndef sample(text):\n    try:\n        print(text.strip(), file=sys.stderr)\n" + _IO_HANDLER, "broad_io_boundary"),
-        ("import os\n\ndef sample(pid):\n    try:\n        os.kill(pid, 0)\n        notify(pid)\n" + _IO_HANDLER, "observable_degrade"),
-        ("def sample(text):\n    try:\n        return int(text)\n    except Exception:\n        return 0\n", "silent_default_fallback"),
-        ("from app.helpers import write_fixed_text\n\ndef sample(path):\n    try:\n        write_fixed_text(path, '')\n" + _IO_HANDLER, "observable_degrade"),
-        ("from .safe_files import write_fixed_text\n\ndef sample(path):\n    try:\n        write_fixed_text(path, '')\n" + _IO_HANDLER, "observable_degrade"),
+        (
+            "import sys\n\ndef sample(text):\n    try:\n        print(text.strip(), file=sys.stderr)\n" + _IO_HANDLER,
+            "broad_io_boundary",
+        ),
+        (
+            "import os\n\ndef sample(pid):\n    try:\n        os.kill(pid, 0)\n        notify(pid)\n" + _IO_HANDLER,
+            "observable_degrade",
+        ),
+        (
+            "def sample(text):\n    try:\n        return int(text)\n    except Exception:\n        return 0\n",
+            "silent_default_fallback",
+        ),
+        (
+            "from app.helpers import write_fixed_text\n\ndef sample(path):\n    try:\n        write_fixed_text(path, '')\n"
+            + _IO_HANDLER,
+            "observable_degrade",
+        ),
+        (
+            "from .safe_files import write_fixed_text\n\ndef sample(path):\n    try:\n        write_fixed_text(path, '')\n"
+            + _IO_HANDLER,
+            "observable_degrade",
+        ),
     ],
-    ids=["stdlib-io", "project-io-wrapper-and-pure-conversions", "builtin-io-and-local-value-method",
-         "business-call-mixed-in", "no-io-call", "same-name-other-module", "same-name-relative-sibling"],
+    ids=[
+        "stdlib-io",
+        "project-io-wrapper-and-pure-conversions",
+        "builtin-io-and-local-value-method",
+        "business-call-mixed-in",
+        "no-io-call",
+        "same-name-other-module",
+        "same-name-relative-sibling",
+    ],
 )
 def test_broad_io_boundary_requires_every_try_call_resolved_to_io_or_pure_conversion(tmp_path, source, expected_kind):
     assert _kinds(tmp_path, source) == [(1, expected_kind)]
@@ -366,12 +390,12 @@ def test_startup_baseline_rejects_new_broad_io_entry_and_rebases_existing_one(tm
         operations.refresh_scan_startup_baseline(root, ledger_tools.default_ledger())
     stored = _ledger(existing)
     refreshed = operations.refresh_scan_startup_baseline(root, copy.deepcopy(stored))["silent_fallback"]["entries"]
-    assert [(entry["id"], entry["fallback_kind"]) for entry in refreshed] == [("fallback:permanent-id", "broad_io_boundary")]
+    assert [(entry["id"], entry["fallback_kind"]) for entry in refreshed] == [
+        ("fallback:permanent-id", "broad_io_boundary")
+    ]
 
 
-_DEGRADE_WITH_DEFAULT = (
-    "def sample():\n    try:\n        work()\n    except Exception:\n        logger.warning('failed')\n        return None\n"
-)
+_DEGRADE_WITH_DEFAULT = "def sample():\n    try:\n        work()\n    except Exception:\n        logger.warning('failed')\n        return None\n"
 
 
 def test_kind_change_with_unchanged_handler_is_not_auto_aligned_and_needs_explicit_rebuild(tmp_path, monkeypatch):
@@ -382,14 +406,18 @@ def test_kind_change_with_unchanged_handler_is_not_auto_aligned_and_needs_explic
     stored = _ledger(dict(build_silent_entry(current, source="baseline_scan"), fallback_kind="silent_default_fallback"))
     ledger_tools.save_ledger(ctx.ledger_path, stored)
 
-    assert _drift_from_both_entries(ctx, stored) == [(
-        f"{PATH}:{current['line_start']}",
-        f"fallback_kind drift：{current['id']} 当前分类为 observable_degrade，台账登记为 silent_default_fallback",
-    )]
+    assert _drift_from_both_entries(ctx, stored) == [
+        (
+            f"{PATH}:{current['line_start']}",
+            f"fallback_kind drift：{current['id']} 当前分类为 observable_degrade，台账登记为 silent_default_fallback",
+        )
+    ]
     with pytest.raises(QualityGateError, match="自动对齐被拒绝.*silent_default_fallback->observable_degrade"):
         operations.refresh_auto_fields(ctx.repo_root, copy.deepcopy(stored))
 
-    rebuilt = operations.refresh_scan_startup_baseline(ctx.repo_root, copy.deepcopy(stored))["silent_fallback"]["entries"]
+    rebuilt = operations.refresh_scan_startup_baseline(ctx.repo_root, copy.deepcopy(stored))["silent_fallback"][
+        "entries"
+    ]
     assert [(entry["id"], entry["fallback_kind"]) for entry in rebuilt] == [(current["id"], "observable_degrade")]
 
 
@@ -404,9 +432,9 @@ def _legacy_scan(root):
 def test_architecture_view_marks_non_startup_legacy_swallow_without_rewriting_scan_entries(tmp_path):
     scanned = _legacy_scan(tmp_path)
 
-    assert [entry["fallback_kind"] for entry in operations.architecture_silent_scan_entries(str(tmp_path), [_LEGACY_PATH])] == [
-        "silent_swallow"
-    ]
+    assert [
+        entry["fallback_kind"] for entry in operations.architecture_silent_scan_entries(str(tmp_path), [_LEGACY_PATH])
+    ] == ["silent_swallow"]
     assert [entry["fallback_kind"] for entry in scanned] == ["cleanup_best_effort"]
 
 
@@ -442,10 +470,7 @@ def test_check_auto_refresh_and_strict_gate_compare_through_one_scope_view(tmp_p
 
 def _group_source(messages):
     return "def sample():\n" + "".join(
-        "    try:\n"
-        f"        work_{index}()\n"
-        "    except Exception:\n"
-        f"        logger.warning({message!r})\n"
+        f"    try:\n        work_{index}()\n    except Exception:\n        logger.warning({message!r})\n"
         for index, message in enumerate(messages)
     )
 
@@ -461,10 +486,16 @@ def _group_ledger(entries, *, risk_entry_ids=()):
         for index, entry in enumerate(entries)
     ]
     if risk_entry_ids:
-        ledger["accepted_risks"] = [{
-            "id": "risk:sample", "entry_ids": list(risk_entry_ids), "owner": "reviewer",
-            "reason": "保留已登记目标机复测责任", "review_after": "2026-12-01", "exit_condition": "目标机完成复测",
-        }]
+        ledger["accepted_risks"] = [
+            {
+                "id": "risk:sample",
+                "entry_ids": list(risk_entry_ids),
+                "owner": "reviewer",
+                "reason": "保留已登记目标机复测责任",
+                "review_after": "2026-12-01",
+                "exit_condition": "目标机完成复测",
+            }
+        ]
     return ledger
 
 
@@ -481,7 +512,8 @@ def test_deleted_handler_retires_its_entry_and_shifts_survivor_ordinals(tmp_path
     entries = _refresh_against(tmp_path, copy.deepcopy(stored), ["b", "c"])["silent_fallback"]["entries"]
 
     assert [(entry["id"], entry["except_ordinal"]) for entry in entries] == [
-        ("fallback:sample-1", 1), ("fallback:sample-2", 2),
+        ("fallback:sample-1", 1),
+        ("fallback:sample-2", 2),
     ]
     assert [entry["handler_context"] for entry in entries] == [item["handler_context"] for item in current]
 
@@ -496,13 +528,19 @@ def test_whole_file_deletion_lets_refresh_retire_entries_and_marking_fixed_proce
     (tmp_path / PATH).unlink()
 
     marked = operations.set_entry_fields(
-        ctx.repo_root, ledger_tools.load_ledger(ctx.ledger_path), "fallback:sample-0", {"status": "fixed"},
+        ctx.repo_root,
+        ledger_tools.load_ledger(ctx.ledger_path),
+        "fallback:sample-0",
+        {"status": "fixed"},
     )
     assert [(entry["id"], entry["status"]) for entry in marked["silent_fallback"]["entries"]] == [
-        ("fallback:sample-0", "fixed"), ("fallback:sample-1", "open"),
+        ("fallback:sample-0", "fixed"),
+        ("fallback:sample-1", "open"),
     ]
     ledger_tools.save_ledger(ctx.ledger_path, marked)
-    refreshed = operations.refresh_auto_fields(ctx.repo_root, ledger_tools.load_ledger_unvalidated(ctx.ledger_path, required=True))
+    refreshed = operations.refresh_auto_fields(
+        ctx.repo_root, ledger_tools.load_ledger_unvalidated(ctx.ledger_path, required=True)
+    )
     assert refreshed["silent_fallback"]["entries"] == []
 
 
@@ -523,14 +561,16 @@ def test_deletion_alignment_rejects_changed_survivor_ambiguous_group_and_accepte
 
 def _branchy_body(indent, subject, branch_count=16):
     """branch_count 个 if 分支，radon 复杂度为 branch_count + 1（默认 17）。"""
-    branches = "".join(f"{indent}if {subject} == {index}:\n{indent}    return {index}\n" for index in range(branch_count))
+    branches = "".join(
+        f"{indent}if {subject} == {index}:\n{indent}    return {index}\n" for index in range(branch_count)
+    )
     return branches + f"{indent}return -1\n"
 
 
 _CLASS_SOURCES = {
-    "A": "class A:\n    def shared(self, x):\n" + _branchy_body("        ", "x") + "".join(
-        f"    def trivial_{index}(self):\n        return {index}\n" for index in range(5)
-    ),
+    "A": "class A:\n    def shared(self, x):\n"
+    + _branchy_body("        ", "x")
+    + "".join(f"    def trivial_{index}(self):\n        return {index}\n" for index in range(5)),
     "B": "class B:\n    def shared(self, x):\n        return x\n",
 }
 
@@ -545,7 +585,8 @@ def test_complexity_identity_keeps_same_named_methods_of_different_classes(tmp_p
     root = str(tmp_path)
 
     complexity_map = architecture_scan_cache.aggregate_architecture_scan(
-        architecture_scan_cache.scan_files_with_cache(root, [PATH], fact_kinds=("complexity",)), include_all_complexity=True
+        architecture_scan_cache.scan_files_with_cache(root, [PATH], fact_kinds=("complexity",)),
+        include_all_complexity=True,
     )["complexity_map"]
     assert complexity_map[f"{PATH}:A.shared"]["current_value"] == 17
     assert complexity_map[f"{PATH}:B.shared"]["current_value"] == 1
@@ -560,7 +601,8 @@ def test_complexity_identity_keeps_same_named_methods_of_different_classes(tmp_p
     ("source", "expected_key"),
     [
         (
-            "class C:\n    @property\n    def value(self):\n" + _branchy_body("        ", "self.x")
+            "class C:\n    @property\n    def value(self):\n"
+            + _branchy_body("        ", "self.x")
             + "    @value.setter\n    def value(self, x):\n        self.x = x\n",
             "C.value",
         ),
@@ -698,6 +740,8 @@ def test_validate_startup_samples_matches_by_except_ordinal_independent_of_line_
     with pytest.raises(QualityGateError, match="未命中样本"):
         primitives.validate_startup_samples(wrong_ordinal)
 
-    wrong_kind = [dict(entry, fallback_kind="silent_swallow") if idx == 0 else entry for idx, entry in enumerate(entries)]
+    wrong_kind = [
+        dict(entry, fallback_kind="silent_swallow") if idx == 0 else entry for idx, entry in enumerate(entries)
+    ]
     with pytest.raises(QualityGateError, match="样本分类不匹配"):
         primitives.validate_startup_samples(wrong_kind)

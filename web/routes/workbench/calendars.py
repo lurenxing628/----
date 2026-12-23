@@ -47,8 +47,12 @@ def _service():
 
 
 def _month_input():
-    return calendar_month_query(single_value_arguments(
-        {"year", "month", "snapshot_ref"}, message="工作日历的查询条件有重复或不支持的项，当前月份没有变化。请刷新页面后重新选择月份。"))
+    return calendar_month_query(
+        single_value_arguments(
+            {"year", "month", "snapshot_ref"},
+            message="工作日历的查询条件有重复或不支持的项，当前月份没有变化。请刷新页面后重新选择月份。",
+        )
+    )
 
 
 def _day_subject(day):
@@ -63,17 +67,23 @@ def calendar_month():
     domain = _service()
     with TransactionManager(g.db).transaction():
         revisions = read_source_revisions(g.db, CALENDAR_SOURCE_KEYS)
-        snapshot = bind_read_snapshot({"kind": "calendar", **values}, revisions, token, as_of=as_of,
-                                      binding=read_binding)
+        snapshot = bind_read_snapshot(
+            {"kind": "calendar", **values}, revisions, token, as_of=as_of, binding=read_binding
+        )
         reading = domain.month_reading(**values)
     month = domain.month(reading, as_of=as_of)
     days = []
     for day in month["days"]:
         state = calendar_snapshot(day)
         public = {**calendar_day(state), **{key: day[key] for key in ("day", "weekday", "is_weekend", "is_today")}}
-        public["write_context"] = issue_write_context(_day_subject(day["date"]), ["calendar.upsert", "calendar.delete"], state)
+        public["write_context"] = issue_write_context(
+            _day_subject(day["date"]), ["calendar.upsert", "calendar.delete"], state
+        )
         days.append(public)
-    data = {key: month[key] for key in ("year", "month", "as_of", "time_basis", "previous_month", "next_month", "stats", "default_periods")}
+    data = {
+        key: month[key]
+        for key in ("year", "month", "as_of", "time_basis", "previous_month", "next_month", "stats", "default_periods")
+    }
     data["days"] = days
     return query_success(data, snapshot)
 
@@ -105,8 +115,11 @@ def calendar_day_command(action):
 
 
 _PREVIEW_UNREADABLE = "提交的内容格式不正确，日历还没有修改。请刷新页面后重新点「预览变更」。"
-_PREVIEW = BodyTexts(transport=_PREVIEW_UNREADABLE, malformed=_PREVIEW_UNREADABLE,
-                     incomplete="提交的内容有多余项，日历还没有修改。请刷新页面后重新点「预览变更」。")
+_PREVIEW = BodyTexts(
+    transport=_PREVIEW_UNREADABLE,
+    malformed=_PREVIEW_UNREADABLE,
+    incomplete="提交的内容有多余项，日历还没有修改。请刷新页面后重新点「预览变更」。",
+)
 
 
 def _preview_input():
@@ -142,7 +155,11 @@ def calendar_range_release():
     if not keys_conform(body, ("input",)):
         rejecter(_PREVIEW.incomplete)()
     payload = body["input"]
-    if not keys_conform(payload, ("preview_ref",)) or type(payload["preview_ref"]) is not str or not payload["preview_ref"]:
+    if (
+        not keys_conform(payload, ("preview_ref",))
+        or type(payload["preview_ref"]) is not str
+        or not payload["preview_ref"]
+    ):
         rejecter(_PREVIEW.incomplete)()
     release_preview(payload["preview_ref"])
     return query_success({"released": True}, unbound_snapshot(current_snapshot_time()))
@@ -189,8 +206,13 @@ def register_calendar_routes(bp):
     register_calendar_defaults_routes(bp)
     bp.add_url_rule("/api/workbench/v1/calendar/month", view_func=calendar_month, methods=["GET"])
     for action in ("upsert", "delete"):
-        bp.add_url_rule("/api/workbench/v1/calendar/" + action, endpoint="calendar_" + action,
-                        view_func=calendar_day_command, defaults={"action": action}, methods=["POST"])
+        bp.add_url_rule(
+            "/api/workbench/v1/calendar/" + action,
+            endpoint="calendar_" + action,
+            view_func=calendar_day_command,
+            defaults={"action": action},
+            methods=["POST"],
+        )
     bp.add_url_rule("/api/workbench/v1/calendar/range/preview", view_func=calendar_range_preview, methods=["POST"])
     bp.add_url_rule("/api/workbench/v1/calendar/range/release", view_func=calendar_range_release, methods=["POST"])
     bp.add_url_rule("/api/workbench/v1/calendar/range/confirm", view_func=calendar_range_confirm, methods=["POST"])

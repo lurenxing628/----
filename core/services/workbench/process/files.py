@@ -67,8 +67,9 @@ class WorkbenchProcessFileService:
                 },
             )
             # Hours rows show no route summary: their ``route_summary`` is always None.
-            preview = AtomicActionPreview.build(file_operation(kind), request, rows, notices, source=prepared,
-                                                display_keys=DISPLAY_KEYS)
+            preview = AtomicActionPreview.build(
+                file_operation(kind), request, rows, notices, source=prepared, display_keys=DISPLAY_KEYS
+            )
             return preview, extra, domain, applied
 
     def confirm_import(self, preview, *, discard_group_refs, now: datetime):

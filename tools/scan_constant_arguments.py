@@ -56,14 +56,44 @@ TOOL = "constant_arguments"
 CONSTANT_ARGUMENT = "constant_argument"
 CONSTANT_EMPTY = "constant_empty"
 KINDS = (CONSTANT_ARGUMENT, CONSTANT_EMPTY)
-_EMPTY_CONSTRUCTORS = frozenset({"builtins.list", "builtins.dict", "builtins.set", "builtins.tuple", "builtins.frozenset"})
+_EMPTY_CONSTRUCTORS = frozenset(
+    {"builtins.list", "builtins.dict", "builtins.set", "builtins.tuple", "builtins.frozenset"}
+)
 # 内置容器上不改写接收者、也不把接收者交出去的方法。
-_READ_ONLY_METHODS = frozenset({
-    "copy", "count", "index", "get", "items", "keys", "values",
-    "difference", "intersection", "isdisjoint", "issubset", "issuperset", "symmetric_difference", "union",
-})
-_ESCAPES = (ast.Call, ast.Return, ast.Yield, ast.Await, ast.Assign, ast.AnnAssign, ast.NamedExpr, ast.Raise,
-            ast.Lambda, ast.List, ast.Tuple, ast.Set, ast.Dict, ast.Assert)
+_READ_ONLY_METHODS = frozenset(
+    {
+        "copy",
+        "count",
+        "index",
+        "get",
+        "items",
+        "keys",
+        "values",
+        "difference",
+        "intersection",
+        "isdisjoint",
+        "issubset",
+        "issuperset",
+        "symmetric_difference",
+        "union",
+    }
+)
+_ESCAPES = (
+    ast.Call,
+    ast.Return,
+    ast.Yield,
+    ast.Await,
+    ast.Assign,
+    ast.AnnAssign,
+    ast.NamedExpr,
+    ast.Raise,
+    ast.Lambda,
+    ast.List,
+    ast.Tuple,
+    ast.Set,
+    ast.Dict,
+    ast.Assert,
+)
 _WRITE_LABELS = {STORE: "写入", DELETE: "删除"}
 
 Value = Tuple[str, ...]  # ("literal", repr) / ("default",) 非字面量默认值 / ("other",) 非字面量实参
@@ -172,8 +202,9 @@ def _decidable_calls(index: ReferenceIndex, qual: str, name: str) -> Optional[Tu
     return calls, tests
 
 
-def _parameter_finding(definition: FunctionDefinition, name: str, calls: List[Reference], tests: List[Reference],
-                       sources: _Sources) -> Optional[Dict[str, Any]]:
+def _parameter_finding(
+    definition: FunctionDefinition, name: str, calls: List[Reference], tests: List[Reference], sources: _Sources
+) -> Optional[Dict[str, Any]]:
     default = definition.signature.defaults[name]
     values = [_value(reference, name, default) for reference in calls]
     keys = {value for value, _passed in values}
@@ -197,8 +228,9 @@ def _parameter_finding(definition: FunctionDefinition, name: str, calls: List[Re
     }
 
 
-def _test_deviations(definition: FunctionDefinition, name: str, constant: Value, tests: List[Reference],
-                     sources: _Sources) -> List[Dict[str, str]]:
+def _test_deviations(
+    definition: FunctionDefinition, name: str, constant: Value, tests: List[Reference], sources: _Sources
+) -> List[Dict[str, str]]:
     default = definition.signature.defaults[name]
     found: List[Dict[str, str]] = []
     for reference in tests:
@@ -218,8 +250,13 @@ def _constant_arguments(index: ReferenceIndex, sources: _Sources) -> List[Dict[s
     findings: List[Dict[str, Any]] = []
     for qual, definition in index.functions.items():
         name, is_method = _name_of(qual)
-        if (not definition.signature.defaults or role_of(definition.rel) == TEST or name.startswith("<lambda>@")
-                or _is_dunder(name) or (is_method and name in shared)):
+        if (
+            not definition.signature.defaults
+            or role_of(definition.rel) == TEST
+            or name.startswith("<lambda>@")
+            or _is_dunder(name)
+            or (is_method and name in shared)
+        ):
             continue
         decided = _decidable_calls(index, qual, name)
         if decided is None:
@@ -338,7 +375,7 @@ def _variable_use(reference: Reference) -> Use:
     if child is None:
         return ("未识别", False)
     for depth, parent in enumerate(context):
-        use = _direct_use(parent, child, context[depth + 1:])
+        use = _direct_use(parent, child, context[depth + 1 :])
         if use is not None:
             return use
         assert isinstance(parent, ast.expr)
@@ -352,9 +389,14 @@ def _empty_container(index: ReferenceIndex, rel: str, value: Optional[ast.expr])
         return "[]" if isinstance(value, ast.List) else "()"
     if isinstance(value, ast.Dict) and not value.keys:
         return "{}"
-    if (isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and not value.args and not value.keywords
-            and index.module_scopes[rel].binding_scope(value.func.id) is None
-            and f"builtins.{value.func.id}" in _EMPTY_CONSTRUCTORS):
+    if (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Name)
+        and not value.args
+        and not value.keywords
+        and index.module_scopes[rel].binding_scope(value.func.id) is None
+        and f"builtins.{value.func.id}" in _EMPTY_CONSTRUCTORS
+    ):
         return f"{value.func.id}()"
     return None
 
@@ -365,8 +407,11 @@ def _definition_value(index: ReferenceIndex, rel: str, store: Reference) -> Opti
     if store.source_rel != rel or store.source_qual != "<module>" or not store.context:
         return None
     statement = store.context[0]
-    if isinstance(statement, ast.Assign) and len(statement.targets) == 1 \
-            and _at(statement.targets[0], store.line, store.col):
+    if (
+        isinstance(statement, ast.Assign)
+        and len(statement.targets) == 1
+        and _at(statement.targets[0], store.line, store.col)
+    ):
         return _empty_container(index, rel, statement.value)
     if isinstance(statement, ast.AnnAssign) and _at(statement.target, store.line, store.col):
         return _empty_container(index, rel, statement.value)
@@ -449,10 +494,14 @@ def _render_finding(item: Dict[str, Any]) -> List[str]:
         ]
     else:
         reads = ", ".join(f"{read['site']} {read['use']}" for read in item["reads"])
-        lines = [f"  :{item['line']} 恒空常量 {item['name']} = {item['value']}：{len(item['reads'])} 处生产/工具读取都只读（{reads}）"]
+        lines = [
+            f"  :{item['line']} 恒空常量 {item['name']} = {item['value']}：{len(item['reads'])} 处生产/工具读取都只读（{reads}）"
+        ]
     if item["test_deviations"]:
         prefix = "只有测试传了别的值" if item["kind"] == CONSTANT_ARGUMENT else "只有测试改写或传出"
-        lines.append(f"      {prefix}：" + "; ".join(f"{dev['site']} {dev['value']}" for dev in item["test_deviations"]))
+        lines.append(
+            f"      {prefix}：" + "; ".join(f"{dev['site']} {dev['value']}" for dev in item["test_deviations"])
+        )
     return lines
 
 

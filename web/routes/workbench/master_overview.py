@@ -20,7 +20,9 @@ BASE = "/api/workbench/v1/master-overview"
 
 def _request(extra=(), require_snapshot=False):
     allowed = {"scope", "snapshot_ref"} | set(extra)
-    single_value_arguments(allowed, message="资料总览的查询条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。")
+    single_value_arguments(
+        allowed, message="资料总览的查询条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。"
+    )
     scope = read_scope(request.args.get("scope", "{}"))
     token = request.args.get("snapshot_ref")
     if require_snapshot and not token:
@@ -44,7 +46,9 @@ def _page(key):
 def master_overview_list():
     page = _page("page")
     scope, token = _request(("page",))
-    view, snapshot = MasterOverviewService(g.db).read(as_of=current_snapshot_time(), bind_snapshot=_binder(scope, token))
+    view, snapshot = MasterOverviewService(g.db).read(
+        as_of=current_snapshot_time(), bind_snapshot=_binder(scope, token)
+    )
     return query_success(view.page(scope, page), snapshot)
 
 
@@ -55,7 +59,9 @@ def master_overview_detail(domain, ref):
     if section not in ("issues", "relations", "fields"):
         invalid("要看的详情类别不对，详情没有打开。请刷新页面后重新点开这一行。")
     detail_page = _page("detail_page")
-    view, snapshot = MasterOverviewService(g.db).read(as_of=current_snapshot_time(), bind_snapshot=_binder(scope, token))
+    view, snapshot = MasterOverviewService(g.db).read(
+        as_of=current_snapshot_time(), bind_snapshot=_binder(scope, token)
+    )
     return query_success(view.detail(scope, domain, ref, section, detail_page), snapshot)
 
 
@@ -73,12 +79,20 @@ def master_overview_locate(domain, ref):
 @api_endpoint
 def master_overview_export():
     scope, token = _request(require_snapshot=True)
-    view, snapshot = MasterOverviewService(g.db).read(as_of=current_snapshot_time(), bind_snapshot=_binder(scope, token))
+    view, snapshot = MasterOverviewService(g.db).read(
+        as_of=current_snapshot_time(), bind_snapshot=_binder(scope, token)
+    )
     content, count = view.csv(scope)
     filename = "基础资料待维护项.csv" if scope.view == "issues" else "基础资料清单.csv"
     response = Response(content, content_type="text/csv; charset=utf-8")
-    response.headers.update({"X-Workbench-Snapshot-Ref": snapshot["snapshot_ref"],
-                             "X-Workbench-Row-Count": str(count), "X-Workbench-As-Of": snapshot["as_of"], "Content-Disposition": "attachment; filename*=UTF-8''" + quote(filename)})
+    response.headers.update(
+        {
+            "X-Workbench-Snapshot-Ref": snapshot["snapshot_ref"],
+            "X-Workbench-Row-Count": str(count),
+            "X-Workbench-As-Of": snapshot["as_of"],
+            "Content-Disposition": "attachment; filename*=UTF-8''" + quote(filename),
+        }
+    )
     return response
 
 

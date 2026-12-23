@@ -15,4 +15,3 @@ class Material:
     stock_qty: float = 0.0
     status: str = MaterialStatus.ACTIVE.value  # active/inactive
     remark: Optional[str] = None
-

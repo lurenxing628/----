@@ -1,4 +1,5 @@
 """遍历时的名字帧：单元自身一层，内联遍历的 lambda、推导式、类体各一层。"""
+
 from __future__ import annotations
 
 from typing import Dict, Optional, Set
@@ -11,8 +12,9 @@ from .values import Values
 class Frame:
     __slots__ = ("scope", "names", "source_qual", "cls", "function")
 
-    def __init__(self, scope: Scope, source_qual: str, cls: Optional[ClassInfo] = None,
-                 function: Optional[FunctionInfo] = None) -> None:
+    def __init__(
+        self, scope: Scope, source_qual: str, cls: Optional[ClassInfo] = None, function: Optional[FunctionInfo] = None
+    ) -> None:
         self.scope = scope
         self.names: Dict[str, Values] = {}
         self.source_qual = source_qual

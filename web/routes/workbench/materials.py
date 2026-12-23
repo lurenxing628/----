@@ -34,16 +34,25 @@ def _services():
 
 def _page_request():
     allowed = {"query", "status", "page", "size", "sort", "direction", "snapshot_ref"}
-    single_value_arguments(allowed, message="物料列表的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。")
+    single_value_arguments(
+        allowed, message="物料列表的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。"
+    )
     values = {}
     for key, default in (("page", "1"), ("size", "20")):
         text = request.args.get(key, default)
         if re.fullmatch(r"[1-9][0-9]{0,6}", text) is None:
-            raise WorkbenchCommandRejected("invalid_input", "页码或每页条数填写不对，列表没有变化。请回到第 1 页重新查询。", 400)
+            raise WorkbenchCommandRejected(
+                "invalid_input", "页码或每页条数填写不对，列表没有变化。请回到第 1 页重新查询。", 400
+            )
         values[key] = int(text)
-    return MaterialPageRequest(query=request.args.get("query", ""), status=request.args.get("status") or None,
-                               number=values["page"], size=values["size"], sort=request.args.get("sort", "business_code"),
-                               direction=request.args.get("direction", "asc"))
+    return MaterialPageRequest(
+        query=request.args.get("query", ""),
+        status=request.args.get("status") or None,
+        number=values["page"],
+        size=values["size"],
+        sort=request.args.get("sort", "business_code"),
+        direction=request.args.get("direction", "asc"),
+    )
 
 
 def _policy(record):
@@ -66,10 +75,16 @@ def material_list():
     as_of, binding = read_snapshot_time(token)
     reader = WorkbenchMaterialQueryService(g.db, current_app.logger)
     with reader.read_snapshot() as fact_scope:
-        snapshot = bind_read_snapshot(scope.scope(), fact_scope.state_fingerprint(), token, as_of=as_of, binding=binding)
+        snapshot = bind_read_snapshot(
+            scope.scope(), fact_scope.state_fingerprint(), token, as_of=as_of, binding=binding
+        )
         records, page = fact_scope.page(scope)
-        data = {"entities": [material_row(record) for record in records], "page": page, "metrics": fact_scope.metrics(scope),
-                "create_context": issue_write_context(_COLLECTION, ["material.create"], None)}
+        data = {
+            "entities": [material_row(record) for record in records],
+            "page": page,
+            "metrics": fact_scope.metrics(scope),
+            "create_context": issue_write_context(_COLLECTION, ["material.create"], None),
+        }
     return query_success(data, snapshot)
 
 
@@ -120,8 +135,18 @@ def material_command(action, ref=None):
 def register_material_routes(bp):
     bp.add_url_rule("/api/workbench/v1/entities/material", view_func=material_list, methods=["GET"])
     bp.add_url_rule("/api/workbench/v1/entities/material/<ref>", view_func=material_detail, methods=["GET"])
-    bp.add_url_rule("/api/workbench/v1/entities/material/create", endpoint="material_create",
-                    view_func=material_command, defaults={"action": "create"}, methods=["POST"])
+    bp.add_url_rule(
+        "/api/workbench/v1/entities/material/create",
+        endpoint="material_create",
+        view_func=material_command,
+        defaults={"action": "create"},
+        methods=["POST"],
+    )
     for action in ("update", "delete"):
-        bp.add_url_rule("/api/workbench/v1/entities/material/<ref>/" + action, endpoint="material_" + action,
-                        view_func=material_command, defaults={"action": action}, methods=["POST"])
+        bp.add_url_rule(
+            "/api/workbench/v1/entities/material/<ref>/" + action,
+            endpoint="material_" + action,
+            view_func=material_command,
+            defaults={"action": action},
+            methods=["POST"],
+        )

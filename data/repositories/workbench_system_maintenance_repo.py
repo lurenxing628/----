@@ -13,4 +13,5 @@ class WorkbenchSystemMaintenanceRepository(BaseRepository):
         return self.fetchall(
             "SELECT id,log_time,log_level,module,action,detail,error_message FROM OperationLogs "
             "WHERE module='system' AND action IN ('cleanup','logs_cleanup') ORDER BY id DESC LIMIT ?",
-            (limit,))
+            (limit,),
+        )

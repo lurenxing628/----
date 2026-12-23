@@ -23,7 +23,10 @@ class CalendarRepository(BaseRepository):
               remark=excluded.remark,
               periods_json=excluded.periods_json
             """,
-            ((c.date, c.day_type, c.efficiency_bp, c.allow_normal, c.allow_urgent, c.remark, c.periods_json) for c in calendars),
+            (
+                (c.date, c.day_type, c.efficiency_bp, c.allow_normal, c.allow_urgent, c.remark, c.periods_json)
+                for c in calendars
+            ),
         )
 
     def delete_many(self, keys) -> None:

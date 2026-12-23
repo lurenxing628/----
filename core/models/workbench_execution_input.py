@@ -95,7 +95,11 @@ def _validate_field(key, value, *, parsed_times: Optional[Dict[str, datetime]] =
     elif key.endswith("_ref"):
         if value is not None:
             public_ref(value)
-    elif not isinstance(value, str) or ILLEGAL_XML_CHARS_RE.search(value) is not None or len(value) > (64 if key == "report_no" else 2000):
+    elif (
+        not isinstance(value, str)
+        or ILLEGAL_XML_CHARS_RE.search(value) is not None
+        or len(value) > (64 if key == "report_no" else 2000)
+    ):
         reject("报工里的文字填写不对或太长。", fields=(key,))
 
 
@@ -103,7 +107,9 @@ def _validate_create(result):
     result.setdefault("source", ReportSource.MANUAL.value)
     if result["source"] not in REPORT_SOURCE_VALUES:
         reject("报工来源只能是手工或 Excel。", fields=("source",))
-    if "report_no" in result and (not result["report_no"].strip() or result["report_no"] != result["report_no"].strip()):
+    if "report_no" in result and (
+        not result["report_no"].strip() or result["report_no"] != result["report_no"].strip()
+    ):
         reject("报工单号不能为空或包含首尾空格。", fields=("report_no",))
 
 
@@ -189,8 +195,12 @@ def validate_actual_values(values, now, *, parsed_times: Optional[Dict[str, date
 
 
 def closed_write_context():
-    return {"write_token": None, "expires_at": None, "capabilities": [],
-            "blocked_reasons": [{"code": "context_not_bound", "message": "本页数据已过期，请刷新后核对正式计划再录入。"}]}
+    return {
+        "write_token": None,
+        "expires_at": None,
+        "capabilities": [],
+        "blocked_reasons": [{"code": "context_not_bound", "message": "本页数据已过期，请刷新后核对正式计划再录入。"}],
+    }
 
 
 # 已结案退出当前正式计划的工序：原报工仅可补齐空备注，自制修改有效工时或备注走更正，外协不填有效工时；不能新增、不能撤销。
@@ -200,7 +210,13 @@ CLOSED_OUT_MESSAGES = {
     "report_void": "这批已完工结案，不能撤销报工。已结案原单仅可「补齐」空备注；自制工序修改有效工时或备注请在原单点「更正」，外协工序不填有效工时，仅可维护备注。",
 }
 # 补齐、更正时必须保持原值的报工字段：只剩有效工时和备注可改；临时顶班标志同样保持原值，也不能借此加设备授权。
-CLOSED_OUT_LOCKED_FIELDS = ("completed_quantity", "actual_start", "actual_end", "actual_machine_ref", "actual_operator_ref")
+CLOSED_OUT_LOCKED_FIELDS = (
+    "completed_quantity",
+    "actual_start",
+    "actual_end",
+    "actual_machine_ref",
+    "actual_operator_ref",
+)
 
 
 def closed_out_reason(action):

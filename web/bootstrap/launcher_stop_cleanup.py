@@ -27,9 +27,7 @@ def read_initial_runtime_claims(status: RuntimeStopStatus) -> Dict[str, Any]:
     """停止前读一次原始归属；数据库锁只在这里按 database 读取，释放时按它记录的锁路径复用。"""
     sources = [item for item in (status.lock, status.contract) if item is not None]
     database = next((item["db_path"] for item in sources if item.get("db_path")), "")
-    expected_database_lock, db_lock_error = (
-        _read_initial_database_lock(sources, database) if database else (None, None)
-    )
+    expected_database_lock, db_lock_error = _read_initial_database_lock(sources, database) if database else (None, None)
     return {
         "expected_lock": status.lock,
         "expected_contract": status.contract,

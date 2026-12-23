@@ -12,21 +12,27 @@ from core.models.enums import EXECUTION_PAUSE_CLOSED_KIND_VALUES, nonblank_text_
 
 _REF = "TEXT NOT NULL CHECK(length({0}) = 48 AND {0} NOT GLOB '*[^0-9a-f]*')"
 _PAUSE_IDENTITY = (
-    "pause_ref", "operation_ref", "paused_at", "reason", "local_operator", "declared_operator", "request_key",
+    "pause_ref",
+    "operation_ref",
+    "paused_at",
+    "reason",
+    "local_operator",
+    "declared_operator",
+    "request_key",
 )
 
 
 def execution_progress_objects() -> Dict[str, str]:
     return {
         "OperationExecutionPauses": f"""CREATE TABLE OperationExecutionPauses (
-            pause_ref {_REF.format('pause_ref')} PRIMARY KEY,
+            pause_ref {_REF.format("pause_ref")} PRIMARY KEY,
             operation_ref TEXT NOT NULL,
             paused_at TEXT NOT NULL,
-            reason TEXT NOT NULL {nonblank_text_check('reason')},
-            local_operator TEXT NOT NULL {nonblank_text_check('local_operator')},
-            declared_operator TEXT NOT NULL {nonblank_text_check('declared_operator')},
+            reason TEXT NOT NULL {nonblank_text_check("reason")},
+            local_operator TEXT NOT NULL {nonblank_text_check("local_operator")},
+            declared_operator TEXT NOT NULL {nonblank_text_check("declared_operator")},
             closed_at TEXT,
-            closed_kind TEXT {nullable_enum_check('closed_kind', EXECUTION_PAUSE_CLOSED_KIND_VALUES)},
+            closed_kind TEXT {nullable_enum_check("closed_kind", EXECUTION_PAUSE_CLOSED_KIND_VALUES)},
             request_key TEXT NOT NULL UNIQUE,
             CHECK((closed_kind IS NULL) = (closed_at IS NULL)),
             FOREIGN KEY(operation_ref) REFERENCES WorkbenchPlanSourceRefs(ref),
@@ -49,8 +55,8 @@ def execution_progress_objects() -> Dict[str, str]:
             operation_ref TEXT PRIMARY KEY NOT NULL,
             estimated_finish_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
-            local_operator TEXT NOT NULL {nonblank_text_check('local_operator')},
-            declared_operator TEXT NOT NULL {nonblank_text_check('declared_operator')},
+            local_operator TEXT NOT NULL {nonblank_text_check("local_operator")},
+            declared_operator TEXT NOT NULL {nonblank_text_check("declared_operator")},
             request_key TEXT NOT NULL UNIQUE,
             FOREIGN KEY(operation_ref) REFERENCES WorkbenchPlanSourceRefs(ref),
             FOREIGN KEY(request_key) REFERENCES WorkbenchCommandReceipts(request_key) DEFERRABLE INITIALLY DEFERRED

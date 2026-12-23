@@ -13,10 +13,12 @@ from core.shared.refs import is_ref
 from core.shared.strict_json import canonical_json
 
 #: 每种确认状态的中文名。
-STATE_LABELS = {OutsourcingConfirmedState.IN_TRANSIT.value: "在途",
-                OutsourcingConfirmedState.PARTIALLY_RETURNED.value: "部分回厂",
-                OutsourcingConfirmedState.RETURNED.value: "已回厂",
-                OutsourcingConfirmedState.AWAITING_CONFIRMATION.value: "待确认"}
+STATE_LABELS = {
+    OutsourcingConfirmedState.IN_TRANSIT.value: "在途",
+    OutsourcingConfirmedState.PARTIALLY_RETURNED.value: "部分回厂",
+    OutsourcingConfirmedState.RETURNED.value: "已回厂",
+    OutsourcingConfirmedState.AWAITING_CONFIRMATION.value: "待确认",
+}
 #: 还没有到货时可以直接填写的确认状态，按界面列出的顺序；部分回厂与已回厂只由累计到货件数推出。
 RECORDABLE_STATES = (OutsourcingConfirmedState.IN_TRANSIT.value, OutsourcingConfirmedState.AWAITING_CONFIRMATION.value)
 MAX_MEMBERS = 200

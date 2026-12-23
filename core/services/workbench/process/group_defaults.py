@@ -19,7 +19,11 @@ def effective_member_supplier(op, group):
 def _detach_fields(op, group):
     """成员离开 ``group`` 时写的字段：清空所属段；解绑前的有效供应商与本序不同才一并写入。"""
     supplier_id = effective_member_supplier(op, group)
-    return {"ext_group_id": None} if op["supplier_id"] == supplier_id else {"ext_group_id": None, "supplier_id": supplier_id}
+    return (
+        {"ext_group_id": None}
+        if op["supplier_id"] == supplier_id
+        else {"ext_group_id": None, "supplier_id": supplier_id}
+    )
 
 
 def detach_group_members(conn, operations, *, groups_by_id):
@@ -52,16 +56,26 @@ def attach_merged_group_members(conn, group_id, supplier_id, members):
 def create_group(conn, part_no, start_seq, end_seq, supplier_id, total_us):
     """A new merged group spanning ``start_seq``..``end_seq``; returns the group id assigned now."""
     group_id = "WB-" + uuid4().hex
-    ExternalGroupRepository(conn).create({"group_id": group_id, "part_no": part_no,
-        "start_seq": start_seq, "end_seq": end_seq, "merge_mode": "merged",
-        "total_us": total_us, "supplier_id": supplier_id})
+    ExternalGroupRepository(conn).create(
+        {
+            "group_id": group_id,
+            "part_no": part_no,
+            "start_seq": start_seq,
+            "end_seq": end_seq,
+            "merge_mode": "merged",
+            "total_us": total_us,
+            "supplier_id": supplier_id,
+        }
+    )
     return group_id
 
 
 def require_discarded(refs, groups):
     """A command that discards ``groups`` names exactly their refs: none left out, none extra."""
     if set(refs) != {group["ref"] for group in groups}:
-        raise WorkbenchCommandRejected("group_discard_required", "受影响的外协组已经变了。请重新核对并勾选全部受影响的组，不要多选或漏选。")
+        raise WorkbenchCommandRejected(
+            "group_discard_required", "受影响的外协组已经变了。请重新核对并勾选全部受影响的组，不要多选或漏选。"
+        )
 
 
 def discard_groups(conn, part_no, groups, operations):
@@ -86,7 +100,11 @@ def default_catalog(suppliers, capabilities, policies):
     cycle from ``suppliers`` (``stage_apply.supplier_index``), by supplier id."""
     merged = {row["op_type_id"] for row in policies if row["default_merge_mode"] == "merged"}
     # 有承接能力就有启用的供应商行；它的默认周期由表约束定为必填且在 (0, 36500] 天，整段直接取这一个值。
-    return merged, capabilities, {supplier: suppliers[supplier]["default_ext_us"] for supplier, _op_type in capabilities}
+    return (
+        merged,
+        capabilities,
+        {supplier: suppliers[supplier]["default_ext_us"] for supplier, _op_type in capabilities},
+    )
 
 
 def default_segments(sequences, candidates, *, catalog_reader):

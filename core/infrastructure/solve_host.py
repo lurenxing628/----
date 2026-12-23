@@ -193,7 +193,8 @@ class SolveHost:
             if (
                 header.command_id != wire_codec.CMD_SOLVE
                 or header.request_seq != _SOLVE_SEQ
-                or kind not in (wire_codec.FRAME_OK, wire_codec.FRAME_ADMISSION_REJECTED, wire_codec.FRAME_SOLVE_PROGRESS)
+                or kind
+                not in (wire_codec.FRAME_OK, wire_codec.FRAME_ADMISSION_REJECTED, wire_codec.FRAME_SOLVE_PROGRESS)
                 or (kind == wire_codec.FRAME_SOLVE_PROGRESS and header.obs_len != 0)
             ):
                 raise KernelProtocolError(

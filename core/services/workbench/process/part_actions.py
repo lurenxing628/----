@@ -43,7 +43,12 @@ class WorkbenchProcessPartActionService:
 
     def prepare_create(self, payload):
         if PartRepository(self.conn).exists(payload["business_code"]):
-            raise BusinessError(ErrorCode.PART_ALREADY_EXISTS, "图号“{}”已存在，这次没有保存。请改用别的图号，或去修改已有的那个零件。".format(payload["business_code"]))
+            raise BusinessError(
+                ErrorCode.PART_ALREADY_EXISTS,
+                "图号“{}”已存在，这次没有保存。请改用别的图号，或去修改已有的那个零件。".format(
+                    payload["business_code"]
+                ),
+            )
         return new_part(payload, route_parsed="no")
 
     def apply_create(self, part):
@@ -85,11 +90,19 @@ class WorkbenchProcessPartActionService:
             return row
         part = expected["part"]
         row["business_code"] = part["part_no"]
-        row.update(expected=expected, reference_count=len(expected["batches"]),
-                   before={"business_code": part["part_no"], "label": part["part_name"],
-                           "route_raw": part["route_raw"], "route_parsed": part["route_parsed"],
-                           "remark": part["remark"], "operation_count": len(expected["operations"]),
-                           "external_group_count": len(expected["groups"])})
+        row.update(
+            expected=expected,
+            reference_count=len(expected["batches"]),
+            before={
+                "business_code": part["part_no"],
+                "label": part["part_name"],
+                "route_raw": part["route_raw"],
+                "route_parsed": part["route_parsed"],
+                "remark": part["remark"],
+                "operation_count": len(expected["operations"]),
+                "external_group_count": len(expected["groups"]),
+            },
+        )
         if expected["batches"]:
             reject_action_row(row, "该零件已被批次使用，不能删除。", field="entity_ref", code="constraint_conflict")
         else:
@@ -104,6 +117,12 @@ class WorkbenchProcessPartActionService:
         repo = PartRepository(self.conn)
         for row in rows:
             repo.delete(row["business_code"])
-            results.append({"row": row["row"], "result": "committed", "entity_ref": row["entity_ref"],
-                            "business_code": row["business_code"]})
+            results.append(
+                {
+                    "row": row["row"],
+                    "result": "committed",
+                    "entity_ref": row["entity_ref"],
+                    "business_code": row["business_code"],
+                }
+            )
         return WorkbenchCommandOutcome("committed", {"rows": results, "deleted_count": len(results)})

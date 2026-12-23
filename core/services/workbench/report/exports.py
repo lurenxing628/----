@@ -33,7 +33,10 @@ IDENTITY_LABELS = ("计划编号", "数据版本编号")
 _REVISION_TIMES = ("actual_start", "actual_end")
 _REVISION_NUMBERS = ("completed_quantity", "effective_processing_hours")
 # 更正前后的设备、人员编号：页面放在引用区，有值才列。
-_REVISION_RESOURCES = (("actual_machine_ref", "原设备编号", "新设备编号"), ("actual_operator_ref", "原人员编号", "新人员编号"))
+_REVISION_RESOURCES = (
+    ("actual_machine_ref", "原设备编号", "新设备编号"),
+    ("actual_operator_ref", "原人员编号", "新人员编号"),
+)
 # 交付与逐次报工专题的行按工序来源决定有效工时是否适用；其余专题（设备/人员工时已排除外协，质量与目录报表无工时列）恒适用。
 _HOURS_APPLICABILITY_TOPICS = frozenset(("delivery", "records"))
 _APPLICABLE_HOUR_COLUMNS = frozenset(("effective_processing_hours", "known_effective_processing_hours"))
@@ -58,9 +61,13 @@ def correction_history_text(history, *, hours_applicable):
     entries = []
     for revision in history:
         before, after = revision["before"], revision["after"]
-        items = [("动作", REPORT_ACTION_LABELS[revision["action"]]), ("登记时间", local_time_text(revision["recorded_at"])),
-                 ("原因", revision["reason"] or "无"), ("记录人", revision["local_operator"]),
-                 ("经办人", revision["declared_operator"])]
+        items = [
+            ("动作", REPORT_ACTION_LABELS[revision["action"]]),
+            ("登记时间", local_time_text(revision["recorded_at"])),
+            ("原因", revision["reason"] or "无"),
+            ("记录人", revision["local_operator"]),
+            ("经办人", revision["declared_operator"]),
+        ]
         if before is None:
             items.append(("更正前", "新增，无原值"))
             items += [
@@ -90,8 +97,10 @@ _CELL_WRITERS = {
     "completion_basis": COMPLETION_BASIS_TEXT.__getitem__,
     "recorded_at_time_basis": {"factory_local": "现场记录时间"}.__getitem__,
     "source": REPORT_SOURCE_LABELS.__getitem__,
-    **dict.fromkeys(("planned_start", "planned_end", "actual_start", "confirmed_finish", "event_time", "actual_end",
-                     "recorded_at"), local_time_text),
+    **dict.fromkeys(
+        ("planned_start", "planned_end", "actual_start", "confirmed_finish", "event_time", "actual_end", "recorded_at"),
+        local_time_text,
+    ),
     "records_complete": boolean_text,
 }
 
@@ -123,8 +132,10 @@ def _analysis_scope_items(scope, selected):
     """现场分析：页面已选条件摘要里出现的项，按筛选栏的顺序；选中的批次、资源写 ``selected`` 里的名称。"""
     items = []
     if scope["plan_finish_date_from"] is not None:
-        items += [(REPORT_SCOPE_LABELS["plan_finish_date_from"], scope["plan_finish_date_from"]),
-                  (REPORT_SCOPE_LABELS["plan_finish_date_to"], scope["plan_finish_date_to"])]
+        items += [
+            (REPORT_SCOPE_LABELS["plan_finish_date_from"], scope["plan_finish_date_from"]),
+            (REPORT_SCOPE_LABELS["plan_finish_date_to"], scope["plan_finish_date_to"]),
+        ]
     if scope["batch_ref"] is not None:
         items.append((REPORT_SCOPE_LABELS["batch_ref"], selected["batch_ref"]))
     if scope["query"]:
@@ -150,8 +161,10 @@ def _catalog_scope_items(scope):
     if scope["query"]:
         items.append(("搜索", scope["query"]))
     if scope["kind"] == "utilization":
-        items += [("占用来源", UTILIZATION_METRIC_SOURCE_LABELS[scope["metric_source"]]),
-                  ("计算方式版本", scope["metric_version"])]
+        items += [
+            ("占用来源", UTILIZATION_METRIC_SOURCE_LABELS[scope["metric_source"]]),
+            ("计算方式版本", scope["metric_version"]),
+        ]
     return items
 
 
@@ -162,22 +175,34 @@ def scope_text(data):
     if scope["kind"] == "execution_analysis":
         items = [(IDENTITY_LABELS[0], scope["plan_ref"])] + _analysis_scope_items(scope, data["scope_labels"])
     else:
-        items = [("统计对象", REPORT_CATALOG_SELECTION_LABELS[scope["selection"]]), (IDENTITY_LABELS[0], scope["plan_ref"])]
+        items = [
+            ("统计对象", REPORT_CATALOG_SELECTION_LABELS[scope["selection"]]),
+            (IDENTITY_LABELS[0], scope["plan_ref"]),
+        ]
         items += _catalog_scope_items(scope)
     return detail_text([items])
 
 
 def metadata(data, snapshot):
-    return [["数据来源", data["provenance"]], ["计划", data["plan"]["display_name"]],
-            [IDENTITY_LABELS[0], data["plan"]["plan_ref"]], ["数据截至", local_time_text(snapshot["as_of"])],
-            [IDENTITY_LABELS[1], snapshot["snapshot_ref"]], ["筛选范围", scope_text(data)],
-            ["统计说明与待补资料", "；".join(data["data_gaps"])]]
+    return [
+        ["数据来源", data["provenance"]],
+        ["计划", data["plan"]["display_name"]],
+        [IDENTITY_LABELS[0], data["plan"]["plan_ref"]],
+        ["数据截至", local_time_text(snapshot["as_of"])],
+        [IDENTITY_LABELS[1], snapshot["snapshot_ref"]],
+        ["筛选范围", scope_text(data)],
+        ["统计说明与待补资料", "；".join(data["data_gaps"])],
+    ]
 
 
 def ensure_export_size(count: int) -> ReportExportDecision:
     decision = ReportEngine.build_export_decision(count)
     if decision.mode == "reject_need_async":
-        raise WorkbenchCommandRejected("export_too_large", "这次筛出来的条数超过一次能导出的上限，没有开始下载。请缩小筛选范围后再点「导出」。", 413)
+        raise WorkbenchCommandRejected(
+            "export_too_large",
+            "这次筛出来的条数超过一次能导出的上限，没有开始下载。请缩小筛选范围后再点「导出」。",
+            413,
+        )
     return decision
 
 
@@ -186,7 +211,10 @@ def _iter_export_values(topic, columns, rows):
     keys = [column["key"] for column in columns]
     check_hours = topic in _HOURS_APPLICABILITY_TOPICS
     return (
-        [_cell(key, row[key], hours_applicable=row["processing_hours_applicable"] if check_hours else True) for key in keys]
+        [
+            _cell(key, row[key], hours_applicable=row["processing_hours_applicable"] if check_hours else True)
+            for key in keys
+        ]
         for row in rows
     )
 
@@ -244,14 +272,30 @@ class _ChunkReader(io.RawIOBase):
 
 def export_table(engine, data, rows, snapshot, format_name, decision):
     if not rows:
-        raise WorkbenchCommandRejected("empty_export", "当前筛选范围里没有可导出的结果，没有开始下载。请放宽筛选条件后重试。", 422)
+        raise WorkbenchCommandRejected(
+            "empty_export", "当前筛选范围里没有可导出的结果，没有开始下载。请放宽筛选条件后重试。", 422
+        )
     topic = data["topic"]
     columns = data["columns"]
     filename = export_title(topic) + "-" + export_stamp(snapshot["as_of"])
     if format_name == "csv":
-        header = [column["label"] for column in columns] + ["数据截至", IDENTITY_LABELS[1], "筛选范围", "数据来源", "统计说明与待补资料"]
-        static_values = [csv_cell(value) for value in [local_time_text(snapshot["as_of"]), snapshot["snapshot_ref"],
-            scope_text(data), data["provenance"], "；".join(data["data_gaps"])]]
+        header = [column["label"] for column in columns] + [
+            "数据截至",
+            IDENTITY_LABELS[1],
+            "筛选范围",
+            "数据来源",
+            "统计说明与待补资料",
+        ]
+        static_values = [
+            csv_cell(value)
+            for value in [
+                local_time_text(snapshot["as_of"]),
+                snapshot["snapshot_ref"],
+                scope_text(data),
+                data["provenance"],
+                "；".join(data["data_gaps"]),
+            ]
+        ]
         body = ([csv_cell(value) for value in row] + static_values for row in _iter_export_values(topic, columns, rows))
         stream = io.BufferedReader(_ChunkReader(_csv_chunks(header, body)))
         return ReportExport(filename + ".csv", "text/csv;charset=utf-8", stream, estimated_rows=decision.estimated_rows)
@@ -269,7 +313,10 @@ def export_table(engine, data, rows, snapshot, format_name, decision):
         for key, label, unit in SUMMARY_FIELDS:
             append_write_only_row(
                 sheet,
-                [label + "（" + unit + "）", _summary_value(key, summary[key], unit, hours_applicable=hours_applicable)],
+                [
+                    label + "（" + unit + "）",
+                    _summary_value(key, summary[key], unit, hours_applicable=hours_applicable),
+                ],
             )
         sheet = workbook.create_sheet("范围全部结果")
         append_write_only_row(sheet, [column["label"] for column in columns], is_header=True)

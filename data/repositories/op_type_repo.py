@@ -22,4 +22,3 @@ class OpTypeRepository(BaseRepository):
 
     def delete(self, op_type_id: str) -> None:
         self.execute("DELETE FROM OpTypes WHERE op_type_id = ?", (op_type_id,))
-

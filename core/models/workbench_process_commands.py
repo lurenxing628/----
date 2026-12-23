@@ -113,16 +113,26 @@ def _normalize_group_input(payload):
         ref = None if row["ref"] is None else process_ref(row["ref"])
         refs = process_unique(process_list(row["operation_refs"]), refs_only=True)
         if not refs or members.intersection(refs) or ref is not None and (ref in existing or ref in discarded_set):
-            raise WorkbenchCommandRejected("invalid_input", "外协段必须包含工序，工序不能属于两段；同一段不能同时修改和解除。", 422)
+            raise WorkbenchCommandRejected(
+                "invalid_input", "外协段必须包含工序，工序不能属于两段；同一段不能同时修改和解除。", 422
+            )
         members.update(refs)
         if ref is not None:
             existing.add(ref)
-        groups.append({"ref": ref, "operation_refs": refs, "supplier_ref": process_ref(row["supplier_ref"]),
-                       "total_us": process_days(row["total_days"], "groups." + str(index) + ".total_days")})
+        groups.append(
+            {
+                "ref": ref,
+                "operation_refs": refs,
+                "supplier_ref": process_ref(row["supplier_ref"]),
+                "total_us": process_days(row["total_days"], "groups." + str(index) + ".total_days"),
+            }
+        )
     if len(members) > 10000:
         raise WorkbenchCommandRejected("stage_too_large", "一次最多维护 10000 道工序，请缩小范围后重试。", 413)
-    return {"groups": sorted(groups, key=lambda row: (row["ref"] or "", row["operation_refs"])),
-            "discard_group_refs": discarded}
+    return {
+        "groups": sorted(groups, key=lambda row: (row["ref"] or "", row["operation_refs"])),
+        "discard_group_refs": discarded,
+    }
 
 
 def normalize_process_input(action, payload, *, admitted_route: Optional[ProcessRoutePreviewInput] = None):

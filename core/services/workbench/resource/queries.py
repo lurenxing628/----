@@ -100,8 +100,7 @@ class WorkbenchResourceQueryService:
     def resolve_refs(self, refs):
         """refs 已由 resource_refs 准入；这里只核对每个身份仍在且属于本类资源。"""
         by_ref = {
-            row["ref"]: row
-            for row in WorkbenchResourceTableRepository(self.conn, self.logger).identities_by_refs(refs)
+            row["ref"]: row for row in WorkbenchResourceTableRepository(self.conn, self.logger).identities_by_refs(refs)
         }
         result = []
         for ref in refs:

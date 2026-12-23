@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """全量测试结构化清单生成器（L2）—— 纯静态提取，不跑测试、不用 LLM。"""
+
 from __future__ import annotations
 
 import argparse
@@ -17,7 +18,9 @@ RE_TEST = re.compile(r"^\s*def test_", re.M)
 RE_MAIN = re.compile(r"^\s*def main\s*\(", re.M)
 RE_ASSERT = re.compile(r"^\s*assert\b", re.M)
 RE_CJK_ASSERT = re.compile(r"assert[^\n]*['\"][^'\"]*[一-鿿]+[^'\"]*['\"]")
-RE_DOM_ASSERT = re.compile(r"assert[^\n]*\bin\s+(source|html|css|body|js|content|markup|rendered|page|text|tpl|template)\b")
+RE_DOM_ASSERT = re.compile(
+    r"assert[^\n]*\bin\s+(source|html|css|body|js|content|markup|rendered|page|text|tpl|template)\b"
+)
 RE_IMP_BIZ = re.compile(r"^\s*(?:from|import)\s+(core|web|data)\b[.\w]*", re.M)
 RE_SUBPROC = re.compile(r"\bsubprocess\.(Popen|run|call|check_)")
 RE_GLOBAL_PATCH = re.compile(r"(sys\.modules\[|setattr\(|\.Popen\s*=|time\.time\s*=)")
@@ -25,6 +28,7 @@ RE_FINALLY = re.compile(r"^\s*finally\s*:", re.M)
 RE_CREATE_APP = re.compile(r"\b(create_app|test_client|app\.test_client)\b")
 RE_DB = re.compile(r"\b(ensure_schema|sqlite3\.connect)\b")
 RE_FRR = re.compile(r"def find_repo_root|find_repo_root\(\)")
+
 
 def biz_modules(text):
     mods = set()
@@ -36,11 +40,14 @@ def biz_modules(text):
         mods.add(".".join(target.split(".")[:3]))
     return sorted(mods)
 
-def classify(name, ntest, is_main_style, n_assert, n_cjk, n_dom,
-             biz, uses_app, uses_db, glob_patch, has_finally):
+
+def classify(name, ntest, is_main_style, n_assert, n_cjk, n_dom, biz, uses_app, uses_db, glob_patch, has_finally):
     # 自指：测门禁工具自己
-    if re.search(r"long_gate|full_test_debt|quality_gate|test_registry|debt_ledger|"
-                 r"manifest|fingerprint|architecture_scan|git_hook|quickref|codestable", name):
+    if re.search(
+        r"long_gate|full_test_debt|quality_gate|test_registry|debt_ledger|"
+        r"manifest|fingerprint|architecture_scan|git_hook|quickref|codestable",
+        name,
+    ):
         if not biz:  # 不碰业务模块
             return "META自指"
     # 纯快照：断言几乎全是字符串子串、不碰业务执行
@@ -59,6 +66,7 @@ def classify(name, ntest, is_main_style, n_assert, n_cjk, n_dom,
     if ntest <= 2:
         return "微文件"
     return "常规"
+
 
 def collect_rows(tests_dir: Path = TESTS, root: Path = ROOT):
     rows = []
@@ -80,15 +88,28 @@ def collect_rows(tests_dir: Path = TESTS, root: Path = ROOT):
         has_finally = bool(RE_FINALLY.search(text))
         uses_subproc = bool(RE_SUBPROC.search(text))
         has_frr = bool(RE_FRR.search(text))
-        cls = classify(p.name, ntest, is_main_style, n_assert, n_cjk, n_dom,
-                       biz, uses_app, uses_db, glob_patch, has_finally)
-        rows.append(dict(
-            file=rel, lines=text.count("\n") + 1, ntest=ntest, main_style=int(is_main_style),
-            n_assert=n_assert, n_cjk=n_cjk, n_dom=n_dom, uses_app=int(uses_app),
-            uses_db=int(uses_db), glob_patch=int(glob_patch), has_finally=int(has_finally),
-            subproc=int(uses_subproc), find_repo_root=int(has_frr),
-            biz="|".join(biz[:3]), classification=cls,
-        ))
+        cls = classify(
+            p.name, ntest, is_main_style, n_assert, n_cjk, n_dom, biz, uses_app, uses_db, glob_patch, has_finally
+        )
+        rows.append(
+            dict(
+                file=rel,
+                lines=text.count("\n") + 1,
+                ntest=ntest,
+                main_style=int(is_main_style),
+                n_assert=n_assert,
+                n_cjk=n_cjk,
+                n_dom=n_dom,
+                uses_app=int(uses_app),
+                uses_db=int(uses_db),
+                glob_patch=int(glob_patch),
+                has_finally=int(has_finally),
+                subproc=int(uses_subproc),
+                find_repo_root=int(has_frr),
+                biz="|".join(biz[:3]),
+                classification=cls,
+            )
+        )
     return rows
 
 
@@ -127,7 +148,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     print("\n=== 脆性快照: 字符串断言最多的 top10 ===")
     snap = [r for r in rows if r["classification"] == "脆性快照"]
     for r in sorted(snap, key=lambda x: -(x["n_cjk"] + x["n_dom"]))[:10]:
-        print(f"  {r['n_cjk']+r['n_dom']:>4}条字符串断言  {r['file']}")
+        print(f"  {r['n_cjk'] + r['n_dom']:>4}条字符串断言  {r['file']}")
 
     print("\n=== 被测业务模块热度 top15 ===")
     mod_count: Counter[str] = Counter()

@@ -41,23 +41,37 @@ def resource_bulk_preview(kind):
     action_kind(kind)
     body = json_body({"action", "refs", "scope", "snapshot_ref"}, {"page_size"})
     if body["action"] != "delete":
-        raise WorkbenchCommandRejected("invalid_input", "批量操作只支持删除选中的记录，这次没有改动任何记录。请先勾选要删除的记录。", 400)
+        raise WorkbenchCommandRejected(
+            "invalid_input", "批量操作只支持删除选中的记录，这次没有改动任何记录。请先勾选要删除的记录。", 400
+        )
     page_request, query_scope, token = scope_input(kind, body)
     reader = WorkbenchResourceQueryService(g.db, kind, current_app.logger)
     with reader.read_snapshot() as scope:
         snapshot = rebind_read_snapshot(query_scope, scope.state_fingerprint(), token)
-        preview = WorkbenchResourceBulkService(g.db, kind, current_app.logger, reader=reader).preview_delete(body["refs"], scope=page_request)
+        preview = WorkbenchResourceBulkService(g.db, kind, current_app.logger, reader=reader).preview_delete(
+            body["refs"], scope=page_request
+        )
         data = issue_preview(kind, preview)
     return query_success(data, snapshot)
 
 
 def _upload(kind):
     shape = "请上传一个文件并选好格式和导入方式，工种还要选自制或外协；数据没有改动。选好后点「开始预检」。"
-    form = read_upload_form({"format", "mode"} | ({"category"} if kind == "op_type" else set()), transport=shape, shape=shape)
+    form = read_upload_form(
+        {"format", "mode"} | ({"category"} if kind == "op_type" else set()), transport=shape, shape=shape
+    )
     fmt, mode = form["format"], form["mode"]
     category = form.get("category")
-    if fmt not in FILE_FORMATS or mode not in UPSERT_IMPORT_MODES or (kind == "op_type" and category not in ("internal", "external")):
-        raise WorkbenchCommandRejected("invalid_input", "只支持 CSV 或 XLSX 按编号增量导入，工种还要选自制或外协；数据没有改动。请换用正确的文件后点「开始预检」。", 400)
+    if (
+        fmt not in FILE_FORMATS
+        or mode not in UPSERT_IMPORT_MODES
+        or (kind == "op_type" and category not in ("internal", "external"))
+    ):
+        raise WorkbenchCommandRejected(
+            "invalid_input",
+            "只支持 CSV 或 XLSX 按编号增量导入，工种还要选自制或外协；数据没有改动。请换用正确的文件后点「开始预检」。",
+            400,
+        )
     content = read_upload_file("文件超过本机允许的大小，一行都没有导入。请缩小文件后重新点「开始预检」。")
     return content, fmt, mode, category
 
@@ -106,8 +120,12 @@ def resource_action_confirm(kind, action):
         context_ref=ref,
         normalized_input={"preview_ref": ref},
         admit_ticket=lambda: admit_action_preview(
-            PREVIEW_SCOPE, ref, operation, body["write_token"],
-            expired_message=EXPIRED_MESSAGE, mismatch_message=_MISMATCH_MESSAGE,
+            PREVIEW_SCOPE,
+            ref,
+            operation,
+            body["write_token"],
+            expired_message=EXPIRED_MESSAGE,
+            mismatch_message=_MISMATCH_MESSAGE,
         ),
         guard=lambda ticket: ticket.confirm_live(),
         mutate=lambda preview: _apply(kind, action, preview),
@@ -124,8 +142,13 @@ def register_resource_action_routes(bp):
     bp.add_url_rule(base + "/imports/<kind>/preview-prune", view_func=resource_import_prune, methods=["POST"])
     bp.add_url_rule(base + "/imports/<kind>/import-errors", view_func=resource_import_issues, methods=["GET"])
     for path, action in (("/entities/<kind>/bulk-confirm", "bulk_delete"), ("/imports/<kind>/confirm", "import")):
-        bp.add_url_rule(base + path, endpoint="resource_" + action + "_confirm", view_func=resource_action_confirm,
-                        defaults={"action": action}, methods=["POST"])
+        bp.add_url_rule(
+            base + path,
+            endpoint="resource_" + action + "_confirm",
+            view_func=resource_action_confirm,
+            defaults={"action": action},
+            methods=["POST"],
+        )
     bp.add_url_rule(base + "/exports/<kind>/preview", view_func=resource_export_preview, methods=["POST"])
     bp.add_url_rule(base + "/exports/<kind>", view_func=resource_export, methods=["GET"])
     bp.add_url_rule(base + "/templates/<kind>", view_func=resource_template, methods=["GET"])

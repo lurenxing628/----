@@ -22,7 +22,11 @@ def _scope_state(items, *, available):
         return "not_applicable"
     if all(row["schedule_complete"] for row in items):
         return "complete"
-    return "unavailable" if all(row["completion_state"] == DeliveryCompletionState.UNKNOWN.value for row in items) else "partial"
+    return (
+        "unavailable"
+        if all(row["completion_state"] == DeliveryCompletionState.UNKNOWN.value for row in items)
+        else "partial"
+    )
 
 
 def _pending_rows(work_items: Sequence[Mapping[str, Any]], batch_refs: Collection[str]) -> List[Mapping[str, Any]]:
@@ -31,8 +35,11 @@ def _pending_rows(work_items: Sequence[Mapping[str, Any]], batch_refs: Collectio
     ``work_items`` are ``preparation_work_items``: only unarranged operations, each joined to its disposition, and
     none at all without a source to read."""
     return sorted(
-        (row for row in work_items
-         if row["allocation_state"] != OperationRequirementRole.COMPLETED.value and row["batch_ref"] in batch_refs),
+        (
+            row
+            for row in work_items
+            if row["allocation_state"] != OperationRequirementRole.COMPLETED.value and row["batch_ref"] in batch_refs
+        ),
         key=lambda row: (row["batch_ref"], *operation_sequence_order(row)),
     )
 
@@ -53,7 +60,10 @@ def _remaining_reasons(rows):
 
 
 def project_completion_summary(
-    delivery_items: Sequence[Mapping[str, Any]], work_items: Sequence[Mapping[str, Any]], *, available: bool = True,
+    delivery_items: Sequence[Mapping[str, Any]],
+    work_items: Sequence[Mapping[str, Any]],
+    *,
+    available: bool = True,
     schedulable_coverage: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build complete cohorts and per-batch remaining metrics without operation DTOs.
@@ -74,9 +84,21 @@ def project_completion_summary(
     closed_out = sorted(
         ref for ref, row in by_batch.items() if available and row["delivery_source"] == "closed_out_actual"
     )
-    deferred = sorted(ref for ref, row in by_batch.items() if available and row["completion_state"] == DeliveryCompletionState.DEFERRED.value)
-    ordinary = sorted(ref for ref, row in by_batch.items() if available and row["completion_state"] == DeliveryCompletionState.INCOMPLETE.value)
-    unknown = sorted(ref for ref, row in by_batch.items() if not available or row["completion_state"] == DeliveryCompletionState.UNKNOWN.value)
+    deferred = sorted(
+        ref
+        for ref, row in by_batch.items()
+        if available and row["completion_state"] == DeliveryCompletionState.DEFERRED.value
+    )
+    ordinary = sorted(
+        ref
+        for ref, row in by_batch.items()
+        if available and row["completion_state"] == DeliveryCompletionState.INCOMPLETE.value
+    )
+    unknown = sorted(
+        ref
+        for ref, row in by_batch.items()
+        if not available or row["completion_state"] == DeliveryCompletionState.UNKNOWN.value
+    )
     incomplete = sorted(set(by_batch).difference(complete, closed_out))
     # The scope-wide refs and remaining work cover every pending operation, one added to an already complete batch
     # after its arrangement included; only the incomplete batches are listed one by one. Each row is judged once.
@@ -98,19 +120,32 @@ def project_completion_summary(
         row, (members, (unplanned_refs, deferred_refs)) = by_batch[ref], listed[ref]
         unplanned_refs.sort()
         deferred_refs.sort()
-        batches.append({"batch_ref": ref, "completion_state": row["completion_state"] if available else DeliveryCompletionState.UNKNOWN.value,
-                        "issues": row["issues"],
-                        "unplanned_operation_refs": unplanned_refs,
-                        "deferred_operation_refs": deferred_refs,
-                        "operation_count": len(members) if available else None,
-                        "metrics": preparation_metrics(members, available=available),
-                        "reasons": _remaining_reasons(members)})
-    result = {"state": _scope_state(delivery_items, available=available), "source_available": available,
-              "complete_batch_refs": complete, "closed_out_batch_refs": closed_out,
-              "incomplete_batch_refs": incomplete, "ordinary_incomplete_batch_refs": ordinary,
-              "deferred_batch_refs": deferred, "unknown_batch_refs": unknown,
-              "unplanned_operation_refs": unplanned_operations, "deferred_operation_refs": deferred_operations,
-              "remaining_batches": batches, "remaining_work": {"metrics": preparation_metrics(pending, available=available)}}
+        batches.append(
+            {
+                "batch_ref": ref,
+                "completion_state": row["completion_state"] if available else DeliveryCompletionState.UNKNOWN.value,
+                "issues": row["issues"],
+                "unplanned_operation_refs": unplanned_refs,
+                "deferred_operation_refs": deferred_refs,
+                "operation_count": len(members) if available else None,
+                "metrics": preparation_metrics(members, available=available),
+                "reasons": _remaining_reasons(members),
+            }
+        )
+    result = {
+        "state": _scope_state(delivery_items, available=available),
+        "source_available": available,
+        "complete_batch_refs": complete,
+        "closed_out_batch_refs": closed_out,
+        "incomplete_batch_refs": incomplete,
+        "ordinary_incomplete_batch_refs": ordinary,
+        "deferred_batch_refs": deferred,
+        "unknown_batch_refs": unknown,
+        "unplanned_operation_refs": unplanned_operations,
+        "deferred_operation_refs": deferred_operations,
+        "remaining_batches": batches,
+        "remaining_work": {"metrics": preparation_metrics(pending, available=available)},
+    }
     if schedulable_coverage is not None:
         result["schedulable"] = schedulable_coverage
     return result
@@ -122,9 +157,13 @@ def attach_remaining_operations(summary, work_items):
     operations = {batch["batch_ref"]: [] for batch in summary["remaining_batches"]}
     for row in _pending_rows(work_items, operations):
         operations[row["batch_ref"]].append(_remaining_operation(row))
-    batches = [{**{key: value for key, value in batch.items() if key not in ("operation_count", "metrics", "reasons")},
-                "operations": operations[batch["batch_ref"]]}
-               for batch in summary["remaining_batches"]]
+    batches = [
+        {
+            **{key: value for key, value in batch.items() if key not in ("operation_count", "metrics", "reasons")},
+            "operations": operations[batch["batch_ref"]],
+        }
+        for batch in summary["remaining_batches"]
+    ]
     return {**summary, "remaining_batches": batches}
 
 

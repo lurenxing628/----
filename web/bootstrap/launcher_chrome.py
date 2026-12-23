@@ -114,9 +114,13 @@ def stop_aps_chrome_with_result(target_profile: str, *, state_dir: str) -> StopC
     failed_pids = [pid for pid in pids if not kill_runtime_pid(pid, state_dir=state_dir)]
     remaining_pids = _list_aps_chrome_pids(target_profile, state_dir=state_dir)
     if remaining_pids is None:
-        return StopChromeResult(False, "final_recheck_unavailable", target_profile, pids, [], failed_pids, "recheck_failed")
+        return StopChromeResult(
+            False, "final_recheck_unavailable", target_profile, pids, [], failed_pids, "recheck_failed"
+        )
     if remaining_pids:
-        return StopChromeResult(False, "profile_processes_still_running", target_profile, pids, remaining_pids, failed_pids)
+        return StopChromeResult(
+            False, "profile_processes_still_running", target_profile, pids, remaining_pids, failed_pids
+        )
     return StopChromeResult(True, "stopped", target_profile, pids, [], failed_pids)
 
 

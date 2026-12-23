@@ -34,13 +34,15 @@ def test_point_event_keeps_point_contract_across_public_create_and_edit(trial_ca
     insert_schedule_rows(
         case.conn,
         1,
-        [{
-            "op_id": point,
-            "machine_id": "M1",
-            "operator_id": "O1",
-            "start_time": "2026-09-09T11:00:00",
-            "end_time": "2026-09-09T11:00:00",
-        }],
+        [
+            {
+                "op_id": point,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T11:00:00",
+                "end_time": "2026-09-09T11:00:00",
+            }
+        ],
     )
     case.conn.commit()
 
@@ -101,13 +103,15 @@ def test_positive_work_zero_span_never_becomes_point_event_and_duration_mismatch
     insert_schedule_rows(
         case.conn,
         1,
-        [{
-            "op_id": b2_op,
-            "machine_id": "M2",
-            "operator_id": "O2",
-            "start_time": "2026-09-10T08:00:00",
-            "end_time": "2026-09-10T11:00:00",
-        }],
+        [
+            {
+                "op_id": b2_op,
+                "machine_id": "M2",
+                "operator_id": "O2",
+                "start_time": "2026-09-10T08:00:00",
+                "end_time": "2026-09-10T11:00:00",
+            }
+        ],
     )
     case.conn.commit()
     case.command(
@@ -183,14 +187,16 @@ def test_official_point_event_preserves_original_point_dto_and_t1_remaining_quan
     insert_schedule_rows(
         case.conn,
         1,
-        [{
-            "op_id": point,
-            "machine_id": "M1",
-            "operator_id": "O1",
-            "start_time": "2026-09-09T11:00:00",
-            "end_time": "2026-09-09T11:00:00",
-            "remaining_quantity": 3,
-        }],
+        [
+            {
+                "op_id": point,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T11:00:00",
+                "end_time": "2026-09-09T11:00:00",
+                "remaining_quantity": 3,
+            }
+        ],
     )
     case.conn.commit()
 
@@ -239,23 +245,45 @@ def test_closed_out_anchor_reuses_projection_bounds_and_report_timeline_resource
         case.conn,
         1,
         [
-            {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
-             "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T09:00:00"},
-            {"op_id": ext_op, "source": "external", "supplier_id": "S1",
-             "machine_id": None, "operator_id": None,
-             "start_time": "2026-09-09T09:00:00", "end_time": "2026-09-10T00:00:00"},
-            {"op_id": int_op, "machine_id": "M1", "operator_id": "O1",
-             "start_time": "2026-09-10T11:00:00", "end_time": "2026-09-10T14:00:00"},
-            {"op_id": pt_op, "machine_id": "M1", "operator_id": "O1",
-             "start_time": "2026-09-10T14:00:00", "end_time": "2026-09-10T14:00:00"},
+            {
+                "op_id": case.op_id,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T08:00:00",
+                "end_time": "2026-09-09T09:00:00",
+            },
+            {
+                "op_id": ext_op,
+                "source": "external",
+                "supplier_id": "S1",
+                "machine_id": None,
+                "operator_id": None,
+                "start_time": "2026-09-09T09:00:00",
+                "end_time": "2026-09-10T00:00:00",
+            },
+            {
+                "op_id": int_op,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-10T11:00:00",
+                "end_time": "2026-09-10T14:00:00",
+            },
+            {
+                "op_id": pt_op,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-10T14:00:00",
+                "end_time": "2026-09-10T14:00:00",
+            },
         ],
     )
     case.conn.commit()
     for task_ref, payload in (
         (
             case.task(1, case.op_id),
-            case.values(3, actual_start="2026-09-09T08:00:00", actual_end="2026-09-09T09:00:00",
-                        effective_processing_hours=1.0),
+            case.values(
+                3, actual_start="2026-09-09T08:00:00", actual_end="2026-09-09T09:00:00", effective_processing_hours=1.0
+            ),
         ),
         (
             case.task(1, ext_op),
@@ -263,21 +291,36 @@ def test_closed_out_anchor_reuses_projection_bounds_and_report_timeline_resource
         ),
         (
             case.task(1, int_op),
-            case.values(1, actual_start="2026-09-09T08:00:00", actual_end="2026-09-09T08:00:00",
-                        effective_processing_hours=0, actual_machine_ref=case.ref("machine", "M1"),
-                        actual_operator_ref=case.ref("operator", "O1")),
+            case.values(
+                1,
+                actual_start="2026-09-09T08:00:00",
+                actual_end="2026-09-09T08:00:00",
+                effective_processing_hours=0,
+                actual_machine_ref=case.ref("machine", "M1"),
+                actual_operator_ref=case.ref("operator", "O1"),
+            ),
         ),
         (
             case.task(1, int_op),
-            case.values(2, actual_start="2026-09-09T08:00:00", actual_end="2026-09-09T09:30:00",
-                        effective_processing_hours=1.5, actual_machine_ref=case.ref("machine", "M2"),
-                        actual_operator_ref=case.ref("operator", "O2")),
+            case.values(
+                2,
+                actual_start="2026-09-09T08:00:00",
+                actual_end="2026-09-09T09:30:00",
+                effective_processing_hours=1.5,
+                actual_machine_ref=case.ref("machine", "M2"),
+                actual_operator_ref=case.ref("operator", "O2"),
+            ),
         ),
         (
             case.task(1, pt_op),
-            case.values(3, actual_start="2026-09-09T08:30:00", actual_end="2026-09-09T08:30:00",
-                        effective_processing_hours=0, actual_machine_ref=case.ref("machine", "M3"),
-                        actual_operator_ref=case.ref("operator", "O3")),
+            case.values(
+                3,
+                actual_start="2026-09-09T08:30:00",
+                actual_end="2026-09-09T08:30:00",
+                effective_processing_hours=0,
+                actual_machine_ref=case.ref("machine", "M3"),
+                actual_operator_ref=case.ref("operator", "O3"),
+            ),
         ),
     ):
         assert case.command("create", task_ref, payload)["ok"] is True

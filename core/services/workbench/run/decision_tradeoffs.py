@@ -13,27 +13,47 @@ from .decision_impact import drill_target
 _GROUP_PRIORITY = {"completeness": 0, "delivery": 1, "resources": 2, "preparation": 3, "stability": 4, "time": 5}
 # One changeover on a machine: both operations and types with their report segments. The first four fields alone name
 # one operation pair changing types, whatever segments it falls on.
-_EVENT_IDENTITY = ("previous_operation_ref", "next_operation_ref", "previous_type_ref", "next_type_ref",
-                   "previous_segment_index", "next_segment_index")
+_EVENT_IDENTITY = (
+    "previous_operation_ref",
+    "next_operation_ref",
+    "previous_type_ref",
+    "next_type_ref",
+    "previous_segment_index",
+    "next_segment_index",
+)
 
 
 def detail_drill(source, candidate_ref, tab, query):
     """Open ``candidate_ref``'s comparison detail ``tab`` filtered by ``query`` in ``source``'s view context."""
-    return {"run_ref": source.run["run_ref"], "candidate_ref": candidate_ref,
-            "selected_candidate_ref": candidate_ref, "comparison_mode": source.comparison_mode,
-            "reference_candidate_ref": source.reference_ref, "range_start": source.scope["range_start"],
-            "range_end": source.scope["range_end"], "resource_view": source.resource_view,
-            "comparison_tab": tab, "detail_query": query}
+    return {
+        "run_ref": source.run["run_ref"],
+        "candidate_ref": candidate_ref,
+        "selected_candidate_ref": candidate_ref,
+        "comparison_mode": source.comparison_mode,
+        "reference_candidate_ref": source.reference_ref,
+        "range_start": source.scope["range_start"],
+        "range_end": source.scope["range_end"],
+        "resource_view": source.resource_view,
+        "comparison_tab": tab,
+        "detail_query": query,
+    }
 
 
 def detail_support(source, candidate_ref, kind, ref, tab, query):
-    return {"kind": kind, "ref": ref, "candidate_ref": candidate_ref, "side": "selected",
-            "drill": detail_drill(source, candidate_ref, tab, query)}
+    return {
+        "kind": kind,
+        "ref": ref,
+        "candidate_ref": candidate_ref,
+        "side": "selected",
+        "drill": detail_drill(source, candidate_ref, tab, query),
+    }
 
 
 def batch_support(source, candidate_ref, ref):
     """One batch in the batch detail with every delivery state listed."""
-    support = detail_support(source, candidate_ref, "batch", ref, "batches", {"batch_ref": ref, "delivery_filter": "all"})
+    support = detail_support(
+        source, candidate_ref, "batch", ref, "batches", {"batch_ref": ref, "delivery_filter": "all"}
+    )
     support["drill"]["batch_ref"] = ref
     return support
 
@@ -43,21 +63,39 @@ def resource_supports(source, candidate_ref, definition, delta, before_window, a
     the common catalog and ``before_window(ref)`` / ``after_window(ref)``, called only for comparable non-zero
     per-resource differences), each opening its resource detail."""
     kind = definition["key"].split("_", 1)[0]
-    return [detail_support(source, candidate_ref, "resource", ref, "resources", {"resource_kind": kind, "resource_ref": ref})
-            for ref in supporting_resource_refs(source.resource_catalog, before_window, after_window, definition, delta)]
+    return [
+        detail_support(
+            source, candidate_ref, "resource", ref, "resources", {"resource_kind": kind, "resource_ref": ref}
+        )
+        for ref in supporting_resource_refs(source.resource_catalog, before_window, after_window, definition, delta)
+    ]
 
 
 def operation_support(source, candidate_ref, ref, *, row_ref, task_bounds, batch_ref, before):
     """One operation's gantt location on the side holding its arrangement (``before``: the reference), its task
     widening the window (``drill_target``); callers name no closed-out operation on the candidate's side."""
     # operations excludes unavailable baselines before calling with before=True.
-    drill = cast(Dict[str, Any], drill_target(source, batch_ref=batch_ref, operation_ref=ref, before=before,
-                                              window_bounds=source.window_bounds, task_bounds=task_bounds))
+    drill = cast(
+        Dict[str, Any],
+        drill_target(
+            source,
+            batch_ref=batch_ref,
+            operation_ref=ref,
+            before=before,
+            window_bounds=source.window_bounds,
+            task_bounds=task_bounds,
+        ),
+    )
     if not before or source.comparison_mode == "admission_official":
         drill["candidate_ref"] = candidate_ref
     drill.update(resource_view=source.resource_view, selected_row_ref=row_ref)
-    return {"kind": "operation", "ref": ref, "candidate_ref": candidate_ref,
-            "side": "reference" if before else "selected", "drill": drill}
+    return {
+        "kind": "operation",
+        "ref": ref,
+        "candidate_ref": candidate_ref,
+        "side": "reference" if before else "selected",
+        "drill": drill,
+    }
 
 
 def _cancelled(events, other, fields):
@@ -82,8 +120,13 @@ def _unpaired(target, other):
 
 def _event_order(event):
     segment = event["next_segment_index"]
-    return (event["next_start"], event["machine_ref"], event["next_operation_ref"], event["next_row_ref"],
-            -1 if segment is None else segment)
+    return (
+        event["next_start"],
+        event["machine_ref"],
+        event["next_operation_ref"],
+        event["next_row_ref"],
+        -1 if segment is None else segment,
+    )
 
 
 def _by_machine(events):
@@ -108,26 +151,59 @@ def changeover_supports(source, candidate_ref, definition, delta, events, bounds
     reference, selected = (_by_machine(events(name)) for name in ("reference", "selected"))
     target, other = (selected, reference) if side == "selected" else (reference, selected)
     if definition["key"] == "changed_machine_count":
-        return [detail_support(source, candidate_ref, "resource", ref, "changeovers",
-                               {"machine_ref": ref, "event_side": side}) for ref in sorted(set(target) - set(other))[:3]]
-    rows = sorted((event for ref, values in target.items() if len(values) > len(other.get(ref, []))
-                   for event in _unpaired(values, other.get(ref, []))), key=_event_order)[:3]
+        return [
+            detail_support(
+                source, candidate_ref, "resource", ref, "changeovers", {"machine_ref": ref, "event_side": side}
+            )
+            for ref in sorted(set(target) - set(other))[:3]
+        ]
+    rows = sorted(
+        (
+            event
+            for ref, values in target.items()
+            if len(values) > len(other.get(ref, []))
+            for event in _unpaired(values, other.get(ref, []))
+        ),
+        key=_event_order,
+    )[:3]
     found = bounds(side, list(dict.fromkeys(row["next_operation_ref"] for row in rows)))
-    return [{"kind": "changeover", "ref": changeover_event_ref(side, row), "candidate_ref": candidate_ref, "side": side,
-             "drill": changeover_event_drill(
-                 source, row, prefix="next", side=side, candidate_ref=candidate_ref,
-                 batch_ref=source.operation_batch_ref(row["next_operation_ref"]), operation_ref=row["next_operation_ref"],
-                 row_ref=row["next_row_ref"], window_bounds=source.window_bounds,
-                 task_bounds=found[row["next_operation_ref"]])}
-            for row in rows]
+    return [
+        {
+            "kind": "changeover",
+            "ref": changeover_event_ref(side, row),
+            "candidate_ref": candidate_ref,
+            "side": side,
+            "drill": changeover_event_drill(
+                source,
+                row,
+                prefix="next",
+                side=side,
+                candidate_ref=candidate_ref,
+                batch_ref=source.operation_batch_ref(row["next_operation_ref"]),
+                operation_ref=row["next_operation_ref"],
+                row_ref=row["next_row_ref"],
+                window_bounds=source.window_bounds,
+                task_bounds=found[row["next_operation_ref"]],
+            ),
+        }
+        for row in rows
+    ]
 
 
 def collection_support(source, candidate_ref, definition):
     """The whole detail collection of ``definition``, a resource metric's narrowed to its resource kind."""
     group = definition["group"]
-    tab = ("changeovers" if definition["source"] == "archived_changeover_events" else
-           "batches" if group in ("delivery", "completeness") else "resources" if group == "resources" else
-           "preparation" if group == "preparation" else "operations")
+    tab = (
+        "changeovers"
+        if definition["source"] == "archived_changeover_events"
+        else "batches"
+        if group in ("delivery", "completeness")
+        else "resources"
+        if group == "resources"
+        else "preparation"
+        if group == "preparation"
+        else "operations"
+    )
     query = {"resource_kind": definition["key"].split("_", 1)[0]} if group == "resources" else {}
     return detail_support(source, candidate_ref, "collection", None, tab, query)
 
@@ -146,7 +222,14 @@ def _number(value, unit, precision):
 
 def _change(label, value, unit, precision):
     """“〈指标名〉增加 / 减少 N〈单位〉。”，百分数的单位写“个百分点”。调用方只对非零差值取句。"""
-    return label + ("减少" if value < 0 else "增加") + _number(value, unit, precision) + " " + ("个百分点" if unit == "%" else unit) + "。"
+    return (
+        label
+        + ("减少" if value < 0 else "增加")
+        + _number(value, unit, precision)
+        + " "
+        + ("个百分点" if unit == "%" else unit)
+        + "。"
+    )
 
 
 def tradeoff_entry(definition, delta, *, scope, supporting_refs, compared_batch_refs):
@@ -162,9 +245,16 @@ def tradeoff_entry(definition, delta, *, scope, supporting_refs, compared_batch_
     recommended candidate's remaining operations (kind ``preparation``), not when they are the bare collection entry."""
     state, value = delta["state"], delta["value"]
     reason = delta.get("reason")
-    label, unit, precision, source = definition["label"], definition["unit"], definition["precision"], definition["source"]
+    label, unit, precision, source = (
+        definition["label"],
+        definition["unit"],
+        definition["precision"],
+        definition["source"],
+    )
     if state == "different_coverage" and source == "runtime_operation_effort":
-        text = "两侧计入的工序不同，" + (label + "的工时合计相同。" if value == 0 else _change(label, value, unit, precision))
+        text = "两侧计入的工序不同，" + (
+            label + "的工时合计相同。" if value == 0 else _change(label, value, unit, precision)
+        )
         if any(ref["kind"] == "preparation" for ref in supporting_refs):
             text += "推荐方案未安排工序及已保存的工时见明细。"
     elif state == "different_coverage":
@@ -177,12 +267,32 @@ def tradeoff_entry(definition, delta, *, scope, supporting_refs, compared_batch_
         text = label + "与当前基准相同。"
     else:
         text = _change(label, value, unit, precision)
-    return {"metric_key": definition["key"], "label": label, "unit": unit, "precision": precision,
-            **{key: delta[key] for key in ("value", "reference_value", "selected_value", "state", "direction",
-                                           "reference_state", "selected_state")},
-            "scope": scope, "source": source, "metric_version": definition["metric_version"], "reason": reason, "text": text,
-            "compared_batch_count": len(compared_batch_refs), "sample_compared_batch_refs": compared_batch_refs[:3],
-            "supporting_refs": supporting_refs}
+    return {
+        "metric_key": definition["key"],
+        "label": label,
+        "unit": unit,
+        "precision": precision,
+        **{
+            key: delta[key]
+            for key in (
+                "value",
+                "reference_value",
+                "selected_value",
+                "state",
+                "direction",
+                "reference_state",
+                "selected_state",
+            )
+        },
+        "scope": scope,
+        "source": source,
+        "metric_version": definition["metric_version"],
+        "reason": reason,
+        "text": text,
+        "compared_batch_count": len(compared_batch_refs),
+        "sample_compared_batch_refs": compared_batch_refs[:3],
+        "supporting_refs": supporting_refs,
+    }
 
 
 def aggregate_tradeoffs(entries, definitions):
@@ -190,7 +300,12 @@ def aggregate_tradeoffs(entries, definitions):
     eligible = sorted(entries, key=lambda row: order[row["metric_key"]])
     # The actual event metric is the primary business cost. The optimizer's
     # full-span statistic stays in all differences with its own source label.
-    has_actual = any(row["metric_key"] == "type_changeover_count" and row["direction"] in ("better", "worse") for row in entries)
+    has_actual = any(
+        row["metric_key"] == "type_changeover_count" and row["direction"] in ("better", "worse") for row in entries
+    )
     main = [row for row in eligible if not (has_actual and row["metric_key"] == "changeover_count")]
-    return {"benefits": [row for row in main if row["direction"] == "better"][:3],
-            "costs": [row for row in main if row["direction"] == "worse"][:3], "all_differences": entries}
+    return {
+        "benefits": [row for row in main if row["direction"] == "better"][:3],
+        "costs": [row for row in main if row["direction"] == "worse"][:3],
+        "all_differences": entries,
+    }

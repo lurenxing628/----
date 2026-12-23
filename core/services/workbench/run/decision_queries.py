@@ -39,8 +39,18 @@ def snapshot_detail_filters(filters: Mapping[str, Any]) -> Dict[str, Any]:
     return {key: value for key, value in filters.items() if key != "selected_batch_ref"}
 
 
-def normalize_filters(section, *, batch_ref=None, resource_ref=None, change_kind="all", sort=None, order=None,
-                      delivery_filter="all", color_tier=None, selected_batch_ref=None):
+def normalize_filters(
+    section,
+    *,
+    batch_ref=None,
+    resource_ref=None,
+    change_kind="all",
+    sort=None,
+    order=None,
+    delivery_filter="all",
+    color_tier=None,
+    selected_batch_ref=None,
+):
     if section not in ("batches", "operations"):
         reject("invalid_input", "请选择批次交付或工序变化明细。", 422)
     changes = BATCH_CHANGES if section == "batches" else OPERATION_CHANGES
@@ -60,15 +70,27 @@ def normalize_filters(section, *, batch_ref=None, resource_ref=None, change_kind
     for ref in (batch_ref, resource_ref, selected_batch_ref):
         if ref is not None:
             reference(ref)
-    return {"section": section, "batch_ref": batch_ref, "resource_ref": resource_ref, "change_kind": change_kind,
-            "sort": sort, "order": order, "delivery_filter": delivery_filter, "color_tier": normalized_color,
-            "selected_batch_ref": selected_batch_ref}
+    return {
+        "section": section,
+        "batch_ref": batch_ref,
+        "resource_ref": resource_ref,
+        "change_kind": change_kind,
+        "sort": sort,
+        "order": order,
+        "delivery_filter": delivery_filter,
+        "color_tier": normalized_color,
+        "selected_batch_ref": selected_batch_ref,
+    }
 
 
 def parse_page(value, *, size=False):
     parsed = parse_bounded_positive_int(value, max_value=JS_SAFE_INT_MAX)
     if parsed is None or (size and parsed not in (20, 50)):
-        reject("invalid_input", "页码需要为正整数，每页请选择20或50条。" if size else "分页页码和每页数量需要填写正整数。", 422)
+        reject(
+            "invalid_input",
+            "页码需要为正整数，每页请选择20或50条。" if size else "分页页码和每页数量需要填写正整数。",
+            422,
+        )
     return parsed
 
 
@@ -86,9 +108,7 @@ class AdmittedDetailFilters:
     arranged_resources: Optional[Dict[str, Dict[str, Any]]] = None
 
 
-def admit_detail_filters(
-    source, section, filters, *, preload_full_official: bool = False
-) -> AdmittedDetailFilters:
+def admit_detail_filters(source, section, filters, *, preload_full_official: bool = False) -> AdmittedDetailFilters:
     """Validate detail filters against the run archive once and hand out the resolved resource anchor."""
     for batch in (filters["batch_ref"], filters["selected_batch_ref"]):
         if batch is not None and batch not in source.batch_refs:
@@ -153,8 +173,20 @@ def _materialize_batch_row(source, impact, before_by_ref, after_by_ref, window_b
     batch_ref = impact["batch_ref"]
     details = impact["details"]
     previous, current = before_by_ref[batch_ref], after_by_ref[batch_ref]
-    labels = {k: current[k] for k in ("batch_ref", "batch_id", "part_no", "part_label",
-                                      "priority", "quantity", "due_date", "due_state", "due_issue")}
+    labels = {
+        k: current[k]
+        for k in (
+            "batch_ref",
+            "batch_id",
+            "part_no",
+            "part_label",
+            "priority",
+            "quantity",
+            "due_date",
+            "due_state",
+            "due_issue",
+        )
+    }
     hours = impact_public_hours(impact)
     result = {
         **labels,
@@ -184,11 +216,19 @@ def _materialize_batch_row(source, impact, before_by_ref, after_by_ref, window_b
     }
     if include_drill:
         result["drill"] = {
-            "selected": drill_target(source, batch_ref=batch_ref, window_bounds=window_bounds,
-                                     task_bounds=us_bounds(details["target_task_bounds_us"])),
-            "reference": drill_target(source, batch_ref=batch_ref, before=True,
-                                      window_bounds=window_bounds,
-                                      task_bounds=us_bounds(details["reference_task_bounds_us"])),
+            "selected": drill_target(
+                source,
+                batch_ref=batch_ref,
+                window_bounds=window_bounds,
+                task_bounds=us_bounds(details["target_task_bounds_us"]),
+            ),
+            "reference": drill_target(
+                source,
+                batch_ref=batch_ref,
+                before=True,
+                window_bounds=window_bounds,
+                task_bounds=us_bounds(details["reference_task_bounds_us"]),
+            ),
         }
     return result
 
@@ -198,11 +238,22 @@ _SIDE_REASONS = {
     "closed_out": {"code": "closed_out_batch", "message": "整批已在排产起日前完工结案，采用后退出新正式计划。"},
 }
 # The comparison's ``*_chg`` columns in the order a row lists its changed fields.
-_FIELD_CHANGES = (("status", "status_chg"), ("start", "start_chg"), ("end", "end_chg"), ("machine", "m_chg"),
-                  ("operator", "o_chg"), ("supplier", "s_chg"), ("source", "src_chg"))
+_FIELD_CHANGES = (
+    ("status", "status_chg"),
+    ("start", "start_chg"),
+    ("end", "end_chg"),
+    ("machine", "m_chg"),
+    ("operator", "o_chg"),
+    ("supplier", "s_chg"),
+    ("source", "src_chg"),
+)
 # Resource and source changes are compared between two arrangements only.
-_PAIR_CHANGES = (("machine_changed", "m_chg"), ("operator_changed", "o_chg"), ("supplier_changed", "s_chg"),
-                 ("source_changed", "src_chg"))
+_PAIR_CHANGES = (
+    ("machine_changed", "m_chg"),
+    ("operator_changed", "o_chg"),
+    ("supplier_changed", "s_chg"),
+    ("source_changed", "src_chg"),
+)
 
 
 _NON_ORDINARY_UNPLANNED_STATUSES = ("arranged", "unavailable", "closed_out")
@@ -215,10 +266,14 @@ def _side_state(status, disposition=None, *, failure_reason=None):
     if status in _SIDE_REASONS:
         return {"status": status, "reason": _SIDE_REASONS[status]}
     deferred = status == "deferred"
-    reason = unplanned_reason(disposition, failure_reason=failure_reason) if disposition is not None else {
-        "code": "material_deferred" if deferred else "operation_unscheduled",
-        "message": "排产时因缺料保留为待料未排。" if deferred else "这份归档没有给该工序安排时间。",
-    }
+    reason = (
+        unplanned_reason(disposition, failure_reason=failure_reason)
+        if disposition is not None
+        else {
+            "code": "material_deferred" if deferred else "operation_unscheduled",
+            "message": "排产时因缺料保留为待料未排。" if deferred else "这份归档没有给该工序安排时间。",
+        }
+    )
     return {"status": status, "reason": reason}
 
 
@@ -243,9 +298,11 @@ def _materialize_operation_row(
     disp = cat["disposition"]
     paired = row["b_arr"] == row["a_arr"] == 1
     delta = {
-        "start_delta_hours": row["start_delta_hours"], "end_delta_hours": row["end_delta_hours"],
+        "start_delta_hours": row["start_delta_hours"],
+        "end_delta_hours": row["end_delta_hours"],
         **{key: _flag(row[column]) if paired else None for key, column in _PAIR_CHANGES},
-        "status_changed": _flag(row["status_chg"]), "change_kinds": row["change_kinds_csv"].split(","),
+        "status_changed": _flag(row["status_chg"]),
+        "change_kinds": row["change_kinds_csv"].split(","),
         "changed_fields": [field for field, column in _FIELD_CHANGES if row[column] == 1],
     }
     constraints = {
@@ -256,28 +313,54 @@ def _materialize_operation_row(
         "reasons": disp["issues"],
     }
     result = {
-        **{k: cat[k] for k in ("operation_ref", "batch_ref", "batch_label", "part_label",
-                               "sequence", "process_label", "piece_id", "quantity")},
-        "batch_id": cat["batch_label"], "before": before, "after": after,
+        **{
+            k: cat[k]
+            for k in (
+                "operation_ref",
+                "batch_ref",
+                "batch_label",
+                "part_label",
+                "sequence",
+                "process_label",
+                "piece_id",
+                "quantity",
+            )
+        },
+        "batch_id": cat["batch_label"],
+        "before": before,
+        "after": after,
         "before_state": _side_state(
             row["b_status"],
             disp if source.comparison_mode == "candidates" else None,
             failure_reason=before_failure,
         ),
-        "after_state": _side_state(row["a_status"], disp, failure_reason=after_failure), **delta,
+        "after_state": _side_state(row["a_status"], disp, failure_reason=after_failure),
+        **delta,
         "effort": public_standard_effort(cat["effort"]),
-        "runtime_effort": {"before": public_operation_effort(read_stored_json(row["b_prep_json"], dict)),
-                           "after": public_operation_effort(read_stored_json(row["a_prep_json"], dict))},
-        "constraints": constraints, "data_gaps": cat["data_gaps"],
+        "runtime_effort": {
+            "before": public_operation_effort(read_stored_json(row["b_prep_json"], dict)),
+            "after": public_operation_effort(read_stored_json(row["a_prep_json"], dict)),
+        },
+        "constraints": constraints,
+        "data_gaps": cat["data_gaps"],
     }
     if include_drill:
         result["drill"] = {
-            "selected": drill_target(source, batch_ref=cat["batch_ref"], operation_ref=cat["operation_ref"],
-                                     window_bounds=window_bounds,
-                                     task_bounds=us_bounds(a_arr["bounds_us"]) if a_arr is not None else None),
-            "reference": drill_target(source, batch_ref=cat["batch_ref"], operation_ref=cat["operation_ref"],
-                                      before=True, window_bounds=window_bounds,
-                                      task_bounds=us_bounds(b_arr["bounds_us"]) if b_arr is not None else None),
+            "selected": drill_target(
+                source,
+                batch_ref=cat["batch_ref"],
+                operation_ref=cat["operation_ref"],
+                window_bounds=window_bounds,
+                task_bounds=us_bounds(a_arr["bounds_us"]) if a_arr is not None else None,
+            ),
+            "reference": drill_target(
+                source,
+                batch_ref=cat["batch_ref"],
+                operation_ref=cat["operation_ref"],
+                before=True,
+                window_bounds=window_bounds,
+                task_bounds=us_bounds(b_arr["bounds_us"]) if b_arr is not None else None,
+            ),
         }
     return result
 
@@ -362,8 +445,10 @@ def read_detail_page(source, admitted: AdmittedDetailFilters, *, page: int = 1, 
     offset = (page - 1) * size
     run_ref, window_bounds = source.run["run_ref"], source.window_bounds
     summary, batches = _saved_batch_summary(source)
-    options = {"batches": batches,
-               "resources": sorted(resources.values(), key=lambda item: (item["kind"], item["label"], item["ref"]))}
+    options = {
+        "batches": batches,
+        "resources": sorted(resources.values(), key=lambda item: (item["kind"], item["label"], item["ref"])),
+    }
     referenced_resources: Set[str] = set()
     if section == "batches":
         ref_kind, ref_ref = source.impact_reference()
@@ -404,8 +489,9 @@ def read_detail_page(source, admitted: AdmittedDetailFilters, *, page: int = 1, 
                 )
     else:
         ref_side, sel_side, ref_avail = _sides(source)
-        rows, total = source.repo.page_side_operations(run_ref, ref_side, sel_side, ref_avail=ref_avail, filters=filters,
-                                                       offset=offset, limit=size)
+        rows, total = source.repo.page_side_operations(
+            run_ref, ref_side, sel_side, ref_avail=ref_avail, filters=filters, offset=offset, limit=size
+        )
         items = _materialize_operation_rows(source, rows, window_bounds, include_drill=True)
         for row in options["resources"]:
             referenced_resources.add(row["ref"])
@@ -416,19 +502,35 @@ def read_detail_page(source, admitted: AdmittedDetailFilters, *, page: int = 1, 
                     if side["supplier"] is not None:
                         referenced_resources.add(side["supplier"]["ref"])
         selected_batch, impact_summary = None, None
-    return DetailPage(admitted, page, size, summary, options, items, total, selected_batch, impact_summary,
-                      source.resource_business_codes(referenced_resources))
+    return DetailPage(
+        admitted,
+        page,
+        size,
+        summary,
+        options,
+        items,
+        total,
+        selected_batch,
+        impact_summary,
+        source.resource_business_codes(referenced_resources),
+    )
 
 
 def decision_details(source, detail: DetailPage) -> Dict[str, Any]:
     page, size, total = detail.page, detail.size, detail.total
-    result = {"run_ref": source.run["run_ref"], "scope": source.scope, "baseline": source.baseline,
-              "candidate": {"candidate_ref": source.selected_ref, "label": source.selected["label"]},
-              "filters": dict(detail.admitted.filters), "filter_options": detail.options, "items": detail.items,
-              "page": page_dict(page, size, total, has_more=(page - 1) * size + size < total),
-              "summary": {**_batch_summary(source, detail.summary), "scope": "full_admission"},
-              "metric_version": METRIC_VERSION,
-              "resource_business_codes": detail.resource_business_codes}
+    result = {
+        "run_ref": source.run["run_ref"],
+        "scope": source.scope,
+        "baseline": source.baseline,
+        "candidate": {"candidate_ref": source.selected_ref, "label": source.selected["label"]},
+        "filters": dict(detail.admitted.filters),
+        "filter_options": detail.options,
+        "items": detail.items,
+        "page": page_dict(page, size, total, has_more=(page - 1) * size + size < total),
+        "summary": {**_batch_summary(source, detail.summary), "scope": "full_admission"},
+        "metric_version": METRIC_VERSION,
+        "resource_business_codes": detail.resource_business_codes,
+    }
     if detail.admitted.section == "batches":
         result["selected_batch"] = detail.selected_batch
         result["impact_summary"] = detail.impact_summary

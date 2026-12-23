@@ -60,7 +60,9 @@ def export_cell_value(value, field, row, fmt, kind=None):
             raise file_error("工种编号列表里有无效内容，没有导出。请到资料总览核对。", row, field) from exc
     elif field in NUMERIC_FIELDS:
         if not is_exact_finite_number(value):
-            raise file_error("这个格子里存的数字不合法，没有导出，系统也没有替你改成 0。请到资料总览修正后重试。", row, field)
+            raise file_error(
+                "这个格子里存的数字不合法，没有导出，系统也没有替你改成 0。请到资料总览修正后重试。", row, field
+            )
         return value
     elif type(value) is not str:
         raise file_error("这个格子里存的内容不是文字，没有导出。请到资料总览修正后重试。", row, field)
@@ -73,8 +75,10 @@ def export_row_values(values, row_number, fmt):
     """只读导出（正式计划、候选方案）的一行，每格按它的实际类型走 ``export_cell_value`` 同一套回导编码：数按数值列
     （``default_days``）校验、仍是数（XLSX 数值格，CSV 写最短十进制）；文字按文字列校验，开头的反斜杠转义一次；
     空写 ``\\N``。CSV 里文字一律加一撇。"""
-    cells = [export_cell_value(value, "default_days" if type(value) in (int, float) else "text", row_number, fmt)
-             for value in values]
+    cells = [
+        export_cell_value(value, "default_days" if type(value) in (int, float) else "text", row_number, fmt)
+        for value in values
+    ]
     return [_csv_text(cell) for cell in cells] if fmt == "csv" else cells
 
 
@@ -98,21 +102,31 @@ def _escaped_text(value, field, row, fmt):
 
 def _checked_text(value, field, row, fmt):
     if fmt == "xlsx" and has_invalid_xlsx_text(value):
-        raise file_error("这个格子里有 XLSX 放不下的字符，或者超过 32767 个字，没有导出，内容也没有被截断。请改用 CSV。", row, field)
+        raise file_error(
+            "这个格子里有 XLSX 放不下的字符，或者超过 32767 个字，没有导出，内容也没有被截断。请改用 CSV。", row, field
+        )
     if fmt == "csv" and "\x00" in value:
-        raise file_error("这个格子里有 CSV 处理不了的空字符，没有导出，原内容也没有被删。请到资料总览修正后重试。", row, field)
+        raise file_error(
+            "这个格子里有 CSV 处理不了的空字符，没有导出，原内容也没有被删。请到资料总览修正后重试。", row, field
+        )
     return value
 
 
 def write_resource_file(kind, rows, fmt, *, template=False, category=None):
     descriptor = table_descriptor(kind, category=category)
     # 下载文件名按界面上的叫法写，不用内部代号；工种还要分自制与外协。
-    filename = ((OP_TYPE_CATEGORY_LABELS[category] if category else "") + descriptor["file_stem"]
-                + ("导入模板" if template else "清单"))
+    filename = (
+        (OP_TYPE_CATEGORY_LABELS[category] if category else "")
+        + descriptor["file_stem"]
+        + ("导入模板" if template else "清单")
+    )
     if fmt == "csv":
         return _csv(kind, rows, filename, descriptor)
     return write_template_xlsx(
-        rows, filename, template, descriptor,
+        rows,
+        filename,
+        template,
+        descriptor,
         cell_value=lambda raw, field, row_no: _cell_text(export_cell_value(raw, field, row_no, "xlsx", kind)),
         min_width=24,
     )
@@ -127,7 +141,9 @@ def _csv(kind, rows, filename, descriptor):
         writer = csv.writer(text, lineterminator="\r\n")
         writer.writerow([item["label"] for item in columns])
         for count, row in enumerate(rows, 1):
-            writer.writerow([_csv_text(export_cell_value(row[field], field, count + 1, "csv", kind)) for field in fields])
+            writer.writerow(
+                [_csv_text(export_cell_value(row[field], field, count + 1, "csv", kind)) for field in fields]
+            )
         text.flush()
         buffer.seek(0)
         return FileDownload(filename + ".csv", "text/csv; charset=utf-8", buffer.read(), count)

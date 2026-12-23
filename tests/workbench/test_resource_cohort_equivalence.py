@@ -114,11 +114,22 @@ def _old_fraction_window_statistics(
         "pressure_threshold": threshold,
     }
     summary = {
-        "state": "complete" if not unknown_periods else
-        "unavailable" if unavailable_periods == day_count else "partial",
-        **{field: result[field] for field in (
-            "high_pressure", "demand_overload", "high_pressure_period_count",
-            "demand_overload_period_count", "conflict_period_count", "high_pressure_periods")},
+        "state": "complete"
+        if not unknown_periods
+        else "unavailable"
+        if unavailable_periods == day_count
+        else "partial",
+        **{
+            field: result[field]
+            for field in (
+                "high_pressure",
+                "demand_overload",
+                "high_pressure_period_count",
+                "demand_overload_period_count",
+                "conflict_period_count",
+                "high_pressure_periods",
+            )
+        },
         "conflict": True if conflict_count else None if conflict_unknown else False,
         "period_peak_utilization": result["daily_peak_utilization"],
         "unknown_period_count": unknown_periods,
@@ -139,7 +150,9 @@ def _old_solo_precompute_cohorts(
     for view in RUN_RESOURCE_VIEW_VALUES:
         pools = [pack["resource_views"][view]["resources"] for pack in candidate_packs]
         cand_res[view] = resource_catalog(pools, context_resources)
-        off_res[view] = resource_catalog(pools + [official_pack["resource_views"][view]["resources"]], context_resources)
+        off_res[view] = resource_catalog(
+            pools + [official_pack["resource_views"][view]["resources"]], context_resources
+        )
     all_res = {r["ref"]: r for v in RUN_RESOURCE_VIEW_VALUES for r in off_res[v]}
     norm_cals = {
         resource["ref"]: ResourceCalendar(calendar["days"])
@@ -181,14 +194,14 @@ def _old_solo_precompute_cohorts(
 
     out_official = solo_side(official_pack, official_pack["available"], ("admission_official",))
     out_candidates = {
-        pack["candidate_ref"]: solo_side(pack, True, ("admission_official", "candidates"))
-        for pack in candidate_packs
+        pack["candidate_ref"]: solo_side(pack, True, ("admission_official", "candidates")) for pack in candidate_packs
     }
     return out_official, out_candidates
 
 
 def _multi_resource_calendar(machine_days=None, operator_days_by_id=None) -> ArchivedCalendar:
     """Archived calendar supporting MACHINE, MACHINE2, OPERATOR, and OPERATOR2."""
+
     def day_row(date: str, periods, **owner):
         return {
             **owner,
@@ -206,31 +219,31 @@ def _multi_resource_calendar(machine_days=None, operator_days_by_id=None) -> Arc
         for date, periods in sorted(days.items()):
             op_rows.append(day_row(date, periods, operator_id=op_id))
     resources = (MACHINE, MACHINE2, OPERATOR, OPERATOR2)
-    return ArchivedCalendar({
-        "SchemaVersion": [{"id": 1, "version": CURRENT_SCHEMA_VERSION}],
-        "WorkbenchEntityRefs": [
-            {"kind": r["kind"], "ref": r["ref"], "entity_key": r["saved_id"], "active": 1}
-            for r in resources
-        ],
-        "Machines": [
-            {"machine_id": r["saved_id"], "name": r["label"], "status": "active"}
-            for r in (MACHINE, MACHINE2)
-        ],
-        "Operators": [
-            {"operator_id": r["saved_id"], "name": r["label"], "status": "active", "max_concurrent_machines": 1}
-            for r in (OPERATOR, OPERATOR2)
-        ],
-        "WorkCalendar": [day_row(date, periods) for date, periods in sorted((machine_days or {}).items())],
-        "OperatorCalendar": op_rows,
-        "MachineDowntimes": [],
-        "WorkbenchOperatorProfiles": [
-            {"operator_id": r["saved_id"], "shift_profile_id": "retired-shift", "skills_declared": 0}
-            for r in (OPERATOR, OPERATOR2)
-        ],
-        "WorkbenchShiftProfiles": [],
-        "WorkbenchShiftPatternDays": [],
-        "WorkbenchCalendarDefaults": [{"singleton": 1, "periods_json": "[]"}],
-    })
+    return ArchivedCalendar(
+        {
+            "SchemaVersion": [{"id": 1, "version": CURRENT_SCHEMA_VERSION}],
+            "WorkbenchEntityRefs": [
+                {"kind": r["kind"], "ref": r["ref"], "entity_key": r["saved_id"], "active": 1} for r in resources
+            ],
+            "Machines": [
+                {"machine_id": r["saved_id"], "name": r["label"], "status": "active"} for r in (MACHINE, MACHINE2)
+            ],
+            "Operators": [
+                {"operator_id": r["saved_id"], "name": r["label"], "status": "active", "max_concurrent_machines": 1}
+                for r in (OPERATOR, OPERATOR2)
+            ],
+            "WorkCalendar": [day_row(date, periods) for date, periods in sorted((machine_days or {}).items())],
+            "OperatorCalendar": op_rows,
+            "MachineDowntimes": [],
+            "WorkbenchOperatorProfiles": [
+                {"operator_id": r["saved_id"], "shift_profile_id": "retired-shift", "skills_declared": 0}
+                for r in (OPERATOR, OPERATOR2)
+            ],
+            "WorkbenchShiftProfiles": [],
+            "WorkbenchShiftPatternDays": [],
+            "WorkbenchCalendarDefaults": [{"singleton": 1, "periods_json": "[]"}],
+        }
+    )
 
 
 def _pack(tasks_selected, tasks_full, *, actual_refs=frozenset(), candidate_ref=None):
@@ -271,11 +284,13 @@ def test_integer_cross_multiply_exact_boundaries_and_peak_matching():
     """4.8h/6h == 0.8 (plus -1us and +1us neighbors) and peak tracking match independent Fraction reference bit-for-bit."""
     d1, d2, d3 = "2026-09-07", "2026-09-08", "2026-09-09"
     start, end = at("00:00:00", d1), at("00:00:00", "2026-09-10")
-    archived = saved_calendar({
-        d1: [("08:00", "14:00")],  # 6h
-        d2: [("08:00", "14:00")],  # 6h
-        d3: [("08:00", "16:00")],  # 8h
-    })
+    archived = saved_calendar(
+        {
+            d1: [("08:00", "14:00")],  # 6h
+            d2: [("08:00", "14:00")],  # 6h
+            d3: [("08:00", "16:00")],  # 8h
+        }
+    )
     days = resource_calendar(archived, MACHINE, start, end)
     exact_dt = datetime.fromisoformat(at("12:48:00", d1))
     below_end = (exact_dt - timedelta(microseconds=1)).isoformat()
@@ -332,12 +347,16 @@ def test_whole_window_cohort_signals_against_independent_expectations():
         task("act-1", "op:a1", at("08:00:00", d1), at("10:00:00", d1), segment_index=0),
         task("act-1", "op:a1", at("19:00:00", d1), at("20:00:00", d1), segment_index=1),
     ]
-    idx_off = measure(off_shift_rows, start, end, archived, actual_occupancy_refs=frozenset({("act-1", 0), ("act-1", 1)}))
+    idx_off = measure(
+        off_shift_rows, start, end, archived, actual_occupancy_refs=frozenset({("act-1", 0), ("act-1", 1)})
+    )
     for win in (idx_off.cohort_window(MACHINE, m_days), idx_off.window(MACHINE, m_days)):
         assert win["off_shift_actual_work"] is True
         assert win["zero_capacity_reservation"] is False
         assert win["conflict"] is False
-    assert resource_summary([idx_off.cohort_window(MACHINE, m_days)], kind="machine")["off_shift_actual_work_count"] == 1
+    assert (
+        resource_summary([idx_off.cohort_window(MACHINE, m_days)], kind="machine")["off_shift_actual_work_count"] == 1
+    )
 
     # 2. Actual report on unknown operator day d2 -> off_shift_actual_work=None; planned reservation on known rest d2 -> zero_capacity=True.
     unk_act_rows = [task("act-u", "op:au", at("19:00:00", d2), at("20:00:00", d2), segment_index=0)]
@@ -380,10 +399,12 @@ def test_night_shift_tail_known_coverage_and_tri_state_precedence():
     start, end = at("00:00:00", d1), at("00:00:00", "2026-09-11")
     # d1 known night shift 22:00-02:00 spilling 2h into unknown d2 (has_known_coverage=True on d2);
     # d3 unknown without spill; d4 known 08:00-12:00.
-    archived = saved_calendar(operator_days={
-        d1: [("22:00", "02:00")],
-        d4: [("08:00", "12:00")],
-    })
+    archived = saved_calendar(
+        operator_days={
+            d1: [("22:00", "02:00")],
+            d4: [("08:00", "12:00")],
+        }
+    )
     days = resource_calendar(archived, OPERATOR, start, end)
 
     scenarios = [
@@ -457,8 +478,12 @@ def test_zero_capacity_unread_calendar_work_unavailable_and_point_window():
         operators={OPERATOR["ref"]: {"status": "active", "max_concurrent_machines": 1}},
     )
     idx_unread = ResourceTaskIndex(
-        rows, datetime.fromisoformat(start), datetime.fromisoformat(end),
-        calendar=unread, cross_window=True, task_intervals=task_interval_map(rows),
+        rows,
+        datetime.fromisoformat(start),
+        datetime.fromisoformat(end),
+        calendar=unread,
+        cross_window=True,
+        task_intervals=task_interval_map(rows),
     )
     win_unread = idx_unread.window(MACHINE, unread)
     coh_unread = idx_unread.cohort_window(MACHINE, unread)
@@ -470,8 +495,12 @@ def test_zero_capacity_unread_calendar_work_unavailable_and_point_window():
     # 4. Point window with crossing task: whole-window task_count==1 (>0) while day span_occupied_us==0.
     pt = at("09:00:00", "2026-09-08")
     idx_pt = ResourceTaskIndex(
-        rows, datetime.fromisoformat(pt), datetime.fromisoformat(pt),
-        calendar=unread, cross_window=False, task_intervals=task_interval_map(rows),
+        rows,
+        datetime.fromisoformat(pt),
+        datetime.fromisoformat(pt),
+        calendar=unread,
+        cross_window=False,
+        task_intervals=task_interval_map(rows),
     )
     win_pt = idx_pt.window(MACHINE, unread)
     coh_pt = idx_pt.cohort_window(MACHINE, unread)
@@ -515,8 +544,12 @@ def test_cross_side_merging_and_same_side_view_dedup_match_solo_byte_for_byte(mo
         task("c2-2", "op:2", at("09:00:00", d1), at("11:00:00", d1)),
     ]
     c2_extra = task(
-        "c2-bg", "op:bg", at("08:00:00", d3), at("12:00:00", d3),
-        machine=MACHINE2, operator=OPERATOR2,
+        "c2-bg",
+        "op:bg",
+        at("08:00:00", d3),
+        at("12:00:00", d3),
+        machine=MACHINE2,
+        operator=OPERATOR2,
     )
     c2_pack = _pack(
         c2_sel,

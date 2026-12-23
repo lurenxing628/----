@@ -193,9 +193,7 @@ def compact_tasks_and_planned(
     for p_task, p_raw in zip(planned_tasks, planned_task_rows):
         existing = by_raw_id.get(id(p_raw))
         if existing is not None:
-            planned.append(
-                existing._replace(occupied_segments=()) if existing.occupied_segments else existing
-            )
+            planned.append(existing._replace(occupied_segments=()) if existing.occupied_segments else existing)
         else:
             planned.append(compact_task(p_task, p_raw, intern, intern_int))
     return physical, tuple(planned)
@@ -204,8 +202,7 @@ def compact_tasks_and_planned(
 def compact_downtime_response(response: ProjectResponse) -> ProjectResponse:
     """Intern zero-overlap rows inside ``ProjectResponse`` to avoid thousands of duplicate tuple instances."""
     overlaps = tuple(
-        _NO_OVERLAP if row.union_overlap_us == 0 and row.hit_count == 0 else row
-        for row in response.task_overlaps
+        _NO_OVERLAP if row.union_overlap_us == 0 and row.hit_count == 0 else row for row in response.task_overlaps
     )
     return response._replace(task_overlaps=overlaps)
 

@@ -76,10 +76,13 @@ def runtime_identity(app) -> Dict[str, Any]:
     db_path = normalize_runtime_db_path(app.config["DATABASE_PATH"])
     identity = app.extensions.get(RUNTIME_IDENTITY_EXTENSION)
     if identity is None:
-        identity = app.extensions.setdefault(RUNTIME_IDENTITY_EXTENSION, {
-            "instance_id": uuid.uuid4().hex,
-            "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        })
+        identity = app.extensions.setdefault(
+            RUNTIME_IDENTITY_EXTENSION,
+            {
+                "instance_id": uuid.uuid4().hex,
+                "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            },
+        )
     return {
         "pid": os.getpid(),
         "owner": str(app.config.get("APS_RUNTIME_OWNER") or ""),

@@ -119,9 +119,7 @@ class VersionArchive:
     @property
     def relations(self) -> Mapping[str, List[str]]:
         if self._relations is None:
-            matched = [
-                row for row in self._source.table("ScheduleVersionRelations") if row["version"] == self.version
-            ]
+            matched = [row for row in self._source.table("ScheduleVersionRelations") if row["version"] == self.version]
             if len(matched) != 1:
                 raise StoredJsonCorrupt()
             self._relations = read_stored_json(matched[0]["predecessor_refs_json"], dict)
@@ -144,8 +142,11 @@ def live_version_batches(archive: VersionArchive, batch_ids_by_ref: Mapping[str,
     """``archive`` 批次头里身份仍有效的批次：永久编号 → 当前批次号。``batch_ids_by_ref`` 是读源的有效批次身份
     （``live_batch_ids_by_ref``）：已删除批次的身份已失效，同号重建的新批次是另一个永久编号，都不在其中。SQL 侧的
     同一条规则是 ``schedule_version_archive_repo.LIVE_VERSION_BATCH_IDS_SQL``。"""
-    return {row["batch_ref"]: batch_ids_by_ref[row["batch_ref"]] for row in archive.batches.values()
-            if row["batch_ref"] in batch_ids_by_ref}
+    return {
+        row["batch_ref"]: batch_ids_by_ref[row["batch_ref"]]
+        for row in archive.batches.values()
+        if row["batch_ref"] in batch_ids_by_ref
+    }
 
 
 def withdrawn_batch_refs(withdrawals: Iterable[Mapping[str, Any]], version) -> FrozenSet[str]:
@@ -160,8 +161,9 @@ def chassis_batch_ids(source, archive: VersionArchive, batch_ids_by_ref: Mapping
     登记撤出（``source`` 的 ``ScheduleBatchWithdrawals``，``withdrawn_batch_refs``）的批次的当前批次号。SQL 侧的同一条
     规则是 ``schedule_version_archive_repo.ACTIVE_CHASSIS_BATCH_IDS_SQL``。"""
     withdrawn = withdrawn_batch_refs(source.table("ScheduleBatchWithdrawals"), archive.version)
-    return frozenset(batch_id for ref, batch_id in live_version_batches(archive, batch_ids_by_ref).items()
-                     if ref not in withdrawn)
+    return frozenset(
+        batch_id for ref, batch_id in live_version_batches(archive, batch_ids_by_ref).items() if ref not in withdrawn
+    )
 
 
 @dataclass(frozen=True)

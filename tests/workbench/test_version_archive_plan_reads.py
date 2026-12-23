@@ -54,9 +54,9 @@ def _publish_v1(case):
     adopter = candidate_adoption_service(case.conn)
     preview = adopter.preview(refs[0])
     assert preview["validation"]["can_adopt"] is True, preview
-    plan = adopter.adopt(refs[0], preview["write_context"]["write_token"], "archive-plan-reads-v1", INTENT)[
-        "data"
-    ]["official_plan"]
+    plan = adopter.adopt(refs[0], preview["write_context"]["write_token"], "archive-plan-reads-v1", INTENT)["data"][
+        "official_plan"
+    ]
     return plan, op_b2
 
 
@@ -96,9 +96,9 @@ def _read_version(api, plan_ref, window):
     ]
     capacity = api.read(path + "/capacity", snapshot_ref=token)["data"]
     narrow = api.read(path + "/workspace", **window)
-    narrow_graph = api.read(
-        path + "/gantt-graph", snapshot_ref=narrow["meta"]["snapshot_ref"], **window
-    )["data"]["gantt_graph"]
+    narrow_graph = api.read(path + "/gantt-graph", snapshot_ref=narrow["meta"]["snapshot_ref"], **window)["data"][
+        "gantt_graph"
+    ]
     return {
         "tasks": data["tasks"],
         "pages": pages,
@@ -133,6 +133,7 @@ def _adopt_ref(case, key, candidate_ref):
 
 # ---- 1. 正式计划视角 ----
 
+
 @pytest.mark.parametrize("change", ["deleted", "due_changed", "recreated"])
 def test_published_version_reads_only_its_own_archive_after_batch_changes(candidate_case, change):
     case = candidate_case
@@ -148,7 +149,9 @@ def test_published_version_reads_only_its_own_archive_after_batch_changes(candid
     by_batch = {row["batch_id"]: row for row in published["delivery"]["items"]}
     assert set(by_batch) == {"B1", "B2"}
     assert (by_batch["B1"]["batch_ref"], by_batch["B1"]["due_date"], by_batch["B1"]["part_label"]) == (
-        old_b1_ref, "2026-09-20", "发布时零件一",
+        old_b1_ref,
+        "2026-09-20",
+        "发布时零件一",
     )
     assert published["delivery"]["basis"]["operation_scope"] == "published_version_operations"
     assert published["narrow_node_count"] == published["narrow_graph_nodes"] > 0
@@ -161,6 +164,7 @@ def test_published_version_reads_only_its_own_archive_after_batch_changes(candid
 
 
 # ---- 2. 值班台 / 现场报工 / 结案视角 ----
+
 
 def _make_field_case(tmp_path):
     path = tmp_path / "version-archive-field.sqlite"
@@ -178,12 +182,26 @@ def _make_field_case(tmp_path):
         )
     case = LedgerCase(conn)
     ops = {"B1": case.op("OP-B1", batch="B1"), "B2": case.op("OP-B2", batch="B2")}
-    publish_official_plan(conn, 1, [
-        {"op_id": ops["B1"], "machine_id": "M1", "operator_id": "O1",
-         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T10:00:00"},
-        {"op_id": ops["B2"], "machine_id": "M1", "operator_id": "O1",
-         "start_time": "2026-09-09T10:00:00", "end_time": "2026-09-09T12:00:00"},
-    ])
+    publish_official_plan(
+        conn,
+        1,
+        [
+            {
+                "op_id": ops["B1"],
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T08:00:00",
+                "end_time": "2026-09-09T10:00:00",
+            },
+            {
+                "op_id": ops["B2"],
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T10:00:00",
+                "end_time": "2026-09-09T12:00:00",
+            },
+        ],
+    )
     conn.commit()
     case.path, case.ops = path, ops
     case.v1_tasks = {b: case.task(1, op_id) for b, op_id in ops.items()}
@@ -208,7 +226,9 @@ def test_dashboard_and_field_isolate_v1_archive_from_active_chassis(tmp_path):
         reader = WorkbenchDashboardService(case.conn)
         with reader.read_snapshot():
             sources = reader.load(NOW)
-        delivery_heads = {r["batch_id"]: (r["batch_ref"], r["part_label"], r["due_date"]) for r in sources.facts.delivery_items}
+        delivery_heads = {
+            r["batch_id"]: (r["batch_ref"], r["part_label"], r["due_date"]) for r in sources.facts.delivery_items
+        }
         assert delivery_heads["B1"] == (case.v1_refs["B1"], "一号件", "2026-09-20")
         assert [row["ref"] for row in sources.facts.pending_batches()] == [new_b1_ref]
         timeline, *_ = read_dashboard_analysis(case.conn, query=DashboardAnalysisQuery("timeline", size=100), as_of=NOW)
@@ -223,7 +243,9 @@ def test_dashboard_and_field_isolate_v1_archive_from_active_chassis(tmp_path):
         )
         assert template.status_code == 200
         assert [row["task_ref"] for row in reading["data"]["tasks"]] == [case.v1_tasks["B2"]]
-        assert [row["values"]["task_ref"] for row in decode_reports(template.data, parsed_times={})] == [case.v1_tasks["B2"]]
+        assert [row["values"]["task_ref"] for row in decode_reports(template.data, parsed_times={})] == [
+            case.v1_tasks["B2"]
+        ]
         with pytest.raises(WorkbenchCommandRejected) as rejected:
             case.command("create", case.v1_tasks["B1"], case.values(1))
         assert (rejected.value.code, rejected.value.status) == ("entity_not_found", 404)
@@ -236,10 +258,19 @@ def test_closed_out_batch_enters_v2_report_scope_once(tmp_path):
     case = _make_field_case(tmp_path)
     try:
         assert case.command("create", case.v1_tasks["B1"], case.values(10))["result"] == "committed"
-        publish_official_plan(case.conn, 2, [
-            {"op_id": case.ops["B2"], "machine_id": "M1", "operator_id": "O1",
-             "start_time": "2026-09-10T08:00:00", "end_time": "2026-09-10T10:00:00"},
-        ])
+        publish_official_plan(
+            case.conn,
+            2,
+            [
+                {
+                    "op_id": case.ops["B2"],
+                    "machine_id": "M1",
+                    "operator_id": "O1",
+                    "start_time": "2026-09-10T08:00:00",
+                    "end_time": "2026-09-10T10:00:00",
+                },
+            ],
+        )
         case.conn.commit()
         v2_b2 = case.task(2, case.ops["B2"])
         repo = WorkbenchReportFactsRepository(case.conn)
@@ -251,6 +282,7 @@ def test_closed_out_batch_enters_v2_report_scope_once(tmp_path):
 
 
 # ---- 3. 决策对比视角 ----
+
 
 def test_decision_official_side_reads_v1_archive_after_b1_rebuilt_and_redated(candidate_case):
     case = candidate_case
@@ -280,27 +312,42 @@ def test_decision_official_side_reads_v1_archive_after_b1_rebuilt_and_redated(ca
     assert by_op[b1_op_ref]["status"] == "baseline_only"
     assert by_op[b1_op_ref]["batch_ref"] == b1_ref
 
-    full_q = admit_decision_query(selected_candidate_ref=cand_ref, comparison_mode="admission_official",
-                                  resource_view="full_candidate")
-    workspace, _ = read_view(load_reference_workspace, case.conn, run_ref, bind_snapshot=_NOOP_BIND, admitted_query=full_q)
+    full_q = admit_decision_query(
+        selected_candidate_ref=cand_ref, comparison_mode="admission_official", resource_view="full_candidate"
+    )
+    workspace, _ = read_view(
+        load_reference_workspace, case.conn, run_ref, bind_snapshot=_NOOP_BIND, admitted_query=full_q
+    )
     assert set(workspace["workspace_scope"]["batch_refs"]) == {b1_ref, b2_ref}
-    decision, _ = read_view(load_run_decision, case.conn, run_ref, bind_snapshot=_NOOP_BIND,
-                            admitted_query=admit_decision_query(selected_candidate_ref=cand_ref, comparison_mode="admission_official"))
+    decision, _ = read_view(
+        load_run_decision,
+        case.conn,
+        run_ref,
+        bind_snapshot=_NOOP_BIND,
+        admitted_query=admit_decision_query(selected_candidate_ref=cand_ref, comparison_mode="admission_official"),
+    )
     assert decision["baseline"]["coverage"]["delivery"]["batch_count"] == 1
 
 
 # ---- 4. 试调视角 ----
 
+
 @pytest.mark.parametrize(
     "mode,expected_reason",
-    [("deleted", "operation_identity_changed"), ("rebuilt", "operation_identity_changed"), ("withdrawn", "batch_withdrawn")],
+    [
+        ("deleted", "operation_identity_changed"),
+        ("rebuilt", "operation_identity_changed"),
+        ("withdrawn", "batch_withdrawn"),
+    ],
 )
 def test_trial_from_v1_isolates_retired_b1_as_background_and_adopts_b2(trial_case, mode, expected_reason):
     case = trial_case
     case.batch("B2")
     b2 = case.operation("B2", machine_id="M2", operator_id="O2")
     case.conn.commit()
-    v1 = _adopt_ref(case, "trial-v1-" + mode, _run_candidate(case, "trial-v1-" + mode, "B1", "B2").candidate["candidate_ref"])
+    v1 = _adopt_ref(
+        case, "trial-v1-" + mode, _run_candidate(case, "trial-v1-" + mode, "B1", "B2").candidate["candidate_ref"]
+    )
     b1_ref = case.ref("batch", "B1")
 
     withdraw_batch(case.conn, "B1")
@@ -319,19 +366,37 @@ def test_trial_from_v1_isolates_retired_b1_as_background_and_adopts_b2(trial_cas
     assert draft["validation"]["issues"] == []
 
     movable = next(i for i, t in enumerate(draft["tasks"]) if t["batch_id"] == "B2")
-    moved = changed(case, draft, task=movable, start="2026-09-09T13:00:00", machine="M2", operator="O2",
-                    key="archive-trial-move-" + mode)
-    saved = written_scenario(trial_service(case.conn), trial_service(case.conn).save(
-        moved["draft_ref"], {"name": "Retired B1 " + mode}, moved["write_context"]["write_token"],
-        "archive-trial-save-" + mode,
-    ))
+    moved = changed(
+        case,
+        draft,
+        task=movable,
+        start="2026-09-09T13:00:00",
+        machine="M2",
+        operator="O2",
+        key="archive-trial-move-" + mode,
+    )
+    saved = written_scenario(
+        trial_service(case.conn),
+        trial_service(case.conn).save(
+            moved["draft_ref"],
+            {"name": "Retired B1 " + mode},
+            moved["write_context"]["write_token"],
+            "archive-trial-save-" + mode,
+        ),
+    )
     adopter = trial_adoption_service(case.conn)
     checked = adopter.preview(saved["scenario_ref"])
     assert checked["validation"]["can_adopt"] is True, checked
-    adopted = adopter.adopt(saved["scenario_ref"], checked["write_context"]["write_token"],
-                            "archive-trial-adopt-" + mode, INTENT)
+    adopted = adopter.adopt(
+        saved["scenario_ref"], checked["write_context"]["write_token"], "archive-trial-adopt-" + mode, INTENT
+    )
     assert adopted["result"] == "committed"
-    v2_ops = [r[0] for r in case.conn.execute("SELECT op_id FROM Schedule WHERE version=?", (adopted["data"]["official_plan"]["version"],))]
+    v2_ops = [
+        r[0]
+        for r in case.conn.execute(
+            "SELECT op_id FROM Schedule WHERE version=?", (adopted["data"]["official_plan"]["version"],)
+        )
+    ]
     assert v2_ops == [b2]
 
 
@@ -344,11 +409,23 @@ def test_trial_blocks_adoption_when_batch_withdrawn_after_draft(trial_case):
     draft = create(case, {"base": {"plan_ref": v1["plan_ref"]}}, key="archive-late-create-0001")
     movable = next(i for i, t in enumerate(draft["tasks"]) if t["batch_id"] == "B2")
     moved = changed(
-        case, draft, task=movable, start="2026-09-09T13:00:00", machine="M2", operator="O2", key="archive-late-move-0001"
+        case,
+        draft,
+        task=movable,
+        start="2026-09-09T13:00:00",
+        machine="M2",
+        operator="O2",
+        key="archive-late-move-0001",
     )
-    saved = written_scenario(trial_service(case.conn), trial_service(case.conn).save(
-        moved["draft_ref"], {"name": "Late withdraw"}, moved["write_context"]["write_token"], "archive-late-save-0001",
-    ))
+    saved = written_scenario(
+        trial_service(case.conn),
+        trial_service(case.conn).save(
+            moved["draft_ref"],
+            {"name": "Late withdraw"},
+            moved["write_context"]["write_token"],
+            "archive-late-save-0001",
+        ),
+    )
     withdraw_batch(case.conn, "B1")
     case.conn.commit()
 
@@ -361,6 +438,7 @@ def test_trial_blocks_adoption_when_batch_withdrawn_after_draft(trial_case):
 
 # ---- 5. 在用底盘排产视角 ----
 
+
 @pytest.mark.parametrize("change", ["withdrawn", "deleted", "recreated"])
 def test_active_chassis_drops_retired_b1_and_allows_b2_run_and_adopt(candidate_case, change):
     case = candidate_case
@@ -371,15 +449,23 @@ def test_active_chassis_drops_retired_b1_and_allows_b2_run_and_adopt(candidate_c
     chassis = ProductionFactsCapture(case.conn).active_chassis_scope(v1["version"])
     assert chassis.batch_ids == {"B2"}
     assert set(chassis.plan_rows) == {op_b2}
-    assert {r[0] for r in case.conn.execute("SELECT op_id FROM Schedule WHERE version=?", (v1["version"],))} == {case.op_id, op_b2}
+    assert {r[0] for r in case.conn.execute("SELECT op_id FROM Schedule WHERE version=?", (v1["version"],))} == {
+        case.op_id,
+        op_b2,
+    }
 
-    preflight = project_preflight_public_data(PreflightService(case.conn).evaluate_input(
-        case.settings("B2", start_date="2026-09-11"),
-        material_day=date.today().isoformat(),
-        evaluated_at=datetime(2026, 9, 10, 12),
-    ))
+    preflight = project_preflight_public_data(
+        PreflightService(case.conn).evaluate_input(
+            case.settings("B2", start_date="2026-09-11"),
+            material_day=date.today().isoformat(),
+            evaluated_at=datetime(2026, 9, 10, 12),
+        )
+    )
     assert preflight["blockers"] == []
-    v2 = _adopt_ref(case, "chassis-v2-" + change,
-                    _run_candidate(case, "chassis-v2-" + change, "B2", start_date="2026-09-11").candidate["candidate_ref"])
+    v2 = _adopt_ref(
+        case,
+        "chassis-v2-" + change,
+        _run_candidate(case, "chassis-v2-" + change, "B2", start_date="2026-09-11").candidate["candidate_ref"],
+    )
     assert {r[0] for r in case.conn.execute("SELECT op_id FROM Schedule WHERE version=?", (v2["version"],))} == {op_b2}
     assert ProductionFactsCapture(case.conn).active_chassis_scope(v2["version"]).batch_ids == {"B2"}

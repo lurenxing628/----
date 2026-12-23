@@ -20,22 +20,21 @@ def pressure_signal_us(
     occupied_us: int, cap_us: int, ratio_known: bool, unknown: bool, threshold_num: int, threshold_den: int
 ) -> Optional[bool]:
     """整数交叉相乘口径的高负荷判定（与 ``pressure_signal`` 同口径）：以 ``occupied_us * den >= cap_us * num`` 避免逐日构 Fraction。"""
-    return (
-        True
-        if ratio_known and occupied_us * threshold_den >= cap_us * threshold_num
-        else None if unknown else False
-    )
+    return True if ratio_known and occupied_us * threshold_den >= cap_us * threshold_num else None if unknown else False
 
 
 def pressure_from_index(index, resource, calendar):
     """Adapt one resource's whole-window fold to the daily-pressure read protocol."""
     window = index.window(resource, calendar)
     state = {"complete": "available", "partial": "partial", "unavailable": "unavailable"}[window["state"]]
-    return {"state": state,
-            "peak_utilization": window["peak_utilization"],
-            "reason": window["issues"][0]["code"] if window["issues"] else None,
-            "zero_capacity_days": window["zero_capacity_days"], "unknown_days": window["unknown_days"],
-            "window_metrics": window}
+    return {
+        "state": state,
+        "peak_utilization": window["peak_utilization"],
+        "reason": window["issues"][0]["code"] if window["issues"] else None,
+        "zero_capacity_days": window["zero_capacity_days"],
+        "unknown_days": window["unknown_days"],
+        "window_metrics": window,
+    }
 
 
 def pressure_summary(summaries, *, zero_capacity_resources, work_available: bool):

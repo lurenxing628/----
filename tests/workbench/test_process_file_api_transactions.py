@@ -15,7 +15,9 @@ _fixture = file_api_fixture
 @pytest.mark.parametrize("kind", ["route", "hours"])
 def test_upload_rejects_unknown_format_without_writes(file_api, kind):
     before = file_api.snapshot()
-    body = rejected(file_api.upload(kind, encode_process_file(kind, [], "csv").content, fmt="txt"), "invalid_input", 422)
+    body = rejected(
+        file_api.upload(kind, encode_process_file(kind, [], "csv").content, fmt="txt"), "invalid_input", 422
+    )
     assert [field["path"] for field in body["error"]["fields"]] == ["format"]
     assert file_api.snapshot() == before
 
@@ -23,7 +25,9 @@ def test_upload_rejects_unknown_format_without_writes(file_api, kind):
 @pytest.mark.parametrize("kind", ["route", "hours"])
 def test_upload_rejects_non_upsert_mode_without_writes(file_api, kind):
     before = file_api.snapshot()
-    body = rejected(file_api.upload(kind, encode_process_file(kind, [], "csv").content, mode="replace"), "invalid_input", 400)
+    body = rejected(
+        file_api.upload(kind, encode_process_file(kind, [], "csv").content, mode="replace"), "invalid_input", 400
+    )
     assert body["error"]["fields"] == []
     assert file_api.snapshot() == before
 
@@ -31,18 +35,28 @@ def test_upload_rejects_non_upsert_mode_without_writes(file_api, kind):
 _BLANK_CODE = "图号不能留空。请补填后重新导入。"
 
 
-@pytest.mark.parametrize("kind,content,errors", [
-    ("hours", "business_code,sequence,unit_hours\r\n,10,1\r\nPROC-001,abc,1\r\n",
-     [("business_code", _BLANK_CODE), ("sequence", "工序必须填写正整数，不接受小数、科学记数法或单位。")]),
-    ("route", "business_code,label\r\n   ,名称\r\n\\N,名称\r\n",
-     [("business_code", _BLANK_CODE), ("business_code", _BLANK_CODE)]),
-])
+@pytest.mark.parametrize(
+    "kind,content,errors",
+    [
+        (
+            "hours",
+            "business_code,sequence,unit_hours\r\n,10,1\r\nPROC-001,abc,1\r\n",
+            [("business_code", _BLANK_CODE), ("sequence", "工序必须填写正整数，不接受小数、科学记数法或单位。")],
+        ),
+        (
+            "route",
+            "business_code,label\r\n   ,名称\r\n\\N,名称\r\n",
+            [("business_code", _BLANK_CODE), ("business_code", _BLANK_CODE)],
+        ),
+    ],
+)
 def test_preview_reports_a_bad_key_cell_once(file_api, kind, content, errors):
     rows = success(file_api.upload(kind, content.encode("utf-8-sig")))["data"]["rows"]
     # 图号、工序号只由解码层报一次；领域层只读已准入的关键值，不再另报一条。
     assert [row["errors"] for row in rows] == [
         [{"row": number, "field": field, "code": "invalid_input", "message": message}]
-        for number, (field, message) in enumerate(errors, start=2)]
+        for number, (field, message) in enumerate(errors, start=2)
+    ]
 
 
 @pytest.mark.parametrize("kind", ["route", "hours"])
@@ -67,8 +81,11 @@ def test_duplicate_confirm_replays_actual_committed_receipt(file_api, kind):
     assert receipt == {**first, "replayed": True}
     assert file_api.snapshot() == before
     created = next(row for row in file_api.rows("Parts") if row["part_no"] == "FILE-NEW")
-    identity = next(row for row in file_api.rows("WorkbenchEntityRefs")
-                    if row["kind"] == "part" and row["entity_key"] == "FILE-NEW" and row["active"])
+    identity = next(
+        row
+        for row in file_api.rows("WorkbenchEntityRefs")
+        if row["kind"] == "part" and row["entity_key"] == "FILE-NEW" and row["active"]
+    )
     assert created["route_raw"] == "10车削" and created["route_parsed"] == "yes"
     assert identity["revision"] == 1
 
@@ -89,8 +106,12 @@ def test_process_export_outlives_original_read_token(file_api, monkeypatch, kind
     assert preview["data"]["row_count"] == row_count
 
     clock[0] = 1901.0
-    rejected(file_api.client.get(BASE + "/entities/part", query_string={
-        "query": PART, "size": 2, "snapshot_ref": body["snapshot_ref"]}), "snapshot_stale")
+    rejected(
+        file_api.client.get(
+            BASE + "/entities/part", query_string={"query": PART, "size": 2, "snapshot_ref": body["snapshot_ref"]}
+        ),
+        "snapshot_stale",
+    )
     download = file_api.download(kind, export_ref)
     assert download.status_code == 200, download.get_json()
     assert download.headers["X-Workbench-Snapshot-Ref"] == body["snapshot_ref"]
@@ -102,10 +123,13 @@ def test_process_export_outlives_original_read_token(file_api, monkeypatch, kind
     rejected(file_api.download(kind, export_ref), "snapshot_stale")
 
 
-@pytest.mark.parametrize("rename", [
-    "UPDATE Machines SET name='改名车床' WHERE machine_id='PROC-M'",
-    "UPDATE Operators SET name='改名人员' WHERE operator_id='PROC-O'",
-])
+@pytest.mark.parametrize(
+    "rename",
+    [
+        "UPDATE Machines SET name='改名车床' WHERE machine_id='PROC-M'",
+        "UPDATE Operators SET name='改名人员' WHERE operator_id='PROC-O'",
+    ],
+)
 def test_machine_or_operator_rename_keeps_process_list_and_export_current(file_api, rename):
     # 工艺不读设备和人员：它们改名推进全域身份表的修订，但工艺列表续读、导出预检与下载都不过期。
     file_api.execute("INSERT INTO Machines(machine_id,name) VALUES ('PROC-M','车床')")
@@ -113,9 +137,14 @@ def test_machine_or_operator_rename_keeps_process_list_and_export_current(file_a
     body, _ = file_api.export_body(selection="all", size=2)
     preview = success(file_api.file_post("route", "export-preview", body))
     file_api.execute(rename)
-    page = file_api.client.get(BASE + "/entities/part", query_string={"page": 2, "size": 2, "snapshot_ref": body["snapshot_ref"]})
+    page = file_api.client.get(
+        BASE + "/entities/part", query_string={"page": 2, "size": 2, "snapshot_ref": body["snapshot_ref"]}
+    )
     assert page.status_code == 200, page.get_json()
-    assert success(file_api.file_post("route", "export-preview", body))["data"]["row_count"] == preview["data"]["row_count"]
+    assert (
+        success(file_api.file_post("route", "export-preview", body))["data"]["row_count"]
+        == preview["data"]["row_count"]
+    )
     download = file_api.download("route", preview["data"]["export_ref"])
     assert download.status_code == 200, download.get_json()
 
@@ -166,7 +195,9 @@ def test_detail_export_rejects_nontext_target_before_capture(file_api):
     bad_refs_body, _ = file_api.export_body(selection="explicit", refs=["not-a-part-ref"])
     bad_refs = rejected(file_api.file_post("route", "export-preview", bad_refs_body), "invalid_input", 422)
     assert bad_refs["error"]["message"] == "请选择有效的零件记录，选择列表不能为空或重复。"
-    bad_target = rejected(file_api.upload("route", b"bad,header\r\n1,2\r\n", target="not-a-part-ref"), "entity_not_found", 404)
+    bad_target = rejected(
+        file_api.upload("route", b"bad,header\r\n1,2\r\n", target="not-a-part-ref"), "entity_not_found", 404
+    )
     assert bad_target["error"]["message"] == "零件记录不存在，请返回列表重新选择。"
 
 
@@ -175,7 +206,9 @@ _SHOWN_OPERATION = ("source_suggestion", "supplier_label", "external_days", "bas
 
 def test_route_file_and_form_previews_report_a_retained_operation_missing_its_cycle_alike(file_api):
     # 保留下来的外协工序没填周期：表单预检与文件预检的诊断都报这条缺项，文件预检不能只显示“检查通过”。
-    file_api.execute("INSERT INTO Parts(part_no,part_name,route_raw,route_parsed) VALUES ('GAP-01','缺周期件','10车削20热处理','yes')")
+    file_api.execute(
+        "INSERT INTO Parts(part_no,part_name,route_raw,route_parsed) VALUES ('GAP-01','缺周期件','10车削20热处理','yes')"
+    )
     file_api.execute("""INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,
         setup_us,unit_us,status) VALUES ('GAP-01',10,'PROC-IN','车削','internal',NULL,NULL,0,3600000000,'active'),
         ('GAP-01',20,'PROC-EX','热处理','external','PROC-S',NULL,0,0,'active')""")
@@ -200,30 +233,47 @@ def test_route_previews_show_every_operation_of_a_repeated_sequence(file_api):
     assert summary["counts"]["operations"] == 3
     # 10 改写成未登记的“抛光”只是文字更正，保留原绑定；20 两道都改绑到别的已登记工种。
     assert [(item["sequence"], item["change"], item["before"], item["after"]) for item in summary["differences"]] == [
-        (10, "text_corrected", "车削", "抛光"), (20, "changed", "热处理", "车削"), (20, "changed", "热处理", "检验"),
-        (30, "removed", "检验", None)]
+        (10, "text_corrected", "车削", "抛光"),
+        (20, "changed", "热处理", "车削"),
+        (20, "changed", "热处理", "检验"),
+        (30, "removed", "检验", None),
+    ]
     shown = [{key: op[key] for key in _SHOWN_OPERATION} for op in form["operations"]]
     assert [item["operation"] for item in summary["differences"]] == shown + [None]
     assert form["baseline"]["operation_count"] == 3
-    assert form["changes"] == {"added": [], "removed": [30], "retained": [], "text_corrected": [10],
-                               "same_sequence_changed": [20, 20]}
+    assert form["changes"] == {
+        "added": [],
+        "removed": [30],
+        "retained": [],
+        "text_corrected": [10],
+        "same_sequence_changed": [20, 20],
+    }
 
 
 _UNBOUND = [("source_unknown", "这道工序尚未明确自制或外协归属。"), ("op_type_unbound", "这道工序缺少明确工种。")]
 
 
-@pytest.mark.parametrize("name,before,issues,pending", [
-    ("未登记工种", None, _UNBOUND, "op_type_required"),
-    ("喷涂", "INSERT INTO OpTypes(op_type_id,name,category) VALUES ('PAINT','喷涂','external')",
-     [("supplier_missing", "这道工序的供应商未填写。"), ("value_missing", "外协周期未填写。")], "no_supplier_available"),
-], ids=["unregistered", "outsourced_without_supplier"])
+@pytest.mark.parametrize(
+    "name,before,issues,pending",
+    [
+        ("未登记工种", None, _UNBOUND, "op_type_required"),
+        (
+            "喷涂",
+            "INSERT INTO OpTypes(op_type_id,name,category) VALUES ('PAINT','喷涂','external')",
+            [("supplier_missing", "这道工序的供应商未填写。"), ("value_missing", "外协周期未填写。")],
+            "no_supplier_available",
+        ),
+    ],
+    ids=["unregistered", "outsourced_without_supplier"],
+)
 def test_route_previews_report_a_retained_operation_missing_its_binding_alike(file_api, name, before, issues, pending):
     # 先保存只有 10 一道工序的路线，再追加 20 车削：保留下来的 10 沿用原工序的绑定，它的归属诊断与详情同一套，
     # 还在等选的那一项单独给出；表单预检与文件预检的诊断一致，不能只显示“检查通过”。
     if before is not None:
         file_api.execute(before)
-    file_api.confirm("route_confirm", {"route": {"mode": "text", "route_raw": "10: " + name}, "discard_group_refs": []},
-                     "PROC-002")
+    file_api.confirm(
+        "route_confirm", {"route": {"mode": "text", "route_raw": "10: " + name}, "discard_group_refs": []}, "PROC-002"
+    )
     route = "10: " + name + "\n20: 车削"
     form = success(file_api.post("route-preview", {"mode": "text", "route_raw": route}, "PROC-002"))["data"]
     [row] = file_api.preview_rows("route", [{"business_code": "PROC-002", "route_raw": route}])["data"]["rows"]
@@ -234,14 +284,24 @@ def test_route_previews_report_a_retained_operation_missing_its_binding_alike(fi
     assert retained["issues"] == expected and retained["pending"]["code"] == pending
     assert form["diagnostics"] == [{**issue, "severity": "warning", "sequence": 10} for issue in expected]
     assert summary["can_confirm_route"] and summary["diagnostics"] == form["diagnostics"]
-    assert summary["counts"] == form["counts"] == {"operations": 2, "recognized": 2 - (retained["op_type_ref"] is None),
-                                                   "unknown": int(retained["op_type_ref"] is None)}
+    assert (
+        summary["counts"]
+        == form["counts"]
+        == {
+            "operations": 2,
+            "recognized": 2 - (retained["op_type_ref"] is None),
+            "unknown": int(retained["op_type_ref"] is None),
+        }
+    )
 
 
 def test_route_previews_bind_unbound_operation_when_op_type_registered_later(file_api):
     """先保存未登记工种，再补建同名工种：表单预检与文件预检均原地补绑，精准给出补绑说明并清除缺工种待选。"""
-    file_api.confirm("route_confirm", {"route": {"mode": "text", "route_raw": "10: 未登记工种"}, "discard_group_refs": []},
-                     "PROC-002")
+    file_api.confirm(
+        "route_confirm",
+        {"route": {"mode": "text", "route_raw": "10: 未登记工种"}, "discard_group_refs": []},
+        "PROC-002",
+    )
     file_api.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('NEW-OP','未登记工种','internal')")
     route = "10: 未登记工种\n20: 车削"
     form = success(file_api.post("route-preview", {"mode": "text", "route_raw": route}, "PROC-002"))["data"]
@@ -281,8 +341,11 @@ def test_hours_file_import_writes_operation_hours_and_merged_group_cycle(file_ap
         }
         group_us = conn.execute("SELECT total_us FROM ExternalGroups WHERE group_id='PROC-G'").fetchone()[0]
         part_hours_stamp = conn.execute("SELECT hours_confirmed_at FROM Parts WHERE part_no=?", (PART,)).fetchone()[0]
-    assert saved == {10: (2_700_000_000, 4_500_000_000, None), 20: (0, 0, 280_800_000_000),
-                     30: (900_000_000, 2_700_000_000, None)}
+    assert saved == {
+        10: (2_700_000_000, 4_500_000_000, None),
+        20: (0, 0, 280_800_000_000),
+        30: (900_000_000, 2_700_000_000, None),
+    }
     assert group_us == 734_400_000_000
     assert part_hours_stamp is not None
 
@@ -402,7 +465,9 @@ def test_sequence_domain_is_unified_across_form_route_route_file_and_hours_files
         [{"business_code": "SEQ-MAX-PART", "label": "极值件", "route_raw": f"{max_seq}车削"}],
     )
     assert ok_route_preview["data"]["can_confirm"] is True
-    assert success(file_api.file_post("route", "confirm", file_api.file_body(ok_route_preview)))["result"] == "committed"
+    assert (
+        success(file_api.file_post("route", "confirm", file_api.file_body(ok_route_preview)))["result"] == "committed"
+    )
     file_api.confirm(
         "source_confirm",
         {"operations": file_api.source("SEQ-MAX-PART")["operations"], "discard_group_refs": []},
@@ -514,10 +579,7 @@ def test_process_route_csv_roundtrips_valid_long_route_above_128kib_and_preserve
     ultra_compact_ops = [{"seq": seq, "op_type_name": "车" * 48} for seq in range(1, 1775)]
     ultra_raw = "".join(f"{row['seq']}{row['op_type_name']}" for row in ultra_compact_ops)
     assert len(ultra_raw.encode("utf-8")) <= MAX_ROUTE_TEXT_BYTES
-    assert (
-        export_route_text(ultra_compact_ops, {"route_parsed": "yes", "route_raw": ultra_raw})
-        == ultra_raw
-    )
+    assert export_route_text(ultra_compact_ops, {"route_parsed": "yes", "route_raw": ultra_raw}) == ultra_raw
 
 
 def test_single_part_hours_file_rejects_a_foreign_code_and_xlsx_keeps_carriage_returns(file_api, monkeypatch):
@@ -534,7 +596,12 @@ def test_single_part_hours_file_rejects_a_foreign_code_and_xlsx_keeps_carriage_r
     foreign_preview = success(file_api.upload("hours", foreign_hours, fmt="csv", target=target_ref))["data"]
     assert foreign_preview["can_confirm"] is False
     assert foreign_preview["rows"][0]["errors"] == [
-        {"row": 2, "field": "business_code", "code": "invalid_input", "message": "这一行不属于当前零件。请只导入当前零件的工序。"}
+        {
+            "row": 2,
+            "field": "business_code",
+            "code": "invalid_input",
+            "message": "这一行不属于当前零件。请只导入当前零件的工序。",
+        }
     ]
 
     # R3-OD-5：端到端验证工艺 XLSX 往返回读保真 \r 与 \r\n（兼容有/无 lxml）；裸 \r 分支直接用真实 XML 字节覆盖。
@@ -592,5 +659,3 @@ def test_single_part_hours_file_rejects_a_foreign_code_and_xlsx_keeps_carriage_r
                 assert b"\xe7\x94\xb2&#13;\n\xe4\xb9\x99&#13;\xe4\xb8\x99" in rewritten
         finally:
             wb_cr.close()
-
-

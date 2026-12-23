@@ -80,7 +80,9 @@ def batch_query():
 def batch_selection():
     query = batch_scope(read_json_body(BODY))
     if not query.get("snapshot_ref"):
-        raise WorkbenchCommandRejected("invalid_input", "数据已更新，还没有全选。请点「刷新」后重新点「全选当前筛选」。", 400)
+        raise WorkbenchCommandRejected(
+            "invalid_input", "数据已更新，还没有全选。请点「刷新」后重新点「全选当前筛选」。", 400
+        )
     reader = WorkbenchBatchQueryService(g.db, current_app.logger, as_of=current_snapshot_time())
     snapshot = None
 
@@ -94,7 +96,9 @@ def batch_selection():
 
 @api_endpoint
 def batch_detail(ref):
-    args = single_value_arguments({"snapshot_ref"}, message="详情的查询条件不对，详情没有打开。请刷新页面后重新点开这一行。")
+    args = single_value_arguments(
+        {"snapshot_ref"}, message="详情的查询条件不对，详情没有打开。请刷新页面后重新点开这一行。"
+    )
     ref = public_ref(ref)
     token = args.get("snapshot_ref")
     reader = WorkbenchBatchQueryService(g.db, current_app.logger, as_of=current_snapshot_time())
@@ -198,15 +202,17 @@ def batch_command(action, ref=None):
         finally:
             scope.clear()
 
-    return json_response(WorkbenchCommandService(g.db, current_app.logger).execute(
-        request_key=body["request_key"],
-        action="batch." + action,
-        context_ref=subject,
-        normalized_input=normalized,
-        admit_ticket=lambda: admit_write_context(body["write_token"], subject, "batch." + action),
-        guard=guard,
-        mutate=mutate,
-    ))
+    return json_response(
+        WorkbenchCommandService(g.db, current_app.logger).execute(
+            request_key=body["request_key"],
+            action="batch." + action,
+            context_ref=subject,
+            normalized_input=normalized,
+            admit_ticket=lambda: admit_write_context(body["write_token"], subject, "batch." + action),
+            guard=guard,
+            mutate=mutate,
+        )
+    )
 
 
 def _preview_scope_mode(action, payload):
@@ -231,11 +237,18 @@ def batch_preview(action, ref=None):
     required = ("input", "snapshot_ref", "scope") if action == "bulk_confirm" else ("input", "snapshot_ref")
     object_fields(body, required, required)
     if not isinstance(body["snapshot_ref"], str) or not body["snapshot_ref"]:
-        raise WorkbenchCommandRejected("invalid_input", "数据已更新，还没有保存。请刷新页面后" + retry_hint(action, body["input"]) + "。", 400)
-    payload = (normalize_bulk(body["input"]) if action == "bulk_confirm" else
-               normalize_split(body["input"]) if action == "split_confirm" else
-               normalize_unsplit(body["input"]) if action == "unsplit_confirm" else
-               WorkbenchBatchOperationService.normalize_sync(body["input"]))
+        raise WorkbenchCommandRejected(
+            "invalid_input", "数据已更新，还没有保存。请刷新页面后" + retry_hint(action, body["input"]) + "。", 400
+        )
+    payload = (
+        normalize_bulk(body["input"])
+        if action == "bulk_confirm"
+        else normalize_split(body["input"])
+        if action == "split_confirm"
+        else normalize_unsplit(body["input"])
+        if action == "unsplit_confirm"
+        else WorkbenchBatchOperationService.normalize_sync(body["input"])
+    )
     query = batch_scope(body["scope"]) if action == "bulk_confirm" else None
     mode, target_refs = _preview_scope_mode(action, payload)
     reader = WorkbenchBatchQueryService(g.db, current_app.logger, as_of=current_snapshot_time())
@@ -259,8 +272,11 @@ def batch_preview(action, ref=None):
         data.update(preview_ref=None, expires_at=None, write_context=None)
         if data["can_confirm"]:
             preview, expires_at = save_preview(action, ref, payload, scope.fingerprint(), with_expiry=True)
-            data.update(preview_ref=preview, expires_at=expires_at,
-                        write_context=preview_write_context(preview, expires_at, ["batch." + action]))
+            data.update(
+                preview_ref=preview,
+                expires_at=expires_at,
+                write_context=preview_write_context(preview, expires_at, ["batch." + action]),
+            )
     return query_success(data, unbound_snapshot(reader.as_of))
 
 
@@ -269,7 +285,9 @@ def batch_facets():
     body = object_fields(read_json_body(BODY), ("scope", "field"), ("scope", "field"))
     query = batch_scope(body["scope"])
     if body["field"] not in SORTS or not query.get("snapshot_ref"):
-        raise WorkbenchCommandRejected("invalid_input", "要筛选的列不对或数据已更新，筛选没有变化。请点「刷新」后重新打开列筛选。", 400)
+        raise WorkbenchCommandRejected(
+            "invalid_input", "要筛选的列不对或数据已更新，筛选没有变化。请点「刷新」后重新打开列筛选。", 400
+        )
     filters = {key: values for key, values in query["column_filters"].items() if key != body["field"]}
     facet_query = {**query, "column_filters": filters}
     reader = WorkbenchBatchQueryService(g.db, current_app.logger, as_of=current_snapshot_time())
@@ -324,15 +342,17 @@ def batch_confirm(action, ref=None):
         finally:
             scope.clear()
 
-    return json_response(WorkbenchCommandService(g.db, current_app.logger).execute(
-        request_key=body["request_key"],
-        action="batch." + action,
-        context_ref=ref or token,
-        normalized_input=normalized,
-        admit_ticket=lambda: admit_preview(token, action, ref, body["write_token"]),
-        guard=guard,
-        mutate=mutate,
-    ))
+    return json_response(
+        WorkbenchCommandService(g.db, current_app.logger).execute(
+            request_key=body["request_key"],
+            action="batch." + action,
+            context_ref=ref or token,
+            normalized_input=normalized,
+            admit_ticket=lambda: admit_preview(token, action, ref, body["write_token"]),
+            guard=guard,
+            mutate=mutate,
+        )
+    )
 
 
 def _pin_command_body():
@@ -366,17 +386,40 @@ def batch_pin_actions():
 
 def register_batch_routes(bp):
     base = "/api/workbench/v1/entities/batch"
-    for path, endpoint, method in (("", batch_list, "GET"), ("/query", batch_query, "POST"), ("/selection", batch_selection, "POST"), ("/facets", batch_facets, "POST"),
-                                   ("/choices", batch_choices, "GET"), ("/<ref>", batch_detail, "GET")):
+    for path, endpoint, method in (
+        ("", batch_list, "GET"),
+        ("/query", batch_query, "POST"),
+        ("/selection", batch_selection, "POST"),
+        ("/facets", batch_facets, "POST"),
+        ("/choices", batch_choices, "GET"),
+        ("/<ref>", batch_detail, "GET"),
+    ):
         bp.add_url_rule(base + path, view_func=endpoint, methods=[method])
-    bp.add_url_rule(base + "/create", endpoint="batch_create", view_func=batch_command, defaults={"action": "create"}, methods=["POST"])
+    bp.add_url_rule(
+        base + "/create",
+        endpoint="batch_create",
+        view_func=batch_command,
+        defaults={"action": "create"},
+        methods=["POST"],
+    )
     for action in ("update", "withdraw", "operation_update", "materials_update"):
-        bp.add_url_rule(base + "/<ref>/" + action, endpoint="batch_" + action, view_func=batch_command, defaults={"action": action}, methods=["POST"])
+        bp.add_url_rule(
+            base + "/<ref>/" + action,
+            endpoint="batch_" + action,
+            view_func=batch_command,
+            defaults={"action": action},
+            methods=["POST"],
+        )
     bp.add_url_rule(base + "/<ref>/pin", endpoint="batch_pin", view_func=batch_pin, methods=["POST"])
     bp.add_url_rule(base + "/bulk-pin", endpoint="batch_bulk_pin", view_func=batch_bulk_pin, methods=["POST"])
     bp.add_url_rule(base + "/pin-actions", endpoint="batch_pin_actions", view_func=batch_pin_actions, methods=["POST"])
     for name, path in (("bulk", ""), ("sync", "/<ref>"), ("split", "/<ref>"), ("unsplit", "/<ref>")):
         for suffix, func in (("preview", batch_preview), ("confirm", batch_confirm)):
-            bp.add_url_rule(base + path + "/" + name + "-" + suffix, endpoint="batch_" + name + "_" + suffix,
-                            view_func=func, defaults={"action": name + "_confirm"}, methods=["POST"])
+            bp.add_url_rule(
+                base + path + "/" + name + "-" + suffix,
+                endpoint="batch_" + name + "_" + suffix,
+                view_func=func,
+                defaults={"action": name + "_confirm"},
+                methods=["POST"],
+            )
     register_batch_file_routes(bp)

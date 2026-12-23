@@ -9,6 +9,7 @@
 confident 边(ambiguous=False)与 ambiguous 边分开存:主结果只给 confident,
 ambiguous 仅以计数形式作盲区提示,不灌进主结果。
 """
+
 from __future__ import annotations
 
 import json
@@ -28,22 +29,22 @@ def callgraph_dir(repo_root: str) -> str:
     (与直接运行 callgraph_extract 一致)。
     """
     return os.path.abspath(
-        os.environ.get("CHECKUP_CALLGRAPH")
-        or os.path.join(repo_root, ".codestable", "checkup", "latest", "callgraph"))
+        os.environ.get("CHECKUP_CALLGRAPH") or os.path.join(repo_root, ".codestable", "checkup", "latest", "callgraph")
+    )
 
 
 class StaticIndex:
     """functions.json + edges.json + dynamic_unresolved.json 的内存查询视图。"""
 
     def __init__(self, functions, edges, dynamic):
-        self.functions = functions            # key(rel::qual) -> info dict
-        self.edges = edges                     # list of {from,to,kind,ambiguous}
-        self._by_name = defaultdict(list)      # bare name -> [key]
-        self._callers = defaultdict(list)      # to(key)   -> [from key]  (confident)
-        self._callees = defaultdict(list)      # from(key) -> [to key]    (confident)
+        self.functions = functions  # key(rel::qual) -> info dict
+        self.edges = edges  # list of {from,to,kind,ambiguous}
+        self._by_name = defaultdict(list)  # bare name -> [key]
+        self._callers = defaultdict(list)  # to(key)   -> [from key]  (confident)
+        self._callees = defaultdict(list)  # from(key) -> [to key]    (confident)
         self._amb_callers = defaultdict(list)  # to(key)   -> [from key]  (ambiguous)
         self._amb_callees = defaultdict(list)  # from(key) -> [to key]    (ambiguous)
-        self._dynamic = defaultdict(int)       # func(key) -> 动态调用点数
+        self._dynamic = defaultdict(int)  # func(key) -> 动态调用点数
         for entry in dynamic:
             self._dynamic[entry["func"]] += 1
         self._build()

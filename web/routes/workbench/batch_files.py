@@ -38,7 +38,9 @@ def download(content, name, count):
 @api_endpoint
 def batch_template():
     if request.args:
-        raise WorkbenchCommandRejected("invalid_input", "模板下载不需要其他条件，没有开始下载。请直接点「下载模板」。", 400)
+        raise WorkbenchCommandRejected(
+            "invalid_input", "模板下载不需要其他条件，没有开始下载。请直接点「下载模板」。", 400
+        )
     # 示例行移到了「填写说明」表，数据表只留表头，用户不用先删示例再填。
     return download(write_batch_file([]), "批次导入模板.xlsx", 0)
 
@@ -47,8 +49,12 @@ def batch_template():
 def batch_import_preview():
     if request.args or set(request.files) != {"file"} or len(request.files.getlist("file")) != 1:
         raise WorkbenchCommandRejected("invalid_input", "请先选择一个批次 XLSX 文件，再点「开始预检」。", 400)
-    if set(request.form) != {"mode", "scope", "snapshot_ref"} or any(len(request.form.getlist(key)) != 1 for key in request.form):
-        raise WorkbenchCommandRejected("invalid_input", "没有选好导入方式，或本页数据已过期，文件还没有导入。请刷新页面后重新选择文件。", 400)
+    if set(request.form) != {"mode", "scope", "snapshot_ref"} or any(
+        len(request.form.getlist(key)) != 1 for key in request.form
+    ):
+        raise WorkbenchCommandRejected(
+            "invalid_input", "没有选好导入方式，或本页数据已过期，文件还没有导入。请刷新页面后重新选择文件。", 400
+        )
     scope_invalid = rejecter("文件导入范围不对，文件还没有导入。请刷新页面后重新点「开始预检」。")
     values = load_strict_json(request.form["scope"], on_malformed=scope_invalid)
     query = None
@@ -59,7 +65,11 @@ def batch_import_preview():
         scope_invalid()
     upload = request.files["file"]
     if not upload.filename or not upload.filename.lower().endswith(".xlsx") or not request.form["snapshot_ref"]:
-        raise WorkbenchCommandRejected("invalid_input", "批次文件必须是 XLSX，并且要在当前页面数据下导入；文件还没有导入。请刷新页面后重新选择文件。", 400)
+        raise WorkbenchCommandRejected(
+            "invalid_input",
+            "批次文件必须是 XLSX，并且要在当前页面数据下导入；文件还没有导入。请刷新页面后重新选择文件。",
+            400,
+        )
     # 读票先于读文件：先验票面与范围，再做轻量来源修订指纹核对；过期、改过、范围不符或资料已变时当场按数据已更新拒绝，上传的文件一字不读。
     read_binding = resolve_read_snapshot(request.form["snapshot_ref"])
     if read_binding.scope != content_text(snapshot_scope(query)):
@@ -142,15 +152,17 @@ def batch_import_confirm():
         finally:
             scope.clear()
 
-    return json_response(WorkbenchCommandService(g.db, current_app.logger).execute(
-        request_key=body["request_key"],
-        action="batch.import_confirm",
-        context_ref=token,
-        normalized_input=normalized,
-        admit_ticket=lambda: admit_preview(token, "import_confirm", None, body["write_token"]),
-        guard=guard,
-        mutate=mutate,
-    ))
+    return json_response(
+        WorkbenchCommandService(g.db, current_app.logger).execute(
+            request_key=body["request_key"],
+            action="batch.import_confirm",
+            context_ref=token,
+            normalized_input=normalized,
+            admit_ticket=lambda: admit_preview(token, "import_confirm", None, body["write_token"]),
+            guard=guard,
+            mutate=mutate,
+        )
+    )
 
 
 @api_endpoint
@@ -158,17 +170,29 @@ def batch_export_preview():
     body = object_fields(read_json_body(BODY), ("selection", "scope", "refs"), ("selection", "scope"))
     query = batch_scope(body["scope"])
     if body["selection"] not in ("selected", "filtered") or not query.get("snapshot_ref"):
-        raise WorkbenchCommandRejected("invalid_input", "请先选好导出当前筛选还是导出选中的批次，没有开始下载。数据已更新时请先点「刷新」，再点「下载批次清单」。", 400)
+        raise WorkbenchCommandRejected(
+            "invalid_input",
+            "请先选好导出当前筛选还是导出选中的批次，没有开始下载。数据已更新时请先点「刷新」，再点「下载批次清单」。",
+            400,
+        )
     is_selected = body["selection"] == "selected"
     if is_selected:
         refs = body.get("refs")
         if not isinstance(refs, list) or not 1 <= len(refs) <= MAX_ROWS:
-            raise WorkbenchCommandRejected("invalid_input", "导出要选 1 至 5000 批批次且不能重复，没有开始下载。请重新选择后点「下载批次清单」。", 400)
+            raise WorkbenchCommandRejected(
+                "invalid_input",
+                "导出要选 1 至 5000 批批次且不能重复，没有开始下载。请重新选择后点「下载批次清单」。",
+                400,
+            )
         refs = [public_ref(ref) for ref in refs]
         if len(set(refs)) != len(refs):
-            raise WorkbenchCommandRejected("invalid_input", "选中的批次有重复，没有开始下载。请重新选择后点「下载批次清单」。", 400)
+            raise WorkbenchCommandRejected(
+                "invalid_input", "选中的批次有重复，没有开始下载。请重新选择后点「下载批次清单」。", 400
+            )
     elif "refs" in body:
-        raise WorkbenchCommandRejected("invalid_input", "导出当前筛选时不能再带选中的批次，没有开始下载。请重新选择后点「下载批次清单」。", 400)
+        raise WorkbenchCommandRejected(
+            "invalid_input", "导出当前筛选时不能再带选中的批次，没有开始下载。请重新选择后点「下载批次清单」。", 400
+        )
     else:
         refs = []
     reader = WorkbenchBatchQueryService(g.db, current_app.logger, as_of=current_snapshot_time())
@@ -185,19 +209,24 @@ def batch_export_preview():
         # 当前筛选可以一批都没有（下载只有表头的清单）；超过一次导出的行数上限在读取/排序前当场拒绝，不签这张票。
         refs, fingerprint = reader.read_export_selection(query, max_rows=MAX_ROWS, bind=bind)
     token = save_preview("export", None, {"refs": refs}, fingerprint)
-    return query_success({"export_ref": token, "count": len(refs), "selection": body["selection"]}, unbound_snapshot(reader.as_of))
+    return query_success(
+        {"export_ref": token, "count": len(refs), "selection": body["selection"]}, unbound_snapshot(reader.as_of)
+    )
 
 
 @api_endpoint
 def batch_export():
-    arguments = single_value_arguments({"export_ref"}, required={"export_ref"},
-                                       message="导出范围已过期，没有开始下载。请重新点「下载批次清单」。")
+    arguments = single_value_arguments(
+        {"export_ref"}, required={"export_ref"}, message="导出范围已过期，没有开始下载。请重新点「下载批次清单」。"
+    )
     binding = load_preview(arguments["export_ref"], "export", None)
     reader = WorkbenchBatchQueryService(g.db, current_app.logger, as_of=current_snapshot_time())
 
     def verify_export_snapshot(fingerprint):
         if binding["fingerprint"] != fingerprint:
-            raise WorkbenchCommandRejected("snapshot_stale", "导出范围里的批次有变化，没有开始下载。请重新点「下载批次清单」。")
+            raise WorkbenchCommandRejected(
+                "snapshot_stale", "导出范围里的批次有变化，没有开始下载。请重新点「下载批次清单」。"
+            )
 
     target_refs = tuple(binding["input"]["refs"])
     with reader.facts.detached_read_snapshot(
@@ -212,7 +241,12 @@ def batch_export():
 
 def register_batch_file_routes(bp):
     base = "/api/workbench/v1/entities/batch"
-    for suffix, function, method in (("template", batch_template, "GET"), ("import-preview", batch_import_preview, "POST"),
-                                    ("import-errors", batch_import_issues, "GET"),
-                                    ("import-confirm", batch_import_confirm, "POST"), ("export-preview", batch_export_preview, "POST"), ("export", batch_export, "GET")):
+    for suffix, function, method in (
+        ("template", batch_template, "GET"),
+        ("import-preview", batch_import_preview, "POST"),
+        ("import-errors", batch_import_issues, "GET"),
+        ("import-confirm", batch_import_confirm, "POST"),
+        ("export-preview", batch_export_preview, "POST"),
+        ("export", batch_export, "GET"),
+    ):
         bp.add_url_rule(base + "/" + suffix, view_func=function, methods=[method])

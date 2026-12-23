@@ -57,12 +57,15 @@ def _row_from_task(task, refs, prepared, expected_ids):
     the one the rebuilt admission gives by the generation's rule (``facts/retention``).
     """
     op_id = task["op_id"]
-    if (task["operation_ref"] != refs.get(op_id)
-            or task["retention_reason"] != retention_reason(
-                prepared.basis_kind_by_op_id[op_id],
-                retention_source=prepared.seeds.retention_source_by_op_id[op_id],
-            )
-            or op_id not in expected_ids):
+    if (
+        task["operation_ref"] != refs.get(op_id)
+        or task["retention_reason"]
+        != retention_reason(
+            prepared.basis_kind_by_op_id[op_id],
+            retention_source=prepared.seeds.retention_source_by_op_id[op_id],
+        )
+        or op_id not in expected_ids
+    ):
         raise CandidateAdoptionBlocked("candidate_artifact_invalid", "候选行、原始工序身份或保留原因记录不一致。")
     return arrangement_row(task)
 
@@ -265,7 +268,10 @@ def validate_admitted_adoption(admitted: AdmittedAdoption) -> CandidateAdoptionE
                 raise _ledger_reconciliation_blocked(details, facts) from exc
             raise
         if not same(disposition_semantics(prepared.dispositions), disposition_semantics(loaded.scope)):
-            raise CandidateAdoptionBlocked("candidate_disposition_mismatch", "排产时的工序范围或前后顺序和现在的记录对不上，不能采用。请重新做排产检查。")
+            raise CandidateAdoptionBlocked(
+                "candidate_disposition_mismatch",
+                "排产时的工序范围或前后顺序和现在的记录对不上，不能采用。请重新做排产检查。",
+            )
         prepared = _prepare_strategy_card_adoption_input(prepared, tasks=loaded.tasks)
         # 现场处置与归档处置逐行一致，设置就是受理设置（prepared.settings 即 capture["input"].settings），
         # 归档算出的待料判定就是现场的：快照、正式范围核对与持久化直接用这一份。

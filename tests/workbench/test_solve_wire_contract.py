@@ -90,7 +90,9 @@ def solve(business: Any, *, stderr_path: Path, gomaxprocs: Optional[int] = None)
     return Solved(encoded, run, decode_solve_outcome(run.response, encoded.directory, elapsed_us=run.elapsed_us))
 
 
-def publish_solved_official_plan(database: Path, *, now: datetime, batch_codes: Sequence[str], stderr_path: Path) -> None:
+def publish_solved_official_plan(
+    database: Path, *, now: datetime, batch_codes: Sequence[str], stderr_path: Path
+) -> None:
     """``batch_codes`` 这些批次在 ``now`` 起排的贪心单趟安排（生产编码 + aps-solver + 生产解码），按候选采用的落库形状发布为
     第 1 版正式计划。"""
     with open_database(database) as conn:
@@ -98,10 +100,21 @@ def publish_solved_official_plan(database: Path, *, now: datetime, batch_codes: 
             solved = solve(business, stderr_path=stderr_path)
         (card,) = solved.outcome.cards
         assert card.plan is not None and len(card.plan.results) == len(solved.encoded.directory.op_ids)
-        publish_official_plan(conn, 1, [
-            {"op_id": row.op_id, "machine_id": row.machine_id, "operator_id": row.operator_id,
-             "start_time": row.start.isoformat(), "end_time": row.end.isoformat()} for row in card.plan.results
-        ], adopted_at=now.isoformat())
+        publish_official_plan(
+            conn,
+            1,
+            [
+                {
+                    "op_id": row.op_id,
+                    "machine_id": row.machine_id,
+                    "operator_id": row.operator_id,
+                    "start_time": row.start.isoformat(),
+                    "end_time": row.end.isoformat(),
+                }
+                for row in card.plan.results
+            ],
+            adopted_at=now.isoformat(),
+        )
         conn.commit()
 
 
@@ -120,8 +133,8 @@ def test_weight_quantizer_preserves_every_pairwise_comparison():
     """批次得分 p·PS + d·DS 的全部两两差（ΔPS ∈ 40·{0, ±1, ±2}，DS 是 [0, 100] 的整数）在量化后同号。"""
     rng = random.Random(20261216)
     cases = [(0.4, 0.5), (0.0, 0.0), (0.7, 0.0), (0.0, 0.7), (1e-9, 1.0), (1.0, 1e-9), (0.1, 0.2), (1.0, 3.0)]
-    cases += [(float(n), 80.0) for n in range(0, 202)]           # x = 80p/d 恰为整数 n
-    cases += [(n + 0.5, 80.0) for n in range(0, 201)]            # x 落在两个整数之间
+    cases += [(float(n), 80.0) for n in range(0, 202)]  # x = 80p/d 恰为整数 n
+    cases += [(n + 0.5, 80.0) for n in range(0, 201)]  # x 落在两个整数之间
     cases += [(rng.uniform(0, 2), rng.uniform(0, 2)) for _ in range(400)]
     quantized = {}
     for p, d in cases:
@@ -144,19 +157,27 @@ def test_calendar_horizon_reaches_past_due_dates_and_long_downtime():
     """首日、锚日从单趟迭代器读出（编码侧流式传入各表已编码的行）。"""
     start, end = datetime(2027, 3, 1), datetime(2027, 3, 13)
     first, last, _rows = solve_calendar_horizon(
-        window_start=start, window_end_exclusive=end,
+        window_start=start,
+        window_end_exclusive=end,
         due_days=iter([epoch_day(date.max), epoch_day(date(2027, 2, 10)), epoch_day(date(2027, 4, 1))]),
-        days=iter([epoch_day(date(2027, 3, 20)), epoch_day(date(2027, 1, 5))]), downtimes=iter([]))
+        days=iter([epoch_day(date(2027, 3, 20)), epoch_day(date(2027, 1, 5))]),
+        downtimes=iter([]),
+    )
     assert first == epoch_day(date(2027, 1, 5)) - 1
     assert last == epoch_day(date(2027, 3, 20)) + MAX_CALENDAR_DATES - 1
-    early, _last, _rows = solve_calendar_horizon(window_start=start, window_end_exclusive=end,
-                                                 due_days=[epoch_day(date(2027, 2, 10))], days=[], downtimes=[])
+    early, _last, _rows = solve_calendar_horizon(
+        window_start=start, window_end_exclusive=end, due_days=[epoch_day(date(2027, 2, 10))], days=[], downtimes=[]
+    )
     assert early == epoch_day(date(2027, 2, 11)) - 1
     far = datetime.combine(date.fromordinal(date(2027, 3, 20).toordinal() + 3000), datetime.min.time())
     long_downtime = (0, datetime_to_us(datetime(2027, 3, 25)), datetime_to_us(far))
     _first, extended, rows = solve_calendar_horizon(
-        window_start=start, window_end_exclusive=end, due_days=[], days=[epoch_day(date(2027, 3, 20))],
-        downtimes=[long_downtime, (0, datetime_to_us(datetime(2020, 1, 1)), datetime_to_us(datetime(2020, 1, 2)))])
+        window_start=start,
+        window_end_exclusive=end,
+        due_days=[],
+        days=[epoch_day(date(2027, 3, 20))],
+        downtimes=[long_downtime, (0, datetime_to_us(datetime(2020, 1, 1)), datetime_to_us(datetime(2020, 1, 2)))],
+    )
     assert extended == epoch_day(far.date()) + MAX_CALENDAR_DATES - 1
     assert rows == [wire_codec.DowntimeInputRow(*long_downtime, 0)]
 
@@ -174,11 +195,18 @@ def test_calendar_horizon_chains_downtime_across_machines():
     after_chain = (0, (pushed + MAX_CALENDAR_DATES + 50) * DAY_US, (pushed + MAX_CALENDAR_DATES + 51) * DAY_US)
     beyond = (0, (chained + MAX_CALENDAR_DATES) * DAY_US, (chained + MAX_CALENDAR_DATES + 1) * DAY_US)
     before = (3, datetime_to_us(datetime(2020, 1, 1)), datetime_to_us(datetime(2020, 1, 2)))
-    first, last, rows = solve_calendar_horizon(window_start=start, window_end_exclusive=end, due_days=[], days=[],
-                                               downtimes=[beyond, after_chain, second_push, before, first_push])
+    first, last, rows = solve_calendar_horizon(
+        window_start=start,
+        window_end_exclusive=end,
+        due_days=[],
+        days=[],
+        downtimes=[beyond, after_chain, second_push, before, first_push],
+    )
     assert first == epoch_day(start.date()) - 1
     assert last == chained + MAX_CALENDAR_DATES - 1
-    assert sorted(rows) == [wire_codec.DowntimeInputRow(*segment, 0) for segment in (after_chain, first_push, second_push)]
+    assert sorted(rows) == [
+        wire_codec.DowntimeInputRow(*segment, 0) for segment in (after_chain, first_push, second_push)
+    ]
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -196,14 +224,19 @@ def wufenchang_databases_fixture(tmp_path_factory) -> Dict[str, Path]:
     shutil.copyfile(free, chassis)
     with open_database(free) as conn:
         codes = [row[0] for row in conn.execute("SELECT batch_id FROM Batches ORDER BY batch_id")]
-    publish_solved_official_plan(chassis, now=_CHASSIS_NOW, batch_codes=[code for code in codes if code not in _NEW_BATCHES],
-                                 stderr_path=chassis.with_name("aps-solver.stderr"))
+    publish_solved_official_plan(
+        chassis,
+        now=_CHASSIS_NOW,
+        batch_codes=[code for code in codes if code not in _NEW_BATCHES],
+        stderr_path=chassis.with_name("aps-solver.stderr"),
+    )
     pinned = tmp_path_factory.mktemp("wufenchang-pinned") / "aps.db"
     shutil.copyfile(chassis, pinned)
     with open_database(pinned) as conn:
         old = next(code for code in codes if code not in _NEW_BATCHES)
-        ref = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind = 'batch' AND active = 1 AND entity_key = ?",
-                           (old,)).fetchone()[0]
+        ref = conn.execute(
+            "SELECT ref FROM WorkbenchEntityRefs WHERE kind = 'batch' AND active = 1 AND entity_key = ?", (old,)
+        ).fetchone()[0]
         outcome = WorkbenchBatchPinService(conn).set_pin(ref, {"pinned": True}, request_key="solve-wire-pin-000001")
         assert outcome["result"] == "committed", outcome
     return {"free": free, "chassis": chassis, "pinned": pinned}
@@ -213,17 +246,28 @@ def wufenchang_databases_fixture(tmp_path_factory) -> Dict[str, Path]:
 def greedy(wufenchang_databases, tmp_path_factory) -> Dict[str, Solved]:
     stderr = tmp_path_factory.mktemp("aps-solver") / "aps-solver.stderr"
     scenarios: Dict[str, Tuple[str, Dict[str, Any], Dict[str, Any]]] = {
-        "free": ("free", {}, {}), "free_stress": ("free", {"start_date": WUFENCHANG_STRESS_START}, {}),
-        "chassis": ("chassis", {}, {}), "chassis_stress": ("chassis", {"start_date": WUFENCHANG_STRESS_START}, {}),
+        "free": ("free", {}, {}),
+        "free_stress": ("free", {"start_date": WUFENCHANG_STRESS_START}, {}),
+        "chassis": ("chassis", {}, {}),
+        "chassis_stress": ("chassis", {"start_date": WUFENCHANG_STRESS_START}, {}),
         "chassis_pinned": ("pinned", {}, {}),
     }
     for name, (priority_weight, due_weight) in _WEIGHTED.items():
-        scenarios["free_" + name] = ("free", {}, {"dispatch_mode": "batch_order", "sort_strategy": SortStrategy.WEIGHTED,
-                                                  "priority_weight": priority_weight, "due_weight": due_weight})
+        scenarios["free_" + name] = (
+            "free",
+            {},
+            {
+                "dispatch_mode": "batch_order",
+                "sort_strategy": SortStrategy.WEIGHTED,
+                "priority_weight": priority_weight,
+                "due_weight": due_weight,
+            },
+        )
     solved = {}
     for name, (database, settings, config) in scenarios.items():
         with open_database(wufenchang_databases[database]) as conn, business_input(
-                conn, dict(stored_settings(conn), **settings), **dict(_GREEDY, **config)) as business:
+            conn, dict(stored_settings(conn), **settings), **dict(_GREEDY, **config)
+        ) as business:
             solved[name] = solve(business, stderr_path=stderr)
     return solved
 
@@ -275,19 +319,31 @@ def _fill_issue_key(row: Any) -> str:
 def card_snapshot(card: SolveCard) -> Dict[str, Any]:
     rejection = card.rejection
     snapshot: Dict[str, Any] = {
-        "role": card.role, "valid": card.plan is not None, "reused_from": card.reused_from, "cut_status": card.cut_status,
+        "role": card.role,
+        "valid": card.plan is not None,
+        "reused_from": card.reused_from,
+        "cut_status": card.cut_status,
         "failure_codes": _counts(row.code for row in card.failures),
         "pre_exclusion_codes": _counts(row.code for row in card.pre_exclusions),
-        "rejection": None if rejection is None else {
-            "code": rejection.code, "op_id": rejection.op_id, "successor_op_id": rejection.successor_op_id,
-            "successor_start": _iso(rejection.successor_start), "successor_basis": rejection.successor_basis},
+        "rejection": None
+        if rejection is None
+        else {
+            "code": rejection.code,
+            "op_id": rejection.op_id,
+            "successor_op_id": rejection.successor_op_id,
+            "successor_start": _iso(rejection.successor_start),
+            "successor_basis": rejection.successor_basis,
+        },
     }
     plan = card.plan
     if plan is not None:
         snapshot.update(
-            first_found_seq=plan.first_found_seq, origin=dict(plan.origin._asdict()),
-            metrics=dict(plan.metrics._asdict()), resources=dict(plan.resources._asdict()),
-            fill_op_ids=list(plan.fill_op_ids), rush_batches=[[row.batch_id, row.unknown] for row in plan.rush_batches],
+            first_found_seq=plan.first_found_seq,
+            origin=dict(plan.origin._asdict()),
+            metrics=dict(plan.metrics._asdict()),
+            resources=dict(plan.resources._asdict()),
+            fill_op_ids=list(plan.fill_op_ids),
+            rush_batches=[[row.batch_id, row.unknown] for row in plan.rush_batches],
             result_count=len(plan.results),
         )
     return snapshot
@@ -296,15 +352,25 @@ def card_snapshot(card: SolveCard) -> Dict[str, Any]:
 def outcome_snapshot(outcome: SolveOutcome) -> Dict[str, Any]:
     """一次求解除结果行与用时外的全部定型事实（可读、可逐项比对）。"""
     return {
-        "selected_card_index": outcome.selected_card_index, "budget_decodes": outcome.budget_decodes,
-        "consumed_decodes": outcome.consumed_decodes, "reused_decodes": outcome.reused_decodes,
-        "stop_reason": outcome.stop_reason, "first_complete_seq": outcome.first_complete_seq,
+        "selected_card_index": outcome.selected_card_index,
+        "budget_decodes": outcome.budget_decodes,
+        "consumed_decodes": outcome.consumed_decodes,
+        "reused_decodes": outcome.reused_decodes,
+        "stop_reason": outcome.stop_reason,
+        "first_complete_seq": outcome.first_complete_seq,
         "fill_issue_codes": _counts(_fill_issue_key(row) for row in outcome.fill_issues),
         "directions": [
-            {"objective": row.objective, "status": row.status, "allotted_decodes": row.allotted_decodes,
-             "consumed_decodes": row.consumed_decodes, "first_improvement_seq": row.first_improvement_seq,
-             "last_improvement_seq": row.last_improvement_seq, "winner_card_index": row.winner_card_index,
-             "winner_reason_code": row.winner_reason_code, "event_total_count": row.event_total_count}
+            {
+                "objective": row.objective,
+                "status": row.status,
+                "allotted_decodes": row.allotted_decodes,
+                "consumed_decodes": row.consumed_decodes,
+                "first_improvement_seq": row.first_improvement_seq,
+                "last_improvement_seq": row.last_improvement_seq,
+                "winner_card_index": row.winner_card_index,
+                "winner_reason_code": row.winner_reason_code,
+                "event_total_count": row.event_total_count,
+            }
             for row in outcome.directions
         ],
         "cards": [card_snapshot(card) for card in outcome.cards],
@@ -325,11 +391,14 @@ def batch_dispatch_order(solved: Solved) -> List[str]:
 
 
 def greedy_snapshot(greedy: Dict[str, Solved]) -> Dict[str, Any]:
-    snapshot = {name: outcome_snapshot(greedy[name].outcome) for name in ("free", "free_stress", "chassis",
-                                                                          "chassis_stress")}
+    snapshot = {
+        name: outcome_snapshot(greedy[name].outcome) for name in ("free", "free_stress", "chassis", "chassis_stress")
+    }
     for name in _WEIGHTED:
         solved = greedy["free_" + name]
-        snapshot["free_" + name] = dict(outcome_snapshot(solved.outcome), batch_dispatch_order=batch_dispatch_order(solved))
+        snapshot["free_" + name] = dict(
+            outcome_snapshot(solved.outcome), batch_dispatch_order=batch_dispatch_order(solved)
+        )
     return snapshot
 
 
@@ -337,7 +406,9 @@ def _dump(value: Any, depth: int = 0) -> str:
     """快照的可读写法：字典与含字典的列表逐项换行，其余列表写在一行。"""
     pad = "  " * depth
     if isinstance(value, dict) and value:
-        items = [f"{pad}  {json.dumps(key, ensure_ascii=False)}: {_dump(item, depth + 1)}" for key, item in value.items()]
+        items = [
+            f"{pad}  {json.dumps(key, ensure_ascii=False)}: {_dump(item, depth + 1)}" for key, item in value.items()
+        ]
         return "{\n" + ",\n".join(items) + "\n" + pad + "}"
     if isinstance(value, list) and any(isinstance(item, dict) for item in value):
         return "[\n" + ",\n".join(f"{pad}  {_dump(item, depth + 1)}" for item in value) + "\n" + pad + "]"
@@ -366,7 +437,9 @@ def test_wufenchang_greedy_outcomes_hit_their_branches(greedy):
     chassis = greedy["chassis"].outcome
     insert_only, rush, reopt = chassis.cards
     assert [card.role for card in chassis.cards] == ["insert_only", "rush_minimal_shift", "global_reoptimize"]
-    assert insert_only.plan is not None and insert_only.plan.fill_op_ids and insert_only.plan.origin.phase == "insert_only"
+    assert (
+        insert_only.plan is not None and insert_only.plan.fill_op_ids and insert_only.plan.origin.phase == "insert_only"
+    )
     assert rush.plan is not None and rush.cut_status == "latest_feasible"
     assert len(rush.plan.fill_op_ids) < len(insert_only.plan.fill_op_ids)
     assert reopt.reused_from == "rush_minimal_shift" and chassis.selected_card_index == 1
@@ -374,10 +447,13 @@ def test_wufenchang_greedy_outcomes_hit_their_branches(greedy):
 
     stressed = greedy["chassis_stress"].outcome
     assert stressed.fill_issues and {(type(row), row.code) for row in stressed.fill_issues} == {
-        (SolveSeedIssue, wire_codec.PF_SEED_BEFORE_RUN_START)}
+        (SolveSeedIssue, wire_codec.PF_SEED_BEFORE_RUN_START)
+    }
     assert stressed.cards[0].plan is None
     late = stressed.cards[1]
-    assert late.plan is not None and late.cut_status == "all_released_unmet" and late.plan.rush_batches and late.failures
+    assert (
+        late.plan is not None and late.cut_status == "all_released_unmet" and late.plan.rush_batches and late.failures
+    )
 
     orders = {name: batch_dispatch_order(greedy["free_" + name]) for name in _WEIGHTED}
     assert all(len(order) == _BATCHES for order in orders.values()) and len(set(map(tuple, orders.values()))) == 2
@@ -387,22 +463,36 @@ def test_wufenchang_greedy_outcomes_hit_their_branches(greedy):
 # 业务不变量
 
 
-def _plan_intervals(encoded: EncodedSolve) -> Tuple[Dict[int, Tuple[datetime, datetime, Optional[str], Optional[str]]],
-                                                    Dict[int, Tuple[datetime, datetime, Optional[str], Optional[str]]]]:
+def _plan_intervals(
+    encoded: EncodedSolve,
+) -> Tuple[
+    Dict[int, Tuple[datetime, datetime, Optional[str], Optional[str]]],
+    Dict[int, Tuple[datetime, datetime, Optional[str], Optional[str]]],
+]:
     """请求里的硬底种子与底盘候选原安排：工序编号 → (开工, 完工, 设备, 人员)。"""
     request, directory = encoded
 
     def key(has: bool, idx: int, names: Sequence[str]) -> Optional[str]:
         return names[idx] if has else None
 
-    seeds = {directory.op_ids[row.op_idx]: (us_to_datetime(row.start_us), us_to_datetime(row.end_us),
-                                            key(row.has_machine, row.machine_idx, directory.machines),
-                                            key(row.has_operator, row.operator_idx, directory.operators))
-             for row in request.solve_seeds}
-    fills = {directory.op_ids[row.op_idx]: (us_to_datetime(row.start_us), us_to_datetime(row.end_us),
-                                            key(row.has_machine, row.machine_idx, directory.machines),
-                                            key(row.has_operator, row.operator_idx, directory.operators))
-             for row in request.solve_fills}
+    seeds = {
+        directory.op_ids[row.op_idx]: (
+            us_to_datetime(row.start_us),
+            us_to_datetime(row.end_us),
+            key(row.has_machine, row.machine_idx, directory.machines),
+            key(row.has_operator, row.operator_idx, directory.operators),
+        )
+        for row in request.solve_seeds
+    }
+    fills = {
+        directory.op_ids[row.op_idx]: (
+            us_to_datetime(row.start_us),
+            us_to_datetime(row.end_us),
+            key(row.has_machine, row.machine_idx, directory.machines),
+            key(row.has_operator, row.operator_idx, directory.operators),
+        )
+        for row in request.solve_fills
+    }
     return seeds, fills
 
 
@@ -411,8 +501,9 @@ def _base_occupancy_lanes(encoded: EncodedSolve) -> Dict[Tuple[str, str], List[C
     request, directory = encoded
     lanes: Dict[Tuple[str, str], List[CapacitySpan]] = {}
 
-    def add_span(start_us: int, end_us: int, machine: str, operator: Optional[str],
-                 op_key: Any, is_planned: bool) -> None:
+    def add_span(
+        start_us: int, end_us: int, machine: str, operator: Optional[str], op_key: Any, is_planned: bool
+    ) -> None:
         if start_us >= end_us:
             return
         start, end = us_to_datetime(start_us), us_to_datetime(end_us)
@@ -422,7 +513,7 @@ def _base_occupancy_lanes(encoded: EncodedSolve) -> Dict[Tuple[str, str], List[C
 
     seg_cursor = 0
     for seed in request.solve_seeds:
-        segs = request.solve_seed_segs[seg_cursor:seg_cursor + seed.seg_count]
+        segs = request.solve_seed_segs[seg_cursor : seg_cursor + seed.seg_count]
         seg_cursor += seed.seg_count
         op_row = request.solve_ops[seed.op_idx]
         op_id = directory.op_ids[seed.op_idx]
@@ -431,12 +522,24 @@ def _base_occupancy_lanes(encoded: EncodedSolve) -> Dict[Tuple[str, str], List[C
             continue
         if seed.kind == wire_codec.SOLVE_SEED_COMPLETED:
             for seg in segs:
-                add_span(seg.start_us, seg.end_us, directory.machines[seg.machine_idx],
-                         directory.operators[seg.operator_idx], op_id, False)
+                add_span(
+                    seg.start_us,
+                    seg.end_us,
+                    directory.machines[seg.machine_idx],
+                    directory.operators[seg.operator_idx],
+                    op_id,
+                    False,
+                )
         elif seed.kind == wire_codec.SOLVE_SEED_CONTINUATION:
             for seg_idx, seg in enumerate(segs):
-                add_span(seg.start_us, seg.end_us, directory.machines[seg.machine_idx],
-                         directory.operators[seg.operator_idx], op_id, seg_idx == len(segs) - 1)
+                add_span(
+                    seg.start_us,
+                    seg.end_us,
+                    directory.machines[seg.machine_idx],
+                    directory.operators[seg.operator_idx],
+                    op_id,
+                    seg_idx == len(segs) - 1,
+                )
         elif seed.kind in (wire_codec.SOLVE_SEED_PINNED, wire_codec.SOLVE_SEED_HOLD_WINDOW):
             assert not segs
             assert seed.has_machine and seed.has_operator
@@ -453,8 +556,14 @@ def _base_occupancy_lanes(encoded: EncodedSolve) -> Dict[Tuple[str, str], List[C
     assert seg_cursor == len(request.solve_seed_segs)
 
     for row in request.solve_outside:
-        add_span(row.start_us, row.end_us, directory.machines[row.machine_idx],
-                 directory.operators[row.operator_idx], row.op_id, False)
+        add_span(
+            row.start_us,
+            row.end_us,
+            directory.machines[row.machine_idx],
+            directory.operators[row.operator_idx],
+            row.op_id,
+            False,
+        )
 
     for idx, dt in enumerate(request.downtimes):
         add_span(dt.start_us, dt.end_us, directory.machines[dt.machine_idx], None, f"downtime:{idx}", False)
@@ -471,7 +580,7 @@ def assert_business_invariants(solved: Solved) -> Counter:
     preds: Dict[int, Tuple[int, ...]] = {}
     cursor = 0
     for op_id, row in rows.items():
-        preds[op_id] = tuple(op_ids[item.pred_op_idx] for item in request.solve_preds[cursor:cursor + row.pred_count])
+        preds[op_id] = tuple(op_ids[item.pred_op_idx] for item in request.solve_preds[cursor : cursor + row.pred_count])
         cursor += row.pred_count
     seeds, fill_candidates = _plan_intervals(solved.encoded)
     base_lanes = _base_occupancy_lanes(solved.encoded)
@@ -519,8 +628,11 @@ def assert_business_invariants(solved: Solved) -> Counter:
         for op_id, (start, _end, _machine, _operator) in arranged.items():
             for pred in preds[op_id]:
                 assert pred in arranged, (op_id, pred)
-                same_group = rows[pred].has_ext_group and rows[op_id].has_ext_group and (
-                    rows[pred].ext_group_idx == rows[op_id].ext_group_idx)
+                same_group = (
+                    rows[pred].has_ext_group
+                    and rows[op_id].has_ext_group
+                    and (rows[pred].ext_group_idx == rows[op_id].ext_group_idx)
+                )
                 if not same_group:
                     assert arranged[pred][1] <= start, (pred, op_id)
                     checked["precedence"] += 1
@@ -615,41 +727,71 @@ def test_wufenchang_k2_completed_continuation_and_outside_occupancies(wufenchang
             (row[0], row[1]): str(row[2])
             for row in conn.execute("SELECT kind, entity_key, ref FROM WorkbenchEntityRefs WHERE active = 1")
         }
-        cont_op_ref = str(conn.execute(
-            "SELECT ref FROM WorkbenchPlanSourceRefs WHERE active = 1 AND source_key = ?", (str(cont_row["op_id"]),)
-        ).fetchone()[0])
-        writer = WorkbenchProductionReportService(conn, clock=lambda: report_now, actor_provider=lambda: "local-os-user")
-        progress = WorkbenchExecutionProgressService(conn, clock=lambda: report_now, actor_provider=lambda: "local-os-user")
+        cont_op_ref = str(
+            conn.execute(
+                "SELECT ref FROM WorkbenchPlanSourceRefs WHERE active = 1 AND source_key = ?", (str(cont_row["op_id"]),)
+            ).fetchone()[0]
+        )
+        writer = WorkbenchProductionReportService(
+            conn, clock=lambda: report_now, actor_provider=lambda: "local-os-user"
+        )
+        progress = WorkbenchExecutionProgressService(
+            conn, clock=lambda: report_now, actor_provider=lambda: "local-os-user"
+        )
         req_seq = 0
 
         def report_create(task_ref: str, payload: Dict[str, Any]) -> None:
             nonlocal req_seq
             req_seq += 1
             res = writer.execute(
-                "create", task_ref, payload, request_key=f"solve-wire-k2-exec-{req_seq:04d}", admit_context=lambda *_: noop,
+                "create",
+                task_ref,
+                payload,
+                request_key=f"solve-wire-k2-exec-{req_seq:04d}",
+                admit_context=lambda *_: noop,
             )
             assert res["result"] == "committed", res
 
         actor_ref = refs["operator", actor_id]
         # 1) Completed 分段：batch_done 首道自制 08:00-10:00 完工（后道仍待排，留在求解范围内）。
-        report_create(done_row["task_ref"], {
-            "actual_start": "2026-12-21T08:00:00", "actual_end": "2026-12-21T10:00:00",
-            "completed_quantity": done_row["quantity"], "effective_processing_hours": 2.0,
-            "actual_machine_ref": refs["machine", m_done], "actual_operator_ref": actor_ref, "remark": "",
-        })
+        report_create(
+            done_row["task_ref"],
+            {
+                "actual_start": "2026-12-21T08:00:00",
+                "actual_end": "2026-12-21T10:00:00",
+                "completed_quantity": done_row["quantity"],
+                "effective_processing_hours": 2.0,
+                "actual_machine_ref": refs["machine", m_done],
+                "actual_operator_ref": actor_ref,
+                "remark": "",
+            },
+        )
         # 2) Continuation 续占分段：batch_cont 首道自制 08:00-10:00 闭合历史 + 10:30 开工在制 + ETA 14:00 尾段。
         cont_machine_ref = refs["machine", m_cont]
-        report_create(cont_row["task_ref"], {
-            "actual_start": "2026-12-21T08:00:00", "actual_end": "2026-12-21T10:00:00",
-            "completed_quantity": 1, "effective_processing_hours": 2.0,
-            "actual_machine_ref": cont_machine_ref, "actual_operator_ref": actor_ref, "remark": "",
-        })
-        report_create(cont_row["task_ref"], {
-            "actual_start": "2026-12-21T10:30:00", "actual_machine_ref": cont_machine_ref,
-            "actual_operator_ref": actor_ref, "remark": "",
-        })
+        report_create(
+            cont_row["task_ref"],
+            {
+                "actual_start": "2026-12-21T08:00:00",
+                "actual_end": "2026-12-21T10:00:00",
+                "completed_quantity": 1,
+                "effective_processing_hours": 2.0,
+                "actual_machine_ref": cont_machine_ref,
+                "actual_operator_ref": actor_ref,
+                "remark": "",
+            },
+        )
+        report_create(
+            cont_row["task_ref"],
+            {
+                "actual_start": "2026-12-21T10:30:00",
+                "actual_machine_ref": cont_machine_ref,
+                "actual_operator_ref": actor_ref,
+                "remark": "",
+            },
+        )
         est = progress.set_finish_estimate(
-            cont_op_ref, {"estimated_finish_at": "2026-12-22T14:00:00", "declared_operator": "班长"},
+            cont_op_ref,
+            {"estimated_finish_at": "2026-12-22T14:00:00", "declared_operator": "班长"},
             request_key="solve-wire-k2-eta-0001",
         )
         assert est["result"] == "committed", est
@@ -675,8 +817,10 @@ def test_wufenchang_k2_completed_continuation_and_outside_occupancies(wufenchang
                 tail_cursor = seg_end
                 machine_id, operator_id, hours = row["machine_id"], row["operator_id"], 0.005
             payload: Dict[str, Any] = {
-                "actual_start": seg_start.isoformat(), "actual_end": seg_end.isoformat(),
-                "completed_quantity": out_row["quantity"], "remark": "",
+                "actual_start": seg_start.isoformat(),
+                "actual_end": seg_end.isoformat(),
+                "completed_quantity": out_row["quantity"],
+                "remark": "",
             }
             if row["source"] == "internal":
                 payload.update(
@@ -744,8 +888,10 @@ def primary_scores(outcome: SolveOutcome) -> Tuple[Tuple[int, ...], Tuple[int, .
     winner = outcome.cards[direction.winner_card_index]
     assert winner.plan is not None
     metrics = winner.plan.metrics
-    expected = (metrics.failed_ops,
-                *(_CARD_METRICS[key](metrics) for key in OBJECTIVE_SPECS[direction.objective].metric_keys))
+    expected = (
+        metrics.failed_ops,
+        *(_CARD_METRICS[key](metrics) for key in OBJECTIVE_SPECS[direction.objective].metric_keys),
+    )
     (first,) = [point for point in direction.points if "first_valid" in point.flags]
     (final,) = [point for point in direction.points if "final" in point.flags]
     assert outcome.scopes[first.scope_index].components_known and len(first.score) == len(expected)
@@ -770,12 +916,13 @@ def assert_improve_holds(runs: Sequence[Solved]) -> None:
 
 @pytest.mark.parametrize("tier", ("fast", "standard", "deep"))
 @pytest.mark.parametrize("database", ("free", "chassis"))
-def test_improve_tier_is_deterministic_across_gomaxprocs_and_never_worse(wufenchang_databases, database, tier,
-                                                                        tmp_path):
+def test_improve_tier_is_deterministic_across_gomaxprocs_and_never_worse(
+    wufenchang_databases, database, tier, tmp_path
+):
     with open_database(wufenchang_databases[database]) as conn, business_input(
-            conn, stored_settings(conn), search_depth_tier=tier, **_IMPROVE) as business:
-        runs = [solve(business, stderr_path=tmp_path / "aps-solver.stderr", gomaxprocs=procs)
-                for procs in _GOMAXPROCS]
+        conn, stored_settings(conn), search_depth_tier=tier, **_IMPROVE
+    ) as business:
+        runs = [solve(business, stderr_path=tmp_path / "aps-solver.stderr", gomaxprocs=procs) for procs in _GOMAXPROCS]
     assert runs[0].encoded.request.search_depth_tier == {"fast": 1, "standard": 2, "deep": 3}[tier]
     assert_improve_holds(runs)
 
@@ -789,8 +936,7 @@ def test_graph_search_enabled_greedy_and_improve_run_graph_ready_deterministical
         with business_input(conn, settings, **dict(_GREEDY, graph_analysis_mode="on")) as business:
             greedy_run = solve(business, stderr_path=stderr)
         with business_input(conn, settings, **dict(_IMPROVE, graph_analysis_mode="on")) as business:
-            runs = [solve(business, stderr_path=stderr, gomaxprocs=procs)
-                    for procs in _GOMAXPROCS]
+            runs = [solve(business, stderr_path=stderr, gomaxprocs=procs) for procs in _GOMAXPROCS]
     request = greedy_run.encoded.request
     assert request.graph_search_enabled and not any(row.has_piece for row in request.solve_ops)
     (only,) = greedy_run.outcome.cards
@@ -798,6 +944,10 @@ def test_graph_search_enabled_greedy_and_improve_run_graph_ready_deterministical
     assert greedy_run.outcome.stop_reason == "greedy_single_construction" and greedy_run.outcome.consumed_decodes == 1
     assert runs[0].encoded.request.graph_search_enabled
     assert_improve_holds(runs)
-    graph_ready = [stage.decodes for direction in runs[0].outcome.directions for stage in direction.stages
-                   if stage.phase == "graph_ready"]
+    graph_ready = [
+        stage.decodes
+        for direction in runs[0].outcome.directions
+        for stage in direction.stages
+        if stage.phase == "graph_ready"
+    ]
     assert graph_ready and sum(graph_ready) > 0

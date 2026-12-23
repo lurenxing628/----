@@ -15,12 +15,25 @@ def admission_standard_efforts(facts, operation_refs):
 
 def admission_operation_standards(standard_efforts, run_ref):
     """``standard_efforts`` (``admission_standard_efforts``) as the admission evidence of ``run_ref``."""
-    return {ref: {**effort, "evidence_source": {"kind": "admission", "run_ref": run_ref}}
-            for ref, effort in standard_efforts.items()}
+    return {
+        ref: {**effort, "evidence_source": {"kind": "admission", "run_ref": run_ref}}
+        for ref, effort in standard_efforts.items()
+    }
 
 
-def project_decision_preparation_row(facts, operation_ref, task, operation_efforts, *, run_ref,
-                                     available, deferred_refs, official, standards: Any, closed_out: bool = False):
+def project_decision_preparation_row(
+    facts,
+    operation_ref,
+    task,
+    operation_efforts,
+    *,
+    run_ref,
+    available,
+    deferred_refs,
+    official,
+    standards: Any,
+    closed_out: bool = False,
+):
     """Project one operation's actual allocation from its one arranged task (or None), keeping official and admission
     evidence distinct. The official plan recorded a runtime requirement only for the operations it arranged with one,
     and froze a work standard for every operation it arranged or deferred (``read_decision_baseline``), whose source
@@ -28,12 +41,25 @@ def project_decision_preparation_row(facts, operation_ref, task, operation_effor
     admission."""
     if official is not None:
         original = official["operation_efforts"].get(operation_ref)
-        runtime, evidence_source = (original["effort"], original["evidence_source"]) if original is not None else (None, None)
+        runtime, evidence_source = (
+            (original["effort"], original["evidence_source"]) if original is not None else (None, None)
+        )
         saved_standard = official["operation_standards"].get(operation_ref)
-        standard = ({**archived_standard_effort(saved_standard["operation"], saved_standard["execution"]),
-                     "evidence_source": saved_standard["evidence_source"]} if saved_standard is not None else None)
-        original_source = (runtime["source"] if runtime is not None else
-                           saved_standard["operation"]["source"] if saved_standard is not None else None)
+        standard = (
+            {
+                **archived_standard_effort(saved_standard["operation"], saved_standard["execution"]),
+                "evidence_source": saved_standard["evidence_source"],
+            }
+            if saved_standard is not None
+            else None
+        )
+        original_source = (
+            runtime["source"]
+            if runtime is not None
+            else saved_standard["operation"]["source"]
+            if saved_standard is not None
+            else None
+        )
         execution = facts.execution.get(operation_ref)
     else:
         runtime = operation_efforts.get(operation_ref)
@@ -41,27 +67,60 @@ def project_decision_preparation_row(facts, operation_ref, task, operation_effor
         evidence_source = {"kind": "run", "run_ref": run_ref}
         original_source = runtime["source"] if runtime is not None else facts.operation(operation_ref)["source"]
         execution = facts.execution[operation_ref]
-    row = project_operation_effort(runtime, standard,
-        allocation_state=operation_allocation(runtime, arranged=task is not None, source=original_source,
-                                              deferred=operation_ref in deferred_refs, available=available,
-                                              closed_out=closed_out),
-        source_available=available, source=original_source, execution=execution,
-        evidence_source=evidence_source)
+    row = project_operation_effort(
+        runtime,
+        standard,
+        allocation_state=operation_allocation(
+            runtime,
+            arranged=task is not None,
+            source=original_source,
+            deferred=operation_ref in deferred_refs,
+            available=available,
+            closed_out=closed_out,
+        ),
+        source_available=available,
+        source=original_source,
+        execution=execution,
+        evidence_source=evidence_source,
+    )
     row.update(operation_ref=operation_ref, arranged=task is not None)
     return row
 
 
-def project_decision_preparation_rows(facts, operation_refs, operation_efforts, arrangements, *, run_ref,
-                                      available, deferred_refs, official=None, standards=None, closed_out_refs=()):
+def project_decision_preparation_rows(
+    facts,
+    operation_refs,
+    operation_efforts,
+    arrangements,
+    *,
+    run_ref,
+    available,
+    deferred_refs,
+    official=None,
+    standards=None,
+    closed_out_refs=(),
+):
     """The common per-operation rows of ``operation_refs`` on one side, whose full-admission summary a caller that
     needs one takes over them (``preparation_summary``); ``arrangements`` maps each operation to its one arranged task
     (``decision_read_models.by_operation``)."""
     refs, deferred, closed_out = list(operation_refs), set(deferred_refs), set(closed_out_refs)
     if standards is None and official is None:
         standards = admission_operation_standards(admission_standard_efforts(facts, refs), run_ref)
-    return [project_decision_preparation_row(facts, ref, arrangements.get(ref), operation_efforts,
-        run_ref=run_ref, available=available, deferred_refs=deferred, official=official, standards=standards,
-        closed_out=ref in closed_out) for ref in refs]
+    return [
+        project_decision_preparation_row(
+            facts,
+            ref,
+            arrangements.get(ref),
+            operation_efforts,
+            run_ref=run_ref,
+            available=available,
+            deferred_refs=deferred,
+            official=official,
+            standards=standards,
+            closed_out=ref in closed_out,
+        )
+        for ref in refs
+    ]
 
 
 def preparation_summary_work_items(facts, rows, disposition, *, available=True):
@@ -74,12 +133,14 @@ def preparation_summary_work_items(facts, rows, disposition, *, available=True):
             continue
         ref = row["operation_ref"]
         op = facts.operation(ref)
-        result.append({
-            **row,
-            "batch_ref": facts.entity_ref("batch", op["batch_id"]),
-            "sequence": op["seq"],
-            "disposition": disposition[ref],
-        })
+        result.append(
+            {
+                **row,
+                "batch_ref": facts.entity_ref("batch", op["batch_id"]),
+                "sequence": op["seq"],
+                "disposition": disposition[ref],
+            }
+        )
     return result
 
 

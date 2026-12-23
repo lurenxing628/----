@@ -66,8 +66,14 @@ def test_common_piece_chain_preserves_raw_source_saved_scene_and_receipts(trial_
             assert row["source_kind"] == source_kind
             assert row["run_ref"] == run_ref if version == 1 else row["source_ref"] == saved["scenario_ref"]
         current = snapshot(reopened)
-        for table in ("Batches", "BatchOperations", "WorkbenchRunCandidates", "WorkbenchRunCandidateTasks",
-                      "WorkbenchProductionReports", "WorkbenchProductionReportRevisions"):
+        for table in (
+            "Batches",
+            "BatchOperations",
+            "WorkbenchRunCandidates",
+            "WorkbenchRunCandidateTasks",
+            "WorkbenchProductionReports",
+            "WorkbenchProductionReportRevisions",
+        ):
             assert current[table] == before[table], table
         replay = trial_adoption(reopened).adopt(saved["scenario_ref"], "expired", "ef-piece-trial-adopt-0001", INTENT)
         assert replay["receipt_ref"] == adopted_trial["receipt_ref"] and replay["replayed"]
@@ -80,6 +86,9 @@ def test_common_piece_chain_preserves_raw_source_saved_scene_and_receipts(trial_
         after = workspace(final_connection, next_plan["plan_ref"])
         assert {row["operation_ref"] for row in after["tasks"]} == {row["operation_ref"] for row in read["tasks"]}
         assert any(row["start"] == "2026-09-09T13:00:00" for row in after["tasks"])
-        assert final_connection.execute("SELECT version FROM SchemaVersion WHERE id=1").fetchone()[0] == CURRENT_SCHEMA_VERSION
+        assert (
+            final_connection.execute("SELECT version FROM SchemaVersion WHERE id=1").fetchone()[0]
+            == CURRENT_SCHEMA_VERSION
+        )
     finally:
         final_connection.close()

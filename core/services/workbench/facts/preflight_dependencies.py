@@ -7,12 +7,14 @@ from core.models.workbench_preflight import issue
 
 #: 处置行里表示等料的原因码，就是版本待料工序记录的延后原因（``DeferredOperationReason``）。
 _MATERIAL_CODES = frozenset(DEFERRED_OPERATION_REASON_VALUES)
-_RESOURCE_GAP_CODES = frozenset({
-    "machine_missing",
-    "operator_missing",
-    "operator_skill_missing",
-    "machine_authorization_missing",
-})
+_RESOURCE_GAP_CODES = frozenset(
+    {
+        "machine_missing",
+        "operator_missing",
+        "operator_skill_missing",
+        "machine_authorization_missing",
+    }
+)
 
 
 def material_deferred_reasons(rows, settings) -> Dict[int, str]:
@@ -36,9 +38,11 @@ def material_deferred_reasons(rows, settings) -> Dict[int, str]:
             continue
         codes = {item["code"] for item in row["issues"]}
         if codes & _MATERIAL_CODES and codes <= allowed_codes:
-            result[row["op_id"]] = (DeferredOperationReason.MATERIAL_NOT_READY.value
-                                    if DeferredOperationReason.MATERIAL_NOT_READY.value in codes
-                                    else DeferredOperationReason.MATERIAL_AFTER_WINDOW.value)
+            result[row["op_id"]] = (
+                DeferredOperationReason.MATERIAL_NOT_READY.value
+                if DeferredOperationReason.MATERIAL_NOT_READY.value in codes
+                else DeferredOperationReason.MATERIAL_AFTER_WINDOW.value
+            )
     return result
 
 
@@ -65,8 +69,7 @@ def is_mandatory_protected(row) -> bool:
         return False
     if row.get("external_execution_cycle") or row.get("execution_disposition") == "continuation":
         return True
-    return (row["execution"]["execution_state"] == "complete"
-            and row["execution"]["data_quality"] != "invalid")
+    return row["execution"]["execution_state"] == "complete" and row["execution"]["data_quality"] != "invalid"
 
 
 def predecessor_satisfied(row):
@@ -76,8 +79,12 @@ def predecessor_satisfied(row):
 def predecessor_excluded_issue(previous_ref: str, previous_sequence: int) -> Dict[str, Any]:
     """前道排除的唯一问题：没进这次排产、也没有可信完工的直接前道（永久编号 ``previous_ref``、工序号
     ``previous_sequence``）。宿主首轮链接与内核资源准入传播共用。"""
-    return issue("predecessor_excluded", "前道工序没有进这次排产，也没有可信的完工记录，后道工序不能跳过它单独排。",
-                 related_operation_ref=previous_ref, predecessor_sequence=previous_sequence)
+    return issue(
+        "predecessor_excluded",
+        "前道工序没有进这次排产，也没有可信的完工记录，后道工序不能跳过它单独排。",
+        related_operation_ref=previous_ref,
+        predecessor_sequence=previous_sequence,
+    )
 
 
 def exclude_predecessors(row, predecessors):

@@ -34,9 +34,15 @@ def retain_preview(preview: CalendarRangePreview, *, replace_ref: Optional[str] 
             if store[ref].expires_at <= preview.created_at:
                 del store[ref]
         kept = [value for ref, value in store.items() if ref != replace_ref]
-        if (len(kept) >= _MAX_PREVIEWS
-                or sum(len(value.dates) for value in kept) + len(preview.dates) > _MAX_RETAINED_DAYS):
-            raise WorkbenchCommandRejected("preview_capacity", "待确认的日历变更太多，这次没有算出变更内容。请先完成或关掉已有的变更，再点「预览变更」。", 503)
+        if (
+            len(kept) >= _MAX_PREVIEWS
+            or sum(len(value.dates) for value in kept) + len(preview.dates) > _MAX_RETAINED_DAYS
+        ):
+            raise WorkbenchCommandRejected(
+                "preview_capacity",
+                "待确认的日历变更太多，这次没有算出变更内容。请先完成或关掉已有的变更，再点「预览变更」。",
+                503,
+            )
         if preview.preview_ref in store and preview.preview_ref != replace_ref:
             raise RuntimeError("同一个预览变更编号重复登记，不能替换已有内容。")
         if replace_ref is not None:

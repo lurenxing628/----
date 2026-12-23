@@ -56,8 +56,13 @@ def normalize_items(items: Any, *, parsed_times: Dict[str, datetime]) -> List[Di
         try:
             if type(item) is not dict or set(item) != {"action", "ref", "payload"}:
                 reject("报工行的内容不完整。请核对标红的项后重新提交。", status=400)
-            result.append({"action": item["action"], "ref": public_ref(item["ref"]),
-                           "payload": normalize_report_input(item["action"], item["payload"], parsed_times=parsed_times)})
+            result.append(
+                {
+                    "action": item["action"],
+                    "ref": public_ref(item["ref"]),
+                    "payload": normalize_report_input(item["action"], item["payload"], parsed_times=parsed_times),
+                }
+            )
         except WorkbenchCommandRejected as exc:
             exc.row_number = index
             raise
@@ -178,21 +183,43 @@ def _new_row(
     payload = item["payload"]
     allocate_number = "report_no" not in payload
     report_no = payload.get("report_no") or f"preview-{row_number:08d}"
-    return {"report_ref": new_ref(), "report_no": report_no, "voided": 0,
-            "report_no_generated": report_no in generated_report_nos,
-            "allocate_number": allocate_number, "operation_ref": operation_ref,
-            "recorded_against_task_ref": task["task_ref"], "recorded_against_plan_ref": task["plan_ref"],
-            "source": payload["source"], "recorded_at": stamp,
-            "revision_ref": new_ref(), "sequence": 1, "previous_revision_ref": None, "action": "create",
-            "values": values, "temporary_cover": temporary_cover, "reason": "", "local_operator": actor,
-            "declared_operator": payload["declared_operator"], "revision_at": stamp, "receipt_ref": None}
+    return {
+        "report_ref": new_ref(),
+        "report_no": report_no,
+        "voided": 0,
+        "report_no_generated": report_no in generated_report_nos,
+        "allocate_number": allocate_number,
+        "operation_ref": operation_ref,
+        "recorded_against_task_ref": task["task_ref"],
+        "recorded_against_plan_ref": task["plan_ref"],
+        "source": payload["source"],
+        "recorded_at": stamp,
+        "revision_ref": new_ref(),
+        "sequence": 1,
+        "previous_revision_ref": None,
+        "action": "create",
+        "values": values,
+        "temporary_cover": temporary_cover,
+        "reason": "",
+        "local_operator": actor,
+        "declared_operator": payload["declared_operator"],
+        "revision_at": stamp,
+        "receipt_ref": None,
+    }
 
 
 def _result(index, item, row, result, action=None):
-    return {"row_number": index, "action": action or row["action"], "ref": item["ref"], "report_ref": row["report_ref"],
-            "report_no": row["report_no"], "revision_ref": row["revision_ref"], "operation_ref": row["operation_ref"],
-            "reason": "" if result == "unchanged" else row["reason"],
-            "result": result}
+    return {
+        "row_number": index,
+        "action": action or row["action"],
+        "ref": item["ref"],
+        "report_ref": row["report_ref"],
+        "report_no": row["report_no"],
+        "revision_ref": row["revision_ref"],
+        "operation_ref": row["operation_ref"],
+        "reason": "" if result == "unchanged" else row["reason"],
+        "result": result,
+    }
 
 
 def _resource_refs(
@@ -262,10 +289,20 @@ def read_report_batch(
 class _BatchRows:
     """逐行准入并在内存里追加修订。本批的修订只记在复制出的工序报工组与报工链上：批前事实与读快照缓存共用、保持原样。"""
 
-    def __init__(self, before: Dict[str, Any], before_projections: Dict[str, ExecutionProjection],
-                 closed_out: FrozenSet[str], resources: ReportResourceValidator, by_number: Dict[str, Any], *,
-                 actor: str, parsed_times: Dict[str, datetime], now: datetime,
-                 generated_report_nos: AbstractSet[str], collect_preview_deltas: bool):
+    def __init__(
+        self,
+        before: Dict[str, Any],
+        before_projections: Dict[str, ExecutionProjection],
+        closed_out: FrozenSet[str],
+        resources: ReportResourceValidator,
+        by_number: Dict[str, Any],
+        *,
+        actor: str,
+        parsed_times: Dict[str, datetime],
+        now: datetime,
+        generated_report_nos: AbstractSet[str],
+        collect_preview_deltas: bool,
+    ):
         self.before, self.before_projections, self.closed_out = before, before_projections, closed_out
         self.resources, self.by_number, self.actor, self.parsed_times = resources, by_number, actor, parsed_times
         self.generated_report_nos = generated_report_nos
@@ -293,7 +330,9 @@ class _BatchRows:
             existing = target.existing_by_number
             if existing is not None:
                 if existing["operation_ref"] != operation_ref:
-                    reject("这个报工单号已经属于另一道工序，不能改到当前工序。请换一个单号。", "constraint_conflict", 409)
+                    reject(
+                        "这个报工单号已经属于另一道工序，不能改到当前工序。请换一个单号。", "constraint_conflict", 409
+                    )
                 reject("这个报工单号已经有了。请改用「补齐」或「更正」。", "constraint_conflict", 409)
             old = None
         task = (
@@ -310,28 +349,49 @@ class _BatchRows:
             payload, operation_ref, operation, action, old, closed_out=closed_out, from_file=from_file
         )
         cover, grant = _temporary_cover(payload, values, old), payload["grant_machine_permission"]
-        reject_external_inapplicable(operation, values, temporary_cover=cover, grant_permission=grant,
-                                     from_file=from_file)
+        reject_external_inapplicable(
+            operation, values, temporary_cover=cover, grant_permission=grant, from_file=from_file
+        )
         validate_actual_values(values, self.now, parsed_times=self.parsed_times)
         # 已结案的原报工设备人员与起止都保持原值，不按今天的设备人员有效性复核。
         if not closed_out:
-            pair = self.resources.validate(operation, values, temporary_cover=cover, grant_permission=grant,
-                                           previous=old, from_file=from_file)
+            pair = self.resources.validate(
+                operation, values, temporary_cover=cover, grant_permission=grant, previous=old, from_file=from_file
+            )
             if pair is not None:
                 self.machine_grants.append(pair)
         if old is None:
-            row = _new_row(item, operation_ref, task, values, temporary_cover=cover, actor=self.actor, stamp=self.stamp,
-                           row_number=index, generated_report_nos=self.generated_report_nos)
+            row = _new_row(
+                item,
+                operation_ref,
+                task,
+                values,
+                temporary_cover=cover,
+                actor=self.actor,
+                stamp=self.stamp,
+                row_number=index,
+                generated_report_nos=self.generated_report_nos,
+            )
             self.by_number[row["report_no"]] = row
         elif values == old["values"] and cover == old["temporary_cover"]:
             self.rows.append(_result(index, item, old, "unchanged", action=action))
             return
         else:
             reason = _revision_reason(item, action, from_file=from_file)
-            row = dict(old, revision_ref=new_ref(), sequence=old["sequence"] + 1, previous_revision_ref=old["revision_ref"],
-                       action=action, values=values, temporary_cover=cover, reason=reason,
-                       local_operator=self.actor, declared_operator=payload["declared_operator"],
-                       revision_at=self.stamp, receipt_ref=None)
+            row = dict(
+                old,
+                revision_ref=new_ref(),
+                sequence=old["sequence"] + 1,
+                previous_revision_ref=old["revision_ref"],
+                action=action,
+                values=values,
+                temporary_cover=cover,
+                reason=reason,
+                local_operator=self.actor,
+                declared_operator=payload["declared_operator"],
+                revision_at=self.stamp,
+                receipt_ref=None,
+            )
         if self.preview_deltas is not None:
             if old is None:
                 self.preview_deltas[row["revision_ref"]] = {
@@ -342,8 +402,11 @@ class _BatchRows:
                 self.preview_deltas[row["revision_ref"]] = {
                     key: values[key] for key in REPORT_FIELDS if values[key] != old_values[key]
                 }
-        is_fact_step = (old is None or cover != old["temporary_cover"]
-                        or any(values[key] != old["values"][key] for key in REQUIRED_FIELDS))
+        is_fact_step = (
+            old is None
+            or cover != old["temporary_cover"]
+            or any(values[key] != old["values"][key] for key in REQUIRED_FIELDS)
+        )
         self.steps.append(BatchStep(len(self.steps) + 1, index, operation_ref, row["report_ref"], row, is_fact_step))
         self._record(row)
         self.appended.append(row)
@@ -364,7 +427,9 @@ class _BatchRows:
         if closed_out:
             # 已结案退出的工序只有补齐、更正走到这里（新增已被写入许可拒绝），自制仅可改有效工时和备注，外协仅可改备注。
             # 先于补齐的“不能盖掉已填项”核对：Excel 补齐与表单更正改到锁定项都报同一个锁定。
-            locked = tuple(key for key in CLOSED_OUT_LOCKED_FIELDS if key in payload and payload[key] != old["values"][key])
+            locked = tuple(
+                key for key in CLOSED_OUT_LOCKED_FIELDS if key in payload and payload[key] != old["values"][key]
+            )
             if payload.get("temporary_cover", old["temporary_cover"]) != old["temporary_cover"]:
                 locked += ("temporary_cover",)
             if payload["grant_machine_permission"]:
@@ -396,9 +461,7 @@ class _BatchRows:
         # 已结案退出当前正式计划的工序不再按已采用依据保护；adopted 轨仅从版前有效原单子集投影。
         if op_ref not in self.closed_out:
             plan_ref = self.before["current_tasks"][op_ref]["plan_ref"]
-            adopted_steps = tuple(
-                step for step in all_steps if step.row["recorded_against_plan_ref"] != plan_ref
-            )
+            adopted_steps = tuple(step for step in all_steps if step.row["recorded_against_plan_ref"] != plan_ref)
             adopted_facts = tuple(step for step in adopted_steps if step.is_fact_step)
             if adopted_facts:
                 adopted_before = adopted_before_projection(self.before, before_proj, op_ref, plan_ref)
@@ -445,21 +508,36 @@ def _check(
     facts, before = batch.facts, batch.before_projections
     # 只改了备注的工序执行事实不变，直接沿用批前投影。
     fact_ops = {step.operation_ref for step in batch.steps if step.is_fact_step}
-    projections = {ref: project_loaded_operation(facts, ref) if ref in fact_ops else before[ref] for ref in facts["operations"]}
-    states = {ref: batch.operation_state(after, steps_by_op[ref])
-              for ref, after in projections.items() if ref in steps_by_op}
+    projections = {
+        ref: project_loaded_operation(facts, ref) if ref in fact_ops else before[ref] for ref in facts["operations"]
+    }
+    states = {
+        ref: batch.operation_state(after, steps_by_op[ref]) for ref, after in projections.items() if ref in steps_by_op
+    }
     if dependencies is None:
         dependencies = ReportDependencies(ledger_scope, projections)
     else:
         dependencies.projected = projections
     dependencies.prepare([facts["operations"][ref] for ref, state in states.items() if state.check_conflicts])
     ReportBatchCheck(
-        ledger=ledger, ledger_scope=ledger_scope, before=batch.before, before_projections=before,
-        parsed_times=batch.parsed_times, closed_out=batch.closed_out, dependencies=dependencies,
-        steps=batch.steps, states=states, read_later=read_later,
+        ledger=ledger,
+        ledger_scope=ledger_scope,
+        before=batch.before,
+        before_projections=before,
+        parsed_times=batch.parsed_times,
+        closed_out=batch.closed_out,
+        dependencies=dependencies,
+        steps=batch.steps,
+        states=states,
+        read_later=read_later,
     ).run()
-    return settle_batch_pauses(lambda batch_ids: read_later(partial(ledger.progress_repo.pinned_batch_ids, batch_ids)),
-                               facts, projections, fact_ops=fact_ops, steps_by_op=steps_by_op)
+    return settle_batch_pauses(
+        lambda batch_ids: read_later(partial(ledger.progress_repo.pinned_batch_ids, batch_ids)),
+        facts,
+        projections,
+        fact_ops=fact_ops,
+        steps_by_op=steps_by_op,
+    )
 
 
 def _open_batch(
@@ -514,8 +592,12 @@ def _finish_batch(
         else EMPTY_PAUSE_SETTLEMENT
     )
     return PreparedReportBatch(
-        rows=batch.rows, appended=batch.appended, operation_refs=list(batch.before["operations"]),
-        prepared_at=batch.now, machine_grants=tuple(batch.machine_grants), pause_settlement=settlement,
+        rows=batch.rows,
+        appended=batch.appended,
+        operation_refs=list(batch.before["operations"]),
+        prepared_at=batch.now,
+        machine_grants=tuple(batch.machine_grants),
+        pause_settlement=settlement,
         preview_deltas=batch.preview_deltas,
     )
 
@@ -591,9 +673,7 @@ def prepare_report_batch(
         preloaded_before_projections=before_projections,
         collect_preview_deltas=collect_preview_deltas,
     )
-    for index, (item, operation_ref, supplement_target) in enumerate(
-        zip(items, operation_refs, supplement_targets), 1
-    ):
+    for index, (item, operation_ref, supplement_target) in enumerate(zip(items, operation_refs, supplement_targets), 1):
         try:
             target = admit_report_target(
                 item,

@@ -94,7 +94,9 @@ def _diag_template_db(tmp_path_factory):
         conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O1','M1')")
         conn.execute("INSERT INTO Parts(part_no,part_name) VALUES ('P1','Original part')")
         for key, value in default_snapshot_values().items():
-            conn.execute("INSERT OR REPLACE INTO ScheduleConfig(config_key,config_value) VALUES (?,?)", (key, str(value)))
+            conn.execute(
+                "INSERT OR REPLACE INTO ScheduleConfig(config_key,config_value) VALUES (?,?)", (key, str(value))
+            )
         case: Any = JobCase(conn)
         case.batch("B1")
         case.operation()
@@ -163,17 +165,21 @@ def _attach_unarrived_steel(case, batch_id: str, op_id: int) -> None:
         WorkbenchBatchMaterialService(case.conn).apply_normalized(
             scope,
             batch_ref,
-            normalize_material_changes({
-                "removed_keys": [],
-                "rows": [{
-                    "row_key": None,
-                    "material_ref": case.ref("material", "STEEL"),
-                    "required_quantity": 3,
-                    "available_quantity": 0,
-                    "operation_ref": op_ref,
-                    "arrivals": [],
-                }],
-            }),
+            normalize_material_changes(
+                {
+                    "removed_keys": [],
+                    "rows": [
+                        {
+                            "row_key": None,
+                            "material_ref": case.ref("material", "STEEL"),
+                            "required_quantity": 3,
+                            "available_quantity": 0,
+                            "operation_ref": op_ref,
+                            "arrivals": [],
+                        }
+                    ],
+                }
+            ),
         )
 
 
@@ -214,11 +220,13 @@ def test_preflight_rejects_unpadded_due_date_and_tracks_held_arrangements(diag_c
     p = adopter.preview(refs[0])
     adopter.adopt(refs[0], p["write_context"]["write_token"], "suite-held-v1-adopt-01", INTENT)
 
-    pf_b2 = project_preflight_public_data(PreflightService(case.conn).evaluate_input(
-        case.settings("B2", start_date="2026-09-09"),
-        material_day=date.today().isoformat(),
-        evaluated_at=datetime(2026, 9, 9, 7, 30),
-    ))
+    pf_b2 = project_preflight_public_data(
+        PreflightService(case.conn).evaluate_input(
+            case.settings("B2", start_date="2026-09-09"),
+            material_day=date.today().isoformat(),
+            evaluated_at=datetime(2026, 9, 9, 7, 30),
+        )
+    )
     assert isinstance(pf_b2["tasks"], list) and len(pf_b2["tasks"]) >= 1
 
 
@@ -252,7 +260,9 @@ def test_delay_diagnosis_carriers_exports_and_deferred_snapshot_isolation(diag_c
     base, _ = build_candidate_workspace_base(source, candidate_dto=cand_dto)
     cand_ws = project_candidate_workspace_from_base(base, RunCandidateReadScope(cand_ref))
     cand_by_ref = {row["batch_ref"]: row for row in cand_ws["delivery_risks"]["items"]}
-    _assert_public_diagnosis(cand_by_ref[b1_ref]["delay_diagnosis"], expected_kind="planned_overdue", expected_basis="run_admission")
+    _assert_public_diagnosis(
+        cand_by_ref[b1_ref]["delay_diagnosis"], expected_kind="planned_overdue", expected_basis="run_admission"
+    )
     assert cand_by_ref[b2_ref]["delay_diagnosis"] is None
     assert cand_by_ref[b3_ref]["completion_state"] == "deferred"
 
@@ -270,25 +280,36 @@ def test_delay_diagnosis_carriers_exports_and_deferred_snapshot_isolation(diag_c
     # 2. 决策明细批次视角
     official_q = admit_decision_query(selected_candidate_ref=cand_ref, comparison_mode="admission_official")
     dec_batches, _ = read_view(
-        load_decision_details, case.conn, run_ref, "batches",
-        bind_snapshot=lambda _s, state: state, filters=normalize_filters("batches"), admitted_query=official_q,
+        load_decision_details,
+        case.conn,
+        run_ref,
+        "batches",
+        bind_snapshot=lambda _s, state: state,
+        filters=normalize_filters("batches"),
+        admitted_query=official_q,
     )
     dec_by_ref = {row["batch_ref"]: row for row in dec_batches["items"]}
-    _assert_public_diagnosis(dec_by_ref[b1_ref]["after"]["delay_diagnosis"], expected_kind="planned_overdue", expected_basis="run_admission")
+    _assert_public_diagnosis(
+        dec_by_ref[b1_ref]["after"]["delay_diagnosis"], expected_kind="planned_overdue", expected_basis="run_admission"
+    )
     assert dec_by_ref[b2_ref]["after"]["delay_diagnosis"] is None
 
     # 3. 正式采用为 V1 -> 正式计划视角 + 报表超期清单 + 导出 + 暂缓快照隔离
     adopter = adoption_service(case.conn)
     prev = adopter.preview(cand_ref)
     assert prev["validation"]["can_adopt"] is True
-    v1 = adopter.adopt(cand_ref, prev["write_context"]["write_token"], "suite-diag-adopt-0001", INTENT)["data"]["official_plan"]
+    v1 = adopter.adopt(cand_ref, prev["write_context"]["write_token"], "suite-diag-adopt-0001", INTENT)["data"][
+        "official_plan"
+    ]
 
     plan_svc = WorkbenchPlanQueryService(case.conn)
     with plan_svc.read_snapshot() as rscope:
         plan_load = plan_svc.workspace(rscope, PlanReadScope(v1["plan_ref"]))
     plan_ws = plan_load.project()
     plan_by_ref = {row["batch_ref"]: row for row in plan_ws["projections"]["delivery_risks"]["items"]}
-    _assert_public_diagnosis(plan_by_ref[b1_ref]["delay_diagnosis"], expected_kind="planned_overdue", expected_basis="official_archive")
+    _assert_public_diagnosis(
+        plan_by_ref[b1_ref]["delay_diagnosis"], expected_kind="planned_overdue", expected_basis="official_archive"
+    )
     assert plan_by_ref[b2_ref]["delay_diagnosis"] is None
     assert plan_by_ref[b3_ref]["completion_state"] == "deferred"
 
@@ -311,8 +332,12 @@ def test_delay_diagnosis_carriers_exports_and_deferred_snapshot_isolation(diag_c
     assert rep_resp.status_code == 200, rep_resp.get_json()
     overdue_by_id = {row["batch_label"]: row for row in rep_resp.get_json()["data"]["rows"]}
     assert "B1" in overdue_by_id and "B3" in overdue_by_id and "B2" not in overdue_by_id
-    _assert_public_diagnosis(overdue_by_id["B1"]["delay_diagnosis"], expected_kind="planned_overdue", expected_basis="official_archive")
-    _assert_public_diagnosis(overdue_by_id["B3"]["delay_diagnosis"], expected_kind="unscheduled_overdue", expected_basis="report_live")
+    _assert_public_diagnosis(
+        overdue_by_id["B1"]["delay_diagnosis"], expected_kind="planned_overdue", expected_basis="official_archive"
+    )
+    _assert_public_diagnosis(
+        overdue_by_id["B3"]["delay_diagnosis"], expected_kind="unscheduled_overdue", expected_basis="report_live"
+    )
 
     # 4. 补齐现场 B3 物料后，回看 V1 暂缓快照仍保持发布时记录的 deferred 状态
     case.conn.execute("UPDATE BatchMaterials SET available_qty=10, ready_status='yes' WHERE batch_id='B3'")

@@ -15,8 +15,13 @@ def test_correct_keeps_stable_number_and_every_original_value(ledger_case):
     task = case.task(1, case.op_id)
     saved = case.command("create", task, case.values(4, remark="original"))["data"]["rows"][0]
     original = case.report_projection(saved["report_ref"])
-    payload = {"completed_quantity": 6, "remark": "corrected", "original_revision_ref": original.revision_ref,
-               "reason": "Checked counter", "declared_operator": "declared-foreman"}
+    payload = {
+        "completed_quantity": 6,
+        "remark": "corrected",
+        "original_revision_ref": original.revision_ref,
+        "reason": "Checked counter",
+        "declared_operator": "declared-foreman",
+    }
     case.command("correct", original.report_ref, payload)
     result = case.report_projection(original.report_ref)
     assert result.report_no == original.report_no and result.report_ref == original.report_ref
@@ -31,13 +36,16 @@ def test_correct_keeps_stable_number_and_every_original_value(ledger_case):
     assert error.value.code == "stale_write"
 
 
-@pytest.mark.parametrize(("field", "value"), [
-    ("actual_start", "２０２６-09-09T08:00:00"),
-    ("actual_end", "2026-09-09T10:0０:00"),
-    ("actual_start", "2026/09/09T08:00:00"),
-    ("actual_start", "2026-09-09 08:30"),
-    ("actual_end", "   "),
-])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("actual_start", "２０２６-09-09T08:00:00"),
+        ("actual_end", "2026-09-09T10:0０:00"),
+        ("actual_start", "2026/09/09T08:00:00"),
+        ("actual_start", "2026-09-09 08:30"),
+        ("actual_end", "   "),
+    ],
+)
 def test_invalid_report_times_are_rejected_before_writing(ledger_case, field, value):
     case = ledger_case
     before = all_rows(case.conn)
@@ -47,16 +55,22 @@ def test_invalid_report_times_are_rejected_before_writing(ledger_case, field, va
     assert all_rows(case.conn) == before
 
 
-@pytest.mark.parametrize("payload", [{"remark": "只写了备注"},
-                                     {"source": "excel", "report_no": "BG-NEW-0001", "remark": "只写了备注"}],
-                         ids=["manual", "excel-new-number"])
+@pytest.mark.parametrize(
+    "payload",
+    [{"remark": "只写了备注"}, {"source": "excel", "report_no": "BG-NEW-0001", "remark": "只写了备注"}],
+    ids=["manual", "excel-new-number"],
+)
 def test_new_report_without_actual_data_is_rejected(ledger_case, payload):
     """只带备注的 Excel 行只能补到已有单号上；单号是新的就是真新增，和表单新增一样至少要有一项实际数据。"""
     case = ledger_case
     before = all_rows(case.conn)
     with pytest.raises(WorkbenchCommandRejected) as error:
         case.command("create", case.task(1, case.op_id), payload)
-    assert (error.value.code, error.value.status, str(error.value)) == ("invalid_input", 422, "报工至少要填一项实际数据。")
+    assert (error.value.code, error.value.status, str(error.value)) == (
+        "invalid_input",
+        422,
+        "报工至少要填一项实际数据。",
+    )
     assert all_rows(case.conn) == before
 
 
@@ -69,7 +83,9 @@ def test_manual_new_report_with_only_an_actual_machine_is_accepted(ledger_case):
     assert (report.actual_machine_ref, report.completed_quantity, report.actual_start) == (machine, None, None)
 
 
-def test_correction_allows_late_finish_without_downstream_actuals_and_rejects_after_downstream_actual_start(ledger_case):
+def test_correction_allows_late_finish_without_downstream_actuals_and_rejects_after_downstream_actual_start(
+    ledger_case,
+):
     """本版后建报工在后道零实际报工时更正晚于后道旧计划起点正常放行；后道录有实际开工后，与实际开工相等交接放行、晚于则 409 拦下并附带正式安排。"""
     from tests.workbench.wb_catalog_support import LEDGER_END as END
     from tests.workbench.wb_catalog_support import LEDGER_START as START
@@ -77,37 +93,81 @@ def test_correction_allows_late_finish_without_downstream_actuals_and_rejects_af
 
     case = ledger_case
     downstream = case.op("OP2", seq=2)
-    publish_official_plan(case.conn, 2, [
-        {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1", "start_time": START, "end_time": END},
-        {"op_id": downstream, "machine_id": "M1", "operator_id": "O1",
-         "start_time": "2026-09-09T11:00:00", "end_time": "2026-09-09T12:00:00"},
-    ])
+    publish_official_plan(
+        case.conn,
+        2,
+        [
+            {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1", "start_time": START, "end_time": END},
+            {
+                "op_id": downstream,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T11:00:00",
+                "end_time": "2026-09-09T12:00:00",
+            },
+        ],
+    )
     case.conn.commit()
     saved = case.command("create", case.task(2, case.op_id), case.values(10))["data"]["rows"][0]
-    late_without_actuals = case.command("correct", saved["report_ref"], {
-        "original_revision_ref": saved["revision_ref"], "actual_end": "2026-09-09T11:30:00", "reason": "无后道实绩放行"})
+    late_without_actuals = case.command(
+        "correct",
+        saved["report_ref"],
+        {
+            "original_revision_ref": saved["revision_ref"],
+            "actual_end": "2026-09-09T11:30:00",
+            "reason": "无后道实绩放行",
+        },
+    )
     assert late_without_actuals["result"] == "committed"
 
-    restored = case.command("correct", saved["report_ref"], {
-        "original_revision_ref": late_without_actuals["data"]["rows"][0]["revision_ref"],
-        "actual_end": END, "reason": "恢复原完工时刻"})
+    restored = case.command(
+        "correct",
+        saved["report_ref"],
+        {
+            "original_revision_ref": late_without_actuals["data"]["rows"][0]["revision_ref"],
+            "actual_end": END,
+            "reason": "恢复原完工时刻",
+        },
+    )
     assert restored["result"] == "committed"
-    case.command("create", case.task(2, downstream), case.values(
-        5, actual_start="2026-09-09T11:30:00", actual_end="2026-09-09T12:00:00", effective_processing_hours=0.5))
+    case.command(
+        "create",
+        case.task(2, downstream),
+        case.values(
+            5, actual_start="2026-09-09T11:30:00", actual_end="2026-09-09T12:00:00", effective_processing_hours=0.5
+        ),
+    )
 
-    touching = case.command("correct", saved["report_ref"], {
-        "original_revision_ref": restored["data"]["rows"][0]["revision_ref"],
-        "actual_end": "2026-09-09T11:30:00", "reason": "与后道实际开工平接"})
+    touching = case.command(
+        "correct",
+        saved["report_ref"],
+        {
+            "original_revision_ref": restored["data"]["rows"][0]["revision_ref"],
+            "actual_end": "2026-09-09T11:30:00",
+            "reason": "与后道实际开工平接",
+        },
+    )
     assert touching["result"] == "committed"
     with pytest.raises(WorkbenchCommandRejected) as error:
-        case.command("correct", saved["report_ref"], {
-            "original_revision_ref": touching["data"]["rows"][0]["revision_ref"],
-            "actual_end": "2026-09-09T11:45:00", "reason": "晚于后道实际开工"})
+        case.command(
+            "correct",
+            saved["report_ref"],
+            {
+                "original_revision_ref": touching["data"]["rows"][0]["revision_ref"],
+                "actual_end": "2026-09-09T11:45:00",
+                "reason": "晚于后道实际开工",
+            },
+        )
     assert error.value.code == "constraint_conflict"
     (conflict,) = error.value.conflicts
     assert (conflict["code"], conflict["operation_code"]) == ("downstream_time_conflict", "OP2")
-    assert conflict["plan"] == {"plan_ref": case.plan_ref(2), "task_ref": case.task(2, downstream), "version": 2,
-                                "start": "2026-09-09T11:00:00", "end": "2026-09-09T12:00:00"}
+    assert conflict["plan"] == {
+        "plan_ref": case.plan_ref(2),
+        "task_ref": case.task(2, downstream),
+        "version": 2,
+        "start": "2026-09-09T11:00:00",
+        "end": "2026-09-09T12:00:00",
+    }
 
 
 def test_correct_remark_preserves_actual_operator_after_skills_stop_covering_the_work_type(ledger_case):
@@ -140,21 +200,32 @@ def test_ledger_counts_and_quantities_are_typed_by_their_table_checks(ledger_cas
     for column in ("active_report_count", "unknown_quantity_count", "unknown_hour_count"):
         for value in (-1, 1.5, "x", 2**53):
             rejected("UPDATE OperationExecutionStates SET " + column + "=? WHERE operation_ref=?", value, op_ref)
-        case.conn.execute("UPDATE OperationExecutionStates SET " + column + "=? WHERE operation_ref=?", (2**53 - 1, op_ref))
+        case.conn.execute(
+            "UPDATE OperationExecutionStates SET " + column + "=? WHERE operation_ref=?", (2**53 - 1, op_ref)
+        )
     for value in (-1, 1.5, "x"):
         rejected("UPDATE OperationExecutionStates SET known_completed_quantity=? WHERE operation_ref=?", value, op_ref)
-    case.conn.execute("UPDATE OperationExecutionStates SET known_completed_quantity=? WHERE operation_ref=?", (2**53, op_ref))
+    case.conn.execute(
+        "UPDATE OperationExecutionStates SET known_completed_quantity=? WHERE operation_ref=?", (2**53, op_ref)
+    )
     for value in (0, 1.5, "x", 2**53):
         rejected("UPDATE WorkbenchProductionReports SET revision_count=? WHERE report_ref=?", value, report)
     for value in (-1, 1.5, "x", 2**53):
         rejected("UPDATE WorkbenchProductionReports SET completed_quantity=? WHERE report_ref=?", value, report)
     for value in (None, 0, 2**53 - 1):
-        case.conn.execute("UPDATE WorkbenchProductionReports SET completed_quantity=? WHERE report_ref=?", (value, report))
+        case.conn.execute(
+            "UPDATE WorkbenchProductionReports SET completed_quantity=? WHERE report_ref=?", (value, report)
+        )
     for value in (0, 1.5, "bad-seq"):
-        rejected("INSERT INTO WorkbenchProductionReportRevisions(revision_ref, report_ref, sequence, previous_revision_ref, "
-                 "action, values_json, reason, local_operator, declared_operator, recorded_at, request_key) "
-                 "VALUES (?, ?, ?, ?, 'correct', '{}', 'r', 'op', 'op', '2026-09-09T11:00:00', 'k')",
-                 "b" * 48, report, value, saved["revision_ref"])
+        rejected(
+            "INSERT INTO WorkbenchProductionReportRevisions(revision_ref, report_ref, sequence, previous_revision_ref, "
+            "action, values_json, reason, local_operator, declared_operator, recorded_at, request_key) "
+            "VALUES (?, ?, ?, ?, 'correct', '{}', 'r', 'op', 'op', '2026-09-09T11:00:00', 'k')",
+            "b" * 48,
+            report,
+            value,
+            saved["revision_ref"],
+        )
     case.conn.rollback()
 
 
@@ -204,16 +275,22 @@ def test_field_report_calibration_and_dashboard_hours_share_exact_totals(
     )
     field, _, _ = summarize_field_matches(field_matches, selected_state=None)
     assert (
-        field["effective_processing_hours"], field["known_effective_processing_hours"], field["unknown_hour_reports"]
+        field["effective_processing_hours"],
+        field["known_effective_processing_hours"],
+        field["unknown_hour_reports"],
     ) == (total, known, unknown)
 
     api = FieldAPI(case)
     report_routes = Blueprint("hour_exit_reports", __name__)
     register_report_routes(report_routes)
     api.app.register_blueprint(report_routes)
-    report = success(api.client.get("/api/workbench/v1/analytics", query_string={"topic": "records"}))["data"]["summary"]
+    report = success(api.client.get("/api/workbench/v1/analytics", query_string={"topic": "records"}))["data"][
+        "summary"
+    ]
     assert (
-        report["effective_processing_hours"], report["known_effective_processing_hours"], report["unknown_hour_events"]
+        report["effective_processing_hours"],
+        report["known_effective_processing_hours"],
+        report["unknown_hour_events"],
     ) == (total, known, unknown)
 
     from core.models.workbench_calibration import CalibrationQuery
@@ -235,7 +312,9 @@ def test_field_report_calibration_and_dashboard_hours_share_exact_totals(
     )
     assert sample["effective_processing_hours"] == total
     reasons = {row["code"] for row in sample["exclusion_reasons"]}
-    assert reasons & {"production_reports_missing", "processing_hours_unknown"} == ({hour_reason} if hour_reason else set())
+    assert reasons & {"production_reports_missing", "processing_hours_unknown"} == (
+        {hour_reason} if hour_reason else set()
+    )
 
     dashboard = WorkbenchDashboardService(case.conn)
     with dashboard.read_snapshot():
@@ -265,24 +344,48 @@ def test_external_reports_without_hours_complete_the_operation_and_count_no_pend
         conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('EXT','Heat treatment','external')")
         conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier')")
         conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT')")
-        conn.execute("INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id) "
-                     "VALUES ('EG1','P1',2,2,'separate',NULL,'S1')")
-        conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,ext_us) "
-                     "VALUES ('P1',2,'EXT','Heat treatment','external','S1','EG1',172800000000)")
+        conn.execute(
+            "INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id) "
+            "VALUES ('EG1','P1',2,2,'separate',NULL,'S1')"
+        )
+        conn.execute(
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,ext_us) "
+            "VALUES ('P1',2,'EXT','Heat treatment','external','S1','EG1',172800000000)"
+        )
     internal_id = create(case, "HOURS-EXT-001")
     external_id = conn.execute("SELECT id FROM BatchOperations WHERE batch_id='HOURS-EXT-001' AND seq=2").fetchone()[0]
-    publish_official_plan(conn, 2, [
-        {"op_id": internal_id, "machine_id": "M1", "operator_id": "O1",
-         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T10:00:00"},
-        {"op_id": external_id, "machine_id": None, "operator_id": None, "supplier_id": "S1",
-         "start_time": "2026-09-09T10:00:00", "end_time": "2026-09-11T10:00:00"},
-    ])
+    publish_official_plan(
+        conn,
+        2,
+        [
+            {
+                "op_id": internal_id,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T08:00:00",
+                "end_time": "2026-09-09T10:00:00",
+            },
+            {
+                "op_id": external_id,
+                "machine_id": None,
+                "operator_id": None,
+                "supplier_id": "S1",
+                "start_time": "2026-09-09T10:00:00",
+                "end_time": "2026-09-11T10:00:00",
+            },
+        ],
+    )
     conn.commit()
     case.command("create", case.task(2, internal_id), case.values(10, effective_processing_hours=1.5))
-    for quantity, start, end in ((4, "2026-09-09T10:00:00", "2026-09-09T12:00:00"),
-                                 (6, "2026-09-09T13:00:00", "2026-09-09T14:00:00")):
-        created = case.command("create", case.task(2, external_id),
-                               {"actual_start": start, "actual_end": end, "completed_quantity": quantity})
+    for quantity, start, end in (
+        (4, "2026-09-09T10:00:00", "2026-09-09T12:00:00"),
+        (6, "2026-09-09T13:00:00", "2026-09-09T14:00:00"),
+    ):
+        created = case.command(
+            "create",
+            case.task(2, external_id),
+            {"actual_start": start, "actual_end": end, "completed_quantity": quantity},
+        )
         assert created["result"] == "committed"
     external_ref = instance_for(case, external_id)["operation_ref"]
 
@@ -290,7 +393,10 @@ def test_external_reports_without_hours_complete_the_operation_and_count_no_pend
     assert (state["external_complete_flag"], state["internal_complete_flag"], state["unknown_hour_count"]) == (1, 0, 2)
     projection = case.task_projection(case.task(2, external_id))
     assert (projection.execution_state, projection.records_complete, projection.data_quality) == (
-        "complete", True, "complete")
+        "complete",
+        True,
+        "complete",
+    )
     from data.repositories.workbench_field_query_repo import summarize_field_matches
 
     field_matches = WorkbenchFieldQueryRepository(conn).field_page_matches(
@@ -299,15 +405,23 @@ def test_external_reports_without_hours_complete_the_operation_and_count_no_pend
     field, _, _ = summarize_field_matches(field_matches, selected_state=None)
     assert (field["state_counts"]["complete"], field["reports"]) == (2, 3)
     assert (
-        field["effective_processing_hours"], field["known_effective_processing_hours"], field["unknown_hour_reports"]
+        field["effective_processing_hours"],
+        field["known_effective_processing_hours"],
+        field["unknown_hour_reports"],
     ) == (1.5, 1.5, 0)
 
     api = FieldAPI(case)
     report_routes = Blueprint("external_hour_exit_reports", __name__)
     register_report_routes(report_routes)
     api.app.register_blueprint(report_routes)
-    report = success(api.client.get("/api/workbench/v1/analytics", query_string={"topic": "records"}))["data"]["summary"]
-    assert (report["production_reports"], report["effective_processing_hours"], report["unknown_hour_events"]) == (3, 1.5, 0)
+    report = success(api.client.get("/api/workbench/v1/analytics", query_string={"topic": "records"}))["data"][
+        "summary"
+    ]
+    assert (report["production_reports"], report["effective_processing_hours"], report["unknown_hour_events"]) == (
+        3,
+        1.5,
+        0,
+    )
     delivery = success(api.client.get("/api/workbench/v1/analytics"))["data"]
     (external_row,) = [row for row in delivery["rows"] if row["operation_ref"] == external_ref]
     assert (external_row["effective_processing_hours"], external_row["unknown_hour_events"]) == (None, 0)
@@ -407,55 +521,133 @@ def test_field_summary_hours_follow_selected_state_and_report_applicability_on_c
         conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('EXT','Heat treatment','external')")
         conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier')")
         conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT')")
-        conn.execute("INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id) "
-                     "VALUES ('EG1','P1',2,2,'separate',NULL,'S1')")
-        conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,ext_us) "
-                     "VALUES ('P1',2,'EXT','Heat treatment','external','S1','EG1',172800000000)")
+        conn.execute(
+            "INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id) "
+            "VALUES ('EG1','P1',2,2,'separate',NULL,'S1')"
+        )
+        conn.execute(
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,ext_us) "
+            "VALUES ('P1',2,'EXT','Heat treatment','external','S1','EG1',172800000000)"
+        )
     b1_internal = create(case, "HRS-SCOPE-01")
     b1_external = conn.execute("SELECT id FROM BatchOperations WHERE batch_id='HRS-SCOPE-01' AND seq=2").fetchone()[0]
     b2_internal = create(case, "HRS-SCOPE-02")
     b2_external = conn.execute("SELECT id FROM BatchOperations WHERE batch_id='HRS-SCOPE-02' AND seq=2").fetchone()[0]
-    publish_official_plan(conn, 2, [
-        {"op_id": b1_internal, "machine_id": "M1", "operator_id": "O1",
-         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T10:00:00"},
-        {"op_id": b1_external, "machine_id": None, "operator_id": None, "supplier_id": "S1",
-         "start_time": "2026-09-09T10:00:00", "end_time": "2026-09-10T10:00:00"},
-        {"op_id": b2_internal, "machine_id": "M1", "operator_id": "O1",
-         "start_time": "2026-09-09T10:00:00", "end_time": "2026-09-09T12:00:00"},
-        {"op_id": b2_external, "machine_id": None, "operator_id": None, "supplier_id": "S1",
-         "start_time": "2026-09-09T12:00:00", "end_time": "2026-09-10T12:00:00"},
-    ])
+    publish_official_plan(
+        conn,
+        2,
+        [
+            {
+                "op_id": b1_internal,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T08:00:00",
+                "end_time": "2026-09-09T10:00:00",
+            },
+            {
+                "op_id": b1_external,
+                "machine_id": None,
+                "operator_id": None,
+                "supplier_id": "S1",
+                "start_time": "2026-09-09T10:00:00",
+                "end_time": "2026-09-10T10:00:00",
+            },
+            {
+                "op_id": b2_internal,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T10:00:00",
+                "end_time": "2026-09-09T12:00:00",
+            },
+            {
+                "op_id": b2_external,
+                "machine_id": None,
+                "operator_id": None,
+                "supplier_id": "S1",
+                "start_time": "2026-09-09T12:00:00",
+                "end_time": "2026-09-10T12:00:00",
+            },
+        ],
+    )
     # 再发布 v3 作为当前正式计划，使 v2 成为历史归档版，验证两套范围共用同一口径。
-    publish_official_plan(conn, 3, [
-        {"op_id": b1_internal, "machine_id": "M1", "operator_id": "O1",
-         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T10:00:00"},
-        {"op_id": b1_external, "machine_id": None, "operator_id": None, "supplier_id": "S1",
-         "start_time": "2026-09-09T10:00:00", "end_time": "2026-09-10T10:00:00"},
-        {"op_id": b2_internal, "machine_id": "M1", "operator_id": "O1",
-         "start_time": "2026-09-09T10:00:00", "end_time": "2026-09-09T12:00:00"},
-        {"op_id": b2_external, "machine_id": None, "operator_id": None, "supplier_id": "S1",
-         "start_time": "2026-09-09T12:00:00", "end_time": "2026-09-10T12:00:00"},
-    ])
+    publish_official_plan(
+        conn,
+        3,
+        [
+            {
+                "op_id": b1_internal,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T08:00:00",
+                "end_time": "2026-09-09T10:00:00",
+            },
+            {
+                "op_id": b1_external,
+                "machine_id": None,
+                "operator_id": None,
+                "supplier_id": "S1",
+                "start_time": "2026-09-09T10:00:00",
+                "end_time": "2026-09-10T10:00:00",
+            },
+            {
+                "op_id": b2_internal,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T10:00:00",
+                "end_time": "2026-09-09T12:00:00",
+            },
+            {
+                "op_id": b2_external,
+                "machine_id": None,
+                "operator_id": None,
+                "supplier_id": "S1",
+                "start_time": "2026-09-09T12:00:00",
+                "end_time": "2026-09-10T12:00:00",
+            },
+        ],
+    )
     conn.commit()
     # b1_internal：自制已完工 10 件、1.5h；b2_internal：自制部分完成 4 件、工时未填；
     # b1_external：外协已完工 10 件（另有一笔撤销记录）；b2_external：外协待报工。
-    assert case.command("create", case.task(3, b1_internal), case.values(10, effective_processing_hours=1.5))["result"] == "committed"
-    assert case.command(
-        "create", case.task(3, b2_internal),
-        case.values(4, effective_processing_hours=None, actual_start="2026-09-09T10:00:00", actual_end="2026-09-09T11:00:00"),
-    )["result"] == "committed"
+    assert (
+        case.command("create", case.task(3, b1_internal), case.values(10, effective_processing_hours=1.5))["result"]
+        == "committed"
+    )
+    assert (
+        case.command(
+            "create",
+            case.task(3, b2_internal),
+            case.values(
+                4, effective_processing_hours=None, actual_start="2026-09-09T10:00:00", actual_end="2026-09-09T11:00:00"
+            ),
+        )["result"]
+        == "committed"
+    )
     ext_void_target = case.command(
-        "create", case.task(3, b1_external),
+        "create",
+        case.task(3, b1_external),
         {"actual_start": "2026-09-09T10:00:00", "actual_end": "2026-09-09T11:00:00", "completed_quantity": 2},
     )["data"]["rows"][0]
-    assert case.command(
-        "report_void", ext_void_target["report_ref"],
-        {"original_revision_ref": ext_void_target["revision_ref"], "reason": "重录外协", "declared_operator": "张三"},
-    )["result"] == "committed"
-    assert case.command(
-        "create", case.task(3, b1_external),
-        {"actual_start": "2026-09-09T10:00:00", "actual_end": "2026-09-09T12:00:00", "completed_quantity": 10},
-    )["result"] == "committed"
+    assert (
+        case.command(
+            "report_void",
+            ext_void_target["report_ref"],
+            {
+                "original_revision_ref": ext_void_target["revision_ref"],
+                "reason": "重录外协",
+                "declared_operator": "张三",
+            },
+        )["result"]
+        == "committed"
+    )
+    assert (
+        case.command(
+            "create",
+            case.task(3, b1_external),
+            {"actual_start": "2026-09-09T10:00:00", "actual_end": "2026-09-09T12:00:00", "completed_quantity": 10},
+        )["result"]
+        == "committed"
+    )
 
     api = FieldAPI(case)
     v2_ref = conn.execute("SELECT plan_ref FROM ScheduleHistory WHERE version=2").fetchone()[0]
@@ -467,45 +659,75 @@ def test_field_summary_hours_follow_selected_state_and_report_applicability_on_c
         s_all = all_resp["data"]["summary"]
         assert s_all["state_counts"] == {"unreported": 1, "started": 0, "partial": 1, "complete": 2}
         assert s_all["state_scope_tasks"] == 4
-        assert (s_all["tasks"], s_all["effective_processing_hours"], s_all["known_effective_processing_hours"],
-                s_all["unknown_hour_reports"], s_all["processing_hours_applicable"]) == (4, None, 1.5, 1, True)
+        assert (
+            s_all["tasks"],
+            s_all["effective_processing_hours"],
+            s_all["known_effective_processing_hours"],
+            s_all["unknown_hour_reports"],
+            s_all["processing_hours_applicable"],
+        ) == (4, None, 1.5, 1, True)
 
         # 筛“已完工”：仅含自制 1.5h + 外协，待补变为 0、累计 1.5h；状态按钮保持全范围
-        s_complete = success(api.client.post(
-            "/api/workbench/v1/execution/tasks", json={"plan_ref": plan_ref, "state": "complete"}
-        ))["data"]["summary"]
+        s_complete = success(
+            api.client.post("/api/workbench/v1/execution/tasks", json={"plan_ref": plan_ref, "state": "complete"})
+        )["data"]["summary"]
         assert s_complete["state_counts"] == {"unreported": 1, "started": 0, "partial": 1, "complete": 2}
         assert s_complete["state_scope_tasks"] == 4
-        assert (s_complete["tasks"], s_complete["effective_processing_hours"], s_complete["known_effective_processing_hours"],
-                s_complete["unknown_hour_reports"], s_complete["processing_hours_applicable"]) == (2, 1.5, 1.5, 0, True)
+        assert (
+            s_complete["tasks"],
+            s_complete["effective_processing_hours"],
+            s_complete["known_effective_processing_hours"],
+            s_complete["unknown_hour_reports"],
+            s_complete["processing_hours_applicable"],
+        ) == (2, 1.5, 1.5, 0, True)
 
         # 筛“部分完成”：仅含自制缺工时，已知小计变为 None，不再串入已完工的 1.5h
-        s_partial = success(api.client.post(
-            "/api/workbench/v1/execution/tasks", json={"plan_ref": plan_ref, "state": "partial"}
-        ))["data"]["summary"]
-        assert (s_partial["tasks"], s_partial["effective_processing_hours"], s_partial["known_effective_processing_hours"],
-                s_partial["unknown_hour_reports"], s_partial["processing_hours_applicable"]) == (1, None, None, 1, True)
+        s_partial = success(
+            api.client.post("/api/workbench/v1/execution/tasks", json={"plan_ref": plan_ref, "state": "partial"})
+        )["data"]["summary"]
+        assert (
+            s_partial["tasks"],
+            s_partial["effective_processing_hours"],
+            s_partial["known_effective_processing_hours"],
+            s_partial["unknown_hour_reports"],
+            s_partial["processing_hours_applicable"],
+        ) == (1, None, None, 1, True)
 
         # 筛“待报工”：仅含外协工序，纯外协范围 -> processing_hours_applicable=False
-        s_unreported = success(api.client.post(
-            "/api/workbench/v1/execution/tasks", json={"plan_ref": plan_ref, "state": "unreported"}
-        ))["data"]["summary"]
-        assert (s_unreported["tasks"], s_unreported["effective_processing_hours"], s_unreported["known_effective_processing_hours"],
-                s_unreported["unknown_hour_reports"], s_unreported["processing_hours_applicable"]) == (1, None, None, 0, False)
+        s_unreported = success(
+            api.client.post("/api/workbench/v1/execution/tasks", json={"plan_ref": plan_ref, "state": "unreported"})
+        )["data"]["summary"]
+        assert (
+            s_unreported["tasks"],
+            s_unreported["effective_processing_hours"],
+            s_unreported["known_effective_processing_hours"],
+            s_unreported["unknown_hour_reports"],
+            s_unreported["processing_hours_applicable"],
+        ) == (1, None, None, 0, False)
 
         # 筛“已开工”：0 工序空范围 -> processing_hours_applicable=None（不翻成不适用）
-        s_empty = success(api.client.post(
-            "/api/workbench/v1/execution/tasks", json={"plan_ref": plan_ref, "state": "started"}
-        ))["data"]["summary"]
-        assert (s_empty["tasks"], s_empty["effective_processing_hours"], s_empty["known_effective_processing_hours"],
-                s_empty["unknown_hour_reports"], s_empty["processing_hours_applicable"]) == (0, None, None, 0, None)
+        s_empty = success(
+            api.client.post("/api/workbench/v1/execution/tasks", json={"plan_ref": plan_ref, "state": "started"})
+        )["data"]["summary"]
+        assert (
+            s_empty["tasks"],
+            s_empty["effective_processing_hours"],
+            s_empty["known_effective_processing_hours"],
+            s_empty["unknown_hour_reports"],
+            s_empty["processing_hours_applicable"],
+        ) == (0, None, None, 0, None)
 
         # 仅搜外协工序：纯外协非空范围（含外协报工）-> processing_hours_applicable=False
-        s_ext_only = success(api.client.post(
-            "/api/workbench/v1/execution/tasks", json={"plan_ref": plan_ref, "query": "Heat treatment"}
-        ))["data"]["summary"]
-        assert (s_ext_only["tasks"], s_ext_only["reports"], s_ext_only["effective_processing_hours"],
-                s_ext_only["unknown_hour_reports"], s_ext_only["processing_hours_applicable"]) == (2, 1, None, 0, False)
+        s_ext_only = success(
+            api.client.post("/api/workbench/v1/execution/tasks", json={"plan_ref": plan_ref, "query": "Heat treatment"})
+        )["data"]["summary"]
+        assert (
+            s_ext_only["tasks"],
+            s_ext_only["reports"],
+            s_ext_only["effective_processing_hours"],
+            s_ext_only["unknown_hour_reports"],
+            s_ext_only["processing_hours_applicable"],
+        ) == (2, 1, None, 0, False)
 
     # 列表与详情里任务、有效报工、已撤销报工均带 processing_hours_applicable
     listing = success(api.client.post("/api/workbench/v1/execution/tasks", json={"plan_ref": v3_ref}))
@@ -518,9 +740,11 @@ def test_field_summary_hours_follow_selected_state_and_report_applicability_on_c
     assert tasks_by_ref[ext_task_ref]["processing_hours_applicable"] is False
     assert all(r["processing_hours_applicable"] is False for r in tasks_by_ref[ext_task_ref]["execution"]["reports"])
 
-    ext_detail = success(api.client.post(
-        f"/api/workbench/v1/execution/tasks/{ext_task_ref}", json={"plan_ref": v3_ref, "snapshot_ref": snap}
-    ))["data"]["task"]
+    ext_detail = success(
+        api.client.post(
+            f"/api/workbench/v1/execution/tasks/{ext_task_ref}", json={"plan_ref": v3_ref, "snapshot_ref": snap}
+        )
+    )["data"]["task"]
     assert ext_detail["processing_hours_applicable"] is False
     assert len(ext_detail["execution"]["reports"]) == 1
     assert ext_detail["execution"]["reports"][0]["processing_hours_applicable"] is False
@@ -528,7 +752,9 @@ def test_field_summary_hours_follow_selected_state_and_report_applicability_on_c
     assert ext_detail["execution"]["voided_reports"][0]["report"]["processing_hours_applicable"] is False
 
 
-def test_report_analytics_and_exports_mark_external_hours_not_applicable_and_distinguish_empty_and_unreported_internal(lineage_case):
+def test_report_analytics_and_exports_mark_external_hours_not_applicable_and_distinguish_empty_and_unreported_internal(
+    lineage_case,
+):
     """hrs-2（复盘）：投影与导出统一按工序来源交出工时适用性；区分空范围、有自制未报工与纯外协；
     交付与逐次报工两专题的 CSV/XLSX（含摘要与完整更正历史）外协工时均写“不适用”。"""
     import csv
@@ -550,28 +776,62 @@ def test_report_analytics_and_exports_mark_external_hours_not_applicable_and_dis
         conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('EXT','Plating','external')")
         conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier')")
         conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT')")
-        conn.execute("INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id) "
-                     "VALUES ('EG1','P1',2,2,'separate',NULL,'S1')")
-        conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,ext_us) "
-                     "VALUES ('P1',2,'EXT','Plating','external','S1','EG1',172800000000)")
+        conn.execute(
+            "INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id) "
+            "VALUES ('EG1','P1',2,2,'separate',NULL,'S1')"
+        )
+        conn.execute(
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,ext_us) "
+            "VALUES ('P1',2,'EXT','Plating','external','S1','EG1',172800000000)"
+        )
     internal_id = create(case, "HRS-REP-01")
     external_id = conn.execute("SELECT id FROM BatchOperations WHERE batch_id='HRS-REP-01' AND seq=2").fetchone()[0]
-    publish_official_plan(conn, 2, [
-        {"op_id": internal_id, "machine_id": "M1", "operator_id": "O1",
-         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T10:00:00"},
-        {"op_id": external_id, "machine_id": None, "operator_id": None, "supplier_id": "S1",
-         "start_time": "2026-09-09T10:00:00", "end_time": "2026-09-10T10:00:00"},
-    ])
+    publish_official_plan(
+        conn,
+        2,
+        [
+            {
+                "op_id": internal_id,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T08:00:00",
+                "end_time": "2026-09-09T10:00:00",
+            },
+            {
+                "op_id": external_id,
+                "machine_id": None,
+                "operator_id": None,
+                "supplier_id": "S1",
+                "start_time": "2026-09-09T10:00:00",
+                "end_time": "2026-09-10T10:00:00",
+            },
+        ],
+    )
     conn.commit()
     # 自制未报工；外协报满 10 件后做一次更正（改备注），产生完整更正历史。
     created = case.command(
-        "create", case.task(2, external_id),
-        {"actual_start": "2026-09-09T10:00:00", "actual_end": "2026-09-09T12:00:00", "completed_quantity": 10, "remark": "初录"},
+        "create",
+        case.task(2, external_id),
+        {
+            "actual_start": "2026-09-09T10:00:00",
+            "actual_end": "2026-09-09T12:00:00",
+            "completed_quantity": 10,
+            "remark": "初录",
+        },
     )["data"]["rows"][0]
-    assert case.command(
-        "correct", created["report_ref"],
-        {"original_revision_ref": created["revision_ref"], "remark": "核对后备注", "reason": "补写回厂单号", "declared_operator": "张三"},
-    )["result"] == "committed"
+    assert (
+        case.command(
+            "correct",
+            created["report_ref"],
+            {
+                "original_revision_ref": created["revision_ref"],
+                "remark": "核对后备注",
+                "reason": "补写回厂单号",
+                "declared_operator": "张三",
+            },
+        )["result"]
+        == "committed"
+    )
 
     external_ref = instance_for(case, external_id)["operation_ref"]
     api = FieldAPI(case)
@@ -606,48 +866,76 @@ def test_report_analytics_and_exports_mark_external_hours_not_applicable_and_dis
     ext_records_resp = success(api.client.get(url, query_string={"topic": "records", "query": "Plating"}))
     assert ext_records_resp["data"]["summary"]["processing_hours_applicable"] is False
     assert ext_records_resp["data"]["rows"][0]["processing_hours_applicable"] is False
-    detail_resp = success(api.client.get(
-        f"{url}/operations/{external_ref}",
-        query_string={"topic": "delivery", "query": "Plating", "snapshot_ref": ext_delivery_resp["meta"]["snapshot_ref"]},
-    ))["data"]["detail"]
+    detail_resp = success(
+        api.client.get(
+            f"{url}/operations/{external_ref}",
+            query_string={
+                "topic": "delivery",
+                "query": "Plating",
+                "snapshot_ref": ext_delivery_resp["meta"]["snapshot_ref"],
+            },
+        )
+    )["data"]["detail"]
     assert detail_resp["operation"]["processing_hours_applicable"] is False
     assert detail_resp["records"][0]["processing_hours_applicable"] is False
 
     # 5. 导出“交付”“逐次报工”两专题 × CSV/XLSX
     def download(topic, fmt, snap, **extra):
-        resp = api.client.get(url + "/export", query_string={"topic": topic, "format": fmt, "snapshot_ref": snap, **extra})
+        resp = api.client.get(
+            url + "/export", query_string={"topic": topic, "format": fmt, "snapshot_ref": snap, **extra}
+        )
         assert resp.status_code == 200, resp.get_json()
         return resp.data
 
-    deliv_csv = list(csv.DictReader(StringIO(
-        download("delivery", "csv", ext_delivery_resp["meta"]["snapshot_ref"], query="Plating").decode("utf-8-sig")
-    )))
+    deliv_csv = list(
+        csv.DictReader(
+            StringIO(
+                download("delivery", "csv", ext_delivery_resp["meta"]["snapshot_ref"], query="Plating").decode(
+                    "utf-8-sig"
+                )
+            )
+        )
+    )
     assert len(deliv_csv) == 1
-    assert (deliv_csv[0]["有效加工工时（小时）"], deliv_csv[0]["已知加工工时小计（小时）"], deliv_csv[0]["工时未知记录"]) == ("不适用", "不适用", "0")
+    assert (
+        deliv_csv[0]["有效加工工时（小时）"],
+        deliv_csv[0]["已知加工工时小计（小时）"],
+        deliv_csv[0]["工时未知记录"],
+    ) == ("不适用", "不适用", "0")
 
-    deliv_wb = openpyxl.load_workbook(BytesIO(
-        download("delivery", "xlsx", ext_delivery_resp["meta"]["snapshot_ref"], query="Plating")
-    ))
+    deliv_wb = openpyxl.load_workbook(
+        BytesIO(download("delivery", "xlsx", ext_delivery_resp["meta"]["snapshot_ref"], query="Plating"))
+    )
     summary_map = {row[0]: row[1] for row in deliv_wb["范围与计算方式"].iter_rows(values_only=True) if row[0]}
     assert summary_map["有效加工工时（小时）"] == "不适用"
     assert summary_map["已知加工工时小计（小时）"] == "不适用"
     assert summary_map["工时未知记录（条）"] == 0
     deliv_headers = [cell.value for cell in deliv_wb["范围全部结果"][1]]
     deliv_row = dict(zip(deliv_headers, [cell.value for cell in deliv_wb["范围全部结果"][2]]))
-    assert (deliv_row["有效加工工时（小时）"], deliv_row["已知加工工时小计（小时）"], deliv_row["工时未知记录"]) == ("不适用", "不适用", 0)
+    assert (deliv_row["有效加工工时（小时）"], deliv_row["已知加工工时小计（小时）"], deliv_row["工时未知记录"]) == (
+        "不适用",
+        "不适用",
+        0,
+    )
 
-    rec_csv = list(csv.DictReader(StringIO(
-        download("records", "csv", ext_records_resp["meta"]["snapshot_ref"], query="Plating").decode("utf-8-sig")
-    )))
+    rec_csv = list(
+        csv.DictReader(
+            StringIO(
+                download("records", "csv", ext_records_resp["meta"]["snapshot_ref"], query="Plating").decode(
+                    "utf-8-sig"
+                )
+            )
+        )
+    )
     assert len(rec_csv) == 1
     assert rec_csv[0]["有效加工工时（小时）"] == "不适用"
     assert "有效加工工时（小时）：不适用" in rec_csv[0]["完整更正记录"]
     assert "有效加工工时（小时）：不适用 → 不适用" in rec_csv[0]["完整更正记录"]
     assert "有效加工工时（小时）：未知" not in rec_csv[0]["完整更正记录"]
 
-    rec_wb = openpyxl.load_workbook(BytesIO(
-        download("records", "xlsx", ext_records_resp["meta"]["snapshot_ref"], query="Plating")
-    ))
+    rec_wb = openpyxl.load_workbook(
+        BytesIO(download("records", "xlsx", ext_records_resp["meta"]["snapshot_ref"], query="Plating"))
+    )
     rec_headers = [cell.value for cell in rec_wb["范围全部结果"][1]]
     rec_row = dict(zip(rec_headers, [cell.value for cell in rec_wb["范围全部结果"][2]]))
     assert rec_row["有效加工工时（小时）"] == "不适用"
@@ -676,10 +964,14 @@ def test_calibration_detail_and_dashboard_execution_expose_external_hours_applic
         conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('EXT','Anodize','external')")
         conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier')")
         conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT')")
-        conn.execute("INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id) "
-                     "VALUES ('EG1','P1',2,2,'separate',NULL,'S1')")
-        conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,ext_us) "
-                     "VALUES ('P1',2,'EXT','Anodize','external','S1','EG1',172800000000)")
+        conn.execute(
+            "INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id) "
+            "VALUES ('EG1','P1',2,2,'separate',NULL,'S1')"
+        )
+        conn.execute(
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,ext_us) "
+            "VALUES ('P1',2,'EXT','Anodize','external','S1','EG1',172800000000)"
+        )
     internal_id = create(case, "HRS-CAL-01")
     external_id = conn.execute("SELECT id FROM BatchOperations WHERE batch_id='HRS-CAL-01' AND seq=2").fetchone()[0]
     # 另建一批带未关联（无模板溯源）外协工序的同零件批次，核对不从自制模板倒推适用性。
@@ -689,25 +981,57 @@ def test_calibration_detail_and_dashboard_execution_expose_external_hours_applic
             "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_us) "
             "VALUES ('HRS-CAL-UNBOUND_02','HRS-CAL-UNBOUND',2,'EXT','Anodize','external','S1',172800000000)"
         ).lastrowid
-    publish_official_plan(conn, 2, [
-        {"op_id": internal_id, "machine_id": "M1", "operator_id": "O1",
-         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T10:00:00"},
-        {"op_id": external_id, "machine_id": None, "operator_id": None, "supplier_id": "S1",
-         "start_time": "2026-09-09T10:00:00", "end_time": "2026-09-09T12:00:00"},
-        {"op_id": unbound_external_id, "machine_id": None, "operator_id": None, "supplier_id": "S1",
-         "start_time": "2026-09-09T14:00:00", "end_time": "2026-09-09T16:00:00"},
-    ])
+    publish_official_plan(
+        conn,
+        2,
+        [
+            {
+                "op_id": internal_id,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T08:00:00",
+                "end_time": "2026-09-09T10:00:00",
+            },
+            {
+                "op_id": external_id,
+                "machine_id": None,
+                "operator_id": None,
+                "supplier_id": "S1",
+                "start_time": "2026-09-09T10:00:00",
+                "end_time": "2026-09-09T12:00:00",
+            },
+            {
+                "op_id": unbound_external_id,
+                "machine_id": None,
+                "operator_id": None,
+                "supplier_id": "S1",
+                "start_time": "2026-09-09T14:00:00",
+                "end_time": "2026-09-09T16:00:00",
+            },
+        ],
+    )
     conn.commit()
     # 自制完工 1.5h；外协晚完工 2 小时（计划 12:00，实际 14:00）；未关联外协也报完工。
-    assert case.command("create", case.task(2, internal_id), case.values(10, effective_processing_hours=1.5))["result"] == "committed"
-    assert case.command(
-        "create", case.task(2, external_id),
-        {"actual_start": "2026-09-09T10:00:00", "actual_end": "2026-09-09T14:00:00", "completed_quantity": 10},
-    )["result"] == "committed"
-    assert case.command(
-        "create", case.task(2, unbound_external_id),
-        {"actual_start": "2026-09-09T14:00:00", "actual_end": "2026-09-09T15:00:00", "completed_quantity": 10},
-    )["result"] == "committed"
+    assert (
+        case.command("create", case.task(2, internal_id), case.values(10, effective_processing_hours=1.5))["result"]
+        == "committed"
+    )
+    assert (
+        case.command(
+            "create",
+            case.task(2, external_id),
+            {"actual_start": "2026-09-09T10:00:00", "actual_end": "2026-09-09T14:00:00", "completed_quantity": 10},
+        )["result"]
+        == "committed"
+    )
+    assert (
+        case.command(
+            "create",
+            case.task(2, unbound_external_id),
+            {"actual_start": "2026-09-09T14:00:00", "actual_end": "2026-09-09T15:00:00", "completed_quantity": 10},
+        )["result"]
+        == "committed"
+    )
 
     internal_ref = instance_for(case, internal_id)["operation_ref"]
     external_ref = instance_for(case, external_id)["operation_ref"]
@@ -723,9 +1047,11 @@ def test_calibration_detail_and_dashboard_execution_expose_external_hours_applic
     ext_tpl = next(row for row in cal_list["data"]["items"] if row["source"] == "external")
 
     # 自制模板详情：含自制样本（适用）+ 同零件未关联外协样本（不适用，证明不从模板倒推！）
-    int_detail = success(api.client.get(
-        f"/api/workbench/v1/calibration/{int_tpl['suggestion_ref']}", query_string={"snapshot_ref": cal_snap}
-    ))["data"]["samples"]
+    int_detail = success(
+        api.client.get(
+            f"/api/workbench/v1/calibration/{int_tpl['suggestion_ref']}", query_string={"snapshot_ref": cal_snap}
+        )
+    )["data"]["samples"]
     by_sample = {s["sample_ref"]: s for s in int_detail}
     assert by_sample[internal_ref]["processing_hours_applicable"] is True
     assert by_sample[internal_ref]["reports"][0]["processing_hours_applicable"] is True
@@ -734,9 +1060,11 @@ def test_calibration_detail_and_dashboard_execution_expose_external_hours_applic
     assert by_sample[unbound_external_ref]["reports"][0]["processing_hours_applicable"] is False
 
     # 外协模板详情：已关联但剔除的外协样本及报工均 processing_hours_applicable=False
-    ext_detail = success(api.client.get(
-        f"/api/workbench/v1/calibration/{ext_tpl['suggestion_ref']}", query_string={"snapshot_ref": cal_snap}
-    ))["data"]["samples"]
+    ext_detail = success(
+        api.client.get(
+            f"/api/workbench/v1/calibration/{ext_tpl['suggestion_ref']}", query_string={"snapshot_ref": cal_snap}
+        )
+    )["data"]["samples"]
     ext_sample = next(s for s in ext_detail if s["sample_ref"] == external_ref)
     assert ext_sample["processing_hours_applicable"] is False
     assert ext_sample["reports"][0]["processing_hours_applicable"] is False
@@ -787,49 +1115,145 @@ def test_dashboard_external_risk_summary_distinguishes_partial_incomplete_late_a
             ).lastrowid
         int_partial_op = case.op("INT-PARTIAL_01", batch="INT-PARTIAL")
         int_incomplete_op = case.op("INT-INCOMPLETE_01", batch="INT-INCOMPLETE")
-        conn.execute("UPDATE BatchOperations SET unit_us = 3600000000 WHERE id IN (?, ?)", (int_partial_op, int_incomplete_op))
+        conn.execute(
+            "UPDATE BatchOperations SET unit_us = 3600000000 WHERE id IN (?, ?)", (int_partial_op, int_incomplete_op)
+        )
 
-    publish_official_plan(conn, 2, [
-        {"op_id": ext_ops["EXT-PARTIAL"], "machine_id": None, "operator_id": None, "supplier_id": "S1",
-         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-10T18:00:00"},
-        {"op_id": ext_ops["EXT-INCOMPLETE"], "machine_id": None, "operator_id": None, "supplier_id": "S1",
-         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-10T18:00:00"},
-        {"op_id": ext_ops["EXT-MISSING"], "machine_id": None, "operator_id": None, "supplier_id": "S1",
-         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T12:00:00"},
-        {"op_id": ext_ops["EXT-UPCOMING"], "machine_id": None, "operator_id": None, "supplier_id": "S1",
-         "start_time": "2026-09-11T08:00:00", "end_time": "2026-09-11T12:00:00"},
-        {"op_id": ext_ops["EXT-ONTIME"], "machine_id": None, "operator_id": None, "supplier_id": "S1",
-         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T12:00:00"},
-        {"op_id": ext_ops["EXT-LATE"], "machine_id": None, "operator_id": None, "supplier_id": "S1",
-         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T12:00:00"},
-        {"op_id": int_partial_op, "machine_id": "M1", "operator_id": "O1",
-         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-10T18:00:00"},
-        {"op_id": int_incomplete_op, "machine_id": "M1", "operator_id": "O1",
-         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-10T18:00:00"},
-    ])
+    publish_official_plan(
+        conn,
+        2,
+        [
+            {
+                "op_id": ext_ops["EXT-PARTIAL"],
+                "machine_id": None,
+                "operator_id": None,
+                "supplier_id": "S1",
+                "start_time": "2026-09-09T08:00:00",
+                "end_time": "2026-09-10T18:00:00",
+            },
+            {
+                "op_id": ext_ops["EXT-INCOMPLETE"],
+                "machine_id": None,
+                "operator_id": None,
+                "supplier_id": "S1",
+                "start_time": "2026-09-09T08:00:00",
+                "end_time": "2026-09-10T18:00:00",
+            },
+            {
+                "op_id": ext_ops["EXT-MISSING"],
+                "machine_id": None,
+                "operator_id": None,
+                "supplier_id": "S1",
+                "start_time": "2026-09-09T08:00:00",
+                "end_time": "2026-09-09T12:00:00",
+            },
+            {
+                "op_id": ext_ops["EXT-UPCOMING"],
+                "machine_id": None,
+                "operator_id": None,
+                "supplier_id": "S1",
+                "start_time": "2026-09-11T08:00:00",
+                "end_time": "2026-09-11T12:00:00",
+            },
+            {
+                "op_id": ext_ops["EXT-ONTIME"],
+                "machine_id": None,
+                "operator_id": None,
+                "supplier_id": "S1",
+                "start_time": "2026-09-09T08:00:00",
+                "end_time": "2026-09-09T12:00:00",
+            },
+            {
+                "op_id": ext_ops["EXT-LATE"],
+                "machine_id": None,
+                "operator_id": None,
+                "supplier_id": "S1",
+                "start_time": "2026-09-09T08:00:00",
+                "end_time": "2026-09-09T12:00:00",
+            },
+            {
+                "op_id": int_partial_op,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T08:00:00",
+                "end_time": "2026-09-10T18:00:00",
+            },
+            {
+                "op_id": int_incomplete_op,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T08:00:00",
+                "end_time": "2026-09-10T18:00:00",
+            },
+        ],
+    )
     conn.commit()
 
     # 正常部分报工 4/10 件
-    assert case.command("create", case.task(2, ext_ops["EXT-PARTIAL"]), {
-        "actual_start": "2026-09-09T08:00:00", "actual_end": "2026-09-09T10:00:00", "completed_quantity": 4,
-    })["result"] == "committed"
+    assert (
+        case.command(
+            "create",
+            case.task(2, ext_ops["EXT-PARTIAL"]),
+            {
+                "actual_start": "2026-09-09T08:00:00",
+                "actual_end": "2026-09-09T10:00:00",
+                "completed_quantity": 4,
+            },
+        )["result"]
+        == "committed"
+    )
     # 外协只填完成数量、不填起止时间 -> 有有效报工且 data_quality='incomplete'，绝不误报 feedback_pending
-    assert case.command("create", case.task(2, ext_ops["EXT-INCOMPLETE"]), {
-        "completed_quantity": 6,
-    })["result"] == "committed"
+    assert (
+        case.command(
+            "create",
+            case.task(2, ext_ops["EXT-INCOMPLETE"]),
+            {
+                "completed_quantity": 6,
+            },
+        )["result"]
+        == "committed"
+    )
     # 外协按时完工 10/10 件
-    assert case.command("create", case.task(2, ext_ops["EXT-ONTIME"]), {
-        "actual_start": "2026-09-09T08:00:00", "actual_end": "2026-09-09T12:00:00", "completed_quantity": 10,
-    })["result"] == "committed"
+    assert (
+        case.command(
+            "create",
+            case.task(2, ext_ops["EXT-ONTIME"]),
+            {
+                "actual_start": "2026-09-09T08:00:00",
+                "actual_end": "2026-09-09T12:00:00",
+                "completed_quantity": 10,
+            },
+        )["result"]
+        == "committed"
+    )
     # 外协晚完工 2 小时
-    assert case.command("create", case.task(2, ext_ops["EXT-LATE"]), {
-        "actual_start": "2026-09-09T08:00:00", "actual_end": "2026-09-09T14:00:00", "completed_quantity": 10,
-    })["result"] == "committed"
+    assert (
+        case.command(
+            "create",
+            case.task(2, ext_ops["EXT-LATE"]),
+            {
+                "actual_start": "2026-09-09T08:00:00",
+                "actual_end": "2026-09-09T14:00:00",
+                "completed_quantity": 10,
+            },
+        )["result"]
+        == "committed"
+    )
     # 对照：自制正常部分报工 4/10 件（工时未超定额）；自制只填完成数量不填起止时间
-    assert case.command("create", case.task(2, int_partial_op), case.values(4, effective_processing_hours=0.5))["result"] == "committed"
-    assert case.command("create", case.task(2, int_incomplete_op), {
-        "completed_quantity": 4,
-    })["result"] == "committed"
+    assert (
+        case.command("create", case.task(2, int_partial_op), case.values(4, effective_processing_hours=0.5))["result"]
+        == "committed"
+    )
+    assert (
+        case.command(
+            "create",
+            case.task(2, int_incomplete_op),
+            {
+                "completed_quantity": 4,
+            },
+        )["result"]
+        == "committed"
+    )
 
     dashboard = WorkbenchDashboardService(conn)
     with dashboard.read_snapshot():

@@ -28,17 +28,13 @@ def render_minimal_error_page(
     message_text = html.escape(str(message or "系统出错，这次操作没有完成。请刷新重试；仍不行请联系维护人员。"))
     # 发生时刻与日志时间戳同格式，供用户去运行日志页按时间对位定位条目
     occurred_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    extra_html = (
-        f"<p><strong>需要检查的项：</strong>{html.escape(str(field_label))}</p>"
-        if field_label
-        else ""
-    )
+    extra_html = f"<p><strong>需要检查的项：</strong>{html.escape(str(field_label))}</p>" if field_label else ""
     return (
         "<!doctype html>"
-        "<html lang=\"zh-CN\">"
+        '<html lang="zh-CN">'
         "<head>"
-        "<meta charset=\"utf-8\">"
-        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        '<meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
         f"<title>{title_text}</title>"
         "<style>"
         "body{margin:0;font-family:'Segoe UI',sans-serif;background:#f5f1ea;color:#1f2933;}"
@@ -49,13 +45,13 @@ def render_minimal_error_page(
         "</style>"
         "</head>"
         "<body>"
-        "<main class=\"shell\">"
+        '<main class="shell">'
         f"<h1>{title_text}</h1>"
-        f"<p class=\"message\"><strong>提示：</strong>{message_text}</p>"
+        f'<p class="message"><strong>提示：</strong>{message_text}</p>'
         f"{extra_html}"
-        f"<p class=\"hint\"><strong>发生时刻：</strong>{occurred_at}</p>"
+        f'<p class="hint"><strong>发生时刻：</strong>{occurred_at}</p>'
         # 本页只在 render_template 抛错后输出，不依赖 Flask 的模板与路由构建，系统管理页的入口只写裸路径文本
-        "<p class=\"hint\">可打开 /workbench?view=system 的「系统管理」页，按上面的发生时刻查找报错详情；"
+        '<p class="hint">可打开 /workbench?view=system 的「系统管理」页，按上面的发生时刻查找报错详情；'
         "如果问题反复出现，请联系维护人员。</p>"
         "</main>"
         "</body>"

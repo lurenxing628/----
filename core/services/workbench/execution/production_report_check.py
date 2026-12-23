@@ -133,18 +133,30 @@ class _Tally:
         return parsed
 
     def complete(self, target: Optional[int]) -> bool:
-        return classify_execution_state(
-            has_reports=True, target_quantity=target, known_completed_quantity=self.known,
-            unknown_record_count=self.unknown, records_complete=self.incomplete == 0,
-            any_actual_end=self.max_end is not None) == "complete"
+        return (
+            classify_execution_state(
+                has_reports=True,
+                target_quantity=target,
+                known_completed_quantity=self.known,
+                unknown_record_count=self.unknown,
+                records_complete=self.incomplete == 0,
+                any_actual_end=self.max_end is not None,
+            )
+            == "complete"
+        )
 
 
 class _Timeline:
     """One operation's prefix states at its fact steps: change points of the earliest start and latest end,
     the first over-quantity step and the step its stable completion starts at."""
 
-    def __init__(self, tally: _Tally, history: Dict[str, List[Dict[str, Any]]], target: Optional[int],
-                 fact_steps: Sequence[BatchStep]):
+    def __init__(
+        self,
+        tally: _Tally,
+        history: Dict[str, List[Dict[str, Any]]],
+        target: Optional[int],
+        fact_steps: Sequence[BatchStep],
+    ):
         self.start_keys, self.starts = [0], [tally.min_start]
         self.end_keys, self.ends = [0], [tally.max_end]
         self.over = self.settled = _NEVER
@@ -222,10 +234,20 @@ class ReportBatchCheck:
     """Validates a prepared batch once all rows are admitted; raises the first causing step's rejection. The frozen
     segments of the current plan, needed only by some checks, are read through ``read_later``."""
 
-    def __init__(self, *, ledger: ExecutionLedgerReader, ledger_scope: ExecutionLedgerReadScope,
-                 before: Dict[str, Any], before_projections: Dict[str, ExecutionProjection],
-                 parsed_times: Dict[str, datetime], closed_out: FrozenSet[str], dependencies: ReportDependencies,
-                 steps: Sequence[BatchStep], states: Dict[str, OperationState], read_later: DeferredRead):
+    def __init__(
+        self,
+        *,
+        ledger: ExecutionLedgerReader,
+        ledger_scope: ExecutionLedgerReadScope,
+        before: Dict[str, Any],
+        before_projections: Dict[str, ExecutionProjection],
+        parsed_times: Dict[str, datetime],
+        closed_out: FrozenSet[str],
+        dependencies: ReportDependencies,
+        steps: Sequence[BatchStep],
+        states: Dict[str, OperationState],
+        read_later: DeferredRead,
+    ):
         self.ledger, self.ledger_scope, self.before = ledger, ledger_scope, before
         self.before_projections, self.parsed_times, self.closed_out = before_projections, parsed_times, closed_out
         self.deps, self.steps, self.states = dependencies, steps, states
@@ -248,17 +270,23 @@ class ReportBatchCheck:
         hit_groups = [group for group in groups if self._merged_hit(group, size)]
         batches = dict.fromkeys(self.before["operations"][op]["batch_id"] for op in self.entry_steps)
         hit_batches = [batch_id for batch_id in batches if self._batch_hit(batch_id, size)]
-        hit_adopted = [op for op, state in self.states.items() if state.check_adopted and self._adopted_for(op, state.adopted.after)]
+        hit_adopted = [
+            op
+            for op, state in self.states.items()
+            if state.check_adopted and self._adopted_for(op, state.adopted.after)
+        ]
         if not (direct or overlapped or hit_groups or hit_batches or hit_adopted):
             return
         low, high = 1, size
         while low < high:
             middle = (low + high) // 2
-            if (any(self._over(op, middle) for op in direct)
-                    or any(_has_overlap(self._projection_at(op, middle)) for op in overlapped)
-                    or any(self._merged_hit(group, middle) for group in hit_groups)
-                    or any(self._batch_hit(batch_id, middle) for batch_id in hit_batches)
-                    or any(self._adopted_hit(op, middle) for op in hit_adopted)):
+            if (
+                any(self._over(op, middle) for op in direct)
+                or any(_has_overlap(self._projection_at(op, middle)) for op in overlapped)
+                or any(self._merged_hit(group, middle) for group in hit_groups)
+                or any(self._batch_hit(batch_id, middle) for batch_id in hit_batches)
+                or any(self._adopted_hit(op, middle) for op in hit_adopted)
+            ):
                 high = middle
             else:
                 low = middle + 1
@@ -266,8 +294,12 @@ class ReportBatchCheck:
 
     def _prepare_multi(self) -> None:
         """多步才用的步序索引：各工序的首末事实步与起核步。"""
-        self.first_fact = {op: state.all.fact_steps[0].index for op, state in self.states.items() if state.all.fact_steps}
-        self.last_fact = {op: state.all.fact_steps[-1].index for op, state in self.states.items() if state.all.fact_steps}
+        self.first_fact = {
+            op: state.all.fact_steps[0].index for op, state in self.states.items() if state.all.fact_steps
+        }
+        self.last_fact = {
+            op: state.all.fact_steps[-1].index for op, state in self.states.items() if state.all.fact_steps
+        }
         # 报工改了执行事实的工序都有事实步；从它的第一条事实步起核对它自己和前道的时间。
         self.entry_steps = {op: self.first_fact[op] for op, state in self.states.items() if state.check_conflicts}
         self._timelines: Dict[str, _Timeline] = {}
@@ -278,10 +310,17 @@ class ReportBatchCheck:
     def _check_single(self, step: BatchStep) -> None:
         op, row_number = step.operation_ref, step.row_number
         state = self.states[op]
-        validate_report_step(state.all.after, report_ref=step.report_ref, row_number=row_number, is_fact_step=step.is_fact_step)
+        validate_report_step(
+            state.all.after, report_ref=step.report_ref, row_number=row_number, is_fact_step=step.is_fact_step
+        )
         if op in self.closed_out and not batch_execution_complete([state.all.after]):
-            raise WorkbenchCommandRejected("closed_out_field_locked", _CLOSED_OUT_INCOMPLETE_MSG, 409,
-                                           row_number=row_number, fields=("effective_processing_hours",))
+            raise WorkbenchCommandRejected(
+                "closed_out_field_locked",
+                _CLOSED_OUT_INCOMPLETE_MSG,
+                409,
+                row_number=row_number,
+                fields=("effective_processing_hours",),
+            )
         merged = single_merged_cycle_error(
             self.deps,
             self.before,
@@ -392,7 +431,9 @@ class ReportBatchCheck:
             group = self.deps.merged.get(node, node)
             every, changed = _inherited(tops, predecessors)
             start = self._bound(node, k, 0)
-            if _later(changed, group, start) or (self.entry_steps.get(node, _NEVER) <= k and _later(every, group, start)):
+            if _later(changed, group, start) or (
+                self.entry_steps.get(node, _NEVER) <= k and _later(every, group, start)
+            ):
                 return True
             finish = self._bound(node, k, 1)
             if self.entry_steps.get(node, _NEVER) <= k:
@@ -413,8 +454,10 @@ class ReportBatchCheck:
         if op not in self._gate_cache:
             timeline = self._timeline(op)
             value, before = self._member(op)
-            changed = min(timeline.start_keys[1] if len(timeline.start_keys) > 1 else _NEVER,
-                          timeline.settled if value[1] != before[1] else _NEVER)
+            changed = min(
+                timeline.start_keys[1] if len(timeline.start_keys) > 1 else _NEVER,
+                timeline.settled if value[1] != before[1] else _NEVER,
+            )
             self._gate_cache[op] = timeline.start_keys[-1], max(timeline.settled, timeline.end_keys[-1]), changed
         return self._gate_cache[op]
 
@@ -422,8 +465,11 @@ class ReportBatchCheck:
         value, before = self._member(op)
         if value[axis] is None:
             return False
-        return (value[axis] == before[axis] or self._settled(op, k)
-                or (not self._untouched(op, k) and self._gates(op)[axis] <= k))
+        return (
+            value[axis] == before[axis]
+            or self._settled(op, k)
+            or (not self._untouched(op, k) and self._gates(op)[axis] <= k)
+        )
 
     def _changed_by(self, op: str, k: int) -> bool:
         value, before = self._member(op)
@@ -453,8 +499,12 @@ class ReportBatchCheck:
                 continue
             for peer in self.deps.cycles[group]:
                 value, before = self._member(peer)
-                if (peer != owner and self._visible(peer, axis, k) and value[axis] != owner_value[axis]
-                        and (owner_changed or self._changed_by(peer, k))):
+                if (
+                    peer != owner
+                    and self._visible(peer, axis, k)
+                    and value[axis] != owner_value[axis]
+                    and (owner_changed or self._changed_by(peer, k))
+                ):
                     yield (value[axis] != before[axis], self.deps.sequences[peer]), peer
 
     def _adopted_projection_at(self, op: str, k: int) -> ExecutionProjection:

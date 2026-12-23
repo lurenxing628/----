@@ -68,8 +68,12 @@ class SystemConfigWorkspace:
                     self.service.repo.set(key, stored_value)
             after = {"values": values, "stored_values": encoded, "defaulted_fields": []}
             OperationLogger(self.conn, self.logger).info(
-                module="system", action="workbench_config_save", target_type="system_config",
-                detail={"before": before["stored_values"], "after": after["stored_values"]}, raise_on_fail=True)
+                module="system",
+                action="workbench_config_save",
+                target_type="system_config",
+                detail={"before": before["stored_values"], "after": after["stored_values"]},
+                raise_on_fail=True,
+            )
             return WorkbenchCommandOutcome("committed", {"config": after, "audit_persisted": True})
 
         with window() as window_state:

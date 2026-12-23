@@ -93,8 +93,9 @@ def backup_file_io_lock(path: str) -> Iterator[None]:
             else:
                 _BACKUP_FILE_IO_LOCKS[key] = (cur_lock, count - 1)
 
+
 # 备份轮换修剪的数量保底：无论 keep_days 多短、停机多久，至少保留最新 N 份备份
-#（对称于日志清理的 MIN_KEEP_LOGS 保底）。
+# （对称于日志清理的 MIN_KEEP_LOGS 保底）。
 MIN_KEEP_BACKUPS = 3
 
 
@@ -180,9 +181,7 @@ def admit_backup(path: str) -> AdmittedBackup:
                 mismatch_kind=exc.mismatch_kind,
             ) from exc
         except (MigrationContractError, sqlite3.Error) as exc:
-            raise BackupIntegrityError(
-                f"数据库文件的版本或结构不对，或结构读不出来（{name}）：{exc}"
-            ) from exc
+            raise BackupIntegrityError(f"数据库文件的版本或结构不对，或结构读不出来（{name}）：{exc}") from exc
     except BaseException:
         connection.close()
         raise

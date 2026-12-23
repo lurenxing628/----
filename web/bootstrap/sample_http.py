@@ -26,8 +26,9 @@ class SampleClient:
 
     def document(self, path, value=None, status=200):
         data = None if value is None else json.dumps(value, ensure_ascii=False).encode("utf-8")
-        request = Request(self.base_url + path, data=data,
-                          headers={"Content-Type": "application/json"} if data is not None else {})
+        request = Request(
+            self.base_url + path, data=data, headers={"Content-Type": "application/json"} if data is not None else {}
+        )
         self.request_count += 1
         try:
             response = urlopen_local(request, timeout=self.timeout)
@@ -48,8 +49,14 @@ class SampleClient:
         return self.document(path, value, status)
 
     def command(self, path, context, value):
-        return self.post(path, {"request_key": self.request_prefix + uuid.uuid4().hex,
-                                "write_token": context["write_token"], "input": value})
+        return self.post(
+            path,
+            {
+                "request_key": self.request_prefix + uuid.uuid4().hex,
+                "write_token": context["write_token"],
+                "input": value,
+            },
+        )
 
     def create(self, kind, payload):
         path = BASE + "/entities/" + kind
@@ -61,14 +68,20 @@ class SampleProgress:
     def __init__(self, output, client):
         self.output = Path(output) if output is not None else None
         self.client, self.started = client, time.monotonic()
-        self.report = {"sample": "complex-v1", "state": "injecting", "steps": [],
-                       "base_url": client.base_url, "injection_http_timeout_seconds": client.timeout,
-                       "unsupported": ["自制连续组：当前产品没有该业务写入入口。"]}
+        self.report = {
+            "sample": "complex-v1",
+            "state": "injecting",
+            "steps": [],
+            "base_url": client.base_url,
+            "injection_http_timeout_seconds": client.timeout,
+            "unsupported": ["自制连续组：当前产品没有该业务写入入口。"],
+        }
         self.save(create=True)
 
     def save(self, create=False):
-        self.report.update(elapsed_seconds=round(time.monotonic() - self.started, 3),
-                           request_count=self.client.request_count)
+        self.report.update(
+            elapsed_seconds=round(time.monotonic() - self.started, 3), request_count=self.client.request_count
+        )
         if self.output is not None:
             self.output.parent.mkdir(parents=True, exist_ok=True)
             with self.output.open("x" if create else "w", encoding="utf-8") as stream:

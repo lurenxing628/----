@@ -37,8 +37,8 @@ _ACTIVE_BATCH_BY_REF_SQL = (
     "WHERE r.ref = ? AND r.kind = 'batch' AND r.active = 1"
 )
 _MATERIALS_IN_WITH_REFS_SQL = (
-    'SELECT m.*, r.ref, r.revision '
-    'FROM json_each(?) j '
+    "SELECT m.*, r.ref, r.revision "
+    "FROM json_each(?) j "
     'CROSS JOIN "Materials" m ON m.material_id = j.value '
     'CROSS JOIN "WorkbenchEntityRefs" r '
     "ON r.kind = 'material' AND r.active = 1 AND r.entity_key = m.material_id "
@@ -51,39 +51,37 @@ _REPORTED_BATCHES_SQL = (
     ' CROSS JOIN "WorkbenchPlanSourceRefs" psr ON psr.ref = oes.operation_ref AND +psr.active=1'
     ' JOIN "BatchOperations" o ON o.id = CAST(psr.source_key AS INTEGER) WHERE oes.active_report_count > 0'
 )
-_ACTIVE_REPORTED_OPERATION_REFS_SQL = (
-    'SELECT DISTINCT operation_ref FROM "WorkbenchProductionReports" WHERE voided = 0'
-)
+_ACTIVE_REPORTED_OPERATION_REFS_SQL = 'SELECT DISTINCT operation_ref FROM "WorkbenchProductionReports" WHERE voided = 0'
 _REVIEWED_ARRIVALS_SQL = (
-    'SELECT a.requirement_id, a.arrival_date, a.quantity '
-    'FROM json_each(?) j '
+    "SELECT a.requirement_id, a.arrival_date, a.quantity "
+    "FROM json_each(?) j "
     'CROSS JOIN "BatchMaterialArrivals" a ON a.requirement_id = j.value'
 )
 _BATCH_ARRIVALS_SQL = (
-    'SELECT a.requirement_id, a.id, a.arrival_date, a.quantity '
-    'FROM json_each(?) j '
+    "SELECT a.requirement_id, a.id, a.arrival_date, a.quantity "
+    "FROM json_each(?) j "
     'CROSS JOIN "BatchMaterialArrivals" a ON a.requirement_id = j.value'
 )
 _WINDOW_DOWNTIMES_SQL = (
-    'SELECT d.*, r.ref, r.revision '
-    'FROM json_each(?) j '
+    "SELECT d.*, r.ref, r.revision "
+    "FROM json_each(?) j "
     'CROSS JOIN "MachineDowntimes" d ON d.machine_id = j.value '
     'CROSS JOIN "WorkbenchDashboardDowntimeRefs" r ON r.source_id = d.id AND r.active = 1 '
     "WHERE d.status = 'active' AND d.start_us < ? AND d.end_us > ? "
     "LIMIT ?"
 )
 _COUNT_ACTIVE_DOWNTIMES_SQL = (
-    'SELECT COUNT(*) FROM json_each(?) j '
+    "SELECT COUNT(*) FROM json_each(?) j "
     'CROSS JOIN "MachineDowntimes" d ON d.machine_id = j.value '
     "WHERE d.status = 'active'"
 )
 _PAGE_ACTIVE_DOWNTIMES_SQL = (
     "WITH paged_ids AS ("
-    'SELECT d.id FROM json_each(?) j '
+    "SELECT d.id FROM json_each(?) j "
     'CROSS JOIN "MachineDowntimes" d ON d.machine_id = j.value '
     "WHERE d.status = 'active' ORDER BY d.id ASC LIMIT ? OFFSET ?"
     ") "
-    'SELECT d.*, r.ref, r.revision '
+    "SELECT d.*, r.ref, r.revision "
     "FROM paged_ids p "
     'CROSS JOIN "MachineDowntimes" d ON d.id = p.id '
     'CROSS JOIN "WorkbenchDashboardDowntimeRefs" r ON r.source_id = d.id AND r.active = 1'
@@ -91,13 +89,16 @@ _PAGE_ACTIVE_DOWNTIMES_SQL = (
 # 正式计划 V 里已退出在用的任务行（工序身份已失效或所在批次已在 V 登记撤出，``in_use_schedule_row_sql`` 的反面），
 # 及每行有没有计划基准行（自身就是，或这道工序在 V 及以前有过）。参数 (V, V)。
 _EXITED_TASKS_SQL = (
-    "SELECT s.task_ref, CASE WHEN " + planned_basis_row_predicate("s.") + " THEN 1 ELSE EXISTS ("
-    + has_planned_basis_sql("s.operation_ref") + ") END AS has_planned_basis"
+    "SELECT s.task_ref, CASE WHEN "
+    + planned_basis_row_predicate("s.")
+    + " THEN 1 ELSE EXISTS ("
+    + has_planned_basis_sql("s.operation_ref")
+    + ") END AS has_planned_basis"
     " FROM Schedule s WHERE s.version = ? AND NOT (" + in_use_schedule_row_sql("s") + ")"
 )
 _MACHINE_DOWNTIME_REVISIONS_SQL = (
-    'SELECT d.machine_id, d.id, d.status, d.start_us, d.end_us, r.ref, r.revision '
-    'FROM json_each(?) j '
+    "SELECT d.machine_id, d.id, d.status, d.start_us, d.end_us, r.ref, r.revision "
+    "FROM json_each(?) j "
     'CROSS JOIN "MachineDowntimes" d ON d.machine_id = j.value '
     'CROSS JOIN "WorkbenchDashboardDowntimeRefs" r ON r.source_id = d.id AND r.active = 1'
 )
@@ -124,7 +125,9 @@ class DashboardSourceRepository:
     def table(self, name):
         if name == "Batches":
             return bounded(
-                rows(self.conn, _BATCHES_WITH_REFS_SQL + " ORDER BY b.rowid LIMIT ?", (MAX_ROWS + 1,), limit=MAX_ROWS + 1),
+                rows(
+                    self.conn, _BATCHES_WITH_REFS_SQL + " ORDER BY b.rowid LIMIT ?", (MAX_ROWS + 1,), limit=MAX_ROWS + 1
+                ),
                 MAX_ROWS,
             )
         return rows(self.conn, _FULL_TABLE_SELECTS[name], (MAX_FACT_ROWS + 1,))
@@ -152,7 +155,9 @@ class DashboardSourceRepository:
             return rows(self.conn, _MATERIALS_IN_WITH_REFS_SQL, (json.dumps(unique_keys), MAX_FACT_ROWS + 1))
         sql = (
             _TABLE_SELECTS[name]
-            + " WHERE " + _WHERE_COLUMNS[column] + " IN (SELECT value FROM json_each(?)) ORDER BY rowid LIMIT ?"
+            + " WHERE "
+            + _WHERE_COLUMNS[column]
+            + " IN (SELECT value FROM json_each(?)) ORDER BY rowid LIMIT ?"
         )
         return rows(self.conn, sql, (json.dumps(unique_keys), MAX_FACT_ROWS + 1))
 

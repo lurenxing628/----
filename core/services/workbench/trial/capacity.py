@@ -24,7 +24,9 @@ def _resource(ref):
 _UNARRANGED_ROW = "unarranged:"
 
 
-def _collect_resources(resources: Set[Tuple[str, str]], machine_ref: Optional[str], operator_ref: Optional[str]) -> None:
+def _collect_resources(
+    resources: Set[Tuple[str, str]], machine_ref: Optional[str], operator_ref: Optional[str]
+) -> None:
     """Add a segment's machine and operator, those it names, to ``resources`` as ``(kind, ref)``."""
     if machine_ref is not None:
         resources.add(("machine", machine_ref))
@@ -38,8 +40,16 @@ def _occupancy_rows(tasks, intervals, resources, row_key, operation_ref, segment
     ``actual`` (0-based ``segment_index``, carrying actual occupancy); each segment's resources join ``resources``."""
     for index, (start, end, machine_ref, operator_ref) in enumerate(segments):
         segment_index = index if actual else None
-        tasks.append({"row_ref": row_key, "segment_index": segment_index, "operation_ref": operation_ref,
-                      "source": "internal", "machine": _resource(machine_ref), "operator": _resource(operator_ref)})
+        tasks.append(
+            {
+                "row_ref": row_key,
+                "segment_index": segment_index,
+                "operation_ref": operation_ref,
+                "source": "internal",
+                "machine": _resource(machine_ref),
+                "operator": _resource(operator_ref),
+            }
+        )
         intervals[row_key, segment_index] = start, end
         _collect_resources(resources, machine_ref, operator_ref)
 
@@ -77,13 +87,28 @@ def resource_sides(trial_intervals, *, active_rows, closed_out: Tuple[Unarranged
     for row in active_rows:
         side = trial_intervals.rows[row["operation_ref"]].current
         if side.history_segments:
-            _occupancy_rows(tasks, intervals, resources, row["row_ref"], row["operation_ref"], side.history_segments,
-                            actual=True)
-        _occupancy_rows(tasks, intervals, resources, row["row_ref"], row["operation_ref"], side.segments,
-                        actual=side.role == COMPLETED_ACTUAL)
+            _occupancy_rows(
+                tasks, intervals, resources, row["row_ref"], row["operation_ref"], side.history_segments, actual=True
+            )
+        _occupancy_rows(
+            tasks,
+            intervals,
+            resources,
+            row["row_ref"],
+            row["operation_ref"],
+            side.segments,
+            actual=side.role == COMPLETED_ACTUAL,
+        )
     for member in closed_out:
-        _occupancy_rows(tasks, intervals, resources, _UNARRANGED_ROW + member.operation_ref, member.operation_ref,
-                        member.segments, actual=True)
+        _occupancy_rows(
+            tasks,
+            intervals,
+            resources,
+            _UNARRANGED_ROW + member.operation_ref,
+            member.operation_ref,
+            member.segments,
+            actual=True,
+        )
     return TrialResources(
         [{"ref": ref, "kind": kind} for kind, ref in sorted(resources)],
         tasks,
@@ -102,9 +127,14 @@ def trial_capacity(calendar_tables, *, source_ref, trial_intervals, active_rows,
     occupancy = resource_sides(trial_intervals, active_rows=active_rows, closed_out=closed_out)
     cohort = occupancy.cohort
     start, end = display_bounds(trial_intervals.current_bounds, occupancy.intervals.values())
-    scope = {"start": start.isoformat(), "end": end.isoformat(), "basis": "selected_trial_only",
-             "source": "archived_resource_calendar",
-             "metric_version": RESOURCE_METRIC_VERSION, "time_basis": "factory_local"}
+    scope = {
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "basis": "selected_trial_only",
+        "source": "archived_resource_calendar",
+        "metric_version": RESOURCE_METRIC_VERSION,
+        "time_basis": "factory_local",
+    }
     factory = ArchivedCalendar(calendar_tables, source_ref=source_ref)
     specs = [dict(row, saved_id=factory.bindings.get((row["kind"], row["ref"]))) for row in cohort]
     index = ResourceTaskIndex(
@@ -116,25 +146,48 @@ def trial_capacity(calendar_tables, *, source_ref, trial_intervals, active_rows,
         task_intervals=occupancy.intervals,
         actual_occupancy_refs=occupancy.actual_refs,
     )
-    calendars = [(resource, calendar, ResourceCalendar(calendar["days"]))
-                 for resource, calendar in factory.project(specs, start, end).resources]
-    folds = measure_streamed([(index, resource, index.window_needs(days) + index.segments_needs(), days)
-                              for resource, _calendar, days in calendars],
-                             lambda index, resource, days: (index.window(resource, days), index.segments(resource)))
+    calendars = [
+        (resource, calendar, ResourceCalendar(calendar["days"]))
+        for resource, calendar in factory.project(specs, start, end).resources
+    ]
+    folds = measure_streamed(
+        [
+            (index, resource, index.window_needs(days) + index.segments_needs(), days)
+            for resource, _calendar, days in calendars
+        ],
+        lambda index, resource, days: (index.window(resource, days), index.segments(resource)),
+    )
     output = []
     windows = []
     for (resource, calendar, _days), (value, segs) in zip(calendars, folds):
         windows.append(value)
         # Established aliases keep wall-clock span and concurrent-span meanings.
-        output.append({"resource_type": resource["kind"], "resource_ref": resource["ref"],
-                       "state": calendar["state"], "calendar": public_archived_calendar(calendar), "window_metrics": value,
-                       "arranged_hours": value["span_summed_hours"], "occupied_hours": value["span_occupied_hours"],
-                       "overlap_hours": value["overlap_span_hours"], "available_hours": value["available_hours"],
-                       "available_occupied_hours": value["occupied_hours"], "outside_available_hours": value["outside_calendar_hours"],
-                       "utilization": value["utilization_ratio"], "segments": segs})
-    common = {**scope, "cohort_basis": "trial_original_and_current", "cohort": cohort,
-              **{kind: resource_summary(windows, kind=kind, identity_issues=index.identity_issues)
-                 for kind in ("machine", "operator")}}
+        output.append(
+            {
+                "resource_type": resource["kind"],
+                "resource_ref": resource["ref"],
+                "state": calendar["state"],
+                "calendar": public_archived_calendar(calendar),
+                "window_metrics": value,
+                "arranged_hours": value["span_summed_hours"],
+                "occupied_hours": value["span_occupied_hours"],
+                "overlap_hours": value["overlap_span_hours"],
+                "available_hours": value["available_hours"],
+                "available_occupied_hours": value["occupied_hours"],
+                "outside_available_hours": value["outside_calendar_hours"],
+                "utilization": value["utilization_ratio"],
+                "segments": segs,
+            }
+        )
+    common = {
+        **scope,
+        "cohort_basis": "trial_original_and_current",
+        "cohort": cohort,
+        **{
+            kind: resource_summary(windows, kind=kind, identity_issues=index.identity_issues)
+            for kind in ("machine", "operator")
+        },
+    }
     state = (
         "partial"
         if any(common[kind]["state"] in ("partial", "unavailable") for kind in ("machine", "operator"))

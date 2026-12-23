@@ -50,7 +50,9 @@ def system_endpoint(function):
                 response = failure(exc.code, exc.message, 503)
                 response.headers[MAINTENANCE_ADMISSION_HEADER] = MAINTENANCE_ADMISSION_REJECTED
         except HTTPException as exc:
-            response = failure("invalid_input", "提交的内容格式不正确，还没有保存。请刷新页面后重新填写。", exc.code or 400)
+            response = failure(
+                "invalid_input", "提交的内容格式不正确，还没有保存。请刷新页面后重新填写。", exc.code or 400
+            )
         except Exception:
             request_ref = uuid4().hex
             current_app.logger.exception("系统工作区请求失败 endpoint=%s request_ref=%s", request.endpoint, request_ref)
@@ -58,13 +60,19 @@ def system_endpoint(function):
         if "Cache-Control" not in response.headers:
             response.headers["Cache-Control"] = "no-store"
         return response
+
     return wrapped
 
 
 def issue_context(kind, value, *, database):
     """``database`` is the original database scope of the journal read this response already made."""
-    return issue_public_token(SCOPE, MappingProxyType({"database": database, "kind": kind, "value": value}),
-                              key=(database, kind), group=fact_value(value), ttl_seconds=900)
+    return issue_public_token(
+        SCOPE,
+        MappingProxyType({"database": database, "kind": kind, "value": value}),
+        key=(database, kind),
+        group=fact_value(value),
+        ttl_seconds=900,
+    )
 
 
 @dataclass(frozen=True)
@@ -82,13 +90,17 @@ def admit_system_token(kind, token) -> AdmittedSystemToken:
     except ValidationError as exc:
         raise WorkbenchCommandRejected("stale_write", messages.STALE) from exc
     if payload["kind"] != kind:
-        raise WorkbenchCommandRejected("stale_write", "本页数据已过期，和这次操作对不上，数据没有改动。请刷新页面后重试。")
+        raise WorkbenchCommandRejected(
+            "stale_write", "本页数据已过期，和这次操作对不上，数据没有改动。请刷新页面后重试。"
+        )
     return AdmittedSystemToken(token=token, payload=payload)
 
 
 def _check_database_scope(payload: Mapping[str, Any], database: Any) -> Any:
     if payload["database"] != database:
-        raise WorkbenchCommandRejected("stale_write", "本页数据已过期，和这次操作对不上，数据没有改动。请刷新页面后重试。")
+        raise WorkbenchCommandRejected(
+            "stale_write", "本页数据已过期，和这次操作对不上，数据没有改动。请刷新页面后重试。"
+        )
     return payload["value"]
 
 
@@ -102,7 +114,9 @@ def confirm_system_context(admitted: AdmittedSystemToken, *, database):
 
 
 def journal():
-    return SystemMaintenanceJournal(current_app.config["WORKBENCH_SYSTEM_JOURNAL_DIR"], current_app.config["DATABASE_PATH"])
+    return SystemMaintenanceJournal(
+        current_app.config["WORKBENCH_SYSTEM_JOURNAL_DIR"], current_app.config["DATABASE_PATH"]
+    )
 
 
 def read_journal(read: Callable[[], _Read], *, purpose: Literal["read", "admission"]) -> _Read:

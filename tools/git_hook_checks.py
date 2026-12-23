@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Small repository-local checks used by git hooks."""
+
 from __future__ import annotations
 
 import argparse
@@ -65,9 +66,7 @@ def _run_git_bytes(repo_root: Path, args: Sequence[str]) -> bytes:
 
 
 def _staged_paths(repo_root: Path) -> List[str]:
-    return decode_nul_paths(
-        _run_git_bytes(repo_root, ["diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"])
-    )
+    return decode_nul_paths(_run_git_bytes(repo_root, ["diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"]))
 
 
 def _path_matches_rule(path: str, pattern: str) -> bool:
@@ -105,10 +104,7 @@ def check_staged_artifacts(repo_root: Path, _args: argparse.Namespace) -> int:
 
 def _meaningful_commit_lines(message: str) -> List[str]:
     return [
-        line
-        for raw_line in message.splitlines()
-        for line in (raw_line.strip(),)
-        if line and not line.startswith("#")
+        line for raw_line in message.splitlines() for line in (raw_line.strip(),) if line and not line.startswith("#")
     ]
 
 
@@ -179,7 +175,9 @@ def _pre_push_input_from_stdin(stream: Optional[TextIO] = None) -> PrePushInput:
             continue
         refs.append(PrePushRef(local_ref, local_sha, remote_ref, remote_sha))
     return PrePushInput(
-        sorted(dict.fromkeys(refs), key=lambda item: (item.remote_ref, item.local_ref, item.local_sha, item.remote_sha)),
+        sorted(
+            dict.fromkeys(refs), key=lambda item: (item.remote_ref, item.local_ref, item.local_sha, item.remote_sha)
+        ),
         saw_push_input,
     )
 
@@ -239,9 +237,7 @@ def _daily_gate_command(executable: str, *, scope_file: str = "") -> List[str]:
     return command
 
 
-def _provision_worktree_esbuild_vendor(
-    source_root: Path, worktree: Path, *, environment: Mapping[str, str]
-) -> None:
+def _provision_worktree_esbuild_vendor(source_root: Path, worktree: Path, *, environment: Mapping[str, str]) -> None:
     manifest_path = worktree / "scripts/workbench/esbuild-manifest.json"
     if not manifest_path.is_file():
         return
@@ -404,9 +400,13 @@ def check_format(repo_root: Path, args: argparse.Namespace) -> int:
         pinned = json.loads(manifest.read_text(encoding="utf-8"))["devDependencies"]["@biomejs/biome"]
         installed = biome / "package.json"
         if not installed.is_file() or json.loads(installed.read_text(encoding="utf-8"))["version"] != pinned:
-            print(f"需要 Biome {pinned}，请运行 npm install --prefix scripts/workbench --no-package-lock --ignore-scripts")
+            print(
+                f"需要 Biome {pinned}，请运行 npm install --prefix scripts/workbench --no-package-lock --ignore-scripts"
+            )
             return 1
-        return subprocess.call([select_node_runtime().realpath, str(biome / "bin/biome"), "format", *js_files], cwd=repo_root)
+        return subprocess.call(
+            [select_node_runtime().realpath, str(biome / "bin/biome"), "format", *js_files], cwd=repo_root
+        )
     return 0
 
 
@@ -435,9 +435,7 @@ def project_python_executable(repo_root: Path) -> str:
     for python_path in candidates:
         if python_path.exists():
             return str(python_path)
-    raise RuntimeError(
-        "找不到项目 .venv 里的 Python。请先创建 .venv 并安装依赖，再运行本地 hook 或质量门禁。"
-    )
+    raise RuntimeError("找不到项目 .venv 里的 Python。请先创建 .venv 并安装依赖，再运行本地 hook 或质量门禁。")
 
 
 def build_parser() -> argparse.ArgumentParser:

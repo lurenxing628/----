@@ -26,9 +26,15 @@ def rejection_payload(exc: WorkbenchCommandRejected):
     if exc.status >= 500:
         current_app.logger.error("工作台请求失败 code=%s request_ref=%s", exc.code, request_ref, exc_info=exc)
     message = str(exc)
-    return failure_payload(exc.code, message, exc.status,
-                           fields=[{"path": path, "message": message} for path in exc.fields],
-                           conflicts=exc.conflicts, row_number=exc.row_number, request_ref=request_ref)
+    return failure_payload(
+        exc.code,
+        message,
+        exc.status,
+        fields=[{"path": path, "message": message} for path in exc.fields],
+        conflicts=exc.conflicts,
+        row_number=exc.row_number,
+        request_ref=request_ref,
+    )
 
 
 def rejection_failure(exc: WorkbenchCommandRejected):
@@ -56,16 +62,22 @@ def api_endpoint(function):
         except AppError as exc:
             return domain_failure(exc)
         except HTTPException as exc:
-            return failure("invalid_input", "提交的内容不完整或有多余项，还没有保存。请刷新页面后重新填写。", exc.code or 400)
+            return failure(
+                "invalid_input", "提交的内容不完整或有多余项，还没有保存。请刷新页面后重新填写。", exc.code or 400
+            )
         except Exception:
             request_ref = uuid.uuid4().hex
-            current_app.logger.exception("工作台请求发生未预期错误 endpoint=%s request_ref=%s", request.endpoint, request_ref)
+            current_app.logger.exception(
+                "工作台请求发生未预期错误 endpoint=%s request_ref=%s", request.endpoint, request_ref
+            )
             return failure("storage_failure", messages.FAILURE, 500, request_ref=request_ref)
+
     return wrapped
 
 
 def worded_read_endpoint(failure_message: str):
     """A read endpoint whose unexpected failure is the route's 500 ``failure_message``."""
+
     def decorate(function):
         @wraps(function)
         def wrapped(*args, **kwargs):
@@ -75,5 +87,7 @@ def worded_read_endpoint(failure_message: str):
                 raise
             except Exception as exc:
                 raise WorkbenchCommandRejected("storage_failure", failure_message, 500) from exc
+
         return api_endpoint(wrapped)
+
     return decorate

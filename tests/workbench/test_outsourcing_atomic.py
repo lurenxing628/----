@@ -20,9 +20,7 @@ def test_double_connection_stale_and_replay_before_expired_context(outsourcing_c
         replay = writer.execute(
             preview["input"],
             request_key=key,
-            admit_context=lambda *_: pytest.fail(
-                "committed replay must not resolve expired preview"
-            ),
+            admit_context=lambda *_: pytest.fail("committed replay must not resolve expired preview"),
         )
         assert replay["replayed"] is True
         assert replay["receipt_ref"] == first["receipt_ref"]
@@ -30,9 +28,7 @@ def test_double_connection_stale_and_replay_before_expired_context(outsourcing_c
         assert receipt is not None
         assert WorkbenchCommandService(other).repo.public_result(receipt)["data"] == first["data"]
         with pytest.raises(WorkbenchCommandRejected) as conflict:
-            case.confirm(
-                preview, key=key, payload={**preview["input"], "reason": "different intent"}
-            )
+            case.confirm(preview, key=key, payload={**preview["input"], "reason": "different intent"})
         assert conflict.value.code == "request_key_conflict"
         ref = first["data"]["outsourcing_ref"]
         update = {
@@ -47,8 +43,7 @@ def test_double_connection_stale_and_replay_before_expired_context(outsourcing_c
         assert stale.value.code == "stale_write"
         assert case.detail(ref)["history_count"] == 2
         stored_receipt = case.conn.execute(
-            "SELECT latest_fact_ref, history_count, reason FROM WorkbenchOutsourcingReceipts "
-            "WHERE outsourcing_ref=?",
+            "SELECT latest_fact_ref, history_count, reason FROM WorkbenchOutsourcingReceipts WHERE outsourcing_ref=?",
             (ref,),
         ).fetchone()
         assert stored_receipt["latest_fact_ref"] == second["data"]["fact_ref"]
@@ -74,9 +69,7 @@ def test_saved_receipt_documents_enforce_size_limit_while_unrelated_part_remark_
     first_preview = case.preview(case.payload())
     committed = case.confirm(first_preview, key="outsourcing-unrelated-part-remark-ok")
     assert committed["result"] == "committed"
-    fact_columns = {
-        row[1] for row in case.conn.execute('PRAGMA table_info("WorkbenchOutsourcingFacts")')
-    }
+    fact_columns = {row[1] for row in case.conn.execute('PRAGMA table_info("WorkbenchOutsourcingFacts")')}
     assert "source_facts_json" not in fact_columns
 
     # Oversized origin_json / identity_json (e.g. BatchOperations.op_type_name) is rejected and rolled back.
@@ -107,9 +100,7 @@ def test_http_preview_enforces_its_actual_utf8_envelope_limit(outsourcing_case, 
     )
     case.conn.commit()
     before = original_rows(case.conn)
-    response = api(case, monkeypatch).post(
-        ROOT + "/receipts/preview", json={"input": case.payload()}
-    )
+    response = api(case, monkeypatch).post(ROOT + "/receipts/preview", json={"input": case.payload()})
     assert response.status_code == 413 and response.get_json()["error"]["code"] == "query_too_large"
     assert original_rows(case.conn) == before
     assert case.conn.execute("SELECT COUNT(*) FROM WorkbenchCommandReceipts").fetchone()[0] == 0
@@ -118,28 +109,42 @@ def test_http_preview_enforces_its_actual_utf8_envelope_limit(outsourcing_case, 
 _STATE = "确认状态必须是在途或待确认。"
 
 
-@pytest.mark.parametrize(("patch", "paths", "message"), [
-    ({"declared_operator": " "}, ["declared_operator"], "请填写有效的经办人，不能留空或使用非文字内容。"),
-    ({"reason": ""}, ["reason"], "请填写有效的本次核实或更正原因，不能留空或使用非文字内容。"),
-    ({"sent": "2026-09-07 09:00"}, ["sent"], "登记时间格式不对，请按 2026-09-13 08:30:00 这样填写。"),
-    ({"planned": "2026-02-30T12:00:00"}, ["planned"], "登记时间不是有效日期。"),
-    ({"confirmedState": "lost"}, ["confirmedState"], _STATE),
-    ({"planned": "2026-09-06T12:00:00"}, ["planned"], "计划回厂不能早于实际发出时间。"),
-    ({"sent": "2026-09-11T09:00:00", "planned": "2026-09-12T09:00:00"}, ["sent"], "实际发出和到货时间不能晚于当前时间。"),
-    # 已回厂只由累计到货件数推出，不能直接选。
-    ({"confirmedState": "returned"}, ["confirmedState"], _STATE),
-], ids=["operator", "reason", "time-shape", "time-day", "state", "planned-early", "sent-future", "state-returned"])
+@pytest.mark.parametrize(
+    ("patch", "paths", "message"),
+    [
+        ({"declared_operator": " "}, ["declared_operator"], "请填写有效的经办人，不能留空或使用非文字内容。"),
+        ({"reason": ""}, ["reason"], "请填写有效的本次核实或更正原因，不能留空或使用非文字内容。"),
+        ({"sent": "2026-09-07 09:00"}, ["sent"], "登记时间格式不对，请按 2026-09-13 08:30:00 这样填写。"),
+        ({"planned": "2026-02-30T12:00:00"}, ["planned"], "登记时间不是有效日期。"),
+        ({"confirmedState": "lost"}, ["confirmedState"], _STATE),
+        ({"planned": "2026-09-06T12:00:00"}, ["planned"], "计划回厂不能早于实际发出时间。"),
+        (
+            {"sent": "2026-09-11T09:00:00", "planned": "2026-09-12T09:00:00"},
+            ["sent"],
+            "实际发出和到货时间不能晚于当前时间。",
+        ),
+        # 已回厂只由累计到货件数推出，不能直接选。
+        ({"confirmedState": "returned"}, ["confirmedState"], _STATE),
+    ],
+    ids=["operator", "reason", "time-shape", "time-day", "state", "planned-early", "sent-future", "state-returned"],
+)
 def test_http_preview_and_confirm_point_at_the_receipt_fields(outsourcing_case, monkeypatch, patch, paths, message):
     from tests.workbench.wb_ledger_support import OUTSOURCING_ROOT as ROOT
     from tests.workbench.wb_ledger_support import outsourcing_api as api
 
     case = outsourcing_case
     client = api(case, monkeypatch)
-    token = client.post(ROOT + "/receipts/preview", json={"input": case.payload()}).get_json()["data"]["write_context"]["write_token"]
+    token = client.post(ROOT + "/receipts/preview", json={"input": case.payload()}).get_json()["data"]["write_context"][
+        "write_token"
+    ]
     before = original_rows(case.conn)
-    for path, body in ((ROOT + "/receipts/preview", {"input": case.payload(**patch)}),
-                       (ROOT + "/receipts", {"request_key": "outsourcing-field-path-01", "write_token": token,
-                                             "input": case.payload(**patch)})):
+    for path, body in (
+        (ROOT + "/receipts/preview", {"input": case.payload(**patch)}),
+        (
+            ROOT + "/receipts",
+            {"request_key": "outsourcing-field-path-01", "write_token": token, "input": case.payload(**patch)},
+        ),
+    ):
         response = client.post(path, json=body)
         assert response.status_code == 422, response.get_json()
         error = response.get_json()["error"]
@@ -164,5 +169,3 @@ def test_concurrent_new_registration_reports_stale_write_instead_of_constraint_c
         assert (stale.value.code, stale.value.status) == ("stale_write", 409)
     finally:
         other.close()
-
-

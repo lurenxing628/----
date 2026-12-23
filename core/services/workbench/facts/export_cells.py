@@ -26,7 +26,15 @@ NUMERIC_TEXT = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 #: 正式计划与候选方案 XLSX 独立批次超期核对工作表的统一名称与列头。
 BATCH_DIAGNOSIS_SHEET_NAME = "批次超期核对"
 BATCH_DIAGNOSIS_HEADERS = (
-    "批次永久编号", "批次编号", "零件号", "零件名称", "交期", "交付风险", "预计完工", "工序安排", "超期小时",
+    "批次永久编号",
+    "批次编号",
+    "零件号",
+    "零件名称",
+    "交期",
+    "交付风险",
+    "预计完工",
+    "工序安排",
+    "超期小时",
 ) + DELAY_DIAGNOSIS_EXPORT_HEADERS
 
 
@@ -125,10 +133,7 @@ def batch_diagnosis_rows(delivery_items):
 def write_batch_diagnosis_sheet(ws_diag, delivery_items, *, cell_factory, header_font) -> None:
     """将独立工作表「批次超期核对」写入 ``write_only`` openpyxl 工作表。"""
     configure_export_sheet(ws_diag, [28] * len(BATCH_DIAGNOSIS_HEADERS))
-    diag_headers = [
-        mark_xlsx_text_cell(cell_factory(ws_diag, value=value), value)
-        for value in BATCH_DIAGNOSIS_HEADERS
-    ]
+    diag_headers = [mark_xlsx_text_cell(cell_factory(ws_diag, value=value), value) for value in BATCH_DIAGNOSIS_HEADERS]
     for cell in diag_headers:
         cell.font = header_font
     ws_diag.append(diag_headers)

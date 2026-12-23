@@ -35,13 +35,29 @@ def backup_records(directory):
         try:
             signature = backup_signature(os.path.join(directory, name))
         except OSError:
-            issues.append({"code": "file_unreadable", "message": "有备份文件读不到（可能不是真正的备份文件），没有列进可以操作的备份。请让维护人员检查备份目录。"})
+            issues.append(
+                {
+                    "code": "file_unreadable",
+                    "message": "有备份文件读不到（可能不是真正的备份文件），没有列进可以操作的备份。请让维护人员检查备份目录。",
+                }
+            )
             continue
-        kind = next((suffix for suffix in ("before_restore", "manual", "auto", "exit") if "_" + suffix in name), "unknown")
-        rows.append({"key": canonical_json(["backup_file", name, signature]), "filename": name,
-                     "time": datetime.fromtimestamp(signature["mtime_ns"] / 1e9).strftime("%Y-%m-%dT%H:%M:%S"),
-                     "size_bytes": signature["size"], "type": kind, "status": "unverified",
-                     "summary": name, "body": "这里只读了文件的基本信息，没有做完整性检查。", "_signature": signature})
+        kind = next(
+            (suffix for suffix in ("before_restore", "manual", "auto", "exit") if "_" + suffix in name), "unknown"
+        )
+        rows.append(
+            {
+                "key": canonical_json(["backup_file", name, signature]),
+                "filename": name,
+                "time": datetime.fromtimestamp(signature["mtime_ns"] / 1e9).strftime("%Y-%m-%dT%H:%M:%S"),
+                "size_bytes": signature["size"],
+                "type": kind,
+                "status": "unverified",
+                "summary": name,
+                "body": "这里只读了文件的基本信息，没有做完整性检查。",
+                "_signature": signature,
+            }
+        )
     return rows, issues
 
 
@@ -58,15 +74,28 @@ def _runtime_rows(log_dir, name):
             time = datetime.strptime(time, "%Y-%m-%d %H:%M:%S").strftime("%Y-%m-%dT%H:%M:%S")
         except ValueError:
             time = None
-        rows.append({"key": canonical_json(["runtime", name, item["_origin"]]),
-                     "time": time, "type": "runtime", "status": "recorded", "level": item["level"],
-                     "file": name, "summary": public_system_text(item["head"], 1000),
-                     "body": public_system_text(item["body"]),
-                     "content_truncated": len(item["body"]) > 8192 or "中段已截断" in item["body"]})
+        rows.append(
+            {
+                "key": canonical_json(["runtime", name, item["_origin"]]),
+                "time": time,
+                "type": "runtime",
+                "status": "recorded",
+                "level": item["level"],
+                "file": name,
+                "summary": public_system_text(item["head"], 1000),
+                "body": public_system_text(item["body"]),
+                "content_truncated": len(item["body"]) > 8192 or "中段已截断" in item["body"],
+            }
+        )
     boundary_unknown = any(item["head"] == NO_ANCHOR_HEAD for item in entries)
-    return rows, {"source": name, "state": "available" if rows else "empty", "window": 200,
-                  "count": len(rows), "truncated": len(entries) > 200 or boundary_unknown,
-                  "boundary_unknown": boundary_unknown}
+    return rows, {
+        "source": name,
+        "state": "available" if rows else "empty",
+        "window": 200,
+        "count": len(rows),
+        "truncated": len(entries) > 200 or boundary_unknown,
+        "boundary_unknown": boundary_unknown,
+    }
 
 
 def log_records(conn, log_dir, logger):
@@ -78,25 +107,58 @@ def log_records(conn, log_dir, logger):
             sources.append(state)
         except OSError:
             logger.exception("系统工作区运行日志读取失败")
-            sources.append({"source": name, "state": "error", "window": 200, "count": None,
-                            "truncated": False, "message": "日志文件读不到，请让维护人员检查日志文件。"})
+            sources.append(
+                {
+                    "source": name,
+                    "state": "error",
+                    "window": 200,
+                    "count": None,
+                    "truncated": False,
+                    "message": "日志文件读不到，请让维护人员检查日志文件。",
+                }
+            )
     try:
         operations = OperationLogRepository(conn, logger=logger).list_recent(limit=501)
         # 整个窗口投影成功后才发布：中途出错时不留半截日志行，与来源的 error 状态一致。
         operation_rows = []
         for item in operations[:500]:
             summary = public_system_text(operation_log_summary(item.module, item.action), 1000)
-            body = public_system_text(public_operation_log_detail_text(item.detail) + "\n" + str(item.error_message or ""))
-            operation_rows.append({"key": canonical_json(["OperationLogs", str(item.id)]),
-                                   "time": stored_utc_text(item.log_time).replace(" ", "T") if item.log_time else None,
-                                   "type": "operation", "status": "recorded", "level": normalize_log_level(item.log_level),
-                                   "file": "OperationLogs", "summary": summary, "body": body,
-                                   "content_truncated": "展示长度已截断" in body})
+            body = public_system_text(
+                public_operation_log_detail_text(item.detail) + "\n" + str(item.error_message or "")
+            )
+            operation_rows.append(
+                {
+                    "key": canonical_json(["OperationLogs", str(item.id)]),
+                    "time": stored_utc_text(item.log_time).replace(" ", "T") if item.log_time else None,
+                    "type": "operation",
+                    "status": "recorded",
+                    "level": normalize_log_level(item.log_level),
+                    "file": "OperationLogs",
+                    "summary": summary,
+                    "body": body,
+                    "content_truncated": "展示长度已截断" in body,
+                }
+            )
         rows.extend(operation_rows)
-        sources.append({"source": "OperationLogs", "state": "available" if operations else "empty",
-                        "window": 500, "count": len(operation_rows), "truncated": len(operations) > 500})
+        sources.append(
+            {
+                "source": "OperationLogs",
+                "state": "available" if operations else "empty",
+                "window": 500,
+                "count": len(operation_rows),
+                "truncated": len(operations) > 500,
+            }
+        )
     except Exception:
         logger.exception("系统工作区操作日志读取失败")
-        sources.append({"source": "OperationLogs", "state": "error", "window": 500, "count": None,
-                        "truncated": False, "message": "操作日志读取失败，请刷新重试。"})
+        sources.append(
+            {
+                "source": "OperationLogs",
+                "state": "error",
+                "window": 500,
+                "count": None,
+                "truncated": False,
+                "message": "操作日志读取失败，请刷新重试。",
+            }
+        )
     return rows, sources

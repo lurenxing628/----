@@ -53,24 +53,36 @@ from .write_context import admit_action_preview
 def material_bulk_preview():
     body = json_body({"action", "refs", "scope", "snapshot_ref"}, {"page_size"})
     if body["action"] != "delete":
-        raise WorkbenchCommandRejected("invalid_input", "批量操作只支持删除选中的物料，这次没有改动任何物料。请先勾选要删除的物料。", 400)
+        raise WorkbenchCommandRejected(
+            "invalid_input", "批量操作只支持删除选中的物料，这次没有改动任何物料。请先勾选要删除的物料。", 400
+        )
     page_request, query_scope, token = scope_input(body)
     reader = WorkbenchMaterialQueryService(g.db, current_app.logger)
     with reader.read_snapshot() as scope:
         snapshot = rebind_read_snapshot(query_scope, scope.state_fingerprint(), token)
         preview = WorkbenchMaterialBulkService(g.db, current_app.logger).preview_delete(
-            body["refs"], scope=page_request)
+            body["refs"], scope=page_request
+        )
         data = issue_preview(preview)
     return query_success(data, snapshot)
 
 
 def _upload():
-    form = read_upload_form({"format", "mode"}, transport="没有收到上传的文件，物料没有改动。请重新选择文件后点「开始预检」。",
-                            shape="一次只能上传一个文件，并且要选好格式和导入方式；物料没有改动。请重新选择后点「开始预检」。")
+    form = read_upload_form(
+        {"format", "mode"},
+        transport="没有收到上传的文件，物料没有改动。请重新选择文件后点「开始预检」。",
+        shape="一次只能上传一个文件，并且要选好格式和导入方式；物料没有改动。请重新选择后点「开始预检」。",
+    )
     file_format, mode = form["format"], form["mode"]
     if file_format not in FILE_FORMATS or mode not in UPSERT_IMPORT_MODES:
-        raise WorkbenchCommandRejected("invalid_input", "物料导入只支持 CSV 或 XLSX，并且按物料编号增量更新；物料没有改动。请换用正确的文件后点「开始预检」。", 400)
-    content = read_upload_file("文件超过本机允许的大小，一行都没有导入，也没有只导入前半部分。请缩小文件后重新点「开始预检」。")
+        raise WorkbenchCommandRejected(
+            "invalid_input",
+            "物料导入只支持 CSV 或 XLSX，并且按物料编号增量更新；物料没有改动。请换用正确的文件后点「开始预检」。",
+            400,
+        )
+    content = read_upload_file(
+        "文件超过本机允许的大小，一行都没有导入，也没有只导入前半部分。请缩小文件后重新点「开始预检」。"
+    )
     return content, file_format, mode
 
 
@@ -114,7 +126,11 @@ def material_action_confirm(action):
         context_ref=ref,
         normalized_input={"preview_ref": ref},
         admit_ticket=lambda: admit_action_preview(
-            PREVIEW_SCOPE, ref, action, body["write_token"], expired_message=EXPIRED_MESSAGE,
+            PREVIEW_SCOPE,
+            ref,
+            action,
+            body["write_token"],
+            expired_message=EXPIRED_MESSAGE,
             mismatch_message="预检结果不适用于这次操作，物料没有改动。请点「重新预检」。",
         ),
         guard=lambda ticket: ticket.confirm_live(),
@@ -129,10 +145,17 @@ def register_material_action_routes(bp):
     bp.add_url_rule(base + "/imports/material/preview", view_func=material_import_preview, methods=["POST"])
     bp.add_url_rule(base + "/imports/material/preview-prune", view_func=material_import_prune, methods=["POST"])
     bp.add_url_rule(base + "/imports/material/import-errors", view_func=material_import_issues, methods=["GET"])
-    for path, action in (("/entities/material/bulk-confirm", "material.bulk_delete"),
-                         ("/imports/material/confirm", "material.import")):
-        bp.add_url_rule(base + path, endpoint=action.replace(".", "_") + "_confirm", view_func=material_action_confirm,
-                        defaults={"action": action}, methods=["POST"])
+    for path, action in (
+        ("/entities/material/bulk-confirm", "material.bulk_delete"),
+        ("/imports/material/confirm", "material.import"),
+    ):
+        bp.add_url_rule(
+            base + path,
+            endpoint=action.replace(".", "_") + "_confirm",
+            view_func=material_action_confirm,
+            defaults={"action": action},
+            methods=["POST"],
+        )
     bp.add_url_rule(base + "/exports/material/preview", view_func=material_export_preview, methods=["POST"])
     bp.add_url_rule(base + "/exports/material", view_func=material_export, methods=["GET"])
     bp.add_url_rule(base + "/templates/material", view_func=material_template, methods=["GET"])

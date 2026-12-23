@@ -3,6 +3,7 @@
 局部名按赋值覆盖（分支结束时合并各分支），字段、模块级名字与闭包读到的外层局部名按全部赋值合并。
 lambda、推导式与类体在所在单元里内联遍历，各有一层名字帧；嵌套 def 是独立单元，经闭包键读外层名字。
 """
+
 from __future__ import annotations
 
 import ast
@@ -125,7 +126,9 @@ class Walker:
     def load_name(self, name: str, node: ast.Name, callee: bool) -> Values:
         scope = self.frame.scope.binding_scope(name)
         if scope is None:
-            return frozenset({ExternalRef(self.program.index.externals.builtin(name))}) if name in BUILTIN_NAMES else EMPTY
+            return (
+                frozenset({ExternalRef(self.program.index.externals.builtin(name))}) if name in BUILTIN_NAMES else EMPTY
+            )
         if scope.kind == MODULE:
             self.record_variable_loads(self.program.index.module_symbols(self.module.name, name), node)
         values = self._scope_values(scope, name)
@@ -323,7 +326,7 @@ class Walker:
                 tail = len(targets) - star - 1
                 for index in range(star):
                     slots[index].append(value.items[index])
-                slots[star].append(frozenset({SeqT(join(*value.items[star:len(value.items) - tail]))}))
+                slots[star].append(frozenset({SeqT(join(*value.items[star : len(value.items) - tail]))}))
                 for offset in range(tail):
                     slots[star + 1 + offset].append(value.items[len(value.items) - tail + offset])
             else:
@@ -333,13 +336,27 @@ class Walker:
         for target, parts in zip(targets, slots):
             self.bind(target, join(*parts))
 
-    def record(self, kind: str, target: str, node: ast.AST, *, binding: Optional[Binding] = None, detail: str = "") -> None:
+    def record(
+        self, kind: str, target: str, node: ast.AST, *, binding: Optional[Binding] = None, detail: str = ""
+    ) -> None:
         if self.candidates is not None and target not in self.candidates:
             return
         line, col, end_line, end_col = node_span(node)
-        self.refs.append(Reference(
-            target, self.rel, line, col, end_line, end_col, self.frame.source_qual, kind, detail, self.origin, binding,
-        ))
+        self.refs.append(
+            Reference(
+                target,
+                self.rel,
+                line,
+                col,
+                end_line,
+                end_col,
+                self.frame.source_qual,
+                kind,
+                detail,
+                self.origin,
+                binding,
+            )
+        )
 
     def record_escape(self, values: Values, node: ast.AST) -> None:
         for value in values:
@@ -362,14 +379,33 @@ class Walker:
         if self.candidates is not None and target not in self.candidates:
             return
         line, col, end_line, end_col = node_span(node)
-        context = tuple(reversed(self.parents[self.statement_base:-1]))
-        self.refs.append(Reference(
-            target, self.rel, line, col, end_line, end_col, self.frame.source_qual, kind, "", self.origin,
-            None, context,
-        ))
+        context = tuple(reversed(self.parents[self.statement_base : -1]))
+        self.refs.append(
+            Reference(
+                target,
+                self.rel,
+                line,
+                col,
+                end_line,
+                end_col,
+                self.frame.source_qual,
+                kind,
+                "",
+                self.origin,
+                None,
+                context,
+            )
+        )
 
-    def call_member(self, kind: str, function: FunctionInfo, receiver: Value, node: ast.AST,
-                    operands: Sequence[Values] = (), detail: str = "") -> Values:
+    def call_member(
+        self,
+        kind: str,
+        function: FunctionInfo,
+        receiver: Value,
+        node: ast.AST,
+        operands: Sequence[Values] = (),
+        detail: str = "",
+    ) -> Values:
         """解释器或库在 node 处隐式调用方法（协议成员、property 的 getter / setter）：接收者与按位置交给它的操作数
         经实参绑定写进形参，记一条 kind 引用，返回方法的返回值。"""
         call, argvals = calls.library_call(node, operands)
@@ -473,7 +509,9 @@ class Walker:
         """``needle in values``：仓库实例有 ``__contains__`` 时以被测值调用它；其余（没有该方法的实例与容器）完整
         迭代，逐个元素与被测值做 ``==`` 比较。集合与字典先对被测值取哈希（``calls.hash_keys``）。"""
         members = frozenset(
-            value for value in values if isinstance(value, Inst) and self.program.lookup(value.cls, "__contains__") is not None
+            value
+            for value in values
+            if isinstance(value, Inst) and self.program.lookup(value.cls, "__contains__") is not None
         )
         self.protocol(members, ("__contains__",), node, (needle,))
         calls.hash_keys(self, values, needle, node)

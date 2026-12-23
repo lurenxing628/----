@@ -52,7 +52,9 @@ def _arguments(detail, history):
         allowed.add("history_page")
     if not detail:
         allowed.update(("check_item_ref", "check_batch_ref"))
-    single_value_arguments(allowed, message="值班台的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。")
+    single_value_arguments(
+        allowed, message="值班台的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。"
+    )
     numbers = {}
     for key, default in (("page", "1"), ("size", "20"), ("history_page", "1")):
         value = request.args.get(key, default)
@@ -63,9 +65,15 @@ def _arguments(detail, history):
     check_batch_ref = request.args.get("check_batch_ref")
     if check_batch_ref is not None and not is_ref(check_batch_ref):
         raise WorkbenchCommandRejected("invalid_input", "值班台核对批次编号无效。", 400)
-    query = DashboardQuery(**{key: value for key, value in request.args.items() if key not in
-                              ("page", "size", "snapshot_ref", "history_page", "check_item_ref", "check_batch_ref")},
-                           number=numbers["page"], size=numbers["size"])
+    query = DashboardQuery(
+        **{
+            key: value
+            for key, value in request.args.items()
+            if key not in ("page", "size", "snapshot_ref", "history_page", "check_item_ref", "check_batch_ref")
+        },
+        number=numbers["page"],
+        size=numbers["size"],
+    )
     token = request.args.get("snapshot_ref")
     if detail and not token:
         raise WorkbenchCommandRejected("snapshot_required", messages.STALE, 400)
@@ -265,7 +273,9 @@ def _read_list():
                 g.db, probe_revisions=step_probe_revs, lane=lane, lane_seq=lane_seq, **chassis_expected
             )
             if lane and PLAN_READ_SLOTS.is_lane_superseded(lane, lane_seq):
-                raise WorkbenchCommandRejected("request_superseded", "筛选条件已更新，前一次读取已取消。", 499) from None
+                raise WorkbenchCommandRejected(
+                    "request_superseded", "筛选条件已更新，前一次读取已取消。", 499
+                ) from None
             continue
 
         if binding is not None and binding.revisions != board.revisions:
@@ -285,9 +295,7 @@ def _read_list():
             board = None
 
     if board is None:
-        chassis, board = _read_paired_board_fallback(
-            reader, as_of=as_of, binding=binding, lane=lane, lane_seq=lane_seq
-        )
+        chassis, board = _read_paired_board_fallback(reader, as_of=as_of, binding=binding, lane=lane, lane_seq=lane_seq)
     revisions = board.revisions
 
     result, page_items = reader.prepare_workspace(board, query, chassis=chassis, check_item_ref=check_item_ref)
@@ -302,29 +310,17 @@ def _read_list():
     prefix_bytes, suffix_bytes = _encode_dashboard_slices(result, "items")
     provisional_items_bytes = encode_json_bytes(result["items"])
     if binding is not None:
-        snapshot = bind_revision_snapshot(
-            query.scope(), token, as_of=as_of_text, binding=binding, revisions=revisions
-        )
+        snapshot = bind_revision_snapshot(query.scope(), token, as_of=as_of_text, binding=binding, revisions=revisions)
         outer_tail = query_envelope_tail(snapshot)
         outer_deferred = None
         total = (
-            len(b'{"data":')
-            + len(prefix_bytes)
-            + len(provisional_items_bytes)
-            + len(suffix_bytes)
-            + len(outer_tail)
+            len(b'{"data":') + len(prefix_bytes) + len(provisional_items_bytes) + len(suffix_bytes) + len(outer_tail)
         )
     else:
         outer_prefix, outer_suffix, outer_tail_len = deferred_envelope_tail(as_of_text)
         outer_tail = b""
         outer_deferred = (outer_prefix, outer_suffix)
-        total = (
-            len(b'{"data":')
-            + len(prefix_bytes)
-            + len(provisional_items_bytes)
-            + len(suffix_bytes)
-            + outer_tail_len
-        )
+        total = len(b'{"data":') + len(prefix_bytes) + len(provisional_items_bytes) + len(suffix_bytes) + outer_tail_len
     if total > MAX_BYTES:
         raise WorkbenchCommandRejected("query_too_large", "这次要读的数据超过上限，请缩小范围后重试。", 413)
     issued_items = [
@@ -336,9 +332,7 @@ def _read_list():
     ]
     issued_items_bytes = encode_json_bytes(issued_items)
     if outer_deferred is not None:
-        snapshot = bind_revision_snapshot(
-            query.scope(), token, as_of=as_of_text, binding=binding, revisions=revisions
-        )
+        snapshot = bind_revision_snapshot(query.scope(), token, as_of=as_of_text, binding=binding, revisions=revisions)
         parts: Tuple[bytes, ...] = (
             b'{"data":',
             prefix_bytes,
@@ -383,13 +377,7 @@ def _read_item(item_ref, *, history=False):
     prefix_bytes, suffix_bytes = _encode_dashboard_slices(result, "item")
     provisional_item_bytes = encode_json_bytes(provisional_public)
     outer_tail = query_envelope_tail(snapshot)
-    total = (
-        len(b'{"data":')
-        + len(prefix_bytes)
-        + len(provisional_item_bytes)
-        + len(suffix_bytes)
-        + len(outer_tail)
-    )
+    total = len(b'{"data":') + len(prefix_bytes) + len(provisional_item_bytes) + len(suffix_bytes) + len(outer_tail)
     if total > MAX_BYTES:
         raise WorkbenchCommandRejected("query_too_large", "这次要读的数据超过上限，请缩小范围后重试。", 413)
     issued_public = {
@@ -416,8 +404,11 @@ def dashboard_history(item_ref):
 
 
 _UNREADABLE = "提交的内容格式不正确，处置还没有保存。请刷新页面后重新填写。"
-_COMMAND = BodyTexts(transport=_UNREADABLE, malformed=_UNREADABLE,
-                     incomplete="提交的内容不完整或有多余项，处置还没有保存。请刷新页面后重新填写。")
+_COMMAND = BodyTexts(
+    transport=_UNREADABLE,
+    malformed=_UNREADABLE,
+    incomplete="提交的内容不完整或有多余项，处置还没有保存。请刷新页面后重新填写。",
+)
 
 
 def _command(item_ref, action):
@@ -425,8 +416,14 @@ def _command(item_ref, action):
     if type(body["input"]) is not dict:
         rejecter(_COMMAND.incomplete)()
     service = WorkbenchDashboardCommandService(g.db, clock=wall_clock(current_app))
-    result = service.execute(action, item_ref, body["input"], request_key=body["request_key"], admission=PLAN_READ_SLOTS.slot,
-        admit_context=lambda subject, verb: admit_write_context(body["write_token"], subject, verb))
+    result = service.execute(
+        action,
+        item_ref,
+        body["input"],
+        request_key=body["request_key"],
+        admission=PLAN_READ_SLOTS.slot,
+        admit_context=lambda subject, verb: admit_write_context(body["write_token"], subject, verb),
+    )
     return json_response(result)
 
 
@@ -442,10 +439,13 @@ def dashboard_reopen(item_ref):
 
 def register_dashboard_routes(bp):
     root = "/api/workbench/v1/dashboard"
-    for path, function, method in (("", dashboard_list, "GET"), ("/items/<item_ref>", dashboard_detail, "GET"),
-                                   ("/analysis", dashboard_analysis, "GET"),
-                                   ("/candidates/<candidate_ref>/comparison", dashboard_candidate_comparison, "GET"),
-                                   ("/items/<item_ref>/history", dashboard_history, "GET"),
-                                   ("/items/<item_ref>/transition", dashboard_transition, "POST"),
-                                   ("/items/<item_ref>/reopen", dashboard_reopen, "POST")):
+    for path, function, method in (
+        ("", dashboard_list, "GET"),
+        ("/items/<item_ref>", dashboard_detail, "GET"),
+        ("/analysis", dashboard_analysis, "GET"),
+        ("/candidates/<candidate_ref>/comparison", dashboard_candidate_comparison, "GET"),
+        ("/items/<item_ref>/history", dashboard_history, "GET"),
+        ("/items/<item_ref>/transition", dashboard_transition, "POST"),
+        ("/items/<item_ref>/reopen", dashboard_reopen, "POST"),
+    ):
         bp.add_url_rule(root + path, view_func=function, methods=[method])

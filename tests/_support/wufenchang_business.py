@@ -53,8 +53,12 @@ def build_wufenchang_database(directory: Path) -> Path:
     建库器自起一个完整的应用宿主（环境变量、退出备份管理器、默认内核会话都是进程级状态），所以走它的命令行入口在
     独立进程里建，测试进程不留宿主状态。"""
     path = directory / "aps.db"
-    subprocess.run([sys.executable, "-m", "tools.wufenchang_demo", "--database", str(path),
-                    "--start-date", WUFENCHANG_START], cwd=str(REPO_ROOT), check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(
+        [sys.executable, "-m", "tools.wufenchang_demo", "--database", str(path), "--start-date", WUFENCHANG_START],
+        cwd=str(REPO_ROOT),
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
     return path
 
 
@@ -67,8 +71,12 @@ def open_database(path: Path) -> Iterator[Any]:
 def stored_settings(conn: Any, batch_codes: Sequence[str] = ()) -> Dict[str, Any]:
     """库里保存的排产窗口设置（建库器写入），批次换成库里全部批次（``batch_codes`` 给定时只取这些）的永久编号。"""
     settings = dict(decode_stored_preferences(SystemConfigRepository(conn).get_value(SCHEDULING_PREFERENCES_KEY)))
-    refs = dict(conn.execute("SELECT r.entity_key, r.ref FROM WorkbenchEntityRefs r JOIN Batches b "
-                             "ON b.batch_id = r.entity_key WHERE r.kind = 'batch' AND r.active = 1"))
+    refs = dict(
+        conn.execute(
+            "SELECT r.entity_key, r.ref FROM WorkbenchEntityRefs r JOIN Batches b "
+            "ON b.batch_id = r.entity_key WHERE r.kind = 'batch' AND r.active = 1"
+        )
+    )
     settings["batch_refs"] = sorted(refs[code] for code in (batch_codes or refs))
     return settings
 
@@ -79,15 +87,19 @@ def run_projections(conn: Any, run_input: Any) -> Any:
     with LivePreflightFacts.open(conn) as facts:
         active = facts.bind_scope(resolve_active_scope(conn, batch_refs=run_input.settings["batch_refs"]))
         selected = {row["batch_id"] for row in facts.capture.table("Batches")}
-        closeout = closeout_scope(facts.capture.table("BatchOperations"), selected,
-                                  facts.active_chassis_scope(active.latest_version or 0).batch_ids)
+        closeout = closeout_scope(
+            facts.capture.table("BatchOperations"),
+            selected,
+            facts.active_chassis_scope(active.latest_version or 0).batch_ids,
+        )
         loaded = materialize_closure(facts, closeout)
     return run_execution_projections(run_input.dates.start, project_loaded_fact_map(loaded), facts=facts)
 
 
 @contextmanager
-def business_input(conn: Any, settings: Mapping[str, Any], *, evaluated_at: Optional[datetime] = None,
-                   **config: Any) -> Iterator[Any]:
+def business_input(
+    conn: Any, settings: Mapping[str, Any], *, evaluated_at: Optional[datetime] = None, **config: Any
+) -> Iterator[Any]:
     """后台计算形态的一次业务准备（同 ``compute_candidate_run`` 的准备）：批次取有效范围（手选 ∪ 最新正式版在用底盘批次，
     同排产检查写回的 ``batch_refs``），提交侧准入输入、生产执行投影与受理归档的处置，在冻结的运行归档
     （``ArchivedFactsCapture``）上准备；业务准备只在 ``with`` 块里有效（归档台账快照随它关闭）。``config`` 覆盖配置快照的字段
@@ -108,7 +120,11 @@ def business_input(conn: Any, settings: Mapping[str, Any], *, evaluated_at: Opti
         )
     live.bind_execution(projections)
     dispositions = prepare_business_input(
-        run_input, projections, facts=live, selection=selection, evaluated_at=when,
+        run_input,
+        projections,
+        facts=live,
+        selection=selection,
+        evaluated_at=when,
         baseline_version=active.latest_version,
     ).dispositions
     with candidate_read_snapshot(conn):
@@ -119,12 +135,18 @@ def business_input(conn: Any, settings: Mapping[str, Any], *, evaluated_at: Opti
         busy_refs = [ref for ref, row in projections.by_ref.items() if row.execution_state != "unreported"]
         with ExecutionLedgerService(conn).read_snapshot() as ledger:
             busy = {ref: row["batch_id"] for ref, row in ledger.reader.operation_rows(ledger, busy_refs).items()}
-        archive = capture.scoped_archive(capture.prepare_scoped_archive(
-            refs, baseline_version=baseline_version, busy_operations=busy))
+        archive = capture.scoped_archive(
+            capture.prepare_scoped_archive(refs, baseline_version=baseline_version, busy_operations=busy)
+        )
     with ArchivedPreflightFacts.open(ArchivedFactsCapture(archive)) as facts:
         facts.bind_execution(projections)
         yield prepare_business_input(
-            run_input, projections, facts=facts, selection=select_scope(facts, refs), evaluated_at=when,
-            baseline_version=official_version(facts.capture), admitted_dispositions=admit_run_dispositions(dispositions),
+            run_input,
+            projections,
+            facts=facts,
+            selection=select_scope(facts, refs),
+            evaluated_at=when,
+            baseline_version=official_version(facts.capture),
+            admitted_dispositions=admit_run_dispositions(dispositions),
             config_snapshot=replace(facts.configuration(), **config),
         )

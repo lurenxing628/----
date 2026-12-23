@@ -3,6 +3,7 @@
 本模块只在 ``--deep`` 路径导入/调用外部 ``scip`` / ``scip-python`` 命令。
 默认静态图路径不依赖 Node 或 SCIP 工具链。
 """
+
 from __future__ import annotations
 
 import ast
@@ -241,8 +242,11 @@ def _callers_for_defs(docs: List[Dict], defs: List[Dict], repo_root: str) -> Lis
     for doc in docs:
         for occ in doc.get("occurrences") or []:
             symbol = str(occ.get("symbol") or "")
-            if (symbol in targets and not (_roles(occ) & DEFINITION_ROLE)
-                    and _is_call_occurrence(repo_root, doc, occ, call_cache)):
+            if (
+                symbol in targets
+                and not (_roles(occ) & DEFINITION_ROLE)
+                and _is_call_occurrence(repo_root, doc, occ, call_cache)
+            ):
                 rows.append(_row(doc, occ, target_symbol=symbol))
     return _dedupe_rows(rows)
 

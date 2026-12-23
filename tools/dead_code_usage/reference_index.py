@@ -18,6 +18,7 @@
 
 消费方据此下结论时，未解析、逃逸、不可判定的绑定一律不能当成“没有其他调用”。
 """
+
 from __future__ import annotations
 
 from collections import defaultdict
@@ -52,8 +53,14 @@ class ReferenceIndex:
     module_scopes: Dict[str, Scope]
 
 
-def build_reference_index(repo_root: str, records: Dict[str, FunctionRecord], rels: Sequence[str],
-                          roles: CodeRoles, *, candidates: Optional[FrozenSet[str]] = None) -> ReferenceIndex:
+def build_reference_index(
+    repo_root: str,
+    records: Dict[str, FunctionRecord],
+    rels: Sequence[str],
+    roles: CodeRoles,
+    *,
+    candidates: Optional[FrozenSet[str]] = None,
+) -> ReferenceIndex:
     """rels 是要解析的文件（仓库相对路径，调用方按路径角色给出）；records 是调用图给出的函数身份；
     roles 是证据来源用的代码角色。
 
@@ -93,13 +100,17 @@ def build_reference_index(repo_root: str, records: Dict[str, FunctionRecord], re
 def _order(reference: Reference) -> Tuple:
     """引用的去重与排序键：节点跨度、种类、来源，加上绑定的形状（各形参对到哪个位置的实参）。"""
     binding = reference.binding
-    shape: Tuple = () if binding is None else (
-        binding.decidable,
-        () if binding.receiver is None else (binding.receiver,),
-        tuple((name, expr.lineno, expr.col_offset) for name, expr in binding.arguments),
-        binding.defaulted,
-        tuple((expr.lineno, expr.col_offset) for expr in binding.var_positional),
-        tuple((name, expr.lineno, expr.col_offset) for name, expr in binding.var_keyword),
+    shape: Tuple = (
+        ()
+        if binding is None
+        else (
+            binding.decidable,
+            () if binding.receiver is None else (binding.receiver,),
+            tuple((name, expr.lineno, expr.col_offset) for name, expr in binding.arguments),
+            binding.defaulted,
+            tuple((expr.lineno, expr.col_offset) for expr in binding.var_positional),
+            tuple((name, expr.lineno, expr.col_offset) for name, expr in binding.var_keyword),
+        )
     )
     return reference.source_rel, reference.span, reference.kind, reference.detail, reference.source_qual, shape
 
@@ -121,7 +132,18 @@ def _callback_references(program: Program, roles: CodeRoles) -> List[Reference]:
             for base, methods in EXTERNAL_CALLBACKS.items():
                 if base in ancestry and function.name in methods:
                     line, col, end_line, end_col = node_span(function.node)
-                    found.append(Reference(
-                        function.qual, cls.rel, line, col, end_line, end_col, "<module>", CALLBACK, base, roles.of(cls.rel),
-                    ))
+                    found.append(
+                        Reference(
+                            function.qual,
+                            cls.rel,
+                            line,
+                            col,
+                            end_line,
+                            end_col,
+                            "<module>",
+                            CALLBACK,
+                            base,
+                            roles.of(cls.rel),
+                        )
+                    )
     return found

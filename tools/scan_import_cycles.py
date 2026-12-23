@@ -40,6 +40,7 @@ import 四分类(决定一条 import 边进哪张图):
 两档按规范化路径共享成功解析出的导入提取结果（不设跨调用的模块级缓存），再各自按当次的文件系统与模块索引解析成边。
 Py3.8 兼容、纯标准库。
 """
+
 from __future__ import annotations
 
 import argparse
@@ -259,7 +260,11 @@ def _collect_module_edges(
                 parent_package_init_edges.append(
                     {"source": mod, "target": dynamic_target, "file": rel, "line": line, "context": kind}
                 )
-        if isinstance(dynamic_import, _graph.ResolvedNameImport) and target_mod not in mod_to_file and raw_target.startswith("."):
+        if (
+            isinstance(dynamic_import, _graph.ResolvedNameImport)
+            and target_mod not in mod_to_file
+            and raw_target.startswith(".")
+        ):
             expr = f"relative target {raw_target!a} could not resolve in package {package!a}"
             unresolved_dynamic_imports.append(
                 _graph.UnresolvedDynamicImport(
@@ -331,9 +336,12 @@ def scan(
         for source, target in edges:
             (used_by_tests if source in tests else imported).add(target)
     candidates = {
-        f.module: f.rel_path for f in index.files
-        if f.directory != "." and not f.rel_path.endswith(("/__init__.py", "/__main__.py"))
-        and role_of(f.rel_path) == PRODUCTION and f.module not in imported
+        f.module: f.rel_path
+        for f in index.files
+        if f.directory != "."
+        and not f.rel_path.endswith(("/__init__.py", "/__main__.py"))
+        and role_of(f.rel_path) == PRODUCTION
+        and f.module not in imported
     }
     return {
         "no_incoming_import": sorted(path for mod, path in candidates.items() if mod not in used_by_tests),
@@ -409,7 +417,9 @@ def _parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
     parser.add_argument("--repo-root", default=resolve_repo_root(), help=argparse.SUPPRESS)
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.all_scopes and (args.include_tests or args.baseline is not None or args.update_baseline or args.json):
-        parser.error("--all-scopes 两档各用自己的默认基线，不能与 --include-tests、--baseline、--update-baseline、--json 合用")
+        parser.error(
+            "--all-scopes 两档各用自己的默认基线，不能与 --include-tests、--baseline、--update-baseline、--json 合用"
+        )
     return args
 
 
@@ -506,7 +516,11 @@ def _run_scope(
         _print_parse_errors(result)
         return 2
 
-    baseline = args.baseline if args.baseline is not None else default_baseline_path(args.repo_root, include_tests=include_tests)
+    baseline = (
+        args.baseline
+        if args.baseline is not None
+        else default_baseline_path(args.repo_root, include_tests=include_tests)
+    )
     if args.update_baseline:
         return _update_baseline(args, baseline, result, scope)
 

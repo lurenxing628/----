@@ -86,8 +86,12 @@ def _create_head(latest):
 def _change_receipt(head, revision, cascaded_successor_count):
     """改稿的回执：草稿、改后修订号、状态与同步顺延的后道数。首发响应、存下的回执与同一操作编号的重放都是这几项标量，
     完整视图由写后读草稿取得。"""
-    return {"draft_ref": head["draft_ref"], "revision": revision, "status": head["status"],
-            "cascaded_successor_count": cascaded_successor_count}
+    return {
+        "draft_ref": head["draft_ref"],
+        "revision": revision,
+        "status": head["status"],
+        "cascaded_successor_count": cascaded_successor_count,
+    }
 
 
 def _confirm_live(ticket, _facts_changed):
@@ -127,8 +131,7 @@ class LoadedDraft(NamedTuple):
 
 
 class WorkbenchTrialService:
-    def __init__(self, conn, *, context_factory, context_admitter, clock: Callable[[], datetime],
-                 actor_provider=None):
+    def __init__(self, conn, *, context_factory, context_admitter, clock: Callable[[], datetime], actor_provider=None):
         self.conn = conn
         self.repo = WorkbenchTrialRepository(conn)
         self.active_scope = WorkbenchActiveScopeRepository(conn)
@@ -213,8 +216,15 @@ class WorkbenchTrialService:
                     materialize_trial_checks(facts.capture, base.rows)
             return self._new_draft(prepare_draft(base), targets, ticket)
 
-        return self._execute(CREATE, base_ref, intent, write_token, request_key, prefetch=prefetch,
-                             mutate=partial(self._write_new_draft, request_key))
+        return self._execute(
+            CREATE,
+            base_ref,
+            intent,
+            write_token,
+            request_key,
+            prefetch=prefetch,
+            mutate=partial(self._write_new_draft, request_key),
+        )
 
     def preview_refresh(self, draft_ref):
         reference(draft_ref)
@@ -269,8 +279,15 @@ class WorkbenchTrialService:
                     materialize_trial_checks(facts.capture, base.rows)
             return self._new_draft(prepare_draft(base), targets, ticket)
 
-        return self._execute(REFRESH, draft_ref, intent, write_token, request_key, prefetch=prefetch,
-                             mutate=partial(self._write_new_draft, request_key))
+        return self._execute(
+            REFRESH,
+            draft_ref,
+            intent,
+            write_token,
+            request_key,
+            prefetch=prefetch,
+            mutate=partial(self._write_new_draft, request_key),
+        )
 
     def require_draft_header(self, draft_ref):
         header = self.repo.draft_scalar_header(draft_ref)
@@ -376,16 +393,20 @@ class WorkbenchTrialService:
         def prepare(head, rows, live):
             # 保存只建方案归档（与保存并采用同一组原语），不建完整页面投影；完整视图由写后读方案取得。
             scenario_rows, evaluation = evaluate_scenario_for_adopt(head, rows, live)
-            return scenario_write(encode_prepared_scenario(prepare_scenario_for_adopt(
-                head,
-                scenario_rows,
-                evaluation,
-                live,
-                operation_effort=scenario_operation_effort(head, scenario_rows, evaluation, live),
-                scenario_ref=new_ref(),
-                name=intent["name"],
-                saved_at=live["evaluated_at"].isoformat(timespec="seconds"),
-            )))
+            return scenario_write(
+                encode_prepared_scenario(
+                    prepare_scenario_for_adopt(
+                        head,
+                        scenario_rows,
+                        evaluation,
+                        live,
+                        operation_effort=scenario_operation_effort(head, scenario_rows, evaluation, live),
+                        scenario_ref=new_ref(),
+                        name=intent["name"],
+                        saved_at=live["evaluated_at"].isoformat(timespec="seconds"),
+                    )
+                )
+            )
 
         def mutate(write: ScenarioWrite):
             write_scenario(self.conn, write, request_key=request_key, actor=self.actor_provider())

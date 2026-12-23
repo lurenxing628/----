@@ -1,4 +1,5 @@
 """便携运行使用本地目录，移动目录后业务数据仍可读取。"""
+
 from __future__ import annotations
 
 import shutil
@@ -27,14 +28,21 @@ def portable_dir(tmp_path, monkeypatch):
     root = tmp_path / "便携 排产系统"
     root.mkdir()
     (root / "aps-portable.txt").write_text("portable\n", encoding="ascii")
-    for name in ("APS_SHARED_DATA_ROOT", "APS_DB_PATH", "APS_LOG_DIR", "APS_BACKUP_DIR",
-                 "APS_EXCEL_TEMPLATE_DIR", "ProgramData", "LOCALAPPDATA"):
+    for name in (
+        "APS_SHARED_DATA_ROOT",
+        "APS_DB_PATH",
+        "APS_LOG_DIR",
+        "APS_BACKUP_DIR",
+        "APS_EXCEL_TEMPLATE_DIR",
+        "ProgramData",
+        "LOCALAPPDATA",
+    ):
         monkeypatch.setenv(name, str(tmp_path / "old installation" / name))
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     return root
 
 
-@pytest.mark.parametrize('domain', ["工厂域"])
+@pytest.mark.parametrize("domain", ["工厂域"])
 def test_portable_factory_and_lock_use_local_paths_under_any_account(portable_dir, monkeypatch, domain):
     monkeypatch.setenv("USERNAME", "操作员")
     monkeypatch.setenv("USERDOMAIN", domain)
@@ -97,8 +105,9 @@ def test_moving_portable_directory_preserves_data_and_resolves_new_paths(portabl
         assert conn.execute("SELECT value FROM preserved").fetchone() == ("原有数据",)
     api.database, api.backups = Path(moved_db), moved / "user-data" / "backups"
     api.journal_dir = Path(app.config["WORKBENCH_SYSTEM_JOURNAL_DIR"])
-    api.app.config.update(DATABASE_PATH=moved_db, BACKUP_DIR=str(api.backups),
-                          WORKBENCH_SYSTEM_JOURNAL_DIR=str(api.journal_dir))
+    api.app.config.update(
+        DATABASE_PATH=moved_db, BACKUP_DIR=str(api.backups), WORKBENCH_SYSTEM_JOURNAL_DIR=str(api.journal_dir)
+    )
     moved_journal = api.journal()
     assert moved_journal.readiness().database_scope == scope
     assert {path.name: path.read_bytes() for path in api.journal_dir.glob("*.json")} == saved_history

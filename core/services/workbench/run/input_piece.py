@@ -65,9 +65,7 @@ def validate_piece_seed_precedence(*, scope, groups, seed_results):
     seeded_ancestors_by_op = {}
     for work in sorted(scope.operations, key=lambda item: (item.batch_id, item.sequence, item.op_id)):
         ancestors = [
-            ancestor
-            for predecessor in work.predecessor_op_ids
-            for ancestor in seeded_ancestors_by_op[predecessor]
+            ancestor for predecessor in work.predecessor_op_ids for ancestor in seeded_ancestors_by_op[predecessor]
         ]
         if work.op_id in seeds:
             expire_groups(ancestors, work.sequence)
@@ -89,9 +87,16 @@ def _validate_seed_pair(left_id, right_id, previous, current, groups):
     problem = topology_pair_problem(
         topology_bounds(first_actual_start=None, interval=(previous["start_time"], previous["end_time"])),
         topology_bounds(first_actual_start=None, interval=(current["start_time"], current["end_time"])),
-        previous_group=groups.get(left_id), current_group=groups.get(right_id),
+        previous_group=groups.get(left_id),
+        current_group=groups.get(right_id),
     )
     if problem == "merged_group_split":
-        fail("piece_merged_group_split", "同一个外协合并分组里，保持原安排的工序时段不一致，这次排产没有开始。请到现场记录核对后重试。")
+        fail(
+            "piece_merged_group_split",
+            "同一个外协合并分组里，保持原安排的工序时段不一致，这次排产没有开始。请到现场记录核对后重试。",
+        )
     if problem == "precedence_violation":
-        fail("piece_protected_precedence_violation", "保持原安排的工序和它的前道工序时间冲突，这次排产没有开始。请到现场记录核对后重试。")
+        fail(
+            "piece_protected_precedence_violation",
+            "保持原安排的工序和它的前道工序时间冲突，这次排产没有开始。请到现场记录核对后重试。",
+        )

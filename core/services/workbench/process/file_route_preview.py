@@ -104,16 +104,19 @@ class RouteFileRow:
         ):
             stored_raw = part["route_raw"]
             if stored_raw is not None and (
-                raw == stored_raw
-                or raw.strip(PYTHON38_ISSPACE_CHARS) == stored_raw.strip(PYTHON38_ISSPACE_CHARS)
+                raw == stored_raw or raw.strip(PYTHON38_ISSPACE_CHARS) == stored_raw.strip(PYTHON38_ISSPACE_CHARS)
             ):
                 return _STORED_ROUTE, None
         return self._admit_text(raw)
 
 
 def canonical_part(part):
-    return {"business_code": part["part_no"], "label": part["part_name"],
-            "route_raw": part["route_raw"], "remark": part["remark"]}
+    return {
+        "business_code": part["part_no"],
+        "label": part["part_name"],
+        "route_raw": part["route_raw"],
+        "remark": part["remark"],
+    }
 
 
 #: What a route summary shows of each operation the route names, on that operation's own difference row.
@@ -124,12 +127,22 @@ def _route_summary(check, differences):
     """The row's route check: the ``counts``, ``diagnostics`` and ``can_confirm_route`` of ``check`` (a plan's preview)
     and one row per difference (``RoutePlan.differences``), each carrying what is shown of the operation the route names
     there, ``None`` for a removal."""
-    shown = [{"sequence": seq, "change": change, "before": before,
-              "after": None if operation is None else operation["op_type_name"],
-              "operation": None if operation is None else {key: operation[key] for key in _SHOWN_OPERATION}}
-             for seq, change, before, operation in differences]
-    return {"counts": check["counts"], "diagnostics": check["diagnostics"],
-            "can_confirm_route": check["can_confirm_route"], "differences": shown}
+    shown = [
+        {
+            "sequence": seq,
+            "change": change,
+            "before": before,
+            "after": None if operation is None else operation["op_type_name"],
+            "operation": None if operation is None else {key: operation[key] for key in _SHOWN_OPERATION},
+        }
+        for seq, change, before, operation in differences
+    ]
+    return {
+        "counts": check["counts"],
+        "diagnostics": check["diagnostics"],
+        "can_confirm_route": check["can_confirm_route"],
+        "differences": shown,
+    }
 
 
 #: 已有零件的名称或备注一格只填了空格：名称不能清除，留空就是保留；备注可以用 \N 清除。
@@ -158,9 +171,7 @@ class RouteFilePreview:
         # until then.
         raw_facts = scope.raw_facts()
         self.parts = {row["part_no"]: row for row in raw_facts.parts}
-        self.parts_with_active_ops = {
-            row["part_no"] for row in raw_facts.operations if row["status"] == "active"
-        }
+        self.parts_with_active_ops = {row["part_no"] for row in raw_facts.operations if row["status"] == "active"}
         # Whether batches use a part is the one batch fact a row shows and binds; how many is not.
         self.referenced = set(scope.repo.batch_counts(list(self.parts)))
         self.parser: Optional[ProcessRoutePreviewService] = None
@@ -191,9 +202,7 @@ class RouteFilePreview:
             code = values["business_code"]
             row["business_code"] = code
             part = self.parts.get(code)
-            route_source, route_error = prepared.resolve_route(
-                part, has_active_ops=code in self.parts_with_active_ops
-            )
+            route_source, route_error = prepared.resolve_route(part, has_active_ops=code in self.parts_with_active_ops)
             if route_error is not None:
                 row["errors"].append(route_error)
             self._resolve(row, part)
@@ -208,8 +217,9 @@ class RouteFilePreview:
     def _resolve(self, row, part):
         self._check_target(part)
         # 批次只能引用已有零件：新零件不在被引用之列。
-        row.update(action="create" if part is None else "update",
-                   has_batch_reference=row["business_code"] in self.referenced)
+        row.update(
+            action="create" if part is None else "update", has_batch_reference=row["business_code"] in self.referenced
+        )
         if part is not None:
             row.update(entity_ref=part["ref"], before=canonical_part(part))
 
@@ -223,8 +233,15 @@ class RouteFilePreview:
         after = self._proposed_fields(row, values, part)
         row.update(input=after, after=after)
         plan = self._route(row, part, route_source) if route_source is not None else None
-        row["changes"] = {} if before is None else {
-            key: {"before": before[key], "after": after[key]} for key in COLUMNS["route"] if before[key] != after[key]}
+        row["changes"] = (
+            {}
+            if before is None
+            else {
+                key: {"before": before[key], "after": after[key]}
+                for key in COLUMNS["route"]
+                if before[key] != after[key]
+            }
+        )
         row["result"] = "new" if part is None else "update" if (row["changes"] or plan is not None) else "unchanged"
         return plan
 
@@ -253,7 +270,9 @@ class RouteFilePreview:
     def _route(self, row, part, route_source: _ActiveRouteSource) -> Optional[RoutePlan]:
         """The plan of the new route ``row`` saves, ``None`` for another spelling of the stored route."""
         if isinstance(route_source, _ClearRoute):
-            raise ValidationError("已有工艺路线不能用 \\N 清除；文件导入不会据此删掉原模板。请到基础资料操作。", field="route_raw")
+            raise ValidationError(
+                "已有工艺路线不能用 \\N 清除；文件导入不会据此删掉原模板。请到基础资料操作。", field="route_raw"
+            )
         code = row["business_code"]
         parser = self._parser()
         # 与表单入口同一取法：拿这个零件的原模板比对新路线。
@@ -264,7 +283,9 @@ class RouteFilePreview:
         )
         row["route_summary"] = _route_summary(plan.preview, plan.differences)
         if not plan.can_confirm:
-            raise WorkbenchCommandRejected("route_invalid", "工艺路线无效，这批不能导入。请按下面的逐条提示改好后重新预检。", 422)
+            raise WorkbenchCommandRejected(
+                "route_invalid", "工艺路线无效，这批不能导入。请按下面的逐条提示改好后重新预检。", 422
+            )
         if plan.synonymous:
             # Readable export or identical text never rewrites stored route_raw; only unbound operations bind in place.
             row["after"]["route_raw"] = row["before"]["route_raw"]
@@ -275,9 +296,11 @@ class RouteFilePreview:
 
     def affected_groups(self, plans: List[RoutePlan]):
         """The external groups the saved routes' ``plans`` discard, each with its part."""
-        return [{**projected, "part_ref": self.parts[group["part_no"]]["ref"], "business_code": group["part_no"]}
-                for plan in plans
-                for group, projected in zip(plan.affected_groups, project_affected_groups(plan))]
+        return [
+            {**projected, "part_ref": self.parts[group["part_no"]]["ref"], "business_code": group["part_no"]}
+            for plan in plans
+            for group, projected in zip(plan.affected_groups, project_affected_groups(plan))
+        ]
 
     def shared_references(self, plans: List[RoutePlan]) -> Optional[Dict[str, Any]]:
         """The dictionary rows the saved routes' ``plans`` read (``route_references``); ``None`` when no row saves a

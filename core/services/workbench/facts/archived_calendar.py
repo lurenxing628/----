@@ -45,9 +45,19 @@ from .production_capture import table_rows
 from .project_frame import ProjectFrame
 from .resource_intervals import KINDS
 
-CALENDAR_TABLES = ("SchemaVersion", "WorkbenchEntityRefs", "Machines", "Operators", "MachineDowntimes", "WorkCalendar",
-                   "OperatorCalendar", "WorkbenchOperatorProfiles", "WorkbenchShiftProfiles", "WorkbenchShiftPatternDays",
-                   "WorkbenchCalendarDefaults")
+CALENDAR_TABLES = (
+    "SchemaVersion",
+    "WorkbenchEntityRefs",
+    "Machines",
+    "Operators",
+    "MachineDowntimes",
+    "WorkCalendar",
+    "OperatorCalendar",
+    "WorkbenchOperatorProfiles",
+    "WorkbenchShiftProfiles",
+    "WorkbenchShiftPatternDays",
+    "WorkbenchCalendarDefaults",
+)
 
 
 def archived_calendar_tables(archive):
@@ -99,8 +109,14 @@ def _aggregate(days, basis, source, projection: Optional[WindowProjection], *, d
     included) with, only when every day is known, the window's ``windows``."""
     known = sum(day["state"] == "available" for day in days)
     complete = known == len(days)
-    result = {"state": "available" if complete else "partial" if known else "unavailable", "basis": basis,
-              "days": days, "known_days": known, "unknown_days": len(days) - known, "source": source}
+    result = {
+        "state": "available" if complete else "partial" if known else "unavailable",
+        "basis": basis,
+        "days": days,
+        "known_days": known,
+        "unknown_days": len(days) - known,
+        "source": source,
+    }
     if detailed:
         known_windows = [window for day in days for window in day["known_windows"]]
         result.update(windows=known_windows if complete else None, known_windows=known_windows)
@@ -170,18 +186,32 @@ class ArchivedCalendarHandle:
                 for day in projection.days:
                     fields = {**_day_fields(day, basis, detailed=detailed), "status": status}
                     if day.known and detailed:
-                        fields.update(downtime_scope_hours=us_to_hours(day.downtime_scope_us),
-                                      downtime_available_hours=us_to_hours(day.downtime_available_us),
-                                      downtime_windows=[{"start": us_to_datetime(low), "end": us_to_datetime(high)}
-                                                        for low, high in day.downtimes])
+                        fields.update(
+                            downtime_scope_hours=us_to_hours(day.downtime_scope_us),
+                            downtime_available_hours=us_to_hours(day.downtime_available_us),
+                            downtime_windows=[
+                                {"start": us_to_datetime(low), "end": us_to_datetime(high)}
+                                for low, high in day.downtimes
+                            ],
+                        )
                     days.append({**fields, **owner.day_place(day.start_us, day.end_us)})
-            calendars.append((resource, {**_aggregate(days, basis, owner.source, projection, detailed=detailed),
-                                         "resource_ref": ref, "resource_type": kind}))
+            calendars.append(
+                (
+                    resource,
+                    {
+                        **_aggregate(days, basis, owner.source, projection, detailed=detailed),
+                        "resource_ref": ref,
+                        "resource_type": kind,
+                    },
+                )
+            )
         global_calendar = None
         if self.global_handle is not None:
             projection = result.projection(self.global_handle)
-            days = [{**_day_fields(day, "global_calendar", detailed=detailed), **owner.day_place(day.start_us, day.end_us)}
-                    for day in projection.days]
+            days = [
+                {**_day_fields(day, "global_calendar", detailed=detailed), **owner.day_place(day.start_us, day.end_us)}
+                for day in projection.days
+            ]
             global_calendar = _aggregate(days, "global_calendar", owner.source, projection, detailed=detailed)
         return ArchivedProjection(calendars, global_calendar)
 
@@ -195,8 +225,14 @@ class ArchivedCalendar:
     capacity and its ``windows`` remain unknown.
     """
 
-    def __init__(self, tables, *, source_ref=None, coverage: Optional[Tuple[datetime, datetime]] = None,
-                 metadata_basis="saved_archive"):
+    def __init__(
+        self,
+        tables,
+        *,
+        source_ref=None,
+        coverage: Optional[Tuple[datetime, datetime]] = None,
+        metadata_basis="saved_archive",
+    ):
         coverage = _bounds(*coverage) if coverage is not None else None
         self.source = {
             "source_ref": source_ref,
@@ -209,22 +245,29 @@ class ArchivedCalendar:
         }
         # 身份表只有有效身份：归档与当前事务读取都出自已绑定活跃闭包的捕获（``bind_scope``），看板适配器只列它读到的有效身份。
         self.bindings = {(row["kind"], row["ref"]): row["entity_key"] for row in tables["WorkbenchEntityRefs"]}
-        self.records = {kind: {row[kind + "_id"]: row for row in tables[name]}
-                        for kind, name in (("machine", "Machines"), ("operator", "Operators"))}
+        self.records = {
+            kind: {row[kind + "_id"]: row for row in tables[name]}
+            for kind, name in (("machine", "Machines"), ("operator", "Operators"))
+        }
         # 日历行在编码日历上下文时一处定型：坏时段响亮失败，记的日期不是日子的行不作用于任何一天（``CalendarContextEncoder``）。
         # 归档准入（production_capture.validate_production_archive）负责结构、列集、行宽与修订，班次轮换日偏移等字段值域
         # 由表 CHECK 约束在写侧保证、原值在读快照捕获。
-        self._encoder = CalendarContextEncoder(CalendarRows(
-            defaults=tables["WorkbenchCalendarDefaults"],
-            global_days=tables["WorkCalendar"],
-            personal_days=tables["OperatorCalendar"],
-            operator_shifts={row["operator_id"]: row["shift_profile_id"] for row in tables["WorkbenchOperatorProfiles"]},
-            shift_profiles={row["profile_id"]: row for row in tables["WorkbenchShiftProfiles"]},
-            shift_patterns=tables["WorkbenchShiftPatternDays"],
-            machines=self.records["machine"],
-            operators=self.records["operator"],
-            downtimes=tables["MachineDowntimes"],
-        ), PeriodFactsCache())
+        self._encoder = CalendarContextEncoder(
+            CalendarRows(
+                defaults=tables["WorkbenchCalendarDefaults"],
+                global_days=tables["WorkCalendar"],
+                personal_days=tables["OperatorCalendar"],
+                operator_shifts={
+                    row["operator_id"]: row["shift_profile_id"] for row in tables["WorkbenchOperatorProfiles"]
+                },
+                shift_profiles={row["profile_id"]: row for row in tables["WorkbenchShiftProfiles"]},
+                shift_patterns=tables["WorkbenchShiftPatternDays"],
+                machines=self.records["machine"],
+                operators=self.records["operator"],
+                downtimes=tables["MachineDowntimes"],
+            ),
+            PeriodFactsCache(),
+        )
 
     def calendar_encoder(self) -> CalendarContextEncoder:
         """The calendar context of a frame whose directory is this archive's entity keys: one encoder for every frame
@@ -233,41 +276,71 @@ class ArchivedCalendar:
 
     def _present(self, resource) -> bool:
         kind, saved_id = resource["kind"], resource["saved_id"]
-        return (saved_id is not None and self.bindings.get((kind, resource["ref"])) == saved_id
-                and saved_id in self.records[kind])
+        return (
+            saved_id is not None
+            and self.bindings.get((kind, resource["ref"])) == saved_id
+            and saved_id in self.records[kind]
+        )
 
     def frame_keys(self, resources) -> Tuple[List[str], List[str]]:
         """The machine and operator entity keys a frame must list for ``contribute`` of ``resources``."""
         present = [resource for resource in resources if self._present(resource)]
-        return ([resource["saved_id"] for resource in present if resource["kind"] == "machine"],
-                [resource["saved_id"] for resource in present if resource["kind"] == "operator"])
+        return (
+            [resource["saved_id"] for resource in present if resource["kind"] == "machine"],
+            [resource["saved_id"] for resource in present if resource["kind"] == "operator"],
+        )
 
     def missing_day(self, resource, *, detailed: bool) -> Dict[str, Any]:
         """A natural day of a resource the archive cannot project: its saved identity or its record is missing."""
         kind, basis = resource["kind"], BASES[resource["kind"]]
         if resource["saved_id"] is None or self.bindings.get((kind, resource["ref"])) != resource["saved_id"]:
-            return _unknown_day(basis, "resource_missing", detailed=detailed,
-                                missing_fact="WorkbenchEntityRefs." + kind, resource_ref=resource["ref"])
+            return _unknown_day(
+                basis,
+                "resource_missing",
+                detailed=detailed,
+                missing_fact="WorkbenchEntityRefs." + kind,
+                resource_ref=resource["ref"],
+            )
         return _unknown_day(basis, "resource_missing", detailed=detailed)
 
     def day_place(self, low: int, high: int) -> Dict[str, Any]:
-        return {"date": us_to_datetime(low).date().isoformat(), "start": us_to_datetime(low),
-                "end": us_to_datetime(high), "source": self.source}
+        return {
+            "date": us_to_datetime(low).date().isoformat(),
+            "start": us_to_datetime(low),
+            "end": us_to_datetime(high),
+            "source": self.source,
+        }
 
-    def contribute(self, days: CalendarDayQueries, resources: Sequence[Mapping[str, Any]], start: datetime,
-                   end: datetime, *, include_global: bool) -> ArchivedCalendarHandle:
+    def contribute(
+        self,
+        days: CalendarDayQueries,
+        resources: Sequence[Mapping[str, Any]],
+        start: datetime,
+        end: datetime,
+        *,
+        include_global: bool,
+    ) -> ArchivedCalendarHandle:
         """Register ``resources`` (and the global calendar when ``include_global``) over ``[start, end)`` in the frame
         of ``days``; the frame's directory must hold ``frame_keys(resources)`` and its calendar must be this archive's
         ``calendar_encoder()``. What the calendars read carry is the frame's ``days.submit(need_pieces=...)``."""
         low, high = _bounds(start, end)
         bounds = (datetime_to_us(low), datetime_to_us(high))
-        handles = [days.projection(resource["kind"], resource["saved_id"], *bounds) if self._present(resource) else None
-                   for resource in resources]
+        handles = [
+            days.projection(resource["kind"], resource["saved_id"], *bounds) if self._present(resource) else None
+            for resource in resources
+        ]
         global_handle = days.projection("global", None, *bounds) if include_global else None
         return ArchivedCalendarHandle(self, resources, handles, global_handle, bounds)
 
-    def project(self, resources: Sequence[Mapping[str, Any]], start: datetime, end: datetime, *,
-                include_global: bool = False, need_pieces: bool = True) -> ArchivedProjection:
+    def project(
+        self,
+        resources: Sequence[Mapping[str, Any]],
+        start: datetime,
+        end: datetime,
+        *,
+        include_global: bool = False,
+        need_pieces: bool = True,
+    ) -> ArchivedProjection:
         """``resources`` over ``[start, end)`` in a frame of their own: one kernel call, none when nothing needs one.
         ``need_pieces`` asks for the measures and windows (see the module doc); a reader of day states only passes
         False."""
@@ -284,7 +357,9 @@ class ArchivedCalendar:
 def _public_window(row):
     """班次窗口对外：起止写成本地时刻文本，效率按比值给出（``bp_to_ratio``）。"""
     public = {key: value for key, value in row.items() if key != "efficiency_bp"}
-    public.update(start=row["start"].isoformat(), end=row["end"].isoformat(), efficiency=bp_to_ratio(row["efficiency_bp"]))
+    public.update(
+        start=row["start"].isoformat(), end=row["end"].isoformat(), efficiency=bp_to_ratio(row["efficiency_bp"])
+    )
     return public
 
 
@@ -295,11 +370,16 @@ def public_archived_calendar(calendar: Dict[str, Any]) -> Dict[str, Any]:
     days = []
     downtime: List[Tuple[datetime, datetime]] = []
     for day in calendar["days"]:
-        public = dict(day, start=day["start"].isoformat(), end=day["end"].isoformat(),
-                      known_windows=[_public_window(row) for row in day["known_windows"]])
+        public = dict(
+            day,
+            start=day["start"].isoformat(),
+            end=day["end"].isoformat(),
+            known_windows=[_public_window(row) for row in day["known_windows"]],
+        )
         if day["state"] == "available":
-            public["downtime_windows"] = [{"start": row["start"].isoformat(), "end": row["end"].isoformat()}
-                                          for row in day["downtime_windows"]]
+            public["downtime_windows"] = [
+                {"start": row["start"].isoformat(), "end": row["end"].isoformat()} for row in day["downtime_windows"]
+            ]
             for row in day["downtime_windows"]:
                 if downtime and downtime[-1][1] == row["start"]:
                     downtime[-1] = (downtime[-1][0], row["end"])

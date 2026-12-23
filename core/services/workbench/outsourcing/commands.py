@@ -34,9 +34,13 @@ def _require_one_period(ledger_scope, execution, members):
         return None
     dependencies = ReportDependencies(ledger_scope, {})
     if not set(members[1:]) <= set(dependencies.cycle_peers(execution["operations"][members[0]])):
-        reject("这几道工序在工艺上有先后，不能共用同一段时间，不能同步生成完工报工。"
-               "请取消勾选只登记物流，再到「现场记录」按实际情况分别补报。",
-               "constraint_conflict", 409, fields=("sync_production_report",))
+        reject(
+            "这几道工序在工艺上有先后，不能共用同一段时间，不能同步生成完工报工。"
+            "请取消勾选只登记物流，再到「现场记录」按实际情况分别补报。",
+            "constraint_conflict",
+            409,
+            fields=("sync_production_report",),
+        )
     return dependencies
 
 
@@ -77,8 +81,9 @@ class WorkbenchOutsourcingCommandService:
                 "latest_fact_ref": None if previous is None else previous["fact_ref"],
             }
             if synced:
-                snapshot["execution"] = {op: self.reports.ledger.fact_snapshot(execution, op)
-                                         for op in target["operation_refs"]}
+                snapshot["execution"] = {
+                    op: self.reports.ledger.fact_snapshot(execution, op) for op in target["operation_refs"]
+                }
             if ticket is not None:
                 ticket.confirm(snapshot)
             sources.validate_target_rules(target, source["supplier"], source["operations"], new_registration=creating)
@@ -129,10 +134,16 @@ class WorkbenchOutsourcingCommandService:
         keeps the shared report preparation's code and message and points at the sync choice, so the form can offer
         recording the logistics only."""
         members = target["operation_refs"]
-        report = {"actual_start": record.report_start, "actual_end": record.arrival_at,
-                  "completed_quantity": record.arrival_quantity, "declared_operator": payload["declared_operator"]}
-        items = normalize_items([{"action": "create", "ref": _task_ref(execution, op), "payload": report}
-                                 for op in members], parsed_times=parsed_times)
+        report = {
+            "actual_start": record.report_start,
+            "actual_end": record.arrival_at,
+            "completed_quantity": record.arrival_quantity,
+            "declared_operator": payload["declared_operator"],
+        }
+        items = normalize_items(
+            [{"action": "create", "ref": _task_ref(execution, op), "payload": report} for op in members],
+            parsed_times=parsed_times,
+        )
         try:
             return self.reports.prepare_loaded_batch(
                 ledger_scope,
@@ -170,9 +181,7 @@ class WorkbenchOutsourcingCommandService:
                 "production_reports": [] if prepared["reports"] is None else prepared["reports"].rows,
                 "input": normalized,
                 "can_confirm": True,
-                "write_context": self.context_factory(
-                    prepared["subject"], ["confirm"], prepared["snapshot"]
-                ),
+                "write_context": self.context_factory(prepared["subject"], ["confirm"], prepared["snapshot"]),
             }
 
     def execute(self, payload, *, request_key, admit_context):
@@ -218,8 +227,11 @@ class WorkbenchOutsourcingCommandService:
                 now=now_text,
             )
             reports = prepared["reports"]
-            report_rows = [] if reports is None else commit_prepared_reports(
-                self.conn, reports, request_key=request_key, now=now)["rows"]
+            report_rows = (
+                []
+                if reports is None
+                else commit_prepared_reports(self.conn, reports, request_key=request_key, now=now)["rows"]
+            )
             record = prepared["record"]
             return WorkbenchCommandOutcome(
                 "committed",

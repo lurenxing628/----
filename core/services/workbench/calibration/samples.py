@@ -81,7 +81,10 @@ def _lineage_reasons(lineage, template, *, has_reports: bool, operation_source: 
     reasons = []
     if lineage is None:
         reasons.append(
-            issue("template_lineage_missing", "这条报工记录没有记下它是按哪道模板工序、哪个版本建的；同零件或同工序号不算对得上。")
+            issue(
+                "template_lineage_missing",
+                "这条报工记录没有记下它是按哪道模板工序、哪个版本建的；同零件或同工序号不算对得上。",
+            )
         )
     elif lineage.template_revision != template.revision:
         reasons.append(issue("template_revision_mismatch", "来源模板的版本和当前版本不同，不能混用。"))
@@ -216,9 +219,7 @@ def ensure_sample_reports(sample, *, report_histories):
             {
                 **report.to_dict(),
                 "processing_hours_applicable": hours_applicable,
-                "correction_history": execution_projection.validated_correction_history(
-                    histories[report.report_ref]
-                ),
+                "correction_history": execution_projection.validated_correction_history(histories[report.report_ref]),
             }
             for report in reports
         ]
@@ -265,9 +266,7 @@ def review_state_sample(
     known_qty = row["known_completed_quantity"]
     unknown_qty = row["unknown_quantity_count"]
     target: int = target_quantity(row["piece_id"], row["batch_quantity"])[1]
-    records_complete = bool(
-        row["external_complete_flag"] if source == "external" else row["internal_complete_flag"]
-    )
+    records_complete = bool(row["external_complete_flag"] if source == "external" else row["internal_complete_flag"])
     execution_state = execution_projection.classify_execution_state(
         has_reports=active_count > 0,
         target_quantity=target,

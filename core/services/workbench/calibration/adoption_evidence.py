@@ -48,14 +48,9 @@ def build_evidence(facts: EvidenceFacts) -> CalibrationAdoptionEvidence:
         template_snapshot=cal.template_snapshot,
         sample_revisions=cal.sample_revisions,
     )
-    selected = {
-        sample["sample_ref"]: sample
-        for sample in cal.linked_samples
-        if sample["selected"]
-    }
+    selected = {sample["sample_ref"]: sample for sample in cal.linked_samples if sample["selected"]}
     samples = [
-        ensure_sample_reports(selected[ref], report_histories=report_histories)
-        for ref in cal.suggestion.sample_refs
+        ensure_sample_reports(selected[ref], report_histories=report_histories) for ref in cal.suggestion.sample_refs
     ]
     binding = {
         "schema_version": 2,
@@ -77,5 +72,7 @@ def build_evidence(facts: EvidenceFacts) -> CalibrationAdoptionEvidence:
     )
     encoded = evidence.audit_document()
     if len(encoded.encode("utf-8")) > MAX_EVIDENCE_BYTES:
-        raise WorkbenchCommandRejected("query_too_large", "采用依据超过 8 MB，系统没有截断完工记录，请缩小范围后重试。", 413)
+        raise WorkbenchCommandRejected(
+            "query_too_large", "采用依据超过 8 MB，系统没有截断完工记录，请缩小范围后重试。", 413
+        )
     return evidence

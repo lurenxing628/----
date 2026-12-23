@@ -40,10 +40,16 @@ def resource_action_policy(
 
 def permission_rows(state):
     machines = {item["identity"]["entity_key"]: item for item in state["authorized_machines"]}
-    return [{"machine_ref": machines[row["machine_id"]]["identity"]["ref"],
-             "business_code": row["machine_id"], "label": machines[row["machine_id"]]["record"]["name"],
-             "skill_level": row["skill_level"], "is_primary": row["is_primary"]}
-            for row in state["machine_authorizations"]]
+    return [
+        {
+            "machine_ref": machines[row["machine_id"]]["identity"]["ref"],
+            "business_code": row["machine_id"],
+            "label": machines[row["machine_id"]]["record"]["name"],
+            "skill_level": row["skill_level"],
+            "is_primary": row["is_primary"],
+        }
+        for row in state["machine_authorizations"]
+    ]
 
 
 def _related(value):
@@ -61,15 +67,25 @@ def _related(value):
 def project_resource(kind, identity, state, *, availability=None):
     raw = state["supplier"] if kind == "supplier" else state["record"]
     profile = raw["profile"] if kind == "supplier" else state.get("profile")
-    entity = {"ref": identity.ref, "business_code": identity.entity_key, "label": raw["name"],
-              "status": public_resource_status(kind, raw.get("status"), profile),
-              "fields": {"remark": raw.get("remark")}, "relationships": {}}
+    entity = {
+        "ref": identity.ref,
+        "business_code": identity.entity_key,
+        "label": raw["name"],
+        "status": public_resource_status(kind, raw.get("status"), profile),
+        "fields": {"remark": raw.get("remark")},
+        "relationships": {},
+    }
     if kind not in ("machine_group", "shift_profile"):
         entity["issues"] = []
     if kind == "supplier":
         return _supplier(entity, raw)
-    {"op_type": _op_type, "machine": _machine, "operator": _operator,
-     "machine_group": _machine_group, "shift_profile": _shift_profile}[kind](entity, raw, state)
+    {
+        "op_type": _op_type,
+        "machine": _machine,
+        "operator": _operator,
+        "machine_group": _machine_group,
+        "shift_profile": _shift_profile,
+    }[kind](entity, raw, state)
     if availability is not None:
         entity["availability"] = availability
     return entity
@@ -97,14 +113,17 @@ def _operator(entity, raw, state):
     relations["counts"] = state["dependencies"]
     relations["skills"] = [_related(item) for item in state["skill_types"]]
     relations["skill_refs"] = [item["ref"] for item in relations["skills"]]
-    relations["skills_declared"] = skills_are_declared(state["profile"]["skills_declared"] if state["profile"] else None,
-                                                       bool(state["skills"]))
+    relations["skills_declared"] = skills_are_declared(
+        state["profile"]["skills_declared"] if state["profile"] else None, bool(state["skills"])
+    )
     relations["shift_profile"] = None if state["shift"] is None else _related(state["shift"])
     relations["shift_profile_ref"] = None if state["shift"] is None else relations["shift_profile"]["ref"]
     relations["machine_authorization_count"] = len(state["machine_authorizations"])
     relations["machine_permissions"] = permission_rows(state)
     if relations["skills_declared"] and not relations["skill_refs"]:
-        entity["issues"].append({"code": "skills_empty", "message": "这个人的技能登记是空的，现在没有任何自制工种资格。"})
+        entity["issues"].append(
+            {"code": "skills_empty", "message": "这个人的技能登记是空的，现在没有任何自制工种资格。"}
+        )
     if not state["machine_authorizations"]:
         entity["issues"].append({"code": "machine_authorization_missing", "message": "请在人员详情中设置可操作设备。"})
 
@@ -122,7 +141,5 @@ def _shift_profile(entity, raw, state):
 def _supplier(entity, raw):
     entity["fields"]["default_days"] = us_to_days(raw["default_ext_us"])
     refs = [_related(item) for item in raw["op_types"]]
-    entity["relationships"] = {"op_types": refs, "op_type_refs": [row["ref"] for row in refs],
-                                "counts": raw["counts"]}
+    entity["relationships"] = {"op_types": refs, "op_type_refs": [row["ref"] for row in refs], "counts": raw["counts"]}
     return entity
-

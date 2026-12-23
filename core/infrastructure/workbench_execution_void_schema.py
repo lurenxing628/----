@@ -10,7 +10,9 @@ def execution_void_objects():
             report_ref TEXT NOT NULL UNIQUE,
             original_revision_ref TEXT NOT NULL UNIQUE,
             reason TEXT NOT NULL CHECK(length(trim(reason)) BETWEEN 1 AND 2000),
-            local_operator TEXT NOT NULL """ + nonblank_text_check("local_operator") + """,
+            local_operator TEXT NOT NULL """
+        + nonblank_text_check("local_operator")
+        + """,
             declared_operator TEXT NOT NULL, recorded_at TEXT NOT NULL,
             request_key TEXT NOT NULL UNIQUE,
             FOREIGN KEY(report_ref) REFERENCES WorkbenchProductionReports(report_ref),
@@ -29,6 +31,11 @@ def execution_void_objects():
     }
     for event in ("update", "delete"):
         name = "wb_execution_voids_no_" + event
-        objects[name] = ("CREATE TRIGGER " + name + " BEFORE " + event.upper() +
-                         " ON WorkbenchProductionReportVoids BEGIN SELECT RAISE(ABORT, 'execution ledger is append-only'); END")
+        objects[name] = (
+            "CREATE TRIGGER "
+            + name
+            + " BEFORE "
+            + event.upper()
+            + " ON WorkbenchProductionReportVoids BEGIN SELECT RAISE(ABORT, 'execution ledger is append-only'); END"
+        )
     return objects

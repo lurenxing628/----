@@ -65,7 +65,9 @@ def number_cell(value, unit="", *, missing="未知"):
     if value is None:
         return TableCell(canonical_json({"type": "number", "value": None}), missing, (0, 0))
     if not is_exact_finite_number(value):
-        raise WorkbenchCommandRejected("storage_failure", "这个格子里存的数字不合法，没有显示成 0。请到资料总览核对后重试。", 500)
+        raise WorkbenchCommandRejected(
+            "storage_failure", "这个格子里存的数字不合法，没有显示成 0。请到资料总览核对后重试。", 500
+        )
     return _formatted_number_cell(value, number_text(value), unit)
 
 
@@ -87,7 +89,9 @@ def key_label(key: str, *, missing: str) -> str:
 
 def relation_cell(labels, *, missing=EMPTY_RELATION_LABEL):
     values = sorted(text_key(label) for label in labels)
-    return TableCell(canonical_json({"type": "relations", "value": values}), "、".join(values) or missing, (1, tuple(values)))
+    return TableCell(
+        canonical_json({"type": "relations", "value": values}), "、".join(values) or missing, (1, tuple(values))
+    )
 
 
 def status_cell(kind, status):

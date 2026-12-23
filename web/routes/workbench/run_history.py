@@ -23,12 +23,21 @@ def _integer(name: str, default: str) -> int:
 @api_endpoint
 def run_history_list():
     allowed = ("page", "size", "state", "accepted_from", "accepted_to", "sort", "order", "snapshot_ref")
-    single_value_arguments(allowed, message="排产记录的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。")
-    scope = RunHistoryScope(state=request.args.get("state", "all"), accepted_from=request.args.get("accepted_from"),
-        accepted_to=request.args.get("accepted_to"), sort=request.args.get("sort", "accepted_at"),
-        order=request.args.get("order", "desc"), page=_integer("page", "1"), size=_integer("size", "20"))
+    single_value_arguments(
+        allowed, message="排产记录的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。"
+    )
+    scope = RunHistoryScope(
+        state=request.args.get("state", "all"),
+        accepted_from=request.args.get("accepted_from"),
+        accepted_to=request.args.get("accepted_to"),
+        sort=request.args.get("sort", "accepted_at"),
+        order=request.args.get("order", "desc"),
+        page=_integer("page", "1"),
+        size=_integer("size", "20"),
+    )
     data, snapshot = WorkbenchRunHistoryQueryService(g.db).catalog_for_snapshot(
-        scope, bind_snapshot=snapshot_binder(request.args.get("snapshot_ref")))
+        scope, bind_snapshot=snapshot_binder(request.args.get("snapshot_ref"))
+    )
     return query_success(data, snapshot)
 
 

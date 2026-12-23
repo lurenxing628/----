@@ -24,8 +24,14 @@ from .version_archive import NO_VERSION_ARCHIVE, VersionArchive
 OccupiedSegmentTuple = Tuple[datetime, datetime, Dict[str, str], Dict[str, str]]
 
 # The key column each archived table besides ``BatchOperations`` is read by.
-TABLE_KEYS = {"Batches": "batch_id", "Parts": "part_no", "Machines": "machine_id",
-              "Operators": "operator_id", "Suppliers": "supplier_id", "OpTypes": "op_type_id"}
+TABLE_KEYS = {
+    "Batches": "batch_id",
+    "Parts": "part_no",
+    "Machines": "machine_id",
+    "Operators": "operator_id",
+    "Suppliers": "supplier_id",
+    "OpTypes": "op_type_id",
+}
 
 
 def operation_type_ref(refs, type_id) -> Optional[str]:
@@ -180,8 +186,10 @@ class GenerationFacts:
     def operation_refs_by_batch(self) -> Dict[str, FrozenSet[str]]:
         """Each archived batch's operations by permanent ref: every archived operation has its active ref."""
         refs = self.operation_refs
-        return {batch_id: frozenset(refs[op_id] for op_id in op_ids)
-                for batch_id, op_ids in self.operation_ids_by_batch.items()}
+        return {
+            batch_id: frozenset(refs[op_id] for op_id in op_ids)
+            for batch_id, op_ids in self.operation_ids_by_batch.items()
+        }
 
     @property
     def batch_ids_by_ref(self) -> Dict[str, str]:
@@ -321,7 +329,9 @@ class GenerationFacts:
         """A baseline version batch head's due date as published (``ScheduleVersionBatches``), parsed once for every
         official delivery and operation label of this source."""
         if batch_id not in self._baseline_batch_dues:
-            self._baseline_batch_dues[batch_id] = parse_stored_due_date(self.baseline_archive.batches[batch_id]["due_date"])
+            self._baseline_batch_dues[batch_id] = parse_stored_due_date(
+                self.baseline_archive.batches[batch_id]["due_date"]
+            )
         return self._baseline_batch_dues[batch_id]
 
     def operation_batch_ref(self, ref):
@@ -348,10 +358,19 @@ class GenerationFacts:
             else:
                 gaps.append(gap("quantity", "source_missing"))
             self._operation_labels[ref] = self._labels(
-                ref, op, self.entity_ref("batch", op["batch_id"]), batch, self.related("Parts", batch["part_no"])["part_name"],
-                self.operation_type_labels(op["op_type_id"]), quantity=quantity, batch_quantity=batch["quantity"],
-                supplier=self.assigned_resource("supplier", op["supplier_id"]), execution=execution, gaps=gaps,
-                due=self.admitted_batch_due(op["batch_id"]))
+                ref,
+                op,
+                self.entity_ref("batch", op["batch_id"]),
+                batch,
+                self.related("Parts", batch["part_no"])["part_name"],
+                self.operation_type_labels(op["op_type_id"]),
+                quantity=quantity,
+                batch_quantity=batch["quantity"],
+                supplier=self.assigned_resource("supplier", op["supplier_id"]),
+                execution=execution,
+                gaps=gaps,
+                due=self.admitted_batch_due(op["batch_id"]),
+            )
         return self._operation_labels[ref]
 
     def baseline_operation_labels(self, row):
@@ -363,29 +382,57 @@ class GenerationFacts:
         head = self.baseline_archive.batches[row["batch_id"]]
         gaps = []
         execution = self._execution_at_generation(row["operation_ref"], gaps)
-        return self._labels(row["operation_ref"], row, head["batch_ref"], head, head["part_name"],
-                            {"process_type_ref": row["op_type_ref"], "process_type_label": row["op_type_label"]},
-                            quantity=row["quantity"], batch_quantity=row["batch_quantity"],
-                            supplier=recorded_resource(row, "supplier"), execution=execution, gaps=gaps,
-                            due=self.baseline_batch_due(row["batch_id"]))
+        return self._labels(
+            row["operation_ref"],
+            row,
+            head["batch_ref"],
+            head,
+            head["part_name"],
+            {"process_type_ref": row["op_type_ref"], "process_type_label": row["op_type_label"]},
+            quantity=row["quantity"],
+            batch_quantity=row["batch_quantity"],
+            supplier=recorded_resource(row, "supplier"),
+            execution=execution,
+            gaps=gaps,
+            due=self.baseline_batch_due(row["batch_id"]),
+        )
 
     @staticmethod
-    def _labels(ref, op, batch_ref, batch, part_label, process_type, *, quantity, batch_quantity, supplier, execution,
-                gaps, due: DueDateRecord):
+    def _labels(
+        ref,
+        op,
+        batch_ref,
+        batch,
+        part_label,
+        process_type,
+        *,
+        quantity,
+        batch_quantity,
+        supplier,
+        execution,
+        gaps,
+        due: DueDateRecord,
+    ):
         """``op`` carries the operation's ``seq``, ``piece_id``, ``op_type_name`` and ``source`` and ``batch`` its batch's
         ``batch_id`` and ``due_date``, which ``due`` holds parsed; ``supplier`` is the operation's own (``None`` naming
         none), arranged or not; ``gaps`` already holds the execution's own."""
-        return {"operation_ref": ref, "batch_ref": batch_ref,
-                "batch_label": batch["batch_id"],
-                "part_label": part_label,
-                "sequence": op["seq"],
-                "process_label": op["op_type_name"],
-                "source": op["source"],
-                "supplier": supplier,
-                "piece_id": op["piece_id"], "quantity": quantity,
-                "batch_quantity": batch_quantity,
-                **_stored_date(due, batch["due_date"], gaps),
-                "execution_at_generation": execution, "data_gaps": gaps, **process_type}
+        return {
+            "operation_ref": ref,
+            "batch_ref": batch_ref,
+            "batch_label": batch["batch_id"],
+            "part_label": part_label,
+            "sequence": op["seq"],
+            "process_label": op["op_type_name"],
+            "source": op["source"],
+            "supplier": supplier,
+            "piece_id": op["piece_id"],
+            "quantity": quantity,
+            "batch_quantity": batch_quantity,
+            **_stored_date(due, batch["due_date"], gaps),
+            "execution_at_generation": execution,
+            "data_gaps": gaps,
+            **process_type,
+        }
 
     def _execution_at_generation(self, ref, gaps):
         """The execution row of ``ref`` with every projection field (``prepare_execution_projections`` admits a stored
@@ -395,10 +442,15 @@ class GenerationFacts:
         if row is None:
             gaps.append(gap("execution_at_generation", "source_missing"))
             return None
-        values = {key: number(row[key], "execution_at_generation." + key, gaps, integer=True)
-                  for key in ("target_quantity", "known_completed_quantity", "remaining_quantity")}
-        domains = {"execution_state": ("complete", "partial", "started", "unreported"),
-                   "data_quality": ("invalid", "incomplete", "complete"), "target_basis": ("piece", "batch")}
+        values = {
+            key: number(row[key], "execution_at_generation." + key, gaps, integer=True)
+            for key in ("target_quantity", "known_completed_quantity", "remaining_quantity")
+        }
+        domains = {
+            "execution_state": ("complete", "partial", "started", "unreported"),
+            "data_quality": ("invalid", "incomplete", "complete"),
+            "target_basis": ("piece", "batch"),
+        }
         for key, allowed in domains.items():
             value = row[key]
             values[key] = value if type(value) is str and value in allowed else None

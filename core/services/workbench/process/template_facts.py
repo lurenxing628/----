@@ -77,6 +77,11 @@ def workflow_facts(rows: ProcessRawFacts, suppliers: Mapping[str, List[Row]]) ->
     """Source rules and workflow of ``rows``' parts; ``suppliers`` holds the Suppliers, WorkbenchSupplierOpTypes
     and WorkbenchSupplierProfiles rows those rules read."""
     active = [op for op in rows.operations if op["status"] == "active"]
-    source_facts = TemplateSourceFacts(active, rows.groups, suppliers["Suppliers"],
-                                       suppliers["WorkbenchSupplierOpTypes"], suppliers["WorkbenchSupplierProfiles"])
+    source_facts = TemplateSourceFacts(
+        active,
+        rows.groups,
+        suppliers["Suppliers"],
+        suppliers["WorkbenchSupplierOpTypes"],
+        suppliers["WorkbenchSupplierProfiles"],
+    )
     return ProcessWorkflowFacts(parts=part_workflows(rows).parts, source_facts=source_facts)

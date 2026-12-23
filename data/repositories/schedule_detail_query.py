@@ -27,6 +27,7 @@ _COMMON_JOINS = (
     "LEFT JOIN Operators o ON o.operator_id = s.operator_id",
 )
 
+
 def build_schedule_detail_sql(
     *,
     where_clauses: Sequence[str],

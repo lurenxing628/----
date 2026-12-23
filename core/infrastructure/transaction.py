@@ -7,6 +7,7 @@ from typing import Dict, Iterator, Optional
 
 logger = logging.getLogger(__name__)
 
+
 class _TxLocal(threading.local):
     def __init__(self) -> None:
         self.depth_map: Dict[int, int] = {}

@@ -56,7 +56,9 @@ def refresh_scan_startup_baseline(repo_root: str, ledger: Dict[str, Any]) -> Dic
         existing = _find_existing_entry(complexity_existing, complexity_entry_key, key, "复杂度")
         if existing is not None:
             _reject_fixed_entry(existing, "复杂度")
-        startup_complexity.append(build_complexity_entry(item["path"], item["symbol"], item["current_value"], existing=existing))
+        startup_complexity.append(
+            build_complexity_entry(item["path"], item["symbol"], item["current_value"], existing=existing)
+        )
 
     _raise_silent_drifts(_fixed_silent_drifts(silent_existing, startup_silent_scan_entries))
     startup_silent = []
@@ -80,9 +82,7 @@ def refresh_scan_startup_baseline(repo_root: str, ledger: Dict[str, Any]) -> Dic
         + startup_complexity,
         "silent_fallback": {
             "scope": list(STARTUP_SCOPE_PATTERNS),
-            "entries": remove_entries_by_predicate(
-                silent_existing, lambda entry: is_startup_scope_path(entry["path"])
-            )
+            "entries": remove_entries_by_predicate(silent_existing, lambda entry: is_startup_scope_path(entry["path"]))
             + startup_silent,
         },
     }
@@ -138,7 +138,7 @@ def _silent_deletion_alignment(
     such groups are left to explicit review.
     """
     for index, item in enumerate(old_ordered):
-        if any(silent_entry_content_equal(item, other) for other in old_ordered[index + 1:]):
+        if any(silent_entry_content_equal(item, other) for other in old_ordered[index + 1 :]):
             return None
     aligned: Dict[str, Dict[str, Any]] = {}
     retired: Set[str] = set()
@@ -191,9 +191,7 @@ def _reject_fixed_entry(entry: Dict[str, Any], label: str) -> None:
 
 
 def _reject_fixed_tracked_entries_still_current(repo_root: str, ledger: Dict[str, Any]) -> None:
-    fixed_oversize_entries = [
-        entry for entry in ledger["oversize_allowlist"] if entry["status"] == "fixed"
-    ]
+    fixed_oversize_entries = [entry for entry in ledger["oversize_allowlist"] if entry["status"] == "fixed"]
     line_counts = _cached_file_line_counts(repo_root, [entry["path"] for entry in fixed_oversize_entries])
     for entry in fixed_oversize_entries:
         if line_counts[entry["path"]] > FILE_SIZE_LIMIT:
@@ -204,19 +202,19 @@ def _reject_fixed_tracked_entries_still_current(repo_root: str, ledger: Dict[str
         if complexity_entry_key(entry) in complexity_scan:
             _reject_fixed_entry(entry, "复杂度")
     silent_entries = ledger["silent_fallback"]["entries"]
-    fixed_silent_paths = _existing_ledger_paths(repo_root, [entry for entry in silent_entries if entry["status"] == "fixed"])
-    _raise_silent_drifts(_fixed_silent_drifts(silent_entries, architecture_silent_scan_entries(repo_root, fixed_silent_paths)))
+    fixed_silent_paths = _existing_ledger_paths(
+        repo_root, [entry for entry in silent_entries if entry["status"] == "fixed"]
+    )
+    _raise_silent_drifts(
+        _fixed_silent_drifts(silent_entries, architecture_silent_scan_entries(repo_root, fixed_silent_paths))
+    )
 
 
 def refresh_auto_fields(repo_root: str, ledger: Dict[str, Any]) -> Dict[str, Any]:
     oversize_entries = ledger["oversize_allowlist"]
     complexity_entries = ledger["complexity_allowlist"]
     silent_entries = ledger["silent_fallback"]["entries"]
-    accepted_entry_ids = {
-        entry_id
-        for risk in ledger["accepted_risks"]
-        for entry_id in risk["entry_ids"]
-    }
+    accepted_entry_ids = {entry_id for risk in ledger["accepted_risks"] for entry_id in risk["entry_ids"]}
 
     line_counts = _cached_file_line_counts(repo_root, [entry["path"] for entry in oversize_entries])
     refreshed_oversize = []
@@ -229,7 +227,9 @@ def refresh_auto_fields(repo_root: str, ledger: Dict[str, Any]) -> Dict[str, Any
         _reject_fixed_entry(entry, "超长文件")
         refreshed_oversize.append(build_oversize_entry(entry["path"], current_value, existing=entry))
 
-    complexity_scan = _cached_complexity_scan_map(repo_root, sorted({entry["path"] for entry in complexity_entries}), include_all=True)
+    complexity_scan = _cached_complexity_scan_map(
+        repo_root, sorted({entry["path"] for entry in complexity_entries}), include_all=True
+    )
     refreshed_complexity = []
     for entry in complexity_entries:
         key = complexity_entry_key(entry)
@@ -372,18 +372,26 @@ def _raise_silent_drifts(drifts: Sequence[_SilentDrift]) -> None:
     """按业务键稳定排序（同键保持检查顺序），截前 DRIFT_REPORT_LIMIT 条四段处方行一次报出。"""
     ordered = sorted(drifts, key=lambda drift: silent_entry_key(drift[0]))[:DRIFT_REPORT_LIMIT]
     if ordered:
-        raise QualityGateError("\n".join(
-            f"[SF-DRIFT] {entry['path']}:{entry['line_start']}｜事实：{kind}：{detail}"
-            f"｜源头修法：{_SILENT_DRIFT_PRESCRIPTIONS[kind][0]}｜禁止修法：{_SILENT_DRIFT_PRESCRIPTIONS[kind][1]}"
-            for entry, kind, detail in ordered
-        ))
+        raise QualityGateError(
+            "\n".join(
+                f"[SF-DRIFT] {entry['path']}:{entry['line_start']}｜事实：{kind}：{detail}"
+                f"｜源头修法：{_SILENT_DRIFT_PRESCRIPTIONS[kind][0]}｜禁止修法：{_SILENT_DRIFT_PRESCRIPTIONS[kind][1]}"
+                for entry, kind, detail in ordered
+            )
+        )
 
 
-def _fixed_silent_drifts(ledger_entries: Sequence[Dict[str, Any]], scan_entries: Sequence[Dict[str, Any]]) -> List[_SilentDrift]:
+def _fixed_silent_drifts(
+    ledger_entries: Sequence[Dict[str, Any]], scan_entries: Sequence[Dict[str, Any]]
+) -> List[_SilentDrift]:
     """台账标为 fixed 的条目所在函数（path + symbol）仍被当前扫描命中。"""
     scan_groups = {_silent_refresh_group_key(entry) for entry in scan_entries}
     return [
-        (entry, "fixed still in scan", f"治理台账把 {entry['id']} 标为 fixed，但函数 {entry['symbol']} 里仍有静默回退被当前扫描命中")
+        (
+            entry,
+            "fixed still in scan",
+            f"治理台账把 {entry['id']} 标为 fixed，但函数 {entry['symbol']} 里仍有静默回退被当前扫描命中",
+        )
         for entry in ledger_entries
         if entry["status"] == "fixed" and _silent_refresh_group_key(entry) in scan_groups
     ]
@@ -401,7 +409,9 @@ def reconcile_silent_entries(
     active_by_key = {silent_entry_key(entry): entry for entry in ledger_entries if entry["status"] != "fixed"}
     drifts = _fixed_silent_drifts(ledger_entries, scan_entries)
     for key in scan_by_key.keys() - active_by_key.keys():
-        drifts.append((scan_by_key[key], "missing_in_ledger", f"当前扫描出的静默回退 {scan_by_key[key]['id']} 没有登记在治理台账"))
+        drifts.append(
+            (scan_by_key[key], "missing_in_ledger", f"当前扫描出的静默回退 {scan_by_key[key]['id']} 没有登记在治理台账")
+        )
     for key, stored in active_by_key.items():
         current = scan_by_key.get(key)
         if current is None:
@@ -409,10 +419,13 @@ def reconcile_silent_entries(
         elif not silent_entry_content_equal(current, stored):
             drifts.append((current, "handler content drift", f"{stored['id']} 的处理器内容与台账登记不一致"))
         elif current["fallback_kind"] != stored["fallback_kind"]:
-            drifts.append((
-                current, "fallback_kind drift",
-                f"{stored['id']} 当前分类为 {current['fallback_kind']}，台账登记为 {stored['fallback_kind']}",
-            ))
+            drifts.append(
+                (
+                    current,
+                    "fallback_kind drift",
+                    f"{stored['id']} 当前分类为 {current['fallback_kind']}，台账登记为 {stored['fallback_kind']}",
+                )
+            )
     _raise_silent_drifts(drifts)
 
 

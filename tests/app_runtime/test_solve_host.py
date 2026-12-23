@@ -320,9 +320,7 @@ def test_external_kill_of_the_solve_is_a_protocol_error(log_dir, launched):
 def test_half_frame_then_clean_exit_is_a_protocol_error(tmp_path, monkeypatch, log_dir):
     """内核写到一帧中途就退出（哪怕退出码是 0）：不是交付，是协议错。"""
     fake = tmp_path / "half-frame-solver"
-    header = struct.pack(
-        "<QBBHIII", wire.WIRE_SCHEMA_HASH, wire.FRAME_SOLVE_PROGRESS, wire.CMD_SOLVE, 0, 1, 12, 0
-    )
+    header = struct.pack("<QBBHIII", wire.WIRE_SCHEMA_HASH, wire.FRAME_SOLVE_PROGRESS, wire.CMD_SOLVE, 0, 1, 12, 0)
     fake.write_text(
         f"#!{sys.executable} -I\n"
         "import struct, sys\n"
@@ -390,7 +388,7 @@ def _frames(data):
     """把一段 stdout 字节切成完整响应帧的帧类型序列（末尾不完整的半帧不计）。"""
     kinds, offset = [], 0
     while offset + wire.RESPONSE_HEADER_SIZE <= len(data):
-        header = wire.decode_response_header(data[offset:offset + wire.RESPONSE_HEADER_SIZE])
+        header = wire.decode_response_header(data[offset : offset + wire.RESPONSE_HEADER_SIZE])
         end = offset + wire.RESPONSE_HEADER_SIZE + header.det_len + header.obs_len
         if end > len(data):
             break
@@ -416,7 +414,10 @@ def test_solver_exits_70_at_once_when_the_parent_closes_stdin_mid_solve(solver_e
         write_all(child.stdin, wire.encode_request_header(wire.CMD_SOLVE, 1, len(body)) + body)
         header = wire.decode_response_header(read_exact(child.stdout, wire.RESPONSE_HEADER_SIZE))
         assert (header.frame_kind, header.command_id, header.request_seq, header.obs_len) == (
-            wire.FRAME_SOLVE_PROGRESS, wire.CMD_SOLVE, 1, 0
+            wire.FRAME_SOLVE_PROGRESS,
+            wire.CMD_SOLVE,
+            1,
+            0,
         )
         progress = wire.decode_solve_progress(read_exact(child.stdout, header.det_len))
         assert progress.completed_decodes < progress.total_budget_decodes, progress

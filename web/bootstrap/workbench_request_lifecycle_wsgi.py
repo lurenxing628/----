@@ -24,8 +24,9 @@ def stopping_response():
         response = failure("request_lifecycle_stopping", message, 503)
         response.headers[MAINTENANCE_ADMISSION_HEADER] = MAINTENANCE_ADMISSION_REJECTED
         return response
-    return Response(message, status=503, content_type="text/plain; charset=utf-8",
-                    headers={"Cache-Control": "no-store"})
+    return Response(
+        message, status=503, content_type="text/plain; charset=utf-8", headers={"Cache-Control": "no-store"}
+    )
 
 
 class RequestIterable:

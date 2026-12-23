@@ -5,7 +5,6 @@ from typing import Any, Dict
 _FIELD_LABELS: Dict[str, str] = {
     "due_date": "交期",
     "unit_hours": "单件工时",
-
     "algo_mode": "计算模式",
     "auto_assign_enabled": "未指定设备或人员时，系统自动分配",
     "dispatch_mode": "派工方式",
@@ -20,7 +19,6 @@ _FIELD_LABELS: Dict[str, str] = {
     "ready_weight": "齐套权重",
     "sort_strategy": "排产策略",
     "search_depth_tier": "搜索深度",
-
     "batch_id": "批次号",
     "batch_ids": "批次",
     "affected_machine_id": "影响设备",

@@ -23,13 +23,26 @@ from .decision_source import AdmittedDecisionQuery
 
 def parse_resource_workspace_query(query):
     """Validate and normalize the saved resource-view query parameters before any run lookup."""
-    fields = ("resource_kind", "resource_ref", "pressure_filter", "sort", "order", "grain",
-              "pressure_threshold", "display_start", "display_end")
+    fields = (
+        "resource_kind",
+        "resource_ref",
+        "pressure_filter",
+        "sort",
+        "order",
+        "grain",
+        "pressure_threshold",
+        "display_start",
+        "display_end",
+    )
     admitted = admit_resource_filters("resources", **{key: query[key] for key in fields if key in query})
     filters = admitted.filters
     value = {key: filters[key] for key in fields if filters[key] is not None}
-    value.update(page=parse_page(query.get("page", 1)), size=parse_page(query.get("size", 20), size=True),
-                 heatmap_page=parse_page(query.get("heatmap_page", 1)), heatmap_size=parse_heatmap_size(query.get("heatmap_size", 7)))
+    value.update(
+        page=parse_page(query.get("page", 1)),
+        size=parse_page(query.get("size", 20), size=True),
+        heatmap_page=parse_page(query.get("heatmap_page", 1)),
+        heatmap_size=parse_heatmap_size(query.get("heatmap_size", 7)),
+    )
     return value, admitted
 
 
@@ -42,11 +55,11 @@ def normalize_saved_resource_view(
 ):
     """Drop only the same expired references and display range as storedQuery, reporting whether a token is invalidated."""
     resource_ref = saved_view.get("resource_ref")
-    drop_resource = resource_ref is not None and resource_ref not in source.scope["resource_refs"][saved_view["resource_kind"]]
-    win_start, win_end = source.window_bounds
-    drop_display = display_window is not None and (
-        display_window.start < win_start or display_window.end > win_end
+    drop_resource = (
+        resource_ref is not None and resource_ref not in source.scope["resource_refs"][saved_view["resource_kind"]]
     )
+    win_start, win_end = source.window_bounds
+    drop_display = display_window is not None and (display_window.start < win_start or display_window.end > win_end)
     if not drop_resource and not drop_display:
         return saved_view, display_window, resource_token, False
     value = dict(saved_view)
@@ -120,9 +133,7 @@ def load_resource_workspace(
         }
     )
     focus_window = (
-        (effective_display.start, effective_display.end)
-        if effective_display is not None
-        else source.window_bounds
+        (effective_display.start, effective_display.end) if effective_display is not None else source.window_bounds
     )
     view, error = None, None
     if source.selected is not None:
@@ -152,10 +163,18 @@ def load_resource_workspace(
                 else None
             )
             materialize_resource_details(source, working_filters, selected_resource)
-            resource = partial(resource_details, source, working_filters, view, selected_resource=selected_resource,
-                               page=effective["page"], size=effective["size"])
+            resource = partial(
+                resource_details,
+                source,
+                working_filters,
+                view,
+                selected_resource=selected_resource,
+                page=effective["page"],
+                size=effective["size"],
+            )
         except WorkbenchCommandRejected as exc:
             error = exc
     source.seal()
-    return ResourceWorkspaceLoad(effective, snapshot, resource_snapshot, dropped_token, error,
-                                 partial(decision_summary, source), resource)
+    return ResourceWorkspaceLoad(
+        effective, snapshot, resource_snapshot, dropped_token, error, partial(decision_summary, source), resource
+    )

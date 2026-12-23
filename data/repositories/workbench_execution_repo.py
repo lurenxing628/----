@@ -25,15 +25,12 @@ def in_use_schedule_row_sql(alias: str) -> str:
 
 
 # 给定工序在 plan_ref 这一版里仍在用的任务行（一版每道工序至多一行，``UNIQUE(version, operation_ref)``）；参数 (plan_ref, 工序编号 JSON)。
-_IN_USE_TASK_ROWS_SQL = (
-    """SELECT s.task_ref, h.plan_ref, s.operation_ref,
+_IN_USE_TASK_ROWS_SQL = """SELECT s.task_ref, h.plan_ref, s.operation_ref,
     s.op_id, s.version, s.id AS schedule_id, s.start_time, s.end_time, s.start_us, s.end_us,
     s.machine_id, s.operator_id, s.retention_reason
     FROM Schedule s
     JOIN ScheduleHistory h ON h.version=s.version
-    WHERE h.plan_ref=? AND s.operation_ref IN (SELECT value FROM json_each(?)) AND """
-    + in_use_schedule_row_sql("s")
-)
+    WHERE h.plan_ref=? AND s.operation_ref IN (SELECT value FROM json_each(?)) AND """ + in_use_schedule_row_sql("s")
 
 
 def closed_out_batches_sql(batch_where: str) -> str:
@@ -46,7 +43,9 @@ def closed_out_batches_sql(batch_where: str) -> str:
     记录核对。"""
     return (
         "SELECT sm.batch_id FROM (" + batch_execution_summary_sql(batch_where) + ") sm"
-        " WHERE sm.op_cnt = sm.done_cnt AND NOT EXISTS (" + ACTIVE_CHASSIS_BATCH_IDS_SQL + " AND v.batch_id = sm.batch_id)"
+        " WHERE sm.op_cnt = sm.done_cnt AND NOT EXISTS ("
+        + ACTIVE_CHASSIS_BATCH_IDS_SQL
+        + " AND v.batch_id = sm.batch_id)"
     )
 
 
@@ -215,9 +214,7 @@ class WorkbenchExecutionRepository(BaseRepository):
         )
         return {row["ref"] for row in rows}
 
-    def internal_operations_reported_since(
-        self, since: str, *, exclude_refs: Iterable[str], limit: int
-    ) -> List[str]:
+    def internal_operations_reported_since(self, since: str, *, exclude_refs: Iterable[str], limit: int) -> List[str]:
         """有效报工里实际完工为空或晚于 ``since``、且非外协的工序永久编号，按编号排序最多取 ``limit`` 条。
 
         两条子查询均走 ``idx_wb_exec_reports_active_end`` 部分覆盖索引；有报工的工序受外键与停用保护不可删除，

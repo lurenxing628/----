@@ -20,6 +20,7 @@ from core.shared.strict_json import Reject, load_strict_json
 def rejecter(message: str, code: str = "invalid_input", status: int = 400) -> Reject:
     def reject():
         raise WorkbenchCommandRejected(code, message, status)
+
     return reject
 
 
@@ -35,7 +36,9 @@ def read_upload_file(too_large: str) -> bytes:
     return content
 
 
-def read_upload_form(required: AbstractSet[str], *, optional: AbstractSet[str] = frozenset(), transport: str, shape: str):
+def read_upload_form(
+    required: AbstractSet[str], *, optional: AbstractSet[str] = frozenset(), transport: str, shape: str
+):
     """The multipart form around exactly one ``file``: every ``required`` key, any ``optional`` one, each once.
 
     URL arguments or a non-multipart body are rejected with ``transport`` before ``request.files`` is read,
@@ -43,22 +46,25 @@ def read_upload_form(required: AbstractSet[str], *, optional: AbstractSet[str] =
     """
     if request.args or request.mimetype != "multipart/form-data":
         rejecter(transport)()
-    if (set(request.files) != {"file"} or len(request.files.getlist("file")) != 1
-            or not keys_conform(request.form.to_dict(), required, optional)
-            or any(len(values) != 1 for values in request.form.listvalues())):
+    if (
+        set(request.files) != {"file"}
+        or len(request.files.getlist("file")) != 1
+        or not keys_conform(request.form.to_dict(), required, optional)
+        or any(len(values) != 1 for values in request.form.listvalues())
+    ):
         rejecter(shape)()
     return request.form
 
 
-def single_value_arguments(allowed: Iterable[str], *, required: Iterable[str] = (), message: str,
-                           status: int = 400) -> Dict[str, str]:
+def single_value_arguments(
+    allowed: Iterable[str], *, required: Iterable[str] = (), message: str, status: int = 400
+) -> Dict[str, str]:
     """The URL arguments, one value each: every ``required`` key and otherwise only ``allowed`` ones.
 
     Anything else, or any key given twice, is rejected with the route's ``message`` and ``status``.
     """
     arguments = request.args.to_dict()
-    if (not keys_conform(arguments, required, allowed)
-            or any(len(values) != 1 for values in request.args.listvalues())):
+    if not keys_conform(arguments, required, allowed) or any(len(values) != 1 for values in request.args.listvalues()):
         rejecter(message, status=status)()
     return arguments
 
@@ -95,13 +101,18 @@ def read_json_body(texts: BodyTexts, *, limit: Optional[Tuple[int, str]] = None)
         raw = get_input_stream(request.environ, max_content_length=maximum + 1).read(maximum + 1)
         if len(raw) > maximum:
             rejecter(too_large, "capacity_exceeded", 413)()
-    return load_strict_json(raw, on_malformed=rejecter(texts.malformed),
-                            on_duplicate=rejecter(texts.duplicate) if texts.duplicate is not None else None,
-                            expected=dict, on_unexpected=rejecter(texts.incomplete))
+    return load_strict_json(
+        raw,
+        on_malformed=rejecter(texts.malformed),
+        on_duplicate=rejecter(texts.duplicate) if texts.duplicate is not None else None,
+        expected=dict,
+        on_unexpected=rejecter(texts.incomplete),
+    )
 
 
-def command_body(texts: BodyTexts, *, stale: str, payload: str = "input",
-                 limit: Optional[Tuple[int, str]] = None) -> Dict[str, Any]:
+def command_body(
+    texts: BodyTexts, *, stale: str, payload: str = "input", limit: Optional[Tuple[int, str]] = None
+) -> Dict[str, Any]:
     """The command envelope: exactly ``request_key``, ``write_token`` and the entry's ``payload`` key.
 
     Only the envelope's structure is judged here. The write token must be a non-empty string (``stale`` otherwise).

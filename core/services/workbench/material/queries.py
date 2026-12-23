@@ -32,7 +32,9 @@ class MaterialReadRecord:
 
 
 def _filters(query: MaterialPageRequest):
-    return tuple((column, condition["mode"], tuple(condition["values"])) for column, condition in query.column_filters.items())
+    return tuple(
+        (column, condition["mode"], tuple(condition["values"])) for column, condition in query.column_filters.items()
+    )
 
 
 def _validate_ref(ref):
@@ -46,9 +48,15 @@ def _project(row: MaterialRow):
     if row.stock is None:
         issues.append({"code": "stock_unknown", "message": "库存数量还没填写。"})
     identity = WorkbenchEntityIdentity(row.ref, "material", raw["material_id"], raw["revision"], True)
-    entity = {"ref": identity.ref, "business_code": raw["material_id"], "label": raw["name"],
-              "status": raw["status"], "fields": {key: raw[key] for key in ("spec", "unit", "stock_qty", "remark")},
-              "relationships": {"batch_requirement_count": raw["requirement_count"]}, "issues": issues}
+    entity = {
+        "ref": identity.ref,
+        "business_code": raw["material_id"],
+        "label": raw["name"],
+        "status": raw["status"],
+        "fields": {key: raw[key] for key in ("spec", "unit", "stock_qty", "remark")},
+        "relationships": {"batch_requirement_count": raw["requirement_count"]},
+        "issues": issues,
+    }
     return MaterialReadRecord(identity, entity, {"identity": identity, "material": raw})
 
 
@@ -116,13 +124,17 @@ class MaterialFactScope:
         for ref in refs:
             identity = identities.get(ref)
             if identity is None or not identity.active or identity.kind != "material":
-                raise WorkbenchCommandRejected("entity_not_found", "这条物料已经不在了，请重新选择。请刷新后重新选择。", 404)
+                raise WorkbenchCommandRejected(
+                    "entity_not_found", "这条物料已经不在了，请重新选择。请刷新后重新选择。", 404
+                )
 
     def detail(self, ref) -> MaterialReadRecord:
         _validate_ref(ref)
         row = self.reader.repo.get_by_ref(ref)
         if row is None:
-            raise WorkbenchCommandRejected("entity_not_found", "这条物料已经不在了，请重新选择。请刷新后重新选择。", 404)
+            raise WorkbenchCommandRejected(
+                "entity_not_found", "这条物料已经不在了，请重新选择。请刷新后重新选择。", 404
+            )
         return self._record(self._checked(row))
 
     def selected_rows(self, refs):
@@ -169,9 +181,13 @@ class MaterialFactScope:
             offset = (query.number - 1) * query.size
             raw_rows = self.reader.repo.page_rows(query, order) if offset < total else []
             records = self._records_for([self._checked(row) for row in raw_rows])
-        page = {"number": query.number, "size": query.size, "total": total,
-                "pages": page_count(total, query.size),
-                "sort": [{"field": query.sort, "direction": query.direction}]}
+        page = {
+            "number": query.number,
+            "size": query.size,
+            "total": total,
+            "pages": page_count(total, query.size),
+            "sort": [{"field": query.sort, "direction": query.direction}],
+        }
         return records, page
 
     def table_index(self, query):
@@ -211,5 +227,7 @@ class WorkbenchMaterialQueryService:
         _validate_ref(ref)
         row = self.repo.get_by_ref(ref)
         if row is None:
-            raise WorkbenchCommandRejected("entity_not_found", "这条物料已经不在了，请重新选择。请刷新后重新选择。", 404)
+            raise WorkbenchCommandRejected(
+                "entity_not_found", "这条物料已经不在了，请重新选择。请刷新后重新选择。", 404
+            )
         return _project(material_row(row))

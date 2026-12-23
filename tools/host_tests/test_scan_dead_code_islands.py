@@ -49,7 +49,10 @@ def _uses(index, name, rel=M):
 
 def _mini_repo(root):
     _write(root, _p("core", "__init__.py"), "")
-    _write(root, _p("core", "sample.py"), """
+    _write(
+        root,
+        _p("core", "sample.py"),
+        """
         def zz_wired_callee():
             return 1
 
@@ -72,15 +75,23 @@ def _mini_repo(root):
 
         def zz_product_tested():
             return 5
-    """)
+    """,
+    )
     _write(root, _p("tools", "__init__.py"), "")
-    _write(root, _p("tools", "report.py"), """
+    _write(
+        root,
+        _p("tools", "report.py"),
+        """
         from core.sample import zz_tool_used
 
         print(zz_tool_used())
-    """)
+    """,
+    )
     _write(root, _p("tools", "host_tests", "__init__.py"), "")
-    _write(root, _p("tools", "host_tests", "test_sample.py"), """
+    _write(
+        root,
+        _p("tools", "host_tests", "test_sample.py"),
+        """
         def test_host():
             from core.sample import zz_host_tested
             assert zz_host_tested() == 4
@@ -88,14 +99,19 @@ def _mini_repo(root):
 
         def zz_host_helper_never_used():
             return 6
-    """)
-    _write(root, _p("tests", "test_sample.py"), """
+    """,
+    )
+    _write(
+        root,
+        _p("tests", "test_sample.py"),
+        """
         from core.sample import zz_product_tested
 
 
         def test_product():
             assert zz_product_tested() == 5
-    """)
+    """,
+    )
 
 
 def test_scan_drops_test_role_nodes_and_splits_evidence_by_role(tmp_path):
@@ -174,7 +190,10 @@ def test_precise_mode_checks_scip_before_running_callgraph(tmp_path, monkeypatch
 def test_test_files_get_their_own_scope_index(tmp_path):
     # DC-25 的形状：测试函数体内局部 import、闭包里构造、经列表元素取回再调用；调用图不索引测试文件。
     _write(tmp_path, _p("core", "__init__.py"), "")
-    _write(tmp_path, _p("core", "cache.py"), """
+    _write(
+        tmp_path,
+        _p("core", "cache.py"),
+        """
         class Cache:
             @classmethod
             def build(cls):
@@ -185,8 +204,12 @@ def test_test_files_get_their_own_scope_index(tmp_path):
 
             def reset(self):
                 return None
-    """)
-    _write(tmp_path, _p("tests", "test_cache.py"), """
+    """,
+    )
+    _write(
+        tmp_path,
+        _p("tests", "test_cache.py"),
+        """
         def test_stats():
             from core.cache import Cache
             created = []
@@ -202,11 +225,14 @@ def test_test_files_get_their_own_scope_index(tmp_path):
 
         def test_untyped(fake):
             fake.reset()
-    """)
+    """,
+    )
     result = scanner.scan(str(tmp_path))
     by_path = {entry["path"].split("::")[1]: entry for entry in result["entries"]}
     assert by_path["Cache.stats"] == {
-        "path": _p("core", "cache.py") + "::Cache.stats", "kind": "test_only", "count": 1,
+        "path": _p("core", "cache.py") + "::Cache.stats",
+        "kind": "test_only",
+        "count": 1,
         "test_refs": [_p("tests", "test_cache.py") + ":11"],
     }
     assert by_path["Cache.build"]["kind"] == "test_only"
@@ -215,7 +241,10 @@ def test_test_files_get_their_own_scope_index(tmp_path):
 
 
 def test_mro_dispatch_reaches_inherited_method_only(tmp_path):
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         class Base:
             def run(self):
                 return 1
@@ -229,13 +258,18 @@ def test_mro_dispatch_reaches_inherited_method_only(tmp_path):
 
         def main():
             return Child().run()
-    """})
+    """
+        },
+    )
     assert _uses(index, "Base.run") == [(CALL, f"{M}::main")]
     assert _uses(index, "Other.run") == []
 
 
 def test_super_and_explicit_base_call_reach_parent_but_plain_override_does_not(tmp_path):
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         class Base:
             def run(self):
                 return 1
@@ -259,7 +293,9 @@ def test_super_and_explicit_base_call_reach_parent_but_plain_override_does_not(t
         def main():
             child = Child()
             return child.run(), child.stop(), child.pause()
-    """})
+    """
+        },
+    )
     assert _uses(index, "Base.run") == [(CALL, f"{M}::Child.run")]
     assert _uses(index, "Base.stop") == [(CALL, f"{M}::Child.stop")]
     assert _uses(index, "Base.pause") == []
@@ -267,7 +303,10 @@ def test_super_and_explicit_base_call_reach_parent_but_plain_override_does_not(t
 
 
 def test_assignment_overrides_type_set_and_branches_merge(tmp_path):
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         class A:
             def go(self):
                 return 1
@@ -293,14 +332,19 @@ def test_assignment_overrides_type_set_and_branches_merge(tmp_path):
             else:
                 y = B()
             return y.stay()
-    """})
+    """
+        },
+    )
     assert _uses(index, "B.go") == [(CALL, f"{M}::override")]
     assert _uses(index, "A.go") == []
     assert _uses(index, "A.stay") == _uses(index, "B.stay") == [(CALL, f"{M}::branches")]
 
 
 def test_tuple_unpacking_follows_position_annotation_and_return_branches(tmp_path):
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         from typing import Tuple
 
         class A:
@@ -337,14 +381,19 @@ def test_tuple_unpacking_follows_position_annotation_and_return_branches(tmp_pat
             annotated(source)[0].pong()
             left, _right = branched(flag)
             return left.close()
-    """})
+    """
+        },
+    )
     assert _uses(index, "B.ping") == _uses(index, "A.pong") == [(CALL, f"{M}::main")]
     assert _uses(index, "A.ping") == _uses(index, "B.pong") == []
     assert _uses(index, "A.close") == _uses(index, "B.close") == [(CALL, f"{M}::main")]
 
 
 def test_attribute_receivers_follow_instance_and_dataclass_field_types(tmp_path):
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         from dataclasses import dataclass
 
         class Repo:
@@ -373,7 +422,9 @@ def test_attribute_receivers_follow_instance_and_dataclass_field_types(tmp_path)
         def main():
             Service(Repo()).run()
             return Holder(Cache()).cache.fetch()
-    """})
+    """
+        },
+    )
     assert _uses(index, "Repo.load") == [(CALL, f"{M}::Service.run")]
     assert _uses(index, "Cache.fetch") == [(CALL, f"{M}::main")]
     assert _uses(index, "Spare.load") == []
@@ -381,8 +432,10 @@ def test_attribute_receivers_follow_instance_and_dataclass_field_types(tmp_path)
 
 def test_module_level_instance_import_carries_its_type(tmp_path):
     store = _p("core", "store.py")
-    index = _index(tmp_path, {
-        store: """
+    index = _index(
+        tmp_path,
+        {
+            store: """
             class Store:
                 def get(self):
                     return 1
@@ -392,19 +445,23 @@ def test_module_level_instance_import_carries_its_type(tmp_path):
 
             CACHE = Store()
         """,
-        _p("core", "user.py"): """
+            _p("core", "user.py"): """
             from core.store import CACHE
 
             def main():
                 return CACHE.get()
         """,
-    })
+        },
+    )
     assert _uses(index, "Store.get", store) == [(CALL, _p("core", "user.py") + "::main")]
     assert _uses(index, "Store.put", store) == []
 
 
 def test_protocol_parameter_only_reaches_types_that_flow_in(tmp_path):
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         from typing import Protocol
 
         class Runner(Protocol):
@@ -423,14 +480,19 @@ def test_protocol_parameter_only_reaches_types_that_flow_in(tmp_path):
 
         def main():
             return drive(Real())
-    """})
+    """
+        },
+    )
     assert _uses(index, "Real.go") == [(CALL, f"{M}::drive")]
     # 结构上满足协议但没有流入的类不算被调用。
     assert _uses(index, "Lookalike.go") == []
 
 
 def test_generated_init_runs_post_init_only_for_dataclasses(tmp_path):
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         from dataclasses import dataclass
 
         @dataclass
@@ -449,14 +511,19 @@ def test_generated_init_runs_post_init_only_for_dataclasses(tmp_path):
 
         def main():
             return Item(1), Plain(2)
-    """})
+    """
+        },
+    )
     assert _uses(index, "Item.__post_init__") == [(PROTOCOL, f"{M}::main")]
     assert _uses(index, "Plain.__post_init__") == []
 
 
 def test_post_init_follows_the_decorated_class_at_decoration_time_for_construction_and_replace(tmp_path):
     # CPython 只在装饰那一刻检查 __post_init__：生成初始化的类当时 MRO 上有它，生成的 __init__ 才经 self 调用它。
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         from dataclasses import dataclass, replace
 
         class Checked:
@@ -485,7 +552,9 @@ def test_post_init_follows_the_decorated_class_at_decoration_time_for_constructi
 
         def main(renewed: Renewed):
             return Window(1), StrictWindow(2), Later(3), replace(renewed, size=4)
-    """})
+    """
+        },
+    )
     # 继承来的 __post_init__ 在装饰时可见；子类覆写后按实例派发到子类。
     assert _uses(index, "Checked.__post_init__") == [(PROTOCOL, f"{M}::main")]
     assert _uses(index, "StrictWindow.__post_init__") == [(PROTOCOL, f"{M}::main")]
@@ -495,7 +564,10 @@ def test_post_init_follows_the_decorated_class_at_decoration_time_for_constructi
 
 
 def test_operations_and_external_api_reach_protocol_members_of_typed_operands(tmp_path):
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         import bisect
 
         class Rows:
@@ -523,7 +595,9 @@ def test_operations_and_external_api_reach_protocol_members_of_typed_operands(tm
             bisect.insort(rows, 3)
             len(unknown)
             return rows + rows
-    """})
+    """
+        },
+    )
     for member in ("Rows.__len__", "Rows.__getitem__", "Rows.insert", "Rows.__add__"):
         assert _uses(index, member) == [(PROTOCOL, f"{M}::main")], member
     # 接收者类型不明的 len 不给任何同名成员记证据；没被运算用到的协议成员也没有证据。
@@ -534,7 +608,10 @@ def test_operations_and_external_api_reach_protocol_members_of_typed_operands(tm
 def test_iteration_apis_separate_getting_advancing_and_consuming_an_iterator(tmp_path):
     # iter(x) 只取迭代器；推进（next、for、sum/any 等消费型 API）才调用 __next__；
     # iter(callable, sentinel) 由库以零实参反复调用 callable（读子进程输出的 iter(stream.readline, "") 写法）。
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         class Cursor:
             def __next__(self):
                 raise StopIteration
@@ -578,7 +655,9 @@ def test_iteration_apis_separate_getting_advancing_and_consuming_an_iterator(tmp
             for chunk in iter(reader.readline, ""):
                 print(chunk)
             return first, sum(totals), any(totals), list(iter(ticker, None))
-    """})
+    """
+        },
+    )
     assert _uses(index, "Probe.__iter__") == [(PROTOCOL, f"{M}::peek")]
     assert _uses(index, "Cursor.__next__") == []
     assert _uses(index, "LineCursor.__next__") == [(PROTOCOL, f"{M}::main")]
@@ -589,7 +668,10 @@ def test_iteration_apis_separate_getting_advancing_and_consuming_an_iterator(tmp
 
 
 def test_reversed_uses_reversed_or_the_sequence_protocol_and_never_iterates_the_original(tmp_path):
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         class History:
             def __iter__(self):
                 return iter(())
@@ -618,8 +700,16 @@ def test_reversed_uses_reversed_or_the_sequence_protocol_and_never_iterates_the_
             for entry in reversed(history):
                 print(entry)
             return list(reversed(segments))
-    """})
-    for member in ("History.__reversed__", "Rewind.__iter__", "Rewind.__next__", "Segments.__len__", "Segments.__getitem__"):
+    """
+        },
+    )
+    for member in (
+        "History.__reversed__",
+        "Rewind.__iter__",
+        "Rewind.__next__",
+        "Segments.__len__",
+        "Segments.__getitem__",
+    ):
         assert _uses(index, member) == [(PROTOCOL, f"{M}::main")], member
     assert _uses(index, "History.__iter__") == []
     assert _uses(index, "Segments.__iter__") == []
@@ -627,7 +717,10 @@ def test_reversed_uses_reversed_or_the_sequence_protocol_and_never_iterates_the_
 
 def test_reflected_operators_need_unknown_or_different_left_operand(tmp_path):
     # 同类型运算 Python 不试反射；增量赋值先 __iadd__，同样不试反射；左值未知时右操作数的反射方法可能被调用。
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         class Vector:
             def __add__(self, other):
                 return self
@@ -650,7 +743,9 @@ def test_reflected_operators_need_unknown_or_different_left_operand(tmp_path):
             doubled = vector + vector
             tally += Tally()
             return doubled, tally, total + amount
-    """})
+    """
+        },
+    )
     assert _uses(index, "Vector.__add__") == [(PROTOCOL, f"{M}::main")]
     assert _uses(index, "Tally.__iadd__") == [(PROTOCOL, f"{M}::main")]
     assert _uses(index, "Amount.__radd__") == [(PROTOCOL, f"{M}::main")]
@@ -660,7 +755,10 @@ def test_reflected_operators_need_unknown_or_different_left_operand(tmp_path):
 
 def test_external_api_operands_are_bound_by_parameter_name(tmp_path):
     # Python 3.8 的 bisect.insort(a, x, ...) 接受关键字实参：操作数按形参名取，不按位置猜。
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         import bisect
 
         class Rows:
@@ -683,7 +781,9 @@ def test_external_api_operands_are_bound_by_parameter_name(tmp_path):
         def main(rows: Rows, plain):
             bisect.insort(x=3, a=rows)
             bisect.insort(plain, x=Marker())
-    """})
+    """
+        },
+    )
     for member in ("Rows.__len__", "Rows.__getitem__", "Rows.insert"):
         assert _uses(index, member) == [(PROTOCOL, f"{M}::main")], member
     assert _uses(index, "Marker.__len__") == _uses(index, "Marker.insert") == []
@@ -692,7 +792,10 @@ def test_external_api_operands_are_bound_by_parameter_name(tmp_path):
 def test_starred_arguments_spread_elements_into_every_parameter_they_can_reach(tmp_path):
     # *x 展开成个数不定的位置实参：取值是 x 的元素；排在全部具名形参之后时进 *args，前面还有具名形参时它与其后的
     # 实参可能落在任一剩余形参上，排在它前面的实参落点不变（starts, ends = zip(*segs) 是 downtime 里的写法）。
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         from typing import List, Tuple
 
         class Row:
@@ -749,7 +852,9 @@ def test_starred_arguments_spread_elements_into_every_parameter_they_can_reach(t
             for end in ends:
                 end.close()
             return arrange(Head(), *middles, Tail())
-    """})
+    """
+        },
+    )
     assert _uses(index, "Row.__str__") == [(PROTOCOL, f"{M}::main")]
     assert _uses(index, "Row.draw") == _uses(index, "Footer.draw") == [(CALL, f"{M}::render")]
     assert _uses(index, "Start.shift") == _uses(index, "End.close") == [(CALL, f"{M}::main")]
@@ -760,7 +865,10 @@ def test_starred_arguments_spread_elements_into_every_parameter_they_can_reach(t
 
 def test_external_calls_return_every_value_python_may_hand_back(tmp_path):
     # getattr / next / min / max 取不到时原样返回 default；min / max 收到多个位置实参时返回其中之一。
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         from typing import List
 
         class Item:
@@ -791,13 +899,18 @@ def test_external_calls_return_every_value_python_may_hand_back(tmp_path):
             next(iter(items), Exhausted()).label()
             min(items, default=Lowest()).label()
             return max(First(), Second()).rank()
-    """})
+    """
+        },
+    )
     for member in ("Missing.label", "Exhausted.label", "Lowest.label", "First.rank", "Second.rank"):
         assert _uses(index, member) == [(CALL, f"{M}::main")], member
 
 
 def test_external_callbacks_follow_real_base_chain_and_exact_names(tmp_path):
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         import io
         from html.parser import HTMLParser
         from http.server import HTTPServer
@@ -854,7 +967,9 @@ def test_external_callbacks_follow_real_base_chain_and_exact_names(tmp_path):
 
         def run():
             return pytest.main(["-q"], plugins=[Plugin()])
-    """})
+    """
+        },
+    )
     assert _uses(index, "Parser.handle_starttag") == [(CALLBACK, "<module>")]
     # HTTPServer -> TCPServer -> BaseServer：继承链从已安装的库读取。
     assert _uses(index, "Server.handle_error") == [(CALLBACK, "<module>")]
@@ -874,7 +989,10 @@ def test_external_callbacks_follow_real_base_chain_and_exact_names(tmp_path):
 
 def test_wsgi_app_assigned_on_flask_instances_is_called_iterated_and_closed(tmp_path):
     # 三种真实接入：闭包、带 __call__ 的实例、工厂函数返回的实例；接收者经构造、注解或仓库子类得到 Flask 身份。
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         import types
         from typing import Any
 
@@ -934,7 +1052,9 @@ def test_wsgi_app_assigned_on_flask_instances_is_called_iterated_and_closed(tmp_
             app = Flask(__name__)
             wrap(app)
             install(app)
-    """})
+    """
+        },
+    )
     assert _uses(index, "wrap.<locals>.wsgi") == [(CALL, f"{M}::wrap"), (REFERENCE, f"{M}::wrap")]
     (binding,) = [ref.binding for ref in index.references[f"{M}::wrap.<locals>.wsgi"] if ref.kind == CALL]
     assert binding is not None and binding.decidable
@@ -953,7 +1073,10 @@ def test_external_class_instances_flow_through_fields_and_other_external_values_
     # 字段照常解析、身份随值流动：经 self.app 接入 wsgi_app 同样被库调用（RequestFrame 把 app 存进字段的写法）。
     # 外部函数与途经类成员的名字（json.loads、datetime.now）返回值类型未知，存进字段后读取记为未解析；
     # 外部实例的成员一律不跟踪。
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         import json
         from concurrent.futures import ThreadPoolExecutor
         from datetime import datetime
@@ -985,7 +1108,9 @@ def test_external_class_instances_flow_through_fields_and_other_external_values_
 
         def main():
             Frame(Flask(__name__), "{}").install()
-    """})
+    """
+        },
+    )
     assert _uses(index, "handler") == [(CALL, f"{M}::Frame.install"), (REFERENCE, f"{M}::Frame.install")]
     assert _uses(index, "Body.__iter__") == [(PROTOCOL, f"{M}::Frame.install")]
     unresolved = index.unresolved_attributes
@@ -995,7 +1120,10 @@ def test_external_class_instances_flow_through_fields_and_other_external_values_
 
 
 def test_nested_functions_resolve_through_lexical_scope(tmp_path):
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         class Tool:
             def use(self):
                 return 1
@@ -1010,14 +1138,19 @@ def test_nested_functions_resolve_through_lexical_scope(tmp_path):
                 return tool.use()
 
             return helper()
-    """})
+    """
+        },
+    )
     assert _uses(index, "outer.<locals>.helper") == [(CALL, f"{M}::outer")]
     assert _uses(index, "Tool.use") == [(CALL, f"{M}::outer.<locals>.helper")]
     assert _uses(index, "helper") == []
 
 
 def test_decorators_count_only_when_they_take_the_function(tmp_path):
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         import atexit
 
         def register(fn):
@@ -1036,7 +1169,9 @@ def test_decorators_count_only_when_they_take_the_function(tmp_path):
             @staticmethod
             def quiet():
                 return None
-    """})
+    """
+        },
+    )
     assert _uses(index, "on_exit") == [(DECORATOR, "<module>")]
     # 仓库装饰器按真实调用展开：在 register 里被调用一次，又作为返回值逃逸一次。
     assert _uses(index, "repo_decorated") == [(CALL, f"{M}::register"), (REFERENCE, f"{M}::register")]
@@ -1070,12 +1205,19 @@ def test_binder_binds_receiver_keywords_and_defaults_and_rejects_unknowable_call
     spread = call("obj.f(*values, 5, key=1)")
     assert not spread.decidable
     assert [(name, type(expr).__name__) for name, expr in spread.arguments] == [
-        ("a", "Starred"), ("a", "Constant"), ("b", "Starred"), ("b", "Constant"), ("key", "Constant"),
+        ("a", "Starred"),
+        ("a", "Constant"),
+        ("b", "Starred"),
+        ("b", "Constant"),
+        ("key", "Constant"),
     ]
 
 
 def test_reference_index_reports_bindings_escapes_unresolved_attributes_and_variable_context(tmp_path):
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         LIMIT = 3
 
         def handler(value, *, scale=1):
@@ -1090,7 +1232,9 @@ def test_reference_index_reports_bindings_escapes_unresolved_attributes_and_vari
 
         def untouched():
             return None
-    """})
+    """
+        },
+    )
     refs = {ref.kind: ref for ref in index.references[f"{M}::handler"]}
     assert set(refs) == {CALL, REFERENCE}
     binding = refs[CALL].binding
@@ -1106,7 +1250,10 @@ def test_reference_index_reports_bindings_escapes_unresolved_attributes_and_vari
 
 def test_reference_index_keeps_every_binding_variant_of_one_call_site(tmp_path):
     # 同一调用点经实例与经类取到同一方法：实参对到的形参不同，两种绑定都留在索引里。
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         class C:
             def f(self, x=False, y=False):
                 return x, y
@@ -1114,7 +1261,9 @@ def test_reference_index_keeps_every_binding_variant_of_one_call_site(tmp_path):
         def main(choose):
             c = C()
             return (c.f if choose else C.f)(True)
-    """})
+    """
+        },
+    )
     shapes = []
     for ref in index.references[f"{M}::C.f"]:
         assert ref.kind == CALL and ref.binding is not None
@@ -1132,12 +1281,19 @@ T = _p("tests", "test_m.py")
 
 def test_scan_follows_last_protocol_use_from_closure_to_test_to_dead(tmp_path):
     report = _p("core", "report.py")
-    _write(tmp_path, M, """
+    _write(
+        tmp_path,
+        M,
+        """
         class Rows:
             def __len__(self):
                 return 0
-    """)
-    _write(tmp_path, report, """
+    """,
+    )
+    _write(
+        tmp_path,
+        report,
+        """
         from core.m import Rows
 
         def make_counter():
@@ -1147,13 +1303,18 @@ def test_scan_follows_last_protocol_use_from_closure_to_test_to_dead(tmp_path):
             return count
 
         counter = make_counter()
-    """)
-    _write(tmp_path, T, """
+    """,
+    )
+    _write(
+        tmp_path,
+        T,
+        """
         from core.m import Rows
 
         def test_rows():
             assert len(Rows()) == 0
-    """)
+    """,
+    )
     target = f"{M}::Rows.__len__"
     result = scanner.scan(str(tmp_path))
     assert result["live_count"] == result["candidate_count"] > 0
@@ -1205,7 +1366,10 @@ def test_types_only_tests_pass_in_give_test_evidence_even_inside_production_code
 def test_default_factories_and_container_constructors_build_containers_production_fills(tmp_path):
     # dataclass 的 field(default_factory=list/dict) 每个实例一个新容器，与不带实参的 list()/dict() 一样之后可被改写；
     # 生产代码 append 进去的阶段经同一字段被消费（schedule_shared_optimizer 的 view.stages 写法）。
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         from dataclasses import dataclass, field
         from typing import Dict, List
 
@@ -1247,7 +1411,9 @@ def test_default_factories_and_container_constructors_build_containers_productio
             by_name = dict()
             by_name["first"] = Tag()
             return [note.text() for note in found], [tag.text() for tag in by_name.values()]
-    """})
+    """
+        },
+    )
     assert _uses(index, "WarmStage.unavailable_reason") == [(CALL, f"{M}::reasons")]
     assert _uses(index, "Charge.seconds") == [(CALL, f"{M}::reasons")]
     assert _uses(index, "Note.text") == _uses(index, "Tag.text") == [(CALL, f"{M}::notes")]
@@ -1256,7 +1422,10 @@ def test_default_factories_and_container_constructors_build_containers_productio
 def test_consuming_apis_apply_their_element_operations(tmp_path):
     # any/all 对元素做真值测试，sum 从 0 起累加（先 __radd__，之后上一次的和 + 元素），min/max/sorted 两两比较
     # （给了 key 时比较 key 的返回值，元素本身不比），in 逐个元素与被测值做 ==。
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         from typing import List
 
         class Flag:
@@ -1294,7 +1463,9 @@ def test_consuming_apis_apply_their_element_operations(tmp_path):
             lowest = min(ranks)
             ordered = sorted(tasks, key=rank_of)
             return ready, total, lowest, ordered, wanted in members
-    """})
+    """
+        },
+    )
     for member in ("Flag.__bool__", "Cost.__radd__", "Cost.__add__", "Rank.__lt__", "Rank.__gt__", "Member.__eq__"):
         assert _uses(index, member) == [(PROTOCOL, f"{M}::main")], member
     assert _uses(index, "rank_of") == [(CALL, f"{M}::main"), (REFERENCE, f"{M}::main")]
@@ -1304,7 +1475,10 @@ def test_consuming_apis_apply_their_element_operations(tmp_path):
 def test_list_sort_compares_like_sorted(tmp_path):
     # list.sort 与 sorted 同一规则：新建列表与序列副本的元素两两用 < 比较；给了 key 时库以每个元素调用 key、
     # 比较 key 的返回值，元素本身不比。
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         from typing import List
 
         class Slot:
@@ -1329,7 +1503,9 @@ def test_list_sort_compares_like_sorted(tmp_path):
             queue = list(jobs)
             queue.sort(key=rank_of, reverse=True)
             return slots, queue
-    """})
+    """
+        },
+    )
     assert _uses(index, "Slot.__lt__") == _uses(index, "Rank.__lt__") == [(PROTOCOL, f"{M}::main")]
     assert _uses(index, "rank_of") == [(CALL, f"{M}::main"), (REFERENCE, f"{M}::main")]
     assert _uses(index, "Job.__lt__") == []
@@ -1337,7 +1513,10 @@ def test_list_sort_compares_like_sorted(tmp_path):
 
 def test_protocol_calls_pass_their_operands_into_parameters(tmp_path):
     # 解释器调用协议方法时把另一操作数、下标、被测值作实参交给它：方法体里对实参的调用由此得到证据。
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         class Result:
             def finish(self):
                 return 1
@@ -1368,7 +1547,9 @@ def test_protocol_calls_pass_their_operands_into_parameters(tmp_path):
 
         def main():
             return Table()[Key()].finish(), Left() + Right(), Item() in Bag()
-    """})
+    """
+        },
+    )
     assert _uses(index, "Key.result") == [(CALL, f"{M}::Table.__getitem__")]
     assert _uses(index, "Result.finish") == [(CALL, f"{M}::main")]
     assert _uses(index, "Right.work") == [(CALL, f"{M}::Left.__add__")]
@@ -1378,7 +1559,10 @@ def test_protocol_calls_pass_their_operands_into_parameters(tmp_path):
 def test_operator_values_are_what_the_protocol_methods_return(tmp_path):
     # 一元运算、abs/round/copy.copy 与增量赋值的值是被调方法的返回值；__iadd__ 换了类型后旧类的方法不再被调用；
     # 内置列表原地 += 仍是同一个列表。
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         import copy
 
         class Result:
@@ -1420,7 +1604,9 @@ def test_operator_values_are_what_the_protocol_methods_return(tmp_path):
             entries = []
             entries += [Entry()]
             return values, document.finish(), [entry.run() for entry in entries]
-    """})
+    """
+        },
+    )
     assert _uses(index, "Result.live") == [(CALL, f"{M}::main")]
     assert _uses(index, "Final.finish") == [(CALL, f"{M}::main")]
     assert _uses(index, "Draft.finish") == []
@@ -1429,7 +1615,10 @@ def test_operator_values_are_what_the_protocol_methods_return(tmp_path):
 
 def test_in_place_set_operators_add_the_right_side_elements(tmp_path):
     # 新建集合的 |= 与 ^= 和列表 += 同一规则：原地把右边的元素加进去，集合仍是同一个；-= 只去掉元素。
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         class Plan:
             def publish(self):
                 return 1
@@ -1453,14 +1642,19 @@ def test_in_place_set_operators_add_the_right_side_elements(tmp_path):
             kept = set()
             kept -= {Gone()}
             return [plan.publish() for plan in seen], [flip.apply() for flip in toggled], [gone.cleanup() for gone in kept]
-    """})
+    """
+        },
+    )
     assert _uses(index, "Plan.publish") == _uses(index, "Flip.apply") == [(CALL, f"{M}::main")]
     assert _uses(index, "Gone.cleanup") == []
 
 
 def test_percent_formatting_calls_what_each_conversion_needs(tmp_path):
     # %r 只调 __repr__，%d/%f 走数值转换，映射形式按键经 __getitem__ 取值；格式串不是常量时各种转换都可能。
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         class Shown:
             def __str__(self):
                 return "s"
@@ -1491,7 +1685,9 @@ def test_percent_formatting_calls_what_each_conversion_needs(tmp_path):
 
         def render(shown: Shown, count: Count, shelf: Shelf, loose: Loose, template):
             return "%r" % shown, "%d items, %.1f%%" % (count, count), "%(name)s" % shelf, template % loose
-    """})
+    """
+        },
+    )
     assert _uses(index, "Shown.__repr__") == [(PROTOCOL, f"{M}::render")]
     assert _uses(index, "Count.__int__") == _uses(index, "Count.__float__") == [(PROTOCOL, f"{M}::render")]
     assert _uses(index, "Count.__str__") == []
@@ -1509,7 +1705,10 @@ def _protocol_lines(index, name):
 def test_sets_and_dicts_hash_what_they_store_or_look_up(tmp_path):
     # 新建的集合与字典插入元素或键（字面量、add、下标写入、update、set(x)、推导式）以及按键查找（discard、in、get、
     # 下标读取与删除、字典注解值的下标）时，解释器对元素或键调用 __hash__；元组键逐个元素取哈希。列表的插入与 in 不取哈希。
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         from typing import Dict, List
 
         class Key:
@@ -1539,7 +1738,9 @@ def test_sets_and_dicts_hash_what_they_store_or_look_up(tmp_path):
             positions = {key: 1 for key in collected}
             listed = [Listed()]
             return members, unique, probed, fetched, paired, annotated, positions, Listed() in listed
-    """})
+    """
+        },
+    )
     assert _protocol_lines(index, "Key.__hash__") == [15, 16, 17, 19, 20, 21, 22, 23, 24, 25, 26, 27]
     assert _uses(index, "Listed.__hash__") == []
 
@@ -1547,7 +1748,10 @@ def test_sets_and_dicts_hash_what_they_store_or_look_up(tmp_path):
 def test_text_of_builtin_containers_takes_the_repr_of_every_element(tmp_path):
     # print、f-string、str、repr、% 格式化作用在内置容器上时，容器对每个元素取 repr（字典的键与值都取，嵌套容器
     # 逐层展开），不调元素的 __str__；直接格式化实例本身才走 __str__。
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         from typing import Dict, List
 
         class Step:
@@ -1564,14 +1768,19 @@ def test_text_of_builtin_containers_takes_the_repr_of_every_element(tmp_path):
             nested = repr(((step,), {"k": [step]}))
             keyed = "%s" % ({step: 1},)
             return shown, text, nested, keyed, f"{step}"
-    """})
+    """
+        },
+    )
     assert _protocol_lines(index, "Step.__repr__") == [11, 12, 13, 14, 15]
     assert _protocol_lines(index, "Step.__str__") == [16]
 
 
 def test_attributes_of_external_objects_are_values_not_new_symbols(tmp_path):
     # logging.root 是实例：它的属性不再拼成新的外部符号，反复向上取 parent 的字段因此收敛，访问记为未解析。
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         import logging
 
         class Chain:
@@ -1581,14 +1790,19 @@ def test_attributes_of_external_objects_are_values_not_new_symbols(tmp_path):
             def climb(self):
                 self.logger = self.logger.parent
                 return self.logger
-    """})
+    """
+        },
+    )
     assert [(site.name, site.line) for site in index.unresolved_attributes["parent"]] == [("parent", 8)]
 
 
 def test_attribute_chains_around_module_alias_cycles_converge(tmp_path):
     # os.path.os 就是 os：沿别名环反复取属性只在这两个真实模块的符号之间转，传播收敛，每次访问都已解析。
     # 读不到的模块（本机没装的库）是叶子，它的属性不再拼成新符号，访问记为未解析。
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         import os
         import zz_not_installed
 
@@ -1601,7 +1815,9 @@ def test_attribute_chains_around_module_alias_cycles_converge(tmp_path):
             missing = missing.child
 
         step()
-    """})
+    """
+        },
+    )
     unresolved = index.unresolved_attributes
     assert "path" not in unresolved and "os" not in unresolved
     assert [site.line for site in unresolved["child"]] == [10]
@@ -1611,7 +1827,10 @@ def test_attribute_chains_around_module_alias_cycles_converge(tmp_path):
 def test_aliases_of_one_real_module_or_class_share_its_symbol(tmp_path):
     # 同一个真实模块或类只有一个外部符号：经变量别名到达、经别的模块转出（dataclasses 导入的 builtins 就是 builtins
     # 模块，typing.Text 就是 str），都按它自己的身份对上外部 API 表，协议成员照常得到证据。
-    index = _index(tmp_path, {M: """
+    index = _index(
+        tmp_path,
+        {
+            M: """
         import builtins
         import dataclasses
         from typing import Text
@@ -1634,7 +1853,9 @@ def test_aliases_of_one_real_module_or_class_share_its_symbol(tmp_path):
 
         def render(label: Label):
             return Text(label)
-    """})
+    """
+        },
+    )
     assert _uses(index, "Rows.__len__") == [(PROTOCOL, f"{M}::size")]
     assert _uses(index, "Pages.__len__") == [(PROTOCOL, f"{M}::size")]
     assert _uses(index, "Label.__str__") == [(PROTOCOL, f"{M}::render")]
@@ -1651,9 +1872,11 @@ def test_imports_under_repository_packages_are_never_read_as_installed_libraries
         return import_module(name, package)
 
     monkeypatch.setattr(importlib, "import_module", spy)
-    index = _index(tmp_path, {
-        _p("tools", "__init__.py"): "",
-        M: """
+    index = _index(
+        tmp_path,
+        {
+            _p("tools", "__init__.py"): "",
+            M: """
             from core.gone import helper
             import tools.gone as gone_tools
 
@@ -1661,7 +1884,8 @@ def test_imports_under_repository_packages_are_never_read_as_installed_libraries
                 helper()
                 return gone_tools.run()
         """,
-    })
+        },
+    )
     assert not [name for name in imported if name.partition(".")[0] in ("core", "tools")]
     assert [site.line for site in index.unresolved_attributes["run"]] == [6]
 
@@ -1685,7 +1909,9 @@ def library(tmp_path, monkeypatch):
 def test_classes_of_dynamic_modules_without_spec_keep_their_identity(tmp_path, library):
     # 外部库新建 ModuleType 登记进 sys.modules（没有 __spec__），在里面定义类再导出：读回声明全名时直接用已加载的模块，
     # 类仍是命名空间，仓库子类经它的真实继承链得到库的回调。
-    library({"zz_generated_lib.py": """
+    library(
+        {
+            "zz_generated_lib.py": """
         import sys
         from types import ModuleType
 
@@ -1693,14 +1919,22 @@ def test_classes_of_dynamic_modules_without_spec_keep_their_identity(tmp_path, l
         exec("from html.parser import HTMLParser\\nclass Public(HTMLParser):\\n    pass", generated.__dict__)
         sys.modules[generated.__name__] = generated
         Public = generated.Public
-    """}, ["zz_generated_lib", "zz_generated_namespace"])
-    index = _index(tmp_path / "repo", {M: """
+    """
+        },
+        ["zz_generated_lib", "zz_generated_namespace"],
+    )
+    index = _index(
+        tmp_path / "repo",
+        {
+            M: """
         from zz_generated_lib import Public
 
         class Child(Public):
             def handle_data(self, data):
                 return data
-    """})
+    """
+        },
+    )
     assert _uses(index, "Child.handle_data") == [(CALLBACK, "<module>")]
 
 
@@ -1710,34 +1944,47 @@ def test_repository_scripts_put_on_sys_path_are_never_imported(tmp_path, monkeyp
     repo = tmp_path / "repo"
     _write(repo, _p(".codestable", "tools", "zz_frontmatter.py"), 'raise RuntimeError("仓库脚本被扫描器执行")\n')
     monkeypatch.syspath_prepend(str(repo / ".codestable" / "tools"))
-    index = _index(repo, {T: """
+    index = _index(
+        repo,
+        {
+            T: """
         import zz_frontmatter as frontmatter
 
         def test_parse():
             assert frontmatter.parse("x")
-    """})
+    """
+        },
+    )
     assert [site.line for site in index.unresolved_attributes["parse"]] == [4]
 
 
 def test_declared_names_inside_the_repository_are_never_imported(tmp_path, monkeypatch, library):
     # 外部库的类可以把声明模块写成仓库里的模块（namedtuple 的 module=）：读回声明全名要先判归属，
     # 仓库模块不导入，类按读到它的名字作叶子。
-    library({"zz_widgets.py": """
+    library(
+        {
+            "zz_widgets.py": """
         from collections import namedtuple
 
         Widget = namedtuple("Widget", "value", module="zz_bridge")
-    """}, ["zz_widgets"])
+    """
+        },
+        ["zz_widgets"],
+    )
     repo = tmp_path / "repo"
     monkeypatch.syspath_prepend(str(repo))
-    index = _index(repo, {
-        "zz_bridge.py": 'raise RuntimeError("仓库模块被扫描器执行")\n',
-        M: """
+    index = _index(
+        repo,
+        {
+            "zz_bridge.py": 'raise RuntimeError("仓库模块被扫描器执行")\n',
+            M: """
             from zz_widgets import Widget
 
             def build():
                 return Widget(1).value
         """,
-    })
+        },
+    )
     assert [site.line for site in index.unresolved_attributes["value"]] == [4]
 
 

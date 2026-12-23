@@ -21,8 +21,14 @@ CALENDAR_PREVIEW_TTL_SECONDS = 900
 TIME = re.compile(r"([01][0-9]|2[0-3]):[0-5][0-9]\Z")
 _MONTH_INVALID = "请填写有效的年份和 1 至 12 的月份，当前月份没有变化。"
 _FIELDS = frozenset(("type", "periods", "eff", "allowNormal", "allowUrgent", "note"))
-_DOMAIN_FIELDS = {"periods": "periods", "eff": "efficiency_bp", "allowNormal": "allow_normal",
-                  "allowUrgent": "allow_urgent", "note": "remark", "type": "day_type"}
+_DOMAIN_FIELDS = {
+    "periods": "periods",
+    "eff": "efficiency_bp",
+    "allowNormal": "allow_normal",
+    "allowUrgent": "allow_urgent",
+    "note": "remark",
+    "type": "day_type",
+}
 _INPUTS = {
     "upsert": frozenset(("date", "fields")),
     "delete": frozenset(("date",)),
@@ -191,7 +197,12 @@ def require_periods_when_rest_turns_work(day: str, row: Optional[Dict[str, Any]]
 
     显式提交空数组 [] 仍表示"明确零工时工作日"；已是工作日的行省略时段表示不改；没存过的日期另由各入口决定。
     """
-    if row is not None and row["day_type"] == "holiday" and patch.get("day_type") == "workday" and "periods" not in patch:
+    if (
+        row is not None
+        and row["day_type"] == "holiday"
+        and patch.get("day_type") == "workday"
+        and "periods" not in patch
+    ):
         raise ValidationError(day + " 原来是假期或休息日，改成工作日时请填写工作时段。", field="periods")
 
 
@@ -200,8 +211,11 @@ def calendar_range_dates(normalized: Dict[str, Any]) -> List[str]:
     start = date.fromisoformat(normalized["start_date"])
     count = (date.fromisoformat(normalized["end_date"]) - start).days + 1
     days = [start + timedelta(days=offset) for offset in range(count)]
-    return [day.isoformat() for day in days if normalized["scope"] == "all"
-            or (normalized["scope"] == "weekend") == (day.weekday() >= 5)]
+    return [
+        day.isoformat()
+        for day in days
+        if normalized["scope"] == "all" or (normalized["scope"] == "weekend") == (day.weekday() >= 5)
+    ]
 
 
 @dataclass(frozen=True)

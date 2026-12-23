@@ -112,8 +112,13 @@ def scan(repo_root: str) -> Dict[str, Any]:
                     "symbols": sorted({hit.symbol for hit in kind_hits}),
                 }
             )
-    return {"rule": RULE, "scan_roots": list(SCAN_ROOTS), "file_count": len(files), "entries": entries,
-            "total": sum(entry["count"] for entry in entries)}
+    return {
+        "rule": RULE,
+        "scan_roots": list(SCAN_ROOTS),
+        "file_count": len(files),
+        "entries": entries,
+        "total": sum(entry["count"] for entry in entries),
+    }
 
 
 def render_text(result: Dict[str, Any]) -> str:

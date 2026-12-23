@@ -147,32 +147,50 @@ def _mini_repo(root):
     _write(root, "core/sample.py", PROD_SAMPLE)
     _write(root, "core/dup_a.py", "def zz_duplicate_name():\n    return 1\n")
     _write(root, "core/dup_b.py", "def zz_duplicate_name():\n    return 2\n")
-    _write(root, "tests/test_sample.py", """
+    _write(
+        root,
+        "tests/test_sample.py",
+        """
         from core.sample import zz_only_tested_helper
 
 
         def test_helper():
             assert zz_only_tested_helper() == 2
-    """)
-    _write(root, "tools/gen_doc.py", """
+    """,
+    )
+    _write(
+        root,
+        "tools/gen_doc.py",
+        """
         from core.sample import zz_tool_used_helper
 
         print(zz_tool_used_helper())
-    """)
-    _write(root, _p("tools/host_tests", "test_gen_doc.py"), """
+    """,
+    )
+    _write(
+        root,
+        _p("tools/host_tests", "test_gen_doc.py"),
+        """
         from core.sample import zz_host_tested_helper
 
 
         def test_host_helper():
             assert zz_host_tested_helper() == 9
-    """)
-    _write(root, "release_check.py", """
+    """,
+    )
+    _write(
+        root,
+        "release_check.py",
+        """
         from core.sample import zz_root_script_helper
 
         print(zz_root_script_helper())
-    """)
+    """,
+    )
     _write(root, "frontend/workbench/app/Comp.jsx", FRONTEND_COMPONENT)
-    _write(root, "frontend/workbench/prototype/Proto.jsx", "if (typeof command.reset === 'function') command.reset();\n")
+    _write(
+        root, "frontend/workbench/prototype/Proto.jsx", "if (typeof command.reset === 'function') command.reset();\n"
+    )
 
 
 def _by_kind(result):
@@ -213,7 +231,10 @@ def test_scan_hits_each_signal_and_skips_exemptions(tmp_path):
     # tools/host_tests 归测试角色；仓库根下的工具脚本归宿主工具角色，它的引用让函数算在用。
     assert _symbols(grouped, "test_only_func") == ["zz_host_tested_helper", "zz_only_tested_helper"]
     assert _symbols(grouped, "foreign_private_attr_assign") == [
-        "target._cache", "target._count", "target._left", "target._right",
+        "target._cache",
+        "target._count",
+        "target._left",
+        "target._right",
     ]
     assert [(entry["path"], entry["lines"]) for entry in grouped["js_typeof_command_reset"]] == [
         ("frontend/workbench/app/Comp.jsx", [3, 4]),
@@ -275,9 +296,7 @@ def _comment_repo(root):
 
 def _hits(result, kind):
     return sorted(
-        (entry["path"], line)
-        for entry in result["entries"] if entry["kind"] == kind
-        for line in entry["lines"]
+        (entry["path"], line) for entry in result["entries"] if entry["kind"] == kind for line in entry["lines"]
     )
 
 
@@ -288,14 +307,31 @@ def test_comment_rules_hit_real_comments_only(tmp_path):
     prod, front = _p("core", "comments.py"), _p("frontend/workbench/app", "Comments.jsx")
 
     assert _hits(result, "excuse_comment") == [
-        (prod, 5), (prod, 6), (front, 1), (front, 10), (front, 12), (front, 16),
+        (prod, 5),
+        (prod, 6),
+        (front, 1),
+        (front, 10),
+        (front, 12),
+        (front, 16),
     ]
-    assert _symbols(grouped, "excuse_comment") == sorted(["Just In Case", "workaround", "兜底", "临时绕过", "为了兼容", "防御性"])
+    assert _symbols(grouped, "excuse_comment") == sorted(
+        ["Just In Case", "workaround", "兜底", "临时绕过", "为了兼容", "防御性"]
+    )
     assert _hits(result, "suppression_or_todo_comment") == [
-        (prod, 7), (prod, 11), (prod, 14), (front, 6), (front, 10), (front, 12),
+        (prod, 7),
+        (prod, 11),
+        (prod, 14),
+        (front, 6),
+        (front, 10),
+        (front, 12),
     ]
     assert _symbols(grouped, "suppression_or_todo_comment") == [
-        "@ts-ignore", "FIXME", "eslint-disable", "noqa", "todo", "type: ignore",
+        "@ts-ignore",
+        "FIXME",
+        "eslint-disable",
+        "noqa",
+        "todo",
+        "type: ignore",
     ]
 
 
@@ -309,20 +345,30 @@ def test_format_directives_use_comment_tokens_across_roles(tmp_path):
     }
     for path, source in sources.items():
         _write(tmp_path, path, source)
-    assert _hits(scanner.scan(str(tmp_path)), "suppression_or_todo_comment") == sorted([
-        ("core/sample.py", 1), ("tests/test_sample.py", 2), ("tools/sample.py", 1),
-        ("typings/sample.pyi", 1), ("frontend/workbench/app/Sample.jsx", 2),
-    ])
+    assert _hits(scanner.scan(str(tmp_path)), "suppression_or_todo_comment") == sorted(
+        [
+            ("core/sample.py", 1),
+            ("tests/test_sample.py", 2),
+            ("tools/sample.py", 1),
+            ("typings/sample.pyi", 1),
+            ("frontend/workbench/app/Sample.jsx", 2),
+        ]
+    )
 
 
 def test_js_comment_lexer_skips_strings_templates_and_regex_literals():
     text = textwrap.dedent(COMMENT_FRONTEND_SAMPLE).lstrip("\n")
     assert [(line, comment.split()[1]) for line, comment in comments.js_comments(text)] == [
-        (1, "兜底"), (6, "eslint-disable"), (10, "@ts-ignore"), (12, "FIXME"), (14, "*"),
+        (1, "兜底"),
+        (6, "eslint-disable"),
+        (10, "@ts-ignore"),
+        (12, "FIXME"),
+        (14, "*"),
     ]
     # 后缀 ++ 之后的 / 是除号，`</span>` 之后照常识别注释，`${}` 里的对象字面量花括号不提前结束插值。
     assert comments.js_comments("x = a++ / 2; // c1\nreturn <a>{`${{ k: '}' }.k}`}</a>; // c2\n") == [
-        (1, "// c1"), (2, "// c2"),
+        (1, "// c1"),
+        (2, "// c2"),
     ]
 
 
@@ -358,12 +404,15 @@ def test_js_comment_lexer_keeps_context_across_comments_default_and_unpaired_clo
     # 控制流关键字与括号之间隔着注释仍是控制流括号，其后的 / 开始正则：`[)]` 不闭合括号，`["']` 不开字符串。
     assert comments.js_comments("if /* 校验 */ (ok) /[)]/.test(x); // TODO\n") == [(1, "/* 校验 */"), (1, "// TODO")]
     assert comments.js_comments("if /* 校验 */ (ok) /[\"']/.test(x); // TODO 'q'\n") == [
-        (1, "/* 校验 */"), (1, "// TODO 'q'"),
+        (1, "/* 校验 */"),
+        (1, "// TODO 'q'"),
     ]
     # export default 之后的 < 是 JSX 开标签：标签体里的网址与撇号都不是注释。
     assert comments.frontend_comment_hits("Link.jsx", "export default <code>https://example.org/TODO</code>;\n") == []
-    assert [(hit.line, hit.kind, hit.symbol) for hit in comments.frontend_comment_hits(
-        "Label.jsx", "export default <span>Don't</span>; // TODO 'x'\n")] == [(1, "suppression_or_todo_comment", "TODO")]
+    assert [
+        (hit.line, hit.kind, hit.symbol)
+        for hit in comments.frontend_comment_hits("Label.jsx", "export default <span>Don't</span>; // TODO 'x'\n")
+    ] == [(1, "suppression_or_todo_comment", "TODO")]
     # 与栈顶对不上的 ) 和 } 不动栈，其后的注释照常检出。
     assert comments.js_comments(") // TODO\n") == [(1, "// TODO")]
     assert comments.js_comments("} // TODO\n") == [(1, "// TODO")]
@@ -488,7 +537,8 @@ def test_vacuous_assertion_rule_hits_only_deterministic_shapes(tmp_path):
     result = scanner.scan(str(tmp_path))
 
     expected = [
-        index for index, line in enumerate(textwrap.dedent(VACUOUS_SAMPLE).lstrip("\n").splitlines(), 1)
+        index
+        for index, line in enumerate(textwrap.dedent(VACUOUS_SAMPLE).lstrip("\n").splitlines(), 1)
         if line.endswith("# 命中")
     ]
     assert len(expected) == 10
@@ -594,7 +644,8 @@ def test_filtered_loop_needs_nonempty_proof_right_before_it_and_tuple_handlers_c
     result = scanner.scan(str(tmp_path))
 
     expected = [
-        index for index, line in enumerate(textwrap.dedent(PROOF_SAMPLE).lstrip("\n").splitlines(), 1)
+        index
+        for index, line in enumerate(textwrap.dedent(PROOF_SAMPLE).lstrip("\n").splitlines(), 1)
         if line.endswith("# 命中")
     ]
     # all(...)、assert 的 msg、循环之后的断言、>= 0 / == 0、中间隔着赋值、or 之下、布尔字面量、只有星号的字面量都不算证明。
@@ -625,17 +676,25 @@ def test_every_kind_has_a_four_part_prescription(tmp_path, capsys):
 
     _mini_repo(tmp_path)
     _comment_repo(tmp_path)
-    _write(tmp_path, _p("frontend/workbench/app", "BadAsync.jsx"), """
+    _write(
+        tmp_path,
+        _p("frontend/workbench/app", "BadAsync.jsx"),
+        """
         export function BadAsync({ data }) {
           fetch('/api/raw');
           return Date.parse(data.expires_at);
         }
-    """)
-    _write(tmp_path, _p("core", "dict_write.py"), """
+    """,
+    )
+    _write(
+        tmp_path,
+        _p("core", "dict_write.py"),
+        """
         class BadCarrier:
             def seed(self):
                 self.__dict__["cached"] = 1
-    """)
+    """,
+    )
     _write(tmp_path, _p("tests", "test_vacuous.py"), VACUOUS_SAMPLE)
     assert scanner.main(["--repo-root", str(tmp_path)]) == 0
     out_lines = capsys.readouterr().out.splitlines()
@@ -643,13 +702,17 @@ def test_every_kind_has_a_four_part_prescription(tmp_path, capsys):
     prescription_lines = [line for line in out_lines if line.startswith("[OD-")]
     # 文字输出在汇总之后逐条列出全部命中的处方。
     assert prescription_lines == [item["text"] for item in result["prescriptions"]]
-    assert out_lines[-len(prescription_lines):] == prescription_lines
+    assert out_lines[-len(prescription_lines) :] == prescription_lines
     matches = [PRESCRIPTION_LINE.fullmatch(line) for line in prescription_lines]
     assert all(match is not None for match in matches)
     assert {match["code"] for match in matches} == {rule.code for rule in findings.PRESCRIPTIONS.values()}
-    assert any(line.startswith("[OD-C2] core/comments.py:5｜事实：注释含开脱说法“为了兼容”｜源头修法：") for line in out_lines)
     assert any(
-        line.startswith("[OD-TV1] tests/test_vacuous.py:3｜事实：测试断言可能一次都不执行（<模块>：for 遍历空字面量）｜")
+        line.startswith("[OD-C2] core/comments.py:5｜事实：注释含开脱说法“为了兼容”｜源头修法：") for line in out_lines
+    )
+    assert any(
+        line.startswith(
+            "[OD-TV1] tests/test_vacuous.py:3｜事实：测试断言可能一次都不执行（<模块>：for 遍历空字面量）｜"
+        )
         for line in out_lines
     )
 
@@ -725,11 +788,21 @@ def test_frontend_fetch_and_write_expiry_rules_use_lexer_and_exemptions(tmp_path
     result = scanner.scan(str(tmp_path))
     bad_path = _p("frontend/workbench/app", "Bad.jsx")
     assert _hits(result, "js_raw_fetch") == [
-        (bad_path, 2), (bad_path, 3), (bad_path, 4), (bad_path, 5), (bad_path, 6),
-        (bad_path, 14), (bad_path, 15), (bad_path, 16),
+        (bad_path, 2),
+        (bad_path, 3),
+        (bad_path, 4),
+        (bad_path, 5),
+        (bad_path, 6),
+        (bad_path, 14),
+        (bad_path, 15),
+        (bad_path, 16),
     ]
     assert _hits(result, "js_raw_write_expiry") == [
-        (bad_path, 7), (bad_path, 8), (bad_path, 9), (bad_path, 10), (bad_path, 11),
+        (bad_path, 7),
+        (bad_path, 8),
+        (bad_path, 9),
+        (bad_path, 10),
+        (bad_path, 11),
     ]
     rx_by_kind = {item["kind"]: item["text"] for item in result["prescriptions"]}
     assert PRESCRIPTION_LINE.fullmatch(rx_by_kind["js_raw_fetch"]) is not None
@@ -784,7 +857,9 @@ def test_cli_refresh_then_fail_on_new_ratchet(tmp_path, capsys):
     assert scanner.main(root + ["--fail-on-new"]) == 0
     assert "相对基线无新增债务" in capsys.readouterr().out
 
-    _write(tmp_path, "core/extra.py", 'def run_extra(obj):\n    return getattr(obj, "late")\n\n\n__all__ = ["run_extra"]\n')
+    _write(
+        tmp_path, "core/extra.py", 'def run_extra(obj):\n    return getattr(obj, "late")\n\n\n__all__ = ["run_extra"]\n'
+    )
     with (tmp_path / "frontend/workbench/app/Comp.jsx").open("a", encoding="utf-8") as handle:
         handle.write("if (typeof command.reset === 'function') command.reset();\n")
     assert scanner.main(root + ["--fail-on-new"]) == 1
@@ -794,8 +869,10 @@ def test_cli_refresh_then_fail_on_new_ratchet(tmp_path, capsys):
     assert lines[new_at + 1] == "  " + findings.render_prescription(
         findings.Hit(_p("core", "extra.py"), "internal_reflect_literal", 2, "getattr:late")
     )
-    increased_at = lines.index("[over_defense] 债务增加：frontend/workbench/app/Comp.jsx kind=js_typeof_command_reset 2 -> 3")
-    assert [line.split("｜")[0] for line in lines[increased_at + 1:increased_at + 4]] == [
+    increased_at = lines.index(
+        "[over_defense] 债务增加：frontend/workbench/app/Comp.jsx kind=js_typeof_command_reset 2 -> 3"
+    )
+    assert [line.split("｜")[0] for line in lines[increased_at + 1 : increased_at + 4]] == [
         f"  [OD-JSRESET] frontend/workbench/app/Comp.jsx:{line}" for line in (3, 4, 7)
     ]
     assert len(lines) == increased_at + 4
@@ -823,11 +900,15 @@ def test_private_import_cli_ratchets_exported_private_names_per_path_and_kind(tm
 
     root = ["--repo-root", str(tmp_path)]
     _write(tmp_path, _p("core", "mod_a.py"), "_secret = 1\n")
-    _write(tmp_path, _p("core", "facade.py"), """
+    _write(
+        tmp_path,
+        _p("core", "facade.py"),
+        """
         from core.mod_a import _secret
 
         __all__ = ["_secret", "__version__", "public"]
-    """)
+    """,
+    )
     assert scan_private_imports.main(root + ["--json"]) == 0
     entries = json.loads(capsys.readouterr().out)["entries"]
     # 同一文件的跨模块私有导入与 __all__ 导出私有名按 (path, kind) 各成一条；dunder 名不算私有名。
@@ -839,28 +920,38 @@ def test_private_import_cli_ratchets_exported_private_names_per_path_and_kind(tm
     capsys.readouterr()
 
     # 再导出一个私有名：只有 private_name_exported 条目计数增加，刷新默认拒绝。
-    _write(tmp_path, _p("core", "facade.py"), """
+    _write(
+        tmp_path,
+        _p("core", "facade.py"),
+        """
         from core.mod_a import _secret
 
         _helper = 2
         __all__ = ["_secret", "__version__", "public"]
         __all__ += ["_helper"]
-    """)
+    """,
+    )
     assert scan_private_imports.main(root + ["--fail-on-new"]) == 1
     out = capsys.readouterr().out
     assert f"债务增加：{_p('core', 'facade.py')} kind=private_name_exported 1 -> 2" in out
     assert "kind=private_symbol" not in out
     # 不提供处方的扫描器输出不变：比较结果之外没有处方行。
-    assert out.splitlines() == [f"[private_import] 债务增加：{_p('core', 'facade.py')} kind=private_name_exported 1 -> 2"]
+    assert out.splitlines() == [
+        f"[private_import] 债务增加：{_p('core', 'facade.py')} kind=private_name_exported 1 -> 2"
+    ]
     assert scan_private_imports.main(root + ["--refresh"]) == 1
     assert "刷新被拒绝" in capsys.readouterr().err
 
     # 私有名全部移出 __all__：该 kind 的基线条目失效，门禁要求收紧基线。
-    _write(tmp_path, _p("core", "facade.py"), """
+    _write(
+        tmp_path,
+        _p("core", "facade.py"),
+        """
         from core.mod_a import _secret
 
         __all__ = ["__version__", "public"]
-    """)
+    """,
+    )
     assert scan_private_imports.main(root + ["--fail-on-new"]) == 1
     assert (
         f"基线条目已清理，请从基线移除（--refresh）：{_p('core', 'facade.py')} kind=private_name_exported count=1"
@@ -875,7 +966,10 @@ def test_private_import_counts_exports_in_module_control_blocks_not_in_function_
     from tools import scan_private_imports
 
     # 平台分支与可选依赖分支里的 __all__ 仍是模块导出；函数体里的同名变量只是局部变量。
-    _write(tmp_path, _p("core", "file_lock.py"), """
+    _write(
+        tmp_path,
+        _p("core", "file_lock.py"),
+        """
         import sys
 
         if sys.platform == "win32":
@@ -892,7 +986,8 @@ def test_private_import_counts_exports_in_module_control_blocks_not_in_function_
         def _debug_exports():
             __all__ = ["_debug_only"]
             return __all__
-    """)
+    """,
+    )
     assert scan_private_imports.main(["--repo-root", str(tmp_path), "--json"]) == 0
     entries = json.loads(capsys.readouterr().out)["entries"]
     assert [(entry["kind"], entry["count"], entry["symbols"]) for entry in entries] == [
@@ -907,7 +1002,9 @@ def test_cli_json_and_parse_failure(tmp_path, capsys):
     assert payload["rule"] == "over_defense"
     assert payload["total"] == 13
     # 处方只放在新增的顶层键里；entries 条目形状与基线一致。
-    assert {frozenset(entry) for entry in payload["entries"]} == {frozenset({"path", "kind", "count", "lines", "symbols"})}
+    assert {frozenset(entry) for entry in payload["entries"]} == {
+        frozenset({"path", "kind", "count", "lines", "symbols"})
+    }
     assert len(payload["prescriptions"]) == 13
     assert {(item["path"], item["kind"]) for item in payload["prescriptions"]} == {
         (entry["path"], entry["kind"]) for entry in payload["entries"]
@@ -942,7 +1039,12 @@ def test_refresh_rejects_offsetting_new_debt_with_removed_old_debt(tmp_path, cap
     assert err_inc is not None and f"增加：{_p('core', 'a.py')} kind=private_symbol 1 -> 2" in err_inc
 
     # 纯减少（无 new 无 increased）允许刷新
-    assert boundary_baseline.refresh_growth_error("private_import", {(_p("core", "a.py"), "private_symbol"): 1}, previous_inc) is None
+    assert (
+        boundary_baseline.refresh_growth_error(
+            "private_import", {(_p("core", "a.py"), "private_symbol"): 1}, previous_inc
+        )
+        is None
+    )
 
     # 2) scan_private_imports & scan_sql_boundary CLI 端到端验证：删旧抵新被拒绝
     _write(tmp_path, _p("core", "mod_a.py"), "_secret_a = 1\n_secret_b = 2\n")
@@ -992,11 +1094,13 @@ def test_load_baseline_strictly_validates_external_json_and_all_scanners_preserv
             load_baseline(str(baseline_file), expected_rule="private_import")
 
     for bad_count in (True, False, 1.5, 1.0, 0, -1, "1", None):
-        _write_raw({
-            "schema_version": 1,
-            "rule": "private_import",
-            "entries": [{"path": sample_path, "kind": "private_symbol", "count": bad_count}],
-        })
+        _write_raw(
+            {
+                "schema_version": 1,
+                "rule": "private_import",
+                "entries": [{"path": sample_path, "kind": "private_symbol", "count": bad_count}],
+            }
+        )
         with pytest.raises(BoundaryBaselineError, match="正整数"):
             load_baseline(str(baseline_file), expected_rule="private_import")
 
@@ -1011,11 +1115,13 @@ def test_load_baseline_strictly_validates_external_json_and_all_scanners_preserv
         with pytest.raises(BoundaryBaselineError):
             load_baseline(str(baseline_file), expected_rule="private_import")
 
-    _write_raw({
-        "schema_version": 1,
-        "rule": "private_import",
-        "entries": [valid_entry, {"path": sample_path.replace("/", "\\"), "kind": " private_symbol ", "count": 1}],
-    })
+    _write_raw(
+        {
+            "schema_version": 1,
+            "rule": "private_import",
+            "entries": [valid_entry, {"path": sample_path.replace("/", "\\"), "kind": " private_symbol ", "count": 1}],
+        }
+    )
     with pytest.raises(BoundaryBaselineError, match="重复条目"):
         load_baseline(str(baseline_file), expected_rule="private_import")
 
@@ -1116,10 +1222,12 @@ def test_load_baseline_strictly_validates_external_json_and_all_scanners_preserv
     assert captured.err == ""
 
 
-
 def test_dict_subscript_write_rule_distinguishes_reads_and_writes(tmp_path):
     dict_rw_path = _p("core", "dict_rw.py")
-    _write(tmp_path, dict_rw_path, """
+    _write(
+        tmp_path,
+        dict_rw_path,
+        """
         class Sample:
             def read_only(self, obj, k):
                 a = self.__dict__.get("x")
@@ -1133,7 +1241,8 @@ def test_dict_subscript_write_rule_distinguishes_reads_and_writes(tmp_path):
                 left, obj.__dict__["y"] = 1, 2
                 obj.__dict__["z"]: int = 3
                 return left
-    """)
+    """,
+    )
     result = scanner.scan(str(tmp_path))
     grouped = _by_kind(result)
     assert result["kind_totals"]["dict_subscript_write"] == 4

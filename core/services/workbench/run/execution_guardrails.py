@@ -150,11 +150,7 @@ def inspect_execution_guardrails_from_projections(
         evaluated_at=evaluated_at,
     )
     _, _, _, seed_results = _execution_seeds(operations, guarded)
-    blocked = tuple(
-        op_id
-        for op_id, fact in sorted(guarded.items())
-        if ledger_execution_blocked(fact)
-    )
+    blocked = tuple(op_id for op_id, fact in sorted(guarded.items()) if ledger_execution_blocked(fact))
     return ExecutionGuardrailTriage(seed_results, blocked, guarded, all_facts)
 
 
@@ -179,9 +175,7 @@ def build_execution_guardrails_from_projections(
         evaluated_at=evaluated_at,
     )
     ensure_ledger_execution_schedulable(guarded, merged_external_op_ids=merged_external_op_ids)
-    completed_op_ids, continuation_op_ids, paused_op_ids, execution_seed_results = _execution_seeds(
-        operations, guarded
-    )
+    completed_op_ids, continuation_op_ids, paused_op_ids, execution_seed_results = _execution_seeds(operations, guarded)
     return ExecutionGuardrailResult(
         execution_facts=execution_facts,
         completed_op_ids=completed_op_ids,

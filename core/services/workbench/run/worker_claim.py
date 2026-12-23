@@ -32,7 +32,9 @@ def claim_run(conn, run_ref, now) -> Optional[Dict[str, Any]]:
         with TransactionManager(conn).transaction(begin_immediate=True):
             head = repo.head(run_ref)
             if head is None:
-                raise WorkbenchCommandRejected("entity_not_found", "找不到这次排产，页面没有打开。请到「排产记录」重新选择。", 404)
+                raise WorkbenchCommandRejected(
+                    "entity_not_found", "找不到这次排产，页面没有打开。请到「排产记录」重新选择。", 404
+                )
             if head["state"] != "queued":
                 return {"run_ref": run_ref, "state": head["state"]}
             repo.claim(run_ref, PROCESS_EXECUTOR_REF, now())

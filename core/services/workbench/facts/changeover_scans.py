@@ -104,14 +104,22 @@ def changeover_input(arrangements: Sequence[ChangeoverArrangement]) -> Changeove
 
 def _ends(previous: ChangeoverArrangement, current: ChangeoverArrangement) -> Dict[str, Any]:
     """一次切换或一条重叠指名的设备与两端安排：各自的工序、行、报工段、导航段与实际起止。"""
-    return {"machine_ref": current.machine_ref, "machine_label": current.machine_label,
-            "previous_operation_ref": previous.operation_ref, "next_operation_ref": current.operation_ref,
-            "previous_row_ref": previous.row_ref, "next_row_ref": current.row_ref,
-            "previous_segment_index": previous.segment_index, "next_segment_index": current.segment_index,
-            "previous_display_segment_index": previous.display_segment_index,
-            "next_display_segment_index": current.display_segment_index,
-            "previous_start": previous.start.isoformat(), "previous_end": previous.end.isoformat(),
-            "next_start": current.start.isoformat(), "next_end": current.end.isoformat()}
+    return {
+        "machine_ref": current.machine_ref,
+        "machine_label": current.machine_label,
+        "previous_operation_ref": previous.operation_ref,
+        "next_operation_ref": current.operation_ref,
+        "previous_row_ref": previous.row_ref,
+        "next_row_ref": current.row_ref,
+        "previous_segment_index": previous.segment_index,
+        "next_segment_index": current.segment_index,
+        "previous_display_segment_index": previous.display_segment_index,
+        "next_display_segment_index": current.display_segment_index,
+        "previous_start": previous.start.isoformat(),
+        "previous_end": previous.end.isoformat(),
+        "next_start": current.start.isoformat(),
+        "next_end": current.end.isoformat(),
+    }
 
 
 def _gap_rules(gap: ChgGapRow) -> Tuple[Tuple[str, str, str], ...]:
@@ -145,22 +153,41 @@ class ChangeoverScan:
     _consulted: Tuple[int, ...]
 
     @classmethod
-    def of(cls, row: ChgScanResultRow, arrangement: Callable[[int], ChangeoverArrangement], *,
-           covered: Tuple[str, ...], events: Tuple[ChgEventRow, ...], gaps: Tuple[ChgGapRow, ...],
-           conflicts: Tuple[ChgConflictRow, ...], consulted: Tuple[int, ...]) -> "ChangeoverScan":
+    def of(
+        cls,
+        row: ChgScanResultRow,
+        arrangement: Callable[[int], ChangeoverArrangement],
+        *,
+        covered: Tuple[str, ...],
+        events: Tuple[ChgEventRow, ...],
+        gaps: Tuple[ChgGapRow, ...],
+        conflicts: Tuple[ChgConflictRow, ...],
+        consulted: Tuple[int, ...],
+    ) -> "ChangeoverScan":
         complete = row.state == CHG_SCAN_COMPLETE
         messages = [message for gap in gaps for _field, _code, message in _gap_rules(gap)]
         if conflicts:
             messages.append(ARRANGEMENT_CONFLICT_MESSAGE)
         return cls(
-            count=row.event_count if complete else None, known_count=row.event_count,
+            count=row.event_count if complete else None,
+            known_count=row.event_count,
             changed_machine_count=row.changed_machine_count if complete else None,
-            known_changed_machine_count=row.changed_machine_count, state=_STATES[row.state],
-            unknown_count=row.unknown_count, covered_operation_refs=covered, conflict=_CONFLICTS[row.conflict_state],
-            conflict_count=row.conflict_count, reason="；".join(dict.fromkeys(messages)) or None,
-            consulted_row_actuals=row.consulted_row_actuals, consulted_background=row.consulted_background,
-            metric_version=CHANGEOVER_METRIC_VERSION, _arrangement=arrangement, _events=events, _gaps=gaps,
-            _conflicts=conflicts, _consulted=consulted)
+            known_changed_machine_count=row.changed_machine_count,
+            state=_STATES[row.state],
+            unknown_count=row.unknown_count,
+            covered_operation_refs=covered,
+            conflict=_CONFLICTS[row.conflict_state],
+            conflict_count=row.conflict_count,
+            reason="；".join(dict.fromkeys(messages)) or None,
+            consulted_row_actuals=row.consulted_row_actuals,
+            consulted_background=row.consulted_background,
+            metric_version=CHANGEOVER_METRIC_VERSION,
+            _arrangement=arrangement,
+            _events=events,
+            _gaps=gaps,
+            _conflicts=conflicts,
+            _consulted=consulted,
+        )
 
     @cached_property
     def consulted_keys(self) -> FrozenSet[ChangeoverPhysicalKey]:
@@ -169,22 +196,35 @@ class ChangeoverScan:
 
     def summary(self) -> Dict[str, Any]:
         """只有计数与成员，各计数读者都这样取（``build_changeover_metrics``）。"""
-        return {"count": self.count, "known_count": self.known_count,
-                "changed_machine_count": self.changed_machine_count,
-                "known_changed_machine_count": self.known_changed_machine_count, "state": self.state,
-                "unknown_count": self.unknown_count, "covered_operation_refs": list(self.covered_operation_refs),
-                "metric_version": self.metric_version}
+        return {
+            "count": self.count,
+            "known_count": self.known_count,
+            "changed_machine_count": self.changed_machine_count,
+            "known_changed_machine_count": self.known_changed_machine_count,
+            "state": self.state,
+            "unknown_count": self.unknown_count,
+            "covered_operation_refs": list(self.covered_operation_refs),
+            "metric_version": self.metric_version,
+        }
 
     def events(self) -> List[Dict[str, Any]]:
         """已确认的切换，按后段起点、设备与机内位置排序。"""
         result = []
         for event in self._events:
             previous, current = self._arrangement(event.previous_idx), self._arrangement(event.current_idx)
-            result.append({**_ends(previous, current),
-                           "previous_type_ref": previous.type_ref, "next_type_ref": current.type_ref,
-                           "previous_type": previous.type_label, "next_type": current.type_label,
-                           "sequence": event.sequence, "overlap": previous.end > current.start,
-                           "conflict": event.conflict, "state": "partial" if event.conflict else "complete"})
+            result.append(
+                {
+                    **_ends(previous, current),
+                    "previous_type_ref": previous.type_ref,
+                    "next_type_ref": current.type_ref,
+                    "previous_type": previous.type_label,
+                    "next_type": current.type_label,
+                    "sequence": event.sequence,
+                    "overlap": previous.end > current.start,
+                    "conflict": event.conflict,
+                    "state": "partial" if event.conflict else "complete",
+                }
+            )
         return result
 
     def issues(self) -> List[Dict[str, Any]]:
@@ -195,31 +235,67 @@ class ChangeoverScan:
         for gap in self._gaps:
             row = self._arrangement(gap.arrangement_idx)
             located = {"machine_ref": row.machine_ref} if row.machine_ref is not None else {}
-            issues.extend({"code": code, "message": message, "field": field, **located,
-                           "operation_ref": row.operation_ref, "row_ref": row.row_ref}
-                          for field, code, message in _gap_rules(gap))
-        issues.extend({"code": ARRANGEMENT_CONFLICT_CODE, "message": ARRANGEMENT_CONFLICT_MESSAGE,
-                       **_ends(self._arrangement(item.previous_idx), self._arrangement(item.current_idx))}
-                      for item in self._conflicts)
+            issues.extend(
+                {
+                    "code": code,
+                    "message": message,
+                    "field": field,
+                    **located,
+                    "operation_ref": row.operation_ref,
+                    "row_ref": row.row_ref,
+                }
+                for field, code, message in _gap_rules(gap)
+            )
+        issues.extend(
+            {
+                "code": ARRANGEMENT_CONFLICT_CODE,
+                "message": ARRANGEMENT_CONFLICT_MESSAGE,
+                **_ends(self._arrangement(item.previous_idx), self._arrangement(item.current_idx)),
+            }
+            for item in self._conflicts
+        )
         return issues
 
     def details(self) -> Dict[str, Any]:
         """已确认的切换与全部问题：事件明细展示的内容。"""
-        return {"events": self.events(), "count": self.count,
-                "known_count": self.known_count, "changed_machine_count": self.changed_machine_count,
-                "known_changed_machine_count": self.known_changed_machine_count, "state": self.state,
-                "unknown_count": self.unknown_count, "covered_operation_refs": list(self.covered_operation_refs),
-                "conflict": self.conflict, "conflict_count": self.conflict_count, "issues": self.issues(),
-                "metric_version": self.metric_version, "source": "saved_arrangement_sequence"}
+        return {
+            "events": self.events(),
+            "count": self.count,
+            "known_count": self.known_count,
+            "changed_machine_count": self.changed_machine_count,
+            "known_changed_machine_count": self.known_changed_machine_count,
+            "state": self.state,
+            "unknown_count": self.unknown_count,
+            "covered_operation_refs": list(self.covered_operation_refs),
+            "conflict": self.conflict,
+            "conflict_count": self.conflict_count,
+            "issues": self.issues(),
+            "metric_version": self.metric_version,
+            "source": "saved_arrangement_sequence",
+        }
 
 
 #: 没有保存安排的一侧：计数始终未知，绝不是 0。
 UNAVAILABLE_CHANGEOVER_SCAN = ChangeoverScan(
-    count=None, known_count=None, changed_machine_count=None, known_changed_machine_count=None, state="unavailable",
-    unknown_count=1, covered_operation_refs=(), conflict=None, conflict_count=None,
-    reason=ARRANGEMENTS_UNAVAILABLE_MESSAGE, consulted_row_actuals=False, consulted_background=False,
-    metric_version=CHANGEOVER_METRIC_VERSION, _arrangement=().__getitem__, _events=(), _gaps=(), _conflicts=(),
-    _consulted=())
+    count=None,
+    known_count=None,
+    changed_machine_count=None,
+    known_changed_machine_count=None,
+    state="unavailable",
+    unknown_count=1,
+    covered_operation_refs=(),
+    conflict=None,
+    conflict_count=None,
+    reason=ARRANGEMENTS_UNAVAILABLE_MESSAGE,
+    consulted_row_actuals=False,
+    consulted_background=False,
+    metric_version=CHANGEOVER_METRIC_VERSION,
+    _arrangement=().__getitem__,
+    _events=(),
+    _gaps=(),
+    _conflicts=(),
+    _consulted=(),
+)
 
 #: 一次扫描：来源在帧内的下标、范围工序、半开窗口的起止微秒（None 读整条序列）。
 _Scan = Tuple[int, FrozenSet[str], Optional[Tuple[int, int]]]
@@ -239,30 +315,50 @@ def _project(inputs: Sequence[ChangeoverInput], scans: Sequence[_Scan]) -> List[
             ranks[index] = rank
         for index, machine_ref in enumerate(item.machine_refs):
             type_ref = item.type_refs[index]
-            arrangements.append(ChgArrangementRow(
-                item.start_us[index], item.end_us[index], ranks[index], operation_index[item.operation_refs[index]],
-                machine_ref is not None, 0 if machine_ref is None else frame.machines[machine_ref],
-                type_ref is not None, 0 if type_ref is None else types.setdefault(type_ref, len(types)),
-                item.kinds[index]))
+            arrangements.append(
+                ChgArrangementRow(
+                    item.start_us[index],
+                    item.end_us[index],
+                    ranks[index],
+                    operation_index[item.operation_refs[index]],
+                    machine_ref is not None,
+                    0 if machine_ref is None else frame.machines[machine_ref],
+                    type_ref is not None,
+                    0 if type_ref is None else types.setdefault(type_ref, len(types)),
+                    item.kinds[index],
+                )
+            )
     scan_rows: List[ChgScanRow] = []
     scope_rows: List[ChgScopeOperationRow] = []
     for source, scope, window in scans:
         members = sorted(operation_index[ref] for ref in scope if ref in operation_index)
-        scan_rows.append(ChgScanRow(source, window is not None, 0 if window is None else frame.window(*window), len(members)))
+        scan_rows.append(
+            ChgScanRow(source, window is not None, 0 if window is None else frame.window(*window), len(members))
+        )
         scope_rows.extend(ChgScopeOperationRow(op) for op in members)
-    frame.add(BIT_CHANGEOVERS, chg_operation_count=len(operations),
-              chg_sources=[ChgSourceRow(len(item.start_us)) for item in inputs], chg_arrangements=arrangements,
-              chg_scans=scan_rows, chg_scope_operations=scope_rows)
+    frame.add(
+        BIT_CHANGEOVERS,
+        chg_operation_count=len(operations),
+        chg_sources=[ChgSourceRow(len(item.start_us)) for item in inputs],
+        chg_arrangements=arrangements,
+        chg_scans=scan_rows,
+        chg_scope_operations=scope_rows,
+    )
     response = frame.run()
     covered, events, gaps = iter(response.chg_covered), iter(response.chg_events), iter(response.chg_gaps)
     conflicts, consulted = iter(response.chg_conflicts), iter(response.chg_consulted)
-    return [ChangeoverScan.of(
-        row, inputs[source].arrangement,
-        covered=tuple(operations[item.operation_idx] for item in islice(covered, row.covered_count)),
-        events=tuple(islice(events, row.event_count)), gaps=tuple(islice(gaps, row.gap_count)),
-        conflicts=tuple(islice(conflicts, row.conflict_count)),
-        consulted=tuple(item.arrangement_idx for item in islice(consulted, row.consulted_count)))
-        for (source, _scope, _window), row in zip(scans, response.chg_scan_results)]
+    return [
+        ChangeoverScan.of(
+            row,
+            inputs[source].arrangement,
+            covered=tuple(operations[item.operation_idx] for item in islice(covered, row.covered_count)),
+            events=tuple(islice(events, row.event_count)),
+            gaps=tuple(islice(gaps, row.gap_count)),
+            conflicts=tuple(islice(conflicts, row.conflict_count)),
+            consulted=tuple(item.arrangement_idx for item in islice(consulted, row.consulted_count)),
+        )
+        for (source, _scope, _window), row in zip(scans, response.chg_scan_results)
+    ]
 
 
 def _frames(inputs: Sequence[ChangeoverInput], scans: Sequence[_Scan]) -> Iterator[Tuple[List[int], List[int]]]:
@@ -291,16 +387,20 @@ def _scan_all(inputs: Sequence[ChangeoverInput], scans: Sequence[_Scan]) -> List
     results: Dict[int, ChangeoverScan] = {}
     for sources, members in _frames(inputs, scans):
         local = {source: position for position, source in enumerate(sources)}
-        projected = _project([inputs[source] for source in sources],
-                             [(local[scans[index][0]], scans[index][1], scans[index][2]) for index in members])
+        projected = _project(
+            [inputs[source] for source in sources],
+            [(local[scans[index][0]], scans[index][1], scans[index][2]) for index in members],
+        )
         results.update(zip(members, projected))
     return [results[index] for index in range(len(scans))]
 
 
 def scan_changeover_inputs(requests: Sequence[Tuple[ChangeoverInput, AbstractSet[str]]]) -> List[ChangeoverScan]:
     """每个来源整条序列的一次扫描，范围是各自的工序：试调两侧在一帧里扫完。"""
-    return _scan_all([item for item, _scope in requests],
-                     [(index, frozenset(scope), None) for index, (_item, scope) in enumerate(requests)])
+    return _scan_all(
+        [item for item, _scope in requests],
+        [(index, frozenset(scope), None) for index, (_item, scope) in enumerate(requests)],
+    )
 
 
 class ChangeoverScans:
@@ -314,8 +414,14 @@ class ChangeoverScans:
         self._scans: List[_Scan] = []
         self._results: Dict[int, ChangeoverScan] = {}
 
-    def register(self, source_key: Hashable, load: Callable[[], ChangeoverInput], *, scope: AbstractSet[str],
-                 window: Optional[Tuple[datetime, datetime]]) -> int:
+    def register(
+        self,
+        source_key: Hashable,
+        load: Callable[[], ChangeoverInput],
+        *,
+        scope: AbstractSet[str],
+        window: Optional[Tuple[datetime, datetime]],
+    ) -> int:
         """登记来源 ``source_key``（首次登记时用 ``load`` 读出它的安排）在半开窗口 ``window``（None 读整条序列）里、
         以 ``scope`` 为范围工序的一次扫描；同一来源、范围与窗口只算一次。"""
         if source_key not in self._sources:

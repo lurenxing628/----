@@ -108,7 +108,9 @@ def _load_manual_source(manual_path: Optional[str], candidates: List[str]) -> Tu
         return "说明书加载失败。请刷新重试；仍不行请联系维护人员。", None, False
 
 
-def _build_manual_download_url(manual_path: Optional[str], safe_src: Optional[str], safe_page: Optional[str]) -> Optional[str]:
+def _build_manual_download_url(
+    manual_path: Optional[str], safe_src: Optional[str], safe_page: Optional[str]
+) -> Optional[str]:
     if not manual_path:
         return None
 
@@ -133,7 +135,7 @@ def _manual_section_map(manual_text: str) -> Dict[str, Dict[str, Any]]:
         if not title or title in sections:
             continue
         parts = [block["source"]]
-        for follower in blocks[index + 1:]:
+        for follower in blocks[index + 1 :]:
             if follower["level"] <= block["level"]:
                 break
             parts.append(follower["source"])
@@ -150,13 +152,17 @@ def _build_related_manual_links(
         if related is None:
             raise ValueError(f"page_manuals_registry related view is not registered: {view_id!r}")
         section = sections.get(related["heading"])
-        out.append({
-            "view": view_id,
-            "title": related["title"],
-            "summary": related["summary"],
-            "url": _build_manual_page_url(link_src, view_id),
-            "full_manual_section_url": _build_full_manual_section_url(link_src, section["anchor"]) if section else "",
-        })
+        out.append(
+            {
+                "view": view_id,
+                "title": related["title"],
+                "summary": related["summary"],
+                "url": _build_manual_page_url(link_src, view_id),
+                "full_manual_section_url": _build_full_manual_section_url(link_src, section["anchor"])
+                if section
+                else "",
+            }
+        )
     return out
 
 
@@ -203,22 +209,24 @@ def _build_manual_page_view_state(
             state["page_warning"] = PAGE_SECTION_MISSING_WARNING
         return state
 
-    state.update({
-        "manual_mode": "page",
-        "current_manual": {
-            "view": entry["view"],
-            "title": entry["title"],
-            "summary": entry["summary"],
-            "heading": entry["heading"],
-            "anchor": section["anchor"],
-            "full_manual_label": FULL_MANUAL_LABEL,
-        },
-        "related_manuals": _build_related_manual_links(entry, link_src, sections),
-        "fallback_text": section["source"],
-        "full_manual_section_url": _build_full_manual_section_url(link_src, section["anchor"]),
-        "page_title": "本页说明 - " + entry["title"],
-        "download_button_label": "下载整本说明书",
-    })
+    state.update(
+        {
+            "manual_mode": "page",
+            "current_manual": {
+                "view": entry["view"],
+                "title": entry["title"],
+                "summary": entry["summary"],
+                "heading": entry["heading"],
+                "anchor": section["anchor"],
+                "full_manual_label": FULL_MANUAL_LABEL,
+            },
+            "related_manuals": _build_related_manual_links(entry, link_src, sections),
+            "fallback_text": section["source"],
+            "full_manual_section_url": _build_full_manual_section_url(link_src, section["anchor"]),
+            "page_title": "本页说明 - " + entry["title"],
+            "download_button_label": "下载整本说明书",
+        }
+    )
     return state
 
 
@@ -250,22 +258,24 @@ def config_manual_page():
 
     # 整本模式下 fallback_text 就是整本原文；本页模式下是截取的章节。
     blocks = manual_blocks(view_state["fallback_text"])
-    response = current_app.make_response(render_template(
-        'workbench/manual.html',
-        title=view_state["page_title"],
-        manual_mode=view_state["manual_mode"],
-        manual_available=manual_available,
-        blocks=blocks,
-        outline=manual_outline(blocks),
-        manual_mtime=manual_mtime,
-        download_url=download_url,
-        back_url=view_state["back_url"],
-        current_manual=view_state["current_manual"],
-        related_manuals=view_state["related_manuals"],
-        full_manual_section_url=view_state["full_manual_section_url"],
-        download_button_label=view_state["download_button_label"],
-        back_button_label=view_state["back_button_label"],
-    ))
+    response = current_app.make_response(
+        render_template(
+            "workbench/manual.html",
+            title=view_state["page_title"],
+            manual_mode=view_state["manual_mode"],
+            manual_available=manual_available,
+            blocks=blocks,
+            outline=manual_outline(blocks),
+            manual_mtime=manual_mtime,
+            download_url=download_url,
+            back_url=view_state["back_url"],
+            current_manual=view_state["current_manual"],
+            related_manuals=view_state["related_manuals"],
+            full_manual_section_url=view_state["full_manual_section_url"],
+            download_button_label=view_state["download_button_label"],
+            back_button_label=view_state["back_button_label"],
+        )
+    )
     response.headers["Cache-Control"] = "no-store"
     return response
 

@@ -20,7 +20,7 @@ class ResourceColumnRejected(WorkbenchCommandRejected):
 
 def action_column_field(field: str) -> str:
     """领域层字段路径（如 fields.unit）转文件预检列键（unit）；顶层键原样返回。"""
-    return field[len("fields."):] if field.startswith("fields.") else field
+    return field[len("fields.") :] if field.startswith("fields.") else field
 
 
 def action_kind(kind):
@@ -60,9 +60,23 @@ def check_category(kind, raw, category):
 def action_row(number, action=None):
     """A fresh preview row, rejected until classified. ``reference_count`` starts unknown (``None``): the family
     gives the real count where it recognizes the record, and 0 for a new code."""
-    return {"row": number, "business_code": None, "entity_ref": None, "action": action,
-            "result": "rejected", "before": None, "after": None, "changes": {}, "errors": [], "notes": [],
-            "requires_confirmation": False, "reference_count": None, "reference_fields": [], "expected": None, "input": None}
+    return {
+        "row": number,
+        "business_code": None,
+        "entity_ref": None,
+        "action": action,
+        "result": "rejected",
+        "before": None,
+        "after": None,
+        "changes": {},
+        "errors": [],
+        "notes": [],
+        "requires_confirmation": False,
+        "reference_count": None,
+        "reference_fields": [],
+        "expected": None,
+        "input": None,
+    }
 
 
 def reject_action_row(row, message, *, field="input", code="invalid_input"):

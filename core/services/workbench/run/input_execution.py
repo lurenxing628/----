@@ -48,7 +48,11 @@ class ExecutionGuardState:
 def _validate_execution_target(op, batches, projection):
     basis, quantity = target_quantity(op.piece_id, batches[op.batch_id].quantity)
     if projection.target_quantity != quantity or projection.target_basis != basis:
-        fail("execution_target_changed", "这道工序的报工目标数量和当前批次数量对不上，这次排产没有开始。请到现场记录核对后重试。", op_id=op.id)
+        fail(
+            "execution_target_changed",
+            "这道工序的报工目标数量和当前批次数量对不上，这次排产没有开始。请到现场记录核对后重试。",
+            op_id=op.id,
+        )
 
 
 def verify_piece_quantities(scope, refs, projections):
@@ -56,7 +60,10 @@ def verify_piece_quantities(scope, refs, projections):
     ``remaining_quantity is None``。"""
     for work in scope.operations:
         if projections[refs[work.op_id]].remaining_quantity is None:
-            block("piece_execution_quantity_unproven", "报工数量缺失、互相矛盾或超过目标量，本次没有采用。请到现场记录核对后重新排产。")
+            block(
+                "piece_execution_quantity_unproven",
+                "报工数量缺失、互相矛盾或超过目标量，本次没有采用。请到现场记录核对后重新排产。",
+            )
 
 
 def _operations_by_ref(facts, refs: Sequence[str]) -> Dict[str, Mapping[str, Any]]:
@@ -105,10 +112,9 @@ def machine_changeover_background(
                 bucket[key] = ChangeoverSegment(seg.start, seg.end, op_id, op_type_id)
     if not by_machine:
         return EMPTY_CHANGEOVER_BACKGROUND
-    return MappingProxyType({
-        machine: tuple(bucket[key] for key in sorted(bucket))
-        for machine, bucket in by_machine.items()
-    })
+    return MappingProxyType(
+        {machine: tuple(bucket[key] for key in sorted(bucket)) for machine, bucket in by_machine.items()}
+    )
 
 
 def scan_outside_execution(
@@ -136,8 +142,11 @@ def scan_outside_execution(
         and cast(str, projection.confirmed_finish) > since_iso
     }
     operations = _operations_by_ref(facts, list(finished))
-    matched = [(ref, operations[ref], projection) for ref, projection in finished.items()
-               if operations[ref]["source"] != "external"]
+    matched = [
+        (ref, operations[ref], projection)
+        for ref, projection in finished.items()
+        if operations[ref]["source"] != "external"
+    ]
     if not matched:
         return (), frozenset(), frozenset()
     require_protection_window(len(matched), "排产")
@@ -148,7 +157,9 @@ def scan_outside_execution(
     for ref, op, projection in matched:
         point = is_point_work(op["source"], op["setup_us"], op["unit_us"], projection.target_quantity)
         # 台账完工的报工必填项齐全，起止都在。
-        for begin, end, report in cast(Tuple[Tuple[datetime, datetime, ProductionReport], ...], report_segments(projection)):
+        for begin, end, report in cast(
+            Tuple[Tuple[datetime, datetime, ProductionReport], ...], report_segments(projection)
+        ):
             if end <= since or (point and begin == end and report.effective_processing_hours == 0):
                 continue
             machine = resources.get(("machine", report.actual_machine_ref))
@@ -238,8 +249,7 @@ def execution_guards(
             internal_reservation_starts(
                 held_seeds=retained_seeds,
                 continuation_starts=(
-                    cast(datetime, execution_facts[op_id].continuation_tail_start)
-                    for op_id in continuations
+                    cast(datetime, execution_facts[op_id].continuation_tail_start) for op_id in continuations
                 ),
             ),
         )

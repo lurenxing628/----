@@ -82,8 +82,12 @@ def _receipt_record(state, raw) -> RunReceipt:
     """
     body = read_stored_json(raw, dict)
     if state in RUN_RESULT_STATE_VALUES:
-        if (not keys_conform(body, PERSISTED_RECEIPT_KEYS) or body["result_persisted"] is not True
-                or body["error"] is not None or body["state"] != state):
+        if (
+            not keys_conform(body, PERSISTED_RECEIPT_KEYS)
+            or body["result_persisted"] is not True
+            or body["error"] is not None
+            or body["state"] != state
+        ):
             corrupt()
         candidates = body["candidates"]
         if type(candidates) is not list or not candidates or len(candidates) > MAX_CANDIDATES:
@@ -114,9 +118,13 @@ def _receipt_record(state, raw) -> RunReceipt:
             operation_effort,
             candidates_by_ref=candidates_by_ref,
         )
-    if (state not in (RunState.FAILED.value, RunState.INTERRUPTED.value)
-            or not keys_conform(body, FAILED_RECEIPT_KEYS, FAILED_RECEIPT_OPTIONAL_KEYS)
-            or body["result_persisted"] is not False or body["candidates"] != [] or body["state"] != state):
+    if (
+        state not in (RunState.FAILED.value, RunState.INTERRUPTED.value)
+        or not keys_conform(body, FAILED_RECEIPT_KEYS, FAILED_RECEIPT_OPTIONAL_KEYS)
+        or body["result_persisted"] is not False
+        or body["candidates"] != []
+        or body["state"] != state
+    ):
         corrupt()
     return FailedReceipt(state, body["error"], body.get("diagnostic"))
 
@@ -190,13 +198,15 @@ class CandidateStore:
             bounded_size(row[5], MAX_ARTIFACT_BYTES)
             total_bytes += row[5]
             bounded_size(total_bytes, MAX_COLLECTION_BYTES)
-            rows.append({
-                "candidate_ref": row[0],
-                "run_ref": row[1],
-                "task_count": row[2],
-                "sequence": row[3],
-                "strategy_role": row[4],
-            })
+            rows.append(
+                {
+                    "candidate_ref": row[0],
+                    "run_ref": row[1],
+                    "task_count": row[2],
+                    "sequence": row[3],
+                    "strategy_role": row[4],
+                }
+            )
         self._manifest_by_run[run_ref] = rows
         return rows
 

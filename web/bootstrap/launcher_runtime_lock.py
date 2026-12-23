@@ -95,7 +95,9 @@ def _raise_uncertain_runtime_lock(result: RuntimeLockReadResult) -> None:
     raise RuntimeLockError("检测到运行时锁但无法确认归属，为避免重复启动或误删他人锁，请稍后重试。") from None
 
 
-def is_runtime_lock_active(lock_payload: Dict[str, Any], expected_exe_path: str = "", *, local_probe_only: bool = False) -> bool:
+def is_runtime_lock_active(
+    lock_payload: Dict[str, Any], expected_exe_path: str = "", *, local_probe_only: bool = False
+) -> bool:
     # 读出的锁带 state_dir；镜像核对时传入的运行时契约没有它，探测失败只写 stderr。
     state_dir: Optional[str] = lock_payload.get("state_dir")
     pid = lock_payload["pid"]
@@ -137,7 +139,7 @@ def _runtime_lock_payload(owner_s: str, exe_path_s: str, database: str) -> Dict[
         "exe_path": exe_path_s,
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         # B03 方案丙补充：锁 payload 记录被保护的 DB 身份（入口归一后的路径），供诊断与读取端核对
-        #（bat 的 :read_lock_file 只取 owner/pid，多余键按合同被忽略）。
+        # （bat 的 :read_lock_file 只取 owner/pid，多余键按合同被忽略）。
         "db_path": database,
     }
 
@@ -264,7 +266,9 @@ def _rollback_own_runtime_lock(lock_path: str, own_payload: Dict[str, Any]) -> N
             result = read_runtime_lock_result_from_path(lock_path)
             if result.status == LOCK_STATUS_MISSING:
                 return
-            removed = result.ok and lock_identity_fields(cast(Dict[str, Any], result.payload)) == lock_identity_fields(own_payload)
+            removed = result.ok and lock_identity_fields(cast(Dict[str, Any], result.payload)) == lock_identity_fields(
+                own_payload
+            )
             if removed:
                 remove_fixed_file(lock_path)
     except (RuntimeLockError, OSError) as exc:
@@ -332,7 +336,9 @@ def _release_lock_from_result(result: RuntimeLockReadResult, expected_payload: D
     existing = cast(Dict[str, Any], result.payload)
     # 身份字段含 pid：只释放与原 claim 完全一致的锁。
     if lock_identity_fields(existing) != lock_identity_fields(expected_payload):
-        launcher_log_warning(None, "释放运行时锁时归属已变化，已保留当前实例锁：path=%s", result.path, state_dir=result.state_dir)
+        launcher_log_warning(
+            None, "释放运行时锁时归属已变化，已保留当前实例锁：path=%s", result.path, state_dir=result.state_dir
+        )
         return False
     state_dir = existing["state_dir"]
     try:
@@ -340,7 +346,9 @@ def _release_lock_from_result(result: RuntimeLockReadResult, expected_payload: D
     except FileNotFoundError:
         pass
     except OSError as exc:
-        launcher_log_warning(None, "释放运行时锁失败，已继续：path=%s error=%s", existing["path"], exc, state_dir=state_dir)
+        launcher_log_warning(
+            None, "释放运行时锁失败，已继续：path=%s error=%s", existing["path"], exc, state_dir=state_dir
+        )
         return False
     return True
 
@@ -362,9 +370,7 @@ def release_runtime_lock(state_dir: str, *, expected_payload: Dict[str, Any]) ->
     resolved_state_dir = (
         expected_payload["state_dir"] if "state_dir" in expected_payload else os.path.abspath(state_dir)
     )
-    shell_lock_path = (
-        expected_payload["path"] if "path" in expected_payload else runtime_lock_path(resolved_state_dir)
-    )
+    shell_lock_path = expected_payload["path"] if "path" in expected_payload else runtime_lock_path(resolved_state_dir)
     shell_released = _release_lock_file(
         shell_lock_path, state_dir=resolved_state_dir, expected_payload=expected_payload
     )

@@ -22,12 +22,20 @@ from .write_context import (
 
 SCOPE = "workbench-operator-machine-permissions-v1"
 _SIDES = {
-    "operator": {"service": operator_side.WorkbenchOperatorMachinePermissions, "operation": operator_side.OPERATION,
-                 "subject": "operator_ref", "mismatch": "预检与所选人员不一致，请重新预检。",
-                 "selection": "请选择刚才预检的设备关联。"},
-    "machine": {"service": machine_side.WorkbenchMachineOperatorPermissions, "operation": machine_side.OPERATION,
-                "subject": "machine_ref", "mismatch": "预检与所选设备不一致，请重新预检。",
-                "selection": "请选择刚才预检的人员关联。"},
+    "operator": {
+        "service": operator_side.WorkbenchOperatorMachinePermissions,
+        "operation": operator_side.OPERATION,
+        "subject": "operator_ref",
+        "mismatch": "预检与所选人员不一致，请重新预检。",
+        "selection": "请选择刚才预检的设备关联。",
+    },
+    "machine": {
+        "service": machine_side.WorkbenchMachineOperatorPermissions,
+        "operation": machine_side.OPERATION,
+        "subject": "machine_ref",
+        "mismatch": "预检与所选设备不一致，请重新预检。",
+        "selection": "请选择刚才预检的人员关联。",
+    },
 }
 
 
@@ -55,8 +63,11 @@ def machine_operator_permissions(ref):
     service = machine_side.WorkbenchMachineOperatorPermissions(g.db, current_app.logger)
     with service.reader.read_snapshot(capture_fingerprint=False):
         current, operators = service.snapshot(ref)
-        data = {"entity_ref": ref, "operators": operators,
-                "write_context": issue_write_context(ref, [machine_side.OPERATION], current)}
+        data = {
+            "entity_ref": ref,
+            "operators": operators,
+            "write_context": issue_write_context(ref, [machine_side.OPERATION], current),
+        }
     return query_success(data, unbound_snapshot(as_of))
 
 
@@ -82,16 +93,27 @@ def _preview(side, ref, ticket, selection, expected):
     value = preview.as_dict()
     ticket.confirm(value["request"][expected])
     preview_ref, expiry = retain_action_preview(SCOPE, preview)
-    data = {config["subject"]: ref, "preview_ref": preview_ref, "expires_at": expiry,
-            "rows": value["rows"], "summary": value["summary"],
-            "write_context": preview_write_context(preview_ref, expiry, [config["operation"]])}
+    data = {
+        config["subject"]: ref,
+        "preview_ref": preview_ref,
+        "expires_at": expiry,
+        "rows": value["rows"],
+        "summary": value["summary"],
+        "write_context": preview_write_context(preview_ref, expiry, [config["operation"]]),
+    }
     return query_success(data, unbound_snapshot(as_of))
 
 
 def _admit_preview(side, ref, preview_ref, write_token):
     config = _SIDES[side]
-    ticket = admit_action_preview(SCOPE, preview_ref, config["operation"], write_token,
-                                  expired_message=EXPIRED_MESSAGE, mismatch_message=config["mismatch"])
+    ticket = admit_action_preview(
+        SCOPE,
+        preview_ref,
+        config["operation"],
+        write_token,
+        expired_message=EXPIRED_MESSAGE,
+        mismatch_message=config["mismatch"],
+    )
     # 地址里的人员或设备就是这次写入的主体；别人的预检不能在这里确认。
     if ticket.value.as_dict()["request"][config["subject"]] != ref:
         raise WorkbenchCommandRejected("stale_write", config["mismatch"])

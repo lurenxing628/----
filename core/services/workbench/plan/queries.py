@@ -112,9 +112,7 @@ class PlanWorkspaceLoad:
         )
         in_scope_entries = row_resource_entries(rows)
         occupancy_entries = occupancy_resource_entries(occupancy)
-        registered_resource_keys: Set[Tuple[str, str]] = {
-            (item["kind"], item["ref"]) for item in in_scope_entries
-        } | {
+        registered_resource_keys: Set[Tuple[str, str]] = {(item["kind"], item["ref"]) for item in in_scope_entries} | {
             (item["kind"], item["ref"]) for item in occupancy_entries
         }
         projections, baseline_facts, gantt_graph = workspace_projections(
@@ -311,7 +309,10 @@ class PlanTasksPageLoad:
             "task_count": total,
             "tasks_complete": len(sliced) == total,
             "page": {
-                "number": self.page, "size": self.size, "total": total, "pages": self.pages,
+                "number": self.page,
+                "size": self.size,
+                "total": total,
+                "pages": self.pages,
                 "has_more": self.page < self.pages,
             },
         }
@@ -345,7 +346,10 @@ class PlanCapacityLoad:
     def project(self) -> Dict[str, Any]:
         scope, selected = self.scope, self.selected
         calendar, occupancy_dto = plan_capacity_projections(
-            self.calendar, scope=scope, resources=self.resources, selected=selected,
+            self.calendar,
+            scope=scope,
+            resources=self.resources,
+            selected=selected,
             occupancy=self.occupancy,
         )
         return {
@@ -374,9 +378,7 @@ class PlanExportLoad:
             "time_scope": scope.time_scope(self.span),
             "plan_span": self.span,
             "tasks": project_tasks(scope.plan_ref, rows, occupancy),
-            "resources": resource_directory(
-                row_resource_entries(rows) + occupancy_resource_entries(occupancy)
-            ),
+            "resources": resource_directory(row_resource_entries(rows) + occupancy_resource_entries(occupancy)),
             "projections": {"delivery_risks": {"items": self.delivery.project().items}},
         }
 
@@ -461,7 +463,12 @@ class WorkbenchPlanQueryService:
         )
 
     def baseline_comparison(
-        self, context: PlanReadContext, scope: PlanReadScope, *, page=1, size=5000,
+        self,
+        context: PlanReadContext,
+        scope: PlanReadScope,
+        *,
+        page=1,
+        size=5000,
     ) -> PlanBaselinePageLoad:
         entry, _ = context.selected(scope.plan_ref)
         return load_plan_baseline_page(entry=entry, scope=scope, context=context, page=page, size=size)
@@ -563,7 +570,11 @@ class WorkbenchPlanQueryService:
         selected = context.calendar_selection(entry, scope)
         occupancy = context.version_occupancy(entry.version, selected.rows)
         return PlanCapacityLoad(
-            span, scope, resources, selected, occupancy,
+            span,
+            scope,
+            resources,
+            selected,
+            occupancy,
             read_plan_calendar(self.conn, selected=selected, occupancy=occupancy),
         )
 

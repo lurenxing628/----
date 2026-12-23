@@ -39,8 +39,7 @@ def reject_request_wait():
 
 
 class RequestConnection(Protocol):
-    def close(self) -> None:
-        ...
+    def close(self) -> None: ...
 
 
 _ConnectionT = TypeVar("_ConnectionT", bound=RequestConnection)
@@ -95,9 +94,13 @@ class WorkbenchRequestLifecycle:
     @property
     def status(self):
         with self._condition:
-            return {"database_path": self.db_path, "state": self._state,
-                    "active": len(self._active), "cleanup_failures": self._failures,
-                    "drained": self._state != "accepting" and not self._active and not self._failures}
+            return {
+                "database_path": self.db_path,
+                "state": self._state,
+                "active": len(self._active),
+                "cleanup_failures": self._failures,
+                "drained": self._state != "accepting" and not self._active and not self._failures,
+            }
 
     def admit(self, app: Flask) -> Optional[RequestTicket]:
         with self._condition:
@@ -190,8 +193,7 @@ class MaintenanceOwner:
 
     def _validate(self):
         gate, ticket = self._gate, self._ticket
-        if (gate._owner is not self or gate._state != "maintenance"
-                or ticket not in gate._active or ticket.finished):
+        if gate._owner is not self or gate._state != "maintenance" or ticket not in gate._active or ticket.finished:
             raise RuntimeError("Maintenance owner is expired or lifecycle is stopping")
         frame = current_frame()
         if frame is not None and frame.ticket is not ticket:

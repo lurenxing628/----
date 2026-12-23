@@ -55,8 +55,11 @@ def decision_snapshot_scope(source, **view):
 def known_process_filters(filters: Mapping[str, Any]) -> Dict[str, Any]:
     """The process filters a request fixes, shared by the process GET and export: an omitted candidate or objective
     resolves against the archive (``resolve_process_filters``) and is compared once the read binds."""
-    return {key: value for key, value in filters.items()
-            if value is not None or key not in ("process_candidate_ref", "objective")}
+    return {
+        key: value
+        for key, value in filters.items()
+        if value is not None or key not in ("process_candidate_ref", "objective")
+    }
 
 
 def known_resource_filters(filters: Mapping[str, Any]) -> Mapping[str, Any]:

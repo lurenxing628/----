@@ -92,7 +92,8 @@ class ExternalContextVerdicts:
             check = groups.setdefault(key, {"supplier_id": op["supplier_id"], "problem": None})
             if (
                 check["supplier_id"] != op["supplier_id"]
-                or row["supplier_id"] is not None and row["supplier_id"] != op["supplier_id"]
+                or row["supplier_id"] is not None
+                and row["supplier_id"] != op["supplier_id"]
             ):
                 check["problem"] = SUPPLIER_CONFLICT
         for key, check in groups.items():
@@ -100,9 +101,7 @@ class ExternalContextVerdicts:
                 check["problem"] = "合并外协段有成员的周期记录不完整，请先核对整个批次。"
         return groups
 
-    def supplier_verdict(
-        self, members, op_id, *, part_no, sequence, supplier_id, batch_id, piece_id
-    ) -> ContextVerdict:
+    def supplier_verdict(self, members, op_id, *, part_no, sequence, supplier_id, batch_id, piece_id) -> ContextVerdict:
         """在记录本身的结论（``verdict``）上再核对合并外协段的供应商。``members`` 是同一份记录按组建一次的合并外协
         成员索引（``merged_members``）。"""
         result = self.verdict(op_id, part_no=part_no, sequence=sequence)
@@ -115,8 +114,10 @@ class ExternalContextVerdicts:
 
 #: 检查的资料目录：种类、表与按哪一列索引。
 _CATALOG_INDEXES = (
-    ("machine", "Machines", "machine_id"), ("operator", "Operators", "operator_id"),
-    ("supplier", "Suppliers", "supplier_id"), ("op_type", "OpTypes", "op_type_id"),
+    ("machine", "Machines", "machine_id"),
+    ("operator", "Operators", "operator_id"),
+    ("supplier", "Suppliers", "supplier_id"),
+    ("op_type", "OpTypes", "op_type_id"),
 )
 
 
@@ -178,11 +179,13 @@ class PreflightChecks:
             if op["setup_us"] is not None and op["unit_us"] is not None:
                 quantity = target_quantity(op["piece_id"], batch["quantity"])[1]
                 if self._quantity_work_us(op, quantity) > DEMAND_US_MAX:
-                    gaps.append(issue(
-                        "hours_exceeded",
-                        f"换型工时 + 单件工时 × 数量（{quantity} 件）超过 {DEMAND_US_MAX // HOUR_US} 小时，排产算不了这道工序。"
-                        "请到批次管理核对这道工序的工时或批次数量。",
-                    ))
+                    gaps.append(
+                        issue(
+                            "hours_exceeded",
+                            f"换型工时 + 单件工时 × 数量（{quantity} 件）超过 {DEMAND_US_MAX // HOUR_US} 小时，排产算不了这道工序。"
+                            "请到批次管理核对这道工序的工时或批次数量。",
+                        )
+                    )
         else:
             gaps.extend(self._external_fields(batch, op))
         return gaps
@@ -232,21 +235,26 @@ class PreflightChecks:
             gaps.append(issue("supplier_missing", "外协供应商没填或已停用。请到资料总览核对供应商。"))
         elif op["op_type_id"] not in self.supplier_skills[op["supplier_id"]]:
             gaps.append(issue("supplier_skill_missing", "这家供应商没有登记该外协工种。请到资料总览补登。"))
-        _context, problem = self.external_context(op["id"], part_no=batch["part_no"], sequence=op["seq"],
-                                                  supplier_id=op["supplier_id"], batch_id=op["batch_id"],
-                                                  piece_id=op["piece_id"])
+        _context, problem = self.external_context(
+            op["id"],
+            part_no=batch["part_no"],
+            sequence=op["seq"],
+            supplier_id=op["supplier_id"],
+            batch_id=op["batch_id"],
+            piece_id=op["piece_id"],
+        )
         if problem:
             gaps.append(issue("external_context_invalid", problem))
         # The schema bounds a stored cycle to 1..EXTERNAL_CYCLE_US_MAX microseconds; the only gap left is an unset cycle.
         if self.external_cycle_us(op) is None:
-            gaps.append(issue("external_days_missing", "外协周期没填，缺设备人员时的规则也补不上。请到基础资料补填周期。"))
+            gaps.append(
+                issue("external_days_missing", "外协周期没填，缺设备人员时的规则也补不上。请到基础资料补填周期。")
+            )
         result = tuple(gaps)
         self._external_fields_cache[key] = result
         return result
 
-    def external_context(
-        self, op_id, *, part_no, sequence, supplier_id, batch_id, piece_id
-    ) -> ContextVerdict:
+    def external_context(self, op_id, *, part_no, sequence, supplier_id, batch_id, piece_id) -> ContextVerdict:
         """一道外协工序的冻结周期记录核对（``ContextVerdict``）。
 
         即这份快照的 ``context_verdicts.supplier_verdict``（成员索引取 ``external_members``）。结论由工序编号与传入的
@@ -256,19 +264,20 @@ class PreflightChecks:
         verdict = self._external_verdicts.get(key)
         if verdict is None:
             verdict = self._external_verdicts[key] = self.context_verdicts.supplier_verdict(
-                self.external_members, op_id, part_no=part_no, sequence=sequence, supplier_id=supplier_id,
-                batch_id=batch_id, piece_id=piece_id,
+                self.external_members,
+                op_id,
+                part_no=part_no,
+                sequence=sequence,
+                supplier_id=supplier_id,
+                batch_id=batch_id,
+                piece_id=piece_id,
             )
         return verdict
 
     def machine_fits(self, op_type_id, machine_id) -> bool:
         """Whether ``machine_id`` is registered, active and capable of ``op_type_id``."""
         machine = self.catalogs["machine"].get(machine_id)
-        return (
-            machine is not None
-            and machine["status"] == "active"
-            and op_type_id in self.machine_types[machine_id]
-        )
+        return machine is not None and machine["status"] == "active" and op_type_id in self.machine_types[machine_id]
 
     @cached_property
     def _eligible_machines_by_op_type(self) -> Dict[str, Tuple[str, ...]]:
@@ -304,9 +313,8 @@ class PreflightChecks:
 
     def operator_fits_authorized_machine(self, op_type_id: str, operator_id: str) -> bool:
         """Whether cataloged ``operator_id`` (already authorized on the machine) is active and qualified for ``op_type_id``."""
-        return (
-            self.catalogs["operator"][operator_id]["status"] == "active"
-            and has_work_type_qualification(self.qualifications[operator_id], op_type_id)
+        return self.catalogs["operator"][operator_id]["status"] == "active" and has_work_type_qualification(
+            self.qualifications[operator_id], op_type_id
         )
 
     def resources(self, op):
@@ -380,7 +388,11 @@ class PreflightChecks:
         except WorkbenchCommandRejected as exc:
             return [issue(exc.code, str(exc))], None
         if day is None:
-            return [issue("material_not_ready", "本序或前序所需物料未到齐，也没有足够的分次到料记录；本序及后序暂不排产。")], None
+            return [
+                issue("material_not_ready", "本序或前序所需物料未到齐，也没有足够的分次到料记录；本序及后序暂不排产。")
+            ], None
         if day > settings["end_date"]:
-            return [issue("material_after_window", f"本序物料 {day} 到齐，晚于本序最晚排到的日期 {settings['end_date']}。")], day
+            return [
+                issue("material_after_window", f"本序物料 {day} 到齐，晚于本序最晚排到的日期 {settings['end_date']}。")
+            ], day
         return [], day

@@ -10,26 +10,30 @@ from core.services.workbench.facts.preflight_dependencies import material_deferr
 if TYPE_CHECKING:
     from .preflight import PreparedPreflight
 
-_RESOURCE_GAP_CODES = frozenset({
-    "machine_missing",
-    "operator_missing",
-    "operator_skill_missing",
-    "machine_authorization_missing",
-})
-_FIELD_GAP_CODES = frozenset({
-    "op_type_missing",
-    "source_category_mismatch",
-    "hours_missing",
-    "hours_exceeded",
-    "supplier_missing",
-    "supplier_skill_missing",
-    "external_context_invalid",
-    "external_days_missing",
-    "ready_date_invalid",
-    "machine_identity_missing",
-    "operator_identity_missing",
-    "supplier_identity_missing",
-})
+_RESOURCE_GAP_CODES = frozenset(
+    {
+        "machine_missing",
+        "operator_missing",
+        "operator_skill_missing",
+        "machine_authorization_missing",
+    }
+)
+_FIELD_GAP_CODES = frozenset(
+    {
+        "op_type_missing",
+        "source_category_mismatch",
+        "hours_missing",
+        "hours_exceeded",
+        "supplier_missing",
+        "supplier_skill_missing",
+        "external_context_invalid",
+        "external_days_missing",
+        "ready_date_invalid",
+        "machine_identity_missing",
+        "operator_identity_missing",
+        "supplier_identity_missing",
+    }
+)
 
 # 排产检查与运行确认预览原因汇总的唯一权威中文分类标题（按 code 区分，避免不同原因码落成同句泛称）。
 _REASON_SUMMARY_TITLES = {
@@ -85,21 +89,15 @@ def present_reason(item):
     """为排产检查原因、提醒与运行确认预览阻断补齐权威 ``summary_title`` 与 ``subject_kind``（不原地改写原字典）。"""
     subject_kind = _reason_subject_kind(item)
     summary_title = (
-        item["message"]
-        if subject_kind == "global"
-        else _REASON_SUMMARY_TITLES.get(item["code"], item["message"])
+        item["message"] if subject_kind == "global" else _REASON_SUMMARY_TITLES.get(item["code"], item["message"])
     )
     return {**item, "summary_title": summary_title, "subject_kind": subject_kind}
 
 
 def result_counts(batches, rows, no_route, unready, *, blocked_op_refs):
-    ready_tasks = sum(
-        row["status"] == "eligible" and row["operation_ref"] not in blocked_op_refs
-        for row in rows
-    )
+    ready_tasks = sum(row["status"] == "eligible" and row["operation_ref"] not in blocked_op_refs for row in rows)
     auto_assign_required = sum(
-        row["status"] == "auto_assign_required" and row["operation_ref"] not in blocked_op_refs
-        for row in rows
+        row["status"] == "auto_assign_required" and row["operation_ref"] not in blocked_op_refs for row in rows
     )
     counts = {
         "ready_tasks": ready_tasks,
@@ -118,9 +116,7 @@ def result_counts(batches, rows, no_route, unready, *, blocked_op_refs):
         "actual_fact_tasks": sum(row["has_execution_facts"] for row in rows),
         # 每行的 held 由排产检查逐行写入：None 表示不保留，否则是保留标记。
         "held_tasks": sum(row["held"] is not None for row in rows),
-        "hold_window_tasks": sum(
-            row["held"] is not None and row["held"]["basis"] == "hold_window" for row in rows
-        ),
+        "hold_window_tasks": sum(row["held"] is not None and row["held"]["basis"] == "hold_window" for row in rows),
     }
     return counts
 
@@ -136,9 +132,8 @@ def _is_active_protected_row(row, active_official_op_ids) -> bool:
 
 
 def _is_participating_row(row, active_official_op_ids) -> bool:
-    return (
-        row["status"] in ("eligible", "auto_assign_required")
-        or _is_active_protected_row(row, active_official_op_ids)
+    return row["status"] in ("eligible", "auto_assign_required") or _is_active_protected_row(
+        row, active_official_op_ids
     )
 
 
@@ -148,8 +143,24 @@ def result_blockers(rows, no_route):
     blockers = []
     for row in rows:
         if row["status"] == "blocked" and any(item["code"] in _FIELD_GAP_CODES for item in row["issues"]):
-            blockers.append(issue("operation_blocked", "这道工序有资料没填或超出范围。请按下面的明细核对补齐后重新检查。", operation_ref=row["operation_ref"], operation_code=row["operation_code"], batch_ref=row["batch_ref"]))
-    blockers.extend(issue("route_not_generated", "这批还没有生成工艺。请到批次管理按工艺模板生成工序。", batch_ref=row["ref"], batch_id=row["batch_id"]) for row in no_route)
+            blockers.append(
+                issue(
+                    "operation_blocked",
+                    "这道工序有资料没填或超出范围。请按下面的明细核对补齐后重新检查。",
+                    operation_ref=row["operation_ref"],
+                    operation_code=row["operation_code"],
+                    batch_ref=row["batch_ref"],
+                )
+            )
+    blockers.extend(
+        issue(
+            "route_not_generated",
+            "这批还没有生成工艺。请到批次管理按工艺模板生成工序。",
+            batch_ref=row["ref"],
+            batch_id=row["batch_id"],
+        )
+        for row in no_route
+    )
     return blockers
 
 
@@ -170,9 +181,15 @@ def adoption_warnings(settings, rows, active_official_op_ids):
     """
     deferred_reasons = material_deferred_reasons(rows, settings)
     skipped = unadoptable_skipped_batches(rows, deferred_reasons)
-    warnings = [issue("skipped_not_adoptable", "这批有工序本次跳过，且不符合按工序齐套暂缓条件，排出的结果只能查看、不能采用。请先处理跳过原因后再正式排产。",
-                      batch_ref=ref, batch_id=batch_id)
-                for batch_id, ref in sorted(skipped.items())]
+    warnings = [
+        issue(
+            "skipped_not_adoptable",
+            "这批有工序本次跳过，且不符合按工序齐套暂缓条件，排出的结果只能查看、不能采用。请先处理跳过原因后再正式排产。",
+            batch_ref=ref,
+            batch_id=batch_id,
+        )
+        for batch_id, ref in sorted(skipped.items())
+    ]
     official_deferred = deferred_official_reasons(active_official_op_ids, deferred_reasons)
     if not official_deferred:
         return warnings
@@ -182,9 +199,14 @@ def adoption_warnings(settings, rows, active_official_op_ids):
             reasons_by_batch[row["batch_id"], row["batch_ref"]].add(official_deferred[row["op_id"]])
     for (batch_id, ref), reasons in sorted(reasons_by_batch.items()):
         cause, remedy = deferral_wording(reasons)
-        warnings.append(issue("official_deferred_not_adoptable",
-                              f"这批有上一版正式计划已排的工序本次{cause}暂未安排，排出的结果只能查看、不能采用。请{remedy}后再正式排产。",
-                              batch_ref=ref, batch_id=batch_id))
+        warnings.append(
+            issue(
+                "official_deferred_not_adoptable",
+                f"这批有上一版正式计划已排的工序本次{cause}暂未安排，排出的结果只能查看、不能采用。请{remedy}后再正式排产。",
+                batch_ref=ref,
+                batch_id=batch_id,
+            )
+        )
     return warnings
 
 
@@ -260,11 +282,7 @@ def project_preflight_public_data(prepared: "PreparedPreflight") -> Dict[str, An
     blocked_op_refs = {row["operation_ref"] for row in rows if row["status"] == "blocked"} | set(blockers_by_op_ref)
     counts = result_counts(batches, rows, no_route, unready, blocked_op_refs=blocked_op_refs)
     run_blocked_reasons = [present_reason(issue("schedule_not_computed", "尚未生成排产结果。"))] + blockers
-    included_refs = {
-        row["batch_ref"]
-        for row in rows
-        if _is_participating_row(row, active_official_op_ids)
-    }
+    included_refs = {row["batch_ref"] for row in rows if _is_participating_row(row, active_official_op_ids)}
     public_tasks = [
         _public_task_row(
             row,
@@ -273,7 +291,9 @@ def project_preflight_public_data(prepared: "PreparedPreflight") -> Dict[str, An
         )
         for row in rows
     ]
-    included = [{"batch_ref": row["ref"], "batch_id": row["batch_id"]} for row in batches if row["ref"] in included_refs]
+    included = [
+        {"batch_ref": row["ref"], "batch_id": row["batch_id"]} for row in batches if row["ref"] in included_refs
+    ]
     excluded = [
         {
             "batch_ref": row["ref"],

@@ -74,8 +74,10 @@ def zero_hour_workday_note(after: Dict[str, Any], periods, subject: str) -> Opti
     """
     if after["day_type"] != "workday" or periods:
         return None
-    return ("这一天是工作日，但可排工时是 0，排产时" + subject + "一道工序也排不进来。"
-            "要上班请填班次起止或工作时段，并把要排的那一类（允许普通件或允许急件）填「是」；要休息请把类型填成「假期」。")
+    return (
+        "这一天是工作日，但可排工时是 0，排产时" + subject + "一道工序也排不进来。"
+        "要上班请填班次起止或工作时段，并把要排的那一类（允许普通件或允许急件）填「是」；要休息请把类型填成「假期」。"
+    )
 
 
 def schedulable_hours(row: Dict[str, Any], facts: PeriodFacts) -> float:
@@ -107,16 +109,23 @@ def check_range(start_date: str, end_date: str) -> None:
     """导出请求体 ``range`` 的两端日期；拒绝指向请求体里的 ``range.start_date`` / ``range.end_date``。"""
     start, end = stored_day(start_date), stored_day(end_date)
     if start is None or end is None:
-        raise WorkbenchCommandRejected("invalid_input", "日期范围必须填成 2026-10-01 这样的年月日，没有开始下载。", 400,
-                                       fields=tuple("range." + key for key, day in (("start_date", start), ("end_date", end))
-                                                    if day is None))
+        raise WorkbenchCommandRejected(
+            "invalid_input",
+            "日期范围必须填成 2026-10-01 这样的年月日，没有开始下载。",
+            400,
+            fields=tuple("range." + key for key, day in (("start_date", start), ("end_date", end)) if day is None),
+        )
     if end < start:
-        raise WorkbenchCommandRejected("invalid_input", "结束日期不能早于开始日期，没有开始下载。请重新选择范围。", 400,
-                                       fields=("range.end_date",))
+        raise WorkbenchCommandRejected(
+            "invalid_input", "结束日期不能早于开始日期，没有开始下载。请重新选择范围。", 400, fields=("range.end_date",)
+        )
     if (end - start).days + 1 > MAX_RANGE_DAYS:
         raise WorkbenchCommandRejected(
-            "invalid_input", "一次最多处理 " + str(MAX_RANGE_DAYS) + " 天，没有开始下载。请把范围缩小后重试。", 400,
-            fields=("range.end_date",))
+            "invalid_input",
+            "一次最多处理 " + str(MAX_RANGE_DAYS) + " 天，没有开始下载。请把范围缩小后重试。",
+            400,
+            fields=("range.end_date",),
+        )
 
 
 def check_calendar_file_span(start_day: date, end_day: date) -> None:
@@ -139,12 +148,18 @@ class PreparedImportConfirm:
 
 def import_outcome(body: Dict[str, Any]) -> WorkbenchCommandOutcome:
     """日历文件确认的回执：逐行是否写入（预检判为不变的行 unchanged，其余 committed）与预检汇总；全局与个人日历文件共用。"""
-    results = [{"row": row["row"], "business_code": row["business_code"],
-                "result": "unchanged" if row["result"] == "unchanged" else "committed"}
-               for row in body["rows"]]
+    results = [
+        {
+            "row": row["row"],
+            "business_code": row["business_code"],
+            "result": "unchanged" if row["result"] == "unchanged" else "committed",
+        }
+        for row in body["rows"]
+    ]
     changed = any(item["result"] == "committed" for item in results)
-    return WorkbenchCommandOutcome("committed" if changed else "unchanged",
-                                   {"rows": results, "summary": body["summary"]})
+    return WorkbenchCommandOutcome(
+        "committed" if changed else "unchanged", {"rows": results, "summary": body["summary"]}
+    )
 
 
 @dataclass(frozen=True)
@@ -269,9 +284,7 @@ class WorkbenchCalendarFileService:
     def _prepare_source(self, content, *, file_format, mode):
         request = import_request(self.kind, file_format, mode)
         source, notices = read_calendar_file(self.kind, content, file_format)
-        prepared_rows = prepare_static_calendar_rows(
-            self.kind, source, self._value, duplicate_subject="同一个日期"
-        )
+        prepared_rows = prepare_static_calendar_rows(self.kind, source, self._value, duplicate_subject="同一个日期")
         return PreparedImportSource.build(request, prepared_rows, notices, row_number=attrgetter("row"))
 
     def preview_import(self, content, *, file_format, mode):
@@ -315,19 +328,20 @@ class WorkbenchCalendarFileService:
                 before = self.calendar.stored_day(row["values"]["date"], reading.states)
                 checked.append((row, self._fields(spec), before))
             # 只有按领域默认新建的日子要取全局策略日；一天都没有就不调内核。
-            facts = reading.facts([before["date"] for _row, fields, before in checked
-                                   if builds_from_default(fields, before["row"])])
+            facts = reading.facts(
+                [before["date"] for _row, fields, before in checked if builds_from_default(fields, before["row"])]
+            )
             for row, fields, before in checked:
                 self._classify(row, fields, before, facts)
         calendars = {row["row"]: row.pop("calendar") for row in rows if "calendar" in row}
-        return AtomicActionPreview.build(
-            self.kind + ".import", request, rows, notices, source=prepared
-        ), calendars
+        return AtomicActionPreview.build(self.kind + ".import", request, rows, notices, source=prepared), calendars
 
     def _value(self, key: str, raw: Any) -> Any:
         if raw is None:
             if key not in NULLABLE[self.kind]:
-                raise ValidationError(NULL_ONLY_FOR_REMARK + "。要把整天恢复成默认规则请到日历页用范围清除。", field=key)
+                raise ValidationError(
+                    NULL_ONLY_FOR_REMARK + "。要把整天恢复成默认规则请到日历页用范围清除。", field=key
+                )
             return None
         if key in CLOCK_FIELDS[self.kind]:
             return operator_clock(read_clock(raw, key), key)
@@ -391,8 +405,11 @@ class WorkbenchCalendarFileService:
             row["result"] = "new" if after is not None else "unchanged"
         else:
             writable = [key for key in file_columns(self.kind) if key not in READONLY[self.kind] and key != "date"]
-            row["changes"] = {key: {"before": row["before"][key], "after": row["after"][key]}
-                              for key in writable if row["before"][key] != row["after"][key]}
+            row["changes"] = {
+                key: {"before": row["before"][key], "after": row["after"][key]}
+                for key in writable
+                if row["before"][key] != row["after"][key]
+            }
             row["result"] = "update" if row["changes"] else "unchanged"
         self._add_notes(row, after, periods=facts.periods, defaulted_type=builds_from_default(fields, before["row"]))
 
@@ -403,15 +420,19 @@ class WorkbenchCalendarFileService:
         facts = periods.get(after["periods_json"])
         schedulable = is_working_row(after, facts.periods)
         if after["day_type"] == "holiday" and schedulable:
-            row["notes"].append("这一天是假期但安排了工时，能排产，日历页上这一天显示为可排产；" + EFFICIENCY_BLANK_RULE + "。")
+            row["notes"].append(
+                "这一天是假期但安排了工时，能排产，日历页上这一天显示为可排产；" + EFFICIENCY_BLANK_RULE + "。"
+            )
             row["requires_confirmation"] = True
         if facts.periods and not schedulable:
             # 有工时却两项许可都是否，排产时一道工序也排不进来（roadmap 4.5 要求预检说清楚）。
             # 没登记过、类型留空而存成假期的只有按默认规则的周末，它两项默认为否，附上填写说明里那条周末规则；
             # 其余情况的否都是文件或原记录给的，只说补救办法。
             weekend_default = defaulted_type and after["day_type"] == "holiday"
-            row["notes"].append("这一天安排了工时，但普通件和急件都不允许，实际一道工序也排不进来。"
-                                + (WEEKEND_DEFAULT_RULE if weekend_default else PERMISSION_REMEDY))
+            row["notes"].append(
+                "这一天安排了工时，但普通件和急件都不允许，实际一道工序也排不进来。"
+                + (WEEKEND_DEFAULT_RULE if weekend_default else PERMISSION_REMEDY)
+            )
             row["requires_confirmation"] = True
         zero_hours = zero_hour_workday_note(after, facts.periods, "")
         if zero_hours is not None:
@@ -422,11 +443,16 @@ class WorkbenchCalendarFileService:
     def _public_row(row: Dict[str, Any], *, periods: PeriodFactsCache) -> Dict[str, Any]:
         """把非空领域行翻成文件列口径，导出、预检对比、回导用的是同一份翻译。"""
         facts = periods.get(row["periods_json"])
-        return {"date": row["date"], "day_type": DAY_TYPE_TEXT[row["day_type"]],
-                "shift_hours": number_text(schedulable_hours(row, facts)),
-                "efficiency": percent_text(row["efficiency_bp"]),
-                "allow_normal": YES_NO_TEXT[row["allow_normal"]], "allow_urgent": YES_NO_TEXT[row["allow_urgent"]],
-                "remark": row["remark"], **export_period_columns(facts.periods)}
+        return {
+            "date": row["date"],
+            "day_type": DAY_TYPE_TEXT[row["day_type"]],
+            "shift_hours": number_text(schedulable_hours(row, facts)),
+            "efficiency": percent_text(row["efficiency_bp"]),
+            "allow_normal": YES_NO_TEXT[row["allow_normal"]],
+            "allow_urgent": YES_NO_TEXT[row["allow_urgent"]],
+            "remark": row["remark"],
+            **export_period_columns(facts.periods),
+        }
 
     @classmethod
     def _public(cls, row: Optional[Dict[str, Any]], *, periods: PeriodFactsCache) -> Optional[Dict[str, Any]]:

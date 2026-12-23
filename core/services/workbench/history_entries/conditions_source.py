@@ -53,21 +53,27 @@ class OutsideReport(NamedTuple):
     key: Optional[ChangeoverPhysicalKey]
 
 
-def _occupancy(ref, parsed, segment, *, open_ref, point) -> Optional[Tuple[Optional[datetime], Optional[ChangeoverPhysicalKey]]]:
+def _occupancy(
+    ref, parsed, segment, *, open_ref, point
+) -> Optional[Tuple[Optional[datetime], Optional[ChangeoverPhysicalKey]]]:
     """One parsed report's occupied end and physical key (``OutsideReport``): its positive occupied ``segment``'s, or
     for the open report while not paused (``open_ref``) and each other closed one, its own end without a key; None for
     a ``point`` operation's zero-hour completion, which is no actual fact."""
     if segment is not None:
         return segment.end, segment_key(segment.actual_machine_ref, ref, segment.start, segment.end)
     report = parsed.report
-    if report.report_ref == open_ref or parsed.end is not None and not (
-        point and parsed.is_point and report.effective_processing_hours == 0
+    if (
+        report.report_ref == open_ref
+        or parsed.end is not None
+        and not (point and parsed.is_point and report.effective_processing_hours == 0)
     ):
         return parsed.end, None
     return None
 
 
-def _outside_reports(ref: str, row: Mapping[str, Any], operation: Mapping[str, Any], path: str) -> Iterator[OutsideReport]:
+def _outside_reports(
+    ref: str, row: Mapping[str, Any], operation: Mapping[str, Any], path: str
+) -> Iterator[OutsideReport]:
     """``ref``'s report facts from its one report timeline: each positive occupied segment (a closed report, or the
     paused open one truncated at its pause, its end then the pause's), the open report while not paused, and each
     other closed report (zero-length, or without a recorded start) but a point operation's zero-hour completion."""
@@ -75,7 +81,8 @@ def _outside_reports(ref: str, row: Mapping[str, Any], operation: Mapping[str, A
     history = {segment.report_ref: segment for segment in timeline.history_segments}
     open_ref = (
         timeline.open_segment.report.report_ref
-        if timeline.open_segment is not None and timeline.paused_at is None else None
+        if timeline.open_segment is not None and timeline.paused_at is None
+        else None
     )
     point = is_point_work(operation["source"], operation["setup_us"], operation["unit_us"], row["target_quantity"])
     positions = {report["report_ref"]: index for index, report in enumerate(row["reports"])}
@@ -88,7 +95,10 @@ def _outside_reports(ref: str, row: Mapping[str, Any], operation: Mapping[str, A
         end, key = occupancy
         index = positions[report_ref]
         report, report_path = row["reports"][index], path + ".reports[" + str(index) + "]"
-        values = {field: report[field] for field in ("actual_start", "actual_end", "actual_machine_ref", "actual_operator_ref")}
+        values = {
+            field: report[field]
+            for field in ("actual_start", "actual_end", "actual_machine_ref", "actual_operator_ref")
+        }
         paths = {field: report_path + "." + field for field in values}
         if segment is not None and report["actual_end"] is None:
             values["actual_end"], paths["actual_end"] = row["open_pause"]["paused_at"], path + ".open_pause.paused_at"
@@ -115,7 +125,8 @@ def outside_execution_facts(
     scans of the compared window consulted (both sides' ``ChangeoverScan.consulted_keys``), wherever they end."""
     since = source.input.dates.start
     return (
-        report for report in source.outside_reports
+        report
+        for report in source.outside_reports
         if report.key in consulted_actual_keys or _protects(report, resource_refs, since)
     )
 
@@ -328,7 +339,8 @@ class ConditionSource:
         return tuple(
             report
             for ref, row in self.execution.items()
-            if ref not in self.scope_operation_refs and row["reports"]
+            if ref not in self.scope_operation_refs
+            and row["reports"]
             and self.execution_operations[ref]["source"] != "external"
             for report in _outside_reports(ref, row, self.execution_operations[ref], self.execution_paths[ref])
         )
@@ -373,9 +385,9 @@ class ConditionSource:
             kind, ref, saved_path = self.kind, self.ref, None
         elif origin == "original" and path.startswith(("operations.", "batches.")):
             entry_kind, entry_ref, *tail = path.split(".")
-            kind, ref, saved_path = (
-                self._operation_paths if entry_kind == "operations" else self._batch_paths
-            )[entry_ref]
+            kind, ref, saved_path = (self._operation_paths if entry_kind == "operations" else self._batch_paths)[
+                entry_ref
+            ]
             if tail:
                 saved_path += "." + ".".join(tail)
         elif path.startswith(("capture.", "candidate.", "receipt.", "head.", "rows[", "saved.")):

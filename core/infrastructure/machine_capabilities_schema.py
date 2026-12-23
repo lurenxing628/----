@@ -11,10 +11,13 @@ def objects():
     }
     for event in ("INSERT", "UPDATE", "DELETE"):
         aliases = ("OLD", "NEW") if event == "UPDATE" else (("OLD",) if event == "DELETE" else ("NEW",))
-        predicates = [f"(kind='{kind}' AND entity_key={alias}.{key})" for kind, key in
-                      (("machine", "machine_id"), ("op_type", "op_type_id")) for alias in aliases]
+        predicates = [
+            f"(kind='{kind}' AND entity_key={alias}.{key})"
+            for kind, key in (("machine", "machine_id"), ("op_type", "op_type_id"))
+            for alias in aliases
+        ]
         name = "wb_machine_types_" + event.lower()
         result[name] = f"""CREATE TRIGGER {name} AFTER {event} ON MachineOpTypes BEGIN
-            UPDATE WorkbenchEntityRefs SET revision=revision+1 WHERE active=1 AND ({' OR '.join(predicates)});
+            UPDATE WorkbenchEntityRefs SET revision=revision+1 WHERE active=1 AND ({" OR ".join(predicates)});
         END"""
     return result

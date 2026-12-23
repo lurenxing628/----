@@ -87,7 +87,10 @@ def _uncovered_issues(origin):
     一次：只挡这些批次的交付与采用，建稿前已退出本次试调的成员不算。"""
     batch_ids = sorted({origin.unarranged[ref]["batch"]["batch_id"] for ref in origin.uncovered_refs})
     return [
-        dict(issue("trial_base_incomplete", "候选方案没有覆盖排产时的全部工序，没排上的工序也照样列出。"), batch_id=batch_id)
+        dict(
+            issue("trial_base_incomplete", "候选方案没有覆盖排产时的全部工序，没排上的工序也照样列出。"),
+            batch_id=batch_id,
+        )
         for batch_id in batch_ids
     ]
 
@@ -128,13 +131,12 @@ def _candidate_point_work(op, batch, execution):
 
 def _formal_effort_source(efforts, schedule_rows):
     """The official version's admitted requirement ledger, kept in the trial source as it was saved."""
-    types = {
-        row["operation_ref"]: {"ref": row["op_type_ref"], "label": row["op_type_label"]}
-        for row in schedule_rows
-    }
+    types = {row["operation_ref"]: {"ref": row["op_type_ref"], "label": row["op_type_label"]} for row in schedule_rows}
     return {
         "operation_effort": (
-            None if efforts is None else {"effort_basis": OperationEffortBasis.RUNTIME_REQUIREMENT_V1.value, "items": list(efforts.values())}
+            None
+            if efforts is None
+            else {"effort_basis": OperationEffortBasis.RUNTIME_REQUIREMENT_V1.value, "items": list(efforts.values())}
         ),
         "operation_types": types,
     }
@@ -191,10 +193,13 @@ def _plan_capture(facts: LivePreflightFacts, ref, latest: Mapping[str, Any]):
     schedule_rows = sorted(archive.rows, key=lambda row: (row["start_us"], row["id"]))
     deferred_refs = sorted(archive.deferred)
     published = version_publication(conn, history)
-    retired = published.members([
-        op_ref for op_ref in [*(row["operation_ref"] for row in schedule_rows), *deferred_refs]
-        if op_ref not in live_op_ids
-    ])
+    retired = published.members(
+        [
+            op_ref
+            for op_ref in [*(row["operation_ref"] for row in schedule_rows), *deferred_refs]
+            if op_ref not in live_op_ids
+        ]
+    )
     batches = _version_batches(
         archive, retired, refs, capture.index("Batches", "batch_id"), capture.index("Parts", "part_no")
     )
@@ -248,19 +253,22 @@ def _plan_capture(facts: LivePreflightFacts, ref, latest: Mapping[str, Any]):
     }
     return (
         result,
-        OfficialTrialSource.of({
-            "identity": project_official_plan(ref, version, is_current_official=version == latest["version"]),
-            **runtime,
-            "suppliers": suppliers,
-            "material_policy": documents.material_policy,
-            "batch_heads": {
-                head["batch_ref"]: {key: head[key] for key in ("batch_id", *VERSION_HEAD_FIELDS)}
-                for head in archive.batches.values()
+        OfficialTrialSource.of(
+            {
+                "identity": project_official_plan(ref, version, is_current_official=version == latest["version"]),
+                **runtime,
+                "suppliers": suppliers,
+                "material_policy": documents.material_policy,
+                "batch_heads": {
+                    head["batch_ref"]: {key: head[key] for key in ("batch_id", *VERSION_HEAD_FIELDS)}
+                    for head in archive.batches.values()
+                },
+                "deferred_operation_refs": deferred_refs,
+                "deferred_reasons": {op_ref: archive.deferred[op_ref]["reason"] for op_ref in deferred_refs},
+                "retired_deferred": retired_deferred,
             },
-            "deferred_operation_refs": deferred_refs,
-            "deferred_reasons": {op_ref: archive.deferred[op_ref]["reason"] for op_ref in deferred_refs},
-            "retired_deferred": retired_deferred,
-        }, PublishedVersion(schedule_rows, lambda: frozen_segments)),
+            PublishedVersion(schedule_rows, lambda: frozen_segments),
+        ),
         published,
     )
 
@@ -277,14 +285,22 @@ def _date_issues(rows, delivery_batches, batch_ready_dates):
         if due_invalid[batch_ref]:
             issues.append(
                 dict(
-                    issue("trial_base_date_invalid", "原批次交期或可开工日期无效；保留原值，不能正式采用。", row["task_ref"]),
+                    issue(
+                        "trial_base_date_invalid",
+                        "原批次交期或可开工日期无效；保留原值，不能正式采用。",
+                        row["task_ref"],
+                    ),
                     field="due_date",
                 )
             )
         if batch_ready_dates[batch_id].invalid:
             issues.append(
                 dict(
-                    issue("trial_base_date_invalid", "原批次交期或可开工日期无效；保留原值，不能正式采用。", row["task_ref"]),
+                    issue(
+                        "trial_base_date_invalid",
+                        "原批次交期或可开工日期无效；保留原值，不能正式采用。",
+                        row["task_ref"],
+                    ),
                     field="ready_date",
                 )
             )
@@ -370,16 +386,21 @@ def prepare_base(facts: LivePreflightFacts, intent, *, root, latest: Mapping[str
         published = None
         # 建稿、归档（scoped_archive）与回读（stored_trial_scope）读同一份活库批次闭包：所选批次按归档里的业务编号
         # 并入（仍有效的批次就是这个编号），旧批次删除后同码重建时照样读到它；身份、结案成员与采用准入仍按永久编号核对。
-        facts.bind_scope(scope_at_version(
-            conn, latest,
-            extra_batch_ids=(source.facts.batch_id(batch_ref) for batch_ref in source.settings["batch_refs"]),
-        ))
+        facts.bind_scope(
+            scope_at_version(
+                conn,
+                latest,
+                extra_batch_ids=(source.facts.batch_id(batch_ref) for batch_ref in source.settings["batch_refs"]),
+            )
+        )
     if not rows:
         reject("trial_base_empty", "基础方案没有真实任务行，未从摘要重造任务。")
     if len(rows) > MAX_WINDOW_OPERATIONS:
         reject("query_too_large", f"完整基础范围超过{MAX_WINDOW_OPERATIONS}条，未按可见范围截断。", 413)
     origin = TrialOrigin(rows, capture=capture, source=source)
-    live = project_live(read_live_context(facts, origin, baseline=official_baseline(capture), evaluated_at=evaluated_at))
+    live = project_live(
+        read_live_context(facts, origin, baseline=official_baseline(capture), evaluated_at=evaluated_at)
+    )
     # 建稿当次的结案判定随准入冻结：之后给批次补的工序、改的报工不改写这份草稿的结案成员。准入的执行范围连同这次台账
     # 读到的工序行一起绑定：捕获只绑了试调闭包，范围外报工的工序行只在台账读里。
     # 准入输入只保留来源与显示范围（不含草稿显示名 name），确保自动预检后填写草稿名不令写票失效。
@@ -409,7 +430,9 @@ def prepare_base(facts: LivePreflightFacts, intent, *, root, latest: Mapping[str
     )
     batch_ready_dates = parse_trial_batch_ready_dates(rows)
     issues = _uncovered_issues(origin) + _date_issues(
-        (row for row in rows if row["operation_ref"] not in origin.exited_refs), origin.delivery_batches, batch_ready_dates
+        (row for row in rows if row["operation_ref"] not in origin.exited_refs),
+        origin.delivery_batches,
+        batch_ready_dates,
     )
     # 原前后关系只在来源的全部成员里找（正式计划来源是这一版归档里的成员）。
     source_preds = _predecessors(rows, origin, issues)
@@ -452,9 +475,13 @@ def _attach_original_context(rows, origin, live, published):
         original["external_group"] = None
         if original["operation"]["source"] == "external":
             external.append(row)
-    archived = {} if published is None else published.external_groups([
-        row["operation_ref"] for row in external if row["operation_ref"] in origin.exit_reasons
-    ])
+    archived = (
+        {}
+        if published is None
+        else published.external_groups(
+            [row["operation_ref"] for row in external if row["operation_ref"] in origin.exit_reasons]
+        )
+    )
     checked = []
     for row in external:
         if row["operation_ref"] in archived:

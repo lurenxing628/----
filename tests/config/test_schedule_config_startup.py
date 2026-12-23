@@ -51,7 +51,9 @@ def test_fresh_application_first_real_worker_run_needs_no_config_page(db_env):
         conn.commit()
         with app.app_context():
             accepted = case.accept(settings=case.settings(hold_window=None))
-            outcome = WorkbenchRunWorker(conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+            outcome = WorkbenchRunWorker(conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
+                accepted["run_ref"], admit_claim=nullcontext(True)
+            )
         assert outcome["state"] == "complete"
         assert outcome["candidates"]
         assert conn.execute("SELECT COUNT(*) FROM WorkbenchRunCandidateTasks").fetchone()[0] > 0

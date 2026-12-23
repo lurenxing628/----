@@ -71,8 +71,20 @@ def build_fast_static_commands(scope: DailyGateScope, specs: Sequence[GateCheckS
         )
     ]
     changed = scope.changed
-    paths = [p for p in changed.paths if p.endswith((".py", ".pyi", ".go", ".js", ".jsx"))
-             or p in ("biome.json", "scripts/workbench/package.json", "pyproject.toml", "ruff.toml", ".ruff.toml", "requirements-dev.txt")]
+    paths = [
+        p
+        for p in changed.paths
+        if p.endswith((".py", ".pyi", ".go", ".js", ".jsx"))
+        or p
+        in (
+            "biome.json",
+            "scripts/workbench/package.json",
+            "pyproject.toml",
+            "ruff.toml",
+            ".ruff.toml",
+            "requirements-dev.txt",
+        )
+    ]
     if not changed.scope_known or paths:
         # 大规模迁移按全仓检查，避免超过 Windows 命令行长度。
         if not changed.scope_known or len(subprocess.list2cmdline(paths)) > 30000:
@@ -89,9 +101,7 @@ def build_fast_static_commands(scope: DailyGateScope, specs: Sequence[GateCheckS
         )
     selected_scanners = set(ruff_plan.boundary_scanners)
     commands.extend(
-        (spec.check_id, [sys.executable, *spec.args[1:]])
-        for spec in specs
-        if spec.check_id in selected_scanners
+        (spec.check_id, [sys.executable, *spec.args[1:]]) for spec in specs if spec.check_id in selected_scanners
     )
     if scope.debt_ledger_sync:
         ledger_check = debt_ledger_sync_spec()
@@ -246,7 +256,11 @@ def run_parallel_static_batch(
 
 
 def _run_step_streaming(repo_root: str, command: Sequence[str], env: Dict[str, str]) -> Tuple[int, str]:
-    if sys.platform == "win32" and list(command[1:3]) == ["-m", "pytest"] and len(subprocess.list2cmdline(command)) >= 32767:
+    if (
+        sys.platform == "win32"
+        and list(command[1:3]) == ["-m", "pytest"]
+        and len(subprocess.list2cmdline(command)) >= 32767
+    ):
         with tempfile.TemporaryDirectory(prefix="aps-pytest-args-") as argument_dir:
             argument_file = os.path.join(argument_dir, "pytest.args")
             with open(argument_file, "w", encoding="utf-8") as handle:
@@ -307,7 +321,9 @@ def _parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
     return args
 
 
-def daily_gate_scope_for_args(repo_root: str, args: argparse.Namespace, specs: Sequence[GateCheckSpec]) -> DailyGateScope:
+def daily_gate_scope_for_args(
+    repo_root: str, args: argparse.Namespace, specs: Sequence[GateCheckSpec]
+) -> DailyGateScope:
     target = (
         args.pre_push_scope
         if args.pre_push_scope is not None
@@ -347,8 +363,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("[daily-fast-gate] ruff: full; reason=" + ruff_plan.reason, flush=True)
     elif ruff_plan.target_paths:
         print(
-            f"[daily-fast-gate] ruff: changed files; targets={len(ruff_plan.target_paths)}; "
-            f"reason={ruff_plan.reason}",
+            f"[daily-fast-gate] ruff: changed files; targets={len(ruff_plan.target_paths)}; reason={ruff_plan.reason}",
             flush=True,
         )
     else:

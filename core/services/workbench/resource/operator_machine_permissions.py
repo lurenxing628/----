@@ -20,9 +20,17 @@ OPERATION = "operator.machine_permissions"
 def permission_row(number, related, diff):
     """授权预检的一行。``related`` 是对面那一端的关联资料（人员侧是设备，设备侧是人员），
     结果、修改前后和改动明细都取共同差异 ``diff``。"""
-    return {"row": number, "entity_ref": related["identity"]["ref"], "business_code": related["identity"]["entity_key"],
-            "label": related["record"]["name"], "result": diff.result, "before": diff.before, "after": diff.after,
-            "changes": diff.changes, "errors": []}
+    return {
+        "row": number,
+        "entity_ref": related["identity"]["ref"],
+        "business_code": related["identity"]["entity_key"],
+        "label": related["record"]["name"],
+        "result": diff.result,
+        "before": diff.before,
+        "after": diff.after,
+        "changes": diff.changes,
+        "errors": [],
+    }
 
 
 def operator_facts(tables, codes):
@@ -31,8 +39,12 @@ def operator_facts(tables, codes):
     profiles = {row["operator_id"]: row for row in tables.relation_rows("operator_profiles", (("operator_id", codes),))}
     skills = tables.relation_rows("skills", (("operator_id", codes),))
     return profiles, OperatorQualificationService.project_facts(
-        [{"operator_id": code, "skills_declared": profiles[code]["skills_declared"] if code in profiles else None}
-         for code in codes], skills)
+        [
+            {"operator_id": code, "skills_declared": profiles[code]["skills_declared"] if code in profiles else None}
+            for code in codes
+        ],
+        skills,
+    )
 
 
 class WorkbenchOperatorMachinePermissions:
@@ -55,13 +67,21 @@ class WorkbenchOperatorMachinePermissions:
         machine_ref = {row["business_code"]: row["ref"] for row in machine_refs}
         return {
             "operator_ref": identity.ref,
-            "op_types": [{"ref": type_refs[row["op_type_id"]], "business_code": row["op_type_id"], "label": row["name"]}
-                         for row in tables.raw_rows("op_type", type_codes)],
-            "machines": [{"machine_ref": machine_ref[row["machine_id"]], "business_code": row["machine_id"],
-                          "label": row["name"], "status": row["status"],
-                          "op_type_refs": [type_refs[code] for code in sorted(types[row["machine_id"]])],
-                          "qualified": authorization_applies(qualification, types[row["machine_id"]])}
-                         for row in sorted(machines, key=lambda item: item["machine_id"])],
+            "op_types": [
+                {"ref": type_refs[row["op_type_id"]], "business_code": row["op_type_id"], "label": row["name"]}
+                for row in tables.raw_rows("op_type", type_codes)
+            ],
+            "machines": [
+                {
+                    "machine_ref": machine_ref[row["machine_id"]],
+                    "business_code": row["machine_id"],
+                    "label": row["name"],
+                    "status": row["status"],
+                    "op_type_refs": [type_refs[code] for code in sorted(types[row["machine_id"]])],
+                    "qualified": authorization_applies(qualification, types[row["machine_id"]]),
+                }
+                for row in sorted(machines, key=lambda item: item["machine_id"])
+            ],
         }
 
     def preview(self, operator_ref, permissions):
@@ -80,17 +100,27 @@ class WorkbenchOperatorMachinePermissions:
         code = identity.entity_key
         before = preparation.state("operator", code)
         machines = {item["identity"]["ref"]: item for item in before["authorized_machines"]}
-        new_machines = {ref: preparation.facts.raw_related("machine", preparation.identity("machine", ref).entity_key)
-                        for ref in sorted(requested_by_ref.keys() - machines.keys())}
+        new_machines = {
+            ref: preparation.facts.raw_related("machine", preparation.identity("machine", ref).entity_key)
+            for ref in sorted(requested_by_ref.keys() - machines.keys())
+        }
         machines.update(new_machines)
         refs = sorted(machines)
         keys = {ref: (code, machines[ref]["identity"]["entity_key"]) for ref in refs}
-        changes = prepare_operator_machine_changes(before["machine_authorizations"], {
-            keys[ref]: {key: requested_by_ref[ref][key] for key in LINK_FIELDS} if ref in requested_by_ref else None
-            for ref in refs})
+        changes = prepare_operator_machine_changes(
+            before["machine_authorizations"],
+            {
+                keys[ref]: {key: requested_by_ref[ref][key] for key in LINK_FIELDS} if ref in requested_by_ref else None
+                for ref in refs
+            },
+        )
         rows = [permission_row(number, machines[ref], changes.diffs[keys[ref]]) for number, ref in enumerate(refs, 1)]
-        request = {"operator_ref": operator_ref, "machine_permissions": requested,
-                   "expected_operator": before, "expected_new_machines": new_machines}
+        request = {
+            "operator_ref": operator_ref,
+            "machine_permissions": requested,
+            "expected_operator": before,
+            "expected_new_machines": new_machines,
+        }
         return AtomicActionPreview.build(OPERATION, request, rows), changes, identity
 
     @staticmethod
@@ -98,10 +128,14 @@ class WorkbenchOperatorMachinePermissions:
         """表单只收存储代号；主操是每台设备各自的属性，一个人可以有多台主操设备。"""
         if type(permissions) is not list:
             raise ValidationError("可操作设备必须是完整的关联列表。", field="machine_permissions")
-        if any(type(row) is not dict or set(row) != {"machine_ref", "skill_level", "is_primary"} for row in permissions):
+        if any(
+            type(row) is not dict or set(row) != {"machine_ref", "skill_level", "is_primary"} for row in permissions
+        ):
             raise ValidationError("每台设备需包含设备编号、技能等级和主操标记。", field="machine_permissions")
         resource_refs([row["machine_ref"] for row in permissions], allow_empty=True)
-        if any(row["skill_level"] not in SKILL_LEVEL_VALUES or row["is_primary"] not in YESNO_VALUES for row in permissions):
+        if any(
+            row["skill_level"] not in SKILL_LEVEL_VALUES or row["is_primary"] not in YESNO_VALUES for row in permissions
+        ):
             raise ValidationError("请选择有效的技能等级和主操标记。", field="machine_permissions")
         return sorted(permissions, key=lambda row: row["machine_ref"])
 
@@ -116,6 +150,12 @@ class WorkbenchOperatorMachinePermissions:
         rows = preview.check_current(current)["rows"]
         self.domain.apply_changes(changes)
         count = sum(row["result"] != "unchanged" for row in rows)
-        return WorkbenchCommandOutcome("committed" if count else "unchanged",
-                                       {"entity_ref": identity.ref, "business_code": identity.entity_key,
-                                        "permission_count": len(request["machine_permissions"]), "changed_count": count})
+        return WorkbenchCommandOutcome(
+            "committed" if count else "unchanged",
+            {
+                "entity_ref": identity.ref,
+                "business_code": identity.entity_key,
+                "permission_count": len(request["machine_permissions"]),
+                "changed_count": count,
+            },
+        )

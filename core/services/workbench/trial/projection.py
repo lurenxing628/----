@@ -51,7 +51,15 @@ def _baseline_freshness(admission_baseline: Mapping[str, Any], live_baseline: Ma
 
 
 def tasks_projection(
-    rows, draft_ref, evaluation, live, *, row_changes, after_efforts, closed_reasons, labels: TrialLabels,
+    rows,
+    draft_ref,
+    evaluation,
+    live,
+    *,
+    row_changes,
+    after_efforts,
+    closed_reasons,
+    labels: TrialLabels,
 ):
     """A draft's tasks: ``evaluation`` is the check of these rows (``TrialEvaluation``); every task also says why the
     draft takes no edit (``closed_reasons``: its ``draft_closed`` once discarded), after the task's own reasons.
@@ -132,13 +140,22 @@ def scenario_tasks(saved, rows, origin, *, trial_intervals, active_refs, effecti
             is_effective=op_ref in effective_refs,
             prepared_slot_work=None,
         )
-        task = _task_projection(row, settled, saved["draft_ref"], by_operation, by_task,
-                                source_task_ref=row["draft_task_ref"], source_row_ref=row["draft_row_ref"],
-                                op_type_ref=_op_type_ref(origin, op_ref), locked=stored["locked"],
-                                due_batch=origin.delivery_batches[row["original"]["batch_ref"]],
-                                due=origin.delivery_dues[row["original"]["batch_ref"]],
-                                change=trial_row_change(row, settled, participating, origin=origin),
-                                hours_result=hours_result, labels=labels)
+        task = _task_projection(
+            row,
+            settled,
+            saved["draft_ref"],
+            by_operation,
+            by_task,
+            source_task_ref=row["draft_task_ref"],
+            source_row_ref=row["draft_row_ref"],
+            op_type_ref=_op_type_ref(origin, op_ref),
+            locked=stored["locked"],
+            due_batch=origin.delivery_batches[row["original"]["batch_ref"]],
+            due=origin.delivery_dues[row["original"]["batch_ref"]],
+            change=trial_row_change(row, settled, participating, origin=origin),
+            hours_result=hours_result,
+            labels=labels,
+        )
         task["edit_context"] = scenario_edit_context(row["task_ref"], left[row["row_ref"]])
         tasks.append(task)
     return tasks
@@ -150,7 +167,8 @@ def left_reasons(rows, origin, active_refs):
     trial since the draft was created (``TrialOrigin.exit_reasons``), or its operation deleted or replaced since."""
     return {
         row["row_ref"]: (
-            None if row["operation_ref"] in active_refs
+            None
+            if row["operation_ref"] in active_refs
             else origin.exit_reasons.get(row["operation_ref"], IDENTITY_CHANGED)
         )
         for row in rows
@@ -167,11 +185,13 @@ def scenario_edit_context(task_ref, left):
 
 # 对称二元冲突（设备重叠、人员重叠、合并外协组拆分）归属两端任务抽屉；
 # 有向冲突（predecessor_inactive、precedence_violation）只归属违规的后序任务，不挂到无辜前序抽屉上。
-_SYMMETRIC_BINARY_ISSUE_CODES = frozenset({
-    "machine_overlap",
-    "operator_overlap",
-    "external_group_split",
-})
+_SYMMETRIC_BINARY_ISSUE_CODES = frozenset(
+    {
+        "machine_overlap",
+        "operator_overlap",
+        "external_group_split",
+    }
+)
 
 
 def _task_issue_index(issues):
@@ -181,17 +201,28 @@ def _task_issue_index(issues):
         if task_ref is not None:
             by_task[task_ref].append(item)
         related_ref = item.get("related_task_ref")
-        if (
-            related_ref is not None
-            and related_ref != task_ref
-            and item["code"] in _SYMMETRIC_BINARY_ISSUE_CODES
-        ):
+        if related_ref is not None and related_ref != task_ref and item["code"] in _SYMMETRIC_BINARY_ISSUE_CODES:
             by_task[related_ref].append(item)
     return by_task
 
 
-def _task_projection(row, settled, draft_ref, by_operation, by_task, *, source_task_ref, source_row_ref,
-                     op_type_ref, locked, due_batch, due, change, hours_result, labels):
+def _task_projection(
+    row,
+    settled,
+    draft_ref,
+    by_operation,
+    by_task,
+    *,
+    source_task_ref,
+    source_row_ref,
+    op_type_ref,
+    locked,
+    due_batch,
+    due,
+    change,
+    hours_result,
+    labels,
+):
     """One trial row as a task: everything but its edit context comes from the row, its settled facts (``settled``,
     ``TrialRowFacts``: both sides' witnesses, its timepoint execution, its selected current arrangement and the current
     side's occupied segments), its draft and these facts; its priority from the head its batch shows (``due_batch``,
@@ -220,38 +251,65 @@ def _task_projection(row, settled, draft_ref, by_operation, by_task, *, source_t
         }
     else:
         original_dto = {key: orig_arr[key] for key in ("machine_ref", "operator_ref", "start", "end")}
-    original_dto.update(row_ref=row["source_row_ref"], **{kind + "_label": labels.original_resource(
-        row, kind, orig_arr[kind + "_ref"], actual_index=None).label for kind in ("machine", "operator")})
+    original_dto.update(
+        row_ref=row["source_row_ref"],
+        **{
+            kind + "_label": labels.original_resource(row, kind, orig_arr[kind + "_ref"], actual_index=None).label
+            for kind in ("machine", "operator")
+        },
+    )
     new_slot = is_new_slot(current)
-    task = {"task_ref": row["task_ref"], "row_ref": row["row_ref"], "draft_ref": draft_ref,
-        "operation_ref": row["operation_ref"], "source_task_ref": source_task_ref,
-        "source_row_ref": source_row_ref, "batch_ref": original["batch_ref"],
-        "batch_id": batch["batch_id"], "part_no": batch["part_no"], "part_name": original["part"]["part_name"],
-        "op_type_ref": op_type_ref, "process_label": op["op_type_name"], "sequence": op["seq"], "piece_id": op["piece_id"],
-        "source": op["source"], "quantity": original["quantity"], "priority": due_batch["priority"],
+    task = {
+        "task_ref": row["task_ref"],
+        "row_ref": row["row_ref"],
+        "draft_ref": draft_ref,
+        "operation_ref": row["operation_ref"],
+        "source_task_ref": source_task_ref,
+        "source_row_ref": source_row_ref,
+        "batch_ref": original["batch_ref"],
+        "batch_id": batch["batch_id"],
+        "part_no": batch["part_no"],
+        "part_name": original["part"]["part_name"],
+        "op_type_ref": op_type_ref,
+        "process_label": op["op_type_name"],
+        "sequence": op["seq"],
+        "piece_id": op["piece_id"],
+        "source": op["source"],
+        "quantity": original["quantity"],
+        "priority": due_batch["priority"],
         "batch_quantity": _public_value(original["batch_quantity"]),
         # 不能改的才画成锁定：正式计划里的锁定标记不再起作用，不拿它当依据。
-        "due_date": due_batch["due_date"], "locked": locked,
+        "due_date": due_batch["due_date"],
+        "locked": locked,
         **{key: current[key] for key in ("machine_ref", "operator_ref", "start", "end")},
-        **{kind + "_label": labels.current_resource(kind, current[kind + "_ref"], new_slot=new_slot).label
-           for kind in ("machine", "operator")},
+        **{
+            kind + "_label": labels.current_resource(kind, current[kind + "_ref"], new_slot=new_slot).label
+            for kind in ("machine", "operator")
+        },
         "occupancy": _occupancy(settled.current),
         "original": original_dto,
-        "hours": hours, "duration_reason": duration_reason,
-        "changed": change.changed, "change_kind": change.change_kind,
+        "hours": hours,
+        "duration_reason": duration_reason,
+        "changed": change.changed,
+        "change_kind": change.change_kind,
         "machine_change_pending": change.machine_change_pending,
-        "predecessor_refs": [by_operation[ref] for ref in original["predecessor_operation_refs"] if ref in by_operation],
+        "predecessor_refs": [
+            by_operation[ref] for ref in original["predecessor_operation_refs"] if ref in by_operation
+        ],
         "predecessor_operation_refs": original["predecessor_operation_refs"],
         "execution_at_creation": original["execution"],
         "execution": settled.execution,
-        "issues": by_task[row["task_ref"]]}
+        "issues": by_task[row["task_ref"]],
+    }
     _display_fields(task)
     # 原值先由 _display_fields 记下读不出的存储类型（如 BLOB）；交期再取批次头一次解析的结果（与候选、基线、正式参考
     # 同一解析），明确交期、9999-12-31 未指定、缺失和无效分别表达，不从空值猜。
     task["due_date"], _deadline, task["due_state"], task["due_issue"] = due
     anchor = original.get("execution_anchor")
     if anchor is not None:
-        task["execution_anchor"] = {key: anchor["arrangement"][key] for key in ("machine_ref", "operator_ref", "start", "end")}
+        task["execution_anchor"] = {
+            key: anchor["arrangement"][key] for key in ("machine_ref", "operator_ref", "start", "end")
+        }
         task["execution_anchor"].update(basis=anchor["basis"], message=anchor["message"])
     if op["source"] == "external":
         supplier, orig_supplier = labels.supplier(row), labels.original_supplier(row)
@@ -277,14 +335,21 @@ def _occupancy(side):
     """The current side's occupied segments (``TrialSide.history_segments`` and ``segments``, the one segment fact its
     resources, capacity and changeovers read) by start and end, timed as the task is; external work and point events
     occupy none."""
-    return [{"start": start.isoformat(), "end": end.isoformat(), "machine_ref": machine, "operator_ref": operator}
-            for start, end, machine, operator in sorted(side.history_segments + side.segments, key=lambda seg: seg[:2])]
+    return [
+        {"start": start.isoformat(), "end": end.isoformat(), "machine_ref": machine, "operator_ref": operator}
+        for start, end, machine, operator in sorted(side.history_segments + side.segments, key=lambda seg: seg[:2])
+    ]
 
 
 def _unknown_hours(original, rejection: WorkRejection):
     op = original["operation"]
-    hours = {"setup_hours": hours_or_none(op["setup_us"]), "unit_hours": hours_or_none(op["unit_us"]),
-             "total_hours": None, "quantity": None, "basis": "unknown"}
+    hours = {
+        "setup_hours": hours_or_none(op["setup_us"]),
+        "unit_hours": hours_or_none(op["unit_us"]),
+        "total_hours": None,
+        "quantity": None,
+        "basis": "unknown",
+    }
     return hours, {"code": rejection.code, "message": rejection.message}
 
 
@@ -293,19 +358,26 @@ def resources_projection(live, *, option_rows):
     refs = live["preflight_facts"].refs
     result: Dict[str, Any] = {
         "machines": [
-            {"ref": refs["machine", row["machine_id"]], "business_code": row["machine_id"],
-             "label": row["name"], "status": row["status"]}
+            {
+                "ref": refs["machine", row["machine_id"]],
+                "business_code": row["machine_id"],
+                "label": row["name"],
+                "status": row["status"],
+            }
             for row in capture.table("Machines")
         ],
         "operators": [
-            {"ref": refs["operator", row["operator_id"]], "business_code": row["operator_id"],
-             "label": row["name"], "status": row["status"],
-             "max_concurrent_machines": row["max_concurrent_machines"]}
+            {
+                "ref": refs["operator", row["operator_id"]],
+                "business_code": row["operator_id"],
+                "label": row["name"],
+                "status": row["status"],
+                "max_concurrent_machines": row["max_concurrent_machines"],
+            }
             for row in capture.table("Operators")
         ],
         "authorizations": [
-            {"machine_ref": refs["machine", row["machine_id"]],
-             "operator_ref": refs["operator", row["operator_id"]]}
+            {"machine_ref": refs["machine", row["machine_id"]], "operator_ref": refs["operator", row["operator_id"]]}
             for row in capture.table("OperatorMachine")
         ],
     }
@@ -351,8 +423,7 @@ def scenario_resources_snapshot(live, public):
     return {
         **public,
         "op_types": [
-            {"ref": refs["op_type", row["op_type_id"]], "name": row["name"]}
-            for row in live["capture"].table("OpTypes")
+            {"ref": refs["op_type", row["op_type_id"]], "name": row["name"]} for row in live["capture"].table("OpTypes")
         ],
     }
 
@@ -367,7 +438,11 @@ def comparison(evaluation, rows, origin, *, live, labels: TrialLabels, closed_ou
     the source side over all of them, the current side's totals over the batches still worked at this check
     (``current_delivery``). Each side's delivery is ``delivery_sides``'s."""
     delivery = delivery_sides(
-        rows, origin, evaluation=evaluation, live=live, labels=labels,
+        rows,
+        origin,
+        evaluation=evaluation,
+        live=live,
+        labels=labels,
         closed_out_unarranged_refs=closed_out_unarranged_refs,
     )
     classified_impacts = build_trial_impacts(op_summaries_by_ref, delivery, origin)
@@ -405,10 +480,22 @@ def _public_value(value):
 
 def _display_fields(task):
     task["data_gaps"] = []
-    for key in ("part_no", "part_name", "process_label", "sequence", "piece_id", "source", "quantity", "priority", "due_date"):
+    for key in (
+        "part_no",
+        "part_name",
+        "process_label",
+        "sequence",
+        "piece_id",
+        "source",
+        "quantity",
+        "priority",
+        "due_date",
+    ):
         value = _public_value(task[key])
         if value is None and task[key] is not None:
-            task["data_gaps"].append({"field": key, "storage_type": type(task[key]).__name__, "message": "原始内容格式无效，暂无法显示。"})
+            task["data_gaps"].append(
+                {"field": key, "storage_type": type(task[key]).__name__, "message": "原始内容格式无效，暂无法显示。"}
+            )
         task[key] = value
 
 
@@ -424,60 +511,107 @@ def draft_projection(head, rows, evaluation, live, context_factory):
     origin = live["origin"]
     # 已放弃的草稿只读：写入上下文与每道任务（排在任务自身原因之后）同说这一条；写入绑定只给还能改的草稿签发，
     # 已放弃的草稿不建写入快照。
-    closed = [] if head["status"] == "editing" else [{"code": "draft_closed", "message": "该草稿已明确放弃，只能读取原记录。"}]
+    closed = (
+        []
+        if head["status"] == "editing"
+        else [{"code": "draft_closed", "message": "该草稿已明确放弃，只能读取原记录。"}]
+    )
     if not closed:
         context = context_factory(
-            ref, ACTIONS, draft_write_snapshot(
-                head, baseline_ref=live["baseline"]["plan_ref"], baseline_version=live["baseline"]["version"],
+            ref,
+            ACTIONS,
+            draft_write_snapshot(
+                head,
+                baseline_ref=live["baseline"]["plan_ref"],
+                baseline_version=live["baseline"]["version"],
             ),
         )
     else:
-        context = {"write_token": None, "expires_at": None,
-                   "capabilities": {action: False for action in ACTIONS}, "blocked_reasons": closed}
+        context = {
+            "write_token": None,
+            "expires_at": None,
+            "capabilities": {action: False for action in ACTIONS},
+            "blocked_reasons": closed,
+        }
     contexts = origin.contexts(rows)
-    closed_out_unarranged = effective_closed_out_unarranged_refs(
-        contexts, evaluation.effective_refs, live["execution"]
-    )
+    closed_out_unarranged = effective_closed_out_unarranged_refs(contexts, evaluation.effective_refs, live["execution"])
     op_summaries_by_ref, row_changes = trial_operation_summaries(
-        rows, participating_refs=origin.participating_refs, contexts=contexts,
-        effective_refs=evaluation.effective_refs, closed_out_unarranged_refs=closed_out_unarranged,
-        trial_rows=trial_intervals.rows, origin=origin,
+        rows,
+        participating_refs=origin.participating_refs,
+        contexts=contexts,
+        effective_refs=evaluation.effective_refs,
+        closed_out_unarranged_refs=closed_out_unarranged,
+        trial_rows=trial_intervals.rows,
+        origin=origin,
     )
     unplanned = unplanned_operations(
         contexts, evaluation.unarranged_issues, closed_out_unarranged_refs=closed_out_unarranged
     )
     before_efforts = origin.before_efforts
     ledger = operation_effort_ledger(
-        rows, admission, trial_rows=trial_intervals.rows, before_efforts=before_efforts, unarranged_refs=origin.unarranged,
-        effective_refs=evaluation.effective_refs, dispositions=evaluation.dispositions,
-        live_execution=live["execution"], prepared_slot_work=evaluation.prepared_slot_work,
+        rows,
+        admission,
+        trial_rows=trial_intervals.rows,
+        before_efforts=before_efforts,
+        unarranged_refs=origin.unarranged,
+        effective_refs=evaluation.effective_refs,
+        dispositions=evaluation.dispositions,
+        live_execution=live["execution"],
+        prepared_slot_work=evaluation.prepared_slot_work,
     )
     after_efforts = {item["operation_ref"]: item for item in ledger["items"]} if ledger else {}
     # 任务与换型同用这一个取名器：新排槽按本次读到的现场资源取名，真新槽取名时才按引用读（保存锁定的快照取自同一份
     # 现场，``scenario_resources_snapshot``）。
     labels = TrialLabels.live(origin, live["capture"])
     tasks = tasks_projection(
-        rows, ref, evaluation, live, row_changes=row_changes, after_efforts=after_efforts,
-        closed_reasons=closed, labels=labels,
+        rows,
+        ref,
+        evaluation,
+        live,
+        row_changes=row_changes,
+        after_efforts=after_efforts,
+        closed_reasons=closed,
+        labels=labels,
     )
-    pairs, preparation = preparation_projection(admission, before_efforts, after_efforts,
-        current_execution=live["execution"], current_evidence={"kind": "trial", "draft_ref": ref},
-        contexts=contexts, effective_refs=evaluation.effective_refs, exit_reasons=origin.exit_reasons,
-        closed_out_unarranged_refs=closed_out_unarranged, trial_rows=trial_intervals.rows)
+    pairs, preparation = preparation_projection(
+        admission,
+        before_efforts,
+        after_efforts,
+        current_execution=live["execution"],
+        current_evidence={"kind": "trial", "draft_ref": ref},
+        contexts=contexts,
+        effective_refs=evaluation.effective_refs,
+        exit_reasons=origin.exit_reasons,
+        closed_out_unarranged_refs=closed_out_unarranged,
+        trial_rows=trial_intervals.rows,
+    )
     apply_preparation(tasks, unplanned, pairs)
     compared, classified_impacts = comparison(
-        evaluation, rows, origin, live=live, labels=labels,
-        closed_out_unarranged_refs=closed_out_unarranged, op_summaries_by_ref=op_summaries_by_ref,
+        evaluation,
+        rows,
+        origin,
+        live=live,
+        labels=labels,
+        closed_out_unarranged_refs=closed_out_unarranged,
+        op_summaries_by_ref=op_summaries_by_ref,
     )
     compared["preparation_common"] = preparation
     # 编辑池只为能改的行（``edit_context.can_change``）枚举。
-    resources = resources_projection(live, option_rows=None if closed else [
-        row for row, task in zip(rows, tasks) if task["edit_context"]["can_change"]])
+    resources = resources_projection(
+        live,
+        option_rows=None if closed else [row for row, task in zip(rows, tasks) if task["edit_context"]["can_change"]],
+    )
     apply_changeovers(
         compared,
-        trial_changeovers(rows, labels, arranged_refs=origin.arranged_refs, trial_intervals=trial_intervals,
-                          active_rows=evaluation.active_rows, active_refs=evaluation.active_refs,
-                          actuals=admission_actuals(origin, evaluation.active_refs)),
+        trial_changeovers(
+            rows,
+            labels,
+            arranged_refs=origin.arranged_refs,
+            trial_intervals=trial_intervals,
+            active_rows=evaluation.active_rows,
+            active_refs=evaluation.active_refs,
+            actuals=admission_actuals(origin, evaluation.active_refs),
+        ),
     )
     capacity = trial_capacity(
         origin.calendar_tables,
@@ -489,31 +623,47 @@ def draft_projection(head, rows, evaluation, live, context_factory):
     root = root_base(admission)
     trial_nav_ctx: Dict[str, Any] = {"plan_ref": root["plan_ref"]} if "plan_ref" in root else {}
     # The head, its admission and the ledger belong to this request, and nothing changes them after this projection.
-    result = {"draft_ref": ref, "status": head["status"], "base": admission["input"]["base"],
-            "base_identity": public_source_identity(admission["source"]), "derivation": admission["derivation"],
-            "scope": admission["input"]["scope"],
-            "baseline": {"plan_ref": admission["baseline"]["plan_ref"], "version": admission["baseline"]["version"]},
-            "created_at": head["created_at"], "updated_at": head["updated_at"], "tasks": tasks,
-            "task_count": len(tasks), "tasks_complete": True, "validation": checked,
-            "unplanned_operations": unplanned, "scope_complete": not unplanned,
-            "validation_at_last_write": head["validation"],
-            "resources": resources,
-            "operation_effort": public_effort_ledger(ledger),
-            "comparison": compared,
-            "impacts": [
-                project_trial_impact_row(
-                    item,
-                    nav_context=trial_nav_ctx,
-                    basis="trial_live",
-                )
-                for item in classified_impacts
-            ],
-            "impact_summary": impact_color_summary(classified_impacts),
-            "capacity": capacity,
-            "time_scope": {"start": capacity["start"], "end": capacity["end"],
-                           "time_basis": "factory_local", "selection": "complete_base"},
-            "name": head["name"], "revision": head["revision"], "write_context": context,
-            "baseline_freshness": _baseline_freshness(admission["baseline"], live["baseline"])}
+    result = {
+        "draft_ref": ref,
+        "status": head["status"],
+        "base": admission["input"]["base"],
+        "base_identity": public_source_identity(admission["source"]),
+        "derivation": admission["derivation"],
+        "scope": admission["input"]["scope"],
+        "baseline": {"plan_ref": admission["baseline"]["plan_ref"], "version": admission["baseline"]["version"]},
+        "created_at": head["created_at"],
+        "updated_at": head["updated_at"],
+        "tasks": tasks,
+        "task_count": len(tasks),
+        "tasks_complete": True,
+        "validation": checked,
+        "unplanned_operations": unplanned,
+        "scope_complete": not unplanned,
+        "validation_at_last_write": head["validation"],
+        "resources": resources,
+        "operation_effort": public_effort_ledger(ledger),
+        "comparison": compared,
+        "impacts": [
+            project_trial_impact_row(
+                item,
+                nav_context=trial_nav_ctx,
+                basis="trial_live",
+            )
+            for item in classified_impacts
+        ],
+        "impact_summary": impact_color_summary(classified_impacts),
+        "capacity": capacity,
+        "time_scope": {
+            "start": capacity["start"],
+            "end": capacity["end"],
+            "time_basis": "factory_local",
+            "selection": "complete_base",
+        },
+        "name": head["name"],
+        "revision": head["revision"],
+        "write_context": context,
+        "baseline_freshness": _baseline_freshness(admission["baseline"], live["baseline"]),
+    }
     return result
 
 
@@ -534,8 +684,14 @@ def unplanned_operations(contexts, unarranged_issues, *, closed_out_unarranged_r
         if context["arranged"] or ref in closed_out_unarranged_refs:
             continue
         op = context["operation"]
-        item = {"operation_ref": ref, "batch_ref": context["batch_ref"], "piece_id": op["piece_id"],
-                "sequence": op["seq"], "batch_id": context["batch"]["batch_id"], "process_label": op["op_type_name"]}
+        item = {
+            "operation_ref": ref,
+            "batch_ref": context["batch_ref"],
+            "piece_id": op["piece_id"],
+            "sequence": op["seq"],
+            "batch_id": context["batch"]["batch_id"],
+            "process_label": op["op_type_name"],
+        }
         if "disposition" in context:
             item["predecessor_refs"] = context["disposition"]["predecessor_refs"]
         found = unarranged_issues.get(ref)
@@ -548,7 +704,11 @@ def unplanned_operations(contexts, unarranged_issues, *, closed_out_unarranged_r
             )
             item["reason"] = {"code": found["code"], "message": message}
         else:
-            item["reason"] = {"code": "base_operation_unscheduled", "message":
-                "这道工序在基础方案中因待料暂缓安排。" if context["source_deferred"] else "这道工序在基础方案中没有安排。"}
+            item["reason"] = {
+                "code": "base_operation_unscheduled",
+                "message": "这道工序在基础方案中因待料暂缓安排。"
+                if context["source_deferred"]
+                else "这道工序在基础方案中没有安排。",
+            }
         result.append(item)
     return result

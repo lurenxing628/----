@@ -35,31 +35,63 @@ def test_form_report_overlapping_another_report_of_its_operation_is_rejected_and
     first = case.command("create", task, case.values(1))["data"]["rows"][0]
     before = all_rows(case.conn)
     with pytest.raises(WorkbenchCommandRejected) as overlapping:
-        case.command("create", task, case.values(
-            1, actual_start="2026-09-09T09:00:00", actual_end="2026-09-09T11:00:00", effective_processing_hours=1))
-    assert (overlapping.value.code, overlapping.value.status, overlapping.value.fields, overlapping.value.row_number) == (
-        "constraint_conflict", 409, ("actual_start", "actual_end"), 1)
+        case.command(
+            "create",
+            task,
+            case.values(
+                1, actual_start="2026-09-09T09:00:00", actual_end="2026-09-09T11:00:00", effective_processing_hours=1
+            ),
+        )
+    assert (
+        overlapping.value.code,
+        overlapping.value.status,
+        overlapping.value.fields,
+        overlapping.value.row_number,
+    ) == ("constraint_conflict", 409, ("actual_start", "actual_end"), 1)
     assert str(overlapping.value) == (
-        "这条报工的实际起止时间和报工单 " + first["report_no"] + "（2026-09-09 08:00:00 至 2026-09-09 10:00:00）重叠了。"
-        "同一道工序的报工时段不能重叠，中间留空可以；请核对实际起止时间。")
+        "这条报工的实际起止时间和报工单 "
+        + first["report_no"]
+        + "（2026-09-09 08:00:00 至 2026-09-09 10:00:00）重叠了。"
+        "同一道工序的报工时段不能重叠，中间留空可以；请核对实际起止时间。"
+    )
     assert all_rows(case.conn) == before
 
     # 首尾相接不算重叠；更正到和第一条重叠又被拦下，改成中间留空的时段才通过。
-    second = case.command("create", task, case.values(
-        1, actual_start="2026-09-09T10:00:00", actual_end="2026-09-09T11:00:00", effective_processing_hours=1))
+    second = case.command(
+        "create",
+        task,
+        case.values(
+            1, actual_start="2026-09-09T10:00:00", actual_end="2026-09-09T11:00:00", effective_processing_hours=1
+        ),
+    )
     second_row = second["data"]["rows"][0]
     assert second["result"] == "committed"
     with pytest.raises(WorkbenchCommandRejected) as corrected_onto:
-        case.command("correct", second_row["report_ref"], {
-            "original_revision_ref": second_row["revision_ref"], "reason": "核对开工",
-            "actual_start": "2026-09-09T09:30:00"})
+        case.command(
+            "correct",
+            second_row["report_ref"],
+            {
+                "original_revision_ref": second_row["revision_ref"],
+                "reason": "核对开工",
+                "actual_start": "2026-09-09T09:30:00",
+            },
+        )
     assert corrected_onto.value.code == "constraint_conflict" and first["report_no"] in str(corrected_onto.value)
-    corrected = case.command("correct", second_row["report_ref"], {
-        "original_revision_ref": second_row["revision_ref"], "reason": "午休后开工",
-        "actual_start": "2026-09-09T13:00:00", "actual_end": "2026-09-09T14:00:00"})
+    corrected = case.command(
+        "correct",
+        second_row["report_ref"],
+        {
+            "original_revision_ref": second_row["revision_ref"],
+            "reason": "午休后开工",
+            "actual_start": "2026-09-09T13:00:00",
+            "actual_end": "2026-09-09T14:00:00",
+        },
+    )
     assert corrected["result"] == "committed"
     assert [(report.actual_start, report.actual_end) for report in case.task_projection(task).reports] == [
-        ("2026-09-09T08:00:00", "2026-09-09T10:00:00"), ("2026-09-09T13:00:00", "2026-09-09T14:00:00")]
+        ("2026-09-09T08:00:00", "2026-09-09T10:00:00"),
+        ("2026-09-09T13:00:00", "2026-09-09T14:00:00"),
+    ]
 
 
 def test_excel_row_overlapping_an_earlier_row_is_rejected_on_its_own_row(field_api):
@@ -67,12 +99,24 @@ def test_excel_row_overlapping_an_earlier_row_is_rejected_on_its_own_row(field_a
     task_ref = case.task(1, case.op_id)
     reading = api.read()
     template = api.client.post(
-        BASE + "/files/template", json={**reading["data"]["scope"], "snapshot_ref": reading["meta"]["snapshot_ref"]})
+        BASE + "/files/template", json={**reading["data"]["scope"], "snapshot_ref": reading["meta"]["snapshot_ref"]}
+    )
     assert template.status_code == 200
-    [tpl_row] = [row["values"] for row in decode_reports(template.data, parsed_times={}) if row["values"]["task_ref"] == task_ref]
+    [tpl_row] = [
+        row["values"] for row in decode_reports(template.data, parsed_times={}) if row["values"]["task_ref"] == task_ref
+    ]
     rows = [
-        dict(tpl_row, report_no=number, completed_quantity=1, actual_start=start, actual_end=end,
-             effective_processing_hours=0.5, remark="", planned_machine_label="M1", planned_operator_label="O1")
+        dict(
+            tpl_row,
+            report_no=number,
+            completed_quantity=1,
+            actual_start=start,
+            actual_end=end,
+            effective_processing_hours=0.5,
+            remark="",
+            planned_machine_label="M1",
+            planned_operator_label="O1",
+        )
         for number, start, end in (
             ("BG-OVERLAP-1", "2026-09-09 08:00:00", "2026-09-09 09:00:00"),
             ("BG-OVERLAP-2", "2026-09-09 10:00:00", "2026-09-09 11:00:00"),

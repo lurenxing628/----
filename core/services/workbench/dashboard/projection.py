@@ -51,8 +51,7 @@ def delivery_source_revision(head, batch_schedule_rows):
     return {
         "batch": [head[field] for field in VERSION_HEAD_FIELDS],
         "tasks": [
-            [row["task_ref"], us_to_iso(row["start_us"]), us_to_iso(row["end_us"])]
-            for row in batch_schedule_rows
+            [row["task_ref"], us_to_iso(row["start_us"]), us_to_iso(row["end_us"])] for row in batch_schedule_rows
         ],
     }
 

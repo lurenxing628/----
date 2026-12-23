@@ -87,7 +87,7 @@ class RestoreStatusTransport:
         if path == _STATUS_PATH:
             data = {"kind": "restore_host", "host": status}
         else:
-            reference = path[len(_JOBS):]
+            reference = path[len(_JOBS) :]
             try:
                 validate_maintenance_job_ref(reference)
             except WorkbenchCommandRejected as exc:
@@ -100,9 +100,21 @@ class RestoreStatusTransport:
                 self.logger.exception("维护结果查询读取维护记录失败：path=%s request_ref=%s", path, request_ref)
                 return self._error("maintenance_unconfirmed", JOURNAL_UNREADABLE_RESULT, 503, request_ref=request_ref)
             data = self._format_result(row, observed_status, journal)
-        return self._response({"ok": True, "schema_version": 1, "data": data, "warnings": [],
-                               "meta": {"source": "production", "result_source": "external_maintenance_journal",
-                                        "request_ref": uuid.uuid4().hex, "time_basis": "factory_local"}}, 200)
+        return self._response(
+            {
+                "ok": True,
+                "schema_version": 1,
+                "data": data,
+                "warnings": [],
+                "meta": {
+                    "source": "production",
+                    "result_source": "external_maintenance_journal",
+                    "request_ref": uuid.uuid4().hex,
+                    "time_basis": "factory_local",
+                },
+            },
+            200,
+        )
 
     def _request_status(self, environ, path):
         if path.startswith("/static/"):
@@ -129,14 +141,30 @@ class RestoreStatusTransport:
         headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
         if extra_headers:
             headers.update(extra_headers)
-        return Response(json.dumps(payload, ensure_ascii=True, allow_nan=False), status=status, content_type="application/json",
-                        headers=headers)
+        return Response(
+            json.dumps(payload, ensure_ascii=True, allow_nan=False),
+            status=status,
+            content_type="application/json",
+            headers=headers,
+        )
 
     def _error(self, code, message, status, *, request_ref=None, admission_rejected=False):
         extra_headers = {MAINTENANCE_ADMISSION_HEADER: MAINTENANCE_ADMISSION_REJECTED} if admission_rejected else None
-        return self._response({"ok": False, "committed": False, "error": {
-            "code": code, "message": message, "fields": [], "retryable": False,
-            "request_ref": uuid.uuid4().hex if request_ref is None else request_ref}}, status, extra_headers=extra_headers)
+        return self._response(
+            {
+                "ok": False,
+                "committed": False,
+                "error": {
+                    "code": code,
+                    "message": message,
+                    "fields": [],
+                    "retryable": False,
+                    "request_ref": uuid.uuid4().hex if request_ref is None else request_ref,
+                },
+            },
+            status,
+            extra_headers=extra_headers,
+        )
 
 
 def install_restore_status_transport(app, controller):

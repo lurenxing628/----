@@ -41,8 +41,7 @@ def _range_input(payload: Dict[str, Any]) -> Dict[str, Any]:
     end = calendar_date(payload.get("end_date"), "end_date")
     count = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
     if not 1 <= count <= MAX_OPERATOR_RANGE_DAYS:
-        raise ValidationError(
-            f"日期范围必须有序，且包含首尾不超过 {MAX_OPERATOR_RANGE_DAYS} 天。", field="end_date")
+        raise ValidationError(f"日期范围必须有序，且包含首尾不超过 {MAX_OPERATOR_RANGE_DAYS} 天。", field="end_date")
     scope, operation = payload.get("scope"), payload.get("operation")
     if type(scope) is not str or scope not in _RANGE_SCOPES:
         raise ValidationError("请选择应用到范围内每天、仅周一至周五还是仅周六、周日。", field="scope")

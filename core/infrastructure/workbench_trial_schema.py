@@ -2,8 +2,13 @@
 
 from core.models.enums import TRIAL_BASE_KIND_VALUES, TRIAL_DRAFT_STATUS_VALUES, TrialDraftStatus, enum_check
 
-TRIAL_TABLES = ("WorkbenchTrialDrafts", "WorkbenchTrialRows", "WorkbenchTrialChanges",
-                "WorkbenchTrialScenarios", "WorkbenchTrialScenarioRows")
+TRIAL_TABLES = (
+    "WorkbenchTrialDrafts",
+    "WorkbenchTrialRows",
+    "WorkbenchTrialChanges",
+    "WorkbenchTrialScenarios",
+    "WorkbenchTrialScenarioRows",
+)
 _REF = "TEXT NOT NULL CHECK(length({0})=48 AND {0} NOT GLOB '*[^0-9a-f]*')"
 
 
@@ -20,8 +25,12 @@ def workbench_trial_objects():
             validation_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
             local_operator TEXT NOT NULL, request_key TEXT NOT NULL UNIQUE,
             FOREIGN KEY(request_key) REFERENCES WorkbenchCommandReceipts(request_key) DEFERRABLE INITIALLY DEFERRED
-        )""".format(_REF.format("draft_ref"), _REF.format("base_ref"), base_kind=enum_check("base_kind", TRIAL_BASE_KIND_VALUES),
-                    status=enum_check("status", TRIAL_DRAFT_STATUS_VALUES)),
+        )""".format(
+            _REF.format("draft_ref"),
+            _REF.format("base_ref"),
+            base_kind=enum_check("base_kind", TRIAL_BASE_KIND_VALUES),
+            status=enum_check("status", TRIAL_DRAFT_STATUS_VALUES),
+        ),
         "WorkbenchTrialRows": """CREATE TABLE WorkbenchTrialRows (
             row_ref {} PRIMARY KEY, task_ref {} UNIQUE, draft_ref TEXT NOT NULL,
             operation_ref TEXT NOT NULL, source_task_ref TEXT, source_row_ref TEXT NOT NULL,
@@ -76,12 +85,44 @@ def workbench_trial_objects():
         events = ("DELETE",) if table in TRIAL_TABLES[:2] else ("UPDATE", "DELETE")
         for event in events:
             name = "wb_" + table[9:].lower() + "_no_" + event.lower()
-            objects[name] = f"CREATE TRIGGER {name} BEFORE {event} ON {table} BEGIN SELECT RAISE(ABORT,'trial evidence is permanent'); END"
-    for table, keys in ((TRIAL_TABLES[0], ("draft_ref", "name", "base_kind", "base_ref", "admission_json", "row_count", "created_at", "local_operator", "request_key")),
-                        (TRIAL_TABLES[1], ("row_ref", "task_ref", "draft_ref", "operation_ref", "source_task_ref", "source_row_ref", "ordinal", "original_json"))):
+            objects[name] = (
+                f"CREATE TRIGGER {name} BEFORE {event} ON {table} BEGIN SELECT RAISE(ABORT,'trial evidence is permanent'); END"
+            )
+    for table, keys in (
+        (
+            TRIAL_TABLES[0],
+            (
+                "draft_ref",
+                "name",
+                "base_kind",
+                "base_ref",
+                "admission_json",
+                "row_count",
+                "created_at",
+                "local_operator",
+                "request_key",
+            ),
+        ),
+        (
+            TRIAL_TABLES[1],
+            (
+                "row_ref",
+                "task_ref",
+                "draft_ref",
+                "operation_ref",
+                "source_task_ref",
+                "source_row_ref",
+                "ordinal",
+                "original_json",
+            ),
+        ),
+    ):
         name = "wb_" + table[9:].lower() + "_identity"
-        objects[name] = "CREATE TRIGGER {} BEFORE UPDATE OF {} ON {} WHEN {} BEGIN SELECT RAISE(ABORT,'trial baseline is immutable'); END".format(
-            name, ", ".join(keys), table, " OR ".join(f"NEW.{key} IS NOT OLD.{key}" for key in keys))
+        objects[name] = (
+            "CREATE TRIGGER {} BEFORE UPDATE OF {} ON {} WHEN {} BEGIN SELECT RAISE(ABORT,'trial baseline is immutable'); END".format(
+                name, ", ".join(keys), table, " OR ".join(f"NEW.{key} IS NOT OLD.{key}" for key in keys)
+            )
+        )
     objects["wb_trial_transition"] = f"""CREATE TRIGGER wb_trial_transition BEFORE UPDATE ON WorkbenchTrialDrafts
         WHEN OLD.status<>'{TrialDraftStatus.EDITING.value}' OR NEW.revision<>OLD.revision+1
         BEGIN SELECT RAISE(ABORT,'invalid trial transition'); END"""

@@ -16,9 +16,18 @@ if TYPE_CHECKING:
     from .candidate_facts import GenerationFacts
 
 
-def admit_decision_delivery(request: DeliveryRequest, facts: GenerationFacts, tasks, batch_refs, *,
-                            deferred_refs: AbstractSet[str], incomplete_batch_ids: AbstractSet[str], intervals,
-                            closed_out: ClosedOutDelivery, actual_refs: AbstractSet[str]) -> List[int]:
+def admit_decision_delivery(
+    request: DeliveryRequest,
+    facts: GenerationFacts,
+    tasks,
+    batch_refs,
+    *,
+    deferred_refs: AbstractSet[str],
+    incomplete_batch_ids: AbstractSet[str],
+    intervals,
+    closed_out: ClosedOutDelivery,
+    actual_refs: AbstractSet[str],
+) -> List[int]:
     """Every admitted batch under a candidate's arrangement ``tasks``, over the run archive's batches, in
     ``batch_refs`` order; ``incomplete_batch_ids`` are the batches the candidate's saved result left incomplete and
     ``closed_out`` the run's closed-out work (``closed_out_delivery``)."""
@@ -26,17 +35,32 @@ def admit_decision_delivery(request: DeliveryRequest, facts: GenerationFacts, ta
     indices = []
     for ref in batch_refs:
         key = facts.batch_id(ref)
-        indices.append(request.batch(
-            captured_delivery_batch(facts, facts.related("Batches", key), ref, groups[key],
-                                    incomplete=key in incomplete_batch_ids, closed_out_refs=closed_out.refs,
-                                    actual_refs=actual_refs),
-            deferred_operation_refs=deferred_refs,
-        ))
+        indices.append(
+            request.batch(
+                captured_delivery_batch(
+                    facts,
+                    facts.related("Batches", key),
+                    ref,
+                    groups[key],
+                    incomplete=key in incomplete_batch_ids,
+                    closed_out_refs=closed_out.refs,
+                    actual_refs=actual_refs,
+                ),
+                deferred_operation_refs=deferred_refs,
+            )
+        )
     return indices
 
 
-def admit_official_delivery(request: DeliveryRequest, facts: GenerationFacts, tasks, batch_refs, *,
-                            admitted_batch_refs: AbstractSet[str], intervals) -> List[int]:
+def admit_official_delivery(
+    request: DeliveryRequest,
+    facts: GenerationFacts,
+    tasks,
+    batch_refs,
+    *,
+    admitted_batch_refs: AbstractSet[str],
+    intervals,
+) -> List[int]:
     """Every batch of ``batch_refs`` under the admission's official plan, in ``batch_refs`` order, ``tasks`` being
     that plan's task views (``read_decision_baseline``) holding at least these batches' tasks: a batch's arranged tasks
     and its actual completion are those of its own tasks among them. A batch's scope is the baseline version's own
@@ -78,8 +102,11 @@ def admit_unbased_decision_delivery(request: DeliveryRequest, facts: GenerationF
     indices = []
     for ref in batch_refs:
         key = facts.batch_id(ref)
-        indices.append(request.unbased(facts.related("Batches", key), facts.admitted_batch_due(key), ref,
-                                       facts.operation_refs_by_batch[key]))
+        indices.append(
+            request.unbased(
+                facts.related("Batches", key), facts.admitted_batch_due(key), ref, facts.operation_refs_by_batch[key]
+            )
+        )
     return indices
 
 

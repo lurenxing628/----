@@ -61,8 +61,11 @@ class RecommendationSupport:
         common-catalog resource of that kind on both compared sides in one pass (``prepare_windows``)."""
         engine = self.source.resources
         if kind not in self._measured_kinds:
-            engine.prepare_windows(["reference", self.key], [row for row in engine.resources if row["kind"] == kind],
-                                   DEFAULT_PRESSURE_THRESHOLD)
+            engine.prepare_windows(
+                ["reference", self.key],
+                [row for row in engine.resources if row["kind"] == kind],
+                DEFAULT_PRESSURE_THRESHOLD,
+            )
             self._measured_kinds.add(kind)
         return engine.window_row(side, ref)
 
@@ -86,7 +89,9 @@ class RecommendationSupport:
                 (ref, impacts[ref]["details"]["change_kinds"], impacts[ref]["details"]["delay_delta_us"])
                 for ref in common_refs
             ]
-        return [batch_support(source, key, ref) for ref in supporting_delivery_batch_refs(self._batches, direction, metric)]
+        return [
+            batch_support(source, key, ref) for ref in supporting_delivery_batch_refs(self._batches, direction, metric)
+        ]
 
     def operations(self, metric):
         source, key = self.source, self.key
@@ -118,7 +123,21 @@ class RecommendationSupport:
             remaining = source.completion.scope(key)
             allocation = "unplanned" if name == "unplanned_operation_count" else "deferred"
             refs = remaining[allocation + "_operation_refs"]
-            values = [detail_support(source, key, "preparation", ref, "preparation", {"work_scope": "remaining", "allocation_state": allocation, "batch_ref": source.operation_batch_ref(ref)}) for ref in refs[:3]]
+            values = [
+                detail_support(
+                    source,
+                    key,
+                    "preparation",
+                    ref,
+                    "preparation",
+                    {
+                        "work_scope": "remaining",
+                        "allocation_state": allocation,
+                        "batch_ref": source.operation_batch_ref(ref),
+                    },
+                )
+                for ref in refs[:3]
+            ]
         elif group == "delivery":
             values = self.batches(delta["direction"], name)
         elif group == "stability":
@@ -127,11 +146,22 @@ class RecommendationSupport:
             if self._effort_support is None:
                 remaining = source.completion.scope(key)
                 refs = remaining["unplanned_operation_refs"] + remaining["deferred_operation_refs"]
-                self._effort_support = [detail_support(source, key, "preparation", ref, "preparation",
-                    {"work_scope": "remaining", "batch_ref": source.operation_batch_ref(ref)}) for ref in refs[:3]]
+                self._effort_support = [
+                    detail_support(
+                        source,
+                        key,
+                        "preparation",
+                        ref,
+                        "preparation",
+                        {"work_scope": "remaining", "batch_ref": source.operation_batch_ref(ref)},
+                    )
+                    for ref in refs[:3]
+                ]
             values = self._effort_support
         elif definition["source"] == "archived_changeover_events":
-            values = changeover_supports(source, key, definition, delta, self._changeover_events, self._changeover_bounds)
+            values = changeover_supports(
+                source, key, definition, delta, self._changeover_events, self._changeover_bounds
+            )
         elif definition["source"] == "archived_resource_calendar":
             kind = name.split("_", 1)[0]
             values = resource_supports(
@@ -150,25 +180,51 @@ class RecommendationSupport:
 def recommendation(source, candidates, definitions):
     basis = source.basis
     selected = next((row for row in candidates if row["candidate_ref"] == basis["selected_candidate_ref"]), None)
-    axes = {"algorithm": {"state": "selected" if selected else "unavailable", "reason_code": basis["reason_code"],
-                          "evidence_state": basis["evidence_state"]},
-            "completion": {"schedulable": selected["coverage"]["schedulable"] if selected else None, "delivery": None},
-            "preflight": {"state": "not_checked", "source": "existing_adoption_preview"}}
-    result = {"recommendation_version": RECOMMENDATION_VERSION, "state": "available" if selected else "unavailable",
-              "candidate_ref": basis["selected_candidate_ref"], "viewed_candidate_ref": source.selected_ref,
-              "recommendation_type": None, "headline": "本次排产尚未保存推荐方案。", "axes": axes,
-              "completion_scope": None, "reason_code": basis["reason_code"],
-              "benefits": [], "costs": [], "current_comparison": {"state": "unavailable", "candidate_ref": basis["selected_candidate_ref"],
-                "viewed_candidate_ref": source.selected_ref, "reference": source.baseline,
-                "benefits": [], "costs": [], "all_differences": [], "common_completed_delivery": None}}
+    axes = {
+        "algorithm": {
+            "state": "selected" if selected else "unavailable",
+            "reason_code": basis["reason_code"],
+            "evidence_state": basis["evidence_state"],
+        },
+        "completion": {"schedulable": selected["coverage"]["schedulable"] if selected else None, "delivery": None},
+        "preflight": {"state": "not_checked", "source": "existing_adoption_preview"},
+    }
+    result = {
+        "recommendation_version": RECOMMENDATION_VERSION,
+        "state": "available" if selected else "unavailable",
+        "candidate_ref": basis["selected_candidate_ref"],
+        "viewed_candidate_ref": source.selected_ref,
+        "recommendation_type": None,
+        "headline": "本次排产尚未保存推荐方案。",
+        "axes": axes,
+        "completion_scope": None,
+        "reason_code": basis["reason_code"],
+        "benefits": [],
+        "costs": [],
+        "current_comparison": {
+            "state": "unavailable",
+            "candidate_ref": basis["selected_candidate_ref"],
+            "viewed_candidate_ref": source.selected_ref,
+            "reference": source.baseline,
+            "benefits": [],
+            "costs": [],
+            "all_differences": [],
+            "common_completed_delivery": None,
+        },
+    }
     if selected is None:
         return result
     key, schedulable = selected["candidate_ref"], selected["coverage"]["schedulable"]
     scope = source.completion.scope(key)
     compact = compact_completion(scope, detail_drill(source, key, "preparation", {"work_scope": "remaining"}))
     complete = scope["state"] == "complete" and schedulable["state"] == "complete"
-    deferred = schedulable["state"] == "complete" and bool(scope["deferred_batch_refs"]) and not (
-        scope["ordinary_incomplete_batch_refs"] or scope["unknown_batch_refs"] or scope["unplanned_operation_refs"])
+    deferred = (
+        schedulable["state"] == "complete"
+        and bool(scope["deferred_batch_refs"])
+        and not (
+            scope["ordinary_incomplete_batch_refs"] or scope["unknown_batch_refs"] or scope["unplanned_operation_refs"]
+        )
+    )
     kind = "complete" if complete else "schedulable_scope" if deferred else "partial"
     label = selected["label"]
     facts = []
@@ -192,12 +248,30 @@ def recommendation(source, candidates, definitions):
         refs = []
         if definition["group"] == "delivery":
             entry_scope, refs, delta = "common_completed_batches", batch_refs, common["metric_deltas"][name]
-        entries.append(tradeoff_entry(definition, delta, scope=entry_scope,
-            supporting_refs=support.entries(definition, delta), compared_batch_refs=refs))
-    comparison = {"state": source.baseline["state"],
-                  "candidate_ref": key, "viewed_candidate_ref": source.selected_ref, "reference": source.baseline,
-                  **aggregate_tradeoffs(entries, definitions), "common_completed_delivery": common["common_delivery"]}
+        entries.append(
+            tradeoff_entry(
+                definition,
+                delta,
+                scope=entry_scope,
+                supporting_refs=support.entries(definition, delta),
+                compared_batch_refs=refs,
+            )
+        )
+    comparison = {
+        "state": source.baseline["state"],
+        "candidate_ref": key,
+        "viewed_candidate_ref": source.selected_ref,
+        "reference": source.baseline,
+        **aggregate_tradeoffs(entries, definitions),
+        "common_completed_delivery": common["common_delivery"],
+    }
     axes["completion"]["delivery"] = compact
-    result.update(recommendation_type=kind, headline=headline, completion_scope=compact, current_comparison=comparison,
-                  benefits=[row for row in entries if row["direction"] == "better"], costs=[row for row in entries if row["direction"] == "worse"])
+    result.update(
+        recommendation_type=kind,
+        headline=headline,
+        completion_scope=compact,
+        current_comparison=comparison,
+        benefits=[row for row in entries if row["direction"] == "better"],
+        costs=[row for row in entries if row["direction"] == "worse"],
+    )
     return result

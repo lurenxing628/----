@@ -45,8 +45,7 @@ def _report_scope_cte(version: int, closed_out: AbstractSet[str], batch_id: Opti
         "WITH report_scope(operation_ref) AS ("
         " SELECT s.operation_ref FROM Schedule s"
         " JOIN WorkbenchPlanSourceRefs r ON r.active = 1 AND r.ref = s.operation_ref"
-        " WHERE s.version = ?" + in_plan + " AND NOT " + withdrawn_schedule_row_sql("s")
-        + " UNION ALL"
+        " WHERE s.version = ?" + in_plan + " AND NOT " + withdrawn_schedule_row_sql("s") + " UNION ALL"
         " SELECT r.ref FROM json_each(?) co"
         " JOIN BatchOperations bo ON bo.batch_id = co.value"
         " JOIN WorkbenchPlanSourceRefs r"
@@ -195,7 +194,8 @@ class WorkbenchReportFactsRepository(BaseRepository):
         """整个分析范围的计划批次与计划设备人员（含名称），去重。"""
         cte, params = _report_scope_cte(version, closed_out, None)
         return self.fetchall(
-            cte + f"""
+            cte
+            + f"""
             SELECT DISTINCT s.batch_id, s.machine_id, m.name AS machine_name, s.operator_id, o.name AS operator_name
             FROM report_scope c
             JOIN Schedule s ON s.id = ({latest_planned_row_id_sql("c.operation_ref")})
@@ -208,17 +208,18 @@ class WorkbenchReportFactsRepository(BaseRepository):
         """Only resource identities used by the analysis scope's operations, distinct; no ledger projections."""
         cte, params = _report_scope_cte(version, closed_out, None)
         rows = self.fetchall(
-            cte + """
+            cte
+            + """
             SELECT DISTINCT p.actual_machine_ref, p.actual_operator_ref
             FROM report_scope c JOIN WorkbenchProductionReports p ON p.operation_ref = c.operation_ref
             WHERE p.voided = 0""",
             params,
         )
-        return {ref for row in rows for ref in (row["actual_machine_ref"], row["actual_operator_ref"]) if ref is not None}
+        return {
+            ref for row in rows for ref in (row["actual_machine_ref"], row["actual_operator_ref"]) if ref is not None
+        }
 
-    def operations_with_actual_resource(
-        self, kind: str, resource_ref: str, operation_refs: Sequence[str]
-    ) -> Set[str]:
+    def operations_with_actual_resource(self, kind: str, resource_ref: str, operation_refs: Sequence[str]) -> Set[str]:
         """``operation_refs`` 中存在未撤销报工记录了 ``resource_ref``（或 ``unassigned`` 时为 NULL）的工序永久编号。
         具名资源走 ``actual_{kind}_ref`` 部分索引；``unassigned`` 走 ``operation_ref`` 索引并判 ``IS NULL``。"""
         column = ACTUAL_RESOURCE_COLUMNS[kind]

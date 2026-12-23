@@ -54,20 +54,29 @@ def _record_content(row):
 
     The one admission of every field ``public`` and the result view read, so they index an admitted record.
     """
-    if (not isinstance(row, dict) or row.get("version") != 2
-            or not isinstance(row.get("database_scope"), str) or not row["database_scope"]
-            or not _recorded_state(row.get("state"))
-            or not isinstance(row.get("history"), list) or not all(map(_recorded_step, row["history"]))
-            or row.get("action") not in ("create", "delete", "restore")
-            or not is_maintenance_job_ref(row.get("job_ref"))
-            or not isinstance(row.get("database_path"), str) or not os.path.isabs(row["database_path"])
-            or not isinstance(row.get("code"), str) or not row["code"] or not isinstance(row.get("message"), str)
-            or not isinstance(row.get("updated_at"), str) or not row["updated_at"]
-            or not isinstance(row.get("audit_persisted"), bool)
-            or any(name not in row or not _recorded_file(row[name]) for name in ("target", "protection"))
-            or not isinstance(row.get("source_verification"), dict)
-            or not _recorded_verification(row["action"], row["source_verification"])
-            or ("database_origin" in row and not _recorded_origin(row["database_origin"]))):
+    if (
+        not isinstance(row, dict)
+        or row.get("version") != 2
+        or not isinstance(row.get("database_scope"), str)
+        or not row["database_scope"]
+        or not _recorded_state(row.get("state"))
+        or not isinstance(row.get("history"), list)
+        or not all(map(_recorded_step, row["history"]))
+        or row.get("action") not in ("create", "delete", "restore")
+        or not is_maintenance_job_ref(row.get("job_ref"))
+        or not isinstance(row.get("database_path"), str)
+        or not os.path.isabs(row["database_path"])
+        or not isinstance(row.get("code"), str)
+        or not row["code"]
+        or not isinstance(row.get("message"), str)
+        or not isinstance(row.get("updated_at"), str)
+        or not row["updated_at"]
+        or not isinstance(row.get("audit_persisted"), bool)
+        or any(name not in row or not _recorded_file(row[name]) for name in ("target", "protection"))
+        or not isinstance(row.get("source_verification"), dict)
+        or not _recorded_verification(row["action"], row["source_verification"])
+        or ("database_origin" in row and not _recorded_origin(row["database_origin"]))
+    ):
         raise RuntimeError("维护记录不完整或不属于当前数据库，须人工核查。")
     # 历史 v2 维护记录不含 note 键，在读边界统一归一为 ""；存在时须满足字符串、无空字节与长度上限。
     raw_note = row.get("note", "")
@@ -93,7 +102,9 @@ def _unreadable_record() -> NoReturn:
 
 def _recorded_file(value):
     """A record's target or protection copy: none yet, or the file named by a non-empty ``filename``."""
-    return value is None or (isinstance(value, dict) and isinstance(value.get("filename"), str) and bool(value["filename"]))
+    return value is None or (
+        isinstance(value, dict) and isinstance(value.get("filename"), str) and bool(value["filename"])
+    )
 
 
 def _recorded_state(value):
@@ -103,17 +114,24 @@ def _recorded_state(value):
 
 def _recorded_step(step):
     """One history step: the state reached and the non-empty time it was reached."""
-    return (isinstance(step, dict) and _recorded_state(step.get("state"))
-            and isinstance(step.get("time"), str) and bool(step["time"]))
+    return (
+        isinstance(step, dict)
+        and _recorded_state(step.get("state"))
+        and isinstance(step.get("time"), str)
+        and bool(step["time"])
+    )
 
 
 def _recorded_verification(action: str, verification: Dict[str, Any]) -> bool:
     """持久化读边界核验 source_verification 的合法状态枚举，下游投影直接按字典索引。"""
     target_states = _CREATE_FILE_STATES if action == "create" else _FILE_STATES
     return (
-        type(verification.get("target")) is str and verification["target"] in target_states
-        and type(verification.get("protection")) is str and verification["protection"] in _FILE_STATES
-        and type(verification.get("sqlite_integrity")) is str and verification["sqlite_integrity"] in _SQLITE_STATES
+        type(verification.get("target")) is str
+        and verification["target"] in target_states
+        and type(verification.get("protection")) is str
+        and verification["protection"] in _FILE_STATES
+        and type(verification.get("sqlite_integrity")) is str
+        and verification["sqlite_integrity"] in _SQLITE_STATES
     )
 
 
@@ -248,8 +266,11 @@ class SystemMaintenanceJournal:
         row = _record_content(load_strict_json(content, on_malformed=_unreadable_record))
         if os.path.abspath(path) != os.path.abspath(self._path(row["job_ref"])):
             raise RuntimeError("维护请求记录与文件身份不符，须人工核查。")
-        if (row["action"] == "restore" and row["state"] in TERMINAL_STATES
-                and row["code"] not in _RESTORE_TERMINALS[row["state"]]):
+        if (
+            row["action"] == "restore"
+            and row["state"] in TERMINAL_STATES
+            and row["code"] not in _RESTORE_TERMINALS[row["state"]]
+        ):
             raise RuntimeError("恢复记录没有可确认的终态，须人工核查。")
         return row
 
@@ -316,9 +337,7 @@ class SystemMaintenanceJournal:
         """Read every path of one directory enumeration, holding no record list."""
         return self.readiness_of(map(self._read, paths), job_ref=job_ref)
 
-    def readiness_of(
-        self, records: Iterable[Dict[str, Any]], *, job_ref: Optional[str] = None
-    ) -> MaintenanceReadiness:
+    def readiness_of(self, records: Iterable[Dict[str, Any]], *, job_ref: Optional[str] = None) -> MaintenanceReadiness:
         """Consume every admitted record, also after the first unfinished one: a later unreadable record is damage
         (``maintenance_unconfirmed``), never readiness."""
         first = unfinished = matched = None
@@ -365,12 +384,27 @@ class SystemMaintenanceJournal:
     ):
         """Write the accepted external crash-protection record under the caller's maintenance window."""
         resolved_ref = uuid.uuid4().hex if job_ref is None else job_ref
-        row = {"version": 2, "database_scope": database_scope, "database_path": self._path_scope,
-               "job_ref": resolved_ref, "action": action, "state": "accepted",
-               "code": "accepted", "message": "维护已接收，还没有完成。", "history": [],
-               "target": None, "protection": None, "audit_persisted": False, "note": note,
-               "source_verification": {"basis": "file_signature_and_sqlite", "target": "not_checked",
-                                       "protection": "not_checked", "sqlite_integrity": "not_checked"}}
+        row = {
+            "version": 2,
+            "database_scope": database_scope,
+            "database_path": self._path_scope,
+            "job_ref": resolved_ref,
+            "action": action,
+            "state": "accepted",
+            "code": "accepted",
+            "message": "维护已接收，还没有完成。",
+            "history": [],
+            "target": None,
+            "protection": None,
+            "audit_persisted": False,
+            "note": note,
+            "source_verification": {
+                "basis": "file_signature_and_sqlite",
+                "target": "not_checked",
+                "protection": "not_checked",
+                "sqlite_integrity": "not_checked",
+            },
+        }
         return self.record(row, "accepted", now=now, publish_with=publish_with)
 
     def record(self, row, state, *, now: datetime, publish_with=None, **values):

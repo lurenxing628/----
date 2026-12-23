@@ -42,9 +42,11 @@ STALE_REF_MESSAGE = "这次操作的编号已失效，数据没有改动。请�
 CONFIRM_MISMATCH_MESSAGE = "只能确认刚才预检过的那一批，数据没有改动。请点「重新预检」。"
 PAGE_STALE_MESSAGE = "本页数据已过期，数据没有改动。请刷新页面后重新填写。"
 # Duplicate keys share the syntax-error text rather than silently taking the last scope or ref.
-BODY = BodyTexts(transport="提交的内容格式不正确，数据没有改动。请刷新页面后重新填写。",
-                 malformed="提交的内容格式不正确或有重复项，数据没有改动。请刷新页面后重新填写。",
-                 incomplete="提交的内容不完整或有多余项，数据没有改动。请刷新页面后重新填写。")
+BODY = BodyTexts(
+    transport="提交的内容格式不正确，数据没有改动。请刷新页面后重新填写。",
+    malformed="提交的内容格式不正确或有重复项，数据没有改动。请刷新页面后重新填写。",
+    incomplete="提交的内容不完整或有多余项，数据没有改动。请刷新页面后重新填写。",
+)
 
 
 @dataclass(frozen=True)
@@ -53,7 +55,9 @@ class RetainedContext:
     content: object
 
 
-read_endpoint = worded_read_endpoint("资源预检或下载没有完成，数据没有改动。请刷新重试；仍不行请联系维护人员，并告知下方编号。")
+read_endpoint = worded_read_endpoint(
+    "资源预检或下载没有完成，数据没有改动。请刷新重试；仍不行请联系维护人员，并告知下方编号。"
+)
 
 
 def json_body(required, optional=()):
@@ -71,20 +75,25 @@ def scope_input(kind, body):
 
 def export_identity(arguments):
     """The JSON view of export arguments: the request's wire scope plus any explicit refs."""
-    return {**{key: value for key, value in arguments.items() if key != "request"},
-            "scope": wire_resource_scope(arguments["request"])}
+    return {
+        **{key: value for key, value in arguments.items() if key != "request"},
+        "scope": wire_resource_scope(arguments["request"]),
+    }
 
 
 def retain_context(namespace, document, content, *, key):
     """Retain an export or field-report document, read-only, with its read binding or parsed source."""
-    token, expiry = issue_public_token_with_expiry(namespace, RetainedContext(MappingProxyType(document), content),
-                                                  key=key, ttl_seconds=900)
+    token, expiry = issue_public_token_with_expiry(
+        namespace, RetainedContext(MappingProxyType(document), content), key=key, ttl_seconds=900
+    )
     return token, datetime.fromtimestamp(expiry).isoformat(timespec="seconds")
 
 
 def resolve_context(namespace, ref, code, *, expired_message=EXPIRED_MESSAGE):
     try:
-        value = resolve_public_token(namespace, ref, message="预检结果已过期，数据没有改动。请重新预检。", field="preview_ref")
+        value = resolve_public_token(
+            namespace, ref, message="预检结果已过期，数据没有改动。请重新预检。", field="preview_ref"
+        )
     except ValidationError as exc:
         raise WorkbenchCommandRejected(code, expired_message) from exc
     return value.document, value.content
@@ -102,7 +111,9 @@ def resolve_export(ref, kind):
     """The export document and read binding ``ref`` retained, refused as stale when it was issued for another kind."""
     document, read_binding = resolve_context(EXPORT_SCOPE, ref, "snapshot_stale")
     if document["kind"] != kind:
-        raise WorkbenchCommandRejected("snapshot_stale", "这次导出的编号属于另一类记录，没有开始下载。请刷新页面后重新点「导出」。")
+        raise WorkbenchCommandRejected(
+            "snapshot_stale", "这次导出的编号属于另一类记录，没有开始下载。请刷新页面后重新点「导出」。"
+        )
     return document, read_binding
 
 
@@ -121,10 +132,23 @@ def issue_preview(kind, preview):
     rejected = body["summary"]["rejected"] != 0
     if rejected:
         context["capabilities"][action] = False
-        context["blocked_reasons"] = [{"action": action, "code": "constraint_conflict", "message": "这一批里有不能提交的行，数据没有改动。请修好标红的行后重新预检。"}]
-    result = {"preview_ref": ref, "expires_at": expires_at, "operation": action,
-              "summary": body["summary"], "rows": [public_action_row(row) for row in body["rows"]],
-              "can_confirm": not rejected, "write_context": context, "columns": public_columns(kind)}
+        context["blocked_reasons"] = [
+            {
+                "action": action,
+                "code": "constraint_conflict",
+                "message": "这一批里有不能提交的行，数据没有改动。请修好标红的行后重新预检。",
+            }
+        ]
+    result = {
+        "preview_ref": ref,
+        "expires_at": expires_at,
+        "operation": action,
+        "summary": body["summary"],
+        "rows": [public_action_row(row) for row in body["rows"]],
+        "can_confirm": not rejected,
+        "write_context": context,
+        "columns": public_columns(kind),
+    }
     if action.endswith(".import"):
         result.update({key: body["request"][key] for key in ("actual_source_ref", "format", "mode")})
         category = body["request"]["category"] if kind == "op_type" else None
@@ -145,14 +169,28 @@ def issue_file_preview(preview, *, columns, instructions):
     rejected = body["summary"]["rejected"] != 0
     if rejected:
         context["capabilities"][action] = False
-        context["blocked_reasons"] = [{"action": action, "code": "constraint_conflict",
-                                       "message": "这一批里有不能提交的行，数据没有改动。请修好标红的行后重新预检。"}]
-    return {"preview_ref": ref, "expires_at": expires_at, "operation": action,
-            "summary": body["summary"], "rows": [public_action_row(row) for row in body["rows"]],
-            "can_confirm": not rejected, "write_context": context, "columns": columns,
-            "scope": body["request"]["scope"], "actual_source_ref": body["request"]["actual_source_ref"],
-            "format": body["request"]["format"], "mode": body["request"]["mode"],
-            "instructions": instructions}
+        context["blocked_reasons"] = [
+            {
+                "action": action,
+                "code": "constraint_conflict",
+                "message": "这一批里有不能提交的行，数据没有改动。请修好标红的行后重新预检。",
+            }
+        ]
+    return {
+        "preview_ref": ref,
+        "expires_at": expires_at,
+        "operation": action,
+        "summary": body["summary"],
+        "rows": [public_action_row(row) for row in body["rows"]],
+        "can_confirm": not rejected,
+        "write_context": context,
+        "columns": columns,
+        "scope": body["request"]["scope"],
+        "actual_source_ref": body["request"]["actual_source_ref"],
+        "format": body["request"]["format"],
+        "mode": body["request"]["mode"],
+        "instructions": instructions,
+    }
 
 
 def upload_body():
@@ -161,7 +199,9 @@ def upload_body():
     form = read_upload_form({"format", "mode"}, transport=shape, shape=shape)
     fmt, mode = form["format"], form["mode"]
     if fmt not in FILE_FORMATS or mode not in UPSERT_IMPORT_MODES:
-        raise WorkbenchCommandRejected("invalid_input", "只支持 CSV 或 XLSX 按编号增量导入；数据没有改动。请换用正确的文件后点「开始预检」。", 400)
+        raise WorkbenchCommandRejected(
+            "invalid_input", "只支持 CSV 或 XLSX 按编号增量导入；数据没有改动。请换用正确的文件后点「开始预检」。", 400
+        )
     content = read_upload_file("文件超过本机允许的大小，一行都没有导入。请缩小文件后重新选择，再点「开始预检」。")
     return content, fmt, mode
 
@@ -175,14 +215,17 @@ def admit_export_selection(body, *, explicit_value="selected", message):
 
 def download_query(required):
     """A download's query string: exactly the required keys, each given once."""
-    return single_value_arguments(required, required=required,
-                                  message="下载条件不完整或有多余项，没有开始下载。请刷新页面后重新点「导出」。")
+    return single_value_arguments(
+        required, required=required, message="下载条件不完整或有多余项，没有开始下载。请刷新页面后重新点「导出」。"
+    )
 
 
 def download_args(required):
     fmt = download_query(required)["format"]
     if fmt not in FILE_FORMATS:
-        raise WorkbenchCommandRejected("invalid_input", "下载只支持 CSV 或 XLSX 格式，没有开始下载。请重新选择格式后点「导出」。", 400)
+        raise WorkbenchCommandRejected(
+            "invalid_input", "下载只支持 CSV 或 XLSX 格式，没有开始下载。请重新选择格式后点「导出」。", 400
+        )
     return fmt
 
 
@@ -191,8 +234,13 @@ def file_response(download):
 
     from flask import send_file
 
-    response = send_file(BytesIO(download.content), mimetype=download.mime_type, as_attachment=True,
-                         download_name=download.filename, max_age=0)
+    response = send_file(
+        BytesIO(download.content),
+        mimetype=download.mime_type,
+        as_attachment=True,
+        download_name=download.filename,
+        max_age=0,
+    )
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Workbench-Row-Count"] = str(download.row_count)
     return response
@@ -272,8 +320,9 @@ def prune_import_preview(namespace, operation, rerun):
     取这份还在有效期内的导入预检（过期 409），去掉全部带报错的原行（行号保留文件里的原值），用剩下的行按同一份
     保留源完整重跑这张表的预检：同码整组冲突、整文件的日期跨度、供应商至少一家可用都按新来源与库里现状重核。
     没有报错行时就是按保留源原样重跑——剔过之后的「重新预检」走这里，不再上传原文件。剩 0 行拒绝（422）。"""
-    preview = _retained_import(namespace, operation, opaque_ref(json_body({"preview_ref"})["preview_ref"], STALE_REF_MESSAGE),
-                               _PRUNE_EXPIRED)
+    preview = _retained_import(
+        namespace, operation, opaque_ref(json_body({"preview_ref"})["preview_ref"], STALE_REF_MESSAGE), _PRUNE_EXPIRED
+    )
     # 保留的导入预检都带着读文件时交出的保留源。
     source = cast(PreparedImportSource, preview.source)
     kept = source.without_rows({row["row"] for row in preview.as_dict()["rows"] if row["errors"]})

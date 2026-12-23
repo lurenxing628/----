@@ -68,7 +68,8 @@ class WorkbenchOperatorCalendarService:
         """这段日期里这个人已经单独设过的天；没设过的日期不出现在结果里。"""
         return self.states_from_rows(
             self._query.operator_calendar_rows(self.operator_code, start_date, end_date),
-            self._query.operator_identity_rows(self.operator_code, start_date, end_date))
+            self._query.operator_identity_rows(self.operator_code, start_date, end_date),
+        )
 
     @staticmethod
     def states_from_rows(calendar_rows, identities) -> Dict[str, Dict[str, Any]]:
@@ -99,14 +100,15 @@ class WorkbenchOperatorCalendarService:
     def _identified(raw: Dict[str, Any]) -> Dict[str, Any]:
         """原始事实加上写入要用的派生项：是否单独设过与永久编号。"""
         identity = raw["identity"]
-        return {**raw, "explicit": raw["row"] is not None,
-                "calendar_ref": identity["ref"] if identity else None}
+        return {**raw, "explicit": raw["row"] is not None, "calendar_ref": identity["ref"] if identity else None}
 
     def _listed_state(self, raw: Dict[str, Any]) -> Dict[str, Any]:
         """月历和范围预检列出的一天：单独设置过的行经时段缓存解码一次时段，月合计和 public_day 共用这一份。"""
         row = raw["row"]
-        return {**self._identified(raw),
-                "periods": None if row is None else self._periods.get(row["periods_json"]).period_dicts()}
+        return {
+            **self._identified(raw),
+            "periods": None if row is None else self._periods.get(row["periods_json"]).period_dicts(),
+        }
 
     def _require_read_transaction(self) -> None:
         if not self.conn.in_transaction:
@@ -115,12 +117,10 @@ class WorkbenchOperatorCalendarService:
     def _month_raw(self, year: int, month: int) -> Tuple[List[date], Dict[str, Any]]:
         self._require_read_transaction()
         first = date(year, month, 1)
-        dates = [first + timedelta(days=offset)
-                 for offset in range(calendar_module.monthrange(year, month)[1])]
+        dates = [first + timedelta(days=offset) for offset in range(calendar_module.monthrange(year, month)[1])]
         iso_dates = [day.isoformat() for day in dates]
         states = self.range_states(iso_dates[0], iso_dates[-1])
-        return dates, {"year": year, "month": month,
-                       "days": [self._raw_day(day, states) for day in iso_dates]}
+        return dates, {"year": year, "month": month, "days": [self._raw_day(day, states) for day in iso_dates]}
 
     def month_facts(self, year: int, month: int) -> Dict[str, Any]:
         """一个月的原始日历事实：年月和这个月每天的原始事实，不读默认时段、不解码时段、不做展示。
@@ -138,14 +138,31 @@ class WorkbenchOperatorCalendarService:
         today = as_of.date()
         days = []
         for day, raw in zip(dates, facts["days"]):
-            days.append({**self._listed_state(raw), "day": day.day, "weekday": day.weekday(),
-                         "is_weekend": day.weekday() >= 5, "is_today": day == today})
-        return {"operator_code": self.operator_code, "year": year, "month": month,
-                "as_of": as_of.isoformat(timespec="seconds"), "time_basis": "factory_local",
-                "days": days, "default_periods": default_periods, "facts": facts,
-                "previous_month": self._adjacent(year, month, -1), "next_month": self._adjacent(year, month, 1),
-                "stats": {"configured": sum(day["explicit"] for day in days),
-                          "work_days": sum(is_working_row(day["row"], day["periods"]) for day in days if day["explicit"])}}
+            days.append(
+                {
+                    **self._listed_state(raw),
+                    "day": day.day,
+                    "weekday": day.weekday(),
+                    "is_weekend": day.weekday() >= 5,
+                    "is_today": day == today,
+                }
+            )
+        return {
+            "operator_code": self.operator_code,
+            "year": year,
+            "month": month,
+            "as_of": as_of.isoformat(timespec="seconds"),
+            "time_basis": "factory_local",
+            "days": days,
+            "default_periods": default_periods,
+            "facts": facts,
+            "previous_month": self._adjacent(year, month, -1),
+            "next_month": self._adjacent(year, month, 1),
+            "stats": {
+                "configured": sum(day["explicit"] for day in days),
+                "work_days": sum(is_working_row(day["row"], day["periods"]) for day in days if day["explicit"]),
+            },
+        }
 
     def checked_day(self, facts: Dict[str, Any], day: str) -> Dict[str, Any]:
         """单日写保护核对过 ``facts``（``month_facts``）之后，这一天写入前的状态。"""
@@ -171,8 +188,9 @@ class WorkbenchOperatorCalendarService:
         row = before["row"]
         payload: Dict[str, Any] = {"operator_id": self.operator_code, "date": before["date"]}
         if row is not None:
-            payload.update({key: row[key] for key in
-                            ("day_type", "efficiency_bp", "allow_normal", "allow_urgent", "remark")})
+            payload.update(
+                {key: row[key] for key in ("day_type", "efficiency_bp", "allow_normal", "allow_urgent", "remark")}
+            )
         if row is None and patch["day_type"] == "workday" and "periods" not in patch:
             raise ValidationError("上班的日子必须填写工作时段。", field="periods")
         require_periods_when_rest_turns_work(before["date"], row, patch)
@@ -220,7 +238,9 @@ class WorkbenchOperatorCalendarService:
             return self._write(before, None)
         context = self._normalization_context()
         try:
-            row_payload, facts = self._prepare_operator_payload(calendar_domain_fields(normalized_input["fields"]), before)
+            row_payload, facts = self._prepare_operator_payload(
+                calendar_domain_fields(normalized_input["fields"]), before
+            )
             if facts is None and before["row"] is not None:
                 decode_period_facts(row_payload["periods_json"])
             after = self._admin.build_operator_calendar_from_payload(row_payload, context=context)
@@ -239,8 +259,9 @@ class WorkbenchOperatorCalendarService:
             day, ref = before["date"], before["calendar_ref"]
             row = None if after is None else after.to_dict()
             changed = row != before["row"]
-            results.append(WorkbenchCommandOutcome("committed" if changed else "unchanged",
-                                                   {"date": day, "calendar_ref": ref}))
+            results.append(
+                WorkbenchCommandOutcome("committed" if changed else "unchanged", {"date": day, "calendar_ref": ref})
+            )
             if not changed:
                 continue
             if after is None:
@@ -276,8 +297,11 @@ class WorkbenchOperatorCalendarService:
         if request["operation"] == "delete":
             # 只从这段日期读到的个人行里挑选中的日子，没有个人行的日子不构造状态。
             selected = set(dates)
-            changes = [(self._identified(self._raw_day(day, states)), None)
-                       for day, state in states.items() if state["row"] is not None and day in selected]
+            changes = [
+                (self._identified(self._raw_day(day, states)), None)
+                for day, state in states.items()
+                if state["row"] is not None and day in selected
+            ]
         else:
             patch = calendar_domain_fields(request["fields"])
             context = self._normalization_context()
@@ -294,16 +318,23 @@ class WorkbenchOperatorCalendarService:
         ``facts`` 是预检所依据的 ``range_plan`` 逐日事实，预检按它签写票。"""
         _changes, facts = self.range_plan(request)
         days = [self._preview_day(day) for day in facts]
-        return {"days": days, "facts": facts,
-                "counts": {"selected": len(days), "changed": sum(day["result"] != "unchanged" for day in days)}}
+        return {
+            "days": days,
+            "facts": facts,
+            "counts": {"selected": len(days), "changed": sum(day["result"] != "unchanged" for day in days)},
+        }
 
     def _preview_day(self, day: Dict[str, Any]) -> Dict[str, Any]:
         before, after = self.public_day(self._listed_state(day)), day["after"]
         if after is None:
             return {"date": day["date"], "result": "delete", "before": before, "after": None}
         result = "new" if day["row"] is None else "unchanged" if after == day["row"] else "update"
-        return {"date": day["date"], "result": result, "before": before,
-                "after": self.public_day(self._listed_state({**day, "row": after}))}
+        return {
+            "date": day["date"],
+            "result": result,
+            "before": before,
+            "after": self.public_day(self._listed_state({**day, "row": after})),
+        }
 
     def apply_range(self, changes) -> WorkbenchCommandOutcome:
         """写锁内 ``range_plan`` 核对过写票后的逐日结果，一次批量写入。"""
@@ -317,8 +348,14 @@ class WorkbenchOperatorCalendarService:
     def public_day(state: Dict[str, Any]) -> Dict[str, Any]:
         """对外投影：只暴露这一天的业务字段与是否单独设置，不暴露内部修订号以外的元数据；效率是比值（0.8 即 80%）。"""
         row = state["row"]
-        fields: Dict[str, Any] = ({key: row[key] for key in _PUBLIC_FIELDS} if row is not None
-                                  else dict.fromkeys(_PUBLIC_FIELDS))
+        fields: Dict[str, Any] = (
+            {key: row[key] for key in _PUBLIC_FIELDS} if row is not None else dict.fromkeys(_PUBLIC_FIELDS)
+        )
         fields["efficiency"] = bp_to_ratio(row["efficiency_bp"]) if row is not None else None
-        return {"date": state["date"], "explicit": state["explicit"],
-                "calendar_ref": state["calendar_ref"], "periods": state["periods"], **fields}
+        return {
+            "date": state["date"],
+            "explicit": state["explicit"],
+            "calendar_ref": state["calendar_ref"],
+            "periods": state["periods"],
+            **fields,
+        }

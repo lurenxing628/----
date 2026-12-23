@@ -66,7 +66,9 @@ def route_sequence(value):
 def append_duplicate_diagnostics(sequences, diagnostics):
     for seq, count in sorted(Counter(sequences).items()):
         if count > 1:
-            diagnostics.append(route_diagnostic("duplicate_sequence", f"工序号{seq}重复出现，未自动合并或丢弃。", sequence=seq))
+            diagnostics.append(
+                route_diagnostic("duplicate_sequence", f"工序号{seq}重复出现，未自动合并或丢弃。", sequence=seq)
+            )
 
 
 class ProcessRoutePreviewInput(TypedDict):
@@ -103,7 +105,9 @@ def _explicit_rows(explicit: List[Tuple[str, str]], diagnostics: List[Dict[str, 
         if not name.strip():
             diagnostics.append(route_diagnostic("missing_operation_name", f"工序{seq}缺少工种名称。", sequence=seq))
         elif "\r" in name or "\n" in name:
-            diagnostics.append(route_diagnostic("invalid_operation_name", f"工序{seq}的工种名称不能包含换行符。", sequence=seq))
+            diagnostics.append(
+                route_diagnostic("invalid_operation_name", f"工序{seq}的工种名称不能包含换行符。", sequence=seq)
+            )
         else:
             result.append((seq, name))
     append_duplicate_diagnostics(sequences, diagnostics)
@@ -186,7 +190,11 @@ def _text_rows(raw: str, diagnostics: List[Dict[str, Any]]) -> Tuple[List[Tuple[
     except ValueError as exc:
         diagnostics.append(route_diagnostic("explicit_route_invalid", str(exc)))
         return [], False
-    return (_explicit_rows(explicit, diagnostics), False) if explicit is not None else (_compact_rows(raw, diagnostics), True)
+    return (
+        (_explicit_rows(explicit, diagnostics), False)
+        if explicit is not None
+        else (_compact_rows(raw, diagnostics), True)
+    )
 
 
 def _structured_name_warnings(rows: List[Tuple[int, str]], diagnostics: List[Dict[str, Any]]) -> None:
@@ -224,7 +232,9 @@ def _row_input(rows) -> ProcessRoutePreviewInput:
             _reject_route_too_large()
         # Check magnitude before formatting potentially enormous Python integers.
         if route_sequence(seq) is None:
-            diagnostics.append(route_diagnostic("invalid_sequence", f"第 {index} 行的工序号必须是正整数，而且不能过大。"))
+            diagnostics.append(
+                route_diagnostic("invalid_sequence", f"第 {index} 行的工序号必须是正整数，而且不能过大。")
+            )
             continue
         sequences.append(seq)
         if not name.strip():
@@ -232,7 +242,9 @@ def _row_input(rows) -> ProcessRoutePreviewInput:
             diagnostics.append(route_diagnostic("missing_operation_name", f"工序{seq}缺少工种名称。", sequence=seq))
             continue
         if "\r" in name or "\n" in name:
-            diagnostics.append(route_diagnostic("invalid_operation_name", f"工序{seq}的工种名称不能包含换行符。", sequence=seq))
+            diagnostics.append(
+                route_diagnostic("invalid_operation_name", f"工序{seq}的工种名称不能包含换行符。", sequence=seq)
+            )
             continue
         raw_rows.append((seq, name))
         operations.append((seq, name))

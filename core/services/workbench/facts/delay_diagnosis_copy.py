@@ -350,16 +350,18 @@ def build_actual_overdue_diagnosis(
         report_ref = op["report_ref"]
         ref_pairs.append(("工序编号", op_ref))
         ref_pairs.append(("报工编号", report_ref))
-        focuses.append({
-            "focus_kind": "actual",
-            "is_actual": True,
-            "is_external": False,
-            "label": op_label,
-            "operation_ref": op_ref,
-            "task_ref": op["task_ref"],
-            "row_ref": None,
-            "report_ref": report_ref,
-        })
+        focuses.append(
+            {
+                "focus_kind": "actual",
+                "is_actual": True,
+                "is_external": False,
+                "label": op_label,
+                "operation_ref": op_ref,
+                "task_ref": op["task_ref"],
+                "row_ref": None,
+                "report_ref": report_ref,
+            }
+        )
     if focus_labels:
         detail += "最晚完工工序为" + "、".join(focus_labels) + "。"
     refs = _collect_refs(*ref_pairs)
@@ -451,18 +453,10 @@ def _build_deferred_items(
     after_window = [
         op for op in deferred_ops if op.get("reason") == DeferredOperationReason.MATERIAL_AFTER_WINDOW.value
     ]
-    not_ready = [
-        op for op in deferred_ops if op.get("reason") == DeferredOperationReason.MATERIAL_NOT_READY.value
-    ]
-    in_window = [
-        op for op in deferred_ops if op.get("reason") == "material_scheduled_in_window"
-    ]
-    unconfirmed = [
-        op for op in deferred_ops if op.get("reason") == "material_readiness_unconfirmed"
-    ]
-    now_ready = [
-        op for op in deferred_ops if op.get("reason") == "source_deferred_now_ready"
-    ]
+    not_ready = [op for op in deferred_ops if op.get("reason") == DeferredOperationReason.MATERIAL_NOT_READY.value]
+    in_window = [op for op in deferred_ops if op.get("reason") == "material_scheduled_in_window"]
+    unconfirmed = [op for op in deferred_ops if op.get("reason") == "material_readiness_unconfirmed"]
+    now_ready = [op for op in deferred_ops if op.get("reason") == "source_deferred_now_ready"]
     known_reasons = (
         DeferredOperationReason.MATERIAL_AFTER_WINDOW.value,
         DeferredOperationReason.MATERIAL_NOT_READY.value,
@@ -473,67 +467,85 @@ def _build_deferred_items(
     unknown_reason = [op for op in deferred_ops if op.get("reason") not in known_reasons]
     if after_window:
         names = "、".join(_deferred_op_name(op) for op in after_window[:3])
-        refs = _collect_refs(("批次编号", batch_ref), *(("工序编号", op.get("operation_ref")) for op in after_window[:3]))
-        items.append(_make_item(
-            "material_after_window",
-            "物料到齐晚于排产范围",
-            f"有 {len(after_window)} 道工序物料到齐时间晚于本次排产范围（含 {names}）。",
-            references=refs,
-        ))
+        refs = _collect_refs(
+            ("批次编号", batch_ref), *(("工序编号", op.get("operation_ref")) for op in after_window[:3])
+        )
+        items.append(
+            _make_item(
+                "material_after_window",
+                "物料到齐晚于排产范围",
+                f"有 {len(after_window)} 道工序物料到齐时间晚于本次排产范围（含 {names}）。",
+                references=refs,
+            )
+        )
     if not_ready:
         names = "、".join(op["label"] for op in not_ready[:3])
         refs = _collect_refs(("批次编号", batch_ref), *(("工序编号", op.get("operation_ref")) for op in not_ready[:3]))
-        items.append(_make_item(
-            "material_not_ready",
-            "因物料未齐暂未安排",
-            f"有 {len(not_ready)} 道工序因物料未齐暂未安排（含 {names}）。",
-            references=refs,
-        ))
+        items.append(
+            _make_item(
+                "material_not_ready",
+                "因物料未齐暂未安排",
+                f"有 {len(not_ready)} 道工序因物料未齐暂未安排（含 {names}）。",
+                references=refs,
+            )
+        )
     if in_window:
         names = "、".join(_deferred_op_name(op) for op in in_window[:3])
         refs = _collect_refs(("批次编号", batch_ref), *(("工序编号", op.get("operation_ref")) for op in in_window[:3]))
-        items.append(_make_item(
-            "material_scheduled_in_window",
-            "物料预计排产范围内到齐",
-            f"有 {len(in_window)} 道工序在来源计划中因待料未安排，物料预计在排产范围内到齐（含 {names}）。",
-            references=refs,
-        ))
+        items.append(
+            _make_item(
+                "material_scheduled_in_window",
+                "物料预计排产范围内到齐",
+                f"有 {len(in_window)} 道工序在来源计划中因待料未安排，物料预计在排产范围内到齐（含 {names}）。",
+                references=refs,
+            )
+        )
     if unconfirmed:
         names = "、".join(op["label"] for op in unconfirmed[:3])
-        refs = _collect_refs(("批次编号", batch_ref), *(("工序编号", op.get("operation_ref")) for op in unconfirmed[:3]))
-        items.append(_make_item(
-            "material_readiness_unconfirmed",
-            "物料齐套待确认",
-            f"有 {len(unconfirmed)} 道工序在来源计划中因待料未安排，当前物料齐套资料待复核确认（含 {names}）。",
-            references=refs,
-        ))
+        refs = _collect_refs(
+            ("批次编号", batch_ref), *(("工序编号", op.get("operation_ref")) for op in unconfirmed[:3])
+        )
+        items.append(
+            _make_item(
+                "material_readiness_unconfirmed",
+                "物料齐套待确认",
+                f"有 {len(unconfirmed)} 道工序在来源计划中因待料未安排，当前物料齐套资料待复核确认（含 {names}）。",
+                references=refs,
+            )
+        )
     if now_ready:
         names = "、".join(op["label"] for op in now_ready[:3])
         refs = _collect_refs(("批次编号", batch_ref), *(("工序编号", op.get("operation_ref")) for op in now_ready[:3]))
-        items.append(_make_item(
-            "source_deferred_now_ready",
-            "来源待料现已到齐",
-            f"有 {len(now_ready)} 道工序在来源计划中因待料未安排，现场物料现已到齐，请重新排产（含 {names}）。",
-            references=refs,
-        ))
+        items.append(
+            _make_item(
+                "source_deferred_now_ready",
+                "来源待料现已到齐",
+                f"有 {len(now_ready)} 道工序在来源计划中因待料未安排，现场物料现已到齐，请重新排产（含 {names}）。",
+                references=refs,
+            )
+        )
     if unknown_reason:
         names = "、".join(op["label"] for op in unknown_reason[:3])
         refs = _collect_refs(
             ("批次编号", batch_ref), *(("工序编号", op.get("operation_ref")) for op in unknown_reason[:3])
         )
-        items.append(_make_item(
-            "material_deferred",
-            "因待料暂未安排",
-            f"有 {len(unknown_reason)} 道工序因待料暂未安排（含 {names}）。",
-            references=refs,
-        ))
+        items.append(
+            _make_item(
+                "material_deferred",
+                "因待料暂未安排",
+                f"有 {len(unknown_reason)} 道工序因待料暂未安排（含 {names}）。",
+                references=refs,
+            )
+        )
     if not items and deferred_count > 0:
-        items.append(_make_item(
-            "material_deferred",
-            "因待料暂未安排",
-            f"有 {deferred_count} 道工序因待料暂未安排。",
-            references=_collect_refs(("批次编号", batch_ref)),
-        ))
+        items.append(
+            _make_item(
+                "material_deferred",
+                "因待料暂未安排",
+                f"有 {deferred_count} 道工序因待料暂未安排。",
+                references=_collect_refs(("批次编号", batch_ref)),
+            )
+        )
     flags = _DeferredFlags(
         after_window=bool(after_window),
         not_ready=bool(not_ready),
@@ -566,12 +578,16 @@ def _deferred_summary(deferred_count: int, flags: _DeferredFlags) -> str:
         flags.after_window or flags.now_ready or flags.scheduled_in_window or flags.unconfirmed or flags.unknown
     ):
         return f"本批有 {deferred_count} 道工序因物料未齐暂未安排，暂无法核算整批完工。"
-    if flags.now_ready and flags.scheduled_in_window and not (
-        flags.after_window or flags.not_ready or flags.unconfirmed or flags.unknown
+    if (
+        flags.now_ready
+        and flags.scheduled_in_window
+        and not (flags.after_window or flags.not_ready or flags.unconfirmed or flags.unknown)
     ):
         return f"本批有 {deferred_count} 道工序在来源计划中因待料未安排，部分现场已到齐、部分预计在排产范围内到齐，请结合到齐时间重新排产。"
-    if flags.after_window and flags.not_ready and not (
-        flags.scheduled_in_window or flags.unconfirmed or flags.now_ready or flags.unknown
+    if (
+        flags.after_window
+        and flags.not_ready
+        and not (flags.scheduled_in_window or flags.unconfirmed or flags.now_ready or flags.unknown)
     ):
         return f"本批有 {deferred_count} 道工序因物料未齐或到齐晚于排产范围暂未安排，暂无法核算整批完工。"
     parts: List[str] = []
@@ -595,9 +611,7 @@ def _deferred_suggestion(flags: _DeferredFlags, has_any_deferred: bool) -> str:
         flags.after_window or flags.not_ready or flags.scheduled_in_window or flags.unconfirmed or flags.unknown
     ):
         return "现场物料已到齐，建议重新执行排产将该工序纳入计划。"
-    if flags.scheduled_in_window and not (
-        flags.after_window or flags.not_ready or flags.unconfirmed or flags.unknown
-    ):
+    if flags.scheduled_in_window and not (flags.after_window or flags.not_ready or flags.unconfirmed or flags.unknown):
         return "物料预计在排产范围内到齐，建议核对到料时间并在到齐后重新执行排产。"
     if flags.unconfirmed and not (flags.after_window or flags.not_ready):
         return "建议先到批次管理复核物料齐套资料。"
@@ -722,7 +736,9 @@ def build_non_kernel_diagnosis(
                 ],
                 possible_clues=[],
                 ledger_items=[],
-                data_gaps=[{"code": "trial_precedence_blocked", "message": "存在未解决的先后顺序冲突，未核算整批完工时间。"}],
+                data_gaps=[
+                    {"code": "trial_precedence_blocked", "message": "存在未解决的先后顺序冲突，未核算整批完工时间。"}
+                ],
                 suggestion="建议先核对本批工序的先后顺序与约束提示。",
                 nav_facts={"batch_ref": batch_ref, "focuses": []},
             )
@@ -741,7 +757,9 @@ def build_non_kernel_diagnosis(
                 ],
                 possible_clues=[],
                 ledger_items=[],
-                data_gaps=[{"code": "trial_constraints_blocked", "message": "存在未解决的排程约束问题，未核算整批完工时间。"}],
+                data_gaps=[
+                    {"code": "trial_constraints_blocked", "message": "存在未解决的排程约束问题，未核算整批完工时间。"}
+                ],
                 suggestion="建议先查看本批工序的约束提示并调整安排。",
                 nav_facts={"batch_ref": batch_ref, "focuses": []},
             )
@@ -764,7 +782,9 @@ def build_non_kernel_diagnosis(
             confirmed_items=[],
             possible_clues=[],
             ledger_items=[],
-            data_gaps=[{"code": "schedule_incomplete", "message": "保存的工序安排资料不完整，暂无法核算整批完工时间。"}],
+            data_gaps=[
+                {"code": "schedule_incomplete", "message": "保存的工序安排资料不完整，暂无法核算整批完工时间。"}
+            ],
             suggestion="建议先核对本批工序的排程记录与完整度。",
             nav_facts={"batch_ref": batch_ref, "focuses": []},
         )
@@ -776,20 +796,26 @@ def build_non_kernel_diagnosis(
         if ordinary_count:
             names = "、".join(op["label"] for op in unplanned_ops[:3])
             suffix = f"（含 {names}）" if names else ""
-            refs = _collect_refs(("批次编号", batch_ref), *(("工序编号", op.get("operation_ref")) for op in unplanned_ops[:3]))
-            confirmed.append(_make_item(
-                "operations_unscheduled",
-                "尚有工序未安排",
-                f"有 {ordinary_count} 道工序尚未安排{suffix}。",
-                references=refs,
-            ))
+            refs = _collect_refs(
+                ("批次编号", batch_ref), *(("工序编号", op.get("operation_ref")) for op in unplanned_ops[:3])
+            )
+            confirmed.append(
+                _make_item(
+                    "operations_unscheduled",
+                    "尚有工序未安排",
+                    f"有 {ordinary_count} 道工序尚未安排{suffix}。",
+                    references=refs,
+                )
+            )
         if not confirmed:
-            confirmed.append(_make_item(
-                "incomplete_schedule",
-                "工序未排齐",
-                "本批尚有工序未排入计划，无法核算整批完工时间。",
-                references=_collect_refs(("批次编号", batch_ref)),
-            ))
+            confirmed.append(
+                _make_item(
+                    "incomplete_schedule",
+                    "工序未排齐",
+                    "本批尚有工序未排入计划，无法核算整批完工时间。",
+                    references=_collect_refs(("批次编号", batch_ref)),
+                )
+            )
         if state == DeliveryCompletionState.DEFERRED.value:
             summary = _deferred_summary(deferred_count, flags)
         else:
@@ -888,7 +914,9 @@ def _focus_detail_and_nav(
         "task_ref": node.task_ref,
         "row_ref": node.row_ref,
         "report_ref": report_ref,
-        "machine_ref": focus_machine_ref if focus.kind in (DELAY_FOCUS_DOWNTIME, DELAY_FOCUS_MACHINE) else node.machine_ref,
+        "machine_ref": focus_machine_ref
+        if focus.kind in (DELAY_FOCUS_DOWNTIME, DELAY_FOCUS_MACHINE)
+        else node.machine_ref,
         "operator_ref": focus_operator_ref if focus.kind == DELAY_FOCUS_OPERATOR else node.operator_ref,
     }
     if seg_resources.segment_index is not None:
@@ -901,10 +929,12 @@ def _focus_detail_and_nav(
     if focus.kind == DELAY_FOCUS_MACHINE:
         machine_name = focus_machine_label or "指定设备"
         others = [m.label for m in member_metas[:3] if m.label]
-        refs.extend(_collect_refs(
-            ("设备编号", focus_machine_ref),
-            *(("占用工序", m.operation_ref) for m in member_metas[:3]),
-        ))
+        refs.extend(
+            _collect_refs(
+                ("设备编号", focus_machine_ref),
+                *(("占用工序", m.operation_ref) for m in member_metas[:3]),
+            )
+        )
         other_suffix = f"（同时占用含 {'、'.join(others)}）" if others else ""
         detail = f"{op_label} 在 {start_text} 至 {at_text} 受 {machine_name} 其他安排占用{other_suffix}。"
         return _make_item("focus_machine", "设备有其他安排", detail, references=refs), nav
@@ -912,10 +942,12 @@ def _focus_detail_and_nav(
         op_name = focus_operator_label or "指定人员"
         cap_note = f"（同时看机 {focus.active_count}/{focus.cap_limit} 台）" if focus.cap_limit > 0 else ""
         others = [m.label for m in member_metas[:3] if m.label]
-        refs.extend(_collect_refs(
-            ("人员编号", focus_operator_ref),
-            *(("占用工序", m.operation_ref) for m in member_metas[:3]),
-        ))
+        refs.extend(
+            _collect_refs(
+                ("人员编号", focus_operator_ref),
+                *(("占用工序", m.operation_ref) for m in member_metas[:3]),
+            )
+        )
         other_suffix = f"，涉及 {'、'.join(others)}" if others else ""
         detail = f"{op_label} 在 {start_text} 至 {at_text} 人员 {op_name} 同时看机已满{cap_note}{other_suffix}。"
         return _make_item("focus_operator", "人员同时看机已满", detail, references=refs), nav
@@ -1017,12 +1049,14 @@ def format_kernel_planned_diagnosis(
     for phase_code, (phase_name, phase_label) in PHASE_SPECS.items():
         dur = phase_totals.get(phase_code, 0)
         if dur > 0:
-            ledger_items.append({
-                "phase": phase_name,
-                "label": phase_label,
-                "duration_hours": _duration_hours(dur),
-                "duration_text": format_duration_text(dur),
-            })
+            ledger_items.append(
+                {
+                    "phase": phase_name,
+                    "label": phase_label,
+                    "duration_hours": _duration_hours(dur),
+                    "duration_text": format_duration_text(dur),
+                }
+            )
 
     confirmed_items: List[Dict[str, Any]] = []
     possible_clues: List[Dict[str, Any]] = []
@@ -1033,13 +1067,15 @@ def format_kernel_planned_diagnosis(
         if dur > 0:
             dur_text = format_duration_text(dur)
             detail = f"{label}涉及{dur_text}。" if dur < MINUTE_US else f"{label}涉及 {dur_text}。"
-            confirmed_items.append(_make_item(
-                code,
-                label,
-                detail,
-                duration_us=dur,
-                references=_collect_refs(("批次编号", batch_ref)),
-            ))
+            confirmed_items.append(
+                _make_item(
+                    code,
+                    label,
+                    detail,
+                    duration_us=dur,
+                    references=_collect_refs(("批次编号", batch_ref)),
+                )
+            )
 
     insufficient_barrier_mask = 0
     for proof in proofs:
@@ -1054,19 +1090,23 @@ def format_kernel_planned_diagnosis(
                 if pure_downtime
                 else "下次停机或其他工序占用前，可用工时不够做完这道工序。"
             )
-            confirmed_items.append(_make_item(
-                "insufficient_before_barrier",
-                "障碍前可用工时不足",
-                f"{node.label}（{interval_text}）：{msg}",
-                references=refs,
-            ))
+            confirmed_items.append(
+                _make_item(
+                    "insufficient_before_barrier",
+                    "障碍前可用工时不足",
+                    f"{node.label}（{interval_text}）：{msg}",
+                    references=refs,
+                )
+            )
         elif proof.kind == DELAY_PROOF_SUFFICIENT_CAPACITY:
-            possible_clues.append(_make_item(
-                "sufficient_capacity",
-                "可用工时足够但未提前安排",
-                f"{node.label}（{interval_text}）：可用工时足够，未提前安排的原因待确认。",
-                references=refs,
-            ))
+            possible_clues.append(
+                _make_item(
+                    "sufficient_capacity",
+                    "可用工时足够但未提前安排",
+                    f"{node.label}（{interval_text}）：可用工时足够，未提前安排的原因待确认。",
+                    references=refs,
+                )
+            )
 
     for focus, members, seg_res in zip(focuses, focus_members_by_focus, focus_resources_by_focus):
         node = nodes[focus.node_idx]
@@ -1083,12 +1123,14 @@ def format_kernel_planned_diagnosis(
             if result.tied_path_count >= TIED_PATH_SATURATION
             else f"{result.tied_path_count} 条"
         )
-        possible_clues.append(_make_item(
-            "tied_latest_paths",
-            "存在并列最晚路径",
-            f"本批共有{count_text}并列最晚完工路径，改善单条路径不一定缩短整批完工时间。",
-            references=_collect_refs(("批次编号", batch_ref)),
-        ))
+        possible_clues.append(
+            _make_item(
+                "tied_latest_paths",
+                "存在并列最晚路径",
+                f"本批共有{count_text}并列最晚完工路径，改善单条路径不一定缩短整批完工时间。",
+                references=_collect_refs(("批次编号", batch_ref)),
+            )
+        )
 
     unexplained_gap_us = zero_ev_gap_us - result.proven_explained_gap_us
     if unexplained_gap_us > 0:
@@ -1098,13 +1140,15 @@ def format_kernel_planned_diagnosis(
             if unexplained_gap_us < MINUTE_US
             else f"有 {dur_text} 开工前间隔未见停机或资源占用记录，需结合排程顺序核对。"
         )
-        possible_clues.append(_make_item(
-            "unexplained_gap",
-            "部分间隔原因待确认",
-            gap_detail,
-            duration_us=unexplained_gap_us,
-            references=_collect_refs(("批次编号", batch_ref)),
-        ))
+        possible_clues.append(
+            _make_item(
+                "unexplained_gap",
+                "部分间隔原因待确认",
+                gap_detail,
+                duration_us=unexplained_gap_us,
+                references=_collect_refs(("批次编号", batch_ref)),
+            )
+        )
 
     data_gaps: List[Dict[str, str]] = []
     missing_mask = result.missing
@@ -1120,13 +1164,15 @@ def format_kernel_planned_diagnosis(
         if dur > 0:
             dur_text = format_duration_text(dur)
             detail = f"{label}涉及{dur_text}。" if dur < MINUTE_US else f"{label}涉及 {dur_text}。"
-            possible_clues.append(_make_item(
-                code,
-                label,
-                detail,
-                duration_us=dur,
-                references=_collect_refs(("批次编号", batch_ref)),
-            ))
+            possible_clues.append(
+                _make_item(
+                    code,
+                    label,
+                    detail,
+                    duration_us=dur,
+                    references=_collect_refs(("批次编号", batch_ref)),
+                )
+            )
     if evidence_totals.get(DELAY_EVIDENCE_RESOURCE_MISSING, 0) > 0:
         data_gaps.append({"code": "missing_resource", "message": "设备或人员资料缺失，相关时段未做资源占用核算。"})
 

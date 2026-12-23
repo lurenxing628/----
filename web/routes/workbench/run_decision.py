@@ -91,15 +91,39 @@ from .read_context import (
 )
 from .request_json import single_value_arguments
 
-_QUERY = ("comparison_mode", "reference_candidate_ref", "selected_candidate_ref", "range_start", "range_end", "resource_view")
-_FILTERS = ("batch_ref", "resource_ref", "change_kind", "sort", "order", "delivery_filter", "color_tier", "selected_batch_ref")
+_QUERY = (
+    "comparison_mode",
+    "reference_candidate_ref",
+    "selected_candidate_ref",
+    "range_start",
+    "range_end",
+    "resource_view",
+)
+_FILTERS = (
+    "batch_ref",
+    "resource_ref",
+    "change_kind",
+    "sort",
+    "order",
+    "delivery_filter",
+    "color_tier",
+    "selected_batch_ref",
+)
 _RESOURCE_PERIOD_FILTERS = ("grain", "pressure_threshold", "display_start", "display_end", "bucket_start", "bucket_end")
 
 
 # summary, resource view, effective query, resource error, both scope texts, state, token dropped, view read, defaults
 _WorkspaceRaw = Tuple[
-    Dict[str, Any], Optional[Dict[str, Any]], Dict[str, Any], Optional[WorkbenchCommandRejected], str, Optional[str],
-    Tuple[str, bytes], bool, bool, Optional[Tuple[Optional[str], ...]],
+    Dict[str, Any],
+    Optional[Dict[str, Any]],
+    Dict[str, Any],
+    Optional[WorkbenchCommandRejected],
+    str,
+    Optional[str],
+    Tuple[str, bytes],
+    bool,
+    bool,
+    Optional[Tuple[Optional[str], ...]],
 ]
 
 
@@ -168,7 +192,9 @@ def _query(allowed) -> Dict[str, str]:
 
 
 def _response_bytes(data_bytes: bytes, snapshot):
-    return query_success_bytes(data_bytes, snapshot, byte_limit=MAX_RESPONSE_BYTES, too_large_code="candidate_capacity_exceeded")
+    return query_success_bytes(
+        data_bytes, snapshot, byte_limit=MAX_RESPONSE_BYTES, too_large_code="candidate_capacity_exceeded"
+    )
 
 
 def _base_query_key(
@@ -384,9 +410,7 @@ def _cached_decision_read(
                 default_comparison_mode=default_comparison_mode,
                 defaults=observed_defaults,
             )
-            store_key = _decision_cache_key(
-                projection_id, probe_version, canonical_base_key, extra_key
-            )
+            store_key = _decision_cache_key(projection_id, probe_version, canonical_base_key, extra_key)
         return CachedValue.encoded_bytes(
             cached_entry,
             store_key=store_key,
@@ -411,9 +435,7 @@ def _cached_decision_read(
         entry.data_bytes,
         snapshot=None,
         as_of_text=as_of_text,
-        issue_snapshot=lambda: issue_read_facts_text(
-            entry.scope_text, entry.state_fingerprint, as_of=as_of_text
-        ),
+        issue_snapshot=lambda: issue_read_facts_text(entry.scope_text, entry.state_fingerprint, as_of=as_of_text),
         byte_limit=MAX_RESPONSE_BYTES,
         too_large_code="candidate_capacity_exceeded",
     )
@@ -544,7 +566,10 @@ def run_decision_process(run_ref):
         base,
         token=token,
         parse_extra=parse_extra,
-        known_view=lambda query, parsed: (known_decision_fields("run-decision", run_ref, query), known_process_filters(parsed[0])),
+        known_view=lambda query, parsed: (
+            known_decision_fields("run-decision", run_ref, query),
+            known_process_filters(parsed[0]),
+        ),
         run_loader=lambda binder, admitted_query, parsed: load_process_details(
             g.db,
             run_ref,
@@ -618,8 +643,17 @@ def _resource_detail(run_ref: str, section: str):
         admitted_query: AdmittedDecisionQuery,
     ) -> Tuple[Hashable, Tuple[AdmittedResourceFilters, Optional[Tuple[datetime, datetime]], int, int, int, int]]:
         filter_names = (
-            "resource_kind", "resource_ref", "pressure_filter", "sort", "order", "grain",
-            "pressure_threshold", "display_start", "display_end", "bucket_start", "bucket_end",
+            "resource_kind",
+            "resource_ref",
+            "pressure_filter",
+            "sort",
+            "order",
+            "grain",
+            "pressure_threshold",
+            "display_start",
+            "display_end",
+            "bucket_start",
+            "bucket_end",
         )
         admitted_filters = admit_resource_filters(section, **{key: extra[key] for key in filter_names if key in extra})
         page = parse_page(extra.get("page", 1))
@@ -628,9 +662,7 @@ def _resource_detail(run_ref: str, section: str):
         heatmap_size = 14 if section == "resource-days" else parse_heatmap_size(extra.get("heatmap_size", 14))
         admitted_query.require_selected("资源明细需要指定所选候选方案。")
         focus_window = (
-            check_resource_window_bounds(
-                (admitted_query.window.start, admitted_query.window.end), admitted_filters
-            )
+            check_resource_window_bounds((admitted_query.window.start, admitted_query.window.end), admitted_filters)
             if admitted_query.window is not None
             else None
         )
@@ -645,7 +677,10 @@ def _resource_detail(run_ref: str, section: str):
         base,
         token=token,
         parse_extra=parse_extra,
-        known_view=lambda query, parsed: (known_decision_fields("run-decision", run_ref, query), known_resource_filters(parsed[0].filters)),
+        known_view=lambda query, parsed: (
+            known_decision_fields("run-decision", run_ref, query),
+            known_resource_filters(parsed[0].filters),
+        ),
         run_loader=lambda binder, admitted_query, parsed: load_resource_details(
             g.db,
             run_ref,
@@ -714,9 +749,7 @@ def run_decision_reference_workspace(run_ref):
         if CandidateStore(g.db).candidate_run(selected_ref) != run_ref:
             reject("invalid_input", "比较候选属于另一轮排产，请选择本次排产中的方案。", 422)
 
-        admit_ref_binding: Optional[
-            Callable[[Tuple[Dict[str, Any], str, str, Tuple[str, bytes]]], Any]
-        ] = None
+        admit_ref_binding: Optional[Callable[[Tuple[Dict[str, Any], str, str, Tuple[str, bytes]]], Any]] = None
         if token is not None:
             req_token = token
             req_window = admitted_query.window
@@ -822,9 +855,7 @@ def run_decision_reference_workspace(run_ref):
     }
     scope_text = content_text({"kind": "run-decision-reference", **scope, "batch_ref": batch_ref})
     snapshot = (
-        rebind_read_facts_text(scope_text, cached_entry.state_fp, token, binding=binding)
-        if token is not None
-        else None
+        rebind_read_facts_text(scope_text, cached_entry.state_fp, token, binding=binding) if token is not None else None
     )
     data_without_graph = project_reference_workspace_from_base(
         ref_base,
@@ -833,9 +864,7 @@ def run_decision_reference_workspace(run_ref):
         selected_ref=selected_ref,
         batch_ref=batch_ref,
     )
-    chunks = encode_object_with_preencoded_field(
-        data_without_graph, "gantt_graph", cached_entry.gantt_graph_bytes
-    )
+    chunks = encode_object_with_preencoded_field(data_without_graph, "gantt_graph", cached_entry.gantt_graph_bytes)
     return query_success_issued_chunks(
         chunks,
         snapshot=snapshot,
@@ -856,13 +885,20 @@ def run_decision_summary(run_ref):
     return _read(run_ref, "summary", load_run_decision_summary)
 
 
-def _resource_workspace_binder(summary_token, summary_binding, captured_scopes: List[Tuple[str, Optional[str], Tuple[str, bytes]]]):
+def _resource_workspace_binder(
+    summary_token, summary_binding, captured_scopes: List[Tuple[str, Optional[str], Tuple[str, bytes]]]
+):
     """Rebind provided tokens immediately (the summary token from its binding resolved once at the request entry);
     defer fresh token issuance until response byte checks pass."""
+
     def bind(scope, state, resource):
         summary_scope_text = content_text(scope)
         state_fp = fact_value(state)
-        snapshot = rebind_read_facts_text(summary_scope_text, state_fp, summary_token, binding=summary_binding) if summary_token is not None else None
+        snapshot = (
+            rebind_read_facts_text(summary_scope_text, state_fp, summary_token, binding=summary_binding)
+            if summary_token is not None
+            else None
+        )
         resource_snapshot, error = None, None
         resource_scope_text = None
         if resource is not None:
@@ -875,6 +911,7 @@ def _resource_workspace_binder(summary_token, summary_binding, captured_scopes: 
                     error = exc
         captured_scopes.append((summary_scope_text, resource_scope_text, state_fp))
         return snapshot, resource_snapshot, error, resource is not None and error is None
+
     return bind
 
 
@@ -1029,8 +1066,21 @@ def _encode_effective_query_slices(effective_no_token: Mapping[str, Any]) -> Tup
 @api_endpoint
 def run_decision_resource_workspace(run_ref):
     reference(run_ref)
-    fields = ("resource_kind", "resource_ref", "grain", "pressure_threshold", "pressure_filter", "sort", "order",
-              "page", "size", "heatmap_page", "heatmap_size", "display_start", "display_end")
+    fields = (
+        "resource_kind",
+        "resource_ref",
+        "grain",
+        "pressure_threshold",
+        "pressure_filter",
+        "sort",
+        "order",
+        "page",
+        "size",
+        "heatmap_page",
+        "heatmap_size",
+        "display_start",
+        "display_end",
+    )
     values = _query(_QUERY + fields + ("snapshot_ref", "resource_snapshot_ref"))
     summary_token = values.pop("snapshot_ref", None)
     resource_token = values.pop("resource_snapshot_ref", None)
@@ -1042,7 +1092,9 @@ def run_decision_resource_workspace(run_ref):
     probe_version, is_terminal = read_run_version(g.db, run_ref)
     summary_binding = None if summary_token is None or probe_version is None else resolve_read_snapshot(summary_token)
     if summary_binding is not None:
-        summary_binding.require_scope_fields(known_decision_fields("run-decision", run_ref, admitted_summary_query), filters=None)
+        summary_binding.require_scope_fields(
+            known_decision_fields("run-decision", run_ref, admitted_summary_query), filters=None
+        )
     if not is_terminal:
         captured_nonterminal: List[Tuple[str, Optional[str], Tuple[str, bytes]]] = []
         with PLAN_READ_SLOTS.slot():
@@ -1204,9 +1256,7 @@ def run_decision_resource_workspace(run_ref):
             store_key: Optional[Tuple[Any, ...]] = None
             if observed_defaults is not None and defaults is None:
                 canonical_base_key = _base_query_key(summary_query, defaults=observed_defaults)
-                store_key = _decision_cache_key(
-                    "resource_workspace", probe_version, canonical_base_key, saved_view_key
-                )
+                store_key = _decision_cache_key("resource_workspace", probe_version, canonical_base_key, saved_view_key)
             if not allow_lru:
                 return CachedValue.wave_only(cached_entry)
             return CachedValue.encoded_bytes(
@@ -1284,20 +1334,74 @@ def run_decision_resource_workspace(run_ref):
 @api_endpoint
 def run_decision_export(run_ref):
     reference(run_ref)
-    values = _query(_QUERY + _FILTERS + _RESOURCE_PERIOD_FILTERS + ("resource_kind", "pressure_filter", "machine_ref", "allocation_state", "work_scope", "event_side", "process_candidate_ref", "objective", "snapshot_ref", "format", "section", "filter_section"))
-    fmt, section, token = values.pop("format", None), values.pop("section", "overview"), values.pop("snapshot_ref", None)
-    if fmt not in ("csv", "xlsx") or section not in ("overview", "batches", "operations", "resources", "resource-days", "preparation", "changeovers", "recommendation", "process", "all") or fmt == "csv" and section == "all":
+    values = _query(
+        _QUERY
+        + _FILTERS
+        + _RESOURCE_PERIOD_FILTERS
+        + (
+            "resource_kind",
+            "pressure_filter",
+            "machine_ref",
+            "allocation_state",
+            "work_scope",
+            "event_side",
+            "process_candidate_ref",
+            "objective",
+            "snapshot_ref",
+            "format",
+            "section",
+            "filter_section",
+        )
+    )
+    fmt, section, token = (
+        values.pop("format", None),
+        values.pop("section", "overview"),
+        values.pop("snapshot_ref", None),
+    )
+    if (
+        fmt not in ("csv", "xlsx")
+        or section
+        not in (
+            "overview",
+            "batches",
+            "operations",
+            "resources",
+            "resource-days",
+            "preparation",
+            "changeovers",
+            "recommendation",
+            "process",
+            "all",
+        )
+        or fmt == "csv"
+        and section == "all"
+    ):
         raise WorkbenchCommandRejected("invalid_input", "CSV 可导出单个页签，XLSX 可导出页签或全部比较表。", 422)
     if not token:
         raise WorkbenchCommandRejected("invalid_input", "请刷新方案比较后导出当前资料。", 422)
     binding = resolve_read_snapshot(token)
     with PLAN_READ_SLOTS.slot():
-        data, snapshot = read_decision_export(g.db, run_ref, section, require_scope=binding.require_scope_fields, fmt=fmt,
-            bind_snapshot=lambda scope, state: rebind_read_snapshot(scope, state, token, binding=binding), **values)
-    download = (write_decision_xlsx(write_run_decision_export, data, snapshot, section) if fmt == "xlsx" else
-                write_run_decision_export(data, snapshot, fmt, section))
-    response = send_file(BytesIO(download.content), mimetype=download.mime_type, as_attachment=True,
-                         download_name=download.filename, max_age=0)
+        data, snapshot = read_decision_export(
+            g.db,
+            run_ref,
+            section,
+            require_scope=binding.require_scope_fields,
+            fmt=fmt,
+            bind_snapshot=lambda scope, state: rebind_read_snapshot(scope, state, token, binding=binding),
+            **values,
+        )
+    download = (
+        write_decision_xlsx(write_run_decision_export, data, snapshot, section)
+        if fmt == "xlsx"
+        else write_run_decision_export(data, snapshot, fmt, section)
+    )
+    response = send_file(
+        BytesIO(download.content),
+        mimetype=download.mime_type,
+        as_attachment=True,
+        download_name=download.filename,
+        max_age=0,
+    )
     response.headers["X-Workbench-Run-Ref"] = run_ref
     response.headers["X-Workbench-Snapshot-Ref"] = snapshot["snapshot_ref"]
     response.headers["X-Workbench-Row-Count"] = str(download.row_count)

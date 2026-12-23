@@ -37,8 +37,13 @@ def _duty(column: Dict[str, object]) -> str:
 def columns_table(descriptor: Dict[str, object]) -> List[str]:
     rows = ["| 列名 | 必填 | 能填什么 | 会报错的情况 |", "|---|---|---|---|"]
     for column in descriptor["columns"]:
-        rows.append("| " + " | ".join([_cell(column["label"]), _duty(column),
-                                       _cell(column["value_hint"]), _cell(column["error_hint"])]) + " |")
+        rows.append(
+            "| "
+            + " | ".join(
+                [_cell(column["label"]), _duty(column), _cell(column["value_hint"]), _cell(column["error_hint"])]
+            )
+            + " |"
+        )
     return rows
 
 
@@ -48,8 +53,7 @@ def rules_list(descriptor: Dict[str, object]) -> List[str]:
 
 def sample_table(descriptor: Dict[str, object]) -> List[str]:
     labels = [column["label"] for column in writable_columns(descriptor)]
-    rows = ["| " + " | ".join(_cell(label) for label in labels) + " |",
-            "|" + "---|" * len(labels)]
+    rows = ["| " + " | ".join(_cell(label) for label in labels) + " |", "|" + "---|" * len(labels)]
     for sample in descriptor["sample_rows"]:
         rows.append("| " + " | ".join(_cell(value) if value else " " for value in sample) + " |")
     return rows
@@ -64,24 +68,44 @@ def table_section(descriptor: Dict[str, object]) -> List[str]:
     lines.extend(["", CARRY_OVER_HEADING + "：" + _cell(descriptor["carry_over"]["rule"])])
     lines.extend(["", "照着填的例子：", ""])
     lines.extend(sample_table(descriptor))
-    lines.extend(["", "下载到的 Excel 文件里，第一张表是数据表，第二张固定叫「" + INSTRUCTION_SHEET
-                  + "」，写的就是上面这些内容。", ""])
+    lines.extend(
+        [
+            "",
+            "下载到的 Excel 文件里，第一张表是数据表，第二张固定叫「"
+            + INSTRUCTION_SHEET
+            + "」，写的就是上面这些内容。",
+            "",
+        ]
+    )
     return lines
 
 
 def overview_section() -> List[str]:
     """总表：有哪些表、各有多少列、一次最多多少行、换到新库能不能带过去。"""
-    lines = [_HINT, "",
-             "| 表 | 工作表名 | 可填列 | 只读参考列 | 一次最多 | 文件上限 | 写入方式 | " + CARRY_OVER_HEADING + " |",
-             "|---|---|---:|---:|---:|---:|---|---|"]
+    lines = [
+        _HINT,
+        "",
+        "| 表 | 工作表名 | 可填列 | 只读参考列 | 一次最多 | 文件上限 | 写入方式 | " + CARRY_OVER_HEADING + " |",
+        "|---|---|---:|---:|---:|---:|---|---|",
+    ]
     for descriptor in all_descriptors():
         writable = len(writable_columns(descriptor))
-        lines.append("| " + " | ".join([
-            _cell(descriptor["display_name"]), _cell(descriptor["sheet_name"]),
-            str(writable), str(len(descriptor["columns"]) - writable), str(descriptor["row_limit"]),
-            _megabytes(descriptor["byte_limit"]), _cell(" / ".join(descriptor["modes"])),
-            _cell(descriptor["carry_over"]["label"]),
-        ]) + " |")
+        lines.append(
+            "| "
+            + " | ".join(
+                [
+                    _cell(descriptor["display_name"]),
+                    _cell(descriptor["sheet_name"]),
+                    str(writable),
+                    str(len(descriptor["columns"]) - writable),
+                    str(descriptor["row_limit"]),
+                    _megabytes(descriptor["byte_limit"]),
+                    _cell(" / ".join(descriptor["modes"])),
+                    _cell(descriptor["carry_over"]["label"]),
+                ]
+            )
+            + " |"
+        )
     lines.append("")
     return lines
 
@@ -106,7 +130,7 @@ def render(text: str) -> str:
         if not line.startswith(BEGIN):
             index += 1
             continue
-        name = line[len(BEGIN):].split("-->")[0].strip()
+        name = line[len(BEGIN) :].split("-->")[0].strip()
         closing = next((offset for offset in range(index + 1, len(lines)) if lines[offset].strip() == END), None)
         if closing is None:
             raise SystemExit("标记区间没有收尾：" + line)

@@ -38,29 +38,49 @@ class ProcessRoutePreviewService:
         diagnostics = list(request["diagnostics"])
         rows = request["rows"]
         if request["compact"]:
-            diagnostics.extend(route_diagnostic("ambiguous_numeric_name", message, sequence=seq)
-                               for seq, message in compact_name_ambiguities(rows, self._numeric_names))
+            diagnostics.extend(
+                route_diagnostic("ambiguous_numeric_name", message, sequence=seq)
+                for seq, message in compact_name_ambiguities(rows, self._numeric_names)
+            )
         # Every error of the route is known here; the operations' issues are warnings that never block it.
         confirmable = bool(rows) and not any(d["severity"] == "error" for d in diagnostics)
         unknown = UNKNOWN_OP_TYPE_MESSAGES[confirmable]
         operations = [self._operation(seq, name, unknown) for seq, name in sorted(rows, key=lambda row: row[0])]
-        return {"mode": request["mode"], "route_raw": request["route_raw"],
-                "normalized_input": serialize_route_rows(rows),
-                "operations": operations, "diagnostics": diagnostics, "can_confirm_route": confirmable}
+        return {
+            "mode": request["mode"],
+            "route_raw": request["route_raw"],
+            "normalized_input": serialize_route_rows(rows),
+            "operations": operations,
+            "diagnostics": diagnostics,
+            "can_confirm_route": confirmable,
+        }
 
     def preview_stored(self, route_raw: str, rows):
         """Read an already-parsed part's non-empty stored active ``(seq, op_type_name)`` rows (already ordered by seq
         from SQL) directly against current op types without re-tokenizing compact text."""
         operations = [self._operation(seq, name, UNKNOWN_OP_TYPE_MESSAGES[True]) for seq, name in rows]
-        return {"mode": "text", "route_raw": route_raw,
-                "normalized_input": serialize_route_rows(rows),
-                "operations": operations, "diagnostics": [], "can_confirm_route": True}
+        return {
+            "mode": "text",
+            "route_raw": route_raw,
+            "normalized_input": serialize_route_rows(rows),
+            "operations": operations,
+            "diagnostics": [],
+            "can_confirm_route": True,
+        }
 
     def _operation(self, seq, name, unknown_message):
         ot = self._by_name.get(name)
-        result = {"sequence": seq, "op_type_name": name, "op_type_ref": None, "source_suggestion": None,
-                  "supplier_ref": None, "supplier_label": None, "external_days": None,
-                  "basis": "没有匹配到已登记的工种，归属这一步还要先建档再补齐。", "issues": []}
+        result = {
+            "sequence": seq,
+            "op_type_name": name,
+            "op_type_ref": None,
+            "source_suggestion": None,
+            "supplier_ref": None,
+            "supplier_label": None,
+            "external_days": None,
+            "basis": "没有匹配到已登记的工种，归属这一步还要先建档再补齐。",
+            "issues": [],
+        }
         if ot is None:
             result["issues"].append({"code": "unknown_op_type", "message": unknown_message})
             return result
@@ -86,5 +106,8 @@ class ProcessRoutePreviewService:
         outsourcing = self.facts.outsourcing
         supplier = outsourcing.suppliers[key]
         # 供应商默认周期由表约束定为必填且在 (0, 36500] 天，直接作为本序周期建议（``route_plan._suggested`` 写入同一值）。
-        result.update(supplier_ref=outsourcing.supplier_refs[key], supplier_label=supplier["name"],
-                      external_days=us_to_days(supplier["default_ext_us"]))
+        result.update(
+            supplier_ref=outsourcing.supplier_refs[key],
+            supplier_label=supplier["name"],
+            external_days=us_to_days(supplier["default_ext_us"]),
+        )

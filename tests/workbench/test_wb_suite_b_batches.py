@@ -76,10 +76,30 @@ def _insert_schedule_head_and_row(conn: Any, version: int, op_id: int, start_iso
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'run_admission', "
         "'M1', ?, '数控车1', 'O1', ?, '张工', 'none', 'planned', ?)",
         (
-            version, task_ref, op_id, row["op_code"], row["op_ref"], start_iso, end_iso, s_us, e_us,
-            row["batch_id"], row["priority"], row["seq"], row["op_type_name"], row["ot_ref"], row["op_type_name"],
-            row["source"], row["setup_us"] or 0, row["unit_us"] or 0, row["quantity"], row["quantity"], row["quantity"],
-            row["m_ref"], row["o_ref"], STAMP,
+            version,
+            task_ref,
+            op_id,
+            row["op_code"],
+            row["op_ref"],
+            start_iso,
+            end_iso,
+            s_us,
+            e_us,
+            row["batch_id"],
+            row["priority"],
+            row["seq"],
+            row["op_type_name"],
+            row["ot_ref"],
+            row["op_type_name"],
+            row["source"],
+            row["setup_us"] or 0,
+            row["unit_us"] or 0,
+            row["quantity"],
+            row["quantity"],
+            row["quantity"],
+            row["m_ref"],
+            row["o_ref"],
+            STAMP,
         ),
     )
     return plan_ref
@@ -250,7 +270,9 @@ def test_batch_create_update_idempotency_stale_write_and_input_validation(env: T
     for idx, bad_code in enumerate((" BAD ", "\u3000BAD", "B" * 201)):
         resp = client.post(
             BASE + "/create",
-            json=_cmd(create_ctx, {"business_code": bad_code, "part_ref": part_ref, "fields": base_fields}, f"bad-c-{idx:02d}"),
+            json=_cmd(
+                create_ctx, {"business_code": bad_code, "part_ref": part_ref, "fields": base_fields}, f"bad-c-{idx:02d}"
+            ),
         )
         _assert_err(resp, "invalid_input", 422)
 
@@ -296,7 +318,9 @@ def test_operation_update_and_template_sync_lifecycle(env: Tuple[Any, Path]) -> 
     # 更新单道工序工时
     upd = client.post(
         BASE + "/" + free_ref + "/operation_update",
-        json=_cmd(detail["data"]["write_context"], {"operation_ref": op_ref, "fields": {"unit_hours": 1.5}}, "op-upd-0001"),
+        json=_cmd(
+            detail["data"]["write_context"], {"operation_ref": op_ref, "fields": {"unit_hours": 1.5}}, "op-upd-0001"
+        ),
     )
     assert upd.status_code == 200, upd.get_json()
     assert _get_detail(client, free_ref)["data"]["operations"][0]["unit_hours"] == 1.5
@@ -358,10 +382,13 @@ def test_split_and_unsplit_conserve_quantity_and_decimal_material_shares(
     mat_ref = _ref(db_path, "material", "MAT1")
 
     ctx = _get_detail(client, main_ref)["data"]["write_context"]
-    assert client.post(
-        BASE + "/" + main_ref + "/update",
-        json=_cmd(ctx, {"fields": {"quantity": quantity}}, "sp-qty-0001"),
-    ).status_code == 200
+    assert (
+        client.post(
+            BASE + "/" + main_ref + "/update",
+            json=_cmd(ctx, {"fields": {"quantity": quantity}}, "sp-qty-0001"),
+        ).status_code
+        == 200
+    )
 
     arrivals = [{"arrival_date": TODAY, "quantity": arrival_today}] if arrival_today > 0 else []
     ctx = _get_detail(client, main_ref)["data"]["write_context"]
@@ -442,26 +469,40 @@ def test_split_boundary_guards_and_bulk_copy_update_delete_atomic(env: Tuple[Any
 
     # 超出母批留 1 件上限被拒绝；合法数量拆批预检返回 maximum_quantity=5 且无料时 startable_quantity=None
     _assert_err(
-        client.post(BASE + "/" + free_ref + "/split-preview", json={"input": {"as_of_date": TODAY, "quantity": 6}, "snapshot_ref": snap}),
+        client.post(
+            BASE + "/" + free_ref + "/split-preview",
+            json={"input": {"as_of_date": TODAY, "quantity": 6}, "snapshot_ref": snap},
+        ),
         "invalid_input",
         422,
     )
-    ok_split = client.post(BASE + "/" + free_ref + "/split-preview", json={"input": {"as_of_date": TODAY, "quantity": 2}, "snapshot_ref": snap})
+    ok_split = client.post(
+        BASE + "/" + free_ref + "/split-preview",
+        json={"input": {"as_of_date": TODAY, "quantity": 2}, "snapshot_ref": snap},
+    )
     assert ok_split.status_code == 200
     sdata = ok_split.get_json()["data"]
     assert sdata["has_materials"] is False and sdata["startable_quantity"] is None and sdata["maximum_quantity"] == 5
 
     # 批量改字段、复制（自动避重顺延）与删除
-    def _bulk(action: str, refs: List[str], patch: Optional[Dict[str, Any]] = None, key: str = "bulk-0001") -> Dict[str, Any]:
+    def _bulk(
+        action: str, refs: List[str], patch: Optional[Dict[str, Any]] = None, key: str = "bulk-0001"
+    ) -> Dict[str, Any]:
         ls = _get_list(client)
         p = client.post(
             BASE + "/bulk-preview",
-            json={"scope": {}, "snapshot_ref": ls["meta"]["snapshot_ref"], "input": {"action": action, "refs": refs, "patch": patch or {}}},
+            json={
+                "scope": {},
+                "snapshot_ref": ls["meta"]["snapshot_ref"],
+                "input": {"action": action, "refs": refs, "patch": patch or {}},
+            },
         )
         assert p.status_code == 200, p.get_json()
         pdata = p.get_json()["data"]
         assert pdata["can_confirm"] is True
-        c = client.post(BASE + "/bulk-confirm", json=_cmd(pdata["write_context"], {"preview_ref": pdata["preview_ref"]}, key))
+        c = client.post(
+            BASE + "/bulk-confirm", json=_cmd(pdata["write_context"], {"preview_ref": pdata["preview_ref"]}, key)
+        )
         assert c.status_code == 200, c.get_json()
         return c.get_json()["data"]
 
@@ -491,7 +532,9 @@ def test_plan_membership_protection_withdraw_and_pin_controls(env: Tuple[Any, Pa
 
     # 在计划批次可钉死/取消钉死；不在计划的批次钉死被 409 拒绝
     _assert_err(
-        client.post(BASE + "/" + free_ref + "/pin", json={"request_key": "wb-suite-b-pin-deny", "input": {"pinned": True}}),
+        client.post(
+            BASE + "/" + free_ref + "/pin", json={"request_key": "wb-suite-b-pin-deny", "input": {"pinned": True}}
+        ),
         "constraint_conflict",
         409,
     )
@@ -520,10 +563,13 @@ def test_plan_membership_protection_withdraw_and_pin_controls(env: Tuple[Any, Pa
         "constraint_conflict",
         409,
     )
-    assert client.post(
-        BASE + "/" + inplan_ref + "/update",
-        json=_cmd(fresh_ctx, {"fields": {"remark": "note-ok"}}, "inplan-remark-ok"),
-    ).status_code == 200
+    assert (
+        client.post(
+            BASE + "/" + inplan_ref + "/update",
+            json=_cmd(fresh_ctx, {"fields": {"remark": "note-ok"}}, "inplan-remark-ok"),
+        ).status_code
+        == 200
+    )
 
     # 撤出后状态变为 withdrawn，不可重复撤出，且结构门放行允许删除
     w_ctx = _get_detail(client, inplan_ref)["data"]["write_context"]
@@ -552,10 +598,12 @@ def test_batch_xlsx_template_import_issues_and_export_roundtrip(env: Tuple[Any, 
     # 2) 导入预检：含非法行拒绝确认并可下载问题清单 CSV
     listed = _get_list(client)
     snap = listed["meta"]["snapshot_ref"]
-    bad_xlsx = write_batch_file([
-        [" B-PAD ", None, "P1", 5, "2026-10-20", "普通", "齐套", "", "", "未开工", "齐套"],
-        ["B-MISS", None, "NO-SUCH-PART", 5, "2026-10-20", "普通", "齐套", "", "", "未开工", "齐套"],
-    ])
+    bad_xlsx = write_batch_file(
+        [
+            [" B-PAD ", None, "P1", 5, "2026-10-20", "普通", "齐套", "", "", "未开工", "齐套"],
+            ["B-MISS", None, "NO-SUCH-PART", 5, "2026-10-20", "普通", "齐套", "", "", "未开工", "齐套"],
+        ]
+    )
     bad_prev = client.post(
         BASE + "/import-preview",
         data={
@@ -574,9 +622,11 @@ def test_batch_xlsx_template_import_issues_and_export_roundtrip(env: Tuple[Any, 
 
     # 3) 合法文件追加导入（含内部空格批号保真）+ 确认落库
     future_day = (date.today() + timedelta(days=10)).isoformat()
-    ok_xlsx = write_batch_file([
-        ["IMP 001", "PLAN-IMP", "P1", 9, future_day, "普通", "齐套", "", "from-xlsx", "未开工", "齐套"],
-    ])
+    ok_xlsx = write_batch_file(
+        [
+            ["IMP 001", "PLAN-IMP", "P1", 9, future_day, "普通", "齐套", "", "from-xlsx", "未开工", "齐套"],
+        ]
+    )
     ok_prev = client.post(
         BASE + "/import-preview",
         data={

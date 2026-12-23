@@ -35,9 +35,9 @@ def _material_groups(own, source, stage_targets: Mapping[int, Optional[int]]) ->
         used = own["stage_by_req"].get(row["id"])
         operation = None if used is None else parent_ops[stage_targets[used["id"]]]
         key = (row["material_id"], None if operation is None else operation["id"])
-        groups.setdefault(key, {"material_id": row["material_id"], "operation": operation, "parent": None, "child": None})[
-            "child"
-        ] = row
+        groups.setdefault(
+            key, {"material_id": row["material_id"], "operation": operation, "parent": None, "child": None}
+        )["child"] = row
     return groups.values()
 
 
@@ -55,8 +55,10 @@ def _merged(group, readiness, parent_quantity, card_quantity) -> Dict[str, Any]:
         "arrivals": [item for row in rows for item in readiness.arrivals[row["id"]]],
         "arrivals_returned": child is not None and bool(readiness.arrivals[child["id"]]),
         "arrival_entries": [entry for row in rows for entry in readiness.arrival_entries(row)],
-        "reviewed": parent is not None and child is not None
-        and parent["reviewed_batch_quantity"] == parent_quantity and child["reviewed_batch_quantity"] == card_quantity,
+        "reviewed": parent is not None
+        and child is not None
+        and parent["reviewed_batch_quantity"] == parent_quantity
+        and child["reviewed_batch_quantity"] == card_quantity,
     }
 
 
@@ -65,15 +67,22 @@ def _arrivals(items):
 
 
 def _side(row, readiness):
-    return {"required_quantity": row["required_qty"], "available_quantity": row["available_qty"],
-            "arrivals": _arrivals(readiness.arrivals[row["id"]])}
+    return {
+        "required_quantity": row["required_qty"],
+        "available_quantity": row["available_qty"],
+        "arrivals": _arrivals(readiness.arrivals[row["id"]]),
+    }
 
 
 def _stored(row, quantity) -> Dict[str, Any]:
     """归并后这一行要写的值：数量（十进制和写成 REAL）、齐套与核对状态——已核对 (归回后数量, 0)，否则待复核 (NULL, 1)。"""
-    return {"required_qty": float(row["required_qty"]), "available_qty": float(row["available_qty"]),
-            "ready_status": row["ready_status"], "reviewed_batch_quantity": quantity if row["reviewed"] else None,
-            "quantity_review_required": 0 if row["reviewed"] else 1}
+    return {
+        "required_qty": float(row["required_qty"]),
+        "available_qty": float(row["available_qty"]),
+        "ready_status": row["ready_status"],
+        "reviewed_batch_quantity": quantity if row["reviewed"] else None,
+        "quantity_review_required": 0 if row["reviewed"] else 1,
+    }
 
 
 class _Unsplit(NamedTuple):
@@ -113,18 +122,24 @@ class WorkbenchQuantityUnsplitService:
             require_quantity_demand(relations[parent_code]["operations"], quantity)
         except ValidationError as exc:
             raise WorkbenchCommandRejected(
-                "constraint_conflict", f"撤销拆批后原批“{parent_code}”是 {quantity} 件，{exc.message}") from exc
+                "constraint_conflict", f"撤销拆批后原批“{parent_code}”是 {quantity} 件，{exc.message}"
+            ) from exc
         readiness = MaterialReadiness.from_tables(facts)
-        merged = [_merged(group, readiness, parent["quantity"], card["quantity"])
-                  for group in _material_groups(own, relations[parent_code], unsplit.stage_targets)]
+        merged = [
+            _merged(group, readiness, parent["quantity"], card["quantity"])
+            for group in _material_groups(own, relations[parent_code], unsplit.stage_targets)
+        ]
         if merged:
             # 有物料需求时整批齐套按归并后的需求重算，任何一行待复核整批就算未齐（与保存物料需求同一规则）。
             ready = reduce_material_readiness(merged, facts["material_day"])
             ready_status = ready if all(row["reviewed"] for row in merged) else "no"
         else:
             ready_status = parent["ready_status"]
-        parent_ref = next(row["ref"] for row in facts["WorkbenchEntityRefs"]
-                          if row["kind"] == "batch" and row["active"] and row["entity_key"] == parent_code)
+        parent_ref = next(
+            row["ref"]
+            for row in facts["WorkbenchEntityRefs"]
+            if row["kind"] == "batch" and row["active"] and row["entity_key"] == parent_code
+        )
         return _Unsplit(facts, card, own, parent, parent_ref, quantity, merged, ready_status, readiness, unsplit.names)
 
     def plan(self, scope: BatchFactScope, ref):
@@ -135,10 +150,20 @@ class WorkbenchQuantityUnsplitService:
         card, parent, merged = result.card, result.parent, result.materials
         day = result.facts["material_day"]
         after = MaterialReadiness(
-            requirements=[{"id": index, "batch_id": parent["batch_id"], "material_id": row["material_id"],
-                           **_stored(row, result.quantity)} for index, row in enumerate(merged)],
-            arrivals=[{"requirement_id": index, "arrival_date": item["arrival_date"], "quantity": item["quantity"]}
-                      for index, row in enumerate(merged) for item in row["arrivals"]],
+            requirements=[
+                {
+                    "id": index,
+                    "batch_id": parent["batch_id"],
+                    "material_id": row["material_id"],
+                    **_stored(row, result.quantity),
+                }
+                for index, row in enumerate(merged)
+            ],
+            arrivals=[
+                {"requirement_id": index, "arrival_date": item["arrival_date"], "quantity": item["quantity"]}
+                for index, row in enumerate(merged)
+                for item in row["arrivals"]
+            ],
         )
         display = after.batch_status({**parent, "quantity": result.quantity, "ready_status": result.ready_status}, day)
         return {
@@ -160,8 +185,11 @@ class WorkbenchQuantityUnsplitService:
                     "sequence": None if row["operation"] is None else row["operation"]["seq"],
                     "parent": None if row["parent"] is None else _side(row["parent"], result.readiness),
                     "child": None if row["child"] is None else _side(row["child"], result.readiness),
-                    "after": {"required_quantity": float(row["required_qty"]), "available_quantity": float(row["available_qty"]),
-                              "arrivals": _arrivals(row["arrivals"])},
+                    "after": {
+                        "required_quantity": float(row["required_qty"]),
+                        "available_quantity": float(row["available_qty"]),
+                        "arrivals": _arrivals(row["arrivals"]),
+                    },
                     "review_required": not row["reviewed"],
                 }
                 for row in merged
@@ -192,6 +220,13 @@ class WorkbenchQuantityUnsplitService:
         self.domain.repo.update(parent_code, {"quantity": quantity, "ready_status": result.ready_status})
         stages.delete_split(card_code)
         self.domain.apply_prepared(BatchChange("delete", card_code, ref, {}))
-        return WorkbenchCommandOutcome("committed", {"entity_ref": ref, "parent_ref": result.parent_ref,
-                                                     "business_code": parent_code, "parent_quantity": quantity,
-                                                     "deleted_refs": [ref]})
+        return WorkbenchCommandOutcome(
+            "committed",
+            {
+                "entity_ref": ref,
+                "parent_ref": result.parent_ref,
+                "business_code": parent_code,
+                "parent_quantity": quantity,
+                "deleted_refs": [ref],
+            },
+        )

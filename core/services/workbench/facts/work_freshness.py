@@ -53,6 +53,7 @@ def delivery_batch_work_fields(*, ready_check: bool) -> Tuple[str, ...]:
     启用齐套检查时齐套与物料阻断由 TrialValidator 唯一裁定，不比对双义派生列 ``ready_status``。"""
     return DELIVERY_BATCH_WORK_FIELDS if ready_check else _CORE_BATCH_WORK_FIELDS
 
+
 #: 工序按业务键点名的四类永久实体与它们在工序行上的业务键列：候选与试调的工作新鲜度、试调采用与当前侧交付都按它们
 #: 核对永久身份，同号删建的实体业务键不变、永久编号变了。
 OP_ENTITY_FIELDS: Tuple[Tuple[str, str], ...] = (
@@ -122,8 +123,9 @@ def work_scope_text(
     withdrawn = (
         []
         if baseline_version is None
-        else sorted(withdrawn_batch_refs(source.table("ScheduleBatchWithdrawals"), baseline_version)
-                    & set(selected_batch_refs))
+        else sorted(
+            withdrawn_batch_refs(source.table("ScheduleBatchWithdrawals"), baseline_version) & set(selected_batch_refs)
+        )
     )
     batches_by_id = source.index("Batches", "batch_id")
     batch_ids_by_ref = source.batch_ids_by_ref
@@ -136,22 +138,29 @@ def work_scope_text(
         batch_ids.add(batch_id)
     operation_refs = source.operation_refs
     entity_refs = source.entity_refs
-    ops = sorted((row for row in source.table("BatchOperations") if row["batch_id"] in batch_ids),
-                 key=itemgetter("id"))
+    ops = sorted((row for row in source.table("BatchOperations") if row["batch_id"] in batch_ids), key=itemgetter("id"))
     operations = []
     for op in ops:
         operation_ref = operation_refs.get(op["id"])
         if operation_ref is None:
             return None
-        operations.append([
-            operation_ref,
-            _work_values(op, OP_WORK_FIELDS),
-            [None if op[column] is None else entity_refs.get((kind, op[column])) for kind, column in OP_ENTITY_FIELDS],
-        ])
+        operations.append(
+            [
+                operation_ref,
+                _work_values(op, OP_WORK_FIELDS),
+                [
+                    None if op[column] is None else entity_refs.get((kind, op[column]))
+                    for kind, column in OP_ENTITY_FIELDS
+                ],
+            ]
+        )
     op_ids = {op["id"] for op in ops}
     contexts = sorted(
-        (_work_values(row, EXTERNAL_CONTEXT_WORK_FIELDS)
-         for row in source.table("BatchExternalContexts") if row["operation_id"] in op_ids),
+        (
+            _work_values(row, EXTERNAL_CONTEXT_WORK_FIELDS)
+            for row in source.table("BatchExternalContexts")
+            if row["operation_id"] in op_ids
+        ),
         key=itemgetter(0),
     )
     resources = []
@@ -160,14 +169,16 @@ def work_scope_text(
         if resource_ref is None:
             return None
         resources.append([kind, key, resource_ref])
-    return content_text({
-        "baseline_version": baseline_version,
-        "withdrawn_batch_refs": withdrawn,
-        "batches": batches,
-        "operations": operations,
-        "external_contexts": contexts,
-        "resources": resources,
-    })
+    return content_text(
+        {
+            "baseline_version": baseline_version,
+            "withdrawn_batch_refs": withdrawn,
+            "batches": batches,
+            "operations": operations,
+            "external_contexts": contexts,
+            "resources": resources,
+        }
+    )
 
 
 def same_work_scope(
@@ -184,11 +195,17 @@ def same_work_scope(
     read against the one official ``baseline_version`` the caller already found equal on both sides."""
     batch_refs, assigned_resources = tuple(batch_refs), tuple(assigned_resources)
     archived_text = work_scope_text(
-        archived, baseline_version=baseline_version, batch_refs=batch_refs, assigned_resources=assigned_resources,
+        archived,
+        baseline_version=baseline_version,
+        batch_refs=batch_refs,
+        assigned_resources=assigned_resources,
         ready_check=ready_check,
     )
     return archived_text is not None and archived_text == work_scope_text(
-        live, baseline_version=baseline_version, batch_refs=batch_refs, assigned_resources=assigned_resources,
+        live,
+        baseline_version=baseline_version,
+        batch_refs=batch_refs,
+        assigned_resources=assigned_resources,
         ready_check=ready_check,
     )
 
@@ -281,9 +298,7 @@ def disposition_semantics(
             "status": row["status"],
             "issue_codes": tuple(item["code"] for item in row["issues"]),
             "material_ready_date": (
-                row["material_ready_date"]
-                if row["status"] in ("eligible", "auto_assign_required")
-                else None
+                row["material_ready_date"] if row["status"] in ("eligible", "auto_assign_required") else None
             ),
             "predecessor_refs": tuple(row["predecessor_refs"]),
             "external_execution_cycle": _external_cycle_semantics(row.get("external_execution_cycle")),

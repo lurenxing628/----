@@ -71,7 +71,9 @@ def _code(token, quoted, field):
 
 
 def _ambiguous(field):
-    return ValidationError("编号列表的引号不配对或分隔不明确。编号本身含分隔符时用双引号括起，编号内的双引号写两次。", field=field)
+    return ValidationError(
+        "编号列表的引号不配对或分隔不明确。编号本身含分隔符时用双引号括起，编号内的双引号写两次。", field=field
+    )
 
 
 def encode_code_list(values):
@@ -79,6 +81,12 @@ def encode_code_list(values):
         raise ValueError("business code list must contain nonempty text")
     if not values:
         return CLEAR_LIST_TOKEN
-    return "、".join('"' + code.replace('"', '""') + '"'
-                    if code == CLEAR_LIST_TOKEN or code.startswith("[") or code != code.strip()
-                    or any(char in code for char in SEPARATORS + '"') else code for code in values)
+    return "、".join(
+        '"' + code.replace('"', '""') + '"'
+        if code == CLEAR_LIST_TOKEN
+        or code.startswith("[")
+        or code != code.strip()
+        or any(char in code for char in SEPARATORS + '"')
+        else code
+        for code in values
+    )

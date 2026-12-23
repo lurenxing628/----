@@ -14,8 +14,9 @@ from core.shared.stored_dates import stored_day
 from core.shared.strict_json import load_strict_json
 
 _JSON_SCALARS = frozenset((str, int, bool, type(None)))
-_RESERVED_KEYS = frozenset((frozenset(("$sqlite_blob",)), frozenset(("$sqlite_dict",)),
-                            frozenset(("storage_type", "iso"))))
+_RESERVED_KEYS = frozenset(
+    (frozenset(("$sqlite_blob",)), frozenset(("$sqlite_dict",)), frozenset(("storage_type", "iso")))
+)
 _CANONICAL_ISO_DATETIME_RE = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]{6})?"
     r"(?:[+-](?:[01][0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9](?:\.[0-9]{6})?)?)?\Z"
@@ -80,8 +81,9 @@ def unpacked(value):
 
 
 def content_text(value, *, json_input=False):
-    return json.dumps(packed(value, json_input=json_input), ensure_ascii=False, sort_keys=True,
-                      separators=(",", ":"), allow_nan=False)
+    return json.dumps(
+        packed(value, json_input=json_input), ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+    )
 
 
 def same(left, right):
@@ -105,13 +107,11 @@ def _corrupt() -> NoReturn:
 
 
 @overload
-def read_stored_json(raw: object, expected: Type[dict]) -> Dict[str, Any]:
-    ...
+def read_stored_json(raw: object, expected: Type[dict]) -> Dict[str, Any]: ...
 
 
 @overload
-def read_stored_json(raw: object, expected: Type[list]) -> List[Any]:
-    ...
+def read_stored_json(raw: object, expected: Type[list]) -> List[Any]: ...
 
 
 def read_stored_json(raw: object, expected: Union[Type[dict], Type[list]]) -> Union[Dict[str, Any], List[Any]]:

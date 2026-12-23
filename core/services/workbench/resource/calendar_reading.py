@@ -29,8 +29,11 @@ from core.shared.local_datetime import us_to_iso
 
 from .calendar_defaults import CalendarDefaultsSnapshot
 
-DAY_TYPES = {CAL_TYPE_WORKDAY: CalendarDayType.WORKDAY.value, CAL_TYPE_HOLIDAY: CalendarDayType.HOLIDAY.value,
-             CAL_TYPE_WEEKEND: CalendarDayType.WEEKEND.value}
+DAY_TYPES = {
+    CAL_TYPE_WORKDAY: CalendarDayType.WORKDAY.value,
+    CAL_TYPE_HOLIDAY: CalendarDayType.HOLIDAY.value,
+    CAL_TYPE_WEEKEND: CalendarDayType.WEEKEND.value,
+}
 
 
 class GlobalDay(NamedTuple):
@@ -57,8 +60,15 @@ class GlobalDay(NamedTuple):
         return windows[0][0], windows[-1][1]
 
 
-def global_days(defaults: CalendarDefaultsSnapshot, rows: Mapping[str, Mapping[str, Any]], first: date, count: int, *,
-                periods: PeriodFactsCache, need_owned: bool) -> Tuple[List[GlobalDay], List[int]]:
+def global_days(
+    defaults: CalendarDefaultsSnapshot,
+    rows: Mapping[str, Mapping[str, Any]],
+    first: date,
+    count: int,
+    *,
+    periods: PeriodFactsCache,
+    need_owned: bool,
+) -> Tuple[List[GlobalDay], List[int]]:
     """全局日历从 ``first`` 起 ``count`` 天的策略日。``rows`` 是按 ISO 日期的全局日历行（已存或拟写），``periods`` 是这次
     读取共用的时段缓存，默认时段行用快照已解码的 ``defaults.facts``。``need_owned`` 时另给与策略日对齐的归属工时（微秒），
     这要 ``rows`` 含区间次日的行；否则为空。"""
@@ -72,10 +82,20 @@ def global_days(defaults: CalendarDefaultsSnapshot, rows: Mapping[str, Mapping[s
         start = first + timedelta(days=offset)
         size = min(MAX_CALENDAR_DATES, count - offset)
         span = [(start + timedelta(days=index)).isoformat() for index in range(size + int(need_owned))]
-        encoder = CalendarContextEncoder(CalendarRows(
-            defaults=default_rows, global_days=[rows[day] for day in span if day in rows], personal_days=(),
-            operator_shifts={}, shift_profiles={}, shift_patterns=(), machines={}, operators={}, downtimes=(),
-        ), periods)
+        encoder = CalendarContextEncoder(
+            CalendarRows(
+                defaults=default_rows,
+                global_days=[rows[day] for day in span if day in rows],
+                personal_days=(),
+                operator_shifts={},
+                shift_profiles={},
+                shift_patterns=(),
+                machines={},
+                operators={},
+                downtimes=(),
+            ),
+            periods,
+        )
         frame = ProjectFrame((), ())
         frame.calendar(encoder)
         days = CalendarDayQueries(frame)
@@ -83,8 +103,10 @@ def global_days(defaults: CalendarDefaultsSnapshot, rows: Mapping[str, Mapping[s
         days.submit(need_pieces=False, need_owned=need_owned)
         result = days.decode(frame.run())
         empty = empty_period_facts()
-        entries.extend(GlobalDay(policy, empty if policy.period_set is None else encoder.period_sets[policy.period_set])
-                       for policy in result.policy(handle))
+        entries.extend(
+            GlobalDay(policy, empty if policy.period_set is None else encoder.period_sets[policy.period_set])
+            for policy in result.policy(handle)
+        )
         if need_owned:
             owned.extend(result.owned(handle))
     return entries, owned
@@ -96,26 +118,36 @@ def effective_day(entry: GlobalDay) -> Dict[str, Any]:
     working = entry.working
     total = entry.window_us
     start_us, end_us = entry.envelope
-    return {"day_type": DAY_TYPES[policy.day_type],
-            "is_working": working, "is_rest": not working, "hours": us_to_hours(total),
-            "effective_hours": scaled_hours(total * policy.eff_bp) if working else 0.0,
-            "efficiency": bp_to_ratio(policy.eff_bp), "eff": bp_to_percent(policy.eff_bp),
-            "allowNormal": YesNo.YES.value if policy.allow_normal else YesNo.NO.value,
-            "allowUrgent": YesNo.YES.value if policy.allow_urgent else YesNo.NO.value,
-            "periods": entry.periods.period_dicts(),
-            "windows": [public_span(low, high) for low, high in policy.windows],
-            "window_start": us_to_iso(start_us), "window_end": us_to_iso(end_us)}
+    return {
+        "day_type": DAY_TYPES[policy.day_type],
+        "is_working": working,
+        "is_rest": not working,
+        "hours": us_to_hours(total),
+        "effective_hours": scaled_hours(total * policy.eff_bp) if working else 0.0,
+        "efficiency": bp_to_ratio(policy.eff_bp),
+        "eff": bp_to_percent(policy.eff_bp),
+        "allowNormal": YesNo.YES.value if policy.allow_normal else YesNo.NO.value,
+        "allowUrgent": YesNo.YES.value if policy.allow_urgent else YesNo.NO.value,
+        "periods": entry.periods.period_dicts(),
+        "windows": [public_span(low, high) for low, high in policy.windows],
+        "window_start": us_to_iso(start_us),
+        "window_end": us_to_iso(end_us),
+    }
 
 
 def work_row_template(day: str, entry: GlobalDay) -> Dict[str, Any]:
     """没存行的一天按领域默认新建时的行：取内核给的这一天配置；存储只有工作日和假期，周末按假期存。"""
     policy = entry.policy
     day_type = CalendarDayType.HOLIDAY.value if policy.day_type == CAL_TYPE_WEEKEND else DAY_TYPES[policy.day_type]
-    return {"date": day, "day_type": day_type, "periods_json": entry.periods.periods_json,
-            "efficiency_bp": policy.eff_bp,
-            "allow_normal": YesNo.YES.value if policy.allow_normal else YesNo.NO.value,
-            "allow_urgent": YesNo.YES.value if policy.allow_urgent else YesNo.NO.value,
-            "remark": None}
+    return {
+        "date": day,
+        "day_type": day_type,
+        "periods_json": entry.periods.periods_json,
+        "efficiency_bp": policy.eff_bp,
+        "allow_normal": YesNo.YES.value if policy.allow_normal else YesNo.NO.value,
+        "allow_urgent": YesNo.YES.value if policy.allow_urgent else YesNo.NO.value,
+        "remark": None,
+    }
 
 
 def is_working_row(row: Mapping[str, Any], periods: Sequence[Mapping[str, Any]]) -> bool:
@@ -131,11 +163,14 @@ def owned_effective_scaled(entry: GlobalDay, owned_us: int) -> int:
 def month_stats(days: List[Dict[str, Any]], entries: Sequence[GlobalDay], owned: Sequence[int]) -> Dict[str, Any]:
     """Count explicit rows separately from configured capacity and default overrides; ``entries``/``owned`` are the
     month's policy days and owned microseconds in ``days`` order."""
-    return {"work_days": sum(day["effective"]["is_working"] for day in days),
-            "configured": sum(day["explicit"] for day in days),
-            "configured_work_days": sum(day["explicit"] and day["effective"]["is_working"] for day in days),
-            "rest_days": sum(day["effective"]["is_rest"] for day in days),
-            "overrides": sum(day["explicit"] and day["is_weekend"] == day["effective"]["is_working"] for day in days),
-            "weekend_rest": sum(day["is_weekend"] and day["effective"]["is_rest"] for day in days),
-            "effective_hours": scaled_hours(sum(owned_effective_scaled(entry, owned_us)
-                                                for entry, owned_us in zip(entries, owned) if entry.working))}
+    return {
+        "work_days": sum(day["effective"]["is_working"] for day in days),
+        "configured": sum(day["explicit"] for day in days),
+        "configured_work_days": sum(day["explicit"] and day["effective"]["is_working"] for day in days),
+        "rest_days": sum(day["effective"]["is_rest"] for day in days),
+        "overrides": sum(day["explicit"] and day["is_weekend"] == day["effective"]["is_working"] for day in days),
+        "weekend_rest": sum(day["is_weekend"] and day["effective"]["is_rest"] for day in days),
+        "effective_hours": scaled_hours(
+            sum(owned_effective_scaled(entry, owned_us) for entry, owned_us in zip(entries, owned) if entry.working)
+        ),
+    }

@@ -102,10 +102,14 @@ class WorkbenchRunCandidateQueryService:
             filtered.sort(key=sort, reverse=scope.order == "desc")
             offset = (scope.page - 1) * scope.size
             total = len(filtered)
-            data = {"run_ref": run["run_ref"], "run_state": run["state"],
-                    "candidates": [item for _, item in filtered[offset:offset + scope.size]],
-                    "page": page_dict(scope.page, scope.size, total, has_more=offset + scope.size < total),
-                    "candidate_count": len(rows), "catalog_complete": source.finished}
+            data = {
+                "run_ref": run["run_ref"],
+                "run_state": run["state"],
+                "candidates": [item for _, item in filtered[offset : offset + scope.size]],
+                "page": page_dict(scope.page, scope.size, total, has_more=offset + scope.size < total),
+                "candidate_count": len(rows),
+                "catalog_complete": source.finished,
+            }
             return data, snapshot
 
     def identity(self, candidate_ref, *, bind_snapshot, require_scope, continuation: bool):
@@ -155,9 +159,7 @@ class WorkbenchRunCandidateQueryService:
                 scheduled_op_ids = loaded_full.scheduled_op_ids
                 closed_out_ids = loaded_full.closed_out_op_ids
                 raw_batch_refs = (
-                    admitted_refs_all
-                    + [row["batch_ref"] for row in tasks]
-                    + [row["batch_ref"] for row in unplanned]
+                    admitted_refs_all + [row["batch_ref"] for row in tasks] + [row["batch_ref"] for row in unplanned]
                 )
             else:
                 disposition = saved.disposition
@@ -348,9 +350,7 @@ def project_candidate_workspace_from_base(
     else:
         selected_refs = {row.batch_ref for row in tasks} | {row.batch_ref for row in unplanned}
         delivery_items = [
-            deepcopy(base.delivery_items_by_batch_ref[ref])
-            for ref in base.delivery_batch_order
-            if ref in selected_refs
+            deepcopy(base.delivery_items_by_batch_ref[ref]) for ref in base.delivery_batch_order if ref in selected_refs
         ]
         if not delivery_items:
             summary = empty_delivery_summary()
@@ -408,7 +408,13 @@ def project_candidate_workspace_from_base(
 def _generation(source, *, business_fields):
     run, settings = source.run, source.capture["input"].settings
     values = {**scope_input_values(settings), "search_depth_tier": settings["search_depth_tier"]}
-    return {"run_ref": run["run_ref"], "accepted_at": run["accepted_at"], "finished_at": run["finished_at"],
-            "metadata_basis": "captured_at_run_admission", "execution_basis": "captured_at_run_admission",
-            "input": values, "algorithm": algorithm_facts(source.candidate["artifact"], business_fields=business_fields),
-            "baseline": baseline_capture(source.facts.baseline, run["accepted_at"])}
+    return {
+        "run_ref": run["run_ref"],
+        "accepted_at": run["accepted_at"],
+        "finished_at": run["finished_at"],
+        "metadata_basis": "captured_at_run_admission",
+        "execution_basis": "captured_at_run_admission",
+        "input": values,
+        "algorithm": algorithm_facts(source.candidate["artifact"], business_fields=business_fields),
+        "baseline": baseline_capture(source.facts.baseline, run["accepted_at"]),
+    }

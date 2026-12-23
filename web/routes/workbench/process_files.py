@@ -27,11 +27,17 @@ def _upload(kind):
     fmt, mode = form["format"], form["mode"]
     check_format(fmt)
     if mode not in UPSERT_IMPORT_MODES:
-        raise WorkbenchCommandRejected("invalid_input", "工艺文件只支持按图号增量导入，工艺资料没有改动。请换用正确的导入方式后点「开始预检」。", 400)
+        raise WorkbenchCommandRejected(
+            "invalid_input",
+            "工艺文件只支持按图号增量导入，工艺资料没有改动。请换用正确的导入方式后点「开始预检」。",
+            400,
+        )
     target = form.get("target_ref")
     if target is not None:
         process_scope.check_part_ref(target)
-    content = read_upload_file("文件超过本机允许的大小，一行都没有导入，也没有只导入前半部分。请缩小文件后重新选择，再点「开始预检」。")
+    content = read_upload_file(
+        "文件超过本机允许的大小，一行都没有导入，也没有只导入前半部分。请缩小文件后重新选择，再点「开始预检」。"
+    )
     return content, fmt, mode, target
 
 
@@ -68,15 +74,20 @@ def process_file_confirm(kind):
         admit_ticket=lambda: admit_preview(payload["preview_ref"], operation, body["write_token"]),
         guard=lambda ticket: ticket.confirm_live(),
         mutate=lambda preview: WorkbenchProcessFileService(g.db, current_app.logger).confirm_import(
-            preview, discard_group_refs=discard_refs, now=wall_clock(current_app)()),
+            preview, discard_group_refs=discard_refs, now=wall_clock(current_app)()
+        ),
     )
     return json_response(result)
 
 
 def register_process_file_routes(bp):
     root = "/api/workbench/v1/process-files/<kind>"
-    for path, view, method in (("preview", process_file_preview, "POST"), ("import-errors", process_file_issues, "GET"),
-                               ("confirm", process_file_confirm, "POST"),
-                               ("export-preview", process_file_export_preview, "POST"),
-                               ("export", process_file_export, "GET"), ("template", process_file_template, "GET")):
+    for path, view, method in (
+        ("preview", process_file_preview, "POST"),
+        ("import-errors", process_file_issues, "GET"),
+        ("confirm", process_file_confirm, "POST"),
+        ("export-preview", process_file_export_preview, "POST"),
+        ("export", process_file_export, "GET"),
+        ("template", process_file_template, "GET"),
+    ):
         bp.add_url_rule(root + "/" + path, view_func=view, methods=[method])

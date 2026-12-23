@@ -231,26 +231,53 @@ DOWNTIME_SCOPE_TYPE_VALUES = tuple(m.value for m in DowntimeScopeType)
 
 #: 资源公开状态（存储 status 加停用原因推出）的叫法；“可用”在各页另有叫法，见 RESOURCE_ACTIVE_LABELS。
 RESOURCE_STATUS_LABELS = {
-    "active": "可用", "maintain": "停机", "leave": "请假", "pending_review": "待复核", "inactive": "停用",
+    "active": "可用",
+    "maintain": "停机",
+    "leave": "请假",
+    "pending_review": "待复核",
+    "inactive": "停用",
 }
 RESOURCE_ACTIVE_LABELS = {
-    "machine": "可用", "operator": "在岗", "supplier": "启用", "material": "启用", "machine_group": "启用", "shift_profile": "启用",
+    "machine": "可用",
+    "operator": "在岗",
+    "supplier": "启用",
+    "material": "启用",
+    "machine_group": "启用",
+    "shift_profile": "启用",
 }
 SOURCE_TYPE_LABELS = {SourceType.INTERNAL.value: "自制", SourceType.EXTERNAL.value: "外协"}
 OP_TYPE_CATEGORY_LABELS = {
-    OpTypeCategory.INTERNAL.value: "自制", OpTypeCategory.EXTERNAL.value: "外协", OpTypeCategory.BOTH.value: "自制和外协都可",
+    OpTypeCategory.INTERNAL.value: "自制",
+    OpTypeCategory.EXTERNAL.value: "外协",
+    OpTypeCategory.BOTH.value: "自制和外协都可",
 }
 MERGE_MODE_LABELS = {MergeMode.SEPARATE.value: "分别设置", MergeMode.MERGED.value: "合并设置"}
-BATCH_PRIORITY_LABELS = {BatchPriority.NORMAL.value: "普通", BatchPriority.URGENT.value: "急件", BatchPriority.CRITICAL.value: "特急"}
-READY_STATUS_LABELS = {ReadyStatus.YES.value: "齐套", ReadyStatus.PARTIAL.value: "部分齐套", ReadyStatus.NO.value: "未齐套"}
-BATCH_STATUS_LABELS = {
-    BatchStatus.PENDING.value: "未开工", BatchStatus.PROCESSING.value: "加工中", BatchStatus.COMPLETED.value: "已完成",
+BATCH_PRIORITY_LABELS = {
+    BatchPriority.NORMAL.value: "普通",
+    BatchPriority.URGENT.value: "急件",
+    BatchPriority.CRITICAL.value: "特急",
 }
-SKILL_LEVEL_LABELS = {SkillLevel.BEGINNER.value: "初级", SkillLevel.NORMAL.value: "普通", SkillLevel.EXPERT.value: "熟练"}
+READY_STATUS_LABELS = {
+    ReadyStatus.YES.value: "齐套",
+    ReadyStatus.PARTIAL.value: "部分齐套",
+    ReadyStatus.NO.value: "未齐套",
+}
+BATCH_STATUS_LABELS = {
+    BatchStatus.PENDING.value: "未开工",
+    BatchStatus.PROCESSING.value: "加工中",
+    BatchStatus.COMPLETED.value: "已完成",
+}
+SKILL_LEVEL_LABELS = {
+    SkillLevel.BEGINNER.value: "初级",
+    SkillLevel.NORMAL.value: "普通",
+    SkillLevel.EXPERT.value: "熟练",
+}
 YES_NO_LABELS = {YesNo.YES.value: "是", YesNo.NO.value: "否"}
 MACHINE_DOWNTIME_REASON_LABELS = {
-    MachineDowntimeReason.MAINTENANCE.value: "计划维护", MachineDowntimeReason.BREAKDOWN.value: "故障停机",
-    MachineDowntimeReason.POWER.value: "停电/能耗", MachineDowntimeReason.TOOLING.value: "换刀/工装",
+    MachineDowntimeReason.MAINTENANCE.value: "计划维护",
+    MachineDowntimeReason.BREAKDOWN.value: "故障停机",
+    MachineDowntimeReason.POWER.value: "停电/能耗",
+    MachineDowntimeReason.TOOLING.value: "换刀/工装",
     MachineDowntimeReason.OTHER.value: "其他",
 }
 
@@ -346,8 +373,9 @@ def nullable_external_cycle_us_check(column: str) -> str:
 
 def nullable_signed_span_us_check(column: str) -> str:
     """可空带符号时长微秒列（影响账单的推移量与余量）的约束：``NULL`` 或两个合法时刻之差的范围。"""
-    return ("CHECK(" + column + " IS NULL OR ("
-            + _integer_between(column, -SIGNED_SPAN_US_MAX, SIGNED_SPAN_US_MAX) + "))")
+    return (
+        "CHECK(" + column + " IS NULL OR (" + _integer_between(column, -SIGNED_SPAN_US_MAX, SIGNED_SPAN_US_MAX) + "))"
+    )
 
 
 def efficiency_bp_check(column: str) -> str:
@@ -364,9 +392,35 @@ FLAG_VALUES = (0, 1)
 
 #: Python 3.8 ``str.isspace()`` 的精确 29 个空白码点，供业务编号首尾禁空白与必填非空白文本约束共用。
 PYTHON38_ISSPACE_CODEPOINTS = (
-    9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760,
-    8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202,
-    8232, 8233, 8239, 8287, 12288,
+    9,
+    10,
+    11,
+    12,
+    13,
+    28,
+    29,
+    30,
+    31,
+    32,
+    133,
+    160,
+    5760,
+    8192,
+    8193,
+    8194,
+    8195,
+    8196,
+    8197,
+    8198,
+    8199,
+    8200,
+    8201,
+    8202,
+    8232,
+    8233,
+    8239,
+    8287,
+    12288,
 )
 _ISSPACE_CHAR_SQL = "char(" + ", ".join(str(cp) for cp in PYTHON38_ISSPACE_CODEPOINTS) + ")"
 
@@ -413,8 +467,17 @@ def nullable_nonblank_text_check(column: str) -> str:
 
 def nonnegative_amount_check(column: str) -> str:
     """必填非负数值列（批次已有到料量）的约束：``0..2**53-1`` 的有限非负数，列本身另写 ``NOT NULL``。"""
-    return ("CHECK(typeof(" + column + ") IN ('integer', 'real') AND "
-            + column + " >= 0 AND " + column + " <= " + str(JS_SAFE_INT_MAX) + ")")
+    return (
+        "CHECK(typeof("
+        + column
+        + ") IN ('integer', 'real') AND "
+        + column
+        + " >= 0 AND "
+        + column
+        + " <= "
+        + str(JS_SAFE_INT_MAX)
+        + ")"
+    )
 
 
 def flag_check(column: str) -> str:
@@ -430,8 +493,17 @@ def integer_range_check(column: str, low: int, high: int) -> str:
 def positive_amount_check(column: str) -> str:
     """必填正数量列（批次物料需求量、到料量）的约束，取 ``strict_parse.is_stored_number(positive=True)`` 同一规则：
     整数或实数、大于 0、不超过 2**53-1。REAL 亲和存得下文本和 +Inf，只有 typeof 加区间才把列定型。"""
-    return ("CHECK(typeof(" + column + ") IN ('integer', 'real') AND " + column + " > 0 AND "
-            + column + " <= " + str(JS_SAFE_INT_MAX) + ")")
+    return (
+        "CHECK(typeof("
+        + column
+        + ") IN ('integer', 'real') AND "
+        + column
+        + " > 0 AND "
+        + column
+        + " <= "
+        + str(JS_SAFE_INT_MAX)
+        + ")"
+    )
 
 
 # ============================================================
@@ -618,7 +690,9 @@ OUTSOURCING_TARGET_KIND_VALUES = tuple(m.value for m in OutsourcingTargetKind)
 OUTSOURCING_CONFIRMED_STATE_VALUES = tuple(m.value for m in OutsourcingConfirmedState)
 #: 排产运行的状态；后四种状态是终态，运行结束后不再变。
 RUN_STATE_VALUES = tuple(m.value for m in RunState)
-RUN_TERMINAL_STATE_VALUES = tuple(m.value for m in (RunState.COMPLETE, RunState.PARTIAL, RunState.FAILED, RunState.INTERRUPTED))
+RUN_TERMINAL_STATE_VALUES = tuple(
+    m.value for m in (RunState.COMPLETE, RunState.PARTIAL, RunState.FAILED, RunState.INTERRUPTED)
+)
 RUN_TERMINAL_STATES = frozenset(RUN_TERMINAL_STATE_VALUES)
 #: 决策读模型的资源视角：本次所选批次，或方案全部安排。
 RUN_RESOURCE_VIEW_VALUES = tuple(m.value for m in RunResourceView)
@@ -656,10 +730,17 @@ def nullable_positive_count_check(column: str) -> str:
 def material_review_state_check(reviewed_column: str, required_column: str) -> str:
     """批次物料复核三态互斥约束：未复核 ``(NULL, 0)``、改量待复核 ``(NULL, 1)``、已按正整数 N 复核 ``(N, 0)``。"""
     return (
-        "CHECK(typeof(" + required_column + ") = 'integer' AND " + required_column + " IN (0, 1) AND ("
-        + reviewed_column + " IS NULL OR ("
+        "CHECK(typeof("
+        + required_column
+        + ") = 'integer' AND "
+        + required_column
+        + " IN (0, 1) AND ("
+        + reviewed_column
+        + " IS NULL OR ("
         + _integer_between(reviewed_column, 1, JS_SAFE_INT_MAX)
-        + " AND " + required_column + " = 0)))"
+        + " AND "
+        + required_column
+        + " = 0)))"
     )
 
 

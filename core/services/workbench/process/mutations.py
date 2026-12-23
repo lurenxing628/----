@@ -69,16 +69,22 @@ class PreparedProcessChange:
 
 def _newly_outsourced(old, source, type_key):
     """A source change that makes an ungrouped operation outsourced afresh, so the default segments apply to it."""
-    return source == "external" and old["ext_group_id"] is None and (
-        old["source"] != "external" or old["op_type_id"] != type_key or old["supplier_id"] is None)
+    return (
+        source == "external"
+        and old["ext_group_id"] is None
+        and (old["source"] != "external" or old["op_type_id"] != type_key or old["supplier_id"] is None)
+    )
 
 
 def _source_segments(changes, operations, catalog_reader) -> Tuple[Segment, ...]:
     """The merged segments the defaults create among the active ``operations`` as the source ``changes`` leave them:
     the runs of operations the changes newly outsource (``_newly_outsourced``)."""
     by_id = {row["id"]: row for row in operations if row["status"] == "active"}
-    candidates = {by_id[key]["seq"]: (type_key, supplier) for source, type_key, supplier, key in changes
-                  if _newly_outsourced(by_id[key], source, type_key)}
+    candidates = {
+        by_id[key]["seq"]: (type_key, supplier)
+        for source, type_key, supplier, key in changes
+        if _newly_outsourced(by_id[key], source, type_key)
+    }
     return default_segments(sorted(row["seq"] for row in by_id.values()), candidates, catalog_reader=catalog_reader)
 
 
@@ -129,14 +135,18 @@ class WorkbenchProcessMutationService:
         return self._prepare(action, payload, identity, scope, include_preview_details=True)
 
     def _prepare(self, action, payload, identity, scope: ProcessFactScope, *, include_preview_details: bool):
-        stage = action[:-len("_confirm")]
+        stage = action[: -len("_confirm")]
         part = scope.part_row()
         if stage == "route":
             route_facts = scope.route_facts()
             operations, groups = route_facts.template(identity.entity_key)
-            plan = plan_route(ProcessRoutePreviewService(facts=route_facts),
-                              payload["route"], part=part, operations=operations,
-                              groups=groups)
+            plan = plan_route(
+                ProcessRoutePreviewService(facts=route_facts),
+                payload["route"],
+                part=part,
+                operations=operations,
+                groups=groups,
+            )
             return PreparedProcessChange(action, identity, operations, plan, plan.affected_groups, None)
         raw = scope.raw_facts()
         operations, groups = raw.operations, raw.groups
@@ -165,17 +175,29 @@ class WorkbenchProcessMutationService:
                     changes, operations, groups, include_issues=include_preview_details
                 )
                 _types, suppliers, capabilities = catalog
-                segments = _source_segments(changes, operations, lambda: default_catalog(
-                    suppliers, capabilities, references["WorkbenchOpTypePolicies"]))
+                segments = _source_segments(
+                    changes,
+                    operations,
+                    lambda: default_catalog(suppliers, capabilities, references["WorkbenchOpTypePolicies"]),
+                )
                 if include_preview_details:
-                    created_groups = [project_created_group(sequences, suppliers[supplier_id]["name"], total_us)
-                                      for sequences, supplier_id, total_us in segments]
+                    created_groups = [
+                        project_created_group(sequences, suppliers[supplier_id]["name"], total_us)
+                        for sequences, supplier_id, total_us in segments
+                    ]
                     if affected:
                         supplier_refs = {row["entity_key"]: row["ref"] for row in outsourcing.identities}
                         affected = join_group_suppliers(affected, suppliers, supplier_refs)
         return PreparedProcessChange(
-            action, identity, operations, changes, affected, auxiliary, segments,
-            affected_issues if include_preview_details else None, created_groups,
+            action,
+            identity,
+            operations,
+            changes,
+            affected,
+            auxiliary,
+            segments,
+            affected_issues if include_preview_details else None,
+            created_groups,
         )
 
     def apply_prepared(self, prepared, *, now: datetime):
@@ -185,12 +207,16 @@ class WorkbenchProcessMutationService:
             raise RuntimeError("工艺动作必须在外层BEGIN IMMEDIATE命令事务内执行。")
         identity, operations = prepared.identity, prepared.operations
         part_no = identity.entity_key
-        stage = prepared.action[:-len("_confirm")]
+        stage = prepared.action[: -len("_confirm")]
         if stage == "route":
             facts_changed = apply_route_plan(self.conn, part_no, prepared.changes, part_fields={})
         elif stage == "groups":
             plan = plan_groups_write(
-                part_no, prepared.changes, prepared.affected, operations, changes=prepared.auxiliary,
+                part_no,
+                prepared.changes,
+                prepared.affected,
+                operations,
+                changes=prepared.auxiliary,
             )
             facts_changed = plan is not None
             if plan is not None:

@@ -20,13 +20,21 @@ class ExecutionContextFactory(Protocol):
 
 
 def _old_plan_task_context():
-    return {"write_token": None, "expires_at": None, "capabilities": {"create": False},
-            "blocked_reasons": [{"code": "plan_not_writable", "message": "这条安排属于旧计划，不能在旧任务上新增报工。"}]}
+    return {
+        "write_token": None,
+        "expires_at": None,
+        "capabilities": {"create": False},
+        "blocked_reasons": [{"code": "plan_not_writable", "message": "这条安排属于旧计划，不能在旧任务上新增报工。"}],
+    }
 
 
 def _closed_out_task_context():
-    return {"write_token": None, "expires_at": None, "capabilities": {"create": False},
-            "blocked_reasons": [closed_out_reason("create")]}
+    return {
+        "write_token": None,
+        "expires_at": None,
+        "capabilities": {"create": False},
+        "blocked_reasons": [closed_out_reason("create")],
+    }
 
 
 _NOTHING_TO_SUPPLEMENT = {
@@ -36,8 +44,17 @@ _NOTHING_TO_SUPPLEMENT = {
 }
 
 
-def attach_context(projection: ExecutionProjection, factory: ExecutionContextFactory, snapshot, *, task_ref,
-                   histories, voids, closed_out: bool, writable: bool) -> Dict[str, Any]:
+def attach_context(
+    projection: ExecutionProjection,
+    factory: ExecutionContextFactory,
+    snapshot,
+    *,
+    task_ref,
+    histories,
+    voids,
+    closed_out: bool,
+    writable: bool,
+) -> Dict[str, Any]:
     """The public execution of ``task_ref``'s detail, one of the tasks of ``projection``'s operation: its
     ``history_view`` over the operation's ``histories`` and ``voids``, with the write contexts recording uses.
 
@@ -57,12 +74,16 @@ def attach_context(projection: ExecutionProjection, factory: ExecutionContextFac
         for report in public["reports"]:
             if report["remark"] == "":
                 context = issue_context(report["report_ref"], ["supplement", "correct"])
-                context.update(capabilities={**context["capabilities"], "report_void": False},
-                               blocked_reasons=[closed_out_reason("report_void")])
+                context.update(
+                    capabilities={**context["capabilities"], "report_void": False},
+                    blocked_reasons=[closed_out_reason("report_void")],
+                )
             else:
                 context = issue_context(report["report_ref"], ["correct"])
-                context.update(capabilities={**context["capabilities"], "supplement": False, "report_void": False},
-                               blocked_reasons=[closed_out_reason("report_void"), dict(_NOTHING_TO_SUPPLEMENT)])
+                context.update(
+                    capabilities={**context["capabilities"], "supplement": False, "report_void": False},
+                    blocked_reasons=[closed_out_reason("report_void"), dict(_NOTHING_TO_SUPPLEMENT)],
+                )
             report["write_context"] = context
         public["write_context"] = _closed_out_task_context()
         public["closed_out_maintenance"] = True

@@ -29,4 +29,3 @@ class OperatorRepository(BaseRepository):
 
     def delete(self, operator_id: str) -> None:
         self.execute("DELETE FROM Operators WHERE operator_id = ?", (operator_id,))
-

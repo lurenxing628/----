@@ -32,8 +32,9 @@ def reference(value):
         reject("这条记录已失效，请刷新后重新选择。")
 
 
-def validate_date_range(start: Optional[str], end: Optional[str], *, missing: str, invalid: str,
-                        order: str) -> Optional[Tuple[date, date]]:
+def validate_date_range(
+    start: Optional[str], end: Optional[str], *, missing: str, invalid: str, order: str
+) -> Optional[Tuple[date, date]]:
     """起止日期要么都不填（得到 None），要么都是 ``YYYY-MM-DD`` 且止日不早于起日（得到解析好的两天）。
 
     各入口给自己的提示：只填一头用 ``missing``，格式无效用 ``invalid``，止日早于起日用 ``order``。
@@ -90,9 +91,17 @@ class ReportScope:
         if self.focus not in FOCUSES:
             reject("分析范围或搜索文字无效。")
         invalid = "计划完工日期无效或结束早于开始。"
-        object.__setattr__(self, "finish_days", validate_date_range(
-            self.plan_finish_date_from, self.plan_finish_date_to,
-            missing="计划完工起止日期必须一起填写。", invalid=invalid, order=invalid))
+        object.__setattr__(
+            self,
+            "finish_days",
+            validate_date_range(
+                self.plan_finish_date_from,
+                self.plan_finish_date_to,
+                missing="计划完工起止日期必须一起填写。",
+                invalid=invalid,
+                order=invalid,
+            ),
+        )
 
     def with_plan_ref(self, plan_ref: str) -> ReportScope:
         if self.plan_ref == plan_ref:
@@ -100,11 +109,20 @@ class ReportScope:
         return copy_frozen_scope(self, plan_ref=plan_ref)
 
     def scope(self):
-        return {"kind": "execution_analysis", "source": self.source, "plan_ref": self.plan_ref,
-                "plan_finish_date_from": self.plan_finish_date_from, "plan_finish_date_to": self.plan_finish_date_to,
-                "batch_ref": self.batch_ref, "resource_type": self.resource_type, "resource_ref": self.resource_ref,
-                "actual_machine_ref": self.actual_machine_ref, "actual_operator_ref": self.actual_operator_ref,
-                "query": self.query, "focus": self.focus}
+        return {
+            "kind": "execution_analysis",
+            "source": self.source,
+            "plan_ref": self.plan_ref,
+            "plan_finish_date_from": self.plan_finish_date_from,
+            "plan_finish_date_to": self.plan_finish_date_to,
+            "batch_ref": self.batch_ref,
+            "resource_type": self.resource_type,
+            "resource_ref": self.resource_ref,
+            "actual_machine_ref": self.actual_machine_ref,
+            "actual_operator_ref": self.actual_operator_ref,
+            "query": self.query,
+            "focus": self.focus,
+        }
 
 
 # 现场分析范围的请求参数名；准入时派生的字段不是参数。
@@ -166,7 +184,10 @@ class ReportPage:
         pages = self._validate_pages(len(rows))
         ordered = self._sort_rows(rows, key_getter=key_getter)
         start = (self.number - 1) * self.size
-        return ordered[start:start + self.size], {
-            "number": self.number, "size": self.size, "total": len(rows), "pages": pages,
+        return ordered[start : start + self.size], {
+            "number": self.number,
+            "size": self.size,
+            "total": len(rows),
+            "pages": pages,
             "sort": [{"field": self.sort, "direction": self.direction}],
         }

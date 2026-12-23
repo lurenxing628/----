@@ -35,7 +35,9 @@ class HourTotals:
 
 
 def _corrupt() -> NoReturn:
-    raise WorkbenchCommandRejected("storage_failure", "保存的报工工时已损坏，请核对报工数据；仍不行请联系维护人员。", 500)
+    raise WorkbenchCommandRejected(
+        "storage_failure", "保存的报工工时已损坏，请核对报工数据；仍不行请联系维护人员。", 500
+    )
 
 
 def hours_text(value: Hours) -> str:

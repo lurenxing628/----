@@ -109,9 +109,19 @@ class PlanReadScope:
         object.__setattr__(self, "window", request_window(self.range_start, self.range_end))
 
     def scope(self):
-        return {"source": "production", "kind": "plan_workspace", "plan_ref": self.plan_ref,
-                "range_start": self.range_start, "range_end": self.range_end}
+        return {
+            "source": "production",
+            "kind": "plan_workspace",
+            "plan_ref": self.plan_ref,
+            "range_start": self.range_start,
+            "range_end": self.range_end,
+        }
 
     def time_scope(self, span):
-        return {"range_start": self.range_start or span["start"], "range_end": self.range_end or span["end"],
-                "selection": "overlap", "boundary": "half_open", "time_basis": "factory_local"}
+        return {
+            "range_start": self.range_start or span["start"],
+            "range_end": self.range_end or span["end"],
+            "selection": "overlap",
+            "boundary": "half_open",
+            "time_basis": "factory_local",
+        }

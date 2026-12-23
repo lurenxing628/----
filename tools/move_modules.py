@@ -74,8 +74,13 @@ def base_of(module: str) -> str:
 
 
 class Plan:
-    def __init__(self, root: Path, moves: Dict[str, str], globs: Optional[Dict[str, List[str]]],
-                 redirects: Optional[Dict[str, str]]):
+    def __init__(
+        self,
+        root: Path,
+        moves: Dict[str, str],
+        globs: Optional[Dict[str, List[str]]],
+        redirects: Optional[Dict[str, str]],
+    ):
         self.root = root
         self.moves = dict(moves)
         self.redirects = dict(redirects or {})
@@ -120,7 +125,9 @@ class Plan:
         seen = []
         for new in self.moves.values():
             package = parent_of(new)
-            while package and package not in seen and not (self.root / package.replace(".", "/") / "__init__.py").exists():
+            while (
+                package and package not in seen and not (self.root / package.replace(".", "/") / "__init__.py").exists()
+            ):
                 seen.append(package)
                 package = parent_of(package)
         return sorted(seen)
@@ -131,7 +138,7 @@ def render_from(module: str, package: str) -> str:
     if module == package:
         return "."
     if package and module.startswith(package + "."):
-        return "." + module[len(package) + 1:]
+        return "." + module[len(package) + 1 :]
     return module
 
 
@@ -170,8 +177,12 @@ class ImportRewriter:
                 kept.append(render_alias(alias.name, alias.asname))
                 continue
             local = alias.asname or alias.name
-            out.append("from " + render_from(parent_of(child), self.new_package) + " import "
-                       + render_alias(base_of(child), local))
+            out.append(
+                "from "
+                + render_from(parent_of(child), self.new_package)
+                + " import "
+                + render_alias(base_of(child), local)
+            )
         if kept:
             out.insert(0, "from " + render_from(absolute, self.new_package) + " import " + ", ".join(kept))
         return out
@@ -215,8 +226,8 @@ def rewrite_imports(source: str, rewriter: ImportRewriter, where: str) -> Tuple[
         if rendered is None:
             continue
         first, last = lines[node.lineno - 1], lines[node.end_lineno - 1]
-        indent = first[:len(first) - len(first.lstrip())]
-        tail = last[node.end_col_offset:].strip()
+        indent = first[: len(first) - len(first.lstrip())]
+        tail = last[node.end_col_offset :].strip()
         if tail and not tail.startswith("#"):
             raise SystemExit(where + ":" + str(node.lineno) + "：导入语句后面还有别的代码，请先手工拆开")
         text = eol.join(indent + line for line in rendered)
@@ -225,9 +236,16 @@ def rewrite_imports(source: str, rewriter: ImportRewriter, where: str) -> Tuple[
         edits.append((node.lineno, node.end_lineno, text + eol))
     notes = []
     for start, end, text in sorted(edits, reverse=True):
-        notes.append(where + ":" + str(start) + " " + "".join(lines[start - 1:end]).strip().replace("\n", " ⏎ ")
-                     + "  →  " + text.strip().replace("\n", " ⏎ "))
-        lines[start - 1:end] = [text]
+        notes.append(
+            where
+            + ":"
+            + str(start)
+            + " "
+            + "".join(lines[start - 1 : end]).strip().replace("\n", " ⏎ ")
+            + "  →  "
+            + text.strip().replace("\n", " ⏎ ")
+        )
+        lines[start - 1 : end] = [text]
     return "".join(lines), notes
 
 
@@ -275,10 +293,13 @@ class StringRewriter:
         self.dotted = {old: new for old, new in ordered}
         self.dotted_pattern = re.compile(r"(?<![\w.])(?:" + "|".join(re.escape(old) for old, _ in ordered) + r")(?!\w)")
         self.paths = {rel_path(old): rel_path(new) for old, new in ordered}
-        self.paths_pattern = re.compile(r"(?<![\w/])(?:" + "|".join(re.escape(rel_path(old)) for old, _ in ordered) + r")(?!\w)")
+        self.paths_pattern = re.compile(
+            r"(?<![\w/])(?:" + "|".join(re.escape(rel_path(old)) for old, _ in ordered) + r")(?!\w)"
+        )
         self.moved_paths = {rel_path(old): rel_path(new) for old, new in ordered}
-        self.package_dirs = sorted({parent_of(old).replace(".", "/") for old in plan.rewrites()}
-                                   | {parent_of(old) for old in plan.rewrites()})
+        self.package_dirs = sorted(
+            {parent_of(old).replace(".", "/") for old in plan.rewrites()} | {parent_of(old) for old in plan.rewrites()}
+        )
         self.globs = plan.globs
 
     def apply(self, source: str, where: str) -> Tuple[str, List[str], List[str], List[str]]:
@@ -290,7 +311,12 @@ class StringRewriter:
             location = where + ":" + str(position[0])
             new_text = self._glob_literal(text)
             if new_text is not None and position not in sequence_starts:
-                blocked.append(location + " glob 字面量 " + text + " 不是 list/tuple 的元素，替换成多个字面量会改变语义，请手工改写")
+                blocked.append(
+                    location
+                    + " glob 字面量 "
+                    + text
+                    + " 不是 list/tuple 的元素，替换成多个字面量会改变语义，请手工改写"
+                )
                 new_text = None
             if new_text is None:
                 new_text = self.dotted_pattern.sub(lambda m: self.dotted[m.group(0)], text)
@@ -354,8 +380,10 @@ def run(plan: Plan, apply: bool) -> int:
     for note in all_notes:
         print(note)
     packages = plan.new_packages()
-    print(f"\n改写 {len(changed)} 个文件，{len(all_notes)} 处引用；搬 {len(plan.moves)} 个模块，"
-          f"退役 {len(plan.redirects)} 个垫片，新建 {len(packages)} 个包：{', '.join(packages)}")
+    print(
+        f"\n改写 {len(changed)} 个文件，{len(all_notes)} 处引用；搬 {len(plan.moves)} 个模块，"
+        f"退役 {len(plan.redirects)} 个垫片，新建 {len(packages)} 个包：{', '.join(packages)}"
+    )
     if all_warnings:
         print("\n需要人工确认：")
         for warning in all_warnings:
@@ -391,8 +419,11 @@ def run(plan: Plan, apply: bool) -> int:
         with destination.open("w", encoding="utf-8", newline="") as handle:
             handle.write(text)
         touched.append(str(destination.relative_to(root)))
-    ruff = subprocess.run([sys.executable, "-m", "ruff", "check", "--fix", "--select", "I", "--quiet"]
-                          + sorted(set(touched) | set(moved_paths)), cwd=str(root))
+    ruff = subprocess.run(
+        [sys.executable, "-m", "ruff", "check", "--fix", "--select", "I", "--quiet"]
+        + sorted(set(touched) | set(moved_paths)),
+        cwd=str(root),
+    )
     if ruff.returncode != 0:
         print("ruff 导入排序返回非零，请检查上面的输出")
     print(f"\n已执行：git mv {len(plan.moves)} 个模块，git rm {len(plan.redirects)} 个垫片，写回 {len(changed)} 个文件")

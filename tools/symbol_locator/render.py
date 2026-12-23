@@ -2,6 +2,7 @@
 
 每个 render_* 既打印结果又返回进程退出码(0 命中 / 1 未找到/未解析)。
 """
+
 from __future__ import annotations
 
 import difflib
@@ -54,16 +55,26 @@ def render_whereis(name: str, index: StaticIndex, repo_root: str, as_json: bool 
 
 def _render_whereis_at(name: str, at: object, index: StaticIndex, repo_root: str, as_json: bool) -> int:
     from . import jedi_resolver
+
     file_rel, line = at
     hits = jedi_resolver.resolve_at(file_rel, line, name, repo_root)
     if hits is None:
         reason = "missing_jedi" if not jedi_resolver.available() else "callpoint_not_resolved"
         if as_json:
-            print(_json.dumps(
-                {"symbol": name, "at": f"{file_rel}:{line}", "engine": "jedi",
-                 "degraded": True, "reason": reason,
-                 "matches": _whereis_matches(index.lookup_name(name), index)},
-                ensure_ascii=False, indent=2))
+            print(
+                _json.dumps(
+                    {
+                        "symbol": name,
+                        "at": f"{file_rel}:{line}",
+                        "engine": "jedi",
+                        "degraded": True,
+                        "reason": reason,
+                        "matches": _whereis_matches(index.lookup_name(name), index),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
             return 0
         if not jedi_resolver.available():
             print("(jedi 不可用,降级到静态结果;在工具解释器装 jedi 可启用精确消歧)")
@@ -71,10 +82,17 @@ def _render_whereis_at(name: str, at: object, index: StaticIndex, repo_root: str
             print(f"(在 {file_rel}:{line} 未定位到 {name!r} 的调用点,降级到静态结果)")
         return render_whereis(name, index, repo_root, as_json=as_json)
     if as_json:
-        print(_json.dumps(
-            {"symbol": name, "at": f"{file_rel}:{line}",
-             "resolved": [{"rel": r, "line": line_no, "full_name": fn} for r, line_no, fn in hits]},
-            ensure_ascii=False, indent=2))
+        print(
+            _json.dumps(
+                {
+                    "symbol": name,
+                    "at": f"{file_rel}:{line}",
+                    "resolved": [{"rel": r, "line": line_no, "full_name": fn} for r, line_no, fn in hits],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
         return 0 if hits else 1
     if not hits:
         print(f"jedi 在 {file_rel}:{line} 未解析到 {name!r} 的定义")
@@ -106,8 +124,7 @@ def render_relation(
             dynamic = index.dynamic_count(k)
         payload[k] = {"related": related, "ambiguous": ambiguous, "dynamic": dynamic}
     if as_json:
-        print(_json.dumps({"symbol": name, "direction": direction, "result": payload},
-                          ensure_ascii=False, indent=2))
+        print(_json.dumps({"symbol": name, "direction": direction, "result": payload}, ensure_ascii=False, indent=2))
         return 0
     verb = "谁调用" if direction == "callers" else "调用了谁"
     for k, data in payload.items():
@@ -124,22 +141,25 @@ def render_relation(
 
 def _render_deep_relation(name: str, index: object, direction: str, repo_root: str, as_json: bool) -> int:
     from . import scip_deep
+
     try:
         payload = scip_deep.query(name, direction, index, repo_root)
     except scip_deep.ScipUnavailable as exc:
         if as_json:
-            print(_json.dumps(
-                {
-                    "symbol": name,
-                    "direction": direction,
-                    "engine": "scip",
-                    "error": exc.code,
-                    "message": exc.message,
-                    "hints": exc.hints,
-                },
-                ensure_ascii=False,
-                indent=2,
-            ))
+            print(
+                _json.dumps(
+                    {
+                        "symbol": name,
+                        "direction": direction,
+                        "engine": "scip",
+                        "error": exc.code,
+                        "message": exc.message,
+                        "hints": exc.hints,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
         else:
             print(f"[scip 深度查询不可用] {exc.message}")
             for hint in exc.hints:
@@ -183,8 +203,7 @@ def _print_blindspots(data: Dict, direction: str) -> None:
 def _not_found(name: str, index: StaticIndex, as_json: bool) -> int:
     near = difflib.get_close_matches(name, index.all_names(), n=5, cutoff=0.6)
     if as_json:
-        print(_json.dumps({"symbol": name, "error": "not_found", "suggestions": near},
-                          ensure_ascii=False))
+        print(_json.dumps({"symbol": name, "error": "not_found", "suggestions": near}, ensure_ascii=False))
     else:
         print(f"未找到函数 {name!r}")
         if near:
@@ -196,9 +215,15 @@ def _whereis_matches(keys: List[str], index: StaticIndex) -> List[Dict]:
     matches = []
     for key in keys:
         info = index.info(key)
-        matches.append({
-            "key": key, "rel": info["rel"], "line": info["line"],
-            "end": info.get("end"), "cls": info.get("cls"),
-            "fan_in": info.get("fan_in", 0), "fan_out": info.get("fan_out", 0),
-        })
+        matches.append(
+            {
+                "key": key,
+                "rel": info["rel"],
+                "line": info["line"],
+                "end": info.get("end"),
+                "cls": info.get("cls"),
+                "fan_in": info.get("fan_in", 0),
+                "fan_out": info.get("fan_out", 0),
+            }
+        )
     return matches

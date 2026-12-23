@@ -14,7 +14,11 @@ from .method import CalibrationSuggestion
 #: 模板工序归属还没确认（存储为空）时，校准行的来源记作 unknown。
 SOURCE_LABELS = {**SOURCE_TYPE_LABELS, "unknown": "未确认"}
 #: 各列缺值时格子里写的字，页面表格、筛选框与下载共用；其余列的值总有，缺值词用不到，按造格函数的默认“未知”。
-MISSING_LABELS = {"old_unit_hours": "未填写", "suggested_unit_hours": "暂无建议", "absolute_deviation_percent": "未计算"}
+MISSING_LABELS = {
+    "old_unit_hours": "未填写",
+    "suggested_unit_hours": "暂无建议",
+    "absolute_deviation_percent": "未计算",
+}
 
 
 def column_cell(row: CalibrationSuggestion, column: str) -> TableCell:

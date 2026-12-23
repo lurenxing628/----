@@ -183,9 +183,11 @@ def unplanned_reason(
         return {"code": "candidate_operation_unscheduled", "message": "这个候选方案没有给这道工序排时间。"}
     issues = row["issues"]
     material_wait = any(issue["code"] in DEFERRED_OPERATION_REASON_VALUES for issue in issues)
-    return {"code": "input_operation_skipped",
-            "message": ("缺料未安排：" if material_wait else "排产时未安排：") + "；".join(
-                issue["message"] for issue in issues)}
+    return {
+        "code": "input_operation_skipped",
+        "message": ("缺料未安排：" if material_wait else "排产时未安排：")
+        + "；".join(issue["message"] for issue in issues),
+    }
 
 
 def unplanned_projection(

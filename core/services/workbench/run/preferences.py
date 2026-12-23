@@ -54,9 +54,13 @@ class SchedulingPreferencesService:
                 return WorkbenchCommandOutcome("unchanged", {"input": target, "audit_persisted": False})
             self.repo.set(SCHEDULING_PREFERENCES_KEY, canonical_json({"version": 1, "input": target}))
             OperationLogger(self.conn, self.logger).info(
-                module="scheduling", action="workbench_scheduling_preferences_save", target_type="system_config",
+                module="scheduling",
+                action="workbench_scheduling_preferences_save",
+                target_type="system_config",
                 target_id=SCHEDULING_PREFERENCES_KEY,
-                detail={"before": raw_before, "after": target}, raise_on_fail=True)
+                detail={"before": raw_before, "after": target},
+                raise_on_fail=True,
+            )
             return WorkbenchCommandOutcome("committed", {"input": target, "audit_persisted": True})
 
         return WorkbenchCommandService(self.conn, self.logger).execute(

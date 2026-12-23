@@ -2,6 +2,7 @@
 
 Files are only downloaded, checked and copied; nothing from the kit is installed or executed.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -23,8 +24,13 @@ def load_manifest(path: Path = MANIFEST) -> list:
     seen = set()
     for entry in data["files"]:
         relative = PurePosixPath(entry["path"])
-        if (relative.is_absolute() or ".." in relative.parts or "\\" in entry["path"]
-                or ":" in entry["path"] or entry["path"] in seen):
+        if (
+            relative.is_absolute()
+            or ".." in relative.parts
+            or "\\" in entry["path"]
+            or ":" in entry["path"]
+            or entry["path"] in seen
+        ):
             raise ValueError("Unsafe or duplicate artifact path: " + entry["path"])
         if not entry["url"].startswith("https://") or entry["size"] <= 0:
             raise ValueError("Invalid artifact metadata: " + entry["path"])

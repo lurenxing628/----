@@ -72,28 +72,46 @@ def part_read(ref, token, binding: Optional[ReadBinding], *, need_state: bool = 
     reader = WorkbenchProcessQueryService(g.db, current_app.logger, part_ref=ref)
     with reader.read_snapshot() as scope:
         state = "" if binding is None and not need_state else scope.state_fingerprint()
-        snapshot = None if binding is None else rebind_read_snapshot(part_read_scope(ref), state, token, binding=binding)
+        snapshot = (
+            None if binding is None else rebind_read_snapshot(part_read_scope(ref), state, token, binding=binding)
+        )
         yield PartRead(scope, state, scope.identity_of(ref), snapshot)
 
 
 def _list_query():
     allowed = {"query", "stage", "page", "size", "sort", "direction", "snapshot_ref", "column_filters"}
-    single_value_arguments(allowed, message="工艺列表的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。")
+    single_value_arguments(
+        allowed, message="工艺列表的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。"
+    )
     values = {}
     for key, default in (("page", "1"), ("size", "20")):
         text = request.args.get(key, default)
         if re.fullmatch(r"[1-9][0-9]{0,6}", text) is None:
-            raise WorkbenchCommandRejected("invalid_input", "页码或每页条数填写不对，列表没有变化。请回到第 1 页重新查询。", 400)
+            raise WorkbenchCommandRejected(
+                "invalid_input", "页码或每页条数填写不对，列表没有变化。请回到第 1 页重新查询。", 400
+            )
         values[key] = int(text)
     # Both HTTP spellings stay accepted: sort=<column>&direction=<asc|desc>, or a JSON list of sort keys.
     unreadable = rejecter("排序或筛选内容读不出来，当前筛选没有变化。请点「清除筛选」后重新选择。")
     duplicate = rejecter(DUPLICATE_QUERY_MESSAGE)
     ordering = request.args.get("sort", "business_code")
-    sort = load_strict_json(ordering, on_malformed=unreadable, on_duplicate=duplicate) if ordering.lstrip().startswith("[") else ordering
-    filters = load_strict_json(request.args.get("column_filters", "{}"), on_malformed=unreadable, on_duplicate=duplicate)
-    return ProcessTablePageRequest(query=request.args.get("query", ""), stage=request.args.get("stage") or None,
-                                   number=values["page"], size=values["size"], sort=sort,
-                                   direction=request.args.get("direction", "asc"), column_filters=filters)
+    sort = (
+        load_strict_json(ordering, on_malformed=unreadable, on_duplicate=duplicate)
+        if ordering.lstrip().startswith("[")
+        else ordering
+    )
+    filters = load_strict_json(
+        request.args.get("column_filters", "{}"), on_malformed=unreadable, on_duplicate=duplicate
+    )
+    return ProcessTablePageRequest(
+        query=request.args.get("query", ""),
+        stage=request.args.get("stage") or None,
+        number=values["page"],
+        size=values["size"],
+        sort=sort,
+        direction=request.args.get("direction", "asc"),
+        column_filters=filters,
+    )
 
 
 @api_endpoint
@@ -122,15 +140,20 @@ def process_detail(ref):
     binding = admit_part_read(ref, token, bound=token is not None)
     with part_read(ref, token, binding) as read:
         # A bound read keeps its snapshot and as_of; only a fresh read takes the clock and issues one.
-        snapshot = read.snapshot if binding is not None else bind_read_snapshot(
-            part_read_scope(ref), read.state, as_of=current_snapshot_time())
+        snapshot = (
+            read.snapshot
+            if binding is not None
+            else bind_read_snapshot(part_read_scope(ref), read.state, as_of=current_snapshot_time())
+        )
         data = read.scope.resolved_detail()
         if data["workflow"]["source"]["state"] == "confirmed":
             data["write_context"] = issue_write_context(ref, ["process.hours_confirm"], read.state)
     return query_success(data, snapshot)
 
 
-@worded_read_endpoint("工艺预检没有完成，路线没有保存，模板也没有改动。请刷新重试；仍不行请联系维护人员，并告知下方编号。")
+@worded_read_endpoint(
+    "工艺预检没有完成，路线没有保存，模板也没有改动。请刷新重试；仍不行请联系维护人员，并告知下方编号。"
+)
 def process_route_preview(ref):
     """A body that names ``snapshot_ref`` previews against that detail read, a ``null`` one included (always
     stale); a body without the key, such as sample injection's preview of a part it just created, binds none.

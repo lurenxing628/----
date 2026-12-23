@@ -11,9 +11,7 @@ from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_execution import ExecutionProjection, OperationOpenPause
 from data.repositories.operation_execution_progress_repo import OperationExecutionProgressRepository
 
-PINNED_REOPEN_MESSAGE = (
-    "撤销或更正这笔报工后该工序将恢复暂停让机，但所在批次已钉死；请先解除批次钉死后再操作。"
-)
+PINNED_REOPEN_MESSAGE = "撤销或更正这笔报工后该工序将恢复暂停让机，但所在批次已钉死；请先解除批次钉死后再操作。"
 _RESUMABLE_CLOSED_KINDS = (
     ExecutionPauseClosedKind.RESUMED.value,
     ExecutionPauseClosedKind.COMPLETED.value,
@@ -34,11 +32,7 @@ class OperationPauseSettlement:
 
     @property
     def has_writes(self) -> bool:
-        return (
-            self.close_pause_ref is not None
-            or self.reopen_pause_ref is not None
-            or self.clear_finish_estimate
-        )
+        return self.close_pause_ref is not None or self.reopen_pause_ref is not None or self.clear_finish_estimate
 
 
 @dataclass(frozen=True)
@@ -77,10 +71,7 @@ def settle_operation_pause(
         paused_at = latest_pause["paused_at"]
         closed_kind = latest_pause["closed_kind"]
         if closed_kind is None:
-            if any(
-                report.actual_start is not None and report.actual_start >= paused_at
-                for report in after.reports
-            ):
+            if any(report.actual_start is not None and report.actual_start >= paused_at for report in after.reports):
                 close_pause_ref = latest_pause["pause_ref"]
                 close_kind = (
                     ExecutionPauseClosedKind.COMPLETED.value
@@ -91,16 +82,13 @@ def settle_operation_pause(
                 after_open_pause = _open_pause_dto(latest_pause)
         elif closed_kind in _RESUMABLE_CLOSED_KINDS:
             if not any(
-                report.actual_start is not None and report.actual_start >= paused_at
-                for report in after.reports
+                report.actual_start is not None and report.actual_start >= paused_at for report in after.reports
             ):
                 reopen_pause_ref = latest_pause["pause_ref"]
                 after_open_pause = _open_pause_dto(latest_pause)
 
     estimate = after.finish_estimate
-    clear_estimate = estimate is not None and (
-        after.execution_state == "complete" or reopen_pause_ref is not None
-    )
+    clear_estimate = estimate is not None and (after.execution_state == "complete" or reopen_pause_ref is not None)
     return OperationPauseSettlement(
         operation_ref=after.operation_ref,
         close_pause_ref=close_pause_ref,
@@ -126,10 +114,7 @@ def apply_settlement_to_projection(
     after: ExecutionProjection, settlement: OperationPauseSettlement
 ) -> ExecutionProjection:
     """将纯结算得到的 ``open_pause`` 与 ``finish_estimate`` 投影到预览 ``after``。"""
-    if (
-        settlement.after_open_pause == after.open_pause
-        and settlement.after_finish_estimate == after.finish_estimate
-    ):
+    if settlement.after_open_pause == after.open_pause and settlement.after_finish_estimate == after.finish_estimate:
         return after
     return replace(
         after,
@@ -161,9 +146,7 @@ def settle_batch_pauses(
             by_op[op_ref] = item
 
     if reopen_ops:
-        reopen_batch_ids = tuple(
-            dict.fromkeys(facts["operations"][op_ref]["batch_id"] for op_ref in reopen_ops)
-        )
+        reopen_batch_ids = tuple(dict.fromkeys(facts["operations"][op_ref]["batch_id"] for op_ref in reopen_ops))
         pinned_batches = pinned_batch_ids(reopen_batch_ids)
         if pinned_batches:
             for op_ref in reopen_ops:

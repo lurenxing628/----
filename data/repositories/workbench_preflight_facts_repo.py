@@ -16,17 +16,24 @@ _VERSIONS = "version IN " + _VERSION_LIST
 _REQUIREMENTS = 'requirement_id IN (SELECT id FROM "BatchMaterials" WHERE batch_id IN ' + _BATCHES + ")"
 # 非批次身份按种类范围读有效行：钉住只含有效行的唯一部分索引 (kind, entity_key) WHERE active = 1；否则优化器会顺
 # (kind, active) 索引扫进全部已失效的历史身份。
-_ACTIVE_REF = 'SELECT rowid FROM "WorkbenchEntityRefs" INDEXED BY idx_workbench_refs_active_key WHERE active = 1 AND kind '
+_ACTIVE_REF = (
+    'SELECT rowid FROM "WorkbenchEntityRefs" INDEXED BY idx_workbench_refs_active_key WHERE active = 1 AND kind '
+)
 # 批次身份按批次号逐个点查有效身份的唯一索引 (kind, entity_key)，不顺 (kind, active) 扫全部批次身份。
-_BATCH_REFS = ('SELECT r.rowid FROM json_each(:batch_ids) j CROSS JOIN "WorkbenchEntityRefs" r'
-               " WHERE r.kind = 'batch' AND r.entity_key = j.value AND r.active = 1")
+_BATCH_REFS = (
+    'SELECT r.rowid FROM json_each(:batch_ids) j CROSS JOIN "WorkbenchEntityRefs" r'
+    " WHERE r.kind = 'batch' AND r.entity_key = j.value AND r.active = 1"
+)
 # 闭包正式版本批次头点名的批次身份（含已删除批次的失效身份），按永久编号主键点查。
-_VERSION_BATCH_REFS = ('SELECT r.rowid FROM "ScheduleVersionBatches" v CROSS JOIN "WorkbenchEntityRefs" r'
-                       " ON r.ref = v.batch_ref WHERE v." + _VERSIONS)
+_VERSION_BATCH_REFS = (
+    'SELECT r.rowid FROM "ScheduleVersionBatches" v CROSS JOIN "WorkbenchEntityRefs" r'
+    " ON r.ref = v.batch_ref WHERE v." + _VERSIONS
+)
 # 闭包正式版本排程行与待料工序点名的工序身份（含已删除工序的失效身份），按永久编号主键点查。
 _VERSION_OPERATION_REFS = (
     'SELECT p.rowid FROM "Schedule" s CROSS JOIN "WorkbenchPlanSourceRefs" p ON p.ref = s.operation_ref'
-    " WHERE s." + _VERSIONS
+    " WHERE s."
+    + _VERSIONS
     + ' UNION ALL SELECT p.rowid FROM "ScheduleDeferredOperations" d CROSS JOIN "WorkbenchPlanSourceRefs" p'
     " ON p.ref = d.operation_ref WHERE d." + _VERSIONS
 )
@@ -48,19 +55,26 @@ SCOPED_TABLE_PREDICATES: Dict[str, str] = {
     "BatchOperations": "batch_id IN " + _BATCHES,
     "BatchExternalContexts": 'operation_id IN (SELECT id FROM "BatchOperations" WHERE batch_id IN ' + _BATCHES + ")",
     "WorkbenchPlanSourceRefs": 'rowid IN (SELECT rowid FROM "WorkbenchPlanSourceRefs" WHERE active = 1 AND source_key IN'
-                               ' (SELECT CAST(id AS TEXT) FROM "BatchOperations" WHERE batch_id IN ' + _BATCHES + ")"
-                               " UNION ALL " + _VERSION_OPERATION_REFS + ")",
+    ' (SELECT CAST(id AS TEXT) FROM "BatchOperations" WHERE batch_id IN ' + _BATCHES + ")"
+    " UNION ALL " + _VERSION_OPERATION_REFS + ")",
     "BatchMaterials": "batch_id IN " + _BATCHES,
     "BatchMaterialStages": _REQUIREMENTS,
     "BatchMaterialArrivals": _REQUIREMENTS,
-    "WorkbenchEntityRefs": "rowid IN (" + _ACTIVE_REF + "< 'batch' UNION ALL " + _ACTIVE_REF + "> 'batch' UNION ALL "
-                           + _BATCH_REFS + " UNION ALL " + _VERSION_BATCH_REFS + ")",
+    "WorkbenchEntityRefs": "rowid IN ("
+    + _ACTIVE_REF
+    + "< 'batch' UNION ALL "
+    + _ACTIVE_REF
+    + "> 'batch' UNION ALL "
+    + _BATCH_REFS
+    + " UNION ALL "
+    + _VERSION_BATCH_REFS
+    + ")",
 }
 
 # 所选批次与闭包正式版本批次头的身份都按永久编号主键点查（种类、有效标记加一元 + 不参与选索引），取有效身份的
 # 当前批次号：已删除批次不再展开活表。
 _ACTIVE_BATCHES_SQL = (
-    "SELECT entity_key FROM \"WorkbenchEntityRefs\" WHERE ref IN (SELECT value FROM json_each(:refs))"
+    'SELECT entity_key FROM "WorkbenchEntityRefs" WHERE ref IN (SELECT value FROM json_each(:refs))'
     " AND +kind = 'batch' AND +active = 1"
     " UNION " + LIVE_VERSION_BATCH_IDS_SQL + "IN " + _VERSION_LIST
 )
@@ -137,8 +151,12 @@ class WorkbenchPreflightFactsRepository(BaseRepository):
         spec = self.tables[name]
         where, params = self._capture_predicate(name, scope)
         columns = spec.columns
-        return [dict(zip(columns, row)) for row in self.execute(
-            "SELECT " + spec.projection + " FROM " + _quote(name) + where + " ORDER BY rowid", params)]
+        return [
+            dict(zip(columns, row))
+            for row in self.execute(
+                "SELECT " + spec.projection + " FROM " + _quote(name) + where + " ORDER BY rowid", params
+            )
+        ]
 
     def _capture_predicate(self, name, scope):
         if scope is not None and name in SCOPED_TABLE_PREDICATES:

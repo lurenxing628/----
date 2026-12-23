@@ -136,9 +136,10 @@ def merged_group_batch_ids(
 ) -> FrozenSet[str]:
     """``batch_ids`` 里有至少两名成员的合并外协组的批次：合并外协周期分裂（``split_merged_external_cycles``）只可能
     落在它们上面，它比较的成员是这里成员中有报工端点的那些。"""
-    sizes = Counter(identity for identity, _op in _merged_external_members(
-        operations, context_verdicts, batches_by_id, batch_ids=batch_ids
-    ))
+    sizes = Counter(
+        identity
+        for identity, _op in _merged_external_members(operations, context_verdicts, batches_by_id, batch_ids=batch_ids)
+    )
     return frozenset(batch_id for (batch_id, _group_ref, _piece_id), size in sizes.items() if size >= 2)
 
 
@@ -159,7 +160,9 @@ def split_merged_external_cycles(
     冲突；部分报工（started/partial）的已知 ``first_actual_start`` 参与比较，但单笔结束时间不视为整道工序
     ``confirmed_finish``。
     """
-    grouped: Dict[Tuple[str, str, Optional[str]], List[Tuple[int, int, Optional[str], Optional[str]]]] = defaultdict(list)
+    grouped: Dict[Tuple[str, str, Optional[str]], List[Tuple[int, int, Optional[str], Optional[str]]]] = defaultdict(
+        list
+    )
     for identity, op in _merged_external_members(operations, context_verdicts, batches_by_id, batch_ids=batch_ids):
         endpoints = _projection_endpoints(projections[operation_refs[op["id"]]])
         if endpoints is None:
@@ -212,8 +215,7 @@ def execution_records_closed_out(
 def batch_execution_complete(batch_projections: Sequence[ExecutionProjection]) -> bool:
     """批次至少有一道工序，且每道工序台账完工、数据质量不是无效。"""
     return bool(batch_projections) and all(
-        _record_complete(projection.execution_state, projection.data_quality)
-        for projection in batch_projections
+        _record_complete(projection.execution_state, projection.data_quality) for projection in batch_projections
     )
 
 
@@ -245,11 +247,7 @@ def closeout_operation_refs(
     operation_refs: Mapping[int, str],
 ) -> Set[str]:
     """结案闭包内全部工序的永久引用集合。"""
-    return {
-        operation_refs[op_id]
-        for op_ids in closeout_by_batch.values()
-        for op_id in op_ids
-    }
+    return {operation_refs[op_id] for op_ids in closeout_by_batch.values() for op_id in op_ids}
 
 
 def exited_plan_batch_ids(
@@ -302,14 +300,10 @@ def closed_out_disposition_ids(
     if not candidate_batches:
         return frozenset(), frozenset()
     operation_refs = {
-        row["op_id"]: row["operation_ref"]
-        for batch_id in candidate_batches
-        for row in by_batch[batch_id]
+        row["op_id"]: row["operation_ref"] for batch_id in candidate_batches for row in by_batch[batch_id]
     }
     projections = {
-        row["operation_ref"]: row["execution"]
-        for batch_id in candidate_batches
-        for row in by_batch[batch_id]
+        row["operation_ref"]: row["execution"] for batch_id in candidate_batches for row in by_batch[batch_id]
     }
     split_batches = {
         split.batch_id
@@ -323,11 +317,7 @@ def closed_out_disposition_ids(
         )
     }
     closed_batches = candidate_batches - split_batches
-    closed_ops = frozenset(
-        row["op_id"]
-        for batch_id in closed_batches
-        for row in by_batch[batch_id]
-    )
+    closed_ops = frozenset(row["op_id"] for batch_id in closed_batches for row in by_batch[batch_id])
     return closed_batches, closed_ops
 
 
@@ -418,8 +408,7 @@ def official_scope(
     closed_out = already_exited | frozenset(
         batch_id
         for batch_id in candidate_batch_ids
-        if batch_id not in split_batch_ids
-        and is_batch_closed_out_at(projections_by_batch[batch_id], window_start)
+        if batch_id not in split_batch_ids and is_batch_closed_out_at(projections_by_batch[batch_id], window_start)
     )
     return OfficialScopeResult(
         closed_out_batch_ids=closed_out,

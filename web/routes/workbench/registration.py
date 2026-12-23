@@ -76,4 +76,3 @@ register_trial_adoption_routes(bp)
 register_trial_adoption_history_routes(bp)
 
 __all__ = ["bp"]
-

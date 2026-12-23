@@ -34,9 +34,7 @@ def encode_export_row(columns, row, number, file_format):
         raise file_error("行数超过 XLSX 单表 1048576 行上限（算上表头）。请改用 CSV 导出。", number)
     # An empty string is a blank cell, just as it is in an uploaded template.
     return [
-        export_value(row[field], field, number, file_format)
-        if field in row and row[field] != ""
-        else None
+        export_value(row[field], field, number, file_format) if field in row and row[field] != "" else None
         for field in columns
     ]
 

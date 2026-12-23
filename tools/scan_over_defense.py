@@ -141,8 +141,12 @@ def _reflect_hit(rel_path: str, call: ast.Call, imported: Set[str]) -> Optional[
 
 
 def _strip_docstring(body: List[ast.stmt]) -> List[ast.stmt]:
-    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) \
-            and isinstance(body[0].value.value, str):
+    if (
+        body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
         return body[1:]
     return body
 
@@ -164,8 +168,11 @@ def _assigned_names(stmt: Union[ast.Assign, ast.AnnAssign]) -> Set[str]:
 
 def _param_overwritten(rel_path: str, fn: FuncNode, cls: Optional[ast.ClassDef]) -> List[Hit]:
     args = fn.args
-    params = [arg.arg for arg in list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs)
-              if arg.arg not in ("self", "cls")]
+    params = [
+        arg.arg
+        for arg in list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs)
+        if arg.arg not in ("self", "cls")
+    ]
     if not params:
         return []
     body = _strip_docstring(fn.body)
@@ -175,8 +182,12 @@ def _param_overwritten(rel_path: str, fn: FuncNode, cls: Optional[ast.ClassDef])
         for stmt, names in zip(body, stmt_names):
             if param not in names:
                 continue
-            if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is not None \
-                    and param in _assigned_names(stmt) and param not in _names_in(stmt.value):
+            if (
+                isinstance(stmt, (ast.Assign, ast.AnnAssign))
+                and stmt.value is not None
+                and param in _assigned_names(stmt)
+                and param not in _names_in(stmt.value)
+            ):
                 hits.append(Hit(rel_path, "param_overwritten", stmt.lineno, f"{qualname(fn, cls)}({param})"))
             break
     return hits
@@ -197,8 +208,11 @@ def _is_fresh_construction(call: ast.Call, owner: Optional[ast.ClassDef]) -> boo
 def _fresh_object_names(fn: FuncNode, owner: Optional[ast.ClassDef]) -> Set[str]:
     names: Set[str] = set()
     for node in ast.walk(fn):
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call) \
-                and _is_fresh_construction(node.value, owner):
+        if (
+            isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.Call)
+            and _is_fresh_construction(node.value, owner)
+        ):
             names.update(target.id for target in node.targets if isinstance(target, ast.Name))
     return names
 
@@ -221,9 +235,13 @@ def _foreign_private_targets(node: AssignNode, imported: Set[str]) -> List[Tuple
         return []
     found: List[Tuple[str, str]] = []
     for target in _flat_targets(node):
-        if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) \
-                and target.value.id not in ("self", "cls") and target.value.id not in imported \
-                and _is_private_attr(target.attr):
+        if (
+            isinstance(target, ast.Attribute)
+            and isinstance(target.value, ast.Name)
+            and target.value.id not in ("self", "cls")
+            and target.value.id not in imported
+            and _is_private_attr(target.attr)
+        ):
             found.append((target.value.id, target.attr))
     return found
 
@@ -280,8 +298,15 @@ def _scan_prod_tree(
                 owner_class[id(node)] = cls
                 hits.extend(_param_overwritten(rel_path, node, cls))
             if not _is_dunder(node.name):
-                defs[node.name].append(DefSite(rel_path, node.lineno, isinstance(node, ast.ClassDef),
-                                               func is not None, bool(node.decorator_list)))
+                defs[node.name].append(
+                    DefSite(
+                        rel_path,
+                        node.lineno,
+                        isinstance(node, ast.ClassDef),
+                        func is not None,
+                        bool(node.decorator_list),
+                    )
+                )
         elif isinstance(node, ast.Call):
             hit = _reflect_hit(rel_path, node, imported)
             if hit is not None:
@@ -522,7 +547,9 @@ def scan(repo_root: str) -> Dict[str, Any]:
 
 def render_text(result: Dict[str, Any]) -> str:
     entries = result["entries"]
-    lines = [f"[{RULE}] 扫描 {result['file_count']} 个文件，反过度防御信号 {result['total']} 处，涉及 {len(entries)} 个条目"]
+    lines = [
+        f"[{RULE}] 扫描 {result['file_count']} 个文件，反过度防御信号 {result['total']} 处，涉及 {len(entries)} 个条目"
+    ]
     for kind, count in result["kind_totals"].items():
         lines.append(f"  {kind:28s} {count:4d}")
     for entry in sorted(entries, key=lambda item: (-int(item["count"]), str(item["path"]), str(item["kind"])))[:15]:

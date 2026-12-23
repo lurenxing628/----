@@ -51,8 +51,11 @@ def checked_payload(name):
     ):
         raise ValueError("Pinned npm metadata mismatch: " + name)
     data = read_url(tarball)
-    members = {"umd/" + name + ".production.min.js": name + "-" + VERSION + ".production.min.js",
-               "LICENSE": name + ".LICENSE", "package.json": name + ".package.json"}
+    members = {
+        "umd/" + name + ".production.min.js": name + "-" + VERSION + ".production.min.js",
+        "LICENSE": name + ".LICENSE",
+        "package.json": name + ".package.json",
+    }
     files = {}
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
         for member, destination in members.items():
@@ -96,9 +99,7 @@ def _python_esbuild_platform_key():
     raise ValueError(f"Unsupported esbuild host platform: {plat}/{arch}")
 
 
-def esbuild_platform_for_runtime(
-    runtime: Optional[SelectedNodeRuntime], env: Mapping[str, str]
-) -> str:
+def esbuild_platform_for_runtime(runtime: Optional[SelectedNodeRuntime], env: Mapping[str, str]) -> str:
     if runtime is None:
         return _python_esbuild_platform_key()
     try:
@@ -248,7 +249,7 @@ def _extract_npm_tarball_to_dir(tarball_bytes, expected_name, expected_version, 
         for entry in archive.getmembers():
             if not entry.isfile() or not entry.name.startswith("package/"):
                 continue
-            rel_name = entry.name[len("package/"):].lstrip("/")
+            rel_name = entry.name[len("package/") :].lstrip("/")
             if not rel_name or ".." in Path(rel_name).parts:
                 raise ValueError(f"Unsafe archive member path: {entry.name}")
             member_stream = archive.extractfile(entry)
@@ -322,8 +323,12 @@ def import_react_vendor(root=ROOT):
         if name not in existing:
             (destination / name).write_bytes(data)
         records.append({"path": name, "size": len(data)})
-    manifest = {"schema_version": 1, "packages": packages, "files": records,
-                "scripts": [name + "-" + VERSION + ".production.min.js" for name in PACKAGES]}
+    manifest = {
+        "schema_version": 1,
+        "packages": packages,
+        "files": records,
+        "scripts": [name + "-" + VERSION + ".production.min.js" for name in PACKAGES],
+    }
     write_json(destination / "vendor-manifest.json", manifest)
     return {"status": "imported", "versions": [p["version"] for p in packages]}
 

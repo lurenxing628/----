@@ -11,7 +11,9 @@ from data.repositories.workbench_preflight_facts_repo import WorkbenchActiveScop
 
 
 def invalid_preferences() -> NoReturn:
-    raise WorkbenchCommandRejected("scheduling_preferences_invalid", "保存的排产范围或条件无法读取，请联系维护人员核对。", 409)
+    raise WorkbenchCommandRejected(
+        "scheduling_preferences_invalid", "保存的排产范围或条件无法读取，请联系维护人员核对。", 409
+    )
 
 
 def decode_stored_preferences(stored: Any) -> Dict[str, Any]:

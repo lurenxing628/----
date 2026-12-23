@@ -30,16 +30,16 @@ class WorkbenchResourceQueryRepository(BaseRepository):
         """工具栏范围内的编号；给了 ``order`` 按它排（导出等要顺序的读取），否则无序返回。"""
         key, source, where, params = self._scope(query)
         order_sql = "" if order is None else " ORDER BY " + self._order(query, order, key)
-        return [row["business_code"] for row in self.fetchall(
-            "SELECT source." + key + " AS business_code" + source + where + order_sql, params)]
+        return [
+            row["business_code"]
+            for row in self.fetchall("SELECT source." + key + " AS business_code" + source + where + order_sql, params)
+        ]
 
     def toolbar_count(self, query) -> int:
         _key, source, where, params = self._scope(query)
         return int(self.fetchvalue("SELECT COUNT(*)" + source + where, params))
 
-    def operator_authorization_count(
-        self, query=None, *, codes: Optional[Sequence[str]] = None
-    ) -> int:
+    def operator_authorization_count(self, query=None, *, codes: Optional[Sequence[str]] = None) -> int:
         if codes is not None:
             if not codes:
                 return 0
@@ -73,7 +73,9 @@ class WorkbenchResourceQueryRepository(BaseRepository):
             conditions.append(_public_status(query.kind) + "=?")
             params.append(query.status)
         if query.category is not None:
-            conditions.append("(source.category=? OR source.category='both')" if query.kind == "op_type" else "source.category=?")
+            conditions.append(
+                "(source.category=? OR source.category='both')" if query.kind == "op_type" else "source.category=?"
+            )
             params.append(query.category)
         if keys is not None:
             conditions.append(f"source.{key} IN (SELECT value FROM json_each(?))")
@@ -109,12 +111,11 @@ class WorkbenchResourceQueryRepository(BaseRepository):
 
     def _identity_query(self, query, order: Optional[SqlOrder] = None):
         key, source, where, params = self._scope(query)
-        join = " CROSS JOIN WorkbenchEntityRefs AS refs ON refs.kind=? AND refs.active=1 AND refs.entity_key=source." + key
-        order_sql = "" if order is None else " ORDER BY " + self._order(query, order, key)
-        sql = (
-            "SELECT source." + key + " AS business_code, refs.ref, refs.revision"
-            + source + join + where + order_sql
+        join = (
+            " CROSS JOIN WorkbenchEntityRefs AS refs ON refs.kind=? AND refs.active=1 AND refs.entity_key=source." + key
         )
+        order_sql = "" if order is None else " ORDER BY " + self._order(query, order, key)
+        sql = "SELECT source." + key + " AS business_code, refs.ref, refs.revision" + source + join + where + order_sql
         return sql, [query.kind] + params
 
     def toolbar_identities(self, query, order: Optional[SqlOrder] = None):
@@ -123,10 +124,11 @@ class WorkbenchResourceQueryRepository(BaseRepository):
 
     def toolbar_records(self, query) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         key, source, where, params = self._scope(query)
-        join = " CROSS JOIN WorkbenchEntityRefs AS refs ON refs.kind=? AND refs.active=1 AND refs.entity_key=source." + key
+        join = (
+            " CROSS JOIN WorkbenchEntityRefs AS refs ON refs.kind=? AND refs.active=1 AND refs.entity_key=source." + key
+        )
         joined = self.fetchall(
-            "SELECT source.*, refs.ref AS _ref, refs.revision AS _revision"
-            + source + join + where,
+            "SELECT source.*, refs.ref AS _ref, refs.revision AS _revision" + source + join + where,
             [query.kind] + params,
         )
         records: List[Dict[str, Any]] = []
@@ -170,8 +172,11 @@ class WorkbenchResourceQueryRepository(BaseRepository):
         New business-code/name uniqueness is checked in the write transaction;
         existing entities and unrelated collection counts are not prerequisites.
         """
-        relations = {"machine": ("op_type", "machine_group"),
-                     "operator": ("op_type", "shift_profile"), "supplier": ("op_type",)}.get(kind, ())
+        relations = {
+            "machine": ("op_type", "machine_group"),
+            "operator": ("op_type", "shift_profile"),
+            "supplier": ("op_type",),
+        }.get(kind, ())
         if not relations:
             return None
         result = {}
@@ -184,7 +189,10 @@ class WorkbenchResourceQueryRepository(BaseRepository):
             result[relation] = self.fetchall(
                 f"SELECT source.*,refs.ref FROM {table} source CROSS JOIN WorkbenchEntityRefs refs "
                 f"ON refs.kind=? AND refs.active=1 AND refs.entity_key=source.{key}"
-                + condition + f" ORDER BY source.{key}", (relation,))
+                + condition
+                + f" ORDER BY source.{key}",
+                (relation,),
+            )
         if kind == "operator":
             result["shift_pattern"] = self.fetchall(
                 "SELECT * FROM WorkbenchShiftPatternDays ORDER BY profile_id,day_offset"

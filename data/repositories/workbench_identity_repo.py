@@ -12,7 +12,9 @@ from .base_repo import BaseRepository
 
 class WorkbenchIdentityRepository(BaseRepository):
     def get(self, ref: str) -> Optional[WorkbenchEntityIdentity]:
-        row = self.fetchone("SELECT ref, kind, entity_key, revision, active FROM WorkbenchEntityRefs WHERE ref = ?", (ref,))
+        row = self.fetchone(
+            "SELECT ref, kind, entity_key, revision, active FROM WorkbenchEntityRefs WHERE ref = ?", (ref,)
+        )
         return None if row is None else WorkbenchEntityIdentity.from_row(row)
 
     def active_map(self, kind: str, keys: Iterable[str]) -> Dict[str, WorkbenchEntityIdentity]:

@@ -94,8 +94,12 @@ def _run_state(path, run_ref):
     with open_database(path) as conn:
         state, result_json = conn.execute(
             "SELECT j.state, r.result_json FROM WorkbenchRunJobs j JOIN WorkbenchRunReceipts r USING (run_ref) "
-            "WHERE j.run_ref=?", (run_ref,)).fetchone()
-        candidates = conn.execute("SELECT COUNT(*) FROM WorkbenchRunCandidates WHERE run_ref=?", (run_ref,)).fetchone()[0]
+            "WHERE j.run_ref=?",
+            (run_ref,),
+        ).fetchone()
+        candidates = conn.execute("SELECT COUNT(*) FROM WorkbenchRunCandidates WHERE run_ref=?", (run_ref,)).fetchone()[
+            0
+        ]
     return state, json.loads(result_json), candidates
 
 
@@ -164,7 +168,10 @@ def test_running_status_streams_monotonic_progress_without_business_writes(syste
         assert time.monotonic() < deadline, data
         time.sleep(0.01)
     assert data["state"] in ("complete", "partial") and data["result_persisted"] is True, data
-    assert "progress" not in data and system_api.app.extensions["workbench_run_runtime"].solve_host.progress_for(ref) is None
+    assert (
+        "progress" not in data
+        and system_api.app.extensions["workbench_run_runtime"].solve_host.progress_for(ref) is None
+    )
     assert data["scope_summary"]["run_options"]["search_depth_tier"] == "deep"
 
     progress = [item for _, _, item in polls]
@@ -176,8 +183,11 @@ def test_running_status_streams_monotonic_progress_without_business_writes(syste
     assert all(0 <= value <= total for value in completed)
     assert {item["stage"] for item in progress} <= set(SOLVE_STAGE_CODES.values())
     with open_database(system_api.database) as conn:
-        process = json.loads(conn.execute(
-            "SELECT process_json FROM WorkbenchRunDecisionReadModels WHERE run_ref=?", (ref,)).fetchone()[0])
+        process = json.loads(
+            conn.execute("SELECT process_json FROM WorkbenchRunDecisionReadModels WHERE run_ref=?", (ref,)).fetchone()[
+                0
+            ]
+        )
     assert total == process["budget_decodes"] and completed[-1] <= process["consumed_decodes"]
 
     # 首次带进度的答复之前认领已提交；最后一次带进度的查询发出之后结果才落库。两者之间只能是求解在跑。
@@ -193,7 +203,8 @@ def test_running_status_streams_monotonic_progress_without_business_writes(syste
 
 @pytest.mark.parametrize("wait", (True, False), ids=("wait", "no-wait"))
 def test_shutdown_before_delivery_kills_the_solver_and_interrupts_under_the_scheduler_lock(
-        system_api, solver_children, monkeypatch, wait):
+    system_api, solver_children, monkeypatch, wait
+):
     """交付确认前停机：宿主当场强杀求解进程并由调用线程回收；worker 在仍持有的排产锁内一步落成中断，不误记失败、不走事后
     对账，停机后运行时只是关闭。"""
     writes = _record_writes(monkeypatch)
@@ -292,10 +303,15 @@ def test_shutdown_after_delivery_lets_the_result_persist(system_api, solver_chil
     refs = {row["candidate_ref"] for row in receipt["candidates"]}
     assert refs and candidates == len(refs)
     with open_database(system_api.database) as conn:
-        header_state = json.loads(conn.execute(
-            "SELECT header_json FROM WorkbenchRunDecisionReadModels WHERE run_ref=?", (ref,)).fetchone()[0])["state"]
-        impact_targets = {target for (target,) in conn.execute(
-            "SELECT DISTINCT target_ref FROM WorkbenchPlanImpacts WHERE target_kind='run_candidate'")}
+        header_state = json.loads(
+            conn.execute("SELECT header_json FROM WorkbenchRunDecisionReadModels WHERE run_ref=?", (ref,)).fetchone()[0]
+        )["state"]
+        impact_targets = {
+            target
+            for (target,) in conn.execute(
+                "SELECT DISTINCT target_ref FROM WorkbenchPlanImpacts WHERE target_kind='run_candidate'"
+            )
+        }
     assert header_state == state and impact_targets == refs
     _assert_scheduler_lock_released()
     assert runtime.recovery is startup_recovery
@@ -303,7 +319,8 @@ def test_shutdown_after_delivery_lets_the_result_persist(system_api, solver_chil
 
 
 def test_watchdog_timeout_fails_the_run_even_when_shutdown_closes_the_host_right_after(
-        system_api, solver_children, monkeypatch):
+    system_api, solver_children, monkeypatch
+):
     """看门狗超时强杀之后、求解线程定案之前紧跟一次停机关宿主：首个打断原因仍是超时，运行精确落成失败，不被洗成中断。
 
     运行时构造宿主不收超时参数，用例把运行时还没用过的宿主换成看门狗很短的同类实例；求解线程第一次读帧前等到看门狗强杀与

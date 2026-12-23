@@ -189,7 +189,9 @@ def discard_input(value):
     return {"confirm": True}
 
 
-def issue(code, message, task_ref=None, related_task_ref=None, severity="blocker", *, operation_ref: Optional[str] = None):
+def issue(
+    code, message, task_ref=None, related_task_ref=None, severity="blocker", *, operation_ref: Optional[str] = None
+):
     result = {"code": code, "message": message, "severity": severity}
     if task_ref is not None:
         result["task_ref"] = task_ref

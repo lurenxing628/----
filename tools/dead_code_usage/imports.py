@@ -4,6 +4,7 @@
 模块级变量或仓库外符号）。注解、基类、装饰器的身份与模块级变量的引用都走这里；类型传播里 import 语句
 的取值也由它给出符号，再取符号的值。
 """
+
 from __future__ import annotations
 
 import ast

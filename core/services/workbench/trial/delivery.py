@@ -58,7 +58,9 @@ def _official_before_tasks(rows, trial_rows):
         original = trial_rows[row["operation_ref"]].original
         if original.role == COMPLETED_ACTUAL:
             actual_refs.add(row["operation_ref"])
-        tasks[row["original"]["batch"]["batch_id"]].append(DeliveryTask(row["operation_ref"], datetime_to_us(original.span[1])))
+        tasks[row["original"]["batch"]["batch_id"]].append(
+            DeliveryTask(row["operation_ref"], datetime_to_us(original.span[1]))
+        )
     return tasks, actual_refs
 
 
@@ -138,9 +140,8 @@ def _delivery_side(
 def _stops_delivery(item) -> bool:
     """Whether a validation issue stops its batches' delivery."""
     # 原批次交期无效不算阻断交付的约束问题；可开工日期无效照常阻断所在批次（问题恒带 field）。
-    return (
-        item["severity"] == "blocker"
-        and not (item["code"] == "trial_base_date_invalid" and item["field"] == "due_date")
+    return item["severity"] == "blocker" and not (
+        item["code"] == "trial_base_date_invalid" and item["field"] == "due_date"
     )
 
 
@@ -156,8 +157,11 @@ def _blocked_delivery_batches(checked, rows, whole_actual) -> Tuple[Set[Optional
         return set(), set()
     blockers = [item for item in checked["issues"] if _stops_delivery(item)]
     keys = ("task_ref", "related_task_ref")
-    batch_of = ({row["task_ref"]: row["original"]["batch"]["batch_id"] for row in rows}
-                if any(key in item for item in blockers for key in keys) else {})
+    batch_of = (
+        {row["task_ref"]: row["original"]["batch"]["batch_id"] for row in rows}
+        if any(key in item for item in blockers for key in keys)
+        else {}
+    )
     blocked: Set[Optional[str]] = set()
     precedence_blocked: Set[Optional[str]] = set()
     for item in blockers:
@@ -288,5 +292,8 @@ def delivery_sides(
 
 def current_delivery(summary: Mapping[str, Any]) -> Dict[str, Any]:
     """The comparison's current delivery totals from the current side's summary over its effective batches."""
-    return {"late_count": summary["overdue_count"], "total_delay_hours": summary["total_tardiness_hours"],
-            "delivery_summary": summary}
+    return {
+        "late_count": summary["overdue_count"],
+        "total_delay_hours": summary["total_tardiness_hours"],
+        "delivery_summary": summary,
+    }

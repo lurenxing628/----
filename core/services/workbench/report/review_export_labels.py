@@ -26,10 +26,14 @@ def _actual_resource_label(operation):
 def export_labels(label, operation):
     """Add the ledger's execution labels to the shared plan labels: ``label`` is the dict ``planned_review_labels`` just
     built for this row and has no other holder, so it is completed in place and returned."""
-    label.update({"feedback_status_label": operation["execution_label"],
-        "actual_start_time_label": local_time_text(operation["actual_start"]) or "暂无已确认实际开工",
-        "actual_end_time_label": local_time_text(operation["confirmed_finish"]) or "未确认整道完工",
-        "start_deviation_label": deviation(operation["planned_start"], operation["actual_start"], "开工"),
-        "end_deviation_label": deviation(operation["planned_end"], operation["confirmed_finish"], "完成"),
-        "actual_resource_label": _actual_resource_label(operation)})
+    label.update(
+        {
+            "feedback_status_label": operation["execution_label"],
+            "actual_start_time_label": local_time_text(operation["actual_start"]) or "暂无已确认实际开工",
+            "actual_end_time_label": local_time_text(operation["confirmed_finish"]) or "未确认整道完工",
+            "start_deviation_label": deviation(operation["planned_start"], operation["actual_start"], "开工"),
+            "end_deviation_label": deviation(operation["planned_end"], operation["confirmed_finish"], "完成"),
+            "actual_resource_label": _actual_resource_label(operation),
+        }
+    )
     return label

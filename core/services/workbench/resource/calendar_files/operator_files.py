@@ -97,7 +97,9 @@ class WorkbenchOperatorCalendarFileService:
     def _calendar(self, operator_code: str) -> WorkbenchOperatorCalendarService:
         if operator_code not in self._calendars:
             self._calendars[operator_code] = WorkbenchOperatorCalendarService(
-                self.conn, operator_code, self.logger,
+                self.conn,
+                operator_code,
+                self.logger,
                 calendar_admin=self._calendar_admin,
             )
         return self._calendars[operator_code]
@@ -151,9 +153,7 @@ class WorkbenchOperatorCalendarFileService:
             if not row_blocked(row):
                 self._classify(row, spec, reading.states, context=reading.context)
         calendars = {row["row"]: row.pop("calendar") for row in rows if "calendar" in row}
-        return AtomicActionPreview.build(
-            self.kind + ".import", request, rows, notices, source=prepared
-        ), calendars
+        return AtomicActionPreview.build(self.kind + ".import", request, rows, notices, source=prepared), calendars
 
     def _read(self, specs: Sequence[PreparedCalendarRow]) -> OperatorCalendarFileReading:
         """在调用方读事务里按文件里的工号分块读人员原行与编号历史，再只为能对上人员的未阻断行读日历状态。"""
@@ -162,14 +162,18 @@ class WorkbenchOperatorCalendarFileService:
         histories = self.repo.identity_histories("operator", codes)
         resolved = [spec for spec in specs if not spec.errors and spec.values["operator_code"] in operators]
         return OperatorCalendarFileReading(
-            operators, histories, self._load_states(resolved),
+            operators,
+            histories,
+            self._load_states(resolved),
             CalendarNormalizationContext(read_holiday_efficiency_value(self.conn, self.logger)),
         )
 
     def _value(self, key: str, raw: Any) -> Any:
         if raw is None:
             if key not in NULLABLE[self.kind]:
-                raise ValidationError(NULL_ONLY_FOR_REMARK + "。要取消这一天的安排请到人员详情里按日期范围清除。", field=key)
+                raise ValidationError(
+                    NULL_ONLY_FOR_REMARK + "。要取消这一天的安排请到人员详情里按日期范围清除。", field=key
+                )
             return None
         if key in CODE_FIELDS[self.kind]:
             return self._code(raw, key)
@@ -212,7 +216,9 @@ class WorkbenchOperatorCalendarFileService:
                 message = (
                     "工号不能有首尾空格，请修正后重新导入。"
                     if has_surrounding_py_space(code)
-                    else "系统里找不到这个工号，这一行没有导入。请先在「" + MAINTENANCE_ENTRY_PATHS["operator"] + "」维护好再导入。"
+                    else "系统里找不到这个工号，这一行没有导入。请先在「"
+                    + MAINTENANCE_ENTRY_PATHS["operator"]
+                    + "」维护好再导入。"
                 )
                 reject_action_row(row, message, field="operator_code")
                 continue
@@ -231,10 +237,7 @@ class WorkbenchOperatorCalendarFileService:
         # 同一个人同一天的重复行已在静态准入时全部标错，未阻断行的 (工号, 日期) 两两不同。
         rows = self._query.operator_calendar_rows_for_pairs(pairs)
         histories = self._query.operator_identity_rows_for_pairs(pairs)
-        return {
-            code: WorkbenchOperatorCalendarService.states_from_rows(rows[code], histories[code])
-            for code in rows
-        }
+        return {code: WorkbenchOperatorCalendarService.states_from_rows(rows[code], histories[code]) for code in rows}
 
     def _classify(self, row, spec: PreparedCalendarRow, states, *, context) -> None:
         code, day = row["values"]["operator_code"], row["values"]["date"]
@@ -294,10 +297,16 @@ class WorkbenchOperatorCalendarFileService:
         if before["row"] is None:
             row["result"] = "new"
         else:
-            writable = [key for key in file_columns(self.kind)
-                        if key not in READONLY[self.kind] and key not in ("operator_code", "date")]
-            row["changes"] = {key: {"before": row["before"][key], "after": row["after"][key]}
-                              for key in writable if row["before"][key] != row["after"][key]}
+            writable = [
+                key
+                for key in file_columns(self.kind)
+                if key not in READONLY[self.kind] and key not in ("operator_code", "date")
+            ]
+            row["changes"] = {
+                key: {"before": row["before"][key], "after": row["after"][key]}
+                for key in writable
+                if row["before"][key] != row["after"][key]
+            }
             row["result"] = "update" if row["changes"] else "unchanged"
         self._add_notes(row, after)
 
@@ -319,12 +328,18 @@ class WorkbenchOperatorCalendarFileService:
         if row is None:
             return None
         facts = self._periods.get(row["periods_json"])
-        return {"operator_code": row["operator_id"], "date": row["date"],
-                "day_type": DAY_TYPE_TEXT[row["day_type"]],
-                "efficiency": percent_text(row["efficiency_bp"]),
-                "allow_normal": YES_NO_TEXT[row["allow_normal"]], "allow_urgent": YES_NO_TEXT[row["allow_urgent"]],
-                "remark": row["remark"], "operator_label": label, "shift_hours": number_text(schedulable_hours(row, facts)),
-                **export_period_columns(facts.periods)}
+        return {
+            "operator_code": row["operator_id"],
+            "date": row["date"],
+            "day_type": DAY_TYPE_TEXT[row["day_type"]],
+            "efficiency": percent_text(row["efficiency_bp"]),
+            "allow_normal": YES_NO_TEXT[row["allow_normal"]],
+            "allow_urgent": YES_NO_TEXT[row["allow_urgent"]],
+            "remark": row["remark"],
+            "operator_label": label,
+            "shift_hours": number_text(schedulable_hours(row, facts)),
+            **export_period_columns(facts.periods),
+        }
 
     # ---------- 导出 ----------
 

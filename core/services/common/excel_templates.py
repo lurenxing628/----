@@ -30,9 +30,7 @@ def filter_export_rows(sheet, columns: int, rows: int) -> None:
 
 
 def _is_xlsx_text_part(filename: str) -> bool:
-    return filename == "xl/sharedStrings.xml" or (
-        filename.startswith("xl/worksheets/") and filename.endswith(".xml")
-    )
+    return filename == "xl/sharedStrings.xml" or (filename.startswith("xl/worksheets/") and filename.endswith(".xml"))
 
 
 def escaped_worksheet_blocks(blocks: Iterable[bytes]) -> Iterator[bytes]:
@@ -110,8 +108,10 @@ def mark_xlsx_text_cell(cell: Any, value: Any) -> Any:
 
 def sanitize_export_cell(value: Any) -> Any:
     """CSV 公式注入前缀转义；不静默删除任何原文字符。"""
-    if isinstance(value, str) and value and (
-        value.lstrip()[:1] in ("=", "+", "-", "@") or value[0] in ("\t", "\r", "\n")
+    if (
+        isinstance(value, str)
+        and value
+        and (value.lstrip()[:1] in ("=", "+", "-", "@") or value[0] in ("\t", "\r", "\n"))
     ):
         return "'" + value
     return value

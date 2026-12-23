@@ -31,8 +31,10 @@ def build_stage(summary: Summary, database: Path, start: date, work_dir: Path) -
     with summary.step("A", "建五分厂样板库（真实写入流程）") as facts:
         built = build_database(str(database), start.isoformat(), work_parent=work_dir, include_seed=True)
         counts = built["counts"]
-        require(all(counts[name] == value for name, value in EXPECTED_COUNTS.items()),
-                f"样板库计数不符：{({name: counts[name] for name in EXPECTED_COUNTS})}")
+        require(
+            all(counts[name] == value for name, value in EXPECTED_COUNTS.items()),
+            f"样板库计数不符：{ ({name: counts[name] for name in EXPECTED_COUNTS}) }",
+        )
         facts.append("零件{Parts} 批次{Batches} 工序{BatchOperations}".format(**counts))
         facts.append("起日{} 请求{}".format(built["seed"]["schedule_window"]["start_date"], built["request_count"]))
     return built
@@ -41,14 +43,18 @@ def build_stage(summary: Summary, database: Path, start: date, work_dir: Path) -
 def check_stage(client: SampleClient, summary: Summary) -> Dict[str, Any]:
     with summary.step("A", "值班台 + 排产预检 CMD_PREFLIGHT") as facts:
         dashboard = client.get(BASE + "/dashboard")
-        require(dashboard["plan"] is None and dashboard["analysis"]["state"] == "no_official_plan",
-                "首版排产前值班台已有正式计划：{}".format(dashboard["plan"]))
+        require(
+            dashboard["plan"] is None and dashboard["analysis"]["state"] == "no_official_plan",
+            "首版排产前值班台已有正式计划：{}".format(dashboard["plan"]),
+        )
         remembered = client.get(BASE + "/scheduling/preferences")["input"]
         checked = preflight(client, dict(remembered, search_depth_tier=FAST_TIER))
         counts = checked["counts"]
-        require(counts["selected_batches"] == EXPECTED_COUNTS["Batches"]
-                and counts["selected_tasks"] == EXPECTED_COUNTS["BatchOperations"],
-                f"首版预检没有纳入全部批次与工序：{counts}")
+        require(
+            counts["selected_batches"] == EXPECTED_COUNTS["Batches"]
+            and counts["selected_tasks"] == EXPECTED_COUNTS["BatchOperations"],
+            f"首版预检没有纳入全部批次与工序：{counts}",
+        )
         facts.append("值班台待办{}".format(len(dashboard["items"])))
         facts.append("纳入批次{} 工序{} 无阻断".format(counts["selected_batches"], counts["selected_tasks"]))
     return checked
@@ -62,13 +68,21 @@ def _operator_capacities(seed: Dict[str, Any]) -> Dict[str, int]:
     }
 
 
-def first_adoption(client: SampleClient, summary: Summary, seed: Dict[str, Any],
-                   checked: Dict[str, Any], operator_capacities: Mapping[str, int]) -> Dict[str, Any]:
+def first_adoption(
+    client: SampleClient,
+    summary: Summary,
+    seed: Dict[str, Any],
+    checked: Dict[str, Any],
+    operator_capacities: Mapping[str, int],
+) -> Dict[str, Any]:
     with summary.step("B", "首版排产运行 CMD_SOLVE") as facts:
         run = solve(client, checked["input_ref"])
         chosen = recommended(client, run["run_ref"])
-        facts.append("运行{} 候选{} 推荐工序{}".format(run["state"], chosen["candidate_count"],
-                                                chosen["workspace"]["data"]["task_count"]))
+        facts.append(
+            "运行{} 候选{} 推荐工序{}".format(
+                run["state"], chosen["candidate_count"], chosen["workspace"]["data"]["task_count"]
+            )
+        )
     with summary.step("B", "推荐候选独立核对 + 采用发布 v1") as facts:
         candidate = chosen["workspace"]["data"]
         checks = check_candidate(candidate, seed, checked)
@@ -77,8 +91,11 @@ def first_adoption(client: SampleClient, summary: Summary, seed: Dict[str, Any],
         document = formal_plan(client, plan["plan_ref"], candidate["tasks"])
         verdict = plan_invariants(document["data"]["tasks"], operator_capacities=operator_capacities)
         facts.append("v1 工序{}".format(document["data"]["task_count"]))
-        facts.append("设备/人员超容0（人员并发峰值{}）前后道倒挂0（{}对）合并外协同窗{}组".format(
-            checks["peak_operator_concurrency"], checks["precedence_checks"], checks["merged_external_cycles"]))
+        facts.append(
+            "设备/人员超容0（人员并发峰值{}）前后道倒挂0（{}对）合并外协同窗{}组".format(
+                checks["peak_operator_concurrency"], checks["precedence_checks"], checks["merged_external_cycles"]
+            )
+        )
         facts.append("分段复核{}段".format(verdict["segments"]))
     return {"run": run, "candidate": chosen, "plan": plan, "document": document}
 

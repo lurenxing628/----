@@ -11,8 +11,10 @@ from core.models.enums import (
 
 def _digest_check(column):
     """条件指纹可空；非空时是 32 位小写十六进制（blake2b digest_size=16）。"""
-    return (f"CHECK({column} IS NULL OR (typeof({column}) = 'text' AND length({column}) = 32 "
-            f"AND {column} NOT GLOB '*[^0-9a-f]*'))")
+    return (
+        f"CHECK({column} IS NULL OR (typeof({column}) = 'text' AND length({column}) = 32 "
+        f"AND {column} NOT GLOB '*[^0-9a-f]*'))"
+    )
 
 
 def workbench_history_objects():
@@ -27,7 +29,7 @@ def workbench_history_objects():
             state TEXT NOT NULL,
             occurred_at TEXT,
             occurred_day TEXT,
-            occurred_us INTEGER {nullable_time_us_check('occurred_us')},
+            occurred_us INTEGER {nullable_time_us_check("occurred_us")},
             time_basis TEXT,
             static_label TEXT,
             run_ref TEXT,
@@ -44,8 +46,8 @@ def workbench_history_objects():
             selection_json TEXT NOT NULL,
             times_json TEXT NOT NULL,
             objective_json TEXT NOT NULL,
-            static_condition_digest TEXT {_digest_check('static_condition_digest')},
-            default_7d_calendar_digest TEXT {_digest_check('default_7d_calendar_digest')},
+            static_condition_digest TEXT {_digest_check("static_condition_digest")},
+            default_7d_calendar_digest TEXT {_digest_check("default_7d_calendar_digest")},
             CHECK(
                 (timeline = 'run' AND source_kind = 'run'
                  AND run_ref IS NOT NULL AND length(run_ref) = 48 AND run_ref NOT GLOB '*[^0-9a-f]*'

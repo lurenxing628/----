@@ -82,10 +82,7 @@ def test_classify_execution_state_matches_sql_expression_across_all_legal_combin
                 for idx, (rep_cnt, target_qty, known_qty, unk_qty, records_complete, any_end) in enumerate(cases)
             ],
         )
-        sql_results = {
-            row[0]: row[1]
-            for row in conn.execute(f"SELECT idx, {expr} FROM Cases ORDER BY idx").fetchall()
-        }
+        sql_results = {row[0]: row[1] for row in conn.execute(f"SELECT idx, {expr} FROM Cases ORDER BY idx").fetchall()}
     finally:
         conn.close()
 

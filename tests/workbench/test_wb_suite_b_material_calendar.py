@@ -132,7 +132,10 @@ def test_material_crud_import_export_stale_snapshot_and_master_overview(env: Tup
             "input": {"label": "改名合金", "fields": {"spec": None}},
         },
     )
-    assert upd.status_code == 200 and client.get(f"{API}/entities/material/{ref}").get_json()["data"]["fields"]["spec"] is None
+    assert (
+        upd.status_code == 200
+        and client.get(f"{API}/entities/material/{ref}").get_json()["data"]["fields"]["spec"] is None
+    )
 
     # 2) CSV 导入预检：空白字段被拒，合法行落库；导出预检在资料变更后被 snapshot_stale 拦截
     bad_csv = _csv_bytes(("物料编号", "规格", "单位", "备注"), [["M / %001", "   ", "   ", "   "]])
@@ -207,7 +210,10 @@ def test_global_calendar_defaults_day_range_and_file_roundtrip(env: Tuple[Any, P
     assert month.status_code == 200, month.get_json()
     mjson = month.get_json()
     snap = mjson["meta"]["snapshot_ref"]
-    assert client.get(f"{API}/calendar/month", query_string={"year": 2026, "month": 10, "snapshot_ref": snap}).status_code == 200
+    assert (
+        client.get(f"{API}/calendar/month", query_string={"year": 2026, "month": 10, "snapshot_ref": snap}).status_code
+        == 200
+    )
 
     day_item = next(d for d in mjson["data"]["days"] if d["date"] == "2026-10-01")
     up = client.post(
@@ -219,7 +225,10 @@ def test_global_calendar_defaults_day_range_and_file_roundtrip(env: Tuple[Any, P
         },
     )
     assert up.status_code == 200, up.get_json()
-    assert client.get(f"{API}/calendar/month", query_string={"year": 2026, "month": 10, "snapshot_ref": snap}).status_code == 409
+    assert (
+        client.get(f"{API}/calendar/month", query_string={"year": 2026, "month": 10, "snapshot_ref": snap}).status_code
+        == 409
+    )
 
     # 3) 范围预览与确认
     rprev = client.post(
@@ -290,12 +299,17 @@ def test_operator_calendar_day_and_range_lifecycle(env: Tuple[Any, Path]) -> Non
         },
     )
     assert up.status_code == 200, up.get_json()
-    assert client.get(
-        f"{API}/entities/operator/{op_ref}/calendar/month",
-        query_string={"year": 2026, "month": 10, "snapshot_ref": m1_json["meta"]["snapshot_ref"]},
-    ).status_code == 409
+    assert (
+        client.get(
+            f"{API}/entities/operator/{op_ref}/calendar/month",
+            query_string={"year": 2026, "month": 10, "snapshot_ref": m1_json["meta"]["snapshot_ref"]},
+        ).status_code
+        == 409
+    )
 
-    m2 = client.get(f"{API}/entities/operator/{op_ref}/calendar/month", query_string={"year": 2026, "month": 10}).get_json()
+    m2 = client.get(
+        f"{API}/entities/operator/{op_ref}/calendar/month", query_string={"year": 2026, "month": 10}
+    ).get_json()
     dl = client.post(
         f"{API}/entities/operator/{op_ref}/calendar/delete",
         json={
@@ -343,7 +357,7 @@ def test_archived_calendar_isolates_cancelled_downtime_and_half_open_windows(env
         conn.execute(
             "INSERT INTO WorkCalendar(date, day_type, efficiency_bp, allow_normal, allow_urgent, remark, periods_json) "
             "VALUES ('2026-10-12', 'workday', 8000, 'no', 'yes', 'night', "
-            "'[{\"start\":\"22:00\",\"end\":\"06:00\",\"day_offset\":0}]')"
+            '\'[{"start":"22:00","end":"06:00","day_offset":0}]\')'
         )
         conn.execute(
             "INSERT INTO MachineDowntimes(id, machine_id, scope_type, scope_value, start_time, end_time, "

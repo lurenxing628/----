@@ -20,10 +20,14 @@ class WorkbenchBatchEntryRepository(BatchFactReads):
     ) -> Dict[str, Any]:
         """按文件批号与图号批量点查批头与零件，交由 ``admit_rows`` 按物理源行顺次准入后，仅按实际需求补查完整关联、
         物料存在性、真新增候选的主批反连接，以及新建行要生成工序的零件的现用模板工序（``PartOperations``）。"""
-        batches = self.fetchall(
-            f"{raw_table_select_sql('Batches')} WHERE batch_id IN (SELECT value FROM json_each(?)) ORDER BY rowid",
-            (json.dumps(list(batch_codes)),),
-        ) if batch_codes else []
+        batches = (
+            self.fetchall(
+                f"{raw_table_select_sql('Batches')} WHERE batch_id IN (SELECT value FROM json_each(?)) ORDER BY rowid",
+                (json.dumps(list(batch_codes)),),
+            )
+            if batch_codes
+            else []
+        )
         matched_ids = [row["batch_id"] for row in batches]
         all_parts = set(part_nos) | {row["part_no"] for row in batches}
         parts = self._fetch_union_by_rowid("Parts", (), [("part_no IN (SELECT value FROM json_each(?))", all_parts)])
@@ -32,9 +36,7 @@ class WorkbenchBatchEntryRepository(BatchFactReads):
             {row["part_no"]: row for row in parts},
         )
         plan_parts = self.plan_part_batches(admitted.plan_part_pairs)
-        templates = (
-            self._active_template_operations(admitted.template_part_nos) if admitted.template_part_nos else []
-        )
+        templates = self._active_template_operations(admitted.template_part_nos) if admitted.template_part_nos else []
         entity_refs = self._fetch_active_entity_refs_by_pairs(
             [*(("part", pno) for pno in all_parts), *(("batch", bid) for bid in matched_ids)]
         )
@@ -71,7 +73,9 @@ class WorkbenchBatchEntryRepository(BatchFactReads):
 
     def batch_has_materials(self, batch_id: str) -> bool:
         """单批是否挂有物料需求（仅用于只改齐套状态时的轻量判断）。"""
-        return self.fetchone('SELECT 1 AS present FROM "BatchMaterials" WHERE batch_id=? LIMIT 1', (batch_id,)) is not None
+        return (
+            self.fetchone('SELECT 1 AS present FROM "BatchMaterials" WHERE batch_id=? LIMIT 1', (batch_id,)) is not None
+        )
 
     def import_apply_tables(
         self,
@@ -117,20 +121,36 @@ class WorkbenchBatchEntryRepository(BatchFactReads):
         part_by_ref = {row["ref"]: row["entity_key"] for row in entity_refs if row["kind"] == "part" and row["active"]}
         part_nos = {row["part_no"] for row in batches} | set(part_by_ref.values())
         parts = self._fetch_union_by_rowid("Parts", (), [("part_no IN (SELECT value FROM json_each(?))", part_nos)])
-        existing_codes = {
-            row["batch_id"] for row in self.fetchall(
-                'SELECT batch_id FROM "Batches" WHERE batch_id IN (SELECT value FROM json_each(?))',
-                (json.dumps(list(create_codes)),),
-            )
-        } if create_codes else set()
+        existing_codes = (
+            {
+                row["batch_id"]
+                for row in self.fetchall(
+                    'SELECT batch_id FROM "Batches" WHERE batch_id IN (SELECT value FROM json_each(?))',
+                    (json.dumps(list(create_codes)),),
+                )
+            }
+            if create_codes
+            else set()
+        )
         plan_parts = [(plan_code, part_by_ref[part_ref]) for plan_code, part_ref in create_plan_parts]
-        return {"Batches": batches, "Parts": parts, "WorkbenchEntityRefs": entity_refs,
-                "batch_codes": existing_codes | {row["batch_id"] for row in batches},
-                "plan_part_batches": self.plan_part_batches(plan_parts)}
+        return {
+            "Batches": batches,
+            "Parts": parts,
+            "WorkbenchEntityRefs": entity_refs,
+            "batch_codes": existing_codes | {row["batch_id"] for row in batches},
+            "plan_part_batches": self.plan_part_batches(plan_parts),
+        }
 
     def scoped_entity_tables(self, target_refs: Sequence[str]) -> Dict[str, List[Dict[str, Any]]]:
         tables = self._scoped_batch_headers(target_refs)
-        return {**tables, "Parts": self._fetch_union_by_rowid("Parts", (), [("part_no IN (SELECT value FROM json_each(?))", {row["part_no"] for row in tables["Batches"]})])}
+        return {
+            **tables,
+            "Parts": self._fetch_union_by_rowid(
+                "Parts",
+                (),
+                [("part_no IN (SELECT value FROM json_each(?))", {row["part_no"] for row in tables["Batches"]})],
+            ),
+        }
 
     def batch_exists(self, batch_id: str) -> bool:
         return self.fetchone('SELECT 1 AS present FROM "Batches" WHERE batch_id=? LIMIT 1', (batch_id,)) is not None
@@ -172,9 +192,4 @@ class WorkbenchBatchEntryRepository(BatchFactReads):
             "WHERE b.plan_code IN (SELECT value FROM json_each(?)) AND s.child_batch_id IS NULL",
             (json.dumps(plan_codes),),
         )
-        return {
-            key: row["batch_id"]
-            for row in rows
-            for key in ((row["plan_code"], row["part_no"]),)
-            if key in wanted
-        }
+        return {key: row["batch_id"] for row in rows for key in ((row["plan_code"], row["part_no"]),) if key in wanted}

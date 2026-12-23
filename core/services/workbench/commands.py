@@ -137,9 +137,7 @@ class WorkbenchCommandService:
             result = self._replay(request_key, intent.action, intent.context_ref, intent.input_text)
             if result is not None:
                 return result
-            admitted = self.admit_ticket_or_replay(
-                request_key=request_key, intent=intent, admit_ticket=admit_ticket
-            )
+            admitted = self.admit_ticket_or_replay(request_key=request_key, intent=intent, admit_ticket=admit_ticket)
             if not isinstance(admitted, AdmittedTicket):
                 return admitted
             return self._commit(
@@ -179,9 +177,7 @@ class WorkbenchCommandService:
             result = self._replay(request_key, intent.action, intent.context_ref, intent.input_text)
             if result is not None:
                 return result
-            admitted = self.admit_ticket_or_replay(
-                request_key=request_key, intent=intent, admit_ticket=admit_ticket
-            )
+            admitted = self.admit_ticket_or_replay(request_key=request_key, intent=intent, admit_ticket=admit_ticket)
             if not isinstance(admitted, AdmittedTicket):
                 return admitted
             return self._run_prefetched_attempts(
@@ -282,8 +278,12 @@ class WorkbenchCommandService:
     def _record(self, request_key, action, context_ref, input_text, outcome: WorkbenchCommandOutcome):
         receipt_ref = uuid.uuid4().hex
         public_result, committed_at_utc = self.repo.insert(
-            request_key=request_key, receipt_ref=receipt_ref, action=action,
-            context_ref=context_ref, input_json=input_text, outcome=outcome,
+            request_key=request_key,
+            receipt_ref=receipt_ref,
+            action=action,
+            context_ref=context_ref,
+            input_json=input_text,
+            outcome=outcome,
         )
         if outcome.after_receipt is not None:
             outcome.after_receipt(receipt_ref, committed_at_utc)

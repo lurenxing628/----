@@ -26,24 +26,36 @@ def _external_plan(case, with_execution):
         VALUES ('G1','P_EXT',10,20,'separate',172800000000,'S1');
     """)
     for seq in (10, 20, 30):
-        conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,ext_group_id) "
-                     "VALUES ('P_EXT',?,'EXT','External','external','S1',86400000000,?)", (seq, "G1" if seq < 30 else None))
+        conn.execute(
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,ext_group_id) "
+            "VALUES ('P_EXT',?,'EXT','External','external','S1',86400000000,?)",
+            (seq, "G1" if seq < 30 else None),
+        )
     conn.commit()
     with TransactionManager(conn).transaction():
-        conn.execute("INSERT INTO Batches(batch_id,part_no,quantity,due_date,ready_status) "
-                     "VALUES ('EXT','P_EXT',1,'2026-09-25','yes')")
+        conn.execute(
+            "INSERT INTO Batches(batch_id,part_no,quantity,due_date,ready_status) "
+            "VALUES ('EXT','P_EXT',1,'2026-09-25','yes')"
+        )
         writer = TemplateLineageWriter(conn)
         facts = BatchFactScope(BatchFacts(conn, material_day=date.today().isoformat())).load()
         rows = [row for row in facts["PartOperations"] if row["part_no"] == "P_EXT" and row["status"] == "active"]
         groups = {row["group_id"]: row for row in facts["ExternalGroups"] if row["part_no"] == "P_EXT"}
-        writer.copy_prepared_templates([TemplateCopyTarget("EXT", writer.prepare_templates(rows, facts=facts, groups=groups))])
+        writer.copy_prepared_templates(
+            [TemplateCopyTarget("EXT", writer.prepare_templates(rows, facts=facts, groups=groups))]
+        )
     ids = [row[0] for row in conn.execute("SELECT id FROM BatchOperations WHERE batch_id='EXT' ORDER BY seq")]
     case.plan(1, ids + ([case.op_id] if with_execution else []))
     for index, op_id in enumerate(ids):
         update_schedule_rows(
-            conn, 1, where="op_id = ?", params=(op_id,),
-            machine_id=None, operator_id=None,
-            start_time=f"2026-09-{9 + index:02d} 00:00:00", end_time=f"2026-09-{10 + index:02d} 00:00:00",
+            conn,
+            1,
+            where="op_id = ?",
+            params=(op_id,),
+            machine_id=None,
+            operator_id=None,
+            start_time=f"2026-09-{9 + index:02d} 00:00:00",
+            end_time=f"2026-09-{10 + index:02d} 00:00:00",
         )
     conn.commit()
     if with_execution:
@@ -58,9 +70,16 @@ def test_template_change_keeps_frozen_batch_cycles_and_execution_facts(run_case,
     case = run_case
     ids = _external_plan(case, with_execution)
     original = [tuple(row) for row in case.conn.execute("SELECT * FROM Schedule ORDER BY id")]
-    settings = case.settings(*(["EXT", "B1"] if with_execution else ["EXT"]),
-        hold_window={"start": "2026-09-09T00:00:00", "end": "2026-09-09T01:00:00"})
-    result = unchanged(case, lambda: compute_run(case.conn, settings, case.projections("EXT", "B1") if with_execution else case.projections("EXT")))
+    settings = case.settings(
+        *(["EXT", "B1"] if with_execution else ["EXT"]),
+        hold_window={"start": "2026-09-09T00:00:00", "end": "2026-09-09T01:00:00"},
+    )
+    result = unchanged(
+        case,
+        lambda: compute_run(
+            case.conn, settings, case.projections("EXT", "B1") if with_execution else case.projections("EXT")
+        ),
+    )
     strategy_cards = result.selection["strategy_cards"]
     assert strategy_cards is not None
     assert strategy_cards["global_reoptimize"]["reused_from_role"] == "rush_minimal_shift"
@@ -84,6 +103,9 @@ def test_template_change_keeps_frozen_batch_cycles_and_execution_facts(run_case,
         assert (rows[ids[1]].start_time, rows[ids[1]].end_time) == (datetime(2026, 9, 10), datetime(2026, 9, 11))
         assert rows[ids[2]].start_time == datetime(2026, 9, 11)
         if with_execution:
-            assert (rows[case.op_id].start_time, rows[case.op_id].end_time) == (datetime(2026, 9, 9, 8), datetime(2026, 9, 9, 10))
+            assert (rows[case.op_id].start_time, rows[case.op_id].end_time) == (
+                datetime(2026, 9, 9, 8),
+                datetime(2026, 9, 9, 10),
+            )
             assert (rows[case.op_id].machine_id, rows[case.op_id].operator_id) == ("M1", "O1")
     assert [tuple(row) for row in case.conn.execute("SELECT * FROM Schedule ORDER BY id")] == original

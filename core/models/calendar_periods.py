@@ -15,8 +15,10 @@ from core.models.content import StoredJsonCorrupt, read_stored_json
 from core.shared.key_sets import keys_conform
 
 MAX_WORK_PERIODS = 8
-DEFAULT_WORK_PERIODS = [{"start": "08:30", "end": "11:50", "day_offset": 0},
-                        {"start": "13:30", "end": "17:30", "day_offset": 0}]
+DEFAULT_WORK_PERIODS = [
+    {"start": "08:30", "end": "11:50", "day_offset": 0},
+    {"start": "13:30", "end": "17:30", "day_offset": 0},
+]
 
 _CLOCK_RE = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]\Z")
 
@@ -220,7 +222,11 @@ def bounds_minutes(bounds: Sequence[Tuple[int, int]]) -> int:
 
 
 def shift_pattern_fields(row):
-    return {"day_offset": row["day_offset"], "is_rest": bool(row["is_rest"]), "periods": decode_periods(row["periods_json"])}
+    return {
+        "day_offset": row["day_offset"],
+        "is_rest": bool(row["is_rest"]),
+        "periods": decode_periods(row["periods_json"]),
+    }
 
 
 BUILTIN_DEFAULT_PERIOD_FACTS: PeriodFacts = admit_periods(DEFAULT_WORK_PERIODS)

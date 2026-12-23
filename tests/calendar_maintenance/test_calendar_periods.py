@@ -19,8 +19,7 @@ from tests._support.calendar_normalization import work_calendar_normalization_co
 
 DAY = "2026-10-05"
 NOW = datetime(2026, 10, 12, 9)
-LUNCH = [{"start": "08:00", "end": "12:00", "day_offset": 0},
-         {"start": "13:00", "end": "17:00", "day_offset": 0}]
+LUNCH = [{"start": "08:00", "end": "12:00", "day_offset": 0}, {"start": "13:00", "end": "17:00", "day_offset": 0}]
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -35,7 +34,9 @@ def _stored_work_day(conn, day=DAY):
 
 def _stored_operator_day(conn, operator_id="O1", day=DAY):
     """这个人这一天库里的个人日历行（没有就是 None）。"""
-    return conn.execute("SELECT * FROM OperatorCalendar WHERE operator_id = ? AND date = ?", (operator_id, day)).fetchone()
+    return conn.execute(
+        "SELECT * FROM OperatorCalendar WHERE operator_id = ? AND date = ?", (operator_id, day)
+    ).fetchone()
 
 
 def _upsert_work_calendar(conn, date_value: str, periods, **fields):
@@ -53,18 +54,30 @@ def _upsert_work_calendar(conn, date_value: str, periods, **fields):
 def _projected(conn, start, end, operator_id=None) -> WindowProjection:
     """库里的日历行经日历内核投影到 [start, end)：与日历页、资源页同一个日历上下文编码器（``facts_calendar_encoder``）；
     给了 ``operator_id`` 时投影这个人（个人日历盖过全局日历），否则投影全局日历。"""
+
     def rows(sql, *params):
         return [dict(row) for row in conn.execute(sql, params)]
 
     frame = ProjectFrame((), () if operator_id is None else (operator_id,))
-    frame.calendar(facts_calendar_encoder({
-        "defaults": rows("SELECT * FROM WorkbenchCalendarDefaults"), "global": rows("SELECT * FROM WorkCalendar"),
-        "personal": rows("SELECT * FROM OperatorCalendar"), "profiles": [], "shift_profiles": [], "patterns": [],
-        "machines": [], "operators": rows("SELECT * FROM Operators"), "downtimes": [],
-    }))
+    frame.calendar(
+        facts_calendar_encoder(
+            {
+                "defaults": rows("SELECT * FROM WorkbenchCalendarDefaults"),
+                "global": rows("SELECT * FROM WorkCalendar"),
+                "personal": rows("SELECT * FROM OperatorCalendar"),
+                "profiles": [],
+                "shift_profiles": [],
+                "patterns": [],
+                "machines": [],
+                "operators": rows("SELECT * FROM Operators"),
+                "downtimes": [],
+            }
+        )
+    )
     days = CalendarDayQueries(frame)
-    handle = days.projection("global" if operator_id is None else "operator", operator_id,
-                             datetime_to_us(start), datetime_to_us(end))
+    handle = days.projection(
+        "global" if operator_id is None else "operator", operator_id, datetime_to_us(start), datetime_to_us(end)
+    )
     days.submit(need_pieces=True, need_owned=False)
     return days.decode(frame.run()).projection(handle)
 
@@ -92,23 +105,26 @@ def test_lunch_is_neither_capacity_nor_a_work_window(schema_conn):
     assert measures["available_hours"] == 8 and measures["effective_hours"] == 6.4
     assert [(piece.start_us, piece.end_us) for piece in projected.merged_pieces()] == [
         (datetime_to_us(dt("08:00")), datetime_to_us(dt("12:00"))),
-        (datetime_to_us(dt("13:00")), datetime_to_us(dt("17:00")))]
+        (datetime_to_us(dt("13:00")), datetime_to_us(dt("17:00"))),
+    ]
 
 
 def test_split_night_uses_explicit_next_day_without_filling_the_break(schema_conn):
-    periods = [{"start": "22:00", "end": "01:00", "day_offset": 0},
-               {"start": "02:00", "end": "06:00", "day_offset": 1}]
+    periods = [{"start": "22:00", "end": "01:00", "day_offset": 0}, {"start": "02:00", "end": "06:00", "day_offset": 1}]
     _upsert_work_calendar(schema_conn, DAY, periods)
     next_day = "2026-10-06"
     effective = _effective(schema_conn)
     assert effective["hours"] == 7
-    assert effective["windows"] == [{"start": DAY + "T22:00:00", "end": next_day + "T01:00:00"},
-                                    {"start": next_day + "T02:00:00", "end": next_day + "T06:00:00"}]
+    assert effective["windows"] == [
+        {"start": DAY + "T22:00:00", "end": next_day + "T01:00:00"},
+        {"start": next_day + "T02:00:00", "end": next_day + "T06:00:00"},
+    ]
     projected = _projected(schema_conn, dt("20:00"), dt("07:00", next_day))
     assert projected.totals().hours()["available_hours"] == 7
     assert [(piece.start_us, piece.end_us) for piece in projected.merged_pieces()] == [
         (datetime_to_us(dt("22:00")), datetime_to_us(dt("01:00", next_day))),
-        (datetime_to_us(dt("02:00", next_day)), datetime_to_us(dt("06:00", next_day)))]
+        (datetime_to_us(dt("02:00", next_day)), datetime_to_us(dt("06:00", next_day))),
+    ]
 
 
 def test_calendar_range_builds_once_per_day_and_only_reads_new_receipt_refs(schema_conn, monkeypatch):
@@ -142,8 +158,13 @@ def test_calendar_range_builds_once_per_day_and_only_reads_new_receipt_refs(sche
     monkeypatch.setattr(domain._admin, "build_work_calendar_from_payload", counted_build)
     monkeypatch.setattr(domain._admin.repo, "upsert_many", save_models)
     monkeypatch.setattr(domain._query, "created_refs", read_refs)
-    request = {"start_date": "2026-10-12", "end_date": "2026-10-14", "scope": "all",
-               "operation": "upsert", "fields": {"note": "一起调整"}}
+    request = {
+        "start_date": "2026-10-12",
+        "end_date": "2026-10-14",
+        "scope": "all",
+        "operation": "upsert",
+        "fields": {"note": "一起调整"},
+    }
     preview = domain.preview(request, now=NOW)
     assert len(built) == 3
     changes, _stamp = domain.prepare_range_confirm(preview)
@@ -170,23 +191,39 @@ def test_calendar_range_preserves_confirm_time_facts_and_minute_conflicts(schema
 
     domain = WorkbenchCalendarService(schema_conn)
     eight_hours = [{"start": "08:00", "end": "16:00", "day_offset": 0}]
-    request = {"start_date": DAY, "end_date": DAY, "fields": {"periods": eight_hours}, "scope": "all", "operation": "upsert"}
+    request = {
+        "start_date": DAY,
+        "end_date": DAY,
+        "fields": {"periods": eight_hours},
+        "scope": "all",
+        "operation": "upsert",
+    }
     preview = domain.preview(request, now=NOW)
     _upsert_work_calendar(schema_conn, DAY, [{"start": "08:00", "end": "15:00", "day_offset": 0}])
     with pytest.raises(WorkbenchCommandRejected, match="范围里的日历已经变了"):
         domain.prepare_range_confirm(preview)
     for fields in (
         {"periods": None},
-        {"periods": [{"start": "08:00", "end": "12:00", "day_offset": 0},
-                     {"start": "11:00", "end": "15:00", "day_offset": 0}]},
-        {"periods": [{"start": "08:00", "end": "08:00", "day_offset": 0},
-                     {"start": "09:00", "end": "10:00", "day_offset": 1}]},
+        {
+            "periods": [
+                {"start": "08:00", "end": "12:00", "day_offset": 0},
+                {"start": "11:00", "end": "15:00", "day_offset": 0},
+            ]
+        },
+        {
+            "periods": [
+                {"start": "08:00", "end": "08:00", "day_offset": 0},
+                {"start": "09:00", "end": "10:00", "day_offset": 1},
+            ]
+        },
     ):
         with pytest.raises(ValidationError) as error:
             domain.preview({**request, "fields": fields}, now=NOW)
         assert error.value.field == "fields.periods"
     saved_day = _stored_work_day(schema_conn, DAY)
-    assert saved_day is not None and decode_periods(saved_day["periods_json"]) == [{"start": "08:00", "end": "15:00", "day_offset": 0}]
+    assert saved_day is not None and decode_periods(saved_day["periods_json"]) == [
+        {"start": "08:00", "end": "15:00", "day_offset": 0}
+    ]
 
 
 def test_zero_and_full_day_hours_keep_their_windows_through_confirmation(schema_conn):
@@ -195,8 +232,10 @@ def test_zero_and_full_day_hours_keep_their_windows_through_confirmation(schema_
 
     domain = WorkbenchCalendarService(schema_conn)
     for hours, periods in ((24, [{"start": "08:00", "end": "08:00", "day_offset": 0}]), (0, [])):
-        preview = domain.preview({"start_date": DAY, "end_date": DAY, "scope": "all",
-                                  "operation": "upsert", "fields": {"periods": periods}}, now=NOW)
+        preview = domain.preview(
+            {"start_date": DAY, "end_date": DAY, "scope": "all", "operation": "upsert", "fields": {"periods": periods}},
+            now=NOW,
+        )
         assert preview.days[0]["after"]["effective"]["hours"] == hours
         assert _confirm_range(domain, schema_conn, preview).result == "committed"
         row = _stored_work_day(schema_conn, DAY)
@@ -235,7 +274,9 @@ def test_explicit_periods_replace_stored_periods_and_omitted_periods_keep_them(s
         assert decode_period_facts(proposed.periods_json).hours == 8
         with TransactionManager(schema_conn).transaction(begin_immediate=True):
             normalized = op_domain.normalize("upsert", {"date": DAY, "fields": {"type": "work", "periods": LUNCH}})
-            result = op_domain.apply_checked("upsert", normalized, op_domain.day_state(DAY, op_domain.range_states(DAY, DAY)))
+            result = op_domain.apply_checked(
+                "upsert", normalized, op_domain.day_state(DAY, op_domain.range_states(DAY, DAY))
+            )
     else:
         schema_conn.execute(
             "INSERT INTO WorkCalendar(date,day_type,efficiency_bp,allow_normal,allow_urgent,periods_json) "
@@ -244,8 +285,10 @@ def test_explicit_periods_replace_stored_periods_and_omitted_periods_keep_them(s
         )
         schema_conn.commit()
         cal_domain = WorkbenchCalendarService(schema_conn)
-        preview = cal_domain.preview({"start_date": DAY, "end_date": DAY, "scope": "all",
-                                      "operation": "upsert", "fields": {"periods": LUNCH}}, now=NOW)
+        preview = cal_domain.preview(
+            {"start_date": DAY, "end_date": DAY, "scope": "all", "operation": "upsert", "fields": {"periods": LUNCH}},
+            now=NOW,
+        )
         assert preview.days[0]["after"]["effective"]["hours"] == 8
         result = _confirm_range(cal_domain, schema_conn, preview)
     assert result.result == "committed"
@@ -268,11 +311,21 @@ def test_explicit_periods_replace_stored_periods_and_omitted_periods_keep_them(s
     else:
         cal_domain = WorkbenchCalendarService(schema_conn)
         with pytest.raises(ValidationError) as exc_info:
-            cal_domain.preview({"start_date": DAY, "end_date": DAY, "scope": "all",
-                                "operation": "upsert", "fields": {"periods": None}}, now=NOW)
+            cal_domain.preview(
+                {
+                    "start_date": DAY,
+                    "end_date": DAY,
+                    "scope": "all",
+                    "operation": "upsert",
+                    "fields": {"periods": None},
+                },
+                now=NOW,
+            )
         assert exc_info.value.field == "fields.periods"
-        preview = cal_domain.preview({"start_date": DAY, "end_date": DAY, "scope": "all",
-                                      "operation": "upsert", "fields": {"note": "仅改备注"}}, now=NOW)
+        preview = cal_domain.preview(
+            {"start_date": DAY, "end_date": DAY, "scope": "all", "operation": "upsert", "fields": {"note": "仅改备注"}},
+            now=NOW,
+        )
         note_only = _confirm_range(cal_domain, schema_conn, preview)
     assert note_only.result == "committed"
     updated = _stored_operator_day(schema_conn, "O1", DAY) if personal else _stored_work_day(schema_conn, DAY)
@@ -296,7 +349,10 @@ def _holiday_row(conn, personal):
     table_columns = "date,day_type,efficiency_bp,allow_normal,allow_urgent,periods_json"
     if personal:
         conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('O1','Operator')")
-        conn.execute(f"INSERT INTO OperatorCalendar(operator_id,{table_columns}) VALUES ('O1',?,'holiday',10000,'no','no','[]')", (DAY,))
+        conn.execute(
+            f"INSERT INTO OperatorCalendar(operator_id,{table_columns}) VALUES ('O1',?,'holiday',10000,'no','no','[]')",
+            (DAY,),
+        )
     else:
         conn.execute(f"INSERT INTO WorkCalendar({table_columns}) VALUES (?,'holiday',10000,'no','no','[]')", (DAY,))
     conn.commit()
@@ -324,8 +380,11 @@ def test_holiday_switched_to_work_without_periods_is_rejected(schema_conn, perso
 
     _holiday_row(schema_conn, personal)
     domain = WorkbenchOperatorCalendarService(schema_conn, "O1") if personal else WorkbenchCalendarService(schema_conn)
-    stored = (lambda: _stored_operator_day(schema_conn, "O1", DAY)) if personal else (
-        lambda: _stored_work_day(schema_conn, DAY))
+    stored = (
+        (lambda: _stored_operator_day(schema_conn, "O1", DAY))
+        if personal
+        else (lambda: _stored_work_day(schema_conn, DAY))
+    )
 
     with pytest.raises(ValidationError) as rejected:
         _apply_upsert(domain, schema_conn, {"type": "work"}, personal)
@@ -349,9 +408,11 @@ def test_holiday_switched_to_work_without_periods_is_rejected(schema_conn, perso
 OVERLAPPING = [{"start": "08:00", "end": "12:00", "day_offset": 0}, {"start": "11:00", "end": "15:00", "day_offset": 0}]
 
 
-@pytest.mark.parametrize("raw", ["broken-periods-json", "null", '{"start":"08:00","end":"12:00","day_offset":0}',
-                                 b"[]", json.dumps(OVERLAPPING)],
-                         ids=["not_json", "null", "not_list", "blob", "overlapping"])
+@pytest.mark.parametrize(
+    "raw",
+    ["broken-periods-json", "null", '{"start":"08:00","end":"12:00","day_offset":0}', b"[]", json.dumps(OVERLAPPING)],
+    ids=["not_json", "null", "not_list", "blob", "overlapping"],
+)
 def test_damaged_stored_periods_are_storage_failures_while_the_same_input_stays_an_input_error(schema_conn, raw):
     from core.errors import ValidationError
     from core.models.calendar_periods import decode_periods
@@ -361,8 +422,11 @@ def test_damaged_stored_periods_are_storage_failures_while_the_same_input_stays_
     with pytest.raises(StoredJsonCorrupt) as stored:
         decode_periods(raw)
     assert (stored.value.code, stored.value.status) == ("storage_failure", 500)
-    schema_conn.execute("INSERT INTO WorkCalendar(date,day_type,efficiency_bp,allow_normal,allow_urgent,periods_json) "
-                        "VALUES (?,'workday',10000,'yes','yes',?)", (DAY, raw))
+    schema_conn.execute(
+        "INSERT INTO WorkCalendar(date,day_type,efficiency_bp,allow_normal,allow_urgent,periods_json) "
+        "VALUES (?,'workday',10000,'yes','yes',?)",
+        (DAY, raw),
+    )
     schema_conn.commit()
     domain = WorkbenchCalendarService(schema_conn)
     request = {"start_date": DAY, "end_date": DAY, "scope": "all", "operation": "upsert"}
@@ -392,10 +456,21 @@ def test_global_range_rejects_holiday_turned_work_but_fresh_dates_take_defaults(
     assert _confirm_range(domain, schema_conn, preview).result == "committed"
 
     # 范围里显式给空数组：假期也可明确改成零工时工作日。
-    explicit = domain.preview({"scope": "all", "operation": "upsert", "start_date": DAY, "end_date": DAY,
-                               "fields": {"type": "work", "periods": []}}, now=NOW)
+    explicit = domain.preview(
+        {
+            "scope": "all",
+            "operation": "upsert",
+            "start_date": DAY,
+            "end_date": DAY,
+            "fields": {"type": "work", "periods": []},
+        },
+        now=NOW,
+    )
     assert explicit.days[0]["after"]["row"]["day_type"] == "workday"
-    assert explicit.days[0]["after"]["row"]["periods_json"] == "[]" and explicit.days[0]["after"]["effective"]["hours"] == 0.0
+    assert (
+        explicit.days[0]["after"]["row"]["periods_json"] == "[]"
+        and explicit.days[0]["after"]["effective"]["hours"] == 0.0
+    )
 
 
 def test_zero_period_day_window_is_midnight_whatever_day_type_wrote_it(schema_conn):
@@ -419,7 +494,9 @@ def test_month_total_gives_a_month_end_night_tail_to_the_next_month_first_shift(
     last = month["days"][-1]
     assert last["date"] == "2026-10-31" and last["effective"]["hours"] == 6
     assert (last["effective"]["window_start"], last["effective"]["window_end"]) == (
-        "2026-10-31T20:00:00", "2026-11-01T02:00:00")
+        "2026-10-31T20:00:00",
+        "2026-11-01T02:00:00",
+    )
     # 十月 22 个周一至周五按默认 440 分钟；10-31（周六）20:00 起归本月到次月 1 日 01:00，共 5 小时。
     assert month["stats"]["effective_hours"] == (22 * 440 + 300) / 60
     assert month["stats"]["work_days"] == 23
@@ -428,8 +505,10 @@ def test_month_total_gives_a_month_end_night_tail_to_the_next_month_first_shift(
 def test_month_total_reads_the_next_month_first_row_loudly(schema_conn):
     from core.models.content import StoredJsonCorrupt
 
-    schema_conn.execute("INSERT INTO WorkCalendar(date,day_type,efficiency_bp,allow_normal,allow_urgent,periods_json) "
-                        "VALUES ('2026-11-01','workday',10000,'yes','yes','broken-periods-json')")
+    schema_conn.execute(
+        "INSERT INTO WorkCalendar(date,day_type,efficiency_bp,allow_normal,allow_urgent,periods_json) "
+        "VALUES ('2026-11-01','workday',10000,'yes','yes','broken-periods-json')"
+    )
     schema_conn.commit()
     domain = WorkbenchCalendarService(schema_conn)
     with TransactionManager(schema_conn).transaction():
@@ -472,8 +551,16 @@ def test_range_preview_longer_than_one_frame_reads_every_day_in_bounded_frames(s
     run = ProjectFrame.run
     monkeypatch.setattr(ProjectFrame, "run", lambda frame: frames.append(frame) or run(frame))
     domain = WorkbenchCalendarService(schema_conn)
-    preview = domain.preview({"start_date": first.isoformat(), "end_date": last.isoformat(), "scope": "all",
-                              "operation": "delete", "fields": {}}, now=NOW)
+    preview = domain.preview(
+        {
+            "start_date": first.isoformat(),
+            "end_date": last.isoformat(),
+            "scope": "all",
+            "operation": "delete",
+            "fields": {},
+        },
+        now=NOW,
+    )
     assert len(frames) == 4
     days = {item["date"]: item for item in preview.days}
     assert len(days) == MAX_CALENDAR_DATES + 10

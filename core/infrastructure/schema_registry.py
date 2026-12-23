@@ -89,7 +89,9 @@ _MODULES: Tuple[SchemaModule, ...] = (
     _ddl_module(resource_objects, "missing_workbench_resource: ", "bad_workbench_resource: "),
     _ddl_module(process_objects, "missing_workbench_process: ", "bad_workbench_process: "),
     _ddl_module(plan_identity_objects, "missing_workbench_plan_identity: ", "bad_workbench_plan_identity: "),
-    _ddl_module(schedule_version_archive_objects, "missing_schedule_version_archive:", "invalid_schedule_version_archive:"),
+    _ddl_module(
+        schedule_version_archive_objects, "missing_schedule_version_archive:", "invalid_schedule_version_archive:"
+    ),
     # 执行台账与来源修订的核对还读各自的时钟或种子行。
     SchemaModule(execution_ledger_objects, execution_ledger_contract_issues, execution_ledger_initialization_sql),
     _ddl_module(execution_void_objects, "missing_execution_void:", "invalid_execution_void:"),
@@ -127,10 +129,7 @@ def schema_contract_issues(structure: SchemaStructure) -> List[str]:
     declared: Set[Tuple[str, str]] = set()
     for module in _MODULES:
         issues.extend(module.contract_issues(structure))
-        declared.update(
-            (obj_type, name)
-            for obj_type, name, _sql in declared_objects(module.objects, canonical_sql)
-        )
+        declared.update((obj_type, name) for obj_type, name, _sql in declared_objects(module.objects, canonical_sql))
     unexpected = sorted(structure.user_object_keys() - declared)
     issues.extend(f"unexpected_schema_object: {obj_type}:{name}" for obj_type, name in unexpected)
     return issues

@@ -23,8 +23,16 @@ def changeover_event_ref(side, event):
     previous = event["previous_row_ref"]
     if previous is None:
         previous = "actual:" + event["previous_operation_ref"]
-    return ":".join((side, event["machine_ref"], previous, _segment_text(event["previous_segment_index"]),
-                     event["next_row_ref"], _segment_text(event["next_segment_index"])))
+    return ":".join(
+        (
+            side,
+            event["machine_ref"],
+            previous,
+            _segment_text(event["previous_segment_index"]),
+            event["next_row_ref"],
+            _segment_text(event["next_segment_index"]),
+        )
+    )
 
 
 def changeover_event_drill(
@@ -130,17 +138,19 @@ class DecisionChangeovers:
         result = []
         for value in events:
             current = occupancy.row(value["next_operation_ref"])
-            result.append({
-                "event_ref": changeover_event_ref(side, value),
-                "event_side": side,
-                "machine_ref": value["machine_ref"],
-                "machine_label": value["machine_label"],
-                "next_start": value["next_start"],
-                "next_batch_id": current["batch_label"],
-                "_value": value,
-                "_next": current,
-                "_key": comp,
-            })
+            result.append(
+                {
+                    "event_ref": changeover_event_ref(side, value),
+                    "event_side": side,
+                    "machine_ref": value["machine_ref"],
+                    "machine_label": value["machine_label"],
+                    "next_start": value["next_start"],
+                    "next_batch_id": current["batch_label"],
+                    "_value": value,
+                    "_next": current,
+                    "_key": comp,
+                }
+            )
         return result
 
     def _raw_overlaps(self, key, side, *, machine_ref):
@@ -148,33 +158,34 @@ class DecisionChangeovers:
         overlaps = [
             issue
             for issue in self.scan(comp).issues()
-            if issue["code"] == "arrangement_conflict"
-            and (machine_ref is None or issue["machine_ref"] == machine_ref)
+            if issue["code"] == "arrangement_conflict" and (machine_ref is None or issue["machine_ref"] == machine_ref)
         ]
         result = []
         for issue in overlaps:
             current = self._endpoint_task(comp, issue["next_operation_ref"], issue["next_row_ref"])
-            result.append({
-                "event_side": side,
-                "machine_label": issue["machine_label"],
-                "next_start": issue["next_start"],
-                "next_batch_id": current["batch_label"],
-                "_tie_key": (
-                    side,
-                    issue["machine_ref"],
-                    issue["previous_operation_ref"],
-                    issue["previous_row_ref"] or "",
-                    issue["previous_start"],
-                    issue["previous_end"],
-                    issue["next_operation_ref"],
-                    issue["next_row_ref"] or "",
-                    issue["next_start"],
-                    issue["next_end"],
-                ),
-                "_value": issue,
-                "_next": current,
-                "_key": comp,
-            })
+            result.append(
+                {
+                    "event_side": side,
+                    "machine_label": issue["machine_label"],
+                    "next_start": issue["next_start"],
+                    "next_batch_id": current["batch_label"],
+                    "_tie_key": (
+                        side,
+                        issue["machine_ref"],
+                        issue["previous_operation_ref"],
+                        issue["previous_row_ref"] or "",
+                        issue["previous_start"],
+                        issue["previous_end"],
+                        issue["next_operation_ref"],
+                        issue["next_row_ref"] or "",
+                        issue["next_start"],
+                        issue["next_end"],
+                    ),
+                    "_value": issue,
+                    "_next": current,
+                    "_key": comp,
+                }
+            )
         return result
 
     def _materialize_event(self, raw_event, *, window_bounds, include_drill: bool):
@@ -191,28 +202,33 @@ class DecisionChangeovers:
             "event_ref": raw_event["event_ref"],
             "event_side": side,
             "predecessor_outside_window": local_time(value["previous_start"]) < window_bounds[0],
-            "data_gaps": [] if value["state"] == "complete" else [{"code": "arrangement_conflict", "message": "此设备的实际安排存在重叠。"}],
+            "data_gaps": []
+            if value["state"] == "complete"
+            else [{"code": "arrangement_conflict", "message": "此设备的实际安排存在重叠。"}],
             "previous": self._endpoint_payload(previous),
             "next": self._endpoint_payload(current),
         }
         if include_drill:
             located = (("next", current),) if unarranged else (("previous", previous), ("next", current))
-            row["drill"] = {"previous": None, **{
-                name: changeover_event_drill(
-                    source,
-                    value,
-                    prefix=name,
-                    side=side,
-                    candidate_ref=source.selected_ref,
-                    batch_ref=task["batch_ref"],
-                    operation_ref=task["operation_ref"],
-                    row_ref=task["row_ref"],
-                    window_bounds=window_bounds,
-                    task_bounds=task["bounds"],
-                    comparison_tab="changeovers",
-                )
-                for name, task in located
-            }}
+            row["drill"] = {
+                "previous": None,
+                **{
+                    name: changeover_event_drill(
+                        source,
+                        value,
+                        prefix=name,
+                        side=side,
+                        candidate_ref=source.selected_ref,
+                        batch_ref=task["batch_ref"],
+                        operation_ref=task["operation_ref"],
+                        row_ref=task["row_ref"],
+                        window_bounds=window_bounds,
+                        task_bounds=task["bounds"],
+                        comparison_tab="changeovers",
+                    )
+                    for name, task in located
+                },
+            }
         return row
 
     def _materialize_overlap(self, raw_overlap, *, window_bounds):
@@ -254,15 +270,12 @@ class DecisionChangeovers:
 
     def _materialized(self, rows, *, include_drill: bool):
         window_bounds = self.source.window_bounds
-        return [
-            self._materialize_event(row, window_bounds=window_bounds, include_drill=include_drill)
-            for row in rows
-        ]
+        return [self._materialize_event(row, window_bounds=window_bounds, include_drill=include_drill) for row in rows]
 
     def paged_impacts(self, filters, *, offset, size):
         """One page of the type events in ``filters``, in their order, and their total."""
         rows = self._sorted_events(filters)
-        return self._materialized(rows[offset:offset + size], include_drill=True), len(rows)
+        return self._materialized(rows[offset : offset + size], include_drill=True), len(rows)
 
     def impacts(self, filters):
         """Every type event in ``filters``, in their order (without UI drill targets)."""
@@ -297,8 +310,14 @@ class DecisionChangeovers:
         for side, key, metrics in (("before", "reference", before), ("after", self.source.selected_ref, after)):
             scan = self.scan(key)
             sides[side] = {
-                **{name: {field: value for field, value in item.items() if field not in COVERAGE_MEMBER_FIELDS} for name, item in metrics.items()},
-                "state": scan.state, "conflict": scan.conflict, "conflict_count": scan.conflict_count,
-                "unknown_count": scan.unknown_count, "issues": scan.issues(),
+                **{
+                    name: {field: value for field, value in item.items() if field not in COVERAGE_MEMBER_FIELDS}
+                    for name, item in metrics.items()
+                },
+                "state": scan.state,
+                "conflict": scan.conflict,
+                "conflict_count": scan.conflict_count,
+                "unknown_count": scan.unknown_count,
+                "issues": scan.issues(),
             }
         return {"scope": "fixed_changeover_window", **sides, "deltas": deltas}

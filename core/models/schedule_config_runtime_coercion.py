@@ -42,9 +42,12 @@ def _coerce_number(spec: RuntimeConfigFieldSpec, value: Any, *, label: str) -> A
     try:
         if spec.field_type == "float":
             return parse_required_float(value, field=label, min_value=spec.min_value)
-        return parse_required_int(value, field=label,
-                                  min_value=(None if spec.min_value is None else int(spec.min_value)),
-                                  max_value=spec.max_value)
+        return parse_required_int(
+            value,
+            field=label,
+            min_value=(None if spec.min_value is None else int(spec.min_value)),
+            max_value=spec.max_value,
+        )
     except ValidationError as exc:
         raise ValidationError(exc.message, field=spec.key) from exc
 

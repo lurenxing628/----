@@ -25,7 +25,9 @@ from tests.workbench.wb_run_support import candidate_case as _case  # noqa: F401
 from tests.workbench.wb_run_support import candidate_connect as connect
 
 
-def test_candidate_adoption_write_lock_encodes_no_schedule_instant_and_no_history_objective(candidate_case, monkeypatch):
+def test_candidate_adoption_write_lock_encodes_no_schedule_instant_and_no_history_objective(
+    candidate_case, monkeypatch
+):
     """候选采用的排程行时间列与历史条目目标 JSON 都在写锁外编好，写锁内只补版本号、只编六键时间；落库字段自洽。"""
     case = candidate_case
     case.operation(seq=2)
@@ -114,20 +116,29 @@ def test_adoption_history_entry_digests_the_checked_run_archive(candidate_case):
     assert adopted["ok"] and not adopted["replayed"], adopted
     entry = case.conn.execute(
         "SELECT entry_ref, run_ref, candidate_ref, objective_json, static_condition_digest, default_7d_calendar_digest"
-        " FROM WorkbenchHistoryEntries WHERE request_key=?", (KEY,),
+        " FROM WorkbenchHistoryEntries WHERE request_key=?",
+        (KEY,),
     ).fetchone()
     assert entry["candidate_ref"] == ref
     store = CandidateStore(case.conn)
     with candidate_read_snapshot(case.conn):
         capture = store.capture(entry["run_ref"])
-        packet = RunPacket(entry["run_ref"], capture, store.generation_facts(capture),
-                           store.receipt(store.run(entry["run_ref"])), store.candidate(ref), store.tasks(ref))
+        packet = RunPacket(
+            entry["run_ref"],
+            capture,
+            store.generation_facts(capture),
+            store.receipt(store.run(entry["run_ref"])),
+            store.candidate(ref),
+            store.tasks(ref),
+        )
     # 与写入时同口径：摘要用已读出的存档在快照外算（摘要要调内核）。
     objective, static_digest, calendar_digest = extract_entry_condition_digests(packet, history_window_bounds(packet))
     # 核对没有改动它读出的存档：条目与重新读出的存档算出同一份目标与条件摘要。
     assert static_digest is not None and calendar_digest is not None
     assert (entry["objective_json"], entry["static_condition_digest"], entry["default_7d_calendar_digest"]) == (
-        canonical_json(objective), static_digest, calendar_digest
+        canonical_json(objective),
+        static_digest,
+        calendar_digest,
     )
 
 
@@ -221,12 +232,17 @@ def test_http_candidate_adopt_rejection_points_at_the_reason_or_operator_field(c
     client = api(case)
     token = client.post(BASE + ref + "/adopt-preview", json={}).get_json()["data"]["write_context"]["write_token"]
     before = snapshot(case.conn)
-    response = client.post(BASE + ref + "/adopt", json={"write_token": token, "request_key": KEY,
-                                                         "input": {**INTENT, field: value}})
+    response = client.post(
+        BASE + ref + "/adopt", json={"write_token": token, "request_key": KEY, "input": {**INTENT, field: value}}
+    )
     assert response.status_code == 422, response.get_json()
     error = response.get_json()["error"]
     message = "采用原因或声明操作人为空、过长或含无效字符。"
-    assert (error["code"], error["message"], error["fields"]) == ("invalid_input", message, [{"path": field, "message": message}])
+    assert (error["code"], error["message"], error["fields"]) == (
+        "invalid_input",
+        message,
+        [{"path": field, "message": message}],
+    )
     assert snapshot(case.conn) == before
 
 
@@ -237,16 +253,23 @@ def test_http_candidate_adopt_without_reason_records_one_default_note_in_receipt
     ref = candidate(case)
     client = api(case)
     token = client.post(BASE + ref + "/adopt-preview", json={}).get_json()["data"]["write_context"]["write_token"]
-    response = client.post(BASE + ref + "/adopt", json={"write_token": token, "request_key": KEY,
-                                                         "input": {"declared_operator": " 计划员 "}})
+    response = client.post(
+        BASE + ref + "/adopt",
+        json={"write_token": token, "request_key": KEY, "input": {"declared_operator": " 计划员 "}},
+    )
     assert response.status_code == 200, response.get_json()
     admitted = {"reason": "正式采用排产方案", "declared_operator": "计划员"}
-    stored = case.conn.execute("SELECT input_json FROM WorkbenchCommandReceipts WHERE request_key=?", (KEY,)).fetchone()[0]
+    stored = case.conn.execute(
+        "SELECT input_json FROM WorkbenchCommandReceipts WHERE request_key=?", (KEY,)
+    ).fetchone()[0]
     assert json.loads(stored) == admitted
-    head = case.conn.execute("SELECT reason, declared_operator FROM ScheduleHistory WHERE request_key=?", (KEY,)).fetchone()
+    head = case.conn.execute(
+        "SELECT reason, declared_operator FROM ScheduleHistory WHERE request_key=?", (KEY,)
+    ).fetchone()
     assert tuple(head) == (admitted["reason"], admitted["declared_operator"])
-    logged = json.loads(case.conn.execute(
-        "SELECT detail FROM OperationLogs WHERE action='adopt_run_candidate'").fetchone()[0])
+    logged = json.loads(
+        case.conn.execute("SELECT detail FROM OperationLogs WHERE action='adopt_run_candidate'").fetchone()[0]
+    )
     assert (logged["reason"], logged["declared_operator"]) == (admitted["reason"], admitted["declared_operator"])
 
 
@@ -256,8 +279,9 @@ def test_http_candidate_adopt_rejects_the_retired_confirm_key(candidate_case):
     client = api(case)
     token = client.post(BASE + ref + "/adopt-preview", json={}).get_json()["data"]["write_context"]["write_token"]
     before = snapshot(case.conn)
-    response = client.post(BASE + ref + "/adopt", json={"write_token": token, "request_key": KEY,
-                                                         "input": {**INTENT, "confirm": True}})
+    response = client.post(
+        BASE + ref + "/adopt", json={"write_token": token, "request_key": KEY, "input": {**INTENT, "confirm": True}}
+    )
     assert response.status_code == 400, response.get_json()
     assert response.get_json()["error"]["code"] == "invalid_input"
     assert snapshot(case.conn) == before
@@ -285,11 +309,14 @@ def test_one_adoption_records_one_reading_of_the_app_clock(candidate_case):
     assert response.status_code == 200, response.get_json()
     assert len(readings) == 1
     head = case.conn.execute("SELECT adopted_at FROM ScheduleHistory ORDER BY version DESC LIMIT 1").fetchone()[0]
-    logged = json.loads(case.conn.execute(
-        "SELECT detail FROM OperationLogs WHERE action='adopt_run_candidate'").fetchone()[0])["adopted_at"]
-    entry = json.loads(case.conn.execute(
-        "SELECT times_json FROM WorkbenchHistoryEntries WHERE request_key=?", (KEY,)).fetchone()[0])["adopted_at"]
+    logged = json.loads(
+        case.conn.execute("SELECT detail FROM OperationLogs WHERE action='adopt_run_candidate'").fetchone()[0]
+    )["adopted_at"]
+    entry = json.loads(
+        case.conn.execute("SELECT times_json FROM WorkbenchHistoryEntries WHERE request_key=?", (KEY,)).fetchone()[0]
+    )["adopted_at"]
     assert head == logged == entry == "2026-10-07T23:59:59"
+
 
 def test_unreadable_archive_json_blocks_adoption_while_other_storage_failures_surface(candidate_case, monkeypatch):
     from datetime import datetime
@@ -367,15 +394,21 @@ def test_candidate_adoption_uses_live_wall_clock_and_surfaces_wip_eta_expired(ca
     settings = case.settings("B1", start_date="2026-09-09", end_date="2026-09-20")
 
     v1_ref = candidate(case, settings)
-    v1 = service(case.conn).adopt(v1_ref, preview(case, v1_ref), "a1-eta-v1-adopt-0001", INTENT)["data"]["official_plan"]
+    v1 = service(case.conn).adopt(v1_ref, preview(case, v1_ref), "a1-eta-v1-adopt-0001", INTENT)["data"][
+        "official_plan"
+    ]
     op_ref = case.conn.execute(
         "SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key=?", (str(case.op_id),)
     ).fetchone()[0]
-    created = case.command("create", case.task(v1["version"], case.op_id), {
-        "actual_start": "2026-09-09T09:00:00",
-        "actual_machine_ref": case.ref("machine", "M1"),
-        "actual_operator_ref": case.ref("operator", "O1"),
-    })
+    created = case.command(
+        "create",
+        case.task(v1["version"], case.op_id),
+        {
+            "actual_start": "2026-09-09T09:00:00",
+            "actual_machine_ref": case.ref("machine", "M1"),
+            "actual_operator_ref": case.ref("operator", "O1"),
+        },
+    )
     assert created["result"] == "committed", created
     eta_res = WorkbenchExecutionProgressService(
         case.conn, clock=lambda: datetime(2026, 9, 9, 9, 30)
@@ -448,14 +481,21 @@ def test_storage_query_failure_is_not_a_business_rejection_of_the_plan():
     message = "要原样保留的前道原安排晚于同批后道的开工时间，本次没有写入新排程。请刷新后核对前后道安排与报工。"
     conflict = AppError(ErrorCode.SCHEDULE_CONFLICT, message, details={"reason": "locked_predecessor_finish_conflict"})
     assert (adoption_business_rejection(conflict), business_failure(conflict)) == (
-        True, {"code": "locked_predecessor_finish_conflict", "message": message})
+        True,
+        {"code": "locked_predecessor_finish_conflict", "message": message},
+    )
 
 
-@pytest.mark.parametrize("drifts,expected", [
-    pytest.param(1, "committed", id="one-drift-recomputes-once"),
-    pytest.param(2, "snapshot_stale", id="two-drifts-stale"),
-])
-def test_adoption_validates_holding_no_sqlite_lock_and_settles_concurrent_writes(candidate_case, monkeypatch, drifts, expected):
+@pytest.mark.parametrize(
+    "drifts,expected",
+    [
+        pytest.param(1, "committed", id="one-drift-recomputes-once"),
+        pytest.param(2, "snapshot_stale", id="two-drifts-stale"),
+    ],
+)
+def test_adoption_validates_holding_no_sqlite_lock_and_settles_concurrent_writes(
+    candidate_case, monkeypatch, drifts, expected
+):
     """回滚日志（DELETE）模式下采用停在第二阶段（完整复核，不开事务）时不持任何 SQLite 锁：第二条连接 200ms 忙等的
     BEGIN IMMEDIATE→改备注→COMMIT 立即成功。放行后库已变就重读重核一轮再采用；两轮都变按 409 snapshot_stale 拒绝，
     正式计划、回执与历史零写入。每一轮第二阶段（新鲜度复核、写票快照核对、完整复核与备好正式计划和历史摘要）从读事务
@@ -478,8 +518,13 @@ def test_adoption_validates_holding_no_sqlite_lock_and_settles_concurrent_writes
         loaded = load(conn, candidate_ref, clock=clock)
         if conn is case.conn:
             window = []
-            seen.append({"transaction": has_active_transaction_on_current_thread(),
-                         "in_transaction": case.conn.in_transaction, "sql": window})
+            seen.append(
+                {
+                    "transaction": has_active_transaction_on_current_thread(),
+                    "in_transaction": case.conn.in_transaction,
+                    "sql": window,
+                }
+            )
             if len(seen) <= drifts:
                 paused, resume = pauses[len(seen) - 1]
                 paused.set()

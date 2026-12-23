@@ -54,11 +54,15 @@ def test_http_202_single_background_worker_real_engine_and_replay(runtime_api, m
     assert final["state"] == "complete" and final["result_persisted"]
     assert 1 <= len(final["candidates"]) <= 3 and len(calls) == 1
     assert case.conn.execute("SELECT COUNT(*) FROM WorkbenchRunCandidateTasks").fetchone()[0] == sum(
-        row["task_count"] for row in final["candidates"])
-    receipt = json.loads(case.conn.execute(
-        "SELECT result_json FROM WorkbenchRunReceipts WHERE run_ref=?", (ref,)).fetchone()[0])
+        row["task_count"] for row in final["candidates"]
+    )
+    receipt = json.loads(
+        case.conn.execute("SELECT result_json FROM WorkbenchRunReceipts WHERE run_ref=?", (ref,)).fetchone()[0]
+    )
     selection = receipt["selection"]
-    assert selection["selected_candidate_ref"] == next(row["candidate_ref"] for row in final["candidates"] if row["selected"])
+    assert selection["selected_candidate_ref"] == next(
+        row["candidate_ref"] for row in final["candidates"] if row["selected"]
+    )
     assert set(selection["objective_winners"]) == set(selection["target_objectives"])
     assert set(selection["objective_winners"].values()) <= {row["candidate_ref"] for row in final["candidates"]}
 
@@ -139,8 +143,11 @@ def test_schedule_lock_wait_skips_connections_and_reads_until_release_or_stop(ow
     monkeypatch.setattr(run_worker, "RUN_SCHEDULE_LOCK", lock)
     monkeypatch.setattr(run_runtime, "get_connection", connect)
     monkeypatch.setattr(run_jobs, "read_run_head", read)
-    monkeypatch.setattr(WorkbenchRunWorker, "execute",
-                        lambda worker, run_ref, *, admit_claim: execute(worker, run_ref, admit_claim=admit_claim))
+    monkeypatch.setattr(
+        WorkbenchRunWorker,
+        "execute",
+        lambda worker, run_ref, *, admit_claim: execute(worker, run_ref, admit_claim=admit_claim),
+    )
     monkeypatch.setattr(runtime, "_verify", verify)
     errors = []
 
@@ -177,7 +184,10 @@ def test_schedule_lock_wait_skips_connections_and_reads_until_release_or_stop(ow
                 thread.join(timeout=15)
                 assert not thread.is_alive()
                 assert (connect.call_count, read.call_count, execute.call_count, verify.call_count) == (1, 0, 1, 1)
-                assert case.conn.execute("SELECT state FROM WorkbenchRunJobs WHERE run_ref=?", (ref,)).fetchone()[0] == "complete"
+                assert (
+                    case.conn.execute("SELECT state FROM WorkbenchRunJobs WHERE run_ref=?", (ref,)).fetchone()[0]
+                    == "complete"
+                )
             assert errors == []
         finally:
             if held:
@@ -260,7 +270,9 @@ def test_shutdown_without_wait_returns_and_a_claimed_run_settles_interrupted_bef
         assert runtime.shutdown(timeout=30), runtime.status
     state, result_json = case.conn.execute(
         "SELECT j.state, r.result_json FROM WorkbenchRunJobs j JOIN WorkbenchRunReceipts r USING (run_ref) "
-        "WHERE j.run_ref=?", (ref,)).fetchone()
+        "WHERE j.run_ref=?",
+        (ref,),
+    ).fetchone()
     assert state == "interrupted" and json.loads(result_json)["error"]["code"] == "run_interrupted"
     assert runtime.status["reason"] == "runtime_shutdown"
 
@@ -305,7 +317,7 @@ def test_queue_lookup_transient_sqlite_lock_retries_without_stopping_worker(owne
     assert wait_runtime_idle(runtime, 15)
     assert runtime.ready is True and runtime.status["reason"] == "ready"
     assert scans[0] is None and ref in scans
-    retried = scans[1:scans.index(ref)]
+    retried = scans[1 : scans.index(ref)]
     assert retried and set(retried) == {"database is locked"}
     # 每次锁忙重试前都真的退避等待，而不是原地空转重扫。
     assert waits and all(w > 0 for w in waits), waits
@@ -327,8 +339,11 @@ def test_idle_maintenance_rearms_when_deferred_by_queue_or_transient_lock(owned_
     runtime.proof = RunRuntimeLockProof(runtime.db_path, case.lock_payload)
     runtime._ready = True
 
-    monkeypatch.setattr(run_runtime, "lookup_workbench_request_lifecycle",
-                        lambda _path: Mock(status={"active": False, "state": "accepting"}))
+    monkeypatch.setattr(
+        run_runtime,
+        "lookup_workbench_request_lifecycle",
+        lambda _path: Mock(status={"active": False, "state": "accepting"}),
+    )
     # 另一连接持排他锁：维护前的真实队列扫描锁忙，维护延后并重设节流计时。
     expired_at = time.monotonic() - SystemMaintenanceService.CHECK_THROTTLE_SECONDS - 1
     runtime._maintenance_requested_at = expired_at

@@ -23,8 +23,13 @@ class WorkbenchTrialCatalogService:
             if snapshot is None:
                 snapshot = bind_snapshot(read_scope, content)
             items = [_summary(row, scope.collection) for row in rows]
-            return {"items": items, "page": page, "scope": read_scope, "state": "available" if items else "empty",
-                    "selection": None}, snapshot
+            return {
+                "items": items,
+                "page": page,
+                "scope": read_scope,
+                "state": "available" if items else "empty",
+                "selection": None,
+            }, snapshot
 
 
 def _bounded_page(repo, scope):
@@ -42,7 +47,13 @@ def _bounded_page(repo, scope):
 
 def _source_label(row):
     if row["base_kind"] == "candidate_ref":
-        return "候选方案 " + str(row["candidate_sequence"] + 1) + "（" + row["candidate_accepted_at"].replace("T", " ")[:16] + "）"
+        return (
+            "候选方案 "
+            + str(row["candidate_sequence"] + 1)
+            + "（"
+            + row["candidate_accepted_at"].replace("T", " ")[:16]
+            + "）"
+        )
     if row["base_kind"] == "trial_scenario":
         return "基于试调方案《" + row["base_scenario_name"] + "》"
     return "正式计划 v" + str(row["base_version"])
@@ -57,12 +68,19 @@ def _summary(row, collection):
     status = row["status"] if is_draft else SCENARIO_STATUS
     title = (row["name"] or source + "的试调") if is_draft else row["name"]
     target_key = "draft_ref" if is_draft else "scenario_ref"
-    result = {target_key: ref, "display_name": title, "status": status, "base": public_trial_base(base_kind, base_ref),
-              "base_display_name": source, "task_count": row["row_count"], "local_operator": row["local_operator"],
-              "created_at": row["created_at"] if is_draft else row["saved_at"],
-              "updated_at": row["updated_at"] if is_draft else row["saved_at"],
-              "open_target": {"kind": "draft" if is_draft else "scenario", target_key: ref},
-              "detail_target": "/api/workbench/v1/trial/" + collection + "/" + ref}
+    result = {
+        target_key: ref,
+        "display_name": title,
+        "status": status,
+        "base": public_trial_base(base_kind, base_ref),
+        "base_display_name": source,
+        "task_count": row["row_count"],
+        "local_operator": row["local_operator"],
+        "created_at": row["created_at"] if is_draft else row["saved_at"],
+        "updated_at": row["updated_at"] if is_draft else row["saved_at"],
+        "open_target": {"kind": "draft" if is_draft else "scenario", target_key: ref},
+        "detail_target": "/api/workbench/v1/trial/" + collection + "/" + ref,
+    }
     if is_draft:
         result["name"] = row["name"]
         result["scenario_count"] = row["scenario_count"]

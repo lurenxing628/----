@@ -165,7 +165,7 @@ def scope_matches_path(path: str, scope: str) -> bool:
     匹配一次，让 `tools/**/*.py` 也覆盖 `tools/x.py`。
     """
     if scope.startswith(ROOT_FILE_SCOPE_PREFIX):
-        return matches_root_file(path, scope[len(ROOT_FILE_SCOPE_PREFIX):])
+        return matches_root_file(path, scope[len(ROOT_FILE_SCOPE_PREFIX) :])
     return fnmatch.fnmatch(path, scope) or ("**/" in scope and fnmatch.fnmatch(path, scope.replace("**/", "")))
 
 
@@ -199,9 +199,7 @@ def _uncovered_production_sources(
             scope_globs.update(group[key])
     source_files = collect_production_source_files(repo_root)
     return [
-        rel_path
-        for rel_path in source_files
-        if not any(scope_matches_path(rel_path, scope) for scope in scope_globs)
+        rel_path for rel_path in source_files if not any(scope_matches_path(rel_path, scope) for scope in scope_globs)
     ]
 
 

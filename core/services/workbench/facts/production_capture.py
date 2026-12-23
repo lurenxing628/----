@@ -99,8 +99,15 @@ SCOPED_ARCHIVE_TABLES = frozenset(
 )
 #: 运行归档按批次切片的表：忙工序落在绑定闭包之外时按扩大后的批次集另读。
 _BATCH_SLICE_TABLES = (
-    "WorkbenchEntityRefs", "Batches", "Parts", "BatchOperations", "WorkbenchPlanSourceRefs", "BatchMaterials",
-    "BatchMaterialStages", "BatchMaterialArrivals", "BatchExternalContexts",
+    "WorkbenchEntityRefs",
+    "Batches",
+    "Parts",
+    "BatchOperations",
+    "WorkbenchPlanSourceRefs",
+    "BatchMaterials",
+    "BatchMaterialStages",
+    "BatchMaterialArrivals",
+    "BatchExternalContexts",
 )
 #: 正式版本的七张业务版本表（不含纯展示关键链表 ``ScheduleCriticalChain``）：运行归档有基线时只装基线版本自身的行，没有基线时为空。
 VERSION_TABLES = (
@@ -119,6 +126,7 @@ CORRUPT_ARCHIVE = "Corrupt production facts archive"
 class ArchiveTargets(NamedTuple):
     """What one run archive keeps besides the whole tables, settled once in the read transaction that reads it
     (``ProductionFactsCapture.prepare_scoped_archive``) and consumed by ``scoped_archive``."""
+
     selected_batch_refs: FrozenSet[str]
     busy_operation_refs: FrozenSet[str]
     batch_ids: FrozenSet[str]
@@ -132,6 +140,7 @@ class CaptureScope:
     """一份捕获的活跃闭包：要读的正式版本（升序，含最新正式版本）与它们、所选范围涉及的批次，以及这次读快照点查到的
     最新正式计划头 ``official_head``（``WorkbenchActiveScopeRepository.latest_official_head``，``{"plan_ref",
     "version"}``，还没有正式计划时两值皆为 None）。"""
+
     versions: Tuple[int, ...]
     batch_ids: FrozenSet[str]
     official_head: Mapping[str, Any]
@@ -150,8 +159,12 @@ def resolve_active_scope(
 ) -> CaptureScope:
     """在调用方的读快照里点查活跃闭包：最新正式计划头（只查这一次）；``batch_refs`` 的有效批次、这一版批次头里身份仍
     有效的批次（含整批待料、没有排程行的批次）与 ``extra_batch_ids``。"""
-    return scope_at_version(conn, WorkbenchActiveScopeRepository(conn).latest_official_head(), batch_refs=batch_refs,
-                            extra_batch_ids=extra_batch_ids)
+    return scope_at_version(
+        conn,
+        WorkbenchActiveScopeRepository(conn).latest_official_head(),
+        batch_refs=batch_refs,
+        extra_batch_ids=extra_batch_ids,
+    )
 
 
 def scope_at_version(
@@ -172,24 +185,38 @@ def scope_at_version(
 
 
 def _valid_revisions(revisions):
-    return (type(revisions) is dict and bool(revisions)
-            and all(type(key) is str and key and is_exact_positive_int(value) for key, value in revisions.items()))
+    return (
+        type(revisions) is dict
+        and bool(revisions)
+        and all(type(key) is str and key and is_exact_positive_int(value) for key, value in revisions.items())
+    )
 
 
 def validate_production_archive(archived):
     """Admit a saved production facts archive's top-level structure, declared columns, row widths and revisions."""
-    if (type(archived) is not dict or archived.keys() != {"columns", "tables", "revisions"}
-            or not _valid_revisions(archived["revisions"])):
+    if (
+        type(archived) is not dict
+        or archived.keys() != {"columns", "tables", "revisions"}
+        or not _valid_revisions(archived["revisions"])
+    ):
         raise ValueError(CORRUPT_ARCHIVE)
     columns, tables = archived["columns"], archived["tables"]
-    if type(columns) is not dict or type(tables) is not dict or columns.keys() != SCOPED_ARCHIVE_TABLES \
-            or tables.keys() != SCOPED_ARCHIVE_TABLES:
+    if (
+        type(columns) is not dict
+        or type(tables) is not dict
+        or columns.keys() != SCOPED_ARCHIVE_TABLES
+        or tables.keys() != SCOPED_ARCHIVE_TABLES
+    ):
         raise ValueError(CORRUPT_ARCHIVE)
     declared = declared_tables()
     for name, rows in tables.items():
         names = columns[name]
-        if (type(names) is not list or tuple(names) != declared[name].columns or type(rows) is not list
-                or any(type(row) is not list or len(row) != len(names) for row in rows)):
+        if (
+            type(names) is not list
+            or tuple(names) != declared[name].columns
+            or type(rows) is not list
+            or any(type(row) is not list or len(row) != len(names) for row in rows)
+        ):
             raise ValueError(CORRUPT_ARCHIVE)
 
 
@@ -217,11 +244,14 @@ def official_baseline_and_history(source) -> Tuple[Dict[str, Any], Optional[Dict
         return {"plan_ref": None, "version": None, "rows": (), "frozen_segments": {}}, None
     archive = source.version_archive_scope(latest["version"])
     rows = archive.rows
-    frozen_segments: Dict[str, List[Dict[str, str]]] = (
-        frozen_segment_dicts(archive.frozen_segments) if rows else {}
-    )
+    frozen_segments: Dict[str, List[Dict[str, str]]] = frozen_segment_dicts(archive.frozen_segments) if rows else {}
     return (
-        {"plan_ref": latest["plan_ref"], "version": latest["version"], "rows": rows, "frozen_segments": frozen_segments},
+        {
+            "plan_ref": latest["plan_ref"],
+            "version": latest["version"],
+            "rows": rows,
+            "frozen_segments": frozen_segments,
+        },
         latest,
     )
 
@@ -451,7 +481,11 @@ class ProductionFactsCapture(FactsCaptureBase):
 
     def matches_recorded(self, recorded):
         """Production unchanged since a stored ``revisions_record()``, admitted here at its storage boundary."""
-        if type(recorded) is not dict or recorded.keys() != {"revisions"} or not _valid_revisions(recorded["revisions"]):
+        if (
+            type(recorded) is not dict
+            or recorded.keys() != {"revisions"}
+            or not _valid_revisions(recorded["revisions"])
+        ):
             raise ValueError(CORRUPT_ARCHIVE)
         return recorded["revisions"] == self.revisions
 
@@ -473,8 +507,10 @@ class ProductionFactsCapture(FactsCaptureBase):
     def index(self, name: str, key: str) -> Dict[Any, Dict[str, Any]]:
         """``FactsCaptureBase.index``; a whole table this capture serves from the admitted archive
         (``use_admitted_tables``) shares the archive's own index of those rows instead of building a second one."""
-        if self._admitted is not None and name in SCOPED_ARCHIVE_FULL_TABLES and (
-            name not in self.tables or self.tables[name] is self._admitted.table(name)
+        if (
+            self._admitted is not None
+            and name in SCOPED_ARCHIVE_FULL_TABLES
+            and (name not in self.tables or self.tables[name] is self._admitted.table(name))
         ):
             return self._admitted.index(name, key)
         return super().index(name, key)
@@ -512,8 +548,11 @@ class ProductionFactsCapture(FactsCaptureBase):
         if self.scope is None:
             raise RuntimeError("A run archive is captured under a bound closure (bind_scope)")
         selected_batch_refs = frozenset(batch_refs)
-        target_batch_ids = {row["entity_key"] for row in self.table("WorkbenchEntityRefs")
-                            if row["kind"] == "batch" and row["ref"] in selected_batch_refs}
+        target_batch_ids = {
+            row["entity_key"]
+            for row in self.table("WorkbenchEntityRefs")
+            if row["kind"] == "batch" and row["ref"] in selected_batch_refs
+        }
         target_batch_ids.update(extra_batch_ids)
         target_batch_ids.update(busy_operations.values())
         if baseline_version is None:
@@ -534,14 +573,22 @@ class ProductionFactsCapture(FactsCaptureBase):
                 "Schedule": archive.rows,
                 "ScheduleVersionBatches": archive.batches.values(),
                 "ScheduleDeferredOperations": archive.deferred.values(),
-                "ScheduleBatchWithdrawals": [row for row in self.table("ScheduleBatchWithdrawals")
-                                             if row["version"] == baseline_version],
+                "ScheduleBatchWithdrawals": [
+                    row for row in self.table("ScheduleBatchWithdrawals") if row["version"] == baseline_version
+                ],
                 "ScheduleFrozenSegments": archive.frozen_segment_rows,
-                "ScheduleVersionRelations": [row for row in self.table("ScheduleVersionRelations")
-                                             if row["version"] == baseline_version],
+                "ScheduleVersionRelations": [
+                    row for row in self.table("ScheduleVersionRelations") if row["version"] == baseline_version
+                ],
             }
-        return ArchiveTargets(selected_batch_refs, frozenset(busy_operations), frozenset(target_batch_ids),
-                              archived_batch_refs, archived_operation_refs, version_tables)
+        return ArchiveTargets(
+            selected_batch_refs,
+            frozenset(busy_operations),
+            frozenset(target_batch_ids),
+            archived_batch_refs,
+            archived_operation_refs,
+            version_tables,
+        )
 
     def _batch_source(self, target_batch_ids: FrozenSet[str]):
         """The batch tables a run archive slices: the capture's own while its bound closure holds every target batch
@@ -571,8 +618,12 @@ class ProductionFactsCapture(FactsCaptureBase):
         lie outside it, the slices of the widened batch set; ``scoped_archive`` then reads nothing once the capture is
         sealed. ``busy_operations`` maps each operation with effective reports to its batch, as the ledger rows its
         execution was read with give it."""
-        targets = self._archive_targets(batch_refs, baseline_version=baseline_version,
-                                        busy_operations=busy_operations, extra_batch_ids=extra_batch_ids)
+        targets = self._archive_targets(
+            batch_refs,
+            baseline_version=baseline_version,
+            busy_operations=busy_operations,
+            extra_batch_ids=extra_batch_ids,
+        )
         source = self._batch_source(targets.batch_ids)
         for name in _BATCH_SLICE_TABLES:
             source(name)
@@ -591,8 +642,14 @@ class ProductionFactsCapture(FactsCaptureBase):
         The capture is bound (``bind_scope``) to a closure holding ``baseline_version``. When a busy operation lies
         outside that closure (its finish reaching past the run start) the archive's batch slices are those read for the
         widened batch set instead of the capture's, in the same rowid order."""
-        (selected_batch_refs, busy_op_refs, target_batch_ids, archived_batch_refs, archived_operation_refs,
-         version_tables) = targets
+        (
+            selected_batch_refs,
+            busy_op_refs,
+            target_batch_ids,
+            archived_batch_refs,
+            archived_operation_refs,
+            version_tables,
+        ) = targets
         source = self._batch_source(target_batch_ids)
         kept_batches = [row for row in source("Batches") if row["batch_id"] in target_batch_ids]
         target_part_nos = {row["part_no"] for row in kept_batches}
@@ -601,20 +658,34 @@ class ProductionFactsCapture(FactsCaptureBase):
         kept_materials = [row for row in source("BatchMaterials") if row["batch_id"] in target_batch_ids]
         target_req_ids = {row["id"] for row in kept_materials}
         scoped: Dict[str, Iterable[Mapping[str, Any]]] = {
-            "WorkbenchEntityRefs": [row for row in source("WorkbenchEntityRefs") if (
-                row["kind"] != "batch" or row["ref"] in selected_batch_refs or row["ref"] in archived_batch_refs
-                or (row["active"] and row["entity_key"] in target_batch_ids))],
+            "WorkbenchEntityRefs": [
+                row
+                for row in source("WorkbenchEntityRefs")
+                if (
+                    row["kind"] != "batch"
+                    or row["ref"] in selected_batch_refs
+                    or row["ref"] in archived_batch_refs
+                    or (row["active"] and row["entity_key"] in target_batch_ids)
+                )
+            ],
             "Batches": kept_batches,
             "Parts": [row for row in source("Parts") if row["part_no"] in target_part_nos],
             "BatchOperations": kept_ops,
-            "WorkbenchPlanSourceRefs": [row for row in source("WorkbenchPlanSourceRefs")
-                                        if (row["active"] and int(row["source_key"]) in target_op_ids)
-                                        or row["ref"] in busy_op_refs or row["ref"] in archived_operation_refs],
+            "WorkbenchPlanSourceRefs": [
+                row
+                for row in source("WorkbenchPlanSourceRefs")
+                if (row["active"] and int(row["source_key"]) in target_op_ids)
+                or row["ref"] in busy_op_refs
+                or row["ref"] in archived_operation_refs
+            ],
             "BatchMaterials": kept_materials,
-            **{name: [row for row in source(name) if row["requirement_id"] in target_req_ids]
-               for name in ("BatchMaterialStages", "BatchMaterialArrivals")},
-            "BatchExternalContexts": [row for row in source("BatchExternalContexts")
-                                      if row["operation_id"] in target_op_ids],
+            **{
+                name: [row for row in source(name) if row["requirement_id"] in target_req_ids]
+                for name in ("BatchMaterialStages", "BatchMaterialArrivals")
+            },
+            "BatchExternalContexts": [
+                row for row in source("BatchExternalContexts") if row["operation_id"] in target_op_ids
+            ],
             **version_tables,
         }
         declared = declared_tables()

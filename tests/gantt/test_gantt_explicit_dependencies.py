@@ -43,7 +43,9 @@ def critical_chain(tasks, relations):
         if op is not None and op != ""
     }
     graph = build_gantt_graph(
-        [item for item, _ in tasks], relations, scope="full_plan",
+        [item for item, _ in tasks],
+        relations,
+        scope="full_plan",
         task_intervals={item["task_ref"]: interval for item, interval in tasks},
         operators=operators,
     )
@@ -55,11 +57,20 @@ def edge(source, target, edge_type, **segments):
 
 
 def test_explicit_join_follows_later_branch_and_preserves_point_stages():
-    tasks = [task("start", "08:00", "08:00"), task("fast", "08:00", "09:00"),
-             task("slow", "08:00", "10:00"), task("join", "10:00", "10:00"),
-             task("finish", "10:00", "10:00")]
-    relations = {"op-start": [], "op-fast": ["op-start"], "op-slow": ["op-start"],
-                 "op-join": ["op-fast", "op-slow"], "op-finish": ["op-join"]}
+    tasks = [
+        task("start", "08:00", "08:00"),
+        task("fast", "08:00", "09:00"),
+        task("slow", "08:00", "10:00"),
+        task("join", "10:00", "10:00"),
+        task("finish", "10:00", "10:00"),
+    ]
+    relations = {
+        "op-start": [],
+        "op-fast": ["op-start"],
+        "op-slow": ["op-start"],
+        "op-join": ["op-fast", "op-slow"],
+        "op-finish": ["op-join"],
+    }
     assert critical_chain(tasks, relations) == (
         ["start", "slow", "join", "finish"],
         [edge("start", "slow", "process"), edge("slow", "join", "process"), edge("join", "finish", "process")],
@@ -68,30 +79,38 @@ def test_explicit_join_follows_later_branch_and_preserves_point_stages():
 
 @pytest.mark.parametrize("resource,edge_type", [("machine", "machine"), ("operator", "operator")])
 def test_resource_can_control_start_after_the_process_predecessor_finishes(resource, edge_type):
-    tasks = [task("process", "08:00", "09:00"), task("resource", "08:00", "10:00", **{resource: "R"}),
-             task("target", "10:00", "11:00", **{resource: "R"})]
+    tasks = [
+        task("process", "08:00", "09:00"),
+        task("resource", "08:00", "10:00", **{resource: "R"}),
+        task("target", "10:00", "11:00", **{resource: "R"}),
+    ]
     relations = {"op-process": [], "op-resource": [], "op-target": ["op-process"]}
     assert critical_chain(tasks, relations) == (["resource", "target"], [edge("resource", "target", edge_type)])
 
 
 def test_equal_time_selection_uses_permanent_operation_identity_after_adoption():
-    tasks = [task("candidate-a", "08:00", "09:00", operation_ref="operation-b"),
-             task("candidate-z", "08:00", "09:00", operation_ref="operation-a"),
-             task("candidate-end", "09:00", "10:00", operation_ref="operation-end")]
+    tasks = [
+        task("candidate-a", "08:00", "09:00", operation_ref="operation-b"),
+        task("candidate-z", "08:00", "09:00", operation_ref="operation-a"),
+        task("candidate-end", "09:00", "10:00", operation_ref="operation-end"),
+    ]
     relations = {"operation-b": [], "operation-a": [], "operation-end": ["operation-b", "operation-a"]}
     before = critical_chain(tasks, relations)
     assert before == (["candidate-a", "candidate-end"], [edge("candidate-a", "candidate-end", "process")])
     renamed = {"candidate-a": "adopted-z", "candidate-z": "adopted-a", "candidate-end": "adopted-end"}
     after = critical_chain(
-        [(dict(item, task_ref=renamed[item["task_ref"]]), interval) for item, interval in reversed(tasks)], relations,
+        [(dict(item, task_ref=renamed[item["task_ref"]]), interval) for item, interval in reversed(tasks)],
+        relations,
     )
     assert after == (["adopted-z", "adopted-end"], [edge("adopted-z", "adopted-end", "process")])
 
 
 def test_point_operation_does_not_interrupt_or_create_resource_occupancy():
-    tasks = [task("occupied", "08:00", "10:00", machine="M"),
-             task("point", "09:00", "09:00", machine="M"),
-             task("next", "10:00", "11:00", machine="M")]
+    tasks = [
+        task("occupied", "08:00", "10:00", machine="M"),
+        task("point", "09:00", "09:00", machine="M"),
+        task("next", "10:00", "11:00", machine="M"),
+    ]
     relations = {"op-occupied": [], "op-point": [], "op-next": []}
     assert critical_chain(tasks, relations) == (["occupied", "next"], [edge("occupied", "next", "machine")])
 
@@ -128,7 +147,12 @@ def test_multi_segment_resource_edges_carry_zero_based_segment_indices_and_respe
 
     # Process edges connect whole operations and omit segment keys even when endpoints are multi-segment.
     proc_chain = critical_chain(
-        [seed, task("proc-next", "12:00", "13:00", segments=[("12:00", "12:30", "M3", "O3"), ("12:30", "13:00", "M4", "O4")])],
+        [
+            seed,
+            task(
+                "proc-next", "12:00", "13:00", segments=[("12:00", "12:30", "M3", "O3"), ("12:30", "13:00", "M4", "O4")]
+            ),
+        ],
         {"op-seed": [], "op-proc-next": ["op-seed"]},
     )
     assert proc_chain == (["seed", "proc-next"], [edge("seed", "proc-next", "process")])

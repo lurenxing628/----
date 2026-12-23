@@ -29,8 +29,8 @@ RESOURCE_ENTITY_TABLES = {
 
 _TABLES = {
     "WorkbenchMachineGroups": f"""CREATE TABLE WorkbenchMachineGroups (
-        group_id TEXT PRIMARY KEY NOT NULL {business_code_check('group_id')}, name TEXT NOT NULL UNIQUE,
-        status TEXT NOT NULL DEFAULT 'active' {enum_check('status', MACHINE_GROUP_STATUS_VALUES)},
+        group_id TEXT PRIMARY KEY NOT NULL {business_code_check("group_id")}, name TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL DEFAULT 'active' {enum_check("status", MACHINE_GROUP_STATUS_VALUES)},
         remark TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     )""",
     "WorkbenchMachineGroupMembers": """CREATE TABLE WorkbenchMachineGroupMembers (
@@ -38,23 +38,23 @@ _TABLES = {
         group_id TEXT NOT NULL REFERENCES WorkbenchMachineGroups(group_id)
     )""",
     "WorkbenchShiftProfiles": f"""CREATE TABLE WorkbenchShiftProfiles (
-        profile_id TEXT PRIMARY KEY NOT NULL {business_code_check('profile_id')}, name TEXT NOT NULL UNIQUE,
-        anchor_date TEXT NOT NULL, cycle_days INTEGER NOT NULL {integer_range_check('cycle_days', 1, SHIFT_CYCLE_DAYS_MAX)},
-        status TEXT NOT NULL DEFAULT 'active' {enum_check('status', SHIFT_PROFILE_STATUS_VALUES)},
+        profile_id TEXT PRIMARY KEY NOT NULL {business_code_check("profile_id")}, name TEXT NOT NULL UNIQUE,
+        anchor_date TEXT NOT NULL, cycle_days INTEGER NOT NULL {integer_range_check("cycle_days", 1, SHIFT_CYCLE_DAYS_MAX)},
+        status TEXT NOT NULL DEFAULT 'active' {enum_check("status", SHIFT_PROFILE_STATUS_VALUES)},
         remark TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     )""",
     "WorkbenchShiftPatternDays": f"""CREATE TABLE WorkbenchShiftPatternDays (
         profile_id TEXT NOT NULL REFERENCES WorkbenchShiftProfiles(profile_id) ON DELETE CASCADE,
-        day_offset INTEGER NOT NULL {integer_range_check('day_offset', 0, SHIFT_DAY_OFFSET_MAX)},
-        is_rest INTEGER NOT NULL {flag_check('is_rest')},
+        day_offset INTEGER NOT NULL {integer_range_check("day_offset", 0, SHIFT_DAY_OFFSET_MAX)},
+        is_rest INTEGER NOT NULL {flag_check("is_rest")},
         periods_json TEXT NOT NULL,
         PRIMARY KEY(profile_id, day_offset)
     )""",
     "WorkbenchOperatorProfiles": f"""CREATE TABLE WorkbenchOperatorProfiles (
         operator_id TEXT PRIMARY KEY NOT NULL REFERENCES Operators(operator_id) ON DELETE CASCADE,
         shift_profile_id TEXT REFERENCES WorkbenchShiftProfiles(profile_id),
-        skills_declared INTEGER NOT NULL DEFAULT 0 {flag_check('skills_declared')},
-        inactive_reason TEXT {nullable_enum_check('inactive_reason', OPERATOR_INACTIVE_REASON_VALUES)}
+        skills_declared INTEGER NOT NULL DEFAULT 0 {flag_check("skills_declared")},
+        inactive_reason TEXT {nullable_enum_check("inactive_reason", OPERATOR_INACTIVE_REASON_VALUES)}
     )""",
     "WorkbenchSupplierOpTypes": """CREATE TABLE WorkbenchSupplierOpTypes (
         supplier_id TEXT NOT NULL REFERENCES Suppliers(supplier_id) ON DELETE CASCADE,
@@ -63,11 +63,11 @@ _TABLES = {
     )""",
     "WorkbenchSupplierProfiles": f"""CREATE TABLE WorkbenchSupplierProfiles (
         supplier_id TEXT PRIMARY KEY NOT NULL REFERENCES Suppliers(supplier_id) ON DELETE CASCADE,
-        inactive_reason TEXT {nullable_enum_check('inactive_reason', SUPPLIER_INACTIVE_REASON_VALUES)}
+        inactive_reason TEXT {nullable_enum_check("inactive_reason", SUPPLIER_INACTIVE_REASON_VALUES)}
     )""",
     "WorkbenchOpTypePolicies": f"""CREATE TABLE WorkbenchOpTypePolicies (
         op_type_id TEXT PRIMARY KEY NOT NULL REFERENCES OpTypes(op_type_id) ON DELETE CASCADE,
-        default_merge_mode TEXT NOT NULL {enum_check('default_merge_mode', MERGE_MODE_VALUES)}
+        default_merge_mode TEXT NOT NULL {enum_check("default_merge_mode", MERGE_MODE_VALUES)}
     )""",
 }
 _INDEXES = {
@@ -89,7 +89,7 @@ def _relationship_triggers(table: str, owners) -> Dict[str, str]:
         name = "wb_resource_touch_" + table.lower() + "_" + event.lower()
         result[name] = f"""CREATE TRIGGER {name} AFTER {event} ON "{table}" BEGIN
             UPDATE WorkbenchEntityRefs SET revision = revision + 1
-                WHERE active = 1 AND ({' OR '.join(predicates)});
+                WHERE active = 1 AND ({" OR ".join(predicates)});
         END"""
     return result
 
@@ -99,7 +99,11 @@ def _shift_member_triggers() -> Dict[str, str]:
     for event in ("INSERT", "UPDATE", "DELETE"):
         aliases = ("OLD", "NEW") if event == "UPDATE" else (("OLD",) if event == "DELETE" else ("NEW",))
         keys = ", ".join(alias + ".shift_profile_id" for alias in aliases)
-        changed = " WHEN OLD.shift_profile_id IS NOT NEW.shift_profile_id OR OLD.operator_id IS NOT NEW.operator_id" if event == "UPDATE" else ""
+        changed = (
+            " WHEN OLD.shift_profile_id IS NOT NEW.shift_profile_id OR OLD.operator_id IS NOT NEW.operator_id"
+            if event == "UPDATE"
+            else ""
+        )
         name = "wb_resource_shift_members_" + event.lower()
         result[name] = f"""CREATE TRIGGER {name} AFTER {event} ON WorkbenchOperatorProfiles{changed} BEGIN
             UPDATE WorkbenchEntityRefs SET revision = revision + 1

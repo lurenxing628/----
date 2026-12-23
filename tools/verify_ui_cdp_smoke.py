@@ -427,8 +427,9 @@ def _check_view(client: CdpClient, base_url: str, view: str, settle_seconds: flo
     dom_state: Dict[str, Any] = {}
     while time.monotonic() < deadline:
         client.drain_events(0.15)
-        dom_state = client.eval_js(
-            """(() => {
+        dom_state = (
+            client.eval_js(
+                """(() => {
               const root = document.getElementById('root');
               const main = document.querySelector('main, .page-content, .wb-main, [role="main"]');
               const nav = document.querySelector('nav, aside, .wb-sidebar');
@@ -444,8 +445,14 @@ def _check_view(client: CdpClient, base_url: str, view: str, settle_seconds: flo
                 boundaryFatal,
               };
             })()"""
-        ) or {}
-        if dom_state.get("readyState") == "complete" and dom_state.get("rootChildren", 0) > 0 and dom_state.get("textLen", 0) > 0:
+            )
+            or {}
+        )
+        if (
+            dom_state.get("readyState") == "complete"
+            and dom_state.get("rootChildren", 0) > 0
+            and dom_state.get("textLen", 0) > 0
+        ):
             break
     client.drain_events(settle_seconds)
 
@@ -519,7 +526,9 @@ def _check_view(client: CdpClient, base_url: str, view: str, settle_seconds: flo
 def _parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="真浏览器 CDP 核心工作台路由冒烟验证（零第三方依赖）。")
     parser.add_argument("--views", default=",".join(DEFAULT_VIEWS), help="逗号分隔的 workbench view 列表")
-    parser.add_argument("--chrome", default=None, help="显式指定 Chrome/Chromium 可执行文件路径（默认读取 APS_CHROME_PATH 或自动探测）")
+    parser.add_argument(
+        "--chrome", default=None, help="显式指定 Chrome/Chromium 可执行文件路径（默认读取 APS_CHROME_PATH 或自动探测）"
+    )
     parser.add_argument("--settle-seconds", type=float, default=0.6, help="每页挂载后等待异步请求收口秒数")
     parser.add_argument("--keep-work-dir", action="store_true", help="结束后保留 /tmp 临时工作目录")
     return parser.parse_args(argv)

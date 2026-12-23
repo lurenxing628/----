@@ -453,9 +453,13 @@ class RuntimeSyntaxRiskScanner(ast.NodeVisitor):
     def visit_Subscript(self, node: ast.Subscript) -> None:
         target = _qualified_name(node.value, self.import_aliases)
         if not _is_annotation_context(node, self.parents) and target in PEP585_QUALIFIED_TARGETS:
-            self._add(node, "PEP585_GENERIC_ALIAS",
-                      "运行时代码使用内置/标准库泛型别名；Python 3.8 不支持该写法",
-                      "runtime expression -> " + target, "3.9 / PEP 585")
+            self._add(
+                node,
+                "PEP585_GENERIC_ALIAS",
+                "运行时代码使用内置/标准库泛型别名；Python 3.8 不支持该写法",
+                "runtime expression -> " + target,
+                "3.9 / PEP 585",
+            )
         self.generic_visit(node)
 
     def visit_BinOp(self, node: ast.BinOp) -> None:
@@ -602,10 +606,12 @@ def format_text_report(result: ScanResult, max_examples: int) -> str:
     ]
     for version, pep, feature, coverage in NEW_SYNTAX_REFERENCE:
         lines.append(f"- Python {version} {pep}: {feature}（{coverage}）")
-    lines.extend([
-        "",
-        "按规则统计:",
-    ])
+    lines.extend(
+        [
+            "",
+            "按规则统计:",
+        ]
+    )
     if by_rule:
         for rule, count in by_rule.items():
             lines.append(f"- {rule}: {count}")
@@ -663,7 +669,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--json", action="store_true", help="输出 JSON 报告。")
     parser.add_argument("--max-examples", type=int, default=50, help="文本报告最多展示多少条示例。")
-    parser.add_argument("--fail-on-hit", action="store_true", help="发现语法/运行错误时以退出码 1 结束；延迟注解反射风险仅提示。")
+    parser.add_argument(
+        "--fail-on-hit", action="store_true", help="发现语法/运行错误时以退出码 1 结束；延迟注解反射风险仅提示。"
+    )
     return parser
 
 

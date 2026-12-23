@@ -134,9 +134,7 @@ def trial_change(draft_ref):
 @api_endpoint
 def trial_save(draft_ref):
     value = _command()
-    return json_response(
-        _command_service().save(draft_ref, value["input"], value["write_token"], value["request_key"])
-    )
+    return json_response(_command_service().save(draft_ref, value["input"], value["write_token"], value["request_key"]))
 
 
 @api_endpoint
@@ -179,16 +177,23 @@ def _catalog(collection):
     allowed = {"page", "size", "status", "base_kind", "base_ref", "snapshot_ref"}
     if collection == "scenarios":
         allowed.add("draft_ref")
-    single_value_arguments(allowed, message="试调列表的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。")
+    single_value_arguments(
+        allowed, message="试调列表的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。"
+    )
     numbers = {}
     for key, default in (("page", "1"), ("size", "20")):
         raw = request.args.get(key, default)
         if re.fullmatch(r"[1-9][0-9]{0,5}", raw) is None:
             reject("invalid_input", "页码或每页数量填写不对，列表没有变化。请回到第 1 页重新查询。", 400)
         numbers[key] = int(raw)
-    scope = TrialCatalogScope(collection, status=request.args.get("status", "all"),
-        base_kind=request.args.get("base_kind"), base_ref=request.args.get("base_ref"),
-        draft_ref=request.args.get("draft_ref"), **numbers)
+    scope = TrialCatalogScope(
+        collection,
+        status=request.args.get("status", "all"),
+        base_kind=request.args.get("base_kind"),
+        base_ref=request.args.get("base_ref"),
+        draft_ref=request.args.get("draft_ref"),
+        **numbers,
+    )
     token = request.args.get("snapshot_ref")
     service = WorkbenchTrialCatalogService(g.db)
     if token is not None:
@@ -220,10 +225,14 @@ def trial_scenarios():
 def register_trial_routes(bp):
     base = "/api/workbench/v1/trial"
     for suffix, function, methods in (
-        ("/drafts", trial_drafts, ["GET"]), ("/scenarios", trial_scenarios, ["GET"]),
-        ("/drafts/preview", trial_create_preview, ["POST"]), ("/drafts", trial_create, ["POST"]),
-        ("/drafts/<draft_ref>", trial_read, ["GET"]), ("/drafts/<draft_ref>/change", trial_change, ["POST"]),
-        ("/drafts/<draft_ref>/save", trial_save, ["POST"]), ("/drafts/<draft_ref>/discard", trial_discard, ["POST"]),
+        ("/drafts", trial_drafts, ["GET"]),
+        ("/scenarios", trial_scenarios, ["GET"]),
+        ("/drafts/preview", trial_create_preview, ["POST"]),
+        ("/drafts", trial_create, ["POST"]),
+        ("/drafts/<draft_ref>", trial_read, ["GET"]),
+        ("/drafts/<draft_ref>/change", trial_change, ["POST"]),
+        ("/drafts/<draft_ref>/save", trial_save, ["POST"]),
+        ("/drafts/<draft_ref>/discard", trial_discard, ["POST"]),
         ("/drafts/<draft_ref>/refresh-preview", trial_refresh_preview, ["POST"]),
         ("/drafts/<draft_ref>/refresh", trial_refresh, ["POST"]),
         ("/scenarios/<scenario_ref>", trial_scenario, ["GET"]),

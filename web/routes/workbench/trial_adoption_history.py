@@ -19,7 +19,9 @@ from .request_json import single_value_arguments
 @api_endpoint
 def trial_adoption_history(scenario_ref):
     allowed = {"page", "size", "status", "snapshot_ref"}
-    single_value_arguments(allowed, message="采用记录的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。")
+    single_value_arguments(
+        allowed, message="采用记录的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。"
+    )
     numbers = {}
     for key, default in (("page", "1"), ("size", "20")):
         raw = request.args.get(key, default)
@@ -39,5 +41,8 @@ def trial_adoption_history(scenario_ref):
 
 
 def register_trial_adoption_history_routes(bp):
-    bp.add_url_rule("/api/workbench/v1/trial/scenarios/<scenario_ref>/adoption-history",
-                    view_func=trial_adoption_history, methods=["GET"])
+    bp.add_url_rule(
+        "/api/workbench/v1/trial/scenarios/<scenario_ref>/adoption-history",
+        view_func=trial_adoption_history,
+        methods=["GET"],
+    )

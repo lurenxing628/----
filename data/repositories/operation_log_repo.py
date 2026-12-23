@@ -37,5 +37,3 @@ class OperationLogRepository(BaseRepository):
             """,
             (cutoff, limit),
         )
-
-

@@ -59,8 +59,14 @@ def _integer(name, default: str):
 
 
 def _scope(candidate_ref, scope_type=RunCandidateReadScope):
-    return scope_type(candidate_ref, request.args.get("range_start"), request.args.get("range_end"),
-                                 request.args.get("batch_ref"), request.args.get("sort", "sequence"), request.args.get("order", "asc"))
+    return scope_type(
+        candidate_ref,
+        request.args.get("range_start"),
+        request.args.get("range_end"),
+        request.args.get("batch_ref"),
+        request.args.get("sort", "sequence"),
+        request.args.get("order", "asc"),
+    )
 
 
 def candidate_response(token, run_read):
@@ -83,8 +89,14 @@ def candidate_response(token, run_read):
 @api_endpoint
 def run_candidate_list(run_ref):
     single_value_arguments(("status", "sort", "order", "page", "size", "snapshot_ref"), message=ARGUMENTS_REJECTED)
-    scope = RunCandidateCatalogScope(run_ref, request.args.get("status", "all"), request.args.get("sort", "sequence"),
-                                     request.args.get("order", "asc"), _integer("page", "1"), _integer("size", "20"))
+    scope = RunCandidateCatalogScope(
+        run_ref,
+        request.args.get("status", "all"),
+        request.args.get("sort", "sequence"),
+        request.args.get("order", "asc"),
+        _integer("page", "1"),
+        _integer("size", "20"),
+    )
     return candidate_response(
         request.args.get("snapshot_ref"),
         lambda snap: WorkbenchRunCandidateQueryService(g.db).catalog(scope, bind_snapshot=snap.bind),
@@ -146,9 +158,7 @@ def run_candidate_workspace(candidate_ref):
 
     base = cached.base
     data_without_graph = project_candidate_workspace_from_base(base, scope)
-    chunks = encode_object_with_preencoded_field(
-        data_without_graph, "gantt_graph", cached.gantt_graph_bytes
-    )
+    chunks = encode_object_with_preencoded_field(data_without_graph, "gantt_graph", cached.gantt_graph_bytes)
     return query_success_issued_chunks(
         chunks,
         snapshot=snap.rebound,
@@ -192,10 +202,17 @@ def run_candidate_export(candidate_ref):
     if fmt not in ("csv", "xlsx") or not token:
         reject("invalid_input", "没有选好导出格式，或数据已更新，没有开始下载。请点「刷新」后重新点「导出」。", 400)
     scope = _scope(candidate_ref)
-    data, snapshot = WorkbenchRunCandidateQueryService(g.db).export_workspace(scope, bind_snapshot=snapshot_binder(token))
+    data, snapshot = WorkbenchRunCandidateQueryService(g.db).export_workspace(
+        scope, bind_snapshot=snapshot_binder(token)
+    )
     download = write_run_candidate_export(data, snapshot, fmt)
-    response = send_file(BytesIO(download.content), mimetype=download.mime_type, as_attachment=True,
-                         download_name=download.filename, max_age=0)
+    response = send_file(
+        BytesIO(download.content),
+        mimetype=download.mime_type,
+        as_attachment=True,
+        download_name=download.filename,
+        max_age=0,
+    )
     response.headers["X-Workbench-Row-Count"] = str(download.row_count)
     response.headers["X-Workbench-Task-Count"] = str(data["task_count"])
     response.headers["X-Workbench-Candidate-Ref"] = candidate_ref
@@ -222,7 +239,9 @@ def run_candidate_adoptions(candidate_ref):
 
 
 def register_run_candidate_routes(bp):
-    bp.add_url_rule("/api/workbench/v1/scheduling/runs/<run_ref>/candidates", view_func=run_candidate_list, methods=["GET"])
+    bp.add_url_rule(
+        "/api/workbench/v1/scheduling/runs/<run_ref>/candidates", view_func=run_candidate_list, methods=["GET"]
+    )
     base = "/api/workbench/v1/scheduling/candidates/<candidate_ref>"
     bp.add_url_rule(base, endpoint="run_candidate_detail", view_func=run_candidate_workspace, methods=["GET"])
     bp.add_url_rule(base + "/workspace", view_func=run_candidate_workspace, methods=["GET"])

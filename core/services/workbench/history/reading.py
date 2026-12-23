@@ -146,13 +146,21 @@ class HistoryReader:
 
     def admission_model(self, run_ref):
         """The run's decision read model context and memberships, decoded once per request."""
-        return _cached(self._admission_models, run_ref, lambda: decode_model(
-            self.run_repo.decision_read_model(run_ref, ("context", "memberships")), ("context", "memberships")))
+        return _cached(
+            self._admission_models,
+            run_ref,
+            lambda: decode_model(
+                self.run_repo.decision_read_model(run_ref, ("context", "memberships")), ("context", "memberships")
+            ),
+        )
 
     def trial_impacts(self, packet: TrialPacket):
         """The saved scenario's persisted plan impacts (``load_trial_impacts``), read once per request."""
-        return _cached(self._trial_impacts, packet.ref, lambda: load_trial_impacts(
-            self.conn, packet.head["admission"], scenario_ref=packet.saved["scenario_ref"]))
+        return _cached(
+            self._trial_impacts,
+            packet.ref,
+            lambda: load_trial_impacts(self.conn, packet.head["admission"], scenario_ref=packet.saved["scenario_ref"]),
+        )
 
     def window_bounds(self, packet: HistoryPacket, resource_window_days: int) -> LocalWindow:
         if self.common_window is not None:
@@ -210,7 +218,10 @@ class HistoryReader:
             active_rows, active_refs, effective_refs = saved_effective_members(packet.saved, packet.rows, origin)
             execution = saved_scenario_execution(packet.saved, packet.rows)
             self._trial_sides[packet.ref] = TrialCurrentSide(
-                active_rows, active_refs, effective_refs, execution,
+                active_rows,
+                active_refs,
+                effective_refs,
+                execution,
                 build_archived_trial_intervals(
                     packet.rows, origin, saved=packet.saved, execution=execution, active_refs=active_refs
                 ),
@@ -224,14 +235,22 @@ class HistoryReader:
         side = self.trial_side(packet)
         return self._changeover_scans.register(
             ("trial", packet.ref),
-            lambda: current_changeover_input(side.active_rows, packet.origin, trial_intervals=side.intervals,
-                                             actuals=admission_actuals(packet.origin, side.active_refs)),
-            scope=side.active_refs, window=(window.start, window.end))
+            lambda: current_changeover_input(
+                side.active_rows,
+                packet.origin,
+                trial_intervals=side.intervals,
+                actuals=admission_actuals(packet.origin, side.active_refs),
+            ),
+            scope=side.active_refs,
+            window=(window.start, window.end),
+        )
 
     def materialize_changeover_scan(self, packet: Union[RunPacket, TrialPacket], window: LocalWindow) -> None:
         """Register ``changeover_scan`` of ``packet`` over ``window`` in the request's changeover batch."""
         if isinstance(packet, RunPacket):
-            self.run_source(packet.ref, packet.candidate_ref, window=window).materialize_changeovers(packet.candidate_ref)
+            self.run_source(packet.ref, packet.candidate_ref, window=window).materialize_changeovers(
+                packet.candidate_ref
+            )
         else:
             self._trial_changeover_handle(packet, window)
 
@@ -239,7 +258,9 @@ class HistoryReader:
         """A saved side's one actual changeover scan over ``window``, shared by its metrics and conditions: a run
         candidate's (``DecisionChangeovers.scan``), a trial's current side (``_trial_changeover_handle``)."""
         if isinstance(packet, RunPacket):
-            return self.run_source(packet.ref, packet.candidate_ref, window=window).changeovers.scan(packet.candidate_ref)
+            return self.run_source(packet.ref, packet.candidate_ref, window=window).changeovers.scan(
+                packet.candidate_ref
+            )
         return self._changeover_scans.scan(self._trial_changeover_handle(packet, window))
 
     def _admitted(self, run_ref):
@@ -265,7 +286,9 @@ class HistoryReader:
                     raise WorkbenchCommandRejected("history_source_invalid", "历史候选与原排产编号不一致。", 500)
                 corrupt()
             candidate = self.store.candidate(candidate_ref)
-            return CandidateReadSource.of(saved, candidate, validate_candidate_tasks(self.store, candidate, saved.facts))
+            return CandidateReadSource.of(
+                saved, candidate, validate_candidate_tasks(self.store, candidate, saved.facts)
+            )
 
         return _cached(self._candidates, (run_ref, candidate_ref), load)
 
@@ -294,7 +317,9 @@ class HistoryReader:
         # A run's catalog entry joins its stored input, admitted there (catalog.admitted_run_input).
         run_input = descriptor["run_input"]
         if run_input is None:
-            raise WorkbenchCommandRejected("history_source_invalid", "历史记录的保存来源缺失，请联系维护人员核对。", 500)
+            raise WorkbenchCommandRejected(
+                "history_source_invalid", "历史记录的保存来源缺失，请联系维护人员核对。", 500
+            )
         return LightRunPacket(ref, run_input, candidate_ref, self._admitted(ref))
 
     @staticmethod

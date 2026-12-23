@@ -33,8 +33,11 @@ def template_operation(prepared, projection, machine, operator) -> Dict[str, Any
         "label": row["op_type_name"],
         "source": row["source"],
         # 合并外协段按整段周期排产，成员的逐序周期不生效，与批次工序投影同一口径。
-        **operation_durations(row["setup_us"], row["unit_us"],
-                              None if group is not None and group["merge_mode"] == "merged" else row["ext_us"]),
+        **operation_durations(
+            row["setup_us"],
+            row["unit_us"],
+            None if group is not None and group["merge_mode"] == "merged" else row["ext_us"],
+        ),
         "external_group": group,
         **projection.operation_resources(
             machine=machine, operator=operator, supplier=row["supplier_id"], op_type=row["op_type_id"]
@@ -49,7 +52,9 @@ def segment_summary(members) -> List[Dict[str, Any]]:
     for sequence, part, pending in members:
         if part is not None and part.group_ref is not None:
             grouped[part][pending].append(sequence)
-    ordered = sorted(grouped.items(), key=lambda item: (item[0].start_sequence, item[0].end_sequence, item[0].group_ref))
+    ordered = sorted(
+        grouped.items(), key=lambda item: (item[0].start_sequence, item[0].end_sequence, item[0].group_ref)
+    )
     return [
         {
             "start_sequence": part.start_sequence,
@@ -84,7 +89,10 @@ def _assignment_handling(step, carried, disposition):
         return "keep", None
     if disposition == "replaced":
         return "clear", "原来指定的设备、人员不再适用：" + problem + "按新工艺替换后不带指定，更新后请重新指定。"
-    return "pending", "选“保留批次现状”时原来的设备、人员指定照旧；选“用新工艺”时不再适用：" + problem + "选用新工艺后请重新指定。"
+    return (
+        "pending",
+        "选“保留批次现状”时原来的设备、人员指定照旧；选“用新工艺”时不再适用：" + problem + "选用新工艺后请重新指定。",
+    )
 
 
 def _assignment(step, current, carried, disposition):
@@ -106,7 +114,8 @@ def _change(step, batch, projection, carried):
     current = None if step.row is None else projection.operation(batch, step.row)
     template = (
         template_operation(step.template, projection, *carried_assignment(step, carried))
-        if disposition in ("replaced", "added", "pending") else None
+        if disposition in ("replaced", "added", "pending")
+        else None
     )
     return {
         "outcome": step.outcome,
@@ -164,6 +173,7 @@ def sync_preview(plan, batch, projection, carried) -> Dict[str, Any]:
         # 开工前用料的去处键为空，不在这张表里。
         "material_targets": [
             {"target_key": step.template_ref, "sequence": step.sequence, "label": step.label}
-            for step in steps if step.template is not None
+            for step in steps
+            if step.template is not None
         ],
     }

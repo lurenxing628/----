@@ -22,8 +22,12 @@ from core.models.workbench_system import MaintenanceAdmissionRejected
 from core.services.workbench.facts.system_journal import JournalPrePublishError, SystemMaintenanceJournal
 from core.services.workbench.facts.system_reads import backup_signature
 
-_BACKUP_REJECTED = "所选备份无法读取、文件损坏或结构不完整，原数据库没有改动，软件照常可用，不用重启。请换一个完整备份再试。"
-_MAINTENANCE_UNAVAILABLE = "维护记录无法写入磁盘，这次维护没有开始，备份文件和主数据库均未改动，软件照常可用。请检查磁盘空间和目录权限后重试。"
+_BACKUP_REJECTED = (
+    "所选备份无法读取、文件损坏或结构不完整，原数据库没有改动，软件照常可用，不用重启。请换一个完整备份再试。"
+)
+_MAINTENANCE_UNAVAILABLE = (
+    "维护记录无法写入磁盘，这次维护没有开始，备份文件和主数据库均未改动，软件照常可用。请检查磁盘空间和目录权限后重试。"
+)
 _BACKUP_STAGE_ERRORS = (OSError, sqlite3.Error, BackupIntegrityError)
 
 
@@ -47,7 +51,9 @@ def _is_within_directory(path, directory):
 def audit_backup_operation(conn, logger, *, action, job_ref, code, state):
     """Operation log of one finished backup file operation (create, delete or restore)."""
     return OperationLogger(conn, logger).info(
-        module="system", action="workbench_" + action, target_type="backup",
+        module="system",
+        action="workbench_" + action,
+        target_type="backup",
         detail={"job_ref": job_ref, "code": code, "state": state},
     )
 
@@ -58,7 +64,9 @@ class SystemFileWorkspace:
         self.journal = SystemMaintenanceJournal(journal_dir, database_path)
         root, backups = os.path.realpath(journal_dir), os.path.realpath(backup_dir)
         if _is_within_directory(root, backups):
-            raise MaintenanceAdmissionRejected("maintenance_unavailable", "维护记录必须放在单独的维护目录里，不能放在备份目录里。")
+            raise MaintenanceAdmissionRejected(
+                "maintenance_unavailable", "维护记录必须放在单独的维护目录里，不能放在备份目录里。"
+            )
 
     def selected_path(self, selected):
         """``selected`` is the server-issued backup token: a listed ``aps_backup_*.db`` name and its signature."""
@@ -66,9 +74,13 @@ class SystemFileWorkspace:
         try:
             signature = backup_signature(path)
         except OSError as exc:
-            raise WorkbenchCommandRejected("entity_not_found", "所选备份已不存在或读不到，请刷新后重新选择。", 404) from exc
+            raise WorkbenchCommandRejected(
+                "entity_not_found", "所选备份已不存在或读不到，请刷新后重新选择。", 404
+            ) from exc
         if signature != selected["signature"]:
-            raise WorkbenchCommandRejected("stale_write", "这个备份文件已经变了，没有执行任何操作。请刷新后重新选择并确认。")
+            raise WorkbenchCommandRejected(
+                "stale_write", "这个备份文件已经变了，没有执行任何操作。请刷新后重新选择并确认。"
+            )
         return path
 
     def _replay_file_job(self, existing, *, action, note, guard, scope):
@@ -137,8 +149,13 @@ class SystemFileWorkspace:
                     outcome, extra = self._perform_file(row, action, path)
                 except _BACKUP_STAGE_ERRORS:
                     self.logger.exception("系统文件维护结果待核查 job_ref=%s", job_ref)
-                    self.journal.record(row, "recovery_required", now=self.clock(), code="storage_failure",
-                                        message="维护过程中磁盘出错，这次结果还不能确认。请不要再操作，联系维护人员。")
+                    self.journal.record(
+                        row,
+                        "recovery_required",
+                        now=self.clock(),
+                        code="storage_failure",
+                        message="维护过程中磁盘出错，这次结果还不能确认。请不要再操作，联系维护人员。",
+                    )
                     if on_unconfirmed is not None:
                         on_unconfirmed(job_ref)
                     return self.journal.public(row)
@@ -236,7 +253,7 @@ class SystemFileWorkspace:
             database_origin="unconfirmed",
             code="host_draining",
             message="所选备份已通过完整性与版本检查，恢复已接收，正在停止当前操作和排产；"
-                    "请不要关闭页面，稍后在本页查看结果。",
+            "请不要关闭页面，稍后在本页查看结果。",
         )
         return row
 
@@ -291,19 +308,31 @@ class SystemFileWorkspace:
         protected = self._protect(row)
         if protected is None:
             # The host has drained and stopped for this restore, so only a restart lets the user try again.
-            return "failed", "before_restore_backup_failed", "恢复前的保护副本没有生成成功，原数据库没有改动。请检查磁盘空间和备份目录权限，重启本软件后再试。"
+            return (
+                "failed",
+                "before_restore_backup_failed",
+                "恢复前的保护副本没有生成成功，原数据库没有改动。请检查磁盘空间和备份目录权限，重启本软件后再试。",
+            )
         manager, protection = protected
         try:
             self.journal.record(row, "restoring", now=self.clock())
         except OSError:
             self.logger.exception("恢复开始前维护记录写入失败，已中止恢复（原库未改动） job_ref=%s", row["job_ref"])
-            return "failed", "before_restore_backup_failed", "恢复开始前维护记录写入失败，原数据库没有改动。请检查磁盘空间和目录权限，重启本软件后再试。"
+            return (
+                "failed",
+                "before_restore_backup_failed",
+                "恢复开始前维护记录写入失败，原数据库没有改动。请检查磁盘空间和目录权限，重启本软件后再试。",
+            )
         try:
             manager.overwrite(admitted.connection)
         except (OSError, sqlite3.Error):
             self.logger.exception("数据库恢复失败，改用恢复前保护副本还原 job_ref=%s", row["job_ref"])
             return self._roll_back(row, manager, protection)
-        return "succeeded", "verified", "已恢复所选备份（恢复前已通过完整性与版本检查）。请重启本软件再打开工作台，只刷新页面不够。"
+        return (
+            "succeeded",
+            "verified",
+            "已恢复所选备份（恢复前已通过完整性与版本检查）。请重启本软件再打开工作台，只刷新页面不够。",
+        )
 
     def _protect(self, row):
         """The manager and registered protection copy, or None when it was not made; the database is untouched either way."""
@@ -322,11 +351,14 @@ class SystemFileWorkspace:
         verification = {**row["source_verification"], "protection": "captured"}
         protection = {"filename": os.path.basename(path)}
         try:
-            self.journal.record(row, "protecting", now=self.clock(), source_verification=verification,
-                                protection=protection)
+            self.journal.record(
+                row, "protecting", now=self.clock(), source_verification=verification, protection=protection
+            )
         except OSError:
             # The backup directory never keeps a protection copy that the restore's receipt does not report.
-            self.logger.exception("恢复前保护副本没有登记进维护记录，已中止恢复（原库未改动） job_ref=%s", row["job_ref"])
+            self.logger.exception(
+                "恢复前保护副本没有登记进维护记录，已中止恢复（原库未改动） job_ref=%s", row["job_ref"]
+            )
             self._withdraw_protection(path)
             return None
         return manager, path
@@ -342,21 +374,35 @@ class SystemFileWorkspace:
         try:
             self.journal.record(row, "rolling_back", now=self.clock())
         except OSError:
-            self.logger.warning("恢复失败准备还原时，未能写入还原中维护记录，将继续还原保护副本 job_ref=%s", row["job_ref"], exc_info=True)
+            self.logger.warning(
+                "恢复失败准备还原时，未能写入还原中维护记录，将继续还原保护副本 job_ref=%s",
+                row["job_ref"],
+                exc_info=True,
+            )
         try:
             manager.roll_back(protection)
         except (OSError, sqlite3.Error):
             self.logger.exception("数据库恢复失败且自动还原失败 job_ref=%s", row["job_ref"])
-            return "rollback_failed", "restore_failed_rollback_failed", "恢复失败，自动还原也没有成功。请不要再操作，留好恢复前的保护副本并联系维护人员。"
+            return (
+                "rollback_failed",
+                "restore_failed_rollback_failed",
+                "恢复失败，自动还原也没有成功。请不要再操作，留好恢复前的保护副本并联系维护人员。",
+            )
         self.logger.error("数据库恢复失败，已自动还原到恢复前保护副本：%s", protection)
-        return "rolled_back", "restore_failed_rolled_back", "恢复没有成功，已自动还原到恢复前的保护副本。请重启本软件后核对上次操作结果。"
+        return (
+            "rolled_back",
+            "restore_failed_rolled_back",
+            "恢复没有成功，已自动还原到恢复前的保护副本。请重启本软件后核对上次操作结果。",
+        )
 
     def _perform_file(self, row, action, path):
         if action == "delete":
             try:
                 remove_fixed_file(path, missing_ok=False)
             except OSError:
-                self.logger.warning("删除备份文件失败，未能删除所选文件 job_ref=%s path=%s", row["job_ref"], path, exc_info=True)
+                self.logger.warning(
+                    "删除备份文件失败，未能删除所选文件 job_ref=%s path=%s", row["job_ref"], path, exc_info=True
+                )
                 return (
                     "failed",
                     "delete_failed",
@@ -374,4 +420,6 @@ class SystemFileWorkspace:
                 "新增备份失败，没有生成正式备份文件，原数据库没有改动，软件照常可用。请检查磁盘空间和备份目录权限后重试。",
             ), None
         verification = {**row["source_verification"], "target": "verified", "sqlite_integrity": "passed"}
-        return ("succeeded", "backup_verified", "备份已新增并通过完整性检查；还没有做过恢复演练。"), {"source_verification": verification}
+        return ("succeeded", "backup_verified", "备份已新增并通过完整性检查；还没有做过恢复演练。"), {
+            "source_verification": verification
+        }

@@ -11,8 +11,16 @@ if TYPE_CHECKING:
 
 
 class WorkbenchCommandRejected(ValueError):
-    def __init__(self, code: str, message: str, status: int = 409, *, fields: Sequence[str] = (),
-                 conflicts: Optional[List[Dict[str, Any]]] = None, row_number: Optional[int] = None):
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        status: int = 409,
+        *,
+        fields: Sequence[str] = (),
+        conflicts: Optional[List[Dict[str, Any]]] = None,
+        row_number: Optional[int] = None,
+    ):
         super().__init__(message)
         self.code = code
         self.status = status

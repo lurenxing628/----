@@ -57,7 +57,9 @@ class EvalCalendar:
     ``EvalFrame.run`` 按帧交来。"""
 
     def __init__(
-        self, table: Callable[[str], Sequence[Mapping[str, Any]]], catalogs: Mapping[str, Mapping[str, Mapping[str, Any]]],
+        self,
+        table: Callable[[str], Sequence[Mapping[str, Any]]],
+        catalogs: Mapping[str, Mapping[str, Mapping[str, Any]]],
     ) -> None:
         self._table = table
         self._catalogs = catalogs
@@ -66,33 +68,51 @@ class EvalCalendar:
     def work(self) -> CalendarContextEncoder:
         """按日历推算的帧的日历上下文：工作日历、个人日历与班次。"""
         table, catalogs = self._table, self._catalogs
-        return CalendarContextEncoder(CalendarRows(
-            defaults=table("WorkbenchCalendarDefaults"),
-            global_days=table("WorkCalendar"),
-            personal_days=table("OperatorCalendar"),
-            operator_shifts={row["operator_id"]: row["shift_profile_id"] for row in table("WorkbenchOperatorProfiles")},
-            shift_profiles={row["profile_id"]: row for row in table("WorkbenchShiftProfiles")},
-            shift_patterns=table("WorkbenchShiftPatternDays"),
-            machines=catalogs["machine"],
-            operators=catalogs["operator"],
-            downtimes=(),
-        ), PeriodFactsCache())
+        return CalendarContextEncoder(
+            CalendarRows(
+                defaults=table("WorkbenchCalendarDefaults"),
+                global_days=table("WorkCalendar"),
+                personal_days=table("OperatorCalendar"),
+                operator_shifts={
+                    row["operator_id"]: row["shift_profile_id"] for row in table("WorkbenchOperatorProfiles")
+                },
+                shift_profiles={row["profile_id"]: row for row in table("WorkbenchShiftProfiles")},
+                shift_patterns=table("WorkbenchShiftPatternDays"),
+                machines=catalogs["machine"],
+                operators=catalogs["operator"],
+                downtimes=(),
+            ),
+            PeriodFactsCache(),
+        )
 
     @cached_property
     def resources(self) -> CalendarContextEncoder:
         """不按日历推算的帧的日历上下文：内置默认时段，没有日历日与班次，只带目录里设备人员的在岗状态。"""
         catalogs = self._catalogs
-        return CalendarContextEncoder(CalendarRows(
-            defaults=(), global_days=(), personal_days=(), operator_shifts={}, shift_profiles={}, shift_patterns=(),
-            machines=catalogs["machine"], operators=catalogs["operator"], downtimes=(),
-        ), PeriodFactsCache())
+        return CalendarContextEncoder(
+            CalendarRows(
+                defaults=(),
+                global_days=(),
+                personal_days=(),
+                operator_shifts={},
+                shift_profiles={},
+                shift_patterns=(),
+                machines=catalogs["machine"],
+                operators=catalogs["operator"],
+                downtimes=(),
+            ),
+            PeriodFactsCache(),
+        )
 
 
 class KernelFrame:
     """一帧内核请求的机人、工种目录与日历视界（``CMD_EVALUATE`` / ``CMD_PREFLIGHT`` 共用）。"""
 
     def __init__(
-        self, machine_keys: Iterable[str], operator_keys: Iterable[str], work_type_keys: Iterable[str] = (),
+        self,
+        machine_keys: Iterable[str],
+        operator_keys: Iterable[str],
+        work_type_keys: Iterable[str] = (),
     ) -> None:
         """``work_type_keys`` 是本帧资质查询问到的工种，只有带资质查询的帧才给。"""
         self.machines: Dict[str, int] = {key: idx for idx, key in enumerate(sorted(set(machine_keys)))}
@@ -152,7 +172,11 @@ class KernelFrame:
 
 class EvalFrame(KernelFrame):
     def __init__(
-        self, mode: int, machine_keys: Iterable[str], operator_keys: Iterable[str], work_type_keys: Iterable[str] = (),
+        self,
+        mode: int,
+        machine_keys: Iterable[str],
+        operator_keys: Iterable[str],
+        work_type_keys: Iterable[str] = (),
     ) -> None:
         super().__init__(machine_keys, operator_keys, work_type_keys)
         self.mode = mode
@@ -171,7 +195,9 @@ class EvalFrame(KernelFrame):
             return first_day, first_day + MAX_EVAL_HORIZON_DAYS - 1
         return first_day, last_day
 
-    def run(self, calendar: EvalCalendar, *, downtimes: Sequence[Mapping[str, Any]] = (), **fields: Any) -> EvalResponse:
+    def run(
+        self, calendar: EvalCalendar, *, downtimes: Sequence[Mapping[str, Any]] = (), **fields: Any
+    ) -> EvalResponse:
         """按本帧目录从 ``calendar`` 编出日历上下文与视界里的 ``downtimes``（停机原始行，只有带停机查询的帧才交），
         连同 ``fields`` 一次调内核。"""
         downtime_rows = horizon_downtimes(downtimes, self.machines, *self._horizon())

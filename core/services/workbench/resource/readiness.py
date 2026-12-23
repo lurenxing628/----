@@ -20,9 +20,9 @@ _PROCESS_BASIS = "零件工艺资料齐备进度。"
 def process_readiness(conn, total, logger=None):
     """Aggregate inline process confirmation columns in a single SQL query."""
     try:
-        route, source, hours, route_confirmed, source_confirmed, hours_confirmed = (
-            PartRepository(conn, logger=logger).process_readiness_counts()
-        )
+        route, source, hours, route_confirmed, source_confirmed, hours_confirmed = PartRepository(
+            conn, logger=logger
+        ).process_readiness_counts()
     except (sqlite3.DatabaseError, AppError) as exc:
         if isinstance(exc, AppError) and exc.code is not ErrorCode.DB_QUERY_ERROR:
             raise

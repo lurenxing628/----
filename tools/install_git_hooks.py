@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Install the standard project hooks and wrap pre-push to preserve Git stdin."""
+
 from __future__ import annotations
 
 import os
@@ -20,10 +21,7 @@ HOOK_TYPES = ("pre-commit", "commit-msg", "pre-push")
 
 def _wrapper_content(repo_root: Path, executable: str) -> str:
     entry = str(repo_root / "tools" / "native_pre_push.py")
-    return (
-        "#!/bin/sh\n" + WRAPPER_MARKER + "\n"
-        + f"exec {shlex.quote(executable)} {shlex.quote(entry)} \"$0\" \"$@\"\n"
-    )
+    return "#!/bin/sh\n" + WRAPPER_MARKER + "\n" + f'exec {shlex.quote(executable)} {shlex.quote(entry)} "$0" "$@"\n'
 
 
 def main() -> int:
@@ -32,13 +30,18 @@ def main() -> int:
     from pre_commit.commands.install_uninstall import is_our_script
 
     custom_paths = subprocess.run(
-        ["git", "config", "--get", "core.hooksPath"], cwd=str(repo_root), capture_output=True,
+        ["git", "config", "--get", "core.hooksPath"],
+        cwd=str(repo_root),
+        capture_output=True,
     )
     if custom_paths.returncode == 0:
         print("当前仓库设置了 core.hooksPath，请先处理该安装位置后再安装项目 hooks。", file=sys.stderr)
         return 1
     common = subprocess.run(
-        ["git", "rev-parse", "--git-common-dir"], cwd=str(repo_root), capture_output=True, text=True,
+        ["git", "rev-parse", "--git-common-dir"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
         check=True,
     )
     common_dir = Path(common.stdout.strip())

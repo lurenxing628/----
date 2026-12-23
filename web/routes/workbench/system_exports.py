@@ -15,12 +15,18 @@ def system_log_export(format_name):
     admitted = admit_collection_request("logs", require_snapshot=True)
     rows, sources, _query, snapshot = collection("logs", admitted=admitted)
     if format_name == "csv":
-        data, mime, name, ascii_name = logs_csv(rows), "text/csv; charset=utf-8", "系统日志片段.csv", "aps-system-log.csv"
+        data, mime, name, ascii_name = (
+            logs_csv(rows),
+            "text/csv; charset=utf-8",
+            "系统日志片段.csv",
+            "aps-system-log.csv",
+        )
     else:
         data = diagnostic_zip(rows, sources, snapshot["as_of"])
         mime, name, ascii_name = "application/zip", "系统诊断包.zip", "aps-system-diagnostic.zip"
     response = Response(data, content_type=mime)
-    response.headers["Content-Disposition"] = ("attachment; filename=" + ascii_name
-                                               + "; filename*=UTF-8''" + quote(name, safe=""))
+    response.headers["Content-Disposition"] = (
+        "attachment; filename=" + ascii_name + "; filename*=UTF-8''" + quote(name, safe="")
+    )
     response.headers["X-Content-Type-Options"] = "nosniff"
     return response

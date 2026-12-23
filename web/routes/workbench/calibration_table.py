@@ -58,9 +58,7 @@ def _calibration_base_key(revisions: Mapping[str, int], query: CalibrationQuery)
     )
 
 
-def _calibration_timed_key(
-    revisions: Mapping[str, int], query: CalibrationQuery, as_of_text: str
-) -> Tuple[Any, ...]:
+def _calibration_timed_key(revisions: Mapping[str, int], query: CalibrationQuery, as_of_text: str) -> Tuple[Any, ...]:
     return (
         "calibration_evaluated_at",
         _calibration_rev_tuple(revisions),
@@ -121,11 +119,7 @@ def _compute_calibration_chassis(
 
     def encode(chassis: CalibrationEvaluatedChassis) -> CachedValue[CalibrationEvaluatedChassis]:
         max_cf = chassis.evaluation.max_confirmed_finish
-        store_key = (
-            None
-            if max_cf is not None and max_cf > as_of
-            else _calibration_base_key(chassis.revisions, query)
-        )
+        store_key = None if max_cf is not None and max_cf > as_of else _calibration_base_key(chassis.revisions, query)
         return CachedValue.structured_snapshot(chassis, store_key=store_key)
 
     return cache.get_or_compute(
@@ -171,23 +165,25 @@ def read_calibration_evaluated(
             binding=binding,
         )
     snapshot = (
-        rebind_read_facts_text(scope_text, chassis.content_fp, token, binding=binding)
-        if token is not None
-        else None
+        rebind_read_facts_text(scope_text, chassis.content_fp, token, binding=binding) if token is not None else None
     )
     return chassis, snapshot
 
 
 def _facet_arguments(column, *, selection):
-    single_value_arguments({"scope", "query", "page", "size", "snapshot_ref"},
-                           message="列筛选的查询条件有重复或不支持的项，筛选没有变化。请刷新页面后重新打开列筛选。")
+    single_value_arguments(
+        {"scope", "query", "page", "size", "snapshot_ref"},
+        message="列筛选的查询条件有重复或不支持的项，筛选没有变化。请刷新页面后重新打开列筛选。",
+    )
     scope = load_strict_json(
         request.args.get("scope", "{}"),
         on_malformed=rejecter("列筛选内容读不出来，筛选没有变化。请点「清除筛选」后重新选择。"),
         on_duplicate=rejecter(DUPLICATE_FILTER_MESSAGE),
     )
     if not keys_conform(scope, (), ("query", "part_ref", "source", "status", "deviation", "column_filters")):
-        raise WorkbenchCommandRejected("invalid_input", "列筛选里有不支持的列，筛选没有变化。请刷新页面后重新打开列筛选。", 400)
+        raise WorkbenchCommandRejected(
+            "invalid_input", "列筛选里有不支持的列，筛选没有变化。请刷新页面后重新打开列筛选。", 400
+        )
     query = CalibrationQuery(**scope)
     if column in query.column_filters:
         query = replace(
@@ -199,7 +195,9 @@ def _facet_arguments(column, *, selection):
     size = page_integer(request.args.get("size", "100"), max_digits=7)
     validate_facet(column, search, number, size)
     if selection and number != 1:
-        raise WorkbenchCommandRejected("invalid_input", "「全选当前筛选」不分页，这次没有翻页。请直接点「全选当前筛选」。", 400)
+        raise WorkbenchCommandRejected(
+            "invalid_input", "「全选当前筛选」不分页，这次没有翻页。请直接点「全选当前筛选」。", 400
+        )
     token = request.args.get("snapshot_ref")
     if (selection or number > 1) and not token:
         raise WorkbenchCommandRejected("snapshot_required", messages.STALE, 400)
@@ -211,7 +209,13 @@ def calibration_facets(column, selection=False):
     query, search, number, size, token = _facet_arguments(column, selection=selection)
     binding = resolve_read_snapshot(token) if token is not None else None
     effective_as_of = binding.as_of_time if binding is not None else current_snapshot_time()
-    bound = {"kind": "calibration_table_facets", "scope": query.scope(), "column": column, "query": search, "size": size}
+    bound = {
+        "kind": "calibration_table_facets",
+        "scope": query.scope(),
+        "column": column,
+        "query": search,
+        "size": size,
+    }
     chassis, snapshot = read_calibration_evaluated(
         query,
         as_of=effective_as_of,

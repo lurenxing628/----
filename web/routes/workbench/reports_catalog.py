@@ -141,6 +141,7 @@ def cached_report_facts(
     token = snap.token
     admit_binding: Optional[Callable[[Tuple[str, str]], None]] = None
     if token is not None:
+
         def _admit_binding(binding_fact: Tuple[str, str]) -> None:
             resolved_plan_ref, fingerprint = binding_fact
             rebind_read_snapshot(
@@ -213,6 +214,7 @@ def _cached_catalog_facts(
     token = snap.token
     admit_binding: Optional[Callable[[Tuple[ReportCatalogScope, Dict[str, Any]]], None]] = None
     if token is not None:
+
         def _admit_binding(binding_fact: Tuple[ReportCatalogScope, Dict[str, Any]]) -> None:
             published_scope, fingerprint = binding_fact
             assert published_scope.plan_ref is not None
@@ -290,9 +292,13 @@ def _cached_catalog_facts(
 def _official(export):
     scope, topic, page, token = arguments(export)
     if topic != DEFAULT_REPORT_TOPIC:
-        raise WorkbenchCommandRejected("invalid_input", "正式执行复盘只能按工序完成专题看，报表没有变化。请选择工序完成专题后重试。", 400)
+        raise WorkbenchCommandRejected(
+            "invalid_input", "正式执行复盘只能按工序完成专题看，报表没有变化。请选择工序完成专题后重试。", 400
+        )
     if export and request.args.get("format", "xlsx") != "xlsx":
-        raise WorkbenchCommandRejected("invalid_input", "正式执行复盘只提供 XLSX，没有开始下载。需要 CSV 请用五个专题的范围导出。", 400)
+        raise WorkbenchCommandRejected(
+            "invalid_input", "正式执行复盘只提供 XLSX，没有开始下载。需要 CSV 请用五个专题的范围导出。", 400
+        )
     reader = WorkbenchReportFacts(g.db, current_app.logger)
     snap = DeferredReadSnapshot(token)
     facts = cached_report_facts(reader, scope, snap, include_choices=False)
@@ -305,34 +311,65 @@ def _official(export):
             issue_snapshot=snap.issue,
             byte_limit=None,
         )
-    data, ordered, decision = report_export_cohort(
-        facts, snap.as_of, topic, page, include_summary=False
-    )
+    data, ordered, decision = report_export_cohort(facts, snap.as_of, topic, page, include_summary=False)
     if decision is None:
-        raise WorkbenchCommandRejected("empty_export", "当前范围里没有可导出的正式工序，没有开始下载。请放宽筛选范围后重新点「导出 XLSX」。", 422)
+        raise WorkbenchCommandRejected(
+            "empty_export", "当前范围里没有可导出的正式工序，没有开始下载。请放宽筛选范围后重新点「导出 XLSX」。", 422
+        )
     snapshot = snap.export_snapshot()
     selected = project_export_rows(ordered, facts["rows"])
     # 读事务和读额度都已释放：XLSX 只用已读出的结果生成，不再占着读锁。
-    file = reader.engine._build_xlsx_export(filename="正式执行复盘.xlsx", decision=decision,
+    file = reader.engine._build_xlsx_export(
+        filename="正式执行复盘.xlsx",
+        decision=decision,
         build_direct=lambda: export_execution_review_xlsx(selected, summary_rows=metadata(data, snapshot)),
-        build_stream=lambda: export_execution_review_xlsx(selected, summary_rows=metadata(data, snapshot), write_only=True))
+        build_stream=lambda: export_execution_review_xlsx(
+            selected, summary_rows=metadata(data, snapshot), write_only=True
+        ),
+    )
     return download_response(file, snapshot)
 
 
 def _catalog_page(kind):
     allowed = tuple(key for key, _ in CATALOG_COLUMNS[kind])
-    return ReportPage(page_integer(request.args.get("page", "1")), page_integer(request.args.get("size", "20")),
-        request.args.get("sort", allowed[0]), request.args.get("direction", "asc"), allowed)
+    return ReportPage(
+        page_integer(request.args.get("page", "1")),
+        page_integer(request.args.get("size", "20")),
+        request.args.get("sort", allowed[0]),
+        request.args.get("direction", "asc"),
+        allowed,
+    )
 
 
 def _catalog(kind, export=False):
     if kind == "official-review":
         return _official(export)
-    allowed = {"source", "plan_ref", "window_date_from", "window_date_to", "query", "page", "size", "sort", "direction", "snapshot_ref"}
+    allowed = {
+        "source",
+        "plan_ref",
+        "window_date_from",
+        "window_date_to",
+        "query",
+        "page",
+        "size",
+        "sort",
+        "direction",
+        "snapshot_ref",
+    }
     if export:
         allowed.add("format")
-    single_value_arguments(allowed, message="这张报表不支持这些筛选条件，当前筛选没有变化；系统没有把计划完工日期当成统计范围。请刷新页面后重新选择。")
-    scope = ReportCatalogScope(kind, **{key: request.args[key] for key in ("source", "plan_ref", "window_date_from", "window_date_to", "query") if key in request.args})
+    single_value_arguments(
+        allowed,
+        message="这张报表不支持这些筛选条件，当前筛选没有变化；系统没有把计划完工日期当成统计范围。请刷新页面后重新选择。",
+    )
+    scope = ReportCatalogScope(
+        kind,
+        **{
+            key: request.args[key]
+            for key in ("source", "plan_ref", "window_date_from", "window_date_to", "query")
+            if key in request.args
+        },
+    )
     page = _catalog_page(kind)
     token = request.args.get("snapshot_ref")
     if export:
@@ -357,7 +394,11 @@ def _catalog(kind, export=False):
         )
         return download_response(file, snapshot)
     data = catalog_workspace(facts, page, as_of=snap.as_of)
-    data["exports"] = {"url": "/api/workbench/v1/reports/" + kind + "/export", "formats": ["csv", "xlsx"], "scope": "all_filtered_rows"}
+    data["exports"] = {
+        "url": "/api/workbench/v1/reports/" + kind + "/export",
+        "formats": ["csv", "xlsx"],
+        "scope": "all_filtered_rows",
+    }
     return query_success_issued_bytes(
         encode_json_bytes(data),
         snapshot=snap.rebound,

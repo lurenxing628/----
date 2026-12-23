@@ -25,13 +25,25 @@ from .read_context import rebind_read_snapshot, resolve_read_snapshot
 from .resource_action_context import read_endpoint
 from .write_context import admit_write_context
 
-DELETE_COLUMNS = (("business_code", "图号"), ("label", "零件名称"), ("route_raw", "原始路线"),
-                  ("route_parsed", "路线解析标记"), ("remark", "备注"),
-                  ("operation_count", "工序数量"), ("external_group_count", "外协组数量"))
-REASSIGN_COLUMNS = (("business_code", "图号"), ("label", "零件名称"), ("scope_kind", "范围"),
-                    ("op_type_label", "工种"), ("kept_days", "保持周期（天）"),
-                    ("new_supplier_default_days", "新供应商默认周期（天）"),
-                    ("result", "处理结果"), ("reason", "说明"))
+DELETE_COLUMNS = (
+    ("business_code", "图号"),
+    ("label", "零件名称"),
+    ("route_raw", "原始路线"),
+    ("route_parsed", "路线解析标记"),
+    ("remark", "备注"),
+    ("operation_count", "工序数量"),
+    ("external_group_count", "外协组数量"),
+)
+REASSIGN_COLUMNS = (
+    ("business_code", "图号"),
+    ("label", "零件名称"),
+    ("scope_kind", "范围"),
+    ("op_type_label", "工种"),
+    ("kept_days", "保持周期（天）"),
+    ("new_supplier_default_days", "新供应商默认周期（天）"),
+    ("result", "处理结果"),
+    ("reason", "说明"),
+)
 
 
 def collection_scope(scope, size=20):
@@ -42,9 +54,12 @@ def collection_scope(scope, size=20):
 
 @api_endpoint
 def process_create():
-    body = process_command_body("新增零件", 1024 * 1024,
-                                incomplete="提交的内容不完整或有多余项，零件还没有新增。请刷新页面后重新填写。",
-                                stale="本页数据已过期，零件还没有新增。请点「刷新资料」后重新填写。")
+    body = process_command_body(
+        "新增零件",
+        1024 * 1024,
+        incomplete="提交的内容不完整或有多余项，零件还没有新增。请刷新页面后重新填写。",
+        stale="本页数据已过期，零件还没有新增。请点「刷新资料」后重新填写。",
+    )
     domain = WorkbenchProcessPartActionService(g.db, current_app.logger)
     payload = normalize_process_part_create(body["input"])
     reader = WorkbenchProcessQueryService(g.db, current_app.logger)
@@ -70,15 +85,22 @@ def process_create():
 def process_bulk_preview():
     body = read_process_json("删除预检", 4 * 1024 * 1024)
     if not keys_conform(body, ("refs", "scope", "snapshot_ref"), ("page_size",)):
-        raise WorkbenchCommandRejected("invalid_input", "提交的内容不完整或有多余项，零件没有删除。请刷新页面后重新点「检查删除范围」。", 400)
+        raise WorkbenchCommandRejected(
+            "invalid_input", "提交的内容不完整或有多余项，零件没有删除。请刷新页面后重新点「检查删除范围」。", 400
+        )
     binding = resolve_read_snapshot(body["snapshot_ref"])
     page_request, query_scope = collection_scope(body["scope"], body.get("page_size", 20))
     reader = WorkbenchProcessQueryService(g.db, current_app.logger)
     with reader.read_snapshot() as scope:
         snapshot = rebind_read_snapshot(query_scope, scope.state_fingerprint(), body["snapshot_ref"], binding=binding)
-        preview = WorkbenchProcessPartActionService(g.db, current_app.logger).preview_delete(body["refs"], scope=page_request)
-        result = action_preview(preview, "process_bulk.confirm", extra={
-            "columns": [{"key": key, "label": label} for key, label in DELETE_COLUMNS]})
+        preview = WorkbenchProcessPartActionService(g.db, current_app.logger).preview_delete(
+            body["refs"], scope=page_request
+        )
+        result = action_preview(
+            preview,
+            "process_bulk.confirm",
+            extra={"columns": [{"key": key, "label": label} for key, label in DELETE_COLUMNS]},
+        )
     return query_success(result, snapshot)
 
 
@@ -101,8 +123,12 @@ def process_bulk_confirm():
 @read_endpoint
 def process_reassign_supplier_preview():
     body = read_process_json("批量改派供应商预检", 4 * 1024 * 1024)
-    if not keys_conform(body, ("refs", "from_supplier_ref", "to_supplier_ref", "scope", "snapshot_ref"), ("page_size",)):
-        raise WorkbenchCommandRejected("invalid_input", "提交的内容不完整或有多余项，供应商没有改派。请刷新页面后重新检查。", 400)
+    if not keys_conform(
+        body, ("refs", "from_supplier_ref", "to_supplier_ref", "scope", "snapshot_ref"), ("page_size",)
+    ):
+        raise WorkbenchCommandRejected(
+            "invalid_input", "提交的内容不完整或有多余项，供应商没有改派。请刷新页面后重新检查。", 400
+        )
     binding = resolve_read_snapshot(body["snapshot_ref"])
     page_request, query_scope = collection_scope(body["scope"], body.get("page_size", 20))
     reader = WorkbenchProcessQueryService(g.db, current_app.logger)
@@ -114,8 +140,11 @@ def process_reassign_supplier_preview():
             to_supplier_ref=body["to_supplier_ref"],
             scope=page_request,
         )
-        result = action_preview(preview, REASSIGN_ACTION, extra={
-            "columns": [{"key": key, "label": label} for key, label in REASSIGN_COLUMNS]})
+        result = action_preview(
+            preview,
+            REASSIGN_ACTION,
+            extra={"columns": [{"key": key, "label": label} for key, label in REASSIGN_COLUMNS]},
+        )
     return query_success(result, snapshot)
 
 
@@ -141,7 +170,9 @@ def process_reassign_supplier_confirm():
 def process_match_op_types_preview():
     body = read_process_json("批量匹配已登记工种预检", 4 * 1024 * 1024)
     if not keys_conform(body, ("refs", "scope", "snapshot_ref"), ("page_size",)):
-        raise WorkbenchCommandRejected("invalid_input", "提交的内容不完整或有多余项，工种没有匹配。请刷新页面后重新检查。", 400)
+        raise WorkbenchCommandRejected(
+            "invalid_input", "提交的内容不完整或有多余项，工种没有匹配。请刷新页面后重新检查。", 400
+        )
     binding = resolve_read_snapshot(body["snapshot_ref"])
     page_request, query_scope = collection_scope(body["scope"], body.get("page_size", 20))
     reader = WorkbenchProcessQueryService(g.db, current_app.logger)
@@ -181,11 +212,23 @@ def register_process_collection_routes(bp):
     bp.add_url_rule("/api/workbench/v1/process/parts/create", view_func=process_create, methods=["POST"])
     bp.add_url_rule("/api/workbench/v1/process/parts/bulk-preview", view_func=process_bulk_preview, methods=["POST"])
     bp.add_url_rule("/api/workbench/v1/process/parts/bulk-confirm", view_func=process_bulk_confirm, methods=["POST"])
-    bp.add_url_rule("/api/workbench/v1/process/parts/reassign-supplier-preview",
-                    view_func=process_reassign_supplier_preview, methods=["POST"])
-    bp.add_url_rule("/api/workbench/v1/process/parts/reassign-supplier-confirm",
-                    view_func=process_reassign_supplier_confirm, methods=["POST"])
-    bp.add_url_rule("/api/workbench/v1/process/parts/match-op-types-preview",
-                    view_func=process_match_op_types_preview, methods=["POST"])
-    bp.add_url_rule("/api/workbench/v1/process/parts/match-op-types-confirm",
-                    view_func=process_match_op_types_confirm, methods=["POST"])
+    bp.add_url_rule(
+        "/api/workbench/v1/process/parts/reassign-supplier-preview",
+        view_func=process_reassign_supplier_preview,
+        methods=["POST"],
+    )
+    bp.add_url_rule(
+        "/api/workbench/v1/process/parts/reassign-supplier-confirm",
+        view_func=process_reassign_supplier_confirm,
+        methods=["POST"],
+    )
+    bp.add_url_rule(
+        "/api/workbench/v1/process/parts/match-op-types-preview",
+        view_func=process_match_op_types_preview,
+        methods=["POST"],
+    )
+    bp.add_url_rule(
+        "/api/workbench/v1/process/parts/match-op-types-confirm",
+        view_func=process_match_op_types_confirm,
+        methods=["POST"],
+    )

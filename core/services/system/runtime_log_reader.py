@@ -21,11 +21,11 @@ from core.infrastructure.safe_files import open_fixed_file_for_read_binary_with_
 
 # 页面白名单：只认三个固定文件名，严格相等匹配（目录遍历红线）
 LOG_FILE_CHOICES = ("aps_error.log", "aps.log", "launcher.log")
-MAX_ENTRIES = 200            # 页面单次最多条目
+MAX_ENTRIES = 200  # 页面单次最多条目
 TAIL_BLOCK_SIZE = 64 * 1024  # 尾读块步进
 MAX_ENTRY_BYTES = 256 * 1024  # 单条目内存硬上限：超长条目转「弃中段巡锚」，保头尾各半
 ENTRY_HUNT_BUDGET_BYTES = 4 * 1024 * 1024  # 巡锚 IO 预算：超预算仍无锚点时只留尾半，作为无锚点条目并停止向前切分
-_ANCHOR_SPAN_WINDOW = 24     # 锚点字节模式长 21，跨块检测窗口取 24
+_ANCHOR_SPAN_WINDOW = 24  # 锚点字节模式长 21，跨块检测窗口取 24
 
 # 锚点匹配在 bytes 层——formatter 时间戳行首格式（logging.py 三 handler 同一 datefmt）
 ENTRY_ANCHOR_RE = re.compile(rb"(?m)^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[")
@@ -138,11 +138,7 @@ def _scan_tail_regions(f: BinaryIO, max_entries: int) -> List[Tuple]:
 def _valid_anchor_offsets(buffer: bytes, *, at_file_start: bool) -> List[int]:
     """buffer 内可信锚点偏移。偏移 0 的匹配只有在 buffer 起点就是文件起点时才算数——
     否则它可能是被块边界切出的行中段，等下一轮把前一块拼进来再判。"""
-    return [
-        m.start()
-        for m in ENTRY_ANCHOR_RE.finditer(buffer)
-        if m.start() > 0 or at_file_start
-    ]
+    return [m.start() for m in ENTRY_ANCHOR_RE.finditer(buffer) if m.start() > 0 or at_file_start]
 
 
 def _consume_anchored(
@@ -153,7 +149,7 @@ def _consume_anchored(
     for i in range(len(anchors) - 1, -1, -1):
         if len(regions) >= max_entries:
             break
-        regions.append((*_region_for_entry(buffer[bounds[i]:bounds[i + 1]]), file_offset + bounds[i]))
+        regions.append((*_region_for_entry(buffer[bounds[i] : bounds[i + 1]]), file_offset + bounds[i]))
     return buffer[: anchors[0]]
 
 

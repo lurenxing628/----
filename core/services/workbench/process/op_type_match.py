@@ -78,10 +78,17 @@ def _active_part_identity(
     return identity if identity is not None and identity.kind == "part" and identity.active else None
 
 
-_MISSING_PART_DISPLAY = dict.fromkeys((
-    "business_code", "label", "sequence", "op_type_name", "resolved_source",
-    "supplier_label", "external_days",
-))
+_MISSING_PART_DISPLAY = dict.fromkeys(
+    (
+        "business_code",
+        "label",
+        "sequence",
+        "op_type_name",
+        "resolved_source",
+        "supplier_label",
+        "external_days",
+    )
+)
 
 
 def _missing_part_row(row_number: int, ref: str) -> Dict[str, Any]:
@@ -130,9 +137,7 @@ class WorkbenchProcessOpTypeMatchService:
         if not self.conn.in_transaction:
             raise RuntimeError("批量匹配已登记工种的预检和确认必须在外层工作台事务中执行。")
 
-    def read_preview(
-        self, refs: Any, *, scope: ProcessTablePageRequest, read_scope: ProcessFactScope
-    ) -> _MatchReads:
+    def read_preview(self, refs: Any, *, scope: ProcessTablePageRequest, read_scope: ProcessFactScope) -> _MatchReads:
         """The preview's rows, read in ``read_scope``'s snapshot; ``plan_preview`` plans them after it closes."""
         self._require_transaction()
         admitted = normalize_match_op_types_input(refs)
@@ -262,9 +267,7 @@ class WorkbenchProcessOpTypeMatchService:
         unbound_seqs = {op["seq"] for op in operations if op["status"] == "active" and op["op_type_id"] is None}
         if not unbound_seqs:
             return None
-        plan = plan_route(
-            parser, None, part=part, operations=operations, groups=groups, rewrite_synonymous_raw=False
-        )
+        plan = plan_route(parser, None, part=part, operations=operations, groups=groups, rewrite_synonymous_raw=False)
         bound_seqs = {seq for seq, _action, _values in plan.steps}
         for op_preview in plan.preview["operations"]:
             seq = op_preview["sequence"]

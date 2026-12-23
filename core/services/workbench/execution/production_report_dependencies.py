@@ -72,7 +72,9 @@ class ReportDependencies:
         if batch_id not in self._route_rows:
             rows = self.repo.batch_operation_rows(batch_id)
             external = [row["id"] for row in rows if row["source"] == "external"]
-            contexts = BatchExternalContextRepository(self.ledger_scope.conn).for_operations(external) if external else []
+            contexts = (
+                BatchExternalContextRepository(self.ledger_scope.conn).for_operations(external) if external else []
+            )
             self._route_rows[batch_id] = rows, contexts
         return self._route_rows[batch_id]
 
@@ -85,7 +87,7 @@ class ReportDependencies:
         refs = sorted({row["operation_ref"] for rows in routes for row in rows} - loaded)
         reader = self.ledger_scope.reader
         for start in range(0, len(refs), MAX_OPERATIONS):
-            reader.load(self.ledger_scope, refs[start:start + MAX_OPERATIONS])
+            reader.load(self.ledger_scope, refs[start : start + MAX_OPERATIONS])
 
     def _route(self, batch_id):
         if batch_id in self.routes:
@@ -148,7 +150,7 @@ class ReportDependencies:
         for start in range(0, len(missing), MAX_OPERATIONS):
             # Preview/command already owns the snapshot; dependency reads do not issue edit tokens.
             reader = self.ledger_scope.reader
-            loaded = reader.load(self.ledger_scope, missing[start:start + MAX_OPERATIONS])
+            loaded = reader.load(self.ledger_scope, missing[start : start + MAX_OPERATIONS])
             self.projected.update(project_loaded_fact_map(loaded).by_ref)
 
     def projections(self, refs):
@@ -164,4 +166,6 @@ class ReportDependencies:
         ref = operation["operation_ref"]
         if ref not in self.merged:
             return []
-        return sorted((other for other in self.cycles[self.merged[ref]] if other != ref), key=lambda other: self.sequences[other])
+        return sorted(
+            (other for other in self.cycles[self.merged[ref]] if other != ref), key=lambda other: self.sequences[other]
+        )

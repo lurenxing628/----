@@ -16,9 +16,7 @@ def _resolve_repo_root() -> Path:
     for candidate in Path(__file__).resolve().parents:
         if (candidate / "pyproject.toml").is_file():
             return candidate
-    raise RuntimeError(
-        "仓库根定位失败:自 tests/_support/paths.py 向上未找到含 pyproject.toml 的目录"
-    )
+    raise RuntimeError("仓库根定位失败:自 tests/_support/paths.py 向上未找到含 pyproject.toml 的目录")
 
 
 REPO_ROOT: Path = _resolve_repo_root()

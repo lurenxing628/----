@@ -33,7 +33,9 @@ class CapturedResourceFacts:
     @cached_property
     def active_machine_ids(self) -> Tuple[str, ...]:
         """在用设备的编号，升序：求解请求编码第一次要用时取一次，只核人员资格的检查不取。"""
-        return tuple(sorted(row["machine_id"] for row in self._machine_rows if row["status"] == MachineStatus.ACTIVE.value))
+        return tuple(
+            sorted(row["machine_id"] for row in self._machine_rows if row["status"] == MachineStatus.ACTIVE.value)
+        )
 
     def qualifications(self) -> Dict[str, Optional[Set[str]]]:
         """目录全部人员的技能资格（未声明为 None），按人员编号取，一次投影；唯一调用方 ``PreflightChecks.qualifications``

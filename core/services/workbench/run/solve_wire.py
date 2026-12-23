@@ -67,17 +67,34 @@ SORT_STRATEGY_CODES = {
     SortStrategy.FIFO: wire_codec.SOLVE_SORT_FIFO,
 }
 DISPATCH_MODE_CODES = {"batch_order": wire_codec.SOLVE_DISPATCH_BATCH_ORDER, "sgs": wire_codec.SOLVE_DISPATCH_SGS}
-DISPATCH_RULE_CODES = {"slack": wire_codec.SOLVE_RULE_SLACK, "cr": wire_codec.SOLVE_RULE_CR, "atc": wire_codec.SOLVE_RULE_ATC}
-OBJECTIVE_CODES = {"min_overdue": wire_codec.SOLVE_OBJ_MIN_OVERDUE, "min_tardiness": wire_codec.SOLVE_OBJ_MIN_TARDINESS,
-                   "min_weighted_tardiness": wire_codec.SOLVE_OBJ_MIN_WEIGHTED_TARDINESS,
-                   "min_changeover": wire_codec.SOLVE_OBJ_MIN_CHANGEOVER}
-DEPTH_TIER_CODES = {"fast": wire_codec.SOLVE_DEPTH_FAST, "standard": wire_codec.SOLVE_DEPTH_STANDARD,
-                    "deep": wire_codec.SOLVE_DEPTH_DEEP}
-_PRIORITIES = {"critical": wire_codec.SOLVE_PRIORITY_CRITICAL, "urgent": wire_codec.SOLVE_PRIORITY_URGENT,
-               "normal": wire_codec.SOLVE_PRIORITY_NORMAL}
+DISPATCH_RULE_CODES = {
+    "slack": wire_codec.SOLVE_RULE_SLACK,
+    "cr": wire_codec.SOLVE_RULE_CR,
+    "atc": wire_codec.SOLVE_RULE_ATC,
+}
+OBJECTIVE_CODES = {
+    "min_overdue": wire_codec.SOLVE_OBJ_MIN_OVERDUE,
+    "min_tardiness": wire_codec.SOLVE_OBJ_MIN_TARDINESS,
+    "min_weighted_tardiness": wire_codec.SOLVE_OBJ_MIN_WEIGHTED_TARDINESS,
+    "min_changeover": wire_codec.SOLVE_OBJ_MIN_CHANGEOVER,
+}
+DEPTH_TIER_CODES = {
+    "fast": wire_codec.SOLVE_DEPTH_FAST,
+    "standard": wire_codec.SOLVE_DEPTH_STANDARD,
+    "deep": wire_codec.SOLVE_DEPTH_DEEP,
+}
+_PRIORITIES = {
+    "critical": wire_codec.SOLVE_PRIORITY_CRITICAL,
+    "urgent": wire_codec.SOLVE_PRIORITY_URGENT,
+    "normal": wire_codec.SOLVE_PRIORITY_NORMAL,
+}
 _ALGO_MODES = {"greedy": wire_codec.SOLVE_ALGO_GREEDY, "improve": wire_codec.SOLVE_ALGO_IMPROVE}
-_SEED_KINDS = {"execution_fact": wire_codec.SOLVE_SEED_COMPLETED, "wip_continuation": wire_codec.SOLVE_SEED_CONTINUATION,
-               "batch_pinned": wire_codec.SOLVE_SEED_PINNED, "freeze_window": wire_codec.SOLVE_SEED_HOLD_WINDOW}
+_SEED_KINDS = {
+    "execution_fact": wire_codec.SOLVE_SEED_COMPLETED,
+    "wip_continuation": wire_codec.SOLVE_SEED_CONTINUATION,
+    "batch_pinned": wire_codec.SOLVE_SEED_PINNED,
+    "freeze_window": wire_codec.SOLVE_SEED_HOLD_WINDOW,
+}
 _SEGMENTED_KINDS = (wire_codec.SOLVE_SEED_COMPLETED, wire_codec.SOLVE_SEED_CONTINUATION)
 
 
@@ -104,7 +121,11 @@ def quantize_weights(priority_weight: float, due_weight: float) -> Tuple[int, in
 
 
 def solve_calendar_horizon(
-    *, window_start: datetime, window_end_exclusive: datetime, due_days: Iterable[int], days: Iterable[int],
+    *,
+    window_start: datetime,
+    window_end_exclusive: datetime,
+    due_days: Iterable[int],
+    days: Iterable[int],
     downtimes: Iterable[Tuple[int, int, int]],
 ) -> Tuple[int, int, List[DowntimeInputRow]]:
     """一帧日历视界 [CalFirstDay, CalLastDay]（纪元日）与视界里的停机行。``due_days`` 是各批次的交期日，``days`` 是帧内各表
@@ -195,8 +216,9 @@ def _midnight(day: date) -> datetime:
     return datetime(day.year, day.month, day.day)
 
 
-def _seed_shape(seed: Mapping[str, Any], *, basis_kind_by_op_id: Mapping[int, str], execution_facts: Mapping[int, Any]
-                ) -> Tuple[int, Tuple[Tuple[datetime, datetime, str, str], ...]]:
+def _seed_shape(
+    seed: Mapping[str, Any], *, basis_kind_by_op_id: Mapping[int, str], execution_facts: Mapping[int, Any]
+) -> Tuple[int, Tuple[Tuple[datetime, datetime, str, str], ...]]:
     """种子的 (Kind, 分段) 一次定型（口径见模块说明）。"""
     op_id = seed["op_id"]
     if basis_kind_by_op_id[op_id] == ScheduleBasisKind.GROUP_ACTUAL_DERIVED.value:
@@ -224,23 +246,33 @@ def encode_solve_request(business: Any) -> EncodedSolve:
     batch_ids = tuple(sorted(solve_batch_map))
     chassis = facts.active_chassis_scope(business.baseline_version)
     active_chassis = chassis.batch_ids - business.closed_out_batch_ids
-    rows = sorted((row for row in business.dispositions if row["batch_id"] in solve_batch_map),
-                  key=lambda row: row["op_id"])
+    rows = sorted(
+        (row for row in business.dispositions if row["batch_id"] in solve_batch_map), key=lambda row: row["op_id"]
+    )
     op_ids = tuple(row["op_id"] for row in rows)
     op_by_id = {op.id: op for op in business.operations}
     presets = business.presets
-    roles = {op_id: wire_codec.SOLVE_OP_HARD_SEED if op_id in seed_ids
-             else wire_codec.SOLVE_OP_PENDING if op_id in pending_ids else wire_codec.SOLVE_OP_INACTIVE
-             for op_id in op_ids}
+    roles = {
+        op_id: wire_codec.SOLVE_OP_HARD_SEED
+        if op_id in seed_ids
+        else wire_codec.SOLVE_OP_PENDING
+        if op_id in pending_ids
+        else wire_codec.SOLVE_OP_INACTIVE
+        for op_id in op_ids
+    }
     execution_facts = guard.execution_facts
-    shapes = [_seed_shape(seed, basis_kind_by_op_id=business.basis_kind_by_op_id, execution_facts=execution_facts)
-              for seed in seeds]
+    shapes = [
+        _seed_shape(seed, basis_kind_by_op_id=business.basis_kind_by_op_id, execution_facts=execution_facts)
+        for seed in seeds
+    ]
 
     # 底盘候选
     fill_ids = (
-        select_baseline_fill_op_ids(business.seeds.to_schedule, plan_rows=chassis.plan_rows,
-                                    paused_op_ids=guard.execution_paused_op_ids)
-        if active_chassis else frozenset()
+        select_baseline_fill_op_ids(
+            business.seeds.to_schedule, plan_rows=chassis.plan_rows, paused_op_ids=guard.execution_paused_op_ids
+        )
+        if active_chassis
+        else frozenset()
     )
     fills = sorted((chassis.plan_rows[op_id]["start_us"], op_id) for op_id in fill_ids)
     baseline_finishes = baseline_batch_finishes(facts, business.baseline_version) if active_chassis else {}
@@ -284,8 +316,15 @@ def encode_solve_request(business: Any) -> EncodedSolve:
     group_of = {op_id: topology.group_by_op_id[op_id] for op_id in op_ids if op_id in topology.group_by_op_id}
     groups = sorted(set(group_of.values()), key=_group_key)
     group_index = _index(groups)
-    piece_index = _index(sorted({(op_by_id[op_id].batch_id, op_by_id[op_id].piece_id) for op_id in op_ids
-                                 if op_by_id[op_id].piece_id is not None}))
+    piece_index = _index(
+        sorted(
+            {
+                (op_by_id[op_id].batch_id, op_by_id[op_id].piece_id)
+                for op_id in op_ids
+                if op_by_id[op_id].piece_id is not None
+            }
+        )
+    )
     batch_index, op_index = _index(batch_ids), _index(op_ids)
 
     # 工序行与前道
@@ -316,17 +355,33 @@ def encode_solve_request(business: Any) -> EncodedSolve:
         first_start = None if fact is None else fact.first_actual_start
         preds = topology.predecessor_ids_by_op_id[op_id]
         solve_preds.extend(wire_codec.SolvePredRow(op_index[pred]) for pred in preds)
-        solve_ops.append(wire_codec.SolveOpRow(
-            batch_index[op.batch_id], op_id, op.seq, ref_rank[row["operation_ref"]], order_rank[op_id], role, external,
-            is_point_work(op.source, op.setup_us, op.unit_us, target_quantity(op.piece_id, batch.quantity)[1]),
-            *_ref(work_type_index, op.op_type_id or None), *_ref(group_index, group),
-            *_ref(piece_index, None if op.piece_id is None else (op.batch_id, op.piece_id)),
-            *_ref(machine_index, machine_id), *_ref(operator_index, operator_id), work_us,
-            material_day is not None, 0 if material_day is None else epoch_day(material_day),
-            *_instant(release_at), *_instant(first_start), len(preds),
-        ))
-    ext_groups = [wire_codec.SolveExtGroupRow(facts.external_contexts[min(topology.ops_by_group[group])]["total_us"])
-                  for group in groups]
+        solve_ops.append(
+            wire_codec.SolveOpRow(
+                batch_index[op.batch_id],
+                op_id,
+                op.seq,
+                ref_rank[row["operation_ref"]],
+                order_rank[op_id],
+                role,
+                external,
+                is_point_work(op.source, op.setup_us, op.unit_us, target_quantity(op.piece_id, batch.quantity)[1]),
+                *_ref(work_type_index, op.op_type_id or None),
+                *_ref(group_index, group),
+                *_ref(piece_index, None if op.piece_id is None else (op.batch_id, op.piece_id)),
+                *_ref(machine_index, machine_id),
+                *_ref(operator_index, operator_id),
+                work_us,
+                material_day is not None,
+                0 if material_day is None else epoch_day(material_day),
+                *_instant(release_at),
+                *_instant(first_start),
+                len(preds),
+            )
+        )
+    ext_groups = [
+        wire_codec.SolveExtGroupRow(facts.external_contexts[min(topology.ops_by_group[group])]["total_us"])
+        for group in groups
+    ]
 
     # 批次
     solve_batches = []
@@ -341,64 +396,102 @@ def encode_solve_request(business: Any) -> EncodedSolve:
             if ready is not None:
                 base = max(base, _midnight(ready))
         finish = baseline_finishes.get(bid) if in_chassis else None
-        solve_batches.append(wire_codec.SolveBatchRow(
-            _PRIORITIES[batch.priority], due is not None, 0 if due is None else epoch_day(due),
-            *_instant(created), datetime_to_us(base), in_chassis, finish is not None, 0 if finish is None else finish,
-        ))
+        solve_batches.append(
+            wire_codec.SolveBatchRow(
+                _PRIORITIES[batch.priority],
+                due is not None,
+                0 if due is None else epoch_day(due),
+                *_instant(created),
+                datetime_to_us(base),
+                in_chassis,
+                finish is not None,
+                0 if finish is None else finish,
+            )
+        )
 
     # 种子
     solve_seeds, solve_seed_segs = [], []
     for seed, (kind, segments) in zip(seeds, shapes):
         internal = seed["source"] == "internal"
-        solve_seeds.append(wire_codec.SolveSeedRow(
-            op_index[seed["op_id"]], kind, *_ref(machine_index, seed["machine_id"] if internal else None),
-            *_ref(operator_index, seed["operator_id"] if internal else None),
-            datetime_to_us(seed["start_time"]), datetime_to_us(seed["end_time"]), len(segments),
-        ))
+        solve_seeds.append(
+            wire_codec.SolveSeedRow(
+                op_index[seed["op_id"]],
+                kind,
+                *_ref(machine_index, seed["machine_id"] if internal else None),
+                *_ref(operator_index, seed["operator_id"] if internal else None),
+                datetime_to_us(seed["start_time"]),
+                datetime_to_us(seed["end_time"]),
+                len(segments),
+            )
+        )
         solve_seed_segs.extend(
-            wire_codec.SolveSeedSegRow(machine_index[machine], operator_index[operator], datetime_to_us(start),
-                                       datetime_to_us(end))
+            wire_codec.SolveSeedSegRow(
+                machine_index[machine], operator_index[operator], datetime_to_us(start), datetime_to_us(end)
+            )
             for start, end, machine, operator in segments
         )
     solve_fills = []
     for start_us, op_id in fills:
         plan_row = chassis.plan_rows[op_id]
-        solve_fills.append(wire_codec.SolveFillRow(
-            op_index[op_id], start_us, plan_row["end_us"],
-            *_ref(machine_index, plan_row["machine_id"]), *_ref(operator_index, plan_row["operator_id"]),
-        ))
+        solve_fills.append(
+            wire_codec.SolveFillRow(
+                op_index[op_id],
+                start_us,
+                plan_row["end_us"],
+                *_ref(machine_index, plan_row["machine_id"]),
+                *_ref(operator_index, plan_row["operator_id"]),
+            )
+        )
     solve_unproven = sorted(
         [wire_codec.SolveUnprovenRow(False, machine_index[key]) for key in unproven_machines]
         + [wire_codec.SolveUnprovenRow(True, operator_index[key]) for key in unproven_operators]
     )
     solve_outside = [
-        wire_codec.SolveOutsideRow(occ.op_id, machine_index[occ.machine_id], operator_index[occ.operator_id],
-                                   *_ref(work_type_index, occ.op_type_id or None), datetime_to_us(occ.start_time),
-                                   datetime_to_us(occ.end_time))
+        wire_codec.SolveOutsideRow(
+            occ.op_id,
+            machine_index[occ.machine_id],
+            operator_index[occ.operator_id],
+            *_ref(work_type_index, occ.op_type_id or None),
+            datetime_to_us(occ.start_time),
+            datetime_to_us(occ.end_time),
+        )
         for occ in outside
     ]
     solve_bg = [
-        wire_codec.SolveChangeoverBgRow(machine_index[machine], *_ref(work_type_index, seg.op_type_id or None),
-                                        seg.op_id, datetime_to_us(seg.start_time), datetime_to_us(seg.end_time))
-        for machine in sorted(background, key=machine_index.__getitem__) for seg in background[machine]
+        wire_codec.SolveChangeoverBgRow(
+            machine_index[machine],
+            *_ref(work_type_index, seg.op_type_id or None),
+            seg.op_id,
+            datetime_to_us(seg.start_time),
+            datetime_to_us(seg.end_time),
+        )
+        for machine in sorted(background, key=machine_index.__getitem__)
+        for seg in background[machine]
     ]
 
     # 资质
     machine_type_rows = sorted(
         RcMachineTypeInputRow(idx, work_type_index[work_type])
-        for idx, types in enumerate(machine_types) for work_type in types
+        for idx, types in enumerate(machine_types)
+        for work_type in types
     )
     authorizations = sorted(
-        wire_codec.SolveAuthorizationRow(machine_index[row["machine_id"]], operator_index[row["operator_id"]],
-                                         row["is_primary"] == "yes", SKILL_LEVEL_RANKS[row["skill_level"]])
-        for row in resources.links if row["machine_id"] in machine_index and row["operator_id"] in operator_index
+        wire_codec.SolveAuthorizationRow(
+            machine_index[row["machine_id"]],
+            operator_index[row["operator_id"]],
+            row["is_primary"] == "yes",
+            SKILL_LEVEL_RANKS[row["skill_level"]],
+        )
+        for row in resources.links
+        if row["machine_id"] in machine_index and row["operator_id"] in operator_index
     )
     # 资料里全部人员的技能资格（未声明为 None）；已删除的人员不在资料里，记未声明。
     qualifications = checks.qualifications
     qual_operators = [RcOperatorInputRow(qualifications.get(key) is not None) for key in operator_keys]
     qual_skills = sorted(
         RcSkillInputRow(idx, work_type_index[op_type_id])
-        for key, idx in operator_index.items() for op_type_id in qualifications.get(key) or ()
+        for key, idx in operator_index.items()
+        for op_type_id in qualifications.get(key) or ()
         if op_type_id in work_type_index
     )
 
@@ -406,40 +499,69 @@ def encode_solve_request(business: Any) -> EncodedSolve:
     window_end = _midnight(business.end_date + timedelta(days=1))
     tables = facts.captured_tables((*CAPTURE_CALENDAR_TABLES, "MachineDowntimes"))
     instants = chain(
-        (us for op in solve_ops for present, us in ((op.has_exec_release, op.exec_release_us),
-                                                   (op.has_first_start, op.first_start_us)) if present),
+        (
+            us
+            for op in solve_ops
+            for present, us in ((op.has_exec_release, op.exec_release_us), (op.has_first_start, op.first_start_us))
+            if present
+        ),
         (batch.base_us for batch in solve_batches),
-        (us for table in (solve_seeds, solve_seed_segs, solve_fills, solve_outside, solve_bg)
-         for timed in table for us in (timed.start_us, timed.end_us)),
+        (
+            us
+            for table in (solve_seeds, solve_seed_segs, solve_fills, solve_outside, solve_bg)
+            for timed in table
+            for us in (timed.start_us, timed.end_us)
+        ),
     )
     first_day, last_day, downtime_rows = solve_calendar_horizon(
-        window_start=business.start, window_end_exclusive=window_end,
+        window_start=business.start,
+        window_end_exclusive=window_end,
         due_days=(batch.due_day for batch in solve_batches if batch.has_due_day),
         days=chain((us // DAY_US for us in instants), (op.material_day for op in solve_ops if op.has_material_day)),
-        downtimes=((machine_index[row["machine_id"]], row["start_us"], row["end_us"])
-                   for row in tables["MachineDowntimes"]
-                   if row["status"] == "active" and row["machine_id"] in machine_index),
+        downtimes=(
+            (machine_index[row["machine_id"]], row["start_us"], row["end_us"])
+            for row in tables["MachineDowntimes"]
+            if row["status"] == "active" and row["machine_id"] in machine_index
+        ),
     )
     calendar = EvalCalendar(tables.__getitem__, checks.catalogs).work.encode(
-        first_day, last_day, machine_index, operator_index)
+        first_day, last_day, machine_index, operator_index
+    )
 
     priority_weight, due_weight = quantize_weights(cfg.priority_weight, cfg.due_weight)
     request = wire_codec.SolveRequest(
-        algo_mode=_ALGO_MODES[cfg.algo_mode], search_depth_tier=DEPTH_TIER_CODES[cfg.search_depth_tier],
-        objective=OBJECTIVE_CODES[cfg.objective], dispatch_mode=DISPATCH_MODE_CODES[cfg.dispatch_mode],
+        algo_mode=_ALGO_MODES[cfg.algo_mode],
+        search_depth_tier=DEPTH_TIER_CODES[cfg.search_depth_tier],
+        objective=OBJECTIVE_CODES[cfg.objective],
+        dispatch_mode=DISPATCH_MODE_CODES[cfg.dispatch_mode],
         sort_strategy=SORT_STRATEGY_CODES[cfg.sort_strategy],
         dispatch_rule=DISPATCH_RULE_CODES[cfg.dispatch_rule],
-        graph_search_enabled=cfg.graph_analysis_mode == "on", auto_assign=cfg.auto_assign_enabled,
-        priority_weight=priority_weight, due_weight=due_weight,
-        machine_count=len(machine_keys), operator_count=len(operator_keys),
-        window_start_us=datetime_to_us(business.start), window_end_excl_us=datetime_to_us(window_end),
+        graph_search_enabled=cfg.graph_analysis_mode == "on",
+        auto_assign=cfg.auto_assign_enabled,
+        priority_weight=priority_weight,
+        due_weight=due_weight,
+        machine_count=len(machine_keys),
+        operator_count=len(operator_keys),
+        window_start_us=datetime_to_us(business.start),
+        window_end_excl_us=datetime_to_us(window_end),
         downtimes=downtime_rows,
-        qual_machine_types=machine_type_rows, solve_authorizations=authorizations, qual_operators=qual_operators,
-        qual_skills=qual_skills, solve_batches=solve_batches, solve_ops=solve_ops, solve_preds=solve_preds,
-        solve_ext_groups=ext_groups, solve_seeds=solve_seeds, solve_seed_segs=solve_seed_segs, solve_fills=solve_fills,
-        solve_unproven=solve_unproven, solve_outside=solve_outside, solve_changeover_bg=solve_bg,
+        qual_machine_types=machine_type_rows,
+        solve_authorizations=authorizations,
+        qual_operators=qual_operators,
+        qual_skills=qual_skills,
+        solve_batches=solve_batches,
+        solve_ops=solve_ops,
+        solve_preds=solve_preds,
+        solve_ext_groups=ext_groups,
+        solve_seeds=solve_seeds,
+        solve_seed_segs=solve_seed_segs,
+        solve_fills=solve_fills,
+        solve_unproven=solve_unproven,
+        solve_outside=solve_outside,
+        solve_changeover_bg=solve_bg,
         **calendar,
     )
-    directory = SolveDirectory(op_ids, batch_ids, machine_keys, operator_keys,
-                               tuple(op_id for _start_us, op_id in fills))
+    directory = SolveDirectory(
+        op_ids, batch_ids, machine_keys, operator_keys, tuple(op_id for _start_us, op_id in fills)
+    )
     return EncodedSolve(request, directory)

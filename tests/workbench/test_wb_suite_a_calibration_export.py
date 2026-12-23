@@ -168,7 +168,9 @@ def test_calibration_detail_and_export_align_sample_revisions(lineage_case):
     case.command(
         "create",
         case.task(2, op_ids[0]),
-        case.values(4, effective_processing_hours=4.0, actual_start="2026-09-09T06:00:00", actual_end="2026-09-09T10:05:00"),
+        case.values(
+            4, effective_processing_hours=4.0, actual_start="2026-09-09T06:00:00", actual_end="2026-09-09T10:05:00"
+        ),
     )
     assert corrected["revision_ref"] != original.revision_ref
 
@@ -184,12 +186,16 @@ def test_calibration_detail_and_export_align_sample_revisions(lineage_case):
     assert len(detail["sample_revisions"]) == 5
     assert [len(item["report_revision_refs"]) for item in detail["sample_revisions"]] == [2, 1, 1, 1, 1]
 
-    csv_resp = client.get("/api/workbench/v1/calibration/export", query_string={"format": "csv", "snapshot_ref": snap_ref})
+    csv_resp = client.get(
+        "/api/workbench/v1/calibration/export", query_string={"format": "csv", "snapshot_ref": snap_ref}
+    )
     assert csv_resp.status_code == 200
     csv_rows = list(csv.DictReader(io.StringIO(csv_resp.data.decode("utf-8-sig"))))
     assert len(csv_rows) >= 1
 
-    xlsx_resp = client.get("/api/workbench/v1/calibration/export", query_string={"format": "xlsx", "snapshot_ref": snap_ref})
+    xlsx_resp = client.get(
+        "/api/workbench/v1/calibration/export", query_string={"format": "xlsx", "snapshot_ref": snap_ref}
+    )
     assert xlsx_resp.status_code == 200
     wb = load_workbook(io.BytesIO(xlsx_resp.data), read_only=True, data_only=True)
     try:
@@ -199,6 +205,7 @@ def test_calibration_detail_and_export_align_sample_revisions(lineage_case):
 
 
 # ---- 决策子进程导出与大参考集契约 ----
+
 
 @pytest.fixture(scope="module")
 def materialized_exports(tmp_path_factory):
@@ -213,7 +220,12 @@ def materialized_exports(tmp_path_factory):
                 "timeline": "official",
                 "selected_entry_ref": "adoption:" + refs["trial_receipt_ref"],
                 "reference_run_ref": refs["run_ref"],
-                "metric_keys": ["expected_operation_count", "overdue_count", "makespan_hours", "machine_utilization_ratio"],
+                "metric_keys": [
+                    "expected_operation_count",
+                    "overdue_count",
+                    "makespan_hours",
+                    "machine_utilization_ratio",
+                ],
             },
             bind_snapshot=lambda scope, state: scope,
         )
@@ -225,7 +237,10 @@ def _workbook_values_and_types(content):
     wb = load_workbook(io.BytesIO(content), read_only=True, data_only=False)
     try:
         return [
-            (sheet.title, [tuple((cell.value, type(cell.value), cell.data_type) for cell in row) for row in sheet.iter_rows()])
+            (
+                sheet.title,
+                [tuple((cell.value, type(cell.value), cell.data_type) for cell in row) for row in sheet.iter_rows()],
+            )
             for sheet in wb.worksheets
         ]
     finally:
@@ -246,11 +261,19 @@ def test_spawned_xlsx_matches_direct_writer_and_preserves_formula_text(materiali
     direct = writer(data, snap, "xlsx", section)
     spawned = write_decision_xlsx(writer, data, snap, section)
     assert isinstance(spawned, FileDownload)
-    assert (spawned.filename, spawned.mime_type, spawned.row_count) == (direct.filename, direct.mime_type, direct.row_count)
+    assert (spawned.filename, spawned.mime_type, spawned.row_count) == (
+        direct.filename,
+        direct.mime_type,
+        direct.row_count,
+    )
     actual = _workbook_values_and_types(spawned.content)
     assert actual == _workbook_values_and_types(direct.content)
-    assert any(val == label and val_type is str and cell_type == "s"
-               for _title, rows in actual for row in rows for val, val_type, cell_type in row)
+    assert any(
+        val == label and val_type is str and cell_type == "s"
+        for _title, rows in actual
+        for row in rows
+        for val, val_type, cell_type in row
+    )
 
 
 def test_spawned_xlsx_restores_rejection_and_handles_large_refs_and_worker_crash(materialized_exports):
@@ -292,11 +315,18 @@ def test_spawned_xlsx_restores_rejection_and_handles_large_refs_and_worker_crash
             ("reading_context.resource_window.cohort.operator_refs", []),
         )
     }
-    expected.update({
-        (entry["entry_ref"], key, field): entry["metrics"][key][field]
-        for key in keys
-        for field in ("covered_batch_refs", "covered_operation_refs", "covered_resource_refs", "closed_out_batch_refs")
-    })
+    expected.update(
+        {
+            (entry["entry_ref"], key, field): entry["metrics"][key][field]
+            for key in keys
+            for field in (
+                "covered_batch_refs",
+                "covered_operation_refs",
+                "covered_resource_refs",
+                "closed_out_batch_refs",
+            )
+        }
+    )
     csv_file = write_history_export(large, snap, "csv", "entries")
     csv_rows = list(csv.reader(io.StringIO(csv_file.content.decode("utf-8-sig"))))
     headers, body_rows = csv_rows[0], csv_rows[1:]

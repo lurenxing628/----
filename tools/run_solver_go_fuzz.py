@@ -157,7 +157,11 @@ def _run_seeds(go: str, env: Dict[str, str], targets: Sequence[FuzzTarget]) -> i
         if package in shown:
             print("".join(lines), end="", flush=True)
     for target in missing:
-        print(f"{_TAG} 未通过：{target.package} {target.name}（须顶层通过且至少一条种子子测试通过）", file=sys.stderr, flush=True)
+        print(
+            f"{_TAG} 未通过：{target.package} {target.name}（须顶层通过且至少一条种子子测试通过）",
+            file=sys.stderr,
+            flush=True,
+        )
     if completed.returncode != 0:
         return completed.returncode
     if missing:
@@ -183,7 +187,15 @@ def _run_fuzz(go: str, env: Dict[str, str], targets: Sequence[FuzzTarget], fuzzt
         before = set(_corpus_files(target))
         started = time.monotonic()
         completed = subprocess.run(
-            [go, "test", "-count=1", "-run=^$", f"-fuzz=^{target.name}$", f"-fuzztime={fuzztime}", "./" + target.package],
+            [
+                go,
+                "test",
+                "-count=1",
+                "-run=^$",
+                f"-fuzz=^{target.name}$",
+                f"-fuzztime={fuzztime}",
+                "./" + target.package,
+            ],
             cwd=SOLVER_DIR,
             env=env,
             stdout=subprocess.PIPE,
@@ -201,14 +213,21 @@ def _run_fuzz(go: str, env: Dict[str, str], targets: Sequence[FuzzTarget], fuzzt
         elif mutations < 1:
             status = "NO_MUTATION"
             print(completed.stdout, end="", flush=True)
-            print(f"{_TAG} {target.name} 预热语料跑完前预算已耗尽，预热后执行 0 次：请增大 --fuzztime", file=sys.stderr, flush=True)
+            print(
+                f"{_TAG} {target.name} 预热语料跑完前预算已耗尽，预热后执行 0 次：请增大 --fuzztime",
+                file=sys.stderr,
+                flush=True,
+            )
         else:
             status = "ok"
         rows.append((target, status, mutations, elapsed))
     width = max(len(target.package) for target, _, _, _ in rows)
     print(f"{_TAG} 结果（每个目标 -fuzztime={fuzztime}）：", flush=True)
     for target, status, mutations, elapsed in rows:
-        print(f"  {status:<11} {target.package:<{width}}  {target.name}  预热后执行 {mutations} 次  {elapsed:.1f}s", flush=True)
+        print(
+            f"  {status:<11} {target.package:<{width}}  {target.name}  预热后执行 {mutations} 次  {elapsed:.1f}s",
+            flush=True,
+        )
     failed = sum(1 for _, status, _, _ in rows if status != "ok")
     if failed:
         print(f"{_TAG} failed: {failed}/{len(rows)} 个目标失败", file=sys.stderr, flush=True)

@@ -52,9 +52,7 @@ def _reject_if_report_voided(voided: object) -> None:
         reject(REPORT_VOIDED_MESSAGE, "report_voided", 409)
 
 
-def excel_supplement_target(
-    existing: Optional[Mapping[str, Any]], operation_ref: str
-) -> Optional[str]:
+def excel_supplement_target(existing: Optional[Mapping[str, Any]], operation_ref: str) -> Optional[str]:
     """Excel 按已有同工序单号导入视为补齐该报工单；若该报工单已撤销则当场拒绝，命中活跃单返回其 report_ref。"""
     if existing is not None and existing["operation_ref"] == operation_ref:
         _reject_if_report_voided(existing["voided"])
@@ -78,7 +76,9 @@ def _require_not_closed_out_forbidden(
 ) -> bool:
     if operation_ref in closed_out:
         if action in CLOSED_OUT_MESSAGES:
-            message = _CLOSED_OUT_FILE_CREATE_MESSAGE if from_file and action == "create" else CLOSED_OUT_MESSAGES[action]
+            message = (
+                _CLOSED_OUT_FILE_CREATE_MESSAGE if from_file and action == "create" else CLOSED_OUT_MESSAGES[action]
+            )
             reject(message, "plan_not_writable", 409)
         return True
     return False
@@ -109,11 +109,7 @@ def admit_report_target(
     elif item["action"] == "create":
         report_no = item["payload"].get("report_no")
         existing = by_number.get(report_no) if report_no else None
-        matched_ref = (
-            excel_supplement_target(existing, operation_ref)
-            if item["payload"]["source"] == "excel"
-            else None
-        )
+        matched_ref = excel_supplement_target(existing, operation_ref) if item["payload"]["source"] == "excel" else None
         if matched_ref is not None:
             effective_action = "supplement"
             report_ref = matched_ref
@@ -144,7 +140,11 @@ def require_current_plan_task(facts, operation_ref, *, task_ref=None):
     登记撤出的工序没有安排，同样拒绝；工序身份失效已由 ``admit_report_target`` / ``require_target_admissible`` 先拒绝。"""
     current = facts["current_tasks"].get(operation_ref)
     if not current:
-        reject("这道工序在当前正式计划里没有可登记的安排：还没排产，或所在批次已从当前计划撤出。需要做时请重新排产。", "plan_not_writable", 409)
+        reject(
+            "这道工序在当前正式计划里没有可登记的安排：还没排产，或所在批次已从当前计划撤出。需要做时请重新排产。",
+            "plan_not_writable",
+            409,
+        )
     if task_ref is not None and task_ref != current["task_ref"]:
         reject("请刷新后选择当前正式计划的工序报工。", "plan_not_writable", 409)
     return current
@@ -161,9 +161,7 @@ def validate_projection_change(after: ExecutionProjection, *, row_number: Option
         raise WorkbenchCommandRejected("constraint_conflict", gap["message"], 409, row_number=row_number)
 
 
-def validate_report_step(
-    after: ExecutionProjection, *, report_ref: str, row_number: int, is_fact_step: bool
-) -> None:
+def validate_report_step(after: ExecutionProjection, *, report_ref: str, row_number: int, is_fact_step: bool) -> None:
     """单步与多步共用的首错顺序：先核验截至该步投影是否超量，再在事实步核验同工序闭合时段重叠。"""
     validate_projection_change(after, row_number=row_number)
     if not is_fact_step:
@@ -174,8 +172,13 @@ def validate_report_step(
     left, right = overlap
     start, end, other = left if right[2].report_ref == report_ref else right
     message = (
-        "这条报工的实际起止时间和报工单 " + other.report_no + "（" + start.isoformat(sep=" ") + " 至 "
-        + end.isoformat(sep=" ") + "）重叠了。同一道工序的报工时段不能重叠，中间留空可以；请核对实际起止时间。"
+        "这条报工的实际起止时间和报工单 "
+        + other.report_no
+        + "（"
+        + start.isoformat(sep=" ")
+        + " 至 "
+        + end.isoformat(sep=" ")
+        + "）重叠了。同一道工序的报工时段不能重叠，中间留空可以；请核对实际起止时间。"
     )
     raise WorkbenchCommandRejected(
         "constraint_conflict", message, 409, row_number=row_number, fields=("actual_start", "actual_end")
@@ -216,24 +219,20 @@ def _joins_split_group(mine: Period, peers: List[Tuple[str, Period]]) -> bool:
     return split and any(_periods_agree(mine, theirs) for _, theirs in peers)
 
 
-def _cycle_blocker(
-    peers: List[Tuple[str, Period]], mine: Period, previous: Period
-) -> Optional[Tuple[str, Period]]:
+def _cycle_blocker(peers: List[Tuple[str, Period]], mine: Period, previous: Period) -> Optional[Tuple[str, Period]]:
     """更正时返回挡住这次登记的同组成员 (工序, 实际周期)；可以放行时返回 None。"""
     # 原本和这道一致的成员先不管（整组逐道挪到新时间）；原本对不上的，更正后要对上。
-    unresolved = next((peer for peer in peers
-                       if periods_conflict(mine, peer[1]) and not _periods_agree(previous, peer[1])), None)
+    unresolved = next(
+        (peer for peer in peers if periods_conflict(mine, peer[1]) and not _periods_agree(previous, peer[1])), None
+    )
     if unresolved is None or not _joins_split_group(mine, peers):
         return unresolved
     # 其余各道之间本来就对不上（如三道时间各不相同的旧数据），一次更正不可能和每道都对上：
     # 改成和其中一道一致、又没和原本一致的成员分开，就放行，再逐道改齐。
-    return next((peer for peer in peers if periods_conflict(mine, peer[1]) and _periods_agree(previous, peer[1])),
-                None)
+    return next((peer for peer in peers if periods_conflict(mine, peer[1]) and _periods_agree(previous, peer[1])), None)
 
 
-def _cycle_peer_periods(
-    dependencies: ReportDependencies, operation: Dict[str, Any]
-) -> List[Tuple[str, Period]]:
+def _cycle_peer_periods(dependencies: ReportDependencies, operation: Dict[str, Any]) -> List[Tuple[str, Period]]:
     refs = dependencies.cycle_peers(operation)
     return [(ref, actual_period(row)) for ref, row in zip(refs, dependencies.projections(refs))]
 
@@ -272,8 +271,11 @@ def merged_cycle_parted(
     mine, previous = actual_period(after), actual_period(before)
     if mine == previous:
         return []
-    return [peer for peer in _cycle_peer_periods(dependencies, operation)
-            if periods_conflict(mine, peer[1]) and not periods_conflict(previous, peer[1])]
+    return [
+        peer
+        for peer in _cycle_peer_periods(dependencies, operation)
+        if periods_conflict(mine, peer[1]) and not periods_conflict(previous, peer[1])
+    ]
 
 
 def single_merged_cycle_error(
@@ -312,8 +314,11 @@ def single_merged_cycle_error(
 
 def _report_segments_changed(before, after):
     """前后都有报工且至少一边多于一条时，逐条比对起止与设备人员；各只有一条时已由时段依据与保留的设备人员比对。"""
-    return (bool(before.reports and after.reports) and (len(before.reports) > 1 or len(after.reports) > 1)
-            and report_resource_segments(before) != report_resource_segments(after))
+    return (
+        bool(before.reports and after.reports)
+        and (len(before.reports) > 1 or len(after.reports) > 1)
+        and report_resource_segments(before) != report_resource_segments(after)
+    )
 
 
 def _constraint_signature(projection):
@@ -346,9 +351,7 @@ def project_adopted_rows(
     histories = {
         report_ref: history
         for report_ref, history in base.items()
-        if report_ref not in voids
-        and report_ref != voided_ref
-        and history[-1]["recorded_against_plan_ref"] != plan_ref
+        if report_ref not in voids and report_ref != voided_ref and history[-1]["recorded_against_plan_ref"] != plan_ref
     }
     copied: Set[str] = set()
     for row in rows:
@@ -397,10 +400,12 @@ def _downstream_conflicts(before, after, downstream):
     actual_finish = actual_period(after)[1]
     for projection in downstream:
         if actual_reopened and projection.execution_state != "unreported":
-            conflicts.append({
-                "code": "downstream_requires_completion",
-                "operation_ref": projection.operation_ref,
-            })
+            conflicts.append(
+                {
+                    "code": "downstream_requires_completion",
+                    "operation_ref": projection.operation_ref,
+                }
+            )
         actual_start = actual_period(projection)[0]
         if actual_finish is not None and actual_start is not None and actual_finish > actual_start:
             conflicts.append({"code": "downstream_time_conflict", "operation_ref": projection.operation_ref})
@@ -463,9 +468,7 @@ def _adopted_before_view(
     return replace(
         before,
         reports=[
-            replace(report, actual_end=aligned_ends[report.report_ref])
-            if report.report_ref in aligned_ends
-            else report
+            replace(report, actual_end=aligned_ends[report.report_ref]) if report.report_ref in aligned_ends else report
             for report in before.reports
         ],
     )
@@ -538,27 +541,40 @@ def execution_conflict_details(ledger, ledger_scope, conflicts):
     refs = list(dict.fromkeys(item["operation_ref"] for item in conflicts))
     operations = ledger.operation_rows(ledger_scope, refs)
     plans = ledger.current_task_map(ledger_scope, refs)
-    messages = {"upstream_time_conflict": "前道工序的实际完工时间与变更后保留的开工记录冲突",
-                "downstream_requires_completion": "后道工序的实际执行依赖本工序完工",
-                "downstream_time_conflict": "后道工序时间与变更后的完工记录冲突",
-                "adopted_execution_basis_changed": "当前正式计划使用了这次报工的数量或开工记录",
-                "adopted_completion_required": "当前正式计划依赖这次完工记录",
-                "adopted_actual_period_changed": "当前正式计划使用了这次报工的实际执行时段，变更会改变已确认的时段依据",
-                "adopted_actual_resource_changed": "当前正式计划使用了这次报工的实际资源"}
+    messages = {
+        "upstream_time_conflict": "前道工序的实际完工时间与变更后保留的开工记录冲突",
+        "downstream_requires_completion": "后道工序的实际执行依赖本工序完工",
+        "downstream_time_conflict": "后道工序时间与变更后的完工记录冲突",
+        "adopted_execution_basis_changed": "当前正式计划使用了这次报工的数量或开工记录",
+        "adopted_completion_required": "当前正式计划依赖这次完工记录",
+        "adopted_actual_period_changed": "当前正式计划使用了这次报工的实际执行时段，变更会改变已确认的时段依据",
+        "adopted_actual_resource_changed": "当前正式计划使用了这次报工的实际资源",
+    }
     result = []
     for item in conflicts:
         operation = operations[item["operation_ref"]]
         task = plans.get(item["operation_ref"])
-        plan = None if task is None else {"plan_ref": task["plan_ref"], "task_ref": task["task_ref"],
-            "version": task["version"], "start": us_to_iso(task["start_us"]), "end": us_to_iso(task["end_us"])}
-        result.append({
-            "code": item["code"],
-            "operation_ref": item["operation_ref"],
-            "batch_id": operation["batch_id"],
-            "operation_code": operation["op_code"],
-            "piece_id": operation["piece_id"],
-            "operation_label": str(operation["seq"]) + " " + operation["op_type_name"],
-            "message": messages[item["code"]],
-            "plan": plan,
-        })
+        plan = (
+            None
+            if task is None
+            else {
+                "plan_ref": task["plan_ref"],
+                "task_ref": task["task_ref"],
+                "version": task["version"],
+                "start": us_to_iso(task["start_us"]),
+                "end": us_to_iso(task["end_us"]),
+            }
+        )
+        result.append(
+            {
+                "code": item["code"],
+                "operation_ref": item["operation_ref"],
+                "batch_id": operation["batch_id"],
+                "operation_code": operation["op_code"],
+                "piece_id": operation["piece_id"],
+                "operation_label": str(operation["seq"]) + " " + operation["op_type_name"],
+                "message": messages[item["code"]],
+                "plan": plan,
+            }
+        )
     return result

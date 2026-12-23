@@ -48,8 +48,13 @@ class RouteOutsourcing:
 
 
 class ProcessRouteFacts:
-    def __init__(self, rows: ProcessRawFacts, op_types: ReferenceCatalog,
-                 read_outsourcing: Callable[[], ReferenceCatalog], availability: SupplierAvailability):
+    def __init__(
+        self,
+        rows: ProcessRawFacts,
+        op_types: ReferenceCatalog,
+        read_outsourcing: Callable[[], ReferenceCatalog],
+        availability: SupplierAvailability,
+    ):
         """``rows`` are a scope's template rows and ``op_types`` its op-type catalog; ``read_outsourcing`` returns its
         outsourcing catalog, called the first time a plan needs it, and ``availability`` tells which of those
         suppliers can take each op type."""
@@ -88,10 +93,12 @@ class ProcessRouteFacts:
         the suppliers available to take each op type (``availability``), which also suggest a supplier; built by the
         first plan that has an outsourcing candidate and shared by every later one."""
         outsourcing = self.outsourcing
-        pairs: Set[Tuple[str, str]] = {(supplier, op_type) for op_type, suppliers in self.availability.candidates.items()
-                                       for supplier in suppliers}
-        return group_defaults.default_catalog(outsourcing.suppliers, pairs,
-                                              outsourcing.references["WorkbenchOpTypePolicies"])
+        pairs: Set[Tuple[str, str]] = {
+            (supplier, op_type) for op_type, suppliers in self.availability.candidates.items() for supplier in suppliers
+        }
+        return group_defaults.default_catalog(
+            outsourcing.suppliers, pairs, outsourcing.references["WorkbenchOpTypePolicies"]
+        )
 
     @cached_property
     def source_facts(self) -> TemplateSourceFacts:
@@ -99,8 +106,13 @@ class ProcessRouteFacts:
         stored outsourced operation."""
         references = self.outsourcing.references
         active = [row for row in self._rows.operations if row["status"] == "active"]
-        return TemplateSourceFacts(active, self._rows.groups, references["Suppliers"],
-                                   references["WorkbenchSupplierOpTypes"], references["WorkbenchSupplierProfiles"])
+        return TemplateSourceFacts(
+            active,
+            self._rows.groups,
+            references["Suppliers"],
+            references["WorkbenchSupplierOpTypes"],
+            references["WorkbenchSupplierProfiles"],
+        )
 
     def source_issues(self, op: Mapping[str, Any], group) -> List[str]:
         """The source diagnosis of stored operation ``op`` with ``group``, the stored group it keeps (``None`` when it
@@ -129,5 +141,6 @@ class ProcessRouteFacts:
             group = self.groups_by_id[group_id]
             ref, supplier = self.supplier(group["supplier_id"])
             self._group_projections[group_id] = project_group(
-                {**group, **supplier_columns(supplier, ref)}, self.source_facts.group_issues[group_id])
+                {**group, **supplier_columns(supplier, ref)}, self.source_facts.group_issues[group_id]
+            )
         return self._group_projections[group_id]

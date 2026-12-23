@@ -106,9 +106,7 @@ def _read_micro_section(
         current_base = None
         with PLAN_READ_SLOTS.slot():
             with TransactionManager(conn).transaction():
-                revisions = DashboardFacts.precheck_binding(
-                    conn, scope, binding, source_keys=section_source_keys
-                )
+                revisions = DashboardFacts.precheck_binding(conn, scope, binding, source_keys=section_source_keys)
                 current_base = {key: revisions[key] for key in BASE_SOURCE_KEYS}
                 if current_base == chassis.base_revisions:
                     if plan_ref is not None and (chassis.plan is None or chassis.plan["plan_ref"] != plan_ref):
@@ -134,14 +132,22 @@ def _read_micro_section(
 
 @api_endpoint
 def dashboard_analysis():
-    single_value_arguments(("plan_ref", "section", "page", "size", "resource_ref", "locate_batch_ref", "snapshot_ref"), message=_ARGUMENTS_REJECTED)
+    single_value_arguments(
+        ("plan_ref", "section", "page", "size", "resource_ref", "locate_batch_ref", "snapshot_ref"),
+        message=_ARGUMENTS_REJECTED,
+    )
     plan_ref = request.args.get("plan_ref")
     numbers = {}
     for key, default in (("page", "1"), ("size", "20")):
         value = request.args.get(key, default)
         numbers[key] = page_integer(value, message="影响分析的页码或每页数量无效。")
-    query = DashboardAnalysisQuery(request.args.get("section", "delivery"), numbers["page"], numbers["size"],
-                                   request.args.get("resource_ref"), request.args.get("locate_batch_ref"))
+    query = DashboardAnalysisQuery(
+        request.args.get("section", "delivery"),
+        numbers["page"],
+        numbers["size"],
+        request.args.get("resource_ref"),
+        request.args.get("locate_batch_ref"),
+    )
     token = request.args.get("snapshot_ref")
     as_of, binding = read_snapshot_time(token)
     if plan_ref is not None:

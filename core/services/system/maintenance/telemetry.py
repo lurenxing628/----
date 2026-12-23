@@ -78,11 +78,7 @@ def extract_maintenance_result_values(detail: Mapping[str, Any]) -> Dict[str, An
             continue
         if not _is_non_negative_int(detail[field]):
             raise ValueError("Invalid task result number: " + field)
-    values: Dict[str, Any] = {
-        field: detail[field]
-        for field in _OVERVIEW_RESULT_COUNT_KEYS
-        if field in detail
-    }
+    values: Dict[str, Any] = {field: detail[field] for field in _OVERVIEW_RESULT_COUNT_KEYS if field in detail}
     if "size_mb" in detail:
         value = detail["size_mb"]
         if value is not None and not is_stored_number(value):
@@ -114,24 +110,15 @@ def classify_maintenance_result(
 ) -> str:
     """统一的自动维护结果状态判定合同（任务写入、系统概况与维护历史记录共用）。"""
     normalized_level = str(log_level or "").strip().upper()
-    if normalized_level in ("ERROR", "CRITICAL") or (
-        isinstance(error_message, str) and bool(error_message.strip())
-    ):
+    if normalized_level in ("ERROR", "CRITICAL") or (isinstance(error_message, str) and bool(error_message.strip())):
         return "failed"
     if "unparsed_detail" in values or "record_error" in values:
         return "unknown"
     error = values.get("error")
     if error and error.strip():
         return "failed"
-    has_partial_count = any(
-        values.get(key) not in (None, 0)
-        for key in _PARTIAL_ERROR_COUNT_KEYS
-    )
-    if (
-        has_partial_count
-        or bool(values.get("size_mb_error"))
-        or values.get("size_mb_status") == "stat_failed"
-    ):
+    has_partial_count = any(values.get(key) not in (None, 0) for key in _PARTIAL_ERROR_COUNT_KEYS)
+    if has_partial_count or bool(values.get("size_mb_error")) or values.get("size_mb_status") == "stat_failed":
         return "partial"
     if values.get("skipped") is True or values.get("reason") == "backup_dir_not_exists":
         return "skipped"

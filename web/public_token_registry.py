@@ -163,10 +163,9 @@ class PublicTokenIssuer:
                 existing_token = index.get(key)
                 if existing_token is not None:
                     entry = tokens[existing_token]
-                    if (
-                        (self._max_expires_at is None or entry["expires_at"] <= self._max_expires_at)
-                        and entry["expires_at"] - now >= effective_ttl * _REUSE_MIN_REMAINING_RATIO
-                    ):
+                    if (self._max_expires_at is None or entry["expires_at"] <= self._max_expires_at) and entry[
+                        "expires_at"
+                    ] - now >= effective_ttl * _REUSE_MIN_REMAINING_RATIO:
                         tokens.move_to_end(existing_token)
                         return existing_token, entry["expires_at"]
             value = binding(self._group)
@@ -223,11 +222,19 @@ def drop_public_token(scope: str, token: str) -> None:
             _detach(state, token, entry)
 
 
-def issue_public_token_with_expiry(scope: str, value: Any, *, ttl_seconds: int,
-                                   key: Any, group: Any = None) -> Tuple[str, float]:
+def issue_public_token_with_expiry(
+    scope: str, value: Any, *, ttl_seconds: int, key: Any, group: Any = None
+) -> Tuple[str, float]:
     """Return the actual expiry, including when idempotent issuance reuses a token."""
     return PublicTokenIssuer(scope, group=group, ttl_seconds=ttl_seconds).issue_with_expiry(value, key=key)
 
 
-__all__ = ["PUBLIC_TOKEN_LENGTH", "PublicTokenIssuer", "issue_public_token", "resolve_public_token",
-           "resolve_public_token_with_expiry", "drop_public_token", "issue_public_token_with_expiry"]
+__all__ = [
+    "PUBLIC_TOKEN_LENGTH",
+    "PublicTokenIssuer",
+    "issue_public_token",
+    "resolve_public_token",
+    "resolve_public_token_with_expiry",
+    "drop_public_token",
+    "issue_public_token_with_expiry",
+]

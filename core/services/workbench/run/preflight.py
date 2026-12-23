@@ -162,14 +162,22 @@ def classify(
         gaps = checks.protected_resources(op)
         if gaps:
             return "blocked", gaps, None
-        return "protected", [issue("external_group_actuals_preserved", "合并外协组已有实际记录，整组保留同一固定周期。")], None
+        return (
+            "protected",
+            [issue("external_group_actuals_preserved", "合并外协组已有实际记录，整组保留同一固定周期。")],
+            None,
+        )
     gaps = checks.fields(batch, op)
-    seed_facts = SeedCheckFacts(
-        field_messages=tuple(gap["message"] for gap in gaps),
-        material_blocked=bool(ready_reasons),
-        material_day=material_day,
-        ready_day=None if not settings["ready_check"] else ready_day,
-    ) if seeded else None
+    seed_facts = (
+        SeedCheckFacts(
+            field_messages=tuple(gap["message"] for gap in gaps),
+            material_blocked=bool(ready_reasons),
+            material_day=material_day,
+            ready_day=None if not settings["ready_check"] else ready_day,
+        )
+        if seeded
+        else None
+    )
     if ready_date_invalid:
         gaps.append(issue("ready_date_invalid", "批次的齐套日期格式不对。请到批次管理改正。"))
     if gaps:
@@ -286,8 +294,16 @@ class PreflightService:
         )
         closure = materialize_closure(facts, closeout_by_batch)
         return LoadedPreflight(
-            facts, run_input, expected_scope is not None, selected_batch_refs, chassis_batch_refs, batches,
-            operations, latest_version, closeout_by_batch, closure,
+            facts,
+            run_input,
+            expected_scope is not None,
+            selected_batch_refs,
+            chassis_batch_refs,
+            batches,
+            operations,
+            latest_version,
+            closeout_by_batch,
+            closure,
         )
 
 
@@ -339,9 +355,7 @@ def evaluate_preflight(loaded: LoadedPreflight, *, material_day: str, evaluated_
     ledger_changes_by_op = reported_dispositions(
         facts, operations, closure.by_ref, closed_selected, chassis.plan_rows, evaluated_at=evaluated_at
     )
-    ext_groups = (
-        execution_row_groups(facts, operations) if any(op["source"] == "external" for op in operations) else {}
-    )
+    ext_groups = execution_row_groups(facts, operations) if any(op["source"] == "external" for op in operations) else {}
     cycles = preflight_external_cycles(
         ext_groups,
         ledger_changes_by_op,
@@ -360,18 +374,24 @@ def evaluate_preflight(loaded: LoadedPreflight, *, material_day: str, evaluated_
     )
     # 保留集合只取决于存活底盘、钉死批次与不重排时段，先于逐道分类选出：分类只为保留种子所在工序采集种子资料事实。
     notes, held_obj = retained_seeds(
-        facts, version, batches, operations,
-        start=dates.start, hold_window_bounds=hold[0],
-        execution_projections=closure.by_ref, closed_out_op_ids=closed_out_op_ids,
+        facts,
+        version,
+        batches,
+        operations,
+        start=dates.start,
+        hold_window_bounds=hold[0],
+        execution_projections=closure.by_ref,
+        closed_out_op_ids=closed_out_op_ids,
         pinned_batch_ids=pinned_batch_ids,
     )
     seed_op_ids = {seed["op_id"] for seed in held_obj.seed_results}
     # 已结案退出的批次再勾进排产：整批阻断，它的工序都已完工，照常按保护列出。
-    closeout_reasons = [issue(EXITED_BATCH_CODE, EXITED_BATCH_MESSAGE, batch_ref=batch["ref"], batch_id=batch["batch_id"])
-                        for batch in batches if batch["batch_id"] in exited]
-    rows, no_route, unready, stage_reasons, dependency_reasons, piece_works = (
-        [], [], [], [], [], []
-    )
+    closeout_reasons = [
+        issue(EXITED_BATCH_CODE, EXITED_BATCH_MESSAGE, batch_ref=batch["ref"], batch_id=batch["batch_id"])
+        for batch in batches
+        if batch["batch_id"] in exited
+    ]
+    rows, no_route, unready, stage_reasons, dependency_reasons, piece_works = ([], [], [], [], [], [])
     piece_selection = any(op["piece_id"] is not None for op in operations)
     ready_dates: Dict[str, Tuple[Optional[str], bool]] = {}
     seed_facts_by_op: Dict[int, SeedCheckFacts] = {}
@@ -467,10 +487,20 @@ def evaluate_preflight(loaded: LoadedPreflight, *, material_day: str, evaluated_
     # 只读排产检查计算有界名义产能概览；续用检查票的受理预览与受理不算。
     evaluate_capacity = not loaded.continued and capacity_evaluable(dates)
     verdict = evaluate_rows(
-        facts, checks, settings, dates, rows,
-        held_obj=held_obj, cycles=cycles, ledger_changes_by_op=ledger_changes_by_op, outside=outside,
-        groups=ext_groups, ready_dates_by_batch=ready_dates,
-        seed_facts_by_op=seed_facts_by_op, seed_op_ids=seed_op_ids, evaluate_capacity=evaluate_capacity,
+        facts,
+        checks,
+        settings,
+        dates,
+        rows,
+        held_obj=held_obj,
+        cycles=cycles,
+        ledger_changes_by_op=ledger_changes_by_op,
+        outside=outside,
+        groups=ext_groups,
+        ready_dates_by_batch=ready_dates,
+        seed_facts_by_op=seed_facts_by_op,
+        seed_op_ids=seed_op_ids,
+        evaluate_capacity=evaluate_capacity,
     )
     response = verdict.response
     held = verdict.seeds.issues(response.seed_issues, ops=verdict.ops, facts=facts)
@@ -478,8 +508,11 @@ def evaluate_preflight(loaded: LoadedPreflight, *, material_day: str, evaluated_
     held_by_op = verdict.held_seeds_by_op()
     marks = held_marks(held_by_op)
     held_overlap_reasons = held_execution_overlap_reasons(
-        facts, verdict.frame, verdict.ops,
-        tail_downtimes=response.tail_downtimes, scan_conflicts=response.scan_conflicts,
+        facts,
+        verdict.frame,
+        verdict.ops,
+        tail_downtimes=response.tail_downtimes,
+        scan_conflicts=response.scan_conflicts,
         held_by_op=held_by_op,
         ledger_changes_by_op=ledger_changes_by_op,
         operators=checks.catalogs["operator"],
@@ -493,14 +526,23 @@ def evaluate_preflight(loaded: LoadedPreflight, *, material_day: str, evaluated_
         capacity_overview, capacity_warnings = None, []
     else:
         capacity_overview, capacity_warnings = preflight_capacity_overview(
-            response if evaluate_capacity else None, frame=verdict.frame, catalogs=checks.catalogs,
+            response if evaluate_capacity else None,
+            frame=verdict.frame,
+            catalogs=checks.catalogs,
         )
     blockers, warnings, calendar_check = preflight_verdict(
         settings,
         rows,
         no_route,
-        closeout_reasons + split_reasons + stage_reasons + dependency_reasons
-        + held + held_overlap_reasons + protected_seed_reasons + precedence_reasons + outside_reasons,
+        closeout_reasons
+        + split_reasons
+        + stage_reasons
+        + dependency_reasons
+        + held
+        + held_overlap_reasons
+        + protected_seed_reasons
+        + precedence_reasons
+        + outside_reasons,
         notes + precedence_warnings + capacity_warnings,
         active_official_op_ids=scope.active_official_op_ids,
     )

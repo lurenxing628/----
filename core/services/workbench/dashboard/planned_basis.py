@@ -25,16 +25,14 @@ def resolve_planned_basis(
     if not missing_refs:
         if any(task["occupied_segments"] for task in tasks):
             return task_rows, [
-                {**task, "occupied_segments": []} if task["occupied_segments"] else task
-                for task in tasks
+                {**task, "occupied_segments": []} if task["occupied_segments"] else task for task in tasks
             ]
         return task_rows, tasks
     fetched_rows = SchedulePlannedBasisRepository(conn).list_rows_for_task_refs(version, missing_refs)
     # A planned-basis row is arranged as the original plan, so it occupies its own row, no report segments.
     fetched_tasks = project_tasks(plan_ref, fetched_rows, None) if fetched_rows else []
     merged: List[Tuple[Dict[str, Any], Dict[str, Any]]] = [
-        (row, {**task, "occupied_segments": []} if task["occupied_segments"] else task)
-        for row, task in reused
+        (row, {**task, "occupied_segments": []} if task["occupied_segments"] else task) for row, task in reused
     ]
     merged.extend(zip(fetched_rows, fetched_tasks))
     merged.sort(key=lambda pair: (pair[0]["start_us"], pair[0]["id"]))

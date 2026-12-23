@@ -81,16 +81,30 @@ def _supplier_references(catalog: Mapping[str, List[Dict[str, Any]]]) -> Dict[st
     }
 
 
-_MISSING_PART_DISPLAY = dict.fromkeys((
-    "business_code", "label", "scope_kind", "sequence", "start_sequence", "end_sequence", "op_type_label",
-    "kept_days", "new_supplier_default_days",
-))
+_MISSING_PART_DISPLAY = dict.fromkeys(
+    (
+        "business_code",
+        "label",
+        "scope_kind",
+        "sequence",
+        "start_sequence",
+        "end_sequence",
+        "op_type_label",
+        "kept_days",
+        "new_supplier_default_days",
+    )
+)
 
 
 def _missing_part_row(row_number: int, ref: str) -> Dict[str, Any]:
     """所选零件已不存在的被拒行：只有行号、所选引用和原因，展示列都空着。"""
-    return {"row": row_number, "entity_ref": ref, **_MISSING_PART_DISPLAY, "result": "rejected",
-            "reason": "零件已不存在，请返回列表重新选择。"}
+    return {
+        "row": row_number,
+        "entity_ref": ref,
+        **_MISSING_PART_DISPLAY,
+        "result": "rejected",
+        "reason": "零件已不存在，请返回列表重新选择。",
+    }
 
 
 def _preview_row(
@@ -156,10 +170,7 @@ class WorkbenchProcessSupplierReassignService:
     def confirm_reassign(self, preview: SupplierReassignPreview, *, now: datetime) -> WorkbenchCommandOutcome:
         self._require_transaction()
         stored_request = preview.as_dict()["request"]
-        base_request = {
-            key: stored_request[key]
-            for key in ("refs", "from_supplier_ref", "to_supplier_ref", "scope")
-        }
+        base_request = {key: stored_request[key] for key in ("refs", "from_supplier_ref", "to_supplier_ref", "scope")}
         current, plan = self._prepare_reassign(base_request)
         body = preview.check_current(current)
 
@@ -286,7 +297,9 @@ class WorkbenchProcessSupplierReassignService:
                         continue
                     seen_groups.add(group_id)
                     active_members = tuple(members_by_group[group_id])
-                    group_labels = "、".join(dict.fromkeys(op_type_names[member["op_type_id"]] for member in active_members))
+                    group_labels = "、".join(
+                        dict.fromkeys(op_type_names[member["op_type_id"]] for member in active_members)
+                    )
                     blocked = [
                         f"第{member['seq']}序（{op_type_names[member['op_type_id']]}）"
                         for member in active_members

@@ -93,17 +93,28 @@ def _download(client, path, fmt, document, folder, name):
         (folder / (name + "." + fmt)).write_bytes(content)
     rows, diag_rows = _read_export_rows(content, fmt)
     _check_export_rows(rows, diag_rows, document, fmt)
-    return {"bytes": len(content), "rows": len(rows) - 1, "format": fmt,
-            "content_type": headers.get("Content-Type"), "content_disposition": headers.get("Content-Disposition"),
-            "operation_times_identical": True, "all_columns_match_real_scope": True,
-            "file": str(folder / (name + "." + fmt)) if folder else None}
+    return {
+        "bytes": len(content),
+        "rows": len(rows) - 1,
+        "format": fmt,
+        "content_type": headers.get("Content-Type"),
+        "content_disposition": headers.get("Content-Disposition"),
+        "operation_times_identical": True,
+        "all_columns_match_real_scope": True,
+        "file": str(folder / (name + "." + fmt)) if folder else None,
+    }
 
 
 def _check_sheet_matches(rows, expected_header, expected_rows, fmt, *, mismatch_header_msg, mismatch_cell_msg):
     require(tuple(rows[0]) == expected_header and len(rows) - 1 == len(expected_rows), mismatch_header_msg)
     decoded = [[_decoded_cell(value, fmt) for value in row] for row in rows[1:]]
-    require(all(len(row) == len(wanted) and all(_same_cell(value, target, fmt) for value, target in zip(row, wanted))
-                for row, wanted in zip(decoded, expected_rows)), mismatch_cell_msg)
+    require(
+        all(
+            len(row) == len(wanted) and all(_same_cell(value, target, fmt) for value, target in zip(row, wanted))
+            for row, wanted in zip(decoded, expected_rows)
+        ),
+        mismatch_cell_msg,
+    )
 
 
 def _check_export_rows(rows, diag_rows, document, fmt):
@@ -142,15 +153,27 @@ def _segmented_export_result(segments, assembly):
     unique_count = assembly["unique_task_count"]
     overlap_count = assembly["duplicate_overlap_count"]
     physical_rows = unique_count + overlap_count
-    result = {"mode": "segmented_http", "segments": segments, "segment_count": len(segments),
-              "unique_task_count": unique_count, "physical_rows": physical_rows,
-              "duplicate_overlap_rows": overlap_count,
-              "scope_rule": "各段派生结果与原文件按各自scope保留；跨段仅去重相同任务业务核心，不合成全局风险或全量快照。"}
+    result = {
+        "mode": "segmented_http",
+        "segments": segments,
+        "segment_count": len(segments),
+        "unique_task_count": unique_count,
+        "physical_rows": physical_rows,
+        "duplicate_overlap_rows": overlap_count,
+        "scope_rule": "各段派生结果与原文件按各自scope保留；跨段仅去重相同任务业务核心，不合成全局风险或全量快照。",
+    }
     for fmt in ("csv", "xlsx"):
-        result[fmt] = {"mode": "segmented_http", "rows": unique_count, "physical_rows": sum(row[fmt]["rows"] for row in segments),
-                       "bytes": sum(row[fmt]["bytes"] for row in segments), "segment_count": len(segments),
-                       "operation_times_identical": True, "all_columns_match_real_scope": True,
-                       "files": [row[fmt]["file"] for row in segments], "single_full_scope_file": False}
+        result[fmt] = {
+            "mode": "segmented_http",
+            "rows": unique_count,
+            "physical_rows": sum(row[fmt]["rows"] for row in segments),
+            "bytes": sum(row[fmt]["bytes"] for row in segments),
+            "segment_count": len(segments),
+            "operation_times_identical": True,
+            "all_columns_match_real_scope": True,
+            "files": [row[fmt]["file"] for row in segments],
+            "single_full_scope_file": False,
+        }
     return result
 
 

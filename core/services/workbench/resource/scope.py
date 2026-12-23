@@ -87,10 +87,7 @@ class ResourceFactScope:
 
     def summary_facts(self, as_of: datetime) -> ResourceSummaryFacts:
         """读快照里只读汇总要用的计数、指标与日历原始行；日历投影交给读快照外的 ``project_resource_summary``。"""
-        status_counts = {
-            kind: self.repo.status_counts(ResourcePageRequest(kind))
-            for kind in PUBLIC_STATUS_VALUES
-        }
+        status_counts = {kind: self.repo.status_counts(ResourcePageRequest(kind)) for kind in PUBLIC_STATUS_VALUES}
         metrics = self.metrics.summary_metrics(status_counts)
         counts = {
             **self.repo.summary(),
@@ -210,9 +207,7 @@ class ResourceFactScope:
         if order is None:
             index = self.table_index(query)
             return [
-                WorkbenchEntityIdentity(
-                    index.rows[code]["ref"], self.kind, code, index.rows[code]["revision"], True
-                )
+                WorkbenchEntityIdentity(index.rows[code]["ref"], self.kind, code, index.rows[code]["revision"], True)
                 for code in index.matching_keys(query)
             ]
         if query.kind != self.kind:

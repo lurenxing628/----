@@ -55,7 +55,9 @@ def trial_adopt_preview(scenario_ref):
 def trial_adopt(scenario_ref):
     value = command_body(_BODY, stale="本页数据已过期，试调方案还没有采用。请刷新页面后重新点「确认正式采用」。")
     return json_response(
-        _service(wall_clock(current_app)).adopt(scenario_ref, value["write_token"], value["request_key"], value["input"])
+        _service(wall_clock(current_app)).adopt(
+            scenario_ref, value["write_token"], value["request_key"], value["input"]
+        )
     )
 
 
@@ -63,15 +65,15 @@ def trial_adopt(scenario_ref):
 def trial_save_and_adopt_preview(draft_ref):
     expected_revision = expected_revision_input(read_json_body(_BODY))
     as_of = current_snapshot_time()
-    data = _save_and_adopt_service(lambda: as_of).preview_save_and_adopt(
-        draft_ref, expected_revision=expected_revision
-    )
+    data = _save_and_adopt_service(lambda: as_of).preview_save_and_adopt(draft_ref, expected_revision=expected_revision)
     return query_success(data, unbound_snapshot(as_of))
 
 
 @api_endpoint
 def trial_save_and_adopt(draft_ref):
-    value = command_body(_BODY, stale="本页数据已过期，试调方案还没有保存或采用。请刷新页面后重新点「确认保存并采用」。")
+    value = command_body(
+        _BODY, stale="本页数据已过期，试调方案还没有保存或采用。请刷新页面后重新点「确认保存并采用」。"
+    )
     return json_response(
         _save_and_adopt_service(wall_clock(current_app)).save_and_adopt(
             draft_ref, value["write_token"], value["request_key"], value["input"]

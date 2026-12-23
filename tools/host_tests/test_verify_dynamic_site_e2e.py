@@ -114,7 +114,10 @@ def test_summary_table_aligns_columns_by_display_width():
 
 
 def test_empty_summary_is_header_and_rule():
-    assert format_summary([]).splitlines() == ["  ".join(HEADER), "  ".join("-" * display_width(cell) for cell in HEADER)]
+    assert format_summary([]).splitlines() == [
+        "  ".join(HEADER),
+        "  ".join("-" * display_width(cell) for cell in HEADER),
+    ]
 
 
 def test_summary_records_finished_steps_and_keeps_the_failing_one_current():
@@ -122,7 +125,8 @@ def test_summary_records_finished_steps_and_keeps_the_failing_one_current():
     with summary.step("B", "采用 v1") as facts:
         facts.extend(["v1 工序858", "重叠0"])
     assert [(row.stage, row.action, row.facts, row.verdict) for row in summary.rows] == [
-        ("B", "采用 v1", "v1 工序858；重叠0", "PASS")]
+        ("B", "采用 v1", "v1 工序858；重叠0", "PASS")
+    ]
     assert summary.current is None and summary.rows[0].seconds >= 0
     with pytest.raises(RuntimeError):
         with summary.step("C2", "二次排产"):

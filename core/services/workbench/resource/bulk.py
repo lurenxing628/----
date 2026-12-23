@@ -36,12 +36,16 @@ class WorkbenchResourceBulkService:
         identities = [preparation.find_by_ref(self.kind, ref) for ref in request["refs"]]
         codes = [identity.entity_key for identity in identities if identity is not None]
         states = preparation.states(self.kind, codes)
-        planned = [self._row(number, ref, identity, request["scope"], preparation, states)
-                   for number, (ref, identity) in enumerate(zip(request["refs"], identities), 1)]
+        planned = [
+            self._row(number, ref, identity, request["scope"], preparation, states)
+            for number, (ref, identity) in enumerate(zip(request["refs"], identities), 1)
+        ]
         if isinstance(self.adapter, WorkbenchSupplierService):
             self.adapter.reject_if_exhausts_available(planned, field="entity_ref")
         rows = [row for row, _change in planned]
-        return AtomicActionPreview.build(self.kind + ".bulk_delete", request, rows), [change for _row, change in planned]
+        return AtomicActionPreview.build(self.kind + ".bulk_delete", request, rows), [
+            change for _row, change in planned
+        ]
 
     def _row(self, number, ref, identity, scope, preparation, states):
         row = action_row(number, action="delete")
@@ -54,8 +58,11 @@ class WorkbenchResourceBulkService:
             row["business_code"] = code
             expected = {"state": states[code]}
             authorizations = preparation.authorizations(self.kind, code) if self.kind in ("machine", "operator") else ()
-            row.update(expected=expected, before=flat_resource(self.kind, identity, preparation.export_state(self.kind, code), authorizations),
-                       reference_count=reference_count(self.kind, states[code]))
+            row.update(
+                expected=expected,
+                before=flat_resource(self.kind, identity, preparation.export_state(self.kind, code), authorizations),
+                reference_count=reference_count(self.kind, states[code]),
+            )
             check_category(self.kind, row["before"], scope["category"])
             if isinstance(self.adapter, WorkbenchSupplierService):
                 change = self.adapter.prepare_delete(states[code], preparation)

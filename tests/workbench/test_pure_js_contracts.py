@@ -73,10 +73,12 @@ def test_cross_language_objectives_execution_states_and_executors_match():
             machine_name=None,
             operator_name=None,
         )
-        external_samples.append({
-            "supplier_label": supplier_label,
-            "planned_resource_label": planned_review_labels(row)["planned_resource_label"],
-        })
+        external_samples.append(
+            {
+                "supplier_label": supplier_label,
+                "planned_resource_label": planned_review_labels(row)["planned_resource_label"],
+            }
+        )
 
     report = _eval_esm_json(
         f"""

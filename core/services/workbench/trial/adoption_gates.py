@@ -170,33 +170,45 @@ def _prepare_trial_adoption_plan(*, rows, origin, live, evaluation) -> VerifiedA
     facts = live["preflight_facts"]
     projections = facts.execution_slice(closeout_operation_refs(live["closeout_by_batch"], facts.operation_refs))
     if not origin.participating_refs:
-        raise TrialAdoptionBlocked("no_eligible_operations",
-            "试调方案里的批次在建草稿时都已整批完工结案、撤出或删除，没有需要写入新正式计划的工序，正式计划没有改变。")
+        raise TrialAdoptionBlocked(
+            "no_eligible_operations",
+            "试调方案里的批次在建草稿时都已整批完工结案、撤出或删除，没有需要写入新正式计划的工序，正式计划没有改变。",
+        )
     active_rows = [row for row in rows if row["operation_ref"] in origin.participating_refs]
     try:
         raw_batches, operations = selected_rows(facts, evaluation.run_input.settings["batch_refs"])
         # 有试调行的批次复用这次核对已定型的齐套日结论；整批待料、没有试调行的参与批次按它的批次原值判定。
         ready_date_invalid_by_batch = {
-            row["batch_id"]: (evaluation.batch_ready_dates[row["batch_id"]].invalid
-                              if row["batch_id"] in evaluation.batch_ready_dates else batch_ready_date(row)[1])
+            row["batch_id"]: (
+                evaluation.batch_ready_dates[row["batch_id"]].invalid
+                if row["batch_id"] in evaluation.batch_ready_dates
+                else batch_ready_date(row)[1]
+            )
             for row in raw_batches
         }
         prepared = prepare_business_input(
-            evaluation.run_input, projections, facts=facts,
+            evaluation.run_input,
+            projections,
+            facts=facts,
             selection=SelectedScope(raw_batches, operations, evaluation.piece_scope),
-            evaluated_at=live["evaluated_at"], config_snapshot=facts.configuration(),
-            baseline_version=live["baseline"]["version"], held=evaluation.held,
+            evaluated_at=live["evaluated_at"],
+            config_snapshot=facts.configuration(),
+            baseline_version=live["baseline"]["version"],
+            held=evaluation.held,
             include_outside_occupancies=False,
             admitted_official_scope=live["official_scope"],
-            ready_date_invalid_by_batch=ready_date_invalid_by_batch, readiness_end_for=evaluation.readiness_end_for,
+            ready_date_invalid_by_batch=ready_date_invalid_by_batch,
+            readiness_end_for=evaluation.readiness_end_for,
         )
     except CandidateRunInputError as exc:
         if exc.reason == MERGED_CYCLE_SPLIT_CODE:
             conflicts = _split_conflicts(live["official_scope"].split_merged_cycles, rows)
             raise TrialAdoptionBlocked(exc.reason, str(exc), conflicts) from exc
         if exc.reason == "no_eligible_operations":
-            raise TrialAdoptionBlocked("no_eligible_operations",
-                "试调方案里的工序均已按实绩固定或因缺料暂缓，没有需要调整采用的工序，正式计划没有改变。") from exc
+            raise TrialAdoptionBlocked(
+                "no_eligible_operations",
+                "试调方案里的工序均已按实绩固定或因缺料暂缓，没有需要调整采用的工序，正式计划没有改变。",
+            ) from exc
         raise
     deferred_reasons = material_deferred_reasons(prepared.dispositions, prepared.settings)
     _complete_scope(active_rows, prepared, deferred_reasons)
@@ -214,12 +226,16 @@ def _prepare_trial_adoption_plan(*, rows, origin, live, evaluation) -> VerifiedA
         point_validator=lambda row: proven_points.get(row.op_id),
     )
     if payload.scheduled_op_ids != prepared.allowed_op_ids:
-        raise TrialAdoptionBlocked("scenario_scope_incomplete", "试调方案没有覆盖所选批次的全部工序，正式计划没有改变。")
+        raise TrialAdoptionBlocked(
+            "scenario_scope_incomplete", "试调方案没有覆盖所选批次的全部工序，正式计划没有改变。"
+        )
     gaps = official_scope_gaps(prepared.active_official_op_ids, prepared.operation_sources.keys(), deferred_reasons)
     if not gaps.covered:
         happened, steps = gaps.wording()
-        raise TrialAdoptionBlocked("official_scope_not_covered",
-            f"{happened}，这份试调方案只能查看、不能正式采用，正式计划没有改变。请{steps}后重新排产，再基于新的排产结果试调。")
+        raise TrialAdoptionBlocked(
+            "official_scope_not_covered",
+            f"{happened}，这份试调方案只能查看、不能正式采用，正式计划没有改变。请{steps}后重新排产，再基于新的排产结果试调。",
+        )
     _verify_new_slot_quantities(active_rows, prepared)
     return VerifiedAdoptionPlan(prepared, payload, deferred_reasons)
 
@@ -239,11 +255,14 @@ def _verify_new_slot_quantities(active_rows, prepared) -> None:
             continue
         required_qty = slot_quantity(op, prepared.batches[op.batch_id], execution_facts)
         if row["current"]["operation_effort"]["slot_quantity"] != required_qty:
-            conflicts.append(AdoptionConflict(
-                "scenario_constraint_unproven",
-                "这道工序当前排槽件数与现场所需件数不一致，请在试调中重新确认调整后再正式采用。",
-                batch_id=op.batch_id, task_ref=row["task_ref"],
-            ))
+            conflicts.append(
+                AdoptionConflict(
+                    "scenario_constraint_unproven",
+                    "这道工序当前排槽件数与现场所需件数不一致，请在试调中重新确认调整后再正式采用。",
+                    batch_id=op.batch_id,
+                    task_ref=row["task_ref"],
+                )
+            )
     if conflicts:
         raise TrialAdoptionBlocked(conflicts[0].code, conflicts[0].message, conflicts)
 

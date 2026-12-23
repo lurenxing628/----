@@ -12,7 +12,17 @@ STATUS_HEADER = "状态"
 EFFECTIVE_READY_HEADER = "当前有效齐套（只读）"
 READONLY_HEADERS = (STATUS_HEADER, EFFECTIVE_READY_HEADER)
 FILE_HEADERS = HEADERS + READONLY_HEADERS
-COLUMNS = ("business_code", "plan_code", "part_no", "quantity", "due_date", "priority", "ready_status", "ready_date", "remark")
+COLUMNS = (
+    "business_code",
+    "plan_code",
+    "part_no",
+    "quantity",
+    "due_date",
+    "priority",
+    "ready_status",
+    "ready_date",
+    "remark",
+)
 HEADER_FIELDS: Dict[str, str] = dict(zip(HEADERS, COLUMNS))
 FIELD_LABELS: Dict[str, str] = dict(zip(COLUMNS, HEADERS))
 #: 填编号的三列。读文件时先转成文字（facts/file_source.code_text），再按编号查库。
@@ -20,11 +30,15 @@ CODE_HEADERS = ("批次号", "计划号", "图号")
 MAX_ROWS = 5000
 MAX_BYTES = 10 * 1024 * 1024
 MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-ENUMS = {"priority": tuple(BATCH_PRIORITY_LABELS[value] for value in BATCH_PRIORITY_VALUES),
-         "ready_status": tuple(READY_STATUS_LABELS[value] for value in READY_STATUS_VALUES)}
+ENUMS = {
+    "priority": tuple(BATCH_PRIORITY_LABELS[value] for value in BATCH_PRIORITY_VALUES),
+    "ready_status": tuple(READY_STATUS_LABELS[value] for value in READY_STATUS_VALUES),
+}
 _VALUE_HINTS = {
-    "business_code": ("已下达的正式批号，例如 B001。表头必须有这一列，格子可以留空：留空且填了计划号和图号时按“计划号-图号”"
-                      "生成。已有批次按原值精确匹配；新增批次的批次号不能只填空格，也不能有首尾空格"),
+    "business_code": (
+        "已下达的正式批号，例如 B001。表头必须有这一列，格子可以留空：留空且填了计划号和图号时按“计划号-图号”"
+        "生成。已有批次按原值精确匹配；新增批次的批次号不能只填空格，也不能有首尾空格"
+    ),
     "plan_code": "选填，留空就是不带计划号；同一计划号下，同一图号只能建一个主批；建批后不能修改，维护已有批次时留空沿用原计划号",
     "part_no": "已存在的零件图号，例如 A1234；新增或清除重导时必填，维护已有批次时可以留空，沿用原图号",
     "quantity": "数量，填正整数，不要带单位；新增或清除重导时必填，维护已有批次时可以留空，沿用原数量",
@@ -60,16 +74,27 @@ _GENERAL_RULES = (
 )
 _SAMPLE_ROWS = (
     ("B001", "", "A1234", "50", "2026-01-25", "急件", "齐套", "", "示例"),
-    ("", "JH2026-02", "A1234", "120", "2026-02-10", "普通", "未齐套", "2026-02-05", "批次号按计划号生成为 JH2026-02-A1234"),
+    (
+        "",
+        "JH2026-02",
+        "A1234",
+        "120",
+        "2026-02-10",
+        "普通",
+        "未齐套",
+        "2026-02-05",
+        "批次号按计划号生成为 JH2026-02-A1234",
+    ),
 )
 #: 换到新库：文件是平面表，拆批关系不在列里。拆出的分卡、子卡沿用母批的计划号和图号，母批数量扣成拆剩的件数
 #: （batch/quantity_split.py）；新建时同一计划号下同一图号只许一个主批（batch/service.PlanPartRegistry）。
 _CARRY_OVER = carry_over_by_code(
     label_note="不带拆批关系；拆过批的先核对母批与分卡",
     extra_rule="批次文件是一张平面表，不带拆批的母批与分卡、子卡关系。旧库做过拆批、母批带计划号的，分卡、子卡和母批的计划号与图号相同，"
-               "一起导入空库时预检会按“同一计划号下，同一图号只能建一个主批”拦下重复的行，整份文件不能导入；母批没有计划号的，"
-               "分卡、子卡会各自按独立批次导入。导入前请先核对：要在新库保留拆批关系的，只导入母批，并把母批数量改回拆批前的合计，"
-               "导完在批次页面重新拆批；不需要拆批关系的，去掉分卡、子卡的计划号，按独立批次导入。")
+    "一起导入空库时预检会按“同一计划号下，同一图号只能建一个主批”拦下重复的行，整份文件不能导入；母批没有计划号的，"
+    "分卡、子卡会各自按独立批次导入。导入前请先核对：要在新库保留拆批关系的，只导入母批，并把母批数量改回拆批前的合计，"
+    "导完在批次页面重新拆批；不需要拆批关系的，去掉分卡、子卡的计划号，按独立批次导入。",
+)
 
 
 def table_descriptor():
@@ -77,23 +102,41 @@ def table_descriptor():
 
     ``required`` 与另外 11 张表同义：这一列的格子每行都必须填。批次没有这样的列：批次号表头必须有、格子可以留空（读文件
     时表头匹配器按必需表头把关），图号和数量只在新增或清除重导时必填，这些条件写在各列的填写提示里。"""
-    columns = [{
-        "key": key,
-        "label": label,
-        "required": False,
-        "readonly": False,
-        "value_hint": _VALUE_HINTS[key],
-        "error_hint": _ERROR_HINTS[key],
-        "enum": ENUMS.get(key),
-        "nullable": False,
-    } for key, label in zip(COLUMNS, HEADERS)]
-    columns.extend([{
-        "key": key, "label": label, "required": False, "readonly": True,
-        "value_hint": hint, "error_hint": "只读参考，不参与导入", "enum": None, "nullable": False,
-    } for key, label, hint in (
-        ("status", STATUS_HEADER, "按报工记录得出的批次状态（未开工 / 加工中 / 已完成）；仅导出时填值，不导入"),
-        ("display_ready_status", EFFECTIVE_READY_HEADER, "与当前列表相同的有效齐套状态，按当前日期和物料记录计算"),
-    )])
+    columns = [
+        {
+            "key": key,
+            "label": label,
+            "required": False,
+            "readonly": False,
+            "value_hint": _VALUE_HINTS[key],
+            "error_hint": _ERROR_HINTS[key],
+            "enum": ENUMS.get(key),
+            "nullable": False,
+        }
+        for key, label in zip(COLUMNS, HEADERS)
+    ]
+    columns.extend(
+        [
+            {
+                "key": key,
+                "label": label,
+                "required": False,
+                "readonly": True,
+                "value_hint": hint,
+                "error_hint": "只读参考，不参与导入",
+                "enum": None,
+                "nullable": False,
+            }
+            for key, label, hint in (
+                ("status", STATUS_HEADER, "按报工记录得出的批次状态（未开工 / 加工中 / 已完成）；仅导出时填值，不导入"),
+                (
+                    "display_ready_status",
+                    EFFECTIVE_READY_HEADER,
+                    "与当前列表相同的有效齐套状态，按当前日期和物料记录计算",
+                ),
+            )
+        ]
+    )
     return {
         "table_id": "batch",
         "display_name": "批次信息",

@@ -129,8 +129,7 @@ def run_check(
     xfails = detect_xfail_violations(output)
     if xfails:
         raise QualityGateError(
-            "full-test-debt proof 失败：全量 pytest 不允许 xfail，请修好测试或删除 xfail 标记："
-            + ", ".join(xfails)
+            "full-test-debt proof 失败：全量 pytest 不允许 xfail，请修好测试或删除 xfail 标记：" + ", ".join(xfails)
         )
     return {
         "schema_version": CHECK_SCHEMA_VERSION,

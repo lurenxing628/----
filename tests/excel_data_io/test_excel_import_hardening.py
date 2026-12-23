@@ -87,26 +87,51 @@ def test_native_report_xlsx_exporters_reject_overlong_cells_instead_of_truncatin
 ) -> None:
     overlong = "x" * (XLSX_MAX_CELL_CHARS + 1) if case_kind == "plain_overlong" else "=" + "x" * XLSX_MAX_CELL_CHARS
     utilization_machine = {
-        "machine_id": "M1", "machine_name": overlong, "hours": 8.0, "task_count": 1,
-        "capacity_hours": 8.0, "utilization": 1.0, "summed_load_hours": 8.0, "overlap_hours": 0.0,
-        "outside_calendar_hours": 0.0, "utilization_percent": 100.0, "metric_version": "v1", "availability_note": "",
+        "machine_id": "M1",
+        "machine_name": overlong,
+        "hours": 8.0,
+        "task_count": 1,
+        "capacity_hours": 8.0,
+        "utilization": 1.0,
+        "summed_load_hours": 8.0,
+        "overlap_hours": 0.0,
+        "outside_calendar_hours": 0.0,
+        "utilization_percent": 100.0,
+        "metric_version": "v1",
+        "availability_note": "",
     }
     downtime_machine = {
-        "machine_id": "M1", "machine_name": overlong, "downtime_hours": 2.0,
-        "downtime_count": 1, "schedule_overlap_hours": 1.0, "schedule_overlap_count": 1,
+        "machine_id": "M1",
+        "machine_name": overlong,
+        "downtime_hours": 2.0,
+        "downtime_count": 1,
+        "schedule_overlap_hours": 1.0,
+        "schedule_overlap_count": 1,
     }
     review_row = {
-        "batch_id_label": "B1", "operation_label": overlong,
-        "planned_start_time_label": "2026-10-01 08:00", "actual_start_time_label": "2026-10-01 08:00",
-        "start_deviation_label": "0", "planned_end_time_label": "2026-10-01 10:00",
-        "actual_end_time_label": "2026-10-01 10:00", "end_deviation_label": "0",
-        "planned_resource_label": "M1", "actual_resource_label": "M1", "feedback_status_label": "已完工",
+        "batch_id_label": "B1",
+        "operation_label": overlong,
+        "planned_start_time_label": "2026-10-01 08:00",
+        "actual_start_time_label": "2026-10-01 08:00",
+        "start_deviation_label": "0",
+        "planned_end_time_label": "2026-10-01 10:00",
+        "actual_end_time_label": "2026-10-01 10:00",
+        "end_deviation_label": "0",
+        "planned_resource_label": "M1",
+        "actual_resource_label": "M1",
+        "feedback_status_label": "已完工",
     }
 
     for call in (
-        lambda: export_overdue_xlsx([_overdue_item(part_name=overlong)], summary_rows=[["计划编号", "P1"]], write_only=write_only),
-        lambda: export_utilization_xlsx([utilization_machine], [], summary_rows=[["计划编号", "P1"]], write_only=write_only),
-        lambda: export_downtime_impact_xlsx([downtime_machine], summary_rows=[["计划编号", "P1"]], write_only=write_only),
+        lambda: export_overdue_xlsx(
+            [_overdue_item(part_name=overlong)], summary_rows=[["计划编号", "P1"]], write_only=write_only
+        ),
+        lambda: export_utilization_xlsx(
+            [utilization_machine], [], summary_rows=[["计划编号", "P1"]], write_only=write_only
+        ),
+        lambda: export_downtime_impact_xlsx(
+            [downtime_machine], summary_rows=[["计划编号", "P1"]], write_only=write_only
+        ),
         lambda: export_execution_review_xlsx([review_row], summary_rows=[["计划编号", "P1"]], write_only=write_only),
         lambda: export_overdue_xlsx([], summary_rows=[["计划编号", overlong]], write_only=write_only),
     ):
@@ -134,7 +159,9 @@ def test_native_xlsx_preserves_raw_text_without_extra_apostrophe_and_rejects_con
             ("筛选范围", "=not-an-identity", "s", "@"),
         ]
         detail_row = next(wb["超期清单"].iter_rows(min_row=2, max_row=2))
-        assert [(detail_row[idx].value, detail_row[idx].data_type, detail_row[idx].number_format) for idx in (1, 2, 3)] == [
+        assert [
+            (detail_row[idx].value, detail_row[idx].data_type, detail_row[idx].number_format) for idx in (1, 2, 3)
+        ] == [
             ("'A100", "s", "@"),
             ("=1+1", "s", "@"),
             ("-10A", "s", "@"),

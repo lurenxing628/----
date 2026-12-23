@@ -4,15 +4,15 @@ from core.models.enums import flag_check
 
 _REF = "TEXT NOT NULL CHECK(length({0})=48 AND {0} NOT GLOB '*[^0-9a-f]*')"
 _MODIFIED_OPERATION_COLUMNS = (
-    "supplier_id", "setup_us", "unit_us", "ext_us",
+    "supplier_id",
+    "setup_us",
+    "unit_us",
+    "ext_us",
 )
 
 
 def _source_triggers():
-    current_ref = (
-        "(SELECT ref FROM WorkbenchPlanSourceRefs"
-        " WHERE active=1 AND source_key=CAST(OLD.id AS TEXT))"
-    )
+    current_ref = "(SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key=CAST(OLD.id AS TEXT))"
     changed = " OR ".join(f"OLD.{key} IS NOT NEW.{key}" for key in _MODIFIED_OPERATION_COLUMNS)
     return {
         "wb_lineage_operation_update": (
@@ -36,12 +36,18 @@ def _source_triggers():
 def template_lineage_objects():
     objects = {
         "WorkbenchTemplateLineageOrigins": """CREATE TABLE WorkbenchTemplateLineageOrigins (
-            lineage_ref """ + _REF.format("lineage_ref") + """ PRIMARY KEY,
+            lineage_ref """
+        + _REF.format("lineage_ref")
+        + """ PRIMARY KEY,
             operation_ref TEXT NOT NULL UNIQUE,
             template_operation_ref TEXT NOT NULL,
             template_revision INTEGER NOT NULL CHECK(typeof(template_revision)='integer' AND template_revision>0),
-            source_eligible INTEGER NOT NULL """ + flag_check("source_eligible") + """,
-            instance_modified INTEGER NOT NULL DEFAULT 0 """ + flag_check("instance_modified") + """,
+            source_eligible INTEGER NOT NULL """
+        + flag_check("source_eligible")
+        + """,
+            instance_modified INTEGER NOT NULL DEFAULT 0 """
+        + flag_check("instance_modified")
+        + """,
             FOREIGN KEY(operation_ref) REFERENCES WorkbenchPlanSourceRefs(ref),
             FOREIGN KEY(template_operation_ref) REFERENCES WorkbenchEntityRefs(ref)
         )""",

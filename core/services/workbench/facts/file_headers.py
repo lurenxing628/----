@@ -50,12 +50,26 @@ def match_headers(
         if field is not None:
             if field in seen:
                 first, first_text = seen[field]
-                raise error("表头第 " + str(first) + " 列“" + first_text + "”和第 " + str(position) + " 列“" + text
-                            + "”是同一列，没有导入。请删掉其中一列。", 1, "headers")
+                raise error(
+                    "表头第 "
+                    + str(first)
+                    + " 列“"
+                    + first_text
+                    + "”和第 "
+                    + str(position)
+                    + " 列“"
+                    + text
+                    + "”是同一列，没有导入。请删掉其中一列。",
+                    1,
+                    "headers",
+                )
             seen[field] = (position, text)
         fields.append(field)
     missing = [label for field, label in required.items() if field not in seen]
     if missing:
-        raise error("表头缺少" + "、".join("“" + label + "”" for label in missing) + "列，没有导入。请照模板补上后重新上传。",
-                    1, "headers")
+        raise error(
+            "表头缺少" + "、".join("“" + label + "”" for label in missing) + "列，没有导入。请照模板补上后重新上传。",
+            1,
+            "headers",
+        )
     return fields

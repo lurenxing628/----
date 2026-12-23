@@ -74,9 +74,14 @@ class ProcessTablePageRequest:
         return self._ordering
 
     def scope(self):
-        return {"kind": "part", "query": self.query, "stage": self.stage, "size": self.size,
-                "sort": self.ordering(),
-                **({"column_filters": self.column_filters} if self.column_filters else {})}
+        return {
+            "kind": "part",
+            "query": self.query,
+            "stage": self.stage,
+            "size": self.size,
+            "sort": self.ordering(),
+            **({"column_filters": self.column_filters} if self.column_filters else {}),
+        }
 
 
 def process_table_request(value):
@@ -113,6 +118,10 @@ def validate_process_facet_request(column, search, number, size):
 def process_facet_scope(query, column, search, size):
     """Bind facets to toolbar AND other columns, never the queried column itself; arguments are already validated."""
     filters = {key: value for key, value in query.column_filters.items() if key != column}
-    scope = {"kind": "part", "query": query.query, "stage": query.stage,
-             **({"column_filters": filters} if filters else {})}
+    scope = {
+        "kind": "part",
+        "query": query.query,
+        "stage": query.stage,
+        **({"column_filters": filters} if filters else {}),
+    }
     return {"kind": "process_table_facets", "scope": scope, "column": column, "query": search, "size": size}

@@ -3,6 +3,7 @@
 These checks protect folder selection and original data; they are not Win7 VM
 acceptance of the launcher, executable or business sample injection.
 """
+
 from __future__ import annotations
 
 import csv
@@ -54,17 +55,29 @@ def write_manifest(root, files):
 
 def run_case(application, scenario):
     root, formal, _ = application
-    before = {str(path.relative_to(formal)): path.read_bytes()
-              for path in formal.rglob("*") if path.is_file()}
+    before = {str(path.relative_to(formal)): path.read_bytes() for path in formal.rglob("*") if path.is_file()}
     completed = subprocess.run(
-        [POWERSHELL, "-NoProfile", "-NonInteractive", "-File", str(HARNESS),
-         "-Launcher", str(SELECTOR), "-Root", str(root), "-Scenario", scenario],
-        capture_output=True, text=True, encoding="utf-8", timeout=45,
+        [
+            POWERSHELL,
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(HARNESS),
+            "-Launcher",
+            str(SELECTOR),
+            "-Root",
+            str(root),
+            "-Scenario",
+            scenario,
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=45,
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
     result = json.loads(completed.stdout.strip().splitlines()[-1])
-    after = {str(path.relative_to(formal)): path.read_bytes()
-             for path in formal.rglob("*") if path.is_file()}
+    after = {str(path.relative_to(formal)): path.read_bytes() for path in formal.rglob("*") if path.is_file()}
     assert after == before, "Switching must never alter the original program or user data"
     return result
 
@@ -94,7 +107,9 @@ def test_enable_reopen_disable_preserves_data_and_reuses_completed_sample(applic
     assert result["events"][-2:] == ["stop|" + str(sample), "start|" + str(formal)]
     assert result["enabled"] is False
     assert (sample / "aps-complex-sample.txt").is_file()
-    assert json.loads((sample / "user-data/sample-acceptance.json").read_text(encoding="utf-8-sig"))["state"] == "complete"
+    assert (
+        json.loads((sample / "user-data/sample-acceptance.json").read_text(encoding="utf-8-sig"))["state"] == "complete"
+    )
     assert not (sample / "user-data/db/aps.db").exists()
     assert not (sample / "user-data/private-export.xlsx").exists()
     for name, content in files.items():
@@ -176,9 +191,23 @@ def test_selector_loads_launcher_in_selection_scope_without_preloading(applicati
     Find-ApsExecutable, Read-ApsJson and Get-ApsValue stay visible to every child call."""
     root, formal, _ = application
     completed = subprocess.run(
-        [POWERSHELL, "-NoProfile", "-NonInteractive", "-File", str(HARNESS),
-         "-Launcher", str(SELECTOR), "-Root", str(root), "-Scenario", "real-launcher-scope"],
-        capture_output=True, text=True, encoding="utf-8", timeout=45,
+        [
+            POWERSHELL,
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(HARNESS),
+            "-Launcher",
+            str(SELECTOR),
+            "-Root",
+            str(root),
+            "-Scenario",
+            "real-launcher-scope",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=45,
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
     result = json.loads(completed.stdout.strip().splitlines()[-1])
@@ -229,7 +258,10 @@ def test_inner_launcher_delegates_to_outer_selector_and_acquires_selection_lock(
     for launcher_script in (formal / "aps-launcher.ps1", sample / "aps-launcher.ps1"):
         completed = subprocess.run(
             [POWERSHELL, "-NoProfile", "-NonInteractive", "-File", str(launcher_script)],
-            capture_output=True, text=True, encoding="utf-8", timeout=30,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
         )
         assert completed.returncode == 0, completed.stdout + completed.stderr
 
@@ -259,7 +291,10 @@ def test_selection_lock_fails_immediately_on_missing_directory_without_waiting(t
     completed = subprocess.run(
         [POWERSHELL, "-NoProfile", "-NonInteractive", "-File", str(driver)],
         env=dict(os.environ, APS_TEST_SELECTOR=str(SELECTOR), APS_TEST_MISSING_LOCK=str(missing_lock)),
-        capture_output=True, text=True, encoding="utf-8", timeout=15,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
     marker, elapsed_ms = completed.stdout.strip().splitlines()[-1].split("|", 1)

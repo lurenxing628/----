@@ -73,8 +73,9 @@ def _active_refs(catalog: ReferenceCatalog) -> Dict[str, str]:
     return {row["entity_key"]: row["ref"] for row in catalog.identities}
 
 
-def _judged_rows(raw: ProcessRawFacts, op_types: ReferenceCatalog,
-                 outsourcing: ReferenceCatalog) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+def _judged_rows(
+    raw: ProcessRawFacts, op_types: ReferenceCatalog, outsourcing: ReferenceCatalog
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """``raw``'s operations and groups with the op type and supplier each names joined in from the ``op_types`` and
     ``outsourcing`` catalogs, under the column names the projections read; a row naming none joins ``None``. The
     operation and group columns' foreign keys keep every row they name in the same snapshot, and each such row carries
@@ -88,17 +89,22 @@ def _judged_rows(raw: ProcessRawFacts, op_types: ReferenceCatalog,
         if op_type_id is None:
             return {"op_type_label": None, "op_type_category": None, "op_type_ref": None}
         op_type = types[op_type_id]
-        return {"op_type_label": op_type["name"], "op_type_category": op_type["category"],
-                "op_type_ref": op_type_refs[op_type_id]}
+        return {
+            "op_type_label": op_type["name"],
+            "op_type_category": op_type["category"],
+            "op_type_ref": op_type_refs[op_type_id],
+        }
 
-    operations = [{**row, **op_type_columns(row), **_supplier_columns_of(row, suppliers, supplier_refs)}
-                  for row in raw.operations]
+    operations = [
+        {**row, **op_type_columns(row), **_supplier_columns_of(row, suppliers, supplier_refs)} for row in raw.operations
+    ]
     groups = join_group_suppliers(raw.groups, suppliers, supplier_refs)
     return operations, groups
 
 
-def _bound_state(revisions: Dict[str, int], bound: Tuple[str, ...],
-                 shared_dictionaries: Union[bool, Dict[str, Any]]) -> Dict[str, Any]:
+def _bound_state(
+    revisions: Dict[str, int], bound: Tuple[str, ...], shared_dictionaries: Union[bool, Dict[str, Any]]
+) -> Dict[str, Any]:
     """The JSON value a fingerprint reads before any closure text: the ``bound`` revisions, plus the shared dictionary
     rows and identities themselves when ``shared_dictionaries`` is a ``dict``."""
     state: Dict[str, Any] = {"revisions": {key: revisions[key] for key in bound}}
@@ -135,8 +141,9 @@ class ProcessRouteReads:
     outsourcing: ReferenceCatalog
 
     def route_facts(self) -> ProcessRouteFacts:
-        return ProcessRouteFacts(self.raw, self.op_types, lambda: self.outsourcing,
-                                 SupplierAvailability(lambda: self.outsourcing.references))
+        return ProcessRouteFacts(
+            self.raw, self.op_types, lambda: self.outsourcing, SupplierAvailability(lambda: self.outsourcing.references)
+        )
 
     def state_fingerprint(self, *, shared_references: Union[Literal[False], Dict[str, Any]]) -> str:
         """``ProcessFactScope.state_fingerprint(shared_dictionaries=shared_references)`` of a scope reading this
@@ -234,8 +241,9 @@ class ProcessFactScope:
         """The route facts of this scope's template rows, built once: they read the op types now and the outsourcing
         catalogs the first time a plan needs them."""
         if self.route_cache is None:
-            self.route_cache = ProcessRouteFacts(self.raw_facts(), self.op_type_catalog(), self.outsourcing_catalog,
-                                                 self.availability)
+            self.route_cache = ProcessRouteFacts(
+                self.raw_facts(), self.op_type_catalog(), self.outsourcing_catalog, self.availability
+            )
         return self.route_cache
 
     def _part_entities(self, rows) -> List[Dict[str, Any]]:
@@ -250,8 +258,11 @@ class ProcessFactScope:
         for row in rows:
             operations = active[row["part_no"]]
             counts = operation_counts(operations, [self.availability.pending(op) for op in operations])
-            entities.append(project_part_counts(row, batch_count=batches.get(row["part_no"], 0), counts=counts,
-                                                workflow=project_part_workflow(row)))
+            entities.append(
+                project_part_counts(
+                    row, batch_count=batches.get(row["part_no"], 0), counts=counts, workflow=project_part_workflow(row)
+                )
+            )
         return entities
 
     def matching_part_codes(self, query) -> List[str]:
@@ -260,15 +271,16 @@ class ProcessFactScope:
             return self.repo.part_codes(query)
         need_op_count = "operation_count" in query.column_filters
         rows = self.repo.part_identity_rows(query, include_op_count=need_op_count)
-        return [row["part_no"] for row in filter_part_identities(rows, query, include_op_count=need_op_count, ordered=False)]
+        return [
+            row["part_no"] for row in filter_part_identities(rows, query, include_op_count=need_op_count, ordered=False)
+        ]
 
     def matching_part_identities(self, query) -> List[Dict[str, Any]]:
         """Ordered active ``(part_no, ref)`` rows matching ``query`` for filtered exports without full table projection."""
         if not query.column_filters:
             return self.repo.ordered_part_identities(query)
-        need_op_count = (
-            "operation_count" in query.column_filters
-            or any(item["field"] == "operation_count" for item in query.ordering())
+        need_op_count = "operation_count" in query.column_filters or any(
+            item["field"] == "operation_count" for item in query.ordering()
         )
         rows = self.repo.part_identity_rows(query, include_op_count=need_op_count)
         return filter_part_identities(rows, query, include_op_count=need_op_count, ordered=True)
@@ -350,25 +362,28 @@ class ProcessFactScope:
         active = [op for op in operations if op["status"] == "active"]
         # 每道活跃工序的待选原因只判一次，逐道显示与零件计数共用。
         pending = {op["id"]: self.availability.pending(op) for op in active}
-        entity = project_part_counts(row, batch_count=self.repo.batch_counts([part_no]).get(part_no, 0),
-                                     counts=operation_counts(active, pending.values()), workflow=part.workflow)
+        entity = project_part_counts(
+            row,
+            batch_count=self.repo.batch_counts([part_no]).get(part_no, 0),
+            counts=operation_counts(active, pending.values()),
+            workflow=part.workflow,
+        )
         # 段头与工序共用 workflow.source_facts 对目标零件本件闭包算好的单次成员索引与 group_issues。
         group_issues = workflow.source_facts.group_issues
-        groups = {
-            group["group_id"]: project_group(group, group_issues[group["group_id"]])
-            for group in part_groups
-        }
-        entity.update({
-            "operations": [
-                project_operation(
-                    item,
-                    part.confirmations[item["id"]],
-                    workflow.source_facts,
-                    None if item["ext_group_id"] is None else groups[item["ext_group_id"]],
-                    pending[item["id"]] if item["status"] == "active" else None,
-                )
-                for item in operations
-            ],
-            "external_groups": list(groups.values()),
-        })
+        groups = {group["group_id"]: project_group(group, group_issues[group["group_id"]]) for group in part_groups}
+        entity.update(
+            {
+                "operations": [
+                    project_operation(
+                        item,
+                        part.confirmations[item["id"]],
+                        workflow.source_facts,
+                        None if item["ext_group_id"] is None else groups[item["ext_group_id"]],
+                        pending[item["id"]] if item["status"] == "active" else None,
+                    )
+                    for item in operations
+                ],
+                "external_groups": list(groups.values()),
+            }
+        )
         return entity

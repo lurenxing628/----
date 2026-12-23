@@ -101,7 +101,9 @@ def _iter_fallback_candidates(env: Mapping[str, str]) -> Iterator[str]:
     else:
         bin_name, posix_bins = "node", ("/opt/homebrew/bin/node", "/usr/local/bin/node")
     fixed = (
-        os.path.join(home, ".cache", "codex-runtimes", "codex-primary-runtime", "dependencies", "node", "bin", bin_name),
+        os.path.join(
+            home, ".cache", "codex-runtimes", "codex-primary-runtime", "dependencies", "node", "bin", bin_name
+        ),
         *posix_bins,
         os.path.join(home, ".nvm", "current", "bin", bin_name),
     )
@@ -163,19 +165,25 @@ def probe_node_version(
             [node_realpath, "--version"], env=_execution_env(node_realpath, env), capture_output=True, timeout=5
         )
     except subprocess.TimeoutExpired as exc:
-        msg = _append_streams(f"{label} timed out after {exc.timeout}s", _decode_stream(exc.stdout), _decode_stream(exc.stderr))
+        msg = _append_streams(
+            f"{label} timed out after {exc.timeout}s", _decode_stream(exc.stdout), _decode_stream(exc.stderr)
+        )
         raise NodeProbeError(msg, configured_node=configured_node) from exc
     except OSError as exc:
         raise NodeProbeError(f"{label} failed: {exc}", configured_node=configured_node) from exc
     out_text = completed.stdout.decode("utf-8", errors="replace")
     err_text = completed.stderr.decode("utf-8", errors="replace")
     if completed.returncode != 0:
-        raise NodeProbeError(format_node_failure(completed.returncode, out_text, err_text, label), configured_node=configured_node)
+        raise NodeProbeError(
+            format_node_failure(completed.returncode, out_text, err_text, label), configured_node=configured_node
+        )
     value = out_text.strip()
     try:
         return value, parse_node_version(value)
     except NodeProbeError as exc:
-        raise NodeProbeError(_append_streams(f"{exc} ({node_realpath})", "", err_text), configured_node=configured_node) from exc
+        raise NodeProbeError(
+            _append_streams(f"{exc} ({node_realpath})", "", err_text), configured_node=configured_node
+        ) from exc
 
 
 def _is_path_spec(spec: str) -> bool:
@@ -234,7 +242,11 @@ def select_node_runtime(
             raise NodeNotFoundError("Node executable is required")
         return _select_explicit_node(spec, path_value, base_env)
     wb = (base_env.get("WORKBENCH_NODE") or "").strip()
-    return _select_explicit_node(wb, path_value, base_env, configured_node=wb) if wb else _select_auto_node(path_value, base_env)
+    return (
+        _select_explicit_node(wb, path_value, base_env, configured_node=wb)
+        if wb
+        else _select_auto_node(path_value, base_env)
+    )
 
 
 def node_cli_args(node_realpath: str, major_minor: Tuple[int, int]) -> List[str]:

@@ -37,7 +37,7 @@ def _write(repo, path, value):
     raise AssertionError(path)
 
 
-@pytest.mark.parametrize('path', ["repo_create", "repo_update"])
+@pytest.mark.parametrize("path", ["repo_create", "repo_update"])
 def test_finite_numeric_write_contract_is_preserved(material_repo, path):
     repo = material_repo
     with TransactionManager(repo.conn).transaction():

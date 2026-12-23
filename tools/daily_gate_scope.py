@@ -116,9 +116,7 @@ _WORKBENCH_SUBDOMAIN_RULES: Tuple[_SubdomainRule, ...] = (
             "web/routes/workbench/material*.py",
             "tests/workbench/test_wb_suite_b_material_calendar.py",
         ),
-        (
-            "test_wb_suite_b_material_calendar.py",
-        ),
+        ("test_wb_suite_b_material_calendar.py",),
     ),
     _SubdomainRule(
         "workbench:resource",
@@ -432,7 +430,13 @@ def _common_static_scope_patterns(common_policy: Dict[str, List[str]]) -> List[s
 
 def _group_scope_patterns(group: Dict[str, Any]) -> List[str]:
     patterns: List[str] = []
-    for key in ("target_paths", "input_file_scopes", "config_file_scopes", "tool_file_scopes", "dependency_file_scopes"):
+    for key in (
+        "target_paths",
+        "input_file_scopes",
+        "config_file_scopes",
+        "tool_file_scopes",
+        "dependency_file_scopes",
+    ):
         patterns.extend(group[key])
     return patterns
 

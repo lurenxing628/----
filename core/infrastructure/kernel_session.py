@@ -147,8 +147,9 @@ def _build_digest(toolchain: _GoToolchain) -> str:
     """开发态编译产物的摘要：工具链身份加参与构建的全部源码。"""
     root = _SOLVER_SOURCE_ROOT
     sources = [root / "go.mod"]
-    sources.extend(sorted(path for path in (root / "cmd" / "aps-solver").glob("*.go")
-                          if not path.name.endswith("_test.go")))
+    sources.extend(
+        sorted(path for path in (root / "cmd" / "aps-solver").glob("*.go") if not path.name.endswith("_test.go"))
+    )
     sources.extend(sorted(path for path in (root / "internal").rglob("*.go") if not path.name.endswith("_test.go")))
     digest = hashlib.blake2b(digest_size=8)
     digest.update(toolchain.identity.encode("utf-8") + b"\0")

@@ -68,6 +68,8 @@ def release_runtime_after_jobs(deps, lock_state, lock_scope):
             directory, expected_lock=lock_state["payload"], expected_contract=lock_state["contract"]
         )
         if not result.ok:
-            raise RuntimeLockError("原实例运行时文件清理失败：" + "; ".join(failure.error or failure.reason for failure in result.failures))
+            raise RuntimeLockError(
+                "原实例运行时文件清理失败：" + "; ".join(failure.error or failure.reason for failure in result.failures)
+            )
     if not deps.release_runtime_lock(lock_scope, expected_payload=lock_state["payload"]):
         raise RuntimeLockError("原实例运行锁释放失败，请查看运行时日志。")

@@ -1,4 +1,5 @@
 """Win7-compatible process probes without spawning tasklist or PowerShell."""
+
 from __future__ import annotations
 
 import ctypes
@@ -20,7 +21,10 @@ def _kernel32():
     kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
     kernel.WaitForSingleObject.restype = wintypes.DWORD
     kernel.QueryFullProcessImageNameW.argtypes = [
-        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
     ]
     kernel.QueryFullProcessImageNameW.restype = wintypes.BOOL
     return kernel

@@ -26,10 +26,19 @@ def adopted_quota_impacts(conn, report_ref, operation_ref):
             reject("关联的定额依据超过读取上限，未执行撤销。", "query_too_large", 413)
         evidence = read_stored_json(text, dict)
         samples = evidence.get("samples")
-        if not isinstance(samples, list) or any(not isinstance(sample, dict) or not isinstance(sample.get("report_refs"), list) for sample in samples):
+        if not isinstance(samples, list) or any(
+            not isinstance(sample, dict) or not isinstance(sample.get("report_refs"), list) for sample in samples
+        ):
             _corrupt_evidence()
         if any(report_ref in sample["report_refs"] for sample in samples):
-            impacts.append({"code": "adopted_quota_report_required", "operation_ref": operation_ref,
-                            "adoption_ref": row["adoption_ref"], "template_operation_ref": row["template_operation_ref"],
-                            "operation_label": "已采用的工时定额", "message": "这次报工已作为工时定额采用依据记入历史，不能撤销"})
+            impacts.append(
+                {
+                    "code": "adopted_quota_report_required",
+                    "operation_ref": operation_ref,
+                    "adoption_ref": row["adoption_ref"],
+                    "template_operation_ref": row["template_operation_ref"],
+                    "operation_label": "已采用的工时定额",
+                    "message": "这次报工已作为工时定额采用依据记入历史，不能撤销",
+                }
+            )
     return impacts

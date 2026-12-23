@@ -22,15 +22,23 @@ _ENSURE_REQUEST_DB_EXTENSION = "aps.ensure_request_db"
 def _service():
     dispatcher = run_dispatcher(current_app)
     enabled = current_app.config.get("WORKBENCH_RUN_JOBS_ENABLED") is True and dispatcher is not None
-    return WorkbenchRunService(g.db, integration_enabled=enabled, input_loader=load_preflight_input,
-                               input_resolver=evaluate_preflight_input, input_admitter=admit_preflight_input_token,
-                               context_factory=issue_write_context, context_admitter=admit_write_context,
-                               clock=wall_clock(current_app))
+    return WorkbenchRunService(
+        g.db,
+        integration_enabled=enabled,
+        input_loader=load_preflight_input,
+        input_resolver=evaluate_preflight_input,
+        input_admitter=admit_preflight_input_token,
+        context_factory=issue_write_context,
+        context_admitter=admit_write_context,
+        clock=wall_clock(current_app),
+    )
 
 
-_BODY = BodyTexts(transport="提交的内容不完整，这次排产没有开始。请刷新页面后重新点「确认开始排产」。",
-                  malformed="提交的内容格式不正确，这次排产没有开始。请刷新页面后重新点「确认开始排产」。",
-                  incomplete="提交的内容不完整或有多余项，这次排产没有开始。请刷新页面后重新点「确认开始排产」。")
+_BODY = BodyTexts(
+    transport="提交的内容不完整，这次排产没有开始。请刷新页面后重新点「确认开始排产」。",
+    malformed="提交的内容格式不正确，这次排产没有开始。请刷新页面后重新点「确认开始排产」。",
+    incomplete="提交的内容不完整或有多余项，这次排产没有开始。请刷新页面后重新点「确认开始排产」。",
+)
 
 
 def _query(data, as_of):
@@ -52,8 +60,9 @@ def preview_scheduling_run():
 @api_endpoint
 def accept_scheduling_run():
     # 排产受理的业务输入是排产检查交回的 input_ref，不是普通命令的 input。
-    value = command_body(_BODY, payload="input_ref",
-                         stale="还没有确认开始排产，这次排产没有开始。请在排产检查页点「开始排产」。")
+    value = command_body(
+        _BODY, payload="input_ref", stale="还没有确认开始排产，这次排产没有开始。请在排产检查页点「开始排产」。"
+    )
     dispatcher = run_dispatcher(current_app)
     try:
         result = _service().accept(**value)

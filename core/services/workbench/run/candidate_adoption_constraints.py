@@ -27,7 +27,9 @@ def require_adoption_schedule_scope(prepared: PreparedBusinessInput, payload: Va
     if payload.scheduled_op_ids != prepared.allowed_op_ids:
         if prepared.piece_scope is not None:
             block("piece_scope_incomplete", PIECE_SCOPE_INCOMPLETE)
-        raise CandidateAdoptionBlocked("candidate_scope_incomplete", "这个候选方案没有排全选中的工序，不能采用。请重新排产后再试。")
+        raise CandidateAdoptionBlocked(
+            "candidate_scope_incomplete", "这个候选方案没有排全选中的工序，不能采用。请重新排产后再试。"
+        )
 
 
 _CANDIDATE_ISSUES = {
@@ -129,7 +131,8 @@ def adoption_issue(prepared: PreparedBusinessInput, verdicts: AdoptionVerdicts) 
 
 
 def validate_adoption_constraints(
-    prepared: PreparedBusinessInput, payload: Sequence[ValidatedScheduleRow],
+    prepared: PreparedBusinessInput,
+    payload: Sequence[ValidatedScheduleRow],
 ) -> ValidatedSchedulePayload:
     """A formal candidate adoption's constraint proof: one kernel frame, then payload admission, occupancy and rows."""
     verdicts = AdoptionVerdicts(prepared, payload)

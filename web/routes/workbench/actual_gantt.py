@@ -48,9 +48,7 @@ from .read_context import (
 from .request_json import BodyTexts, read_json_body, rejecter
 
 _REJECTED = "现场甘特的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。"
-_TOO_LARGE_MESSAGE = (
-    "这次要读的现场甘特数据太多，系统没有给出不完整结果。请缩小日期范围或减少所选批次后点「刷新」。"
-)
+_TOO_LARGE_MESSAGE = "这次要读的现场甘特数据太多，系统没有给出不完整结果。请缩小日期范围或减少所选批次后点「刷新」。"
 _BODY = BodyTexts(transport=_REJECTED, malformed=_REJECTED, incomplete=_REJECTED)
 
 
@@ -154,7 +152,9 @@ def actual_gantt_export():
     body, scope = _request(export=True)
     token = body.get("snapshot_ref")
     if not token or body.get("format") != "csv":
-        raise WorkbenchCommandRejected("invalid_input", "数据已更新，没有开始下载。请点「刷新」后重新点「导出」，再点「下载 CSV」。", 400)
+        raise WorkbenchCommandRejected(
+            "invalid_input", "数据已更新，没有开始下载。请点「刷新」后重新点「导出」，再点「下载 CSV」。", 400
+        )
     _, binding = read_snapshot_time(token)
     resolve_plan_version(g.db, scope.plan_ref, logger=current_app.logger)
     probe_state = content_text({"revisions": read_source_revisions(g.db, ACTUAL_GANTT_SOURCE_KEYS)})
@@ -163,9 +163,7 @@ def actual_gantt_export():
     with PLAN_READ_SLOTS.slot():
         with reader.read_snapshot() as gantt_scope:
             gantt_scope.plan_context.resolve(scope.plan_ref)
-            snapshot = rebind_read_snapshot(
-                scope.scope(), reader.snapshot_state(gantt_scope), token, binding=binding
-            )
+            snapshot = rebind_read_snapshot(scope.scope(), reader.snapshot_state(gantt_scope), token, binding=binding)
             view = admit_actual_gantt_view({key: body[key] for key in VIEW_KEYS if key in body})
             data, _ = reader.export_workspace(gantt_scope, scope)
     if view.late in ("finishLate", "unclosed"):
@@ -176,8 +174,13 @@ def actual_gantt_export():
         view,
         byte_limit=MAX_ACTUAL_RESPONSE_BYTES,
     )
-    response = send_file(BytesIO(content), mimetype="text/csv;charset=utf-8", as_attachment=True,
-                         download_name="现场实际甘特-" + snapshot["as_of"].replace(":", "") + ".csv", max_age=0)
+    response = send_file(
+        BytesIO(content),
+        mimetype="text/csv;charset=utf-8",
+        as_attachment=True,
+        download_name="现场实际甘特-" + snapshot["as_of"].replace(":", "") + ".csv",
+        max_age=0,
+    )
     response.headers["X-Workbench-Snapshot-Ref"] = snapshot["snapshot_ref"]
     response.headers["X-Workbench-Row-Count"] = str(rows)
     response.headers["X-Workbench-Operation-Count"] = str(operations)

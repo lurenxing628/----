@@ -8,6 +8,7 @@
 运算（真值测试、加法、比较）与对应表达式走同一套派发（见 ``calls._EXTERNAL_RESULTS``）。
 外部类的继承链与 pytest 钩子名都从已安装的库本身读取；外部符号的读取与身份见 ``ExternalSymbols``。
 """
+
 from __future__ import annotations
 
 import ast
@@ -79,8 +80,12 @@ UNARY_OPERATORS: Dict[type, Chain] = {
 SUBSCRIPT_MEMBERS: Dict[type, str] = {ast.Load: "__getitem__", ast.Store: "__setitem__", ast.Del: "__delitem__"}
 # 字符串 ``%`` 格式化的转换符 → 对操作数调用的协议链（Python 3.8 实测）；``%%`` 不取操作数。
 PERCENT_CONVERSIONS: Dict[str, Chain] = {
-    "s": TO_STR, "r": REPR, "a": REPR,
-    **dict.fromkeys("diu", INT), **dict.fromkeys("oxXc", INDEX), **dict.fromkeys("eEfFgG", FLOAT),
+    "s": TO_STR,
+    "r": REPR,
+    "a": REPR,
+    **dict.fromkeys("diu", INT),
+    **dict.fromkeys("oxXc", INDEX),
+    **dict.fromkeys("eEfFgG", FLOAT),
 }
 
 
@@ -108,18 +113,30 @@ class ExternalApi:
     protocol_result: bool
 
 
-def _api(params: str, protocols: Iterable[ProtocolCall] = (), iterates: Iterable[str] = (),
-         returns: Iterable[str] = (), protocol_result: bool = False) -> ExternalApi:
+def _api(
+    params: str,
+    protocols: Iterable[ProtocolCall] = (),
+    iterates: Iterable[str] = (),
+    returns: Iterable[str] = (),
+    protocol_result: bool = False,
+) -> ExternalApi:
     """params 是 ``def`` 写法的形参表（含 ``/`` 与默认值）。"""
     function = ast.parse(f"def api({params}): pass").body[0]
     assert isinstance(function, ast.FunctionDef)
-    return ExternalApi(signature_of(function.args, exact=True), tuple(protocols), tuple(iterates), tuple(returns), protocol_result)
+    return ExternalApi(
+        signature_of(function.args, exact=True), tuple(protocols), tuple(iterates), tuple(returns), protocol_result
+    )
 
 
 _SEQUENCE = _api("iterable=(), /", iterates=["iterable"])
-_INSORT = _api("a, x, lo=0, hi=None", [
-    ProtocolCall("a", ("insert",), (None, "x")), ProtocolCall("a", LENGTH), ProtocolCall("a", ("__getitem__",), (None,)),
-])
+_INSORT = _api(
+    "a, x, lo=0, hi=None",
+    [
+        ProtocolCall("a", ("insert",), (None, "x")),
+        ProtocolCall("a", LENGTH),
+        ProtocolCall("a", ("__getitem__",), (None,)),
+    ],
+)
 _BISECT = _api("a, x, lo=0, hi=None", [ProtocolCall("a", LENGTH), ProtocolCall("a", ("__getitem__",), (None,))])
 _PICK = _api("*args, key=None, default=None", returns=["default"])
 # 列表的 ``sort`` 方法：新建列表与序列值调用它时按这个签名绑定实参（``calls.container_method``）。
@@ -130,15 +147,21 @@ LIST_SORT = _api("*, key=None, reverse=False")
 EXTERNAL_API: Dict[str, ExternalApi] = {
     "builtins.len": _api("obj, /", [ProtocolCall("obj", LENGTH)]),
     "builtins.bool": _api("x=False, /", [ProtocolCall("x", TRUTH)]),
-    "builtins.str": _api("object='', encoding='utf-8', errors='strict'", [ProtocolCall("object", TO_STR)], protocol_result=True),
+    "builtins.str": _api(
+        "object='', encoding='utf-8', errors='strict'", [ProtocolCall("object", TO_STR)], protocol_result=True
+    ),
     "builtins.repr": _api("obj, /", [ProtocolCall("obj", REPR)], protocol_result=True),
-    "builtins.format": _api("value, format_spec='', /", [ProtocolCall("value", FORMAT, ("format_spec",))], protocol_result=True),
+    "builtins.format": _api(
+        "value, format_spec='', /", [ProtocolCall("value", FORMAT, ("format_spec",))], protocol_result=True
+    ),
     "builtins.print": _api("*objects, sep=' ', end='', file=None, flush=False", [ProtocolCall("objects", TO_STR)]),
     "builtins.hash": _api("obj, /", [ProtocolCall("obj", HASH)]),
     "builtins.abs": _api("x, /", [ProtocolCall("x", ("__abs__",))], protocol_result=True),
     "builtins.int": _api("x=0, /, base=10", [ProtocolCall("x", INT)]),
     "builtins.float": _api("x=0.0, /", [ProtocolCall("x", FLOAT)]),
-    "builtins.round": _api("number, ndigits=None", [ProtocolCall("number", ("__round__",), ("ndigits",))], protocol_result=True),
+    "builtins.round": _api(
+        "number, ndigits=None", [ProtocolCall("number", ("__round__",), ("ndigits",))], protocol_result=True
+    ),
     "builtins.next": _api("iterator, default=None, /", returns=["default"]),
     "builtins.iter": _api("object, sentinel=None, /"),
     "builtins.reversed": _api("sequence, /"),
@@ -167,7 +190,9 @@ EXTERNAL_API: Dict[str, ExternalApi] = {
     "bisect.bisect_left": _BISECT,
     "bisect.bisect_right": _BISECT,
     "copy.copy": _api("x", [ProtocolCall("x", ("__copy__",))], protocol_result=True),
-    "copy.deepcopy": _api("x, memo=None, _nil=[]", [ProtocolCall("x", ("__deepcopy__",), ("memo",))], protocol_result=True),
+    "copy.deepcopy": _api(
+        "x, memo=None, _nil=[]", [ProtocolCall("x", ("__deepcopy__",), ("memo",))], protocol_result=True
+    ),
     "typing.cast": _api("typ, val", returns=["val"]),
     "dataclasses.field": _api(
         "*, default=MISSING, default_factory=MISSING, init=True, repr=True, hash=None, compare=True, metadata=None",
@@ -178,30 +203,52 @@ EXTERNAL_API: Dict[str, ExternalApi] = {
 }
 
 # 不改变函数被调用方式的装饰器：被装饰的函数仍按名字调用，装饰本身不算使用。
-TRANSPARENT_DECORATORS = frozenset({
-    "builtins.staticmethod",
-    "builtins.classmethod",
-    "builtins.property",
-    "functools.cached_property",
-    "functools.lru_cache",
-    "functools.cache",
-    "functools.wraps",
-    "abc.abstractmethod",
-    "contextlib.contextmanager",
-    "typing.overload",
-    "typing.final",
-})
+TRANSPARENT_DECORATORS = frozenset(
+    {
+        "builtins.staticmethod",
+        "builtins.classmethod",
+        "builtins.property",
+        "functools.cached_property",
+        "functools.lru_cache",
+        "functools.cache",
+        "functools.wraps",
+        "abc.abstractmethod",
+        "contextlib.contextmanager",
+        "typing.overload",
+        "typing.final",
+    }
+)
 
 # 外部基类会回调的确切方法：子类覆写后由库本身调用。
 EXTERNAL_CALLBACKS: Dict[str, FrozenSet[str]] = {
-    "html.parser.HTMLParser": frozenset({
-        "handle_starttag", "handle_endtag", "handle_startendtag", "handle_data", "handle_entityref",
-        "handle_charref", "handle_comment", "handle_decl", "handle_pi", "unknown_decl",
-    }),
-    "socketserver.BaseServer": frozenset({
-        "server_close", "get_request", "verify_request", "process_request", "finish_request", "shutdown_request",
-        "close_request", "handle_error", "handle_timeout", "service_actions",
-    }),
+    "html.parser.HTMLParser": frozenset(
+        {
+            "handle_starttag",
+            "handle_endtag",
+            "handle_startendtag",
+            "handle_data",
+            "handle_entityref",
+            "handle_charref",
+            "handle_comment",
+            "handle_decl",
+            "handle_pi",
+            "unknown_decl",
+        }
+    ),
+    "socketserver.BaseServer": frozenset(
+        {
+            "server_close",
+            "get_request",
+            "verify_request",
+            "process_request",
+            "finish_request",
+            "shutdown_request",
+            "close_request",
+            "handle_error",
+            "handle_timeout",
+            "service_actions",
+        }
+    ),
     # 绑定与监听由 TCPServer.__init__ 调用，直接继承 BaseServer 的类不会走到。
     "socketserver.TCPServer": frozenset({"server_bind", "server_activate"}),
     "flask.json.provider.JSONProvider": frozenset({"dumps", "loads", "response"}),

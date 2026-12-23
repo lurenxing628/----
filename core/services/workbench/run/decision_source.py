@@ -197,7 +197,11 @@ class DecisionRunFacts:
         for row in self.repo.candidate_read_models(run_ref) if self.rows else ():
             model = decode_model(row, ("summary",))
             summary = model["summary"]
-            if row["run_ref"] != run_ref or summary.get("run_ref") != run_ref or summary.get("candidate_ref") != row["candidate_ref"]:
+            if (
+                row["run_ref"] != run_ref
+                or summary.get("run_ref") != run_ref
+                or summary.get("candidate_ref") != row["candidate_ref"]
+            ):
                 corrupt()
             models[row["candidate_ref"]] = model
         if set(models) != {row["candidate_ref"] for row in self.rows}:
@@ -211,20 +215,32 @@ class DecisionRunFacts:
     @cached_property
     def calendar_archive(self):
         """The admitted calendar archive every resource window of the run reads its capacity from."""
-        return decode_model(self.repo.decision_read_model(self.run["run_ref"], ("calendar",)), ("calendar",))["calendar"]
+        return decode_model(self.repo.decision_read_model(self.run["run_ref"], ("calendar",)), ("calendar",))[
+            "calendar"
+        ]
 
     @cached_property
     def actual_background(self) -> ActualBackground:
         """The run's saved valid historical internal work its candidates' changeover scans read."""
-        return ActualBackground(decode_model(
-            self.repo.decision_read_model(self.run["run_ref"], ("actual_background",)), ("actual_background",),
-        )["actual_background"])
+        return ActualBackground(
+            decode_model(
+                self.repo.decision_read_model(self.run["run_ref"], ("actual_background",)),
+                ("actual_background",),
+            )["actual_background"]
+        )
 
 
 class DecisionSource:
-    def __init__(self, store, run_ref, *, admitted_query: AdmittedDecisionQuery = DEFAULT_ADMITTED_DECISION_QUERY,
-                 run_facts: Optional[DecisionRunFacts] = None, changeover_scans: Optional[ChangeoverScans] = None,
-                 occupancy_budget: Optional[OccupancyBudget] = None):
+    def __init__(
+        self,
+        store,
+        run_ref,
+        *,
+        admitted_query: AdmittedDecisionQuery = DEFAULT_ADMITTED_DECISION_QUERY,
+        run_facts: Optional[DecisionRunFacts] = None,
+        changeover_scans: Optional[ChangeoverScans] = None,
+        occupancy_budget: Optional[OccupancyBudget] = None,
+    ):
         """``admitted_query`` is what the caller already admitted in this request; ``run_facts`` the run's facts
         another view of it already read from ``store`` (``HistoryReader``), else this view reads them;
         ``changeover_scans`` the request's changeover batch and ``occupancy_budget`` the resource cells budget its
@@ -333,23 +349,36 @@ class DecisionSource:
         return self.saved_run.persisted
 
     @property
-    def capture(self): return self.saved_run.capture
+    def capture(self):
+        return self.saved_run.capture
 
     @property
-    def facts(self): return self.saved_run.facts
+    def facts(self):
+        return self.saved_run.facts
 
     @property
-    def disposition(self) -> Dict[str, Dict[str, Any]]: return self._saved_archive()[1]
+    def disposition(self) -> Dict[str, Dict[str, Any]]:
+        return self._saved_archive()[1]
 
     @property
-    def input(self): return self.context["input"]
+    def input(self):
+        return self.context["input"]
 
-    def _members(self, field): return self.memberships.refs(self.context[field], "operation")
+    def _members(self, field):
+        return self.memberships.refs(self.context[field], "operation")
 
     def saved_candidate(self, candidate_ref, *, include_evaluations: bool = True, metric_keys=None):
-        internal = {"catalog", "scheduled_operation_refs", "resource_views", "run_ref",
-                    "default_resource_cohorts", *(() if include_evaluations else ("evaluations",))}
-        raw = {key: item for key, item in self._candidate_models[candidate_ref]["summary"].items() if key not in internal}
+        internal = {
+            "catalog",
+            "scheduled_operation_refs",
+            "resource_views",
+            "run_ref",
+            "default_resource_cohorts",
+            *(() if include_evaluations else ("evaluations",)),
+        }
+        raw = {
+            key: item for key, item in self._candidate_models[candidate_ref]["summary"].items() if key not in internal
+        }
         if metric_keys is not None:
             wanted = set(metric_keys)
             raw["metrics"] = {key: item for key, item in raw["metrics"].items() if key in wanted}
@@ -443,7 +472,8 @@ class DecisionSource:
         key = candidate_ref, metric
         if key not in self._supporting_operations:
             self._supporting_operations[key] = self.repo.supporting_operation_refs(
-                self.run["run_ref"], self.side_key("reference"), candidate_ref, metric=metric)
+                self.run["run_ref"], self.side_key("reference"), candidate_ref, metric=metric
+            )
         return self._supporting_operations[key]
 
     def side_delivery_summary(self, key: str) -> Dict[str, Any]:
@@ -493,7 +523,8 @@ class DecisionSource:
                 identity = identities.get(ref)
                 self._identity_codes[ref] = (
                     identity.entity_key
-                    if identity is not None and identity.kind in ("machine", "operator", "supplier") else None
+                    if identity is not None and identity.kind in ("machine", "operator", "supplier")
+                    else None
                 )
         for ref in wanted:
             if ref in result:
@@ -597,7 +628,9 @@ class DecisionSource:
     def _operation_batch_refs(self) -> Dict[str, str]:
         operations, batches = self.memberships.value["operation_refs"], self.memberships.value["batch_refs"]
         positions = self.context["operation_batch_indices"]
-        if len(positions) != len(operations) or any(type(pos) is not int or not 0 <= pos < len(batches) for pos in positions):
+        if len(positions) != len(operations) or any(
+            type(pos) is not int or not 0 <= pos < len(batches) for pos in positions
+        ):
             corrupt()
         return {ref: batches[pos] for ref, pos in zip(operations, positions)}
 
@@ -607,7 +640,11 @@ class DecisionSource:
 
     def scheduled_refs(self, key):
         key = self.computation_key(key)
-        value = self.official["operation_refs"] if key == "reference" else self._candidate_models[key]["summary"]["scheduled_operation_refs"]
+        value = (
+            self.official["operation_refs"]
+            if key == "reference"
+            else self._candidate_models[key]["summary"]["scheduled_operation_refs"]
+        )
         refs = set(self.memberships.refs(value, "operation"))
         return refs & self.operation_refs if key == "reference" else refs
 
@@ -629,8 +666,10 @@ class DecisionSource:
         """The saved ``kinds`` resources of the reference plan's and every candidate's resource ``view`` (its
         ``field``: ``resources`` or ``arranged_resources``), by ref."""
         views = [self.official_summary["resource_views"][view]] if self.comparison_mode == "admission_official" else []
-        views += [self._candidate_models[candidate["candidate_ref"]]["summary"]["resource_views"][view]
-                  for candidate in self.rows]
+        views += [
+            self._candidate_models[candidate["candidate_ref"]]["summary"]["resource_views"][view]
+            for candidate in self.rows
+        ]
         resources = {}
         for view_data in views:
             for row in view_data[field]:
@@ -661,10 +700,15 @@ class DecisionSource:
     @cached_property
     def saved_process(self):
         """完成运行的共同过程存档，在存储边界一次性核验版本，以及它与本次 run_options 的目标目录一致。"""
-        process = decode_model(self.repo.decision_read_model(self.run["run_ref"], ("process",)), ("process",))["process"]
+        process = decode_model(self.repo.decision_read_model(self.run["run_ref"], ("process",)), ("process",))[
+            "process"
+        ]
         options = self.context["run_options"]
-        if (process["version"] != UNIFIED_PROCESS_VERSION or process["primary_objective"] != options["primary_objective"]
-                or process["target_objectives"] != options["target_objectives"]):
+        if (
+            process["version"] != UNIFIED_PROCESS_VERSION
+            or process["primary_objective"] != options["primary_objective"]
+            or process["target_objectives"] != options["target_objectives"]
+        ):
             corrupt()
         return process
 
@@ -702,15 +746,28 @@ class DecisionSource:
     @cached_property
     def scope(self) -> Dict[str, Any]:
         baseline = self.baseline
-        identity = {"kind": "candidate", "candidate_ref": self.reference_ref} if self.comparison_mode == "candidates" else {
-            "kind": "admission_official", "baseline_ref": baseline["baseline_ref"]}
-        return {"run_ref": self.run["run_ref"], "comparison_mode": self.comparison_mode, "selected_candidate_ref": self.selected_ref,
-                "reference": identity, "reference_state": baseline["state"], "range_start": self._range_start, "range_end": self._range_end,
-                "batch_count": len(self.batch_refs), "operation_count": len(self.admitted_operation_refs),
-                "resource_view": self.resource_view, "metric_scope": "full_admission",
-                "time_basis": "factory_local", "delta_basis": "candidate_minus_reference",
-                "run_options": self.context["run_options"],
-                "resource_refs": {kind: self.resource_cohort[kind + "_refs"] for kind in ("machine", "operator")}}
+        identity = (
+            {"kind": "candidate", "candidate_ref": self.reference_ref}
+            if self.comparison_mode == "candidates"
+            else {"kind": "admission_official", "baseline_ref": baseline["baseline_ref"]}
+        )
+        return {
+            "run_ref": self.run["run_ref"],
+            "comparison_mode": self.comparison_mode,
+            "selected_candidate_ref": self.selected_ref,
+            "reference": identity,
+            "reference_state": baseline["state"],
+            "range_start": self._range_start,
+            "range_end": self._range_end,
+            "batch_count": len(self.batch_refs),
+            "operation_count": len(self.admitted_operation_refs),
+            "resource_view": self.resource_view,
+            "metric_scope": "full_admission",
+            "time_basis": "factory_local",
+            "delta_basis": "candidate_minus_reference",
+            "run_options": self.context["run_options"],
+            "resource_refs": {kind: self.resource_cohort[kind + "_refs"] for kind in ("machine", "operator")},
+        }
 
     def _delivery_nav_context(self, side_key: str, batch_ref: str) -> Dict[str, Any]:
         if side_key == "official":
@@ -776,8 +833,11 @@ class DecisionSource:
         if all((comp, ref) in self._batch_deliveries for ref in self.batch_refs):
             return self._checked_delivery([self._batch_deliveries[comp, ref] for ref in self.batch_refs])
         return self._checked_delivery(
-            [self.batch_detail(comp, batch_ref, raw)["delivery"]
-             for batch_ref, raw in self.repo.side_batch_details(self.run["run_ref"], comp)])
+            [
+                self.batch_detail(comp, batch_ref, raw)["delivery"]
+                for batch_ref, raw in self.repo.side_batch_details(self.run["run_ref"], comp)
+            ]
+        )
 
     def side_deliveries(self, key: str, batch_refs: Sequence[str]) -> Dict[str, Dict[str, Any]]:
         """Saved delivery rows of admitted ``batch_refs`` on ``key`` by batch ref: a saved side's per-batch rows
@@ -846,8 +906,10 @@ class DecisionSource:
     def delivery_detail(self, candidate_ref):
         """The candidate's saved delivery of every admitted batch, in permanent batch-ref order, with each batch's tied
         last operations: read from its batch pagination rows alone (``batch_detail``)."""
-        return [self._delivery_with_last_operations(self.batch_detail(candidate_ref, batch_ref, raw))
-                for batch_ref, raw in self.repo.side_batch_details(self.run["run_ref"], candidate_ref)]
+        return [
+            self._delivery_with_last_operations(self.batch_detail(candidate_ref, batch_ref, raw))
+            for batch_ref, raw in self.repo.side_batch_details(self.run["run_ref"], candidate_ref)
+        ]
 
     def side_delivery_details(self, candidate_ref: str, batch_refs: Sequence[str]) -> Dict[str, Dict[str, Any]]:
         """``delivery_detail`` of admitted ``batch_refs`` (the candidate saved a detail per admitted batch) by batch
@@ -864,7 +926,11 @@ class DecisionSource:
         return {ref: self._delivery_with_last_operations(self._batch_details[candidate_ref, ref]) for ref in wanted}
 
     def computation_key(self, key):
-        return self.reference_ref if key == "reference" and self.comparison_mode == "candidates" and self.reference_ref is not None else key
+        return (
+            self.reference_ref
+            if key == "reference" and self.comparison_mode == "candidates" and self.reference_ref is not None
+            else key
+        )
 
     def task_intervals(self, key):
         """This side's arranged rows' intervals (``_arrangements``)."""
@@ -932,8 +998,7 @@ class DecisionSource:
 
         Unknown resources return ``False`` without decoding ``official_json`` or querying ``official_summary``."""
         in_memory = self._has_view_resource(view, field, resource_ref, kinds) or (
-            include_catalog_machines
-            and any(row["ref"] == resource_ref for row in self.catalog_machines)
+            include_catalog_machines and any(row["ref"] == resource_ref for row in self.catalog_machines)
         )
         if self.comparison_mode != "admission_official":
             return in_memory
@@ -963,9 +1028,15 @@ class DecisionSource:
     @cached_property
     def _missing_reference_preparation(self) -> Dict[str, Any]:
         """Every admitted operation unarranged, summarized without the kernel."""
-        rows = project_decision_preparation_rows(self.facts, self.admitted_operation_refs, {}, {},
-                                                 run_ref=self.run["run_ref"], available=False,
-                                                 deferred_refs=self.deferred_refs)
+        rows = project_decision_preparation_rows(
+            self.facts,
+            self.admitted_operation_refs,
+            {},
+            {},
+            run_ref=self.run["run_ref"],
+            available=False,
+            deferred_refs=self.deferred_refs,
+        )
         return preparation_summary(rows, available=False)
 
     @cached_property
@@ -988,19 +1059,27 @@ class DecisionSource:
         return analysis_arrangements(raw)
 
     @property
-    def official_tasks(self): return self.official_arrangements[0]
+    def official_tasks(self):
+        return self.official_arrangements[0]
 
     @cached_property
-    def official_members(self): return self.memberships.expand(self.context["official_members"])
+    def official_members(self):
+        return self.memberships.expand(self.context["official_members"])
 
     @cached_property
     def baseline(self):
         if self.comparison_mode == "admission_official":
             return {**self.context["official_members"]["identity"], "candidate_ref": None}
         row = self._reference_row
-        return {"kind": "candidate", "candidate_ref": self.reference_ref, "baseline_ref": None, "version": None,
-                "source_candidate_ref": None, "label": row["label"] if row else None,
-                "state": "available" if row else "selection_required"}
+        return {
+            "kind": "candidate",
+            "candidate_ref": self.reference_ref,
+            "baseline_ref": None,
+            "version": None,
+            "source_candidate_ref": None,
+            "label": row["label"] if row else None,
+            "state": "available" if row else "selection_required",
+        }
 
     @cached_property
     def before_tasks(self):
@@ -1015,9 +1094,13 @@ class DecisionSource:
             return EMPTY_SIDE_OCCUPANCY
         if comp not in self._side_occupancy:
             self._side_occupancy[comp] = SideOccupancy(
-                self._candidate_projection(comp, "occupancy") if comp != "reference" else decode_model(
-                    self.repo.decision_read_model(self.run["run_ref"], ("official_occupancy",)), ("official_occupancy",),
-                )["official_occupancy"])
+                self._candidate_projection(comp, "occupancy")
+                if comp != "reference"
+                else decode_model(
+                    self.repo.decision_read_model(self.run["run_ref"], ("official_occupancy",)),
+                    ("official_occupancy",),
+                )["official_occupancy"]
+            )
         return self._side_occupancy[comp]
 
     @property
@@ -1036,8 +1119,11 @@ class DecisionSource:
         side = self.side_occupancy(comp)
         members = side.operation_refs if batch_refs is None else side.batch_operation_refs(batch_refs)
         return self._changeover_scans.register(
-            (self.run["run_ref"], comp), lambda: self._changeover_input(side), scope=members & self.operation_refs,
-            window=self.window_bounds)
+            (self.run["run_ref"], comp),
+            lambda: self._changeover_input(side),
+            scope=members & self.operation_refs,
+            window=self.window_bounds,
+        )
 
     def materialize_changeovers(self, key, *, batch_refs: Optional[AbstractSet[str]] = None) -> None:
         """Register ``changeover_scan``'s scan of ``key`` (of ``batch_refs`` unless None) in the request's changeover
@@ -1093,10 +1179,12 @@ class DecisionSource:
         return self.resource_occupancy(key)[2]
 
     @cached_property
-    def operation_refs(self) -> FrozenSet[str]: return frozenset(self.admitted_operation_refs)
+    def operation_refs(self) -> FrozenSet[str]:
+        return frozenset(self.admitted_operation_refs)
 
     @cached_property
-    def resource_before_tasks(self): return self.resource_tasks("reference")
+    def resource_before_tasks(self):
+        return self.resource_tasks("reference")
 
     @cached_property
     def resource_catalog(self) -> List[Dict[str, Any]]:
@@ -1111,37 +1199,50 @@ class DecisionSource:
     @cached_property
     def resource_cohort(self):
         resources = [{field: row[field] for field in ("kind", "ref", "label")} for row in self.resource_catalog]
-        return {"source": "all_run_candidates_and_reference", "resource_view": self.resource_view, "resources": resources,
-                **{kind + "_refs": [row["ref"] for row in resources if row["kind"] == kind] for kind in ("machine", "operator")}}
+        return {
+            "source": "all_run_candidates_and_reference",
+            "resource_view": self.resource_view,
+            "resources": resources,
+            **{
+                kind + "_refs": [row["ref"] for row in resources if row["kind"] == kind]
+                for kind in ("machine", "operator")
+            },
+        }
 
     @cached_property
     def resources(self):
         from .decision_resource_engine import DecisionResources
+
         return DecisionResources(self)
 
     def operation_efforts(self, candidate_ref: str):
         if candidate_ref not in self._operation_efforts:
             self._operation_efforts[candidate_ref] = saved_operation_efforts(
-                self.receipt.operation_effort_for(candidate_ref), identities=self.facts.operations)
+                self.receipt.operation_effort_for(candidate_ref), identities=self.facts.operations
+            )
         return self._operation_efforts[candidate_ref]
 
     @cached_property
     def preparation(self):
         from .decision_preparation import DecisionPreparation
+
         return DecisionPreparation(self)
 
     @cached_property
     def changeovers(self):
         from .decision_changeovers import DecisionChangeovers
+
         return DecisionChangeovers(self)
 
     @cached_property
     def completion(self):
         from .decision_completion import DecisionCompletion
+
         return DecisionCompletion(self)
 
     @cached_property
-    def deferred_refs(self) -> FrozenSet[str]: return frozenset(self._members("deferred_operation_refs"))
+    def deferred_refs(self) -> FrozenSet[str]:
+        return frozenset(self._members("deferred_operation_refs"))
 
     @cached_property
     def closed_out_operation_refs(self) -> FrozenSet[str]:
@@ -1161,7 +1262,15 @@ class DecisionSource:
         return frozenset(self.memberships.refs(self.official_summary["deferred_operation_refs"], "operation"))
 
     def state(self):
-        return {"run": self.run, "capture_ref": self.run["run_ref"], "metric_version": METRIC_VERSION,
-                "recommendation_version": "decision-recommendation-v1",
-                "official_sources": self.official_summary["source_states"] if self.comparison_mode == "admission_official" else [],
-                "candidates": [{"candidate_ref": row["candidate_ref"], "task_count": row["task_count"]} for row in self.rows]}
+        return {
+            "run": self.run,
+            "capture_ref": self.run["run_ref"],
+            "metric_version": METRIC_VERSION,
+            "recommendation_version": "decision-recommendation-v1",
+            "official_sources": self.official_summary["source_states"]
+            if self.comparison_mode == "admission_official"
+            else [],
+            "candidates": [
+                {"candidate_ref": row["candidate_ref"], "task_count": row["task_count"]} for row in self.rows
+            ],
+        }

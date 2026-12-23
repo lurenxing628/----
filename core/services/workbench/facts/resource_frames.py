@@ -252,8 +252,13 @@ def _register_dict_rows(
         # 行的另一类资源不在本帧目录里时，这条安排只记它在本帧目录里的那一类资源。
         resource_keys = [keys.get((kind, task[kind]["ref"])) if task[kind] is not None else None for kind in KINDS]
         arrangement = frame.arrangement(start, end, op_rank[task["operation_ref"]], *resource_keys)
-        queries.row(source, arrangement, actual=actual, rank=row_rank[task["row_ref"]],
-                    segment=0 if task["segment_index"] is None else task["segment_index"] + 1)
+        queries.row(
+            source,
+            arrangement,
+            actual=actual,
+            rank=row_rank[task["row_ref"]],
+            segment=0 if task["segment_index"] is None else task["segment_index"] + 1,
+        )
         row_tasks.append((task, actual))
     return operation_refs, row_refs
 
@@ -268,8 +273,10 @@ def measure_frame(calendar: FrameCalendar, items: Sequence[Tuple[ResourceTaskInd
         wanted.setdefault(id(index), (index, {}))[1].setdefault(resource_key, []).append(need)
         if resource_key not in keys:
             keys[resource_key] = _frame_key(calendar, resource)
-    frame = ProjectFrame([key for (kind, _ref), key in keys.items() if kind == "machine"],
-                         [key for (kind, _ref), key in keys.items() if kind == "operator"])
+    frame = ProjectFrame(
+        [key for (kind, _ref), key in keys.items() if kind == "machine"],
+        [key for (kind, _ref), key in keys.items() if kind == "operator"],
+    )
     frame.calendar(calendar.calendar_encoder())
     queries = OccupancyQueries(frame)
     registered = []
@@ -283,13 +290,19 @@ def measure_frame(calendar: FrameCalendar, items: Sequence[Tuple[ResourceTaskInd
             kind, key = resource_key[0], keys[resource_key]
             for need in needs:
                 if need.kind in ("days", "segments"):
-                    handle = queries.subject(source, kind, key, segments=need.kind == "segments",
-                                             day_cells=need.kind == "days")
+                    handle = queries.subject(
+                        source, kind, key, segments=need.kind == "segments", day_cells=need.kind == "days"
+                    )
                 elif need.kind == "shift":
                     handle = queries.shift(queries.subject(source, kind, key), need.low, need.high)
                 else:
-                    handle = queries.window(queries.subject(source, kind, key), need.low, need.high,
-                                            whole=need.whole, details=need.kind == "details")
+                    handle = queries.window(
+                        queries.subject(source, kind, key),
+                        need.low,
+                        need.high,
+                        whole=need.whole,
+                        details=need.kind == "details",
+                    )
                 registered.append((index, resource_key, need, handle, operation_refs, row_refs))
     queries.submit()
     result = queries.decode(frame.run())
@@ -300,15 +313,21 @@ def measure_frame(calendar: FrameCalendar, items: Sequence[Tuple[ResourceTaskInd
                 measured.cells[low, high, False] = cell
             measured.days = True
         elif need.kind == "segments":
-            measured.segments = [{"start": us_to_datetime(seg.start_us).isoformat(),
-                                  "end": us_to_datetime(seg.end_us).isoformat(),
-                                  "concurrent_operations": seg.layers} for seg in result.subject(handle).segments]
+            measured.segments = [
+                {
+                    "start": us_to_datetime(seg.start_us).isoformat(),
+                    "end": us_to_datetime(seg.end_us).isoformat(),
+                    "concurrent_operations": seg.layers,
+                }
+                for seg in result.subject(handle).segments
+            ]
         elif need.kind == "shift":
             measured.shifts[need.low, need.high] = list(result.buckets(handle))
         elif need.kind == "details":
             cell = result.cell(handle)
             measured.cells[need.low, need.high, False] = cell.measures
             measured.details[need.low, need.high] = Details(
-                cell, tuple(row_tasks[row.row] for row in cell.details), operation_refs, row_refs)
+                cell, tuple(row_tasks[row.row] for row in cell.details), operation_refs, row_refs
+            )
         else:
             measured.cells[need.low, need.high, need.whole] = result.cell(handle).measures

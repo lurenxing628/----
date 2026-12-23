@@ -49,18 +49,23 @@ def retain_log_snapshot(scope, rows, sources, *, as_of):
     encoded = canonical_json({"rows": rows, "sources": sources}).encode("utf-8")
     size = len(encoded)
     if size > _MAX_BYTES:
-        raise WorkbenchCommandRejected("snapshot_capacity_exceeded", "这段日志超过暂存容量，请缩小筛选范围后重新查询。", 503)
+        raise WorkbenchCommandRejected(
+            "snapshot_capacity_exceeded", "这段日志超过暂存容量，请缩小筛选范围后重新查询。", 503
+        )
     facts = text_fact(encoded)
     with _LOCK:
         # Issue after expiry and under the window lock, so no eviction releases a reused token before its window is kept.
         windows = _windows()
         snapshot = issue_read_facts(scope, facts, as_of=as_of)
         if snapshot["snapshot_ref"] not in windows:
-            while windows and (len(windows) >= _MAX_WINDOWS or sum(item.size_bytes for item in windows.values()) + size > _MAX_BYTES):
+            while windows and (
+                len(windows) >= _MAX_WINDOWS or sum(item.size_bytes for item in windows.values()) + size > _MAX_BYTES
+            ):
                 _drop_window(windows, min(windows, key=lambda token: windows[token].expires_at))
             # The byte budget counts the retained rows by their canonical size; only their digest is bound.
-            windows[snapshot["snapshot_ref"]] = _LogWindow(facts, tuple(rows), tuple(sources),
-                                                           time.monotonic() + _TTL_SECONDS, size)
+            windows[snapshot["snapshot_ref"]] = _LogWindow(
+                facts, tuple(rows), tuple(sources), time.monotonic() + _TTL_SECONDS, size
+            )
     return snapshot
 
 

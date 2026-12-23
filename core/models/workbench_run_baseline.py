@@ -80,7 +80,9 @@ def _comparison_state(candidate, baseline, selected, candidate_status):
             reasons.append(baseline_reason("closed_out_batch"))
         else:
             status = "unscheduled" if selected else "baseline_only"
-            reasons.append(baseline_reason("candidate_operation_unscheduled" if selected else "outside_selected_batches"))
+            reasons.append(
+                baseline_reason("candidate_operation_unscheduled" if selected else "outside_selected_batches")
+            )
     elif baseline is None:
         status = "newly_scheduled"
         reasons.append(baseline_reason("no_baseline_operation"))
@@ -90,9 +92,13 @@ def _comparison_state(candidate, baseline, selected, candidate_status):
 
 
 def _execution_affected(execution):
-    return (execution is None or execution["execution_state"] != "unreported"
-            or execution["known_completed_quantity"] != 0 or execution["remaining_quantity"] is None
-            or execution["data_quality"] in (None, "invalid"))
+    return (
+        execution is None
+        or execution["execution_state"] != "unreported"
+        or execution["known_completed_quantity"] != 0
+        or execution["remaining_quantity"] is None
+        or execution["data_quality"] in (None, "invalid")
+    )
 
 
 @dataclass(frozen=True)
@@ -115,22 +121,40 @@ class RunBaselineComparison:
         affected = _execution_affected(self.labels.get("execution_at_generation"))
         if affected:
             reasons.append(baseline_reason("execution_affected"))
-        delta: Dict[str, Any] = dict(start_hours=None, end_hours=None, elapsed_hours=None, machine_changed=None,
-                                    operator_changed=None, supplier_changed=None, effective_processing_hours=None)
+        delta: Dict[str, Any] = dict(
+            start_hours=None,
+            end_hours=None,
+            elapsed_hours=None,
+            machine_changed=None,
+            operator_changed=None,
+            supplier_changed=None,
+            effective_processing_hours=None,
+        )
         if status == "matched":
             candidate, baseline = cast(Dict[str, Any], candidate), cast(Dict[str, Any], baseline)
             base_span = self.baseline_interval
             cand_span = self.candidate_interval
             start_hours = (cand_span[0] - base_span[0]).total_seconds() / 3600
             end_hours = (cand_span[1] - base_span[1]).total_seconds() / 3600
-            delta.update(start_hours=start_hours,
-                         end_hours=end_hours,
-                         elapsed_hours=candidate["elapsed_hours"] - baseline["elapsed_hours"],
-                         machine_changed=_resource_change(baseline, candidate, "machine"),
-                         operator_changed=_resource_change(baseline, candidate, "operator"),
-                         supplier_changed=_resource_change(baseline, candidate, "supplier"))
-        return {**self.labels, "operation_ref": self.operation_ref, "row_ref": self.row_ref,
-                "candidate": candidate, "baseline_segment": baseline,
-                "selected_at_admission": self.selected, "candidate_operation_status": self.candidate_status,
-                "status": status, "comparison_available": status == "matched", "delta": delta,
-                "execution_affected": affected, "reasons": reasons}
+            delta.update(
+                start_hours=start_hours,
+                end_hours=end_hours,
+                elapsed_hours=candidate["elapsed_hours"] - baseline["elapsed_hours"],
+                machine_changed=_resource_change(baseline, candidate, "machine"),
+                operator_changed=_resource_change(baseline, candidate, "operator"),
+                supplier_changed=_resource_change(baseline, candidate, "supplier"),
+            )
+        return {
+            **self.labels,
+            "operation_ref": self.operation_ref,
+            "row_ref": self.row_ref,
+            "candidate": candidate,
+            "baseline_segment": baseline,
+            "selected_at_admission": self.selected,
+            "candidate_operation_status": self.candidate_status,
+            "status": status,
+            "comparison_available": status == "matched",
+            "delta": delta,
+            "execution_affected": affected,
+            "reasons": reasons,
+        }

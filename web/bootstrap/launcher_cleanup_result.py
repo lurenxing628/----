@@ -70,7 +70,9 @@ def delete_runtime_contract_files_result(
                     continue
                 _remove_contract_artifacts(log_dir, failures)
         except RuntimeLockError as exc:
-            failures.append(RuntimeCleanupFailure(path=runtime_lock_path(log_dir), reason="mutation_guard_failed", error=str(exc)))
+            failures.append(
+                RuntimeCleanupFailure(path=runtime_lock_path(log_dir), reason="mutation_guard_failed", error=str(exc))
+            )
             if log_dir == target_dirs[0]:
                 break
 
@@ -85,17 +87,35 @@ def _cleanup_ownership_failure(
     lock_result = read_runtime_lock_result_from_path(runtime_lock_path(log_dir), state_dir=log_dir)
     if lock_result.status != LOCK_STATUS_MISSING:
         if not lock_result.ok:
-            return RuntimeCleanupFailure(lock_result.path, "ownership_unavailable", lock_result.reason or lock_result.error)
-        if expected_lock is None or lock_identity_fields(cast(Dict[str, Any], lock_result.payload)) != lock_identity_fields(expected_lock):
-            return RuntimeCleanupFailure(lock_result.path, "ownership_changed", "运行时锁归属已变化，已保留当前实例文件。")
+            return RuntimeCleanupFailure(
+                lock_result.path, "ownership_unavailable", lock_result.reason or lock_result.error
+            )
+        if expected_lock is None or lock_identity_fields(
+            cast(Dict[str, Any], lock_result.payload)
+        ) != lock_identity_fields(expected_lock):
+            return RuntimeCleanupFailure(
+                lock_result.path, "ownership_changed", "运行时锁归属已变化，已保留当前实例文件。"
+            )
     contract_result = read_runtime_contract_result_from_state_dir(log_dir)
     if contract_result.status != CONTRACT_STATUS_MISSING:
         if not contract_result.ok:
-            return RuntimeCleanupFailure(contract_result.path, "ownership_unavailable", contract_result.reason or contract_result.error)
-        if expected_contract is None or not contracts_match(cast(Dict[str, Any], contract_result.payload), expected_contract):
-            return RuntimeCleanupFailure(contract_result.path, "ownership_changed", "运行时契约归属已变化，已保留当前实例文件。")
-    if expected_lock is None and expected_contract is None and any(os.path.lexists(path) for path in _cleanup_paths(log_dir)):
-        return RuntimeCleanupFailure(runtime_lock_path(log_dir), "ownership_unavailable", "缺少原实例身份，已保留运行时文件。")
+            return RuntimeCleanupFailure(
+                contract_result.path, "ownership_unavailable", contract_result.reason or contract_result.error
+            )
+        if expected_contract is None or not contracts_match(
+            cast(Dict[str, Any], contract_result.payload), expected_contract
+        ):
+            return RuntimeCleanupFailure(
+                contract_result.path, "ownership_changed", "运行时契约归属已变化，已保留当前实例文件。"
+            )
+    if (
+        expected_lock is None
+        and expected_contract is None
+        and any(os.path.lexists(path) for path in _cleanup_paths(log_dir))
+    ):
+        return RuntimeCleanupFailure(
+            runtime_lock_path(log_dir), "ownership_unavailable", "缺少原实例身份，已保留运行时文件。"
+        )
     return None
 
 
@@ -141,7 +161,9 @@ def _runtime_contract_log_dirs_result(
             source_label="data_dirs.log_dir",
         )
     elif data_dirs:
-        failures.append(RuntimeCleanupFailure(path=contract_path, reason="mirror_dirs_invalid", error="data_dirs_not_object"))
+        failures.append(
+            RuntimeCleanupFailure(path=contract_path, reason="mirror_dirs_invalid", error="data_dirs_not_object")
+        )
     return tuple(log_dirs), tuple(failures)
 
 

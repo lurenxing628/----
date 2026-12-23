@@ -17,10 +17,21 @@ def _corrupt_receipt() -> NoReturn:
 
 class WorkbenchCommandRepository(BaseRepository):
     def get(self, request_key: str) -> Optional[Dict[str, Any]]:
-        return self.fetchone("SELECT receipt_ref, action, context_ref, input_json, outcome_json FROM WorkbenchCommandReceipts WHERE request_key = ?", (request_key,))
+        return self.fetchone(
+            "SELECT receipt_ref, action, context_ref, input_json, outcome_json FROM WorkbenchCommandReceipts WHERE request_key = ?",
+            (request_key,),
+        )
 
-    def insert(self, *, request_key: str, receipt_ref: str, action: str, context_ref: str,
-               input_json: str, outcome: WorkbenchCommandOutcome) -> Tuple[Dict[str, Any], str]:
+    def insert(
+        self,
+        *,
+        request_key: str,
+        receipt_ref: str,
+        action: str,
+        context_ref: str,
+        input_json: str,
+        outcome: WorkbenchCommandOutcome,
+    ) -> Tuple[Dict[str, Any], str]:
         # 回执原样存下首发响应：同一操作编号重放读回的就是这一份。
         payload = outcome.payload()
         row = self.execute(
@@ -35,7 +46,10 @@ class WorkbenchCommandRepository(BaseRepository):
 
     def public_result(self, row: Dict[str, Any]) -> Dict[str, Any]:
         data = read_stored_json(row["outcome_json"], dict)
-        if not (set(data) == {"result", "data", "warnings"} and data["result"] in COMMAND_OUTCOME_RESULTS
-                and type(data["warnings"]) is list):
+        if not (
+            set(data) == {"result", "data", "warnings"}
+            and data["result"] in COMMAND_OUTCOME_RESULTS
+            and type(data["warnings"]) is list
+        ):
             _corrupt_receipt()
         return {"ok": True, **data, "receipt_ref": row["receipt_ref"], "replayed": True}

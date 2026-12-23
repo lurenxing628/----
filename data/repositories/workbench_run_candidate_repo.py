@@ -27,32 +27,44 @@ def _task_window_overlap_sql(prefix: str = "") -> str:
 class WorkbenchRunCandidateRepository(BaseRepository):
     def job_head(self, run_ref: str) -> Optional[Tuple[Any, ...]]:
         """(run_ref,state,accepted_at,finished_at)，不读取生产归档。"""
-        row = self.execute("""SELECT run_ref,state,accepted_at,finished_at
-            FROM WorkbenchRunJobs WHERE run_ref=?""", (run_ref,)).fetchone()
+        row = self.execute(
+            """SELECT run_ref,state,accepted_at,finished_at
+            FROM WorkbenchRunJobs WHERE run_ref=?""",
+            (run_ref,),
+        ).fetchone()
         return tuple(row) if row is not None else None
 
     def receipt_state_and_result(self, run_ref: str) -> Optional[Tuple[Any, ...]]:
-        row = self.execute("SELECT state,result_json,length(CAST(result_json AS BLOB)) "
-                           "FROM WorkbenchRunReceipts WHERE run_ref=?",
-                           (run_ref,)).fetchone()
+        row = self.execute(
+            "SELECT state,result_json,length(CAST(result_json AS BLOB)) FROM WorkbenchRunReceipts WHERE run_ref=?",
+            (run_ref,),
+        ).fetchone()
         return tuple(row) if row is not None else None
 
     def candidate_manifest_rows(self, run_ref: str, limit: int) -> Iterator[Tuple[Any, ...]]:
         """候选标量清单和 artifact 字节数（不读 artifact_json 正文），按 sequence 有界逐行读取。"""
-        rows = self.execute("""SELECT candidate_ref,run_ref,task_count,sequence,strategy_role,
+        rows = self.execute(
+            """SELECT candidate_ref,run_ref,task_count,sequence,strategy_role,
             length(CAST(artifact_json AS BLOB)) FROM WorkbenchRunCandidates
-            WHERE run_ref=? ORDER BY sequence LIMIT ?""", (run_ref, limit))
+            WHERE run_ref=? ORDER BY sequence LIMIT ?""",
+            (run_ref, limit),
+        )
         return (tuple(row) for row in rows)
 
     def candidate_row(self, candidate_ref: str) -> Optional[Tuple[Any, ...]]:
         """只取这份永久候选的原件与字节数。"""
-        row = self.execute("""SELECT candidate_ref,run_ref,task_count,sequence,artifact_json,
+        row = self.execute(
+            """SELECT candidate_ref,run_ref,task_count,sequence,artifact_json,
             length(CAST(artifact_json AS BLOB)),strategy_role FROM WorkbenchRunCandidates
-            WHERE candidate_ref=?""", (candidate_ref,)).fetchone()
+            WHERE candidate_ref=?""",
+            (candidate_ref,),
+        ).fetchone()
         return tuple(row) if row is not None else None
 
     def candidate_run_ref(self, candidate_ref: str) -> Optional[str]:
-        row = self.execute("SELECT run_ref FROM WorkbenchRunCandidates WHERE candidate_ref=?", (candidate_ref,)).fetchone()
+        row = self.execute(
+            "SELECT run_ref FROM WorkbenchRunCandidates WHERE candidate_ref=?", (candidate_ref,)
+        ).fetchone()
         return row[0] if row is not None else None
 
     def candidate_identity(self, candidate_ref: str, max_bytes: int):
@@ -156,8 +168,7 @@ class WorkbenchRunCandidateRepository(BaseRepository):
             start_us, end_us = window.bounds_us
             if extra_operation_refs:
                 where_sql = (
-                    f"WHERE ({_task_window_overlap_sql('t.')} "
-                    "OR t.operation_ref IN (SELECT value FROM json_each(?)))"
+                    f"WHERE ({_task_window_overlap_sql('t.')} OR t.operation_ref IN (SELECT value FROM json_each(?)))"
                 )
                 params = (*params, end_us, start_us, start_us, end_us, json.dumps(list(extra_operation_refs)))
             else:

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Preserve Git's complete pre-push stdin through the standard pre-commit hook."""
+
 from __future__ import annotations
 
 import os

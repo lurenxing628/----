@@ -21,16 +21,24 @@ def preflight(client: SampleClient, value: Dict[str, Any]) -> Dict[str, Any]:
     without a blocker."""
     data = client.post(BASE + "/scheduling/preflight", value)["data"]
     counts = data["counts"]
-    require(data["blockers"] == [] and data["ready_to_schedule"] is True,
-            "排产检查有阻断：{}".format(json.dumps(data["blockers"], ensure_ascii=False)))
+    require(
+        data["blockers"] == [] and data["ready_to_schedule"] is True,
+        "排产检查有阻断：{}".format(json.dumps(data["blockers"], ensure_ascii=False)),
+    )
     batches = set(value["batch_refs"]) | set(data["chassis_batch_refs"])
-    require(counts["selected_batches"] == len(data["included_batches"]) == len(batches)
-            and {row["batch_ref"] for row in data["included_batches"]} == set(data["effective_batch_refs"]) == batches,
-            f"排产检查纳入的批次与所选批次加在用底盘对不上：{counts}")
-    require(counts["selected_tasks"] == len(data["tasks"]) == len({row["operation_ref"] for row in data["tasks"]})
-            == counts["eligible_tasks"] + counts["protected_tasks"]
-            and counts["blocked_tasks"] == counts["skipped_tasks"] == 0,
-            f"排产检查的工序计数不自洽：{counts}")
+    require(
+        counts["selected_batches"] == len(data["included_batches"]) == len(batches)
+        and {row["batch_ref"] for row in data["included_batches"]} == set(data["effective_batch_refs"]) == batches,
+        f"排产检查纳入的批次与所选批次加在用底盘对不上：{counts}",
+    )
+    require(
+        counts["selected_tasks"]
+        == len(data["tasks"])
+        == len({row["operation_ref"] for row in data["tasks"]})
+        == counts["eligible_tasks"] + counts["protected_tasks"]
+        and counts["blocked_tasks"] == counts["skipped_tasks"] == 0,
+        f"排产检查的工序计数不自洽：{counts}",
+    )
     return data
 
 
@@ -38,11 +46,15 @@ def solve(client: SampleClient, input_ref: str) -> Dict[str, Any]:
     """Accept one run of the checked ``input_ref`` and poll it to its end; the worker solves it with ``CMD_SOLVE``."""
     preview = client.post(BASE + "/scheduling/runs/preview", {"input_ref": input_ref})["data"]
     context = preview["write_context"]
-    require(context["capabilities"]["scheduling.run"] is True,
-            "排产受理预览不允许开始：{}".format(json.dumps(context["blocked_reasons"], ensure_ascii=False)))
-    accepted = client.post(BASE + "/scheduling/runs", {"input_ref": input_ref, "write_token": context["write_token"],
-                                                       "request_key": request_key(client)},
-                           status=202)
+    require(
+        context["capabilities"]["scheduling.run"] is True,
+        "排产受理预览不允许开始：{}".format(json.dumps(context["blocked_reasons"], ensure_ascii=False)),
+    )
+    accepted = client.post(
+        BASE + "/scheduling/runs",
+        {"input_ref": input_ref, "write_token": context["write_token"], "request_key": request_key(client)},
+        status=202,
+    )
     path = BASE + "/scheduling/runs/" + accepted["run_ref"]
     deadline = time.monotonic() + _RUN_DEADLINE_SECONDS
     run = client.get(path)
@@ -61,15 +73,21 @@ def recommended(client: SampleClient, run_ref: str) -> Dict[str, Any]:
     require(recommendation["state"] == "available", f"决策工作区没有推荐方案：{recommendation}")
     candidate_ref = recommendation["candidate_ref"]
     card = next(row for row in decision["data"]["candidates"] if row["candidate_ref"] == candidate_ref)
-    require(card["status"] == "completed" and card["completeness"] == "complete",
-            f"推荐方案不是完整可行候选：{card}")
+    require(card["status"] == "completed" and card["completeness"] == "complete", f"推荐方案不是完整可行候选：{card}")
     workspace = client.document(BASE + "/scheduling/candidates/" + candidate_ref + "/workspace")
     data = workspace["data"]
-    require(data["tasks_complete"] is True and data["unplanned_operation_count"] == 0
-            and len(data["tasks"]) == data["task_count"] == card["task_count"],
-            "推荐方案工作区没有返回完整工序：{} / {}".format(data["task_count"], card["task_count"]))
-    return {"decision": decision, "candidate_ref": candidate_ref, "workspace": workspace,
-            "candidate_count": len(decision["data"]["candidates"])}
+    require(
+        data["tasks_complete"] is True
+        and data["unplanned_operation_count"] == 0
+        and len(data["tasks"]) == data["task_count"] == card["task_count"],
+        "推荐方案工作区没有返回完整工序：{} / {}".format(data["task_count"], card["task_count"]),
+    )
+    return {
+        "decision": decision,
+        "candidate_ref": candidate_ref,
+        "workspace": workspace,
+        "candidate_count": len(decision["data"]["candidates"]),
+    }
 
 
 def adopt_candidate(client: SampleClient, candidate_ref: str, reason: str) -> Dict[str, Any]:
@@ -77,8 +95,9 @@ def adopt_candidate(client: SampleClient, candidate_ref: str, reason: str) -> Di
     path = BASE + "/scheduling/candidates/" + candidate_ref
     preview = client.post(path + "/adopt-preview", {})["data"]
     require(preview["validation"]["can_adopt"] is True, "候选采用复核没有通过：{}".format(preview["validation"]))
-    receipt = client.command(path + "/adopt", preview["write_context"],
-                             {"reason": reason, "declared_operator": "动态现场闭环验收"})
+    receipt = client.command(
+        path + "/adopt", preview["write_context"], {"reason": reason, "declared_operator": "动态现场闭环验收"}
+    )
     require(receipt["result"] == "committed", f"候选采用没有提交：{receipt}")
     return receipt["data"]["official_plan"]
 
@@ -93,12 +112,18 @@ def formal_plan(client: SampleClient, plan_ref: str, expected: List[Dict[str, An
     document = read_formal(client, plan_ref, expected)
     data = document["data"]
     tasks = data["tasks"]
-    require(data["plan"]["plan_ref"] == plan_ref and data["plan"]["is_current_official"] is True
-            and data["tasks_complete"] is True,
-            "正式计划 {} 不是完整的当前正式计划：{}".format(plan_ref, data["plan"]))
-    require(len(expected) == len(tasks) == data["task_count"] and _intervals(tasks) == _intervals(expected),
-            "正式计划 {} 的工序或起止与采用的方案不一致：{} / {} / {}".format(
-                plan_ref, len(expected), len(tasks), data["task_count"]))
+    require(
+        data["plan"]["plan_ref"] == plan_ref
+        and data["plan"]["is_current_official"] is True
+        and data["tasks_complete"] is True,
+        "正式计划 {} 不是完整的当前正式计划：{}".format(plan_ref, data["plan"]),
+    )
+    require(
+        len(expected) == len(tasks) == data["task_count"] and _intervals(tasks) == _intervals(expected),
+        "正式计划 {} 的工序或起止与采用的方案不一致：{} / {} / {}".format(
+            plan_ref, len(expected), len(tasks), data["task_count"]
+        ),
+    )
     return document
 
 
@@ -112,4 +137,3 @@ def entity_rows(client: SampleClient, kind: str) -> List[Dict[str, Any]]:
         pages = data["page"]["pages"]
         page += 1
     return rows
-

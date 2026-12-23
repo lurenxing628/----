@@ -63,7 +63,9 @@ def _run_template_db(tmp_path_factory):
         conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O1','M1')")
         conn.execute("INSERT INTO Parts(part_no,part_name) VALUES ('P1','Original part')")
         for key, value in default_snapshot_values().items():
-            conn.execute("INSERT OR REPLACE INTO ScheduleConfig(config_key,config_value) VALUES (?,?)", (key, str(value)))
+            conn.execute(
+                "INSERT OR REPLACE INTO ScheduleConfig(config_key,config_value) VALUES (?,?)", (key, str(value))
+            )
         case: Any = JobCase(conn)
         case.batch("B1")
         case.operation()
@@ -102,19 +104,31 @@ def _require_missing_material(case, batch_id: str, op_id: int) -> None:
     case.conn.commit()
     with TransactionManager(case.conn).transaction():
         bref = case.ref("batch", batch_id)
-        scope = BatchFactScope(BatchFacts(case.conn, material_day=date.today().isoformat()), command=True,
-                               mode="single_instance", target_ref=bref)
-        WorkbenchBatchMaterialService(case.conn).apply_normalized(scope, bref, normalize_material_changes({
-            "removed_keys": [],
-            "rows": [{
-                "row_key": None,
-                "material_ref": case.ref("material", "STEEL"),
-                "required_quantity": 3,
-                "available_quantity": 0,
-                "operation_ref": _op_ref(case.conn, op_id),
-                "arrivals": [],
-            }],
-        }))
+        scope = BatchFactScope(
+            BatchFacts(case.conn, material_day=date.today().isoformat()),
+            command=True,
+            mode="single_instance",
+            target_ref=bref,
+        )
+        WorkbenchBatchMaterialService(case.conn).apply_normalized(
+            scope,
+            bref,
+            normalize_material_changes(
+                {
+                    "removed_keys": [],
+                    "rows": [
+                        {
+                            "row_key": None,
+                            "material_ref": case.ref("material", "STEEL"),
+                            "required_quantity": 3,
+                            "available_quantity": 0,
+                            "operation_ref": _op_ref(case.conn, op_id),
+                            "arrivals": [],
+                        }
+                    ],
+                }
+            ),
+        )
 
 
 def test_multi_objective_decision_summary_full_details_and_exports_align(run_case):

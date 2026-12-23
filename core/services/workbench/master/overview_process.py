@@ -42,8 +42,14 @@ def add_process(graph: MasterOverviewGraph):
         active = [op for op in operations if op["status"] == "active"]
         graph.field(part, "有效模板工序数", len(active), "PartOperations.status=active")
         if not active:
-            graph.issue(part, "part.route_missing", "零件无有效模板工序", "请为该零件录入并保存工艺路线。",
-                        stage="route", action="录入或核对路线")
+            graph.issue(
+                part,
+                "part.route_missing",
+                "零件无有效模板工序",
+                "请为该零件录入并保存工艺路线。",
+                stage="route",
+                action="录入或核对路线",
+            )
         if operations or isinstance(row["route_raw"], str) and row["route_raw"].strip():
             name = row["part_name"] if isinstance(row["part_name"], str) and row["part_name"].strip() else key
             route = graph.add("route", key, key, name + " · 工艺路线")
@@ -67,8 +73,7 @@ def _workflow_confirmation(graph: MasterOverviewGraph, route, workflow):
     labels = {"route": "路线", "source": "归属", "hours": "工时"}
     for stage, label in labels.items():
         ready = workflow[stage]["state"] == "confirmed"
-        graph.field(route, label + "状态", "已齐" if ready else "待补",
-                    "Parts." + stage + "_confirmed_at", valid=ready)
+        graph.field(route, label + "状态", "已齐" if ready else "待补", "Parts." + stage + "_confirmed_at", valid=ready)
     if not workflow["ready"]:
         stage = workflow["stage"]
         message, action = {
@@ -76,8 +81,7 @@ def _workflow_confirmation(graph: MasterOverviewGraph, route, workflow):
             "source": ("请补齐并保存工序归属，完成后再填写工时定额。", "补齐工序归属"),
             "hours": ("请填写并保存工时定额。", "填写工时定额"),
         }[stage]
-        graph.issue(route, "workflow.pending", "工艺资料尚未齐全",
-                    message, stage=stage, action=action)
+        graph.issue(route, "workflow.pending", "工艺资料尚未齐全", message, stage=stage, action=action)
 
 
 def _operation(graph: MasterOverviewGraph, route, op, ref, sources):
@@ -85,14 +89,27 @@ def _operation(graph: MasterOverviewGraph, route, op, ref, sources):
     source = op["source"]
     # 校验与展示共用外协诊断已索引好的同一份原组。
     group = sources.group_of(op)
+
     def issue(rule, title, evidence, stage="source"):
         graph.issue(route, rule, title, prefix + "；" + evidence, stage=stage, operation_ref=ref)
+
     # 归属为空表示还没确认（工种未登记时路线确认写空），显示为未填写。
     graph.field(route, prefix + "归属", None if source is None else SOURCE_TYPE_LABELS[source], "PartOperations.source")
-    graph.related(route, "opType", op["op_type_id"], "工序使用工种", "PartOperations.op_type_id", "使用它的路线", required=True, operation_ref=ref, stage="source")
+    graph.related(
+        route,
+        "opType",
+        op["op_type_id"],
+        "工序使用工种",
+        "PartOperations.op_type_id",
+        "使用它的路线",
+        required=True,
+        operation_ref=ref,
+        stage="source",
+    )
     kind = graph.facts.index("OpTypes", "op_type_id").get(op["op_type_id"])
-    errors = sources.issues(op, type_name=kind["name"] if kind else None, category=kind["category"] if kind else None,
-                            group=group)
+    errors = sources.issues(
+        op, type_name=kind["name"] if kind else None, category=kind["category"] if kind else None, group=group
+    )
     for code in errors:
         # Required relation reads above/below already display missing types and suppliers.
         if code not in ("type_missing", "supplier_missing"):
@@ -102,21 +119,44 @@ def _operation(graph: MasterOverviewGraph, route, op, ref, sources):
         for key, column, label in (("setup_hours", "setup_us", "换型工时"), ("unit_hours", "unit_us", "单件工时")):
             value = op[column]
             valid = value is not None
-            graph.field(route, prefix + label + "（小时）", None if value is None else us_to_hours(value),
-                        "PartOperations." + column, valid=valid)
+            graph.field(
+                route,
+                prefix + label + "（小时）",
+                None if value is None else us_to_hours(value),
+                "PartOperations." + column,
+                valid=valid,
+            )
             if not valid:
-                issue("operation." + key, label + "未填写",
-                      label + "填的是" + text(value) + "，要填 0 或大于 0 的数字。", "hours")
+                issue(
+                    "operation." + key,
+                    label + "未填写",
+                    label + "填的是" + text(value) + "，要填 0 或大于 0 的数字。",
+                    "hours",
+                )
     if source == "external":
         _external(graph, route, op, ref, group, prefix, issue)
 
 
 def _external(graph: MasterOverviewGraph, route, op, ref, group, prefix, issue):
     cycle = None if op["ext_us"] is None else us_to_days(op["ext_us"])
-    graph.related(route, "supplier", op["supplier_id"], "工序供应商", "PartOperations.supplier_id", "使用它的路线", required=True, operation_ref=ref, stage="source")
+    graph.related(
+        route,
+        "supplier",
+        op["supplier_id"],
+        "工序供应商",
+        "PartOperations.supplier_id",
+        "使用它的路线",
+        required=True,
+        operation_ref=ref,
+        stage="source",
+    )
     if group is not None:
-        graph.field(route, prefix + "外协组周期算法", MERGE_MODE_LABELS[group["merge_mode"]], "ExternalGroups.merge_mode")
-        graph.related(route, "supplier", group["supplier_id"], "外协组供应商", "ExternalGroups.supplier_id", "使用它的路线")
+        graph.field(
+            route, prefix + "外协组周期算法", MERGE_MODE_LABELS[group["merge_mode"]], "ExternalGroups.merge_mode"
+        )
+        graph.related(
+            route, "supplier", group["supplier_id"], "外协组供应商", "ExternalGroups.supplier_id", "使用它的路线"
+        )
         if group["merge_mode"] == "merged":
             # ExternalGroups 的 CHECK 保证 merge_mode='merged' 时 total_us 非空且合法。
             graph.field(route, prefix + "整组周期（天）", us_to_days(group["total_us"]), "ExternalGroups.total_us")

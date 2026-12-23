@@ -91,8 +91,13 @@ def _day_keys(first: date, count: int) -> List[str]:
     return [(first + timedelta(days=offset)).isoformat() for offset in range(count)]
 
 
-def _policy_days(defaults: CalendarDefaultsSnapshot, rows: Mapping[str, Mapping[str, Any]], dates: Collection[str], *,
-                 periods: PeriodFactsCache) -> Dict[str, GlobalDay]:
+def _policy_days(
+    defaults: CalendarDefaultsSnapshot,
+    rows: Mapping[str, Mapping[str, Any]],
+    dates: Collection[str],
+    *,
+    periods: PeriodFactsCache,
+) -> Dict[str, GlobalDay]:
     """``dates`` 首末日之间逐日的全局策略日（按 ISO 日期，``rows`` 是这时的全局日历行，一次日历日查询）；
     没有日期就不调内核。"""
     if not dates:
@@ -207,7 +212,8 @@ class WorkbenchCalendarService:
         """在调用方的读事务里读出 [start_date, end_date] 的原始日历事实，读事务内不做计算。"""
         first = date.fromisoformat(start_date)
         return CalendarReading(
-            first, (date.fromisoformat(end_date) - first).days + 1,
+            first,
+            (date.fromisoformat(end_date) - first).days + 1,
             self.range_states(start_date, end_date),
             WorkbenchCalendarDefaultsService(self.conn).snapshot(),
             read_holiday_efficiency_value(self.conn, self.logger),
@@ -227,16 +233,24 @@ class WorkbenchCalendarService:
         日历文件逐日核对和写入只用这一份；页面与范围预览另在 ``_snapshot`` 里补默认时段和生效投影。"""
         state = states.get(day, {"row": None, "identity": None, "history": []})
         identity = state["identity"]
-        return {"date": day, "explicit": state["row"] is not None,
-                "calendar_ref": identity["ref"] if identity else None,
-                "revision": identity["revision"] if identity else None, **state}
+        return {
+            "date": day,
+            "explicit": state["row"] is not None,
+            "calendar_ref": identity["ref"] if identity else None,
+            "revision": identity["revision"] if identity else None,
+            **state,
+        }
 
     @classmethod
-    def _snapshot(cls, day: str, states: Dict[str, Dict[str, Any]], *, defaults: CalendarDefaultsSnapshot,
-                  entry: GlobalDay) -> Dict[str, Any]:
+    def _snapshot(
+        cls, day: str, states: Dict[str, Dict[str, Any]], *, defaults: CalendarDefaultsSnapshot, entry: GlobalDay
+    ) -> Dict[str, Any]:
         """``entry`` 是这一天按 ``states`` 的行（或领域默认）取回的全局策略日。"""
-        return {**cls.stored_day(day, states), "default_periods": defaults.facts.period_dicts(),
-                "effective": effective_day(entry)}
+        return {
+            **cls.stored_day(day, states),
+            "default_periods": defaults.facts.period_dicts(),
+            "effective": effective_day(entry),
+        }
 
     def day_state(self, facts: CalendarDayFacts, day: str) -> Dict[str, Any]:
         """Private full guard state, not public DTO: raw row, ref/revision, tombstones and effective projection.
@@ -247,8 +261,9 @@ class WorkbenchCalendarService:
         """
         return self._snapshot(day, facts.states, defaults=facts.defaults, entry=facts.days[day])
 
-    def prepare_day(self, action: str, normalized_input: Dict[str, Any], facts: CalendarDayFacts,
-                    before: Dict[str, Any]) -> PreparedDays:
+    def prepare_day(
+        self, action: str, normalized_input: Dict[str, Any], facts: CalendarDayFacts, before: Dict[str, Any]
+    ) -> PreparedDays:
         """单日保存或清除在读事务外定型的写入与回执；``action`` 是路由注册的单日动作（upsert/delete），入参已经 ``normalize()`` 准入。"""
         if action != "upsert":
             return _plan_days([(before, None, None)])
@@ -277,7 +292,9 @@ class WorkbenchCalendarService:
         following = (last + timedelta(days=1)).isoformat()
         rows = self._query.calendar_rows(following, following)
         return CalendarMonthReading(
-            year, month, self.range_states(first.isoformat(), last.isoformat()),
+            year,
+            month,
+            self.range_states(first.isoformat(), last.isoformat()),
             WorkbenchCalendarDefaultsService(self.conn).snapshot(),
             rows[0] if rows else None,
         )
@@ -300,12 +317,26 @@ class WorkbenchCalendarService:
         for offset, entry in enumerate(entries):
             day = first + timedelta(days=offset)
             snapshot = self._snapshot(day.isoformat(), reading.states, defaults=reading.defaults, entry=entry)
-            days.append({**snapshot, "day": day.day, "weekday": day.weekday(),
-                         "is_weekend": day.weekday() >= 5, "is_today": day == as_of.date()})
-        return {"year": year, "month": month, "as_of": as_of.isoformat(timespec="seconds"),
-                "time_basis": "factory_local", "days": days,
-                "previous_month": self._adjacent(year, month, -1), "next_month": self._adjacent(year, month, 1),
-                "default_periods": reading.defaults.facts.period_dicts(), "stats": month_stats(days, entries, owned)}
+            days.append(
+                {
+                    **snapshot,
+                    "day": day.day,
+                    "weekday": day.weekday(),
+                    "is_weekend": day.weekday() >= 5,
+                    "is_today": day == as_of.date(),
+                }
+            )
+        return {
+            "year": year,
+            "month": month,
+            "as_of": as_of.isoformat(timespec="seconds"),
+            "time_basis": "factory_local",
+            "days": days,
+            "previous_month": self._adjacent(year, month, -1),
+            "next_month": self._adjacent(year, month, 1),
+            "default_periods": reading.defaults.facts.period_dicts(),
+            "stats": month_stats(days, entries, owned),
+        }
 
     @staticmethod
     def _adjacent(year: int, month: int, delta: int) -> Dict[str, int]:
@@ -376,8 +407,10 @@ class WorkbenchCalendarService:
         """写锁内落库，只为这次新建的日子点查一次触发器生成的永久编号，补进逐日回执。"""
         self.write_days(prepared.upserts, prepared.deletes)
         refs = self._query.created_refs("calendar", prepared.created) if prepared.created else {}
-        return [{**day, "calendar_ref": refs[day["date"]]} if day["date"] in prepared.created else day
-                for day in prepared.days]
+        return [
+            {**day, "calendar_ref": refs[day["date"]]} if day["date"] in prepared.created else day
+            for day in prepared.days
+        ]
 
     def _preview_days(
         self,
@@ -421,7 +454,9 @@ class WorkbenchCalendarService:
                 "effective": before["effective"] if row == before["row"] else effective_day(after_days[day]),
             }
             if expected is not None and after != expected.days[index]["after"]:
-                raise WorkbenchCommandRejected("snapshot_stale", "范围里的日历或命中的日期已经变了，请重新点「预览变更」。")
+                raise WorkbenchCommandRejected(
+                    "snapshot_stale", "范围里的日历或命中的日期已经变了，请重新点「预览变更」。"
+                )
             calendars.append(model)
             days.append({"date": day, "before": before, "after": after})
         return {"dates": dates, "days": days, "calendars": calendars}
@@ -461,8 +496,9 @@ class WorkbenchCalendarService:
         current = self._preview_days(
             preview.request, proposed_fields=preview.proposed_fields, facts=facts, expected=preview
         )
-        changes = [(item["before"], model, item["after"]["row"])
-                   for item, model in zip(current["days"], current["calendars"])]
+        changes = [
+            (item["before"], model, item["after"]["row"]) for item, model in zip(current["days"], current["calendars"])
+        ]
         return _plan_days(changes), stamp
 
     def write_range(self, prepared: PreparedDays) -> WorkbenchCommandOutcome:

@@ -224,15 +224,20 @@ def _scope_operation(
     else:
         machine = resource(facts, "machine", row.machine_id)
         operator = resource(facts, "operator", row.operator_id)
-    if scope.resource_ref and not _resource_selected(
-        scope, row.source, machine["ref"], operator["ref"], all_reports
-    ):
+    if scope.resource_ref and not _resource_selected(scope, row.source, machine["ref"], operator["ref"], all_reports):
         return None
     operation_gaps, report_gaps = _partition_gaps(projection)
     completeness = scoped_completeness(operation_gaps, report_gaps, matched)
     operation = _build_operation(
-        row, projection, batch, op_label, machine, operator, as_of,
-        reports=matched, completeness=completeness,
+        row,
+        projection,
+        batch,
+        op_label,
+        machine,
+        operator,
+        as_of,
+        reports=matched,
+        completeness=completeness,
     )
     if not focus_matches(scope.focus, operation, completeness.data_quality):
         return None
@@ -269,8 +274,13 @@ def display_operation(
             refs = list(dict.fromkeys(ref for ref in raw_refs if ref is not None))
             resolved = [actual_resource(directory, kind, ref) for ref in refs]
             actual = resolved[0] if len(resolved) == 1 else actual_resource(directory, kind, None)
-        operation.update({"actual_" + kind + "_ref": actual["ref"], "actual_" + kind + "_refs": refs,
-            "actual_" + kind + "_label": " / ".join(item["label"] for item in resolved) or actual["label"]})
+        operation.update(
+            {
+                "actual_" + kind + "_ref": actual["ref"],
+                "actual_" + kind + "_refs": refs,
+                "actual_" + kind + "_label": " / ".join(item["label"] for item in resolved) or actual["label"],
+            }
+        )
 
 
 def project_cohort(facts, as_of: datetime) -> List[ScopedOperation]:
@@ -388,8 +398,10 @@ def project_resource_topic(
 def project_export_rows(operations, plan_rows: Sequence[ReportPlanRow]):
     """正式执行复盘 XLSX 的整行标签：只给导出命中的工序，按它们的计划行现算。"""
     by_operation = {row.operation_ref: row for row in plan_rows}
-    return [export_labels(planned_review_labels(by_operation[operation["operation_ref"]]), operation)
-            for operation in operations]
+    return [
+        export_labels(planned_review_labels(by_operation[operation["operation_ref"]]), operation)
+        for operation in operations
+    ]
 
 
 def project_detail(facts, as_of: datetime):
@@ -406,4 +418,6 @@ def project_detail(facts, as_of: datetime):
                 "operation": entry.operation,
                 "records": project_records(entry.operation, directory, entry.reports, entry.report_gaps),
             }
-    raise WorkbenchCommandRejected("entity_not_found", "这道工序不在当前筛选结果里，详情没有打开。请调整筛选条件后重新点这一行。", 404)
+    raise WorkbenchCommandRejected(
+        "entity_not_found", "这道工序不在当前筛选结果里，详情没有打开。请调整筛选条件后重新点这一行。", 404
+    )

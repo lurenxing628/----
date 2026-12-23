@@ -66,6 +66,7 @@ from .input_execution import ExecutionGuardState
 if TYPE_CHECKING:
     from .input import PreparedBusinessInput
 
+
 def unproven_release(guard: Any, row: Any) -> bool:
     """``row`` 的设备或人员在排产起日之后有起止不成区间的历史报工，无法证明何时可用。"""
     return row.machine_id in guard.unproven_machine_ids or row.operator_id in guard.unproven_operator_ids
@@ -123,7 +124,9 @@ class AdoptionVerdicts:
             _encode_row(queries, business, checks, ops, dispositions, row) for row in parsed.rows
         )
         planned_qual = any(query.kind == QUAL_PLANNED for query in queries.qual)
-        response = _run(business, checks.catalogs, queries, **qualification_fields(checks, frame, planned_qual=planned_qual))
+        response = _run(
+            business, checks.catalogs, queries, **qualification_fields(checks, frame, planned_qual=planned_qual)
+        )
         self._qual = [False] * len(queries.qual)
         for violation in response.qual_violations:
             self._qual[violation.query_idx] = True
@@ -215,17 +218,29 @@ class _Queries:
 
     def ask_qual(self, kind: int, work_type: Optional[str], row: ValidatedScheduleRow) -> int:
         frame = self.frame
-        self.qual.append(EvalQualQueryRow(
-            kind, *frame.work_type_ref(work_type), *frame.machine_ref(row.machine_id), *frame.operator_ref(row.operator_id)
-        ))
+        self.qual.append(
+            EvalQualQueryRow(
+                kind,
+                *frame.work_type_ref(work_type),
+                *frame.machine_ref(row.machine_id),
+                *frame.operator_ref(row.operator_id),
+            )
+        )
         return len(self.qual) - 1
 
     def ask_work(self, urgent: bool, row: ValidatedScheduleRow, start_us: int, end_us: int, work_us: int) -> int:
         """自制行 ``row``（起止 ``[start_us, end_us]``）从开工按本人日历推 ``work_us`` 有效工时（0 是点）。"""
         self.frame.forward_from(start_us)
-        return self._ask(EvalDurQueryRow(
-            DUR_SUBJECT_OPERATOR, urgent, self.frame.operators[cast(str, row.operator_id)], start_us, end_us, work_us,
-        ))
+        return self._ask(
+            EvalDurQueryRow(
+                DUR_SUBJECT_OPERATOR,
+                urgent,
+                self.frame.operators[cast(str, row.operator_id)],
+                start_us,
+                end_us,
+                work_us,
+            )
+        )
 
     def ask_cycle(self, start_us: int, end_us: int, cycle_us: int) -> int:
         """外协行（起止 ``[start_us, end_us]``）的自然周期。"""
@@ -243,9 +258,15 @@ class _Queries:
     def plan(self, row: ValidatedScheduleRow, start_us: int, end_us: int) -> None:
         """非完工正时长自制行 ``row`` 的计划段，按两侧资源编一行。"""
         frame = self.frame
-        self._planned.append(EvalAdoptSegmentRow(
-            start_us, end_us, False, *frame.machine_ref(row.machine_id), *frame.operator_ref(row.operator_id),
-        ))
+        self._planned.append(
+            EvalAdoptSegmentRow(
+                start_us,
+                end_us,
+                False,
+                *frame.machine_ref(row.machine_id),
+                *frame.operator_ref(row.operator_id),
+            )
+        )
         self._planned_machines.add(row.machine_id)
         self._planned_operators.add(row.operator_id)
 
@@ -267,7 +288,9 @@ class _Queries:
         )
         history = [
             EvalAdoptSegmentRow(
-                datetime_to_us(start), datetime_to_us(end), True,
+                datetime_to_us(start),
+                datetime_to_us(end),
+                True,
                 *frame.machine_ref(machine_id if machine_id in machines else None),
                 *frame.operator_ref(operator_id if operator_id in operators else None),
             )
@@ -332,14 +355,25 @@ def _encode_row(
             downtime = queries.ask_downtime(span[0], start_us, end_us)
         if not (completed or continuation):
             if span is not None:
-                duration = queries.ask_work(urgent, row, start_us, end_us, slot_standard_us(op, batch, guard.execution_facts))
+                duration = queries.ask_work(
+                    urgent, row, start_us, end_us, slot_standard_us(op, batch, guard.execution_facts)
+                )
             elif not internal and not group_derived:
                 # 没设周期的外协新安排已由资料缺口（external_days_missing）拦下。
                 duration = queries.ask_cycle(
                     start_us, end_us, cast(int, external_cycle_us(op.ext_us, business.external_contexts[op.id]))
                 )
     return _Row(
-        row, batch, dispositions[row.op_id], completed, continuation, protected, gaps, qual, duration, downtime,
+        row,
+        batch,
+        dispositions[row.op_id],
+        completed,
+        continuation,
+        protected,
+        gaps,
+        qual,
+        duration,
+        downtime,
         point,
     )
 
@@ -364,12 +398,16 @@ def _point(
 
 
 def _run(
-    business: PreparedBusinessInput, catalogs: Mapping[str, Any], queries: _Queries, **fields: Any,
+    business: PreparedBusinessInput,
+    catalogs: Mapping[str, Any],
+    queries: _Queries,
+    **fields: Any,
 ) -> EvalResponse:
     """一次取齐本帧要的日历表（本帧按日历推算时）与停机表（有停机查询时），连同本帧的查询与占用段调内核。"""
     frame = queries.frame
     names = (
-        *(CAPTURE_CALENDAR_TABLES if frame.needs_work_calendar else ()), *(("MachineDowntimes",) if queries.downtimes else ()),
+        *(CAPTURE_CALENDAR_TABLES if frame.needs_work_calendar else ()),
+        *(("MachineDowntimes",) if queries.downtimes else ()),
     )
     tables = business.facts.captured_tables(names)
     return frame.run(

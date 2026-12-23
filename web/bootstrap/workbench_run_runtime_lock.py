@@ -22,12 +22,13 @@ def _read_owned(path, db_path):
     if result.payload is None:
         raise RunRuntimeOwnershipError("runtime_lock_" + result.status + ": " + path)
     payload = result.payload
-    if (payload["pid"] != os.getpid()
-            or payload.get("owner") != current_runtime_owner()
-            or normalize_runtime_db_path(payload.get("exe_path")) !=
-            normalize_runtime_db_path(current_process_executable())
-            or normalize_runtime_db_path(payload.get("db_path")) != db_path
-            or not payload.get("started_at")):
+    if (
+        payload["pid"] != os.getpid()
+        or payload.get("owner") != current_runtime_owner()
+        or normalize_runtime_db_path(payload.get("exe_path")) != normalize_runtime_db_path(current_process_executable())
+        or normalize_runtime_db_path(payload.get("db_path")) != db_path
+        or not payload.get("started_at")
+    ):
         raise RunRuntimeOwnershipError("runtime_lock_owner_mismatch: " + path)
     return _identity(payload)
 

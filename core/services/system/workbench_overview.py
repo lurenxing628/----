@@ -38,8 +38,7 @@ def _error(exc: Exception) -> Dict[str, str]:
 
 
 def _file_metadata(path: str) -> Dict[str, Any]:
-    result = {"status": "not_read", "filename": None, "size_bytes": None,
-              "modified_at": None, "error": None}
+    result = {"status": "not_read", "filename": None, "size_bytes": None, "modified_at": None, "error": None}
     if not path or path == ":memory:":
         return result
     result["filename"] = os.path.basename(path)
@@ -56,9 +55,15 @@ def _file_metadata(path: str) -> Dict[str, Any]:
 
 
 def _database(conn, path: str) -> Dict[str, Any]:
-    result = {"status": "not_read", "readable": None, "table_count": None,
-              "read_scope": "schema_metadata", "integrity_status": "not_checked",
-              "file": _file_metadata(path), "error": None}
+    result = {
+        "status": "not_read",
+        "readable": None,
+        "table_count": None,
+        "read_scope": "schema_metadata",
+        "integrity_status": "not_checked",
+        "file": _file_metadata(path),
+        "error": None,
+    }
     if conn is None:
         return result
     try:
@@ -74,14 +79,20 @@ def _matches_file(name: str, kind: str) -> bool:
     if kind == "backups":
         return name.startswith("aps_backup_") and name.endswith(".db")
     return name != SECRET_FILE_NAME and (
-        name.endswith(".log") or bool(ROTATED_LOG_RE.match(name))
-        or name in DIAGNOSTIC_EXTRA_FILES
+        name.endswith(".log") or bool(ROTATED_LOG_RE.match(name)) or name in DIAGNOSTIC_EXTRA_FILES
     )
 
 
 def _inventory(path: str, kind: str) -> Dict[str, Any]:
-    result = {"status": "not_read", "count": None, "known_count": None,
-              "files": [], "files_truncated": False, "issues": [], "error": None}
+    result = {
+        "status": "not_read",
+        "count": None,
+        "known_count": None,
+        "files": [],
+        "files_truncated": False,
+        "issues": [],
+        "error": None,
+    }
     if not path:
         return result
     try:
@@ -108,25 +119,31 @@ def _inventory(path: str, kind: str) -> Dict[str, Any]:
     result["issues"].sort(key=lambda item: item["filename"])
     result.update(
         status="partial" if result["issues"] else ("available" if files else "empty"),
-        count=None if result["issues"] else len(files), known_count=len(files),
-        files=files[:_FILE_LIMIT], files_truncated=len(files) > _FILE_LIMIT,
+        count=None if result["issues"] else len(files),
+        known_count=len(files),
+        files=files[:_FILE_LIMIT],
+        files_truncated=len(files) > _FILE_LIMIT,
     )
     return result
 
 
 def _logs(conn, path: str) -> Dict[str, Any]:
     result = _inventory(path, "logs")
-    result.update(files_state=result["status"], content_status="not_read", entry_count=None,
-                  operation_record_count=None, operation_records_state="not_read",
-                  operation_records_error=None)
+    result.update(
+        files_state=result["status"],
+        content_status="not_read",
+        entry_count=None,
+        operation_record_count=None,
+        operation_records_state="not_read",
+        operation_records_error=None,
+    )
     if conn is not None:
         try:
             count = int(OperationLogRepository(conn).count_all())
         except _READ_ERRORS as exc:
             result.update(operation_records_state="error", operation_records_error=_error(exc))
         else:
-            result.update(operation_record_count=count,
-                          operation_records_state="available" if count else "empty")
+            result.update(operation_record_count=count, operation_records_state="available" if count else "empty")
     file_state, record_state = result["files_state"], result["operation_records_state"]
     if record_state != "not_read":
         if file_state in ("available", "empty") and record_state in ("available", "empty"):
@@ -138,8 +155,15 @@ def _logs(conn, path: str) -> Dict[str, Any]:
 
 
 def _config(conn, backup_keep_days_default: int) -> Dict[str, Any]:
-    result = {"status": "not_read", "values": None, "stored_values": None, "defaulted_fields": None,
-              "stored_count": None, "writes_performed": False, "error": None}
+    result = {
+        "status": "not_read",
+        "values": None,
+        "stored_values": None,
+        "defaulted_fields": None,
+        "stored_count": None,
+        "writes_performed": False,
+        "error": None,
+    }
     if conn is None:
         return result
     try:
@@ -152,7 +176,8 @@ def _config(conn, backup_keep_days_default: int) -> Dict[str, Any]:
     result.update(
         status="available" if raw else "empty",
         values=values,
-        stored_values=raw, stored_count=len(raw),
+        stored_values=raw,
+        stored_count=len(raw),
         defaulted_fields=defaulted_fields,
     )
     return result
@@ -181,8 +206,14 @@ def _job_result(raw: Any, kind: str) -> Dict[str, Any]:
 
 
 def _maintenance_job(records, kind: str, *, error=None):
-    job = {"kind": kind, "status": "not_read", "last_run_time": None,
-           "last_run_time_status": "not_read", "result": None, "error": None}
+    job = {
+        "kind": kind,
+        "status": "not_read",
+        "last_run_time": None,
+        "last_run_time_status": "not_read",
+        "result": None,
+        "error": None,
+    }
     if error is not None:
         job.update(status="error", error=error)
         return job, False
@@ -195,9 +226,12 @@ def _maintenance_job(records, kind: str, *, error=None):
     parsed = parse_job_time(record.last_run_time)
     detail = _job_result(record.last_run_detail, kind)
     incomplete = parsed.state != "valid" or detail["status"] in ("invalid", "unknown", "not_recorded")
-    job.update(status="partial" if incomplete else "available",
-               last_run_time=parsed.value.isoformat() if parsed.value else None,
-               last_run_time_status=parsed.state, result=detail)
+    job.update(
+        status="partial" if incomplete else "available",
+        last_run_time=parsed.value.isoformat() if parsed.value else None,
+        last_run_time_status=parsed.state,
+        result=detail,
+    )
     return job, True
 
 
@@ -210,8 +244,7 @@ def _maintenance_state(states, count: int) -> str:
 
 
 def _maintenance(conn) -> Dict[str, Any]:
-    result = {"status": "not_read", "record_count": None, "known_record_count": None,
-              "jobs": [], "error": None}
+    result = {"status": "not_read", "record_count": None, "known_record_count": None, "jobs": [], "error": None}
     records, error = None, None
     if conn is not None:
         try:
@@ -235,8 +268,10 @@ def _maintenance(conn) -> Dict[str, Any]:
 def _present(section: Dict[str, Any], name: str) -> Dict[str, Any]:
     state = section.pop("status")
     messages = {
-        "available": "已读取本机信息。", "empty": "暂无对应记录或文件。",
-        "missing": "配置的目录不存在。", "not_read": "数据来源未提供，尚未读取。",
+        "available": "已读取本机信息。",
+        "empty": "暂无对应记录或文件。",
+        "missing": "配置的目录不存在。",
+        "not_read": "数据来源未提供，尚未读取。",
         "error": "读取失败，请查看错误详情。",
         "partial": "部分信息未能读取或存在异常，请核对详情。",
     }

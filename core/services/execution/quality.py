@@ -21,9 +21,16 @@ def operation_target(operation):
     gaps = []
     basis, target = target_quantity(operation["piece_id"], operation["batch_quantity"])
     if target is None:
-        gaps.append(gap("target_quantity_unknown", "这道工序的目标数量缺失或无效，系统算不出剩余数量，请核对批次数量。"))
+        gaps.append(
+            gap("target_quantity_unknown", "这道工序的目标数量缺失或无效，系统算不出剩余数量，请核对批次数量。")
+        )
     if not operation["identity_active"]:
-        gaps.append(gap("operation_retired", "这道工序已被删除，原来的报工记录仍留在旧工序上，不会自动转到同序号的新工序，请核对工艺。"))
+        gaps.append(
+            gap(
+                "operation_retired",
+                "这道工序已被删除，原来的报工记录仍留在旧工序上，不会自动转到同序号的新工序，请核对工艺。",
+            )
+        )
     return target, basis, gaps
 
 

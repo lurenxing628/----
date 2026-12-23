@@ -152,8 +152,7 @@ def capture_dashboard_material(
     (marking the category unavailable) while still evaluating active handled batches through the same
     ``load_material_batch_facts`` primitive used by detail and command reads."""
     over_limit = (
-        repo.count_rows("BatchMaterials") > MAX_FACT_ROWS
-        or repo.count_rows("BatchMaterialArrivals") > MAX_FACT_ROWS
+        repo.count_rows("BatchMaterials") > MAX_FACT_ROWS or repo.count_rows("BatchMaterialArrivals") > MAX_FACT_ROWS
     )
     if over_limit:
         handled_batches = [batch for batch in batches if batch["ref"] in handled_refs]
@@ -176,15 +175,12 @@ def capture_dashboard_material(
         if status != "yes" or batch["ref"] in handled_refs:
             selected.append((batch, diagnosis))
     referenced_ids = [
-        req["material_id"]
-        for batch, _diag in selected
-        for req in availability.requirements[batch["batch_id"]]
+        req["material_id"] for batch, _diag in selected for req in availability.requirements[batch["batch_id"]]
     ]
     mat_rows = repo.rows_in("Materials", "material_id", referenced_ids)
     by_material = {row["material_id"]: row for row in mat_rows}
     facts = tuple(
-        extract_material_batch_fact(batch, availability, diagnosis, by_material)
-        for batch, diagnosis in selected
+        extract_material_batch_fact(batch, availability, diagnosis, by_material) for batch, diagnosis in selected
     )
     return DashboardMaterialFacts(
         over_limit=False,
@@ -281,9 +277,7 @@ class DashboardFacts:
             )
         # 待排池按这份集合剔除当前正式计划在用底盘的批次（含整批待料）或已有报工的批次。
         if self._plan_batch_ids is not None:
-            self.raw["scheduled_or_reported_batch_ids"] = (
-                self._plan_batch_ids | self.repo.reported_active_batch_ids()
-            )
+            self.raw["scheduled_or_reported_batch_ids"] = self._plan_batch_ids | self.repo.reported_active_batch_ids()
         else:
             self.raw["scheduled_or_reported_batch_ids"] = frozenset()
         if include_candidates:
@@ -294,9 +288,7 @@ class DashboardFacts:
         """待排批次：不在当前正式计划在用底盘（含整批待料）且尚无报工的活跃批次，单快照算一次复用。"""
         if self._pending_batches is None:
             scheduled_or_reported = self.raw["scheduled_or_reported_batch_ids"]
-            self._pending_batches = [
-                row for row in self.raw["Batches"] if row["batch_id"] not in scheduled_or_reported
-            ]
+            self._pending_batches = [row for row in self.raw["Batches"] if row["batch_id"] not in scheduled_or_reported]
         return self._pending_batches
 
     def load_pending_materials(self, batches: Sequence[Mapping[str, Any]]) -> None:
@@ -405,9 +397,7 @@ class DashboardFacts:
         """装配在用任务的计划基准供报工评估，或只数它们供非执行视图计数；已退出在用的任务不评估。"""
         exited = self.exited_tasks
         if include_execution or include_planned_basis:
-            planned_rows, planned_tasks = resolve_planned_basis(
-                self.conn, version, plan_ref, task_rows, tasks
-            )
+            planned_rows, planned_tasks = resolve_planned_basis(self.conn, version, plan_ref, task_rows, tasks)
             if not exited:
                 self.planned_task_rows = planned_rows
                 self.planned_tasks = planned_tasks
@@ -477,9 +467,7 @@ class DashboardFacts:
         selected = context.calendar_selection(entry, scope)
         plan_machine_ids = [row["machine_id"] for row in original_rows if row["machine_id"] is not None]
         plan_machine_ids.extend(
-            identity.entity_key
-            for identity in self.occupancy.identities["machine"].values()
-            if identity.active
+            identity.entity_key for identity in self.occupancy.identities["machine"].values() if identity.active
         )
         win_start_us, win_end_us = selected.window.bounds_us
         self.raw["Machines"] = self.repo.rows_in("Machines", "machine_id", plan_machine_ids)
@@ -501,9 +489,7 @@ class DashboardFacts:
                 analysis_machines.setdefault(raw["machine_id"], (task["machine_ref"], raw["machine_label"]))
         for key, identity in self.occupancy.identities["machine"].items():
             if identity.active:
-                analysis_machines.setdefault(
-                    identity.entity_key, (identity.ref, self.occupancy.labels["machine", key])
-                )
+                analysis_machines.setdefault(identity.entity_key, (identity.ref, self.occupancy.labels["machine", key]))
         self.analysis_machines = analysis_machines
         self.downtime_total = self.repo.count_active_downtimes(tuple(self.analysis_machines))
         self._set_planned_basis(
@@ -587,8 +573,7 @@ class DashboardFacts:
         version = entry.version
         raw_row = context.repo.get_schedule_row_by_task_ref(version, task_ref)
         if raw_row is None or (
-            category_name == "downtime"
-            and (raw_row["source"] != "internal" or raw_row["basis_kind"] != "planned")
+            category_name == "downtime" and (raw_row["source"] != "internal" or raw_row["basis_kind"] != "planned")
         ):
             return
         # 已退出在用的任务不评估：它原有的处置按当前未评估列出。

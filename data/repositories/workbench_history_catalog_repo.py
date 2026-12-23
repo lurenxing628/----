@@ -235,9 +235,7 @@ class WorkbenchHistoryCatalogRepository(BaseRepository):
         cte_sql = _RUN_ORDINALS_CTE if need_runs else ""
         run_no_expr = "ro.run_no" if need_runs else "NULL"
         ro_join = (
-            "LEFT JOIN run_ordinals ro ON e.source_kind = 'run' AND ro.entry_ref = e.entry_ref"
-            if need_runs
-            else ""
+            "LEFT JOIN run_ordinals ro ON e.source_kind = 'run' AND ro.entry_ref = e.entry_ref" if need_runs else ""
         )
         sql = f"""
         {cte_sql}

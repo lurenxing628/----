@@ -1,6 +1,5 @@
 """File columns. Read-only columns are reference data, never written."""
 
-
 from core.models.enums import (
     MERGE_MODE_LABELS,
     MERGE_MODE_VALUES,
@@ -24,29 +23,58 @@ IMPORT_ROW_LIMIT = 2000
 WRITABLE = {
     "op_type": ("business_code", "label", "category", "default_merge_mode", "remark"),
     "machine": ("business_code", "label", "status", "group_code", "op_type_codes", "remark"),
-    "operator": ("business_code", "label", "status", "max_concurrent_machines", "skill_codes", "shift_profile_code", "remark"),
+    "operator": (
+        "business_code",
+        "label",
+        "status",
+        "max_concurrent_machines",
+        "skill_codes",
+        "shift_profile_code",
+        "remark",
+    ),
     "supplier": ("business_code", "label", "status", "default_days", "op_type_codes", "remark"),
 }
 READONLY = {
     "op_type": ("created_at",),
     "machine": ("category", "team_code", "machine_authorizations", "created_at", "updated_at"),
-    "operator": ("inactive_reason", "team_code", "skills_declared", "skill_details",
-                 "machine_authorizations", "created_at", "updated_at"),
+    "operator": (
+        "inactive_reason",
+        "team_code",
+        "skills_declared",
+        "skill_details",
+        "machine_authorizations",
+        "created_at",
+        "updated_at",
+    ),
     "supplier": ("inactive_reason", "created_at"),
 }
 #: 旧版导出里认得、不导入的列。v52 导出的设备、人员、供应商表里备注是只读参考列“备注（只读）”（旧文件里写的
 #: “未填写”不会变成备注，和“备注”同在时只认“备注”）；v54 删掉了工种的默认工时，v53 导出的工种表里
 #: “原默认工时（只读）”这一列同样认得、不导入。用户会拿旧导出回导，旧库不迁移。
-_RETIRED_HEADERS = {"op_type": {"原默认工时（只读）": None},
-                    **{kind: {"备注（只读）": None} for kind in ("machine", "operator", "supplier")}}
+_RETIRED_HEADERS = {
+    "op_type": {"原默认工时（只读）": None},
+    **{kind: {"备注（只读）": None} for kind in ("machine", "operator", "supplier")},
+}
 LABELS = {
-    "business_code": "编号", "label": "名称", "status": "状态", "max_concurrent_machines": "同时看机上限", "category": "归属或设备类别",
-    "default_merge_mode": "外协周期策略", "remark": "备注",
-    "group_code": "设备组编号", "skill_codes": "技能工种编号", "shift_profile_code": "班次编号",
-    "default_days": "默认周期", "op_type_codes": "外协工种编号",
-    "inactive_reason": "停用原因（只读）", "team_code": "原班组编号（只读）",
-    "skills_declared": "技能已声明（只读）", "skill_details": "原技能明细（只读）",
-    "machine_authorizations": "原设备授权（只读）", "created_at": "创建时间（只读）", "updated_at": "更新时间（只读）",
+    "business_code": "编号",
+    "label": "名称",
+    "status": "状态",
+    "max_concurrent_machines": "同时看机上限",
+    "category": "归属或设备类别",
+    "default_merge_mode": "外协周期策略",
+    "remark": "备注",
+    "group_code": "设备组编号",
+    "skill_codes": "技能工种编号",
+    "shift_profile_code": "班次编号",
+    "default_days": "默认周期",
+    "op_type_codes": "外协工种编号",
+    "inactive_reason": "停用原因（只读）",
+    "team_code": "原班组编号（只读）",
+    "skills_declared": "技能已声明（只读）",
+    "skill_details": "原技能明细（只读）",
+    "machine_authorizations": "原设备授权（只读）",
+    "created_at": "创建时间（只读）",
+    "updated_at": "更新时间（只读）",
 }
 MULTI_CODES = {"skill_codes", "op_type_codes"}
 #: 可写的数字列：导入按数字读、按数比较。只读列导出时由 resource/file_projection 写成页面同一格的写法，导入时不读值；
@@ -54,8 +82,14 @@ MULTI_CODES = {"skill_codes", "op_type_codes"}
 NUMERIC_FIELDS = {"default_days", "max_concurrent_machines"}
 NULLABLE = {"remark", "default_merge_mode", "group_code", "shift_profile_code"}
 RELATIONS = {
-    "machine": {"op_type_codes": ("op_type_refs", "op_type", "internal"), "group_code": ("group_ref", "machine_group", None)},
-    "operator": {"skill_codes": ("skill_refs", "op_type", "internal"), "shift_profile_code": ("shift_profile_ref", "shift_profile", None)},
+    "machine": {
+        "op_type_codes": ("op_type_refs", "op_type", "internal"),
+        "group_code": ("group_ref", "machine_group", None),
+    },
+    "operator": {
+        "skill_codes": ("skill_refs", "op_type", "internal"),
+        "shift_profile_code": ("shift_profile_ref", "shift_profile", None),
+    },
     "supplier": {"op_type_codes": ("op_type_refs", "op_type", "external")},
     "op_type": {},
 }
@@ -71,9 +105,15 @@ ENUM_CODES = {
     "supplier": {"status": PUBLIC_STATUS_VALUES["supplier"]},
 }
 #: 文件里的状态一律写通用叫法（“可用”），页面上的叫法见 PAGE_STATUS_LABELS。
-ENUM_LABELS = {"category": OP_TYPE_CATEGORY_LABELS, "default_merge_mode": MERGE_MODE_LABELS, "status": RESOURCE_STATUS_LABELS}
-ENUMS = {kind: {field: tuple(ENUM_LABELS[field][code] for code in codes)
-               for field, codes in fields.items()} for kind, fields in ENUM_CODES.items()}
+ENUM_LABELS = {
+    "category": OP_TYPE_CATEGORY_LABELS,
+    "default_merge_mode": MERGE_MODE_LABELS,
+    "status": RESOURCE_STATUS_LABELS,
+}
+ENUMS = {
+    kind: {field: tuple(ENUM_LABELS[field][code] for code in codes) for field, codes in fields.items()}
+    for kind, fields in ENUM_CODES.items()
+}
 #: 页面上人员显示「在岗」、供应商显示「启用」，和文件里的「可用」是同一个状态，导入两种叫法都认。
 #: 导出和下拉仍写「可用」：模板的填写说明和说明书里的列说明都由这份表描述生成，改叫法要连说明书一起改。
 PAGE_STATUS_LABELS = {kind: {RESOURCE_ACTIVE_LABELS[kind]: "active"} for kind in ("operator", "supplier")}
@@ -82,7 +122,10 @@ PAGE_STATUS_LABELS = {kind: {RESOURCE_ACTIVE_LABELS[kind]: "active"} for kind in
 def status_words(kind):
     """提示里列出本表能填的状态，用中文业务词，页面叫法不同的括号注明，不给英文代号。"""
     page = {code: label for label, code in PAGE_STATUS_LABELS.get(kind, {}).items()}
-    words = [ENUM_LABELS["status"][code] + ("（" + page[code] + "）" if code in page else "") for code in ENUM_CODES[kind]["status"]]
+    words = [
+        ENUM_LABELS["status"][code] + ("（" + page[code] + "）" if code in page else "")
+        for code in ENUM_CODES[kind]["status"]
+    ]
     return "、".join(words[:-1]) + "或" + words[-1]
 
 
@@ -98,8 +141,8 @@ _VALUE_HINTS = {
     "remark": "随便写；要清除请填 \\N（大写）",
     "group_code": "设备组编号；要清除请填 \\N（大写）",
     "skill_codes": "多个工种编号用顿号分开，例如 OT1、OT2；留空表示未登记（已有人员留空保持原样），填清除表示移除全部技能或明确登记为没有任何技能；"
-                   "已有人员尚未登记技能时，要明确登记为无技能，请在本列填“清除”，并清除同一行的“技能已声明（只读）”或删除该列；"
-                   "导出时未登记的留空、明确无技能的写清除",
+    "已有人员尚未登记技能时，要明确登记为无技能，请在本列填“清除”，并清除同一行的“技能已声明（只读）”或删除该列；"
+    "导出时未登记的留空、明确无技能的写清除",
     "shift_profile_code": "班次编号；要清除请填 \\N（大写）",
     # 新增供应商时域层强制要大于 0 的默认周期（core/models/workbench_supplier.py 的 create 校验），
     # 但这一列对已有供应商留空表示保持原样，所以列本身不是必填，必填只发生在新增那一行。
@@ -115,8 +158,8 @@ _READONLY_HINTS = {
     # 导出文件不带版本标记：只要“技能工种编号”填“清除”且保留这一列，导入器就会结合这一格内容与人员原状态判定
     # （resource/file_input.ResourceFileInput._field_changed）。
     "skills_declared": "导出时带出的技能声明标记。只要“技能工种编号”填“清除”且保留这一列，导入时会参考这一格："
-                       "已有人员尚未登记技能时，此格非空（含“否”“是”或格错）会保持未声明，把此格留空或删掉此列再填“清除”才明确登记为无技能；"
-                       "新增人员此格留空、删掉此列或填“是”时按无技能登记，填“否”或其他非“是”内容时按未登记新增。",
+    "已有人员尚未登记技能时，此格非空（含“否”“是”或格错）会保持未声明，把此格留空或删掉此列再填“清除”才明确登记为无技能；"
+    "新增人员此格留空、删掉此列或填“是”时按无技能登记，填“否”或其他非“是”内容时按未登记新增。",
     "skill_details": "导出时带出的原技能明细，导入时不看这一列",
     "machine_authorizations": "导出时带出的原设备授权，导入时不看这一列；设备授权要到人员或设备详情里改",
     "created_at": "导出时带出的创建时间，导入时不看这一列",
@@ -195,9 +238,13 @@ def _op_type_column_overrides(category):
             f"按每行实际归属决定：仅归属为{'或'.join(ext_labels)}的行可填写{merge_values}（要清除请填 \\N（大写））；"
             f"归属为{'或'.join(internal_labels)}时留空，归属改为自制时这一项随之清除"
         )
-        merge_error = f"填了{'、'.join(merge_enum)}以外的词，或对归属为{'、'.join(internal_labels)}的行填写了外协周期策略"
+        merge_error = (
+            f"填了{'、'.join(merge_enum)}以外的词，或对归属为{'、'.join(internal_labels)}的行填写了外协周期策略"
+        )
     else:
-        merge_hint = f"按每行实际归属决定：归属为{'或'.join(ext_labels)}的行均可填写{merge_values}；要清除请填 \\N（大写）"
+        merge_hint = (
+            f"按每行实际归属决定：归属为{'或'.join(ext_labels)}的行均可填写{merge_values}；要清除请填 \\N（大写）"
+        )
         merge_error = _ERROR_HINTS["default_merge_mode"]
     return {
         "category": (
@@ -237,22 +284,31 @@ def _general_rules(kind, *, category=None):
     ]
     if kind == "operator":
         rules.append("多个工种编号可用顿号、逗号、分号或换行分开，例如 OT1、OT2；编号本身含分隔符时用双引号括起。")
-        rules.append("人员技能分三态：未登记技能留空（已有人员留空保持原样），明确没有任何技能填清除（已有人员尚未登记技能时，还需清除同一行的“技能已声明（只读）”或删除该列），有技能填工种编号列表；导出文件按同一规则写出。")
+        rules.append(
+            "人员技能分三态：未登记技能留空（已有人员留空保持原样），明确没有任何技能填清除（已有人员尚未登记技能时，还需清除同一行的“技能已声明（只读）”或删除该列），有技能填工种编号列表；导出文件按同一规则写出。"
+        )
     elif MULTI_CODES & set(WRITABLE[kind]):
         rules.append(_MULTI_RULE)
     if kind == "machine":
         rules.append("设备仍是一台一行，可做的工种都填在可做工种编号这一列。")
     rules.append(_READONLY_RULES[kind])
     return tuple(rules)
+
+
 _SAMPLE_ROWS = {
-    "op_type": (("OT1", "车削", "自制", "", "常用工种"),
-                ("OT9", "热处理", "外协", "合并设置", "外协")),
-    "machine": (("M001", "车床 1 号", "可用", "G1", "OT1、OT2", "主轴刚换过"),
-                ("M002", "车床 2 号", "停机", "", "OT1", "")),
-    "operator": (("OP001", "张三", "可用", "2", "OT1", "SHIFT1", "带新人"),
-                 ("OP002", "李四", "请假", "1", "OT1、OT2", "", "")),
-    "supplier": (("S001", "某热处理厂", "可用", "2.5", "OT9", "长期合作"),
-                 ("S002", "某表面处理厂", "待复核", "3", "清除", "")),
+    "op_type": (("OT1", "车削", "自制", "", "常用工种"), ("OT9", "热处理", "外协", "合并设置", "外协")),
+    "machine": (
+        ("M001", "车床 1 号", "可用", "G1", "OT1、OT2", "主轴刚换过"),
+        ("M002", "车床 2 号", "停机", "", "OT1", ""),
+    ),
+    "operator": (
+        ("OP001", "张三", "可用", "2", "OT1", "SHIFT1", "带新人"),
+        ("OP002", "李四", "请假", "1", "OT1、OT2", "", ""),
+    ),
+    "supplier": (
+        ("S001", "某热处理厂", "可用", "2.5", "OT9", "长期合作"),
+        ("S002", "某表面处理厂", "待复核", "3", "清除", ""),
+    ),
 }
 
 
@@ -281,16 +337,18 @@ def table_descriptor(kind, *, category=None):
                 value_hint += "；适用归属为" + source + "或" + ENUM_LABELS["category"]["both"]
                 error_hint += "，或工种归属不支持" + source
             enum_values = ENUMS[kind].get(key) if not readonly else None
-        columns.append({
-            "key": key,
-            "label": item["label"],
-            "required": key in REQUIRED[kind],
-            "readonly": readonly,
-            "value_hint": value_hint,
-            "error_hint": error_hint,
-            "enum": enum_values,
-            "nullable": key in NULLABLE,
-        })
+        columns.append(
+            {
+                "key": key,
+                "label": item["label"],
+                "required": key in REQUIRED[kind],
+                "readonly": readonly,
+                "value_hint": value_hint,
+                "error_hint": error_hint,
+                "enum": enum_values,
+                "nullable": key in NULLABLE,
+            }
+        )
     return {
         "table_id": kind,
         "display_name": op_type_spec["display_name"] if op_type_spec is not None else DISPLAY_NAMES[kind],
@@ -308,8 +366,11 @@ def table_descriptor(kind, *, category=None):
 
 def _page_only_columns(kind):
     """引用了没有文件导入的资源（不在 ACTION_KINDS 里，如设备组、班次）的列名：换到新库时这些记录要先在页面上建。"""
-    return tuple(column_label(kind, key) for key, (_ref, target, _category) in RELATIONS[kind].items()
-                 if target not in ACTION_KINDS)
+    return tuple(
+        column_label(kind, key)
+        for key, (_ref, target, _category) in RELATIONS[kind].items()
+        if target not in ACTION_KINDS
+    )
 
 
 def column_label(kind: str, key: str) -> str:
@@ -343,8 +404,7 @@ def import_request(kind, file_format, mode, *, category):
 #: 预检响应里的那段提示，和说明表的通用规则同一份来源。四类资源各有自己的列，规则也各是一份。
 INSTRUCTIONS = {kind: instructions_text(table_descriptor(kind)) for kind in WRITABLE}
 _OP_TYPE_CATEGORY_INSTRUCTIONS = {
-    category: instructions_text(table_descriptor("op_type", category=category))
-    for category in _OP_TYPE_CATEGORY_SPECS
+    category: instructions_text(table_descriptor("op_type", category=category)) for category in _OP_TYPE_CATEGORY_SPECS
 }
 
 

@@ -1,4 +1,5 @@
 """表达式求值：名字、属性、下标、运算、字面量、推导式与 lambda。调用见 calls.py。"""
+
 from __future__ import annotations
 
 import ast
@@ -30,7 +31,8 @@ Handler = Callable[["Walker", ast.AST, bool], Values]
 _CONVERSIONS = {ord("s"): TO_STR, ord("r"): REPR, ord("a"): REPR, -1: FORMAT}
 # 一个 ``%`` 转换说明：可选的 (键)、标志、宽度、精度、长度修饰，最后是转换符。
 _PERCENT_SPEC = re.compile(
-    r"%(?:\((?P<key>[^)]*)\))?[-#0 +]*(?P<width>\*|\d*)(?:\.(?P<precision>\*|\d*))?[hlL]?(?P<conversion>.)", re.S,
+    r"%(?:\((?P<key>[^)]*)\))?[-#0 +]*(?P<width>\*|\d*)(?:\.(?P<precision>\*|\d*))?[hlL]?(?P<conversion>.)",
+    re.S,
 )
 
 

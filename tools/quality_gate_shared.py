@@ -66,7 +66,13 @@ BOUNDARY_RATCHET_CHECK_IDS: Tuple[str, ...] = (
 )
 
 FORMAL_FULL_TEST_PYTEST_ARGS = [
-    "tests", "tools/host_tests/test_gate_entrypoints.py", "-q", "--tb=short", "-ra", "-p", "no:cacheprovider",
+    "tests",
+    "tools/host_tests/test_gate_entrypoints.py",
+    "-q",
+    "--tb=short",
+    "-ra",
+    "-p",
+    "no:cacheprovider",
 ]
 QUALITY_GATE_PYRIGHT_GATE_CONFIG = "pyrightconfig.gate.json"
 QUALITY_GATE_PYRIGHT_TOOLS_CONFIG = "pyrightconfig.tools.json"

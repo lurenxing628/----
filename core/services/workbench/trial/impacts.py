@@ -150,9 +150,7 @@ def trial_operation_summaries(
 
 def _headers_from_origin(origin: Any, reference_kind: str) -> Dict[str, BatchImpactHeader]:
     source_heads = (
-        origin.source.document["batch_heads"]
-        if reference_kind == PlanImpactReferenceKind.OFFICIAL_PLAN.value
-        else None
+        origin.source.document["batch_heads"] if reference_kind == PlanImpactReferenceKind.OFFICIAL_PLAN.value else None
     )
     participating = origin.participating_batch_refs
     headers: Dict[str, BatchImpactHeader] = {}
@@ -283,13 +281,17 @@ def encode_trial_impacts(
     """A trial scenario's batch impacts bound to it against its root base and encoded once, materialized before the
     write lock; its save writes them as they are (``WorkbenchPlanImpactsRepository.insert_encoded``)."""
     reference_kind, reference_ref = trial_impact_reference(admission)
-    return tuple(encode_impact_rows(bind_plan_impact_rows(
-        classified_rows,
-        target_kind=PlanImpactTargetKind.TRIAL_SCENARIO.value,
-        target_ref=scenario_ref,
-        reference_kind=reference_kind,
-        reference_ref=reference_ref,
-    )))
+    return tuple(
+        encode_impact_rows(
+            bind_plan_impact_rows(
+                classified_rows,
+                target_kind=PlanImpactTargetKind.TRIAL_SCENARIO.value,
+                target_ref=scenario_ref,
+                reference_kind=reference_kind,
+                reference_ref=reference_ref,
+            )
+        )
+    )
 
 
 def load_trial_impacts(

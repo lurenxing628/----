@@ -32,9 +32,14 @@ from .workbench_request_lifecycle_wsgi import (
     wrap_wsgi,
 )
 
-__all__ = ["install_workbench_request_lifecycle", "lookup_workbench_request_lifecycle",
-           "track_workbench_request_connection",
-           "close_workbench_request_connection", "WorkbenchRequestLifecycle", "WorkbenchRequestHandler"]
+__all__ = [
+    "install_workbench_request_lifecycle",
+    "lookup_workbench_request_lifecycle",
+    "track_workbench_request_connection",
+    "close_workbench_request_connection",
+    "WorkbenchRequestLifecycle",
+    "WorkbenchRequestHandler",
+]
 
 _INSTALL_LOCK = threading.RLock()
 _GATES = {}

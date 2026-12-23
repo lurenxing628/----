@@ -1,5 +1,6 @@
 """调用求值：仓库函数与方法（经实参绑定器传播实参类型）、类构造链、外部 API 表、库调用的外部属性、容器方法、
 下标写入。"""
+
 from __future__ import annotations
 
 import ast
@@ -114,8 +115,9 @@ def invoke(w: Walker, callees: Values, node: ast.Call, argvals: ArgValues) -> Va
     return join(*found)
 
 
-def call_function(w: Walker, function: FunctionInfo, node: ast.Call, argvals: ArgValues,
-                  receiver: Optional[Value], kind: str = CALL) -> Values:
+def call_function(
+    w: Walker, function: FunctionInfo, node: ast.Call, argvals: ArgValues, receiver: Optional[Value], kind: str = CALL
+) -> Values:
     """记一次已解析调用并按绑定结果把实参类型写进形参。"""
     signature = function.signature
     assert signature is not None
@@ -125,7 +127,9 @@ def call_function(w: Walker, function: FunctionInfo, node: ast.Call, argvals: Ar
     return w.solver.read(return_key(function.qual))
 
 
-def pass_arguments(w: Walker, function: FunctionInfo, binding: Binding, argvals: ArgValues, receiver: Optional[Value]) -> None:
+def pass_arguments(
+    w: Walker, function: FunctionInfo, binding: Binding, argvals: ArgValues, receiver: Optional[Value]
+) -> None:
     """按绑定结果把接收者与实参类型写进形参；显式调用与解释器的隐式调用（``Walker.call_member``）共用。"""
     signature = function.signature
     assert signature is not None
@@ -158,13 +162,17 @@ def construct(w: Walker, cid: str, node: ast.Call, argvals: ArgValues) -> Values
     return frozenset({instance})
 
 
-def _initialize(w: Walker, cid: str, instance: Inst, node: ast.Call, argvals: ArgValues, start_after: Optional[str]) -> None:
+def _initialize(
+    w: Walker, cid: str, instance: Inst, node: ast.Call, argvals: ArgValues, start_after: Optional[str]
+) -> None:
     explicit, generated = w.program.init_provider(cid, start_after)
     if explicit is not None:
         call_function(w, explicit, node, argvals, instance, CONSTRUCTOR if start_after is None else CALL)
     elif generated is not None:
         fields = w.program.init_fields(generated.cid)
-        binding = bind(field_signature([(name, default) for name, default, _owner in fields]), node.args, node.keywords, bound=True)
+        binding = bind(
+            field_signature([(name, default) for name, default, _owner in fields]), node.args, node.keywords, bound=True
+        )
         owners = {name: owner for name, _default, owner in fields}
         for name, expr in binding.arguments:
             w.solver.write(field_key(owners[name], name), argvals[id(expr)])
@@ -238,14 +246,22 @@ def _external_call(w: Walker, name: str, node: ast.Call, argvals: ArgValues) -> 
     arguments = _Arguments(api, node, argvals)
     answered: List[Values] = []
     for use in api.protocols:
-        operands = [EMPTY if param is None else arguments.values(param) for param in use.operands
-                    if param is None or arguments.exprs(param)]
+        operands = [
+            EMPTY if param is None else arguments.values(param)
+            for param in use.operands
+            if param is None or arguments.exprs(param)
+        ]
         answered.extend(w.protocol(values, use.chain, node, operands) for values in arguments.each(use.param))
     iterated = [w.iterate(values, node) for param in api.iterates for values in arguments.each(param)]
     result = _EXTERNAL_RESULTS.get(name)
-    produced = (external_instance(w.program.index.externals, name) if result is None
-                else result(w, name, arguments, iterated, node))
-    return join(produced, *(answered if api.protocol_result else ()), *(arguments.values(param) for param in api.returns))
+    produced = (
+        external_instance(w.program.index.externals, name)
+        if result is None
+        else result(w, name, arguments, iterated, node)
+    )
+    return join(
+        produced, *(answered if api.protocol_result else ()), *(arguments.values(param) for param in api.returns)
+    )
 
 
 def new_container(w: Walker, node: ast.AST, kind: str) -> Site:
@@ -361,7 +377,9 @@ def _next(w: Walker, name: str, arguments: _Arguments, iterated: List[Values], n
     return w.advance(arguments.values("iterator"), node)
 
 
-def _pick(operator: type, w: Walker, name: str, arguments: _Arguments, iterated: List[Values], node: ast.Call) -> Values:
+def _pick(
+    operator: type, w: Walker, name: str, arguments: _Arguments, iterated: List[Values], node: ast.Call
+) -> Values:
     """min / max：恰有一个位置实参时完整迭代它，返回其中一个元素；两个以上时返回其中一个实参。
     带 ``*x`` 时位置实参的个数不定，两种形式都可能。候选两两比较（``_order``，min 用 ``<``、max 用 ``>``）。"""
     exprs = arguments.exprs("args")
@@ -399,7 +417,9 @@ def _attribute_names(arguments: _Arguments) -> List[str]:
 
 def _getattr(w: Walker, name: str, arguments: _Arguments, iterated: List[Values], node: ast.Call) -> Values:
     receivers = arguments.values("object")
-    return join(*(w.attribute_load(receivers, attribute, node, callee=False) for attribute in _attribute_names(arguments)))
+    return join(
+        *(w.attribute_load(receivers, attribute, node, callee=False) for attribute in _attribute_names(arguments))
+    )
 
 
 def _setattr(w: Walker, name: str, arguments: _Arguments, iterated: List[Values], node: ast.Call) -> Values:

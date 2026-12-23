@@ -51,8 +51,9 @@ class RunOperationChanges:
     operations, kept for this run; what direction the change goes (an addition or a removal, the delivery difference,
     its attribution) is the callers'."""
 
-    def __init__(self, operation_catalog: Sequence[Mapping[str, Any]],
-                 side_operations: Sequence[Mapping[str, Any]]) -> None:
+    def __init__(
+        self, operation_catalog: Sequence[Mapping[str, Any]], side_operations: Sequence[Mapping[str, Any]]
+    ) -> None:
         self._batch_refs = tuple(row["batch_ref"] for row in operation_catalog)
         by_side: Dict[str, Dict[str, _SideOperation]] = defaultdict(dict)
         for row in side_operations:
@@ -137,9 +138,7 @@ class RunImpactAdmission:
     ) -> None:
         admitted_set = frozenset(batch_refs)
         baseline_heads = (
-            {row["batch_ref"]: row for row in facts.baseline_archive.batches.values()}
-            if official_available
-            else {}
+            {row["batch_ref"]: row for row in facts.baseline_archive.batches.values()} if official_available else {}
         )
         self._batch_refs = admitted_set
         self._official_available = official_available
@@ -151,8 +150,10 @@ class RunImpactAdmission:
             batch = facts.related("Batches", facts.batch_id(ref))
             version_head = baseline_heads.get(ref)
             headers[ref] = BatchImpactHeader(
-                batch_id=batch["batch_id"], plan_code=batch["plan_code"],
-                part_no=batch["part_no"], part_name=batch["part_name"],
+                batch_id=batch["batch_id"],
+                plan_code=batch["plan_code"],
+                part_no=batch["part_no"],
+                part_name=batch["part_name"],
                 is_pinned=bool(batch["pinned"]),
                 due_date_changed=version_head is not None and batch["due_date"] != version_head["due_date"],
             )
@@ -162,9 +163,12 @@ class RunImpactAdmission:
             live_batch_id = live_batch_ids.get(ref)
             is_pinned = bool(facts.related("Batches", live_batch_id)["pinned"]) if live_batch_id is not None else False
             headers[ref] = BatchImpactHeader(
-                batch_id=head["batch_id"], plan_code=head["plan_code"],
-                part_no=head["part_no"], part_name=head["part_name"],
-                is_pinned=is_pinned, due_date_changed=False,
+                batch_id=head["batch_id"],
+                plan_code=head["plan_code"],
+                part_no=head["part_no"],
+                part_name=head["part_name"],
+                is_pinned=is_pinned,
+                due_date_changed=False,
             )
         self._headers = headers
 
@@ -181,15 +185,26 @@ class RunImpactAdmission:
                     self._extra_bounds[ref] = [datetime_to_us(low), datetime_to_us(high)]
                 else:
                     self._extra_bounds[ref] = None
-            self._extra_rows = dict(zip(extra_baseline_refs, admit_official_delivery(
-                request, facts, [task for batch_tasks in extra_tasks_by_batch.values() for task in batch_tasks],
-                extra_baseline_refs, admitted_batch_refs=frozenset(), intervals=official_intervals,
-            )))
+            self._extra_rows = dict(
+                zip(
+                    extra_baseline_refs,
+                    admit_official_delivery(
+                        request,
+                        facts,
+                        [task for batch_tasks in extra_tasks_by_batch.values() for task in batch_tasks],
+                        extra_baseline_refs,
+                        admitted_batch_refs=frozenset(),
+                        intervals=official_intervals,
+                    ),
+                )
+            )
         # 没有正式参照时目标只跟自己的候选参照配对，正式侧不进对比。配对只按目标的受理批次查参照侧，只在基线版本里的
         # 批次不进配对，只随 ``context`` 进正式侧交付。
         official = {row["batch_ref"]: request.saved(row) for row in official_rows} if official_available else {}
-        sides = {"official": official,
-                 **{ref: dict(zip(batch_refs, indices)) for ref, indices in candidate_indices.items()}}
+        sides = {
+            "official": official,
+            **{ref: dict(zip(batch_refs, indices)) for ref, indices in candidate_indices.items()},
+        }
         self._pairs = {
             target: {
                 reference: {
@@ -269,40 +284,68 @@ def build_published_run_impact_rows(
         pairs: List[Tuple[str, str, Any, Any, Mapping[str, BatchOperationChangeSummary], AbstractSet[str], Any]]
         if context.official_available:
             assert context.official_plan_ref is not None
-            pairs = [(
-                PlanImpactReferenceKind.OFFICIAL_PLAN.value, context.official_plan_ref,
-                official_deliveries, target_impacts["official"], changes.batch_summaries("official", target_ref),
-                context.baseline_batch_refs, official_bounds,
-            )]
+            pairs = [
+                (
+                    PlanImpactReferenceKind.OFFICIAL_PLAN.value,
+                    context.official_plan_ref,
+                    official_deliveries,
+                    target_impacts["official"],
+                    changes.batch_summaries("official", target_ref),
+                    context.baseline_batch_refs,
+                    official_bounds,
+                )
+            ]
         else:
-            pairs = [(
-                PlanImpactReferenceKind.NONE.value, "",
-                official_deliveries, target_impacts["official"], changes.batch_summaries(target_ref, target_ref),
-                frozenset(), official_bounds,
-            )]
+            pairs = [
+                (
+                    PlanImpactReferenceKind.NONE.value,
+                    "",
+                    official_deliveries,
+                    target_impacts["official"],
+                    changes.batch_summaries(target_ref, target_ref),
+                    frozenset(),
+                    official_bounds,
+                )
+            ]
         for reference in candidates:
             other_ref = reference["candidate_ref"]
-            pairs.append((
-                PlanImpactReferenceKind.RUN_CANDIDATE.value, other_ref,
-                deliveries_by_side[other_ref], target_impacts[other_ref], changes.batch_summaries(other_ref, target_ref),
-                admitted_refs, bounds_by_side[other_ref],
-            ))
+            pairs.append(
+                (
+                    PlanImpactReferenceKind.RUN_CANDIDATE.value,
+                    other_ref,
+                    deliveries_by_side[other_ref],
+                    target_impacts[other_ref],
+                    changes.batch_summaries(other_ref, target_ref),
+                    admitted_refs,
+                    bounds_by_side[other_ref],
+                )
+            )
         for ref_kind, ref_ref, before_by_ref, impacts_by_ref, op_summaries, ref_members, ref_bounds in pairs:
-            all_rows.extend(bind_plan_impact_rows(
-                classify_plan_impacts(
-                    reference_kind=ref_kind,
-                    before_by_ref=before_by_ref, after_by_ref=target_deliveries,
-                    delivery_impacts_by_ref=impacts_by_ref,
-                    headers_by_ref=context.headers, op_summaries_by_ref=op_summaries,
-                    reference_member_refs=ref_members, target_member_refs=admitted_refs,
-                    target_bounds_by_ref=target_bounds, reference_bounds_by_ref=ref_bounds,
-                    attribution_kind=impact_attribution(
-                        strategy_role=strategy_role, target_ref=target_ref,
-                        reference_kind=ref_kind, reference_ref=ref_ref,
+            all_rows.extend(
+                bind_plan_impact_rows(
+                    classify_plan_impacts(
+                        reference_kind=ref_kind,
+                        before_by_ref=before_by_ref,
+                        after_by_ref=target_deliveries,
+                        delivery_impacts_by_ref=impacts_by_ref,
+                        headers_by_ref=context.headers,
+                        op_summaries_by_ref=op_summaries,
+                        reference_member_refs=ref_members,
+                        target_member_refs=admitted_refs,
+                        target_bounds_by_ref=target_bounds,
+                        reference_bounds_by_ref=ref_bounds,
+                        attribution_kind=impact_attribution(
+                            strategy_role=strategy_role,
+                            target_ref=target_ref,
+                            reference_kind=ref_kind,
+                            reference_ref=ref_ref,
+                        ),
+                        original_infeasible_batch_refs=context.original_infeasible_batch_refs,
                     ),
-                    original_infeasible_batch_refs=context.original_infeasible_batch_refs,
-                ),
-                target_kind=PlanImpactTargetKind.RUN_CANDIDATE.value, target_ref=target_ref,
-                reference_kind=ref_kind, reference_ref=ref_ref,
-            ))
+                    target_kind=PlanImpactTargetKind.RUN_CANDIDATE.value,
+                    target_ref=target_ref,
+                    reference_kind=ref_kind,
+                    reference_ref=ref_ref,
+                )
+            )
     return all_rows

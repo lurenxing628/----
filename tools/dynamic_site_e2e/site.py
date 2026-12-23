@@ -54,8 +54,9 @@ def served_site(database: Path, work_dir: Path, clock: FactoryClock) -> Iterator
         lock: Optional[Dict[str, Any]] = None
         primary_exc: Optional[BaseException] = None
         try:
-            lock = acquire_runtime_lock(scope, owner=current_runtime_owner(), exe_path=sys.executable,
-                                        db_path=app.config["DATABASE_PATH"])
+            lock = acquire_runtime_lock(
+                scope, owner=current_runtime_owner(), exe_path=sys.executable, db_path=app.config["DATABASE_PATH"]
+            )
             runtime = install_workbench_run_runtime(app, runtime_lock=lock)
             require(runtime.status["ready"] is True, f"排产运行时没有就绪：{runtime.status}")
             yield SampleClient(base_url, request_prefix="dynamic-site-e2e-")
@@ -71,7 +72,8 @@ def served_site(database: Path, work_dir: Path, clock: FactoryClock) -> Iterator
                     stopped = registered.shutdown(timeout=_RUNTIME_STOP_SECONDS)
                     if not stopped and primary_exc is None:
                         raise RuntimeError(
-                            f"排产运行时 {_RUNTIME_STOP_SECONDS} 秒内没有停下，运行锁保留：{registered.status}")
+                            f"排产运行时 {_RUNTIME_STOP_SECONDS} 秒内没有停下，运行锁保留：{registered.status}"
+                        )
                 if stopped:
                     released = release_runtime_lock(scope, expected_payload=lock)
                     if not released and primary_exc is None:

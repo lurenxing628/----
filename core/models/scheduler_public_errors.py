@@ -43,10 +43,7 @@ def _structured_failure_message(detail: Mapping[str, Any]) -> str:
     code = detail["code"]
     op_code = public_safe_identifier(detail["op_code"])
     if code == "auto_assign_window_blocked":
-        return (
-            f"排产截止日期内无法完成：工序 {op_code}。"
-            "请检查排产截止日期设置或减少排产量后再排产。"
-        )
+        return f"排产截止日期内无法完成：工序 {op_code}。请检查排产截止日期设置或减少排产量后再排产。"
     if code in ("schedule_window_exceeded", "fixed_successor_deadline_exceeded"):
         deadline = public_safe_identifier(detail["deadline"])
         batch_id = public_safe_identifier(detail["batch_id"])
@@ -93,6 +90,7 @@ def failure_minute_label(at: datetime) -> str:
     公开文案原样显示。"""
     return at.strftime("%Y-%m-%d %H:%M")
 
+
 CALENDAR_NO_WORKING_TIME = "calendar_no_working_time"
 CALENDAR_NO_WORKING_TIME_CAUSE = "当前班表视界内没有可用工作班段（或关联人员班次已停用、被停机或占用挤满）"
 CALENDAR_NO_WORKING_TIME_CHECK_ITEMS = "工作日历、个人日历、班次设置、设备停机及设备和人员占用"
@@ -127,12 +125,14 @@ UNSCHEDULED_REASON_LABELS: Dict[str, str] = {
 }
 
 _WINDOW_SKIP_CODES: FrozenSet[str] = frozenset({"ready_after_window", "material_after_window"})
-_RESOURCE_GAP_CODES: FrozenSet[str] = frozenset({
-    "machine_missing",
-    "operator_missing",
-    "operator_skill_missing",
-    "machine_authorization_missing",
-})
+_RESOURCE_GAP_CODES: FrozenSet[str] = frozenset(
+    {
+        "machine_missing",
+        "operator_missing",
+        "operator_skill_missing",
+        "machine_authorization_missing",
+    }
+)
 _SOLVER_WINDOW_CODES: FrozenSet[str] = frozenset({"schedule_window_exceeded", "auto_assign_window_blocked"})
 _SOLVER_CASCADE_CODES: FrozenSet[str] = frozenset({"skipped_after_batch_failure", "graph_blocked_after_failure"})
 

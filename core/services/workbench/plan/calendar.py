@@ -92,8 +92,9 @@ class PlanCalendarQueries:
     resources: List[Tuple[str, str, Optional[Tuple[Dict[str, Any], int]]]]
 
 
-def plan_calendar_queries(days: CalendarDayQueries, read: PlanCalendarRead, *,
-                          selected: SelectedPlanContext) -> Optional[PlanCalendarQueries]:
+def plan_calendar_queries(
+    days: CalendarDayQueries, read: PlanCalendarRead, *, selected: SelectedPlanContext
+) -> Optional[PlanCalendarQueries]:
     """Register the global calendar and each recorded resource of ``read`` over the selected window in the frame of
     ``days``; nothing when the calendar was not read."""
     if read.rows is None:
@@ -125,9 +126,15 @@ def _has_windows(projection: WindowProjection) -> bool:
 
 def _unavailable_result(scope, time_scope, code, *, merged_resources):
     global_cal = unavailable("global_calendar", code)
-    dto = {"state": "unavailable", "plan_ref": scope.plan_ref, "time_scope": time_scope,
-           "global": global_cal, "resources": None,
-           "issues": global_cal["issues"], "windows_complete": False}
+    dto = {
+        "state": "unavailable",
+        "plan_ref": scope.plan_ref,
+        "time_scope": time_scope,
+        "global": global_cal,
+        "resources": None,
+        "issues": global_cal["issues"],
+        "windows_complete": False,
+    }
     return dto, {"reason": code, "resources": None, "merged_resources": merged_resources}
 
 
@@ -165,18 +172,33 @@ def plan_calendar_dto(
             item = {**_projected(BASES[kind], projection, include_windows=include_windows), "status": raw["status"]}
             if item["state"] == "available":
                 scope_us, available_us = projection.downtime_totals()
-                item.update(downtime_windows=[public_span(low, high) for low, high in projection.merged_downtimes()]
-                            if include_windows else [],
-                            downtime_scope_hours=us_to_hours(scope_us), downtime_available_hours=us_to_hours(available_us))
+                item.update(
+                    downtime_windows=[public_span(low, high) for low, high in projection.merged_downtimes()]
+                    if include_windows
+                    else [],
+                    downtime_scope_hours=us_to_hours(scope_us),
+                    downtime_available_hours=us_to_hours(available_us),
+                )
             has_windows = has_windows or _has_windows(projection)
         item.update(public_resource(kind, key, merged_resources, raw))
         by_key[kind][key] = item
         public.append(item)
     states = [global_dto["state"]] + [item["state"] for item in public]
-    state = "available" if all(item == "available" for item in states) else "unavailable" if all(
-        item == "unavailable" for item in states) else "partial"
+    state = (
+        "available"
+        if all(item == "available" for item in states)
+        else "unavailable"
+        if all(item == "unavailable" for item in states)
+        else "partial"
+    )
     windows_complete = state != "unavailable" and (include_windows or not has_windows)
-    dto = {"state": state, "plan_ref": scope.plan_ref, "time_scope": time_scope,
-           "global": global_dto, "resources": public, "issues": [],
-           "windows_complete": windows_complete}
+    dto = {
+        "state": state,
+        "plan_ref": scope.plan_ref,
+        "time_scope": time_scope,
+        "global": global_dto,
+        "resources": public,
+        "issues": [],
+        "windows_complete": windows_complete,
+    }
     return dto, {"reason": None, "resources": by_key, "merged_resources": merged_resources}

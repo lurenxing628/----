@@ -14,7 +14,9 @@ from tests.workbench.wb_run_support import job_case as _job_case  # noqa: F401
 def _terminal(conn, run_ref):
     state, result_json = conn.execute(
         "SELECT j.state, r.result_json FROM WorkbenchRunJobs j JOIN WorkbenchRunReceipts r USING (run_ref) "
-        "WHERE j.run_ref=?", (run_ref,)).fetchone()
+        "WHERE j.run_ref=?",
+        (run_ref,),
+    ).fetchone()
     return state, json.loads(result_json)
 
 
@@ -37,7 +39,9 @@ def test_targeted_reconciliation_waits_briefly_for_the_scheduler_lock(job_case):
         assert recover_unfinished_runs(case.conn, clock=datetime.now) == {"recovered": [], "scheduling_busy": True}
         threading.Timer(0.3, release.set).start()
         assert recover_unfinished_runs(case.conn, clock=datetime.now, run_ref=ref) == {
-            "recovered": [ref], "scheduling_busy": False}
+            "recovered": [ref],
+            "scheduling_busy": False,
+        }
     finally:
         release.set()
         holder.join(10)

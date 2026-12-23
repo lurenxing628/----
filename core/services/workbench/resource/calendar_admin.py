@@ -65,8 +65,9 @@ class CalendarAdmin:
         day_type = calendar_payload["day_type"]
         raw_efficiency_bp = calendar_payload.get("efficiency_bp")
         if raw_efficiency_bp is None:
-            efficiency_bp = (EFFICIENCY_BP_SCALE if day_type == CalendarDayType.WORKDAY.value
-                             else context.holiday_efficiency_bp)
+            efficiency_bp = (
+                EFFICIENCY_BP_SCALE if day_type == CalendarDayType.WORKDAY.value else context.holiday_efficiency_bp
+            )
         else:
             efficiency_bp = raw_efficiency_bp
         raw_allow_normal = calendar_payload.get("allow_normal")
@@ -102,5 +103,6 @@ class CalendarAdmin:
         context: CalendarNormalizationContext,
     ) -> OperatorCalendar:
         fields = self._common_fields(calendar_payload, context)
-        return OperatorCalendar(operator_id=calendar_payload["operator_id"],
-                                periods_json=calendar_payload["periods_json"], **fields)
+        return OperatorCalendar(
+            operator_id=calendar_payload["operator_id"], periods_json=calendar_payload["periods_json"], **fields
+        )

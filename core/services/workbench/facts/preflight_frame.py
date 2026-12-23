@@ -85,8 +85,11 @@ def op_fields(ops: Sequence[PfOp]) -> Dict[str, Any]:
     preds: List[PfIndexRow] = []
     for idx, op in enumerate(ops):
         group_idx = 0 if op.group is None else groups.setdefault(op.group, len(groups))
-        rows.append(PfOpRow(op.op_id, op.seq, ref_rank[idx], order_rank[idx], op.group is not None, group_idx,
-                            len(op.predecessors)))
+        rows.append(
+            PfOpRow(
+                op.op_id, op.seq, ref_rank[idx], order_rank[idx], op.group is not None, group_idx, len(op.predecessors)
+            )
+        )
         preds.extend(PfIndexRow(pred) for pred in op.predecessors)
     return {"pf_ops": rows, "pf_preds": preds}
 
@@ -148,18 +151,32 @@ class PreflightFrame(KernelFrame):
         """任务行或处置行 ``row`` 的链路行：输入状态、问题位与必出种子取自行本身，外协（``external``）、工种与预设设备
         人员取工序资料；``ready_day`` / ``material_day`` 是核齐套时的有效齐套日与物料到齐日（纪元日）。"""
         return PfChainRow(
-            PF_STATUSES[row["status"]], issue_bits(item["code"] for item in row["issues"]), external, urgent, is_mandatory_protected(row),
-            *self.work_type_ref(op_type_id), *self.machine_ref(machine_id), *self.operator_ref(operator_id),
-            slot_work_us, release_us, ext_cycle_us,
-            ready_day is not None, 0 if ready_day is None else ready_day,
-            material_day is not None, 0 if material_day is None else material_day,
+            PF_STATUSES[row["status"]],
+            issue_bits(item["code"] for item in row["issues"]),
+            external,
+            urgent,
+            is_mandatory_protected(row),
+            *self.work_type_ref(op_type_id),
+            *self.machine_ref(machine_id),
+            *self.operator_ref(operator_id),
+            slot_work_us,
+            release_us,
+            ext_cycle_us,
+            ready_day is not None,
+            0 if ready_day is None else ready_day,
+            material_day is not None,
+            0 if material_day is None else material_day,
         )
 
     def unproven_fields(self, machines: Collection[str], operators: Collection[str]) -> Dict[str, Any]:
         """范围外未证占用区间的设备、人员（``pf_unproven_machines`` / ``pf_unproven_operators``）。"""
         return {
-            "pf_unproven_machines": [wire_codec.PfUnprovenMachineRow(idx) for idx in sorted(self.machines[key] for key in machines)],
-            "pf_unproven_operators": [wire_codec.PfUnprovenOperatorRow(idx) for idx in sorted(self.operators[key] for key in operators)],
+            "pf_unproven_machines": [
+                wire_codec.PfUnprovenMachineRow(idx) for idx in sorted(self.machines[key] for key in machines)
+            ],
+            "pf_unproven_operators": [
+                wire_codec.PfUnprovenOperatorRow(idx) for idx in sorted(self.operators[key] for key in operators)
+            ],
         }
 
     def run(self, facts: Any, checks: PreflightChecks, *, qualified: bool, **fields: Any) -> PreflightResponse:

@@ -45,9 +45,7 @@ _FROZEN_MESSAGES = {
 }
 
 
-def saved_scenario_execution(
-    saved: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]
-) -> Dict[str, Dict[str, Any]]:
+def saved_scenario_execution(saved: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[str, Any]]:
     """Reconstruct save-time execution map from arranged ``saved["tasks"]`` plus ``saved["unplanned_execution"]``."""
     result = {row["operation_ref"]: task["execution"] for task, row in zip(saved["tasks"], rows)}
     result.update(saved["unplanned_execution"])
@@ -113,8 +111,10 @@ def _side_effort(
         # 当前需求账本没有这道已排工序的记录（续占与暂停余段已由 operation_effort_ledger 建账，不走这里）：需求角色取自当前执行态。
         state_name = exec_for_project["execution_state"]
         role = (
-            OperationRequirementRole.COMPLETED.value if state_name == "complete"
-            else OperationRequirementRole.RETAINED.value if state_name == "unreported"
+            OperationRequirementRole.COMPLETED.value
+            if state_name == "complete"
+            else OperationRequirementRole.RETAINED.value
+            if state_name == "unreported"
             else OperationRequirementRole.EXECUTION.value
         )
         value.update(requirement_role=role, allocation_state="external" if op["source"] == "external" else role)
@@ -177,11 +177,15 @@ def preparation_projection(
         op, execution = context["operation"], context["execution"]
         standard = archived_standard_effort(op, execution)
         is_effective = ref in effective_refs
-        after_execution = trial_rows[ref].execution if context["arranged"] else member_execution(
-            ref,
-            effective_refs=effective_refs,
-            live_execution=current_execution,
-            admission_execution=admission["execution"],
+        after_execution = (
+            trial_rows[ref].execution
+            if context["arranged"]
+            else member_execution(
+                ref,
+                effective_refs=effective_refs,
+                live_execution=current_execution,
+                admission_execution=admission["execution"],
+            )
         )
         if is_effective:
             frozen_reason = None
@@ -202,20 +206,31 @@ def preparation_projection(
                 summary_rows[name].append(value)
         pairs[ref] = pair
         if ref in closed_out_unarranged_refs:
-            closed_out_operations.append({
-                "operation_ref": ref, "batch_ref": context["batch_ref"], "piece_id": op["piece_id"],
-                "sequence": op["seq"], "batch_id": context["batch"]["batch_id"],
-                "process_label": op["op_type_name"], "operation_effort": pair,
-            })
+            closed_out_operations.append(
+                {
+                    "operation_ref": ref,
+                    "batch_ref": context["batch_ref"],
+                    "piece_id": op["piece_id"],
+                    "sequence": op["seq"],
+                    "batch_id": context["batch"]["batch_id"],
+                    "process_label": op["op_type_name"],
+                    "operation_effort": pair,
+                }
+            )
     summaries = {name: preparation_summary(values) for name, values in summary_rows.items()}
-    return pairs, {"metric_version": PREPARATION_METRIC_VERSION, "scope": "full_admission",
+    return pairs, {
+        "metric_version": PREPARATION_METRIC_VERSION,
+        "scope": "full_admission",
         "before": public_preparation_metrics(summaries["before"]["metrics"]),
         "after": public_preparation_metrics(summaries["after"]["metrics"]),
-        "deltas": {key: metric_delta(METRIC_DEFINITIONS_BY_KEY[key], summaries["after"]["metrics"][key], value)
-                   for key, value in summaries["before"]["metrics"].items()},
+        "deltas": {
+            key: metric_delta(METRIC_DEFINITIONS_BY_KEY[key], summaries["after"]["metrics"][key], value)
+            for key, value in summaries["before"]["metrics"].items()
+        },
         "role_totals": {name: public_preparation_roles(summary["role_totals"]) for name, summary in summaries.items()},
         "coverage": {name: summary["coverage"] for name, summary in summaries.items()},
-        "closed_out_operations": closed_out_operations}
+        "closed_out_operations": closed_out_operations,
+    }
 
 
 class _TypeIdentities:
@@ -244,16 +259,16 @@ _MachineName = Callable[[Mapping[str, Any], Optional[str], Optional[int], bool],
 
 def _current_machine(labels: _Labels) -> _MachineName:
     """The current side names a segment's machine by who holds the segment (``TrialLabels.current_resource``)."""
-    return lambda _row, machine_ref, _actual_index, new_slot: labels.current_resource(
-        "machine", machine_ref, new_slot=new_slot
-    ).label
+    return lambda _row, machine_ref, _actual_index, new_slot: (
+        labels.current_resource("machine", machine_ref, new_slot=new_slot).label
+    )
 
 
 def _original_machine(labels: TrialLabels) -> _MachineName:
     """The original side names a segment's machine as its source published it (``TrialLabels.original_resource``)."""
-    return lambda row, machine_ref, actual_index, _new_slot: labels.original_resource(
-        row, "machine", machine_ref, actual_index=actual_index
-    ).label
+    return lambda row, machine_ref, actual_index, _new_slot: (
+        labels.original_resource(row, "machine", machine_ref, actual_index=actual_index).label
+    )
 
 
 def _side_changeover_arrangements(rows, labels: _Labels, machine_name: _MachineName, *, current: bool, trial_intervals):
@@ -373,9 +388,13 @@ def current_changeover_input(
     ``active_rows``): the valid historical work (completed, WIP, or paused truncated positive segments) they hold no
     row of (``actuals``) only precedes. The metrics only count, so the arrangements carry their type and machine
     identities and no name (``_TypeIdentities``)."""
-    return changeover_input(list(_current_changeover_arrangements(
-        active_rows, _TypeIdentities(origin), trial_intervals=trial_intervals, actuals=actuals
-    )))
+    return changeover_input(
+        list(
+            _current_changeover_arrangements(
+                active_rows, _TypeIdentities(origin), trial_intervals=trial_intervals, actuals=actuals
+            )
+        )
+    )
 
 
 def trial_changeovers(
@@ -398,7 +417,9 @@ def trial_changeovers(
     original = _side_changeover_arrangements(
         rows, labels, _original_machine(labels), current=False, trial_intervals=trial_intervals
     ) + _source_unarranged_arrangements(labels.source, arranged_refs)
-    current = list(_current_changeover_arrangements(active_rows, labels, trial_intervals=trial_intervals, actuals=actuals))
+    current = list(
+        _current_changeover_arrangements(active_rows, labels, trial_intervals=trial_intervals, actuals=actuals)
+    )
     before, after = scan_changeover_inputs(
         [(changeover_input(original), arranged_refs), (changeover_input(current), active_refs)]
     )

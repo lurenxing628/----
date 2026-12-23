@@ -73,8 +73,14 @@ def material_export_preview():
             read_binding,
             key=(read_binding.scope, snapshot_ref, content_text(identity)),
         )
-    data = {"export_ref": ref, "expires_at": expires_at, "selection": body["selection"],
-            "row_count": count, "scope": scope, "formats": FILE_FORMATS}
+    data = {
+        "export_ref": ref,
+        "expires_at": expires_at,
+        "selection": body["selection"],
+        "row_count": count,
+        "scope": scope,
+        "formats": FILE_FORMATS,
+    }
     return query_success(data, snapshot)
 
 

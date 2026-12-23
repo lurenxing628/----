@@ -87,8 +87,13 @@ def test_daily_gate_scope_narrows_workbench_subdomains_and_skips_docs():
 
 def test_daily_format_scope_and_production_build():
     specs = scope_mod.scanner_specs(str(REPO_ROOT))
-    for source in ("scripts/workbench/compile.cjs", "biome.json", "scripts/workbench/package.json",
-                   "frontend/workbench/app/ReportWorkspace.jsx", "static/workbench/app/main.js"):
+    for source in (
+        "scripts/workbench/compile.cjs",
+        "biome.json",
+        "scripts/workbench/package.json",
+        "frontend/workbench/app/ReportWorkspace.jsx",
+        "static/workbench/app/main.js",
+    ):
         scope = scope_mod.plan_daily_gate_scope(
             str(REPO_ROOT), scope_mod.ChangedPathSet([source], True, "frontend"), specs
         )
@@ -166,10 +171,21 @@ def test_full_quality_gate_preserves_all_checks_and_merged_import_cycles():
     checks = full_gate.plan_gate_checks(root, allow_dirty_worktree=True)
     ids = [spec.check_id for spec in checks]
     assert set(ids) == {
-        "sql_boundary", "private_imports", "dead_path_literals", "over_defense", "read_cache_boundary",
-        ENTRY_DEAD_CODE_ISLANDS, ENTRY_SOLVER_GO_GATE, ENTRY_PYRIGHT_GATE_FULL,
-        ENTRY_PYRIGHT_TOOLS_FULL, ENTRY_IMPORT_CYCLES_ALL_SCOPES, ENTRY_FULL_TEST_DEBT,
-        "source_format", "ruff_check_full", "py38_syntax_check", "debt_ledger_sync",
+        "sql_boundary",
+        "private_imports",
+        "dead_path_literals",
+        "over_defense",
+        "read_cache_boundary",
+        ENTRY_DEAD_CODE_ISLANDS,
+        ENTRY_SOLVER_GO_GATE,
+        ENTRY_PYRIGHT_GATE_FULL,
+        ENTRY_PYRIGHT_TOOLS_FULL,
+        ENTRY_IMPORT_CYCLES_ALL_SCOPES,
+        ENTRY_FULL_TEST_DEBT,
+        "source_format",
+        "ruff_check_full",
+        "py38_syntax_check",
+        "debt_ledger_sync",
     }
     assert len(ids) == len(set(ids))
     assert ids.index(ENTRY_PYRIGHT_GATE_FULL) < ids.index(ENTRY_FULL_TEST_DEBT)

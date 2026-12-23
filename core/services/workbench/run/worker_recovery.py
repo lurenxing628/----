@@ -54,9 +54,11 @@ def recover_unfinished_runs(
         ends = []
         for row in rows:
             capture = decode_capture_row(row["run_ref"], row)
-            ends.append(prepare_terminal_without_results(
-                row, capture, admit_generation_facts(capture), INTERRUPTED_RECEIPT, finished_at
-            ))
+            ends.append(
+                prepare_terminal_without_results(
+                    row, capture, admit_generation_facts(capture), INTERRUPTED_RECEIPT, finished_at
+                )
+            )
         with TransactionManager(conn).transaction(begin_immediate=True):
             for end in ends:
                 record_terminal_without_results(conn, end)

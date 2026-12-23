@@ -82,7 +82,9 @@ def adoption_error_boundary():
     try:
         yield
     except CandidateAdoptionBlocked as exc:
-        raise TrialAdoptionBlocked(exc.code, "试调方案没有通过采用前的核对，正式计划没有改变。请回到试调列表重新预检。") from exc
+        raise TrialAdoptionBlocked(
+            exc.code, "试调方案没有通过采用前的核对，正式计划没有改变。请回到试调列表重新预检。"
+        ) from exc
     except TrialAdoptionBlocked:
         raise
     except WorkbenchCommandRejected as exc:
@@ -96,7 +98,9 @@ def adoption_error_boundary():
     except AppError as exc:
         if not adoption_business_rejection(exc):
             raise
-        raise TrialAdoptionBlocked("scenario_constraint_unproven", "试调方案的现场数据、编号或约束资料不完整，没有执行正式采用。") from exc
+        raise TrialAdoptionBlocked(
+            "scenario_constraint_unproven", "试调方案的现场数据、编号或约束资料不完整，没有执行正式采用。"
+        ) from exc
 
 
 class _LoadedTrialAdoption(NamedTuple):
@@ -137,14 +141,20 @@ def _check_trial_adoption(scenario_ref, loaded: _LoadedTrialAdoption) -> _Valida
     admission = scenario.head["admission"]
     baseline = admission["baseline"]
     evaluation = _scenario_validator(admission, scenario.rows, live).evaluate()
-    plan = verify_adoption_gates(admission, scenario.origin, scenario.rows, live, evaluation, saved_scenario=scenario.saved)
+    plan = verify_adoption_gates(
+        admission, scenario.origin, scenario.rows, live, evaluation, saved_scenario=scenario.saved
+    )
     check_trial_adoptable_work(
         plan.prepared, plan.payload, plan.deferred_reasons, live, adopted_effort=scenario.saved["operation_effort"]
     )
     head = scenario.head
-    binding = {"scenario_ref": scenario_ref, "draft_ref": head["draft_ref"],
-               "scenario_revision": head["scenario_revision"],
-               "baseline_ref": baseline["plan_ref"], "baseline_version": baseline["version"]}
+    binding = {
+        "scenario_ref": scenario_ref,
+        "draft_ref": head["draft_ref"],
+        "scenario_revision": head["scenario_revision"],
+        "baseline_ref": baseline["plan_ref"],
+        "baseline_version": baseline["version"],
+    }
     return _ValidatedTrialAdoption(scenario, baseline, {"binding": binding}, plan, evaluation.issues)
 
 
@@ -182,8 +192,12 @@ def validate_trial_adoption(conn, scenario_ref, *, clock: Callable[[], datetime]
         except StoredJsonCorrupt as exc:
             raise TrialAdoptionBlocked("trial_snapshot_invalid", _SCENARIO_CORRUPT) from exc
         evidence = assemble_adoption_evidence(
-            scenario_ref=scenario_ref, scenario=scenario, baseline=validated.baseline,
-            snapshot=validated.snapshot, plan=validated.plan, evaluated_at=loaded.read["evaluated_at"],
+            scenario_ref=scenario_ref,
+            scenario=scenario,
+            baseline=validated.baseline,
+            snapshot=validated.snapshot,
+            plan=validated.plan,
+            evaluated_at=loaded.read["evaluated_at"],
         )
         return evidence, preflight.stamp
 
@@ -202,11 +216,18 @@ def _provenance_and_snapshots(scenario_ref, scenario, labels, payload, prepared,
     admission = head["admission"]
     base_meta = baseline_capture(admission["baseline"], head["created_at"], kind="trial_creation_official")
     provenance = {
-        "source_kind": "trial_adoption", "source_ref": scenario_ref, "source_label": saved["name"],
-        "run_ref": None, "draft_ref": head["draft_ref"], "accepted_at": head["created_at"],
-        "finished_at": saved["saved_at"], "algorithm_json": None,
-        "baseline_version": base_meta["version"], "baseline_ref": base_meta["baseline_ref"],
-        "baseline_kind": base_meta["kind"], "baseline_captured_at": base_meta["captured_at"],
+        "source_kind": "trial_adoption",
+        "source_ref": scenario_ref,
+        "source_label": saved["name"],
+        "run_ref": None,
+        "draft_ref": head["draft_ref"],
+        "accepted_at": head["created_at"],
+        "finished_at": saved["saved_at"],
+        "algorithm_json": None,
+        "baseline_version": base_meta["version"],
+        "baseline_ref": base_meta["baseline_ref"],
+        "baseline_kind": base_meta["kind"],
+        "baseline_captured_at": base_meta["captured_at"],
         "baseline_captured_task_count": base_meta["captured_task_count"],
         "operation_effort": _adopted_operation_effort(saved["operation_effort"], origin),
     }
@@ -218,9 +239,12 @@ def _provenance_and_snapshots(scenario_ref, scenario, labels, payload, prepared,
         new_slot = is_new_slot(current)
         op_type_ref, op_type_label = labels.slot_type(trial_row, new_slot=new_slot)
         task_snapshots[sched_row.op_id] = build_task_snapshot(
-            operation=orig["operation"], batch=orig["batch"],
-            execution=admission["execution"][ref], quantity_basis="trial_creation",
-            op_type_ref=op_type_ref, op_type_label=op_type_label,
+            operation=orig["operation"],
+            batch=orig["batch"],
+            execution=admission["execution"][ref],
+            quantity_basis="trial_creation",
+            op_type_ref=op_type_ref,
+            op_type_label=op_type_label,
             machine=labels.current_resource("machine", current["machine_ref"], new_slot=new_slot),
             operator=labels.current_resource("operator", current["operator_ref"], new_slot=new_slot),
             supplier=labels.supplier(trial_row),
@@ -230,8 +254,12 @@ def _provenance_and_snapshots(scenario_ref, scenario, labels, payload, prepared,
         member = origin.unarranged[ref]
         op_type_ref, op_type_label = labels.work_type(member["operation"])
         task_snapshots[op_id] = build_work_snapshot(
-            operation=member["operation"], batch=member["batch"], execution=admission["execution"][ref],
-            quantity_basis="trial_creation", op_type_ref=op_type_ref, op_type_label=op_type_label,
+            operation=member["operation"],
+            batch=member["batch"],
+            execution=admission["execution"][ref],
+            quantity_basis="trial_creation",
+            op_type_ref=op_type_ref,
+            op_type_label=op_type_label,
             supplier=labels.work_supplier(member["operation"]),
         )
     return provenance, task_snapshots
@@ -246,10 +274,18 @@ def assemble_adoption_evidence(
         scenario_ref, scenario, labels, plan.payload, plan.prepared, plan.deferred_reasons
     )
     return TrialAdoptionEvidence(
-        scenario=scenario, baseline=baseline, snapshot=snapshot,
-        prepared=plan.prepared, payload=plan.payload, run_window=run_window(scenario.origin.source),
-        provenance=provenance, task_snapshots=task_snapshots, deferred_reasons=plan.deferred_reasons,
-        adoption_labels=_adoption_labels(scenario), labels=labels, evaluated_at=evaluated_at,
+        scenario=scenario,
+        baseline=baseline,
+        snapshot=snapshot,
+        prepared=plan.prepared,
+        payload=plan.payload,
+        run_window=run_window(scenario.origin.source),
+        provenance=provenance,
+        task_snapshots=task_snapshots,
+        deferred_reasons=plan.deferred_reasons,
+        adoption_labels=_adoption_labels(scenario),
+        labels=labels,
+        evaluated_at=evaluated_at,
     )
 
 

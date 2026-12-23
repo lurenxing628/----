@@ -47,8 +47,12 @@ def summary():
 
 
 def _gap(ref, title, issues):
-    return {"source_ref": ref, "subject": title, "code": issues[0]["code"],
-            "message": "；".join(issue["message"] for issue in issues)}
+    return {
+        "source_ref": ref,
+        "subject": title,
+        "code": issues[0]["code"],
+        "message": "；".join(issue["message"] for issue in issues),
+    }
 
 
 def _receipt_risk(item):
@@ -104,7 +108,12 @@ def _completed_unregistered_gaps(result, rows):
         detail = _gap(
             op_ref,
             row["batch_id"] + " · " + label + "（" + business_code + "）",
-            [source_issue("completed_without_outsourcing_receipt", "现场报工已确认整道完工，但尚未登记外协收发单，请补齐核对。")],
+            [
+                source_issue(
+                    "completed_without_outsourcing_receipt",
+                    "现场报工已确认整道完工，但尚未登记外协收发单，请补齐核对。",
+                )
+            ],
         )
         detail["kind"] = "completed_unregistered"
         detail["operation"] = {"code": business_code, "name": label}
@@ -114,7 +123,9 @@ def _completed_unregistered_gaps(result, rows):
     return completed_refs
 
 
-def _due_unregistered_items(plan_state, analysis_batch_refs, planned_task_rows, now, registered_op_refs, completed_refs):
+def _due_unregistered_items(
+    plan_state, analysis_batch_refs, planned_task_rows, now, registered_op_refs, completed_refs
+):
     if plan_state != "loaded":
         return []
     batch_refs = analysis_batch_refs
@@ -129,21 +140,23 @@ def _due_unregistered_items(plan_state, analysis_batch_refs, planned_task_rows, 
         if planned_start > now:
             continue
         planned_end = us_to_datetime(raw_task["end_us"])
-        due.append({
-            "batch_ref": batch_refs[raw_task["batch_id"]],
-            "operation_ref": op_ref,
-            "batch_code": raw_task["batch_id"],
-            "piece_id": raw_task["piece_id"],
-            "seq": raw_task["seq"],
-            "op_code": raw_task["op_code"],
-            "op_type_name": raw_task["op_type_name"],
-            # 外协供应商取这一版计划基准行冻结的永久编号与名称，没记供应商时两者都是 None。
-            "supplier_ref": raw_task["supplier_ref"],
-            "supplier_label": raw_task["supplier_label"],
-            "planned_start": planned_start.isoformat(sep=" ", timespec="seconds"),
-            "planned_end": planned_end.isoformat(sep=" ", timespec="seconds"),
-            "overdue_end": planned_end < now,
-        })
+        due.append(
+            {
+                "batch_ref": batch_refs[raw_task["batch_id"]],
+                "operation_ref": op_ref,
+                "batch_code": raw_task["batch_id"],
+                "piece_id": raw_task["piece_id"],
+                "seq": raw_task["seq"],
+                "op_code": raw_task["op_code"],
+                "op_type_name": raw_task["op_type_name"],
+                # 外协供应商取这一版计划基准行冻结的永久编号与名称，没记供应商时两者都是 None。
+                "supplier_ref": raw_task["supplier_ref"],
+                "supplier_label": raw_task["supplier_label"],
+                "planned_start": planned_start.isoformat(sep=" ", timespec="seconds"),
+                "planned_end": planned_end.isoformat(sep=" ", timespec="seconds"),
+                "overdue_end": planned_end < now,
+            }
+        )
     return bounded(due)
 
 
@@ -162,9 +175,7 @@ def load_external_from_plan(conn, now, *, plan_state, analysis_batch_refs, plann
     else:
         captured = {}
     registered_op_refs = {
-        op_ref
-        for rows in receipt_facts.values()
-        for op_ref in rows["header"]["target"]["operation_refs"]
+        op_ref for rows in receipt_facts.values() for op_ref in rows["header"]["target"]["operation_refs"]
     }
     completed_rows = bounded(reader.sources.repo.completed_unregistered_external_rows(MAX_ROWS))
     completed_refs = _completed_unregistered_gaps(result, completed_rows)

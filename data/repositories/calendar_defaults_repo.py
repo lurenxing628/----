@@ -8,6 +8,8 @@ class CalendarDefaultsRepository(BaseRepository):
         return self.fetchone("SELECT * FROM WorkbenchCalendarDefaults WHERE singleton=1")
 
     def set_periods(self, periods_json):
-        self.execute("""INSERT INTO WorkbenchCalendarDefaults(singleton,periods_json) VALUES(1,?)
+        self.execute(
+            """INSERT INTO WorkbenchCalendarDefaults(singleton,periods_json) VALUES(1,?)
             ON CONFLICT(singleton) DO UPDATE SET periods_json=excluded.periods_json, revision=revision+1""",
-                     (periods_json,))
+            (periods_json,),
+        )

@@ -53,9 +53,11 @@ def test_single_pass_indexes_are_present_and_used_for_single_column_lookups(tmp_
         assert set(ADDED) <= indexes
         assert "idx_batch_operations_batch" in indexes
         assert "idx_part_operations_part" not in indexes
-        for table, column, name in (("BatchMaterials", "batch_id", "idx_batch_materials_batch"),
-                                    ("BatchOperations", "supplier_id", "idx_batch_operations_supplier"),
-                                    ("PartOperations", "supplier_id", "idx_part_operations_supplier")):
+        for table, column, name in (
+            ("BatchMaterials", "batch_id", "idx_batch_materials_batch"),
+            ("BatchOperations", "supplier_id", "idx_batch_operations_supplier"),
+            ("PartOperations", "supplier_id", "idx_part_operations_supplier"),
+        ):
             plan = conn.execute("EXPLAIN QUERY PLAN SELECT id FROM " + table + " WHERE " + column + "=?", ("key",))
             assert any(name in row[3] for row in plan)
         # 资源页的引用计数与校准取“该模板最近一次采用”，按仓储实际发出的语句各自命中索引，不扫整张业务表。
@@ -66,19 +68,22 @@ def test_single_pass_indexes_are_present_and_used_for_single_column_lookups(tmp_
             counts.assigned_counts(kind, ["R1"])
         WorkbenchCalibrationAdoptionRepository(conn).latest_adoption("0" * 48)
         conn.set_trace_callback(None)
-        for read, name in (("FROM PartOperations WHERE op_type_id", "idx_part_operations_op_type"),
-                           ("FROM BatchOperations WHERE op_type_id", "idx_batch_operations_op_type"),
-                           ("FROM BatchOperations WHERE machine_id", "idx_batch_operations_machine"),
-                           ("FROM BatchOperations WHERE operator_id", "idx_batch_operations_operator"),
-                           ("FROM WorkbenchCalibrationAdoptions WHERE template_operation_ref",
-                            "idx_wb_calibration_adoption_template")):
+        for read, name in (
+            ("FROM PartOperations WHERE op_type_id", "idx_part_operations_op_type"),
+            ("FROM BatchOperations WHERE op_type_id", "idx_batch_operations_op_type"),
+            ("FROM BatchOperations WHERE machine_id", "idx_batch_operations_machine"),
+            ("FROM BatchOperations WHERE operator_id", "idx_batch_operations_operator"),
+            ("FROM WorkbenchCalibrationAdoptions WHERE template_operation_ref", "idx_wb_calibration_adoption_template"),
+        ):
             sql = next(statement for statement in statements if read in statement)
             plan = conn.execute("EXPLAIN QUERY PLAN " + sql)
             assert any(name in row[3] for row in plan), sql
 
 
-@pytest.mark.parametrize(("backup_kind", "reason"), [("v50", "SchemaVersion=50 低于当前程序支持版本"),
-                                                     ("empty", "SchemaVersion=0 低于当前程序支持版本")])
+@pytest.mark.parametrize(
+    ("backup_kind", "reason"),
+    [("v50", "SchemaVersion=50 低于当前程序支持版本"), ("empty", "SchemaVersion=0 低于当前程序支持版本")],
+)
 def test_restore_admission_refuses_a_non_current_backup(tmp_path, backup_kind, reason):
     """恢复源准入与非空库启动同一套规则：旧版本库与 0 业务表空库在只读源连接上就被拒，不会被补成新库。"""
     if backup_kind == "v50":
@@ -126,10 +131,20 @@ def test_retained_sql_readers_use_integer_endpoints_without_row_udf_parsing(tmp_
             conn,
             1,
             [
-                {"id": 2, "op_id": 2, "machine_id": "M1",
-                 "start_time": "2026-10-15T09:00:00", "end_time": "2026-10-15T09:30:00"},
-                {"id": 3, "op_id": 3, "machine_id": "M1",
-                 "start_time": "2026-10-15T08:00:00.123456", "end_time": "2026-10-15T08:00:00.123456"},
+                {
+                    "id": 2,
+                    "op_id": 2,
+                    "machine_id": "M1",
+                    "start_time": "2026-10-15T09:00:00",
+                    "end_time": "2026-10-15T09:30:00",
+                },
+                {
+                    "id": 3,
+                    "op_id": 3,
+                    "machine_id": "M1",
+                    "start_time": "2026-10-15T08:00:00.123456",
+                    "end_time": "2026-10-15T08:00:00.123456",
+                },
             ],
         )
         conn.commit()
@@ -144,7 +159,8 @@ def test_retained_sql_readers_use_integer_endpoints_without_row_udf_parsing(tmp_
         )
         # 设备 M1 上只读出那段区间，按保存的整数微秒比较；亚秒点事件不占设备时长，在 SQL 里就排除。
         assert [(row["start_us"], row["end_us"]) for row in rows] == [
-            (datetime_to_us(datetime(2026, 10, 15, 9)), datetime_to_us(datetime(2026, 10, 15, 9, 30)))]
+            (datetime_to_us(datetime(2026, 10, 15, 9)), datetime_to_us(datetime(2026, 10, 15, 9, 30)))
+        ]
         # 利用率明细同样只读占资源时长的正时长本厂跨度，在 SQL 层排除亚秒点事件。
         assert [(row["start_us"], row["end_us"]) for row in basis_rows] == [
             (datetime_to_us(datetime(2026, 10, 15, 8)), datetime_to_us(datetime(2026, 10, 15, 9))),
@@ -192,14 +208,17 @@ def test_startup_captures_journal_once_and_wsgi_only_observes_memory(db_env, tmp
 
     monkeypatch.setattr(SystemMaintenanceJournal, "_json_paths", count_scans)
     scope = str(tmp_path / "launcher")
-    payload = acquire_runtime_lock(scope, owner=current_runtime_owner(), exe_path=current_process_executable(), db_path=db_env)
+    payload = acquire_runtime_lock(
+        scope, owner=current_runtime_owner(), exe_path=current_process_executable(), db_path=db_env
+    )
     runtime = gate = None
     try:
         app = factory.create_app_core()
         gate = app.extensions["workbench_request_lifecycle"]
         assert app.extensions["workbench_startup_maintenance_verified"] is True
-        runtime = install_run_lifecycle(SimpleNamespace(install_run_runtime=install_workbench_run_runtime),
-                                        app, {"payload": payload})
+        runtime = install_run_lifecycle(
+            SimpleNamespace(install_run_runtime=install_workbench_run_runtime), app, {"payload": payload}
+        )
         controller = app.extensions["workbench_system_restore_host"]
         assert runtime.ready and len(scans) == 1
         assert "workbench_startup_maintenance_verified" not in app.extensions
@@ -264,7 +283,9 @@ def test_lifecycle_enters_recovery_without_recapturing_startup_journal(db_env, t
 
     monkeypatch.setattr(SystemMaintenanceJournal, "_json_paths", count_scans)
     scope = str(tmp_path / "recovery-launcher")
-    payload = acquire_runtime_lock(scope, owner=current_runtime_owner(), exe_path=current_process_executable(), db_path=db_env)
+    payload = acquire_runtime_lock(
+        scope, owner=current_runtime_owner(), exe_path=current_process_executable(), db_path=db_env
+    )
     runtime = None
     try:
         monkeypatch.setenv("APS_ENV", "production")
@@ -277,7 +298,11 @@ def test_lifecycle_enters_recovery_without_recapturing_startup_journal(db_env, t
         assert app.extensions[RECOVERY]
         assert state["runtime"] is runtime
         assert len(scans) == 1
-        assert app.test_client().get("/api/workbench/v1/system/restore-host").get_json()["data"]["host"]["restart_required"]
+        assert (
+            app.test_client()
+            .get("/api/workbench/v1/system/restore-host")
+            .get_json()["data"]["host"]["restart_required"]
+        )
         assert len(scans) == 1
     finally:
         if runtime is not None:
@@ -319,23 +344,34 @@ def test_source_revision_triggers_run_on_updates_of_machines_hours_and_downtimes
         assert select_source_revisions(conn, keys) == {key: before[key] + 1 for key in keys}
 
 
-@pytest.mark.parametrize("statement", [
-    "INSERT INTO Machines(machine_id, name, status) VALUES ('M2', 'Mill', 'Active')",
-    "INSERT INTO Machines(machine_id, name) VALUES (' M2 ', 'Mill')",
-    "INSERT INTO Machines(machine_id, name) VALUES ('M2' || char(12288), 'Mill')",
-    "INSERT INTO Machines(machine_id, name) VALUES ('M' || char(0) || '2', 'Mill')",
-    "INSERT INTO WorkbenchMachineGroups(group_id, name) VALUES (' G1', 'Group')",
-    "INSERT INTO OperatorMachine(operator_id, machine_id, is_primary) VALUES ('O1', 'M1', '主操')",
-    "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name) VALUES ('  ', 'B', 2, 'Turning')",
-    "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name) VALUES ('B-2 ', 'B', 2, 'Turning')",
-    "INSERT INTO MachineDowntimes(machine_id, start_time, end_time, start_us, end_us, reason_code) "
-    "VALUES ('M1', '2026-10-15 08:00:00', '2026-10-15 08:00:00', 1, 1, 'maintenance')",
-    "UPDATE Schedule SET is_point_event = 1",
-], ids=[
-    "status-alias", "padded-pk", "ideographic-space-pk", "nul-pk", "padded-group-pk",
-    "primary-alias", "blank-op-code", "trailing-space-op-code",
-    "empty-downtime", "point-event-with-duration",
-])
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "INSERT INTO Machines(machine_id, name, status) VALUES ('M2', 'Mill', 'Active')",
+        "INSERT INTO Machines(machine_id, name) VALUES (' M2 ', 'Mill')",
+        "INSERT INTO Machines(machine_id, name) VALUES ('M2' || char(12288), 'Mill')",
+        "INSERT INTO Machines(machine_id, name) VALUES ('M' || char(0) || '2', 'Mill')",
+        "INSERT INTO WorkbenchMachineGroups(group_id, name) VALUES (' G1', 'Group')",
+        "INSERT INTO OperatorMachine(operator_id, machine_id, is_primary) VALUES ('O1', 'M1', '主操')",
+        "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name) VALUES ('  ', 'B', 2, 'Turning')",
+        "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name) VALUES ('B-2 ', 'B', 2, 'Turning')",
+        "INSERT INTO MachineDowntimes(machine_id, start_time, end_time, start_us, end_us, reason_code) "
+        "VALUES ('M1', '2026-10-15 08:00:00', '2026-10-15 08:00:00', 1, 1, 'maintenance')",
+        "UPDATE Schedule SET is_point_event = 1",
+    ],
+    ids=[
+        "status-alias",
+        "padded-pk",
+        "ideographic-space-pk",
+        "nul-pk",
+        "padded-group-pk",
+        "primary-alias",
+        "blank-op-code",
+        "trailing-space-op-code",
+        "empty-downtime",
+        "point-event-with-duration",
+    ],
+)
 def test_storage_rejects_non_canonical_enum_values_and_time_shapes(tmp_path, statement):
     """存储只收规范值：别名只在导入入口翻译，读侧因此不再为脏值留分支。"""
     import sqlite3
@@ -350,17 +386,29 @@ def test_storage_rejects_non_canonical_enum_values_and_time_shapes(tmp_path, sta
             conn.execute(statement)
 
 
-@pytest.mark.parametrize("statement", [
-    "UPDATE Schedule SET start_us = start_us + 0.5",
-    "UPDATE Schedule SET end_us = 'later'",
-    "UPDATE Schedule SET end_us = 253402300800000000",
-    "UPDATE MachineDowntimes SET end_us = 1.0e20",
-    "UPDATE MachineDowntimes SET end_us = 'later'",
-    "UPDATE ScheduleHistory SET op_count = 0.5",
-    "UPDATE ScheduleHistory SET op_count = -1",
-    "UPDATE ScheduleHistory SET op_count = 9007199254740992",
-], ids=["fractional-us", "text-us", "beyond-datetime-max", "beyond-int64", "downtime-text-us", "fractional-count",
-        "negative-count", "count-beyond-2^53"])
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "UPDATE Schedule SET start_us = start_us + 0.5",
+        "UPDATE Schedule SET end_us = 'later'",
+        "UPDATE Schedule SET end_us = 253402300800000000",
+        "UPDATE MachineDowntimes SET end_us = 1.0e20",
+        "UPDATE MachineDowntimes SET end_us = 'later'",
+        "UPDATE ScheduleHistory SET op_count = 0.5",
+        "UPDATE ScheduleHistory SET op_count = -1",
+        "UPDATE ScheduleHistory SET op_count = 9007199254740992",
+    ],
+    ids=[
+        "fractional-us",
+        "text-us",
+        "beyond-datetime-max",
+        "beyond-int64",
+        "downtime-text-us",
+        "fractional-count",
+        "negative-count",
+        "count-beyond-2^53",
+    ],
+)
 def test_storage_types_microsecond_and_count_columns_as_exact_integers(tmp_path, statement):
     """INTEGER 亲和存得下小数、非数字文本和超出 int64 的数，先后 CHECK 也拦不住（整数 < 文本）；列上的类型约束拦住，
     读侧因此直接用库里的值。"""
@@ -405,12 +453,19 @@ def _assert_stored_integer(conn, table, column, value):
     assert [tuple(row) for row in rows] == [("integer", value)]
 
 
-_CYCLE_COLUMNS = [("Suppliers", "default_ext_us"), ("PartOperations", "ext_us"), ("ExternalGroups", "total_us"),
-                  ("BatchOperations", "ext_us")]
+_CYCLE_COLUMNS = [
+    ("Suppliers", "default_ext_us"),
+    ("PartOperations", "ext_us"),
+    ("ExternalGroups", "total_us"),
+    ("BatchOperations", "ext_us"),
+]
 
 
-@pytest.mark.parametrize("value", [0, -1, _CYCLE_US_MAX + 1, 1.5, "'later'"],
-                         ids=["zero", "negative", "beyond-100-years", "fraction", "text"])
+@pytest.mark.parametrize(
+    "value",
+    [0, -1, _CYCLE_US_MAX + 1, 1.5, "'later'"],
+    ids=["zero", "negative", "beyond-100-years", "fraction", "text"],
+)
 @pytest.mark.parametrize(("table", "column"), _CYCLE_COLUMNS)
 def test_storage_types_external_cycle_columns_as_microseconds_in_one_century(tmp_path, table, column, value):
     """INTEGER 亲和存得下小数和文本；列上的 CHECK 按写入的同一值域 1 微秒..36500 天拦住，读侧直接用库里的值。"""
@@ -453,12 +508,19 @@ def test_storage_keeps_in_range_cycles_and_bumps_their_source_revisions(tmp_path
             conn.execute("UPDATE Suppliers SET default_ext_us = NULL")
 
 
-_DEMAND_COLUMNS = [("PartOperations", "setup_us"), ("PartOperations", "unit_us"), ("BatchOperations", "setup_us"),
-                   ("BatchOperations", "unit_us"), ("Schedule", "setup_us"), ("Schedule", "unit_us")]
+_DEMAND_COLUMNS = [
+    ("PartOperations", "setup_us"),
+    ("PartOperations", "unit_us"),
+    ("BatchOperations", "setup_us"),
+    ("BatchOperations", "unit_us"),
+    ("Schedule", "setup_us"),
+    ("Schedule", "unit_us"),
+]
 
 
-@pytest.mark.parametrize("value", [-1, _DEMAND_US_MAX + 1, 1.5, "'later'"],
-                         ids=["negative", "beyond-250000h", "fraction", "text"])
+@pytest.mark.parametrize(
+    "value", [-1, _DEMAND_US_MAX + 1, 1.5, "'later'"], ids=["negative", "beyond-250000h", "fraction", "text"]
+)
 @pytest.mark.parametrize(("table", "column"), _DEMAND_COLUMNS)
 def test_storage_types_work_duration_columns_as_microseconds_up_to_250000_hours(tmp_path, table, column, value):
     """准备与单件工时存整数微秒 0..250000 小时：INTEGER 亲和存得下负数、小数和文本，列上的 CHECK 拦住。"""
@@ -500,8 +562,11 @@ def _calendar_days(conn):
             VALUES ('O1', '2026-10-15', 'workday', 10000, 'yes', 'yes', '[]');""")
 
 
-@pytest.mark.parametrize("value", [0, -1, _EFFICIENCY_BP_MAX + 1, 0.8, 1.5, "'later'", "NULL"],
-                         ids=["zero", "negative", "beyond-200-percent", "ratio", "fraction", "text", "null"])
+@pytest.mark.parametrize(
+    "value",
+    [0, -1, _EFFICIENCY_BP_MAX + 1, 0.8, 1.5, "'later'", "NULL"],
+    ids=["zero", "negative", "beyond-200-percent", "ratio", "fraction", "text", "null"],
+)
 @pytest.mark.parametrize("table", ["WorkCalendar", "OperatorCalendar"])
 def test_storage_types_calendar_efficiency_as_basis_points(tmp_path, table, value):
     """日历效率存万分比整数 1..20000（10000 即 100%）：零、负数、超过 200%、旧比值小数、文本与空值都由列约束拦住。"""
@@ -549,12 +614,22 @@ def test_storage_types_plan_impact_spans_as_signed_microseconds(tmp_path):
             "batch_id, part_no, is_pinned, color_tier, shift_us, slack_us, details_json) "
             "VALUES ('run_candidate', ?, 'none', '', ?, 'B', 'P', 0, 'neutral', ?, ?, '{}')"
         )
-        for target, shift, slack in (("earlier", -3_600_000_000, -1), ("later", 1, 86_400_000_000), ("unknown", None, None)):
+        for target, shift, slack in (
+            ("earlier", -3_600_000_000, -1),
+            ("later", 1, 86_400_000_000),
+            ("unknown", None, None),
+        ):
             conn.execute(insert, (target, batch_ref, shift, slack))
-        assert [tuple(row) for row in conn.execute(
-            "SELECT target_ref, typeof(shift_us), shift_us, slack_us FROM WorkbenchPlanImpacts ORDER BY target_ref"
-        )] == [("earlier", "integer", -3_600_000_000, -1), ("later", "integer", 1, 86_400_000_000),
-                         ("unknown", "null", None, None)]
+        assert [
+            tuple(row)
+            for row in conn.execute(
+                "SELECT target_ref, typeof(shift_us), shift_us, slack_us FROM WorkbenchPlanImpacts ORDER BY target_ref"
+            )
+        ] == [
+            ("earlier", "integer", -3_600_000_000, -1),
+            ("later", "integer", 1, 86_400_000_000),
+            ("unknown", "null", None, None),
+        ]
         for index, (shift, slack) in enumerate(((-0.5, 0), (0, 1.5), ("later", 0), (0, "later"))):
             with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
                 conn.execute(insert, ("bad-" + str(index), batch_ref, shift, slack))
@@ -591,10 +666,15 @@ def test_storage_requires_the_adopted_unit_duration_of_a_calibration(tmp_path):
 
         adopt(1, None, 1_440_000_000)
         adopt(2, 1_200_000_000, 0)
-        assert [tuple(row) for row in conn.execute(
-            "SELECT old_unit_us, typeof(new_unit_us), new_unit_us FROM WorkbenchCalibrationAdoptions ORDER BY adoption_ref"
-        )] == [(None, "integer", 1_440_000_000), (1_200_000_000, "integer", 0)]
-        with pytest.raises(sqlite3.IntegrityError, match="NOT NULL constraint failed: WorkbenchCalibrationAdoptions.new_unit_us"):
+        assert [
+            tuple(row)
+            for row in conn.execute(
+                "SELECT old_unit_us, typeof(new_unit_us), new_unit_us FROM WorkbenchCalibrationAdoptions ORDER BY adoption_ref"
+            )
+        ] == [(None, "integer", 1_440_000_000), (1_200_000_000, "integer", 0)]
+        with pytest.raises(
+            sqlite3.IntegrityError, match="NOT NULL constraint failed: WorkbenchCalibrationAdoptions.new_unit_us"
+        ):
             adopt(3, 1_200_000_000, None)
         for number, (old_unit_us, new_unit_us) in enumerate(((None, 0.5), (None, -1), (1.5, 1)), 4):
             with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
@@ -611,8 +691,13 @@ def _context_and_arrival(conn):
         (_TWO_DAYS_US,),
     ).lastrowid
     tpl_id = conn.execute("SELECT id FROM PartOperations WHERE part_no='P' AND seq=1").fetchone()[0]
-    tpl_ref = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='template_operation' AND entity_key=? AND active=1", (str(tpl_id),)).fetchone()[0]
-    grp_ref = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='template_external_group' AND entity_key='G' AND active=1").fetchone()[0]
+    tpl_ref = conn.execute(
+        "SELECT ref FROM WorkbenchEntityRefs WHERE kind='template_operation' AND entity_key=? AND active=1",
+        (str(tpl_id),),
+    ).fetchone()[0]
+    grp_ref = conn.execute(
+        "SELECT ref FROM WorkbenchEntityRefs WHERE kind='template_external_group' AND entity_key='G' AND active=1"
+    ).fetchone()[0]
     conn.execute(
         "INSERT INTO BatchExternalContexts(operation_id, part_no, sequence, template_operation_id, template_status, "
         "group_id, start_sequence, end_sequence, merge_mode, total_us, supplier_id, group_ref, "
@@ -624,39 +709,67 @@ def _context_and_arrival(conn):
         INSERT INTO BatchMaterials(id, batch_id, material_id, required_qty, reviewed_batch_quantity, quantity_review_required)
             VALUES (1, 'B', 'MAT', 1, 5, 0);
         INSERT INTO BatchMaterialArrivals(requirement_id, arrival_date, quantity) VALUES (1, '2026-10-15', 1);""")
-    assert conn.execute("SELECT merge_mode, total_us FROM BatchExternalContexts").fetchone()[:] == ("merged", _TWO_DAYS_US)
+    assert conn.execute("SELECT merge_mode, total_us FROM BatchExternalContexts").fetchone()[:] == (
+        "merged",
+        _TWO_DAYS_US,
+    )
 
 
-@pytest.mark.parametrize(("table", "column", "value"), [
-    ("BatchExternalContexts", "merge_mode", "'Merged'"),
-    ("BatchExternalContexts", "merge_mode", "1"),
-    ("BatchExternalContexts", "total_us", "0"),
-    ("BatchExternalContexts", "total_us", "1.5"),
-    ("BatchExternalContexts", "total_us", "'later'"),
-    ("BatchMaterialArrivals", "quantity", "'later'"),
-    ("BatchMaterialArrivals", "quantity", "9007199254740992"),
-    ("BatchMaterials", "required_qty", "0"),
-    ("BatchMaterials", "required_qty", "-1"),
-    ("BatchMaterials", "required_qty", "'later'"),
-    ("BatchMaterials", "required_qty", "9007199254740992"),
-    ("BatchMaterials", "required_qty", "NULL"),
-    ("BatchMaterials", "available_qty", "-0.1"),
-    ("BatchMaterials", "available_qty", "'later'"),
-    ("BatchMaterials", "available_qty", "9007199254740992"),
-    ("BatchMaterials", "available_qty", "NULL"),
-    ("BatchMaterials", "reviewed_batch_quantity", "'later'"),
-    ("BatchMaterials", "reviewed_batch_quantity", "1.5"),
-    ("BatchMaterials", "reviewed_batch_quantity", "-1"),
-    ("BatchMaterials", "reviewed_batch_quantity", "9007199254740992"),
-    ("BatchMaterials", "reviewed_batch_quantity", "0"),
-    ("BatchMaterials", "quantity_review_required", "1"),
-    ("BatchMaterials", "quantity_review_required", "2"),
-    ("BatchMaterials", "quantity_review_required", "NULL"),
-], ids=["merge-alias", "merge-number", "zero-cycle", "fraction-cycle", "text-cycle", "text-arrival", "arrival-beyond-2^53",
-        "zero-required", "negative-required", "text-required", "required-beyond-2^53",
-        "null-required", "negative-available", "text-available", "available-beyond-2^53",
-        "null-available", "text-review", "fraction-review", "negative-review", "review-beyond-2^53", "zero-review",
-        "review-and-required-mutex", "bad-review-flag", "null-review-flag"])
+@pytest.mark.parametrize(
+    ("table", "column", "value"),
+    [
+        ("BatchExternalContexts", "merge_mode", "'Merged'"),
+        ("BatchExternalContexts", "merge_mode", "1"),
+        ("BatchExternalContexts", "total_us", "0"),
+        ("BatchExternalContexts", "total_us", "1.5"),
+        ("BatchExternalContexts", "total_us", "'later'"),
+        ("BatchMaterialArrivals", "quantity", "'later'"),
+        ("BatchMaterialArrivals", "quantity", "9007199254740992"),
+        ("BatchMaterials", "required_qty", "0"),
+        ("BatchMaterials", "required_qty", "-1"),
+        ("BatchMaterials", "required_qty", "'later'"),
+        ("BatchMaterials", "required_qty", "9007199254740992"),
+        ("BatchMaterials", "required_qty", "NULL"),
+        ("BatchMaterials", "available_qty", "-0.1"),
+        ("BatchMaterials", "available_qty", "'later'"),
+        ("BatchMaterials", "available_qty", "9007199254740992"),
+        ("BatchMaterials", "available_qty", "NULL"),
+        ("BatchMaterials", "reviewed_batch_quantity", "'later'"),
+        ("BatchMaterials", "reviewed_batch_quantity", "1.5"),
+        ("BatchMaterials", "reviewed_batch_quantity", "-1"),
+        ("BatchMaterials", "reviewed_batch_quantity", "9007199254740992"),
+        ("BatchMaterials", "reviewed_batch_quantity", "0"),
+        ("BatchMaterials", "quantity_review_required", "1"),
+        ("BatchMaterials", "quantity_review_required", "2"),
+        ("BatchMaterials", "quantity_review_required", "NULL"),
+    ],
+    ids=[
+        "merge-alias",
+        "merge-number",
+        "zero-cycle",
+        "fraction-cycle",
+        "text-cycle",
+        "text-arrival",
+        "arrival-beyond-2^53",
+        "zero-required",
+        "negative-required",
+        "text-required",
+        "required-beyond-2^53",
+        "null-required",
+        "negative-available",
+        "text-available",
+        "available-beyond-2^53",
+        "null-available",
+        "text-review",
+        "fraction-review",
+        "negative-review",
+        "review-beyond-2^53",
+        "zero-review",
+        "review-and-required-mutex",
+        "bad-review-flag",
+        "null-review-flag",
+    ],
+)
 def test_storage_types_frozen_external_context_and_arrival_quantity(tmp_path, table, column, value):
     """外协上下文冻结的合并方式与整组周期取原外协组的同一值域；到料量取存储数量的同一规则 (0, 2**53-1]。
     REAL 亲和存得下文本，原来的 ``quantity > 0`` 也拦不住文本（数字 < 文本），列上的 CHECK 拦住。
@@ -673,8 +786,11 @@ def test_storage_types_frozen_external_context_and_arrival_quantity(tmp_path, ta
             conn.execute("UPDATE " + table + " SET " + column + " = " + value)
 
 
-@pytest.mark.parametrize("value", ["0", "-1", "1.5", "'x'", "9007199254740992", "NULL"],
-                         ids=["zero", "negative", "fraction", "text", "beyond-2^53", "null"])
+@pytest.mark.parametrize(
+    "value",
+    ["0", "-1", "1.5", "'x'", "9007199254740992", "NULL"],
+    ids=["zero", "negative", "fraction", "text", "beyond-2^53", "null"],
+)
 def test_storage_types_batch_quantity_as_every_writer_admits_it(tmp_path, value):
     """批次数量的每个写入口（表单、文件导入、复制与拆批）都按 ``is_stored_number(integer=True, positive=True)``
     收：整数 1..2**53-1。列上原来没有 CHECK，0、负数、小数和文本都能直接写进库。"""
@@ -708,44 +824,66 @@ def test_storage_keeps_every_frozen_context_mode_and_in_range_arrival(tmp_path):
         for value in ("0", "0.25", "9007199254740991"):
             conn.execute("UPDATE BatchMaterials SET available_qty = " + value)
         for value in ("1", "9007199254740991"):
-            conn.execute("UPDATE BatchMaterials SET reviewed_batch_quantity = " + value + ", quantity_review_required = 0")
+            conn.execute(
+                "UPDATE BatchMaterials SET reviewed_batch_quantity = " + value + ", quantity_review_required = 0"
+            )
         conn.execute("UPDATE BatchMaterials SET reviewed_batch_quantity = NULL, quantity_review_required = 1")
         conn.execute("UPDATE BatchMaterials SET reviewed_batch_quantity = NULL, quantity_review_required = 0")
 
 
-@pytest.mark.parametrize("statement", [
-    "UPDATE PartOperations SET seq = 0 WHERE part_no = 'P'",
-    "UPDATE PartOperations SET seq = 1.5 WHERE part_no = 'P'",
-    "UPDATE PartOperations SET seq = 'later' WHERE part_no = 'P'",
-    "UPDATE PartOperations SET seq = 9007199254740992 WHERE part_no = 'P'",
-    "UPDATE ExternalGroups SET start_seq = 0 WHERE group_id = 'G'",
-    "UPDATE ExternalGroups SET end_seq = 1.5 WHERE group_id = 'G'",
-    "UPDATE ExternalGroups SET start_seq = 3, end_seq = 2 WHERE group_id = 'G'",
-    "UPDATE ExternalGroups SET end_seq = 9007199254740992 WHERE group_id = 'G'",
-    "UPDATE BatchOperations SET seq = 0 WHERE id = 1",
-    "UPDATE BatchOperations SET seq = 1.5 WHERE id = 1",
-    "UPDATE BatchOperations SET seq = 'later' WHERE id = 1",
-    "UPDATE BatchOperations SET seq = 9007199254740992 WHERE id = 1",
-    "UPDATE Schedule SET seq = 0 WHERE id = 1",
-    "UPDATE Schedule SET seq = 1.5 WHERE id = 1",
-    "UPDATE Schedule SET seq = 9007199254740992 WHERE id = 1",
-    "UPDATE BatchExternalContexts SET sequence = 0",
-    "UPDATE BatchExternalContexts SET sequence = 1.5",
-    "UPDATE BatchExternalContexts SET sequence = 9007199254740992",
-    "UPDATE BatchExternalContexts SET start_sequence = 1, end_sequence = NULL",
-    "UPDATE BatchExternalContexts SET start_sequence = NULL, end_sequence = 1",
-    "UPDATE BatchExternalContexts SET start_sequence = 3, end_sequence = 2",
-    "UPDATE BatchExternalContexts SET start_sequence = 0, end_sequence = 1",
-    "UPDATE BatchExternalContexts SET start_sequence = 1, end_sequence = 9007199254740992",
-], ids=[
-    "part-op-zero", "part-op-fraction", "part-op-text", "part-op-beyond-2^53",
-    "ext-group-zero", "ext-group-fraction", "ext-group-inverted", "ext-group-beyond-2^53",
-    "batch-op-zero", "batch-op-fraction", "batch-op-text", "batch-op-beyond-2^53",
-    "schedule-zero", "schedule-fraction", "schedule-beyond-2^53",
-    "context-seq-zero", "context-seq-fraction", "context-seq-beyond-2^53",
-    "context-half-null-end", "context-half-null-start",
-    "context-range-inverted", "context-start-zero", "context-end-beyond-2^53",
-])
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "UPDATE PartOperations SET seq = 0 WHERE part_no = 'P'",
+        "UPDATE PartOperations SET seq = 1.5 WHERE part_no = 'P'",
+        "UPDATE PartOperations SET seq = 'later' WHERE part_no = 'P'",
+        "UPDATE PartOperations SET seq = 9007199254740992 WHERE part_no = 'P'",
+        "UPDATE ExternalGroups SET start_seq = 0 WHERE group_id = 'G'",
+        "UPDATE ExternalGroups SET end_seq = 1.5 WHERE group_id = 'G'",
+        "UPDATE ExternalGroups SET start_seq = 3, end_seq = 2 WHERE group_id = 'G'",
+        "UPDATE ExternalGroups SET end_seq = 9007199254740992 WHERE group_id = 'G'",
+        "UPDATE BatchOperations SET seq = 0 WHERE id = 1",
+        "UPDATE BatchOperations SET seq = 1.5 WHERE id = 1",
+        "UPDATE BatchOperations SET seq = 'later' WHERE id = 1",
+        "UPDATE BatchOperations SET seq = 9007199254740992 WHERE id = 1",
+        "UPDATE Schedule SET seq = 0 WHERE id = 1",
+        "UPDATE Schedule SET seq = 1.5 WHERE id = 1",
+        "UPDATE Schedule SET seq = 9007199254740992 WHERE id = 1",
+        "UPDATE BatchExternalContexts SET sequence = 0",
+        "UPDATE BatchExternalContexts SET sequence = 1.5",
+        "UPDATE BatchExternalContexts SET sequence = 9007199254740992",
+        "UPDATE BatchExternalContexts SET start_sequence = 1, end_sequence = NULL",
+        "UPDATE BatchExternalContexts SET start_sequence = NULL, end_sequence = 1",
+        "UPDATE BatchExternalContexts SET start_sequence = 3, end_sequence = 2",
+        "UPDATE BatchExternalContexts SET start_sequence = 0, end_sequence = 1",
+        "UPDATE BatchExternalContexts SET start_sequence = 1, end_sequence = 9007199254740992",
+    ],
+    ids=[
+        "part-op-zero",
+        "part-op-fraction",
+        "part-op-text",
+        "part-op-beyond-2^53",
+        "ext-group-zero",
+        "ext-group-fraction",
+        "ext-group-inverted",
+        "ext-group-beyond-2^53",
+        "batch-op-zero",
+        "batch-op-fraction",
+        "batch-op-text",
+        "batch-op-beyond-2^53",
+        "schedule-zero",
+        "schedule-fraction",
+        "schedule-beyond-2^53",
+        "context-seq-zero",
+        "context-seq-fraction",
+        "context-seq-beyond-2^53",
+        "context-half-null-end",
+        "context-half-null-start",
+        "context-range-inverted",
+        "context-start-zero",
+        "context-end-beyond-2^53",
+    ],
+)
 def test_storage_types_operation_sequences_and_ordered_ranges(tmp_path, statement):
     """工序号与外协组起止序在 DDL 定型为 1..2**53-1 的正整数且起止有序；2**53-1 与无分组时的双 NULL 照收，2**53 起拒绝。"""
     import sqlite3
@@ -767,12 +905,18 @@ def test_storage_types_operation_sequences_and_ordered_ranges(tmp_path, statemen
             "UPDATE BatchExternalContexts SET sequence = ?, start_sequence = ?, end_sequence = ?",
             (low, low, high),
         )
-        assert conn.execute("SELECT start_sequence, end_sequence FROM BatchExternalContexts").fetchone()[:] == (low, high)
+        assert conn.execute("SELECT start_sequence, end_sequence FROM BatchExternalContexts").fetchone()[:] == (
+            low,
+            high,
+        )
         conn.execute("UPDATE BatchExternalContexts SET start_sequence = NULL, end_sequence = NULL")
 
 
-@pytest.mark.parametrize("instant", [-62135596800000000, -1, 0, 1 << 53, 253402300799999999],
-                         ids=["datetime-min", "negative", "epoch", "beyond-2^53", "datetime-max"])
+@pytest.mark.parametrize(
+    "instant",
+    [-62135596800000000, -1, 0, 1 << 53, 253402300799999999],
+    ids=["datetime-min", "negative", "epoch", "beyond-2^53", "datetime-max"],
+)
 def test_storage_keeps_every_datetime_instant_as_the_same_exact_integer(tmp_path, instant):
     """时间微秒是有符号时刻：datetime 能表示的都收（负数、零、超过 2**53-1），读回来是同一个精确整数。"""
     path = str(tmp_path / "instants.db")
@@ -804,7 +948,10 @@ def test_storage_types_operation_names_and_piece_ids(tmp_path):
         conn.execute("INSERT INTO PartOperations(part_no, seq, op_type_name) VALUES ('P', 1, 'Turning')")
 
         conn.execute("UPDATE PartOperations SET op_type_name = ? WHERE part_no = 'P' AND seq = 1", (" A ",))
-        assert conn.execute("SELECT op_type_name FROM PartOperations WHERE part_no = 'P' AND seq = 1").fetchone()[0] == " A "
+        assert (
+            conn.execute("SELECT op_type_name FROM PartOperations WHERE part_no = 'P' AND seq = 1").fetchone()[0]
+            == " A "
+        )
         for bad_name in ("", " \u3000 "):
             with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
                 conn.execute("UPDATE PartOperations SET op_type_name = ? WHERE part_no = 'P' AND seq = 1", (bad_name,))
@@ -833,8 +980,10 @@ def test_storage_keeps_every_operation_group_on_its_own_part(tmp_path):
     with database.get_connection(path) as conn:
         conn.executescript("""INSERT INTO Parts(part_no,part_name) VALUES ('P','Part'),('Q','Other');
             INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq) VALUES ('G','P',1,2),('GQ','Q',1,1);""")
-        insert = ("INSERT INTO PartOperations(part_no,seq,op_type_name,source,ext_group_id,status) "
-                  "VALUES (?,?,'HeatTreat','external',?,?)")
+        insert = (
+            "INSERT INTO PartOperations(part_no,seq,op_type_name,source,ext_group_id,status) "
+            "VALUES (?,?,'HeatTreat','external',?,?)"
+        )
         conn.execute(insert, ("P", 1, "G", "active"))
         conn.execute(insert, ("P", 2, "G", "deleted"))
         conn.execute(insert, ("P", 3, None, "active"))
@@ -843,16 +992,23 @@ def test_storage_keeps_every_operation_group_on_its_own_part(tmp_path):
             with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY constraint failed"):
                 conn.execute(insert, ("P", 4, absent_or_other_part, "active"))
             with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY constraint failed"):
-                conn.execute("UPDATE PartOperations SET ext_group_id = ? WHERE part_no = 'P' AND seq = 3",
-                             (absent_or_other_part,))
+                conn.execute(
+                    "UPDATE PartOperations SET ext_group_id = ? WHERE part_no = 'P' AND seq = 3",
+                    (absent_or_other_part,),
+                )
         for detached_seq in (1, 2):
             with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY constraint failed"):
                 conn.execute("DELETE FROM ExternalGroups WHERE group_id = 'G'")
-            conn.execute("UPDATE PartOperations SET ext_group_id = NULL WHERE part_no = 'P' AND seq = ?", (detached_seq,))
+            conn.execute(
+                "UPDATE PartOperations SET ext_group_id = NULL WHERE part_no = 'P' AND seq = ?", (detached_seq,)
+            )
         conn.execute("DELETE FROM ExternalGroups WHERE group_id = 'G'")
         conn.execute("DELETE FROM Parts WHERE part_no = 'Q'")
         assert [tuple(row) for row in conn.execute("SELECT part_no, seq FROM PartOperations ORDER BY seq")] == [
-            ("P", 1), ("P", 2), ("P", 3)]
+            ("P", 1),
+            ("P", 2),
+            ("P", 3),
+        ]
         assert conn.execute("SELECT COUNT(*) FROM ExternalGroups").fetchone()[0] == 0
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
 
@@ -878,7 +1034,9 @@ def test_restore_host_status_is_pure_read_and_never_deletes_stale_lock_or_probes
     from web.bootstrap.workbench_run_runtime import install_workbench_run_runtime
 
     scope = str(tmp_path / "launcher-aod27")
-    payload = acquire_runtime_lock(scope, owner=current_runtime_owner(), exe_path=current_process_executable(), db_path=db_env)
+    payload = acquire_runtime_lock(
+        scope, owner=current_runtime_owner(), exe_path=current_process_executable(), db_path=db_env
+    )
     runtime = gate = None
     try:
         monkeypatch.setenv("APS_ENV", "production")

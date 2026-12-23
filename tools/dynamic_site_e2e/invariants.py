@@ -28,11 +28,21 @@ def row_spans(row: Mapping[str, Any]) -> Iterator[Span]:
         return
     if row["occupied_segments"]:
         for seg in row["occupied_segments"]:
-            yield Span(_ref(seg["machine"]), _ref(seg["operator"]), datetime.fromisoformat(seg["start"]),
-                       datetime.fromisoformat(seg["end"]), seg["role"])
+            yield Span(
+                _ref(seg["machine"]),
+                _ref(seg["operator"]),
+                datetime.fromisoformat(seg["start"]),
+                datetime.fromisoformat(seg["end"]),
+                seg["role"],
+            )
     else:
-        yield Span(row["machine_ref"], row["operator_ref"], datetime.fromisoformat(row["start"]),
-                   datetime.fromisoformat(row["end"]), "planned")
+        yield Span(
+            row["machine_ref"],
+            row["operator_ref"],
+            datetime.fromisoformat(row["start"]),
+            datetime.fromisoformat(row["end"]),
+            "planned",
+        )
 
 
 def _label(row: Mapping[str, Any]) -> str:
@@ -76,11 +86,16 @@ def batch_precedence(rows: Sequence[Mapping[str, Any]]) -> int:
     for chain in chains.values():
         chain.sort(key=lambda row: row["sequence"])
         for first, second in zip(chain, chain[1:]):
-            merged = (first["source"] == second["source"] == "external"
-                      and (first["start"], first["end"]) == (second["start"], second["end"]))
-            require(merged or datetime.fromisoformat(second["start"]) >= datetime.fromisoformat(first["end"]),
-                    "同批前后道倒挂：{} 结束 {}，{} 开始 {}".format(_label(first), first["end"], _label(second),
-                                                         second["start"]))
+            merged = first["source"] == second["source"] == "external" and (first["start"], first["end"]) == (
+                second["start"],
+                second["end"],
+            )
+            require(
+                merged or datetime.fromisoformat(second["start"]) >= datetime.fromisoformat(first["end"]),
+                "同批前后道倒挂：{} 结束 {}，{} 开始 {}".format(
+                    _label(first), first["end"], _label(second), second["start"]
+                ),
+            )
             pairs += 1
     return pairs
 
@@ -114,14 +129,23 @@ def protected_facts(tasks: Sequence[Mapping[str, Any]], changes: FieldChanges) -
         if fact.kind in ("complete", "other_machine"):
             require(planned == [], f"{fact.label} 已完工却仍有计划段：{planned}")
         elif fact.kind == "continuation":
-            require(row["retention_reason"] == "wip_continuation"
-                    and planned == [Span(fact.machine_ref, fact.operator_ref, fact.actual_end, changes.finish_estimate,
-                                         "planned")],
-                    "{} 的在制续占没有占到预计完工：{} {}".format(fact.label, row["retention_reason"], planned))
+            require(
+                row["retention_reason"] == "wip_continuation"
+                and planned
+                == [Span(fact.machine_ref, fact.operator_ref, fact.actual_end, changes.finish_estimate, "planned")],
+                "{} 的在制续占没有占到预计完工：{} {}".format(fact.label, row["retention_reason"], planned),
+            )
         else:
-            remainder = Span(row["machine_ref"], row["operator_ref"], datetime.fromisoformat(row["start"]),
-                             datetime.fromisoformat(row["end"]), "planned")
+            remainder = Span(
+                row["machine_ref"],
+                row["operator_ref"],
+                datetime.fromisoformat(row["start"]),
+                datetime.fromisoformat(row["end"]),
+                "planned",
+            )
             release_at = changes.pause_release_at
-            require(planned == [remainder] and remainder.start >= release_at and remainder.end > remainder.start,
-                    f"{fact.label} 的暂停余段不是本行自身区间、或早于暂停释放时刻 {release_at}：{planned} / {remainder}")
+            require(
+                planned == [remainder] and remainder.start >= release_at and remainder.end > remainder.start,
+                f"{fact.label} 的暂停余段不是本行自身区间、或早于暂停释放时刻 {release_at}：{planned} / {remainder}",
+            )
     return len(changes.facts)

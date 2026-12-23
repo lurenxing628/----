@@ -35,30 +35,50 @@ class RuntimeHostStopTransport:
             controller = self.app.extensions.get(RESTORE_HOST_EXTENSION)
             if controller is not None:
                 from .workbench_system_restore_status import request_restore_status
+
                 recovery = recovery or bool(request_restore_status(environ, controller).get("restart_required"))
             if recovery:
-                payload = {"app": "aps", "status": "recovery_required", "contract_version": 1,
-                           "operations_available": False}
+                payload = {
+                    "app": "aps",
+                    "status": "recovery_required",
+                    "contract_version": 1,
+                    "operations_available": False,
+                }
                 payload.update(runtime_identity(self.app))
-                return Response(json.dumps(payload, allow_nan=False), status=503, content_type="application/json",
-                                headers={"Cache-Control": "no-store"})(environ, start_response)
+                return Response(
+                    json.dumps(payload, allow_nan=False),
+                    status=503,
+                    content_type="application/json",
+                    headers={"Cache-Control": "no-store"},
+                )(environ, start_response)
         if environ.get("PATH_INFO") != HOST_STOP_PATH:
             return self.app(environ, start_response)
         status, code = self._stop(environ)
-        response = Response('{"app":"aps","status":"' + status + '"}', status=code,
-                            content_type="application/json", headers={"Cache-Control": "no-store"})
+        response = Response(
+            '{"app":"aps","status":"' + status + '"}',
+            status=code,
+            content_type="application/json",
+            headers={"Cache-Control": "no-store"},
+        )
         return response(environ, start_response)
 
     def _stop(self, environ):
         expected = str(self.app.config.get("APS_RUNTIME_SHUTDOWN_TOKEN") or "")
         provided = str(environ.get("HTTP_X_APS_SHUTDOWN_TOKEN") or "")
         bound_host = resolve_bound_host(environ, server=self.server)
-        if (not is_local_shutdown_peer(environ.get("REMOTE_ADDR"), bound_host=bound_host)
-                or not expected or not provided or not secrets.compare_digest(expected, provided)):
+        if (
+            not is_local_shutdown_peer(environ.get("REMOTE_ADDR"), bound_host=bound_host)
+            or not expected
+            or not provided
+            or not secrets.compare_digest(expected, provided)
+        ):
             return "forbidden", 403
-        if (environ.get("REQUEST_METHOD") != "POST" or environ.get("QUERY_STRING")
-                or environ.get("CONTENT_LENGTH", "") not in ("", "0")
-                or environ.get("HTTP_TRANSFER_ENCODING")):
+        if (
+            environ.get("REQUEST_METHOD") != "POST"
+            or environ.get("QUERY_STRING")
+            or environ.get("CONTENT_LENGTH", "") not in ("", "0")
+            or environ.get("HTTP_TRANSFER_ENCODING")
+        ):
             return "invalid_stop_request", 400
         with self._lock:
             if self.server is None:
@@ -72,8 +92,7 @@ class RuntimeHostStopTransport:
 
 class RuntimeExitBackupManager(BackupManager):
     def __init__(self, app):
-        super().__init__(db_path=app.config["DATABASE_PATH"], backup_dir=app.config["BACKUP_DIR"],
-                         logger=app.logger)
+        super().__init__(db_path=app.config["DATABASE_PATH"], backup_dir=app.config["BACKUP_DIR"], logger=app.logger)
         self.app = app
 
 
@@ -128,7 +147,9 @@ def run_exit_backup(manager, is_enabled):
         manager.backup(suffix="exit")
         return True
     except MaintenanceWindowError as exc:
-        manager.logger.log(logging.WARNING if exc.code == "busy" else logging.ERROR, "退出自动备份已跳过：" + exc.message)
+        manager.logger.log(
+            logging.WARNING if exc.code == "busy" else logging.ERROR, "退出自动备份已跳过：" + exc.message
+        )
         return False
     except Exception as exc:
         manager.logger.error("退出自动备份失败：" + str(exc))

@@ -32,7 +32,9 @@ def normalize_bulk(payload):
     refs = [public_ref(ref) for ref in refs]
     if len(set(refs)) != len(refs):
         raise WorkbenchCommandRejected("invalid_input", "选中的批次里有重复，请重新选择。", 400)
-    patch = object_fields(payload.get("patch", {}), ("priority", "due_date", "remark") if payload["action"] == "update" else ())
+    patch = object_fields(
+        payload.get("patch", {}), ("priority", "due_date", "remark") if payload["action"] == "update" else ()
+    )
     if payload["action"] == "update":
         patch = normalize_batch_input("update", {"fields": patch})["fields"]
     return {"action": payload["action"], "refs": sorted(refs), "patch": patch}
@@ -49,7 +51,9 @@ class WorkbenchBatchBulkService:
             if payload["action"] == "copy":
                 batch = preparation.batch(ref)
                 # 普通主批（没有计划号、没参与过拆批）按尾号递增；带计划号或参与过拆批的复制成“原批号-copy-N”。
-                by_suffix = batch["plan_code"] is None and not preparation.relations[batch["batch_id"]]["quantity_splits"]
+                by_suffix = (
+                    batch["plan_code"] is None and not preparation.relations[batch["batch_id"]]["quantity_splits"]
+                )
                 code = self._copy_code(batch["batch_id"], preparation.used_codes, successors, by_suffix=by_suffix)
                 with stored_batch_values(ref, batch, "复制"):
                     change = preparation.copy(batch, code)
@@ -61,9 +65,7 @@ class WorkbenchBatchBulkService:
 
     def _prepare_copy_write(self, facts, source_relations, changes):
         source_operations = [
-            op
-            for _ref, batch, _change in changes
-            for op in source_relations[batch["batch_id"]]["operations"]
+            op for _ref, batch, _change in changes for op in source_relations[batch["batch_id"]]["operations"]
         ]
         requirements = {
             batch["batch_id"]: [
@@ -89,10 +91,14 @@ class WorkbenchBatchBulkService:
                 group, reason = "has_operations", _HAS_OPERATIONS
             elif stage != "ready":
                 group = "template_incomplete"
-                reason = "零件工艺的" + WORKFLOW_STAGE_LABELS[stage] + "还没齐，请先到工艺详情查看具体缺项，补齐并保存。"
+                reason = (
+                    "零件工艺的" + WORKFLOW_STAGE_LABELS[stage] + "还没齐，请先到工艺详情查看具体缺项，补齐并保存。"
+                )
             else:
                 group, reason = "generate", None
-            rows.append(({"entity_ref": ref, "business_code": batch["batch_id"], "group": group, "reason": reason}, batch))
+            rows.append(
+                ({"entity_ref": ref, "business_code": batch["batch_id"], "group": group, "reason": reason}, batch)
+            )
         return rows
 
     @staticmethod
@@ -124,9 +130,15 @@ class WorkbenchBatchBulkService:
             # 超限的批次在“说明”里写明超出的那道工序；有超限就一批都不生成，不签确认票。
             for row, message in exceeded:
                 row["reason"] = message
-            return {"operation": "batch.bulk_confirm", "action": payload["action"], "rows": [row for row, _batch in rows],
-                    "count": len(rows), "groups": groups, "warnings": [],
-                    "can_confirm": groups["generate"] > 0 and not exceeded}
+            return {
+                "operation": "batch.bulk_confirm",
+                "action": payload["action"],
+                "rows": [row for row, _batch in rows],
+                "count": len(rows),
+                "groups": groups,
+                "warnings": [],
+                "can_confirm": groups["generate"] > 0 and not exceeded,
+            }
         prepared = self._prepare_changes(payload, preparation)
         # 关系索引由 preparation 按需建一次（删除与复制准备时已建好，修改在这里首次建），直接交给投影复用。
         relations = preparation.relations
@@ -142,8 +154,15 @@ class WorkbenchBatchBulkService:
             rows.append({"entity_ref": ref, "before": before, "after": after})
         warnings = []
         if payload["action"] == "copy":
-            warnings.append({"code": "copied_materials_unconfirmed", "message": "复制时保留物料需求，到料量从 0 开始，齐套和齐套日期需要重新核对。"})
-        elif payload["action"] == "delete" and any(relations[batch["batch_id"]]["materials"] for _ref, batch, _change in prepared):
+            warnings.append(
+                {
+                    "code": "copied_materials_unconfirmed",
+                    "message": "复制时保留物料需求，到料量从 0 开始，齐套和齐套日期需要重新核对。",
+                }
+            )
+        elif payload["action"] == "delete" and any(
+            relations[batch["batch_id"]]["materials"] for _ref, batch, _change in prepared
+        ):
             warnings.append(DELETED_MATERIALS_PURGED)
         return {
             "operation": "batch.bulk_confirm",
@@ -159,7 +178,7 @@ class WorkbenchBatchBulkService:
         """Find the nearest free code, sharing occupied runs within this operation: with ``by_suffix`` the trailing
         number goes up (``FREE-001`` → ``FREE-002``); otherwise, or with no trailing number, ``{code}-copy-N``."""
         match = re.search(r"([0-9]+)$", code) if by_suffix else None
-        prefix = code[:match.start()] if match else code + "-copy-"
+        prefix = code[: match.start()] if match else code + "-copy-"
         digits = len(match[1]) if match else 1
         serial = (int(match[1]) if match else 0) + 1
         following, visited = successors.setdefault((prefix, digits), {}), []
@@ -222,11 +241,20 @@ class WorkbenchBatchBulkService:
         rows = self._generation_rows(payload, preparation)
         generated = [(row, batch) for row, batch in rows if row["group"] == "generate"]
         counts = TemplateGeneration(self.conn, preparation.facts).write(
-            [(row["business_code"], batch["part_no"]) for row, batch in generated])
-        result = self._outcome(payload, [
-            {"entity_ref": row["entity_ref"], "business_code": row["business_code"],
-             "operation_count": counts[row["business_code"]], "result": "committed"}
-            for row, _batch in generated])
+            [(row["business_code"], batch["part_no"]) for row, batch in generated]
+        )
+        result = self._outcome(
+            payload,
+            [
+                {
+                    "entity_ref": row["entity_ref"],
+                    "business_code": row["business_code"],
+                    "operation_count": counts[row["business_code"]],
+                    "result": "committed",
+                }
+                for row, _batch in generated
+            ],
+        )
         result.data["groups"] = self._group_counts(rows)
         return result
 

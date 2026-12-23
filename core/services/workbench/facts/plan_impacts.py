@@ -121,9 +121,7 @@ def _combine_change_kinds(comparison: Optional[Tuple[bool, Mapping[str, Any]]], 
     base_kinds = delta["change_kinds"]
     if op_changed > 0:
         change_kinds = (
-            ["operation_changed"]
-            if base_kinds in (["unchanged"], ["unknown"])
-            else [*base_kinds, "operation_changed"]
+            ["operation_changed"] if base_kinds in (["unchanged"], ["unknown"]) else [*base_kinds, "operation_changed"]
         )
     else:
         change_kinds = base_kinds
@@ -172,9 +170,8 @@ def classify_plan_impacts(
             op_summary.machine_change_count if (reference_available and membership != "reference_only") else 0
         )
         op_unknown = 0 if (reference_available or membership == "reference_only") else op_total
-        closed_out_batch = (
-            (after is not None and after["delivery_source"] == "closed_out_actual")
-            or (before is not None and before["delivery_source"] == "closed_out_actual")
+        closed_out_batch = (after is not None and after["delivery_source"] == "closed_out_actual") or (
+            before is not None and before["delivery_source"] == "closed_out_actual"
         )
         if not reference_available or membership == "reference_only" or (op_total == 0 and not closed_out_batch):
             op_changes_state = "unavailable"
@@ -235,16 +232,26 @@ def classify_plan_impacts(
             "target_task_bounds_us": list(target_bounds) if target_bounds is not None else None,
             "reference_task_bounds_us": list(ref_bounds) if ref_bounds is not None else None,
         }
-        rows.append({
-            "batch_ref": batch_ref, "batch_id": head.batch_id, "plan_code": head.plan_code,
-            "part_no": head.part_no, "part_name": head.part_name, "due_date": due_date,
-            "is_pinned": 1 if head.is_pinned else 0, "color_tier": color_tier,
-            "old_finish_at": old_finish_at, "new_finish_at": new_finish_at,
-            "shift_us": shift_us, "slack_us": delivery["slack_us"],
-            "machine_change_count": machine_change_count,
-            "attribution_kind": attribution_kind, "reason_code": reason_code,
-            "details": details,
-        })
+        rows.append(
+            {
+                "batch_ref": batch_ref,
+                "batch_id": head.batch_id,
+                "plan_code": head.plan_code,
+                "part_no": head.part_no,
+                "part_name": head.part_name,
+                "due_date": due_date,
+                "is_pinned": 1 if head.is_pinned else 0,
+                "color_tier": color_tier,
+                "old_finish_at": old_finish_at,
+                "new_finish_at": new_finish_at,
+                "shift_us": shift_us,
+                "slack_us": delivery["slack_us"],
+                "machine_change_count": machine_change_count,
+                "attribution_kind": attribution_kind,
+                "reason_code": reason_code,
+                "details": details,
+            }
+        )
     return rows
 
 

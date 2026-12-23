@@ -90,15 +90,16 @@ def frozen_node_execution_from_row(
         exit_report_ref=row["exit_report_ref"],
         pause_ref=row["pause_ref"],
         first_actual_start=None if first_us is None else us_to_datetime(first_us).isoformat(),
-        segments=tuple(
-            (seg.start, seg.end, seg.machine_ref, seg.operator_ref, seg.report_ref)
-            for seg in segments
-        ),
+        segments=tuple((seg.start, seg.end, seg.machine_ref, seg.operator_ref, seg.report_ref) for seg in segments),
     )
 
 
 def project_frozen_node_execution(
-    exec_fact: Any, *, source: str, basis_kind: str, entity_refs: Mapping[Tuple[str, str], str],
+    exec_fact: Any,
+    *,
+    source: str,
+    basis_kind: str,
+    entity_refs: Mapping[Tuple[str, str], str],
 ) -> FrozenNodeExecution:
     """一道工序拟发布行的冻结执行依据：标量取 ``frozen_schedule_scalars``，历史段取执行事实的 ``execution_frozen_segments``
     （外协与没有执行事实的工序没有）并把设备人员业务键按 ``entity_refs`` 换成永久编号，与
@@ -151,12 +152,9 @@ def group_frozen_segments(
     """把 ``ScheduleFrozenSegments`` 行按 ``operation_ref`` 分组并严格保持 ``segment_index`` 顺序。"""
     grouped: Dict[str, List[Tuple[int, FrozenSegment]]] = {}
     for row in rows:
-        grouped.setdefault(row["operation_ref"], []).append(
-            (row["segment_index"], frozen_segment_from_row(row))
-        )
+        grouped.setdefault(row["operation_ref"], []).append((row["segment_index"], frozen_segment_from_row(row)))
     return {
-        op_ref: tuple(seg for _, seg in sorted(items, key=lambda item: item[0]))
-        for op_ref, items in grouped.items()
+        op_ref: tuple(seg for _, seg in sorted(items, key=lambda item: item[0])) for op_ref, items in grouped.items()
     }
 
 
@@ -164,10 +162,7 @@ def frozen_segment_dicts(
     segments_by_op: Mapping[str, Sequence[FrozenSegment]],
 ) -> Dict[str, List[Dict[str, str]]]:
     """按工序把强类型冻结分段映射转为归档与基线比对共用的字典列表。"""
-    return {
-        op_ref: [frozen_segment_to_dict(seg) for seg in segs]
-        for op_ref, segs in segments_by_op.items()
-    }
+    return {op_ref: [frozen_segment_to_dict(seg) for seg in segs] for op_ref, segs in segments_by_op.items()}
 
 
 class HistoryDocuments:

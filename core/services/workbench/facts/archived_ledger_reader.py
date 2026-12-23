@@ -44,12 +44,16 @@ class ArchivedLedgerReader:
             entities = self.capture.index("WorkbenchEntityRefs", "ref")
             for ref in missing:
                 entity = entities.get(ref)
-                stored[ref] = None if entity is None else {
-                    "kind": entity["kind"],
-                    "ref": ref,
-                    "business_code": entity["entity_key"],
-                    "available": bool(entity["active"]),
-                }
+                stored[ref] = (
+                    None
+                    if entity is None
+                    else {
+                        "kind": entity["kind"],
+                        "ref": ref,
+                        "business_code": entity["entity_key"],
+                        "available": bool(entity["active"]),
+                    }
+                )
         return [stored[ref] for ref in unique if stored[ref] is not None]
 
 

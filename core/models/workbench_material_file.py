@@ -76,17 +76,19 @@ def table_descriptor():
     columns = []
     for index, key in enumerate(COLUMNS):
         readonly = key in READONLY
-        columns.append({
-            "key": key,
-            # 标签就是文件里真正的表头，读取器按它认列，不能在这里加后缀。
-            "label": HEADERS[index],
-            "required": key in REQUIRED,
-            "readonly": readonly,
-            "value_hint": _VALUE_HINTS[key],
-            "error_hint": _ERROR_HINTS[key],
-            "enum": ENUMS.get(key) if not readonly else None,
-            "nullable": key in NULLABLE,
-        })
+        columns.append(
+            {
+                "key": key,
+                # 标签就是文件里真正的表头，读取器按它认列，不能在这里加后缀。
+                "label": HEADERS[index],
+                "required": key in REQUIRED,
+                "readonly": readonly,
+                "value_hint": _VALUE_HINTS[key],
+                "error_hint": _ERROR_HINTS[key],
+                "enum": ENUMS.get(key) if not readonly else None,
+                "nullable": key in NULLABLE,
+            }
+        )
     return {
         "table_id": "material",
         "display_name": "物料",
@@ -131,6 +133,17 @@ class MaterialPreview(AtomicActionPreview):
 
 
 def preview_row(number, *, action=None, normalized=None):
-    return {"row": number, "business_code": None, "entity_ref": None, "action": action, "input": normalized,
-            "expected": None, "result": "rejected", "changes": {}, "errors": [], "notes": [],
-            "requires_confirmation": False, "reference_fields": []}
+    return {
+        "row": number,
+        "business_code": None,
+        "entity_ref": None,
+        "action": action,
+        "input": normalized,
+        "expected": None,
+        "result": "rejected",
+        "changes": {},
+        "errors": [],
+        "notes": [],
+        "requires_confirmation": False,
+        "reference_fields": [],
+    }

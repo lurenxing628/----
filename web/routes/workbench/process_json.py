@@ -4,10 +4,12 @@ from .request_json import BodyTexts, command_body, read_json_body
 
 
 def _texts(label, incomplete):
-    return BodyTexts(transport=label + "没有执行：提交的内容格式不正确，也不能在网址上附加条件。请刷新页面后重新提交。",
-                     malformed=label + "没有执行：提交的内容格式不正确。请刷新页面后重新提交。",
-                     incomplete=incomplete,
-                     duplicate=label + "没有执行：提交的内容有重复项。请刷新页面后重新提交。")
+    return BodyTexts(
+        transport=label + "没有执行：提交的内容格式不正确，也不能在网址上附加条件。请刷新页面后重新提交。",
+        malformed=label + "没有执行：提交的内容格式不正确。请刷新页面后重新提交。",
+        incomplete=incomplete,
+        duplicate=label + "没有执行：提交的内容有重复项。请刷新页面后重新提交。",
+    )
 
 
 def _limit(label, maximum):
@@ -15,8 +17,9 @@ def _limit(label, maximum):
 
 
 def read_process_json(label, maximum):
-    return read_json_body(_texts(label, label + "没有执行：提交的内容不完整。请刷新页面后重新提交。"),
-                          limit=_limit(label, maximum))
+    return read_json_body(
+        _texts(label, label + "没有执行：提交的内容不完整。请刷新页面后重新提交。"), limit=_limit(label, maximum)
+    )
 
 
 def process_command_body(label, maximum, *, incomplete, stale):

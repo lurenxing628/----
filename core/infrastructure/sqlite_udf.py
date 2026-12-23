@@ -23,10 +23,7 @@ if sqlite3.sqlite_version_info < _MINIMUM_SQLITE_VERSION:
     )
 
 # JSON1 是 SQLite 的编译选项，版本达标不代表可用：仓储用 json_each 展开编号集合，查询与约束用 json_extract。
-_JSON1_PROBE_SQL = (
-    "SELECT (SELECT value FROM json_each('[7]')), "
-    "json_extract('{\"a\":2}', '$.a')"
-)
+_JSON1_PROBE_SQL = "SELECT (SELECT value FROM json_each('[7]')), json_extract('{\"a\":2}', '$.a')"
 
 
 @lru_cache(maxsize=1)

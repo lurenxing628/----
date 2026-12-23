@@ -62,7 +62,10 @@ class WorkbenchPlanCatalogRepository(SchedulePlanQueryRepository):
         return self._histories[normalized]
 
     def history_page(
-        self, *, page_size: int, before_version: Optional[int],
+        self,
+        *,
+        page_size: int,
+        before_version: Optional[int],
     ) -> Tuple[List[Dict[str, Any]], bool]:
         where, params = ("", []) if before_version is None else ("WHERE version < ?", [before_version])
         fetched = self.fetchall(

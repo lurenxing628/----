@@ -118,7 +118,9 @@ def test_resource_crud_stale_guard_replay_and_delete(env: Tuple[Any, Path], kind
         fields = {
             "anchor_date": "2026-09-01",
             "cycle_days": 1,
-            "pattern": [{"day_offset": 0, "is_rest": False, "periods": [{"start": "08:00", "end": "16:00", "day_offset": 0}]}],
+            "pattern": [
+                {"day_offset": 0, "is_rest": False, "periods": [{"start": "08:00", "end": "16:00", "day_offset": 0}]}
+            ],
         }
     create_body = {
         "request_key": f"wb-suite-b-res-create-{kind}",
@@ -137,12 +139,20 @@ def test_resource_crud_stale_guard_replay_and_delete(env: Tuple[Any, Path], kind
     before = client.get(f"{API}/entities/{kind}/{ref}").get_json()["data"]
     upd = client.post(
         f"{API}/entities/{kind}/{ref}/update",
-        json={"request_key": f"wb-suite-b-res-upd-{kind}", "write_token": before["write_context"]["write_token"], "input": {"label": "Updated"}},
+        json={
+            "request_key": f"wb-suite-b-res-upd-{kind}",
+            "write_token": before["write_context"]["write_token"],
+            "input": {"label": "Updated"},
+        },
     )
     assert upd.status_code == 200 and upd.get_json()["result"] == "committed"
     stale = client.post(
         f"{API}/entities/{kind}/{ref}/update",
-        json={"request_key": f"wb-suite-b-res-stale-{kind}", "write_token": before["write_context"]["write_token"], "input": {"label": "Stale"}},
+        json={
+            "request_key": f"wb-suite-b-res-stale-{kind}",
+            "write_token": before["write_context"]["write_token"],
+            "input": {"label": "Stale"},
+        },
     )
     assert stale.status_code == 409 and stale.get_json()["committed"] is False
 
@@ -166,7 +176,11 @@ def test_supplier_bounds_last_active_guard_and_resource_summary(env: Tuple[Any, 
         token = client.get(f"{API}/entities/supplier/{s2_ref}").get_json()["data"]["write_context"]["write_token"]
         resp = client.post(
             f"{API}/entities/supplier/{s2_ref}/update",
-            json={"request_key": f"wb-suite-b-sup-bad-{idx:02d}", "write_token": token, "input": {"fields": {"default_days": bad_days}}},
+            json={
+                "request_key": f"wb-suite-b-sup-bad-{idx:02d}",
+                "write_token": token,
+                "input": {"fields": {"default_days": bad_days}},
+            },
         )
         assert resp.status_code == 422 and resp.get_json()["error"]["code"] == "invalid_input"
 
@@ -174,14 +188,22 @@ def test_supplier_bounds_last_active_guard_and_resource_summary(env: Tuple[Any, 
     s2_tok = client.get(f"{API}/entities/supplier/{s2_ref}").get_json()["data"]["write_context"]["write_token"]
     dis_s2 = client.post(
         f"{API}/entities/supplier/{s2_ref}/update",
-        json={"request_key": "wb-suite-b-sup-disable-s2", "write_token": s2_tok, "input": {"fields": {"status": "inactive"}}},
+        json={
+            "request_key": "wb-suite-b-sup-disable-s2",
+            "write_token": s2_tok,
+            "input": {"fields": {"status": "inactive"}},
+        },
     )
     assert dis_s2.status_code == 200, dis_s2.get_json()
     s1_ref = _ref(db_path, "supplier", "S1")
     s1_tok = client.get(f"{API}/entities/supplier/{s1_ref}").get_json()["data"]["write_context"]["write_token"]
     dis_s1 = client.post(
         f"{API}/entities/supplier/{s1_ref}/update",
-        json={"request_key": "wb-suite-b-sup-disable-s1", "write_token": s1_tok, "input": {"fields": {"status": "inactive"}}},
+        json={
+            "request_key": "wb-suite-b-sup-disable-s1",
+            "write_token": s1_tok,
+            "input": {"fields": {"status": "inactive"}},
+        },
     )
     assert dis_s1.status_code in (409, 422) and dis_s1.get_json()["ok"] is False
 
@@ -196,7 +218,9 @@ def test_supplier_bounds_last_active_guard_and_resource_summary(env: Tuple[Any, 
     q = client.post(f"{API}/entities/machine/query", json={"query": "M1"})
     assert q.status_code == 200 and q.get_json()["data"]["page"]["total"] == 1
     snap = q.get_json()["meta"]["snapshot_ref"]
-    f = client.post(f"{API}/entities/machine/facets", json={"scope": {"query": "M1", "snapshot_ref": snap}, "column": "status"})
+    f = client.post(
+        f"{API}/entities/machine/facets", json={"scope": {"query": "M1", "snapshot_ref": snap}, "column": "status"}
+    )
     assert f.status_code == 200 and f.get_json()["ok"] is True
 
 
@@ -327,11 +351,19 @@ def test_process_part_four_stage_confirm_snapshot_isolation_and_bulk_ops(env: Tu
             else {"ref": op["ref"], "external_days": op["external_days"]}
             for op in active_ops
         ],
-        "groups": [{"ref": g["ref"], "total_days": g["total_days"]} for g in d3["external_groups"] if g["merge_mode"] == "merged"],
+        "groups": [
+            {"ref": g["ref"], "total_days": g["total_days"]}
+            for g in d3["external_groups"]
+            if g["merge_mode"] == "merged"
+        ],
     }
     hconf = client.post(
         f"{API}/process/{p1_ref}/hours_confirm",
-        json={"request_key": "wb-suite-b-hours-confirm-1", "write_token": d3["write_context"]["write_token"], "input": hours_payload},
+        json={
+            "request_key": "wb-suite-b-hours-confirm-1",
+            "write_token": d3["write_context"]["write_token"],
+            "input": hours_payload,
+        },
     )
     assert hconf.status_code == 200, hconf.get_json()
 

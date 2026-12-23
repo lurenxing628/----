@@ -29,8 +29,14 @@ def issue_text(value):
 def overview_difference_cells(metric, delta):
     """总览一行的差值三格：差值状态、变化方向（``delta_direction_text``）与缺项说明。缺项说明把指标自己的原因与差值的
     原因（``metric_delta`` 只在不适用、缺值或范围不同时带原因）按先后去重，用“；”连接；两者都没有时保持空。"""
-    messages = dict.fromkeys(reason["message"] for reason in (metric["reason"], delta.get("reason")) if reason is not None)
-    return RECOMMENDATION_STATE_LABELS[delta["state"]], delta_direction_text(delta), "；".join(messages) if messages else None
+    messages = dict.fromkeys(
+        reason["message"] for reason in (metric["reason"], delta.get("reason")) if reason is not None
+    )
+    return (
+        RECOMMENDATION_STATE_LABELS[delta["state"]],
+        delta_direction_text(delta),
+        "；".join(messages) if messages else None,
+    )
 
 
 def code_issue_text(codes, labels):

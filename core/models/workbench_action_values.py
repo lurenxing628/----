@@ -24,8 +24,10 @@ class AtomicActionPreview:
         numbers. Notices belong to the confirmed document, just like the selected rows. ``display_keys`` name the row
         keys the preview shows (``as_dict``) that its document, which a ticket binds, leaves out: what a row shows
         either follows from facts the document binds or is current status of a row that writes nothing."""
-        summary = {key: sum(row["result"] == key for row in rows)
-                   for key in ("new", "update", "unchanged", "delete", "rejected")}
+        summary = {
+            key: sum(row["result"] == key for row in rows)
+            for key in ("new", "update", "unchanged", "delete", "rejected")
+        }
         body = {
             "operation": operation,
             "request": request,
@@ -33,8 +35,14 @@ class AtomicActionPreview:
             "summary": summary,
             "notices": list(notices),
         }
-        document = body if not display_keys else {
-            **body, "rows": [{key: value for key, value in row.items() if key not in display_keys} for row in rows]}
+        document = (
+            body
+            if not display_keys
+            else {
+                **body,
+                "rows": [{key: value for key, value in row.items() if key not in display_keys} for row in rows],
+            }
+        )
         instance = cls(canonical_json(document), source)
         object.__setattr__(instance, "_parsed", body)
         return instance

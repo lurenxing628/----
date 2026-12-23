@@ -35,9 +35,13 @@ def _value(value, field, row, fmt):
     if value.startswith("\\"):
         value = "\\" + value
     if fmt == "xlsx" and has_invalid_xlsx_text(value):
-        raise file_error("这个格子里有 XLSX 放不下的字符，或者超过 32767 个字，没有导出，内容也没有被截断。请改用 CSV。", row, field)
+        raise file_error(
+            "这个格子里有 XLSX 放不下的字符，或者超过 32767 个字，没有导出，内容也没有被截断。请改用 CSV。", row, field
+        )
     if fmt == "csv" and "\x00" in value:
-        raise file_error("这个格子里有 CSV 处理不了的空字符，没有导出，原内容也没有被删。请到日历页修正后重试。", row, field)
+        raise file_error(
+            "这个格子里有 CSV 处理不了的空字符，没有导出，原内容也没有被删。请到日历页修正后重试。", row, field
+        )
     return value
 
 
@@ -47,7 +51,10 @@ def write_calendar_file(kind, rows, fmt, *, template=False):
     if fmt == "csv":
         return _csv(kind, rows, filename)
     return write_template_xlsx(
-        rows, filename, template, descriptor,
+        rows,
+        filename,
+        template,
+        descriptor,
         cell_value=lambda raw, field, row_no: _value(raw, field, row_no, "xlsx"),
     )
 
@@ -61,8 +68,14 @@ def _csv(kind, rows, filename):
         writer.writerow([item["label"] for item in public_columns(kind)])
         for count, row in enumerate(rows, 1):
             values = [_value(row[field], field, count + 1, "csv") for field in columns]
-            writer.writerow(["" if (field in PERIOD_COLUMNS or field in ("shift_start", "shift_end")) and value == "" else "'" + value
-                             for field, value in zip(columns, values)])
+            writer.writerow(
+                [
+                    ""
+                    if (field in PERIOD_COLUMNS or field in ("shift_start", "shift_end")) and value == ""
+                    else "'" + value
+                    for field, value in zip(columns, values)
+                ]
+            )
         text.flush()
         buffer.seek(0)
         return FileDownload(filename + ".csv", "text/csv; charset=utf-8", buffer.read(), count)

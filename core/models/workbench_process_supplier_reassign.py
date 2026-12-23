@@ -23,9 +23,7 @@ class ReassignSupplierInput:
     to_supplier_ref: str
 
 
-def normalize_reassign_supplier_input(
-    refs: Any, from_supplier_ref: Any, to_supplier_ref: Any
-) -> ReassignSupplierInput:
+def normalize_reassign_supplier_input(refs: Any, from_supplier_ref: Any, to_supplier_ref: Any) -> ReassignSupplierInput:
     part_refs = tuple(process_part_refs(refs))
     if not is_ref(from_supplier_ref):
         raise ValidationError("请选择有效的原供应商。", field="from_supplier_ref")

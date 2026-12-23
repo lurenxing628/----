@@ -121,7 +121,9 @@ def draft_occupancy(
     checks: List[ReleaseCheck] = []
     if held:
         for row, facts in internal:
-            machine_id, operator_id = (ids.get((kind, ref)) for kind, ref in zip(_KINDS, facts.current.checked_resources))
+            machine_id, operator_id = (
+                ids.get((kind, ref)) for kind, ref in zip(_KINDS, facts.current.checked_resources)
+            )
             if ("machine", machine_id) in held or ("operator", operator_id) in held:
                 checks.append(ReleaseCheck(row["task_ref"], row["operation_ref"], machine_id, operator_id))
     return DraftOccupancy(segments, release, unproven, checks, resource_unknown)
@@ -132,8 +134,11 @@ def _report_resources(report: ProductionReport) -> Tuple[Optional[str], Optional
 
 
 def _hold_resources(
-    ref: str, segments: Sequence[ParsedReportSegment], held: Iterable[Tuple[Optional[str], Optional[str]]],
-    ids: Mapping[Tuple[str, Any], Any], holders: _Holders,
+    ref: str,
+    segments: Sequence[ParsedReportSegment],
+    held: Iterable[Tuple[Optional[str], Optional[str]]],
+    ids: Mapping[Tuple[str, Any], Any],
+    holders: _Holders,
 ) -> bool:
     """``held`` 各 ``(machine_ref, operator_ref)`` 里仍在现场（``ids``）的资源记 ``ref`` 为持有者；``segments`` 里有报工的
     实际设备人员缺填或已不在现场时返回真（资源未知）。"""
@@ -145,19 +150,31 @@ def _hold_resources(
 
 
 def _record_completed(
-    ref: str, point: bool, timeline: ReportTimeline, since: datetime, ids: Mapping[Tuple[str, Any], Any],
+    ref: str,
+    point: bool,
+    timeline: ReportTimeline,
+    since: datetime,
+    ids: Mapping[Tuple[str, Any], Any],
     unproven: _Holders,
 ) -> bool:
     """整道完工：止于 ``since`` 后、不是合法零工时点的报工核现场资源，零时长报工所在记实际占用时间不完整。"""
     # 整道完工的每条报工都填了实际起止（``REQUIRED_FIELDS``）且完工不早于开工，零时长段就是点。
-    checked = [seg for seg in timeline.segments if cast(datetime, seg.end) > since
-               and not (point and seg.is_point and seg.report.effective_processing_hours == 0)]
-    return _hold_resources(ref, checked, [_report_resources(seg.report) for seg in checked if seg.is_point], ids,
-                           unproven)
+    checked = [
+        seg
+        for seg in timeline.segments
+        if cast(datetime, seg.end) > since
+        and not (point and seg.is_point and seg.report.effective_processing_hours == 0)
+    ]
+    return _hold_resources(
+        ref, checked, [_report_resources(seg.report) for seg in checked if seg.is_point], ids, unproven
+    )
 
 
 def _record_unreleased(
-    ref: str, timeline: ReportTimeline, ids: Mapping[Tuple[str, Any], Any], release: _Holders,
+    ref: str,
+    timeline: ReportTimeline,
+    ids: Mapping[Tuple[str, Any], Any],
+    release: _Holders,
 ) -> bool:
     """未整道完工、也没有已知释放处置：全部报工核现场资源，释放未知只记仍持有它的资源，即未填完工的各报工所在，都已
     填完工时为末段所在（``ReportTimeline.actual_resources``）；已闭合换走的设备人员只留历史实占段。"""
@@ -166,8 +183,12 @@ def _record_unreleased(
 
 
 def _execution_occupancy(
-    segments: List[OccupiedSegment], operations: Mapping[str, Mapping[str, Any]], reported: Mapping[str, Any],
-    ids: Mapping[Tuple[str, Any], Any], since: datetime, placed: AbstractSet[str],
+    segments: List[OccupiedSegment],
+    operations: Mapping[str, Mapping[str, Any]],
+    reported: Mapping[str, Any],
+    ids: Mapping[Tuple[str, Any], Any],
+    since: datetime,
+    placed: AbstractSet[str],
     chassis_facts: Mapping[int, Any],
 ) -> Tuple[_Holders, _Holders, bool]:
     """现场自制报工扫一遍：试调行有占用段（``segments`` 非空）时，未入 ``placed`` 的工序补入历史正时长实占段；底盘处置
@@ -202,40 +223,84 @@ def _execution_occupancy(
 
 
 def _occupy_segments(
-    segments: List[OccupiedSegment], occupied: Iterable[Tuple[datetime, datetime, Any, Any]],
-    ids: Mapping[Tuple[str, Any], Any], operation: str, task: Optional[str], role: int,
+    segments: List[OccupiedSegment],
+    occupied: Iterable[Tuple[datetime, datetime, Any, Any]],
+    ids: Mapping[Tuple[str, Any], Any],
+    operation: str,
+    task: Optional[str],
+    role: int,
 ) -> None:
     """占用段逐段落桶：每段按自己的永久资源编号分别认现场设备、人员（``ids``）；编号已不在现场的资源不占，
     同段仍在现场的另一种资源照常占用。"""
     for start, end, machine_ref, operator_ref in occupied:
-        _occupy(segments, datetime_to_us(start), datetime_to_us(end), ids.get(("machine", machine_ref)),
-                ids.get(("operator", operator_ref)), operation, task, role)
+        _occupy(
+            segments,
+            datetime_to_us(start),
+            datetime_to_us(end),
+            ids.get(("machine", machine_ref)),
+            ids.get(("operator", operator_ref)),
+            operation,
+            task,
+            role,
+        )
 
 
 def _occupy_outside_wip(
-    segments: List[OccupiedSegment], placed: Set[str], ref: str, row: Mapping[str, Any], parsed: Any,
-    ids: Mapping[Tuple[str, Any], Any], fact: Any, tail: Optional[Segment],
-    *, release_planned: bool,
+    segments: List[OccupiedSegment],
+    placed: Set[str],
+    ref: str,
+    row: Mapping[str, Any],
+    parsed: Any,
+    ids: Mapping[Tuple[str, Any], Any],
+    fact: Any,
+    tail: Optional[Segment],
+    *,
+    release_planned: bool,
 ) -> None:
     if tail is not None:
         for seg_start, seg_end, m_id, o_id in fact.execution_resource_segments:
-            _occupy(segments, datetime_to_us(seg_start), datetime_to_us(seg_end), m_id, o_id, ref, None,
-                    OCC_ROLE_OUTSIDE_ACTUAL)
+            _occupy(
+                segments,
+                datetime_to_us(seg_start),
+                datetime_to_us(seg_end),
+                m_id,
+                o_id,
+                ref,
+                None,
+                OCC_ROLE_OUTSIDE_ACTUAL,
+            )
         _occupy_segments(segments, (tail,), ids, ref, None, OCC_ROLE_OUTSIDE_PLANNED)
         placed.add(ref)
         return
     if fact is not None and fact.disposition_kind == "paused":
         for seg_start, seg_end, m_id, o_id in fact.execution_resource_segments:
-            _occupy(segments, datetime_to_us(seg_start), datetime_to_us(seg_end), m_id, o_id, ref, None,
-                    OCC_ROLE_OUTSIDE_ACTUAL)
+            _occupy(
+                segments,
+                datetime_to_us(seg_start),
+                datetime_to_us(seg_end),
+                m_id,
+                o_id,
+                ref,
+                None,
+                OCC_ROLE_OUTSIDE_ACTUAL,
+            )
         placed.add(ref)
         if (
-            not row["is_point_event"] and not release_planned
+            not row["is_point_event"]
+            and not release_planned
             and row["start_us"] >= datetime_to_us(fact.pause_release_at)
             and row["pause_ref"] == fact.open_pause_ref
         ):
-            _occupy(segments, row["start_us"], row["end_us"], row["machine_id"], row["operator_id"], ref, None,
-                    OCC_ROLE_OUTSIDE_PLANNED)
+            _occupy(
+                segments,
+                row["start_us"],
+                row["end_us"],
+                row["machine_id"],
+                row["operator_id"],
+                ref,
+                None,
+                OCC_ROLE_OUTSIDE_PLANNED,
+            )
         return
     if parsed.segments:
         _occupy_segments(segments, parsed.segments, ids, ref, None, OCC_ROLE_OUTSIDE_ACTUAL)
@@ -243,9 +308,14 @@ def _occupy_outside_wip(
 
 
 def _outside_occupancy(
-    segments: List[OccupiedSegment], placed: Set[str], active_refs: AbstractSet[str], live: Mapping[str, Any],
-    reported: Mapping[str, Any], ids: Mapping[Tuple[str, Any], Any],
-    chassis_rows: Mapping[int, Mapping[str, Any]], chassis_facts: Mapping[int, Any],
+    segments: List[OccupiedSegment],
+    placed: Set[str],
+    active_refs: AbstractSet[str],
+    live: Mapping[str, Any],
+    reported: Mapping[str, Any],
+    ids: Mapping[Tuple[str, Any], Any],
+    chassis_rows: Mapping[int, Mapping[str, Any]],
+    chassis_facts: Mapping[int, Any],
     tails: Mapping[int, Segment],
 ) -> None:
     """在用底盘非试调自制工序的占用：完工认实绩，续占认历史+有效尾段（``tails``，与试调行同一份），暂停认历史与同一次
@@ -265,17 +335,38 @@ def _outside_occupancy(
             placed.add(ref)
         elif state in ("started", "partial"):
             _occupy_outside_wip(
-                segments, placed, ref, row, parsed, ids, chassis_facts.get(op_id), tails.get(op_id),
+                segments,
+                placed,
+                ref,
+                row,
+                parsed,
+                ids,
+                chassis_facts.get(op_id),
+                tails.get(op_id),
                 release_planned=ref in released,
             )
         elif not row["is_point_event"] and ref not in released:
-            _occupy(segments, row["start_us"], row["end_us"], row["machine_id"], row["operator_id"], ref, None,
-                    OCC_ROLE_OUTSIDE_PLANNED)
+            _occupy(
+                segments,
+                row["start_us"],
+                row["end_us"],
+                row["machine_id"],
+                row["operator_id"],
+                ref,
+                None,
+                OCC_ROLE_OUTSIDE_PLANNED,
+            )
 
 
 def _occupy(
-    segments: List[OccupiedSegment], start_us: int, end_us: int, machine_id: Any, operator_id: Any,
-    operation: str, task: Optional[str], role: int,
+    segments: List[OccupiedSegment],
+    start_us: int,
+    end_us: int,
+    machine_id: Any,
+    operator_id: Any,
+    operation: str,
+    task: Optional[str],
+    role: int,
 ) -> None:
     """一段占用落进它的设备、人员；没有现场编号的资源不占，两样都没有的段不占任何资源。"""
     if machine_id is not None or operator_id is not None:
@@ -283,7 +374,8 @@ def _occupy(
 
 
 def _trial_occupancy(
-    segments: List[OccupiedSegment], internal: Sequence[Tuple[Mapping[str, Any], TrialRowFacts]],
+    segments: List[OccupiedSegment],
+    internal: Sequence[Tuple[Mapping[str, Any], TrialRowFacts]],
     ids: Mapping[Tuple[str, Any], Any],
 ) -> Set[str]:
     """自制试调行按当前侧定型的占用（``TrialSide.segments``：普通预约是安排跨度，在制续占是有效尾段），每段按段上的

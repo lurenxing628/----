@@ -110,9 +110,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if committed == generated:
         print(f"[generate-schema-sql] {output} 与 DDL 模块导出结果一致（v{CURRENT_SCHEMA_VERSION}）")
         return 0
-    diff = list(difflib.unified_diff((committed or "").splitlines(), generated.splitlines(),
-                                     fromfile=str(output), tofile="generated", lineterm="", n=2))
-    print(f"[generate-schema-sql] {output} 与 DDL 模块导出结果不一致；请运行 --write 后提交。差异（前 60 行）：", file=sys.stderr)
+    diff = list(
+        difflib.unified_diff(
+            (committed or "").splitlines(),
+            generated.splitlines(),
+            fromfile=str(output),
+            tofile="generated",
+            lineterm="",
+            n=2,
+        )
+    )
+    print(
+        f"[generate-schema-sql] {output} 与 DDL 模块导出结果不一致；请运行 --write 后提交。差异（前 60 行）：",
+        file=sys.stderr,
+    )
     for line in diff[:60]:
         print("  " + line, file=sys.stderr)
     if len(diff) > 60:

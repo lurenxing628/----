@@ -198,7 +198,9 @@ def _items(scope, loaded: PlanBaselinePageLoad, base_ref: str) -> List[Dict[str,
     before_occupancy, after_occupancy = loaded.before_occupancy, loaded.after_occupancy
     before_tasks = {
         task["task_ref"]: task
-        for task in project_tasks(base_ref, before_rows, before_occupancy, efforts=paused_efforts(loaded.before_efforts))
+        for task in project_tasks(
+            base_ref, before_rows, before_occupancy, efforts=paused_efforts(loaded.before_efforts)
+        )
     }
     out_of_scope_tasks = {
         task["task_ref"]: task
@@ -335,15 +337,28 @@ class PlanBaselinePageLoad:
 
 
 def load_plan_baseline_page(
-    *, entry: SchedulePlanResolution, scope: PlanReadScope, context: PlanReadContext, page: int, size: int,
+    *,
+    entry: SchedulePlanResolution,
+    scope: PlanReadScope,
+    context: PlanReadContext,
+    page: int,
+    size: int,
 ) -> PlanBaselinePageLoad:
     """``operation_ref ASC`` pagination is pushed into SQLite and only the requested page's rows are rejoined, their
     occupancy and efforts read for the projection."""
     resolution = resolve_plan_baseline(entry, context)
     if resolution.resolved is None:
         return PlanBaselinePageLoad(
-            scope, resolution.history, None, _page(0, page, size), 0, [],
-            EMPTY_VERSION_OCCUPANCY, EMPTY_VERSION_OCCUPANCY, None, None,
+            scope,
+            resolution.history,
+            None,
+            _page(0, page, size),
+            0,
+            [],
+            EMPTY_VERSION_OCCUPANCY,
+            EMPTY_VERSION_OCCUPANCY,
+            None,
+            None,
         )
     base_version = resolution.resolved[0]
     base_extra_ops = context.frozen_window_ops(base_version, scope.window)
@@ -375,8 +390,14 @@ def load_plan_baseline_page(
     before_occupancy = context.version_occupancy(base_version, before_rows)
     after_occupancy = context.version_occupancy(entry.version, after_rows)
     return PlanBaselinePageLoad(
-        scope, resolution.history, resolution.resolved, page_dto, total, pairs,
-        before_occupancy, after_occupancy,
+        scope,
+        resolution.history,
+        resolution.resolved,
+        page_dto,
+        total,
+        pairs,
+        before_occupancy,
+        after_occupancy,
         context.paused_remainder_efforts(base_version, before_rows),
         context.paused_remainder_efforts(entry.version, out_of_scope_rows),
     )

@@ -14,25 +14,48 @@ class MaintenanceAdmissionRejected(WorkbenchCommandRejected):
     def __init__(self, code: str, message: str):
         super().__init__(code, message, 503)
 
+
 CONFIG_FIELDS = (
-    "auto_backup_enabled", "auto_backup_interval_minutes", "auto_backup_cleanup_enabled",
-    "auto_backup_keep_days", "auto_backup_cleanup_interval_minutes", "auto_log_cleanup_enabled",
-    "auto_log_cleanup_keep_days", "auto_log_cleanup_interval_minutes",
+    "auto_backup_enabled",
+    "auto_backup_interval_minutes",
+    "auto_backup_cleanup_enabled",
+    "auto_backup_keep_days",
+    "auto_backup_cleanup_interval_minutes",
+    "auto_log_cleanup_enabled",
+    "auto_log_cleanup_keep_days",
+    "auto_log_cleanup_interval_minutes",
 )
 TERMINAL_STATES = frozenset(("succeeded", "failed", "rolled_back"))
-JOB_STATES = TERMINAL_STATES | frozenset((
-    "accepted", "checking", "protecting", "restoring", "rolling_back",
-    "rollback_failed", "recovery_required",
-))
+JOB_STATES = TERMINAL_STATES | frozenset(
+    (
+        "accepted",
+        "checking",
+        "protecting",
+        "restoring",
+        "rolling_back",
+        "rollback_failed",
+        "recovery_required",
+    )
+)
 RESTORE_DISABLED = "此功能尚未开通，现在不能切换数据库。"
 LOG_LEVELS = ("INFO", "WARNING", "ERROR", "DEBUG", "CRITICAL", "UNKNOWN")
 # 日志导出里给用户看的中文标签；前端 SystemMaintenanceRecords.jsx 有同名字典，两边措辞必须一致。
-LOG_SOURCE_LABELS = {"aps.log": "主日志（aps.log）", "aps_error.log": "错误日志（aps_error.log）",
-                     "launcher.log": "启动日志（launcher.log）", "OperationLogs": "操作记录"}
+LOG_SOURCE_LABELS = {
+    "aps.log": "主日志（aps.log）",
+    "aps_error.log": "错误日志（aps_error.log）",
+    "launcher.log": "启动日志（launcher.log）",
+    "OperationLogs": "操作记录",
+}
 LOG_RECORD_TYPE_LABELS = {"runtime": "运行日志", "operation": "操作记录"}
 LOG_RECORD_STATUS_LABELS = {"recorded": "已记录"}
-LOG_LEVEL_LABELS = {"INFO": "信息", "WARNING": "警告", "ERROR": "错误",
-                    "DEBUG": "调试", "CRITICAL": "严重", "UNKNOWN": "未知"}
+LOG_LEVEL_LABELS = {
+    "INFO": "信息",
+    "WARNING": "警告",
+    "ERROR": "错误",
+    "DEBUG": "调试",
+    "CRITICAL": "严重",
+    "UNKNOWN": "未知",
+}
 # 操作日志历史写的是 WARN，运行日志文件写的是 WARNING；读取时统一成 WARNING，存储不动。
 _LOG_LEVEL_ALIASES = {"WARN": "WARNING"}
 
@@ -73,9 +96,21 @@ class SystemQuery(TypedDict):
     page_size: int
 
 
-QUERY_FIELDS: FrozenSet[str] = frozenset((
-    "query", "record_kind", "type", "status", "level", "file", "start", "end", "page", "page_size", "snapshot_ref",
-))
+QUERY_FIELDS: FrozenSet[str] = frozenset(
+    (
+        "query",
+        "record_kind",
+        "type",
+        "status",
+        "level",
+        "file",
+        "start",
+        "end",
+        "page",
+        "page_size",
+        "snapshot_ref",
+    )
+)
 BACKUP_NOTE_MAX_LENGTH = 200
 RECORD_KINDS = ("", "backup_file", "maintenance_event")
 
@@ -160,8 +195,12 @@ def config_input(value):
         else:
             valid = type(raw) is int and 1 <= raw <= config_int_max(key)
         if not valid:
-            raise WorkbenchCommandRejected("invalid_input", "维护设置里有一项填写不对，这次保存没有生效。请检查开关和天数、分钟数后重新保存。", 422,
-                                           fields=(key,))
+            raise WorkbenchCommandRejected(
+                "invalid_input",
+                "维护设置里有一项填写不对，这次保存没有生效。请检查开关和天数、分钟数后重新保存。",
+                422,
+                fields=(key,),
+            )
     return value
 
 
@@ -174,7 +213,9 @@ def _query_dates(result):
                     raise ValueError()
                 datetime.strptime(result[key], "%Y-%m-%d")
             except ValueError as exc:
-                raise WorkbenchCommandRejected("invalid_input", "筛选日期填写不对，请按 2026-09-13 这样填写。", 422) from exc
+                raise WorkbenchCommandRejected(
+                    "invalid_input", "筛选日期填写不对，请按 2026-09-13 这样填写。", 422
+                ) from exc
     if result["start"] and result["end"] and result["start"] > result["end"]:
         raise WorkbenchCommandRejected("invalid_input", "开始日期不能晚于结束日期。", 422)
 
@@ -202,27 +243,62 @@ def query_input(value: Dict[str, str], kind) -> SystemQuery:
         result[key] = item
     _query_dates(result)
     result["level"] = normalize_log_level(result["level"])
-    choices = {"record_kind": ("",) if kind == "logs" else RECORD_KINDS,
-               "type": ("", "runtime", "operation") if kind == "logs" else
-               ("", "manual", "auto", "exit", "before_restore", "unknown", "restore", "backup_create", "backup_delete", "cleanup"),
-               "status": ("", "recorded") if kind == "logs" else ("", "unverified", "partial", "skipped", "unknown") + tuple(sorted(JOB_STATES)),
-               "level": ("",) + LOG_LEVELS,
-               "file": ("", "aps.log", "aps_error.log", "launcher.log", "OperationLogs")}
+    choices = {
+        "record_kind": ("",) if kind == "logs" else RECORD_KINDS,
+        "type": ("", "runtime", "operation")
+        if kind == "logs"
+        else (
+            "",
+            "manual",
+            "auto",
+            "exit",
+            "before_restore",
+            "unknown",
+            "restore",
+            "backup_create",
+            "backup_delete",
+            "cleanup",
+        ),
+        "status": ("", "recorded")
+        if kind == "logs"
+        else ("", "unverified", "partial", "skipped", "unknown") + tuple(sorted(JOB_STATES)),
+        "level": ("",) + LOG_LEVELS,
+        "file": ("", "aps.log", "aps_error.log", "launcher.log", "OperationLogs"),
+    }
     if any(result[key] not in items for key, items in choices.items()):
         raise WorkbenchCommandRejected("invalid_input", "不支持这个日志来源、类型或状态的筛选条件，请重新选择。", 400)
     pagination = _query_pagination(value)
-    return SystemQuery(query=result["query"], record_kind=result["record_kind"], type=result["type"], status=result["status"],
-                       level=result["level"], file=result["file"], start=result["start"],
-                       end=result["end"], page=pagination["page"], page_size=pagination["page_size"])
+    return SystemQuery(
+        query=result["query"],
+        record_kind=result["record_kind"],
+        type=result["type"],
+        status=result["status"],
+        level=result["level"],
+        file=result["file"],
+        start=result["start"],
+        end=result["end"],
+        page=pagination["page"],
+        page_size=pagination["page_size"],
+    )
 
 
 def filter_records(rows, query):
     text = query["query"].strip().lower()
+
     def matches(row):
         if any(query[key] and query[key] != row.get(key) for key in ("type", "status", "level", "file")):
             return False
         day = (row.get("time") or "")[:10]
         if (query["start"] and (not day or day < query["start"])) or (query["end"] and (not day or day > query["end"])):
             return False
-        return not text or text in " ".join(str(row.get(key) or "") for key in ("summary", "body", "filename", "note", "time", "file")).lower()
-    return sorted((row for row in rows if matches(row)), key=lambda row: (row.get("time") or "", row["key"]), reverse=True)
+        return (
+            not text
+            or text
+            in " ".join(
+                str(row.get(key) or "") for key in ("summary", "body", "filename", "note", "time", "file")
+            ).lower()
+        )
+
+    return sorted(
+        (row for row in rows if matches(row)), key=lambda row: (row.get("time") or "", row["key"]), reverse=True
+    )

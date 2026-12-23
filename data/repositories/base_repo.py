@@ -110,13 +110,16 @@ class BaseRepository:
     def _log_db_error(self, sql: str, params: Optional[Params], e: Exception) -> None:
         if not self.logger:
             return
+
         def _truncate(s: str, max_len: int) -> str:
             s = s.replace("\r", "\\r").replace("\n", "\\n")
             return s if len(s) <= max_len else (s[: max_len - 3] + "...")
 
         def _is_sensitive_key(k: str) -> bool:
             kk = k.lower()
-            return any(x in kk for x in ("password", "passwd", "token", "secret", "apikey", "api_key", "cookie", "session"))
+            return any(
+                x in kk for x in ("password", "passwd", "token", "secret", "apikey", "api_key", "cookie", "session")
+            )
 
         def _safe_value(v: Any) -> Any:
             if v is None:

@@ -56,7 +56,9 @@ def _arguments(*, export, detail):
     if not export and not detail:
         # 只有列表接受核对编号：它只问“这条建议在不在当前筛选结果里”，不进筛选范围，也不进快照票绑定。
         allowed.add("check_suggestion_ref")
-    single_value_arguments(allowed, message="工时校准的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。")
+    single_value_arguments(
+        allowed, message="工时校准的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。"
+    )
     fields: Dict[str, Any] = {
         key: value
         for key, value in request.args.items()
@@ -169,9 +171,7 @@ def _detail(suggestion_ref):
                 ledger_scope,
                 query,
                 suggestion_ref,
-                bind_snapshot=lambda content: rebind_read_snapshot(
-                    query.scope(), content, token, binding=binding
-                ),
+                bind_snapshot=lambda content: rebind_read_snapshot(query.scope(), content, token, binding=binding),
             )
         # 读事务已释放：样本评估、报工明细和更正记录只在内存里用已读出的事实投影，仍占着读额度。
         data = suggestion_detail(detail, query, as_of=as_of)

@@ -12,11 +12,19 @@ def official_scope_coverage(official_operations, candidate_operations):
     the official plan's operations with the ones a side arranges."""
     official, candidate = set(official_operations), set(candidate_operations)
     if official <= candidate:
-        return {"covers_official_scope": True, "official_operation_count": len(official),
-                "covered_official_operation_count": len(official), "missing_official_operations": []}
+        return {
+            "covers_official_scope": True,
+            "official_operation_count": len(official),
+            "covered_official_operation_count": len(official),
+            "missing_official_operations": [],
+        }
     missing = sorted(official - candidate)
-    return {"covers_official_scope": False, "official_operation_count": len(official),
-            "covered_official_operation_count": len(official) - len(missing), "missing_official_operations": missing}
+    return {
+        "covers_official_scope": False,
+        "official_operation_count": len(official),
+        "covered_official_operation_count": len(official) - len(missing),
+        "missing_official_operations": missing,
+    }
 
 
 #: Each deferral reason told to a planner: (why the operation is not scheduled now, what to do next).
@@ -34,10 +42,12 @@ def deferral_wording(reasons: Iterable[str]) -> Tuple[str, str]:
     present = set(reasons)
     picked = [(cause, remedy) for code, cause, remedy in _DEFERRAL_WORDING if code in present]
     if len(picked) == 1:
-        (cause, remedy), = picked
+        ((cause, remedy),) = picked
         return "因" + cause, remedy
-    return ("、".join("有的因" + cause for cause, _ in picked),
-            "、".join(f"为{cause}的工序{remedy}" for cause, remedy in picked))
+    return (
+        "、".join("有的因" + cause for cause, _ in picked),
+        "、".join(f"为{cause}的工序{remedy}" for cause, remedy in picked),
+    )
 
 
 @dataclass(frozen=True)

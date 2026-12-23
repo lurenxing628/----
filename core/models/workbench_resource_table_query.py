@@ -61,8 +61,12 @@ def normalize_column_filters(value, kind, category=None):
 
 
 def toolbar_scope(query):
-    return {"kind": query.kind, "query": query.query, "status": query.status,
-            **({"category": query.category} if query.kind != "material" else {})}
+    return {
+        "kind": query.kind,
+        "query": query.query,
+        "status": query.status,
+        **({"category": query.category} if query.kind != "material" else {}),
+    }
 
 
 def validate_facet_request(query, column, search, number, size):

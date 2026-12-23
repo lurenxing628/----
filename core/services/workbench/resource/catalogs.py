@@ -29,10 +29,14 @@ class WorkbenchResourceCatalogService:
         code = payload["business_code"] if identity is None else identity.entity_key
         if action == "delete":
             if resource_state_referenced(self.kind, checked):
-                raise WorkbenchCommandRejected("constraint_conflict", "还有资源在用这个" + _KIND_NAMES[self.kind] + "，请先把这些资源改到别处。")
+                raise WorkbenchCommandRejected(
+                    "constraint_conflict", "还有资源在用这个" + _KIND_NAMES[self.kind] + "，请先把这些资源改到别处。"
+                )
             return ResourceChange(action, code, identity, {}, {})
         if action == "create" and preparation.raw(self.kind, code) is not None:
-            raise WorkbenchCommandRejected("constraint_conflict", "这个" + _KIND_NAMES[self.kind] + "编号已经存在，请换一个编号。")
+            raise WorkbenchCommandRejected(
+                "constraint_conflict", "这个" + _KIND_NAMES[self.kind] + "编号已经存在，请换一个编号。"
+            )
         fields = dict(payload["fields"])
         pattern = fields.pop("pattern", None)
         if "label" in payload:
@@ -43,13 +47,20 @@ class WorkbenchResourceCatalogService:
         raw = checked["record"] if checked is not None else {}
         old_pattern = checked.get("pattern", []) if checked is not None else []
         desired = {**raw, **fields}
-        if self.kind == "shift_profile" and (pattern is None and action == "create" or
-                desired["cycle_days"] != len(pattern if pattern is not None else old_pattern)):
+        if self.kind == "shift_profile" and (
+            pattern is None
+            and action == "create"
+            or desired["cycle_days"] != len(pattern if pattern is not None else old_pattern)
+        ):
             raise ValidationError("轮换周期与逐日规则条数不一致，请补齐每一天。", field="fields.pattern")
         related = {}
         if pattern is not None and pattern != [shift_pattern_fields(row) for row in old_pattern]:
             related["pattern"] = pattern
-        changes = {"status": "active", **fields} if action == "create" else {key: value for key, value in fields.items() if raw[key] != value}
+        changes = (
+            {"status": "active", **fields}
+            if action == "create"
+            else {key: value for key, value in fields.items() if raw[key] != value}
+        )
         return ResourceChange(action, code, identity, changes, related)
 
     def apply_prepared(self, change, *, now: datetime):

@@ -235,9 +235,7 @@ class _DynamicImportVisitor(ast.NodeVisitor):
             self.scope_parts = (*self.scope_parts, "<lambda>")
         if kind == "class":
             self.class_outer_aliases = dict(inherited_aliases)
-            self.class_outer_candidates = {
-                name: set(kinds) for name, kinds in inherited_candidates.items()
-            }
+            self.class_outer_candidates = {name: set(kinds) for name, kinds in inherited_candidates.items()}
             self.class_outer_values = dict(inherited_values)
         try:
             self._visit_in_context(nodes, context)
@@ -375,8 +373,12 @@ class _DynamicImportVisitor(ast.NodeVisitor):
             if first_arg is None:
                 self.items.append(
                     _graph.UnresolvedDynamicImport(
-                        self.context, node.lineno, self.current_scope, loader_kind,
-                        f"{loader_kind}(<missing name>)", _graph.canonical_call_ast(node),
+                        self.context,
+                        node.lineno,
+                        self.current_scope,
+                        loader_kind,
+                        f"{loader_kind}(<missing name>)",
+                        _graph.canonical_call_ast(node),
                     )
                 )
             elif loader_kind == "spec_from_file_location":
@@ -388,8 +390,12 @@ class _DynamicImportVisitor(ast.NodeVisitor):
             expression = f"unproven loader binding: {_dynamic_argument_text(node.func)}({argument})"
             self.items.append(
                 _graph.UnresolvedDynamicImport(
-                    self.context, node.lineno, self.current_scope, "unproven",
-                    expression, _graph.canonical_call_ast(node),
+                    self.context,
+                    node.lineno,
+                    self.current_scope,
+                    "unproven",
+                    expression,
+                    _graph.canonical_call_ast(node),
                 )
             )
         self.generic_visit(node)

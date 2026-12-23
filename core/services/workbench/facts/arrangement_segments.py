@@ -110,8 +110,7 @@ def arrangement_segments(
             )
         return ()
     entries: List[Tuple[datetime, datetime, int, str, Any, Any, Optional[str]]] = [
-        (seg.start, seg.end, 0, "actual", seg.machine, seg.operator, seg.report_ref)
-        for seg in history
+        (seg.start, seg.end, 0, "actual", seg.machine, seg.operator, seg.report_ref) for seg in history
     ]
     if start < end:
         entries.append((start, end, 1, "planned", machine, operator, None))
@@ -182,9 +181,7 @@ def arrangement_overlaps_window(
     end: datetime,
 ) -> bool:
     """True when an arrangement's own interval (or point) or any historical segment intersects ``[start, end)``."""
-    return overlaps(interval[0], interval[1], start, end) or any(
-        seg.start < end and seg.end > start for seg in history
-    )
+    return overlaps(interval[0], interval[1], start, end) or any(seg.start < end and seg.end > start for seg in history)
 
 
 def occupied_segments_overlap_window(

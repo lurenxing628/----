@@ -11,31 +11,78 @@ from web.bootstrap.sample_constraint_checks import check_candidate, check_positi
 @pytest.fixture
 def candidate_inputs():
     fields = {"quantity": 2, "priority": "urgent", "due_date": "2026-09-05", "ready_date": "2026-09-01"}
-    operations = [{"seq": 1, "source": "internal", "op_type_code": "TURN", "supplier_code": None},
-                  {"seq": 2, "source": "external", "op_type_code": "HEAT", "supplier_code": "S"},
-                  {"seq": 3, "source": "external", "op_type_code": "COAT", "supplier_code": "S"}]
+    operations = [
+        {"seq": 1, "source": "internal", "op_type_code": "TURN", "supplier_code": None},
+        {"seq": 2, "source": "external", "op_type_code": "HEAT", "supplier_code": "S"},
+        {"seq": 3, "source": "external", "op_type_code": "COAT", "supplier_code": "S"},
+    ]
     part = {"business_code": "P", "operations": operations, "groups": [{"sequences": [2, 3]}]}
-    blueprint = {"parts": [part], "batches": [{"business_code": "B", "part_code": "P", "fields": fields}],
-                 "resources": {"machines": [{"business_code": "M", "relationships": {"op_type_codes": ["TURN"]}}],
-                               "operators": [{"business_code": "O", "fields": {"max_concurrent_machines": 1},
-                                              "relationships": {"skill_codes": ["TURN"]}}]},
-                 "operator_machine_permissions": [{"operator_code": "O", "machine_codes": ["M"]}],
-                 "schedule_window": {"start_date": "2026-09-01", "end_date": "2026-09-05"},
-                 "calendar_days": [], "operator_calendar_days": [], "machine_downtimes": []}
-    seed = {"blueprint": blueprint, "operation_refs": {"B": {"1": "OP1", "2": "OP2", "3": "OP3"}},
-            "refs": {"batch": {"B": "batch-ref"}, "machine": {"M": "machine-ref"},
-                     "operator": {"O": "operator-ref"}, "supplier": {"S": "supplier-ref"}}}
-    tasks = [{"operation_ref": "OP1", "batch_ref": "batch-ref", "sequence": 1, "quantity": 2,
-              "source": "internal", "due_date": "2026-09-05", "start": "2026-09-01T08:00:00",
-              "end": "2026-09-01T09:00:00", "machine": {"ref": "machine-ref"},
-              "operator": {"ref": "operator-ref"}, "supplier": None}]
+    blueprint = {
+        "parts": [part],
+        "batches": [{"business_code": "B", "part_code": "P", "fields": fields}],
+        "resources": {
+            "machines": [{"business_code": "M", "relationships": {"op_type_codes": ["TURN"]}}],
+            "operators": [
+                {
+                    "business_code": "O",
+                    "fields": {"max_concurrent_machines": 1},
+                    "relationships": {"skill_codes": ["TURN"]},
+                }
+            ],
+        },
+        "operator_machine_permissions": [{"operator_code": "O", "machine_codes": ["M"]}],
+        "schedule_window": {"start_date": "2026-09-01", "end_date": "2026-09-05"},
+        "calendar_days": [],
+        "operator_calendar_days": [],
+        "machine_downtimes": [],
+    }
+    seed = {
+        "blueprint": blueprint,
+        "operation_refs": {"B": {"1": "OP1", "2": "OP2", "3": "OP3"}},
+        "refs": {
+            "batch": {"B": "batch-ref"},
+            "machine": {"M": "machine-ref"},
+            "operator": {"O": "operator-ref"},
+            "supplier": {"S": "supplier-ref"},
+        },
+    }
+    tasks = [
+        {
+            "operation_ref": "OP1",
+            "batch_ref": "batch-ref",
+            "sequence": 1,
+            "quantity": 2,
+            "source": "internal",
+            "due_date": "2026-09-05",
+            "start": "2026-09-01T08:00:00",
+            "end": "2026-09-01T09:00:00",
+            "machine": {"ref": "machine-ref"},
+            "operator": {"ref": "operator-ref"},
+            "supplier": None,
+        }
+    ]
     for sequence in (2, 3):
-        tasks.append({"operation_ref": "OP" + str(sequence), "batch_ref": "batch-ref", "sequence": sequence,
-                      "quantity": 2, "source": "external", "due_date": "2026-09-05",
-                      "start": "2026-09-01T09:00:00", "end": "2026-09-02T09:00:00", "machine": None,
-                      "operator": None, "supplier": {"ref": "supplier-ref"}})
-    workspace = {"tasks_complete": True, "tasks": tasks, "unplanned_operation_count": 0,
-                 "candidate": {"completeness": "complete"}}
+        tasks.append(
+            {
+                "operation_ref": "OP" + str(sequence),
+                "batch_ref": "batch-ref",
+                "sequence": sequence,
+                "quantity": 2,
+                "source": "external",
+                "due_date": "2026-09-05",
+                "start": "2026-09-01T09:00:00",
+                "end": "2026-09-02T09:00:00",
+                "machine": None,
+                "operator": None,
+                "supplier": {"ref": "supplier-ref"},
+            }
+        )
+    workspace = {
+        "tasks_complete": True,
+        "tasks": tasks,
+        "unplanned_operation_count": 0,
+        "candidate": {"completeness": "complete"},
+    }
     preflight = {
         "tasks": [
             {"operation_ref": "OP1", "material_ready_date": "2026-09-01"},
@@ -50,19 +97,28 @@ def test_preserved_counts_and_merged_external_period(candidate_inputs):
     result = check_candidate(*candidate_inputs)
     assert result["operation_count"] == 3 and result["batch_count"] == 1
     assert result["source_counts"] == {"internal": 1, "external": 2}
-    assert result["qualified_internal_tasks"] == result["merged_external_cycles"] == result["material_release_checks"] == 1
+    assert (
+        result["qualified_internal_tasks"] == result["merged_external_cycles"] == result["material_release_checks"] == 1
+    )
     assert result["precedence_checks"] == 2 and result["peak_operator_concurrency"] == 1
     assert result["machine_count"] == result["operator_count"] == 1
     assert result["priority_counts"] == {"urgent": 1}
 
 
-@pytest.mark.parametrize("index, field, value, message", [
-    (0, "quantity", 3, "数量"), (0, "source", "external", "归属"),
-    (0, "due_date", "2026-09-06", "交期"), (0, "start", "2026-08-31T08:00:00", "窗口"),
-    (1, "start", "2026-09-01T08:30:00", "后道"), (2, "end", "2026-09-02T10:00:00", "同一真实周期"),
-    (0, "machine", None, "真实设备"), (1, "operator", {"ref": "operator-ref"}, "占用了内部"),
-    (1, "supplier", {"ref": "other-supplier"}, "供应商"),
-])
+@pytest.mark.parametrize(
+    "index, field, value, message",
+    [
+        (0, "quantity", 3, "数量"),
+        (0, "source", "external", "归属"),
+        (0, "due_date", "2026-09-06", "交期"),
+        (0, "start", "2026-08-31T08:00:00", "窗口"),
+        (1, "start", "2026-09-01T08:30:00", "后道"),
+        (2, "end", "2026-09-02T10:00:00", "同一真实周期"),
+        (0, "machine", None, "真实设备"),
+        (1, "operator", {"ref": "operator-ref"}, "占用了内部"),
+        (1, "supplier", {"ref": "other-supplier"}, "供应商"),
+    ],
+)
 def test_each_existing_task_rule_still_rejects(candidate_inputs, index, field, value, message):
     workspace, seed, preflight = candidate_inputs
     workspace["tasks"][index][field] = value
@@ -70,8 +126,9 @@ def test_each_existing_task_rule_still_rejects(candidate_inputs, index, field, v
         check_candidate(workspace, seed, preflight)
 
 
-@pytest.mark.parametrize("kind, relation, message", [("machines", "op_type_codes", "设备工种"),
-                                                    ("operators", "skill_codes", "人员技能")])
+@pytest.mark.parametrize(
+    "kind, relation, message", [("machines", "op_type_codes", "设备工种"), ("operators", "skill_codes", "人员技能")]
+)
 def test_qualification_rules_are_not_weakened(candidate_inputs, kind, relation, message):
     workspace, seed, preflight = candidate_inputs
     seed["blueprint"]["resources"][kind][0]["relationships"][relation] = []
@@ -234,9 +291,16 @@ def test_capacity_check_deduplicates_same_op_and_enforces_zero_capacity():
     assert check_positive_interval_capacity(same_op_mixed, 1, resource_label="人员O1") == 1
 
     # K=0（离职/缺失人员）：仅历史通过，一旦叠加计划段立即拒绝；同时验证 int/str 身份混排不抛 TypeError。
-    assert check_positive_interval_capacity([(t0, t2, 101, False), (t0, t2, "downtime:0", False)], 0, resource_label="人员O0") == 0
+    assert (
+        check_positive_interval_capacity(
+            [(t0, t2, 101, False), (t0, t2, "downtime:0", False)], 0, resource_label="人员O0"
+        )
+        == 0
+    )
     with pytest.raises(RuntimeError, match="人员O0.*并发占用超出容量 0（并发 2）"):
         check_positive_interval_capacity([(t0, t2, 101, False), (t0, t2, "P1", True)], 0, resource_label="人员O0")
 
     # 半开区间 [t0, t1) 接边 [t1, t2) 同刻先结束再开始，K=1 下不误判超容且峰值为 1。
-    assert check_positive_interval_capacity([(t0, t1, "P1", True), (t1, t2, "P2", True)], 1, resource_label="设备M1") == 1
+    assert (
+        check_positive_interval_capacity([(t0, t1, "P1", True), (t1, t2, "P2", True)], 1, resource_label="设备M1") == 1
+    )

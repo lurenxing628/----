@@ -9,6 +9,7 @@
 (相对路径按当前工作目录解析),默认 .codestable/checkup/latest/callgraph/;
 读取与重建使用同一个绝对路径。
 """
+
 from __future__ import annotations
 
 import argparse
@@ -30,8 +31,8 @@ def _parse_at(value: str) -> Tuple[str, int]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="symbol-locator",
-        description="函数定位/影响面查询(静态图秒查 + jedi 实时消歧)")
+        prog="symbol-locator", description="函数定位/影响面查询(静态图秒查 + jedi 实时消歧)"
+    )
     sub = parser.add_subparsers(dest="cmd")
     build = sub.add_parser("build-index", help="重建 SCIP 深度索引")
     build.add_argument("--json", action="store_true", help="输出结构化 JSON")
@@ -50,13 +51,17 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--deep", action="store_true", help="用 SCIP 索引做深度查询(含 tests)")
         if cmd_name == "whereis":
             p.add_argument(
-                "--at", metavar="FILE:LINE", type=_parse_at,
-                help="某调用点位置,用 jedi 精确判定该处指向哪个定义(消歧同名碰撞)")
+                "--at",
+                metavar="FILE:LINE",
+                type=_parse_at,
+                help="某调用点位置,用 jedi 精确判定该处指向哪个定义(消歧同名碰撞)",
+            )
     return parser
 
 
 def _ensure_fresh(repo_root: str, graph_dir: str, force: bool, as_json: bool) -> bool:
     from . import freshness
+
     if force or freshness.is_stale(repo_root, graph_dir):
         reason = "强制 --rebuild" if force else "源码已变,快照过期"
         sys.stderr.write(f"[symbol-locator] {reason},重建静态图(~2s)...\n")
@@ -91,13 +96,19 @@ def _build_scip_index(repo_root: str, output: Optional[str], as_json: bool) -> i
     import json
 
     from . import scip_deep
+
     index_path = scip_deep.default_index_path(repo_root) if output is None else output
     try:
         path = scip_deep.build_index(repo_root, index_path, stdout=sys.stderr if as_json else None)
     except scip_deep.ScipUnavailable as exc:
         if as_json:
-            print(json.dumps({"engine": "scip", "error": exc.code, "message": exc.message, "hints": exc.hints},
-                             ensure_ascii=False, indent=2))
+            print(
+                json.dumps(
+                    {"engine": "scip", "error": exc.code, "message": exc.message, "hints": exc.hints},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
         else:
             print(f"[scip 建索引不可用] {exc.message}")
             for hint in exc.hints:

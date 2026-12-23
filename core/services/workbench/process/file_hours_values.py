@@ -28,8 +28,10 @@ def stored_hours(operation, group):
 
 def public_hours(values):
     """四个工时列的整数微秒换成文件与页面上的小时、天。"""
-    return {field: None if value is None else (us_to_hours if field in _HOURS_LABELS else us_to_days)(value)
-            for field, value in values.items()}
+    return {
+        field: None if value is None else (us_to_hours if field in _HOURS_LABELS else us_to_days)(value)
+        for field, value in values.items()
+    }
 
 
 def flat_hours(operation, group, stored):
@@ -50,9 +52,12 @@ def flat_hours(operation, group, stored):
 
 
 def assertions(values, operation, group):
-    original = {"source": operation["source"], "op_type_name": operation["op_type_name"],
-                "group_start": group["start_seq"] if group else None,
-                "group_end": group["end_seq"] if group else None}
+    original = {
+        "source": operation["source"],
+        "op_type_name": operation["op_type_name"],
+        "group_start": group["start_seq"] if group else None,
+        "group_end": group["end_seq"] if group else None,
+    }
     for field, previous in original.items():
         if field not in values:
             continue

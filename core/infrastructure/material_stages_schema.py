@@ -12,7 +12,7 @@ def objects():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             requirement_id INTEGER NOT NULL REFERENCES BatchMaterials(id) ON DELETE CASCADE,
             arrival_date TEXT NOT NULL,
-            quantity REAL NOT NULL {positive_amount_check('quantity')})""",
+            quantity REAL NOT NULL {positive_amount_check("quantity")})""",
         "idx_material_arrival_requirement": "CREATE INDEX idx_material_arrival_requirement ON BatchMaterialArrivals(requirement_id)",
         "BatchQuantitySplits": """CREATE TABLE BatchQuantitySplits (
             id INTEGER PRIMARY KEY AUTOINCREMENT,

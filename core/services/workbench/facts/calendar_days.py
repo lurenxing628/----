@@ -42,10 +42,19 @@ PROVENANCES = {
     CAL_PROV_DOMAIN_DEFAULT_SHIFT: "domain_default_operator_shift",
     CAL_PROV_PERSONAL: "personal_calendar",
 }
-MEASURES = ("available_hours", "effective_hours", "normal_available_hours", "normal_effective_hours",
-            "urgent_available_hours", "urgent_effective_hours")
-BASES = {"global": "global_calendar", "machine": "global_calendar_machine_availability",
-         "operator": "personal_or_operator_shift_calendar"}
+MEASURES = (
+    "available_hours",
+    "effective_hours",
+    "normal_available_hours",
+    "normal_effective_hours",
+    "urgent_available_hours",
+    "urgent_effective_hours",
+)
+BASES = {
+    "global": "global_calendar",
+    "machine": "global_calendar_machine_availability",
+    "operator": "personal_or_operator_shift_calendar",
+}
 
 
 def epoch_day(day: date) -> int:
@@ -191,8 +200,14 @@ class CalendarDayResult:
     """一帧日历日位的全部结果，按登记时拿到的句柄取。``detailed`` 是这一帧要没要班段与停机明细：没要时各自然日的
     ``pieces``/``downtimes`` 是未取，不是“当日没有”。"""
 
-    def __init__(self, policies: List[Tuple[DayPolicy, ...]], owned: List[Tuple[int, ...]],
-                 projections: List[WindowProjection], *, detailed: bool) -> None:
+    def __init__(
+        self,
+        policies: List[Tuple[DayPolicy, ...]],
+        owned: List[Tuple[int, ...]],
+        projections: List[WindowProjection],
+        *,
+        detailed: bool,
+    ) -> None:
         self._policies, self._owned, self._projections = policies, owned, projections
         self.detailed = detailed
 
@@ -223,8 +238,9 @@ class CalendarDayQueries:
         self._need_owned = False
 
     def projection(self, kind: str, key: Optional[str], start_us: int, end_excl_us: int) -> int:
-        self._projections.append(CalDayProjectionQueryRow(
-            _KINDS[kind], self._subjects[kind][key], self.frame.window(start_us, end_excl_us)))
+        self._projections.append(
+            CalDayProjectionQueryRow(_KINDS[kind], self._subjects[kind][key], self.frame.window(start_us, end_excl_us))
+        )
         self._bounds.append((start_us, end_excl_us))
         return len(self._projections) - 1
 
@@ -237,8 +253,13 @@ class CalendarDayQueries:
         self._need_pieces, self._need_owned = need_pieces, need_owned
         for query in self._policies:
             self.frame.policy_days(query.first_day, query.first_day + query.day_count - 1 + int(need_owned))
-        self.frame.add(BIT_CALENDAR_DAYS, cal_day_need_pieces=need_pieces, cal_day_need_owned=need_owned,
-                       cal_day_policy_queries=self._policies, cal_day_projection_queries=self._projections)
+        self.frame.add(
+            BIT_CALENDAR_DAYS,
+            cal_day_need_pieces=need_pieces,
+            cal_day_need_owned=need_owned,
+            cal_day_policy_queries=self._policies,
+            cal_day_projection_queries=self._projections,
+        )
 
     def decode(self, response: ProjectResponse) -> CalendarDayResult:
         """按查询顺序切开响应，末尾核对每张表恰好用完。"""
@@ -249,14 +270,23 @@ class CalendarDayQueries:
             days = []
             for day in range(query.first_day, query.first_day + query.day_count):
                 item = rows[row]
-                days.append(DayPolicy(day, item.state, item.day_type, item.eff_bp, item.allow_normal, item.allow_urgent,
-                                      item.period_set if item.has_period_set else None,
-                                      tuple((s.start_us, s.end_us) for s in spans[window:window + item.window_count])))
+                days.append(
+                    DayPolicy(
+                        day,
+                        item.state,
+                        item.day_type,
+                        item.eff_bp,
+                        item.allow_normal,
+                        item.allow_urgent,
+                        item.period_set if item.has_period_set else None,
+                        tuple((s.start_us, s.end_us) for s in spans[window : window + item.window_count]),
+                    )
+                )
                 window += item.window_count
                 row += 1
             policies.append(tuple(days))
             if self._need_owned:
-                owned.append(tuple(r.owned_us for r in owned_rows[row - query.day_count:row]))
+                owned.append(tuple(r.owned_us for r in owned_rows[row - query.day_count : row]))
         natural, pieces, downtimes = response.cal_day_natural_days, response.cal_day_pieces, response.cal_day_downtimes
         projections = []
         day_row = piece = downtime = 0
@@ -268,21 +298,54 @@ class CalendarDayQueries:
                 day_downtimes: Tuple[Tuple[int, int], ...] = ()
                 if self._need_pieces:
                     day_pieces = tuple(
-                        Piece(p.start_us, p.end_us, p.policy_day, p.eff_bp, p.allow_normal, p.allow_urgent,
-                              PROVENANCES[p.provenance])
-                        for p in pieces[piece:piece + item.piece_count])
-                    day_downtimes = tuple((s.start_us, s.end_us) for s in downtimes[downtime:downtime + item.downtime_count])
+                        Piece(
+                            p.start_us,
+                            p.end_us,
+                            p.policy_day,
+                            p.eff_bp,
+                            p.allow_normal,
+                            p.allow_urgent,
+                            PROVENANCES[p.provenance],
+                        )
+                        for p in pieces[piece : piece + item.piece_count]
+                    )
+                    day_downtimes = tuple(
+                        (s.start_us, s.end_us) for s in downtimes[downtime : downtime + item.downtime_count]
+                    )
                     piece += item.piece_count
                     downtime += item.downtime_count
-                days.append(NaturalDay(
-                    day, low, high, item.known, item.piece_count, item.downtime_count,
-                    Capacity(item.available_us, item.effective_scaled, item.normal_available_us,
-                             item.normal_effective_scaled, item.urgent_available_us, item.urgent_effective_scaled),
-                    item.downtime_scope_us, item.downtime_available_us, day_pieces, day_downtimes))
+                days.append(
+                    NaturalDay(
+                        day,
+                        low,
+                        high,
+                        item.known,
+                        item.piece_count,
+                        item.downtime_count,
+                        Capacity(
+                            item.available_us,
+                            item.effective_scaled,
+                            item.normal_available_us,
+                            item.normal_effective_scaled,
+                            item.urgent_available_us,
+                            item.urgent_effective_scaled,
+                        ),
+                        item.downtime_scope_us,
+                        item.downtime_available_us,
+                        day_pieces,
+                        day_downtimes,
+                    )
+                )
                 day_row += 1
             projections.append(WindowProjection(tuple(days)))
-        consumed = (row, window, row if self._need_owned else 0, day_row,
-                    piece if self._need_pieces else 0, downtime if self._need_pieces else 0)
+        consumed = (
+            row,
+            window,
+            row if self._need_owned else 0,
+            day_row,
+            piece if self._need_pieces else 0,
+            downtime if self._need_pieces else 0,
+        )
         if consumed != (len(rows), len(spans), len(owned_rows), len(natural), len(pieces), len(downtimes)):
             raise KernelProtocolError("aps-solver 的日历日响应行数与登记的查询对不上")
         return CalendarDayResult(policies, owned, projections, detailed=self._need_pieces)
@@ -300,16 +363,28 @@ def unavailable(basis: str, code: str, **fields) -> Dict[str, object]:
 
 def public_piece(piece: Piece) -> Dict[str, object]:
     """班段对外：起止写成本地时刻文本，效率按比值给出。"""
-    return {"start": us_to_iso(piece.start_us), "end": us_to_iso(piece.end_us),
-            "policy_date": epoch_date(piece.policy_day).isoformat(), "allow_normal": piece.allow_normal,
-            "allow_urgent": piece.allow_urgent, "provenance": piece.provenance, "efficiency": bp_to_ratio(piece.eff_bp)}
+    return {
+        "start": us_to_iso(piece.start_us),
+        "end": us_to_iso(piece.end_us),
+        "policy_date": epoch_date(piece.policy_day).isoformat(),
+        "allow_normal": piece.allow_normal,
+        "allow_urgent": piece.allow_urgent,
+        "provenance": piece.provenance,
+        "efficiency": bp_to_ratio(piece.eff_bp),
+    }
 
 
 def piece_window(piece: Piece) -> Dict[str, object]:
     """班段的内部窗口行：起止是本地时刻，效率是万分比。"""
-    return {"start": us_to_datetime(piece.start_us), "end": us_to_datetime(piece.end_us),
-            "policy_date": epoch_date(piece.policy_day).isoformat(), "allow_normal": piece.allow_normal,
-            "allow_urgent": piece.allow_urgent, "efficiency_bp": piece.eff_bp, "provenance": piece.provenance}
+    return {
+        "start": us_to_datetime(piece.start_us),
+        "end": us_to_datetime(piece.end_us),
+        "policy_date": epoch_date(piece.policy_day).isoformat(),
+        "allow_normal": piece.allow_normal,
+        "allow_urgent": piece.allow_urgent,
+        "efficiency_bp": piece.eff_bp,
+        "provenance": piece.provenance,
+    }
 
 
 def public_span(low: int, high: int) -> Dict[str, str]:

@@ -3,8 +3,11 @@
 from .request_json import BodyTexts, command_body, read_json_body, rejecter
 
 _UNREADABLE = "提交的内容格式不正确，报工还没有保存。请刷新页面后重新填写。"
-_COMMAND = BodyTexts(transport=_UNREADABLE, malformed=_UNREADABLE,
-                     incomplete="提交的内容不完整或有多余项，报工还没有保存。请刷新页面后重新填写。")
+_COMMAND = BodyTexts(
+    transport=_UNREADABLE,
+    malformed=_UNREADABLE,
+    incomplete="提交的内容不完整或有多余项，报工还没有保存。请刷新页面后重新填写。",
+)
 _READ_REJECTED = "现场记录的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。"
 _READ = BodyTexts(transport=_READ_REJECTED, malformed=_READ_REJECTED, incomplete=_READ_REJECTED)
 

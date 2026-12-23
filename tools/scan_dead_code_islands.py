@@ -17,6 +17,7 @@ precise 模式另加新鲜 SCIP 索引的引用，只出报告、不读写基线
     python -m tools.scan_dead_code_islands [--mode quick|precise] [--json] [--fail-on-new]
         [--refresh [--allow-growth]] [--quiet-when-clean]
 """
+
 from __future__ import annotations
 
 import argparse
@@ -106,7 +107,11 @@ def scan(repo_root: str, mode: str = "quick", index_path: Optional[str] = None) 
     roles = CodeRoles(role_of, TEST)
     scip_evidence = collect_scip_usage(repo_root, scip_docs, records, roles) if scip_docs is not None else {}
     evidence = collect_ast_usage(
-        repo_root, records, iter_role_files(repo_root, ROLES, (".py",)), roles, candidates=candidates,
+        repo_root,
+        records,
+        iter_role_files(repo_root, ROLES, (".py",)),
+        roles,
+        candidates=candidates,
     )
     for target, items in scip_evidence.items():
         evidence.setdefault(target, []).extend(items)

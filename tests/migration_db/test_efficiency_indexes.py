@@ -52,9 +52,13 @@ def _run(
     """Use real journal tables and triggers; timestamps deliberately retain their original precision."""
     ref, request_key = f"{number:048x}", f"efficiency-run-{number:04d}"
     WorkbenchCommandRepository(conn).insert(
-        request_key=request_key, receipt_ref=f"{number:032x}", action="scheduling.run", context_ref="input-" + ref,
+        request_key=request_key,
+        receipt_ref=f"{number:032x}",
+        action="scheduling.run",
+        context_ref="input-" + ref,
         input_json=content_text({"input_ref": "input-" + ref}, json_input=True),
-        outcome=WorkbenchCommandOutcome("committed", {"run_ref": ref}))
+        outcome=WorkbenchCommandOutcome("committed", {"run_ref": ref}),
+    )
     conn.execute(
         """INSERT INTO WorkbenchRunJobs(
             run_ref, request_key, input_ref, normalized_input_json,
@@ -75,18 +79,16 @@ def _run(
         executor_ref = f"{number + 100:048x}"
         receipt_ref = f"{number + 200:048x}"
         conn.execute(
-            "UPDATE WorkbenchRunJobs SET state='running', executor_ref=?, started_at=? "
-            "WHERE run_ref=?",
+            "UPDATE WorkbenchRunJobs SET state='running', executor_ref=?, started_at=? WHERE run_ref=?",
             (executor_ref, time, ref),
         )
         conn.execute(
             "INSERT INTO WorkbenchRunReceipts(receipt_ref, run_ref, state, result_json, recorded_at) "
-            "VALUES (?, ?, 'complete', '{\"state\":\"complete\",\"candidates\":[],\"error\":null}', ?)",
+            'VALUES (?, ?, \'complete\', \'{"state":"complete","candidates":[],"error":null}\', ?)',
             (receipt_ref, ref, time),
         )
         conn.execute(
-            "UPDATE WorkbenchRunJobs SET state='complete', finished_at=?, error_json='null' "
-            "WHERE run_ref=?",
+            "UPDATE WorkbenchRunJobs SET state='complete', finished_at=?, error_json='null' WHERE run_ref=?",
             (time, ref),
         )
     return ref
@@ -96,19 +98,32 @@ def _run(
 @pytest.mark.parametrize("order", ("asc", "desc"))
 def test_history_uses_expression_index_with_mixed_precision_nulls_and_page_ties(indexed_db, field, order):
     _path, conn = indexed_db
-    values = ((1, "2026-10-17T08:00:00.1"), (9, "2026-10-17T08:00:00.100000"),
-              (3, "2026-10-17T08:00:00.10"), (8, "2026-10-17T08:00:00"),
-              (4, "2026-10-17T08:00:00.000000"), (6, "2026-10-17T08:00:00.09"),
-              (2, "2026-10-17T08:00:01"), (7, None), (5, None))
+    values = (
+        (1, "2026-10-17T08:00:00.1"),
+        (9, "2026-10-17T08:00:00.100000"),
+        (3, "2026-10-17T08:00:00.10"),
+        (8, "2026-10-17T08:00:00"),
+        (4, "2026-10-17T08:00:00.000000"),
+        (6, "2026-10-17T08:00:00.09"),
+        (2, "2026-10-17T08:00:01"),
+        (7, None),
+        (5, None),
+    )
     recorded = []
     for number, time in values:
         accepted = time if time is not None else "2026-10-17T08:00:02"
         ref = _run(conn, number, accepted, time=time)
         recorded.append((ref, accepted if field == "accepted_at" else time))
     conn.commit()
-    present = sorted(((ref, datetime.strptime(time, "%Y-%m-%dT%H:%M:%S.%f" if "." in time else "%Y-%m-%dT%H:%M:%S"))
-                      for ref, time in recorded if time is not None),
-                     key=lambda row: (row[1], row[0]), reverse=order == "desc")
+    present = sorted(
+        (
+            (ref, datetime.strptime(time, "%Y-%m-%dT%H:%M:%S.%f" if "." in time else "%Y-%m-%dT%H:%M:%S"))
+            for ref, time in recorded
+            if time is not None
+        ),
+        key=lambda row: (row[1], row[0]),
+        reverse=order == "desc",
+    )
     absent = sorted((ref for ref, time in recorded if time is None), reverse=order == "desc")
     expected = [ref for ref, _time in present] + absent
 
@@ -145,8 +160,12 @@ def _operations(conn):
 def test_operation_deletion_searches_child_key_and_keeps_foreign_key_actions(indexed_db):
     _path, conn = indexed_db
     _operations(conn)
-    plan = [row[3] for row in conn.execute(
-        "EXPLAIN QUERY PLAN DELETE FROM BatchOperations WHERE id IN (SELECT value FROM json_each(?))", ("[1]",))]
+    plan = [
+        row[3]
+        for row in conn.execute(
+            "EXPLAIN QUERY PLAN DELETE FROM BatchOperations WHERE id IN (SELECT value FROM json_each(?))", ("[1]",)
+        )
+    ]
     related = [detail for detail in plan if "BatchMaterialStages" in detail]
     assert related and all("SEARCH" in detail and "idx_material_stage_operation" in detail for detail in related)
 
@@ -169,7 +188,9 @@ def test_declared_efficiency_indexes_contract_and_archive_projection(indexed_db)
     capture.bind_scope(resolve_active_scope(conn))
     revisions_record = capture.revisions_record()
     revisions_text = content_text(revisions_record)
-    scoped_archive = capture.scoped_archive(capture.prepare_scoped_archive((), baseline_version=None, busy_operations={}))
+    scoped_archive = capture.scoped_archive(
+        capture.prepare_scoped_archive((), baseline_version=None, busy_operations={})
+    )
     scoped_text = content_text(scoped_archive)
     ref = _run(
         conn,
@@ -298,7 +319,9 @@ def test_scoped_process_operations_use_ext_group_index(indexed_db):
     groups_plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + groups_sql)]
     assert any("idx_external_groups_part" in detail for detail in groups_plan), groups_plan
 
-    ext_plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN SELECT id FROM PartOperations WHERE ext_group_id = 'G1'")]
+    ext_plan = [
+        row[3] for row in conn.execute("EXPLAIN QUERY PLAN SELECT id FROM PartOperations WHERE ext_group_id = 'G1'")
+    ]
     assert any("idx_part_operations_ext_group" in detail for detail in ext_plan), ext_plan
     assert not any(detail.startswith("SCAN PartOperations") for detail in ext_plan), ext_plan
 

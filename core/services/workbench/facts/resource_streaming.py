@@ -18,8 +18,10 @@ _V = TypeVar("_V")
 _F = TypeVar("_F")
 
 
-def measure_streamed(requests: Iterable[Tuple[ResourceTaskIndex, Mapping[str, Any], Sequence[Need], _V]],
-                     fold: Callable[[ResourceTaskIndex, Mapping[str, Any], _V], _F]) -> List[_F]:
+def measure_streamed(
+    requests: Iterable[Tuple[ResourceTaskIndex, Mapping[str, Any], Sequence[Need], _V]],
+    fold: Callable[[ResourceTaskIndex, Mapping[str, Any], _V], _F],
+) -> List[_F]:
     """Measure ``requests`` ``(index, resource, needs, value)`` batch by batch, folding each in order by
     ``fold(index, resource, value)`` once its batch is measured. Returns the folds in request order."""
     folds: List[_F] = []

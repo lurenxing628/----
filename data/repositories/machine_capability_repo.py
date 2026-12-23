@@ -18,4 +18,3 @@ class MachineCapabilityRepository(BaseRepository):
         ):
             result[row["machine_id"]].append(row["op_type_id"])
         return result
-

@@ -17,8 +17,7 @@ _NIGHT_PERIODS = (("20:00", "00:00", 0), ("00:30", "04:30", 1))
 
 
 def _periods(rows):
-    return [{"start": start, "end": end, "day_offset": offset}
-            for start, end, offset in rows]
+    return [{"start": start, "end": end, "day_offset": offset} for start, end, offset in rows]
 
 
 def _op_code(index):
@@ -27,75 +26,140 @@ def _op_code(index):
 
 def _calendar_fields(kind="work", *, urgent_only=False, efficiency=100):
     if kind == "rest":
-        return {"type": "rest", "eff": efficiency,
-                "allowNormal": "no", "allowUrgent": "no", "periods": [],
-                "note": "复杂样例休息日"}
-    return {"type": "work", "eff": efficiency,
-            "allowNormal": "no" if urgent_only else "yes", "allowUrgent": "yes",
-            "periods": _periods(_DAY_PERIODS + _NIGHT_PERIODS),
-            "note": "复杂样例两班制"}
+        return {
+            "type": "rest",
+            "eff": efficiency,
+            "allowNormal": "no",
+            "allowUrgent": "no",
+            "periods": [],
+            "note": "复杂样例休息日",
+        }
+    return {
+        "type": "work",
+        "eff": efficiency,
+        "allowNormal": "no" if urgent_only else "yes",
+        "allowUrgent": "yes",
+        "periods": _periods(_DAY_PERIODS + _NIGHT_PERIODS),
+        "note": "复杂样例两班制",
+    }
 
 
 def _shift_profile(code, label, periods, anchor):
     pattern = []
     for offset in range(7):
         rest = (anchor.weekday() + offset) % 7 >= 5
-        pattern.append({"day_offset": offset, "is_rest": rest,
-                        "periods": [] if rest else _periods(periods)})
-    return {"business_code": code, "label": label,
-            "fields": {"status": "active", "remark": "复杂样例周一至周五轮班",
-                       "anchor_date": anchor.isoformat(), "cycle_days": 7, "pattern": pattern},
-            "relationships": {}}
+        pattern.append({"day_offset": offset, "is_rest": rest, "periods": [] if rest else _periods(periods)})
+    return {
+        "business_code": code,
+        "label": label,
+        "fields": {
+            "status": "active",
+            "remark": "复杂样例周一至周五轮班",
+            "anchor_date": anchor.isoformat(),
+            "cycle_days": 7,
+            "pattern": pattern,
+        },
+        "relationships": {},
+    }
 
 
 def _resources(anchor):
     op_types = []
     for index, name in enumerate(_INTERNAL_NAMES + _EXTERNAL_NAMES):
         external = index >= len(_INTERNAL_NAMES)
-        op_types.append({"business_code": _op_code(index), "label": name,
-                         "fields": {"category": "external" if external else "internal",
-                                    "default_merge_mode": "merged" if external else None,
-                                    "remark": "复杂样例工种"}, "relationships": {}})
+        op_types.append(
+            {
+                "business_code": _op_code(index),
+                "label": name,
+                "fields": {
+                    "category": "external" if external else "internal",
+                    "default_merge_mode": "merged" if external else None,
+                    "remark": "复杂样例工种",
+                },
+                "relationships": {},
+            }
+        )
     groups, machines = [], []
     for group_index, (name, skills) in enumerate(zip(_GROUP_NAMES, _GROUP_SKILLS)):
         group_code = f"CS-GROUP-{group_index + 1:02d}"
-        groups.append({"business_code": group_code, "label": "样例" + name + "组",
-                       "fields": {"status": "active", "remark": "复杂样例可替代设备组"},
-                       "relationships": {}})
+        groups.append(
+            {
+                "business_code": group_code,
+                "label": "样例" + name + "组",
+                "fields": {"status": "active", "remark": "复杂样例可替代设备组"},
+                "relationships": {},
+            }
+        )
         for member_index, suffix in enumerate("甲乙丙丁"):
             machine_number = group_index * 4 + member_index + 1
-            machines.append({"business_code": f"CS-MACHINE-{machine_number:02d}",
-                             "label": "样例" + name + "设备" + suffix,
-                             "fields": {"status": "active", "category": name,
-                                        "remark": "复杂样例多工种设备；真实停机影响可用时段"},
-                             "relationships": {"op_type_codes": [_op_code(skill) for skill in skills],
-                                               "group_code": group_code}})
+            machines.append(
+                {
+                    "business_code": f"CS-MACHINE-{machine_number:02d}",
+                    "label": "样例" + name + "设备" + suffix,
+                    "fields": {
+                        "status": "active",
+                        "category": name,
+                        "remark": "复杂样例多工种设备；真实停机影响可用时段",
+                    },
+                    "relationships": {"op_type_codes": [_op_code(skill) for skill in skills], "group_code": group_code},
+                }
+            )
     operators = []
     for index in range(16):
         base = index % 8
-        operators.append({"business_code": f"CS-PERSON-{index + 1:02d}",
-                          "label": "样例人员" + "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳"[index],
-                          "fields": {"status": "active", "max_concurrent_machines": 1, "remark": "复杂样例跨设备共享人员"},
-                          "relationships": {"skill_codes": [_op_code(skill) for skill in
-                                                            (base, (base + 1) % 8, (base + 3) % 8)],
-                                            "shift_profile_code": "CS-SHIFT-DAY" if index < 8 else "CS-SHIFT-NIGHT"}})
+        operators.append(
+            {
+                "business_code": f"CS-PERSON-{index + 1:02d}",
+                "label": "样例人员" + "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳"[index],
+                "fields": {"status": "active", "max_concurrent_machines": 1, "remark": "复杂样例跨设备共享人员"},
+                "relationships": {
+                    "skill_codes": [_op_code(skill) for skill in (base, (base + 1) % 8, (base + 3) % 8)],
+                    "shift_profile_code": "CS-SHIFT-DAY" if index < 8 else "CS-SHIFT-NIGHT",
+                },
+            }
+        )
     suppliers = []
     for index, suffix in enumerate("甲乙丙"):
-        suppliers.append({"business_code": f"CS-SUPPLIER-{index + 1:02d}",
-                          "label": "样例综合外协" + suffix,
-                          "fields": {"status": "active", "default_days": 1.0 + index * 0.5,
-                                     "remark": "复杂样例热处理、电镀、检验多能力供应商"},
-                          "relationships": {"op_type_codes": [_op_code(skill) for skill in (8, 9, 10)]}})
-    materials = [{"business_code": f"CS-MATERIAL-{index + 1:02d}",
-                  "label": "样例原料" + name,
-                  "fields": {"status": "active", "spec": spec, "unit": "件",
-                             "stock_qty": 240 + index * 60, "remark": "复杂样例物料，包含分次到料"}}
-                 for index, (name, spec) in enumerate((("合金钢", "钢棒"), ("铝材", "板材"),
-                                                      ("铜材", "铜棒"), ("铸件", "毛坯"), ("紧固件", "组件")))]
-    return {"op_types": op_types, "machine_groups": groups,
-            "shift_profiles": [_shift_profile("CS-SHIFT-DAY", "样例白班", _DAY_PERIODS, anchor),
-                               _shift_profile("CS-SHIFT-NIGHT", "样例跨午夜夜班", _NIGHT_PERIODS, anchor)],
-            "machines": machines, "operators": operators, "suppliers": suppliers, "materials": materials}
+        suppliers.append(
+            {
+                "business_code": f"CS-SUPPLIER-{index + 1:02d}",
+                "label": "样例综合外协" + suffix,
+                "fields": {
+                    "status": "active",
+                    "default_days": 1.0 + index * 0.5,
+                    "remark": "复杂样例热处理、电镀、检验多能力供应商",
+                },
+                "relationships": {"op_type_codes": [_op_code(skill) for skill in (8, 9, 10)]},
+            }
+        )
+    materials = [
+        {
+            "business_code": f"CS-MATERIAL-{index + 1:02d}",
+            "label": "样例原料" + name,
+            "fields": {
+                "status": "active",
+                "spec": spec,
+                "unit": "件",
+                "stock_qty": 240 + index * 60,
+                "remark": "复杂样例物料，包含分次到料",
+            },
+        }
+        for index, (name, spec) in enumerate(
+            (("合金钢", "钢棒"), ("铝材", "板材"), ("铜材", "铜棒"), ("铸件", "毛坯"), ("紧固件", "组件"))
+        )
+    ]
+    return {
+        "op_types": op_types,
+        "machine_groups": groups,
+        "shift_profiles": [
+            _shift_profile("CS-SHIFT-DAY", "样例白班", _DAY_PERIODS, anchor),
+            _shift_profile("CS-SHIFT-NIGHT", "样例跨午夜夜班", _NIGHT_PERIODS, anchor),
+        ],
+        "machines": machines,
+        "operators": operators,
+        "suppliers": suppliers,
+        "materials": materials,
+    }
 
 
 def _parts(part_count, operation_count):
@@ -109,27 +173,49 @@ def _parts(part_count, operation_count):
         for stage_index, start in enumerate((first, second)):
             supplier = f"CS-SUPPLIER-{(part_index + stage_index) % 3 + 1:02d}"
             sequences = [start, start + 1]
-            groups.append({"sequences": sequences, "supplier_code": supplier,
-                           "merge_mode": "merged", "total_days": 1.0 + ((part_index + stage_index) % 4) * 0.5})
+            groups.append(
+                {
+                    "sequences": sequences,
+                    "supplier_code": supplier,
+                    "merge_mode": "merged",
+                    "total_days": 1.0 + ((part_index + stage_index) % 4) * 0.5,
+                }
+            )
             for member_index, seq in enumerate(sequences):
                 external[seq] = (8 + (part_index + stage_index + member_index) % 3, supplier)
         for seq in range(1, operation_count + 1):
             if seq in external:
                 op_index, supplier = external[seq]
-                operation = {"seq": seq, "op_type_code": _op_code(op_index), "source": "external",
-                             "supplier_code": supplier, "setup_hours": None, "unit_hours": None,
-                             "external_days": None}
+                operation = {
+                    "seq": seq,
+                    "op_type_code": _op_code(op_index),
+                    "source": "external",
+                    "supplier_code": supplier,
+                    "setup_hours": None,
+                    "unit_hours": None,
+                    "external_days": None,
+                }
             else:
                 op_index = (seq - 1 + part_index * 3) % 8
-                operation = {"seq": seq, "op_type_code": _op_code(op_index), "source": "internal",
-                             "supplier_code": None, "setup_hours": round(0.08 + ((seq + part_index) % 5) * 0.05, 3),
-                             "unit_hours": round(0.018 + ((seq * 3 + part_index) % 7) * 0.004, 3),
-                             "external_days": None}
+                operation = {
+                    "seq": seq,
+                    "op_type_code": _op_code(op_index),
+                    "source": "internal",
+                    "supplier_code": None,
+                    "setup_hours": round(0.08 + ((seq + part_index) % 5) * 0.05, 3),
+                    "unit_hours": round(0.018 + ((seq * 3 + part_index) % 7) * 0.004, 3),
+                    "external_days": None,
+                }
             operations.append(operation)
-        parts.append({"business_code": f"CS-PART-{part_index + 1:02d}",
-                      "label": "复杂样例" + names[part_index],
-                      "remark": "独立复杂样例：顺序依赖、装夹工时、两段连续合并外协",
-                      "operations": operations, "groups": groups})
+        parts.append(
+            {
+                "business_code": f"CS-PART-{part_index + 1:02d}",
+                "label": "复杂样例" + names[part_index],
+                "remark": "独立复杂样例：顺序依赖、装夹工时、两段连续合并外协",
+                "operations": operations,
+                "groups": groups,
+            }
+        )
     return parts
 
 
@@ -147,26 +233,46 @@ def _batches(batch_count, parts, start):
             arrivals = []
             if remaining:
                 first_quantity = max(1, remaining // 2)
-                arrivals.append({"arrival_date": (start + timedelta(days=release_offset + 2)).isoformat(),
-                                 "quantity": first_quantity})
+                arrivals.append(
+                    {
+                        "arrival_date": (start + timedelta(days=release_offset + 2)).isoformat(),
+                        "quantity": first_quantity,
+                    }
+                )
                 if remaining > first_quantity:
-                    arrivals.append({"arrival_date": (start + timedelta(days=release_offset + 5)).isoformat(),
-                                     "quantity": remaining - first_quantity})
-            material_rows.append({"material_code": f"CS-MATERIAL-{index % 5 + 1:02d}",
-                                  "required_quantity": required, "available_quantity": available,
-                                  "operation_seq": 1 if index % 2 == 0 else min(7, len(parts[index % len(parts)]["operations"])),
-                                  "arrivals": arrivals})
+                    arrivals.append(
+                        {
+                            "arrival_date": (start + timedelta(days=release_offset + 5)).isoformat(),
+                            "quantity": remaining - first_quantity,
+                        }
+                    )
+            material_rows.append(
+                {
+                    "material_code": f"CS-MATERIAL-{index % 5 + 1:02d}",
+                    "required_quantity": required,
+                    "available_quantity": available,
+                    "operation_seq": 1 if index % 2 == 0 else min(7, len(parts[index % len(parts)]["operations"])),
+                    "arrivals": arrivals,
+                }
+            )
         partial = bool(material_rows and material_rows[0]["available_quantity"] < material_rows[0]["required_quantity"])
         ready_offset = release_offset + (5 if partial else 0)
         priority = "critical" if index % 17 == 0 else "urgent" if index % 7 == 0 else "normal"
-        batches.append({"business_code": f"CS-BATCH-{index + 1:03d}",
-                        "part_code": parts[index % len(parts)]["business_code"],
-                        "fields": {"quantity": quantity,
-                                   "due_date": (start + timedelta(days=32 + index % 40)).isoformat(),
-                                   "priority": priority, "ready_status": "partial" if partial else "yes",
-                                   "ready_date": (start + timedelta(days=ready_offset)).isoformat(),
-                                   "remark": "[复杂样例] 独立数据；含交期、加急、齐套及分次到料"},
-                        "materials": material_rows})
+        batches.append(
+            {
+                "business_code": f"CS-BATCH-{index + 1:03d}",
+                "part_code": parts[index % len(parts)]["business_code"],
+                "fields": {
+                    "quantity": quantity,
+                    "due_date": (start + timedelta(days=32 + index % 40)).isoformat(),
+                    "priority": priority,
+                    "ready_status": "partial" if partial else "yes",
+                    "ready_date": (start + timedelta(days=ready_offset)).isoformat(),
+                    "remark": "[复杂样例] 独立数据；含交期、加急、齐套及分次到料",
+                },
+                "materials": material_rows,
+            }
+        )
     return batches
 
 
@@ -186,15 +292,36 @@ def _calendars(start, end):
         leave_day = start + timedelta(days=7 + index % 5 + (index // 8) * 7)
         while leave_day.weekday() >= 5:
             leave_day += timedelta(days=1)
-        personal.append({"operator_code": f"CS-PERSON-{index + 1:02d}",
-                         "date": leave_day.isoformat(),
-                         "fields": {"type": "rest", "eff": 100, "allowNormal": "no", "allowUrgent": "no",
-                                    "periods": [], "note": "复杂样例人员请假"}})
+        personal.append(
+            {
+                "operator_code": f"CS-PERSON-{index + 1:02d}",
+                "date": leave_day.isoformat(),
+                "fields": {
+                    "type": "rest",
+                    "eff": 100,
+                    "allowNormal": "no",
+                    "allowUrgent": "no",
+                    "periods": [],
+                    "note": "复杂样例人员请假",
+                },
+            }
+        )
     for index in (0, 3, 8, 11):
         periods = _DAY_PERIODS if index < 8 else _NIGHT_PERIODS
-        personal.append({"operator_code": f"CS-PERSON-{index + 1:02d}", "date": overtime_day.isoformat(),
-                         "fields": {"type": "work", "eff": 90, "allowNormal": "no", "allowUrgent": "yes",
-                                    "periods": _periods(periods), "note": "复杂样例周六急件加班"}})
+        personal.append(
+            {
+                "operator_code": f"CS-PERSON-{index + 1:02d}",
+                "date": overtime_day.isoformat(),
+                "fields": {
+                    "type": "work",
+                    "eff": 90,
+                    "allowNormal": "no",
+                    "allowUrgent": "yes",
+                    "periods": _periods(periods),
+                    "note": "复杂样例周六急件加班",
+                },
+            }
+        )
     return days, personal
 
 
@@ -203,11 +330,19 @@ def _downtimes(resources, start):
     for index, machine in enumerate(resources["machines"]):
         day = start + timedelta(days=1 + index % 4)
         night = index % 3 == 0
-        rows.append({"machine_code": machine["business_code"],
-                     "fields": {"start_time": day.isoformat() + ("T22:00:00" if night else "T09:00:00"),
-                                "end_time": (day + timedelta(days=1)).isoformat() + "T02:00:00" if night else day.isoformat() + "T11:00:00",
-                                "reason_code": "maintenance" if index % 2 == 0 else "tooling",
-                                "reason_detail": "复杂样例计划维护与工装更换"}})
+        rows.append(
+            {
+                "machine_code": machine["business_code"],
+                "fields": {
+                    "start_time": day.isoformat() + ("T22:00:00" if night else "T09:00:00"),
+                    "end_time": (day + timedelta(days=1)).isoformat() + "T02:00:00"
+                    if night
+                    else day.isoformat() + "T11:00:00",
+                    "reason_code": "maintenance" if index % 2 == 0 else "tooling",
+                    "reason_detail": "复杂样例计划维护与工装更换",
+                },
+            }
+        )
     return rows
 
 
@@ -215,8 +350,11 @@ def _permissions(resources):
     result = []
     for operator in resources["operators"]:
         skills = set(operator["relationships"]["skill_codes"])
-        machines = [machine["business_code"] for machine in resources["machines"]
-                    if skills.intersection(machine["relationships"]["op_type_codes"])]
+        machines = [
+            machine["business_code"]
+            for machine in resources["machines"]
+            if skills.intersection(machine["relationships"]["op_type_codes"])
+        ]
         result.append({"operator_code": operator["business_code"], "machine_codes": machines})
     return result
 
@@ -240,22 +378,38 @@ def sample_blueprint(batch_count=100, operation_count=50):
     parts = _parts(min(10, batch_count), operation_count)
     batches = _batches(batch_count, parts, start)
     calendar_days, personal_days = _calendars(start, end)
-    report_requests = [{"batch_code": batch["business_code"], "operation_seq": 1}
-                       for batch in batches[:6]]
-    return {"metadata": {"id": "complex-scheduling", "label": "复杂排产样例",
-                         "anchor_date": start.isoformat(),
-                         "created_date": created_date.isoformat(), "synthetic_business_data": True,
-                         "date_basis": "首回日期前14天起，周末顺延；过去报工与未来计划均为独立样例合成数据。",
-                         "batch_count": batch_count, "operations_per_batch": operation_count,
-                         "operation_count": batch_count * operation_count,
-                         "internal_operation_count": batch_count * (operation_count - 4),
-                         "external_operation_count": batch_count * 4, "merged_stage_count": batch_count * 2,
-                         "material_batch_count": min(20, batch_count),
-                         "internal_continuous_groups_supported": False},
-            "schedule_window": {"start_date": start.isoformat(), "end_date": end.isoformat(),
-                                "ready_check": True, "missing_resource_policy": "auto_assign",
-                                "completed_policy": "preserve_actuals", "material_strategy": "stage"},
-            "resources": resources,
-            "parts": parts, "batches": batches, "calendar_days": calendar_days,
-            "operator_calendar_days": personal_days, "machine_downtimes": _downtimes(resources, start),
-            "operator_machine_permissions": _permissions(resources), "actual_report_requests": report_requests}
+    report_requests = [{"batch_code": batch["business_code"], "operation_seq": 1} for batch in batches[:6]]
+    return {
+        "metadata": {
+            "id": "complex-scheduling",
+            "label": "复杂排产样例",
+            "anchor_date": start.isoformat(),
+            "created_date": created_date.isoformat(),
+            "synthetic_business_data": True,
+            "date_basis": "首回日期前14天起，周末顺延；过去报工与未来计划均为独立样例合成数据。",
+            "batch_count": batch_count,
+            "operations_per_batch": operation_count,
+            "operation_count": batch_count * operation_count,
+            "internal_operation_count": batch_count * (operation_count - 4),
+            "external_operation_count": batch_count * 4,
+            "merged_stage_count": batch_count * 2,
+            "material_batch_count": min(20, batch_count),
+            "internal_continuous_groups_supported": False,
+        },
+        "schedule_window": {
+            "start_date": start.isoformat(),
+            "end_date": end.isoformat(),
+            "ready_check": True,
+            "missing_resource_policy": "auto_assign",
+            "completed_policy": "preserve_actuals",
+            "material_strategy": "stage",
+        },
+        "resources": resources,
+        "parts": parts,
+        "batches": batches,
+        "calendar_days": calendar_days,
+        "operator_calendar_days": personal_days,
+        "machine_downtimes": _downtimes(resources, start),
+        "operator_machine_permissions": _permissions(resources),
+        "actual_report_requests": report_requests,
+    }

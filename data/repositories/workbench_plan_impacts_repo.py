@@ -15,10 +15,7 @@ _IMPACT_COLUMNS = (
     "color_tier,old_finish_at,new_finish_at,shift_us,slack_us,"
     "machine_change_count,attribution_kind,reason_code,details_json"
 )
-_INSERT_SQL = (
-    f"INSERT INTO WorkbenchPlanImpacts({_IMPACT_COLUMNS}) "
-    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
-)
+_INSERT_SQL = f"INSERT INTO WorkbenchPlanImpacts({_IMPACT_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
 
 _OVERDUE_SQL = "json_extract(details_json, '$.target_is_overdue')"
 _DELAY_SQL = "json_extract(details_json, '$.target_delay_us')"

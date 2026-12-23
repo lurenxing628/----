@@ -177,8 +177,12 @@ class TrialValidator:
         their pre-replay base over the execution their admission froze, as the scenario saved from this check reads
         them again; no edit moves them, no live tail holds them and only the active rows' current spans are admitted."""
         return settle_archived_rows(
-            self.row_identities.inactive_rows, self.origin, self.origin.admission["execution"],
-            active_refs=self.row_identities.active_refs, merged_cycles={}, continuation_tails={},
+            self.row_identities.inactive_rows,
+            self.origin,
+            self.origin.admission["execution"],
+            active_refs=self.row_identities.active_refs,
+            merged_cycles={},
+            continuation_tails={},
             admitted_paused_refs=frozenset(),
         )
 
@@ -198,9 +202,18 @@ class TrialValidator:
         held = prepare_frozen_arrangements(self.row_identities.active_rows, self.live, hold=hold)
         frozen = {seed["op_id"]: seed for seed in held.freeze.seed_results}
         pinned = {seed["op_id"]: seed for seed in held.pinned_seed_results}
-        return held, frozen, pinned, TrialProtection(
-            self.live, pinned, self.resolved.cycles, self.live_work,
-            self.resolved.dispositions, self.row_identities.left_reasons,
+        return (
+            held,
+            frozen,
+            pinned,
+            TrialProtection(
+                self.live,
+                pinned,
+                self.resolved.cycles,
+                self.live_work,
+                self.resolved.dispositions,
+                self.row_identities.left_reasons,
+            ),
         )
 
     def _evaluate(
@@ -213,11 +226,16 @@ class TrialValidator:
         """Build one ``TrialEvaluation`` from admitted ``current_spans``, precomputed ``edited`` rows and the rows
         already settled (``pre_settled``: the exited rows' frozen facts, and an edit's unmoved same-batch rows)."""
         intervals = build_trial_intervals(
-            self.rows, self.origin,
-            reported=self.live["execution_reported"], cycles=self.resolved.cycles,
-            standing=self.live_work.standing_completions, current_spans=current_spans,
-            edited=edited, continuation_tails=self.resolved.continuation_tails,
-            admitted_paused_ops=self.resolved.paused_remainders.keys(), pre_settled=pre_settled,
+            self.rows,
+            self.origin,
+            reported=self.live["execution_reported"],
+            cycles=self.resolved.cycles,
+            standing=self.live_work.standing_completions,
+            current_spans=current_spans,
+            edited=edited,
+            continuation_tails=self.resolved.continuation_tails,
+            admitted_paused_ops=self.resolved.paused_remainders.keys(),
+            pre_settled=pre_settled,
         )
         hold = self._hold(intervals.current_bounds)
         settings = hold.run_input.settings
@@ -238,8 +256,7 @@ class TrialValidator:
             return result
 
         row_blocks = {
-            row["row_ref"]: (None if row["row_ref"] in edited else self.check_protection(row))
-            for row in self.rows
+            row["row_ref"]: (None if row["row_ref"] in edited else self.check_protection(row)) for row in self.rows
         }
         active_rows = self.row_identities.active_rows
         active_refs = self.row_identities.active_refs
@@ -269,19 +286,33 @@ class TrialValidator:
         # 资源与约束核对照常读整批结案的实绩行；分件完整性与前后关系只核仍有有效参与成员的参与批次，整批结案的批次不再排。
         piece_work, piece_issues = evaluate_trial_piece_scope(
             (row for row in active_rows if row["operation_ref"] in self.origin.participating_refs),
-            effective_refs, self.live, settings, readiness_for,
+            effective_refs,
+            self.live,
+            settings,
+            readiness_for,
         )
         base_issues.extend(self.resolved.problems)
         predecessor_topology = draft_predecessor_topology(
-            self.origin, active_rows, intervals.rows, self.live["execution_reported"],
-            unarranged_started=self.unarranged_started, inactive_unarranged=inactive_unarranged,
+            self.origin,
+            active_rows,
+            intervals.rows,
+            self.live["execution_reported"],
+            unarranged_started=self.unarranged_started,
+            inactive_unarranged=inactive_unarranged,
             inactive_rows=self.row_identities.inactive_rows,
-            get_predecessors=lambda: self.source_predecessors, group_keys=self.source_group_keys,
+            get_predecessors=lambda: self.source_predecessors,
+            group_keys=self.source_group_keys,
         )
         issues, draft_occ, material_ready_days = draft_constraint_issues(
-            self, intervals, settings=settings, readiness_for=readiness_for,
-            edited=edited, row_protections=row_protections, topology=predecessor_topology,
-            base_issues=base_issues, piece_issues=piece_issues,
+            self,
+            intervals,
+            settings=settings,
+            readiness_for=readiness_for,
+            edited=edited,
+            row_protections=row_protections,
+            topology=predecessor_topology,
+            base_issues=base_issues,
+            piece_issues=piece_issues,
         )
         unarranged_materials = check_unarranged_deferred_materials(
             self,
@@ -290,12 +321,21 @@ class TrialValidator:
             readiness_for=readiness_for,
         )
         return TrialEvaluation(
-            issues=issues, trial_intervals=intervals, row_blocks=row_blocks,
+            issues=issues,
+            trial_intervals=intervals,
+            row_blocks=row_blocks,
             unarranged_issues=unarranged_issues,
-            active_rows=active_rows, active_refs=active_refs, effective_refs=effective_refs,
-            piece_work=piece_work, live_work=self.live_work, run_input=hold.run_input, held=kept_held,
-            batch_ready_dates=self.batch_ready_dates, readiness_end_for=readiness_end_for,
-            dispositions=self.resolved.dispositions, paused_remainders=self.paused_remainders,
+            active_rows=active_rows,
+            active_refs=active_refs,
+            effective_refs=effective_refs,
+            piece_work=piece_work,
+            live_work=self.live_work,
+            run_input=hold.run_input,
+            held=kept_held,
+            batch_ready_dates=self.batch_ready_dates,
+            readiness_end_for=readiness_end_for,
+            dispositions=self.resolved.dispositions,
+            paused_remainders=self.paused_remainders,
             prepared_slot_work=self.prepared_slot_work,
             draft_occupancy=draft_occ,
             material_ready_days=material_ready_days,
@@ -338,14 +378,17 @@ class TrialValidator:
                 issues.append(protected)
             return issues
         if protected is not None:
-            if (
-                protected["code"] != "execution_protected"
-                or (not fixed and not same_arrangement(current, original["arrangement"]))
+            if protected["code"] != "execution_protected" or (
+                not fixed and not same_arrangement(current, original["arrangement"])
             ):
                 issues.append(protected)
             return issues
         warning = hold_window_override(
-            row, window=hold.held.freeze.hold_window, has_seed=op_id in hold.frozen, kept=op_id in kept_frozen, span=span
+            row,
+            window=hold.held.freeze.hold_window,
+            has_seed=op_id in hold.frozen,
+            kept=op_id in kept_frozen,
+            span=span,
         )
         if warning is not None:
             issues.append(warning)
@@ -354,9 +397,7 @@ class TrialValidator:
     @cached_property
     def source_predecessors(self) -> Mapping[int, Sequence[str]]:
         return (
-            source_predecessors(self.origin)[0]
-            if self._predecessors_by_op_id is None
-            else self._predecessors_by_op_id
+            source_predecessors(self.origin)[0] if self._predecessors_by_op_id is None else self._predecessors_by_op_id
         )
 
     @cached_property
@@ -367,7 +408,9 @@ class TrialValidator:
     def unarranged_started(self) -> Tuple[UnarrangedStartedNode, ...]:
         """Participating unarranged source operations that already started in live production, cached once."""
         return unarranged_started_successors(
-            self.origin, self.live["execution_reported"], self.live_work,
+            self.origin,
+            self.live["execution_reported"],
+            self.live_work,
             get_predecessors=lambda: self.source_predecessors,
         )
 
@@ -384,7 +427,12 @@ class TrialValidator:
         return EvalCalendar(self.live["capture"].table, self.checks.catalogs)
 
     def admit_adjustment(
-        self, row, *, machine_ref: Optional[str], operator_ref: Optional[str], start: Optional[datetime],
+        self,
+        row,
+        *,
+        machine_ref: Optional[str],
+        operator_ref: Optional[str],
+        start: Optional[datetime],
         original: OriginalInterval,
     ) -> Adjustment:
         """Admit moving ``row`` onto the requested resources, rejecting on the first failure in this order: its
@@ -400,7 +448,9 @@ class TrialValidator:
         if protected is not None:
             reject(protected["code"], protected["message"])
         arrangement = self._requested_arrangement(machine_ref, operator_ref)
-        if row["original"]["operation"]["source"] == "external" and (machine_ref is not None or operator_ref is not None):
+        if row["original"]["operation"]["source"] == "external" and (
+            machine_ref is not None or operator_ref is not None
+        ):
             reject("external_internal_resource", "外协工序必须明确使用空内部资源。", 422)
         paused = self.paused_remainders.get(row["operation_ref"])
         if start is not None and paused is not None and start < paused.pause_release_at:
@@ -434,7 +484,8 @@ class TrialValidator:
         quantity, or its rejection, through the check's one work preparation (``prepared_slot_work``)."""
         paused = self.paused_remainders.get(row["operation_ref"])
         return self.prepared_slot_work.prepare(
-            row, execution=self.live["execution"][row["operation_ref"]],
+            row,
+            execution=self.live["execution"][row["operation_ref"]],
             slot_quantity=None if paused is None else paused.slot_quantity,
         )
 

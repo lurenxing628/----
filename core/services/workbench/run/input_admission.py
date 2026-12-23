@@ -36,7 +36,9 @@ def prepare_candidate_admission(*, prepared: PreparedPreflight) -> PreparedAdmis
             preflight=prepared,
         )
     except (CandidateRunInputError, CandidateAdoptionBlocked) as exc:
-        return PreparedAdmission(preflight=prepared, business_input=None, issues=({"code": exc.code, "message": str(exc)},))
+        return PreparedAdmission(
+            preflight=prepared, business_input=None, issues=({"code": exc.code, "message": str(exc)},)
+        )
     except AppError as exc:
         if not adoption_business_rejection(exc):
             raise

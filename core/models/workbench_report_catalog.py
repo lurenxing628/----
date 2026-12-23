@@ -27,11 +27,17 @@ class ReportCatalogScope:
         if self.kind == "overdue" and (self.window_date_from is not None or self.window_date_to is not None):
             reject("超期清单按正式计划的全部批次统计，不能用日期范围当批次范围。")
         invalid = "统计范围的日期无效或起日晚于止日，报表没有变化。请重新选择统计起日和止日。"
-        object.__setattr__(self, "window_days", validate_date_range(
-            self.window_date_from, self.window_date_to,
-            missing="统计范围的起日和止日必须同时填写，起日不得晚于止日。请补全日期，或两个都清除后按整份正式计划统计。",
-            invalid=invalid, order=invalid,
-        ))
+        object.__setattr__(
+            self,
+            "window_days",
+            validate_date_range(
+                self.window_date_from,
+                self.window_date_to,
+                missing="统计范围的起日和止日必须同时填写，起日不得晚于止日。请补全日期，或两个都清除后按整份正式计划统计。",
+                invalid=invalid,
+                order=invalid,
+            ),
+        )
 
     def with_resolved(
         self,
@@ -52,6 +58,12 @@ class ReportCatalogScope:
         )
 
     def scope(self):
-        return {"selection": "all_plan_batches" if self.kind == "overdue" else "schedule_window_overlap",
-                "kind": self.kind, "source": self.source, "plan_ref": self.plan_ref,
-                "window_date_from": self.window_date_from, "window_date_to": self.window_date_to, "query": self.query}
+        return {
+            "selection": "all_plan_batches" if self.kind == "overdue" else "schedule_window_overlap",
+            "kind": self.kind,
+            "source": self.source,
+            "plan_ref": self.plan_ref,
+            "window_date_from": self.window_date_from,
+            "window_date_to": self.window_date_to,
+            "query": self.query,
+        }

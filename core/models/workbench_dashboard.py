@@ -17,8 +17,16 @@ MAX_BYTES = 8 * 1024 * 1024
 CATEGORIES = DASHBOARD_ITEM_CATEGORY_VALUES + ("candidate",)
 STATUSES = ("new", "following", "awaiting_verification", "closed")
 STATUS_LABELS = dict(zip(STATUSES, ("待分析", "跟进中", "待验证", "已关闭")))
-HANDLING_FIELDS = ("owner", "deadline", "action", "remark", "completed_at",
-                   "completion_evidence", "evidence_reference_text", "evidence_ref")
+HANDLING_FIELDS = (
+    "owner",
+    "deadline",
+    "action",
+    "remark",
+    "completed_at",
+    "completion_evidence",
+    "evidence_reference_text",
+    "evidence_ref",
+)
 
 
 def reference(value):
@@ -53,19 +61,33 @@ class DashboardQuery:
     source: str = "production"
 
     def __post_init__(self):
-        if (self.source != "production" or self.category not in ("all",) + CATEGORIES
-                or self.status not in ("all", "open") + STATUSES
-                or self.sort not in ("subject", "category", "status", "deadline")
-                or self.direction not in ("asc", "desc") or type(self.query) is not str
-                or len(self.query) > 200 or "\x00" in self.query
-                or type(self.number) is not int or not 1 <= self.number <= 100000
-                or type(self.size) is not int or not 1 <= self.size <= 100):
+        if (
+            self.source != "production"
+            or self.category not in ("all",) + CATEGORIES
+            or self.status not in ("all", "open") + STATUSES
+            or self.sort not in ("subject", "category", "status", "deadline")
+            or self.direction not in ("asc", "desc")
+            or type(self.query) is not str
+            or len(self.query) > 200
+            or "\x00" in self.query
+            or type(self.number) is not int
+            or not 1 <= self.number <= 100000
+            or type(self.size) is not int
+            or not 1 <= self.size <= 100
+        ):
             raise WorkbenchCommandRejected("invalid_input", "值班台筛选或分页参数无效。", 400)
 
     def scope(self):
-        return {"kind": "dashboard", "source": self.source, "category": self.category,
-                "status": self.status, "query": self.query.strip(), "sort": self.sort,
-                "direction": self.direction, "size": self.size}
+        return {
+            "kind": "dashboard",
+            "source": self.source,
+            "category": self.category,
+            "status": self.status,
+            "query": self.query.strip(),
+            "sort": self.sort,
+            "direction": self.direction,
+            "size": self.size,
+        }
 
 
 @dataclass(frozen=True)
@@ -77,9 +99,14 @@ class DashboardAnalysisQuery:
     locate_batch_ref: Optional[str] = None
 
     def __post_init__(self):
-        if (self.section not in ("overview", "delivery", "timeline", "actual", "downtime", "material", "pressure", "resource_days")
-                or type(self.number) is not int or not 1 <= self.number <= 100000
-                or type(self.size) is not int or not 1 <= self.size <= 100):
+        if (
+            self.section
+            not in ("overview", "delivery", "timeline", "actual", "downtime", "material", "pressure", "resource_days")
+            or type(self.number) is not int
+            or not 1 <= self.number <= 100000
+            or type(self.size) is not int
+            or not 1 <= self.size <= 100
+        ):
             raise WorkbenchCommandRejected("invalid_input", "影响分析的分页范围无效，请重新选择。", 400)
         if self.section == "resource_days":
             reference(self.resource_ref)
@@ -92,8 +119,13 @@ class DashboardAnalysisQuery:
 
     def scope(self, plan_ref):
         # Locating a batch resolves a page within the same complete source scope.
-        return {"kind": "dashboard-analysis", "plan_ref": plan_ref, "section": self.section,
-                "size": self.size, "resource_ref": self.resource_ref}
+        return {
+            "kind": "dashboard-analysis",
+            "plan_ref": plan_ref,
+            "section": self.section,
+            "size": self.size,
+            "resource_ref": self.resource_ref,
+        }
 
 
 def page(items, number, size, sort):
@@ -101,5 +133,10 @@ def page(items, number, size, sort):
     pages = page_count(total, size)
     if number > pages:
         raise WorkbenchCommandRejected("invalid_input", "页码超出原读取范围，未跳回第一页。", 400)
-    return items[(number - 1) * size:number * size], {
-        "number": number, "size": size, "total": total, "pages": pages, "sort": sort}
+    return items[(number - 1) * size : number * size], {
+        "number": number,
+        "size": size,
+        "total": total,
+        "pages": pages,
+        "sort": sort,
+    }

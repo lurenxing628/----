@@ -48,86 +48,86 @@ from core.models.enums import (
 )
 
 _CORE_OBJECTS: Dict[str, str] = {
-    'Operators': f"""CREATE TABLE Operators (
-    operator_id     TEXT PRIMARY KEY NOT NULL {business_code_check('operator_id')},
+    "Operators": f"""CREATE TABLE Operators (
+    operator_id     TEXT PRIMARY KEY NOT NULL {business_code_check("operator_id")},
     name            TEXT NOT NULL,
-    status          TEXT NOT NULL DEFAULT 'active' {enum_check('status', OPERATOR_STATUS_VALUES)},
-    max_concurrent_machines INTEGER NOT NULL DEFAULT 1 {integer_range_check('max_concurrent_machines', 1, OPERATOR_MAX_CONCURRENT_MACHINES_MAX)},
+    status          TEXT NOT NULL DEFAULT 'active' {enum_check("status", OPERATOR_STATUS_VALUES)},
+    max_concurrent_machines INTEGER NOT NULL DEFAULT 1 {integer_range_check("max_concurrent_machines", 1, OPERATOR_MAX_CONCURRENT_MACHINES_MAX)},
     remark          TEXT,
     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at      DATETIME DEFAULT CURRENT_TIMESTAMP
 , team_id TEXT)""",
-    'OpTypes': f"""CREATE TABLE OpTypes (
-    op_type_id      TEXT PRIMARY KEY NOT NULL {business_code_check('op_type_id')},
+    "OpTypes": f"""CREATE TABLE OpTypes (
+    op_type_id      TEXT PRIMARY KEY NOT NULL {business_code_check("op_type_id")},
     name            TEXT NOT NULL UNIQUE,
-    category        TEXT NOT NULL DEFAULT 'internal' {enum_check('category', OP_TYPE_CATEGORY_VALUES)},
+    category        TEXT NOT NULL DEFAULT 'internal' {enum_check("category", OP_TYPE_CATEGORY_VALUES)},
     remark          TEXT,
     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP
 )""",
-    'Machines': f"""CREATE TABLE Machines (
-    machine_id      TEXT PRIMARY KEY NOT NULL {business_code_check('machine_id')},
+    "Machines": f"""CREATE TABLE Machines (
+    machine_id      TEXT PRIMARY KEY NOT NULL {business_code_check("machine_id")},
     name            TEXT NOT NULL,
     category        TEXT,                       -- 设备类别（用于“按类别停机/筛选”等）；能做的工种只存在 MachineOpTypes
-    status          TEXT NOT NULL DEFAULT 'active' {enum_check('status', MACHINE_STATUS_VALUES)},
+    status          TEXT NOT NULL DEFAULT 'active' {enum_check("status", MACHINE_STATUS_VALUES)},
     remark          TEXT,
     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at      DATETIME DEFAULT CURRENT_TIMESTAMP, team_id TEXT
 )""",
-    'MachineDowntimes': f"""CREATE TABLE MachineDowntimes (
+    "MachineDowntimes": f"""CREATE TABLE MachineDowntimes (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     machine_id      TEXT NOT NULL,
-    scope_type      TEXT NOT NULL DEFAULT 'machine' {enum_check('scope_type', DOWNTIME_SCOPE_TYPE_VALUES)},  -- 当前实现会展开为“按设备逐条写入”
+    scope_type      TEXT NOT NULL DEFAULT 'machine' {enum_check("scope_type", DOWNTIME_SCOPE_TYPE_VALUES)},  -- 当前实现会展开为“按设备逐条写入”
     scope_value     TEXT,                        -- scope 的取值：machine_id / category / '*'（可空）
     start_time      DATETIME NOT NULL,           -- 展示文本；起止的唯一事实是 start_us/end_us
     end_time        DATETIME NOT NULL,
-    start_us        INTEGER NOT NULL {time_us_check('start_us')},
-    end_us          INTEGER NOT NULL {time_us_check('end_us')},
-    reason_code     TEXT NOT NULL {enum_check('reason_code', MACHINE_DOWNTIME_REASON_VALUES)},
+    start_us        INTEGER NOT NULL {time_us_check("start_us")},
+    end_us          INTEGER NOT NULL {time_us_check("end_us")},
+    reason_code     TEXT NOT NULL {enum_check("reason_code", MACHINE_DOWNTIME_REASON_VALUES)},
     reason_detail   TEXT,                       -- 原因备注
-    status          TEXT NOT NULL DEFAULT 'active' {enum_check('status', MACHINE_DOWNTIME_STATUS_VALUES)},
+    status          TEXT NOT NULL DEFAULT 'active' {enum_check("status", MACHINE_DOWNTIME_STATUS_VALUES)},
     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
     CHECK (start_us < end_us),
     FOREIGN KEY (machine_id) REFERENCES Machines(machine_id)
 )""",
-    'idx_machine_downtimes_machine_time': 'CREATE INDEX idx_machine_downtimes_machine_time ON MachineDowntimes(machine_id, start_us, end_us)',
-    'OperatorMachine': f"""CREATE TABLE OperatorMachine (
+    "idx_machine_downtimes_machine_time": "CREATE INDEX idx_machine_downtimes_machine_time ON MachineDowntimes(machine_id, start_us, end_us)",
+    "OperatorMachine": f"""CREATE TABLE OperatorMachine (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     operator_id     TEXT NOT NULL,
     machine_id      TEXT NOT NULL,
-    skill_level     TEXT NOT NULL DEFAULT 'normal' {enum_check('skill_level', SKILL_LEVEL_VALUES)},
-    is_primary      TEXT NOT NULL DEFAULT 'no' {enum_check('is_primary', YESNO_VALUES)},
+    skill_level     TEXT NOT NULL DEFAULT 'normal' {enum_check("skill_level", SKILL_LEVEL_VALUES)},
+    is_primary      TEXT NOT NULL DEFAULT 'no' {enum_check("is_primary", YESNO_VALUES)},
     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (operator_id) REFERENCES Operators(operator_id),
     FOREIGN KEY (machine_id) REFERENCES Machines(machine_id),
     UNIQUE (operator_id, machine_id)
 )""",
-    'OperatorSkill': f"""CREATE TABLE OperatorSkill (
+    "OperatorSkill": f"""CREATE TABLE OperatorSkill (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     operator_id     TEXT NOT NULL,
     op_type_id      TEXT NOT NULL,
-    skill_level     TEXT NOT NULL DEFAULT 'normal' {enum_check('skill_level', SKILL_LEVEL_VALUES)},
-    is_primary      TEXT NOT NULL DEFAULT 'no' {enum_check('is_primary', YESNO_VALUES)},
+    skill_level     TEXT NOT NULL DEFAULT 'normal' {enum_check("skill_level", SKILL_LEVEL_VALUES)},
+    is_primary      TEXT NOT NULL DEFAULT 'no' {enum_check("is_primary", YESNO_VALUES)},
     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (operator_id) REFERENCES Operators(operator_id) ON DELETE CASCADE,
     FOREIGN KEY (op_type_id) REFERENCES OpTypes(op_type_id),
     UNIQUE (operator_id, op_type_id)
 )""",
-    'idx_operators_status': 'CREATE INDEX idx_operators_status ON Operators(status)',
-    'idx_operator_machine_machine': 'CREATE INDEX idx_operator_machine_machine ON OperatorMachine(machine_id)',
-    'Suppliers': f"""CREATE TABLE Suppliers (
-    supplier_id     TEXT PRIMARY KEY NOT NULL {business_code_check('supplier_id')},
+    "idx_operators_status": "CREATE INDEX idx_operators_status ON Operators(status)",
+    "idx_operator_machine_machine": "CREATE INDEX idx_operator_machine_machine ON OperatorMachine(machine_id)",
+    "Suppliers": f"""CREATE TABLE Suppliers (
+    supplier_id     TEXT PRIMARY KEY NOT NULL {business_code_check("supplier_id")},
     name            TEXT NOT NULL,
-    default_ext_us  INTEGER NOT NULL DEFAULT 86400000000 {external_cycle_us_check('default_ext_us')},
-    status          TEXT NOT NULL DEFAULT 'active' {enum_check('status', SUPPLIER_STATUS_VALUES)},
+    default_ext_us  INTEGER NOT NULL DEFAULT 86400000000 {external_cycle_us_check("default_ext_us")},
+    status          TEXT NOT NULL DEFAULT 'active' {enum_check("status", SUPPLIER_STATUS_VALUES)},
     remark          TEXT,
     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP
 )""",
-    'Parts': f"""CREATE TABLE Parts (
-    part_no             TEXT PRIMARY KEY NOT NULL {business_code_check('part_no')},
+    "Parts": f"""CREATE TABLE Parts (
+    part_no             TEXT PRIMARY KEY NOT NULL {business_code_check("part_no")},
     part_name           TEXT NOT NULL,
     route_raw           TEXT,
-    route_parsed        TEXT NOT NULL DEFAULT 'no' {enum_check('route_parsed', YESNO_VALUES)},
+    route_parsed        TEXT NOT NULL DEFAULT 'no' {enum_check("route_parsed", YESNO_VALUES)},
     remark              TEXT,
     route_confirmed_at  TEXT CHECK (route_confirmed_at IS NULL OR (typeof(route_confirmed_at) = 'text' AND length(route_confirmed_at) > 0)),
     source_confirmed_at TEXT CHECK (source_confirmed_at IS NULL OR (typeof(source_confirmed_at) = 'text' AND length(source_confirmed_at) > 0)),
@@ -137,19 +137,19 @@ _CORE_OBJECTS: Dict[str, str] = {
     CHECK (source_confirmed_at IS NULL OR route_confirmed_at IS NOT NULL),
     CHECK (hours_confirmed_at IS NULL OR source_confirmed_at IS NOT NULL)
 )""",
-    'PartOperations': f"""CREATE TABLE PartOperations (
+    "PartOperations": f"""CREATE TABLE PartOperations (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
     part_no             TEXT NOT NULL,
-    seq                 INTEGER NOT NULL {positive_count_check('seq')},
+    seq                 INTEGER NOT NULL {positive_count_check("seq")},
     op_type_id          TEXT,
-    op_type_name        TEXT NOT NULL {nonblank_text_check('op_type_name')},
-    source              TEXT DEFAULT 'internal' {nullable_enum_check('source', SOURCE_TYPE_VALUES)},  -- 空表示归属还没确认（如工种尚未登记）
+    op_type_name        TEXT NOT NULL {nonblank_text_check("op_type_name")},
+    source              TEXT DEFAULT 'internal' {nullable_enum_check("source", SOURCE_TYPE_VALUES)},  -- 空表示归属还没确认（如工种尚未登记）
     supplier_id         TEXT,
-    ext_us              INTEGER {nullable_external_cycle_us_check('ext_us')},
+    ext_us              INTEGER {nullable_external_cycle_us_check("ext_us")},
     ext_group_id        TEXT,
-    setup_us            INTEGER {nullable_demand_us_check('setup_us')},
-    unit_us             INTEGER {nullable_demand_us_check('unit_us')},
-    status              TEXT NOT NULL DEFAULT 'active' {enum_check('status', PART_OPERATION_STATUS_VALUES)},
+    setup_us            INTEGER {nullable_demand_us_check("setup_us")},
+    unit_us             INTEGER {nullable_demand_us_check("unit_us")},
+    status              TEXT NOT NULL DEFAULT 'active' {enum_check("status", PART_OPERATION_STATUS_VALUES)},
     source_confirmed_at TEXT CHECK (source_confirmed_at IS NULL OR (typeof(source_confirmed_at) = 'text' AND length(source_confirmed_at) > 0)),
     hours_confirmed_at  TEXT CHECK (hours_confirmed_at IS NULL OR (typeof(hours_confirmed_at) = 'text' AND length(hours_confirmed_at) > 0)),
     created_at          DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -160,13 +160,13 @@ _CORE_OBJECTS: Dict[str, str] = {
     FOREIGN KEY (part_no, ext_group_id) REFERENCES ExternalGroups(part_no, group_id),
     UNIQUE (part_no, seq)
 )""",
-    'ExternalGroups': f"""CREATE TABLE ExternalGroups (
-    group_id        TEXT PRIMARY KEY NOT NULL {business_code_check('group_id')},
+    "ExternalGroups": f"""CREATE TABLE ExternalGroups (
+    group_id        TEXT PRIMARY KEY NOT NULL {business_code_check("group_id")},
     part_no         TEXT NOT NULL,
-    start_seq       INTEGER NOT NULL {positive_count_check('start_seq')},
-    end_seq         INTEGER NOT NULL {positive_count_check('end_seq')},
-    merge_mode      TEXT NOT NULL DEFAULT 'separate' {enum_check('merge_mode', MERGE_MODE_VALUES)},
-    total_us        INTEGER {nullable_external_cycle_us_check('total_us')},
+    start_seq       INTEGER NOT NULL {positive_count_check("start_seq")},
+    end_seq         INTEGER NOT NULL {positive_count_check("end_seq")},
+    merge_mode      TEXT NOT NULL DEFAULT 'separate' {enum_check("merge_mode", MERGE_MODE_VALUES)},
+    total_us        INTEGER {nullable_external_cycle_us_check("total_us")},
     supplier_id     TEXT,
     remark          TEXT,
     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -176,59 +176,59 @@ _CORE_OBJECTS: Dict[str, str] = {
     FOREIGN KEY (supplier_id) REFERENCES Suppliers(supplier_id),
     UNIQUE (part_no, group_id)
 )""",
-    'idx_part_operations_source': 'CREATE INDEX idx_part_operations_source ON PartOperations(source)',
-    'idx_external_groups_part': 'CREATE INDEX idx_external_groups_part ON ExternalGroups(part_no)',
-    'idx_external_groups_supplier': 'CREATE INDEX idx_external_groups_supplier ON ExternalGroups(supplier_id)',
-    'idx_machines_status': 'CREATE INDEX idx_machines_status ON Machines(status)',
-    'Batches': f"""CREATE TABLE Batches (
-    batch_id        TEXT PRIMARY KEY NOT NULL {business_code_check('batch_id')},
+    "idx_part_operations_source": "CREATE INDEX idx_part_operations_source ON PartOperations(source)",
+    "idx_external_groups_part": "CREATE INDEX idx_external_groups_part ON ExternalGroups(part_no)",
+    "idx_external_groups_supplier": "CREATE INDEX idx_external_groups_supplier ON ExternalGroups(supplier_id)",
+    "idx_machines_status": "CREATE INDEX idx_machines_status ON Machines(status)",
+    "Batches": f"""CREATE TABLE Batches (
+    batch_id        TEXT PRIMARY KEY NOT NULL {business_code_check("batch_id")},
     part_no         TEXT NOT NULL,
     part_name       TEXT,
-    quantity        INTEGER NOT NULL {positive_count_check('quantity')},
+    quantity        INTEGER NOT NULL {positive_count_check("quantity")},
     due_date        DATE,
-    priority        TEXT NOT NULL DEFAULT 'normal' {enum_check('priority', BATCH_PRIORITY_VALUES)},
-    ready_status    TEXT NOT NULL DEFAULT 'yes' {enum_check('ready_status', READY_STATUS_VALUES)},
+    priority        TEXT NOT NULL DEFAULT 'normal' {enum_check("priority", BATCH_PRIORITY_VALUES)},
+    ready_status    TEXT NOT NULL DEFAULT 'yes' {enum_check("ready_status", READY_STATUS_VALUES)},
     ready_date      DATE,                       -- 齐套日期（可选）：最早可开工日期（YYYY-MM-DD）
     remark          TEXT,
     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
-    plan_code       TEXT {nullable_nonblank_text_check('plan_code')},
-    pinned          INTEGER NOT NULL DEFAULT 0 {flag_check('pinned')},
+    plan_code       TEXT {nullable_nonblank_text_check("plan_code")},
+    pinned          INTEGER NOT NULL DEFAULT 0 {flag_check("pinned")},
     FOREIGN KEY (part_no) REFERENCES Parts(part_no)
 )""",
-    'BatchOperations': f"""CREATE TABLE BatchOperations (
+    "BatchOperations": f"""CREATE TABLE BatchOperations (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    op_code         TEXT NOT NULL UNIQUE {business_code_check('op_code')},
+    op_code         TEXT NOT NULL UNIQUE {business_code_check("op_code")},
     batch_id        TEXT NOT NULL,
-    piece_id        TEXT {nullable_business_code_check('piece_id')},
-    seq             INTEGER NOT NULL {positive_count_check('seq')},
+    piece_id        TEXT {nullable_business_code_check("piece_id")},
+    seq             INTEGER NOT NULL {positive_count_check("seq")},
     op_type_id      TEXT,
-    op_type_name    TEXT NOT NULL {nonblank_text_check('op_type_name')},
-    source          TEXT NOT NULL DEFAULT 'internal' {enum_check('source', SOURCE_TYPE_VALUES)},
+    op_type_name    TEXT NOT NULL {nonblank_text_check("op_type_name")},
+    source          TEXT NOT NULL DEFAULT 'internal' {enum_check("source", SOURCE_TYPE_VALUES)},
     machine_id      TEXT,
     operator_id     TEXT,
     supplier_id     TEXT,
-    setup_us        INTEGER {nullable_demand_us_check('setup_us')},
-    unit_us         INTEGER {nullable_demand_us_check('unit_us')},
-    ext_us          INTEGER {nullable_external_cycle_us_check('ext_us')},
+    setup_us        INTEGER {nullable_demand_us_check("setup_us")},
+    unit_us         INTEGER {nullable_demand_us_check("unit_us")},
+    ext_us          INTEGER {nullable_external_cycle_us_check("ext_us")},
     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (batch_id) REFERENCES Batches(batch_id) ON DELETE CASCADE,
     FOREIGN KEY (machine_id) REFERENCES Machines(machine_id),
     FOREIGN KEY (operator_id) REFERENCES Operators(operator_id),
     FOREIGN KEY (supplier_id) REFERENCES Suppliers(supplier_id)
 )""",
-    'ScheduleHistory': f"""CREATE TABLE ScheduleHistory (
+    "ScheduleHistory": f"""CREATE TABLE ScheduleHistory (
     version                      INTEGER PRIMARY KEY,
     plan_ref                     TEXT NOT NULL UNIQUE CHECK(length(plan_ref) = 48 AND plan_ref NOT GLOB '*[^0-9a-f]*'),
     schedule_time                DATETIME DEFAULT CURRENT_TIMESTAMP,
     adopted_at                   TEXT NOT NULL,
     batch_count                  INTEGER NOT NULL,
-    op_count                     INTEGER NOT NULL {count_check('op_count')},
+    op_count                     INTEGER NOT NULL {count_check("op_count")},
     request_key                  TEXT,
     declared_operator            TEXT,
     application_operator         TEXT,
     reason                       TEXT,
-    source_kind                  TEXT NOT NULL {enum_check('source_kind', ADOPTION_SOURCE_KIND_VALUES)},
+    source_kind                  TEXT NOT NULL {enum_check("source_kind", ADOPTION_SOURCE_KIND_VALUES)},
     source_ref                   TEXT NOT NULL,
     source_label                 TEXT,
     run_ref                      TEXT,
@@ -245,34 +245,34 @@ _CORE_OBJECTS: Dict[str, str] = {
     operation_effort_json        TEXT,
     plan_start_time              TEXT NOT NULL,
     plan_end_time                TEXT NOT NULL,
-    end_includes_point           INTEGER NOT NULL {flag_check('end_includes_point')}
+    end_includes_point           INTEGER NOT NULL {flag_check("end_includes_point")}
 )""",
-    'Schedule': f"""CREATE TABLE Schedule (
+    "Schedule": f"""CREATE TABLE Schedule (
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
     version            INTEGER NOT NULL,
     task_ref           TEXT NOT NULL UNIQUE CHECK(length(task_ref) = 48 AND task_ref NOT GLOB '*[^0-9a-f]*'),
     op_id              INTEGER NOT NULL,
-    op_code            TEXT NOT NULL {business_code_check('op_code')},
+    op_code            TEXT NOT NULL {business_code_check("op_code")},
     operation_ref      TEXT NOT NULL,
     start_time         TEXT NOT NULL,
     end_time           TEXT NOT NULL,
-    start_us           INTEGER NOT NULL {time_us_check('start_us')},
-    end_us             INTEGER NOT NULL {time_us_check('end_us')},
+    start_us           INTEGER NOT NULL {time_us_check("start_us")},
+    end_us             INTEGER NOT NULL {time_us_check("end_us")},
     is_point_event     INTEGER NOT NULL,
     batch_id           TEXT NOT NULL,
-    batch_priority     TEXT NOT NULL {enum_check('batch_priority', BATCH_PRIORITY_VALUES)},
+    batch_priority     TEXT NOT NULL {enum_check("batch_priority", BATCH_PRIORITY_VALUES)},
     piece_id           TEXT,
-    seq                INTEGER NOT NULL {positive_count_check('seq')},
+    seq                INTEGER NOT NULL {positive_count_check("seq")},
     op_type_name       TEXT NOT NULL,
     op_type_ref        TEXT,
     op_type_label      TEXT,
-    source             TEXT NOT NULL {enum_check('source', SOURCE_TYPE_VALUES)},
-    setup_us           INTEGER {nullable_demand_us_check('setup_us')},
-    unit_us            INTEGER {nullable_demand_us_check('unit_us')},
+    source             TEXT NOT NULL {enum_check("source", SOURCE_TYPE_VALUES)},
+    setup_us           INTEGER {nullable_demand_us_check("setup_us")},
+    unit_us            INTEGER {nullable_demand_us_check("unit_us")},
     quantity           INTEGER,
     remaining_quantity INTEGER,
     batch_quantity     INTEGER,
-    quantity_basis     TEXT NOT NULL {enum_check('quantity_basis', SCHEDULE_QUANTITY_BASIS_VALUES)},
+    quantity_basis     TEXT NOT NULL {enum_check("quantity_basis", SCHEDULE_QUANTITY_BASIS_VALUES)},
     quantity_reason    TEXT,
     machine_id         TEXT,
     machine_ref        TEXT,
@@ -283,12 +283,12 @@ _CORE_OBJECTS: Dict[str, str] = {
     supplier_id        TEXT,
     supplier_ref       TEXT,
     supplier_label     TEXT,
-    retention_reason   TEXT NOT NULL {enum_check('retention_reason', RETENTION_REASON_VALUES)},
-    basis_kind         TEXT NOT NULL {enum_check('basis_kind', SCHEDULE_BASIS_KIND_VALUES)},
+    retention_reason   TEXT NOT NULL {enum_check("retention_reason", RETENTION_REASON_VALUES)},
+    basis_kind         TEXT NOT NULL {enum_check("basis_kind", SCHEDULE_BASIS_KIND_VALUES)},
     entry_report_ref   TEXT CHECK(entry_report_ref IS NULL OR (length(entry_report_ref) = 48 AND entry_report_ref NOT GLOB '*[^0-9a-f]*')),
     exit_report_ref    TEXT CHECK(exit_report_ref IS NULL OR (length(exit_report_ref) = 48 AND exit_report_ref NOT GLOB '*[^0-9a-f]*')),
     pause_ref          TEXT CHECK(pause_ref IS NULL OR (length(pause_ref) = 48 AND pause_ref NOT GLOB '*[^0-9a-f]*')),
-    first_actual_start_us INTEGER {nullable_time_us_check('first_actual_start_us')},
+    first_actual_start_us INTEGER {nullable_time_us_check("first_actual_start_us")},
     created_at         DATETIME DEFAULT CURRENT_TIMESTAMP,
     CHECK (start_us <= end_us),
     CHECK ((basis_kind = 'execution_seed') = (retention_reason = 'report_protected')),
@@ -303,68 +303,68 @@ _CORE_OBJECTS: Dict[str, str] = {
     FOREIGN KEY (machine_id) REFERENCES Machines(machine_id),
     FOREIGN KEY (operator_id) REFERENCES Operators(operator_id)
 )""",
-    'ScheduleVersionSeq': """CREATE TABLE ScheduleVersionSeq (
+    "ScheduleVersionSeq": """CREATE TABLE ScheduleVersionSeq (
     version         INTEGER PRIMARY KEY AUTOINCREMENT
 )""",
-    'WorkCalendar': f"""CREATE TABLE WorkCalendar (
+    "WorkCalendar": f"""CREATE TABLE WorkCalendar (
     date            DATE NOT NULL PRIMARY KEY,
-    day_type        TEXT NOT NULL {enum_check('day_type', CALENDAR_DAY_TYPE_STORED_VALUES)},
-    efficiency_bp   INTEGER NOT NULL {efficiency_bp_check('efficiency_bp')},
-    allow_normal    TEXT NOT NULL {enum_check('allow_normal', YESNO_VALUES)},
-    allow_urgent    TEXT NOT NULL {enum_check('allow_urgent', YESNO_VALUES)},
+    day_type        TEXT NOT NULL {enum_check("day_type", CALENDAR_DAY_TYPE_STORED_VALUES)},
+    efficiency_bp   INTEGER NOT NULL {efficiency_bp_check("efficiency_bp")},
+    allow_normal    TEXT NOT NULL {enum_check("allow_normal", YESNO_VALUES)},
+    allow_urgent    TEXT NOT NULL {enum_check("allow_urgent", YESNO_VALUES)},
     remark          TEXT,
     periods_json    TEXT NOT NULL               -- 工作时段数组；[] 表示零工时，起止与工时都由它现算
 )""",
-    'OperatorCalendar': f"""CREATE TABLE OperatorCalendar (
+    "OperatorCalendar": f"""CREATE TABLE OperatorCalendar (
     operator_id     TEXT NOT NULL,
     date            DATE NOT NULL,
-    day_type        TEXT NOT NULL {enum_check('day_type', CALENDAR_DAY_TYPE_STORED_VALUES)},
-    efficiency_bp   INTEGER NOT NULL {efficiency_bp_check('efficiency_bp')},
-    allow_normal    TEXT NOT NULL {enum_check('allow_normal', YESNO_VALUES)},
-    allow_urgent    TEXT NOT NULL {enum_check('allow_urgent', YESNO_VALUES)},
+    day_type        TEXT NOT NULL {enum_check("day_type", CALENDAR_DAY_TYPE_STORED_VALUES)},
+    efficiency_bp   INTEGER NOT NULL {efficiency_bp_check("efficiency_bp")},
+    allow_normal    TEXT NOT NULL {enum_check("allow_normal", YESNO_VALUES)},
+    allow_urgent    TEXT NOT NULL {enum_check("allow_urgent", YESNO_VALUES)},
     remark          TEXT,
     periods_json    TEXT NOT NULL,              -- 工作时段数组；[] 表示零工时，起止与工时都由它现算
     PRIMARY KEY (operator_id, date),
     FOREIGN KEY (operator_id) REFERENCES Operators(operator_id)
 )""",
-    'idx_operator_calendar_date': 'CREATE INDEX idx_operator_calendar_date ON OperatorCalendar(date)',
-    'ScheduleConfig': """CREATE TABLE ScheduleConfig (
+    "idx_operator_calendar_date": "CREATE INDEX idx_operator_calendar_date ON OperatorCalendar(date)",
+    "ScheduleConfig": """CREATE TABLE ScheduleConfig (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     config_key      TEXT NOT NULL UNIQUE,
     config_value    TEXT NOT NULL,
     description     TEXT,
     updated_at      DATETIME DEFAULT CURRENT_TIMESTAMP
 )""",
-    'SystemConfig': """CREATE TABLE SystemConfig (
+    "SystemConfig": """CREATE TABLE SystemConfig (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     config_key      TEXT NOT NULL UNIQUE,
     config_value    TEXT NOT NULL,
     description     TEXT,
     updated_at      DATETIME DEFAULT CURRENT_TIMESTAMP
 )""",
-    'SystemJobState': """CREATE TABLE SystemJobState (
+    "SystemJobState": """CREATE TABLE SystemJobState (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     job_key         TEXT NOT NULL UNIQUE,
     last_run_time   DATETIME,
     last_run_detail TEXT,
     updated_at      DATETIME DEFAULT CURRENT_TIMESTAMP
 )""",
-    'idx_batches_part_no': 'CREATE INDEX idx_batches_part_no ON Batches(part_no)',
-    'idx_batches_priority': 'CREATE INDEX idx_batches_priority ON Batches(priority)',
-    'idx_batches_due_date': 'CREATE INDEX idx_batches_due_date ON Batches(due_date)',
-    'idx_batch_operations_batch': 'CREATE INDEX idx_batch_operations_batch ON BatchOperations(batch_id)',
-    'idx_batch_ops_whole_unique': (
-        'CREATE UNIQUE INDEX idx_batch_ops_whole_unique ON BatchOperations(batch_id, seq) WHERE piece_id IS NULL'
+    "idx_batches_part_no": "CREATE INDEX idx_batches_part_no ON Batches(part_no)",
+    "idx_batches_priority": "CREATE INDEX idx_batches_priority ON Batches(priority)",
+    "idx_batches_due_date": "CREATE INDEX idx_batches_due_date ON Batches(due_date)",
+    "idx_batch_operations_batch": "CREATE INDEX idx_batch_operations_batch ON BatchOperations(batch_id)",
+    "idx_batch_ops_whole_unique": (
+        "CREATE UNIQUE INDEX idx_batch_ops_whole_unique ON BatchOperations(batch_id, seq) WHERE piece_id IS NULL"
     ),
-    'idx_batch_ops_piece_unique': (
-        'CREATE UNIQUE INDEX idx_batch_ops_piece_unique ON BatchOperations(batch_id, seq, piece_id) '
-        'WHERE piece_id IS NOT NULL'
+    "idx_batch_ops_piece_unique": (
+        "CREATE UNIQUE INDEX idx_batch_ops_piece_unique ON BatchOperations(batch_id, seq, piece_id) "
+        "WHERE piece_id IS NOT NULL"
     ),
-    'idx_batches_plan_code': 'CREATE INDEX idx_batches_plan_code ON Batches(plan_code) WHERE plan_code IS NOT NULL',
-    'idx_schedule_op': 'CREATE INDEX idx_schedule_op ON Schedule(op_id)',
-    'idx_schedule_machine': 'CREATE INDEX idx_schedule_machine ON Schedule(machine_id)',
-    'idx_schedule_operator': 'CREATE INDEX idx_schedule_operator ON Schedule(operator_id)',
-    'OperationLogs': """CREATE TABLE OperationLogs (
+    "idx_batches_plan_code": "CREATE INDEX idx_batches_plan_code ON Batches(plan_code) WHERE plan_code IS NOT NULL",
+    "idx_schedule_op": "CREATE INDEX idx_schedule_op ON Schedule(op_id)",
+    "idx_schedule_machine": "CREATE INDEX idx_schedule_machine ON Schedule(machine_id)",
+    "idx_schedule_operator": "CREATE INDEX idx_schedule_operator ON Schedule(operator_id)",
+    "OperationLogs": """CREATE TABLE OperationLogs (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     log_time        DATETIME DEFAULT CURRENT_TIMESTAMP,
     log_level       TEXT NOT NULL,
@@ -377,38 +377,38 @@ _CORE_OBJECTS: Dict[str, str] = {
     error_code      TEXT,
     error_message   TEXT
 )""",
-    'idx_operation_logs_time': 'CREATE INDEX idx_operation_logs_time ON OperationLogs(log_time)',
-    'idx_operation_logs_module': 'CREATE INDEX idx_operation_logs_module ON OperationLogs(module)',
-    'Materials': f"""CREATE TABLE Materials (
-    material_id     TEXT PRIMARY KEY NOT NULL {business_code_check('material_id')},
+    "idx_operation_logs_time": "CREATE INDEX idx_operation_logs_time ON OperationLogs(log_time)",
+    "idx_operation_logs_module": "CREATE INDEX idx_operation_logs_module ON OperationLogs(module)",
+    "Materials": f"""CREATE TABLE Materials (
+    material_id     TEXT PRIMARY KEY NOT NULL {business_code_check("material_id")},
     name            TEXT NOT NULL,
     spec            TEXT,
     unit            TEXT,
     stock_qty       REAL DEFAULT 0,
-    status          TEXT NOT NULL DEFAULT 'active' {enum_check('status', MATERIAL_STATUS_VALUES)},
+    status          TEXT NOT NULL DEFAULT 'active' {enum_check("status", MATERIAL_STATUS_VALUES)},
     remark          TEXT,
     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP
 )""",
-    'BatchMaterials': f"""CREATE TABLE BatchMaterials (
+    "BatchMaterials": f"""CREATE TABLE BatchMaterials (
     id                       INTEGER PRIMARY KEY AUTOINCREMENT,
     batch_id                 TEXT NOT NULL,
     material_id              TEXT NOT NULL,
-    required_qty             REAL NOT NULL {positive_amount_check('required_qty')},
-    available_qty            REAL NOT NULL DEFAULT 0 {nonnegative_amount_check('available_qty')},
-    ready_status             TEXT NOT NULL DEFAULT 'no' {enum_check('ready_status', READY_STATUS_VALUES)},
+    required_qty             REAL NOT NULL {positive_amount_check("required_qty")},
+    available_qty            REAL NOT NULL DEFAULT 0 {nonnegative_amount_check("available_qty")},
+    ready_status             TEXT NOT NULL DEFAULT 'no' {enum_check("ready_status", READY_STATUS_VALUES)},
     reviewed_batch_quantity  INTEGER,
     quantity_review_required INTEGER NOT NULL DEFAULT 0,
-    {material_review_state_check('reviewed_batch_quantity', 'quantity_review_required')},
+    {material_review_state_check("reviewed_batch_quantity", "quantity_review_required")},
     FOREIGN KEY (batch_id) REFERENCES Batches(batch_id) ON DELETE CASCADE,
     FOREIGN KEY (material_id) REFERENCES Materials(material_id)
 )""",
-    'idx_schedule_version_op_ref_unique': (
-        'CREATE UNIQUE INDEX idx_schedule_version_op_ref_unique ON Schedule(version, operation_ref)'
+    "idx_schedule_version_op_ref_unique": (
+        "CREATE UNIQUE INDEX idx_schedule_version_op_ref_unique ON Schedule(version, operation_ref)"
     ),
-    'idx_schedule_version_page': 'CREATE INDEX idx_schedule_version_page ON Schedule(version, start_us ASC, id ASC)',
-    'idx_schedule_version_span': 'CREATE INDEX idx_schedule_version_span ON Schedule(version, end_us, start_us)',
-    'idx_schedule_version_batch': 'CREATE INDEX idx_schedule_version_batch ON Schedule(version, batch_id)',
-    'idx_schedule_operation_ref_version': 'CREATE INDEX idx_schedule_operation_ref_version ON Schedule(operation_ref, version)',
+    "idx_schedule_version_page": "CREATE INDEX idx_schedule_version_page ON Schedule(version, start_us ASC, id ASC)",
+    "idx_schedule_version_span": "CREATE INDEX idx_schedule_version_span ON Schedule(version, end_us, start_us)",
+    "idx_schedule_version_batch": "CREATE INDEX idx_schedule_version_batch ON Schedule(version, batch_id)",
+    "idx_schedule_operation_ref_version": "CREATE INDEX idx_schedule_operation_ref_version ON Schedule(operation_ref, version)",
 }
 
 

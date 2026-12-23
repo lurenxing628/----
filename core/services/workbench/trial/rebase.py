@@ -119,8 +119,11 @@ def replay_net_edits(
             start = parse_local_time(old_current["start"])
             try:
                 adjustment = validator.admit_adjustment(
-                    new_row, machine_ref=old_current["machine_ref"], operator_ref=old_current["operator_ref"],
-                    start=start, original=original_interval(new_row),
+                    new_row,
+                    machine_ref=old_current["machine_ref"],
+                    operator_ref=old_current["operator_ref"],
+                    start=start,
+                    original=original_interval(new_row),
                 )
             except WorkbenchCommandRejected as exc:
                 reason = str(exc)
@@ -275,9 +278,7 @@ def issue_subjects(
         if key in item and item[key] is not None
     }
     op_refs = {
-        item["operation_ref"]
-        for item in issues
-        if "operation_ref" in item and item["operation_ref"] is not None
+        item["operation_ref"] for item in issues if "operation_ref" in item and item["operation_ref"] is not None
     }
     by_task_ref: Dict[str, Dict[str, Any]] = {}
     by_operation_ref: Dict[str, Dict[str, Any]] = {}

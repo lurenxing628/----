@@ -50,7 +50,9 @@ def _arguments(kind):
         allowed.add("check_operation_refs")
     if kind == "receipts":
         allowed.add("status")
-    args = single_value_arguments(allowed, message="外协的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。")
+    args = single_value_arguments(
+        allowed, message="外协的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。"
+    )
     number = page_integer(args.pop("page", "1"))
     size = page_integer(args.pop("size", "20"))
     if number > 1 and not args.get("snapshot_ref"):
@@ -110,8 +112,11 @@ def outsourcing_history(outsourcing_ref):
 
 
 _UNREADABLE = "提交的内容格式不正确，外协登记还没有保存。请刷新页面后重新填写。"
-_BODY = BodyTexts(transport=_UNREADABLE, malformed=_UNREADABLE,
-                  incomplete="提交的内容不完整或有多余项，外协登记还没有保存。请刷新页面后重新填写。")
+_BODY = BodyTexts(
+    transport=_UNREADABLE,
+    malformed=_UNREADABLE,
+    incomplete="提交的内容不完整或有多余项，外协登记还没有保存。请刷新页面后重新填写。",
+)
 
 
 @api_endpoint
@@ -120,7 +125,9 @@ def outsourcing_preview():
     if not keys_conform(body, ("input",)) or type(body["input"]) is not dict:
         rejecter(_BODY.incomplete)()
     now = current_snapshot_time()
-    service = WorkbenchOutsourcingCommandService(g.db, clock=wall_clock(current_app), context_factory=issue_write_context)
+    service = WorkbenchOutsourcingCommandService(
+        g.db, clock=wall_clock(current_app), context_factory=issue_write_context
+    )
     result = service.preview(body["input"], now=now)
     return query_success(result, unbound_snapshot(now), byte_limit=MAX_BYTES)
 
@@ -130,15 +137,25 @@ def outsourcing_confirm():
     body = command_body(_BODY, stale="本页数据已过期，外协登记还没有保存。请刷新页面后重新填写。")
     if type(body["input"]) is not dict:
         rejecter(_BODY.incomplete)()
-    service = WorkbenchOutsourcingCommandService(g.db, clock=wall_clock(current_app), context_factory=issue_write_context)
-    result = service.execute(body["input"], request_key=body["request_key"],
-        admit_context=lambda subject, action: admit_write_context(body["write_token"], subject, action))
+    service = WorkbenchOutsourcingCommandService(
+        g.db, clock=wall_clock(current_app), context_factory=issue_write_context
+    )
+    result = service.execute(
+        body["input"],
+        request_key=body["request_key"],
+        admit_context=lambda subject, action: admit_write_context(body["write_token"], subject, action),
+    )
     return json_response(result)
 
 
 def register_outsourcing_routes(bp):
     root = "/api/workbench/v1/outsourcing"
-    for path, view, method in (("/targets", outsourcing_targets, "GET"), ("/receipts", outsourcing_receipts, "GET"),
-        ("/receipts/<outsourcing_ref>", outsourcing_detail, "GET"), ("/receipts/<outsourcing_ref>/history", outsourcing_history, "GET"),
-        ("/receipts/preview", outsourcing_preview, "POST"), ("/receipts", outsourcing_confirm, "POST")):
+    for path, view, method in (
+        ("/targets", outsourcing_targets, "GET"),
+        ("/receipts", outsourcing_receipts, "GET"),
+        ("/receipts/<outsourcing_ref>", outsourcing_detail, "GET"),
+        ("/receipts/<outsourcing_ref>/history", outsourcing_history, "GET"),
+        ("/receipts/preview", outsourcing_preview, "POST"),
+        ("/receipts", outsourcing_confirm, "POST"),
+    ):
         bp.add_url_rule(root + path, view_func=view, methods=[method])

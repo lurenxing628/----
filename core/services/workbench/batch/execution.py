@@ -52,8 +52,12 @@ def operation_progress(execution):
 
 def operation_execution_fields(execution):
     """详情工序的执行情况：完整台账投影、进度两项，以及台账给出的数据质量与缺口。"""
-    return {"execution": execution.to_dict(), **operation_progress(execution),
-            "data_quality": execution.data_quality, "data_gaps": execution.data_gaps}
+    return {
+        "execution": execution.to_dict(),
+        **operation_progress(execution),
+        "data_quality": execution.data_quality,
+        "data_gaps": execution.data_gaps,
+    }
 
 
 def batch_progress(operations):

@@ -100,16 +100,32 @@ def cell_values(cell, days: DaySpan, work_available: bool, *, potential_work: bo
     known_coverage = bool(days.known) or cell.has_known_coverage
     measures = cell_measures(cell)
     cap_us = cell.cap_us
-    known_ratio, known_demand = ((Fraction(cell.occupied_us, cap_us), Fraction(cell.load_us, cap_us))
-                                 if known_coverage and work_available and cap_us > 0 else (None, None))
+    known_ratio, known_demand = (
+        (Fraction(cell.occupied_us, cap_us), Fraction(cell.load_us, cap_us))
+        if known_coverage and work_available and cap_us > 0
+        else (None, None)
+    )
     ratio, demand = (known_ratio, known_demand) if complete else (None, None)
     signal_unknown, off_shift, zero_capacity, conflict = cell_signals(
         cell, complete, work_available, potential_work=potential_work
     )
     return CellValues(
-        measures, complete, known_coverage, ratio, demand, known_ratio, known_demand, signal_unknown,
-        off_shift, zero_capacity, conflict,
-        True if complete and work_available and cap_us > 0 and cell.load_us > cap_us else None if signal_unknown else False,
+        measures,
+        complete,
+        known_coverage,
+        ratio,
+        demand,
+        known_ratio,
+        known_demand,
+        signal_unknown,
+        off_shift,
+        zero_capacity,
+        conflict,
+        True
+        if complete and work_available and cap_us > 0 and cell.load_us > cap_us
+        else None
+        if signal_unknown
+        else False,
         "recorded" if work_available and cell.actual_us > 0 else "not_recorded",
     )
 
@@ -131,9 +147,7 @@ def _high_pressure_period(day: CalendarDay, cap_us: int, occ_us: int, load_us: i
     return period
 
 
-def _fold_daily(
-    daily: Sequence[DayCell], work_available: bool, threshold, *, include_details: bool
-):
+def _fold_daily(daily: Sequence[DayCell], work_available: bool, threshold, *, include_details: bool):
     """Single daily fold core shared by ``window_statistics`` and ``window_cohort_statistics``: tracks peak via integer
     cross-multiplication, known coverage (including night-shift tails), and ``True > None > False`` high-pressure."""
     limit = pressure_threshold(threshold)
@@ -231,22 +245,41 @@ def window_statistics(daily: Sequence[DayCell], work_available: bool, threshold)
         conflict_count,
         conflict_unknown,
     ) = details
-    result = {"known_peak_utilization": peak_value, "peak_utilization": complete_peak,
-              "daily_peak_utilization": complete_peak,
-              "high_pressure": high_pressure,
-              "zero_capacity_days": zero_days,
-              "demand_overload": True if overload_count else None if overload_unknown else False,
-              "high_pressure_period_count": None if high_unknown else len(high_periods),
-              "known_high_pressure_period_count": len(high_periods), "high_pressure_periods": high_periods,
-              "demand_overload_period_count": None if overload_unknown else overload_count,
-              "conflict_period_count": None if conflict_unknown else conflict_count, "pressure_threshold": threshold}
-    summary = {"state": "complete" if not unknown_periods else
-               "unavailable" if unavailable_periods == day_count else "partial",
-               **{field: result[field] for field in (
-                   "high_pressure", "demand_overload", "high_pressure_period_count",
-                   "demand_overload_period_count", "conflict_period_count", "high_pressure_periods")},
-               "conflict": True if conflict_count else None if conflict_unknown else False,
-               "period_peak_utilization": result["daily_peak_utilization"], "unknown_period_count": unknown_periods}
+    result = {
+        "known_peak_utilization": peak_value,
+        "peak_utilization": complete_peak,
+        "daily_peak_utilization": complete_peak,
+        "high_pressure": high_pressure,
+        "zero_capacity_days": zero_days,
+        "demand_overload": True if overload_count else None if overload_unknown else False,
+        "high_pressure_period_count": None if high_unknown else len(high_periods),
+        "known_high_pressure_period_count": len(high_periods),
+        "high_pressure_periods": high_periods,
+        "demand_overload_period_count": None if overload_unknown else overload_count,
+        "conflict_period_count": None if conflict_unknown else conflict_count,
+        "pressure_threshold": threshold,
+    }
+    summary = {
+        "state": "complete"
+        if not unknown_periods
+        else "unavailable"
+        if unavailable_periods == day_count
+        else "partial",
+        **{
+            field: result[field]
+            for field in (
+                "high_pressure",
+                "demand_overload",
+                "high_pressure_period_count",
+                "demand_overload_period_count",
+                "conflict_period_count",
+                "high_pressure_periods",
+            )
+        },
+        "conflict": True if conflict_count else None if conflict_unknown else False,
+        "period_peak_utilization": result["daily_peak_utilization"],
+        "unknown_period_count": unknown_periods,
+    }
     return result, summary
 
 
@@ -257,5 +290,13 @@ PeriodBound = Tuple[datetime, datetime, str, Optional[str]]
 def period_identity(first, last, group, placeholder, grain):
     """One period's public identity: its bucket key, the group it pages under (a shift's policy date) and bounds."""
     key = grain + ":" + first.isoformat() + "/" + last.isoformat()
-    return {"key": key, "bucket_key": key, "group_key": group if grain == "shift" else key,
-            "date": group, "grain": grain, "start": first.isoformat(), "end": last.isoformat(), "placeholder": placeholder}
+    return {
+        "key": key,
+        "bucket_key": key,
+        "group_key": group if grain == "shift" else key,
+        "date": group,
+        "grain": grain,
+        "start": first.isoformat(),
+        "end": last.isoformat(),
+        "placeholder": placeholder,
+    }

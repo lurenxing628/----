@@ -81,12 +81,12 @@ def _describe_cleanup_hint(paths: Dict[str, str]) -> str:
     )
 
 
-def _describe_uncertain_reason(
-    pid_state: RuntimeProbeState, health_state: RuntimeProbeState, exe_path: str
-) -> str:
+def _describe_uncertain_reason(pid_state: RuntimeProbeState, health_state: RuntimeProbeState, exe_path: str) -> str:
     reasons: List[str] = []
     if pid_state == RuntimeProbeState.UNKNOWN:
-        reasons.append("缺少 exe_path 或无法确认 PID 对应可执行文件路径" if not exe_path else "无法确认 PID 对应可执行文件路径")
+        reasons.append(
+            "缺少 exe_path 或无法确认 PID 对应可执行文件路径" if not exe_path else "无法确认 PID 对应可执行文件路径"
+        )
     if health_state == RuntimeProbeState.ABSENT:
         reasons.append("缺少运行时契约，无法做健康探测")
     return "；".join(reasons)
@@ -129,9 +129,7 @@ def _assert_no_active_runtime(ctx: GateContext) -> None:
     endpoint_text = _describe_runtime_endpoint(host, port)
     cleanup_hint = _describe_cleanup_hint(paths)
 
-    if (
-        contract_pid_state == RuntimeProbeState.ACTIVE and health_state == RuntimeProbeState.STALE
-    ) or (
+    if (contract_pid_state == RuntimeProbeState.ACTIVE and health_state == RuntimeProbeState.STALE) or (
         contract_pid_state == RuntimeProbeState.STALE and health_state == RuntimeProbeState.ACTIVE
     ):
         raise QualityGateError(

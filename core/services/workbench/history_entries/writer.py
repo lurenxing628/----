@@ -89,9 +89,7 @@ def prepare_run_entry_digests(
 def prepare_trial_adoption_digests(scenario_ref: str, scenario: SavedTrialScenario) -> EntryDigests:
     """A saved scenario's encoded objective and condition digests for its trial adoption entry, computed with no
     transaction open before the adoption takes its write lock."""
-    return _entry_digests(
-        TrialPacket(scenario_ref, scenario.saved, scenario.head, scenario.rows, scenario.origin)
-    )
+    return _entry_digests(TrialPacket(scenario_ref, scenario.saved, scenario.head, scenario.rows, scenario.origin))
 
 
 @dataclass(frozen=True)

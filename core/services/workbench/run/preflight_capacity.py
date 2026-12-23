@@ -71,14 +71,20 @@ def slot_standard_us(
 
 
 def _batch_ready_days(
-    checks: Any, ready_check: bool, batch_days: Iterable[Tuple[str, Optional[str]]],
+    checks: Any,
+    ready_check: bool,
+    batch_days: Iterable[Tuple[str, Optional[str]]],
 ) -> Dict[str, Optional[date]]:
     """核齐套时各批的有效齐套日（``PreflightChecks.iso_date``），同批各道工序共用；不核齐套时不解析。"""
     return {batch_id: checks.iso_date(day) for batch_id, day in batch_days} if ready_check else {}
 
 
 def _row_ready_dates(
-    checks: Any, ready_check: bool, ready_by_batch: Mapping[str, Optional[date]], batch_id: str, row: Mapping[str, Any],
+    checks: Any,
+    ready_check: bool,
+    ready_by_batch: Mapping[str, Optional[date]],
+    batch_id: str,
+    row: Mapping[str, Any],
 ) -> Tuple[Optional[date], Optional[date]]:
     """核齐套时一行的有效齐套日与物料到齐日（``PreflightChecks.iso_date``，放行下界与链路行纪元日共用）；不核齐套时都没有。"""
     if not ready_check:
@@ -87,7 +93,10 @@ def _row_ready_dates(
 
 
 def _own_release(
-    start: datetime, ready: Optional[date], material: Optional[date], exec_release: Optional[datetime],
+    start: datetime,
+    ready: Optional[date],
+    material: Optional[date],
+    exec_release: Optional[datetime],
 ) -> datetime:
     """一行自身的放行下界：排产起点、有效齐套日与物料到齐日零点、暂停余段的放行时刻 ``exec_release`` 里最晚的。"""
     lower = start
@@ -138,7 +147,9 @@ def _has_reachable_internal_candidate(
             nodes.append([])
         nodes[node].append(idx)
         node_of.append(node)
-    pred_nodes = [{node_of[p] for m in members for p in pf_ops[m].predecessors} - {k} for k, members in enumerate(nodes)]
+    pred_nodes = [
+        {node_of[p] for m in members for p in pf_ops[m].predecessors} - {k} for k, members in enumerate(nodes)
+    ]
     dependents: List[List[int]] = [[] for _ in nodes]
     for k, preds in enumerate(pred_nodes):
         for pred in preds:
@@ -225,7 +236,9 @@ def chain_rows(
     没有齐套日。"""
     ready_check = settings["ready_check"]
     ready_by_batch = _batch_ready_days(
-        checks, ready_check, ((batch_id, day) for batch_id, (day, _) in ready_dates_by_batch.items()),
+        checks,
+        ready_check,
+        ((batch_id, day) for batch_id, (day, _) in ready_dates_by_batch.items()),
     )
     result = []
     for row in rows:
@@ -234,23 +247,38 @@ def chain_rows(
         changes = ledger_changes_by_op.get(row["op_id"])
         pause = changes if changes is not None and changes["disposition_kind"] == "paused" else None
         ready, material = _row_ready_dates(checks, ready_check, ready_by_batch, row["batch_id"], row)
-        result.append(frame.chain_row(
-            row, external=row["source"] == "external",
-            op_type_id=op["op_type_id"], machine_id=op["machine_id"], operator_id=op["operator_id"],
-            urgent=batch["priority"] in RUSH_BATCH_PRIORITIES,
-            slot_work_us=slot_standard_us(
-                checks, op, batch_quantity=batch["quantity"],
-                paused_quantity=None if pause is None else pause["slot_quantity"],
-            ) if occupies_slot(row["source"], row) else 0,
-            release_us=datetime_to_us(_own_release(
-                start, ready, material, None if pause is None else pause["pause_release_at"],
-            )),
-            ext_cycle_us=_external_cycle_us(checks, op) if row["source"] == "external" else 0,
-            ready_day=_epoch_day(ready),
-            material_day=_epoch_day(material),
-        ))
+        result.append(
+            frame.chain_row(
+                row,
+                external=row["source"] == "external",
+                op_type_id=op["op_type_id"],
+                machine_id=op["machine_id"],
+                operator_id=op["operator_id"],
+                urgent=batch["priority"] in RUSH_BATCH_PRIORITIES,
+                slot_work_us=slot_standard_us(
+                    checks,
+                    op,
+                    batch_quantity=batch["quantity"],
+                    paused_quantity=None if pause is None else pause["slot_quantity"],
+                )
+                if occupies_slot(row["source"], row)
+                else 0,
+                release_us=datetime_to_us(
+                    _own_release(
+                        start,
+                        ready,
+                        material,
+                        None if pause is None else pause["pause_release_at"],
+                    )
+                ),
+                ext_cycle_us=_external_cycle_us(checks, op) if row["source"] == "external" else 0,
+                ready_day=_epoch_day(ready),
+                material_day=_epoch_day(material),
+            )
+        )
     if capacity and _has_reachable_internal_candidate(
-        pf_ops, rows,
+        pf_ops,
+        rows,
         external=[row["source"] == "external" for row in rows],
         fixed=_evaluate_fixed(rows, ledger_changes_by_op=ledger_changes_by_op, cycles=cycles, seed_op_ids=seed_op_ids),
         auto_assign=settings["missing_resource_policy"] == "auto_assign",
@@ -290,7 +318,8 @@ def diagnose_skipped_window_hard_reasons(business: PreparedBusinessInput) -> Dic
     seed_by_op = {seed["op_id"]: seed for seed in business.seeds.seed_results}
     checks = facts.checks()
     frame = PreflightFrame(
-        wire_codec.PREFLIGHT_MODE_DIAGNOSE_SKIPPED, checks.catalogs,
+        wire_codec.PREFLIGHT_MODE_DIAGNOSE_SKIPPED,
+        checks.catalogs,
         machines={*(op.machine_id for op in target_ops if op.machine_id is not None), *unproven_machines},
         operators={*(op.operator_id for op in target_ops if op.operator_id is not None), *unproven_operators},
         work_types={op.op_type_id for op in target_ops if op.op_type_id is not None},
@@ -299,44 +328,73 @@ def diagnose_skipped_window_hard_reasons(business: PreparedBusinessInput) -> Dic
     index_by_ref = {row["operation_ref"]: idx for idx, row in enumerate(target_rows)}
     ready_check = settings["ready_check"]
     ready_by_batch = _batch_ready_days(
-        checks, ready_check, ((batch_id, batches[batch_id].ready_date) for batch_id in target_batch_ids),
+        checks,
+        ready_check,
+        ((batch_id, batches[batch_id].ready_date) for batch_id in target_batch_ids),
     )
     pf_ops, chain, fixed = [], [], []
     for row, op in zip(target_rows, target_ops):
         batch = batches[op.batch_id]
         group = topology.group_by_op_id.get(op.id)
         pause = guard.execution_facts[op.id] if op.id in guard.execution_paused_op_ids else None
-        pf_ops.append(PfOp(op.id, row["sequence"], row["operation_ref"], op.batch_id, group,
-                           tuple(index_by_ref[ref] for ref in row["predecessor_refs"])))
-        chain.append(frame.chain_row(
-            row, external=op.source == "external",
-            op_type_id=op.op_type_id, machine_id=op.machine_id, operator_id=op.operator_id,
-            urgent=batch.priority in RUSH_BATCH_PRIORITIES,
-            slot_work_us=slot_standard_us(
-                checks, raw_ops[op.id], batch_quantity=batch.quantity,
-                paused_quantity=None if pause is None else pause.slot_quantity,
-            ) if occupies_slot(op.source, row) else 0,
-            release_us=datetime_to_us(_own_release(
-                start, *_row_ready_dates(checks, ready_check, ready_by_batch, op.batch_id, row),
-                None if pause is None else pause.pause_release_at,
-            )),
-            ext_cycle_us=_external_cycle_us(checks, raw_ops[op.id]) if op.source == "external" else 0,
-        ))
+        pf_ops.append(
+            PfOp(
+                op.id,
+                row["sequence"],
+                row["operation_ref"],
+                op.batch_id,
+                group,
+                tuple(index_by_ref[ref] for ref in row["predecessor_refs"]),
+            )
+        )
+        chain.append(
+            frame.chain_row(
+                row,
+                external=op.source == "external",
+                op_type_id=op.op_type_id,
+                machine_id=op.machine_id,
+                operator_id=op.operator_id,
+                urgent=batch.priority in RUSH_BATCH_PRIORITIES,
+                slot_work_us=slot_standard_us(
+                    checks,
+                    raw_ops[op.id],
+                    batch_quantity=batch.quantity,
+                    paused_quantity=None if pause is None else pause.slot_quantity,
+                )
+                if occupies_slot(op.source, row)
+                else 0,
+                release_us=datetime_to_us(
+                    _own_release(
+                        start,
+                        *_row_ready_dates(checks, ready_check, ready_by_batch, op.batch_id, row),
+                        None if pause is None else pause.pause_release_at,
+                    )
+                ),
+                ext_cycle_us=_external_cycle_us(checks, raw_ops[op.id]) if op.source == "external" else 0,
+            )
+        )
         seed = seed_by_op.get(op.id)
         fixed_rel, finish_by = fixed_bounds.fixed_window(op.id, group=group)
-        fixed.append(PfFixedRow(
-            *_optional_us(None if seed is None else seed["end_time"]), *_optional_us(fixed_rel), *_optional_us(finish_by),
-        ))
+        fixed.append(
+            PfFixedRow(
+                *_optional_us(None if seed is None else seed["end_time"]),
+                *_optional_us(fixed_rel),
+                *_optional_us(finish_by),
+            )
+        )
     start_us = datetime_to_us(start)
     if _has_reachable_internal_candidate(
-        pf_ops, target_rows,
+        pf_ops,
+        target_rows,
         external=[op.source == "external" for op in target_ops],
         fixed=[window.seeded for window in fixed],
         auto_assign=auto_assign,
     ):
         frame.forward_from(start_us)
     response = frame.run(
-        facts, checks, qualified=any(op.source == "internal" for op in target_ops),
+        facts,
+        checks,
+        qualified=any(op.source == "internal" for op in target_ops),
         window_start_us=start_us,
         auto_assign=auto_assign,
         **op_fields(pf_ops),
@@ -352,7 +410,10 @@ def _date_text(has_day: bool, day: int) -> Optional[str]:
 
 
 def preflight_capacity_overview(
-    response: Optional[PreflightResponse], *, frame: PreflightFrame, catalogs: Mapping[str, Mapping[str, Any]],
+    response: Optional[PreflightResponse],
+    *,
+    frame: PreflightFrame,
+    catalogs: Mapping[str, Mapping[str, Any]],
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     """排产检查那一帧算出的有界名义产能（``Cap*``）复原成概览与提醒；``response`` 为 None 时日期范围超出
     ``MAX_CALENDAR_DATES``（``capacity_evaluable``），不算概览。"""

@@ -102,14 +102,15 @@ def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[str
             "plan_start_time, plan_end_time, end_includes_point) "
             "VALUES (1, ?, '2026-09-07T08:00:00', '2026-09-06T12:00:00', 2, 3, 'seed-out-v1', '调度员', 'tester', "
             "'seed', 'candidate_adoption', ?, 'seed', ?, 'admission_official', '2026-09-06T12:00:00', 0, "
-            "'{\"start_date\":\"2026-09-07\",\"end_date\":\"2026-09-30\",\"ready_check\":true,\"material_strategy\":\"strict\"}', "
+            '\'{"start_date":"2026-09-07","end_date":"2026-09-30","ready_check":true,"material_strategy":"strict"}\', '
             "'2026-09-07T08:00:00', '2026-09-10T12:00:00', 0)",
             (plan_ref, new_ref(), new_ref()),
         )
         heads = []
         for bid in ("XB1", "XB-PIECE"):
             b = conn.execute(
-                "SELECT r.ref AS batch_ref, b.batch_id, " + ", ".join("b." + c for c in VERSION_HEAD_FIELDS)
+                "SELECT r.ref AS batch_ref, b.batch_id, "
+                + ", ".join("b." + c for c in VERSION_HEAD_FIELDS)
                 + " FROM Batches b JOIN WorkbenchEntityRefs r ON r.kind='batch' AND r.active=1 AND r.entity_key=b.batch_id "
                 "WHERE b.batch_id=?",
                 (bid,),
@@ -120,11 +121,21 @@ def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[str
             heads.append(h)
         ScheduleVersionArchiveRepository(conn).create(1, encode_version_batches(heads), ())
 
-        ot_in = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='op_type' AND entity_key='XT-IN' AND active=1").fetchone()[0]
-        ot_ext = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='op_type' AND entity_key='XT-EXT' AND active=1").fetchone()[0]
-        m_ref = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='machine' AND entity_key='XM1' AND active=1").fetchone()[0]
-        o_ref = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='operator' AND entity_key='XO1' AND active=1").fetchone()[0]
-        s_ref = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='supplier' AND entity_key='XS1' AND active=1").fetchone()[0]
+        ot_in = conn.execute(
+            "SELECT ref FROM WorkbenchEntityRefs WHERE kind='op_type' AND entity_key='XT-IN' AND active=1"
+        ).fetchone()[0]
+        ot_ext = conn.execute(
+            "SELECT ref FROM WorkbenchEntityRefs WHERE kind='op_type' AND entity_key='XT-EXT' AND active=1"
+        ).fetchone()[0]
+        m_ref = conn.execute(
+            "SELECT ref FROM WorkbenchEntityRefs WHERE kind='machine' AND entity_key='XM1' AND active=1"
+        ).fetchone()[0]
+        o_ref = conn.execute(
+            "SELECT ref FROM WorkbenchEntityRefs WHERE kind='operator' AND entity_key='XO1' AND active=1"
+        ).fetchone()[0]
+        s_ref = conn.execute(
+            "SELECT ref FROM WorkbenchEntityRefs WHERE kind='supplier' AND entity_key='XS1' AND active=1"
+        ).fetchone()[0]
 
         op_rel: Dict[str, List[str]] = {}
         task_refs: List[str] = []
@@ -135,7 +146,9 @@ def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[str
         ):
             tref = new_ref()
             task_refs.append(tref)
-            op_ref = conn.execute("SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key=?", (str(op_id),)).fetchone()[0]
+            op_ref = conn.execute(
+                "SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key=?", (str(op_id),)
+            ).fetchone()[0]
             op_rel[op_ref] = []
             is_ext = src == "external"
             conn.execute(
@@ -147,16 +160,25 @@ def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[str
                 "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'normal', ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'run_admission', "
                 "?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', 'planned', ?)",
                 (
-                    tref, op_id, op_code, op_ref, s_iso, e_iso,
-                    datetime_to_us(datetime.fromisoformat(s_iso)), datetime_to_us(datetime.fromisoformat(e_iso)),
-                    bid, piece_id,
+                    tref,
+                    op_id,
+                    op_code,
+                    op_ref,
+                    s_iso,
+                    e_iso,
+                    datetime_to_us(datetime.fromisoformat(s_iso)),
+                    datetime_to_us(datetime.fromisoformat(e_iso)),
+                    bid,
+                    piece_id,
                     "镀铬" if is_ext else "精磨",
                     ot_ext if is_ext else ot_in,
                     "镀铬" if is_ext else "精磨",
                     src,
                     None if is_ext else 0,
                     None if is_ext else 1800000000,
-                    qty, qty, bqty,
+                    qty,
+                    qty,
+                    bqty,
                     None if is_ext else "XM1",
                     None if is_ext else m_ref,
                     None if is_ext else "磨床1",
@@ -169,12 +191,16 @@ def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[str
                     STAMP,
                 ),
             )
-        conn.execute("INSERT INTO ScheduleVersionRelations(version, predecessor_refs_json) VALUES (1, ?)", (json.dumps(op_rel),))
+        conn.execute(
+            "INSERT INTO ScheduleVersionRelations(version, predecessor_refs_json) VALUES (1, ?)", (json.dumps(op_rel),)
+        )
         conn.execute(
             "INSERT INTO ScheduleCriticalChain(version, critical_task_refs_json, critical_edges_json) VALUES (1, ?, '[]')",
             (json.dumps([task_refs[0]]),),
         )
-        ext_op_ref = conn.execute("SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key='81'").fetchone()[0]
+        ext_op_ref = conn.execute(
+            "SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key='81'"
+        ).fetchone()[0]
         assert not conn.execute("PRAGMA foreign_key_check").fetchall()
         conn.commit()
     return path, (plan_ref, ext_op_ref)
@@ -190,9 +216,7 @@ def _ref(db_path: Path, kind: str, key: str) -> str:
         )
 
 
-def test_outsourcing_dispatch_partial_arrivals_report_sync_and_history(
-    env: Tuple[Any, Path, str, str]
-) -> None:
+def test_outsourcing_dispatch_partial_arrivals_report_sync_and_history(env: Tuple[Any, Path, str, str]) -> None:
     client, db_path, _, ext_op_ref = env
     batch_ref = _ref(db_path, "batch", "XB1")
     sup_ref = _ref(db_path, "supplier", "XS1")
@@ -260,13 +284,13 @@ def test_outsourcing_dispatch_partial_arrivals_report_sync_and_history(
         assert tuple(rep_qty) == (2, 10)
 
 
-def test_piece_chain_downstream_projection_and_command_envelope_guards(
-    env: Tuple[Any, Path, str, str]
-) -> None:
+def test_piece_chain_downstream_projection_and_command_envelope_guards(env: Tuple[Any, Path, str, str]) -> None:
     client, db_path, plan_ref, _ = env
     # 1) 单件（piece_id = P1/P2）独立排程行在正式计划任务与实际甘特里各自保留单件数量 1
     ws = client.get(f"{API}/plans/{plan_ref}/workspace").get_json()
-    tasks = client.get(f"{API}/plans/{plan_ref}/tasks", query_string={"snapshot_ref": ws["meta"]["snapshot_ref"]}).get_json()["data"]["tasks"]
+    tasks = client.get(
+        f"{API}/plans/{plan_ref}/tasks", query_string={"snapshot_ref": ws["meta"]["snapshot_ref"]}
+    ).get_json()["data"]["tasks"]
     piece_tasks = [t for t in tasks if t["batch_id"] == "XB-PIECE"]
     assert len(piece_tasks) == 2
     assert {t["piece_id"] for t in piece_tasks} == {"P1", "P2"}

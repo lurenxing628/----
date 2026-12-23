@@ -12,7 +12,9 @@ from core.services.workbench.facts.trial_source_candidate import CandidateTrialS
 from core.services.workbench.facts.trial_source_official import OfficialTrialSource
 from core.services.workbench.facts.version_archive import withdrawn_batch_refs
 
-TRIAL_FACTS_INVALID = "试调草稿保存的现场资料已损坏，不能继续核对或采用，正式计划没有改变。请从当前正式计划重新发起试调。"
+TRIAL_FACTS_INVALID = (
+    "试调草稿保存的现场资料已损坏，不能继续核对或采用，正式计划没有改变。请从当前正式计划重新发起试调。"
+)
 
 #: 来源成员在建稿时已退出在用底盘、不参与本次试调的原因（``TrialOrigin.exit_reasons``）：工序永久编号已不指向有效工序
 #: （删除，或重新同步、同号重建后换了新工序），或所在批次已在建稿时最新正式版登记撤出；它们只作只读背景。整批结案的
@@ -91,11 +93,7 @@ class TrialOrigin:
     @cached_property
     def before_efforts(self) -> Dict[str, Dict[str, Any]]:
         """The source's saved operation effort ledger keyed by permanent operation ref, admitted once per origin."""
-        known_identities = {
-            self.refs_by_op_id[op["id"]]: op["id"]
-            for ops in self.operations.values()
-            for op in ops
-        }
+        known_identities = {self.refs_by_op_id[op["id"]]: op["id"] for ops in self.operations.values() for op in ops}
         return saved_operation_efforts(
             self.admission["source"]["operation_effort"],
             known_identities=known_identities,
@@ -210,7 +208,9 @@ class TrialOrigin:
         self.execution_operation = execution_operation
         self._execution_reported = execution_reported
         self._parsed_actual_segments: Dict[str, Tuple[Any, ...]] = {}
-        withdrawn = withdrawn_batch_refs(self.capture.table("ScheduleBatchWithdrawals"), admission["baseline"]["version"])
+        withdrawn = withdrawn_batch_refs(
+            self.capture.table("ScheduleBatchWithdrawals"), admission["baseline"]["version"]
+        )
         closed_batch_ids = frozenset(admission["closed_out_batch_ids"])
         exits: Dict[str, str] = {}
         closed_ops, participating_batches, work_batches = [], {}, []
@@ -247,7 +247,9 @@ class TrialOrigin:
             ref for ref in self._unarranged_work if ref in self.participating_refs and ref in self.source_deferred
         )
         self.delivery_batches: Dict[str, Dict[str, Any]] = {
-            ref: self._admission_batches[batch["batch_id"]] if ref in participating_batches else self._source_batch_heads[ref]
+            ref: self._admission_batches[batch["batch_id"]]
+            if ref in participating_batches
+            else self._source_batch_heads[ref]
             for ref, batch in self.batches.items()
         }
         self.unarranged: Dict[str, Dict[str, Any]] = {
@@ -278,7 +280,9 @@ class TrialOrigin:
         operation = self.execution_operation(operation_ref)
         return operation, self._admission_batches[operation["batch_id"]]["quantity"]
 
-    def admission_actual_segments(self, ref: str, parse: Callable[[Mapping[str, Any]], Tuple[Any, ...]]) -> Tuple[Any, ...]:
+    def admission_actual_segments(
+        self, ref: str, parse: Callable[[Mapping[str, Any]], Tuple[Any, ...]]
+    ) -> Tuple[Any, ...]:
         """The actual segments of ``ref``'s execution snapshot in this admission (``admission["execution"]``): read
         directly from ``execution_reported[ref].segments`` while creating, otherwise parsed by ``parse`` (the trial's
         one archived-execution parse, ``trial.occupancy``) once per admission so closed-out capacity and changeover

@@ -41,8 +41,10 @@ def _empties(result):
 
 
 def test_constant_arguments_report_omitted_shared_and_always_passed_literals(tmp_path):
-    result = _scan(tmp_path, {
-        M: """
+    result = _scan(
+        tmp_path,
+        {
+            M: """
             def fetch(key, *, strict=False, limit=10, mode="fast", label=None):
                 return key, strict, limit, mode, label
 
@@ -54,20 +56,24 @@ def test_constant_arguments_report_omitted_shared_and_always_passed_literals(tmp
                 fetch("b", limit=10, mode="fast", label="y")
                 return load("p", required=True), load("q", required=True)
         """,
-        T: """
+            T: """
             from core.m import fetch, load
 
             def test_strict_fetch():
                 assert fetch("t", strict=True)
                 assert load("t")
         """,
-    })
+        },
+    )
     found = _arguments(result)
     assert set(found) == {("fetch", "strict"), ("fetch", "limit"), ("fetch", "mode"), ("load", "required")}
     strict = found[("fetch", "strict")]
     assert (strict["value"], strict["value_source"], strict["calls"]) == ("False", "default", [f"{M}:8", f"{M}:9"])
     assert strict["test_deviations"] == [{"site": f"{T}:4", "value": "传 True"}]
-    assert (found[("fetch", "limit")]["value"], found[("fetch", "limit")]["value_source"]) == ("10", "default_and_literal")
+    assert (found[("fetch", "limit")]["value"], found[("fetch", "limit")]["value_source"]) == (
+        "10",
+        "default_and_literal",
+    )
     assert found[("fetch", "mode")]["value"] == "'fast'"
     required = found[("load", "required")]
     assert (required["value"], required["value_source"], required["default"]) == ("True", "literal", "False")
@@ -75,7 +81,10 @@ def test_constant_arguments_report_omitted_shared_and_always_passed_literals(tmp
 
 
 def test_constant_arguments_skip_escapes_unresolved_names_star_calls_and_differing_values(tmp_path):
-    result = _scan(tmp_path, {M: """
+    result = _scan(
+        tmp_path,
+        {
+            M: """
         def escaped(value, flag=False):
             return value
 
@@ -103,13 +112,17 @@ def test_constant_arguments_skip_escapes_unresolved_names_star_calls_and_differi
             spread(row, **options)
             varied(row)
             return varied(row, flag=True)
-    """})
+    """
+        },
+    )
     assert _arguments(result) == {}
 
 
 def test_constant_arguments_need_a_production_call_and_skip_dispatch_that_the_index_cannot_see(tmp_path):
-    result = _scan(tmp_path, {
-        M: """
+    result = _scan(
+        tmp_path,
+        {
+            M: """
             import queue
 
             JOBS = queue.Queue()
@@ -144,13 +157,14 @@ def test_constant_arguments_need_a_production_call_and_skip_dispatch_that_the_in
                 scale = lambda value, factor=2: value * factor
                 return scale(1), list(map(scale, values))
         """,
-        T: """
+            T: """
             from core.m import tested_only
 
             def test_tested_only():
                 assert tested_only(1, flag=True) == 1
         """,
-    })
+        },
+    )
     # RetryJob.run 真实会经 Job 注解的接收者收到 fast=True，Widget 会经队列里的类对象收到 size=2，
     # lambda 经 map 被外部调用：索引对这三处都不留标记，所以都不判定。
     assert _arguments(result) == {}
@@ -158,7 +172,10 @@ def test_constant_arguments_need_a_production_call_and_skip_dispatch_that_the_in
 
 def test_constant_arguments_skip_call_sites_whose_binding_depends_on_the_path(tmp_path):
     # 经实例调用时 True 对到 x，经类调用时 True 对到 self、x 用默认值：同一调用点两种绑定，不判定。
-    result = _scan(tmp_path, {M: """
+    result = _scan(
+        tmp_path,
+        {
+            M: """
         class C:
             def f(self, x=False, y=False):
                 return x, y
@@ -166,13 +183,17 @@ def test_constant_arguments_skip_call_sites_whose_binding_depends_on_the_path(tm
         def main(choose):
             c = C()
             return (c.f if choose else C.f)(True)
-    """})
+    """
+        },
+    )
     assert _arguments(result) == {}
 
 
 def test_constant_empty_reports_read_only_module_containers_and_lists_test_writes(tmp_path):
-    result = _scan(tmp_path, {
-        M: """
+    result = _scan(
+        tmp_path,
+        {
+            M: """
             from typing import Dict, Tuple
 
             EXTRA_RULES = []
@@ -195,14 +216,15 @@ def test_constant_empty_reports_read_only_module_containers_and_lists_test_write
                 except IGNORED_ERRORS:
                     return None
         """,
-        T: """
+            T: """
             from core import m
 
             def test_rules():
                 m.EXTRA_RULES.append("x")
                 assert list(m.rules()) == ["x"]
         """,
-    })
+        },
+    )
     found = _empties(result)
     assert set(found) == {"EXTRA_RULES", "ALIASES", "IGNORED_ERRORS", "SEEN"}
     assert [read["use"] for read in found["EXTRA_RULES"]["reads"]] == ["迭代", "迭代"]
@@ -213,7 +235,10 @@ def test_constant_empty_reports_read_only_module_containers_and_lists_test_write
 
 
 def test_constant_empty_skips_written_escaping_aliased_rebound_and_unresolved_containers(tmp_path):
-    result = _scan(tmp_path, {M: """
+    result = _scan(
+        tmp_path,
+        {
+            M: """
         CACHE = {}
         REGISTRY = {}
         PENDING = []
@@ -238,14 +263,18 @@ def test_constant_empty_skips_written_escaping_aliased_rebound_and_unresolved_co
             for item in STATE:
                 print(item)
             STATE = [1]
-    """})
+    """
+        },
+    )
     assert _empties(result) == {}
 
 
 def test_constant_empty_needs_the_real_builtin_constructor(tmp_path):
     # 模块里自定义的同名工厂不是内置构造器，它返回的容器不空。
-    result = _scan(tmp_path, {
-        M: """
+    result = _scan(
+        tmp_path,
+        {
+            M: """
             def dict():
                 return {"hot": 1}
 
@@ -254,13 +283,14 @@ def test_constant_empty_needs_the_real_builtin_constructor(tmp_path):
             def lookup(key):
                 return REGISTRY.get(key)
         """,
-        _p("core", "n.py"): """
+            _p("core", "n.py"): """
             CACHE = dict()
 
             def read(key):
                 return CACHE.get(key)
         """,
-    })
+        },
+    )
     assert set(_empties(result)) == {"CACHE"}
 
 
@@ -268,7 +298,10 @@ def test_constant_empty_counts_operands_the_other_side_may_take_as_escapes(tmp_p
     # 作比较、运算、增量赋值的操作数或下标（含切片分量、扩展切片 grid[x:, 0] 的各维）时，接收它的另一方不是字面量，
     # 就可能经协议方法把它当实参拿走：仓库对象的 __eq__ / __getitem__，列表里元素的 __eq__（in），类型未知的队列
     # 取出物、累加目标都算传出。另一方是字面量、或它自己作 in 右边的容器时只读。
-    result = _scan(tmp_path, {M: """
+    result = _scan(
+        tmp_path,
+        {
+            M: """
         from queue import Queue
 
         EMPTY = []
@@ -301,13 +334,18 @@ def test_constant_empty_counts_operands_the_other_side_may_take_as_escapes(tmp_p
             return (consumer == EMPTY, Consumer()[WINDOW:], Consumer()[ROWS:, 0], Consumer()[1:, COLUMN],
                     NEEDLE in [Consumer()], make_consumer() == PENDING, first + second == NESTED, total, PLAIN == (),
                     "x" in TAGS, TAGS + ("y",))
-    """})
+    """
+        },
+    )
     assert set(_empties(result)) == {"PLAIN", "TAGS"}
 
 
 def test_constant_empty_counts_import_def_and_class_rebinding_as_writes(tmp_path):
     # import / def / class 重新绑定同名模块变量也是写入：BACKEND 在运行时是 json 模块，真值为真。
-    result = _scan(tmp_path, {M: """
+    result = _scan(
+        tmp_path,
+        {
+            M: """
         BACKEND = {}
         try:
             import json as BACKEND
@@ -325,13 +363,18 @@ def test_constant_empty_counts_import_def_and_class_rebinding_as_writes(tmp_path
             if BACKEND or HANDLERS:
                 return True
             return bool(TIMEOUTS.get("default"))
-    """})
+    """
+        },
+    )
     assert set(_empties(result)) == {"TIMEOUTS"}
 
 
 def test_module_alias_cycles_do_not_stop_the_scan(tmp_path):
     # os.path.os 就是 os：沿模块别名环取属性的写法照常求解收敛，同一份代码里的恒定实参照常报出。
-    result = _scan(tmp_path, {M: """
+    result = _scan(
+        tmp_path,
+        {
+            M: """
         import os
 
         root = os
@@ -346,12 +389,17 @@ def test_module_alias_cycles_do_not_stop_the_scan(tmp_path):
         def main():
             step()
             return fetch("a")
-    """})
+    """
+        },
+    )
     assert set(_arguments(result)) == {("fetch", "strict")}
 
 
 def test_cli_prints_json_and_text_grouped_by_file(tmp_path, capsys):
-    _scan(tmp_path, {M: """
+    _scan(
+        tmp_path,
+        {
+            M: """
         IGNORED = ()
 
         def fetch(key, strict=False):
@@ -361,7 +409,9 @@ def test_cli_prints_json_and_text_grouped_by_file(tmp_path, capsys):
             if key in IGNORED:
                 return None
             return fetch(key)
-    """})
+    """
+        },
+    )
     assert scanner.main(["--json", "--repo-root", str(tmp_path)]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["totals"] == {scanner.CONSTANT_ARGUMENT: 1, scanner.CONSTANT_EMPTY: 1}

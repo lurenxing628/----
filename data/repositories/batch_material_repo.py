@@ -15,6 +15,7 @@ class BatchMaterialRepository(BaseRepository):
         复制出的新批物料保持未复核 ``(NULL, 0)``。
         """
         from .batch_material_stage_repo import BatchMaterialStageRepository
+
         stages = BatchMaterialStageRepository(self.conn)
         for row in requirements:
             created_id = self.add(
@@ -104,4 +105,3 @@ class BatchMaterialRepository(BaseRepository):
     def delete_by_batch(self, batch_id: str) -> None:
         """删批前清掉本批全部物料需求；到料与使用工序绑定随需求级联删除，之后删批不会再撞上使用工序的外键。"""
         self.execute("DELETE FROM BatchMaterials WHERE batch_id = ?", (batch_id,))
-

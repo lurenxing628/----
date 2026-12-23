@@ -57,7 +57,9 @@ def system_config_save():
 
     @contextmanager
     def window():
-        with maintenance_window(current_app.config["DATABASE_PATH"], logger=current_app.logger, action="workbench_config"):
+        with maintenance_window(
+            current_app.config["DATABASE_PATH"], logger=current_app.logger, action="workbench_config"
+        ):
             yield read_journal(journal().readiness, purpose="admission")
 
     with reserve_maintenance_mutex() as reserved:
@@ -83,9 +85,13 @@ def system_config_save():
 
 
 def _file_service():
-    return SystemFileWorkspace(database_path=current_app.config["DATABASE_PATH"], backup_dir=current_app.config["BACKUP_DIR"],
-                               journal_dir=current_app.config["WORKBENCH_SYSTEM_JOURNAL_DIR"], logger=current_app.logger,
-                               clock=wall_clock(current_app))
+    return SystemFileWorkspace(
+        database_path=current_app.config["DATABASE_PATH"],
+        backup_dir=current_app.config["BACKUP_DIR"],
+        journal_dir=current_app.config["WORKBENCH_SYSTEM_JOURNAL_DIR"],
+        logger=current_app.logger,
+        clock=wall_clock(current_app),
+    )
 
 
 def _audit_file(**values):
@@ -97,7 +103,9 @@ def _admit_backup_file_tickets(write_token, backup_ref):
     """锁前 Step-0 纯内存预准入：过期/错动作/不匹配令牌直接 409 stale_write，绝不抢占 .maintenance.lock 误伤并发请求 503。"""
     write_ticket = admit_system_token("file", write_token)
     if write_ticket.payload["value"] != backup_ref:
-        raise WorkbenchCommandRejected("stale_write", "本页数据已过期，所选备份和确认内容对不上，备份没有改动。请刷新页面后重新选择备份。")
+        raise WorkbenchCommandRejected(
+            "stale_write", "本页数据已过期，所选备份和确认内容对不上，备份没有改动。请刷新页面后重新选择备份。"
+        )
     return write_ticket, admit_system_token("backup", backup_ref)
 
 
@@ -130,7 +138,9 @@ def system_file_action(action):
             audit=host.audit_restore_result,
             job_ref=admitted_input["job_ref"],
         )
-        return query_payload({"kind": "file_operation", "operation": result, "host": host.status}, current_snapshot_time())
+        return query_payload(
+            {"kind": "file_operation", "operation": result, "host": host.status}, current_snapshot_time()
+        )
     service = _file_service()
     if action == "create":
         write_ticket, backup_ticket = admit_system_token("create", body["write_token"]), None

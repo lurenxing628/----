@@ -57,7 +57,9 @@ def clear_launch_error(runtime_dir_or_state_dir: str) -> None:
     except FileNotFoundError:
         pass
     except (OSError, TypeError, ValueError) as exc:
-        launcher_log_warning(None, "清理启动错误文件失败，已继续：path=%s error=%s", error_path, exc, state_dir=state_dir)
+        launcher_log_warning(
+            None, "清理启动错误文件失败，已继续：path=%s error=%s", error_path, exc, state_dir=state_dir
+        )
 
 
 def _runtime_contract_payload(
@@ -162,9 +164,12 @@ def _publish_runtime_contract_directory(
     with runtime_lock_mutation_guard(lock_path):
         lock_result = read_runtime_lock_result_from_path(lock_path, state_dir=state_dir)
         if primary:
-            if (not lock_result.ok
-                    or lock_identity_fields(cast(Dict[str, Any], lock_result.payload)) != lock_identity_fields(expected_lock)
-                    or lock_process_identity_fields(payload) != lock_process_identity_fields(expected_lock)):
+            if (
+                not lock_result.ok
+                or lock_identity_fields(cast(Dict[str, Any], lock_result.payload))
+                != lock_identity_fields(expected_lock)
+                or lock_process_identity_fields(payload) != lock_process_identity_fields(expected_lock)
+            ):
                 raise RuntimeLockError("运行锁归属已变化，运行时契约发布已停止。")
         else:
             _check_mirror_publication_ownership(state_dir, lock_result, payload, expected_lock)
@@ -187,5 +192,7 @@ def _check_mirror_publication_ownership(
         if not contract_result.ok:
             raise RuntimeLockError("镜像目录运行时契约归属未知，已保留现有文件。")
         current_contract = cast(Dict[str, Any], contract_result.payload)
-        if not contracts_match(current_contract, payload) and is_runtime_lock_active(current_contract, local_probe_only=True):
+        if not contracts_match(current_contract, payload) and is_runtime_lock_active(
+            current_contract, local_probe_only=True
+        ):
             raise RuntimeLockError("镜像目录运行时契约属于另一活动实例，已保留现有文件。")

@@ -284,9 +284,7 @@ def _load_official_delay_evidence(
         return None
     history = context.history(version)
     assert history is not None
-    docs = context.materialize_history_documents(
-        version, ("material_policy_json", "operation_effort_json")
-    )
+    docs = context.materialize_history_documents(version, ("material_policy_json", "operation_effort_json"))
     dates, _hold = admit_run_window(docs.material_policy)
     anchor_us = datetime_to_us(dates.start)
 
@@ -334,18 +332,20 @@ def _admit(
     batches = []
     for head in heads:
         batch_rows = rows_by_batch[head["batch_id"]]
-        batches.append(DeliveryBatch(
-            head,
-            parse_stored_due_date(head["due_date"]),
-            head["batch_ref"],
-            frozenset(row["operation_ref"] for row in batch_rows) | deferred[head["batch_ref"]],
-            tuple(DeliveryTask(row["operation_ref"], row["end_us"]) for row in batch_rows),
-            False,
-            (),
-            actual_operation_refs=frozenset(
-                row["operation_ref"] for row in batch_rows if row["basis_kind"] == "execution_seed"
-            ),
-        ))
+        batches.append(
+            DeliveryBatch(
+                head,
+                parse_stored_due_date(head["due_date"]),
+                head["batch_ref"],
+                frozenset(row["operation_ref"] for row in batch_rows) | deferred[head["batch_ref"]],
+                tuple(DeliveryTask(row["operation_ref"], row["end_us"]) for row in batch_rows),
+                False,
+                (),
+                actual_operation_refs=frozenset(
+                    row["operation_ref"] for row in batch_rows if row["basis_kind"] == "execution_seed"
+                ),
+            )
+        )
     batch_tuple = tuple(batches)
     evidence = _load_official_delay_evidence(context, version, batch_tuple) if include_diagnosis else None
     return PlanDeliveryAdmission(
@@ -405,9 +405,7 @@ def admit_plan_delivery(
         return PlanDeliveryAdmission((), frozenset(), (), cached_version_bytes=cached)
     rows = context.schedule_rows(version) if scoped_rows is None else scoped_rows
     store_version = (
-        (version, scope.plan_ref, delivery_cache.put_official_delivery)
-        if delivery_cache is not None
-        else None
+        (version, scope.plan_ref, delivery_cache.put_official_delivery) if delivery_cache is not None else None
     )
     return _admit(
         context,
@@ -435,11 +433,7 @@ def admit_plan_delivery_batch(
 
 def plan_delivery_view(scope: PlanReadScope, delivery: PlanDelivery) -> Dict[str, Any]:
     items, summary = delivery.items, delivery.summary
-    actual_basis = (
-        "completed_actual_batches"
-        if summary["completed_actual_batch_count"] > 0
-        else "not_evaluated"
-    )
+    actual_basis = "completed_actual_batches" if summary["completed_actual_batch_count"] > 0 else "not_evaluated"
     return {
         "state": "loaded",
         "plan_ref": scope.plan_ref,

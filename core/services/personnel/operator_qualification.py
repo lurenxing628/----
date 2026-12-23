@@ -26,8 +26,9 @@ def has_machine_authorization(
     return machine_id is None or (operator_id, machine_id) in authorized_pairs
 
 
-def require_machine_authorization(authorized_pairs: AbstractSet[Tuple[str, str]], operator_id: str,
-                                  machine_id: Optional[str]) -> None:
+def require_machine_authorization(
+    authorized_pairs: AbstractSet[Tuple[str, str]], operator_id: str, machine_id: Optional[str]
+) -> None:
     if not has_machine_authorization(authorized_pairs, operator_id, machine_id):
         raise OperatorQualificationError(
             f"人员“{operator_id}”未被配置为可操作设备“{machine_id}”。"
@@ -37,8 +38,9 @@ def require_machine_authorization(authorized_pairs: AbstractSet[Tuple[str, str]]
         )
 
 
-def require_work_type_qualification(qualifications: Mapping[str, Optional[AbstractSet[str]]], operator_id: str,
-                                    op_type_id: Optional[str]) -> None:
+def require_work_type_qualification(
+    qualifications: Mapping[str, Optional[AbstractSet[str]]], operator_id: str, op_type_id: Optional[str]
+) -> None:
     """``qualifications`` come from ``OperatorQualificationService.project_facts``."""
     if not has_work_type_qualification(qualifications[operator_id], op_type_id):
         raise OperatorQualificationError(
@@ -50,8 +52,7 @@ def require_work_type_qualification(qualifications: Mapping[str, Optional[Abstra
 
 class OperatorQualificationService:
     @staticmethod
-    def project_facts(profiles: List[Dict[str, Any]],
-                      skills: List[Dict[str, Any]]) -> Dict[str, Optional[Set[str]]]:
+    def project_facts(profiles: List[Dict[str, Any]], skills: List[Dict[str, Any]]) -> Dict[str, Optional[Set[str]]]:
         """每个 ``profiles`` 里的人一个资格：未登记技能为 ``None``，已登记为技能工种集合（可以为空）。
         ``skills`` 只含这些人的技能行。"""
         registered: Dict[str, Set[str]] = {row["operator_id"]: set() for row in profiles}
@@ -60,6 +61,7 @@ class OperatorQualificationService:
         qualifications: Dict[str, Optional[Set[str]]] = {}
         for row in profiles:
             types = registered[row["operator_id"]]
-            qualifications[row["operator_id"]] = types if skills_are_declared(row["skills_declared"], bool(types)) else None
+            qualifications[row["operator_id"]] = (
+                types if skills_are_declared(row["skills_declared"], bool(types)) else None
+            )
         return qualifications
-

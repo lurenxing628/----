@@ -16,15 +16,22 @@ from data.repositories.system_job_state_repo import SystemJobStateRepository
 from data.repositories.workbench_system_maintenance_repo import WorkbenchSystemMaintenanceRepository
 
 _AUDIT_LIMIT = 500
-_JOBS = {"auto_backup_cleanup": ("cleanup", "备份清理"),
-         "auto_log_cleanup": ("logs_cleanup", "操作日志清理")}
+_JOBS = {"auto_backup_cleanup": ("cleanup", "备份清理"), "auto_log_cleanup": ("logs_cleanup", "操作日志清理")}
 
 
 def _event(kind, source, identity, time, status, summary, detail, *, note: str = ""):
     body = public_system_text(json.dumps(detail, ensure_ascii=False, sort_keys=True, allow_nan=False), 32768)
-    row = {"key": canonical_json([source, str(identity)]),
-           "record_kind": kind + "_event", "type": kind, "time": time, "status": status,
-           "summary": summary, "body": body, "event_ref": str(identity), "event_source": source}
+    row = {
+        "key": canonical_json([source, str(identity)]),
+        "record_kind": kind + "_event",
+        "type": kind,
+        "time": time,
+        "status": status,
+        "summary": summary,
+        "body": body,
+        "event_ref": str(identity),
+        "event_source": source,
+    }
     if note:
         row["note"] = note
     return row
@@ -57,8 +64,18 @@ def _journal_records(journal, records):
         kind, prefix = _JOURNAL_ACTIONS[record["action"]]
         event = journal.public(record)
         filename = event["filename"] or "文件名未读取"
-        rows.append(_event(kind, "external_maintenance_journal", event["job_ref"],
-                           event["updated_at"], event["state"], prefix + filename, event, note=event["note"]))
+        rows.append(
+            _event(
+                kind,
+                "external_maintenance_journal",
+                event["job_ref"],
+                event["updated_at"],
+                event["state"],
+                prefix + filename,
+                event,
+                note=event["note"],
+            )
+        )
     return rows
 
 
@@ -98,9 +115,14 @@ def _cleanup_audits(conn):
             success_status="succeeded",
         )
         label = "备份清理" if record["action"] == "cleanup" else "操作日志清理"
-        detail = {"audit_id": record["id"], "action": record["action"], "level": record["log_level"],
-                  "detail": parsed_detail, "error_message": record["error_message"],
-                  "basis": "persisted_operation_audit_not_file_existence"}
+        detail = {
+            "audit_id": record["id"],
+            "action": record["action"],
+            "level": record["log_level"],
+            "detail": parsed_detail,
+            "error_message": record["error_message"],
+            "basis": "persisted_operation_audit_not_file_existence",
+        }
         time = stored_utc_text(record["log_time"]).replace(" ", "T", 1) if record["log_time"] else None
         rows.append(_event("cleanup", "operation_audit", record["id"], time, state, label, detail))
     return rows, present, len(records) > _AUDIT_LIMIT
@@ -122,10 +144,23 @@ def _latest_cleanup(conn, audited_actions):
         if action in audited_actions:
             continue
         state = classify_maintenance_result(detail, job.job_key, success_status="succeeded")
-        rows.append(_event("cleanup", "latest_job_state_only", job.job_key, timestamp, state,
-                           label + " · 仅最近状态", {"job_key": job.job_key, "detail": detail,
-                           "basis": "latest_job_state_not_complete_history"}))
-        issues.append({"code": "cleanup_latest_state_only", "message": label + "没有读到对应的操作记录，这里只有最近一次的状态，不是完整历史。"})
+        rows.append(
+            _event(
+                "cleanup",
+                "latest_job_state_only",
+                job.job_key,
+                timestamp,
+                state,
+                label + " · 仅最近状态",
+                {"job_key": job.job_key, "detail": detail, "basis": "latest_job_state_not_complete_history"},
+            )
+        )
+        issues.append(
+            {
+                "code": "cleanup_latest_state_only",
+                "message": label + "没有读到对应的操作记录，这里只有最近一次的状态，不是完整历史。",
+            }
+        )
     return rows, issues
 
 
@@ -137,8 +172,7 @@ def maintenance_records(conn, backup_dir, journal, *, journal_records, record_ki
         files, file_issues = backup_records(backup_dir)
         notes_by_filename = _backup_notes_by_filename(journal_records)
         rows.extend(
-            {**row, "record_kind": "backup_file", "note": notes_by_filename.get(row["filename"], "")}
-            for row in files
+            {**row, "record_kind": "backup_file", "note": notes_by_filename.get(row["filename"], "")} for row in files
         )
         sources.extend(file_issues)
     truncated = False
@@ -149,10 +183,16 @@ def maintenance_records(conn, backup_dir, journal, *, journal_records, record_ki
         rows.extend(audits)
         rows.extend(latest)
         sources.extend(latest_issues)
-    sources.append({"code": "maintenance_sources", "message":
-                    f"这里分三部分列出：备份文件的基本信息、已核对的维护操作记录、最近 {_AUDIT_LIMIT} 条清理记录；记录里的文件现在不一定还在。"})
+    sources.append(
+        {
+            "code": "maintenance_sources",
+            "message": f"这里分三部分列出：备份文件的基本信息、已核对的维护操作记录、最近 {_AUDIT_LIMIT} 条清理记录；记录里的文件现在不一定还在。",
+        }
+    )
     if truncated:
-        sources.append({"code": "cleanup_audit_window_truncated", "message": "清理记录超过本次能读的条数，这里不是完整历史。"})
+        sources.append(
+            {"code": "cleanup_audit_window_truncated", "message": "清理记录超过本次能读的条数，这里不是完整历史。"}
+        )
     return rows, sources
 
 
@@ -162,15 +202,21 @@ def _job_detail(job, label):
     parsed = parse_job_time(job.last_run_time)
     timestamp = None if parsed.value is None else parsed.value.isoformat(timespec="seconds")
     if parsed.state == "invalid":
-        issues.append({"code": "maintenance_last_time_invalid", "job_key": job.job_key,
-                       "message": label + "：上次执行时间记录异常，系统会在下次执行后重新记录。"})
+        issues.append(
+            {
+                "code": "maintenance_last_time_invalid",
+                "job_key": job.job_key,
+                "message": label + "：上次执行时间记录异常，系统会在下次执行后重新记录。",
+            }
+        )
     raw = job.last_run_detail
     if raw is None or raw == "":
         return {}, issues, timestamp
     detail = _readable_detail(raw)
     if detail is None:
         message = "上次结果记录异常，详细内容请让维护人员查看日志。"
-        issues.append({"code": "maintenance_last_detail_invalid", "job_key": job.job_key,
-                       "message": label + "：" + message})
+        issues.append(
+            {"code": "maintenance_last_detail_invalid", "job_key": job.job_key, "message": label + "：" + message}
+        )
         detail = {"record_error": message}
     return detail, issues, timestamp

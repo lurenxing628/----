@@ -30,12 +30,16 @@ def normalize_read_failure(response):
     request_ref = uuid.uuid4().hex
     unavailable = response.status_code == 503
     current_app.logger.warning("工作台请求被中止 status=%s request_ref=%s", response.status_code, request_ref)
-    response.set_data(encode_json_bytes(failure_payload(
-        "service_unavailable" if unavailable else "request_failed",
-        "系统暂时不能用，可能正在维护，这次操作没有执行。请稍后重试。" if unavailable else messages.FAILURE,
-        response.status_code,
-        request_ref=request_ref,
-    )))
+    response.set_data(
+        encode_json_bytes(
+            failure_payload(
+                "service_unavailable" if unavailable else "request_failed",
+                "系统暂时不能用，可能正在维护，这次操作没有执行。请稍后重试。" if unavailable else messages.FAILURE,
+                response.status_code,
+                request_ref=request_ref,
+            )
+        )
+    )
     response.content_type = "application/json; charset=utf-8"
     return response
 
@@ -49,7 +53,9 @@ def _register_api_response_boundary(state):
 def _unavailable(message: str, status: int):
     # 404 是“这个地址没有对应页面”，标题直说页面不存在；其余情况才是工作台暂时打不开。
     title = "页面不存在" if status == 404 else "工作台暂不可用"
-    response = current_app.make_response((render_template("workbench/unavailable.html", message=message, title=title), status))
+    response = current_app.make_response(
+        (render_template("workbench/unavailable.html", message=message, title=title), status)
+    )
     response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -70,8 +76,10 @@ def _host(view: str):
         "schema_version": 1,
         "view": view,
         "navigation": navigation,
-        "messages": [{"category": str(category), "message": str(message)}
-                     for category, message in get_flashed_messages(with_categories=True)],
+        "messages": [
+            {"category": str(category), "message": str(message)}
+            for category, message in get_flashed_messages(with_categories=True)
+        ],
         "titles": VIEW_TITLES,
         "enabled_views": list(VIEW_TITLES),
         "entry_url": url_for("workbench.index"),
@@ -121,9 +129,19 @@ def system_overview():
             )
     except Exception:
         current_app.logger.exception("工作台系统概况读取失败 request_ref=%s", request_ref)
-        return json_response({"ok": False, "committed": False, "error": {
-            "code": "system_read_failed", "message": "系统概况没有读出来，页面数据没有变化。请刷新重试；仍不行请联系维护人员，并告知下方编号。",
-            "fields": [], "retryable": True, "request_ref": request_ref,
-        }}, status=500)
+        return json_response(
+            {
+                "ok": False,
+                "committed": False,
+                "error": {
+                    "code": "system_read_failed",
+                    "message": "系统概况没有读出来，页面数据没有变化。请刷新重试；仍不行请联系维护人员，并告知下方编号。",
+                    "fields": [],
+                    "retryable": True,
+                    "request_ref": request_ref,
+                },
+            },
+            status=500,
+        )
     # 概况是一次性的本机检查，没有可回绑的读取快照。
     return query_success(data, unbound_snapshot(as_of))

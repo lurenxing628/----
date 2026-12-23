@@ -48,9 +48,7 @@ class MasterOverviewFactScope:
 
     def __post_init__(self) -> None:
         self.identities = {
-            (row["kind"], row["entity_key"]): row
-            for row in self.rows("WorkbenchEntityRefs")
-            if row["active"] == 1
+            (row["kind"], row["entity_key"]): row for row in self.rows("WorkbenchEntityRefs") if row["active"] == 1
         }
         self.template_source_facts = TemplateSourceFacts(
             [op for op in self.rows("PartOperations") if op["status"] == "active"],
@@ -81,7 +79,9 @@ class MasterOverviewFactScope:
     def ref(self, kind: str, key: Any) -> str:
         row = self.identities.get((kind, str(plain(key))))
         if row is None:
-            raise WorkbenchCommandRejected("storage_failure", "基础资料缺少有效的系统编号，请联系维护人员核对资料。", 500)
+            raise WorkbenchCommandRejected(
+                "storage_failure", "基础资料缺少有效的系统编号，请联系维护人员核对资料。", 500
+            )
         return row["ref"]
 
 
@@ -107,6 +107,7 @@ class MasterOverviewFacts:
             }
             bound = bind_snapshot(snapshot_state, as_of_text)
             tables = self.repo.overview_tables()
-        scope = MasterOverviewFactScope(as_of=as_of_text, material_day=material_day, snapshot_state=snapshot_state,
-                                        tables=tables)
+        scope = MasterOverviewFactScope(
+            as_of=as_of_text, material_day=material_day, snapshot_state=snapshot_state, tables=tables
+        )
         return scope, bound

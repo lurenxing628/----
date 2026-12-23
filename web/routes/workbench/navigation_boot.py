@@ -67,14 +67,34 @@ _TOKEN_32 = re.compile(r"[0-9a-f]{32}")
 _RESOURCE_KINDS = frozenset(("material", "op_type", "machine", "operator", "supplier", "part", "calendar"))
 _MASTER_DOMAIN_IDS = frozenset(key for key, _ in MASTER_DOMAINS)
 _URL_CANDIDATE_FIELDS = (
-    "run_ref", "candidate_ref", "reference_candidate_ref", "comparison_mode",
-    "range_start", "range_end", "batch_ref", "operation_ref", "selected_row_ref",
-    "selected_segment_index", "candidate_tab", "comparison_tab", "reference_view",
-    "plan_ref", "resource_view", "resource_kind", "resource_ref", "selected_batch_ref",
+    "run_ref",
+    "candidate_ref",
+    "reference_candidate_ref",
+    "comparison_mode",
+    "range_start",
+    "range_end",
+    "batch_ref",
+    "operation_ref",
+    "selected_row_ref",
+    "selected_segment_index",
+    "candidate_tab",
+    "comparison_tab",
+    "reference_view",
+    "plan_ref",
+    "resource_view",
+    "resource_kind",
+    "resource_ref",
+    "selected_batch_ref",
 )
 _URL_PLAN_FIELDS = (
-    "plan_ref", "range_start", "range_end", "selected_task_ref", "selected_segment_index",
-    "gantt_mode", "resource_kind", "resource_ref",
+    "plan_ref",
+    "range_start",
+    "range_end",
+    "selected_task_ref",
+    "selected_segment_index",
+    "gantt_mode",
+    "resource_kind",
+    "resource_ref",
 )
 
 
@@ -94,7 +114,9 @@ def _object(value, allowed, required=()):
         _invalid(_INCOMPLETE)
 
 
-_UNREADABLE = "页面地址里的定位或范围不对，页面没有打开；系统没有恢复上次选择，也没有换记录或放宽范围。请从侧栏重新进入。"
+_UNREADABLE = (
+    "页面地址里的定位或范围不对，页面没有打开；系统没有恢复上次选择，也没有换记录或放宽范围。请从侧栏重新进入。"
+)
 
 
 def _unreadable() -> NoReturn:
@@ -115,7 +137,9 @@ MAINTENANCE_QUERY_KEYS = frozenset(("reference", "kind", "download"))
 
 def _query_value(view, args):
     if set(args) & MAINTENANCE_QUERY_KEYS and not (set(args) - MAINTENANCE_QUERY_KEYS - {"view"}):
-        _invalid("维护已结束，这个查询入口只在维护期间有效，页面没有打开；业务数据没有变化。请从侧栏进入「系统管理」查看维护记录。")
+        _invalid(
+            "维护已结束，这个查询入口只在维护期间有效，页面没有打开；业务数据没有变化。请从侧栏进入「系统管理」查看维护记录。"
+        )
     if set(args) - {"nav", "view"}:
         _invalid("页面地址里有不支持的条件，页面没有打开。请从侧栏重新进入。")
     for key in args:
@@ -143,12 +167,20 @@ def _unique_references(values) -> None:
 
 def _candidate_restore_context(context):
     if "selected_segment_index" in context and not (
-            type(context["selected_segment_index"]) is int and context["selected_segment_index"] >= 0):
+        type(context["selected_segment_index"]) is int and context["selected_segment_index"] >= 0
+    ):
         _invalid("实占段定位无效，请从来源页面重新选择。")
     if "run_ref" in context and "candidate_ref" in context:
         reference(context["run_ref"])
-    for key in ("reference_candidate_ref", "selected_candidate_ref", "operation_ref", "selected_row_ref",
-                "plan_ref", "resource_ref", "selected_batch_ref"):
+    for key in (
+        "reference_candidate_ref",
+        "selected_candidate_ref",
+        "operation_ref",
+        "selected_row_ref",
+        "plan_ref",
+        "resource_ref",
+        "selected_batch_ref",
+    ):
         if key in context:
             reference(context[key])
     if "batch_ref" in context and context["batch_ref"] is None:
@@ -159,14 +191,25 @@ def _candidate_restore_context(context):
         _invalid("正式基准使用受理时保存的计划身份，请从方案对比重新选择。")
     # Exactly the panels RunDecisionComparison writes back: its primary and secondary tabs plus changeovers.
     if "comparison_tab" in context and context["comparison_tab"] not in (
-            "delivery", "differences", "resources", "process", "preparation", "metrics", "completion", "changeovers"):
+        "delivery",
+        "differences",
+        "resources",
+        "process",
+        "preparation",
+        "metrics",
+        "completion",
+        "changeovers",
+    ):
         _invalid("方案影响页签无效，请从本次排产重新选择。")
     if "resource_view" in context and context["resource_view"] not in RUN_RESOURCE_VIEW_VALUES:
         _invalid("资源安排视角无效，请从方案对比重新选择。")
     if "resource_kind" in context and context["resource_kind"] not in ("machine", "operator"):
         _invalid("资源类别无效，请从方案对比重新选择。")
-    if "reference_view" in context and (type(context["reference_view"]) is not bool or
-                                        context.get("reference_view") and context.get("comparison_mode") != "admission_official"):
+    if "reference_view" in context and (
+        type(context["reference_view"]) is not bool
+        or context.get("reference_view")
+        and context.get("comparison_mode") != "admission_official"
+    ):
         _invalid("受理时正式基准定位无效，请从方案对比重新打开。")
     if context.get("reference_view") and not {"run_ref", "candidate_ref", "plan_ref"} <= set(context):
         _invalid("受理时正式基准定位缺少具体来源，请从方案对比重新打开。")
@@ -199,7 +242,8 @@ def _plan_restore_context(context):
     if "follow_latest" in context and context["follow_latest"] is not True:
         _unreadable()
     if "selected_segment_index" in context and not (
-            type(context["selected_segment_index"]) is int and context["selected_segment_index"] >= 0):
+        type(context["selected_segment_index"]) is int and context["selected_segment_index"] >= 0
+    ):
         _invalid("实占段定位无效，请从来源页面重新选择。")
     for key in ("selected_task_ref", "selected_batch_ref", "resource_ref"):
         if key in context:
@@ -215,7 +259,8 @@ def _plan_restore_context(context):
     if "projection_tab" in context and context["projection_tab"] not in ("risk", "load", "calendar"):
         _unreadable()
     if "projection_page" in context and not (
-            type(context["projection_page"]) is int and context["projection_page"] >= 0):
+        type(context["projection_page"]) is int and context["projection_page"] >= 0
+    ):
         _unreadable()
     _explicit_times(context)
     if "plan_ref" in context:
@@ -256,13 +301,17 @@ def _part_read_view(view):
 
 
 def _resource_read_view(view, kind: str, category: Optional[str]):
-    _object(view, ("scope", "selected_refs", "sort_active", "detail"),
-            ("scope", "selected_refs", "sort_active", "detail"))
+    _object(
+        view, ("scope", "selected_refs", "sort_active", "detail"), ("scope", "selected_refs", "sort_active", "detail")
+    )
     if type(view["sort_active"]) is not bool:
         _unreadable()
     scope = view["scope"]
-    _object(scope, ("query", "status", "page", "size", "sort", "direction", "category", "column_filters", "snapshot_ref"),
-            ("query", "page", "size", "sort", "direction"))
+    _object(
+        scope,
+        ("query", "status", "page", "size", "sort", "direction", "category", "column_filters", "snapshot_ref"),
+        ("query", "page", "size", "sort", "direction"),
+    )
     if "snapshot_ref" in scope:
         _nonempty_text(scope["snapshot_ref"])
     if kind == "op_type":
@@ -392,7 +441,9 @@ def _report_restore_context(context):
         # 报表与执行复盘只读当前正式计划：导航范围不收计划版本，带 plan_ref 的地址或恢复状态明确拒绝，不悄悄丢掉。
         _object(scope, _REPORT_NAV_SCOPE_KEYS)
         if "kind" in scope and scope["kind"] != "execution_analysis":
-            _invalid("页面地址里的报表范围不对，页面没有打开；系统没有替你换统计范围。请从侧栏进入「报表中心」重新选择。")
+            _invalid(
+                "页面地址里的报表范围不对，页面没有打开；系统没有替你换统计范围。请从侧栏进入「报表中心」重新选择。"
+            )
         ReportScope(**{key: value for key, value in scope.items() if key != "kind"})
     topic = context.get("topic", "delivery")
     if topic not in REPORT_TOPICS:
@@ -422,12 +473,21 @@ def _report_restore_context(context):
     if "resourceView" in context:
         rv = context["resourceView"]
         _object(rv, ("kind", "page"))
-        if rv.get("kind", "machine") not in ("machine", "operator") or type(rv.get("page", 1)) is not int or rv.get("page", 1) < 1:
+        if (
+            rv.get("kind", "machine") not in ("machine", "operator")
+            or type(rv.get("page", 1)) is not int
+            or rv.get("page", 1) < 1
+        ):
             _unreadable()
     if "detailView" in context:
         dv = context["detailView"]
         _object(dv, ("page", "size"))
-        if type(dv.get("page", 1)) is not int or dv.get("page", 1) < 1 or type(dv.get("size", 10)) is not int or dv.get("size", 10) not in (10, 20, 50):
+        if (
+            type(dv.get("page", 1)) is not int
+            or dv.get("page", 1) < 1
+            or type(dv.get("size", 10)) is not int
+            or dv.get("size", 10) not in (10, 20, 50)
+        ):
             _unreadable()
 
 
@@ -444,14 +504,18 @@ def _trial_task_origin(context):
         return
     create_input(target)
     if target["base"] != {"plan_ref": origin["plan_ref"]}:
-        _invalid("要定位的工序必须属于同一份计划，不能换成候选方案或别的计划，页面没有打开。请从侧栏进入「试调排产方案」重新选择。")
+        _invalid(
+            "要定位的工序必须属于同一份计划，不能换成候选方案或别的计划，页面没有打开。请从侧栏进入「试调排产方案」重新选择。"
+        )
 
 
 def _trial_restore_context(context):
     if not context:
         return
     body = {key: value for key, value in context.items() if key != "kind"}
-    expected_kind = "draft" if "draft_ref" in body else "scenario" if "scenario_ref" in body else "base" if "base" in body else None
+    expected_kind = (
+        "draft" if "draft_ref" in body else "scenario" if "scenario_ref" in body else "base" if "base" in body else None
+    )
     if "kind" in context and (expected_kind is None or context["kind"] != expected_kind):
         _unreadable()
     if "task_origin" in body:
@@ -494,8 +558,12 @@ def _decision_history_state(state):
     _object(state, ("query", "selected_entry_ref", "reference_entry_ref", "metric_key", "detail_queries"), ("query",))
     query, _ = admit_history_query(state["query"], strict_json=True)
     expected_reference = "run:" + query["reference_run_ref"] if query["reference_run_ref"] is not None else None
-    if ("selected_entry_ref" in state and state["selected_entry_ref"] != query["selected_entry_ref"] or
-            "reference_entry_ref" in state and state["reference_entry_ref"] != expected_reference):
+    if (
+        "selected_entry_ref" in state
+        and state["selected_entry_ref"] != query["selected_entry_ref"]
+        or "reference_entry_ref" in state
+        and state["reference_entry_ref"] != expected_reference
+    ):
         _invalid("历史选择与查询条件不一致，请从历史走势重新选择。")
     if state.get("metric_key") is not None and state["metric_key"] not in query["metric_keys"]:
         _invalid("历史图指标不属于当前指标选择，请从历史走势重新选择。")
@@ -508,7 +576,9 @@ def _run_history_query(query):
     for key in ("accepted_from", "accepted_to", "snapshot_ref"):
         if key in query and query[key] is None:
             _unreadable()
-    if "snapshot_ref" in query and (type(query["snapshot_ref"]) is not str or _TOKEN_32.fullmatch(query["snapshot_ref"]) is None):
+    if "snapshot_ref" in query and (
+        type(query["snapshot_ref"]) is not str or _TOKEN_32.fullmatch(query["snapshot_ref"]) is None
+    ):
         _unreadable()
     RunHistoryScope(**{key: value for key, value in query.items() if key != "snapshot_ref"})
 
@@ -532,13 +602,17 @@ def _dashboard_restore_context(context):
         _object(scope, ("category", "status", "query", "sort", "direction", "page", "size", "source", "snapshot_ref"))
         if "snapshot_ref" in scope:
             _nonempty_text(scope["snapshot_ref"])
-        DashboardQuery(**{("number" if key == "page" else key): val for key, val in scope.items() if key != "snapshot_ref"})
+        DashboardQuery(
+            **{("number" if key == "page" else key): val for key, val in scope.items() if key != "snapshot_ref"}
+        )
     if "tab" in context and context["tab"] not in ("items", "records", "analysis", "compare"):
         _unreadable()
     for key in ("item_ref", "analysis_batch_ref"):
         if key in context and context[key] is not None:
             reference(context[key])
-    if "history_page" in context and (type(context["history_page"]) is not int or not 1 <= context["history_page"] <= 100000):
+    if "history_page" in context and (
+        type(context["history_page"]) is not int or not 1 <= context["history_page"] <= 100000
+    ):
         _unreadable()
     if "comparison" in context:
         comp = context["comparison"]
@@ -560,14 +634,21 @@ def _basedata_restore_context(context):
         reference(context["entity_ref"])
         return
     view = context["read_view"]
-    _object(view, ("scope", "page", "selected", "section", "detail_page"),
-            ("scope", "page", "selected", "section", "detail_page"))
+    _object(
+        view,
+        ("scope", "page", "selected", "section", "detail_page"),
+        ("scope", "page", "selected", "section", "detail_page"),
+    )
     scope = view["scope"]
     _object(scope, ("view", "domain", "status", "query", "sort", "direction", "size", "column_filters"))
     MasterOverviewScope(**scope)
-    if (type(view["page"]) is not int or view["page"] < 1
-            or type(view["detail_page"]) is not int or view["detail_page"] < 1
-            or view["section"] not in ("issues", "relations", "fields")):
+    if (
+        type(view["page"]) is not int
+        or view["page"] < 1
+        or type(view["detail_page"]) is not int
+        or view["detail_page"] < 1
+        or view["section"] not in ("issues", "relations", "fields")
+    ):
         _unreadable()
     selected = view["selected"]
     if selected is not None:
@@ -624,19 +705,26 @@ def _actual_gantt_view(av):
         _unreadable()
     pos = av["position"]
     _object(pos, _ACTUAL_GANTT_POSITION_KEYS, _ACTUAL_GANTT_POSITION_KEYS)
-    if (not is_exact_finite_number(pos["top"]) or pos["top"] < 0
-            or not is_exact_finite_number(pos["windowSpan"]) or pos["windowSpan"] <= 0
-            or not is_exact_finite_number(pos["centerAt"])):
+    if (
+        not is_exact_finite_number(pos["top"])
+        or pos["top"] < 0
+        or not is_exact_finite_number(pos["windowSpan"])
+        or pos["windowSpan"] <= 0
+        or not is_exact_finite_number(pos["centerAt"])
+    ):
         _unreadable()
     view = av["view"]
     _object(view, _ACTUAL_GANTT_VIEW_KEYS, _ACTUAL_GANTT_VIEW_REQUIRED_KEYS)
-    if (view["mode"] not in ("machine", "operator", "batch")
-            or view["late"] not in ("all", "finishLate", "unclosed", "forecastLate")
-            or ("feedback" in view and view["feedback"] not in ("all", "reported", "unreported"))
-            or type(view["query"]) is not str or len(view["query"]) > 200
-            or any(type(view[key]) is not bool for key in ("onlySelected", "details", "chain"))
-            or type(view["collapsed"]) is not dict
-            or any(type(val) is not bool for val in view["collapsed"].values())):
+    if (
+        view["mode"] not in ("machine", "operator", "batch")
+        or view["late"] not in ("all", "finishLate", "unclosed", "forecastLate")
+        or ("feedback" in view and view["feedback"] not in ("all", "reported", "unreported"))
+        or type(view["query"]) is not str
+        or len(view["query"]) > 200
+        or any(type(view[key]) is not bool for key in ("onlySelected", "details", "chain"))
+        or type(view["collapsed"]) is not dict
+        or any(type(val) is not bool for val in view["collapsed"].values())
+    ):
         _unreadable()
 
 
@@ -659,15 +747,24 @@ def _fieldgantt_restore_context(context):
             _nonempty_text(raw["snapshot_ref"])
         if "query" in raw and (type(raw["query"]) is not str or len(raw["query"]) > 200):
             _unreadable()
-        if (context.get("plan_ref") is not None and raw.get("plan_ref") is not None
-                and raw["plan_ref"] != context["plan_ref"]):
+        if (
+            context.get("plan_ref") is not None
+            and raw.get("plan_ref") is not None
+            and raw["plan_ref"] != context["plan_ref"]
+        ):
             _unreadable()
         effective_plan_ref = raw["plan_ref"] if raw.get("plan_ref") is not None else context.get("plan_ref")
         if raw.get("baseline_ref") is not None and raw["baseline_ref"] != effective_plan_ref:
             _unreadable()
-        cohort = {key: raw[key] for key in ACTUAL_GANTT_COHORT_KEYS if key in raw and (key != "plan_ref" or raw[key] is not None)}
+        cohort = {
+            key: raw[key]
+            for key in ACTUAL_GANTT_COHORT_KEYS
+            if key in raw and (key != "plan_ref" or raw[key] is not None)
+        }
         if effective_plan_ref is None:
-            if cohort.get("task_ref") is not None or ("actual_view" not in context and context.get("task_ref") is not None):
+            if cohort.get("task_ref") is not None or (
+                "actual_view" not in context and context.get("task_ref") is not None
+            ):
                 _unreadable()
             # 跟随最新正式计划态没有固定 plan_ref，仍复用 ActualGanttScope.parse 对全部独立筛选字段做同口径校验。
             cohort["plan_ref"] = _FOLLOW_LATEST_PLACEHOLDER_REF
@@ -733,7 +830,12 @@ def _system_restore_context(context):
                     if "record_kind" in selection:
                         _unreadable()
                 elif selection.get("record_kind") not in (
-                        "backup_file", "restore_event", "backup_create_event", "backup_delete_event", "cleanup_event"):
+                    "backup_file",
+                    "restore_event",
+                    "backup_create_event",
+                    "backup_delete_event",
+                    "cleanup_event",
+                ):
                     _unreadable()
 
 
@@ -742,8 +844,10 @@ def _matches(when, context):
         return True
     if "has" in when:
         return any(key in context for key in when["has"])
-    return all(context.get(key) in expected if type(expected) is list else context.get(key) == expected
-               for key, expected in when["is"].items())
+    return all(
+        context.get(key) in expected if type(expected) is list else context.get(key) == expected
+        for key, expected in when["is"].items()
+    )
 
 
 def _restore_domain(view, variant_name, context):
@@ -789,8 +893,9 @@ def _select_restore_variant(view, context) -> Optional[str]:
     if not keys_conform(context, variant["required"], variant["fields"]):
         _invalid(_INCOMPLETE)
     keys = set(context)
-    if (any(key in keys and not set(others) <= keys for key, others in variant["requires"].items())
-            or any(key in keys and keys & set(others) for key, others in variant["excludes"].items())):
+    if any(key in keys and not set(others) <= keys for key, others in variant["requires"].items()) or any(
+        key in keys and keys & set(others) for key, others in variant["excludes"].items()
+    ):
         _invalid(_INCOMPLETE)
     return variant["name"]
 
@@ -828,8 +933,11 @@ def _context(view, context):
     if body:
         if view in ("analysis", "gantt", "delay"):
             if variant_name == "history":
-                _object(body, ("source", "history_topic", "decision_history_context", "history_query"),
-                        ("source", "history_topic", "decision_history_context"))
+                _object(
+                    body,
+                    ("source", "history_topic", "decision_history_context", "history_query"),
+                    ("source", "history_topic", "decision_history_context"),
+                )
             elif variant_name == "candidate":
                 _object(body, _URL_CANDIDATE_FIELDS)
             else:
@@ -863,7 +971,9 @@ def read_navigation(view: str, args: Any) -> Optional[Dict[str, Any]]:
         raw = _query_value(view, args)
         if raw is None:
             return None
-        value = load_strict_json(raw, on_malformed=_unreadable, on_duplicate=_duplicate_key, on_nonfinite=_nonfinite_number)
+        value = load_strict_json(
+            raw, on_malformed=_unreadable, on_duplicate=_duplicate_key, on_nonfinite=_nonfinite_number
+        )
         _object(value, ("version", "view", "context"), ("version", "view", "context"))
         if type(value["version"]) is not int or value["version"] != 1:
             _invalid("页面地址里的定位版本不支持，页面没有打开。请从侧栏重新进入。")

@@ -41,11 +41,17 @@ from .work_scope import is_standing_completion
 
 _ARRANGEMENT_INVALID = "试调保存的安排时间已损坏，不能继续核对或采用，正式计划没有改变。请从当前正式计划重新发起试调。"
 #: 原安排侧的角色由来源自己排成的区间来源定（``Schedule.basis_kind`` / 候选任务的保留原因）。
-_ORIGINAL_ROLES = {"planned": PLANNED, "execution_seed": COMPLETED_ACTUAL, "group_actual_derived": MERGED_EXTERNAL_ACTUAL}
-_ARCHIVED_PAUSED_BLOCKER_CODES = frozenset((
-    PAUSED_REMAINING_UNKNOWN_CODE,
-    "execution_anchor_unproven",
-))
+_ORIGINAL_ROLES = {
+    "planned": PLANNED,
+    "execution_seed": COMPLETED_ACTUAL,
+    "group_actual_derived": MERGED_EXTERNAL_ACTUAL,
+}
+_ARCHIVED_PAUSED_BLOCKER_CODES = frozenset(
+    (
+        PAUSED_REMAINING_UNKNOWN_CODE,
+        "execution_anchor_unproven",
+    )
+)
 
 
 def point_witness(span, arrangement, *, original) -> Optional[SchedulePointEvidence]:
@@ -83,8 +89,13 @@ def _completed_point_witness(origin, operation_ref, at, arrangement, execution) 
     try:
         quantity = point_work_quantity(op["piece_id"], batch_quantity, execution)
         return completed_point_evidence(
-            op["id"], op["setup_us"], op["unit_us"], quantity, at=at,
-            machine_id=arrangement["machine_id"], operator_id=arrangement["operator_id"],
+            op["id"],
+            op["setup_us"],
+            op["unit_us"],
+            quantity,
+            at=at,
+            machine_id=arrangement["machine_id"],
+            operator_id=arrangement["operator_id"],
         )
     except PointEventError:
         return None
@@ -163,7 +174,10 @@ def _fold_adjacent(refs: Iterable[Optional[str]]) -> Tuple[str, ...]:
 
 
 def _resource_sequence(
-    segments: Tuple[Segment, ...], resources: Tuple[Optional[str], Optional[str]], *, completed: bool,
+    segments: Tuple[Segment, ...],
+    resources: Tuple[Optional[str], Optional[str]],
+    *,
+    completed: bool,
 ) -> ResourceSequence:
     """The machines and operators one internal side's work runs on (``TrialSide.resource_sequence``). A valid whole
     completion (``completed``) runs on its positive report ``segments`` alone, and a pure point completion without one
@@ -200,8 +214,14 @@ def _original_side(row, span, witness, source) -> TrialSide:
         )
     history_segments, first_start = _source_execution_history(row, source)
     return TrialSide(
-        span, span[0] if first_start is None else first_start, role, planned_occupancy(span, arrangement), witness,
-        history_segments, (None, None), _resource_sequence(history_segments, resources, completed=False),
+        span,
+        span[0] if first_start is None else first_start,
+        role,
+        planned_occupancy(span, arrangement),
+        witness,
+        history_segments,
+        (None, None),
+        _resource_sequence(history_segments, resources, completed=False),
     )
 
 
@@ -285,10 +305,7 @@ def _settle_row(
         checked = (continuation_tail[2], continuation_tail[3])
     elif anchor is not None and anchor["basis"] == "merged_external_actuals" and merged_cycle is not None:
         role, interval, first_actual_start = MERGED_EXTERNAL_ACTUAL, merged_cycle, None
-    elif (
-        effective and internal
-        and execution["execution_state"] in ("started", "partial") and not paused_admitted
-    ):
+    elif effective and internal and execution["execution_state"] in ("started", "partial") and not paused_admitted:
         role, interval = WIP_UNPROVEN, curr_span
         history_segments, checked = stage.segments, stage.actual_resources
     else:
@@ -299,7 +316,8 @@ def _settle_row(
         # 建稿时按完工实绩固定、之后完工被撤销的行不再是点：只有没有建稿锚的普通预约按点工作签发见证。
         if zero_internal and anchor is None:
             witness = (
-                orig_witness if same_arrangement(current, original["arrangement"])
+                orig_witness
+                if same_arrangement(current, original["arrangement"])
                 else point_witness(curr_span, current, original=original)
             )
     valid_finish = _valid_confirmed_finish(stage)
@@ -319,7 +337,14 @@ def _settle_row(
     return TrialRowFacts(
         _original_side(row, orig_span, orig_witness, origin.source),
         TrialSide(
-            curr_span, cast(datetime, bounds.start), role, segments, witness, history_segments, checked, sequence,
+            curr_span,
+            cast(datetime, bounds.start),
+            role,
+            segments,
+            witness,
+            history_segments,
+            checked,
+            sequence,
         ),
         cast(datetime, bounds.finish),
         stage.execution,
@@ -404,8 +429,15 @@ def build_trial_intervals(
     """A draft check's rows settled once (``settle_trial_rows``) with their ``trial_intervals``."""
     return trial_intervals(
         settle_trial_rows(
-            rows, origin, reported=reported, cycles=cycles, standing=standing, current_spans=current_spans,
-            edited=edited, continuation_tails=continuation_tails, admitted_paused_ops=admitted_paused_ops,
+            rows,
+            origin,
+            reported=reported,
+            cycles=cycles,
+            standing=standing,
+            current_spans=current_spans,
+            edited=edited,
+            continuation_tails=continuation_tails,
+            admitted_paused_ops=admitted_paused_ops,
             pre_settled=pre_settled,
         )
     )
@@ -543,8 +575,7 @@ def _archived_admitted_paused_refs(
     return frozenset(
         row["operation_ref"]
         for row in candidates
-        if row["task_ref"] not in blocked_tasks
-        and row["original"]["batch"]["batch_id"] not in split_batches
+        if row["task_ref"] not in blocked_tasks and row["original"]["batch"]["batch_id"] not in split_batches
     )
 
 
@@ -564,7 +595,12 @@ def build_archived_trial_intervals(
     paused_refs = _archived_admitted_paused_refs(rows, saved, execution, active_refs)
     return trial_intervals(
         settle_archived_rows(
-            rows, origin, execution, active_refs=active_refs, merged_cycles=_archived_merged_cycles(saved),
-            continuation_tails=tails, admitted_paused_refs=paused_refs,
+            rows,
+            origin,
+            execution,
+            active_refs=active_refs,
+            merged_cycles=_archived_merged_cycles(saved),
+            continuation_tails=tails,
+            admitted_paused_refs=paused_refs,
         )
     )

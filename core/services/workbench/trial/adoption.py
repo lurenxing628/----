@@ -119,12 +119,19 @@ def _prepare_trial_adoption(
 
 def _write_trial_adoption_in_tx(conn, prepared: _PreparedTrialAdoption) -> WorkbenchCommandOutcome:
     written = write_official_plan_in_tx(conn, prepared.plan)
-    plan = {**written.official_plan, "source_scenario_ref": prepared.scenario_ref,
-            "source_draft_ref": prepared.draft_ref}
+    plan = {
+        **written.official_plan,
+        "source_scenario_ref": prepared.scenario_ref,
+        "source_draft_ref": prepared.draft_ref,
+    }
     return WorkbenchCommandOutcome(
         "committed",
-        {"scenario_ref": prepared.scenario_ref, "draft_ref": prepared.draft_ref, "official_plan": plan,
-         "row_count": written.row_count},
+        {
+            "scenario_ref": prepared.scenario_ref,
+            "draft_ref": prepared.draft_ref,
+            "official_plan": plan,
+            "row_count": written.row_count,
+        },
         after_receipt=lambda receipt_ref, committed_at_utc: record_adoption_entry(
             conn,
             request_key=prepared.request_key,
@@ -153,10 +160,16 @@ class WorkbenchTrialAdoptionService(AdoptionCommandHost):
         try:
             evidence = self._prepare_preview(scenario_ref, validate_trial_adoption_preview)
         except TrialAdoptionBlocked as exc:
-            return {"scenario_ref": scenario_ref,
-                    "validation": {"status": "blocked", "can_adopt": False, "issues": exc.issues},
-                    "write_context": {"write_token": None, "expires_at": None,
-                        "capabilities": {ADOPT_ACTION: False}, "blocked_reasons": exc.issues}}
+            return {
+                "scenario_ref": scenario_ref,
+                "validation": {"status": "blocked", "can_adopt": False, "issues": exc.issues},
+                "write_context": {
+                    "write_token": None,
+                    "expires_at": None,
+                    "capabilities": {ADOPT_ACTION: False},
+                    "blocked_reasons": exc.issues,
+                },
+            }
         return {
             "scenario_ref": scenario_ref,
             "draft_ref": evidence.draft_ref,
@@ -375,7 +388,10 @@ class WorkbenchTrialSaveAndAdoptService(AdoptionCommandHost):
             scenario_ref = new_ref()
             with adoption_error_boundary():
                 loaded = _load_draft_save_and_adopt(
-                    self.conn, draft_ref, clock=self.clock, expected_revision=None,
+                    self.conn,
+                    draft_ref,
+                    clock=self.clock,
+                    expected_revision=None,
                     confirm_snapshot=ticket.confirm_snapshot,
                 )
                 prepared = _prepare_draft_save_and_adopt(loaded, scenario_ref=scenario_ref, name=intent["name"])

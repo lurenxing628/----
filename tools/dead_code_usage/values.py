@@ -10,6 +10,7 @@
 拓宽之前已经读出并传走的元素不会撤回。求解按稳定次序进行（``solver``），同一份代码的结果固定；
 一处改动可能改变共用通用 helper 的函数里拓宽发生的先后，让它们的证据增减。
 """
+
 from __future__ import annotations
 
 import functools
@@ -122,7 +123,20 @@ class ManySites:
 
 
 Value = Union[
-    Inst, ClassObj, Func, Method, ModuleRef, ExternalRef, ExternalInst, SeqT, MapT, Tup, Site, SuperV, CallableT, ManySites,
+    Inst,
+    ClassObj,
+    Func,
+    Method,
+    ModuleRef,
+    ExternalRef,
+    ExternalInst,
+    SeqT,
+    MapT,
+    Tup,
+    Site,
+    SuperV,
+    CallableT,
+    ManySites,
 ]
 Values = FrozenSet[Value]
 EMPTY: Values = frozenset()

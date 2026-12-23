@@ -37,36 +37,36 @@ from .production_report_validation import excel_supplement_target
 
 # 一行报工自己填写的内容。判断新报工行是否为空白行只看这四项与备注；
 # 只填了备注的行也要导入，带原报工编号时给那条报工补备注。
-_FILLED_FIELDS = ACTUAL_DATA_FIELDS + ('remark',)
+_FILLED_FIELDS = ACTUAL_DATA_FIELDS + ("remark",)
 
 #: 问题清单里报工冲突的定位列：一条冲突关联几道工序就展开几行。
-ISSUE_LOCATORS = ('关联批次', '关联工序', '分件', '正式计划版本', '计划开始', '计划结束', '冲突说明')
+ISSUE_LOCATORS = ("关联批次", "关联工序", "分件", "正式计划版本", "计划开始", "计划结束", "冲突说明")
 
 _DELTA_FIELDS = (
-    ('completed_quantity', '数量'),
-    ('actual_start', '实际开工'),
-    ('actual_end', '本次实际完工'),
-    ('effective_processing_hours', '有效工时'),
-    ('actual_machine_ref', '实际设备'),
-    ('actual_operator_ref', '实际人员'),
-    ('remark', '备注'),
+    ("completed_quantity", "数量"),
+    ("actual_start", "实际开工"),
+    ("actual_end", "本次实际完工"),
+    ("effective_processing_hours", "有效工时"),
+    ("actual_machine_ref", "实际设备"),
+    ("actual_operator_ref", "实际人员"),
+    ("remark", "备注"),
 )
 _DELTA_STATUS_SUMMARY = {
-    'unchanged': '与已有报工一致，不重复写入',
-    'blank': '未填写实际报工内容，忽略',
-    'rejected': '校验未通过，不写入',
-    'pending': '整批存在其他问题，尚未完成写入判定',
+    "unchanged": "与已有报工一致，不重复写入",
+    "blank": "未填写实际报工内容，忽略",
+    "rejected": "校验未通过，不写入",
+    "pending": "整批存在其他问题，尚未完成写入判定",
 }
 
 
 def _format_delta_value(field: str, value: Any, resource_display: Mapping[str, str]) -> str:
-    if field == 'completed_quantity':
+    if field == "completed_quantity":
         return number_text(value)
-    if field == 'effective_processing_hours':
-        return number_text(value) + ' 小时'
-    if field in ('actual_start', 'actual_end'):
+    if field == "effective_processing_hours":
+        return number_text(value) + " 小时"
+    if field in ("actual_start", "actual_end"):
         return cast(str, local_time_text(value))
-    if field in ('actual_machine_ref', 'actual_operator_ref'):
+    if field in ("actual_machine_ref", "actual_operator_ref"):
         return resource_display[value]
     return str(value)
 
@@ -77,23 +77,23 @@ def _build_row_delta(
     resource_display: Mapping[str, str],
 ) -> Dict[str, Any]:
     """将预检路径产出的单行真实写入差量转为前端与接口共用的结构化差量摘要。"""
-    if result in ('create', 'supplement'):
+    if result in ("create", "supplement"):
         fields = [
             {
-                'field': key,
-                'label': label,
-                'value': _format_delta_value(key, raw_delta[key], resource_display),
+                "field": key,
+                "label": label,
+                "value": _format_delta_value(key, raw_delta[key], resource_display),
             }
             for key, label in _DELTA_FIELDS
             if key in raw_delta
         ]
-        prefix = '写入：' if result == 'create' else '补齐：'
-        return {'fields': fields, 'summary': prefix + '；'.join(f"{item['label']} {item['value']}" for item in fields)}
-    return {'fields': [], 'summary': _DELTA_STATUS_SUMMARY[result]}
+        prefix = "写入：" if result == "create" else "补齐："
+        return {"fields": fields, "summary": prefix + "；".join(f"{item['label']} {item['value']}" for item in fields)}
+    return {"fields": [], "summary": _DELTA_STATUS_SUMMARY[result]}
 
 
 def _generated_blank_report_no(source_ref: str, row_number: int) -> str:
-    return 'BG-X-' + source_ref + '-' + str(row_number)
+    return "BG-X-" + source_ref + "-" + str(row_number)
 
 
 @dataclass(frozen=True)
@@ -147,7 +147,7 @@ class FilePreviewReads:
     read: Optional[ReadReportFileBatch]
 
 
-_CONFIRM_STALE = '预检之后报工记录有变化，报工还没有写入。请点「重新预检」。'
+_CONFIRM_STALE = "预检之后报工记录有变化，报工还没有写入。请点「重新预检」。"
 
 
 @contextmanager
@@ -158,7 +158,7 @@ def _row_rejections_stale() -> Iterator[None]:
     except WorkbenchCommandRejected as exc:
         if exc.row_number is None:
             raise
-        raise WorkbenchCommandRejected('stale_write', _CONFIRM_STALE) from exc
+        raise WorkbenchCommandRejected("stale_write", _CONFIRM_STALE) from exc
 
 
 def _content_numbers(
@@ -174,7 +174,7 @@ def _content_numbers(
         all_matches = content_indexes[operation_ref].get(content_key, ())
         claimed = claimed_by_operation.get(operation_ref, ())
         if not any(no not in claimed for no in all_matches):
-            resolved[(operation_ref, content_key)] = 'new'
+            resolved[(operation_ref, content_key)] = "new"
         elif len(all_matches) == 1 and count == 1:
             resolved[(operation_ref, content_key)] = all_matches[0]
         else:
@@ -184,20 +184,30 @@ def _content_numbers(
 
 def _issue_location(conflict) -> Tuple[Any, ...]:
     """台账核对报的一条冲突在问题清单里的定位（``ISSUE_LOCATORS``）；关联工序在当前正式计划里没有安排时版本与计划时段留空。"""
-    plan = conflict['plan']
-    arrangement = (None, None, None) if plan is None else (
-        plan['version'], local_time_text(plan['start']), local_time_text(plan['end']))
-    return (conflict['batch_id'], conflict['operation_label'], conflict['piece_id']) + arrangement + (conflict['message'],)
+    plan = conflict["plan"]
+    arrangement = (
+        (None, None, None)
+        if plan is None
+        else (plan["version"], local_time_text(plan["start"]), local_time_text(plan["end"]))
+    )
+    return (
+        (conflict["batch_id"], conflict["operation_label"], conflict["piece_id"]) + arrangement + (conflict["message"],)
+    )
 
 
 def report_issues(rows: List[Dict[str, Any]]) -> Tuple[ImportIssue, ...]:
     """这次预检的全部行问题，按 Excel 行号写进问题清单；编号列写这一行的报工编号（报工编号格本身读不出时留空）。
     只有台账核对报的冲突带定位，每道关联工序展开一行；解码与身份核对的问题没有 ``conflicts``，写一行、定位列留空。"""
     return tuple(
-        ImportIssue(row['row'], row['values'].get('report_no') or None, '拒绝', error['message'],
-                    tuple(_issue_location(conflict) for conflict in error.get('conflicts', ())))
+        ImportIssue(
+            row["row"],
+            row["values"].get("report_no") or None,
+            "拒绝",
+            error["message"],
+            tuple(_issue_location(conflict) for conflict in error.get("conflicts", ())),
+        )
         for row in rows
-        for error in row['errors']
+        for error in row["errors"]
     )
 
 
@@ -230,14 +240,14 @@ class FieldReportFileService:
         pending: List[Tuple[Dict[str, Any], str, bool]] = []
         claimed_by_filled: Set[str] = set()
         for row in rows:
-            if row['errors']:
-                row['result'] = 'rejected'
+            if row["errors"]:
+                row["result"] = "rejected"
                 continue
-            value = row['values']
-            number = value['report_no']
-            has_filled = any(value[key] not in (None, '') for key in _FILLED_FIELDS)
+            value = row["values"]
+            number = value["report_no"]
+            has_filled = any(value[key] not in (None, "") for key in _FILLED_FIELDS)
             if not has_filled and not number:
-                row['result'] = 'blank'
+                row["result"] = "blank"
                 continue
             if has_filled:
                 if number:
@@ -250,18 +260,16 @@ class FieldReportFileService:
             number for _, number, is_unfilled in pending if is_unfilled and number not in claimed_by_filled
         }
         filled_query_numbers = {
-            number if number else _generated_blank_report_no(source_ref, row['row'])
+            number if number else _generated_blank_report_no(source_ref, row["row"])
             for row, number, is_unfilled in pending
             if not is_unfilled
         }
-        persisted_by_number = self.execution_repo.report_headers(
-            filled_query_numbers | unclaimed_unfilled_numbers
-        )
+        persisted_by_number = self.execution_repo.report_headers(filled_query_numbers | unclaimed_unfilled_numbers)
         if unclaimed_unfilled_numbers:
             active: List[Tuple[Dict[str, Any], str]] = []
             for row, number, is_unfilled in pending:
                 if is_unfilled and number not in claimed_by_filled and number not in persisted_by_number:
-                    row['result'] = 'blank'
+                    row["result"] = "blank"
                     continue
                 active.append((row, number))
         else:
@@ -271,7 +279,7 @@ class FieldReportFileService:
         seen_refs: Set[str] = set()
         blank_number_task_refs: Set[str] = set()
         for row, number in active:
-            task_ref = row['values']['task_ref']
+            task_ref = row["values"]["task_ref"]
             if task_ref:
                 if task_ref not in seen_refs:
                     seen_refs.add(task_ref)
@@ -307,26 +315,26 @@ class FieldReportFileService:
             for index, value in ((codes, code), (labels, label)):
                 if value:
                     index.setdefault((row["kind"], value), set()).add(row["ref"])
-        return {'codes': codes, 'labels': labels}
+        return {"codes": codes, "labels": labels}
 
     @staticmethod
     def _resource(index, kind, value):
         if not value:
             return None
-        options = index['codes'].get((kind, value)) or index['labels'].get((kind, value), set())
+        options = index["codes"].get((kind, value)) or index["labels"].get((kind, value), set())
         if not options:
-            label = '设备' if kind == 'machine' else '人员'
+            label = "设备" if kind == "machine" else "人员"
             raise WorkbenchCommandRejected(
-                'invalid_input',
-                f'填的实际{label}“{value}”在系统里找不到。请先到「{MAINTENANCE_ENTRY_PATHS[kind]}」核对或维护后再导入。',
+                "invalid_input",
+                f"填的实际{label}“{value}”在系统里找不到。请先到「{MAINTENANCE_ENTRY_PATHS[kind]}」核对或维护后再导入。",
                 422,
             )
         if len(options) > 1:
-            label = '设备' if kind == 'machine' else '人员'
-            code_label = '设备编号' if kind == 'machine' else '工号'
+            label = "设备" if kind == "machine" else "人员"
+            code_label = "设备编号" if kind == "machine" else "工号"
             raise WorkbenchCommandRejected(
-                'invalid_input',
-                f'填的实际{label}“{value}”有重名分不清。请改填唯一{code_label}，或先到「{MAINTENANCE_ENTRY_PATHS[kind]}」核对。',
+                "invalid_input",
+                f"填的实际{label}“{value}”有重名分不清。请改填唯一{code_label}，或先到「{MAINTENANCE_ENTRY_PATHS[kind]}」核对。",
                 422,
             )
         return next(iter(options))
@@ -349,10 +357,10 @@ class FieldReportFileService:
             try:
                 operation_ref = source_operation(row, targets.sources)
             except WorkbenchCommandRejected as exc:
-                row['result'] = 'rejected'
-                row['errors'].append({'row': row['row'], 'message': str(exc), 'code': exc.code})
+                row["result"] = "rejected"
+                row["errors"].append({"row": row["row"], "message": str(exc), "code": exc.code})
                 continue
-            task_ref = targets.current_tasks.get(operation_ref, row['values']['task_ref'])
+            task_ref = targets.current_tasks.get(operation_ref, row["values"]["task_ref"])
             matched.append((row, task_ref, operation_ref, number))
             if not number and operation_ref not in content_indexes:
                 by_content, generated_headers = targets.content_indexes[operation_ref]
@@ -369,14 +377,14 @@ class FieldReportFileService:
                 try:
                     supplement_ref = excel_supplement_target(persisted_by_number.get(number), operation_ref)
                 except WorkbenchCommandRejected as exc:
-                    row['result'] = 'rejected'
-                    row['errors'].append({'row': row['row'], 'message': str(exc), 'code': exc.code})
+                    row["result"] = "rejected"
+                    row["errors"].append({"row": row["row"], "message": str(exc), "code": exc.code})
                     continue
-            value = row['values']
-            if value['machine_label']:
-                machine_terms.add(value['machine_label'])
-            if value['operator_label']:
-                operator_terms.add(value['operator_label'])
+            value = row["values"]
+            if value["machine_label"]:
+                machine_terms.add(value["machine_label"])
+            if value["operator_label"]:
+                operator_terms.add(value["operator_label"])
             valid_matched.append((row, task_ref, operation_ref, value, number, supplement_ref))
 
         resources = (
@@ -389,16 +397,16 @@ class FieldReportFileService:
         blank_counts: Counter = Counter()
         for row, task_ref, operation_ref, value, number, supplement_ref in valid_matched:
             try:
-                payload = {key: value[key] for key in _FILLED_FIELDS if value[key] not in (None, '')}
-                for kind in ('machine', 'operator'):
-                    selected = self._resource(resources, kind, value[kind + '_label'])
+                payload = {key: value[key] for key in _FILLED_FIELDS if value[key] not in (None, "")}
+                for kind in ("machine", "operator"):
+                    selected = self._resource(resources, kind, value[kind + "_label"])
                     if selected is not None:
-                        payload['actual_' + kind + '_ref'] = selected
+                        payload["actual_" + kind + "_ref"] = selected
             except WorkbenchCommandRejected as exc:
-                row['result'] = 'rejected'
-                row['errors'].append({'row': row['row'], 'message': str(exc), 'code': exc.code})
+                row["result"] = "rejected"
+                row["errors"].append({"row": row["row"], "message": str(exc), "code": exc.code})
                 continue
-            payload['source'] = 'excel'
+            payload["source"] = "excel"
             if number:
                 claimed_by_operation[operation_ref].add(number)
                 candidates.append((row, task_ref, operation_ref, payload, number, None, supplement_ref))
@@ -432,22 +440,27 @@ class FieldReportFileService:
         for row, task_ref, operation_ref, payload, fixed_no, content_key, supplement_ref in candidates:
             if fixed_no is None:
                 fixed_no = resolved[(operation_ref, content_key)]
-                if fixed_no == 'new':
-                    fixed_no = _generated_blank_report_no(classified.source_ref, row['row'])
+                if fixed_no == "new":
+                    fixed_no = _generated_blank_report_no(classified.source_ref, row["row"])
                     generated_report_nos.add(fixed_no)
                 elif fixed_no is None:
-                    row['result'] = 'rejected'
-                    row['errors'].append({'row': row['row'], 'message': '内容相同的导入报工无法唯一对应，请填写原报工编号。',
-                                          'code': 'invalid_input'})
+                    row["result"] = "rejected"
+                    row["errors"].append(
+                        {
+                            "row": row["row"],
+                            "message": "内容相同的导入报工无法唯一对应，请填写原报工编号。",
+                            "code": "invalid_input",
+                        }
+                    )
                     continue
                 else:
-                    supplement_ref = persisted_by_number[fixed_no]['report_ref']
-            payload['report_no'] = fixed_no
-            items.append({'action': 'create', 'ref': task_ref, 'payload': payload})
+                    supplement_ref = persisted_by_number[fixed_no]["report_ref"]
+            payload["report_no"] = fixed_no
+            items.append({"action": "create", "ref": task_ref, "payload": payload})
             task_operation_refs[task_ref] = operation_ref
             if preview is not None:
-                preview.positions.append(row['row'])
-                row['result'] = 'pending'
+                preview.positions.append(row["row"])
+                row["result"] = "pending"
             supplement_targets.append(supplement_ref)
         preloaded = PreloadedReportTargets(
             by_number=persisted_by_number,
@@ -461,8 +474,9 @@ class FieldReportFileService:
             generated_report_nos=generated_report_nos,
         )
 
-    def _read_batch(self, ledger_scope, classified: ClassifiedReportRows, targets: FieldFileTargets,
-                    prepared: PreparedReportItems) -> ReadReportFileBatch:
+    def _read_batch(
+        self, ledger_scope, classified: ClassifiedReportRows, targets: FieldFileTargets, prepared: PreparedReportItems
+    ) -> ReadReportFileBatch:
         return self.production.read_file_batch(
             ledger_scope,
             prepared.items,
@@ -484,7 +498,7 @@ class FieldReportFileService:
         presentation = PreviewPresentation()
         prepared = self._items_from_classified(targets, classified, preview=presentation)
         read = None
-        if prepared.items and not any(row['errors'] for row in prepared.rows):
+        if prepared.items and not any(row["errors"] for row in prepared.rows):
             try:
                 read = self._read_batch(ledger_scope, classified, targets, prepared)
             except WorkbenchCommandRejected as exc:
@@ -506,24 +520,33 @@ class FieldReportFileService:
                 if exc.row_number is None:
                     raise
                 self._preview_error(exc, rows, presentation.positions)
-        rejected = sum(bool(row['errors']) for row in rows)
-        summary = {'total': len(rows), 'blank': sum(row['result'] == 'blank' for row in rows), 'rejected': rejected,
-                   'changed': check['changed'] if check else 0, 'unchanged': check['unchanged'] if check else 0}
+        rejected = sum(bool(row["errors"]) for row in rows)
+        summary = {
+            "total": len(rows),
+            "blank": sum(row["result"] == "blank" for row in rows),
+            "rejected": rejected,
+            "changed": check["changed"] if check else 0,
+            "unchanged": check["unchanged"] if check else 0,
+        }
         public = [
             {
-                'row': row['row'],
-                'result': row['result'],
-                'delta': _build_row_delta(
-                    row['result'],
-                    deltas_by_row[row['row']] if row['result'] in ('create', 'supplement') else {},
+                "row": row["row"],
+                "result": row["result"],
+                "delta": _build_row_delta(
+                    row["result"],
+                    deltas_by_row[row["row"]] if row["result"] in ("create", "supplement") else {},
                     presentation.resource_display,
                 ),
-                'errors': row['errors'],
+                "errors": row["errors"],
             }
             for row in rows
         ]
-        return {'rows': public, 'summary': summary, 'can_confirm': not rejected and bool(reads.prepared.items),
-                'actual_source_ref': reads.classified.source_ref}
+        return {
+            "rows": public,
+            "summary": summary,
+            "can_confirm": not rejected and bool(reads.prepared.items),
+            "actual_source_ref": reads.classified.source_ref,
+        }
 
     def read_confirm(
         self,
@@ -533,8 +556,8 @@ class FieldReportFileService:
     ) -> ReadReportFileBatch:
         """文件确认路径，在读快照内：共用行准入并读齐这批报工核对要读的事实，不构造资源展示名与 Excel positions。"""
         prepared = self._items_from_classified(targets, classified)
-        if any(row['errors'] for row in prepared.rows) or not prepared.items:
-            raise WorkbenchCommandRejected('stale_write', _CONFIRM_STALE)
+        if any(row["errors"] for row in prepared.rows) or not prepared.items:
+            raise WorkbenchCommandRejected("stale_write", _CONFIRM_STALE)
         with _row_rejections_stale():
             return self._read_batch(ledger_scope, classified, targets, prepared)
 
@@ -551,56 +574,56 @@ class FieldReportFileService:
         mapped = dict(zip(positions, checked))
         deltas_by_row: Dict[int, Dict[str, Any]] = {}
         for row in rows:
-            if row['row'] in mapped:
-                item = mapped[row['row']]
-                row['result'] = item['result'] if item['result'] == 'unchanged' else item['action']
-                if item['result'] == 'committed':
-                    deltas_by_row[row['row']] = deltas_by_rev[item['revision_ref']]
-        return {'changed': changed, 'unchanged': len(checked) - changed}, deltas_by_row
+            if row["row"] in mapped:
+                item = mapped[row["row"]]
+                row["result"] = item["result"] if item["result"] == "unchanged" else item["action"]
+                if item["result"] == "committed":
+                    deltas_by_row[row["row"]] = deltas_by_rev[item["revision_ref"]]
+        return {"changed": changed, "unchanged": len(checked) - changed}, deltas_by_row
 
     @staticmethod
     def _preview_error(exc, rows, positions):
         """把落在第 ``exc.row_number`` 条报工上的拒绝挂到它的 Excel 行。"""
         original = positions[exc.row_number - 1]
-        target = next(row for row in rows if row['row'] == original)
-        target['result'] = 'rejected'
-        target['errors'].append({'row': original, 'message': str(exc), 'code': exc.code, 'conflicts': exc.conflicts})
+        target = next(row for row in rows if row["row"] == original)
+        target["result"] = "rejected"
+        target["errors"].append({"row": original, "message": str(exc), "code": exc.code, "conflicts": exc.conflicts})
 
     @staticmethod
     def _export_row(report: Optional[ProductionReport], task, codes):
         # 计划设备、计划人员统一写在末尾只读参考列供核对；新开的空白模板行「实际设备」「实际人员」默认留空，
         # 已有报工（含模板带出的未补齐报工与导出）一律带真实已存的实际设备、实际人员。
         planned = {
-            'planned_machine_label': codes.get(task['planned_machine_ref']),
-            'planned_operator_label': codes.get(task['planned_operator_ref']),
+            "planned_machine_label": codes.get(task["planned_machine_ref"]),
+            "planned_operator_label": codes.get(task["planned_operator_ref"]),
         }
         if report is None:
             return {
-                'report_no': 'BG-T-' + uuid.uuid4().hex,
-                'batch_id': task['batch_id'],
-                'operation_label': task['operation_label'],
-                'completed_quantity': None,
-                'actual_start': None,
-                'actual_end': None,
-                'effective_processing_hours': None,
-                'machine_label': None,
-                'operator_label': None,
-                'remark': '',
+                "report_no": "BG-T-" + uuid.uuid4().hex,
+                "batch_id": task["batch_id"],
+                "operation_label": task["operation_label"],
+                "completed_quantity": None,
+                "actual_start": None,
+                "actual_end": None,
+                "effective_processing_hours": None,
+                "machine_label": None,
+                "operator_label": None,
+                "remark": "",
                 **identity_values(task),
                 **planned,
             }
         return {
-            'report_no': report.report_no,
-            'batch_id': task['batch_id'],
-            'operation_label': task['operation_label'],
-            'completed_quantity': report.completed_quantity,
+            "report_no": report.report_no,
+            "batch_id": task["batch_id"],
+            "operation_label": task["operation_label"],
+            "completed_quantity": report.completed_quantity,
             # 回导按解析后的时刻比较（空格与 T 都认，解析成同一个已存值），所以写成和页面一样的空格写法原样导回仍是“未改”。
-            'actual_start': local_time_text(report.actual_start),
-            'actual_end': local_time_text(report.actual_end),
-            'effective_processing_hours': report.effective_processing_hours,
-            'machine_label': codes.get(report.actual_machine_ref),
-            'operator_label': codes.get(report.actual_operator_ref),
-            'remark': report.remark,
+            "actual_start": local_time_text(report.actual_start),
+            "actual_end": local_time_text(report.actual_end),
+            "effective_processing_hours": report.effective_processing_hours,
+            "machine_label": codes.get(report.actual_machine_ref),
+            "operator_label": codes.get(report.actual_operator_ref),
+            "remark": report.remark,
             **identity_values(task),
             **planned,
         }
@@ -610,23 +633,41 @@ class FieldReportFileService:
         if template:
             rows = [
                 FieldReportFileService._export_row(report, task, resource_codes)
-                for task in cohort['tasks']
-                for report in task['template_reports']
+                for task in cohort["tasks"]
+                for report in task["template_reports"]
             ]
             return encode_reports(rows, summaries=(), metadata=()), len(rows)
         rows = []
-        summaries: List[List[Optional[Union[str, int, float]]]] = [['批次号', '工序', '应做数量', '累计完成', '剩余数量', '工序状态', '完成依据', '资料完整性']]
-        metadata: List[List[Optional[Union[str, int, float]]]] = [['报工编号', '录入时间', '报工来源', '补齐及更正次数']]
-        for task in cohort['tasks']:
-            p = task['execution']
-            summaries.append([task['batch_id'], task['operation_label'], p.target_quantity, p.known_completed_quantity,
-                              p.remaining_quantity, EXECUTION_STATE_TEXT[p.execution_state],
-                              None if p.completion_basis is None else COMPLETION_BASIS_TEXT[p.completion_basis],
-                              DATA_QUALITY_TEXT[p.data_quality]])
+        summaries: List[List[Optional[Union[str, int, float]]]] = [
+            ["批次号", "工序", "应做数量", "累计完成", "剩余数量", "工序状态", "完成依据", "资料完整性"]
+        ]
+        metadata: List[List[Optional[Union[str, int, float]]]] = [
+            ["报工编号", "录入时间", "报工来源", "补齐及更正次数"]
+        ]
+        for task in cohort["tasks"]:
+            p = task["execution"]
+            summaries.append(
+                [
+                    task["batch_id"],
+                    task["operation_label"],
+                    p.target_quantity,
+                    p.known_completed_quantity,
+                    p.remaining_quantity,
+                    EXECUTION_STATE_TEXT[p.execution_state],
+                    None if p.completion_basis is None else COMPLETION_BASIS_TEXT[p.completion_basis],
+                    DATA_QUALITY_TEXT[p.data_quality],
+                ]
+            )
             rows.extend(FieldReportFileService._export_row(report, task, resource_codes) for report in p.reports)
             for report in p.reports:
                 corrections = report.revision_count - 1
-                metadata.append([report.report_no, local_time_text(report.recorded_at),
-                                 REPORT_SOURCE_LABELS[report.source], corrections])
+                metadata.append(
+                    [
+                        report.report_no,
+                        local_time_text(report.recorded_at),
+                        REPORT_SOURCE_LABELS[report.source],
+                        corrections,
+                    ]
+                )
         # 模板和导出都带说明表，两者的差别只剩要不要另外附汇总与录入信息。
         return encode_reports(rows, summaries=summaries, metadata=metadata), len(rows)

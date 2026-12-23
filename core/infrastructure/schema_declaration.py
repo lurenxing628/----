@@ -67,18 +67,14 @@ def _parse_schema(
     conn = sqlite3.connect(":memory:")
     try:
         conn.executescript(schema_sql)
-        names = [
-            row[0]
-            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY rowid")
-        ]
+        names = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY rowid")]
         tables: Dict[str, DeclaredTable] = {}
         capture_tables: Dict[str, DeclaredCaptureTable] = {}
         for name in names:
             info = conn.execute("PRAGMA table_info(" + _quoted(name) + ")").fetchall()
             columns = tuple(row[1] for row in info)
             projection = ",".join(
-                "+" + _quoted(column) + ' AS "wb_raw_' + str(index) + '"'
-                for index, column in enumerate(columns)
+                "+" + _quoted(column) + ' AS "wb_raw_' + str(index) + '"' for index, column in enumerate(columns)
             )
             capture_tables[name] = DeclaredCaptureTable(columns, projection)
             if not name.startswith("sqlite_"):

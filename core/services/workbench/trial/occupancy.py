@@ -69,7 +69,11 @@ def reported_projection(
     timeline = execution_report_timeline(projection)
     confirmed_finish = actual_period(projection)[1] if projection.execution_state == "complete" else None
     return ReportedExecution(
-        snapshot, timeline, _timeline_segments(timeline), confirmed_finish, timeline.first_actual_start,
+        snapshot,
+        timeline,
+        _timeline_segments(timeline),
+        confirmed_finish,
+        timeline.first_actual_start,
         timeline.actual_resources,
     )
 

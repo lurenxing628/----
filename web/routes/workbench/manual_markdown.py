@@ -30,10 +30,13 @@ def _cells(line):
 
 
 def _table_html(rows):
-    head = "".join("<th scope=\"col\">" + _inline(cell) + "</th>" for cell in _cells(rows[0]))
-    body = "".join("<tr>" + "".join("<td>" + _inline(cell) + "</td>" for cell in _cells(row)) + "</tr>"
-                   for row in rows[2:])
-    return "<div class=\"manual-table\"><table><thead><tr>" + head + "</tr></thead><tbody>" + body + "</tbody></table></div>"
+    head = "".join('<th scope="col">' + _inline(cell) + "</th>" for cell in _cells(rows[0]))
+    body = "".join(
+        "<tr>" + "".join("<td>" + _inline(cell) + "</td>" for cell in _cells(row)) + "</tr>" for row in rows[2:]
+    )
+    return (
+        '<div class="manual-table"><table><thead><tr>' + head + "</tr></thead><tbody>" + body + "</tbody></table></div>"
+    )
 
 
 def _list_html(lines, start, pattern, tag):
@@ -49,8 +52,14 @@ def _list_html(lines, start, pattern, tag):
 
 def _block_start(lines, index):
     line = lines[index]
-    return bool(_table_start(lines, index) or _BULLET.match(line) or _ORDERED.match(line)
-                or _QUOTE.match(line) or _THEMATIC.match(line) or line.strip().startswith(_FENCE))
+    return bool(
+        _table_start(lines, index)
+        or _BULLET.match(line)
+        or _ORDERED.match(line)
+        or _QUOTE.match(line)
+        or _THEMATIC.match(line)
+        or line.strip().startswith(_FENCE)
+    )
 
 
 def _fence_html(lines, index):
@@ -59,7 +68,7 @@ def _fence_html(lines, index):
     while index < len(lines) and not lines[index].strip().startswith(_FENCE):
         code.append(lines[index])
         index += 1
-    return "<pre class=\"manual-code\"><code>" + html.escape("\n".join(code)) + "</code></pre>", index + 1
+    return '<pre class="manual-code"><code>' + html.escape("\n".join(code)) + "</code></pre>", index + 1
 
 
 def _table_start(lines, index):

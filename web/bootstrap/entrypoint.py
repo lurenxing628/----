@@ -213,13 +213,13 @@ def app_main(
         try:
             app = deps.create_host(runtime_dir)
         except Exception as e:
-            public_message = (
-                str(e)
-                if isinstance(e, SchemaVersionMismatchError)
-                else PUBLIC_LAUNCH_ERROR_MESSAGE
-            )
+            public_message = str(e) if isinstance(e, SchemaVersionMismatchError) else PUBLIC_LAUNCH_ERROR_MESSAGE
             write_launch_error(
-                None, "应用启动失败：%s", e, state_dir=prelaunch_log_dir, runtime_dir=runtime_dir,
+                None,
+                "应用启动失败：%s",
+                e,
+                state_dir=prelaunch_log_dir,
+                runtime_dir=runtime_dir,
                 public_message=public_message,
             )
             return 14
@@ -271,14 +271,17 @@ def _serve_created_app(
             )
         except Exception as exc:
             write_launch_error(
-                app.logger, "排产运行恢复检查失败：%s", exc, state_dir=prelaunch_log_dir, runtime_dir=runtime_dir,
+                app.logger,
+                "排产运行恢复检查失败：%s",
+                exc,
+                state_dir=prelaunch_log_dir,
+                runtime_dir=runtime_dir,
                 public_message=PUBLIC_LAUNCH_ERROR_MESSAGE,
             )
             return 14
 
         use_reloader = (
-            deps.should_use_runtime_reloader(debug)
-            and app.config.get("WORKBENCH_RUN_RUNTIME_REASON") != RECOVERY
+            deps.should_use_runtime_reloader(debug) and app.config.get("WORKBENCH_RUN_RUNTIME_REASON") != RECOVERY
         )
         raw_host = os.environ.get("APS_HOST")
         requested_host = deps.pick_bind_host(raw_host, logger=app.logger)
@@ -289,7 +292,11 @@ def _serve_created_app(
             host, port = prepared_server.server_address[:2]
         except Exception as exc:
             write_launch_error(
-                app.logger, "监听端口绑定失败：%s", exc, state_dir=prelaunch_log_dir, runtime_dir=runtime_dir,
+                app.logger,
+                "监听端口绑定失败：%s",
+                exc,
+                state_dir=prelaunch_log_dir,
+                runtime_dir=runtime_dir,
                 public_message=PUBLIC_LAUNCH_ERROR_MESSAGE,
             )
             return 16
@@ -438,7 +445,11 @@ def _publish_runtime_contract(
         lock_state["contract"] = publication["payload"]
     except Exception as e:
         write_launch_error(
-            app.logger, "写入运行时契约失败：%s", e, state_dir=app.config["LOG_DIR"], runtime_dir=runtime_dir,
+            app.logger,
+            "写入运行时契约失败：%s",
+            e,
+            state_dir=app.config["LOG_DIR"],
+            runtime_dir=runtime_dir,
             public_message=PUBLIC_LAUNCH_ERROR_MESSAGE,
         )
         return 15

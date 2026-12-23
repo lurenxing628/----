@@ -90,7 +90,8 @@ def evaluate_trial_piece_scope(
         ):
             # 仍有效的参与成员就是这一批的现场工序，所以结案闭包里必有这一批的分组。
             selected[batch_id] = (
-                [operations[op_id] for op_id in closeout_by_batch[batch_id]], batches[batch_id]["quantity"]
+                [operations[op_id] for op_id in closeout_by_batch[batch_id]],
+                batches[batch_id]["quantity"],
             )
     split = {batch_id: item for batch_id, item in selected.items() if any(op["piece_id"] is not None for op in item[0])}
     if not split:
@@ -101,7 +102,9 @@ def evaluate_trial_piece_scope(
     incomplete = _incomplete_batches(split_rows, expected, operations, settings, readiness_for)
     issues.extend(
         dict(
-            issue("piece_scope_incomplete", "试调要包含全部共同工序和分件工序，现在有缺漏。请点「刷新当前试调」重新试调。"),
+            issue(
+                "piece_scope_incomplete", "试调要包含全部共同工序和分件工序，现在有缺漏。请点「刷新当前试调」重新试调。"
+            ),
             batch_id=batch_id,
         )
         for batch_id in sorted(incomplete)

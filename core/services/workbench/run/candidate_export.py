@@ -29,10 +29,38 @@ from core.services.workbench.facts.export_cells import (
 from core.services.workbench.facts.file_writer import export_row_values
 from core.services.workbench.facts.process_file_xml import preserve_carriage_returns
 
-HEADERS = ("记录类型", "排产编号", "候选方案编号", "候选方案名称", "候选方案状态", "候选方案完整性", "排产时间",
-           "数据版本编号", "读取时间", "范围起点（含）", "范围终点（不含）", "行编号", "工序编号", "批次编号",
-           "批次名称", "零件名称", "工序顺序", "工序名称", "数量", "交期", "安排开始", "安排结束",
-           "任务来源", "保留原因", "设备名称", "人员名称", "供应商名称", "排产时报工状态", "未安排原因", "数据缺项")
+HEADERS = (
+    "记录类型",
+    "排产编号",
+    "候选方案编号",
+    "候选方案名称",
+    "候选方案状态",
+    "候选方案完整性",
+    "排产时间",
+    "数据版本编号",
+    "读取时间",
+    "范围起点（含）",
+    "范围终点（不含）",
+    "行编号",
+    "工序编号",
+    "批次编号",
+    "批次名称",
+    "零件名称",
+    "工序顺序",
+    "工序名称",
+    "数量",
+    "交期",
+    "安排开始",
+    "安排结束",
+    "任务来源",
+    "保留原因",
+    "设备名称",
+    "人员名称",
+    "供应商名称",
+    "排产时报工状态",
+    "未安排原因",
+    "数据缺项",
+)
 CSV_HEADERS = HEADERS + DELAY_DIAGNOSIS_EXPORT_HEADERS
 # 存的是英文代号，写进导出格子时换成用户看得懂的说法；代号本身留在接口里不动。
 RECORD_KINDS = {"task": "工序安排", "unplanned_operation": "未安排工序", "candidate": "空范围"}
@@ -48,10 +76,18 @@ def _text(texts, value):
 
 def export_rows(data, snapshot, *, include_diagnosis: bool = False):
     candidate, generation = data["candidate"], data["generation"]
-    common = [candidate["run_ref"], candidate["candidate_ref"], candidate["label"],
-              CANDIDATE_STATUS_LABELS[candidate["status"]], COMPLETENESS[candidate["completeness"]],
-              local_time_text(generation["accepted_at"]), snapshot["snapshot_ref"], local_time_text(snapshot["as_of"]),
-              local_time_text(data["time_scope"]["range_start"]), local_time_text(data["time_scope"]["range_end"])]
+    common = [
+        candidate["run_ref"],
+        candidate["candidate_ref"],
+        candidate["label"],
+        CANDIDATE_STATUS_LABELS[candidate["status"]],
+        COMPLETENESS[candidate["completeness"]],
+        local_time_text(generation["accepted_at"]),
+        snapshot["snapshot_ref"],
+        local_time_text(snapshot["as_of"]),
+        local_time_text(data["time_scope"]["range_start"]),
+        local_time_text(data["time_scope"]["range_end"]),
+    ]
     tasks, unplanned = data["tasks"], data["unplanned_operations"]
     diagnosis_by_batch = (
         {item["batch_ref"]: item.get("delay_diagnosis") for item in data["delivery_risks"]["items"]}
@@ -65,18 +101,40 @@ def export_rows(data, snapshot, *, include_diagnosis: bool = False):
         else (("candidate", {}),)
     )
     for kind, row in records:
-        values = [RECORD_KINDS[kind]] + common + [row.get(key) for key in ("row_ref", "operation_ref", "batch_ref", "batch_label",
-            "part_label", "sequence", "process_label", "quantity", "due_date")]
+        values = (
+            [RECORD_KINDS[kind]]
+            + common
+            + [
+                row.get(key)
+                for key in (
+                    "row_ref",
+                    "operation_ref",
+                    "batch_ref",
+                    "batch_label",
+                    "part_label",
+                    "sequence",
+                    "process_label",
+                    "quantity",
+                    "due_date",
+                )
+            ]
+        )
         values.extend(local_time_text(row.get(key)) for key in ("start", "end"))
         values.append(_text(SOURCE_TYPE_LABELS, row.get("source")))
         # 每条安排都记着保留原因（列由 CHECK 约束取值）；未安排工序与空范围没有这一格。
         values.append(RETENTION_REASON_LABELS[row["retention_reason"]] if kind == "task" else None)
-        values.extend(occupied_resource_text(row, key, "label") if key in RESOURCE_KINDS[kind] else None
-                      for key in ("machine", "operator", "supplier"))
+        values.extend(
+            occupied_resource_text(row, key, "label") if key in RESOURCE_KINDS[kind] else None
+            for key in ("machine", "operator", "supplier")
+        )
         # 数据缺项写页面上显示的中文原因（每条缺项的 message），没有缺项写“无”。
-        values.extend([_text(EXECUTION_STATE_TEXT, (row.get("execution_at_generation") or {}).get("execution_state")),
-                       (row.get("reason") or {}).get("message"),
-                       messages_text([gap["message"] for gap in row.get("data_gaps", ())])])
+        values.extend(
+            [
+                _text(EXECUTION_STATE_TEXT, (row.get("execution_at_generation") or {}).get("execution_state")),
+                (row.get("reason") or {}).get("message"),
+                messages_text([gap["message"] for gap in row.get("data_gaps", ())]),
+            ]
+        )
         if include_diagnosis:
             batch_ref = row.get("batch_ref")
             if batch_ref is not None and batch_ref not in seen_batches:
@@ -90,7 +148,11 @@ def export_rows(data, snapshot, *, include_diagnosis: bool = False):
 def write_run_candidate_export(data, snapshot, fmt):
     count = max(1, len(data["tasks"]) + len(data["unplanned_operations"]))
     content = _csv(data, snapshot) if fmt == "csv" else _xlsx(data, snapshot)
-    mime = "text/csv; charset=utf-8" if fmt == "csv" else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    mime = (
+        "text/csv; charset=utf-8"
+        if fmt == "csv"
+        else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
     return FileDownload("候选范围导出." + fmt, mime, content, count)
 
 

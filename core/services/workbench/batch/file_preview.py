@@ -85,8 +85,13 @@ def _kept_identity_error(mode, code, values, batch) -> Optional[str]:
 def _kept(original, fields):
     """文件里和导出写法一模一样的格子（类型也要相同，免得 True 和 1 算成一样）。"""
     exported = file_field_values(fields)
-    return {key for key in _COMPARED if original.get(key) not in (None, "")
-            and type(original[key]) is type(exported[HEADER_FIELDS[key]]) and original[key] == exported[HEADER_FIELDS[key]]}
+    return {
+        key
+        for key in _COMPARED
+        if original.get(key) not in (None, "")
+        and type(original[key]) is type(exported[HEADER_FIELDS[key]])
+        and original[key] == exported[HEADER_FIELDS[key]]
+    }
 
 
 def _cell_error(mode, source, batch, kept, validator) -> Optional[str]:
@@ -169,7 +174,10 @@ def admit_import_rows(
         if code is None:
             admitted.append(
                 AdmittedImportRow(
-                    row_no, code, plan_code, "rejected",
+                    row_no,
+                    code,
+                    plan_code,
+                    "rejected",
                     errors=("请填写批次号，或填写计划号和图号由系统生成批次号。",),
                 )
             )
@@ -187,9 +195,7 @@ def admit_import_rows(
             dup_part = values.get("图号") if create else None
             if create and mode != "replace" and plan_code is not None and dup_part is not None:
                 plan_part_pairs.add((plan_code, dup_part))
-            admitted.append(
-                AdmittedImportRow(row_no, code, plan_code, "duplicate", part_no=dup_part, create=create)
-            )
+            admitted.append(AdmittedImportRow(row_no, code, plan_code, "duplicate", part_no=dup_part, create=create))
             continue
         seen.add(code)
         if batch is not None and not create:
@@ -221,7 +227,9 @@ def admit_import_rows(
             try:
                 fields["remark"] = text(fields["remark"], "fields.remark", nullable=True)
             except ValidationError as exc:
-                admitted.append(AdmittedImportRow(row_no, code, plan_code, "rejected", errors=(exc.message,), batch=batch))
+                admitted.append(
+                    AdmittedImportRow(row_no, code, plan_code, "rejected", errors=(exc.message,), batch=batch)
+                )
                 continue
         if create:
             part_no = source["图号"]
@@ -231,8 +239,14 @@ def admit_import_rows(
                 template_part_nos.add(part_no)
             admitted.append(
                 AdmittedImportRow(
-                    row_no, code, plan_code, "create",
-                    batch=batch, part_no=part_no, fields=fields, create=True,
+                    row_no,
+                    code,
+                    plan_code,
+                    "create",
+                    batch=batch,
+                    part_no=part_no,
+                    fields=fields,
+                    create=True,
                 )
             )
             continue
@@ -247,8 +261,13 @@ def admit_import_rows(
             material_only_ids.append(code)
         admitted.append(
             AdmittedImportRow(
-                row_no, code, plan_code, "update",
-                batch=batch, before_fields=before_fields, fields=fields,
+                row_no,
+                code,
+                plan_code,
+                "update",
+                batch=batch,
+                before_fields=before_fields,
+                fields=fields,
             )
         )
 

@@ -64,8 +64,13 @@ def captured_delivery_batch(
 ) -> DeliveryBatch:
     # 受理只放行已有工序的批次（``run_input_rows`` 的 route_missing），每个归档批次都有工序。
     return DeliveryBatch(
-        batch, facts.admitted_batch_due(batch["batch_id"]), ref, facts.operation_refs_by_batch[batch["batch_id"]],
-        tuple(task for _, task in group), incomplete, (),
+        batch,
+        facts.admitted_batch_due(batch["batch_id"]),
+        ref,
+        facts.operation_refs_by_batch[batch["batch_id"]],
+        tuple(task for _, task in group),
+        incomplete,
+        (),
         closed_out_operation_refs=closed_out_refs,
         actual_operation_refs=actual_refs,
     )
@@ -77,8 +82,16 @@ def last_operations(item, tasks):
     schedule is complete."""
     if not item["schedule_complete"] or item["planned_finish"] is None or not tasks:
         return []
-    fields = ("row_ref", "operation_ref", "sequence", "piece_id", "process_label",
-              "start", "end", "machine", "operator")
+    fields = (
+        "row_ref",
+        "operation_ref",
+        "sequence",
+        "piece_id",
+        "process_label",
+        "start",
+        "end",
+        "machine",
+        "operator",
+    )
     finish = item["planned_finish"]
-    return [{key: task[key] for key in fields} for task in tasks
-            if task["end"] == finish]
+    return [{key: task[key] for key in fields} for task in tasks if task["end"] == finish]

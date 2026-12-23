@@ -3,6 +3,7 @@
 函数身份以调用图记录为准：定义节点按 (文件, 行, 名) 对上记录就用记录的限定名；测试文件与调用图不索引的
 定义（嵌套类的方法、模块顶层复合语句里的定义）按同一命名规则给出限定名，只作引用来源，不作扫描目标。
 """
+
 from __future__ import annotations
 
 import ast
@@ -37,7 +38,9 @@ FunctionNode = Union[ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda]
 
 
 class FunctionInfo:
-    def __init__(self, qual: str, name: str, module: ModuleInfo, node: FunctionNode, owner: Optional[ClassInfo]) -> None:
+    def __init__(
+        self, qual: str, name: str, module: ModuleInfo, node: FunctionNode, owner: Optional[ClassInfo]
+    ) -> None:
         self.qual = qual
         self.name = name
         self.module = module
@@ -112,21 +115,31 @@ class Program:
                 label = lambda_label(child) if isinstance(child, ast.Lambda) else child.name
                 qual = self._record_quals.get((info.rel, child.lineno, label), f"{info.rel}::{prefix}{label}")
                 self.functions[id(child)] = FunctionInfo(qual, label, info, child, owner)
-                outer: List[ast.AST] = [*child.args.defaults, *(value for value in child.args.kw_defaults if value is not None)]
+                outer: List[ast.AST] = [
+                    *child.args.defaults,
+                    *(value for value in child.args.kw_defaults if value is not None),
+                ]
                 if not isinstance(child, ast.Lambda):
                     outer.extend(child.decorator_list)
                 self._index_nodes(info, outer, prefix, None)
                 body: List[ast.AST] = [child.body] if isinstance(child, ast.Lambda) else list(child.body)
                 self._index_nodes(info, body, f"{prefix}{label}.<locals>.", None)
             elif isinstance(child, ast.ClassDef):
-                self._index_nodes(info, [*child.decorator_list, *child.bases, *(keyword.value for keyword in child.keywords)], prefix, None)
+                self._index_nodes(
+                    info,
+                    [*child.decorator_list, *child.bases, *(keyword.value for keyword in child.keywords)],
+                    prefix,
+                    None,
+                )
                 self._index_nodes(info, child.body, f"{prefix}{child.name}.", self.class_by_node.get(id(child)))
             else:
                 self._index_nodes(info, ast.iter_child_nodes(child), prefix, None)
 
     def _resolve_class(self, cls: ClassInfo) -> None:
         for base in cls.node.bases:
-            for symbol in self.static_expr(cls.module.scope, cls.module, base.value if isinstance(base, ast.Subscript) else base):
+            for symbol in self.static_expr(
+                cls.module.scope, cls.module, base.value if isinstance(base, ast.Subscript) else base
+            ):
                 if symbol.kind == CLASS and id(symbol.node) in self.class_by_node:
                     cls.bases.append(self.class_by_node[id(symbol.node)].cid)
                 elif symbol.kind == EXTERNAL:
@@ -135,12 +148,20 @@ class Program:
         is_dataclass = False
         for decorator in cls.node.decorator_list:
             target = decorator.func if isinstance(decorator, ast.Call) else decorator
-            if any(symbol.module == "dataclasses.dataclass" for symbol in self.static_expr(cls.module.scope, cls.module, target)):
+            if any(
+                symbol.module == "dataclasses.dataclass"
+                for symbol in self.static_expr(cls.module.scope, cls.module, target)
+            ):
                 is_dataclass = True
-                cls.generated_init = not (isinstance(decorator, ast.Call) and any(
-                    keyword.arg == "init" and isinstance(keyword.value, ast.Constant) and keyword.value.value is False
-                    for keyword in decorator.keywords
-                ))
+                cls.generated_init = not (
+                    isinstance(decorator, ast.Call)
+                    and any(
+                        keyword.arg == "init"
+                        and isinstance(keyword.value, ast.Constant)
+                        and keyword.value.value is False
+                        for keyword in decorator.keywords
+                    )
+                )
         if is_dataclass or cls.is_namedtuple:
             cls.fields = list(self._own_fields(cls))
 
@@ -149,7 +170,10 @@ class Program:
             if not (isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)):
                 continue
             annotation = node.annotation.value if isinstance(node.annotation, ast.Subscript) else node.annotation
-            if any(symbol.module == "typing.ClassVar" for symbol in self.static_expr(cls.module.scope, cls.module, annotation)):
+            if any(
+                symbol.module == "typing.ClassVar"
+                for symbol in self.static_expr(cls.module.scope, cls.module, annotation)
+            ):
                 continue
             default = node.value
             if isinstance(default, ast.Call) and any(
@@ -157,8 +181,14 @@ class Program:
                 for keyword in default.keywords
             ):
                 continue
-            if isinstance(default, ast.Call) and not any(keyword.arg in ("default", "default_factory") for keyword in default.keywords) \
-                    and any(symbol.module == "dataclasses.field" for symbol in self.static_expr(cls.module.scope, cls.module, default.func)):
+            if (
+                isinstance(default, ast.Call)
+                and not any(keyword.arg in ("default", "default_factory") for keyword in default.keywords)
+                and any(
+                    symbol.module == "dataclasses.field"
+                    for symbol in self.static_expr(cls.module.scope, cls.module, default.func)
+                )
+            ):
                 default = None
             yield node.target.id, default
 
@@ -285,7 +315,9 @@ class Program:
                 return method
         return None
 
-    def init_provider(self, cid: str, start_after: Optional[str] = None) -> Tuple[Optional[FunctionInfo], Optional[ClassInfo]]:
+    def init_provider(
+        self, cid: str, start_after: Optional[str] = None
+    ) -> Tuple[Optional[FunctionInfo], Optional[ClassInfo]]:
         """构造时真正执行的 __init__：显式定义的方法，或 dataclass / NamedTuple 生成的初始化所在的类。"""
         for owner in self._mro_after(cid, start_after):
             cls = self.classes[owner]
@@ -299,12 +331,14 @@ class Program:
         mro = self.classes[cid].mro
         if start_after is None:
             return mro
-        return mro[mro.index(start_after) + 1:] if start_after in mro else []
+        return mro[mro.index(start_after) + 1 :] if start_after in mro else []
 
     def external_ancestry(self, cid: str) -> FrozenSet[str]:
         """仓库类真实继承链上的全部外部类：沿仓库 MRO 收集外部基类，再展开它们在已安装库里的继承链。"""
         return frozenset(
-            name for owner in self.classes[cid].mro for base in self.classes[owner].external_bases
+            name
+            for owner in self.classes[cid].mro
+            for base in self.classes[owner].external_bases
             for name in self.index.externals.mro(base)
         )
 

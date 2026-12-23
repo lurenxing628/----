@@ -21,25 +21,46 @@ class WorkbenchCalibrationAdoptionRepository(BaseRepository):
         )
 
     def latest_adoption(self, template_operation_ref):
-        return self.fetchone("""SELECT adoption_ref, template_operation_ref, old_unit_us, new_unit_us,
+        return self.fetchone(
+            """SELECT adoption_ref, template_operation_ref, old_unit_us, new_unit_us,
             template_revision_before, template_revision_after, reason, declared_operator, adopted_at
             FROM WorkbenchCalibrationAdoptions WHERE template_operation_ref=? ORDER BY rowid DESC LIMIT 1""",
-            (template_operation_ref,))
+            (template_operation_ref,),
+        )
 
     def append(self, evidence, after, intent, *, request_key, actor, adopted_at):
         if not self.conn.in_transaction:
             raise RuntimeError("Calibration audit requires the caller write transaction.")
         before, suggestion = evidence.template, evidence.suggestion
-        row = {"adoption_ref": new_ref(), "template_operation_ref": before["template_operation_ref"],
-               "request_key": request_key, "template_revision_before": before["template_revision"],
-               "template_revision_after": after["template_revision"], "old_unit_us": before["unit_us"],
-               "new_unit_us": after["unit_us"], "reason": intent["reason"],
-               "declared_operator": intent["declared_operator"], "application_operator": actor,
-               "adopted_at": adopted_at, "generated_at": evidence.generated_at,
-               "method_version": suggestion["method_version"], "sample_count": suggestion["sample_count"],
-               "evidence_json": evidence.audit_document(),
-               "template_before": evidence.snapshot["template"],
-               "template_after": snapshot(after)}
-        self.conn.execute("INSERT INTO WorkbenchCalibrationAdoptions (" + ",".join(row) + ") VALUES (" +
-                          ",".join("?" for _ in row) + ")", tuple(row.values()))
-        return {key: value for key, value in row.items() if key not in ("evidence_json", "template_before", "template_after")}
+        row = {
+            "adoption_ref": new_ref(),
+            "template_operation_ref": before["template_operation_ref"],
+            "request_key": request_key,
+            "template_revision_before": before["template_revision"],
+            "template_revision_after": after["template_revision"],
+            "old_unit_us": before["unit_us"],
+            "new_unit_us": after["unit_us"],
+            "reason": intent["reason"],
+            "declared_operator": intent["declared_operator"],
+            "application_operator": actor,
+            "adopted_at": adopted_at,
+            "generated_at": evidence.generated_at,
+            "method_version": suggestion["method_version"],
+            "sample_count": suggestion["sample_count"],
+            "evidence_json": evidence.audit_document(),
+            "template_before": evidence.snapshot["template"],
+            "template_after": snapshot(after),
+        }
+        self.conn.execute(
+            "INSERT INTO WorkbenchCalibrationAdoptions ("
+            + ",".join(row)
+            + ") VALUES ("
+            + ",".join("?" for _ in row)
+            + ")",
+            tuple(row.values()),
+        )
+        return {
+            key: value
+            for key, value in row.items()
+            if key not in ("evidence_json", "template_before", "template_after")
+        }

@@ -38,8 +38,13 @@ def _is_empty_literal(node: ast.expr) -> bool:
         return not node.elts
     if isinstance(node, ast.Dict):
         return not node.keys
-    return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "set" \
-        and not node.args and not node.keywords
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "set"
+        and not node.args
+        and not node.keywords
+    )
 
 
 def _is_inert(stmt: ast.stmt) -> bool:
@@ -50,8 +55,13 @@ def _fails_when_nothing_raised(stmt: ast.stmt) -> bool:
     if isinstance(stmt, ast.Raise):
         return True
     call = stmt.value if isinstance(stmt, ast.Expr) else None
-    return isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "fail" \
-        and isinstance(call.func.value, ast.Name) and call.func.value.id == "pytest"
+    return (
+        isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr == "fail"
+        and isinstance(call.func.value, ast.Name)
+        and call.func.value.id == "pytest"
+    )
 
 
 def _broad_label(caught: Optional[ast.expr]) -> Optional[str]:
@@ -105,8 +115,13 @@ def _single_filter(node: ast.expr) -> Optional[FilterKey]:
 
 
 def _single_arg(node: ast.expr, func: str) -> Optional[ast.expr]:
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == func \
-            and len(node.args) == 1 and not node.keywords:
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == func
+        and len(node.args) == 1
+        and not node.keywords
+    ):
         return node.args[0]
     return None
 
@@ -132,8 +147,12 @@ def _compare_proof(test: ast.Compare) -> Optional[FilterKey]:
     orientations = [(left, right, op)] + ([(right, left, MIRRORED_OPS[op])] if op in MIRRORED_OPS else [])
     for subject, other, subject_op in orientations:
         counted, bound = _counted_filter(subject), _int_literal(other)
-        if counted is not None and bound is not None and subject_op in COUNT_LOWER_BOUNDS \
-                and bound >= COUNT_LOWER_BOUNDS[subject_op]:
+        if (
+            counted is not None
+            and bound is not None
+            and subject_op in COUNT_LOWER_BOUNDS
+            and bound >= COUNT_LOWER_BOUNDS[subject_op]
+        ):
             return counted
         if subject_op is ast.Eq and isinstance(subject, ast.ListComp) and _is_nonempty_literal(other):
             listed = _single_filter(subject)
@@ -189,8 +208,10 @@ def vacuous_hits(rel_path: str, tree: ast.Module) -> List[Hit]:
                     proved.update(_nonempty_proofs(stmt.test))
                 continue
             if isinstance(stmt, ast.Try):
-                hits.extend(Hit(rel_path, KIND, handler.lineno, f"{scope}：{label} 只有 pass")
-                            for handler, label in _swallowed(stmt))
+                hits.extend(
+                    Hit(rel_path, KIND, handler.lineno, f"{scope}：{label} 只有 pass")
+                    for handler, label in _swallowed(stmt)
+                )
             elif isinstance(stmt, LOOP_TYPES) and _is_empty_literal(stmt.iter):
                 hits.append(Hit(rel_path, KIND, stmt.lineno, f"{scope}：for 遍历空字面量"))
             elif isinstance(stmt, LOOP_TYPES) and in_test:

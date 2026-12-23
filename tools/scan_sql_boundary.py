@@ -97,8 +97,11 @@ def _imports_repository(node: Union[ast.Import, ast.ImportFrom]) -> bool:
         return any(_repository_module(alias.name) for alias in node.names)
     if node.level or node.module is None:
         return False
-    return _repository_module(node.module) or node.module == "data" and any(
-        alias.name == "repositories" for alias in node.names)
+    return (
+        _repository_module(node.module)
+        or node.module == "data"
+        and any(alias.name == "repositories" for alias in node.names)
+    )
 
 
 def scan_sql_boundary_file(rel_path: str, source: str) -> List[Dict[str, Any]]:
@@ -111,9 +114,17 @@ def scan_sql_boundary_file(rel_path: str, source: str) -> List[Dict[str, Any]]:
             hits.append({"kind": "repository_import", "line": node.lineno})
         if isinstance(node, ast.Call):
             name = _call_name(node)
-            if isinstance(node.func, ast.Attribute) and node.func.attr in CONN_METHODS and _is_conn_like(node.func.value):
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr in CONN_METHODS
+                and _is_conn_like(node.func.value)
+            ):
                 hits.append({"kind": "conn_execute", "line": node.lineno})
-            elif name == "connect" and isinstance(node.func, ast.Attribute) and _receiver_tail(node.func.value) == "sqlite3":
+            elif (
+                name == "connect"
+                and isinstance(node.func, ast.Attribute)
+                and _receiver_tail(node.func.value) == "sqlite3"
+            ):
                 hits.append({"kind": "sqlite_connect", "line": node.lineno})
         for text in _string_parts(node):
             if "sqlite_master" in text or _PRAGMA_RE.match(text):
@@ -211,7 +222,8 @@ def scan(rule: str, repo_root: str) -> Dict[str, Any]:
     if rule == RULE_SQL_BOUNDARY:
         roots: Sequence[str] = SQL_BOUNDARY_ROOTS
         files = [
-            path for path in iter_files(repo_root, roots, (".py",))
+            path
+            for path in iter_files(repo_root, roots, (".py",))
             if not path.startswith(SQL_BOUNDARY_EXCLUDED_PREFIXES)
         ]
         scanner = scan_sql_boundary_file
@@ -250,7 +262,9 @@ def render_text(result: Dict[str, Any]) -> str:
     for kind, count in sorted(by_kind.items()):
         lines.append(f"  {kind}: {count}")
     for entry in sorted(entries, key=lambda item: (-int(item["count"]), str(item["path"]), str(item["kind"])))[:15]:
-        lines.append(f"  {entry['count']:3d}  {entry['path']}  ({entry['kind']}: 行 {', '.join(str(x) for x in entry['lines'][:6])})")
+        lines.append(
+            f"  {entry['count']:3d}  {entry['path']}  ({entry['kind']}: 行 {', '.join(str(x) for x in entry['lines'][:6])})"
+        )
     return "\n".join(lines)
 
 

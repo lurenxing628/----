@@ -22,15 +22,39 @@ VERSION_BATCH_COLUMNS = ("version",) + _VERSION_BATCH_ROW_COLUMNS
 #: 待料工序的列：身份与所在批次、发布时冻结的工序快照（与排程行同名同义，另有本道外协周期 ``ext_us``；它没有排上，
 #: 没有剩余数量、设备与人员）与延后原因。
 _DEFERRED_ROW_COLUMNS = (
-    "operation_ref", "op_code", "batch_ref", "batch_id", "seq", "piece_id",
-    "op_type_name", "op_type_ref", "op_type_label", "source", "setup_us", "unit_us", "ext_us",
-    "quantity", "batch_quantity", "quantity_basis", "quantity_reason", "supplier_id", "supplier_ref", "supplier_label",
+    "operation_ref",
+    "op_code",
+    "batch_ref",
+    "batch_id",
+    "seq",
+    "piece_id",
+    "op_type_name",
+    "op_type_ref",
+    "op_type_label",
+    "source",
+    "setup_us",
+    "unit_us",
+    "ext_us",
+    "quantity",
+    "batch_quantity",
+    "quantity_basis",
+    "quantity_reason",
+    "supplier_id",
+    "supplier_ref",
+    "supplier_label",
     "reason",
 )
 DEFERRED_OPERATION_COLUMNS = ("version",) + _DEFERRED_ROW_COLUMNS
 _FROZEN_SEGMENT_ROW_COLUMNS = (
-    "operation_ref", "segment_index", "start_us", "end_us",
-    "machine_ref", "machine_label", "operator_ref", "operator_label", "report_ref",
+    "operation_ref",
+    "segment_index",
+    "start_us",
+    "end_us",
+    "machine_ref",
+    "machine_label",
+    "operator_ref",
+    "operator_label",
+    "report_ref",
 )
 FROZEN_SEGMENT_COLUMNS = ("version",) + _FROZEN_SEGMENT_ROW_COLUMNS
 
@@ -42,12 +66,13 @@ LIVE_VERSION_BATCH_IDS_SQL = (
 )
 
 
-
 def active_chassis_batch_ids_sql(version_sql: str) -> str:
     """正式计划 V（``version_sql`` 是取 V 的 SQL 表达式）在用底盘批次的当前批次号，与 Python 侧
     ``version_archive.chassis_batch_ids`` 同一条规则：V 的版本批次头里批次身份仍有效、没有在 V 登记撤出的批次。"""
     return (
-        LIVE_VERSION_BATCH_IDS_SQL + "= " + version_sql
+        LIVE_VERSION_BATCH_IDS_SQL
+        + "= "
+        + version_sql
         + " AND NOT EXISTS (SELECT 1 FROM ScheduleBatchWithdrawals w WHERE w.version = v.version"
         " AND w.batch_ref = v.batch_ref)"
     )
@@ -69,20 +94,27 @@ def withdrawn_schedule_row_sql(alias: str) -> str:
 
 
 _INSERT_VERSION_BATCH_SQL = (
-    "INSERT INTO ScheduleVersionBatches (" + ", ".join(VERSION_BATCH_COLUMNS) + ") VALUES ("
-    + ", ".join("?" for _ in VERSION_BATCH_COLUMNS) + ")"
+    "INSERT INTO ScheduleVersionBatches ("
+    + ", ".join(VERSION_BATCH_COLUMNS)
+    + ") VALUES ("
+    + ", ".join("?" for _ in VERSION_BATCH_COLUMNS)
+    + ")"
 )
 _INSERT_DEFERRED_SQL = (
-    "INSERT INTO ScheduleDeferredOperations (" + ", ".join(DEFERRED_OPERATION_COLUMNS) + ") VALUES ("
-    + ", ".join("?" for _ in DEFERRED_OPERATION_COLUMNS) + ")"
+    "INSERT INTO ScheduleDeferredOperations ("
+    + ", ".join(DEFERRED_OPERATION_COLUMNS)
+    + ") VALUES ("
+    + ", ".join("?" for _ in DEFERRED_OPERATION_COLUMNS)
+    + ")"
 )
 _INSERT_FROZEN_SEGMENT_SQL = (
-    "INSERT INTO ScheduleFrozenSegments (" + ", ".join(FROZEN_SEGMENT_COLUMNS) + ") VALUES ("
-    + ", ".join("?" for _ in FROZEN_SEGMENT_COLUMNS) + ")"
+    "INSERT INTO ScheduleFrozenSegments ("
+    + ", ".join(FROZEN_SEGMENT_COLUMNS)
+    + ") VALUES ("
+    + ", ".join("?" for _ in FROZEN_SEGMENT_COLUMNS)
+    + ")"
 )
-_INSERT_VERSION_RELATIONS_SQL = (
-    "INSERT INTO ScheduleVersionRelations (version, predecessor_refs_json) VALUES (?, ?)"
-)
+_INSERT_VERSION_RELATIONS_SQL = "INSERT INTO ScheduleVersionRelations (version, predecessor_refs_json) VALUES (?, ?)"
 _INSERT_CRITICAL_CHAIN_SQL = (
     "INSERT INTO ScheduleCriticalChain (version, critical_task_refs_json, critical_edges_json) VALUES (?, ?, ?)"
 )

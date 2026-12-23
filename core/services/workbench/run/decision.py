@@ -20,10 +20,22 @@ from .decision_session import DecisionLoad, decision_snapshot_scope, decision_so
 from .decision_source import STABILITY_METRIC_KEYS, AdmittedDecisionQuery
 
 CORE_METRIC_KEYS = (
-    "expected_operation_count", "scheduled_operation_count", "unplanned_operation_count", "deferred_operation_count",
-    "overdue_count", "total_tardiness_hours", "makespan_hours", "weighted_tardiness_hours", "elapsed_seconds",
-    "changeover_count", "machine_used_count", "operator_used_count", "machine_busy_hours_total",
-    "operator_busy_hours_total", "machine_util_avg", "operator_util_avg",
+    "expected_operation_count",
+    "scheduled_operation_count",
+    "unplanned_operation_count",
+    "deferred_operation_count",
+    "overdue_count",
+    "total_tardiness_hours",
+    "makespan_hours",
+    "weighted_tardiness_hours",
+    "elapsed_seconds",
+    "changeover_count",
+    "machine_used_count",
+    "operator_used_count",
+    "machine_busy_hours_total",
+    "operator_busy_hours_total",
+    "machine_util_avg",
+    "operator_util_avg",
 )
 # The coverage the summary keeps for its candidates and its baseline.
 CORE_COVERAGE = ("schedulable", "delivery")
@@ -35,8 +47,10 @@ def operation_change_metrics_from_sql(source, candidate_ref):
         # 与选侧 SQL 对比同一口径：只数受理时仍在计划里的工序，整批结案退出的不计。
         # 仅有候选的运行进入此处，同次候选模式必有可用基准；不可用只发生在排产时无正式计划。
         return unavailable_operation_change_metrics(source.active_operation_refs)
-    return {key: metric_value(counts[column], total=counts["total"], member_unit="operation")
-            for key, column in (("changed_operation_count", "changed"), ("machine_change_count", "machines"))}
+    return {
+        key: metric_value(counts[column], total=counts["total"], member_unit="operation")
+        for key, column in (("changed_operation_count", "changed"), ("machine_change_count", "machines"))
+    }
 
 
 def load_run_decision(conn, run_ref, *, bind_snapshot, admitted_query: AdmittedDecisionQuery) -> DecisionLoad:
@@ -59,8 +73,7 @@ def _bound_source(conn, run_ref, bind_snapshot, admitted_query: AdmittedDecision
 
 def _core_candidates(source, *, include_evaluations: bool = True):
     return [
-        source.saved_candidate(row["candidate_ref"], include_evaluations=include_evaluations)
-        for row in source.rows
+        source.saved_candidate(row["candidate_ref"], include_evaluations=include_evaluations) for row in source.rows
     ]
 
 
@@ -81,9 +94,8 @@ def _metric_needs(metric_keys) -> _MetricNeeds:
     return _MetricNeeds(
         wanted,
         ALL_RESOURCE_METRIC_KEYS if wanted is None else (wanted & ALL_RESOURCE_METRIC_KEYS),
-        wanted is None or any(
-            definitions[key]["source"] == "runtime_operation_effort" for key in wanted if key in definitions
-        ),
+        wanted is None
+        or any(definitions[key]["source"] == "runtime_operation_effort" for key in wanted if key in definitions),
         wanted is None or bool({"type_changeover_count", "changed_machine_count"} & wanted),
         wanted is None or bool({"changed_operation_count", "machine_change_count"} & wanted),
     )
@@ -180,10 +192,14 @@ def _reference_metrics(source, candidates, *, metric_keys=None):
     reference_candidate = next((row for row in candidates if row["candidate_ref"] == source.reference_ref), None)
     if source.comparison_mode == "admission_official":
         saved = source.official["core_metrics"]
-        raw_metrics = saved if metric_keys is None else {key: value for key, value in saved.items() if key in metric_keys}
+        raw_metrics = (
+            saved if metric_keys is None else {key: value for key, value in saved.items() if key in metric_keys}
+        )
         return source.memberships.expand(raw_metrics), source.memberships.expand(source.official["coverage"])
     previous = reference_candidate["metrics"] if reference_candidate else {}
-    before_coverage = reference_candidate["coverage"] if reference_candidate else {"schedulable": {"state": "unavailable"}}
+    before_coverage = (
+        reference_candidate["coverage"] if reference_candidate else {"schedulable": {"state": "unavailable"}}
+    )
     return previous, before_coverage
 
 
@@ -201,7 +217,11 @@ def _enriched_reference(source, previous, before_coverage, candidates):
 
 
 def _reference_operation_refs(source):
-    return source.scheduled_refs("reference") if source.comparison_mode == "admission_official" or source.reference_ref else set()
+    return (
+        source.scheduled_refs("reference")
+        if source.comparison_mode == "admission_official" or source.reference_ref
+        else set()
+    )
 
 
 def _compute_deltas(
@@ -257,9 +277,7 @@ def _set_deltas(source, candidates, previous, definitions):
     )
     before_refs = _reference_operation_refs(source) if need_compare else None
     active_refs = source.active_operation_refs if (need_makespan and need_compare) else None
-    before_makespan_refs = (
-        before_refs & active_refs if (before_refs is not None and active_refs is not None) else None
-    )
+    before_makespan_refs = before_refs & active_refs if (before_refs is not None and active_refs is not None) else None
     for candidate in candidates:
         candidate["deltas"] = _compute_deltas(
             source,
@@ -325,15 +343,21 @@ def _overview_data(source, candidates, previous, before_coverage, definitions, r
     selected = next((row for row in candidates if row["candidate_ref"] == source.selected_ref), None)
     for candidate in candidates:
         candidate["metrics"] = _public_metrics(candidate["metrics"])
-    return {"run": source.run, "scope": source.scope, "replan_input": _replan_input(source),
-            "capture_ref": source.run["run_ref"],
-            "catalog_complete": source.finished, "metric_definitions": definitions,
-            "candidates": candidates, "selection_basis": source.basis,
-            "reference_attributions": _reference_attributions(source, candidates, selected),
-            "recommendation": recommendation(source, recommendation_candidates, definitions),
-            "difference_summary": _difference_summary(selected, previous, definitions),
-            "baseline": {**source.baseline, "metrics": _public_metrics(previous), "coverage": before_coverage},
-            "resource_cohort": source.resource_cohort}
+    return {
+        "run": source.run,
+        "scope": source.scope,
+        "replan_input": _replan_input(source),
+        "capture_ref": source.run["run_ref"],
+        "catalog_complete": source.finished,
+        "metric_definitions": definitions,
+        "candidates": candidates,
+        "selection_basis": source.basis,
+        "reference_attributions": _reference_attributions(source, candidates, selected),
+        "recommendation": recommendation(source, recommendation_candidates, definitions),
+        "difference_summary": _difference_summary(selected, previous, definitions),
+        "baseline": {**source.baseline, "metrics": _public_metrics(previous), "coverage": before_coverage},
+        "resource_cohort": source.resource_cohort,
+    }
 
 
 def decision_overview(source):
@@ -359,8 +383,9 @@ def decision_summary(source):
     definitions = metric_definitions()
     candidates = _core_candidates(source, include_evaluations=False)
     selected = next((row for row in candidates if row["candidate_ref"] == source.basis["selected_candidate_ref"]), None)
-    previous, before_coverage = _reference_metrics(source, candidates,
-        metric_keys=None if selected is not None else CORE_METRIC_KEYS)
+    previous, before_coverage = _reference_metrics(
+        source, candidates, metric_keys=None if selected is not None else CORE_METRIC_KEYS
+    )
     core_previous = {key: value for key, value in previous.items() if key in CORE_METRIC_KEYS}
     core_coverage = {key: before_coverage[key] for key in CORE_COVERAGE if key in before_coverage}
     core_key_set = set(CORE_METRIC_KEYS)
@@ -373,11 +398,14 @@ def decision_summary(source):
         recommended = enriched[selected["candidate_ref"]]
         extra_definitions = [d for d in definitions if d["key"] not in core_key_set]
         recommended["deltas"] = _compute_deltas(
-            source, recommended, full_previous, extra_definitions, existing=selected["deltas"],
+            source,
+            recommended,
+            full_previous,
+            extra_definitions,
+            existing=selected["deltas"],
         )
         recommendation_candidates = [recommended]
-    return _overview_data(source, candidates, core_previous, core_coverage,
-                          definitions, recommendation_candidates)
+    return _overview_data(source, candidates, core_previous, core_coverage, definitions, recommendation_candidates)
 
 
 _DIFFERENCE_COVERAGE_FIELDS = ("state", "scope", "known_subtotal", "known_count", "unknown_count", "total_count")
@@ -396,10 +424,23 @@ def _difference_summary(selected, previous, definitions):
     for key in ("overdue_count", "total_tardiness_hours", "makespan_hours"):
         definition = definitions[key]
         before, after = previous.get(key), selected["metrics"][key] if selected else None
-        delta = selected["deltas"][key] if selected else {
-            "value": None, "state": "unavailable", "direction": "neutral",
-            "reference_value": None if before is None else before["value"], "selected_value": None}
-        items.append({**{field: definition[field] for field in ("key", "label", "unit", "precision", "scope")}, **delta,
-                      "reference_coverage": _difference_coverage(before),
-                      "selected_coverage": _difference_coverage(after)})
+        delta = (
+            selected["deltas"][key]
+            if selected
+            else {
+                "value": None,
+                "state": "unavailable",
+                "direction": "neutral",
+                "reference_value": None if before is None else before["value"],
+                "selected_value": None,
+            }
+        )
+        items.append(
+            {
+                **{field: definition[field] for field in ("key", "label", "unit", "precision", "scope")},
+                **delta,
+                "reference_coverage": _difference_coverage(before),
+                "selected_coverage": _difference_coverage(after),
+            }
+        )
     return {"scope": "full_admission", "items": items}

@@ -36,13 +36,27 @@ class ResourcePageRequest:
             raise WorkbenchCommandRejected("invalid_input", "资源状态筛选不正确。", 400)
         if self.category not in ((None, "internal", "external") if self.kind == "op_type" else (None,)):
             raise WorkbenchCommandRejected("invalid_input", "当前资源不支持此归属筛选。", 400)
-        if type(self.number) is not int or not 1 <= self.number <= 1000000 or type(self.size) is not int or not 1 <= self.size <= 200:
+        if (
+            type(self.number) is not int
+            or not 1 <= self.number <= 1000000
+            or type(self.size) is not int
+            or not 1 <= self.size <= 200
+        ):
             raise WorkbenchCommandRejected("invalid_input", "页码或每页条数不正确，每页最多200条。", 400)
         if self.sort not in table_sorts(self.kind, self.category) or self.direction not in ("asc", "desc"):
             raise WorkbenchCommandRejected("invalid_input", "资源排序条件不正确。", 400)
-        object.__setattr__(self, "column_filters", normalize_column_filters(self.column_filters, self.kind, self.category))
+        object.__setattr__(
+            self, "column_filters", normalize_column_filters(self.column_filters, self.kind, self.category)
+        )
 
     def scope(self):
-        return {"kind": self.kind, "query": self.query, "status": self.status, "category": self.category,
-                "size": self.size, "sort": self.sort, "direction": self.direction,
-                **({"column_filters": self.column_filters} if self.column_filters else {})}
+        return {
+            "kind": self.kind,
+            "query": self.query,
+            "status": self.status,
+            "category": self.category,
+            "size": self.size,
+            "sort": self.sort,
+            "direction": self.direction,
+            **({"column_filters": self.column_filters} if self.column_filters else {}),
+        }

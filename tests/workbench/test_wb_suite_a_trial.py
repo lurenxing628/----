@@ -70,7 +70,9 @@ def _trial_template_db(tmp_path_factory):
             conn.execute("INSERT INTO Operators(operator_id,name) VALUES (?,?)", (f"O{i}", f"Operator {i}"))
             conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES (?,?)", (f"O{i}", f"M{i}"))
         for key, value in default_snapshot_values().items():
-            conn.execute("INSERT OR REPLACE INTO ScheduleConfig(config_key,config_value) VALUES (?,?)", (key, str(value)))
+            conn.execute(
+                "INSERT OR REPLACE INTO ScheduleConfig(config_key,config_value) VALUES (?,?)", (key, str(value))
+            )
         case: Any = JobCase(conn)
         case.batch("B1")
         case.operation(setup_us=0, unit_us=HOUR_US)
@@ -122,7 +124,9 @@ def test_trial_draft_change_reopen_save_and_discard_lifecycle(case, kind):
     reopened = read_draft(case.conn, draft["draft_ref"])
     assert reopened["capacity"] == draft["capacity"] and reopened["base_identity"] == draft["base_identity"]
 
-    updated = changed(case, draft, start="2026-09-09T13:00:00", machine="M2", operator="O2", key="suite-trial-chg-" + kind)
+    updated = changed(
+        case, draft, start="2026-09-09T13:00:00", machine="M2", operator="O2", key="suite-trial-chg-" + kind
+    )
     task = updated["tasks"][0]
     assert (task["start"], task["end"], task["task_ref"]) == (
         "2026-09-09T13:00:00",
@@ -217,14 +221,20 @@ def test_save_and_adopt_atomic_commit_replay_and_blocker_rejection(case):
     # 基于最新 V2 建新草稿拿合法写票，再停用 O2 触发 409 阻断，不得新增方案或版本
     draft_v2 = create(case, {"base": {"plan_ref": case.plan_ref(2)}}, key="suite-sa-v2-create-01")
     path_v2 = DRAFT_BASE + draft_v2["draft_ref"]
-    next_preview = client.post(path_v2 + "/save-and-adopt-preview", json={"expected_revision": draft_v2["revision"]}).get_json()["data"]
+    next_preview = client.post(
+        path_v2 + "/save-and-adopt-preview", json={"expected_revision": draft_v2["revision"]}
+    ).get_json()["data"]
     assert next_preview["validation"]["can_adopt"] is True and next_preview["write_context"]["write_token"]
     case.conn.execute("UPDATE Operators SET status='inactive' WHERE operator_id='O2'")
     case.conn.commit()
     before_blocked = snapshot(case.conn)
     blocked = client.post(
         path_v2 + "/save-and-adopt",
-        json={"write_token": next_preview["write_context"]["write_token"], "request_key": "suite-sa-blocked-0001", "input": SAVE_ADOPT_INPUT},
+        json={
+            "write_token": next_preview["write_context"]["write_token"],
+            "request_key": "suite-sa-blocked-0001",
+            "input": SAVE_ADOPT_INPUT,
+        },
     )
     assert blocked.status_code == 409
     assert snapshot(case.conn) == before_blocked
@@ -248,12 +258,27 @@ def test_trial_validation_editable_conflict_resource_overlap_and_cascade(case):
         case.conn,
         2,
         [
-            {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
-             "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:00:00"},
-            {"op_id": op2, "machine_id": "M2", "operator_id": "O2",
-             "start_time": "2026-09-09T11:00:00", "end_time": "2026-09-09T14:00:00"},
-            {"op_id": op_b2, "machine_id": "M3", "operator_id": "O3",
-             "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T09:00:00"},
+            {
+                "op_id": case.op_id,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T08:00:00",
+                "end_time": "2026-09-09T11:00:00",
+            },
+            {
+                "op_id": op2,
+                "machine_id": "M2",
+                "operator_id": "O2",
+                "start_time": "2026-09-09T11:00:00",
+                "end_time": "2026-09-09T14:00:00",
+            },
+            {
+                "op_id": op_b2,
+                "machine_id": "M3",
+                "operator_id": "O3",
+                "start_time": "2026-09-09T08:00:00",
+                "end_time": "2026-09-09T09:00:00",
+            },
         ],
     )
     case.conn.commit()
@@ -305,19 +330,31 @@ def test_trial_multi_scenario_and_stage_material_deferral(case):
     case.conn.commit()
     with TransactionManager(case.conn).transaction():
         b1_ref = case.ref("batch", "B1")
-        scope = BatchFactScope(BatchFacts(case.conn, material_day=date.today().isoformat()), command=True,
-                               mode="single_instance", target_ref=b1_ref)
-        WorkbenchBatchMaterialService(case.conn).apply_normalized(scope, b1_ref, normalize_material_changes({
-            "removed_keys": [],
-            "rows": [{
-                "row_key": None,
-                "material_ref": case.ref("material", "STEEL"),
-                "required_quantity": 3,
-                "available_quantity": 0,
-                "operation_ref": _op_ref(case.conn, op2),
-                "arrivals": [],
-            }],
-        }))
+        scope = BatchFactScope(
+            BatchFacts(case.conn, material_day=date.today().isoformat()),
+            command=True,
+            mode="single_instance",
+            target_ref=b1_ref,
+        )
+        WorkbenchBatchMaterialService(case.conn).apply_normalized(
+            scope,
+            b1_ref,
+            normalize_material_changes(
+                {
+                    "removed_keys": [],
+                    "rows": [
+                        {
+                            "row_key": None,
+                            "material_ref": case.ref("material", "STEEL"),
+                            "required_quantity": 3,
+                            "available_quantity": 0,
+                            "operation_ref": _op_ref(case.conn, op2),
+                            "arrivals": [],
+                        }
+                    ],
+                }
+            ),
+        )
 
     accepted = case.accept(key="suite-partial-run-0001", settings=case.settings("B1", material_strategy="stage"))
     run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
@@ -358,7 +395,9 @@ def test_trial_multi_scenario_and_stage_material_deferral(case):
     adopter = trial_adoption_service(case.conn)
     checked = adopter.preview(s2["scenario_ref"])
     assert checked["validation"]["can_adopt"] is True, checked
-    adopted = adopter.adopt(s2["scenario_ref"], checked["write_context"]["write_token"], "suite-trial-ms-adopt1", INTENT)
+    adopted = adopter.adopt(
+        s2["scenario_ref"], checked["write_context"]["write_token"], "suite-trial-ms-adopt1", INTENT
+    )
     assert adopted["result"] == "committed"
 
 
@@ -367,14 +406,21 @@ def test_trial_respects_paused_execution_segment_constraint(case):
     case.conn.execute("UPDATE BatchOperations SET setup_us=0, unit_us=1440000000 WHERE id=?", (case.op_id,))
     case.conn.commit()
     v1_intent = _adopt_official_v1(case)
-    assert case.command("create", case.task(1, case.op_id), {
-        "actual_start": "2026-09-09T08:00:00",
-        "actual_end": "2026-09-09T09:00:00",
-        "completed_quantity": 5,
-        "effective_processing_hours": 1.0,
-        "actual_machine_ref": case.ref("machine", "M1"),
-        "actual_operator_ref": case.ref("operator", "O1"),
-    })["result"] == "committed"
+    assert (
+        case.command(
+            "create",
+            case.task(1, case.op_id),
+            {
+                "actual_start": "2026-09-09T08:00:00",
+                "actual_end": "2026-09-09T09:00:00",
+                "completed_quantity": 5,
+                "effective_processing_hours": 1.0,
+                "actual_machine_ref": case.ref("machine", "M1"),
+                "actual_operator_ref": case.ref("operator", "O1"),
+            },
+        )["result"]
+        == "committed"
+    )
     p1 = WorkbenchExecutionProgressService(case.conn, clock=lambda: datetime(2026, 9, 9, 9, 0)).register_pause(
         _op_ref(case.conn, case.op_id),
         {"reason": "让急单", "declared_operator": "调度员"},

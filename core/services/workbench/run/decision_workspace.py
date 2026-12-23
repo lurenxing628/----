@@ -161,8 +161,15 @@ _DEFERRED_MESSAGES = {
 
 
 def _unplanned(labels, status, code, message):
-    return {**labels, "row_ref": None, "status": status, "reason": {"code": code, "message": message},
-            "occupied_machine_refs": [], "occupied_operator_refs": [], "occupied_segments": []}
+    return {
+        **labels,
+        "row_ref": None,
+        "status": status,
+        "reason": {"code": code, "message": message},
+        "occupied_machine_refs": [],
+        "occupied_operator_refs": [],
+        "occupied_segments": [],
+    }
 
 
 def _attach_reference_delivery_fields(rows, all_tasks):
@@ -347,11 +354,7 @@ def project_reference_workspace_from_base(
         candidate_tasks = base.tasks_by_batch.get(batch_ref, ())
         unplanned_rows = base.unplanned_by_batch.get(batch_ref, ())
         deliveries = [deepcopy(base.delivery_by_batch_ref[batch_ref])]
-        summary = (
-            dict(base.full_delivery_summary)
-            if len(base.batch_refs) == 1
-            else delivery_summary(deliveries)
-        )
+        summary = dict(base.full_delivery_summary) if len(base.batch_refs) == 1 else delivery_summary(deliveries)
     else:
         candidate_tasks = base.all_tasks
         unplanned_rows = base.all_unplanned
@@ -441,11 +444,23 @@ def _reference_workspace(source, batch_ref, saved_deliveries):
     for ref in operation_refs - arranged - source.closed_out_operation_refs:
         row = deferred.get(ref)
         if row is not None:
-            unplanned.append(_unplanned(facts.baseline_operation_labels(row), "skipped", "material_deferred",
-                                        _DEFERRED_MESSAGES[row["reason"]]))
+            unplanned.append(
+                _unplanned(
+                    facts.baseline_operation_labels(row),
+                    "skipped",
+                    "material_deferred",
+                    _DEFERRED_MESSAGES[row["reason"]],
+                )
+            )
         else:
-            unplanned.append(_unplanned(operation_labels(facts, ref)[0], "unscheduled", "official_operation_unscheduled",
-                                        "受理时的正式安排尚未覆盖这道工序。"))
+            unplanned.append(
+                _unplanned(
+                    operation_labels(facts, ref)[0],
+                    "unscheduled",
+                    "official_operation_unscheduled",
+                    "受理时的正式安排尚未覆盖这道工序。",
+                )
+            )
     batches = {batch_ref} if batch_ref is not None else set(batch_refs)
     tasks = scoped_rows(
         all_tasks,
@@ -456,33 +471,76 @@ def _reference_workspace(source, batch_ref, saved_deliveries):
     tasks.sort(key=lambda row: (row["start"], row["operation_ref"], row["row_ref"]))
     unplanned = [row for row in unplanned if row["batch_ref"] in batches]
     unplanned.sort(key=operation_sequence_order)
-    tasks = [dict(row, operation_effort=public_operation_effort(source.preparation.compact("reference", row["operation_ref"])))
-             for row in tasks]
-    unplanned = [dict(row, operation_effort=public_operation_effort(source.preparation.compact("reference", row["operation_ref"])))
-                 for row in unplanned]
+    tasks = [
+        dict(
+            row, operation_effort=public_operation_effort(source.preparation.compact("reference", row["operation_ref"]))
+        )
+        for row in tasks
+    ]
+    unplanned = [
+        dict(
+            row, operation_effort=public_operation_effort(source.preparation.compact("reference", row["operation_ref"]))
+        )
+        for row in unplanned
+    ]
     deliveries, summary = _delivery_risks(source, batch_ref, batch_refs, all_tasks, saved_deliveries)
     graph = official_gantt_graph(all_tasks, source.facts, task_intervals=source.task_intervals("reference"))
     gaps = [gap for row in tasks for gap in row["data_gaps"]]
-    candidate = {"candidate_ref": source.selected_ref, "run_ref": source.run["run_ref"], "label": source.baseline["label"],
-                 "kind": "admission_official", "status": "completed" if summary["incomplete_batch_count"] == 0 else "partial",
-                 "task_count": len(all_tasks), "completeness": "complete" if summary["incomplete_batch_count"] == 0 else "partial",
-                 "metrics": {}, "data_gaps": gaps}
-    return {"candidate": candidate, "reference": source.baseline, "plan_ref": source.baseline["plan_ref"], "scope": source.scope,
-            "workspace_scope": {"resource_view": source.resource_view, "batch_refs": batch_refs,
-                                "operation_refs": sorted(arranged | operation_refs)},
-            "generation": {"run_ref": source.run["run_ref"], "accepted_at": source.run["accepted_at"], "finished_at": source.run["finished_at"],
-                           "input": source.capture["input"].settings, "baseline": source.baseline, "algorithm": None,
-                           "metadata_basis": "captured_at_run_admission", "execution_basis": "captured_at_run_admission", "data_gaps": gaps},
-            "tasks": tasks, "task_count": len(tasks), "candidate_task_count": len(all_tasks), "tasks_complete": True,
-            "task_span": task_span(tasks), "candidate_span": task_span(all_tasks),
-            "gantt_graph": graph, "unplanned_operations": unplanned, "unplanned_operation_count": len(unplanned),
-            "batch_ref": batch_ref, "time_scope": {"range_start": source.scope["range_start"], "range_end": source.scope["range_end"],
-                "interval": "half_open_overlap", "time_basis": "factory_local", "unplanned_policy": "included_without_time_interval"},
+    candidate = {
+        "candidate_ref": source.selected_ref,
+        "run_ref": source.run["run_ref"],
+        "label": source.baseline["label"],
+        "kind": "admission_official",
+        "status": "completed" if summary["incomplete_batch_count"] == 0 else "partial",
+        "task_count": len(all_tasks),
+        "completeness": "complete" if summary["incomplete_batch_count"] == 0 else "partial",
+        "metrics": {},
+        "data_gaps": gaps,
+    }
+    return {
+        "candidate": candidate,
+        "reference": source.baseline,
+        "plan_ref": source.baseline["plan_ref"],
+        "scope": source.scope,
+        "workspace_scope": {
+            "resource_view": source.resource_view,
+            "batch_refs": batch_refs,
+            "operation_refs": sorted(arranged | operation_refs),
+        },
+        "generation": {
+            "run_ref": source.run["run_ref"],
+            "accepted_at": source.run["accepted_at"],
+            "finished_at": source.run["finished_at"],
+            "input": source.capture["input"].settings,
+            "baseline": source.baseline,
+            "algorithm": None,
+            "metadata_basis": "captured_at_run_admission",
+            "execution_basis": "captured_at_run_admission",
             "data_gaps": gaps,
-            "delivery_risks": {
-                "items": deliveries,
-                "summary": summary,
-                "state": summary["state"],
-                "batch_count": len(deliveries),
-                "issues": [],
-            }}
+        },
+        "tasks": tasks,
+        "task_count": len(tasks),
+        "candidate_task_count": len(all_tasks),
+        "tasks_complete": True,
+        "task_span": task_span(tasks),
+        "candidate_span": task_span(all_tasks),
+        "gantt_graph": graph,
+        "unplanned_operations": unplanned,
+        "unplanned_operation_count": len(unplanned),
+        "batch_ref": batch_ref,
+        "time_scope": {
+            "range_start": source.scope["range_start"],
+            "range_end": source.scope["range_end"],
+            "interval": "half_open_overlap",
+            "time_basis": "factory_local",
+            "unplanned_policy": "included_without_time_interval",
+        },
+        "data_gaps": gaps,
+        "delivery_risks": {
+            "items": deliveries,
+            "summary": summary,
+            "state": summary["state"],
+            "batch_count": len(deliveries),
+            "issues": [],
+        },
+    }

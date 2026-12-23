@@ -14,7 +14,11 @@ def context_problem(row, *, operation_id, part_no, sequence):
         return _MISSING_CONTEXT
     if row["operation_id"] != operation_id or row["part_no"] != part_no or row["sequence"] != sequence:
         return "批次外协周期记录与这道工序的零件或工序号不一致，不能按当前模板猜测。"
-    if type(row["template_operation_id"]) is not int or row["template_operation_id"] <= 0 or row["template_status"] != "active":
+    if (
+        type(row["template_operation_id"]) is not int
+        or row["template_operation_id"] <= 0
+        or row["template_status"] != "active"
+    ):
         return "建立批次外协周期记录时没有有效的模板工序。请核对来源后从工艺模板更新工序。"
     if not is_ref(row["template_operation_ref"]):
         return "批次外协周期记录缺少模板工序来源编号，请联系维护人员核对。"
@@ -32,9 +36,14 @@ def group_from_context(row):
     if row["group_id"] is None:
         return None
     total_us = row["total_us"]
-    return {"ref": row["group_ref"], "business_code": row["group_id"],
-            "merge_mode": row["merge_mode"], "total_days": None if total_us is None else us_to_days(total_us),
-            "start_sequence": row["start_sequence"], "end_sequence": row["end_sequence"]}
+    return {
+        "ref": row["group_ref"],
+        "business_code": row["group_id"],
+        "merge_mode": row["merge_mode"],
+        "total_days": None if total_us is None else us_to_days(total_us),
+        "start_sequence": row["start_sequence"],
+        "end_sequence": row["end_sequence"],
+    }
 
 
 SUPPLIER_CONFLICT = "合并外协段的供应商与保存的规则不一致。请核对整段供应商后，从工艺模板预览更新批次工序。"

@@ -24,9 +24,13 @@ def _value(value, field, row, fmt):
     if value.startswith("\\"):
         value = "\\" + value
     if fmt == "xlsx" and has_invalid_xlsx_text(value):
-        raise file_error("这个格子里有 XLSX 放不下的字符，或者超过 32767 个字，没有导出，内容也没有被截断。请改用 CSV。", row, field)
+        raise file_error(
+            "这个格子里有 XLSX 放不下的字符，或者超过 32767 个字，没有导出，内容也没有被截断。请改用 CSV。", row, field
+        )
     if fmt == "csv" and "\x00" in value:
-        raise file_error("这个格子里有 CSV 处理不了的空字符，没有导出，原内容也没有被删。请到资料总览修正后重试。", row, field)
+        raise file_error(
+            "这个格子里有 CSV 处理不了的空字符，没有导出，原内容也没有被删。请到资料总览修正后重试。", row, field
+        )
     return value
 
 
@@ -36,7 +40,10 @@ def write_relation_file(kind, rows, fmt, *, template=False):
     if fmt == "csv":
         return _csv(kind, rows, filename)
     return write_template_xlsx(
-        rows, filename, template, descriptor,
+        rows,
+        filename,
+        template,
+        descriptor,
         cell_value=lambda raw, field, row_no: _value(raw, field, row_no, "xlsx"),
     )
 

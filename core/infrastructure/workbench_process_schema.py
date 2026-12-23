@@ -12,8 +12,19 @@ PROCESS_ENTITY_TABLES: Dict[str, Tuple[str, Tuple[str, ...]]] = {
 }
 _UPDATE_COLUMNS: Dict[str, Tuple[str, ...]] = {
     "template_operation": (
-        "id", "part_no", "seq", "op_type_id", "op_type_name", "source", "supplier_id",
-        "ext_us", "ext_group_id", "setup_us", "unit_us", "status", "created_at",
+        "id",
+        "part_no",
+        "seq",
+        "op_type_id",
+        "op_type_name",
+        "source",
+        "supplier_id",
+        "ext_us",
+        "ext_group_id",
+        "setup_us",
+        "unit_us",
+        "status",
+        "created_at",
     ),
 }
 _INDEXES = {
@@ -25,8 +36,12 @@ _INDEXES = {
 def process_objects() -> Dict[str, str]:
     objects = dict(_INDEXES)
     for kind, (table, columns) in PROCESS_ENTITY_TABLES.items():
-        objects.update(identity_triggers(
-            kind, table, columns,
-            update_columns=_UPDATE_COLUMNS.get(kind, ()),
-        ))
+        objects.update(
+            identity_triggers(
+                kind,
+                table,
+                columns,
+                update_columns=_UPDATE_COLUMNS.get(kind, ()),
+            )
+        )
     return objects

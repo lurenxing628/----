@@ -25,8 +25,14 @@ def archived_external_judge(facts):
 
 def external_group(judge, op, part_no):
     """一道外协工序按 ``judge`` 核对出的原外协分组（未分组为 None）；记录不成立时整稿不能建，报 trial_base_incomplete。"""
-    context, problem = judge(op["id"], part_no=part_no, sequence=op["seq"], supplier_id=op["supplier_id"],
-                             batch_id=op["batch_id"], piece_id=op["piece_id"])
+    context, problem = judge(
+        op["id"],
+        part_no=part_no,
+        sequence=op["seq"],
+        supplier_id=op["supplier_id"],
+        batch_id=op["batch_id"],
+        piece_id=op["piece_id"],
+    )
     if context is None:
         reject("trial_base_incomplete", problem)
     return context if context["group_id"] is not None else None

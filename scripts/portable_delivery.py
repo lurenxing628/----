@@ -1,4 +1,5 @@
 """Wrap verified portable 7z volumes in self-contained ZIPs below a byte limit."""
+
 from __future__ import annotations
 
 import argparse
@@ -308,14 +309,10 @@ def main() -> None:
         csv_file(bootstrap / "parts.csv", rows)
         (bootstrap / "README.txt").write_bytes(readme_bytes)
         bootstrap_entries = [
-            (file, file.relative_to(bootstrap).as_posix())
-            for file in sorted(bootstrap.rglob("*"))
-            if file.is_file()
+            (file, file.relative_to(bootstrap).as_posix()) for file in sorted(bootstrap.rglob("*")) if file.is_file()
         ]
         support_records = [
-            record(file, relative)
-            for file, relative in bootstrap_entries
-            if not relative.startswith("payload/")
+            record(file, relative) for file, relative in bootstrap_entries if not relative.startswith("payload/")
         ]
         support_csv = bootstrap / "support.csv"
         csv_file(support_csv, support_records)
@@ -324,10 +321,19 @@ def main() -> None:
         first_record = archive(first, first_entries, maximum_bytes)
         checks.insert(0, first_record)
         (prepared / "README.txt").write_bytes(readme_bytes)
-        (prepared / "delivery.json").write_text(json.dumps({"maximum_bytes_exclusive": maximum_bytes,
-            "original_payload_files": len(file_records), "original_payload_bytes": sum(item["Bytes"] for item in file_records),
-            "integrity": "ZIP/7z native archive check and extracted file-size list",
-            "archives": checks}, indent=2), encoding="utf-8")
+        (prepared / "delivery.json").write_text(
+            json.dumps(
+                {
+                    "maximum_bytes_exclusive": maximum_bytes,
+                    "original_payload_files": len(file_records),
+                    "original_payload_bytes": sum(item["Bytes"] for item in file_records),
+                    "integrity": "ZIP/7z native archive check and extracted file-size list",
+                    "archives": checks,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
         prepared.rename(output)
     print(json.dumps(checks))
 

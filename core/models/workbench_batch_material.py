@@ -31,8 +31,12 @@ def normalize_arrivals(value, path, *, max_entries):
     for index, row in enumerate(value):
         item = path + "." + str(index)
         object_fields(row, ("arrival_date", "quantity"), ("arrival_date", "quantity"))
-        rows.append({"arrival_date": local_date(row["arrival_date"], item + ".arrival_date").isoformat(),
-                     "quantity": _material_quantity(row["quantity"], item + ".quantity", positive=True)})
+        rows.append(
+            {
+                "arrival_date": local_date(row["arrival_date"], item + ".arrival_date").isoformat(),
+                "quantity": _material_quantity(row["quantity"], item + ".quantity", positive=True),
+            }
+        )
     return sorted(rows, key=lambda row: (row["arrival_date"], row["quantity"]))
 
 
@@ -64,13 +68,20 @@ def normalize_material_changes(payload):
     for index, row in enumerate(rows):
         path = "rows." + str(index)
         # operation_ref 必填：值为 null 表示开工前用料，否则是本批次的整批用料工序。
-        object_fields(row, ("row_key", "material_ref", "required_quantity", "available_quantity", "operation_ref", "arrivals", "unit"),
-                      ("row_key", "material_ref", "required_quantity", "available_quantity", "operation_ref"))
-        item = {"row_key": _key(row["row_key"]) if row["row_key"] is not None else None,
+        object_fields(
+            row,
+            ("row_key", "material_ref", "required_quantity", "available_quantity", "operation_ref", "arrivals", "unit"),
+            ("row_key", "material_ref", "required_quantity", "available_quantity", "operation_ref"),
+        )
+        item = {
+            "row_key": _key(row["row_key"]) if row["row_key"] is not None else None,
             "material_ref": public_ref(row["material_ref"]),
-            "required_quantity": _material_quantity(row["required_quantity"], path + ".required_quantity", positive=True),
+            "required_quantity": _material_quantity(
+                row["required_quantity"], path + ".required_quantity", positive=True
+            ),
             "available_quantity": _material_quantity(row["available_quantity"], path + ".available_quantity"),
-            "operation_ref": public_ref(row["operation_ref"]) if row["operation_ref"] is not None else None}
+            "operation_ref": public_ref(row["operation_ref"]) if row["operation_ref"] is not None else None,
+        }
         if "arrivals" in row:
             max_entries = MAX_MATERIAL_ARRIVALS if item["row_key"] is None else _MAX_STORED_ARRIVALS
             item["arrivals"] = normalize_arrivals(row["arrivals"], path + ".arrivals", max_entries=max_entries)

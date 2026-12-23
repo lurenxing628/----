@@ -71,13 +71,9 @@ def _encoded_payload_byte_count(payload: Any) -> int:
         envelope: EncodedBytesPayload = payload
         count = envelope.encoded_byte_count()
         if type(count) is not int or count < 0:
-            raise TypeError(
-                f"encoded_byte_count() must return a non-negative int, got {count!r}"
-            )
+            raise TypeError(f"encoded_byte_count() must return a non-negative int, got {count!r}")
         return count
-    raise TypeError(
-        f"CachedValue.encoded_bytes requires bytes or EncodedBytesPayload, got {type(payload).__name__}"
-    )
+    raise TypeError(f"CachedValue.encoded_bytes requires bytes or EncodedBytesPayload, got {type(payload).__name__}")
 
 
 def _bounded_key_byte_count(value: Any, *, limit: int) -> int:
@@ -431,8 +427,7 @@ class WorkbenchReadCache:
 
         assert isinstance(item, _CacheItem)
         while self._entries and (
-            self._total_bytes + item.size_bytes > self._max_bytes
-            or len(self._entries) >= self._max_entries
+            self._total_bytes + item.size_bytes > self._max_bytes or len(self._entries) >= self._max_entries
         ):
             _, evicted_byte = self._entries.popitem(last=False)
             self._total_bytes -= evicted_byte.size_bytes

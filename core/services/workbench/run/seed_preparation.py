@@ -102,7 +102,11 @@ def prepare_seed_preparation(
 
 
 def _raise_downstream_seed_conflict(
-    *, op_id: int, completed_op_id: int, is_continuation: bool, is_execution: bool,
+    *,
+    op_id: int,
+    completed_op_id: int,
+    is_continuation: bool,
+    is_execution: bool,
 ) -> None:
     if is_continuation:
         raise AppError(
@@ -136,9 +140,11 @@ def _raise_downstream_seed_conflict(
 
 
 def _raise_merged_seed_conflict(*, op_id: int, completed_op_id: int) -> None:
-    raise AppError(ErrorCode.SCHEDULE_CONFLICT,
+    raise AppError(
+        ErrorCode.SCHEDULE_CONFLICT,
         "同一个合并外协组的原安排起止不一致，本次没有写入新排程。请核对现场记录和原安排。",
-        details={"reason": "execution_merged_group_split", "op_id": op_id, "completed_op_id": completed_op_id})
+        details={"reason": "execution_merged_group_split", "op_id": op_id, "completed_op_id": completed_op_id},
+    )
 
 
 def _later_completed_slot(cand, existing) -> bool:

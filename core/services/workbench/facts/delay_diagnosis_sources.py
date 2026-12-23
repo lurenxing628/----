@@ -66,24 +66,30 @@ from .project_frame import ProjectFrame
 from .trial_source_candidate import CandidateTrialSource
 from .trial_source_official import OfficialTrialSource
 
-_RETAINED_REASONS = frozenset((
-    RetentionReason.HOLD_WINDOW.value,
-    RetentionReason.BATCH_PINNED.value,
-    RetentionReason.BASELINE_FILL.value,
-    RetentionReason.REPORT_PROTECTED.value,
-))
+_RETAINED_REASONS = frozenset(
+    (
+        RetentionReason.HOLD_WINDOW.value,
+        RetentionReason.BATCH_PINNED.value,
+        RetentionReason.BASELINE_FILL.value,
+        RetentionReason.REPORT_PROTECTED.value,
+    )
+)
 
-_PROVEN_WORK_ROLES = frozenset((
-    DELAY_ROLE_PLANNED,
-    DELAY_ROLE_PAUSED,
-    DELAY_ROLE_RETAINED,
-))
+_PROVEN_WORK_ROLES = frozenset(
+    (
+        DELAY_ROLE_PLANNED,
+        DELAY_ROLE_PAUSED,
+        DELAY_ROLE_RETAINED,
+    )
+)
 
-_ACTUAL_OCC_ROLES = frozenset((
-    OCC_ROLE_TRIAL_ACTUAL,
-    OCC_ROLE_OUTSIDE_ACTUAL,
-    OCC_ROLE_ACTUAL,
-))
+_ACTUAL_OCC_ROLES = frozenset(
+    (
+        OCC_ROLE_TRIAL_ACTUAL,
+        OCC_ROLE_OUTSIDE_ACTUAL,
+        OCC_ROLE_ACTUAL,
+    )
+)
 
 _CALENDAR_CAPTURE_TABLES = (
     "WorkbenchCalendarDefaults",
@@ -225,20 +231,22 @@ def _expand_task_segments(
         is_actual = seg.role == "actual"
         if is_actual and (last_actual_end is None or e_us > last_actual_end):
             last_actual_end = e_us
-        specs.append(DelayNodeSegmentSpec(
-            s_us,
-            e_us,
-            m_key,
-            o_key,
-            is_actual,
-            resources=DelaySegmentResources(
-                m_ref,
-                m_label,
-                o_ref,
-                o_label,
-                segment_index=seg.index if public_segments else None,
-            ),
-        ))
+        specs.append(
+            DelayNodeSegmentSpec(
+                s_us,
+                e_us,
+                m_key,
+                o_key,
+                is_actual,
+                resources=DelaySegmentResources(
+                    m_ref,
+                    m_label,
+                    o_ref,
+                    o_label,
+                    segment_index=seg.index if public_segments else None,
+                ),
+            )
+        )
     has_planned = any(not spec.is_actual for spec in specs)
     if not is_actual_op and not has_planned and interval[1] >= interval[0]:
         m_info = task["machine"]
@@ -247,14 +255,16 @@ def _expand_task_segments(
         m_label = m_info["label"] if m_info is not None else None
         o_ref = o_info["ref"] if o_info is not None else None
         o_label = o_info["label"] if o_info is not None else None
-        specs.append(DelayNodeSegmentSpec(
-            datetime_to_us(interval[0]),
-            datetime_to_us(interval[1]),
-            key_by_ref.get(("machine", m_ref)) if m_ref else None,
-            key_by_ref.get(("operator", o_ref)) if o_ref else None,
-            False,
-            resources=DelaySegmentResources(m_ref, m_label, o_ref, o_label, segment_index=None),
-        ))
+        specs.append(
+            DelayNodeSegmentSpec(
+                datetime_to_us(interval[0]),
+                datetime_to_us(interval[1]),
+                key_by_ref.get(("machine", m_ref)) if m_ref else None,
+                key_by_ref.get(("operator", o_ref)) if o_ref else None,
+                False,
+                resources=DelaySegmentResources(m_ref, m_label, o_ref, o_label, segment_index=None),
+            )
+        )
     return tuple(specs), last_actual_end
 
 
@@ -286,15 +296,17 @@ def _run_source_members(
         for spec in specs:
             if spec.end_us <= spec.start_us:
                 continue
-            members.append(DelaySourceMember(
-                operation_ref=op_ref,
-                start_us=spec.start_us,
-                end_us=spec.end_us,
-                machine_key=spec.machine_key,
-                operator_key=spec.operator_key,
-                is_actual=spec.is_actual,
-                label=label,
-            ))
+            members.append(
+                DelaySourceMember(
+                    operation_ref=op_ref,
+                    start_us=spec.start_us,
+                    end_us=spec.end_us,
+                    machine_key=spec.machine_key,
+                    operator_key=spec.operator_key,
+                    is_actual=spec.is_actual,
+                    label=label,
+                )
+            )
     return members, segs_by_op
 
 
@@ -320,15 +332,17 @@ def _unarranged_actual_source_members(
         op = facts.operation(op_ref)
         label = _op_label(op["seq"], op["op_type_name"], op["piece_id"])
         for start_dt, end_dt, machine, operator in segments:
-            members.append(DelaySourceMember(
-                operation_ref=op_ref,
-                start_us=datetime_to_us(start_dt),
-                end_us=datetime_to_us(end_dt),
-                machine_key=key_by_ref.get(("machine", machine["ref"])),
-                operator_key=key_by_ref.get(("operator", operator["ref"])),
-                is_actual=True,
-                label=label,
-            ))
+            members.append(
+                DelaySourceMember(
+                    operation_ref=op_ref,
+                    start_us=datetime_to_us(start_dt),
+                    end_us=datetime_to_us(end_dt),
+                    machine_key=key_by_ref.get(("machine", machine["ref"])),
+                    operator_key=key_by_ref.get(("operator", operator["ref"])),
+                    is_actual=True,
+                    label=label,
+                )
+            )
     return members
 
 
@@ -390,10 +404,12 @@ def closed_out_actual_candidates(
             op_ref = task.operation_ref
             op = facts.operation(op_ref)
             label = _op_label(op["seq"], op["op_type_name"], op["piece_id"])
-            items.append((
-                task.finish_us,
-                _actual_meta(op_ref, label, report_ref=_exit_report_ref(facts.execution.get(op_ref))),
-            ))
+            items.append(
+                (
+                    task.finish_us,
+                    _actual_meta(op_ref, label, report_ref=_exit_report_ref(facts.execution.get(op_ref))),
+                )
+            )
         by_batch[batch_id] = tuple(items)
     return by_batch
 
@@ -422,9 +438,7 @@ def register_run_candidate_delay(
     """Register one run candidate's source & all its batches into ``diag_request``."""
     relations, topo_missing = relations_cache
     covered_op_refs = {task["operation_ref"] for task in tasks}
-    extra_members = _unarranged_actual_source_members(
-        facts, occupied_by_op, covered_op_refs, key_by_ref=key_by_ref
-    )
+    extra_members = _unarranged_actual_source_members(facts, occupied_by_op, covered_op_refs, key_by_ref=key_by_ref)
     members, segs_by_op = _run_source_members(
         tasks,
         intervals,
@@ -492,29 +506,31 @@ def register_run_candidate_delay(
             o_info = task["operator"]
             m_ref = m_info["ref"] if m_info is not None else None
             o_ref = o_info["ref"] if o_info is not None else None
-            nodes.append(DelayNodeSpec(
-                operation_ref=op_ref,
-                label=_op_label(task["sequence"], task.get("process_label"), task.get("piece_id")),
-                start_us=datetime_to_us(start_dt),
-                end_us=datetime_to_us(end_dt),
-                machine_key=key_by_ref.get(("machine", m_ref)) if m_ref else None,
-                operator_key=key_by_ref.get(("operator", o_ref)) if o_ref else None,
-                role=role,
-                urgent=urgent,
-                predecessor_op_refs=pred_refs,
-                gates=gates,
-                group_key=group_key,
-                work_us=work_us,
-                first_start_us=first_start_us,
-                segments=segs,
-                source=task["source"],
-                machine_ref=m_ref,
-                machine_label=m_info["label"] if m_info is not None else None,
-                operator_ref=o_ref,
-                operator_label=o_info["label"] if o_info is not None else None,
-                row_ref=row_ref,
-                report_ref=_exit_report_ref(execution) if op_ref in actual_refs else None,
-            ))
+            nodes.append(
+                DelayNodeSpec(
+                    operation_ref=op_ref,
+                    label=_op_label(task["sequence"], task.get("process_label"), task.get("piece_id")),
+                    start_us=datetime_to_us(start_dt),
+                    end_us=datetime_to_us(end_dt),
+                    machine_key=key_by_ref.get(("machine", m_ref)) if m_ref else None,
+                    operator_key=key_by_ref.get(("operator", o_ref)) if o_ref else None,
+                    role=role,
+                    urgent=urgent,
+                    predecessor_op_refs=pred_refs,
+                    gates=gates,
+                    group_key=group_key,
+                    work_us=work_us,
+                    first_start_us=first_start_us,
+                    segments=segs,
+                    source=task["source"],
+                    machine_ref=m_ref,
+                    machine_label=m_info["label"] if m_info is not None else None,
+                    operator_ref=o_ref,
+                    operator_label=o_info["label"] if o_info is not None else None,
+                    row_ref=row_ref,
+                    report_ref=_exit_report_ref(execution) if op_ref in actual_refs else None,
+                )
+            )
 
         all_batch_ops = facts.operation_refs_by_batch.get(batch_id, frozenset())
         deferred_ops: List[Dict[str, Any]] = []
@@ -539,12 +555,14 @@ def register_run_candidate_delay(
             label = _op_label(op["seq"], op["op_type_name"], op["piece_id"])
             if op_ref in deferred_refs:
                 disp_row = disposition[op_ref]
-                deferred_ops.append({
-                    "operation_ref": op_ref,
-                    "label": label,
-                    "reason": defer_reason_by_op_id[op["id"]],
-                    "material_ready_date": disp_row["material_ready_date"],
-                })
+                deferred_ops.append(
+                    {
+                        "operation_ref": op_ref,
+                        "label": label,
+                        "reason": defer_reason_by_op_id[op["id"]],
+                        "material_ready_date": disp_row["material_ready_date"],
+                    }
+                )
             else:
                 unplanned_ops.append({"operation_ref": op_ref, "label": label})
 
@@ -578,9 +596,7 @@ def register_run_official_delay(
     tasks = official_details["tasks"]
     intervals = official_details["task_intervals"]
     seed_op_refs = {
-        task["operation_ref"]
-        for task in tasks
-        if task["basis_kind"] == ScheduleBasisKind.EXECUTION_SEED.value
+        task["operation_ref"] for task in tasks if task["basis_kind"] == ScheduleBasisKind.EXECUTION_SEED.value
     }
     members, segs_by_op = _run_source_members(
         tasks,
@@ -646,30 +662,32 @@ def register_run_official_delay(
             o_info = task["operator"]
             m_ref = m_info["ref"] if m_info is not None else None
             o_ref = o_info["ref"] if o_info is not None else None
-            nodes.append(DelayNodeSpec(
-                operation_ref=op_ref,
-                label=_op_label(task["sequence"], task.get("process_label"), task.get("piece_id")),
-                start_us=datetime_to_us(start_dt),
-                end_us=datetime_to_us(end_dt),
-                machine_key=key_by_ref.get(("machine", m_ref)) if m_ref else None,
-                operator_key=key_by_ref.get(("operator", o_ref)) if o_ref else None,
-                role=role,
-                urgent=urgent,
-                predecessor_op_refs=tuple(relations[op_ref]),
-                gates=(),
-                group_key=_merged_external_group_key_from_effort(task["source"], eff, task.get("piece_id")),
-                work_us=work_us,
-                first_start_us=first_start_us,
-                segments=segs,
-                source=task["source"],
-                machine_ref=m_ref,
-                machine_label=m_info["label"] if m_info is not None else None,
-                operator_ref=o_ref,
-                operator_label=o_info["label"] if o_info is not None else None,
-                task_ref=task["task_ref"],
-                row_ref=row_ref,
-                report_ref=sched_row["exit_report_ref"],
-            ))
+            nodes.append(
+                DelayNodeSpec(
+                    operation_ref=op_ref,
+                    label=_op_label(task["sequence"], task.get("process_label"), task.get("piece_id")),
+                    start_us=datetime_to_us(start_dt),
+                    end_us=datetime_to_us(end_dt),
+                    machine_key=key_by_ref.get(("machine", m_ref)) if m_ref else None,
+                    operator_key=key_by_ref.get(("operator", o_ref)) if o_ref else None,
+                    role=role,
+                    urgent=urgent,
+                    predecessor_op_refs=tuple(relations[op_ref]),
+                    gates=(),
+                    group_key=_merged_external_group_key_from_effort(task["source"], eff, task.get("piece_id")),
+                    work_us=work_us,
+                    first_start_us=first_start_us,
+                    segments=segs,
+                    source=task["source"],
+                    machine_ref=m_ref,
+                    machine_label=m_info["label"] if m_info is not None else None,
+                    operator_ref=o_ref,
+                    operator_label=o_info["label"] if o_info is not None else None,
+                    task_ref=task["task_ref"],
+                    row_ref=row_ref,
+                    report_ref=sched_row["exit_report_ref"],
+                )
+            )
 
         deferred_ops = [
             {
@@ -797,64 +815,72 @@ def build_official_plan_diagnosis_frame(
                 o_label = seg.operator["label"] if seg.operator is not None else None
                 if m_ref:
                     machine_refs.add(m_ref)
-                specs.append(DelayNodeSegmentSpec(
-                    s_us,
-                    e_us,
-                    m_ref,
-                    o_ref,
-                    seg.role == "actual",
-                    resources=DelaySegmentResources(
+                specs.append(
+                    DelayNodeSegmentSpec(
+                        s_us,
+                        e_us,
                         m_ref,
-                        m_label,
                         o_ref,
-                        o_label,
-                        segment_index=seg.index if public_segments else None,
-                    ),
-                ))
+                        seg.role == "actual",
+                        resources=DelaySegmentResources(
+                            m_ref,
+                            m_label,
+                            o_ref,
+                            o_label,
+                            segment_index=seg.index if public_segments else None,
+                        ),
+                    )
+                )
             if (
                 row["basis_kind"] != ScheduleBasisKind.EXECUTION_SEED.value
                 and not any(not spec.is_actual for spec in specs)
                 and row["end_us"] >= row["start_us"]
             ):
-                specs.append(DelayNodeSegmentSpec(
-                    row["start_us"],
-                    row["end_us"],
-                    row_m_ref,
-                    row_o_ref,
-                    False,
-                    resources=DelaySegmentResources(
+                specs.append(
+                    DelayNodeSegmentSpec(
+                        row["start_us"],
+                        row["end_us"],
                         row_m_ref,
-                        row["machine_label"],
                         row_o_ref,
-                        row["operator_label"],
-                        segment_index=None,
-                    ),
-                ))
+                        False,
+                        resources=DelaySegmentResources(
+                            row_m_ref,
+                            row["machine_label"],
+                            row_o_ref,
+                            row["operator_label"],
+                            segment_index=None,
+                        ),
+                    )
+                )
         segs_by_op[op_ref] = tuple(specs)
         label = _op_label(row["seq"], row["op_type_name"], row["piece_id"])
         for spec in specs:
             if spec.end_us <= spec.start_us:
                 continue
-            members.append(DelaySourceMember(
-                operation_ref=op_ref,
-                start_us=spec.start_us,
-                end_us=spec.end_us,
-                machine_key=spec.machine_key,
-                operator_key=spec.operator_key,
-                is_actual=spec.is_actual,
-                label=label,
-            ))
+            members.append(
+                DelaySourceMember(
+                    operation_ref=op_ref,
+                    start_us=spec.start_us,
+                    end_us=spec.end_us,
+                    machine_key=spec.machine_key,
+                    operator_key=spec.operator_key,
+                    is_actual=spec.is_actual,
+                    label=label,
+                )
+            )
 
     source_idx = diag_request.add_source(anchor_us, members)
     efforts = operation_effort or {}
     deferred_by_batch: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for drow in deferred_rows:
-        deferred_by_batch[drow["batch_ref"]].append({
-            "operation_ref": drow["operation_ref"],
-            "label": _op_label(drow["seq"], drow["op_type_name"], drow["piece_id"]),
-            "reason": drow["reason"],
-            "material_ready_date": None,
-        })
+        deferred_by_batch[drow["batch_ref"]].append(
+            {
+                "operation_ref": drow["operation_ref"],
+                "label": _op_label(drow["seq"], drow["op_type_name"], drow["piece_id"]),
+                "reason": drow["reason"],
+                "material_ready_date": None,
+            }
+        )
 
     for batch_ref, dlv_idx in batch_indices.items():
         head = batch_heads_by_ref[batch_ref]
@@ -882,11 +908,7 @@ def build_official_plan_diagnosis_frame(
             if role in _PROVEN_WORK_ROLES and row["source"] == SourceType.INTERNAL.value:
                 if eff is not None and eff["required_standard_us"] is not None:
                     work_us = eff["required_standard_us"]
-                elif (
-                    role != DELAY_ROLE_PAUSED
-                    and op_ref not in parsed_frozen_segments
-                    and row["quantity"] is not None
-                ):
+                elif role != DELAY_ROLE_PAUSED and op_ref not in parsed_frozen_segments and row["quantity"] is not None:
                     std_us = row["setup_us"] + row["unit_us"] * row["quantity"]
                     if std_us >= 0:
                         work_us = std_us
@@ -895,29 +917,31 @@ def build_official_plan_diagnosis_frame(
             first_start_us = row["first_actual_start_us"]
             row_m_ref = row["machine_ref"]
             row_o_ref = row["operator_ref"]
-            nodes.append(DelayNodeSpec(
-                operation_ref=op_ref,
-                label=_op_label(row["seq"], row["op_type_name"], row["piece_id"]),
-                start_us=row["start_us"],
-                end_us=row["end_us"],
-                machine_key=row_m_ref,
-                operator_key=row_o_ref,
-                role=role,
-                urgent=urgent,
-                predecessor_op_refs=tuple(relations[op_ref]),
-                gates=(),
-                group_key=_merged_external_group_key_from_effort(row["source"], eff, row["piece_id"]),
-                work_us=work_us,
-                first_start_us=first_start_us,
-                segments=segs,
-                source=row["source"],
-                machine_ref=row_m_ref,
-                machine_label=row["machine_label"],
-                operator_ref=row_o_ref,
-                operator_label=row["operator_label"],
-                task_ref=row["task_ref"],
-                report_ref=row["exit_report_ref"],
-            ))
+            nodes.append(
+                DelayNodeSpec(
+                    operation_ref=op_ref,
+                    label=_op_label(row["seq"], row["op_type_name"], row["piece_id"]),
+                    start_us=row["start_us"],
+                    end_us=row["end_us"],
+                    machine_key=row_m_ref,
+                    operator_key=row_o_ref,
+                    role=role,
+                    urgent=urgent,
+                    predecessor_op_refs=tuple(relations[op_ref]),
+                    gates=(),
+                    group_key=_merged_external_group_key_from_effort(row["source"], eff, row["piece_id"]),
+                    work_us=work_us,
+                    first_start_us=first_start_us,
+                    segments=segs,
+                    source=row["source"],
+                    machine_ref=row_m_ref,
+                    machine_label=row["machine_label"],
+                    operator_ref=row_o_ref,
+                    operator_label=row["operator_label"],
+                    task_ref=row["task_ref"],
+                    report_ref=row["exit_report_ref"],
+                )
+            )
         actual_candidates = [
             (
                 node.end_us,
@@ -954,15 +978,15 @@ def _trial_live_calendar_encoder(live: Mapping[str, Any], *, needs_downtimes: bo
     if not all(capture.holds(name) for name in _CALENDAR_CAPTURE_TABLES):
         return unread_calendar_encoder(machines_by_id, operators_by_id)
     downtimes = (
-        live["preflight_facts"].captured_tables(("MachineDowntimes",))["MachineDowntimes"]
-        if needs_downtimes
-        else ()
+        live["preflight_facts"].captured_tables(("MachineDowntimes",))["MachineDowntimes"] if needs_downtimes else ()
     )
     cal_rows = CalendarRows(
         defaults=capture.table("WorkbenchCalendarDefaults"),
         global_days=capture.table("WorkCalendar"),
         personal_days=capture.table("OperatorCalendar"),
-        operator_shifts={row["operator_id"]: row["shift_profile_id"] for row in capture.table("WorkbenchOperatorProfiles")},
+        operator_shifts={
+            row["operator_id"]: row["shift_profile_id"] for row in capture.table("WorkbenchOperatorProfiles")
+        },
         shift_profiles={row["profile_id"]: row for row in capture.table("WorkbenchShiftProfiles")},
         shift_patterns=capture.table("WorkbenchShiftPatternDays"),
         machines=machines_by_id,
@@ -999,12 +1023,14 @@ def _trial_missing_ops(
         label = _op_label(op["seq"], op.get("op_type_name"), op.get("piece_id"))
         if op_ref in deferred_refs:
             reason, ready_date = deferred_reason_and_date.get(op_ref, (None, None))
-            deferred_ops.append({
-                "operation_ref": op_ref,
-                "label": label,
-                "reason": reason,
-                "material_ready_date": ready_date,
-            })
+            deferred_ops.append(
+                {
+                    "operation_ref": op_ref,
+                    "label": label,
+                    "reason": reason,
+                    "material_ready_date": ready_date,
+                }
+            )
         else:
             unplanned_ops.append({"operation_ref": op_ref, "label": label})
     return deferred_ops, unplanned_ops
@@ -1053,9 +1079,7 @@ def attach_trial_delay_diagnosis(
     before_disp = origin.source.disposition if is_candidate_origin else {}
     before_source_exec = origin.source_execution
     official_deferred_reasons: Mapping[str, Optional[str]] = (
-        origin.source.document.get("deferred_reasons") or {}
-        if is_official_origin
-        else {}
+        origin.source.document.get("deferred_reasons") or {} if is_official_origin else {}
     )
 
     def _live_key(kind: str, ref: Optional[str]) -> Optional[str]:
@@ -1138,9 +1162,7 @@ def attach_trial_delay_diagnosis(
                     last_history_end_us = e_us
                 m_key = _live_key("machine", m_ref)
                 o_key = _live_key("operator", o_ref)
-                seg_res = _seg_resources(
-                    row, m_ref, o_ref, is_after=is_after, new_slot=False, actual_index=seg_idx
-                )
+                seg_res = _seg_resources(row, m_ref, o_ref, is_after=is_after, new_slot=False, actual_index=seg_idx)
                 seg_specs.append(DelayNodeSegmentSpec(s_us, e_us, m_key, o_key, True, resources=seg_res))
                 source_members.append(DelaySourceMember(op_ref, s_us, e_us, m_key, o_key, True, label=label))
             is_seed_segs = side.role == "completed_actual"
@@ -1162,23 +1184,23 @@ def attach_trial_delay_diagnosis(
                 source_members.append(DelaySourceMember(op_ref, s_us, e_us, m_key, o_key, is_seed_segs, label=label))
             m_ref = arr.get("machine_ref")
             o_ref = arr.get("operator_ref")
-            node_res = _seg_resources(
-                row, m_ref, o_ref, is_after=is_after, new_slot=is_new, actual_index=None
-            )
+            node_res = _seg_resources(row, m_ref, o_ref, is_after=is_after, new_slot=is_new, actual_index=None)
             if (
                 not is_external
                 and not is_seed_segs
                 and not any(not spec.is_actual for spec in seg_specs)
                 and side.span[1] >= side.span[0]
             ):
-                seg_specs.append(DelayNodeSegmentSpec(
-                    datetime_to_us(side.span[0]),
-                    datetime_to_us(side.span[1]),
-                    _live_key("machine", m_ref),
-                    _live_key("operator", o_ref),
-                    False,
-                    resources=node_res,
-                ))
+                seg_specs.append(
+                    DelayNodeSegmentSpec(
+                        datetime_to_us(side.span[0]),
+                        datetime_to_us(side.span[1]),
+                        _live_key("machine", m_ref),
+                        _live_key("operator", o_ref),
+                        False,
+                        resources=node_res,
+                    )
+                )
             if batch_ref not in indices:
                 continue
             if not is_external and any(
@@ -1265,51 +1287,55 @@ def attach_trial_delay_diagnosis(
             elif is_candidate_origin:
                 snap = before_source_exec.get(op_ref)
                 node_report_ref = (
-                    _exit_report_ref(snap)
-                    if snap is not None and is_valid_completed_execution(snap)
-                    else None
+                    _exit_report_ref(snap) if snap is not None and is_valid_completed_execution(snap) else None
                 )
             else:
                 node_report_ref = original.get("source_exit_report_ref") if side.role == "completed_actual" else None
-            nodes_by_batch[batch_ref].append(DelayNodeSpec(
-                operation_ref=op_ref,
-                label=label,
-                start_us=datetime_to_us(side.span[0]),
-                end_us=datetime_to_us(side.span[1]),
-                machine_key=_live_key("machine", m_ref),
-                operator_key=_live_key("operator", o_ref),
-                role=role,
-                urgent=original["batch"]["priority"] in RUSH_BATCH_PRIORITIES,
-                predecessor_op_refs=tuple(original.get("predecessor_operation_refs") or ()),
-                gates=tuple(gates),
-                group_key=group_key,
-                work_us=work_us,
-                first_start_us=datetime_to_us(side.effective_start) if side.effective_start < side.span[0] else None,
-                segments=tuple(seg_specs),
-                source=op["source"],
-                machine_ref=node_res.machine_ref,
-                machine_label=node_res.machine_label,
-                operator_ref=node_res.operator_ref,
-                operator_label=node_res.operator_label,
-                task_ref=row.get("source_task_ref") if is_official_origin else None,
-                row_ref=row.get("row_ref"),
-                report_ref=node_report_ref,
-            ))
+            nodes_by_batch[batch_ref].append(
+                DelayNodeSpec(
+                    operation_ref=op_ref,
+                    label=label,
+                    start_us=datetime_to_us(side.span[0]),
+                    end_us=datetime_to_us(side.span[1]),
+                    machine_key=_live_key("machine", m_ref),
+                    operator_key=_live_key("operator", o_ref),
+                    role=role,
+                    urgent=original["batch"]["priority"] in RUSH_BATCH_PRIORITIES,
+                    predecessor_op_refs=tuple(original.get("predecessor_operation_refs") or ()),
+                    gates=tuple(gates),
+                    group_key=group_key,
+                    work_us=work_us,
+                    first_start_us=datetime_to_us(side.effective_start)
+                    if side.effective_start < side.span[0]
+                    else None,
+                    segments=tuple(seg_specs),
+                    source=op["source"],
+                    machine_ref=node_res.machine_ref,
+                    machine_label=node_res.machine_label,
+                    operator_ref=node_res.operator_ref,
+                    operator_label=node_res.operator_label,
+                    task_ref=row.get("source_task_ref") if is_official_origin else None,
+                    row_ref=row.get("row_ref"),
+                    report_ref=node_report_ref,
+                )
+            )
 
         if is_after:
             # 复用本次核对已算出的完整 DraftOccupancy（范围外底盘、续占尾段、无行结案实占及其他有效报工）。
             for seg in evaluation.draft_occupancy.segments:
                 if seg.operation_ref in covered_ops or seg.end_us <= seg.start_us:
                     continue
-                source_members.append(DelaySourceMember(
-                    operation_ref=seg.operation_ref,
-                    start_us=seg.start_us,
-                    end_us=seg.end_us,
-                    machine_key=seg.machine_id,
-                    operator_key=seg.operator_id,
-                    is_actual=seg.role in _ACTUAL_OCC_ROLES,
-                    label=op_labels.get(seg.operation_ref, ""),
-                ))
+                source_members.append(
+                    DelaySourceMember(
+                        operation_ref=seg.operation_ref,
+                        start_us=seg.start_us,
+                        end_us=seg.end_us,
+                        machine_key=seg.machine_id,
+                        operator_key=seg.operator_id,
+                        is_actual=seg.role in _ACTUAL_OCC_ROLES,
+                        label=op_labels.get(seg.operation_ref, ""),
+                    )
+                )
         else:
             seen_extra: Set[Tuple[str, int, int, Optional[str], Optional[str]]] = set()
             for entry in before_extra_actuals:
@@ -1327,15 +1353,17 @@ def attach_trial_delay_diagnosis(
                     if sig in seen_extra:
                         continue
                     seen_extra.add(sig)
-                    source_members.append(DelaySourceMember(
-                        operation_ref=entry.operation_ref,
-                        start_us=s_us,
-                        end_us=e_us,
-                        machine_key=m_key,
-                        operator_key=o_key,
-                        is_actual=True,
-                        label=label,
-                    ))
+                    source_members.append(
+                        DelaySourceMember(
+                            operation_ref=entry.operation_ref,
+                            start_us=s_us,
+                            end_us=e_us,
+                            machine_key=m_key,
+                            operator_key=o_key,
+                            is_actual=True,
+                            label=label,
+                        )
+                    )
 
         source_idx = diag_request.add_source(anchor_us, source_members)
         side_deferred = (

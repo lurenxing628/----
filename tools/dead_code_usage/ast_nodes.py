@@ -1,4 +1,5 @@
 """AST 使用图的节点小工具：Python 3.8 下标包装、节点跨度、常量下标、lambda 记录名。"""
+
 from __future__ import annotations
 
 import ast

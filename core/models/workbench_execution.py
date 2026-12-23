@@ -25,15 +25,21 @@ def _snapshot_value(value: Any) -> Any:
     if kind in _IMMUTABLE_SCALARS:
         return value
     if kind is dict:
-        return {key if type(key) in _IMMUTABLE_SCALARS else _snapshot_value(key):
-                item if type(item) in _IMMUTABLE_SCALARS else _snapshot_value(item) for key, item in value.items()}
+        return {
+            key if type(key) in _IMMUTABLE_SCALARS else _snapshot_value(key): item
+            if type(item) in _IMMUTABLE_SCALARS
+            else _snapshot_value(item)
+            for key, item in value.items()
+        }
     if kind is list:
         return [item if type(item) in _IMMUTABLE_SCALARS else _snapshot_value(item) for item in value]
     dto = _DTO_FIELDS.get(kind)
     if dto is not None:
         names, read = dto
-        return {name: item if type(item) in _IMMUTABLE_SCALARS else _snapshot_value(item)
-                for name, item in zip(names, read(value))}
+        return {
+            name: item if type(item) in _IMMUTABLE_SCALARS else _snapshot_value(item)
+            for name, item in zip(names, read(value))
+        }
     raise TypeError(f"Unsupported execution DTO value: {kind!r}")
 
 

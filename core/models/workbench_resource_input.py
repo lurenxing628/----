@@ -28,8 +28,13 @@ _FIELDS = {
     "machine_group": {"status", "remark"},
     "shift_profile": {"status", "remark", "anchor_date", "cycle_days", "pattern"},
 }
-_RELATIONS = {"op_type": set(), "machine": {"op_type_refs", "group_ref"},
-              "operator": {"skill_refs", "shift_profile_ref"}, "machine_group": set(), "shift_profile": set()}
+_RELATIONS = {
+    "op_type": set(),
+    "machine": {"op_type_refs", "group_ref"},
+    "operator": {"skill_refs", "shift_profile_ref"},
+    "machine_group": set(),
+    "shift_profile": set(),
+}
 
 
 def resource_object(value: Any, allowed, field: str) -> Dict[str, Any]:
@@ -135,8 +140,10 @@ def _validate_adjacent_shifts(effective, order):
         if not left or not right:
             continue
         if any(l_lo < r_hi + 1440 and r_lo + 1440 < l_hi for l_lo, l_hi in left for r_lo, r_hi in right):
-            raise ValidationError("相邻轮换日期的班次时间重叠，请核对跨午夜结束时间。",
-                                  field="fields.pattern." + str(order[position]) + ".periods")
+            raise ValidationError(
+                "相邻轮换日期的班次时间重叠，请核对跨午夜结束时间。",
+                field="fields.pattern." + str(order[position]) + ".periods",
+            )
 
 
 def _field(kind, name, value):
@@ -151,14 +158,21 @@ def _field(kind, name, value):
         return value
     if name == "max_concurrent_machines":
         if type(value) is not int or not 1 <= value <= OPERATOR_MAX_CONCURRENT_MACHINES_MAX:
-            raise ValidationError(f"同时看机上限必须是1至{OPERATOR_MAX_CONCURRENT_MACHINES_MAX}之间的整数。", field=path)
+            raise ValidationError(
+                f"同时看机上限必须是1至{OPERATOR_MAX_CONCURRENT_MACHINES_MAX}之间的整数。", field=path
+            )
         return value
     if name == "anchor_date":
         if stored_day(value) is None:
             raise ValidationError("班次起始日期必须是有效的YYYY-MM-DD。", field=path)
         return value
-    allowed = (PUBLIC_STATUS_VALUES[kind] if name == "status"
-               else OP_TYPE_CATEGORY_VALUES if name == "category" else (None,) + MERGE_MODE_VALUES)
+    allowed = (
+        PUBLIC_STATUS_VALUES[kind]
+        if name == "status"
+        else OP_TYPE_CATEGORY_VALUES
+        if name == "category"
+        else (None,) + MERGE_MODE_VALUES
+    )
     if value not in allowed:
         raise ValidationError("这一项的选项不正确。", field=path)
     return value
@@ -182,11 +196,7 @@ def normalize_resource_fields_and_relations(kind: str, action: str, payload: Dic
     result: Dict[str, Any] = {"fields": {key: _field(kind, key, value) for key, value in fields.items()}}
     if kind == "shift_profile" and action == "create" and not {"anchor_date", "cycle_days", "pattern"} <= fields.keys():
         raise ValidationError("新增班次必须填起始日期、轮换周期和每天的时间，不能只填名称。", field="fields")
-    result["relationships"] = (
-        _normalize_relations(kind, payload["relationships"])
-        if "relationships" in payload
-        else {}
-    )
+    result["relationships"] = _normalize_relations(kind, payload["relationships"]) if "relationships" in payload else {}
     return result
 
 
@@ -204,7 +214,12 @@ def normalize_resource_body(kind: str, action: str, payload: Dict[str, Any]) -> 
 
 
 def normalize_resource_input(kind, action, payload):
-    if type(kind) is not str or kind not in _FIELDS or type(action) is not str or action not in ("create", "update", "delete"):
+    if (
+        type(kind) is not str
+        or kind not in _FIELDS
+        or type(action) is not str
+        or action not in ("create", "update", "delete")
+    ):
         raise ValidationError("资源类型或操作不受支持。", field="action")
     allowed = set() if action == "delete" else {"label", "fields", "relationships"}
     if action == "create":

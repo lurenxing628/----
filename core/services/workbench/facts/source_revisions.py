@@ -366,6 +366,7 @@ def dashboard_analysis_source_keys(section: str) -> Tuple[str, ...]:
         return _DASHBOARD_ANALYSIS_MATERIAL_SOURCE_KEYS
     return _DASHBOARD_ANALYSIS_BASE_SOURCE_KEYS
 
+
 # 现场执行领域：只绑现场任务列表/详情/报工文件预检与导出真实读取的表（计划头行、计划行、批次与工序及
 # 外协上下文、零件名称、设备及工种绑定、人员及技能/授权/档案、报工台账）；读到的批次、批次工序、设备、人员身份及报工回执各由
 # 对应主表与台账修订覆盖，不绑运行任务、试调草稿、日历、停机、物料、供应商、外协与值班台。
@@ -412,9 +413,7 @@ _REPORT_SCHEDULE_SOURCE_KEYS: Tuple[str, ...] = (
 )
 _REPORT_PLAN_SOURCE_KEYS: Tuple[str, ...] = _unique_keys(
     _REPORT_SCHEDULE_SOURCE_KEYS,
-    (
-        "batch_operations",
-    ),
+    ("batch_operations",),
 )
 # 计划行与停机记录带出的设备、人员名称。
 _REPORT_RESOURCE_NAME_KEYS: Tuple[str, ...] = ("machines", "operators")

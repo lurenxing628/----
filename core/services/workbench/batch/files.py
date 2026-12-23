@@ -71,9 +71,15 @@ class WorkbenchBatchFileService:
         # 清除重导要删的批次里有物料需求时，带与批量删除同一条清料提醒（逐批需求数在删除项的 before 里）。
         if any(item["before"]["material_requirement_count"] for item in deleted):
             warnings = warnings + [DELETED_MATERIALS_PURGED]
-        return {"operation": "batch.import_confirm", "mode": mode,
-                "rows": rows, "deleted": deleted, "count": len(rows), "can_confirm": can_confirm,
-                "warnings": warnings}
+        return {
+            "operation": "batch.import_confirm",
+            "mode": mode,
+            "rows": rows,
+            "deleted": deleted,
+            "count": len(rows),
+            "can_confirm": can_confirm,
+            "warnings": warnings,
+        }
 
     def apply(self, scope: BatchFactScope, document):
         if document["operation"] != "batch.import_confirm" or not document["can_confirm"]:
@@ -82,18 +88,18 @@ class WorkbenchBatchFileService:
         updated_rows = [row for row in document["rows"] if row["action"] == "update"]
         created_rows = [row for row in document["rows"] if row["action"] == "create"]
         batch_refs = deleted_refs + [row["entity_ref"] for row in updated_rows]
-        relation_refs = list(dict.fromkeys(
-            deleted_refs + [
+        relation_refs = list(
+            dict.fromkeys(
+                deleted_refs + [row["entity_ref"] for row in updated_rows if "quantity" in row["input"]["fields"]]
+            )
+        )
+        material_refs = list(
+            dict.fromkeys(
                 row["entity_ref"]
                 for row in updated_rows
-                if "quantity" in row["input"]["fields"]
-            ]
-        ))
-        material_refs = list(dict.fromkeys(
-            row["entity_ref"]
-            for row in updated_rows
-            if "ready_status" in row["input"]["fields"] and "quantity" not in row["input"]["fields"]
-        ))
+                if "ready_status" in row["input"]["fields"] and "quantity" not in row["input"]["fields"]
+            )
+        )
         # 清除重导时库里全部批次都在待删的批头里，新增行只和文件里其他行比批号与计划号图号：不再按新批号、计划号与图号
         # 点查同一批旧记录，同计划同图号的登记表从空开始。
         lookup_rows = () if document["mode"] == "replace" else created_rows
@@ -104,8 +110,11 @@ class WorkbenchBatchFileService:
             material_refs=material_refs,
             part_refs=[row["input"]["part_ref"] for row in created_rows],
             create_codes=[row["input"]["business_code"] for row in lookup_rows],
-            create_plan_parts=[(row["input"]["plan_code"], row["input"]["part_ref"])
-                               for row in lookup_rows if row["input"]["plan_code"] is not None],
+            create_plan_parts=[
+                (row["input"]["plan_code"], row["input"]["part_ref"])
+                for row in lookup_rows
+                if row["input"]["plan_code"] is not None
+            ],
         )
         # 先准备全部删除，让出它们的批号，再准备修改与新建；任何一项准备不过都还没有写入。
         deletions = [preparation.prepare("delete", {}, row["entity_ref"]) for row in document["deleted"]]
@@ -118,16 +127,26 @@ class WorkbenchBatchFileService:
         outcomes = []
         for row in document["rows"]:
             if row["action"] in ("skipped", "unchanged"):
-                outcomes.append({"entity_ref": row["entity_ref"], "business_code": row["business_code"], "result": row["action"]})
+                outcomes.append(
+                    {"entity_ref": row["entity_ref"], "business_code": row["business_code"], "result": row["action"]}
+                )
             else:
                 result = next(applied[row["action"]])
                 outcomes.append({**result.data, "result": result.result})
         changed = bool(document["deleted"]) or any(row["result"] == "committed" for row in outcomes)
         # 回执只给这次写入产生的提示（预检里的提示已在预检展示过）：工艺未齐的新批次只建批次，整份回执提醒一次。
         warnings = [OPERATIONS_NOT_GENERATED] if any(not result.data["operation_count"] for result in created) else []
-        return WorkbenchCommandOutcome("committed" if changed else "unchanged", {"items": outcomes, "count": len(outcomes),
-            "deleted_count": len(document["deleted"]), "deleted_refs": [row["entity_ref"] for row in document["deleted"]],
-            "mode": document["mode"]}, warnings)
+        return WorkbenchCommandOutcome(
+            "committed" if changed else "unchanged",
+            {
+                "items": outcomes,
+                "count": len(outcomes),
+                "deleted_count": len(document["deleted"]),
+                "deleted_refs": [row["entity_ref"] for row in document["deleted"]],
+                "mode": document["mode"],
+            },
+            warnings,
+        )
 
     @staticmethod
     def export(entities):
@@ -137,8 +156,11 @@ class WorkbenchBatchFileService:
             data = file_values(entity)
             # 有效齐套算不出时是 None，导出留空。
             effective_ready = entity["display_ready_status"]
-            rows.append([data[key] for key in COLUMNS] + [
-                BATCH_STATUS_LABELS[entity["status"]],
-                None if effective_ready is None else READY_STATUS_LABELS[effective_ready],
-            ])
+            rows.append(
+                [data[key] for key in COLUMNS]
+                + [
+                    BATCH_STATUS_LABELS[entity["status"]],
+                    None if effective_ready is None else READY_STATUS_LABELS[effective_ready],
+                ]
+            )
         return write_batch_file(rows)

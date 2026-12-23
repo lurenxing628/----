@@ -53,11 +53,7 @@ def _candidate_cell(row: Mapping[str, Any], key: str) -> Any:
 
 
 def _filters_by_readiness(query: Mapping[str, Any]) -> bool:
-    return bool(
-        query["ready_status"]
-        or query["focus"] == "unready"
-        or "ready_status" in query["column_filters"]
-    )
+    return bool(query["ready_status"] or query["focus"] == "unready" or "ready_status" in query["column_filters"])
 
 
 def _list_needs_readiness(query: Mapping[str, Any]) -> bool:
@@ -83,9 +79,7 @@ def _attach_candidate_readiness(
     availability = MaterialReadiness.from_tables(tables)
     for row in candidates:
         row["display_ready_status"] = (
-            availability.batch_status(row, material_day)
-            if row["has_materials"]
-            else row["ready_status"]
+            availability.batch_status(row, material_day) if row["has_materials"] else row["ready_status"]
         )
     return (tables, availability) if retain_stage2 else (None, None)
 
@@ -133,9 +127,7 @@ def _batches_with_gaps(
     if not non_empty:
         return matched, None
     gap_tables = repo.gap_check_tables([row["batch_id"] for row in non_empty])
-    inspector = BatchOperationInspector(
-        gap_tables, {row["batch_id"]: row["part_no"] for row in non_empty}
-    )
+    inspector = BatchOperationInspector(gap_tables, {row["batch_id"]: row["part_no"] for row in non_empty})
     ops_by_batch: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for op in gap_tables["BatchOperations"]:
         ops_by_batch[op["batch_id"]].append(op)
@@ -180,9 +172,7 @@ def _sort_candidates(candidates: List[Dict[str, Any]], query: Mapping[str, Any])
 
 
 def _selection_limit_exceeded() -> WorkbenchCommandRejected:
-    return WorkbenchCommandRejected(
-        "invalid_input", f"当前范围超过 {MAX_WINDOW_BATCHES} 批，请缩小范围后再选择。", 422
-    )
+    return WorkbenchCommandRejected("invalid_input", f"当前范围超过 {MAX_WINDOW_BATCHES} 批，请缩小范围后再选择。", 422)
 
 
 def _export_limit_exceeded(total: int, max_rows: int) -> WorkbenchCommandRejected:
@@ -299,15 +289,25 @@ class WorkbenchBatchQueryService:
                     else None
                 )
             # 空页没有要展开的批次，不读第二阶段闭包（也就不读没人用的当前计划版本）。
-            raw_closure = None if not page_refs else self.facts.capture_closure(
-                page_refs,
-                revisions=revisions,
-                readiness=readiness,
-                inspected=None if gaps is None else gaps.tables,
+            raw_closure = (
+                None
+                if not page_refs
+                else self.facts.capture_closure(
+                    page_refs,
+                    revisions=revisions,
+                    readiness=readiness,
+                    inspected=None if gaps is None else gaps.tables,
+                )
             )
-        entities = [] if raw_closure is None else self._assemble_page_entities(
-            self.facts.project_captured(raw_closure, material_day=day), page_refs,
-            readiness_states=readiness_states, gaps=gaps,
+        entities = (
+            []
+            if raw_closure is None
+            else self._assemble_page_entities(
+                self.facts.project_captured(raw_closure, material_day=day),
+                page_refs,
+                readiness_states=readiness_states,
+                gaps=gaps,
+            )
         )
         return (
             {
@@ -443,7 +443,10 @@ class WorkbenchBatchQueryService:
         entity["template"] = template_status(facts, projection.inspector.resources.catalogs["op_type"])
         entity["split_lineage"] = projection.split_lineage(row)
         entity["write_context"] = batch_detail_action_policy(
-            row, projection.relations[row["batch_id"]], entity["template"], facts["split_parent_is_child"],
+            row,
+            projection.relations[row["batch_id"]],
+            entity["template"],
+            facts["split_parent_is_child"],
             unsplit_facts(facts, facts["split_parent_gates"]),
         )
         return entity

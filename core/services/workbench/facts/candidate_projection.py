@@ -138,7 +138,11 @@ def candidate_completeness(row, disposition, *, scheduled_op_ids, closed_out_ids
     # Protected baseline rows outside the selected batches may legitimately be retained.
     missing = expected - scheduled_op_ids
     incomplete = bool(row["artifact"]["metrics"]["completion"]["incomplete_batch_ids"])
-    return "partial" if missing or incomplete or any(item["status"] == "skipped" for item in disposition.values()) else "complete"
+    return (
+        "partial"
+        if missing or incomplete or any(item["status"] == "skipped" for item in disposition.values())
+        else "complete"
+    )
 
 
 def metrics(artifact):
@@ -149,8 +153,11 @@ def metrics(artifact):
             result[key] = {"value": None, "reason": gap("metrics." + key, "undefined_metric")}
         else:
             result[key] = {"value": raw[key], "reason": None}
-    result["elapsed_seconds"] = {"value": None, "state": "not_applicable",
-        "reason": {"field": "elapsed_seconds", "code": "shared_run_time", "message": "计算用时属于本轮共同优化。"}}
+    result["elapsed_seconds"] = {
+        "value": None,
+        "state": "not_applicable",
+        "reason": {"field": "elapsed_seconds", "code": "shared_run_time", "message": "计算用时属于本轮共同优化。"},
+    }
     return result
 
 
@@ -198,19 +205,30 @@ def candidate_summary(
 ):
     """The catalog card written once into the candidate read model."""
     artifact = row["artifact"]
-    return {"candidate_ref": row["candidate_ref"], "run_ref": row["run_ref"], "label": artifact["label"],
-            "strategy_role": row["strategy_role"], "task_count": row["task_count"], "metrics": metrics(artifact),
-            "unplanned_reason_summary": unplanned_summary,
-            **candidate_state_fields(row, disposition, scheduled_op_ids=scheduled_op_ids, closed_out_ids=closed_out_ids),
-            **business_candidate_fields(artifact)}
+    return {
+        "candidate_ref": row["candidate_ref"],
+        "run_ref": row["run_ref"],
+        "label": artifact["label"],
+        "strategy_role": row["strategy_role"],
+        "task_count": row["task_count"],
+        "metrics": metrics(artifact),
+        "unplanned_reason_summary": unplanned_summary,
+        **candidate_state_fields(row, disposition, scheduled_op_ids=scheduled_op_ids, closed_out_ids=closed_out_ids),
+        **business_candidate_fields(artifact),
+    }
 
 
 def algorithm_facts(artifact, *, business_fields):
     mode, strategy = artifact["algo_mode"], artifact["sort_strategy"]
-    return {"mode": mode, "mode_label": ALGO_MODE_LABELS[mode],
-            "strategy": strategy, "strategy_label": SORT_STRATEGY_LABELS[strategy],
-            **business_fields,
-            "primary_objective": artifact["objective_name"], "target_objectives": artifact["target_objectives"]}
+    return {
+        "mode": mode,
+        "mode_label": ALGO_MODE_LABELS[mode],
+        "strategy": strategy,
+        "strategy_label": SORT_STRATEGY_LABELS[strategy],
+        **business_fields,
+        "primary_objective": artifact["objective_name"],
+        "target_objectives": artifact["target_objectives"],
+    }
 
 
 def baseline_capture(baseline, captured_at, *, kind="admission_official"):
@@ -225,8 +243,15 @@ def baseline_capture(baseline, captured_at, *, kind="admission_official"):
 
 def candidate_origin(candidate, run, baseline):
     artifact = candidate["artifact"]
-    return {"source_kind": "candidate_adoption", "source_ref": candidate["candidate_ref"],
-            "source_label": artifact["label"],
-            "run_ref": run["run_ref"], "accepted_at": run["accepted_at"], "finished_at": run["finished_at"],
-            "algorithm": algorithm_facts(artifact, business_fields=business_candidate_fields(artifact, include_evaluations=False)),
-            "baseline": baseline_capture(baseline, run["accepted_at"])}
+    return {
+        "source_kind": "candidate_adoption",
+        "source_ref": candidate["candidate_ref"],
+        "source_label": artifact["label"],
+        "run_ref": run["run_ref"],
+        "accepted_at": run["accepted_at"],
+        "finished_at": run["finished_at"],
+        "algorithm": algorithm_facts(
+            artifact, business_fields=business_candidate_fields(artifact, include_evaluations=False)
+        ),
+        "baseline": baseline_capture(baseline, run["accepted_at"]),
+    }

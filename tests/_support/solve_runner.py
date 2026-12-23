@@ -17,8 +17,9 @@ from typing import NamedTuple, Optional, Tuple, cast
 from core.infrastructure import wire_codec
 from core.infrastructure.kernel_session import KernelProtocolError, read_exact, solver_binary_path, write_all
 
-_REJECT_NAMES = {value: name for name, value in vars(wire_codec).items()
-                 if name.startswith("REJECT_") and isinstance(value, int)}
+_REJECT_NAMES = {
+    value: name for name, value in vars(wire_codec).items() if name.startswith("REJECT_") and isinstance(value, int)
+}
 _SEQ = 1
 # 看门狗只防内核卡死拖住整轮测试；最重的测试求解（五分厂深入档）一次不到一分钟。
 _TIMEOUT_SECONDS = 300.0
@@ -40,8 +41,9 @@ def _stream(stdin: io.FileIO, stdout: io.FileIO, body: bytes) -> SolveRun:
     while True:
         header = wire_codec.decode_response_header(read_exact(stdout, wire_codec.RESPONSE_HEADER_SIZE))
         if header.command_id != wire_codec.CMD_SOLVE or header.request_seq != _SEQ:
-            raise AssertionError(f"aps-solver 的帧与在途请求对不上：命令 {header.command_id}，序号 "
-                                 f"{header.request_seq}")
+            raise AssertionError(
+                f"aps-solver 的帧与在途请求对不上：命令 {header.command_id}，序号 {header.request_seq}"
+            )
         det = read_exact(stdout, header.det_len)
         obs = read_exact(stdout, header.obs_len)
         if header.frame_kind == wire_codec.FRAME_SOLVE_PROGRESS:
@@ -51,8 +53,10 @@ def _stream(stdin: io.FileIO, stdout: io.FileIO, body: bytes) -> SolveRun:
             continue
         if header.frame_kind == wire_codec.FRAME_ADMISSION_REJECTED:
             rejection = wire_codec.decode_admission_rejection(det)
-            raise AssertionError(f"aps-solver 拒绝了 CMD_SOLVE：{_REJECT_NAMES[rejection.code]}"
-                                 f"（{rejection.code}），下标 {rejection.subject_idx}")
+            raise AssertionError(
+                f"aps-solver 拒绝了 CMD_SOLVE：{_REJECT_NAMES[rejection.code]}"
+                f"（{rejection.code}），下标 {rejection.subject_idx}"
+            )
         if header.frame_kind != wire_codec.FRAME_OK:
             raise AssertionError(f"aps-solver 回了未知帧类型 {header.frame_kind}")
         elapsed_us = wire_codec.decode_command_observation(obs).elapsed_us
@@ -62,8 +66,9 @@ def _stream(stdin: io.FileIO, stdout: io.FileIO, body: bytes) -> SolveRun:
 
 
 def _timed_out(stderr_path: Path) -> AssertionError:
-    return AssertionError(f"aps-solver 超过 {_TIMEOUT_SECONDS:g} 秒没跑完这次 CMD_SOLVE，看门狗已强杀子进程"
-                          f"（stderr 见 {stderr_path}）")
+    return AssertionError(
+        f"aps-solver 超过 {_TIMEOUT_SECONDS:g} 秒没跑完这次 CMD_SOLVE，看门狗已强杀子进程（stderr 见 {stderr_path}）"
+    )
 
 
 def run_solve(request: wire_codec.SolveRequest, *, stderr_path: Path, gomaxprocs: Optional[int] = None) -> SolveRun:
@@ -74,8 +79,9 @@ def run_solve(request: wire_codec.SolveRequest, *, stderr_path: Path, gomaxprocs
         env["GOMAXPROCS"] = str(gomaxprocs)
     body = wire_codec.encode_solve_request(request)
     with open(stderr_path, "ab") as stderr:
-        child = subprocess.Popen([solver_binary_path()], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                 stderr=stderr, bufsize=0, env=env)
+        child = subprocess.Popen(
+            [solver_binary_path()], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, bufsize=0, env=env
+        )
         stdin, stdout = cast(io.FileIO, child.stdin), cast(io.FileIO, child.stdout)
         expired = threading.Event()
 
@@ -109,4 +115,3 @@ def run_solve(request: wire_codec.SolveRequest, *, stderr_path: Path, gomaxprocs
             stdout.close()
             if not stdin.closed:
                 stdin.close()
-

@@ -31,8 +31,17 @@ _ADOPTION_HOURS = {"old_unit_us": "old_unit_hours", "new_unit_us": "new_unit_hou
 
 
 class WorkbenchCalibrationAdoptionService:
-    def __init__(self, conn, *, integration_enabled: bool, context_factory, context_admitter,
-                 clock: Callable[[], datetime], admission: Callable[[], ContextManager], actor_provider=None):
+    def __init__(
+        self,
+        conn,
+        *,
+        integration_enabled: bool,
+        context_factory,
+        context_admitter,
+        clock: Callable[[], datetime],
+        admission: Callable[[], ContextManager],
+        actor_provider=None,
+    ):
         """admission: the read-budget slot, held while evidence is read and built and never under the write lock."""
         self.conn = conn
         self.integration_enabled = integration_enabled
@@ -60,20 +69,32 @@ class WorkbenchCalibrationAdoptionService:
             with TransactionManager(self.conn).transaction():
                 facts = read_evidence_facts(self.conn, self.repo, template_operation_ref, self.clock)
             evidence = build_evidence(facts)
-        context = (closed_context(evidence.blockers) if evidence.blockers else
-                   self.context_factory(template_operation_ref, [ADOPT_ACTION], _binding(evidence)))
+        context = (
+            closed_context(evidence.blockers)
+            if evidence.blockers
+            else self.context_factory(template_operation_ref, [ADOPT_ACTION], _binding(evidence))
+        )
         latest = evidence.snapshot["latest_adoption"]
-        return {"template_operation_ref": template_operation_ref, "suggestion": public_suggestion(evidence.suggestion),
-                "generated_at": evidence.generated_at, "samples": [public_sample(sample) for sample in evidence.samples],
-                "effect_scope": "future_template_use_only",
-                "latest_adoption": None if latest is None else public_unit_hours(latest, _ADOPTION_HOURS),
-                "validation": {"can_adopt": not evidence.blockers, "issues": evidence.blockers}, "write_context": context}
+        return {
+            "template_operation_ref": template_operation_ref,
+            "suggestion": public_suggestion(evidence.suggestion),
+            "generated_at": evidence.generated_at,
+            "samples": [public_sample(sample) for sample in evidence.samples],
+            "effect_scope": "future_template_use_only",
+            "latest_adoption": None if latest is None else public_unit_hours(latest, _ADOPTION_HOURS),
+            "validation": {"can_adopt": not evidence.blockers, "issues": evidence.blockers},
+            "write_context": context,
+        }
 
     def confirm(self, template_operation_ref, write_token, request_key, value):
         public_ref(template_operation_ref)
         intent = adoption_input(value)
-        command = {"request_key": request_key, "action": ADOPT_ACTION, "context_ref": template_operation_ref,
-                   "normalized_input": intent}
+        command = {
+            "request_key": request_key,
+            "action": ADOPT_ACTION,
+            "context_ref": template_operation_ref,
+            "normalized_input": intent,
+        }
 
         def admit_ticket():
             ticket = self.context_admitter(write_token, template_operation_ref, ADOPT_ACTION)
@@ -96,15 +117,25 @@ class WorkbenchCalibrationAdoptionService:
             if type(actor) is not str or not actor.strip() or len(actor) > 512 or "\x00" in actor:
                 raise RuntimeError("The server must supply a valid local application operator.")
             now = self.clock()
-            after = adopt_checked_quota(
-                self.repo, evidence.template, evidence.suggestion["suggested_unit_us"], now=now
-            )
+            after = adopt_checked_quota(self.repo, evidence.template, evidence.suggestion["suggested_unit_us"], now=now)
             # 采用时间是写入这一刻；依据生成时间（evidence.generated_at）另记，两者格式一致、精确到秒。
-            audit = self.repo.append(evidence, after, intent, request_key=request_key, actor=actor,
-                                     adopted_at=now.isoformat(timespec="seconds"))
-            return WorkbenchCommandOutcome("committed", {**public_unit_hours(audit, _ADOPTION_HOURS),
-                "sample_refs": evidence.suggestion["sample_refs"], "sample_revisions": evidence.suggestion["sample_revisions"],
-                "effect_scope": "future_template_use_only"})
+            audit = self.repo.append(
+                evidence,
+                after,
+                intent,
+                request_key=request_key,
+                actor=actor,
+                adopted_at=now.isoformat(timespec="seconds"),
+            )
+            return WorkbenchCommandOutcome(
+                "committed",
+                {
+                    **public_unit_hours(audit, _ADOPTION_HOURS),
+                    "sample_refs": evidence.suggestion["sample_refs"],
+                    "sample_revisions": evidence.suggestion["sample_revisions"],
+                    "effect_scope": "future_template_use_only",
+                },
+            )
 
         return self.commands.execute_prefetched(
             **command,

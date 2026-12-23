@@ -75,7 +75,9 @@ def register_error_handlers(app):
     @app.errorhandler(500)
     def handle_internal_error(e):
         app.logger.error(f"服务器内部错误：{e}\n{traceback.format_exc()}")
-        payload = error_response(ErrorCode.UNKNOWN_ERROR, "系统出错，这次操作没有完成。请刷新重试；仍不行请联系维护人员。")
+        payload = error_response(
+            ErrorCode.UNKNOWN_ERROR, "系统出错，这次操作没有完成。请刷新重试；仍不行请联系维护人员。"
+        )
         if wants_json_error_response():
             return payload, 500
         return (

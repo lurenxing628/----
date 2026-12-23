@@ -44,8 +44,15 @@ class TrialCatalogScope:
             reference(self.base_ref)
 
     def scope(self):
-        result = {"source": "production", "kind": "trial_catalog", "collection": self.collection,
-                  "status": self.status, "base_kind": self.base_kind, "base_ref": self.base_ref, "size": self.size}
+        result = {
+            "source": "production",
+            "kind": "trial_catalog",
+            "collection": self.collection,
+            "status": self.status,
+            "base_kind": self.base_kind,
+            "base_ref": self.base_ref,
+            "size": self.size,
+        }
         if self.collection == "scenarios":
             result["draft_ref"] = self.draft_ref
         return result

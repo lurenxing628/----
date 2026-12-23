@@ -105,7 +105,9 @@ def _decode_value(value, field, file_format):
 def _parse_row(number, values, cell_errors, fields, file_format):
     parsed, errors = {}, []
     if has_extra_columns(values, cell_errors, len(fields)):
-        errors.append({"row": number, "field": "columns", "code": "invalid_input", "message": "数据行里有表头之外的多余列。"})
+        errors.append(
+            {"row": number, "field": "columns", "code": "invalid_input", "message": "数据行里有表头之外的多余列。"}
+        )
     for index, field in enumerate(fields):
         value = values[index] if index < len(values) else None
         if field == "created_at":
@@ -169,12 +171,16 @@ def _check_export_text(value, field, number, file_format):
         if "\x00" in value:
             raise _file_error("这段文字里有 CSV 打不开的隐藏字符，系统没有删除或替换原文。", number, field)
     elif has_invalid_xlsx_text(value):
-        raise _file_error("这段文字里有 XLSX 放不了的隐藏字符，或者超过单元格 32767 字的上限；系统没有截断内容。", number, field)
+        raise _file_error(
+            "这段文字里有 XLSX 放不了的隐藏字符，或者超过单元格 32767 字的上限；系统没有截断内容。", number, field
+        )
 
 
 def check_export_capacity(row_count, file_format):
     if file_format == "xlsx" and row_count + 1 > XLSX_MAX_ROWS:
-        raise _file_error("行数超过 XLSX 单张工作表 1048576 行的上限（含表头），系统没有截断；请改导 CSV。", row_count + 1)
+        raise _file_error(
+            "行数超过 XLSX 单张工作表 1048576 行的上限（含表头），系统没有截断；请改导 CSV。", row_count + 1
+        )
 
 
 def write_material_file(rows, file_format, *, template=False):
@@ -243,8 +249,9 @@ def _write_xlsx(rows, filename, template, descriptor):
         preserve_carriage_returns(ws)
         append_instruction_sheet(wb, descriptor)
         content = save_workbook_bytes(wb, spool_max_size=_SPOOL_BYTES)
-        return FileDownload(filename + ".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                                    content, count)
+        return FileDownload(
+            filename + ".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", content, count
+        )
     finally:
         # Pinned openpyxl 3.0.10 Workbook.close() alone leaves an aborted sheet's temp XML behind.
         close_write_only_sheets(wb.worksheets)

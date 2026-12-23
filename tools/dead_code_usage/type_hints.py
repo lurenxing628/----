@@ -4,6 +4,7 @@ Callable 给对应结构。
 注解里的名字按静态符号解析（模块级绑定与内置名），所以前向引用与 ``from __future__ import annotations``
 都按最终定义取值。Python 3.8 的下标表达式包在 ``ast.Index`` 里，由 ``subscript_index`` 统一拆开。
 """
+
 from __future__ import annotations
 
 import ast
@@ -19,12 +20,35 @@ if TYPE_CHECKING:
     from .program import Program
 
 _TYPING_MODULES = ("typing.", "typing_extensions.", "collections.abc.", "collections.", "builtins.", "dataclasses.")
-_SEQUENCES = frozenset({
-    "List", "list", "Sequence", "MutableSequence", "Iterable", "Iterator", "Collection", "Set", "set", "FrozenSet",
-    "frozenset", "AbstractSet", "MutableSet", "Deque", "deque", "Generator", "AsyncIterator", "AsyncIterable",
-    "AsyncGenerator", "Reversible", "KeysView", "ValuesView",
-})
-_MAPPINGS = frozenset({"Dict", "dict", "Mapping", "MutableMapping", "DefaultDict", "defaultdict", "OrderedDict", "ChainMap"})
+_SEQUENCES = frozenset(
+    {
+        "List",
+        "list",
+        "Sequence",
+        "MutableSequence",
+        "Iterable",
+        "Iterator",
+        "Collection",
+        "Set",
+        "set",
+        "FrozenSet",
+        "frozenset",
+        "AbstractSet",
+        "MutableSet",
+        "Deque",
+        "deque",
+        "Generator",
+        "AsyncIterator",
+        "AsyncIterable",
+        "AsyncGenerator",
+        "Reversible",
+        "KeysView",
+        "ValuesView",
+    }
+)
+_MAPPINGS = frozenset(
+    {"Dict", "dict", "Mapping", "MutableMapping", "DefaultDict", "defaultdict", "OrderedDict", "ChainMap"}
+)
 _FIRST_ARGUMENT = frozenset({"Optional", "ClassVar", "Final", "Annotated", "InitVar"})
 
 
@@ -36,7 +60,9 @@ def annotation_values(program: Program, scope: Scope, module: ModuleInfo, node: 
     if isinstance(node, (ast.Name, ast.Attribute)):
         return join(*(_class_instances(program, symbol) for symbol in program.static_expr(scope, module, node)))
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        return join(annotation_values(program, scope, module, node.left), annotation_values(program, scope, module, node.right))
+        return join(
+            annotation_values(program, scope, module, node.left), annotation_values(program, scope, module, node.right)
+        )
     if isinstance(node, ast.Subscript):
         return _subscript_values(program, scope, module, node)
     return EMPTY

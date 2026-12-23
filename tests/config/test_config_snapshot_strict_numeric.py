@@ -67,7 +67,13 @@ def test_strict_integer_parse_keeps_integers_beyond_float_precision_exact() -> N
     validator = get_batch_row_validate_and_normalize(parts_cache={"P001": {"part_name": "零件"}})
     fractional_row = {"批次号": "B1", "图号": "P001", "数量": "1.0000000001", "优先级": "普通", "维护齐套标记": "齐套"}
     assert validator(fractional_row) == "“数量”必须是整数"
-    max_safe_row = {"批次号": "B1", "图号": "P001", "数量": str(JS_SAFE_INT_MAX), "优先级": "普通", "维护齐套标记": "齐套"}
+    max_safe_row = {
+        "批次号": "B1",
+        "图号": "P001",
+        "数量": str(JS_SAFE_INT_MAX),
+        "优先级": "普通",
+        "维护齐套标记": "齐套",
+    }
     assert validator(max_safe_row) is None and max_safe_row["数量"] == JS_SAFE_INT_MAX
     over_limit_row = {"批次号": "B1", "图号": "P001", "数量": str(exact), "优先级": "普通", "维护齐套标记": "齐套"}
     assert validator(over_limit_row) == f"“数量”不能超过 {JS_SAFE_INT_MAX}"
@@ -86,4 +92,6 @@ def test_strict_integer_parse_keeps_integers_beyond_float_precision_exact() -> N
         "工序编号",
         message_contains="必须是整数",
     )
-    _expect_validation("bool", lambda: parse_required_int(True, field="工序编号"), "工序编号", message_contains="必须是整数")
+    _expect_validation(
+        "bool", lambda: parse_required_int(True, field="工序编号"), "工序编号", message_contains="必须是整数"
+    )

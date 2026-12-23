@@ -73,8 +73,7 @@ class WorkbenchRunRuntime:
     @property
     def status(self):
         with self._condition:
-            return {"ready": self._ready, "reason": self._reason,
-                    "closed": self._closed, "recovery": self.recovery}
+            return {"ready": self._ready, "reason": self._reason, "closed": self._closed, "recovery": self.recovery}
 
     def _publish(self, enabled, reason):
         self._ready, self._reason = enabled, reason
@@ -112,8 +111,11 @@ class WorkbenchRunRuntime:
             raise RunRuntimeOwnershipError("recovery_scheduling_busy")
 
     def _start(self, runtime_lock):
-        if (self.app.debug and not getattr(sys, "frozen", False)
-                and os.environ.get("WERKZEUG_RUN_MAIN", "").strip().lower() != "true"):
+        if (
+            self.app.debug
+            and not getattr(sys, "frozen", False)
+            and os.environ.get("WERKZEUG_RUN_MAIN", "").strip().lower() != "true"
+        ):
             self._disable("debug_reloader_parent")
             return
         try:
@@ -124,8 +126,9 @@ class WorkbenchRunRuntime:
                 self._publish(True, "ready")
             self._thread = threading.Thread(target=self._serve, name="workbench-run-worker", daemon=True)
             self._thread.start()
-            self.app.logger.info("Workbench run recovery complete; dispatcher enabled: db=%s recovery=%s",
-                                 self.db_path, self.recovery)
+            self.app.logger.info(
+                "Workbench run recovery complete; dispatcher enabled: db=%s recovery=%s", self.db_path, self.recovery
+            )
         except Exception as exc:
             if self._thread is not None and self._thread.ident is None:
                 self._thread = None
@@ -209,8 +212,11 @@ class WorkbenchRunRuntime:
                     continue
             # Only an unstarted busy claim gets here, its connection closed before waiting; compute and result
             # uncertainty still takes _run_one's reconciliation path.
-            self.app.logger.warning("Workbench run claim busy; a fresh read decides the retry: run_ref=%s attempt=%s",
-                                    run_ref, claim_failures + 1)
+            self.app.logger.warning(
+                "Workbench run claim busy; a fresh read decides the retry: run_ref=%s attempt=%s",
+                run_ref,
+                claim_failures + 1,
+            )
             if self._stop.wait(0.1 * claim_failures):
                 return
 
@@ -220,8 +226,9 @@ class WorkbenchRunRuntime:
         try:
             self._execute(run_ref)
         except Exception:
-            self.app.logger.exception("Workbench run worker failed; reconcile original run_ref=%s db=%s",
-                                      run_ref, self.db_path)
+            self.app.logger.exception(
+                "Workbench run worker failed; reconcile original run_ref=%s db=%s", run_ref, self.db_path
+            )
             try:
                 # New connection, never retry compute after an uncertain COMMIT.
                 # Do not reconcile other legitimately queued runs after a failure
@@ -234,8 +241,9 @@ class WorkbenchRunRuntime:
                 self._recover(run_ref)
             except Exception as exc:
                 self._disable(str(exc))
-                self.app.logger.exception("Workbench run reconciliation failed: run_ref=%s db=%s",
-                                          run_ref, self.db_path)
+                self.app.logger.exception(
+                    "Workbench run reconciliation failed: run_ref=%s db=%s", run_ref, self.db_path
+                )
                 self._stop.set()
 
     def request_maintenance_check(self) -> None:
@@ -247,8 +255,12 @@ class WorkbenchRunRuntime:
     def _claim_idle_maintenance_gate(self):
         with self._condition:
             requested = self._maintenance_requested_at
-            if (requested is None or self._closed or self._wake_pending or
-                    time.monotonic() - requested < SystemMaintenanceService.CHECK_THROTTLE_SECONDS):
+            if (
+                requested is None
+                or self._closed
+                or self._wake_pending
+                or time.monotonic() - requested < SystemMaintenanceService.CHECK_THROTTLE_SECONDS
+            ):
                 return None
             gate = lookup_workbench_request_lifecycle(self.db_path)
             if gate is None:
@@ -283,9 +295,12 @@ class WorkbenchRunRuntime:
                 return
             with closing(get_connection(self.db_path)) as conn:
                 SystemMaintenanceService.run_if_due(
-                    conn, db_path=self.db_path, backup_dir=self.app.config["BACKUP_DIR"],
+                    conn,
+                    db_path=self.db_path,
+                    backup_dir=self.app.config["BACKUP_DIR"],
                     backup_keep_days_default=self.app.config["BACKUP_KEEP_DAYS"],
-                    logger=self.app.logger, op_logger=OperationLogger(conn, logger=self.app.logger),
+                    logger=self.app.logger,
+                    op_logger=OperationLogger(conn, logger=self.app.logger),
                     admission_window=lambda: self._idle_maintenance_window(owner, gate),
                 )
         except MaintenanceWindowError as exc:
@@ -330,7 +345,9 @@ class WorkbenchRunRuntime:
                             backoff = min(0.5, 0.1 * queue_lock_retries)
                             self.app.logger.warning(
                                 "Workbench run queue lookup busy; retrying after %.1fs: db=%s attempt=%s",
-                                backoff, self.db_path, queue_lock_retries,
+                                backoff,
+                                self.db_path,
+                                queue_lock_retries,
                             )
                             if self._stop.wait(backoff):
                                 break

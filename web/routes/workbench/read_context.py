@@ -69,9 +69,12 @@ class ReadBinding:
         ``allowed_extra`` the saved scope holds no other key outside it. Another domain's, kind's or filter's token is
         stale (409)."""
         saved = json.loads(self.scope)
-        if not _holds(saved, expected) or ("filters" in saved) != (filters is not None) or (
-            filters is not None and not _holds(saved["filters"], filters)
-        ) or (allowed_extra is not None and not set(saved).difference(expected) <= set(allowed_extra)):
+        if (
+            not _holds(saved, expected)
+            or ("filters" in saved) != (filters is not None)
+            or (filters is not None and not _holds(saved["filters"], filters))
+            or (allowed_extra is not None and not set(saved).difference(expected) <= set(allowed_extra))
+        ):
             raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
 
 
@@ -112,8 +115,9 @@ def read_snapshot_time(token) -> Tuple[datetime, Optional[ReadBinding]]:
     return payload.as_of_time, payload
 
 
-def page_integer(value: str, *, max_digits=6,
-                 message="页码或每页数量填写不对，列表没有变化。请回到第 1 页重新查询。") -> int:
+def page_integer(
+    value: str, *, max_digits=6, message="页码或每页数量填写不对，列表没有变化。请回到第 1 页重新查询。"
+) -> int:
     if not value.isascii() or not value.isdigit() or len(value) > max_digits:
         raise WorkbenchCommandRejected("invalid_input", message, 400)
     number = int(value)
@@ -171,7 +175,8 @@ def issue_read_facts_text(scope_text: str, facts: Tuple[str, bytes], *, as_of, r
     as_of_text = _as_of_text(as_of)
     issuer = PublicTokenIssuer(_SCOPE, group=facts, ttl_seconds=900)
     reference, _ = issuer.issue_bound_with_expiry(
-        lambda canonical: ReadBinding(scope_text, canonical, as_of_text, revisions), key=(scope_text, as_of_text))
+        lambda canonical: ReadBinding(scope_text, canonical, as_of_text, revisions), key=(scope_text, as_of_text)
+    )
     return {"snapshot_ref": reference, "as_of": as_of_text}
 
 

@@ -7,5 +7,7 @@ class WorkbenchResourceSummaryRepository(BaseRepository):
     def calendar_rows(self, start, end):
         rows = self.fetchall(
             "SELECT CAST(date AS TEXT) AS date,day_type,efficiency_bp,allow_normal,allow_urgent,remark,periods_json "
-            "FROM WorkCalendar WHERE date>=? AND date<=? ORDER BY date", (start, end))
+            "FROM WorkCalendar WHERE date>=? AND date<=? ORDER BY date",
+            (start, end),
+        )
         return {row["date"]: row for row in rows}

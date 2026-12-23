@@ -41,15 +41,22 @@ class WorkbenchRunHistoryQueryRepository(BaseRepository):
         # treats 12:00:00 and 12:00:00.000000 as the same instant.
         field, order = "j." + scope.sort, scope.order.upper()
         seconds, fraction = run_history_sort_expressions(field)
-        sorting = (seconds + " " + order + " NULLS LAST," + fraction + " " + order + ",j.run_ref " + order)
+        sorting = seconds + " " + order + " NULLS LAST," + fraction + " " + order + ",j.run_ref " + order
         values.extend((scope.size, (scope.page - 1) * scope.size))
-        return self.fetchall("""SELECT j.run_ref,j.request_key,j.input_ref,j.state,
+        return self.fetchall(
+            """SELECT j.run_ref,j.request_key,j.input_ref,j.state,
             j.accepted_at,j.started_at,j.finished_at,j.executor_ref,
             d.scope_json,d.header_json
             FROM (SELECT j.run_ref,j.request_key,j.input_ref,j.state,
                 j.accepted_at,j.started_at,j.finished_at,j.executor_ref
                 FROM WorkbenchRunJobs j"""
-            + where + " ORDER BY " + sorting + " LIMIT ? OFFSET ?) j\n"
+            + where
+            + " ORDER BY "
+            + sorting
+            + " LIMIT ? OFFSET ?) j\n"
             + """
             LEFT JOIN WorkbenchRunDecisionReadModels d ON d.run_ref=j.run_ref"""
-            + " ORDER BY " + sorting, values)
+            + " ORDER BY "
+            + sorting,
+            values,
+        )

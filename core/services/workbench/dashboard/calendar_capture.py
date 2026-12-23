@@ -59,8 +59,13 @@ from .compact_rows import DashboardTask
 
 
 def _state(states):
-    return "available" if all(value == "available" for value in states) else "unavailable" if all(
-        value == "unavailable" for value in states) else "partial"
+    return (
+        "available"
+        if all(value == "available" for value in states)
+        else "unavailable"
+        if all(value == "unavailable" for value in states)
+        else "partial"
+    )
 
 
 def _keyed_pressure(index, resource, calendar):
@@ -87,15 +92,21 @@ def _capture(conn, ids, checked_rows, first, last, start, end, machine_rows, ope
     reader.captured("operators", operator_rows)
     reader.assignments(ids["machine"], ids["operator"], recorded_op_type_refs(checked_rows))
     start_us, end_us = datetime_to_us(start), datetime_to_us(end)
-    reader.captured("downtimes", [row for row in downtimes if row["machine_id"] in selected
-                                  and row["start_us"] < end_us and row["end_us"] > start_us])
+    reader.captured(
+        "downtimes",
+        [
+            row
+            for row in downtimes
+            if row["machine_id"] in selected and row["start_us"] < end_us and row["end_us"] > start_us
+        ],
+    )
     return reader
 
 
 def _calendar_chunks(resources, start: datetime, end: datetime):
     """``resources`` split so each frame's natural-day calendar rows stay within the frame budget."""
     size = max(1, MAX_OCCUPANCY_FRAME_CELLS // natural_day_count(datetime_to_us(start), datetime_to_us(end)))
-    return [resources[offset:offset + size] for offset in range(0, len(resources), size)]
+    return [resources[offset : offset + size] for offset in range(0, len(resources), size)]
 
 
 def _project_resource_calendars(
@@ -182,14 +193,16 @@ def prepare_resource_days_narrow(
         actual: bool,
     ) -> None:
         occ_key: OccupancyKey = (task.task_ref, segment_index)
-        occ_tasks.append({
-            "row_ref": task.task_ref,
-            "segment_index": segment_index,
-            "operation_ref": task.operation_ref,
-            "source": "internal",
-            "machine": None if machine_ref is None else {"ref": machine_ref, "label": machine_label},
-            "operator": None if operator_ref is None else {"ref": operator_ref, "label": operator_label},
-        })
+        occ_tasks.append(
+            {
+                "row_ref": task.task_ref,
+                "segment_index": segment_index,
+                "operation_ref": task.operation_ref,
+                "source": "internal",
+                "machine": None if machine_ref is None else {"ref": machine_ref, "label": machine_label},
+                "operator": None if operator_ref is None else {"ref": operator_ref, "label": operator_label},
+            }
+        )
         intervals[occ_key] = (start_dt, end_dt)
         if actual:
             actual_refs.add(occ_key)
@@ -392,8 +405,9 @@ class ResourcePressureMetrics:
     in streamed batches (``measure_streamed``); ``resource_days`` measures one requested resource's days of one page.
     """
 
-    def __init__(self, plan_tasks, start: datetime, end: datetime, calendar: FrameCalendar, *,
-                 occupancy: VersionOccupancy):
+    def __init__(
+        self, plan_tasks, start: datetime, end: datetime, calendar: FrameCalendar, *, occupancy: VersionOccupancy
+    ):
         # Projected official tasks paired one-to-one with their stored rows.
         self._plan_tasks = plan_tasks
         self.start, self.end = start, end
@@ -490,15 +504,22 @@ class ResourcePressureMetrics:
     def _measure(self, calendars: Iterable[Tuple[Mapping[str, Any], DayCalendar]]) -> None:
         """Keep every resource's compact metrics of ``calendars``, measured and folded in streamed batches."""
         index = self.index
-        for key, summary in measure_streamed(((index, resource, index.window_needs(calendar), calendar)
-                                              for resource, calendar in calendars), _keyed_pressure):
+        for key, summary in measure_streamed(
+            ((index, resource, index.window_needs(calendar), calendar) for resource, calendar in calendars),
+            _keyed_pressure,
+        ):
             self.summaries[key] = summary
 
     def measure_calendars(self, calendars) -> None:
         """Keep the compact metrics of the cohort resources among ``calendars`` (``(resource, ResourceCalendar)``)."""
         members = self._cohort_members()[1]
-        self._measure([(dict(members[resource["kind"], resource["ref"]], saved_id=resource["saved_id"]), calendar)
-                       for resource, calendar in calendars if (resource["kind"], resource["ref"]) in members])
+        self._measure(
+            [
+                (dict(members[resource["kind"], resource["ref"]], saved_id=resource["saved_id"]), calendar)
+                for resource, calendar in calendars
+                if (resource["kind"], resource["ref"]) in members
+            ]
+        )
 
     def measure_cohort(self) -> None:
         """Keep the compact metrics of every cohort resource not measured yet."""
@@ -509,8 +530,9 @@ class ResourcePressureMetrics:
     def resource_values(self):
         """Each cohort resource with its compact metrics."""
         self.measure_cohort()
-        return [(resource, _named(self.summaries[resource["kind"], resource["ref"]], resource))
-                for resource in self.cohort]
+        return [
+            (resource, _named(self.summaries[resource["kind"], resource["ref"]], resource)) for resource in self.cohort
+        ]
 
     @property
     def day_count(self) -> int:
@@ -523,9 +545,10 @@ class ResourcePressureMetrics:
         low, high = natural_day_page(self.start, self.end, first, last)
         ((resource, calendar),) = self._calendars([self._cohort_members()[1][kind, ref]], low, high)
         index = self.index
-        (days,) = measure_streamed([(index, resource, index.day_cells_needs(resource, calendar, start=low, end=high),
-                                     calendar)],
-                                   lambda index, resource, calendar: index.day_cells(resource, calendar, start=low, end=high))
+        (days,) = measure_streamed(
+            [(index, resource, index.day_cells_needs(resource, calendar, start=low, end=high), calendar)],
+            lambda index, resource, calendar: index.day_cells(resource, calendar, start=low, end=high),
+        )
         return [dict(day, label=resource["label"]) for day in days]
 
 
@@ -543,8 +566,12 @@ def _constraint_frame(captured, factory):
     constraints = RowConstraints(frame, captured.sources, window)
     operations = {ref: index for index, ref in enumerate(dict.fromkeys(row["operation_ref"] for row in rows))}
     for row in rows:
-        constraints.row(row, frame.arrangement(row["start_us"], row["end_us"], operations[row["operation_ref"]],
-                                               row["machine_id"], row["operator_id"]))
+        constraints.row(
+            row,
+            frame.arrangement(
+                row["start_us"], row["end_us"], operations[row["operation_ref"]], row["machine_id"], row["operator_id"]
+            ),
+        )
     constraints.submit()
     days = CalendarDayQueries(frame)
     handle = factory.contribute(days, [], window.start, window.end, include_global=True)
@@ -575,8 +602,19 @@ class ResourceCalendarCapture:
     operators: Mapping[str, Mapping[str, Any]]
 
 
-def capture_resource_calendar(conn, *, selected, scope, resources, machines, downtimes, schema_version, plan_tasks,
-                              occupancy: VersionOccupancy, exited_task_refs: AbstractSet[str]) -> ResourceCalendarCapture:
+def capture_resource_calendar(
+    conn,
+    *,
+    selected,
+    scope,
+    resources,
+    machines,
+    downtimes,
+    schema_version,
+    plan_tasks,
+    occupancy: VersionOccupancy,
+    exited_task_refs: AbstractSet[str],
+) -> ResourceCalendarCapture:
     """Read the window's calendar sources under the caller's snapshot. ``machines``/``downtimes``/``schema_version``
     are the rows this dashboard snapshot already read and ``occupancy`` this version's frozen history segments.
 
@@ -590,22 +628,42 @@ def capture_resource_calendar(conn, *, selected, scope, resources, machines, dow
     selected_machines = set(ids["machine"])
     machine_rows = [row for row in machines if row["machine_id"] in selected_machines]
     operator_rows = (
-        CalendarFactsRepository(conn).operators(ids["operator"], limit=len(ids["operator"]))
-        if ids["operator"]
-        else []
+        CalendarFactsRepository(conn).operators(ids["operator"], limit=len(ids["operator"])) if ids["operator"] else []
     )
     sources, reason = None, None
     try:
         if span.natural_days > MAX_CALENDAR_DATES:
             raise ProjectionLimit("calendar_range_limit")
-        sources = _capture(conn, ids, checked_rows, span.first_policy_date, span.last_policy_date, start, end,
-                           machine_rows, operator_rows, downtimes).rows
+        sources = _capture(
+            conn,
+            ids,
+            checked_rows,
+            span.first_policy_date,
+            span.last_policy_date,
+            start,
+            end,
+            machine_rows,
+            operator_rows,
+            downtimes,
+        ).rows
     except ProjectionLimit as exc:
         reason = str(exc)
     machine_dir = {row["machine_id"]: row for row in machine_rows} if sources is None else {}
     operator_dir = {row["operator_id"]: row for row in operator_rows} if sources is None else {}
-    return ResourceCalendarCapture(selected, scope.plan_ref, resources, ids, checked_rows, sources, reason,
-                                   schema_version, plan_tasks, occupancy, machine_dir, operator_dir)
+    return ResourceCalendarCapture(
+        selected,
+        scope.plan_ref,
+        resources,
+        ids,
+        checked_rows,
+        sources,
+        reason,
+        schema_version,
+        plan_tasks,
+        occupancy,
+        machine_dir,
+        operator_dir,
+    )
 
 
 def project_resource_pressure(captured: ResourceCalendarCapture):
@@ -614,10 +672,18 @@ def project_resource_pressure(captured: ResourceCalendarCapture):
     effective_resources = merge_occupancy_resources(captured.resources, captured.occupancy)
     factory = None
     if captured.reason is None:
-        identities = {kind: [(key, value.ref) for key, value in sorted(effective_resources[kind].items())]
-                      for kind in ("machine", "operator")}
-        factory = calendar_from_sources(captured.sources, schema_version=captured.schema_version,
-                                        identities=identities, plan_ref=captured.plan_ref, start=start, end=end)
+        identities = {
+            kind: [(key, value.ref) for key, value in sorted(effective_resources[kind].items())]
+            for kind in ("machine", "operator")
+        }
+        factory = calendar_from_sources(
+            captured.sources,
+            schema_version=captured.schema_version,
+            identities=identities,
+            plan_ref=captured.plan_ref,
+            start=start,
+            end=end,
+        )
     constraint_issues, global_state = _constraint_frame(captured, factory)
     if factory is not None:
         frame_calendar: FrameCalendar = factory
@@ -632,15 +698,19 @@ def project_resource_pressure(captured: ResourceCalendarCapture):
             for key, value in effective_resources["operator"].items()
             if value.active and key in captured.operators
         }
-        frame_calendar = UnreadCalendar(
-            [issue(captured.reason)], machines=unread_machines, operators=unread_operators
-        )
+        frame_calendar = UnreadCalendar([issue(captured.reason)], machines=unread_machines, operators=unread_operators)
     metrics = ResourcePressureMetrics(captured.plan_tasks, start, end, frame_calendar, occupancy=captured.occupancy)
     calendar_state = "unavailable"
     if factory is not None:
-        specs = [{"kind": kind, "saved_id": key,
-                  "ref": public_resource(kind, key, effective_resources, None)["resource_ref"]}
-                 for kind in ("machine", "operator") for key in captured.ids[kind]]
+        specs = [
+            {
+                "kind": kind,
+                "saved_id": key,
+                "ref": public_resource(kind, key, effective_resources, None)["resource_ref"],
+            }
+            for kind in ("machine", "operator")
+            for key in captured.ids[kind]
+        ]
         states = []
         for chunk in _calendar_chunks(specs, start, end):
             projected = factory.project(chunk, start, end, need_pieces=False).resources

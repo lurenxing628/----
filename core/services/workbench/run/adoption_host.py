@@ -44,8 +44,7 @@ class AdoptionCommandHost:
     _outer_message: str
     _busy_message: str
 
-    def __init__(self, conn, *, integration_enabled, context_factory, context_admitter,
-                 clock: Callable[[], datetime]):
+    def __init__(self, conn, *, integration_enabled, context_factory, context_admitter, clock: Callable[[], datetime]):
         self.conn = conn
         self.clock = clock
         # 只有配置明确开通（``True``）才接通采用；路由原样交来配置值，未配置或其他值都按未开通。
@@ -69,9 +68,7 @@ class AdoptionCommandHost:
         self._enabled()
         return run_with_stamp_retry(lambda: validate(self.conn, context_ref, clock=self.clock))
 
-    def _preview_result(
-        self, context_ref, evidence: AdoptionEvidence, *, warnings: Sequence[Dict[str, Any]]
-    ):
+    def _preview_result(self, context_ref, evidence: AdoptionEvidence, *, warnings: Sequence[Dict[str, Any]]):
         issues = list(warnings)
         return {
             "baseline": {"plan_ref": evidence.baseline["plan_ref"], "version": evidence.baseline["version"]},
@@ -94,9 +91,7 @@ class AdoptionCommandHost:
         after its first read), then with no transaction open validates them, confirms ``ticket``'s snapshot and prepares
         the official plan and its history digests, returning ``(prepared, write_stamp)``. ``write(prepared)`` only
         writes, under the write lock that re-checks the ticket is still live."""
-        prepared_intent = admit_command_intent(
-            action=self._action, context_ref=context_ref, normalized_input=intent
-        )
+        prepared_intent = admit_command_intent(action=self._action, context_ref=context_ref, normalized_input=intent)
         # A committed intent replays even while the scheduler refuses new work or the ticket expired.
         replayed = self.commands.replay_prepared(request_key=request_key, intent=prepared_intent)
         if replayed is not None:

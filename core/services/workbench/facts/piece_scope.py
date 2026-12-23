@@ -29,7 +29,11 @@ def batch_piece_work(batch_id, operations, quantity) -> List[PieceOperationWork]
     ``PieceAdoptionBlocked``."""
     pieces = {op["piece_id"] for op in operations if op["piece_id"] is not None}
     if pieces and len(pieces) != quantity:
-        block("piece_scope_incomplete", "分件号的个数和批次数量不一致，本次没有采用。请到批次管理核对分件和数量。", batch_id=batch_id)
+        block(
+            "piece_scope_incomplete",
+            "分件号的个数和批次数量不一致，本次没有采用。请到批次管理核对分件和数量。",
+            batch_id=batch_id,
+        )
     stages = defaultdict(list)
     for op in operations:
         stages[op["seq"]].append(op)
@@ -86,7 +90,11 @@ def piece_adoption_scope(work) -> PieceAdoptionScope:
 
 def _common_operation(batch_id, stage):
     if len(stage) != 1:
-        block("piece_dependency_ambiguous", "同一个工序顺序里既有共同工序又有分件工序，分不清归属，本次没有采用。请到批次管理核对工序顺序。", batch_id=batch_id)
+        block(
+            "piece_dependency_ambiguous",
+            "同一个工序顺序里既有共同工序又有分件工序，分不清归属，本次没有采用。请到批次管理核对工序顺序。",
+            batch_id=batch_id,
+        )
     return stage[0]
 
 
@@ -94,7 +102,11 @@ def _split_stage(batch_id, seq, stage, pieces, joined, by_piece):
     """One operation for every piece, each after that piece's frontier: its last split operation, or ``joined`` when
     the previous stage was common. Returns the stage's work and the advanced per-piece frontier."""
     if len(stage) != len(pieces) or {op["piece_id"] for op in stage} != pieces:
-        block("piece_stage_incomplete", "分件工序有缺漏或重复，系统不猜工艺路线，本次没有采用。请到批次管理核对本批工序。", batch_id=batch_id)
+        block(
+            "piece_stage_incomplete",
+            "分件工序有缺漏或重复，系统不猜工艺路线，本次没有采用。请到批次管理核对本批工序。",
+            batch_id=batch_id,
+        )
     work, advanced = [], {}
     for op in stage:
         piece_id = op["piece_id"]

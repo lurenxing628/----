@@ -9,4 +9,3 @@ class OperatorMachine:
     machine_id: str
     skill_level: str  # beginner/normal/expert
     is_primary: str  # yes/no（预留）
-

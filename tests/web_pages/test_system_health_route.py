@@ -35,18 +35,27 @@ def _source(data: dict, name: str) -> dict:
 
 
 def test_system_health_and_shutdown_routes(tmp_path, monkeypatch) -> None:
-    for k, v in (("APS_ENV", "production"), ("APS_DB_PATH", str(tmp_path / "aps.db")),
-                 ("APS_LOG_DIR", str(tmp_path / "logs")), ("APS_BACKUP_DIR", str(tmp_path / "backups")),
-                 ("SECRET_KEY", "aps-health-contract-test-key")):
+    for k, v in (
+        ("APS_ENV", "production"),
+        ("APS_DB_PATH", str(tmp_path / "aps.db")),
+        ("APS_LOG_DIR", str(tmp_path / "logs")),
+        ("APS_BACKUP_DIR", str(tmp_path / "backups")),
+        ("SECRET_KEY", "aps-health-contract-test-key"),
+    ):
         monkeypatch.setenv(k, v)
     point_env_at_shared(monkeypatch)
     assert not hasattr(app_mod, "app")
     shutdown_state, calls = [True], []
-    monkeypatch.setattr(factory_mod, "request_runtime_server_shutdown",
-                        lambda logger=None: (calls.append(shutdown_state[0]) or shutdown_state[0]))
+    monkeypatch.setattr(
+        factory_mod,
+        "request_runtime_server_shutdown",
+        lambda logger=None: calls.append(shutdown_state[0]) or shutdown_state[0],
+    )
     app = app_mod.create_app()
     app.config["APS_RUNTIME_SHUTDOWN_TOKEN"] = "aps-shutdown-route-token"
-    monkeypatch.setattr(factory_mod, "get_connection", lambda *a, **k: (_ for _ in ()).throw(AssertionError("不应触库")))
+    monkeypatch.setattr(
+        factory_mod, "get_connection", lambda *a, **k: (_ for _ in ()).throw(AssertionError("不应触库"))
+    )
 
     with app.test_client() as client:
         health = client.get("/system/health")
@@ -56,8 +65,11 @@ def test_system_health_and_shutdown_routes(tmp_path, monkeypatch) -> None:
         assert str(payload["timestamp"]).strip()
 
         def _post(token: str, addr: str):
-            return client.post("/system/runtime/shutdown", headers={"X-APS-Shutdown-Token": token},
-                               environ_overrides={"REMOTE_ADDR": addr})
+            return client.post(
+                "/system/runtime/shutdown",
+                headers={"X-APS-Shutdown-Token": token},
+                environ_overrides={"REMOTE_ADDR": addr},
+            )
 
         assert _post("aps-shutdown-route-token", "10.0.0.8").status_code == 403
         assert _post("wrong-token", "127.0.0.1").status_code == 403
@@ -70,8 +82,11 @@ def test_system_health_and_shutdown_routes(tmp_path, monkeypatch) -> None:
 
 
 def test_runtime_logs_routes_are_readonly_whitelisted_and_filter_entries(app_client, repo_root) -> None:
-    rules = [r for r in app_client.application.url_map.iter_rules()
-             if str(r).startswith("/system/runtime-logs") or str(r).startswith(_LOGS_API)]
+    rules = [
+        r
+        for r in app_client.application.url_map.iter_rules()
+        if str(r).startswith("/system/runtime-logs") or str(r).startswith(_LOGS_API)
+    ]
     assert rules and all("POST" not in (r.methods or set()) for r in rules)
     assert app_client.get("/system/runtime-logs").status_code == 404
     assert app_client.post("/system/runtime-logs").status_code == 404
@@ -79,10 +94,15 @@ def test_runtime_logs_routes_are_readonly_whitelisted_and_filter_entries(app_cli
     assert not (Path(repo_root) / "templates" / "system" / "runtime_logs.html").exists()
 
     bad = app_client.get(_LOGS_API, query_string={"file": "../etc/passwd"})
-    assert bad.status_code == 400 and bad.get_json()["error"]["code"] == "invalid_input" and bad.get_json()["committed"] is False
+    assert (
+        bad.status_code == 400
+        and bad.get_json()["error"]["code"] == "invalid_input"
+        and bad.get_json()["committed"] is False
+    )
 
     err_log = _seed_log(
-        app_client, "aps_error.log",
+        app_client,
+        "aps_error.log",
         "2026-06-11 10:00:00 [ERROR] web [r.py:1]:\n  旧报错\n2026-06-11 11:00:00 [ERROR] web [r.py:2]:\n  新报错\n",
     )
     before = err_log.read_bytes()
@@ -92,7 +112,8 @@ def test_runtime_logs_routes_are_readonly_whitelisted_and_filter_entries(app_cli
     assert all("write_context" not in row for row in err_data["rows"]) and err_log.read_bytes() == before
 
     _seed_log(
-        app_client, "aps.log",
+        app_client,
+        "aps.log",
         "2026-06-11 10:00:00 [INFO] web [r.py:1]: 备份完成\n"
         "2026-06-11 10:00:01 [WARNING] web [r.py:2]: 排产偏慢\n"
         "2026-06-11 10:00:02 [ERROR] web [r.py:3]: 备份失败\n",

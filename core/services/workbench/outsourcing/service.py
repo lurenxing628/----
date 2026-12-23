@@ -86,9 +86,7 @@ class WorkbenchOutsourcingService:
         result["can_preview"] = state == "current"
         return result
 
-    def receipt_from_facts(
-        self, header, latest, now, *, sources
-    ) -> Tuple[Dict[str, Any], Optional[RegisteredTarget]]:
+    def receipt_from_facts(self, header, latest, now, *, sources) -> Tuple[Dict[str, Any], Optional[RegisteredTarget]]:
         """Project a receipt DTO after validating its registered target in the caller's snapshot, with the validated
         target for a caller that signs it; a receipt whose source is unavailable has none."""
         try:
@@ -97,11 +95,13 @@ class WorkbenchOutsourcingService:
             if exc.code not in ("entity_not_found", "constraint_conflict"):
                 raise
             issues = [{"code": exc.code, "message": str(exc)}]
-            item = self._receipt_item(header, latest, now, target_quantity=None, state="source_unavailable",
-                                      issues=issues)
+            item = self._receipt_item(
+                header, latest, now, target_quantity=None, state="source_unavailable", issues=issues
+            )
             return item, None
-        item = self._receipt_item(header, latest, now, target_quantity=registered.target_quantity, state="current",
-                                  issues=[])
+        item = self._receipt_item(
+            header, latest, now, target_quantity=registered.target_quantity, state="current", issues=[]
+        )
         return item, registered
 
     def _read_detail(self, ref, *, as_of, bind_snapshot):
@@ -153,10 +153,7 @@ class WorkbenchOutsourcingService:
         )
         if raw_items:
             sources = self.sources.capture([header["target"] for header, _ in raw_items])
-            rows = [
-                self.receipt_from_facts(header, latest, as_of, sources=sources)[0]
-                for header, latest in raw_items
-            ]
+            rows = [self.receipt_from_facts(header, latest, as_of, sources=sources)[0] for header, latest in raw_items]
         else:
             rows = []
         return {
@@ -181,26 +178,18 @@ class WorkbenchOutsourcingService:
         query = self._validate_query(query)
         pagination(number, size)
         self._bind_revisions(bind_snapshot, OUTSOURCING_TARGET_SOURCE_KEYS)
-        page_rows, total = self.sources.target_page(
-            batch_ref, query, number=number, size=size
-        )
+        page_rows, total = self.sources.target_page(batch_ref, query, number=number, size=size)
         page_refs = {row["operation_ref"] for row in page_rows}
-        missing_check_refs = [ref for ref in check_operation_refs if ref not in page_refs] if check_operation_refs else []
+        missing_check_refs = (
+            [ref for ref in check_operation_refs if ref not in page_refs] if check_operation_refs else []
+        )
         extra_checked_by_ref = (
-            self.sources.repo.target_rows_by_operation_refs(missing_check_refs)
-            if missing_check_refs
-            else {}
+            self.sources.repo.target_rows_by_operation_refs(missing_check_refs) if missing_check_refs else {}
         )
-        extra_external_rows = [
-            row for row in extra_checked_by_ref.values() if row["source"] == "external"
-        ]
+        extra_external_rows = [row for row in extra_checked_by_ref.values() if row["source"] == "external"]
         all_external_rows = [*page_rows, *extra_external_rows] if extra_external_rows else page_rows
-        contexts_by_op_id, merged_member_ops = self.sources.repo.external_contexts_for_operations(
-            all_external_rows
-        )
-        cycles_by_ref = resolve_target_external_cycles(
-            all_external_rows, contexts_by_op_id, merged_member_ops
-        )
+        contexts_by_op_id, merged_member_ops = self.sources.repo.external_contexts_for_operations(all_external_rows)
+        cycles_by_ref = resolve_target_external_cycles(all_external_rows, contexts_by_op_id, merged_member_ops)
         rows = project_target_rows(page_rows, cycles_by_ref)
         extra_items = project_target_rows(extra_external_rows, cycles_by_ref)
         result: Dict[str, Any] = {
@@ -220,27 +209,33 @@ class WorkbenchOutsourcingService:
                         if item["outsourcing_ref"] is not None
                         else ("eligible" if item["can_register"] else "ineligible")
                     )
-                    checked.append({
-                        "operation_ref": op_ref,
-                        "status": status,
-                        "item": item,
-                        "outsourcing_ref": item["outsourcing_ref"],
-                    })
+                    checked.append(
+                        {
+                            "operation_ref": op_ref,
+                            "status": status,
+                            "item": item,
+                            "outsourcing_ref": item["outsourcing_ref"],
+                        }
+                    )
                     continue
                 raw_row = extra_checked_by_ref.get(op_ref)
                 if raw_row is None:
-                    checked.append({
-                        "operation_ref": op_ref,
-                        "status": "missing",
-                        "item": None,
-                        "outsourcing_ref": None,
-                    })
+                    checked.append(
+                        {
+                            "operation_ref": op_ref,
+                            "status": "missing",
+                            "item": None,
+                            "outsourcing_ref": None,
+                        }
+                    )
                 else:
-                    checked.append({
-                        "operation_ref": op_ref,
-                        "status": "not_external",
-                        "item": None,
-                        "outsourcing_ref": raw_row["outsourcing_ref"],
-                    })
+                    checked.append(
+                        {
+                            "operation_ref": op_ref,
+                            "status": "not_external",
+                            "item": None,
+                            "outsourcing_ref": raw_row["outsourcing_ref"],
+                        }
+                    )
             result["checked_operations"] = checked
         return result

@@ -65,9 +65,11 @@ def _soft_delete(conn, part_no, seq):
 
 
 def _part_stamps(conn, part_no):
-    return tuple(conn.execute(
-        "SELECT route_confirmed_at, source_confirmed_at, hours_confirmed_at FROM Parts WHERE part_no=?", (part_no,)
-    ).fetchone())
+    return tuple(
+        conn.execute(
+            "SELECT route_confirmed_at, source_confirmed_at, hours_confirmed_at FROM Parts WHERE part_no=?", (part_no,)
+        ).fetchone()
+    )
 
 
 def _by_seq(conn, part_no):
@@ -81,9 +83,11 @@ def _by_seq(conn, part_no):
 
 def _stored(conn, part_no):
     """库里这件零件的章，形状同 ``SettledPart.stamps`` 与 ``SettledPart.operations``。"""
-    part = dict(conn.execute(
-        "SELECT route_confirmed_at, source_confirmed_at, hours_confirmed_at FROM Parts WHERE part_no=?", (part_no,)
-    ).fetchone())
+    part = dict(
+        conn.execute(
+            "SELECT route_confirmed_at, source_confirmed_at, hours_confirmed_at FROM Parts WHERE part_no=?", (part_no,)
+        ).fetchone()
+    )
     operations = {
         row["id"]: {"source_confirmed_at": row["source_confirmed_at"], "hours_confirmed_at": row["hours_confirmed_at"]}
         for row in conn.execute(
@@ -98,9 +102,11 @@ def _returned(settled, part_no):
 
 
 def _revisions(conn):
-    return dict(conn.execute(
-        "SELECT source_key, revision FROM WorkbenchSourceRevisions WHERE source_key IN ('parts', 'part_operations')"
-    ).fetchall())
+    return dict(
+        conn.execute(
+            "SELECT source_key, revision FROM WorkbenchSourceRevisions WHERE source_key IN ('parts', 'part_operations')"
+        ).fetchall()
+    )
 
 
 def test_an_internal_part_with_its_hours_filled_settles_every_stamp_at_once_and_zero_unit_hours_count(conn):
@@ -131,9 +137,16 @@ def test_an_operation_waiting_for_a_choice_stops_its_part_at_source(conn, pendin
     assert _returned(settled, "P1") == _stored(conn, "P1")
 
 
-def test_merged_segment_members_take_their_hours_from_the_segment_while_a_lone_outsourced_operation_needs_its_cycle(conn):
-    _add_part(conn, "P1", _external(20, cycle_us=None, group="G1"), _external(30, cycle_us=None, group="G1"),
-              groups=[("G1", 20, 30, 6 * DAY_US, "S-HEAT")])
+def test_merged_segment_members_take_their_hours_from_the_segment_while_a_lone_outsourced_operation_needs_its_cycle(
+    conn,
+):
+    _add_part(
+        conn,
+        "P1",
+        _external(20, cycle_us=None, group="G1"),
+        _external(30, cycle_us=None, group="G1"),
+        groups=[("G1", 20, 30, 6 * DAY_US, "S-HEAT")],
+    )
     _add_part(conn, "P2", _internal(10), _external(20, cycle_us=None))
 
     settle_part_workflows(conn, ["P1", "P2"], now=T1)
@@ -151,14 +164,18 @@ _RESTART_SUPPLIER = ["UPDATE Suppliers SET status='active' WHERE supplier_id='S-
     ("withdraw", "restore"),
     [
         pytest.param(
-            ["UPDATE Suppliers SET status='inactive' WHERE supplier_id='S-HEAT'",
-             "INSERT INTO WorkbenchSupplierProfiles(supplier_id, inactive_reason) VALUES ('S-HEAT', 'disabled')"],
+            [
+                "UPDATE Suppliers SET status='inactive' WHERE supplier_id='S-HEAT'",
+                "INSERT INTO WorkbenchSupplierProfiles(supplier_id, inactive_reason) VALUES ('S-HEAT', 'disabled')",
+            ],
             _RESTART_SUPPLIER,
             id="停用后重新启用",
         ),
         pytest.param(
-            ["UPDATE Suppliers SET status='inactive' WHERE supplier_id='S-HEAT'",
-             "INSERT INTO WorkbenchSupplierProfiles(supplier_id, inactive_reason) VALUES ('S-HEAT', 'pending_review')"],
+            [
+                "UPDATE Suppliers SET status='inactive' WHERE supplier_id='S-HEAT'",
+                "INSERT INTO WorkbenchSupplierProfiles(supplier_id, inactive_reason) VALUES ('S-HEAT', 'pending_review')",
+            ],
             _RESTART_SUPPLIER,
             id="待复核后重新启用",
         ),
@@ -169,7 +186,9 @@ _RESTART_SUPPLIER = ["UPDATE Suppliers SET status='active' WHERE supplier_id='S-
         ),
     ],
 )
-def test_a_supplier_leaving_clears_both_stamps_of_what_uses_it_and_its_return_stamps_them_again(conn, withdraw, restore):
+def test_a_supplier_leaving_clears_both_stamps_of_what_uses_it_and_its_return_stamps_them_again(
+    conn, withdraw, restore
+):
     _add_part(conn, "P1", _internal(10), _external(20))
     _add_part(conn, "P2", _internal(10))
     settle_part_workflows(conn, ["P1", "P2"], now=T1)
@@ -225,8 +244,10 @@ def test_settling_facts_that_already_match_their_stamps_writes_nothing(conn):
     settled = settle_part_workflows(conn, ["P1"], now=T1)
     assert conn.total_changes == changes
     assert not settled["P1"].flipped
-    assert _returned(settled, "P1") == ({"route_confirmed_at": None, "source_confirmed_at": None,
-                                         "hours_confirmed_at": None}, {})
+    assert _returned(settled, "P1") == (
+        {"route_confirmed_at": None, "source_confirmed_at": None, "hours_confirmed_at": None},
+        {},
+    )
 
     _add_part(conn, "P2", _internal(10), _external(20))
     settle_part_workflows(conn, ["P1", "P2"], now=T2)
@@ -255,8 +276,13 @@ def _settle_reading(conn, part_nos, now):
 def test_one_settlement_reads_the_templates_and_catalogs_once_however_many_parts_it_settles(conn):
     _add_part(conn, "P1", _internal(10), _external(20))
     _add_part(conn, "P2", _internal(10, unit=None), _external(20, supplier="S-SPARE"))
-    _add_part(conn, "P3", _external(10, cycle_us=None, group="G3"), _external(20, cycle_us=None, group="G3"),
-              groups=[("G3", 10, 20, 4 * DAY_US, "S-HEAT")])
+    _add_part(
+        conn,
+        "P3",
+        _external(10, cycle_us=None, group="G3"),
+        _external(20, cycle_us=None, group="G3"),
+        groups=[("G3", 10, 20, 4 * DAY_US, "S-HEAT")],
+    )
 
     _settled, one_part_reads = _settle_reading(conn, ["P1"], T1)
     settled, three_part_reads = _settle_reading(conn, ["P1", "P2", "P3"], T2)

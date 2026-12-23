@@ -152,9 +152,7 @@ def _adopt_archive_source(
     admission = head["admission"]
     origin = live["origin"]
     contexts = origin.contexts(scenario_rows)
-    closed_out_unarranged = effective_closed_out_unarranged_refs(
-        contexts, evaluation.effective_refs, live["execution"]
-    )
+    closed_out_unarranged = effective_closed_out_unarranged_refs(contexts, evaluation.effective_refs, live["execution"])
     trial_rows = evaluation.trial_intervals.rows
     op_summaries_by_ref = trial_batch_summaries(
         scenario_rows,
@@ -261,8 +259,12 @@ def _scenario_archive_fields(
             ref: live["execution"][ref] for ref in origin.unarranged if ref in evaluation.effective_refs
         },
         "continuation_tails": {
-            ref: {"start": start.isoformat(), "end": end.isoformat(), "machine_ref": machine_ref,
-                  "operator_ref": operator_ref}
+            ref: {
+                "start": start.isoformat(),
+                "end": end.isoformat(),
+                "machine_ref": machine_ref,
+                "operator_ref": operator_ref,
+            }
             for ref, facts in evaluation.trial_intervals.rows.items()
             if facts.current.role == WIP_CONTINUATION
             for start, end, machine_ref, operator_ref in facts.current.segments

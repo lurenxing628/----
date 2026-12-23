@@ -26,7 +26,9 @@ class TopologyBounds:
 
 
 def topology_bounds(
-    *, first_actual_start: Optional[datetime], interval: Optional[Span],
+    *,
+    first_actual_start: Optional[datetime],
+    interval: Optional[Span],
 ) -> TopologyBounds:
     """由已准入的执行首开时刻与处置区间构造唯一拓扑端点；``interval`` 为空时不伪造终点或点事件。"""
     start = first_actual_start if first_actual_start is not None else (None if interval is None else interval[0])
@@ -35,11 +37,19 @@ def topology_bounds(
 
 
 def topology_pair_problem(
-    previous: TopologyBounds, current: TopologyBounds, *, previous_group: Any, current_group: Any,
+    previous: TopologyBounds,
+    current: TopologyBounds,
+    *,
+    previous_group: Any,
+    current_group: Any,
 ) -> Optional[str]:
     """核验一对批内先后工序：同一非空合并外协组核完整周期相等，异组仅 ``previous.finish > current.start`` 判倒置。"""
     if previous_group is not None and previous_group == current_group:
-        if previous.cycle_span is not None and current.cycle_span is not None and previous.cycle_span != current.cycle_span:
+        if (
+            previous.cycle_span is not None
+            and current.cycle_span is not None
+            and previous.cycle_span != current.cycle_span
+        ):
             return "merged_group_split"
         return None
     if previous.finish is not None and current.start is not None and previous.finish > current.start:
@@ -71,7 +81,10 @@ def update_top_two_by_group(
 
 
 def select_other_group(
-    pair: Tuple[Optional[_T], Optional[_T]], group: Any, *, group_fn: Callable[[_T], Any],
+    pair: Tuple[Optional[_T], Optional[_T]],
+    group: Any,
+    *,
+    group_fn: Callable[[_T], Any],
 ) -> Optional[_T]:
     """从两槽中取与当前 ``group`` 不同组（或无组）的最优项。"""
     best, second = pair
@@ -98,13 +111,21 @@ def reachable_top_two(
             for entry in through[other]:
                 if entry is not None:
                     best, second = update_top_two_by_group(
-                        best, second, entry, is_better=is_better, group_fn=group_fn,
+                        best,
+                        second,
+                        entry,
+                        is_better=is_better,
+                        group_fn=group_fn,
                     )
         strict[node] = (best, second)
         endpoint = own.get(node)
         if endpoint is not None:
             best, second = update_top_two_by_group(
-                best, second, endpoint, is_better=is_better, group_fn=group_fn,
+                best,
+                second,
+                endpoint,
+                is_better=is_better,
+                group_fn=group_fn,
             )
         through[node] = (best, second)
     return strict
@@ -138,7 +159,9 @@ class RetentionTopology:
 
 
 def build_retention_topology(
-    dispositions: Sequence[Mapping[str, Any]], *, groups: Mapping[int, Any],
+    dispositions: Sequence[Mapping[str, Any]],
+    *,
+    groups: Mapping[int, Any],
 ) -> RetentionTopology:
     """``dispositions`` 是这次受理的全部处置行（每道所选工序一行，前道同批且序号更小），``groups`` 是各工序的合并外协组
     身份（``input_external.execution_groups``）。"""

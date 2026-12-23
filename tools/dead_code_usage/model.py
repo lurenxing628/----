@@ -1,4 +1,5 @@
 """死代码使用图的数据结构。"""
+
 from __future__ import annotations
 
 import ast

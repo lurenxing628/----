@@ -92,12 +92,13 @@ def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[str
             "plan_start_time, plan_end_time, end_includes_point) "
             "VALUES (1, ?, '2026-09-09T08:00:00', '2026-09-08T12:00:00', 1, 1, 'seed-field-v1', '调度员', 'tester', "
             "'seed', 'candidate_adoption', ?, 'seed', ?, 'admission_official', '2026-09-08T12:00:00', 0, "
-            "'{\"start_date\":\"2026-09-09\",\"end_date\":\"2026-09-30\",\"ready_check\":true,\"material_strategy\":\"strict\"}', "
+            '\'{"start_date":"2026-09-09","end_date":"2026-09-30","ready_check":true,"material_strategy":"strict"}\', '
             "'2026-09-09T08:00:00', '2026-09-09T13:00:00', 0)",
             (plan_ref, new_ref(), new_ref()),
         )
         b = conn.execute(
-            "SELECT r.ref AS batch_ref, b.batch_id, " + ", ".join("b." + c for c in VERSION_HEAD_FIELDS)
+            "SELECT r.ref AS batch_ref, b.batch_id, "
+            + ", ".join("b." + c for c in VERSION_HEAD_FIELDS)
             + " FROM Batches b JOIN WorkbenchEntityRefs r ON r.kind='batch' AND r.active=1 AND r.entity_key=b.batch_id "
             "WHERE b.batch_id='FB1'"
         ).fetchone()
@@ -105,10 +106,18 @@ def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[str
         for c in VERSION_HEAD_FIELDS:
             head[c] = b[c]
         ScheduleVersionArchiveRepository(conn).create(1, encode_version_batches([head]), ())
-        op_ref = conn.execute("SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key='61'").fetchone()[0]
-        ot_ref = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='op_type' AND entity_key='FT1' AND active=1").fetchone()[0]
-        m_ref = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='machine' AND entity_key='FM1' AND active=1").fetchone()[0]
-        o_ref = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='operator' AND entity_key='FO1' AND active=1").fetchone()[0]
+        op_ref = conn.execute("SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key='61'").fetchone()[
+            0
+        ]
+        ot_ref = conn.execute(
+            "SELECT ref FROM WorkbenchEntityRefs WHERE kind='op_type' AND entity_key='FT1' AND active=1"
+        ).fetchone()[0]
+        m_ref = conn.execute(
+            "SELECT ref FROM WorkbenchEntityRefs WHERE kind='machine' AND entity_key='FM1' AND active=1"
+        ).fetchone()[0]
+        o_ref = conn.execute(
+            "SELECT ref FROM WorkbenchEntityRefs WHERE kind='operator' AND entity_key='FO1' AND active=1"
+        ).fetchone()[0]
         conn.execute(
             "INSERT INTO Schedule (version, task_ref, op_id, op_code, operation_ref, start_time, end_time, "
             "start_us, end_us, is_point_event, batch_id, batch_priority, seq, op_type_name, op_type_ref, "
@@ -119,12 +128,20 @@ def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[str
             "'车削', ?, '车削', 'internal', 0, 1800000000, 10, 10, 10, 'run_admission', "
             "'FM1', ?, '车床1', 'FO1', ?, '赵工', 'none', 'planned', ?)",
             (
-                task_ref, op_ref,
-                datetime_to_us(datetime(2026, 9, 9, 8)), datetime_to_us(datetime(2026, 9, 9, 13)),
-                ot_ref, m_ref, o_ref, STAMP,
+                task_ref,
+                op_ref,
+                datetime_to_us(datetime(2026, 9, 9, 8)),
+                datetime_to_us(datetime(2026, 9, 9, 13)),
+                ot_ref,
+                m_ref,
+                o_ref,
+                STAMP,
             ),
         )
-        conn.execute("INSERT INTO ScheduleVersionRelations(version, predecessor_refs_json) VALUES (1, ?)", (json.dumps({op_ref: []}),))
+        conn.execute(
+            "INSERT INTO ScheduleVersionRelations(version, predecessor_refs_json) VALUES (1, ?)",
+            (json.dumps({op_ref: []}),),
+        )
         conn.execute(
             "INSERT INTO ScheduleCriticalChain(version, critical_task_refs_json, critical_edges_json) VALUES (1, ?, '[]')",
             (json.dumps([task_ref]),),
@@ -150,9 +167,7 @@ def _task_detail(client: Any, task_ref: str, plan_ref: str) -> Dict[str, Any]:
     return r.get_json()["data"]["task"]
 
 
-def test_field_report_create_supplement_correct_void_and_quantity_conservation(
-    env: Tuple[Any, Path, str, str]
-) -> None:
+def test_field_report_create_supplement_correct_void_and_quantity_conservation(env: Tuple[Any, Path, str, str]) -> None:
     client, db_path, plan_ref, task_ref = env
     m1 = _ref(db_path, "machine", "FM1")
     o1 = _ref(db_path, "operator", "FO1")
@@ -268,9 +283,7 @@ def test_field_report_create_supplement_correct_void_and_quantity_conservation(
     assert t5["execution"]["known_completed_quantity"] == 6 and t5["execution"]["execution_state"] == "partial"
 
 
-def test_field_progress_estimate_pause_and_report_files_roundtrip(
-    env: Tuple[Any, Path, str, str]
-) -> None:
+def test_field_progress_estimate_pause_and_report_files_roundtrip(env: Tuple[Any, Path, str, str]) -> None:
     client, db_path, plan_ref, task_ref = env
     m1 = _ref(db_path, "machine", "FM1")
     o1 = _ref(db_path, "operator", "FO1")
@@ -368,22 +381,25 @@ def test_analytics_and_standard_report_catalog_and_exports(env: Tuple[Any, Path,
     m1 = _ref(db_path, "machine", "FM1")
     o1 = _ref(db_path, "operator", "FO1")
     t0 = _task_detail(client, task_ref, plan_ref)
-    assert client.post(
-        f"{EXEC}/tasks/{task_ref}/reports",
-        json={
-            "request_key": "wb-suite-b-rpt-seed-0001",
-            "write_token": t0["execution"]["write_context"]["write_token"],
-            "input": {
-                "actual_start": "2026-09-09T08:00:00",
-                "actual_end": "2026-09-09T11:00:00",
-                "completed_quantity": 10,
-                "effective_processing_hours": 3.0,
-                "actual_machine_ref": m1,
-                "actual_operator_ref": o1,
-                "remark": "for-reports",
+    assert (
+        client.post(
+            f"{EXEC}/tasks/{task_ref}/reports",
+            json={
+                "request_key": "wb-suite-b-rpt-seed-0001",
+                "write_token": t0["execution"]["write_context"]["write_token"],
+                "input": {
+                    "actual_start": "2026-09-09T08:00:00",
+                    "actual_end": "2026-09-09T11:00:00",
+                    "completed_quantity": 10,
+                    "effective_processing_hours": 3.0,
+                    "actual_machine_ref": m1,
+                    "actual_operator_ref": o1,
+                    "remark": "for-reports",
+                },
             },
-        },
-    ).status_code == 200
+        ).status_code
+        == 200
+    )
 
     # 生产分析及其导出
     ana = client.get(f"{API}/analytics", query_string={"plan_ref": plan_ref})

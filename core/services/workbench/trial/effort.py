@@ -49,17 +49,31 @@ def original_duration(original, *, effort, point_proven) -> Union[Dict[str, Any]
     total = effort.required_standard_us
     if total == 0 and not point_proven:
         return WorkRejection("zero_or_invalid_duration", "零工时工序的归档依据缺失。")
-    return {"basis": "effective_processing_hours", "setup_us": op["setup_us"],
-            "unit_us": op["unit_us"], "quantity": quantity, "total_us": total}
+    return {
+        "basis": "effective_processing_hours",
+        "setup_us": op["setup_us"],
+        "unit_us": op["unit_us"],
+        "quantity": quantity,
+        "total_us": total,
+    }
 
 
 def public_duration(duration: Mapping[str, Any]) -> Dict[str, Any]:
     """``original_duration``'s published shape: an external cycle in days, internal work in hours."""
     if duration["basis"] == "calendar_days":
-        return {"basis": "calendar_days", "days": us_to_days(duration["cycle_us"]), "total_hours": None, "quantity": None}
-    return {"basis": duration["basis"], "setup_hours": us_to_hours(duration["setup_us"]),
-            "unit_hours": us_to_hours(duration["unit_us"]), "quantity": duration["quantity"],
-            "total_hours": us_to_hours(duration["total_us"])}
+        return {
+            "basis": "calendar_days",
+            "days": us_to_days(duration["cycle_us"]),
+            "total_hours": None,
+            "quantity": None,
+        }
+    return {
+        "basis": duration["basis"],
+        "setup_hours": us_to_hours(duration["setup_us"]),
+        "unit_hours": us_to_hours(duration["unit_us"]),
+        "quantity": duration["quantity"],
+        "total_hours": us_to_hours(duration["total_us"]),
+    }
 
 
 def effective_slot_quantity(original: Mapping[str, Any], slot_quantity: Optional[int]) -> Optional[int]:
@@ -71,7 +85,10 @@ def effective_slot_quantity(original: Mapping[str, Any], slot_quantity: Optional
 
 
 def prepare_slot_work(
-    original, *, execution: Mapping[str, Any], slot_quantity: Optional[int],
+    original,
+    *,
+    execution: Mapping[str, Any],
+    slot_quantity: Optional[int],
 ) -> Union[OperationEffort, WorkRejection]:
     """The operation-local standard requirement of ``original``'s work on one settled slot quantity, or the
     rejection (``WorkRejection``) of a source target or work it cannot be built on.
@@ -89,9 +106,13 @@ def prepare_slot_work(
     remaining = execution["remaining_quantity"]
     if op["source"] == "external":
         result = external_operation_effort(
-            stored_batch_operation(op), target_quantity=quantity, quantity_basis=basis, remaining_quantity=remaining,
+            stored_batch_operation(op),
+            target_quantity=quantity,
+            quantity_basis=basis,
+            remaining_quantity=remaining,
             external_context=original["external_group"],
-            execution_target_quantity=execution["target_quantity"], execution_quantity_basis=execution["target_basis"],
+            execution_target_quantity=execution["target_quantity"],
+            execution_quantity_basis=execution["target_basis"],
         )
         if result.external_cycle_us is None:
             return WorkRejection("external_duration_unknown", "原外协周期缺失或无效，不能推测完工时间。")
@@ -100,9 +121,13 @@ def prepare_slot_work(
     if not is_stored_number(op["setup_us"], integer=True) or not is_stored_number(op["unit_us"], integer=True):
         return WorkRejection("hours_missing", "原准备工时或单件工时缺失。")
     return internal_operation_effort(
-        stored_batch_operation(op), target_quantity=quantity, quantity_basis=basis, remaining_quantity=remaining,
+        stored_batch_operation(op),
+        target_quantity=quantity,
+        quantity_basis=basis,
+        remaining_quantity=remaining,
         slot_quantity=slot_quantity,
-        execution_target_quantity=execution["target_quantity"], execution_quantity_basis=execution["target_basis"],
+        execution_target_quantity=execution["target_quantity"],
+        execution_quantity_basis=execution["target_basis"],
     )
 
 
@@ -116,7 +141,11 @@ class SlotWorkCache:
         self._prepared: Dict[Tuple[str, Optional[int]], Union[OperationEffort, WorkRejection]] = {}
 
     def prepare(
-        self, row, *, execution: Mapping[str, Any], slot_quantity: Optional[int],
+        self,
+        row,
+        *,
+        execution: Mapping[str, Any],
+        slot_quantity: Optional[int],
     ) -> Union[OperationEffort, WorkRejection]:
         """``row`` 在 ``slot_quantity``（None 是来源目标量）上的标准工作，或它准备不成的拒绝值。"""
         effective_qty = effective_slot_quantity(row["original"], slot_quantity)
@@ -133,8 +162,9 @@ def _original_target(op, batch, execution) -> Union[Tuple[str, int], WorkRejecti
     quantity = execution["target_quantity"]
     basis, target = target_quantity(op["piece_id"], batch["quantity"])
     if not is_stored_number(quantity, integer=True) or quantity != target or execution["target_basis"] != basis:
-        return WorkRejection("piece_quantity_unknown" if basis == "piece" else "quantity_unknown",
-                             "原分件或批次目标量缺失。")
+        return WorkRejection(
+            "piece_quantity_unknown" if basis == "piece" else "quantity_unknown", "原分件或批次目标量缺失。"
+        )
     return basis, target
 
 
@@ -182,10 +212,15 @@ def _apply_execution(
         else:
             setup_state = OperationSetupState.PENDING.value
         updates["setup_state"] = setup_state
-    updates["data_gaps"] = list(inherited_runtime_data_gaps(
-        source=value["source"], role=updates.get("requirement_role", value["requirement_role"]),
-        required_standard_us=value["required_standard_us"], external_cycle_us=value["external_cycle_us"], saved=value,
-    ))
+    updates["data_gaps"] = list(
+        inherited_runtime_data_gaps(
+            source=value["source"],
+            role=updates.get("requirement_role", value["requirement_role"]),
+            required_standard_us=value["required_standard_us"],
+            external_cycle_us=value["external_cycle_us"],
+            saved=value,
+        )
+    )
     return dict(value, **updates)
 
 
@@ -308,11 +343,19 @@ def operation_effort_ledger(
             items.append(_apply_execution(item, execution))
     for row in rows:
         held = _held(
-            row, effective=row["operation_ref"] in effective_refs, dispositions=dispositions,
+            row,
+            effective=row["operation_ref"] in effective_refs,
+            dispositions=dispositions,
             frozen_held=admission["preparation_dispositions"],
         )
-        value = _row_effort(row, trial_rows[row["operation_ref"]].execution, held, current=current,
-                            before_efforts=before_efforts, prepared_slot_work=prepared_slot_work)
+        value = _row_effort(
+            row,
+            trial_rows[row["operation_ref"]].execution,
+            held,
+            current=current,
+            before_efforts=before_efforts,
+            prepared_slot_work=prepared_slot_work,
+        )
         if value is not None:
             items.append(value)
     if admission["source"]["operation_effort"] is None and not items:

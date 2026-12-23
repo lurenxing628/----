@@ -24,14 +24,19 @@ class WorkbenchDowntimeService:
     def public(state):
         keys = ("ref", "start_time", "end_time", "reason_code", "reason_detail", "status")
         # 原因表是模块级常量，出口给调用方一份自己的副本，免得改响应时连带改掉全局。
-        return {"rows": [{key: row[key] for key in keys} for row in state["rows"]], "reasons": dict(MACHINE_DOWNTIME_REASON_LABELS)}
+        return {
+            "rows": [{key: row[key] for key in keys} for row in state["rows"]],
+            "reasons": dict(MACHINE_DOWNTIME_REASON_LABELS),
+        }
 
     def apply_normalized(self, ref, action, payload, state, row):
         if not self.conn.in_transaction:
             raise RuntimeError("停机维护必须在工作台命令事务内执行。")
         if action == "cancel":
             self.repo.cancel(row["id"])
-            return WorkbenchCommandOutcome("committed", {"entity_ref": ref, "operation": "machine.downtime_" + action, "downtime_ref": row["ref"]})
+            return WorkbenchCommandOutcome(
+                "committed", {"entity_ref": ref, "operation": "machine.downtime_" + action, "downtime_ref": row["ref"]}
+            )
         return self._save(ref, action, payload, state, row)
 
     @staticmethod
@@ -54,12 +59,26 @@ class WorkbenchDowntimeService:
                 if existing["status"] != "active" or row is not None and existing["id"] == row["id"]:
                     continue
                 if existing["end_us"] > start_us and existing["start_us"] < end_us:
-                    raise WorkbenchCommandRejected("constraint_conflict", "该设备已有与此时间重叠的有效停机记录，请核对起止时间。")
+                    raise WorkbenchCommandRejected(
+                        "constraint_conflict", "该设备已有与此时间重叠的有效停机记录，请核对起止时间。"
+                    )
         if row is None:
-            created_ref = self.repo.create({**fields, "machine_id": state["machine_id"], "scope_type": "machine",
-                                            "scope_value": state["machine_id"], "status": "active"})
-            return WorkbenchCommandOutcome("committed", {"entity_ref": ref, "operation": "machine.downtime_" + action, "downtime_ref": created_ref})
+            created_ref = self.repo.create(
+                {
+                    **fields,
+                    "machine_id": state["machine_id"],
+                    "scope_type": "machine",
+                    "scope_value": state["machine_id"],
+                    "status": "active",
+                }
+            )
+            return WorkbenchCommandOutcome(
+                "committed", {"entity_ref": ref, "operation": "machine.downtime_" + action, "downtime_ref": created_ref}
+            )
         changed = any(row[key] != value for key, value in fields.items())
         if changed:
             self.repo.update(row["id"], fields)
-        return WorkbenchCommandOutcome("committed" if changed else "unchanged", {"entity_ref": ref, "operation": "machine.downtime_" + action, "downtime_ref": row["ref"]})
+        return WorkbenchCommandOutcome(
+            "committed" if changed else "unchanged",
+            {"entity_ref": ref, "operation": "machine.downtime_" + action, "downtime_ref": row["ref"]},
+        )

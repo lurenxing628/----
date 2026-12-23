@@ -34,8 +34,7 @@ class PartRepository(BaseRepository):
 
     def create(self, part: Part) -> str:
         self.execute(
-            "INSERT INTO Parts (part_no, part_name, route_raw, route_parsed, remark) "
-            "VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO Parts (part_no, part_name, route_raw, route_parsed, remark) VALUES (?, ?, ?, ?, ?)",
             (part.part_no, part.part_name, part.route_raw, part.route_parsed, part.remark),
         )
         return cast(

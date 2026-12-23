@@ -40,8 +40,10 @@ def require_internal_resources(resources, row):
 
 def _carry_problem(resources, step) -> Optional[str]:
     row = step.existing
-    if row["source"] != "internal" or step.template.row["source"] != "internal" or (
-        row["op_type_id"] != step.template.row["op_type_id"]
+    if (
+        row["source"] != "internal"
+        or step.template.row["source"] != "internal"
+        or (row["op_type_id"] != step.template.row["op_type_id"])
     ):
         return "这道工序的归属或工种变了。"
     try:
@@ -112,9 +114,15 @@ class WorkbenchBatchOperationService:
         _writer, plan = self._prepare_sync(facts, ref, batch, projection.relations[batch["batch_id"]], payload)
         steps = [step for step in plan.steps if step.disposition in ("replaced", "pending") and step.has_assignment]
         carried = carried_assignments(projection.inspector.resources, steps) if steps else {}
-        return {"entity_ref": ref, "business_code": batch["batch_id"], "operation": "batch.sync_confirm",
-                **sync_preview(plan, batch, projection, carried), "problems": plan.problems, "warnings": [],
-                "can_confirm": not plan.problems}
+        return {
+            "entity_ref": ref,
+            "business_code": batch["batch_id"],
+            "operation": "batch.sync_confirm",
+            **sync_preview(plan, batch, projection, carried),
+            "problems": plan.problems,
+            "warnings": [],
+            "can_confirm": not plan.problems,
+        }
 
     def sync_normalized(self, scope: BatchFactScope, ref, payload):
         """用预检票绑定的同一份选择在写事务里重算规划并写入：解除受影响用料的旧绑定 → 按编号删除被替换与删除的工序 →
@@ -125,8 +133,11 @@ class WorkbenchBatchOperationService:
         batch = scope.batch(ref)
         batch_id = batch["batch_id"]
         writer, plan = self._prepare_sync(facts, ref, batch, index_relations(facts)[batch_id], payload)
-        data = {"entity_ref": ref, "business_code": batch_id,
-                "operation_count": sum(step.template is not None for step in plan.steps)}
+        data = {
+            "entity_ref": ref,
+            "business_code": batch_id,
+            "operation_count": sum(step.template is not None for step in plan.steps),
+        }
         if not plan.changed:
             return WorkbenchCommandOutcome("unchanged", data)
         inserted_steps = [step for step in plan.steps if step.uses_template]
@@ -140,12 +151,16 @@ class WorkbenchBatchOperationService:
             writer.copy_prepared_templates(
                 [TemplateCopyTarget(batch_id, [step.template for step in inserted_steps], assignments)]
             )[batch_id]
-            if inserted_steps else {}
+            if inserted_steps
+            else {}
         )
         for move in plan.moves:
             target = move.target
             if target is not None:
-                stages.bind(move.requirement["id"], target.existing["id"] if target.keeps_batch else inserted[target.template_ref])
+                stages.bind(
+                    move.requirement["id"],
+                    target.existing["id"] if target.keeps_batch else inserted[target.template_ref],
+                )
         return WorkbenchCommandOutcome("committed", data)
 
     def locate_update_target(self, scope: BatchFactScope, ref, operation_ref) -> LocatedBatchOperation:
@@ -174,18 +189,20 @@ class WorkbenchBatchOperationService:
         changes = self._changes(scope, payload["fields"], internal)
         actual_changes = {key: value for key, value in changes.items() if row[key] != value}
         desired = {**row, **actual_changes}
-        self._validate(
-            located.facts, located.batch, desired, internal, actual_changes, located.relations["operations"]
-        )
-        return BatchOperationChange(
-            ref, located.batch["batch_id"], payload["operation_ref"], row["id"], actual_changes
-        )
+        self._validate(located.facts, located.batch, desired, internal, actual_changes, located.relations["operations"])
+        return BatchOperationChange(ref, located.batch["batch_id"], payload["operation_ref"], row["id"], actual_changes)
 
     def apply_update(self, change):
         if change.fields:
             BatchOperationRepository(self.conn).update(change.operation_id, change.fields)
-        return WorkbenchCommandOutcome("committed" if change.fields else "unchanged", {"entity_ref": change.entity_ref,
-                                       "business_code": change.business_code, "operation_ref": change.operation_ref})
+        return WorkbenchCommandOutcome(
+            "committed" if change.fields else "unchanged",
+            {
+                "entity_ref": change.entity_ref,
+                "business_code": change.business_code,
+                "operation_ref": change.operation_ref,
+            },
+        )
 
     @staticmethod
     def _changes(scope: BatchFactScope, fields, internal):
@@ -193,7 +210,9 @@ class WorkbenchBatchOperationService:
         # 自制工序还能指定设备、人员；其余能改的只有批次能单独改的内容列。
         allowed = ("machine_id", "operator_id") + MANUAL_CONTENT["internal"] if internal else MANUAL_CONTENT["external"]
         if set(columns.values()) - set(allowed):
-            raise WorkbenchCommandRejected("invalid_input", "要改的项和这道工序的归属对不上：自制和外协能改的内容不一样。", 422)
+            raise WorkbenchCommandRejected(
+                "invalid_input", "要改的项和这道工序的归属对不上：自制和外协能改的内容不一样。", 422
+            )
         changes = {}
         for key, value in fields.items():
             if key.endswith("_ref"):
@@ -205,13 +224,22 @@ class WorkbenchBatchOperationService:
     def _validate(self, facts, batch, row, internal, changes, operations):
         resources = BatchResourceFacts(facts)
         op_type_id = row["op_type_id"]
-        if op_type_id is None or not supports_source(resources.catalogs["op_type"][op_type_id]["category"], row["source"]):
+        if op_type_id is None or not supports_source(
+            resources.catalogs["op_type"][op_type_id]["category"], row["source"]
+        ):
             raise WorkbenchCommandRejected("constraint_conflict", "该工种不支持本序归属，请先核对工艺。")
         if internal:
-            if ("setup_us" in changes or "unit_us" in changes) and row["setup_us"] is not None and row["unit_us"] is not None:
+            if (
+                ("setup_us" in changes or "unit_us" in changes)
+                and row["setup_us"] is not None
+                and row["unit_us"] is not None
+            ):
                 total_internal_demand_us(
-                    row["setup_us"], row["unit_us"], target_quantity(row["piece_id"], batch["quantity"])[1],
-                    field="fields.unit_hours" if "unit_us" in changes else "fields.setup_hours", subject="这道工序",
+                    row["setup_us"],
+                    row["unit_us"],
+                    target_quantity(row["piece_id"], batch["quantity"])[1],
+                    field="fields.unit_hours" if "unit_us" in changes else "fields.setup_hours",
+                    subject="这道工序",
                 )
             require_internal_resources(resources, row)
         else:
@@ -221,9 +249,7 @@ class WorkbenchBatchOperationService:
         supplier = row["supplier_id"]
         if supplier is not None and resources.catalogs["supplier"][supplier]["status"] != "active":
             raise WorkbenchCommandRejected("constraint_conflict", "所选设备、人员或供应商当前不可用。")
-        verdicts = ExternalContextVerdicts(
-            {item["operation_id"]: item for item in facts["BatchExternalContexts"]}
-        )
+        verdicts = ExternalContextVerdicts({item["operation_id"]: item for item in facts["BatchExternalContexts"]})
         result = verdicts.verdict(row["id"], part_no=batch["part_no"], sequence=row["seq"])
         if result[1] is not None:
             raise WorkbenchCommandRejected("constraint_conflict", result[1])
@@ -232,7 +258,10 @@ class WorkbenchBatchOperationService:
             if "ext_us" in changes:
                 raise WorkbenchCommandRejected("constraint_conflict", "合并外协组不能逐道改周期；请保留整组周期规则。")
             if "supplier_id" in changes:
-                raise WorkbenchCommandRejected("constraint_conflict", "合并外协段不能单独更换供应商。请在工艺资料中整段改派，再预检并更新本批次工序。")
+                raise WorkbenchCommandRejected(
+                    "constraint_conflict",
+                    "合并外协段不能单独更换供应商。请在工艺资料中整段改派，再预检并更新本批次工序。",
+                )
             members = verdicts.merged_members(operations, {batch["batch_id"]: batch["part_no"]})
             problem = merged_supplier_problem(
                 context,

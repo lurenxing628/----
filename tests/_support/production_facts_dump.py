@@ -18,19 +18,30 @@ from core.services.workbench.facts.production_capture import ProductionFactsCapt
 HISTORY_TABLES = ("WorkbenchHistoryEntries",)
 
 BOOKKEEPING_TABLES = frozenset(
-    ("OperationLogs", "SystemJobState", "WorkbenchSourceRevisions", "OperationExecutionStates",
-     "WorkbenchDashboardStates", "WorkbenchDashboardHistory")
-    + RUN_TABLES + TRIAL_TABLES + READ_MODEL_TABLES + HISTORY_TABLES
+    (
+        "OperationLogs",
+        "SystemJobState",
+        "WorkbenchSourceRevisions",
+        "OperationExecutionStates",
+        "WorkbenchDashboardStates",
+        "WorkbenchDashboardHistory",
+    )
+    + RUN_TABLES
+    + TRIAL_TABLES
+    + READ_MODEL_TABLES
+    + HISTORY_TABLES
 )
 
 
-_NON_INPUT_ACTIONS = frozenset((
-    "scheduling.preferences.save",
-    "scheduling.run",
-    "scheduling.candidate.adopt",
-    "dashboard.item.handle",
-    "trial.scenario.adopt",
-))
+_NON_INPUT_ACTIONS = frozenset(
+    (
+        "scheduling.preferences.save",
+        "scheduling.run",
+        "scheduling.candidate.adopt",
+        "dashboard.item.handle",
+        "trial.scenario.adopt",
+    )
+)
 
 
 def _is_production_input_receipt(row):
@@ -62,5 +73,7 @@ def production_facts(conn):
     """``{table: original rows}`` of every business table, read in one transaction of ``conn``."""
     with TransactionManager(conn).transaction():
         capture = ProductionFactsCapture(conn)
-        return {name: [row for row in capture.table(name) if _business_row(name, row)]
-                for name in sorted(declared_capture_tables().keys() - BOOKKEEPING_TABLES)}
+        return {
+            name: [row for row in capture.table(name) if _business_row(name, row)]
+            for name in sorted(declared_capture_tables().keys() - BOOKKEEPING_TABLES)
+        }

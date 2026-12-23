@@ -43,7 +43,9 @@ def _make_manager(db_path: str, backup_dir: str) -> RuntimeExitBackupManager:
     return RuntimeExitBackupManager(app)
 
 
-def test_exit_backup_persists_valid_db_and_skips_when_disabled_or_in_maintenance(db_path, tmp_path, monkeypatch) -> None:
+def test_exit_backup_persists_valid_db_and_skips_when_disabled_or_in_maintenance(
+    db_path, tmp_path, monkeypatch
+) -> None:
     backup_dir = str(tmp_path / "backups")
     os.makedirs(backup_dir, exist_ok=True)
     with closing(get_connection(db_path)) as conn, conn:
@@ -90,7 +92,9 @@ def test_exit_backup_persists_valid_db_and_skips_when_disabled_or_in_maintenance
 
 
 @pytest.mark.parametrize("bad_value", [b"yes", "yse"])
-def test_corrupt_backup_config_never_overwrites_or_prunes_existing_backups(db_path, tmp_path, caplog, bad_value) -> None:
+def test_corrupt_backup_config_never_overwrites_or_prunes_existing_backups(
+    db_path, tmp_path, caplog, bad_value
+) -> None:
     backup_dir = tmp_path / "backups"
     backup_dir.mkdir()
     existing_files = []
@@ -145,7 +149,9 @@ def test_unreadable_maintenance_lock_fails_closed_without_deleting_lock(tmp_path
     assert lock_path.exists()
 
 
-def test_backup_and_log_cleanup_retention_policies_and_window_reread(db_path, schema_conn, tmp_path, monkeypatch) -> None:
+def test_backup_and_log_cleanup_retention_policies_and_window_reread(
+    db_path, schema_conn, tmp_path, monkeypatch
+) -> None:
     # 1) 备份保留策略：最新 MIN_KEEP_BACKUPS 份一律保留，超龄且超出保底数量的旧备份按最旧优先淘汰，非备份文件不动。
     backup_dir = tmp_path / "retention_backups"
     backup_dir.mkdir()
@@ -178,18 +184,28 @@ def test_backup_and_log_cleanup_retention_policies_and_window_reread(db_path, sc
 
     monkeypatch.setattr(cleanup_task, "datetime", _Clock)
     times = (
-        "2026-10-14 16:29:58", "2026-10-14 16:29:59", "2026-10-14 16:30:00",
-        "2026-10-14 16:30:01", "2026-10-14 23:59:59", "2026-10-15 16:30:00",
+        "2026-10-14 16:29:58",
+        "2026-10-14 16:29:59",
+        "2026-10-14 16:30:00",
+        "2026-10-14 16:30:01",
+        "2026-10-14 23:59:59",
+        "2026-10-15 16:30:00",
     )
     schema_conn.executemany(
         "INSERT INTO OperationLogs(log_time,log_level,module,action) VALUES (?,'INFO','system','test')",
         [(v,) for v in times],
     )
-    deleted, log_meta = cleanup_task.cleanup_operation_logs_with_limit(schema_conn, keep_days=1, min_keep_logs=4, max_delete=1)
+    deleted, log_meta = cleanup_task.cleanup_operation_logs_with_limit(
+        schema_conn, keep_days=1, min_keep_logs=4, max_delete=1
+    )
     assert deleted == 1 and log_meta["cutoff"] == "2026-10-14 16:30:00" and log_meta["candidates"] == 2
-    deleted, _ = cleanup_task.cleanup_operation_logs_with_limit(schema_conn, keep_days=1, min_keep_logs=4, max_delete=10)
+    deleted, _ = cleanup_task.cleanup_operation_logs_with_limit(
+        schema_conn, keep_days=1, min_keep_logs=4, max_delete=10
+    )
     assert deleted == 1
-    deleted, stop_meta = cleanup_task.cleanup_operation_logs_with_limit(schema_conn, keep_days=1, min_keep_logs=4, max_delete=10)
+    deleted, stop_meta = cleanup_task.cleanup_operation_logs_with_limit(
+        schema_conn, keep_days=1, min_keep_logs=4, max_delete=10
+    )
     assert deleted == 0 and stop_meta["reason"] == "total_le_min_keep"
 
     # 3) 锁内重读配置：进入维护窗前关闭自动清理日志，锁内必须 0 删除。

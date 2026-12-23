@@ -15,6 +15,7 @@
   backend：Python 字符串常量（去掉 docstring、assert、日志调用与开发者异常的参数）
   docs：页内说明书 Markdown 行
 """
+
 import argparse
 import ast
 import json
@@ -36,8 +37,21 @@ JINJA_COMMENT = re.compile(r"\{#.*?#\}", re.S)
 SQL_START = re.compile(r"^\s*(SELECT|INSERT|UPDATE|DELETE|CREATE|PRAGMA|WITH|ALTER|DROP|BEGIN|COMMIT)\b", re.I)
 ENGLISH_SENTENCE = re.compile(r"^[A-Z][^一-鿿]*\.$")
 DEV_CALLS = {
-    "ValueError", "TypeError", "RuntimeError", "AssertionError", "KeyError", "NotImplementedError",
-    "AttributeError", "LookupError", "info", "debug", "warning", "error", "exception", "critical", "log",
+    "ValueError",
+    "TypeError",
+    "RuntimeError",
+    "AssertionError",
+    "KeyError",
+    "NotImplementedError",
+    "AttributeError",
+    "LookupError",
+    "info",
+    "debug",
+    "warning",
+    "error",
+    "exception",
+    "critical",
+    "log",
 }
 
 
@@ -54,8 +68,10 @@ class Rule:
 def load_glossary(path):
     data = json.loads(path.read_text(encoding="utf-8"))
     rules = [Rule(item, "banned") for item in data["banned"]] + [Rule(item, "unit") for item in data["units"]]
-    allow = [(item["path"], item.get("term"), re.compile(item["text"]) if item.get("text") else None)
-             for item in data.get("allow", [])]
+    allow = [
+        (item["path"], item.get("term"), re.compile(item["text"]) if item.get("text") else None)
+        for item in data.get("allow", [])
+    ]
     return data["scan"], rules, allow
 
 
@@ -120,8 +136,12 @@ def python_texts(path):
     for node in ast.walk(tree):
         if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
             body = node.body
-            if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) \
-                    and isinstance(body[0].value.value, str):
+            if (
+                body
+                and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)
+            ):
                 skip.add(id(body[0].value))
         elif isinstance(node, ast.Call):
             func = node.func
@@ -189,18 +209,46 @@ def collect(root, scan, rules, allow, prefixes):
                         continue
                     if not rule.pattern.search(text):
                         continue
-                    if any(rel.startswith(prefix) and (term is None or term == rule.term)
-                           and (pattern is None or pattern.search(text)) for prefix, term, pattern in allow):
+                    if any(
+                        rel.startswith(prefix)
+                        and (term is None or term == rule.term)
+                        and (pattern is None or pattern.search(text))
+                        for prefix, term, pattern in allow
+                    ):
                         continue
-                    hits.append({"file": rel, "line": line, "kind": rule.kind, "term": rule.term,
-                                 "replace": rule.replace, "text": text.strip()[:160]})
-                if kind == "backend" and not has_cjk and ENGLISH_SENTENCE.match(text.strip()) \
-                        and len(text.split()) >= 3:
-                    if any(rel.startswith(prefix) and term in (None, "英文提示")
-                           and (pattern is None or pattern.search(text)) for prefix, term, pattern in allow):
+                    hits.append(
+                        {
+                            "file": rel,
+                            "line": line,
+                            "kind": rule.kind,
+                            "term": rule.term,
+                            "replace": rule.replace,
+                            "text": text.strip()[:160],
+                        }
+                    )
+                if (
+                    kind == "backend"
+                    and not has_cjk
+                    and ENGLISH_SENTENCE.match(text.strip())
+                    and len(text.split()) >= 3
+                ):
+                    if any(
+                        rel.startswith(prefix)
+                        and term in (None, "英文提示")
+                        and (pattern is None or pattern.search(text))
+                        for prefix, term, pattern in allow
+                    ):
                         continue
-                    hits.append({"file": rel, "line": line, "kind": "english", "term": "英文提示",
-                                 "replace": "改成中文", "text": text.strip()[:160]})
+                    hits.append(
+                        {
+                            "file": rel,
+                            "line": line,
+                            "kind": "english",
+                            "term": "英文提示",
+                            "replace": "改成中文",
+                            "text": text.strip()[:160],
+                        }
+                    )
     return hits
 
 
@@ -230,7 +278,9 @@ def main(argv=None):
     else:
         if not args.summary:
             for hit in hits:
-                sys.stdout.write(f'{hit["file"]}:{hit["line"]} [{hit["kind"]}] {hit["term"]} → {hit["replace"]} | {hit["text"]}\n')
+                sys.stdout.write(
+                    f"{hit['file']}:{hit['line']} [{hit['kind']}] {hit['term']} → {hit['replace']} | {hit['text']}\n"
+                )
         sys.stdout.write(f"按词统计（共 {len(hits)} 处，{len(by_file)} 个文件）：\n")
         for term, count in sorted(by_term.items(), key=lambda item: -item[1]):
             sys.stdout.write(f"  {term:<8} {count}\n")

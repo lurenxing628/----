@@ -23,8 +23,11 @@ def reject(code, message, status=409) -> NoReturn:
 
 def reference(value, *, stored=False):
     if not is_ref(value):
-        reject("candidate_binding_invalid" if stored else "invalid_input",
-               "候选方案或相关记录已失效，请刷新后重新选择。", 500 if stored else 400)
+        reject(
+            "candidate_binding_invalid" if stored else "invalid_input",
+            "候选方案或相关记录已失效，请刷新后重新选择。",
+            500 if stored else 400,
+        )
     return value
 
 
@@ -46,15 +49,26 @@ class RunCandidateCatalogScope:
 
     def __post_init__(self):
         reference(self.run_ref)
-        if (self.status not in ("all", "completed", "partial")
-                or self.sort not in ("sequence", "label", "task_count") or self.order not in ("asc", "desc")
-                or type(self.page) is not int or not 1 <= self.page <= MAX_CANDIDATES
-                or type(self.size) is not int or not 1 <= self.size <= 50):
+        if (
+            self.status not in ("all", "completed", "partial")
+            or self.sort not in ("sequence", "label", "task_count")
+            or self.order not in ("asc", "desc")
+            or type(self.page) is not int
+            or not 1 <= self.page <= MAX_CANDIDATES
+            or type(self.size) is not int
+            or not 1 <= self.size <= 50
+        ):
             reject("invalid_input", "候选方案列表的筛选、排序或页码不对，请重新选择。", 400)
 
     def scope(self):
-        return {"kind": "run-candidate-catalog", "run_ref": self.run_ref, "status": self.status,
-                "sort": self.sort, "order": self.order, "size": self.size}
+        return {
+            "kind": "run-candidate-catalog",
+            "run_ref": self.run_ref,
+            "status": self.status,
+            "sort": self.sort,
+            "order": self.order,
+            "size": self.size,
+        }
 
 
 @dataclass(frozen=True)
@@ -98,10 +112,7 @@ class RunCandidateReadScope:
 
 def blocked_reasons():
     return [
-        {"code": "candidate_adoption_preview_required",
-         "message": "正式采用前，请先检查完整候选方案。"},
-        {"code": "candidate_draft_not_connected",
-         "message": "调整候选方案需先新增试调草稿。"},
-        {"code": "candidate_execution_write_not_connected",
-         "message": "正式采用方案后，才能按计划报工。"},
+        {"code": "candidate_adoption_preview_required", "message": "正式采用前，请先检查完整候选方案。"},
+        {"code": "candidate_draft_not_connected", "message": "调整候选方案需先新增试调草稿。"},
+        {"code": "candidate_execution_write_not_connected", "message": "正式采用方案后，才能按计划报工。"},
     ]

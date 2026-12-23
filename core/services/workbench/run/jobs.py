@@ -36,6 +36,7 @@ from .preflight_result import present_reason
 class AdmittedRun:
     """One checked preflight's new run, prepared outside the write lock: its identity and every stored column
     already encoded (the job row, the admission read model and the history entry)."""
+
     run_ref: str
     accepted_at: str
     normalized_input_json: str
@@ -63,23 +64,33 @@ def read_run_head(conn, run_ref):
     with TransactionManager(conn).transaction():
         row = WorkbenchRunRepository(conn).head(run_ref)
         if row is None:
-            raise WorkbenchCommandRejected("entity_not_found", "找不到这次排产，页面没有打开。请到「排产记录」重新选择。", 404)
+            raise WorkbenchCommandRejected(
+                "entity_not_found", "找不到这次排产，页面没有打开。请到「排产记录」重新选择。", 404
+            )
         return row
 
 
 def admit_input_ref(input_ref: Any) -> str:
     if type(input_ref) is not str or not input_ref or len(input_ref) > 256:
-        raise WorkbenchCommandRejected("invalid_input", "这份排产检查结果已失效，排产没有开始。请重新做一次排产检查。", 400)
+        raise WorkbenchCommandRejected(
+            "invalid_input", "这份排产检查结果已失效，排产没有开始。请重新做一次排产检查。", 400
+        )
     return input_ref
 
 
 class WorkbenchRunService:
-    def __init__(self, conn, *, integration_enabled=False,
-                 input_loader: Callable[..., LoadedPreflight],
-                 input_resolver: Callable[..., PreparedPreflight],
-                 input_admitter: Callable[[str], AdmittedPreflightInput],
-                 context_factory,
-                 context_admitter, clock: Callable[[], datetime]):
+    def __init__(
+        self,
+        conn,
+        *,
+        integration_enabled=False,
+        input_loader: Callable[..., LoadedPreflight],
+        input_resolver: Callable[..., PreparedPreflight],
+        input_admitter: Callable[[str], AdmittedPreflightInput],
+        context_factory,
+        context_admitter,
+        clock: Callable[[], datetime],
+    ):
         self.conn = conn
         self.repo = WorkbenchRunRepository(conn)
         self.integration_enabled = integration_enabled is True
@@ -101,11 +112,11 @@ class WorkbenchRunService:
             loaded = self.input_loader(self.conn, admitted_input, facts=facts)
         return loaded, now
 
-    def _resolve(self, loaded: LoadedPreflight, admitted_input: AdmittedPreflightInput, now: datetime) -> PreparedAdmission:
+    def _resolve(
+        self, loaded: LoadedPreflight, admitted_input: AdmittedPreflightInput, now: datetime
+    ) -> PreparedAdmission:
         """第二阶段，不开事务：重做续用检查，没有阻断再做受理的业务准备。"""
-        prepared = self.input_resolver(
-            loaded, admitted_input, material_day=now.date().isoformat(), evaluated_at=now
-        )
+        prepared = self.input_resolver(loaded, admitted_input, material_day=now.date().isoformat(), evaluated_at=now)
         if prepared.blockers:
             return PreparedAdmission(preflight=prepared, business_input=None, issues=())
         return prepare_candidate_admission(prepared=prepared)
@@ -130,15 +141,15 @@ class WorkbenchRunService:
         # 忙工序随检查算出的执行范围而定，所在批次取它们执行事实随读的台账工序行：闭包之外的忙工序所在批次切片在同一
         # 标记补读，归档本身不开事务。
         busy_operations = {ref: row["batch_id"] for ref, row in ledger.reader.operation_rows(ledger, busy_refs).items()}
-        targets = prepared.preflight_facts.read_at_stamp(lambda: prepared.capture.prepare_scoped_archive(
-            prepared.run_input.settings["batch_refs"],
-            baseline_version=prepared.baseline_version,
-            busy_operations=busy_operations,
-        ))
+        targets = prepared.preflight_facts.read_at_stamp(
+            lambda: prepared.capture.prepare_scoped_archive(
+                prepared.run_input.settings["batch_refs"],
+                baseline_version=prepared.baseline_version,
+                busy_operations=busy_operations,
+            )
+        )
         archive = prepared.capture.scoped_archive(targets)
-        execution_by_ref = {
-            ref: row.to_dict() for ref, row in prepared.execution_projections.by_ref.items()
-        }
+        execution_by_ref = {ref: row.to_dict() for ref, row in prepared.execution_projections.by_ref.items()}
         execution = list(execution_by_ref.values())
         revisions_json = content_text(revisions)
         conditions_archive_json = _admitted_fact_text(content_text(archive))
@@ -153,23 +164,39 @@ class WorkbenchRunService:
         }
         facts = GenerationFacts(
             capture,
-            admitted_execution=PreparedExecutionArchive(
-                execution_by_ref, prepared.execution_projections.plan_identity
-            ),
+            admitted_execution=PreparedExecutionArchive(execution_by_ref, prepared.execution_projections.plan_identity),
         )
         dispositions_json = _admitted_fact_text(canonical_json(business.dispositions))
         disposition = index_dispositions(business.dispositions)
         official = read_decision_baseline(capture, facts, disposition)
-        head = {"run_ref": run_ref, "request_key": request_key, "input_ref": input_ref,
-                "accepted_at": accepted_at, "state": "queued",
-                "executor_ref": None, "started_at": None, "finished_at": None,
-                "error_json": None}
-        read_model = prepare_admission_read_model(head, capture, official, facts=facts, disposition=disposition,
-                                                  active_official_op_ids=business.active_official_op_ids,
-                                                  closed_out_op_ids=business.closed_out_op_ids)
+        head = {
+            "run_ref": run_ref,
+            "request_key": request_key,
+            "input_ref": input_ref,
+            "accepted_at": accepted_at,
+            "state": "queued",
+            "executor_ref": None,
+            "started_at": None,
+            "finished_at": None,
+            "error_json": None,
+        }
+        read_model = prepare_admission_read_model(
+            head,
+            capture,
+            official,
+            facts=facts,
+            disposition=disposition,
+            active_official_op_ids=business.active_official_op_ids,
+            closed_out_op_ids=business.closed_out_op_ids,
+        )
         return AdmittedRun(
-            run_ref, accepted_at, canonical_json(prepared.run_input.settings),
-            revisions_json, conditions_archive_json, execution_json, dispositions_json,
+            run_ref,
+            accepted_at,
+            canonical_json(prepared.run_input.settings),
+            revisions_json,
+            conditions_archive_json,
+            execution_json,
+            dispositions_json,
             encode_admission_read_model(read_model),
             prepare_run_admitted_entry(head=head, accepted=now, baseline=facts.baseline),
         )
@@ -180,10 +207,14 @@ class WorkbenchRunService:
             *(present_reason(item) for item in admission.issues),
         ]
         if not self.integration_enabled:
-            reasons.append(present_reason({
-                "code": "run_worker_not_connected",
-                "message": "排产功能尚未开通，这次排产不能开始。请联系维护人员。",
-            }))
+            reasons.append(
+                present_reason(
+                    {
+                        "code": "run_worker_not_connected",
+                        "message": "排产功能尚未开通，这次排产不能开始。请联系维护人员。",
+                    }
+                )
+            )
         return reasons
 
     def preview(self, admitted_input: AdmittedPreflightInput, *, now: datetime):
@@ -200,29 +231,44 @@ class WorkbenchRunService:
         prepared = admission.preflight
         settings = prepared.run_input.settings
         reasons = self._reasons(admission)
-        context = {"write_token": None, "expires_at": None,
-                   "capabilities": {"scheduling.run": False}, "blocked_reasons": reasons}
+        context = {
+            "write_token": None,
+            "expires_at": None,
+            "capabilities": {"scheduling.run": False},
+            "blocked_reasons": reasons,
+        }
         if not reasons:
             # 不可变的 input_ref 已唯一绑定 normalized_input 与检查指纹，写票只绑定 input_ref。
             context = self.context_factory(
                 input_ref, ["scheduling.run"], {"input_ref": input_ref}, max_expires_at=admitted_input.expires_at
             )
-        return {"input_ref": input_ref, "normalized_input": settings, "write_context": context,
-                "run_options": prepared.run_options,
-                "calendar_check": prepared.calendar_check, "warnings": list(prepared.warnings)}
+        return {
+            "input_ref": input_ref,
+            "normalized_input": settings,
+            "write_context": context,
+            "run_options": prepared.run_options,
+            "calendar_check": prepared.calendar_check,
+            "warnings": list(prepared.warnings),
+        }
 
     def accept(self, input_ref, write_token, request_key):
         input_ref = admit_input_ref(input_ref)
         commands = WorkbenchCommandService(self.conn)
-        command = {"request_key": request_key, "action": "scheduling.run", "context_ref": input_ref,
-                   "normalized_input": {"input_ref": input_ref}}
+        command = {
+            "request_key": request_key,
+            "action": "scheduling.run",
+            "context_ref": input_ref,
+            "normalized_input": {"input_ref": input_ref},
+        }
 
         def admit_ticket():
             # 查过永久回执之后、核写票与现场重查之前，检查票先纯内存准入：过期即 409 snapshot_stale。
             admitted_input = self.input_admitter(input_ref)
             ticket = self.context_admitter(write_token, input_ref, "scheduling.run")
             if not self.integration_enabled:
-                raise WorkbenchCommandRejected("run_worker_not_connected", "排产功能尚未开通，这次排产没有开始。请联系维护人员。", 503)
+                raise WorkbenchCommandRejected(
+                    "run_worker_not_connected", "排产功能尚未开通，这次排产没有开始。请联系维护人员。", 503
+                )
             return admitted_input, ticket
 
         def prefetch(admitted):
@@ -232,7 +278,9 @@ class WorkbenchRunService:
             loaded, now = self._load(admitted_input, self.clock)
             admission = self._resolve(loaded, admitted_input, now)
             if self._reasons(admission):
-                raise WorkbenchCommandRejected("constraint_conflict", "排产检查还有缺资料的项，这次排产没有开始。请先按上面列出的项补齐。")
+                raise WorkbenchCommandRejected(
+                    "constraint_conflict", "排产检查还有缺资料的项，这次排产没有开始。请先按上面列出的项补齐。"
+                )
             return self._prepare_admission(admission, input_ref, request_key, now), loaded.facts.stamp
 
         def confirm_in_lock(admitted, facts_changed):
@@ -285,5 +333,7 @@ class WorkbenchRunService:
         with TransactionManager(self.conn).transaction():
             row = self.repo.status(run_ref)
             if row is None:
-                raise WorkbenchCommandRejected("entity_not_found", "找不到这次排产，页面没有打开。请到「排产记录」重新选择。", 404)
+                raise WorkbenchCommandRejected(
+                    "entity_not_found", "找不到这次排产，页面没有打开。请到「排产记录」重新选择。", 404
+                )
             return public_job_status(row)

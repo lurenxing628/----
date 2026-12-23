@@ -145,7 +145,9 @@ class WorkbenchExecutionProgressService:
             reject(f"这道工序已经报完工，不能{verb}。", "constraint_conflict", 409)
         return operation, projection, facts
 
-    def set_finish_estimate(self, operation_ref: str, payload: Mapping[str, Any], *, request_key: str) -> Dict[str, Any]:
+    def set_finish_estimate(
+        self, operation_ref: str, payload: Mapping[str, Any], *, request_key: str
+    ) -> Dict[str, Any]:
         admitted = normalize_finish_estimate_input(operation_ref, payload)
 
         def guard(_ticket):
@@ -153,7 +155,9 @@ class WorkbenchExecutionProgressService:
                 admitted.operation_ref, verb="登记预计完工"
             )
             if projection.open_pause is not None:
-                reject("这道工序当前处于暂停让机状态，请先取消暂停或复工报工后再填预计完工。", "constraint_conflict", 409)
+                reject(
+                    "这道工序当前处于暂停让机状态，请先取消暂停或复工报工后再填预计完工。", "constraint_conflict", 409
+                )
             latest_actual = _latest_actual_time(projection)
             if latest_actual is not None and admitted.estimated_finish_dt <= latest_actual:
                 reject("预计完工时刻必须晚于已报工的实际时间。", fields=("estimated_finish_at",))

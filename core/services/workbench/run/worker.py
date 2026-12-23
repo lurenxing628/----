@@ -103,7 +103,9 @@ class WorkbenchRunWorker:
             raise RuntimeError("Run worker must own its connection's transactions")
         lock = RUN_SCHEDULE_LOCK
         if not lock.acquire(blocking=False):
-            raise WorkbenchCommandRejected("scheduling_busy", "已经有一次排产在跑，这次没有重复计算。请等它结束后再看。")
+            raise WorkbenchCommandRejected(
+                "scheduling_busy", "已经有一次排产在跑，这次没有重复计算。请等它结束后再看。"
+            )
         try:
             with admit_claim as admitted:
                 if not admitted:
@@ -141,7 +143,11 @@ class WorkbenchRunWorker:
             self.repo.decision_read_model(row["run_ref"], DECISION_BASELINE_FIELDS), DECISION_BASELINE_FIELDS
         )
         return prepare_run_result(
-            solved.computation, run=row, capture=capture, admission=admission, facts=facts,
+            solved.computation,
+            run=row,
+            capture=capture,
+            admission=admission,
+            facts=facts,
             disposition=solved.disposition,
         )
 

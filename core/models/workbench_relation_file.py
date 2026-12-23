@@ -41,8 +41,10 @@ EXPORT_LABELS: Dict[str, Dict[str, str]] = {"skill_level": SKILL_LEVEL_LABELS, "
 #: “操作”列唯一能填的词；留空表示新增或更新。导出时这一列总是空格子，原样导回就是原样保存。
 DELETE_ACTION = "删除"
 #: 模板下拉的可选值：两列属性是上表的中文叫法，“操作”只有“删除”。
-ENUMS: Dict[str, Tuple[str, ...]] = {**{key: tuple(labels.values()) for key, labels in EXPORT_LABELS.items()},
-                                     "action": (DELETE_ACTION,)}
+ENUMS: Dict[str, Tuple[str, ...]] = {
+    **{key: tuple(labels.values()) for key, labels in EXPORT_LABELS.items()},
+    "action": (DELETE_ACTION,),
+}
 
 SHEET_NAMES = {"operator_machine": "可操作设备"}
 DISPLAY_NAMES = {"operator_machine": "可操作设备"}
@@ -117,17 +119,19 @@ def table_descriptor(kind: str) -> Dict[str, Any]:
     columns = []
     for item in public_columns(kind):
         key = item["key"]
-        columns.append({
-            "key": key,
-            # 标签就是文件里真正的表头，读取器按它认列，不能和 public_columns 不一致。
-            "label": item["label"],
-            "required": key in REQUIRED[kind],
-            "readonly": key in READONLY[kind],
-            "value_hint": _VALUE_HINTS[key],
-            "error_hint": _ERROR_HINTS[key],
-            "enum": ENUMS.get(key),
-            "nullable": False,
-        })
+        columns.append(
+            {
+                "key": key,
+                # 标签就是文件里真正的表头，读取器按它认列，不能和 public_columns 不一致。
+                "label": item["label"],
+                "required": key in REQUIRED[kind],
+                "readonly": key in READONLY[kind],
+                "value_hint": _VALUE_HINTS[key],
+                "error_hint": _ERROR_HINTS[key],
+                "enum": ENUMS.get(key),
+                "nullable": False,
+            }
+        )
     return {
         "table_id": kind,
         "display_name": DISPLAY_NAMES[kind],

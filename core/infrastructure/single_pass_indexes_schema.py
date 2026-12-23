@@ -31,11 +31,11 @@ ADDED = {
     "idx_part_operations_supplier": "CREATE INDEX idx_part_operations_supplier ON PartOperations(supplier_id)",
     "idx_part_operations_op_type": "CREATE INDEX idx_part_operations_op_type ON PartOperations(op_type_id)",
     "idx_schedule_planned_op_ver": "CREATE INDEX idx_schedule_planned_op_ver "
-        "ON Schedule(operation_ref, version) WHERE " + planned_basis_row_predicate(""),
+    "ON Schedule(operation_ref, version) WHERE " + planned_basis_row_predicate(""),
     "idx_schedule_planned_machine_spans": "CREATE INDEX idx_schedule_planned_machine_spans "
-        "ON Schedule(version, machine_id, end_us, start_us) WHERE " + planned_machine_span_predicate(""),
+    "ON Schedule(version, machine_id, end_us, start_us) WHERE " + planned_machine_span_predicate(""),
     "idx_wb_exec_reports_active_end": "CREATE INDEX idx_wb_exec_reports_active_end "
-        "ON WorkbenchProductionReports(actual_end, operation_ref) WHERE voided = 0",
+    "ON WorkbenchProductionReports(actual_end, operation_ref) WHERE voided = 0",
 }
 
 

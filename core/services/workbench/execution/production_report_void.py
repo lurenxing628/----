@@ -72,13 +72,13 @@ def _downstream_impacts(
         adopted=adopted,
         load_frozen_segments=frozen_segments_loader(ledger_scope.conn, facts["plan"]["version"], read_now),
     )
-    frozen_cycle = adopted_merged_cycle(
-        facts, dependencies, facts["operations"][op_ref], closed_out=closed_out
-    )
+    frozen_cycle = adopted_merged_cycle(facts, dependencies, facts["operations"][op_ref], closed_out=closed_out)
     if (
         frozen_cycle is not None
         and periods_conflict(actual_period(after), frozen_cycle)
-        and not any(item["code"] == "adopted_actual_period_changed" and item["operation_ref"] == op_ref for item in impacts)
+        and not any(
+            item["code"] == "adopted_actual_period_changed" and item["operation_ref"] == op_ref for item in impacts
+        )
     ):
         impacts.append({"code": "adopted_actual_period_changed", "operation_ref": op_ref})
     return execution_conflict_details(ledger, ledger_scope, impacts) if impacts else []
@@ -94,9 +94,15 @@ def _cycle_warnings(dependencies, operation, before, after):
     if not parted:
         return []
     numbers = "、".join(str(dependencies.sequences[ref]) for ref, _ in parted)
-    return [{"code": "external_cycle_actuals_differ",
-             "message": "撤销后，同一外协合并组第 " + numbers + " 道工序的实际开工、完工时间会和这道对不上，排产检查会拦下。"
-                        "可以照常撤销；之后请把同组其它工序的报工一并更正或撤销。"}]
+    return [
+        {
+            "code": "external_cycle_actuals_differ",
+            "message": "撤销后，同一外协合并组第 "
+            + numbers
+            + " 道工序的实际开工、完工时间会和这道对不上，排产检查会拦下。"
+            "可以照常撤销；之后请把同组其它工序的报工一并更正或撤销。",
+        }
+    ]
 
 
 class WorkbenchReportVoidService:
@@ -136,26 +142,43 @@ class WorkbenchReportVoidService:
             if ticket is not None:
                 ticket.confirm(snapshot)
                 require_current_plan_task(facts, operation_ref)
-            return {"target": original, "fact": existing, "before": before, "after": before,
-                    "facts": facts, "changed_facts": facts, "settlement": EMPTY_PAUSE_SETTLEMENT,
-                    "impacts": [], "warnings": [], "snapshot": snapshot, "unchanged": True}
+            return {
+                "target": original,
+                "fact": existing,
+                "before": before,
+                "after": before,
+                "facts": facts,
+                "changed_facts": facts,
+                "settlement": EMPTY_PAUSE_SETTLEMENT,
+                "impacts": [],
+                "warnings": [],
+                "snapshot": snapshot,
+                "unchanged": True,
+            }
         actor = self.actor_provider()
         if not isinstance(actor, str) or not actor.strip():
             raise ValueError("Local application operator must be supplied by the server.")
-        fact = dict(payload, void_fact_ref=new_ref(), local_operator=actor,
-                    recorded_at=now.isoformat(timespec="seconds"), receipt_ref=None)
+        fact = dict(
+            payload,
+            void_fact_ref=new_ref(),
+            local_operator=actor,
+            recorded_at=now.isoformat(timespec="seconds"),
+            receipt_ref=None,
+        )
         changed = dict(facts, voids=dict(facts["voids"]))
         changed["voids"][payload["report_ref"]] = fact
         raw_after = project_loaded_operation(changed, operation_ref)
         op_settlement = settle_operation_pause(raw_after, latest_pause)
-        progress_snapshot.update({
-            "after_open_pause": _pause_snapshot(op_settlement.after_open_pause),
-            "after_finish_estimate": op_settlement.after_finish_estimate,
-            "close_pause_ref": op_settlement.close_pause_ref,
-            "close_kind": op_settlement.close_kind,
-            "reopen_pause_ref": op_settlement.reopen_pause_ref,
-            "clear_finish_estimate": op_settlement.clear_finish_estimate,
-        })
+        progress_snapshot.update(
+            {
+                "after_open_pause": _pause_snapshot(op_settlement.after_open_pause),
+                "after_finish_estimate": op_settlement.after_finish_estimate,
+                "close_pause_ref": op_settlement.close_pause_ref,
+                "close_kind": op_settlement.close_kind,
+                "reopen_pause_ref": op_settlement.reopen_pause_ref,
+                "clear_finish_estimate": op_settlement.clear_finish_estimate,
+            }
+        )
         if op_settlement.reopen_pause_ref is not None:
             pinned = self.ledger.progress_repo.batch_pinned(facts["operations"][operation_ref]["batch_id"])
             if ticket is None and pinned:
@@ -166,7 +189,11 @@ class WorkbenchReportVoidService:
         dependencies = None
         current_task = facts["current_tasks"].get(operation_ref)
         check_adopted = current_task is not None and original["recorded_against_plan_ref"] != current_task["plan_ref"]
-        if (execution_facts_changed(before, raw_after) or check_adopted) and facts["plan"] is not None and current_task is not None:
+        if (
+            (execution_facts_changed(before, raw_after) or check_adopted)
+            and facts["plan"] is not None
+            and current_task is not None
+        ):
             dependencies = ReportDependencies(ledger_scope, {operation_ref: raw_after})
             dependencies.prepare([facts["operations"][operation_ref]])
             impacts = _downstream_impacts(
@@ -189,18 +216,33 @@ class WorkbenchReportVoidService:
             require_current_plan_task(facts, operation_ref)
         after = apply_settlement_to_projection(raw_after, op_settlement)
         validate_projection_change(after)
-        settlement = PauseSettlement({operation_ref: op_settlement}) if op_settlement.has_writes else EMPTY_PAUSE_SETTLEMENT
-        return {"target": original, "fact": fact, "before": before, "after": after,
-                "facts": facts, "changed_facts": changed, "settlement": settlement,
-                "impacts": impacts, "warnings": warnings, "snapshot": snapshot, "unchanged": False}
+        settlement = (
+            PauseSettlement({operation_ref: op_settlement}) if op_settlement.has_writes else EMPTY_PAUSE_SETTLEMENT
+        )
+        return {
+            "target": original,
+            "fact": fact,
+            "before": before,
+            "after": after,
+            "facts": facts,
+            "changed_facts": changed,
+            "settlement": settlement,
+            "impacts": impacts,
+            "warnings": warnings,
+            "snapshot": snapshot,
+            "unchanged": False,
+        }
 
     def preview(self, report_ref, payload, *, now: datetime, context_factory: ExecutionContextFactory):
         """``context_factory`` signs the withdrawal's write context when nothing downstream blocks it."""
         normalized = normalize_report_void_input(report_ref, payload)
         with self.ledger.read_snapshot() as ledger_scope:
             prepared = self._prepare(ledger_scope, normalized, now)
-            context = (closed_write_context() if prepared["impacts"] else
-                       context_factory(report_ref, ["report_void"], prepared["snapshot"]))
+            context = (
+                closed_write_context()
+                if prepared["impacts"]
+                else context_factory(report_ref, ["report_void"], prepared["snapshot"])
+            )
             target = prepared["target"]
             op_ref = prepared["before"].operation_ref
             histories = prepared["facts"]["reports"][op_ref]
@@ -210,24 +252,34 @@ class WorkbenchReportVoidService:
                 if prepared["unchanged"]
                 else history_view(prepared["after"], histories, prepared["changed_facts"]["voids"])
             )
-            return {"target_report": {"report_ref": report_ref, "report_no": target["report_no"],
-                                      "original_revision_ref": target["revision_ref"], "values": target["values"]},
-                    "before": before_full, "after": after_full,
-                    "downstream_impacts": prepared["impacts"], "can_confirm": not prepared["impacts"],
-                    "warnings": prepared["warnings"],
-                    "state": "voided" if prepared["unchanged"] else "active", "write_context": context}
+            return {
+                "target_report": {
+                    "report_ref": report_ref,
+                    "report_no": target["report_no"],
+                    "original_revision_ref": target["revision_ref"],
+                    "values": target["values"],
+                },
+                "before": before_full,
+                "after": after_full,
+                "downstream_impacts": prepared["impacts"],
+                "can_confirm": not prepared["impacts"],
+                "warnings": prepared["warnings"],
+                "state": "voided" if prepared["unchanged"] else "active",
+                "write_context": context,
+            }
 
     def execute(self, report_ref, payload, *, request_key, admit_context):
         normalized = normalize_report_void_input(report_ref, payload)
 
         def guard(ticket):
             with self.ledger.read_snapshot() as ledger_scope:
-                prepared = self._prepare(
-                    ledger_scope, normalized, self.clock(), ticket=ticket
-                )
+                prepared = self._prepare(ledger_scope, normalized, self.clock(), ticket=ticket)
             if prepared["impacts"]:
-                raise WorkbenchCommandRejected("constraint_conflict", "这次撤销会影响已有的后道执行或正式计划，请先处理列出的关联记录。",
-                                               conflicts=prepared["impacts"])
+                raise WorkbenchCommandRejected(
+                    "constraint_conflict",
+                    "这次撤销会影响已有的后道执行或正式计划，请先处理列出的关联记录。",
+                    conflicts=prepared["impacts"],
+                )
             return prepared
 
         def mutate(prepared):
@@ -238,9 +290,16 @@ class WorkbenchReportVoidService:
                     fact, operation_ref=op_ref, request_key=request_key
                 )
                 apply_pause_settlement(self.conn, prepared["settlement"], now=self.clock())
-            return WorkbenchCommandOutcome("unchanged" if prepared["unchanged"] else "committed",
-                {"report_ref": report_ref, "void_fact_ref": fact["void_fact_ref"], "state": "voided",
-                 "refresh_required": True, "operation_refs": [prepared["before"].operation_ref]})
+            return WorkbenchCommandOutcome(
+                "unchanged" if prepared["unchanged"] else "committed",
+                {
+                    "report_ref": report_ref,
+                    "void_fact_ref": fact["void_fact_ref"],
+                    "state": "voided",
+                    "refresh_required": True,
+                    "operation_refs": [prepared["before"].operation_ref],
+                },
+            )
 
         return self.commands.execute(
             request_key=request_key,

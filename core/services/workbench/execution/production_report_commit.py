@@ -26,11 +26,14 @@ def commit_prepared_reports(conn, prepared: PreparedReportBatch, *, request_key:
     """
     if prepared.machine_grants:
         OperatorMachineService(conn).apply_changes(
-            prepare_operator_machine_changes((), {pair: {} for pair in prepared.machine_grants}))
+            prepare_operator_machine_changes((), {pair: {} for pair in prepared.machine_grants})
+        )
     if prepared.appended:
         prepared.materialize(now)
         repo = WorkbenchExecutionReportRepository(conn)
-        pending_refs = [row["report_ref"] for row in prepared.appended if row["sequence"] == 1 and row["allocate_number"]]
+        pending_refs = [
+            row["report_ref"] for row in prepared.appended if row["sequence"] == 1 and row["allocate_number"]
+        ]
         allocated = dict(zip(pending_refs, repo.allocate_numbers(len(pending_refs))))
         for row in prepared.appended:
             if row["report_ref"] in allocated:
@@ -41,9 +44,16 @@ def commit_prepared_reports(conn, prepared: PreparedReportBatch, *, request_key:
             if row["report_ref"] in allocated:
                 row["report_no"] = allocated[row["report_ref"]]
     # 每行恰有一条结果：没变的记 unchanged，其余各对应一条写入的修订。
-    return {"rows": prepared.rows,
-            "summary": {"total": len(prepared.rows), "changed": len(prepared.appended),
-                        "unchanged": len(prepared.rows) - len(prepared.appended)},
-            "operation_refs": prepared.operation_refs,
-            "machine_permissions_added": [{"operator_id": operator_id, "machine_id": machine_id}
-                                          for operator_id, machine_id in prepared.machine_grants]}
+    return {
+        "rows": prepared.rows,
+        "summary": {
+            "total": len(prepared.rows),
+            "changed": len(prepared.appended),
+            "unchanged": len(prepared.rows) - len(prepared.appended),
+        },
+        "operation_refs": prepared.operation_refs,
+        "machine_permissions_added": [
+            {"operator_id": operator_id, "machine_id": machine_id}
+            for operator_id, machine_id in prepared.machine_grants
+        ],
+    }

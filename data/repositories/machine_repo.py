@@ -29,4 +29,3 @@ class MachineRepository(BaseRepository):
 
     def delete(self, machine_id: str) -> None:
         self.execute("DELETE FROM Machines WHERE machine_id = ?", (machine_id,))
-

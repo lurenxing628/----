@@ -37,6 +37,12 @@ class MaterialPageRequest:
 
     def scope(self):
         # Page number varies within a snapshot; filter, order and page size do not.
-        return {"kind": "material", "query": self.query, "status": self.status,
-                "size": self.size, "sort": self.sort, "direction": self.direction,
-                **({"column_filters": self.column_filters} if self.column_filters else {})}
+        return {
+            "kind": "material",
+            "query": self.query,
+            "status": self.status,
+            "size": self.size,
+            "sort": self.sort,
+            "direction": self.direction,
+            **({"column_filters": self.column_filters} if self.column_filters else {}),
+        }

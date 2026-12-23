@@ -14,7 +14,9 @@ class WorkbenchExecutionReportRepository:
     def allocate_numbers(self, count):
         if count <= 0:
             return []
-        number = self.conn.execute("SELECT next_report_no FROM WorkbenchExecutionLedgerClock WHERE singleton=1").fetchone()[0]
+        number = self.conn.execute(
+            "SELECT next_report_no FROM WorkbenchExecutionLedgerClock WHERE singleton=1"
+        ).fetchone()[0]
         allocated = []
         while len(allocated) < count:
             remaining = count - len(allocated)

@@ -71,12 +71,19 @@ class _Members:
     """Append ordered, known membership fields to this model's permanent directories."""
 
     def __init__(self, saved=None):
-        self.value = deepcopy(saved) if saved is not None else {
-            "operation_refs": [], "batch_refs": [], "operation_sets": [], "batch_sets": []}
-        self.positions = {kind: {ref: index for index, ref in enumerate(self.value[kind + "_refs"])}
-                          for kind in ("operation", "batch")}
-        self.sets = {kind: {tuple(rows): index for index, rows in enumerate(self.value[kind + "_sets"])}
-                     for kind in ("operation", "batch")}
+        self.value = (
+            deepcopy(saved)
+            if saved is not None
+            else {"operation_refs": [], "batch_refs": [], "operation_sets": [], "batch_sets": []}
+        )
+        self.positions = {
+            kind: {ref: index for index, ref in enumerate(self.value[kind + "_refs"])}
+            for kind in ("operation", "batch")
+        }
+        self.sets = {
+            kind: {tuple(rows): index for index, rows in enumerate(self.value[kind + "_sets"])}
+            for kind in ("operation", "batch")
+        }
 
     def position(self, ref, kind):
         positions = self.positions[kind]
@@ -128,12 +135,23 @@ def _admission_scope(capture, facts, disposition):
     batches = []
     for ref in settings["batch_refs"]:
         batch = facts.related("Batches", facts.batch_id(ref))
-        batches.append({"batch_ref": ref, "batch_id": batch["batch_id"], "part_no": batch["part_no"],
-                        "part_label": facts.related("Parts", batch["part_no"])["part_name"],
-                        "quantity": batch["quantity"]})
-    return {"scope_summary": dict(scope_summary(settings), run_options=options), "input": settings,
-            "run_options": options, "batches": batches, "operation_count": len(disposition),
-            "objective_label": OBJECTIVE_SPECS[options["primary_objective"]].choice_label}
+        batches.append(
+            {
+                "batch_ref": ref,
+                "batch_id": batch["batch_id"],
+                "part_no": batch["part_no"],
+                "part_label": facts.related("Parts", batch["part_no"])["part_name"],
+                "quantity": batch["quantity"],
+            }
+        )
+    return {
+        "scope_summary": dict(scope_summary(settings), run_options=options),
+        "input": settings,
+        "run_options": options,
+        "batches": batches,
+        "operation_count": len(disposition),
+        "objective_label": OBJECTIVE_SPECS[options["primary_objective"]].choice_label,
+    }
 
 
 def _calendar(facts):
@@ -306,9 +324,13 @@ def _official_projection(run, facts, disposition, official, refs, batch_refs, cl
     official_deferred = frozenset(official["deferred_operation_refs"])
     intervals = official["task_intervals"]
     request = DeliveryRequest()
-    indices = admit_official_delivery(request, facts, tasks, batch_refs, admitted_batch_refs=frozenset(batch_refs),
-                                      intervals=intervals) if available else admit_unbased_decision_delivery(
-                                          request, facts, batch_refs)
+    indices = (
+        admit_official_delivery(
+            request, facts, tasks, batch_refs, admitted_batch_refs=frozenset(batch_refs), intervals=intervals
+        )
+        if available
+        else admit_unbased_decision_delivery(request, facts, batch_refs)
+    )
     group = request.summary(indices)
     if available:
         diag_request = DelayDiagnosisRequest()
@@ -334,25 +356,52 @@ def _official_projection(run, facts, disposition, official, refs, batch_refs, cl
             row["delay_diagnosis"] = build_non_kernel_diagnosis(row, basis="run_admission")
             delivery.append(row)
     values, coverage = project_official_core_metrics(
-        selected, refs, official_deferred, available, delivery, projected.summary(group), task_intervals=intervals,
-        closed_out_refs=closed_out_refs)
-    prepared = project_decision_preparation_rows(facts, refs, {}, by_operation(selected), run_ref=run["run_ref"],
-        available=available, deferred_refs=official_deferred, official=official, closed_out_refs=closed_out_refs)
+        selected,
+        refs,
+        official_deferred,
+        available,
+        delivery,
+        projected.summary(group),
+        task_intervals=intervals,
+        closed_out_refs=closed_out_refs,
+    )
+    prepared = project_decision_preparation_rows(
+        facts,
+        refs,
+        {},
+        by_operation(selected),
+        run_ref=run["run_ref"],
+        available=available,
+        deferred_refs=official_deferred,
+        official=official,
+        closed_out_refs=closed_out_refs,
+    )
     work = preparation_summary_work_items(facts, prepared, disposition, available=available)
-    completion = project_completion_summary(delivery, work, available=available, schedulable_coverage=coverage["schedulable"])
+    completion = project_completion_summary(
+        delivery, work, available=available, schedulable_coverage=coverage["schedulable"]
+    )
     off_segments = official["segments_by_row"]
     off_actual_occ = _frozen_occupancies(tasks, off_segments)
     occ_tasks, occ_intervals, _ = expand_resource_tasks(tasks, off_segments)
     selected_occ = [row for row in occ_tasks if row["operation_ref"] in scope_refs]
     # 正式参照的换型只看这一版自己的安排，不补发布后才报完的实绩。
     occupancy = encode_side_occupancy(occ_tasks, occ_intervals, intervals, ())
-    return {"identity": official["identity"], "source_states": official["source_states"],
-        "operation_refs": sorted({row["operation_ref"] for row in tasks}), "deferred_operation_refs": sorted(official_deferred),
-        "core_metrics": values, "coverage": coverage, "preparation": preparation_summary(prepared, available=available),
-        "completion": completion,
-        "delivery": delivery,
-        "resource_views": _resource_views(selected, tasks, selected_occ, occ_tasks, occ_intervals),
-    }, _arrangements(tasks, off_actual_occ), occupancy
+    return (
+        {
+            "identity": official["identity"],
+            "source_states": official["source_states"],
+            "operation_refs": sorted({row["operation_ref"] for row in tasks}),
+            "deferred_operation_refs": sorted(official_deferred),
+            "core_metrics": values,
+            "coverage": coverage,
+            "preparation": preparation_summary(prepared, available=available),
+            "completion": completion,
+            "delivery": delivery,
+            "resource_views": _resource_views(selected, tasks, selected_occ, occ_tasks, occ_intervals),
+        },
+        _arrangements(tasks, off_actual_occ),
+        occupancy,
+    )
 
 
 def _admission_decision(run, capture, official, *, facts, disposition, active_official_op_ids, closed_out_op_ids):
@@ -375,59 +424,127 @@ def _admission_decision(run, capture, official, *, facts, disposition, active_of
         members.position(ref, "batch")
     range_start, range_end = preflight_window(run_input.dates)
     saved_official, official_arrangements, official_occupancy = _official_projection(
-        run, facts, disposition, official, refs, batch_refs, closed_out_refs)
+        run, facts, disposition, official, refs, batch_refs, closed_out_refs
+    )
     calendar_archive = _calendar(facts)
     # 在用底盘的活跃工序都在本次归档里（ProductionFactsCapture.scoped_archive 保留底盘批次的全部工序）。
     active_official_refs = {facts.operation_refs[op_id] for op_id in active_official_op_ids}
-    context = {"input": run_input.settings, "run_options": capture["run_options"],
-        "range_start": range_start, "range_end": range_end,
-        "admission_operation_refs": refs, "expected_operation_refs": sorted(scope_op_refs - deferred - closed_out_refs),
-        "deferred_operation_refs": sorted(deferred), "official_members": {
+    context = {
+        "input": run_input.settings,
+        "run_options": capture["run_options"],
+        "range_start": range_start,
+        "range_end": range_end,
+        "admission_operation_refs": refs,
+        "expected_operation_refs": sorted(scope_op_refs - deferred - closed_out_refs),
+        "deferred_operation_refs": sorted(deferred),
+        "official_members": {
             "identity": saved_official["identity"],
-            "operation_refs": [ref for ref in saved_official["operation_refs"] if ref in active_official_refs]},
-        "resources": _resources(facts)}
+            "operation_refs": [ref for ref in saved_official["operation_refs"] if ref in active_official_refs],
+        },
+        "resources": _resources(facts),
+    }
     encoded_official, encoded_context = members.encode(saved_official), members.encode(context)
     encoded_context["operation_batch_indices"] = _operation_batches(facts, members)
-    return {"context": encoded_context, "memberships": members.value, "calendar": calendar_archive,
-            "official": encoded_official, "official_arrangements": official_arrangements,
-            "official_occupancy": official_occupancy}
+    return {
+        "context": encoded_context,
+        "memberships": members.value,
+        "calendar": calendar_archive,
+        "official": encoded_official,
+        "official_arrangements": official_arrangements,
+        "official_occupancy": official_occupancy,
+    }
 
 
-def prepare_admission_read_model(run, capture, official, *, facts, disposition, active_official_op_ids,
-                                 closed_out_op_ids):
+def prepare_admission_read_model(
+    run, capture, official, *, facts, disposition, active_official_op_ids, closed_out_op_ids
+):
     """The run's decision read model row as admission writes it (``ADMISSION_MODEL_FIELDS``)."""
-    return {"scope": _admission_scope(capture, facts, disposition),
-            **_admission_decision(run, capture, official, facts=facts, disposition=disposition,
-                                  active_official_op_ids=active_official_op_ids,
-                                  closed_out_op_ids=closed_out_op_ids)}
+    return {
+        "scope": _admission_scope(capture, facts, disposition),
+        **_admission_decision(
+            run,
+            capture,
+            official,
+            facts=facts,
+            disposition=disposition,
+            active_official_op_ids=active_official_op_ids,
+            closed_out_op_ids=closed_out_op_ids,
+        ),
+    }
 
 
 def _persisted_header(receipt: PersistedReceipt, candidates):
     by_ref = receipt.candidates_by_ref
-    manifest = [dict(candidate_ref=row["candidate_ref"], sequence=row["sequence"], strategy_role=row["strategy_role"],
-        **{field: by_ref[row["candidate_ref"]][field] for field in ("label", "task_count", "selected")})
-        for row in candidates]
-    return {"state": receipt.state, "result_persisted": True, "error": None, "candidates": manifest,
-        "selection": receipt.selection}
+    manifest = [
+        dict(
+            candidate_ref=row["candidate_ref"],
+            sequence=row["sequence"],
+            strategy_role=row["strategy_role"],
+            **{field: by_ref[row["candidate_ref"]][field] for field in ("label", "task_count", "selected")},
+        )
+        for row in candidates
+    ]
+    return {
+        "state": receipt.state,
+        "result_persisted": True,
+        "error": None,
+        "candidates": manifest,
+        "selection": receipt.selection,
+    }
 
 
 def failure_header(receipt: FailedReceipt):
     """A failed or interrupted run's header; the rest of its read model stays as admitted."""
-    return {"state": receipt.state, "result_persisted": False, "error": receipt.error, "candidates": [],
-            "selection": None}
+    return {
+        "state": receipt.state,
+        "result_persisted": False,
+        "error": receipt.error,
+        "candidates": [],
+        "selection": None,
+    }
 
 
-def _build_candidate_bundle(candidate, packet, tasks, segments_by_row, delivery, delivery_summary, *, run_ref, facts, refs, scope_op_refs, batch_refs,
-                            deferred, closed_out_ids, occupied_by_op, background, operation_scope, disposition, efforts,
-                            standards, selection):
+def _build_candidate_bundle(
+    candidate,
+    packet,
+    tasks,
+    segments_by_row,
+    delivery,
+    delivery_summary,
+    *,
+    run_ref,
+    facts,
+    refs,
+    scope_op_refs,
+    batch_refs,
+    deferred,
+    closed_out_ids,
+    occupied_by_op,
+    background,
+    operation_scope,
+    disposition,
+    efforts,
+    standards,
+    selection,
+):
     ref, intervals = candidate["candidate_ref"], packet["intervals"]
-    catalog = candidate_summary(candidate, disposition, scheduled_op_ids=packet["scheduled_op_ids"],
-                                closed_out_ids=closed_out_ids,
-                                unplanned_summary=packet["unplanned_reason_summary"])
+    catalog = candidate_summary(
+        candidate,
+        disposition,
+        scheduled_op_ids=packet["scheduled_op_ids"],
+        closed_out_ids=closed_out_ids,
+        unplanned_summary=packet["unplanned_reason_summary"],
+    )
     arranged = by_operation(tasks)
     coverage, metrics = candidate_metrics(
-        candidate, arranged, facts, batch_refs, saved=catalog["metrics"], delivery_items=delivery,
-        delivery_summary=delivery_summary, operation_scope=operation_scope,
+        candidate,
+        arranged,
+        facts,
+        batch_refs,
+        saved=catalog["metrics"],
+        delivery_items=delivery,
+        delivery_summary=delivery_summary,
+        operation_scope=operation_scope,
     )
     roles = ["recommended"] if ref == selection["selected_candidate_ref"] else []
     execution_seed_op_refs = {
@@ -437,7 +554,11 @@ def _build_candidate_bundle(candidate, packet, tasks, segments_by_row, delivery,
     }
     history_op_refs = (
         execution_seed_op_refs
-        | {facts.operation_refs[t["op_id"]] for t in candidate["artifact"]["results"] if t["seed_source"] == "wip_continuation"}
+        | {
+            facts.operation_refs[t["op_id"]]
+            for t in candidate["artifact"]["results"]
+            if t["seed_source"] == "wip_continuation"
+        }
         | {op_ref for op_ref, row in disposition.items() if row.get("execution_disposition") == "paused"}
     )
     cand_actual_occ = _actual_occupancies(tasks, intervals, execution_seed_op_refs, history_op_refs, occupied_by_op)
@@ -455,34 +576,73 @@ def _build_candidate_bundle(candidate, packet, tasks, segments_by_row, delivery,
         "resource_views": res_views,
     }
     # 换型补入候选没有排程行的归档有效实绩（含结案与未排余段的暂停历史段）作前序；容量占用仍只由已排任务提供。
-    occupancy = encode_side_occupancy(occ_tasks, occ_intervals, intervals,
-                                      background_entries_outside(background, arranged.keys()))
-    prepared = project_decision_preparation_rows(facts, refs, efforts, arranged, run_ref=run_ref, available=True,
-                                                 deferred_refs=deferred, standards=standards,
-                                                 closed_out_refs=operation_scope[3])
+    occupancy = encode_side_occupancy(
+        occ_tasks, occ_intervals, intervals, background_entries_outside(background, arranged.keys())
+    )
+    prepared = project_decision_preparation_rows(
+        facts,
+        refs,
+        efforts,
+        arranged,
+        run_ref=run_ref,
+        available=True,
+        deferred_refs=deferred,
+        standards=standards,
+        closed_out_refs=operation_scope[3],
+    )
     work = preparation_summary_work_items(facts, prepared, disposition, available=True)
-    completion = project_completion_summary(delivery, work, available=True, schedulable_coverage=summary["coverage"]["schedulable"])
+    completion = project_completion_summary(
+        delivery, work, available=True, schedulable_coverage=summary["coverage"]["schedulable"]
+    )
     rem_refs = {*completion["unplanned_operation_refs"], *completion["deferred_operation_refs"]}
     cand_side_batches = build_side_batch_rows(ref, batch_refs, delivery, selected_tasks, intervals)
     cand_side_ops = build_side_operation_rows(ref, refs, arranged, intervals, prepared, deferred, rem_refs)
-    pack = {"candidate_ref": ref, "resource_views": res_views, "intervals": occ_intervals,
-            "actual_refs": occ_actual_refs,
-            "tasks_by_view": {"selected_batches": selected_occ_tasks, "full_candidate": occ_tasks}}
-    raw_model = {"candidate_ref": ref, "summary": summary, "preparation": preparation_summary(prepared),
-                 "completion": completion, "arrangements": _arrangements(tasks, cand_actual_occ), "occupancy": occupancy}
+    pack = {
+        "candidate_ref": ref,
+        "resource_views": res_views,
+        "intervals": occ_intervals,
+        "actual_refs": occ_actual_refs,
+        "tasks_by_view": {"selected_batches": selected_occ_tasks, "full_candidate": occ_tasks},
+    }
+    raw_model = {
+        "candidate_ref": ref,
+        "summary": summary,
+        "preparation": preparation_summary(prepared),
+        "completion": completion,
+        "arrangements": _arrangements(tasks, cand_actual_occ),
+        "occupancy": occupancy,
+    }
     return pack, raw_model, cand_side_batches, cand_side_ops
 
 
-def build_decision_read_models(run, capture, receipt: PersistedReceipt, candidates, prepared_candidates, *, facts,
-                               admission, process, disposition, original_infeasible_batch_refs):
+def build_decision_read_models(
+    run,
+    capture,
+    receipt: PersistedReceipt,
+    candidates,
+    prepared_candidates,
+    *,
+    facts,
+    admission,
+    process,
+    disposition,
+    original_infeasible_batch_refs,
+):
     """Consume verified rows once; precompute the default resource cohorts and the batch, operation and catalog
     machine pagination rows."""
-    members, context, expanded = _Members(admission["memberships"]), dict(admission["context"]), Memberships(admission["memberships"])
+    members, context, expanded = (
+        _Members(admission["memberships"]),
+        dict(admission["context"]),
+        Memberships(admission["memberships"]),
+    )
     refs = expanded.refs(context["admission_operation_refs"], "operation")
     scope_op_refs, deferred = frozenset(refs), frozenset(expanded.refs(context["deferred_operation_refs"], "operation"))
     expected_refs = frozenset(expanded.refs(context["expected_operation_refs"], "operation"))
     run_input = capture["input"]
-    batch_refs, disposition = sorted(run_input.settings["batch_refs"]), check_disposition_scope(disposition, expected_refs=refs)
+    batch_refs, disposition = (
+        sorted(run_input.settings["batch_refs"]),
+        check_disposition_scope(disposition, expected_refs=refs),
+    )
     skipped = {ref for ref in refs if disposition[ref]["status"] == "skipped"} - deferred
     closed_out_refs = scope_op_refs - expected_refs - deferred
     closed_out_ids = frozenset(facts.operations[ref] for ref in closed_out_refs)
@@ -507,11 +667,22 @@ def build_decision_read_models(run, capture, receipt: PersistedReceipt, candidat
     off_deferred = frozenset(expanded.refs(official["deferred_operation_refs"], "operation"))
     off_selected = [row for row in off_tasks if row["operation_ref"] in scope_op_refs]
     off_arranged = by_operation(off_selected)
-    off_prep_rows = project_decision_preparation_rows(facts, refs, {}, off_arranged, run_ref=run["run_ref"],
-                                                      available=off_avail, deferred_refs=off_deferred,
-                                                      official=official_details, closed_out_refs=closed_out_refs)
-    off_rem = {ref for field in ("unplanned_operation_refs", "deferred_operation_refs")
-               for ref in expanded.refs(official["completion"][field], "operation")}
+    off_prep_rows = project_decision_preparation_rows(
+        facts,
+        refs,
+        {},
+        off_arranged,
+        run_ref=run["run_ref"],
+        available=off_avail,
+        deferred_refs=off_deferred,
+        official=official_details,
+        closed_out_refs=closed_out_refs,
+    )
+    off_rem = {
+        ref
+        for field in ("unplanned_operation_refs", "deferred_operation_refs")
+        for ref in expanded.refs(official["completion"][field], "operation")
+    }
     operation_catalog = build_operation_catalog_rows(facts, refs, disposition, standard_efforts=standard_efforts)
     catalog_machines_by_ref = {}
     for row in operation_catalog:
@@ -519,15 +690,20 @@ def build_decision_read_models(run, capture, receipt: PersistedReceipt, candidat
         if machine_ref is not None and machine_ref not in catalog_machines_by_ref:
             catalog_machines_by_ref[machine_ref] = row["label"]["saved_machine"]["label"]
     catalog_machines = [
-        {"machine_ref": machine_ref, "label": label}
-        for machine_ref, label in catalog_machines_by_ref.items()
+        {"machine_ref": machine_ref, "label": label} for machine_ref, label in catalog_machines_by_ref.items()
     ]
     side_batches = build_side_batch_rows("official", batch_refs, official["delivery"], off_selected, off_intervals)
-    side_operations = build_side_operation_rows("official", refs, off_arranged, off_intervals,
-                                                off_prep_rows, off_deferred, off_rem)
+    side_operations = build_side_operation_rows(
+        "official", refs, off_arranged, off_intervals, off_prep_rows, off_deferred, off_rem
+    )
 
     # 整轮交付与超期核对一帧（按 SourceIdx 隔离各候选）：各候选批次、只在基线版本里的批次与正式侧保存的交付行，连同影响账单全部配对。
-    request, diag_request, admitted, closed_out = DeliveryRequest(), DelayDiagnosisRequest(), [], closed_out_delivery(facts, closed_out_refs)
+    request, diag_request, admitted, closed_out = (
+        DeliveryRequest(),
+        DelayDiagnosisRequest(),
+        [],
+        closed_out_delivery(facts, closed_out_refs),
+    )
     closed_out_actuals_by_batch = closed_out_actual_candidates(facts, closed_out)
     archived_cal = ArchivedCalendar(captured_calendar_tables(facts.archived_capture), source_ref=run["run_ref"])
     key_by_ref = facts.archived_capture.entity_keys_by_ref
@@ -542,9 +718,16 @@ def build_decision_read_models(run, capture, receipt: PersistedReceipt, candidat
             packet["raw_tasks"], facts, packet["intervals"], cand_history_refs
         )
         indices = admit_decision_delivery(
-            request, facts, tasks, batch_refs, deferred_refs=deferred,
+            request,
+            facts,
+            tasks,
+            batch_refs,
+            deferred_refs=deferred,
             incomplete_batch_ids=frozenset(candidate["artifact"]["metrics"]["completion"]["incomplete_batch_ids"]),
-            intervals=packet["intervals"], closed_out=closed_out, actual_refs=actual_refs)
+            intervals=packet["intervals"],
+            closed_out=closed_out,
+            actual_refs=actual_refs,
+        )
         cand_efforts = {item["operation_ref"]: item for item in receipt.operation_effort["by_candidate"][cand_ref]}
         efforts_by_cand[cand_ref] = cand_efforts
         register_run_candidate_delay(
@@ -569,9 +752,15 @@ def build_decision_read_models(run, capture, receipt: PersistedReceipt, candidat
         )
         admitted.append((candidate, packet, tasks, segments_by_row, indices, request.summary(indices)))
     impacts = RunImpactAdmission(
-        request, facts, batch_refs=batch_refs, official_available=off_avail, official_rows=official["delivery"],
-        official_tasks=off_tasks, official_intervals=off_intervals,
-        candidate_indices={candidate["candidate_ref"]: indices for candidate, _, _, _, indices, _group in admitted})
+        request,
+        facts,
+        batch_refs=batch_refs,
+        official_available=off_avail,
+        official_rows=official["delivery"],
+        official_tasks=off_tasks,
+        official_intervals=off_intervals,
+        candidate_indices={candidate["candidate_ref"]: indices for candidate, _, _, _, indices, _group in admitted},
+    )
     delivery, diagnosis = run_delivery_and_diagnosis_frame(
         request, diag_request, calendar_encoder=archived_cal.calendar_encoder()
     )
@@ -585,11 +774,27 @@ def build_decision_read_models(run, capture, receipt: PersistedReceipt, candidat
             row["delay_diagnosis"] = diagnosis.stored(idx)
             cand_delivery_rows.append(row)
         pack, raw_model, c_batches, c_ops = _build_candidate_bundle(
-            candidate, packet, tasks, segments_by_row, cand_delivery_rows, delivery.summary(group), run_ref=run["run_ref"],
-            facts=facts, refs=refs, scope_op_refs=scope_op_refs, batch_refs=batch_refs, deferred=deferred,
-            closed_out_ids=closed_out_ids, occupied_by_op=cand_occupied_by_op, background=background,
-            operation_scope=operation_scope, disposition=disposition,
-            efforts=efforts_by_cand[cand_ref], standards=standards, selection=receipt.selection)
+            candidate,
+            packet,
+            tasks,
+            segments_by_row,
+            cand_delivery_rows,
+            delivery.summary(group),
+            run_ref=run["run_ref"],
+            facts=facts,
+            refs=refs,
+            scope_op_refs=scope_op_refs,
+            batch_refs=batch_refs,
+            deferred=deferred,
+            closed_out_ids=closed_out_ids,
+            occupied_by_op=cand_occupied_by_op,
+            background=background,
+            operation_scope=operation_scope,
+            disposition=disposition,
+            efforts=efforts_by_cand[cand_ref],
+            standards=standards,
+            selection=receipt.selection,
+        )
         candidate_packs.append(pack)
         raw_candidate_models.append(raw_model)
         side_batches.extend(c_batches)
@@ -597,7 +802,8 @@ def build_decision_read_models(run, capture, receipt: PersistedReceipt, candidat
 
     # 受理时保存的正式侧紧凑占用就是这一版全部安排的资源占用段（``_official_projection``），全时段切出即整份。
     off_occ_tasks, off_occ_intervals, off_occ_actual_refs = SideOccupancy(admission["official_occupancy"]).occupancy(
-        datetime.min, datetime.max)
+        datetime.min, datetime.max
+    )
     off_pack = {
         "resource_views": official["resource_views"],
         "intervals": off_occ_intervals,
@@ -609,18 +815,24 @@ def build_decision_read_models(run, capture, receipt: PersistedReceipt, candidat
         },
     }
     off_cohorts, cand_cohorts_by_ref = precompute_default_resource_cohorts(
-        archived_cal, context["resources"], start, end, off_pack, candidate_packs)
+        archived_cal, context["resources"], start, end, off_pack, candidate_packs
+    )
 
     updated_official = {**official, "default_resource_cohorts": members.encode(off_cohorts)}
     candidate_models = []
     for item in raw_candidate_models:
         ref = item["candidate_ref"]
-        candidate_models.append({
-            "candidate_ref": ref, "run_ref": run["run_ref"],
-            "summary": members.encode({**item["summary"], "default_resource_cohorts": cand_cohorts_by_ref[ref]}),
-            "preparation": members.encode(item["preparation"]), "completion": members.encode(item["completion"]),
-            "arrangements": item["arrangements"], "occupancy": item["occupancy"],
-        })
+        candidate_models.append(
+            {
+                "candidate_ref": ref,
+                "run_ref": run["run_ref"],
+                "summary": members.encode({**item["summary"], "default_resource_cohorts": cand_cohorts_by_ref[ref]}),
+                "preparation": members.encode(item["preparation"]),
+                "completion": members.encode(item["completion"]),
+                "arrangements": item["arrangements"],
+                "occupancy": item["occupancy"],
+            }
+        )
     context["operation_batch_indices"] = _operation_batches(facts, members)
     impact_context = impacts.context(
         delivery,
@@ -629,10 +841,19 @@ def build_decision_read_models(run, capture, receipt: PersistedReceipt, candidat
         candidates=candidates,
         original_infeasible_batch_refs=original_infeasible_batch_refs,
     )
-    return {"run_model": {"header": _persisted_header(receipt, candidates),
-                          "context": context, "memberships": members.value,
-                          "official": updated_official, "process": process,
-                          "actual_background": background},
-            "candidate_models": candidate_models, "side_batches": side_batches,
-            "operation_catalog": operation_catalog, "side_operations": side_operations,
-            "catalog_machines": catalog_machines, "impact_context": impact_context}
+    return {
+        "run_model": {
+            "header": _persisted_header(receipt, candidates),
+            "context": context,
+            "memberships": members.value,
+            "official": updated_official,
+            "process": process,
+            "actual_background": background,
+        },
+        "candidate_models": candidate_models,
+        "side_batches": side_batches,
+        "operation_catalog": operation_catalog,
+        "side_operations": side_operations,
+        "catalog_machines": catalog_machines,
+        "impact_context": impact_context,
+    }

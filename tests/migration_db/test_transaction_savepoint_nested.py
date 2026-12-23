@@ -163,9 +163,14 @@ def test_blocked_commit_whose_rollback_fails_keeps_the_whole_failure_chain(tmp_p
             chain.append(str(error))
             error = error.__cause__ or error.__context__
         # 外层回滚失败本身、阻止提交的原因和最初让连接不可信的内层回滚失败，都留在异常链上；每次回滚失败只包装一层。
-        assert chain == ["事务回滚失败，连接状态不可信", "disk I/O error",
-                         "事务状态不可信，已阻止提交：SAVEPOINT 回滚失败：disk I/O error",
-                         "SAVEPOINT 回滚失败：disk I/O error", "disk I/O error", "inner failure"]
+        assert chain == [
+            "事务回滚失败，连接状态不可信",
+            "disk I/O error",
+            "事务状态不可信，已阻止提交：SAVEPOINT 回滚失败：disk I/O error",
+            "SAVEPOINT 回滚失败：disk I/O error",
+            "disk I/O error",
+            "inner failure",
+        ]
         # 内层、外层两次回滚失败各记录一次。
         assert [record.getMessage().split("：")[0] for record in caplog.records] == ["事务回滚失败，连接状态不可信"] * 2
         conn.failing = False

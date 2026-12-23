@@ -21,17 +21,12 @@ from scripts.workbench.node_runtime import (  # noqa: E402
 )
 
 FOUNDATION_ASSET = re.compile(r"foundation-[a-f0-9]{16}\.js\Z")
-INDEX_IMPORT_RE = re.compile(
-    r'@import\s+(?:url\(\s*)?["\'](?:\./)?([^"\')]+)["\']\s*\)?\s*;'
-)
+INDEX_IMPORT_RE = re.compile(r'@import\s+(?:url\(\s*)?["\'](?:\./)?([^"\')]+)["\']\s*\)?\s*;')
 COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
 
 
 def read_snapshot(root, manifest):
-    return {
-        item["path"]: local_path(root, root, item["path"]).read_bytes()
-        for item in manifest["files"]
-    }
+    return {item["path"]: local_path(root, root, item["path"]).read_bytes() for item in manifest["files"]}
 
 
 def compile_production(node, root):
@@ -46,18 +41,14 @@ def compile_production(node, root):
         cwd=root,
     )
     if result.returncode != 0:
-        raise ValueError(
-            format_node_failure(result.returncode, result.stdout, result.stderr, "Node compiler")
-        )
+        raise ValueError(format_node_failure(result.returncode, result.stdout, result.stderr, "Node compiler"))
     return json.loads(result.stdout)
 
 
 def verify_js_module_graph(app_dir, compiled_inputs):
     expected = set(compiled_inputs)
     found = {
-        f.relative_to(app_dir).as_posix()
-        for f in app_dir.rglob("*")
-        if f.is_file() and f.suffix in (".js", ".jsx")
+        f.relative_to(app_dir).as_posix() for f in app_dir.rglob("*") if f.is_file() and f.suffix in (".js", ".jsx")
     }
     missing, extra = sorted(expected - found), sorted(found - expected)
     if missing or extra:
@@ -78,11 +69,7 @@ def live_style_inputs(root):
         or len(required) != len(set(required))
     ):
         raise ValueError("Live styles in index.css must be explicit unique CSS filenames")
-    found = {
-        f.relative_to(styles).as_posix()
-        for f in styles.rglob("*")
-        if f.is_file() and f.name != "index.css"
-    }
+    found = {f.relative_to(styles).as_posix() for f in styles.rglob("*") if f.is_file() and f.name != "index.css"}
     missing, extra = sorted(set(required) - found), sorted(found - set(required))
     if missing or extra:
         raise ValueError(f"Live styles not ready; missing={','.join(missing)}; unlisted={','.join(extra)}")
@@ -104,24 +91,18 @@ def app_asset_inputs(root, css_asset_paths):
     if not assets_dir.is_dir():
         raise ValueError("Live assets directory app/assets is missing")
     expected = {"app/assets/lucide-LICENSE"} | set(css_asset_paths)
-    found = {
-        "app/assets/" + f.relative_to(assets_dir).as_posix()
-        for f in assets_dir.rglob("*")
-        if f.is_file()
-    }
+    found = {"app/assets/" + f.relative_to(assets_dir).as_posix() for f in assets_dir.rglob("*") if f.is_file()}
     missing, extra = sorted(expected - found), sorted(found - expected)
     if missing or extra:
         raise ValueError(f"App assets out of sync; missing={','.join(missing)}; unlisted={','.join(extra)}")
-    return {"workbench/" + rel: local_path(app_dir, app_dir, rel[len("app/"):]).read_bytes() for rel in sorted(expected)}
+    return {
+        "workbench/" + rel: local_path(app_dir, app_dir, rel[len("app/") :]).read_bytes() for rel in sorted(expected)
+    }
 
 
 def retired_generated_assets(output, payload):
     """Return stale files in namespaces managed by this builder."""
-    expected = {
-        Path(name[len("workbench/"):]).as_posix()
-        for name in payload
-        if name.startswith("workbench/")
-    }
+    expected = {Path(name[len("workbench/") :]).as_posix() for name in payload if name.startswith("workbench/")}
     candidates = set()
     for item in (output / "app").glob("*.js"):
         if item.is_file():
@@ -134,12 +115,8 @@ def retired_generated_assets(output, payload):
             candidates.update(p for p in managed_dir.rglob("*") if p.is_file())
     assets = output / "assets"
     if assets.is_dir():
-        candidates.update(
-            p for p in assets.iterdir() if p.is_file() and FOUNDATION_ASSET.fullmatch(p.name)
-        )
-    return sorted(
-        path for path in candidates if path.relative_to(output).as_posix() not in expected
-    )
+        candidates.update(p for p in assets.iterdir() if p.is_file() and FOUNDATION_ASSET.fullmatch(p.name))
+    return sorted(path for path in candidates if path.relative_to(output).as_posix() not in expected)
 
 
 def prune_empty_dirs(*roots):
@@ -203,7 +180,7 @@ def build(root, output, node=None):
         ],
     }
     for name, data in payload.items():
-        target = output / name[len("workbench/"):]
+        target = output / name[len("workbench/") :]
         target.parent.mkdir(parents=True, exist_ok=True)
         if not target.is_file() or target.read_bytes() != data:
             temp = target.with_name(target.name + ".building")
@@ -216,7 +193,12 @@ def build(root, output, node=None):
     marker = output / "asset-manifest.json.building"
     marker.write_bytes((json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
     os.replace(str(marker), str(output / "asset-manifest.json"))
-    return {"status": "built", "manifest": str(output / "asset-manifest.json"), "files": len(payload), "target": manifest["target"]}
+    return {
+        "status": "built",
+        "manifest": str(output / "asset-manifest.json"),
+        "files": len(payload),
+        "target": manifest["target"],
+    }
 
 
 def main():

@@ -41,9 +41,14 @@ def _enum_labels(kind, field):
 def _decode_enum(kind, value, field):
     labels = _enum_labels(kind, field)
     if type(value) is not str or value not in labels:
-        words = status_words(kind) if field == "status" else "或".join(ENUM_LABELS[field][code] for code in ENUM_CODES[kind][field])
-        raise ValidationError("「" + column_label(kind, field) + "」这一列只能填" + words
-                              + "，这一行没有导入。", field=field)
+        words = (
+            status_words(kind)
+            if field == "status"
+            else "或".join(ENUM_LABELS[field][code] for code in ENUM_CODES[kind][field])
+        )
+        raise ValidationError(
+            "「" + column_label(kind, field) + "」这一列只能填" + words + "，这一行没有导入。", field=field
+        )
     return labels[value]
 
 
@@ -70,14 +75,23 @@ def _decode(kind, value, field, fmt):
     # 导出的 XLSX 把数字写成文本格（保住全部有效数字），所以 XLSX 里的文本数字和 CSV 一样只认纯数字写法；原文不转浮点，
     # 由文件准入按十进制精确换成整数微秒。
     if field in NUMERIC_FIELDS and type(value) is str and NUMBER.fullmatch(value) is None:
-        raise ValidationError("这个格子只能填数字，不能带单位、是或否、千分位逗号，没有导入。请改成纯数字。", field=field)
+        raise ValidationError(
+            "这个格子只能填数字，不能带单位、是或否、千分位逗号，没有导入。请改成纯数字。", field=field
+        )
     return value
 
 
 def _parse(kind, number, values, errors, fields, fmt, readonly):
     parsed, issues = {}, []
     if has_extra_columns(values, errors, len(fields)):
-        issues.append({"row": number, "field": "columns", "code": "invalid_input", "message": "这一行的列数比表头多，多出来的内容没有导入。请删掉多余的列。"})
+        issues.append(
+            {
+                "row": number,
+                "field": "columns",
+                "code": "invalid_input",
+                "message": "这一行的列数比表头多，多出来的内容没有导入。请删掉多余的列。",
+            }
+        )
     for index, field in enumerate(fields):
         if field is None:
             continue
@@ -112,14 +126,17 @@ def read_resource_file(kind, content, fmt):
         header = next(source, None)
         if header is None or header[2]:
             raise file_error("文件第一行不是表头，没有导入。请照模板补上表头行。", field="headers")
-        fields = match_headers(header[1], header_fields(kind), {key: column_label(kind, key) for key in REQUIRED[kind]},
-                               error=file_error)
+        fields = match_headers(
+            header[1], header_fields(kind), {key: column_label(kind, key) for key in REQUIRED[kind]}, error=file_error
+        )
         rows = []
         for number, values, errors in source:
             if not errors and all(value is None or value == "" for value in values):
                 continue
             if len(rows) == IMPORT_ROW_LIMIT:
-                raise file_error("一次最多导入 2000 行，这个文件超了，一行都没有导入。请拆成几个小文件分次上传。", number)
+                raise file_error(
+                    "一次最多导入 2000 行，这个文件超了，一行都没有导入。请拆成几个小文件分次上传。", number
+                )
             rows.append(_parse(kind, number, values, errors, fields, fmt, READONLY[kind]))
         return rows, extra_sheet_notice(state["sheets"])
     finally:

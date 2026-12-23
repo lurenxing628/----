@@ -59,27 +59,29 @@ class WorkbenchBatchMaterialService:
             if row["requirement_id"] in requirement_ids:
                 arrivals[row["requirement_id"]].append({key: row[key] for key in ("arrival_date", "quantity")})
         old: Dict[str, Dict[str, Any]] = {
-            material_row_key(ref, row["id"]): dict(row, operation_id=bindings.get(row["id"]), arrivals=arrivals[row["id"]])
+            material_row_key(ref, row["id"]): dict(
+                row, operation_id=bindings.get(row["id"]), arrivals=arrivals[row["id"]]
+            )
             for row in sorted(requirements, key=lambda row: row["id"])
         }
         if set(payload["removed_keys"]) - set(old):
             raise WorkbenchCommandRejected("stale_write", "要移除的物料需求已变化，请刷新后重新核对。")
-        final: Dict[str, Dict[str, Any]] = {key: dict(row) for key, row in old.items() if key not in payload["removed_keys"]}
+        final: Dict[str, Dict[str, Any]] = {
+            key: dict(row) for key, row in old.items() if key not in payload["removed_keys"]
+        }
         materials = {row["material_id"]: row for row in facts["Materials"]}
         operation_refs = facts["operation_refs"]
-        ops_by_ref = {
-            operation_refs[row["id"]]: row
-            for row in facts["BatchOperations"]
-        }
+        ops_by_ref = {operation_refs[row["id"]]: row for row in facts["BatchOperations"]}
         for index, item in enumerate(payload["rows"]):
             key = item["row_key"]
-            final[key or "new:" + str(index)] = self._material_row(scope, index, item, key, old, materials, batch, ops_by_ref)
+            final[key or "new:" + str(index)] = self._material_row(
+                scope, index, item, key, old, materials, batch, ops_by_ref
+            )
         for row in final.values():
             if "arrival_entries" not in row:
                 # 存量未覆盖的到料日期在此单次核对（含齐套日之后的）。
                 row["arrival_entries"] = [
-                    (arrival_day(entry["arrival_date"]), Decimal(str(entry["quantity"])))
-                    for entry in row["arrivals"]
+                    (arrival_day(entry["arrival_date"]), Decimal(str(entry["quantity"]))) for entry in row["arrivals"]
                 ]
         return old, final
 
@@ -109,9 +111,7 @@ class WorkbenchBatchMaterialService:
             "available_qty": item["available_quantity"],
         }
         if has_submitted_arrivals or not key:
-            result["arrival_entries"] = [
-                (entry["arrival_date"], Decimal(str(entry["quantity"]))) for entry in arrivals
-            ]
+            result["arrival_entries"] = [(entry["arrival_date"], Decimal(str(entry["quantity"]))) for entry in arrivals]
         return result
 
     @staticmethod
@@ -131,7 +131,9 @@ class WorkbenchBatchMaterialService:
         batch = scope.batch(ref)
         old, final = self._proposed(scope, ref, payload, batch, facts)
         if repeated_material_positions((row["material_id"], row["operation_id"]) for row in final.values()):
-            raise WorkbenchCommandRejected("constraint_conflict", "同一物料在同一道用料工序只能保留一条需求，请合并后再保存。")
+            raise WorkbenchCommandRejected(
+                "constraint_conflict", "同一物料在同一道用料工序只能保留一条需求，请合并后再保存。"
+            )
         ready = reduce_material_readiness(final.values(), facts["material_day"])
         changed = bool(payload["removed_keys"])
         for key in payload["removed_keys"]:
@@ -143,8 +145,15 @@ class WorkbenchBatchMaterialService:
         if ready != batch["ready_status"]:
             self.batches.update(batch["batch_id"], {"ready_status": ready})
             changed = True
-        return WorkbenchCommandOutcome("committed" if changed else "unchanged", {
-            "entity_ref": ref, "business_code": batch["batch_id"], "material_count": len(final), "ready_status": ready})
+        return WorkbenchCommandOutcome(
+            "committed" if changed else "unchanged",
+            {
+                "entity_ref": ref,
+                "business_code": batch["batch_id"],
+                "material_count": len(final),
+                "ready_status": ready,
+            },
+        )
 
     def _save_requirements(self, batch, old, final, touched):
         changed = False
@@ -158,7 +167,10 @@ class WorkbenchBatchMaterialService:
         batch_qty = batch["quantity"]
         if row["id"] is None:
             row["id"] = self.repo.add(
-                batch["batch_id"], row["material_id"], **fields, reviewed_batch_quantity=batch_qty,
+                batch["batch_id"],
+                row["material_id"],
+                **fields,
+                reviewed_batch_quantity=batch_qty,
                 quantity_review_required=0,
             )
             if row["operation_id"] is not None:

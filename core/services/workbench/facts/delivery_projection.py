@@ -76,31 +76,59 @@ from .project_frame import ProjectFrame
 DELIVERY_SOURCES = frozenset(("planned", "completed_actual", "closed_out_actual"))
 
 # 交期、完成状态、交付来源、判定、汇总状态的线上码与公开值一一对应。
-_DUE_KINDS = {DueState.SPECIFIED.value: DLV_DUE_SPECIFIED, DueState.UNSPECIFIED.value: DLV_DUE_UNSPECIFIED,
-              DueState.INVALID.value: DLV_DUE_INVALID}
-_COMPLETIONS = {DLV_COMPLETION_COMPLETE: DeliveryCompletionState.COMPLETE.value,
-                DLV_COMPLETION_DEFERRED: DeliveryCompletionState.DEFERRED.value,
-                DLV_COMPLETION_INCOMPLETE: DeliveryCompletionState.INCOMPLETE.value,
-                DLV_COMPLETION_UNKNOWN: DeliveryCompletionState.UNKNOWN.value}
+_DUE_KINDS = {
+    DueState.SPECIFIED.value: DLV_DUE_SPECIFIED,
+    DueState.UNSPECIFIED.value: DLV_DUE_UNSPECIFIED,
+    DueState.INVALID.value: DLV_DUE_INVALID,
+}
+_COMPLETIONS = {
+    DLV_COMPLETION_COMPLETE: DeliveryCompletionState.COMPLETE.value,
+    DLV_COMPLETION_DEFERRED: DeliveryCompletionState.DEFERRED.value,
+    DLV_COMPLETION_INCOMPLETE: DeliveryCompletionState.INCOMPLETE.value,
+    DLV_COMPLETION_UNKNOWN: DeliveryCompletionState.UNKNOWN.value,
+}
 _COMPLETION_CODES = {value: code for code, value in _COMPLETIONS.items()}
-_SOURCES = {DLV_SOURCE_PLANNED: "planned", DLV_SOURCE_COMPLETED_ACTUAL: "completed_actual",
-            DLV_SOURCE_CLOSED_OUT_ACTUAL: "closed_out_actual"}
+_SOURCES = {
+    DLV_SOURCE_PLANNED: "planned",
+    DLV_SOURCE_COMPLETED_ACTUAL: "completed_actual",
+    DLV_SOURCE_CLOSED_OUT_ACTUAL: "closed_out_actual",
+}
 _SOURCE_CODES = {value: code for code, value in _SOURCES.items()}
-_RISKS = {DLV_RISK_ON_TIME: DeliveryRisk.ON_TIME.value, DLV_RISK_OVERDUE: DeliveryRisk.OVERDUE.value,
-          DLV_RISK_UNKNOWN: DeliveryRisk.UNKNOWN.value, DLV_RISK_NOT_APPLICABLE: DeliveryRisk.NOT_APPLICABLE.value}
+_RISKS = {
+    DLV_RISK_ON_TIME: DeliveryRisk.ON_TIME.value,
+    DLV_RISK_OVERDUE: DeliveryRisk.OVERDUE.value,
+    DLV_RISK_UNKNOWN: DeliveryRisk.UNKNOWN.value,
+    DLV_RISK_NOT_APPLICABLE: DeliveryRisk.NOT_APPLICABLE.value,
+}
 _KNOWN_RISKS = frozenset((DeliveryRisk.ON_TIME.value, DeliveryRisk.OVERDUE.value))
-_SUMMARY_STATES = {DLV_SUMMARY_NOT_APPLICABLE: "not_applicable", DLV_SUMMARY_COMPLETE: "complete",
-                   DLV_SUMMARY_PARTIAL: "partial", DLV_SUMMARY_UNAVAILABLE: "unavailable"}
+_SUMMARY_STATES = {
+    DLV_SUMMARY_NOT_APPLICABLE: "not_applicable",
+    DLV_SUMMARY_COMPLETE: "complete",
+    DLV_SUMMARY_PARTIAL: "partial",
+    DLV_SUMMARY_UNAVAILABLE: "unavailable",
+}
 # 原因位与变化种类位按位从低到高解码，变化种类的次序就是公开列表的次序。
-_REASONS = ((DLV_REASON_OPERATIONS_UNSCHEDULED, "operations_unscheduled"),
-            (DLV_REASON_MATERIAL_DEFERRED, "material_deferred"),
-            (DLV_REASON_SAVED_PLAN_INCOMPLETE, "saved_plan_incomplete"))
-_CHANGES = ((DLV_CHANGE_EARLIER, "earlier"), (DLV_CHANGE_LATER, "later"), (DLV_CHANGE_NEW_OVERDUE, "new_overdue"),
-            (DLV_CHANGE_RELIEVED_OVERDUE, "relieved_overdue"), (DLV_CHANGE_COMPLETION_IMPROVED, "completion_improved"),
-            (DLV_CHANGE_COMPLETION_WORSENED, "completion_worsened"), (DLV_CHANGE_UNCHANGED, "unchanged"),
-            (DLV_CHANGE_UNKNOWN, "unknown"))
-_OVERDUE_LABELS = {DLV_OVERDUE_ACTUAL: "实际超期", DLV_OVERDUE_PLANNED: "预计超期",
-                   DLV_OVERDUE_INVALID_DUE: "交期写法异常", DLV_OVERDUE_UNSCHEDULED: "未排程超期"}
+_REASONS = (
+    (DLV_REASON_OPERATIONS_UNSCHEDULED, "operations_unscheduled"),
+    (DLV_REASON_MATERIAL_DEFERRED, "material_deferred"),
+    (DLV_REASON_SAVED_PLAN_INCOMPLETE, "saved_plan_incomplete"),
+)
+_CHANGES = (
+    (DLV_CHANGE_EARLIER, "earlier"),
+    (DLV_CHANGE_LATER, "later"),
+    (DLV_CHANGE_NEW_OVERDUE, "new_overdue"),
+    (DLV_CHANGE_RELIEVED_OVERDUE, "relieved_overdue"),
+    (DLV_CHANGE_COMPLETION_IMPROVED, "completion_improved"),
+    (DLV_CHANGE_COMPLETION_WORSENED, "completion_worsened"),
+    (DLV_CHANGE_UNCHANGED, "unchanged"),
+    (DLV_CHANGE_UNKNOWN, "unknown"),
+)
+_OVERDUE_LABELS = {
+    DLV_OVERDUE_ACTUAL: "实际超期",
+    DLV_OVERDUE_PLANNED: "预计超期",
+    DLV_OVERDUE_INVALID_DUE: "交期写法异常",
+    DLV_OVERDUE_UNSCHEDULED: "未排程超期",
+}
 _FINISHED_BUCKETS = frozenset((DLV_OVERDUE_ACTUAL, DLV_OVERDUE_PLANNED))
 # 一个空汇总组的内核结果：没有可评估的批次，各计数为 0（``test_delivery_kernel_contract`` 核对它与内核一致）。
 _EMPTY_SUMMARY = DlvSummaryRow(DLV_SUMMARY_NOT_APPLICABLE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
@@ -196,23 +224,49 @@ class DeliveryRequest:
         for task in item.tasks:
             finishes[position[task.operation_ref]] = task.finish_us
         for ref, finish in zip(refs, finishes):
-            self._operations.append(DlvOperationInputRow(
-                finish is not None, ref in item.closed_out_operation_refs, ref in deferred_operation_refs,
-                ref in item.actual_operation_refs, 0 if finish is None else finish,
-            ))
+            self._operations.append(
+                DlvOperationInputRow(
+                    finish is not None,
+                    ref in item.closed_out_operation_refs,
+                    ref in deferred_operation_refs,
+                    ref in item.actual_operation_refs,
+                    0 if finish is None else finish,
+                )
+            )
         return self._add(
-            DlvBatchInputRow(DLV_BATCH_COVERAGE, _DUE_KINDS[item.due[2]], bool(item.batch_issues), item.incomplete,
-                             0, 0, False, _deadline_us(item.due), 0, len(refs)),
+            DlvBatchInputRow(
+                DLV_BATCH_COVERAGE,
+                _DUE_KINDS[item.due[2]],
+                bool(item.batch_issues),
+                item.incomplete,
+                0,
+                0,
+                False,
+                _deadline_us(item.due),
+                0,
+                len(refs),
+            ),
             _Head(item.batch, item.due, item.batch_ref, len(refs), item.batch_issues, True),
         )
 
-    def unbased(self, batch: Mapping[str, Any], due: DueDateRecord, batch_ref: str,
-                operation_refs: AbstractSet[str]) -> int:
+    def unbased(
+        self, batch: Mapping[str, Any], due: DueDateRecord, batch_ref: str, operation_refs: AbstractSet[str]
+    ) -> int:
         """A batch with no admission baseline: nothing is arranged against it, so its completion and finish are
         unknown; ``due`` is the batch head's due date as its admitter parsed it once."""
         return self._add(
-            DlvBatchInputRow(DLV_BATCH_SETTLED, _DUE_KINDS[due[2]], False, False, DLV_COMPLETION_UNKNOWN,
-                             DLV_SOURCE_PLANNED, False, _deadline_us(due), 0, 0),
+            DlvBatchInputRow(
+                DLV_BATCH_SETTLED,
+                _DUE_KINDS[due[2]],
+                False,
+                False,
+                DLV_COMPLETION_UNKNOWN,
+                DLV_SOURCE_PLANNED,
+                False,
+                _deadline_us(due),
+                0,
+                0,
+            ),
             _Head(batch, due, batch_ref, len(operation_refs), ("no_admission_baseline",), False),
         )
 
@@ -221,11 +275,20 @@ class DeliveryRequest:
         from its stored texts once here and judged again under the same rule."""
         finish = row["planned_finish"] if row["planned_finish"] is not None else row["partial_planned_finish"]
         finish_us, deadline_us = _instant_us(finish), _instant_us(row["delivery_deadline_exclusive"])
-        return self._add(DlvBatchInputRow(
-            DLV_BATCH_SETTLED, _DUE_KINDS[row["due_state"]], False, False, _COMPLETION_CODES[row["completion_state"]],
-            _SOURCE_CODES[row["delivery_source"]], finish_us is not None, 0 if deadline_us is None else deadline_us,
-            0 if finish_us is None else finish_us, 0,
-        ))
+        return self._add(
+            DlvBatchInputRow(
+                DLV_BATCH_SETTLED,
+                _DUE_KINDS[row["due_state"]],
+                False,
+                False,
+                _COMPLETION_CODES[row["completion_state"]],
+                _SOURCE_CODES[row["delivery_source"]],
+                finish_us is not None,
+                0 if deadline_us is None else deadline_us,
+                0 if finish_us is None else finish_us,
+                0,
+            )
+        )
 
     def overdue_report(self, rows: Sequence[Mapping[str, Any]], *, as_of: datetime) -> None:
         """The overdue report's base rows (``list_overdue_base_rows``) in report order, judged at ``as_of``: a row with
@@ -235,12 +298,20 @@ class DeliveryRequest:
         for row in rows:
             due = parse_stored_due_date(row["due_date"])
             finish_us = row["finish_us"]
-            index = self._add(DlvBatchInputRow(
-                DLV_BATCH_SETTLED, _DUE_KINDS[due[2]], False, False,
-                DLV_COMPLETION_COMPLETE if finish_us is not None else DLV_COMPLETION_INCOMPLETE,
-                DLV_SOURCE_COMPLETED_ACTUAL if row["finish_basis"] == "actual" else DLV_SOURCE_PLANNED,
-                finish_us is not None, _deadline_us(due), 0 if finish_us is None else finish_us, 0,
-            ))
+            index = self._add(
+                DlvBatchInputRow(
+                    DLV_BATCH_SETTLED,
+                    _DUE_KINDS[due[2]],
+                    False,
+                    False,
+                    DLV_COMPLETION_COMPLETE if finish_us is not None else DLV_COMPLETION_INCOMPLETE,
+                    DLV_SOURCE_COMPLETED_ACTUAL if row["finish_basis"] == "actual" else DLV_SOURCE_PLANNED,
+                    finish_us is not None,
+                    _deadline_us(due),
+                    0 if finish_us is None else finish_us,
+                    0,
+                )
+            )
             self._overdue.append(index)
             self._report_rows[index] = row
 
@@ -275,8 +346,9 @@ class DeliveryRequest:
         this request contributed to; a request without a batch reads nothing of it."""
         if not self._batches:
             return self._unsent()
-        return self._projected(response.dlv_verdicts, response.dlv_summaries, response.dlv_pair_deltas,
-                               response.dlv_overdue_items)
+        return self._projected(
+            response.dlv_verdicts, response.dlv_summaries, response.dlv_pair_deltas, response.dlv_overdue_items
+        )
 
     def project(self) -> DeliveryProjection:
         """``contribute`` and ``decode`` in a kernel frame of this request's own, outside any SQLite transaction; a
@@ -292,8 +364,13 @@ class DeliveryRequest:
 
     def _projected(self, verdicts, summaries, pair_deltas, overdue_items) -> DeliveryProjection:
         return DeliveryProjection(
-            heads=self._heads, group_sizes=[len(group) for group in self._groups], report_rows=self._report_rows,
-            as_of_text=self._as_of_text, verdicts=verdicts, summaries=summaries, pair_deltas=pair_deltas,
+            heads=self._heads,
+            group_sizes=[len(group) for group in self._groups],
+            report_rows=self._report_rows,
+            as_of_text=self._as_of_text,
+            verdicts=verdicts,
+            summaries=summaries,
+            pair_deltas=pair_deltas,
             overdue_items=overdue_items,
         )
 
@@ -327,9 +404,11 @@ class DeliveryProjection:
         (negative when overdue), both None while ``after`` has no whole-batch finish against a specified due date."""
         verdict = self.verdicts[after]
         known = _RISKS[verdict.risk] in _KNOWN_RISKS
-        return {"comparison": None if pair is None else _comparison(self.pair_deltas[pair]),
-                "target_delay_us": verdict.delay_us if known else None,
-                "slack_us": verdict.slack_us if known else None}
+        return {
+            "comparison": None if pair is None else _comparison(self.pair_deltas[pair]),
+            "target_delay_us": verdict.delay_us if known else None,
+            "slack_us": verdict.slack_us if known else None,
+        }
 
     def overdue_report_entries(self) -> List[Tuple[Dict[str, Any], int, int]]:
         """Each overdue report row paired with its exact kernel ``(bucket, delay_us)``."""
@@ -339,22 +418,24 @@ class DeliveryProjection:
             finish_us = row["finish_us"]
             finish_text = format_local_datetime(us_to_datetime(finish_us)) if finish_us is not None else None
             delayed = item.bucket != DLV_OVERDUE_INVALID_DUE
-            entries.append((
-                {
-                    "bucket_label": _OVERDUE_LABELS[item.bucket],
-                    "as_of_time": finish_text if item.bucket in _FINISHED_BUCKETS else self.as_of_text,
-                    "batch_id": row["batch_id"],
-                    "part_no": row["part_no"],
-                    "part_name": row["part_name"],
-                    "quantity": row["quantity"],
-                    "due_date": row["due_date"],
-                    "finish_time": finish_text,
-                    "delay_hours": rounded_hours(item.delay_us, ndigits=2) if delayed else None,
-                    "delay_days": rounded_days(item.delay_us, ndigits=2) if delayed else None,
-                },
-                item.bucket,
-                item.delay_us if delayed else 0,
-            ))
+            entries.append(
+                (
+                    {
+                        "bucket_label": _OVERDUE_LABELS[item.bucket],
+                        "as_of_time": finish_text if item.bucket in _FINISHED_BUCKETS else self.as_of_text,
+                        "batch_id": row["batch_id"],
+                        "part_no": row["part_no"],
+                        "part_name": row["part_name"],
+                        "quantity": row["quantity"],
+                        "due_date": row["due_date"],
+                        "finish_time": finish_text,
+                        "delay_hours": rounded_hours(item.delay_us, ndigits=2) if delayed else None,
+                        "delay_days": rounded_days(item.delay_us, ndigits=2) if delayed else None,
+                    },
+                    item.bucket,
+                    item.delay_us if delayed else 0,
+                )
+            )
         return entries
 
 
@@ -374,24 +455,34 @@ def _delivery_row(head: _Head, verdict: DlvVerdictRow) -> Dict[str, Any]:
     known = risk in _KNOWN_RISKS
     finish = us_to_iso(verdict.finish_us) if verdict.has_finish else None
     based = head.based
-    return {"batch_ref": head.batch_ref, "batch_id": head.batch["batch_id"], "part_no": head.batch["part_no"],
-            "part_label": part_label, "priority": head.batch["priority"], "quantity": head.batch["quantity"],
-            "schedule_complete": complete, "operation_count": head.operation_count,
-            "scheduled_operation_count": verdict.scheduled_count if based else None,
-            "unscheduled_operation_count": verdict.unscheduled_count if based else None,
-            "completion_state": state,
-            "deferred_operation_count": verdict.deferred_count if based else None,
-            "ordinary_unscheduled_operation_count": verdict.ordinary_unscheduled_count if based else None,
-            "planned_finish": finish if complete else None,
-            "partial_planned_finish": None if complete else finish,
-            "risk": risk,
-            "is_overdue": risk == DeliveryRisk.OVERDUE.value if known else None,
-            "delay_hours": us_to_hours(verdict.delay_us) if known else None,
-            "delay_days": us_to_days(verdict.delay_us) if known else None,
-            "due_date": due_date, "due_state": due_state, "due_issue": due_issue,
-            "delivery_deadline_exclusive": deadline.isoformat(timespec="seconds") if deadline else None,
-            "completeness": ("incomplete" if state == DeliveryCompletionState.DEFERRED.value else state),
-            "delivery_source": _SOURCES[verdict.source], "issues": sorted(set(reasons))}
+    return {
+        "batch_ref": head.batch_ref,
+        "batch_id": head.batch["batch_id"],
+        "part_no": head.batch["part_no"],
+        "part_label": part_label,
+        "priority": head.batch["priority"],
+        "quantity": head.batch["quantity"],
+        "schedule_complete": complete,
+        "operation_count": head.operation_count,
+        "scheduled_operation_count": verdict.scheduled_count if based else None,
+        "unscheduled_operation_count": verdict.unscheduled_count if based else None,
+        "completion_state": state,
+        "deferred_operation_count": verdict.deferred_count if based else None,
+        "ordinary_unscheduled_operation_count": verdict.ordinary_unscheduled_count if based else None,
+        "planned_finish": finish if complete else None,
+        "partial_planned_finish": None if complete else finish,
+        "risk": risk,
+        "is_overdue": risk == DeliveryRisk.OVERDUE.value if known else None,
+        "delay_hours": us_to_hours(verdict.delay_us) if known else None,
+        "delay_days": us_to_days(verdict.delay_us) if known else None,
+        "due_date": due_date,
+        "due_state": due_state,
+        "due_issue": due_issue,
+        "delivery_deadline_exclusive": deadline.isoformat(timespec="seconds") if deadline else None,
+        "completeness": ("incomplete" if state == DeliveryCompletionState.DEFERRED.value else state),
+        "delivery_source": _SOURCES[verdict.source],
+        "issues": sorted(set(reasons)),
+    }
 
 
 def _summary(row: DlvSummaryRow, batch_count: int) -> Dict[str, Any]:
@@ -400,22 +491,30 @@ def _summary(row: DlvSummaryRow, batch_count: int) -> Dict[str, Any]:
     state = _SUMMARY_STATES[row.state]
     complete = state == "complete"
     tardiness = us_to_hours(row.tardiness_us)
-    return {"state": state, "batch_count": batch_count, "due_eligible_count": row.eligible_count,
-            "excluded_due_count": row.excluded_count, "invalid_due_count": row.invalid_count,
-            "due_evaluation_count": row.evaluation_count, "known_due_count": row.known_count,
-            "unknown_due_count": row.unknown_count, "unknown_count": row.unknown_count,
-            "overdue_count": row.known_overdue_count if complete else None,
-            "known_overdue_count": row.known_overdue_count,
-            "total_tardiness_hours": tardiness if complete else None,
-            "known_tardiness_hours": tardiness if row.evaluation_count else None,
-            "total_tardiness_us": row.tardiness_us if complete else None,
-            "known_tardiness_us": row.tardiness_us if row.evaluation_count else None,
-            "on_time_count": row.known_on_time_count if complete else None,
-            "known_on_time_count": row.known_on_time_count,
-            "complete_batch_count": row.complete_count, "incomplete_batch_count": row.incomplete_count,
-            "closed_out_batch_count": row.closed_out_count,
-            "completed_actual_batch_count": row.completed_actual_count,
-            "deferred_batch_count": row.deferred_count}
+    return {
+        "state": state,
+        "batch_count": batch_count,
+        "due_eligible_count": row.eligible_count,
+        "excluded_due_count": row.excluded_count,
+        "invalid_due_count": row.invalid_count,
+        "due_evaluation_count": row.evaluation_count,
+        "known_due_count": row.known_count,
+        "unknown_due_count": row.unknown_count,
+        "unknown_count": row.unknown_count,
+        "overdue_count": row.known_overdue_count if complete else None,
+        "known_overdue_count": row.known_overdue_count,
+        "total_tardiness_hours": tardiness if complete else None,
+        "known_tardiness_hours": tardiness if row.evaluation_count else None,
+        "total_tardiness_us": row.tardiness_us if complete else None,
+        "known_tardiness_us": row.tardiness_us if row.evaluation_count else None,
+        "on_time_count": row.known_on_time_count if complete else None,
+        "known_on_time_count": row.known_on_time_count,
+        "complete_batch_count": row.complete_count,
+        "incomplete_batch_count": row.incomplete_count,
+        "closed_out_batch_count": row.closed_out_count,
+        "completed_actual_batch_count": row.completed_actual_count,
+        "deferred_batch_count": row.deferred_count,
+    }
 
 
 def _comparison(delta: DlvPairDeltaRow) -> Tuple[bool, Dict[str, Any]]:

@@ -65,7 +65,9 @@ def test_admission_refuses_execution_facts_over_the_stored_read_limit(job_case, 
     first = case.accept(key="run-request-execution-limit-01")
     archive_bytes, execution_bytes = case.conn.execute(
         "SELECT length(CAST(conditions_archive_json AS BLOB)), length(CAST(execution_json AS BLOB)) "
-        "FROM WorkbenchRunJobs WHERE run_ref=?", (first["run_ref"],)).fetchone()
+        "FROM WorkbenchRunJobs WHERE run_ref=?",
+        (first["run_ref"],),
+    ).fetchone()
     assert execution_bytes > archive_bytes + 1000
     monkeypatch.setattr(jobs_module, "MAX_FACT_BYTES", (archive_bytes + execution_bytes) // 2)
     with pytest.raises(WorkbenchCommandRejected) as rejected:
@@ -98,33 +100,80 @@ def test_archived_compute_reads_stored_date_text(job_case, solve_host):
     assert prepared.result_body.state == "complete"
 
 
-_SELECTION_KEYS = {"primary_objective", "target_objectives", "selected_candidate_ref", "objective_winners",
-                   "objective_winner_reasons", "objective_field_order", "selected_score", "reason_code",
-                   "scoring_scope", "evidence_state", "strategy_cards"}
-_PROCESS_KEYS = {"version", "primary_objective", "target_objectives", "search_depth_tier", "elapsed_ms", "stop_reason",
-                 "budget_decodes", "consumed_decodes", "reused_decodes", "first_complete_seq", "targets", "scopes"}
-_PROCESS_TARGET_KEYS = {"objective_status", "allotted_decodes", "consumed_decodes", "first_improvement_seq",
-                        "last_improvement_seq", "winner_reason_code", "event_total_count", "field_order", "stages",
-                        "points"}
+_SELECTION_KEYS = {
+    "primary_objective",
+    "target_objectives",
+    "selected_candidate_ref",
+    "objective_winners",
+    "objective_winner_reasons",
+    "objective_field_order",
+    "selected_score",
+    "reason_code",
+    "scoring_scope",
+    "evidence_state",
+    "strategy_cards",
+}
+_PROCESS_KEYS = {
+    "version",
+    "primary_objective",
+    "target_objectives",
+    "search_depth_tier",
+    "elapsed_ms",
+    "stop_reason",
+    "budget_decodes",
+    "consumed_decodes",
+    "reused_decodes",
+    "first_complete_seq",
+    "targets",
+    "scopes",
+}
+_PROCESS_TARGET_KEYS = {
+    "objective_status",
+    "allotted_decodes",
+    "consumed_decodes",
+    "first_improvement_seq",
+    "last_improvement_seq",
+    "winner_reason_code",
+    "event_total_count",
+    "field_order",
+    "stages",
+    "points",
+}
 
 
 def test_real_solve_persists_candidates_receipt_read_models_and_impacts(job_case):
     """真实排产端到端：受理后 worker 经真实求解宿主一帧求解，候选工件、回执、读模型表头与过程、影响账单逐层按保存键表落库。
     手选新批次 B2，已发布的 B1 作为正式计划在用底盘自动带入，所以走三张策略卡。"""
     case = job_case
-    publish_official_plan(case.conn, 1, [{"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
-                                          "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T08:45:00"}])
+    publish_official_plan(
+        case.conn,
+        1,
+        [
+            {
+                "op_id": case.op_id,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T08:00:00",
+                "end_time": "2026-09-09T08:45:00",
+            }
+        ],
+    )
     case.batch("B2")
     case.operation("B2", seq=1)
     case.conn.commit()
     accepted = case.accept(key="real-solve-end-to-end-01", settings=case.settings("B2"))
     out = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
-        accepted["run_ref"], admit_claim=nullcontext(True))
+        accepted["run_ref"], admit_claim=nullcontext(True)
+    )
     assert out["state"] in ("complete", "partial"), out
     run_ref = accepted["run_ref"]
 
-    artifacts = {ref: json.loads(text) for ref, text in case.conn.execute(
-        "SELECT candidate_ref, artifact_json FROM WorkbenchRunCandidates WHERE run_ref=?", (run_ref,))}
+    artifacts = {
+        ref: json.loads(text)
+        for ref, text in case.conn.execute(
+            "SELECT candidate_ref, artifact_json FROM WorkbenchRunCandidates WHERE run_ref=?", (run_ref,)
+        )
+    }
     assert artifacts
     for artifact in artifacts.values():
         assert admit_artifact(artifact) is artifact
@@ -141,25 +190,38 @@ def test_real_solve_persists_candidates_receipt_read_models_and_impacts(job_case
         assert set(artifact["origin"]) == set(ORIGIN_FIELDS)
         assert type(artifact["first_found_seq"]) is int and artifact["first_found_seq"] > 0
 
-    receipt = json.loads(case.conn.execute(
-        "SELECT result_json FROM WorkbenchRunReceipts WHERE run_ref=?", (run_ref,)).fetchone()[0])
+    receipt = json.loads(
+        case.conn.execute("SELECT result_json FROM WorkbenchRunReceipts WHERE run_ref=?", (run_ref,)).fetchone()[0]
+    )
     assert set(receipt) == {"result_persisted", "state", "error", "candidates", "selection", "operation_effort"}
     assert {row["candidate_ref"] for row in receipt["candidates"]} == set(artifacts)
     selection = receipt["selection"]
     assert set(selection) == _SELECTION_KEYS
     assert selection["selected_candidate_ref"] in artifacts
     cards = selection["strategy_cards"]
-    assert set(cards) == {"insert_only", "rush_minimal_shift", "global_reoptimize", "default_comparison",
-                          "primary_winner_relation"}
+    assert set(cards) == {
+        "insert_only",
+        "rush_minimal_shift",
+        "global_reoptimize",
+        "default_comparison",
+        "primary_winner_relation",
+    }
     assert set(cards["insert_only"]) == {"available", "reason", "conflicts"}
-    assert set(cards["rush_minimal_shift"]) == {"available", "cut_status", "unmet_rush_batch_ids",
-                                                "unknown_rush_batch_ids", "machine_change_count", "reused_from_role",
-                                                "failure_reason"}
+    assert set(cards["rush_minimal_shift"]) == {
+        "available",
+        "cut_status",
+        "unmet_rush_batch_ids",
+        "unknown_rush_batch_ids",
+        "machine_change_count",
+        "reused_from_role",
+        "failure_reason",
+    }
     assert set(cards["global_reoptimize"]) == {"reused_from_role", "reused_label"}
     assert set(cards["default_comparison"]) == {"comparison_mode", "reference_candidate_ref"}
 
     header_json, process_json = case.conn.execute(
-        "SELECT header_json, process_json FROM WorkbenchRunDecisionReadModels WHERE run_ref=?", (run_ref,)).fetchone()
+        "SELECT header_json, process_json FROM WorkbenchRunDecisionReadModels WHERE run_ref=?", (run_ref,)
+    ).fetchone()
     header, process = json.loads(header_json), json.loads(process_json)
     assert header["selection"] == selection and header["state"] == out["state"]
     assert set(process) == _PROCESS_KEYS
@@ -178,11 +240,20 @@ def test_real_solve_persists_candidates_receipt_read_models_and_impacts(job_case
     assert stages
     assert all(set(stage) == {"phase", "first_seq", "last_seq", "decodes", "improvements"} for stage in stages)
     for scope in process["scopes"].values():
-        assert set(scope) == {"objective_scope", "components_known", "is_complete", "scheduled_operation_refs",
-                              "complete_batch_refs"}
+        assert set(scope) == {
+            "objective_scope",
+            "components_known",
+            "is_complete",
+            "scheduled_operation_refs",
+            "complete_batch_refs",
+        }
 
-    impact_targets = {ref for (ref,) in case.conn.execute(
-        "SELECT DISTINCT target_ref FROM WorkbenchPlanImpacts WHERE target_kind='run_candidate'")}
+    impact_targets = {
+        ref
+        for (ref,) in case.conn.execute(
+            "SELECT DISTINCT target_ref FROM WorkbenchPlanImpacts WHERE target_kind='run_candidate'"
+        )
+    }
     assert impact_targets == set(artifacts)
 
 
@@ -194,8 +265,19 @@ def test_admission_prepares_outside_the_lock_and_replays_the_committed_receipt(j
 
     case = job_case
     # 有一版正式计划：受理照常读它的版本归档（批次头、待料工序与撤出登记），这些版本表同样只读活跃闭包。
-    publish_official_plan(case.conn, 1, [{"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
-                                          "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T08:45:00"}])
+    publish_official_plan(
+        case.conn,
+        1,
+        [
+            {
+                "op_id": case.op_id,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T08:00:00",
+                "end_time": "2026-09-09T08:45:00",
+            }
+        ],
+    )
     case.conn.commit()
     ref, token = case.intent()
     input_checks = []
@@ -216,16 +298,23 @@ def test_admission_prepares_outside_the_lock_and_replays_the_committed_receipt(j
 
     monkeypatch.setattr(MaterialReadiness, "__init__", materials_once)
     capture_table = WorkbenchPreflightFactsRepository.capture_table
+
     def capture_once(repo, name):
         table_reads[name] += 1
         return capture_table(repo, name)
+
     monkeypatch.setattr(WorkbenchPreflightFactsRepository, "capture_table", capture_once)
-    for module, name in ((jobs, "GenerationFacts"), (preflight_facts, "build_schedule_config_snapshot"),
-                         (execution_ledger_adapter, "current_execution_plan")):
+    for module, name in (
+        (jobs, "GenerationFacts"),
+        (preflight_facts, "build_schedule_config_snapshot"),
+        (execution_ledger_adapter, "current_execution_plan"),
+    ):
         original = getattr(module, name)
+
         def prepared_once(*args, _name=name, _original=original, **kwargs):
             preparations[_name] += 1
             return _original(*args, **kwargs)
+
         monkeypatch.setattr(module, name, prepared_once)
     case.conn.set_trace_callback(statements.append)
     with ledger_plan_binds(monkeypatch) as recorded:
@@ -236,16 +325,25 @@ def test_admission_prepares_outside_the_lock_and_replays_the_committed_receipt(j
     # 受理的检查与准备都在写锁外做完：锁里查询只有命令框架的回执查询，写入只有 3 条业务写入和 1 条回执写入。
     # 触发器内的语句：SQLite 3.35 以“--”前缀回显，3.50 起改为把所属顶层 INSERT 再回显一遍；只折叠紧邻的同文
     # INSERT 回显，查询照原样计数。
-    traced = [sql for sql in statements[next(i for i, sql in enumerate(statements) if sql == "BEGIN IMMEDIATE"):]
-              if not sql.startswith("--")]
+    traced = [
+        sql
+        for sql in statements[next(i for i, sql in enumerate(statements) if sql == "BEGIN IMMEDIATE") :]
+        if not sql.startswith("--")
+    ]
     locked = [
-        sql for index, sql in enumerate(traced)
+        sql
+        for index, sql in enumerate(traced)
         if index == 0 or not (sql.startswith("INSERT") and sql == traced[index - 1])
     ]
     assert [sql.split(" FROM ")[1].split()[0] for sql in locked if sql.startswith("SELECT")] == [
-        "WorkbenchCommandReceipts"]
+        "WorkbenchCommandReceipts"
+    ]
     assert [sql.split()[2].split("(")[0] for sql in locked if sql.startswith("INSERT")] == [
-        "WorkbenchRunJobs", "WorkbenchRunDecisionReadModels", "WorkbenchHistoryEntries", "WorkbenchCommandReceipts"]
+        "WorkbenchRunJobs",
+        "WorkbenchRunDecisionReadModels",
+        "WorkbenchHistoryEntries",
+        "WorkbenchCommandReceipts",
+    ]
     # 随历史增长的表只读活跃闭包，每张都走主键或索引查找（只扫传参的 json_each 虚表）。
     captured = {sql.split(' FROM "', 1)[1].split('"', 1)[0]: sql for sql in statements if sql.startswith("SELECT +")}
     for name in SCOPED_TABLE_PREDICATES:
@@ -256,9 +354,15 @@ def test_admission_prepares_outside_the_lock_and_replays_the_committed_receipt(j
     assert recorded.live_snapshots() == [[tuple(official)]]
     assert preparations == {"GenerationFacts": 1, "build_schedule_config_snapshot": 1}
     assert len(material_indexes) == 1
-    assert not any(sql.upper().startswith("SELECT") and "FROM WORKBENCHRUNJOBS" in sql.upper()
-                   and any(field in sql.upper() for field in ("REVISIONS_JSON", "CONDITIONS_ARCHIVE_JSON", "EXECUTION_JSON", "BASELINE_JSON"))
-                   for sql in statements)
+    assert not any(
+        sql.upper().startswith("SELECT")
+        and "FROM WORKBENCHRUNJOBS" in sql.upper()
+        and any(
+            field in sql.upper()
+            for field in ("REVISIONS_JSON", "CONDITIONS_ARCHIVE_JSON", "EXECUTION_JSON", "BASELINE_JSON")
+        )
+        for sql in statements
+    )
     assert set(accepted) == {"ok", "result", "run_ref", "receipt_ref", "replayed"}
     actual = service(case.conn).get(accepted["run_ref"])
     assert actual["scope_summary"]["run_options"]["search_depth_tier"] == "deep"
@@ -291,16 +395,23 @@ def test_admission_prepares_outside_the_lock_and_replays_the_committed_receipt(j
     budget_ref, budget_token = case.intent(dict(case.settings(), search_depth_tier="fast"))
     assert budget_ref != ref
     prepare_admission = jobs.WorkbenchRunService._prepare_admission
+
     def actual_budget(svc, admission, *args):
         prepared = admission.preflight
         assert prepared.config_snapshot.search_depth_tier == "deep"
         assert admission.business_input.config.search_depth_tier == prepared.run_options["search_depth_tier"] == "fast"
-        assert admission.business_input.config.graph_analysis_mode == prepared.run_options["graph_analysis_mode"] == "off"
+        assert (
+            admission.business_input.config.graph_analysis_mode == prepared.run_options["graph_analysis_mode"] == "off"
+        )
         return prepare_admission(svc, admission, *args)
+
     monkeypatch.setattr(jobs.WorkbenchRunService, "_prepare_admission", actual_budget)
     budget_run = service(case.conn).accept(budget_ref, budget_token, "run-request-00000003")
     assert service(case.conn).get(budget_run["run_ref"])["scope_summary"]["run_options"]["search_depth_tier"] == "fast"
-    assert case.conn.execute("SELECT config_value FROM ScheduleConfig WHERE config_key='search_depth_tier'").fetchone()[0] == "deep"
+    assert (
+        case.conn.execute("SELECT config_value FROM ScheduleConfig WHERE config_key='search_depth_tier'").fetchone()[0]
+        == "deep"
+    )
 
 
 def test_completion_writes_pre_encoded_results_and_repeat_returns_the_status_dto(job_case, monkeypatch, solve_host):
@@ -309,7 +420,10 @@ def test_completion_writes_pre_encoded_results_and_repeat_returns_the_status_dto
     captured_scope = service(case.conn).get(accepted["run_ref"])["scope_summary"]
     # 受理摘要：所选批次的全部工序与受理时的主目标（内部码只在 run_options 里，界面读它的中文名）。
     assert captured_scope["operation_count"] == 1
-    assert (captured_scope["run_options"]["primary_objective"], captured_scope["objective_label"]) == ("min_overdue", "最少超期")
+    assert (captured_scope["run_options"]["primary_objective"], captured_scope["objective_label"]) == (
+        "min_overdue",
+        "最少超期",
+    )
 
     # Completion and a repeated terminal execution share the same small status DTO.
     next_run = case.accept(key="run-request-status-0002")
@@ -321,16 +435,24 @@ def test_completion_writes_pre_encoded_results_and_repeat_returns_the_status_dto
             def authorize(action, table, column, database, trigger):
                 if action == sqlite3.SQLITE_READ:
                     observed.append((table, column))
-                    if table == "WorkbenchRunCandidateTasks" or (
-                            table == "WorkbenchRunJobs" and column in ("normalized_input_json", "revisions_json", "conditions_archive_json", "execution_json")) or (
-                            table == "WorkbenchRunReceipts" and column == "result_json"):
+                    if (
+                        table == "WorkbenchRunCandidateTasks"
+                        or (
+                            table == "WorkbenchRunJobs"
+                            and column
+                            in ("normalized_input_json", "revisions_json", "conditions_archive_json", "execution_json")
+                        )
+                        or (table == "WorkbenchRunReceipts" and column == "result_json")
+                    ):
                         return sqlite3.SQLITE_DENY
                 return sqlite3.SQLITE_OK
+
             repo.conn.set_authorizer(authorize)
             try:
                 return method(repo, ref)
             finally:
                 repo.conn.set_authorizer(lambda *args: sqlite3.SQLITE_OK)
+
         return read
 
     monkeypatch.setattr(WorkbenchRunRepository, "status", small_read(original_status, status_reads))
@@ -389,10 +511,12 @@ def test_completion_writes_pre_encoded_results_and_repeat_returns_the_status_dto
     monkeypatch.setattr(WorkbenchRunWorker, "_persist", persist_encoded)
     monkeypatch.setattr(worker_module, "prepare_run_terminal", prepare_terminal)
     monkeypatch.setattr(terminal, "record_run_finished", record_finished)
-    completed = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=solve_host).execute(next_run["run_ref"], admit_claim=nullcontext(True))
+    completed = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=solve_host).execute(
+        next_run["run_ref"], admit_claim=nullcontext(True)
+    )
     assert len(packets) == len(artifacts) == len(models) == 1
     packet = packets[0]
-    (terminal_args, prepared_terminal), = terminals
+    ((terminal_args, prepared_terminal),) = terminals
     assert set(prepared_terminal.result) == {"state", "result_json", "error_json"}
     assert packet.result_body is artifacts[0][1]
     # The receipt and history entry are encoded from the prepared body and digests outside the completion transaction;
@@ -404,16 +528,34 @@ def test_completion_writes_pre_encoded_results_and_repeat_returns_the_status_dto
     assert packet.candidates and len(packet.candidates) == len(artifacts[0][0])
     assert [c["candidate_ref"] for c in packet.candidates] == [c["candidate_ref"] for c in artifacts[0][0]]
     for encoded, raw in zip(packet.candidates, artifacts[0][0]):
-        assert set(encoded) == {"candidate_ref", "key", "sequence", "strategy_role", "task_count", "artifact_json", "tasks"}
+        assert set(encoded) == {
+            "candidate_ref",
+            "key",
+            "sequence",
+            "strategy_role",
+            "task_count",
+            "artifact_json",
+            "tasks",
+        }
         assert json.loads(encoded["artifact_json"]) == raw["artifact"]
-        assert json.loads(encoded["artifact_json"])["target_objectives"] == artifacts[0][1].selection["target_objectives"]
+        assert (
+            json.loads(encoded["artifact_json"])["target_objectives"] == artifacts[0][1].selection["target_objectives"]
+        )
         storage_json.append(encoded["artifact_json"])
         assert encoded["tasks"] and len(encoded["tasks"]) == len(raw["tasks"])
         assert [t["op_id"] for t in encoded["tasks"]] == [t["op_id"] for t in raw["tasks"]]
         for task, raw_task in zip(encoded["tasks"], raw["tasks"]):
             assert set(task) == {
-                "row_ref", "operation_ref", "ordinal", "op_id", "source", "machine_id", "operator_id",
-                "start_us", "end_us", "retention_reason",
+                "row_ref",
+                "operation_ref",
+                "ordinal",
+                "op_id",
+                "source",
+                "machine_id",
+                "operator_id",
+                "start_us",
+                "end_us",
+                "retention_reason",
             }
             for field in ("op_id", "source", "machine_id", "operator_id", "retention_reason"):
                 assert task[field] == raw_task[field]
@@ -423,15 +565,29 @@ def test_completion_writes_pre_encoded_results_and_repeat_returns_the_status_dto
     assert [c["candidate_ref"] for c in packet.read_models["candidate_models"]] == [
         c["candidate_ref"] for c in models[0]["candidate_models"]
     ]
-    for encoded, raw in [(packet.read_models["run_model"], models[0]["run_model"])] + list(zip(
-            packet.read_models["candidate_models"], models[0]["candidate_models"])):
+    for encoded, raw in [(packet.read_models["run_model"], models[0]["run_model"])] + list(
+        zip(packet.read_models["candidate_models"], models[0]["candidate_models"])
+    ):
         for key, value in encoded.items():
             if key.endswith("_json"):
                 assert value is None and raw[key[:-5]] is None or json.loads(value) == raw[key[:-5]]
                 if value is not None:
                     storage_json.append(value)
-        assert not any(key in encoded for key in ("header", "context", "memberships", "calendar", "official", "process",
-                                                   "summary", "preparation", "completion", "arrangements"))
+        assert not any(
+            key in encoded
+            for key in (
+                "header",
+                "context",
+                "memberships",
+                "calendar",
+                "official",
+                "process",
+                "summary",
+                "preparation",
+                "completion",
+                "arrangements",
+            )
+        )
     assert len(packet.read_models["side_batches"]) == len(models[0]["side_batches"]) > 0
     assert [(r["side_key"], r["batch_ref"]) for r in packet.read_models["side_batches"]] == [
         (r["side_key"], r["batch_ref"]) for r in models[0]["side_batches"]
@@ -456,9 +612,20 @@ def test_completion_writes_pre_encoded_results_and_repeat_returns_the_status_dto
     ]
     for row, raw_row in zip(packet.read_models["side_operations"], models[0]["side_operations"]):
         for field in (
-            "side_key", "operation_ref", "arranged", "deferred", "allocation_state", "is_remaining",
-            "start_us", "end_us", "machine_identity", "operator_identity", "supplier_identity",
-            "source", "setup_us", "required_us",
+            "side_key",
+            "operation_ref",
+            "arranged",
+            "deferred",
+            "allocation_state",
+            "is_remaining",
+            "start_us",
+            "end_us",
+            "machine_identity",
+            "operator_identity",
+            "supplier_identity",
+            "source",
+            "setup_us",
+            "required_us",
         ):
             assert row[field] == raw_row[field]
         assert json.loads(row["resource_refs_json"]) == raw_row["resource_refs"]
@@ -472,11 +639,19 @@ def test_completion_writes_pre_encoded_results_and_repeat_returns_the_status_dto
         storage_json.append(row["preparation_json"])
     assert Counter(encoded for during, encoded in encodings if during == "prepare") == Counter(storage_json)
     assert not any(during == "persist" for during, encoded in encodings)
-    receipt_json = case.conn.execute("SELECT result_json FROM WorkbenchRunReceipts WHERE run_ref=?", (next_run["run_ref"],)).fetchone()[0]
+    receipt_json = case.conn.execute(
+        "SELECT result_json FROM WorkbenchRunReceipts WHERE run_ref=?", (next_run["run_ref"],)
+    ).fetchone()[0]
     assert receipt_json == prepared_terminal.result["result_json"]
     # 优化过程只存一份：决策读模型的 process_json；回执只有身份、选择与工时，不再重复保存过程或旧摘要。
-    assert set(json.loads(receipt_json)) == {"result_persisted", "state", "error", "candidates", "selection",
-                                             "operation_effort"}
+    assert set(json.loads(receipt_json)) == {
+        "result_persisted",
+        "state",
+        "error",
+        "candidates",
+        "selection",
+        "operation_effort",
+    }
     assert json.loads(packet.read_models["run_model"]["process_json"]) == artifacts[0][2]
     assert completed["state"] == "complete"
     persisted_status = service(case.conn).get(next_run["run_ref"])
@@ -484,12 +659,23 @@ def test_completion_writes_pre_encoded_results_and_repeat_returns_the_status_dto
     called = []
     monkeypatch.setattr(worker_module, "compute_archived_run", lambda *args, **kwargs: called.append(True))
     repeated = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=solve_host).execute(
-        next_run["run_ref"], admit_claim=nullcontext(True))
+        next_run["run_ref"], admit_claim=nullcontext(True)
+    )
     assert repeated == {"run_ref": next_run["run_ref"], "state": "complete"} and called == []
     assert status_reads and ownership_reads
     assert all(table != "WorkbenchRunCandidateTasks" for table, column in status_reads + ownership_reads)
-    assert case.conn.execute("SELECT COUNT(*) FROM WorkbenchRunDecisionReadModels WHERE run_ref=?", (next_run["run_ref"],)).fetchone()[0] == 1
-    assert case.conn.execute("SELECT COUNT(*) FROM WorkbenchRunCandidateReadModels WHERE run_ref=?", (next_run["run_ref"],)).fetchone()[0] == 1
+    assert (
+        case.conn.execute(
+            "SELECT COUNT(*) FROM WorkbenchRunDecisionReadModels WHERE run_ref=?", (next_run["run_ref"],)
+        ).fetchone()[0]
+        == 1
+    )
+    assert (
+        case.conn.execute(
+            "SELECT COUNT(*) FROM WorkbenchRunCandidateReadModels WHERE run_ref=?", (next_run["run_ref"],)
+        ).fetchone()[0]
+        == 1
+    )
 
 
 def test_claim_barrier_reads_the_run_head_but_no_admitted_archive(job_case, solve_host):
@@ -511,11 +697,19 @@ def test_claim_barrier_reads_the_run_head_but_no_admitted_archive(job_case, solv
         finally:
             case.conn.set_authorizer(lambda *_args: sqlite3.SQLITE_OK)
 
-    outcome = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=solve_host).execute(run_ref, admit_claim=observed_barrier())
+    outcome = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=solve_host).execute(
+        run_ref, admit_claim=observed_barrier()
+    )
     assert outcome["state"] == "complete"
     job_columns = {column for table, column in inside if table == "WorkbenchRunJobs"}
     assert {"request_key", "input_ref", "state"} <= job_columns
-    assert not job_columns & {"normalized_input_json", "revisions_json", "conditions_archive_json", "execution_json", "dispositions_json"}
+    assert not job_columns & {
+        "normalized_input_json",
+        "revisions_json",
+        "conditions_archive_json",
+        "execution_json",
+        "dispositions_json",
+    }
 
 
 def test_recovery_interrupts_every_unfinished_run_and_points_its_history_entry_at_the_receipt(job_case):
@@ -527,10 +721,15 @@ def test_recovery_interrupts_every_unfinished_run_and_points_its_history_entry_a
         clock=datetime.now,
     ) == {"recovered": runs, "scheduling_busy": False}
     for ref in runs:
-        receipt_ref = case.conn.execute("SELECT receipt_ref FROM WorkbenchRunReceipts WHERE run_ref=?", (ref,)).fetchone()[0]
+        receipt_ref = case.conn.execute(
+            "SELECT receipt_ref FROM WorkbenchRunReceipts WHERE run_ref=?", (ref,)
+        ).fetchone()[0]
         assert service(case.conn).get(ref)["state"] == "interrupted"
-        assert tuple(case.conn.execute("SELECT state, receipt_ref FROM WorkbenchHistoryEntries WHERE entry_ref=?",
-                                       ("run:" + ref,)).fetchone()) == ("interrupted", receipt_ref)
+        assert tuple(
+            case.conn.execute(
+                "SELECT state, receipt_ref FROM WorkbenchHistoryEntries WHERE entry_ref=?", ("run:" + ref,)
+            ).fetchone()
+        ) == ("interrupted", receipt_ref)
 
 
 _ARCHIVE_ADMISSION = (decode_capture_row, admit_generation_facts)
@@ -559,8 +758,19 @@ def test_success_end_writes_only_columns_encoded_before_its_transaction(job_case
     """成功终态：候选、读模型、影响账单、回执与历史条目都在写事务外编码；终态写事务内标准库 JSON 编解码 0 次，
     任务、回执与历史条目三处终态时刻逐字相等，受理归档只准入一次。"""
     case = job_case
-    publish_official_plan(case.conn, 1, [{"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
-                                          "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T08:45:00"}])
+    publish_official_plan(
+        case.conn,
+        1,
+        [
+            {
+                "op_id": case.op_id,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T08:00:00",
+                "end_time": "2026-09-09T08:45:00",
+            }
+        ],
+    )
     case.batch("B2")
     case.operation("B2", seq=1)
     case.conn.commit()
@@ -656,10 +866,14 @@ def test_batch_recovery_takes_one_finish_time_and_writes_only_encoded_columns(jo
 _RUN_KEY = "run-request-00000001"
 
 
-@pytest.mark.parametrize("method,path,endpoint_name,failure", [
-    ("GET", "/runs/" + "a" * 32, "run_api_failures.get_scheduling_run", RuntimeError("run service broke")),
-    ("POST", "/runs", "run_api_failures.accept_scheduling_run", RuntimeError("run service broke")),
-], ids=["read-unexpected", "accept-unexpected"])
+@pytest.mark.parametrize(
+    "method,path,endpoint_name,failure",
+    [
+        ("GET", "/runs/" + "a" * 32, "run_api_failures.get_scheduling_run", RuntimeError("run service broke")),
+        ("POST", "/runs", "run_api_failures.accept_scheduling_run", RuntimeError("run service broke")),
+    ],
+    ids=["read-unexpected", "accept-unexpected"],
+)
 def test_run_api_500_logs_the_request_ref_shown_to_the_user(monkeypatch, caplog, method, path, endpoint_name, failure):
     """排产运行接口复用 api_endpoint 统一 500 边界：日志记下的编号就是用户看到的「下方编号」，原始异常留在日志里。"""
     import logging
@@ -691,7 +905,7 @@ def test_run_api_500_logs_the_request_ref_shown_to_the_user(monkeypatch, caplog,
     assert (error["code"], error["message"]) == ("storage_failure", messages.FAILURE)
     assert "result_target" not in error
     expected_log = f"工作台请求发生未预期错误 endpoint={endpoint_name} request_ref={error['request_ref']}"
-    record, = [item for item in caplog.records if item.getMessage() == expected_log]
+    (record,) = [item for item in caplog.records if item.getMessage() == expected_log]
     assert record.exc_info[1] is failure
 
 
@@ -710,7 +924,9 @@ def test_run_preview_admission_issues_do_not_mutate_preflight_blockers_and_block
     observed = []
 
     def tracking_resolver(loaded, admitted_input, *, material_day, evaluated_at):
-        prepared = evaluate_preflight_input(loaded, admitted_input, material_day=material_day, evaluated_at=evaluated_at)
+        prepared = evaluate_preflight_input(
+            loaded, admitted_input, material_day=material_day, evaluated_at=evaluated_at
+        )
         observed.append(prepared)
         return prepared
 
@@ -759,37 +975,59 @@ def test_decision_read_model_row_is_admitted_once_and_finished_once(job_case, so
     admitted = dict(case.conn.execute(sql, (run_ref,)).fetchone())
     assert admitted["header_json"] is None and admitted["process_json"] is None
     assert "dispositions_json" not in admitted
-    assert all(admitted[name + "_json"] is not None for name in ("scope", "context", "memberships", "calendar",
-                                                                  "official", "official_arrangements", "official_occupancy"))
+    assert all(
+        admitted[name + "_json"] is not None
+        for name in (
+            "scope",
+            "context",
+            "memberships",
+            "calendar",
+            "official",
+            "official_arrangements",
+            "official_occupancy",
+        )
+    )
     assert "arrangements" not in json.loads(admitted["official_json"])
     # 无基准候选的参照按需在读取时算，不进受理存档。
     assert "missing_candidate_reference" not in json.loads(admitted["context_json"])
     # 日历归档只留设备与人员的永久编号，即日历按资源读取的那两类。
-    archive = json.loads(case.conn.execute("SELECT conditions_archive_json FROM WorkbenchRunJobs WHERE run_ref=?",
-                                           (run_ref,)).fetchone()[0])
+    archive = json.loads(
+        case.conn.execute(
+            "SELECT conditions_archive_json FROM WorkbenchRunJobs WHERE run_ref=?", (run_ref,)
+        ).fetchone()[0]
+    )
     calendar = json.loads(admitted["calendar_json"])
     kind = archive["columns"]["WorkbenchEntityRefs"].index("kind")
     assert {row[kind] for row in archive["tables"]["WorkbenchEntityRefs"]} > {"machine", "operator"}
     assert calendar["columns"] == {name: archive["columns"][name] for name in calendar["columns"]}
     assert calendar["tables"]["WorkbenchEntityRefs"] == [
-        row for row in archive["tables"]["WorkbenchEntityRefs"] if row[kind] in ("machine", "operator")]
-    assert all(calendar["tables"][name] == archive["tables"][name] for name in calendar["tables"] if name != "WorkbenchEntityRefs")
+        row for row in archive["tables"]["WorkbenchEntityRefs"] if row[kind] in ("machine", "operator")
+    ]
+    assert all(
+        calendar["tables"][name] == archive["tables"][name]
+        for name in calendar["tables"]
+        if name != "WorkbenchEntityRefs"
+    )
     # 完结从已解码的运行归档取日历表（``captured_calendar_tables``），与从受理保存的日历部分读回的是同一份。
     assert captured_calendar_tables(ArchivedFactsCapture(archive)) == archived_calendar_tables(calendar)
     with pytest.raises(sqlite3.IntegrityError, match="run admission is immutable"):
         case.conn.execute("UPDATE WorkbenchRunJobs SET dispositions_json='[]' WHERE run_ref=?", (run_ref,))
     case.conn.rollback()
-    for statement in ("UPDATE WorkbenchRunDecisionReadModels SET process_json='{}' WHERE run_ref=?",
-                      "UPDATE WorkbenchRunDecisionReadModels SET header_json='{}', scope_json='{}' WHERE run_ref=?",
-                      "UPDATE WorkbenchRunDecisionReadModels SET header_json='{}', calendar_json='{}' WHERE run_ref=?",
-                      "UPDATE WorkbenchRunDecisionReadModels SET header_json='{}', official_arrangements_json='{}' WHERE run_ref=?",
-                      "UPDATE WorkbenchRunDecisionReadModels SET header_json='{}', official_occupancy_json='{}' WHERE run_ref=?",
-                      "DELETE FROM WorkbenchRunDecisionReadModels WHERE run_ref=?"):
+    for statement in (
+        "UPDATE WorkbenchRunDecisionReadModels SET process_json='{}' WHERE run_ref=?",
+        "UPDATE WorkbenchRunDecisionReadModels SET header_json='{}', scope_json='{}' WHERE run_ref=?",
+        "UPDATE WorkbenchRunDecisionReadModels SET header_json='{}', calendar_json='{}' WHERE run_ref=?",
+        "UPDATE WorkbenchRunDecisionReadModels SET header_json='{}', official_arrangements_json='{}' WHERE run_ref=?",
+        "UPDATE WorkbenchRunDecisionReadModels SET header_json='{}', official_occupancy_json='{}' WHERE run_ref=?",
+        "DELETE FROM WorkbenchRunDecisionReadModels WHERE run_ref=?",
+    ):
         with pytest.raises(sqlite3.IntegrityError, match="run read model is permanent"):
             case.conn.execute(statement, (run_ref,))
     case.conn.rollback()
 
-    result = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=solve_host).execute(run_ref, admit_claim=nullcontext(True))
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=solve_host).execute(
+        run_ref, admit_claim=nullcontext(True)
+    )
     assert result["state"] == "complete"
     finished = dict(case.conn.execute(sql, (run_ref,)).fetchone())
     assert json.loads(finished["header_json"])["state"] == "complete" and finished["process_json"] is not None
@@ -797,8 +1035,10 @@ def test_decision_read_model_row_is_admitted_once_and_finished_once(job_case, so
     assert {name: finished[name] for name in admitted_columns} == {name: admitted[name] for name in admitted_columns}
     assert "default_resource_cohorts" in json.loads(finished["official_json"])
     assert "arrangements" not in json.loads(finished["official_json"])
-    for statement in ("UPDATE WorkbenchRunDecisionReadModels SET header_json='{}' WHERE run_ref=?",
-                      "DELETE FROM WorkbenchRunDecisionReadModels WHERE run_ref=?"):
+    for statement in (
+        "UPDATE WorkbenchRunDecisionReadModels SET header_json='{}' WHERE run_ref=?",
+        "DELETE FROM WorkbenchRunDecisionReadModels WHERE run_ref=?",
+    ):
         with pytest.raises(sqlite3.IntegrityError, match="run read model is permanent"):
             case.conn.execute(statement, (run_ref,))
     case.conn.rollback()
@@ -862,7 +1102,9 @@ def test_accept_revalidates_input_ref_under_write_lock_after_concurrent_retry_sa
         retry_conn.set_trace_callback(retry_reads.append)
         service(retry_conn).accept(ref, token, key)
     assert (retry_err.value.code, retry_err.value.status) == ("snapshot_stale", 409)
-    assert [sql.split(" FROM ")[1].split()[0] for sql in retry_reads if sql.startswith("SELECT")] == ["WorkbenchCommandReceipts"] * 2
+    assert [sql.split(" FROM ")[1].split()[0] for sql in retry_reads if sql.startswith("SELECT")] == [
+        "WorkbenchCommandReceipts"
+    ] * 2
     retry_done.set()
     worker_thread.join(timeout=10)
     assert not worker_thread.is_alive()
@@ -990,8 +1232,11 @@ def test_real_create_app_run_preview_admits_expired_input_ref_before_opening_db(
     live_ref = second_pre.get_json()["data"]["input_ref"]
 
     connect_calls, orig_get_connection = [], factory.get_connection
-    monkeypatch.setattr(factory, "get_connection",
-                        lambda *args, **kwargs: connect_calls.append(args) or orig_get_connection(*args, **kwargs))
+    monkeypatch.setattr(
+        factory,
+        "get_connection",
+        lambda *args, **kwargs: connect_calls.append(args) or orig_get_connection(*args, **kwargs),
+    )
 
     # 1. 非法格式与已过期真票在开库前直接拒绝（400/409），开库次数严格为 0。
     bad_resp = client.post("/api/workbench/v1/scheduling/runs/preview", json={"input_ref": []})
@@ -1042,12 +1287,17 @@ def _accept_on_other(key):
     return accept
 
 
-@pytest.mark.parametrize("rounds,expected", [
-    pytest.param([_remark(1), None], "accepted", id="one-drift-recomputes-once"),
-    pytest.param([_remark(1), _remark(2)], "snapshot_stale", id="two-drifts-stale"),
-    pytest.param([_remark(1), _accept_on_other("lock-free-accept-0001")], "replayed", id="same-key-committed"),
-    pytest.param([_remark(1), _accept_on_other("lock-free-other-key-01")], "input_already_used", id="other-key-used-input"),
-])
+@pytest.mark.parametrize(
+    "rounds,expected",
+    [
+        pytest.param([_remark(1), None], "accepted", id="one-drift-recomputes-once"),
+        pytest.param([_remark(1), _remark(2)], "snapshot_stale", id="two-drifts-stale"),
+        pytest.param([_remark(1), _accept_on_other("lock-free-accept-0001")], "replayed", id="same-key-committed"),
+        pytest.param(
+            [_remark(1), _accept_on_other("lock-free-other-key-01")], "input_already_used", id="other-key-used-input"
+        ),
+    ],
+)
 def test_accept_prepares_holding_no_sqlite_lock_and_settles_concurrent_writes(job_case, monkeypatch, rounds, expected):
     """回滚日志（DELETE）模式下受理停在第二阶段（业务准备，不开事务）时不持任何 SQLite 锁：第二条连接 200ms 忙等的
     BEGIN IMMEDIATE→写→COMMIT 立即成功。从停住到这一轮第二阶段算完（业务准备、归档切片补读与各列编码），受理连接只在
@@ -1079,8 +1329,12 @@ def test_accept_prepares_holding_no_sqlite_lock_and_settles_concurrent_writes(jo
     def pause_in_phase_two(*, prepared):
         if prepared.preflight_facts.conn is case.conn:
             paused, resume = pauses[len(seen)]
-            phase = {"transaction": has_active_transaction_on_current_thread(),
-                     "in_transaction": case.conn.in_transaction, "bare": [], "at_stamp": []}
+            phase = {
+                "transaction": has_active_transaction_on_current_thread(),
+                "in_transaction": case.conn.in_transaction,
+                "bare": [],
+                "at_stamp": [],
+            }
             seen.append(phase)
             case.conn.set_trace_callback(lambda sql: phase["at_stamp" if case.conn in at_stamp else "bare"].append(sql))
             paused.set()
@@ -1126,7 +1380,8 @@ def test_accept_prepares_holding_no_sqlite_lock_and_settles_concurrent_writes(jo
     # 每一轮都真的停在了第二阶段：受理线程没有事务；停住之后直到这一轮第二阶段算完，这条连接在同戳补读之外一条 SQL
     # 也没发，而每一轮都确实补读过（归档切片按算出的忙工序在同一标记补读）。
     assert [(phase["transaction"], phase["in_transaction"], phase["bare"]) for phase in seen] == [
-        (False, False, [])] * len(rounds)
+        (False, False, [])
+    ] * len(rounds)
     assert all(phase["at_stamp"] for phase in seen), seen
     runs = case.conn.execute("SELECT run_ref, request_key FROM WorkbenchRunJobs").fetchall()
     if expected == "accepted":
@@ -1139,7 +1394,10 @@ def test_accept_prepares_holding_no_sqlite_lock_and_settles_concurrent_writes(jo
             assert (outcome["error"].code, outcome["error"].status) == (expected, 409)
         # 留下的只有第二条连接受理的那次排产。
         assert [row["request_key"] for row in runs] == {
-            "snapshot_stale": [], "replayed": [key], "input_already_used": ["lock-free-other-key-01"]}[expected]
+            "snapshot_stale": [],
+            "replayed": [key],
+            "input_already_used": ["lock-free-other-key-01"],
+        }[expected]
         # 最后一次并发提交之后这次受理什么都没写。
         assert all_rows(case.conn) == settled
     assert not case.conn.in_transaction
@@ -1160,7 +1418,8 @@ def _pin_planned_batch(case):
     from core.services.workbench.batch.pinning import WorkbenchBatchPinService
 
     pinned = WorkbenchBatchPinService(case.conn).set_pin(
-        case.ref("batch", "B1"), {"pinned": True}, request_key="work-scope-pin-b1-0001")
+        case.ref("batch", "B1"), {"pinned": True}, request_key="work-scope-pin-b1-0001"
+    )
     assert pinned["result"] == "committed", pinned
 
 
@@ -1171,8 +1430,10 @@ def _resync_external_cycle(case):
 
     revise_template_hours(case.conn, "work-scope-external-cycle-01", {}, groups={"G": 3})
     _, replaced = sync_operations(case, "B1", "work-scope-external-sync-0002")
-    assert case.conn.execute("SELECT total_us FROM BatchExternalContexts WHERE operation_id=?",
-                             (replaced,)).fetchone()[0] == 3 * DAY_US
+    assert (
+        case.conn.execute("SELECT total_us FROM BatchExternalContexts WHERE operation_id=?", (replaced,)).fetchone()[0]
+        == 3 * DAY_US
+    )
 
 
 _WORK_CHANGES = {
@@ -1197,12 +1458,18 @@ def _external_route(case):
     case.conn.execute("UPDATE OpTypes SET category='both' WHERE op_type_id='T1'")
     case.conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier')")
     case.conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','T1')")
-    case.conn.execute("INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id) "
-                      "VALUES ('G','P1',2,2,'merged',172800000000,'S1')")
-    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
-                      "VALUES ('P1',1,'T1','Turning','internal',0,900000000)")
-    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,"
-                      "setup_us,unit_us) VALUES ('P1',2,'T1','Turning','external','S1','G',0,0)")
+    case.conn.execute(
+        "INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id) "
+        "VALUES ('G','P1',2,2,'merged',172800000000,'S1')"
+    )
+    case.conn.execute(
+        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+        "VALUES ('P1',1,'T1','Turning','internal',0,900000000)"
+    )
+    case.conn.execute(
+        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,"
+        "setup_us,unit_us) VALUES ('P1',2,'T1','Turning','external','S1','G',0,0)"
+    )
     settle_part_template(case.conn)
     record_template_births(case.conn, "B1")
     first, external = sync_operations(case, "B1", "work-scope-external-sync-0001")
@@ -1222,28 +1489,49 @@ def test_continued_preflight_rejects_work_changes_and_admits_non_work_edits(job_
     first, external = _external_route(case)
     if change == "pinned":
         # 钉死只对当前正式计划里的批次开放：检查票签发前先把 B1 的两道发布成第 1 版正式计划。
-        publish_official_plan(case.conn, 1, [
-            {"op_id": first, "machine_id": "M1", "operator_id": "O1",
-             "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T08:45:00"},
-            {"op_id": external, "machine_id": None, "operator_id": None,
-             "start_time": "2026-09-09T08:45:00", "end_time": "2026-09-11T08:45:00"},
-        ])
+        publish_official_plan(
+            case.conn,
+            1,
+            [
+                {
+                    "op_id": first,
+                    "machine_id": "M1",
+                    "operator_id": "O1",
+                    "start_time": "2026-09-09T08:00:00",
+                    "end_time": "2026-09-09T08:45:00",
+                },
+                {
+                    "op_id": external,
+                    "machine_id": None,
+                    "operator_id": None,
+                    "start_time": "2026-09-09T08:45:00",
+                    "end_time": "2026-09-11T08:45:00",
+                },
+            ],
+        )
         case.conn.commit()
     settings = case.settings(ready_check=change != "ready_date_unchecked")
     ref, token = case.intent(settings)
     admitted = admit_preflight_input_token(ref)
     {**_WORK_CHANGES, **_NON_WORK_CHANGES}[change](case)
-    live = PreflightService(case.conn).evaluate_input(settings, material_day=RUN_NOW.date().isoformat(),
-                                                       evaluated_at=RUN_NOW)
+    live = PreflightService(case.conn).evaluate_input(
+        settings, material_day=RUN_NOW.date().isoformat(), evaluated_at=RUN_NOW
+    )
     # 改动真的让检查指纹变了：续用走的是逐项比对，而不是指纹相同的直通。
     assert live.fingerprint != admitted.fingerprint
     if change in _WORK_CHANGES:
         before = all_rows(case.conn)
-        for attempt in (lambda: service(case.conn).preview(admitted, now=RUN_NOW),
-                        lambda: service(case.conn).accept(ref, token, "work-scope-changed-0001")):
+        for attempt in (
+            lambda: service(case.conn).preview(admitted, now=RUN_NOW),
+            lambda: service(case.conn).accept(ref, token, "work-scope-changed-0001"),
+        ):
             with pytest.raises(WorkbenchCommandRejected) as stale:
                 attempt()
-            assert (stale.value.code, stale.value.status, str(stale.value)) == ("snapshot_stale", 409, PREFLIGHT_CHANGED)
+            assert (stale.value.code, stale.value.status, str(stale.value)) == (
+                "snapshot_stale",
+                409,
+                PREFLIGHT_CHANGED,
+            )
         assert all_rows(case.conn) == before
     else:
         preview = service(case.conn).preview(admitted, now=RUN_NOW)
@@ -1280,9 +1568,14 @@ def test_run_preview_rechecks_once_when_its_stamp_read_meets_a_commit(job_case, 
         return evaluate_preflight_input(loaded, admitted_input, material_day=material_day, evaluated_at=evaluated_at)
 
     run_svc = WorkbenchRunService(
-        case.conn, integration_enabled=True, input_loader=load_preflight_input, input_resolver=drifting_resolver,
-        input_admitter=admit_preflight_input_token, context_factory=issue_write_context,
-        context_admitter=admit_write_context, clock=lambda: RUN_NOW,
+        case.conn,
+        integration_enabled=True,
+        input_loader=load_preflight_input,
+        input_resolver=drifting_resolver,
+        input_admitter=admit_preflight_input_token,
+        context_factory=issue_write_context,
+        context_admitter=admit_write_context,
+        clock=lambda: RUN_NOW,
     )
     if drifts == 1:
         preview = run_svc.preview(admit_preflight_input_token(ref), now=RUN_NOW)

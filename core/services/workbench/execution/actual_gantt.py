@@ -64,8 +64,11 @@ def _execution_summary(data):
     items = data["items"]
     complete = sum(item["deviation"]["complete"] for item in items)
     pending = sum(item["execution"]["execution_state"] == "unreported" for item in items)
-    values = [item["deviation"]["finish_deviation_minutes"] for item in items
-              if item["deviation"]["finish_deviation_minutes"] is not None]
+    values = [
+        item["deviation"]["finish_deviation_minutes"]
+        for item in items
+        if item["deviation"]["finish_deviation_minutes"] is not None
+    ]
     return {
         "complete": complete,
         "reported": len(items) - complete - pending,
@@ -148,8 +151,9 @@ def _window_report_limit() -> Iterator[ReportEventLimit]:
         )
     except WorkbenchCommandRejected as exc:
         if exc.code == "query_too_large":
-            raise WorkbenchCommandRejected(exc.code,
-                str(exc) + " 请缩小计划完工日期范围或减少所选批次后重试。", exc.status) from exc
+            raise WorkbenchCommandRejected(
+                exc.code, str(exc) + " 请缩小计划完工日期范围或减少所选批次后重试。", exc.status
+            ) from exc
         raise
 
 
@@ -159,8 +163,9 @@ def _projection(facts, resources, rows):
     version published it; and the resources the window lists. No voided reports, histories or write contexts, and
     nothing more is read."""
     return {
-        "projections": {row["operation_ref"]: project_archived_operation(facts, row["operation_ref"], row).to_dict()
-                        for row in rows},
+        "projections": {
+            row["operation_ref"]: project_archived_operation(facts, row["operation_ref"], row).to_dict() for row in rows
+        },
         "resources": resource_collections(resources),
     }
 
@@ -228,9 +233,11 @@ class ActualGanttService:
     def snapshot_state(self, gantt_scope: ActualGanttReadScope):
         # 报工台账各表的写入由触发器推进 execution_ledger，指纹只绑实际甘特真实读取的来源修订。
         if gantt_scope.state is None:
-            gantt_scope.state = content_text({
-                "revisions": read_source_revisions(self.conn, ACTUAL_GANTT_SOURCE_KEYS),
-            })
+            gantt_scope.state = content_text(
+                {
+                    "revisions": read_source_revisions(self.conn, ACTUAL_GANTT_SOURCE_KEYS),
+                }
+            )
         return gantt_scope.state
 
     def _resource_rows(self, rows, row_refs, scope):
@@ -239,8 +246,7 @@ class ActualGanttService:
         filter's report limit."""
         kind = scope.resource_type
         reported = self.ledger.repo.operations_recording_resource(kind, scope.resource_ref, row_refs)
-        return [row for row in rows
-                if row[kind + "_ref"] == scope.resource_ref or row["operation_ref"] in reported]
+        return [row for row in rows if row[kind + "_ref"] == scope.resource_ref or row["operation_ref"] in reported]
 
     def _execution(self, ledger_scope: ExecutionLedgerReadScope, selected, selected_refs):
         """The ``selected`` rows (operations ``selected_refs``) load once, and their loaded reports name the
@@ -248,8 +254,11 @@ class ActualGanttService:
         which reuses the selected facts without rescanning the whole window's reports."""
         with _window_report_limit() as event_limit:
             window = self.ledger.workspace_window(
-                ledger_scope, selected_refs, comparison_task_refs=_comparison_task_refs(selected),
-                include_history=False, event_limit=event_limit,
+                ledger_scope,
+                selected_refs,
+                comparison_task_refs=_comparison_task_refs(selected),
+                include_history=False,
+                event_limit=event_limit,
             )
         return _projection(window.facts, window.resources, selected)
 
@@ -258,8 +267,11 @@ class ActualGanttService:
         the resources still list every actual resource the whole window's reports (operations ``row_refs``) record."""
         with _window_report_limit() as event_limit:
             facts = self.ledger.load(
-                ledger_scope, selected_refs, comparison_task_refs=_comparison_task_refs(selected),
-                include_history=False, event_limit=event_limit,
+                ledger_scope,
+                selected_refs,
+                comparison_task_refs=_comparison_task_refs(selected),
+                include_history=False,
+                event_limit=event_limit,
             )
         refs = self.ledger.repo.actual_resource_refs(row_refs)
         return _projection(facts, self.ledger.resources(ledger_scope, refs), selected)
@@ -271,8 +283,12 @@ class ActualGanttService:
         # V 里重排沿用实际的任务（执行种子、组实际推导）按原计划安排读：计划条起止、计划资源、时间窗与计划完工日
         # 筛选、排序和完工偏差都按这道工序在 V 及以前最新一条计划行，任务身份仍是 V 的。
         rows = self.planned_basis.list_rows(
-            version, window=scope.window, finish_bounds_us=scope.finish_bounds_us, batch_ids=scope.batch_ids,
-            task_ref=scope.task_ref)
+            version,
+            window=scope.window,
+            finish_bounds_us=scope.finish_bounds_us,
+            batch_ids=scope.batch_ids,
+            task_ref=scope.task_ref,
+        )
         ledger_scope = gantt_scope.ledger_scope
         row_refs = [row["operation_ref"] for row in rows]
         selected = rows if scope.resource_ref is None else self._resource_rows(rows, row_refs, scope)
@@ -373,7 +389,9 @@ class ActualGanttService:
             },
         }
         if include_gantt_graph:
-            graph_batches = {row["batch_id"] for row in rows} if scope.task_ref is not None else (scope.batch_ids or None)
+            graph_batches = (
+                {row["batch_id"] for row in rows} if scope.task_ref is not None else (scope.batch_ids or None)
+            )
             context = gantt_scope.plan_context
             graph_inputs = read_official_gantt_graph_inputs(
                 context.repo,

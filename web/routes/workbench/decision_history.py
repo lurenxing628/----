@@ -16,7 +16,9 @@ from .request_json import single_value_arguments
 
 
 def _query(extra=()):
-    return single_value_arguments(QUERY_FIELDS + extra, message="历史筛选含重复或不支持的字段，请重新选择。", status=422)
+    return single_value_arguments(
+        QUERY_FIELDS + extra, message="历史筛选含重复或不支持的字段，请重新选择。", status=422
+    )
 
 
 @api_endpoint
@@ -26,9 +28,7 @@ def decision_history():
     with PLAN_READ_SLOTS.slot():
         from core.services.workbench.history.queries import read_decision_history
 
-        data, snapshot = read_decision_history(
-            g.db, values, bind_snapshot=snapshot_binder(token)
-        )
+        data, snapshot = read_decision_history(g.db, values, bind_snapshot=snapshot_binder(token))
     return query_success(data, snapshot)
 
 
@@ -36,7 +36,12 @@ def decision_history():
 def decision_history_export():
     values = _query(("format", "section"))
     fmt, section, token = values.pop("format", None), values.pop("section", "entries"), values.pop("snapshot_ref", None)
-    if fmt not in ("csv", "xlsx") or section not in ("entries", "conditions", "configurations", "all") or fmt == "csv" and section == "all":
+    if (
+        fmt not in ("csv", "xlsx")
+        or section not in ("entries", "conditions", "configurations", "all")
+        or fmt == "csv"
+        and section == "all"
+    ):
         raise WorkbenchCommandRejected("invalid_input", "CSV 可导出单个分区，XLSX 可导出分区或全部历史资料。", 422)
     if not token:
         raise WorkbenchCommandRejected("invalid_input", "请刷新历史资料后导出。", 422)
@@ -54,10 +59,18 @@ def decision_history_export():
             export_format=fmt,
             bind_snapshot=snapshot_binder(token),
         )
-    download = (write_decision_xlsx(write_history_export, data, snapshot, section) if fmt == "xlsx" else
-                write_history_export(data, snapshot, fmt, section))
-    response = send_file(BytesIO(download.content), mimetype=download.mime_type, as_attachment=True,
-                         download_name=download.filename, max_age=0)
+    download = (
+        write_decision_xlsx(write_history_export, data, snapshot, section)
+        if fmt == "xlsx"
+        else write_history_export(data, snapshot, fmt, section)
+    )
+    response = send_file(
+        BytesIO(download.content),
+        mimetype=download.mime_type,
+        as_attachment=True,
+        download_name=download.filename,
+        max_age=0,
+    )
     response.headers["X-Workbench-Snapshot-Ref"] = snapshot["snapshot_ref"]
     response.headers["X-Workbench-Export-Version"] = str(HISTORY_EXPORT_VERSION)
     response.headers["X-Workbench-Row-Count"] = str(download.row_count)

@@ -110,12 +110,7 @@ def parse_bounded_positive_int(value: Any, *, max_value: int, allow_str: bool = 
         return value if 1 <= value <= max_value else None
     if allow_str and type(value) is str:
         max_digits = len(str(max_value))
-        if (
-            1 <= len(value) <= max_digits
-            and value.isascii()
-            and value[0] in "123456789"
-            and value.isdigit()
-        ):
+        if 1 <= len(value) <= max_digits and value.isascii() and value[0] in "123456789" and value.isdigit():
             parsed = int(value)
             return parsed if parsed <= max_value else None
     return None

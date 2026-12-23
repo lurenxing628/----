@@ -27,10 +27,16 @@ def workbench_dashboard_objects():
             FOREIGN KEY(batch_ref) REFERENCES WorkbenchEntityRefs(ref),
             FOREIGN KEY(outsourcing_ref) REFERENCES WorkbenchOutsourcingReceipts(outsourcing_ref)
         )""".format(
-            _REF.format("item_ref"), category=enum_check("category", DASHBOARD_ITEM_CATEGORY_VALUES),
-            batch_items=enum_predicate("category", (DashboardItemCategory.DELIVERY.value, DashboardItemCategory.MATERIAL.value)),
-            task_items=enum_predicate("category", (DashboardItemCategory.ACTUAL.value, DashboardItemCategory.DOWNTIME.value)),
-            external=DashboardItemCategory.EXTERNAL.value),
+            _REF.format("item_ref"),
+            category=enum_check("category", DASHBOARD_ITEM_CATEGORY_VALUES),
+            batch_items=enum_predicate(
+                "category", (DashboardItemCategory.DELIVERY.value, DashboardItemCategory.MATERIAL.value)
+            ),
+            task_items=enum_predicate(
+                "category", (DashboardItemCategory.ACTUAL.value, DashboardItemCategory.DOWNTIME.value)
+            ),
+            external=DashboardItemCategory.EXTERNAL.value,
+        ),
         "WorkbenchDashboardStates": """CREATE TABLE WorkbenchDashboardStates (
             item_ref TEXT PRIMARY KEY NOT NULL, revision INTEGER NOT NULL CHECK(typeof(revision)='integer' AND revision>0),
             handling_json TEXT NOT NULL, origin_json TEXT NOT NULL, updated_at TEXT NOT NULL,
@@ -46,7 +52,7 @@ def workbench_dashboard_objects():
             FOREIGN KEY(request_key) REFERENCES WorkbenchCommandReceipts(request_key) DEFERRABLE INITIALLY DEFERRED
         )""".format(_REF.format("history_ref"), action=enum_check("action", DASHBOARD_HANDLING_ACTION_VALUES)),
         "WorkbenchDashboardDowntimeRefs": f"""CREATE TABLE WorkbenchDashboardDowntimeRefs (
-            ref {_REF.format('ref')} PRIMARY KEY, source_id INTEGER NOT NULL, active INTEGER NOT NULL {flag_check('active')},
+            ref {_REF.format("ref")} PRIMARY KEY, source_id INTEGER NOT NULL, active INTEGER NOT NULL {flag_check("active")},
             revision INTEGER NOT NULL CHECK(typeof(revision)='integer' AND revision>0)
         )""",
         "idx_wb_dashboard_downtime_active": "CREATE UNIQUE INDEX idx_wb_dashboard_downtime_active ON WorkbenchDashboardDowntimeRefs(source_id) WHERE active=1",
@@ -70,11 +76,15 @@ def workbench_dashboard_objects():
             WHEN NEW.item_ref IS NOT OLD.item_ref OR NEW.origin_json IS NOT OLD.origin_json OR NEW.revision<>OLD.revision+1
             BEGIN SELECT RAISE(ABORT,'dashboard origin is permanent'); END""",
     }
-    for table, events in (("WorkbenchDashboardItems", ("UPDATE", "DELETE")),
-                          ("WorkbenchDashboardHistory", ("UPDATE", "DELETE")),
-                          ("WorkbenchDashboardStates", ("DELETE",)),
-                          ("WorkbenchDashboardDowntimeRefs", ("DELETE",))):
+    for table, events in (
+        ("WorkbenchDashboardItems", ("UPDATE", "DELETE")),
+        ("WorkbenchDashboardHistory", ("UPDATE", "DELETE")),
+        ("WorkbenchDashboardStates", ("DELETE",)),
+        ("WorkbenchDashboardDowntimeRefs", ("DELETE",)),
+    ):
         for event in events:
             name = "wb_dashboard_" + table[18:].lower() + "_no_" + event.lower()
-            result[name] = f"CREATE TRIGGER {name} BEFORE {event} ON {table} BEGIN SELECT RAISE(ABORT,'dashboard evidence is permanent'); END"
+            result[name] = (
+                f"CREATE TRIGGER {name} BEFORE {event} ON {table} BEGIN SELECT RAISE(ABORT,'dashboard evidence is permanent'); END"
+            )
     return result

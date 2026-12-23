@@ -11,8 +11,18 @@ def candidate_catalog(conn):
     except WorkbenchCommandRejected as exc:
         if exc.code != "run_result_inconsistent":
             raise
-        return {"state": "unavailable", "runs": [], "page": None, "run_count": None,
-                "issues": [{"code": exc.code, "message": str(exc)}]}
-    return {**data, "state": "loaded" if data["run_count"] else "no_data", "issues": [],
-            "basis": "saved_runs_not_current_official", "selection": None,
-            "candidate_target_template": "/api/workbench/v1/scheduling/runs/{run_ref}/candidates"}
+        return {
+            "state": "unavailable",
+            "runs": [],
+            "page": None,
+            "run_count": None,
+            "issues": [{"code": exc.code, "message": str(exc)}],
+        }
+    return {
+        **data,
+        "state": "loaded" if data["run_count"] else "no_data",
+        "issues": [],
+        "basis": "saved_runs_not_current_official",
+        "selection": None,
+        "candidate_target_template": "/api/workbench/v1/scheduling/runs/{run_ref}/candidates",
+    }

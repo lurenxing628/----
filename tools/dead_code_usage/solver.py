@@ -14,6 +14,7 @@
 求解可以分段：一段只把选中的单元入队，到不动点后再入队下一批，在同一份状态上单调继续
 （``reference_index`` 先求生产与工具代码，再加入测试代码，以分出两类证据）。
 """
+
 from __future__ import annotations
 
 from collections import defaultdict
@@ -160,7 +161,10 @@ class Solver:
             assert outer is not None
             args = function.args
             for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs]:
-                self._seed_value(param_key(function.qual, arg.arg), annotation_values(program, outer, function.module, arg.annotation))
+                self._seed_value(
+                    param_key(function.qual, arg.arg),
+                    annotation_values(program, outer, function.module, arg.annotation),
+                )
             if args.vararg is not None and args.vararg.annotation is not None:
                 values = annotation_values(program, outer, function.module, args.vararg.annotation)
                 self._seed_value(param_key(function.qual, args.vararg.arg), frozenset({SeqT(values)}))
@@ -169,7 +173,9 @@ class Solver:
                 self._seed_value(param_key(function.qual, args.kwarg.arg), frozenset({MapT(EMPTY, values)}))
             node = function.node
             assert isinstance(node, FUNCTION_NODES)
-            self._seed_value(return_key(function.qual), annotation_values(program, outer, function.module, node.returns))
+            self._seed_value(
+                return_key(function.qual), annotation_values(program, outer, function.module, node.returns)
+            )
             if node.type_comment:
                 self._seed_type_comment(function, node.type_comment)
 
@@ -183,8 +189,12 @@ class Solver:
         if function.owner is not None and function.kind != STATIC and params:
             params = params[1:]
         for name, annotation in zip(params, parsed.argtypes):
-            self._seed_value(param_key(function.qual, name), annotation_values(self.program, outer, function.module, annotation))
-        self._seed_value(return_key(function.qual), annotation_values(self.program, outer, function.module, parsed.returns))
+            self._seed_value(
+                param_key(function.qual, name), annotation_values(self.program, outer, function.module, annotation)
+            )
+        self._seed_value(
+            return_key(function.qual), annotation_values(self.program, outer, function.module, parsed.returns)
+        )
 
     def _seed_value(self, key: Key, values: Values) -> None:
         if values:

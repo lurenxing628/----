@@ -164,8 +164,7 @@ def _actual_resources(
         for seg in timeline.history_segments
     ]
     if raw_segments and all(
-        machine_id is not None and operator_id is not None
-        for _, _, machine_id, operator_id, _ in raw_segments
+        machine_id is not None and operator_id is not None for _, _, machine_id, operator_id, _ in raw_segments
     ):
         frozen_segments = tuple(raw_segments)
     return machine, operator, frozen_segments
@@ -193,16 +192,16 @@ def ledger_fact_changes(
     positive = timeline.positive_segments
     first_start, confirmed_finish = actual_period(projection)
     status = _STATUSES[projection.execution_state]
-    valid_open = (
-        timeline.open_segment
-        if status == "processing" and source == SourceType.INTERNAL.value
-        else None
-    )
+    valid_open = timeline.open_segment if status == "processing" and source == SourceType.INTERNAL.value else None
     valid_open_ref = None if valid_open is None else valid_open.report.report_ref
     _protection_gaps(projection, reasons, status=status, source=source, valid_open_ref=valid_open_ref)
     _check_protected_intervals(status, reasons, timeline, is_point=is_point, valid_open_ref=valid_open_ref)
     machine, operator, frozen_segments = _actual_resources(
-        projection, resources, source=source, reasons=reasons, timeline=timeline,
+        projection,
+        resources,
+        source=source,
+        reasons=reasons,
+        timeline=timeline,
     )
 
     disposition_kind: Optional[str] = None

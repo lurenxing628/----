@@ -16,9 +16,26 @@ HISTORY_VERSION = "decision-history-v1"
 MAX_HISTORY_EXPORT_ROWS = 100000
 DEFAULT_METRIC_KEYS = ("overdue_count", "total_tardiness_hours", "makespan_hours", "elapsed_seconds")
 HISTORY_STATES = ("all",) + RUN_STATE_VALUES + ("committed",)
-QUERY_FIELDS = ("timeline", "date_from", "date_to", "metric_keys", "comparison", "reference_run_ref",
-                "selected_entry_ref", "range_start", "range_end", "resource_window_days", "state", "sort", "order",
-                "page", "size", "condition_page", "condition_size", "snapshot_ref")
+QUERY_FIELDS = (
+    "timeline",
+    "date_from",
+    "date_to",
+    "metric_keys",
+    "comparison",
+    "reference_run_ref",
+    "selected_entry_ref",
+    "range_start",
+    "range_end",
+    "resource_window_days",
+    "state",
+    "sort",
+    "order",
+    "page",
+    "size",
+    "condition_page",
+    "condition_size",
+    "snapshot_ref",
+)
 _ENTRY = re.compile(r"(?:run:[0-9a-f]{48}|adoption:[0-9a-f]{32})\Z")
 
 
@@ -77,9 +94,12 @@ def _resource_range(raw_start: object, raw_end: object) -> Optional[LocalWindow]
 
 def _metric_keys(value):
     values = value.split(",") if type(value) is str else value
-    if (type(values) not in (list, tuple) or not 1 <= len(values) <= 100
-            or any(type(key) is not str or re.fullmatch(r"[a-z][a-z0-9_]{0,79}", key) is None for key in values)
-            or len(set(values)) != len(values)):
+    if (
+        type(values) not in (list, tuple)
+        or not 1 <= len(values) <= 100
+        or any(type(key) is not str or re.fullmatch(r"[a-z][a-z0-9_]{0,79}", key) is None for key in values)
+        or len(set(values)) != len(values)
+    ):
         reject_history("指标列表无效，请从指标目录重新选择。")
     return list(values)
 
@@ -90,8 +110,13 @@ def admit_history_query(values, *, strict_json: bool) -> Tuple[Dict[str, Any], O
         reject_history("历史筛选含不支持的字段，请重新选择。")
     timeline, comparison = values.get("timeline", "run"), values.get("comparison", "observed")
     state, sort, order = values.get("state", "all"), values.get("sort", "occurred_at"), values.get("order", "desc")
-    if (timeline not in ("run", "official") or comparison not in ("observed", "same_conditions")
-            or state not in HISTORY_STATES or sort != "occurred_at" or order not in ("asc", "desc")):
+    if (
+        timeline not in ("run", "official")
+        or comparison not in ("observed", "same_conditions")
+        or state not in HISTORY_STATES
+        or sort != "occurred_at"
+        or order not in ("asc", "desc")
+    ):
         reject_history("历史时间线、比较方式、状态或排序条件无效。")
     reference = values.get("reference_run_ref")
     if reference is not None and not is_ref(reference):
@@ -106,25 +131,38 @@ def admit_history_query(values, *, strict_json: bool) -> Tuple[Dict[str, Any], O
     raw_start, raw_end = values.get("range_start"), values.get("range_end")
     window = _resource_range(raw_start, raw_end)
     range_start, range_end = (None, None) if window is None else (raw_start, raw_end)
-    query = {"timeline": timeline, "date_from": date_from, "date_to": date_to,
-             "metric_keys": _metric_keys(values.get("metric_keys", DEFAULT_METRIC_KEYS)), "comparison": comparison,
-             "reference_run_ref": reference, "selected_entry_ref": selected,
-             "range_start": range_start, "range_end": range_end,
-             "resource_window_days": _integer(
-                 values.get("resource_window_days", 7), "资源窗口天数", strict_json=strict_json, maximum=366
-             ),
-             "state": state, "sort": sort, "order": order,
-             "page": _integer(values.get("page", 1), "历史页码", strict_json=strict_json),
-             "size": _integer(values.get("size", 20), "每页条数", strict_json=strict_json, allowed=(20, 50)),
-             "condition_page": _integer(values.get("condition_page", 1), "条件页码", strict_json=strict_json),
-             "condition_size": _integer(
-                 values.get("condition_size", 20), "每页条件数", strict_json=strict_json, allowed=(20, 50)
-             ),
-             "snapshot_ref": snapshot}
+    query = {
+        "timeline": timeline,
+        "date_from": date_from,
+        "date_to": date_to,
+        "metric_keys": _metric_keys(values.get("metric_keys", DEFAULT_METRIC_KEYS)),
+        "comparison": comparison,
+        "reference_run_ref": reference,
+        "selected_entry_ref": selected,
+        "range_start": range_start,
+        "range_end": range_end,
+        "resource_window_days": _integer(
+            values.get("resource_window_days", 7), "资源窗口天数", strict_json=strict_json, maximum=366
+        ),
+        "state": state,
+        "sort": sort,
+        "order": order,
+        "page": _integer(values.get("page", 1), "历史页码", strict_json=strict_json),
+        "size": _integer(values.get("size", 20), "每页条数", strict_json=strict_json, allowed=(20, 50)),
+        "condition_page": _integer(values.get("condition_page", 1), "条件页码", strict_json=strict_json),
+        "condition_size": _integer(
+            values.get("condition_size", 20), "每页条件数", strict_json=strict_json, allowed=(20, 50)
+        ),
+        "snapshot_ref": snapshot,
+    }
     return query, window
 
 
 def history_snapshot_scope(query):
     """Pagination changes the view; the selected source and filters bind the read."""
     excluded = ("page", "size", "condition_page", "condition_size", "snapshot_ref")
-    return {"source": "production", "kind": "decision-history", **{key: value for key, value in query.items() if key not in excluded}}
+    return {
+        "source": "production",
+        "kind": "decision-history",
+        **{key: value for key, value in query.items() if key not in excluded},
+    }

@@ -1,6 +1,5 @@
 """Whole-row reads of the raw-selectable tables as stored, and the SQL forms of shared execution rules."""
 
-
 from typing import Any, Dict, Tuple
 
 RAW_SELECTABLE_TABLES: Tuple[str, ...] = (
@@ -62,8 +61,15 @@ def sql_target_quantity_expr(*, piece_id_sql: str, batch_quantity_sql: str) -> s
     return f"(CASE WHEN {piece_id_sql} IS NOT NULL THEN 1 ELSE {batch_quantity_sql} END)"
 
 
-def sql_execution_state_expr(*, target_sql: str, rep_cnt_sql: str, known_qty_sql: str, unk_qty_sql: str,
-                             records_complete_sql: str, any_end_sql: str) -> str:
+def sql_execution_state_expr(
+    *,
+    target_sql: str,
+    rep_cnt_sql: str,
+    known_qty_sql: str,
+    unk_qty_sql: str,
+    records_complete_sql: str,
+    any_end_sql: str,
+) -> str:
     """工序台账四态的 SQL 写法，与 ``classify_execution_state`` 逐条件同构；实参是仓储常量拼出的 SQL 片段。"""
     return (
         f"(CASE WHEN {rep_cnt_sql} > 0 AND {target_sql} IS NOT NULL AND {known_qty_sql} = {target_sql}"

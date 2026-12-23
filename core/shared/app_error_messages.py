@@ -80,8 +80,7 @@ def _validation_error_message(exc: AppError, details: dict) -> str:
     if reason in reason_messages:
         return reason_messages[reason]
     if not (
-        _looks_internal_non_validation_message(exc.message)
-        or _message_mentions_internal_field(exc.message, field)
+        _looks_internal_non_validation_message(exc.message) or _message_mentions_internal_field(exc.message, field)
     ):
         return exc.message
     field_label = user_field_label(field)

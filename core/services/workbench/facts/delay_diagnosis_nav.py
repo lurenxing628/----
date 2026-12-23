@@ -45,9 +45,7 @@ def _carrier_modes(carrier: str, nav_context: Mapping[str, Any]) -> Tuple[bool, 
     use_official = carrier in ("official_plan", "dashboard", "report_overdue") or (
         carrier == "decision" and nav_context.get("side_kind") == "official"
     )
-    use_candidate = carrier == "candidate" or (
-        carrier == "decision" and nav_context.get("side_kind") != "official"
-    )
+    use_candidate = carrier == "candidate" or (carrier == "decision" and nav_context.get("side_kind") != "official")
     return use_official, use_candidate
 
 
@@ -72,7 +70,11 @@ def _gantt_target_for_focus(
             if seg_index is not None:
                 ctx["selected_segment_index"] = seg_index
             identity: _GanttIdentity = ("official", task_ref, seg_index)
-            return None, (identity, _target(_focus_label("在计划甘特定位工序", focus), "gantt", ctx, locate_board=True)), None
+            return (
+                None,
+                (identity, _target(_focus_label("在计划甘特定位工序", focus), "gantt", ctx, locate_board=True)),
+                None,
+            )
     elif use_candidate and run_ref and candidate_ref and op_ref:
         row_ref = focus["row_ref"]
         if row_ref:
@@ -88,12 +90,24 @@ def _gantt_target_for_focus(
             if focus_kind == "machine" and focus.get("machine_ref"):
                 ctx["resource_kind"] = "machine"
                 ctx["resource_ref"] = focus["machine_ref"]
-                return _target(_focus_label("在候选甘特查看设备安排", focus), "gantt", ctx, locate_board=True), None, identity
+                return (
+                    _target(_focus_label("在候选甘特查看设备安排", focus), "gantt", ctx, locate_board=True),
+                    None,
+                    identity,
+                )
             if focus_kind == "operator" and focus.get("operator_ref"):
                 ctx["resource_kind"] = "operator"
                 ctx["resource_ref"] = focus["operator_ref"]
-                return _target(_focus_label("在候选甘特查看人员安排", focus), "gantt", ctx, locate_board=True), None, identity
-            return None, (identity, _target(_focus_label("在候选甘特定位工序", focus), "gantt", ctx, locate_board=True)), None
+                return (
+                    _target(_focus_label("在候选甘特查看人员安排", focus), "gantt", ctx, locate_board=True),
+                    None,
+                    identity,
+                )
+            return (
+                None,
+                (identity, _target(_focus_label("在候选甘特定位工序", focus), "gantt", ctx, locate_board=True)),
+                None,
+            )
     return None, None, None
 
 
@@ -118,25 +132,31 @@ def _resource_and_domain_targets(
         field_plan_ref = plan_ref
         field_task_ref = task_ref
     if focus_kind in ("downtime", "machine") and focus.get("machine_ref"):
-        targets.append(_target(
-            _focus_label("查看设备资料", focus),
-            "process",
-            {"source": "production", "kind": "machine", "entity_ref": focus["machine_ref"]},
-        ))
+        targets.append(
+            _target(
+                _focus_label("查看设备资料", focus),
+                "process",
+                {"source": "production", "kind": "machine", "entity_ref": focus["machine_ref"]},
+            )
+        )
     elif focus_kind == "operator" and focus.get("operator_ref"):
-        targets.append(_target(
-            _focus_label("查看人员资料", focus),
-            "process",
-            {"source": "production", "kind": "operator", "entity_ref": focus["operator_ref"]},
-        ))
+        targets.append(
+            _target(
+                _focus_label("查看人员资料", focus),
+                "process",
+                {"source": "production", "kind": "operator", "entity_ref": focus["operator_ref"]},
+            )
+        )
     elif focus_kind == "gate":
         gate_kind = focus["gate_kind"]
         if gate_kind in ("ready", "material") and batch_ref:
-            targets.append(_target(
-                "查看批次与物料",
-                "batches",
-                {"entity_ref": batch_ref, "focus": "unready"},
-            ))
+            targets.append(
+                _target(
+                    "查看批次与物料",
+                    "batches",
+                    {"entity_ref": batch_ref, "focus": "unready"},
+                )
+            )
         elif gate_kind == "pause":
             ctx = _clean_context({"plan_ref": field_plan_ref, "task_ref": field_task_ref, "operation_ref": op_ref})
             targets.append(_target(_focus_label("查看现场记录", focus, include_segment=False), "field", ctx))
@@ -147,7 +167,9 @@ def _resource_and_domain_targets(
         report_ref = focus["report_ref"]
         ctx_fg = {**ctx, "report_ref": report_ref} if (field_task_ref and report_ref) else ctx
         if field_plan_ref:
-            targets.append(_target(_focus_label("查看现场实际甘特", focus, include_segment=False), "fieldgantt", ctx_fg))
+            targets.append(
+                _target(_focus_label("查看现场实际甘特", focus, include_segment=False), "fieldgantt", ctx_fg)
+            )
         targets.append(_target(_focus_label("查看现场记录", focus, include_segment=False), "field", ctx))
     return targets
 
@@ -206,11 +228,13 @@ def build_check_targets(
 
     calendar_date = nav_facts.get("calendar_date")
     if calendar_date is not None:
-        priority1.append(_target(
-            "查看工作日历",
-            "process",
-            {"source": "production", "kind": "calendar", "month": calendar_date[:7], "date": calendar_date},
-        ))
+        priority1.append(
+            _target(
+                "查看工作日历",
+                "process",
+                {"source": "production", "kind": "calendar", "month": calendar_date[:7], "date": calendar_date},
+            )
+        )
 
     if kind in ("incomplete", "unscheduled_overdue"):
         unplanned_ops = nav_facts.get("unplanned_op_refs") or ()
@@ -218,16 +242,18 @@ def build_check_targets(
         if use_candidate and run_ref and candidate_ref:
             first_op = deferred_ops[0] if deferred_ops else (unplanned_ops[0] if unplanned_ops else None)
             if first_op:
-                priority1.append(_target(
-                    "查看未安排工序",
-                    "gantt",
-                    {
-                        "run_ref": run_ref,
-                        "candidate_ref": candidate_ref,
-                        "operation_ref": first_op,
-                        "candidate_tab": "unplanned",
-                    },
-                ))
+                priority1.append(
+                    _target(
+                        "查看未安排工序",
+                        "gantt",
+                        {
+                            "run_ref": run_ref,
+                            "candidate_ref": candidate_ref,
+                            "operation_ref": first_op,
+                            "candidate_tab": "unplanned",
+                        },
+                    )
+                )
         if batch_ref:
             if deferred_ops:
                 priority1.append(_target("查看批次与物料", "batches", {"entity_ref": batch_ref, "focus": "unready"}))
@@ -252,12 +278,14 @@ def build_check_targets(
     if kind == "actual_overdue":
         in_official_plan = nav_context.get("in_official_plan", True)
         if carrier != "trial" and in_official_plan and plan_ref and batch_ref:
-            priority4.append(_target(
-                "在计划甘特查看批次",
-                "gantt",
-                {"plan_ref": plan_ref, "selected_batch_ref": batch_ref},
-                locate_board=True,
-            ))
+            priority4.append(
+                _target(
+                    "在计划甘特查看批次",
+                    "gantt",
+                    {"plan_ref": plan_ref, "selected_batch_ref": batch_ref},
+                    locate_board=True,
+                )
+            )
         if in_official_plan and plan_ref:
             plan_fg_label = (
                 "查看现场实际甘特（整份计划）"
@@ -272,12 +300,14 @@ def build_check_targets(
 
     if not (priority1 or priority2 or priority3 or priority4):
         if use_official and plan_ref and batch_ref and nav_context.get("in_official_plan", True):
-            priority4.append(_target(
-                "在计划甘特查看批次",
-                "gantt",
-                {"plan_ref": plan_ref, "selected_batch_ref": batch_ref},
-                locate_board=True,
-            ))
+            priority4.append(
+                _target(
+                    "在计划甘特查看批次",
+                    "gantt",
+                    {"plan_ref": plan_ref, "selected_batch_ref": batch_ref},
+                    locate_board=True,
+                )
+            )
         if batch_ref:
             priority4.append(_target("查看批次资料", "batches", {"entity_ref": batch_ref}))
 

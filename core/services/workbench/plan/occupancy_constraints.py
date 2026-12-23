@@ -69,8 +69,9 @@ class RowConstraints:
         self.end_includes_point = window.end_inclusive
         if self.end_includes_point:
             frame.policy_days(end_excl_us // DAY_US - 1, end_excl_us // DAY_US)
-        self._op_types = {} if sources is None else {
-            row["op_type_ref"]: row["op_type_id"] for row in sources["operation_types"]}
+        self._op_types = (
+            {} if sources is None else {row["op_type_ref"]: row["op_type_id"] for row in sources["operation_types"]}
+        )
         self._work_types: Dict[str, int] = {}
         self._rows: List[RcRowInputRow] = []
 
@@ -78,13 +79,24 @@ class RowConstraints:
         """One checked plan row (internal, not an execution seed) whose arrangement the frame already holds."""
         code = self._op_types.get(row["op_type_ref"])
         work_type = 0 if code is None else self._work_types.setdefault(code, len(self._work_types))
-        self._rows.append(RcRowInputRow(
-            arrangement, row["batch_priority"] != "normal",
-            row["retention_reason"] == RetentionReason.WIP_CONTINUATION.value, code is not None, work_type))
+        self._rows.append(
+            RcRowInputRow(
+                arrangement,
+                row["batch_priority"] != "normal",
+                row["retention_reason"] == RetentionReason.WIP_CONTINUATION.value,
+                code is not None,
+                work_type,
+            )
+        )
 
     def submit(self) -> None:
-        self.frame.add(BIT_ROW_CONSTRAINTS, rc_window_idx=self.window, rc_end_includes_point=self.end_includes_point,
-                       rc_rows=self._rows, **self._side_tables())
+        self.frame.add(
+            BIT_ROW_CONSTRAINTS,
+            rc_window_idx=self.window,
+            rc_end_includes_point=self.end_includes_point,
+            rc_rows=self._rows,
+            **self._side_tables(),
+        )
 
     def _side_tables(self) -> Dict[str, Any]:
         if self.sources is None:
@@ -96,26 +108,46 @@ class RowConstraints:
         skill_rows: Dict[str, List[str]] = {}
         for row in facts["skills"]:
             skill_rows.setdefault(row["operator_id"], []).append(row["op_type_id"])
-        declared = {row["operator_id"]: skills_are_declared(row["skills_declared"], row["operator_id"] in skill_rows)
-                    for row in facts["skill_profiles"]}
+        declared = {
+            row["operator_id"]: skills_are_declared(row["skills_declared"], row["operator_id"] in skill_rows)
+            for row in facts["skill_profiles"]
+        }
 
-        def pairs(items: List[Tuple[str, str]], left: Mapping[str, int], right: Mapping[str, int]) -> List[Tuple[int, int]]:
+        def pairs(
+            items: List[Tuple[str, str]], left: Mapping[str, int], right: Mapping[str, int]
+        ) -> List[Tuple[int, int]]:
             return sorted({(left[a], right[b]) for a, b in items if a in left and b in right})
 
         return {
-            "rc_work_types": [RcWorkTypeInputRow(supports_source(work_types[code]["category"], "internal"))
-                              for code in codes],
+            "rc_work_types": [
+                RcWorkTypeInputRow(supports_source(work_types[code]["category"], "internal")) for code in codes
+            ],
             "rc_machines": [RcMachineInputRow(bool(capabilities.get(key))) for key in frame.machine_keys],
-            "rc_machine_types": [RcMachineTypeInputRow(*pair) for pair in pairs(
-                [(machine, code) for machine, types in capabilities.items() for code in types],
-                frame.machines, self._work_types)],
-            "rc_authorizations": [RcAuthorizationInputRow(*pair) for pair in pairs(
-                [(row["operator_id"], row["machine_id"]) for row in facts["authorizations"]],
-                frame.operators, frame.machines)],
+            "rc_machine_types": [
+                RcMachineTypeInputRow(*pair)
+                for pair in pairs(
+                    [(machine, code) for machine, types in capabilities.items() for code in types],
+                    frame.machines,
+                    self._work_types,
+                )
+            ],
+            "rc_authorizations": [
+                RcAuthorizationInputRow(*pair)
+                for pair in pairs(
+                    [(row["operator_id"], row["machine_id"]) for row in facts["authorizations"]],
+                    frame.operators,
+                    frame.machines,
+                )
+            ],
             "rc_operators": [RcOperatorInputRow(declared.get(key, False)) for key in frame.operator_keys],
-            "rc_skills": [RcSkillInputRow(*pair) for pair in pairs(
-                [(operator, code) for operator, codes_ in skill_rows.items() for code in codes_],
-                frame.operators, self._work_types)],
+            "rc_skills": [
+                RcSkillInputRow(*pair)
+                for pair in pairs(
+                    [(operator, code) for operator, codes_ in skill_rows.items() for code in codes_],
+                    frame.operators,
+                    self._work_types,
+                )
+            ],
         }
 
     @staticmethod

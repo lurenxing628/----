@@ -278,7 +278,9 @@ def maintenance_window(db_path: str, *, logger: logging.Logger, action: str) -> 
             with _LOCK_FILE_IO_MUTEX:
                 lock_fd = create_fixed_file_exclusive(lock_path)
                 try:
-                    _write_maintenance_lock_metadata(lock_fd, f"pid={os.getpid()} action={action} ts={datetime.now().isoformat()}")
+                    _write_maintenance_lock_metadata(
+                        lock_fd, f"pid={os.getpid()} action={action} ts={datetime.now().isoformat()}"
+                    )
                 except Exception as e:
                     _cleanup_failed_maintenance_lock(lock_fd, lock_path, logger=logger)
                     raise MaintenanceWindowError("lock_metadata_write_failed", f"维护锁文件写入失败：{e}") from e

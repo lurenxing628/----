@@ -10,13 +10,22 @@ from typing import Any, Dict, List, Optional
 
 from core.models.duration import us_to_hours
 
-HOUR_FIELDS = ("available_hours", "occupied_hours", "summed_load_hours", "outside_calendar_hours", "overlap_hours",
-               "span_occupied_hours", "span_summed_hours", "span_overlap_hours", "overlap_span_hours")
+HOUR_FIELDS = (
+    "available_hours",
+    "occupied_hours",
+    "summed_load_hours",
+    "outside_calendar_hours",
+    "overlap_hours",
+    "span_occupied_hours",
+    "span_summed_hours",
+    "span_overlap_hours",
+    "overlap_span_hours",
+)
 
 
 def us_key(field: str) -> str:
     """The exact microsecond twin of an ``*_hours`` field (``occupied_hours`` -> ``occupied_us``)."""
-    return field[:-len("hours")] + "us"
+    return field[: -len("hours")] + "us"
 
 
 def put_hours(result: Dict[str, Any], field: str, value_us: Optional[int]) -> None:
@@ -83,20 +92,30 @@ def _known(row, field, work_available=True):
 
 def _full_window_pairs(rows):
     """Balance compares complete resource windows, including their idle capacity."""
-    return [row for row in rows if row["work_available"] and row["available_hours"] is not None
-            and row["occupied_hours"] is not None]
+    return [
+        row
+        for row in rows
+        if row["work_available"] and row["available_hours"] is not None and row["occupied_hours"] is not None
+    ]
 
 
 def _known_day_totals_us(rows, field):
     """Ratio subtotals share the known calendar days; incomplete work stays excluded."""
     values = [(_known(row, field), _known(row, "available_hours")) for row in rows if row["work_available"]]
-    pairs = [(numerator, denominator) for numerator, denominator in values
-             if numerator is not None and denominator is not None]
+    pairs = [
+        (numerator, denominator)
+        for numerator, denominator in values
+        if numerator is not None and denominator is not None
+    ]
     return _sum_us([numerator for numerator, _ in pairs]), _sum_us([denominator for _, denominator in pairs])
 
 
 def _ratio(numerator_us: Optional[int], denominator_us: Optional[int]) -> Optional[float]:
-    return float(Fraction(numerator_us, denominator_us)) if numerator_us is not None and denominator_us is not None and denominator_us > 0 else None
+    return (
+        float(Fraction(numerator_us, denominator_us))
+        if numerator_us is not None and denominator_us is not None and denominator_us > 0
+        else None
+    )
 
 
 def _balance(rows):
@@ -112,23 +131,34 @@ def _balance(rows):
         return None, "no_positive_capacity"
     if not occupied:
         return None, "no_occupied_resources"
-    return sqrt(capacity * sum(Fraction(o * o, c) for c, o in positive) / occupied ** 2 - 1), None
+    return sqrt(capacity * sum(Fraction(o * o, c) for c, o in positive) / occupied**2 - 1), None
 
 
 def _balance_fields(rows, identity_unknown, work_available):
     pairs = _full_window_pairs(rows if work_available else [])
     known, reason = _balance(pairs)
-    complete = work_available and not identity_unknown and all(row["available_hours"] is not None
-                and (row["available_hours"] == 0 or row["work_available"] and row["occupied_hours"] is not None)
-                for row in rows)
+    complete = (
+        work_available
+        and not identity_unknown
+        and all(
+            row["available_hours"] is not None
+            and (row["available_hours"] == 0 or row["work_available"] and row["occupied_hours"] is not None)
+            for row in rows
+        )
+    )
     if not complete:
         state = "partial" if pairs else "unavailable"
         value = None
-        reason_value = {"code": "resource_balance_incomplete", "message": "部分资源的完整容量或占用缺项，均衡度显示覆盖不足。"}
+        reason_value = {
+            "code": "resource_balance_incomplete",
+            "message": "部分资源的完整容量或占用缺项，均衡度显示覆盖不足。",
+        }
     else:
         state, value = ("complete", known) if known is not None else ("not_applicable", None)
-        reasons = {"no_positive_capacity": "共同资源集合在此窗口没有正容量，均衡度不适用。",
-                   "no_occupied_resources": "共同窗口内没有资源占用，均衡度不适用。"}
+        reasons = {
+            "no_positive_capacity": "共同资源集合在此窗口没有正容量，均衡度不适用。",
+            "no_occupied_resources": "共同窗口内没有资源占用，均衡度不适用。",
+        }
         reason_value = {"code": reason, "message": reasons[reason]} if reason else None
     return {"balance_cv": value, "known_balance_cv": known, "balance_state": state, "balance_reason": reason_value}
 
@@ -138,30 +168,46 @@ def resource_summary(windows, *, kind, identity_issues=(), work_available=True):
     rows = [row for row in windows if row["resource_kind"] == kind]
     identity = [item for item in identity_issues if item["kind"] == kind]
     workload_unknown = not work_available or bool(identity) or any(not row["work_available"] for row in rows)
-    result: Dict[str, Any] = {"resource_count": len(rows),
-              "known_capacity_count": sum(row["available_hours"] is not None for row in rows),
-              "unknown_capacity_count": sum(row["available_hours"] is None for row in rows),
-              "unknown_workload_count": len(identity),
-              "unknown_workload_resource_count": len(rows) if identity or not work_available else sum(not row["work_available"] for row in rows)}
+    result: Dict[str, Any] = {
+        "resource_count": len(rows),
+        "known_capacity_count": sum(row["available_hours"] is not None for row in rows),
+        "unknown_capacity_count": sum(row["available_hours"] is None for row in rows),
+        "unknown_workload_count": len(identity),
+        "unknown_workload_resource_count": len(rows)
+        if identity or not work_available
+        else sum(not row["work_available"] for row in rows),
+    }
     totals_us: Dict[str, Optional[int]] = {}
     for field in HOUR_FIELDS:
         values = [row[us_key(field)] for row in rows]
         total_us = None if (field != "available_hours" and workload_unknown) or None in values else sum(values)
         totals_us[field] = total_us
         put_hours(result, field, total_us)
-        put_hours(result, "known_" + field, _sum_us([_known(row, field, work_available) for row in rows],
-                                                    empty=not rows and (field == "available_hours" or work_available and not identity)))
+        put_hours(
+            result,
+            "known_" + field,
+            _sum_us(
+                [_known(row, field, work_available) for row in rows],
+                empty=not rows and (field == "available_hours" or work_available and not identity),
+            ),
+        )
     for field in ("task_count", "operation_count"):
         values = [row[field] for row in rows]
         result[field] = None if workload_unknown or None in values else sum(values)
-        known_counts = [value for value in (_known(row, field, work_available) for row in rows)
-                        if value is not None]
-        result["known_" + field] = sum(known_counts) if known_counts or not rows and work_available and not identity else None
-    used = [None if row["operation_count"] is None or not row["work_available"] else row["operation_count"] > 0 for row in rows]
+        known_counts = [value for value in (_known(row, field, work_available) for row in rows) if value is not None]
+        result["known_" + field] = (
+            sum(known_counts) if known_counts or not rows and work_available and not identity else None
+        )
+    used = [
+        None if row["operation_count"] is None or not row["work_available"] else row["operation_count"] > 0
+        for row in rows
+    ]
     result["used_resource_count"], _ = _count(used)
     if identity or not work_available:
         result["used_resource_count"] = None
-    result["known_used_resource_count"] = sum((_known(row, "operation_count") or 0) > 0 for row in rows) if work_available else None
+    result["known_used_resource_count"] = (
+        sum((_known(row, "operation_count") or 0) > 0 for row in rows) if work_available else None
+    )
     for field, flag in FLAG_FIELDS.items():
         result[field], result["known_" + field] = _count([row[flag] for row in rows])
         if identity or not work_available:
@@ -174,7 +220,9 @@ def resource_summary(windows, *, kind, identity_issues=(), work_available=True):
     peaks = [row["peak_utilization"] for row in peak_rows]
     known_peaks = [_known(row, "peak_utilization", work_available) for row in rows]
     peak_unknown = any(row["available_hours"] is None or not row["work_available"] for row in peak_rows)
-    result["peak_utilization"] = None if identity or not work_available or peak_unknown or None in peaks or not peaks else max(peaks)
+    result["peak_utilization"] = (
+        None if identity or not work_available or peak_unknown or None in peaks or not peaks else max(peaks)
+    )
     result["known_peak_utilization"] = max((value for value in known_peaks if value is not None), default=None)
     numerator_us, denominator_us = totals_us["occupied_hours"], totals_us["available_hours"]
     known_numerator_us, known_denominator_us = _known_day_totals_us(rows if work_available else [], "occupied_hours")
@@ -183,15 +231,24 @@ def resource_summary(windows, *, kind, identity_issues=(), work_available=True):
     put_hours(result, "denominator_hours", denominator_us)
     put_hours(result, "known_numerator_hours", known_numerator_us)
     put_hours(result, "known_denominator_hours", known_denominator_us)
-    result.update(utilization_ratio=_ratio(numerator_us, denominator_us),
-                  demand_ratio=_ratio(totals_us["summed_load_hours"], denominator_us),
-                  known_utilization_ratio=_ratio(known_numerator_us, known_denominator_us),
-                  known_demand_ratio=_ratio(known_load_us, known_load_capacity_us))
+    result.update(
+        utilization_ratio=_ratio(numerator_us, denominator_us),
+        demand_ratio=_ratio(totals_us["summed_load_hours"], denominator_us),
+        known_utilization_ratio=_ratio(known_numerator_us, known_denominator_us),
+        known_demand_ratio=_ratio(known_load_us, known_load_capacity_us),
+    )
     result.update(_balance_fields(rows, bool(identity), work_available))
-    unknown = workload_unknown or result["unknown_capacity_count"] > 0 or any(row["state"] in ("partial", "unavailable") for row in rows)
+    unknown = (
+        workload_unknown
+        or result["unknown_capacity_count"] > 0
+        or any(row["state"] in ("partial", "unavailable") for row in rows)
+    )
     known = any(result["known_" + field] is not None for field in HOUR_FIELDS)
-    result["state"] = ("unavailable" if identity or not work_available else "not_applicable") if not rows else (
-        "complete" if not unknown else "partial" if known else "unavailable")
+    result["state"] = (
+        ("unavailable" if identity or not work_available else "not_applicable")
+        if not rows
+        else ("complete" if not unknown else "partial" if known else "unavailable")
+    )
     result["issues"] = _issues([item for row in rows for item in row["issues"]] + identity)
     return result
 

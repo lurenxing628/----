@@ -24,9 +24,7 @@ def missing_tail_op_error(seq: str) -> str:
 
 _ROUTE_SPACE_CHARS = "".join(chr(cp) for cp in PYTHON38_ISSPACE_CODEPOINTS)
 _ROUTE_SPACE_SET = frozenset(_ROUTE_SPACE_CHARS)
-_HORIZONTAL_SPACE_CHARS = "".join(
-    chr(cp) for cp in PYTHON38_ISSPACE_CODEPOINTS if cp not in (0x0A, 0x0D)
-)
+_HORIZONTAL_SPACE_CHARS = "".join(chr(cp) for cp in PYTHON38_ISSPACE_CODEPOINTS if cp not in (0x0A, 0x0D))
 _HORIZONTAL_SPACE_SET = frozenset(_HORIZONTAL_SPACE_CHARS)
 _HORIZONTAL_SPACE_RE = "[" + re.escape(_HORIZONTAL_SPACE_CHARS) + "]*"
 

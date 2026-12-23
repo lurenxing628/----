@@ -57,7 +57,10 @@ class DecisionCompletion:
         )
 
     def groups(self, candidates):
-        rows = [{"candidate_ref": row["candidate_ref"], "completion_scope": self.scope(row["candidate_ref"])} for row in candidates]
+        rows = [
+            {"candidate_ref": row["candidate_ref"], "completion_scope": self.scope(row["candidate_ref"])}
+            for row in candidates
+        ]
         return completion_groups(rows)
 
     def remaining_batches(self, key):
@@ -84,8 +87,10 @@ class DecisionCompletion:
                 self._projections[key] = empty_common_completed_delivery
             elif len(refs) == len(source.batch_refs):
                 self._projections[key] = partial(
-                    common_completed_delivery_from_summaries, refs,
-                    source.side_delivery_summary("reference"), source.side_delivery_summary(key),
+                    common_completed_delivery_from_summaries,
+                    refs,
+                    source.side_delivery_summary("reference"),
+                    source.side_delivery_summary(key),
                     old_covered_refs=source.delivery_covered_batch_refs("reference"),
                     new_covered_refs=source.delivery_covered_batch_refs(key),
                     comparable=source.pair_impact_aggregate(key)["all_comparable"],
@@ -93,7 +98,8 @@ class DecisionCompletion:
             else:
                 self._projections[key] = partial(
                     common_completed_delivery_with_comparability,
-                    source.side_delivery_rows("reference", refs), source.side_delivery_rows(key, refs),
+                    source.side_delivery_rows("reference", refs),
+                    source.side_delivery_rows(key, refs),
                     source.pair_comparable_by_refs(key, refs),
                 )
         return self._projections[key]
@@ -116,17 +122,28 @@ class DecisionCompletion:
 
 
 def compact_completion(value, drill):
-    names = (("complete", "complete_batch_refs"), ("closed_out", "closed_out_batch_refs"),
-             ("incomplete", "incomplete_batch_refs"),
-             ("ordinary_incomplete", "ordinary_incomplete_batch_refs"), ("deferred", "deferred_batch_refs"),
-             ("unknown", "unknown_batch_refs"))
+    names = (
+        ("complete", "complete_batch_refs"),
+        ("closed_out", "closed_out_batch_refs"),
+        ("incomplete", "incomplete_batch_refs"),
+        ("ordinary_incomplete", "ordinary_incomplete_batch_refs"),
+        ("deferred", "deferred_batch_refs"),
+        ("unknown", "unknown_batch_refs"),
+    )
     unplanned = len(value["unplanned_operation_refs"])
     deferred = len(value["deferred_operation_refs"])
-    return {"scope": "full_admission", "state": value["state"], "source_available": True,
-            **{name + "_batch_count": len(value[key]) for name, key in names},
+    return {
+        "scope": "full_admission",
+        "state": value["state"],
+        "source_available": True,
+        **{name + "_batch_count": len(value[key]) for name, key in names},
+        "unplanned_operation_count": unplanned,
+        "deferred_operation_count": deferred,
+        "remaining_work": {
+            "metrics": public_preparation_metrics(value["remaining_work"]["metrics"]),
+            "operation_count": unplanned + deferred,
             "unplanned_operation_count": unplanned,
             "deferred_operation_count": deferred,
-            "remaining_work": {"metrics": public_preparation_metrics(value["remaining_work"]["metrics"]),
-                "operation_count": unplanned + deferred,
-                "unplanned_operation_count": unplanned,
-                "deferred_operation_count": deferred}, "drill": drill}
+        },
+        "drill": drill,
+    }

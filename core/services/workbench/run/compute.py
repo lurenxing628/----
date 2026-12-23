@@ -27,7 +27,13 @@ from .solve_wire import encode_solve_request
 
 
 def compute_candidate_run(
-    run_input: AdmittedRunInput, execution_projections, *, capture, dispositions, evaluated_at: datetime, run_ref: str,
+    run_input: AdmittedRunInput,
+    execution_projections,
+    *,
+    capture,
+    dispositions,
+    evaluated_at: datetime,
+    run_ref: str,
     solve_host: SolveHost,
 ) -> CandidateRunComputation:
     """从受理归档 ``capture`` 算出运行 ``run_ref`` 的候选，不碰任何在线连接（worker 持排产锁）；归档读源不开 SQLite 事务，
@@ -68,7 +74,9 @@ def _computation(business, outcome: SolveOutcome) -> CandidateRunComputation:
     has_chassis = cards[0].role is not None
     plan_rows = business.facts.active_chassis_scope(business.baseline_version).plan_rows if has_chassis else {}
     rejections: Dict[int, CandidateRunInputError] = {
-        index: rejection_error(card, business=business) for index, card in enumerate(cards) if card.rejection is not None
+        index: rejection_error(card, business=business)
+        for index, card in enumerate(cards)
+        if card.rejection is not None
     }
     if outcome.selected_card_index is None:
         raise rejections[max(rejections)]
@@ -84,31 +92,46 @@ def _computation(business, outcome: SolveOutcome) -> CandidateRunComputation:
         sequence = len(by_index)
         fills = fills_by_index[index]
         by_index[index] = card_candidate(
-            card, card.plan, key=f"business_{sequence + 1}" if card.role is None else card.role, sequence=sequence,
-            representatives=representatives(index, outcome.directions), business=business,
-            reused=None if card.reused_from is None else next(
-                c for c in by_index.values() if c.strategy_role == card.reused_from
-            ),
-            card_business=inputs.of(fills), operation_efforts=result_efforts.for_fills(fills),
+            card,
+            card.plan,
+            key=f"business_{sequence + 1}" if card.role is None else card.role,
+            sequence=sequence,
+            representatives=representatives(index, outcome.directions),
+            business=business,
+            reused=None
+            if card.reused_from is None
+            else next(c for c in by_index.values() if c.strategy_role == card.reused_from),
+            card_business=inputs.of(fills),
+            operation_efforts=result_efforts.for_fills(fills),
         )
-    winners = {direction.objective: None if direction.winner_card_index is None
-               else by_index[direction.winner_card_index].key for direction in outcome.directions}
+    winners = {
+        direction.objective: None if direction.winner_card_index is None else by_index[direction.winner_card_index].key
+        for direction in outcome.directions
+    }
     primary = business.config.objective
     conflicts = fill_issue_conflicts(outcome.fill_issues, business=business, plan_rows=plan_rows)
     cards_meta = None
     if has_chassis:
         winner = next(direction.winner_card_index for direction in outcome.directions if direction.objective == primary)
-        cards_meta = strategy_cards(cards, by_index, selected=outcome.selected_card_index, winner=winner,
-                                    primary=primary, conflicts=conflicts, rejections=rejections)
+        cards_meta = strategy_cards(
+            cards,
+            by_index,
+            selected=outcome.selected_card_index,
+            winner=winner,
+            primary=primary,
+            conflicts=conflicts,
+            rejections=rejections,
+        )
     selected = by_index[outcome.selected_card_index]
     selected_input = selected.business
-    is_partial = (
-        selected.payload.scheduled_op_ids != selected_input.allowed_op_ids
-        or any(row["status"] == "skipped" for row in selected_input.dispositions)
+    is_partial = selected.payload.scheduled_op_ids != selected_input.allowed_op_ids or any(
+        row["status"] == "skipped" for row in selected_input.dispositions
     )
     return CandidateRunComputation(
         candidates=tuple(by_index.values()),
-        selection=build_selection(selected, outcome.directions, winners=winners, primary=primary, cards_meta=cards_meta),
+        selection=build_selection(
+            selected, outcome.directions, winners=winners, primary=primary, cards_meta=cards_meta
+        ),
         process=saved_process(outcome, business.config),
         state="partial" if is_partial else "complete",
         original_infeasible_batch_refs=frozenset(

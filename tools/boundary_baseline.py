@@ -117,10 +117,7 @@ def write_baseline(
         "rule": rule,
         "scan_roots": list(scan_roots),
         "note": note,
-        "entries": [
-            {"path": key[0], "kind": key[1], "count": value}
-            for key, value in sorted(counts.items())
-        ],
+        "entries": [{"path": key[0], "kind": key[1], "count": value} for key, value in sorted(counts.items())],
     }
     directory = os.path.dirname(path)
     os.makedirs(directory, exist_ok=True)

@@ -48,8 +48,7 @@ def test_windows_bind_publishes_reserved_endpoint_without_reverse_dns(monkeypatc
     server.socket = Listener()
     server.server_address = ("127.0.0.1", 0)
     server.server_bind()
-    assert calls == [("setsockopt", socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1),
-                     ("bind", ("127.0.0.1", 0))]
+    assert calls == [("setsockopt", socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1), ("bind", ("127.0.0.1", 0))]
     assert server.server_address == ("127.0.0.1", 32123)
     assert server.server_name == "127.0.0.1"
     assert server.server_port == 32123
@@ -282,7 +281,10 @@ def test_local_shutdown_peer_allows_bound_unicast_and_rejects_foreign_lan_peers(
             headers={"X-APS-Shutdown-Token": token},
             environ_overrides={"SERVER_NAME": "localhost", "REMOTE_ADDR": "192.168.1.50"},
         )
-        assert fallback_resp.status_code == 202 and fallback_resp.get_json() == {"app": "aps", "status": "shutting_down"}
+        assert fallback_resp.status_code == 202 and fallback_resp.get_json() == {
+            "app": "aps",
+            "status": "shutting_down",
+        }
         assert len(shutdown_calls) == 4
 
         # 绑定 0.0.0.0 时即使 APS_HOST 有单播值，也必须以 SERVER_NAME=0.0.0.0 为准拒绝非回环来源。

@@ -105,8 +105,16 @@ def _duplicates(kind, rows):
         if len(repeated) > 1:
             first = repeated[0]["row"]
             for row in repeated:
-                _issue(row, REQUIRED[kind][-1], "同一图号" + ("和工序" if kind == "hours" else "")
-                       + "在文件中重复，第一次出现在第 " + str(first) + " 行。请合并重复行后重新导入。", "duplicate_entry")
+                _issue(
+                    row,
+                    REQUIRED[kind][-1],
+                    "同一图号"
+                    + ("和工序" if kind == "hours" else "")
+                    + "在文件中重复，第一次出现在第 "
+                    + str(first)
+                    + " 行。请合并重复行后重新导入。",
+                    "duplicate_entry",
+                )
 
 
 def decode_process_file(kind, content, fmt):
@@ -116,8 +124,9 @@ def decode_process_file(kind, content, fmt):
         header = next(source, None)
         if header is None or header[2]:
             raise file_error("文件没有有效表头。请下载模板对照后重新导入。", field="headers")
-        fields = match_headers(header[1], _header_fields(kind), {field: LABELS[field] for field in REQUIRED[kind]},
-                               error=file_error)
+        fields = match_headers(
+            header[1], _header_fields(kind), {field: LABELS[field] for field in REQUIRED[kind]}, error=file_error
+        )
         rows = []
         for number, values, errors in source:
             if not errors and all(value is None or value == "" for value in values):

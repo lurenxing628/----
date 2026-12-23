@@ -107,12 +107,17 @@ def prepare_system_restore_startup(app, *, startup_check: StartupRestoreCheck) -
 def configure_system_restore_recovery(app, *, job_ref):
     from .workbench_system_restore import make_workbench_system_restore_recovery_app
 
-    app.config.update(WORKBENCH_RUN_JOBS_ENABLED=False, WORKBENCH_CANDIDATE_ADOPTION_ENABLED=False,
-                      WORKBENCH_CALIBRATION_ADOPTION_ENABLED=False, WORKBENCH_RUN_RUNTIME_REASON=RECOVERY)
+    app.config.update(
+        WORKBENCH_RUN_JOBS_ENABLED=False,
+        WORKBENCH_CANDIDATE_ADOPTION_ENABLED=False,
+        WORKBENCH_CALIBRATION_ADOPTION_ENABLED=False,
+        WORKBENCH_RUN_RUNTIME_REASON=RECOVERY,
+    )
     app.extensions.pop(RUN_DISPATCHER_EXTENSION, None)
     app.extensions[RECOVERY] = True
     app.wsgi_app = make_workbench_system_restore_recovery_app(
-        app.config["DATABASE_PATH"], app.config["WORKBENCH_SYSTEM_JOURNAL_DIR"], app.logger, job_ref=job_ref)
+        app.config["DATABASE_PATH"], app.config["WORKBENCH_SYSTEM_JOURNAL_DIR"], app.logger, job_ref=job_ref
+    )
 
 
 class WorkbenchSystemRestoreRecoveryHost:

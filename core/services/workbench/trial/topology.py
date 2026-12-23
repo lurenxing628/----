@@ -102,11 +102,7 @@ def source_predecessors(origin) -> Tuple[Dict[int, List[str]], List[Dict[str, An
         batch["batch_id"]: (origin.operations[batch["batch_id"]], batch["quantity"])
         for batch in origin.batches.values()
     }
-    split = {
-        batch_id: item
-        for batch_id, item in members.items()
-        if any(op["piece_id"] is not None for op in item[0])
-    }
+    split = {batch_id: item for batch_id, item in members.items() if any(op["piece_id"] is not None for op in item[0])}
     works, problems = split_batch_work(split)
     problems = [item for item in problems if item["batch_id"] in origin.participating_batch_ids]
     previous = predecessor_refs(chain.from_iterable(works.values()), origin.refs_by_op_id)
@@ -129,8 +125,7 @@ def source_predecessors_by_ref(
     if batch_id is None:
         return {refs_by_op_id[op_id]: tuple(preds) for op_id, preds in predecessors_by_op_id.items()}
     return {
-        refs_by_op_id[op["id"]]: tuple(predecessors_by_op_id.get(op["id"], ()))
-        for op in origin.operations[batch_id]
+        refs_by_op_id[op["id"]]: tuple(predecessors_by_op_id.get(op["id"], ())) for op in origin.operations[batch_id]
     }
 
 

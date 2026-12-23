@@ -125,7 +125,10 @@ def candidate_connect(path):
 
 
 def _seed_standard_run_db(conn, *, machine_name="Lathe", operator_name="Operator", part_name="Part"):
-    conn.execute("INSERT INTO WorkbenchCalendarDefaults(singleton,periods_json) VALUES (1,?)", ('[{"start":"08:00","end":"16:00","day_offset":0}]',))
+    conn.execute(
+        "INSERT INTO WorkbenchCalendarDefaults(singleton,periods_json) VALUES (1,?)",
+        ('[{"start":"08:00","end":"16:00","day_offset":0}]',),
+    )
     conn.execute("INSERT INTO OpTypes(op_type_id,name) VALUES ('T1','Turning')")
     conn.execute("INSERT INTO Machines(machine_id,name) VALUES ('M1',?)", (machine_name,))
     conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('M1','T1')")
@@ -138,13 +141,25 @@ def _seed_standard_run_db(conn, *, machine_name="Lathe", operator_name="Operator
 
 class RunCase(LedgerCase):
     def batch(self, code, **patch):
-        vals = dict(batch_id=code, part_no="P1", quantity=3, due_date="2026-09-25", ready_status="yes", priority="normal")
+        vals = dict(
+            batch_id=code, part_no="P1", quantity=3, due_date="2026-09-25", ready_status="yes", priority="normal"
+        )
         vals.update(patch)
         insert_row(self.conn, "Batches", vals)
 
     def operation(self, batch="B1", seq=1, **patch):
-        vals = dict(op_code=f"{batch}-{seq}", batch_id=batch, seq=seq, op_type_id="T1", op_type_name="Turning",
-                    source="internal", setup_us=0, unit_us=HOUR_US // 4, machine_id="M1", operator_id="O1")
+        vals = dict(
+            op_code=f"{batch}-{seq}",
+            batch_id=batch,
+            seq=seq,
+            op_type_id="T1",
+            op_type_name="Turning",
+            source="internal",
+            setup_us=0,
+            unit_us=HOUR_US // 4,
+            machine_id="M1",
+            operator_id="O1",
+        )
         vals.update(patch)
         insert_row(self.conn, "BatchOperations", vals)
         op_id = self.conn.execute("SELECT id FROM BatchOperations WHERE op_code=?", (vals["op_code"],)).fetchone()[0]
@@ -167,8 +182,14 @@ class RunCase(LedgerCase):
         return op_id
 
     def settings(self, *batch_ids, **patch):
-        res = dict(batch_refs=[self.ref("batch", c) for c in (batch_ids or ("B1",))], start_date="2026-09-09",
-                   end_date="2026-09-25", ready_check=True, missing_resource_policy="auto_assign", completed_policy="preserve_actuals")
+        res = dict(
+            batch_refs=[self.ref("batch", c) for c in (batch_ids or ("B1",))],
+            start_date="2026-09-09",
+            end_date="2026-09-25",
+            ready_check=True,
+            missing_resource_policy="auto_assign",
+            completed_policy="preserve_actuals",
+        )
         res.update(patch)
         return res
 
@@ -177,7 +198,11 @@ class RunCase(LedgerCase):
         run_input = admit_preflight_input(self.settings(*selected, start_date=start_date, **patch))
         with LivePreflightFacts.open(self.conn) as facts:
             scope = facts.bind_scope(resolve_active_scope(self.conn, batch_refs=run_input.settings["batch_refs"]))
-            closeout = closeout_scope(facts.capture.table("BatchOperations"), set(selected), facts.active_chassis_scope(scope.latest_version or 0).batch_ids)
+            closeout = closeout_scope(
+                facts.capture.table("BatchOperations"),
+                set(selected),
+                facts.active_chassis_scope(scope.latest_version or 0).batch_ids,
+            )
             loaded = materialize_closure(facts, closeout)
         return run_execution_projections(run_input.dates.start, project_loaded_fact_map(loaded), facts=facts)
 
@@ -189,15 +214,22 @@ class RunCase(LedgerCase):
 
 def run_job_service(conn, enabled=True, *, clock=lambda: RUN_NOW):
     return WorkbenchRunService(
-        conn, integration_enabled=enabled, input_loader=load_preflight_input, input_resolver=evaluate_preflight_input,
-        input_admitter=admit_preflight_input_token, context_factory=issue_write_context,
-        context_admitter=admit_write_context, clock=clock,
+        conn,
+        integration_enabled=enabled,
+        input_loader=load_preflight_input,
+        input_resolver=evaluate_preflight_input,
+        input_admitter=admit_preflight_input_token,
+        context_factory=issue_write_context,
+        context_admitter=admit_write_context,
+        clock=clock,
     )
 
 
 class JobCase(RunCase):
     def preflight(self, settings=None, ttl=900, *, evaluated_at=RUN_NOW):
-        prepared = PreflightService(self.conn).evaluate_input(settings or self.settings(), material_day=date.today().isoformat(), evaluated_at=evaluated_at)
+        prepared = PreflightService(self.conn).evaluate_input(
+            settings or self.settings(), material_day=date.today().isoformat(), evaluated_at=evaluated_at
+        )
         return issue_preflight_input_token(prepared, ttl_seconds=ttl)[0]
 
     def intent(self, settings=None):
@@ -221,7 +253,9 @@ def run_case(schema_conn):
     yield case
 
 
-def _make_disk_job_case(path, *, app_name, machine_name="Lathe", operator_name="Operator", part_name="Part", verify_schema=False):
+def _make_disk_job_case(
+    path, *, app_name, machine_name="Lathe", operator_name="Operator", part_name="Part", verify_schema=False
+):
     conn = current_database(path) if verify_schema else open_test_connection(path, timeout=15)
     if not verify_schema:
         conn.close()
@@ -253,8 +287,12 @@ def job_case(tmp_path):
 @pytest.fixture(name="candidate_case")
 def candidate_case(tmp_path):
     case, conn = _make_disk_job_case(
-        tmp_path / "bl-candidates.sqlite", app_name="bl-candidate-tests",
-        machine_name="Original lathe", operator_name="Original operator", part_name="Original part", verify_schema=True,
+        tmp_path / "bl-candidates.sqlite",
+        app_name="bl-candidate-tests",
+        machine_name="Original lathe",
+        operator_name="Original operator",
+        part_name="Original part",
+        verify_schema=True,
     )
     with case.app.app_context():
         yield case
@@ -273,7 +311,15 @@ def prepare_run_input(conn, settings, projections, *, evaluated_at=DEFAULT_EVALU
             resource_refs={ref for row in projections.by_ref.values() for ref in projection_resource_refs(row)},
         )
     facts.bind_execution(projections)
-    return prepare_business_input(run_input, projections, facts=facts, selection=selection, evaluated_at=evaluated_at, baseline_version=scope.latest_version, **kwargs)
+    return prepare_business_input(
+        run_input,
+        projections,
+        facts=facts,
+        selection=selection,
+        evaluated_at=evaluated_at,
+        baseline_version=scope.latest_version,
+        **kwargs,
+    )
 
 
 def admitted_dispositions(conn, settings, projections, *, evaluated_at=DEFAULT_EVALUATED_AT):
@@ -290,8 +336,20 @@ def compute_admitted(conn, settings, projections, dispositions, *, evaluated_at=
         busy_refs = [ref for ref, row in projections.by_ref.items() if row.execution_state != "unreported"]
         with ExecutionLedgerService(conn).read_snapshot() as ledger:
             busy_ops = {ref: row["batch_id"] for ref, row in ledger.reader.operation_rows(ledger, busy_refs).items()}
-        archive = capture.scoped_archive(capture.prepare_scoped_archive(run_input.settings["batch_refs"], baseline_version=baseline_version, busy_operations=busy_ops))
-    return compute_candidate_run(run_input, projections, capture=ArchivedFactsCapture(archive), dispositions=admitted, evaluated_at=evaluated_at, run_ref="compute-support-run", solve_host=SHARED_SOLVE_HOST)
+        archive = capture.scoped_archive(
+            capture.prepare_scoped_archive(
+                run_input.settings["batch_refs"], baseline_version=baseline_version, busy_operations=busy_ops
+            )
+        )
+    return compute_candidate_run(
+        run_input,
+        projections,
+        capture=ArchivedFactsCapture(archive),
+        dispositions=admitted,
+        evaluated_at=evaluated_at,
+        run_ref="compute-support-run",
+        solve_host=SHARED_SOLVE_HOST,
+    )
 
 
 def selected_candidate(result):
@@ -300,7 +358,13 @@ def selected_candidate(result):
 
 
 def compute_run(conn, settings, projections, *, evaluated_at=DEFAULT_EVALUATED_AT):
-    return compute_admitted(conn, settings, projections, admitted_dispositions(conn, settings, projections, evaluated_at=evaluated_at), evaluated_at=evaluated_at)
+    return compute_admitted(
+        conn,
+        settings,
+        projections,
+        admitted_dispositions(conn, settings, projections, evaluated_at=evaluated_at),
+        evaluated_at=evaluated_at,
+    )
 
 
 def unchanged(case, action):
@@ -313,7 +377,9 @@ def unchanged(case, action):
 
 def compute(case, settings=None, *, key="run-request-00000001"):
     accepted = case.accept(key=key, settings=settings)
-    res = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    res = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
+        accepted["run_ref"], admit_claim=nullcontext(True)
+    )
     return res["run_ref"], [row["candidate_ref"] for row in res["candidates"]]
 
 
@@ -332,14 +398,19 @@ def compute_two_objectives(case, *extra_codes):
 
 
 def candidate_api(case):
-    return mount_route_client(case.app, "bl_candidates", register_run_candidate_routes, lambda: candidate_connect(case.path), read_only=True)
+    return mount_route_client(
+        case.app, "bl_candidates", register_run_candidate_routes, lambda: candidate_connect(case.path), read_only=True
+    )
 
 
 def stored_candidate_artifact(conn, ref):
     raw = conn.execute("SELECT artifact_json FROM WorkbenchRunCandidates WHERE candidate_ref=?", (ref,)).fetchone()[0]
     tasks = [
         {k: row[k] for k in ("op_id", "source", "machine_id", "operator_id", "start_us", "end_us", "retention_reason")}
-        for row in conn.execute("SELECT op_id,source,machine_id,operator_id,start_us,end_us,retention_reason FROM WorkbenchRunCandidateTasks WHERE candidate_ref=? ORDER BY ordinal", (ref,))
+        for row in conn.execute(
+            "SELECT op_id,source,machine_id,operator_id,start_us,end_us,retention_reason FROM WorkbenchRunCandidateTasks WHERE candidate_ref=? ORDER BY ordinal",
+            (ref,),
+        )
     ]
     return {"artifact": json.loads(raw), "tasks": tasks}
 
@@ -348,13 +419,17 @@ def _default_adopt_clock(conn):
     def _read():
         row = conn.execute("SELECT accepted_at FROM WorkbenchRunJobs ORDER BY rowid DESC LIMIT 1").fetchone()
         return datetime.fromisoformat(row[0]) if row is not None and row[0] else datetime.now()
+
     return _read
 
 
 def candidate_adopt_service(conn, enabled=True, *, clock=None):
     return WorkbenchRunCandidateAdoptionService(
-        conn, integration_enabled=enabled, context_factory=issue_write_context,
-        context_admitter=admit_write_context, clock=_default_adopt_clock(conn) if clock is None else clock,
+        conn,
+        integration_enabled=enabled,
+        context_factory=issue_write_context,
+        context_admitter=admit_write_context,
+        clock=_default_adopt_clock(conn) if clock is None else clock,
     )
 
 
@@ -380,7 +455,9 @@ def _appended_source_rows(before, after, table):
 def assert_dashboard_task_appends(before, after):
     tasks = _appended_source_rows(before, after, "Schedule")
     items = _appended_source_rows(before, after, "WorkbenchDashboardItems")
-    expected = Counter((("str", cat), ("NoneType", None), r[3], ("NoneType", None)) for r in tasks for cat in ("actual", "downtime"))
+    expected = Counter(
+        (("str", cat), ("NoneType", None), r[3], ("NoneType", None)) for r in tasks for cat in ("actual", "downtime")
+    )
     assert Counter(tuple(r[2:]) for r in items) == expected
     for r in items:
         k, v = r[1]
@@ -388,9 +465,20 @@ def assert_dashboard_task_appends(before, after):
 
 
 def assert_retained(before, after):
-    append_only = {"Schedule", "ScheduleHistory", "ScheduleVersionBatches", "ScheduleDeferredOperations", "ScheduleFrozenSegments",
-                   "ScheduleVersionRelations", "ScheduleCriticalChain", "ScheduleVersionSeq", "OperationLogs",
-                   "WorkbenchCommandReceipts", "WorkbenchHistoryEntries", "WorkbenchPlanSourceRefs"}
+    append_only = {
+        "Schedule",
+        "ScheduleHistory",
+        "ScheduleVersionBatches",
+        "ScheduleDeferredOperations",
+        "ScheduleFrozenSegments",
+        "ScheduleVersionRelations",
+        "ScheduleCriticalChain",
+        "ScheduleVersionSeq",
+        "OperationLogs",
+        "WorkbenchCommandReceipts",
+        "WorkbenchHistoryEntries",
+        "WorkbenchPlanSourceRefs",
+    }
     assert set(before) == set(after)
     for name, rows in before.items():
         if name == "WorkbenchDashboardItems":
@@ -404,7 +492,9 @@ def assert_retained(before, after):
 
 def candidate_adopt_api(case, enabled=True, connection_factory=candidate_connect):
     case.app.config["WORKBENCH_CANDIDATE_ADOPTION_ENABLED"] = enabled
-    return mount_route_client(case.app, "workbench", register_run_candidate_adoption_routes, lambda: connection_factory(case.path))
+    return mount_route_client(
+        case.app, "workbench", register_run_candidate_adoption_routes, lambda: connection_factory(case.path)
+    )
 
 
 def read_view(load, conn, *args, **kwargs):
@@ -442,7 +532,9 @@ def owned_case(job_case, tmp_path):
     case = job_case
     case.app.config["DATABASE_PATH"] = str(case.path)
     case.runtime_dir = str(tmp_path / "launcher")
-    case.lock_payload = acquire_runtime_lock(case.runtime_dir, owner=current_runtime_owner(), exe_path=current_process_executable(), db_path=str(case.path))
+    case.lock_payload = acquire_runtime_lock(
+        case.runtime_dir, owner=current_runtime_owner(), exe_path=current_process_executable(), db_path=str(case.path)
+    )
     try:
         yield case
     finally:
@@ -485,7 +577,11 @@ def runtime_intent(client, case, key="runtime-request-00000001"):
     ref = resp.get_json()["data"]["input_ref"]
     prev = client.post(SCHEDULING_BASE + "/runs/preview", json={"input_ref": ref})
     assert prev.status_code == 200, prev.get_json()
-    return {"input_ref": ref, "write_token": prev.get_json()["data"]["write_context"]["write_token"], "request_key": key}
+    return {
+        "input_ref": ref,
+        "write_token": prev.get_json()["data"]["write_context"]["write_token"],
+        "request_key": key,
+    }
 
 
 @contextmanager
@@ -514,7 +610,22 @@ def preflight_seed(conn, count=1):
     for i in range(count):
         code = f"PF-{i:04d}"
         insert_row(conn, "Batches", dict(batch_id=code, part_no="P1", quantity=3, ready_status="yes"))
-        insert_row(conn, "BatchOperations", dict(op_code=code + "-1", batch_id=code, seq=1, op_type_id="OT1", op_type_name="精加工", source="internal", setup_us=0, unit_us=0, machine_id="M1", operator_id="O1"))
+        insert_row(
+            conn,
+            "BatchOperations",
+            dict(
+                op_code=code + "-1",
+                batch_id=code,
+                seq=1,
+                op_type_id="OT1",
+                op_type_name="精加工",
+                source="internal",
+                setup_us=0,
+                unit_us=0,
+                machine_id="M1",
+                operator_id="O1",
+            ),
+        )
     conn.commit()
 
 
@@ -542,16 +653,37 @@ def pf(schema_conn):
 
 
 def preflight_ref_for(conn, code="PF-0000"):
-    return conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='batch' AND entity_key=? AND active=1", (code,)).fetchone()[0]
+    return conn.execute(
+        "SELECT ref FROM WorkbenchEntityRefs WHERE kind='batch' AND entity_key=? AND active=1", (code,)
+    ).fetchone()[0]
 
 
 def preflight_payload(client, **patch):
-    return {"batch_refs": [preflight_ref_for(client.conn)], "start_date": "2026-09-09", "end_date": "2026-09-09",
-            "ready_check": True, "missing_resource_policy": "auto_assign", "completed_policy": "preserve_actuals", **patch}
+    return {
+        "batch_refs": [preflight_ref_for(client.conn)],
+        "start_date": "2026-09-09",
+        "end_date": "2026-09-09",
+        "ready_check": True,
+        "missing_resource_policy": "auto_assign",
+        "completed_policy": "preserve_actuals",
+        **patch,
+    }
 
 
 def deny_writes(action, _one, _two, _db, _trigger):
-    return sqlite3.SQLITE_DENY if action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE, sqlite3.SQLITE_CREATE_TABLE, sqlite3.SQLITE_ALTER_TABLE, sqlite3.SQLITE_DROP_TABLE) else sqlite3.SQLITE_OK
+    return (
+        sqlite3.SQLITE_DENY
+        if action
+        in (
+            sqlite3.SQLITE_INSERT,
+            sqlite3.SQLITE_UPDATE,
+            sqlite3.SQLITE_DELETE,
+            sqlite3.SQLITE_CREATE_TABLE,
+            sqlite3.SQLITE_ALTER_TABLE,
+            sqlite3.SQLITE_DROP_TABLE,
+        )
+        else sqlite3.SQLITE_OK
+    )
 
 
 @contextmanager
@@ -569,7 +701,11 @@ def read_only_snapshot(conn):
     finally:
         conn.set_authorizer(lambda *_: sqlite3.SQLITE_OK)
         conn.execute("PRAGMA query_only=" + str(qo))
-    assert all_rows(conn) == before and [tuple(r) for r in conn.execute("SELECT * FROM sqlite_master ORDER BY name")] == schema and conn.total_changes == changes
+    assert (
+        all_rows(conn) == before
+        and [tuple(r) for r in conn.execute("SELECT * FROM sqlite_master ORDER BY name")] == schema
+        and conn.total_changes == changes
+    )
 
 
 def preflight_checked(client, **patch):
@@ -592,7 +728,11 @@ class LedgerPlanBinds:
 
     def live_snapshots(self) -> List[List[Optional[Tuple[str, int]]]]:
         return [
-            [None if i["plan"] is None else (i["plan"]["plan_ref"], i["plan"]["version"]) for i in self.binds if i["scope"] is f.ledger]
+            [
+                None if i["plan"] is None else (i["plan"]["plan_ref"], i["plan"]["version"])
+                for i in self.binds
+                if i["scope"] is f.ledger
+            ]
             for f in self.live_facts
         ]
 
@@ -619,9 +759,12 @@ def ledger_plan_binds(monkeypatch) -> Iterator[LedgerPlanBinds]:
 
 
 _JSON_CODES = {
-    json.dumps.__code__: "json.dumps", json.loads.__code__: "json.loads",
-    json.JSONEncoder.encode.__code__: "JSONEncoder.encode", json.JSONEncoder.iterencode.__code__: "JSONEncoder.iterencode",
-    json.JSONDecoder.decode.__code__: "JSONDecoder.decode", json.JSONDecoder.raw_decode.__code__: "JSONDecoder.raw_decode",
+    json.dumps.__code__: "json.dumps",
+    json.loads.__code__: "json.loads",
+    json.JSONEncoder.encode.__code__: "JSONEncoder.encode",
+    json.JSONEncoder.iterencode.__code__: "JSONEncoder.iterencode",
+    json.JSONDecoder.decode.__code__: "JSONDecoder.decode",
+    json.JSONDecoder.raw_decode.__code__: "JSONDecoder.raw_decode",
 }
 _ADOPTION_TIME_KEYS = {"accepted_at", "started_at", "finished_at", "adopted_at", "committed_at_utc", "schedule_time"}
 
@@ -698,6 +841,7 @@ def observe_transactions(conn, *, counted: Tuple[Callable, ...] = ()) -> Iterato
 def observe_adoption_encodings(conn, monkeypatch) -> Iterator[TransactionJsonLog]:
     real = history_writer.canonical_json
     with observe_transactions(conn, counted=(schedule_repo.stored_instants,)) as log, monkeypatch.context() as patch:
+
         def _enc(value):
             log.events.append(("call", "times_json" if value.keys() == _ADOPTION_TIME_KEYS else "entry_json"))
             return real(value)
@@ -710,15 +854,34 @@ def assert_adoption_write_pre_encoded(conn, log: TransactionJsonLog, adopted: Ma
     (write,) = [tx for tx in log.write_transactions() if tx.runs("INSERT INTO Schedule (")]
     assert write.end == "COMMIT" and write.runs("INSERT INTO WorkbenchHistoryEntries")
     version = adopted["data"]["official_plan"]["version"]
-    rows = conn.execute("SELECT start_time, end_time, start_us, end_us, is_point_event FROM Schedule WHERE version=?", (version,)).fetchall()
-    assert rows and log.calls("stored_instants") == len(rows) and log.calls("entry_json") == 1 and write.calls == ["times_json"]
-    assert all((r["start_time"], r["end_time"], r["is_point_event"]) == (us_to_iso(r["start_us"]), us_to_iso(r["end_us"]), int(r["start_us"] == r["end_us"])) for r in rows)
+    rows = conn.execute(
+        "SELECT start_time, end_time, start_us, end_us, is_point_event FROM Schedule WHERE version=?", (version,)
+    ).fetchall()
+    assert (
+        rows
+        and log.calls("stored_instants") == len(rows)
+        and log.calls("entry_json") == 1
+        and write.calls == ["times_json"]
+    )
+    assert all(
+        (r["start_time"], r["end_time"], r["is_point_event"])
+        == (us_to_iso(r["start_us"]), us_to_iso(r["end_us"]), int(r["start_us"] == r["end_us"]))
+        for r in rows
+    )
     head = conn.execute("SELECT adopted_at, schedule_time FROM ScheduleHistory WHERE version=?", (version,)).fetchone()
-    (committed_at_utc,) = conn.execute("SELECT committed_at_utc FROM WorkbenchCommandReceipts WHERE request_key=?", (request_key,)).fetchone()
-    (times_json,) = conn.execute("SELECT times_json FROM WorkbenchHistoryEntries WHERE request_key=?", (request_key,)).fetchone()
+    (committed_at_utc,) = conn.execute(
+        "SELECT committed_at_utc FROM WorkbenchCommandReceipts WHERE request_key=?", (request_key,)
+    ).fetchone()
+    (times_json,) = conn.execute(
+        "SELECT times_json FROM WorkbenchHistoryEntries WHERE request_key=?", (request_key,)
+    ).fetchone()
     assert json.loads(times_json) == {
-        "accepted_at": None, "started_at": None, "finished_at": None,
-        "adopted_at": head["adopted_at"], "committed_at_utc": committed_at_utc, "schedule_time": head["schedule_time"],
+        "accepted_at": None,
+        "started_at": None,
+        "finished_at": None,
+        "adopted_at": head["adopted_at"],
+        "committed_at_utc": committed_at_utc,
+        "schedule_time": head["schedule_time"],
     }
 
 
@@ -746,6 +909,10 @@ def assert_terminal_writes_hold_no_json(log: TransactionJsonLog, *, ends: int) -
     terminal = [tx for tx in txs if tx.runs("INSERT INTO WorkbenchRunReceipts")]
     assert len(terminal) == ends, [tx.statements for tx in txs]
     for tx in terminal:
-        assert tx.end == "COMMIT" and tx.runs("UPDATE WorkbenchRunJobs SET state=", "finished_at=") and tx.runs("UPDATE WorkbenchHistoryEntries")
+        assert (
+            tx.end == "COMMIT"
+            and tx.runs("UPDATE WorkbenchRunJobs SET state=", "finished_at=")
+            and tx.runs("UPDATE WorkbenchHistoryEntries")
+        )
     assert [tx.json_calls for tx in txs] == [[] for _ in txs]
     return terminal

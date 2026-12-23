@@ -34,7 +34,9 @@ class WorkbenchResourceService:
         self.conn, self.kind, self.logger = conn, kind, logger
         self.repo = WorkbenchResourceStateRepository(conn, logger=logger)
         self.identities = WorkbenchIdentityRepository(conn, logger=logger)
-        self.rows = {"op_type": OpTypeRepository, "machine": MachineRepository, "operator": OperatorRepository}[kind](conn, logger=logger)
+        self.rows = {"op_type": OpTypeRepository, "machine": MachineRepository, "operator": OperatorRepository}[kind](
+            conn, logger=logger
+        )
 
     def normalize_input(self, action, payload):
         return normalize_resource_input(self.kind, action, payload)
@@ -47,7 +49,9 @@ class WorkbenchResourceService:
         code = payload["business_code"] if identity is None else identity.entity_key
         if action == "delete":
             if resource_state_referenced(self.kind, checked):
-                raise WorkbenchCommandRejected("constraint_conflict", "这个资源还被工序、授权、班表或历史报工使用，请先解除这些关联。")
+                raise WorkbenchCommandRejected(
+                    "constraint_conflict", "这个资源还被工序、授权、班表或历史报工使用，请先解除这些关联。"
+                )
             return ResourceChange(action, code, identity, {}, {})
         if action == "create":
             require_new_resource_code(self.kind, code, preparation)
@@ -60,11 +64,15 @@ class WorkbenchResourceService:
             self._prepare_op_type(action, code, raw, fields, checked, preparation, related)
         elif self.kind == "machine":
             old_group = checked["profile"]["group_id"] if checked is not None and checked["profile"] else None
-            group_update, desired_caps = self._resolve_machine_relations(payload["relationships"], old_group, preparation)
+            group_update, desired_caps = self._resolve_machine_relations(
+                payload["relationships"], old_group, preparation
+            )
             self._finish_machine(code, old_group, group_update, desired_caps, preparation, related)
         else:
             old_shift = checked["profile"]["shift_profile_id"] if checked is not None and checked["profile"] else None
-            shift_update, desired_skills = self._resolve_operator_relations(payload["relationships"], old_shift, preparation)
+            shift_update, desired_skills = self._resolve_operator_relations(
+                payload["relationships"], old_shift, preparation
+            )
             self._finish_operator(raw, fields, checked, shift_update, desired_skills, related)
         changes = fields if action == "create" else {key: value for key, value in fields.items() if raw[key] != value}
         return ResourceChange(action, code, identity, changes, related)
@@ -92,7 +100,9 @@ class WorkbenchResourceService:
         if "name" in fields:
             owner = preparation.name_owner("op_type", fields["name"])
             if owner is not None and owner != code:
-                raise BusinessError(ErrorCode.DUPLICATE_ENTRY, "工种名称“" + fields["name"] + "”已存在，请改用其他名称。")
+                raise BusinessError(
+                    ErrorCode.DUPLICATE_ENTRY, "工种名称“" + fields["name"] + "”已存在，请改用其他名称。"
+                )
         category = fields.get("category", raw.get("category", "internal"))
         profile = checked["profile"] if checked is not None else None
         if "default_merge_mode" in fields:
@@ -104,9 +114,19 @@ class WorkbenchResourceService:
                 )
             if mode != (profile["default_merge_mode"] if profile else None):
                 related["policy"] = mode
-        elif action != "create" and not supports_source(category, "external") and profile is not None and profile["default_merge_mode"] is not None:
+        elif (
+            action != "create"
+            and not supports_source(category, "external")
+            and profile is not None
+            and profile["default_merge_mode"] is not None
+        ):
             related["policy"] = None
-        if action != "create" and category != raw["category"] and category != "both" and any(checked["dependencies"].values()):
+        if (
+            action != "create"
+            and category != raw["category"]
+            and category != "both"
+            and any(checked["dependencies"].values())
+        ):
             raise ResourceColumnRejected(
                 "还有设备人员或工序在用这个工种，请先解除关联后再修改归属。",
                 column_field="category",
@@ -154,7 +174,9 @@ class WorkbenchResourceService:
         if has_group and group != old_group:
             related["group"] = group
         if desired_caps is not None:
-            existing = {row["op_type_id"] for row in preparation.facts.grouped("machine_capabilities", "machine_id")[code]}
+            existing = {
+                row["op_type_id"] for row in preparation.facts.grouped("machine_capabilities", "machine_id")[code]
+            }
             if existing != desired_caps:
                 related["capabilities"] = existing, desired_caps
 
@@ -185,7 +207,10 @@ class WorkbenchResourceService:
         elif related["shift_profile_code"] is None:
             shift_update = (True, None)
         else:
-            shift_update = (True, admit_imported_relation("shift_profile", related["shift_profile_code"], field="shift_profile_code"))
+            shift_update = (
+                True,
+                admit_imported_relation("shift_profile", related["shift_profile_code"], field="shift_profile_code"),
+            )
         desired = None
         if "skill_codes" in related:
             desired = {

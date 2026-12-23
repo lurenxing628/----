@@ -248,32 +248,55 @@ def prepare_business_input(
     closed_out_op_ids = frozenset(op.id for op in operations if op.batch_id in closed_out)
     pinned_batch_ids = (
         frozenset(batch_id for batch_id, batch in batches.items() if batch.pinned and batch_id in chassis.batch_ids)
-        if held is None else frozenset()
+        if held is None
+        else frozenset()
     )
     allow_all_seeded = bool(chassis.batch_ids) and readiness_end_for is None
     guard, cycles, ext_groups, dispositions, scope, guarded_ids, external_contexts, seeds = (
         _prepare_execution_and_seeds(
-            facts=facts, settings=settings, hold_spec=run_input.hold_spec, selection=selection, batches=batches,
-            operations=operations, execution_projections=execution_projections, prev_version=prev_version,
-            active_official=active_official, closed_out_op_ids=closed_out_op_ids,
-            pinned_batch_ids=pinned_batch_ids, allow_all_seeded=allow_all_seeded,
-            start=dates.start, evaluated_at=evaluated_at,
+            facts=facts,
+            settings=settings,
+            hold_spec=run_input.hold_spec,
+            selection=selection,
+            batches=batches,
+            operations=operations,
+            execution_projections=execution_projections,
+            prev_version=prev_version,
+            active_official=active_official,
+            closed_out_op_ids=closed_out_op_ids,
+            pinned_batch_ids=pinned_batch_ids,
+            allow_all_seeded=allow_all_seeded,
+            start=dates.start,
+            evaluated_at=evaluated_at,
             include_outside_occupancies=include_outside_occupancies,
-            base_config=base_config, held=held, preflight_rows=preflight_rows,
-            admitted_dispositions=admitted_dispositions, readiness_end_for=readiness_end_for,
+            base_config=base_config,
+            held=held,
+            preflight_rows=preflight_rows,
+            admitted_dispositions=admitted_dispositions,
+            readiness_end_for=readiness_end_for,
         )
     )
     mutable, presets, missing_internal_resources = scope
     return PreparedBusinessInput(
-        settings=settings, facts=facts, batches=batches, operations=operations, presets=presets,
-        external_contexts=external_contexts, config=cfg,
-        start=dates.start, end_date=dates.end_date,
+        settings=settings,
+        facts=facts,
+        batches=batches,
+        operations=operations,
+        presets=presets,
+        external_contexts=external_contexts,
+        config=cfg,
+        start=dates.start,
+        end_date=dates.end_date,
         readiness_gate_enabled=settings["ready_check"],
-        execution_guard=guard, execution_projections=projections, seeds=seeds, piece_scope=selection.piece_scope,
+        execution_guard=guard,
+        execution_projections=projections,
+        seeds=seeds,
+        piece_scope=selection.piece_scope,
         dispositions=dispositions,
         topology=build_retention_topology(dispositions, groups=ext_groups),
         baseline_version=prev_version,
-        closed_out_batch_ids=closed_out, closed_out_op_ids=closed_out_op_ids,
+        closed_out_batch_ids=closed_out,
+        closed_out_op_ids=closed_out_op_ids,
         active_official_op_ids=active_official,
         allowed_op_ids={op.id for op in mutable} | guarded_ids,
         missing_internal_resources=missing_internal_resources,
@@ -294,7 +317,8 @@ def _prepare_scope_and_config(
         row["batch_id"]: batch_model(
             row,
             ready_date_invalid=(
-                batch_ready_date(row)[1] if ready_date_invalid_by_batch is None
+                batch_ready_date(row)[1]
+                if ready_date_invalid_by_batch is None
                 else ready_date_invalid_by_batch[row["batch_id"]]
             ),
         )
@@ -329,24 +353,42 @@ def _prepare_execution_and_seeds(
     admitted_dispositions: Any,
     readiness_end_for: Optional[Callable[[str], str]],
 ) -> Tuple[
-    ExecutionGuardState, Mapping[int, Dict[str, Any]], Mapping[int, Any], List[Dict[str, Any]],
-    Tuple[List[BatchOperation], Dict[int, SchedulingPreset], Dict[int, Tuple[str, ...]]], Set[int],
-    Mapping[int, Mapping[str, Any]], SeedPreparation,
+    ExecutionGuardState,
+    Mapping[int, Dict[str, Any]],
+    Mapping[int, Any],
+    List[Dict[str, Any]],
+    Tuple[List[BatchOperation], Dict[int, SchedulingPreset], Dict[int, Tuple[str, ...]]],
+    Set[int],
+    Mapping[int, Mapping[str, Any]],
+    SeedPreparation,
 ]:
     piece_scope = selection.piece_scope
     projections = execution_projections.by_ref
     retained = resolve_retained_arrangements(
-        held, facts=facts, prev_version=prev_version, start_dt=start, operations=operations,
-        execution_projections=projections, closed_out_op_ids=closed_out_op_ids,
+        held,
+        facts=facts,
+        prev_version=prev_version,
+        start_dt=start,
+        operations=operations,
+        execution_projections=projections,
+        closed_out_op_ids=closed_out_op_ids,
         pinned_batch_ids=pinned_batch_ids,
         hold_window=hold_window(hold_spec, start=start, snapshot=base_config)[0] if held is None else None,
     )
     ext_groups = execution_groups(facts, operations)
     execution_guard = execution_guards(
-        facts, operations, batches, execution_projections, prev_version,
-        active_official_op_ids=active_official, merged_external_op_ids=ext_groups.keys(), start=start,
-        evaluated_at=evaluated_at, include_outside_occupancies=include_outside_occupancies,
-        retained_seeds=retained.seed_results, piece_scope=piece_scope,
+        facts,
+        operations,
+        batches,
+        execution_projections,
+        prev_version,
+        active_official_op_ids=active_official,
+        merged_external_op_ids=ext_groups.keys(),
+        start=start,
+        evaluated_at=evaluated_at,
+        include_outside_occupancies=include_outside_occupancies,
+        retained_seeds=retained.seed_results,
+        piece_scope=piece_scope,
     )
     completed = execution_guard.execution_completed_op_ids
     continuations = execution_guard.execution_continuation_op_ids
@@ -355,11 +397,7 @@ def _prepare_execution_and_seeds(
     execution_seeds = execution_guard.execution_seed_results
     actual_group_intervals = merged_actual_group_intervals(ext_groups, execution_seeds)
     cycles = (
-        {
-            row["op_id"]: row["external_execution_cycle"]
-            for row in preflight_rows
-            if "external_execution_cycle" in row
-        }
+        {row["op_id"]: row["external_execution_cycle"] for row in preflight_rows if "external_execution_cycle" in row}
         if preflight_rows is not None
         else external_execution_cycles(ext_groups, actual_group_intervals, execution_protected)
     )
@@ -391,11 +429,16 @@ def _prepare_execution_and_seeds(
     reschedulable = mutable + guarded
     external_contexts = verified_external_contexts(facts.checks(), batches, reschedulable)
     seeds = prepare_seed_preparation(
-        operations=operations, reschedulable_ops=reschedulable, groups=ext_groups,
-        completed_ids=completed, continuation_ids=continuations,
-        execution_seeds=execution_seeds, execution_facts=execution_guard.execution_facts,
+        operations=operations,
+        reschedulable_ops=reschedulable,
+        groups=ext_groups,
+        completed_ids=completed,
+        continuation_ids=continuations,
+        execution_seeds=execution_seeds,
+        execution_facts=execution_guard.execution_facts,
         actual_group_intervals=actual_group_intervals,
-        piece_scope=piece_scope, retained=retained,
+        piece_scope=piece_scope,
+        retained=retained,
     )
     return execution_guard, cycles, ext_groups, dispositions, scope, guarded_ids, external_contexts, seeds
 
@@ -456,8 +499,10 @@ def _resolve_dispositions(
 def _basis_kinds(operations, completed, cycles) -> Dict[int, str]:
     return {
         op.id: (
-            ScheduleBasisKind.EXECUTION_SEED.value if op.id in completed
-            else ScheduleBasisKind.GROUP_ACTUAL_DERIVED.value if op.id in cycles
+            ScheduleBasisKind.EXECUTION_SEED.value
+            if op.id in completed
+            else ScheduleBasisKind.GROUP_ACTUAL_DERIVED.value
+            if op.id in cycles
             else ScheduleBasisKind.PLANNED.value
         )
         for op in operations

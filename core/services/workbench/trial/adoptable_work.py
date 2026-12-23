@@ -44,7 +44,10 @@ def _effort_projection(item: Optional[Mapping[str, Any]]) -> Optional[Tuple[Any,
         return None
     role = item["requirement_role"]
     setup_state = item["setup_state"]
-    if role == OperationRequirementRole.RETAINED.value and setup_state != OperationSetupState.RETAINED_IN_EXECUTION.value:
+    if (
+        role == OperationRequirementRole.RETAINED.value
+        and setup_state != OperationSetupState.RETAINED_IN_EXECUTION.value
+    ):
         role = OperationRequirementRole.NEW_SCHEDULE.value
     return (
         role,
@@ -132,11 +135,7 @@ def check_trial_adoptable_work(prepared, payload, deferred_reasons, live, *, ado
     proposed_efforts = (
         None
         if adopted_effort is None
-        else {
-            item["operation_ref"]: item
-            for item in adopted_effort["items"]
-            if item["operation_ref"] in target_refs
-        }
+        else {item["operation_ref"]: item for item in adopted_effort["items"] if item["operation_ref"] in target_refs}
     )
     for op_ref in target_refs:
         current_item = None if current_efforts is None else current_efforts.get(op_ref)

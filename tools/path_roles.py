@@ -119,8 +119,10 @@ def iter_files(repo_root: str, roots: Sequence[str], suffixes: Tuple[str, ...]) 
     for root in roots:
         if _is_glob(root):
             files.extend(
-                name for name in os.listdir(repo_root)
-                if matches_root_file(name, root) and name.endswith(suffixes)
+                name
+                for name in os.listdir(repo_root)
+                if matches_root_file(name, root)
+                and name.endswith(suffixes)
                 and os.path.isfile(os.path.join(repo_root, name))
             )
             continue

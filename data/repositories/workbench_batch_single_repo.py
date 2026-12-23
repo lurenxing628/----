@@ -14,9 +14,7 @@ from .workbench_batch_fact_reads import BatchFactReads, resource_owner_keys
 
 
 class WorkbenchSingleBatchRepository(BatchFactReads):
-    def active_batch_with_identity_by_ref(
-        self, ref: str
-    ) -> Optional[Tuple[WorkbenchEntityIdentity, Dict[str, Any]]]:
+    def active_batch_with_identity_by_ref(self, ref: str) -> Optional[Tuple[WorkbenchEntityIdentity, Dict[str, Any]]]:
         row = self.fetchone(
             "SELECT ref AS _ref, revision AS _revision, b.* "
             'FROM "WorkbenchEntityRefs" '
@@ -46,20 +44,43 @@ class WorkbenchSingleBatchRepository(BatchFactReads):
         ``split_code_candidates``。"""
         batch_id, part_no = batch_row["batch_id"], batch_row["part_no"]
         batch_ref = batch_identity.ref
-        operations = self.fetchall(f"{raw_table_select_sql('BatchOperations')} WHERE batch_id=? ORDER BY rowid", (batch_id,))
-        op_sub, req_sub = 'SELECT id FROM "BatchOperations" WHERE batch_id=?', 'SELECT id FROM "BatchMaterials" WHERE batch_id=?'
-        external_contexts = self.fetchall(f"{raw_table_select_sql('BatchExternalContexts')} WHERE operation_id IN ({op_sub}) ORDER BY rowid", (batch_id,))
-        batch_materials = self.fetchall(f"{raw_table_select_sql('BatchMaterials')} WHERE batch_id=? ORDER BY rowid", (batch_id,))
-        arrivals = self.fetchall(f"{raw_table_select_sql('BatchMaterialArrivals')} WHERE requirement_id IN ({req_sub}) ORDER BY rowid", (batch_id,))
+        operations = self.fetchall(
+            f"{raw_table_select_sql('BatchOperations')} WHERE batch_id=? ORDER BY rowid", (batch_id,)
+        )
+        op_sub, req_sub = (
+            'SELECT id FROM "BatchOperations" WHERE batch_id=?',
+            'SELECT id FROM "BatchMaterials" WHERE batch_id=?',
+        )
+        external_contexts = self.fetchall(
+            f"{raw_table_select_sql('BatchExternalContexts')} WHERE operation_id IN ({op_sub}) ORDER BY rowid",
+            (batch_id,),
+        )
+        batch_materials = self.fetchall(
+            f"{raw_table_select_sql('BatchMaterials')} WHERE batch_id=? ORDER BY rowid", (batch_id,)
+        )
+        arrivals = self.fetchall(
+            f"{raw_table_select_sql('BatchMaterialArrivals')} WHERE requirement_id IN ({req_sub}) ORDER BY rowid",
+            (batch_id,),
+        )
         # 用料绑定的各写入口只绑本批整批工序：按本批需求读出的就是本批的全部绑定。
-        stages = self.fetchall(f"{raw_table_select_sql('BatchMaterialStages')} WHERE requirement_id IN ({req_sub}) ORDER BY rowid", (batch_id,))
-        splits = self.fetchall(f"{raw_table_select_sql('BatchQuantitySplits')} WHERE source_batch_id=? OR child_batch_id=? ORDER BY rowid", (batch_id, batch_id))
+        stages = self.fetchall(
+            f"{raw_table_select_sql('BatchMaterialStages')} WHERE requirement_id IN ({req_sub}) ORDER BY rowid",
+            (batch_id,),
+        )
+        splits = self.fetchall(
+            f"{raw_table_select_sql('BatchQuantitySplits')} WHERE source_batch_id=? OR child_batch_id=? ORDER BY rowid",
+            (batch_id, batch_id),
+        )
         parent_id = next((row["source_batch_id"] for row in splits if row["child_batch_id"] == batch_id), None)
         # 每条拆批关系的另一侧：本批的父批，或它拆出的分卡、子卡。
-        relative_ids = [row["child_batch_id"] if row["source_batch_id"] == batch_id else row["source_batch_id"] for row in splits]
-        parent_is_child = parent_id is not None and self.fetchone(
-            'SELECT 1 AS present FROM "BatchQuantitySplits" WHERE child_batch_id=?', (parent_id,)
-        ) is not None
+        relative_ids = [
+            row["child_batch_id"] if row["source_batch_id"] == batch_id else row["source_batch_id"] for row in splits
+        ]
+        parent_is_child = (
+            parent_id is not None
+            and self.fetchone('SELECT 1 AS present FROM "BatchQuantitySplits" WHERE child_batch_id=?', (parent_id,))
+            is not None
+        )
         receipt_cnt = int(
             self.fetchvalue(
                 'SELECT COUNT(*) FROM "WorkbenchOutsourcingReceipts" WHERE batch_ref=?',
@@ -168,22 +189,33 @@ class WorkbenchSingleBatchRepository(BatchFactReads):
             "SELECT r.ref AS _ref, r.revision AS _revision, b.* "
             'FROM "BatchQuantitySplits" AS s '
             'CROSS JOIN "Batches" AS b ON b.batch_id = s.source_batch_id '
-            'CROSS JOIN "WorkbenchEntityRefs" AS r ON r.kind = \'batch\' AND r.active = 1 AND r.entity_key = b.batch_id '
+            "CROSS JOIN \"WorkbenchEntityRefs\" AS r ON r.kind = 'batch' AND r.active = 1 AND r.entity_key = b.batch_id "
             "WHERE s.child_batch_id = ?",
             (batch_row["batch_id"],),
         )
         if parent is not None:
             seed_rows.append(
-                {"ref": parent.pop("_ref"), "kind": "batch", "entity_key": parent["batch_id"],
-                 "revision": parent.pop("_revision"), "active": 1}
+                {
+                    "ref": parent.pop("_ref"),
+                    "kind": "batch",
+                    "entity_key": parent["batch_id"],
+                    "revision": parent.pop("_revision"),
+                    "active": 1,
+                }
             )
             batches.append(parent)
-        return self._scoped_relation_tables(batches, [row["batch_id"] for row in batches], {batch_row["part_no"]}, seed_rows)
+        return self._scoped_relation_tables(
+            batches, [row["batch_id"] for row in batches], {batch_row["part_no"]}, seed_rows
+        )
 
     def split_parent_gate_tables(self, parent_id: str, parent_ref: str) -> Dict[str, Any]:
         """详情读取里卡的父批过结构门要的两项点查：父批工序编号（报工由调用方经同一台账读出）与外协登记数（与各读取同一
         ``_outsourcing_receipt_counts``）。"""
         operation_ids = [
-            row["id"] for row in self.fetchall('SELECT id FROM "BatchOperations" WHERE batch_id=? ORDER BY rowid', (parent_id,))
+            row["id"]
+            for row in self.fetchall('SELECT id FROM "BatchOperations" WHERE batch_id=? ORDER BY rowid', (parent_id,))
         ]
-        return {"operation_ids": operation_ids, "outsourcing_receipt_counts": self._outsourcing_receipt_counts([parent_ref])}
+        return {
+            "operation_ids": operation_ids,
+            "outsourcing_receipt_counts": self._outsourcing_receipt_counts([parent_ref]),
+        }

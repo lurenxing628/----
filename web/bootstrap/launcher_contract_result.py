@@ -30,6 +30,7 @@ class RuntimeContractReadResult:
     def ok(self) -> bool:
         return self.status == CONTRACT_STATUS_VALID
 
+
 def runtime_contract_path(state_dir: str) -> str:
     return os.path.join(str(state_dir), "aps_runtime.json")
 

@@ -4,6 +4,7 @@
 产物目录由调用方传入(cli 用 static_index.callgraph_dir 解析一次的绝对路径),
 重建时经 CHECKUP_CALLGRAPH 把同一绝对路径交给子进程,读取与重建落在同一目录。
 """
+
 from __future__ import annotations
 
 import json
@@ -17,8 +18,18 @@ from .static_index import FUNCTIONS_FILE
 
 _FIRST_PARTY = ("src", "core", "web", "data", "app", "tools", "scripts", "desktop")
 _EXCLUDE = {
-    ".git", "__pycache__", ".venv", "venv", "node_modules", "vendor",
-    "backups", "evidence", ".ruff_cache", ".pytest_cache", "dist", "build",
+    ".git",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "node_modules",
+    "vendor",
+    "backups",
+    "evidence",
+    ".ruff_cache",
+    ".pytest_cache",
+    "dist",
+    "build",
 }
 
 
@@ -97,9 +108,7 @@ def rebuild(repo_root: str, graph_dir: str) -> Optional[str]:
     env = dict(os.environ)
     env["CHECKUP_CALLGRAPH"] = graph_dir
     try:
-        proc = subprocess.run(
-            [interpreter, extract], cwd=repo_root, env=env,
-            capture_output=True, text=True)
+        proc = subprocess.run([interpreter, extract], cwd=repo_root, env=env, capture_output=True, text=True)
     except OSError as exc:
         return str(exc).strip()
     if proc.returncode != 0:

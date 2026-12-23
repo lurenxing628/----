@@ -101,9 +101,7 @@ def fold_batch_arrivals(
 ) -> Tuple[Dict[int, Optional[Decimal]], Dict[int, str]]:
     """单遍流式归约一批物料的到料行：已复核需求按 ``<= day`` 精确累加（日期非法记 ``None``），全部需求按 ``id`` 顺序算 16 字节修订摘要。"""
     hashers = {row["id"]: hashlib.blake2b(digest_size=16) for row in requirements}
-    totals: Dict[int, Optional[Decimal]] = {
-        row["id"]: Decimal(0) for row in requirements if row_reviewed(row)
-    }
+    totals: Dict[int, Optional[Decimal]] = {row["id"]: Decimal(0) for row in requirements if row_reviewed(row)}
     for req_id, arr_id, raw_date, qty in arrival_rows:
         _update_arrival_revision(hashers[req_id], arr_id, raw_date, qty)
         if req_id in totals:
@@ -267,8 +265,9 @@ class MaterialReadiness:
 
     def readiness_state(self, batch, day):
         diagnosis = self.readiness_diagnostics(batch, day)
-        problems = diagnosis["batch_problems"] + [problem for row in diagnosis["requirements"].values()
-                                                   for problem in row["problems"]]
+        problems = diagnosis["batch_problems"] + [
+            problem for row in diagnosis["requirements"].values() for problem in row["problems"]
+        ]
         return diagnosis["status"], problems
 
     def _unreviewed_coverage(self, row: Mapping[str, Any]) -> Tuple[Decimal, Decimal, bool]:
@@ -342,9 +341,7 @@ class MaterialReadiness:
         rows = self.requirements[batch_id]
         in_review_mode, has_pending, _all_reviewed = self._review_state(batch_id)
         batch_problems = (
-            [{"code": "material_review_required", "message": _MATERIAL_REVIEW_MESSAGE}]
-            if has_pending
-            else []
+            [{"code": "material_review_required", "message": _MATERIAL_REVIEW_MESSAGE}] if has_pending else []
         )
         requirements = {}
         has_unknown = has_pending
@@ -353,9 +350,7 @@ class MaterialReadiness:
         for row in rows:
             if row_review_required(row):
                 all_ready = False
-                row_state = _requirement_state(
-                    None, self.amount(row, "required_qty"), [], ready=False, status=None
-                )
+                row_state = _requirement_state(None, self.amount(row, "required_qty"), [], ready=False, status=None)
             else:
                 available, required, covered, error = self._evaluate_row_coverage(row, day)
                 if error is not None:
@@ -399,7 +394,9 @@ class MaterialReadiness:
                 problem for row in diagnosis["requirements"].values() for problem in row["problems"]
             ]
             return [{"code": problem["code"], "message": problem["message"]} for problem in problems] or (
-                [] if diagnosis["status"] == "yes" else [{"code": "material_not_ready", "message": "按当前日期的到料，物料尚未全部齐套。"}]
+                []
+                if diagnosis["status"] == "yes"
+                else [{"code": "material_not_ready", "message": "按当前日期的到料，物料尚未全部齐套。"}]
             )
         return self._unreviewed_reasons_from_states(batch, diagnosis["requirements"].values())
 
@@ -419,7 +416,9 @@ class MaterialReadiness:
             reasons.append({"code": "batch_not_ready", "message": "这批还没确认齐套。请到批次管理确认齐套状态。"})
         for requirement in states:
             if not requirement["ready"]:
-                reasons.append({"code": "material_not_ready", "message": "这批的物料还没到齐。请到批次管理核对物料需求。"})
+                reasons.append(
+                    {"code": "material_not_ready", "message": "这批的物料还没到齐。请到批次管理核对物料需求。"}
+                )
         return reasons
 
     def unreviewed_requirements(self, batch):
@@ -463,8 +462,12 @@ class MaterialRelease:
 
     @classmethod
     def from_tables(cls, readiness, tables):
-        return cls(readiness, stages=tables["BatchMaterialStages"], operations=tables["BatchOperations"],
-                   contexts=tables["BatchExternalContexts"])
+        return cls(
+            readiness,
+            stages=tables["BatchMaterialStages"],
+            operations=tables["BatchOperations"],
+            contexts=tables["BatchExternalContexts"],
+        )
 
     def _inspect_stage_target(
         self, batch_id: str, requirement: Mapping[str, Any]
@@ -475,9 +478,7 @@ class MaterialRelease:
         op = self.operations.get(op_id)
         return op, stage_target_problem(batch_id, op)
 
-    def _ensure_valid_stages(
-        self, batch_id: str
-    ) -> Tuple[Tuple[Mapping[str, Any], Optional[Mapping[str, Any]]], ...]:
+    def _ensure_valid_stages(self, batch_id: str) -> Tuple[Tuple[Mapping[str, Any], Optional[Mapping[str, Any]]], ...]:
         if batch_id in self._verified_targets:
             return self._verified_targets[batch_id]
         if batch_id in self._stage_problems:
@@ -587,7 +588,8 @@ class MaterialRelease:
         amounts = [(readiness.available(row, day), readiness.amount(row, "required_qty")) for row in rows]
         maximum = min(available * total / required for available, required in amounts)
         count = min(int(total), int(maximum.to_integral_value(rounding=ROUND_FLOOR)))
-        if count < total and all(covers_quantity(available, required * (count + 1) / total)
-                                 for available, required in amounts):
+        if count < total and all(
+            covers_quantity(available, required * (count + 1) / total) for available, required in amounts
+        ):
             count += 1
         return count

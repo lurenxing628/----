@@ -35,27 +35,21 @@ def _progress_command_body() -> Dict[str, Any]:
 def field_operation_finish_estimate(operation_ref: str):
     body = _progress_command_body()
     service = WorkbenchExecutionProgressService(g.db, clock=wall_clock(current_app))
-    return json_response(
-        service.set_finish_estimate(operation_ref, body["input"], request_key=body["request_key"])
-    )
+    return json_response(service.set_finish_estimate(operation_ref, body["input"], request_key=body["request_key"]))
 
 
 @api_endpoint
 def field_operation_pause(operation_ref: str):
     body = _progress_command_body()
     service = WorkbenchExecutionProgressService(g.db, clock=wall_clock(current_app))
-    return json_response(
-        service.register_pause(operation_ref, body["input"], request_key=body["request_key"])
-    )
+    return json_response(service.register_pause(operation_ref, body["input"], request_key=body["request_key"]))
 
 
 @api_endpoint
 def field_operation_pause_cancel(operation_ref: str):
     body = _progress_command_body()
     service = WorkbenchExecutionProgressService(g.db, clock=wall_clock(current_app))
-    return json_response(
-        service.cancel_pause(operation_ref, body["input"], request_key=body["request_key"])
-    )
+    return json_response(service.cancel_pause(operation_ref, body["input"], request_key=body["request_key"]))
 
 
 def register_field_progress_routes(bp) -> None:

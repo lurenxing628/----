@@ -26,7 +26,7 @@ _TABLES = {
         kind TEXT NOT NULL,
         entity_key TEXT NOT NULL,
         revision INTEGER NOT NULL DEFAULT 1 CHECK(typeof(revision) = 'integer' AND revision > 0),
-        active INTEGER NOT NULL DEFAULT 1 {flag_check('active')},
+        active INTEGER NOT NULL DEFAULT 1 {flag_check("active")},
         created_at_utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     )""",
     "WorkbenchCommandReceipts": """CREATE TABLE WorkbenchCommandReceipts (
@@ -57,7 +57,9 @@ def entity_key(*values: str) -> str:
     if not values or any(not isinstance(value, str) for value in values):
         raise ValueError("实体内部标识必须是字符串。")
     # SQLite length(TEXT) stops at NUL; delimiter escaping agrees across encodings.
-    return values[0] if len(values) == 1 else ":".join(value.replace("%", "%25").replace(":", "%3A") for value in values)
+    return (
+        values[0] if len(values) == 1 else ":".join(value.replace("%", "%25").replace(":", "%3A") for value in values)
+    )
 
 
 def identity_triggers(
@@ -87,7 +89,13 @@ def identity_triggers(
 
 
 _PART_IDENTITY_UPDATE_COLUMNS: Tuple[str, ...] = (
-    "part_no", "part_name", "route_raw", "route_parsed", "remark", "created_at", "updated_at",
+    "part_no",
+    "part_name",
+    "route_raw",
+    "route_parsed",
+    "remark",
+    "created_at",
+    "updated_at",
 )
 
 
@@ -95,10 +103,14 @@ def metadata_objects() -> Dict[str, str]:
     objects = dict(_TABLES)
     objects.update(_INDEXES)
     for kind, (table, columns) in RESOURCE_TABLES.items():
-        objects.update(identity_triggers(
-            kind, table, columns,
-            update_columns=_PART_IDENTITY_UPDATE_COLUMNS if kind == "part" else (),
-        ))
+        objects.update(
+            identity_triggers(
+                kind,
+                table,
+                columns,
+                update_columns=_PART_IDENTITY_UPDATE_COLUMNS if kind == "part" else (),
+            )
+        )
     return objects
 
 

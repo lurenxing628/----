@@ -36,9 +36,15 @@ class ProcessHoursFileOperations:
                 op_changes.append((operation["id"], op_diff))
                 touched_parts.add(operation["part_no"])
             affected.add(row["entity_ref"])
-            results.append({"row": row["row"], "result": "committed" if row["result"] == "update" else "unchanged",
-                            "entity_ref": row["entity_ref"], "business_code": row["business_code"],
-                            "sequence": row["sequence"]})
+            results.append(
+                {
+                    "row": row["row"],
+                    "result": "committed" if row["result"] == "update" else "unchanged",
+                    "entity_ref": row["entity_ref"],
+                    "business_code": row["business_code"],
+                    "sequence": row["sequence"],
+                }
+            )
         apply_prepared_hours(self.conn, op_changes, group_updates)
         settle_part_workflows(self.conn, touched_parts, now=now)
         return results, sorted(affected)

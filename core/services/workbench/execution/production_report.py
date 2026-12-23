@@ -97,13 +97,32 @@ class WorkbenchProductionReportService:
         before = self.ledger.load(ledger_scope, list(dict.fromkeys(operation_refs)))
         evaluated_at = self.clock()
         closed_out = self.ledger.closed_out_operation_refs(ledger_scope, before)
-        reads = read_report_batch(ledger_scope, normalized, operation_refs=operation_refs, before=before,
-                                  closed_out=closed_out, supplement_targets=supplement_targets)
-        return ReadReportFileBatch(ledger_scope, normalized, operation_refs, before, closed_out, reads,
-                                   preloaded_by_number, supplement_targets, generated_report_nos, parsed_times,
-                                   before_projections, evaluated_at)
+        reads = read_report_batch(
+            ledger_scope,
+            normalized,
+            operation_refs=operation_refs,
+            before=before,
+            closed_out=closed_out,
+            supplement_targets=supplement_targets,
+        )
+        return ReadReportFileBatch(
+            ledger_scope,
+            normalized,
+            operation_refs,
+            before,
+            closed_out,
+            reads,
+            preloaded_by_number,
+            supplement_targets,
+            generated_report_nos,
+            parsed_times,
+            before_projections,
+            evaluated_at,
+        )
 
-    def prepare_file_batch(self, read: ReadReportFileBatch, *, collect_preview_deltas: bool = False) -> PreparedReportBatch:
+    def prepare_file_batch(
+        self, read: ReadReportFileBatch, *, collect_preview_deltas: bool = False
+    ) -> PreparedReportBatch:
         """Prepare report-file rows ``read_file_batch`` read, after its read snapshot closed, at its ``evaluated_at``."""
         return prepare_report_batch(
             self.ledger,

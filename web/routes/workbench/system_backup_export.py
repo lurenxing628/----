@@ -24,9 +24,13 @@ def _selected_filename(selected, rows):
     name = selected["filename"]
     row = next((row for row in rows if row["record_kind"] == "backup_file" and row["filename"] == name), None)
     if row is None:
-        raise WorkbenchCommandRejected("entity_not_found", "所选备份不在当前清单里，没有开始下载。请刷新页面后重新选择备份。", 404)
+        raise WorkbenchCommandRejected(
+            "entity_not_found", "所选备份不在当前清单里，没有开始下载。请刷新页面后重新选择备份。", 404
+        )
     if row["_signature"] != selected["signature"]:
-        raise WorkbenchCommandRejected("snapshot_stale", "备份文件有变化，没有开始下载。请刷新页面后重新点「下载备份」。")
+        raise WorkbenchCommandRejected(
+            "snapshot_stale", "备份文件有变化，没有开始下载。请刷新页面后重新点「下载备份」。"
+        )
     return name
 
 
@@ -39,12 +43,18 @@ def _selected_bytes(selected, rows):
             with stream:
                 before = backup_file_signature(info)
                 if before != selected["signature"]:
-                    raise WorkbenchCommandRejected("snapshot_stale", "备份文件有变化，没有开始下载。请刷新页面后重新点「下载备份」。")
+                    raise WorkbenchCommandRejected(
+                        "snapshot_stale", "备份文件有变化，没有开始下载。请刷新页面后重新点「下载备份」。"
+                    )
                 data = stream.read()
     except OSError as exc:
-        raise WorkbenchCommandRejected("entity_not_found", "所选备份已经不在或读不出来，没有开始下载。请刷新页面后重新选择备份。", 404) from exc
+        raise WorkbenchCommandRejected(
+            "entity_not_found", "所选备份已经不在或读不出来，没有开始下载。请刷新页面后重新选择备份。", 404
+        ) from exc
     if not data.startswith(b"SQLite format 3\x00"):
-        raise WorkbenchCommandRejected("backup_format_invalid", "所选文件不是本软件能识别的备份，没有给出文件。请刷新页面后重新选择备份。", 422)
+        raise WorkbenchCommandRejected(
+            "backup_format_invalid", "所选文件不是本软件能识别的备份，没有给出文件。请刷新页面后重新选择备份。", 422
+        )
     return data, name
 
 
@@ -61,7 +71,9 @@ def system_backup_export(backup_ref):
     )
     data, name = _selected_bytes(selected, rows)
     response = Response(data, content_type="application/vnd.sqlite3")
-    response.headers["Content-Disposition"] = "attachment; filename=aps-backup.db; filename*=UTF-8''" + quote(name, safe="")
+    response.headers["Content-Disposition"] = "attachment; filename=aps-backup.db; filename*=UTF-8''" + quote(
+        name, safe=""
+    )
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-APS-Backup-Ref"] = backup_ref
     return response

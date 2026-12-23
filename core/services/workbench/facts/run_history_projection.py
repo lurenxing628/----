@@ -15,9 +15,9 @@ from .candidate_values import corrupt
 COMPUTATION_FAILED = "本次候选计算失败。请联系维护人员，再重新做排产检查。"
 _HOLD_FAILURES = {
     "execution_completed_downstream_before_actual_finish": "要原样保留的安排排在同批已完工前道的实际完工之前，这次排产没有完成。"
-                     "请重新做排产检查，按检查结果把不重排时段改短或不设，或到现场记录核对前道的实际完工时间。",
+    "请重新做排产检查，按检查结果把不重排时段改短或不设，或到现场记录核对前道的实际完工时间。",
     "execution_continuation_downstream_before_eta": "后续工序的开工早于同批在制续占前道的预计完工时间，这次排产没有完成。"
-                     "请重新做排产检查，到现场记录核对前道预计完工时间或报工后再排产。",
+    "请重新做排产检查，到现场记录核对前道预计完工时间或报工后再排产。",
 }
 _CHINESE = re.compile(r"[\u4e00-\u9fff]")
 
@@ -57,8 +57,11 @@ def job_clocks(row):
 
 
 def _stored_error(row, result):
-    error = (result.get("error") if result is not None and row["state"] in (RunState.FAILED.value, RunState.INTERRUPTED.value)
-             else None)
+    error = (
+        result.get("error")
+        if result is not None and row["state"] in (RunState.FAILED.value, RunState.INTERRUPTED.value)
+        else None
+    )
     if type(error) is dict and all(type(error.get(key)) is str and error[key] for key in ("code", "message")):
         return error
     return None
@@ -79,16 +82,29 @@ def admitted_run_input(value) -> AdmittedRunInput:
         corrupt()
 
 
-_SCOPE_FIELDS = ("start_date", "end_date", "ready_check", "missing_resource_policy", "completed_policy", "material_strategy")
+_SCOPE_FIELDS = (
+    "start_date",
+    "end_date",
+    "ready_check",
+    "missing_resource_policy",
+    "completed_policy",
+    "material_strategy",
+)
 
 
 def scope_input_values(settings):
     """The admitted input's public scope settings; ``hold_window`` only when the run set one."""
-    return {**{key: settings[key] for key in _SCOPE_FIELDS},
-            **({"hold_window": settings["hold_window"]} if "hold_window" in settings else {})}
+    return {
+        **{key: settings[key] for key in _SCOPE_FIELDS},
+        **({"hold_window": settings["hold_window"]} if "hold_window" in settings else {}),
+    }
 
 
 def scope_summary(settings):
     """受理时有效排产范围摘要（含自动带入的在用计划底盘批次与手选增补批次），供排产记录列表与详情共用。"""
-    return {**scope_input_values(settings), "batch_count": len(settings["batch_refs"]),
-            "selection": "explicit_batches", "basis": "captured_at_run_admission"}
+    return {
+        **scope_input_values(settings),
+        "batch_count": len(settings["batch_refs"]),
+        "selection": "explicit_batches",
+        "basis": "captured_at_run_admission",
+    }

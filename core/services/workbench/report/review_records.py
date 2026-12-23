@@ -11,8 +11,10 @@ def build_resource_directory(resources, actual_resources):
     result = {}
     for kind, collection in (("machine", "machines"), ("operator", "operators")):
         result[kind] = {row["ref"]: row for row in resources[kind].values()}
-        result[kind].update((row["ref"], {key: row[key] for key in ("ref", "label", "available")})
-                            for row in actual_resources[collection])
+        result[kind].update(
+            (row["ref"], {key: row[key] for key in ("ref", "label", "available")})
+            for row in actual_resources[collection]
+        )
     return result
 
 

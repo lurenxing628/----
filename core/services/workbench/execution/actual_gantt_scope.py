@@ -10,8 +10,18 @@ from core.models.workbench_plan_scope import plan_reference, request_window
 from core.models.workbench_report import validate_date_range
 from core.shared.local_datetime import LocalWindow, plan_finish_bounds_us
 
-COHORT_KEYS = ("plan_ref", "source", "range_start", "range_end", "plan_finish_date_from",
-               "plan_finish_date_to", "resource_type", "resource_ref", "batch_ids", "task_ref")
+COHORT_KEYS = (
+    "plan_ref",
+    "source",
+    "range_start",
+    "range_end",
+    "plan_finish_date_from",
+    "plan_finish_date_to",
+    "resource_type",
+    "resource_ref",
+    "batch_ids",
+    "task_ref",
+)
 VIEW_KEYS = ("local_query", "late_filter", "feedback_filter", "selected_task_ref")
 LATE_FILTERS = ("all", "finishLate", "unclosed")
 FEEDBACK_FILTERS = ("all", "reported", "unreported")
@@ -37,10 +47,11 @@ def _validate_resource(kind, ref):
 def _validate_batches(values):
     if type(values) is tuple and len(values) > MAX_WINDOW_BATCHES:
         invalid(too_many_batches(MAX_WINDOW_BATCHES))
-    if (type(values) is not tuple
-            or any(type(value) is not str or not value.strip() or len(value) > 200 or "\x00" in value
-                   for value in values)
-            or len(set(values)) != len(values)):
+    if (
+        type(values) is not tuple
+        or any(type(value) is not str or not value.strip() or len(value) > 200 or "\x00" in value for value in values)
+        or len(set(values)) != len(values)
+    ):
         invalid("批次范围必须是明确且不重复的批次编号集合。")
 
 
@@ -67,9 +78,13 @@ class ActualGanttScope:
         object.__setattr__(self, "window", request_window(self.range_start, self.range_end))
         if self.source != "production":
             invalid("数据来源无效，请重新打开现场实际甘特。")
-        days = validate_date_range(self.plan_finish_date_from, self.plan_finish_date_to,
-                                   missing=_FINISH_DATES_MESSAGE, invalid=_FINISH_DATES_MESSAGE,
-                                   order=_FINISH_DATES_MESSAGE)
+        days = validate_date_range(
+            self.plan_finish_date_from,
+            self.plan_finish_date_to,
+            missing=_FINISH_DATES_MESSAGE,
+            invalid=_FINISH_DATES_MESSAGE,
+            order=_FINISH_DATES_MESSAGE,
+        )
         object.__setattr__(self, "finish_bounds_us", None if days is None else plan_finish_bounds_us(*days))
         _validate_resource(self.resource_type, self.resource_ref)
         _validate_batches(self.batch_ids)
@@ -78,12 +93,19 @@ class ActualGanttScope:
         object.__setattr__(self, "batch_ids", tuple(sorted(self.batch_ids)))
 
     def scope(self):
-        return dict(source=self.source, kind="actual_gantt", plan_ref=self.plan_ref,
-                    range_start=self.range_start, range_end=self.range_end,
-                    plan_finish_date_from=self.plan_finish_date_from,
-                    plan_finish_date_to=self.plan_finish_date_to,
-                    resource_type=self.resource_type, resource_ref=self.resource_ref,
-                    batch_ids=list(self.batch_ids), task_ref=self.task_ref)
+        return dict(
+            source=self.source,
+            kind="actual_gantt",
+            plan_ref=self.plan_ref,
+            range_start=self.range_start,
+            range_end=self.range_end,
+            plan_finish_date_from=self.plan_finish_date_from,
+            plan_finish_date_to=self.plan_finish_date_to,
+            resource_type=self.resource_type,
+            resource_ref=self.resource_ref,
+            batch_ids=list(self.batch_ids),
+            task_ref=self.task_ref,
+        )
 
     @classmethod
     def parse(cls, values):
@@ -118,8 +140,13 @@ def search_text(item, names):
         executor = [_search_name(names, task["machine_ref"]), _search_name(names, task["operator_ref"])]
     terms = [task["batch_id"], str(task["sequence"]), task["process_label"], task["piece_id"] or "", *executor]
     for report in execution["reports"]:
-        terms.extend([report["report_no"], _search_name(names, report["actual_machine_ref"]),
-                      _search_name(names, report["actual_operator_ref"])])
+        terms.extend(
+            [
+                report["report_no"],
+                _search_name(names, report["actual_machine_ref"]),
+                _search_name(names, report["actual_operator_ref"]),
+            ]
+        )
     return " ".join(terms).lower()
 
 
@@ -156,7 +183,8 @@ def view_items(data, view: AdmittedActualGanttView):
     query, late, feedback = view.query.lower(), view.late, view.feedback
     search_names = resource_search_names(data["resources"]) if query else None
     return [
-        item for item in candidates
+        item
+        for item in candidates
         if (late == "all" or item["deviation"][_LATE_KEYS[late]])
         and (
             feedback == "all"

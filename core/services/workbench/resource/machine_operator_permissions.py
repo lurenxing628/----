@@ -23,10 +23,17 @@ OPERATION = "machine.operator_permissions"
 def _current(preparation, code):
     """写票与预检签入的这台设备的事实：设备写状态（身份修订随它的任何授权变化推进），
     以及现有每条授权连同人员的关联资料（``related_fact``）。"""
-    return {"machine": preparation.state("machine", code),
-            "authorizations": [{"operator": preparation.facts.raw_related("operator", row["operator_id"]),
-                                "skill_level": row["skill_level"], "is_primary": row["is_primary"]}
-                               for row in preparation.authorizations("machine", code)]}
+    return {
+        "machine": preparation.state("machine", code),
+        "authorizations": [
+            {
+                "operator": preparation.facts.raw_related("operator", row["operator_id"]),
+                "skill_level": row["skill_level"],
+                "is_primary": row["is_primary"],
+            }
+            for row in preparation.authorizations("machine", code)
+        ],
+    }
 
 
 class WorkbenchMachineOperatorPermissions:
@@ -54,10 +61,18 @@ class WorkbenchMachineOperatorPermissions:
             link = links.get(operator)
             if link is None and not (status == "active" and qualified):
                 continue
-            rows.append({"operator_ref": refs[operator], "business_code": operator, "label": record["name"],
-                         "status": status, "qualified": qualified,
-                         "authorization": None if link is None else {"skill_level": link["skill_level"],
-                                                                     "is_primary": link["is_primary"]}})
+            rows.append(
+                {
+                    "operator_ref": refs[operator],
+                    "business_code": operator,
+                    "label": record["name"],
+                    "status": status,
+                    "qualified": qualified,
+                    "authorization": None
+                    if link is None
+                    else {"skill_level": link["skill_level"], "is_primary": link["is_primary"]},
+                }
+            )
         return current, rows
 
     def preview(self, machine_ref, operator_refs):
@@ -74,16 +89,23 @@ class WorkbenchMachineOperatorPermissions:
         code = identity.entity_key
         current = _current(preparation, code)
         operators = {item["operator"]["identity"]["ref"]: item["operator"] for item in current["authorizations"]}
-        new_operators = {ref: preparation.facts.raw_related("operator", preparation.identity("operator", ref).entity_key)
-                         for ref in sorted(set(requested) - operators.keys())}
+        new_operators = {
+            ref: preparation.facts.raw_related("operator", preparation.identity("operator", ref).entity_key)
+            for ref in sorted(set(requested) - operators.keys())
+        }
         operators.update(new_operators)
         refs, selected = sorted(operators), set(requested)
         keys = {ref: (operators[ref]["identity"]["entity_key"], code) for ref in refs}
-        changes = prepare_operator_machine_changes(preparation.authorizations("machine", code),
-                                                   {keys[ref]: {} if ref in selected else None for ref in refs})
+        changes = prepare_operator_machine_changes(
+            preparation.authorizations("machine", code), {keys[ref]: {} if ref in selected else None for ref in refs}
+        )
         rows = [permission_row(number, operators[ref], changes.diffs[keys[ref]]) for number, ref in enumerate(refs, 1)]
-        request = {"machine_ref": machine_ref, "operator_refs": requested,
-                   "expected_machine": current, "expected_new_operators": new_operators}
+        request = {
+            "machine_ref": machine_ref,
+            "operator_refs": requested,
+            "expected_machine": current,
+            "expected_new_operators": new_operators,
+        }
         return AtomicActionPreview.build(OPERATION, request, rows), changes, identity
 
     def confirm(self, preview):
@@ -97,6 +119,12 @@ class WorkbenchMachineOperatorPermissions:
         rows = preview.check_current(current)["rows"]
         self.domain.apply_changes(changes)
         count = sum(row["result"] != "unchanged" for row in rows)
-        return WorkbenchCommandOutcome("committed" if count else "unchanged",
-                                       {"entity_ref": identity.ref, "business_code": identity.entity_key,
-                                        "permission_count": len(request["operator_refs"]), "changed_count": count})
+        return WorkbenchCommandOutcome(
+            "committed" if count else "unchanged",
+            {
+                "entity_ref": identity.ref,
+                "business_code": identity.entity_key,
+                "permission_count": len(request["operator_refs"]),
+                "changed_count": count,
+            },
+        )

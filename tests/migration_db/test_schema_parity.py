@@ -75,7 +75,7 @@ def _extract_checks(create_sql: str) -> List[str]:
             elif text[index] == ")":
                 depth -= 1
             index += 1
-        checks.append(_WS_RE.sub(" ", text[start:index - 1]).strip().upper())
+        checks.append(_WS_RE.sub(" ", text[start : index - 1]).strip().upper())
     return sorted(checks)
 
 
@@ -103,7 +103,9 @@ def _table_facets(conn: sqlite3.Connection, table: str) -> Dict[str, Any]:
             continue
         index_columns = tuple(str(col[2]) for col in conn.execute(f'PRAGMA index_info("{index_name}")').fetchall())
         if origin == "c":
-            sql_row = conn.execute("SELECT sql FROM sqlite_master WHERE type='index' AND name=?", (index_name,)).fetchone()
+            sql_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name=?", (index_name,)
+            ).fetchone()
             key = index_name
             definition = _normalize_sql(sql_row[0] if sql_row else "")
         else:
@@ -158,7 +160,9 @@ def diff_structures(fresh: Dict[str, Any], baseline: Dict[str, Any]) -> List[str
             diffs.append(f"表 {name} 索引 {key}：基线库有、新库没有")
         for key in sorted(set(left["indexes"]) & set(right["indexes"])):
             if left["indexes"][key] != right["indexes"][key]:
-                diffs.append(f"表 {name} 索引 {key}：定义不同 新库={left['indexes'][key]} 基线库={right['indexes'][key]}")
+                diffs.append(
+                    f"表 {name} 索引 {key}：定义不同 新库={left['indexes'][key]} 基线库={right['indexes'][key]}"
+                )
         if left["checks"] != right["checks"]:
             diffs.append(f"表 {name}：CHECK 约束不同 新库={left['checks']} 基线库={right['checks']}")
     for kind in ("triggers", "views"):
@@ -211,9 +215,8 @@ def test_fresh_schema_matches_ddl_baseline_and_generated_schema_text(tmp_path: P
     finally:
         fresh_conn.close()
         baseline_conn.close()
-    assert not diffs, (
-        f"schema.sql 新库与 DDL 模块基线库结构不一致，共 {len(diffs)} 项：\n"
-        + "\n".join(f"  - {item}" for item in diffs)
+    assert not diffs, f"schema.sql 新库与 DDL 模块基线库结构不一致，共 {len(diffs)} 项：\n" + "\n".join(
+        f"  - {item}" for item in diffs
     )
 
 
@@ -339,7 +342,11 @@ def test_sqlite_below_release_runtime_is_rejected_once_at_import() -> None:
         "import core.infrastructure.database\n"
     )
     completed = subprocess.run(
-        [sys.executable, "-c", code], cwd=str(REPO_ROOT), capture_output=True, encoding="utf-8", timeout=60,
+        [sys.executable, "-c", code],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        encoding="utf-8",
+        timeout=60,
         env={**os.environ, "PYTHONIOENCODING": "utf-8"},
     )
     assert completed.returncode != 0
@@ -528,9 +535,7 @@ def test_v48_execution_report_identity_trigger_and_unified_dashboard_external_it
             INSERT INTO Suppliers(supplier_id, name) VALUES ('S1', 'Supplier 1');
             """
         )
-        op_ref = conn.execute(
-            "SELECT ref FROM WorkbenchPlanSourceRefs WHERE source_key='1' AND active=1"
-        ).fetchone()[0]
+        op_ref = conn.execute("SELECT ref FROM WorkbenchPlanSourceRefs WHERE source_key='1' AND active=1").fetchone()[0]
         batch_ref = conn.execute(
             "SELECT ref FROM WorkbenchEntityRefs WHERE kind='batch' AND entity_key='B1' AND active=1"
         ).fetchone()[0]
@@ -542,12 +547,10 @@ def test_v48_execution_report_identity_trigger_and_unified_dashboard_external_it
         clock_cols = [row[1] for row in conn.execute("PRAGMA table_info(WorkbenchExecutionLedgerClock)").fetchall()]
         assert clock_cols == ["singleton", "next_report_no"]
         clock_triggers = {
-            row[0]
-            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()
+            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()
         }
         assert not (
-            clock_triggers
-            & {"wb_execution_reports_clock", "wb_execution_revisions_clock", "wb_execution_voids_clock"}
+            clock_triggers & {"wb_execution_reports_clock", "wb_execution_revisions_clock", "wb_execution_voids_clock"}
         )
         next_no_before = conn.execute(
             "SELECT next_report_no FROM WorkbenchExecutionLedgerClock WHERE singleton=1"
@@ -577,9 +580,12 @@ def test_v48_execution_report_identity_trigger_and_unified_dashboard_external_it
         )
 
         # 永久身份列不可变，且禁止删除
-        assert conn.execute(
-            "SELECT report_no_generated FROM WorkbenchProductionReports WHERE report_ref=?", (report_ref,)
-        ).fetchone()[0] == 0
+        assert (
+            conn.execute(
+                "SELECT report_no_generated FROM WorkbenchProductionReports WHERE report_ref=?", (report_ref,)
+            ).fetchone()[0]
+            == 0
+        )
         with pytest.raises(sqlite3.IntegrityError, match="execution report identity is immutable"):
             conn.execute("UPDATE WorkbenchProductionReports SET report_no='RPT-0002' WHERE report_ref=?", (report_ref,))
         with pytest.raises(sqlite3.IntegrityError, match="execution report identity is immutable"):
@@ -607,27 +613,38 @@ def test_v48_execution_report_identity_trigger_and_unified_dashboard_external_it
             (outsourcing_ref,),
         ).fetchone()
         assert tuple(ext_item) == ("external", None, None, outsourcing_ref)
-        dashboard_history_cols = {row[1] for row in conn.execute("PRAGMA table_info(WorkbenchDashboardHistory)").fetchall()}
+        dashboard_history_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(WorkbenchDashboardHistory)").fetchall()
+        }
         assert "source_facts_json" not in dashboard_history_cols
-        outsourcing_facts_cols = {row[1] for row in conn.execute("PRAGMA table_info(WorkbenchOutsourcingFacts)").fetchall()}
+        outsourcing_facts_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(WorkbenchOutsourcingFacts)").fetchall()
+        }
         assert "source_facts_json" not in outsourcing_facts_cols
         lineage_cols = [row[1] for row in conn.execute("PRAGMA table_info(WorkbenchTemplateLineageOrigins)").fetchall()]
         assert lineage_cols == [
-            "lineage_ref", "operation_ref", "template_operation_ref",
-            "template_revision", "source_eligible", "instance_modified",
+            "lineage_ref",
+            "operation_ref",
+            "template_operation_ref",
+            "template_revision",
+            "source_eligible",
+            "instance_modified",
         ]
         user_tables = set(_user_tables(conn))
         assert "OperationExecutionStates" in user_tables
-        assert not (user_tables & {
-            "WorkbenchDashboardExternalItems",
-            "WorkbenchDashboardExternalStates",
-            "WorkbenchDashboardExternalHistory",
-            "WorkbenchProcessWorkflow",
-            "WorkbenchProcessOperationConfirmations",
-            "WorkbenchTemplateLineageEvents",
-            "WorkbenchOutsourcingOperationOrigins",
-            "WorkbenchOutsourcingSourceConfirmations",
-        })
+        assert not (
+            user_tables
+            & {
+                "WorkbenchDashboardExternalItems",
+                "WorkbenchDashboardExternalStates",
+                "WorkbenchDashboardExternalHistory",
+                "WorkbenchProcessWorkflow",
+                "WorkbenchProcessOperationConfirmations",
+                "WorkbenchTemplateLineageEvents",
+                "WorkbenchOutsourcingOperationOrigins",
+                "WorkbenchOutsourcingSourceConfirmations",
+            }
+        )
     finally:
         conn.close()
 
@@ -651,9 +668,9 @@ def test_v49_inline_confirmations_lineage_flip_and_outsourcing_receipt_guards(tm
         tmpl_ref, tmpl_rev_before = conn.execute(
             "SELECT ref, revision FROM WorkbenchEntityRefs WHERE kind='template_operation' AND entity_key='10' AND active=1"
         ).fetchone()
-        op_ref = conn.execute(
-            "SELECT ref FROM WorkbenchPlanSourceRefs WHERE source_key='20' AND active=1"
-        ).fetchone()[0]
+        op_ref = conn.execute("SELECT ref FROM WorkbenchPlanSourceRefs WHERE source_key='20' AND active=1").fetchone()[
+            0
+        ]
 
         # 单调前置 CHECK 约束
         with pytest.raises(sqlite3.IntegrityError):
@@ -666,20 +683,27 @@ def test_v49_inline_confirmations_lineage_flip_and_outsourcing_receipt_guards(tm
             conn.execute("UPDATE PartOperations SET hours_confirmed_at='2026-10-18T10:00:00Z' WHERE id=10")
 
         # 纯确认列更新不升 WorkbenchEntityRefs.revision，但推进 WorkbenchSourceRevisions
-        src_rev_before = conn.execute("SELECT revision FROM WorkbenchSourceRevisions WHERE source_key='parts'").fetchone()[0]
-        conn.execute(
-            "UPDATE Parts SET route_confirmed_at='2026-10-18T10:00:00Z' WHERE part_no='P1'"
-        )
+        src_rev_before = conn.execute(
+            "SELECT revision FROM WorkbenchSourceRevisions WHERE source_key='parts'"
+        ).fetchone()[0]
+        conn.execute("UPDATE Parts SET route_confirmed_at='2026-10-18T10:00:00Z' WHERE part_no='P1'")
         conn.execute(
             "UPDATE PartOperations SET source_confirmed_at='2026-10-18T10:01:00Z', hours_confirmed_at='2026-10-18T10:02:00Z' WHERE id=10"
         )
-        assert conn.execute(
-            "SELECT revision FROM WorkbenchEntityRefs WHERE kind='part' AND entity_key='P1' AND active=1"
-        ).fetchone()[0] == part_rev_before
-        assert conn.execute(
-            "SELECT revision FROM WorkbenchEntityRefs WHERE ref=?", (tmpl_ref,)
-        ).fetchone()[0] == tmpl_rev_before
-        assert conn.execute("SELECT revision FROM WorkbenchSourceRevisions WHERE source_key='parts'").fetchone()[0] > src_rev_before
+        assert (
+            conn.execute(
+                "SELECT revision FROM WorkbenchEntityRefs WHERE kind='part' AND entity_key='P1' AND active=1"
+            ).fetchone()[0]
+            == part_rev_before
+        )
+        assert (
+            conn.execute("SELECT revision FROM WorkbenchEntityRefs WHERE ref=?", (tmpl_ref,)).fetchone()[0]
+            == tmpl_rev_before
+        )
+        assert (
+            conn.execute("SELECT revision FROM WorkbenchSourceRevisions WHERE source_key='parts'").fetchone()[0]
+            > src_rev_before
+        )
 
         # 6 列 Origins 与 0->1 单向翻转触发器
         lineage_ref = "7" * 48
@@ -688,20 +712,45 @@ def test_v49_inline_confirmations_lineage_flip_and_outsourcing_receipt_guards(tm
             "VALUES (?, ?, ?, 1, 1)",
             (lineage_ref, op_ref, tmpl_ref),
         )
-        assert conn.execute("SELECT instance_modified FROM WorkbenchTemplateLineageOrigins WHERE lineage_ref=?", (lineage_ref,)).fetchone()[0] == 0
+        assert (
+            conn.execute(
+                "SELECT instance_modified FROM WorkbenchTemplateLineageOrigins WHERE lineage_ref=?", (lineage_ref,)
+            ).fetchone()[0]
+            == 0
+        )
         conn.execute("UPDATE BatchOperations SET unit_us=9000000000 WHERE id=20")
-        assert conn.execute("SELECT instance_modified FROM WorkbenchTemplateLineageOrigins WHERE lineage_ref=?", (lineage_ref,)).fetchone()[0] == 1
+        assert (
+            conn.execute(
+                "SELECT instance_modified FROM WorkbenchTemplateLineageOrigins WHERE lineage_ref=?", (lineage_ref,)
+            ).fetchone()[0]
+            == 1
+        )
         with pytest.raises(sqlite3.IntegrityError, match="template lineage is append-only"):
-            conn.execute("UPDATE WorkbenchTemplateLineageOrigins SET instance_modified=0 WHERE lineage_ref=?", (lineage_ref,))
+            conn.execute(
+                "UPDATE WorkbenchTemplateLineageOrigins SET instance_modified=0 WHERE lineage_ref=?", (lineage_ref,)
+            )
     finally:
         conn.close()
 
 
 #: v53 的浮点工时、外协天数、效率列与两条 0 写入僵尸列；v54 起整数微秒 ``*_us`` 与万分比 ``efficiency_bp`` 取代它们。
-_V53_RETIRED_COLUMNS = frozenset({
-    "setup_hours", "unit_hours", "ext_days", "default_days", "total_days", "default_hours", "delay_hours",
-    "shift_hours", "slack_hours", "old_unit_hours", "new_unit_hours", "required_hours", "efficiency",
-})
+_V53_RETIRED_COLUMNS = frozenset(
+    {
+        "setup_hours",
+        "unit_hours",
+        "ext_days",
+        "default_days",
+        "total_days",
+        "default_hours",
+        "delay_hours",
+        "shift_hours",
+        "slack_hours",
+        "old_unit_hours",
+        "new_unit_hours",
+        "required_hours",
+        "efficiency",
+    }
+)
 
 
 def test_v54_schema_has_no_v53_float_duration_or_efficiency_columns(tmp_path: Path) -> None:
@@ -715,8 +764,11 @@ def test_v54_schema_has_no_v53_float_duration_or_efficiency_columns(tmp_path: Pa
     finally:
         conn.close()
     assert {"WorkCalendar", "OpTypes", "WorkbenchRunSideBatches", "WorkbenchProductionReports"} <= set(columns)
-    assert {table: sorted(set(cols) & _V53_RETIRED_COLUMNS) for table, cols in columns.items()
-            if set(cols) & _V53_RETIRED_COLUMNS} == {}
+    assert {
+        table: sorted(set(cols) & _V53_RETIRED_COLUMNS)
+        for table, cols in columns.items()
+        if set(cols) & _V53_RETIRED_COLUMNS
+    } == {}
     assert {table: cols["efficiency_bp"] for table, cols in columns.items() if "efficiency_bp" in cols} == {
         "OperatorCalendar": "INTEGER",
         "WorkCalendar": "INTEGER",

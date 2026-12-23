@@ -120,7 +120,10 @@ def test_cache_01_blocks_direct_instantiation_and_aliases() -> None:
     assert [f.line for f in findings] == [6, 7, 8, 10, 11, 12]
     prescription = scanner.render_prescription(findings[0])
     assert prescription.startswith(f"[CACHE-01] {rel_path}:6｜")
-    assert "｜改用 CachedValue.encoded_bytes（已编码字节信封）、CachedValue.structured_snapshot（受控不可变快照类）或 CachedValue.wave_only｜" in prescription
+    assert (
+        "｜改用 CachedValue.encoded_bytes（已编码字节信封）、CachedValue.structured_snapshot（受控不可变快照类）或 CachedValue.wave_only｜"
+        in prescription
+    )
     assert prescription.endswith("禁止手填字节估算常数、用包装函数绕过或将裸 dict/list 塞入长期缓存")
 
 

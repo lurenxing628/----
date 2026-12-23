@@ -48,9 +48,7 @@ def _base_suggestions(
     return filter_rows(selected, query.column_filters)
 
 
-def _sort_suggestions(
-    rows: Sequence[CalibrationSuggestion], query: CalibrationQuery
-) -> List[CalibrationSuggestion]:
+def _sort_suggestions(rows: Sequence[CalibrationSuggestion], query: CalibrationQuery) -> List[CalibrationSuggestion]:
     # Unknowns remain last in both directions; identity is the stable tie breaker.
     key_fn = _SORT_KEYS[query.sort]
     known = [row for row in rows if key_fn(row) is not None]
@@ -122,9 +120,7 @@ def calibration_workspace(
     return result
 
 
-def export_suggestions(
-    evaluation: CalibrationEvaluation, query: CalibrationQuery
-) -> List[CalibrationSuggestion]:
+def export_suggestions(evaluation: CalibrationEvaluation, query: CalibrationQuery) -> List[CalibrationSuggestion]:
     """Every filtered suggestion an export writes, in list order; an empty filter is refused before any report
     version is read."""
     rows = filtered_suggestions(evaluation.rows, query)
@@ -172,9 +168,7 @@ class WorkbenchCalibrationService(CalibrationFacts):
         """The stored facts of one suggestion; ``suggestion_ref`` is already a validated public ref."""
         snapshot = self._bind(bind_snapshot)
         part_identity = self._resolve_part_identity(query)
-        template = read_single_template_row(
-            self.repo, suggestion_ref, query, part_identity=part_identity
-        )
+        template = read_single_template_row(self.repo, suggestion_ref, query, part_identity=part_identity)
         if template is None:
             raise WorkbenchCommandRejected("entity_not_found", _NOT_IN_FILTER_MESSAGE, 404)
         return {"loaded": self.load_single_template(ledger_scope, template), "snapshot": snapshot}

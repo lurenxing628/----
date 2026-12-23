@@ -45,10 +45,14 @@ def card_label(role: Optional[str], representatives: Sequence[str]) -> str:
 
 def exact_components(metrics: SolveMetrics) -> Dict[str, int]:
     """评分分量的精确整数（时长与拖期是微秒），按评分指标键取。"""
-    return {"failed_ops": metrics.failed_ops, "overdue_count": metrics.overdue_count,
-            "total_tardiness_hours": metrics.total_tardiness_us,
-            "weighted_tardiness_hours": metrics.weighted_tardiness_us, "makespan_hours": metrics.makespan_us,
-            "changeover_count": metrics.changeover_count}
+    return {
+        "failed_ops": metrics.failed_ops,
+        "overdue_count": metrics.overdue_count,
+        "total_tardiness_hours": metrics.total_tardiness_us,
+        "weighted_tardiness_hours": metrics.weighted_tardiness_us,
+        "makespan_hours": metrics.makespan_us,
+        "changeover_count": metrics.changeover_count,
+    }
 
 
 def resource_metrics(resources: SolveResourceFacts) -> Dict[str, Any]:
@@ -60,12 +64,17 @@ def resource_metrics(resources: SolveResourceFacts) -> Dict[str, Any]:
     def average(busy_us: int, used: int) -> float:
         return busy_us / (used * span) if defined and used else 0.0
 
-    return {"machine_used_count": resources.machine_used_count, "operator_used_count": resources.operator_used_count,
-            "machine_busy_hours_total": resources.machine_busy_us_total / HOUR_US,
-            "operator_busy_hours_total": resources.operator_busy_us_total / HOUR_US,
-            "machine_util_avg": average(resources.machine_busy_us_total, resources.machine_used_count),
-            "operator_util_avg": average(resources.operator_effective_busy_us_total, resources.operator_used_capacity_total),
-            "util_defined": defined}
+    return {
+        "machine_used_count": resources.machine_used_count,
+        "operator_used_count": resources.operator_used_count,
+        "machine_busy_hours_total": resources.machine_busy_us_total / HOUR_US,
+        "operator_busy_hours_total": resources.operator_busy_us_total / HOUR_US,
+        "machine_util_avg": average(resources.machine_busy_us_total, resources.machine_used_count),
+        "operator_util_avg": average(
+            resources.operator_effective_busy_us_total, resources.operator_used_capacity_total
+        ),
+        "util_defined": defined,
+    }
 
 
 def failure_details(card: SolveCard, *, business, card_business) -> List[Dict[str, Any]]:
@@ -90,7 +99,8 @@ def failure_details(card: SolveCard, *, business, card_business) -> List[Dict[st
             if failure.code == FIXED_SUCCESSOR_DEADLINE_EXCEEDED:
                 group = card_business.topology.group_by_op_id.get(failure.op_id)
                 detail["deadline"] = failure_minute_label(
-                    card_business.fixed_bounds.fixed_window(failure.op_id, group=group)[1])
+                    card_business.fixed_bounds.fixed_window(failure.op_id, group=group)[1]
+                )
             else:
                 detail["deadline"] = business.end_date.isoformat()
             if failure.estimated_end is not None:
@@ -122,11 +132,21 @@ def _payload(plan: SolvePlan, card_business):
     operations = {op.id: op for op in card_business.operations}
     dispositions = {item["op_id"]: item for item in card_business.dispositions}
     rows = [arrangement_row(seed) for seed in seeds]
-    rows += [ValidatedScheduleRow(op_id=row.op_id, machine_id=row.machine_id, operator_id=row.operator_id,
-                                  start_time=row.start, end_time=row.end, source=operations[row.op_id].source)
-             for row in plan.results]
+    rows += [
+        ValidatedScheduleRow(
+            op_id=row.op_id,
+            machine_id=row.machine_id,
+            operator_id=row.operator_id,
+            start_time=row.start,
+            end_time=row.end,
+            source=operations[row.op_id].source,
+        )
+        for row in plan.results
+    ]
     payload = build_validated_schedule_payload(
-        rows, operation_sources=card_business.operation_sources, allowed_op_ids=card_business.allowed_op_ids,
+        rows,
+        operation_sources=card_business.operation_sources,
+        allowed_op_ids=card_business.allowed_op_ids,
         point_validator=lambda row: point_basis(card_business, row, operations, dispositions).evidence,
     )
     return payload, {seed["op_id"]: seed["seed_source"] for seed in seeds}
@@ -141,24 +161,43 @@ def _complete_batches(business, scheduled: Set[int], details: Sequence[Dict[str,
     for seed in business.seeds.seed_results:
         expected.setdefault(batch_of[seed["op_id"]], set()).add(seed["op_id"])
     evidence = {detail["batch_id"] for detail in details}
-    return {bid for bid in business.batches if bid not in business.closed_out_batch_ids
-            and expected.get(bid) and expected[bid] <= scheduled and bid not in evidence}
+    return {
+        bid
+        for bid in business.batches
+        if bid not in business.closed_out_batch_ids
+        and expected.get(bid)
+        and expected[bid] <= scheduled
+        and bid not in evidence
+    }
 
 
 def _used_params(plan: SolvePlan, config) -> Dict[str, Any]:
     origin = plan.origin
     record: Dict[str, Any] = (
         {"priority_weight": config.priority_weight, "due_weight": config.due_weight}
-        if origin.strategy == SortStrategy.WEIGHTED.value else {}
+        if origin.strategy == SortStrategy.WEIGHTED.value
+        else {}
     )
-    record.update(dispatch_mode=origin.dispatch_mode, dispatch_rule=origin.dispatch_rule,
-                  auto_assign_enabled=YesNo.YES.value if config.auto_assign_enabled else YesNo.NO.value)
+    record.update(
+        dispatch_mode=origin.dispatch_mode,
+        dispatch_rule=origin.dispatch_rule,
+        auto_assign_enabled=YesNo.YES.value if config.auto_assign_enabled else YesNo.NO.value,
+    )
     return record
 
 
-def card_candidate(card: SolveCard, plan: SolvePlan, *, key: str, sequence: int, representatives: Sequence[str],
-                   business, card_business, operation_efforts: Tuple[OperationEffort, ...],
-                   reused: Optional[ComputedCandidate]) -> ComputedCandidate:
+def card_candidate(
+    card: SolveCard,
+    plan: SolvePlan,
+    *,
+    key: str,
+    sequence: int,
+    representatives: Sequence[str],
+    business,
+    card_business,
+    operation_efforts: Tuple[OperationEffort, ...],
+    reused: Optional[ComputedCandidate],
+) -> ComputedCandidate:
     """有效卡 ``card``（安排 ``plan``）在本卡业务准备 ``card_business`` 上发布成的候选；``representatives`` 是它赢下的
     方向（目标序），``operation_efforts`` 是本卡的工时账（``ResultEfforts.for_fills``）。"""
     config = business.config
@@ -177,9 +216,13 @@ def card_candidate(card: SolveCard, plan: SolvePlan, *, key: str, sequence: int,
     complete = _complete_batches(business, scheduled, details)
     known = metrics.objective_scope != ObjectiveScope.UNKNOWN.value
     scope = scoring_scope_record(
-        {"objective_scope": metrics.objective_scope, "components_known": known,
-         "is_complete": metrics.objective_scope == ObjectiveScope.ALL.value},
-        scheduled=scheduled, complete=complete,
+        {
+            "objective_scope": metrics.objective_scope,
+            "components_known": known,
+            "is_complete": metrics.objective_scope == ObjectiveScope.ALL.value,
+        },
+        scheduled=scheduled,
+        complete=complete,
     )
     exact = exact_components(metrics)
     shown = dict(zip(exact, score_display_values(tuple(exact), tuple(exact.values()))))
@@ -191,20 +234,38 @@ def card_candidate(card: SolveCard, plan: SolvePlan, *, key: str, sequence: int,
     used_params = _used_params(plan, config)
     label = card_label(card.role, representatives)
     artifact = {
-        "label": label, "used_params": used_params, "algo_mode": config.algo_mode, "objective_name": primary,
-        "search_depth_tier": config.search_depth_tier, "dispatch_mode": plan.origin.dispatch_mode,
-        "representative_objectives": list(representatives), "evaluations": evaluations, "origin": plan.origin._asdict(),
-        "first_found_seq": plan.first_found_seq, "sort_strategy": plan.origin.strategy,
+        "label": label,
+        "used_params": used_params,
+        "algo_mode": config.algo_mode,
+        "objective_name": primary,
+        "search_depth_tier": config.search_depth_tier,
+        "dispatch_mode": plan.origin.dispatch_mode,
+        "representative_objectives": list(representatives),
+        "evaluations": evaluations,
+        "origin": plan.origin._asdict(),
+        "first_found_seq": plan.first_found_seq,
+        "sort_strategy": plan.origin.strategy,
         "target_objectives": list(targets),
-        "summary": {"success": metrics.failed_ops == 0, "total_ops": len(scheduled) + metrics.failed_ops,
-                    "scheduled_ops": len(scheduled), "failed_ops": metrics.failed_ops, "failure_details": details},
-        "metrics": {"overdue_count": metrics.overdue_count, "total_tardiness_hours": shown["total_tardiness_hours"],
-                    "weighted_tardiness_hours": shown["weighted_tardiness_hours"],
-                    "makespan_hours": shown["makespan_hours"],
-                    "changeover_count": metrics.changeover_count, **resource_metrics(plan.resources),
-                    "completion": {"incomplete_batch_ids": sorted(
-                        bid for bid in business.batches if bid not in business.closed_out_batch_ids
-                        and bid not in complete)}},
+        "summary": {
+            "success": metrics.failed_ops == 0,
+            "total_ops": len(scheduled) + metrics.failed_ops,
+            "scheduled_ops": len(scheduled),
+            "failed_ops": metrics.failed_ops,
+            "failure_details": details,
+        },
+        "metrics": {
+            "overdue_count": metrics.overdue_count,
+            "total_tardiness_hours": shown["total_tardiness_hours"],
+            "weighted_tardiness_hours": shown["weighted_tardiness_hours"],
+            "makespan_hours": shown["makespan_hours"],
+            "changeover_count": metrics.changeover_count,
+            **resource_metrics(plan.resources),
+            "completion": {
+                "incomplete_batch_ids": sorted(
+                    bid for bid in business.batches if bid not in business.closed_out_batch_ids and bid not in complete
+                )
+            },
+        },
         "results": results,
         "validated_payload": validated_payload_record(scheduled),
     }

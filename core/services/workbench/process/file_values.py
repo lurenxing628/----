@@ -55,7 +55,9 @@ def typed_value(value, field, number, file_format):
     if field == "business_code":
         value = code_text(value, field)
     elif type(value) is not str:
-        raise file_error(LABELS[field] + "必须填文本，系统不猜你写的是数字还是日期。请把这个格子改成文本格式再填。", number, field)
+        raise file_error(
+            LABELS[field] + "必须填文本，系统不猜你写的是数字还是日期。请把这个格子改成文本格式再填。", number, field
+        )
     if file_format == "xlsx" and has_invalid_xlsx_text(value):
         raise file_error("这段文字含 XLSX 不支持的字符，或者超过单元格 32767 字上限。请缩短后重新导入。", number, field)
     if field == "source":

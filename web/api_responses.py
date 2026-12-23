@@ -43,8 +43,14 @@ def encode_object_with_preencoded_field(
     return tuple(chunks)
 
 
-def json_response(payload, *, byte_limit=None, too_large_code="query_too_large",
-                  too_large_message="这次要读的数据超过上限，请缩小范围后重试。", status=200):
+def json_response(
+    payload,
+    *,
+    byte_limit=None,
+    too_large_code="query_too_large",
+    too_large_message="这次要读的数据超过上限，请缩小范围后重试。",
+    status=200,
+):
     """Encode the actual HTTP envelope once and send those same UTF-8 bytes."""
     content = encode_json_bytes(payload)
     if byte_limit is not None and len(content) > byte_limit:
@@ -57,11 +63,15 @@ def json_response(payload, *, byte_limit=None, too_large_code="query_too_large",
     )
 
 
-def failure_payload(code, message, status, *, fields=None,
-                    conflicts=None, row_number=None, request_ref=None):
+def failure_payload(code, message, status, *, fields=None, conflicts=None, row_number=None, request_ref=None):
     reference = request_ref or uuid.uuid4().hex
-    error = {"code": code, "message": message, "fields": fields or [],
-             "retryable": status >= 500, "request_ref": reference}
+    error = {
+        "code": code,
+        "message": message,
+        "fields": fields or [],
+        "retryable": status >= 500,
+        "request_ref": reference,
+    }
     if conflicts:
         error["conflicts"] = conflicts
     if row_number is not None:
@@ -69,10 +79,13 @@ def failure_payload(code, message, status, *, fields=None,
     return {"ok": False, "committed": False, "error": error}
 
 
-def failure(code, message, status, *, fields=None,
-            conflicts=None, row_number=None, request_ref=None):
-    return json_response(failure_payload(code, message, status, fields=fields,
-        conflicts=conflicts, row_number=row_number, request_ref=request_ref), status=status)
+def failure(code, message, status, *, fields=None, conflicts=None, row_number=None, request_ref=None):
+    return json_response(
+        failure_payload(
+            code, message, status, fields=fields, conflicts=conflicts, row_number=row_number, request_ref=request_ref
+        ),
+        status=status,
+    )
 
 
 def log_maintenance_detection_failure(logger: Any, exc: BaseException) -> str:
@@ -249,7 +262,18 @@ def query_success_issued_bytes(
     )
 
 
-def query_success(data, snapshot, warnings=(), *, byte_limit=None, too_large_code="query_too_large",
-                  too_large_message="这次要读的数据超过上限，请缩小范围后重试。"):
-    return json_response(query_payload(data, snapshot, warnings), byte_limit=byte_limit,
-                         too_large_code=too_large_code, too_large_message=too_large_message)
+def query_success(
+    data,
+    snapshot,
+    warnings=(),
+    *,
+    byte_limit=None,
+    too_large_code="query_too_large",
+    too_large_message="这次要读的数据超过上限，请缩小范围后重试。",
+):
+    return json_response(
+        query_payload(data, snapshot, warnings),
+        byte_limit=byte_limit,
+        too_large_code=too_large_code,
+        too_large_message=too_large_message,
+    )

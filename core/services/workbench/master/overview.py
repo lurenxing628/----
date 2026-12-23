@@ -43,7 +43,9 @@ def brief(entity):
 def _matches_row(scope, row, needle):
     if scope.domain != "all" and row["domain"] != scope.domain:
         return False
-    if scope.status != "all" and not (row["issue_count"] > 0 if scope.status == "attention" else row["status"] == scope.status):
+    if scope.status != "all" and not (
+        row["issue_count"] > 0 if scope.status == "attention" else row["status"] == scope.status
+    ):
         return False
     if any(value.casefold() not in cell(row, key).casefold() for key, value in scope.column_filters.items()):
         return False
@@ -112,7 +114,7 @@ class MasterOverviewReadScope:
         if number > pages:
             raise WorkbenchCommandRejected("snapshot_stale", "翻页位置已失效，请回到第 1 页重新查询。")
         start = (number - 1) * scope.size
-        page_rows = rows[start:start + scope.size]
+        page_rows = rows[start : start + scope.size]
         default_op_type_category = (
             "external"
             if scope.domain == "opType"
@@ -120,42 +122,62 @@ class MasterOverviewReadScope:
             and all(row["target"]["context"]["category"] == "external" for row in rows)
             else "internal"
         )
-        return {"rows": [brief(row) for row in page_rows], "scope": scope.values(), "overview": self.overview(),
-                "default_op_type_category": default_op_type_category,
-                "selected_detail": self._detail(scope, selected_entity, "issues", 1) if selected_entity is not None else None,
-                "page": {"number": number, "size": scope.size, "total": len(rows), "pages": pages}}
+        return {
+            "rows": [brief(row) for row in page_rows],
+            "scope": scope.values(),
+            "overview": self.overview(),
+            "default_op_type_category": default_op_type_category,
+            "selected_detail": self._detail(scope, selected_entity, "issues", 1)
+            if selected_entity is not None
+            else None,
+            "page": {"number": number, "size": scope.size, "total": len(rows), "pages": pages},
+        }
 
     def resolve(self, domain, ref):
         if domain not in LABELS or not is_ref(ref):
             raise WorkbenchCommandRejected("entity_not_found", "这条记录已失效，请重新选择。", 404)
         entity = self.entity_by_key.get((domain, ref))
         if entity is None:
-            raise WorkbenchCommandRejected("entity_not_found", "这条资料已经不在了，或者来源还没读取。请刷新后重新选择。", 404)
+            raise WorkbenchCommandRejected(
+                "entity_not_found", "这条资料已经不在了，或者来源还没读取。请刷新后重新选择。", 404
+            )
         return entity
 
     def detail(self, scope, domain, ref, section, page):
         entity = self.resolve(domain, ref)
         needle = scope.query.casefold()
         candidates = (
-            ({**issue, "issue_count": entity["issue_count"], "relation_count": entity["relation_count"]} for issue in entity["issues"])
+            (
+                {**issue, "issue_count": entity["issue_count"], "relation_count": entity["relation_count"]}
+                for issue in entity["issues"]
+            )
             if scope.view == "issues"
             else (entity,)
         )
         if not any(_matches_row(scope, row, needle) for row in candidates):
-            raise WorkbenchCommandRejected("scope_mismatch", "这条资料不在当前筛选范围里。请先清除筛选，或者从相关项里点进去。", 409)
+            raise WorkbenchCommandRejected(
+                "scope_mismatch", "这条资料不在当前筛选范围里。请先清除筛选，或者从相关项里点进去。", 409
+            )
         return self._detail(scope, entity, section, page)
 
     def _detail(self, scope, entity, section, page):
         rows = entity[section]
         pages = page_count(len(rows), 10)
         number = min(page, pages)
-        return {"entity": brief(entity), "scope": scope.values(), "section": section, "rows": rows[(number - 1) * 10:number * 10],
-                "counts": {name: len(entity[name]) for name in ("issues", "relations", "fields")},
-                "page": {"number": number, "size": 10, "total": len(rows), "pages": pages}}
+        return {
+            "entity": brief(entity),
+            "scope": scope.values(),
+            "section": section,
+            "rows": rows[(number - 1) * 10 : number * 10],
+            "counts": {name: len(entity[name]) for name in ("issues", "relations", "fields")},
+            "page": {"number": number, "size": 10, "total": len(rows), "pages": pages},
+        }
 
     def locate(self, old_scope, domain, ref):
         entity = self.resolve(domain, ref)
-        scope = MasterOverviewScope(view="entities", domain=domain, sort="business_code", direction="asc", size=old_scope.size)
+        scope = MasterOverviewScope(
+            view="entities", domain=domain, sort="business_code", direction="asc", size=old_scope.size
+        )
         rows = self.matched(scope)
         number = next(index for index, row in enumerate(rows) if row["ref"] == ref) // scope.size + 1
         result = self.page(scope, number, matched_rows=rows, selected_entity=entity)
@@ -165,9 +187,18 @@ class MasterOverviewReadScope:
     def csv(self, scope):
         rows = self.matched(scope)
         columns = (("domain", "资料类别"), ("business_code", "编号"), ("label", "名称"))
-        columns += (("title", "待维护项"), ("evidence", "当前记录"), ("action", "维护建议"), ("rule", "检查规则编号")) if scope.view == "issues" else (
-            ("status", "检查状态"), ("filled_fields", "已填项"), ("checked_fields", "检查项"),
-            ("relation_count", "关联项"), ("issue_count", "待维护项"), ("summary", "检查结果"))
+        columns += (
+            (("title", "待维护项"), ("evidence", "当前记录"), ("action", "维护建议"), ("rule", "检查规则编号"))
+            if scope.view == "issues"
+            else (
+                ("status", "检查状态"),
+                ("filled_fields", "已填项"),
+                ("checked_fields", "检查项"),
+                ("relation_count", "关联项"),
+                ("issue_count", "待维护项"),
+                ("summary", "检查结果"),
+            )
+        )
         output = io.StringIO(newline="")
         writer = csv.writer(output, lineterminator="\r\n", quoting=csv.QUOTE_ALL)
         writer.writerow([label for _, label in columns])

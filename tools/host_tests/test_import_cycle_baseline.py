@@ -58,7 +58,9 @@ def test_module_review_distinguishes_test_only_and_type_imports(tmp_path: Path) 
     _write_module(tmp_path, "core.old", "VALUE = 1")
     _write_module(tmp_path, "core.example", "VALUE = 2")
     _write_module(tmp_path, "core.types", "class Row: pass")
-    _write_module(tmp_path, "app", "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from core.types import Row")
+    _write_module(
+        tmp_path, "app", "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from core.types import Row"
+    )
     _write_module(tmp_path, "tests.check", "import core.example")
     result = scan(WITH_TESTS_SCOPE_ROLES, repo_root=str(tmp_path))
     assert result["test_only_import"] == ["core/example.py"]
@@ -193,7 +195,9 @@ def test_line_drift_keeps_semantic_identity_clean_and_duplicate_call_ratchets(
     duplicated = _scan(repo)
     dup_cmp = compare_with_baseline(baseline_path, duplicated, expected_scope=SCOPE_PRODUCTION)
     assert dup_cmp.has_new is True
-    assert any("(count 1 -> 2)" in item and "core/loader.py:3,4" in item for item in dup_cmp.new_unresolved_dynamic_imports)
+    assert any(
+        "(count 1 -> 2)" in item and "core/loader.py:3,4" in item for item in dup_cmp.new_unresolved_dynamic_imports
+    )
 
     # 3. Two calls on the same line with different second arguments produce 2 distinct diagnostic entries.
     _write_module(
@@ -263,9 +267,7 @@ def test_delayed_cycles_lock_members_and_deferred_edges_but_not_top_level_import
     write_baseline(baseline_path, _scan(repo), scope=SCOPE_PRODUCTION)
     file_cycle, dir_cycle = "core.a.x|core.b.y|core.b.z", "core/a|core/b"
     payload = json.loads(Path(baseline_path).read_text(encoding="utf-8"))
-    assert payload["runtime_file_cycles"] == [
-        {"members": file_cycle.split("|"), "edges": ["core.b.z -> core.a.x"]}
-    ]
+    assert payload["runtime_file_cycles"] == [{"members": file_cycle.split("|"), "edges": ["core.b.z -> core.a.x"]}]
     assert payload["delayed_dir_cycles"] == [{"members": dir_cycle.split("|"), "edges": ["core.b.z -> core.a.x"]}]
 
     # 1. 反例：延迟环成员之间新增普通顶层导入（没闭合硬环）进了圈内边，但不锁，相对基线干净。
@@ -274,13 +276,15 @@ def test_delayed_cycles_lock_members_and_deferred_edges_but_not_top_level_import
     for category, members in (("runtime_file_cycles", file_cycle), ("delayed_dir_cycles", dir_cycle)):
         [record] = widened[category]
         assert "|".join(record["members"]) == members
-        assert [edge["kind"] for edge in record["edges"] if (edge["source"], edge["target"]) == ("core.a.x", "core.b.z")] == [
-            "hard"
-        ]
+        assert [
+            edge["kind"] for edge in record["edges"] if (edge["source"], edge["target"]) == ("core.a.x", "core.b.z")
+        ] == ["hard"]
     assert compare_with_baseline(baseline_path, widened, expected_scope=SCOPE_PRODUCTION).clean
 
     # 2. 正例：圈内新增函数体内导入回边，两类延迟/运行时环都报圈内新增锁定边。
-    _write_module(repo, "core.b.y", "from core.b.z import Z\nY = Z\ndef back():\n    from core.a.x import X\n    return X\n")
+    _write_module(
+        repo, "core.b.y", "from core.b.z import Z\nY = Z\ndef back():\n    from core.a.x import X\n    return X\n"
+    )
     back_edge = compare_with_baseline(baseline_path, _scan(repo), expected_scope=SCOPE_PRODUCTION)
     assert not any(back_edge.new_cycles.values())
     assert {name: edges for name, edges in back_edge.new_edges.items() if edges} == {
@@ -313,7 +317,9 @@ def test_update_baseline_refuses_growth_without_allow_growth(
     accepted = baseline_file.read_text(encoding="utf-8")
 
     # 新增函数体内导入回边：默认拒绝写入，基线原样不动。
-    _write_module(repo, "core.b.y", "from core.b.z import Z\nY = Z\ndef back():\n    from core.a.x import X\n    return X\n")
+    _write_module(
+        repo, "core.b.y", "from core.b.z import Z\nY = Z\ndef back():\n    from core.a.x import X\n    return X\n"
+    )
     capsys.readouterr()
     assert scan_import_cycles.main(update) == 1
     output = capsys.readouterr()
@@ -408,8 +414,7 @@ def test_static_parents_index_follows_runtime_path_parents_including_out_of_rang
         "def other_scope(module_name, path):\n"
         "    return importlib.util.spec_from_file_location(module_name, path)\n",
         # Context changed from lazy (function) to hard (module top-level)
-        "import importlib.util\n"
-        "SPEC = importlib.util.spec_from_file_location(module_name, path)\n",
+        "import importlib.util\nSPEC = importlib.util.spec_from_file_location(module_name, path)\n",
     ],
 )
 def test_argument_keyword_scope_or_context_mutation_is_blocked(tmp_path: Path, mutated_source: str) -> None:
@@ -491,9 +496,7 @@ def test_load_baseline_rejects_scope_mismatch_old_schema_invalid_count_and_dupli
     _write_module(
         repo,
         "core.loader",
-        "import importlib\n"
-        "def load_item(name):\n"
-        "    return importlib.import_module(name)\n",
+        "import importlib\ndef load_item(name):\n    return importlib.import_module(name)\n",
     )
     baseline_file = tmp_path / "baseline.json"
     write_baseline(str(baseline_file), _scan(repo), scope=SCOPE_PRODUCTION)

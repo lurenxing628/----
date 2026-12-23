@@ -45,8 +45,9 @@ class WorkbenchDashboardCommandService:
             change = encode_handling_change(item, outcome.handling) if outcome.changed else None
         return (outcome.handling, change, now, actor), stamp
 
-    def execute(self, action, item_ref, payload, *, request_key, admit_context,
-                admission: Callable[[], ContextManager]):
+    def execute(
+        self, action, item_ref, payload, *, request_key, admit_context, admission: Callable[[], ContextManager]
+    ):
         """admission: the read-budget slot, held through the whole prefetch and never under the write lock."""
         if action not in DASHBOARD_HANDLING_ACTION_VALUES:
             raise WorkbenchCommandRejected("invalid_input", "未知处置动作。", 400)
@@ -70,7 +71,9 @@ class WorkbenchDashboardCommandService:
         def mutate(prepared):
             handling, change, now, actor = prepared
             if change is None:
-                return WorkbenchCommandOutcome("unchanged", {"item_ref": item_ref, "handling": handling, "history_ref": None})
+                return WorkbenchCommandOutcome(
+                    "unchanged", {"item_ref": item_ref, "handling": handling, "history_ref": None}
+                )
             history_ref = self.reader.repo.append(change, actor=actor, action=action, request_key=request_key, now=now)
             return WorkbenchCommandOutcome(
                 "committed", {"item_ref": item_ref, "handling": handling, "history_ref": history_ref}

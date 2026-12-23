@@ -65,8 +65,7 @@ def scenario_view(loaded: LoadedScenario) -> Dict[str, Any]:
     root = root_base(admission)
     nav_ctx: Dict[str, Any] = {"plan_ref": root["plan_ref"]} if "plan_ref" in root else {}
     result["impacts"] = [
-        project_trial_impact_row(row, nav_context=nav_ctx, basis="trial_saved")
-        for row in persisted_impacts
+        project_trial_impact_row(row, nav_context=nav_ctx, basis="trial_saved") for row in persisted_impacts
     ]
     result["impact_summary"] = impact_color_summary(persisted_impacts)
     member_ids = {ref: ctx["operation"]["id"] for ref, ctx in contexts.items()}
@@ -76,8 +75,14 @@ def scenario_view(loaded: LoadedScenario) -> Dict[str, Any]:
     )
     labels = TrialLabels.saved(origin, saved_resources)
     result["tasks"] = scenario_tasks(
-        saved, projected, origin, trial_intervals=trial_intervals, active_refs=active_refs,
-        effective_refs=effective_refs, saved_efforts=saved_efforts, labels=labels,
+        saved,
+        projected,
+        origin,
+        trial_intervals=trial_intervals,
+        active_refs=active_refs,
+        effective_refs=effective_refs,
+        saved_efforts=saved_efforts,
+        labels=labels,
     )
     apply_changeovers(
         result["comparison"],

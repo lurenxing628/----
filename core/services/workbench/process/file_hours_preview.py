@@ -72,8 +72,12 @@ class HoursFilePreview:
         row = action_row(decoded["row"], action="update")
         values = decoded["values"]
         # 认出的图号、工序号照常交出；解码层已报过认不出的那一格。
-        row.update(errors=list(decoded["errors"]), route_summary=None,
-                   business_code=values.get("business_code"), sequence=values.get("sequence"))
+        row.update(
+            errors=list(decoded["errors"]),
+            route_summary=None,
+            business_code=values.get("business_code"),
+            sequence=values.get("sequence"),
+        )
         if "business_code" not in values or "sequence" not in values:
             # 缺一格就认不出是哪道工序，后面的判定都跑不起来。工序确认同样先认编号再判工时。
             return row, None, None, None
@@ -104,21 +108,30 @@ class HoursFilePreview:
             if group is not None:
                 entries[group["group_id"]].append(row)
         for key, related in entries.items():
-            supplied = [row["input"]["hours"]["group_total_days"] for row in related
-                        if row["input"] and "group_total_days" in row["input"]["hours"]]
+            supplied = [
+                row["input"]["hours"]["group_total_days"]
+                for row in related
+                if row["input"] and "group_total_days" in row["input"]["hours"]
+            ]
             if not supplied:
                 continue
             if any(value != supplied[0] for value in supplied[1:]):
                 for row in related:
-                    reject_action_row(row, "同一个合并组的周期在文件中不一致，这批不能写入。请统一后重新导入。",
-                                      field="group_total_days", code="group_value_conflict")
+                    reject_action_row(
+                        row,
+                        "同一个合并组的周期在文件中不一致，这批不能写入。请统一后重新导入。",
+                        field="group_total_days",
+                        code="group_value_conflict",
+                    )
                 continue
             group = self.groups[key]
             if not self.valid_members(group):
                 for row in related:
                     reject_action_row(
                         row,
-                        "合并组里有不合法的成员，工时导入不能改它的关系。请到「" + MAINTENANCE_ENTRY_PATHS["part"] + "」核对外协组。",
+                        "合并组里有不合法的成员，工时导入不能改它的关系。请到「"
+                        + MAINTENANCE_ENTRY_PATHS["part"]
+                        + "」核对外协组。",
                         code="group_invalid",
                     )
                 continue
@@ -133,8 +146,10 @@ class HoursFilePreview:
         return proposals, group_updates
 
     def valid_members(self, group):
-        return all(member["source"] == "external" and group["start_seq"] <= member["seq"] <= group["end_seq"]
-                   for member in self.members[group["group_id"]])
+        return all(
+            member["source"] == "external" and group["start_seq"] <= member["seq"] <= group["end_seq"]
+            for member in self.members[group["group_id"]]
+        )
 
     def finish(self, row, group, stored, proposals):
         """Fill ``row``'s shown after-values, changes and result from the operation's ``stored`` hours; return the
@@ -159,7 +174,8 @@ class HoursFilePreview:
         located = [self.row(decoded) for decoded in decoded_rows]
         rows = [row for row, _operation, _group, _stored in located]
         proposals, group_updates = self.group_values(located)
-        writes = [(row, operation, self.finish(row, group, stored, proposals))
-                  for row, operation, group, stored in located]
+        writes = [
+            (row, operation, self.finish(row, group, stored, proposals)) for row, operation, group, stored in located
+        ]
         extra = {"affected_groups": []}
         return rows, extra, (writes, group_updates)

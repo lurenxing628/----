@@ -65,9 +65,7 @@ def slot_quantity(op: BatchOperation, batch: Batch, execution_facts: Mapping[int
 def slot_standard_us(op: BatchOperation, batch: Batch, execution_facts: Mapping[int, ExecutionFact]) -> int:
     """自制工序这次排槽的标准工时微秒（``slot_quantity`` 件）：求解请求的待排工时与采用复核的时长推算共用这一个。
     自制工时的空值由读取边界 ``run_input_rows.operation_model`` 拦截，``cast`` 只做静态收窄。"""
-    return standard_demand_us(
-        cast(int, op.setup_us), cast(int, op.unit_us), slot_quantity(op, batch, execution_facts)
-    )
+    return standard_demand_us(cast(int, op.setup_us), cast(int, op.unit_us), slot_quantity(op, batch, execution_facts))
 
 
 def internal_operation_effort(
@@ -87,13 +85,20 @@ def internal_operation_effort(
     slot = target_quantity if slot_quantity is None else slot_quantity
     setup, processing, required = _standard_work_us(cast(int, op.setup_us), cast(int, op.unit_us), slot)
     return OperationEffort(
-        op_id=op.id, batch_id=op.batch_id, piece_id=op.piece_id,
-        source=SourceType.INTERNAL.value, target_quantity=target_quantity,
+        op_id=op.id,
+        batch_id=op.batch_id,
+        piece_id=op.piece_id,
+        source=SourceType.INTERNAL.value,
+        target_quantity=target_quantity,
         remaining_quantity=remaining_quantity,
         slot_quantity=slot,
-        setup_standard_us=setup, processing_standard_us=processing, required_standard_us=required,
-        setup_state=OperationSetupState.PENDING.value, quantity_basis=quantity_basis,
-        execution_target_quantity=execution_target_quantity, execution_quantity_basis=execution_quantity_basis,
+        setup_standard_us=setup,
+        processing_standard_us=processing,
+        required_standard_us=required,
+        setup_state=OperationSetupState.PENDING.value,
+        quantity_basis=quantity_basis,
+        execution_target_quantity=execution_target_quantity,
+        execution_quantity_basis=execution_quantity_basis,
     )
 
 
@@ -112,12 +117,19 @@ def external_operation_effort(
     operation's verified frozen cycle record (``verified_external_contexts``), None when the caller has none; an
     ungrouped record has every group column empty."""
     return OperationEffort(
-        op_id=op.id, batch_id=op.batch_id, piece_id=op.piece_id,
-        source=SourceType.EXTERNAL.value, target_quantity=target_quantity,
+        op_id=op.id,
+        batch_id=op.batch_id,
+        piece_id=op.piece_id,
+        source=SourceType.EXTERNAL.value,
+        target_quantity=target_quantity,
         remaining_quantity=remaining_quantity,
-        setup_standard_us=0, processing_standard_us=0, required_standard_us=0,
-        setup_state=OperationSetupState.EXTERNAL.value, quantity_basis=quantity_basis,
-        execution_target_quantity=execution_target_quantity, execution_quantity_basis=execution_quantity_basis,
+        setup_standard_us=0,
+        processing_standard_us=0,
+        required_standard_us=0,
+        setup_state=OperationSetupState.EXTERNAL.value,
+        quantity_basis=quantity_basis,
+        execution_target_quantity=execution_target_quantity,
+        execution_quantity_basis=execution_quantity_basis,
         external_cycle_us=external_cycle_us(op.ext_us, external_context),
         external_group_id=None if external_context is None else external_context["group_ref"],
         external_merge_mode=None if external_context is None else external_context["merge_mode"],
@@ -177,11 +189,25 @@ def inherited_runtime_data_gaps(
     external = source == SourceType.EXTERNAL.value
     if role == OperationRequirementRole.NOT_SCHEDULED.value:
         if external:
-            return (_gap("external_cycle_us", "external_cycle_not_constructed", "工序未进入本次外协排槽需求构造，实际外协周期未知。"),)
-        return (_gap("runtime_requirement", "runtime_requirement_not_constructed", "工序未进入本次排槽需求构造，实际标准需求未知。"),)
+            return (
+                _gap(
+                    "external_cycle_us",
+                    "external_cycle_not_constructed",
+                    "工序未进入本次外协排槽需求构造，实际外协周期未知。",
+                ),
+            )
+        return (
+            _gap(
+                "runtime_requirement",
+                "runtime_requirement_not_constructed",
+                "工序未进入本次排槽需求构造，实际标准需求未知。",
+            ),
+        )
     if saved is None:
         source_gap = _gap(
-            "saved_runtime_requirement", _SOURCE_MISSING, "原样保留安排的实际需求账缺失；保留原安排，准备和加工分解列为缺项。"
+            "saved_runtime_requirement",
+            _SOURCE_MISSING,
+            "原样保留安排的实际需求账缺失；保留原安排，准备和加工分解列为缺项。",
         )
     else:
         source_gap = next((gap for gap in saved["data_gaps"] if gap["code"] == _SOURCE_MISSING), None)
@@ -189,11 +215,19 @@ def inherited_runtime_data_gaps(
     if external and external_cycle_us is None:
         gaps += (_gap("external_cycle_us", "external_cycle_missing", "原安排未保存外协周期依据。"),)
     elif not external and required_standard_us is None:
-        gaps += (_gap("runtime_requirement", "runtime_requirement_missing", "原安排未保存实际标准需求分解，准备和加工工时未知。"),)
+        gaps += (
+            _gap(
+                "runtime_requirement",
+                "runtime_requirement_missing",
+                "原安排未保存实际标准需求分解，准备和加工工时未知。",
+            ),
+        )
     return gaps
 
 
-def _role(op: BatchOperation, slots: AbstractSet[int], seed_op_ids: AbstractSet[int], projection: ExecutionProjection) -> str:
+def _role(
+    op: BatchOperation, slots: AbstractSet[int], seed_op_ids: AbstractSet[int], projection: ExecutionProjection
+) -> str:
     """完工记 COMPLETED；进入排槽（含暂停余段）记 NEW_SCHEDULE；硬底种子（钉死、不重排时段、在制续占与合并外协组实绩
     派生成员）记 RETAINED；其余记 NOT_SCHEDULED。"""
     if projection.execution_state == "complete":
@@ -205,8 +239,9 @@ def _role(op: BatchOperation, slots: AbstractSet[int], seed_op_ids: AbstractSet[
     return OperationRequirementRole.NOT_SCHEDULED.value
 
 
-def _seed_effort(op: BatchOperation, role: str, saved: Optional[Mapping[str, Any]],
-                 projection: ExecutionProjection) -> OperationEffort:
+def _seed_effort(
+    op: BatchOperation, role: str, saved: Optional[Mapping[str, Any]], projection: ExecutionProjection
+) -> OperationEffort:
     """不在本次排槽里新算需求的工序的账项：工时分解原样沿用上一版正式计算来源 ``saved``（已准入的完整账项；读不到为
     None，分解全空），执行侧取本次执行投影，缺项按本轮角色归约一次（``inherited_runtime_data_gaps``）。"""
     source: str = op.source
@@ -215,18 +250,38 @@ def _seed_effort(op: BatchOperation, role: str, saved: Optional[Mapping[str, Any
         basis, saved_state = OperationQuantityBasis.UNKNOWN.value, OperationSetupState.UNKNOWN.value
     else:
         target, basis, slot = saved["target_quantity"], saved["quantity_basis"], saved["slot_quantity"]
-        setup, processing, required = saved["setup_standard_us"], saved["processing_standard_us"], saved["required_standard_us"]
+        setup, processing, required = (
+            saved["setup_standard_us"],
+            saved["processing_standard_us"],
+            saved["required_standard_us"],
+        )
         cycle, group, merge = saved["external_cycle_us"], saved["external_group_id"], saved["external_merge_mode"]
         saved_state = OperationSetupState.UNKNOWN.value if required is None else saved["setup_state"]
-    state = (OperationSetupState.EXTERNAL.value if source == SourceType.EXTERNAL.value else
-             OperationSetupState.ALREADY_COMPLETED.value if role == OperationRequirementRole.COMPLETED.value else
-             saved_state)
+    state = (
+        OperationSetupState.EXTERNAL.value
+        if source == SourceType.EXTERNAL.value
+        else OperationSetupState.ALREADY_COMPLETED.value
+        if role == OperationRequirementRole.COMPLETED.value
+        else saved_state
+    )
     return OperationEffort(
-        op_id=op.id, batch_id=op.batch_id, piece_id=op.piece_id, source=source,
-        target_quantity=target, remaining_quantity=projection.remaining_quantity, quantity_basis=basis,
-        execution_target_quantity=projection.target_quantity, execution_quantity_basis=projection.target_basis,
-        setup_standard_us=setup, processing_standard_us=processing, required_standard_us=required, setup_state=state,
-        requirement_role=role, external_cycle_us=cycle, external_group_id=group, external_merge_mode=merge,
+        op_id=op.id,
+        batch_id=op.batch_id,
+        piece_id=op.piece_id,
+        source=source,
+        target_quantity=target,
+        remaining_quantity=projection.remaining_quantity,
+        quantity_basis=basis,
+        execution_target_quantity=projection.target_quantity,
+        execution_quantity_basis=projection.target_basis,
+        setup_standard_us=setup,
+        processing_standard_us=processing,
+        required_standard_us=required,
+        setup_state=state,
+        requirement_role=role,
+        external_cycle_us=cycle,
+        external_group_id=group,
+        external_merge_mode=merge,
         data_gaps=inherited_runtime_data_gaps(
             source=source, role=role, required_standard_us=required, external_cycle_us=cycle, saved=saved
         ),
@@ -235,7 +290,9 @@ def _seed_effort(op: BatchOperation, role: str, saved: Optional[Mapping[str, Any
 
 
 def build_operation_efforts(
-    *, operations: Sequence[BatchOperation], batches: Mapping[str, Batch],
+    *,
+    operations: Sequence[BatchOperation],
+    batches: Mapping[str, Batch],
     operations_to_schedule: Sequence[BatchOperation],
     seed_op_ids: AbstractSet[int],
     retention_source_by_op_id: Mapping[int, RetentionSource],
@@ -259,8 +316,10 @@ def build_operation_efforts(
     for op in operations:
         projection = execution_projections[op.id]
         role = _role(op, slots, seed_op_ids, projection)
-        if (role == OperationRequirementRole.RETAINED.value
-                and retention_source_by_op_id[op.id] == RetentionSource.WIP_CONTINUATION):
+        if (
+            role == OperationRequirementRole.RETAINED.value
+            and retention_source_by_op_id[op.id] == RetentionSource.WIP_CONTINUATION
+        ):
             result.append(
                 continuation_operation_effort(
                     op,
@@ -279,22 +338,34 @@ def build_operation_efforts(
         remaining = projection.remaining_quantity
         if op.source == SourceType.INTERNAL.value:
             effort = internal_operation_effort(
-                op, target_quantity=quantity, quantity_basis=basis, remaining_quantity=remaining,
+                op,
+                target_quantity=quantity,
+                quantity_basis=basis,
+                remaining_quantity=remaining,
                 slot_quantity=_paused_slot_quantity(op, execution_facts),
-                execution_target_quantity=projection.target_quantity, execution_quantity_basis=projection.target_basis,
+                execution_target_quantity=projection.target_quantity,
+                execution_quantity_basis=projection.target_basis,
             )
         else:
             effort = external_operation_effort(
-                op, target_quantity=quantity, quantity_basis=basis, remaining_quantity=remaining,
+                op,
+                target_quantity=quantity,
+                quantity_basis=basis,
+                remaining_quantity=remaining,
                 external_context=external_contexts[op.id],
-                execution_target_quantity=projection.target_quantity, execution_quantity_basis=projection.target_basis,
+                execution_target_quantity=projection.target_quantity,
+                execution_quantity_basis=projection.target_basis,
             )
         result.append(effort)
     return result
 
 
 def saved_seed_efforts(
-    facts, op_ids: Sequence[int], *, baseline_version: int, execution_facts: Mapping[int, ExecutionFact],
+    facts,
+    op_ids: Sequence[int],
+    *,
+    baseline_version: int,
+    execution_facts: Mapping[int, ExecutionFact],
 ) -> Dict[int, Optional[Mapping[str, Any]]]:
     """``op_ids`` 各道在上一版正式计算来源里的账项，原样不做换算：上一版是这次排产的正式基准 ``baseline_version``，它的
     在用底盘就是 ``execution_facts`` 的范围（``execution_facts_for_plan_rows``），所以只读这一版的需求账一次，底盘里没有
@@ -354,17 +425,19 @@ def prepare_result_efforts(business: PreparedBusinessInput, *, fill_sets: Iterab
         baseline_version=business.baseline_version,
         execution_facts=guard.execution_facts,
     )
-    base = tuple(build_operation_efforts(
-        operations=business.operations,
-        batches=business.batches,
-        operations_to_schedule=seeds.to_schedule,
-        seed_op_ids=frozenset(seed["op_id"] for seed in seeds.seed_results),
-        retention_source_by_op_id=seeds.retention_source_by_op_id,
-        execution_projections=projections,
-        saved_efforts=saved,
-        external_contexts=business.external_contexts,
-        execution_facts=guard.execution_facts,
-    ))
+    base = tuple(
+        build_operation_efforts(
+            operations=business.operations,
+            batches=business.batches,
+            operations_to_schedule=seeds.to_schedule,
+            seed_op_ids=frozenset(seed["op_id"] for seed in seeds.seed_results),
+            retention_source_by_op_id=seeds.retention_source_by_op_id,
+            execution_projections=projections,
+            saved_efforts=saved,
+            external_contexts=business.external_contexts,
+            execution_facts=guard.execution_facts,
+        )
+    )
     retained_role = OperationRequirementRole.RETAINED.value
     retained = {
         op.id: _seed_effort(op, retained_role, saved[op.id], projections[op.id])

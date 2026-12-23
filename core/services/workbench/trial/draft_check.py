@@ -76,13 +76,16 @@ _OCCUPANCY_ISSUES = {
     VIOLATION_OPERATOR_OVERLAP: ("operator_overlap", "人员安排重叠。"),
     VIOLATION_EXECUTION_RESOURCE_OVERLAP: ("execution_resource_overlap", "安排与真实生产资源占用重叠。"),
     VIOLATION_EXECUTION_RELEASE_UNKNOWN: (
-        "execution_resource_release_unknown", "同一资源仍有未确认整道完工的实际生产，不能推测释放时间。",
+        "execution_resource_release_unknown",
+        "同一资源仍有未确认整道完工的实际生产，不能推测释放时间。",
     ),
     VIOLATION_EXECUTION_INTERVAL_UNKNOWN: (
-        "execution_resource_interval_unknown", "已有实际生产占用时间不完整，无法证明资源可用。",
+        "execution_resource_interval_unknown",
+        "已有实际生产占用时间不完整，无法证明资源可用。",
     ),
     VIOLATION_EXECUTION_RESOURCE_UNKNOWN: (
-        "execution_resource_unknown", "现场数据里没有设备人员编号，范围外的占用情况无法判断。",
+        "execution_resource_unknown",
+        "现场数据里没有设备人员编号，范围外的占用情况无法判断。",
     ),
 }
 
@@ -112,9 +115,7 @@ def check_unarranged_deferred_materials(
     targets = [
         (op_ref, member)
         for op_ref, member in origin.unarranged.items()
-        if op_ref in origin.source_deferred
-        and op_ref in effective_refs
-        and op_ref in origin.participating_refs
+        if op_ref in origin.source_deferred and op_ref in effective_refs and op_ref in origin.participating_refs
     ]
     if not targets:
         return {}
@@ -141,8 +142,9 @@ def check_unarranged_deferred_materials(
 class _DraftCheck:
     """一次草稿核对的内核查询，按问题出来的先后记下；``issues`` 用内核的判定把它们装回问题。"""
 
-    def __init__(self, validator: TrialValidator, intervals: TrialIntervals, *, settings, readiness_for, edited,
-                 row_protections) -> None:
+    def __init__(
+        self, validator: TrialValidator, intervals: TrialIntervals, *, settings, readiness_for, edited, row_protections
+    ) -> None:
         self.validator, self.checks, self.intervals = validator, validator.checks, intervals
         self.settings, self.readiness_for = settings, readiness_for
         self.edited: Mapping[str, EditedRow] = edited
@@ -189,7 +191,8 @@ class _DraftCheck:
                 self._qualification(QUAL_PLANNED, op["op_type_id"], current, ref)
             return
         self.parts.extend(
-            _blocker(item, ref) for item in self.checks.protected_work_identity(op)
+            _blocker(item, ref)
+            for item in self.checks.protected_work_identity(op)
             if role != WIP_CONTINUATION or item["code"] == "op_type_missing"
         )
         if role != WIP_CONTINUATION and not external:
@@ -236,8 +239,11 @@ class _DraftCheck:
         if edited is None:
             paused = self.validator.paused_remainders.get(row["operation_ref"])
             if paused is not None:
-                self._bound(start_us, paused.pause_release_at,
-                            issue("before_execution_release", "安排早于暂停后的最早可重排时间。", ref))
+                self._bound(
+                    start_us,
+                    paused.pause_release_at,
+                    issue("before_execution_release", "安排早于暂停后的最早可重排时间。", ref),
+                )
 
     def _bound(self, start_us: int, bound: datetime, found: Dict[str, Any]) -> None:
         self.parts.append(("bound", len(self.bound), found))
@@ -255,9 +261,13 @@ class _DraftCheck:
             if span is not None:
                 machine, start, end = span
                 self.machines.add(machine)
-                self.parts.append(("downtime", len(self.downtime), issue(
-                    "machine_downtime", "目标安排与实际设备停机重叠。", row["task_ref"]
-                )))
+                self.parts.append(
+                    (
+                        "downtime",
+                        len(self.downtime),
+                        issue("machine_downtime", "目标安排与实际设备停机重叠。", row["task_ref"]),
+                    )
+                )
                 self.downtime.append((machine, datetime_to_us(start), datetime_to_us(end)))
 
     def _readiness(self, row: Mapping[str, Any], start: datetime) -> None:
@@ -277,17 +287,25 @@ class _DraftCheck:
         for work, start_us, end_us in self.dur:
             if not work.external:
                 frame.forward_from(start_us)
-            dur_queries.append(EvalDurQueryRow(
-                work.subject, work.urgent, frame.operator_ref(work.operator_id)[1], start_us, end_us, work.work_us,
-            ))
+            dur_queries.append(
+                EvalDurQueryRow(
+                    work.subject,
+                    work.urgent,
+                    frame.operator_ref(work.operator_id)[1],
+                    start_us,
+                    end_us,
+                    work.work_us,
+                )
+            )
         downtime_queries = []
         for machine, start_us, end_us in self.downtime:
             frame.cover(start_us, end_us)
             downtime_queries.append(EvalDowntimeQueryRow(frame.machines[machine], start_us, end_us))
         return {
             "qual_queries": [
-                EvalQualQueryRow(kind, *frame.work_type_ref(work_type), *frame.machine_ref(machine),
-                                 *frame.operator_ref(operator))
+                EvalQualQueryRow(
+                    kind, *frame.work_type_ref(work_type), *frame.machine_ref(machine), *frame.operator_ref(operator)
+                )
                 for kind, work_type, machine, operator in self.qual
             ],
             "dur_queries": dur_queries,
@@ -341,9 +359,13 @@ class _Occupancy:
         }
         self.holders = [
             (code, kind, key, ref)
-            for code, holders in ((OCC_HOLD_RELEASE, occupancy.release_holders),
-                                  (OCC_HOLD_INTERVAL, occupancy.interval_holders))
-            for (kind, key), refs in holders.items() if (kind, key) in checked for ref in sorted(refs)
+            for code, holders in (
+                (OCC_HOLD_RELEASE, occupancy.release_holders),
+                (OCC_HOLD_INTERVAL, occupancy.interval_holders),
+            )
+            for (kind, key), refs in holders.items()
+            if (kind, key) in checked
+            for ref in sorted(refs)
         ]
 
     def resources(self, machines: Set[str], operators: Set[str]) -> None:
@@ -364,16 +386,20 @@ class _Occupancy:
             "occ_resource_unknown": occupancy.resource_unknown,
             "occ_intervals": [
                 EvalOccIntervalRow(
-                    segment.start_us, segment.end_us,
-                    operations.setdefault(segment.operation_ref, len(operations)), segment.role,
+                    segment.start_us,
+                    segment.end_us,
+                    operations.setdefault(segment.operation_ref, len(operations)),
+                    segment.role,
                     0 if segment.task_ref is None else task_index[segment.task_ref],
-                    *frame.machine_ref(segment.machine_id), *frame.operator_ref(segment.operator_id),
+                    *frame.machine_ref(segment.machine_id),
+                    *frame.operator_ref(segment.operator_id),
                 )
                 for segment in occupancy.segments
             ],
             "occ_holders": [
                 EvalOccHolderRow(
-                    code, operations.setdefault(ref, len(operations)),
+                    code,
+                    operations.setdefault(ref, len(operations)),
                     *frame.machine_ref(key if kind == "machine" else None),
                     *frame.operator_ref(key if kind == "operator" else None),
                 )
@@ -381,8 +407,10 @@ class _Occupancy:
             ],
             "occ_checks": [
                 EvalOccCheckRow(
-                    task_index[check.task_ref], operations.setdefault(check.operation_ref, len(operations)),
-                    *frame.machine_ref(check.machine_id), *frame.operator_ref(check.operator_id),
+                    task_index[check.task_ref],
+                    operations.setdefault(check.operation_ref, len(operations)),
+                    *frame.machine_ref(check.machine_id),
+                    *frame.operator_ref(check.operator_id),
                 )
                 for check in occupancy.checks
             ],
@@ -392,8 +420,11 @@ class _Occupancy:
         if response.occ_limit_exceeded:
             reject("validation_too_large", "真实冲突数量超过50000条，本次没有截断冲突或提交调整。", 413)
         return [
-            issue(*_OCCUPANCY_ISSUES[item.code], self.tasks[item.task_idx] if item.has_task else None,
-                  self.tasks[item.related_task_idx] if item.has_related else None)
+            issue(
+                *_OCCUPANCY_ISSUES[item.code],
+                self.tasks[item.task_idx] if item.has_task else None,
+                self.tasks[item.related_task_idx] if item.has_related else None,
+            )
             for item in response.occ_issues
         ]
 
@@ -440,19 +471,30 @@ def draft_constraint_issues(
     rows = validator.row_identities.active_rows
     since = _occupancy_since(live, rows, intervals)
     check = _DraftCheck(
-        validator, intervals, settings=settings, readiness_for=readiness_for, edited=edited,
+        validator,
+        intervals,
+        settings=settings,
+        readiness_for=readiness_for,
+        edited=edited,
         row_protections=row_protections,
     )
     for row in rows:
         check.row(row)
     predecessors = DraftPrecedence(rows, intervals, validator.unarranged_started, topology)
     # 范围外占用只认当前正式计划在用底盘的安排；整批结案退出的批次只剩真实报工，由执行占用一处核对。
-    occupancy = _Occupancy(occupancy_constraints.draft_occupancy(
-        rows, occupancy_context(live, since), active_refs=validator.row_identities.active_refs,
-        trial_intervals=intervals, chassis_rows=live["chassis"].plan_rows,
-        chassis_facts=validator.resolved.chassis_execution_facts,
-        continuation_tails=validator.resolved.continuation_tails, since=since,
-    ), rows)
+    occupancy = _Occupancy(
+        occupancy_constraints.draft_occupancy(
+            rows,
+            occupancy_context(live, since),
+            active_refs=validator.row_identities.active_refs,
+            trial_intervals=intervals,
+            chassis_rows=live["chassis"].plan_rows,
+            chassis_facts=validator.resolved.chassis_execution_facts,
+            continuation_tails=validator.resolved.continuation_tails,
+            since=since,
+        ),
+        rows,
+    )
     occupancy.resources(check.machines, check.operators)
     frame = EvalFrame(EVAL_MODE_VALIDATE_ONLY, check.machines, check.operators, check.work_types)
     downtimes = (

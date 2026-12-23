@@ -34,9 +34,7 @@ def project_plan(entry, plan_ref):
     )
 
 
-def build_plan_provenance(
-    history: Dict[str, Any], *, algorithm: Optional[Dict[str, Any]]
-) -> Dict[str, Any]:
+def build_plan_provenance(history: Dict[str, Any], *, algorithm: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     return {
         "source_kind": history["source_kind"],
         "source_ref": history["source_ref"],
@@ -146,11 +144,7 @@ def _build_task_dto(
 ) -> Dict[str, Any]:
     is_point = bool(row["is_point_event"])
     start_iso = us_to_iso(row["start_us"])
-    effort = (
-        efforts.get(row["operation_ref"])
-        if efforts is not None and is_paused_remainder_row(row)
-        else None
-    )
+    effort = efforts.get(row["operation_ref"]) if efforts is not None and is_paused_remainder_row(row) else None
     task = {
         "task_ref": row["task_ref"],
         "operation_ref": row["operation_ref"],

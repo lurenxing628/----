@@ -14,15 +14,7 @@ def project_part_workflow(part_row: Mapping[str, Any]) -> Dict[str, Any]:
     route_state = "confirmed" if route_at else "missing"
     source_state = "confirmed" if source_at else "unconfirmed" if route_unlocked else "locked"
     hours_state = "confirmed" if hours_at else "unconfirmed" if source_at else "locked"
-    stage = (
-        "ready"
-        if hours_at
-        else "hours"
-        if source_at
-        else "source"
-        if route_unlocked
-        else "route"
-    )
+    stage = "ready" if hours_at else "hours" if source_at else "source" if route_unlocked else "route"
     return {
         "stage": stage,
         "ready": stage == "ready",

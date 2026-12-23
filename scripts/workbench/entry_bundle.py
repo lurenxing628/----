@@ -6,7 +6,9 @@ from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 _CSS_TOKEN = re.compile(
     r"/\*.*?\*/|@import\s+(?:url\(\s*[\"']?([^\"')]+)[\"']?\s*\)|[\"']([^\"']+)[\"'])\s*;"
-    r"|url\(\s*([\"']?)([^\"')]+)\3\s*\)", re.I | re.S)
+    r"|url\(\s*([\"']?)([^\"')]+)\3\s*\)",
+    re.I | re.S,
+)
 
 
 def bundle_styles(payload, styles, destination):

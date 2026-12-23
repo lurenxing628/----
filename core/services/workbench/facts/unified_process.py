@@ -10,8 +10,15 @@ from .candidate_artifact import scoring_scope_record
 from .candidate_values import corrupt
 from .decision_selection_explanation import objective_winner_reason_text
 
-PROCESS_CANDIDATE_FIELDS = ("candidate_ref", "label", "strategy_role", "status", "representative_objectives", "origin",
-                            "first_found_seq")
+PROCESS_CANDIDATE_FIELDS = (
+    "candidate_ref",
+    "label",
+    "strategy_role",
+    "status",
+    "representative_objectives",
+    "origin",
+    "first_found_seq",
+)
 
 
 def _objective(name):
@@ -20,25 +27,48 @@ def _objective(name):
     if spec is None:
         corrupt()
     primary = spec.metric_keys[0]
-    fields = [{**row, "unit": metric_unit_for(row["key"]), "direction": "lower"} for row in best_score_schema_for_spec(spec)]
+    fields = [
+        {**row, "unit": metric_unit_for(row["key"]), "direction": "lower"} for row in best_score_schema_for_spec(spec)
+    ]
     field = next(row for row in fields if row["key"] == primary)
-    return {"name": name, "label": spec.process_label,
-            "primary_metric_key": primary, "primary_metric_label": field["label"], "unit": field["unit"], "score_fields": fields}
+    return {
+        "name": name,
+        "label": spec.process_label,
+        "primary_metric_key": primary,
+        "primary_metric_label": field["label"],
+        "unit": field["unit"],
+        "score_fields": fields,
+    }
 
 
 def prepare_unified_process(process):
     """Build the target directions' descriptors, the scope records and the run budget once for every direction."""
     objectives = [_objective(name) for name in process["target_objectives"]]
-    scopes = {scope_ref: scoring_scope_record(scope, scheduled=scope["scheduled_operation_refs"],
-                                              complete=scope["complete_batch_refs"])
-              for scope_ref, scope in process["scopes"].items()}
-    budget = {"search_depth_tier": process["search_depth_tier"], "budget_decodes": process["budget_decodes"],
-              "consumed_decodes": process["consumed_decodes"], "reused_decodes": process["reused_decodes"],
-              "objectives": {name: {key: process["targets"][name][key]
-                                    for key in ("objective_status", "allotted_decodes", "consumed_decodes")}
-                             for name in process["target_objectives"]}}
-    return {"objectives": objectives, "by_objective": {row["name"]: row for row in objectives}, "scopes": scopes,
-            "budget": budget}
+    scopes = {
+        scope_ref: scoring_scope_record(
+            scope, scheduled=scope["scheduled_operation_refs"], complete=scope["complete_batch_refs"]
+        )
+        for scope_ref, scope in process["scopes"].items()
+    }
+    budget = {
+        "search_depth_tier": process["search_depth_tier"],
+        "budget_decodes": process["budget_decodes"],
+        "consumed_decodes": process["consumed_decodes"],
+        "reused_decodes": process["reused_decodes"],
+        "objectives": {
+            name: {
+                key: process["targets"][name][key]
+                for key in ("objective_status", "allotted_decodes", "consumed_decodes")
+            }
+            for name in process["target_objectives"]
+        },
+    }
+    return {
+        "objectives": objectives,
+        "by_objective": {row["name"]: row for row in objectives},
+        "scopes": scopes,
+        "budget": budget,
+    }
 
 
 def project_objective_process(process, *, objective, shared):
@@ -50,8 +80,10 @@ def project_objective_process(process, *, objective, shared):
     target = process["targets"][objective]
     primary = target["field_order"].index(descriptor["primary_metric_key"])
     scopes = shared["scopes"]
-    points = [{**point, "primary_value": point["score"][primary] if scopes[point["scope_ref"]]["components_known"] else None}
-              for point in target["points"]]
+    points = [
+        {**point, "primary_value": point["score"][primary] if scopes[point["scope_ref"]]["components_known"] else None}
+        for point in target["points"]
+    ]
     winner_reason_code = target["winner_reason_code"]
     return {
         "summary": {

@@ -98,13 +98,19 @@ def _card_code(tier, relations, facts):
     分卡取子卡号 -A。该用的号已被别的批次占用时拒绝，不跳号。"""
     candidates = facts["split_code_candidates"]
     if tier == "main":
-        cards = {row["child_batch_id"] for row in relations["quantity_splits"] if row["source_batch_id"] == relations["batch_id"]}
+        cards = {
+            row["child_batch_id"]
+            for row in relations["quantity_splits"]
+            if row["source_batch_id"] == relations["batch_id"]
+        }
         code = next(code for code in candidates["card_codes"] if code not in cards)
     else:
         code = candidates["sub_card_code"]
     if code in candidates["occupied_codes"]:
-        raise WorkbenchCommandRejected("constraint_conflict", f"按制度这次应编为“{code}”，但这个批次号已被别的批次占用，没有拆分。"
-                                       "请先处理那个批次的编号。")
+        raise WorkbenchCommandRejected(
+            "constraint_conflict",
+            f"按制度这次应编为“{code}”，但这个批次号已被别的批次占用，没有拆分。请先处理那个批次的编号。",
+        )
     return code
 
 
@@ -186,8 +192,10 @@ class WorkbenchQuantitySplitService:
             maximum = min(startable, original - 1)
             count = maximum if payload["quantity"] is None else payload["quantity"]
             if not 0 < count <= maximum:
-                raise WorkbenchCommandRejected("constraint_conflict", f"按 {day} 前的到料可开工 {startable} 件；原批 {original} 件"
-                                               f"要至少留 1 件，最多可拆 {maximum} 件。")
+                raise WorkbenchCommandRejected(
+                    "constraint_conflict",
+                    f"按 {day} 前的到料可开工 {startable} 件；原批 {original} 件要至少留 1 件，最多可拆 {maximum} 件。",
+                )
             shares = tuple(
                 share_requirement(
                     row,
@@ -213,14 +221,28 @@ class WorkbenchQuantitySplitService:
             if count > maximum:
                 raise ValidationError(f"拆出的数量要小于原批的 {original} 件。", field="quantity")
         with stored_batch_values(ref, batch, "拆分"):
-            inherited_fields = normalize_batch_fields({
-                "due_date": batch["due_date"],
-                "ready_date": batch["ready_date"],
-                "remark": batch["remark"],
-            })
+            inherited_fields = normalize_batch_fields(
+                {
+                    "due_date": batch["due_date"],
+                    "ready_date": batch["ready_date"],
+                    "remark": batch["remark"],
+                }
+            )
             part_name = text(batch["part_name"], "part_name")
-        return _Split(facts, batch, relations["operations"], code, tier, day, startable, maximum, count, shares,
-                      inherited_fields, part_name)
+        return _Split(
+            facts,
+            batch,
+            relations["operations"],
+            code,
+            tier,
+            day,
+            startable,
+            maximum,
+            count,
+            shares,
+            inherited_fields,
+            part_name,
+        )
 
     def apply_normalized(self, scope: BatchFactScope, ref, payload):
         if not self.conn.in_transaction:
@@ -232,16 +254,20 @@ class WorkbenchQuantitySplitService:
         child_rows: List[Dict[str, Any]] = []
         if split.shares:
             for share in split.shares:
-                source_rows.append({
-                    "required_qty": share.source.required,
-                    "available_qty": share.source.initial,
-                    "arrival_entries": share.source.arrivals,
-                })
-                child_rows.append({
-                    "required_qty": share.child.required,
-                    "available_qty": share.child.initial,
-                    "arrival_entries": share.child.arrivals,
-                })
+                source_rows.append(
+                    {
+                        "required_qty": share.source.required,
+                        "available_qty": share.source.initial,
+                        "arrival_entries": share.source.arrivals,
+                    }
+                )
+                child_rows.append(
+                    {
+                        "required_qty": share.child.required,
+                        "available_qty": share.child.initial,
+                        "arrival_entries": share.child.arrivals,
+                    }
+                )
             source_ready = reduce_material_readiness(source_rows, split.facts["material_day"])
             child_ready = reduce_material_readiness(child_rows, split.facts["material_day"])
             ready_date = max(filter(None, (inherited_fields["ready_date"], split.day)))
@@ -268,20 +294,39 @@ class WorkbenchQuantitySplitService:
         mapping = {op["id"]: op_id for op, op_id in zip(split.operations, copied_ids)}
         repo, stages = BatchMaterialRepository(self.conn), BatchMaterialStageRepository(self.conn)
         for share, source_row, child_row in zip(split.shares, source_rows, child_rows):
-            created_id = repo.add(code, share.requirement["material_id"], required_qty=float(share.child.required),
-                                  available_qty=float(share.child.initial), ready_status=child_row["ready_status"],
-                                  reviewed_batch_quantity=count, quantity_review_required=0)
+            created_id = repo.add(
+                code,
+                share.requirement["material_id"],
+                required_qty=float(share.child.required),
+                available_qty=float(share.child.initial),
+                ready_status=child_row["ready_status"],
+                reviewed_batch_quantity=count,
+                quantity_review_required=0,
+            )
             if share.operation_id is not None:
                 stages.bind(created_id, mapping[share.operation_id])
             if share.child.arrivals:
                 stages.replace_arrivals(created_id, _arrival_rows(share.child.arrivals))
             requirement_id = share.requirement["id"]
-            repo.update_qty(requirement_id, required_qty=float(share.source.required), available_qty=float(share.source.initial),
-                            ready_status=source_row["ready_status"], reviewed_batch_quantity=remaining,
-                            quantity_review_required=0)
+            repo.update_qty(
+                requirement_id,
+                required_qty=float(share.source.required),
+                available_qty=float(share.source.initial),
+                ready_status=source_row["ready_status"],
+                reviewed_batch_quantity=remaining,
+                quantity_review_required=0,
+            )
             if share.child.arrivals:
                 stages.replace_arrivals(requirement_id, _arrival_rows(share.source.arrivals))
         self.domain.repo.update(batch["batch_id"], {"quantity": remaining, "ready_status": source_ready})
         stages.record_split(batch["batch_id"], code, batch["quantity"], count, split.day)
-        return WorkbenchCommandOutcome("committed", {"entity_ref": ref, "child_ref": batch_outcome.data["entity_ref"],
-                                                     "business_code": code, "quantity": count, "remaining_quantity": remaining})
+        return WorkbenchCommandOutcome(
+            "committed",
+            {
+                "entity_ref": ref,
+                "child_ref": batch_outcome.data["entity_ref"],
+                "business_code": code,
+                "quantity": count,
+                "remaining_quantity": remaining,
+            },
+        )

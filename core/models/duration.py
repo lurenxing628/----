@@ -91,8 +91,9 @@ def admit_work_us(raw: Any, *, field: str, label: str) -> int:
 
 def admit_external_cycle_us(raw: Any, *, field: str, label: str = "外协周期") -> int:
     """外协周期、合并周期与供应商默认周期（天）准入成 ``1..EXTERNAL_CYCLE_US_MAX`` 微秒。"""
-    return admit_duration_us(raw, unit_us=DAY_US, field=field, label=label, positive=True,
-                             maximum=EXTERNAL_CYCLE_US_MAX)
+    return admit_duration_us(
+        raw, unit_us=DAY_US, field=field, label=label, positive=True, maximum=EXTERNAL_CYCLE_US_MAX
+    )
 
 
 def standard_demand_us(setup_us: int, unit_us: int, quantity: int) -> int:
@@ -111,7 +112,9 @@ def total_internal_demand_us(setup_us: int, unit_us: int, quantity: int, *, fiel
     total = standard_demand_us(setup_us, unit_us, quantity)
     if total > DEMAND_US_MAX:
         raise ValidationError(
-            subject + "的总工时（换型工时 + 单件工时 × 数量）超过 " + str(DEMAND_US_MAX // HOUR_US)
+            subject
+            + "的总工时（换型工时 + 单件工时 × 数量）超过 "
+            + str(DEMAND_US_MAX // HOUR_US)
             + " 小时，请核对工时或数量。",
             field=field,
         )
@@ -127,7 +130,9 @@ def admit_efficiency_bp(raw: Any, *, field: str, scale: str = "percent", label: 
     exact = _exact_number(raw, field=field, label=label)
     bp = exact * _BP_PER_UNIT[scale]
     if exact <= 0 or bp > EFFICIENCY_BP_MAX:
-        raise ValidationError(label + "须大于 0 且不超过 " + ("200%" if scale == "percent" else "2") + "。", field=field)
+        raise ValidationError(
+            label + "须大于 0 且不超过 " + ("200%" if scale == "percent" else "2") + "。", field=field
+        )
     if bp.denominator != 1:
         raise ValidationError(label + "最多填到" + ("两" if scale == "percent" else "四") + "位小数。", field=field)
     return int(bp)

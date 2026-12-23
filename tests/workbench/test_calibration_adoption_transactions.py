@@ -53,11 +53,16 @@ def test_http_confirm_points_at_the_reason_or_operator_field(ready_adoption_case
     write_token = token(case)
     before = snapshot(case.conn)
     message = "请填写经办人（最多 100 字）；采用原因可以不填，填写时最多 2000 字。"
-    response = case.client.post(base + "/adopt", json={"write_token": write_token, "request_key": KEY,
-                                                       "input": {**INTENT, field: value}})
+    response = case.client.post(
+        base + "/adopt", json={"write_token": write_token, "request_key": KEY, "input": {**INTENT, field: value}}
+    )
     assert response.status_code == 422, response.get_json()
     error = response.get_json()["error"]
-    assert (error["code"], error["message"], error["fields"]) == ("invalid_input", message, [{"path": field, "message": message}])
+    assert (error["code"], error["message"], error["fields"]) == (
+        "invalid_input",
+        message,
+        [{"path": field, "message": message}],
+    )
     assert snapshot(case.conn) == before
 
 
@@ -66,8 +71,9 @@ def test_http_confirm_rejects_the_retired_confirm_key(ready_adoption_case):
     base = "/api/workbench/v1/calibration/" + case.template_ref
     write_token = token(case)
     before = snapshot(case.conn)
-    response = case.client.post(base + "/adopt", json={"write_token": write_token, "request_key": KEY,
-                                                       "input": {**INTENT, "confirm": True}})
+    response = case.client.post(
+        base + "/adopt", json={"write_token": write_token, "request_key": KEY, "input": {**INTENT, "confirm": True}}
+    )
     assert response.status_code == 400, response.get_json()
     assert response.get_json()["error"]["code"] == "invalid_input"
     assert snapshot(case.conn) == before
@@ -82,8 +88,9 @@ def test_one_preview_takes_any_reason_and_operator_and_records_the_default_note_
     assert (result["data"]["reason"], result["data"]["declared_operator"]) == ("采用实绩中位数校准定额", "质检员")
     stored = case.conn.execute("SELECT reason, declared_operator FROM WorkbenchCalibrationAdoptions").fetchone()
     assert tuple(stored) == ("采用实绩中位数校准定额", "质检员")
-    receipt = json.loads(case.conn.execute(
-        "SELECT input_json FROM WorkbenchCommandReceipts WHERE request_key=?", (KEY,)).fetchone()[0])
+    receipt = json.loads(
+        case.conn.execute("SELECT input_json FROM WorkbenchCommandReceipts WHERE request_key=?", (KEY,)).fetchone()[0]
+    )
     assert receipt == {"reason": "采用实绩中位数校准定额", "declared_operator": "质检员"}
 
 
@@ -112,7 +119,12 @@ def test_competing_connections_reject_second_adoption_from_same_preview(ready_ad
     assert len(successes) == 1
     assert [row for row in results if not row.get("ok")] == [{"code": "stale_write"}]
     assert case.conn.execute("SELECT count(*) FROM WorkbenchCalibrationAdoptions").fetchone()[0] == 1
-    assert case.conn.execute("SELECT count(*) FROM WorkbenchCommandReceipts WHERE action='calibration.adopt'").fetchone()[0] == 1
+    assert (
+        case.conn.execute("SELECT count(*) FROM WorkbenchCommandReceipts WHERE action='calibration.adopt'").fetchone()[
+            0
+        ]
+        == 1
+    )
 
 
 def test_report_revision_change_rejects_preview_with_the_same_recommendation(ready_adoption_case):
@@ -124,9 +136,16 @@ def test_report_revision_change_rejects_preview_with_the_same_recommendation(rea
     selected_reports = {ref for sample in before["samples"] for ref in sample["report_refs"]}
     unselected = next(row for row in extra_reports if row["report_ref"] not in selected_reports)
     original = case.report_projection(unselected["report_ref"])
-    case.command("correct", original.report_ref,
-                 {"remark": "Checked the original record", "original_revision_ref": original.revision_ref,
-                  "reason": "Corrected the record note", "declared_operator": "Reviewer"})
+    case.command(
+        "correct",
+        original.report_ref,
+        {
+            "remark": "Checked the original record",
+            "original_revision_ref": original.revision_ref,
+            "reason": "Corrected the record note",
+            "declared_operator": "Reviewer",
+        },
+    )
     after = service(case.conn).preview(case.template_ref)
     assert after["validation"]["can_adopt"]
     assert after["suggestion"] == before["suggestion"]
@@ -152,7 +171,9 @@ def test_adoption_keeps_raw_reports_once_and_binds_source_versions(ready_adoptio
     assert binding["schema_version"] == 2 and "facts_fingerprint" not in binding
     assert isinstance(binding["source_constraints"], list)
     assert json.loads(binding["suggestion"]["template_snapshot"]) == {
-        "source_ref": case.template_ref, "revision": result["data"]["template_revision_before"]}
+        "source_ref": case.template_ref,
+        "revision": result["data"]["template_revision_before"],
+    }
     assert len(binding["source_revisions"]) >= len(evidence["samples"])
     for sample in evidence["samples"]:
         revision = json.loads(sample["sample_revision"])
@@ -164,8 +185,10 @@ def test_adoption_keeps_raw_reports_once_and_binds_source_versions(ready_adoptio
         assert not {"birth_event_id", "event_ids", "reports"}.intersection(revision["lineage"])
         assert not {"reports", "execution", "instance_snapshot"}.intersection(revision)
         assert len(sample["reports"]) == 1
-    assert all(set(row) == {"sample_ref", "sample_revision", "eligible", "exclusion_reasons"}
-               for row in binding["source_revisions"])
+    assert all(
+        set(row) == {"sample_ref", "sample_revision", "eligible", "exclusion_reasons"}
+        for row in binding["source_revisions"]
+    )
     sample = evidence["samples"][0]
     impacts = adopted_quota_impacts(case.conn, sample["report_refs"][0], sample["sample_ref"])
     assert [row["adoption_ref"] for row in impacts] == [result["data"]["adoption_ref"]]
@@ -211,9 +234,16 @@ def test_confirm_reads_evidence_again_when_a_sample_report_changes_after_its_rea
         if len(builds) == 1:
             # 依据已在锁外读完，拿写锁前一条入选报工被更正：锁内不能沿用这份依据。
             report = case.report_projection(case.reports[0]["report_ref"])
-            case.command("correct", report.report_ref,
-                         {"remark": "Corrected before the adoption lock", "original_revision_ref": report.revision_ref,
-                          "reason": "Verified the production record", "declared_operator": "Reviewer"})
+            case.command(
+                "correct",
+                report.report_ref,
+                {
+                    "remark": "Corrected before the adoption lock",
+                    "original_revision_ref": report.revision_ref,
+                    "reason": "Verified the production record",
+                    "declared_operator": "Reviewer",
+                },
+            )
         return original_build(facts)
 
     monkeypatch.setattr(adoption, "build_evidence", build)
@@ -225,8 +255,9 @@ def test_confirm_reads_evidence_again_when_a_sample_report_changes_after_its_rea
 
 
 @pytest.mark.parametrize("drifts", [1, 2], ids=["unrelated-commit-retries", "drift-twice-stale"])
-def test_confirm_builds_evidence_outside_any_transaction_while_another_writer_commits(ready_adoption_case, monkeypatch,
-                                                                                      drifts):
+def test_confirm_builds_evidence_outside_any_transaction_while_another_writer_commits(
+    ready_adoption_case, monkeypatch, drifts
+):
     """三段式采用确认：读事务外生成依据时本线程没有 SQLite 事务、本连接不发一条 SQL，生产默认 DELETE 回滚日志模式下
     另一条连接（busy_timeout=200ms）能立刻 BEGIN IMMEDIATE → INSERT → COMMIT。那次提交推进了写入标记：漂移一轮时
     锁外重读重算后照常写入采用记录；连续两轮漂移返回 snapshot_stale，采用记录与命令回执一行都不写。"""
@@ -249,8 +280,10 @@ def test_confirm_builds_evidence_outside_any_transaction_while_another_writer_co
                     other.execute("PRAGMA busy_timeout = 200")
                     window["journal_mode"] = other.execute("PRAGMA journal_mode").fetchone()[0]
                     other.execute("BEGIN IMMEDIATE")
-                    other.execute("INSERT INTO Operators(operator_id,name) VALUES (?,?)",
-                                  ("LOCK-FREE-" + str(len(windows)), "并发写者"))
+                    other.execute(
+                        "INSERT INTO Operators(operator_id,name) VALUES (?,?)",
+                        ("LOCK-FREE-" + str(len(windows)), "并发写者"),
+                    )
                     other.execute("COMMIT")
             return original_build(facts)
         finally:
@@ -269,8 +302,12 @@ def test_confirm_builds_evidence_outside_any_transaction_while_another_writer_co
     assert [(window["in_transaction"], window["sql"]) for window in windows] == [(False, [])] * 2
     assert [window["journal_mode"] for window in windows[:drifts]] == ["delete"] * drifts
     assert not case.conn.in_transaction
-    assert case.conn.execute("SELECT COUNT(*) FROM Operators WHERE operator_id LIKE 'LOCK-FREE-%'").fetchone()[0] == drifts
-    assert case.conn.execute("SELECT COUNT(*) FROM WorkbenchCalibrationAdoptions").fetchone()[0] == (1 if drifts == 1 else 0)
+    assert (
+        case.conn.execute("SELECT COUNT(*) FROM Operators WHERE operator_id LIKE 'LOCK-FREE-%'").fetchone()[0] == drifts
+    )
+    assert case.conn.execute("SELECT COUNT(*) FROM WorkbenchCalibrationAdoptions").fetchone()[0] == (
+        1 if drifts == 1 else 0
+    )
     assert (service(case.conn).commands.repo.get(KEY) is None) is (drifts == 2)
 
 

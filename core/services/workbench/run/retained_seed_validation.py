@@ -185,13 +185,26 @@ class RetainedSeedCheck:
                 frame.forward_from(start_us)
                 if start_us < end_us:
                     frame.hold_machine()
-            rows.append(PfSeedRow(
-                op_index[seed["op_id"]], _SEED_SOURCES[seed["seed_source"]], start_us, end_us, external,
-                *frame.work_type_ref(item.op["op_type_id"]), *frame.machine_ref(seed["machine_id"]),
-                *frame.operator_ref(seed["operator_id"]), bool(facts.field_messages), facts.material_blocked,
-                facts.material_day is not None, material_day, facts.ready_day is not None, ready_day,
-                item.batch["priority"] in RUSH_BATCH_PRIORITIES, item.work_us,
-            ))
+            rows.append(
+                PfSeedRow(
+                    op_index[seed["op_id"]],
+                    _SEED_SOURCES[seed["seed_source"]],
+                    start_us,
+                    end_us,
+                    external,
+                    *frame.work_type_ref(item.op["op_type_id"]),
+                    *frame.machine_ref(seed["machine_id"]),
+                    *frame.operator_ref(seed["operator_id"]),
+                    bool(facts.field_messages),
+                    facts.material_blocked,
+                    facts.material_day is not None,
+                    material_day,
+                    facts.ready_day is not None,
+                    ready_day,
+                    item.batch["priority"] in RUSH_BATCH_PRIORITIES,
+                    item.work_us,
+                )
+            )
         return rows
 
     def issues(self, rows: Iterable[HeldIssueRow], *, ops: Sequence[Mapping[str, Any]], facts) -> List[Dict[str, Any]]:
@@ -217,9 +230,13 @@ class RetainedSeedCheck:
             )
         facts = item.facts
         return held_problem(
-            held, row, start=self.start,
+            held,
+            row,
+            start=self.start,
             pred=ops[row.related_op_idx] if code == wire_codec.PF_SEED_PREDECESSOR_FINISH else None,
-            material_day=facts.material_day, ready_day=facts.ready_day, field_messages=facts.field_messages,
+            material_day=facts.material_day,
+            ready_day=facts.ready_day,
+            field_messages=facts.field_messages,
         )
 
 
@@ -259,7 +276,8 @@ def held_problem(
     if code == wire_codec.PF_SEED_MATERIAL_LATE:
         late = f"本序物料要到 {material_day} 才到齐" if material_day else "本序物料还没到齐"
         return issue(
-            "locked_material_late", f"{held.text}，但{late}。" + held.keep_message + held.action("到批次管理核对物料到料")
+            "locked_material_late",
+            f"{held.text}，但{late}。" + held.keep_message + held.action("到批次管理核对物料到料"),
         )
     return _timing_problem(held, row)
 
@@ -272,7 +290,9 @@ def _resource_problem(held: HeldSeedLabel, gaps: int, *, field_messages: Tuple[s
     if seed["source"] != SourceType.INTERNAL.value:
         return issue(
             "locked_resource_invalid",
-            f"{held.text}，但{''.join(field_messages)}" + held.keep_message + f"若暂不调整资料，可{held.release_hint}。",
+            f"{held.text}，但{''.join(field_messages)}"
+            + held.keep_message
+            + f"若暂不调整资料，可{held.release_hint}。",
         )
     reasons = [reason for code, reason in _RESOURCE_REASONS if gaps & (1 << code)]
     return issue(
@@ -351,5 +371,5 @@ def _cycle_problem(held: HeldSeedLabel, cycle):
         f"合并外协组已按报工确认实际周期 {format_held_time(start)} 至 {format_held_time(end)}，但同组"
         + held.text
         + "，排产会原样保留它，和实际周期对不上，排产会被拦下。"
-        + f"请到现场记录核对同组报工的实际时间；报工无误时，请{held.release_hint}。"
+        + f"请到现场记录核对同组报工的实际时间；报工无误时，请{held.release_hint}。",
     )

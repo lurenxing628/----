@@ -44,10 +44,7 @@ def test_existing_database_prepared_once_preserves_connection_behavior(tmp_path:
     target = tmp_path / "existing.db"
     original = sqlite3.connect(str(target))
     try:
-        original.executescript(
-            "CREATE TABLE Dates (day DATE);"
-            "INSERT INTO Dates VALUES ('2026-10-14'), ('2026-02-30');"
-        )
+        original.executescript("CREATE TABLE Dates (day DATE);INSERT INTO Dates VALUES ('2026-10-14'), ('2026-02-30');")
     finally:
         original.close()
 
@@ -76,8 +73,10 @@ _STORED_CALENDAR_DATES = ["2026-09-31", "2026-10-01"]
 def _stored_date_columns(conn):
     """Batches 交期/齐套日、WorkCalendar 与 OperatorCalendar 日期列经产品整行读取语句读回的原值。"""
     return {
-        "Batches": [(row["batch_id"], row["due_date"], row["ready_date"])
-                    for row in conn.execute(raw_table_select_sql("Batches") + " ORDER BY batch_id")],
+        "Batches": [
+            (row["batch_id"], row["due_date"], row["ready_date"])
+            for row in conn.execute(raw_table_select_sql("Batches") + " ORDER BY batch_id")
+        ],
         "WorkCalendar": [row["date"] for row in conn.execute(raw_table_select_sql("WorkCalendar") + " ORDER BY date")],
         "OperatorCalendar": [row["date"] for row in conn.execute('SELECT * FROM "OperatorCalendar" ORDER BY date')],
     }
@@ -89,14 +88,22 @@ def test_every_connection_reads_date_columns_as_stored_text_and_due_dates_keep_f
     conn = database.get_connection(db_path)
     try:
         conn.execute("INSERT INTO Parts(part_no, part_name) VALUES ('P1', '零件')")
-        conn.executemany("INSERT INTO Batches(batch_id, part_no, quantity, due_date, ready_date) VALUES (?, 'P1', 1, ?, ?)",
-                         _STORED_BATCH_DATES)
+        conn.executemany(
+            "INSERT INTO Batches(batch_id, part_no, quantity, due_date, ready_date) VALUES (?, 'P1', 1, ?, ?)",
+            _STORED_BATCH_DATES,
+        )
         conn.execute("INSERT INTO Operators(operator_id, name) VALUES ('O1', '甲')")
         for day in _STORED_CALENDAR_DATES:
-            conn.execute("INSERT INTO WorkCalendar(date, day_type, efficiency_bp, allow_normal, allow_urgent, periods_json) "
-                         "VALUES (?, 'holiday', 10000, 'no', 'no', '[]')", (day,))
-            conn.execute("INSERT INTO OperatorCalendar(operator_id, date, day_type, efficiency_bp, allow_normal, "
-                         "allow_urgent, periods_json) VALUES ('O1', ?, 'holiday', 10000, 'no', 'no', '[]')", (day,))
+            conn.execute(
+                "INSERT INTO WorkCalendar(date, day_type, efficiency_bp, allow_normal, allow_urgent, periods_json) "
+                "VALUES (?, 'holiday', 10000, 'no', 'no', '[]')",
+                (day,),
+            )
+            conn.execute(
+                "INSERT INTO OperatorCalendar(operator_id, date, day_type, efficiency_bp, allow_normal, "
+                "allow_urgent, periods_json) VALUES ('O1', ?, 'holiday', 10000, 'no', 'no', '[]')",
+                (day,),
+            )
         conn.commit()
         product = _stored_date_columns(conn)
     finally:
@@ -111,8 +118,11 @@ def test_every_connection_reads_date_columns_as_stored_text_and_due_dates_keep_f
     finally:
         test_conn.close()
 
-    expected = {"Batches": _STORED_BATCH_DATES, "WorkCalendar": _STORED_CALENDAR_DATES,
-                "OperatorCalendar": _STORED_CALENDAR_DATES}
+    expected = {
+        "Batches": _STORED_BATCH_DATES,
+        "WorkCalendar": _STORED_CALENDAR_DATES,
+        "OperatorCalendar": _STORED_CALENDAR_DATES,
+    }
     assert product == snapshot == through_test == expected
     assert {type(value) for rows in product["Batches"] for value in rows[1:]} == {str, type(None)}
 

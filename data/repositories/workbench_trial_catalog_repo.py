@@ -76,7 +76,8 @@ def _query(scope) -> Tuple[str, List[Any]]:
         page = (
             "(SELECT s.scenario_ref,s.draft_ref,s.name,s.saved_at,s.local_operator,d.base_kind,d.base_ref,d.row_count "
             "FROM WorkbenchTrialScenarios s JOIN WorkbenchTrialDrafts d ON d.draft_ref=s.draft_ref WHERE "
-            + where + " ORDER BY s.saved_at DESC,s.scenario_ref ASC LIMIT ? OFFSET ?) d"
+            + where
+            + " ORDER BY s.saved_at DESC,s.scenario_ref ASC LIMIT ? OFFSET ?) d"
         )
         columns = _BASE_COLUMNS + ",d.scenario_ref,d.name,d.saved_at,d.local_operator"
         source = page + " " + _BASE_JOINS

@@ -84,9 +84,7 @@ class BatchFacts:
         parent_by_template = {template_of[ref]: op_id for op_id, ref in parent_refs.items()}
         return {op_id: parent_by_template.get(template_of[card_refs[op_id]]) for op_id in bound}
 
-    def _populate_detail_facts(
-        self, tables: Dict[str, Any]
-    ) -> Tuple[Dict[int, str], Mapping[str, Any]]:
+    def _populate_detail_facts(self, tables: Dict[str, Any]) -> Tuple[Dict[int, str], Mapping[str, Any]]:
         """详情读取（``single_template``）：本批的计划状态、工序永久编号与台账输入；本批若是拆出来的叶卡（没有还在的下级子卡）
         且自身通过结构门，再读撤销拆批门要的父批事实，主批、仍有下级子卡的分卡与自身被结构门拦下的卡不读（撤销门先报非拆批卡、
         先撤子卡或本批结构门）。``split_parent_gates`` 按父批号给出父批过结构门的三项，形状同 ``index_relations`` 的这三项：
@@ -106,8 +104,11 @@ class BatchFacts:
         tables["relations"] = relations
         if structure_blocker(relations[batch_id]) is not None:
             return operation_refs, execution
-        parent_ref = next(row["ref"] for row in tables["WorkbenchEntityRefs"]
-                          if row["kind"] == "batch" and row["active"] and row["entity_key"] == parent_id)
+        parent_ref = next(
+            row["ref"]
+            for row in tables["WorkbenchEntityRefs"]
+            if row["kind"] == "batch" and row["active"] and row["entity_key"] == parent_id
+        )
         parent = self.single.split_parent_gate_tables(parent_id, parent_ref)
         parent_refs = self.plan_refs.operation_refs_by_ids(parent["operation_ids"])
         projections = project_execution_snapshot(load_execution(self.conn, parent_refs.values()))["projections"]
@@ -178,16 +179,19 @@ class BatchFacts:
             parent_id = None if has_split_children(card_id, splits) else split_parent_id(card_id, splits)
             if parent_id is not None:
                 card_refs = {
-                    op["id"]: operation_refs[op["id"]]
-                    for op in tables["BatchOperations"]
-                    if op["batch_id"] == card_id
+                    op["id"]: operation_refs[op["id"]] for op in tables["BatchOperations"] if op["batch_id"] == card_id
                 }
-                bound = {row["operation_id"] for row in tables["BatchMaterialStages"] if row["operation_id"] in card_refs}
+                bound = {
+                    row["operation_id"] for row in tables["BatchMaterialStages"] if row["operation_id"] in card_refs
+                }
                 if bound:
                     execution = project_execution_snapshot(execution)
                     relations = index_relations({**tables, "operation_refs": operation_refs, "execution": execution})
                     tables["relations"] = relations
-                    if structure_blocker(relations[card_id]) is None and structure_blocker(relations[parent_id]) is None:
+                    if (
+                        structure_blocker(relations[card_id]) is None
+                        and structure_blocker(relations[parent_id]) is None
+                    ):
                         parent_refs = {op["id"]: operation_refs[op["id"]] for op in relations[parent_id]["operations"]}
                         tables["unsplit_stage_targets"] = self._stage_targets(bound, card_refs, parent_refs)
         elif mode == "import_preview":
@@ -222,17 +226,18 @@ class BatchFacts:
             with_operations = {row["batch_id"] for row in tables["BatchOperations"]}
             ready_parts = {part["part_no"] for part in tables["Parts"] if project_part_workflow(part)["ready"]}
             templates = self.entry.template_tables(
-                {row["part_no"] for row in tables["Batches"]
-                 if row["batch_id"] not in with_operations and row["part_no"] in ready_parts}
+                {
+                    row["part_no"]
+                    for row in tables["Batches"]
+                    if row["batch_id"] not in with_operations and row["part_no"] in ready_parts
+                }
             )
             tables["PartOperations"] = templates["PartOperations"]
             tables["ExternalGroups"] = templates["ExternalGroups"]
             tables["WorkbenchEntityRefs"] = [*tables["WorkbenchEntityRefs"], *templates["WorkbenchEntityRefs"]]
             operation_refs, execution = self._populate_bounded_operation_facts(tables)
         elif scope.target_refs is not None:
-            tables = self.closures.closure_batch_tables(
-                scope.target_refs, include_batch_codes=(mode == "batch_copy")
-            )
+            tables = self.closures.closure_batch_tables(scope.target_refs, include_batch_codes=(mode == "batch_copy"))
             operation_refs, execution = self._populate_bounded_operation_facts(tables)
         else:
             tables = self.closures.whole_tables()
@@ -317,7 +322,9 @@ class BatchFacts:
         with read_transaction(self.conn):
             operation = self.choices.operation_choice_row(batch_ref, operation_ref)
             if operation is None:
-                raise WorkbenchCommandRejected("entity_not_found", "这道工序已失效或不属于当前批次，请刷新后重新选择。", 404)
+                raise WorkbenchCommandRejected(
+                    "entity_not_found", "这道工序已失效或不属于当前批次，请刷新后重新选择。", 404
+                )
             catalogs = self.choices.operation_choice_tables()
         return OperationChoiceFacts(operation, catalogs)
 
@@ -422,7 +429,9 @@ class UnsplitFacts(NamedTuple):
 
 
 def unsplit_facts(facts, gates) -> UnsplitFacts:
-    return UnsplitFacts(gates, facts["unsplit_stage_targets"], {row["material_id"]: row["name"] for row in facts["Materials"]})
+    return UnsplitFacts(
+        gates, facts["unsplit_stage_targets"], {row["material_id"]: row["name"] for row in facts["Materials"]}
+    )
 
 
 def unsplit_message(relations, unsplit: UnsplitFacts) -> Optional[str]:
@@ -443,8 +452,10 @@ def unsplit_message(relations, unsplit: UnsplitFacts) -> Optional[str]:
     for row in sorted(relations["materials"], key=lambda row: row["id"]):
         used = relations["stage_by_req"].get(row["id"])
         if used is not None and unsplit.stage_targets[used["id"]] is None:
-            return (f"子批“{batch_id}”的物料“{unsplit.names[row['material_id']]}”用在第 {used['seq']} 道，原批里已没有对应工序。"
-                    "请先在子批物料需求里把它改到开工前或其他工序，再撤销拆批。")
+            return (
+                f"子批“{batch_id}”的物料“{unsplit.names[row['material_id']]}”用在第 {used['seq']} 道，原批里已没有对应工序。"
+                "请先在子批物料需求里把它改到开工前或其他工序，再撤销拆批。"
+            )
     return None
 
 

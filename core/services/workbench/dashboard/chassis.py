@@ -181,18 +181,14 @@ def build_plan_chassis(facts: DashboardFacts, base_revisions: Dict[str, int]) ->
 
     raw_hits = facts.downtime_hits()
     downtime_tasks = tuple(
-        task
-        for task, raw in zip(compact_tasks, facts.task_rows)
-        if is_downtime_assessed(raw, facts.exited_tasks)
+        task for task, raw in zip(compact_tasks, facts.task_rows) if is_downtime_assessed(raw, facts.exited_tasks)
     )
     compact_hits = CompactDowntimeHits(
         tasks=downtime_tasks,
         response=compact_downtime_response(raw_hits.response),
     )
     overlap_indices = tuple(
-        idx
-        for idx, overlap in enumerate(compact_hits.response.task_overlaps)
-        if overlap.union_overlap_us > 0
+        idx for idx, overlap in enumerate(compact_hits.response.task_overlaps) if overlap.union_overlap_us > 0
     )
 
     analysis_batch_refs = facts.raw["analysis_batch_refs"]
@@ -325,9 +321,7 @@ def _capture_dashboard_board(
                 with ledger.read_snapshot() as scope:
                     execution_facts = ledger.load(scope, target_op_refs, include_history=False)
 
-        handled_material_refs = {
-            ident["batch_ref"] for ident in identities.values() if ident["category"] == "material"
-        }
+        handled_material_refs = {ident["batch_ref"] for ident in identities.values() if ident["category"] == "material"}
         material = capture_dashboard_material(
             source_repo, inputs.batches, handled_material_refs, as_of.date().isoformat()
         )
@@ -341,12 +335,8 @@ def _capture_dashboard_board(
         )
         ext_identities = external_identities(dashboard_repo, external_receipts, stored_by_anchor)
 
-        missing_delivery = [
-            ref for ref in inputs.delivery_anchor_refs if ("delivery", ref) not in stored_by_anchor
-        ]
-        missing_downtime = [
-            ref for ref in inputs.downtime_anchor_refs if ("downtime", ref) not in stored_by_anchor
-        ]
+        missing_delivery = [ref for ref in inputs.delivery_anchor_refs if ("delivery", ref) not in stored_by_anchor]
+        missing_downtime = [ref for ref in inputs.downtime_anchor_refs if ("downtime", ref) not in stored_by_anchor]
         missing_material = [
             fact.batch_ref
             for fact in material.facts
@@ -414,7 +404,10 @@ def capture_dashboard_board_from_facts(
     inputs = BoardCaptureInputs(
         plan_state=facts.plan_state,
         planned_eval_tasks=(
-            [(task["operation_ref"], task["task_ref"], raw["start_us"]) for task, raw in zip(facts.planned_tasks, facts.planned_task_rows)]
+            [
+                (task["operation_ref"], task["task_ref"], raw["start_us"])
+                for task, raw in zip(facts.planned_tasks, facts.planned_task_rows)
+            ]
             if loaded
             else ()
         ),
@@ -464,12 +457,14 @@ def _collect_delivery(
         if active is True:
             known += 1
         elif active is None and not unspecified:
-            gaps.append({
-                "source_ref": row["batch_ref"],
-                "subject": subject,
-                "code": "delivery_unknown",
-                "message": "交期或排产数据不够，还判断不了。",
-            })
+            gaps.append(
+                {
+                    "source_ref": row["batch_ref"],
+                    "subject": subject,
+                    "code": "delivery_unknown",
+                    "message": "交期或排产数据不够，还判断不了。",
+                }
+            )
         saved_ident = capture.stored_by_anchor.get(("delivery", row["batch_ref"]))
         if saved_ident is not None:
             ref = saved_ident["item_ref"]
@@ -489,7 +484,9 @@ def _collect_delivery(
             )
     return _finalize_category_summary(
         "delivery",
-        delivery_category_summary(chassis.plan_state, chassis.plan_issues, chassis.delivery_items, chassis.delivery_summary),
+        delivery_category_summary(
+            chassis.plan_state, chassis.plan_issues, chassis.delivery_items, chassis.delivery_summary
+        ),
         known_risk_count=known,
         gaps=gaps,
         handled_rows=handled_rows,
@@ -584,12 +581,14 @@ def _collect_downtime(
             if has_overlap:
                 known += 1
             elif bad:
-                gaps.append({
-                    "source_ref": task.task_ref,
-                    "subject": task.batch_id + " · " + task.process_label,
-                    "code": "downtime_unknown",
-                    "message": "停机记录或设备资料填得不对，还判断不了。",
-                })
+                gaps.append(
+                    {
+                        "source_ref": task.task_ref,
+                        "subject": task.batch_id + " · " + task.process_label,
+                        "code": "downtime_unknown",
+                        "message": "停机记录或设备资料填得不对，还判断不了。",
+                    }
+                )
             saved_ident = capture.stored_by_anchor.get(("downtime", task.task_ref))
             if saved_ident is not None:
                 ref = saved_ident["item_ref"]
@@ -597,7 +596,9 @@ def _collect_downtime(
                 saved = capture.stored[ref]
                 subject = task.batch_id + " · " + task.process_label
                 entries.append(
-                    DashboardListEntry(ref, "downtime", subject, saved["handling"], saved, task.task_ref, "current", idx)
+                    DashboardListEntry(
+                        ref, "downtime", subject, saved["handling"], saved, task.task_ref, "current", idx
+                    )
                 )
             elif has_overlap:
                 unhandled.append((idx, task.task_ref, task.batch_id + " · " + task.process_label))
@@ -627,12 +628,14 @@ def _collect_material(
     for fact in capture.material.facts:
         active = fact.risk_active
         if active is None:
-            gaps.append({
-                "source_ref": fact.batch_ref,
-                "subject": fact.subject,
-                "code": "readiness_unknown",
-                "message": "齐套数据读不完整，算不出缺多少，也不能当作齐套。",
-            })
+            gaps.append(
+                {
+                    "source_ref": fact.batch_ref,
+                    "subject": fact.subject,
+                    "code": "readiness_unknown",
+                    "message": "齐套数据读不完整，算不出缺多少，也不能当作齐套。",
+                }
+            )
         elif active is True:
             known += 1
         saved_ident = capture.stored_by_anchor.get(("material", fact.batch_ref))
@@ -641,7 +644,9 @@ def _collect_material(
             seen_stored.add(ref)
             saved = capture.stored[ref]
             entries.append(
-                DashboardListEntry(ref, "material", fact.subject, saved["handling"], saved, fact.batch_ref, "current", fact)
+                DashboardListEntry(
+                    ref, "material", fact.subject, saved["handling"], saved, fact.batch_ref, "current", fact
+                )
             )
         elif active is True:
             unhandled.append(fact)
@@ -650,7 +655,9 @@ def _collect_material(
         for fact in unhandled:
             ident = extra[fact.batch_ref]
             entries.append(
-                DashboardListEntry(ident["item_ref"], "material", fact.subject, None, None, fact.batch_ref, "current", fact)
+                DashboardListEntry(
+                    ident["item_ref"], "material", fact.subject, None, None, fact.batch_ref, "current", fact
+                )
             )
     return _finalize_category_summary(
         "material",

@@ -74,6 +74,7 @@ def mount_route_client(app, bp_name, register_fn, db_factory):
 
     return app.test_client()
 
+
 # ---- Template lineage & calibration adoption ----
 CALIBRATION_INTENT = {"reason": "Adopt verified completed production samples", "declared_operator": "Declared reviewer"}
 CALIBRATION_KEY = "calibration-adoption-request-0001"
@@ -139,7 +140,9 @@ def create_lineage_copy(case, code="COPY-001", *, quantity=10):
         facts = BatchFactScope(BatchFacts(case.conn, material_day=date.today().isoformat())).load()
         rows = [r for r in facts["PartOperations"] if r["part_no"] == "P1" and r["status"] == "active"]
         groups = {r["group_id"]: r for r in facts["ExternalGroups"] if r["part_no"] == "P1"}
-        writer.copy_prepared_templates([TemplateCopyTarget(code, writer.prepare_templates(rows, facts=facts, groups=groups))])
+        writer.copy_prepared_templates(
+            [TemplateCopyTarget(code, writer.prepare_templates(rows, facts=facts, groups=groups))]
+        )
     return case.conn.execute("SELECT id FROM BatchOperations WHERE batch_id=? ORDER BY seq", (code,)).fetchone()[0]
 
 
@@ -152,8 +155,11 @@ def completed(case, hours, *, prefix="COPY", version=2):
         start = end - timedelta(hours=val * 10 + 1)
         reports.append(
             case.command(
-                "create", case.task(version, op_id),
-                case.values(10, effective_processing_hours=val * 10, actual_start=start.isoformat(), actual_end=end.isoformat()),
+                "create",
+                case.task(version, op_id),
+                case.values(
+                    10, effective_processing_hours=val * 10, actual_start=start.isoformat(), actual_end=end.isoformat()
+                ),
             )["data"]["rows"][0]
         )
     return ids, reports
@@ -168,11 +174,16 @@ def calibration(case):
 
 def calibration_service(conn, **kwargs):
     return WorkbenchCalibrationAdoptionService(
-        conn, **{
-            "integration_enabled": True, "clock": lambda: NOW, "actor_provider": lambda: "local-test-operator",
-            "context_factory": issue_write_context, "context_admitter": admit_write_context,
-            "admission": PLAN_READ_SLOTS.slot, **kwargs,
-        }
+        conn,
+        **{
+            "integration_enabled": True,
+            "clock": lambda: NOW,
+            "actor_provider": lambda: "local-test-operator",
+            "context_factory": issue_write_context,
+            "context_admitter": admit_write_context,
+            "admission": PLAN_READ_SLOTS.slot,
+            **kwargs,
+        },
     )
 
 
@@ -180,7 +191,9 @@ def calibration_service(conn, **kwargs):
 def adoption_case(lineage_case, monkeypatch):
     case = lineage_case
     case.conn.execute("PRAGMA foreign_keys=ON")
-    case.app = make_isolated_app(__name__, TESTING=True, SECRET_KEY="co-calibration-adoption-only", WORKBENCH_CALIBRATION_ADOPTION_ENABLED=True)
+    case.app = make_isolated_app(
+        __name__, TESTING=True, SECRET_KEY="co-calibration-adoption-only", WORKBENCH_CALIBRATION_ADOPTION_ENABLED=True
+    )
     bp = Blueprint("workbench", __name__)
     register_calibration_adoption_routes(bp)
     case.app.register_blueprint(bp)
@@ -191,7 +204,9 @@ def adoption_case(lineage_case, monkeypatch):
 
     monkeypatch.setattr(
         "web.routes.workbench.calibration_adoption._service",
-        lambda: calibration_service(case.conn, integration_enabled=case.app.config["WORKBENCH_CALIBRATION_ADOPTION_ENABLED"]),
+        lambda: calibration_service(
+            case.conn, integration_enabled=case.app.config["WORKBENCH_CALIBRATION_ADOPTION_ENABLED"]
+        ),
     )
     case.client = case.app.test_client()
     case.template_ref = case.ref("template_operation", str(case.template_id))
@@ -222,7 +237,12 @@ def calibration_snapshot(conn):
 
 # ---- Field workspace ----
 FIELD_BASE = "/api/workbench/v1/execution"
-FIELD_READS = {"workbench.field_tasks", "workbench.field_task", "workbench.field_file_template", "workbench.field_file_export"}
+FIELD_READS = {
+    "workbench.field_tasks",
+    "workbench.field_task",
+    "workbench.field_file_template",
+    "workbench.field_file_export",
+}
 
 
 def field_success(response):
@@ -273,7 +293,12 @@ class FieldAPI:
 
     def create(self, values=None, task=None):
         t = self.task() if task is None else self.detail(task)
-        return field_success(self.client.post(FIELD_BASE + "/tasks/" + t["task_ref"] + "/reports", json=self.body(t["execution"]["write_context"], values or self.case.values(2))))
+        return field_success(
+            self.client.post(
+                FIELD_BASE + "/tasks/" + t["task_ref"] + "/reports",
+                json=self.body(t["execution"]["write_context"], values or self.case.values(2)),
+            )
+        )
 
     def upload(self, content):
         return self.client.post(FIELD_BASE + "/files/preview", data={"file": (BytesIO(content), "field.xlsx")})
@@ -293,13 +318,18 @@ SENT, PLANNED = "2026-09-07T09:00:00", "2026-09-09T12:00:00"
 
 
 def original_rows(conn):
-    names = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
-             if not r[0].startswith(("WorkbenchOutsourcing", "sqlite_")) and r[0] != "WorkbenchCommandReceipts"]
+    names = [
+        r[0]
+        for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+        if not r[0].startswith(("WorkbenchOutsourcing", "sqlite_")) and r[0] != "WorkbenchCommandReceipts"
+    ]
     out = {}
     for table in names:
         cols = [r[1] for r in conn.execute('PRAGMA table_info("' + table + '")')]
         sel = ",".join('CASE WHEN 1 THEN "' + c + '" END' for c in cols)
-        out[table] = [raw_facts(tuple(r)) for r in conn.execute("SELECT " + sel + ' FROM "' + table + '" ORDER BY rowid')]
+        out[table] = [
+            raw_facts(tuple(r)) for r in conn.execute("SELECT " + sel + ' FROM "' + table + '" ORDER BY rowid')
+        ]
     return out
 
 
@@ -309,7 +339,9 @@ class OutsourcingCase:
         self.reader = WorkbenchOutsourcingService(conn)
 
     def entity_ref(self, kind, code):
-        return self.conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind=? AND entity_key=? AND active=1", (kind, code)).fetchone()[0]
+        return self.conn.execute(
+            "SELECT ref FROM WorkbenchEntityRefs WHERE kind=? AND entity_key=? AND active=1", (kind, code)
+        ).fetchone()[0]
 
     def operation_ref(self, code):
         return self.conn.execute(
@@ -319,13 +351,28 @@ class OutsourcingCase:
 
     def payload(self, *, merged=False, **patch):
         refs = [self.operation_ref("XO1"), self.operation_ref("XO2")] if merged else [self.operation_ref("XO1")]
-        return {"target": {"kind": "merged" if merged else "single", "batch_ref": self.entity_ref("batch", "XB1"),
-                           "supplier_ref": self.entity_ref("supplier", "XS1"), "operation_refs": refs},
-                "sent": SENT, "planned": PLANNED, "confirmedState": "in_transit",
-                "declared_operator": "Shipping clerk", "reason": "Checked dispatch sheet 01", **patch}
+        return {
+            "target": {
+                "kind": "merged" if merged else "single",
+                "batch_ref": self.entity_ref("batch", "XB1"),
+                "supplier_ref": self.entity_ref("supplier", "XS1"),
+                "operation_refs": refs,
+            },
+            "sent": SENT,
+            "planned": PLANNED,
+            "confirmedState": "in_transit",
+            "declared_operator": "Shipping clerk",
+            "reason": "Checked dispatch sheet 01",
+            **patch,
+        }
 
     def writer(self, conn=None):
-        return WorkbenchOutsourcingCommandService(conn or self.conn, clock=lambda: NOW, actor_provider=lambda: "local-operator", context_factory=issue_write_context)
+        return WorkbenchOutsourcingCommandService(
+            conn or self.conn,
+            clock=lambda: NOW,
+            actor_provider=lambda: "local-operator",
+            context_factory=issue_write_context,
+        )
 
     def preview(self, payload, conn=None):
         return self.writer(conn).preview(payload, now=NOW)
@@ -334,7 +381,8 @@ class OutsourcingCase:
         self.counter += 1
         token = preview["write_context"]["write_token"]
         return self.writer(conn).execute(
-            payload or preview["input"], request_key=key or f"outsourcing-key-{self.counter:08d}",
+            payload or preview["input"],
+            request_key=key or f"outsourcing-key-{self.counter:08d}",
             admit_context=lambda subject, action: admit_write_context(token, subject, action),
         )
 
@@ -349,11 +397,19 @@ def _seed_external_batch(conn, *, ready_status=None):
     conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('XS1','XT1')")
     conn.execute("INSERT INTO Parts(part_no,part_name,remark) VALUES ('XP1','Part',?)", (b"original\x00\xff",))
     if ready_status is None:
-        conn.execute("INSERT INTO Batches(batch_id,part_no,part_name,quantity,due_date,ready_date) VALUES ('XB1','XP1','Part',10,'2026-09-11','2026-09-01')")
+        conn.execute(
+            "INSERT INTO Batches(batch_id,part_no,part_name,quantity,due_date,ready_date) VALUES ('XB1','XP1','Part',10,'2026-09-11','2026-09-01')"
+        )
     else:
-        conn.execute("INSERT INTO Batches(batch_id,part_no,part_name,quantity,due_date,ready_date,ready_status) VALUES ('XB1','XP1','Part',10,'2026-09-11','2026-09-01',?)", (ready_status,))
+        conn.execute(
+            "INSERT INTO Batches(batch_id,part_no,part_name,quantity,due_date,ready_date,ready_status) VALUES ('XB1','XP1','Part',10,'2026-09-11','2026-09-01',?)",
+            (ready_status,),
+        )
     for i in range(1, 4):
-        conn.execute("INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_us) VALUES (?,'XB1',?,'XT1','Heat treatment','external','XS1',172800000000)", ("XO" + str(i), i))
+        conn.execute(
+            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_us) VALUES (?,'XB1',?,'XT1','Heat treatment','external','XS1',172800000000)",
+            ("XO" + str(i), i),
+        )
 
 
 @pytest.fixture(name="outsourcing_case")
@@ -371,7 +427,11 @@ def outsourcing_case(tmp_path):
 def outsourcing_api(case, monkeypatch):
     import web.routes.workbench.outsourcing as module
 
-    monkeypatch.setattr(module, "WorkbenchOutsourcingCommandService", lambda conn, **kw: WorkbenchOutsourcingCommandService(conn, actor_provider=lambda: "http-local-operator", **kw))
+    monkeypatch.setattr(
+        module,
+        "WorkbenchOutsourcingCommandService",
+        lambda conn, **kw: WorkbenchOutsourcingCommandService(conn, actor_provider=lambda: "http-local-operator", **kw),
+    )
     app = make_isolated_app(__name__, clock=lambda: NOW)
     return mount_route_client(app, "workbench", register_outsourcing_routes, lambda: get_connection(str(case.path)))
 
@@ -392,10 +452,16 @@ class DashboardCase:
 
     def command(self, item, payload, *, action="transition", key=None, conn=None):
         self.counter += 1
-        writer = WorkbenchDashboardCommandService(conn or self.conn, clock=lambda: NOW, actor_provider=lambda: "local-test-operator")
+        writer = WorkbenchDashboardCommandService(
+            conn or self.conn, clock=lambda: NOW, actor_provider=lambda: "local-test-operator"
+        )
         return writer.execute(
-            action, item["item_ref"], payload, request_key=key or f"dashboard-test-{self.counter:08d}",
-            admission=PLAN_READ_SLOTS.slot, admit_context=lambda ref, verb: admit_write_context(item["write_context"]["write_token"], ref, verb),
+            action,
+            item["item_ref"],
+            payload,
+            request_key=key or f"dashboard-test-{self.counter:08d}",
+            admission=PLAN_READ_SLOTS.slot,
+            admit_context=lambda ref, verb: admit_write_context(item["write_context"]["write_token"], ref, verb),
         )
 
     def history(self, ref):
@@ -405,16 +471,43 @@ class DashboardCase:
             return read_history(reader.repo, ref, 1, 100, total=saved["revision"] if saved else 0)["items"]
 
     def plan(self, version):
-        publish_official_plan(self.conn, version, [{"op_id": self.op, "machine_id": "DM1", "operator_id": "DO1", "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T10:00:00"}], adopted_at="2026-09-08T12:00:00")
+        publish_official_plan(
+            self.conn,
+            version,
+            [
+                {
+                    "op_id": self.op,
+                    "machine_id": "DM1",
+                    "operator_id": "DO1",
+                    "start_time": "2026-09-09T08:00:00",
+                    "end_time": "2026-09-09T10:00:00",
+                }
+            ],
+            adopted_at="2026-09-08T12:00:00",
+        )
 
     def report(self, quantity=2, **patch):
-        task = self.conn.execute("SELECT task_ref FROM Schedule WHERE version = 1 ORDER BY id ASC LIMIT 1").fetchone()[0]
-        res = lambda kind: self.conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind=? AND active=1", (kind,)).fetchone()[0]  # noqa: E731
-        vals = {"actual_start": "2026-09-09T08:00:00", "actual_end": "2026-09-09T10:20:00", "completed_quantity": quantity,
-                "effective_processing_hours": 1.5, "actual_machine_ref": res("machine"), "actual_operator_ref": res("operator"), "remark": "real fixture report", **patch}
+        task = self.conn.execute("SELECT task_ref FROM Schedule WHERE version = 1 ORDER BY id ASC LIMIT 1").fetchone()[
+            0
+        ]
+        res = lambda kind: self.conn.execute(
+            "SELECT ref FROM WorkbenchEntityRefs WHERE kind=? AND active=1", (kind,)
+        ).fetchone()[0]  # noqa: E731
+        vals = {
+            "actual_start": "2026-09-09T08:00:00",
+            "actual_end": "2026-09-09T10:20:00",
+            "completed_quantity": quantity,
+            "effective_processing_hours": 1.5,
+            "actual_machine_ref": res("machine"),
+            "actual_operator_ref": res("operator"),
+            "remark": "real fixture report",
+            **patch,
+        }
         noop = SimpleNamespace(confirm=lambda _s: None, confirm_live=lambda: None)
         self.counter += 1
-        return WorkbenchProductionReportService(self.conn, clock=lambda: NOW).execute("create", task, vals, request_key=f"dashboard-report-{self.counter:08d}", admit_context=lambda *_: noop)
+        return WorkbenchProductionReportService(self.conn, clock=lambda: NOW).execute(
+            "create", task, vals, request_key=f"dashboard-report-{self.counter:08d}", admit_context=lambda *_: noop
+        )
 
 
 @pytest.fixture(name="dashboard_case")
@@ -428,15 +521,23 @@ def dashboard_case(tmp_path):
     conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('DO1','Operator')")
     conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('DO1','DM1')")
     conn.execute("INSERT INTO Parts(part_no,part_name) VALUES ('DP1','Part')")
-    conn.execute("INSERT INTO Batches(batch_id,part_no,part_name,quantity,due_date,ready_status) VALUES ('DB1','DP1','Part',2,'2026-09-08','no')")
-    op_id = conn.execute("INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_us,setup_us) VALUES ('DOP1','DB1',1,'DT1','Turning','internal',1800000000,0)").lastrowid
+    conn.execute(
+        "INSERT INTO Batches(batch_id,part_no,part_name,quantity,due_date,ready_status) VALUES ('DB1','DP1','Part',2,'2026-09-08','no')"
+    )
+    op_id = conn.execute(
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_us,setup_us) VALUES ('DOP1','DB1',1,'DT1','Turning','internal',1800000000,0)"
+    ).lastrowid
     assert op_id is not None
     case = DashboardCase(path, conn, op_id)
     case.plan(1)
     conn.execute("INSERT INTO Materials(material_id,name,unit,stock_qty) VALUES ('DMAT','Steel','kg',900)")
-    conn.execute("INSERT INTO BatchMaterials(batch_id,material_id,required_qty,available_qty,ready_status) VALUES ('DB1','DMAT',10,2,'no')")
-    conn.execute("INSERT INTO MachineDowntimes(machine_id,start_time,end_time,start_us,end_us,reason_code,reason_detail) VALUES ('DM1','2026-09-09 09:00:00','2026-09-09 11:00:00',?,?,'maintenance','Maintenance')",
-                 (datetime_to_us(datetime(2026, 9, 9, 9)), datetime_to_us(datetime(2026, 9, 9, 11))))
+    conn.execute(
+        "INSERT INTO BatchMaterials(batch_id,material_id,required_qty,available_qty,ready_status) VALUES ('DB1','DMAT',10,2,'no')"
+    )
+    conn.execute(
+        "INSERT INTO MachineDowntimes(machine_id,start_time,end_time,start_us,end_us,reason_code,reason_detail) VALUES ('DM1','2026-09-09 09:00:00','2026-09-09 11:00:00',?,?,'maintenance','Maintenance')",
+        (datetime_to_us(datetime(2026, 9, 9, 9)), datetime_to_us(datetime(2026, 9, 9, 11))),
+    )
     conn.commit()
     with case.app.app_context():
         yield case
@@ -444,7 +545,14 @@ def dashboard_case(tmp_path):
 
 
 def follow(**patch):
-    return {"target_status": "following", "owner": "Planner", "deadline": "2026-09-11", "action": "Check affected operation", "remark": "Verified against current formal schedule", **patch}
+    return {
+        "target_status": "following",
+        "owner": "Planner",
+        "deadline": "2026-09-11",
+        "action": "Check affected operation",
+        "remark": "Verified against current formal schedule",
+        **patch,
+    }
 
 
 class ExternalCase(DashboardCase):
@@ -459,7 +567,17 @@ class ExternalCase(DashboardCase):
         return self.shipments.confirm(self.shipments.preview(payload))["data"]["outsourcing_ref"]
 
     def returned(self, ref):
-        return self.shipments.confirm(self.shipments.preview({"outsourcing_ref": ref, "arrival_quantity": 10, "arrival_at": "2026-09-10T10:00:00", "sync_production_report": False, "declared_operator": "Receiving clerk"}))
+        return self.shipments.confirm(
+            self.shipments.preview(
+                {
+                    "outsourcing_ref": ref,
+                    "arrival_quantity": 10,
+                    "arrival_at": "2026-09-10T10:00:00",
+                    "sync_production_report": False,
+                    "declared_operator": "Receiving clerk",
+                }
+            )
+        )
 
 
 @pytest.fixture(name="external_case")
@@ -479,14 +597,34 @@ def external_handling_case(external_case):
 
 
 def ledger_counts(conn):
-    return tuple(conn.execute("SELECT COUNT(*) FROM " + t).fetchone()[0] for t in ("WorkbenchDashboardStates", "WorkbenchDashboardHistory", "WorkbenchCommandReceipts"))
+    return tuple(
+        conn.execute("SELECT COUNT(*) FROM " + t).fetchone()[0]
+        for t in ("WorkbenchDashboardStates", "WorkbenchDashboardHistory", "WorkbenchCommandReceipts")
+    )
 
 
 # ---- Plan read API ----
 PLAN_READ_BASE = "/api/workbench/v1/plans"
-PRIVATE_FIELDS = {"schedule_id", "op_id", "candidate_id", "candidate_key", "scenario_id", "source_table", "source_row_id",
-                  "before_version", "after_scenario_id", "locator", "seek", "revision", "machine_id", "operator_id",
-                  "supplier_id", "entity_key", "fingerprint", "row_ref"}
+PRIVATE_FIELDS = {
+    "schedule_id",
+    "op_id",
+    "candidate_id",
+    "candidate_key",
+    "scenario_id",
+    "source_table",
+    "source_row_id",
+    "before_version",
+    "after_scenario_id",
+    "locator",
+    "seek",
+    "revision",
+    "machine_id",
+    "operator_id",
+    "supplier_id",
+    "entity_key",
+    "fingerprint",
+    "row_ref",
+}
 
 
 def assert_no_private_facts(value):

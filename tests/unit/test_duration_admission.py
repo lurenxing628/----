@@ -117,7 +117,7 @@ def test_external_cycle_bounds_and_supplier_label():
 
 
 def _decimal_inputs(rng, *, top, digits, count):
-    scale = 10 ** digits
+    scale = 10**digits
     return [Decimal(rng.randint(0, top * scale)) / scale for _ in range(count)]
 
 
@@ -151,18 +151,21 @@ def test_days_round_trip_has_zero_drift_for_typed_decimals():
         assert admit_external_cycle_us(us_to_days(us), field="f") == us
 
 
-@pytest.mark.parametrize("rounded, us, ndigits, expected", [
-    # 精确值恰在两档中间：0.475 天、0.025 / 1.015 / 1.00005 / 1.0000005 小时按五成双落到偶数档。它们的 float 分别略小
-    # 或略大于精确值，先换 float 再 round 会得 0.47、0.03、1.01、1.0001、1.000001。
-    (rounded_days, 41_040_000_000, 2, 0.48),
-    (rounded_hours, 90_000_000, 2, 0.02),
-    (rounded_hours, 3_654_000_000, 2, 1.02),
-    (rounded_hours, 3_600_180_000, 4, 1.0),
-    (rounded_hours, 3_600_001_800, 6, 1.0),
-    # 名义产能口径（标准工时微秒 × 效率万分比）：0.025 小时满效率、2.14 小时按 125% 效率合 2.675 名义小时，同样五成双。
-    (rounded_scaled_hours, 90_000_000 * 10_000, 2, 0.02),
-    (rounded_scaled_hours, 7_704_000_000 * 12_500, 2, 2.68),
-])
+@pytest.mark.parametrize(
+    "rounded, us, ndigits, expected",
+    [
+        # 精确值恰在两档中间：0.475 天、0.025 / 1.015 / 1.00005 / 1.0000005 小时按五成双落到偶数档。它们的 float 分别略小
+        # 或略大于精确值，先换 float 再 round 会得 0.47、0.03、1.01、1.0001、1.000001。
+        (rounded_days, 41_040_000_000, 2, 0.48),
+        (rounded_hours, 90_000_000, 2, 0.02),
+        (rounded_hours, 3_654_000_000, 2, 1.02),
+        (rounded_hours, 3_600_180_000, 4, 1.0),
+        (rounded_hours, 3_600_001_800, 6, 1.0),
+        # 名义产能口径（标准工时微秒 × 效率万分比）：0.025 小时满效率、2.14 小时按 125% 效率合 2.675 名义小时，同样五成双。
+        (rounded_scaled_hours, 90_000_000 * 10_000, 2, 0.02),
+        (rounded_scaled_hours, 7_704_000_000 * 12_500, 2, 2.68),
+    ],
+)
 def test_rounded_exits_round_the_exact_rational_once_at_half_values(rounded, us, ndigits, expected):
     assert rounded(us, ndigits=ndigits) == expected
 
@@ -177,13 +180,17 @@ def _called_name(node):
 
 def _double_rounded_lines(tree):
     """``round(us_to_hours(...), ...)`` / ``round(us_to_days(...), ...)`` 直接嵌套调用所在的行号。"""
-    return sorted(node.lineno for node in ast.walk(tree) if _called_name(node) == "round" and node.args
-                  and _called_name(node.args[0]) in ("us_to_hours", "us_to_days"))
+    return sorted(
+        node.lineno
+        for node in ast.walk(tree)
+        if _called_name(node) == "round" and node.args and _called_name(node.args[0]) in ("us_to_hours", "us_to_days")
+    )
 
 
 def test_product_code_never_rounds_an_already_float_hours_or_days():
-    assert _double_rounded_lines(ast.parse(
-        "round(us_to_hours(us), 2)\nround(duration.us_to_days(us), 2)\nround(Fraction(us, 3), 2)\n")) == [1, 2]
+    assert _double_rounded_lines(
+        ast.parse("round(us_to_hours(us), 2)\nround(duration.us_to_days(us), 2)\nround(Fraction(us, 3), 2)\n")
+    ) == [1, 2]
     hits, scanned = [], 0
     for root in ("core", "web", "data"):
         for path in sorted((REPO_ROOT / root).rglob("*.py")):
@@ -192,7 +199,8 @@ def test_product_code_never_rounds_an_already_float_hours_or_days():
             hits += [f"{rel}:{line}" for line in _double_rounded_lines(ast.parse(path.read_text(encoding="utf-8")))]
     assert scanned > 100
     assert not hits, (
-        "这些位置先把整数微秒换成 float 再 round，半值会二次舍入（0.475 天得 0.47）：" + "、".join(hits)
+        "这些位置先把整数微秒换成 float 再 round，半值会二次舍入（0.475 天得 0.47）："
+        + "、".join(hits)
         + "。改用 core.models.duration.rounded_hours / rounded_days 一次精确舍入，禁止 round(us_to_*(...))。"
     )
 
@@ -202,7 +210,9 @@ def test_total_internal_demand_bound_is_inclusive():
     with pytest.raises(ValidationError) as caught:
         total_internal_demand_us(1, DEMAND_US_MAX // 4, 4, field="q", subject="第 10 道（车削）")
     assert (caught.value.field, caught.value.message) == (
-        "q", "第 10 道（车削）的总工时（换型工时 + 单件工时 × 数量）超过 250000 小时，请核对工时或数量。")
+        "q",
+        "第 10 道（车削）的总工时（换型工时 + 单件工时 × 数量）超过 250000 小时，请核对工时或数量。",
+    )
 
 
 def test_efficiency_every_basis_point_round_trips_through_both_public_scales():
@@ -246,11 +256,19 @@ def _calibration_suggestion(old_unit_us, sample_unit_hours):
     from core.services.workbench.calibration.samples import EligibleSample
 
     outcomes = [
-        EligibleSample(f"s{index}", f"2026-12-{index + 1:02d}", hours)
-        for index, hours in enumerate(sample_unit_hours)
+        EligibleSample(f"s{index}", f"2026-12-{index + 1:02d}", hours) for index, hours in enumerate(sample_unit_hours)
     ]
-    template = CalibrationTemplate(operation_ref="t", revision=1, part_ref="p", part_no="P1", part_name="零件",
-                                   sequence=10, operation_label="车削", source="internal", old_unit_us=old_unit_us)
+    template = CalibrationTemplate(
+        operation_ref="t",
+        revision=1,
+        part_ref="p",
+        part_no="P1",
+        part_name="零件",
+        sequence=10,
+        operation_label="车削",
+        source="internal",
+        old_unit_us=old_unit_us,
+    )
     return build_suggestion_record(template, summarize_samples(outcomes))
 
 

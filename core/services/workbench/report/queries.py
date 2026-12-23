@@ -24,10 +24,12 @@ from .review_records import project_record_row
 from .review_summary import charts, insights, insights_from_summary, summary
 
 PROVENANCE = "各工序最新一次计划安排与报工记录（逐次报工与更正）"
-GAPS = ["计划开工、计划完工和完工偏差按每道工序最新一次计划安排对照；重排和批次结案不会抹掉原计划。",
-        "执行状态与累计数量按报工记录统计。",
-        "晚完成指实际完工比计划晚超过 10 分钟。工时缺项在明细中标注为待补。",
-        "报工使用工厂当地时间。"]
+GAPS = [
+    "计划开工、计划完工和完工偏差按每道工序最新一次计划安排对照；重排和批次结案不会抹掉原计划。",
+    "执行状态与累计数量按报工记录统计。",
+    "晚完成指实际完工比计划晚超过 10 分钟。工时缺项在明细中标注为待补。",
+    "报工使用工厂当地时间。",
+]
 _RESOURCE_KIND_BY_SOURCE = {"machines": "machine", "people": "operator"}
 
 
@@ -55,8 +57,11 @@ def _scope_labels(facts, operations):
     if scope.batch_ref is not None:
         labels["batch_ref"] = operations[0]["batch_label"]
     if scope.resource_ref is not None:
-        labels["resource_ref"] = ("未填写" if scope.resource_ref == "unassigned"
-                                  else directory[scope.resource_type][scope.resource_ref]["label"])
+        labels["resource_ref"] = (
+            "未填写"
+            if scope.resource_ref == "unassigned"
+            else directory[scope.resource_type][scope.resource_ref]["label"]
+        )
     for field_name, kind, ref in (
         ("actual_machine_ref", "machine", scope.actual_machine_ref),
         ("actual_operator_ref", "operator", scope.actual_operator_ref),
@@ -87,9 +92,7 @@ def _page_compact_records(
 ) -> Tuple[List[Tuple[ScopedOperation, Any, int]], Dict[str, Any]]:
     """在轻量紧凑报工条目上完成页码校验、稳定排序与当前页切片，不页前全量物化公开行。"""
     items = [
-        (entry, report, projection_index)
-        for entry in cohort
-        for projection_index, report in enumerate(entry.reports)
+        (entry, report, projection_index) for entry in cohort for projection_index, report in enumerate(entry.reports)
     ]
     return page.apply(items, key_getter=_record_sort_value)
 

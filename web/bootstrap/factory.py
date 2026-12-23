@@ -148,9 +148,7 @@ def _build_startup_context(*, base_dir: str) -> StartupContext:
     )
 
 
-def try_build_cold_recovery_app(
-    *, base_dir: str
-) -> Tuple[Optional[ColdSystemRestoreRecoveryApp], StartupContext]:
+def try_build_cold_recovery_app(*, base_dir: str) -> Tuple[Optional[ColdSystemRestoreRecoveryApp], StartupContext]:
     """Check the external maintenance journal before constructing Flask; return a pure WSGI host if recovery is needed."""
     startup_context = _build_startup_context(base_dir=base_dir)
     if not startup_context.restore_check.recovery_required:
@@ -332,8 +330,8 @@ def ensure_request_db(app: Flask):
 
 def _register_request_db_hooks(app: Flask) -> None:
     app.extensions[_ENSURE_REQUEST_DB_EXTENSION] = lambda: ensure_request_db(app)
-    app.extensions[_CHECK_MAINTENANCE_GATE_EXTENSION] = (
-        lambda *, force_active=False: check_request_maintenance_gate(app, force_active=force_active)
+    app.extensions[_CHECK_MAINTENANCE_GATE_EXTENSION] = lambda *, force_active=False: check_request_maintenance_gate(
+        app, force_active=force_active
     )
 
     @app.before_request
@@ -371,10 +369,14 @@ def _register_after_request_hooks(app: Flask) -> None:
     @app.after_request
     def _schedule_idle_maintenance(resp):
         runtime: Optional[WorkbenchRunRuntime] = app.extensions.get("workbench_run_runtime")
-        if (runtime is not None and runtime.ready and resp.status_code < 400
-                and not request.path.startswith("/static/")
-                and request.path not in {"/system/health", "/system/runtime/shutdown"}
-                and (request.method, request.path) not in _MEMORY_ONLY_ENDPOINTS):
+        if (
+            runtime is not None
+            and runtime.ready
+            and resp.status_code < 400
+            and not request.path.startswith("/static/")
+            and request.path not in {"/system/health", "/system/runtime/shutdown"}
+            and (request.method, request.path) not in _MEMORY_ONLY_ENDPOINTS
+        ):
             call_on_workbench_request_close(runtime.request_maintenance_check)
         return resp
 
@@ -385,11 +387,7 @@ def _register_after_request_hooks(app: Flask) -> None:
             purpose = (request.headers.get("Purpose") or "").strip().lower()
             sec_purpose = (request.headers.get("Sec-Purpose") or "").strip().lower()
             x_moz = (request.headers.get("X-Moz") or "").strip().lower()
-            return (
-                "prefetch" in purpose
-                or "prefetch" in sec_purpose
-                or x_moz == "prefetch"
-            )
+            return "prefetch" in purpose or "prefetch" in sec_purpose or x_moz == "prefetch"
 
         started = g.get("_aps_req_started")
         if started is not None:
@@ -431,8 +429,13 @@ def create_app_core(*, startup_context: Optional[StartupContext] = None) -> Flas
 
     schema_path = os.path.abspath(os.path.join(base_dir, "schema.sql"))
     schema_started = time.perf_counter()
-    launcher_log_warning(app.logger, "启动阶段 schema_begin pid=%s。", os.getpid(),
-                         cfg_log_dir=app.config["LOG_DIR"], logger_level="info")
+    launcher_log_warning(
+        app.logger,
+        "启动阶段 schema_begin pid=%s。",
+        os.getpid(),
+        cfg_log_dir=app.config["LOG_DIR"],
+        logger_level="info",
+    )
     current_db_path = app.config["DATABASE_PATH"]
     startup_conn = get_connection(current_db_path)
     try:
@@ -441,9 +444,14 @@ def create_app_core(*, startup_context: Optional[StartupContext] = None) -> Flas
             app.logger,
             schema_path=schema_path if os.path.exists(schema_path) else None,
         )
-        launcher_log_warning(app.logger, "启动阶段 schema_complete pid=%s duration=%.3fs。",
-                             os.getpid(), time.perf_counter() - schema_started,
-                             cfg_log_dir=app.config["LOG_DIR"], logger_level="info")
+        launcher_log_warning(
+            app.logger,
+            "启动阶段 schema_complete pid=%s duration=%.3fs。",
+            os.getpid(),
+            time.perf_counter() - schema_started,
+            cfg_log_dir=app.config["LOG_DIR"],
+            logger_level="info",
+        )
         bootstrap_schedule_config(startup_conn, app.logger)
     finally:
         startup_conn.close()

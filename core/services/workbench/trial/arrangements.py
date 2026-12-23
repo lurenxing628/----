@@ -60,8 +60,10 @@ def _time_signature(settled: TrialRowFacts) -> Tuple[Tuple[Any, ...], Tuple[Any,
     it is a proven point event."""
     orig, curr = settled.original, settled.current
     original = (
-        orig.effective_start, orig.span[1],
-        orig.span if orig.role == PLANNED and orig.history_segments else None, orig.witness is not None,
+        orig.effective_start,
+        orig.span[1],
+        orig.span if orig.role == PLANNED and orig.history_segments else None,
+        orig.witness is not None,
     )
     if settled.confirmed_finish is not None:
         end, slot = settled.confirmed_finish, None
@@ -91,7 +93,11 @@ def row_supplier_refs(origin, row) -> Tuple[Optional[str], Optional[str]]:
 
 
 def trial_row_change(
-    row: Mapping[str, Any], settled: TrialRowFacts, participating_effective_refs: AbstractSet[str], *, origin: Any,
+    row: Mapping[str, Any],
+    settled: TrialRowFacts,
+    participating_effective_refs: AbstractSet[str],
+    *,
+    origin: Any,
 ) -> TrialOperationChange:
     """One trial row's change (``TrialOperationChange``) from its settled facts (``settled``, ``TrialRowFacts``): only a
     row of a member taking part and still effective (``participating_effective_refs``) can change; a closed-out,
@@ -113,7 +119,8 @@ def trial_row_change(
         machine_unrecorded, operator_unrecorded = settled.unrecorded_resources
         machine_changed, machine_pending = _sequence_change(orig_machines, curr_machines, unrecorded=machine_unrecorded)
         operator_changed, operator_pending = _sequence_change(
-            orig_operators, curr_operators, unrecorded=operator_unrecorded)
+            orig_operators, curr_operators, unrecorded=operator_unrecorded
+        )
         changed = changed or machine_changed or machine_pending or operator_changed or operator_pending
     if not changed:
         return _UNCHANGED
@@ -227,7 +234,9 @@ class TrialLabels:
         if kind not in self._admission_names:
             table, column = _NAMED_TABLES[kind]
             refs = self.origin.admission_entity_refs
-            self._admission_names[kind] = {refs[(kind, row[column])]: row["name"] for row in self.origin.capture.table(table)}
+            self._admission_names[kind] = {
+                refs[(kind, row[column])]: row["name"] for row in self.origin.capture.table(table)
+            }
         names = self._admission_names[kind]
         if ref not in names and isinstance(self.source, CandidateTrialSource):
             # 候选的行按运行归档的永久编号占设备人员：建稿前已从现场删除或同号重建的那台（准入里没有它）沿用归档的

@@ -1,4 +1,5 @@
 """Prepare and archive a fresh Win7 portable payload; never package user data."""
+
 from __future__ import annotations
 
 import argparse
@@ -26,10 +27,17 @@ DELIVERY_MAX_BYTES = 80_000_000
 SQLITE_BINARIES = ("_sqlite3.pyd", "sqlite3.dll")
 # The Go computation kernel is built into the onedir by build_win7_onedir.bat, at the path the frozen app runs it from.
 ONEDIR_REQUIRED_FILES = (
-    "排产系统.exe", "python38.dll", *SQLITE_BINARIES, "base_library.zip", "schema.sql",
-    "static/workbench/app/workbench.css", "static/workbench/app/main.js",
-    "tools/chrome109/chrome.exe", "tools/chrome109/locales/zh-CN.pak",
-    "tools/chrome109/locales/en-US.pak", PORTABLE_SOLVER_REL_PATH,
+    "排产系统.exe",
+    "python38.dll",
+    *SQLITE_BINARIES,
+    "base_library.zip",
+    "schema.sql",
+    "static/workbench/app/workbench.css",
+    "static/workbench/app/main.js",
+    "tools/chrome109/chrome.exe",
+    "tools/chrome109/locales/zh-CN.pak",
+    "tools/chrome109/locales/en-US.pak",
+    PORTABLE_SOLVER_REL_PATH,
 )
 REQUIRED_FILES = (
     *ONEDIR_REQUIRED_FILES,
@@ -87,8 +95,7 @@ def require_output_outside_payload(payload: Path, output: Path) -> None:
             raise ValueError("Delivery output must be outside the portable payload directory")
         return
     if any(
-        candidate.exists() and os.path.samefile(str(payload), str(candidate))
-        for candidate in (output, *output.parents)
+        candidate.exists() and os.path.samefile(str(payload), str(candidate)) for candidate in (output, *output.parents)
     ):
         raise ValueError("Delivery output must be outside the portable payload directory")
 
@@ -119,10 +126,13 @@ def _scan_payload_tree(dist_dir: Path) -> Tuple[List[Path], Set[str], Dict[str, 
             raise ValueError("Portable payload contains a symlink: " + str(relative))
         rel_posix = relative.as_posix()
         rel_lower = rel_posix.lower()
-        if (relative.parts[0].lower() in RUNTIME_ROOTS
-                or name.endswith((".db", ".sqlite", ".sqlite3", ".log", ".lock", ".lock.guard"))
-                or ".db-" in name or name.startswith(("aps_runtime.", "aps_secret_key."))
-                or any(rel_lower == prefix or rel_lower.startswith(prefix + "/") for prefix in FORBIDDEN_CHROME_SUBDIRS)):
+        if (
+            relative.parts[0].lower() in RUNTIME_ROOTS
+            or name.endswith((".db", ".sqlite", ".sqlite3", ".log", ".lock", ".lock.guard"))
+            or ".db-" in name
+            or name.startswith(("aps_runtime.", "aps_secret_key."))
+            or any(rel_lower == prefix or rel_lower.startswith(prefix + "/") for prefix in FORBIDDEN_CHROME_SUBDIRS)
+        ):
             raise ValueError("Portable payload contains runtime/user data: " + str(relative))
         if path.is_dir():
             dirs.add(rel_posix)
@@ -143,14 +153,11 @@ def _scan_payload_tree(dist_dir: Path) -> Tuple[List[Path], Set[str], Dict[str, 
             + ", ".join(top_level_bats)
         )
     top_level_app_exes = [
-        path.name
-        for path in top_level_files
-        if path.suffix.lower() == ".exe" and path.name.lower() != "chrome.exe"
+        path.name for path in top_level_files if path.suffix.lower() == ".exe" and path.name.lower() != "chrome.exe"
     ]
     if len(top_level_app_exes) != 1:
         raise ValueError(
-            "Portable payload must contain exactly one top-level application .exe: "
-            + ", ".join(top_level_app_exes)
+            "Portable payload must contain exactly one top-level application .exe: " + ", ".join(top_level_app_exes)
         )
     return files, dirs, seen_files
 

@@ -107,11 +107,16 @@ class ReportEngine:
         start_dt, end_dt_excl = _report_window(start, end)
         schedule_rows = self._bound_window_rows(
             self.planned_basis_repo.list_detail_rows_between(
-                version=resolution.version, start=start_dt, end=end_dt_excl, limit=MAX_WINDOW_OPERATIONS,
+                version=resolution.version,
+                start=start_dt,
+                end=end_dt_excl,
+                limit=MAX_WINDOW_OPERATIONS,
             )
         )
-        resource_ids = {kind: sorted({row[kind + "_id"] for row in schedule_rows if row[kind + "_id"] is not None})
-                        for kind in _KINDS}
+        resource_ids = {
+            kind: sorted({row[kind + "_id"] for row in schedule_rows if row[kind + "_id"] is not None})
+            for kind in _KINDS
+        }
         calendar_rows, calendar_limit = None, None
         if resource_ids["machine"] or resource_ids["operator"]:
             span = calendar_read_span(LocalWindow(start_dt, end_dt_excl, end_inclusive=False))
@@ -119,8 +124,9 @@ class ReportEngine:
             if calendar_limit is None:
                 reader = CalendarFacts(self.conn)
                 try:
-                    reader.calendar(span.first_policy_date.isoformat(), span.last_policy_date.isoformat(),
-                                    resource_ids["operator"])
+                    reader.calendar(
+                        span.first_policy_date.isoformat(), span.last_policy_date.isoformat(), resource_ids["operator"]
+                    )
                     reader.resource_states(resource_ids["machine"], resource_ids["operator"], start_dt, end_dt_excl)
                     calendar_rows = reader.rows
                 except ProjectionLimit as exc:
@@ -139,7 +145,9 @@ class ReportEngine:
         不占设备时长，不读也不计入上限），各自多读一行判断是否超限。窗口里没有停机就没有要对照的设备，不读计划行。"""
         start_dt, end_dt_excl = _report_window(start, end)
         downtime_rows = self.machine_downtime_repo.list_active_overlaps_with_machine_names(
-            start_dt, end_dt_excl, limit=MAX_WINDOW_DOWNTIMES,
+            start_dt,
+            end_dt_excl,
+            limit=MAX_WINDOW_DOWNTIMES,
         )
         if len(downtime_rows) > MAX_WINDOW_DOWNTIMES:
             raise WorkbenchCommandRejected(
@@ -148,10 +156,17 @@ class ReportEngine:
                 413,
             )
         machine_ids = {row["machine_id"] for row in downtime_rows}
-        schedule_rows = [] if not machine_ids else self._bound_window_rows(
-            self.plan_query_repo.list_planned_machine_spans_between(
-                version=resolution.version, machine_ids=machine_ids,
-                start=start_dt, end=end_dt_excl, limit=MAX_WINDOW_OPERATIONS,
+        schedule_rows = (
+            []
+            if not machine_ids
+            else self._bound_window_rows(
+                self.plan_query_repo.list_planned_machine_spans_between(
+                    version=resolution.version,
+                    machine_ids=machine_ids,
+                    start=start_dt,
+                    end=end_dt_excl,
+                    limit=MAX_WINDOW_OPERATIONS,
+                )
             )
         )
         return {
@@ -238,8 +253,13 @@ def utilization_report(facts: Dict[str, Any]) -> Dict[str, Any]:
     for kind, key in sorted(groups, key=occupied_order):
         group = groups[kind, key]
         cell, issues = measured[kind, key]
-        row = {kind + "_id": key, kind + "_name": group["label"], "task_count": group["task_count"],
-               **_utilization_measures(cell, issues), "metric_version": METRIC_VERSION}
+        row = {
+            kind + "_id": key,
+            kind + "_name": group["label"],
+            "task_count": group["task_count"],
+            **_utilization_measures(cell, issues),
+            "metric_version": METRIC_VERSION,
+        }
         result[kind].append(row)
     return {
         "metric_version": METRIC_VERSION,
@@ -255,18 +275,28 @@ def _utilization_measures(cell: Optional[OccCellRow], issues: List[Dict[str, Any
     """一行的公开指标：时长在整数微秒上相减后各从精确有理数舍入一次成小时（保留 6 位）；占用率（6 位）与百分比（2 位）各自从
     整数微秒的精确比值舍入一次；容量未知时全为空，计算说明列出日历问题；可用工时为 0 时占用率为空并说明。"""
     if cell is None:
-        return {"hours": None, "capacity_hours": None, "utilization": None, "summed_load_hours": None,
-                "overlap_hours": None, "outside_calendar_hours": None, "utilization_percent": None,
-                "availability_note": "；".join(item["message"] for item in issues)}
+        return {
+            "hours": None,
+            "capacity_hours": None,
+            "utilization": None,
+            "summed_load_hours": None,
+            "overlap_hours": None,
+            "outside_calendar_hours": None,
+            "utilization_percent": None,
+            "availability_note": "；".join(item["message"] for item in issues),
+        }
     capacity, occupied, load, span = cell.cap_us, cell.occupied_us, cell.load_us, cell.span_occupied_us
     measured = capacity > 0
-    return {"hours": rounded_hours(occupied, ndigits=6), "capacity_hours": rounded_hours(capacity, ndigits=6),
-            "utilization": float(round(Fraction(occupied, capacity), 6)) if measured else None,
-            "summed_load_hours": rounded_hours(load, ndigits=6),
-            "overlap_hours": rounded_hours(cell.avail_excess_us, ndigits=6),
-            "outside_calendar_hours": rounded_hours(span - occupied, ndigits=6),
-            "utilization_percent": float(round(Fraction(occupied * 100, capacity), 2)) if measured else None,
-            "availability_note": "" if measured else "此范围无可用工时"}
+    return {
+        "hours": rounded_hours(occupied, ndigits=6),
+        "capacity_hours": rounded_hours(capacity, ndigits=6),
+        "utilization": float(round(Fraction(occupied, capacity), 6)) if measured else None,
+        "summed_load_hours": rounded_hours(load, ndigits=6),
+        "overlap_hours": rounded_hours(cell.avail_excess_us, ndigits=6),
+        "outside_calendar_hours": rounded_hours(span - occupied, ndigits=6),
+        "utilization_percent": float(round(Fraction(occupied * 100, capacity), 2)) if measured else None,
+        "availability_note": "" if measured else "此范围无可用工时",
+    }
 
 
 def downtime_report(facts: Dict[str, Any]) -> Dict[str, Any]:
@@ -282,37 +312,42 @@ def downtime_report(facts: Dict[str, Any]) -> Dict[str, Any]:
         if row["machine_id"] not in machine_index:
             machine_index[row["machine_id"]] = len(machines)
             machines.append((row["machine_id"], row["machine_name"]))
-    response = default_kernel_session().project(ProjectRequest(
-        output_mask=BIT_DOWNTIME_OVERLAP,
-        mode=PROJECT_MODE_MACHINE_WINDOW_SUMMARY,
-        need_hit_details=False,
-        max_intersections=0,
-        machine_count=len(machines),
-        operator_count=0,
-        window_start_us=datetime_to_us(facts["start_dt"]),
-        window_end_excl_us=datetime_to_us(facts["end_dt_excl"]),
-        downtimes=[
-            DowntimeInputRow(machine_index[row["machine_id"]], row["start_us"], row["end_us"], row_id)
-            for row_id, row in enumerate(downtime_rows)
-        ],
-        tasks=[
-            TaskInputRow(True, machine_index[row["machine_id"]], row["start_us"], row["end_us"])
-            for row in facts["schedule_rows"]
-        ],
-        gantt_tasks=[],
-        gantt_predecessors=[],
-        gantt_segments=[],
-    ))
+    response = default_kernel_session().project(
+        ProjectRequest(
+            output_mask=BIT_DOWNTIME_OVERLAP,
+            mode=PROJECT_MODE_MACHINE_WINDOW_SUMMARY,
+            need_hit_details=False,
+            max_intersections=0,
+            machine_count=len(machines),
+            operator_count=0,
+            window_start_us=datetime_to_us(facts["start_dt"]),
+            window_end_excl_us=datetime_to_us(facts["end_dt_excl"]),
+            downtimes=[
+                DowntimeInputRow(machine_index[row["machine_id"]], row["start_us"], row["end_us"], row_id)
+                for row_id, row in enumerate(downtime_rows)
+            ],
+            tasks=[
+                TaskInputRow(True, machine_index[row["machine_id"]], row["start_us"], row["end_us"])
+                for row in facts["schedule_rows"]
+            ],
+            gantt_tasks=[],
+            gantt_predecessors=[],
+            gantt_segments=[],
+        )
+    )
     items = []
-    for impact in sorted(response.machine_impacts,
-                         key=lambda impact: (-impact.merged_window_us, machines[impact.machine_idx][0])):
+    for impact in sorted(
+        response.machine_impacts, key=lambda impact: (-impact.merged_window_us, machines[impact.machine_idx][0])
+    ):
         machine_id, machine_name = machines[impact.machine_idx]
-        items.append({
-            "machine_id": machine_id,
-            "machine_name": machine_name,
-            "downtime_hours": rounded_hours(impact.merged_window_us, ndigits=2),
-            "downtime_count": impact.raw_count,
-            "schedule_overlap_hours": rounded_hours(impact.overlap_us, ndigits=2),
-            "schedule_overlap_count": impact.overlap_pair_count,
-        })
+        items.append(
+            {
+                "machine_id": machine_id,
+                "machine_name": machine_name,
+                "downtime_hours": rounded_hours(impact.merged_window_us, ndigits=2),
+                "downtime_count": impact.raw_count,
+                "schedule_overlap_hours": rounded_hours(impact.overlap_us, ndigits=2),
+                "schedule_overlap_count": impact.overlap_pair_count,
+            }
+        )
     return {"machines": items}

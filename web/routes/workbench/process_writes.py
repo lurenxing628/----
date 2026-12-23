@@ -26,7 +26,11 @@ from .write_context import admit_write_context, issue_write_context, live_write_
 def reviewed_input(action, normalized):
     """The part of a source or groups confirmation its review binds: a source review leaves out the groups it asks
     to discard."""
-    return {key: value for key, value in normalized.items() if key != "discard_group_refs"} if action == "source_confirm" else normalized
+    return (
+        {key: value for key, value in normalized.items() if key != "discard_group_refs"}
+        if action == "source_confirm"
+        else normalized
+    )
 
 
 @worded_read_endpoint("归属检查没有完成，工艺资料没有改动。请刷新重试；仍不行请联系维护人员，并告知下方编号。")
@@ -36,8 +40,13 @@ def process_stage_preview(ref):
     The read is admitted before anything else, so a bad token reads nothing; the fingerprint is compared once the
     closure is read, before the part is resolved."""
     body = read_process_json("归属检查", 4 * 1024 * 1024)
-    if not keys_conform(body, ("action", "input", "snapshot_ref")) or body["action"] not in ("source_confirm", "groups_confirm"):
-        raise WorkbenchCommandRejected("invalid_input", "提交的内容不完整或有多余项，归属没有保存。请刷新页面后重新点「保存归属并继续」。", 400)
+    if not keys_conform(body, ("action", "input", "snapshot_ref")) or body["action"] not in (
+        "source_confirm",
+        "groups_confirm",
+    ):
+        raise WorkbenchCommandRejected(
+            "invalid_input", "提交的内容不完整或有多余项，归属没有保存。请刷新页面后重新点「保存归属并继续」。", 400
+        )
     read_binding = admit_part_read(ref, body["snapshot_ref"], bound=True)
     now = current_snapshot_time()
     domain = WorkbenchProcessMutationService(g.db)
@@ -51,9 +60,12 @@ def process_stage_preview(ref):
         else:
             affected_groups = []
         binding = {"state": read.state, "input": reviewed_input(action, normalized)}
-        data = {"part_ref": ref, "action": action,
-                "affected_groups": affected_groups,
-                "write_context": issue_write_context(ref, ["process." + action], binding)}
+        data = {
+            "part_ref": ref,
+            "action": action,
+            "affected_groups": affected_groups,
+            "write_context": issue_write_context(ref, ["process." + action], binding),
+        }
         if action == "groups_confirm":
             data["changes"] = prepared.auxiliary
         else:
@@ -71,9 +83,7 @@ def process_stage_command(ref, action):
     body = process_command_body("工艺保存", 4 * 1024 * 1024, incomplete=PROCESS_INCOMPLETE, stale=PROCESS_STALE)
     domain = WorkbenchProcessMutationService(g.db)
     admitted_ticket = (
-        live_write_context(body["write_token"], ref, "process.route_confirm")
-        if action == "route_confirm"
-        else None
+        live_write_context(body["write_token"], ref, "process.route_confirm") if action == "route_confirm" else None
     )
     admitted_route = None if admitted_ticket is None else admitted_ticket.binding.admitted_payload
     normalized = normalize_process_input(action, body["input"], admitted_route=admitted_route)
@@ -88,7 +98,9 @@ def process_stage_command(ref, action):
                 ticket.confirm_snapshot(route_ticket(scope, prepared.changes, normalized["route"]))
                 return domain.admit(prepared, normalized)
             state = scope.state_fingerprint()
-            ticket.confirm(state if action == "hours_confirm" else {"state": state, "input": reviewed_input(action, normalized)})
+            ticket.confirm(
+                state if action == "hours_confirm" else {"state": state, "input": reviewed_input(action, normalized)}
+            )
             return domain.prepare_checked(action, normalized, identity, scope)
 
     outcome = WorkbenchCommandService(g.db, current_app.logger).execute(

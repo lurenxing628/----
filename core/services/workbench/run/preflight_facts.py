@@ -50,19 +50,35 @@ _ReadT = TypeVar("_ReadT")
 #: 预检、受理与排产计算经 ``tables`` 按名读取的业务表（经共享捕获，按其绑定的活跃闭包读取）。身份经捕获的有效身份索引
 #: （``refs`` / ``operation_refs``），排程行经在用底盘与版本归档，正式版本计划头行的文档经 ``saved_history_documents`` /
 #: ``LivePreflightFacts.history_documents``，都不在这里。
-PREFLIGHT_TABLES = ("Batches", "BatchOperations", "BatchExternalContexts", "BatchMaterials",
-                    "BatchMaterialStages", "BatchMaterialArrivals", "Machines", "MachineOpTypes", "Operators",
-                    "OperatorMachine", "OperatorSkill", "OpTypes", "Suppliers", "WorkbenchSupplierOpTypes",
-                    "WorkbenchOperatorProfiles", "ScheduleConfig")
+PREFLIGHT_TABLES = (
+    "Batches",
+    "BatchOperations",
+    "BatchExternalContexts",
+    "BatchMaterials",
+    "BatchMaterialStages",
+    "BatchMaterialArrivals",
+    "Machines",
+    "MachineOpTypes",
+    "Operators",
+    "OperatorMachine",
+    "OperatorSkill",
+    "OpTypes",
+    "Suppliers",
+    "WorkbenchSupplierOpTypes",
+    "WorkbenchOperatorProfiles",
+    "ScheduleConfig",
+)
 
 
 #: 归责工序即现场可处置活工序的阻断码：由 ``public_issue`` 在源头统一交出 ``disposition_target``。
-_FIELD_SELF_DISPOSITION_CODES = frozenset({
-    "wip_eta_expired",
-    "paused_remaining_quantity_unknown",
-    "execution_review_required",
-    "execution_ledger_requires_reconciliation",
-})
+_FIELD_SELF_DISPOSITION_CODES = frozenset(
+    {
+        "wip_eta_expired",
+        "paused_remaining_quantity_unknown",
+        "execution_review_required",
+        "execution_ledger_requires_reconciliation",
+    }
+)
 
 
 class SelectedBatchMissing(WorkbenchCommandRejected):

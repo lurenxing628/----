@@ -58,4 +58,3 @@ def _piece_validation_blockers():
             raise
         code = (exc.details or {}).get("reason", "piece_constraint_unproven")
         raise PieceAdoptionBlocked(code, str(exc)) from exc
-

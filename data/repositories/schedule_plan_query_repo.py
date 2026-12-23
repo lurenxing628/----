@@ -21,9 +21,7 @@ HISTORY_HEADER_COLUMNS = (
     "plan_start_time, plan_end_time, end_includes_point"
 )
 
-_ADOPTION_AUDIT_H_COLUMNS = (
-    "h.version, h.plan_ref, h.adopted_at, h.declared_operator, h.application_operator, h.reason"
-)
+_ADOPTION_AUDIT_H_COLUMNS = "h.version, h.plan_ref, h.adopted_at, h.declared_operator, h.application_operator, h.reason"
 
 _ADOPTION_ENTRY_SPEC = {
     "candidate_adoption": (
@@ -62,11 +60,14 @@ def official_adoption_entry(
     ).fetchone()
     return None if row is None else dict(row)
 
-_HISTORY_DOCUMENT_COLUMNS = frozenset({
-    "algorithm_json",
-    "material_policy_json",
-    "operation_effort_json",
-})
+
+_HISTORY_DOCUMENT_COLUMNS = frozenset(
+    {
+        "algorithm_json",
+        "material_policy_json",
+        "operation_effort_json",
+    }
+)
 
 
 def schedule_row_columns(plan_alias: str) -> str:
@@ -143,9 +144,15 @@ def _range_where(version: int, window: Optional[LocalWindow]) -> Tuple[str, List
 
 
 _RESOURCE_SUMMARY_KEYS: Tuple[str, ...] = (
-    "machine_id", "machine_ref", "machine_label",
-    "operator_id", "operator_ref", "operator_label",
-    "supplier_id", "supplier_ref", "supplier_label",
+    "machine_id",
+    "machine_ref",
+    "machine_label",
+    "operator_id",
+    "operator_ref",
+    "operator_label",
+    "supplier_id",
+    "supplier_ref",
+    "supplier_label",
 )
 
 
@@ -359,8 +366,7 @@ class SchedulePlanQueryRepository(BaseRepository):
     ) -> Tuple[int, int]:
         """无时间窗整版分页：沿覆盖索引 idx_schedule_version_page(version, start_us, id) 单行定位当页锚点。"""
         row = self.conn.execute(
-            "SELECT start_us, id FROM Schedule "
-            "WHERE version = ? ORDER BY start_us ASC, id ASC LIMIT 1 OFFSET ?",
+            "SELECT start_us, id FROM Schedule WHERE version = ? ORDER BY start_us ASC, id ASC LIMIT 1 OFFSET ?",
             (int(version), int(offset)),
         ).fetchone()
         assert row is not None
@@ -368,7 +374,9 @@ class SchedulePlanQueryRepository(BaseRepository):
 
     def list_schedule_resource_labels(self, *, version: int) -> List[Dict[str, Any]]:
         """正式版本 ``version`` 每条排程行的任务身份与这一版记下的设备、人员名称，只读 Schedule 三列，不联活表。"""
-        return self.fetchall("SELECT task_ref, machine_label, operator_label FROM Schedule WHERE version = ?", (version,))
+        return self.fetchall(
+            "SELECT task_ref, machine_label, operator_label FROM Schedule WHERE version = ?", (version,)
+        )
 
     def window_count_and_batch_ids(
         self,
@@ -442,12 +450,15 @@ class SchedulePlanQueryRepository(BaseRepository):
             before_rows = [dict(zip(_RESOURCE_SUMMARY_KEYS, row[1:10])) for row in raw_rows if row[0]]
             return len(raw_rows), [], before_rows
         start_us, end_us = window.bounds_us
-        extra_exclude_sql = (
-            " AND a.operation_ref NOT IN (SELECT value FROM json_each(?))" if selected_extra_ops else ""
-        )
+        extra_exclude_sql = " AND a.operation_ref NOT IN (SELECT value FROM json_each(?))" if selected_extra_ops else ""
         params: List[Any] = [
-            *cte_params, int(base_version), int(selected_version),
-            end_us, start_us, start_us, end_us,
+            *cte_params,
+            int(base_version),
+            int(selected_version),
+            end_us,
+            start_us,
+            start_us,
+            end_us,
         ]
         if selected_extra_ops:
             params.append(json.dumps(list(selected_extra_ops)))
@@ -609,9 +620,9 @@ class SchedulePlanQueryRepository(BaseRepository):
                    CASE WHEN ex.op_cnt = ex.done_cnt
                         THEN ex.last_actual_end END AS actual_end
             FROM planned p
-            LEFT JOIN ({batch_execution_summary_sql(
-                "o.batch_id IN (SELECT batch_id FROM planned)"
-            )}) ex ON ex.batch_id = p.batch_id
+            LEFT JOIN ({
+            batch_execution_summary_sql("o.batch_id IN (SELECT batch_id FROM planned)")
+        }) ex ON ex.batch_id = p.batch_id
             ORDER BY p.due_date ASC, p.batch_id ASC
         """
         rows = self.fetchall(sql, (int(version), int(version)))

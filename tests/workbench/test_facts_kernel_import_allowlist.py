@@ -58,7 +58,7 @@ def _import_targets(module: str, path: Path) -> Iterator[str]:
         if isinstance(node, ast.Import):
             yield from (alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
-            anchor = package[:len(package) - node.level + 1] if node.level else []
+            anchor = package[: len(package) - node.level + 1] if node.level else []
             base = ".".join(anchor + ([node.module] if node.module else []))
             yield base
             for alias in node.names:
@@ -68,7 +68,13 @@ def _import_targets(module: str, path: Path) -> Iterator[str]:
         assert isinstance(item, ResolvedNameImport), (
             f"{module} 第 {item.line} 行的动态导入目标不是常量，导入白名单核对不了：{item.expression}"
         )
-        anchor = ".".join(package) if item.package == "__package__" else module if item.package == "__name__" else item.package
+        anchor = (
+            ".".join(package)
+            if item.package == "__package__"
+            else module
+            if item.package == "__name__"
+            else item.package
+        )
         yield importlib.util.resolve_name(item.target, anchor)
 
 
@@ -84,21 +90,29 @@ def _package_modules(root: Path, package: str) -> Dict[str, str]:
 
 
 def _kernel_edges(root: Path, package: str) -> Set[Tuple[str, str]]:
-    return {(rel, target) for rel, module in _package_modules(root, package).items()
-            for target in _import_targets(module, root / rel) if _is_under(target, KERNEL_PREFIXES)}
+    return {
+        (rel, target)
+        for rel, module in _package_modules(root, package).items()
+        for target in _import_targets(module, root / rel)
+        if _is_under(target, KERNEL_PREFIXES)
+    }
 
 
 def test_facts_import_no_kernel_module():
     modules = _package_modules(FACTS_DIR, FACTS_PACKAGE)
     assert modules["__init__.py"] == FACTS_PACKAGE
-    assert {name: modules[name] for name in ("archived_ledger_reader.py", "preflight_checks.py", "decision_read_model.py")} == {
-        name: FACTS_PACKAGE + "." + name[:-3] for name in ("archived_ledger_reader.py", "preflight_checks.py", "decision_read_model.py")}
+    assert {
+        name: modules[name] for name in ("archived_ledger_reader.py", "preflight_checks.py", "decision_read_model.py")
+    } == {
+        name: FACTS_PACKAGE + "." + name[:-3]
+        for name in ("archived_ledger_reader.py", "preflight_checks.py", "decision_read_model.py")
+    }
     edges = sorted(_kernel_edges(FACTS_DIR, FACTS_PACKAGE))
     assert not edges, (
         "工作台事实层导入了排产内核：\n"
         + "\n".join(f"  facts/{name} -> {target}" for name, target in edges)
         + "\n事实层只做只读准入：共享值域、键表与值对象下沉到 core/models/，中立执行服务归 core/services/execution/，"
-          "需要内核的推导上移到 core/services/workbench/run/。"
+        "需要内核的推导上移到 core/services/workbench/run/。"
     )
 
 
@@ -194,6 +208,9 @@ import core.services.workbench.facts.plan_closeout
 def test_plan_closeout_imports_with_removed_kernel_packages_blocked():
     completed = subprocess.run(
         [sys.executable, "-c", _BLOCKED_IMPORT_PROBE, *REMOVED_KERNEL_PREFIXES],
-        cwd=str(REPO_ROOT), capture_output=True, text=True, check=False,
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
     )
     assert completed.returncode == 0, completed.stderr

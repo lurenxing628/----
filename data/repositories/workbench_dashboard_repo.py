@@ -75,7 +75,7 @@ class WorkbenchDashboardRepository:
             (limit + 1,),
         )
         names = [column[0] for column in cursor.description]
-        identity_columns = names[:names.index("_state_revision")]
+        identity_columns = names[: names.index("_state_revision")]
         for raw in cursor:
             selected = dict(zip(names, raw))
             identity = {name: selected[name] for name in identity_columns}
@@ -137,7 +137,18 @@ class WorkbenchDashboardRepository:
         history_ref = new_ref()
         self.conn.execute(
             "INSERT INTO WorkbenchDashboardHistory(history_ref,item_ref,sequence,action,before_json,after_json,source_json,reason,local_operator,recorded_at,request_key) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            (history_ref, ref, sequence, action, change.before_text, change.after_text, change.source_text, change.reason,
-             actor, stamp, request_key),
+            (
+                history_ref,
+                ref,
+                sequence,
+                action,
+                change.before_text,
+                change.after_text,
+                change.source_text,
+                change.reason,
+                actor,
+                stamp,
+                request_key,
+            ),
         )
         return history_ref

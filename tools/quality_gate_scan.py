@@ -60,7 +60,14 @@ def run_strict_silent_fallback_gate(ctx: GateContext, *, emit_json: bool) -> int
     validate_startup_samples([entry for entry in scan_entries if is_startup_scope_path(entry["path"])])
 
     if emit_json:
-        print(json.dumps(_strict_silent_fallback_summary(scan_entries, ledger_entries), ensure_ascii=False, indent=2, sort_keys=True))
+        print(
+            json.dumps(
+                _strict_silent_fallback_summary(scan_entries, ledger_entries),
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            )
+        )
     return 0
 
 

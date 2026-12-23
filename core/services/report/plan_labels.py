@@ -38,6 +38,7 @@ class PlannedReviewRow(Protocol):
     @property
     def operator_name(self) -> Optional[str]: ...
 
+
 #: 外协工序不占本厂设备、人员：这类列写“不适用”。
 NOT_APPLICABLE_LABEL = "不适用"
 #: 外协工序的排程行没记外协供应商。

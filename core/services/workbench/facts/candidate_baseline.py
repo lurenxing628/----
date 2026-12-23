@@ -89,7 +89,8 @@ class AdmissionBaseline:
         facts = self.facts
         selected_batches = {facts.operation(ref)["batch_id"] for ref in self.selected}
         scope = closeout_scope(
-            facts.tables["BatchOperations"].values(), selected_batches, facts.baseline_chassis_batch_ids)
+            facts.tables["BatchOperations"].values(), selected_batches, facts.baseline_chassis_batch_ids
+        )
         return closeout_operation_refs(scope, facts.operation_refs)
 
     def _execution(self):
@@ -134,11 +135,7 @@ class AdmissionBaseline:
             "supplier": recorded_resource(row, "supplier"),
             "effective_processing_hours": None,
         }
-        frozen = (
-            self.baseline["frozen_segments"].get(row["operation_ref"])
-            if item["source"] == "internal"
-            else None
-        )
+        frozen = self.baseline["frozen_segments"].get(row["operation_ref"]) if item["source"] == "internal" else None
         if start != end and item["source"] == "internal" and row["basis_kind"] == "execution_seed" and not frozen:
             invalid_baseline()
         segments = arrangement_segments(

@@ -29,10 +29,37 @@ from core.services.workbench.facts.file_writer import export_row_values
 from core.services.workbench.facts.process_file_xml import preserve_carriage_returns
 
 HEADERS = (
-    "计划编号", "来源版本", "计划类型", "计划名称", "是否当前正式", "数据版本", "读取时间",
-    "范围起点（含）", "范围终点", "时间计算方式", "任务编号", "工序编号", "批次编号", "工序号", "工序名称",
-    "设备编号", "设备名称", "人员编号", "人员名称", "外协供应商编号", "外协供应商名称", "安排开始", "安排结束",
-    "交付风险", "预计完工", "已排部分预计结束", "交期", "交期截止（不含）", "超期小时", "超期天数", "工序安排",
+    "计划编号",
+    "来源版本",
+    "计划类型",
+    "计划名称",
+    "是否当前正式",
+    "数据版本",
+    "读取时间",
+    "范围起点（含）",
+    "范围终点",
+    "时间计算方式",
+    "任务编号",
+    "工序编号",
+    "批次编号",
+    "工序号",
+    "工序名称",
+    "设备编号",
+    "设备名称",
+    "人员编号",
+    "人员名称",
+    "外协供应商编号",
+    "外协供应商名称",
+    "安排开始",
+    "安排结束",
+    "交付风险",
+    "预计完工",
+    "已排部分预计结束",
+    "交期",
+    "交期截止（不含）",
+    "超期小时",
+    "超期天数",
+    "工序安排",
 )
 CSV_HEADERS = HEADERS + DELAY_DIAGNOSIS_EXPORT_HEADERS
 
@@ -58,19 +85,37 @@ def export_rows(data, snapshot, *, include_diagnosis: bool = False):
     delivery = {item["batch_id"]: item for item in data["projections"]["delivery_risks"]["items"]}
     includes_plan_end = data["scope"]["range_start"] is None and data["plan_span"].get("end_inclusive") is True
     # 只有正式计划可导出（project_official_plan）：计划类型列固定写“正式计划”。
-    common = [plan["plan_ref"], str(plan["version"]), "正式计划",
-              plan["display_name"], boolean_text(plan["is_current_official"]),
-              snapshot["snapshot_ref"], local_time_text(snapshot["as_of"]), local_time_text(data["time_scope"]["range_start"]),
-              local_time_text(data["time_scope"]["range_end"]), "包含末端零工时工序" if includes_plan_end else "含起点，不含结束时刻"]
+    common = [
+        plan["plan_ref"],
+        str(plan["version"]),
+        "正式计划",
+        plan["display_name"],
+        boolean_text(plan["is_current_official"]),
+        snapshot["snapshot_ref"],
+        local_time_text(snapshot["as_of"]),
+        local_time_text(data["time_scope"]["range_start"]),
+        local_time_text(data["time_scope"]["range_end"]),
+        "包含末端零工时工序" if includes_plan_end else "含起点，不含结束时刻",
+    ]
     seen_batches = set()
     for task in data["tasks"]:
-        prefix = common + [task["task_ref"], task["operation_ref"], task["batch_id"], task["sequence"], task["process_label"]]
+        prefix = common + [
+            task["task_ref"],
+            task["operation_ref"],
+            task["batch_id"],
+            task["sequence"],
+            task["process_label"],
+        ]
         item = delivery[task["batch_id"]]
         # 交付风险、预计完工、工序安排三格与批次影响、推荐导出同一套写法；正式计划本身就是保存的安排。
         suffix = [
             batch_risk_label(item, True),
-            batch_finish_label(item), local_time_text(item["partial_planned_finish"]),
-            item["due_date"], item["delivery_deadline_exclusive"], item["delay_hours"], item["delay_days"],
+            batch_finish_label(item),
+            local_time_text(item["partial_planned_finish"]),
+            item["due_date"],
+            item["delivery_deadline_exclusive"],
+            item["delay_hours"],
+            item["delay_days"],
             batch_arrangement(item, True)[0],
         ]
         segments = task["occupied_segments"]
@@ -118,7 +163,11 @@ def write_plan_export(data, snapshot, fmt):
 
 
 def _download(content, fmt, count):
-    mime = "text/csv; charset=utf-8" if fmt == "csv" else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    mime = (
+        "text/csv; charset=utf-8"
+        if fmt == "csv"
+        else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
     return FileDownload("计划范围导出." + fmt, mime, content, count)
 
 

@@ -39,9 +39,12 @@ def workbench_run_objects():
                OR ({terminal} AND finished_at IS NOT NULL)),
             FOREIGN KEY(request_key) REFERENCES WorkbenchCommandReceipts(request_key) DEFERRABLE INITIALLY DEFERRED
         )""".format(
-            _REF.format("run_ref"), state=enum_check("state", RUN_STATE_VALUES),
-            queued=RunState.QUEUED.value, running=RunState.RUNNING.value,
-            terminal=enum_predicate("state", RUN_TERMINAL_STATE_VALUES)),
+            _REF.format("run_ref"),
+            state=enum_check("state", RUN_STATE_VALUES),
+            queued=RunState.QUEUED.value,
+            running=RunState.RUNNING.value,
+            terminal=enum_predicate("state", RUN_TERMINAL_STATE_VALUES),
+        ),
         "WorkbenchRunReceipts": """CREATE TABLE WorkbenchRunReceipts (
             receipt_ref {} PRIMARY KEY, run_ref TEXT NOT NULL UNIQUE,
             state TEXT NOT NULL {state},
@@ -55,8 +58,10 @@ def workbench_run_objects():
             artifact_json TEXT NOT NULL, strategy_role TEXT {strategy_role},
             UNIQUE(run_ref,candidate_key), UNIQUE(run_ref,sequence),
             FOREIGN KEY(run_ref) REFERENCES WorkbenchRunJobs(run_ref)
-        )""".format(_REF.format("candidate_ref"),
-                     strategy_role=nullable_enum_check("strategy_role", RUN_CANDIDATE_STRATEGY_ROLE_VALUES)),
+        )""".format(
+            _REF.format("candidate_ref"),
+            strategy_role=nullable_enum_check("strategy_role", RUN_CANDIDATE_STRATEGY_ROLE_VALUES),
+        ),
         "WorkbenchRunCandidateTasks": """CREATE TABLE WorkbenchRunCandidateTasks (
             row_ref {} PRIMARY KEY,
             candidate_ref TEXT NOT NULL,
@@ -74,16 +79,22 @@ def workbench_run_objects():
             UNIQUE(candidate_ref, operation_ref),
             FOREIGN KEY(candidate_ref) REFERENCES WorkbenchRunCandidates(candidate_ref),
             FOREIGN KEY(operation_ref) REFERENCES WorkbenchPlanSourceRefs(ref)
-        )""".format(_REF.format("row_ref"), source=enum_check("source", SOURCE_TYPE_VALUES),
-                     start_us=time_us_check("start_us"), end_us=time_us_check("end_us"),
-                     retention_reason=enum_check("retention_reason", RETENTION_REASON_VALUES)),
+        )""".format(
+            _REF.format("row_ref"),
+            source=enum_check("source", SOURCE_TYPE_VALUES),
+            start_us=time_us_check("start_us"),
+            end_us=time_us_check("end_us"),
+            retention_reason=enum_check("retention_reason", RETENTION_REASON_VALUES),
+        ),
         "idx_wb_run_state": "CREATE INDEX idx_wb_run_state ON WorkbenchRunJobs(state,accepted_at,run_ref)",
     }
     for table in RUN_TABLES:
-        stem = table[len("Workbench"):].lower()
-        for event in (("DELETE",) if table == "WorkbenchRunJobs" else ("UPDATE", "DELETE")):
+        stem = table[len("Workbench") :].lower()
+        for event in ("DELETE",) if table == "WorkbenchRunJobs" else ("UPDATE", "DELETE"):
             name = "wb_" + stem + "_no_" + event.lower()
-            objects[name] = f"CREATE TRIGGER {name} BEFORE {event} ON {table} BEGIN SELECT RAISE(ABORT,'run ledger is permanent'); END"
+            objects[name] = (
+                f"CREATE TRIGGER {name} BEFORE {event} ON {table} BEGIN SELECT RAISE(ABORT,'run ledger is permanent'); END"
+            )
     immutable = (
         "run_ref",
         "request_key",
@@ -98,14 +109,14 @@ def workbench_run_objects():
     objects["wb_run_admission_immutable"] = """CREATE TRIGGER wb_run_admission_immutable
         BEFORE UPDATE OF {} ON WorkbenchRunJobs WHEN {}
         BEGIN SELECT RAISE(ABORT,'run admission is immutable'); END""".format(
-            ", ".join(immutable),
-            " OR ".join(f"NEW.{key} IS NOT OLD.{key}" for key in immutable),
-        )
+        ", ".join(immutable),
+        " OR ".join(f"NEW.{key} IS NOT OLD.{key}" for key in immutable),
+    )
     objects["wb_run_state_transition"] = f"""CREATE TRIGGER wb_run_state_transition
         BEFORE UPDATE ON WorkbenchRunJobs WHEN
-        {enum_predicate('OLD.state', RUN_TERMINAL_STATE_VALUES)} OR
+        {enum_predicate("OLD.state", RUN_TERMINAL_STATE_VALUES)} OR
         NOT (NEW.state=OLD.state
-             OR (OLD.state='{RunState.QUEUED.value}' AND {enum_predicate('NEW.state', (RunState.RUNNING.value, RunState.INTERRUPTED.value))})
-             OR (OLD.state='{RunState.RUNNING.value}' AND {enum_predicate('NEW.state', RUN_TERMINAL_STATE_VALUES)}))
+             OR (OLD.state='{RunState.QUEUED.value}' AND {enum_predicate("NEW.state", (RunState.RUNNING.value, RunState.INTERRUPTED.value))})
+             OR (OLD.state='{RunState.RUNNING.value}' AND {enum_predicate("NEW.state", RUN_TERMINAL_STATE_VALUES)}))
         BEGIN SELECT RAISE(ABORT,'invalid run transition'); END"""
     return objects

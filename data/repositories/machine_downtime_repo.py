@@ -16,7 +16,9 @@ def _display(us: int) -> str:
 class MachineDowntimeRepository(BaseRepository):
     """设备停机时间段仓库（MachineDowntimes）。"""
 
-    def list_active_overlaps_with_machine_names(self, start: datetime, end: datetime, *, limit: int) -> List[Dict[str, Any]]:
+    def list_active_overlaps_with_machine_names(
+        self, start: datetime, end: datetime, *, limit: int
+    ) -> List[Dict[str, Any]]:
         """最多多读一行：返回行数超过 ``limit`` 即表示超限，由调用方拒绝。"""
         return self.fetchall(
             """

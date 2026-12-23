@@ -35,16 +35,27 @@ from .write_context import (
 
 def _query(kind):
     allowed = {"query", "status", "category", "page", "size", "sort", "direction", "snapshot_ref"}
-    single_value_arguments(allowed, message="列表的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。")
+    single_value_arguments(
+        allowed, message="列表的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。"
+    )
     values = {}
     for key, default in (("page", "1"), ("size", "20")):
         text = request.args.get(key, default)
         if re.fullmatch(r"[1-9][0-9]{0,6}", text) is None:
-            raise WorkbenchCommandRejected("invalid_input", "页码或每页条数填写不对，列表没有变化。请回到第 1 页重新查询。", 400)
+            raise WorkbenchCommandRejected(
+                "invalid_input", "页码或每页条数填写不对，列表没有变化。请回到第 1 页重新查询。", 400
+            )
         values[key] = int(text)
-    return ResourcePageRequest(kind=kind, query=request.args.get("query", ""), status=request.args.get("status") or None,
-                               category=request.args.get("category") or None, number=values["page"], size=values["size"],
-                               sort=request.args.get("sort", "business_code"), direction=request.args.get("direction", "asc"))
+    return ResourcePageRequest(
+        kind=kind,
+        query=request.args.get("query", ""),
+        status=request.args.get("status") or None,
+        category=request.args.get("category") or None,
+        number=values["page"],
+        size=values["size"],
+        sort=request.args.get("sort", "business_code"),
+        direction=request.args.get("direction", "asc"),
+    )
 
 
 def _action_policies(reader, records):
@@ -56,8 +67,10 @@ def _action_policies(reader, records):
 
 def resource_rows(reader, records):
     """List rows: action availability only; editing reads the detail for its write token."""
-    return [{**record.entity, "write_context": policy_write_context(policy)}
-            for record, policy in zip(records, _action_policies(reader, records))]
+    return [
+        {**record.entity, "write_context": policy_write_context(policy)}
+        for record, policy in zip(records, _action_policies(reader, records))
+    ]
 
 
 def resource_entity(reader, record):
@@ -75,8 +88,14 @@ def resource_list(kind):
         snapshot = bind_read_snapshot(query.scope(), scope.state_fingerprint(), token, as_of=as_of, binding=binding)
         records, page = scope.page(query)
         metrics = page.pop("metrics")
-        data = {"entities": resource_rows(reader, records), "page": page, "metrics": metrics,
-                "create_context": issue_write_context(kind + ":create", [kind + ".create"], reader.create_relations_snapshot())}
+        data = {
+            "entities": resource_rows(reader, records),
+            "page": page,
+            "metrics": metrics,
+            "create_context": issue_write_context(
+                kind + ":create", [kind + ".create"], reader.create_relations_snapshot()
+            ),
+        }
     return query_success(data, snapshot)
 
 
@@ -146,9 +165,19 @@ def register_resource_routes(bp):
     register_downtime_routes(bp)
     bp.add_url_rule("/api/workbench/v1/entities/<kind>", view_func=resource_list, methods=["GET"])
     bp.add_url_rule("/api/workbench/v1/entities/<kind>/<ref>", view_func=resource_detail, methods=["GET"])
-    bp.add_url_rule("/api/workbench/v1/entities/<kind>/create", endpoint="resource_create", view_func=resource_command,
-                    defaults={"action": "create"}, methods=["POST"])
+    bp.add_url_rule(
+        "/api/workbench/v1/entities/<kind>/create",
+        endpoint="resource_create",
+        view_func=resource_command,
+        defaults={"action": "create"},
+        methods=["POST"],
+    )
     for action in ("update", "delete"):
-        bp.add_url_rule("/api/workbench/v1/entities/<kind>/<ref>/" + action, endpoint="resource_" + action,
-                        view_func=resource_command, defaults={"action": action}, methods=["POST"])
+        bp.add_url_rule(
+            "/api/workbench/v1/entities/<kind>/<ref>/" + action,
+            endpoint="resource_" + action,
+            view_func=resource_command,
+            defaults={"action": action},
+            methods=["POST"],
+        )
     bp.add_url_rule("/api/workbench/v1/resources/summary", view_func=resource_summary, methods=["GET"])

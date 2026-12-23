@@ -145,10 +145,17 @@ def _categorize_call(node: ast.Call) -> str:
     if tail in _LOG_METHODS and ("logger" in target or target.endswith(tuple(_LOG_METHODS))):
         return f"log:{tail}"
     if tail == "add" and (
-        "collector" in target or "degradation" in target or any(kw.arg in {"code", "scope", "message"} for kw in node.keywords)
+        "collector" in target
+        or "degradation" in target
+        or any(kw.arg in {"code", "scope", "message"} for kw in node.keywords)
     ):
         return "collector:add"
-    if target == "os.kill" and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and node.args[1].value == 0:
+    if (
+        target == "os.kill"
+        and len(node.args) >= 2
+        and isinstance(node.args[1], ast.Constant)
+        and node.args[1].value == 0
+    ):
         return "call:kill_probe"
     if tail in _CLEANUP_KEYWORDS:
         return f"cleanup:{tail}"
@@ -443,18 +450,20 @@ def scan_silent_fallback_entries(rel_path: str, *, context: ScanContext) -> List
         legacy_swallow_hit = _is_legacy_silent_swallow(handler.body)
         if fallback_kind == "silent_swallow" and not legacy_swallow_hit:
             continue
-        entries.append({
-            "path": rel_path,
-            "symbol": symbol,
-            "handler_signature": signature,
-            "handler_context": ast.dump(handler, include_attributes=False),
-            "except_ordinal": ordinal_map[symbol],
-            "line_start": handler.lineno,
-            "line_end": handler.end_lineno,
-            "legacy_swallow_hit": legacy_swallow_hit,
-            "fallback_kind": fallback_kind,
-            "id": f"fallback:{rel_path}:{symbol}:except:{ordinal_map[symbol]}",
-        })
+        entries.append(
+            {
+                "path": rel_path,
+                "symbol": symbol,
+                "handler_signature": signature,
+                "handler_context": ast.dump(handler, include_attributes=False),
+                "except_ordinal": ordinal_map[symbol],
+                "line_start": handler.lineno,
+                "line_end": handler.end_lineno,
+                "legacy_swallow_hit": legacy_swallow_hit,
+                "fallback_kind": fallback_kind,
+                "id": f"fallback:{rel_path}:{symbol}:except:{ordinal_map[symbol]}",
+            }
+        )
     return entries
 
 

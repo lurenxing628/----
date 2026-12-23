@@ -67,11 +67,7 @@ _ROW_COLUMNS = (
 _INSERT_COLUMNS = ("version",) + _ROW_COLUMNS + STORED_INSTANT_COLUMNS
 
 _INSERT_SQL = (
-    "INSERT INTO Schedule ("
-    + ", ".join(_INSERT_COLUMNS)
-    + ") VALUES ("
-    + ", ".join("?" for _ in _INSERT_COLUMNS)
-    + ")"
+    "INSERT INTO Schedule (" + ", ".join(_INSERT_COLUMNS) + ") VALUES (" + ", ".join("?" for _ in _INSERT_COLUMNS) + ")"
 )
 
 

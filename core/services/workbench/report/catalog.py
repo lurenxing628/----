@@ -56,30 +56,53 @@ CATALOG_COLUMNS = {
         ("delay_gap_text", DELAY_DIAGNOSIS_EXPORT_HEADERS[2]),
         ("delay_suggestion", DELAY_DIAGNOSIS_EXPORT_HEADERS[3]),
     ],
-    "utilization": [("resource_label", "资源"), ("resource_kind_label", "类型"), ("hours", "班表内占用（小时）"),
-                    ("task_count", "计划任务数"), ("capacity_hours", "可用工时（小时）"), ("utilization_percent", "整窗占用率（%）"),
-                    ("summed_load_hours", "累计负荷（小时）"), ("overlap_hours", "重叠负荷（小时）"),
-                    ("outside_calendar_hours", "班表外占用（小时）"), ("availability_note", "计算说明")],
-    "downtime": [("resource_label", "设备"), ("downtime_hours", "停机工时（小时）"), ("downtime_count", "停机次数"),
-                 ("schedule_overlap_hours", "计划重叠（小时）"), ("schedule_overlap_count", "计划重叠次数")],
+    "utilization": [
+        ("resource_label", "资源"),
+        ("resource_kind_label", "类型"),
+        ("hours", "班表内占用（小时）"),
+        ("task_count", "计划任务数"),
+        ("capacity_hours", "可用工时（小时）"),
+        ("utilization_percent", "整窗占用率（%）"),
+        ("summed_load_hours", "累计负荷（小时）"),
+        ("overlap_hours", "重叠负荷（小时）"),
+        ("outside_calendar_hours", "班表外占用（小时）"),
+        ("availability_note", "计算说明"),
+    ],
+    "downtime": [
+        ("resource_label", "设备"),
+        ("downtime_hours", "停机工时（小时）"),
+        ("downtime_count", "停机次数"),
+        ("schedule_overlap_hours", "计划重叠（小时）"),
+        ("schedule_overlap_count", "计划重叠次数"),
+    ],
 }
 CATALOG_CONTEXT = {
-    "overdue": ("当前正式计划、批次交期与报工记录",
-                "按正式计划评估交付风险：已整批有效完工的批次按实际完工时间评估，晚于交期的列为「实际超期」；"
-                "其余工序都已排齐的批次按计划完工时间评估，晚于交期的列为「预计超期」；未排齐（含待料）和交期异常批次单列。"),
-    "utilization": ("当前正式计划与逐资源工作日历", "整窗占用率按班表内有效占用 ÷ 可用工时计算；设备扣除停机按单台计，人员使用个人日历并按同时看机上限折算机位容量。超出上限的重叠负荷与班表外占用单列，班表效率不改变时间轴占用。"),
+    "overdue": (
+        "当前正式计划、批次交期与报工记录",
+        "按正式计划评估交付风险：已整批有效完工的批次按实际完工时间评估，晚于交期的列为「实际超期」；"
+        "其余工序都已排齐的批次按计划完工时间评估，晚于交期的列为「预计超期」；未排齐（含待料）和交期异常批次单列。",
+    ),
+    "utilization": (
+        "当前正式计划与逐资源工作日历",
+        "整窗占用率按班表内有效占用 ÷ 可用工时计算；设备扣除停机按单台计，人员使用个人日历并按同时看机上限折算机位容量。超出上限的重叠负荷与班表外占用单列，班表效率不改变时间轴占用。",
+    ),
     "downtime": ("当前正式计划与有效停机记录", "按已登记的停机记录统计。"),
 }
 
 # 各报表的读快照只绑它实际读到的来源：超期读批次交期与报工台账，整窗占用率与停机影响不读批次与报工，
 # 现场报工和改批次不让它们过期；只有整窗占用率读逐资源日历与人员，停机影响只读停机设备的名称与计划区间。
-CATALOG_SOURCE_KEYS = {"overdue": OVERDUE_CATALOG_SOURCE_KEYS, "utilization": UTILIZATION_CATALOG_SOURCE_KEYS,
-                       "downtime": DOWNTIME_CATALOG_SOURCE_KEYS}
+CATALOG_SOURCE_KEYS = {
+    "overdue": OVERDUE_CATALOG_SOURCE_KEYS,
+    "utilization": UTILIZATION_CATALOG_SOURCE_KEYS,
+    "downtime": DOWNTIME_CATALOG_SOURCE_KEYS,
+}
 
 
 # 利用率按设备、人员两类出行，停机影响只统计设备。
-RESOURCE_COLLECTIONS = {"utilization": (("machine", "machines"), ("operator", "operators")),
-                        "downtime": (("machine", "machines"),)}
+RESOURCE_COLLECTIONS = {
+    "utilization": (("machine", "machines"), ("operator", "operators")),
+    "downtime": (("machine", "machines"),),
+}
 
 
 def catalog_facts(
@@ -145,7 +168,9 @@ def catalog_facts(
     for kind, values in keys.items():
         mapping = plan_context.active_map(kind, values)
         if set(mapping) != values:
-            raise WorkbenchCommandRejected("identity_missing", "这张报表里有批次或资源的编号读不到，报表没有生成。请到资料总览核对后再打开。")
+            raise WorkbenchCommandRejected(
+                "identity_missing", "这张报表里有批次或资源的编号读不到，报表没有生成。请到资料总览核对后再打开。"
+            )
         identities[kind] = {key: value.ref for key, value in mapping.items()}
     if scope.kind == "overdue":
         return {
@@ -305,9 +330,12 @@ def _resource_rows(facts, report):
         for row in report[collection]:
             resource_ref = _identity(facts, kind, row[kind + "_id"])
             # 名称没填时显示「名称未填写」；其余列都是报表算出的必有键。
-            public = {"resource_ref": resource_ref,
-                "resource_label": row[kind + "_name"] or "名称未填写", "resource_kind": kind,
-                "resource_kind_label": DISPLAY_NAMES[kind]}
+            public = {
+                "resource_ref": resource_ref,
+                "resource_label": row[kind + "_name"] or "名称未填写",
+                "resource_kind": kind,
+                "resource_kind_label": DISPLAY_NAMES[kind],
+            }
             public.update((key, row[key]) for key, _ in CATALOG_COLUMNS[scope.kind] if key not in public)
             rows.append(public)
             source_by_key[resource_ref] = row
@@ -342,8 +370,7 @@ def project_catalog_facts(facts):
     scope = facts["scope"]
     if scope.kind == "overdue":
         official_by_batch_ref = {
-            item["batch_ref"]: item
-            for item in facts["plan_delivery"].project(carrier="report_overdue").items
+            item["batch_ref"]: item for item in facts["plan_delivery"].project(carrier="report_overdue").items
         }
         return {
             "scope": scope,
@@ -376,17 +403,19 @@ def _catalog_filtered_rows(facts, *, as_of: datetime, include_sources: bool):
     columns = [key for key, _ in CATALOG_COLUMNS[scope.kind]]
     if query:
         # 数值列的 0 / 0.0 是合法值，也要能被搜到；只有缺值才算空。
-        rows = [row for row in rows if query in " ".join(
-            "" if value is None else str(value) for value in (row[key] for key in columns)).casefold()]
+        rows = [
+            row
+            for row in rows
+            if query
+            in " ".join("" if value is None else str(value) for value in (row[key] for key in columns)).casefold()
+        ]
     return rows, source_by_key, metric_scope, provenance, data_gaps
 
 
 def catalog_workspace(facts, page, *, as_of: datetime):
     """读事务外：先在内存里算出报表（超期分组、利用率日历投影、停机区间统计），再筛选、排序并切出可见页。"""
     scope = facts["scope"]
-    rows, _, metric_scope, provenance, data_gaps = _catalog_filtered_rows(
-        facts, as_of=as_of, include_sources=False
-    )
+    rows, _, metric_scope, provenance, data_gaps = _catalog_filtered_rows(facts, as_of=as_of, include_sources=False)
     visible, pagination = page.apply(rows)
     return {
         "plan": dict(facts["plan"]),
@@ -424,8 +453,11 @@ def catalog_export_cohort(facts, page, *, as_of: datetime, include_sources: bool
 
 def export_catalog_xlsx(reader, data, ordered, selected, snapshot, decision):
     if not selected:
-        raise WorkbenchCommandRejected("empty_export", "当前筛选范围里没有可导出的结果，没有开始下载。请放宽筛选条件后重试。", 422)
+        raise WorkbenchCommandRejected(
+            "empty_export", "当前筛选范围里没有可导出的结果，没有开始下载。请放宽筛选条件后重试。", 422
+        )
     kind = data["topic"]
+
     def render(write_only=False):
         options = {"summary_rows": metadata(data, snapshot), "write_only": write_only}
         if kind == "overdue":
@@ -437,5 +469,7 @@ def export_catalog_xlsx(reader, data, ordered, selected, snapshot, decision):
         for public, row in zip(ordered, selected):
             by_kind[public["resource_kind"]].append(row)
         return export_utilization_xlsx(by_kind["machine"], by_kind["operator"], **options)
-    return reader.engine._build_xlsx_export(filename=export_title(kind) + ".xlsx",
-        decision=decision, build_direct=render, build_stream=lambda: render(True))
+
+    return reader.engine._build_xlsx_export(
+        filename=export_title(kind) + ".xlsx", decision=decision, build_direct=render, build_stream=lambda: render(True)
+    )

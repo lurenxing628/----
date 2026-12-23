@@ -144,8 +144,16 @@ class CandidateReadSource:
     ) -> "CandidateReadSource":
         """A candidate of a run already read in this snapshot."""
         return cls(
-            run.run, candidate, run.disposition, run.capture, run.facts, run.persisted,
-            tasks.raw_tasks, tasks.scheduled_op_ids, tasks.task_intervals, tasks.prepared_tasks,
+            run.run,
+            candidate,
+            run.disposition,
+            run.capture,
+            run.facts,
+            run.persisted,
+            tasks.raw_tasks,
+            tasks.scheduled_op_ids,
+            tasks.task_intervals,
+            tasks.prepared_tasks,
             run,
             {} if saved_batch_details is None else saved_batch_details,
         )
@@ -176,17 +184,17 @@ class CandidateReadSource:
         missing = [row for row in rows if row["row_ref"] not in self._task_by_row_ref]
         if missing:
             for task in project_validated_tasks(
-                missing, self.facts, self.task_intervals, prepared_tasks=self.prepared_tasks,
+                missing,
+                self.facts,
+                self.task_intervals,
+                prepared_tasks=self.prepared_tasks,
             ):
                 self._task_by_row_ref[task["row_ref"]] = task
         return [self._task_by_row_ref[row["row_ref"]] for row in rows]
 
     @cached_property
     def gantt_graph(self):
-        resource_keys = {
-            row["row_ref"]: (row["machine_id"], row["operator_id"])
-            for row in self.raw_tasks
-        }
+        resource_keys = {row["row_ref"]: (row["machine_id"], row["operator_id"]) for row in self.raw_tasks}
         return candidate_gantt_graph(self.tasks, self.facts, resource_keys, task_intervals=self.task_intervals)
 
     @cached_property

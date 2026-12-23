@@ -10,7 +10,11 @@ def encode_trial_text(value):
     text = content_text(value)
     encoded = text.encode("utf-8")
     if len(encoded) > MAX_TRIAL_BYTES:
-        reject("query_too_large", f"这次试调的数据超过 {MAX_TRIAL_BYTES // (1024 * 1024)} MB 上限，没有读取。请缩小批次范围。", 413)
+        reject(
+            "query_too_large",
+            f"这次试调的数据超过 {MAX_TRIAL_BYTES // (1024 * 1024)} MB 上限，没有读取。请缩小批次范围。",
+            413,
+        )
     return text, encoded
 
 

@@ -21,15 +21,21 @@ def related_fact(kind: str, identity: WorkbenchEntityIdentity, record: Mapping[s
     同号删除重建换了永久编号，改名改了显示名，都照样过期。"""
     checked = "category" if kind == "op_type" else "status"
     return {
-        "identity": {"ref": identity.ref, "kind": identity.kind, "entity_key": identity.entity_key,
-                     "active": identity.active},
+        "identity": {
+            "ref": identity.ref,
+            "kind": identity.kind,
+            "entity_key": identity.entity_key,
+            "active": identity.active,
+        },
         "record": {"name": record["name"], checked: record[checked]},
     }
 
 
 def _change_relations(repo, roots, machine_authorizations):
-    authorizations = repo.relation_rows("authorizations", (("operator_id", roots["operator"]),
-        ("machine_id", roots["machine"] if machine_authorizations else ())))
+    authorizations = repo.relation_rows(
+        "authorizations",
+        (("operator_id", roots["operator"]), ("machine_id", roots["machine"] if machine_authorizations else ())),
+    )
     scopes = {
         "groups": (("machine_id", roots["machine"]),),
         "operator_profiles": (("operator_id", roots["operator"]),),
@@ -39,8 +45,10 @@ def _change_relations(repo, roots, machine_authorizations):
         "machine_capabilities": (("machine_id", roots["machine"]),),
         "capabilities": (("supplier_id", roots["supplier"]),),
     }
-    return {"authorizations": authorizations,
-            **{name: repo.relation_rows(name, selections) for name, selections in scopes.items()}}
+    return {
+        "authorizations": authorizations,
+        **{name: repo.relation_rows(name, selections) for name, selections in scopes.items()},
+    }
 
 
 def _related_change_codes(data, roots):
@@ -48,8 +56,11 @@ def _related_change_codes(data, roots):
     for name in ("skills", "machine_capabilities", "capabilities"):
         codes["op_type"].update(row["op_type_id"] for row in data[name])
     codes["machine_group"].update(row["group_id"] for row in data["groups"] if row["machine_id"] in roots["machine"])
-    codes["shift_profile"].update(row["shift_profile_id"] for row in data["operator_profiles"]
-                                  if row["operator_id"] in roots["operator"] and row["shift_profile_id"] is not None)
+    codes["shift_profile"].update(
+        row["shift_profile_id"]
+        for row in data["operator_profiles"]
+        if row["operator_id"] in roots["operator"] and row["shift_profile_id"] is not None
+    )
     return codes
 
 
@@ -121,8 +132,7 @@ def capture_index_facts(
     """Build a narrow closure of ``identity_rows`` for non-``op_type`` table indexing and page/export reuse."""
     repo = WorkbenchResourceTableRepository(conn, logger)
     known = [
-        WorkbenchEntityIdentity(row["ref"], kind, row["business_code"], row["revision"], True)
-        for row in identity_rows
+        WorkbenchEntityIdentity(row["ref"], kind, row["business_code"], row["revision"], True) for row in identity_rows
     ]
     codes = [row["business_code"] for row in identity_rows]
     data: Dict[str, List[Dict[str, Any]]] = {kind: records}
@@ -136,9 +146,7 @@ def capture_index_facts(
     elif kind == "operator":
         op_type_ids = {row["op_type_id"] for row in data["skills"]}
         shift_ids = {
-            row["shift_profile_id"]
-            for row in data["operator_profiles"]
-            if row["shift_profile_id"] is not None
+            row["shift_profile_id"] for row in data["operator_profiles"] if row["shift_profile_id"] is not None
         }
         data["op_type"] = repo.raw_rows("op_type", op_type_ids) if op_type_ids else []
         data["shift_profile"] = repo.raw_rows("shift_profile", shift_ids) if shift_ids else []
@@ -159,31 +167,20 @@ def capture_page_facts(
     """Build page projection facts using strong-joined ``(ref, revision)`` from ``rows`` and reuse ``existing_facts``."""
     codes = [row["business_code"] for row in rows]
     if existing_facts is None:
-        known = [
-            WorkbenchEntityIdentity(row["ref"], kind, row["business_code"], row["revision"], True)
-            for row in rows
-        ]
+        known = [WorkbenchEntityIdentity(row["ref"], kind, row["business_code"], row["revision"], True) for row in rows]
         return capture_change_facts(conn, logger, refs=(), codes={kind: codes}, known_identities=known)
     related_codes: Dict[str, Set[str]] = {}
     if kind == "machine":
-        related_codes["op_type"] = {
-            item for code in codes for item in existing_facts.machine_types(code)
-        }
+        related_codes["op_type"] = {item for code in codes for item in existing_facts.machine_types(code)}
         groups_map = existing_facts.raw_lookup("groups", "machine_id")
-        related_codes["machine_group"] = {
-            groups_map[code]["group_id"] for code in codes if code in groups_map
-        }
+        related_codes["machine_group"] = {groups_map[code]["group_id"] for code in codes if code in groups_map}
     elif kind == "operator":
         existing_facts.ensure_authorizations("operator_id", codes)
         skills_by_op = existing_facts.grouped("skills", "operator_id")
         auths_by_op = existing_facts.grouped("authorizations", "operator_id")
         profiles_map = existing_facts.raw_lookup("operator_profiles", "operator_id")
-        related_codes["op_type"] = {
-            row["op_type_id"] for code in codes for row in skills_by_op[code]
-        }
-        machine_ids = {
-            row["machine_id"] for code in codes for row in auths_by_op[code]
-        }
+        related_codes["op_type"] = {row["op_type_id"] for code in codes for row in skills_by_op[code]}
+        machine_ids = {row["machine_id"] for code in codes for row in auths_by_op[code]}
         existing_facts.ensure_raw_rows("machine", machine_ids)
         related_codes["machine"] = machine_ids
         related_codes["shift_profile"] = {
@@ -192,9 +189,7 @@ def capture_page_facts(
             if code in profiles_map and profiles_map[code]["shift_profile_id"] is not None
         }
     elif kind == "supplier":
-        related_codes["op_type"] = {
-            item for code in codes for item in existing_facts.supplier_types(code)
-        }
+        related_codes["op_type"] = {item for code in codes for item in existing_facts.supplier_types(code)}
     for rel_kind, values in related_codes.items():
         missing_codes = [code for code in sorted(values) if (rel_kind, code) not in existing_facts.identities]
         if missing_codes:
@@ -236,16 +231,16 @@ def capture_change_facts(
     seeded_records = known_records or {}
     data = {
         kind: (
-            list(seeded_records[kind])
-            if kind in seeded_records
-            else (repo.raw_rows(kind, values) if values else [])
+            list(seeded_records[kind]) if kind in seeded_records else (repo.raw_rows(kind, values) if values else [])
         )
         for kind, values in wanted.items()
     }
     data.update(_change_relations(repo, roots, machine_authorizations))
     # 授权两端互为关联资料：人员的已授权设备、设备（读了它的授权时）的已授权人员都一并读进来。
-    authorized = {"machine": {row["machine_id"] for row in data["authorizations"] if row["operator_id"] in roots["operator"]},
-                  "operator": {row["operator_id"] for row in data["authorizations"] if row["machine_id"] in roots["machine"]}}
+    authorized = {
+        "machine": {row["machine_id"] for row in data["authorizations"] if row["operator_id"] in roots["operator"]},
+        "operator": {row["operator_id"] for row in data["authorizations"] if row["machine_id"] in roots["machine"]},
+    }
     for kind, values in authorized.items():
         additional = values - wanted[kind]
         if additional:
@@ -295,10 +290,7 @@ class ResourceTableFacts:
                 self.repo.relation_rows("authorizations", ((owner_column, missing),)) if missing else []
             )
         elif missing:
-            existing = {
-                (row["operator_id"], row["machine_id"]): row
-                for row in self.metrics.facts["authorizations"]
-            }
+            existing = {(row["operator_id"], row["machine_id"]): row for row in self.metrics.facts["authorizations"]}
             for row in self.repo.relation_rows("authorizations", ((owner_column, missing),)):
                 existing[(row["operator_id"], row["machine_id"])] = row
             self.metrics.facts["authorizations"] = [existing[key] for key in sorted(existing)]
@@ -340,9 +332,7 @@ class ResourceTableFacts:
         if profile_kind is not None:
             if profile_kind not in self.metrics.profiles:
                 self.metrics.load_facts([name])
-                self.metrics.profiles[profile_kind] = {
-                    row[key]: row for row in self.metrics.facts[name]
-                }
+                self.metrics.profiles[profile_kind] = {row[key]: row for row in self.metrics.facts[name]}
             return self.metrics.profiles[profile_kind]
         lookup_key = (name, key)
         if lookup_key not in self._raw_maps:
@@ -416,8 +406,13 @@ def _supplier_op_types(facts, code):
 
 
 #: 表格关系列（整组关系作一个格子）指向哪类资料、哪几条。
-_RELATION_CODES = {"op_type_ref": _machine_op_types, "group_ref": _machine_group, "skill_refs": _operator_skills,
-                   "shift_profile_ref": _operator_shift, "op_type_refs": _supplier_op_types}
+_RELATION_CODES = {
+    "op_type_ref": _machine_op_types,
+    "group_ref": _machine_group,
+    "skill_refs": _operator_skills,
+    "shift_profile_ref": _operator_shift,
+    "op_type_refs": _supplier_op_types,
+}
 
 
 @dataclass(frozen=True)

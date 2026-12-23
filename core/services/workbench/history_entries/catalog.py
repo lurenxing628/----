@@ -127,6 +127,5 @@ def read_history_entries_page(
             skip_refs=skip_refs,
         )
     return [
-        decoded_by_ref[row["entry_ref"]] if row["entry_ref"] in decoded_by_ref else _decode_row(row)
-        for row in rows
+        decoded_by_ref[row["entry_ref"]] if row["entry_ref"] in decoded_by_ref else _decode_row(row) for row in rows
     ]

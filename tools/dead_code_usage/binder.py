@@ -9,6 +9,7 @@
 位置形参或 ``*args`` 上，arguments 里同一形参因此可以出现多次，每项是一种可能。k 已越过全部位置形参时，
 它确定落进 ``*args``。``*x`` 的实参取值是它展开出的元素。
 """
+
 from __future__ import annotations
 
 import ast
@@ -40,7 +41,7 @@ class Binding:
 def signature_of(args: ast.arguments, *, exact: bool) -> Signature:
     positional_args = [*args.posonlyargs, *args.args]
     defaults: Dict[str, ast.expr] = {}
-    for arg, default in zip(positional_args[len(positional_args) - len(args.defaults):], args.defaults):
+    for arg, default in zip(positional_args[len(positional_args) - len(args.defaults) :], args.defaults):
         defaults[arg.arg] = default
     for arg, default in zip(args.kwonlyargs, args.kw_defaults):
         if default is not None:
@@ -87,7 +88,7 @@ def bind(signature: Signature, args: Sequence[ast.expr], keywords: Sequence[ast.
         if starred:
             decidable = False
         if plain < len(positional):
-            for name in positional[plain:] if spread else positional[plain:plain + 1]:
+            for name in positional[plain:] if spread else positional[plain : plain + 1]:
                 assigned.setdefault(name, []).append(arg)
             if spread and signature.vararg is not None:
                 var_positional.append(arg)
@@ -98,7 +99,7 @@ def bind(signature: Signature, args: Sequence[ast.expr], keywords: Sequence[ast.
         if not starred:
             plain += 1
     keyword_only = set(signature.kwonly)
-    by_keyword = set(positional[max(0, signature.posonly_count - (1 if receiver else 0)):]) | keyword_only
+    by_keyword = set(positional[max(0, signature.posonly_count - (1 if receiver else 0)) :]) | keyword_only
     var_keyword: List[Tuple[str, ast.expr]] = []
     for keyword in keywords:
         if keyword.arg is None:

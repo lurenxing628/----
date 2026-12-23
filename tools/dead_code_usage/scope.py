@@ -2,6 +2,7 @@
 
 扫描只记录“哪些名字绑定在哪个作用域”，不求值；求值由类型传播在遍历时按这里给出的绑定作用域取值。
 """
+
 from __future__ import annotations
 
 import ast

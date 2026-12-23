@@ -44,7 +44,8 @@ def _matching_refs(rows, cells, query, *, exclude_column=None):
     if not filters:
         return list(rows)
     return [
-        ref for ref in rows
+        ref
+        for ref in rows
         if all((cells[ref][column].key in values) == (mode == "include") for column, mode, values in filters)
     ]
 
@@ -100,10 +101,17 @@ class ProcessTable:
             counts[row["workflow"]["stage"]] += 1
         counts["total"] = len(rows)
         start = (query.number - 1) * query.size
-        return {"entities": rows[start:start + query.size], "page": {
-            "number": query.number, "size": query.size, "total": len(rows),
-            "pages": page_count(len(rows), query.size), "sort": query.ordering()},
-            "metrics": {"scope": "filtered", "counts": counts}}
+        return {
+            "entities": rows[start : start + query.size],
+            "page": {
+                "number": query.number,
+                "size": query.size,
+                "total": len(rows),
+                "pages": page_count(len(rows), query.size),
+                "sort": query.ordering(),
+            },
+            "metrics": {"scope": "filtered", "counts": counts},
+        }
 
     def facet_index(self, query, column):
         """Facets of a column count the rows passing every other column's filter (process_facet_scope binds that scope)."""

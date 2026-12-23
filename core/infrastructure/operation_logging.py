@@ -79,7 +79,9 @@ class OperationLogger:
     def info(self, module: str, action: str, **kwargs) -> bool:
         ok = self.log("INFO", module, action, **kwargs)
         if ok:
-            self.logger.info(f"[{module}] 操作：{action}（{kwargs.get('target_type') or ''} {kwargs.get('target_id') or ''}）")
+            self.logger.info(
+                f"[{module}] 操作：{action}（{kwargs.get('target_type') or ''} {kwargs.get('target_id') or ''}）"
+            )
         return ok
 
     def error(self, module: str, action: str, error_code: str, error_message: str, **kwargs) -> bool:

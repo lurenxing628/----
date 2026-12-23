@@ -40,7 +40,9 @@ def _merge_manual_fields(existing: Optional[Dict[str, Any]], base: Dict[str, Any
     return base
 
 
-def _maybe_refresh_last_verified(existing: Optional[Dict[str, Any]], merged: Dict[str, Any], auto_fields: Sequence[str]) -> None:
+def _maybe_refresh_last_verified(
+    existing: Optional[Dict[str, Any]], merged: Dict[str, Any], auto_fields: Sequence[str]
+) -> None:
     if existing is None:
         merged["last_verified_at"] = now_shanghai_iso()
         return
@@ -70,7 +72,9 @@ def build_oversize_entry(path: str, current_value: int, existing: Optional[Dict[
     return merged
 
 
-def build_complexity_entry(path: str, symbol: str, current_value: int, existing: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def build_complexity_entry(
+    path: str, symbol: str, current_value: int, existing: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
     base = {
         "id": f"complexity:{slugify(path)}-{slugify(symbol)}",
         "path": path,
@@ -118,7 +122,9 @@ def build_silent_entry(entry: Dict[str, Any], source: str, existing: Optional[Di
     return merged
 
 
-def remove_entries_by_predicate(entries: Sequence[Dict[str, Any]], predicate: Callable[[Dict[str, Any]], bool]) -> List[Dict[str, Any]]:
+def remove_entries_by_predicate(
+    entries: Sequence[Dict[str, Any]], predicate: Callable[[Dict[str, Any]], bool]
+) -> List[Dict[str, Any]]:
     return [entry for entry in entries if not predicate(entry)]
 
 

@@ -100,7 +100,10 @@ class RoutePlan:
         """The part's route columns the plan writes: its text and parsed flag, when rewriting is enabled and either differs."""
         if self.synonymous and not self.rewrite_synonymous_raw:
             return {}
-        if self.part is None or (self.part["route_raw"], self.part["route_parsed"]) == (self.preview["route_raw"], "yes"):
+        if self.part is None or (self.part["route_raw"], self.part["route_parsed"]) == (
+            self.preview["route_raw"],
+            "yes",
+        ):
             return {}
         return {"route_raw": self.preview["route_raw"], "route_parsed": "yes"}
 
@@ -112,8 +115,15 @@ class RoutePlan:
         return {"operations": self.preview["operations"], "diagnostics": self.preview["diagnostics"]}
 
 
-def plan_route(parser: ProcessRoutePreviewService, request: Optional[ProcessRoutePreviewInput], *, part: Optional[Row],
-               operations: List[Row], groups: List[Row], rewrite_synonymous_raw: bool = True) -> RoutePlan:
+def plan_route(
+    parser: ProcessRoutePreviewService,
+    request: Optional[ProcessRoutePreviewInput],
+    *,
+    part: Optional[Row],
+    operations: List[Row],
+    groups: List[Row],
+    rewrite_synonymous_raw: bool = True,
+) -> RoutePlan:
     """The plan of the route ``request`` that ``parser`` reads, against ``part``'s checked template: its
     ``operations``, active and deleted, and its external ``groups``. A part the route file creates has neither, and
     ``part`` is ``None``. Callers with a verified already-parsed part and non-empty active operations pass ``request=None``
@@ -212,10 +222,13 @@ def _decide(routed, stored, op_type_refs) -> Tuple[Decision, ...]:
     deleted, by sequence (``_action``), in route order, then the removal of each active operation at none of its
     sequences. A route that repeats a sequence, which cannot be confirmed, decides each operation it names there."""
     named = {row["sequence"] for row in routed}
-    decisions: List[Decision] = [(row["sequence"], _action(row, stored.get(row["sequence"]), op_type_refs),
-                                  stored.get(row["sequence"]), row) for row in routed]
-    decisions.extend((seq, "remove", old, None) for seq, old in stored.items()
-                     if old["status"] == "active" and seq not in named)
+    decisions: List[Decision] = [
+        (row["sequence"], _action(row, stored.get(row["sequence"]), op_type_refs), stored.get(row["sequence"]), row)
+        for row in routed
+    ]
+    decisions.extend(
+        (seq, "remove", old, None) for seq, old in stored.items() if old["status"] == "active" and seq not in named
+    )
     return tuple(decisions)
 
 
@@ -242,8 +255,10 @@ def _report_operation_issues(routed, diagnostics):
         if diagnostic["severity"] == "error" and "sequence" in diagnostic:
             errors[diagnostic["sequence"]].append({"code": diagnostic["code"], "message": diagnostic["message"]})
     for row in routed:
-        diagnostics.extend(route_diagnostic(issue["code"], issue["message"], severity="warning", sequence=row["sequence"])
-                           for issue in row["issues"])
+        diagnostics.extend(
+            route_diagnostic(issue["code"], issue["message"], severity="warning", sequence=row["sequence"])
+            for issue in row["issues"]
+        )
         row["issues"].extend(errors[row["sequence"]])
 
 
@@ -274,8 +289,15 @@ def _explain_segments(operations, segments):
     for row in operations:
         if row["sequence"] in merged:
             sequences, total_us = merged[row["sequence"]]
-            row["basis"] += ("保存后将归入外协段 " + str(sequences[0]) + " 至 " + str(sequences[-1]) + "，按统一周期 "
-                             + number_text(us_to_days(total_us)) + " 天计算一次。")
+            row["basis"] += (
+                "保存后将归入外协段 "
+                + str(sequences[0])
+                + " 至 "
+                + str(sequences[-1])
+                + "，按统一周期 "
+                + number_text(us_to_days(total_us))
+                + " 天计算一次。"
+            )
 
 
 def _plan_operations(parser: ProcessRoutePreviewService, decisions, discarded, confirmable) -> List[Step]:
@@ -310,23 +332,31 @@ def _suggested(row, facts) -> Row:
     which only an outsourced op type has, is looked up in the outsourcing catalogs, and its default cycle is the
     operation's own (``ProcessRoutePreviewService.suggest_supplier`` shows the same value)."""
     supplier_id = None if row["supplier_ref"] is None else facts.outsourcing.supplier_keys[row["supplier_ref"]]
-    return {"op_type_name": row["op_type_name"], "source": row["source_suggestion"],
-            "op_type_id": None if row["op_type_ref"] is None else facts.op_type_keys[row["op_type_ref"]],
-            "supplier_id": supplier_id,
-            "ext_us": None if supplier_id is None else facts.outsourcing.suppliers[supplier_id]["default_ext_us"]}
+    return {
+        "op_type_name": row["op_type_name"],
+        "source": row["source_suggestion"],
+        "op_type_id": None if row["op_type_ref"] is None else facts.op_type_keys[row["op_type_ref"]],
+        "supplier_id": supplier_id,
+        "ext_us": None if supplier_id is None else facts.outsourcing.suppliers[supplier_id]["default_ext_us"],
+    }
 
 
 def _bind_unbound(row, confirmable):
     if confirmable:
         message = "已自动匹配已登记同名工种，保存后将补齐工种、归属及可用默认外协信息。"
     else:
-        message = "已匹配到已登记同名工种；路线还有错误，本次不会补绑。改好保存后，才会补齐工种、归属及可用默认外协信息。"
+        message = (
+            "已匹配到已登记同名工种；路线还有错误，本次不会补绑。改好保存后，才会补齐工种、归属及可用默认外协信息。"
+        )
     row["basis"] = message + row["basis"]
 
 
 def _rebind(row, old, confirmable):
-    cleared = [label + " " + str(us_to_hours(old[column])) + " 小时" for column, label in
-               (("setup_us", "换型工时"), ("unit_us", "单件工时")) if old[column] is not None]
+    cleared = [
+        label + " " + str(us_to_hours(old[column])) + " 小时"
+        for column, label in (("setup_us", "换型工时"), ("unit_us", "单件工时"))
+        if old[column] is not None
+    ]
     was_unbound = old["op_type_id"] is None
     if confirmable:
         message = (
@@ -363,10 +393,14 @@ def _retain(row, old, facts, discarded):
     supplier_ref, supplier = facts.supplier(old["supplier_id"])
     group_id = old["ext_group_id"]
     kept = None if group_id is None or group_id in discarded else facts.groups_by_id[group_id]
-    row.update(op_type_ref=None if old["op_type_id"] is None else facts.op_type_refs[old["op_type_id"]],
-               source_suggestion=old["source"], supplier_ref=supplier_ref,
-               supplier_label=None if supplier is None else supplier["name"],
-               issues=source_issue_rows(facts.source_issues(old, kept)), pending=facts.availability.pending(old))
+    row.update(
+        op_type_ref=None if old["op_type_id"] is None else facts.op_type_refs[old["op_type_id"]],
+        source_suggestion=old["source"],
+        supplier_ref=supplier_ref,
+        supplier_label=None if supplier is None else supplier["name"],
+        issues=source_issue_rows(facts.source_issues(old, kept)),
+        pending=facts.availability.pending(old),
+    )
     type_name = "未选择" if old["op_type_id"] is None else facts.op_type_rows[old["op_type_id"]]["name"]
     row["basis"] = "保留原工序已选的实际工种“" + type_name + "”、归属、供应商和工时；本次没有重新套用默认值。"
     group = None if kept is None else facts.group_projection(group_id)
@@ -375,8 +409,13 @@ def _retain(row, old, facts, discarded):
         # project_external_days 只在 group 非空时返回 group 周期。
         merged = cast(Row, group)
         row["external_days"] = merged["total_days"]
-        row["basis"] += ("按外协段 " + str(merged["start_sequence"]) + " 至 " + str(merged["end_sequence"])
-                         + " 的统一周期计算一次；原逐序周期不参与排产。")
+        row["basis"] += (
+            "按外协段 "
+            + str(merged["start_sequence"])
+            + " 至 "
+            + str(merged["end_sequence"])
+            + " 的统一周期计算一次；原逐序周期不参与排产。"
+        )
     else:
         row["external_days"] = days
         if group_id in discarded:
@@ -397,16 +436,18 @@ def apply_route_plan(conn, part_no, plan: RoutePlan, *, part_fields: Row) -> boo
             continue
         stored = plan.stored[seq]
         if action == "replace":
-            repo.update_fields_by_id(stored["id"], {
-                **values, "status": "active", "setup_us": None, "unit_us": None})
+            repo.update_fields_by_id(stored["id"], {**values, "status": "active", "setup_us": None, "unit_us": None})
             ids[seq] = stored["id"]
         elif action == "bind_unbound":
-            repo.update_fields_by_id(stored["id"], {
-                "op_type_id": values["op_type_id"],
-                "source": values["source"],
-                "supplier_id": values["supplier_id"],
-                "ext_us": values["ext_us"],
-            })
+            repo.update_fields_by_id(
+                stored["id"],
+                {
+                    "op_type_id": values["op_type_id"],
+                    "source": values["source"],
+                    "supplier_id": values["supplier_id"],
+                    "ext_us": values["ext_us"],
+                },
+            )
         elif action == "restore":
             repo.restore_with_op_type_name(stored["id"], values["op_type_name"])
         elif action == "rename_text":
@@ -429,16 +470,24 @@ def route_review(part_ref, plan: RoutePlan) -> Row:
     """The form's route preview of ``plan``: the parsed route with its planned choices, its changes against the
     active operations, the template it replaces and the groups it discards."""
     preview = plan.preview
-    changes: Dict[str, List[int]] = {"added": [], "removed": [], "retained": [], "text_corrected": [],
-                                     "same_sequence_changed": []}
+    changes: Dict[str, List[int]] = {
+        "added": [],
+        "removed": [],
+        "retained": [],
+        "text_corrected": [],
+        "same_sequence_changed": [],
+    }
     for seq, change, _before, _operation in plan.differences:
         changes["same_sequence_changed" if change == "changed" else change].append(seq)
     active = sum(row["status"] == "active" for row in plan.stored.values())
     return {
         **preview,
         "part_ref": part_ref,
-        "baseline": {"operation_count": active, "external_group_count": len(plan.groups),
-                     "has_published_template": bool(active)},
+        "baseline": {
+            "operation_count": active,
+            "external_group_count": len(plan.groups),
+            "has_published_template": bool(active),
+        },
         "changes": changes,
         "write_context": None,
         "affected_groups": project_affected_groups(plan),
@@ -449,8 +498,11 @@ def route_ticket(scope: ProcessFactScope, plan: RoutePlan, route_input) -> Row:
     """What a form route ticket binds, built the same way when the preview issues it and when the confirmation,
     having planned again under its write lock, checks it: the part's closure with the dictionary rows the plan read
     (``route_references``), the plan's own reading of the route (``RoutePlan.binding``) and the route input."""
-    return {"state": scope.state_fingerprint(shared_dictionaries=route_references(plan.facts, (plan,))),
-            "plan": plan.binding, "input": route_input}
+    return {
+        "state": scope.state_fingerprint(shared_dictionaries=route_references(plan.facts, (plan,))),
+        "plan": plan.binding,
+        "input": route_input,
+    }
 
 
 def route_references(facts: ProcessRouteFacts, plans: Iterable[RoutePlan]) -> Row:
@@ -474,14 +526,25 @@ def route_references(facts: ProcessRouteFacts, plans: Iterable[RoutePlan]) -> Ro
                 op_types.add(facts.op_type_keys[row["op_type_ref"]])
             if row["sequence"] not in outsourcing_reads and row["supplier_ref"] is not None:
                 displayed.add(facts.outsourcing.supplier_keys[row["supplier_ref"]])
-    bound = {"OpTypes": _bound_rows(facts.op_types, "op_type_id", op_types), "WorkbenchOpTypePolicies": [],
-             "Suppliers": [], "WorkbenchSupplierProfiles": [], "WorkbenchSupplierOpTypes": []}
+    bound = {
+        "OpTypes": _bound_rows(facts.op_types, "op_type_id", op_types),
+        "WorkbenchOpTypePolicies": [],
+        "Suppliers": [],
+        "WorkbenchSupplierProfiles": [],
+        "WorkbenchSupplierOpTypes": [],
+    }
     identities = [{"ref": facts.op_type_refs[key], "kind": "op_type", "entity_key": key} for key in op_types]
     if outsourced or displayed:
         outsourcing = facts.outsourcing
         references = outsourcing.references
-        capabilities = sorted((row for row in references["WorkbenchSupplierOpTypes"] if row["op_type_id"] in outsourced),
-                              key=lambda row: (row["supplier_id"], row["op_type_id"])) if outsourced else []
+        capabilities = (
+            sorted(
+                (row for row in references["WorkbenchSupplierOpTypes"] if row["op_type_id"] in outsourced),
+                key=lambda row: (row["supplier_id"], row["op_type_id"]),
+            )
+            if outsourced
+            else []
+        )
         capable = {row["supplier_id"] for row in capabilities}
         supplier_rows = _bound_rows(references["Suppliers"], "supplier_id", capable | displayed)
         active_capable = {
@@ -499,14 +562,20 @@ def route_references(facts: ProcessRouteFacts, plans: Iterable[RoutePlan]) -> Ro
                 bound_suppliers.append(entry)
             else:
                 bound_suppliers.append({"supplier_id": supplier_id, "name": row["name"]})
-        bound.update({
-            "WorkbenchOpTypePolicies": _bound_rows(references["WorkbenchOpTypePolicies"], "op_type_id", policies),
-            "Suppliers": bound_suppliers,
-            "WorkbenchSupplierProfiles": _bound_rows(references["WorkbenchSupplierProfiles"], "supplier_id", active_capable),
-            "WorkbenchSupplierOpTypes": capabilities,
-        })
-        identities.extend({"ref": outsourcing.supplier_refs[key], "kind": "supplier", "entity_key": key}
-                          for key in active_capable | displayed)
+        bound.update(
+            {
+                "WorkbenchOpTypePolicies": _bound_rows(references["WorkbenchOpTypePolicies"], "op_type_id", policies),
+                "Suppliers": bound_suppliers,
+                "WorkbenchSupplierProfiles": _bound_rows(
+                    references["WorkbenchSupplierProfiles"], "supplier_id", active_capable
+                ),
+                "WorkbenchSupplierOpTypes": capabilities,
+            }
+        )
+        identities.extend(
+            {"ref": outsourcing.supplier_refs[key], "kind": "supplier", "entity_key": key}
+            for key in active_capable | displayed
+        )
     bound["identities"] = sorted(identities, key=lambda item: item["ref"])
     return bound
 

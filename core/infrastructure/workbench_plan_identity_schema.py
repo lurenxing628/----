@@ -24,11 +24,10 @@ def plan_identity_objects() -> Dict[str, str]:
         "WorkbenchPlanSourceRefs": f"""CREATE TABLE WorkbenchPlanSourceRefs (
         ref {_REF},
         source_key TEXT NOT NULL,
-        active INTEGER NOT NULL DEFAULT 1 {flag_check('active')}
+        active INTEGER NOT NULL DEFAULT 1 {flag_check("active")}
     )""",
         "idx_wb_plan_source_key": (
-            "CREATE UNIQUE INDEX idx_wb_plan_source_key "
-            "ON WorkbenchPlanSourceRefs(source_key) WHERE active = 1"
+            "CREATE UNIQUE INDEX idx_wb_plan_source_key ON WorkbenchPlanSourceRefs(source_key) WHERE active = 1"
         ),
         "wb_plan_operation_insert": (
             'CREATE TRIGGER wb_plan_operation_insert AFTER INSERT ON "BatchOperations" BEGIN '

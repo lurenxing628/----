@@ -22,8 +22,11 @@ _TTL_SECONDS = 15 * 60
 def subject_command_body(subject: str) -> Dict[str, Any]:
     """An ordinary edit command; every rejection names the subject that was not saved."""
     unreadable = f"提交的内容格式不正确，{subject}还没有保存。请刷新页面后重新填写。"
-    texts = BodyTexts(transport=unreadable, malformed=unreadable,
-                      incomplete=f"提交的内容不完整或有多余项，{subject}还没有保存。请刷新页面后重新填写。")
+    texts = BodyTexts(
+        transport=unreadable,
+        malformed=unreadable,
+        incomplete=f"提交的内容不完整或有多余项，{subject}还没有保存。请刷新页面后重新填写。",
+    )
     return command_body(texts, stale=f"本页数据已过期，{subject}还没有保存。请点「刷新资料」后重新填写。")
 
 
@@ -88,15 +91,22 @@ class AdmittedPreviewToken:
 class WriteContextFactory:
     """A single context or a batch of subjects bound to one canonical snapshot."""
 
-    def __call__(self, subject_ref: str, actions: Iterable[str], snapshot: Any, *,
-                 max_expires_at: Optional[float] = None, admitted_payload: Any = None) -> Dict[str, Any]:
+    def __call__(
+        self,
+        subject_ref: str,
+        actions: Iterable[str],
+        snapshot: Any,
+        *,
+        max_expires_at: Optional[float] = None,
+        admitted_payload: Any = None,
+    ) -> Dict[str, Any]:
         return self.for_snapshot(snapshot, max_expires_at=max_expires_at, admitted_payload=admitted_payload)(
             subject_ref, actions
         )
 
-    def for_snapshot(self, snapshot: Any, *,
-                     max_expires_at: Optional[float] = None,
-                     admitted_payload: Any = None) -> Callable[[str, Iterable[str]], Dict[str, Any]]:
+    def for_snapshot(
+        self, snapshot: Any, *, max_expires_at: Optional[float] = None, admitted_payload: Any = None
+    ) -> Callable[[str, Iterable[str]], Dict[str, Any]]:
         """The actual page/operation owns this issuer; rows supply only small keys."""
         if isinstance(snapshot, StagedWriteSnapshot):
             facts = fact_value(snapshot.full_snapshot)
@@ -115,8 +125,12 @@ class WriteContextFactory:
                 )
             except ValidationError as exc:
                 raise WorkbenchCommandRejected("snapshot_stale", messages.STALE) from exc
-            return {"write_token": token, "expires_at": datetime.fromtimestamp(expiry).isoformat(timespec="seconds"),
-                    "capabilities": {action: True for action in actions_value}, "blocked_reasons": []}
+            return {
+                "write_token": token,
+                "expires_at": datetime.fromtimestamp(expiry).isoformat(timespec="seconds"),
+                "capabilities": {action: True for action in actions_value},
+                "blocked_reasons": [],
+            }
 
         return issue
 
@@ -169,8 +183,12 @@ def preview_write_context(preview_ref: str, expires_at: str, actions: Iterable[s
     Confirmation resolves that registry and rebuilds current business facts;
     issuing another token for the same preview adds no independent state.
     """
-    return {"write_token": preview_ref, "expires_at": expires_at,
-            "capabilities": {action: True for action in actions}, "blocked_reasons": []}
+    return {
+        "write_token": preview_ref,
+        "expires_at": expires_at,
+        "capabilities": {action: True for action in actions},
+        "blocked_reasons": [],
+    }
 
 
 def validate_preview_confirmation(write_token: str, preview_ref: str) -> None:

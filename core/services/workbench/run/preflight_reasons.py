@@ -52,9 +52,7 @@ def reported_dispositions(
     if not reported_ops:
         return {}
     resource_refs = {
-        ref
-        for op in reported_ops
-        for ref in projection_resource_refs(projections[facts.operation_refs[op["id"]]])
+        ref for op in reported_ops for ref in projection_resource_refs(projections[facts.operation_refs[op["id"]]])
     }
     resources = (
         {item["ref"]: item for item in facts.ledger.reader.resources(facts.ledger, resource_refs)}
@@ -65,16 +63,19 @@ def reported_dispositions(
     for op in reported_ops:
         plan_row = plan_rows.get(op["id"])
         # 唯一处置入口只对没有报工的工序不归约（返回 None），这里的工序都已有报工。
-        result[op["id"]] = cast(Dict[str, Any], cached_ledger_fact_changes(
-            facts.ledger,
-            projections[facts.operation_refs[op["id"]]],
-            resources,
-            source=op["source"],
-            setup_us=op["setup_us"],
-            unit_us=op["unit_us"],
-            planned_end=None if plan_row is None else us_to_datetime(plan_row["end_us"]),
-            evaluated_at=evaluated_at,
-        ))
+        result[op["id"]] = cast(
+            Dict[str, Any],
+            cached_ledger_fact_changes(
+                facts.ledger,
+                projections[facts.operation_refs[op["id"]]],
+                resources,
+                source=op["source"],
+                setup_us=op["setup_us"],
+                unit_us=op["unit_us"],
+                planned_end=None if plan_row is None else us_to_datetime(plan_row["end_us"]),
+                evaluated_at=evaluated_at,
+            ),
+        )
     return result
 
 
@@ -118,7 +119,10 @@ class OutsideExecution(NamedTuple):
 
 
 def outside_execution(
-    facts: LivePreflightFacts, ledger_changes_by_op: Mapping[int, Mapping[str, Any]], *, since,
+    facts: LivePreflightFacts,
+    ledger_changes_by_op: Mapping[int, Mapping[str, Any]],
+    *,
+    since,
 ) -> OutsideExecution:
     """按算出的读取下界 ``since`` 扫一次范围外已完工实际占用；所选未结案的台账已完工工序（``reported_dispositions``，含
     重排处置未证的确认完工）是种子，不当范围外占用。"""
@@ -147,12 +151,18 @@ def _admission_blocker(kind: int, op_types: Mapping[str, Any], op_type_id: str) 
     else:
         assert kind == wire_codec.PF_ADMIT_NO_OPERATOR_COMBINATION, kind
         code, target_kind = AUTO_ASSIGN_NO_OPERATOR_COMBINATION, "operator"
-        message = f"工种「{ot_name}」没有具备资格且获授权的在岗设备人员组合，自动分配无法排入。请到基础资料 → 人员维护。"
-    return code, message, {
-        "op_type_code": op_type["op_type_id"],
-        "op_type_name": ot_name,
-        "maintenance_target": {"view": "process", "source": "production", "kind": target_kind},
-    }
+        message = (
+            f"工种「{ot_name}」没有具备资格且获授权的在岗设备人员组合，自动分配无法排入。请到基础资料 → 人员维护。"
+        )
+    return (
+        code,
+        message,
+        {
+            "op_type_code": op_type["op_type_id"],
+            "op_type_name": ot_name,
+            "maintenance_target": {"view": "process", "source": "production", "kind": target_kind},
+        },
+    )
 
 
 def resource_admission_reasons(rows, ops, response: PreflightResponse, checks) -> List[Dict[str, Any]]:
@@ -167,14 +177,21 @@ def resource_admission_reasons(rows, ops, response: PreflightResponse, checks) -
             previous = rows[item.related_idx]
             row["issues"].append(predecessor_excluded_issue(previous["operation_ref"], previous["sequence"]))
             continue
-        code, message, extra = _admission_blocker(item.kind, checks.catalogs["op_type"], ops[item.row_idx]["op_type_id"])
+        code, message, extra = _admission_blocker(
+            item.kind, checks.catalogs["op_type"], ops[item.row_idx]["op_type_id"]
+        )
         row["issues"].append(issue(code, message, **extra))
-        blockers.append(issue(
-            code, message,
-            operation_ref=row["operation_ref"], operation_code=row["operation_code"],
-            batch_ref=row["batch_ref"], batch_id=row["batch_id"],
-            **extra,
-        ))
+        blockers.append(
+            issue(
+                code,
+                message,
+                operation_ref=row["operation_ref"],
+                operation_code=row["operation_code"],
+                batch_ref=row["batch_ref"],
+                batch_id=row["batch_id"],
+                **extra,
+            )
+        )
     for row, state in zip(rows, response.row_states):
         row["status"] = STATUS_NAMES[state.status]
     return blockers
@@ -237,36 +254,71 @@ def evaluate_rows(
     op_index = {row["op_id"]: idx for idx, row in enumerate(rows)}
     ref_index = {row["operation_ref"]: idx for idx, row in enumerate(rows)}
     seeds = RetainedSeedCheck(
-        checks, held_obj.seed_results, ops_by_id=ops_by_id, batches_by_id=batches_by_id,
-        seed_facts_by_op=seed_facts_by_op, cycles=cycles, hold_window=held_obj.freeze.hold_window, start=dates.start,
+        checks,
+        held_obj.seed_results,
+        ops_by_id=ops_by_id,
+        batches_by_id=batches_by_id,
+        seed_facts_by_op=seed_facts_by_op,
+        cycles=cycles,
+        hold_window=held_obj.freeze.hold_window,
+        start=dates.start,
     )
     history = has_planned_segments(ledger_changes_by_op, held_obj.seed_results)
     execution_machines, execution_operators = execution_resources(
-        ledger_changes_by_op, outside.occupancies, history=history,
+        ledger_changes_by_op,
+        outside.occupancies,
+        history=history,
     )
     frame = PreflightFrame(
-        wire_codec.PREFLIGHT_MODE_EVALUATE, checks.catalogs,
-        machines={*(op["machine_id"] for op in ops if op["machine_id"] is not None), *seeds.machines,
-                  *execution_machines, *outside.unproven_machines},
-        operators={*(op["operator_id"] for op in ops if op["operator_id"] is not None), *seeds.operators,
-                   *execution_operators, *outside.unproven_operators},
+        wire_codec.PREFLIGHT_MODE_EVALUATE,
+        checks.catalogs,
+        machines={
+            *(op["machine_id"] for op in ops if op["machine_id"] is not None),
+            *seeds.machines,
+            *execution_machines,
+            *outside.unproven_machines,
+        },
+        operators={
+            *(op["operator_id"] for op in ops if op["operator_id"] is not None),
+            *seeds.operators,
+            *execution_operators,
+            *outside.unproven_operators,
+        },
         work_types={op["op_type_id"] for op in ops if op["op_type_id"] is not None},
     )
     pf_ops = [
-        PfOp(row["op_id"], row["sequence"], row["operation_ref"], row["batch_id"], groups.get(row["op_id"]),
-             tuple(ref_index[ref] for ref in row["predecessor_refs"]))
+        PfOp(
+            row["op_id"],
+            row["sequence"],
+            row["operation_ref"],
+            row["batch_id"],
+            groups.get(row["op_id"]),
+            tuple(ref_index[ref] for ref in row["predecessor_refs"]),
+        )
         for row in rows
     ]
     chain = chain_rows(
-        frame, rows, pf_ops, ops_by_id=ops_by_id, batches_by_id=batches_by_id, checks=checks, settings=settings,
-        start=dates.start, ready_dates_by_batch=ready_dates_by_batch, capacity=evaluate_capacity,
-        ledger_changes_by_op=ledger_changes_by_op, cycles=cycles, seed_op_ids=seed_op_ids,
+        frame,
+        rows,
+        pf_ops,
+        ops_by_id=ops_by_id,
+        batches_by_id=batches_by_id,
+        checks=checks,
+        settings=settings,
+        start=dates.start,
+        ready_dates_by_batch=ready_dates_by_batch,
+        capacity=evaluate_capacity,
+        ledger_changes_by_op=ledger_changes_by_op,
+        cycles=cycles,
+        seed_op_ids=seed_op_ids,
     )
     execution = execution_fields(frame, op_index, ledger_changes_by_op, outside.occupancies, history=history)
     window_start_us = datetime_to_us(dates.start)
     pf_seeds = seeds.rows(frame, op_index, window_start_us=window_start_us)
     response = frame.run(
-        facts, checks, qualified=any(row["source"] == "internal" for row in rows),
+        facts,
+        checks,
+        qualified=any(row["source"] == "internal" for row in rows),
         window_start_us=window_start_us,
         window_end_excl_us=datetime_to_us(dates.end_exclusive) if evaluate_capacity else 0,
         auto_assign=settings["missing_resource_policy"] == "auto_assign",
@@ -280,4 +332,3 @@ def evaluate_rows(
         **frame.unproven_fields(outside.unproven_machines, outside.unproven_operators),
     )
     return PreflightVerdict(frame, ops, op_index, chain, seeds, response)
-

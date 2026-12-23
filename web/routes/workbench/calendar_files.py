@@ -4,7 +4,6 @@
 区间的读快照要现算（`range_snapshot`），月视图的快照绑的是一个月，覆盖不了任意区间。
 """
 
-
 from flask import current_app, g, request
 
 from core.infrastructure.transaction import TransactionManager
@@ -82,14 +81,18 @@ def _operator_refs(kind, body):
     if scope is None:
         return {}
     if kind != OPERATOR_KIND or not keys_conform(scope, ("operator_refs",)):
-        raise WorkbenchCommandRejected("invalid_input", "导出范围里有不支持的项，没有开始下载。请刷新页面后重新点「导出」。", 400)
+        raise WorkbenchCommandRejected(
+            "invalid_input", "导出范围里有不支持的项，没有开始下载。请刷新页面后重新点「导出」。", 400
+        )
     return {"selected_refs": resource_refs(scope["operator_refs"], allow_empty=True)}
 
 
 def _range_input(body):
     value = body["range"]
     if not keys_conform(value, ("start_date", "end_date")) or any(type(value[key]) is not str for key in value):
-        raise WorkbenchCommandRejected("invalid_input", "请选好开始和结束日期，没有开始下载。选好后重新点「导出」。", 400)
+        raise WorkbenchCommandRejected(
+            "invalid_input", "请选好开始和结束日期，没有开始下载。选好后重新点「导出」。", 400
+        )
     check_range(value["start_date"], value["end_date"])
     return value["start_date"], value["end_date"]
 
@@ -111,7 +114,9 @@ def calendar_import_preview(kind):
 def calendar_import_prune(kind):
     calendar_kind(kind)
     as_of = current_snapshot_time()
-    return _import_response(kind, prune_import_preview(PREVIEW_SCOPE, kind + ".import", _service(kind).preview_source), as_of)
+    return _import_response(
+        kind, prune_import_preview(PREVIEW_SCOPE, kind + ".import", _service(kind).preview_source), as_of
+    )
 
 
 @read_endpoint
@@ -131,8 +136,12 @@ def calendar_import_confirm(kind):
         context_ref=ref,
         normalized_input={"preview_ref": ref},
         admit_ticket=lambda: admit_action_preview(
-            PREVIEW_SCOPE, ref, operation, body["write_token"],
-            expired_message=EXPIRED_MESSAGE, mismatch_message=IMPORT_MISMATCH_MESSAGE,
+            PREVIEW_SCOPE,
+            ref,
+            operation,
+            body["write_token"],
+            expired_message=EXPIRED_MESSAGE,
+            mismatch_message=IMPORT_MISMATCH_MESSAGE,
         ),
         prefetch=lambda ticket: service.prepare_confirm(ticket.value),
         confirm_in_lock=lambda ticket, _facts_changed: ticket.confirm_live(),
@@ -171,8 +180,10 @@ def calendar_export_preview(kind):
         # 凭据只记读票编号：读票由这次预检签发，或已核过它的范围；下载凭原读票解析到期并核事实。
         document = {"arguments": arguments, "snapshot_ref": snapshot["snapshot_ref"], "row_count": count}
         ref, expires_at = retain_export(kind, document, None, key=(document["snapshot_ref"], content_text(arguments)))
-    return query_success({"export_ref": ref, "expires_at": expires_at, "range": arguments,
-                          "row_count": count, "formats": FILE_FORMATS}, snapshot)
+    return query_success(
+        {"export_ref": ref, "expires_at": expires_at, "range": arguments, "row_count": count, "formats": FILE_FORMATS},
+        snapshot,
+    )
 
 
 @read_endpoint

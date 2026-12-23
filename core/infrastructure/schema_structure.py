@@ -36,8 +36,7 @@ class SchemaStructure:
     def __init__(self, conn) -> None:
         self.conn = conn
         self.objects_by_key: Dict[Tuple[str, str], Optional[str]] = {
-            (obj_type, name): sql
-            for obj_type, name, sql in conn.execute("SELECT type, name, sql FROM sqlite_master")
+            (obj_type, name): sql for obj_type, name, sql in conn.execute("SELECT type, name, sql FROM sqlite_master")
         }
 
     def user_object_keys(self) -> FrozenSet[Tuple[str, str]]:

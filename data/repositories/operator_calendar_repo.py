@@ -23,9 +23,20 @@ class OperatorCalendarRepository(BaseRepository):
               remark=excluded.remark,
               periods_json=excluded.periods_json
             """,
-            ((c.operator_id, c.date, c.day_type, c.efficiency_bp, c.allow_normal, c.allow_urgent, c.remark, c.periods_json) for c in calendars),
+            (
+                (
+                    c.operator_id,
+                    c.date,
+                    c.day_type,
+                    c.efficiency_bp,
+                    c.allow_normal,
+                    c.allow_urgent,
+                    c.remark,
+                    c.periods_json,
+                )
+                for c in calendars
+            ),
         )
 
     def delete_many(self, keys) -> None:
         self.executemany("DELETE FROM OperatorCalendar WHERE operator_id = ? AND date = ?", keys)
-

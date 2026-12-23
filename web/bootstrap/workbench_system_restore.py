@@ -77,11 +77,13 @@ class WorkbenchSystemRestoreHost(SystemRestoreHost):
         self.timeout = float(app.config.get("WORKBENCH_SYSTEM_RESTORE_DRAIN_TIMEOUT", 30))
         if not math.isfinite(self.timeout) or self.timeout <= 0:
             raise ValueError("Restore drain timeout must be finite and positive")
-        if (not isinstance(self.gate, WorkbenchRequestLifecycle)
-                or not isinstance(runtime, WorkbenchRunRuntime)
-                or runtime.app is not app
-                or runtime.db_path != self.db_path
-                or not isinstance(runtime.proof, RunRuntimeLockProof)):
+        if (
+            not isinstance(self.gate, WorkbenchRequestLifecycle)
+            or not isinstance(runtime, WorkbenchRunRuntime)
+            or runtime.app is not app
+            or runtime.db_path != self.db_path
+            or not isinstance(runtime.proof, RunRuntimeLockProof)
+        ):
             raise RunRuntimeOwnershipError("Restore host ownership/configuration is missing or changed")
         self.verify()
         if not runtime.ready or self.gate.status["state"] != "accepting":
@@ -94,12 +96,16 @@ class WorkbenchSystemRestoreHost(SystemRestoreHost):
         return self._status()
 
     def _status_payload_locked(self, *, operations_available: bool):
-        return {"state": self._state, "job_ref": self._job_ref,
-                "restart_required": self._state != "ready", "automatic_resume": False,
-                "operations_available": operations_available,
-                "result_source": "external_maintenance_journal",
-                "references": "reload_from_database_after_process_restart",
-                "receipt_policy": "file_results_from_journal_database_receipts_from_current_database"}
+        return {
+            "state": self._state,
+            "job_ref": self._job_ref,
+            "restart_required": self._state != "ready",
+            "automatic_resume": False,
+            "operations_available": operations_available,
+            "result_source": "external_maintenance_journal",
+            "references": "reload_from_database_after_process_restart",
+            "receipt_policy": "file_results_from_journal_database_receipts_from_current_database",
+        }
 
     def _static_status_locked(self):
         return self._status_payload_locked(operations_available=False)
@@ -192,7 +198,9 @@ class WorkbenchSystemRestoreHost(SystemRestoreHost):
         with self._write_journal_gate():
             with self._lock:
                 if not self._accepting():
-                    raise WorkbenchCommandRejected("maintenance_active", "本软件已停止维护，请先查询原操作结果并重启。", 503)
+                    raise WorkbenchCommandRejected(
+                        "maintenance_active", "本软件已停止维护，请先查询原操作结果并重启。", 503
+                    )
             with maintenance_window(self.db_path, logger=self.app.logger, action="automatic_maintenance"):
                 try:
                     SystemMaintenanceJournal(self.journal_dir, self.db_path).admission()
@@ -207,7 +215,9 @@ class WorkbenchSystemRestoreHost(SystemRestoreHost):
         with self._write_journal_gate():
             with self._lock:
                 if not self._accepting():
-                    raise MaintenanceAdmissionRejected("maintenance_active", "本软件已停止普通维护，请先查询结果并重启。")
+                    raise MaintenanceAdmissionRejected(
+                        "maintenance_active", "本软件已停止普通维护，请先查询结果并重启。"
+                    )
             marked = [False]
             accepted_job = [None]
 
@@ -245,7 +255,9 @@ class WorkbenchSystemRestoreHost(SystemRestoreHost):
         self.verify()
         conn = g.get("db")
         if conn is None or conn.in_transaction:
-            raise MaintenanceAdmissionRejected("maintenance_active", "还有没结束的数据库操作，恢复没有执行。请稍后重新点「恢复」。")
+            raise MaintenanceAdmissionRejected(
+                "maintenance_active", "还有没结束的数据库操作，恢复没有执行。请稍后重新点「恢复」。"
+            )
         row, admitted = self._prepare(service, guard, job_ref=job_ref)
         with closing(admitted.connection):
             try:
@@ -263,9 +275,15 @@ class WorkbenchSystemRestoreHost(SystemRestoreHost):
                 with ThreadPoolExecutor(max_workers=1, thread_name_prefix="restore-drain") as pool:
                     pool.submit(self._drain, lease, deadline).result()
             except Exception:
-                self.app.logger.exception("Restore host drain failed before touching database: job_ref=%s", row["job_ref"])
+                self.app.logger.exception(
+                    "Restore host drain failed before touching database: job_ref=%s", row["job_ref"]
+                )
                 return self._record_restore_failure(
-                    service.journal, row, state="failed", code="busy", database_origin="unchanged",
+                    service.journal,
+                    row,
+                    state="failed",
+                    code="busy",
+                    database_origin="unchanged",
                     message="还有没结束的请求或排产任务，恢复没有执行，原数据库没有改动。请重启本软件后再试。",
                     log_message="Restore drain-failure journal write failed: job_ref=%s",
                 )
@@ -274,22 +292,38 @@ class WorkbenchSystemRestoreHost(SystemRestoreHost):
             except Exception:
                 self.app.logger.exception("Restore host stopped after the restore began: job_ref=%s", row["job_ref"])
                 return self._record_restore_failure(
-                    service.journal, row, state="recovery_required", code="host_restore_unconfirmed",
+                    service.journal,
+                    row,
+                    state="recovery_required",
+                    code="host_restore_unconfirmed",
                     database_origin="unconfirmed",
                     message="这次恢复没有得到能确认的最终结果，系统已停下。请不要再操作，留好恢复前的保护副本并联系维护人员。",
                     log_message="Restore fallback recovery_required journal write failed: job_ref=%s",
                 )
 
     def _record_restore_failure(
-        self, journal: SystemMaintenanceJournal, row, *, state: str, code: str, database_origin: str, message: str,
+        self,
+        journal: SystemMaintenanceJournal,
+        row,
+        *,
+        state: str,
+        code: str,
+        database_origin: str,
+        message: str,
         log_message: str,
     ):
         job_ref = row["job_ref"]
         self._stop_unconfirmed(job_ref=job_ref)
         try:
             row = journal.record(
-                row, state=state, now=wall_clock(self.app)(), publish_with=self._publish_restore_result,
-                code=code, database_origin=database_origin, restart_required=True, message=message,
+                row,
+                state=state,
+                now=wall_clock(self.app)(),
+                publish_with=self._publish_restore_result,
+                code=code,
+                database_origin=database_origin,
+                restart_required=True,
+                message=message,
             )
             return journal.public(row)
         except OSError as exc:
@@ -309,9 +343,11 @@ class WorkbenchSystemRestoreHost(SystemRestoreHost):
 
     def verify(self):
         app, runtime, gate = self.app, self.runtime, self.gate
-        if (gate is not lookup_workbench_request_lifecycle(self.db_path)
-                or gate is not app.extensions.get("workbench_request_lifecycle")
-                or runtime is not app.extensions.get("workbench_run_runtime")):
+        if (
+            gate is not lookup_workbench_request_lifecycle(self.db_path)
+            or gate is not app.extensions.get("workbench_request_lifecycle")
+            or runtime is not app.extensions.get("workbench_run_runtime")
+        ):
             raise RunRuntimeOwnershipError("Restore host ownership/configuration is missing or changed")
 
     @contextmanager
@@ -378,7 +414,9 @@ class WorkbenchSystemRestoreHost(SystemRestoreHost):
 
     def _require_accepting(self):
         if not self._accepting():
-            raise MaintenanceWindowError("busy", "本软件正在停止或另有维护在进行，恢复没有执行，原数据库没有改动。请稍后重新点「恢复」。")
+            raise MaintenanceWindowError(
+                "busy", "本软件正在停止或另有维护在进行，恢复没有执行，原数据库没有改动。请稍后重新点「恢复」。"
+            )
 
     def _check_ready(self):
         with self._lock:
@@ -475,6 +513,7 @@ def make_workbench_system_restore_recovery_app(database_path, journal_dir, logge
     the startup journal check raises. It retains its original launcher lock.
     Never remove a record or resume ordinary operation from this application.
     """
+
     def journal_factory():
         return SystemMaintenanceJournal(journal_dir, database_path)
 

@@ -185,17 +185,13 @@ class PlanReadContext:
     def version_frozen_segments(self, version: int) -> Dict[str, Tuple[FrozenSegment, ...]]:
         """这一版全量的冻结历史报工分段（``ScheduleFrozenSegments``），按工序永久编号缓存。"""
         if version not in self._version_frozen_segments:
-            self._version_frozen_segments[version] = group_frozen_segments(
-                self.archive.list_frozen_segments(version)
-            )
+            self._version_frozen_segments[version] = group_frozen_segments(self.archive.list_frozen_segments(version))
         return self._version_frozen_segments[version]
 
     def version_relations(self, version: int) -> Dict[str, List[str]]:
         """这一版冻结的工艺前驱关系（``ScheduleVersionRelations``），同一读作用域按版本只解码一次。"""
         if version not in self._version_relations:
-            self._version_relations[version] = read_stored_json(
-                self.archive.get_version_relations_json(version), dict
-            )
+            self._version_relations[version] = read_stored_json(self.archive.get_version_relations_json(version), dict)
         return self._version_relations[version]
 
     @property

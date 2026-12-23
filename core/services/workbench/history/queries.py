@@ -44,18 +44,25 @@ def _metric_hours(key, item):
 
 def _scope_hours(scope):
     """The scope as published: its demand's whole microseconds (``metrics._scope``) become ``demand_hours`` in place."""
-    return {("demand_hours" if key == "demand_us" else key): (hours_or_none(value) if key == "demand_us" else value)
-            for key, value in scope.items()}
+    return {
+        ("demand_hours" if key == "demand_us" else key): (hours_or_none(value) if key == "demand_us" else value)
+        for key, value in scope.items()
+    }
 
 
 def _entry_hours(item):
     """One projected entry or trend point as published: its preparation metrics and its scope's demand in hours."""
-    return {**item, "metrics": {key: _metric_hours(key, value) for key, value in item["metrics"].items()},
-            "scope": _scope_hours(item["scope"])}
+    return {
+        **item,
+        "metrics": {key: _metric_hours(key, value) for key, value in item["metrics"].items()},
+        "scope": _scope_hours(item["scope"]),
+    }
 
 
 def _deltas_hours(deltas):
-    return {key: public_preparation_delta(delta) if key in _PREPARATION_KEYS else delta for key, delta in deltas.items()}
+    return {
+        key: public_preparation_delta(delta) if key in _PREPARATION_KEYS else delta for key, delta in deltas.items()
+    }
 
 
 def _anchor_descriptor(anchors, reference):
@@ -180,7 +187,9 @@ class _HistoryView:
         selected_descriptor, reference_descriptor, has_pair = self.selected, self.reference, self.has_pair
         deltas = {}
         if self.section is None:
-            conditions = condition_pair(reader, reference_descriptor, selected_descriptor, query, pairs, all_rows=all_rows)
+            conditions = condition_pair(
+                reader, reference_descriptor, selected_descriptor, query, pairs, all_rows=all_rows
+            )
             configurations, objective = configuration_pair(reader, reference_descriptor, selected_descriptor)
             for key in query["metric_keys"]:
                 if has_pair:
@@ -241,25 +250,38 @@ def _read(conn, values, *, all_rows, section=None, export_format=None, bind_snap
     with candidate_read_snapshot(conn):
         totals, state, anchors = read_history_snapshot_context(conn, query, anchor_refs)
         if all_rows and need_entries and totals["filtered"] > MAX_HISTORY_EXPORT_ROWS:
-            reject_history("筛选出的历史超过 " + str(MAX_HISTORY_EXPORT_ROWS) + " 条，没有开始下载。请缩小日期或状态范围后再导出。",
-                           "history_capacity_exceeded", 413)
+            reject_history(
+                "筛选出的历史超过 "
+                + str(MAX_HISTORY_EXPORT_ROWS)
+                + " 条，没有开始下载。请缩小日期或状态范围后再导出。",
+                "history_capacity_exceeded",
+                413,
+            )
         selected_descriptor = _anchor_descriptor(anchors, selected_ref)
         reference_descriptor = _anchor_descriptor(anchors, reference_ref)
         reader = HistoryReader(conn, common_window=common_window)
         anchor_descriptors = (
             (selected_descriptor,)
             if selected_descriptor is not None and reference_descriptor is selected_descriptor
-            else tuple(descriptor for descriptor in (selected_descriptor, reference_descriptor) if descriptor is not None)
+            else tuple(
+                descriptor for descriptor in (selected_descriptor, reference_descriptor) if descriptor is not None
+            )
         )
         state["source_anchors"] = [reader.source_state(descriptor) for descriptor in anchor_descriptors]
         snapshot = bind_snapshot(history_snapshot_scope(query), state)
         page_rows = (
-            read_history_entries_page(conn, query, all_rows=all_rows, decoded_by_ref=anchors)
-            if need_entries
-            else []
+            read_history_entries_page(conn, query, all_rows=all_rows, decoded_by_ref=anchors) if need_entries else []
         )
-        view = _HistoryView(query, section=section, export_format=export_format, all_rows=all_rows, anchors=anchors,
-                            page_rows=page_rows, selected=selected_descriptor, reference=reference_descriptor)
+        view = _HistoryView(
+            query,
+            section=section,
+            export_format=export_format,
+            all_rows=all_rows,
+            anchors=anchors,
+            page_rows=page_rows,
+            selected=selected_descriptor,
+            reference=reference_descriptor,
+        )
         view.materialize(reader)
         reader.seal()
     return view.project(reader, totals), snapshot

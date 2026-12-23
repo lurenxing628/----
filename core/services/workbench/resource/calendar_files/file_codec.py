@@ -78,8 +78,14 @@ def _decode(value, fmt):
 def _parse(number, values, errors, fields, fmt, readonly, codes):
     parsed, issues = {}, []
     if has_extra_columns(values, errors, len(fields)):
-        issues.append({"row": number, "field": "columns", "code": "invalid_input",
-                       "message": "这一行的列数比表头多，多出来的内容没有导入。请删掉多余的列。"})
+        issues.append(
+            {
+                "row": number,
+                "field": "columns",
+                "code": "invalid_input",
+                "message": "这一行的列数比表头多，多出来的内容没有导入。请删掉多余的列。",
+            }
+        )
     for index, field in enumerate(fields):
         value = values[index] if index < len(values) else None
         try:
@@ -105,15 +111,22 @@ def read_calendar_file(kind, content, fmt):
         header = next(source, None)
         if header is None or header[2]:
             raise file_error("文件第一行不是表头，没有导入。请照模板补上表头行。", field="headers")
-        fields = match_headers(header[1], {column["label"]: column["key"] for column in public_columns(kind)},
-                               {key: LABELS[key] for key in REQUIRED[kind]}, error=file_error)
+        fields = match_headers(
+            header[1],
+            {column["label"]: column["key"] for column in public_columns(kind)},
+            {key: LABELS[key] for key in REQUIRED[kind]},
+            error=file_error,
+        )
         rows = []
         for number, values, errors in source:
             if not errors and all(value is None or value == "" for value in values):
                 continue
             if len(rows) == IMPORT_ROW_LIMIT:
-                raise file_error("一次最多导入 " + str(IMPORT_ROW_LIMIT) + " 行，这个文件超了，一行都没有导入。"
-                                 "请拆成几个小文件分次上传。", number)
+                raise file_error(
+                    "一次最多导入 " + str(IMPORT_ROW_LIMIT) + " 行，这个文件超了，一行都没有导入。"
+                    "请拆成几个小文件分次上传。",
+                    number,
+                )
             rows.append(_parse(number, values, errors, fields, fmt, READONLY[kind], CODE_FIELDS[kind]))
         return rows, extra_sheet_notice(state["sheets"])
     finally:

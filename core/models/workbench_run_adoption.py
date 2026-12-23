@@ -86,6 +86,8 @@ def adoption_fields(value, *, default_reason: str) -> Dict[str, str]:
             continue
         text = value[key]
         if not is_filled_text(text, limit):
-            raise WorkbenchCommandRejected("invalid_input", "采用原因或声明操作人为空、过长或含无效字符。", 422, fields=(key,))
+            raise WorkbenchCommandRejected(
+                "invalid_input", "采用原因或声明操作人为空、过长或含无效字符。", 422, fields=(key,)
+            )
         result[key] = text.strip()
     return result

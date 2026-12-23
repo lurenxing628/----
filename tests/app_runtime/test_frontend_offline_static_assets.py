@@ -22,7 +22,9 @@ EXTERNAL_RESOURCE_PATTERNS = [
     re.compile(r"<link\b[^>]*\bhref\s*=\s*['\"]?(?:https?:)?//", re.IGNORECASE),
     re.compile(r"<(?:img|source|video|audio|track|iframe|embed)\b[^>]*\bsrc\s*=\s*['\"]?(?:https?:)?//", re.IGNORECASE),
     re.compile(r"<object\b[^>]*\bdata\s*=\s*['\"]?(?:https?:)?//", re.IGNORECASE),
-    re.compile(r"<(?:img|source)\b[^>]*\bsrcset\s*=\s*(?:['\"][^'\"]*(?:https?:)?//|[^>\s]*(?:https?:)?//)", re.IGNORECASE),
+    re.compile(
+        r"<(?:img|source)\b[^>]*\bsrcset\s*=\s*(?:['\"][^'\"]*(?:https?:)?//|[^>\s]*(?:https?:)?//)", re.IGNORECASE
+    ),
     re.compile(r"@import\s+url\(\s*['\"]?https?://", re.IGNORECASE),
     re.compile(r"@import\s+url\(\s*['\"]?//", re.IGNORECASE),
     re.compile(r"@import\s+['\"]https?://", re.IGNORECASE),
@@ -198,13 +200,16 @@ def test_workbench_entry_has_few_requests_and_all_bundled_css_targets_exist():
 def test_style_bundle_preserves_cascade_and_rebases_nested_imports():
     from scripts.workbench.entry_bundle import bundle_styles
 
-    payload = {"workbench/app/styles/base.css": b'@import "./type.css"; .x { color:red; }',
-               "workbench/app/styles/type.css": b'@font-face { src: url("../assets/font.ttf"); }',
-               "workbench/app/assets/font.ttf": b"font",
-               "workbench/app/styles/live.css": b'.x { color:blue; background:url("data:image/png;base64,AA=="); }'}
-    result = bundle_styles(payload, ["workbench/app/styles/base.css", "workbench/app/styles/live.css"],
-                           "workbench/app/workbench.css").decode()
-    assert '@import' not in result
+    payload = {
+        "workbench/app/styles/base.css": b'@import "./type.css"; .x { color:red; }',
+        "workbench/app/styles/type.css": b'@font-face { src: url("../assets/font.ttf"); }',
+        "workbench/app/assets/font.ttf": b"font",
+        "workbench/app/styles/live.css": b'.x { color:blue; background:url("data:image/png;base64,AA=="); }',
+    }
+    result = bundle_styles(
+        payload, ["workbench/app/styles/base.css", "workbench/app/styles/live.css"], "workbench/app/workbench.css"
+    ).decode()
+    assert "@import" not in result
     assert 'url("assets/font.ttf")' in result
-    assert result.index('color:red') < result.index('color:blue')
+    assert result.index("color:red") < result.index("color:blue")
     assert 'url("data:image/png;base64,AA==")' in result

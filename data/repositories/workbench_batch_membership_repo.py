@@ -43,6 +43,4 @@ class WorkbenchBatchMembershipRepository(BaseRepository):
             rows = self.fetchall(_ALL_PLAN_MEMBERSHIPS_SQL, (version, version))
         else:
             rows = self.fetchall(_SCOPED_PLAN_MEMBERSHIPS_SQL, (version, version, json.dumps(list(batch_ids))))
-        return PlanMemberships(
-            version, {row["batch_id"]: "in_plan" if row["in_plan"] else "withdrawn" for row in rows}
-        )
+        return PlanMemberships(version, {row["batch_id"]: "in_plan" if row["in_plan"] else "withdrawn" for row in rows})

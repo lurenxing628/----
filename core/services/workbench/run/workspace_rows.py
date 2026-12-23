@@ -460,9 +460,7 @@ class WorkspaceRowInterner:
             return tuple_key
         return cached_tuple
 
-    def intern_execution(
-        self, raw: Optional[Mapping[str, Any]], *, extended: bool
-    ) -> Optional[WorkspaceExecution]:
+    def intern_execution(self, raw: Optional[Mapping[str, Any]], *, extended: bool) -> Optional[WorkspaceExecution]:
         if raw is None:
             return None
         if extended:
@@ -496,9 +494,7 @@ class WorkspaceRowInterner:
             return entry
         return cached
 
-    def intern_evidence_source(
-        self, raw: Optional[Mapping[str, Any]]
-    ) -> Optional[Tuple[Tuple[str, Any], ...]]:
+    def intern_evidence_source(self, raw: Optional[Mapping[str, Any]]) -> Optional[Tuple[Tuple[str, Any], ...]]:
         if raw is None:
             return None
         items = tuple(

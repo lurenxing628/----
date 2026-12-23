@@ -4,6 +4,7 @@
 ``load_precise_index`` 是精确模式的前置检查与读取入口（工作区干净、scip CLI、索引文件、索引版本是 HEAD），
 扫描器在跑调用图之前调用它；前置条件不满足时抛明确错误,不回退到快模式。
 """
+
 from __future__ import annotations
 
 import ast
@@ -35,8 +36,9 @@ def load_precise_index(repo_root: str, index_path: Optional[str] = None) -> List
     return _load_documents(repo_root, _require_fresh_index(repo_root, index_path=index_path))
 
 
-def collect_scip_usage(repo_root: str, docs: List[Dict], records: Dict[str, FunctionRecord],
-                       roles: CodeRoles) -> Dict[str, List[UsageEvidence]]:
+def collect_scip_usage(
+    repo_root: str, docs: List[Dict], records: Dict[str, FunctionRecord], roles: CodeRoles
+) -> Dict[str, List[UsageEvidence]]:
     """docs 是 load_precise_index 读出的索引文档；证据来源取引用所在文件的角色（roles.of）。"""
     symbols = _definition_symbols(docs, records)
     return _references_for_symbols(repo_root, docs, symbols, roles)
@@ -195,7 +197,9 @@ def _references_for_symbols(
     return {qual: rows for qual, rows in grouped.items()}
 
 
-def _is_import_reference(repo_root: str, rel: str, occ: Dict, import_cache: Dict[str, List[Tuple[int, int, int, int]]]) -> bool:
+def _is_import_reference(
+    repo_root: str, rel: str, occ: Dict, import_cache: Dict[str, List[Tuple[int, int, int, int]]]
+) -> bool:
     rng = occ.get("range") or []
     if len(rng) < 2:
         return False

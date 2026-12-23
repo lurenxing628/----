@@ -58,8 +58,12 @@ def process_export_rows(kind, parts, facts):
         for part in parts:
             operations = sorted(grouped.get(part["part_no"], []), key=lambda row: row["seq"])
             raw = export_route_text(operations, part)
-            yield {"business_code": part["part_no"], "label": part["part_name"],
-                   "route_raw": raw, "remark": part["remark"]}
+            yield {
+                "business_code": part["part_no"],
+                "label": part["part_name"],
+                "route_raw": raw,
+                "remark": part["remark"],
+            }
         return
     groups = {row["group_id"]: row for row in facts.groups}
     for part in parts:
@@ -81,11 +85,18 @@ def _shown(convert, us):
 def _hours_export_row(part_no, row, groups):
     """One operation's hours row, in hours and days like the import reads them back."""
     internal = row["source"] == "internal"
-    exported = {"business_code": part_no, "sequence": row["seq"], "op_type_name": row["op_type_name"],
-                "source": row["source"], "setup_hours": _shown(us_to_hours, row["setup_us"]) if internal else None,
-                "unit_hours": _shown(us_to_hours, row["unit_us"]) if internal else None,
-                "external_days": _shown(us_to_days, row["ext_us"]) if row["source"] == "external" else None,
-                "group_start": None, "group_end": None, "group_total_days": None}
+    exported = {
+        "business_code": part_no,
+        "sequence": row["seq"],
+        "op_type_name": row["op_type_name"],
+        "source": row["source"],
+        "setup_hours": _shown(us_to_hours, row["setup_us"]) if internal else None,
+        "unit_hours": _shown(us_to_hours, row["unit_us"]) if internal else None,
+        "external_days": _shown(us_to_days, row["ext_us"]) if row["source"] == "external" else None,
+        "group_start": None,
+        "group_end": None,
+        "group_total_days": None,
+    }
     if row["ext_group_id"] is not None:
         # 复合外键把工序所在外协组留在本零件闭包里。
         group = groups[row["ext_group_id"]]

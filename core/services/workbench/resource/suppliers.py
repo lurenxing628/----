@@ -27,9 +27,7 @@ _DELETE_ACTION = "supplier.delete"
 
 
 def _leaves_available(change: ResourceChange) -> bool:
-    return change.action == "delete" or (
-        change.action == "update" and change.fields.get("status") == "inactive"
-    )
+    return change.action == "delete" or (change.action == "update" and change.fields.get("status") == "inactive")
 
 
 def final_available_supplier_ids(
@@ -94,11 +92,18 @@ class WorkbenchSupplierService:
             return policies
         available = self._query.active_available_supplier_ids()
         for record, (actions, capabilities, blocked) in zip(records, policies):
-            if capabilities[_DELETE_ACTION] and exhausts_available_suppliers(available, [_delete_change(record.identity)]):
+            if capabilities[_DELETE_ACTION] and exhausts_available_suppliers(
+                available, [_delete_change(record.identity)]
+            ):
                 actions.remove(_DELETE_ACTION)
                 capabilities[_DELETE_ACTION] = False
-                blocked.append({"action": _DELETE_ACTION, "code": "constraint_conflict",
-                                "message": LAST_AVAILABLE_SUPPLIER_MESSAGE})
+                blocked.append(
+                    {
+                        "action": _DELETE_ACTION,
+                        "code": "constraint_conflict",
+                        "message": LAST_AVAILABLE_SUPPLIER_MESSAGE,
+                    }
+                )
         return policies
 
     def _exhausting_available_ids(self, changes: Sequence[ResourceChange]) -> Optional[Set[str]]:
@@ -190,7 +195,11 @@ class WorkbenchSupplierService:
 
     @staticmethod
     def _stored_status(status):
-        return ("active", None) if status == "active" else ("inactive", "pending_review" if status == "pending_review" else "disabled")
+        return (
+            ("active", None)
+            if status == "active"
+            else ("inactive", "pending_review" if status == "pending_review" else "disabled")
+        )
 
     @staticmethod
     def _affects_process_workflow(change: ResourceChange) -> bool:
@@ -222,7 +231,9 @@ class WorkbenchSupplierService:
             if self._affects_process_workflow(change):
                 affected_suppliers.append(code)
         if affected_suppliers:
-            part_nos = PartOperationRepository(self.conn, logger=self.logger).part_nos_using_suppliers(affected_suppliers)
+            part_nos = PartOperationRepository(self.conn, logger=self.logger).part_nos_using_suppliers(
+                affected_suppliers
+            )
             settle_part_workflows(self.conn, part_nos, now=now)
         identities = self._identities.active_map("supplier", created_codes) if created_codes else {}
         outcomes: List[WorkbenchCommandOutcome] = []
@@ -246,7 +257,12 @@ class WorkbenchSupplierService:
         try:
             self._suppliers.delete(code)
         except AppError as exc:
-            if (exc.code == ErrorCode.DB_INTEGRITY_ERROR and isinstance(exc.cause, sqlite3.IntegrityError)
-                    and str(exc.cause) == "FOREIGN KEY constraint failed"):
-                raise WorkbenchCommandRejected("constraint_conflict", "这家供应商还被其他资料使用，请先解除这些关联。") from exc
+            if (
+                exc.code == ErrorCode.DB_INTEGRITY_ERROR
+                and isinstance(exc.cause, sqlite3.IntegrityError)
+                and str(exc.cause) == "FOREIGN KEY constraint failed"
+            ):
+                raise WorkbenchCommandRejected(
+                    "constraint_conflict", "这家供应商还被其他资料使用，请先解除这些关联。"
+                ) from exc
             raise

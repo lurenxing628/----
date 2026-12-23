@@ -33,10 +33,23 @@ def encode_draft(admission, rows, checked, *, name: str, created_at: str) -> Enc
     """Encode a new draft (``admission`` already in its stored form) for ``WorkbenchTrialRepository.create``."""
     key, value = next(iter(admission["input"]["base"].items()))
     return EncodedDraft(
-        BASE_KIND_BY_INPUT_KEY[key], value, name, dump(admission), dump(checked), created_at,
+        BASE_KIND_BY_INPUT_KEY[key],
+        value,
+        name,
+        dump(admission),
+        dump(checked),
+        created_at,
         tuple(
-            (row["row_ref"], row["task_ref"], row["operation_ref"], row["source_task_ref"], row["source_row_ref"],
-             index, dump(row["original"]), dump(row["current"]))
+            (
+                row["row_ref"],
+                row["task_ref"],
+                row["operation_ref"],
+                row["source_task_ref"],
+                row["source_row_ref"],
+                index,
+                dump(row["original"]),
+                dump(row["current"]),
+            )
             for index, row in enumerate(rows)
         ),
     )
@@ -58,23 +71,25 @@ def public_change_history(rows: Sequence[ChangeRow]) -> List[Dict[str, Any]]:
             validations[validation_json] = load_object(validation_json)
         before_doc: Dict[str, Any] = load_object(before_json)
         after_doc: Dict[str, Any] = load_object(after_json)
-        result.append({
-            "change_ref": change_ref,
-            "task_ref": task_ref,
-            "before": _public_arrangement(before_doc["arrangement"]),
-            "after": _public_arrangement(after_doc["arrangement"]),
-            "validation": validations[validation_json],
-            "recorded_at": recorded_at,
-            "local_operator": local_operator,
-            "cascaded": [
-                {
-                    "task_ref": before_row["task_ref"],
-                    "before": _public_arrangement(before_row["arrangement"]),
-                    "after": _public_arrangement(after_row["arrangement"]),
-                }
-                for before_row, after_row in zip(before_doc["cascaded"], after_doc["cascaded"])
-            ],
-        })
+        result.append(
+            {
+                "change_ref": change_ref,
+                "task_ref": task_ref,
+                "before": _public_arrangement(before_doc["arrangement"]),
+                "after": _public_arrangement(after_doc["arrangement"]),
+                "validation": validations[validation_json],
+                "recorded_at": recorded_at,
+                "local_operator": local_operator,
+                "cascaded": [
+                    {
+                        "task_ref": before_row["task_ref"],
+                        "before": _public_arrangement(before_row["arrangement"]),
+                        "after": _public_arrangement(after_row["arrangement"]),
+                    }
+                    for before_row, after_row in zip(before_doc["cascaded"], after_doc["cascaded"])
+                ],
+            }
+        )
     return result
 
 
@@ -103,7 +118,10 @@ def encode_change(changed_rows: Sequence[Any], checked) -> EncodedChange:
     }
     return EncodedChange(
         tuple((dump(item.after), item.row["row_ref"]) for item in changed_rows),
-        primary.row["task_ref"], dump(before_payload), dump(after_payload), dump(checked),
+        primary.row["task_ref"],
+        dump(before_payload),
+        dump(after_payload),
+        dump(checked),
     )
 
 
@@ -170,8 +188,13 @@ class WorkbenchTrialRepository:
 
     def draft_rows(self, draft_ref):
         """All WorkbenchTrialRows of one draft in stored ordinal order (JSON columns undecoded)."""
-        return [dict(raw) for raw in self.conn.execute(
-            "SELECT * FROM WorkbenchTrialRows WHERE draft_ref=? ORDER BY ordinal LIMIT ?", (draft_ref, MAX_WINDOW_OPERATIONS + 1))]
+        return [
+            dict(raw)
+            for raw in self.conn.execute(
+                "SELECT * FROM WorkbenchTrialRows WHERE draft_ref=? ORDER BY ordinal LIMIT ?",
+                (draft_ref, MAX_WINDOW_OPERATIONS + 1),
+            )
+        ]
 
     def iter_draft_replay_rows(self, draft_ref):
         """Replay-needed columns of one draft's rows in stored ordinal order (JSON columns undecoded)."""
@@ -190,18 +213,36 @@ class WorkbenchTrialRepository:
         written."""
         self._transaction()
         ref = new_ref()
-        head = dict(self.conn.execute("""INSERT INTO WorkbenchTrialDrafts
+        head = dict(
+            self.conn.execute(
+                """INSERT INTO WorkbenchTrialDrafts
             (draft_ref,name,base_kind,base_ref,admission_json,row_count,revision,status,
              validation_json,created_at,updated_at,local_operator,request_key)
             VALUES (?,?,?,?,?,?,1,'editing',?,?,?,?,?) RETURNING draft_ref,revision,status""",
-            (ref, draft.name, draft.base_kind, draft.base_ref, draft.admission_json, len(draft.rows),
-             draft.validation_json, draft.created_at, draft.created_at, actor, request_key)).fetchone())
-        self.conn.executemany("""INSERT INTO WorkbenchTrialRows
+                (
+                    ref,
+                    draft.name,
+                    draft.base_kind,
+                    draft.base_ref,
+                    draft.admission_json,
+                    len(draft.rows),
+                    draft.validation_json,
+                    draft.created_at,
+                    draft.created_at,
+                    actor,
+                    request_key,
+                ),
+            ).fetchone()
+        )
+        self.conn.executemany(
+            """INSERT INTO WorkbenchTrialRows
             (row_ref,task_ref,draft_ref,operation_ref,source_task_ref,source_row_ref,ordinal,
              original_json,current_json) VALUES (?,?,?,?,?,?,?,?,?)""",
-            [(row_ref, task_ref, ref, operation_ref, source_task_ref, source_row_ref, ordinal, original, current)
-             for row_ref, task_ref, operation_ref, source_task_ref, source_row_ref, ordinal, original, current
-             in draft.rows])
+            [
+                (row_ref, task_ref, ref, operation_ref, source_task_ref, source_row_ref, ordinal, original, current)
+                for row_ref, task_ref, operation_ref, source_task_ref, source_row_ref, ordinal, original, current in draft.rows
+            ],
+        )
         return head
 
     def change(self, head, change: EncodedChange, request_key, actor, now) -> int:
@@ -212,11 +253,23 @@ class WorkbenchTrialRepository:
             [(current_json, row_ref, head["draft_ref"]) for current_json, row_ref in change.rows],
         )
         revision = self._transition(head, head["status"], change.validation_json, now)
-        self.conn.execute("""INSERT INTO WorkbenchTrialChanges
+        self.conn.execute(
+            """INSERT INTO WorkbenchTrialChanges
             (change_ref,draft_ref,task_ref,revision,before_json,after_json,validation_json,
              recorded_at,local_operator,request_key) VALUES (?,?,?,?,?,?,?,?,?,?)""",
-            (new_ref(), head["draft_ref"], change.task_ref, revision, change.before_json, change.after_json,
-             change.validation_json, now, actor, request_key))
+            (
+                new_ref(),
+                head["draft_ref"],
+                change.task_ref,
+                revision,
+                change.before_json,
+                change.after_json,
+                change.validation_json,
+                now,
+                actor,
+                request_key,
+            ),
+        )
         return revision
 
     def transition(self, head, status, validation_json: str, now) -> int:
@@ -248,16 +301,40 @@ class WorkbenchTrialRepository:
         (``draft_ref`` at ``draft_revision``): each row keeps its current arrangement and save-time payload, its original
         is its draft row's (``source_row_ref``), which never changes once written."""
         self._transaction()
-        self.conn.execute("""INSERT INTO WorkbenchTrialScenarios
+        self.conn.execute(
+            """INSERT INTO WorkbenchTrialScenarios
             (scenario_ref,draft_ref,name,revision,snapshot_json,resources_json,saved_at,local_operator,request_key)
-            VALUES (?,?,?,?,?,?,?,?,?)""", (scenario_ref, draft_ref, name, draft_revision,
-            encoded.header, resources_json, saved_at, actor, request_key))
-        self.conn.executemany("""INSERT INTO WorkbenchTrialScenarioRows
+            VALUES (?,?,?,?,?,?,?,?,?)""",
+            (
+                scenario_ref,
+                draft_ref,
+                name,
+                draft_revision,
+                encoded.header,
+                resources_json,
+                saved_at,
+                actor,
+                request_key,
+            ),
+        )
+        self.conn.executemany(
+            """INSERT INTO WorkbenchTrialScenarioRows
             (row_ref,task_ref,scenario_ref,source_row_ref,ordinal,operation_ref,current_json,payload_json)
             VALUES (?,?,?,?,?,?,?,?)""",
-            [(row.row_ref, row.task_ref, scenario_ref, row.source_row_ref, row.ordinal, row.operation_ref,
-              row.current_json, row.payload_json)
-             for row in encoded.rows])
+            [
+                (
+                    row.row_ref,
+                    row.task_ref,
+                    scenario_ref,
+                    row.source_row_ref,
+                    row.ordinal,
+                    row.operation_ref,
+                    row.current_json,
+                    row.payload_json,
+                )
+                for row in encoded.rows
+            ],
+        )
 
     def scenario_scalar_header(self, ref):
         """Scalar columns of one WorkbenchTrialScenarios row (no JSON archive columns), or None."""
@@ -350,12 +427,18 @@ class WorkbenchTrialRepository:
         """One draft's recorded changes in revision order (all of them, or through ``through_revision``), as stored:
         ``public_change_history`` decodes them once the caller's read transaction ends."""
         if through_revision is None:
-            cursor = self.conn.execute("""SELECT change_ref,task_ref,before_json,after_json,validation_json,
-                recorded_at,local_operator FROM WorkbenchTrialChanges WHERE draft_ref=? ORDER BY revision""", (draft_ref,))
+            cursor = self.conn.execute(
+                """SELECT change_ref,task_ref,before_json,after_json,validation_json,
+                recorded_at,local_operator FROM WorkbenchTrialChanges WHERE draft_ref=? ORDER BY revision""",
+                (draft_ref,),
+            )
         else:
-            cursor = self.conn.execute("""SELECT change_ref,task_ref,before_json,after_json,validation_json,
+            cursor = self.conn.execute(
+                """SELECT change_ref,task_ref,before_json,after_json,validation_json,
                 recorded_at,local_operator FROM WorkbenchTrialChanges
-                WHERE draft_ref=? AND revision<=? ORDER BY revision""", (draft_ref, through_revision))
+                WHERE draft_ref=? AND revision<=? ORDER BY revision""",
+                (draft_ref, through_revision),
+            )
         return cursor.fetchall()
 
     def _transaction(self):

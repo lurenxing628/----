@@ -144,8 +144,18 @@ def active_report_resource_refs(facts) -> FrozenSet[str]:
 
 
 # 一次装载交出的按工序合并的事实：分块装载逐块并入，两种模式同形。
-_MERGED_FACTS = ("operations", "active_loaded", "active_reports", "reports", "voids", "current_tasks",
-                 "comparison_tasks", "latest_pauses", "finish_estimates", "effective_paused")
+_MERGED_FACTS = (
+    "operations",
+    "active_loaded",
+    "active_reports",
+    "reports",
+    "voids",
+    "current_tasks",
+    "comparison_tasks",
+    "latest_pauses",
+    "finish_estimates",
+    "effective_paused",
+)
 
 
 def _require_open(scope) -> None:
@@ -180,9 +190,11 @@ class ReportEventLimit:
         if self.effective_reports:
             events = unvoided_report_count(facts) + sum(len(rows) for rows in facts["active_reports"].values())
         else:
-            events = (sum(len(history) for group in facts["reports"].values() for history in group.values())
-                      + len(facts["voids"])
-                      + sum(row["revision_count"] for rows in facts["active_reports"].values() for row in rows))
+            events = (
+                sum(len(history) for group in facts["reports"].values() for history in group.values())
+                + len(facts["voids"])
+                + sum(row["revision_count"] for rows in facts["active_reports"].values() for row in rows)
+            )
         total = used + events
         if total > self.limit:
             reject(self.message, "query_too_large", 413)
@@ -252,7 +264,7 @@ class ExecutionLedgerReader:
         if missing:
             _require_open(scope)
         for start in range(0, len(missing), MAX_OPERATIONS):
-            stored.update(self.repo.operation_rows(missing[start:start + MAX_OPERATIONS]))
+            stored.update(self.repo.operation_rows(missing[start : start + MAX_OPERATIONS]))
         result = {ref: stored[ref] for ref in values if ref in stored}
         if len(result) != len(values):
             reject("工序关联资料缺失，请刷新重选；仍无法打开时请联系维护人员。", "entity_not_found", 404)
@@ -334,9 +346,7 @@ class ExecutionLedgerReader:
         if not scope.plan_read:
             _require_open(scope)
             scope.plan = (
-                None
-                if self.current_plan_provider is None
-                else self.current_plan_provider(self._plan_catalog(scope))
+                None if self.current_plan_provider is None else self.current_plan_provider(self._plan_catalog(scope))
             )
             scope.plan_read = True
         return scope.plan
@@ -345,11 +355,7 @@ class ExecutionLedgerReader:
         """The chunk's in-use tasks in the current plan, its comparison task refs by operation and the current plan."""
         plan = self.current_plan(scope)
         current = self.current_task_map(scope, operations)
-        comparison = (
-            {ref: comparison_task_refs[ref] for ref in operations}
-            if comparison_task_refs is not None
-            else {}
-        )
+        comparison = {ref: comparison_task_refs[ref] for ref in operations} if comparison_task_refs is not None else {}
         return current, comparison, plan
 
     def load(
@@ -397,7 +403,7 @@ class ExecutionLedgerReader:
         for start in range(MAX_OPERATIONS, len(refs), MAX_OPERATIONS):
             batch = self._load(
                 scope,
-                refs[start:start + MAX_OPERATIONS],
+                refs[start : start + MAX_OPERATIONS],
                 comparison_task_refs=comparison_task_refs,
                 include_history=include_history,
                 event_limit=event_limit,
@@ -438,7 +444,9 @@ class ExecutionLedgerReader:
             stored["effective_paused"].update(progress.effective_paused)
             stored["progress_loaded"].update(missing_progress)
         latest_pauses = {ref: stored["latest_pauses"][ref] for ref in operations if ref in stored["latest_pauses"]}
-        finish_estimates = {ref: stored["finish_estimates"][ref] for ref in operations if ref in stored["finish_estimates"]}
+        finish_estimates = {
+            ref: stored["finish_estimates"][ref] for ref in operations if ref in stored["finish_estimates"]
+        }
         effective_paused = {ref for ref in operations if ref in stored["effective_paused"]}
         if not include_history:
             missing_active = [
@@ -446,12 +454,21 @@ class ExecutionLedgerReader:
             ]
             if missing_active:
                 _require_open(scope)
-                active = _bounded_read(self.repo.active_reports, missing_active, event_limit, used,
-                                       "报工及更正历史超过读取上限，请缩小范围。")
+                active = _bounded_read(
+                    self.repo.active_reports,
+                    missing_active,
+                    event_limit,
+                    used,
+                    "报工及更正历史超过读取上限，请缩小范围。",
+                )
                 stored["active_reports"].update(active)
                 stored["active_loaded"].update(missing_active)
-            active_loaded = {ref for ref in operations if ref in stored["active_loaded"] and ref not in stored["loaded"]}
-            active_reports = {ref: stored["active_reports"][ref] for ref in active_loaded if ref in stored["active_reports"]}
+            active_loaded = {
+                ref for ref in operations if ref in stored["active_loaded"] and ref not in stored["loaded"]
+            }
+            active_reports = {
+                ref: stored["active_reports"][ref] for ref in active_loaded if ref in stored["active_reports"]
+            }
             full_refs = [ref for ref in operations if ref not in active_loaded]
             reports = {ref: stored["reports"][ref] for ref in full_refs if ref in stored["reports"]}
             report_refs = {report_ref for group in reports.values() for report_ref in group}
@@ -476,20 +493,33 @@ class ExecutionLedgerReader:
         missing = {ref: row for ref, row in operations.items() if ref not in stored["loaded"]}
         if missing:
             _require_open(scope)
-            reports = _bounded_read(self.repo.reports, missing, event_limit, used,
-                                    "报工及更正历史超过读取上限，请缩小范围。")
-            voids = _bounded_read(self.repo.report_voids, missing, event_limit, used,
-                                  "报工撤销历史超过读取上限，请缩小范围。")
+            reports = _bounded_read(
+                self.repo.reports, missing, event_limit, used, "报工及更正历史超过读取上限，请缩小范围。"
+            )
+            voids = _bounded_read(
+                self.repo.report_voids, missing, event_limit, used, "报工撤销历史超过读取上限，请缩小范围。"
+            )
             stored["reports"].update(reports)
             stored["voids"].update(voids)
             stored["loaded"].update(missing)
         reports = {ref: stored["reports"][ref] for ref in operations if ref in stored["reports"]}
         report_refs = {report_ref for group in reports.values() for report_ref in group}
         voids = {ref: stored["voids"][ref] for ref in report_refs if ref in stored["voids"]}
-        if (sum(len(rows) for group in reports.values() for rows in group.values()) > MAX_FACT_ROWS
-                or len(voids) > MAX_FACT_ROWS):
+        if (
+            sum(len(rows) for group in reports.values() for rows in group.values()) > MAX_FACT_ROWS
+            or len(voids) > MAX_FACT_ROWS
+        ):
             reject("报工及历史记录超过读取上限，请缩小范围。", "query_too_large", 413)
-        return {"operations": operations, "active_loaded": set(), "active_reports": {}, "reports": reports,
-                "voids": voids, "current_tasks": current_tasks, "comparison_tasks": comparison_tasks,
-                "latest_pauses": latest_pauses, "finish_estimates": finish_estimates,
-                "effective_paused": effective_paused, "plan": plan}
+        return {
+            "operations": operations,
+            "active_loaded": set(),
+            "active_reports": {},
+            "reports": reports,
+            "voids": voids,
+            "current_tasks": current_tasks,
+            "comparison_tasks": comparison_tasks,
+            "latest_pauses": latest_pauses,
+            "finish_estimates": finish_estimates,
+            "effective_paused": effective_paused,
+            "plan": plan,
+        }

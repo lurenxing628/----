@@ -76,8 +76,6 @@ def normalize_supplier_input(action: str, payload: Any) -> Dict[str, Any]:
         return {}
     result: Dict[str, Any] = {}
     if action == "create":
-        result["business_code"] = business_code_text(
-            payload.get("business_code"), label="供应商编号"
-        )
+        result["business_code"] = business_code_text(payload.get("business_code"), label="供应商编号")
     result.update(normalize_supplier_body(action, {**payload, "fields": _form_fields(payload.get("fields", {}))}))
     return result

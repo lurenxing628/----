@@ -52,5 +52,6 @@ def import_issues_csv(stem: str, issues: Iterable[ImportIssue], *, locators: Seq
         for line in _lines(issue, blank):
             writer.writerow(line)
             count += 1
-    return FileDownload(stem + "导入问题.csv", "text/csv; charset=utf-8", codecs.BOM_UTF8 + text.getvalue().encode("utf-8"),
-                        count)
+    return FileDownload(
+        stem + "导入问题.csv", "text/csv; charset=utf-8", codecs.BOM_UTF8 + text.getvalue().encode("utf-8"), count
+    )

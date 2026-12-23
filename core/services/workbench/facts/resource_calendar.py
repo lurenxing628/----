@@ -55,8 +55,10 @@ class ResourceCalendar:
     ``{date, start, end, state, issues}``."""
 
     def __init__(self, day_rows):
-        self.days = [CalendarDay(row["date"], row["start"], row["end"], row["state"] == "available", row["issues"])
-                     for row in day_rows]
+        self.days = [
+            CalendarDay(row["date"], row["start"], row["end"], row["state"] == "available", row["issues"])
+            for row in day_rows
+        ]
         self.starts = [day.low for day in self.days]
         self.ends = [day.high for day in self.days]
 
@@ -66,5 +68,9 @@ class ResourceCalendar:
             first, last = bisect_left(self.ends, low), bisect_right(self.starts, high)
         else:
             first, last = bisect_right(self.ends, low), bisect_left(self.starts, high)
-        return [day if low <= day.low and day.high <= high else day._replace(low=max(low, day.low), high=min(high, day.high))
-                for day in self.days[first:last]]
+        return [
+            day
+            if low <= day.low and day.high <= high
+            else day._replace(low=max(low, day.low), high=min(high, day.high))
+            for day in self.days[first:last]
+        ]

@@ -55,8 +55,6 @@ def normalize_material_input(action: str, payload: Any) -> Dict[str, Any]:
         return {}
     result: Dict[str, Any] = {}
     if action == "create":
-        result["business_code"] = business_code_text(
-            payload.get("business_code"), label="物料编号"
-        )
+        result["business_code"] = business_code_text(payload.get("business_code"), label="物料编号")
     result.update(normalize_material_body(action, payload))
     return result

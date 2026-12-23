@@ -21,11 +21,23 @@ def action_preview(preview, command, *, kind=None, extra=None):
     rejected = bool(body["summary"]["rejected"])
     if rejected:
         context["capabilities"][command] = False
-        context["blocked_reasons"] = [{"action": command, "code": "constraint_conflict", "message": "预检里有不能保存的行，工艺资料没有改动。请修好标红的行后点「重新预检」。"}]
-    result = {"preview_ref": ref, "expires_at": expiry, "operation": body["operation"],
-              "summary": body["summary"], "rows": [public_action_row(row) for row in body["rows"]],
-              "can_confirm": not rejected, "write_context": context,
-              "scope": body["request"]["scope"]}
+        context["blocked_reasons"] = [
+            {
+                "action": command,
+                "code": "constraint_conflict",
+                "message": "预检里有不能保存的行，工艺资料没有改动。请修好标红的行后点「重新预检」。",
+            }
+        ]
+    result = {
+        "preview_ref": ref,
+        "expires_at": expiry,
+        "operation": body["operation"],
+        "summary": body["summary"],
+        "rows": [public_action_row(row) for row in body["rows"]],
+        "can_confirm": not rejected,
+        "write_context": context,
+        "scope": body["request"]["scope"],
+    }
     if kind is not None:
         result.update(kind=kind, columns=public_columns(kind), instructions=INSTRUCTIONS[kind])
         result.update({key: body["request"][key] for key in ("format", "mode")})
@@ -47,5 +59,11 @@ def confirmed_body(input_keys):
 
 
 def admit_preview(ref, operation, write_token):
-    return admit_action_preview(PREVIEW_SCOPE, ref, operation, write_token, expired_message=EXPIRED_MESSAGE,
-                                mismatch_message="预检结果和这次工艺操作对不上，工艺资料没有改动。请点「重新预检」。")
+    return admit_action_preview(
+        PREVIEW_SCOPE,
+        ref,
+        operation,
+        write_token,
+        expired_message=EXPIRED_MESSAGE,
+        mismatch_message="预检结果和这次工艺操作对不上，工艺资料没有改动。请点「重新预检」。",
+    )

@@ -368,9 +368,7 @@ def _load_scenario_core(
     return snapshot, rows
 
 
-def load_scenario_with_resources(
-    repo, scenario_ref
-) -> Tuple[Dict[str, Any], List[Dict[str, Any]], Dict[str, Any]]:
+def load_scenario_with_resources(repo, scenario_ref) -> Tuple[Dict[str, Any], List[Dict[str, Any]], Dict[str, Any]]:
     """(compact snapshot, scenario rows, admitted save-time resources) of one immutable saved
     scenario; every consumer shares the stored-bytes limit.
 
@@ -384,9 +382,7 @@ def load_scenario_with_resources(
     return snapshot, rows, resources
 
 
-def load_scenario_without_resources(
-    repo, scenario_ref, *, header
-) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+def load_scenario_without_resources(repo, scenario_ref, *, header) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     """(compact snapshot, scenario rows) of one immutable saved scenario without fetching
     ``resources_json``; counts SQL-measured ``resources_bytes`` against ``MAX_TRIAL_BYTES``."""
     resources_bytes = header["resources_bytes"]

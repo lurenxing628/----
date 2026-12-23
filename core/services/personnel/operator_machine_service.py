@@ -16,8 +16,8 @@ class OperatorMachineService:
         for operator_id, machine_id in changes.removed:
             self.repo.remove(operator_id, machine_id)
         for link in changes.updated:
-            self.repo.update_fields(link.operator_id, link.machine_id,
-                                    skill_level=link.skill_level, is_primary=link.is_primary)
+            self.repo.update_fields(
+                link.operator_id, link.machine_id, skill_level=link.skill_level, is_primary=link.is_primary
+            )
         for link in changes.added:
-            self.repo.add(link.operator_id, link.machine_id,
-                          skill_level=link.skill_level, is_primary=link.is_primary)
+            self.repo.add(link.operator_id, link.machine_id, skill_level=link.skill_level, is_primary=link.is_primary)

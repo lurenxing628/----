@@ -19,8 +19,12 @@ from .scope import BatchFactScope
 
 # 数量、优先级与初始齐套状态不在这里：Batches.quantity 与 Batches.priority 由表级 CHECK 约束保证合法，
 # 复制与拆分的齐套状态由本次内部逻辑给出，仅无 DDL CHECK 的可空存储字段在此准入。
-_STORED_LABELS = {"fields.due_date": "交期", "fields.ready_date": "齐套日期",
-                  "fields.remark": "备注", "part_name": "零件名称"}
+_STORED_LABELS = {
+    "fields.due_date": "交期",
+    "fields.ready_date": "齐套日期",
+    "fields.remark": "备注",
+    "part_name": "零件名称",
+}
 
 
 @contextmanager
@@ -31,11 +35,16 @@ def stored_batch_values(ref, source, verb):
     except ValidationError as exc:
         field = exc.field
         code, label = source["batch_id"], _STORED_LABELS[field]
-        remedy = ("零件名称在批次里改不了，请联系维护人员核对这个批次的资料。" if field == "part_name"
-                  else f"请先打开这个批次，把{label}核对改好后再{verb}。")
+        remedy = (
+            "零件名称在批次里改不了，请联系维护人员核对这个批次的资料。"
+            if field == "part_name"
+            else f"请先打开这个批次，把{label}核对改好后再{verb}。"
+        )
         raise WorkbenchCommandRejected(
-            "constraint_conflict", f"原批次“{code}”在系统里存的{label}不对，这次没有{verb}。{remedy}",
-            conflicts=[{"entity_ref": ref, "business_code": code, "field": field}]) from exc
+            "constraint_conflict",
+            f"原批次“{code}”在系统里存的{label}不对，这次没有{verb}。{remedy}",
+            conflicts=[{"entity_ref": ref, "business_code": code, "field": field}],
+        ) from exc
 
 
 def batch_update_relation_need(fields: Mapping[str, Any], batch: Mapping[str, Any]) -> str:
@@ -72,9 +81,17 @@ def require_quantity_demand(operations: Sequence[Mapping[str, Any]], quantity: i
     """批次数量改成 ``quantity``（单条与文件改量、撤销拆批归回）时，本批整批自制工序按新数量核对总工时上限，超限按数量
     拒收。整批工序的目标数量就是批次数量；分件工序每件目标 1 件，不随批次数量变；缺工时的工序走缺填规则。"""
     for op in operations:
-        if op["piece_id"] is None and op["source"] == "internal" and op["setup_us"] is not None and op["unit_us"] is not None:
+        if (
+            op["piece_id"] is None
+            and op["source"] == "internal"
+            and op["setup_us"] is not None
+            and op["unit_us"] is not None
+        ):
             total_internal_demand_us(
-                op["setup_us"], op["unit_us"], quantity, field="fields.quantity",
+                op["setup_us"],
+                op["unit_us"],
+                quantity,
+                field="fields.quantity",
                 subject="第 " + str(op["seq"]) + " 道（" + op["op_type_name"] + "）",
             )
 
@@ -132,8 +149,10 @@ class BatchChange:
 
 #: 删除批次会连同它的物料需求与到料登记一起删掉（``apply_prepared_many`` 的删除支）；批量删除与清除重导的预检在要删的
 #: 批次里有物料需求时都带这一条，不另写第二句。
-DELETED_MATERIALS_PURGED = {"code": "deleted_materials_purged",
-                            "message": "要删除的批次里有物料需求，物料需求和到料登记会随批次一起删除，删除后不能恢复。"}
+DELETED_MATERIALS_PURGED = {
+    "code": "deleted_materials_purged",
+    "message": "要删除的批次里有物料需求，物料需求和到料登记会随批次一起删除，删除后不能恢复。",
+}
 
 
 class PlanPartRegistry:
@@ -253,8 +272,9 @@ class BatchChangePreparation:
             part_no = self.resolve(payload["part_ref"], "part")
             part = self.parts[part_no]
             code = resolve_batch_code(payload["business_code"], plan_code, part_no)
-        return self.create(Batch(batch_id=code, plan_code=plan_code, part_no=part_no,
-                                 part_name=part["part_name"], **payload["fields"])), part
+        return self.create(
+            Batch(batch_id=code, plan_code=plan_code, part_no=part_no, part_name=part["part_name"], **payload["fields"])
+        ), part
 
     def prepare(self, action, payload, ref, *, located: Optional[LocatedBatchTarget] = None):
         """Consume the normalized command input; no further input conversion during apply. ``located`` is the
@@ -281,8 +301,10 @@ class BatchChangePreparation:
         """表单、导入与复制共用的唯一建批门：先查同一计划号下同一图号只许一个主批，再查批号不撞号，两项都通过后再登记。"""
         self.plan_parts.require_available(batch.plan_code, batch.part_no)
         if batch.batch_id in self.used_codes:
-            raise BusinessError(ErrorCode.BATCH_ALREADY_EXISTS,
-                f"批次号“{batch.batch_id}”已存在，这次没有保存。请改用别的批次号，或去修改已有的那个批次。")
+            raise BusinessError(
+                ErrorCode.BATCH_ALREADY_EXISTS,
+                f"批次号“{batch.batch_id}”已存在，这次没有保存。请改用别的批次号，或去修改已有的那个批次。",
+            )
         self.plan_parts.reserve(batch.plan_code, batch.part_no, batch.batch_id)
         self.used_codes.add(batch.batch_id)
         return BatchChange("create", batch.batch_id, None, {}, batch)
@@ -290,10 +312,12 @@ class BatchChangePreparation:
     def copy(self, source, code):
         """Copies admit only nullable stored fields without table CHECKs; callers wrap this in stored_batch_values.
         The copy carries no plan code and clones the source's operations instead of generating from the template."""
-        checked = normalize_batch_fields({
-            "due_date": source["due_date"],
-            "remark": source["remark"],
-        })
+        checked = normalize_batch_fields(
+            {
+                "due_date": source["due_date"],
+                "remark": source["remark"],
+            }
+        )
         return self.create(
             Batch(
                 batch_id=code,

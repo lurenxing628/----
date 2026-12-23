@@ -25,8 +25,7 @@ from tools.long_gate_schema import decode_nul_paths
 FAST_STATIC_PRECHECK_BANNER = "FAST STATIC PRECHECK ONLY: not final ruff/pyright/full quality gate proof"
 NO_TARGETS_MESSAGE = "没有本次改动的 Python 文件需要快速静态预检"
 PYRIGHT_SKIP_MESSAGE = (
-    "FAST STATIC PRECHECK ONLY: pyright skipped by design. "
-    "not pyright_gate_full, not pyright_tools_full."
+    "FAST STATIC PRECHECK ONLY: pyright skipped by design. not pyright_gate_full, not pyright_tools_full."
 )
 
 SKIP_DIR_NAMES = {
@@ -226,7 +225,9 @@ def _parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
     parser.add_argument("--no-staged", action="store_true", help="do not include staged Python files")
     parser.add_argument("--no-unstaged", action="store_true", help="do not include unstaged tracked Python files")
     parser.add_argument("--no-untracked", action="store_true", help="do not include untracked Python files")
-    parser.add_argument("--base-ref", default="", help="check committed diff from BASE_REF...HEAD instead of worktree changes")
+    parser.add_argument(
+        "--base-ref", default="", help="check committed diff from BASE_REF...HEAD instead of worktree changes"
+    )
     parser.add_argument("--print-targets", action="store_true", help="print target Python files before running ruff")
     return parser.parse_args(list(argv) if argv is not None else None)
 

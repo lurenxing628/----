@@ -184,9 +184,7 @@ class TrialLiveWork:
         withdrawn = withdrawn_batch_refs(live["capture"].table("ScheduleBatchWithdrawals"), live["baseline"]["version"])
         live_batches = live["capture"].index("Batches", "batch_id")
         live_operations = live["capture"].index("BatchOperations", "id")
-        delivery_batch_fields = delivery_batch_work_fields(
-            ready_check=origin.source.settings["ready_check"]
-        )
+        delivery_batch_fields = delivery_batch_work_fields(ready_check=origin.source.settings["ready_check"])
         stale, whole_actual = set(), set()
         for batch_ref, batch in origin.batches.items():
             batch_id = batch["batch_id"]
@@ -228,9 +226,7 @@ class TrialLiveWork:
         origin = self._origin
         live_batches = self._live["capture"].index("Batches", "batch_id")
         live_operations = self._live["capture"].index("BatchOperations", "id")
-        adoption_batch_fields = batch_work_fields(
-            ready_check=origin.source.settings["ready_check"]
-        )
+        adoption_batch_fields = batch_work_fields(ready_check=origin.source.settings["ready_check"])
         for batch_ref in origin.participating_batch_refs:
             batch = origin.batches[batch_ref]
             batch_id = batch["batch_id"]

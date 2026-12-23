@@ -25,8 +25,9 @@ class DecisionPreparation:
     @cached_property
     def current_standards(self):
         source = self.source
-        return admission_operation_standards(admission_standard_efforts(source.facts, source.admitted_operation_refs),
-                                             source.run["run_ref"])
+        return admission_operation_standards(
+            admission_standard_efforts(source.facts, source.admitted_operation_refs), source.run["run_ref"]
+        )
 
     def rows(self, key):
         """This side's row of every admitted operation (the full-admission scope its saved summary covers)."""
@@ -44,11 +45,18 @@ class DecisionPreparation:
         source = self.source
         formal = key == "reference" and source.comparison_mode == "admission_official"
         efforts = {} if key == "reference" else source.operation_efforts(key)
-        return project_decision_preparation_row(source.facts, ref, task, efforts,
-            run_ref=source.run["run_ref"], available=source.arrangement_available(key),
+        return project_decision_preparation_row(
+            source.facts,
+            ref,
+            task,
+            efforts,
+            run_ref=source.run["run_ref"],
+            available=source.arrangement_available(key),
             deferred_refs=source.reference_deferred_refs if key == "reference" else source.deferred_refs,
-            official=source.official_details if formal else None, standards=None if formal else self.current_standards,
-            closed_out=ref in source.closed_out_operation_refs)
+            official=source.official_details if formal else None,
+            standards=None if formal else self.current_standards,
+            closed_out=ref in source.closed_out_operation_refs,
+        )
 
     def summary(self, key):
         key = self.source.computation_key(key)
@@ -67,20 +75,35 @@ class DecisionPreparation:
     def compact(self, key, ref):
         key = self.source.computation_key(key)
         self.rows(key)
-        if ref not in self._rows_by_ref[key] and key == "reference" and self.source.comparison_mode == "admission_official":
+        if (
+            ref not in self._rows_by_ref[key]
+            and key == "reference"
+            and self.source.comparison_mode == "admission_official"
+        ):
             self._rows_by_ref[key][ref] = self._row(key, ref, self.source.operation_arrangements("reference").get(ref))
-        return {field: value for field, value in self._rows_by_ref[key][ref].items()
-                if field not in ("operation_ref", "arranged")}
+        return {
+            field: value
+            for field, value in self._rows_by_ref[key][ref].items()
+            if field not in ("operation_ref", "arranged")
+        }
 
     def public_summary(self):
         """The eight preparation differences are the overview's own (``metric_delta``): each keeps the reason of the
         side missing its value, as the candidates' ``deltas`` and the recommendation's differences do."""
         before, after = (self.summary(key) for key in ("reference", self.source.selected_ref))
-        return {"scope": "full_admission", "before": public_preparation_metrics(before["metrics"]),
-                "after": public_preparation_metrics(after["metrics"]),
-                "deltas": {key: metric_delta(METRIC_DEFINITIONS_BY_KEY[key], value, before["metrics"][key])
-                           for key, value in after["metrics"].items()},
-                "role_totals": {"before": public_preparation_roles(before["role_totals"]), "after": public_preparation_roles(after["role_totals"])}}
+        return {
+            "scope": "full_admission",
+            "before": public_preparation_metrics(before["metrics"]),
+            "after": public_preparation_metrics(after["metrics"]),
+            "deltas": {
+                key: metric_delta(METRIC_DEFINITIONS_BY_KEY[key], value, before["metrics"][key])
+                for key, value in after["metrics"].items()
+            },
+            "role_totals": {
+                "before": public_preparation_roles(before["role_totals"]),
+                "after": public_preparation_roles(after["role_totals"]),
+            },
+        }
 
     def public_coverage(self, key):
         summary = self.summary(key)

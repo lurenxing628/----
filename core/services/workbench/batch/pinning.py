@@ -81,9 +81,7 @@ def normalize_pin_actions_input(payload: object) -> Tuple[str, ...]:
     body = object_fields(payload, ("batch_refs",), ("batch_refs",))
     raw_refs = body["batch_refs"]
     if not isinstance(raw_refs, list) or len(raw_refs) > MAX_PIN_ACTION_REFS:
-        raise WorkbenchCommandRejected(
-            "invalid_input", f"一次最多查询 {MAX_PIN_ACTION_REFS} 个批次的钉死资格。", 400
-        )
+        raise WorkbenchCommandRejected("invalid_input", f"一次最多查询 {MAX_PIN_ACTION_REFS} 个批次的钉死资格。", 400)
     return tuple(dict.fromkeys(public_ref(item) for item in raw_refs))
 
 
@@ -200,11 +198,13 @@ class WorkbenchBatchPinService:
             batch_id = row["batch_id"]
             membership_state = "not_in_plan" if pinned else states.get(batch_id, "not_in_plan")
             has_open_pause = (not pinned) and (batch_id in open_pauses)
-            items.append({
-                "ref": ref,
-                "pinned": pinned,
-                "pin_action": pin_action_eligibility(pinned, membership_state, has_open_pause),
-            })
+            items.append(
+                {
+                    "ref": ref,
+                    "pinned": pinned,
+                    "pin_action": pin_action_eligibility(pinned, membership_state, has_open_pause),
+                }
+            )
         return {"items": items}
 
     def set_pin(self, ref: str, payload: Mapping[str, Any], *, request_key: str) -> Dict[str, Any]:

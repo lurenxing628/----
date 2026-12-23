@@ -77,7 +77,8 @@ def retained_seeds(
 
 
 def has_planned_segments(
-    ledger_changes_by_op: Mapping[int, Mapping[str, Any]], seeds: Iterable[Mapping[str, Any]],
+    ledger_changes_by_op: Mapping[int, Mapping[str, Any]],
+    seeds: Iterable[Mapping[str, Any]],
 ) -> bool:
     """本帧资源重叠扫描线有计划段可扫：有在制续占，或有自制正时长保留种子（合并外协派生成员都是外协；内核只扫仍保留的
     种子，入帧前的保留只多不少）。没有计划段时内核不扫，历史段与范围外实占都不用编进本帧。"""
@@ -87,7 +88,10 @@ def has_planned_segments(
 
 
 def execution_resources(
-    ledger_changes_by_op: Mapping[int, Mapping[str, Any]], outside_occupancies, *, history: bool,
+    ledger_changes_by_op: Mapping[int, Mapping[str, Any]],
+    outside_occupancies,
+    *,
+    history: bool,
 ) -> Tuple[Set[str], Set[str]]:
     """执行处置的续占实际设备人员，与 ``history`` 时（本帧有计划段，``has_planned_segments``）处置历史段与范围外实占
     引用到的设备、人员，进本帧目录。"""
@@ -132,7 +136,10 @@ def execution_fields(
             # 已证完工的实际开工就是首次实开（全部报工起止齐全，``actual_period`` 与报工时间线首开同一时刻）。
             start_us, end_us = first_start_us, datetime_to_us(changes["actual_end_time"])
         elif kind == "continuation":
-            start_us, end_us = datetime_to_us(changes["continuation_tail_start"]), datetime_to_us(changes["continuation_eta"])
+            start_us, end_us = (
+                datetime_to_us(changes["continuation_tail_start"]),
+                datetime_to_us(changes["continuation_eta"]),
+            )
             machine = frame.machine_ref(changes["actual_machine_id"])
             operator = frame.operator_ref(changes["actual_operator_id"])
             frame.hold_machine()
@@ -140,20 +147,42 @@ def execution_fields(
             ledger_kind = wire_codec.PF_LEDGER_CONFIRMED_UNRESOLVED
             end_us = datetime_to_us(changes["actual_end_time"])
         frozen = changes["execution_frozen_segments"] if history else ()
-        ledger.append(PfLedgerRow(
-            op_index[op_id], ledger_kind, first_start is not None, first_start_us, start_us, end_us,
-            *machine, *operator, len(frozen),
-        ))
+        ledger.append(
+            PfLedgerRow(
+                op_index[op_id],
+                ledger_kind,
+                first_start is not None,
+                first_start_us,
+                start_us,
+                end_us,
+                *machine,
+                *operator,
+                len(frozen),
+            )
+        )
         segments.extend(
-            PfFrozenSegRow(datetime_to_us(seg_start), datetime_to_us(seg_end), frame.machines[machine_id],
-                           frame.operators[operator_id])
+            PfFrozenSegRow(
+                datetime_to_us(seg_start),
+                datetime_to_us(seg_end),
+                frame.machines[machine_id],
+                frame.operators[operator_id],
+            )
             for seg_start, seg_end, machine_id, operator_id, _ in frozen
         )
-    outside = [
-        PfOutsideRow(occupancy.op_id, datetime_to_us(occupancy.start_time), datetime_to_us(occupancy.end_time),
-                     frame.machines[occupancy.machine_id], frame.operators[occupancy.operator_id])
-        for occupancy in outside_occupancies
-    ] if history else []
+    outside = (
+        [
+            PfOutsideRow(
+                occupancy.op_id,
+                datetime_to_us(occupancy.start_time),
+                datetime_to_us(occupancy.end_time),
+                frame.machines[occupancy.machine_id],
+                frame.operators[occupancy.operator_id],
+            )
+            for occupancy in outside_occupancies
+        ]
+        if history
+        else []
+    )
     return {"pf_ledger": ledger, "pf_frozen_segs": segments, "pf_outside": outside}
 
 
@@ -185,13 +214,20 @@ def _overlap_blocker(
         else:
             other = ops[conflict.other_idx]
             if other["id"] in held_by_op:
-                disposition, cap1_cause, other_label, action = None, "另一道保留安排占用", "其他保留安排", "调整保留安排"
+                disposition, cap1_cause, other_label, action = (
+                    None,
+                    "另一道保留安排占用",
+                    "其他保留安排",
+                    "调整保留安排",
+                )
             else:
                 disposition, cap1_cause, other_label, action = other, "在制续占占用", "在制续占", "核对现场记录"
         suffix = KEEP_MESSAGE + held.action(action)
     else:
         changes = ledger_changes_by_op[blamed["id"]]
-        own_span = f"{format_held_time(changes['continuation_tail_start'])} 至 {format_held_time(changes['continuation_eta'])}"
+        own_span = (
+            f"{format_held_time(changes['continuation_tail_start'])} 至 {format_held_time(changes['continuation_eta'])}"
+        )
         prefix, disposition = f"这道工序正在连续占机（{own_span}）", blamed
         if conflict.other_is_history:
             cap1_cause, other_label = "实际生产占用", "实际生产占用"
@@ -204,8 +240,7 @@ def _overlap_blocker(
     else:
         message = (
             f"{prefix}，但{resource_label}已超过同时看管 {cap} 台设备的上限。"
-            f"参与超限的占用中，有一段是{other_label}（{other_span}）。"
-            + suffix
+            f"参与超限的占用中，有一段是{other_label}（{other_span}）。" + suffix
         )
     return blamed, disposition, issue("locked_execution_resource_overlap", message)
 
@@ -228,7 +263,9 @@ def held_execution_overlap_reasons(
     for row in tail_downtimes:
         op = ops[row.row_idx]
         changes = ledger_changes_by_op[op["id"]]
-        span = f"{format_held_time(changes['continuation_tail_start'])} 至 {format_held_time(changes['continuation_eta'])}"
+        span = (
+            f"{format_held_time(changes['continuation_tail_start'])} 至 {format_held_time(changes['continuation_eta'])}"
+        )
         dt_span = f"{format_held_time(us_to_datetime(row.start_us))} 至 {format_held_time(us_to_datetime(row.end_us))}"
         problem = issue(
             "locked_downtime_conflict",
@@ -238,9 +275,13 @@ def held_execution_overlap_reasons(
         blockers.append(facts.public_issue(problem, op, disposition_op=op))
     for conflict in scan_conflicts:
         blamed, disposition, problem = _overlap_blocker(
-            conflict, frame.resource_key(conflict.resource_idx), ops,
-            held_by_op=held_by_op, ledger_changes_by_op=ledger_changes_by_op,
-            operators=operators, window=hold_window,
+            conflict,
+            frame.resource_key(conflict.resource_idx),
+            ops,
+            held_by_op=held_by_op,
+            ledger_changes_by_op=ledger_changes_by_op,
+            operators=operators,
+            window=hold_window,
         )
         blockers.append(facts.public_issue(problem, blamed, disposition_op=disposition))
     return blockers

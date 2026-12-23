@@ -82,12 +82,7 @@ def _scoped_source(target, batch, part, supplier, operations) -> Dict[str, Any]:
             "batch": batch["identity"]["revision"],
             "part": part["identity"]["revision"],
             "supplier": supplier["identity"]["revision"],
-            "operations": raw_facts(
-                [
-                    [op["row"][key] for key in OPERATION_REVISION_KEYS]
-                    for op in operations
-                ]
-            ),
+            "operations": raw_facts([[op["row"][key] for key in OPERATION_REVISION_KEYS] for op in operations]),
         },
     }
 

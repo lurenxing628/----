@@ -22,6 +22,8 @@ def default_preflight_date_window(today_date: Optional[date] = None) -> Tuple[st
     """默认初始排产日期范围唯一工厂：起始日（默认今日）至其后 6 天（共 7 个自然日）。"""
     start = date.today() if today_date is None else today_date
     return start.isoformat(), (start + timedelta(days=DEFAULT_PREFLIGHT_WINDOW_DAYS - 1)).isoformat()
+
+
 INPUT_FIELDS = ("batch_refs", "start_date", "end_date", "ready_check", "missing_resource_policy", "completed_policy")
 # 提交时可省略的项：不带 material_strategy 按整批齐套（规范后的输入总带上它）；不带 hold_window 按交付设置推算不重排时段；
 # 不带 search_depth_tier 按运行配置的搜索深度。
@@ -75,7 +77,9 @@ def hold_window(spec: HoldWindowSpec, *, start: datetime, snapshot) -> Tuple[Opt
     """
     if spec.mode != "default":
         return spec.bounds, "explicit"
-    return default_hold_window(start, enabled=snapshot.freeze_window_enabled, days=snapshot.freeze_window_days), "default"
+    return default_hold_window(
+        start, enabled=snapshot.freeze_window_enabled, days=snapshot.freeze_window_days
+    ), "default"
 
 
 def _point_label(value: datetime) -> str:
@@ -140,7 +144,9 @@ def admit_preflight_input(value) -> AdmittedRunInput:
 def admit_scheduling_preferences(value) -> Dict[str, Any]:
     """准入并规范化要记住的长期排产偏好（提交侧）：键集只认 ``INPUT_FIELDS`` 与可省略的 material_strategy、hold_window，
     带当次搜索深度等其他键按多余项拒绝；规范化与字段值、日期窗口的核对和排产检查同一套。"""
-    return _admit(value, PREFERENCE_OPTIONAL_FIELDS, "要记住的排产范围与规则不完整或有多余项，请刷新页面后重新选择。")[0]
+    return _admit(value, PREFERENCE_OPTIONAL_FIELDS, "要记住的排产范围与规则不完整或有多余项，请刷新页面后重新选择。")[
+        0
+    ]
 
 
 def _admit(value, optional, message) -> Tuple[Dict[str, Any], RunDates, HoldWindowSpec]:
@@ -172,8 +178,10 @@ def check_stored_input(value) -> AdmittedRunInput:
 def admit_run_window(value) -> Tuple[RunDates, HoldWindowSpec]:
     """起止日（``start_date``/``end_date``）与可选的不重排时段（``hold_window``）的唯一准入：运行输入的提交侧、
     存储侧与正式计划记下的物料策略（``material_policy``）都经这里，交出日期范围与三态不重排时段。"""
-    dates = RunDates(datetime.combine(local_date(value["start_date"], "start_date"), datetime.min.time()),
-                     local_date(value["end_date"], "end_date"))
+    dates = RunDates(
+        datetime.combine(local_date(value["start_date"], "start_date"), datetime.min.time()),
+        local_date(value["end_date"], "end_date"),
+    )
     if dates.end_date < dates.start.date():
         reject("结束日期不能早于开始日期。", fields=("end_date",))
     hold_spec = _hold_window(value["hold_window"], dates) if "hold_window" in value else HoldWindowSpec.default()

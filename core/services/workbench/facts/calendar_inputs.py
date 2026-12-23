@@ -86,8 +86,12 @@ def static_operator_row(record: Optional[Mapping[str, Any]]) -> CalOperatorRow:
 
 
 def _day_flags(row: Mapping[str, Any]) -> Tuple[bool, bool, bool, int]:
-    return (row["day_type"] == CalendarDayType.HOLIDAY.value, row["allow_normal"] == YesNo.YES.value,
-            row["allow_urgent"] == YesNo.YES.value, row["efficiency_bp"])
+    return (
+        row["day_type"] == CalendarDayType.HOLIDAY.value,
+        row["allow_normal"] == YesNo.YES.value,
+        row["allow_urgent"] == YesNo.YES.value,
+        row["efficiency_bp"],
+    )
 
 
 class CalendarContextEncoder:
@@ -115,11 +119,14 @@ class CalendarContextEncoder:
             days = pattern_days[profile_id]
             anchor = _shift_anchor(profile, days)
             if anchor is not None:
-                self._shifts[profile_id] = (CalShiftProfileRow(epoch_day(anchor), profile["cycle_days"]),
-                                            [days[offset] for offset in range(profile["cycle_days"])])
+                self._shifts[profile_id] = (
+                    CalShiftProfileRow(epoch_day(anchor), profile["cycle_days"]),
+                    [days[offset] for offset in range(profile["cycle_days"])],
+                )
 
-    def __call__(self, first_day: int, last_day: int, machine_keys: Sequence[str],
-                 operator_keys: Sequence[str]) -> Dict[str, Any]:
+    def __call__(
+        self, first_day: int, last_day: int, machine_keys: Sequence[str], operator_keys: Sequence[str]
+    ) -> Dict[str, Any]:
         """``CalendarEncoder``：按永久键表的顺序编号，停机取 ``rows`` 自带的、与视界相交的行（``horizon_downtimes``）。"""
         machines = _directory(machine_keys)
         return {
@@ -127,8 +134,9 @@ class CalendarContextEncoder:
             "downtimes": horizon_downtimes(self.rows.downtimes, machines, first_day, last_day),
         }
 
-    def encode(self, first_day: int, last_day: int, machines: Mapping[str, int],
-               operators: Mapping[str, int]) -> Dict[str, Any]:
+    def encode(
+        self, first_day: int, last_day: int, machines: Mapping[str, int], operators: Mapping[str, int]
+    ) -> Dict[str, Any]:
         """视界 ``[first_day, last_day]`` 上的日历上下文，不含停机（停机由 ``directory_downtimes`` /
         ``horizon_downtimes`` 编）。``machines`` / ``operators`` 是调用方已编好的目录（永久键 → 下标，按下标序排列）。"""
         rows, indexes = self.rows, {}
@@ -144,7 +152,9 @@ class CalendarContextEncoder:
             return period_set(self.periods.get(row["periods_json"]))
 
         default = next(iter(rows.defaults), None)
-        default_set = period_set(BUILTIN_DEFAULT_PERIOD_FACTS if default is None else self.periods.get(default["periods_json"]))
+        default_set = period_set(
+            BUILTIN_DEFAULT_PERIOD_FACTS if default is None else self.periods.get(default["periods_json"])
+        )
         global_days = []
         for day, row in self._global_days:
             if first_day <= day <= last_day:
@@ -153,7 +163,9 @@ class CalendarContextEncoder:
         personal_days = []
         for day, row in self._personal_days:
             if row["operator_id"] in operators and first_day <= day <= last_day:
-                personal_days.append(CalPersonalDayRow(operators[row["operator_id"]], day, *_day_flags(row), stored(row)))
+                personal_days.append(
+                    CalPersonalDayRow(operators[row["operator_id"]], day, *_day_flags(row), stored(row))
+                )
         personal_days.sort()
         profiles: Dict[str, int] = {}
         shift_profiles: List[CalShiftProfileRow] = []
@@ -194,13 +206,16 @@ def _directory(keys: Sequence[str]) -> Dict[str, int]:
 
 def directory_downtimes(rows: Iterable[Mapping[str, Any]], machines: Mapping[str, int]) -> List[DowntimeInputRow]:
     """有效停机里落在目录机台上的行，按目录下标编成线上行（不裁剪）。"""
-    return [DowntimeInputRow(machines[row["machine_id"]], row["start_us"], row["end_us"], 0)
-            for row in rows
-            if row["status"] == "active" and row["machine_id"] in machines]
+    return [
+        DowntimeInputRow(machines[row["machine_id"]], row["start_us"], row["end_us"], 0)
+        for row in rows
+        if row["status"] == "active" and row["machine_id"] in machines
+    ]
 
 
-def horizon_downtimes(rows: Iterable[Mapping[str, Any]], machines: Mapping[str, int], first_day: int,
-                      last_day: int) -> List[DowntimeInputRow]:
+def horizon_downtimes(
+    rows: Iterable[Mapping[str, Any]], machines: Mapping[str, int], first_day: int, last_day: int
+) -> List[DowntimeInputRow]:
     """``directory_downtimes`` 只取与视界 ``[first_day, last_day]`` 相交的行（不裁剪）。"""
     low, high = first_day * DAY_US, (last_day + 1) * DAY_US
     return directory_downtimes((row for row in rows if row["start_us"] < high and row["end_us"] > low), machines)
@@ -232,8 +247,9 @@ def unread_calendar_encoder(
 ) -> CalendarEncoder:
     """未读日历上下文编码器：动态日历字段留空，按静态设备/人员目录顺序带出状态与人员最大同时看机数。"""
 
-    def encode(_first_day: int, _last_day: int, machine_keys: Sequence[str],
-               operator_keys: Sequence[str]) -> Dict[str, Any]:
+    def encode(
+        _first_day: int, _last_day: int, machine_keys: Sequence[str], operator_keys: Sequence[str]
+    ) -> Dict[str, Any]:
         return {
             "cal_unread": True,
             "cal_machines": [CalMachineRow(_resource_state(machines.get(key))) for key in machine_keys],
@@ -251,14 +267,17 @@ def facts_calendar_encoder(
 ) -> CalendarContextEncoder:
     """The calendar context of read ``CalendarFacts`` rows (``calendar`` plus ``resources`` or ``resource_states``);
     callers that already indexed ``machines``/``operators`` by id pass them to avoid rebuilding the dicts."""
-    return CalendarContextEncoder(CalendarRows(
-        defaults=sources["defaults"],
-        global_days=sources["global"],
-        personal_days=sources["personal"],
-        operator_shifts={row["operator_id"]: row["shift_profile_id"] for row in sources["profiles"]},
-        shift_profiles={row["profile_id"]: row for row in sources["shift_profiles"]},
-        shift_patterns=sources["patterns"],
-        machines=machines if machines is not None else {row["machine_id"]: row for row in sources["machines"]},
-        operators=operators if operators is not None else {row["operator_id"]: row for row in sources["operators"]},
-        downtimes=sources["downtimes"],
-    ), PeriodFactsCache())
+    return CalendarContextEncoder(
+        CalendarRows(
+            defaults=sources["defaults"],
+            global_days=sources["global"],
+            personal_days=sources["personal"],
+            operator_shifts={row["operator_id"]: row["shift_profile_id"] for row in sources["profiles"]},
+            shift_profiles={row["profile_id"]: row for row in sources["shift_profiles"]},
+            shift_patterns=sources["patterns"],
+            machines=machines if machines is not None else {row["machine_id"]: row for row in sources["machines"]},
+            operators=operators if operators is not None else {row["operator_id"]: row for row in sources["operators"]},
+            downtimes=sources["downtimes"],
+        ),
+        PeriodFactsCache(),
+    )

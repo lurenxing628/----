@@ -90,7 +90,9 @@ def saved_effective_members(saved, rows, origin):
     validation's ``operation_identity_changed`` naming the scenario's task), and the unarranged work members but those
     the saved unplanned list says were deleted or replaced since."""
     changed_tasks = {
-        item["task_ref"] for item in saved["validation"]["issues"] if item["code"] == IDENTITY_CHANGED and "task_ref" in item
+        item["task_ref"]
+        for item in saved["validation"]["issues"]
+        if item["code"] == IDENTITY_CHANGED and "task_ref" in item
     }
     active_rows = [
         row for row in rows if row["operation_ref"] not in origin.exited_refs and row["task_ref"] not in changed_tasks

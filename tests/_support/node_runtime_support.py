@@ -41,7 +41,5 @@ def run_node(
         timeout=timeout,
     )
     if completed.returncode != 0:
-        raise AssertionError(
-            format_node_failure(completed.returncode, completed.stdout, completed.stderr, label)
-        )
+        raise AssertionError(format_node_failure(completed.returncode, completed.stdout, completed.stderr, label))
     return completed

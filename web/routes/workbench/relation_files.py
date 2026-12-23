@@ -75,7 +75,9 @@ def relation_import_preview(kind):
 def relation_import_prune(kind):
     relation_kind(kind)
     as_of = current_snapshot_time()
-    return _import_response(kind, prune_import_preview(PREVIEW_SCOPE, kind + ".import", _service(kind).preview_source), as_of)
+    return _import_response(
+        kind, prune_import_preview(PREVIEW_SCOPE, kind + ".import", _service(kind).preview_source), as_of
+    )
 
 
 @read_endpoint
@@ -94,8 +96,12 @@ def relation_import_confirm(kind):
         context_ref=ref,
         normalized_input={"preview_ref": ref},
         admit_ticket=lambda: admit_action_preview(
-            PREVIEW_SCOPE, ref, operation, body["write_token"],
-            expired_message=EXPIRED_MESSAGE, mismatch_message=IMPORT_MISMATCH_MESSAGE,
+            PREVIEW_SCOPE,
+            ref,
+            operation,
+            body["write_token"],
+            expired_message=EXPIRED_MESSAGE,
+            mismatch_message=IMPORT_MISMATCH_MESSAGE,
         ),
         guard=lambda ticket: ticket.confirm_live(),
         mutate=lambda preview: _service(kind).confirm_import(preview),
@@ -117,13 +123,25 @@ def relation_export_preview(kind):
         read_binding = resolve_read_snapshot(snapshot_ref)
         snapshot = rebind_read_snapshot(query_scope, scope.state_fingerprint(), snapshot_ref, binding=read_binding)
         service = WorkbenchRelationFileService(g.db, kind, current_app.logger, reader=reader)
-        arguments, count = service.preview_export(scope, selection, request=page_request, selected_refs=body.get("refs"))
+        arguments, count = service.preview_export(
+            scope, selection, request=page_request, selected_refs=body.get("refs")
+        )
         identity = export_identity(arguments)
         document = {"snapshot_ref": snapshot_ref, "arguments": arguments, "row_count": count}
-        ref, expires_at = retain_export(kind, document, read_binding,
-                                        key=(read_binding.scope, snapshot_ref, content_text(identity)))
-    return query_success({"export_ref": ref, "expires_at": expires_at, "selection": selection,
-                          "row_count": count, "scope": identity["scope"], "formats": FILE_FORMATS}, snapshot)
+        ref, expires_at = retain_export(
+            kind, document, read_binding, key=(read_binding.scope, snapshot_ref, content_text(identity))
+        )
+    return query_success(
+        {
+            "export_ref": ref,
+            "expires_at": expires_at,
+            "selection": selection,
+            "row_count": count,
+            "scope": identity["scope"],
+            "formats": FILE_FORMATS,
+        },
+        snapshot,
+    )
 
 
 @read_endpoint

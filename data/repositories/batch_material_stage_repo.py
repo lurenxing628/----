@@ -15,7 +15,9 @@ class BatchMaterialStageRepository(BaseRepository):
 
     def bind(self, requirement_id, operation_id):
         """把一条尚未绑定的物料需求绑到使用工序上。"""
-        self.execute("INSERT INTO BatchMaterialStages(requirement_id,operation_id) VALUES(?,?)", (requirement_id, operation_id))
+        self.execute(
+            "INSERT INTO BatchMaterialStages(requirement_id,operation_id) VALUES(?,?)", (requirement_id, operation_id)
+        )
 
     def replace_operation(self, requirement_id, operation_id):
         """改绑一条需求的使用工序；``operation_id`` 为空表示改为开工前用料。"""
@@ -26,12 +28,16 @@ class BatchMaterialStageRepository(BaseRepository):
     def replace_arrivals(self, requirement_id, arrivals):
         self.execute("DELETE FROM BatchMaterialArrivals WHERE requirement_id=?", (requirement_id,))
         for row in arrivals:
-            self.execute("INSERT INTO BatchMaterialArrivals(requirement_id,arrival_date,quantity) VALUES(?,?,?)",
-                         (requirement_id, row["arrival_date"], row["quantity"]))
+            self.execute(
+                "INSERT INTO BatchMaterialArrivals(requirement_id,arrival_date,quantity) VALUES(?,?,?)",
+                (requirement_id, row["arrival_date"], row["quantity"]),
+            )
 
     def record_split(self, source, child, original, quantity, day):
-        self.execute("INSERT INTO BatchQuantitySplits(source_batch_id,child_batch_id,original_quantity,split_quantity,allocation_date) VALUES(?,?,?,?,?)",
-                     (source, child, original, quantity, day))
+        self.execute(
+            "INSERT INTO BatchQuantitySplits(source_batch_id,child_batch_id,original_quantity,split_quantity,allocation_date) VALUES(?,?,?,?,?)",
+            (source, child, original, quantity, day),
+        )
 
     def delete_split(self, child):
         """撤销拆批：删掉 ``child`` 作为拆出的卡的那条拆批关系（每张卡只有一条，见 ``child_batch_id`` 唯一约束）。"""
