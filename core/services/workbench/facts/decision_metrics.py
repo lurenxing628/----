@@ -168,13 +168,13 @@ def delivery_metric_values(summary, covered_refs=None, closed_out_refs=None):
     return result
 
 
-def candidate_metrics(candidate, tasks, facts, batch_refs, *, saved, delivery_items, delivery_summary, operation_scope):
+def candidate_metrics(candidate, arranged, facts, batch_refs, *, saved, delivery_items, delivery_summary, operation_scope):
     """``saved`` is the catalog card's ``metrics`` of the same archive (``candidate_projection.metrics``)."""
     refs, deferred, skipped, closed_out = operation_scope
     active_refs = refs - closed_out
     deferred_active = deferred & active_refs
     expected = active_refs - deferred_active
-    scheduled = {row["operation_ref"] for row in tasks} & expected
+    scheduled = arranged.keys() & expected
     missing = expected - scheduled
     state = "partial" if missing or skipped else "complete"
     schedulable = {"state": state, "expected_count": len(expected), "scheduled_count": len(scheduled),

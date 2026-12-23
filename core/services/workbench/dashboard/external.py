@@ -14,7 +14,6 @@ from core.models.workbench_dashboard import MAX_ROWS, bounded
 from core.services.workbench.outsourcing.service import WorkbenchOutsourcingService
 from core.shared.local_datetime import us_to_datetime
 
-from .external_sources import gap
 from .facts import source_issue
 from .projection import category
 
@@ -47,6 +46,11 @@ def summary():
     }
 
 
+def _gap(ref, title, issues):
+    return {"source_ref": ref, "subject": title, "code": issues[0]["code"],
+            "message": "；".join(issue["message"] for issue in issues)}
+
+
 def _receipt_risk(item):
     if item["overdue"]:
         return {"active": True, "code": "outsourcing_overdue", "message": "外协超过真实登记的计划回厂时点。"}
@@ -58,7 +62,7 @@ def _receipt_risk(item):
 def _capture_receipt(reader, now, ref, header, latest, sources):
     item, registered = reader.receipt_from_facts(header, latest, now, sources=sources)
     if registered is None:
-        source_gap = gap(ref, item["target"]["batch"]["business_code"], item["issues"])
+        source_gap = _gap(ref, item["target"]["batch"]["business_code"], item["issues"])
         source_gap["kind"] = "receipt_source_gap"
         risk = {"active": None, "code": source_gap["code"], "message": source_gap["message"]}
     else:
@@ -97,7 +101,7 @@ def _completed_unregistered_gaps(result, rows):
         completed_refs.add(op_ref)
         result["completed_unregistered_count"] += 1
         label, business_code = row["op_type_name"], row["op_code"]
-        detail = gap(
+        detail = _gap(
             op_ref,
             row["batch_id"] + " · " + label + "（" + business_code + "）",
             [source_issue("completed_without_outsourcing_receipt", "现场报工已确认整道完工，但尚未登记外协收发单，请补齐核对。")],

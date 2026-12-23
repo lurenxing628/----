@@ -20,11 +20,6 @@ def _minutes_between(planned_dt, actual_dt):
     return round((actual_dt - planned_dt).total_seconds() / 60, 2)
 
 
-def local_time(value):
-    parsed = local_dt(value)
-    return parsed.isoformat() if parsed is not None else None
-
-
 def minutes(planned, actual):
     if planned is None or actual is None:
         return None

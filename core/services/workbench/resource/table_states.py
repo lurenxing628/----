@@ -5,8 +5,6 @@ from __future__ import annotations
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any, Dict
 
-from .state_projection import machine_write_state, operator_write_state
-
 if TYPE_CHECKING:
     from .table_facts import ResourceTableFacts
 
@@ -52,18 +50,25 @@ def _resource_state(facts: ResourceTableFacts, kind, code, counts, patterns):
     raw = facts.raw_record(kind, code)
     profile_name, key = ("groups", "machine_id") if kind == "machine" else ("operator_profiles", "operator_id")
     profile = facts.raw_lookup(profile_name, key).get(code)
+    state = {"identity": asdict(facts.identity(kind, code)), "record": raw, "profile": profile, "dependencies": counts}
     if kind == "machine":
-        return machine_write_state(facts.identity(kind, code), raw, profile, counts,
-                                   [facts.raw_related("op_type", item) for item in facts.machine_types(code)],
-                                   facts.raw_related("machine_group", profile["group_id"]) if profile else None)
+        return {
+            **state,
+            "op_types": [facts.raw_related("op_type", item) for item in facts.machine_types(code)],
+            "group": facts.raw_related("machine_group", profile["group_id"]) if profile else None,
+        }
     skills = facts.grouped("skills", "operator_id")[code]
     authorizations = facts.grouped("authorizations", "operator_id")[code]
     shift = profile["shift_profile_id"] if profile else None
-    return operator_write_state(facts.identity(kind, code), raw, profile, counts, skills,
-                                [facts.raw_related("op_type", row["op_type_id"]) for row in skills], authorizations,
-                                [facts.raw_related("machine", row["machine_id"]) for row in authorizations],
-                                None if shift is None else facts.raw_related("shift_profile", shift),
-                                patterns.get(shift, []))
+    return {
+        **state,
+        "skills": skills,
+        "skill_types": [facts.raw_related("op_type", row["op_type_id"]) for row in skills],
+        "machine_authorizations": authorizations,
+        "authorized_machines": [facts.raw_related("machine", row["machine_id"]) for row in authorizations],
+        "shift": None if shift is None else facts.raw_related("shift_profile", shift),
+        "shift_pattern": patterns.get(shift, []),
+    }
 
 
 def _supplier_state(facts: ResourceTableFacts, code, counts):

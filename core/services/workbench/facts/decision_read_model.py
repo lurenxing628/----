@@ -23,9 +23,8 @@ from .changeovers import (
 )
 from .completion_scope import project_completion_summary
 from .decision_baseline import read_decision_baseline
-from .decision_candidate import project_candidate_summary
 from .decision_delivery import admit_decision_delivery, admit_official_delivery, admit_unbased_decision_delivery
-from .decision_metrics import admission_deferred_refs, project_official_core_metrics
+from .decision_metrics import admission_deferred_refs, candidate_metrics, project_official_core_metrics
 from .decision_preparation import (
     admission_operation_standards,
     admission_standard_efforts,
@@ -425,8 +424,12 @@ def _build_candidate_bundle(candidate, packet, tasks, segments_by_row, delivery,
     catalog = candidate_summary(candidate, disposition, scheduled_op_ids=packet["scheduled_op_ids"],
                                 closed_out_ids=closed_out_ids,
                                 unplanned_summary=packet["unplanned_reason_summary"])
-    summary = project_candidate_summary(candidate, tasks, facts, batch_refs, selection, delivery, delivery_summary,
-                                        operation_scope=operation_scope, catalog=catalog)
+    arranged = by_operation(tasks)
+    coverage, metrics = candidate_metrics(
+        candidate, arranged, facts, batch_refs, saved=catalog["metrics"], delivery_items=delivery,
+        delivery_summary=delivery_summary, operation_scope=operation_scope,
+    )
+    roles = ["recommended"] if ref == selection["selected_candidate_ref"] else []
     execution_seed_op_refs = {
         facts.operation_refs[t["op_id"]]
         for t in candidate["artifact"]["results"]
@@ -442,8 +445,15 @@ def _build_candidate_bundle(candidate, packet, tasks, segments_by_row, delivery,
     selected_tasks = [row for row in tasks if row["operation_ref"] in scope_op_refs]
     selected_occ_tasks = [row for row in occ_tasks if row["operation_ref"] in scope_op_refs]
     res_views = _resource_views(selected_tasks, tasks, selected_occ_tasks, occ_tasks, occ_intervals)
-    arranged = by_operation(tasks)
-    summary.update(catalog=catalog, scheduled_operation_refs=sorted(arranged), resource_views=res_views)
+    summary = {
+        **catalog,
+        "coverage": coverage,
+        "metrics": metrics,
+        "selection_role": roles + catalog["representative_objectives"],
+        "catalog": catalog,
+        "scheduled_operation_refs": sorted(arranged),
+        "resource_views": res_views,
+    }
     # 换型补入候选没有排程行的归档有效实绩（含结案与未排余段的暂停历史段）作前序；容量占用仍只由已排任务提供。
     occupancy = encode_side_occupancy(occ_tasks, occ_intervals, intervals,
                                       background_entries_outside(background, arranged.keys()))
