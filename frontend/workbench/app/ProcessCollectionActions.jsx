@@ -28,12 +28,7 @@ function ProcessCollectionActions({ request, command, basis, onClose, onCommitte
     tokenOf: value => value.data.write_context.write_token
   });
   const reread = useGuardedRun({ intent: command, guardOwner: guardId, getSubject: () => request });
-  const refreshSnapshot = React.useCallback(async signal => {
-    const scope = { ...request.scope, page: 1, size: request.page_size, snapshot_ref: undefined };
-    const value = await APSProcessAPI.list('part', scope, signal);
-    return value.meta.snapshot_ref;
-  }, [request]);
-  const ticket = useSnapshotTicket(request.snapshot_ref, refreshSnapshot);
+  const ticket = useSnapshotTicket(request.snapshot_ref, signal => APSProcessAPI.refreshPartSnapshot(request, signal));
   const done = command.phase === 'done';
   const saved = done ? command.result.data : null;
   const result = preview.value, data = result && result.data;

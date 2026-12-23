@@ -1,6 +1,5 @@
 import React from './shared/runtime/react.js';
 import A from './RunCandidateAPI.js';
-import N from './RunCandidateAnalysisAPI.js';
 import D from './RunDecisionAPI.js';
 import C from './RunCandidateControls.jsx';
 import { Button } from './ResourceControls.jsx';
@@ -353,7 +352,7 @@ function Workspace({ initialContext, onNavigate, renderAdoption, renderTrial, na
   // 采用记录同样绑展示中的首屏快照票：同一候选刷新时父读取进行中保留已读记录，新首屏到了再读；换候选同一渲染即清空。
   // 父读取进行中（stale）停用后 history.result 仍是上一次的记录，但返回上下文 back 只在 liveData 落定后才带当前页签、所选批次和明细筛选，
   // 所以「打开原计划」同时认 stale：父刷新期间锁住，免得跳走后返回丢掉当前页签。
-  const history = useQuery(signal => N.adoptions(liveSelected.candidate_ref, signal), [intendedSelectedRef, result && result.meta.snapshot_ref], { enabled: !!liveSelected && historyOpen, keep: intendedSelectedRef });
+  const history = useQuery(signal => A.adoptions(liveSelected.candidate_ref, signal), [intendedSelectedRef, result && result.meta.snapshot_ref], { enabled: !!liveSelected && historyOpen, keep: intendedSelectedRef });
   const intendedSelected = data && data.candidates.find(row => row.candidate_ref === intendedSelectedRef);
   const intendedSameCandidate = Boolean(
     data && data.candidates.length > 0

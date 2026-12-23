@@ -1,6 +1,5 @@
 import React from './shared/runtime/react.js';
 import A from './RunCandidateAPI.js';
-import N from './RunCandidateAnalysisAPI.js';
 import D from './RunDecisionAPI.js';
 import C from './RunCandidateControls.jsx';
 import { useQuery } from './shared/session/query.js';
@@ -122,9 +121,9 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
   // 可比较状态、变化工序集合和「只看变化」不在刷新期间假翻转，甘特画板不因此归零；取消读取、出错或换候选时保留值清空。
   // 依赖主读取当前结果的跳转与定位只认 live 和各子读取当前的 result（analysisReady / History busy）。
   // 采用记录只属于候选本身，不随主读取的读取范围或快照票重读；刷新与采用确收（historyRead.reload）时才重读。
-  const analysisRead = useQuery(signal => N.analysis(candidateRef, signal),
+  const analysisRead = useQuery(signal => A.analysis(candidateRef, signal),
     [candidateRef, revision, analysisPaused], { enabled: !!shown && !analysisPaused && !isReference, keep: candidateRef });
-  const historyRead = useQuery(signal => N.adoptions(candidateRef, signal),
+  const historyRead = useQuery(signal => A.adoptions(candidateRef, signal),
     [candidateRef, revision], { enabled: !!shown && tab === 'history' && !historyPaused && !isReference, keep: candidateRef });
   const analysis = shown && analysisRead.shown ? analysisRead.shown.data : null, analysisReady = live && !!analysisRead.result;
   WorkbenchCaption.useCaption(shown && !read.loading && !read.error && shown.candidate.label ? {
@@ -154,13 +153,6 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
     },
   };
   const displayChangedOnly = canCompare && changedOnly;
-  const baselineRefs = React.useMemo(() => {
-    const refs = new Set();
-    if (baseline.enabled && baseline.result && baseline.result.data) {
-      for (const row of baseline.result.data.comparisons) refs.add(row.operation_ref);
-    }
-    return refs;
-  }, [baseline.enabled, baseline.result]);
   const chosen = selected && selected.result === result ? selected.task : null, chosenSegment = chosen ? selected.segment : null;
   const chosenBaseline = !chosen
     && baseline.enabled
@@ -168,7 +160,6 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
     && baselineSelected
     && baselineSelected.result === result
     && baselineSelected.baselineResult === baseline.result
-    && baselineRefs.has(baselineSelected.item.comparison.operation_ref)
     && (!displayChangedOnly || changed.has(baselineSelected.item.comparison.operation_ref))
     ? baselineSelected.item
     : null;

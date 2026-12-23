@@ -38,8 +38,18 @@ function download(value, result) {
   return value;
 }
 const read = (path, query, signal) => T.read(BASE + path, query, { signal, timeout: 60000 });
-async function identity(candidateRef, signal) {
-  check(ref48(candidateRef)); return read('/candidates/' + candidateRef + '/identity', {}, signal);
+async function candidateRead(candidateRef, leaf, signal) {
+  check(ref48(candidateRef));
+  return read('/candidates/' + candidateRef + '/' + leaf, {}, signal);
+}
+const identity = (candidateRef, signal) => candidateRead(candidateRef, 'identity', signal);
+const analysis = (candidateRef, signal) => candidateRead(candidateRef, 'analysis', signal);
+const adoptions = (candidateRef, signal) => candidateRead(candidateRef, 'adoptions', signal);
+async function baseline(data, signal) {
+  const q = { sort: 'sequence', order: 'asc' }, t = data.time_scope;
+  if (t.range_start !== null || t.range_end !== null) { q.range_start = t.range_start; q.range_end = t.range_end; }
+  if (data.batch_ref !== null) q.batch_ref = data.batch_ref;
+  return read('/candidates/' + data.candidate.candidate_ref + '/baseline', q, signal);
 }
 async function catalog(runRef, query, signal) {
   check(ref48(runRef)); return read('/runs/' + runRef + '/candidates', catalogScope(query), signal);
@@ -55,8 +65,8 @@ async function exportFile(candidateRef, query, snapshotRef, fmt, signal) {
   return { blob: file.blob, filename: file.filename, candidate_ref: file.header('X-Workbench-Candidate-Ref'),
     snapshot_ref: file.header('X-Workbench-Snapshot-Ref'), task_count: headerCount('X-Workbench-Task-Count'), row_count: headerCount('X-Workbench-Row-Count') };
 }
-const RunCandidateAPI = { identity, catalog, workspace, export: exportFile, check, checkRange, catalogScope,
+const RunCandidateAPI = { identity, analysis, adoptions, baseline, catalog, workspace, export: exportFile, check, checkRange, catalogScope,
   workspaceScope, download };
-export { RunCandidateAPI, identity, catalog, workspace, exportFile as export, check, checkRange, catalogScope,
+export { RunCandidateAPI, identity, analysis, adoptions, baseline, catalog, workspace, exportFile as export, check, checkRange, catalogScope,
   workspaceScope, download };
 export default RunCandidateAPI;

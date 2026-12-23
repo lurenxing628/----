@@ -4,7 +4,7 @@ import B from './RunBaselineModel.js';
 import SegmentLaneModel from './SegmentLaneModel.js';
 import { Button } from './ResourceControls.jsx';
 import { useQuery } from './shared/session/query.js';
-import RunBaselineAPI from './RunBaselineAPI.js';
+import RunCandidateAPI from './RunCandidateAPI.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import ArrangementExecutor from './ArrangementExecutor.js';
 import { WorkbenchReference, WorkbenchError } from './WorkbenchReferences.jsx';
@@ -12,7 +12,7 @@ import { WorkbenchReference, WorkbenchError } from './WorkbenchReferences.jsx';
 function useBaseline(data, available) {
   const [enabled, setEnabled] = React.useState(false);
   const active = enabled && available;
-  const read = useQuery(signal => RunBaselineAPI.read(data, signal), [data], { enabled: active });
+  const read = useQuery(signal => RunCandidateAPI.baseline(data, signal), [data], { enabled: active });
   return { ...read, retainedResult: read.result, result: active ? read.result : null, error: active ? read.error : null,
     busy: active && read.loading, enabled: active, toggle: setEnabled, retry: read.reload };
 }

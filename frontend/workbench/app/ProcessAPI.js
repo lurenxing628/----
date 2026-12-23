@@ -25,6 +25,12 @@ function filePath(kind, action) {
 }
 const APSProcessAPI = {
   list(kind, scope, signal) { return base.query(part(kind), tableRequest(scope), signal); },
+  async refreshPartSnapshot(request, signal) {
+    const value = request.target_ref
+      ? await APSProcessAPI.detail('part', request.target_ref, signal)
+      : await APSProcessAPI.list('part', { ...request.scope, page: 1, size: request.page_size, snapshot_ref: undefined }, signal);
+    return value.meta.snapshot_ref;
+  },
   async listPage(kind, scope, signal) {
     const { response } = await readPagedPage({
       page: scope.page,

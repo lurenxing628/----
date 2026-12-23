@@ -46,16 +46,7 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
       if (preview.withdraw(value => value.data.preview_ref === previewRef)) setGroups([]);
     }
   });
-  const refreshSnapshot = React.useCallback(async signal => {
-    if (request.target_ref) {
-      const value = await APSProcessAPI.detail('part', request.target_ref, signal);
-      return value.meta.snapshot_ref;
-    }
-    const scope = { ...request.scope, page: 1, size: request.page_size, snapshot_ref: undefined };
-    const value = await APSProcessAPI.list('part', scope, signal);
-    return value.meta.snapshot_ref;
-  }, [request]);
-  const ticket = useSnapshotTicket(request.snapshot_ref, refreshSnapshot);
+  const ticket = useSnapshotTicket(request.snapshot_ref, signal => APSProcessAPI.refreshPartSnapshot(request, signal));
   const result = preview.value, data = result && result.data, busy = preview.loading;
   const locked = command.busy || template.busy || exporter.busy;
   const controlsDisabled = locked || command.phase === 'done' || busy;

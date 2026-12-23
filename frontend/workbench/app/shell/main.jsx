@@ -19,7 +19,6 @@ import ResourceLive from '../ResourceLive.jsx';
 import BatchWorkspace from '../BatchWorkspace.jsx';
 import { PlanCenterWorkspace, RunWorkspace } from '../SchedulingWorkspace.jsx';
 import ReportWorkspace from '../ReportWorkspace.jsx';
-import ReviewWorkspace from '../ReviewWorkspace.jsx';
 import CalibrationWorkspace from '../CalibrationWorkspace.jsx';
 import MasterOverviewWorkspace from '../MasterOverviewWorkspace.jsx';
 import FieldWorkspace from '../FieldWorkspace.jsx';
@@ -349,8 +348,7 @@ function WorkbenchShell({ page, theme, navigate, switchTab, openHelp, messages, 
       : view === 'system' ? <SystemLive boot={boot} theme={preference.theme} initialContext={context} onNavigate={navigate} /> : view === 'process' ? <ResourceLive key={view + ':' + page.key} onNavigate={navigate} initialContext={context} />
       : view === 'batches' ? <BatchWorkspace key={view + ':' + page.key} onNav={navigate} initialContext={context} />
       : view === 'analysis' || view === 'gantt' || view === 'delay' ? <PlanCenterWorkspace key={view + ':' + page.key} view={view} variant={WorkbenchNavigation.variant(boot, view, context)} onNavigate={navigate} initialContext={context} />
-      : view === 'reports' ? <ReportWorkspace key={view + ':' + page.key} onNav={navigate} initialContext={context} />
-      : view === 'review' ? <ReviewWorkspace key={view + ':' + page.key} onNav={navigate} initialContext={context} />
+      : view === 'reports' || view === 'review' ? <ReportWorkspace mode={view} key={view + ':' + page.key} onNav={navigate} initialContext={context} />
       : view === 'calib' ? <CalibrationWorkspace key={view + ':' + page.key} onNavigate={navigate} initialContext={context} />
       : view === 'basedata' ? <MasterOverviewWorkspace key={view + ':' + page.key} onNavigate={navigate} initialContext={context} />
       : view === 'field' ? <FieldWorkspace key={view + ':' + page.key} onNavigate={navigate} initialContext={context} />
