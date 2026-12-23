@@ -304,18 +304,37 @@ function compile(request) {
   return { outputs };
 }
 
+function checkImportGraph(inputs) {
+  const active = new Set(), done = new Set();
+  function visit(source) {
+    if (done.has(source)) return;
+    if (active.has(source)) {
+      const stack = [...active];
+      throw new Error('Circular workbench import: ' + stack.slice(stack.indexOf(source)).concat(source).join(' -> '));
+    }
+    active.add(source);
+    for (const imp of inputs[source].imports) {
+      if (imp.external) throw new Error('Unsupported bare or remote import specifier in offline build: ' + imp.path);
+      if (imp.kind === 'import-statement' || imp.kind === 'require-call') visit(imp.path);
+    }
+    active.delete(source);
+    done.add(source);
+  }
+  for (const source of Object.keys(inputs)) visit(source);
+}
+
 function bundleSingleEntry(entryAbs, appDir, inputSet) {
   const realAppDir = fs.realpathSync(appDir);
   const result = esbuild.buildSync({
     entryPoints: [entryAbs], bundle: true, platform: 'browser', format: 'iife', packages: 'external',
     target: 'chrome109', charset: 'utf8', write: false, metafile: true, logLevel: 'silent',
   });
-  for (const [depRelPath, inputMeta] of Object.entries(result.metafile.inputs)) {
+  checkImportGraph(result.metafile.inputs);
+  for (const depRelPath of Object.keys(result.metafile.inputs)) {
     const depAbs = fs.realpathSync(path.resolve(depRelPath));
     const rel = path.relative(realAppDir, depAbs).split(path.sep).join('/');
     if (rel.startsWith('..') || path.isAbsolute(rel)) throw new Error('Missing module in frontend/workbench/app: ' + rel);
     assertNoDynamicImport(fs.readFileSync(depAbs, 'utf8'), rel);
-    for (const imp of inputMeta.imports) if (imp.external) throw new Error('Unsupported bare or remote import specifier in offline build: ' + imp.path);
     inputSet.add(rel);
   }
   return result.outputFiles[0].text;

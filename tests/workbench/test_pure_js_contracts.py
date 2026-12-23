@@ -13,6 +13,7 @@ from core.services.workbench.facts.execution_projection import EXECUTION_STATE_T
 from core.services.workbench.report.columns import DEFAULT_REPORT_TOPIC, REPORT_TOPICS
 from core.services.workbench.report.compact_facts import ReportPlanRow
 from core.shared.local_datetime import datetime_to_us
+from scripts.workbench.build import build, retired_generated_assets
 from tests._support.node_runtime_support import run_node
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -37,6 +38,16 @@ def _eval_esm_json(body: str) -> dict:
 def test_pure_js_contracts_suite():
     result = run_node([ROOT / "tests/workbench/pure_js_contracts.cjs"], cwd=ROOT, label="pure_js_contracts")
     assert "pure_js_contracts passed" in result.stdout
+
+
+def test_workbench_production_assets_match_sources(tmp_path):
+    output = tmp_path / "workbench"
+    build(ROOT, output)
+    published = ROOT / "static/workbench"
+    files = [path.relative_to(output) for path in output.rglob("*") if path.is_file()]
+    assert not retired_generated_assets(published, ["workbench/" + path.as_posix() for path in files])
+    stale = [path for path in files if (published / path).read_bytes() != (output / path).read_bytes()]
+    assert not stale, f"Rebuild with scripts/workbench/build.py: {stale}"
 
 
 def test_cross_language_objectives_execution_states_and_executors_match():
