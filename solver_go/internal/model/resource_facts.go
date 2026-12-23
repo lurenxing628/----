@@ -10,11 +10,11 @@ import (
 // ResourceFacts 是一张有效卡的 7 项内部资源展示事实：只计本卡固定安排（硬底种子与保留底盘）的正长自制占用、本卡新排的正长自制结果与
 // 本卡结果工序（暂停工序）的范围外历史段；点事件与外协不计。
 type ResourceFacts struct {
-	makespanInternalUs             int64
-	machineUsed, operatorUsed      uint32
-	operatorUsedCapacity           uint32
-	machineBusyUs, operatorBusyUs  int64
-	operatorEffectiveBusyUs        int64
+	makespanInternalUs            int64
+	machineUsed, operatorUsed     uint32
+	operatorUsedCapacity          uint32
+	machineBusyUs, operatorBusyUs int64
+	operatorEffectiveBusyUs       int64
 }
 
 // Fill 把 7 项资源事实写进卡头：这 7 个字段只经这里写出。

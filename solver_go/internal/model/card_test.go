@@ -485,4 +485,3 @@ func TestMarkHardRushResourcesSkillFilter(t *testing.T) {
 		checkRushMarks(t, c, []rushCase{{k.name, rushProbe(c, rushC, 0, rushNone), k.want}})
 	}
 }
-

@@ -116,4 +116,3 @@ func TestOccupancyGoldenShiftBuckets(t *testing.T) {
 	}))
 	occCheckText(t, "桶计数与单元格数", fmt.Sprint(resp.OccQueryFacts, len(resp.OccCells)), fmt.Sprint([]wire.OccQueryRow{{BucketCount: 3}}, 0))
 }
-

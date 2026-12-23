@@ -311,7 +311,7 @@ func TestAutoAssignSkipsSlowPairsWhenPrevTieHolds(t *testing.T) {
 	}
 	req.SolveOps = []wire.SolveOpRow{
 		released(fixed(internalOp(0, 10, 1, 0, 2*hourUs), 2, 2), at(monday, 8)+30*minuteUs), // 首派占 M2/O2 08:30..10:30
-		internalOp(1, 20, 1, 0, hourUs),                                                     // 自动派工：并列 (M0,O0),(M1,O1) 08..09，慢配对 (M2,O2) 08:30..09:30
+		internalOp(1, 20, 1, 0, hourUs), // 自动派工：并列 (M0,O0),(M1,O1) 08..09，慢配对 (M2,O2) 08:30..09:30
 	}
 	finalize(&req, chain(&req))
 	card := cardOf(t, &req)

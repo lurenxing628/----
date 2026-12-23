@@ -35,9 +35,9 @@ type CardEnv struct {
 	cands  [][]MachineCandidate // 按工序行：本卡待排自制工序的候选（预设或松弛后的空预设，扣掉本卡证明的排除人员）
 	covers []pairCover          // AutoAssign 时按工序行：cands 的覆盖描述
 
-	expLo, exp   []uint32 // 批次 b 的解码目标是 exp[expLo[b]:expLo[b+1]]，按 (Seq, OpIdx) 升序
-	pendLo, pend []uint32 // 批次 b 的待排（解码目标去掉预隔离）是 pend[pendLo[b]:pendLo[b+1]]
-	movable      []uint32 // 本卡有待排工序的批次（可移动批次），批次下标升序
+	expLo, exp    []uint32 // 批次 b 的解码目标是 exp[expLo[b]:expLo[b+1]]，按 (Seq, OpIdx) 升序
+	pendLo, pend  []uint32 // 批次 b 的待排（解码目标去掉预隔离）是 pend[pendLo[b]:pendLo[b+1]]
+	movable       []uint32 // 本卡有待排工序的批次（可移动批次），批次下标升序
 	avgProcUs     int64
 	latestFinish  []finishLimit // 按工序行，仅有待排工序受固定后道约束时建立
 	softDueFinish []finishLimit // 按工序行，仅有待排工序有有限批次交期时建立（仅作派工评分参考）

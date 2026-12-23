@@ -66,7 +66,7 @@ func newDecoder(c *model.CardEnv) decoder {
 		dueExclUs: make([]int64, nb), dueKnown: make([]bool, nb),
 		calFirstUs: c.CalFirstUs(),
 		batchRank:  make([]uint32, nb),
-		timelines: make([]slot.Timeline, nr), busyUs: make([]int64, nr), machineTypes: make([][]typeEntry, nr),
+		timelines:  make([]slot.Timeline, nr), busyUs: make([]int64, nr), machineTypes: make([][]typeEntry, nr),
 		progress: make([]int64, nb), groups: make([]groupBlock, len(req.SolveExtGroups)), memoOf: make([]int32, n),
 		pinOf: make([]int32, n), done: make([]bool, n), lower: make([]int64, n), blocked: make([]bool, n),
 		remainingPred: make([]uint32, n), nextIdx: make([]int, nb), readyPos: make([]int, n),

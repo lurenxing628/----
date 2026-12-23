@@ -308,7 +308,7 @@ func TestAssessFillsMultiMachineCapacityAndS5Degradation(t *testing.T) {
 		{OpID: 903, MachineIdx: 0, OperatorIdx: 0, StartUs: at(monday, 13), EndUs: at(monday, 14)},
 	}
 	jointHit, histHit, okPar := c.pending(), c.pending(), c.pending()
-	c.fill(jointHit, at(monday, 8), at(monday, 9), 2, 0) // S3：历史(1)+硬底(1)=2 >= K=2
+	c.fill(jointHit, at(monday, 8), at(monday, 9), 2, 0)  // S3：历史(1)+硬底(1)=2 >= K=2
 	c.fill(histHit, at(monday, 11), at(monday, 12), 2, 0) // S1：纯历史(2) >= K=2
 	c.fill(okPar, at(monday, 13), at(monday, 14), 2, 0)   // 深度 1 < K=2，保留
 	checkIssues(t, "S1+S3 联合满载", c, nil, []wire.SolveFillIssueRow{

@@ -432,10 +432,10 @@ func TestBackwardLatestStartDeficit(t *testing.T) {
 	c := admitEval(t, f)
 	lo := dayStart(dec14)
 	cases := []struct {
-		name           string
-		lower, by, w   int64
-		maxDay         int32
-		want           int64
+		name         string
+		lower, by, w int64
+		maxDay       int32
+		want         int64
 	}{
 		{"区间够排跨午休", lo, at(dec14, 15, 0), 4 * hourUs, dec15, at(dec14, 10, 0)},
 		{"区间够排恰落段首", lo, at(dec14, 12, 0), 4 * hourUs, dec15, at(dec14, 8, 0)},

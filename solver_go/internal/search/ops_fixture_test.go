@@ -315,4 +315,3 @@ func fxPropose(o *ops, seen map[string]bool, reused *uint32, stage improveStage,
 	*reused += g.reused
 	return g.props
 }
-

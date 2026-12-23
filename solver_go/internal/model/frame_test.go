@@ -196,4 +196,3 @@ func TestFrameCandidatesVariants(t *testing.T) {
 		t.Fatal("非自动派工不建设备索引与覆盖描述")
 	}
 }
-
