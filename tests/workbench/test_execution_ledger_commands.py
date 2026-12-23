@@ -31,10 +31,14 @@ def test_correct_keeps_stable_number_and_every_original_value(ledger_case):
     assert error.value.code == "stale_write"
 
 
-@pytest.mark.parametrize(("field", "value"), [("actual_start", "２０２６-09-09T08:00:00"),
-                                              ("actual_end", "2026-09-09T10:0０:00")])
-def test_full_width_digits_in_report_times_are_rejected_as_invalid_input(ledger_case, field, value):
-    """全角年份或全角分钟在准入就按格式不对拒绝（422），不会存进去再在读取时炸成 500。"""
+@pytest.mark.parametrize(("field", "value"), [
+    ("actual_start", "２０２６-09-09T08:00:00"),
+    ("actual_end", "2026-09-09T10:0０:00"),
+    ("actual_start", "2026/09/09T08:00:00"),
+    ("actual_start", "2026-09-09 08:30"),
+    ("actual_end", "   "),
+])
+def test_invalid_report_times_are_rejected_before_writing(ledger_case, field, value):
     case = ledger_case
     before = all_rows(case.conn)
     with pytest.raises(WorkbenchCommandRejected) as error:

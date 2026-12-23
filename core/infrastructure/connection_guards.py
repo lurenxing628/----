@@ -14,18 +14,8 @@ _QUERY_ONLY: ContextVar[Tuple[sqlite3.Connection, ...]] = ContextVar("aps_query_
 
 
 @contextmanager
-def readonly_connection(conn: sqlite3.Connection) -> Iterator[None]:
-    """登记新建的 SQLite 原生只读连接（如 mode=ro&immutable=1），使 query_only 直接短路免发 PRAGMA。"""
-    token = _QUERY_ONLY.set(_QUERY_ONLY.get() + (conn,))
-    try:
-        yield
-    finally:
-        _QUERY_ONLY.reset(token)
-
-
-@contextmanager
 def query_only(conn: sqlite3.Connection) -> Iterator[None]:
-    """最外层拥有只读开关；同连接嵌套或原生只读连接直接加入已有作用域，退出关闭。"""
+    """最外层拥有只读开关；同连接嵌套直接加入已有作用域，退出关闭。"""
     active = _QUERY_ONLY.get()
     if any(current is conn for current in active):
         yield

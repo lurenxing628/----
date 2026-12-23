@@ -65,25 +65,6 @@ def make_isolated_app(name, *, clock=datetime.now, **config):
     return app
 
 
-def mount_route_client(app, bp_name, register_fn, db_factory, *, read_only=False):
-    bp = Blueprint(bp_name, __name__)
-    register_fn(bp)
-    app.register_blueprint(bp)
-
-    @app.before_request
-    def _bind():
-        g.db = db_factory()
-        if read_only:
-            g.db.execute("PRAGMA query_only=ON")
-
-    @app.teardown_request
-    def _close(_err):
-        conn = g.pop("db", None)
-        if conn is not None:
-            conn.close()
-
-    return app.test_client()
-
 # ---- Batch API ----
 BATCH_BASE = "/api/workbench/v1/entities/batch"
 

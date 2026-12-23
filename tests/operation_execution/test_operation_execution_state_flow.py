@@ -1,4 +1,4 @@
-"""现场执行读取边界与时间解析：计划行身份原样保真、跨源失配拒绝及四态归约 SQL 等价。"""
+"""现场执行读取边界：计划行身份原样保真、跨源失配拒绝及四态归约 SQL 等价。"""
 
 import itertools
 import sqlite3
@@ -7,7 +7,6 @@ from datetime import datetime
 import pytest
 
 from core.errors import AppError
-from core.models.operation_execution_scope import parse_operation_event_time
 from core.services.execution.ledger_reader import project_loaded_fact_map
 from core.services.execution.projection import classify_execution_state
 from core.services.scheduler.execution.execution_fact_provider import execution_facts_for_plan_rows
@@ -15,13 +14,6 @@ from core.services.scheduler.execution.execution_ledger_adapter import ledger_re
 from data.repositories.sqlite_rows import sql_execution_state_expr
 from tests.workbench.wb_catalog_support import ledger_case as _ledger_case  # noqa: F401
 from tests.workbench.wb_catalog_support import operation_rows, plan_rows
-
-
-def test_event_time_parsing_preserves_stored_contract():
-    assert parse_operation_event_time("2026/05/01T08:00:00") == datetime(2026, 5, 1, 8, 0, 0)
-    assert parse_operation_event_time("2026-05-01 08:30") == datetime(2026, 5, 1, 8, 30, 0)
-    with pytest.raises(ValueError, match="event_time is required"):
-        parse_operation_event_time("   ")
 
 
 def test_execution_facts_reject_cross_source_task_mismatch(ledger_case):

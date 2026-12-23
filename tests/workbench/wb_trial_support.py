@@ -50,11 +50,11 @@ from tests.workbench.wb_run_support import (
     candidate_adopt_service,
     candidate_connect,
     compute,
+    mount_route_client,
     stored_candidate_artifact,
 )
 from tests.workbench.wb_web_api_support import (
     make_isolated_app,
-    mount_route_client,
     process_hours_input,
     process_op_ref,
     process_ref_for,

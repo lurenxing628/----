@@ -14,11 +14,10 @@ import pytest
 
 from core.infrastructure import database
 from core.infrastructure.safe_files import UnsafeFixedFileError, read_fixed_json, write_fixed_json
-from core.infrastructure.snapshot_connection import open_readonly_immutable
 from core.models.batch import parse_stored_due_date
 from core.models.enums import DueState
 from data.repositories.sqlite_rows import raw_table_select_sql
-from tests._support.sqlite_connection import open_test_connection
+from tests._support.sqlite_connection import open_readonly_immutable, open_test_connection
 
 
 @contextmanager

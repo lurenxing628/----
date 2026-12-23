@@ -31,12 +31,12 @@ from core.infrastructure.backup import admit_backup
 from core.infrastructure.database import ensure_schema, get_connection
 from core.infrastructure.kernel_session import PORTABLE_SOLVER_REL_PATH, solver_binary_path
 from core.infrastructure.migration_state import CURRENT_SCHEMA_VERSION
-from core.infrastructure.snapshot_connection import open_readonly_immutable
 from core.infrastructure.sqlite_integrity import BackupIntegrityError
 from scripts import portable_release, ready_portable_delivery
 from scripts.check_win7_build import REPO_ROOT, sqlite_runtime_errors
 from scripts.prepare_win7_offline import SQLITE_PTH_LINE, load_manifest, stage_sqlite
 from tests._support.excel_templates import point_env_at_shared
+from tests._support.sqlite_connection import open_readonly_immutable
 from tests._support.workbench_web_contract import boot_payload
 from web.bootstrap import launcher_cleanup_result as cleanup_mod
 from web.bootstrap.entrypoint import EntryPointDeps
