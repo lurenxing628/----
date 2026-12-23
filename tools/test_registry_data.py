@@ -104,6 +104,8 @@ _TEST_ENV_KEYS = ("APS_ENV", "APS_DB_PATH", "APS_LOG_DIR", "APS_BACKUP_DIR", "AP
 
 
 ESBUILD_SCOPES = (
+    "biome.json",
+    "scripts/workbench/package.json",
     "scripts/workbench/esbuild-manifest.json",
     "scripts/workbench/*.cjs",
     "scripts/workbench/*.py",

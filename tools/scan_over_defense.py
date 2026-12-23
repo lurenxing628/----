@@ -16,7 +16,7 @@
   本类构造（`本类名(...)`、`cls(...)`、`type(...)(...)`、`self.__class__(...)`）、`copy(...)` 克隆。
 - js_typeof_command_reset：frontend/workbench/app 下 `typeof command.reset === 'function'`（文本匹配）。
 - excuse_comment / suppression_or_todo_comment：生产 Python 与 frontend/workbench/app 的真实注释含开脱说法，
-  或含屏蔽指令与待办标记（词表与注释提取见 tools/over_defense_comments.py）。
+  或含屏蔽指令与待办标记（词表与注释提取见 tools/over_defense_comments.py）。测试与宿主工具仅检查禁用排版的注释。
 - test_vacuous_assertion：测试角色 Python 里断言可能一次都不执行的 3 种确定形态（见 tools/over_defense_tests.py）。
 
 每条命中都附四段处方 `[规则码] 位置｜事实：…｜源头修法：…｜禁止修法：…`（处方表见 tools/over_defense_findings.py），
@@ -48,7 +48,7 @@ from tools.path_roles import PRODUCTION, TEST, TOOL, iter_files, iter_role_files
 RULE = "over_defense"
 FRONTEND_ROOT = "frontend/workbench/app"
 FRONTEND_SUFFIXES = (".js", ".jsx")
-SCAN_ROOTS = role_roots((PRODUCTION, TEST)) + (FRONTEND_ROOT,)
+SCAN_ROOTS = role_roots((PRODUCTION, TEST, TOOL)) + ("typings", FRONTEND_ROOT)
 XLANG_ROOTS = ("frontend", "tests", "templates", "static", "scripts", "packaging")
 XLANG_SUFFIXES = (".js", ".jsx", ".cjs", ".mjs", ".html", ".json", ".bat", ".ps1", ".spec", ".txt")
 ROOT_XLANG_SUFFIXES = (".bat", ".spec", ".toml", ".json")
@@ -482,14 +482,21 @@ def scan(repo_root: str) -> Dict[str, Any]:
         hits.extend(python_comment_hits(rel_path, text))
     test_files = iter_role_files(repo_root, (TEST,), (".py",))
     for rel_path in test_files:
-        tree = ast.parse(_read(repo_root, rel_path), filename=rel_path)
+        text = _read(repo_root, rel_path)
+        hits.extend(python_comment_hits(rel_path, text, format_only=True))
+        tree = ast.parse(text, filename=rel_path)
         for node in ast.walk(tree):
             _count_reference(node, refs_test)
         hits.extend(vacuous_hits(rel_path, tree))
     tool_files = iter_role_files(repo_root, (TOOL,), (".py",))
     for rel_path in tool_files:
-        for node in ast.walk(ast.parse(_read(repo_root, rel_path), filename=rel_path)):
+        text = _read(repo_root, rel_path)
+        hits.extend(python_comment_hits(rel_path, text, format_only=True))
+        for node in ast.walk(ast.parse(text, filename=rel_path)):
             _count_reference(node, refs_tool)
+    stubs = iter_files(repo_root, ("typings",), (".pyi",))
+    for rel_path in stubs:
+        hits.extend(python_comment_hits(rel_path, _read(repo_root, rel_path), format_only=True))
     hits.extend(_reference_hits(repo_root, defs, refs_prod, refs_test, refs_tool))
     frontend_files = iter_files(repo_root, (FRONTEND_ROOT,), FRONTEND_SUFFIXES)
     for rel_path in frontend_files:
@@ -501,7 +508,7 @@ def scan(repo_root: str) -> Dict[str, Any]:
     return {
         "rule": RULE,
         "scan_roots": list(SCAN_ROOTS),
-        "file_count": len(prod_files) + len(test_files) + len(frontend_files),
+        "file_count": len(prod_files) + len(test_files) + len(tool_files) + len(stubs) + len(frontend_files),
         "reference_file_count": len(test_files) + len(tool_files),
         "kind_totals": kind_totals,
         "entries": entries,

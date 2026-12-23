@@ -555,7 +555,7 @@ def _build_ruff_plan(
         if _matches_any(path, static_patterns):
             return RuffPlan([], True, "common static quality scope changed: " + path, all_scanner_ids)
 
-    python_paths = [path for path in changed.paths if path.endswith(".py")]
+    python_paths = [path for path in changed.paths if path.endswith((".py", ".pyi"))]
     if python_paths:
         target_paths = [path for path in python_paths if os.path.isfile(os.path.join(repo_root, path))]
         if target_paths:

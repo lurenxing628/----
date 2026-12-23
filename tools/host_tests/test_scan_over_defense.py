@@ -205,8 +205,8 @@ def test_scan_hits_each_signal_and_skips_exemptions(tmp_path):
         "suppression_or_todo_comment": 0,
         "test_vacuous_assertion": 0,
     }
-    # 扫描文件数是生产、测试角色 Python 加前端 app；引用文件数是测试与宿主工具角色 Python。
-    assert (result["file_count"], result["reference_file_count"]) == (7, 4)
+    # 扫描文件数包含工具的格式化指令检查；引用文件数是测试与宿主工具角色 Python。
+    assert (result["file_count"], result["reference_file_count"]) == (9, 4)
     assert _symbols(grouped, "internal_reflect_literal") == ["getattr:zz_attr", "hasattr:flag"]
     assert _symbols(grouped, "param_overwritten") == ["overwrite(value)"]
     assert _symbols(grouped, "zero_ref_func") == ["zz_dead_helper", "zz_unused_method"]
@@ -297,6 +297,22 @@ def test_comment_rules_hit_real_comments_only(tmp_path):
     assert _symbols(grouped, "suppression_or_todo_comment") == [
         "@ts-ignore", "FIXME", "eslint-disable", "noqa", "todo", "type: ignore",
     ]
+
+
+def test_format_directives_use_comment_tokens_across_roles(tmp_path):
+    sources = {
+        "core/sample.py": "s = '# fmt: skip'  # fmt:skip",
+        "tests/test_sample.py": "s = 1  # noqa: F401\ns = 2  # fmt: off",
+        "typings/sample.pyi": "value: int  # fmt: skip",
+        "tools/sample.py": "s = 1  # yapf: disable",
+        "frontend/workbench/app/Sample.jsx": "const t = <b>biome-ignore format</b>\n// biome-ignore format: x",
+    }
+    for path, source in sources.items():
+        _write(tmp_path, path, source)
+    assert _hits(scanner.scan(str(tmp_path)), "suppression_or_todo_comment") == sorted([
+        ("core/sample.py", 1), ("tests/test_sample.py", 2), ("tools/sample.py", 1),
+        ("typings/sample.pyi", 1), ("frontend/workbench/app/Sample.jsx", 2),
+    ])
 
 
 def test_js_comment_lexer_skips_strings_templates_and_regex_literals():

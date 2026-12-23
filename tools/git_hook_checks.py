@@ -16,7 +16,7 @@ from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Seq
 if __name__ == "__main__":
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from scripts.workbench.node_runtime import NodeRuntimeError, anchor_node_env
+from scripts.workbench.node_runtime import NodeRuntimeError, anchor_node_env, select_node_runtime
 from tools.daily_gate_scope import (
     ZERO_SHA,
     ChangedPathSet,
@@ -288,6 +288,9 @@ def _run_target_daily_gate(
         _run_git_bytes(repo_root, ["worktree", "add", "--detach", str(worktree), local_sha])
         try:
             _provision_worktree_esbuild_vendor(repo_root, worktree, environment=gate_env)
+            biome = Path("scripts/workbench/node_modules/@biomejs")
+            if (repo_root / biome).is_dir():
+                shutil.copytree(repo_root / biome, worktree / biome)
             print(f"[git-hook] daily gate target: {targets} ({local_sha})", flush=True)
             returncode = int(
                 subprocess.call(
@@ -358,21 +361,53 @@ def run_fast_static_precheck(repo_root: Path, _args: argparse.Namespace) -> int:
     return int(subprocess.call(command, cwd=str(repo_root), env=_quality_gate_env()))
 
 
-def run_ruff(repo_root: Path, _args: argparse.Namespace) -> int:
-    try:
-        executable = project_python_executable(repo_root)
-    except RuntimeError as exc:
-        print(str(exc), file=sys.stderr)
-        return 1
-    staged_py = [
-        path
-        for path in _staged_paths(repo_root)
-        if path.endswith(".py") and (repo_root / path).is_file()
-    ]
-    if not staged_py:
-        return 0
-    command = [executable, "-m", "ruff", "check", "--force-exclude", "--", *staged_py]
-    return int(subprocess.call(command, cwd=str(repo_root), env=_quality_gate_env()))
+def check_format(repo_root: Path, args: argparse.Namespace) -> int:
+    """提交时只读暂存文件，日常按变更路径，全量不传路径。"""
+    if args.staged:
+        ensure_project_python_runtime(repo_root)
+    paths = _staged_paths(repo_root) if args.staged else args.paths
+    full = not args.staged and not paths
+    files = [path for path in paths if (repo_root / path).is_file()]
+    python_files = [p for p in files if p.endswith((".py", ".pyi"))]
+    ruff = [sys.executable, "-m", "ruff"]
+    if args.staged and python_files:
+        rc = subprocess.call([*ruff, "check", "--force-exclude", "--", *python_files], cwd=repo_root)
+        if rc:
+            return rc
+    python_all = full or any(p in paths for p in ("pyproject.toml", "ruff.toml", ".ruff.toml", "requirements-dev.txt"))
+    if python_all or python_files:
+        targets = [] if python_all else ["--force-exclude", "--", *python_files]
+        rc = subprocess.call([*ruff, "format", "--check", *targets], cwd=repo_root)
+        if rc:
+            return rc
+
+    go_root = repo_root / "solver_go"
+    go_sources = (p.relative_to(repo_root).as_posix() for p in go_root.rglob("*.go")) if full else iter(files)
+    generated = {"solver_go/internal/wire/wire_gen.go", "solver_go/cmd/aps-solver/wire_mirror_gen_test.go"}
+    go_files = [p for p in go_sources if p.startswith("solver_go/") and p.endswith(".go") and p not in generated]
+    if go_files:
+        from core.infrastructure.kernel_session import resolve_go_binary
+
+        gofmt = Path(resolve_go_binary()).with_name("gofmt.exe" if os.name == "nt" else "gofmt")
+        result = subprocess.run([str(gofmt), "-l", *go_files], cwd=repo_root, stdout=subprocess.PIPE)
+        if result.returncode or result.stdout:
+            print("请用 gofmt -w 格式化以下文件：", result.stdout.decode("utf-8").strip())
+            return 1
+
+    app = "frontend/workbench/app"
+    js_files = [p for p in files if p.startswith(app + "/") and p.endswith((".js", ".jsx"))]
+    manifest = repo_root / "scripts/workbench/package.json"
+    if full or "biome.json" in paths or "scripts/workbench/package.json" in paths:
+        js_files = [app]
+    if js_files:
+        biome = manifest.parent / "node_modules/@biomejs/biome"
+        pinned = json.loads(manifest.read_text(encoding="utf-8"))["devDependencies"]["@biomejs/biome"]
+        installed = biome / "package.json"
+        if not installed.is_file() or json.loads(installed.read_text(encoding="utf-8"))["version"] != pinned:
+            print(f"需要 Biome {pinned}，请运行 npm install --prefix scripts/workbench --no-package-lock --ignore-scripts")
+            return 1
+        return subprocess.call([select_node_runtime().realpath, str(biome / "bin/biome"), "format", *js_files], cwd=repo_root)
+    return 0
 
 
 def _same_executable_path(left: str, right: str) -> bool:
@@ -431,8 +466,10 @@ def build_parser() -> argparse.ArgumentParser:
     fast_precheck = subparsers.add_parser("run-fast-static-precheck")
     fast_precheck.set_defaults(func=run_fast_static_precheck)
 
-    ruff = subparsers.add_parser("run-ruff")
-    ruff.set_defaults(func=run_ruff)
+    style = subparsers.add_parser("check-format")
+    style.add_argument("--staged", action="store_true")
+    style.add_argument("paths", nargs="*")
+    style.set_defaults(func=check_format)
     return parser
 
 

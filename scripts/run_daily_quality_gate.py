@@ -70,6 +70,14 @@ def build_fast_static_commands(scope: DailyGateScope, specs: Sequence[GateCheckS
             [sys.executable, "tools/git_hook_checks.py", "check-staged-artifacts"],
         )
     ]
+    changed = scope.changed
+    paths = [p for p in changed.paths if p.endswith((".py", ".pyi", ".go", ".js", ".jsx"))
+             or p in ("biome.json", "scripts/workbench/package.json", "pyproject.toml", "ruff.toml", ".ruff.toml", "requirements-dev.txt")]
+    if not changed.scope_known or paths:
+        # 大规模迁移按全仓检查，避免超过 Windows 命令行长度。
+        if not changed.scope_known or len(subprocess.list2cmdline(paths)) > 30000:
+            paths = []
+        commands.append(("source_format", [sys.executable, "tools/git_hook_checks.py", "check-format", "--", *paths]))
     if ruff_plan.all_files:
         commands.append(("ruff check full", [sys.executable, "-m", "ruff", "check"]))
     elif ruff_plan.target_paths:

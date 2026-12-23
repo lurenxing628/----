@@ -489,7 +489,7 @@ def _boundary_ratchet_specs() -> List[GateCheckSpec]:
         _ratchet_spec(
             ENTRY_OVER_DEFENSE,
             ("tools.scan_over_defense",),
-            inputs=(*role_python_scopes, *over_defense_text_scopes),
+            inputs=(*role_python_scopes, "typings/**/*.pyi", *over_defense_text_scopes),
             baselines=(".codestable/checkup/over_defense_baseline.json",),
             tool_files=(
                 "tools/scan_over_defense.py",
@@ -554,6 +554,11 @@ def build_quality_gate_check_specs(
         else ("python", "tools/check_full_test_debt.py")
     )
     return [
+        GateCheckSpec(
+            check_id="source_format",
+            display="python tools/git_hook_checks.py check-format",
+            args=("python", "tools/git_hook_checks.py", "check-format"),
+        ),
         GateCheckSpec(
             check_id=ENTRY_RUFF_CHECK_FULL,
             display="python -m ruff check",

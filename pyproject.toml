@@ -36,6 +36,10 @@ exclude = [
     "evidence",
 ]
 
+[tool.ruff.format]
+# 协议生成物由 wiregen 逐字节校验。代理与宿主检查脚本沿用自己的排版。
+exclude = ["core/infrastructure/wire_codec.py", ".codestable/**", ".codex/**"]
+
 [tool.ruff.lint]
 select = [
     "E",   # pycodestyle errors

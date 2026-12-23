@@ -6,12 +6,12 @@ repos:
   # - pre-commit 阶段管格式和本地运行产物，commit-msg 阶段管提交标题，pre-push 阶段跑日常快门禁
   - repo: local
     hooks:
-      - id: ruff
-        name: ruff (system)
-        entry: python tools/git_hook_checks.py run-ruff
+      - id: staged-style
+        name: Ruff lint and source formatting
+        entry: python tools/git_hook_checks.py check-format --staged
         language: system
         pass_filenames: false
-        types_or: [python]
+        files: '([.]pyi?$|^solver_go/.*[.]go$|^frontend/workbench/app/.*[.]jsx?$|^biome[.]json$|^scripts/workbench/package[.]json$|^pyproject[.]toml$)'
         stages: [pre-commit]
       - id: block-local-artifacts
         name: block local runtime/generated artifacts

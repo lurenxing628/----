@@ -30,11 +30,12 @@ from tools.over_defense_findings import Hit
 
 # 词表写在字符串里而不是注释里：扫描器读到自己的源码时不会自我命中。
 EXCUSE_RE = re.compile(r"为了兼容|兜底|防御性|临时绕过|workaround|just in case", re.IGNORECASE)
+FORMAT_SKIP = re.compile(r"\b(?:fmt:\s*(?:off|skip)|yapf:\s*disable)\b", re.ASCII | re.IGNORECASE)
 PY_SUPPRESS_RE = re.compile(
-    r"\bnoqa\b|(?:type|pyright):\s*ignore|\b(?:TODO|FIXME|HACK|XXX)\b", re.IGNORECASE | re.ASCII
+    FORMAT_SKIP.pattern + r"|\bnoqa\b|(?:type|pyright):\s*ignore|\b(?:TODO|FIXME|HACK|XXX)\b", re.IGNORECASE | re.ASCII
 )
 JS_SUPPRESS_RE = re.compile(
-    r"eslint-disable|@ts-ignore|@ts-expect-error|\b(?:TODO|FIXME|HACK|XXX)\b", re.IGNORECASE | re.ASCII
+    r"biome-ignore(?:-all|-start)?\s+format\b|eslint-disable|@ts-ignore|@ts-expect-error|\b(?:TODO|FIXME|HACK|XXX)\b", re.IGNORECASE | re.ASCII
 )
 
 JS, TAG, TEXT, TEMPLATE = "js", "tag", "text", "template"
@@ -247,23 +248,29 @@ def _comment_hits(
     rel_path: str,
     text: str,
     extract: Callable[[str], List[Tuple[int, str]]],
-    suppress_re: Pattern[str],
+    rules: Tuple[Tuple[str, Pattern[str]], ...],
 ) -> List[Hit]:
     # 注释是源码的子串：全文都没有词表里的词时不必提取注释。
-    if EXCUSE_RE.search(text) is None and suppress_re.search(text) is None:
+    if not any(pattern.search(text) for _, pattern in rules):
         return []
     hits: List[Hit] = []
     for line, comment in extract(text):
-        for kind, pattern in (("excuse_comment", EXCUSE_RE), ("suppression_or_todo_comment", suppress_re)):
+        for kind, pattern in rules:
             match = pattern.search(comment)
             if match is not None:
                 hits.append(Hit(rel_path, kind, line + comment.count("\n", 0, match.start()), match.group()))
     return hits
 
 
-def python_comment_hits(rel_path: str, text: str) -> List[Hit]:
-    return _comment_hits(rel_path, text, _python_comments, PY_SUPPRESS_RE)
+_EXCUSE = ("excuse_comment", EXCUSE_RE)
+_PY_RULES = (_EXCUSE, ("suppression_or_todo_comment", PY_SUPPRESS_RE))
+_FORMAT_RULES = (("suppression_or_todo_comment", FORMAT_SKIP),)
+_JS_RULES = (_EXCUSE, ("suppression_or_todo_comment", JS_SUPPRESS_RE))
+
+
+def python_comment_hits(rel_path: str, text: str, *, format_only: bool = False) -> List[Hit]:
+    return _comment_hits(rel_path, text, _python_comments, _FORMAT_RULES if format_only else _PY_RULES)
 
 
 def frontend_comment_hits(rel_path: str, text: str) -> List[Hit]:
-    return _comment_hits(rel_path, text, js_comments, JS_SUPPRESS_RE)
+    return _comment_hits(rel_path, text, js_comments, _JS_RULES)
