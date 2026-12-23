@@ -1,0 +1,13 @@
+{
+  "files": {
+    "includes": ["frontend/workbench/app/**/*.js", "frontend/workbench/app/**/*.jsx"]
+  },
+  "formatter": {
+    "indentStyle": "space",
+    "indentWidth": 2,
+    "lineWidth": 120
+  },
+  "javascript": {
+    "formatter": { "quoteStyle": "single" }
+  }
+}

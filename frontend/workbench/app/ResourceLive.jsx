@@ -31,9 +31,11 @@ function hostEntries(open) {
     return open(mode, request.family, request);
   };
   return {
-    supports: (name, kind) => ['openRelationImport', 'openRelationExport'].includes(name) ? !!(attachedTo[kind] || []).length
-      : ['openImport', 'openExport', 'openBulk'].includes(name) && fileKinds.includes(kind),
-    attachedFiles: kind => (attachedTo[kind] || []).map(family => ({ family, label: familyLabel(family) })),
+    supports: (name, kind) =>
+      ['openRelationImport', 'openRelationExport'].includes(name)
+        ? !!(attachedTo[kind] || []).length
+        : ['openImport', 'openExport', 'openBulk'].includes(name) && fileKinds.includes(kind),
+    attachedFiles: (kind) => (attachedTo[kind] || []).map((family) => ({ family, label: familyLabel(family) })),
     openImport: (kind, request) => open('import', kind, request),
     openExport: (kind, request) => open('export', kind, request),
     openBulk: (kind, request) => open('bulk', kind, request),
@@ -43,10 +45,15 @@ function hostEntries(open) {
     openCalendarFile(mode, request) {
       if (!['import', 'export'].includes(mode)) throw failure('日历文件只支持导入和导出。');
       return open(mode, 'work_calendar', request);
-    }
+    },
   };
 }
-const returnLabels = { run: '返回排产检查', basedata: '返回资料总览', dashboard: '返回值班台', batches: '返回批次列表' };
+const returnLabels = {
+  run: '返回排产检查',
+  basedata: '返回资料总览',
+  dashboard: '返回值班台',
+  batches: '返回批次列表',
+};
 function calendarImportNotice(receipt) {
   const { summary } = receipt.data;
   const parts = [];
@@ -59,8 +66,15 @@ function calendarImportNotice(receipt) {
   };
 }
 function ResourceLive({ onNavigate, initialContext }) {
-  const [auxiliary, setAuxiliary] = React.useState(null), [revision, setRevision] = React.useState(0);
-  const host = React.useMemo(() => hostEntries((type, kind, request) => { setAuxiliary({ type, kind, request }); }), []);
+  const [auxiliary, setAuxiliary] = React.useState(null),
+    [revision, setRevision] = React.useState(0);
+  const host = React.useMemo(
+    () =>
+      hostEntries((type, kind, request) => {
+        setAuxiliary({ type, kind, request });
+      }),
+    [],
+  );
   const [target] = React.useState(() => ResourceWorkspace.navigation(initialContext));
   const back = initialContext && initialContext.return_to;
   // 单所有者一次结算：目录维护关窗并推进宿主版本；导入确收后记下回执、窗口留着，按回执写后读结算；
@@ -68,10 +82,10 @@ function ResourceLive({ onNavigate, initialContext }) {
   function committed(...args) {
     if (auxiliary.type === 'catalog') {
       setAuxiliary(null);
-      setRevision(value => value + 1);
+      setRevision((value) => value + 1);
       if (auxiliary.request.onCommitted) auxiliary.request.onCommitted(...args);
     } else if (auxiliary.type === 'import') {
-      setAuxiliary(current => ({ ...current, receipt: args[0] }));
+      setAuxiliary((current) => ({ ...current, receipt: args[0] }));
     } else {
       auxiliary.request.onCommitted(...args);
     }
@@ -86,7 +100,10 @@ function ResourceLive({ onNavigate, initialContext }) {
   // 页面自己的重读就是刷新，不再推进宿主版本让页面再读一遍。
   const settlement = useWriteSettlement(auxiliary && auxiliary.receipt ? auxiliary.receipt.receipt_ref : null, {
     read: () => auxiliary.request.reload(),
-    onSettled: () => { setAuxiliary(null); deliverImport(); }
+    onSettled: () => {
+      setAuxiliary(null);
+      deliverImport();
+    },
   });
   function close() {
     if (!settlement.dismiss(deliverImport)) return;
@@ -98,21 +115,82 @@ function ResourceLive({ onNavigate, initialContext }) {
     close();
     if (done) auxiliary.request.onNotice(done);
   }
-  return <>
-    {back && typeof onNavigate === 'function' && <div className="toolbar" data-resource-return><Button icon="arrow-left" onClick={() => onNavigate(back.view, back.context)}>{returnLabels[back.view] || '返回上一页'}</Button></div>}
-    <ErrorBox error={target.error} />
-    <ResourceWorkspace host={host} onNavigate={onNavigate} externalRevision={revision}
-      rememberEnabled={!auxiliary && !target.error}
-      admittedTarget={target.error ? { context: null } : target}
-      renderPart={({ onRefresh, admittedContext, rememberEnabled, returnTo }) => <ProcessWorkspace onCommitted={onRefresh} onNavigate={onNavigate} admittedContext={admittedContext} rememberEnabled={rememberEnabled} returnTo={returnTo} />}
-      renderCalendar={({ onNotice, admittedContext, rememberEnabled, returnTo, summaryState }) => <ResourceCalendar admittedContext={admittedContext} rememberEnabled={rememberEnabled} returnTo={returnTo} summaryState={summaryState}
-        onOpenFile={(mode, context) => host.openCalendarFile(mode, { refs: [], scope: {}, ...context, onNotice })} />} />
-    {auxiliary && (auxiliary.type === 'catalog' ? <ResourceCatalog kind={auxiliary.kind} onClose={close} onCommitted={committed} /> :
-      calendarFileKinds.includes(auxiliary.kind) ? <CalendarFileActions kind={auxiliary.kind} mode={auxiliary.type} request={auxiliary.request} settlement={settlement} onClose={closeFile} onCommitted={committed} /> :
-        auxiliary.kind === 'operator_machine' ? <RelationFileActions kind={auxiliary.kind} mode={auxiliary.type} request={auxiliary.request} settlement={settlement} onClose={closeFile} onCommitted={committed} /> :
-        auxiliary.kind === 'material' ? <ResourceMaterialActions mode={auxiliary.type} request={auxiliary.request} settlement={settlement} onClose={closeFile} onCommitted={committed} /> :
-          <ResourceFileActions kind={auxiliary.kind} mode={auxiliary.type} request={auxiliary.request} settlement={settlement} onClose={closeFile} onCommitted={committed} />)}
-  </>;
+  return (
+    <>
+      {back && typeof onNavigate === 'function' && (
+        <div className="toolbar" data-resource-return>
+          <Button icon="arrow-left" onClick={() => onNavigate(back.view, back.context)}>
+            {returnLabels[back.view] || '返回上一页'}
+          </Button>
+        </div>
+      )}
+      <ErrorBox error={target.error} />
+      <ResourceWorkspace
+        host={host}
+        onNavigate={onNavigate}
+        externalRevision={revision}
+        rememberEnabled={!auxiliary && !target.error}
+        admittedTarget={target.error ? { context: null } : target}
+        renderPart={({ onRefresh, admittedContext, rememberEnabled, returnTo }) => (
+          <ProcessWorkspace
+            onCommitted={onRefresh}
+            onNavigate={onNavigate}
+            admittedContext={admittedContext}
+            rememberEnabled={rememberEnabled}
+            returnTo={returnTo}
+          />
+        )}
+        renderCalendar={({ onNotice, admittedContext, rememberEnabled, returnTo, summaryState }) => (
+          <ResourceCalendar
+            admittedContext={admittedContext}
+            rememberEnabled={rememberEnabled}
+            returnTo={returnTo}
+            summaryState={summaryState}
+            onOpenFile={(mode, context) => host.openCalendarFile(mode, { refs: [], scope: {}, ...context, onNotice })}
+          />
+        )}
+      />
+      {auxiliary &&
+        (auxiliary.type === 'catalog' ? (
+          <ResourceCatalog kind={auxiliary.kind} onClose={close} onCommitted={committed} />
+        ) : calendarFileKinds.includes(auxiliary.kind) ? (
+          <CalendarFileActions
+            kind={auxiliary.kind}
+            mode={auxiliary.type}
+            request={auxiliary.request}
+            settlement={settlement}
+            onClose={closeFile}
+            onCommitted={committed}
+          />
+        ) : auxiliary.kind === 'operator_machine' ? (
+          <RelationFileActions
+            kind={auxiliary.kind}
+            mode={auxiliary.type}
+            request={auxiliary.request}
+            settlement={settlement}
+            onClose={closeFile}
+            onCommitted={committed}
+          />
+        ) : auxiliary.kind === 'material' ? (
+          <ResourceMaterialActions
+            mode={auxiliary.type}
+            request={auxiliary.request}
+            settlement={settlement}
+            onClose={closeFile}
+            onCommitted={committed}
+          />
+        ) : (
+          <ResourceFileActions
+            kind={auxiliary.kind}
+            mode={auxiliary.type}
+            request={auxiliary.request}
+            settlement={settlement}
+            onClose={closeFile}
+            onCommitted={committed}
+          />
+        ))}
+    </>
+  );
 }
 
 export { ResourceLive };

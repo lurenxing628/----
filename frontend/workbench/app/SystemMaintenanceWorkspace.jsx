@@ -21,19 +21,19 @@ const HOST_FAILED = '维护状态查询失败，请点「重新查询」。';
 function generateJobRef() {
   const bytes = new Uint8Array(16);
   window.crypto.getRandomValues(bytes);
-  return Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('');
+  return Array.from(bytes, (value) => value.toString(16).padStart(2, '0')).join('');
 }
 const EMPTY_VERIFY = Object.freeze({
   seq: 0,
   status: 'idle',
   error: null,
-  answer: null
+  answer: null,
 });
 let fileSession = Object.freeze({
   inFlight: null,
   unconfirmed: null,
   verify: EMPTY_VERIFY,
-  outcome: null
+  outcome: null,
 });
 let verifySeq = 0;
 let handledVerifySeq = 0;
@@ -49,7 +49,7 @@ async function verifyUnconfirmedFile() {
   if (!pending) return null;
   const seq = ++verifySeq;
   publishFileSession({
-    verify: Object.freeze({ seq, status: 'loading', error: null, answer: null })
+    verify: Object.freeze({ seq, status: 'loading', error: null, answer: null }),
   });
   try {
     const answer = await A.lookupJob(pending.jobRef);
@@ -60,8 +60,8 @@ async function verifyUnconfirmedFile() {
         seq,
         status: isTerminal ? 'verified' : 'pending',
         error: null,
-        answer
-      })
+        answer,
+      }),
     });
     return answer;
   } catch (problem) {
@@ -71,8 +71,8 @@ async function verifyUnconfirmedFile() {
         seq,
         status: 'error',
         error: problem,
-        answer: null
-      })
+        answer: null,
+      }),
     });
     return null;
   }
@@ -98,14 +98,20 @@ function useCommand(onChanged, revision) {
   const configKey = useIntentKey('system');
   // 写入依据登记表：配置保存、备份新增/删除/恢复送出的票被明确判过期即登记。只有之后重新读到的配置或备份清单才恢复写入资格，「确认结果」只清本次反馈。
   const ledger = useBasisLedger();
-  const hostSequence = React.useRef(0), running = React.useRef(false), mounted = React.useRef(true), changed = React.useRef(null), hostRef = React.useRef(null);
+  const hostSequence = React.useRef(0),
+    running = React.useRef(false),
+    mounted = React.useRef(true),
+    changed = React.useRef(null),
+    hostRef = React.useRef(null);
   const configRefreshLock = useRefreshLock(running);
   changed.current = onChanged;
 
   React.useEffect(() => {
     fileSessionListeners.add(setSession);
     setSession(fileSession);
-    return () => { fileSessionListeners.delete(setSession); };
+    return () => {
+      fileSessionListeners.delete(setSession);
+    };
   }, []);
 
   function applyHost(incoming) {
@@ -121,14 +127,15 @@ function useCommand(onChanged, revision) {
     try {
       const value = await A.host();
       if (!mounted.current || sequence !== hostSequence.current) return value;
-      applyHost(value); setHostError(null);
+      applyHost(value);
+      setHostError(null);
       if (value.job_ref) {
         const job = await A.lookupJob(value.job_ref);
         if (mounted.current && sequence === hostSequence.current) {
           if (job.host) applyHost(job.host);
           setResult(job);
           if (job.kind === 'file_operation') {
-            setError(current => current && !current.status ? null : current);
+            setError((current) => (current && !current.status ? null : current));
             if (fileSession.outcome) {
               const prevOutcome = fileSession.outcome;
               const nextError = prevOutcome.error && !prevOutcome.error.status ? null : prevOutcome.error;
@@ -137,8 +144,8 @@ function useCommand(onChanged, revision) {
                   ...prevOutcome,
                   result: job,
                   error: nextError,
-                  host: job.host || prevOutcome.host
-                })
+                  host: job.host || prevOutcome.host,
+                }),
               });
             }
           }
@@ -159,14 +166,20 @@ function useCommand(onChanged, revision) {
     if (job && job.kind === 'file_operation') {
       const opRef = job.operation.job_ref;
       const hostJobRef = nextHost && nextHost.job_ref;
-      setResult(current => (current && current.kind === 'file_operation' && current.operation.job_ref === opRef) || hostJobRef === opRef ? job : current);
+      setResult((current) =>
+        (current && current.kind === 'file_operation' && current.operation.job_ref === opRef) || hostJobRef === opRef
+          ? job
+          : current,
+      );
     }
     setHostError(null);
   }
 
   React.useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; };
+    return () => {
+      mounted.current = false;
+    };
   }, []);
 
   React.useEffect(() => {
@@ -185,8 +198,12 @@ function useCommand(onChanged, revision) {
     running.current = true;
     hostSequence.current++;
     if (fileSession.outcome) publishFileSession({ outcome: null });
-    setBusy(true); setIntent({ action: 'config', summary: A.actions.config }); setResult(null); setError(null);
-    let value = null, didChange = false;
+    setBusy(true);
+    setIntent({ action: 'config', summary: A.actions.config });
+    setResult(null);
+    setError(null);
+    let value = null,
+      didChange = false;
     try {
       value = await A.command('config', entry.writeToken, entry.payload.input, entry.requestKey);
       configKey.settle(null);
@@ -209,7 +226,16 @@ function useCommand(onChanged, revision) {
   }
 
   async function execute(action, token, input, selected = null) {
-    if (running.current || fileSession.inFlight || fileSession.unconfirmed || !host || hostError || host.state !== 'ready' || !host.operations_available) return undefined;
+    if (
+      running.current ||
+      fileSession.inFlight ||
+      fileSession.unconfirmed ||
+      !host ||
+      hostError ||
+      host.state !== 'ready' ||
+      !host.operations_available
+    )
+      return undefined;
     if (action === 'config') {
       if (configRefreshLock.isRefreshing()) return undefined;
       if (configKey.isUnconfirmed()) return dispatchConfig(configKey.frozen());
@@ -224,8 +250,14 @@ function useCommand(onChanged, revision) {
     const jobRef = generateJobRef();
     const commandInput = { ...(input || {}), job_ref: jobRef };
     publishFileSession({ inFlight: Object.freeze({ action, summary, filename, jobRef, note }), outcome: null });
-    setBusy(true); setIntent(null); setResult(null); setError(null);
-    let value = null, didChange = false, unknown = false, outcome = null;
+    setBusy(true);
+    setIntent(null);
+    setResult(null);
+    setError(null);
+    let value = null,
+      didChange = false,
+      unknown = false,
+      outcome = null;
     try {
       value = await A.command(action, token, commandInput);
       didChange = A.hasChanged(value);
@@ -237,7 +269,7 @@ function useCommand(onChanged, revision) {
         error: null,
         host: value.host || null,
         didChange,
-        unknown: false
+        unknown: false,
       });
       publishFileSession({ inFlight: null, outcome });
     } catch (problem) {
@@ -251,14 +283,14 @@ function useCommand(onChanged, revision) {
         error: problem,
         host: null,
         didChange: false,
-        unknown
+        unknown,
       });
       if (unknown) {
         publishFileSession({
           inFlight: null,
           unconfirmed: Object.freeze({ action, summary, filename, jobRef, note }),
           verify: EMPTY_VERIFY,
-          outcome
+          outcome,
         });
         verifyUnconfirmedFile();
       } else {
@@ -283,7 +315,15 @@ function useCommand(onChanged, revision) {
   }
 
   async function replayConfig() {
-    if (running.current || configRefreshLock.isRefreshing() || fileSession.inFlight || fileSession.unconfirmed || !configKey.isUnconfirmed() || maintenanceRequired) return undefined;
+    if (
+      running.current ||
+      configRefreshLock.isRefreshing() ||
+      fileSession.inFlight ||
+      fileSession.unconfirmed ||
+      !configKey.isUnconfirmed() ||
+      maintenanceRequired
+    )
+      return undefined;
     return dispatchConfig(configKey.frozen());
   }
 
@@ -307,59 +347,105 @@ function useCommand(onChanged, revision) {
     }
     changed.current();
   }, [session.unconfirmed, session.verify]);
-  const effectiveIntent = intent || (session.inFlight
-    ? { action: session.inFlight.action, summary: session.inFlight.summary }
-    : fileOutcome ? fileOutcome.intent : null);
-  const effectiveSelection = session.inFlight && session.inFlight.filename
-    ? { filename: session.inFlight.filename }
-    : fileOutcome ? fileOutcome.selection : null;
+  const effectiveIntent =
+    intent ||
+    (session.inFlight
+      ? { action: session.inFlight.action, summary: session.inFlight.summary }
+      : fileOutcome
+        ? fileOutcome.intent
+        : null);
+  const effectiveSelection =
+    session.inFlight && session.inFlight.filename
+      ? { filename: session.inFlight.filename }
+      : fileOutcome
+        ? fileOutcome.selection
+        : null;
   const effectiveResult = result || (fileOutcome ? fileOutcome.result : null);
   const effectiveError = error || (fileOutcome ? fileOutcome.error : null);
 
   const inFlightRestore = session.inFlight && session.inFlight.action === 'restore' ? session.inFlight : null;
-  const maintenanceRequired = Boolean((effectiveBusy && effectiveIntent && effectiveIntent.action === 'restore') || (host && host.state !== 'ready'));
+  const maintenanceRequired = Boolean(
+    (effectiveBusy && effectiveIntent && effectiveIntent.action === 'restore') || (host && host.state !== 'ready'),
+  );
   const suspended = maintenanceRequired || !!hostError || !host;
   const readReason = maintenanceRequired
-    ? (host && host.state !== 'ready' ? SystemRestoreStatus.hostLabels[host.state] : '正在执行数据库恢复。')
-    : hostError ? errorText(hostError, HOST_FAILED) : !host ? '正在查询维护状态。' : '';
-  const lockedReason = readReason || (effectiveBusy ? '正在执行维护操作。'
-    : unconfirmedFile ? '上次「' + unconfirmedFile.summary + '」结果待确认，请按维护编号核对结果后再继续。'
-    : !host.operations_available ? '当前维护操作暂不可用，请重新查询状态。' : '');
+    ? host && host.state !== 'ready'
+      ? SystemRestoreStatus.hostLabels[host.state]
+      : '正在执行数据库恢复。'
+    : hostError
+      ? errorText(hostError, HOST_FAILED)
+      : !host
+        ? '正在查询维护状态。'
+        : '';
+  const lockedReason =
+    readReason ||
+    (effectiveBusy
+      ? '正在执行维护操作。'
+      : unconfirmedFile
+        ? '上次「' + unconfirmedFile.summary + '」结果待确认，请按维护编号核对结果后再继续。'
+        : !host.operations_available
+          ? '当前维护操作暂不可用，请重新查询状态。'
+          : '');
   const configReplayReason = maintenanceRequired
-    ? (host && host.state !== 'ready' ? SystemRestoreStatus.hostLabels[host.state] : '正在执行数据库恢复。')
-    : effectiveBusy ? '正在执行维护操作。'
-    : unconfirmedFile ? '上次「' + unconfirmedFile.summary + '」结果待确认，请按维护编号核对结果后再继续。' : '';
+    ? host && host.state !== 'ready'
+      ? SystemRestoreStatus.hostLabels[host.state]
+      : '正在执行数据库恢复。'
+    : effectiveBusy
+      ? '正在执行维护操作。'
+      : unconfirmedFile
+        ? '上次「' + unconfirmedFile.summary + '」结果待确认，请按维护编号核对结果后再继续。'
+        : '';
   const configReplayLocked = Boolean(configReplayReason);
 
   async function acknowledgeOutcome() {
-    if (suspended || running.current || configRefreshLock.isRefreshing() || fileSession.inFlight || fileSession.unconfirmed) return;
+    if (
+      suspended ||
+      running.current ||
+      configRefreshLock.isRefreshing() ||
+      fileSession.inFlight ||
+      fileSession.unconfirmed
+    )
+      return;
     if (configKey.isUnconfirmed()) {
-      if (!await WorkbenchGuards.confirmLeave()) return;
+      if (!(await WorkbenchGuards.confirmLeave())) return;
       configKey.abandon();
     }
     if (fileSession.outcome) publishFileSession({ outcome: null });
-    setIntent(null); setResult(null); setError(null);
+    setIntent(null);
+    setResult(null);
+    setError(null);
   }
 
   function clearOutcome() {
     if (running.current || fileSession.inFlight || fileSession.unconfirmed || !fileSession.outcome) return;
     publishFileSession({ outcome: null });
-    setResult(current => current && current.kind === 'file_operation' ? null : current);
+    setResult((current) => (current && current.kind === 'file_operation' ? null : current));
   }
 
   function acknowledgeUnconfirmedFile() {
-    if (suspended || running.current || fileSession.inFlight || !fileSession.unconfirmed || fileSession.verify.status !== 'verified') return;
+    if (
+      suspended ||
+      running.current ||
+      fileSession.inFlight ||
+      !fileSession.unconfirmed ||
+      fileSession.verify.status !== 'verified'
+    )
+      return;
     verifySeq++;
     publishFileSession({ unconfirmed: null, verify: EMPTY_VERIFY, outcome: null });
     if (!configKey.isUnconfirmed()) {
-      setIntent(null); setResult(null); setError(null);
+      setIntent(null);
+      setResult(null);
+      setError(null);
     }
   }
 
   function abandonConfig() {
     if (running.current) return;
     configKey.abandon();
-    setIntent(null); setResult(null); setError(null);
+    setIntent(null);
+    setResult(null);
+    setError(null);
   }
 
   // 仅清除本次配置保存对应的拒绝错误，绝不误清其他文件维护操作的错误或结果。
@@ -370,14 +456,36 @@ function useCommand(onChanged, revision) {
   }
 
   return {
-    intent: effectiveIntent, result: effectiveResult, error: effectiveError, busy: effectiveBusy, fileBusy, inFlightRestore, host, hostError, hostBusy, suspended, readReason,
-    maintenanceRequired, inspectHost, syncLookup, selection: effectiveSelection, lockedReason, locked: !!lockedReason,
-    configReplayLocked, configReplayReason, ledger,
+    intent: effectiveIntent,
+    result: effectiveResult,
+    error: effectiveError,
+    busy: effectiveBusy,
+    fileBusy,
+    inFlightRestore,
+    host,
+    hostError,
+    hostBusy,
+    suspended,
+    readReason,
+    maintenanceRequired,
+    inspectHost,
+    syncLookup,
+    selection: effectiveSelection,
+    lockedReason,
+    locked: !!lockedReason,
+    configReplayLocked,
+    configReplayReason,
+    ledger,
     configUnconfirmed: configKey.unconfirmed,
     configRefreshing: configRefreshLock.refreshing,
     isConfigBusy: () => running.current || configRefreshLock.isRefreshing(),
     // 配置刷新交给受守卫的读取的意图会话：未决的就是这次配置保存的原键，刷新锁与保存、重放、「确认结果」共用同一把。
-    configSession: { isUnconfirmed: configKey.isUnconfirmed, frozen: configKey.frozen, abandon: abandonConfig, runRefresh: configRefreshLock.runRefresh },
+    configSession: {
+      isUnconfirmed: configKey.isUnconfirmed,
+      frozen: configKey.frozen,
+      abandon: abandonConfig,
+      runRefresh: configRefreshLock.runRefresh,
+    },
     unconfirmedFile,
     unconfirmedVerifying,
     unconfirmedVerified,
@@ -386,50 +494,118 @@ function useCommand(onChanged, revision) {
     verifyUnconfirmedFile,
     clearConfigRejection,
     clearOutcome,
-    replayConfig, abandonConfig,
-    execute, acknowledgeOutcome, acknowledgeUnconfirmedFile
+    replayConfig,
+    abandonConfig,
+    execute,
+    acknowledgeOutcome,
+    acknowledgeUnconfirmedFile,
   };
 }
 
 // Keep this component mounted across tab changes: it owns the system maintenance command state.
-function SystemMaintenanceWorkspace({ tab, theme, onSetTheme, pageSize, onPageSize, revision, onChanged, onReadSuspendedChange, recordContexts, onRecordContext, onNavigate, children }) {
+function SystemMaintenanceWorkspace({
+  tab,
+  theme,
+  onSetTheme,
+  pageSize,
+  onPageSize,
+  revision,
+  onChanged,
+  onReadSuspendedChange,
+  recordContexts,
+  onRecordContext,
+  onNavigate,
+  children,
+}) {
   const command = useCommand(onChanged, revision);
   // 备份新增、删除、恢复等文件维护操作在途或结果待确认时注册离开守卫（配置保存由 SystemMaintenanceConfig 独占守护）。
-  const fileOpBusy = Boolean(command.fileBusy || (command.busy && command.intent && command.intent.action !== 'config'));
+  const fileOpBusy = Boolean(
+    command.fileBusy || (command.busy && command.intent && command.intent.action !== 'config'),
+  );
   WorkbenchGuards.useDirtyGuard({
     dirty: fileOpBusy || Boolean(command.unconfirmedFile),
     message: command.unconfirmedFile
       ? '上次系统维护文件操作结果尚未确认，离开页面前请先核对维护记录。'
-      : '正在执行系统维护文件操作，结果尚未确认；离开页面可能导致无法及时核对结果，确认离开吗？'
+      : '正在执行系统维护文件操作，结果尚未确认；离开页面可能导致无法及时核对结果，确认离开吗？',
   });
   const suspended = command.suspended;
-  React.useLayoutEffect(() => { onReadSuspendedChange(suspended, command.readReason); }, [suspended, command.readReason, onReadSuspendedChange]);
+  React.useLayoutEffect(() => {
+    onReadSuspendedChange(suspended, command.readReason);
+  }, [suspended, command.readReason, onReadSuspendedChange]);
   const enabled = !suspended;
   const [visited, setVisited] = React.useState({});
-  React.useEffect(() => { if (enabled && ['backups', 'logs', 'config'].includes(tab)) setVisited(value => ({ ...value, [tab]: true })); }, [enabled, tab]);
+  React.useEffect(() => {
+    if (enabled && ['backups', 'logs', 'config'].includes(tab)) setVisited((value) => ({ ...value, [tab]: true }));
+  }, [enabled, tab]);
   const configKeepVisible = !command.maintenanceRequired && visited.config && command.configUnconfirmed;
   const configActive = (enabled || configKeepVisible) && tab === 'config';
-  return <div className="sm-maintenance-workspace sm-maintenance-workspace-flush plana" data-system-maintenance="v1">
-    {command.maintenanceRequired ? <SystemRestorePanel command={command} theme={theme} onSetTheme={onSetTheme} /> : <>
-      {command.hostError && <section className="sm-section sm-notice sm-tone-danger" role="alert" data-system-status-error>
-        <h3>维护状态查询失败</h3><WorkbenchError error={command.hostError} fallback={HOST_FAILED} />
-        <div className="sm-actions"><C.Button icon="refresh-cw" busy={command.hostBusy} onClick={command.inspectHost}>重新查询</C.Button>
-          <a href="/workbench?view=dashboard">返回工作台</a></div>
-      </section>}
-      {!command.hostError && command.host && !command.host.operations_available && <div className="sm-actions">
-        <C.Button icon="refresh-cw" busy={command.hostBusy} onClick={command.inspectHost}>重新查询维护状态</C.Button>
-      </div>}
-      <C.Outcome command={command} />
-    </>}
-    {!command.maintenanceRequired && command.hostBusy && <p className="sm-note" role="status">正在查询维护状态…</p>}
-    {tab === 'overview' && !suspended && children}
-    {['backups', 'logs'].map(kind => visited[kind] || enabled && tab === kind ? <div key={kind} hidden={!enabled || tab !== kind}>
-      <SystemMaintenanceRecords kind={kind} pageSize={pageSize} onPageSize={onPageSize} revision={revision} command={command} active={enabled && tab === kind}
-        initialContext={recordContexts[kind]} onReadContext={onRecordContext} onNavigate={onNavigate} />
-    </div> : null)}
-    {(visited.config || enabled && tab === 'config') && <div hidden={!configActive}><SystemMaintenanceConfig revision={revision} command={command} active={configActive} tab={tab}
-      theme={theme} onSetTheme={onSetTheme} pageSize={pageSize} onPageSize={onPageSize} /></div>}
-  </div>;
+  return (
+    <div className="sm-maintenance-workspace sm-maintenance-workspace-flush plana" data-system-maintenance="v1">
+      {command.maintenanceRequired ? (
+        <SystemRestorePanel command={command} theme={theme} onSetTheme={onSetTheme} />
+      ) : (
+        <>
+          {command.hostError && (
+            <section className="sm-section sm-notice sm-tone-danger" role="alert" data-system-status-error>
+              <h3>维护状态查询失败</h3>
+              <WorkbenchError error={command.hostError} fallback={HOST_FAILED} />
+              <div className="sm-actions">
+                <C.Button icon="refresh-cw" busy={command.hostBusy} onClick={command.inspectHost}>
+                  重新查询
+                </C.Button>
+                <a href="/workbench?view=dashboard">返回工作台</a>
+              </div>
+            </section>
+          )}
+          {!command.hostError && command.host && !command.host.operations_available && (
+            <div className="sm-actions">
+              <C.Button icon="refresh-cw" busy={command.hostBusy} onClick={command.inspectHost}>
+                重新查询维护状态
+              </C.Button>
+            </div>
+          )}
+          <C.Outcome command={command} />
+        </>
+      )}
+      {!command.maintenanceRequired && command.hostBusy && (
+        <p className="sm-note" role="status">
+          正在查询维护状态…
+        </p>
+      )}
+      {tab === 'overview' && !suspended && children}
+      {['backups', 'logs'].map((kind) =>
+        visited[kind] || (enabled && tab === kind) ? (
+          <div key={kind} hidden={!enabled || tab !== kind}>
+            <SystemMaintenanceRecords
+              kind={kind}
+              pageSize={pageSize}
+              onPageSize={onPageSize}
+              revision={revision}
+              command={command}
+              active={enabled && tab === kind}
+              initialContext={recordContexts[kind]}
+              onReadContext={onRecordContext}
+              onNavigate={onNavigate}
+            />
+          </div>
+        ) : null,
+      )}
+      {(visited.config || (enabled && tab === 'config')) && (
+        <div hidden={!configActive}>
+          <SystemMaintenanceConfig
+            revision={revision}
+            command={command}
+            active={configActive}
+            tab={tab}
+            theme={theme}
+            onSetTheme={onSetTheme}
+            pageSize={pageSize}
+            onPageSize={onPageSize}
+          />
+        </div>
+      )}
+    </div>
+  );
 }
 
 export { SystemMaintenanceWorkspace };

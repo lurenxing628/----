@@ -12,14 +12,18 @@ function dimensions(width) {
 // 记住的查看位置只存时间窗口（中心时刻与跨度）和纵向滚动；横向像素随当时宽度变化，恢复时按当前宽度换算。
 function capture(position, viewport, model, zoom) {
   const windowSpan = (model.end - model.start) / zoom;
-  return { top: position.top, windowSpan, centerAt: model.start + (position.left / viewport + .5) * windowSpan };
+  return { top: position.top, windowSpan, centerAt: model.start + (position.left / viewport + 0.5) * windowSpan };
 }
 function restoreZoom(position, model) {
   return Math.max(1, Math.min(1024, (model.end - model.start) / position.windowSpan));
 }
 function restoreLeft(position, viewport, model, zoom) {
   return GanttViewport.scrollLeftForCenterTime({
-    centerTime: position.centerAt, viewport, trackWidth: viewport * zoom, start: model.start, end: model.end,
+    centerTime: position.centerAt,
+    viewport,
+    trackWidth: viewport * zoom,
+    start: model.start,
+    end: model.end,
   });
 }
 // The default window follows the data but never opens beyond 64x: a few hours inside a months-long axis otherwise
@@ -31,7 +35,7 @@ function recentFocus(model) {
   if (!(span > 0)) return { available: false, label: '定位最近报工' };
   const windowSpan = Math.min(span, FOCUS_WINDOW_MS);
   const zoom = Math.max(1, Math.min(INITIAL_ZOOM_MAX, span / Math.max(60000, windowSpan)));
-  const clampCenter = at => Math.max(model.start, Math.min(model.end, at));
+  const clampCenter = (at) => Math.max(model.start, Math.min(model.end, at));
   if (model.latestReport && Number.isFinite(model.latestReport.end)) {
     return {
       available: true,
@@ -72,8 +76,9 @@ function initial(model) {
   }
   const target = model.dataRange;
   if (!target) return { zoom: 1, centerTime: model.start + span / 2, taskRef: null, reportRef: null, groupId: null };
-  const pad = Math.max(60000, (target.end - target.start) * .08);
-  const start = Math.max(model.start, target.start - pad), end = Math.min(model.end, target.end + pad);
+  const pad = Math.max(60000, (target.end - target.start) * 0.08);
+  const start = Math.max(model.start, target.start - pad),
+    end = Math.min(model.end, target.end + pad);
   return {
     zoom: Math.max(1, Math.min(INITIAL_ZOOM_MAX, span / Math.max(60000, end - start))),
     centerTime: (start + end) / 2,
@@ -83,11 +88,39 @@ function initial(model) {
   };
 }
 function markBox(mark, model, width, left = 0) {
-  const scale = width / (model.end - model.start), rawX = (mark.start - model.start) * scale, x = rawX - left;
-  const size = (mark.end - mark.start) * scale, point = mark.kind === 'point' || mark.kind === 'plan-point';
-  if (point) return { x, size, paintLeft: rawX, paintWidth: size, hitWidth: 24, hitLeft: x - 12, faceLeft: 12, left: x - 12, width: 24, top: mark.y, height: mark.height };
+  const scale = width / (model.end - model.start),
+    rawX = (mark.start - model.start) * scale,
+    x = rawX - left;
+  const size = (mark.end - mark.start) * scale,
+    point = mark.kind === 'point' || mark.kind === 'plan-point';
+  if (point)
+    return {
+      x,
+      size,
+      paintLeft: rawX,
+      paintWidth: size,
+      hitWidth: 24,
+      hitLeft: x - 12,
+      faceLeft: 12,
+      left: x - 12,
+      width: 24,
+      top: mark.y,
+      height: mark.height,
+    };
   const box = SegmentLaneModel.barHitBox(rawX, size, width, { top: mark.y, height: mark.height });
-  return { x, size, paintLeft: box.paintLeft, paintWidth: box.paintWidth, hitWidth: box.hitWidth, hitLeft: box.hitLeft - left, faceLeft: box.faceLeft, left: box.hitLeft - left, width: box.hitWidth, top: mark.y, height: mark.height };
+  return {
+    x,
+    size,
+    paintLeft: box.paintLeft,
+    paintWidth: box.paintWidth,
+    hitWidth: box.hitWidth,
+    hitLeft: box.hitLeft - left,
+    faceLeft: box.faceLeft,
+    left: box.hitLeft - left,
+    width: box.hitWidth,
+    top: mark.y,
+    height: mark.height,
+  };
 }
 function hitMarks(marks, model, width, left, x, y) {
   const hits = [];

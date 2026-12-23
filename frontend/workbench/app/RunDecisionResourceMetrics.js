@@ -10,12 +10,19 @@ function scalar(value, key) {
 
 // 比例只在这一侧确认没有可排容量时不适用（与后端 resource_ratio_deltas 的单侧判据一致）；缺安排或班表未知的 0 容量仍是未知。
 function metricState(value, key) {
-  return key === 'balance_cv' ? value.balance_state
-    : ratios.has(key) && value.available_hours === 0 && (value.state === 'complete' || value.state === 'not_applicable') ? 'not_applicable' : value.state;
+  return key === 'balance_cv'
+    ? value.balance_state
+    : ratios.has(key) && value.available_hours === 0 && (value.state === 'complete' || value.state === 'not_applicable')
+      ? 'not_applicable'
+      : value.state;
 }
 
 function metricText(value, key) {
-  return value[key] === null && metricState(value, key) === 'not_applicable' ? ratios.has(key) && value.available_hours === 0 ? '不适用（无可排时段）' : '不适用' : scalar(value[key], key);
+  return value[key] === null && metricState(value, key) === 'not_applicable'
+    ? ratios.has(key) && value.available_hours === 0
+      ? '不适用（无可排时段）'
+      : '不适用'
+    : scalar(value[key], key);
 }
 
 function deltaDefinition(key) {
@@ -34,12 +41,14 @@ function metricDeltaText(delta, key) {
 
 // 三项比例与占用分布差异读带状态的差值（metric_deltas），其余时长与计数读数值差值（deltas）。
 function differenceText(target, key) {
-  return ratios.has(key) || key === 'balance_cv' ? metricDeltaText(target.metric_deltas[key], key) : deltaText(target.deltas[key], key);
+  return ratios.has(key) || key === 'balance_cv'
+    ? metricDeltaText(target.metric_deltas[key], key)
+    : deltaText(target.deltas[key], key);
 }
 
 // 资源计数的名称和单位只取后端下发的指标定义（decision_metrics.py 按设备、人员各给一条）。
 function metricDefinition(field, kind, definitions) {
-  return definitions.find(row => row.key === kind + '_' + field);
+  return definitions.find((row) => row.key === kind + '_' + field);
 }
 
 export { scalar, metricText, metricDeltaText, differenceText, metricDefinition };

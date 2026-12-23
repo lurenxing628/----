@@ -1,12 +1,18 @@
 import { failure, object } from './shared/contract/kit.js';
 
-const key = value => typeof value === 'string' && value.length > 0;
-const isPreparedSet = value => object(value) && ['include', 'exclude'].includes(value.mode) && value.keys instanceof Set;
+const key = (value) => typeof value === 'string' && value.length > 0;
+const isPreparedSet = (value) =>
+  object(value) && ['include', 'exclude'].includes(value.mode) && value.keys instanceof Set;
 function ruleSet(value) {
   if (isPreparedSet(value)) return value;
   if (value === null || value === undefined) return { mode: 'exclude', keys: new Set() };
-  if (!object(value) || !['include', 'exclude'].includes(value.mode) || !Array.isArray(value.values)
-      || Object.keys(value).some(key => !['mode', 'values'].includes(key)) || !value.values.every(key))
+  if (
+    !object(value) ||
+    !['include', 'exclude'].includes(value.mode) ||
+    !Array.isArray(value.values) ||
+    Object.keys(value).some((key) => !['mode', 'values'].includes(key)) ||
+    !value.values.every(key)
+  )
     throw failure('本列筛选规则不完整，请清除本列后重新选择。');
   const keys = new Set(value.values);
   if (keys.size > 50000) throw failure('本列筛选超过 50000 个值，请先清除或减少原条件。');
@@ -18,7 +24,11 @@ function rule(value) {
 }
 // 整组列筛选逐列规范（去重、排序）；外层对象和列名由调用方按各自的列清单先校验。
 function rules(value) {
-  return Object.fromEntries(Object.keys(value).sort().map(column => [column, rule(value[column])]));
+  return Object.fromEntries(
+    Object.keys(value)
+      .sort()
+      .map((column) => [column, rule(value[column])]),
+  );
 }
 function toggle(value, key, enabled) {
   return toggleKeys(value, [key], enabled);
@@ -26,8 +36,12 @@ function toggle(value, key, enabled) {
 // changed 只来自 facets 选项编号或 facetSelection 全部匹配编号。
 function toggleKeys(value, changed, enabled) {
   const base = ruleSet(value);
-  const mode = base.mode, keys = base === value ? new Set(base.keys) : base.keys;
-  changed.forEach(key => { if ((mode === 'include') === enabled) keys.add(key); else keys.delete(key); });
+  const mode = base.mode,
+    keys = base === value ? new Set(base.keys) : base.keys;
+  changed.forEach((key) => {
+    if ((mode === 'include') === enabled) keys.add(key);
+    else keys.delete(key);
+  });
   if (keys.size > 50000) throw failure('本次选择会使本列筛选超过 50000 个值，原条件没有改动。请先清除或减少已选范围。');
   return { mode, values: Array.from(keys).sort() };
 }
@@ -38,7 +52,9 @@ function groupState(value, keys) {
 }
 function toolbarScope(scope) {
   const result = {};
-  ['query', 'status', 'category', 'source'].forEach(key => { if (scope && scope[key] !== undefined) result[key] = scope[key]; });
+  ['query', 'status', 'category', 'source'].forEach((key) => {
+    if (scope && scope[key] !== undefined) result[key] = scope[key];
+  });
   return result;
 }
 function active(value) {
@@ -47,9 +63,38 @@ function active(value) {
 }
 function signature(value) {
   if (Array.isArray(value)) return '[' + value.map(signature).join(',') + ']';
-  if (object(value)) return '{' + Object.keys(value).sort().map(key => JSON.stringify(key) + ':' + signature(value[key])).join(',') + '}';
+  if (object(value))
+    return (
+      '{' +
+      Object.keys(value)
+        .sort()
+        .map((key) => JSON.stringify(key) + ':' + signature(value[key]))
+        .join(',') +
+      '}'
+    );
   return JSON.stringify(value);
 }
-const ResourceTableFilterModel = { ruleSet, rule, rules, toggle, toggleKeys, groupState, toolbarScope, active, signature };
-export { ResourceTableFilterModel, ruleSet, rule, rules, toggle, toggleKeys, groupState, toolbarScope, active, signature };
+const ResourceTableFilterModel = {
+  ruleSet,
+  rule,
+  rules,
+  toggle,
+  toggleKeys,
+  groupState,
+  toolbarScope,
+  active,
+  signature,
+};
+export {
+  ResourceTableFilterModel,
+  ruleSet,
+  rule,
+  rules,
+  toggle,
+  toggleKeys,
+  groupState,
+  toolbarScope,
+  active,
+  signature,
+};
 export default ResourceTableFilterModel;

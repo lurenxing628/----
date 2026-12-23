@@ -237,3 +237,5 @@ htmlcov/
 /模板数据/
 /模板数据*.rar
 /tests/workbench/fixtures/solve_wire_wufenchang_greedy.json
+
+/scripts/workbench/node_modules/

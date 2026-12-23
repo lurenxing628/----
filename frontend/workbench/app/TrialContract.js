@@ -3,13 +3,28 @@ import WorkbenchTerms from './WorkbenchTerms.js';
 
 // 定型对象：transport 校验过的信封——数据在 .data，数据版本在 .meta.snapshot_ref，提示在 .warnings，其余元信息在 .meta。
 // 本文件另外保证：导航目标与试调范围准入合法，并给出试调工序执行锚是否仍有效的唯一判据。
-const fields = (v, keys) => object(v) && keys.every(k => Object.prototype.hasOwnProperty.call(v, k));
+const fields = (v, keys) => object(v) && keys.every((k) => Object.prototype.hasOwnProperty.call(v, k));
 const INVALID = '试调数据不完整或不一致，请刷新后重试。';
 const check = checker(INVALID);
-function base(v) { check(object(v) && Object.keys(v).length === 1 && ['plan_ref', 'candidate_ref', 'scenario_ref'].some(k => ref48(v[k]))); return v; }
+function base(v) {
+  check(
+    object(v) && Object.keys(v).length === 1 && ['plan_ref', 'candidate_ref', 'scenario_ref'].some((k) => ref48(v[k])),
+  );
+  return v;
+}
 function scope(v) {
-  check(object(v) && Object.keys(v).every(k => ['range_start', 'range_end', 'batch_refs', 'resource_type', 'resource_ref', 'query'].includes(k)), '试调显示范围含未知条件。');
-  if (v.range_start !== undefined || v.range_end !== undefined) check(localTime(v.range_start) && localTime(v.range_end) && v.range_start < v.range_end, '显示起止时间须成对填写，开始早于结束。');
+  check(
+    object(v) &&
+      Object.keys(v).every((k) =>
+        ['range_start', 'range_end', 'batch_refs', 'resource_type', 'resource_ref', 'query'].includes(k),
+      ),
+    '试调显示范围含未知条件。',
+  );
+  if (v.range_start !== undefined || v.range_end !== undefined)
+    check(
+      localTime(v.range_start) && localTime(v.range_end) && v.range_start < v.range_end,
+      '显示起止时间须成对填写，开始早于结束。',
+    );
   if (v.batch_refs !== undefined) check(Array.isArray(v.batch_refs) && v.batch_refs.every(ref48));
   if (v.resource_type !== undefined) check(['machine', 'operator', 'batch'].includes(v.resource_type));
   if (v.resource_ref !== undefined) check(ref48(v.resource_ref) && v.resource_type !== undefined);
@@ -19,9 +34,9 @@ function scope(v) {
 // A navigation target is an identity, never an instruction to pick the latest record.
 // 键集、草稿 / 方案 / 原来源三选一、范围只配原来源、return_to 已由 WorkbenchNavigation.admit 按受控导航声明准入；这里核对取值。
 function target(v) {
-  const keys = ['draft_ref', 'scenario_ref', 'base'].filter(k => v[k] !== undefined);
+  const keys = ['draft_ref', 'scenario_ref', 'base'].filter((k) => v[k] !== undefined);
   if (v.kind !== undefined) check(v.kind === (v.draft_ref ? 'draft' : v.scenario_ref ? 'scenario' : 'base'));
-  keys.forEach(k => k === 'base' ? base(v[k]) : check(ref48(v[k])));
+  keys.forEach((k) => (k === 'base' ? base(v[k]) : check(ref48(v[k]))));
   if (v.scope !== undefined) scope(v.scope);
   if (Object.prototype.hasOwnProperty.call(v, 'task_origin')) {
     origin(v.task_origin);
@@ -31,8 +46,12 @@ function target(v) {
   return v;
 }
 function origin(value) {
-  check(fields(value, ['plan_ref', 'operation_ref', 'task_ref']) && Object.keys(value).length === 3
-    && ['plan_ref', 'operation_ref', 'task_ref'].every(key => ref48(value[key])), '原任务定位必须包含完整的原计划、工序和任务编号。');
+  check(
+    fields(value, ['plan_ref', 'operation_ref', 'task_ref']) &&
+      Object.keys(value).length === 3 &&
+      ['plan_ref', 'operation_ref', 'task_ref'].every((key) => ref48(value[key])),
+    '原任务定位必须包含完整的原计划、工序和任务编号。',
+  );
   return value;
 }
 // 同一草稿每道工序只有一份安排（WorkbenchTrialRows 的 UNIQUE(draft_ref, operation_ref)）：按工序取出后再核它确实来自这条原任务。
@@ -50,13 +69,19 @@ function frozenReason(task) {
 // 建稿时的执行锚只在成员未退出且报工仍与它一致时成立；已退出（frozen_reason）或锚失效（scenario_execution_anchor_outdated）的，
 // execution_anchor 照旧下发，时间只是原试调安排，不能说成实际。试调详情、甘特和结果表都按这一条判断。
 function hasValidExecutionAnchor(task) {
-  return Boolean(task.execution_anchor) && !frozenReason(task) && !task.issues.some(item => item.code === 'scenario_execution_anchor_outdated');
+  return (
+    Boolean(task.execution_anchor) &&
+    !frozenReason(task) &&
+    !task.issues.some((item) => item.code === 'scenario_execution_anchor_outdated')
+  );
 }
 // 问题、调整记录与采用预检里点名一道工序时的可读标签；甘特另按甘特的分件写法标注。
-const taskLabel = t => `${t.batch_id} · ${t.sequence} ${t.process_label}${t.piece_id ? '（分件 ' + t.piece_id + '）' : ''}`;
+const taskLabel = (t) =>
+  `${t.batch_id} · ${t.sequence} ${t.process_label}${t.piece_id ? '（分件 ' + t.piece_id + '）' : ''}`;
 // 一道安排自己记下的设备或人员名称：当前侧读 task.machine_label / operator_label，原侧读 task.original.machine_label / operator_label。
 // 详情、结果表与甘特条都读整道安排两侧各自的名称，同一永久资源在保留安排和新槽上可以分别显示建稿名与保存名；泳道、搜索和按资源统计的表仍按资源目录。
-const resourceLabel = (ref, label) => ref === null ? '不占设备人员' : label === null ? WorkbenchTerms.name_missing : label;
+const resourceLabel = (ref, label) =>
+  ref === null ? '不占设备人员' : label === null ? WorkbenchTerms.name_missing : label;
 // 试调页各组件共用的任务与工序对象索引：一次读取的数组只读，刷新读回新数组，按数组身份缓存。
 // byRef 按当前任务编号（task_ref）、byOpRef 按工序编号（operation_ref，传入未安排与已结案无槽工序时一并纳入）、
 // byRowRef 按当前试调安排号（task.row_ref）、byOriginalRowRef 按原安排号（task.original.row_ref）找对象；换型端点按侧取用（sideArrangements）。
@@ -64,7 +89,10 @@ const taskIndexCache = new WeakMap();
 function taskIndexes(tasks, unplannedOperations = null, closedOutOperations = null) {
   let entry = taskIndexCache.get(tasks);
   if (!entry) {
-    const byRef = new Map(), byOpRef = new Map(), byRowRef = new Map(), byOriginalRowRef = new Map();
+    const byRef = new Map(),
+      byOpRef = new Map(),
+      byRowRef = new Map(),
+      byOriginalRowRef = new Map();
     for (const t of tasks) {
       byRef.set(t.task_ref, t);
       byOpRef.set(t.operation_ref, t);
@@ -83,7 +111,12 @@ function taskIndexes(tasks, unplannedOperations = null, closedOutOperations = nu
   const byOpRef = new Map(entry.base.byOpRef);
   if (hasUnplanned) for (const op of unplannedOperations) byOpRef.set(op.operation_ref, op);
   if (hasClosedOut) for (const op of closedOutOperations) byOpRef.set(op.operation_ref, op);
-  const index = { byRef: entry.base.byRef, byOpRef, byRowRef: entry.base.byRowRef, byOriginalRowRef: entry.base.byOriginalRowRef };
+  const index = {
+    byRef: entry.base.byRef,
+    byOpRef,
+    byRowRef: entry.base.byRowRef,
+    byOriginalRowRef: entry.base.byOriginalRowRef,
+  };
   entry.full = { unplanned: unplannedOperations, closedOut: closedOutOperations, index };
   return index;
 }
@@ -102,7 +135,32 @@ function resolveTrialChangeoverEndpoint(record, prefix, arrangementsByRowRef) {
   return { operationRef: task.operation_ref, rowRef, task };
 }
 // 背景实绩一端（task 为 null）的唯一写法：工序编号加「背景实绩」，不给定位。换型事件表、设备重叠表和工种切换 CSV 都写这一句。
-const backgroundEndpointLabel = operationRef => '工序 ' + operationRef + '（背景实绩，无安排）';
-const TrialContract = { check, target, originTask, frozenReason, hasValidExecutionAnchor, taskLabel, resourceLabel, taskIndexes, sideArrangements, resolveTrialChangeoverEndpoint, backgroundEndpointLabel };
-export { TrialContract, check, target, originTask, frozenReason, hasValidExecutionAnchor, taskLabel, resourceLabel, taskIndexes, sideArrangements, resolveTrialChangeoverEndpoint, backgroundEndpointLabel };
+const backgroundEndpointLabel = (operationRef) => '工序 ' + operationRef + '（背景实绩，无安排）';
+const TrialContract = {
+  check,
+  target,
+  originTask,
+  frozenReason,
+  hasValidExecutionAnchor,
+  taskLabel,
+  resourceLabel,
+  taskIndexes,
+  sideArrangements,
+  resolveTrialChangeoverEndpoint,
+  backgroundEndpointLabel,
+};
+export {
+  TrialContract,
+  check,
+  target,
+  originTask,
+  frozenReason,
+  hasValidExecutionAnchor,
+  taskLabel,
+  resourceLabel,
+  taskIndexes,
+  sideArrangements,
+  resolveTrialChangeoverEndpoint,
+  backgroundEndpointLabel,
+};
 export default TrialContract;

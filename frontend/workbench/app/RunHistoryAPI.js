@@ -3,21 +3,42 @@ import WorkbenchTerms from './WorkbenchTerms.js';
 import { object, token32, isDate, checker } from './shared/contract/kit.js';
 
 const states = Object.keys(WorkbenchTerms.run_statuses);
-const count = v => Number.isSafeInteger(v) && v >= 0;
+const count = (v) => Number.isSafeInteger(v) && v >= 0;
 const check = checker('读到的排产记录数据不完整，请刷新重试。', { code: 'invalid_response' });
 const queryKeys = ['page', 'size', 'state', 'accepted_from', 'accepted_to', 'sort', 'order', 'snapshot_ref'];
 function scope(query = {}) {
-  check(object(query) && Object.keys(query).every(k => queryKeys.includes(k)), '查询条件里有不认识的项，没有自动忽略。请从侧栏重新打开排产记录。');
+  check(
+    object(query) && Object.keys(query).every((k) => queryKeys.includes(k)),
+    '查询条件里有不认识的项，没有自动忽略。请从侧栏重新打开排产记录。',
+  );
   const q = { page: 1, size: 20, state: 'all', sort: 'accepted_at', order: 'desc', ...query };
-  check(count(q.page) && q.page >= 1 && q.page <= 1000000 && count(q.size) && q.size >= 1 && q.size <= 50
-    && ['all', ...states].includes(q.state) && ['accepted_at', 'started_at', 'finished_at'].includes(q.sort)
-    && ['asc', 'desc'].includes(q.order) && (q.snapshot_ref === undefined || token32(q.snapshot_ref)), '筛选、排序或翻页条件无效，请重新设置后查询。');
-  if (q.accepted_from !== undefined || q.accepted_to !== undefined) check(isDate(q.accepted_from) && isDate(q.accepted_to)
-    && q.accepted_from <= q.accepted_to, '提交日期要成对填写，起日不能晚于止日。');
-  Object.keys(q).forEach(k => { if (q[k] === undefined) delete q[k]; }); return q;
+  check(
+    count(q.page) &&
+      q.page >= 1 &&
+      q.page <= 1000000 &&
+      count(q.size) &&
+      q.size >= 1 &&
+      q.size <= 50 &&
+      ['all', ...states].includes(q.state) &&
+      ['accepted_at', 'started_at', 'finished_at'].includes(q.sort) &&
+      ['asc', 'desc'].includes(q.order) &&
+      (q.snapshot_ref === undefined || token32(q.snapshot_ref)),
+    '筛选、排序或翻页条件无效，请重新设置后查询。',
+  );
+  if (q.accepted_from !== undefined || q.accepted_to !== undefined)
+    check(
+      isDate(q.accepted_from) && isDate(q.accepted_to) && q.accepted_from <= q.accepted_to,
+      '提交日期要成对填写，起日不能晚于止日。',
+    );
+  Object.keys(q).forEach((k) => {
+    if (q[k] === undefined) delete q[k];
+  });
+  return q;
 }
 // 入参是已校验的查询状态（scope() 的产物或由它派生）；返回链接只去掉快照钉，不改动调用方的状态对象。
-function returnContext({ snapshot_ref, ...query }) { return query; }
+function returnContext({ snapshot_ref, ...query }) {
+  return query;
+}
 function catalog(query, signal) {
   return T.read('/api/workbench/v1/scheduling/runs', query, { signal, timeout: 60000 });
 }

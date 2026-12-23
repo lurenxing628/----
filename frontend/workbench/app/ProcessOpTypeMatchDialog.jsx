@@ -19,55 +19,140 @@ function formatDays(value) {
 }
 
 function MatchPreview({ data }) {
-  const [filter, setFilter] = React.useState('all'), [page, setPage] = React.useState(1);
-  const rows = data.rows.filter(row => filter === 'all' || row.result === filter);
-  const pages = Math.max(1, Math.ceil(rows.length / 50)), current = Math.min(page, pages);
+  const [filter, setFilter] = React.useState('all'),
+    [page, setPage] = React.useState(1);
+  const rows = data.rows.filter((row) => filter === 'all' || row.result === filter);
+  const pages = Math.max(1, Math.ceil(rows.length / 50)),
+    current = Math.min(page, pages);
   const summary = data.summary;
-  return <section className="rm-preview" aria-label="批量匹配已登记工种明细">
-    <div className="rm-summary" role="status">
-      <span>可匹配 <b>{summary.update}</b></span>
-      <span>仍未登记 <b>{summary.unchanged}</b></span>
-      {summary.rejected > 0 && <span className="rm-danger">不能提交 <b>{summary.rejected}</b></span>}
-    </div>
-    <div className="rm-preview-toolbar">
-      <h3>逐项核对</h3>
-      <label>显示 <select aria-label="匹配明细筛选" value={filter} onChange={event => { setFilter(event.target.value); setPage(1); }}>
-        <option value="all">全部 {data.rows.length} 项</option>
-        <option value="update">可匹配 {summary.update} 项</option>
-        <option value="unchanged">仍未登记 {summary.unchanged} 项</option>
-        {summary.rejected > 0 && <option value="rejected">不能提交 {summary.rejected} 项</option>}
-      </select></label>
-    </div>
-    <div className="rm-table-wrap"><table className="rm-table" aria-label="批量匹配已登记工种预检">
-      <caption className="wb-visually-hidden">批量匹配已登记工种预检</caption>
-      <thead><tr>
-        <th scope="col" style={{ width: '7%' }}>行号</th>
-        <th scope="col" style={{ width: '18%' }}>零件</th>
-        <th scope="col" style={{ width: '10%' }}>工序号</th>
-        <th scope="col" style={{ width: '14%' }}>工种</th>
-        <th scope="col" style={{ width: '14%' }}>匹配归属</th>
-        <th scope="col" style={{ width: '15%' }}>默认外协</th>
-        <th scope="col" style={{ width: '22%' }}>结果 / 说明</th>
-      </tr></thead>
-      <tbody>{rows.slice((current - 1) * 50, current * 50).map(row => <tr key={row.row} data-match-result={row.result}>
-        <td>{row.row}</td>
-        {row.business_code === null ? <td colSpan={5} className="muted">—</td> : <>
-          <td><strong>{row.business_code}</strong><div className="muted">{row.label}</div></td>
-          <td>{row.sequence}</td>
-          <td>{row.op_type_name}</td>
-          <td>{row.resolved_source === null ? '待选归属' : P.sourceLabel(row.resolved_source)}</td>
-          <td>{row.supplier_label ? <>{row.supplier_label}<div className="muted">{formatDays(row.external_days)}</div></> : '—'}</td>
-        </>}
-        <td><span className={'pill ' + RESULT_TONES[row.result]}><span className="dot" />{RESULT_LABELS[row.result]}</span>{row.reason && <div className={row.result === 'rejected' ? 'rm-danger' : 'muted'}>{row.reason}</div>}</td>
-      </tr>)}
-      {!rows.length && <tr><td colSpan={7}>{data.rows.length ? '当前筛选没有记录。' : '当前范围内没有待补工种的已解析工序。'}</td></tr>}</tbody>
-    </table></div>
-    <div className="rm-pagination">
-      <span>共 {rows.length} 项 · 第 {current} / {pages} 页</span><span>每页 50 项</span>
-      <Button icon="chevron-left" aria-label="匹配明细上一页" disabled={current <= 1} onClick={() => setPage(current - 1)} />
-      <Button icon="chevron-right" aria-label="匹配明细下一页" disabled={current >= pages} onClick={() => setPage(current + 1)} />
-    </div>
-  </section>;
+  return (
+    <section className="rm-preview" aria-label="批量匹配已登记工种明细">
+      <div className="rm-summary" role="status">
+        <span>
+          可匹配 <b>{summary.update}</b>
+        </span>
+        <span>
+          仍未登记 <b>{summary.unchanged}</b>
+        </span>
+        {summary.rejected > 0 && (
+          <span className="rm-danger">
+            不能提交 <b>{summary.rejected}</b>
+          </span>
+        )}
+      </div>
+      <div className="rm-preview-toolbar">
+        <h3>逐项核对</h3>
+        <label>
+          显示{' '}
+          <select
+            aria-label="匹配明细筛选"
+            value={filter}
+            onChange={(event) => {
+              setFilter(event.target.value);
+              setPage(1);
+            }}
+          >
+            <option value="all">全部 {data.rows.length} 项</option>
+            <option value="update">可匹配 {summary.update} 项</option>
+            <option value="unchanged">仍未登记 {summary.unchanged} 项</option>
+            {summary.rejected > 0 && <option value="rejected">不能提交 {summary.rejected} 项</option>}
+          </select>
+        </label>
+      </div>
+      <div className="rm-table-wrap">
+        <table className="rm-table" aria-label="批量匹配已登记工种预检">
+          <caption className="wb-visually-hidden">批量匹配已登记工种预检</caption>
+          <thead>
+            <tr>
+              <th scope="col" style={{ width: '7%' }}>
+                行号
+              </th>
+              <th scope="col" style={{ width: '18%' }}>
+                零件
+              </th>
+              <th scope="col" style={{ width: '10%' }}>
+                工序号
+              </th>
+              <th scope="col" style={{ width: '14%' }}>
+                工种
+              </th>
+              <th scope="col" style={{ width: '14%' }}>
+                匹配归属
+              </th>
+              <th scope="col" style={{ width: '15%' }}>
+                默认外协
+              </th>
+              <th scope="col" style={{ width: '22%' }}>
+                结果 / 说明
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.slice((current - 1) * 50, current * 50).map((row) => (
+              <tr key={row.row} data-match-result={row.result}>
+                <td>{row.row}</td>
+                {row.business_code === null ? (
+                  <td colSpan={5} className="muted">
+                    —
+                  </td>
+                ) : (
+                  <>
+                    <td>
+                      <strong>{row.business_code}</strong>
+                      <div className="muted">{row.label}</div>
+                    </td>
+                    <td>{row.sequence}</td>
+                    <td>{row.op_type_name}</td>
+                    <td>{row.resolved_source === null ? '待选归属' : P.sourceLabel(row.resolved_source)}</td>
+                    <td>
+                      {row.supplier_label ? (
+                        <>
+                          {row.supplier_label}
+                          <div className="muted">{formatDays(row.external_days)}</div>
+                        </>
+                      ) : (
+                        '—'
+                      )}
+                    </td>
+                  </>
+                )}
+                <td>
+                  <span className={'pill ' + RESULT_TONES[row.result]}>
+                    <span className="dot" />
+                    {RESULT_LABELS[row.result]}
+                  </span>
+                  {row.reason && <div className={row.result === 'rejected' ? 'rm-danger' : 'muted'}>{row.reason}</div>}
+                </td>
+              </tr>
+            ))}
+            {!rows.length && (
+              <tr>
+                <td colSpan={7}>{data.rows.length ? '当前筛选没有记录。' : '当前范围内没有待补工种的已解析工序。'}</td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+      <div className="rm-pagination">
+        <span>
+          共 {rows.length} 项 · 第 {current} / {pages} 页
+        </span>
+        <span>每页 50 项</span>
+        <Button
+          icon="chevron-left"
+          aria-label="匹配明细上一页"
+          disabled={current <= 1}
+          onClick={() => setPage(current - 1)}
+        />
+        <Button
+          icon="chevron-right"
+          aria-label="匹配明细下一页"
+          disabled={current >= pages}
+          onClick={() => setPage(current + 1)}
+        />
+      </div>
+    </section>
+  );
 }
 
 function ProcessOpTypeMatchDialog({ request, command, onClose, onCommitted }) {
@@ -80,13 +165,16 @@ function ProcessOpTypeMatchDialog({ request, command, onClose, onCommitted }) {
     intent: command,
     guardOwner: guardId,
     getSubject: () => request,
-    tokenOf: value => value.data.write_context.write_token
+    tokenOf: (value) => value.data.write_context.write_token,
   });
-  const ticket = useSnapshotTicket(request.snapshot_ref, signal => APSProcessAPI.refreshPartSnapshot(request, signal));
+  const ticket = useSnapshotTicket(request.snapshot_ref, (signal) =>
+    APSProcessAPI.refreshPartSnapshot(request, signal),
+  );
 
   const done = command.phase === 'done';
   const saved = done ? command.result.data : null;
-  const result = preview.value, data = result && result.data;
+  const result = preview.value,
+    data = result && result.data;
   // 预检是开窗自动做的、窗里没有用户填写：离开提醒只看在途确认与结果未决（R13）。
   const dirty = !done && (command.busy || Boolean(command.unconfirmed));
   const locked = command.busy;
@@ -97,7 +185,7 @@ function ProcessOpTypeMatchDialog({ request, command, onClose, onCommitted }) {
     dirty,
     message: command.unconfirmed
       ? '上次自动匹配工种的提交结果尚未确认，可能已生效；离开将放弃原提交编号，请先刷新列表核对。'
-      : '自动匹配工种的确认正在提交，离开将放弃本次核对。'
+      : '自动匹配工种的确认正在提交，离开将放弃本次核对。',
   });
 
   React.useEffect(() => {
@@ -119,15 +207,13 @@ function ProcessOpTypeMatchDialog({ request, command, onClose, onCommitted }) {
       setError(problem);
       return;
     }
-    await preview.run(
-      signal => {
-        setError(null);
-        return ticket.withFresh(
-          snap => APSProcessAPI.matchOpTypesPreview({ ...body, snapshot_ref: snap }, signal),
-          { isAlive: () => !signal.aborted, signal }
-        );
-      }
-    );
+    await preview.run((signal) => {
+      setError(null);
+      return ticket.withFresh((snap) => APSProcessAPI.matchOpTypesPreview({ ...body, snapshot_ref: snap }, signal), {
+        isAlive: () => !signal.aborted,
+        signal,
+      });
+    });
   }
 
   React.useEffect(() => {
@@ -139,7 +225,7 @@ function ProcessOpTypeMatchDialog({ request, command, onClose, onCommitted }) {
   async function close(detail) {
     if (locked) return;
     const confirmed = Boolean(detail && detail.guardConfirmed === true && detail.guardOwner === guardOwner);
-    if (!done && !confirmed && !await WorkbenchGuards.confirmLeave({ owner: guardOwner })) return;
+    if (!done && !confirmed && !(await WorkbenchGuards.confirmLeave({ owner: guardOwner }))) return;
     preview.cancel();
     if (command.unconfirmed) command.abandon();
     else if (!command.reset()) return;
@@ -159,32 +245,75 @@ function ProcessOpTypeMatchDialog({ request, command, onClose, onCommitted }) {
 
   function confirm() {
     if (locked || done || preview.loading) return;
-    if (command.unconfirmed) { replay(); return; }
+    if (command.unconfirmed) {
+      replay();
+      return;
+    }
     if (!data || reason || checkExpired()) return;
     setError(null);
     preview.clearError();
-    command.submit('process_bulk', 'match_op_types', data.preview_ref, data.write_context, { preview_ref: data.preview_ref });
+    command.submit('process_bulk', 'match_op_types', data.preview_ref, data.write_context, {
+      preview_ref: data.preview_ref,
+    });
   }
 
   const scopeHint = request.refs.length
     ? '本次检查已选的 ' + request.refs.length + ' 个零件（含其他页的选择）。'
     : '当前未勾选具体零件，将检查当前筛选范围内所有含待补工种的已解析零件。';
 
-  return <div className={'plana rm-actions' + (data ? ' rm-wide' : '')}>
-    <Modal title="自动匹配已登记工种" icon="check" guardOwner={guardOwner} locked={locked} onClose={close}
-      footer={<><Button disabled={locked} onClick={() => close()}>{done ? '完成' : '取消'}</Button>
-        {!done && <Button icon="refresh-cw" disabled={locked} busy={preview.loading} onClick={preflight}>重新预检</Button>}
-        {!done && data && <Button icon="check" className="btn primary" disabled={locked || preview.loading} reason={command.unconfirmed ? '' : reason} onClick={confirm}>确认匹配</Button>}</>}>
-      <div className="modal-b scroll rm-body">
-        <p>{scopeHint}只对待补工种的活跃工序原地补齐已登记同名工种、归属及可用默认外协信息；已绑工序与已录工时保持不变，也不会重切原紧凑路线。</p>
-        {preview.loading && <p role="status">正在检查可匹配的已登记工种，尚未修改工艺…</p>}
-        <ErrorBox error={error} /><ErrorBox error={preview.error} /><Issues issues={result && result.warnings || []} />
-        {data && <MatchPreview key={data.preview_ref} data={data} />}
-        <Feedback command={command} onReplay={replay} />
-        {done && <p role="status">已匹配 {saved.updated_part_count} 个零件、{saved.updated_operation_count} 道工序；系统已自动更新工艺资料状态。</p>}
-      </div>
-    </Modal>
-  </div>;
+  return (
+    <div className={'plana rm-actions' + (data ? ' rm-wide' : '')}>
+      <Modal
+        title="自动匹配已登记工种"
+        icon="check"
+        guardOwner={guardOwner}
+        locked={locked}
+        onClose={close}
+        footer={
+          <>
+            <Button disabled={locked} onClick={() => close()}>
+              {done ? '完成' : '取消'}
+            </Button>
+            {!done && (
+              <Button icon="refresh-cw" disabled={locked} busy={preview.loading} onClick={preflight}>
+                重新预检
+              </Button>
+            )}
+            {!done && data && (
+              <Button
+                icon="check"
+                className="btn primary"
+                disabled={locked || preview.loading}
+                reason={command.unconfirmed ? '' : reason}
+                onClick={confirm}
+              >
+                确认匹配
+              </Button>
+            )}
+          </>
+        }
+      >
+        <div className="modal-b scroll rm-body">
+          <p>
+            {scopeHint}
+            只对待补工种的活跃工序原地补齐已登记同名工种、归属及可用默认外协信息；已绑工序与已录工时保持不变，也不会重切原紧凑路线。
+          </p>
+          {preview.loading && <p role="status">正在检查可匹配的已登记工种，尚未修改工艺…</p>}
+          <ErrorBox error={error} />
+          <ErrorBox error={preview.error} />
+          <Issues issues={(result && result.warnings) || []} />
+          {data && <MatchPreview key={data.preview_ref} data={data} />}
+          <Feedback command={command} onReplay={replay} />
+          {done && (
+            <p role="status">
+              已匹配 {saved.updated_part_count} 个零件、{saved.updated_operation_count}{' '}
+              道工序；系统已自动更新工艺资料状态。
+            </p>
+          )}
+        </div>
+      </Modal>
+    </div>
+  );
 }
 
 export { ProcessOpTypeMatchDialog };

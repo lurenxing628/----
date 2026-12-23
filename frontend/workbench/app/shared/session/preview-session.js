@@ -52,14 +52,14 @@ function useGuardedRun({ intent, guardOwner, getSubject }) {
     const preSeq = seq.current;
     const boundIntent = activeUnconfirmedOf(intentRef.current);
     if (boundIntent !== null) {
-      if (!await WorkbenchGuards.confirmLeave({ owner: guardOwnerRef.current })) {
+      if (!(await WorkbenchGuards.confirmLeave({ owner: guardOwnerRef.current }))) {
         return { status: 'cancelled', value: null };
       }
       if (
-        !mounted.current
-        || seq.current !== preSeq
-        || !Object.is(getSubjectRef.current(), boundSubject)
-        || activeUnconfirmedOf(intentRef.current) !== boundIntent
+        !mounted.current ||
+        seq.current !== preSeq ||
+        !Object.is(getSubjectRef.current(), boundSubject) ||
+        activeUnconfirmedOf(intentRef.current) !== boundIntent
       ) {
         return { status: 'superseded', value: null };
       }
@@ -72,14 +72,13 @@ function useGuardedRun({ intent, guardOwner, getSubject }) {
       const controller = new AbortController();
       controllerRef.current = controller;
       if (mounted.current) setLoading(true);
-      const isCurrent = () => (
-        mounted.current
-        && !controller.signal.aborted
-        && controllerRef.current === controller
-        && seq.current === attemptSeq
-        && Object.is(getSubjectRef.current(), boundSubject)
-        && activeUnconfirmedOf(intentRef.current) === boundIntent
-      );
+      const isCurrent = () =>
+        mounted.current &&
+        !controller.signal.aborted &&
+        controllerRef.current === controller &&
+        seq.current === attemptSeq &&
+        Object.is(getSubjectRef.current(), boundSubject) &&
+        activeUnconfirmedOf(intentRef.current) === boundIntent;
       try {
         const nextValue = await load(controller.signal, { isCurrent });
         if (nextValue === undefined) {
@@ -125,21 +124,33 @@ function useGuardedRun({ intent, guardOwner, getSubject }) {
 // 以 null 发布是受守卫的交接（例如工艺重读详情），不算发布了新预检，不清这份反馈。
 // 撤下只认新到的拒绝事件，与拒绝反馈是否已清无关；自建会话照 command-session.js 的 NO_FAILURE / commandFailure 交出 { error, rejection }，
 // 并提供 clearRejection，接入同一规则。
-const RECHECK_UNFINISHED = '重新预检没有完成，旧的预检结果已作废。改过文件请重新选择文件；没改过请确认软件仍在运行后重试。';
+const RECHECK_UNFINISHED =
+  '重新预检没有完成，旧的预检结果已作废。改过文件请重新选择文件；没改过请确认软件仍在运行后重试。';
 function fileFailure(problem, hadPreview) {
-  const unanswered = problem.name === 'NotReadableError' || (isFailure(problem) && problem.status === null && problem.code === null);
+  const unanswered =
+    problem.name === 'NotReadableError' || (isFailure(problem) && problem.status === null && problem.code === null);
   if (!unanswered) return problem;
   if (hadPreview) return failure(RECHECK_UNFINISHED);
-  return problem.name === 'NotReadableError' ? failure('读不到这个文件，预检没有开始。请重新选择文件后再预检。') : problem;
+  return problem.name === 'NotReadableError'
+    ? failure('读不到这个文件，预检没有开始。请重新选择文件后再预检。')
+    : problem;
 }
-function usePublishedPreview({ intent, guardOwner, getSubject, onStale = null, tokenOf, withdrawOnAnyFailure = false }) {
+function usePublishedPreview({
+  intent,
+  guardOwner,
+  getSubject,
+  onStale = null,
+  tokenOf,
+  withdrawOnAnyFailure = false,
+}) {
   const guarded = useGuardedRun({ intent, guardOwner, getSubject });
   const [value, setValue] = React.useState(null);
   const [error, setError] = React.useState(null);
   const valueRef = React.useRef(null);
   const latest = React.useRef(null);
   const mounted = React.useRef(true);
-  const cancelGuarded = guarded.cancel, runGuarded = guarded.run;
+  const cancelGuarded = guarded.cancel,
+    runGuarded = guarded.run;
 
   latest.current = { intent, onStale, withdrawOnAnyFailure };
 
@@ -158,7 +169,9 @@ function usePublishedPreview({ intent, guardOwner, getSubject, onStale = null, t
 
   React.useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; };
+    return () => {
+      mounted.current = false;
+    };
   }, []);
 
   const clear = React.useCallback(() => {
@@ -174,7 +187,7 @@ function usePublishedPreview({ intent, guardOwner, getSubject, onStale = null, t
     if (mounted.current) setError(null);
   }, []);
 
-  const withdraw = React.useCallback(match => {
+  const withdraw = React.useCallback((match) => {
     const current = valueRef.current;
     if (current === null || !match(current)) return false;
     valueRef.current = null;
@@ -182,41 +195,56 @@ function usePublishedPreview({ intent, guardOwner, getSubject, onStale = null, t
     return true;
   }, []);
 
-  const run = React.useCallback((load, { onCommit, onError, ...options } = {}) => runGuarded(
-    (signal, context) => {
-      if (mounted.current) setError(null);
-      return load(signal, context);
-    },
-    {
-      ...options,
-      onCommit: nextValue => {
-        valueRef.current = nextValue;
-        setValue(nextValue);
-        if (nextValue !== null) latest.current.intent.clearRejection({ includeStale: true });
-        if (onCommit) onCommit(nextValue);
-      },
-      onError: problem => {
-        const fileMode = latest.current.withdrawOnAnyFailure;
-        setError(fileMode ? fileFailure(problem, valueRef.current !== null) : problem);
-        if (fileMode || problem.confirmedUncommitted || C.stale(problem)) {
-          valueRef.current = null;
-          setValue(null);
-        }
-        if (onError) onError(problem);
-      },
-      onDiscard: nextValue => {
-        if (nextValue !== null && latest.current.onStale) latest.current.onStale(nextValue);
-      }
-    }
-  ), [runGuarded]);
+  const run = React.useCallback(
+    (load, { onCommit, onError, ...options } = {}) =>
+      runGuarded(
+        (signal, context) => {
+          if (mounted.current) setError(null);
+          return load(signal, context);
+        },
+        {
+          ...options,
+          onCommit: (nextValue) => {
+            valueRef.current = nextValue;
+            setValue(nextValue);
+            if (nextValue !== null) latest.current.intent.clearRejection({ includeStale: true });
+            if (onCommit) onCommit(nextValue);
+          },
+          onError: (problem) => {
+            const fileMode = latest.current.withdrawOnAnyFailure;
+            setError(fileMode ? fileFailure(problem, valueRef.current !== null) : problem);
+            if (fileMode || problem.confirmedUncommitted || C.stale(problem)) {
+              valueRef.current = null;
+              setValue(null);
+            }
+            if (onError) onError(problem);
+          },
+          onDiscard: (nextValue) => {
+            if (nextValue !== null && latest.current.onStale) latest.current.onStale(nextValue);
+          },
+        },
+      ),
+    [runGuarded],
+  );
 
-  return { value: published, valueRef, loading: guarded.loading, error, clearError, withdraw, cancel: cancelGuarded, clear, run };
+  return {
+    value: published,
+    valueRef,
+    loading: guarded.loading,
+    error,
+    clearError,
+    withdraw,
+    cancel: cancelGuarded,
+    clear,
+    run,
+  };
 }
 
 // 导出依据过期时整次重取一次：没有列表读票的导出（日历按日期范围）直接重做导出预检与下载；有读票的走 ticket.withFresh，续票后重取。
 async function retakeOnce(work, { isAlive }) {
-  try { return await work(null); }
-  catch (problem) {
+  try {
+    return await work(null);
+  } catch (problem) {
     if (problem.code !== 'snapshot_stale' || !isAlive()) throw problem;
     return work(null);
   }
@@ -227,27 +255,42 @@ async function retakeOnce(work, { isAlive }) {
 // 只有最后一次点击还在、并且 save(download) 交给浏览器保存成功，才回调 onDone(提示)——提示与宿主的 savedNotice 同形，
 // 由调用方关窗交给宿主显示；失败留在 error 里，窗口不关。
 function useOneStepExport() {
-  const [busy, setBusy] = React.useState(false), [error, setError] = React.useState(null);
+  const [busy, setBusy] = React.useState(false),
+    [error, setError] = React.useState(null);
   const current = React.useRef(null);
   const cancel = React.useCallback(() => {
     if (current.current) current.current.abort();
     current.current = null;
     setBusy(false);
   }, []);
-  React.useEffect(() => () => { if (current.current) current.current.abort(); current.current = null; }, []);
+  React.useEffect(
+    () => () => {
+      if (current.current) current.current.abort();
+      current.current = null;
+    },
+    [],
+  );
   const start = React.useCallback(async ({ attempt, save, ticket = null, onDone }) => {
     if (current.current) current.current.abort();
     const controller = new AbortController();
     current.current = controller;
     const isAlive = () => current.current === controller && !controller.signal.aborted;
-    setBusy(true); setError(null);
+    setBusy(true);
+    setError(null);
     try {
-      const out = await (ticket ? ticket.withFresh : retakeOnce)(snap => attempt(snap, controller.signal), { isAlive, signal: controller.signal });
+      const out = await (ticket ? ticket.withFresh : retakeOnce)((snap) => attempt(snap, controller.signal), {
+        isAlive,
+        signal: controller.signal,
+      });
       if (!out || !isAlive()) return;
       const name = save(out.download);
       current.current = null;
       setBusy(false);
-      onDone({ message: WorkbenchTerms.download_started(name) + '（共 ' + WorkbenchFormat.number(out.count, { digits: 0 }) + ' 条）', issues: [] });
+      onDone({
+        message:
+          WorkbenchTerms.download_started(name) + '（共 ' + WorkbenchFormat.number(out.count, { digits: 0 }) + ' 条）',
+        issues: [],
+      });
     } catch (problem) {
       if (!isAlive() || problem.name === 'AbortError') return;
       current.current = null;
@@ -267,7 +310,13 @@ function useIssueSheet({ onStale }) {
   const current = React.useRef(null);
   const onStaleRef = React.useRef(onStale);
   onStaleRef.current = onStale;
-  React.useEffect(() => () => { if (current.current) current.current.abort(); current.current = null; }, []);
+  React.useEffect(
+    () => () => {
+      if (current.current) current.current.abort();
+      current.current = null;
+    },
+    [],
+  );
   const reset = React.useCallback(() => {
     if (current.current) current.current.abort();
     current.current = null;
@@ -279,7 +328,11 @@ function useIssueSheet({ onStale }) {
     current.current = controller;
     setState({ busy: true, name: null, error: null });
     try {
-      const file = await T.download('/api/workbench/v1/' + path, { preview_ref: previewRef }, { types: [T.types.csv], timeout: 20000, signal: controller.signal });
+      const file = await T.download(
+        '/api/workbench/v1/' + path,
+        { preview_ref: previewRef },
+        { types: [T.types.csv], timeout: 20000, signal: controller.signal },
+      );
       if (current.current !== controller) return;
       T.saveBlob(file.filename, file.blob);
       current.current = null;

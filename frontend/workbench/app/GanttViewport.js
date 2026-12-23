@@ -16,7 +16,7 @@ function scrollLeftForCenterTime({ centerTime, viewport, trackWidth, start, end 
   const span = end > start ? end - start : 1;
   const maxLeft = Math.max(0, trackWidth - viewport);
   if (maxLeft === 0 || !Number.isFinite(centerTime)) return 0;
-  const targetX = (centerTime - start) / span * trackWidth;
+  const targetX = ((centerTime - start) / span) * trackWidth;
   return Math.max(0, Math.min(maxLeft, targetX - viewport / 2));
 }
 

@@ -10,8 +10,8 @@ import WorkbenchHandlerMemory from './WorkbenchHandlerMemory.js';
 
 // 「刷新最新报工」在这条报工的当前事实已变时出现：共同过期（被更正 context_stale、报工或工序已删 entity_not_found 等），
 // 或已结案、已无当前安排（plan_not_writable）。旧预检撤不撤由预检会话统一回答，与这个入口无关。
-const outdated = problem => stale(problem) || (problem !== null && problem.code === 'plan_not_writable');
-const voidToken = value => value.write_context.write_token;
+const outdated = (problem) => stale(problem) || (problem !== null && problem.code === 'plan_not_writable');
+const voidToken = (value) => value.write_context.write_token;
 
 // refreshing：宿主列表或这道工序的详情正在重读（详情照常显示上一次读回），这期间填写、查看撤销影响与确认都锁住，读回后再按最新记录继续。
 // 确收后由 FieldWorkspace 收起撤销窗并重读，这里不另行收口。
@@ -24,29 +24,63 @@ function FieldVoidEditor({ record, command, retained, guardOwner, refreshing, on
     const value = { reason: '', declared_operator: memory.open() };
     return { draft: value, initialDraft: value };
   });
-  const [draft, setDraft] = React.useState(initial.draft), initialDraft = initial.initialDraft;
+  const [draft, setDraft] = React.useState(initial.draft),
+    initialDraft = initial.initialDraft;
   const memoryHint = WorkbenchHandlerMemory.useHint(draft.declared_operator);
   const hasRecord = Boolean(record);
-  const [baseline, setBaseline] = React.useState(() => retained ? retained.baseline : (hasRecord ? { report_ref: record.report_ref, revision_ref: record.revision_ref } : null));
-  const form = React.useRef(null), inputRef = React.useRef(null), focused = React.useRef(false);
+  const [baseline, setBaseline] = React.useState(() =>
+    retained
+      ? retained.baseline
+      : hasRecord
+        ? { report_ref: record.report_ref, revision_ref: record.revision_ref }
+        : null,
+  );
+  const form = React.useRef(null),
+    inputRef = React.useRef(null),
+    focused = React.useRef(false);
   const lastSubject = React.useRef(null);
-  if (hasRecord && (!lastSubject.current || lastSubject.current.report_ref !== record.report_ref || lastSubject.current.revision_ref !== record.revision_ref)) {
+  if (
+    hasRecord &&
+    (!lastSubject.current ||
+      lastSubject.current.report_ref !== record.report_ref ||
+      lastSubject.current.revision_ref !== record.revision_ref)
+  ) {
     lastSubject.current = { report_ref: record.report_ref, revision_ref: record.revision_ref };
   }
   const subject = lastSubject.current;
   // 撤销影响预检绑定最后一次真实详情的 (report_ref, revision_ref)：详情回读在途（record === null）沿用该主体，
   // 修订变了时晚到结果不发布，已发布旧票按回包 target_report 精确撤下（不中止新修订在途请求）；改原因、经办人仍用 clearPreview 撤下。
   // 能否确认只由预检会话回答：确认被拒按票撤下；重检被服务端明确否决或判过期撤下并保留错误，结果未知的失败保留旧预检。
-  const previewSession = usePublishedPreview({ intent: command, guardOwner, getSubject: () => subject, tokenOf: voidToken });
+  const previewSession = usePublishedPreview({
+    intent: command,
+    guardOwner,
+    getSubject: () => subject,
+    tokenOf: voidToken,
+  });
   const published = previewSession.value;
-  const oldValue = published && (published.target_report.report_ref !== subject.report_ref || published.target_report.original_revision_ref !== subject.revision_ref) ? published : null;
-  const preview = oldValue ? null : published, error = previewSession.error, reading = previewSession.loading, clearPreview = previewSession.clear, withdraw = previewSession.withdraw;
-  const changed = Boolean(hasRecord && baseline && (baseline.report_ref !== record.report_ref || baseline.revision_ref !== record.revision_ref));
-  const busyLocked = command.busy || command.phase === 'done' || reading || refreshing, editLocked = busyLocked || command.unconfirmed;
+  const oldValue =
+    published &&
+    (published.target_report.report_ref !== subject.report_ref ||
+      published.target_report.original_revision_ref !== subject.revision_ref)
+      ? published
+      : null;
+  const preview = oldValue ? null : published,
+    error = previewSession.error,
+    reading = previewSession.loading,
+    clearPreview = previewSession.clear,
+    withdraw = previewSession.withdraw;
+  const changed = Boolean(
+    hasRecord &&
+      baseline &&
+      (baseline.report_ref !== record.report_ref || baseline.revision_ref !== record.revision_ref),
+  );
+  const busyLocked = command.busy || command.phase === 'done' || reading || refreshing,
+    editLocked = busyLocked || command.unconfirmed;
   const confirmable = !busyLocked && hasRecord && !changed && preview !== null && preview.can_confirm;
   const edited = draft.reason !== initialDraft.reason || draft.declared_operator !== initialDraft.declared_operator;
   React.useEffect(() => {
-    if (baseline === null && hasRecord) setBaseline({ report_ref: record.report_ref, revision_ref: record.revision_ref });
+    if (baseline === null && hasRecord)
+      setBaseline({ report_ref: record.report_ref, revision_ref: record.revision_ref });
   }, [baseline, hasRecord, record]);
   React.useLayoutEffect(() => {
     // 草稿只算改过的原因、经办人与在途、未决的提交；查看撤销影响要先填原因，预检本身不另算草稿。
@@ -60,20 +94,29 @@ function FieldVoidEditor({ record, command, retained, guardOwner, refreshing, on
   }, [hasRecord]);
   // 已发布的旧修订预检精确撤票，不中止新修订在途请求。
   React.useLayoutEffect(() => {
-    if (oldValue) withdraw(value => value === oldValue);
+    if (oldValue) withdraw((value) => value === oldValue);
   }, [oldValue, withdraw]);
-  const input = (revisionRef = baseline ? baseline.revision_ref : record.revision_ref) => ({ original_revision_ref: revisionRef, reason: draft.reason.trim(), declared_operator: draft.declared_operator.trim() });
+  const input = (revisionRef = baseline ? baseline.revision_ref : record.revision_ref) => ({
+    original_revision_ref: revisionRef,
+    reason: draft.reason.trim(),
+    declared_operator: draft.declared_operator.trim(),
+  });
   function change(key, value) {
-    setDraft(current => ({ ...current, [key]: value })); clearPreview();
+    setDraft((current) => ({ ...current, [key]: value }));
+    clearPreview();
     command.clearRejection();
   }
   async function inspect() {
     if (busyLocked || !form.current.reportValidity()) return;
-    const targetReport = record.report_ref, targetRevision = record.revision_ref;
+    const targetReport = record.report_ref,
+      targetRevision = record.revision_ref;
     // 普通重新查看不先撤旧预检：新结果发布前旧预检照常显示，结果未知的读取失败也不丢；新预检与它对应的修订一起发布。
-    await previewSession.run(async signal => (await FieldAPI.previewVoid(targetReport, input(targetRevision), signal)).data, {
-      onCommit: () => setBaseline({ report_ref: targetReport, revision_ref: targetRevision })
-    });
+    await previewSession.run(
+      async (signal) => (await FieldAPI.previewVoid(targetReport, input(targetRevision), signal)).data,
+      {
+        onCommit: () => setBaseline({ report_ref: targetReport, revision_ref: targetRevision }),
+      },
+    );
   }
   // 确认只认当前已发布且可确认的预检（结果未知时 submit 按冻结原键重放）；预检撤下后，重放入口在 Feedback，不依赖预检。
   async function save() {
@@ -81,29 +124,104 @@ function FieldVoidEditor({ record, command, retained, guardOwner, refreshing, on
     await command.submit('execution', 'report_void', record.report_ref, preview.write_context, input());
   }
   if (!hasRecord) return null;
-  const shownError = error || command.error, mapped = ['reason', 'declared_operator'];
-  return <form ref={form} className="field-editor" aria-label="撤销这次报工" onSubmit={event => { event.preventDefault(); inspect(); }}>
-    <div className="field-editor-heading"><h3>撤销这次报工 · {record.report_no}</h3></div>
-    <p>本次数量 {currentReportValue(record.completed_quantity, value => value + ' 件')} · 有效工时 {record.processing_hours_applicable === false ? '不适用' : currentReportValue(record.effective_processing_hours, value => WorkbenchFormat.number(value, { exact: true }) + ' 小时')}。撤销后不再计入{record.processing_hours_applicable === false ? '进度' : '进度和工时'}，原记录及更正历史保留。</p>
-    <div className="field-extra"><ResourceControls.Field label="撤销原因" path="reason" error={shownError} required>
-      <textarea ref={inputRef} aria-label="撤销原因" required value={draft.reason} disabled={editLocked} onChange={event => change('reason', event.target.value)} />
-    </ResourceControls.Field><ResourceControls.Field label="经办人" path="declared_operator" error={shownError} hint={memoryHint || undefined}>
-      <input aria-label="经办人" value={draft.declared_operator} disabled={editLocked} onChange={event => change('declared_operator', event.target.value)} />
-    </ResourceControls.Field></div>
-    {preview && <section aria-label="撤销影响" className="field-note"><h4>撤销后</h4>
-      <p>累计完成 {C.quantity(preview.before.known_completed_quantity)} → {C.quantity(preview.after.known_completed_quantity)} 件；剩余 {C.quantity(preview.after.remaining_quantity)} 件；状态 {C.states[preview.after.execution_state]}。</p>
-      {preview.downstream_impacts.length > 0 && <><p role="alert">以下关联记录需要先处理，本次不能撤销：</p><FieldControls.Conflicts rows={preview.downstream_impacts} /></>}
-      <Issues issues={preview.warnings} />
-      {preview.state === 'voided' && <p>这条报工已经撤销，不会重复扣减。</p>}
-    </section>}
-    {changed && <p role="alert">原报工已有更新，请核对最新记录后重新查看撤销影响。</p>}
-    <ErrorBox error={error} excludePaths={mapped} /><Feedback command={command} excludePaths={error ? [] : mapped} />
-    <div className="field-footer"><Button onClick={onClose} disabled={command.busy || reading}>取消</Button>
-      {(outdated(command.error) || outdated(error)) && <Button icon="refresh-cw" disabled={editLocked} onClick={() => { clearPreview(); onRefresh(); }}>刷新最新报工</Button>}
-      <Button type="submit" icon="search" busy={reading} disabled={busyLocked}>{changed ? '按最新报工重新查看撤销影响' : '查看撤销影响'}</Button>
-      {preview && <Button icon="rotate-ccw" className="btn danger" disabled={!confirmable} onClick={save}>确认撤销这次报工</Button>}
-    </div>
-  </form>;
+  const shownError = error || command.error,
+    mapped = ['reason', 'declared_operator'];
+  return (
+    <form
+      ref={form}
+      className="field-editor"
+      aria-label="撤销这次报工"
+      onSubmit={(event) => {
+        event.preventDefault();
+        inspect();
+      }}
+    >
+      <div className="field-editor-heading">
+        <h3>撤销这次报工 · {record.report_no}</h3>
+      </div>
+      <p>
+        本次数量 {currentReportValue(record.completed_quantity, (value) => value + ' 件')} · 有效工时{' '}
+        {record.processing_hours_applicable === false
+          ? '不适用'
+          : currentReportValue(
+              record.effective_processing_hours,
+              (value) => WorkbenchFormat.number(value, { exact: true }) + ' 小时',
+            )}
+        。撤销后不再计入{record.processing_hours_applicable === false ? '进度' : '进度和工时'}，原记录及更正历史保留。
+      </p>
+      <div className="field-extra">
+        <ResourceControls.Field label="撤销原因" path="reason" error={shownError} required>
+          <textarea
+            ref={inputRef}
+            aria-label="撤销原因"
+            required
+            value={draft.reason}
+            disabled={editLocked}
+            onChange={(event) => change('reason', event.target.value)}
+          />
+        </ResourceControls.Field>
+        <ResourceControls.Field
+          label="经办人"
+          path="declared_operator"
+          error={shownError}
+          hint={memoryHint || undefined}
+        >
+          <input
+            aria-label="经办人"
+            value={draft.declared_operator}
+            disabled={editLocked}
+            onChange={(event) => change('declared_operator', event.target.value)}
+          />
+        </ResourceControls.Field>
+      </div>
+      {preview && (
+        <section aria-label="撤销影响" className="field-note">
+          <h4>撤销后</h4>
+          <p>
+            累计完成 {C.quantity(preview.before.known_completed_quantity)} →{' '}
+            {C.quantity(preview.after.known_completed_quantity)} 件；剩余 {C.quantity(preview.after.remaining_quantity)}{' '}
+            件；状态 {C.states[preview.after.execution_state]}。
+          </p>
+          {preview.downstream_impacts.length > 0 && (
+            <>
+              <p role="alert">以下关联记录需要先处理，本次不能撤销：</p>
+              <FieldControls.Conflicts rows={preview.downstream_impacts} />
+            </>
+          )}
+          <Issues issues={preview.warnings} />
+          {preview.state === 'voided' && <p>这条报工已经撤销，不会重复扣减。</p>}
+        </section>
+      )}
+      {changed && <p role="alert">原报工已有更新，请核对最新记录后重新查看撤销影响。</p>}
+      <ErrorBox error={error} excludePaths={mapped} />
+      <Feedback command={command} excludePaths={error ? [] : mapped} />
+      <div className="field-footer">
+        <Button onClick={onClose} disabled={command.busy || reading}>
+          取消
+        </Button>
+        {(outdated(command.error) || outdated(error)) && (
+          <Button
+            icon="refresh-cw"
+            disabled={editLocked}
+            onClick={() => {
+              clearPreview();
+              onRefresh();
+            }}
+          >
+            刷新最新报工
+          </Button>
+        )}
+        <Button type="submit" icon="search" busy={reading} disabled={busyLocked}>
+          {changed ? '按最新报工重新查看撤销影响' : '查看撤销影响'}
+        </Button>
+        {preview && (
+          <Button icon="rotate-ccw" className="btn danger" disabled={!confirmable} onClick={save}>
+            确认撤销这次报工
+          </Button>
+        )}
+      </div>
+    </form>
+  );
 }
 export { FieldVoidEditor };
 export default FieldVoidEditor;

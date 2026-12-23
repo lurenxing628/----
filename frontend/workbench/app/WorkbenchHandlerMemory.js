@@ -3,14 +3,26 @@
 import React from './shared/runtime/react.js';
 
 const KEY = 'aps_workbench_handler_v1';
-const valid = value => typeof value === 'string' && value.trim() === value && value.length > 0 && value.length <= 100 && !value.includes('\u0000');
-const parsed = raw => raw === null ? { value: '', error: '' } : valid(raw) ? { value: raw, error: '' } : { value: '', error: '本机记住的经办人格式无效，这次不预填。' };
+const valid = (value) =>
+  typeof value === 'string' &&
+  value.trim() === value &&
+  value.length > 0 &&
+  value.length <= 100 &&
+  !value.includes('\u0000');
+const parsed = (raw) =>
+  raw === null
+    ? { value: '', error: '' }
+    : valid(raw)
+      ? { value: raw, error: '' }
+      : { value: '', error: '本机记住的经办人格式无效，这次不预填。' };
 
 function read() {
   try {
     const raw = window.localStorage.getItem(KEY);
     return parsed(raw);
-  } catch (_) { return { value: '', error: '本机经办人记忆无法读取，这次不预填。' }; }
+  } catch (_) {
+    return { value: '', error: '本机经办人记忆无法读取，这次不预填。' };
+  }
 }
 
 const listeners = new Set();
@@ -18,8 +30,12 @@ function write(value) {
   const text = typeof value === 'string' ? value.trim() : '';
   if (!valid(text)) return { error: '经办人为空或过长，没有记住。' };
   let result;
-  try { window.localStorage.setItem(KEY, text); result = { value: text, error: '' }; }
-  catch (_) { result = { value: '', error: '本机经办人记忆无法写入，下次仍需手填。' }; }
+  try {
+    window.localStorage.setItem(KEY, text);
+    result = { value: text, error: '' };
+  } catch (_) {
+    result = { value: '', error: '本机经办人记忆无法写入，下次仍需手填。' };
+  }
   for (const listener of listeners) listener(result);
   return result;
 }
@@ -34,9 +50,14 @@ function useHint(current) {
   const [memory, setMemory] = React.useState(read);
   React.useEffect(() => {
     listeners.add(setMemory);
-    const changed = event => { if (event.key === KEY || event.key === null) setMemory(parsed(event.key === null ? null : event.newValue)); };
+    const changed = (event) => {
+      if (event.key === KEY || event.key === null) setMemory(parsed(event.key === null ? null : event.newValue));
+    };
     window.addEventListener('storage', changed);
-    return () => { listeners.delete(setMemory); window.removeEventListener('storage', changed); };
+    return () => {
+      listeners.delete(setMemory);
+      window.removeEventListener('storage', changed);
+    };
   }, []);
   return hint(current, memory);
 }
@@ -50,17 +71,22 @@ function useHint(current) {
 function useFormMemory() {
   const initial = React.useRef({ value: '', error: '' });
   const [notice, setNotice] = React.useState('');
-  return React.useMemo(() => ({
-    open() {
-      const loaded = read();
-      initial.current = loaded;
-      return loaded.value;
-    },
-    changed: value => value !== initial.current.value,
-    hint: (current, editable = true) => hint(current, initial.current, editable),
-    confirmed(value) { setNotice(write(value).error); },
-    notice
-  }), [notice]);
+  return React.useMemo(
+    () => ({
+      open() {
+        const loaded = read();
+        initial.current = loaded;
+        return loaded.value;
+      },
+      changed: (value) => value !== initial.current.value,
+      hint: (current, editable = true) => hint(current, initial.current, editable),
+      confirmed(value) {
+        setNotice(write(value).error);
+      },
+      notice,
+    }),
+    [notice],
+  );
 }
 
 const WorkbenchHandlerMemory = Object.freeze({ useHint, useFormMemory });

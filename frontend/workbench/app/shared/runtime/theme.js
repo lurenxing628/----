@@ -1,5 +1,7 @@
-let listeners = [], current, error = '';
-const valid = value => value === 'light' || value === 'dark';
+let listeners = [],
+  current,
+  error = '';
+const valid = (value) => value === 'light' || value === 'dark';
 
 function read() {
   try {
@@ -8,7 +10,7 @@ function read() {
     const cookie = document.cookie.match(/(?:^|;\s*)aps_theme=(light|dark)(?:;|$)/);
     return {
       theme: valid(stored) ? stored : cookie ? cookie[1] : 'light',
-      error: stored && !valid(stored) ? '已忽略无效的主题设置。' : ''
+      error: stored && !valid(stored) ? '已忽略无效的主题设置。' : '',
     };
   } catch (_) {
     return { theme: 'light', error: '无法读取本机主题偏好，当前使用浅色。' };
@@ -16,7 +18,7 @@ function read() {
 }
 
 function notify() {
-  listeners.forEach(listener => {
+  listeners.forEach((listener) => {
     listener({ theme: current, error });
   });
 }
@@ -56,7 +58,7 @@ function subscribe(listener) {
   listeners.push(listener);
   listen();
   return () => {
-    listeners = listeners.filter(item => item !== listener);
+    listeners = listeners.filter((item) => item !== listener);
     if (listeners.length === 0) unlisten();
   };
 }

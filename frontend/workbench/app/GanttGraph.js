@@ -2,28 +2,45 @@ import { barBody, isBarPaintedInViewport } from './GanttPresentation.js';
 import SegmentLaneModel from './SegmentLaneModel.js';
 
 function create(graph) {
-  const nodes = new Map(), operations = new Map(), batchFacts = new Map(), missingPredecessors = new Map();
+  const nodes = new Map(),
+    operations = new Map(),
+    batchFacts = new Map(),
+    missingPredecessors = new Map();
   for (const [order, node] of graph.nodes.entries()) {
-    nodes.set(node.task_ref, node); operations.set(node.operation_ref, node);
+    nodes.set(node.task_ref, node);
+    operations.set(node.operation_ref, node);
     if (!batchFacts.has(node.batch_id)) {
-      const facts = { nodes: [], pieces: new Map(), edges: [], commonEdges: [], pieceEdges: new Map(),
-        previous: new Map(), route: null };
+      const facts = {
+        nodes: [],
+        pieces: new Map(),
+        edges: [],
+        commonEdges: [],
+        pieceEdges: new Map(),
+        previous: new Map(),
+        route: null,
+      };
       batchFacts.set(node.batch_id, facts);
     }
     const facts = batchFacts.get(node.batch_id);
-    facts.nodes.push(node); facts.previous.set(node.task_ref, []);
+    facts.nodes.push(node);
+    facts.previous.set(node.task_ref, []);
     if (!facts.pieces.has(node.piece_id)) facts.pieces.set(node.piece_id, []);
     facts.pieces.get(node.piece_id).push({ node, order });
   }
   let order = 0;
   for (const to of graph.nodes) {
-    const facts = batchFacts.get(to.batch_id); let missing = 0;
+    const facts = batchFacts.get(to.batch_id);
+    let missing = 0;
     for (const parent of to.predecessor_operation_refs) {
       const from = operations.get(parent);
-      if (!from) { missing++; continue; }
+      if (!from) {
+        missing++;
+        continue;
+      }
       facts.previous.get(to.task_ref).push(from);
       const edge = { from_task_ref: from.task_ref, to_task_ref: to.task_ref, edge_type: 'process' };
-      const record = { edge, order: order++ }; facts.edges.push(record);
+      const record = { edge, order: order++ };
+      facts.edges.push(record);
       if (from.piece_id === null && to.piece_id === null) facts.commonEdges.push(record);
       else {
         const piece = from.piece_id === null ? to.piece_id : from.piece_id;
@@ -33,8 +50,16 @@ function create(graph) {
     }
     missingPredecessors.set(to.task_ref, missing);
   }
-  return { graph, nodes, batchFacts, missingPredecessors, critical: new Set(graph.critical_task_refs),
-    global: edgeFacts(graph.critical_edges.map(edge => ({ ...edge, kind: 'critical' }))), empty: edgeFacts([]), selected: null };
+  return {
+    graph,
+    nodes,
+    batchFacts,
+    missingPredecessors,
+    critical: new Set(graph.critical_task_refs),
+    global: edgeFacts(graph.critical_edges.map((edge) => ({ ...edge, kind: 'critical' }))),
+    empty: edgeFacts([]),
+    selected: null,
+  };
 }
 function edgeFacts(edges) {
   const adjacency = new Map();
@@ -45,19 +70,38 @@ function edgeFacts(edges) {
   return { adjacency };
 }
 function selection(index, { enabled = false, targetRef = null } = {}) {
-  const { graph } = index, target = index.nodes.get(targetRef) || null;
-  if (!target) return { graph, target, critical: index.critical, related: index.emptyRelated || (index.emptyRelated = new Set()),
-    ...(enabled ? index.global : index.empty) };
+  const { graph } = index,
+    target = index.nodes.get(targetRef) || null;
+  if (!target)
+    return {
+      graph,
+      target,
+      critical: index.critical,
+      related: index.emptyRelated || (index.emptyRelated = new Set()),
+      ...(enabled ? index.global : index.empty),
+    };
   let selected = index.selected;
   if (!selected || selected.batch !== target.batch_id || selected.piece !== target.piece_id) {
-    const facts = index.batchFacts.get(target.batch_id), related = new Set();
+    const facts = index.batchFacts.get(target.batch_id),
+      related = new Set();
     // A piece shares its common operations, but those operations must not lead into sibling pieces.
-    const members = target.piece_id === null ? facts.nodes : [...(facts.pieces.get(null) || []), ...facts.pieces.get(target.piece_id)]
-      .sort((a, b) => a.order - b.order).map(item => item.node);
-    members.forEach(node => related.add(node.task_ref));
-    const selectedEdges = target.piece_id === null ? facts.edges : [...facts.commonEdges, ...(facts.pieceEdges.get(target.piece_id) || [])]
-      .sort((a, b) => a.order - b.order);
-    selected = { batch: target.batch_id, piece: target.piece_id, related, ...edgeFacts(selectedEdges.map(({ edge }) => ({ ...edge, kind: 'related' }))) };
+    const members =
+      target.piece_id === null
+        ? facts.nodes
+        : [...(facts.pieces.get(null) || []), ...facts.pieces.get(target.piece_id)]
+            .sort((a, b) => a.order - b.order)
+            .map((item) => item.node);
+    members.forEach((node) => related.add(node.task_ref));
+    const selectedEdges =
+      target.piece_id === null
+        ? facts.edges
+        : [...facts.commonEdges, ...(facts.pieceEdges.get(target.piece_id) || [])].sort((a, b) => a.order - b.order);
+    selected = {
+      batch: target.batch_id,
+      piece: target.piece_id,
+      related,
+      ...edgeFacts(selectedEdges.map(({ edge }) => ({ ...edge, kind: 'related' }))),
+    };
     index.selected = selected;
   }
   return { graph, target, critical: index.critical, related: selected.related, adjacency: selected.adjacency };
@@ -67,31 +111,46 @@ function route(index, targetRef) {
   if (!target) return null;
   const facts = index.batchFacts.get(target.batch_id);
   if (facts.route) return { target, ...facts.route };
-  const { nodes, previous } = facts, next = new Map(nodes.map(node => [node.task_ref, []])), groups = new Map();
+  const { nodes, previous } = facts,
+    next = new Map(nodes.map((node) => [node.task_ref, []])),
+    groups = new Map();
   for (const node of nodes) for (const parent of previous.get(node.task_ref)) next.get(parent.task_ref).push(node);
-  const pending = new Map(nodes.map(node => [node.task_ref, previous.get(node.task_ref).length]));
+  const pending = new Map(nodes.map((node) => [node.task_ref, previous.get(node.task_ref).length]));
   const compare = (a, b) => a.sequence - b.sequence;
-  let layer = nodes.filter(node => pending.get(node.task_ref) === 0);
+  let layer = nodes.filter((node) => pending.get(node.task_ref) === 0);
   while (layer.length) {
     const following = [];
     for (const node of layer.sort(compare)) {
       if (!groups.has(node.piece_id)) groups.set(node.piece_id, []);
       groups.get(node.piece_id).push(node);
       for (const child of next.get(node.task_ref)) {
-        const count = pending.get(child.task_ref) - 1; pending.set(child.task_ref, count);
+        const count = pending.get(child.task_ref) - 1;
+        pending.set(child.task_ref, count);
         if (!count) following.push(child);
       }
     }
     layer = following;
   }
-  facts.route = { count: nodes.length, previous,
-    groups: Array.from(groups, ([pieceId, items]) => ({ pieceId, nodes: items }))
-      .sort((a, b) => a.pieceId === null ? -1 : b.pieceId === null ? 1 : a.pieceId.localeCompare(b.pieceId, 'zh-CN', { numeric: true })) };
+  facts.route = {
+    count: nodes.length,
+    previous,
+    groups: Array.from(groups, ([pieceId, items]) => ({ pieceId, nodes: items })).sort((a, b) =>
+      a.pieceId === null ? -1 : b.pieceId === null ? 1 : a.pieceId.localeCompare(b.pieceId, 'zh-CN', { numeric: true }),
+    ),
+  };
   return { target, ...facts.route };
 }
 // 一个已绘条的连线几何：时间区间、条的中线与上下沿（画布纵坐标），以及所在行的上下界。
 function anchorPoint(row, start, end, markTop, markHeight) {
-  return { start, end, y: markTop + markHeight / 2, markTop, markBottom: markTop + markHeight, top: row.top, bottom: row.top + row.height };
+  return {
+    start,
+    end,
+    y: markTop + markHeight / 2,
+    markTop,
+    markBottom: markTop + markHeight,
+    top: row.top,
+    bottom: row.top + row.height,
+  };
 }
 // 每道工序的连线端点：in 是真实最早开工段（入边落点），out 是真实最晚完工段（出边起点），split 标出这道工序是否按实占段登记了 segments，
 // boxes 是本画布已绘的全部条。计划与候选的条由 SegmentLaneModel.bars 定型：分段条带自己的段序号，批次视图的整道条带它代表的段序号
@@ -103,16 +162,23 @@ function locations(model, { candidate = false } = {}) {
   const result = new Map();
   for (const row of model.rows) {
     if (row.before || row.baseline) continue;
-    const markHeight = row.point ? 14 : barBody.current.height, markTop = row.top + (row.point ? 27 - markHeight / 2 : barBody.current.y);
+    const markHeight = row.point ? 14 : barBody.current.height,
+      markTop = row.top + (row.point ? 27 - markHeight / 2 : barBody.current.y);
     for (const item of row.items) {
-      const ref = item.task[candidate ? 'row_ref' : 'task_ref'], box = anchorPoint(row, item.start, item.end, markTop, markHeight);
+      const ref = item.task[candidate ? 'row_ref' : 'task_ref'],
+        box = anchorPoint(row, item.start, item.end, markTop, markHeight);
       let point = result.get(ref);
-      if (!point) result.set(ref, point = { in: null, out: null, split: false, segments: new Map(), boxes: [] });
+      if (!point) result.set(ref, (point = { in: null, out: null, split: false, segments: new Map(), boxes: [] }));
       point.boxes.push(box);
       if (item.entry) point.in = box;
       if (item.exit) point.out = box;
-      if (Number.isInteger(item.segIndex)) { point.split = true; point.segments.set(item.segIndex, box); }
-      else if (item.segIndexes) { point.split = true; for (const segIndex of item.segIndexes) point.segments.set(segIndex, box); }
+      if (Number.isInteger(item.segIndex)) {
+        point.split = true;
+        point.segments.set(item.segIndex, box);
+      } else if (item.segIndexes) {
+        point.split = true;
+        for (const segIndex of item.segIndexes) point.segments.set(segIndex, box);
+      }
     }
   }
   return result;
@@ -123,42 +189,72 @@ function locationIndex(points) {
     for (const box of point.boxes) {
       if (!buckets.has(box.top)) buckets.set(box.top, { top: box.top, bottom: box.bottom, entries: [] });
       const bucket = buckets.get(box.top);
-      bucket.bottom = Math.max(bucket.bottom, box.bottom); bucket.entries.push({ ref, box });
+      bucket.bottom = Math.max(bucket.bottom, box.bottom);
+      bucket.entries.push({ ref, box });
     }
   }
-  const rows = Array.from(buckets.values()).sort((a, b) => a.top - b.top); let bottom = -Infinity;
-  for (const row of rows) { bottom = Math.max(bottom, row.bottom); row.lastBottom = bottom; }
+  const rows = Array.from(buckets.values()).sort((a, b) => a.top - b.top);
+  let bottom = -Infinity;
+  for (const row of rows) {
+    bottom = Math.max(bottom, row.bottom);
+    row.lastBottom = bottom;
+  }
   return { locations: points, rows };
 }
 function paths(active, model, width, viewport, { locationIndex: prepared, withInset = false, actualBars = false }) {
-  if (viewport.width <= 0 || viewport.height <= 0) return { paths: [], criticalVisible: 0, relatedVisible: 0, focused: !!active.target };
-  const points = prepared.locations, visible = new Set(), visibleBoxes = new Set(), span = model.end > model.start ? model.end - model.start : 1, scale = width / span;
-  const x = value => (value - model.start) * scale;
+  if (viewport.width <= 0 || viewport.height <= 0)
+    return { paths: [], criticalVisible: 0, relatedVisible: 0, focused: !!active.target };
+  const points = prepared.locations,
+    visible = new Set(),
+    visibleBoxes = new Set(),
+    span = model.end > model.start ? model.end - model.start : 1,
+    scale = width / span;
+  const x = (value) => (value - model.start) * scale;
   // 与画布绘条同一口径：区间条按实际绘制像素区间（GanttPresentation.isBarPaintedInViewport），零时长点按 ±12px 命中半径（PointGanttModel.visible），
   // 纵向按条的实际上下沿，不按泳道上下界。
-  const leftPx = viewport.left, rightPx = viewport.left + viewport.width;
-  const rangeStart = model.start + leftPx / scale, rangeEnd = model.start + rightPx / scale, pointPad = 12 / scale;
-  let low = 0, high = prepared.rows.length, criticalVisible = 0, relatedVisible = 0;
-  while (low < high) { const mid = (low + high) >> 1; if (prepared.rows[mid].lastBottom <= viewport.top) low = mid + 1; else high = mid; }
+  const leftPx = viewport.left,
+    rightPx = viewport.left + viewport.width;
+  const rangeStart = model.start + leftPx / scale,
+    rangeEnd = model.start + rightPx / scale,
+    pointPad = 12 / scale;
+  let low = 0,
+    high = prepared.rows.length,
+    criticalVisible = 0,
+    relatedVisible = 0;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (prepared.rows[mid].lastBottom <= viewport.top) low = mid + 1;
+    else high = mid;
+  }
   // 一道工序有任一已绘条在视口内就算可见，按工序去重计数；连线只画两端真实端点条都在视口内的边。
   // 实际甘特的 critical 边读冻结端点（criticalIn / criticalOut / criticalSplit / criticalSegments），related 边读实时首尾 in / out；
   // 计划/候选甘特带段序号的边在未拆段整道回退（!point.split）时仅 batch 视图回退整道条，
   // machine / operator 泳道模式返回 null 省略未展开段边，不把其他资源段错画到整道包络条上。
   const isSpanVisible = actualBars
     ? (start, end) => {
-        const { paintLeft, paintWidth } = SegmentLaneModel.barHitBox((start - model.start) * scale, (end - start) * scale, width);
+        const { paintLeft, paintWidth } = SegmentLaneModel.barHitBox(
+          (start - model.start) * scale,
+          (end - start) * scale,
+          width,
+        );
         return paintLeft + paintWidth > leftPx && paintLeft < rightPx;
       }
     : (start, end) => isBarPaintedInViewport(start, end, leftPx, rightPx, model.start, scale, withInset);
-  const inViewport = box => (box.start === box.end
-    ? box.start >= rangeStart - pointPad && box.start < rangeEnd + pointPad
-    : isSpanVisible(box.start, box.end))
-    && box.markBottom > viewport.top && box.markTop < viewport.top + viewport.height;
+  const inViewport = (box) =>
+    (box.start === box.end
+      ? box.start >= rangeStart - pointPad && box.start < rangeEnd + pointPad
+      : isSpanVisible(box.start, box.end)) &&
+    box.markBottom > viewport.top &&
+    box.markTop < viewport.top + viewport.height;
   for (let row = low; row < prepared.rows.length && prepared.rows[row].top < viewport.top + viewport.height; row++) {
     for (const { ref, box } of prepared.rows[row].entries) {
       if (inViewport(box)) {
         visibleBoxes.add(box);
-        if (!visible.has(ref)) { visible.add(ref); if (active.critical.has(ref)) criticalVisible++; if (active.related.has(ref)) relatedVisible++; }
+        if (!visible.has(ref)) {
+          visible.add(ref);
+          if (active.critical.has(ref)) criticalVisible++;
+          if (active.related.has(ref)) relatedVisible++;
+        }
       }
     }
   }
@@ -184,15 +280,20 @@ function paths(active, model, width, viewport, { locationIndex: prepared, withIn
     }
     return whole;
   };
-  const boxVisible = box => box && (visibleBoxes.has(box)
-    || (Array.isArray(box.backingBoxes) && inViewport(box) && box.backingBoxes.some(b => visibleBoxes.has(b))));
-  const adjacency = active.adjacency, drawnEdges = [];
+  const boxVisible = (box) =>
+    box &&
+    (visibleBoxes.has(box) ||
+      (Array.isArray(box.backingBoxes) && inViewport(box) && box.backingBoxes.some((b) => visibleBoxes.has(b))));
+  const adjacency = active.adjacency,
+    drawnEdges = [];
   for (const ref of visible) {
     const fromPoint = points.get(ref);
     for (const record of adjacency.get(ref) || []) {
-      const { edge } = record, to = edge.to_task_ref;
+      const { edge } = record,
+        to = edge.to_task_ref;
       if (!visible.has(to)) continue;
-      const from = edgeOut(fromPoint, edge), toBox = edgeIn(points.get(to), edge);
+      const from = edgeOut(fromPoint, edge),
+        toBox = edgeIn(points.get(to), edge);
       if (boxVisible(from) && boxVisible(toBox)) {
         drawnEdges.push({ from, to: toBox, edge, order: record.order });
       }
@@ -200,8 +301,14 @@ function paths(active, model, width, viewport, { locationIndex: prepared, withIn
   }
   drawnEdges.sort((a, b) => a.order - b.order);
   const drawn = drawnEdges.map(({ from, to, edge }) => {
-    const a = x(from.end), b = x(to.start);
-    let d, endY = to.y, arrowX = Math.min(4, b - a), arrowY = 0, minY, maxY;
+    const a = x(from.end),
+      b = x(to.start);
+    let d,
+      endY = to.y,
+      arrowX = Math.min(4, b - a),
+      arrowY = 0,
+      minY,
+      maxY;
     if (b < a) {
       // A backward detour is reserved for a real overlap in the scheduled dependency.
       const detourY = from.bottom - 3;
@@ -215,13 +322,15 @@ function paths(active, model, width, viewport, { locationIndex: prepared, withIn
       if (a === b) arrowX = 3;
       minY = maxY = from.y;
     } else {
-      const down = to.y > from.y, startY = down ? from.markBottom : from.markTop;
+      const down = to.y > from.y,
+        startY = down ? from.markBottom : from.markTop;
       endY = down ? to.markTop : to.markBottom;
       minY = Math.min(startY, endY);
       maxY = Math.max(startY, endY);
       if (a === b) {
         d = 'M' + a + ',' + startY + ' V' + endY;
-        arrowX = 0; arrowY = Math.sign(endY - startY) * Math.min(4, Math.abs(endY - startY));
+        arrowX = 0;
+        arrowY = Math.sign(endY - startY) * Math.min(4, Math.abs(endY - startY));
       } else {
         const middle = (a + b) / 2;
         d = 'M' + a + ',' + startY + ' H' + middle + ' V' + endY + ' H' + b;

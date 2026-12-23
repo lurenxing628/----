@@ -5,18 +5,19 @@ import { object, failure, ref48, token32 } from './shared/contract/kit.js';
 
 const base = APSResourceAPI.forNamespace('process');
 function part(kind, ref) {
-  if (kind !== 'part' || ref != null && !ref48(ref))
-    throw failure('这条零件记录已失效，请返回列表重新选择。');
+  if (kind !== 'part' || (ref != null && !ref48(ref))) throw failure('这条零件记录已失效，请返回列表重新选择。');
   return 'entities/part' + (ref == null ? '' : '/' + ref);
 }
 function tableRequest(scope) {
   const value = { ...scope };
-  ['sort', 'column_filters'].forEach(key => { if (Array.isArray(value[key]) || object(value[key])) value[key] = JSON.stringify(value[key]); });
+  ['sort', 'column_filters'].forEach((key) => {
+    if (Array.isArray(value[key]) || object(value[key])) value[key] = JSON.stringify(value[key]);
+  });
   return value;
 }
 function facetPath(kind, request, selection) {
   part(kind);
-  if (!P.columns.some(column => column.key === request.column)) throw failure('此工艺列不支持筛选。');
+  if (!P.columns.some((column) => column.key === request.column)) throw failure('此工艺列不支持筛选。');
   return 'process-table/' + (selection ? 'facet-selection/' : 'facets/') + request.column;
 }
 function filePath(kind, action) {
@@ -24,18 +25,25 @@ function filePath(kind, action) {
   return 'process-files/' + kind + '/' + action;
 }
 const APSProcessAPI = {
-  list(kind, scope, signal) { return base.query(part(kind), tableRequest(scope), signal); },
+  list(kind, scope, signal) {
+    return base.query(part(kind), tableRequest(scope), signal);
+  },
   async refreshPartSnapshot(request, signal) {
     const value = request.target_ref
       ? await APSProcessAPI.detail('part', request.target_ref, signal)
-      : await APSProcessAPI.list('part', { ...request.scope, page: 1, size: request.page_size, snapshot_ref: undefined }, signal);
+      : await APSProcessAPI.list(
+          'part',
+          { ...request.scope, page: 1, size: request.page_size, snapshot_ref: undefined },
+          signal,
+        );
     return value.meta.snapshot_ref;
   },
   async listPage(kind, scope, signal) {
     const { response } = await readPagedPage({
       page: scope.page,
       snapshotRef: scope.snapshot_ref,
-      load: (targetPage, snapshotRef) => APSProcessAPI.list(kind, { ...scope, page: targetPage, snapshot_ref: snapshotRef }, signal)
+      load: (targetPage, snapshotRef) =>
+        APSProcessAPI.list(kind, { ...scope, page: targetPage, snapshot_ref: snapshotRef }, signal),
     });
     return response;
   },
@@ -47,9 +55,15 @@ const APSProcessAPI = {
     const { column, scope, ...query } = request;
     return base.query(facetPath(kind, request, true), { ...query, scope: JSON.stringify(scope) }, signal);
   },
-  bulkPreview(body, signal) { return base.preview('process/parts/bulk-preview', body, signal); },
-  reassignSupplierPreview(body, signal) { return base.preview('process/parts/reassign-supplier-preview', body, signal); },
-  matchOpTypesPreview(body, signal) { return base.preview('process/parts/match-op-types-preview', body, signal); },
+  bulkPreview(body, signal) {
+    return base.preview('process/parts/bulk-preview', body, signal);
+  },
+  reassignSupplierPreview(body, signal) {
+    return base.preview('process/parts/reassign-supplier-preview', body, signal);
+  },
+  matchOpTypesPreview(body, signal) {
+    return base.preview('process/parts/match-op-types-preview', body, signal);
+  },
   filePreview(kind, mode, body, signal) {
     if (!['import', 'export'].includes(mode)) throw failure('工艺文件操作不正确。');
     return base.preview(filePath(kind, mode === 'import' ? 'preview' : 'export-preview'), body, signal);
@@ -69,7 +83,12 @@ const APSProcessAPI = {
   },
   stagePreview(ref, action, input, snapshotRef, signal) {
     part('part', ref);
-    if (ref == null || !['source_confirm', 'groups_confirm'].includes(action) || typeof snapshotRef !== 'string' || !snapshotRef)
+    if (
+      ref == null ||
+      !['source_confirm', 'groups_confirm'].includes(action) ||
+      typeof snapshotRef !== 'string' ||
+      !snapshotRef
+    )
       throw failure('归属检查缺少当前零件资料，请刷新后重试。');
     return base.preview('process/' + ref + '/stage-preview', { action, input, snapshot_ref: snapshotRef }, signal);
   },
@@ -84,10 +103,14 @@ const APSProcessAPI = {
     if (['process_route_import', 'process_hours_import'].includes(kind) && action === 'confirm' && token32(ref))
       return base.execute(filePath(kind === 'process_route_import' ? 'route' : 'hours', 'confirm'), body);
     part('part', ref);
-    if (kind !== 'process' || ref == null || !['route_confirm', 'source_confirm', 'hours_confirm', 'groups_confirm'].includes(action))
+    if (
+      kind !== 'process' ||
+      ref == null ||
+      !['route_confirm', 'source_confirm', 'hours_confirm', 'groups_confirm'].includes(action)
+    )
       throw failure('工艺操作与所选零件不一致。');
     return base.execute('process/' + ref + '/' + action, body);
-  }
+  },
 };
 
 export { APSProcessAPI };

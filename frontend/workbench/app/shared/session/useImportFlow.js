@@ -37,7 +37,11 @@ function useImportFlow({
   const done = command.phase === 'done';
   const { expired, checkExpired } = useWriteExpiry(expiresAt);
   const message = command.unconfirmed ? unconfirmedMessage : guardMessage;
-  const guardOwner = WorkbenchGuards.useDirtyGuard({ owner: guardId, dirty: !done && (dirty || command.busy || Boolean(command.unconfirmed)), message });
+  const guardOwner = WorkbenchGuards.useDirtyGuard({
+    owner: guardId,
+    dirty: !done && (dirty || command.busy || Boolean(command.unconfirmed)),
+    message,
+  });
 
   React.useEffect(() => {
     if (!done) return;
@@ -54,9 +58,10 @@ function useImportFlow({
     }
     const uploadFormat = detectUploadFormat(checked.file, formats);
     if (!uploadFormat) {
-      const unsupported = formats.length === 1 && formats[0] === 'xlsx'
-        ? '请选择 .xlsx 格式的 Excel 文件。'
-        : '请选择 CSV 或 XLSX 文件。';
+      const unsupported =
+        formats.length === 1 && formats[0] === 'xlsx'
+          ? '请选择 .xlsx 格式的 Excel 文件。'
+          : '请选择 CSV 或 XLSX 文件。';
       return { accepted: false, file: null, uploadFormat: null, error: failure(unsupported) };
     }
     return { accepted: true, file: checked.file, uploadFormat, error: null };
@@ -65,7 +70,7 @@ function useImportFlow({
   async function requestClose(detail, { locked = false } = {}) {
     if (command.busy || locked) return false;
     const confirmed = Boolean(detail && detail.guardConfirmed === true && detail.guardOwner === guardOwner);
-    if (!done && !confirmed && !await WorkbenchGuards.confirmLeave({ owner: guardOwner })) return false;
+    if (!done && !confirmed && !(await WorkbenchGuards.confirmLeave({ owner: guardOwner }))) return false;
     preview.cancel();
     onCleanup();
     if (command.unconfirmed) command.abandon();

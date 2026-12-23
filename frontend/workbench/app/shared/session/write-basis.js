@@ -15,13 +15,13 @@ function createBasisLedger() {
     usable(read, token) {
       const rejectedAt = rejections.get(token);
       return rejectedAt === undefined || arrivedAfter(read, rejectedAt);
-    }
+    },
   });
 }
 
 // 登记表的 React 形态：reject 之后让所在组件重渲染，各入口按新的拒绝事实重新判断能否提交。
 function useBasisLedger() {
-  const [, rerender] = React.useReducer(value => value + 1, 0);
+  const [, rerender] = React.useReducer((value) => value + 1, 0);
   const [ledger] = React.useState(() => {
     const base = createBasisLedger();
     return Object.freeze({
@@ -29,7 +29,7 @@ function useBasisLedger() {
         base.reject(token);
         rerender();
       },
-      usable: base.usable
+      usable: base.usable,
     });
   });
   return ledger;
@@ -44,10 +44,16 @@ function useWriteBasis(ledger, source) {
   const current = live.read !== null ? live.read : source;
   const loadFailed = live.failed;
 
-  const publish = React.useCallback(read => setRecord(prev => ({ source: prev.source, read, failed: false })), []);
-  const fail = React.useCallback(() => setRecord(prev => ({ ...prev, failed: true })), []);
-  const usable = React.useCallback(token => !loadFailed && ledger.usable(current, token), [ledger, current, loadFailed]);
-  return React.useMemo(() => ({ current, loadFailed, publish, fail, usable }), [current, loadFailed, publish, fail, usable]);
+  const publish = React.useCallback((read) => setRecord((prev) => ({ source: prev.source, read, failed: false })), []);
+  const fail = React.useCallback(() => setRecord((prev) => ({ ...prev, failed: true })), []);
+  const usable = React.useCallback(
+    (token) => !loadFailed && ledger.usable(current, token),
+    [ledger, current, loadFailed],
+  );
+  return React.useMemo(
+    () => ({ current, loadFailed, publish, fail, usable }),
+    [current, loadFailed, publish, fail, usable],
+  );
 }
 
 // 写票有效期监控：后端签发 write_context.expires_at（或预检顶层 expires_at）后按本地时钟在到期点自动切换为已过期，
@@ -63,15 +69,15 @@ function useWriteExpiry(expiresAt) {
     if (!bounded) return undefined;
     const remaining = deadline - Date.now();
     if (remaining <= 0) {
-      if (!expired) setTick(count => count + 1);
+      if (!expired) setTick((count) => count + 1);
       return undefined;
     }
-    const timer = setTimeout(() => setTick(count => count + 1), remaining + 1);
+    const timer = setTimeout(() => setTick((count) => count + 1), remaining + 1);
     return () => clearTimeout(timer);
   }, [deadline, expired, tick]);
   function checkExpired() {
     if (!bounded || Date.now() < deadline) return false;
-    setTick(count => count + 1);
+    setTick((count) => count + 1);
     return true;
   }
   return { expired, checkExpired };

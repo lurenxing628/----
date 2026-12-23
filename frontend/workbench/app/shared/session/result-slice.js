@@ -15,23 +15,50 @@ function useResultSlice(read, { when, load }) {
   const { result, shown } = read;
   const [state, setState] = React.useState(empty);
   const own = state.result === result ? state : empty;
-  const needed = Boolean(result !== null && own.value === null && own.error === null && !own.aborted && when(own.requested));
+  const needed = Boolean(
+    result !== null && own.value === null && own.error === null && !own.aborted && when(own.requested),
+  );
   usePendingRead(needed);
   React.useEffect(() => {
     if (!needed) return undefined;
     const controller = new AbortController();
-    const settle = patch => setState(current => current.result === result && current.loading ? { ...current, ...patch, loading: false } : current);
-    setState(current => ({ ...(current.result === result ? current : empty), result, loading: true }));
-    Promise.resolve().then(() => load(controller.signal)).then(value => {
-      if (!controller.signal.aborted) settle({ value });
-    }, error => {
-      if (!controller.signal.aborted) settle(error.name === 'AbortError' ? { aborted: true } : { error });
-    });
-    return () => { controller.abort(); settle({}); };
+    const settle = (patch) =>
+      setState((current) =>
+        current.result === result && current.loading ? { ...current, ...patch, loading: false } : current,
+      );
+    setState((current) => ({ ...(current.result === result ? current : empty), result, loading: true }));
+    Promise.resolve()
+      .then(() => load(controller.signal))
+      .then(
+        (value) => {
+          if (!controller.signal.aborted) settle({ value });
+        },
+        (error) => {
+          if (!controller.signal.aborted) settle(error.name === 'AbortError' ? { aborted: true } : { error });
+        },
+      );
+    return () => {
+      controller.abort();
+      settle({});
+    };
   }, [result, needed]);
-  const request = React.useCallback(() => setState(current => current.result !== result ? { ...empty, result, requested: true }
-    : current.requested && current.error === null && !current.aborted ? current : { ...current, requested: true, error: null, aborted: false }), [result]);
-  return { value: state.result === shown ? state.value : null, loading: needed && own.loading, error: own.error, request };
+  const request = React.useCallback(
+    () =>
+      setState((current) =>
+        current.result !== result
+          ? { ...empty, result, requested: true }
+          : current.requested && current.error === null && !current.aborted
+            ? current
+            : { ...current, requested: true, error: null, aborted: false },
+      ),
+    [result],
+  );
+  return {
+    value: state.result === shown ? state.value : null,
+    loading: needed && own.loading,
+    error: own.error,
+    request,
+  };
 }
 
 export { useResultSlice };

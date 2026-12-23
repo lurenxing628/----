@@ -3,7 +3,9 @@ import APSWorkbenchControlBridge from './WorkbenchControlBridge.js';
 import { getIconNodes } from './shared/ui/icons.jsx';
 
 const parentOwners = new Map();
-const inputClass = 'wb-number-input', parentClass = 'wb-number-parent', staticClass = 'wb-number-parent-static';
+const inputClass = 'wb-number-input',
+  parentClass = 'wb-number-parent',
+  staticClass = 'wb-number-parent-static';
 
 function editable(input) {
   return APSWorkbenchControlBridge.available(input) && input.type === 'number' && !input.closest('.wb-control-popup');
@@ -11,12 +13,14 @@ function editable(input) {
 
 function numberValue(document, value) {
   const probe = document.createElement('input');
-  probe.type = 'number'; probe.value = value;
+  probe.type = 'number';
+  probe.value = value;
   return probe.valueAsNumber;
 }
 
 function nextValue(input, direction) {
-  if (!editable(input) || input.validity.badInput || input.value !== '' && !Number.isFinite(input.valueAsNumber)) return null;
+  if (!editable(input) || input.validity.badInput || (input.value !== '' && !Number.isFinite(input.valueAsNumber)))
+    return null;
   // data-wb-step 只由表单写死的正数步长给出（如效率 5、工时 0.1）。
   const increment = input.getAttribute('data-wb-step');
   if (increment !== null && input.value === '') return null;
@@ -25,16 +29,19 @@ function nextValue(input, direction) {
   const anchored = input.step.toLowerCase() === 'any' || increment !== null;
   if (anchored) {
     // UI increments use the current value as a base, not a validity/rounding grid.
-    probe.step = increment === null ? '1' : increment; probe.setAttribute('value', input.value || '0');
+    probe.step = increment === null ? '1' : increment;
+    probe.setAttribute('value', input.value || '0');
   } else {
-    ['min', 'max', 'step', 'value'].forEach(name => {
+    ['min', 'max', 'step', 'value'].forEach((name) => {
       if (input.hasAttribute(name)) probe.setAttribute(name, input.getAttribute(name));
     });
   }
   probe.value = input.value;
-  if (direction > 0) probe.stepUp(); else probe.stepDown();
+  if (direction > 0) probe.stepUp();
+  else probe.stepDown();
   if (anchored) {
-    const min = numberValue(input.ownerDocument, input.min), max = numberValue(input.ownerDocument, input.max);
+    const min = numberValue(input.ownerDocument, input.min),
+      max = numberValue(input.ownerDocument, input.max);
     if (Number.isFinite(min) && Number.isFinite(max) && min > max) return null;
     if (Number.isFinite(min) && probe.valueAsNumber < min) probe.value = input.min;
     if (Number.isFinite(max) && probe.valueAsNumber > max) probe.value = input.max;
@@ -48,8 +55,10 @@ function acquire(input, parent) {
   let owner = parentOwners.get(parent);
   if (!owner) {
     owner = {
-      count: 0, hadClass: parent.classList.contains(parentClass), hadStatic: parent.classList.contains(staticClass),
-      static: getComputedStyle(parent).position === 'static'
+      count: 0,
+      hadClass: parent.classList.contains(parentClass),
+      hadStatic: parent.classList.contains(staticClass),
+      static: getComputedStyle(parent).position === 'static',
     };
     parentOwners.set(parent, owner);
   }
@@ -70,27 +79,45 @@ function acquire(input, parent) {
         if (!owner.hadStatic) parent.classList.remove(staticClass);
         parentOwners.delete(parent);
       }
-    }
+    },
   };
 }
 
 function readBox(input, parent) {
-  const rect = input.getBoundingClientRect(), host = parent.getBoundingClientRect();
+  const rect = input.getBoundingClientRect(),
+    host = parent.getBoundingClientRect();
   if (!rect.width || !rect.height || !host.width || !host.height || !input.getClientRects().length) return null;
   const scaleX = parent.offsetWidth ? host.width / parent.offsetWidth : 1;
   const scaleY = parent.offsetHeight ? host.height / parent.offsetHeight : 1;
   return {
     left: (rect.right - host.left) / scaleX - parent.clientLeft + parent.scrollLeft - 21,
     top: (rect.top - host.top) / scaleY - parent.clientTop + parent.scrollTop + 1,
-    right: 'auto', bottom: 'auto', width: 20, height: Math.max(0, rect.height / scaleY - 2)
+    right: 'auto',
+    bottom: 'auto',
+    width: 20,
+    height: Math.max(0, rect.height / scaleY - 2),
   };
 }
 
 function Arrow({ up }) {
   const nodes = getIconNodes('chevron-down');
-  return <svg className="lucide" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor"
-    strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={up ? { transform: 'rotate(180deg)' } : undefined}>
-    {nodes.map(([tag, attrs], key) => React.createElement(tag, { ...attrs, key }))}</svg>;
+  return (
+    <svg
+      className="lucide"
+      viewBox="0 0 24 24"
+      width="12"
+      height="12"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      style={up ? { transform: 'rotate(180deg)' } : undefined}
+    >
+      {nodes.map(([tag, attrs], key) => React.createElement(tag, { ...attrs, key }))}
+    </svg>
+  );
 }
 
 function Stepper({ input, parent, refreshers }) {
@@ -101,66 +128,136 @@ function Stepper({ input, parent, refreshers }) {
     function refreshPosition() {
       entry.scrollDependent = ['fixed', 'sticky'].includes(getComputedStyle(input).position);
       const box = readBox(input, parent);
-      setState(previous => JSON.stringify(previous.box) === JSON.stringify(box) ? previous : { ...previous, box });
+      setState((previous) => (JSON.stringify(previous.box) === JSON.stringify(box) ? previous : { ...previous, box }));
     }
     function refresh() {
       classes.ensure();
       entry.scrollDependent = ['fixed', 'sticky'].includes(getComputedStyle(input).position);
-      const next = { box: readBox(input, parent), name: APSWorkbenchControlBridge.label(input), up: nextValue(input, 1), down: nextValue(input, -1) };
-      setState(previous => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
+      const next = {
+        box: readBox(input, parent),
+        name: APSWorkbenchControlBridge.label(input),
+        up: nextValue(input, 1),
+        down: nextValue(input, -1),
+      };
+      setState((previous) => (JSON.stringify(previous) === JSON.stringify(next) ? previous : next));
     }
     const observer = new ResizeObserver(refreshPosition);
-    observer.observe(input); observer.observe(parent); refreshers.set(input, entry); refresh();
-    return () => { observer.disconnect(); refreshers.delete(input); classes.release(); };
+    observer.observe(input);
+    observer.observe(parent);
+    refreshers.set(input, entry);
+    refresh();
+    return () => {
+      observer.disconnect();
+      refreshers.delete(input);
+      classes.release();
+    };
   }, [input, parent, refreshers]);
   function step(event, direction) {
-    event.preventDefault(); event.stopPropagation();
+    event.preventDefault();
+    event.stopPropagation();
     const value = nextValue(input, direction);
     if (value !== null) APSWorkbenchControlBridge.setValue(input, value);
-    const entry = refreshers.get(input); if (entry) entry.refresh();
+    const entry = refreshers.get(input);
+    if (entry) entry.refresh();
   }
-  return createPortal(<span className="wb-number-stepper" style={state.box || { display: 'none' }}>
-    {[1, -1].map(direction => {
-      const label = (direction > 0 ? '增加' : '减少') + state.name;
-      return <button key={direction} type="button" className="wb-number-step" title={label} aria-label={label}
-        disabled={(direction > 0 ? state.up : state.down) === null} onMouseDown={event => event.preventDefault()}
-        onClick={event => step(event, direction)}><Arrow up={direction > 0} /></button>;
-    })}
-  </span>, parent);
+  return createPortal(
+    <span className="wb-number-stepper" style={state.box || { display: 'none' }}>
+      {[1, -1].map((direction) => {
+        const label = (direction > 0 ? '增加' : '减少') + state.name;
+        return (
+          <button
+            key={direction}
+            type="button"
+            className="wb-number-step"
+            title={label}
+            aria-label={label}
+            disabled={(direction > 0 ? state.up : state.down) === null}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={(event) => step(event, direction)}
+          >
+            <Arrow up={direction > 0} />
+          </button>
+        );
+      })}
+    </span>,
+    parent,
+  );
 }
 
 function WorkbenchNumberControls() {
-  const [entries, setEntries] = React.useState([]), refreshers = React.useRef(new Map());
+  const [entries, setEntries] = React.useState([]),
+    refreshers = React.useRef(new Map());
   React.useEffect(() => {
-    let frame = 0, positionFrame = 0, sequence = 0;
+    let frame = 0,
+      positionFrame = 0,
+      sequence = 0;
     const scrollTargets = new Set();
     const identities = new WeakMap();
     function scan() {
       frame = 0;
-      const inputs = Array.from(document.querySelectorAll('body.aps-workbench input[type="number"]'))
-        .filter(input => input.parentElement && !input.closest('.wb-control-popup'));
-      const next = inputs.map(input => {
+      const inputs = Array.from(document.querySelectorAll('body.aps-workbench input[type="number"]')).filter(
+        (input) => input.parentElement && !input.closest('.wb-control-popup'),
+      );
+      const next = inputs.map((input) => {
         if (!identities.has(input)) identities.set(input, ++sequence);
         return { input, parent: input.parentElement, key: identities.get(input) };
       });
-      setEntries(previous => previous.length === next.length && previous.every((item, index) =>
-        item.input === next[index].input && item.parent === next[index].parent) ? previous : next);
-      refreshers.current.forEach(entry => entry.refresh());
+      setEntries((previous) =>
+        previous.length === next.length &&
+        previous.every((item, index) => item.input === next[index].input && item.parent === next[index].parent)
+          ? previous
+          : next,
+      );
+      refreshers.current.forEach((entry) => entry.refresh());
     }
-    const schedule = () => { if (!frame) frame = requestAnimationFrame(scan); };
-    const ownNode = node => node.nodeType === 1 ? node.matches('.wb-number-stepper') || !!node.closest('.wb-number-stepper') :
-      !!(node.parentElement && node.parentElement.closest('.wb-number-stepper'));
-    const observer = new MutationObserver(records => {
-      if (records.some(record => !ownNode(record.target) && (record.type !== 'childList' ||
-        Array.from(record.addedNodes).concat(Array.from(record.removedNodes)).some(node => !ownNode(node))))) schedule();
+    const schedule = () => {
+      if (!frame) frame = requestAnimationFrame(scan);
+    };
+    const ownNode = (node) =>
+      node.nodeType === 1
+        ? node.matches('.wb-number-stepper') || !!node.closest('.wb-number-stepper')
+        : !!(node.parentElement && node.parentElement.closest('.wb-number-stepper'));
+    const observer = new MutationObserver((records) => {
+      if (
+        records.some(
+          (record) =>
+            !ownNode(record.target) &&
+            (record.type !== 'childList' ||
+              Array.from(record.addedNodes)
+                .concat(Array.from(record.removedNodes))
+                .some((node) => !ownNode(node))),
+        )
+      )
+        schedule();
     });
     observer.observe(document.body, {
-      childList: true, subtree: true, attributes: true, characterData: true,
-      attributeFilter: ['type', 'min', 'max', 'step', 'value', 'readonly', 'disabled', 'class', 'style', 'hidden', 'inert',
-        'aria-label', 'aria-labelledby', 'title', 'id', 'name', 'data-wb-step']
+      childList: true,
+      subtree: true,
+      attributes: true,
+      characterData: true,
+      attributeFilter: [
+        'type',
+        'min',
+        'max',
+        'step',
+        'value',
+        'readonly',
+        'disabled',
+        'class',
+        'style',
+        'hidden',
+        'inert',
+        'aria-label',
+        'aria-labelledby',
+        'title',
+        'id',
+        'name',
+        'data-wb-step',
+      ],
     });
     function refreshInput(event) {
-      const entry = refreshers.current.get(event.target); if (entry) entry.refresh();
+      const entry = refreshers.current.get(event.target);
+      if (entry) entry.refresh();
     }
     function refreshScroll(event) {
       scrollTargets.add(event.target);
@@ -171,36 +268,62 @@ function WorkbenchNumberControls() {
         // translates input and parent together. Only fixed/sticky inputs move
         // within those coordinates, and scrolling never changes their values.
         refreshers.current.forEach((entry, input) => {
-          if (entry.scrollDependent && Array.from(scrollTargets).some(target =>
-            target === document || target === window || target.contains && target.contains(input))) entry.position();
+          if (
+            entry.scrollDependent &&
+            Array.from(scrollTargets).some(
+              (target) => target === document || target === window || (target.contains && target.contains(input)),
+            )
+          )
+            entry.position();
         });
         scrollTargets.clear();
       });
     }
-    function refreshPositions() { refreshers.current.forEach(entry => entry.position()); }
+    function refreshPositions() {
+      refreshers.current.forEach((entry) => entry.position());
+    }
     function keydown(event) {
       const input = event.target;
-      if (event.defaultPrevented || event.isComposing || !['ArrowUp', 'ArrowDown'].includes(event.key)
-          || !(input instanceof window.HTMLElement) || !input.matches('body.aps-workbench input[type="number"][data-wb-step]')
-          || !editable(input)) return;
+      if (
+        event.defaultPrevented ||
+        event.isComposing ||
+        !['ArrowUp', 'ArrowDown'].includes(event.key) ||
+        !(input instanceof window.HTMLElement) ||
+        !input.matches('body.aps-workbench input[type="number"][data-wb-step]') ||
+        !editable(input)
+      )
+        return;
       event.preventDefault();
       const value = nextValue(input, event.key === 'ArrowUp' ? 1 : -1);
       if (value !== null) APSWorkbenchControlBridge.setValue(input, value);
       refreshInput(event);
     }
-    document.addEventListener('input', refreshInput, true); document.addEventListener('change', refreshInput, true);
+    document.addEventListener('input', refreshInput, true);
+    document.addEventListener('change', refreshInput, true);
     document.addEventListener('keydown', keydown);
-    document.addEventListener('reset', schedule, true); document.addEventListener('scroll', refreshScroll, true);
-    window.addEventListener('resize', refreshPositions); scan();
+    document.addEventListener('reset', schedule, true);
+    document.addEventListener('scroll', refreshScroll, true);
+    window.addEventListener('resize', refreshPositions);
+    scan();
     return () => {
-      observer.disconnect(); cancelAnimationFrame(frame); cancelAnimationFrame(positionFrame);
-      document.removeEventListener('input', refreshInput, true); document.removeEventListener('change', refreshInput, true);
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+      cancelAnimationFrame(positionFrame);
+      document.removeEventListener('input', refreshInput, true);
+      document.removeEventListener('change', refreshInput, true);
       document.removeEventListener('keydown', keydown);
-      document.removeEventListener('reset', schedule, true); document.removeEventListener('scroll', refreshScroll, true);
+      document.removeEventListener('reset', schedule, true);
+      document.removeEventListener('scroll', refreshScroll, true);
       window.removeEventListener('resize', refreshPositions);
     };
   }, []);
-  return <>{entries.map(entry => <Stepper key={entry.key} {...entry} refreshers={refreshers.current} />)}</>;
+  return (
+    <>
+      {entries.map((entry) => (
+        <Stepper key={entry.key} {...entry} refreshers={refreshers.current} />
+      ))}
+    </>
+  );
 }
 
 export { WorkbenchNumberControls };

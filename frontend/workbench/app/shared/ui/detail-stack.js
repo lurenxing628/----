@@ -6,9 +6,18 @@ import React from '../runtime/react.js';
 // - 两栏间距取容器实际的 column-gap（各布局可以改写，报表结果区是 0）；
 // - --wb-main-min / --wb-detail-w 只在 00-tokens.css 定义，JS 不另存常量；各布局容器都显式写了 gap。
 function stacked(container) {
-  const style = getComputedStyle(container), px = value => parseFloat(value);
-  const content = container.getBoundingClientRect().width - px(style.borderLeftWidth) - px(style.borderRightWidth) - px(style.paddingLeft) - px(style.paddingRight);
-  return content < px(style.getPropertyValue('--wb-main-min')) + px(style.getPropertyValue('--wb-detail-w')) + px(style.columnGap);
+  const style = getComputedStyle(container),
+    px = (value) => parseFloat(value);
+  const content =
+    container.getBoundingClientRect().width -
+    px(style.borderLeftWidth) -
+    px(style.borderRightWidth) -
+    px(style.paddingLeft) -
+    px(style.paddingRight);
+  return (
+    content <
+    px(style.getPropertyValue('--wb-main-min')) + px(style.getPropertyValue('--wb-detail-w')) + px(style.columnGap)
+  );
 }
 
 function observe(container) {
@@ -40,10 +49,13 @@ function useDetailStack(ref, selector) {
     if (watch.current) release(watch.current);
     watch.current = container ? observe(container) : null;
   });
-  React.useLayoutEffect(() => () => {
-    if (watch.current) release(watch.current);
-    watch.current = null;
-  }, []);
+  React.useLayoutEffect(
+    () => () => {
+      if (watch.current) release(watch.current);
+      watch.current = null;
+    },
+    [],
+  );
   return React.useCallback(() => watch.current !== null && watch.current.stacked, []);
 }
 

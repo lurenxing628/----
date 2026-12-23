@@ -1,7 +1,8 @@
 import T from './shared/network/transport.js';
 import { commandReceipt } from './shared/contract/kit.js';
 
-const ROOT = '/api/workbench/v1', BASE = ROOT + '/trial';
+const ROOT = '/api/workbench/v1',
+  BASE = ROOT + '/trial';
 const INVALID = '试调数据不完整或不一致，请刷新后重试。';
 
 function read(path, q, signal) {
@@ -21,11 +22,19 @@ async function refreshPreview(draftRef, signal) {
 }
 async function command(intent, token, requestKey) {
   const suffix = intent.action === 'create' ? '/drafts' : '/drafts/' + intent.draft_ref + '/' + intent.action;
-  return commandReceipt(await T.command(BASE + suffix, {
-    request_key: requestKey,
-    write_token: token,
-    input: intent.input
-  }, { timeout: 60000 }), ['committed', 'unchanged'], INVALID);
+  return commandReceipt(
+    await T.command(
+      BASE + suffix,
+      {
+        request_key: requestKey,
+        write_token: token,
+        input: intent.input,
+      },
+      { timeout: 60000 },
+    ),
+    ['committed', 'unchanged'],
+    INVALID,
+  );
 }
 const TrialAPI = { read, createInput, preview, refreshPreview, command };
 export { TrialAPI, read, createInput, preview, refreshPreview, command };

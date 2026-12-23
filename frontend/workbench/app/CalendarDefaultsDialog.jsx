@@ -16,41 +16,63 @@ import { samePeriods } from './shared/contract/kit.js';
 // settlement 是宿主对这次回执的写后读结算：重读进行中锁住全部关闭入口，读回本月宿主就关窗，读不回窗口留着给「刷新保存结果」。
 // 时段合法性（含至少一段）只由后端准入：保存原样提交草稿，422 的 periods 错误由时段控件整组认领并聚焦，草稿保留供继续修改。
 function CalendarDefaultsDialog({ command, onClose, settlement }) {
-  const request = useQuery(signal => APSResourceAPI.forNamespace('calendar').calendarDefaults(signal), []);
-  const basis = useWriteBasis(command.ledger, request.result), latest = basis.current;
-  const [base, setBase] = React.useState(null), [periods, setPeriods] = React.useState(null);
-  const formRef = React.useRef(null), formId = React.useId(), done = command.phase === 'done', disabled = command.busy || done || request.loading, editLocked = disabled || command.unconfirmed;
+  const request = useQuery((signal) => APSResourceAPI.forNamespace('calendar').calendarDefaults(signal), []);
+  const basis = useWriteBasis(command.ledger, request.result),
+    latest = basis.current;
+  const [base, setBase] = React.useState(null),
+    [periods, setPeriods] = React.useState(null);
+  const formRef = React.useRef(null),
+    formId = React.useId(),
+    done = command.phase === 'done',
+    disabled = command.busy || done || request.loading,
+    editLocked = disabled || command.unconfirmed;
   React.useEffect(() => {
     if (base || !latest) return;
     setBase(latest);
     setPeriods(latest.data.periods);
   }, [base, latest]);
-  React.useEffect(() => { if (command.error) focusFirstInvalid(formRef.current); }, [command.error]);
+  React.useEffect(() => {
+    if (command.error) focusFirstInvalid(formRef.current);
+  }, [command.error]);
   const review = base && latest && latest !== base ? latest : null;
   const localChanged = Boolean(base && periods && !samePeriods(periods, base.data.periods));
   const remoteChanged = Boolean(review && !samePeriods(review.data.periods, base.data.periods));
   const hasConflict = Boolean(localChanged && remoteChanged && !samePeriods(periods, review.data.periods));
   const sameAsReview = Boolean(localChanged && remoteChanged && !hasConflict);
   const showDraftChoice = localChanged && !sameAsReview;
-  const owner = WorkbenchGuards.useDirtyGuard({ owner: 'calendar-defaults-' + formId,
+  const owner = WorkbenchGuards.useDirtyGuard({
+    owner: 'calendar-defaults-' + formId,
     dirty: !done && !!base && (localChanged || command.busy || command.unconfirmed),
-    message: '默认工作时间有尚未保存的修改或待核对提交。' });
+    message: '默认工作时间有尚未保存的修改或待核对提交。',
+  });
   const reread = useGuardedRun({ intent: command, guardOwner: owner, getSubject: () => 'calendar-defaults' });
   async function close(detail) {
     if (command.busy || settlement.loading) return;
-    if (!(detail && detail.guardConfirmed === true && detail.guardOwner === owner) && !await WorkbenchGuards.confirmLeave({ owner })) return;
+    if (
+      !(detail && detail.guardConfirmed === true && detail.guardOwner === owner) &&
+      !(await WorkbenchGuards.confirmLeave({ owner }))
+    )
+      return;
     if (command.unconfirmed) command.abandon();
     onClose();
   }
   const stale = Boolean(base && latest === base && !basis.usable(base.data.write_context.write_token));
   const refreshFailed = Boolean(base && request.error);
-  const reason = !base ? '请先读取默认工作时间。'
-    : review ? '已读取最新默认工作时间，请先核对后继续保存。'
-      : refreshFailed ? '最新默认工作时间尚未刷新成功，请再次刷新或取消关闭。'
-        : stale ? '默认工作时间已变化，请先刷新最新设置。' : '';
+  const reason = !base
+    ? '请先读取默认工作时间。'
+    : review
+      ? '已读取最新默认工作时间，请先核对后继续保存。'
+      : refreshFailed
+        ? '最新默认工作时间尚未刷新成功，请再次刷新或取消关闭。'
+        : stale
+          ? '默认工作时间已变化，请先刷新最新设置。'
+          : '';
   async function save(event) {
     event.preventDefault();
-    if (command.unconfirmed && !disabled) { await command.replay(); return; }
+    if (command.unconfirmed && !disabled) {
+      await command.replay();
+      return;
+    }
     if (disabled || reason) return;
     await command.submit('calendar', 'defaults', 'calendar-defaults', base.data.write_context, { periods });
   }
@@ -59,11 +81,12 @@ function CalendarDefaultsDialog({ command, onClose, settlement }) {
   function reload(replaceDraft) {
     if (command.busy || request.loading) return;
     return reread.run(() => request.reloadAndWait(), {
-      onCommit: fresh => {
+      onCommit: (fresh) => {
         if (!replaceDraft) return;
         command.reset();
-        setBase(fresh); setPeriods(fresh.data.periods);
-      }
+        setBase(fresh);
+        setPeriods(fresh.data.periods);
+      },
     });
   }
   function acceptReview(replaceDraft) {
@@ -77,29 +100,92 @@ function CalendarDefaultsDialog({ command, onClose, settlement }) {
     setPeriods(next);
     command.clearRejection();
   }
-  return <Modal title="修改默认工作时间" icon="calendar-days" onClose={close} guardOwner={owner} locked={command.busy || settlement.loading}
-    footer={<><Button disabled={command.busy || settlement.loading} onClick={close}>{done ? '关闭' : '取消'}</Button>
-      {!done && <Button type="submit" form={formId} className="btn primary" disabled={command.unconfirmed ? disabled : (disabled || !!review)} reason={command.unconfirmed ? '' : reason}>保存默认工作时间</Button>}</>}>
-    <form id={formId} ref={formRef} className="modal-b form scroll" onSubmit={save} noValidate>
-      <p>保存后，所有未单独设置的工作日使用这些时段；已有单日班表和个人班表按各自设置执行，周末默认休息。</p>
-      {periods && <WorkPeriodFields value={periods} path="periods" error={command.error} onChange={updatePeriods} disabled={editLocked} label="默认工作时段" />}
-      {request.loading && <p role="status">正在读取默认工作时间…</p>}
-      <ErrorBox error={request.error} /><Feedback command={command} excludePaths={periods ? ['periods'] : []} settlement={settlement} />
-      {!done && (request.error || stale || command.phase === 'rejected') && <div className="wb-actions">
-        {stale && <Button disabled={command.busy || request.loading} icon="refresh-cw" onClick={() => reload(false)}>刷新最新设置（保留草稿）</Button>}
-        <Button disabled={command.busy || request.loading} icon="refresh-cw" onClick={() => reload(true)}>采用最新设置，重新填写</Button></div>}
-      {review && !done && <div role="status">
-        {hasConflict ? <p>默认工作时间存在并发修改冲突：您的草稿为「{periodsText(periods)}」，最新已存设置为「{periodsText(review.data.periods)}」。由于默认工作时间按整包保存，请选择要保留的版本：</p>
-          : sameAsReview ? <p>已读到最新默认工作时间（{periodsText(review.data.periods)}），与您当前填写一致，采用后可继续保存。</p>
-          : !localChanged ? <p>已读到最新默认工作时间（{periodsText(review.data.periods)}），您尚未修改草稿，采用后将更新为最新默认时段。</p>
-          : <p>已读到最新设置，默认工作时间（{periodsText(review.data.periods)}）未变化，可保留草稿继续保存。</p>}
-        <div className="wb-actions">
-          {showDraftChoice && <Button disabled={disabled} onClick={() => acceptReview(false)}>{hasConflict ? '保留我的草稿（将覆盖最新设置）' : '保留草稿并采用最新设置'}</Button>}
-          <Button disabled={disabled} onClick={() => acceptReview(true)}>{showDraftChoice ? '采用最新默认时段（放弃草稿）' : '采用最新默认时段'}</Button>
-        </div></div>}
-      {done && <SavedResult settlement={settlement} subject="工作日历" />}
-    </form>
-  </Modal>;
+  return (
+    <Modal
+      title="修改默认工作时间"
+      icon="calendar-days"
+      onClose={close}
+      guardOwner={owner}
+      locked={command.busy || settlement.loading}
+      footer={
+        <>
+          <Button disabled={command.busy || settlement.loading} onClick={close}>
+            {done ? '关闭' : '取消'}
+          </Button>
+          {!done && (
+            <Button
+              type="submit"
+              form={formId}
+              className="btn primary"
+              disabled={command.unconfirmed ? disabled : disabled || !!review}
+              reason={command.unconfirmed ? '' : reason}
+            >
+              保存默认工作时间
+            </Button>
+          )}
+        </>
+      }
+    >
+      <form id={formId} ref={formRef} className="modal-b form scroll" onSubmit={save} noValidate>
+        <p>保存后，所有未单独设置的工作日使用这些时段；已有单日班表和个人班表按各自设置执行，周末默认休息。</p>
+        {periods && (
+          <WorkPeriodFields
+            value={periods}
+            path="periods"
+            error={command.error}
+            onChange={updatePeriods}
+            disabled={editLocked}
+            label="默认工作时段"
+          />
+        )}
+        {request.loading && <p role="status">正在读取默认工作时间…</p>}
+        <ErrorBox error={request.error} />
+        <Feedback command={command} excludePaths={periods ? ['periods'] : []} settlement={settlement} />
+        {!done && (request.error || stale || command.phase === 'rejected') && (
+          <div className="wb-actions">
+            {stale && (
+              <Button disabled={command.busy || request.loading} icon="refresh-cw" onClick={() => reload(false)}>
+                刷新最新设置（保留草稿）
+              </Button>
+            )}
+            <Button disabled={command.busy || request.loading} icon="refresh-cw" onClick={() => reload(true)}>
+              采用最新设置，重新填写
+            </Button>
+          </div>
+        )}
+        {review && !done && (
+          <div role="status">
+            {hasConflict ? (
+              <p>
+                默认工作时间存在并发修改冲突：您的草稿为「{periodsText(periods)}」，最新已存设置为「
+                {periodsText(review.data.periods)}」。由于默认工作时间按整包保存，请选择要保留的版本：
+              </p>
+            ) : sameAsReview ? (
+              <p>已读到最新默认工作时间（{periodsText(review.data.periods)}），与您当前填写一致，采用后可继续保存。</p>
+            ) : !localChanged ? (
+              <p>
+                已读到最新默认工作时间（{periodsText(review.data.periods)}
+                ），您尚未修改草稿，采用后将更新为最新默认时段。
+              </p>
+            ) : (
+              <p>已读到最新设置，默认工作时间（{periodsText(review.data.periods)}）未变化，可保留草稿继续保存。</p>
+            )}
+            <div className="wb-actions">
+              {showDraftChoice && (
+                <Button disabled={disabled} onClick={() => acceptReview(false)}>
+                  {hasConflict ? '保留我的草稿（将覆盖最新设置）' : '保留草稿并采用最新设置'}
+                </Button>
+              )}
+              <Button disabled={disabled} onClick={() => acceptReview(true)}>
+                {showDraftChoice ? '采用最新默认时段（放弃草稿）' : '采用最新默认时段'}
+              </Button>
+            </div>
+          </div>
+        )}
+        {done && <SavedResult settlement={settlement} subject="工作日历" />}
+      </form>
+    </Modal>
+  );
 }
 
 export { CalendarDefaultsDialog };

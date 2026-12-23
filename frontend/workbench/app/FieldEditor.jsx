@@ -60,54 +60,67 @@ function syncSelectedResources(current, targetDraft, latestByKey) {
 // refreshing：宿主列表或这道工序的详情正在重读（详情照常显示上一次读回），这期间填写与保存锁住，等读回后接着编辑。
 // 确收后由 FieldWorkspace 收起编辑器、记经办人并重读（「保存并继续」等新详情读回再开下一条），编辑器不另行收口。
 function FieldEditor({ task, record, action, basis, command, retained, refreshing, onDraft, onRefresh, onClose }) {
-  const previousReport = React.useMemo(() => action === 'create' ? M.previous(task) : null, [action, task]);
+  const previousReport = React.useMemo(() => (action === 'create' ? M.previous(task) : null), [action, task]);
   const sourceReport = record || previousReport;
   // 经办人按“开窗初值 + 确收后写”：开窗读一次本机记忆作草稿与脏判断基线的初值，服务端确收后才写回。
   const memory = WorkbenchHandlerMemory.useFormMemory();
-  const [initial] = React.useState(() => retained || M.initialize({ record, action, previousReport, handler: memory.open() }));
-  const [draft, setDraft] = React.useState(initial.draft), [baseDraft, setBaseDraft] = React.useState(initial.initialDraft);
+  const [initial] = React.useState(
+    () => retained || M.initialize({ record, action, previousReport, handler: memory.open() }),
+  );
+  const [draft, setDraft] = React.useState(initial.draft),
+    [baseDraft, setBaseDraft] = React.useState(initial.initialDraft);
   const [suggestions, setSuggestions] = React.useState(initial.suggestions);
-  const [selectedResources, setSelectedResources] = React.useState(() => syncSelectedResources(
-    retained && retained.selectedResources ? retained.selectedResources : {},
-    initial.draft,
-    selectedResourcesFromReport(sourceReport),
-  ));
+  const [selectedResources, setSelectedResources] = React.useState(() =>
+    syncSelectedResources(
+      retained && retained.selectedResources ? retained.selectedResources : {},
+      initial.draft,
+      selectedResourcesFromReport(sourceReport),
+    ),
+  );
   const lastSourceReportRef = React.useRef(sourceReport);
   const [refreshedResources, setRefreshedResources] = React.useState(null);
   const [error, setError] = React.useState(null);
   const context = record ? record.write_context : task.execution.write_context;
   const currentBaseline = {
-    task_ref: task.task_ref, plan_ref: task.plan_ref,
+    task_ref: task.task_ref,
+    plan_ref: task.plan_ref,
     report_ref: record ? record.report_ref : null,
     revision_ref: record ? record.revision_ref : null,
     closed_out_maintenance: Boolean(task.execution.closed_out_maintenance),
-    ...(action === 'create' ? {
-      execution_state: task.execution.execution_state,
-      report_count: task.execution.reports.length,
-      known_completed_quantity: task.execution.known_completed_quantity,
-      previous_report_ref: previousReport ? previousReport.report_ref : null,
-      previous_revision_ref: previousReport ? previousReport.revision_ref : null
-    } : {})
+    ...(action === 'create'
+      ? {
+          execution_state: task.execution.execution_state,
+          report_count: task.execution.reports.length,
+          known_completed_quantity: task.execution.known_completed_quantity,
+          previous_report_ref: previousReport ? previousReport.report_ref : null,
+          previous_revision_ref: previousReport ? previousReport.revision_ref : null,
+        }
+      : {}),
   };
   // 草稿依据就是 baseline 记下的事实：记录版本与任务事实相同、只是换了票的重读自动接纳（草稿照旧，写票随当前详情）；
   // 事实真变了才待核对，由用户采用（报工修订做三方合并）或取消。
-  const [baseline, setBaseline] = React.useState(() => retained ? retained.baseline : currentBaseline);
+  const [baseline, setBaseline] = React.useState(() => (retained ? retained.baseline : currentBaseline));
   const changed = JSON.stringify(baseline) !== JSON.stringify(currentBaseline);
   const basisStale = !basis.usable(context.write_token);
-  const sameCreateTask = changed && action === 'create' && task.task_ref === baseline.task_ref && task.plan_ref === baseline.plan_ref;
+  const sameCreateTask =
+    changed && action === 'create' && task.task_ref === baseline.task_ref && task.plan_ref === baseline.plan_ref;
   const createBlocked = sameCreateTask ? C.blocked(context, 'create') : '';
-  const sameRecordUpdated = changed && Boolean(record) && task.task_ref === baseline.task_ref && record.report_ref === baseline.report_ref;
+  const sameRecordUpdated =
+    changed && Boolean(record) && task.task_ref === baseline.task_ref && record.report_ref === baseline.report_ref;
   const sameCreateUpdated = sameCreateTask && !createBlocked;
   const canAcceptLatest = sameRecordUpdated || sameCreateUpdated;
-  const dirty = C.fields.some(key => !C.sameField(key, draft[key], baseDraft[key]))
-    || draft.reason !== baseDraft.reason || draft.declared_operator !== baseDraft.declared_operator
-    || command.busy || command.unconfirmed;
+  const dirty =
+    C.fields.some((key) => !C.sameField(key, draft[key], baseDraft[key])) ||
+    draft.reason !== baseDraft.reason ||
+    draft.declared_operator !== baseDraft.declared_operator ||
+    command.busy ||
+    command.unconfirmed;
   // 详情刷新带来新的报工或前序报告时，与当前草稿同 ref 的资源立即同步最新编码与名称，并交出权威刷新资料，不动用户脏草稿；首挂已在初始化同步过，跳过重复运行。
   React.useLayoutEffect(() => {
     if (lastSourceReportRef.current === sourceReport) return;
     lastSourceReportRef.current = sourceReport;
     const refreshed = selectedResourcesFromReport(sourceReport);
-    setSelectedResources(current => syncSelectedResources(current, draft, refreshed));
+    setSelectedResources((current) => syncSelectedResources(current, draft, refreshed));
     setRefreshedResources(Object.keys(refreshed).length ? refreshed : null);
   }, [sourceReport]);
   // 自动接纳之后的写入依据可用（读取晚于拒绝）时，收起上次提交的过期反馈；依据仍是被拒前的读取就保留，提示刷新。
@@ -117,33 +130,53 @@ function FieldEditor({ task, record, action, basis, command, retained, refreshin
   React.useLayoutEffect(() => {
     onDraft({ draft, baseline, initialDraft: baseDraft, suggestions, selectedResources, dirty });
   }, [draft, baseline, baseDraft, suggestions, selectedResources, dirty, onDraft]);
-  const form = React.useRef(null), first = React.useRef(null);
+  const form = React.useRef(null),
+    first = React.useRef(null);
   const title = action === 'create' ? '本次报工' : action === 'supplement' ? '补齐本次报工' : '更正报工';
-  const disabled = command.busy || command.phase === 'done' || changed || refreshing, editLocked = disabled || command.unconfirmed;
-  const reason = sameRecordUpdated ? '原报工记录已更新，暂存内容未写入；请核对上方最新记录后点「采用最新记录继续编辑」或取消重选。'
-    : sameCreateUpdated ? '当前任务报工资料已更新，暂存内容未写入；请核对上方最新记录后点「采用最新任务资料继续编辑」或取消重选。'
-    : sameCreateTask && createBlocked ? createBlocked + ' 请取消后查看最新记录。'
-    : changed ? '原记录或任务已变化，暂存内容未写入；请取消后重新核对。'
-    : basisStale ? '当前写入依据已过期，请点「刷新写入依据」刷新后再保存。'
-    : C.blocked(context, action);
+  const disabled = command.busy || command.phase === 'done' || changed || refreshing,
+    editLocked = disabled || command.unconfirmed;
+  const reason = sameRecordUpdated
+    ? '原报工记录已更新，暂存内容未写入；请核对上方最新记录后点「采用最新记录继续编辑」或取消重选。'
+    : sameCreateUpdated
+      ? '当前任务报工资料已更新，暂存内容未写入；请核对上方最新记录后点「采用最新任务资料继续编辑」或取消重选。'
+      : sameCreateTask && createBlocked
+        ? createBlocked + ' 请取消后查看最新记录。'
+        : changed
+          ? '原记录或任务已变化，暂存内容未写入；请取消后重新核对。'
+          : basisStale
+            ? '当前写入依据已过期，请点「刷新写入依据」刷新后再保存。'
+            : C.blocked(context, action);
   const shownError = error || command.error;
   React.useEffect(() => {
     form.current.scrollIntoView({ block: 'start', inline: 'nearest' });
-    const target = first.current.disabled ? form.current.querySelector('input:not(:disabled),select:not(:disabled),textarea:not(:disabled)') : first.current;
+    const target = first.current.disabled
+      ? form.current.querySelector('input:not(:disabled),select:not(:disabled),textarea:not(:disabled)')
+      : first.current;
     if (target) target.focus({ preventScroll: true });
   }, []);
-  React.useEffect(() => { if (shownError) ResourceControls.focusFirstInvalid(form.current); }, [shownError]);
+  React.useEffect(() => {
+    if (shownError) ResourceControls.focusFirstInvalid(form.current);
+  }, [shownError]);
   // 人员缺这台设备授权、技能又对得上时服务端拒绝并请用户二选一；选完是改了载荷的新提交（换新操作编号），
   // 「返回修改」只收起弹窗，标红的设备和人员留在表单上。
   const [choiceDismissed, setChoiceDismissed] = React.useState(null);
-  const askCoverChoice = command.phase === 'rejected' && command.error && command.error.code === C.coverChoiceCode
-    && command.error !== choiceDismissed;
+  const askCoverChoice =
+    command.phase === 'rejected' &&
+    command.error &&
+    command.error.code === C.coverChoiceCode &&
+    command.error !== choiceDismissed;
   const submittedNext = React.useRef(false);
   function change(key, value, selectedMeta) {
-    setDraft(current => ({ ...current, [key]: value })); setError(null); command.clearRejection();
-    setSuggestions(current => { const next = { ...current }; delete next[key]; return next; });
+    setDraft((current) => ({ ...current, [key]: value }));
+    setError(null);
+    command.clearRejection();
+    setSuggestions((current) => {
+      const next = { ...current };
+      delete next[key];
+      return next;
+    });
     if (key === 'actual_machine_ref' || key === 'actual_operator_ref') {
-      setSelectedResources(current => {
+      setSelectedResources((current) => {
         const next = { ...current };
         if (value && selectedMeta) next[key] = selectedMeta;
         else delete next[key];
@@ -156,17 +189,18 @@ function FieldEditor({ task, record, action, basis, command, retained, refreshin
       const fresh = C.draft(null);
       const locked = [];
       const next = { ...draft };
-      C.fields.forEach(key => {
+      C.fields.forEach((key) => {
         if (C.fieldReadonly(task, null, action, key) && !C.sameField(key, draft[key], fresh[key])) {
           next[key] = fresh[key];
           locked.push(C.fieldNames[key]);
         }
       });
-      const previousChanged = baseline.previous_report_ref !== currentBaseline.previous_report_ref
-        || baseline.previous_revision_ref !== currentBaseline.previous_revision_ref;
+      const previousChanged =
+        baseline.previous_report_ref !== currentBaseline.previous_report_ref ||
+        baseline.previous_revision_ref !== currentBaseline.previous_revision_ref;
       const latestByKey = selectedResourcesFromReport(previousReport);
       setDraft(next);
-      setSelectedResources(current => syncSelectedResources(current, next, latestByKey));
+      setSelectedResources((current) => syncSelectedResources(current, next, latestByKey));
       setBaseline(currentBaseline);
       command.clearRejection({ includeStale: true });
       const parts = [];
@@ -180,7 +214,7 @@ function FieldEditor({ task, record, action, basis, command, retained, refreshin
     const latestByKey = selectedResourcesFromReport(record);
     setDraft(merged.draft);
     setBaseDraft(merged.baseDraft);
-    setSelectedResources(current => syncSelectedResources(current, merged.draft, latestByKey));
+    setSelectedResources((current) => syncSelectedResources(current, merged.draft, latestByKey));
     setBaseline(currentBaseline);
     command.clearRejection({ includeStale: true });
     const notice = reconcileNotice(merged);
@@ -198,41 +232,145 @@ function FieldEditor({ task, record, action, basis, command, retained, refreshin
       if (!form.current.reportValidity()) return;
       setError(null);
       submittedNext.current = next;
-      await command.submit('execution', action, record ? record.report_ref : task.task_ref, context, input, null,
-        { continueAfter: next, previousContext: context, taskRef: task.task_ref, operationRef: task.operation_ref });
-    } catch (failure) { setError(failure); }
+      await command.submit('execution', action, record ? record.report_ref : task.task_ref, context, input, null, {
+        continueAfter: next,
+        previousContext: context,
+        taskRef: task.task_ref,
+        operationRef: task.operation_ref,
+      });
+    } catch (failure) {
+      setError(failure);
+    }
   }
   function copy() {
     const value = M.copyPrevious(draft, previousReport);
     const latestByKey = selectedResourcesFromReport(previousReport);
     setDraft(value);
-    setSelectedResources(current => syncSelectedResources(current, value, latestByKey));
+    setSelectedResources((current) => syncSelectedResources(current, value, latestByKey));
     setError(null);
     command.clearRejection();
-    setSuggestions(Object.fromEntries(['actual_start', 'actual_end'].filter(key => value[key]).map(key => [key, '复制自同任务上一条报工，请重新核对'])));
+    setSuggestions(
+      Object.fromEntries(
+        ['actual_start', 'actual_end']
+          .filter((key) => value[key])
+          .map((key) => [key, '复制自同任务上一条报工，请重新核对']),
+      ),
+    );
   }
   const fresh = action === 'create';
   const hasPrevious = React.useMemo(() => fresh && Boolean(previousReport), [fresh, previousReport]);
   const mapped = C.fields.concat(['reason', 'declared_operator']);
-  return <form ref={form} className="field-editor" aria-label={title} noValidate onSubmit={event => { event.preventDefault(); save(draft); }}>
-    <div className="field-editor-heading"><h3>{title}{record ? ' · ' + record.report_no : ''}</h3>
-      {fresh && <Button disabled={editLocked} reason={!hasPrevious ? '同任务同工序暂无可复制的有效报工。' : ''} reasonDisplay="inline" onClick={copy}>复制上一条</Button>}</div>
-    <FieldEditorFields {...{ task, record, action, draft, selectedResources, refreshedResources, suggestions, disabled: editLocked, first, change }} error={shownError} />
-    <ErrorBox error={error} excludePaths={mapped} /><Feedback command={command} excludePaths={mapped} />
-    <div className="field-footer"><Button onClick={onClose} disabled={command.busy}>取消</Button>
-      {basisStale && <Button icon="refresh-cw" disabled={command.busy || command.unconfirmed} onClick={onRefresh}>刷新写入依据</Button>}
-      {canAcceptLatest && <Button icon="check" disabled={command.busy || command.unconfirmed} onClick={acceptLatestRecord}>{sameRecordUpdated ? '采用最新记录继续编辑' : '采用最新任务资料继续编辑'}</Button>}
-      {fresh && <Button disabled={editLocked} reason={reason} reasonDisplay="tooltip" onClick={() => save(draft, true)}>保存并继续</Button>}
-      <Button type="submit" icon="check" className="btn primary" disabled={command.unconfirmed ? command.busy || command.phase === 'done' : disabled} busy={command.busy} reason={command.unconfirmed ? '' : reason}>{action === 'correct' ? '保存更正' : '保存报工'}</Button></div>
-    {askCoverChoice && <Modal title="这个人还没有这台设备的授权" icon="users" onClose={() => setChoiceDismissed(command.error)}
-      footer={<><Button onClick={() => setChoiceDismissed(command.error)}>返回修改</Button>
-        <Button disabled={disabled || Boolean(reason)} onClick={() => save(draft, submittedNext.current, 'temporary_cover')}>{C.coverChoices.temporary_cover}</Button>
-        <Button icon="check" className="btn primary" disabled={disabled} reason={reason} onClick={() => save(draft, submittedNext.current, 'grant_machine_permission')}>{C.coverChoices.grant_machine_permission}</Button></>}>
-      <div className="modal-b"><p>{command.error.message}</p>
-        <ul><li>{C.coverChoices.temporary_cover}：这条报工记为临时顶班，不改人员授权。</li>
-          <li>{C.coverChoices.grant_machine_permission}：给这个人加上这台设备的普通授权，和这条报工一起保存。</li></ul></div>
-    </Modal>}
-  </form>;
+  return (
+    <form
+      ref={form}
+      className="field-editor"
+      aria-label={title}
+      noValidate
+      onSubmit={(event) => {
+        event.preventDefault();
+        save(draft);
+      }}
+    >
+      <div className="field-editor-heading">
+        <h3>
+          {title}
+          {record ? ' · ' + record.report_no : ''}
+        </h3>
+        {fresh && (
+          <Button
+            disabled={editLocked}
+            reason={!hasPrevious ? '同任务同工序暂无可复制的有效报工。' : ''}
+            reasonDisplay="inline"
+            onClick={copy}
+          >
+            复制上一条
+          </Button>
+        )}
+      </div>
+      <FieldEditorFields
+        {...{
+          task,
+          record,
+          action,
+          draft,
+          selectedResources,
+          refreshedResources,
+          suggestions,
+          disabled: editLocked,
+          first,
+          change,
+        }}
+        error={shownError}
+      />
+      <ErrorBox error={error} excludePaths={mapped} />
+      <Feedback command={command} excludePaths={mapped} />
+      <div className="field-footer">
+        <Button onClick={onClose} disabled={command.busy}>
+          取消
+        </Button>
+        {basisStale && (
+          <Button icon="refresh-cw" disabled={command.busy || command.unconfirmed} onClick={onRefresh}>
+            刷新写入依据
+          </Button>
+        )}
+        {canAcceptLatest && (
+          <Button icon="check" disabled={command.busy || command.unconfirmed} onClick={acceptLatestRecord}>
+            {sameRecordUpdated ? '采用最新记录继续编辑' : '采用最新任务资料继续编辑'}
+          </Button>
+        )}
+        {fresh && (
+          <Button disabled={editLocked} reason={reason} reasonDisplay="tooltip" onClick={() => save(draft, true)}>
+            保存并继续
+          </Button>
+        )}
+        <Button
+          type="submit"
+          icon="check"
+          className="btn primary"
+          disabled={command.unconfirmed ? command.busy || command.phase === 'done' : disabled}
+          busy={command.busy}
+          reason={command.unconfirmed ? '' : reason}
+        >
+          {action === 'correct' ? '保存更正' : '保存报工'}
+        </Button>
+      </div>
+      {askCoverChoice && (
+        <Modal
+          title="这个人还没有这台设备的授权"
+          icon="users"
+          onClose={() => setChoiceDismissed(command.error)}
+          footer={
+            <>
+              <Button onClick={() => setChoiceDismissed(command.error)}>返回修改</Button>
+              <Button
+                disabled={disabled || Boolean(reason)}
+                onClick={() => save(draft, submittedNext.current, 'temporary_cover')}
+              >
+                {C.coverChoices.temporary_cover}
+              </Button>
+              <Button
+                icon="check"
+                className="btn primary"
+                disabled={disabled}
+                reason={reason}
+                onClick={() => save(draft, submittedNext.current, 'grant_machine_permission')}
+              >
+                {C.coverChoices.grant_machine_permission}
+              </Button>
+            </>
+          }
+        >
+          <div className="modal-b">
+            <p>{command.error.message}</p>
+            <ul>
+              <li>{C.coverChoices.temporary_cover}：这条报工记为临时顶班，不改人员授权。</li>
+              <li>{C.coverChoices.grant_machine_permission}：给这个人加上这台设备的普通授权，和这条报工一起保存。</li>
+            </ul>
+          </div>
+        </Modal>
+      )}
+    </form>
+  );
 }
 export { FieldEditor };
 export default FieldEditor;

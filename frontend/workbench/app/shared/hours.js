@@ -14,12 +14,17 @@ function parseHours(text) {
 
 function add(left, right) {
   const scale = Math.max(left.scale, right.scale);
-  return { coefficient: left.coefficient * TEN ** BigInt(scale - left.scale) + right.coefficient * TEN ** BigInt(scale - right.scale), scale };
+  return {
+    coefficient:
+      left.coefficient * TEN ** BigInt(scale - left.scale) + right.coefficient * TEN ** BigInt(scale - right.scale),
+    scale,
+  };
 }
 
 // 一组报工的合计 { known, unknown }：null 是一条工时未知的报工；known 是已知工时之和，没有已知时为 null；unknown 是未知条数。
 function sumHours(amounts) {
-  let known = null, unknown = 0;
+  let known = null,
+    unknown = 0;
   for (const amount of amounts) {
     if (amount === null) unknown++;
     else known = known === null ? amount : add(known, amount);
@@ -29,7 +34,8 @@ function sumHours(amounts) {
 
 // 把互不重叠的几组合计并成一组，结果与直接对全部报工 sumHours 相同。
 function combineHours(parts) {
-  let known = null, unknown = 0;
+  let known = null,
+    unknown = 0;
   for (const part of parts) {
     if (part.known !== null) known = known === null ? part.known : add(known, part.known);
     unknown += part.unknown;
@@ -40,7 +46,8 @@ function combineHours(parts) {
 // 精确量的规范十进制串：无指数、去掉小数尾零，零为 "0"。
 function exactHoursText(amount) {
   const digits = amount.coefficient.toString().padStart(amount.scale + 1, '0');
-  const integer = digits.slice(0, digits.length - amount.scale), fraction = digits.slice(digits.length - amount.scale).replace(/0+$/, '');
+  const integer = digits.slice(0, digits.length - amount.scale),
+    fraction = digits.slice(digits.length - amount.scale).replace(/0+$/, '');
   return fraction ? integer + '.' + fraction : integer;
 }
 

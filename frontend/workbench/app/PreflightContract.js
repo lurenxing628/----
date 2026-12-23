@@ -5,7 +5,15 @@ import { object, ref48, isDate, localTime, moveDay, failure } from './shared/con
 // 定型对象：transport 校验过的信封——数据在 .data，数据版本在 .meta.snapshot_ref，提示在 .warnings，其余元信息在 .meta。
 // 本文件另外保证：排产检查结果对应本次范围与规则。
 const own = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
-const fields = ['batch_refs', 'start_date', 'end_date', 'ready_check', 'material_strategy', 'missing_resource_policy', 'completed_policy'];
+const fields = [
+  'batch_refs',
+  'start_date',
+  'end_date',
+  'ready_check',
+  'material_strategy',
+  'missing_resource_policy',
+  'completed_policy',
+];
 // 不重排时段：不带这个键 = 按交付设置；null = 本次不设；{start, end} = 本次单独填的时段。
 const HOLD_MESSAGE = '不重排时段要填完整的开始和结束时刻，开始要早于结束，并且在排产日期范围内。';
 const SCOPE_MESSAGE = '请核对已选批次、排产日期范围和本次排产规则。';
@@ -18,37 +26,56 @@ function holdBounds(start, end) {
 function parseHoldPoint(value, normalize) {
   if (typeof value !== 'string') return '';
   if (!normalize) return localTime(value) ? value : '';
-  try { return WorkbenchDatePickerModel.factoryTime(value); } catch (_) { return ''; }
+  try {
+    return WorkbenchDatePickerModel.factoryTime(value);
+  } catch (_) {
+    return '';
+  }
 }
 function checkHold(value, bounds, normalize) {
   if (value === null) return { value: null, problem: '' };
   if (!object(value) || Object.keys(value).length !== 2) return { value: null, problem: HOLD_MESSAGE };
-  const start = parseHoldPoint(value.start, normalize), end = parseHoldPoint(value.end, normalize);
+  const start = parseHoldPoint(value.start, normalize),
+    end = parseHoldPoint(value.end, normalize);
   if (!start || !end || start >= end || !bounds || start < bounds.min || end > bounds.max)
     return { value: null, problem: HOLD_MESSAGE };
   return { value: { start, end }, problem: '' };
 }
-function refs(value) { return Array.isArray(value) && value.every(ref48) && new Set(value).size === value.length; }
+function refs(value) {
+  return Array.isArray(value) && value.every(ref48) && new Set(value).size === value.length;
+}
 function admit(value, normalizeHold) {
   let prepared = value;
-  if (object(prepared) && prepared.material_strategy === undefined) prepared = { ...prepared, material_strategy: 'strict' };
+  if (object(prepared) && prepared.material_strategy === undefined)
+    prepared = { ...prepared, material_strategy: 'strict' };
   if (object(prepared) && prepared.hold_window === undefined && own(prepared, 'hold_window')) {
-    prepared = { ...prepared }; delete prepared.hold_window;
+    prepared = { ...prepared };
+    delete prepared.hold_window;
   }
   const bounds = object(prepared) ? holdBounds(prepared.start_date, prepared.end_date) : null;
   const hasHold = Boolean(object(prepared) && own(prepared, 'hold_window'));
   const hold = hasHold ? checkHold(prepared.hold_window, bounds, normalizeHold) : { value: undefined, problem: '' };
-  const optional = ['hold_window', 'search_depth_tier'].filter(key => object(prepared) && own(prepared, key)), keys = fields.concat(optional);
-  const scopeInvalid = !object(prepared) || Object.keys(prepared).length !== keys.length || !keys.every(key => own(prepared, key))
-    || !refs(prepared.batch_refs) || !bounds
-    || !['strict', 'stage'].includes(prepared.material_strategy) || prepared.material_strategy === 'stage' && !prepared.ready_check
-    || typeof prepared.ready_check !== 'boolean' || !['auto_assign', 'exclude'].includes(prepared.missing_resource_policy) || prepared.completed_policy !== 'preserve_actuals'
-    || own(prepared, 'search_depth_tier') && !RunGenerationContract.searchDepthTier(prepared.search_depth_tier);
+  const optional = ['hold_window', 'search_depth_tier'].filter((key) => object(prepared) && own(prepared, key)),
+    keys = fields.concat(optional);
+  const scopeInvalid =
+    !object(prepared) ||
+    Object.keys(prepared).length !== keys.length ||
+    !keys.every((key) => own(prepared, key)) ||
+    !refs(prepared.batch_refs) ||
+    !bounds ||
+    !['strict', 'stage'].includes(prepared.material_strategy) ||
+    (prepared.material_strategy === 'stage' && !prepared.ready_check) ||
+    typeof prepared.ready_check !== 'boolean' ||
+    !['auto_assign', 'exclude'].includes(prepared.missing_resource_policy) ||
+    prepared.completed_policy !== 'preserve_actuals' ||
+    (own(prepared, 'search_depth_tier') && !RunGenerationContract.searchDepthTier(prepared.search_depth_tier));
   if (scopeInvalid || hold.problem) {
     const error = scopeInvalid ? failure(SCOPE_MESSAGE) : failure(hold.problem, { fields: ['hold_window'] });
     return { input: null, bounds, error, holdProblem: hold.problem };
   }
-  const normalized = Object.fromEntries(fields.map(key => [key, key === 'batch_refs' ? prepared[key].slice().sort() : prepared[key]]));
+  const normalized = Object.fromEntries(
+    fields.map((key) => [key, key === 'batch_refs' ? prepared[key].slice().sort() : prepared[key]]),
+  );
   if (hasHold) normalized.hold_window = hold.value;
   if (own(prepared, 'search_depth_tier')) normalized.search_depth_tier = prepared.search_depth_tier;
   return { input: normalized, bounds, error: null, holdProblem: '' };
@@ -78,7 +105,15 @@ function defaults(defaultWindow) {
   // 默认 7 天起止窗口由后端偏好首读按服务端工厂日期单一交付，浏览器不再各自推算“今日”。
   const start_date = defaultWindow ? defaultWindow.start_date : '';
   const end_date = defaultWindow ? defaultWindow.end_date : '';
-  return { batch_refs: [], start_date, end_date, ready_check: true, material_strategy: 'strict', missing_resource_policy: 'auto_assign', completed_policy: 'preserve_actuals' };
+  return {
+    batch_refs: [],
+    start_date,
+    end_date,
+    ready_check: true,
+    material_strategy: 'strict',
+    missing_resource_policy: 'auto_assign',
+    completed_policy: 'preserve_actuals',
+  };
 }
 // 键集、范围与单批定位的互斥、return_to 已由 WorkbenchNavigation.admit 按受控导航声明准入；这里核对取值并规整成排产输入。
 // return_to 不进排产输入，由页面原样记住。
@@ -88,10 +123,17 @@ function initialState(context, defaultWindow) {
     return { value, bounds: holdBounds(value.start_date, value.end_date) };
   }
   const value = defaults(defaultWindow);
-  fields.concat(['hold_window', 'search_depth_tier']).forEach(key => { if (own(context, key)) value[key] = context[key]; });
+  fields.concat(['hold_window', 'search_depth_tier']).forEach((key) => {
+    if (own(context, key)) value[key] = context[key];
+  });
   if (context.scope !== undefined) {
     const scope = context.scope;
-    if (!object(scope) || scope.source !== 'production' || !refs(scope.batch_refs) || Object.keys(scope).some(key => !['source', 'batch_refs'].includes(key)))
+    if (
+      !object(scope) ||
+      scope.source !== 'production' ||
+      !refs(scope.batch_refs) ||
+      Object.keys(scope).some((key) => !['source', 'batch_refs'].includes(key))
+    )
       throw failure('排产范围无法确认，未切换到新数据。');
     value.batch_refs = scope.batch_refs;
   }
@@ -103,6 +145,21 @@ function initialState(context, defaultWindow) {
   if (admitted.error) throw admitted.error;
   return { value: admitted.input, bounds: admitted.bounds };
 }
-const PreflightContract = { admitDraft, initialState, splitRunDraft, joinRunDraft, windowEndForPreset, QUICK_WINDOW_PRESETS };
-export { PreflightContract, admitDraft, initialState, splitRunDraft, joinRunDraft, windowEndForPreset, QUICK_WINDOW_PRESETS };
+const PreflightContract = {
+  admitDraft,
+  initialState,
+  splitRunDraft,
+  joinRunDraft,
+  windowEndForPreset,
+  QUICK_WINDOW_PRESETS,
+};
+export {
+  PreflightContract,
+  admitDraft,
+  initialState,
+  splitRunDraft,
+  joinRunDraft,
+  windowEndForPreset,
+  QUICK_WINDOW_PRESETS,
+};
 export default PreflightContract;

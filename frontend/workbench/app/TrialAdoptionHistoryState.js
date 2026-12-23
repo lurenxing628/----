@@ -31,7 +31,9 @@ function subscribe(scenarioRef, listener) {
     if (ref === scenarioRef && entryKey === currentEntryKey(scenarioRef)) listener(tab, writeError);
   };
   listeners.add(wrapped);
-  return () => { listeners.delete(wrapped); };
+  return () => {
+    listeners.delete(wrapped);
+  };
 }
 
 function readHistoryEntry(scenarioRef) {
@@ -40,10 +42,15 @@ function readHistoryEntry(scenarioRef) {
   return saved && saved.scenario_ref === scenarioRef ? saved : null;
 }
 function validateSaved(saved) {
-  C.check(VALID_TABS.includes(saved.tab)
-    && TrialAdoptionHistoryAPI.states.includes(saved.status) && Number.isSafeInteger(saved.page) && saved.page > 0
-    && VALID_SIZES.includes(saved.size) && (!saved.snapshot_ref || token32(saved.snapshot_ref)),
-  '采用记录的查看状态恢复不了，请点「刷新采用记录」。');
+  C.check(
+    VALID_TABS.includes(saved.tab) &&
+      TrialAdoptionHistoryAPI.states.includes(saved.status) &&
+      Number.isSafeInteger(saved.page) &&
+      saved.page > 0 &&
+      VALID_SIZES.includes(saved.size) &&
+      (!saved.snapshot_ref || token32(saved.snapshot_ref)),
+    '采用记录的查看状态恢复不了，请点「刷新采用记录」。',
+  );
   return saved;
 }
 function readTabEntry(scenarioRef) {
@@ -67,7 +74,11 @@ function restore(scenarioRef) {
 function remember(scenarioRef, patch, errorMessage = DEFAULT_WRITE_ERROR) {
   const entryKey = currentEntryKey(scenarioRef);
   let base;
-  try { base = restore(scenarioRef); } catch (_) { base = defaults(); }
+  try {
+    base = restore(scenarioRef);
+  } catch (_) {
+    base = defaults();
+  }
   const saved = { ...base, ...patch, scenario_ref: scenarioRef };
   let failed = false;
   try {
@@ -98,7 +109,7 @@ function restart(scenarioRef) {
     status: TrialAdoptionHistoryAPI.states.includes(prev.status) ? prev.status : 'all',
     page: 1,
     size: VALID_SIZES.includes(prev.size) ? prev.size : 20,
-    snapshot_ref: null
+    snapshot_ref: null,
   };
   let saved = false;
   try {
@@ -131,6 +142,25 @@ function consumeRestartWarning(scenarioRef) {
   if (warning) restartWarningByEntry.delete(entryKey);
   return warning;
 }
-const TrialAdoptionHistoryState = { readTabEntry, readWriteError, restore, remember, restart, clear, consumeRestartWarning, subscribe };
-export { TrialAdoptionHistoryState, readTabEntry, readWriteError, restore, remember, restart, clear, consumeRestartWarning, subscribe };
+const TrialAdoptionHistoryState = {
+  readTabEntry,
+  readWriteError,
+  restore,
+  remember,
+  restart,
+  clear,
+  consumeRestartWarning,
+  subscribe,
+};
+export {
+  TrialAdoptionHistoryState,
+  readTabEntry,
+  readWriteError,
+  restore,
+  remember,
+  restart,
+  clear,
+  consumeRestartWarning,
+  subscribe,
+};
 export default TrialAdoptionHistoryState;

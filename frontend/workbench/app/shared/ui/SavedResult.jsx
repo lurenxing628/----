@@ -7,13 +7,19 @@ import { Button, ErrorBox } from '../../ResourceControls.jsx';
 function SavedResult({ settlement, subject = '列表和详情', disabled = false }) {
   if (settlement.done) return null;
   if (settlement.loading) return <p role="status">{'正在刷新' + subject + '…'}</p>;
-  return <>
-    {settlement.error
-      ? <p role="alert">{'已保存成功，但' + subject + '还没刷新到最新。请点「刷新保存结果」核对。'}</p>
-      : <p role="status">最新数据还没确认，请点「刷新保存结果」。</p>}
-    <ErrorBox error={settlement.error} />
-    <Button icon="refresh-cw" disabled={disabled} onClick={settlement.retry}>刷新保存结果</Button>
-  </>;
+  return (
+    <>
+      {settlement.error ? (
+        <p role="alert">{'已保存成功，但' + subject + '还没刷新到最新。请点「刷新保存结果」核对。'}</p>
+      ) : (
+        <p role="status">最新数据还没确认，请点「刷新保存结果」。</p>
+      )}
+      <ErrorBox error={settlement.error} />
+      <Button icon="refresh-cw" disabled={disabled} onClick={settlement.retry}>
+        刷新保存结果
+      </Button>
+    </>
+  );
 }
 
 export { SavedResult };

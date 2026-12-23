@@ -7,12 +7,29 @@ function CalibrationAdoptionAction({ selected, detail, loading, stale, onStageRe
   const U = CalibrationAdoptionControls;
   const s = CalibrationAdoptionState.useSession({ selected, detail, loading, stale, onStageRefresh });
   const label = '预检采用';
-  return <div className="plana calibration-adoption" data-calibration-adoption="true">
-    <U.Button icon="check" aria-label={label} reasonDisplay="tooltip" reason={s.openReason}
-      onClick={s.openDialog} aria-expanded={s.open}>{label}</U.Button>
-    {s.notice && <U.Notice value={s.notice.receipt} leftScope={s.notice.leftScope} memoryNotice={s.memoryNotice} onDismiss={s.dismissNotice} />}
-    {s.open && <U.Dialog session={s} detail={detail} loading={loading} stale={stale} />}
-  </div>;
+  return (
+    <div className="plana calibration-adoption" data-calibration-adoption="true">
+      <U.Button
+        icon="check"
+        aria-label={label}
+        reasonDisplay="tooltip"
+        reason={s.openReason}
+        onClick={s.openDialog}
+        aria-expanded={s.open}
+      >
+        {label}
+      </U.Button>
+      {s.notice && (
+        <U.Notice
+          value={s.notice.receipt}
+          leftScope={s.notice.leftScope}
+          memoryNotice={s.memoryNotice}
+          onDismiss={s.dismissNotice}
+        />
+      )}
+      {s.open && <U.Dialog session={s} detail={detail} loading={loading} stale={stale} />}
+    </div>
+  );
 }
 
 export { CalibrationAdoptionAction };

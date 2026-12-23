@@ -7,54 +7,92 @@ import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 
 function pickActiveRecord(candidates, hostJob) {
-  return candidates
-    .filter(item => item && item.kind === 'file_operation' && (!hostJob || item.operation.job_ref === hostJob))
-    .sort((a, b) => Number(b.operation.terminal) - Number(a.operation.terminal)
-      || b.operation.history.length - a.operation.history.length
-      || b.operation.updated_at.localeCompare(a.operation.updated_at))[0] || null;
+  return (
+    candidates
+      .filter((item) => item && item.kind === 'file_operation' && (!hostJob || item.operation.job_ref === hostJob))
+      .sort(
+        (a, b) =>
+          Number(b.operation.terminal) - Number(a.operation.terminal) ||
+          b.operation.history.length - a.operation.history.length ||
+          b.operation.updated_at.localeCompare(a.operation.updated_at),
+      )[0] || null
+  );
 }
 
 function SystemRestorePanel({ command, theme, onSetTheme }) {
   const { host, inFlightRestore } = command;
-  const hostJob = host && host.job_ref || '';
+  const hostJob = (host && host.job_ref) || '';
   const currentJobRef = hostJob || (inFlightRestore ? inFlightRestore.jobRef : '');
   const [reference, setReference] = React.useState(currentJobRef);
-  const [queried, setQueried] = React.useState(false), [queriedReference, setQueriedReference] = React.useState('');
-  const [queriedResult, setQueriedResult] = React.useState(null), [activeResult, setActiveResult] = React.useState(null);
-  const [error, setError] = React.useState(null), [activeError, setActiveError] = React.useState(null), [downloadError, setDownloadError] = React.useState(null), [busy, setBusy] = React.useState(false), [notice, setNotice] = React.useState('');
-  const screen = React.useRef(null), controller = React.useRef(null);
-  React.useEffect(() => { if (!reference && currentJobRef) setReference(currentJobRef); }, [currentJobRef]);
+  const [queried, setQueried] = React.useState(false),
+    [queriedReference, setQueriedReference] = React.useState('');
+  const [queriedResult, setQueriedResult] = React.useState(null),
+    [activeResult, setActiveResult] = React.useState(null);
+  const [error, setError] = React.useState(null),
+    [activeError, setActiveError] = React.useState(null),
+    [downloadError, setDownloadError] = React.useState(null),
+    [busy, setBusy] = React.useState(false),
+    [notice, setNotice] = React.useState('');
+  const screen = React.useRef(null),
+    controller = React.useRef(null);
+  React.useEffect(() => {
+    if (!reference && currentJobRef) setReference(currentJobRef);
+  }, [currentJobRef]);
   React.useLayoutEffect(() => {
-    const root = document.getElementById('root'), previous = root && root.inert, focus = document.activeElement;
-    const savedURL = location.href, savedState = history.state;
-    const stay = event => { event.stopImmediatePropagation(); history.replaceState(savedState, '', savedURL); };
+    const root = document.getElementById('root'),
+      previous = root && root.inert,
+      focus = document.activeElement;
+    const savedURL = location.href,
+      savedState = history.state;
+    const stay = (event) => {
+      event.stopImmediatePropagation();
+      history.replaceState(savedState, '', savedURL);
+    };
     if (root) root.inert = true;
-    if (screen.current) screen.current.focus(); window.addEventListener('popstate', stay, true);
-    return () => { if (root) root.inert = previous; window.removeEventListener('popstate', stay, true);
-      if (controller.current) controller.current.abort(); if (focus && focus.isConnected) focus.focus(); };
+    if (screen.current) screen.current.focus();
+    window.addEventListener('popstate', stay, true);
+    return () => {
+      if (root) root.inert = previous;
+      window.removeEventListener('popstate', stay, true);
+      if (controller.current) controller.current.abort();
+      if (focus && focus.isConnected) focus.focus();
+    };
   }, []);
   // 单一维护观测：同时驱动面板标题、当前维护编号、查询展示与维护诊断导出。
   const result = queried ? queriedResult : command.result;
   const op = result && result.kind === 'file_operation' ? result.operation : null;
   const activeRecord = pickActiveRecord([queriedResult, activeResult, command.result], hostJob);
   const activeOp = activeRecord ? activeRecord.operation : null;
-  const description = R.describe(host, op, activeOp, inFlightRestore), waiting = busy || command.busy || command.hostBusy;
+  const description = R.describe(host, op, activeOp, inFlightRestore),
+    waiting = busy || command.busy || command.hostBusy;
   const problem = error || command.hostError || command.error;
   const diagnosticReference = queried ? queriedReference : currentJobRef;
   const diagnosticQueryError = queried ? error : command.hostError;
   async function lookup(event) {
-    event.preventDefault(); if (waiting) return;
+    event.preventDefault();
+    if (waiting) return;
     const trimmed = reference.trim();
     if (activeRecord) setActiveResult(activeRecord);
-    setBusy(true); setError(null); setActiveError(null); setDownloadError(null); setNotice(''); setQueried(true); setQueriedReference(trimmed); setQueriedResult(null);
+    setBusy(true);
+    setError(null);
+    setActiveError(null);
+    setDownloadError(null);
+    setNotice('');
+    setQueried(true);
+    setQueriedReference(trimmed);
+    setQueriedResult(null);
     controller.current = new AbortController();
     try {
       const value = await SystemMaintenanceAPI.lookupJob(trimmed, controller.current.signal);
       setQueriedResult(value);
       command.syncLookup(value);
       const effectiveHost = value.host || host;
-      const activeJobRef = effectiveHost && effectiveHost.state !== 'ready' ? (effectiveHost.job_ref || hostJob) : '';
-      if (activeJobRef && activeJobRef !== trimmed && !(activeOp && activeOp.job_ref === activeJobRef && activeOp.terminal)) {
+      const activeJobRef = effectiveHost && effectiveHost.state !== 'ready' ? effectiveHost.job_ref || hostJob : '';
+      if (
+        activeJobRef &&
+        activeJobRef !== trimmed &&
+        !(activeOp && activeOp.job_ref === activeJobRef && activeOp.terminal)
+      ) {
         try {
           const activeValue = await SystemMaintenanceAPI.lookupJob(activeJobRef, controller.current.signal);
           if (activeValue.kind === 'file_operation') setActiveResult(activeValue);
@@ -74,75 +112,197 @@ function SystemRestorePanel({ command, theme, onSetTheme }) {
       setBusy(false);
     }
   }
-  const fileLabel = op && op.action === 'create' ? '新增备份文件' : op && op.action === 'delete' ? '目标备份文件' : '选定备份';
-  const protectionValue = op && op.action !== 'restore'
-    ? '不适用（仅恢复操作生成保护副本）'
-    : (op && op.protection_filename || '保护副本状态待确认');
+  const fileLabel =
+    op && op.action === 'create' ? '新增备份文件' : op && op.action === 'delete' ? '目标备份文件' : '选定备份';
+  const protectionValue =
+    op && op.action !== 'restore'
+      ? '不适用（仅恢复操作生成保护副本）'
+      : (op && op.protection_filename) || '保护副本状态待确认';
   const hostStateText = inFlightRestore
     ? '正在提交恢复请求（提交前最后实测：' + (host ? R.hostLabels[host.state] : '尚未读到') + '）'
-    : (host ? R.hostLabels[host.state] : '正在查询维护状态');
+    : host
+      ? R.hostLabels[host.state]
+      : '正在查询维护状态';
   const fields = [
     ['结果来源', '维护记录'],
     ['该次维护记录的数据库来源', description.origin],
-    [fileLabel, op && op.filename || (!queried && command.selection ? command.selection.filename + '（页面上选的，还没有确认）' : '维护记录尚未确认')],
+    [
+      fileLabel,
+      (op && op.filename) ||
+        (!queried && command.selection
+          ? command.selection.filename + '（页面上选的，还没有确认）'
+          : '维护记录尚未确认'),
+    ],
     ['恢复前保护副本', protectionValue],
     ...(op && op.note ? [['备份备注', op.note]] : []),
     ['操作记录', op && op.audit_persisted ? '已留存；当前数据库内容仍需重启后读取' : '未确认留存'],
-    ['软件状态', hostStateText]
+    ['软件状态', hostStateText],
   ];
-  return createPortal(<div className="sm-workbench sm-maintenance-workspace plana sm-restore-screen" data-restore-maintenance="warm" ref={screen} tabIndex={-1}>
-    <header className="sm-restore-bar"><strong>APS 智能排产 · 系统维护</strong><fieldset className="sm-choice"><legend>主题</legend>{[['light', '浅色'], ['dark', '深色']].map(([value, label]) =>
-      <label key={value}><input type="radio" name="restore-theme" checked={theme === value} onChange={() => onSetTheme(value)} />{label}</label>)}</fieldset></header>
-    <main className="sm-restore-content"><h1>{description.title}</h1><p className="sm-meta">维护状态</p>
-      <section aria-label="维护结果"><h2 className={op && op.state === 'succeeded' && !description.uncertain ? 'sm-tone-success' : 'sm-tone-warning'}>{description.state}</h2>
-        <p className="sm-notice">{description.guidance}</p>
-        <C.ErrorBox error={problem} />
-        {activeError && <div className="sm-notice sm-tone-warning" role="alert" data-restore-active-error>
-          <p>所查历史维护记录已读取，但当前活动维护单{hostJob ? '（' + hostJob + '）' : ''}读取失败；当前系统维护结果仍待确认，请点「重新查询状态」继续核对。</p>
-          <C.ErrorBox error={activeError} />
-        </div>}
-        {waiting && <p role="status">正在查询维护状态…</p>}
-        {notice && <p role="status">{notice}</p>}
-        {downloadError && <div data-restore-download-error><C.ErrorBox error={downloadError} fallback="维护诊断导出失败，请重试。" /></div>}
-        {op && <p>{op.message}</p>}{result && result.kind === 'not_recorded' && <p role="status">{result.message}</p>}
-        <dl className="sm-restore-facts">{fields.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
-        {currentJobRef ? <WorkbenchReference label="当前维护记录编号" value={currentJobRef} /> : <p className="sm-meta">没有读到维护记录编号，可以在下面输入。</p>}
-        {op && (host && host.state === 'ready' && !inFlightRestore
-          ? <p className="sm-note">当前显示历史维护记录；系统当前运行正常。</p>
-          : !host || host.job_ref == null
-            ? <p className="sm-note">当前归属待确认；软件仍处于维护停止状态。</p>
-            : host.job_ref !== op.job_ref && <p className="sm-note">当前显示历史维护记录；软件仍处于维护停止状态。</p>)}
-        {op && <><WorkbenchReference label="这条结果的维护记录编号" value={op.job_ref} /><p className="sm-meta">更新时间 {WorkbenchFormat.dateTime(op.updated_at)}</p></>}
-        <div className="sm-actions"><C.Button icon="refresh-cw" busy={waiting} onClick={() => { setQueried(false); setQueriedReference(''); setQueriedResult(null); setActiveResult(null); setError(null); setActiveError(null); setDownloadError(null); setNotice(''); command.inspectHost(); }}>重新查询状态</C.Button>
-          <C.Button transfer="export" onClick={() => {
-            try {
-              R.download(host, result, {
-                reference: diagnosticReference,
-                activeResult: activeRecord,
-                inFlight: inFlightRestore,
-                queryError: diagnosticQueryError,
-                activeError,
-                commandError: command.error
-              });
-              setDownloadError(null);
-              setNotice(WorkbenchTerms.download_started(R.DIAGNOSTIC_FILENAME) + '。');
-            } catch (downloadProblem) {
-              setNotice('');
-              setDownloadError(downloadProblem);
-            }
-          }}>导出维护诊断</C.Button>
-          <a href="/workbench?view=dashboard">重新检查启动状态</a></div>
-      </section>
-      <section aria-label="按编号查询"><h2>查询维护记录</h2><form onSubmit={lookup}>
-        <div className="sm-restore-query"><label className="sm-field"><span>维护记录编号</span><input aria-label="查询编号" value={reference} maxLength={128} autoComplete="off" spellCheck={false} onChange={event => setReference(event.target.value)} /></label>
-          <C.Button icon="search" type="submit" busy={waiting} disabled={!reference.trim()}>查询维护结果</C.Button></div>
-      </form></section>
-      {op && <details className="sm-rules"><summary>维护阶段与核对信息</summary><p>维护记录编号：<code>{op.job_ref}</code> · 结果代码：<code>{op.code}</code></p>
-        {op.history.map((step, index) => <p key={index}>{WorkbenchFormat.dateTime(step.time)} · {step.label}</p>)}
-        {op.source_facts.map(fact => <p key={fact.label}>{fact.label}：{fact.value}</p>)}
-        <p>内容与完整性状态来自对应维护任务。</p></details>}
-    </main>
-  </div>, document.body);
+  return createPortal(
+    <div
+      className="sm-workbench sm-maintenance-workspace plana sm-restore-screen"
+      data-restore-maintenance="warm"
+      ref={screen}
+      tabIndex={-1}
+    >
+      <header className="sm-restore-bar">
+        <strong>APS 智能排产 · 系统维护</strong>
+        <fieldset className="sm-choice">
+          <legend>主题</legend>
+          {[
+            ['light', '浅色'],
+            ['dark', '深色'],
+          ].map(([value, label]) => (
+            <label key={value}>
+              <input type="radio" name="restore-theme" checked={theme === value} onChange={() => onSetTheme(value)} />
+              {label}
+            </label>
+          ))}
+        </fieldset>
+      </header>
+      <main className="sm-restore-content">
+        <h1>{description.title}</h1>
+        <p className="sm-meta">维护状态</p>
+        <section aria-label="维护结果">
+          <h2
+            className={op && op.state === 'succeeded' && !description.uncertain ? 'sm-tone-success' : 'sm-tone-warning'}
+          >
+            {description.state}
+          </h2>
+          <p className="sm-notice">{description.guidance}</p>
+          <C.ErrorBox error={problem} />
+          {activeError && (
+            <div className="sm-notice sm-tone-warning" role="alert" data-restore-active-error>
+              <p>
+                所查历史维护记录已读取，但当前活动维护单{hostJob ? '（' + hostJob + '）' : ''}
+                读取失败；当前系统维护结果仍待确认，请点「重新查询状态」继续核对。
+              </p>
+              <C.ErrorBox error={activeError} />
+            </div>
+          )}
+          {waiting && <p role="status">正在查询维护状态…</p>}
+          {notice && <p role="status">{notice}</p>}
+          {downloadError && (
+            <div data-restore-download-error>
+              <C.ErrorBox error={downloadError} fallback="维护诊断导出失败，请重试。" />
+            </div>
+          )}
+          {op && <p>{op.message}</p>}
+          {result && result.kind === 'not_recorded' && <p role="status">{result.message}</p>}
+          <dl className="sm-restore-facts">
+            {fields.map(([label, value]) => (
+              <div key={label}>
+                <dt>{label}</dt>
+                <dd>{value}</dd>
+              </div>
+            ))}
+          </dl>
+          {currentJobRef ? (
+            <WorkbenchReference label="当前维护记录编号" value={currentJobRef} />
+          ) : (
+            <p className="sm-meta">没有读到维护记录编号，可以在下面输入。</p>
+          )}
+          {op &&
+            (host && host.state === 'ready' && !inFlightRestore ? (
+              <p className="sm-note">当前显示历史维护记录；系统当前运行正常。</p>
+            ) : !host || host.job_ref == null ? (
+              <p className="sm-note">当前归属待确认；软件仍处于维护停止状态。</p>
+            ) : (
+              host.job_ref !== op.job_ref && <p className="sm-note">当前显示历史维护记录；软件仍处于维护停止状态。</p>
+            ))}
+          {op && (
+            <>
+              <WorkbenchReference label="这条结果的维护记录编号" value={op.job_ref} />
+              <p className="sm-meta">更新时间 {WorkbenchFormat.dateTime(op.updated_at)}</p>
+            </>
+          )}
+          <div className="sm-actions">
+            <C.Button
+              icon="refresh-cw"
+              busy={waiting}
+              onClick={() => {
+                setQueried(false);
+                setQueriedReference('');
+                setQueriedResult(null);
+                setActiveResult(null);
+                setError(null);
+                setActiveError(null);
+                setDownloadError(null);
+                setNotice('');
+                command.inspectHost();
+              }}
+            >
+              重新查询状态
+            </C.Button>
+            <C.Button
+              transfer="export"
+              onClick={() => {
+                try {
+                  R.download(host, result, {
+                    reference: diagnosticReference,
+                    activeResult: activeRecord,
+                    inFlight: inFlightRestore,
+                    queryError: diagnosticQueryError,
+                    activeError,
+                    commandError: command.error,
+                  });
+                  setDownloadError(null);
+                  setNotice(WorkbenchTerms.download_started(R.DIAGNOSTIC_FILENAME) + '。');
+                } catch (downloadProblem) {
+                  setNotice('');
+                  setDownloadError(downloadProblem);
+                }
+              }}
+            >
+              导出维护诊断
+            </C.Button>
+            <a href="/workbench?view=dashboard">重新检查启动状态</a>
+          </div>
+        </section>
+        <section aria-label="按编号查询">
+          <h2>查询维护记录</h2>
+          <form onSubmit={lookup}>
+            <div className="sm-restore-query">
+              <label className="sm-field">
+                <span>维护记录编号</span>
+                <input
+                  aria-label="查询编号"
+                  value={reference}
+                  maxLength={128}
+                  autoComplete="off"
+                  spellCheck={false}
+                  onChange={(event) => setReference(event.target.value)}
+                />
+              </label>
+              <C.Button icon="search" type="submit" busy={waiting} disabled={!reference.trim()}>
+                查询维护结果
+              </C.Button>
+            </div>
+          </form>
+        </section>
+        {op && (
+          <details className="sm-rules">
+            <summary>维护阶段与核对信息</summary>
+            <p>
+              维护记录编号：<code>{op.job_ref}</code> · 结果代码：<code>{op.code}</code>
+            </p>
+            {op.history.map((step, index) => (
+              <p key={index}>
+                {WorkbenchFormat.dateTime(step.time)} · {step.label}
+              </p>
+            ))}
+            {op.source_facts.map((fact) => (
+              <p key={fact.label}>
+                {fact.label}：{fact.value}
+              </p>
+            ))}
+            <p>内容与完整性状态来自对应维护任务。</p>
+          </details>
+        )}
+      </main>
+    </div>,
+    document.body,
+  );
 }
 
 export { SystemRestorePanel };

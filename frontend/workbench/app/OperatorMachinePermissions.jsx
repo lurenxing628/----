@@ -12,27 +12,32 @@ import WorkbenchTerms from './WorkbenchTerms.js';
 import { failure, reconcileNotice } from './shared/contract/kit.js';
 import { SavedResult } from './shared/ui/SavedResult.jsx';
 
-const levels = Object.entries(WorkbenchTerms.skill_levels), primaries = Object.entries(WorkbenchTerms.primary_machine);
+const levels = Object.entries(WorkbenchTerms.skill_levels),
+  primaries = Object.entries(WorkbenchTerms.primary_machine);
 const display = (key, value) => (key === 'skill_level' ? levels : primaries).find(([item]) => item === value)[1];
-const fields = rows => rows.map(({ machine_ref, skill_level, is_primary }) => ({ machine_ref, skill_level, is_primary }));
+const fields = (rows) =>
+  rows.map(({ machine_ref, skill_level, is_primary }) => ({ machine_ref, skill_level, is_primary }));
 // 设备关联草稿：rows 是本窗每台设备的属性草稿（取消勾选的设备也留着，再勾回时沿用），selected 是要提交的关系。
-const permissionDraft = rows => ({ rows, selected: new Set(rows.map(row => row.machine_ref)) });
+const permissionDraft = (rows) => ({ rows, selected: new Set(rows.map((row) => row.machine_ref)) });
 function samePermissionRows(a, b) {
   if (a.length !== b.length) return false;
-  const rightByRef = new Map(b.map(row => [row.machine_ref, row]));
-  return a.every(row => {
+  const rightByRef = new Map(b.map((row) => [row.machine_ref, row]));
+  return a.every((row) => {
     const other = rightByRef.get(row.machine_ref);
     return Boolean(other && row.skill_level === other.skill_level && row.is_primary === other.is_primary);
   });
 }
 function mergePermissionRows(localRows, prevRows, freshRows) {
-  const prevByRef = new Map(prevRows.map(row => [row.machine_ref, row]));
-  const freshByRef = new Map(freshRows.map(row => [row.machine_ref, row]));
-  const localByRef = new Map(localRows.map(row => [row.machine_ref, row]));
-  const merged = [], conflicts = [];
-  const labelOf = row => row.business_code + ' ' + row.label;
+  const prevByRef = new Map(prevRows.map((row) => [row.machine_ref, row]));
+  const freshByRef = new Map(freshRows.map((row) => [row.machine_ref, row]));
+  const localByRef = new Map(localRows.map((row) => [row.machine_ref, row]));
+  const merged = [],
+    conflicts = [];
+  const labelOf = (row) => row.business_code + ' ' + row.label;
   for (const fresh of freshRows) {
-    const ref = fresh.machine_ref, prev = prevByRef.get(ref), local = localByRef.get(ref);
+    const ref = fresh.machine_ref,
+      prev = prevByRef.get(ref),
+      local = localByRef.get(ref);
     if (prev) {
       const remoteChanged = fresh.skill_level !== prev.skill_level || fresh.is_primary !== prev.is_primary;
       if (!local) {
@@ -42,7 +47,8 @@ function mergePermissionRows(localRows, prevRows, freshRows) {
         }
         continue;
       }
-      let skill_level = fresh.skill_level, is_primary = fresh.is_primary;
+      let skill_level = fresh.skill_level,
+        is_primary = fresh.is_primary;
       if (local.skill_level !== prev.skill_level) {
         if (fresh.skill_level === prev.skill_level) skill_level = local.skill_level;
         else if (local.skill_level !== fresh.skill_level) conflicts.push(labelOf(fresh) + ' 技能等级');
@@ -51,7 +57,11 @@ function mergePermissionRows(localRows, prevRows, freshRows) {
         if (fresh.is_primary === prev.is_primary) is_primary = local.is_primary;
         else if (local.is_primary !== fresh.is_primary) conflicts.push(labelOf(fresh) + ' 主操设备');
       }
-      merged.push(skill_level === fresh.skill_level && is_primary === fresh.is_primary ? fresh : { ...fresh, skill_level, is_primary });
+      merged.push(
+        skill_level === fresh.skill_level && is_primary === fresh.is_primary
+          ? fresh
+          : { ...fresh, skill_level, is_primary },
+      );
     } else if (local) {
       if (local.skill_level !== fresh.skill_level) conflicts.push(labelOf(fresh) + ' 技能等级');
       if (local.is_primary !== fresh.is_primary) conflicts.push(labelOf(fresh) + ' 主操设备');
@@ -75,29 +85,60 @@ function mergePermissionRows(localRows, prevRows, freshRows) {
   return { rows: merged, notice: reconcileNotice({ conflicts }) };
 }
 function PermissionSelect({ value, choices, label, disabled, onChange }) {
-  return <select aria-label={label} value={value} disabled={disabled} onChange={event => onChange(event.target.value)}>
-    {choices.map(([item, name]) => <option key={item} value={item}>{name}</option>)}
-  </select>;
+  return (
+    <select aria-label={label} value={value} disabled={disabled} onChange={(event) => onChange(event.target.value)}>
+      {choices.map(([item, name]) => (
+        <option key={item} value={item}>
+          {name}
+        </option>
+      ))}
+    </select>
+  );
 }
 // 候选设备按工种分组：多工种设备在各组都出现，勾选按设备身份共享；没登记工种的设备单列一组。
 function machineGroups(choices) {
-  const groups = choices.op_types.map(type => ({ key: type.ref, label: type.label, machines: choices.machines.filter(machine => machine.op_type_refs.includes(type.ref)) }));
-  const untyped = choices.machines.filter(machine => !machine.op_type_refs.length);
+  const groups = choices.op_types.map((type) => ({
+    key: type.ref,
+    label: type.label,
+    machines: choices.machines.filter((machine) => machine.op_type_refs.includes(type.ref)),
+  }));
+  const untyped = choices.machines.filter((machine) => !machine.op_type_refs.length);
   return untyped.length ? groups.concat({ key: 'untyped', label: '未登记工种的设备', machines: untyped }) : groups;
 }
 // 组内全选只作用于这一组里当前显示的设备；筛掉没显示的授权一条也不动。
 function MachineGroup({ group, filter, selectedRefs, disabled, onToggle }) {
-  const shown = filter ? group.machines.filter(machine => (machine.business_code + ' ' + machine.label).toLowerCase().includes(filter)) : group.machines;
+  const shown = filter
+    ? group.machines.filter((machine) => (machine.business_code + ' ' + machine.label).toLowerCase().includes(filter))
+    : group.machines;
   if (!shown.length) return null;
-  const chosen = group.machines.filter(machine => selectedRefs.has(machine.machine_ref)).length;
-  const all = shown.every(machine => selectedRefs.has(machine.machine_ref));
-  return <fieldset className="wb-permission-group"><legend>{group.label}（已选 {chosen} / 共 {group.machines.length} 台）</legend>
-    <Button disabled={disabled} onClick={() => onToggle(shown, !all)}>{all ? '取消本组显示的设备' : '全选本组显示的设备'}</Button>
-    <div className="chipline">{shown.map(machine => <label className="chip wb-chip-wrap" key={machine.machine_ref}>
-      <input type="checkbox" aria-label={'可操作 ' + machine.business_code} checked={selectedRefs.has(machine.machine_ref)} disabled={disabled}
-        onChange={event => onToggle([machine], event.target.checked)} />{machine.business_code} · {machine.label}
-      {machine.status !== 'active' && <Status kind="machine" entity={machine} />}{!machine.qualified && <span className="muted">（工种资格不匹配，排产不算这条授权）</span>}</label>)}</div>
-  </fieldset>;
+  const chosen = group.machines.filter((machine) => selectedRefs.has(machine.machine_ref)).length;
+  const all = shown.every((machine) => selectedRefs.has(machine.machine_ref));
+  return (
+    <fieldset className="wb-permission-group">
+      <legend>
+        {group.label}（已选 {chosen} / 共 {group.machines.length} 台）
+      </legend>
+      <Button disabled={disabled} onClick={() => onToggle(shown, !all)}>
+        {all ? '取消本组显示的设备' : '全选本组显示的设备'}
+      </Button>
+      <div className="chipline">
+        {shown.map((machine) => (
+          <label className="chip wb-chip-wrap" key={machine.machine_ref}>
+            <input
+              type="checkbox"
+              aria-label={'可操作 ' + machine.business_code}
+              checked={selectedRefs.has(machine.machine_ref)}
+              disabled={disabled}
+              onChange={(event) => onToggle([machine], event.target.checked)}
+            />
+            {machine.business_code} · {machine.label}
+            {machine.status !== 'active' && <Status kind="machine" entity={machine} />}
+            {!machine.qualified && <span className="muted">（工种资格不匹配，排产不算这条授权）</span>}
+          </label>
+        ))}
+      </div>
+    </fieldset>
+  );
 }
 // basis：宿主 ResourceWorkspace 按人员详情读取的写入依据持有者。人员详情票由它持有，本窗初读取它、重读发布给它；
 // 预检签出的确认票由本窗的预检会话持有。base 是设备关联草稿所依据的那次人员详情读取，读到新资料后由用户采用。
@@ -116,85 +157,120 @@ function OperatorMachinePermissions({ basis, command, onClose, settlement, Feedb
     intent: command,
     guardOwner: guardId,
     getSubject: () => current.ref,
-    tokenOf: value => value.write_context.write_token
+    tokenOf: (value) => value.write_context.write_token,
   });
   const reread = useGuardedRun({ intent: command, guardOwner: guardId, getSubject: () => current.ref });
-  const preview = previewSession.value, busy = previewSession.loading || reread.loading;
-  const done = command.phase === 'done', disabled = busy || command.busy || done, editLocked = disabled || Boolean(command.unconfirmed) || lifecycle.inactive;
+  const preview = previewSession.value,
+    busy = previewSession.loading || reread.loading;
+  const done = command.phase === 'done',
+    disabled = busy || command.busy || done,
+    editLocked = disabled || Boolean(command.unconfirmed) || lifecycle.inactive;
   // 全部候选设备与工种一次读全（不分页）；跟着草稿所依据的人员详情读取重读，草稿里的设备都在候选里。
-  const read = useQuery(signal => api.machinePermissionChoices(current.ref, signal), [base]);
-  const groups = React.useMemo(() => read.result ? machineGroups(read.result) : [], [read.result]);
+  const read = useQuery((signal) => api.machinePermissionChoices(current.ref, signal), [base]);
+  const groups = React.useMemo(() => (read.result ? machineGroups(read.result) : []), [read.result]);
   const filter = search.trim().toLowerCase();
   const shownError = error || previewSession.error;
   // 待采用的最新资料是派生的：持有者现值不是草稿所依据的那次读取；重读进行中或最近一次重读失败时不提供采用。
   const review = !reread.loading && !basis.loadFailed && basis.current !== base ? basis.current.data : null;
   // 人员详情票被明确判过期（预检或保存时）由登记表记着；预检报“所选设备已不存在”等 404 只在本次错误里提示。
   const stale = !basis.usable(current.write_context.write_token) || (!lifecycle.retired && C.stale(shownError));
-  const reason = lifecycle.retired ? '当前人员已删除或不存在，请关闭窗口。'
-    : basis.loadFailed ? '最新资料尚未刷新成功，请再次刷新或取消关闭。'
-      : review ? '已读取最新设备关联，请先采用最新资料后再预检。'
-        : stale ? '人员设备关联已变化，请先刷新最新资料核对后再预检。'
+  const reason = lifecycle.retired
+    ? '当前人员已删除或不存在，请关闭窗口。'
+    : basis.loadFailed
+      ? '最新资料尚未刷新成功，请再次刷新或取消关闭。'
+      : review
+        ? '已读取最新设备关联，请先采用最新资料后再预检。'
+        : stale
+          ? '人员设备关联已变化，请先刷新最新资料核对后再预检。'
           : '';
   // 要提交的关系：勾选集合里各台设备的属性草稿。
-  const rows = React.useMemo(() => draft.rows.filter(row => draft.selected.has(row.machine_ref)), [draft]);
+  const rows = React.useMemo(() => draft.rows.filter((row) => draft.selected.has(row.machine_ref)), [draft]);
   const dirty = React.useMemo(() => !samePermissionRows(rows, original), [rows, original]);
   const owner = WorkbenchGuards.useDirtyGuard({
     owner: guardId,
     dirty: lifecycle.guardDirty(dirty, { done, busy: command.busy, unconfirmed: command.unconfirmed }),
-    message: '可操作设备有尚未保存的修改或待核对提交。'
+    message: '可操作设备有尚未保存的修改或待核对提交。',
   });
   async function close(detail) {
-    if (disabled && !done || settlement.loading) return;
-    if (!(detail && detail.guardConfirmed === true && detail.guardOwner === owner) && !await WorkbenchGuards.confirmLeave({ owner })) return;
+    if ((disabled && !done) || settlement.loading) return;
+    if (
+      !(detail && detail.guardConfirmed === true && detail.guardOwner === owner) &&
+      !(await WorkbenchGuards.confirmLeave({ owner }))
+    )
+      return;
     previewSession.cancel();
     if (command.unconfirmed) command.abandon();
     onClose();
   }
-  function resetCommand() { if (command.phase !== 'idle' && !command.busy) command.reset(); }
-  function change(next) { if (!command.stale) resetCommand(); setDraft(next); previewSession.clear(); setError(null); }
+  function resetCommand() {
+    if (command.phase !== 'idle' && !command.busy) command.reset();
+  }
+  function change(next) {
+    if (!command.stale) resetCommand();
+    setDraft(next);
+    previewSession.clear();
+    setError(null);
+  }
   function edit(ref, key, value) {
-    change({ ...draft, rows: draft.rows.map(row => row.machine_ref === ref ? { ...row, [key]: value } : row) });
+    change({ ...draft, rows: draft.rows.map((row) => (row.machine_ref === ref ? { ...row, [key]: value } : row)) });
   }
   // 单台勾选、组内全选和表格“解除关联”都只改提交集合，属性草稿按设备留着，再勾回沿用；
   // 本窗还没有属性草稿的设备才是真正的新关系，按普通、非主操加进来。
   function toggle(machines, checked) {
-    if (machines.every(machine => draft.selected.has(machine.machine_ref) === checked)) return;
-    const selected = new Set(draft.selected), known = new Set(draft.rows.map(row => row.machine_ref));
+    if (machines.every((machine) => draft.selected.has(machine.machine_ref) === checked)) return;
+    const selected = new Set(draft.selected),
+      known = new Set(draft.rows.map((row) => row.machine_ref));
     for (const machine of machines) {
-      if (checked) selected.add(machine.machine_ref); else selected.delete(machine.machine_ref);
+      if (checked) selected.add(machine.machine_ref);
+      else selected.delete(machine.machine_ref);
     }
-    const added = checked ? machines.filter(machine => !known.has(machine.machine_ref)).map(machine => ({
-      machine_ref: machine.machine_ref, business_code: machine.business_code, label: machine.label, skill_level: 'normal', is_primary: 'no' })) : [];
+    const added = checked
+      ? machines
+          .filter((machine) => !known.has(machine.machine_ref))
+          .map((machine) => ({
+            machine_ref: machine.machine_ref,
+            business_code: machine.business_code,
+            label: machine.label,
+            skill_level: 'normal',
+            is_primary: 'no',
+          }))
+      : [];
     change({ rows: draft.rows.concat(added), selected });
   }
   // 重读人员详情并发布给宿主的持有者；成功后旧预检作废。只有人员详情 404 才说明这个人已不存在。
   async function reload() {
     if (disabled || lifecycle.retired) return;
     await reread.run(
-      signal => {
+      (signal) => {
         setError(null);
         previewSession.clearError();
         return api.detail('operator', current.ref, signal);
       },
       {
-        onCommit: latest => { basis.publish(latest); previewSession.clear(); },
-        onError: problem => {
+        onCommit: (latest) => {
+          basis.publish(latest);
+          previewSession.clear();
+        },
+        onError: (problem) => {
           if (isEntityNotFound(problem)) {
             lifecycle.retire();
             if (!command.isUnconfirmed()) previewSession.clear();
           } else basis.fail();
           setError(problem);
-        }
-      }
+        },
+      },
     );
   }
   function acceptReview() {
     if (!review || disabled || lifecycle.inactive) return;
     resetCommand();
     const merged = mergePermissionRows(rows, original, review.relationships.machine_permissions);
-    const mergedRefs = new Set(merged.rows.map(row => row.machine_ref));
+    const mergedRefs = new Set(merged.rows.map((row) => row.machine_ref));
     setBase(basis.current);
-    setDraft({ rows: merged.rows.concat(draft.rows.filter(row => !mergedRefs.has(row.machine_ref))), selected: mergedRefs });
+    setDraft({
+      rows: merged.rows.concat(draft.rows.filter((row) => !mergedRefs.has(row.machine_ref))),
+      selected: mergedRefs,
+    });
     previewSession.clear();
     setError(merged.notice ? failure(merged.notice) : null);
   }
@@ -202,14 +278,18 @@ function OperatorMachinePermissions({ basis, command, onClose, settlement, Feedb
     if (disabled || reason || lifecycle.inactive) return;
     const token = current.write_context.write_token;
     await previewSession.run(
-      signal => {
+      (signal) => {
         setError(null);
-        return api.machinePermissionsPreview(current.ref, { machine_permissions: fields(rows), write_token: token }, signal);
+        return api.machinePermissionsPreview(
+          current.ref,
+          { machine_permissions: fields(rows), write_token: token },
+          signal,
+        );
       },
       {
         // 送出的人员详情票被明确判过期就登记它；404 可能只是所选设备已不存在，不连坐人员详情票。
-        onError: problem => rejectSent(command.ledger, token, problem)
-      }
+        onError: (problem) => rejectSent(command.ledger, token, problem),
+      },
     );
   }
   async function replay() {
@@ -222,54 +302,210 @@ function OperatorMachinePermissions({ basis, command, onClose, settlement, Feedb
     if (disabled || reason || lifecycle.inactive || !preview) return;
     setError(null);
     previewSession.clearError();
-    command.submit('operator', 'machine_permissions', current.ref, preview.write_context, { preview_ref: preview.preview_ref });
+    command.submit('operator', 'machine_permissions', current.ref, preview.write_context, {
+      preview_ref: preview.preview_ref,
+    });
   }
-  const changed = preview ? preview.rows.filter(row => row.result !== 'unchanged') : [];
-  const anyShown = !filter || groups.some(group => group.machines.some(machine => (machine.business_code + ' ' + machine.label).toLowerCase().includes(filter)));
-  return <div className="wb-machine-permissions-host"><Modal title={'可操作设备 · ' + current.business_code + ' · ' + current.label} icon="machine" onClose={close} guardOwner={owner} locked={command.busy || busy || settlement.loading}
-    footer={<><Button onClick={close} disabled={command.busy || busy || settlement.loading}>{done || lifecycle.inactive ? '关闭' : '取消'}</Button>
-      {!done && (command.unconfirmed ? <Button icon="refresh-cw" className="btn primary" busy={disabled} onClick={replay}>重试核对上次结果</Button>
-        : preview && !lifecycle.inactive ? <Button icon="check" className="btn primary" reason={reason} busy={disabled} onClick={confirmPermissions}>确认保存设备关联</Button>
-          : <Button icon="check" className="btn primary" reason={reason} busy={disabled} disabled={lifecycle.inactive} onClick={inspect}>预览变更</Button>)}</>}>
-    <div className="modal-b scroll wb-machine-permissions">
-      <p>可操作设备决定这个人能分配到哪些设备。下面按工种列出全部设备，勾选就是可以操作，一台设备能做几个工种就在几个组里出现。工种技能在人员资料中单独维护；标成主操的设备会优先安排这个人，一个人可以有多台主操设备。</p>
-      {!done && <div className="toolbar">
-        <label className="search"><span className="ic"><Icon name="search" /></span><input type="search" aria-label="筛选设备" placeholder="设备编号、名称" value={search} disabled={editLocked} onChange={event => setSearch(event.target.value)} /></label>
-        {filter && <span className="muted">只显示编号或名称含“{search.trim()}”的设备；没显示的设备勾选不变。</span>}
-      </div>}
-      <ErrorBox error={read.error} />{read.error && !done && <Button icon="refresh-cw" disabled={disabled} onClick={read.reload}>刷新设备列表</Button>}
-      {read.loading && <p role="status">正在读取全部设备…</p>}
-      {!done && groups.map(group => <MachineGroup key={group.key} group={group} filter={filter} selectedRefs={draft.selected} disabled={editLocked} onToggle={toggle} />)}
-      {!done && read.result && !groups.length && <p className="muted">还没有登记设备。</p>}
-      {!done && groups.length > 0 && !anyShown && <p className="muted">没有符合筛选条件的设备。</p>}
-      <div className="wb-table-frame"><table className="wb-table"><caption>全部可操作设备（{rows.length} 台）</caption><thead><tr><th scope="col">设备</th><th scope="col">技能等级</th><th scope="col">主操设备</th><th scope="col">操作</th></tr></thead>
-        <tbody>{rows.map(row => <tr key={row.machine_ref}><td>{row.business_code} · {row.label}</td><td><PermissionSelect value={row.skill_level} choices={levels} label={'技能等级 ' + row.business_code} disabled={editLocked} onChange={value => edit(row.machine_ref, 'skill_level', value)} /></td>
-          <td><PermissionSelect value={row.is_primary} choices={primaries} label={'主操设备 ' + row.business_code} disabled={editLocked} onChange={value => edit(row.machine_ref, 'is_primary', value)} /></td>
-          <td><Button disabled={editLocked} onClick={() => toggle([row], false)}>解除关联</Button></td></tr>)}</tbody></table>
-        {!rows.length && <p className="muted">尚未设置可操作设备。</p>}
-      </div>
-      {preview && !done && <section className="wb-permission-preview" aria-label="设备关联变更预检"><h3>本次变更</h3>
-        {changed.length ? <ul>{changed.map(row => <li key={row.entity_ref}><strong>{({ new: '新增关联', delete: '解除关联', update: '修改关联' })[row.result]}</strong>：{row.business_code} · {row.label}
-          {row.result === 'update' && Object.entries(row.changes).map(([key, pair]) => <span key={key}>；{key === 'skill_level' ? '技能等级' : '主操设备'}：{display(key, pair.before)} → {display(key, pair.after)}</span>)}</li>)}</ul> : <p>设备关联没有变化。</p>}
-        <p className="muted">保存后，新的资源分配按这份设备关联判断；已保存的计划和报工记录保留。</p></section>}
-      <ErrorBox error={shownError} /><Feedback command={command} onReplay={replay} settlement={settlement} />
-      {!done && (shownError || command.error || stale) && <Button icon="refresh-cw" disabled={disabled || lifecycle.retired} onClick={reload}>{WorkbenchTerms.refresh_latest}</Button>}
-      {review && !done && !lifecycle.retired && <div role="status"><p>已读到最新设备关联（共 {review.relationships.machine_permissions.length} 台），采用后将按设备合并您的增删改动并服从最新解除记录。</p>
-        <Button icon="check" disabled={disabled || lifecycle.inactive} onClick={acceptReview}>采用最新资料并保留编辑</Button></div>}
-      {done && <SavedResult settlement={settlement} subject="人员资料" />}
+  const changed = preview ? preview.rows.filter((row) => row.result !== 'unchanged') : [];
+  const anyShown =
+    !filter ||
+    groups.some((group) =>
+      group.machines.some((machine) => (machine.business_code + ' ' + machine.label).toLowerCase().includes(filter)),
+    );
+  return (
+    <div className="wb-machine-permissions-host">
+      <Modal
+        title={'可操作设备 · ' + current.business_code + ' · ' + current.label}
+        icon="machine"
+        onClose={close}
+        guardOwner={owner}
+        locked={command.busy || busy || settlement.loading}
+        footer={
+          <>
+            <Button onClick={close} disabled={command.busy || busy || settlement.loading}>
+              {done || lifecycle.inactive ? '关闭' : '取消'}
+            </Button>
+            {!done &&
+              (command.unconfirmed ? (
+                <Button icon="refresh-cw" className="btn primary" busy={disabled} onClick={replay}>
+                  重试核对上次结果
+                </Button>
+              ) : preview && !lifecycle.inactive ? (
+                <Button
+                  icon="check"
+                  className="btn primary"
+                  reason={reason}
+                  busy={disabled}
+                  onClick={confirmPermissions}
+                >
+                  确认保存设备关联
+                </Button>
+              ) : (
+                <Button
+                  icon="check"
+                  className="btn primary"
+                  reason={reason}
+                  busy={disabled}
+                  disabled={lifecycle.inactive}
+                  onClick={inspect}
+                >
+                  预览变更
+                </Button>
+              ))}
+          </>
+        }
+      >
+        <div className="modal-b scroll wb-machine-permissions">
+          <p>
+            可操作设备决定这个人能分配到哪些设备。下面按工种列出全部设备，勾选就是可以操作，一台设备能做几个工种就在几个组里出现。工种技能在人员资料中单独维护；标成主操的设备会优先安排这个人，一个人可以有多台主操设备。
+          </p>
+          {!done && (
+            <div className="toolbar">
+              <label className="search">
+                <span className="ic">
+                  <Icon name="search" />
+                </span>
+                <input
+                  type="search"
+                  aria-label="筛选设备"
+                  placeholder="设备编号、名称"
+                  value={search}
+                  disabled={editLocked}
+                  onChange={(event) => setSearch(event.target.value)}
+                />
+              </label>
+              {filter && (
+                <span className="muted">只显示编号或名称含“{search.trim()}”的设备；没显示的设备勾选不变。</span>
+              )}
+            </div>
+          )}
+          <ErrorBox error={read.error} />
+          {read.error && !done && (
+            <Button icon="refresh-cw" disabled={disabled} onClick={read.reload}>
+              刷新设备列表
+            </Button>
+          )}
+          {read.loading && <p role="status">正在读取全部设备…</p>}
+          {!done &&
+            groups.map((group) => (
+              <MachineGroup
+                key={group.key}
+                group={group}
+                filter={filter}
+                selectedRefs={draft.selected}
+                disabled={editLocked}
+                onToggle={toggle}
+              />
+            ))}
+          {!done && read.result && !groups.length && <p className="muted">还没有登记设备。</p>}
+          {!done && groups.length > 0 && !anyShown && <p className="muted">没有符合筛选条件的设备。</p>}
+          <div className="wb-table-frame">
+            <table className="wb-table">
+              <caption>全部可操作设备（{rows.length} 台）</caption>
+              <thead>
+                <tr>
+                  <th scope="col">设备</th>
+                  <th scope="col">技能等级</th>
+                  <th scope="col">主操设备</th>
+                  <th scope="col">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((row) => (
+                  <tr key={row.machine_ref}>
+                    <td>
+                      {row.business_code} · {row.label}
+                    </td>
+                    <td>
+                      <PermissionSelect
+                        value={row.skill_level}
+                        choices={levels}
+                        label={'技能等级 ' + row.business_code}
+                        disabled={editLocked}
+                        onChange={(value) => edit(row.machine_ref, 'skill_level', value)}
+                      />
+                    </td>
+                    <td>
+                      <PermissionSelect
+                        value={row.is_primary}
+                        choices={primaries}
+                        label={'主操设备 ' + row.business_code}
+                        disabled={editLocked}
+                        onChange={(value) => edit(row.machine_ref, 'is_primary', value)}
+                      />
+                    </td>
+                    <td>
+                      <Button disabled={editLocked} onClick={() => toggle([row], false)}>
+                        解除关联
+                      </Button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {!rows.length && <p className="muted">尚未设置可操作设备。</p>}
+          </div>
+          {preview && !done && (
+            <section className="wb-permission-preview" aria-label="设备关联变更预检">
+              <h3>本次变更</h3>
+              {changed.length ? (
+                <ul>
+                  {changed.map((row) => (
+                    <li key={row.entity_ref}>
+                      <strong>{{ new: '新增关联', delete: '解除关联', update: '修改关联' }[row.result]}</strong>：
+                      {row.business_code} · {row.label}
+                      {row.result === 'update' &&
+                        Object.entries(row.changes).map(([key, pair]) => (
+                          <span key={key}>
+                            ；{key === 'skill_level' ? '技能等级' : '主操设备'}：{display(key, pair.before)} →{' '}
+                            {display(key, pair.after)}
+                          </span>
+                        ))}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p>设备关联没有变化。</p>
+              )}
+              <p className="muted">保存后，新的资源分配按这份设备关联判断；已保存的计划和报工记录保留。</p>
+            </section>
+          )}
+          <ErrorBox error={shownError} />
+          <Feedback command={command} onReplay={replay} settlement={settlement} />
+          {!done && (shownError || command.error || stale) && (
+            <Button icon="refresh-cw" disabled={disabled || lifecycle.retired} onClick={reload}>
+              {WorkbenchTerms.refresh_latest}
+            </Button>
+          )}
+          {review && !done && !lifecycle.retired && (
+            <div role="status">
+              <p>
+                已读到最新设备关联（共 {review.relationships.machine_permissions.length}{' '}
+                台），采用后将按设备合并您的增删改动并服从最新解除记录。
+              </p>
+              <Button icon="check" disabled={disabled || lifecycle.inactive} onClick={acceptReview}>
+                采用最新资料并保留编辑
+              </Button>
+            </div>
+          )}
+          {done && <SavedResult settlement={settlement} subject="人员资料" />}
+        </div>
+      </Modal>
     </div>
-  </Modal></div>;
+  );
 }
 
-const authorizedRefs = operators => new Set(operators.filter(row => row.authorization !== null).map(row => row.operator_ref));
-const sameSet = (a, b) => a.size === b.size && Array.from(a).every(item => b.has(item));
+const authorizedRefs = (operators) =>
+  new Set(operators.filter((row) => row.authorization !== null).map((row) => row.operator_ref));
+const sameSet = (a, b) => a.size === b.size && Array.from(a).every((item) => b.has(item));
 // 设备侧三方合并：远端已解除的授权绝不复活，远端新授权的人员保留不误删；已不在最新候选中的本地新增给出冲突提示。
 function mergeOperatorSelection(localSet, prevOperators, freshOperators) {
   const prevAuth = authorizedRefs(prevOperators);
   const freshAuth = authorizedRefs(freshOperators);
-  const freshByRef = new Map(freshOperators.map(row => [row.operator_ref, row]));
-  const prevByRef = new Map(prevOperators.map(row => [row.operator_ref, row]));
-  const merged = new Set(), conflicts = [];
+  const freshByRef = new Map(freshOperators.map((row) => [row.operator_ref, row]));
+  const prevByRef = new Map(prevOperators.map((row) => [row.operator_ref, row]));
+  const merged = new Set(),
+    conflicts = [];
   for (const row of freshOperators) {
     const ref = row.operator_ref;
     if (freshAuth.has(ref)) {
@@ -281,25 +517,52 @@ function mergeOperatorSelection(localSet, prevOperators, freshOperators) {
   for (const ref of localSet) {
     if (freshByRef.has(ref) || prevAuth.has(ref)) continue;
     const prev = prevByRef.get(ref);
-    conflicts.push((prev ? prev.business_code + ' ' + prev.label : '所选人员') + ' 已不在最新可选人员中，已取消本次新增');
+    conflicts.push(
+      (prev ? prev.business_code + ' ' + prev.label : '所选人员') + ' 已不在最新可选人员中，已取消本次新增',
+    );
   }
   return { selected: merged, notice: reconcileNotice({ conflicts }) };
 }
 // 按原状态分组展示人员；全选/取消只作用于本组当前显示的人员，筛掉的人员勾选不变。
 function OperatorGroup({ title, operators, filter, selectedRefs, disabled, onToggle }) {
-  const shown = filter ? operators.filter(row => (row.business_code + ' ' + row.label).toLowerCase().includes(filter)) : operators;
+  const shown = filter
+    ? operators.filter((row) => (row.business_code + ' ' + row.label).toLowerCase().includes(filter))
+    : operators;
   if (!shown.length) return null;
-  const chosen = operators.filter(row => selectedRefs.has(row.operator_ref)).length;
-  const all = shown.every(row => selectedRefs.has(row.operator_ref));
-  return <fieldset className="wb-permission-group"><legend>{title}（已选 {chosen} / 共 {operators.length} 人）</legend>
-    <Button disabled={disabled} onClick={() => onToggle(shown, !all)}>{all ? '取消本组显示的人员' : '全选本组显示的人员'}</Button>
-    <div className="chipline">{shown.map(row => <label className="chip wb-chip-wrap" key={row.operator_ref}>
-      <input type="checkbox" aria-label={'可操作人员 ' + row.business_code} checked={selectedRefs.has(row.operator_ref)} disabled={disabled}
-        onChange={event => onToggle([row], event.target.checked)} />{row.business_code} · {row.label}
-      {row.authorization && <span className="muted">（{display('skill_level', row.authorization.skill_level)}{row.authorization.is_primary === 'yes' ? ' · 主操' : ''}）</span>}
-      {row.status !== 'active' && <Status kind="operator" entity={row} />}
-      {!row.qualified && <span className="muted">（工种资格不匹配，排产不算这条授权）</span>}</label>)}</div>
-  </fieldset>;
+  const chosen = operators.filter((row) => selectedRefs.has(row.operator_ref)).length;
+  const all = shown.every((row) => selectedRefs.has(row.operator_ref));
+  return (
+    <fieldset className="wb-permission-group">
+      <legend>
+        {title}（已选 {chosen} / 共 {operators.length} 人）
+      </legend>
+      <Button disabled={disabled} onClick={() => onToggle(shown, !all)}>
+        {all ? '取消本组显示的人员' : '全选本组显示的人员'}
+      </Button>
+      <div className="chipline">
+        {shown.map((row) => (
+          <label className="chip wb-chip-wrap" key={row.operator_ref}>
+            <input
+              type="checkbox"
+              aria-label={'可操作人员 ' + row.business_code}
+              checked={selectedRefs.has(row.operator_ref)}
+              disabled={disabled}
+              onChange={(event) => onToggle([row], event.target.checked)}
+            />
+            {row.business_code} · {row.label}
+            {row.authorization && (
+              <span className="muted">
+                （{display('skill_level', row.authorization.skill_level)}
+                {row.authorization.is_primary === 'yes' ? ' · 主操' : ''}）
+              </span>
+            )}
+            {row.status !== 'active' && <Status kind="operator" entity={row} />}
+            {!row.qualified && <span className="muted">（工种资格不匹配，排产不算这条授权）</span>}
+          </label>
+        ))}
+      </div>
+    </fieldset>
+  );
 }
 // 设备详情反向勾选人员：开窗自读该设备的全部现有授权人员（含停用、技能不匹配）与启用且合格的可新增候选，
 // 写票与列表同出一次读取；提交整份人员清单，已有人员保留原技能等级与主操，新勾人员按普通、非主操新增。
@@ -317,32 +580,41 @@ function MachineOperatorPermissions({ entity, command, onClose, settlement, Feed
     intent: command,
     guardOwner: guardId,
     getSubject: () => entity.ref,
-    tokenOf: value => value.write_context.write_token
+    tokenOf: (value) => value.write_context.write_token,
   });
   const reread = useGuardedRun({ intent: command, guardOwner: guardId, getSubject: () => entity.ref });
-  const autoSeq = React.useRef(0), autoController = React.useRef(null);
+  const autoSeq = React.useRef(0),
+    autoController = React.useRef(null);
   function cancelAutoRead() {
     autoSeq.current += 1;
-    if (autoController.current) { autoController.current.abort(); autoController.current = null; }
+    if (autoController.current) {
+      autoController.current.abort();
+      autoController.current = null;
+    }
   }
   function readInitial() {
     cancelAutoRead();
-    const seq = autoSeq.current, controller = new AbortController();
+    const seq = autoSeq.current,
+      controller = new AbortController();
     autoController.current = controller;
     setAutoRead({ loading: true, error: null });
-    api.operatorPermissions(entity.ref, controller.signal).then(latest => {
-      if (autoSeq.current !== seq) return;
-      autoController.current = null;
-      basis.publish(latest);
-      setBase(latest);
-      setSelected(authorizedRefs(latest.data.operators));
-      setAutoRead({ loading: false, error: null });
-    }, problem => {
-      if (autoSeq.current !== seq) return;
-      autoController.current = null;
-      if (isEntityNotFound(problem)) lifecycle.retire(); else basis.fail();
-      setAutoRead({ loading: false, error: problem });
-    });
+    api.operatorPermissions(entity.ref, controller.signal).then(
+      (latest) => {
+        if (autoSeq.current !== seq) return;
+        autoController.current = null;
+        basis.publish(latest);
+        setBase(latest);
+        setSelected(authorizedRefs(latest.data.operators));
+        setAutoRead({ loading: false, error: null });
+      },
+      (problem) => {
+        if (autoSeq.current !== seq) return;
+        autoController.current = null;
+        if (isEntityNotFound(problem)) lifecycle.retire();
+        else basis.fail();
+        setAutoRead({ loading: false, error: problem });
+      },
+    );
   }
   React.useEffect(() => {
     readInitial();
@@ -351,45 +623,68 @@ function MachineOperatorPermissions({ entity, command, onClose, settlement, Feed
   const data = base && base.data;
   const operators = data ? data.operators : [];
   const originalRefs = React.useMemo(() => authorizedRefs(operators), [operators]);
-  const { existingOperators, candidateOperators } = React.useMemo(() => ({
-    existingOperators: operators.filter(row => row.authorization !== null),
-    candidateOperators: operators.filter(row => row.authorization === null)
-  }), [operators]);
+  const { existingOperators, candidateOperators } = React.useMemo(
+    () => ({
+      existingOperators: operators.filter((row) => row.authorization !== null),
+      candidateOperators: operators.filter((row) => row.authorization === null),
+    }),
+    [operators],
+  );
   const preview = previewSession.value;
   const busy = autoRead.loading || previewSession.loading || reread.loading;
-  const done = command.phase === 'done', disabled = busy || command.busy || done;
+  const done = command.phase === 'done',
+    disabled = busy || command.busy || done;
   const editLocked = disabled || Boolean(command.unconfirmed) || lifecycle.inactive || !data;
   const filter = search.trim().toLowerCase();
   const shownError = error || previewSession.error || autoRead.error;
-  const review = !autoRead.loading && !reread.loading && !basis.loadFailed && basis.current !== null && basis.current !== base ? basis.current : null;
-  const stale = Boolean(data && !basis.usable(data.write_context.write_token)) || (!lifecycle.retired && C.stale(shownError));
-  const reason = lifecycle.retired ? '当前设备已删除或不存在，请关闭。'
-    : !data || basis.loadFailed ? '最新人员关联尚未读取成功，请再次刷新或取消关闭。'
-      : review ? '已读取最新人员关联，请先采用最新资料后再预检。'
-        : stale ? '设备人员关联已变化，请先刷新最新资料核对后再预检。'
+  const review =
+    !autoRead.loading && !reread.loading && !basis.loadFailed && basis.current !== null && basis.current !== base
+      ? basis.current
+      : null;
+  const stale =
+    Boolean(data && !basis.usable(data.write_context.write_token)) || (!lifecycle.retired && C.stale(shownError));
+  const reason = lifecycle.retired
+    ? '当前设备已删除或不存在，请关闭。'
+    : !data || basis.loadFailed
+      ? '最新人员关联尚未读取成功，请再次刷新或取消关闭。'
+      : review
+        ? '已读取最新人员关联，请先采用最新资料后再预检。'
+        : stale
+          ? '设备人员关联已变化，请先刷新最新资料核对后再预检。'
           : '';
   const selectedList = React.useMemo(() => Array.from(selected).sort(), [selected]);
   const dirty = React.useMemo(() => Boolean(data) && !sameSet(selected, originalRefs), [data, selected, originalRefs]);
   const owner = WorkbenchGuards.useDirtyGuard({
     owner: guardId,
     dirty: lifecycle.guardDirty(dirty, { done, busy: command.busy, unconfirmed: command.unconfirmed }),
-    message: '可操作人员有尚未保存的修改或待核对提交。'
+    message: '可操作人员有尚未保存的修改或待核对提交。',
   });
   async function close(detail) {
-    if (disabled && !done || settlement.loading) return;
-    if (!(detail && detail.guardConfirmed === true && detail.guardOwner === owner) && !await WorkbenchGuards.confirmLeave({ owner })) return;
+    if ((disabled && !done) || settlement.loading) return;
+    if (
+      !(detail && detail.guardConfirmed === true && detail.guardOwner === owner) &&
+      !(await WorkbenchGuards.confirmLeave({ owner }))
+    )
+      return;
     cancelAutoRead();
     previewSession.cancel();
     if (command.unconfirmed) command.abandon();
     onClose();
   }
-  function resetCommand() { if (command.phase !== 'idle' && !command.busy) command.reset(); }
+  function resetCommand() {
+    if (command.phase !== 'idle' && !command.busy) command.reset();
+  }
   function toggle(rows, checked) {
     const next = new Set(selected);
     let mutated = false;
     for (const row of rows) {
-      if (checked && !next.has(row.operator_ref)) { next.add(row.operator_ref); mutated = true; }
-      else if (!checked && next.has(row.operator_ref)) { next.delete(row.operator_ref); mutated = true; }
+      if (checked && !next.has(row.operator_ref)) {
+        next.add(row.operator_ref);
+        mutated = true;
+      } else if (!checked && next.has(row.operator_ref)) {
+        next.delete(row.operator_ref);
+        mutated = true;
+      }
     }
     if (!mutated) return;
     if (!command.stale) resetCommand();
@@ -400,25 +695,30 @@ function MachineOperatorPermissions({ entity, command, onClose, settlement, Feed
   async function reload() {
     if (disabled || lifecycle.retired) return;
     await reread.run(
-      signal => {
-        cancelAutoRead(); setAutoRead({ loading: false, error: null });
-        setError(null); previewSession.clearError();
+      (signal) => {
+        cancelAutoRead();
+        setAutoRead({ loading: false, error: null });
+        setError(null);
+        previewSession.clearError();
         return api.operatorPermissions(entity.ref, signal);
       },
       {
-        onCommit: latest => {
+        onCommit: (latest) => {
           basis.publish(latest);
-          if (!base) { setBase(latest); setSelected(authorizedRefs(latest.data.operators)); }
+          if (!base) {
+            setBase(latest);
+            setSelected(authorizedRefs(latest.data.operators));
+          }
           previewSession.clear();
         },
-        onError: problem => {
+        onError: (problem) => {
           if (isEntityNotFound(problem)) {
             lifecycle.retire();
             if (!command.isUnconfirmed()) previewSession.clear();
           } else basis.fail();
           setError(problem);
-        }
-      }
+        },
+      },
     );
   }
   function acceptReview() {
@@ -434,54 +734,162 @@ function MachineOperatorPermissions({ entity, command, onClose, settlement, Feed
     if (disabled || reason || lifecycle.inactive || !data) return;
     const token = data.write_context.write_token;
     await previewSession.run(
-      signal => {
+      (signal) => {
         setError(null);
         return api.operatorPermissionsPreview(entity.ref, { operator_refs: selectedList, write_token: token }, signal);
       },
-      { onError: problem => rejectSent(command.ledger, token, problem) }
+      { onError: (problem) => rejectSent(command.ledger, token, problem) },
     );
   }
   async function replay() {
     if (disabled || !command.unconfirmed) return;
-    setError(null); previewSession.clearError();
+    setError(null);
+    previewSession.clearError();
     await command.replay();
   }
   function confirmPermissions() {
     if (disabled || reason || lifecycle.inactive || !preview) return;
-    setError(null); previewSession.clearError();
-    command.submit('machine', 'operator_permissions', entity.ref, preview.write_context, { preview_ref: preview.preview_ref });
+    setError(null);
+    previewSession.clearError();
+    command.submit('machine', 'operator_permissions', entity.ref, preview.write_context, {
+      preview_ref: preview.preview_ref,
+    });
   }
-  const changed = preview ? preview.rows.filter(row => row.result !== 'unchanged') : [];
-  const anyShown = !filter || operators.some(row => (row.business_code + ' ' + row.label).toLowerCase().includes(filter));
-  return <div className="wb-machine-permissions-host"><Modal title={'可操作人员 · ' + entity.business_code + ' · ' + entity.label} icon="users" onClose={close} guardOwner={owner} locked={command.busy || busy || settlement.loading}
-    footer={<><Button onClick={close} disabled={command.busy || busy || settlement.loading}>{done || lifecycle.inactive ? '关闭' : '取消'}</Button>
-      {!done && (command.unconfirmed ? <Button icon="refresh-cw" className="btn primary" busy={disabled} onClick={replay}>重试核对上次结果</Button>
-        : preview && !lifecycle.inactive ? <Button icon="check" className="btn primary" reason={reason} busy={disabled} onClick={confirmPermissions}>确认保存人员关联</Button>
-          : <Button icon="check" className="btn primary" reason={reason} busy={disabled} disabled={lifecycle.inactive} onClick={inspect}>预览变更</Button>)}</>}>
-    <div className="modal-b scroll wb-machine-permissions">
-      <p>勾选可操作这台设备的人员。已有授权人员（含请假、停用或技能不匹配）保留原有技能等级与主操标记；新勾选的人员按普通、非主操新增；取消勾选即解除授权。</p>
-      {!done && <div className="toolbar">
-        <label className="search"><span className="ic"><Icon name="search" /></span><input type="search" aria-label="筛选人员" placeholder="工号、姓名" value={search} disabled={editLocked} onChange={event => setSearch(event.target.value)} /></label>
-        {filter && <span className="muted">只显示工号或姓名含“{search.trim()}”的人员；没显示的人员勾选不变。</span>}
-      </div>}
-      {autoRead.loading && <p role="status">正在读取可操作人员…</p>}
-      {!done && data && <>
-        <OperatorGroup title="当前已授权人员" operators={existingOperators} filter={filter} selectedRefs={selected} disabled={editLocked} onToggle={toggle} />
-        <OperatorGroup title="可新增的在岗合格人员" operators={candidateOperators} filter={filter} selectedRefs={selected} disabled={editLocked} onToggle={toggle} />
-        {!operators.length && <p className="muted">当前没有已授权人员，也没有符合本设备工种的在岗候选人员。</p>}
-        {operators.length > 0 && !anyShown && <p className="muted">没有符合筛选条件的人员。</p>}
-      </>}
-      {preview && !done && <section className="wb-permission-preview" aria-label="人员关联变更预检"><h3>本次变更</h3>
-        {changed.length ? <ul>{changed.map(row => <li key={row.entity_ref}><strong>{({ new: '新增关联', delete: '解除关联' })[row.result]}</strong>：{row.business_code} · {row.label}
-          {row.result === 'new' && <span className="muted">（按普通、非主操新增）</span>}</li>)}</ul> : <p>人员关联没有变化。</p>}
-        <p className="muted">保存后，新的资源分配按这份人员关联判断；已保存的计划和报工记录保留。</p></section>}
-      <ErrorBox error={shownError} /><Feedback command={command} onReplay={replay} settlement={settlement} />
-      {!done && (shownError || command.error || stale) && <Button icon="refresh-cw" disabled={disabled || lifecycle.retired} onClick={reload}>{WorkbenchTerms.refresh_latest}</Button>}
-      {review && !done && !lifecycle.retired && <div role="status"><p>已读到最新人员关联（共 {authorizedRefs(review.data.operators).size} 人已授权），采用后将合并您的勾选改动并服从最新解除记录。</p>
-        <Button icon="check" disabled={disabled || lifecycle.inactive} onClick={acceptReview}>采用最新资料并保留编辑</Button></div>}
-      {done && <SavedResult settlement={settlement} subject="设备资料" />}
+  const changed = preview ? preview.rows.filter((row) => row.result !== 'unchanged') : [];
+  const anyShown =
+    !filter || operators.some((row) => (row.business_code + ' ' + row.label).toLowerCase().includes(filter));
+  return (
+    <div className="wb-machine-permissions-host">
+      <Modal
+        title={'可操作人员 · ' + entity.business_code + ' · ' + entity.label}
+        icon="users"
+        onClose={close}
+        guardOwner={owner}
+        locked={command.busy || busy || settlement.loading}
+        footer={
+          <>
+            <Button onClick={close} disabled={command.busy || busy || settlement.loading}>
+              {done || lifecycle.inactive ? '关闭' : '取消'}
+            </Button>
+            {!done &&
+              (command.unconfirmed ? (
+                <Button icon="refresh-cw" className="btn primary" busy={disabled} onClick={replay}>
+                  重试核对上次结果
+                </Button>
+              ) : preview && !lifecycle.inactive ? (
+                <Button
+                  icon="check"
+                  className="btn primary"
+                  reason={reason}
+                  busy={disabled}
+                  onClick={confirmPermissions}
+                >
+                  确认保存人员关联
+                </Button>
+              ) : (
+                <Button
+                  icon="check"
+                  className="btn primary"
+                  reason={reason}
+                  busy={disabled}
+                  disabled={lifecycle.inactive}
+                  onClick={inspect}
+                >
+                  预览变更
+                </Button>
+              ))}
+          </>
+        }
+      >
+        <div className="modal-b scroll wb-machine-permissions">
+          <p>
+            勾选可操作这台设备的人员。已有授权人员（含请假、停用或技能不匹配）保留原有技能等级与主操标记；新勾选的人员按普通、非主操新增；取消勾选即解除授权。
+          </p>
+          {!done && (
+            <div className="toolbar">
+              <label className="search">
+                <span className="ic">
+                  <Icon name="search" />
+                </span>
+                <input
+                  type="search"
+                  aria-label="筛选人员"
+                  placeholder="工号、姓名"
+                  value={search}
+                  disabled={editLocked}
+                  onChange={(event) => setSearch(event.target.value)}
+                />
+              </label>
+              {filter && (
+                <span className="muted">只显示工号或姓名含“{search.trim()}”的人员；没显示的人员勾选不变。</span>
+              )}
+            </div>
+          )}
+          {autoRead.loading && <p role="status">正在读取可操作人员…</p>}
+          {!done && data && (
+            <>
+              <OperatorGroup
+                title="当前已授权人员"
+                operators={existingOperators}
+                filter={filter}
+                selectedRefs={selected}
+                disabled={editLocked}
+                onToggle={toggle}
+              />
+              <OperatorGroup
+                title="可新增的在岗合格人员"
+                operators={candidateOperators}
+                filter={filter}
+                selectedRefs={selected}
+                disabled={editLocked}
+                onToggle={toggle}
+              />
+              {!operators.length && <p className="muted">当前没有已授权人员，也没有符合本设备工种的在岗候选人员。</p>}
+              {operators.length > 0 && !anyShown && <p className="muted">没有符合筛选条件的人员。</p>}
+            </>
+          )}
+          {preview && !done && (
+            <section className="wb-permission-preview" aria-label="人员关联变更预检">
+              <h3>本次变更</h3>
+              {changed.length ? (
+                <ul>
+                  {changed.map((row) => (
+                    <li key={row.entity_ref}>
+                      <strong>{{ new: '新增关联', delete: '解除关联' }[row.result]}</strong>：{row.business_code} ·{' '}
+                      {row.label}
+                      {row.result === 'new' && <span className="muted">（按普通、非主操新增）</span>}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p>人员关联没有变化。</p>
+              )}
+              <p className="muted">保存后，新的资源分配按这份人员关联判断；已保存的计划和报工记录保留。</p>
+            </section>
+          )}
+          <ErrorBox error={shownError} />
+          <Feedback command={command} onReplay={replay} settlement={settlement} />
+          {!done && (shownError || command.error || stale) && (
+            <Button icon="refresh-cw" disabled={disabled || lifecycle.retired} onClick={reload}>
+              {WorkbenchTerms.refresh_latest}
+            </Button>
+          )}
+          {review && !done && !lifecycle.retired && (
+            <div role="status">
+              <p>
+                已读到最新人员关联（共 {authorizedRefs(review.data.operators).size}{' '}
+                人已授权），采用后将合并您的勾选改动并服从最新解除记录。
+              </p>
+              <Button icon="check" disabled={disabled || lifecycle.inactive} onClick={acceptReview}>
+                采用最新资料并保留编辑
+              </Button>
+            </div>
+          )}
+          {done && <SavedResult settlement={settlement} subject="设备资料" />}
+        </div>
+      </Modal>
     </div>
-  </Modal></div>;
+  );
 }
 OperatorMachinePermissions.Machine = MachineOperatorPermissions;
 

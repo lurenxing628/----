@@ -8,22 +8,30 @@ import { ref48, failure } from './shared/contract/kit.js';
 // 哪次条目读取还能发起新提交由 DashboardWorkspace 的持有者按它判断。
 function useCommand() {
   const [saved, setSaved] = React.useState(null);
-  const [error, setError] = React.useState(null), [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState(null),
+    [busy, setBusy] = React.useState(false);
   const ledger = useBasisLedger();
   const intentKey = useIntentKey('dashboard');
-  const mounted = React.useRef(false), running = React.useRef(false);
+  const mounted = React.useRef(false),
+    running = React.useRef(false);
   const refreshLock = useRefreshLock(running);
   React.useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; };
+    return () => {
+      mounted.current = false;
+    };
   }, []);
 
   async function dispatch(entry) {
-    running.current = true; setBusy(true); setError(null);
+    running.current = true;
+    setBusy(true);
+    setError(null);
     const { item, action, input } = entry.payload;
     const intent = {
       request_key: entry.requestKey,
-      item_ref: item.item_ref, action, input
+      item_ref: item.item_ref,
+      action,
+      input,
     };
     try {
       const receipt = await C.command(intent, entry.writeToken);
@@ -60,7 +68,8 @@ function useCommand() {
   function finish() {
     if (running.current || !saved) return null;
     const value = saved;
-    setSaved(null); setError(null);
+    setSaved(null);
+    setError(null);
     return value;
   }
 
@@ -69,14 +78,28 @@ function useCommand() {
   }
 
   function abandon() {
-    if (!running.current && !saved) { intentKey.abandon(); setError(null); }
+    if (!running.current && !saved) {
+      intentKey.abandon();
+      setError(null);
+    }
   }
 
   const unconfirmed = intentKey.unconfirmed;
   return {
-    saved, busy, refreshing: refreshLock.refreshing, error, ledger, unconfirmed,
-    isUnconfirmed: intentKey.isUnconfirmed, frozen: intentKey.frozen,
-    runRefresh: refreshLock.runRefresh, submit, replay, abandon, finish, clearRejection
+    saved,
+    busy,
+    refreshing: refreshLock.refreshing,
+    error,
+    ledger,
+    unconfirmed,
+    isUnconfirmed: intentKey.isUnconfirmed,
+    frozen: intentKey.frozen,
+    runRefresh: refreshLock.runRefresh,
+    submit,
+    replay,
+    abandon,
+    finish,
+    clearRejection,
   };
 }
 
@@ -84,9 +107,16 @@ const tabs = { items: '处置清单', analysis: '影响分析', compare: '方案
 
 // 页面状态的键集已由 WorkbenchNavigation.admit 按受控导航声明准入，这里只读取并核对取值。
 function context(value) {
-  const q = C.scope(value.scope === undefined ? {} : value.scope), tab = value.tab === undefined ? 'items' : value.tab;
-  const selected = value.item_ref === undefined ? null : value.item_ref, historyPage = value.history_page === undefined ? 1 : value.history_page;
-  C.check(Object.prototype.hasOwnProperty.call(tabs, tab) && (selected === null || ref48(selected)) && Number.isSafeInteger(historyPage) && historyPage > 0);
+  const q = C.scope(value.scope === undefined ? {} : value.scope),
+    tab = value.tab === undefined ? 'items' : value.tab;
+  const selected = value.item_ref === undefined ? null : value.item_ref,
+    historyPage = value.history_page === undefined ? 1 : value.history_page;
+  C.check(
+    Object.prototype.hasOwnProperty.call(tabs, tab) &&
+      (selected === null || ref48(selected)) &&
+      Number.isSafeInteger(historyPage) &&
+      historyPage > 0,
+  );
   return { q, tab, selected, historyPage };
 }
 

@@ -1,21 +1,34 @@
 const unknown = '未知';
 const notApplicable = '不适用';
-const empty = value => value === null || value === undefined || value === '';
-const pad = value => String(value).padStart(2, '0');
+const empty = (value) => value === null || value === undefined || value === '';
+const pad = (value) => String(value).padStart(2, '0');
 const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000;
 const HOURS_UNIT = ' 小时';
 
-function invalid(kind) { throw new TypeError('无法显示：' + kind + '格式不正确。'); }
+function invalid(kind) {
+  throw new TypeError('无法显示：' + kind + '格式不正确。');
+}
 
 function parts(value, dateOnly) {
   if (typeof value !== 'string') return invalid('日期时间');
   const match = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?)?$/.exec(value);
-  if (!match || match[0] !== value || !dateOnly && match[4] === undefined) return invalid('日期时间');
-  const year = Number(match[1]), month = Number(match[2]), day = Number(match[3]);
+  if (!match || match[0] !== value || (!dateOnly && match[4] === undefined)) return invalid('日期时间');
+  const year = Number(match[1]),
+    month = Number(match[2]),
+    day = Number(match[3]);
   const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
   const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-  if (year < 1 || month < 1 || month > 12 || day < 1 || day > days[month - 1] ||
-      Number(match[4] || 0) > 23 || Number(match[5] || 0) > 59 || Number(match[6] || 0) > 59) return invalid('日期时间');
+  if (
+    year < 1 ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > days[month - 1] ||
+    Number(match[4] || 0) > 23 ||
+    Number(match[5] || 0) > 59 ||
+    Number(match[6] || 0) > 59
+  )
+    return invalid('日期时间');
   return match;
 }
 
@@ -24,8 +37,18 @@ function dateTime(value, { seconds = false, fractions = false } = {}) {
   if (typeof seconds !== 'boolean' || typeof fractions !== 'boolean') return invalid('日期时间选项');
   const p = parts(value, false);
   const fraction = fractions && p[7] && /[1-9]/.test(p[7]) ? '.' + p[7] : '';
-  return p[1] + '-' + p[2] + '-' + p[3] + ' ' + p[4] + ':' + p[5]
-    + (seconds || fraction ? ':' + (p[6] || '00') + fraction : '');
+  return (
+    p[1] +
+    '-' +
+    p[2] +
+    '-' +
+    p[3] +
+    ' ' +
+    p[4] +
+    ':' +
+    p[5] +
+    (seconds || fraction ? ':' + (p[6] || '00') + fraction : '')
+  );
 }
 
 // Compact labels only change display. Query values retain their seconds and fractions.
@@ -45,10 +68,16 @@ function dateTimeWithTitle(value) {
 
 function compactRangeFromExact(start, end, exactFirst, exactLast) {
   if (empty(start) || empty(end)) {
-    return (empty(start) ? unknown : exactFirst.slice(0, 16)) + ' 至 ' + (empty(end) ? unknown : exactLast.slice(0, 16));
+    return (
+      (empty(start) ? unknown : exactFirst.slice(0, 16)) + ' 至 ' + (empty(end) ? unknown : exactLast.slice(0, 16))
+    );
   }
-  let first = exactFirst.slice(0, 16), last = exactLast.slice(0, 16);
-  if (first === last && exactFirst !== exactLast) { first = exactFirst; last = exactLast; }
+  let first = exactFirst.slice(0, 16),
+    last = exactLast.slice(0, 16);
+  if (first === last && exactFirst !== exactLast) {
+    first = exactFirst;
+    last = exactLast;
+  }
   const sameYear = first.slice(0, 4) === last.slice(0, 4);
   const sameDate = first.slice(0, 10) === last.slice(0, 10);
   return (sameYear ? first.slice(5) : first) + ' 至 ' + (sameDate ? last.slice(11) : sameYear ? last.slice(5) : last);
@@ -95,8 +124,18 @@ function instant(value, { seconds = false } = {}) {
   const beijing = new Date(point.getTime() + BEIJING_OFFSET_MS);
   const year = beijing.getUTCFullYear();
   if (year < 1 || year > 9999) return invalid('时刻');
-  return String(year).padStart(4, '0') + '-' + pad(beijing.getUTCMonth() + 1) + '-' + pad(beijing.getUTCDate()) + ' ' +
-    pad(beijing.getUTCHours()) + ':' + pad(beijing.getUTCMinutes()) + (seconds ? ':' + pad(beijing.getUTCSeconds()) : '');
+  return (
+    String(year).padStart(4, '0') +
+    '-' +
+    pad(beijing.getUTCMonth() + 1) +
+    '-' +
+    pad(beijing.getUTCDate()) +
+    ' ' +
+    pad(beijing.getUTCHours()) +
+    ':' +
+    pad(beijing.getUTCMinutes()) +
+    (seconds ? ':' + pad(beijing.getUTCSeconds()) : '')
+  );
 }
 
 // digits: fixed decimals (default 1). trim: drop trailing zeros so "up to `digits` decimals" is possible for
@@ -120,7 +159,11 @@ function formatNumber(value, { digits, trim, exact = false }, percent = false) {
   const key = (percent ? 'percent:' : 'number:') + digits + ':' + trim;
   let formatter = formatters.get(key);
   if (!formatter) {
-    formatter = new Intl.NumberFormat('zh-CN', { ...(percent ? { style: 'percent' } : {}), minimumFractionDigits: trim ? 0 : digits, maximumFractionDigits: digits });
+    formatter = new Intl.NumberFormat('zh-CN', {
+      ...(percent ? { style: 'percent' } : {}),
+      minimumFractionDigits: trim ? 0 : digits,
+      maximumFractionDigits: digits,
+    });
     formatters.set(key, formatter);
   }
   return formatter.format(signedZero(value, digits + (percent ? 2 : 0)));
@@ -138,7 +181,8 @@ function number(value, options) {
 function integerText(value) {
   if (empty(value)) return unknown;
   if (typeof value !== 'string' || !/^(?:0|[1-9]\d*)$/.test(value)) return invalid('整数字符串');
-  const first = value.length % 3 || 3, groups = [value.slice(0, first)];
+  const first = value.length % 3 || 3,
+    groups = [value.slice(0, first)];
   for (let index = first; index < value.length; index += 3) groups.push(value.slice(index, index + 3));
   return groups.join(',');
 }
@@ -152,7 +196,9 @@ function percent(ratio, options) {
 }
 
 // 日历效率（比值）：按万分比录入，百分数保留到两位小数并去掉多余的零，80.25% 与 0.01% 都照原值显示。
-function efficiency(ratio) { return percent(ratio, { digits: 2, trim: true }); }
+function efficiency(ratio) {
+  return percent(ratio, { digits: 2, trim: true });
+}
 
 function hours(value, options) {
   if (empty(value)) return unknown;
@@ -182,7 +228,7 @@ function hoursWithTitle(value, { unit = true } = {}) {
 // 时长写成“X 小时 Y 分钟”（日历可排工时、默认工作时间与时段草稿合计）：先四舍五入到整分钟，整点不写分钟。
 function hoursMinutes(value) {
   const total = Math.round(value * 60);
-  return Math.floor(total / 60) + HOURS_UNIT + (total % 60 ? ' ' + total % 60 + ' 分钟' : '');
+  return Math.floor(total / 60) + HOURS_UNIT + (total % 60 ? ' ' + (total % 60) + ' 分钟' : '');
 }
 
 // 非零量级与差值共用同一舍入判定：有限非零值按目标 digits 舍入为 0 时写“不到 <最小步长>”，避免真实变化显示成 0。
@@ -202,7 +248,10 @@ function magnitude(value, { digits = 1, trim = false } = {}) {
   return magnitudeParts(value, parsed).text;
 }
 
-function directionalDelta(value, { digits = 2, trim = false, positive = '增加', negative = '减少', zero = '持平', unit = '' } = {}) {
+function directionalDelta(
+  value,
+  { digits = 2, trim = false, positive = '增加', negative = '减少', zero = '持平', unit = '' } = {},
+) {
   if (empty(value)) return unknown;
   const parsed = numberOptions({ digits, trim }, '差值');
   if (typeof value !== 'number' || !Number.isFinite(value)) return invalid('差值');
@@ -223,7 +272,9 @@ function signedDelta(value, { digits = 2, trim = false, compact = false } = {}) 
 
 // 当前报工的一项（现场当前与已撤销报工、撤销确认、报表报工记录、校准当前报工、实际甘特色块共用）：用户没填
 // （库里的空值、空串，或没有资源名称）写“未填写”，其余交 formatKnown；零与原文保真，单位由 formatKnown 在有值时拼。
-function currentReportValue(value, formatKnown = String) { return empty(value) ? '未填写' : formatKnown(value); }
+function currentReportValue(value, formatKnown = String) {
+  return empty(value) ? '未填写' : formatKnown(value);
+}
 
 // 报工更正前后的一项，与报工导出 core/services/workbench/report/exports.py::_revision_value 同字：时刻写空格写法并保留秒，
 // 数量、有效工时写原精度、不带单位，没有值写“未知”，其余一项（备注）原样，空串也原样。
@@ -239,7 +290,9 @@ function reportRevisionValue(key, value, { hoursApplicable }) {
 
 // 已是中文的消息列表写成一格，与导出 core/services/workbench/facts/export_cells.py::messages_text 同字：
 // 用“；”连接；核过没有缺项写“无”。
-function issueText(messages) { return messages.length ? messages.join('；') : '无'; }
+function issueText(messages) {
+  return messages.length ? messages.join('；') : '无';
+}
 
 // 资源展示统一为“编码 · 名称”，按完整编码前缀去重，避免 M1 误吞 M10。
 function resourceLabel(code, label) {
@@ -252,6 +305,53 @@ function resourceLabel(code, label) {
   return code + ' · ' + label;
 }
 
-const WorkbenchFormat = Object.freeze({ dateTime, compactDateTime, dateTimeWithTitle, rangeParts, compactRange, rangeWithTitle, date, instant, number, integerText, percent, efficiency, hours, hoursWithTitle, hoursMinutes, magnitude, directionalDelta, signedDelta, currentReportValue, reportRevisionValue, issueText, resourceLabel });
-export { dateTime, compactDateTime, dateTimeWithTitle, rangeParts, compactRange, rangeWithTitle, date, instant, number, integerText, percent, efficiency, hours, hoursWithTitle, hoursMinutes, magnitude, directionalDelta, signedDelta, currentReportValue, reportRevisionValue, issueText, resourceLabel, WorkbenchFormat };
+const WorkbenchFormat = Object.freeze({
+  dateTime,
+  compactDateTime,
+  dateTimeWithTitle,
+  rangeParts,
+  compactRange,
+  rangeWithTitle,
+  date,
+  instant,
+  number,
+  integerText,
+  percent,
+  efficiency,
+  hours,
+  hoursWithTitle,
+  hoursMinutes,
+  magnitude,
+  directionalDelta,
+  signedDelta,
+  currentReportValue,
+  reportRevisionValue,
+  issueText,
+  resourceLabel,
+});
+export {
+  dateTime,
+  compactDateTime,
+  dateTimeWithTitle,
+  rangeParts,
+  compactRange,
+  rangeWithTitle,
+  date,
+  instant,
+  number,
+  integerText,
+  percent,
+  efficiency,
+  hours,
+  hoursWithTitle,
+  hoursMinutes,
+  magnitude,
+  directionalDelta,
+  signedDelta,
+  currentReportValue,
+  reportRevisionValue,
+  issueText,
+  resourceLabel,
+  WorkbenchFormat,
+};
 export default WorkbenchFormat;

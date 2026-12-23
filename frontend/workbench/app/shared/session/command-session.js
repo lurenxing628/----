@@ -42,20 +42,25 @@ function useRefreshLock(runningRef) {
   const [refreshing, setRefreshing] = React.useState(false);
   React.useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; };
+    return () => {
+      mounted.current = false;
+    };
   }, []);
   const isRefreshing = React.useCallback(() => active.current > 0, []);
-  const runRefresh = React.useCallback(async fn => {
-    if (runningRef.current) return undefined;
-    active.current += 1;
-    if (mounted.current) setRefreshing(true);
-    try {
-      return await fn();
-    } finally {
-      active.current -= 1;
-      if (mounted.current && active.current === 0) setRefreshing(false);
-    }
-  }, [runningRef]);
+  const runRefresh = React.useCallback(
+    async (fn) => {
+      if (runningRef.current) return undefined;
+      active.current += 1;
+      if (mounted.current) setRefreshing(true);
+      try {
+        return await fn();
+      } finally {
+        active.current -= 1;
+        if (mounted.current && active.current === 0) setRefreshing(false);
+      }
+    },
+    [runningRef],
+  );
   return { refreshing, isRefreshing, runRefresh };
 }
 
@@ -71,39 +76,44 @@ function useIntentKey(prefix) {
   const [unconfirmed, setUnconfirmed] = React.useState(false);
   React.useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; };
+    return () => {
+      mounted.current = false;
+    };
   }, []);
-  const methods = React.useMemo(() => ({
-    frozen() {
-      return pending.current;
-    },
-    isUnconfirmed() {
-      return unconfirmedRef.current;
-    },
-    acquire(writeToken, payload, meta = null) {
-      if (pending.current && unconfirmedRef.current) return pending.current;
-      const entry = Object.freeze({ requestKey: T.requestKey(prefix), writeToken, payload, meta });
-      pending.current = entry;
-      return entry;
-    },
-    settle(error) {
-      const unknown = Boolean(pending.current && error && !error.confirmedUncommitted);
-      if (!unknown) pending.current = null;
-      unconfirmedRef.current = unknown;
-      if (mounted.current) setUnconfirmed(unknown);
-    },
-    clear() {
-      if (unconfirmedRef.current) return false;
-      pending.current = null;
-      if (mounted.current) setUnconfirmed(false);
-      return true;
-    },
-    abandon() {
-      pending.current = null;
-      unconfirmedRef.current = false;
-      if (mounted.current) setUnconfirmed(false);
-    }
-  }), [prefix]);
+  const methods = React.useMemo(
+    () => ({
+      frozen() {
+        return pending.current;
+      },
+      isUnconfirmed() {
+        return unconfirmedRef.current;
+      },
+      acquire(writeToken, payload, meta = null) {
+        if (pending.current && unconfirmedRef.current) return pending.current;
+        const entry = Object.freeze({ requestKey: T.requestKey(prefix), writeToken, payload, meta });
+        pending.current = entry;
+        return entry;
+      },
+      settle(error) {
+        const unknown = Boolean(pending.current && error && !error.confirmedUncommitted);
+        if (!unknown) pending.current = null;
+        unconfirmedRef.current = unknown;
+        if (mounted.current) setUnconfirmed(unknown);
+      },
+      clear() {
+        if (unconfirmedRef.current) return false;
+        pending.current = null;
+        if (mounted.current) setUnconfirmed(false);
+        return true;
+      },
+      abandon() {
+        pending.current = null;
+        unconfirmedRef.current = false;
+        if (mounted.current) setUnconfirmed(false);
+      },
+    }),
+    [prefix],
+  );
   return React.useMemo(() => ({ ...methods, unconfirmed }), [methods, unconfirmed]);
 }
 
@@ -124,7 +134,9 @@ function useCommand(api) {
   current.current = state;
   React.useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; };
+    return () => {
+      mounted.current = false;
+    };
   }, []);
 
   function update(next) {
@@ -141,7 +153,7 @@ function useCommand(api) {
       const result = await api.command(kind, action, ref, {
         request_key: entry.requestKey,
         write_token: entry.writeToken,
-        input
+        input,
       });
       intentKey.settle(null);
       update({ phase: 'done', intent, result, meta: entry.meta, ...NO_FAILURE });
@@ -150,8 +162,11 @@ function useCommand(api) {
       const confirmed = error.confirmedUncommitted;
       if (C.stale(error) && entry.writeToken) ledger.reject(entry.writeToken);
       update({
-        phase: 'rejected', intent: confirmed ? null : intent, result: null, meta: confirmed ? null : entry.meta,
-        ...commandFailure(error, entry.writeToken, hasCleanTerminalRejection(error))
+        phase: 'rejected',
+        intent: confirmed ? null : intent,
+        result: null,
+        meta: confirmed ? null : entry.meta,
+        ...commandFailure(error, entry.writeToken, hasCleanTerminalRejection(error)),
       });
     } finally {
       running.current = false;
@@ -162,11 +177,7 @@ function useCommand(api) {
     if (running.current || refreshLock.isRefreshing() || ['sending', 'done'].includes(current.current.phase)) return;
     const entry = intentKey.isUnconfirmed()
       ? intentKey.frozen()
-      : intentKey.acquire(
-          context.write_token,
-          { kind, action, ref, input, listCategory },
-          meta
-        );
+      : intentKey.acquire(context.write_token, { kind, action, ref, input, listCategory }, meta);
     await runEntry(entry);
   }
 
@@ -191,7 +202,7 @@ function useCommand(api) {
   // 用户改了输入就清掉已确认未提交的拒绝态；未决提交（unconfirmed）绝不清键；过期拒绝默认保留，刷新或重预检产出新写票时传 includeStale 一并清掉。
   function clearRejection({ includeStale = false } = {}) {
     const cur = current.current;
-    if (cur.phase !== 'rejected' || intentKey.isUnconfirmed() || !includeStale && C.stale(cur.error)) return false;
+    if (cur.phase !== 'rejected' || intentKey.isUnconfirmed() || (!includeStale && C.stale(cur.error))) return false;
     return reset();
   }
 
@@ -213,10 +224,29 @@ function useCommand(api) {
     replay,
     reset,
     abandon,
-    clearRejection
+    clearRejection,
   };
 }
 
-const APSResourceSession = { useCommand, useIntentKey, NO_FAILURE, commandFailure, hasCleanTerminalRejection, isRevokingError, rejectSent, useRefreshLock };
-export { useCommand, useIntentKey, NO_FAILURE, commandFailure, hasCleanTerminalRejection, isRevokingError, rejectSent, useRefreshLock, APSResourceSession };
+const APSResourceSession = {
+  useCommand,
+  useIntentKey,
+  NO_FAILURE,
+  commandFailure,
+  hasCleanTerminalRejection,
+  isRevokingError,
+  rejectSent,
+  useRefreshLock,
+};
+export {
+  useCommand,
+  useIntentKey,
+  NO_FAILURE,
+  commandFailure,
+  hasCleanTerminalRejection,
+  isRevokingError,
+  rejectSent,
+  useRefreshLock,
+  APSResourceSession,
+};
 export default APSResourceSession;

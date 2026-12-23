@@ -1,6 +1,13 @@
 import React from './shared/runtime/react.js';
 import A from './TrialAPI.js';
-import { useIntentKey, isRevokingError, hasCleanTerminalRejection, useRefreshLock, NO_FAILURE, commandFailure } from './shared/session/command-session.js';
+import {
+  useIntentKey,
+  isRevokingError,
+  hasCleanTerminalRejection,
+  useRefreshLock,
+  NO_FAILURE,
+  commandFailure,
+} from './shared/session/command-session.js';
 import { useBasisLedger } from './shared/session/write-basis.js';
 
 // 纯内存态试调命令会话：同步 ref 门闩防连点，同一确认意图内存中同键冻结重放；先确立回执再隔离通知父回调。
@@ -23,7 +30,9 @@ function useCommands(onReceipt, currentTargetKey) {
   activeKey.current = currentTargetKey;
   React.useEffect(() => {
     live.current = true;
-    return () => { live.current = false; };
+    return () => {
+      live.current = false;
+    };
   }, []);
 
   function clearRejection() {
@@ -79,9 +88,19 @@ function useCommands(onReceipt, currentTargetKey) {
 
   const unconfirmed = intentKey.unconfirmed;
   return {
-    busy, refreshing: refreshLock.refreshing, error: failure.error, rejection: failure.rejection, ledger, unconfirmed,
-    isUnconfirmed: intentKey.isUnconfirmed, frozen: intentKey.frozen, runRefresh: refreshLock.runRefresh,
-    execute, replay, abandon, clearRejection
+    busy,
+    refreshing: refreshLock.refreshing,
+    error: failure.error,
+    rejection: failure.rejection,
+    ledger,
+    unconfirmed,
+    isUnconfirmed: intentKey.isUnconfirmed,
+    frozen: intentKey.frozen,
+    runRefresh: refreshLock.runRefresh,
+    execute,
+    replay,
+    abandon,
+    clearRejection,
   };
 }
 

@@ -22,7 +22,7 @@ function useSubjectLifecycle(subjectRef) {
 
   const retire = React.useCallback(() => {
     if (!hasSubject) return;
-    setRecord(prev => {
+    setRecord((prev) => {
       const base = Object.is(prev.ref, targetRef) ? prev.phase : 'active';
       return base === 'subject_retired' ? prev : { ref: targetRef, phase: 'subject_retired' };
     });
@@ -30,7 +30,7 @@ function useSubjectLifecycle(subjectRef) {
 
   const markOutOfScope = React.useCallback(() => {
     if (!hasSubject) return;
-    setRecord(prev => {
+    setRecord((prev) => {
       const base = Object.is(prev.ref, targetRef) ? prev.phase : 'active';
       if (base === 'subject_retired' || base === 'out_of_scope') return prev;
       return { ref: targetRef, phase: 'out_of_scope' };
@@ -40,7 +40,9 @@ function useSubjectLifecycle(subjectRef) {
   // 出域后重新读到主体（回到当前范围）就恢复活跃；已退役的主体不再恢复。
   const markActive = React.useCallback(() => {
     if (!hasSubject) return;
-    setRecord(prev => (Object.is(prev.ref, targetRef) && prev.phase === 'out_of_scope' ? { ref: targetRef, phase: 'active' } : prev));
+    setRecord((prev) =>
+      Object.is(prev.ref, targetRef) && prev.phase === 'out_of_scope' ? { ref: targetRef, phase: 'active' } : prev,
+    );
   }, [hasSubject, targetRef]);
 
   const retired = phase === 'subject_retired';
@@ -49,18 +51,21 @@ function useSubjectLifecycle(subjectRef) {
 
   const guardDirty = React.useCallback(
     (draftDirty, status) => subjectGuardDirty(inactive, draftDirty, status),
-    [inactive]
+    [inactive],
   );
 
-  return React.useMemo(() => ({
-    retired,
-    outOfScope,
-    inactive,
-    retire,
-    markOutOfScope,
-    markActive,
-    guardDirty,
-  }), [retired, outOfScope, inactive, retire, markOutOfScope, markActive, guardDirty]);
+  return React.useMemo(
+    () => ({
+      retired,
+      outOfScope,
+      inactive,
+      retire,
+      markOutOfScope,
+      markActive,
+      guardDirty,
+    }),
+    [retired, outOfScope, inactive, retire, markOutOfScope, markActive, guardDirty],
+  );
 }
 
 export { isEntityNotFound, subjectGuardDirty, useSubjectLifecycle };

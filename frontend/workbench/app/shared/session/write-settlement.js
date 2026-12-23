@@ -13,32 +13,42 @@ import React from '../runtime/react.js';
 // onSettled 与 deliver 共用同一把锁：同一张回执只向父页交付一次。
 function useWriteSettlement(receiptKey, { read, onSettled }) {
   const [state, setState] = React.useState({ key: null, phase: 'idle', error: null });
-  const live = React.useRef(null), request = React.useRef(null), delivered = React.useRef(null);
+  const live = React.useRef(null),
+    request = React.useRef(null),
+    delivered = React.useRef(null);
   live.current = { read, onSettled };
   const deliverOnce = (key, deliver) => {
     if (delivered.current === key) return;
     delivered.current = key;
     deliver();
   };
-  const run = React.useCallback(key => {
+  const run = React.useCallback((key) => {
     if (request.current) request.current.abort();
     const controller = new AbortController();
     request.current = controller;
     setState({ key, phase: 'loading', error: null });
-    Promise.resolve().then(() => live.current.read(controller.signal)).then(value => {
-      if (controller.signal.aborted) return;
-      request.current = null;
-      setState({ key, phase: 'done', error: null });
-      deliverOnce(key, () => live.current.onSettled(value));
-    }, error => {
-      if (controller.signal.aborted) return;
-      request.current = null;
-      const superseded = error.name === 'AbortError';
-      setState({ key, phase: superseded ? 'idle' : 'error', error: superseded ? null : error });
-    });
+    Promise.resolve()
+      .then(() => live.current.read(controller.signal))
+      .then(
+        (value) => {
+          if (controller.signal.aborted) return;
+          request.current = null;
+          setState({ key, phase: 'done', error: null });
+          deliverOnce(key, () => live.current.onSettled(value));
+        },
+        (error) => {
+          if (controller.signal.aborted) return;
+          request.current = null;
+          const superseded = error.name === 'AbortError';
+          setState({ key, phase: superseded ? 'idle' : 'error', error: superseded ? null : error });
+        },
+      );
   }, []);
   React.useEffect(() => {
-    if (receiptKey === null) { delivered.current = null; return undefined; }
+    if (receiptKey === null) {
+      delivered.current = null;
+      return undefined;
+    }
     run(receiptKey);
     return () => {
       if (request.current) request.current.abort();
@@ -46,8 +56,12 @@ function useWriteSettlement(receiptKey, { read, onSettled }) {
     };
   }, [receiptKey]);
   // 回执刚换、这一轮的读取还没在 effect 里登记时，按“正在重读”呈现，不闪出上一张回执的结果。
-  const current = receiptKey === null ? { phase: 'idle', error: null }
-    : state.key === receiptKey ? state : { phase: 'loading', error: null };
+  const current =
+    receiptKey === null
+      ? { phase: 'idle', error: null }
+      : state.key === receiptKey
+        ? state
+        : { phase: 'loading', error: null };
   const retry = React.useCallback(() => {
     if (receiptKey !== null && !request.current) run(receiptKey);
   }, [receiptKey]);

@@ -10,18 +10,29 @@ const SAVE_AND_ADOPT_FIELDS = ['name', ...RunAdoptionAPI.INPUT_FIELDS];
 const NAME_MISSING = '请填写试调方案名称。';
 
 function sameScenario(a, b) {
-  return a.scenario_ref === b.scenario_ref && a.draft_ref === b.draft_ref
-    && a.scenario_task_count === b.scenario_task_count
-    && a.baseline.plan_ref === b.baseline.plan_ref && a.baseline.version === b.baseline.version;
+  return (
+    a.scenario_ref === b.scenario_ref &&
+    a.draft_ref === b.draft_ref &&
+    a.scenario_task_count === b.scenario_task_count &&
+    a.baseline.plan_ref === b.baseline.plan_ref &&
+    a.baseline.version === b.baseline.version
+  );
 }
 function sameDraft(a, b) {
-  return a.draft_ref === b.draft_ref && a.revision === b.expected_revision
-    && a.baseline.plan_ref === b.baseline.plan_ref && a.baseline.version === b.baseline.version;
+  return (
+    a.draft_ref === b.draft_ref &&
+    a.revision === b.expected_revision &&
+    a.baseline.plan_ref === b.baseline.plan_ref &&
+    a.baseline.version === b.baseline.version
+  );
 }
 function source(data) {
   return {
-    scenario_ref: data.scenario_ref, draft_ref: data.draft_ref, baseline: data.baseline,
-    task_count: data.task_count, scenario_task_count: data.scenario_task_count
+    scenario_ref: data.scenario_ref,
+    draft_ref: data.draft_ref,
+    baseline: data.baseline,
+    task_count: data.task_count,
+    scenario_task_count: data.scenario_task_count,
   };
 }
 function draftSource(data) {
@@ -42,20 +53,31 @@ function previewResult(v, original) {
   return d;
 }
 async function preview(original, signal) {
-  return previewResult(await T.preview(BASE + original.scenario_ref + '/adopt-preview', {}, { signal, timeout: 30000 }), original);
+  return previewResult(
+    await T.preview(BASE + original.scenario_ref + '/adopt-preview', {}, { signal, timeout: 30000 }),
+    original,
+  );
 }
 async function adopt(previewData, writeToken, values, requestKey) {
-  return commandReceipt(await T.command(BASE + previewData.scenario_ref + '/adopt', {
-    write_token: writeToken,
-    request_key: requestKey,
-    input: values
-  }, { timeout: 30000 }), ['committed'], INVALID);
+  return commandReceipt(
+    await T.command(
+      BASE + previewData.scenario_ref + '/adopt',
+      {
+        write_token: writeToken,
+        request_key: requestKey,
+        input: values,
+      },
+      { timeout: 30000 },
+    ),
+    ['committed'],
+    INVALID,
+  );
 }
 async function previewSaveAndAdopt(original, signal) {
   const v = await T.preview(
     DRAFT_BASE + original.draft_ref + '/save-and-adopt-preview',
     { expected_revision: original.revision },
-    { signal, timeout: 30000 }
+    { signal, timeout: 30000 },
   );
   const out = { ...v.data, expected_revision: original.revision };
   if (out.validation.can_adopt === true) {
@@ -64,18 +86,43 @@ async function previewSaveAndAdopt(original, signal) {
   return out;
 }
 async function saveAndAdopt(previewData, writeToken, values, requestKey) {
-  return commandReceipt(await T.command(DRAFT_BASE + previewData.draft_ref + '/save-and-adopt', {
-    write_token: writeToken,
-    request_key: requestKey,
-    input: values
-  }, { timeout: 30000 }), ['committed'], INVALID);
+  return commandReceipt(
+    await T.command(
+      DRAFT_BASE + previewData.draft_ref + '/save-and-adopt',
+      {
+        write_token: writeToken,
+        request_key: requestKey,
+        input: values,
+      },
+      { timeout: 30000 },
+    ),
+    ['committed'],
+    INVALID,
+  );
 }
 const TrialAdoptionAPI = {
-  SAVE_AND_ADOPT_FIELDS, preview, adopt, source, sameScenario,
-  previewSaveAndAdopt, saveAndAdopt, draftSource, sameDraft, saveAndAdoptInput
+  SAVE_AND_ADOPT_FIELDS,
+  preview,
+  adopt,
+  source,
+  sameScenario,
+  previewSaveAndAdopt,
+  saveAndAdopt,
+  draftSource,
+  sameDraft,
+  saveAndAdoptInput,
 };
 export {
-  TrialAdoptionAPI, SAVE_AND_ADOPT_FIELDS, preview, adopt, source, sameScenario,
-  previewSaveAndAdopt, saveAndAdopt, draftSource, sameDraft, saveAndAdoptInput
+  TrialAdoptionAPI,
+  SAVE_AND_ADOPT_FIELDS,
+  preview,
+  adopt,
+  source,
+  sameScenario,
+  previewSaveAndAdopt,
+  saveAndAdopt,
+  draftSource,
+  sameDraft,
+  saveAndAdoptInput,
 };
 export default TrialAdoptionAPI;

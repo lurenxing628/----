@@ -10,28 +10,78 @@ import ResourceControls from './ResourceControls.jsx';
 function WorkPeriodFields({ value, onChange, disabled, label = '工作时段', path, error }) {
   const { Button, Field } = ResourceControls;
   const errorId = React.useId() + '-error';
-  const change = (index, key, next) => onChange(value.map((row, i) => i === index ? { ...row, [key]: next } : row));
+  const change = (index, key, next) => onChange(value.map((row, i) => (i === index ? { ...row, [key]: next } : row)));
   const messages = C.fieldMessages(C.fieldErrors(error), path);
   const invalid = messages.length > 0;
   const marks = { 'aria-invalid': invalid || undefined, 'aria-describedby': invalid ? errorId : undefined };
-  return <div className={'field wb-field full' + (invalid ? ' err' : '')} data-field-path={path} role="group" aria-label={label}>
-    <b>{label}</b>
-    {value.map((row, index) => <div className="fgrid" key={index}>
-      <Field label={label + '第 ' + (index + 1) + ' 段开始日期'}>
-        <select value={row.day_offset} disabled={disabled} {...marks}
-          onChange={event => change(index, 'day_offset', Number(event.target.value))}><option value={0}>当天</option><option value={1}>次日</option></select></Field>
-      <Field label={label + '第 ' + (index + 1) + ' 段开始'}><input type="time" value={row.start} disabled={disabled} {...marks}
-        onChange={event => change(index, 'start', event.target.value)} /></Field>
-      <Field label={label + '第 ' + (index + 1) + ' 段结束'}><input type="time" value={row.end} disabled={disabled} {...marks}
-        onChange={event => change(index, 'end', event.target.value)} /></Field>
-      <div className="field"><span className="muted">{row.start && row.end && row.end <= row.start ? '跨到下一天结束' : '当天结束'}</span>
-        <Button disabled={disabled} onClick={() => onChange(value.filter((_, i) => i !== index))}>移除第 {index + 1} 段</Button></div>
-    </div>)}
-    <div className="wb-actions"><Button disabled={disabled} {...(value.length ? {} : marks)}
-      onClick={() => onChange([...value, { start: '', end: '', day_offset: 0 }])}>新增工作时段</Button>
-      <span className="muted">{'实际工作 ' + WorkbenchFormat.hoursMinutes(periodHours(value)) + '；时段之间不排产。'}</span></div>
-    {invalid && <span id={errorId} role="alert" className="wb-field-error">{messages.join(' ')}</span>}
-  </div>;
+  return (
+    <div
+      className={'field wb-field full' + (invalid ? ' err' : '')}
+      data-field-path={path}
+      role="group"
+      aria-label={label}
+    >
+      <b>{label}</b>
+      {value.map((row, index) => (
+        <div className="fgrid" key={index}>
+          <Field label={label + '第 ' + (index + 1) + ' 段开始日期'}>
+            <select
+              value={row.day_offset}
+              disabled={disabled}
+              {...marks}
+              onChange={(event) => change(index, 'day_offset', Number(event.target.value))}
+            >
+              <option value={0}>当天</option>
+              <option value={1}>次日</option>
+            </select>
+          </Field>
+          <Field label={label + '第 ' + (index + 1) + ' 段开始'}>
+            <input
+              type="time"
+              value={row.start}
+              disabled={disabled}
+              {...marks}
+              onChange={(event) => change(index, 'start', event.target.value)}
+            />
+          </Field>
+          <Field label={label + '第 ' + (index + 1) + ' 段结束'}>
+            <input
+              type="time"
+              value={row.end}
+              disabled={disabled}
+              {...marks}
+              onChange={(event) => change(index, 'end', event.target.value)}
+            />
+          </Field>
+          <div className="field">
+            <span className="muted">
+              {row.start && row.end && row.end <= row.start ? '跨到下一天结束' : '当天结束'}
+            </span>
+            <Button disabled={disabled} onClick={() => onChange(value.filter((_, i) => i !== index))}>
+              移除第 {index + 1} 段
+            </Button>
+          </div>
+        </div>
+      ))}
+      <div className="wb-actions">
+        <Button
+          disabled={disabled}
+          {...(value.length ? {} : marks)}
+          onClick={() => onChange([...value, { start: '', end: '', day_offset: 0 }])}
+        >
+          新增工作时段
+        </Button>
+        <span className="muted">
+          {'实际工作 ' + WorkbenchFormat.hoursMinutes(periodHours(value)) + '；时段之间不排产。'}
+        </span>
+      </div>
+      {invalid && (
+        <span id={errorId} role="alert" className="wb-field-error">
+          {messages.join(' ')}
+        </span>
+      )}
+    </div>
+  );
 }
 
 export { WorkPeriodFields };
