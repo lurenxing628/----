@@ -4,7 +4,7 @@ import APSProcessAPI from './ProcessAPI.js';
 import { rejectSent } from './shared/session/command-session.js';
 import { usePublishedPreview } from './shared/session/preview-session.js';
 import E from './ProcessStageEditor.jsx';
-import { Button, FieldCell, Modal } from './ResourceControls.jsx';
+import { Button, CommandAction, FieldCell, Modal } from './ResourceControls.jsx';
 import { Feedback } from './ResourceForms.jsx';
 import { ProcessSourcePicker, supplierChoice } from './ProcessSourceEditor.jsx';
 import { failure, parseDecimalText, sameNumText, sameRefSet, reconcileNotice } from './shared/contract/kit.js';
@@ -34,7 +34,7 @@ function reconcile(draft, before, after, original) {
   const groups = [],
     conflicts = [],
     discard = [];
-  const groupTitle = (row) => '外协段 ' + row.start_sequence + ' 至 ' + row.end_sequence;
+  const groupTitle = (row) => '外协组 ' + row.start_sequence + ' 至 ' + row.end_sequence;
   draft.groups.forEach((row) => {
     if (row.ref !== null) {
       const prev = beforeGroups.get(row.ref),
@@ -65,7 +65,7 @@ function reconcile(draft, before, after, original) {
         groups.push({ ...row, operation_refs: localMembers });
       } else {
         if (localChanged && remoteChanged && !sameAsFresh) {
-          conflicts.push(groupTitle(fresh) + '成员工序、供应商与整段周期');
+          conflicts.push(groupTitle(fresh) + '成员工序、供应商与合并周期');
         }
         groups.push({
           ...row,
@@ -80,10 +80,10 @@ function reconcile(draft, before, after, original) {
     const refs = row.operation_refs.filter((ref) => operationRefs.has(ref));
     if (refs.length < row.operation_refs.length) {
       if (refs.length > 0) {
-        conflicts.push('新增外协段成员工序与整段周期');
+        conflicts.push('新增外协组成员工序与合并周期');
         groups.push({ ...row, operation_refs: refs, total_days: '' });
       } else {
-        conflicts.push('新增外协段（已选工序已改为非外协或失效）');
+        conflicts.push('新增外协组（已选工序已改为非外协或失效）');
       }
     } else if (refs.length > 0 || row.operation_refs.length === 0) {
       groups.push({ ...row, operation_refs: refs });
@@ -110,7 +110,7 @@ function reconcile(draft, before, after, original) {
 // 提交的 groups 与草稿同序：第 i 段的整段周期报 groups.<i>.total_days（后端预检与提交同一口径）。
 const totalPath = (index) => 'groups.' + index + '.total_days';
 function input(draft) {
-  const message = '每段请选择连续外协工序、供应商，并填写整段周期。';
+  const message = '每组请选择连续外协工序、供应商，并填写合并周期。';
   return {
     groups: draft.groups.map((row, index) => {
       if (!row.operation_refs.length || !row.supplier_ref) throw failure(message);
@@ -182,7 +182,7 @@ function ProcessGroupEditor({
       ? preview
       : null;
   const reason = retired
-    ? '当前零件已删除或不存在，请关闭窗口。'
+    ? '当前零件已删除或不存在，请关闭弹窗。'
     : model.busy
       ? '正在读取最新资料。'
       : model.loadFailed
@@ -194,7 +194,7 @@ function ProcessGroupEditor({
             : entity.workflow.route.state !== 'confirmed'
               ? '请先保存路线。'
               : !model.dirty
-                ? '请先新增、修改或解除外协段。'
+                ? '请先新增、修改或解除外协组。'
                 : '';
   // 确认按钮与 save() 读同一份条件：当前已发布、且与草稿和依据对得上的预检。
   const confirmable = !blocked && !retired && !checking && validPreview !== null && !reason;
@@ -324,11 +324,7 @@ function ProcessGroupEditor({
     );
   }
   async function save() {
-    if (command.unconfirmed && !blocked && !checking) {
-      await command.replay();
-      return;
-    }
-    if (!confirmable) return;
+    if (command.unconfirmed || !confirmable) return;
     await command.submit(
       'process',
       'groups_confirm',
@@ -377,13 +373,13 @@ function ProcessGroupEditor({
           '；供应商 ' +
           (fact.supplier_label || fact.supplier_id || '未选') +
           '；' +
-          (fact.merge_mode === 'merged' ? '整段 ' + E.value(fact.total_days) + ' 天' : '逐序周期')
+          (fact.merge_mode === 'merged' ? '整组 ' + E.value(fact.total_days) + ' 天' : '逐序周期')
       : '无';
   }
   return createPortal(
     <div className="plana process-detail" data-process-group-editor>
       <Modal
-        title="管理外协段"
+        title="管理合并外协组"
         icon="chart-gantt"
         onClose={close}
         locked={blocked || checking}
@@ -400,36 +396,37 @@ function ProcessGroupEditor({
               reasonDisplay="tooltip"
               onClick={check}
             >
-              预检外协段
+              预检外协组
             </Button>
-            <Button
-              className="btn primary"
-              icon="check"
-              disabled={command.unconfirmed ? blocked || checking : !confirmable}
-              reason={command.unconfirmed ? '' : reason}
-              onClick={save}
+            <CommandAction
+              pending={command.unconfirmed}
+              busy={command.busy}
+              locked={blocked || checking}
+              onReplay={command.replay}
             >
-              保存外协段
-            </Button>
+              <Button className="btn primary" icon="check" disabled={!confirmable} reason={reason} onClick={save}>
+                保存外协组
+              </Button>
+            </CommandAction>
           </>
         }
       >
         <div className="modal-b scroll">
           <p>
-            一段表示一次送出、一次回厂。只选路线中连续且属于同一家供应商的外协工序；两次送出请分别建段。整段周期只计算一次，保存后系统会自动更新工时资料状态。
+            一组表示一次送出、一次回厂。只选路线中连续且属于同一家供应商的外协工序；两次送出请分别建组。合并周期只计算一次，保存后系统会自动更新工时资料状态。
           </p>
           <p className="muted">
-            拆分时先缩小原段的工序范围，再新增另一段；解除后各工序恢复原逐序周期，原来未填写的请补齐。未编辑的段及历史记录保留。
+            拆分时先缩小原组的工序范围，再新增另一组；解除后各工序恢复原逐序周期，原来未填写的请补齐。未编辑的组及历史记录保留。
           </p>
           <div className="toolbar">
-            <h3>已有外协段</h3>
+            <h3>已有外协组</h3>
             <span className="tb-spacer" />
             <Button icon="plus" disabled={editLocked} onClick={() => start(null)}>
-              新增外协段
+              新增外协组
             </Button>
           </div>
           <div className="wb-table-frame">
-            <table className="tbl wb-table" aria-label="已有外协段">
+            <table className="tbl wb-table" aria-label="已有外协组">
               <thead>
                 <tr>
                   <th scope="col">工序范围</th>
@@ -445,13 +442,13 @@ function ProcessGroupEditor({
                       {row.start_sequence} 至 {row.end_sequence}
                     </td>
                     <td>{row.supplier_label || '未选'}</td>
-                    <td>{row.merge_mode === 'merged' ? E.value(row.total_days) + ' 天（整段）' : '逐序设置'}</td>
+                    <td>{row.merge_mode === 'merged' ? E.value(row.total_days) + ' 天（整组）' : '逐序设置'}</td>
                     <td>
                       <Button disabled={editLocked} onClick={() => start(row)}>
                         {editedRefs.has(row.ref) ? '继续编辑' : '修改范围 / 供应商'}
                       </Button>
                       <Button disabled={editLocked} onClick={() => detach(row)}>
-                        {removedRefs.has(row.ref) ? '撤销解除' : '解除此段'}
+                        {removedRefs.has(row.ref) ? '撤销解除' : '解除此组'}
                       </Button>
                       {removedRefs.has(row.ref) && <span role="status">保存时解除</span>}
                     </td>
@@ -459,7 +456,7 @@ function ProcessGroupEditor({
                 ))}
                 {!entity.external_groups.length && (
                   <tr>
-                    <td colSpan={4}>尚无外协段，可选择工序新增。</td>
+                    <td colSpan={4}>尚无外协组，可选择工序新增。</td>
                   </tr>
                 )}
               </tbody>
@@ -471,7 +468,7 @@ function ProcessGroupEditor({
               {draft.groups.map((row, index) => {
                 const summary = (
                   <span>
-                    {row.ref ? '修改' : '新增'}外协段 · 工序{' '}
+                    {row.ref ? '修改' : '新增'}外协组 · 工序{' '}
                     {membersByKey
                       .get(row.key)
                       .map((op) => op.sequence)
@@ -479,7 +476,7 @@ function ProcessGroupEditor({
                     · {row.supplier_label || '待选供应商'} · {row.total_days || '待填'} 天
                   </span>
                 );
-                // 正在编辑的段由“整段周期”输入框认领周期错误，其余段在这一行认领。
+                // 正在编辑的组由“合并周期”输入框认领周期错误，其余组在这一行认领。
                 return (
                   <div className="toolbar" key={row.key}>
                     {row.key === editing ? (
@@ -491,7 +488,7 @@ function ProcessGroupEditor({
                     )}
                     <Button
                       disabled={editLocked}
-                      aria-label={'编辑本次第 ' + (index + 1) + ' 段'}
+                      aria-label={'编辑本次第 ' + (index + 1) + ' 组'}
                       onClick={() => setEditing(row.key)}
                     >
                       编辑
@@ -506,13 +503,13 @@ function ProcessGroupEditor({
           )}
           {current && (
             <section>
-              <h3>{current.ref ? '修改外协段' : '新外协段'}</h3>
+              <h3>{current.ref ? '修改外协组' : '新增外协组'}</h3>
               <E.Search paging={paging} disabled={blocked || checking} />
               <div className="wb-table-frame">
-                <table className="tbl wb-table wb-table--editable" aria-label="选择外协段工序">
+                <table className="tbl wb-table wb-table--editable" aria-label="选择外协组工序">
                   <thead>
                     <tr>
-                      <th scope="col">加入此段</th>
+                      <th scope="col">加入此组</th>
                       <th scope="col">工序</th>
                       <th scope="col">归属 / 供应商</th>
                     </tr>
@@ -527,7 +524,7 @@ function ProcessGroupEditor({
                         !removedRefs.has(row.external_group_ref);
                       const checked = current.operation_refs.includes(row.ref);
                       const unavailable = row.source !== 'external' || elsewhere || !!occupied;
-                      // 成员不连续、与别段重叠报在 external_group_ref（勾选框），供应商不合适报在 supplier_ref（归属 / 供应商）。
+                      // 成员不连续、与别组重叠报在 external_group_ref（勾选框），供应商不合适报在 supplier_ref（归属 / 供应商）。
                       // 本地已勾选但已失效的工序保持可取消勾选，避免死锁。
                       return (
                         <tr key={row.ref} data-selected={checked}>
@@ -536,7 +533,7 @@ function ProcessGroupEditor({
                               <FieldCell path={'operations.' + row.ref + '.external_group_ref'} error={shownError}>
                                 <input
                                   type="checkbox"
-                                  aria-label={'外协段包含工序 ' + row.sequence}
+                                  aria-label={'外协组包含工序 ' + row.sequence}
                                   checked={checked}
                                   disabled={editLocked || (!checked && unavailable)}
                                   onChange={(event) =>
@@ -555,9 +552,9 @@ function ProcessGroupEditor({
                                   : row.source === null
                                     ? '归属未定，请先补归属'
                                     : elsewhere
-                                      ? '已选入另一段'
+                                      ? '已选入另一组'
                                       : occupied
-                                        ? '先编辑或解除原段'
+                                        ? '先编辑或解除原组'
                                         : '选择'}
                             </label>
                           </td>
@@ -595,17 +592,17 @@ function ProcessGroupEditor({
                     });
                   }}
                 >
-                  选择整段供应商
+                  选择整组供应商
                 </Button>
                 <label>
-                  整段周期（天）
+                  合并周期（天）
                   <FieldCell path={totalPath(draft.groups.indexOf(current))} error={shownError}>
                     <input
                       className="wt-in"
                       type="number"
                       step="any"
                       min="0"
-                      aria-label="整段外协周期"
+                      aria-label="合并周期（天）"
                       value={current.total_days}
                       disabled={editLocked}
                       onChange={(event) => patch({ total_days: event.target.value })}
@@ -617,7 +614,7 @@ function ProcessGroupEditor({
           )}
           {losesSelections && !retired && (
             <p role="status">
-              最新资料中有外协段或工序已失效。接受后会移除失效段的编辑、解除选择和失效工序选择，保留仍有效的段草稿。
+              最新资料中有外协组或工序已失效。继续编辑后会移除失效组的草稿和失效工序选择，保留仍有效的组草稿。
             </p>
           )}
           <Feedback command={command} />
@@ -626,7 +623,7 @@ function ProcessGroupEditor({
             <section role="status" ref={reviewRoot} tabIndex={-1}>
               <h3>保存前核对</h3>
               <div className="wb-table-frame">
-                <table className="tbl wb-table" aria-label="外协段变更预检">
+                <table className="tbl wb-table" aria-label="外协组变更预检">
                   <thead>
                     <tr>
                       <th scope="col">操作</th>
@@ -637,14 +634,14 @@ function ProcessGroupEditor({
                   <tbody>
                     {validPreview.response.data.changes.map((row, index) => (
                       <tr key={index}>
-                        <td>{{ create: '新增段', update: '修改段', discard: '解除段' }[row.action]}</td>
+                        <td>{{ create: '新增组', update: '修改组', discard: '解除组' }[row.action]}</td>
                         <td>{label(row.before)}</td>
                         <td>{label(row.after)}</td>
                       </tr>
                     ))}
                     {!validPreview.response.data.changes.length && (
                       <tr>
-                        <td colSpan={3}>与已保存内容一致，无需改变现有段。</td>
+                        <td colSpan={3}>与已保存内容一致，无需改变现有外协组。</td>
                       </tr>
                     )}
                   </tbody>
@@ -654,7 +651,7 @@ function ProcessGroupEditor({
           )}
           {discard && ((!retired && model.dirty) || command.unconfirmed) && (
             <section className="match-note is-block" role="alert">
-              <p>{command.unconfirmed ? '上次外协段保存结果尚未确认，离开前请先核对。' : '本次外协段修改尚未保存。'}</p>
+              <p>{command.unconfirmed ? '上次外协组保存尚未收到结果，离开前请先核对。' : '本次外协组修改尚未保存。'}</p>
               <Button disabled={blocked} onClick={() => setDiscard(false)}>
                 继续编辑
               </Button>
@@ -669,7 +666,7 @@ function ProcessGroupEditor({
                   onClose();
                 }}
               >
-                放弃段修改并返回
+                放弃修改并返回
               </Button>
             </section>
           )}

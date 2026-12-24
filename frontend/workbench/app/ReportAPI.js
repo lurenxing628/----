@@ -56,12 +56,12 @@ function scope(value = {}) {
     Object.keys(value).some((key) => key !== 'kind' && !filterKeys.includes(key)) ||
     ('kind' in value && value.kind !== undefined && value.kind !== 'execution_analysis')
   )
-    throw failure('传入范围里有本页不支持的条件，没有忽略日期或批次筛选。');
+    throw failure('传入范围里有本页不支持的条件，请重新选择筛选范围。');
   return filterScope(value);
 }
 
 function table(value = {}, topic = 'delivery') {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw failure('报表查看状态无效，未改到默认页。');
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw failure('报表查看状态无效，请重新打开报表。');
   const result = {
     topic,
     page: value.page === undefined ? 1 : value.page,
@@ -77,7 +77,7 @@ function table(value = {}, topic = 'delivery') {
     !sorts[topic].includes(result.sort) ||
     !['asc', 'desc'].includes(result.direction)
   )
-    throw failure('报表专题、排序或分页无效，未改到其他查看状态。');
+    throw failure('报表专题、排序或分页无效，请重新选择。');
   return result;
 }
 
@@ -86,7 +86,7 @@ function read(input, signal) {
 }
 
 async function detail(ref, input, signal) {
-  if (!ref48(ref)) throw failure('工序编号无效，没有定位其他工序。');
+  if (!ref48(ref)) throw failure('所选工序无效，请重新选择。');
   return T.read(ROOT + 'analytics/operations/' + ref, input, { signal, timeout: 20000 });
 }
 

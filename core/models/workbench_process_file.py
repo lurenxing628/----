@@ -6,7 +6,7 @@ are parsed, never resolved here. Row diagnostics do not authorize partial apply.
 """
 
 from core.errors import ValidationError
-from core.models.enums import SOURCE_TYPE_LABELS, SOURCE_TYPE_VALUES
+from core.models.enums import SOURCE_TYPE_LABELS
 from core.models.workbench_resource_file import IMPORT_ROW_LIMIT
 from core.models.workbench_table_descriptor import (
     DEFAULT_IMPORT_BYTE_LIMIT,
@@ -39,34 +39,31 @@ LABELS = {
     "sequence": "工序",
     "op_type_name": "工种",
     "source": "归属",
-    "setup_hours": "换型时间(h)",
-    "unit_hours": "单件工时(h)",
-    "external_days": "外协周期(天)",
+    "setup_hours": "换型时间（小时）",
+    "unit_hours": "单件工时（小时）",
+    "external_days": "外协周期（天）",
     "group_start": "外协组起序",
     "group_end": "外协组止序",
-    "group_total_days": "合并周期(天)",
+    "group_total_days": "合并周期（天）",
 }
 REQUIRED = {"route": ("business_code",), "hours": ("business_code", "sequence")}
 INTEGER_FIELDS = frozenset(("sequence", "group_start", "group_end"))
 NUMBER_FIELDS = frozenset(("setup_hours", "unit_hours", "external_days", "group_total_days"))
 SOURCE_LABELS = SOURCE_TYPE_LABELS
-#: 导入入口认中文叫法，也认存储代号本身。
-SOURCE_VALUES = {
-    **{label: code for code, label in SOURCE_LABELS.items()},
-    **{code: code for code in SOURCE_TYPE_VALUES},
-}
+#: 导入入口只认中文叫法（自制 / 外协）。
+SOURCE_VALUES = {label: code for code, label in SOURCE_LABELS.items()}
 
 
-DISPLAY_NAMES = {"route": "零件工艺路线", "hours": "零件工序工时"}
-SHEET_NAMES = {"route": "工艺路线", "hours": "工序工时"}
-NULLABLE = frozenset(("remark", "external_days"))
+DISPLAY_NAMES = {"route": "零件工艺路线", "hours": "工时定额"}
+SHEET_NAMES = {"route": "工艺路线", "hours": "工时定额"}
+NULLABLE = frozenset(("remark",))
 ENUMS = {"source": tuple(SOURCE_LABELS.values())}
-#: 图号和名称在两张表里含义不同：路线表能新建零件，工时表只改已有工序，所以两份提示不能共用。
+#: 图号和名称在两张表里含义不同：路线表能新增零件，工时表只改已有工序，所以两份提示不能共用。
 _KIND_HINTS = {
     "route": {
         "business_code": (
-            "零件图号，例如 P-001；已有零件按原值精确匹配，系统里没有这个图号就新增一个零件（新建图号不能有首尾空格）",
-            "留空、填了小数或日期、新建图号有首尾空格、或同一份文件里出现了两次",
+            "零件图号，例如 P-001；已有零件按原值精确匹配，系统里没有这个图号就新增一个零件（新增图号不能有首尾空格）",
+            "留空、填了小数或日期、新增图号有首尾空格、或同一份文件里出现了两次",
         ),
         "label": ("零件名称；新增零件时必须填，已有的留空保持原样", "新增零件时留空，或填了系统不接受的字符"),
     },
@@ -81,15 +78,15 @@ _VALUE_HINTS = {
     "business_code": "零件图号，例如 P-001",
     "label": "零件名称；留空保持原样",
     "route_raw": "一格填写整条路线，例如 10: 车削；20: 钻孔；30: 热处理；留空保持原样",
-    "remark": "随便写；要清除请填 \\N（大写）",
+    "remark": "选填备注；要清除请填“清除”（文字本身就是“清除”时写 \\清除）",
     "sequence": "工序号，正整数，例如 10",
     "op_type_name": "工种名，只用来核对原记录，不改工种",
     "source": "自制 / 外协，只用来核对原记录",
     "setup_hours": "换型时间，单位小时，填非负数字；留空保持原样，不支持清除已填工时",
     "unit_hours": "单件工时，单位小时，填非负数字；留空保持原样，不支持清除已填工时",
-    "external_days": "外协周期天数，填大于 0、不超过 36500（100 年）的数；留空保持原样；合并组优先使用合并周期",
-    "group_start": "外协组的起始工序号，只用来核对原记录",
-    "group_end": "外协组的结束工序号，只用来核对原记录",
+    "external_days": "外协周期天数，填大于 0、不超过 36500（100 年）的数；留空保持原样；合并外协组优先使用合并周期",
+    "group_start": "合并外协组的起始工序号，只用来核对原记录",
+    "group_end": "合并外协组的结束工序号，只用来核对原记录",
     "group_total_days": "整个合并外协组共用的天数（大于 0、不超过 36500），只在第一道工序填一次，其余成员留空；"
     "同组没列出的工序也按它排产；不新增组或改范围",
 }
@@ -97,7 +94,7 @@ _ERROR_HINTS = {
     "business_code": "留空、或这个图号在系统里找不到",
     "label": "填了系统不接受的字符",
     "route_raw": "缺少工序号、序号重复或路线分隔不明确；已有路线不能通过导入清除",
-    "remark": "填了 \\N 以外的清除写法",
+    "remark": "只填了空格",
     "sequence": "不是正整数、填了 TRUE 或 FALSE、同一个图号里这个工序号出现了两次，或这道工序不存在、已停用",
     "op_type_name": "和原记录里的工种对不上",
     "source": "填了自制和外协以外的词，或者和原记录对不上",
@@ -106,14 +103,14 @@ _ERROR_HINTS = {
     "external_days": "不是数字、不大于 0、超过 36500，或者这道工序不是外协",
     "group_start": "和原记录里的外协组起序对不上",
     "group_end": "和原记录里的外协组止序对不上",
-    "group_total_days": "不是数字、不大于 0、超过 36500，或者这几道工序不在同一个外协组里",
+    "group_total_days": "不是数字、不大于 0、超过 36500，或者这几道工序不在同一个合并外协组里",
 }
 _GENERAL_RULES = {
     "route": (
         "一次最多导入 " + str(IMPORT_ROW_LIMIT) + " 行。",
         "按图号增量更新：图号已有的改写，没有的新增一个零件；文件里没列出的零件完全不动，不会被删除。",
         "每个零件仍占一行，整条路线填写在一个格子里；例如 10: 车削；20: 热处理；30: 精磨。原来的紧凑路线也可继续导入。",
-        "空格子表示保持原样。完全空白行会略过；已有路线不能在文件里清除，备注需要清除时可填 \\N（大写）。",
+        "空格子表示保持原样。完全空白行会略过；已有路线不能在文件里清除，备注需要清除时可填“清除”（文字本身就是“清除”时写 \\清除）。",
         "请核对预检中每道工序的名称和增删改，再确认导入。",
     ),
     "hours": (
@@ -122,7 +119,7 @@ _GENERAL_RULES = {
         "换型时间、单件工时和外协周期只改文件里列出的工序；没列出的工序这几项不变，也不会被删除。",
         "空格子表示保持原样，完全空白行会略过；已填的换型时间、单件工时和合并周期不能在文件里清除。",
         "工种、归属、外协组起止序只用来核对原记录，改不了它们。",
-        "合并周期是整个外协组共用的周期，在每组第一道工序填一次，其余成员留空；改了以后，同组没列出的工序也按新周期排产。"
+        "合并周期是整个合并外协组共用的周期，在每组第一道工序填一次，其余成员留空；改了以后，同组没列出的工序也按新周期排产。"
         "只改原组周期，不新增组，也不调整组范围。",
         "空白工时不会补零，周期也不会自动补一天。",
         "工序号和组起止序必须是正整数。",
@@ -200,7 +197,7 @@ def file_error(message, row=1, field="file"):
 
 def file_columns(kind):
     if type(kind) is not str or kind not in COLUMNS:
-        raise file_error("文件类型只能是工艺路线或工序工时。", field="kind")
+        raise file_error("文件类型只能是工艺路线或工时定额。", field="kind")
     return COLUMNS[kind]
 
 

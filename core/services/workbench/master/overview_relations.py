@@ -29,16 +29,16 @@ def batch_relations(graph: MasterOverviewGraph):
             "target": {"view": "batches", "context": {"entity_ref": ref}},
         }
         part = graph.by_key[("part", row["part_no"])]
-        graph.link(part, batches[row["batch_id"]], "本零件的批次", "Batches.part_no")
+        graph.link(part, batches[row["batch_id"]], "本零件的批次")
     raw_batches = facts.index("Batches", "batch_id")
     availability = MaterialReadiness.from_tables(facts.tables)
     readiness = {key: availability.readiness_diagnostics(row, facts.material_day) for key, row in raw_batches.items()}
     for row in facts.rows("BatchMaterials"):
         material = graph.by_key[("material", row["material_id"])]
         batch = batches[row["batch_id"]]
-        graph.link(material, batch, "需求批次", "BatchMaterials.batch_id")
+        graph.link(material, batch, "需求批次")
         part = graph.by_key[("part", raw_batches[row["batch_id"]]["part_no"])]
-        graph.link(material, part, "需求批次对应零件", "BatchMaterials -> Batches.part_no", "批次需求物料")
+        graph.link(material, part, "需求批次对应零件", "批次需求物料")
         _requirement_fields(graph, material, row, batch, readiness[row["batch_id"]])
 
 
@@ -48,26 +48,12 @@ def _requirement_fields(graph: MasterOverviewGraph, entity, row, batch, readines
     requirement = readiness["requirements"][row["id"]]
     # BatchMaterials 数量列已由表级 CHECK 定型为有限实数；坏到料日期只归入 arrivals 诊断，不否定存量字段。
     for key, label in (("required_qty", "需求数量"), ("available_qty", "已有到料数量")):
-        graph.field(entity, code + " " + label, row[key], "BatchMaterials." + key)
-    graph.field(
-        entity, code + " 原维护齐套标记", READY_TEXT[row["ready_status"]], "BatchMaterials.ready_status", required=False
-    )
+        graph.field(entity, code + " " + label, row[key])
+    graph.field(entity, code + " 原维护齐套标记", READY_TEXT[row["ready_status"]], required=False)
     amount, required = requirement["available"], requirement["required"]
-    graph.field(
-        entity,
-        code + " 当前到料数量",
-        float(amount) if amount is not None else None,
-        "BatchMaterials.available_qty + BatchMaterialArrivals",
-        required=False,
-    )
+    graph.field(entity, code + " 当前到料数量", float(amount) if amount is not None else None, required=False)
     state = readiness["status"]
-    graph.field(
-        entity,
-        code + " 批次当前有效齐套",
-        "待核对" if state is None else READY_TEXT[state],
-        "MaterialReadiness.readiness_state",
-        required=False,
-    )
+    graph.field(entity, code + " 批次当前有效齐套", "待核对" if state is None else READY_TEXT[state], required=False)
     problems = requirement["problems"] + (
         readiness["batch_problems"] if amount is None and not requirement["problems"] else []
     )
@@ -95,7 +81,7 @@ def _requirement_fields(graph: MasterOverviewGraph, entity, row, batch, readines
             + graph.facts.material_day
             + " 已到料 "
             + str(amount)
-            + "；库存不算预留也不算到料。",
+            + "（库存不计入已到料）。",
             action="核对批次物料需求",
             related_ref=evidence_key,
         )
@@ -110,10 +96,4 @@ def resource_profile_fields(graph: MasterOverviewGraph):
         entity = graph.by_key[("equipment", row["machine_id"])]
         member = members.get(row["machine_id"])
         group = groups[member["group_id"]] if member is not None else None
-        graph.field(
-            entity,
-            "设备组",
-            group["name"] if group is not None else None,
-            "WorkbenchMachineGroupMembers -> WorkbenchMachineGroups.name",
-            required=False,
-        )
+        graph.field(entity, "设备组", group["name"] if group is not None else None, required=False)

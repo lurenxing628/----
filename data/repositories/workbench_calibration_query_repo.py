@@ -123,33 +123,3 @@ class WorkbenchCalibrationQueryRepository(BaseRepository):
                LIMIT ?""",
             (part_no, template_ref, limit + 1),
         )
-
-    def selected_report_refs(self, operation_refs, *, limit):
-        """Active reports' current_revision_ref of the selected samples, in each sample's report order over the
-        active-report index; reads at most limit+1 rows."""
-        return self.fetchall(
-            """SELECT operation_ref, current_revision_ref
-               FROM WorkbenchProductionReports
-               WHERE voided = 0 AND operation_ref IN (SELECT value FROM json_each(?))
-               ORDER BY operation_ref, recorded_at, report_no
-               LIMIT ?""",
-            (json.dumps(list(operation_refs)), limit + 1),
-        )
-
-    def selected_sample_evidence_rows(self, operation_refs):
-        """Narrow read of the stored sample evidence needed to compute export sample_revision for selected samples."""
-        return self.fetchall(
-            """SELECT r.ref AS operation_ref,
-                      bo.source,
-                      lo.lineage_ref, lo.template_operation_ref, lo.template_revision,
-                      lo.source_eligible, lo.instance_modified,
-                      oes.known_completed_quantity,
-                      oes.max_actual_end
-               FROM WorkbenchPlanSourceRefs r
-               CROSS JOIN BatchOperations bo ON bo.id = CAST(r.source_key AS INTEGER)
-               CROSS JOIN WorkbenchTemplateLineageOrigins lo ON lo.operation_ref = r.ref
-               CROSS JOIN OperationExecutionStates oes ON oes.operation_ref = r.ref
-               WHERE r.active = 1
-                 AND r.ref IN (SELECT value FROM json_each(?))""",
-            (json.dumps(list(operation_refs)),),
-        )

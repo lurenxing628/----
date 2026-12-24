@@ -153,7 +153,7 @@ function useTrialEditSession({ data, commands, guardOwner, writeState }) {
         writable: !external,
         same: (a, b) => a.machine_ref === b.machine_ref && a.operator_ref === b.operator_ref,
       },
-      { key: 'start', label: '调整开工', kind: 'localTime' },
+      { key: 'start', label: '开工时间', kind: 'localTime' },
     ];
     const merged = reconcileDraft(session.form, session.base, freshValues, specs);
     const notice = reconcileNotice(merged);
@@ -205,13 +205,15 @@ function useTrialEditSession({ data, commands, guardOwner, writeState }) {
     setSession(null);
   }
 
+  function replay() {
+    if (!commands.unconfirmed || commands.busy || commands.refreshing) return false;
+    setSession((prev) => (prev ? { ...prev, error: null } : prev));
+    return commands.replay();
+  }
+
   async function submit(task) {
     if (!session || session.taskRef !== task.task_ref) return false;
-    if (commands.unconfirmed) {
-      setSession((prev) => (prev ? { ...prev, error: null } : prev));
-      return commands.replay();
-    }
-    if (!canSubmitNew || writeState.checkExpired()) return false;
+    if (commands.unconfirmed || !canSubmitNew || writeState.checkExpired()) return false;
     setSession((prev) => (prev ? { ...prev, error: null } : prev));
     const external = task.source === 'external';
     const pauseConstraint = task.edit_context.pause_constraint;
@@ -227,7 +229,7 @@ function useTrialEditSession({ data, commands, guardOwner, writeState }) {
         const minStart = WorkbenchDatePickerModel.factoryTime(pauseConstraint.pause_release_at);
         C.check(
           value.start >= minStart,
-          '暂停工序的剩余安排不能早于余段最早可排时刻（' + exactTime(pauseConstraint.pause_release_at) + '）。',
+          '暂停工序的剩余安排不能早于最早可开工时间（' + exactTime(pauseConstraint.pause_release_at) + '）。',
         );
       }
       C.check(
@@ -258,6 +260,7 @@ function useTrialEditSession({ data, commands, guardOwner, writeState }) {
     acknowledgeConflicts,
     clear,
     cancel,
+    replay,
     submit,
   };
 }

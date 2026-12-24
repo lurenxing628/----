@@ -2,7 +2,7 @@ import PlanGanttModel from './PlanGanttModel.js';
 import GanttGraph from './GanttGraph.js';
 import SegmentLaneModel from './SegmentLaneModel.js';
 // 报工状态只有 FieldContract 那一份词表，本页不再另起一套叫法。
-import FieldContract, { quantityReasons, states } from './FieldContract.js';
+import FieldContract, { states } from './FieldContract.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import PointContract from './PointContract.js';
 import PointGanttModel, { instant } from './PointGanttModel.js';
@@ -35,13 +35,13 @@ function taskLaneId(fact, mode, owner = fact.item.task) {
 function finishDeviation(item) {
   const value = item.deviation;
   if (!value.complete) return null;
-  const minutes = value.finish_deviation_minutes;
-  if (minutes === null) return '缺少确认完工时间，请核对现场完工记录';
-  return minutes === 0
-    ? '按计划完成'
-    : (minutes < 0 ? '提前 ' : '延后 ') +
-        WorkbenchFormat.number(Math.abs(minutes), { digits: 2, trim: true }) +
-        ' 分钟';
+  return WorkbenchFormat.directionalDelta(value.finish_deviation_minutes, {
+    trim: true,
+    positive: '延后',
+    negative: '提前',
+    zero: '按计划完成',
+    unit: ' 分钟',
+  });
 }
 function deadlines(item) {
   const value = item.deviation;
@@ -611,7 +611,6 @@ function describeBase(item, labels) {
     plannedResource(t, labels),
   ];
   if (PointContract.isPoint(t)) result.push('零工时工序，无资源占用。');
-  if (t.quantity_reason) result.push(quantityReasons[t.quantity_reason]);
   result.push(
     states[e.execution_state] + ' · 已知完成 ' + number(e.known_completed_quantity) + ' 件',
     '整道实际完工：' +
@@ -620,12 +619,11 @@ function describeBase(item, labels) {
         : e.execution_state === 'complete'
           ? '已标记完工，确认完工时间缺失'
           : '尚未确认整道完工'),
-    '剩余数量：' + (e.remaining_quantity === null ? '当前记录无法计算，见记录问题' : number(e.remaining_quantity)),
+    '剩余数量：' + (e.remaining_quantity === null ? '当前记录无法计算，见资料待补' : number(e.remaining_quantity)),
   );
-  if (e.completion_basis) result.push('完成依据：逐次报工记录');
   const deviation = finishDeviation(item);
   result.push('整道完工偏差：' + (deviation || '未完工，不计算完成偏差'));
-  e.data_gaps.forEach((gap) => result.push('记录问题：' + gap.message));
+  e.data_gaps.forEach((gap) => result.push('资料待补：' + gap.message));
   byItem.set(item, result);
   return result;
 }
@@ -638,7 +636,7 @@ function describe(item, labels, report) {
     '实际：' +
       (report.actual_start ? time(report.actual_start) : '本次开工未填写') +
       ' 至 ' +
-      (report.actual_end ? time(report.actual_end) : '本次结束未填写'),
+      (report.actual_end ? time(report.actual_end) : '本次完工未填写'),
     '本次数量：' +
       (report.completed_quantity === null ? '本条报工未填写完成数量' : number(report.completed_quantity) + ' 件') +
       ' · 有效工时：' +
@@ -669,7 +667,7 @@ function markTitle(mark, item, labels, critical = false) {
           : mark.kind === 'point'
             ? mark.report.actual_end
               ? '报工时刻'
-              : '报工开工时刻 · 结束未填写'
+              : '报工开工时刻 · 完工未填写'
             : '实际报工时段';
     title = [heading].concat(describe(item, labels, mark.report)).join('\n');
     byMark.set(mark, title);

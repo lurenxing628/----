@@ -10,21 +10,21 @@ import { WorkbenchReference } from './WorkbenchReferences.jsx';
 const savedSourceLabels = { run: '排产归档', trial: '试调归档' };
 const pairLabels = { equal: '相同', different: '有变化', unknown: '待确认' };
 const gateLabels = {
-  comparable: '可按相同口径对照',
+  comparable: '条件一致，可直接对比',
   different_conditions: '生产条件有变化',
   different_objective: '优化目标有变化',
-  different_coverage: '统计范围或容量分母有变化',
-  different_version: '指标版本或单位有变化',
-  unavailable: '必要资料缺项',
+  different_coverage: '比较范围不同',
+  different_version: '计算方式或单位不同',
+  unavailable: '资料不全，无法对比',
 };
-const directionLabels = { better: '改善', worse: '变差', equal: '持平', neutral: '观测差值' };
+const directionLabels = { better: '改善', worse: '变差', equal: '持平', neutral: '仅供参考' };
 const timeBasisLabels = {
-  accepted_at_factory_local: '排产受理时间（工厂本地）',
-  adopted_at_factory_local: '采用时间（工厂本地）',
-  committed_at_utc_to_factory_local: '回执提交时间（UTC 转工厂本地）',
+  accepted_at_factory_local: '排产提交时间',
+  adopted_at_factory_local: '方案采用时间',
+  committed_at_utc_to_factory_local: '保存提交时间',
 };
 const fieldLabels = Object.freeze({
-  availability: '资料可用性',
+  availability: '资料是否齐全',
   start_date: '排产起日',
   end_date: '排产止日',
   ready_check: '齐套检查',
@@ -52,9 +52,9 @@ const fieldLabels = Object.freeze({
   remaining_quantity: '剩余数量',
   objective: '优化目标',
   search_depth_tier: '搜索深度',
-  batch_member: '所选批次成员',
-  operation_member: '应排工序成员',
-  frozen_member: '不重排时段成员',
+  batch_member: '参排批次',
+  operation_member: '应排工序',
+  frozen_member: '冻结不重排工序',
   part_no: '所属零件',
   sort_strategy: '排产规则',
   priority_weight: '优先级权重',
@@ -64,18 +64,18 @@ const fieldLabels = Object.freeze({
   dispatch_rule: '工序派工规则',
   auto_assign_enabled: '未指定设备或人员时，系统自动分配',
   algo_mode: '算法模式',
-  graph_analysis_mode: '工序图分析',
+  graph_analysis_mode: '工序关联优化',
   objective_name: '目标名称',
   primary_objective: '主目标',
   target_objectives: '同时探索方向',
-  material_ref: '物料标识',
+  material_ref: '物料',
   available_qty: '可用量',
   required_qty: '需求量',
   use_operation_ref: '用料工序',
   reviewed_quantity: '已核对批次数量',
   quantity_review_required: '待重新核对用料',
   end_sequence: '外协段末序',
-  group_ref: '外协段标识',
+  group_ref: '外协组',
   merge_mode: '外协周期计算方式',
   sequence: '外协工序序号',
   start_sequence: '外协段首序',
@@ -83,19 +83,19 @@ const fieldLabels = Object.freeze({
   supplier_facts: '供应商资料',
   default_days: '默认外协周期（天）',
   internal_work_type_eligible: '工种可用于自制',
-  resource_ref: '资源标识',
+  resource_ref: '设备或人员',
   work_type_ref: '设备支持工种',
   work_type_eligible: '人员具备该工种资格',
   max_concurrent_machines: '同时看机上限',
   authorization: '人员设备授权',
   is_primary: '主操设备',
-  skill_rank: '技能等级序位',
+  skill_rank: '技能等级',
   effective_hours: '当日有效工时',
   allow_normal: '允许普通件',
   allow_urgent: '允许急件',
   efficiency: '时段效率',
-  end: '窗口结束',
-  start: '窗口开始',
+  end: '时段结束',
+  start: '时段开始',
   pinned: '批次钉死',
   execution_state: '执行状态',
   first_actual_start: '首次实际开工时间',
@@ -105,7 +105,7 @@ const fieldLabels = Object.freeze({
   records_complete: '报工必填项已齐全',
   target_basis: '目标数量依据',
   finish_estimate: '预计完工时间',
-  open_pause_ref: '开放暂停编号',
+  open_pause_ref: '未恢复的暂停编号',
   open_pause_at: '暂停时间',
   actual_start: '实际开始时间',
   actual_end: '实际结束时间',
@@ -113,52 +113,53 @@ const fieldLabels = Object.freeze({
   actual_operator_ref: '实际人员',
   completed_quantity: '本次报工完工数量',
   effective_processing_hours: '本次有效加工工时',
-  reserved_wall_hours: '正式安排占用时长（自然小时）',
+  reserved_wall_hours: '原正式计划占用时长（小时）',
   end_time: '正式安排结束',
   start_time: '正式安排开始',
 });
 const scoreFieldLabels = Object.freeze({
   failed_ops: '未安排工序',
-  overdue_count: '算法超期批次',
-  total_tardiness_hours: '算法总拖期',
-  weighted_tardiness_hours: '算法加权拖期',
-  makespan_hours: '已排跨度',
-  changeover_count: '算法工种切换',
+  overdue_count: '超期批次',
+  total_tardiness_hours: '总拖期',
+  weighted_tardiness_hours: '加权拖期',
+  makespan_hours: '排产总时长',
+  changeover_count: '工种切换',
 });
 const number = (value, unit, precision = 0) => A.numberText(value, unit, precision);
-const localTime = (value) => (value === null ? '未记录' : F.dateTime(value, { seconds: true, fractions: true }));
+const localTime = (value) => (value === null ? '未记录' : F.dateTime(value, { seconds: true }));
 function Reason({ value }) {
   return value ? <p className="dh-note">{value.message}</p> : null;
 }
-function Raw({ value }) {
-  const text = React.useMemo(() => JSON.stringify(value, null, 2), [value]);
-  return <pre className="dh-saved-value">{text}</pre>;
-}
 // 文本取值按字段查词表（WorkbenchTerms.condition_value）：受控枚举显示中文，图号、分件编号等自由文本照原值。
 function SavedSide({ value, row }) {
-  const saved = value.value,
+  const hasDisplay = value.display_value !== null && value.display_value !== undefined;
+  const saved = hasDisplay ? value.display_value : value.value,
     field = row.field;
   const preview = !value.present
     ? '未保存'
     : value.state !== 'known'
       ? '待确认'
-      : field === 'hold_window'
-        ? WorkbenchTerms.hold_window(saved)
-        : row.entity.key === 'objective' && field === 'objective'
-          ? WorkbenchTerms.condition_value('objective', saved.name) +
-            '（评分顺序：' +
-            saved.field_order.map((item) => scoreFieldLabels[item]).join(' → ') +
-            '）'
-          : saved === null
-            ? '空值'
-            : saved === false
-              ? '否'
-              : saved === true
-                ? '是'
-                : field === 'target_objectives'
-                  ? saved.map((item) => WorkbenchTerms.condition_value(field, item)).join(' · ')
-                  : saved === ''
-                    ? '空文本'
+      : hasDisplay
+        ? typeof saved === 'boolean'
+          ? saved
+            ? '是'
+            : '否'
+          : String(saved)
+        : field === 'hold_window'
+          ? WorkbenchTerms.hold_window(saved)
+          : row.entity.key === 'objective' && field === 'objective'
+            ? WorkbenchTerms.condition_value('objective', saved.name) +
+              '（评分顺序：' +
+              saved.field_order.map((item) => scoreFieldLabels[item]).join(' → ') +
+              '）'
+            : saved === null || saved === ''
+              ? '未填写'
+              : saved === false
+                ? '否'
+                : saved === true
+                  ? '是'
+                  : field === 'target_objectives'
+                    ? saved.map((item) => WorkbenchTerms.condition_value(field, item)).join(' · ')
                     : typeof saved === 'string'
                       ? WorkbenchTerms.condition_value(field, saved)
                       : String(saved);
@@ -194,7 +195,7 @@ function EntryIdentity({ entry, reference, onEndComparison, busy }) {
       <div className="dh-detail-heading">
         <div>
           <h3 data-history-detail-title tabIndex={-1}>
-            {reference ? '记录对照' : entry.label}
+            {reference ? '记录对比' : entry.label}
           </h3>
           {!reference && (
             <p className="dh-note">
@@ -203,10 +204,8 @@ function EntryIdentity({ entry, reference, onEndComparison, busy }) {
           )}
         </div>
         <div className="dh-selected-scope">
-          {number(entry.scope.batch_count, '批次')} · {number(entry.scope.operation_count, '工序')}
-          <span className="dh-quantity">
-            批次原数量合计 {A.metricText(entry.scope.batch_quantity, { precision: 0 })}
-          </span>
+          {number(entry.scope.batch_count, '批')} · {number(entry.scope.operation_count, '道工序')}
+          <span className="dh-quantity">计划生产总数 {A.metricText(entry.scope.batch_quantity, { precision: 0 })}</span>
         </div>
       </div>
       {reference && (
@@ -219,14 +218,14 @@ function EntryIdentity({ entry, reference, onEndComparison, busy }) {
             </span>
           </span>
           <span>
-            <small>对照记录</small>
+            <small>对比基准</small>
             <strong>{reference.label}</strong>
             <span>
               {localTime(reference.occurred_at)} · {A.sourceLabel(reference)}
             </span>
           </span>
           <C.Button disabled={busy} onClick={onEndComparison}>
-            结束对照
+            结束对比
           </C.Button>
         </div>
       )}
@@ -234,23 +233,24 @@ function EntryIdentity({ entry, reference, onEndComparison, busy }) {
     </div>
   );
 }
-function MetricValue({ value, definition, sourceKind }) {
-  const baseline = A.comparisonBaselineLabel(value, sourceKind);
+function MetricValue({ value, definition }) {
+  const baseline = value.comparison_baseline_label;
   return (
     <>
       <strong className="dh-metric-value">{A.metricText(value, definition)}</strong>
       {value.value === null && value.known_count > 0 && value.known_subtotal !== null && (
-        <p className="dh-note">已知小计 {A.numberText(value.known_subtotal, value.unit, definition.precision)}</p>
+        <p className="dh-note">已统计部分：{A.numberText(value.known_subtotal, value.unit, definition.precision)}</p>
       )}
       {(!['full_admission', 'full_candidate'].includes(value.scope) || value.unknown_count > 0) && (
         <p className="dh-metric-scope">
           {WorkbenchTerms.metric_scopes[value.scope]}
-          {value.unknown_count > 0 && ' · 另有 ' + value.unknown_count + ' 项待确认'}
+          {value.unknown_count > 0 &&
+            ' · 另有 ' + value.unknown_count + ' ' + WorkbenchTerms.member_units[value.member_unit] + '待确认'}
         </p>
       )}
       {baseline && (
         <p className="dh-note" data-comparison-baseline={value.comparison_baseline || 'missing'}>
-          {'对照基准：' + baseline}
+          {'对比基准：' + baseline}
         </p>
       )}
       {value.value === null && <Reason value={value.reason} />}
@@ -266,15 +266,15 @@ function MetricTable({ entry, reference, definitions, comparison, compare }) {
       tabIndex={0}
       aria-label="历史指标表格滚动区域"
     >
-      <table className="wb-table" aria-label="历史指标原值">
-        <caption className="wb-visually-hidden">历史指标原值与对照</caption>
+      <table className="wb-table" aria-label="历史指标数值">
+        <caption className="wb-visually-hidden">历史指标数值与对比</caption>
         <thead>
           <tr>
             <th scope="col">结果指标</th>
             <th scope="col">当前记录</th>
             {compare && (
               <>
-                <th scope="col">对照记录</th>
+                <th scope="col">对比基准</th>
                 <th scope="col">变化</th>
               </>
             )}
@@ -290,12 +290,12 @@ function MetricTable({ entry, reference, definitions, comparison, compare }) {
               <tr key={definition.key} data-history-metric={definition.key}>
                 <th scope="row">{definition.label}</th>
                 <td>
-                  <MetricValue value={selected} definition={definition} sourceKind={entry.source_kind} />
+                  <MetricValue value={selected} definition={definition} />
                 </td>
                 {compare && (
                   <>
                     <td>
-                      <MetricValue value={before} definition={definition} sourceKind={reference.source_kind} />
+                      <MetricValue value={before} definition={definition} />
                     </td>
                     <td data-direction={comparable ? delta.direction : undefined}>
                       {delta ? (
@@ -308,6 +308,11 @@ function MetricTable({ entry, reference, definitions, comparison, compare }) {
                           {comparable && delta.direction !== 'equal' && (
                             <p className="dh-note">{directionLabels[delta.direction]}</p>
                           )}
+                          {!comparable &&
+                            delta.reason &&
+                            delta.reason.message.replace(/。$/, '') !== gateLabels[delta.state] && (
+                              <Reason value={delta.reason} />
+                            )}
                         </>
                       ) : (
                         '待确认'
@@ -335,17 +340,21 @@ function ResourceWindow({ entry, label, definitions }) {
         ),
       )
       .filter(Boolean);
+  const range = value.start !== null && value.end !== null ? F.rangeParts(value.start, value.end) : null;
   return (
     <div className="dh-resource-context">
-      <h4>{label}统计时间</h4>
-      <p>
-        {localTime(value.start)} 至 {localTime(value.end)}
-        <small className="dh-note">（含开始、不含结束）</small>
+      <h4>{label}统计时段</h4>
+      <p title={range ? range.title : undefined}>
+        {range
+          ? range.text
+          : (value.start === null ? '未记录' : F.dateTime(value.start)) +
+            ' 至 ' +
+            (value.end === null ? '未记录' : F.dateTime(value.end))}
       </p>
       <p className="dh-note">
-        {value.mode === 'absolute' ? '共同起止时间' : '各记录起点起 ' + number(value.days, '天')} · 设备{' '}
-        {value.cohort.machine_count === null ? '未知' : value.cohort.machine_count} · 人员{' '}
-        {value.cohort.operator_count === null ? '未知' : value.cohort.operator_count}
+        {value.mode === 'absolute' ? '统一统计时段' : '各次排产开始后 ' + number(value.days, '天')} · 设备{' '}
+        {value.cohort.machine_count === null ? '待确认' : value.cohort.machine_count} · 人员{' '}
+        {value.cohort.operator_count === null ? '待确认' : value.cohort.operator_count}
       </p>
       <Reason value={value.reason} />
       {metrics.length > 0 && (
@@ -354,16 +363,16 @@ function ResourceWindow({ entry, label, definitions }) {
           data-sticky-head
           data-wb-scroll-key={'decision-history-resource:' + label}
           tabIndex={0}
-          aria-label={label + '资源容量表格滚动区域'}
+          aria-label={label + '资源工时表格滚动区域'}
         >
-          <table className="wb-table" aria-label={label + '资源容量与分母'}>
-            <caption className="wb-visually-hidden">{label}资源容量与分母</caption>
+          <table className="wb-table" aria-label={label + '资源工时汇总'}>
+            <caption className="wb-visually-hidden">{label}资源工时汇总</caption>
             <thead>
               <tr>
                 <th scope="col">资源</th>
-                <th scope="col">窗口班内已占</th>
-                <th scope="col">窗口可排总时长</th>
-                <th scope="col">待确认工作</th>
+                <th scope="col">班表内已排工时</th>
+                <th scope="col">班表可排总工时</th>
+                <th scope="col">待确认工序数</th>
               </tr>
             </thead>
             <tbody>
@@ -400,9 +409,9 @@ function PairRows({ rows, categories, label }) {
         <caption className="wb-visually-hidden">{label}保存值</caption>
         <thead>
           <tr>
-            <th scope="col">对象</th>
+            <th scope="col">项目</th>
             <th scope="col">条件</th>
-            <th scope="col">对照记录</th>
+            <th scope="col">对比基准</th>
             <th scope="col">当前记录</th>
             <th scope="col">结果</th>
           </tr>
@@ -482,7 +491,7 @@ function Conclusion({ comparison, definitions }) {
         <p>改善：{value.improved_metric_keys.map((key) => names[key] || '其他指标').join('、')}</p>
       )}
       {value.worsened_metric_keys.length > 0 && (
-        <p>增加的代价：{value.worsened_metric_keys.map((key) => names[key] || '其他指标').join('、')}</p>
+        <p>变差：{value.worsened_metric_keys.map((key) => names[key] || '其他指标').join('、')}</p>
       )}
       <ConditionSummary value={comparison.conditions} />
       {comparison.objective && comparison.objective.state !== 'equal' && (
@@ -492,53 +501,24 @@ function Conclusion({ comparison, definitions }) {
   );
 }
 function Sources({ data, result }) {
-  const [open, setOpen] = React.useState(false);
   const entry = data && data.selection.entry,
     reference = data && data.selection.reference;
-  const entrySource = React.useMemo(
-    () =>
-      entry
-        ? {
-            identity: entry.identity,
-            times: entry.times,
-            baseline: entry.baseline,
-            source: entry.source,
-            scope: entry.scope,
-            reading_context: entry.reading_context,
-            metrics: entry.metrics,
-            issues: entry.issues,
-          }
-        : null,
-    [entry],
-  );
-  const referenceSource = React.useMemo(
-    () =>
-      reference
-        ? {
-            identity: reference.identity,
-            times: reference.times,
-            source: reference.source,
-            scope: reference.scope,
-            reading_context: reference.reading_context,
-            metrics: reference.metrics,
-          }
-        : null,
-    [reference],
-  );
   return (
-    <details className="dh-source-details" open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <details className="dh-source-details">
       <summary>数据来源</summary>
       {data && (
         <>
           <div>
             历次排产 {data.totals.run} 次 · 已采用方案 {data.totals.official} 次
           </div>
-          <div>刷新时间：{F.dateTime(result.meta.as_of, { seconds: true, fractions: true })}</div>
-          <WorkbenchReference value={result.meta.snapshot_ref} label="历史快照" />
+          <div>刷新时间：{F.dateTime(result.meta.as_of, { seconds: true })}</div>
+          <WorkbenchReference value={result.meta.snapshot_ref} label="数据版本" />
+          {entry && <WorkbenchReference value={entry.entry_ref} label="当前记录编号" />}
+          {reference && <WorkbenchReference value={reference.entry_ref} label="对比基准编号" />}
           {entry && (
             <dl className="dh-detail-meta">
               <div>
-                <dt>原正式基准</dt>
+                <dt>排产时的正式计划</dt>
                 <dd>
                   {entry.baseline.version === null
                     ? '版本未记录'
@@ -553,30 +533,13 @@ function Sources({ data, result }) {
               </div>
               <div>
                 <dt>时间来源</dt>
-                <dd>{timeBasisLabels[entry.time_basis] || (entry.time_basis === null ? '未记录' : '其他计算方式')}</dd>
+                <dd>{timeBasisLabels[entry.time_basis] || (entry.time_basis === null ? '未记录' : '其他时间来源')}</dd>
               </div>
               <div>
                 <dt>保存来源</dt>
                 <dd>{savedSourceLabels[entry.source.kind]}</dd>
               </div>
             </dl>
-          )}
-          {open && (
-            <div className="dh-source-grid">
-              {entrySource && <Raw value={entrySource} />}
-              {referenceSource && (
-                <>
-                  <h4>对照记录来源</h4>
-                  <Raw value={referenceSource} />
-                </>
-              )}
-              {entry && reference && (
-                <>
-                  <h4>条件与指标依据</h4>
-                  <Raw value={data.comparison} />
-                </>
-              )}
-            </div>
           )}
         </>
       )}
@@ -591,9 +554,9 @@ function Details({ data, onQuery, onOpen, busy, onEndComparison, conditionsOpen,
       <div className="dh-selection-prompt" data-history-detail-title tabIndex={-1} aria-label="记录详情">
         {reference ? (
           <>
-            <span>对照：{reference.label}，请选择另一条记录。</span>
+            <span>对比基准：{reference.label}，请选择另一条记录。</span>
             <C.Button disabled={busy} onClick={onEndComparison}>
-              结束对照
+              结束对比
             </C.Button>
           </>
         ) : (
@@ -651,10 +614,10 @@ function Details({ data, onQuery, onOpen, busy, onEndComparison, conditionsOpen,
               <summary>
                 {configurationChanged ? (
                   <>
-                    算法设置变化 {configurations.summary.different} 项 · 待确认 {configurations.summary.unknown} 项
+                    排产算法设置变化 {configurations.summary.different} 项 · 待确认 {configurations.summary.unknown} 项
                   </>
                 ) : (
-                  <>相同算法设置 · {configurations.summary.equal} 项</>
+                  <>相同排产算法设置 · {configurations.summary.equal} 项</>
                 )}
               </summary>
               <PairRows
@@ -662,15 +625,15 @@ function Details({ data, onQuery, onOpen, busy, onEndComparison, conditionsOpen,
                   configurationChanged ? row.state !== 'equal' : row.state === 'equal',
                 )}
                 categories={configurations.categories}
-                label={configurationChanged ? '算法设置变化' : '相同设置'}
+                label={configurationChanged ? '排产算法设置变化' : '相同排产算法设置'}
               />
               {configurationChanged && configurations.summary.equal > 0 && (
                 <details>
-                  <summary>相同设置 · {configurations.summary.equal} 项</summary>
+                  <summary>相同排产算法设置 · {configurations.summary.equal} 项</summary>
                   <PairRows
                     rows={configurations.rows.filter((row) => row.state === 'equal')}
                     categories={configurations.categories}
-                    label="相同设置"
+                    label="相同排产算法设置"
                   />
                 </details>
               )}
@@ -681,8 +644,8 @@ function Details({ data, onQuery, onOpen, busy, onEndComparison, conditionsOpen,
       {definitions.some(A.windowMetric) && (
         <details className="dh-condition-details">
           <summary>统计时段与资源范围</summary>
-          <ResourceWindow entry={entry} label="所选" definitions={definitions} />
-          {reference && <ResourceWindow entry={reference} label="对照" definitions={definitions} />}
+          <ResourceWindow entry={entry} label="当前记录" definitions={definitions} />
+          {reference && <ResourceWindow entry={reference} label="对比基准" definitions={definitions} />}
         </details>
       )}
     </section>

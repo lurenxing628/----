@@ -19,7 +19,7 @@ const hostLabels = {
   draining: '正在准备数据库恢复',
   restoring: '正在恢复数据库',
   restart_required: '恢复已结束，请重启软件',
-  recovery_required: '恢复记录需要核对',
+  recovery_required: '上次恢复结果需要核对',
 };
 const UNCONFIRMED_ORIGIN = '维护记录尚未确认数据库来源';
 const INVALID = '维护状态数据不完整或存在冲突，请重新查询并核对维护记录。';
@@ -49,10 +49,10 @@ function jobPath(jobRef) {
 function describe(host, op, activeOp, inFlight) {
   if (inFlight) {
     return {
-      title: '正在提交恢复请求',
-      state: op ? op.state_label : '正在提交恢复请求',
+      title: '正在提交恢复操作',
+      state: op ? op.state_label : '正在提交恢复操作',
       origin: op ? op.action_origin : UNCONFIRMED_ORIGIN,
-      guidance: '恢复请求正在提交，请稍候；请保留本次维护编号，勿关闭页面或重复恢复。',
+      guidance: '恢复操作正在提交，请稍候；请保留本次维护编号，勿关闭页面或重复恢复。',
       uncertain: true,
     };
   }

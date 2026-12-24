@@ -20,6 +20,8 @@ from tools.quality_gate_shared import (
     ENTRY_PYRIGHT_GATE_FULL,
     ENTRY_PYRIGHT_TOOLS_FULL,
     ENTRY_SOLVER_GO_GATE,
+    ENTRY_TABLE_DOCS_SYNC,
+    ENTRY_UI_COPY,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -176,6 +178,8 @@ def test_full_quality_gate_preserves_all_checks_and_merged_import_cycles():
         "dead_path_literals",
         "over_defense",
         "read_cache_boundary",
+        ENTRY_UI_COPY,
+        ENTRY_TABLE_DOCS_SYNC,
         ENTRY_DEAD_CODE_ISLANDS,
         ENTRY_SOLVER_GO_GATE,
         ENTRY_PYRIGHT_GATE_FULL,

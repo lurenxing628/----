@@ -8,7 +8,7 @@ const fieldNames = {
   quantity: '数量',
   due_date: '交期',
   priority: '优先级',
-  ready_status: '齐套显示',
+  ready_status: '齐套状态',
   ready_date: '齐套日期',
   remark: '备注',
 };
@@ -48,7 +48,7 @@ const columns = [
   { key: 'due_date', label: '交期', defaultWidth: 100, minWidth: 100, maxWidth: 600 },
   { key: 'progress', label: '工序进度', defaultWidth: 104, minWidth: 100, maxWidth: 600 },
   { key: 'priority', label: '优先级', defaultWidth: 80, minWidth: 80, maxWidth: 600 },
-  { key: 'ready_status', label: '齐套显示', defaultWidth: 96, minWidth: 94, maxWidth: 600 },
+  { key: 'ready_status', label: '齐套状态', defaultWidth: 96, minWidth: 94, maxWidth: 600 },
   { key: 'status', label: '状态', defaultWidth: 66, minWidth: 66, maxWidth: 600 },
 ];
 const columnSpec = Object.fromEntries(columns.map((col) => [col.key, col]));
@@ -71,6 +71,12 @@ function label(key, value) {
 // 字段原值（fields.ready_status、物料需求行的 ready_status）为空才是“未填写”，仍用 label。
 function readyLabel(value) {
   return value === null ? '待核对' : label('ready_status', value);
+}
+function opTypeLabel(op) {
+  const opType = op.resources.op_type;
+  if (!opType) return op.label;
+  const registered = WorkbenchFormat.resourceLabel(opType.business_code, opType.label);
+  return op.label !== opType.label && op.label !== registered ? op.label + '（' + registered + '）' : registered;
 }
 // 物料数量（需求量、已有到料、分次到料）按录入精度原样显示：批次详情、物料编辑与拆批、撤销拆批预检共用这一种写法。
 function amount(value) {
@@ -140,6 +146,7 @@ function admitDraft(value, original) {
 const APSBatchContract = {
   reason,
   readyLabel,
+  opTypeLabel,
   amount,
   membership,
   label,
@@ -162,6 +169,7 @@ export {
   APSBatchContract,
   reason,
   readyLabel,
+  opTypeLabel,
   amount,
   membership,
   label,

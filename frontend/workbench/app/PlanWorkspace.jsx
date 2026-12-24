@@ -401,11 +401,7 @@ function WorkspaceSession({
       return;
     }
     selectTask(null, false, false);
-    setRangeError(
-      failure(
-        risk ? '该批次在这份计划里没有已排工序，没有改选其他工序。' : '这份计划里找不到该批次，没有改选其他工序。',
-      ),
-    );
+    setRangeError(failure(risk ? '该批次在这份计划里没有已排工序。' : '这份计划里找不到该批次。'));
   }
   // 负荷或班表行跳到甘特：负荷投影与班表投影的资源集合一致，统一从已准备的资源占用里取该资源在读取范围内的第一道安排
   // （负荷投影已按实占段拆到各段资源上），并带上这道安排落在该资源上、读取范围内的那一段（SegmentLaneModel.resourceSegment，
@@ -568,6 +564,10 @@ function WorkspaceSession({
   const ready = !!data;
   const scopeWindow = data ? M.scopeWindow(data) : null;
   const scopeCaption = scopeWindow ? scopeWindow.caption : '';
+  const provenanceRange =
+    data && (data.provenance.accepted_at || data.provenance.finished_at)
+      ? F.rangeParts(data.provenance.accepted_at, data.provenance.finished_at)
+      : null;
   WorkbenchCaption.useCaption(
     data && !read.loading && !read.error && !paused
       ? {
@@ -581,7 +581,7 @@ function WorkspaceSession({
   );
   return (
     <div className="plana plan-workspace" data-plan-workspace>
-      <section className="plan-scope wb-surface" aria-label="方案与范围">
+      <section className="plan-scope wb-surface" aria-label="计划与范围">
         <Catalog
           catalog={catalog}
           selectedRef={planRef}
@@ -658,9 +658,7 @@ function WorkspaceSession({
             <Button icon="chart-gantt" disabled={read.loading} onClick={() => changeScope({}, null)}>
               完整计划
             </Button>
-            <p className="plan-muted plan-range-help">
-              可保留秒和小数秒。结束时刻不计入所选范围；完整计划可包含末端零工时工序。
-            </p>
+            <p className="plan-muted plan-range-help">留空起止时间可查看完整计划。</p>
           </form>
         )}
         <details className="plan-record-details">
@@ -668,7 +666,7 @@ function WorkspaceSession({
           {data && (
             <div className="plan-record-body">
               <p>{scopeCaption}</p>
-              <p>本次刷新时间：{F.dateTime(result.meta.as_of, { seconds: true, fractions: true })}</p>
+              <p>本次刷新时间：{F.dateTime(result.meta.as_of, { seconds: true })}</p>
               <PlanGanttSource data={data} />
               <PlanDetailsUI.Facts
                 items={[
@@ -676,7 +674,7 @@ function WorkspaceSession({
                     ? [
                         [
                           data.provenance.source_kind === 'trial_adoption' ? '试调创建时间' : '排产提交时间',
-                          F.dateTime(data.provenance.accepted_at, { seconds: true, fractions: true }),
+                          <time title={provenanceRange.startExact}>{provenanceRange.startText}</time>,
                         ],
                       ]
                     : []),
@@ -684,12 +682,12 @@ function WorkspaceSession({
                     ? [
                         [
                           data.provenance.source_kind === 'trial_adoption' ? '试调保存时间' : '排产结束时间',
-                          F.dateTime(data.provenance.finished_at, { seconds: true, fractions: true }),
+                          <time title={provenanceRange.endExact}>{provenanceRange.endText}</time>,
                         ],
                       ]
                     : []),
                   ...(data.provenance.adopted_at
-                    ? [['采用时间', F.dateTime(data.provenance.adopted_at, { seconds: true, fractions: true })]]
+                    ? [['采用时间', F.dateTime(data.provenance.adopted_at, { seconds: true })]]
                     : []),
                 ]}
               />

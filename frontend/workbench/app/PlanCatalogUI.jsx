@@ -108,7 +108,7 @@ function Catalog({ catalog, selectedRef, pinned, hasExplicitPlan, onFollowLatest
   const result = read.result,
     data = result && result.data;
   return (
-    <section ref={catalog.section} className="plan-catalog" aria-label="排产方案列表" data-collapsed={collapsed}>
+    <section ref={catalog.section} className="plan-catalog" aria-label="计划列表" data-collapsed={collapsed}>
       <div className="plan-toolbar plan-catalog-toolbar">
         {navigation}
         <label className="plan-catalog-picker">
@@ -173,7 +173,7 @@ function Catalog({ catalog, selectedRef, pinned, hasExplicitPlan, onFollowLatest
       <ErrorBox error={read.error} />
       {(read.error || paused) && (
         <div className="plan-pager">
-          <span>{paused ? '计划列表读取已取消。' : '计划列表没有读成功，已选的计划没有变。'}</span>
+          <span>{paused ? '计划列表读取已取消。' : '计划列表读取失败，请点「刷新列表」重试。'}</span>
           <Button icon="refresh-cw" onClick={() => refresh()}>
             刷新列表
           </Button>
@@ -182,12 +182,12 @@ function Catalog({ catalog, selectedRef, pinned, hasExplicitPlan, onFollowLatest
       {result && <Issues issues={result.warnings} />}
       {!collapsed && (
         <div className="plan-catalog-scroll wb-table-frame" data-wb-scroll-key="plan-catalog" data-sticky-head>
-          <table className="wb-table" aria-label="可选排产方案" aria-busy={read.loading}>
-            <caption className="wb-visually-hidden">可选排产方案</caption>
+          <table className="wb-table" aria-label="正式计划列表" aria-busy={read.loading}>
+            <caption className="wb-visually-hidden">正式计划列表</caption>
             <thead>
               <tr>
                 <th className="wb-col-key" scope="col">
-                  计划 / 方案
+                  正式计划
                 </th>
                 <th scope="col">版本</th>
                 <th scope="col">类型</th>
@@ -240,7 +240,7 @@ function Catalog({ catalog, selectedRef, pinned, hasExplicitPlan, onFollowLatest
       {data && !collapsed && (
         <div className="plan-pager">
           {selectedRef && !data.plans.some((plan) => plan.plan_ref === selectedRef) && (
-            <span className="plan-muted">已选计划不在本段，选择保持不变</span>
+            <span className="plan-muted">当前所选计划不在本页</span>
           )}
           <WorkbenchControls.Pager
             mode="cursor"

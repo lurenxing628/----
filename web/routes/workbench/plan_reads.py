@@ -72,7 +72,7 @@ from .read_context import (
 from .request_json import single_value_arguments
 
 _CURSOR_SCOPE = "workbench-plan-catalog-cursor-v1"
-_TOO_LARGE_MESSAGE = "这次要读的计划数据太多，系统没有给出不完整结果。请缩小日期范围后点「刷新」。"
+_TOO_LARGE_MESSAGE = "当前范围的计划数据过多，请缩小日期范围后点「刷新」。"
 
 
 @dataclass(frozen=True)
@@ -91,9 +91,7 @@ class _CachedPlanEntry:
 
 
 def _arguments(allowed):
-    single_value_arguments(
-        allowed, message="计划的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。"
-    )
+    single_value_arguments(allowed, message="计划的筛选条件无效，请刷新页面后重新选择。")
 
 
 def _response(data, snapshot):
@@ -274,9 +272,7 @@ def plan_list():
     _arguments(("collection", "size", "cursor", "snapshot_ref"))
     size = request.args.get("size", "20")
     if re.fullmatch(r"[1-9][0-9]?", size) is None:
-        raise WorkbenchCommandRejected(
-            "invalid_input", "每页数量要填 1 至 50 的整数，列表没有变化。请回到第 1 页重新查询。", 400
-        )
+        raise WorkbenchCommandRejected("invalid_input", "每页数量请填写 1 至 50 的整数，然后重新查询。", 400)
     scope = PlanCatalogScope(request.args.get("collection", "history"), int(size))
     scope_dict = scope.scope()
     seek, token = _cursor(scope_dict)
@@ -319,7 +315,7 @@ def plan_baseline(plan_ref):
     _arguments(("range_start", "range_end", "snapshot_ref", "page", "size"))
     token = request.args.get("snapshot_ref")
     if not token:
-        raise WorkbenchCommandRejected("invalid_input", "缺少当前计划的数据版本编号，请刷新页面后重试。", 400)
+        raise WorkbenchCommandRejected("invalid_input", "当前计划数据已过期，请刷新页面后重试。", 400)
     page_raw, size_raw = request.args.get("page", "1"), request.args.get("size", "5000")
     if re.fullmatch(r"[1-9][0-9]{0,5}", page_raw) is None or re.fullmatch(r"[1-9][0-9]{0,3}", size_raw) is None:
         raise WorkbenchCommandRejected("invalid_input", "原安排对比的分页参数不正确，请刷新页面后重试。", 400)
@@ -341,7 +337,7 @@ def plan_tasks(plan_ref):
     _arguments(("range_start", "range_end", "snapshot_ref", "page", "size"))
     token = request.args.get("snapshot_ref")
     if not token:
-        raise WorkbenchCommandRejected("invalid_input", "缺少当前计划的数据版本编号，请刷新页面后重试。", 400)
+        raise WorkbenchCommandRejected("invalid_input", "当前计划数据已过期，请刷新页面后重试。", 400)
     page_raw, size_raw = request.args.get("page", "1"), request.args.get("size", "5000")
     if re.fullmatch(r"[1-9][0-9]{0,5}", page_raw) is None or re.fullmatch(r"[1-9][0-9]{0,3}", size_raw) is None:
         raise WorkbenchCommandRejected("invalid_input", "工序安排的分页参数不正确，请刷新页面后重试。", 400)
@@ -366,7 +362,7 @@ def plan_gantt_graph(plan_ref):
     _arguments(("range_start", "range_end", "snapshot_ref"))
     token = request.args.get("snapshot_ref")
     if not token:
-        raise WorkbenchCommandRejected("invalid_input", "缺少当前计划的数据版本编号，请刷新页面后重试。", 400)
+        raise WorkbenchCommandRejected("invalid_input", "当前计划数据已过期，请刷新页面后重试。", 400)
     scope = PlanReadScope(plan_ref, request.args.get("range_start"), request.args.get("range_end"))
     return _cached_plan_read(
         "plan_gantt_graph",
@@ -382,7 +378,7 @@ def plan_capacity(plan_ref):
     _arguments(("range_start", "range_end", "snapshot_ref"))
     token = request.args.get("snapshot_ref")
     if not token:
-        raise WorkbenchCommandRejected("invalid_input", "缺少当前计划的数据版本编号，请刷新页面后重试。", 400)
+        raise WorkbenchCommandRejected("invalid_input", "当前计划数据已过期，请刷新页面后重试。", 400)
     scope = PlanReadScope(plan_ref, request.args.get("range_start"), request.args.get("range_end"))
     return _cached_plan_read(
         "plan_capacity",
@@ -398,9 +394,7 @@ def plan_export(plan_ref):
     _arguments(("format", "range_start", "range_end", "snapshot_ref"))
     fmt, token = request.args.get("format"), request.args.get("snapshot_ref")
     if fmt not in ("csv", "xlsx") or not token:
-        raise WorkbenchCommandRejected(
-            "invalid_input", "没有选好导出格式，或数据已更新，没有开始下载。请点「刷新」后重新点「导出计划」。", 400
-        )
+        raise WorkbenchCommandRejected("invalid_input", "请选择导出格式，或点「刷新」后重新点「导出」。", 400)
     scope = PlanReadScope(plan_ref, request.args.get("range_start"), request.args.get("range_end"))
     resolve_plan_version(g.db, scope.plan_ref, logger=current_app.logger)
     scope_text = content_text(scope.scope())

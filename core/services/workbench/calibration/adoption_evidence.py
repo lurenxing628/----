@@ -72,7 +72,5 @@ def build_evidence(facts: EvidenceFacts) -> CalibrationAdoptionEvidence:
     )
     encoded = evidence.audit_document()
     if len(encoded.encode("utf-8")) > MAX_EVIDENCE_BYTES:
-        raise WorkbenchCommandRejected(
-            "query_too_large", "采用依据超过 8 MB，系统没有截断完工记录，请缩小范围后重试。", 413
-        )
+        raise WorkbenchCommandRejected("query_too_large", "采用依据超过 8 MB，请缩小范围后重试。", 413)
     return evidence

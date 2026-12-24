@@ -141,9 +141,7 @@ class BatchFactScope:
             row = self.row(facts, "WorkbenchEntityRefs", "ref", ref)
             identity = WorkbenchEntityIdentity.from_row(row) if row else None
         if identity is None or not identity.active or identity.kind != kind:
-            raise WorkbenchCommandRejected(
-                "entity_not_found", "这条记录已经不在了，请重新选择。请刷新后重新选择。", 404
-            )
+            raise WorkbenchCommandRejected("entity_not_found", "这条记录已经不在了，请刷新后重新选择。", 404)
         if facts is None and self._can_cache_unloaded():
             self.resolved_identity = (ref, kind, identity)
         return identity
@@ -155,9 +153,7 @@ class BatchFactScope:
                 return self.resolved_batch[1], self.resolved_batch[2]
             resolved = self.reader.single.active_batch_with_identity_by_ref(ref)
             if resolved is None:
-                raise WorkbenchCommandRejected(
-                    "entity_not_found", "这条记录已经不在了，请重新选择。请刷新后重新选择。", 404
-                )
+                raise WorkbenchCommandRejected("entity_not_found", "这条记录已经不在了，请刷新后重新选择。", 404)
             identity, row = resolved
             if self._can_cache_unloaded():
                 self.resolved_batch = (ref, identity, row)

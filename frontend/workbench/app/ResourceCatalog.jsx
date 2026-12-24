@@ -4,12 +4,20 @@ import S from './shared/session/command-session.js';
 import APSResourceAPI from './resource-api.js';
 import { useQuery } from './shared/session/query.js';
 import M from './ResourceCatalogModel.js';
-import { Modal, Button, ErrorBox, Issues, focusFirstInvalid, EmptyState, Pager } from './ResourceControls.jsx';
+import {
+  Modal,
+  Button,
+  CommandAction,
+  ErrorBox,
+  Issues,
+  focusFirstInvalid,
+  EmptyState,
+  Pager,
+} from './ResourceControls.jsx';
 import Editor from './ResourceCatalogEditor.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import { Feedback } from './ResourceForms.jsx';
-import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import { useGuardedRun } from './shared/session/preview-session.js';
 import { useWriteBasis } from './shared/session/write-basis.js';
 import { isEntityNotFound, useSubjectLifecycle } from './shared/session/subject-lifecycle.js';
@@ -343,14 +351,25 @@ function ResourceCatalog({ kind, onClose, onCommitted }) {
     setError(notice ? failure(notice) : null);
   }
   // 打开编辑器读到的详情或新增列表必带写入上下文和写票；能否发起新保存只看持有者：最近一次刷新失败、或这张票已被明确判过期都要先刷新。
+  const tokenUnavailable = Boolean(editor && !basis.usable(context.write_token));
+  const showRefresh =
+    Boolean(editor) &&
+    !done &&
+    !command.busy &&
+    !lifecycle.retired &&
+    (reread.loading ||
+      basis.loadFailed ||
+      tokenUnavailable ||
+      command.stale ||
+      Boolean(command.error && !C.fieldErrors(command.error).length));
   const reason = editor
     ? lifecycle.retired
-      ? '当前资料已删除或不存在，请关闭窗口。'
+      ? '当前资料已删除或不存在，请关闭弹窗。'
       : review
         ? '请先核对最新资料。'
         : reread.loading || basis.loadFailed
           ? '最新资料尚未刷新成功，请再次刷新或取消关闭。'
-          : !basis.usable(context.write_token)
+          : tokenUnavailable
             ? WorkbenchTerms.outcomes.stale
             : editor.action === 'delete'
               ? C.blocked(context, kind, 'delete')
@@ -358,12 +377,7 @@ function ResourceCatalog({ kind, onClose, onCommitted }) {
     : '';
   async function submit(event) {
     event.preventDefault();
-    if (command.unconfirmed && !locked && !done) {
-      setError(null);
-      await command.replay();
-      return;
-    }
-    if (locked || done || !editor || lifecycle.inactive || reason) return;
+    if (command.unconfirmed || locked || done || !editor || lifecycle.inactive || reason) return;
     try {
       const input = editor.action === 'delete' ? {} : M.input(kind, editor.draft, base);
       const changeMeta =
@@ -406,17 +420,27 @@ function ResourceCatalog({ kind, onClose, onCommitted }) {
                 <Button onClick={() => requestClose('list')} disabled={locked}>
                   返回列表
                 </Button>
-                <Button
-                  type="submit"
-                  form={formId}
-                  className={'btn ' + (editor.action === 'delete' ? 'danger' : 'primary')}
-                  icon={editor.action === 'delete' ? 'trash-2' : 'check'}
-                  reason={command.unconfirmed ? '' : reason}
-                  reasonDisplay={reason === WorkbenchTerms.outcomes.stale ? 'tooltip' : 'inline'}
-                  disabled={command.unconfirmed ? locked : locked || lifecycle.inactive}
+                <CommandAction
+                  pending={command.unconfirmed}
+                  busy={command.busy}
+                  locked={locked}
+                  onReplay={() => {
+                    setError(null);
+                    command.replay();
+                  }}
                 >
-                  {editor.action === 'delete' ? '确认删除' : '保存'}
-                </Button>
+                  <Button
+                    type="submit"
+                    form={formId}
+                    className={'btn ' + (editor.action === 'delete' ? 'danger' : 'primary')}
+                    icon={editor.action === 'delete' ? 'trash-2' : 'check'}
+                    reason={reason}
+                    reasonDisplay={reason === WorkbenchTerms.outcomes.stale ? 'tooltip' : 'inline'}
+                    disabled={locked || lifecycle.inactive}
+                  >
+                    {editor.action === 'delete' ? '确认删除' : '保存'}
+                  </Button>
+                </CommandAction>
               </>
             )}
             {done && (
@@ -447,12 +471,13 @@ function ResourceCatalog({ kind, onClose, onCommitted }) {
           )}
           <ErrorBox error={error} excludePaths={markedPaths} />
           <Feedback command={command} excludePaths={markedPaths} />
-          {command.intent && command.busy && <WorkbenchReference entries={{ 操作编号: command.intent.request_key }} />}
-          {editor && !done && !command.busy && (
+          {editor && !done && !command.busy && (showRefresh || (review && !lifecycle.retired)) && (
             <div className="rc-pattern">
-              <Button icon="refresh-cw" disabled={locked || lifecycle.retired} onClick={reloadReview}>
-                {WorkbenchTerms.refresh_latest}
-              </Button>
+              {showRefresh && (
+                <Button icon="refresh-cw" disabled={locked || lifecycle.retired} onClick={reloadReview}>
+                  {WorkbenchTerms.refresh_latest}
+                </Button>
+              )}
               {review && !lifecycle.retired && (
                 <div className="match-note rc-note">
                   <p>最新资料已读取，已填写的内容保持不变。请核对后继续编辑。</p>

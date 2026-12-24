@@ -37,30 +37,33 @@ function Facts({ items }) {
   );
 }
 function OccupancyDetails({ row }) {
+  const isOperator = row.kind === 'operator';
   return (
     <details className="plan-row-details">
-      <summary>安排跨度明细</summary>
+      <summary>工时明细</summary>
       <Facts
         items={[
-          ['工序区间累加', F.hours(row.arranged_hours, 2)],
-          ['自然跨度已占', F.hours(row.occupied_hours, 2)],
-          ['自然跨度重叠', F.hours(row.overlap_hours, 2)],
+          ['工序总工时', F.hours(row.arranged_hours, 2)],
+          ['实际占用时长', F.hours(row.occupied_hours, 2)],
+          ['排程冲突重叠', F.hours(row.overlap_hours, 2)],
           [
-            '安排跨度跨非工作时段',
+            '落在非工作时段',
             row.outside_available_hours === null ? '暂无数据' : F.hours(row.outside_available_hours, 2),
           ],
         ]}
       />
       <p className="plan-muted">
-        工序区间累加按各道工序分别计时；自然跨度已占按资源同时看机上限计算（设备上限为
-        1，人员按所设上限，允许范围内并行全部计入）；自然跨度重叠只统计涉及计划安排且超过上限的时段（同一时段只计一次，纯历史实绩并行不计排程冲突）；非工作时段部分既含计划保留的休息和夜间等待，也含已保存的班外实绩。
+        {isOperator
+          ? '实际占用按该人员设定的同时看机上限计算，允许范围内的并行工序均计入；冲突重叠仅统计超出上限的计划时段。'
+          : '实际占用按单台设备计算；冲突重叠仅统计同一时段重复安排的计划。'}
+        非工作时段包含休息等待与班外报工。
       </p>
     </details>
   );
 }
-function TimeValue({ value }) {
+function TimeValue({ value, text, title }) {
   if (!value) return '暂无数据';
-  const formatted = F.dateTimeWithTitle(value);
+  const formatted = text ? { text, title } : F.dateTimeWithTitle(value);
   return <time title={formatted.title}>{formatted.text}</time>;
 }
 function CalendarWindows({ windows, windowsComplete, loading, error, onRetry }) {
@@ -216,13 +219,15 @@ function TaskDetail({
     ]) {
       const delta = comparison.afterTime[field] - comparison.beforeTime[field];
       if (delta) {
-        const minutes = Math.abs(delta) >= 60000,
-          value = Math.abs(delta) / (minutes ? 60000 : 1000);
+        const minutes = Math.abs(delta) >= 60000;
         changes.push([
           label + '变化',
-          (delta < 0 ? '提前 ' : '延后 ') +
-            F.number(value, { digits: minutes ? 2 : 6, trim: true }) +
-            (minutes ? ' 分钟' : ' 秒'),
+          F.directionalDelta(delta / (minutes ? 60000 : 1000), {
+            trim: true,
+            positive: '延后',
+            negative: '提前',
+            unit: minutes ? ' 分钟' : ' 秒',
+          }),
         ]);
       }
     }
@@ -234,7 +239,7 @@ function TaskDetail({
       if (!comparison.changed_fields.includes(refKey)) continue;
       const headChanged = comparison.before[refKey] !== comparison.after[refKey];
       changes.push([
-        label + (headChanged ? '变化' : '变化（含后续实占段）'),
+        label + (headChanged ? '变化' : '变化（含续排段）'),
         resourceSequenceLabel(comparison.before_resources[kind], kind) +
           (headChanged ? ' → ' : ' ⇒ ') +
           resourceSequenceLabel(comparison.after_resources[kind], kind),
@@ -272,6 +277,15 @@ function TaskDetail({
     shownSelection.current = selectionKey;
     if (previous && previous !== selectionKey) (compact ? bodyRef.current : panel.current).scrollTop = 0;
   }, [selectionKey]);
+  const taskRange = task && (task.start || task.end) ? F.rangeParts(task.start, task.end) : null;
+  const beforeRange =
+    comparison && comparison.before && (comparison.before.start || comparison.before.end)
+      ? F.rangeParts(comparison.before.start, comparison.before.end)
+      : null;
+  const afterRange =
+    comparison && comparison.after && (comparison.after.start || comparison.after.end)
+      ? F.rangeParts(comparison.after.start, comparison.after.end)
+      : null;
   const isContinuation = Boolean(task && task.retention_reason === 'wip_continuation');
   const isPausedRemainder = Boolean(
     task &&
@@ -323,31 +337,21 @@ function TaskDetail({
                     : []),
                   ...(isPausedRemainder
                     ? [
-                        ['全单目标件数', M.quantityLabel(task.quantity, task.quantity_reason)],
+                        ['全单目标件数', M.quantityLabel(task.quantity)],
                         [
-                          '本次剩余排槽件数',
-                          M.quantityLabel(
-                            task.slot_quantity != null ? task.slot_quantity : task.remaining_quantity,
-                            task.quantity_reason,
-                          ),
+                          '本次剩余加工件数',
+                          M.quantityLabel(task.slot_quantity != null ? task.slot_quantity : task.remaining_quantity),
                         ],
                         [
-                          '本次标准需求',
+                          '本次标准工时',
                           task.required_standard_hours != null ? F.hours(task.required_standard_hours, 2) : '未记录',
                         ],
                       ]
-                    : [['本工序目标量', M.quantityLabel(task.quantity, task.quantity_reason)]]),
+                    : [['本工序目标量', M.quantityLabel(task.quantity)]]),
                   ...(!compact
                     ? [
-                        ['计划来源整批量', M.quantityLabel(task.batch_quantity, task.quantity_reason)],
-                        [
-                          '数量依据',
-                          task.quantity_reason
-                            ? M.quantityReasons[task.quantity_reason]
-                            : task.quantity_basis === 'run_admission'
-                              ? '来自上次排产候选方案的数据，已核对采用记录'
-                              : '来自新增试调草稿时的数据，已核对采用记录',
-                        ],
+                        ['计划来源整批量', M.quantityLabel(task.batch_quantity)],
+                        ['数量依据', task.quantity_basis === 'run_admission' ? '来自排产候选方案' : '来自试调草稿'],
                       ]
                     : []),
                   ...(PointContract.isPoint(task)
@@ -356,8 +360,22 @@ function TaskDetail({
                         ['本工序占用', '0 小时 · 不占设备人员'],
                       ]
                     : []),
-                  ['预计开始', <TimeValue value={task.start} />],
-                  [isContinuation ? '预计完工' : '预计结束', <TimeValue value={task.end} />],
+                  [
+                    '预计开始',
+                    <TimeValue
+                      value={task.start}
+                      text={taskRange && taskRange.startText}
+                      title={taskRange && taskRange.startExact}
+                    />,
+                  ],
+                  [
+                    isContinuation ? '预计完工' : '预计结束',
+                    <TimeValue
+                      value={task.end}
+                      text={taskRange && taskRange.endText}
+                      title={taskRange && taskRange.endExact}
+                    />,
+                  ],
                   ['安排时长', F.hours((taskFact.end - taskFact.start) / 3600000, 2)],
                   // 设备、人员与外协供应商读这道安排自己冻结的名称（与甘特条同一取名 M.barLabel 与 ArrangementExecutor）：同一台设备的保留安排记建稿名、新槽记保存名，
                   // 原安排与当前安排各写各的；外协工序严格按冻结 source 显示设备/人员「不适用」并列外协供应商，不靠资源为空反猜。
@@ -403,15 +421,8 @@ function TaskDetail({
               <DetailSection title="计划来源" collapsible>
                 <Facts
                   items={[
-                    ['计划来源整批量', M.quantityLabel(task.batch_quantity, task.quantity_reason)],
-                    [
-                      '数量依据',
-                      task.quantity_reason
-                        ? M.quantityReasons[task.quantity_reason]
-                        : task.quantity_basis === 'run_admission'
-                          ? '来自上次排产候选方案的数据，已核对采用记录'
-                          : '来自新增试调草稿时的数据，已核对采用记录',
-                    ],
+                    ['计划来源整批量', M.quantityLabel(task.batch_quantity)],
+                    ['数量依据', task.quantity_basis === 'run_admission' ? '来自排产候选方案' : '来自试调草稿'],
                   ]}
                 />
               </DetailSection>
@@ -435,10 +446,54 @@ function TaskDetail({
                       items={[
                         ['变化', comparisonChanges[comparison.change]],
                         ...changes,
-                        ['原开始', comparison.before ? <TimeValue value={comparison.before.start} /> : '未记录'],
-                        ['原结束', comparison.before ? <TimeValue value={comparison.before.end} /> : '未记录'],
-                        ['当前开始', comparison.after ? <TimeValue value={comparison.after.start} /> : '未记录'],
-                        ['当前结束', comparison.after ? <TimeValue value={comparison.after.end} /> : '未记录'],
+                        [
+                          '原开始',
+                          comparison.before ? (
+                            <TimeValue
+                              value={comparison.before.start}
+                              text={beforeRange && beforeRange.startText}
+                              title={beforeRange && beforeRange.startExact}
+                            />
+                          ) : (
+                            '未记录'
+                          ),
+                        ],
+                        [
+                          '原结束',
+                          comparison.before ? (
+                            <TimeValue
+                              value={comparison.before.end}
+                              text={beforeRange && beforeRange.endText}
+                              title={beforeRange && beforeRange.endExact}
+                            />
+                          ) : (
+                            '未记录'
+                          ),
+                        ],
+                        [
+                          '当前开始',
+                          comparison.after ? (
+                            <TimeValue
+                              value={comparison.after.start}
+                              text={afterRange && afterRange.startText}
+                              title={afterRange && afterRange.startExact}
+                            />
+                          ) : (
+                            '未记录'
+                          ),
+                        ],
+                        [
+                          '当前结束',
+                          comparison.after ? (
+                            <TimeValue
+                              value={comparison.after.end}
+                              text={afterRange && afterRange.endText}
+                              title={afterRange && afterRange.endExact}
+                            />
+                          ) : (
+                            '未记录'
+                          ),
+                        ],
                       ]}
                     />
                     {!comparison.before_in_scope && comparison.before && (
@@ -645,7 +700,7 @@ function Conflicts({ data, prepared }) {
                           </div>
                         ))}
                       </td>
-                      <td title={range.title + '（不含结束时刻）'}>{range.text}</td>
+                      <td title={range.title}>{range.text}</td>
                     </tr>
                   );
                 })}
@@ -744,10 +799,10 @@ function ProjectionTables({
           <div>
             <p>
               占用比例 = 班表内已占时间 ÷
-              可排总时长。设备按单台计算，人员的可排总时长与班表内已占时间按所设“同时看机上限”的机位容量计算，允许范围内的并行安排均计入有效占用。
+              可排总时长。设备按单台计算，人员按所设“同时看机上限”计算，允许范围内的并行工序均计入。
             </p>
             <p>
-              班表内重叠表示同一资源在可排时段内同时安排超过看机上限的冲突时间；落在非工作时段的部分（含计划保留与已保存班外实绩）单列在详情。
+              班表内重叠表示可排时段内超出上限的冲突时间；落在非工作时段的部分（含计划保留与班外报工）可在详情中查看。
             </p>
           </div>
         </details>

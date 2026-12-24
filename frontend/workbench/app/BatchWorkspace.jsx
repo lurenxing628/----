@@ -194,7 +194,7 @@ function BatchWorkspace({ initialContext, onNav }) {
   const busy = previewSession.loading || selecting || pinning;
   WorkbenchGuards.useDirtyGuard({
     dirty: pinning || pinKey.unconfirmed,
-    message: '上次批次钉死操作结果尚未确认，离开前请先重试核对或放弃本次重试。',
+    message: '上次批次钉死操作尚未收到结果，离开前请先点「重试并核对结果」或放弃本次重试。',
   });
   const [bulk, setBulk] = React.useState(emptyBulk);
   // 工序更新草稿（syncDraft）与最近一次已提交并收到响应的输入（submittedSync）统一由宿主持有：
@@ -591,10 +591,10 @@ function BatchWorkspace({ initialContext, onNav }) {
         <div className="field-note" role="status" data-batch-pin-pending>
           <span>
             上次「{pendingPin.meta.code} {pendingPin.meta.pinned ? '钉死' : '解除钉死'}
-            」提交结果尚未确认，请按上次提交重试核对。
+            」操作尚未收到结果，请点「重试并核对结果」（不会重复执行）。
           </span>
           <Button icon="refresh-cw" className="btn primary" data-batch-pin-replay onClick={replayPin}>
-            重试核对上次结果
+            重试并核对结果
           </Button>
           <Button icon="x" data-batch-pin-abandon onClick={abandonPin}>
             放弃本次重试
@@ -766,7 +766,7 @@ function BatchWorkspace({ initialContext, onNav }) {
           <div className="toolbar batch-selection">
             <span>
               已选 {selected.length} 个批次
-              {selected.some((ref) => !entityRefs || !entityRefs.has(ref)) ? ' · 含非当前页记录' : ''}
+              {selected.some((ref) => !entityRefs || !entityRefs.has(ref)) ? ' · 含其他页已选' : ''}
             </span>
             <Button onClick={selectFiltered} disabled={blocked || !snapshot}>
               全选当前筛选
@@ -901,7 +901,7 @@ function BatchWorkspace({ initialContext, onNav }) {
           <div className="modal-b form batch-fields batch-filters">
             {[
               ['status', '状态', B.statuses],
-              ['ready_status', '齐套显示', B.ready],
+              ['ready_status', '齐套状态', B.ready],
             ].map(([key, label, options]) => (
               <Field label={label} key={key}>
                 <select

@@ -10,6 +10,7 @@ from core.models.objective import OBJECTIVE_SPECS
 from core.models.process_route_text import parse_explicit_route, serialize_route_rows
 from core.services.report.plan_labels import NOT_APPLICABLE_LABEL, UNSPECIFIED_SUPPLIER_LABEL, planned_review_labels
 from core.services.workbench.facts.execution_projection import EXECUTION_STATE_TEXT
+from core.services.workbench.facts.export_cells import csv_cell as py_csv_cell
 from core.services.workbench.report.columns import DEFAULT_REPORT_TOPIC, REPORT_TOPICS
 from core.services.workbench.report.compact_facts import ReportPlanRow
 from core.shared.local_datetime import datetime_to_us
@@ -265,3 +266,41 @@ def test_cross_language_process_route_draft_matches_python38_isspace():
         for name, actual in zip(cases, report["serializedByCp"][str(cp)]):
             assert actual == serialize_route_rows([("10", name)])
             assert parse_explicit_route(actual) == [("10", name)]
+
+
+def test_cross_language_csv_cell_matches_backend_export_cells():
+    samples = [
+        None,
+        "",
+        "普通文本",
+        '含"引号"文本',
+        "'abc",
+        "''",
+        "'=1+1",
+        "=SUM(A1:A2)",
+        "  =1+1",
+        "+1",
+        "-2.5",
+        "@cmd",
+        "\tleading-tab",
+        "\rleading-cr",
+        "\nleading-lf",
+        "000001",
+        "1234567890123456",
+        "1e5",
+        ".5",
+        0,
+        12.5,
+    ]
+    report = _eval_esm_json(
+        f"""
+        const {{ csvCell }} = await load('shared/csv.js');
+        const samples = {json.dumps(samples, ensure_ascii=False)};
+        console.log(JSON.stringify({{ cells: samples.map(csvCell) }}));
+        """
+    )
+    assert len(report["cells"]) == len(samples)
+    for sample, js_cell in zip(samples, report["cells"]):
+        py_val = py_csv_cell(sample)
+        expected = py_val if type(sample) in (int, float) else '"' + py_val.replace('"', '""') + '"'
+        assert js_cell == expected, f"Mismatch for {sample!r}: js={js_cell!r}, expected={expected!r}"

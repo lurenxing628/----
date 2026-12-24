@@ -64,18 +64,15 @@ body.aps-workbench .batch-table-frame :is(th,td):first-child:not([colspan]) { te
 .batch-workspace .batch-column-resizer:is(:hover,:focus-visible)::before { border-color:var(--ui-info-text); }
 .batch-workspace .batch-table-frame .pill { padding-inline:var(--space-1); white-space:nowrap; }
 body.aps-workbench .batch-scroll-bar,
-body.aps-workbench .batch-scroll-actions > .wb-button-host { display:none; }
-.batch-table-frame .batch-scroll-actions { display:flex; justify-content:center; align-items:center; gap:var(--space-3); }
-body.aps-workbench .batch-scroll-actions button.linkbtn { color:var(--ui-info-text); gap:var(--space-1); }
+body.aps-workbench .batch-scroll-bar > .wb-button-host { display:none; }
+body.aps-workbench .batch-scroll-bar button.linkbtn { color:var(--ui-info-text); gap:var(--space-1); }
 @media screen {
-  body.aps-workbench .batch-table-frame:not([data-sticky-release])[data-overflow-left] .batch-scroll-actions > :first-child,
-  body.aps-workbench .batch-table-frame:not([data-sticky-release])[data-overflow-right] .batch-scroll-actions > :last-child { display:inline-flex; }
-  body.aps-workbench .batch-scroll-bar:has(+ .batch-table-frame[data-sticky-release]:is([data-overflow-left],[data-overflow-right])) {
+  body.aps-workbench .batch-scroll-bar:has(+ .batch-table-frame:is([data-overflow-left],[data-overflow-right])) {
     display:flex; justify-content:flex-end; align-items:center; gap:var(--space-3);
     padding:var(--space-1) var(--space-3); background:var(--ui-surface-muted); border-top:1px solid var(--wb-rule);
   }
-  body.aps-workbench .batch-scroll-bar:has(+ .batch-table-frame[data-sticky-release][data-overflow-left]) > :first-child,
-  body.aps-workbench .batch-scroll-bar:has(+ .batch-table-frame[data-sticky-release][data-overflow-right]) > :last-child { display:inline-flex; }
+  body.aps-workbench .batch-scroll-bar:has(+ .batch-table-frame[data-overflow-left]) > :first-child,
+  body.aps-workbench .batch-scroll-bar:has(+ .batch-table-frame[data-overflow-right]) > :last-child { display:inline-flex; }
 }
 
 .plana.batch-workspace .batch-fields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--space-3) var(--space-4); }
@@ -105,9 +102,7 @@ body.aps-workbench .batch-scroll-actions button.linkbtn { color:var(--ui-info-te
   display:flex; flex-wrap:wrap; align-items:baseline; gap:var(--space-1) var(--space-3); margin:10px 0 0;
   padding:var(--space-2) var(--space-3); font-size:var(--font-size-2); background:var(--ui-surface-muted);
 }
-.batch-workspace .batch-restriction p { margin:0; }
-.batch-workspace .batch-restriction details { color:var(--ui-info-muted); }
-.batch-workspace .batch-restriction details:not([open]), .batch-workspace .batch-readiness { padding-inline-start:var(--space-3); border-inline-start:1px solid var(--wb-rule); }
+.batch-workspace .batch-readiness { padding-inline-start:var(--space-3); border-inline-start:1px solid var(--wb-rule); }
 .batch-workspace [data-batch-detail] summary { color:var(--ui-info-text); }
 .batch-workspace .batch-template-action { margin-top:10px; padding-top:var(--space-2); border-top:1px solid var(--wb-hairline); font-size:var(--font-size-2); }
 .batch-workspace .batch-basics > details { margin-top:var(--space-2); }

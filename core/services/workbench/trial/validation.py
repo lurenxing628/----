@@ -451,7 +451,7 @@ class TrialValidator:
         if row["original"]["operation"]["source"] == "external" and (
             machine_ref is not None or operator_ref is not None
         ):
-            reject("external_internal_resource", "外协工序必须明确使用空内部资源。", 422)
+            reject("external_internal_resource", "外协工序不能选择厂内设备或人员。", 422)
         paused = self.paused_remainders.get(row["operation_ref"])
         if start is not None and paused is not None and start < paused.pause_release_at:
             reject("before_execution_release", "暂停工序的剩余安排不能早于暂停后的最早可重排时间。", 422)

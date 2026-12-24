@@ -255,7 +255,7 @@ def test_external_frozen_supplier_unassigned_literal_none_and_padded_name_bounda
     assert (delivery["summary"]["operations"], delivery["summary"]["production_reports"]) == (5, 3)
     assert (delivery["summary"]["effective_processing_hours"], delivery["summary"]["unknown_hour_events"]) == (1.5, 0)
     by_label = {row["operation_label"]: row for row in delivery["rows"]}
-    assert by_label["OP1 / Turning"]["machine_label"] == "Literal None Machine"
+    assert by_label["OP1 / Turning"]["machine_label"] == "None · Literal None Machine"
     assert by_label["OP-UNASSIGNED / Turning"]["machine_label"] == "未填写"
     assert "OP-PAD /  A " in by_label
     assert (by_label["OP-EXT-S / 电镀"]["supplier_label"], by_label["OP-EXT-S / 电镀"]["actual_machine_label"]) == (
@@ -273,7 +273,9 @@ def test_external_frozen_supplier_unassigned_literal_none_and_padded_name_bounda
     assert [row["operation_label"] for row in unassigned_only["rows"]] == ["OP-UNASSIGNED / Turning"]
 
     machines_rows = client.get(url, query_string={"topic": "machines"}).get_json()["data"]["rows"]
-    assert [(r["resource_label"], r["production_reports"]) for r in machines_rows] == [("Literal None Machine", 1)]
+    assert [(r["resource_label"], r["production_reports"]) for r in machines_rows] == [
+        ("None · Literal None Machine", 1)
+    ]
 
     official = client.get("/api/workbench/v1/reports/official-review")
     assert official.status_code == 200
@@ -290,6 +292,11 @@ def test_external_frozen_supplier_unassigned_literal_none_and_padded_name_bounda
         exported = {r[idx_op]: (r[idx_plan], r[idx_act]) for r in ws.iter_rows(min_row=2, values_only=True)}
     finally:
         wb.close()
+    assert exported["OP1 / Turning"] == (
+        "None · Literal None Machine / None · Literal None Operator",
+        "None · Literal None Machine / None · Literal None Operator",
+    )
+    assert exported["OP-UNASSIGNED / Turning"] == ("未安排计划资源", "未填写 / 未填写")
     assert exported["OP-EXT-S / 电镀"] == ("外协供应商：电镀一厂", "不适用")
     assert exported["OP-EXT-N / 电镀"] == ("未指定外协供应商", "不适用")
     assert "OP-PAD /  A " in exported

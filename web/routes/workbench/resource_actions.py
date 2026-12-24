@@ -72,7 +72,7 @@ def _upload(kind):
             "只支持 CSV 或 XLSX 按编号增量导入，工种还要选自制或外协；数据没有改动。请换用正确的文件后点「开始预检」。",
             400,
         )
-    content = read_upload_file("文件超过本机允许的大小，一行都没有导入。请缩小文件后重新点「开始预检」。")
+    content = read_upload_file("文件超过允许的大小，请缩小文件后重新点「开始预检」。")
     return content, fmt, mode, category
 
 

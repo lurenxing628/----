@@ -110,7 +110,7 @@ def _pattern(value):
     parsed = [_pattern_day(row, "fields.pattern." + str(index)) for index, row in enumerate(value)]
     order = sorted(range(len(parsed)), key=lambda index: parsed[index][0]["day_offset"])
     if [parsed[index][0]["day_offset"] for index in order] != list(range(len(parsed))):
-        raise ValidationError("班次周期必须从第0天连续填写，不能重复或遗漏日期。", field="fields.pattern")
+        raise ValidationError("班次周期必须从第 1 天开始连续填写，不能重复或遗漏日期。", field="fields.pattern")
     _validate_adjacent_shifts([parsed[index][1] for index in order], order)
     return [parsed[index][0] for index in order]
 

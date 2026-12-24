@@ -11,7 +11,7 @@ from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_execution import ExecutionProjection, OperationOpenPause
 from data.repositories.operation_execution_progress_repo import OperationExecutionProgressRepository
 
-PINNED_REOPEN_MESSAGE = "撤销或更正这笔报工后该工序将恢复暂停让机，但所在批次已钉死；请先解除批次钉死后再操作。"
+PINNED_REOPEN_MESSAGE = "撤销或更正这笔报工后该工序将恢复暂停状态，但所在批次已钉死；请先解除批次钉死后再操作。"
 _RESUMABLE_CLOSED_KINDS = (
     ExecutionPauseClosedKind.RESUMED.value,
     ExecutionPauseClosedKind.COMPLETED.value,

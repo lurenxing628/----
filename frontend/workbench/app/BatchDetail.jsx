@@ -18,6 +18,8 @@ const OPERATION_COLUMNS = [
   { key: 'actions', label: '操作', width: 130, className: 'wb-col-actions' },
 ];
 const OPERATION_TABLE_WIDTH = OPERATION_COLUMNS.reduce((sum, col) => sum + col.width, 0);
+const resourceText = (item, fallback) =>
+  item ? WorkbenchFormat.resourceLabel(item.business_code, item.label) : fallback;
 function operationResourceCell(op) {
   if (op.source !== 'internal') {
     const days =
@@ -26,7 +28,7 @@ function operationResourceCell(op) {
         : '本序 ' + WorkbenchFormat.number(op.external_days, ENTERED_DAYS);
     return (
       <>
-        <div>{op.resources.supplier ? op.resources.supplier.label : '供应商未选'}</div>
+        <div>{resourceText(op.resources.supplier, '供应商未选')}</div>
         <div>{days} 天</div>
       </>
     );
@@ -36,8 +38,7 @@ function operationResourceCell(op) {
   return (
     <>
       <div>
-        {op.resources.machine ? op.resources.machine.label : '设备未选'} ·{' '}
-        {op.resources.operator ? op.resources.operator.label : '人员未选'}
+        {resourceText(op.resources.machine, '设备未选')} · {resourceText(op.resources.operator, '人员未选')}
       </div>
       <div title={'精确原值：换型 ' + setup.title + ' / 单件 ' + unit.title}>
         换型 {setup.text} / 单件 {unit.text}
@@ -224,24 +225,10 @@ function BatchDetail({
             <dd>{lineageView(entity.split_lineage, onOpenBatch, disabled)}</dd>
           </div>
         </dl>
-        {operationReason ? (
-          <div className="batch-restriction" role="status">
-            <p>{operationReason}</p>
-            <details>
-              <summary>查看关联情况</summary>
-              <p>
-                {B.membership(entity.plan_membership)} · 报工记录 {entity.relationships.execution_reference_count} 条 ·
-                外协登记 {entity.relationships.outsourcing_reference_count} 条 · 批次状态{' '}
-                {B.label('status', entity.status)}
-              </p>
-            </details>
-          </div>
-        ) : (
-          deleteReason && (
-            <p className="batch-restriction" role="status">
-              {deleteReason}
-            </p>
-          )
+        {(operationReason || deleteReason) && (
+          <p className="batch-restriction" role="status">
+            {operationReason || deleteReason}
+          </p>
         )}
         <Issues issues={entity.issues} />
       </section>
@@ -385,7 +372,7 @@ function BatchDetail({
                     {op.business_code}
                   </td>
                   <td data-column="sequence">{op.sequence}</td>
-                  <td data-column="op_type">{op.label}</td>
+                  <td data-column="op_type">{B.opTypeLabel(op)}</td>
                   <td data-column="source">{WorkbenchTerms.operation_sources[op.source]}</td>
                   <td data-column="resources">
                     {operationResourceCell(op)}

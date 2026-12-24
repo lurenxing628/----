@@ -84,12 +84,13 @@ def flat_resource(kind, identity, state, authorizations):
 
 
 def _operator_fields(state):
+    declared = skills_are_declared(
+        state["profile"]["skills_declared"] if state["profile"] else None, bool(state["skills"])
+    )
     return {
-        "skill_codes": [row["op_type_id"] for row in state["skills"]],
+        "skill_codes": [row["op_type_id"] for row in state["skills"]] if declared else None,
         "shift_profile_code": state["shift_profile_code"],
-        "skills_declared": skills_are_declared(
-            state["profile"]["skills_declared"] if state["profile"] else None, bool(state["skills"])
-        ),
+        "skills_declared": declared,
         "inactive_reason": state["profile"]["inactive_reason"] if state["profile"] else None,
         "skill_details": [
             {
@@ -113,10 +114,8 @@ def _supplier_fields(raw):
 
 def file_resource(kind, identity, state, authorizations):
     """导出文件里的一行：只读参考列写成导入预检页面同一格的写法，可写列保持代号与原值，由 ``write_resource_file``
-    按回导编码写出。人员的“技能工种编号”按三态写出：未声明写空格子（None），明确无技能写“清除”（[]），有技能写编号列表。"""
+    按回导编码写出。人员的“技能工种编号”在 ``flat_resource`` 中已按三态投影：未声明为 None，明确无技能为 []，有技能为编号列表。"""
     row = flat_resource(kind, identity, state, authorizations)
-    if kind == "operator" and not row["skills_declared"]:
-        row["skill_codes"] = None
     row.update((key, _reference_text(key, row[key])) for key in READONLY[kind])
     return row
 
@@ -136,7 +135,6 @@ def _reference_text(key, value):
             empty="未选",
         )
     if key == "skills_declared":
-        # 新导出已把未声明人员的“技能工种编号”写成空格；只读列继续写出“是 / 否”供核对，并兼容旧导出“清除 + 否”。
         return boolean_text(value)
     if value is None:
         return "未填写"

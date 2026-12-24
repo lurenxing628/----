@@ -47,7 +47,7 @@ def action_preview(preview, command, *, kind=None, extra=None):
 
 
 PROCESS_INCOMPLETE = "提交的内容不完整或有多余项，工艺资料还没有保存。请刷新页面后重新填写。"
-PROCESS_STALE = "本页数据已过期，工艺资料还没有保存。请点「刷新资料」后重新核对再保存。"
+PROCESS_STALE = "本页数据已过期，工艺资料还没有保存。请点「刷新最新资料」后重新核对再保存。"
 
 
 def confirmed_body(input_keys):

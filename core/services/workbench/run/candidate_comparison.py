@@ -1,7 +1,7 @@
 """Read-only dashboard comparisons from one immutable decision source."""
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 from core.models.workbench_run_analysis import operation_change
 from core.models.workbench_run_baseline import RunBaselineComparison, baseline_reason
@@ -191,7 +191,23 @@ def delivery_rows(before, after, impacts, refs):
     return result, old, new, comparable_by_ref
 
 
-def _machine_changes(source, rows, *, batch_ref):
+def _machine_change_members(source, *, batch_ref) -> Tuple[FrozenSet[str], str]:
+    if batch_ref is None:
+        return source.active_operation_refs, "full_admission"
+    return (
+        frozenset(ref for ref in source.active_operation_refs if source.operation_batch_ref(ref) == batch_ref),
+        "selected_batch",
+    )
+
+
+def _machine_changes(
+    source,
+    changed: Sequence[Dict[str, Any]],
+    *,
+    members: FrozenSet[str],
+    scope: str,
+    operation_labels: Dict[str, Dict[str, Any]],
+):
     """The machine changes over the queried operations still in the plan: the viewed batch's (``batch_ref``), else
     every admitted batch's. The summary and the reference's and candidate's machine-change metrics, the one pair both
     the summary and its tradeoff read, carry these members' scope: ``selected_batch`` for one viewed batch, else
@@ -199,16 +215,10 @@ def _machine_changes(source, rows, *, batch_ref):
     decision matrix's unknown metric (``unavailable_operation_change_metrics``) over the same members. The first
     three changed operations go to the tradeoff evidence with their gantt location: ``(operation_ref, batch_ref,
     candidate row_ref, task bounds)``."""
-    if batch_ref is None:
-        members, scope = source.active_operation_refs, "full_admission"
-    else:
-        members = {ref for ref in source.active_operation_refs if source.operation_batch_ref(ref) == batch_ref}
-        scope = "selected_batch"
     if not source.arrangement_available("reference"):
         unknown = unavailable_operation_change_metrics(members, scope=scope)["machine_change_count"]
-        changed, before, after, evidence = [], unknown, unknown, []
+        before, after, evidence = unknown, unknown, []
     else:
-        changed = [row for row in rows if row["operation_ref"] in members and operation_change(row)[1]]
         before = metric_value(0, total=len(members), scope=scope, member_unit="operation")
         after = metric_value(len(changed), total=len(members), scope=scope, member_unit="operation")
         intervals = source.task_intervals(source.selected_ref)
@@ -225,7 +235,17 @@ def _machine_changes(source, rows, *, batch_ref):
         "count": after["value"],
         "known_count": after["known_count"],
         "unknown_count": after["unknown_count"],
-        "operation_refs": [row["operation_ref"] for row in changed],
+        "operations": [
+            {
+                "operation_ref": row["operation_ref"],
+                "batch_id": labels["batch_label"],
+                "sequence": labels["sequence"],
+                "process_label": labels["process_label"],
+                "piece_id": labels["piece_id"],
+            }
+            for row in changed
+            for labels in (operation_labels[row["operation_ref"]],)
+        ],
         "basis": "matched_operation_permanent_identity",
     }
     return summary, (before, after), evidence
@@ -257,6 +277,12 @@ class ComparisonReads:
     impacts: Dict[str, Dict[str, Any]]
     calendar_archive: Dict[str, Any]
     resource_catalog: List[Dict[str, Any]]
+    resource_business_codes: Dict[str, str]
+    comparison_rows: List[Dict[str, Any]]
+    changed_rows: List[Dict[str, Any]]
+    machine_change_members: FrozenSet[str]
+    machine_change_scope: str
+    operation_labels: Dict[str, Dict[str, Any]]
 
 
 def read_comparison(source, scope, refs: Sequence[str]) -> ComparisonReads:
@@ -282,8 +308,34 @@ def read_comparison(source, scope, refs: Sequence[str]) -> ComparisonReads:
         source.analysis_tasks(key)
         source.side_occupancy(key)
         source.materialize_changeovers(key, batch_refs=frozenset(refs))
+    rows = comparison_rows(source, batch_refs=None if scope.batch_ref is None else refs)
+    members, machine_change_scope = _machine_change_members(source, batch_ref=scope.batch_ref)
+    changed_rows = (
+        [row for row in rows if row["operation_ref"] in members and operation_change(row)[1]]
+        if source.arrangement_available("reference")
+        else []
+    )
+    op_label_refs = {row["operation_ref"] for row in changed_rows}
+    for key in ("reference", source.selected_ref):
+        if source.arrangement_available(key):
+            op_label_refs.update(row["operation_ref"] for row in source.resource_occupancy(key, batch_refs=refs)[0])
+    operation_labels = source.operation_labels(op_label_refs)
+    catalog = source.resource_catalog
+    resource_refs = {row["ref"] for row in catalog} | set(source.occupied_machines)
+    resource_business_codes = source.resource_business_codes(resource_refs)
     return ComparisonReads(
-        before_delivery, after_delivery, whole_summaries, impacts, source.calendar_archive, source.resource_catalog
+        before_delivery,
+        after_delivery,
+        whole_summaries,
+        impacts,
+        source.calendar_archive,
+        catalog,
+        resource_business_codes,
+        rows,
+        changed_rows,
+        members,
+        machine_change_scope,
+        operation_labels,
     )
 
 
@@ -292,7 +344,7 @@ def _projection(source, scope, refs, reads: ComparisonReads):
     batches, before_by_ref, after_by_ref, comparable_by_ref = delivery_rows(
         before_delivery, after_delivery, reads.impacts, refs
     )
-    rows = comparison_rows(source, batch_refs=None if scope.batch_ref is None else refs)
+    rows = reads.comparison_rows
     generation, baseline = comparison_metadata(source, rows, scope)
     start, end = source.window_bounds
     old_changeovers, new_changeovers = (_changeovers(source, key, refs) for key in ("reference", source.selected_ref))
@@ -311,6 +363,7 @@ def _projection(source, scope, refs, reads: ComparisonReads):
         reference_task_intervals=before_occ_intervals,
         actual_occupancy_refs=after_actual_refs,
         reference_actual_occupancy_refs=before_actual_refs,
+        resource_business_codes=reads.resource_business_codes,
     )
     resource_common.update(
         cohort=source.resource_cohort["resources"],
@@ -319,7 +372,11 @@ def _projection(source, scope, refs, reads: ComparisonReads):
         run_ref=source.run["run_ref"],
     )
     machine_changes, machine_change_metrics, machine_change_evidence = _machine_changes(
-        source, rows, batch_ref=scope.batch_ref
+        source,
+        reads.changed_rows,
+        members=reads.machine_change_members,
+        scope=reads.machine_change_scope,
+        operation_labels=reads.operation_labels,
     )
     missing_resources = sum(
         source.unplaced_occupancy_count(key, frozenset(refs)) for key in ("reference", source.selected_ref)

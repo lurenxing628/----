@@ -25,17 +25,16 @@ const ENVELOPE_KEYS = 'data,meta,ok,schema_version,warnings',
   META_KEYS = 'as_of,request_ref,snapshot_ref,source,time_basis';
 const essence = (value) => (value || '').split(';')[0].trim().toLowerCase();
 
-const disconnected = () => '无法连接本机服务，请确认软件仍在运行后刷新页面核对最新状态。';
-const writeIdempotent = () =>
-  '这次提交结果尚未确认，请勿刷新页面，直接点「重试核对上次结果」或原确认按钮按原编号核对；若本机服务未响应，请确认软件仍在运行后再试。';
+const disconnected = () => '无法连接本机软件，请确认软件仍在运行后刷新页面核对。';
+const writeIdempotent = () => '上次操作尚未收到结果，请点「重试并核对结果」（不会重复执行）。';
 const writeMaintenance = () => '这次维护结果尚未确认，请勿重复提交，先查看维护状态与维护记录核对上次结果。';
 const modes = Object.freeze({
   read: Object.freeze({
     timeout: () => '读取超时，请稍后重试。',
     network: disconnected,
-    format: () => '本机服务返回了非预期的数据格式。',
-    parse: () => '本机服务返回的数据无法解析。',
-    failed: () => '本机服务未能完成读取，请重试。',
+    format: () => '返回的数据格式不正确，请刷新重试。',
+    parse: () => '返回的数据无法解析，请刷新重试。',
+    failed: () => '读取失败，请重试。',
   }),
   write: Object.freeze({
     timeout: writeIdempotent,
@@ -84,7 +83,7 @@ function envelope(payload) {
     !Array.isArray(payload.warnings) ||
     !payload.warnings.every((item) => object(item) && text(item.code) && text(item.message))
   )
-    throw failure('读到的数据不完整，页面没有改动。请刷新后重试。', { code: 'invalid_response' });
+    throw failure('读到的数据不完整，请刷新后重试。', { code: 'invalid_response' });
   return payload;
 }
 
@@ -144,7 +143,7 @@ function encode(body, accept = 'application/json') {
   try {
     return { body: JSON.stringify(body), headers: { Accept: accept, 'Content-Type': 'application/json' } };
   } catch (_) {
-    throw failure('保存内容无法转换，本次没有提交。');
+    throw failure('提交内容无法处理，请检查后重试。');
   }
 }
 
@@ -276,7 +275,7 @@ async function command(path, body, { timeout } = {}) {
 function filename(disposition, type, status) {
   const value = disposition || '';
   if (!/^attachment(?:;|$)/i.test(value))
-    throw failure('下载内容不是附件，没有保存文件。', { code: 'invalid_response', status });
+    throw failure('下载内容不是附件，导出失败。', { code: 'invalid_response', status });
   const extended = /(?:^|;)\s*filename\*\s*=\s*UTF-8''([^;]+)/i.exec(value);
   const plain = /(?:^|;)\s*filename\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;]+))/i.exec(value);
   let name;
@@ -289,13 +288,13 @@ function filename(disposition, type, status) {
           : plain[2].trim()
         : '';
   } catch (_) {
-    throw failure('下载文件名编码无效，没有保存文件。', { code: 'invalid_response', status });
+    throw failure('下载文件名编码无效，导出失败。', { code: 'invalid_response', status });
   }
-  if (!name) throw failure('下载内容缺少文件名，没有保存文件。', { code: 'invalid_response', status });
+  if (!name) throw failure('下载内容缺少文件名，导出失败。', { code: 'invalid_response', status });
   if (/[\x00-\x1f\x7f/\\]/.test(name))
-    throw failure('下载文件名无效，没有保存文件。', { code: 'invalid_response', status });
+    throw failure('下载文件名无效，导出失败。', { code: 'invalid_response', status });
   if (!name.toLowerCase().endsWith(EXTENSION[type]))
-    throw failure('下载文件名后缀与文件类型不一致，没有保存文件。', { code: 'invalid_response', status });
+    throw failure('下载文件格式与文件名不一致，导出失败。', { code: 'invalid_response', status });
   return name;
 }
 
@@ -311,18 +310,17 @@ async function download(path, query, { signal, timeout, types: allowedTypes, bod
       const payload = await parse(response, modes.read);
       const rejected = parseFailure(payload, response.status);
       if (rejected) throw rejected;
-      throw failure('下载内容格式不正确，没有保存成文件。', { code: 'invalid_response', status: response.status });
+      throw failure('下载内容格式不正确，导出失败。', { code: 'invalid_response', status: response.status });
     }
     if (!response.ok) throw failure(modes.read.failed(), { code: 'invalid_response', status: response.status });
     if (!allowedTypes.includes(type))
-      throw failure('下载内容格式不正确，没有保存成文件。', { code: 'invalid_response', status: response.status });
+      throw failure('下载内容格式不正确，导出失败。', { code: 'invalid_response', status: response.status });
     const name = filename(response.headers.get('content-disposition'), type, response.status),
       blob = await response.blob();
-    if (!blob.size)
-      throw failure('下载文件是空的，没有当成导出成功。', { code: 'invalid_response', status: response.status });
+    if (!blob.size) throw failure('下载文件为空，导出失败。', { code: 'invalid_response', status: response.status });
     const head = new Uint8Array(await blob.slice(0, MAGIC[type].length).arrayBuffer());
     if (!MAGIC[type].every((byte, index) => head[index] === byte))
-      throw failure('下载内容与文件类型不符，没有保存成文件。', { code: 'invalid_response', status: response.status });
+      throw failure('下载内容与文件类型不符，导出失败。', { code: 'invalid_response', status: response.status });
     return { blob, contentType: type, filename: name, header: (key) => response.headers.get(key) };
   });
 }

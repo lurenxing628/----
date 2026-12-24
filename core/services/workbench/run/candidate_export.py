@@ -4,7 +4,6 @@ from itertools import chain
 
 from core.models.enums import SOURCE_TYPE_LABELS
 from core.models.workbench_action_values import FileDownload
-from core.models.workbench_run_baseline import occupied_resource_text
 from core.models.workbench_run_candidate import MAX_RESPONSE_BYTES
 from core.models.workbench_terms import (
     CANDIDATE_STATUS_LABELS,
@@ -12,7 +11,7 @@ from core.models.workbench_terms import (
     RETENTION_REASON_LABELS,
 )
 from core.services.common.excel_instruction_sheet import close_write_only_sheets
-from core.services.common.excel_templates import configure_export_sheet, mark_xlsx_text_cell
+from core.services.common.excel_templates import configure_export_sheet, mark_xlsx_text_cell, validate_xlsx_cell
 from core.services.workbench.facts.bounded_export_stream import (
     bounded_export_stream,
     save_bounded_workbook,
@@ -21,33 +20,29 @@ from core.services.workbench.facts.bounded_export_stream import (
 from core.services.workbench.facts.execution_projection import EXECUTION_STATE_TEXT
 from core.services.workbench.facts.export_cells import (
     BATCH_DIAGNOSIS_SHEET_NAME,
+    csv_cell,
     delay_diagnosis_cells,
     local_time_text,
     messages_text,
+    occupied_resource_display,
     write_batch_diagnosis_sheet,
 )
-from core.services.workbench.facts.file_writer import export_row_values
 from core.services.workbench.facts.process_file_xml import preserve_carriage_returns
 
 HEADERS = (
     "记录类型",
-    "排产编号",
-    "候选方案编号",
     "候选方案名称",
     "候选方案状态",
     "候选方案完整性",
     "排产时间",
-    "数据版本编号",
     "读取时间",
-    "范围起点（含）",
-    "范围终点（不含）",
-    "行编号",
-    "工序编号",
-    "批次编号",
-    "批次名称",
+    "范围开始",
+    "范围结束",
+    "批次号",
     "零件名称",
     "工序顺序",
     "工序名称",
+    "分件编号",
     "数量",
     "交期",
     "安排开始",
@@ -66,80 +61,68 @@ CSV_HEADERS = HEADERS + DELAY_DIAGNOSIS_EXPORT_HEADERS
 RECORD_KINDS = {"task": "工序安排", "unplanned_operation": "未安排工序", "candidate": "空范围"}
 COMPLETENESS = {"complete": "完整", "partial": "不完整"}
 # 每种记录写哪几类资源名称：安排写它占用的全部设备、人员与供应商（含实报段）；未安排工序只写它已指定的供应商，
-# 设备与人员留空；空范围都不写。
-RESOURCE_KINDS = {"task": ("machine", "operator", "supplier"), "unplanned_operation": ("supplier",), "candidate": ()}
-
-
-def _text(texts, value):
-    return None if value is None else texts[value]
+# 设备与人员留空。
+RESOURCE_KINDS = {"task": ("machine", "operator", "supplier"), "unplanned_operation": ("supplier",)}
 
 
 def export_rows(data, snapshot, *, include_diagnosis: bool = False):
     candidate, generation = data["candidate"], data["generation"]
     common = [
-        candidate["run_ref"],
-        candidate["candidate_ref"],
         candidate["label"],
         CANDIDATE_STATUS_LABELS[candidate["status"]],
         COMPLETENESS[candidate["completeness"]],
         local_time_text(generation["accepted_at"]),
-        snapshot["snapshot_ref"],
         local_time_text(snapshot["as_of"]),
         local_time_text(data["time_scope"]["range_start"]),
         local_time_text(data["time_scope"]["range_end"]),
     ]
     tasks, unplanned = data["tasks"], data["unplanned_operations"]
+    if not tasks and not unplanned:
+        empty_row = [RECORD_KINDS["candidate"], *common, *([None] * 16), messages_text(())]
+        if include_diagnosis:
+            empty_row.extend(("", "", "", ""))
+        yield empty_row
+        return
+    codes = data["resource_business_codes"]
     diagnosis_by_batch = (
-        {item["batch_ref"]: item.get("delay_diagnosis") for item in data["delivery_risks"]["items"]}
+        {item["batch_ref"]: item["delay_diagnosis"] for item in data["delivery_risks"]["items"]}
         if include_diagnosis
         else {}
     )
     seen_batches = set()
-    records = (
-        chain((("task", row) for row in tasks), (("unplanned_operation", row) for row in unplanned))
-        if tasks or unplanned
-        else (("candidate", {}),)
-    )
-    for kind, row in records:
-        values = (
-            [RECORD_KINDS[kind]]
-            + common
-            + [
-                row.get(key)
-                for key in (
-                    "row_ref",
-                    "operation_ref",
-                    "batch_ref",
-                    "batch_label",
-                    "part_label",
-                    "sequence",
-                    "process_label",
-                    "quantity",
-                    "due_date",
-                )
-            ]
-        )
-        values.extend(local_time_text(row.get(key)) for key in ("start", "end"))
-        values.append(_text(SOURCE_TYPE_LABELS, row.get("source")))
-        # 每条安排都记着保留原因（列由 CHECK 约束取值）；未安排工序与空范围没有这一格。
-        values.append(RETENTION_REASON_LABELS[row["retention_reason"]] if kind == "task" else None)
-        values.extend(
-            occupied_resource_text(row, key, "label") if key in RESOURCE_KINDS[kind] else None
-            for key in ("machine", "operator", "supplier")
-        )
-        # 数据缺项写页面上显示的中文原因（每条缺项的 message），没有缺项写“无”。
-        values.extend(
-            [
-                _text(EXECUTION_STATE_TEXT, (row.get("execution_at_generation") or {}).get("execution_state")),
-                (row.get("reason") or {}).get("message"),
-                messages_text([gap["message"] for gap in row.get("data_gaps", ())]),
-            ]
-        )
+    for kind, row in chain((("task", row) for row in tasks), (("unplanned_operation", row) for row in unplanned)):
+        is_task = kind == "task"
+        execution = row["execution_at_generation"]
+        execution_state = None if execution is None else execution["execution_state"]
+        values = [
+            RECORD_KINDS[kind],
+            *common,
+            row["batch_label"],
+            row["part_label"],
+            row["sequence"],
+            row["process_label"],
+            row["piece_id"],
+            row["quantity"],
+            row["due_date"],
+            local_time_text(row["start"]) if is_task else None,
+            local_time_text(row["end"]) if is_task else None,
+            SOURCE_TYPE_LABELS[row["source"]],
+            # 每条安排都记着保留原因（列由 CHECK 约束取值）；未安排工序没有这一格。
+            RETENTION_REASON_LABELS[row["retention_reason"]] if is_task else None,
+            *(
+                occupied_resource_display(row, key, codes) if key in RESOURCE_KINDS[kind] else None
+                for key in ("machine", "operator", "supplier")
+            ),
+            None if execution_state is None else EXECUTION_STATE_TEXT[execution_state],
+            None if is_task else row["reason"]["message"],
+            # 数据缺项写页面上显示的中文原因（每条缺项的 message），没有缺项写“无”。
+            messages_text([gap["message"] for gap in row["data_gaps"]]),
+        ]
         if include_diagnosis:
-            batch_ref = row.get("batch_ref")
-            if batch_ref is not None and batch_ref not in seen_batches:
+            batch_ref = row["batch_ref"]
+            if batch_ref not in seen_batches:
                 seen_batches.add(batch_ref)
-                values.extend(delay_diagnosis_cells(diagnosis_by_batch.get(batch_ref)))
+                values.extend(delay_diagnosis_cells(diagnosis_by_batch[batch_ref]))
             else:
                 values.extend(("", "", "", ""))
         yield values
@@ -165,10 +148,7 @@ def _export_stream():
 
 
 def _csv(data, snapshot):
-    rows = (
-        export_row_values(row, number, "csv")
-        for number, row in enumerate(export_rows(data, snapshot, include_diagnosis=True), 2)
-    )
+    rows = ([csv_cell(value) for value in row] for row in export_rows(data, snapshot, include_diagnosis=True))
     with _export_stream() as buffer:
         return write_utf8_csv_rows(buffer, CSV_HEADERS, rows)
 
@@ -183,20 +163,18 @@ def _xlsx(data, snapshot):
         ws = wb.create_sheet("候选任务")
         ws_diag = wb.create_sheet(BATCH_DIAGNOSIS_SHEET_NAME)
         try:
-            widths = (52 if index in (2, 3, 8, 12, 13, 14) else 24 for index in range(1, len(HEADERS) + 1))
-            configure_export_sheet(ws, widths)
+            configure_export_sheet(ws, [24] * len(HEADERS))
             bold = Font(bold=True)
             headers = [mark_xlsx_text_cell(WriteOnlyCell(ws, value=value), value) for value in HEADERS]
             for cell in headers:
                 cell.font = bold
             ws.append(headers)
-            for number, row in enumerate(export_rows(data, snapshot, include_diagnosis=False), 2):
-                ws.append(
-                    [
-                        mark_xlsx_text_cell(WriteOnlyCell(ws, value=value), value)
-                        for value in export_row_values(row, number, "xlsx")
-                    ]
-                )
+            for row in export_rows(data, snapshot, include_diagnosis=False):
+                cells = []
+                for value in row:
+                    validate_xlsx_cell(value)
+                    cells.append(mark_xlsx_text_cell(WriteOnlyCell(ws, value=value), value))
+                ws.append(cells)
             write_batch_diagnosis_sheet(
                 ws_diag,
                 data["delivery_risks"]["items"],

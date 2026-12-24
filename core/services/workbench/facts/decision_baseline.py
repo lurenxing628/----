@@ -134,7 +134,12 @@ def read_decision_baseline(capture, facts, disposition):
     for ref, row in admission.by_operation.items():
         effort = None if efforts is None else efforts.get(ref)
         if effort is not None:
-            effort_by_ref[ref] = {"effort": effort, "evidence_source": effort_source}
+            effort_by_ref[ref] = {
+                "effort": effort,
+                "evidence_source": effort_source,
+                "batch_id": row["batch_id"],
+                "piece_id": row["piece_id"],
+            }
         standards_by_ref[ref] = _operation_standard(row, effort_source, remaining_quantity=row["remaining_quantity"])
         tasks.append(_task(admission, row, source["plan_ref"]))
     for ref, row in deferred.items():

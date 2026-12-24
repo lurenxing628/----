@@ -6,10 +6,9 @@ from core.models.workbench_execution import ExecutionProjection
 from core.models.workbench_execution_input import closed_out_reason, closed_write_context
 from core.services.execution.projection import history_view
 
-# 报工状态、完成依据与资料完整性的用户显示值只有这一份，导出和下载都从这里取。
+# 报工状态与资料完整性的用户显示值只有这一份，导出和下载都从这里取。
 # 词表决策：.codestable/compound/2026-09-13-decision-ui-copy-glossary.md。
 EXECUTION_STATE_TEXT = {"unreported": "待报工", "started": "已开工", "partial": "部分完成", "complete": "已完工"}
-COMPLETION_BASIS_TEXT = {"complete_reports": "逐次报工记录"}
 DATA_QUALITY_TEXT = {"complete": "完整", "incomplete": "不完整", "invalid": "需复核"}
 
 

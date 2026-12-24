@@ -46,7 +46,7 @@ def group_from_context(row):
     }
 
 
-SUPPLIER_CONFLICT = "合并外协段的供应商与保存的规则不一致。请核对整段供应商后，从工艺模板预览更新批次工序。"
+SUPPLIER_CONFLICT = "合并外协组的供应商与保存的规则不一致。请核对整组供应商后，从工艺模板预检更新批次工序。"
 
 
 def merged_supplier_problem(context, supplier_id, check):
@@ -54,7 +54,7 @@ def merged_supplier_problem(context, supplier_id, check):
     if context["merge_mode"] != "merged":
         return None
     if check is None:
-        return "找不到合并外协段的完整成员资料，不能猜测供应商和周期。"
+        return "找不到合并外协组的完整成员资料，无法确认供应商和周期。"
     if check["problem"]:
         return check["problem"]
     if check["supplier_id"] != supplier_id:

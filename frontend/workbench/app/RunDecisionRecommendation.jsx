@@ -44,7 +44,7 @@ function Support({ targets, onSupport, compact = false }) {
               : '查看人员';
         const label =
           (target.side === 'reference' || (changeovers && drill.detail_query.event_side === 'reference')
-            ? '当前基准 · '
+            ? '对比基准 · '
             : '') + action;
         return (
           <Button
@@ -56,7 +56,7 @@ function Support({ targets, onSupport, compact = false }) {
             disabled={!onSupport}
             onClick={() => onSupport(target)}
           >
-            {compact && target.side === 'reference' ? '查看基准' : compact ? action : label}
+            {compact && target.side === 'reference' ? '查看对比基准' : compact ? action : label}
           </Button>
         );
       })}
@@ -89,7 +89,7 @@ function Differences({ items, onSupport }) {
         <thead>
           <tr>
             <th scope="col">指标与解释</th>
-            <th scope="col">当前基准</th>
+            <th scope="col">对比基准</th>
             <th scope="col">推荐方案</th>
             <th scope="col">差值 / 状态</th>
             <th scope="col">查看明细</th>
@@ -141,7 +141,7 @@ function Differences({ items, onSupport }) {
 // all_released_unmet 按超期与待确认急单分开说；其余五态查这张表。
 const cutStatusLabels = {
   latest_feasible: '按最小顺延找到可行解',
-  relaxed_feasible: '松弛资源后急单全部按期',
+  relaxed_feasible: '允许调整原计划设备后，急单全部按期',
   reused_insert_only: '沿用 A 原计划不动·见缝插针方案',
   no_rush_reused_insert_only: '无急单，沿用 A 原计划不动·见缝插针方案',
   no_rush_recomputed: '无急单，已重新排出可用方案',
@@ -157,7 +157,8 @@ function cutStatusText(rush, overdueIds) {
     return '未产出可用方案：' + rush.failure_reason;
   }
   if (rush.cut_status === 'all_released_unmet') {
-    const outcome = overdueIds.length > 0 ? '遍历可释放切点后仍有急单超期' : '遍历可释放切点后急单交付待确认';
+    const outcome =
+      overdueIds.length > 0 ? '放开可调整的原计划后，仍有急单超期' : '放开可调整的原计划后，急单交付待确认';
     return rush.reused_from_role === 'insert_only' ? outcome + '，沿用 A 原计划不动·见缝插针方案' : outcome;
   }
   return cutStatusLabels[rush.cut_status];
@@ -399,8 +400,8 @@ function Panel({ data, stale, actionsLocked = false, onSelect, onSupport }) {
         ? [tradeoffSummary(mainBenefit), tradeoffSummary(mainCost)].filter(Boolean).join('；')
         : '';
     tradeoffs = (
-      <div className="rd-tradeoffs" aria-label={'推荐方案相对' + (data.baseline.label || '当前查看基准')}>
-        <h4 className="rd-tradeoffs-title">当前比较：推荐方案相对{data.baseline.label || '当前查看基准'}</h4>
+      <div className="rd-tradeoffs" aria-label={'推荐方案相对' + (data.baseline.label || '对比基准')}>
+        <h4 className="rd-tradeoffs-title">当前比较：推荐方案相对{data.baseline.label || '对比基准'}</h4>
         {[
           ['benefits', '主要收益', 'better'],
           ['costs', '主要代价', 'worse'],
@@ -447,7 +448,7 @@ function Panel({ data, stale, actionsLocked = false, onSelect, onSupport }) {
       ) : (
         supplement && (
           <small className="rd-recommend-tradeoff">
-            相对{data.baseline.label || '当前对照'}：{supplement}
+            相对{data.baseline.label || '对比基准'}：{supplement}
           </small>
         )
       )}
@@ -456,7 +457,7 @@ function Panel({ data, stale, actionsLocked = false, onSelect, onSupport }) {
         {selected && completionSummary && <p>{completionSummary}</p>}
         {stale ? (
           <p className="rc-muted" role="status" data-recommendation-loading>
-            正在读取对照，基准相关差值更新后显示。
+            正在读取对照，对比基准相关差值更新后显示。
           </p>
         ) : (
           tradeoffs
@@ -472,7 +473,7 @@ function Panel({ data, stale, actionsLocked = false, onSelect, onSupport }) {
         )}
         {!stale && (
           <>
-            <h4>推荐方案相对{data.baseline.label || '当前查看基准'}的全部差值</h4>
+            <h4>推荐方案相对{data.baseline.label || '对比基准'}的全部差值</h4>
             {common && (
               <p>
                 {common.batch_count === 0

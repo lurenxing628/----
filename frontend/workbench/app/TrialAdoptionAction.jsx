@@ -19,12 +19,8 @@ function Session(props) {
   if (!canStart && !s.open) return null;
   const draftBlockers =
     s.open && isSaveAndAdopt ? props.data.validation.issues.filter((item) => item.severity === 'blocker') : null;
-  const label = isSaveAndAdopt ? (props.baselineStale ? '查看采用条件' : '保存并正式采用') : '采用方案';
-  const reason = props.disabled
-    ? isSaveAndAdopt
-      ? '试调草稿正在读取，暂时不能保存并采用。'
-      : '试调方案正在读取，暂时不能开始采用。'
-    : '';
+  const label = isSaveAndAdopt ? (props.baselineStale ? '查看采用条件' : '保存并正式采用') : '正式采用';
+  const reason = props.disabled ? '正在读取，暂时不能采用。' : '';
   return (
     <span className="plana trial-adoption-action" data-trial-adoption-action>
       {canStart && (

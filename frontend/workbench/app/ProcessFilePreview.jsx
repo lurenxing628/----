@@ -65,7 +65,7 @@ function HoursRows({ data, receipt = false }) {
             : '本次没有导入任何工时，业务数据未变化。'
           : !data.can_confirm
             ? '本批存在不能提交的行，当前不能导入任何工时。'
-            : '尚未导入；确认后只写入可导入行。'}
+            : '确认后只写入可导入行。'}
       </p>
       <div className="rm-preview-toolbar">
         <h3>{receipt ? '逐行导入结果' : '逐行核对'}</h3>
@@ -226,7 +226,7 @@ function RouteSummary({ value, defaultOpen }) {
       <p>
         工序 {value.counts.operations} · 已识别 {value.counts.recognized} · 未识别 {value.counts.unknown}
       </p>
-      <p>{saved ? '路线识别检查通过，尚未执行本次导入。' : '路线仍有待处理问题，本次不能保存。'}</p>
+      <p>{saved ? '路线识别检查通过，可以导入。' : '路线仍有待处理问题，本次不能保存。'}</p>
       <div className="rm-table-wrap" tabIndex="0" role="region" aria-label="路线逐道识别结果">
         <table className="rm-table" aria-label="导入路线工序变化">
           <caption className="wb-visually-hidden">导入前后的工序和归属</caption>

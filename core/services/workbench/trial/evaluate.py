@@ -63,9 +63,9 @@ if TYPE_CHECKING:
     from .validation import TrialValidator
 
 #: 正工时落不到真实日历上（排产窗口内找不到可排班次）。
-UNPROVEN_WORK = "原工时、真实班次或日期无效，未用默认数补齐。"
-_UNPROVEN_POINT = "真实日历或原工时不能计算完工时间，本次调整未写入。"
-_POINT_OFF_SHIFT = "所选点时间不在允许班次内，未推迟完工或改成正时长，原草稿保留。"
+UNPROVEN_WORK = "原工时、班表或日期无效，无法计算完工时间。"
+_UNPROVEN_POINT = "班表或原工时无效，无法计算完工时间，本次调整未保存。"
+_POINT_OFF_SHIFT = "零工时工序的开始时间不在上班时段内，本次调整未保存，请改到可用班次内。"
 
 Span = Tuple[datetime, datetime]
 #: 一行原安排的 ``(区间, 点见证)``（``constraints.original_interval``）。

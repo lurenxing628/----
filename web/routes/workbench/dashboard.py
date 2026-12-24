@@ -52,9 +52,7 @@ def _arguments(detail, history):
         allowed.add("history_page")
     if not detail:
         allowed.update(("check_item_ref", "check_batch_ref"))
-    single_value_arguments(
-        allowed, message="值班台的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。"
-    )
+    single_value_arguments(allowed, message="值班台筛选条件无效，请刷新页面后重新选择。")
     numbers = {}
     for key, default in (("page", "1"), ("size", "20"), ("history_page", "1")):
         value = request.args.get(key, default)
@@ -403,16 +401,16 @@ def dashboard_history(item_ref):
     return _read_item(item_ref, history=True)
 
 
-_UNREADABLE = "提交的内容格式不正确，处置还没有保存。请刷新页面后重新填写。"
+_UNREADABLE = "提交的内容格式不正确，请刷新页面后重新填写。"
 _COMMAND = BodyTexts(
     transport=_UNREADABLE,
     malformed=_UNREADABLE,
-    incomplete="提交的内容不完整或有多余项，处置还没有保存。请刷新页面后重新填写。",
+    incomplete="提交的内容不完整或有无效项，请刷新页面后重新填写。",
 )
 
 
 def _command(item_ref, action):
-    body = command_body(_COMMAND, stale="本页数据已过期，处置还没有保存。请刷新页面后重新填写。")
+    body = command_body(_COMMAND, stale="本页数据已过期，请刷新页面后重新填写。")
     if type(body["input"]) is not dict:
         rejecter(_COMMAND.incomplete)()
     service = WorkbenchDashboardCommandService(g.db, clock=wall_clock(current_app))

@@ -18,7 +18,6 @@ from core.models.workbench_execution_input import ACTUAL_DATA_FIELDS
 from core.models.workbench_terms import MAINTENANCE_ENTRY_PATHS, REPORT_SOURCE_LABELS
 from core.services.execution.ledger_reader import ExecutionLedgerReadScope
 from core.services.workbench.facts.execution_projection import (
-    COMPLETION_BASIS_TEXT,
     DATA_QUALITY_TEXT,
     EXECUTION_STATE_TEXT,
 )
@@ -45,7 +44,7 @@ ISSUE_LOCATORS = ("关联批次", "关联工序", "分件", "正式计划版本"
 _DELTA_FIELDS = (
     ("completed_quantity", "数量"),
     ("actual_start", "实际开工"),
-    ("actual_end", "本次实际完工"),
+    ("actual_end", "本次完工"),
     ("effective_processing_hours", "有效工时"),
     ("actual_machine_ref", "实际设备"),
     ("actual_operator_ref", "实际人员"),
@@ -147,7 +146,7 @@ class FilePreviewReads:
     read: Optional[ReadReportFileBatch]
 
 
-_CONFIRM_STALE = "预检之后报工记录有变化，报工还没有写入。请点「重新预检」。"
+_CONFIRM_STALE = "预检之后报工记录有变化，请点「重新预检」。"
 
 
 @contextmanager
@@ -448,7 +447,7 @@ class FieldReportFileService:
                     row["errors"].append(
                         {
                             "row": row["row"],
-                            "message": "内容相同的导入报工无法唯一对应，请填写原报工编号。",
+                            "message": "内容相同的导入报工无法唯一对应，请填写原报工单号。",
                             "code": "invalid_input",
                         }
                     )
@@ -639,22 +638,22 @@ class FieldReportFileService:
             return encode_reports(rows, summaries=(), metadata=()), len(rows)
         rows = []
         summaries: List[List[Optional[Union[str, int, float]]]] = [
-            ["批次号", "工序", "应做数量", "累计完成", "剩余数量", "工序状态", "完成依据", "资料完整性"]
+            ["批次号", "分件编号", "工序", "计划应做", "累计完成", "剩余数量", "工序状态", "资料完整性"]
         ]
         metadata: List[List[Optional[Union[str, int, float]]]] = [
-            ["报工编号", "录入时间", "报工来源", "补齐及更正次数"]
+            ["报工单号", "登记时间", "报工来源", "补齐及更正次数"]
         ]
         for task in cohort["tasks"]:
             p = task["execution"]
             summaries.append(
                 [
                     task["batch_id"],
+                    task["piece_id"],
                     task["operation_label"],
                     p.target_quantity,
                     p.known_completed_quantity,
                     p.remaining_quantity,
                     EXECUTION_STATE_TEXT[p.execution_state],
-                    None if p.completion_basis is None else COMPLETION_BASIS_TEXT[p.completion_basis],
                     DATA_QUALITY_TEXT[p.data_quality],
                 ]
             )

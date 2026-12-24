@@ -15,7 +15,7 @@ function confirmInput(data, groupRefs) {
     groupRefs.length !== data.affected_groups.length ||
     data.affected_groups.some((group) => !groupSet.has(group.ref))
   )
-    throw failure('请逐项核对并勾选全部受影响的外协组，未自动解除任何组。');
+    throw failure('请逐项核对并勾选全部受影响的外协组。');
   return { preview_ref: data.preview_ref, discard_group_refs: groupRefs };
 }
 function exportBody(request, selection, format) {

@@ -12,7 +12,7 @@ function isUnknownStabilityBaseline(key, reason) {
 }
 
 function referenceNotice(data) {
-  return data.scope.comparison_mode === 'admission_official' ? '排产时尚无正式计划。' : '选定比较基准后显示差值。';
+  return data.scope.comparison_mode === 'admission_official' ? '排产时尚无正式计划。' : '选定对比基准后显示差值。';
 }
 
 function formatMetricNumber(value, definition) {
@@ -44,7 +44,7 @@ function deltaValueText(delta, definition) {
       negative: '减少',
       zero: effort ? '相同' : '持平',
       unit,
-    }) + (different ? ' · 工序计量对象不同' : '')
+    }) + (different ? ' · 两侧统计的工序不一致' : '')
   );
 }
 
@@ -73,7 +73,7 @@ function metricCoverage(metric, definition) {
       : definition.key === 'overdue_count'
         ? '超期'
         : definition.key === 'total_tardiness_hours'
-          ? '拖期'
+          ? '总拖期'
           : definition.key && definition.key.includes('setup_hours')
             ? '准备'
             : definition.key && definition.key.includes('processing_hours')

@@ -2,7 +2,7 @@ const text = (value) => typeof value === 'string';
 const own = (table, value) => text(value) && Object.prototype.hasOwnProperty.call(table, value);
 const labels = Object.freeze({
   min_overdue: '交期优先',
-  min_tardiness: '拖期更轻',
+  min_tardiness: '超期更轻',
   min_changeover: '切换更少',
   min_weighted_tardiness: '加权拖期更轻',
 });

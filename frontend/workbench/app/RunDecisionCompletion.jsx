@@ -105,12 +105,12 @@ function Summary({ data, definitions, onSupport }) {
   return (
     <div
       className="rd-completion-summary"
-      aria-label="当前方案全部批次的工序安排摘要"
+      aria-label="所选方案全部批次的工序安排摘要"
       data-completion-source-available={data.source.available}
     >
       {text && <p>{text}</p>}
       <div className="rc-tools">
-        <Remaining work={summary.remaining_work} definitions={definitions} label="当前方案全部未安排工序" />
+        <Remaining work={summary.remaining_work} definitions={definitions} label="所选方案全部未安排工序" />
         <Support
           data={data}
           work={summary.remaining_work}
@@ -143,7 +143,7 @@ function Summary({ data, definitions, onSupport }) {
             <RunDecisionRecommendation.RemainingMetrics
               work={summary.remaining_work}
               definitions={definitions}
-              label="当前方案全部未安排工序的剩余准备与加工需求"
+              label="所选方案全部未安排工序的剩余准备与加工需求"
               className="rd-completion-demand-table"
               completion
             />
@@ -162,7 +162,7 @@ function Table({ data, definitions, onSupport }) {
       data-wb-scroll-key="decision-completion-batches"
     >
       <table className="wb-table rd-completion-table" aria-label="候选方案逐批工序安排">
-        <caption className="wb-visually-hidden">当前方案选中批次的工序安排与未安排工序需求</caption>
+        <caption className="wb-visually-hidden">所选方案选中批次的工序安排与未安排工序需求</caption>
         <thead>
           <tr>
             <th scope="col" className="wb-col-key">
@@ -317,7 +317,7 @@ function Pane({ result, stale, query, onQuery, onSupport, enabled }) {
       <C.ErrorBox error={read.error} />
       {read.loading && (
         <p className="rc-muted" role="status">
-          正在读取当前方案的批次工序安排。
+          正在读取所选方案的批次工序安排。
         </p>
       )}
       {data && (
@@ -329,7 +329,7 @@ function Pane({ result, stale, query, onQuery, onSupport, enabled }) {
             <Table data={data} definitions={overview.metric_definitions} onSupport={support} />
           ) : (
             <div className="rc-empty">
-              <p>{data.page.total > 0 ? '当前页没有批次。' : '当前方案没有符合筛选的批次。'}</p>
+              <p>{data.page.total > 0 ? '当前页没有批次。' : '所选方案没有符合筛选的批次。'}</p>
               <Button
                 disabled={!liveDetail}
                 onClick={() => (data.page.total > 0 ? update({ page: 1 }, true) : update({ completion_filter: 'all' }))}

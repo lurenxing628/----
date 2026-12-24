@@ -181,7 +181,7 @@ def batch_export_preview():
         if not isinstance(refs, list) or not 1 <= len(refs) <= MAX_ROWS:
             raise WorkbenchCommandRejected(
                 "invalid_input",
-                "导出要选 1 至 5000 批批次且不能重复，没有开始下载。请重新选择后点「下载批次清单」。",
+                "导出要选 1 至 5000 个批次且不能重复，没有开始下载。请重新选择后点「下载批次清单」。",
                 400,
             )
         refs = [public_ref(ref) for ref in refs]

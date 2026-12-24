@@ -148,33 +148,35 @@ function Downtime({ data, selected, disabled, onSelect }) {
       </section>
       <section aria-label="停机登记依据">
         <h3>登记依据</h3>
-        {data.downtimes.map((row) => (
-          <dl className="dy-facts" key={row.downtime_ref}>
-            <div>
-              <dt>设备</dt>
-              <dd>{display(row.machine_label)}</dd>
-            </div>
-            <div>
-              <dt>停机原因</dt>
-              <dd>{T.downtime_reasons[row.reason_code]}</dd>
-            </div>
-            <div>
-              <dt>原因说明</dt>
-              <dd>{row.reason || '未填写'}</dd>
-            </div>
-            <div>
-              <dt>开始 / 结束</dt>
-              <dd>
-                {WorkbenchFormat.dateTime(row.start, { seconds: true, fractions: true })} /{' '}
-                {WorkbenchFormat.dateTime(row.end, { seconds: true, fractions: true })}
-              </dd>
-            </div>
-            <div>
-              <dt>登记时间</dt>
-              <dd>{M.timeLabel(row.recorded_at)}</dd>
-            </div>
-          </dl>
-        ))}
+        {data.downtimes.map((row) => {
+          const range = WorkbenchFormat.rangeParts(row.start, row.end);
+          return (
+            <dl className="dy-facts" key={row.downtime_ref}>
+              <div>
+                <dt>设备</dt>
+                <dd>{display(row.machine_label)}</dd>
+              </div>
+              <div>
+                <dt>停机原因</dt>
+                <dd>{T.downtime_reasons[row.reason_code]}</dd>
+              </div>
+              <div>
+                <dt>原因说明</dt>
+                <dd>{row.reason || '未填写'}</dd>
+              </div>
+              <div>
+                <dt>开始 / 结束</dt>
+                <dd title={range.title}>
+                  {range.startText} / {range.endText}
+                </dd>
+              </div>
+              <div>
+                <dt>登记时间</dt>
+                <dd>{M.timeLabel(row.recorded_at)}</dd>
+              </div>
+            </dl>
+          );
+        })}
       </section>
     </>
   );
@@ -251,8 +253,8 @@ function Actual({ data, disabled, navigate }) {
           <thead>
             <tr>
               <th scope="col">批次 / 工序</th>
-              <th scope="col">定额加工小时</th>
-              <th scope="col">有效加工小时</th>
+              <th scope="col">定额工时（小时）</th>
+              <th scope="col">有效工时（小时）</th>
               <th scope="col">超耗判断</th>
               <th scope="col">现场记录</th>
             </tr>
@@ -463,10 +465,6 @@ function Section({
       {loading && <p role="status">正在读取{label}。</p>}
       {displayData && (
         <>
-          <div className="dy-context">
-            本节共 {displayData.pagination.total} 项 · 第 {displayData.pagination.number} /{' '}
-            {displayData.pagination.pages} 页
-          </div>
           {render(displayData, ownedIssues.concat(sectionIssues), shownResult.meta.snapshot_ref, unlocated, locked)}
           <DashboardPanels.Pager
             page={displayData.pagination}
@@ -511,24 +509,27 @@ function ResourceDays({ planRef, resourceRef, snapshotRef, enabled, disabled, ow
               </thead>
               <tbody>
                 {data.resources.flatMap((resource) =>
-                  resource.days.map((day) => (
-                    <tr key={day.date} data-resource-day={day.date}>
-                      <td>
-                        {day.date}
-                        <small>
-                          {M.timeLabel(day.start)} / {M.timeLabel(day.end)}
-                        </small>
-                      </td>
-                      <td>{number(day.available_hours)}</td>
-                      <td>{number(day.occupied_hours)}</td>
-                      <td>{WorkbenchFormat.percent(day.utilization_ratio)}</td>
-                      <td>{number(day.outside_calendar_hours)}</td>
-                      <td>
-                        {T.resource_states[day.state]}
-                        <Issues issues={resourceLocalIssues(day.issues)} />
-                      </td>
-                    </tr>
-                  )),
+                  resource.days.map((day) => {
+                    const range = WorkbenchFormat.rangeParts(day.start, day.end);
+                    return (
+                      <tr key={day.date} data-resource-day={day.date}>
+                        <td>
+                          {day.date}
+                          <small title={range.title}>
+                            {range.startText} / {range.endText}
+                          </small>
+                        </td>
+                        <td>{number(day.available_hours)}</td>
+                        <td>{number(day.occupied_hours)}</td>
+                        <td>{WorkbenchFormat.percent(day.utilization_ratio)}</td>
+                        <td>{number(day.outside_calendar_hours)}</td>
+                        <td>
+                          {T.resource_states[day.state]}
+                          <Issues issues={resourceLocalIssues(day.issues)} />
+                        </td>
+                      </tr>
+                    );
+                  }),
                 )}
               </tbody>
             </table>
@@ -548,7 +549,7 @@ function PressureDetails({ resource, planRef, snapshotRef, shownIssues, disabled
       <summary>计算与资料</summary>
       <dl className="dy-facts">
         <div>
-          <dt>班内工序累计（小时）</dt>
+          <dt>班内工序总工时（小时）</dt>
           <dd>
             {number(w.summed_load_hours)}
             {w.summed_load_hours === null &&
@@ -557,11 +558,11 @@ function PressureDetails({ resource, planRef, snapshotRef, shownIssues, disabled
           </dd>
         </div>
         <div>
-          <dt>班内排程冲突（小时）</dt>
+          <dt>班内冲突时长（小时）</dt>
           <dd>{number(w.overlap_hours)}</dd>
         </div>
         <div>
-          <dt>班内工序累计 / 可排时间</dt>
+          <dt>工序合计占用比例</dt>
           <dd>{WorkbenchFormat.percent(w.demand_ratio)}</dd>
         </div>
         <div>
@@ -592,7 +593,10 @@ function PressureDetails({ resource, planRef, snapshotRef, shownIssues, disabled
 // snapshotRef 是这次读取的身份，交给逐日明细跟着重读。
 function Pressure({ analysis, shownIssues, snapshotRef, disabled, navigate }) {
   const common = analysis.resource_common,
-    rows = analysis.resources;
+    rows = analysis.resources,
+    scopeRange = analysis.time_scope
+      ? WorkbenchFormat.rangeParts(analysis.time_scope.range_start, analysis.time_scope.range_end)
+      : null;
   return (
     <section aria-label="资源压力">
       <div className="dy-heading">
@@ -625,7 +629,7 @@ function Pressure({ analysis, shownIssues, snapshotRef, disabled, navigate }) {
                 <th scope="col">可排总时长（小时）</th>
                 <th scope="col">班内已占（小时）</th>
                 <th scope="col">占用比例</th>
-                <th scope="col">排程冲突时长（小时）</th>
+                <th scope="col">总冲突时长（小时）</th>
                 <th scope="col">{T.resource_metric_labels.outside_calendar_hours + '（小时）'}</th>
                 <th scope="col">详情</th>
               </tr>
@@ -669,11 +673,9 @@ function Pressure({ analysis, shownIssues, snapshotRef, disabled, navigate }) {
       )}
       <details className="dy-evidence">
         <summary>统计范围与计算说明</summary>
-        {analysis.time_scope && (
-          <p>
-            从 {WorkbenchFormat.dateTime(analysis.time_scope.range_start, { seconds: true, fractions: true })} 至{' '}
-            {WorkbenchFormat.dateTime(analysis.time_scope.range_end, { seconds: true, fractions: true })}
-            ，结束时刻不计入。
+        {scopeRange && (
+          <p title={scopeRange.title}>
+            统计时段：{scopeRange.startText} 至 {scopeRange.endText}。
           </p>
         )}
         {common && (
@@ -683,9 +685,11 @@ function Pressure({ analysis, shownIssues, snapshotRef, disabled, navigate }) {
               : `使用本次读取的正式计划班表，包含 ${common.cohort.length} 项设备、人员。`}
           </p>
         )}
+        <p>设备：按单台班表计算可排时长与占用时间；同一台设备同一时间排了多道工序，重叠部分计入冲突时长。</p>
         <p>
-          设备按单台计算，人员的可排总时长与班内已占时间按所设同时看机上限计算机位容量，允许范围内的并行安排全部计入班内已占。排程冲突时长按全时段存在排程冲突的时段覆盖计时（含班外），班内排程冲突按班表内超出看机上限的计划份数累计额外冲突负荷；现场合法历史并行计入班内工序累计，但不计排程冲突。落在非工作时段的部分包含计划保留的休息和夜间等待，以及已保存的班外实绩。
+          人员：可排时长与占用时间按最多同时看机台数折算，允许范围内的多机并行不算冲突，超出看机上限才计入冲突时长；已报工的历史并行不计冲突。
         </p>
+        <p>非工作时段时长：包含排程跨过的休息与夜间等待，以及非工作时段内的现场报工。</p>
       </details>
     </section>
   );

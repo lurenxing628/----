@@ -77,14 +77,10 @@ def hours_values(values, operation, group):
             continue
         value = values[field]
         if field not in applicable:
-            if value is not None:
-                raise ValidationError("这一列不适用于当前归属或现有外协组，请核对列值。", field=field)
-            continue
-        # 与工序确认同一规则：合并组成员按外协段总周期排产，逐序旧周期不生效、原样保留，
+            raise ValidationError("这一列不适用于当前归属或现有合并外协组，请核对列值。", field=field)
+        # 与工序确认同一规则：合并外协组成员按总周期排产，逐序旧周期不生效、原样保留，
         # 留空或填原值都不写入。
         member_cycle = field == "external_days" and merged
-        if member_cycle and value is None:
-            continue
         # 文件格的原值（十进制文本或 XLSX 数字格）直接按工序确认同一准入换成微秒，拒绝指向这一列：工时在需求值域内、
         # 周期在外协周期值域内。这是文件唯一的取值范围诊断。
         if field in _HOURS_LABELS:
@@ -93,7 +89,9 @@ def hours_values(values, operation, group):
             number = admit_external_cycle_us(value, field=field)
         if member_cycle:
             if number != operation["ext_us"]:
-                raise ValidationError("这道工序使用外协段总周期，请修改合并周期；不能单独改逐序外协周期。", field=field)
+                raise ValidationError(
+                    "这道工序使用合并外协组总周期，请修改合并周期；不能单独改逐序外协周期。", field=field
+                )
             continue
         result[field] = number
     return result

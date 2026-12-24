@@ -30,7 +30,7 @@ function Export({ result, initialSection, filterQuery, onRefresh }) {
       : initialSection === 'process'
         ? '导出本轮共同优化的摘要、当前方向曲线、阶段与评价范围，保留候选来源定位。'
         : section === 'recommendation'
-          ? '导出推荐原因、相对当前基准的差值、批次工序安排和未安排工时。'
+          ? '导出推荐原因、相对对比基准的差值、批次工序安排和未安排工时。'
           : initialSection === 'overview'
             ? '导出本次全部 ' + data.candidates.length + ' 个候选和 ' + data.metric_definitions.length + ' 项指标。'
             : '导出当前筛选的全部明细。';
@@ -145,7 +145,7 @@ function Export({ result, initialSection, filterQuery, onRefresh }) {
             {section === 'all' && initialSection !== 'overview' && (
               <p className="rc-muted">
                 {initialSection === 'process'
-                  ? '整份导出包含本轮全部优化目标，保留当前候选来源和固定对照。优化方向筛选只用于单张过程导出。'
+                  ? '整份导出包含本轮全部优化目标，保留当前候选来源和对比基准。优化方向筛选只用于单张过程导出。'
                   : ['preparation', 'changeovers'].includes(initialSection)
                     ? '当前明细保留筛选；另一张表按当前设备导出。'
                     : ['resources', 'resource-days'].includes(initialSection)

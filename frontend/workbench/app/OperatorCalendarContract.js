@@ -76,9 +76,9 @@ function dayText(value) {
   if (!value.explicit) return defaultText;
   const parts =
     value.day_type === 'holiday'
-      ? ['休息']
+      ? ['休息日']
       : [
-          '上班 ' + periodsText(value.periods),
+          '工作日 ' + periodsText(value.periods),
           '效率 ' + effText(value.efficiency) + '%',
           '普通件' + allowText(value.allow_normal),
           '急件' + allowText(value.allow_urgent),

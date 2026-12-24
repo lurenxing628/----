@@ -9,7 +9,17 @@ import { useWriteBasis } from './shared/session/write-basis.js';
 import { useWriteSettlement } from './shared/session/write-settlement.js';
 import { SavedResult } from './shared/ui/SavedResult.jsx';
 import APSResourceAPI from './resource-api.js';
-import { Button, ErrorBox, Issues, Modal, Field, EmptyState, Pager, focusFirstInvalid } from './ResourceControls.jsx';
+import {
+  Button,
+  CommandAction,
+  ErrorBox,
+  Issues,
+  Modal,
+  Field,
+  EmptyState,
+  Pager,
+  focusFirstInvalid,
+} from './ResourceControls.jsx';
 import WorkPeriodFields from './WorkPeriodFields.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
@@ -66,8 +76,8 @@ function DayFields({ label, draft, setDraft, disabled, error, noteDisabled = fal
         value={draft.type}
         disabled={disabled}
         options={[
-          ['work', '上班'],
-          ['rest', '休息'],
+          ['work', '工作日'],
+          ['rest', '休息日'],
         ]}
         onChange={(type) => setDraft({ ...draft, type })}
       />
@@ -108,22 +118,22 @@ function DayFields({ label, draft, setDraft, disabled, error, noteDisabled = fal
       {!rest && (
         <div className="fgrid">
           <Segment
-            label="允许普通件"
+            label="允许普通件排产"
             value={draft.allowNormal}
             disabled={disabled}
             options={[
-              ['yes', '可以'],
-              ['no', '不可以'],
+              ['yes', '是'],
+              ['no', '否'],
             ]}
             onChange={(allowNormal) => setDraft({ ...draft, allowNormal })}
           />
           <Segment
-            label="允许急件"
+            label="允许急件排产"
             value={draft.allowUrgent}
             disabled={disabled}
             options={[
-              ['yes', '可以'],
-              ['no', '不可以'],
+              ['yes', '是'],
+              ['no', '否'],
             ]}
             onChange={(allowUrgent) => setDraft({ ...draft, allowUrgent })}
           />
@@ -139,7 +149,9 @@ function DayEditor({
   setDraft,
   disabled,
   actionDisabled,
+  commandBusy,
   unconfirmed,
+  onReplay,
   error,
   onSave,
   onClear,
@@ -162,15 +174,11 @@ function DayEditor({
           <Button disabled={disabled} onClick={() => onClearing(false)}>
             返回编辑
           </Button>
-          <Button
-            icon="trash-2"
-            className="btn danger"
-            disabled={unconfirmed ? actionDisabled : disabled}
-            reason={unconfirmed ? '' : clearReason}
-            onClick={onClear}
-          >
-            确认清除，恢复默认
-          </Button>
+          <CommandAction pending={unconfirmed} busy={commandBusy} locked={actionDisabled} onReplay={onReplay}>
+            <Button icon="trash-2" className="btn danger" disabled={disabled} reason={clearReason} onClick={onClear}>
+              确认清除，恢复默认
+            </Button>
+          </CommandAction>
         </div>
       </div>
     );
@@ -183,15 +191,11 @@ function DayEditor({
       </div>
       <DayFields label="这一天" draft={draft} setDraft={setDraft} disabled={disabled} error={error} />
       <div className="wb-actions" style={{ marginTop: 12 }}>
-        <Button
-          icon="check"
-          className="btn primary"
-          disabled={unconfirmed ? actionDisabled : disabled}
-          reason={unconfirmed ? '' : saveReason}
-          onClick={onSave}
-        >
-          保存这一天
-        </Button>
+        <CommandAction pending={unconfirmed} busy={commandBusy} locked={actionDisabled} onReplay={onReplay}>
+          <Button icon="check" className="btn primary" disabled={disabled} reason={saveReason} onClick={onSave}>
+            保存这一天
+          </Button>
+        </CommandAction>
         {day.explicit && (
           <Button
             icon="minus"
@@ -263,8 +267,8 @@ function RangeDays({ data, page, setPage }) {
               <th scope="col" className="wb-col-key" style={{ width: 105 }}>
                 日期
               </th>
-              <th scope="col">原来</th>
-              <th scope="col">确认后</th>
+              <th scope="col">变更前</th>
+              <th scope="col">变更后</th>
             </tr>
           </thead>
           <tbody>
@@ -291,7 +295,9 @@ function RangeEditor({
   previewDisabled,
   previewReason,
   actionDisabled,
+  commandBusy,
   unconfirmed,
+  onReplay,
   error,
   preview,
   page,
@@ -370,21 +376,21 @@ function RangeEditor({
       )}
       <div className="wb-actions" style={{ marginTop: 12 }}>
         <Button icon="list-checks" disabled={previewDisabled} reason={previewReason} busy={busy} onClick={onPreview}>
-          {upsert ? '预检要设置的日期' : '预检要清除的日期'}
+          {upsert ? '预检变更' : '预检清除'}
         </Button>
-        {(preview || unconfirmed) && (
-          <Button
-            icon={data && data.range.operation === 'upsert' ? 'check' : 'trash-2'}
-            className={data && data.range.operation === 'upsert' ? 'btn primary' : 'btn danger'}
-            disabled={unconfirmed ? actionDisabled : disabled}
-            reason={unconfirmed ? '' : reason}
-            onClick={onConfirm}
-          >
-            {data
-              ? (data.range.operation === 'upsert' ? '确认设置 ' : '确认清除 ') + data.counts.changed + ' 天'
-              : '重试核对范围维护结果'}
-          </Button>
-        )}
+        <CommandAction pending={unconfirmed} busy={commandBusy} locked={actionDisabled} onReplay={onReplay}>
+          {data && (
+            <Button
+              icon={data.range.operation === 'upsert' ? 'check' : 'trash-2'}
+              className={data.range.operation === 'upsert' ? 'btn primary' : 'btn danger'}
+              disabled={disabled}
+              reason={reason}
+              onClick={onConfirm}
+            >
+              {(data.range.operation === 'upsert' ? '确认设置 ' : '确认清除 ') + data.counts.changed + ' 天'}
+            </Button>
+          )}
+        </CommandAction>
       </div>
       {data && <RangeDays data={data} page={page} setPage={setPage} />}
     </div>
@@ -578,11 +584,7 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
     return command.replay();
   }
   function save() {
-    if (command.unconfirmed && !disabled) {
-      replayCommand();
-      return;
-    }
-    if (disabled || lifecycle.inactive || !data || !current || staleDraft || monthStale) return;
+    if (command.unconfirmed || disabled || lifecycle.inactive || !data || !current || staleDraft || monthStale) return;
     try {
       const fields = O.input(draft, editBase || current);
       setError(null);
@@ -594,11 +596,8 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
     }
   }
   function clearDay() {
-    if (command.unconfirmed && !disabled) {
-      replayCommand();
-      return;
-    }
     if (
+      command.unconfirmed ||
       disabled ||
       lifecycle.inactive ||
       !data ||
@@ -639,11 +638,7 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
   }
   // 确认送的是预检回显的这次范围操作，凭这份预检签的票；写锁内按同一份操作重算逐日结果并核对。
   function confirmRange() {
-    if (command.unconfirmed && !disabled) {
-      replayCommand();
-      return;
-    }
-    if (disabled || lifecycle.inactive || !preview || !preview.data.counts.changed) return;
+    if (command.unconfirmed || disabled || lifecycle.inactive || !preview || !preview.data.counts.changed) return;
     setError(null);
     rangePreviewSession.clearError();
     lastSubmitScopeRef.current = 'range';
@@ -668,7 +663,7 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
       if (!current.explicit) {
         setError(failure('该日单独设置已在最新资料中清除，已对齐最新状态。'));
       } else if (!sameOperatorDraft(fresh, previous)) {
-        setError(failure('清除单独设置与最新单日配置存在并发冲突，已先按最新配置对齐，请核对后再操作。'));
+        setError(failure('其他页面刚修改了这一天的配置，已先按最新配置对齐，请核对后再操作。'));
       } else {
         setError(null);
       }
@@ -698,8 +693,8 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
               ? [
                   { key: 'periods', label: '工作时段', kind: 'periods' },
                   { key: 'eff', label: '效率', kind: 'number' },
-                  { key: 'allowNormal', label: '允许普通件', kind: 'exact' },
-                  { key: 'allowUrgent', label: '允许急件', kind: 'exact' },
+                  { key: 'allowNormal', label: '允许普通件排产', kind: 'exact' },
+                  { key: 'allowUrgent', label: '允许急件排产', kind: 'exact' },
                 ]
               : []),
             { key: 'note', label: '备注', kind: 'trim' },
@@ -711,7 +706,7 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
     setEditBase(current);
     setError(notice ? failure(notice) : null);
   }
-  const retiredReason = lifecycle.retired ? '当前人员已删除或不存在，请关闭窗口。' : '';
+  const retiredReason = lifecycle.retired ? '当前人员已删除或不存在，请关闭弹窗。' : '';
   const saveReason = done
     ? ''
     : retiredReason ||
@@ -754,6 +749,8 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
         : current && draft && !(clearing && (current.explicit || done))
           ? dayFieldPaths(draft)
           : [];
+  const dayEditorVisible = Boolean(editorData && mode === 'day' && current && draft);
+  const childOwnsReplay = mode === 'range' || dayEditorVisible;
   return (
     <div className="plana resource-calendar wb-operator-calendar">
       <Modal
@@ -810,7 +807,7 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
           </div>
           {shown && (
             <p className="muted" role="status">
-              本月单独设置了 <b>{shown.stats.configured}</b> 天， 其中上班 {shown.stats.work_days} 天。
+              本月单独设置了 <b>{shown.stats.configured}</b> 天，其中工作日 {shown.stats.work_days} 天。
             </p>
           )}
           <ErrorBox error={request.error} />
@@ -860,14 +857,16 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
               </div>
             </div>
           )}
-          {editorData && mode === 'day' && current && draft && (
+          {dayEditorVisible && (
             <DayEditor
               day={current}
               draft={draft}
               setDraft={updateDraft}
               disabled={editLocked}
               actionDisabled={disabled}
+              commandBusy={command.busy}
               unconfirmed={command.unconfirmed}
+              onReplay={replayCommand}
               error={shownError}
               onSave={save}
               onClear={clearDay}
@@ -890,7 +889,9 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
               previewDisabled={disabled || lifecycle.inactive}
               previewReason={rangeSettingReason}
               actionDisabled={disabled}
+              commandBusy={command.busy}
               unconfirmed={command.unconfirmed}
+              onReplay={replayCommand}
               error={shownError}
               preview={preview}
               page={page}
@@ -902,16 +903,21 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
             />
           )}
           <ErrorBox error={localError} excludePaths={activePaths} />
-          <Feedback
-            command={command}
-            onReplay={replayCommand}
-            excludePaths={localError ? [] : activePaths}
-            settlement={settlement}
-          />
+          <Feedback command={command} excludePaths={localError ? [] : activePaths} settlement={settlement} />
+          {!done && !childOwnsReplay && command.unconfirmed && (
+            <div className="wb-actions" style={{ marginTop: 12 }}>
+              <CommandAction
+                pending={command.unconfirmed}
+                busy={command.busy}
+                locked={disabled}
+                onReplay={replayCommand}
+              />
+            </div>
+          )}
           {staleDraft && !lifecycle.retired && (
             <div role="status">
               <p>
-                这一天已被修改，旧草稿不会覆盖最新配置。
+                这一天的配置已更新。
                 {clearing ? '采用最新配置会取消本次清除并返回编辑。' : '采用后将按项合并您的草稿并核对最新配置。'}
               </p>
               <Button disabled={command.busy || request.loading || lifecycle.inactive} onClick={acceptStaleDraft}>

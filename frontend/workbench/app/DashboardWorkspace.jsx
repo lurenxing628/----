@@ -5,7 +5,7 @@ import P from './DashboardPanels.jsx';
 import { Button, ErrorBox, EmptyState } from './ResourceControls.jsx';
 import WorkbenchPageContext from './WorkbenchPageContext.jsx';
 import WorkbenchCaption from './WorkbenchCaption.jsx';
-import { WorkbenchReference, WorkbenchError } from './WorkbenchReferences.jsx';
+import { WorkbenchError } from './WorkbenchReferences.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import DashboardAnalysisPanels from './DashboardAnalysisPanels.jsx';
@@ -318,7 +318,7 @@ function Content({ start, entryContext, onNavigate }) {
       if (!n.enabled) {
         C.check(
           origin && origin === item && origin.item_ref === verifiedSelected && origin.navigation.includes(n),
-          '这条记录的来源和详情对不上，页面没有跳转。请刷新后重试。',
+          '这条记录的信息已更新，请刷新后重试。',
         );
         setNavigationConfirmation({ navigation: n, item: origin, current, label });
       } else openTarget(n, current);
@@ -379,7 +379,7 @@ function Content({ start, entryContext, onNavigate }) {
         </div>
         {displayData && (
           <span className="dy-page-updated">
-            更新于 {WorkbenchFormat.dateTime(displayData.as_of, { seconds: true, fractions: true })}
+            更新于 {WorkbenchFormat.dateTime(displayData.as_of, { seconds: true })}
           </span>
         )}
       </header>
@@ -405,7 +405,6 @@ function Content({ start, entryContext, onNavigate }) {
                 </div>
               )}
             </dl>
-            {displayData.plan && <WorkbenchReference entries={{ 正式计划编号: displayData.plan.plan_ref }} />}
           </div>
         )}
       </details>
@@ -433,16 +432,6 @@ function Content({ start, entryContext, onNavigate }) {
           <div className="dy-section-head">
             <h3>{C.categories[q.category]}</h3>
             {currentSummary && q.category !== 'candidate' && <P.CategoryState summary={currentSummary} />}
-            <label className="dy-category-picker">
-              异常类别
-              <select aria-label="异常类别" value={q.category} onChange={(event) => category(event.target.value)}>
-                {Object.entries(C.categories).map(([key, label]) => (
-                  <option key={key} value={key}>
-                    {label}
-                  </option>
-                ))}
-              </select>
-            </label>
           </div>
           <div className="dy-tabs" role="tablist" aria-label="问题详情视图">
             {Object.entries(activeTabs).map(([key, label], index) => (
@@ -530,7 +519,7 @@ function Content({ start, entryContext, onNavigate }) {
             )}
             {!external && tab === 'analysis' && (
               <>
-                {analysisRead.loading && <p role="status">正在读取同一正式计划的分析依据。</p>}
+                {analysisRead.loading && <p role="status">正在加载影响分析…</p>}
                 {analysisRead.error && (
                   <Button icon="refresh-cw" onClick={reload}>
                     刷新分析

@@ -66,7 +66,7 @@ def read_batch_file(content):
             if not cell_errors and all(v is None for v in values):
                 continue
             if len(rows) == MAX_ROWS:
-                raise ValidationError("一次最多导入 5000 行；这次一行都没有写入。", field="file")
+                raise ValidationError("一次最多导入 5000 行，请拆成多个文件分批上传。", field="file")
             rows.append(_read_data_row(line, values, cell_errors, headers))
         # 多表提示与其余 11 张表同一句话，见 core/models/workbench_table_descriptor.py。
         warnings = extra_sheet_notice(state["sheets"])

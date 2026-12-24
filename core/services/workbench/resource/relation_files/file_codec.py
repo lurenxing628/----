@@ -13,37 +13,43 @@ from core.models.workbench_relation_file import (
     REQUIRED,
     public_columns,
 )
-from core.models.workbench_table_descriptor import WHITESPACE_ONLY_CELL_MESSAGE, extra_sheet_notice
+from core.models.workbench_table_descriptor import extra_sheet_notice
+from core.services.workbench.facts.file_codec import decode_clear_or_text
 from core.services.workbench.facts.file_headers import match_headers
 from core.services.workbench.facts.file_source import cell_filled, code_text, has_extra_columns, source_rows
+
+ACTION_INVALID_MESSAGE = "操作列留空表示新增或更新关联，要解除关联请填“删除”。"
 
 
 def file_error(message, row=1, field="file"):
     return ValidationError(message, field=field, details={"row": row})
 
 
-def _decode(value, field, fmt):
+def _decode(kind, value, field, fmt):
     if field in CODE_FIELDS:
         value = code_text(value, field)
     if type(value) is str:
-        if fmt == "csv" and value.startswith("'"):
-            value = value[1:]
-        if value == r"\N":
-            return None
-        if value.startswith("\\\\"):
-            value = value[1:]
-        if not value.strip():
-            raise ValidationError(WHITESPACE_ONLY_CELL_MESSAGE, field=field)
+        return decode_clear_or_text(
+            value,
+            field,
+            fmt,
+            label=LABELS[field],
+            clearable=False,
+            required=field in REQUIRED[kind],
+            reject_message=ACTION_INVALID_MESSAGE if field == "action" else None,
+        )
     return value
 
 
-def _decode_cell(number, field, value, error, fmt, parsed, issues):
+def _decode_cell(kind, number, field, value, error, fmt, parsed, issues):
     """一个可写格：读文件时这一格已出错或只填了空格就记进 ``issues``，留空不进 ``parsed``。"""
     try:
         if error is not None:
             raise ValidationError(error, field=field)
         if value is not None and value != "":
-            parsed[field] = _decode(value, field, fmt)
+            decoded = _decode(kind, value, field, fmt)
+            if decoded != "":
+                parsed[field] = decoded
     except ValidationError as exc:
         issues.append({"row": number, "field": field, "code": "invalid_input", "message": exc.message})
 
@@ -66,12 +72,12 @@ def _parse(number, values, errors, fields, fmt, kind):
             if cell_filled(values, errors, index):
                 parsed[field] = None if index in errors else value
         elif field in REQUIRED[kind] or field == "action":
-            _decode_cell(number, field, value, errors.get(index), fmt, parsed, issues)
+            _decode_cell(kind, number, field, value, errors.get(index), fmt, parsed, issues)
         else:
             attributes.append((field, value, errors.get(index)))
     if parsed.get("action") != DELETE_ACTION:
         for field, value, error in attributes:
-            _decode_cell(number, field, value, error, fmt, parsed, issues)
+            _decode_cell(kind, number, field, value, error, fmt, parsed, issues)
     return {"row": number, "values": parsed, "errors": issues}
 
 
@@ -93,9 +99,7 @@ def read_relation_file(kind, content, fmt):
             if not errors and all(value is None or value == "" for value in values):
                 continue
             if len(rows) == IMPORT_ROW_LIMIT:
-                raise file_error(
-                    "一次最多导入 2000 行，这个文件超了，一行都没有导入。请拆成几个小文件分次上传。", number
-                )
+                raise file_error("一次最多导入 2000 行，请拆成多个文件分批上传。", number)
             rows.append(_parse(number, values, errors, fields, fmt, kind))
         return rows, extra_sheet_notice(state["sheets"])
     finally:

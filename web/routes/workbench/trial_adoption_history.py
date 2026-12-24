@@ -19,14 +19,12 @@ from .request_json import single_value_arguments
 @api_endpoint
 def trial_adoption_history(scenario_ref):
     allowed = {"page", "size", "status", "snapshot_ref"}
-    single_value_arguments(
-        allowed, message="采用记录的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。"
-    )
+    single_value_arguments(allowed, message="采用记录的筛选条件有误，请刷新页面后重新选择。")
     numbers = {}
     for key, default in (("page", "1"), ("size", "20")):
         raw = request.args.get(key, default)
         if re.fullmatch(r"[1-9][0-9]{0,5}", raw) is None:
-            reject("invalid_input", "页码或每页数量填写不对，列表没有变化。请回到第 1 页重新查询。", 400)
+            reject("invalid_input", "页码或每页条数填写有误，请回到第 1 页重新查询。", 400)
         numbers[key] = int(raw)
     if numbers["page"] > 1 and not request.args.get("snapshot_ref"):
         reject("snapshot_required", "翻页位置已失效，请回到第 1 页重新查询。", 400)

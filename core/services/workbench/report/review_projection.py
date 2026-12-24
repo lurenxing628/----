@@ -278,7 +278,7 @@ def display_operation(
             {
                 "actual_" + kind + "_ref": actual["ref"],
                 "actual_" + kind + "_refs": refs,
-                "actual_" + kind + "_label": " / ".join(item["label"] for item in resolved) or actual["label"],
+                "actual_" + kind + "_label": "、".join(item["label"] for item in resolved) or actual["label"],
             }
         )
 
@@ -419,5 +419,5 @@ def project_detail(facts, as_of: datetime):
                 "records": project_records(entry.operation, directory, entry.reports, entry.report_gaps),
             }
     raise WorkbenchCommandRejected(
-        "entity_not_found", "这道工序不在当前筛选结果里，详情没有打开。请调整筛选条件后重新点这一行。", 404
+        "entity_not_found", "这道工序不在当前筛选结果里，请刷新列表或调整筛选条件后重新选择。", 404
     )

@@ -5,7 +5,10 @@
 """
 
 import re
+from typing import Any, Mapping, Optional
 
+from core.models.resource_identity import resource_display_label
+from core.models.workbench_run_baseline import occupied_resources
 from core.models.workbench_terms import (
     ACTUAL_DELIVERY_COMPLETION_LABELS,
     ACTUAL_DELIVERY_RISK_LABELS,
@@ -14,9 +17,13 @@ from core.models.workbench_terms import (
     DELIVERY_COMPLETION_STATE_LABELS,
     DELIVERY_RISK_LABELS,
 )
-from core.services.common.excel_templates import configure_export_sheet, mark_xlsx_text_cell, sanitize_export_cell
+from core.services.common.excel_templates import (
+    configure_export_sheet,
+    mark_xlsx_text_cell,
+    sanitize_export_cell,
+    validate_xlsx_cell,
+)
 
-from .file_writer import export_row_values
 from .table_cells import number_text
 
 #: 数字样式的文本：整数、小数、科学计数，可带正负号。这种文本在 CSV 里不加撇，Excel 会当数读，
@@ -26,7 +33,6 @@ NUMERIC_TEXT = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 #: 正式计划与候选方案 XLSX 独立批次超期核对工作表的统一名称与列头。
 BATCH_DIAGNOSIS_SHEET_NAME = "批次超期核对"
 BATCH_DIAGNOSIS_HEADERS = (
-    "批次永久编号",
     "批次编号",
     "零件号",
     "零件名称",
@@ -39,8 +45,8 @@ BATCH_DIAGNOSIS_HEADERS = (
 
 
 def csv_cell(value):
-    """一个 CSV 格。空值写空串；数按能原样还原的最短十进制；文本凡是数字样式或公式前缀（规则同
-    ``sanitize_export_cell``）一律加一撇，其余原样。
+    """一个 CSV 格。空值写空串；数按能原样还原的最短十进制；文本凡是以单撇开头、数字样式或公式前缀（规则同
+    ``sanitize_export_cell``）一律前置一撇，其余原样。
 
     排产历史这类原始证据行里的布尔原样交给 csv 模块写成 ``True``/``False``；分析类导出的是否已在行里写成“是 / 否”。
     """
@@ -48,7 +54,7 @@ def csv_cell(value):
         return ""
     if type(value) in (int, float):
         return number_text(value)
-    if type(value) is str and NUMERIC_TEXT.fullmatch(value):
+    if type(value) is str and (value.startswith("'") or NUMERIC_TEXT.fullmatch(value)):
         return "'" + value
     return sanitize_export_cell(value)
 
@@ -77,13 +83,30 @@ def messages_text(messages):
     return "；".join(messages) or "无"
 
 
+def resource_display(resource: Optional[Mapping[str, Any]], codes: Mapping[str, str]) -> Optional[str]:
+    """Readable resource text carrying business code + name to separate same-named resources."""
+    if resource is None:
+        return None
+    return resource_display_label(codes.get(resource["ref"]), resource["label"]) or None
+
+
+def occupied_resource_display(side: Optional[Mapping[str, Any]], kind: str, codes: Mapping[str, str]) -> Optional[str]:
+    """One export cell listing each occupied resource with its business code and name."""
+    if side is None:
+        return None
+    resources = occupied_resources(side, kind)
+    if not resources:
+        return None
+    return "、".join(resource_display(resource, codes) or "" for resource in resources)
+
+
 # 一侧批次的三格（交付风险、预计完工、工序安排）：正式计划、批次影响、推荐三份导出同用，与页面同一格同词
 # （WorkbenchTerms.delivery_risk_label、delivery_completion_label）。``side`` 是一侧的交付投影行；``source_available``
 # 说这一侧有没有保存的安排，正式计划恒有。按实绩定交付的批次就是交付来源落在 ACTUAL_DELIVERY_COMPLETION_LABELS 里的。
 
 
 def batch_risk_label(side, source_available):
-    """交付风险：没有保存安排的一侧（没有比较基准）写“比较基准缺失”，同页面 BatchDelivery；按实绩定交付的批次在
+    """交付风险：没有保存安排的一侧写“无对比方案”，同页面 BatchDelivery；按实绩定交付的批次在
     风险有实绩叫法时用实绩词，其余按交付风险词表。"""
     if not source_available:
         return DECISION_ARRANGEMENT_STATE_LABELS["unavailable"]
@@ -117,7 +140,6 @@ def batch_diagnosis_rows(delivery_items):
     """独立工作表「批次超期核对」行流：每批一行，涵盖无任务整批待料批次。"""
     for item in delivery_items:
         yield [
-            item["batch_ref"],
             item["batch_id"],
             item["part_no"],
             item["part_label"],
@@ -126,7 +148,7 @@ def batch_diagnosis_rows(delivery_items):
             batch_finish_label(item),
             batch_arrangement(item, True)[0],
             item["delay_hours"],
-            *delay_diagnosis_cells(item.get("delay_diagnosis")),
+            *delay_diagnosis_cells(item["delay_diagnosis"]),
         ]
 
 
@@ -137,17 +159,18 @@ def write_batch_diagnosis_sheet(ws_diag, delivery_items, *, cell_factory, header
     for cell in diag_headers:
         cell.font = header_font
     ws_diag.append(diag_headers)
-    for number, row in enumerate(batch_diagnosis_rows(delivery_items), 2):
+    for row in batch_diagnosis_rows(delivery_items):
         ws_diag.append(
             [
-                mark_xlsx_text_cell(cell_factory(ws_diag, value=value), value)
-                for value in export_row_values(row, number, "xlsx")
+                mark_xlsx_text_cell(cell_factory(ws_diag, value=cell_value), cell_value)
+                for value in row
+                for cell_value in (validate_xlsx_cell(value),)
             ]
         )
 
 
 def batch_arrangement(row, source_available):
-    """工序安排，以及它是否计为工序都已排齐：没有保存安排的一侧写“比较基准缺失”；按实绩定交付的批次按交付来源写
+    """工序安排，以及它是否计为工序都已排齐：没有保存安排的一侧写“无对比方案”；按实绩定交付的批次按交付来源写
     （已报完工固定计为排齐，已结案退出单列一类）；其余按工序安排状态写，有安排而状态真正未知的仍写“工序安排待确认”。"""
     if not source_available:
         return DECISION_ARRANGEMENT_STATE_LABELS["unavailable"], False

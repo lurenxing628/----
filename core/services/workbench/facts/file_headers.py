@@ -1,7 +1,7 @@
 """导入文件表头的唯一匹配器：各表给自己的“合法表头 → 字段”，认列、报错和近似建议都在这里。"""
 
 from difflib import get_close_matches
-from typing import Any, Callable, List, Mapping, Optional
+from typing import Any, Callable, List, Mapping
 
 from core.models.workbench_resource_input import PYTHON38_ISSPACE_CHARS
 
@@ -16,7 +16,7 @@ def _header_text(value: Any) -> str:
     return value.strip(PYTHON38_ISSPACE_CHARS) if type(value) is str else str(value)
 
 
-def _unknown(position: int, text: str, names: Mapping[str, Optional[str]]) -> str:
+def _unknown(position: int, text: str, names: Mapping[str, str]) -> str:
     if not text:
         return "表头第 " + str(position) + " 列是空的，没有导入。请照模板填上列名，或删掉这一列。"
     suggestions = get_close_matches(text, names, n=2, cutoff=_SUGGESTION_CUTOFF)
@@ -26,14 +26,14 @@ def _unknown(position: int, text: str, names: Mapping[str, Optional[str]]) -> st
 
 def match_headers(
     values,
-    names: Mapping[str, Optional[str]],
+    names: Mapping[str, str],
     required: Mapping[str, str],
     *,
     error: Callable[..., Exception],
-) -> List[Optional[str]]:
+) -> List[str]:
     """把文件第一行认成每一列的字段，返回的列表长度就是表头列数。
 
-    ``names`` 是本表全部合法表头文字（含别名）到字段的映射，字段是 None 的列认得、但不导入（例如旧版导出的只读列）；
+    ``names`` 是本表全部合法表头文字到字段的映射；
     ``required`` 是必须有的字段到它在模板里的列名。表头文字去首尾空白后精确匹配，不自动改名；末尾表头为空的列不算表头列，
     这些列下面填了东西，由各表按多余列报（``has_extra_columns``），全空就放行。认不出的列（含中间的空表头）、
     两列认成同一个字段、缺必须有的列都整份拒收：``error(message, row, field)`` 与 ``source_rows`` 的 ``error`` 同一签名。
@@ -41,29 +41,28 @@ def match_headers(
     texts = [_header_text(value) for value in values]
     while texts and not texts[-1]:
         texts.pop()
-    fields: List[Optional[str]] = []
+    fields: List[str] = []
     seen = {}
     for position, text in enumerate(texts, 1):
         if text not in names:
             raise error(_unknown(position, text, names), 1, "headers")
         field = names[text]
-        if field is not None:
-            if field in seen:
-                first, first_text = seen[field]
-                raise error(
-                    "表头第 "
-                    + str(first)
-                    + " 列“"
-                    + first_text
-                    + "”和第 "
-                    + str(position)
-                    + " 列“"
-                    + text
-                    + "”是同一列，没有导入。请删掉其中一列。",
-                    1,
-                    "headers",
-                )
-            seen[field] = (position, text)
+        if field in seen:
+            first, first_text = seen[field]
+            raise error(
+                "表头第 "
+                + str(first)
+                + " 列“"
+                + first_text
+                + "”和第 "
+                + str(position)
+                + " 列“"
+                + text
+                + "”是同一列，没有导入。请删掉其中一列。",
+                1,
+                "headers",
+            )
+        seen[field] = (position, text)
         fields.append(field)
     missing = [label for field, label in required.items() if field not in seen]
     if missing:

@@ -22,7 +22,7 @@ def operation_target(operation):
     basis, target = target_quantity(operation["piece_id"], operation["batch_quantity"])
     if target is None:
         gaps.append(
-            gap("target_quantity_unknown", "这道工序的目标数量缺失或无效，系统算不出剩余数量，请核对批次数量。")
+            gap("target_quantity_unknown", "这道工序的计划应做数量缺失或无效，无法计算剩余数量，请核对批次数量。")
         )
     if not operation["identity_active"]:
         gaps.append(

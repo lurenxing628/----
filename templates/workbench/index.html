@@ -27,7 +27,7 @@
       if (root.getAttribute('data-workbench-boot') === 'loading') {
         root.setAttribute('data-workbench-boot', 'failed');
         var message = document.createElement('p'), retry = document.createElement('a');
-        message.setAttribute('role', 'alert'); message.textContent = '工作台没有打开成功。业务数据没有变化。请点「重新加载」；仍打不开请联系维护人员。';
+        message.setAttribute('role', 'alert'); message.textContent = '工作台没有打开成功。请点「重新加载」；仍打不开请联系维护人员。';
         retry.href = location.href; retry.textContent = '重新加载'; root.replaceChildren(message, retry);
       }
       stop();

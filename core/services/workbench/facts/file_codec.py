@@ -1,6 +1,7 @@
 """Strict CSV/XLSX decoding; blank cells omit, escaped nulls remain explicit."""
 
 import re
+from typing import List, Literal, Optional, Union, overload
 
 from core.errors import ValidationError
 from core.models.workbench_resource_file import (
@@ -9,33 +10,115 @@ from core.models.workbench_resource_file import (
     ENUM_LABELS,
     IMPORT_ROW_LIMIT,
     MULTI_CODES,
+    NULLABLE,
     NUMERIC_FIELDS,
-    PAGE_STATUS_LABELS,
     READONLY,
     REQUIRED,
     column_label,
     header_fields,
     status_words,
 )
+from core.models.workbench_resource_status import table_status_label
 from core.models.workbench_table_descriptor import WHITESPACE_ONLY_CELL_MESSAGE, extra_sheet_notice
-from core.services.workbench.facts.file_source import code_text, has_extra_columns, source_rows
+from core.services.workbench.facts.file_source import cell_filled, code_text, has_extra_columns, source_rows
 
 from .file_headers import match_headers
 from .file_lists import decode_code_list
 
 NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z")
+CLEAR_TOKEN = "清除"
+
+
+def needs_clear_escape(value: str) -> bool:
+    """只对“清除”冲突族（“清除”“\\清除”“\\\\清除”……）做前导反斜杠转义。"""
+    return value.lstrip("\\") == CLEAR_TOKEN
 
 
 def file_error(message, row=1, field="file"):
     return ValidationError(message, field=field, details={"row": row})
 
 
+@overload
+def decode_clear_or_text(
+    value: str,
+    field: str,
+    fmt: str,
+    *,
+    label: str,
+    clearable: bool = False,
+    multi: Literal[False] = False,
+    required: bool = False,
+    reject_whitespace: bool = True,
+    reject_message: Optional[str] = None,
+) -> Optional[str]: ...
+
+
+@overload
+def decode_clear_or_text(
+    value: str,
+    field: str,
+    fmt: str,
+    *,
+    label: str,
+    clearable: bool = False,
+    multi: bool = False,
+    required: bool = False,
+    reject_whitespace: bool = True,
+    reject_message: Optional[str] = None,
+) -> Union[str, None, List[str]]: ...
+
+
+def decode_clear_or_text(
+    value: str,
+    field: str,
+    fmt: str,
+    *,
+    label: str,
+    clearable: bool = False,
+    multi: bool = False,
+    required: bool = False,
+    reject_whitespace: bool = True,
+    reject_message: Optional[str] = None,
+) -> Union[str, None, List[str]]:
+    """统一解码 A 类可回导文件的文本格：
+    1. 拒绝 NUL 字符并剥离 CSV 保护撇号（只剩空串按空格子省略）；
+    2. 在反转义前唯一识别清空指令（"清除"）：
+       - 多值列返回 []；
+       - 可清空单值列返回 None；
+       - 不可清空列抛出直白中文 ValidationError；
+    3. 仅对“清除”冲突族执行字面量反转义（"\\清除" -> "清除"，"\\\\清除" -> "\\清除"）。
+    """
+    if "\x00" in value:
+        raise ValidationError("这一格含有不支持的空字符，请删除后重新导入。", field=field)
+    if fmt == "csv" and value.startswith("'"):
+        value = value[1:]
+        if value == "":
+            return ""
+    if value == CLEAR_TOKEN:
+        if multi:
+            return []
+        if clearable:
+            return None
+        if reject_message is not None:
+            raise ValidationError(reject_message, field=field)
+        message = (
+            f"「{label}」这一列为必填项，不能填“清除”。"
+            if required
+            else f"「{label}」这一列不能填“清除”，留空即可保持原值。"
+        )
+        raise ValidationError(message, field=field)
+    if needs_clear_escape(value):
+        value = value[1:]
+    if reject_whitespace and not value.strip():
+        raise ValidationError(WHITESPACE_ONLY_CELL_MESSAGE, field=field)
+    return value
+
+
 def _enum_labels(kind, field):
-    """导出写出的中文标签；状态另认页面上的叫法（填写说明里写明了），不认英文代号。"""
-    labels = {ENUM_LABELS[field][code]: code for code in ENUM_CODES[kind][field]}
+    """导出写出的中文标签，不认英文代号。"""
     if field == "status":
-        labels.update(PAGE_STATUS_LABELS.get(kind, {}))
-    return labels
+        return {table_status_label(kind, code): code for code in ENUM_CODES[kind][field]}
+    return {ENUM_LABELS[field][code]: code for code in ENUM_CODES[kind][field]}
 
 
 def _decode_enum(kind, value, field):
@@ -56,18 +139,17 @@ def _decode(kind, value, field, fmt):
     if field in CODE_FIELDS:
         value = code_text(value, field)
     if type(value) is str:
-        if "\x00" in value:
-            raise ValidationError("这一格含有不支持的空字符，请删除后重新导入。", field=field)
-        if fmt == "csv" and value.startswith("'"):
-            value = value[1:]
-            if value == "":
-                return value
-        if value == r"\N":
-            return None
-        if value.startswith("\\\\"):
-            value = value[1:]
-        if not value.strip():
-            raise ValidationError(WHITESPACE_ONLY_CELL_MESSAGE, field=field)
+        value = decode_clear_or_text(
+            value,
+            field,
+            fmt,
+            label=column_label(kind, field),
+            clearable=field in NULLABLE,
+            multi=field in MULTI_CODES,
+            required=field in REQUIRED[kind],
+        )
+        if value == "" or value is None or value == []:
+            return value
     if field in MULTI_CODES:
         value = decode_code_list(value, field)
     elif field in ENUM_CODES[kind]:
@@ -93,19 +175,11 @@ def _parse(kind, number, values, errors, fields, fmt, readonly):
             }
         )
     for index, field in enumerate(fields):
-        if field is None:
-            continue
         value = values[index] if index < len(values) else None
         try:
             if field in readonly:
-                # 只读列不参与业务校验，但要如实记录“实际填写过”（含格错）供参考列提醒与人员技能占位解释；
-                # 格错记为 None（读不出文字但键保留在 parsed 中）；CSV 文本剥去导出加的单撇前缀以便与 XLSX 同口径识别“是 / 否”。
-                if index in errors:
-                    parsed[field] = None
-                elif value is not None and value != "":
-                    raw = value[1:] if fmt == "csv" and value.startswith("'") else value
-                    if raw != "":
-                        parsed[field] = raw
+                if cell_filled(values, errors, index):
+                    parsed[field] = None if index in errors else value
                 continue
             if index in errors:
                 raise ValidationError(errors[index], field=field)
@@ -134,9 +208,7 @@ def read_resource_file(kind, content, fmt):
             if not errors and all(value is None or value == "" for value in values):
                 continue
             if len(rows) == IMPORT_ROW_LIMIT:
-                raise file_error(
-                    "一次最多导入 2000 行，这个文件超了，一行都没有导入。请拆成几个小文件分次上传。", number
-                )
+                raise file_error("一次最多导入 2000 行，请拆成多个文件分批上传。", number)
             rows.append(_parse(kind, number, values, errors, fields, fmt, READONLY[kind]))
         return rows, extra_sheet_notice(state["sheets"])
     finally:

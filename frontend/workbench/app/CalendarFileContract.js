@@ -11,7 +11,6 @@ const PEOPLE_KIND = 'operator_calendar';
 const hints = {
   work_calendar: {
     scopeLabel: '日期范围',
-    confirmationHint: '这一天的安排和日历页上看到的不完全一样，请核对修改前后内容。',
     acknowledgeHint: '已核对这些日期的修改前后内容，确认这些更新。',
     importHint:
       '按日期增量更新：只处理文件里列出的日期，没列出的日期完全不动。' +
@@ -20,12 +19,11 @@ const hints = {
   },
   operator_calendar: {
     scopeLabel: '人员和日期范围',
-    confirmationHint: '这一天这个人会整天按文件里的安排排产，请核对修改前后内容。',
     acknowledgeHint: '已核对这些人员这些日期的修改前后内容，确认这些更新。',
     importHint:
       '按「工号 + 日期」增量更新：只处理文件里每一行写的那个人那一天，其他人和其他日期完全不动。' +
       '各列能填什么、留空怎样处理，都以 Excel 模板「填写说明」为准；改工作时段之前，先看其中「工作时段整套保存」那一条，' +
-      '把上班的日子改成假期之前，先看「按假期保存的日子」那一条。' +
+      '把工作日改成假期之前，先看「按假期保存的日子」那一条。' +
       '要取消某几天的特殊安排，请在人员详情的「编辑个人日历」里按日期范围清除。',
   },
 };
@@ -34,14 +32,14 @@ function exportBody(kind, shared, request, selected) {
   const range = dateRange(selected, 'range.'),
     body = { range };
   if (kind === PEOPLE_KIND) {
-    if (!['all', 'selected'].includes(selected.people)) throw failure('请先选好要导出哪些人员，没有开始下载。');
+    if (!['all', 'selected'].includes(selected.people)) throw failure('请先选好要导出哪些人员。');
     if (selected.people === 'selected') {
       const refs = shared.selection(request);
-      if (!refs.length) throw failure('还没有勾选人员，没有开始下载。请先在人员列表里勾选，或者改成导出全部人员。');
+      if (!refs.length) throw failure('还没有勾选人员。请先在人员列表里勾选，或者改成导出全部人员。');
       body.scope = { operator_refs: refs };
     }
   } else if (C.own(selected, 'people')) {
-    throw failure('这类日历没有人员范围，没有开始下载。');
+    throw failure('这类日历没有人员范围。');
   }
   return body;
 }

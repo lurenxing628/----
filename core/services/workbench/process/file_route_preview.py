@@ -1,9 +1,8 @@
 """Snapshot-only route-file preparation; only parser references need database reads.
 
 Each row resolves its route source once per snapshot (``RouteFileRow.resolve_route``) into a typed outcome:
-omitted/no-op (``None``), explicit ``\\N`` clear of a stored route (``_ClearRoute``), unchanged stored route
-(``_StoredRoute``), or lazily admitted route text (``_TextRoute``) cached on the retained row across preview and
-confirmation. When a row repeats an existing parsed part's stored route verbatim (ignoring surrounding whitespace on
+omitted/no-op (``None``), unchanged stored route (``_StoredRoute``), or lazily admitted route text (``_TextRoute``)
+cached on the retained row across preview and confirmation. When a row repeats an existing parsed part's stored route verbatim (ignoring surrounding whitespace on
 both sides within ``MAX_ROUTE_TEXT_BYTES``), ``RouteFilePreview`` bypasses tokenization entirely and plans directly
 from the stored active operations via ``plan_route(..., None, ...)`` (with ``rewrite_synonymous_raw=False``),
 retaining already-bound operations and stored ``route_raw`` bytes while binding previously unbound operations when a
@@ -22,7 +21,7 @@ from core.models.workbench_process_actions import admit_decoded_part_header
 from core.models.workbench_process_file import COLUMNS
 from core.models.workbench_process_route import ProcessRoutePreviewInput, admit_decoded_route_text
 from core.models.workbench_resource_action import action_row, reject_action_row
-from core.models.workbench_resource_input import PYTHON38_ISSPACE_CHARS, admit_decoded_text
+from core.models.workbench_resource_input import PYTHON38_ISSPACE_CHARS
 
 from .route_plan import RoutePlan, plan_route, project_affected_groups, route_references
 from .route_preview import ProcessRoutePreviewService
@@ -45,14 +44,8 @@ class _TextRoute:
     admitted: ProcessRoutePreviewInput
 
 
-@dataclass(frozen=True)
-class _ClearRoute:
-    """Explicit ``\\N`` attempting to clear an existing stored route."""
-
-
 _STORED_ROUTE = _StoredRoute()
-_CLEAR_ROUTE = _ClearRoute()
-_ActiveRouteSource = Union[_StoredRoute, _TextRoute, _ClearRoute]
+_ActiveRouteSource = Union[_StoredRoute, _TextRoute]
 RouteSource = Optional[_ActiveRouteSource]
 
 
@@ -85,17 +78,12 @@ class RouteFileRow:
     def resolve_route(
         self, part: Optional[Dict[str, Any]], *, has_active_ops: bool
     ) -> Tuple[RouteSource, Optional[Dict[str, Any]]]:
-        """Resolve this row's route source once against ``part``: omitted/no-op (``None``), explicit ``\\N`` clear
-        of an existing route (``_ClearRoute``), unchanged stored route bypassing tokenization (``_StoredRoute``), or
-        lazily admitted route text (``_TextRoute``)."""
+        """Resolve this row's route source once against ``part``: omitted/no-op (``None``), unchanged stored route
+        bypassing tokenization (``_StoredRoute``), or lazily admitted route text (``_TextRoute``)."""
         values = self.source["values"]
         if "route_raw" not in values:
             return None, None
         raw = values["route_raw"]
-        if raw is None:
-            if part is not None and part["route_raw"] is not None:
-                return _CLEAR_ROUTE, None
-            return None, None
         if (
             part is not None
             and part["route_parsed"] == "yes"
@@ -145,10 +133,10 @@ def _route_summary(check, differences):
     }
 
 
-#: 已有零件的名称或备注一格只填了空格：名称不能清除，留空就是保留；备注可以用 \N 清除。
+#: 已有零件的名称或备注一格只填了空格：名称不能清除，留空就是保留；备注可以填“清除”来清除。
 _WHITESPACE_MESSAGES = {
     "label": "只填了空格。已有名称留空表示保留，要修改请填写有效名称。",
-    "remark": "留空格不算清除，要清除请在格子里填 \\N（大写）。",
+    "remark": "留空格不算清除，要清除请在格子里填“清除”。",
 }
 
 #: The shared action row's keys a route-file row leaves out: it tells whether batches use its part
@@ -257,22 +245,15 @@ class RouteFilePreview:
             for key, value in supplied.items():
                 if value == before[key]:
                     continue
-                if key != "route_raw":
-                    if value is not None:
-                        value = value.strip(PYTHON38_ISSPACE_CHARS)
-                        if not value:
-                            raise ValidationError(_WHITESPACE_MESSAGES[key], field=key)
-                    else:
-                        value = admit_decoded_text(None, key, nullable=key == "remark")
+                if key != "route_raw" and value is not None:
+                    value = value.strip(PYTHON38_ISSPACE_CHARS)
+                    if not value:
+                        raise ValidationError(_WHITESPACE_MESSAGES[key], field=key)
                 after[key] = value
         return after
 
     def _route(self, row, part, route_source: _ActiveRouteSource) -> Optional[RoutePlan]:
         """The plan of the new route ``row`` saves, ``None`` for another spelling of the stored route."""
-        if isinstance(route_source, _ClearRoute):
-            raise ValidationError(
-                "已有工艺路线不能用 \\N 清除；文件导入不会据此删掉原模板。请到基础资料操作。", field="route_raw"
-            )
         code = row["business_code"]
         parser = self._parser()
         # 与表单入口同一取法：拿这个零件的原模板比对新路线。

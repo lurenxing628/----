@@ -21,7 +21,7 @@ _STATUSES = {
 }
 # 已完工工序的执行不能沿用成窗口内排程种子时的说明；排产受理（``ensure_ledger_execution_schedulable``）与排产检查共用。
 LEDGER_SEED_UNREPRESENTABLE_MESSAGE = (
-    "已完工工序的报工起止同刻（零工时工序除外）、零工时工序的报工分在不同时刻，或实际资源不可用，无法作为本次窗口内的排程种子。"
+    "已完工工序的报工起止时间相同（零工时工序除外）、零工时工序的报工时间不一致，或实际资源不可用，无法直接沿用为本次排产的已有安排。"
     "请到现场记录核对报工起止时间，或将排产开始日期调到该批次完工之后。"
 )
 WIP_ETA_EXPIRED_CODE = "wip_eta_expired"
@@ -61,8 +61,8 @@ def protection_blocker_message(state: Optional[str], reasons: Tuple[str, ...]) -
     if state == "complete":
         return LEDGER_SEED_UNREPRESENTABLE_MESSAGE
     if EXTERNAL_EXECUTION_INCOMPLETE_CODE in reasons:
-        return "外协工序已有报工但还未报齐完工，不能沿用成重排安排。请先到现场记录补齐完工报工。"
-    return "工序的报工记录不完整、存在冲突或实际资源不可用，请先到现场记录补齐或核对报工。"
+        return "外协工序已有报工但尚未报齐完工，暂不能重排。请先到现场记录补齐完工报工。"
+    return "工序的报工记录不完整、存在冲突或实际资源不可用，暂不能重排。请先到现场记录补齐或核对报工。"
 
 
 def _resource_id(ref, resources, kind, reasons):
@@ -299,12 +299,9 @@ def cached_ledger_fact_changes(
 
 def _raise_reconciliation(blocked_items: List[Dict[str, Any]]):
     first = blocked_items[0]
-    base = first["message"]
-    wip = first["code"] in (WIP_ETA_EXPIRED_CODE, PAUSED_REMAINING_UNKNOWN_CODE)
-    message = base if wip else base + "暂不能重排，本次没有写入排程。"
     raise AppError(
         ErrorCode.SCHEDULE_CONFLICT,
-        message,
+        first["message"],
         details={
             "reason": "execution_ledger_requires_reconciliation",
             "op_id": first["op_id"],

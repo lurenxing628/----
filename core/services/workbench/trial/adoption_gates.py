@@ -27,6 +27,7 @@ from core.services.workbench.facts.production_capture import CaptureScope
 from core.services.workbench.facts.run_input_rows import batch_ready_date
 from core.services.workbench.facts.trial_policy import AdmittedDraftScalars
 from core.services.workbench.facts.trial_scenario_archive import saved_effective_members, schedule_rows
+from core.services.workbench.facts.trial_source_candidate import CandidateTrialSource
 from core.services.workbench.facts.version_archive import withdrawn_batch_refs
 from core.services.workbench.facts.work_freshness import execution_semantics
 from core.services.workbench.run.input import SelectedScope, prepare_business_input, selected_rows
@@ -46,7 +47,18 @@ _RESOURCE_IDENTITY_CHANGED = AdoptionConflict(
     "scenario_resource_identity_changed", "试调方案中的设备、人员、外协供应商或工种已删除或被替换。"
 )
 _SCOPE_INCOMPLETE = AdoptionConflict("scenario_scope_incomplete", "试调方案没有覆盖原来的全部范围，不能正式采用。")
-_ADMISSION_STALE = AdoptionConflict("snapshot_stale", "建草稿之后现场数据变了，请重新核对这份试调方案。")
+_ADMISSION_STALE_DRAFT = AdoptionConflict(
+    "snapshot_stale",
+    "建草稿之后现场报工数据已变化，当前草稿无法采用，请点「按最新现场刷新」或新增试调。",
+)
+_ADMISSION_STALE_CANDIDATE = AdoptionConflict(
+    "snapshot_stale",
+    "建草稿之后现场报工数据已变化，当前试调无法采用，请重新排产后新增试调。",
+)
+_ADMISSION_STALE_SAVED = AdoptionConflict(
+    "snapshot_stale",
+    "建草稿之后现场报工数据已变化，当前试调方案无法采用，请基于当前正式计划新增试调。",
+)
 _SAVE_STALE = AdoptionConflict("snapshot_stale", _SAVE_EXECUTION_STALE)
 
 
@@ -130,7 +142,12 @@ def verify_adoption_gates(
     trailing = [*blockers, *other_splits]
     live_semantics = _trial_execution_semantics(live["execution"], origin)
     if not same(_trial_execution_semantics(admission["execution"], origin), live_semantics):
-        raise _blocked(_ADMISSION_STALE, trailing)
+        stale = (
+            _ADMISSION_STALE_CANDIDATE
+            if isinstance(origin.source, CandidateTrialSource)
+            else (_ADMISSION_STALE_SAVED if saved_scenario is not None else _ADMISSION_STALE_DRAFT)
+        )
+        raise _blocked(stale, trailing)
     if saved_scenario is not None:
         _, _, saved_effective_refs = saved_effective_members(saved_scenario, rows, origin)
         saved_exec = saved_scenario_execution(saved_scenario, rows)
@@ -258,7 +275,7 @@ def _verify_new_slot_quantities(active_rows, prepared) -> None:
             conflicts.append(
                 AdoptionConflict(
                     "scenario_constraint_unproven",
-                    "这道工序当前排槽件数与现场所需件数不一致，请在试调中重新确认调整后再正式采用。",
+                    "这道工序试调时的加工件数与现场当前剩余件数不一致，请返回试调重新调整后再采用。",
                     batch_id=op.batch_id,
                     task_ref=row["task_ref"],
                 )

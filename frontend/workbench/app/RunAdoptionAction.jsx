@@ -141,8 +141,7 @@ function RunAdoptionAction({
     }
   }
   async function submit() {
-    if (externalLocked || lock.current || refreshLock.isRefreshing()) return;
-    if (intentKey.isUnconfirmed()) return dispatchAdopt(intentKey.frozen());
+    if (externalLocked || lock.current || refreshLock.isRefreshing() || intentKey.isUnconfirmed()) return;
     if (!preview || !preview.validation.can_adopt || candidateRef !== preview.candidate_ref) return;
     let values;
     try {
@@ -199,7 +198,6 @@ function RunAdoptionAction({
           value={display}
           result={result}
           committedInput={committedInput}
-          memoryNotice={memory.notice}
           preview={preview}
           draft={draft}
           busy={effectiveBusy}

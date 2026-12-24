@@ -29,7 +29,7 @@ from .materials import ParsedBatchReadyDate
 from .protection import trial_operation_label
 from .validation import TrialEvaluation, TrialValidator
 
-_MISSING_IN_NEW_BASE = "新底稿中没有这道工序的排程行，原调整无法沿用。"
+_MISSING_IN_NEW_BASE = "最新计划中没有这道工序，之前的调整无法沿用。"
 _GROUP_SKIPPED = "同组有工序不能沿用。"
 
 
@@ -86,8 +86,8 @@ class PreparedDraft:
 
 def _draft_from_name(base_kind: str, spec: RefreshDraftSpec) -> str:
     if base_kind == TrialBaseKind.TRIAL_SCENARIO.value:
-        return f"基于试调方案《{spec.from_name}》的试调"
-    return f"正式计划 v{spec.identity['version']}的试调"
+        return f"基于《{spec.from_name}》的试调"
+    return f"正式计划 v{spec.identity['version']} 的试调"
 
 
 def replay_net_edits(
@@ -202,10 +202,10 @@ def admit_refresh_scalars(
     missing draft, absent official plan, or direct candidate-rooted draft before reading any JSON archives or rows."""
     header = repo.draft_scalar_header(draft_ref)
     if header is None:
-        reject("entity_not_found", "未找到指定草稿，未改查其他草稿或最新计划。", 404)
+        reject("entity_not_found", "未找到该试调草稿，请刷新列表后重新选择。", 404)
     latest = active_scope.latest_official_head()
     if latest["version"] is None:
-        reject("no_official_plan", "还没有正式计划，不能按现场刷新。", 409)
+        reject("no_official_plan", "还没有正式计划，无法按最新现场刷新。", 409)
     if header["base_kind"] == TrialBaseKind.CANDIDATE_REF.value:
         reject("refresh_candidate_root", REFRESH_CANDIDATE_ROOT, 409)
     return header, latest

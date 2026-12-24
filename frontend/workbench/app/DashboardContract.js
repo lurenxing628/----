@@ -30,7 +30,6 @@ const fields = [
   'completed_at',
   'completion_evidence',
   'evidence_reference_text',
-  'evidence_ref',
 ];
 const labels = {
   status: '处置状态',
@@ -41,7 +40,6 @@ const labels = {
   completed_at: '完成时间',
   completion_evidence: '具体完成结果',
   evidence_reference_text: '凭据说明',
-  evidence_ref: '已核验附件编号',
 };
 const count = (v) => Number.isSafeInteger(v) && v >= 0;
 
@@ -80,7 +78,7 @@ function scope(value) {
       q.size <= 100 &&
       q.source === 'production' &&
       (q.snapshot_ref === undefined || nonempty(q.snapshot_ref)),
-    '值班台筛选条件无效，当前筛选没有变化。请重新选择筛选条件。',
+    '值班台筛选条件无效，请重新选择。',
   );
   q.query = q.query.trim();
   return q;

@@ -15,9 +15,10 @@ encode_process_file(kind, rows, fmt) -> FileDownload. kind and fmt arrive admitt
 by the export and template routes. Rows is a one-pass
 iterable of canonical mappings, not decoded row envelopes; [] emits headers only.
 No import cap applies to exports. Missing keys and empty strings emit blanks;
-None emits \\N. Literal leading backslashes are doubled. CSV prefixes every
-nonempty cell with one reversible apostrophe. XLSX explicitly types text,
-including decimal numbers to preserve precision. Source exports use Chinese.
+None emits 清除 on clearable columns. Only the 清除 conflict family is escaped
+with a leading backslash. CSV prefixes every nonempty cell with one reversible
+apostrophe. XLSX explicitly types text, including decimal numbers to preserve
+precision. Source exports use Chinese.
 Hours/days keep their written value (plain decimal text or an XLSX number cell,
 never TRUE/FALSE), unconverted, for the domain's exact decimal admission to
 microseconds; sequence/group bounds decode to exact positive safe integers
@@ -44,7 +45,7 @@ from .file_writer import write_csv, write_xlsx
 
 __all__ = ["decode_process_file", "encode_process_file"]
 
-_CSV_ERROR = "这个 CSV 的文字编码认不出来，或者引号不成对，系统不替你补引号。请用 Excel 另存为 CSV 后重新上传。"
+_CSV_ERROR = "这个 CSV 的文字编码认不出来，或引号不成对。请用 Excel 另存为 CSV 后重新上传。"
 _READ_MESSAGES = FileReadMessages(
     csv_encoding=_CSV_ERROR,
     csv_format=_CSV_ERROR,
@@ -55,13 +56,8 @@ _READ_MESSAGES = FileReadMessages(
 
 
 def _header_fields(kind):
-    """工艺文件认的表头：模板中文列名、英文字段名，路线表另认“工艺路线字符串”；同义的两列一起出现算重复列。"""
-    columns = file_columns(kind)
-    names = {LABELS[field]: field for field in columns}
-    if kind == "route":
-        names["工艺路线字符串"] = "route_raw"
-    names.update({field: field for field in columns})
-    return names
+    """工艺文件认的表头：仅认模板与导出写出的中文列名。"""
+    return {LABELS[field]: field for field in file_columns(kind)}
 
 
 def _issue(row, field, message, code="invalid_input"):

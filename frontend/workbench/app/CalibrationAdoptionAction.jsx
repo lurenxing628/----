@@ -19,14 +19,7 @@ function CalibrationAdoptionAction({ selected, detail, loading, stale, onStageRe
       >
         {label}
       </U.Button>
-      {s.notice && (
-        <U.Notice
-          value={s.notice.receipt}
-          leftScope={s.notice.leftScope}
-          memoryNotice={s.memoryNotice}
-          onDismiss={s.dismissNotice}
-        />
-      )}
+      {s.notice && <U.Notice value={s.notice.receipt} leftScope={s.notice.leftScope} onDismiss={s.dismissNotice} />}
       {s.open && <U.Dialog session={s} detail={detail} loading={loading} stale={stale} />}
     </div>
   );

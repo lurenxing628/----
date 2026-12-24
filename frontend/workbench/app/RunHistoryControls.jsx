@@ -180,7 +180,6 @@ function ScopeSummary({ value }) {
           {WorkbenchTerms.completed_policies[value.completed_policy]}
         </small>
         <small data-hold-window>不重排时段：{WorkbenchTerms.hold_window(value.hold_window)}</small>
-        <small>工序图分析：{WorkbenchTerms.condition_value('graph_analysis_mode', options.graph_analysis_mode)}</small>
       </details>
     </div>
   );
@@ -200,7 +199,7 @@ function Table({ runs, busy, onOpen }) {
       <table className="wb-table" aria-label="排产记录">
         <caption className="wb-visually-hidden">排产记录</caption>
         <colgroup>
-          {['submitted', 'state', 'scope', 'times', 'candidates', 'tasks', 'actions'].map((key) => (
+          {['submitted', 'state', 'scope', 'times', 'candidates', 'actions'].map((key) => (
             <col key={key} className={'rh-col-' + key} />
           ))}
         </colgroup>
@@ -215,49 +214,52 @@ function Table({ runs, busy, onOpen }) {
             <th scope="col" className="rh-num">
               候选数
             </th>
-            <th scope="col" className="rh-num">
-              安排数
-            </th>
             <th scope="col" className="wb-col-actions">
               操作
             </th>
           </tr>
         </thead>
         <tbody>
-          {runs.map((run) => (
-            <tr key={run.run_ref} data-run-ref={run.run_ref} data-run-state={run.state}>
-              <td className="wb-col-key">
-                <time>{timeLabel(run.accepted_at)}</time>
-                <WorkbenchReference value={run.run_ref} label="记录编号" />
-              </td>
-              <td>
-                <Status run={run} />
-              </td>
-              <td>
-                <ScopeSummary value={run.scope_summary} />
-              </td>
-              <td>
-                <time>{run.started_at === null ? '尚未开始' : timeLabel(run.started_at)}</time>
-                <small>{run.finished_at === null ? '尚未结束' : timeLabel(run.finished_at)}</small>
-              </td>
-              <td className={'rh-num' + (run.counts_final && run.candidate_count > 0 ? ' rh-accent' : '')}>
-                {number(run.candidate_count)}
-                {!run.counts_final && <small>非最终</small>}
-              </td>
-              <td className="rh-num">
-                {number(run.task_count)}
-                {!run.counts_final && <small>非最终</small>}
-              </td>
-              <td className="wb-col-actions">
-                <Button
-                  icon="arrow-right"
-                  aria-label={'查看 ' + timeLabel(run.accepted_at) + ' 提交的排产记录'}
-                  disabled={busy}
-                  onClick={() => onOpen(run)}
-                />
-              </td>
-            </tr>
-          ))}
+          {runs.map((run) => {
+            const runRange =
+              run.started_at !== null || run.finished_at !== null
+                ? WorkbenchFormat.rangeParts(run.started_at, run.finished_at)
+                : null;
+            return (
+              <tr key={run.run_ref} data-run-ref={run.run_ref} data-run-state={run.state}>
+                <td className="wb-col-key">
+                  <time>{timeLabel(run.accepted_at)}</time>
+                  <WorkbenchReference value={run.run_ref} label="记录编号" />
+                </td>
+                <td>
+                  <Status run={run} />
+                </td>
+                <td>
+                  <ScopeSummary value={run.scope_summary} />
+                </td>
+                <td>
+                  <time title={run.started_at !== null ? runRange.startExact : undefined}>
+                    {run.started_at === null ? '尚未开始' : runRange.startText}
+                  </time>
+                  <small title={run.finished_at !== null ? runRange.endExact : undefined}>
+                    {run.finished_at === null ? '尚未结束' : runRange.endText}
+                  </small>
+                </td>
+                <td className={'rh-num' + (run.counts_final && run.candidate_count > 0 ? ' rh-accent' : '')}>
+                  {number(run.candidate_count)}
+                  {!run.counts_final && <small>非最终</small>}
+                </td>
+                <td className="wb-col-actions">
+                  <Button
+                    icon="arrow-right"
+                    aria-label={'查看 ' + timeLabel(run.accepted_at) + ' 提交的排产记录'}
+                    disabled={busy}
+                    onClick={() => onOpen(run)}
+                  />
+                </td>
+              </tr>
+            );
+          })}
         </tbody>
       </table>
     </div>

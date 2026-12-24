@@ -19,7 +19,7 @@ function hoursSummary(summary) {
     }
     return { text: '待补齐', note: summary.unknown_hour_reports + ' 条待补' };
   }
-  return { text: '暂无实报工时', note: null };
+  return { text: '暂无有效工时', note: null };
 }
 
 function FieldFilters({ scope, onChange, disabled, summary }) {
@@ -108,7 +108,7 @@ function FieldFilters({ scope, onChange, disabled, summary }) {
       {hours && (
         <div className="field-metrics">
           <span>
-            累计实报工时<b>{hours.text}</b>
+            累计有效工时<b>{hours.text}</b>
             {hours.note && <small>{hours.note}</small>}
           </span>
         </div>

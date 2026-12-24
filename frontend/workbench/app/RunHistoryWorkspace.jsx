@@ -141,14 +141,9 @@ function Session({ initialQuery, onNavigate, navigation, pageContext }) {
                 ? '正在读取排产记录'
                 : '排产记录读取失败，暂无法统计排产次数'}
           </span>
-          <details>
-            <summary>查询说明</summary>
-            {shown && (
-              <div>本次刷新：{WorkbenchFormat.dateTime(shown.meta.as_of, { seconds: true, fractions: true })}</div>
-            )}
-            <div>提交日期包含起止日。安排数为各候选方案的安排条数合计；同一道工序在多个候选方案中会分别计数。</div>
-            <div>打开候选方案查看工序安排与交付风险。</div>
-          </details>
+          {shown && (
+            <span className="rh-muted">本次刷新：{WorkbenchFormat.dateTime(shown.meta.as_of, { seconds: true })}</span>
+          )}
         </div>
         {data && (
           <>

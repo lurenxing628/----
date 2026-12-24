@@ -14,7 +14,7 @@ import WorkbenchTerms from './WorkbenchTerms.js';
 const queryKeys = ['process_candidate_ref', 'objective', 'sort', 'order', 'page', 'size', 'snapshot_ref'];
 const stopLabels = {
   greedy_single_construction: '快速计算完成，未继续迭代改进',
-  budget_exhausted: '已用完本档搜索深度的排法计算次数',
+  budget_exhausted: '已达到本档搜索深度的尝试方案上限',
   stagnated: '连续计算暂无进一步改善',
   search_exhausted: '当前搜索已结束',
 };
@@ -25,7 +25,7 @@ const opportunityLabels = {
 };
 // 进展点的排序：排法计算顺序或当前方向主目标值。
 const sorts = [
-  ['seq', '排法计算顺序'],
+  ['seq', '尝试方案顺序'],
   ['primary_value', '主目标值'],
 ];
 const number = (value) => (value === null ? '—' : WorkbenchFormat.number(value, { digits: 3, trim: true }));
@@ -37,7 +37,7 @@ function Elapsed({ value }) {
 }
 // 一次排法计算的序号：首次发现、评分改善、阶段起止与进展点都按它记录。
 function Seq({ value }) {
-  return <span data-process-seq={value}>第 {number(value)} 次排法计算</span>;
+  return <span data-process-seq={value}>第 {number(value)} 次尝试</span>;
 }
 function Primary({ value, objective }) {
   return (
@@ -66,9 +66,9 @@ function Score({ value, objective }) {
   );
 }
 const budgetLabels = [
-  ['budget_decodes', '排法计算预算'],
-  ['consumed_decodes', '已用排法计算'],
-  ['reused_decodes', '复用已算排法'],
+  ['budget_decodes', '尝试方案上限'],
+  ['consumed_decodes', '已尝试方案'],
+  ['reused_decodes', '已复用方案'],
 ];
 // 候选的代表方向与来源方向都是本次排产的目标方向（候选工件准入时核过）。
 const objectiveLabel = (data, name) => data.objectives.find((value) => value.name === name).label;
@@ -95,7 +95,7 @@ function Origin({ origin, data }) {
           <>
             <dl>
               {[
-                ['生成策略', WorkbenchTerms.condition_value('sort_strategy', origin.strategy)],
+                ['生成规则', WorkbenchTerms.condition_value('sort_strategy', origin.strategy)],
                 ['派工模式', WorkbenchTerms.condition_value('dispatch_mode', origin.dispatch_mode)],
                 ...(origin.dispatch_rule === null
                   ? []
@@ -220,7 +220,7 @@ function Summary({ data }) {
       <p className="rd-process-chart-note" data-process-opportunity={direction.objective_status}>
         {opportunityLabels[direction.objective_status]}
         <small>
-          本方向分配 {number(direction.allotted_decodes)} 次排法计算，已用 {number(direction.consumed_decodes)} 次
+          本方向分配 {number(direction.allotted_decodes)} 次尝试，已用 {number(direction.consumed_decodes)} 次
         </small>
       </p>
     </>
@@ -234,10 +234,10 @@ function Records({ data }) {
       data-sticky-head
       data-wb-scroll-key="decision-process-records"
     >
-      <table className="wb-table rd-process-record-table rd-process-point-table" aria-label="进步曲线数值等价表">
+      <table className="wb-table rd-process-record-table rd-process-point-table" aria-label="优化过程数值明细表">
         <thead>
           <tr>
-            {['排法计算 / 阶段', objective.primary_metric_label, '评价范围', '评分'].map((label) => (
+            {['尝试方案 / 阶段', objective.primary_metric_label, '评价范围', '评分'].map((label) => (
               <th scope="col" key={label}>
                 {label}
               </th>
@@ -280,10 +280,10 @@ function Stages({ values }) {
           data-sticky-head
           data-wb-scroll-key="decision-process-stages"
         >
-          <table className="wb-table rd-process-stage-table" aria-label="共同优化方向的阶段事实">
+          <table className="wb-table rd-process-stage-table" aria-label="共同优化方向的阶段记录">
             <thead>
               <tr>
-                {['阶段', '首个 / 末个排法计算', '排法计算次数', '评分改善次数'].map((label) => (
+                {['阶段', '首个 / 末个尝试', '尝试次数', '评分改善次数'].map((label) => (
                   <th scope="col" key={label}>
                     {label}
                   </th>

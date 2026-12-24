@@ -27,8 +27,8 @@ PROVENANCE = "各工序最新一次计划安排与报工记录（逐次报工与
 GAPS = [
     "计划开工、计划完工和完工偏差按每道工序最新一次计划安排对照；重排和批次结案不会抹掉原计划。",
     "执行状态与累计数量按报工记录统计。",
-    "晚完成指实际完工比计划晚超过 10 分钟。工时缺项在明细中标注为待补。",
-    "报工使用工厂当地时间。",
+    "晚完工指实际完工比计划晚超过 10 分钟。工时缺项在明细中标注为待补。",
+    "报工时间按现场记录。",
 ]
 _RESOURCE_KIND_BY_SOURCE = {"machines": "machine", "people": "operator"}
 
@@ -174,7 +174,10 @@ def report_workspace(
         result["charts"] = charts(operations, as_of, chart_insights)
         result["resources"] = resources
         result["choices"] = {
-            kind: [dict(row) for row in sorted(values.values(), key=lambda row: row["label"])]
+            kind: [
+                {key: value for key, value in row.items() if key != "business_code"}
+                for row in sorted(values.values(), key=lambda row: row["label"])
+            ]
             for kind, values in choices.items()
         }
     return result
@@ -219,6 +222,12 @@ def report_export_cohort(facts, as_of: datetime, topic: str, page, *, include_su
         "data_gaps": _scope_gaps(operations),
         "scope_labels": _scope_labels(facts, operations),
     }
+    if topic == "records":
+        directory = facts["resource_directory"]
+        export_meta["resource_codes"] = {
+            kind: {ref: entry["business_code"] for ref, entry in directory[kind].items()}
+            for kind in ("machine", "operator")
+        }
     if include_summary:
         # 资源工时专题消费同源资源轴覆盖的自制工序与入选桶报工；其余专题取筛选工序的有效报工。
         if resource_projection is not None:

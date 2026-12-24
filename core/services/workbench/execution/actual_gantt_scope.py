@@ -52,7 +52,7 @@ def _validate_batches(values):
         or any(type(value) is not str or not value.strip() or len(value) > 200 or "\x00" in value for value in values)
         or len(set(values)) != len(values)
     ):
-        invalid("批次范围必须是明确且不重复的批次编号集合。")
+        invalid("批次范围不能有空项或重复批次号。")
 
 
 @dataclass(frozen=True)
@@ -165,7 +165,7 @@ def admit_actual_gantt_view(values) -> AdmittedActualGanttView:
     feedback = values.get("feedback_filter", "all")
     selected = values.get("selected_task_ref")
     if type(query) is not str or len(query) > 200 or late not in LATE_FILTERS or feedback not in FEEDBACK_FILTERS:
-        invalid("本地搜索、报工状态或晚期筛选无效。")
+        invalid("搜索条件、报工状态或超期筛选无效。")
     if selected is not None:
         plan_reference(selected)
     return AdmittedActualGanttView(query=query.strip(), late=late, selected_task_ref=selected, feedback=feedback)

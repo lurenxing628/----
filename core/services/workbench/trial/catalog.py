@@ -36,10 +36,10 @@ def _bounded_page(repo, scope):
     """One page while retaining the directory row cap."""
     total = repo.count_rows(scope, MAX_CATALOG_ROWS)
     if total > MAX_CATALOG_ROWS:
-        reject("query_too_large", f"完整目录超过{MAX_CATALOG_ROWS}条上限，请用状态或明确来源缩小范围；未截断。", 413)
+        reject("query_too_large", f"试调记录超过 {MAX_CATALOG_ROWS} 条，请先按状态或来源筛选后再查。", 413)
     pages = page_count(total, scope.size)
     if scope.page > pages:
-        reject("invalid_input", "目录页码超过当前范围，请明确刷新目录。", 400)
+        reject("invalid_input", "当前页已超出列表范围，请刷新列表或回到第 1 页。", 400)
     offset = (scope.page - 1) * scope.size
     selected = repo.page_rows(scope, limit=scope.size, offset=offset) if total else []
     return selected, {"number": scope.page, "size": scope.size, "total": total, "pages": pages}
@@ -55,7 +55,7 @@ def _source_label(row):
             + "）"
         )
     if row["base_kind"] == "trial_scenario":
-        return "基于试调方案《" + row["base_scenario_name"] + "》"
+        return "试调方案《" + row["base_scenario_name"] + "》"
     return "正式计划 v" + str(row["base_version"])
 
 
@@ -66,7 +66,15 @@ def _summary(row, collection):
     is_draft = collection == "drafts"
     ref = row["draft_ref"] if is_draft else row["scenario_ref"]
     status = row["status"] if is_draft else SCENARIO_STATUS
-    title = (row["name"] or source + "的试调") if is_draft else row["name"]
+    if is_draft:
+        if row["name"]:
+            title = row["name"]
+        elif base_kind == "trial_scenario":
+            title = "基于《" + row["base_scenario_name"] + "》的试调"
+        else:
+            title = source + " 的试调"
+    else:
+        title = row["name"]
     target_key = "draft_ref" if is_draft else "scenario_ref"
     result = {
         target_key: ref,

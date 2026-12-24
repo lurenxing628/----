@@ -166,7 +166,7 @@ def predecessor_blocked_by_fixed_successor(
         f"批次 {pred.batch_id} 第 {pred.seq} 道（{pred.op_type_name}）在本次待排范围内，"
         f"但受同批固定后道第 {succ.seq} 道（{succ.op_type_name}，{fixed_successor_desc(successor_basis, successor_start)}）"
         "的时间上限及班表、停机或资源限制影响未能排入，"
-        "结果没有保存。请到现场记录补录前道实际报工、更正或撤销误登记的后道报工，或调整排产开始日期/保留约束。"
+        "结果未保存。请到现场记录补齐前道实际报工、更正或撤销误登记的后道报工，或调整排产开始日期与保留设置。"
     )
     return CandidateRunInputError(
         code,
@@ -265,28 +265,28 @@ def no_actionable_schedule_rejection(
     if summary["has_window_truncation"]:
         return (
             SCHEDULE_WINDOW_EXCEEDED,
-            "本次排产在当前排产日期范围内未能排入任何工序，系统没有写入新排产。请延长排产结束日期后重试。",
+            "本次排产在当前排产日期范围内未能排入任何工序，请延长排产结束日期后重试。",
         )
     codes = {item["code"] for item in summary["items"]}
     if FIXED_SUCCESSOR_DEADLINE_EXCEEDED in codes:
         return (
             FIXED_SUCCESSOR_DEADLINE_EXCEEDED,
-            "本次排产受同批固定后道工序开工时间限制，未能排入任何工序，系统没有写入新排产。"
-            "请到现场核对报工或调整排产开始日期、保留约束后重试。",
+            "本次排产受同批固定后道工序开工时间限制，未能排入任何工序。"
+            "请到现场核对报工或调整排产开始日期与保留设置后重试。",
         )
     if CALENDAR_NO_WORKING_TIME in codes:
         return (
             CALENDAR_NO_WORKING_TIME,
-            f"本次排产所选工序在{CALENDAR_NO_WORKING_TIME_CAUSE}，未能排入任何工序，系统没有写入新排产。"
+            f"本次排产所选工序在{CALENDAR_NO_WORKING_TIME_CAUSE}，未能排入任何工序。"
             f"请核对{CALENDAR_NO_WORKING_TIME_CHECK_ITEMS}后重试。",
         )
     missing_text = _missing_internal_resource_text(operations, missing_internal_resources)
     if missing_text:
         return (
             "no_actionable_schedule_rows",
-            f"本次排产没有生成可保存结果，存在自制工序缺设备/人员：{missing_text}。请先到批次工序补充页补齐后重试。",
+            f"本次排产没有生成可保存结果，存在自制工序缺设备/人员：{missing_text}。请先到「批次管理」补齐后重试。",
         )
     return (
         "no_actionable_schedule_rows",
-        "本次排产没有生成可保存的结果，系统没有写入新排产。请检查排产日期范围、批次可排工序以及设备和人员是否已补齐。",
+        "本次排产没有生成可保存的结果。请检查排产日期范围、批次可排工序以及设备和人员是否已补齐。",
     )

@@ -50,8 +50,7 @@ function useCommand() {
   }
 
   async function submit(item, action, input) {
-    if (running.current || refreshLock.isRefreshing() || saved) return;
-    if (intentKey.isUnconfirmed()) return dispatch(intentKey.frozen());
+    if (running.current || refreshLock.isRefreshing() || saved || intentKey.isUnconfirmed()) return;
     if (item.write_context.capabilities[action] !== true) {
       setError(failure('这条记录现在不能处置，请刷新后重试。'));
       return;

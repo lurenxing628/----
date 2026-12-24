@@ -124,21 +124,41 @@ def _materialize_deltas(source) -> None:
 
 def materialize_recommendation(source) -> None:
     """Read what ``recommendation`` reads for the saved recommended candidate beyond its enriched metrics: its
-    completion, the common completed cohort with its impacts, the operations backing its stability differences and
-    both sides' resource windows (a resource difference names its resources from them)."""
+    completion, the common completed cohort with its impacts, the operations backing its stability/remaining/changeover
+    differences, both sides' resource windows and the readable business labels every support target carries."""
     key = source.basis["selected_candidate_ref"]
     if key is None:
         return
     source.materialize_projection(key, "completion")
-    if source.baseline["state"] != "available":
-        return
-    # 先读共同排齐批次的影响行：部分共同排齐时逐批可比性直接取自它们（``pair_comparable_by_refs``）。
-    source.impacts_by_batch_refs(key, source.completion.common_refs(key))
-    source.completion.materialize_common(key)
-    if source.computation_key(key) != source.computation_key("reference"):
-        for metric in STABILITY_METRIC_KEYS:
-            source.supporting_operation_rows(key, metric)
-    source.resources.materialize_windows(["reference", key])
+    remaining = source.completion.scope(key)
+    op_refs = (
+        set(remaining["unplanned_operation_refs"][:3])
+        | set(remaining["deferred_operation_refs"][:3])
+        | set((remaining["unplanned_operation_refs"] + remaining["deferred_operation_refs"])[:3])
+    )
+    if source.baseline["state"] == "available":
+        common_refs = source.completion.common_refs(key)
+        # 先读共同排齐批次的影响行：部分共同排齐时逐批可比性直接取自它们（``pair_comparable_by_refs``）。
+        source.impacts_by_batch_refs(key, common_refs)
+        source.completion.materialize_common(key)
+        if common_refs:
+            _ = source.batch_labels
+        if source.computation_key(key) != source.computation_key("reference"):
+            for metric in STABILITY_METRIC_KEYS:
+                op_refs.update(ref for ref, _, _ in source.supporting_operation_rows(key, metric))
+        source.resources.materialize_windows(["reference", key])
+        for side_key in ("reference", key):
+            if source.arrangement_available(side_key):
+                op_refs.update(
+                    row["operation_ref"]
+                    for row in source.occupancy(side_key)[0]
+                    if row["operation_ref"] in source.operation_refs
+                )
+        res_refs = {row["ref"] for row in source.resource_catalog} | set(source.occupied_machines)
+        if res_refs:
+            source.resource_business_codes(res_refs)
+    if op_refs:
+        source.operation_labels(op_refs)
 
 
 def materialize_overview(source) -> None:

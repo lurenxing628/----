@@ -73,7 +73,7 @@ def occupying_tasks(tasks, low, high, *, task_intervals):
 def identity_issue(kind):
     return {
         "code": "resource_identity_unknown",
-        "message": "保存任务缺少永久资源身份，资源汇总保留覆盖缺口。",
+        "message": "保存任务缺少设备或人员编号，资源汇总有缺项。",
         "field": kind,
         "kind": kind,
     }

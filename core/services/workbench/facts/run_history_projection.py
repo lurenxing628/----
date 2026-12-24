@@ -16,7 +16,7 @@ COMPUTATION_FAILED = "本次候选计算失败。请联系维护人员，再重�
 _HOLD_FAILURES = {
     "execution_completed_downstream_before_actual_finish": "要原样保留的安排排在同批已完工前道的实际完工之前，这次排产没有完成。"
     "请重新做排产检查，按检查结果把不重排时段改短或不设，或到现场记录核对前道的实际完工时间。",
-    "execution_continuation_downstream_before_eta": "后续工序的开工早于同批在制续占前道的预计完工时间，这次排产没有完成。"
+    "execution_continuation_downstream_before_eta": "后续工序的开工早于同批在加工前道的预计完工时间，这次排产没有完成。"
     "请重新做排产检查，到现场记录核对前道预计完工时间或报工后再排产。",
 }
 _CHINESE = re.compile(r"[\u4e00-\u9fff]")

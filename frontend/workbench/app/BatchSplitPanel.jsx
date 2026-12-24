@@ -1,5 +1,5 @@
 import React, { createPortal } from './shared/runtime/react.js';
-import { Button, Modal, ErrorBox, Field } from './ResourceControls.jsx';
+import { Button, CommandAction, Modal, ErrorBox, Field } from './ResourceControls.jsx';
 import APSBatchAPI from './BatchAPI.js';
 import { SplitPlan, readSplitQuantity, SPLIT_BLANK } from './BatchPreviewBodies.jsx';
 import { useWriteExpiry } from './shared/session/write-basis.js';
@@ -91,13 +91,9 @@ function BatchSplitPanel({ refs, day, onCommitted, disabled, onActivityChange, g
   const modalLocked = command.busy || command.refreshing || busy;
   const editLocked = disabled || modalLocked || command.unconfirmed;
   const { expired, checkExpired } = useWriteExpiry(preview ? preview.write_context.expires_at : null);
-  const confirmBlocked = command.unconfirmed ? modalLocked : disabled || modalLocked || expired;
+  const confirmBlocked = disabled || modalLocked || expired;
   function confirmSplit() {
-    if (confirmBlocked) return;
-    if (command.unconfirmed) {
-      command.replay();
-      return;
-    }
+    if (command.unconfirmed || confirmBlocked) return;
     if (checkExpired()) return;
     command.submit('batch', 'split_confirm', preview.entity_ref, preview.write_context, {
       preview_ref: preview.preview_ref,
@@ -121,12 +117,19 @@ function BatchSplitPanel({ refs, day, onCommitted, disabled, onActivityChange, g
             }}
           />
         </Field>
-        <Button busy={busy} disabled={disabled || modalLocked || refs.length !== 1} onClick={inspect}>
-          预检可开工数量
-        </Button>
+        <CommandAction
+          pending={!preview && command.unconfirmed}
+          busy={command.busy}
+          locked={modalLocked}
+          onReplay={command.replay}
+        >
+          <Button busy={busy} disabled={disabled || modalLocked || refs.length !== 1} onClick={inspect}>
+            预检可开工数量
+          </Button>
+        </CommandAction>
       </div>
       <p>
-        按排产开始日期 {day} 前的到料计算；{SPLIT_BLANK}。预检不会修改批次。
+        按排产开始日期 {day} 前的到料计算；{SPLIT_BLANK}。
       </p>
       {refs.length !== 1 && <p>请先选择一个要拆分的批次。</p>}
       <ErrorBox error={error} excludePaths={['quantity']} />
@@ -147,16 +150,21 @@ function BatchSplitPanel({ refs, day, onCommitted, disabled, onActivityChange, g
                   <Button icon="refresh-cw" disabled={disabled || modalLocked || refs.length !== 1} onClick={inspect}>
                     重新预检可开工数量
                   </Button>
-                  <Button
-                    className="btn primary"
-                    disabled={confirmBlocked}
-                    reason={
-                      command.unconfirmed ? '' : expired ? '当前预检已过期，请点「重新预检可开工数量」重新核对。' : ''
-                    }
-                    onClick={confirmSplit}
+                  <CommandAction
+                    pending={command.unconfirmed}
+                    busy={command.busy}
+                    locked={modalLocked}
+                    onReplay={command.replay}
                   >
-                    确认拆批并选择子批
-                  </Button>
+                    <Button
+                      className="btn primary"
+                      disabled={confirmBlocked}
+                      reason={expired ? '当前预检已过期，请点「重新预检可开工数量」重新核对。' : ''}
+                      onClick={confirmSplit}
+                    >
+                      确认拆批并选择子批
+                    </Button>
+                  </CommandAction>
                 </>
               }
             >
@@ -165,7 +173,7 @@ function BatchSplitPanel({ refs, day, onCommitted, disabled, onActivityChange, g
                 {expired && !command.unconfirmed && (
                   <p role="status">当前预检已过期，请点「重新预检可开工数量」重新核对。</p>
                 )}
-                <p>取消不会改动批次；确认后仍需检查并开始计算。</p>
+                <p>确认拆批后仍需检查并开始计算。</p>
                 <ErrorBox error={error} excludePaths={['quantity']} />
                 <ResourceForms.Feedback command={command} />
               </div>

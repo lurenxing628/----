@@ -600,9 +600,9 @@ function pickOption(key, item, label, side) {
 // 一处重叠多条时悬浮提示写的摘要：重叠的总条数 count、前三条的消歧选项 preview（标题与起止，调用方只为这三条生成选项），并提示点击后选择。
 function overlapText(count, preview) {
   return [
-    '此处重叠 ' + count + ' 条安排，点击后选择',
+    '此处重叠 ' + count + ' 道工序，点击选择',
     ...preview.map((option) => option.label + ' · ' + option.detail),
-    count > preview.length ? '另有 ' + (count - preview.length) + ' 条' : null,
+    count > preview.length ? '另有 ' + (count - preview.length) + ' 道' : null,
   ]
     .filter(Boolean)
     .join('\n');

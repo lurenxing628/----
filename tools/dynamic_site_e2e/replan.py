@@ -103,4 +103,4 @@ def replan_with_chassis(
         )
         facts.append(f"停机段内自制安排0（{cleared}段）实绩保护{protected}道 资源超容0")
         facts.append("前后道{}对".format(verdict["precedence_pairs"]))
-    return {"run": run, "candidate": chosen, "plan": plan, "document": document}
+    return {"run": run, "candidate": chosen, "plan": plan, "document": document, "preflight": checked}

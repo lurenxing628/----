@@ -30,11 +30,13 @@ from .projection import (
 
 
 class LoadedScenario(NamedTuple):
-    """A saved scenario, its persisted impacts and its draft's stored changes through the scenario's revision."""
+    """A saved scenario, its persisted impacts, its draft's stored changes through the scenario's revision, and its
+    machine/operator business-code map resolved in the read snapshot."""
 
     scenario: SavedTrialScenario
     impacts: List[Dict[str, Any]]
     change_rows: List[ChangeRow]
+    resource_codes: Dict[str, str]
 
 
 def scenario_view(loaded: LoadedScenario) -> Dict[str, Any]:
@@ -83,6 +85,7 @@ def scenario_view(loaded: LoadedScenario) -> Dict[str, Any]:
         effective_refs=effective_refs,
         saved_efforts=saved_efforts,
         labels=labels,
+        resource_codes=loaded.resource_codes,
     )
     apply_changeovers(
         result["comparison"],
@@ -95,6 +98,7 @@ def scenario_view(loaded: LoadedScenario) -> Dict[str, Any]:
             active_refs=active_refs,
             actuals=admission_actuals(origin, active_refs),
         ),
+        resource_codes=loaded.resource_codes,
     )
     result["resources"] = public_scenario_resources(saved_resources)
     pairs, preparation = preparation_projection(

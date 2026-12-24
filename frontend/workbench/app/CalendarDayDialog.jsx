@@ -2,7 +2,7 @@ import React from './shared/runtime/react.js';
 import K from './CalendarContract.js';
 import APSResourceAPI from './resource-api.js';
 import { useGuardedRun } from './shared/session/preview-session.js';
-import { Button, ErrorBox, Modal, focusFirstInvalid } from './ResourceControls.jsx';
+import { Button, CommandAction, ErrorBox, Modal, focusFirstInvalid } from './ResourceControls.jsx';
 import { Fields, Policy, fieldPaths } from './CalendarFields.jsx';
 import { SavedResult } from './shared/ui/SavedResult.jsx';
 import { Feedback } from './ResourceForms.jsx';
@@ -58,6 +58,8 @@ function CalendarDayDialog({ day, basis, command, onClose, settlement }) {
           ? WorkbenchTerms.outcomes.stale
           : '';
   const review = !done && !reading && !basis.loadFailed && month && latest !== base ? latest : null;
+  const showRefresh =
+    !done && (reading || !month || !latest || basis.loadFailed || rejected || command.stale || Boolean(readError));
   // 上方现状区：编辑期间是开窗时那一行（base）；保存完成且宿主回读成功后，是最新读到的这一天。
   const shownDay = done && settlement.done ? latest : base;
   function reloadContext() {
@@ -80,12 +82,7 @@ function CalendarDayDialog({ day, basis, command, onClose, settlement }) {
   }
   async function save(event) {
     event.preventDefault();
-    if (command.unconfirmed && !disabled) {
-      setError(null);
-      await command.replay();
-      return;
-    }
-    if (disabled || reason) return;
+    if (command.unconfirmed || disabled || reason) return;
     try {
       const input = clearing ? { date: base.date } : { date: base.date, fields: K.input(value, base) };
       setError(null);
@@ -131,17 +128,27 @@ function CalendarDayDialog({ day, basis, command, onClose, settlement }) {
             </Button>
           )}
           {!done && (
-            <Button
-              type="submit"
-              form={formId}
-              className="btn primary"
-              icon={clearing ? 'minus' : 'check'}
-              busy={disabled}
-              reason={command.unconfirmed ? '' : reason}
-              reasonDisplay={command.stale || rejected ? 'tooltip' : 'inline'}
+            <CommandAction
+              pending={command.unconfirmed}
+              busy={command.busy}
+              locked={disabled}
+              onReplay={() => {
+                setError(null);
+                command.replay();
+              }}
             >
-              {clearing ? '确认清除，恢复默认' : '保存配置'}
-            </Button>
+              <Button
+                type="submit"
+                form={formId}
+                className="btn primary"
+                icon={clearing ? 'minus' : 'check'}
+                busy={disabled}
+                reason={reason}
+                reasonDisplay={command.stale || rejected ? 'tooltip' : 'inline'}
+              >
+                {clearing ? '确认清除，恢复默认' : '保存配置'}
+              </Button>
+            </CommandAction>
           )}
         </>
       }
@@ -174,7 +181,7 @@ function CalendarDayDialog({ day, basis, command, onClose, settlement }) {
         <ErrorBox error={error} excludePaths={clearing ? [] : fieldPaths(value)} />
         <Feedback command={command} excludePaths={clearing || error ? [] : fieldPaths(value)} settlement={settlement} />
         <ErrorBox error={readError} />
-        {!done && (
+        {showRefresh && (
           <Button icon="refresh-cw" busy={reading} disabled={command.busy} onClick={reloadContext}>
             {WorkbenchTerms.refresh_latest}
           </Button>

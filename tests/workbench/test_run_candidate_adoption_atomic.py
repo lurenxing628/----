@@ -225,8 +225,14 @@ def test_http_candidate_adopt_invalid_ref_returns_400(candidate_case):
     assert "result_target" not in invalid_payload["error"]
 
 
-@pytest.mark.parametrize(("field", "value"), [("reason", " "), ("declared_operator", "x" * 101)])
-def test_http_candidate_adopt_rejection_points_at_the_reason_or_operator_field(candidate_case, field, value):
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("reason", " ", "采用原因不能为空、超过 1000 字或包含无效字符。"),
+        ("declared_operator", "x" * 101, "经办人不能为空、超过 100 字或包含无效字符。"),
+    ],
+)
+def test_http_candidate_adopt_rejection_points_at_the_reason_or_operator_field(candidate_case, field, value, message):
     case = candidate_case
     ref = candidate(case)
     client = api(case)
@@ -237,7 +243,6 @@ def test_http_candidate_adopt_rejection_points_at_the_reason_or_operator_field(c
     )
     assert response.status_code == 422, response.get_json()
     error = response.get_json()["error"]
-    message = "采用原因或声明操作人为空、过长或含无效字符。"
     assert (error["code"], error["message"], error["fields"]) == (
         "invalid_input",
         message,

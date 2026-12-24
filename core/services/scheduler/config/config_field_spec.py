@@ -34,8 +34,8 @@ class ConfigFieldSpec:
 _FIELD_SPECS: Tuple[ConfigFieldSpec, ...] = (
     ConfigFieldSpec(
         key="sort_strategy",
-        label="排产策略",
-        description="当前排序策略",
+        label="排产排序规则",
+        description="当前排序规则",
     ),
     ConfigFieldSpec(
         key="priority_weight",
@@ -64,8 +64,8 @@ _FIELD_SPECS: Tuple[ConfigFieldSpec, ...] = (
     ),
     ConfigFieldSpec(
         key="dispatch_rule",
-        label="智能派工策略",
-        description="智能派工策略：时间余量少的先做 / 交期更紧的先做 / 综合判断更紧急的先做",
+        label="智能派工规则",
+        description="智能派工规则：时间余量少的先做 / 交期更紧的先做 / 综合判断更紧急的先做",
     ),
     ConfigFieldSpec(
         key="auto_assign_enabled",
@@ -85,7 +85,7 @@ _FIELD_SPECS: Tuple[ConfigFieldSpec, ...] = (
     ConfigFieldSpec(
         key="objective",
         label="优化目标",
-        description="优化目标：最少超期批次数 / 最少拖期小时 / 最少加权拖期小时 / 最少换型次数",
+        description="优化目标：最少超期批次数 / 最少总拖期小时 / 最少加权拖期小时 / 最少换型次数",
     ),
     ConfigFieldSpec(
         key="freeze_window_enabled",
@@ -99,8 +99,8 @@ _FIELD_SPECS: Tuple[ConfigFieldSpec, ...] = (
     ),
     ConfigFieldSpec(
         key="graph_analysis_mode",
-        label="工序图分析",
-        description="工序先后关系分析：关闭 / 关闭图搜索（不生成报告，与关闭等效） / 检查通过后参与排产",
+        label="工序关联优化",
+        description="工序先后关系优化：关闭 / 不参与排产 / 检查通过后参与排产",
     ),
 )
 

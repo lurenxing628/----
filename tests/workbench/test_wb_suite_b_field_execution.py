@@ -4,13 +4,15 @@
 
 from __future__ import annotations
 
+import csv
 import json
 from contextlib import closing
 from datetime import datetime
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from typing import Any, Dict, Tuple
 
+import openpyxl
 import pytest
 
 from core.services.workbench.execution.field_report_files_codec import decode_reports, encode_reports
@@ -340,6 +342,22 @@ def test_field_progress_estimate_pause_and_report_files_roundtrip(env: Tuple[Any
     assert tpl.status_code == 200 and int(tpl.headers["X-Workbench-Row-Count"]) >= 1
     exp = client.post(f"{EXEC}/files/export", json={"snapshot_ref": snap})
     assert exp.status_code == 200 and int(exp.headers["X-Workbench-Row-Count"]) >= 1
+    exp_wb = openpyxl.load_workbook(BytesIO(exp.data), read_only=True, data_only=True)
+    try:
+        summary_rows = [list(r) for r in exp_wb["工序汇总"].iter_rows(values_only=True)]
+    finally:
+        exp_wb.close()
+    assert summary_rows[0] == [
+        "批次号",
+        "分件编号",
+        "工序",
+        "计划应做",
+        "累计完成",
+        "剩余数量",
+        "工序状态",
+        "资料完整性",
+    ]
+    assert summary_rows[1][:3] == ["FB1", None, "1 车削"]
 
     rows = decode_reports(tpl.data, parsed_times={})
     assert len(rows) >= 1
@@ -350,8 +368,8 @@ def test_field_progress_estimate_pause_and_report_files_roundtrip(env: Tuple[Any
         actual_end="2026-09-09T12:00:00",
         completed_quantity=3,
         effective_processing_hours=1.0,
-        actual_machine_code="FM2",
-        actual_operator_code="FO2",
+        machine_label="FM2",
+        operator_label="FO2",
         remark="xlsx-import",
     )
     upload_bytes = encode_reports([row0], summaries=(), metadata=())
@@ -372,7 +390,13 @@ def test_field_progress_estimate_pause_and_report_files_roundtrip(env: Tuple[Any
         },
     )
     assert fconf.status_code == 200, fconf.get_json()
-    assert _task_detail(client, task_ref, plan_ref)["execution"]["known_completed_quantity"] == 3
+    after_detail = _task_detail(client, task_ref, plan_ref)
+    assert after_detail["execution"]["known_completed_quantity"] == 3
+    imported_reports = [r for r in after_detail["execution"]["reports"] if r["remark"] == "xlsx-import"]
+    assert len(imported_reports) == 1
+    assert imported_reports[0]["actual_machine_business_code"] == "FM2"
+    assert imported_reports[0]["actual_operator_business_code"] == "FO2"
+    assert imported_reports[0]["completed_quantity"] == 3
 
 
 def test_analytics_and_standard_report_catalog_and_exports(env: Tuple[Any, Path, str, str]) -> None:
@@ -433,3 +457,192 @@ def test_analytics_and_standard_report_catalog_and_exports(env: Tuple[Any, Path,
             query_string={**qs, "format": fmt, "snapshot_ref": snap},
         )
         assert exp.status_code == 200 and len(exp.data) > 0, (kind, exp.status_code)
+
+
+def test_piece_summary_and_same_named_resources_in_reports_and_exports(env: Tuple[Any, Path, str, str]) -> None:
+    """同名设备在分析/复盘/目录报表中以「编码 · 名称」区分、同类别顿号分隔，且现场报工《工序汇总》带分件编号。"""
+    client, db_path, plan_ref, task_ref = env
+    with closing(open_test_connection(str(db_path))) as conn:
+        conn.execute("BEGIN")
+        # 让两台设备同名“车床”，给 FO1 增加 FM2 授权，再补一个带分件编号 P-01 的批次加入第 1 版正式计划。
+        conn.execute("UPDATE Machines SET name='车床' WHERE machine_id IN ('FM1', 'FM2')")
+        conn.execute("UPDATE Schedule SET machine_label='车床' WHERE version=1 AND machine_id='FM1'")
+        conn.execute(
+            "INSERT INTO OperatorMachine(id, operator_id, machine_id, skill_level, is_primary, created_at) "
+            "VALUES (13, 'FO1', 'FM2', 'expert', 'no', ?)",
+            (STAMP,),
+        )
+        conn.execute(
+            "INSERT INTO Batches(batch_id, part_no, part_name, quantity, due_date, priority, ready_status, "
+            "remark, pinned, created_at, updated_at) "
+            "VALUES ('FB2', 'FP1', '端盖', 1, '2026-09-10', 'normal', 'yes', '', 0, ?, ?)",
+            (STAMP, STAMP),
+        )
+        conn.execute(
+            "INSERT INTO BatchOperations(id, op_code, batch_id, piece_id, seq, op_type_id, op_type_name, source, "
+            "machine_id, operator_id, setup_us, unit_us, created_at) "
+            "VALUES (62, 'FB2_P01_01', 'FB2', 'P-01', 1, 'FT1', '车削', 'internal', 'FM2', 'FO2', 0, 1800000000, ?)",
+            (STAMP,),
+        )
+        op1_ref = conn.execute("SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key='61'").fetchone()[
+            0
+        ]
+        op2_ref = conn.execute("SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key='62'").fetchone()[
+            0
+        ]
+        ot_ref = conn.execute(
+            "SELECT ref FROM WorkbenchEntityRefs WHERE kind='op_type' AND entity_key='FT1' AND active=1"
+        ).fetchone()[0]
+        m2_ref = conn.execute(
+            "SELECT ref FROM WorkbenchEntityRefs WHERE kind='machine' AND entity_key='FM2' AND active=1"
+        ).fetchone()[0]
+        o2_ref = conn.execute(
+            "SELECT ref FROM WorkbenchEntityRefs WHERE kind='operator' AND entity_key='FO2' AND active=1"
+        ).fetchone()[0]
+        b2 = conn.execute(
+            "SELECT r.ref AS batch_ref, b.batch_id, "
+            + ", ".join("b." + c for c in VERSION_HEAD_FIELDS)
+            + " FROM Batches b JOIN WorkbenchEntityRefs r ON r.kind='batch' AND r.active=1 AND r.entity_key=b.batch_id "
+            "WHERE b.batch_id='FB2'"
+        ).fetchone()
+        head2 = {"batch_ref": b2["batch_ref"], "batch_id": b2["batch_id"]}
+        for c in VERSION_HEAD_FIELDS:
+            head2[c] = b2[c]
+        ScheduleVersionArchiveRepository(conn).create(1, encode_version_batches([head2]), ())
+        task2_ref = new_ref()
+        conn.execute(
+            "INSERT INTO Schedule (version, task_ref, op_id, op_code, operation_ref, start_time, end_time, "
+            "start_us, end_us, is_point_event, batch_id, batch_priority, seq, piece_id, op_type_name, op_type_ref, "
+            "op_type_label, source, setup_us, unit_us, quantity, remaining_quantity, batch_quantity, "
+            "quantity_basis, machine_id, machine_ref, machine_label, operator_id, operator_ref, operator_label, "
+            "retention_reason, basis_kind, created_at) "
+            "VALUES (1, ?, 62, 'FB2_P01_01', ?, '2026-09-09T13:00:00', '2026-09-09T16:00:00', ?, ?, 0, 'FB2', 'normal', "
+            "1, 'P-01', '车削', ?, '车削', 'internal', 0, 1800000000, 1, 1, 1, 'run_admission', "
+            "'FM2', ?, '车床', 'FO2', ?, '钱工', 'none', 'planned', ?)",
+            (
+                task2_ref,
+                op2_ref,
+                datetime_to_us(datetime(2026, 9, 9, 13)),
+                datetime_to_us(datetime(2026, 9, 9, 16)),
+                ot_ref,
+                m2_ref,
+                o2_ref,
+                STAMP,
+            ),
+        )
+        conn.execute(
+            "UPDATE ScheduleVersionRelations SET predecessor_refs_json=? WHERE version=1",
+            (json.dumps({op1_ref: [], op2_ref: []}),),
+        )
+        conn.commit()
+
+    m1 = _ref(db_path, "machine", "FM1")
+    m2 = _ref(db_path, "machine", "FM2")
+    o1 = _ref(db_path, "operator", "FO1")
+    # 同一道工序分两次在两台同名“车床”(FM1、FM2) 上报工，验证顿号与斜杠分隔
+    t0 = _task_detail(client, task_ref, plan_ref)
+    r1 = client.post(
+        f"{EXEC}/tasks/{task_ref}/reports",
+        json={
+            "request_key": "wb-suite-b-same-name-m1",
+            "write_token": t0["execution"]["write_context"]["write_token"],
+            "input": {
+                "actual_start": "2026-09-09T08:00:00",
+                "actual_end": "2026-09-09T09:30:00",
+                "completed_quantity": 5,
+                "effective_processing_hours": 1.5,
+                "actual_machine_ref": m1,
+                "actual_operator_ref": o1,
+                "remark": "FM1半批",
+            },
+        },
+    )
+    assert r1.status_code == 200, r1.get_json()
+    t1 = _task_detail(client, task_ref, plan_ref)
+    r2 = client.post(
+        f"{EXEC}/tasks/{task_ref}/reports",
+        json={
+            "request_key": "wb-suite-b-same-name-m2",
+            "write_token": t1["execution"]["write_context"]["write_token"],
+            "input": {
+                "actual_start": "2026-09-09T10:00:00",
+                "actual_end": "2026-09-09T11:30:00",
+                "completed_quantity": 5,
+                "effective_processing_hours": 1.5,
+                "actual_machine_ref": m2,
+                "actual_operator_ref": o1,
+                "remark": "FM2半批",
+            },
+        },
+    )
+    assert r2.status_code == 200, r2.get_json()
+
+    # 1) 报工导出《工序汇总》带分件编号，能区分共同工序与 P-01 单件
+    listed = client.post(f"{EXEC}/tasks", json={}).get_json()
+    exp_file = client.post(f"{EXEC}/files/export", json={"snapshot_ref": listed["meta"]["snapshot_ref"]})
+    assert exp_file.status_code == 200
+    exp_wb = openpyxl.load_workbook(BytesIO(exp_file.data), read_only=True, data_only=True)
+    try:
+        summary_rows = [list(r) for r in exp_wb["工序汇总"].iter_rows(values_only=True)]
+    finally:
+        exp_wb.close()
+    assert summary_rows[0] == [
+        "批次号",
+        "分件编号",
+        "工序",
+        "计划应做",
+        "累计完成",
+        "剩余数量",
+        "工序状态",
+        "资料完整性",
+    ]
+    by_piece = {(r[0], r[1], r[2]): r for r in summary_rows[1:]}
+    assert ("FB1", None, "1 车削") in by_piece and ("FB2", "P-01", "1 车削") in by_piece
+
+    # 2) 现场分析与正式执行复盘 XLSX：编码 · 名称 + 同类别顿号分隔 + 机/人斜杠分隔
+    ana = client.get(f"{API}/analytics", query_string={"plan_ref": plan_ref}).get_json()["data"]
+    op1 = next(row for row in ana["rows"] if row["operation_label"] == "FB1_01 / 车削")
+    assert op1["machine_label"] == "FM1 · 车床"
+    assert op1["actual_machine_label"] == "FM1 · 车床、FM2 · 车床"
+    assert op1["actual_operator_label"] == "FO1 · 赵工"
+
+    off = client.get(f"{API}/reports/official-review", query_string={"plan_ref": plan_ref})
+    off_xlsx = client.get(
+        f"{API}/reports/official-review/export",
+        query_string={"plan_ref": plan_ref, "format": "xlsx", "snapshot_ref": off.get_json()["meta"]["snapshot_ref"]},
+    )
+    assert off_xlsx.status_code == 200
+    wb = openpyxl.load_workbook(BytesIO(off_xlsx.data), read_only=True, data_only=True)
+    try:
+        ws = wb["计划和现场实际"]
+        rows = [list(r) for r in ws.iter_rows(values_only=True)]
+    finally:
+        wb.close()
+    h = rows[0]
+    review_by_op = {r[h.index("工序")]: (r[h.index("计划资源")], r[h.index("实际资源")]) for r in rows[1:]}
+    assert review_by_op["FB1_01 / 车削"] == ("FM1 · 车床 / FO1 · 赵工", "FM1 · 车床、FM2 · 车床 / FO1 · 赵工")
+
+    # 3) 资源负荷目录 CSV & XLSX：CSV 对齐编码 · 名称且无内部版本名/句号分号，XLSX 用“班表占用率(%)”且去内部版本列
+    qs = {"plan_ref": plan_ref, "window_date_from": "2026-09-09", "window_date_to": "2026-09-12"}
+    util_snap = client.get(f"{API}/reports/utilization", query_string=qs).get_json()["meta"]["snapshot_ref"]
+    util_csv = client.get(
+        f"{API}/reports/utilization/export", query_string={**qs, "format": "csv", "snapshot_ref": util_snap}
+    )
+    assert util_csv.status_code == 200
+    util_text = util_csv.data.decode("utf-8-sig")
+    assert "available_occupancy_v2" not in util_text and "。；" not in util_text
+    util_rows = list(csv.DictReader(StringIO(util_text)))
+    assert {"FM1 · 车床", "FM2 · 车床"} <= {r["资源"] for r in util_rows}
+
+    util_xlsx = client.get(
+        f"{API}/reports/utilization/export", query_string={**qs, "format": "xlsx", "snapshot_ref": util_snap}
+    )
+    assert util_xlsx.status_code == 200
+    uwb = openpyxl.load_workbook(BytesIO(util_xlsx.data), read_only=True, data_only=True)
+    try:
+        m_headers = list(next(uwb["设备负荷"].iter_rows(values_only=True)))
+        all_cells = [str(v) for s in uwb.worksheets for r in s.iter_rows(values_only=True) for v in r if v is not None]
+    finally:
+        uwb.close()
+    assert "班表占用率(%)" in m_headers and "整窗占用率(%)" not in m_headers and "计算方式版本" not in m_headers
+    assert all("available_occupancy_v2" not in text and "。；" not in text for text in all_cells)

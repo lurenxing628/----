@@ -276,7 +276,7 @@ class WorkbenchRunRuntime:
         with owner.automatic_maintenance():
             current_gate = gate.status
             if current_gate["active"] or current_gate["state"] != "accepting":
-                raise WorkbenchCommandRejected("maintenance_deferred", "有活跃请求正在处理，自动维护延后执行。", 503)
+                raise WorkbenchCommandRejected("maintenance_deferred", "有活跃操作正在处理，自动维护延后执行。", 503)
             if self._next_queued_run() is not None:
                 raise WorkbenchCommandRejected("maintenance_deferred", "排产队列非空，自动维护延后执行。", 503)
             yield

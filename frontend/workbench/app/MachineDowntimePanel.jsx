@@ -1,7 +1,7 @@
 import React from './shared/runtime/react.js';
 import S from './shared/session/command-session.js';
 import APSResourceAPI from './resource-api.js';
-import { Button, Modal, Field, ErrorBox } from './ResourceControls.jsx';
+import { Button, CommandAction, Modal, Field, ErrorBox } from './ResourceControls.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchDatePickerModel from './WorkbenchDatePickerModel.js';
@@ -154,12 +154,7 @@ function MachineDowntimePanel({ entity, onClose, onCommitted }) {
   const saveBlocked = lifecycle.inactive || basis.loadFailed || !data || Boolean(review) || needsRefresh;
   async function save(event) {
     event.preventDefault();
-    if (command.unconfirmed && !locked) {
-      setError(null);
-      await command.replay();
-      return;
-    }
-    if (locked || saveBlocked) return;
+    if (command.unconfirmed || locked || saveBlocked) return;
     const action = confirmCancel ? 'cancel' : selection ? 'update' : 'create';
     let payload = {};
     if (!confirmCancel) {
@@ -247,7 +242,7 @@ function MachineDowntimePanel({ entity, onClose, onCommitted }) {
     setError(notice ? failure(notice) : null);
   }
   const saveReason = lifecycle.retired
-    ? '当前设备已删除或不存在，请关闭窗口。'
+    ? '当前设备已删除或不存在，请关闭弹窗。'
     : basis.loadFailed
       ? '最新停机记录尚未读取成功，请再次读取最新记录。'
       : review
@@ -268,15 +263,25 @@ function MachineDowntimePanel({ entity, onClose, onCommitted }) {
             关闭
           </Button>
           {!done && (
-            <Button
-              form={form}
-              type="submit"
-              className="btn primary"
-              disabled={command.unconfirmed ? locked : locked || saveBlocked}
-              reason={command.unconfirmed ? '' : saveReason}
+            <CommandAction
+              pending={command.unconfirmed}
+              busy={command.busy}
+              locked={locked}
+              onReplay={() => {
+                setError(null);
+                command.replay();
+              }}
             >
-              {confirmCancel ? '确认取消这段停机' : '保存停机计划'}
-            </Button>
+              <Button
+                form={form}
+                type="submit"
+                className="btn primary"
+                disabled={locked || saveBlocked}
+                reason={saveReason}
+              >
+                {confirmCancel ? '确认取消这段停机' : '保存停机计划'}
+              </Button>
+            </CommandAction>
           )}
         </>
       }

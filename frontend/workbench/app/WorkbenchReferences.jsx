@@ -68,7 +68,7 @@ function WorkbenchError({ error, fallback = GENERIC, fields = [], hideMessage = 
       if (!messages.length) messages.push(fallback);
     } else if (!messages.includes(detail)) messages.push(detail);
   });
-  if (!messages.length) return <WorkbenchReference entries={entries} label="查看标红项的校验详情" />;
+  if (!messages.length) return <WorkbenchReference entries={entries} label="查看技术详情" />;
   return (
     <div className="wb-error" role="alert">
       {messages.map((message, index) => (

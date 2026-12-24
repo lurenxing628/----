@@ -2,8 +2,8 @@
 
 Cells for people are written as each row is built: directions by the process page's names, stages, reasons, flags and
 statuses in Chinese, yes/no as 是/否, and the saved collections as Chinese item lists that keep every item. Every
-milestone is a decode sequence number; the run's total elapsed milliseconds are the only time observation. Record kinds,
-objective and metric keys, scope numbers, member order, score components and versions stay as saved.
+milestone is a decode sequence number; the run's total elapsed milliseconds are the only time observation. Scope
+numbers, member order, score components and readable business identities stay aligned with the saved process.
 """
 
 from core.models.objective import OBJECTIVE_SPECS
@@ -28,7 +28,6 @@ from .decision_recommendation_export import COMMON_HEADERS, common_export_column
 
 _SCORE_FIELDS = tuple("评分分量" + str(index) for index in range(6))
 _SCORE_UNITS = tuple("评分分量" + str(index) + "单位" for index in range(6))
-_SCORE_KEYS = tuple("评分分量" + str(index) + "指标key" for index in range(6))
 
 
 def _values(raw, fields, cells):
@@ -58,14 +57,13 @@ def _candidate_sources(candidates):
     return detail_text(
         [
             [
-                ("候选编号", candidate["candidate_ref"]),
                 ("候选名称", candidate["label"]),
                 ("状态", CANDIDATE_STATUS_LABELS[candidate["status"]]),
                 ("代表方向", _list_text(_direction_name(name) for name in candidate["representative_objectives"])),
                 ("首次发现序号", number_text(candidate["first_found_seq"])),
                 ("来源方向", _direction_name(origin["search_objective"])),
                 ("来源阶段", SEARCH_STAGE_LABELS[origin["phase"]]),
-                ("生成策略", SORT_STRATEGY_LABELS[origin["strategy"]]),
+                ("生成规则", SORT_STRATEGY_LABELS[origin["strategy"]]),
                 ("派工方式", DISPATCH_MODE_LABELS[origin["dispatch_mode"]]),
                 ("派工规则", _dispatch_rule(origin["dispatch_rule"])),
             ]
@@ -89,79 +87,74 @@ def process_csv(data, snapshot):
     records = _unified_records(data["export_process"])
     return UNIFIED_PROCESS_CSV_HEADERS, [
         [merged.get(field) for field in UNIFIED_PROCESS_CSV_HEADERS]
-        for rows in records.values()
+        for title, rows in records.items()
         for row in rows
-        for merged in ({**common, **row},)
+        for merged in ({**common, "记录类型": title, **row},)
     ]
 
 
-_UNIFIED_DIRECTION_FIELDS = ("优化方向", "优化方向名称", "主指标key", "主指标", "主指标单位")
+_UNIFIED_DIRECTION_FIELDS = ("优化方向名称", "主指标", "主指标单位")
 _UNIFIED_GOAL_FIELDS = (
     ("objective_status", "方向状态"),
-    ("allotted_decodes", "方向分配排法计算次数"),
-    ("consumed_decodes", "方向已用排法计算次数"),
+    ("allotted_decodes", "方向分配尝试次数"),
+    ("consumed_decodes", "方向已尝试次数"),
 )
 _UNIFIED_STAGE_FIELDS = (
     ("phase", "阶段"),
     ("first_seq", "阶段首个序号"),
     ("last_seq", "阶段末个序号"),
-    ("decodes", "阶段排法计算次数"),
+    ("decodes", "阶段尝试次数"),
     ("improvements", "阶段评分改善次数"),
 )
 _UNIFIED_TABLE_FIELDS = (
     (
         "共同计算",
         (
-            "record_kind",
-            "过程版本",
             "共同总耗时（毫秒）",
             "停止原因",
             "主目标",
-            "目标方向目录",
+            "目标方向列表",
             "搜索深度",
-            "排法计算预算次数",
-            "已用排法计算次数",
-            "复用排法计算次数",
+            "尝试方案上限",
+            "已尝试方案次数",
+            "已复用方案次数",
             "首个完整解序号",
-            "查看过程候选编号",
             "查看过程候选名称",
             "查看过程候选首次发现序号",
-            "共同候选来源目录",
+            "共同候选来源列表",
         ),
     ),
     (
         "目标预算",
-        ("record_kind",)
-        + _UNIFIED_DIRECTION_FIELDS
+        _UNIFIED_DIRECTION_FIELDS
         + tuple(label for _, label in _UNIFIED_GOAL_FIELDS)
-        + ("首次评分改善序号", "最后评分改善序号", "进展事件总数", "方向无赢家原因码", "方向无赢家原因"),
+        + ("首次评分改善序号", "最后评分改善序号", "进展事件总数", "方向无赢家原因"),
     ),
     (
         "进步事件",
-        ("record_kind",)
-        + _UNIFIED_DIRECTION_FIELDS
-        + ("排法计算序号", "实际搜索方向", "阶段", "评价范围编号", "进步标记", "业务主值")
+        _UNIFIED_DIRECTION_FIELDS
+        + ("方案尝试序号", "实际搜索方向", "阶段", "评价范围编号", "进步标记", "业务主值")
         + _SCORE_FIELDS
-        + _SCORE_UNITS
-        + _SCORE_KEYS,
+        + _SCORE_UNITS,
     ),
-    ("搜索阶段", ("record_kind",) + _UNIFIED_DIRECTION_FIELDS + tuple(label for _, label in _UNIFIED_STAGE_FIELDS)),
+    ("搜索阶段", _UNIFIED_DIRECTION_FIELDS + tuple(label for _, label in _UNIFIED_STAGE_FIELDS)),
     (
         "评价范围",
         (
-            "record_kind",
             "评价范围编号",
             "目标评价范围",
-            "评分分量已知",
+            "评分明细完整",
             "本次工序已排齐",
             "已排工序成员数",
             "排齐批次成员数",
         ),
     ),
-    ("范围成员", ("record_kind", "评价范围编号", "成员类型", "成员顺序", "成员永久编号")),
+    ("范围成员", ("评价范围编号", "成员类型", "成员顺序", "批次号", "工序号", "工序名称", "分件编号")),
 )
-UNIFIED_PROCESS_CSV_HEADERS = COMMON_HEADERS + tuple(
-    dict.fromkeys(field for _, fields in _UNIFIED_TABLE_FIELDS for field in fields)
+UNIFIED_PROCESS_CSV_HEADERS = (
+    COMMON_HEADERS
+    + ("记录类型",)
+    + tuple(dict.fromkeys(field for _, fields in _UNIFIED_TABLE_FIELDS for field in fields))
 )
 
 
@@ -170,11 +163,8 @@ _STAGE_CELLS = {"phase": SEARCH_STAGE_LABELS.__getitem__}
 
 
 def _direction(objective):
-    """优化方向 keeps the objective key beside its name, as 主指标key does beside 主指标."""
     return {
-        "优化方向": objective["name"],
         "优化方向名称": objective["label"],
-        "主指标key": objective["primary_metric_key"],
         "主指标": objective["primary_metric_label"],
         "主指标单位": objective["unit"],
     }
@@ -182,22 +172,17 @@ def _direction(objective):
 
 def _unified_point(point, direction, score_fields):
     """A point's saved score in the direction's field order; a score saving only the unscheduled count leaves the rest
-    empty, while every component's key and unit stay written."""
+    empty, while every component's unit stays written."""
     score = point["score"]
     return {
-        "record_kind": "progress_point",
         **direction,
-        "排法计算序号": point["seq"],
+        "方案尝试序号": point["seq"],
         "实际搜索方向": _direction_name(point["search_objective"]),
         "阶段": SEARCH_STAGE_LABELS[point["phase"]],
         "评价范围编号": point["scope_ref"],
         "进步标记": _list_text(PROCESS_FLAG_LABELS[flag] for flag in point["flags"]),
         "业务主值": point["primary_value"],
         **{label: score[index] if index < len(score) else None for index, label in enumerate(_SCORE_FIELDS)},
-        **{
-            label: score_fields[index]["key"] if index < len(score_fields) else None
-            for index, label in enumerate(_SCORE_KEYS)
-        },
         **{
             label: score_fields[index]["unit"] if index < len(score_fields) else None
             for index, label in enumerate(_SCORE_UNITS)
@@ -210,24 +195,23 @@ def _unified_records(saved):
     records = {title: [] for title, _ in _UNIFIED_TABLE_FIELDS}
     current = saved["projected"]
     process = saved["process"]
+    op_labels = saved["operation_labels"]
+    batch_labels = saved["batch_labels"]
     candidate, budget = current["candidate"], current["budget"]
     records["共同计算"].append(
         {
-            "record_kind": "run_process_summary",
-            "过程版本": current["process_version"],
             "共同总耗时（毫秒）": current["summary"]["elapsed_ms"],
             "停止原因": PROCESS_STOP_REASON_LABELS[current["stop_reason"]],
             "主目标": _direction_name(process["primary_objective"]),
-            "目标方向目录": _list_text(_direction_name(name) for name in process["target_objectives"]),
+            "目标方向列表": _list_text(_direction_name(name) for name in process["target_objectives"]),
             "搜索深度": SEARCH_DEPTH_TIER_LABELS[budget["search_depth_tier"]],
-            "排法计算预算次数": budget["budget_decodes"],
-            "已用排法计算次数": budget["consumed_decodes"],
-            "复用排法计算次数": budget["reused_decodes"],
+            "尝试方案上限": budget["budget_decodes"],
+            "已尝试方案次数": budget["consumed_decodes"],
+            "已复用方案次数": budget["reused_decodes"],
             "首个完整解序号": current["summary"]["first_complete_seq"],
-            "查看过程候选编号": candidate["candidate_ref"],
             "查看过程候选名称": candidate["label"],
             "查看过程候选首次发现序号": candidate["first_found_seq"],
-            "共同候选来源目录": _candidate_sources(current["candidates"]),
+            "共同候选来源列表": _candidate_sources(current["candidates"]),
         }
     )
     selected_name = current["selected_objective"]["name"]
@@ -240,13 +224,11 @@ def _unified_records(saved):
         direction = _direction(objective)
         records["目标预算"].append(
             {
-                "record_kind": "objective_budget",
                 **direction,
                 **_values(projected["budget"]["objectives"][name], _UNIFIED_GOAL_FIELDS, _GOAL_CELLS),
                 "首次评分改善序号": projected["summary"]["first_improvement_seq"],
                 "最后评分改善序号": projected["summary"]["last_improvement_seq"],
                 "进展事件总数": projected["progress"]["event_total_count"],
-                "方向无赢家原因码": projected["progress"]["winner_reason_code"],
                 "方向无赢家原因": projected["progress"]["winner_reason_text"],
             }
         )
@@ -254,33 +236,42 @@ def _unified_records(saved):
             _unified_point(point, direction, objective["score_fields"]) for point in projected["progress"]["points"]
         )
         records["搜索阶段"].extend(
-            {"record_kind": "stage", **direction, **_values(stage, _UNIFIED_STAGE_FIELDS, _STAGE_CELLS)}
-            for stage in projected["stages"]
+            {**direction, **_values(stage, _UNIFIED_STAGE_FIELDS, _STAGE_CELLS)} for stage in projected["stages"]
         )
     for scope_ref, scope in process["scopes"].items():
         records["评价范围"].append(
             {
-                "record_kind": "score_scope",
                 "评价范围编号": scope_ref,
                 "目标评价范围": PROCESS_SCOPE_LABELS[scope["objective_scope"]],
-                "评分分量已知": boolean_text(scope["components_known"]),
+                "评分明细完整": boolean_text(scope["components_known"]),
                 "本次工序已排齐": boolean_text(scope["is_complete"]),
                 "已排工序成员数": len(scope["scheduled_operation_refs"]),
                 "排齐批次成员数": len(scope["complete_batch_refs"]),
             }
         )
-        for kind, members in (
-            ("scheduled_operation", scope["scheduled_operation_refs"]),
-            ("complete_batch", scope["complete_batch_refs"]),
-        ):
-            records["范围成员"].extend(
+        for index, member in enumerate(scope["scheduled_operation_refs"], 1):
+            labels = op_labels[member]
+            records["范围成员"].append(
                 {
-                    "record_kind": "scope_member",
                     "评价范围编号": scope_ref,
-                    "成员类型": SCOPE_MEMBER_KIND_LABELS[kind],
+                    "成员类型": SCOPE_MEMBER_KIND_LABELS["scheduled_operation"],
                     "成员顺序": index,
-                    "成员永久编号": member,
+                    "批次号": labels["batch_label"],
+                    "工序号": labels["sequence"],
+                    "工序名称": labels["process_label"],
+                    "分件编号": labels["piece_id"],
                 }
-                for index, member in enumerate(members, 1)
+            )
+        for index, member in enumerate(scope["complete_batch_refs"], 1):
+            records["范围成员"].append(
+                {
+                    "评价范围编号": scope_ref,
+                    "成员类型": SCOPE_MEMBER_KIND_LABELS["complete_batch"],
+                    "成员顺序": index,
+                    "批次号": batch_labels[member],
+                    "工序号": None,
+                    "工序名称": None,
+                    "分件编号": None,
+                }
             )
     return records

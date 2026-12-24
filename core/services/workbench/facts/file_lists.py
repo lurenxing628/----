@@ -3,14 +3,11 @@
 from core.errors import ValidationError
 
 SEPARATORS = ",，、;；\r\n"
-CLEAR_LIST_TOKEN = "清除"
 
 
 def decode_code_list(value, field):
     if type(value) is not str:
         raise ValidationError("请填写工种编号，多个编号可用顿号分开，例如 OT1、OT2。", field=field)
-    if value == CLEAR_LIST_TOKEN:
-        return []
     codes, index = [], 0
     while True:
         code, index = _read_code(value, index, field)
@@ -79,14 +76,9 @@ def _ambiguous(field):
 def encode_code_list(values):
     if type(values) is not list or any(type(code) is not str or not code for code in values):
         raise ValueError("business code list must contain nonempty text")
-    if not values:
-        return CLEAR_LIST_TOKEN
     return "、".join(
         '"' + code.replace('"', '""') + '"'
-        if code == CLEAR_LIST_TOKEN
-        or code.startswith("[")
-        or code != code.strip()
-        or any(char in code for char in SEPARATORS + '"')
+        if code != code.strip() or any(char in code for char in SEPARATORS + '"')
         else code
         for code in values
     )

@@ -57,9 +57,7 @@ def _not_in_scope():
 
 
 def _operation_conflict():
-    return WorkbenchCommandRejected(
-        "constraint_conflict", "选中的工序和这条任务对不上，安排没有变化。请刷新页面后重新选择工序。"
-    )
+    return WorkbenchCommandRejected("constraint_conflict", "选中的工序和这条任务对不上，请刷新页面后重新选择工序。")
 
 
 def _reject_export_row_limit() -> NoReturn:
@@ -538,7 +536,7 @@ class FieldWorkspaceService:
             raise _not_in_scope()
         if locate_task_ref is not None and locate_task_ref != task_ref:
             raise WorkbenchCommandRejected(
-                "constraint_conflict", "要核对的任务和打开的任务对不上，安排没有变化。请刷新页面后重新选择任务。"
+                "constraint_conflict", "要核对的任务和打开的任务对不上，请刷新页面后重新选择任务。"
             )
         entry, archived = self._selected_plan(ws_scope, read.plan_ref)
         version = entry.version

@@ -263,7 +263,7 @@ function Rows({
                   ? row.group.hours.unknown
                     ? '本组报工未填写有效工时'
                     : '本组暂无逐次报工工时'
-                  : '已知实报工时 ' + M.hours(Hours.hoursNumber(row.group.hours.known))}
+                  : '已知有效工时 ' + M.hours(Hours.hoursNumber(row.group.hours.known))}
                 {row.group.hours.unknown ? ' · ' + row.group.hours.unknown + ' 条工时待补' : ''}
               </div>
               {printing && printRowPaths && geometry && (
@@ -348,7 +348,7 @@ function Rows({
                 title={'计划应做 ' + M.number(t.quantity) + ' 件 · 批次 ' + M.number(t.batch_quantity) + ' 件'}
               >
                 {row.kind === 'remaining'
-                  ? '执行剩余 ' + M.number(e.remaining_quantity) + ' 件'
+                  ? '剩余数量 ' + M.number(e.remaining_quantity) + ' 件'
                   : M.states[e.execution_state] +
                     ' · 已知 ' +
                     M.number(e.known_completed_quantity) +

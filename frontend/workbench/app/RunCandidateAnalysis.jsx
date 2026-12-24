@@ -3,7 +3,6 @@ import { Pager, Button } from './ResourceControls.jsx';
 import M from './RunCandidateModel.js';
 import T from './WorkbenchTerms.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
-import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import {
   DelayDiagnosisSummary,
   DelayDiagnosisPanel,
@@ -220,7 +219,7 @@ function Batches({ data, onBatch, onLast, busy, onDiagnosisTarget }) {
     </section>
   );
 }
-// busy：记录是读取进行中保留的上一次展示值，“打开原计划”保留位置但不可点。
+// busy：记录是读取进行中保留的上一次展示值，“查看该版计划”保留位置但不可点。
 function History({ data, onPlan, busy }) {
   const [page, setPage] = React.useState(1),
     pages = Math.max(1, Math.ceil(data.items.length / 20)),
@@ -238,7 +237,7 @@ function History({ data, onPlan, busy }) {
             <caption className="wb-visually-hidden">候选采用记录</caption>
             <thead>
               <tr>
-                {['原正式计划', '采用时间', '经办人 / 记录人', '原因', '结果编号', '操作'].map((label) => (
+                {['生成的正式计划', '采用时间', '经办人 / 记录人', '原因', '操作'].map((label) => (
                   <th scope="col" key={label}>
                     {label}
                   </th>
@@ -250,13 +249,10 @@ function History({ data, onPlan, busy }) {
                 <tr key={row.receipt_ref} data-adoption-receipt={row.receipt_ref}>
                   <td>
                     {row.official_plan.label}
-                    <small>{row.row_count} 道安排</small>
+                    <small>{row.row_count} 道工序</small>
                   </td>
                   <td title={M.timeLabel(row.adoption.adopted_at)}>
                     {WorkbenchFormat.dateTime(row.adoption.adopted_at)}
-                    <small title={WorkbenchFormat.instant(row.committed_at_utc, { seconds: true })}>
-                      结果保存时间：{WorkbenchFormat.instant(row.committed_at_utc)}
-                    </small>
                   </td>
                   <td>
                     {row.adoption.declared_operator}
@@ -264,16 +260,13 @@ function History({ data, onPlan, busy }) {
                   </td>
                   <td>{row.adoption.reason}</td>
                   <td>
-                    <WorkbenchReference value={row.receipt_ref} label="结果编号" />
-                  </td>
-                  <td>
                     <Button
                       icon="chart-gantt"
                       disabled={busy}
-                      aria-label={'打开原采用计划 v' + row.official_plan.version}
+                      aria-label={'查看该版正式计划 v' + row.official_plan.version}
                       onClick={() => onPlan(row.official_plan)}
                     >
-                      打开原计划
+                      查看该版计划
                     </Button>
                   </td>
                 </tr>

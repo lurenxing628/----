@@ -26,7 +26,7 @@ class ReportCatalogScope:
         validate_report_common(self.source, self.plan_ref, self.query)
         if self.kind == "overdue" and (self.window_date_from is not None or self.window_date_to is not None):
             reject("超期清单按正式计划的全部批次统计，不能用日期范围当批次范围。")
-        invalid = "统计范围的日期无效或起日晚于止日，报表没有变化。请重新选择统计起日和止日。"
+        invalid = "统计范围的日期无效或起日晚于止日，请重新选择统计起日和止日。"
         object.__setattr__(
             self,
             "window_days",

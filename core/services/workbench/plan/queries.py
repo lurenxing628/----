@@ -79,7 +79,7 @@ _Efforts = Optional[HistoryDocuments]
 def _bound_window(count):
     if count > MAX_WINDOW_OPERATIONS:
         raise WorkbenchCommandRejected(
-            "query_too_large", f"本次范围的安排超过 {MAX_WINDOW_OPERATIONS} 条，请缩小时间范围后重试。", 413
+            "query_too_large", f"当前范围的工序超过 {MAX_WINDOW_OPERATIONS} 道，请缩小时间范围后重试。", 413
         )
 
 

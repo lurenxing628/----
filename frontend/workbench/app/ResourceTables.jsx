@@ -253,7 +253,7 @@ function ResourceTables({
           </thead>
           <tbody>
             {entities.map((entity) => {
-              const issueCount = entity.issues.reduce((n, issue) => n + (issue.scope !== 'collection' ? 1 : 0), 0);
+              const issueCount = entity.issues.length;
               const checked = selectedSet.has(entity.ref);
               return (
                 <tr key={entity.ref} data-selected={checked}>

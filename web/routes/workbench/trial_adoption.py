@@ -38,7 +38,7 @@ def _save_and_adopt_service(clock):
     )
 
 
-_UNREADABLE = "提交的内容格式不正确，试调方案还没有采用。请刷新页面后重新点「确认正式采用」。"
+_UNREADABLE = "提交的内容格式不正确，本次操作未生效。请刷新页面后重试。"
 _BODY = BodyTexts(transport=_UNREADABLE, malformed=_UNREADABLE, incomplete=SHAPE_REJECTED)
 
 
@@ -53,7 +53,7 @@ def trial_adopt_preview(scenario_ref):
 
 @api_endpoint
 def trial_adopt(scenario_ref):
-    value = command_body(_BODY, stale="本页数据已过期，试调方案还没有采用。请刷新页面后重新点「确认正式采用」。")
+    value = command_body(_BODY, stale="本页数据已过期，试调方案尚未采用。请刷新页面后重新点「确认正式采用」。")
     return json_response(
         _service(wall_clock(current_app)).adopt(
             scenario_ref, value["write_token"], value["request_key"], value["input"]
@@ -71,9 +71,7 @@ def trial_save_and_adopt_preview(draft_ref):
 
 @api_endpoint
 def trial_save_and_adopt(draft_ref):
-    value = command_body(
-        _BODY, stale="本页数据已过期，试调方案还没有保存或采用。请刷新页面后重新点「确认保存并采用」。"
-    )
+    value = command_body(_BODY, stale="本页数据已过期，试调方案尚未保存或采用。请刷新页面后重新点「确认保存并采用」。")
     return json_response(
         _save_and_adopt_service(wall_clock(current_app)).save_and_adopt(
             draft_ref, value["write_token"], value["request_key"], value["input"]

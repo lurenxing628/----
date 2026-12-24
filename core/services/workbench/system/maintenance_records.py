@@ -1,7 +1,5 @@
 """Read-only file/event union; maintenance events never carry file capabilities."""
 
-import json
-
 from core.models.content import StoredJsonCorrupt, read_stored_json
 from core.services.system.maintenance.telemetry import (
     classify_maintenance_result,
@@ -17,10 +15,123 @@ from data.repositories.workbench_system_maintenance_repo import WorkbenchSystemM
 
 _AUDIT_LIMIT = 500
 _JOBS = {"auto_backup_cleanup": ("cleanup", "备份清理"), "auto_log_cleanup": ("logs_cleanup", "操作日志清理")}
+_CLEANUP_STATE_LABELS = {
+    "succeeded": "已完成",
+    "failed": "操作失败",
+    "partial": "部分异常",
+    "skipped": "已跳过",
+    "unknown": "结果不确定",
+}
+_CLEANUP_REASON_LABELS = {
+    "cleanup": {
+        "backup_dir_not_exists": "备份文件夹不存在，已跳过",
+    },
+    "logs_cleanup": {
+        "total_le_min_keep": "操作日志条数未超过最少保留数量，无需清理",
+        "no_candidates": "没有超过保留天数的操作日志，无需清理",
+    },
+}
+# 单位为 None 时按任务类型取主计量单位（备份清理用“份”，操作日志清理用“条”）。
+_CLEANUP_METRIC_SPECS = (
+    ("removed_count", "清理备份数", "份", False),
+    ("deleted_count", "清理日志数", "条", False),
+    ("total", "扫描总数", None, False),
+    ("candidates", "符合清理条件", None, False),
+    ("keep_days", "保留天数", "天", False),
+    ("RetentionDays", "保留天数", "天", False),
+    ("min_keep", "最少保留", "份", False),
+    ("KeepCount", "最少保留", "份", False),
+    ("min_keep_logs", "最少保留", "条", False),
+    ("kept_recent_count", "超龄但按最少保留保底未删", "份", False),
+    ("kept_count", "已保留", None, False),
+    ("remaining_count", "剩余数量", None, False),
+    ("max_delete_per_run", "单次清理上限", None, False),
+    ("allow", "本次允许清理", None, False),
+    ("time_cost_ms", "耗时", "毫秒", False),
+    ("mtime_error_count", "文件时间读取异常", "份", True),
+    ("unsafe_backup_count", "跳过异常文件", "份", True),
+    ("delete_error_count", "删除失败", "份", True),
+    ("deleted_wal_shm_count", "清理临时文件", "个", True),
+    ("removed_empty_dir_count", "清理空文件夹", "个", True),
+    ("scanned_dir_count", "扫描文件夹", "个", True),
+)
+_CLEANUP_TEXT_SPECS = (
+    ("filename", "文件"),
+    ("size_mb_error", "大小读取异常"),
+    ("error", "错误信息"),
+)
 
 
-def _event(kind, source, identity, time, status, summary, detail, *, note: str = ""):
-    body = public_system_text(json.dumps(detail, ensure_ascii=False, sort_keys=True, allow_nan=False), 32768)
+def _journal_body(event):
+    lines = ["结果：" + event["state_label"]]
+    for field, title in (
+        ("message", "说明"),
+        ("filename", "目标文件"),
+        ("protection_filename", "保护副本"),
+        ("note", "备份备注"),
+    ):
+        if event[field]:
+            lines.append(f"{title}：{event[field]}")
+    if event["action"] == "restore":
+        lines.append("数据库来源：" + event["action_origin"])
+    lines.append("操作记录：" + ("已留存" if event["audit_persisted"] else "未确认留存"))
+    lines.extend(f"{fact['label']}：{fact['value']}" for fact in event["source_facts"])
+    if event["history"]:
+        lines.append("执行阶段：")
+        lines.extend(f"  {step['time'].replace('T', ' ')} · {step['label']}" for step in event["history"])
+    return "\n".join(lines)
+
+
+def _cleanup_cutoff_text(action, raw_cutoff):
+    """备份清理 cutoff 写入本地时间；操作日志清理按 UTC 对比 OperationLogs.log_time，展示时转为北京时间。"""
+    if action != "logs_cleanup":
+        return raw_cutoff
+    try:
+        return stored_utc_text(raw_cutoff)
+    except (ValueError, OverflowError):
+        return raw_cutoff
+
+
+def _cleanup_detail_lines(action, detail):
+    lines = []
+    reason_labels = _CLEANUP_REASON_LABELS[action]
+    item_unit = "条" if action == "logs_cleanup" else "份"
+    reason = detail.get("reason")
+    if reason:
+        lines.append("原因：" + reason_labels.get(str(reason), str(reason)))
+    elif detail.get("skipped") is True:
+        lines.append("原因：本次已跳过清理")
+    if detail.get("size_mb") is not None:
+        lines.append(f"文件大小：{detail['size_mb']} MB")
+    if detail.get("cutoff"):
+        lines.append(f"清理截止时间：{_cleanup_cutoff_text(action, detail['cutoff'])}")
+    for field, title in _CLEANUP_TEXT_SPECS:
+        if detail.get(field):
+            lines.append(f"{title}：{detail[field]}")
+    for field, title, unit, skip_zero in _CLEANUP_METRIC_SPECS:
+        if field in detail and not (skip_zero and detail[field] == 0):
+            resolved_unit = item_unit if unit is None else unit
+            lines.append(f"{title}：{detail[field]} {resolved_unit}")
+    return lines
+
+
+def _cleanup_body(action, label, state, detail, *, error_message=None, latest_only=False):
+    lines = [f"任务：{label}", "结果：" + _CLEANUP_STATE_LABELS.get(state, "结果不确定")]
+    if latest_only:
+        lines.append("来源：仅最近一次自动任务状态（不含完整历史）")
+    if "record_error" in detail:
+        lines.append("说明：" + str(detail["record_error"]))
+    elif "unparsed_detail" in detail:
+        lines.append("说明：上次清理结果的详细信息格式异常，未能解析。")
+    else:
+        lines.extend(_cleanup_detail_lines(action, detail))
+    if error_message:
+        lines.append("错误信息：" + str(error_message))
+    return "\n".join(lines)
+
+
+def _event(kind, source, identity, time, status, summary, body_text, *, note: str = ""):
+    body = public_system_text(body_text, 32768)
     row = {
         "key": canonical_json([source, str(identity)]),
         "record_kind": kind + "_event",
@@ -72,7 +183,7 @@ def _journal_records(journal, records):
                 event["updated_at"],
                 event["state"],
                 prefix + filename,
-                event,
+                _journal_body(event),
                 note=event["note"],
             )
         )
@@ -114,17 +225,11 @@ def _cleanup_audits(conn):
             error_message=record["error_message"],
             success_status="succeeded",
         )
-        label = "备份清理" if record["action"] == "cleanup" else "操作日志清理"
-        detail = {
-            "audit_id": record["id"],
-            "action": record["action"],
-            "level": record["log_level"],
-            "detail": parsed_detail,
-            "error_message": record["error_message"],
-            "basis": "persisted_operation_audit_not_file_existence",
-        }
+        action = record["action"]
+        label = "备份清理" if action == "cleanup" else "操作日志清理"
+        body_text = _cleanup_body(action, label, state, parsed_detail, error_message=record["error_message"])
         time = stored_utc_text(record["log_time"]).replace(" ", "T", 1) if record["log_time"] else None
-        rows.append(_event("cleanup", "operation_audit", record["id"], time, state, label, detail))
+        rows.append(_event("cleanup", "operation_audit", record["id"], time, state, label, body_text))
     return rows, present, len(records) > _AUDIT_LIMIT
 
 
@@ -152,7 +257,7 @@ def _latest_cleanup(conn, audited_actions):
                 timestamp,
                 state,
                 label + " · 仅最近状态",
-                {"job_key": job.job_key, "detail": detail, "basis": "latest_job_state_not_complete_history"},
+                _cleanup_body(action, label, state, detail, latest_only=True),
             )
         )
         issues.append(

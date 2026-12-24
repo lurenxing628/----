@@ -13,6 +13,7 @@ _INTERNAL_KEY_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]*\b")
 _MACHINE_FIELD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 _PATH_LIKE_RE = re.compile(r"(^|[\s:：,，;；(（\[{])(/[A-Za-z0-9_.-]|[A-Za-z]:[\\/]|\\\\|\.{1,2}/)")
 _PUBLIC_LITERAL_MESSAGE_FIELDS = {"version"}
+_SYSTEM_INTERNAL_FIELDS = frozenset({"expected_state_revision", "idempotency_key", "plan_context", "plan_identity"})
 _GENERIC_ERROR_MESSAGES = {
     ErrorCode.NOT_FOUND: "要找的内容不存在或已不可用。",
     ErrorCode.PERMISSION_DENIED: "当前操作没有权限或不允许执行。",
@@ -83,6 +84,8 @@ def _validation_error_message(exc: AppError, details: dict) -> str:
         _looks_internal_non_validation_message(exc.message) or _message_mentions_internal_field(exc.message, field)
     ):
         return exc.message
+    if field in _SYSTEM_INTERNAL_FIELDS:
+        return "本页数据状态已变化，请刷新页面后重试。"
     field_label = user_field_label(field)
     return f"{field_label}填写不正确，请检查后重试。" if field_label else "参数填写不正确，请检查后重试。"
 
@@ -101,7 +104,10 @@ def user_visible_app_error_message(exc: AppError) -> str:
 
 
 def _user_visible_app_error_details(details: dict) -> Optional[dict]:
-    field_label = user_field_label(details.get("field"))
+    field = str(details.get("field") or "").strip()
+    if field in _SYSTEM_INTERNAL_FIELDS:
+        return None
+    field_label = user_field_label(field)
     return {"field": field_label} if field_label else None
 
 

@@ -2,7 +2,17 @@ import React from './shared/runtime/react.js';
 import K from './CalendarContract.js';
 import APSResourceAPI from './resource-api.js';
 import { usePublishedPreview } from './shared/session/preview-session.js';
-import { Button, ErrorBox, Issues, Modal, Field, focusFirstInvalid, Pager, EmptyState } from './ResourceControls.jsx';
+import {
+  Button,
+  CommandAction,
+  ErrorBox,
+  Issues,
+  Modal,
+  Field,
+  focusFirstInvalid,
+  Pager,
+  EmptyState,
+} from './ResourceControls.jsx';
 import { Fields, Segment, Policy, fieldPaths } from './CalendarFields.jsx';
 import { SavedResult } from './shared/ui/SavedResult.jsx';
 import { Feedback } from './ResourceForms.jsx';
@@ -24,13 +34,13 @@ function RangePreview({ result, page, setPage, onBack, disabled }) {
           {{ all: '范围内每天', weekday: '仅周一至周五', weekend: '仅周六、周日' }[data.request.scope]}
         </div>
         <div>确认作用于全部 {data.counts.selected} 天，包含其他分页日期。</div>
-        <div className="muted">预览变更有效至 {WorkbenchFormat.dateTime(data.expires_at)}</div>
+        <div className="muted">预检变更有效至 {WorkbenchFormat.dateTime(data.expires_at)}</div>
       </div>
       <Pager
         page={{ number: page, pages, total: data.days.length, size }}
         sizes={[size]}
         unit="天"
-        label="预览变更"
+        label="预检变更"
         onPage={setPage}
         showPageSelect
       />
@@ -38,7 +48,7 @@ function RangePreview({ result, page, setPage, onBack, disabled }) {
         <EmptyState
           kind="filtered"
           title="当前范围没有命中日期"
-          hint="返回修改日期范围或「应用到」后，再预览变更。"
+          hint="返回修改日期范围或「应用到」后，再预检变更。"
           action={
             <Button disabled={disabled} onClick={onBack}>
               修改日期范围
@@ -49,7 +59,7 @@ function RangePreview({ result, page, setPage, onBack, disabled }) {
       <div className="card-scroll wb-table-shell wb-table-frame cal-preview-scroll" data-sticky-head>
         <table className="tbl wb-table cal-preview-table">
           <caption className="wb-visually-hidden">
-            工作日历批量维护预览变更：第 {page} 页，确认将作用于全部 {data.counts.selected} 天
+            工作日历批量维护预检变更：第 {page} 页，确认将作用于全部 {data.counts.selected} 天
           </caption>
           <thead>
             <tr>
@@ -196,7 +206,7 @@ function CalendarRangeDialog({ month, defaultPeriods, command, onClose, settleme
     }
   }, [leaseEnded, previewSession.clear]);
   const reason = !result
-    ? '请先点「预览变更」查看全部命中日期。'
+    ? '请先点「预检变更」查看全部命中日期。'
     : !result.data.counts.selected
       ? '当前范围没有命中日期。'
       : '';
@@ -270,8 +280,7 @@ function CalendarRangeDialog({ month, defaultPeriods, command, onClose, settleme
     return command.replay();
   }
   function confirmRange() {
-    if (command.unconfirmed) return replayRange();
-    if (disabled || Boolean(reason)) return;
+    if (command.unconfirmed || disabled || Boolean(reason)) return;
     setError(null);
     previewSession.clearError();
     return command.submit('calendar', 'confirm', result.data.preview_ref, result.data.write_context, {
@@ -296,31 +305,38 @@ function CalendarRangeDialog({ month, defaultPeriods, command, onClose, settleme
                 返回修改范围
               </Button>
             )}
-            {!done && !result && (
-              <Button type="submit" form={formId} icon="list-checks" className="btn primary" busy={disabled}>
-                {command.revoked ? '重新预览变更' : '预览变更'}
-              </Button>
-            )}
             {!done && result && (
               <Button icon="refresh-cw" disabled={disabled} busy={loading} onClick={preview}>
-                重新预览
+                重新预检
               </Button>
             )}
-            {!done && result && (
-              <Button
-                icon="check"
-                className="btn primary"
-                busy={disabled}
-                reason={command.unconfirmed ? '' : reason}
-                onClick={confirmRange}
-              >
-                确认全部 {result.data.counts.selected} 天
-              </Button>
+            {!done && (
+              <CommandAction pending={command.unconfirmed} busy={command.busy} locked={disabled} onReplay={replayRange}>
+                {result ? (
+                  <Button icon="check" className="btn primary" busy={disabled} reason={reason} onClick={confirmRange}>
+                    确认全部 {result.data.counts.selected} 天
+                  </Button>
+                ) : (
+                  <Button type="submit" form={formId} icon="list-checks" className="btn primary" busy={disabled}>
+                    {command.revoked ? '重新预检' : '预检变更'}
+                  </Button>
+                )}
+              </CommandAction>
             )}
           </>
         }
       >
-        <form id={formId} ref={formRef} className="modal-b form scroll" onSubmit={preview} noValidate>
+        <form
+          id={formId}
+          ref={formRef}
+          className="modal-b form scroll"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (command.unconfirmed) return;
+            preview();
+          }}
+          noValidate
+        >
           {!result && (
             <>
               <div className="fgrid">
@@ -414,7 +430,6 @@ function CalendarRangeDialog({ month, defaultPeriods, command, onClose, settleme
           <Issues issues={result ? result.warnings : undefined} />
           <Feedback
             command={command}
-            onReplay={replayRange}
             excludePaths={result || shownError ? [] : range.operation === 'upsert' ? fieldPaths(value) : []}
             settlement={settlement}
           />

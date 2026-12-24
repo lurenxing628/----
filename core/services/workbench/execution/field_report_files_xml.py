@@ -113,9 +113,7 @@ def check_package(content):
     except WorkbenchCommandRejected:
         raise
     except (BadZipFile, OSError, ElementTree.ParseError, KeyError, ValueError, zlib.error) as exc:
-        raise WorkbenchCommandRejected(
-            "invalid_input", "这个 XLSX 的内部结构不对，系统没有跳过文件内容。请重新下载模板再填。", 422
-        ) from exc
+        raise WorkbenchCommandRejected("invalid_input", "这个 XLSX 的内部结构不对，请重新下载模板再填。", 422) from exc
 
 
 def _rows(stream):

@@ -24,8 +24,6 @@ from core.models.workbench_calendar_file import (
     CODE_FIELDS,
     DATE_FIELDS,
     ENUMS,
-    NULL_ONLY_FOR_REMARK,
-    NULLABLE,
     NUMERIC,
     READONLY,
     file_columns,
@@ -50,6 +48,7 @@ from data.repositories.workbench_calendar_query_repo import WorkbenchCalendarQue
 from data.repositories.workbench_resource_file_repo import WorkbenchResourceFileRepository
 
 from ..calendar_admin import CalendarAdmin, CalendarNormalizationContext, read_holiday_efficiency_value
+from ..calendar_reading import is_working_row
 from ..operator_calendars import WorkbenchOperatorCalendarService, date_key
 from ..queries import WorkbenchResourceQueryService
 from .file_codec import read_calendar_file, read_clock, read_date
@@ -59,6 +58,7 @@ from .files import (
     YES_NO_TEXT,
     PreparedCalendarRow,
     PreparedImportConfirm,
+    calendar_row_note,
     check_calendar_file_span,
     file_error_field,
     import_outcome,
@@ -66,7 +66,6 @@ from .files import (
     prepare_static_calendar_rows,
     row_blocked,
     schedulable_hours,
-    zero_hour_workday_note,
 )
 
 KIND = "operator_calendar"
@@ -170,10 +169,6 @@ class WorkbenchOperatorCalendarFileService:
 
     def _value(self, key: str, raw: Any) -> Any:
         if raw is None:
-            if key not in NULLABLE[self.kind]:
-                raise ValidationError(
-                    NULL_ONLY_FOR_REMARK + "。要取消这一天的安排请到人员详情里按日期范围清除。", field=key
-                )
             return None
         if key in CODE_FIELDS[self.kind]:
             return self._code(raw, key)
@@ -308,20 +303,18 @@ class WorkbenchOperatorCalendarFileService:
                 if row["before"][key] != row["after"][key]
             }
             row["result"] = "update" if row["changes"] else "unchanged"
-        self._add_notes(row, after)
-
-    def _add_notes(self, row, after) -> None:
-        # 不写入的行不提醒、也不要求确认，与全局日历文件和关系文件同一口径。
-        if row["result"] == "unchanged":
-            return
-        # 要写入的每一行都要说明它会盖过班次轮换，不然用户看不出导进去的代价。
-        row["notes"].append("这一天这个人整天按这里的安排排产，不再套用他的班次轮换，也不看全局工作日历。")
-        # 工作时段数填 0 又把类型填成工作日，会存成 0 工时的工作日；与全局日历文件同样在预检里说清楚。
-        periods = self._periods.get(after["periods_json"]).periods
-        zero_hours = zero_hour_workday_note(after, periods, "这个人")
-        if zero_hours is not None:
-            row["notes"].append(zero_hours)
-        row["requires_confirmation"] = True
+        if row["result"] != "unchanged":
+            period_facts = self._periods.get(after["periods_json"])
+            note = calendar_row_note(
+                after,
+                period_facts,
+                schedulable=is_working_row(after, period_facts.periods),
+                subject="这个人",
+                defaulted_type=False,
+            )
+            if note is not None:
+                row["notes"].append(note)
+                row["requires_confirmation"] = True
 
     def _public(self, row: Optional[Dict[str, Any]], label: Optional[str]) -> Optional[Dict[str, Any]]:
         """把领域行翻成文件列口径，导出、预检对比、回导用的是同一份翻译。"""

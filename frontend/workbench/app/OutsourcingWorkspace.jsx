@@ -61,17 +61,17 @@ function Records({ selected, revision, onEdit, onClose, blocked }) {
               登记到货 / 更正
             </Button>
           </div>
-          {data.history.items.map((h, i) => (
-            <details className="os-history" key={h.fact_ref} data-fact-ref={h.fact_ref}>
+          {data.history.items.map((entry, i) => (
+            <details className="os-history" key={entry.fact_ref} data-fact-ref={entry.fact_ref}>
               <summary>
                 第 {data.history.page.total - (data.history.page.number - 1) * data.history.page.size - i} 次 ·{' '}
-                {P.when(h.confirmed_at)} · {h.declared_operator} · {C.states[h.after.confirmedState]}
-                {h.arrival_quantity > 0 && ' · 到货 ' + h.arrival_quantity + ' 件'}
+                {P.when(entry.confirmed_at)} · {entry.declared_operator} · {C.states[entry.after.confirmedState]}
+                {entry.arrival_quantity > 0 && ' · 到货 ' + entry.arrival_quantity + ' 件'}
               </summary>
-              <P.Facts facts={h.after} before={h.before} total={item.target_quantity} />
-              <p>{h.reason}</p>
-              <div className="os-muted">记录人 {h.local_operator}</div>
-              <WorkbenchReference entries={{ 历史编号: h.fact_ref }} />
+              <P.Facts facts={entry.after} before={entry.before} total={item.target_quantity} />
+              <p>{entry.reason}</p>
+              <div className="os-muted">记录人 {entry.local_operator}</div>
+              <WorkbenchReference entries={{ 历史编号: entry.fact_ref }} />
             </details>
           ))}
           <P.Pager
@@ -89,7 +89,7 @@ function Records({ selected, revision, onEdit, onClose, blocked }) {
 
 function Content({ outsourcingRef, batchRef, operationRef, returnTo }) {
   const command = useCommand(C);
-  // 经办人记忆归这个工作区：开窗时编辑窗读一次初值，服务端确收后这里按回执写一次，写不进时随保存提示说明。
+  // 经办人记忆归这个工作区：开窗时编辑窗读一次初值，确收后这里按回执写一次。
   const memory = WorkbenchHandlerMemory.useFormMemory();
   const [q, setQuery] = React.useState(() => ({ page: 1, size: 10, status: 'all' }));
   const [selected, setSelected] = React.useState(outsourcingRef || null);
@@ -156,7 +156,7 @@ function Content({ outsourcingRef, batchRef, operationRef, returnTo }) {
   function finish() {
     if (!command.reset()) return;
     setDialog(null);
-    setNotice({ message: WorkbenchTerms.outcomes.done('外协登记'), issues: memory.notice ? [memory.notice] : [] });
+    setNotice({ message: WorkbenchTerms.outcomes.done('外协登记'), issues: [] });
   }
   // 按这次回执重读第 1 页列表（丢掉旧读快照）：读回成功才关窗给提示；读回进行中锁住关窗，读回失败窗口保持，窗内给「刷新保存结果」（只重读不重提交）。
   const settlement = useWriteSettlement(savedReceipt ? savedReceipt.receipt_ref : null, {

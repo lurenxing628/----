@@ -220,6 +220,13 @@ class GenerationFacts:
             if kind in ("machine", "operator")
         }
 
+    @cached_property
+    def resource_business_codes(self) -> Dict[str, str]:
+        """Archived machine, operator and supplier business codes by permanent ref from ``entity_keys_by_ref``."""
+        return {
+            ref: key for (kind, ref), key in self.archived_capture.entity_keys_by_ref.items() if kind in RESOURCE_TABLES
+        }
+
     def actual_resource(self, kind: str, ref: str) -> Dict[str, str]:
         """A completed internal report's archived machine or operator; its ref is the archive's (``resources_by_ref``)."""
         found = self.resources_by_ref.get((kind, ref))

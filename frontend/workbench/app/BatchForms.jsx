@@ -4,7 +4,7 @@ import APSBatchAPI from './BatchAPI.js';
 import { useQuery } from './shared/session/query.js';
 import { useGuardedRun } from './shared/session/preview-session.js';
 import { subjectGuardDirty } from './shared/session/subject-lifecycle.js';
-import { Button, Modal, ErrorBox, Issues, focusFirstInvalid } from './ResourceControls.jsx';
+import { Button, CommandAction, Modal, ErrorBox, Issues, focusFirstInvalid } from './ResourceControls.jsx';
 import { BaseFields, display, rawDateEntry } from './BatchControls.jsx';
 import { SyncPreview } from './BatchSyncPreview.jsx';
 import { BulkRows, GenerationRows, SplitQuantity, SplitPlan, UnsplitPlan } from './BatchPreviewBodies.jsx';
@@ -78,6 +78,13 @@ function BaseEditor({ creating, partRef = '', basis, onReadFailure, subjectRetir
   const latest = !done && basis.current !== null && basis.current !== base ? basis.current : null;
   const review = latest && !reread.loading && !basis.loadFailed && !subjectRetired ? latest : null;
   const refreshFailed = basis.loadFailed || Boolean(!entity && choices.error);
+  const reviewToken = review ? (creating ? review.data.create_context : review.data.write_context).write_token : null;
+  const showRefresh =
+    !done &&
+    !subjectRetired &&
+    (reread.loading ||
+      refreshFailed ||
+      (review ? !basis.usable(reviewToken) : !basis.usable(context.write_token) || command.stale));
   const submitReason = subjectRetired
     ? '该批次已不存在，请关闭后返回批次列表。'
     : review
@@ -86,10 +93,10 @@ function BaseEditor({ creating, partRef = '', basis, onReadFailure, subjectRetir
         ? '最新资料尚未刷新成功，请再次刷新或取消关闭。'
         : !basis.usable(context.write_token)
           ? entity
-            ? '原批次资料已变化，请先刷新并采用最新资料后再保存。'
+            ? '原批次资料已变化，请先点「刷新最新资料」，核对后点「已核对，继续编辑」再保存。'
             : '批次列表已变化，请先刷新最新资料后再新增。'
           : '';
-  const submitBlocked = command.unconfirmed ? locked : locked || Boolean(submitReason) || (!entity && !choices.result);
+  const submitBlocked = locked || Boolean(submitReason) || (!entity && !choices.result);
   function reload() {
     if (locked || subjectRetired) return;
     // 新增依据要后台另读第 1 页（不改用户正在看的列表页）并重读图号候选，两者都成功才算刷新成功。
@@ -144,12 +151,7 @@ function BaseEditor({ creating, partRef = '', basis, onReadFailure, subjectRetir
   }
   async function submit(event) {
     event.preventDefault();
-    if (submitBlocked) return;
-    if (command.unconfirmed) {
-      setError(null);
-      await command.replay();
-      return;
-    }
+    if (command.unconfirmed || submitBlocked) return;
     if (admitted.errors.length) {
       setError(failure('请核对标红的项。', { fields: admitted.errors }));
       return;
@@ -178,17 +180,27 @@ function BaseEditor({ creating, partRef = '', basis, onReadFailure, subjectRetir
             {done || subjectRetired ? '关闭' : '取消'}
           </Button>
           {!done && (
-            <Button
-              type="submit"
-              form={form}
-              icon="check"
-              className="btn primary"
-              disabled={submitBlocked}
-              reasonDisplay="inline"
-              reason={command.unconfirmed ? '' : submitReason}
+            <CommandAction
+              pending={command.unconfirmed}
+              busy={command.busy}
+              locked={locked}
+              onReplay={() => {
+                setError(null);
+                command.replay();
+              }}
             >
-              {entity ? '保存基础信息' : '确认新增'}
-            </Button>
+              <Button
+                type="submit"
+                form={form}
+                icon="check"
+                className="btn primary"
+                disabled={submitBlocked}
+                reasonDisplay="inline"
+                reason={submitReason}
+              >
+                {entity ? '保存基础信息' : '确认新增'}
+              </Button>
+            </CommandAction>
           )}
         </>
       }
@@ -210,7 +222,7 @@ function BaseEditor({ creating, partRef = '', basis, onReadFailure, subjectRetir
         <ErrorBox error={choices.error} />
         <Feedback command={command} excludePaths={error ? [] : paths} settlement={settlement} />
         {done && <SavedResult settlement={settlement} />}
-        {!done && (
+        {showRefresh && (
           <Button icon="refresh-cw" disabled={locked || subjectRetired} onClick={reload}>
             {WorkbenchTerms.refresh_latest}
           </Button>
@@ -333,15 +345,11 @@ function Preview({
                 : needsAcknowledgement && !acknowledged
                   ? '请先核对明细并勾选确认删除。'
                   : '';
-  const confirmBlocked = command.unconfirmed ? command.busy : command.busy || Boolean(reason);
+  const confirmBlocked = command.busy || Boolean(reason);
   const editLocked = Boolean(command.busy || command.unconfirmed || done || loading || subjectRetired);
   const syncInteractive = !done && !command.unconfirmed && !subjectRetired;
   function confirm() {
-    if (confirmBlocked) return;
-    if (command.unconfirmed) {
-      command.replay();
-      return;
-    }
+    if (command.unconfirmed || confirmBlocked) return;
     if (checkExpired()) return;
     command.submit(
       'batch',
@@ -387,15 +395,22 @@ function Preview({
             {done || subjectRetired ? '关闭' : '取消'}
           </Button>
           {!done && (
-            <Button
-              icon={deleting ? 'trash-2' : 'check'}
-              className={'btn ' + (deleting ? 'danger' : 'primary')}
-              disabled={confirmBlocked}
-              reason={command.unconfirmed ? '' : reason}
-              onClick={confirm}
+            <CommandAction
+              pending={command.unconfirmed}
+              busy={command.busy}
+              locked={Boolean(command.refreshing)}
+              onReplay={command.replay}
             >
-              {action === 'bulk_confirm' ? BULK_LABELS[bulk] : CONFIRM_LABELS[action]}
-            </Button>
+              <Button
+                icon={deleting ? 'trash-2' : 'check'}
+                className={'btn ' + (deleting ? 'danger' : 'primary')}
+                disabled={confirmBlocked}
+                reason={reason}
+                onClick={confirm}
+              >
+                {action === 'bulk_confirm' ? BULK_LABELS[bulk] : CONFIRM_LABELS[action]}
+              </Button>
+            </CommandAction>
           )}
         </>
       }

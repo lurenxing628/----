@@ -19,6 +19,7 @@ _EXTENSION = "workbench_calendar_previews_v1"
 _LOCK = RLock()
 _MAX_PREVIEWS = 32
 _MAX_RETAINED_DAYS = MAX_CALENDAR_RANGE_DAYS * 2
+_EXPIRED_MESSAGE = "预检结果已过期，日历没有修改。请点「重新预检」。"
 
 
 def _store() -> Dict[str, CalendarRangePreview]:
@@ -40,11 +41,11 @@ def retain_preview(preview: CalendarRangePreview, *, replace_ref: Optional[str] 
         ):
             raise WorkbenchCommandRejected(
                 "preview_capacity",
-                "待确认的日历变更太多，这次没有算出变更内容。请先完成或关掉已有的变更，再点「预览变更」。",
+                "待确认的日历变更太多，这次没有算出变更内容。请先完成或关掉已有的变更，再点「预检变更」。",
                 503,
             )
         if preview.preview_ref in store and preview.preview_ref != replace_ref:
-            raise RuntimeError("同一个预览变更编号重复登记，不能替换已有内容。")
+            raise RuntimeError("同一个预检变更编号重复登记，不能替换已有内容。")
         if replace_ref is not None:
             store.pop(replace_ref, None)
         store[preview.preview_ref] = preview
@@ -56,10 +57,10 @@ def resolve_preview(ref: str) -> CalendarRangePreview:
         store = _store()
         preview = store.get(ref)
         if preview is None:
-            raise WorkbenchCommandRejected("stale_write", "预览变更已过期，日历没有修改。请重新点「预览变更」。")
+            raise WorkbenchCommandRejected("stale_write", _EXPIRED_MESSAGE)
         if preview.expires_at <= current_snapshot_time().isoformat(timespec="seconds"):
             del store[ref]
-            raise WorkbenchCommandRejected("stale_write", "预览变更已过期，日历没有修改。请重新点「预览变更」。")
+            raise WorkbenchCommandRejected("stale_write", _EXPIRED_MESSAGE)
         return preview
 
 
@@ -69,10 +70,10 @@ def confirm_preview_live(preview: CalendarRangePreview) -> None:
     with _LOCK:
         store = _store()
         if store.get(ref) is not preview:
-            raise WorkbenchCommandRejected("stale_write", "预览变更已过期，日历没有修改。请重新点「预览变更」。")
+            raise WorkbenchCommandRejected("stale_write", _EXPIRED_MESSAGE)
         if preview.expires_at <= current_snapshot_time().isoformat(timespec="seconds"):
             del store[ref]
-            raise WorkbenchCommandRejected("stale_write", "预览变更已过期，日历没有修改。请重新点「预览变更」。")
+            raise WorkbenchCommandRejected("stale_write", _EXPIRED_MESSAGE)
 
 
 def release_preview(ref: str) -> None:

@@ -2,7 +2,7 @@ import React from './shared/runtime/react.js';
 import C from './PreflightContract.js';
 import { Button, ErrorBox, Rules, Metrics, Reasons, HoldSummary } from './PreflightControls.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
-import { FieldCell, Pager } from './ResourceControls.jsx';
+import { FieldCell, Pager, CommandAction } from './ResourceControls.jsx';
 import PreflightAPI from './PreflightAPI.js';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchPageContext from './WorkbenchPageContext.jsx';
@@ -12,13 +12,6 @@ import RunPresentation from './RunPresentation.js';
 import PreflightBatchPicker from './PreflightBatchPicker.jsx';
 import BatchSplitPanel from './BatchSplitPanel.jsx';
 
-const labels = {
-  eligible: '资料有效',
-  auto_assign_required: '自动分配待补',
-  skipped: '本次跳过',
-  blocked: '缺资料',
-  protected: '已开工保护',
-};
 function resolveContext(initialContext, savedInput, resumed) {
   if (resumed) return savedInput === null ? undefined : savedInput;
   if (Object.keys(initialContext).every((key) => key === 'return_to'))
@@ -53,14 +46,6 @@ function mountState(initialContext, resumed) {
   }
   return contextState(source, undefined);
 }
-const heldTime = (value) => WorkbenchFormat.dateTime(value, { seconds: true, fractions: true });
-const DETAIL_STATUS_FILTERS = [
-  ['all', '全部'],
-  ['blocked', '缺资料'],
-  ['auto_assign_required', '待自动分配'],
-  ['skipped', '跳过'],
-  ['eligible', '有效'],
-];
 function Details({ data }) {
   const [page, setPage] = React.useState(1);
   const [statusFilter, setStatusFilter] = React.useState('all');
@@ -68,11 +53,7 @@ function Details({ data }) {
   const filtered = React.useMemo(() => {
     const keyword = query.trim().toLowerCase();
     return data.tasks.filter((row) => {
-      if (statusFilter === 'blocked') {
-        if (!row.blocked && row.status !== 'blocked') return false;
-      } else if (statusFilter !== 'all' && row.status !== statusFilter) {
-        return false;
-      }
+      if (!C.matchesDetailFilter(row, statusFilter)) return false;
       if (!keyword) return true;
       return (
         (row.batch_id && row.batch_id.toLowerCase().includes(keyword)) ||
@@ -90,7 +71,7 @@ function Details({ data }) {
       <summary>检查明细 · {data.tasks.length} 道</summary>
       <div className="pf-detail-filters" role="region" aria-label="检查明细筛选">
         <div className="pf-detail-chips" role="group" aria-label="按检查结果筛选">
-          {DETAIL_STATUS_FILTERS.map(([key, label]) => (
+          {C.DETAIL_STATUS_FILTERS.map(([key, label]) => (
             <Button
               key={key}
               className={'mini' + (statusFilter === key ? ' primary' : '')}
@@ -139,51 +120,58 @@ function Details({ data }) {
             </tr>
           </thead>
           <tbody>
-            {filtered.slice((currentPage - 1) * 100, currentPage * 100).map((row) => (
-              <tr key={row.operation_code}>
-                <td>{row.batch_id}</td>
-                <td>
-                  {row.sequence} · {row.label}
-                  {row.piece_id ? ' · ' + row.piece_id : ''}
-                </td>
-                <td>
-                  {labels[row.status]}
-                  {row.blocked && row.status !== 'blocked' ? ' · 已阻断' : ''}
-                </td>
-                <td>
-                  {row.issues.map((item, index) => (
-                    <p key={index}>
-                      {item.message}
-                      {item.predecessor_sequence ? ' 前序：' + item.predecessor_sequence : ''}
-                    </p>
-                  ))}
-                  {row.material_ready_date && <p>用料可用日期：{WorkbenchFormat.date(row.material_ready_date)}</p>}
-                  {row.execution.first_actual_start && (
-                    <p>实际开工：{WorkbenchFormat.dateTime(row.execution.first_actual_start)}</p>
-                  )}
-                  {row.execution.confirmed_finish && (
-                    <p>确认完工：{WorkbenchFormat.dateTime(row.execution.confirmed_finish)}</p>
-                  )}
-                  {row.status === 'protected' && (
-                    <p>
-                      剩余数量：{row.execution.remaining_quantity === null ? '未知' : row.execution.remaining_quantity}
-                    </p>
-                  )}
-                  {row.execution_disposition === 'paused' && (
-                    <p data-pf-paused>
-                      已登记暂停，仅排剩余数量{row.slot_quantity != null ? '（' + row.slot_quantity + ' 件）' : ''}
-                      {row.execution_release_at ? ' · 可重排时刻 ' + heldTime(row.execution_release_at) : ''}
-                    </p>
-                  )}
-                  {row.held && (
-                    <p>
-                      {row.held.basis === 'batch_pinned' ? '因批次钉死，保持原安排：' : '因不重排时段，保持原安排：'}
-                      {heldTime(row.held.start)} 至 {heldTime(row.held.end)}
-                    </p>
-                  )}
-                </td>
-              </tr>
-            ))}
+            {filtered.slice((currentPage - 1) * 100, currentPage * 100).map((row) => {
+              const actualRange =
+                row.execution.first_actual_start || row.execution.confirmed_finish
+                  ? WorkbenchFormat.rangeParts(row.execution.first_actual_start, row.execution.confirmed_finish)
+                  : null;
+              const heldRange = row.held ? WorkbenchFormat.rangeParts(row.held.start, row.held.end) : null;
+              return (
+                <tr key={row.operation_code}>
+                  <td>{row.batch_id}</td>
+                  <td>
+                    {row.sequence} · {row.label}
+                    {row.piece_id ? ' · ' + row.piece_id : ''}
+                  </td>
+                  <td>{C.taskStatusLabel(row)}</td>
+                  <td>
+                    {row.issues.map((item, index) => (
+                      <p key={index}>
+                        {item.message}
+                        {item.predecessor_sequence ? ' 前序：' + item.predecessor_sequence : ''}
+                      </p>
+                    ))}
+                    {row.material_ready_date && <p>用料可用日期：{WorkbenchFormat.date(row.material_ready_date)}</p>}
+                    {row.execution.first_actual_start && (
+                      <p title={actualRange.startExact}>实际开工：{actualRange.startText}</p>
+                    )}
+                    {row.execution.confirmed_finish && (
+                      <p title={actualRange.endExact}>确认完工：{actualRange.endText}</p>
+                    )}
+                    {row.status === 'protected' && (
+                      <p>
+                        剩余数量：
+                        {row.execution.remaining_quantity === null ? '未知' : row.execution.remaining_quantity}
+                      </p>
+                    )}
+                    {row.execution_disposition === 'paused' && (
+                      <p data-pf-paused>
+                        已登记暂停，仅排剩余数量{row.slot_quantity != null ? '（' + row.slot_quantity + ' 件）' : ''}
+                        {row.execution_release_at
+                          ? ' · 可重排时刻 ' + WorkbenchFormat.dateTime(row.execution_release_at, { seconds: true })
+                          : ''}
+                      </p>
+                    )}
+                    {heldRange && (
+                      <p>
+                        {row.held.basis === 'batch_pinned' ? '因批次钉死，保持原安排：' : '因不重排时段，保持原安排：'}
+                        <span title={heldRange.title}>{heldRange.text}</span>
+                      </p>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>
@@ -210,9 +198,9 @@ function CapacityOverview({ overview, disabled, onAdoptEndDate }) {
       role="status"
     >
       <div>
-        <strong>名义产能概览：</strong>
+        <strong>产能估算：</strong>
         <span>
-          待排自制约 {overview.required_internal_hours} 小时 · 当前日期范围名义班内供给上限约{' '}
+          待排自制工时约 {overview.required_internal_hours} 小时 · 所选日期内总班表工时约{' '}
           {overview.nominal_window_supply_hours} 小时
         </span>
         {overview.bottleneck_op_type_name && <span> · 瓶颈工种：{overview.bottleneck_op_type_name}</span>}
@@ -475,11 +463,7 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
     return state.input;
   }
   async function runCheck(inputOverride) {
-    if (busy || splitBusy || initial.error) return;
-    if (prefKey.unconfirmed && !inputOverride) {
-      await replayPref();
-      return;
-    }
+    if (busy || splitBusy || initial.error || prefKey.isUnconfirmed()) return;
     await saveThenCheck((signal) =>
       PreflightAPI.savePreferences(inputOverride !== undefined ? inputOverride : currentInput(), signal, prefKey),
     );
@@ -601,14 +585,7 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
     return merged.size;
   }, [chassisRefs, value.batch_refs]);
   const noChassisReason = chassisRefs.length === 0 ? '当前没有在用正式计划批次，无法仅重算在用计划。' : '';
-  const gapTasks = React.useMemo(() => {
-    if (!data) return [];
-    const blockedCodes = new Set();
-    for (const item of data.blockers) {
-      if (item.code === 'operation_blocked') blockedCodes.add(item.operation_code);
-    }
-    return data.tasks.filter((row) => blockedCodes.has(row.operation_code));
-  }, [data]);
+  const gapTasks = React.useMemo(() => (data ? data.tasks.filter(C.isDataGapTask) : []), [data]);
   const unread = defaultWindow === null;
   const inputDisabled = unread || !!initial.error || busy || splitBusy || prefKey.unconfirmed;
   async function inspectMaterials() {
@@ -627,16 +604,7 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
       kind === 'unready'
         ? data.unready_batches
         : kind === 'resources'
-          ? data.tasks.filter((row) =>
-              row.issues.some((item) =>
-                [
-                  'machine_missing',
-                  'operator_missing',
-                  'operator_skill_missing',
-                  'machine_authorization_missing',
-                ].includes(item.code),
-              ),
-            )
+          ? data.tasks.filter(C.isMissingResourceTask)
           : gapTasks.concat(data.no_route_batches);
     const ids = Array.from(new Set(rows.map((row) => row.batch_id)));
     const refs = Array.from(new Set(rows.map((row) => row.batch_ref)));
@@ -669,36 +637,40 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
     ],
     [
       '工时 / 工艺 / 外协',
-      counts ? gapTasks.length + ' 道缺资料，' + counts.no_route_batches + ' 批未生成工艺。' : '尚未检查必填资料。',
+      counts
+        ? gapTasks.length + ' 道缺资料或超范围，' + counts.no_route_batches + ' 批未生成工艺。'
+        : '尚未检查必填资料。',
       'gaps',
       '处理缺项',
     ],
     [
       '班表与产能',
       counts
-        ? '已对通过前置检查的保留安排与在制续占核对停机；全量班表与产能留到计算阶段排入，可到「工作日历」核对。'
-        : '检查排产时会核对保留安排与在制续占停机；全量班表与产能留到计算阶段排入，可到「工作日历」核对。',
+        ? '已对通过前置检查的保留安排与正在加工工序（继续占机）核对停机；全量班表与产能留到计算阶段排入，可到「工作日历」核对。'
+        : '检查排产时会核对保留安排与正在加工工序（继续占机）停机；全量班表与产能留到计算阶段排入，可到「工作日历」核对。',
       null,
       null,
     ],
   ];
   const checkFooter = (
     <div className="pf-footer">
-      <span className="pf-muted">
-        {data
-          ? '排产检查不生成版本、不写入业务或审计数据。'
-          : '点「开始排产检查」检查已选批次和在用计划；不额外选批时直接按在用计划检查。'}
-      </span>
       <div className="pf-tools">
-        <Button
-          icon="search"
-          className={currentStep === 2 ? 'btn primary' : 'btn'}
-          busy={busy}
-          disabled={unread || !!initial.error || splitBusy}
-          onClick={check}
-        >
-          {data ? '重新检查' : '开始排产检查'}
-        </Button>
+        <CommandAction pending={prefKey.unconfirmed} busy={busy} locked={splitBusy} onReplay={replayPref}>
+          <Button
+            icon="search"
+            className={currentStep === 2 ? 'btn primary' : 'btn'}
+            busy={busy}
+            disabled={unread || !!initial.error || splitBusy}
+            onClick={check}
+          >
+            {data ? '重新检查' : '开始排产检查'}
+          </Button>
+        </CommandAction>
+        {prefKey.unconfirmed && !busy && (
+          <Button icon="x" disabled={splitBusy} onClick={abandonPref}>
+            放弃上次未确认保存并修改参数
+          </Button>
+        )}
       </div>
     </div>
   );
@@ -706,7 +678,6 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
     <div className="plana preflight-workspace" data-preflight-workspace>
       <div className="pf-heading">
         <h2 className="wb-page-title">执行排产</h2>
-        <span className="pf-muted wb-page-context">当前生产资料 · 单次排产范围</span>
         {actions && <div className="pf-tools">{actions}</div>}
       </div>
       <section className="pf-scope" aria-label="排产范围">
@@ -883,16 +854,6 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
               <div className="pf-tools">
                 <Button icon="refresh-cw" className="btn primary" onClick={rereadPreferences}>
                   刷新排产偏好
-                </Button>
-              </div>
-            )}
-            {prefKey.unconfirmed && !busy && (
-              <div className="pf-tools">
-                <Button icon="refresh-cw" className="btn primary" onClick={replayPref}>
-                  重试核对上次结果
-                </Button>
-                <Button icon="x" disabled={splitBusy} onClick={abandonPref}>
-                  放弃上次未确认保存并修改参数
                 </Button>
               </div>
             )}

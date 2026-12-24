@@ -30,9 +30,7 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
   const unconfirmed = runKey.unconfirmed;
   const guardOwner = WorkbenchGuards.useDirtyGuard({
     dirty: confirming && (submitting || unconfirmed),
-    message: submitting
-      ? '正在提交排产请求，离开前请等待结果返回。'
-      : '上次排产提交结果尚未确认，离开前请先核对排产记录。',
+    message: submitting ? '正在提交排产，离开前请等待结果返回。' : '上次排产提交结果尚未确认，离开前请先核对排产记录。',
   });
   // 结束上一笔已确定的提交失败；结果未知（未决）时不清，原键与它的错误留给重放。
   const clearRejection = React.useCallback(() => {
@@ -198,8 +196,7 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
     }
   }
   async function submit() {
-    if (locked.current || refreshLock.isRefreshing()) return;
-    if (runKey.isUnconfirmed()) return dispatchRun(runKey.frozen());
+    if (locked.current || refreshLock.isRefreshing() || runKey.isUnconfirmed()) return;
     if (
       previewSession.loading ||
       !confirmationSession.current ||
@@ -236,7 +233,7 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
       : hasBlockers
         ? preflight.blockers[0].message
         : acceptedRunRef
-          ? '本次排产已受理，请查看排产进度或重新排产检查。'
+          ? '本次排产已提交，请查看排产进度或重新排产检查。'
           : inputUsed
             ? '这份检查结果已经开始过排产，请点「重新检查」后再开始下一次。'
             : unavailable;
@@ -245,7 +242,6 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
       <div className="rj-heading">
         <div>
           <h3>候选排产</h3>
-          <p className="rj-muted">选择范围并完成检查后，计算本次候选方案。</p>
         </div>
       </div>
       <div className="rj-actions">
@@ -274,7 +270,7 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
       </div>
       {acceptedRunRef && (
         <div className="rj-notice" role="status">
-          <p>本次排产已受理（排产记录编号：{acceptedRunRef}）。</p>
+          <p>本次排产已提交，正在后台计算。</p>
           <U.Button
             icon="arrow-right"
             className="btn primary"

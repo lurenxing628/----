@@ -29,7 +29,7 @@ function scope(runRef, query) {
   check(['selected_batches', 'full_candidate'].includes(value.resource_view), '请选择资源统计范围。');
   check(
     value.comparison_mode !== 'admission_official' || value.reference_candidate_ref === undefined,
-    '比较方式与比较基准不匹配，请从排产记录重新打开方案对比。',
+    '比较方式与对比基准不匹配，请从排产记录重新打开方案对比。',
   );
   ['selected_candidate_ref', 'reference_candidate_ref'].forEach((key) =>
     check(value[key] === undefined || ref48(value[key]), '方案选择已失效，请重新选择。'),
@@ -334,7 +334,7 @@ const RunDecisionAPI = {
     );
     check(
       file.header('X-Workbench-Run-Ref') === runRef && file.header('X-Workbench-Snapshot-Ref') === snapshotRef,
-      '比较资料已更新，请关闭导出窗口，刷新后重新导出。',
+      '比较资料已更新，请关闭导出弹窗，刷新后重新导出。',
     );
     // 传输层已校验附件、文件名与后缀、格式、魔数与非空；这里只断言本领域业务头。
     const rowCount = file.header('X-Workbench-Row-Count');

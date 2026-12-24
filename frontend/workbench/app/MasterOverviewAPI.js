@@ -44,7 +44,7 @@ async function exportFile(scope, token, signal) {
     !/^(0|[1-9][0-9]*)$/.test(countText) ||
     !Number.isSafeInteger(count)
   )
-    throw failure('导出范围或数据版本对不上，没有开始下载。请刷新后重试。');
+    throw failure('数据已更新，请刷新后重新导出。');
   return { blob: file.blob, filename: file.filename, count };
 }
 const APSMasterOverviewAPI = { list, detail, locate, export: exportFile };

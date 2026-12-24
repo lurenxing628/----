@@ -57,10 +57,10 @@ def _gap(ref, title, issues):
 
 def _receipt_risk(item):
     if item["overdue"]:
-        return {"active": True, "code": "outsourcing_overdue", "message": "外协超过真实登记的计划回厂时点。"}
+        return {"active": True, "code": "outsourcing_overdue", "message": "已超过登记的计划回厂时间。"}
     if item["confirmedState"] == "awaiting_confirmation":
         return {"active": True, "code": "outsourcing_awaiting_confirmation", "message": "外协仍待人工确认。"}
-    return {"active": False, "code": "outsourcing_tracked", "message": "当前登记未发现超时或待确认风险。"}
+    return {"active": False, "code": "outsourcing_tracked", "message": "当前登记未发现超期或待确认风险。"}
 
 
 def _capture_receipt(reader, now, ref, header, latest, sources):

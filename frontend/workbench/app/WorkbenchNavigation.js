@@ -4,12 +4,15 @@ const position = (value) => (typeof value === 'number' && Number.isFinite(value)
 const bootInstanceId = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
 let nextEntryUid = 0;
 
-const check = checker('页面地址里的定位信息无效，没有自动改成别的记录或范围。请从侧栏重新打开。');
+const check = checker('页面地址里的定位信息无效，请从侧栏重新打开。');
 // 浏览器里记住的页面状态（history.state 与侧栏记忆）是跨请求存储，读到旧形状或不支持的键一律按定位无效处理。
 const restorable = checker('定位信息无效，请从侧栏重新打开。');
-// 侧栏记忆：点左侧导航栏回到的页面状态，按页面存 { context, auxiliary, scroll? }。放在当前标签页的 sessionStorage：
-// 各标签页互不影响、不随浏览器后退倒退、F5 后仍在。当前历史条目（F5、前进后退、页内返回）另在 history.state.workbench。
+// 侧栏记忆：点左侧导航栏回到的页面状态，按页面存 { context, auxiliary, scroll? }。放在当前标签页的 sessionStorage，
+// 同时在模块级保留单标签页内存镜像与按条目 owner 隔离的有效辅助状态缓存：写满抛错后切页返回不回退旧态。
+// 当前历史条目（F5、前进后退、页内返回）另在 history.state.workbench。
 const SIDEBAR_KEY = 'aps.workbench.sidebarPages.v1';
+let memorySidebarPages = null;
+const memoryAuxiliaryByOwner = new Map();
 
 // 受控导航声明（boot.navigation_rules，后端 navigation_metadata.NAVIGATION_RULES 下发）的前端唯一解释器；
 // 后端 navigation_boot._restore 解释同一份声明。规则说明见声明处。
@@ -232,13 +235,46 @@ function helpUrl(boot, page) {
   return url.pathname + url.search + url.hash;
 }
 
-// history.state 里工作台条目以外的键（例如试调采用记录的查看状态）随侧栏记忆一起恢复。
+// history.state 里工作台条目以外的键（例如试调采用记录的查看状态）随侧栏记忆一起恢复；
+// 按条目 owner 隔离保存有效辅助状态，避免 history.replaceState 抛错后切页返回丢失最新状态。
 function auxiliary(state) {
   const result = {};
+  if (!object(state)) return result;
   Object.keys(state).forEach((key) => {
     if (key !== 'workbench') result[key] = state[key];
   });
   return result;
+}
+function auxiliaryOwnerOf(entry) {
+  return entry && Number.isSafeInteger(entry.uid) && entry.uid > 0 ? entry.boot_id + ':' + entry.uid : 'root';
+}
+function currentAuxiliaryOwner() {
+  const state = typeof history !== 'undefined' ? history.state : null;
+  return auxiliaryOwnerOf(state && state.workbench);
+}
+function effectiveAuxiliary(entry) {
+  const id = entry ? auxiliaryOwnerOf(entry) : currentAuxiliaryOwner();
+  const fromHistory = auxiliary(typeof history !== 'undefined' ? history.state : null);
+  const cached = memoryAuxiliaryByOwner.get(id);
+  return cached ? { ...fromHistory, ...cached } : fromHistory;
+}
+function readAuxiliary(key) {
+  if (key === 'workbench') return undefined;
+  const id = currentAuxiliaryOwner();
+  const cached = memoryAuxiliaryByOwner.get(id);
+  if (cached && own(cached, key)) return cached[key];
+  const state = typeof history !== 'undefined' ? history.state : null;
+  return object(state) && own(state, key) ? state[key] : undefined;
+}
+function writeAuxiliary(key, value) {
+  if (key === 'workbench') return;
+  const id = currentAuxiliaryOwner();
+  const next = { ...effectiveAuxiliary(), [key]: value };
+  memoryAuxiliaryByOwner.set(id, next);
+  try {
+    const currentState = typeof history !== 'undefined' && object(history.state) ? history.state : {};
+    history.replaceState({ ...currentState, ...next }, '', location.href);
+  } catch (_) {}
 }
 
 // Inner panes (plan catalog, gantt board, inspector, projection tables) scroll inside .main-content and are
@@ -289,15 +325,39 @@ function sidebarSlot(view) {
   return PLAN_CENTER.includes(view) ? 'analysis' : view;
 }
 
-function sidebarPages() {
-  const raw = sessionStorage.getItem(SIDEBAR_KEY);
+function loadSidebarPagesFromStorage() {
+  let raw;
+  try {
+    raw = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(SIDEBAR_KEY) : null;
+  } catch (_) {
+    return {};
+  }
   if (raw === null) return {};
-  const pages = JSON.parse(raw);
-  Object.keys(pages).forEach((slot) => {
-    const saved = pages[slot];
-    if (object(saved) && own(saved, 'scroll')) pages[slot] = { ...saved, scroll: normalizedScroll(saved.scroll) };
-  });
-  return pages;
+  try {
+    const pages = JSON.parse(raw);
+    if (!object(pages)) return {};
+    Object.keys(pages).forEach((slot) => {
+      const saved = pages[slot];
+      if (object(saved) && own(saved, 'scroll')) pages[slot] = { ...saved, scroll: normalizedScroll(saved.scroll) };
+    });
+    return pages;
+  } catch (_) {
+    return {};
+  }
+}
+
+function sidebarPages() {
+  if (memorySidebarPages === null) {
+    memorySidebarPages = loadSidebarPagesFromStorage();
+  }
+  return { ...memorySidebarPages };
+}
+
+function writeSidebarPages(pages) {
+  memorySidebarPages = { ...pages };
+  try {
+    if (typeof sessionStorage !== 'undefined') sessionStorage.setItem(SIDEBAR_KEY, JSON.stringify(memorySidebarPages));
+  } catch (_) {}
 }
 
 // 条目身份（同一条目跨 F5 不变）：侧栏记忆记下由哪个条目发布。最初进入的条目没有 uid，不参与这项比对。
@@ -315,7 +375,7 @@ function writeEntry(boot, page, update) {
   const current = read(boot);
   check(current.view === page.view && current.key === page.key);
   const entry = update(current);
-  history.replaceState({ ...history.state, workbench: entry }, '', location.href);
+  history.replaceState({ ...effectiveAuxiliary(entry), workbench: entry }, '', location.href);
   return entry;
 }
 // entry 是调用方刚构造的新条目：unlock 为真时就地去掉它的侧栏锁。
@@ -339,7 +399,7 @@ function followSidebarScroll(entry) {
   )
     return;
   pages[slot] = { ...saved, scroll: entry.scroll };
-  sessionStorage.setItem(SIDEBAR_KEY, JSON.stringify(pages));
+  writeSidebarPages(pages);
 }
 
 // 写当前历史条目（F5、前进后退、页内返回读它）：captured 是页面记下的滚动位置，省略时取当前视口；context 省略时沿用条目已存的上下文；
@@ -371,7 +431,7 @@ function lockSidebar(page, captured) {
     ...(captured.scroll === undefined ? {} : { scroll: captured.scroll }),
     sidebar_locked: true,
   };
-  history.replaceState({ ...history.state, workbench: entry }, '', location.href);
+  history.replaceState({ ...effectiveAuxiliary(entry), workbench: entry }, '', location.href);
   return entry;
 }
 
@@ -386,11 +446,11 @@ function publishSidebar(boot, entry) {
   pages[sidebarSlot(entry.view)] = {
     view: entry.view,
     context: projection.kept,
-    auxiliary: auxiliary(history.state),
+    auxiliary: effectiveAuxiliary(entry),
     owner: owner(entry),
     ...(projection.entry ? {} : { scroll: entry.scroll }),
   };
-  sessionStorage.setItem(SIDEBAR_KEY, JSON.stringify(pages));
+  writeSidebarPages(pages);
 }
 
 // 离开页的严格祖先链（从它的 return_to 起，不含它自己）里有没有 target 页的这一页面状态：带上下文回到其中任何一层都是页内返回
@@ -667,6 +727,8 @@ const WorkbenchNavigation = {
   origin,
   same,
   owner,
+  readAuxiliary,
+  writeAuxiliary,
   guardHistory,
   scrollMemory,
   captureScroll,
@@ -693,6 +755,8 @@ export {
   origin,
   same,
   owner,
+  readAuxiliary,
+  writeAuxiliary,
   guardHistory,
   scrollMemory,
   captureScroll,

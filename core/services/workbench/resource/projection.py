@@ -16,6 +16,20 @@ def resource_state_referenced(kind: str, state: Mapping[str, Any]) -> bool:
     return any(state["dependencies"].values())
 
 
+_REFERENCED_DELETE_MESSAGES = {
+    "op_type": "这个工种还被工序、设备、人员或供应商用到，不能删除。请先解除相关关联后再删除。",
+    "machine": "这台设备还被工序、权限、班表或历史报工用到，不能删除；如不再使用请改为「停用」。",
+    "operator": "这位人员还被权限、班表或历史报工用到，不能删除；如不再使用请改为「停用」。",
+    "supplier": "这家供应商还被工序或外协组用到，不能删除；如不再使用请改为「停用」。",
+    "machine_group": "还有设备在用这个设备组，不能删除。请先把这些设备移出后再删除。",
+    "shift_profile": "还有人员在用这个班次，不能删除。请先解除人员班次关联后再删除。",
+}
+
+
+def referenced_delete_message(kind: str) -> str:
+    return _REFERENCED_DELETE_MESSAGES[kind]
+
+
 def resource_action_policy(
     kind: str, state: Mapping[str, Any]
 ) -> Tuple[List[str], Dict[str, bool], List[Dict[str, str]]]:
@@ -29,7 +43,7 @@ def resource_action_policy(
             {
                 "action": delete_action,
                 "code": "constraint_conflict",
-                "message": "这条记录还被其他资料用到，不能删除。请先处理用到它的资料，再删除。",
+                "message": referenced_delete_message(kind),
             }
         ]
         if referenced

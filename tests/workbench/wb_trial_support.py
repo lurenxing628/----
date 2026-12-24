@@ -444,27 +444,33 @@ def exported_history_references(headers, rows):
         kind = row[cols["记录类型"]]
         if kind == "指标值":
             continue
-        assert kind in ("范围引用", "指标覆盖引用")
-        metric = row[cols["指标键"]] or None
-        assert (metric is None) == (kind == "范围引用")
-        groups.setdefault((row[cols["历史条目编号"]], metric, row[cols["引用字段"]]), []).append(row)
+        assert kind in ("范围成员", "指标覆盖成员")
+        metric = row[cols["指标标识"]] or None
+        assert (metric is None) == (kind == "范围成员")
+        groups.setdefault((row[cols["历史记录编号"]], metric, row[cols["成员项"]]), []).append(row)
     result = {}
     for key, members in groups.items():
-        vt, cnt = members[0][cols["引用原值类型"]], members[0][cols["引用数量"]]
-        if vt == "null":
-            assert len(members) == 1 and cnt in (None, "")
+        cnt = members[0][cols["成员数量"]]
+        member_name = members[0][cols["成员名称"]]
+        member_kind = members[0][cols["成员类别"]]
+        assert member_name and member_kind
+        is_null = cnt in (None, "")
+        if is_null:
+            assert len(members) == 1
             result[key] = None
         else:
-            assert vt == "array" and len(members) == max(1, int(cnt))
+            expected_count = int(cnt)
+            assert expected_count >= 0 and len(members) == max(1, expected_count)
             result[key] = []
         for pos, row in enumerate(members, 1):
-            ref, order = row[cols["引用永久编号"]], row[cols["引用顺序"]]
-            assert row[cols["引用原值类型"]] == vt and row[cols["引用数量"]] == cnt
-            if vt == "null" or int(cnt) == 0:
+            ref, order = row[cols["成员编号"]], row[cols["成员顺序"]]
+            assert row[cols["成员数量"]] == cnt
+            assert row[cols["成员名称"]] == member_name and row[cols["成员类别"]] == member_kind
+            if is_null or int(cnt) == 0:
                 assert ref in (None, "") and order in (None, "")
             else:
-                assert int(order) == pos
-                result[key].append(ref[1:] if ref.startswith("'") else ref)
+                assert int(order) == pos and ref not in (None, "")
+                result[key].append(ref[1:] if isinstance(ref, str) and ref.startswith("'") else ref)
     return result
 
 

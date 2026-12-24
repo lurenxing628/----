@@ -290,7 +290,7 @@ def _explain_segments(operations, segments):
         if row["sequence"] in merged:
             sequences, total_us = merged[row["sequence"]]
             row["basis"] += (
-                "保存后将归入外协段 "
+                "保存后将归入合并外协组 "
                 + str(sequences[0])
                 + " 至 "
                 + str(sequences[-1])
@@ -410,7 +410,7 @@ def _retain(row, old, facts, discarded):
         merged = cast(Row, group)
         row["external_days"] = merged["total_days"]
         row["basis"] += (
-            "按外协段 "
+            "按合并外协组 "
             + str(merged["start_sequence"])
             + " 至 "
             + str(merged["end_sequence"])
@@ -419,7 +419,7 @@ def _retain(row, old, facts, discarded):
     else:
         row["external_days"] = days
         if group_id in discarded:
-            row["basis"] += "本次会解除原外协段，保存后按本序周期计算，请核对显示值。"
+            row["basis"] += "本次会解除原合并外协组，保存后按本序周期计算，请核对显示值。"
 
 
 def apply_route_plan(conn, part_no, plan: RoutePlan, *, part_fields: Row) -> bool:

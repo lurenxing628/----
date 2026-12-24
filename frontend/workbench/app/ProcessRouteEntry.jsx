@@ -7,7 +7,7 @@ import { rejectSent } from './shared/session/command-session.js';
 import { usePublishedPreview } from './shared/session/preview-session.js';
 import E from './ProcessStageEditor.jsx';
 import D from './ProcessRouteDraft.js';
-import { Button, Modal, ErrorBox, Issues } from './ResourceControls.jsx';
+import { Button, CommandAction, Modal, ErrorBox, Issues } from './ResourceControls.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import { Feedback } from './ResourceForms.jsx';
@@ -28,8 +28,8 @@ function Preview({ result }) {
       <h3>路线预检</h3>
       <Issues issues={result.warnings} />
       <p role="status">
-        {d.can_confirm_route ? '输入有效，尚未保存。' : '输入存在待处理问题，尚未保存。'} 工序 {d.counts.operations} ·
-        已识别 {d.counts.recognized} · 未识别 {d.counts.unknown}
+        {d.can_confirm_route ? '路线检查通过。' : '路线存在待处理问题。'} 工序 {d.counts.operations} · 已识别{' '}
+        {d.counts.recognized} · 未识别 {d.counts.unknown}
       </p>
       {pendingItems.length > 0 && (
         <div className="match-note is-block" role="status" data-process-pending-choices>
@@ -516,7 +516,14 @@ function ProcessRouteEntry({
     );
   }
   const affected = published ? published.response.data.affected_groups : [];
-  const retiredReason = retired ? '当前零件已删除或不存在，请关闭窗口。' : '';
+  const retiredReason = retired ? '当前零件已删除或不存在，请关闭弹窗。' : '';
+  const showRefresh =
+    !done &&
+    !retired &&
+    (Boolean(reloadingPart) ||
+      loadFailed ||
+      Boolean(shownError) ||
+      (review ? !basis.usable(review.meta.snapshot_ref) : stale || command.stale));
   const preflightReason =
     retiredReason ||
     (busy
@@ -552,11 +559,7 @@ function ProcessRouteEntry({
     await command.replay();
   }
   async function save() {
-    if (command.unconfirmed && !blocked && !busy) {
-      await replayRoute();
-      return;
-    }
-    if (blocked || retired || busy || saveReason) return;
+    if (command.unconfirmed || blocked || retired || busy || saveReason) return;
     setLocalError(null);
     preview.clearError();
     await command.submit('process', 'route_confirm', entity.ref, published.response.data.write_context, {
@@ -587,15 +590,22 @@ function ProcessRouteEntry({
             >
               预检路线
             </Button>
-            <Button
-              icon="check"
-              className="btn primary"
-              disabled={blocked || busy || (!command.unconfirmed && retired)}
-              reason={command.unconfirmed ? '' : saveReason}
-              onClick={save}
+            <CommandAction
+              pending={active && command.unconfirmed}
+              busy={command.busy}
+              locked={blocked || busy}
+              onReplay={replayRoute}
             >
-              保存路线
-            </Button>
+              <Button
+                icon="check"
+                className="btn primary"
+                disabled={blocked || busy || retired}
+                reason={saveReason}
+                onClick={save}
+              >
+                保存路线
+              </Button>
+            </CommandAction>
           </>
         }
       >
@@ -749,9 +759,11 @@ function ProcessRouteEntry({
               重试预检
             </Button>
           )}
-          <Button icon="refresh-cw" disabled={blocked || retired || busy} onClick={reloadDetail}>
-            {WorkbenchTerms.refresh_latest}
-          </Button>
+          {showRefresh && (
+            <Button icon="refresh-cw" disabled={blocked || retired || busy} onClick={reloadDetail}>
+              {WorkbenchTerms.refresh_latest}
+            </Button>
+          )}
           {review && !retired && (
             <E.Review
               before={context.data}
@@ -804,7 +816,7 @@ function ProcessRouteEntry({
               disabled={editLocked || busy}
             />
           )}
-          <Feedback command={command} onReplay={replayRoute} settlement={settlement} />
+          <Feedback command={command} settlement={settlement} />
           {done && <SavedResult settlement={settlement} subject="工艺详情" disabled={closeLocked} />}
         </div>
       </Modal>

@@ -4,7 +4,11 @@ from typing import Any
 
 from .candidate_tasks import operation_labels
 from .operation_effort_evidence import archived_standard_effort
-from .preparation_projection import operation_allocation, project_operation_effort
+from .preparation_projection import (
+    operation_allocation,
+    project_operation_effort,
+    resolve_external_group_label,
+)
 
 
 def admission_standard_efforts(facts, operation_refs):
@@ -32,6 +36,7 @@ def project_decision_preparation_row(
     deferred_refs,
     official,
     standards: Any,
+    external_group_labels,
     closed_out: bool = False,
 ):
     """Project one operation's actual allocation from its one arranged task (or None), keeping official and admission
@@ -61,12 +66,33 @@ def project_decision_preparation_row(
             else None
         )
         execution = facts.execution.get(operation_ref)
+        external_group_label = (
+            None
+            if original is None or external_group_labels is None
+            else resolve_external_group_label(
+                external_group_labels,
+                batch_id=original["batch_id"],
+                group_ref=original["effort"]["external_group_id"],
+                piece_id=original["piece_id"],
+            )
+        )
     else:
         runtime = operation_efforts.get(operation_ref)
         standard = standards[operation_ref]
         evidence_source = {"kind": "run", "run_ref": run_ref}
-        original_source = runtime["source"] if runtime is not None else facts.operation(operation_ref)["source"]
+        op = facts.operation(operation_ref)
+        original_source = runtime["source"] if runtime is not None else op["source"]
         execution = facts.execution[operation_ref]
+        external_group_label = (
+            None
+            if external_group_labels is None
+            else resolve_external_group_label(
+                external_group_labels,
+                batch_id=op["batch_id"],
+                group_ref=None if runtime is None else runtime["external_group_id"],
+                piece_id=op["piece_id"],
+            )
+        )
     row = project_operation_effort(
         runtime,
         standard,
@@ -82,6 +108,7 @@ def project_decision_preparation_row(
         source=original_source,
         execution=execution,
         evidence_source=evidence_source,
+        external_group_label=external_group_label,
     )
     row.update(operation_ref=operation_ref, arranged=task is not None)
     return row
@@ -117,6 +144,7 @@ def project_decision_preparation_rows(
             deferred_refs=deferred,
             official=official,
             standards=standards,
+            external_group_labels=None,
             closed_out=ref in closed_out,
         )
         for ref in refs

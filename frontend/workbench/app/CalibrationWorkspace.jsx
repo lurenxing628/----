@@ -391,7 +391,7 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
           </p>
         )}
         {data && (
-          <div className="ca-metrics" role="group" aria-label="校准底集概览">
+          <div className="ca-metrics" role="group" aria-label="校准概览">
             {[
               {
                 key: 'total',
@@ -463,33 +463,6 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
             ))}
           <div className="ca-tools">
             <h3>校准明细{data ? '（' + data.page.total + ' 项）' : ''}</h3>
-            <label>
-              排序
-              <select
-                aria-label="排序列"
-                disabled={disabled}
-                value={input.sort}
-                onChange={(event) => change({ sort: event.target.value })}
-              >
-                {Object.entries(A.sorts).map(([value, label]) => (
-                  <option key={value} value={value}>
-                    {label}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label>
-              顺序
-              <select
-                aria-label="排序方向"
-                disabled={disabled}
-                value={input.direction}
-                onChange={(event) => change({ direction: event.target.value })}
-              >
-                <option value="asc">升序</option>
-                <option value="desc">降序</option>
-              </select>
-            </label>
             <div className="ca-actions ca-actions-end">
               <label>
                 格式

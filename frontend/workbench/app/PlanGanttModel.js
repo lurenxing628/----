@@ -1,5 +1,4 @@
 import WorkbenchFormat from './WorkbenchFormat.js';
-import { quantityReasons } from './FieldContract.js';
 import PointContract from './PointContract.js';
 import PointGanttModel, { instant } from './PointGanttModel.js';
 import SegmentLaneModel from './SegmentLaneModel.js';
@@ -7,11 +6,10 @@ import ArrangementExecutor from './ArrangementExecutor.js';
 
 // Axis labels only. Business task/scope strings bypass Date so all six fractional digits remain intact.
 const wire = (value) => new Date(value).toISOString().slice(0, 19);
-const timeLabel = (value) => WorkbenchFormat.dateTime(value, { seconds: true, fractions: true });
+const timeLabel = (value) => WorkbenchFormat.dateTime(value);
 const number = (value) => WorkbenchFormat.number(value, { digits: 2 });
 const count = (value) => WorkbenchFormat.number(value, { digits: 0 });
-const quantityLabel = (value, reason) =>
-  value === null ? quantityReasons[reason] || '未知' : typeof value === 'string' ? value : number(value);
+const quantityLabel = (value) => (value === null ? '未知' : typeof value === 'string' ? value : number(value));
 const pieceLabel = (task) => (task.piece_id === null ? '共同工序' : '分件 ' + task.piece_id);
 const kindLabels = { machine: '设备', operator: '人员', batch: '批次' };
 function scopeWindow(data) {
@@ -19,8 +17,8 @@ function scopeWindow(data) {
   const includesPlanEnd = data.scope.range_start === null && data.plan_span.end_inclusive === true;
   const caption =
     includesPlanEnd && data.plan_span.start === data.plan_span.end
-      ? `计划时刻：${range.startExact}`
-      : `计划时间范围：${range.title}（${includesPlanEnd ? '包含末端零工时工序' : '不含结束时刻'}）`;
+      ? `计划时间：${range.startText}`
+      : `计划时间范围：${range.startText} 至 ${range.endText}`;
   return { caption, text: range.text };
 }
 function scopeCaption(data) {
@@ -618,15 +616,12 @@ function taskTitle(task, segIndex, conflict, critical = false) {
     (critical ? '关键工序 · ' : '') + task.batch_id + ' · ' + task.sequence + ' ' + task.process_label,
     pieceLabel(task),
     '本工序目标量：' + quantityLabel(task.quantity) + ' · 计划来源整批量：' + quantityLabel(task.batch_quantity),
-    task.quantity_reason ? quantityReasons[task.quantity_reason] : null,
     PointContract.isPoint(task) ? '零工时工序 · 0 小时 · 不占设备人员' : null,
     seg
       ? SegmentLaneModel.segmentOrdinal(segIndex, task.occupied_segments.length, seg) +
-        timeLabel(seg.start) +
-        ' 至 ' +
-        timeLabel(seg.end)
-      : timeLabel(task.start) + ' 至 ' + timeLabel(task.end),
-    seg ? '整道工序：' + timeLabel(task.start) + ' 至 ' + timeLabel(task.end) : null,
+        WorkbenchFormat.rangeParts(seg.start, seg.end).text
+      : WorkbenchFormat.rangeParts(task.start, task.end).text,
+    seg ? '整道工序：' + WorkbenchFormat.rangeParts(task.start, task.end).text : null,
     executorText(task, resource('machine') + ' / ' + resource('operator')),
     conflict ? '资源时间冲突（安排重叠）' : null,
   ]
@@ -662,7 +657,6 @@ const PlanGanttModel = {
   count,
   quantityLabel,
   pieceLabel,
-  quantityReasons,
   resourceSearchText,
   barLabel,
   executorText,
@@ -696,7 +690,6 @@ export {
   count,
   quantityLabel,
   pieceLabel,
-  quantityReasons,
   resourceSearchText,
   barLabel,
   executorText,

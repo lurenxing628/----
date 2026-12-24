@@ -41,7 +41,7 @@ from tests.workbench.wb_trial_support import trial_create as create
 from tests.workbench.wb_web_api_support import delete_batch, withdraw_batch
 
 DAY = "2026-09-09"
-_SNAPSHOT_COLUMNS = ("数据版本", "读取时间")
+_SNAPSHOT_COLUMNS = ("读取时间",)
 _NOOP_BIND = lambda scope, state: state  # noqa: E731
 
 
@@ -155,7 +155,7 @@ def test_published_version_reads_only_its_own_archive_after_batch_changes(candid
     )
     assert published["delivery"]["basis"]["operation_scope"] == "published_version_operations"
     assert published["narrow_node_count"] == published["narrow_graph_nodes"] > 0
-    assert {row["批次编号"] for row in published["export"]} == {"'B1", "'B2"}
+    assert {row["批次编号"] for row in published["export"]} == {"B1", "B2"}
 
     _mutate_b1(case, change)
     if change == "recreated":

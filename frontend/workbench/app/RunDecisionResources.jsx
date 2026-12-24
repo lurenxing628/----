@@ -44,7 +44,7 @@ const sorts = [
   ['after_peak_utilization', '当前单日最高占用比例'],
   ['after_utilization', '当前班表内占用比例'],
   ['utilization_delta', '占用比例增幅'],
-  ['after_demand_hours', '当前逐工序占用合计'],
+  ['after_demand_hours', '当前班内工序总工时'],
   ['after_available_hours', '当前可排总时长'],
   ['label', '资源名称'],
 ];
@@ -52,8 +52,8 @@ const pressureFilters = [
   ['all', '全部资源'],
   ['high_pressure', '高负荷'],
   ['demand_overload', '需求超载'],
-  ['off_shift_actual_work', '非工作时段实绩'],
-  ['zero_capacity_reservation', '零容量时段预约'],
+  ['off_shift_actual_work', '非工作时段报工'],
+  ['zero_capacity_reservation', '排在非工作时段'],
   ['conflicts', '班表内冲突'],
   ['unknown', '班表待确认'],
 ];
@@ -111,12 +111,12 @@ function Pair({ row, field, absent }) {
   return (
     <>
       <Metric value={row.after} field={field} />
-      <small>基准 {absent && field !== 'available_hours' ? '缺失' : metricText(row.before, field)}</small>
+      <small>对比基准 {absent && field !== 'available_hours' ? '无' : metricText(row.before, field)}</small>
       <small>{differenceText(row, field)}</small>
     </>
   );
 }
-const filterSideLabels = { before: '基准命中', after: '当前命中' };
+const filterSideLabels = { before: '对比基准命中', after: '所选方案命中' };
 function hasFlags(value) {
   return Boolean(
     value &&
@@ -139,8 +139,8 @@ function Flags({ value, kind, definitions, sideLabel, side }) {
         </span>
       )}
       {value.demand_overload === true && <span className="rd-badge rres-pressure">需求超载</span>}
-      {value.off_shift_actual_work === true && <span className="rd-badge rres-zero">非工作时段实绩</span>}
-      {value.zero_capacity_reservation === true && <span className="rd-badge rres-zero">零容量时段预约</span>}
+      {value.off_shift_actual_work === true && <span className="rd-badge rres-zero">非工作时段报工</span>}
+      {value.zero_capacity_reservation === true && <span className="rd-badge rres-zero">排在非工作时段</span>}
       {value.conflict === true && <span className="rd-badge rres-conflict">班表内安排冲突</span>}
       {value.unknown_days > 0 && <span className="rd-badge">班表待确认 {value.unknown_days} 天</span>}
     </div>
@@ -168,10 +168,10 @@ function SideFlags({ before, after, kind, definitions, absent, matchedSides }) {
           kind={kind}
           definitions={definitions}
           side="after"
-          sideLabel={showBefore ? '当前' : undefined}
+          sideLabel={showBefore ? '所选方案' : undefined}
         />
       )}
-      {showBefore && <Flags value={before} kind={kind} definitions={definitions} side="before" sideLabel="基准" />}
+      {showBefore && <Flags value={before} kind={kind} definitions={definitions} side="before" sideLabel="对比基准" />}
     </div>
   );
 }
@@ -198,8 +198,8 @@ function Summary({ data, definitions }) {
           </thead>
           <tbody>
             {[
-              ['before', '比较基准'],
-              ['after', '当前方案'],
+              ['before', '对比基准'],
+              ['after', '所选方案'],
             ].map(([side, label]) => {
               const value = data.summary[side],
                 absent = side === 'before' && data.baseline.state !== 'available';
@@ -209,7 +209,7 @@ function Summary({ data, definitions }) {
                     {label}
                     <small>
                       {absent
-                        ? '比较基准缺失'
+                        ? '无对比方案'
                         : '已安排 ' +
                           scalar(value.used_resource_count) +
                           ' / 涉及 ' +
@@ -220,7 +220,7 @@ function Summary({ data, definitions }) {
                   </th>
                   {fields.map((field) => (
                     <td key={field}>
-                      {absent && field !== 'available_hours' ? '比较基准缺失' : <Metric value={value} field={field} />}
+                      {absent && field !== 'available_hours' ? '无对比方案' : <Metric value={value} field={field} />}
                       {side === 'after' && <small>{differenceText(data.summary, field)}</small>}
                     </td>
                   ))}
@@ -279,8 +279,8 @@ function Calculation({ data }) {
           </thead>
           <tbody>
             {[
-              ['before', '比较基准'],
-              ['after', '当前方案'],
+              ['before', '对比基准'],
+              ['after', '所选方案'],
             ].map(([side, label]) => {
               const value = data.summary[side],
                 absent = side === 'before' && data.baseline.state !== 'available';
@@ -289,7 +289,7 @@ function Calculation({ data }) {
                   <th scope="row">{label}</th>
                   {fields.map((field) => (
                     <td key={field}>
-                      {absent ? '比较基准缺失' : <Metric value={value} field={field} />}
+                      {absent ? '无对比方案' : <Metric value={value} field={field} />}
                       {side === 'after' && <small>{differenceText(data.summary, field)}</small>}
                     </td>
                   ))}
@@ -303,16 +303,14 @@ function Calculation({ data }) {
         </table>
       </div>
       <p>
-        可排总时长来自保存的资源班表（人员按所设同时看机上限折算机位总时长），未乘效率。班表内已占时间在同时看机上限内按实际并行机位计入，超过上限且含计划安排的部分另计排程冲突（纯历史实绩并行不计排程冲突）；逐工序占用合计分别计算各道工序。两项除以可排总时长得到占用比例和需求比例，需求比例可超过
-        100%。高负荷用于关注资源使用情况，需求超载与资源冲突分别核对。
+        可排总时长按保存的班表计算（人员按同时看机上限折算机位总时长）。班表内已占时间只统计工作时段内的占用，超出上限的计划安排另计冲突；工序总工时按各道工序累加。两项分别除以可排总时长得到班表内占用比例与工序合计占用比例。
       </p>
       <p>
         本明细的高负荷关注线为 ≥{F.percent(data.filters.pressure_threshold)}
-        。统计范围详细统计按单日班表内占用达到关注线的资源计一次；热力图按当前时间粒度展开，周保留高负荷天数。资源均衡度（CV）使用固定集合全部正容量资源，并按可排总时长加权，正容量空闲资源以
-        0 参与。
+        ；负荷不均度数值越小，代表各设备或人员的忙闲越均匀。
       </p>
       <p>
-        安排跨度跨非工作时段的部分单列在详情：既有计划安排的保留跨度（可包含正常跨夜暂停），也有已保存的班外现场实绩。非工作时段不计班表内加工占用，实际班外加工以保存的现场工作片段为依据。统计范围占用比例按占用工时之和除以可排工时之和计算，热力图分页只改变当前显示时段。
+        非工作时段时长单列在详情中（含跨夜保留安排与已保存的班外现场报工），不计入班表内占用。热力图分页只改变当前显示时段。
       </p>
     </details>
   );
@@ -322,8 +320,8 @@ function Coverage({ data }) {
     <details className="rres-coverage">
       <summary>正式安排对照与未安排工序</summary>
       {[
-        ['before', '基准'],
-        ['after', '当前方案'],
+        ['before', '对比基准'],
+        ['after', '所选方案'],
       ].map(([side, label]) => {
         const value = data.coverage[side],
           missing = T.missing_arrangements(value.unplanned_operation_count, value.deferred_operation_count);
@@ -389,7 +387,7 @@ function ResourceTable({ data, definitions, onFocus, onDrill }) {
   return (
     <div className="rc-table wb-table-frame rres-table-frame" data-sticky-head data-sticky-actions>
       <table className="wb-table rres-resource-table" aria-label="逐项资源影响">
-        <caption className="wb-visually-hidden">当前方案、比较基准及差值，范围沿用上方时间选择</caption>
+        <caption className="wb-visually-hidden">所选方案、对比基准及差值，范围沿用上方时间选择</caption>
         <thead>
           <tr>
             <th scope="col" className="wb-col-key">
@@ -584,7 +582,7 @@ function DayFacts({ value, label, row, onDrill }) {
                 {item.batch_label} · {item.process_label}
                 <small title={range.title}>{range.text}</small>
                 <small>
-                  本时段保留跨度 {scalar(item.span_hours)} 小时 · 班内占用 {scalar(item.occupied_hours)} 小时
+                  本时段保留时长 {scalar(item.span_hours)} 小时 · 班内占用 {scalar(item.occupied_hours)} 小时
                 </small>
               </div>
             );
@@ -650,7 +648,6 @@ function Days({ result, live, query, definitions, onQuery, onRefresh, onClose, o
           </thead>
           <tbody>
             {data.items.map((day) => {
-              const dayRange = F.rangeWithTitle(day.start, day.end);
               return (
                 <tr
                   key={day.date}
@@ -659,11 +656,6 @@ function Days({ result, live, query, definitions, onQuery, onRefresh, onClose, o
                 >
                   <td className="wb-col-key">
                     <strong>{F.date(day.date)}</strong>
-                    <details className="rres-day-facts">
-                      <summary>计算时段</summary>
-                      <span title={dayRange.title}>{dayRange.text}</span>
-                      <small>包含开始时间，结束时间不包含在内。</small>
-                    </details>
                   </td>
                   {fields.map((field) => (
                     <td key={field}>
@@ -692,8 +684,8 @@ function Days({ result, live, query, definitions, onQuery, onRefresh, onClose, o
                       definitions={definitions}
                       absent={data.baseline.state !== 'available'}
                     />
-                    <DayFacts value={day.after} label="当前方案" onDrill={onDrill} />
-                    <DayFacts value={day.before} label="基准" onDrill={onDrill} />
+                    <DayFacts value={day.after} label="所选方案" onDrill={onDrill} />
+                    <DayFacts value={day.before} label="对比基准" onDrill={onDrill} />
                   </td>
                   <td className="wb-col-actions">
                     <Locate row={day} onDrill={onDrill} />
@@ -802,7 +794,7 @@ function SelectedWindow({
           </strong>
         </div>
         <div>
-          对照已占 · {data.baseline.label || '比较基准'}
+          对照已占 · {data.baseline.label || '对比基准'}
           <strong>
             {data.baseline.state === 'available' ? scalar(cell.before.occupied_hours) + ' 小时' : '对照未记录'}
           </strong>
@@ -923,11 +915,11 @@ function SelectedWindow({
       ) : (
         <details className="rres-basis">
           <summary>占用详情</summary>
-          <DayFacts value={value} label="当前方案" row={cell} onDrill={onDrill} />
-          <DayFacts value={cell.before} label="对照" row={cell} onDrill={onDrill} />
+          <DayFacts value={value} label="所选方案" row={cell} onDrill={onDrill} />
+          <DayFacts value={cell.before} label="对比基准" row={cell} onDrill={onDrill} />
           <p>
-            占用按安排与已保存可排班段的交集计算。安排跨度跨非工作时段 {scalar(value.outside_calendar_hours)}{' '}
-            小时；班内逐工序占用合计 {scalar(value.summed_load_hours)} 小时。
+            占用按安排与已保存可排班段的交集计算。非工作时段时长 {scalar(value.outside_calendar_hours)}{' '}
+            小时；班内工序总工时 {scalar(value.summed_load_hours)} 小时。
           </p>
         </details>
       )}
@@ -944,16 +936,16 @@ function SelectedWindow({
 }
 function RangeControls({ scope, onRange, title }) {
   const [value, setValue] = React.useState({
-      range_start: F.dateTime(scope.range_start, { seconds: true, fractions: true }),
-      range_end: F.dateTime(scope.range_end, { seconds: true, fractions: true }),
+      range_start: scope.range_start ? F.dateTime(scope.range_start, { seconds: true, fractions: true }) : '',
+      range_end: scope.range_end ? F.dateTime(scope.range_end, { seconds: true, fractions: true }) : '',
     }),
     [error, setError] = React.useState(null),
     [open, setOpen] = React.useState(false),
     entry = React.useRef(null);
   React.useEffect(() => {
     setValue({
-      range_start: F.dateTime(scope.range_start, { seconds: true, fractions: true }),
-      range_end: F.dateTime(scope.range_end, { seconds: true, fractions: true }),
+      range_start: scope.range_start ? F.dateTime(scope.range_start, { seconds: true, fractions: true }) : '',
+      range_end: scope.range_end ? F.dateTime(scope.range_end, { seconds: true, fractions: true }) : '',
     });
     setError(null);
   }, [scope.range_start, scope.range_end]);
@@ -1005,7 +997,7 @@ function RangeControls({ scope, onRange, title }) {
           }}
         >
           <label>
-            开始（包含）
+            开始
             <input
               type="text"
               data-picker-type="factory-local"
@@ -1015,7 +1007,7 @@ function RangeControls({ scope, onRange, title }) {
             />
           </label>
           <label>
-            结束（不含）
+            结束
             <input
               type="text"
               data-picker-type="factory-local"
@@ -1393,7 +1385,7 @@ function Pane({ result, stale, query, onQuery, onView, onRange, onDrill, enabled
           <summary>更多筛选{activeFilters.length > 0 && ' · ' + activeFilters.join(' · ')}</summary>
           <div className="rd-detail-filters">
             <label>
-              统计对象
+              统计范围
               <select
                 aria-label="资源贡献范围"
                 value={scope.resource_view}

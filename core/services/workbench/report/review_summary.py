@@ -118,7 +118,7 @@ def charts(operations, as_of: datetime, chart_insights):
         for label, test in (
             ("提前超过 10 分钟", lambda value: value < -10),
             ("按时（偏差不超过 10 分钟）", lambda value: -10 <= value <= 10),
-            ("晚完成超过 10 分钟", lambda value: value > 10),
+            ("晚完工超过 10 分钟", lambda value: value > 10),
         )
     ]
     unclosed_elapsed = [row["elapsed_since_planned_minutes"] for row in operations if row["unclosed"]]

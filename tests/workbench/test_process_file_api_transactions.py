@@ -40,13 +40,13 @@ _BLANK_CODE = "图号不能留空。请补填后重新导入。"
     [
         (
             "hours",
-            "business_code,sequence,unit_hours\r\n,10,1\r\nPROC-001,abc,1\r\n",
+            "图号,工序,单件工时（小时）\r\n,10,1\r\nPROC-001,abc,1\r\n",
             [("business_code", _BLANK_CODE), ("sequence", "工序必须填写正整数，不接受小数、科学记数法或单位。")],
         ),
         (
             "route",
-            "business_code,label\r\n   ,名称\r\n\\N,名称\r\n",
-            [("business_code", _BLANK_CODE), ("business_code", _BLANK_CODE)],
+            "图号,名称\r\n   ,名称\r\n清除,名称\r\n",
+            [("business_code", _BLANK_CODE), ("business_code", "「图号」这一列为必填项，不能填“清除”。")],
         ),
     ],
 )
@@ -487,19 +487,59 @@ def test_sequence_domain_is_unified_across_form_route_route_file_and_hours_files
         assert ok_hours["can_confirm"] is True and ok_hours["rows"][0]["sequence"] == max_seq
 
         if fmt == "csv":
-            bad_bytes = f"business_code,sequence,unit_hours\r\nSEQ-MAX-PART,{beyond},1.5\r\n".encode("utf-8-sig")
+            bad_bytes = f"图号,工序,单件工时（小时）\r\nSEQ-MAX-PART,{beyond},1.5\r\n".encode("utf-8-sig")
+            nonpos_bytes = "图号,工序,单件工时（小时）\r\nSEQ-MAX-PART,0,1.5\r\nSEQ-MAX-PART,-5,1.5\r\n".encode(
+                "utf-8-sig"
+            )
         else:
             wb = openpyxl.Workbook()
             ws = wb.worksheets[0]
-            ws.append(["business_code", "sequence", "unit_hours"])
+            ws.append(["图号", "工序", "单件工时（小时）"])
             ws.append(["SEQ-MAX-PART", str(beyond), 1.5])
             buf = BytesIO()
             wb.save(buf)
             bad_bytes = buf.getvalue()
+
+            wb_nonpos = openpyxl.Workbook()
+            ws_nonpos = wb_nonpos.worksheets[0]
+            ws_nonpos.append(["图号", "工序", "单件工时（小时）"])
+            ws_nonpos.append(["SEQ-MAX-PART", 0, 1.5])
+            ws_nonpos.append(["SEQ-MAX-PART", -5, 1.5])
+            buf_nonpos = BytesIO()
+            wb_nonpos.save(buf_nonpos)
+            nonpos_bytes = buf_nonpos.getvalue()
         bad_hours = success(file_api.upload("hours", bad_bytes, fmt=fmt))["data"]
         assert bad_hours["can_confirm"] is False
         assert bad_hours["rows"][0]["errors"] == [
-            {"row": 2, "field": "sequence", "code": "invalid_input", "message": f"工序必须在 1 到 {max_seq} 之间。"}
+            {
+                "row": 2,
+                "field": "sequence",
+                "code": "invalid_input",
+                "message": "工序超出了允许的最大整数范围，请填小一些的正整数。",
+            }
+        ]
+        nonpos_hours = success(file_api.upload("hours", nonpos_bytes, fmt=fmt))["data"]
+        assert nonpos_hours["can_confirm"] is False
+        assert nonpos_hours["rows"][0]["errors"] == [
+            {
+                "row": 2,
+                "field": "sequence",
+                "code": "invalid_input",
+                "message": "工序必须填写大于等于 1 的正整数。",
+            }
+        ]
+        expected_neg_msg = (
+            "工序必须填写正整数，不接受小数、科学记数法或单位。"
+            if fmt == "csv"
+            else "工序必须填写大于等于 1 的正整数。"
+        )
+        assert nonpos_hours["rows"][1]["errors"] == [
+            {
+                "row": 3,
+                "field": "sequence",
+                "code": "invalid_input",
+                "message": expected_neg_msg,
+            }
         ]
 
 

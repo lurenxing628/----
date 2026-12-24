@@ -26,7 +26,7 @@ const groupIndex = (groups) => new Map(groups.map((row) => [row.ref, row]));
 function groupCycle(row, groups) {
   if (row.external_days_source !== 'group') return null;
   const group = groups.get(row.external_group_ref);
-  return '整段 ' + String(group.total_days) + ' 天 · 工序 ' + group.start_sequence + ' 至 ' + group.end_sequence;
+  return '整组 ' + String(group.total_days) + ' 天 · 工序 ' + group.start_sequence + ' 至 ' + group.end_sequence;
 }
 function previewBody(mode, routeRaw, rows, snapshot) {
   let body;
@@ -124,7 +124,7 @@ function stageLabel(key) {
 // 归属预检交代的拟建外协段：保存后按默认合并规则新增，整段只算一次统一周期。
 function createdGroupText(group) {
   return (
-    '保存后将新增外协段 ' +
+    '保存后将新增合并外协组 ' +
     group.start_sequence +
     ' 至 ' +
     group.end_sequence +

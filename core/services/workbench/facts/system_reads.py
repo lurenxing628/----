@@ -54,7 +54,7 @@ def backup_records(directory):
                 "type": kind,
                 "status": "unverified",
                 "summary": name,
-                "body": "这里只读了文件的基本信息，没有做完整性检查。",
+                "body": "",
                 "_signature": signature,
             }
         )

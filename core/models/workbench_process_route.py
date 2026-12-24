@@ -33,7 +33,7 @@ def route_diagnostic(code, message, *, severity="error", sequence=None):
 
 
 def _reject_route_too_large() -> NoReturn:
-    raise WorkbenchCommandRejected("route_too_large", "路线文字不能超过256 KiB（UTF-8），未截断。", 413)
+    raise WorkbenchCommandRejected("route_too_large", "路线文字内容过长，请精简后再保存。", 413)
 
 
 def check_decoded_route_size(text: str) -> int:
@@ -226,7 +226,7 @@ def _row_input(rows) -> ProcessRoutePreviewInput:
         _object(row, {"seq", "op_type_name"})
         seq, name = row["seq"], row["op_type_name"]
         if type(seq) is not int or type(name) is not str:
-            raise WorkbenchCommandRejected("invalid_input", "序号必须是整数且不能是bool，工种名称必须是文字。", 422)
+            raise WorkbenchCommandRejected("invalid_input", "序号必须是整数，不能填是或否；工种名称必须是文字。", 422)
         total_bytes += utf8_route_size(name)
         if total_bytes > MAX_ROUTE_TEXT_BYTES:
             _reject_route_too_large()
@@ -272,7 +272,7 @@ def admit_decoded_route_text(raw: str) -> ProcessRoutePreviewInput:
 
 def admit_route_text(raw: Any) -> ProcessRoutePreviewInput:
     if type(raw) is not str:
-        raise WorkbenchCommandRejected("invalid_input", "route_raw必须是文字。", 422)
+        raise WorkbenchCommandRejected("invalid_input", "工艺路线必须填写文字。", 422)
     utf8_route_size(raw)
     return _admit_parsed_route_text(raw)
 
@@ -310,7 +310,7 @@ def matches_admitted_route(admitted: ProcessRoutePreviewInput, raw_route: Any) -
 
 def normalize_route_preview_input(body) -> ProcessRoutePreviewInput:
     if type(body) is not dict or type(body.get("mode")) is not str or body["mode"] not in ("text", "rows"):
-        raise WorkbenchCommandRejected("invalid_input", "预检mode必须是text或rows。", 400)
+        raise WorkbenchCommandRejected("invalid_input", "工艺路线预检方式不正确，请刷新页面后重试。", 400)
     mode = body["mode"]
     _object(body, {"mode", "route_raw"} if mode == "text" else {"mode", "rows"})
     if mode == "rows":

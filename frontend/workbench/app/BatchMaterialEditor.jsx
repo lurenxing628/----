@@ -4,7 +4,7 @@ import APSBatchAPI from './BatchAPI.js';
 import { useQuery } from './shared/session/query.js';
 import { useGuardedRun } from './shared/session/preview-session.js';
 import { isEntityNotFound, subjectGuardDirty } from './shared/session/subject-lifecycle.js';
-import { Button, Modal, ErrorBox, Field, FieldCell, Pager, Issues } from './ResourceControls.jsx';
+import { Button, CommandAction, Modal, ErrorBox, Field, FieldCell, Pager, Issues } from './ResourceControls.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import { Feedback } from './ResourceForms.jsx';
 import { SavedResult } from './shared/ui/SavedResult.jsx';
@@ -158,34 +158,35 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
   const hasInactiveMaterial = rows.some((row) => row.material_inactive);
   const hasDuplicateConflict = duplicateIndexes.size > 0;
   const pendingUnitReview = rows.some((row) => row.unit_review_required);
-  const saveBlockReason = command.unconfirmed
-    ? ''
-    : subjectRetired
-      ? '该批次已不存在，请关闭后返回批次列表。'
-      : review
-        ? '请先核对最新资料。'
-        : basis.loadFailed || latest
-          ? '最新资料尚未刷新成功，请再次刷新或取消关闭。'
-          : !basis.usable(entity.write_context.write_token)
-            ? '物料需求资料已变化，请先刷新并采用最新资料后再保存。'
-            : hasDeletedMaterial
-              ? '存在已删除物料的需求行，请先点击「移除需求」后再保存。'
-              : hasInactiveMaterial
-                ? '存在已停用物料的新增需求行，请先点击「移除需求」后再保存。'
-                : hasDuplicateConflict
-                  ? '存在同物料同用料工序的重复需求行，请先合并或移除重复行后再保存。'
-                  : pendingUnitReview
-                    ? '存在计量单位已变更的物料行，请逐行核对数量并点击「已按新单位核对数量」后再保存。'
-                    : '';
-  const saveBlocked = command.unconfirmed ? locked : locked || Boolean(saveBlockReason);
+  const saveBlockReason = subjectRetired
+    ? '该批次已不存在，请关闭后返回批次列表。'
+    : review
+      ? '请先核对最新资料。'
+      : basis.loadFailed || latest
+        ? '最新资料尚未刷新成功，请再次刷新或取消关闭。'
+        : !basis.usable(entity.write_context.write_token)
+          ? '物料需求资料已变化，请先刷新并采用最新资料后再保存。'
+          : hasDeletedMaterial
+            ? '存在已删除物料的需求行，请先点击「移除需求」后再保存。'
+            : hasInactiveMaterial
+              ? '存在已停用物料的新增需求行，请先点击「移除需求」后再保存。'
+              : hasDuplicateConflict
+                ? '存在同物料同用料工序的重复需求行，请先合并或移除重复行后再保存。'
+                : pendingUnitReview
+                  ? '存在计量单位已变更的物料行，请逐行核对数量并点击「已按新单位核对数量」后再保存。'
+                  : '';
+  const saveBlocked = editLocked || Boolean(saveBlockReason);
+  const reviewToken = review ? review.read.data.write_context.write_token : null;
+  const showRefresh =
+    !done &&
+    !subjectRetired &&
+    (reread.loading ||
+      basis.loadFailed ||
+      Boolean(latest && !review) ||
+      (review ? !basis.usable(reviewToken) : !basis.usable(entity.write_context.write_token) || command.stale));
   async function save(event) {
     event.preventDefault();
     if (saveBlocked) return;
-    if (command.unconfirmed) {
-      setError(null);
-      await command.replay();
-      return;
-    }
     // 本地错误与后端 422 同一套路径：提交的第 i 行就是表里第 i 行，第 j 次到料是 rows.<i>.arrivals.<j>。
     const reject = (path, message) => {
       throw failure(message, { fields: [{ path, message }] });
@@ -293,7 +294,7 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
           !sameNumText(local.required_quantity, prev.required_quantity) ||
           !sameAllocation(local, prev) ||
           stageBinding(local) !== stageBinding(prev);
-        if (localEdited) conflicts.push((local.business_code || local.label || '未知物料') + ' 已被远端删除');
+        if (localEdited) conflicts.push((local.business_code || local.label || '未知物料') + ' 已被删除');
       }
     }
     const mergedExisting = freshRows
@@ -328,7 +329,7 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
             available_quantity = local.available_quantity;
             arrivals = local.arrivals;
           } else if (allocLocalChanged && allocFreshChanged && !sameAllocation(local, fresh)) {
-            conflicts.push(name + ' 已有到料量与分次到料');
+            conflicts.push(name + ' 当前已到料与分批到料');
           }
         }
         const localStage = stageBinding(local),
@@ -428,9 +429,19 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
             {done || subjectRetired ? '关闭' : '取消'}
           </Button>
           {!done && (
-            <Button form={form} type="submit" className="btn primary" disabled={saveBlocked} reason={saveBlockReason}>
-              核对并保存需求
-            </Button>
+            <CommandAction
+              pending={command.unconfirmed}
+              busy={command.busy}
+              locked={locked}
+              onReplay={() => {
+                setError(null);
+                command.replay();
+              }}
+            >
+              <Button form={form} type="submit" className="btn primary" disabled={saveBlocked} reason={saveBlockReason}>
+                核对并保存需求
+              </Button>
+            </CommandAction>
           )}
         </>
       }
@@ -441,7 +452,7 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
           {entity.fields.quantity == null ? '' : ' 件'}
         </p>
         <p>
-          已有到料量与下方逐次到料分别累计，请勿重复登记。选择使用工序后，前面的工序可按本次排产选项先开工；未选工序的物料必须在开工前齐套。
+          当前已到料与下方分批到料分别累计，请勿重复登记。选择使用工序后，前面的工序可按本次排产选项先开工；未选工序的物料必须在开工前齐套。
         </p>
         <div className="toolbar">
           <input
@@ -484,7 +495,7 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
               <tr>
                 <th>物料</th>
                 <th>需求量</th>
-                <th>已有到料量</th>
+                <th>当前已到料</th>
                 <th>单位</th>
                 <th>操作</th>
               </tr>
@@ -561,7 +572,7 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
                           </Field>
                           <div>
                             <FieldCell path={at('arrivals')} error={shownError}>
-                              <strong>分次到料（按填写日期可用）</strong>
+                              <strong>分批到料（按填写日期可用）</strong>
                             </FieldCell>
                             {row.arrivals.map((item, n) => (
                               <div className="toolbar" key={n}>
@@ -628,7 +639,8 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
             {removedSupplies.length > 0 && (
               <>
                 其中{removedSupplies.map((row) => '“' + row.business_code + ' · ' + row.label + '”').join('、')}
-                已登记到料，移除后{removedSupplies.length > 1 ? '这些需求' : '这条需求'}的初始到料和分日到料会一并删除。
+                已登记到料，移除后{removedSupplies.length > 1 ? '这些需求' : '这条需求'}
+                的当前已到料和分批到料会一并删除。
               </>
             )}
           </p>
@@ -636,7 +648,7 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
         <ErrorBox error={error || choices.error} />
         <Feedback command={command} settlement={settlement} />
         {done && <SavedResult settlement={settlement} />}
-        {!done && (
+        {showRefresh && (
           <Button onClick={reload} disabled={locked || subjectRetired}>
             {WorkbenchTerms.refresh_latest}
           </Button>

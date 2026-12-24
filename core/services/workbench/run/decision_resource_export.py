@@ -12,80 +12,78 @@ from core.models.workbench_terms import (
 from core.services.workbench.facts.export_cells import boolean_text, local_time_text
 from core.services.workbench.facts.table_cells import percent_number
 
-from .decision_export_cells import STATE_LABELS, baseline_ref, issue_text
+from .decision_export_cells import STATE_LABELS, issue_text
 
 RESOURCE_MEASURES = (
     ("available_hours", "可排总时长（小时）", False),
-    ("occupied_hours", "班内已占（小时）", False),
-    ("summed_load_hours", "班内工序区间累加（小时）", False),
-    ("outside_calendar_hours", "安排跨度跨非工作时段（小时）", False),
-    ("overlap_hours", "班内排程冲突（小时）", False),
-    ("utilization_ratio", "占用比例（%）", True),
-    ("demand_ratio", "工序累加时长与可排时长之比（%）", True),
+    ("occupied_hours", "班表内已占时间（小时）", False),
+    ("summed_load_hours", "班内工序总工时（小时）", False),
+    ("outside_calendar_hours", "非工作时段时长（小时）", False),
+    ("overlap_hours", "班内冲突时长（小时）", False),
+    ("utilization_ratio", "班表内占用比例（%）", True),
+    ("demand_ratio", "工序合计占用比例（%）", True),
     ("peak_utilization", "时段占用比例（%）", True),
-    ("span_occupied_hours", "保留安排跨度合计（小时）", False),
-    ("span_summed_hours", "保留工序跨度累加（小时）", False),
-    ("span_overlap_hours", "保留安排排程冲突额外负荷（小时）", False),
+    ("span_occupied_hours", "全部已占时间（小时）", False),
+    ("span_summed_hours", "工序总工时（小时）", False),
+    ("span_overlap_hours", "总冲突时长（小时）", False),
     ("overlap_span_hours", "排程冲突覆盖时长（小时）", False),
 )
 _COMMON = (
-    "排产编号",
-    "查看基准永久编号",
-    "所选方案编号",
-    "资源永久编号",
+    "资源编码",
     "资源类型",
     "资源名称",
     "资源视角",
-    "范围起点（含）",
-    "范围终点（不含）",
+    "范围开始",
+    "范围结束",
     "资源粒度",
     "高负荷阈值（%）",
-    "筛选时段起点（含）",
-    "筛选时段终点（不含）",
-    "资源指标版本",
+    "筛选时段开始",
+    "筛选时段结束",
 )
-_MEASURES = tuple(prefix + label for _field, label, _ratio in RESOURCE_MEASURES for prefix in ("基准", "所选", "变化"))
+_MEASURES = tuple(
+    prefix + label for _field, label, _ratio in RESOURCE_MEASURES for prefix in ("对比基准", "所选", "变化")
+)
 _WINDOW_MEASURES = tuple(
-    prefix + ("日峰占用比例（%）" if field == "peak_utilization" else label)
+    prefix + ("单日最高占用率（%）" if field == "peak_utilization" else label)
     for field, label, _ratio in RESOURCE_MEASURES
-    for prefix in ("基准", "所选", "变化")
+    for prefix in ("对比基准", "所选", "变化")
 )
 _STATE = (
-    "基准覆盖状态",
+    "对比基准覆盖状态",
     "所选覆盖状态",
-    "基准高负荷",
+    "对比基准高负荷",
     "所选高负荷",
-    "基准非工作时段实绩",
-    "所选非工作时段实绩",
-    "基准零容量时段预约",
-    "所选零容量时段预约",
-    "基准存在冲突",
+    "对比基准非工作时段报工",
+    "所选非工作时段报工",
+    "对比基准排在非工作时段",
+    "所选排在非工作时段",
+    "对比基准存在冲突",
     "所选存在冲突",
-    "基准班表未知天数",
-    "所选班表未知天数",
-    "基准零容量天数",
+    "对比基准班表待确认天数",
+    "所选班表待确认天数",
+    "对比基准零容量天数",
     "所选零容量天数",
-    "基准安排段数",
+    "对比基准安排段数",
     "所选安排段数",
-    "基准安排工序数",
+    "对比基准安排工序数",
     "所选安排工序数",
-    "基准已知可排时长（小时）",
+    "对比基准已知可排时长（小时）",
     "所选已知可排时长（小时）",
-    "基准已知班内占用（小时）",
+    "对比基准已知班内占用（小时）",
     "所选已知班内占用（小时）",
-    "基准已知班内工序累加时长（小时）",
-    "所选已知班内工序累加时长（小时）",
-    "基准缺项",
+    "对比基准已知班内工序总工时（小时）",
+    "所选已知班内工序总工时（小时）",
+    "对比基准缺项",
     "所选缺项",
-    "基准高负荷时段数",
+    "对比基准高负荷时段数",
     "所选高负荷时段数",
-    "基准需求超载时段数",
+    "对比基准需求超载时段数",
     "所选需求超载时段数",
-    "基准班表完整状态",
+    "对比基准班表完整状态",
     "所选班表完整状态",
-    "基准实际工作片段状态",
-    "所选实际工作片段状态",
-    "班表外跨度计算方式",
+    "对比基准现场报工状态",
+    "所选现场报工状态",
+    "非工作时段计算方式",
     "冲突计算方式",
 )
 _COVERAGE = (
@@ -103,7 +101,7 @@ RESOURCE_HEADERS = (
     + _COVERAGE
     + (
         "筛选时段峰占用比例（%）",
-        "筛选时段日峰占用比例（%）",
+        "筛选时段单日最高占用率（%）",
         "筛选时段高负荷数",
         "筛选时段需求超载数",
         "筛选时段班表内冲突数",
@@ -112,40 +110,33 @@ RESOURCE_HEADERS = (
 )
 RESOURCE_DAY_HEADERS = (
     _COMMON
-    + ("日期", "时段起点（含）", "时段终点（不含）")
+    + ("日期", "时段开始", "时段结束")
     + _MEASURES
     + _STATE
     + (
-        "基准日峰占用比例（%）",
-        "所选日峰占用比例（%）",
-        "基准冲突段数",
+        "对比基准单日最高占用率（%）",
+        "所选单日最高占用率（%）",
+        "对比基准冲突段数",
         "所选冲突段数",
-        "基准冲突工序数",
+        "对比基准冲突工序数",
         "所选冲突工序数",
     )
 )
 RESOURCE_CONFLICT_HEADERS = _COMMON + (
     "日期",
     "比较侧",
-    "冲突起点（含）",
-    "冲突终点（不含）",
-    "工序永久编号",
-    "安排永久编号",
-    "批次永久编号",
-    "批次编号",
+    "冲突开始",
+    "冲突结束",
+    "批次号",
     "工序名称",
 )
 COVERAGE_OPERATION_HEADERS = (
-    "排产编号",
-    "查看基准永久编号",
-    "所选方案编号",
     "比较侧",
     "分类",
-    "工序永久编号",
-    "批次永久编号",
-    "批次编号",
+    "批次号",
     "工序号",
     "工序名称",
+    "分件编号",
 )
 _COVERAGE_KINDS = (
     ("missing_formal_operation_refs", "缺失正式"),
@@ -159,11 +150,9 @@ def _scope(data, resource):
     scope = data["scope"]
     filters = data["filters"]
     period = data["filter_scope"]
+    codes = data["resource_codes"]
     return [
-        data["run_ref"],
-        baseline_ref(data["baseline"]),
-        data["candidate"]["candidate_ref"],
-        resource["ref"],
+        codes.get(resource["ref"]),
         DISPLAY_NAMES[resource["kind"]],
         resource["label"],
         RESOURCE_VIEW_LABELS[scope["resource_view"]],
@@ -173,7 +162,6 @@ def _scope(data, resource):
         percent_number(filters["pressure_threshold"]),
         local_time_text(period["start"]),
         local_time_text(period["end"]),
-        data["metric_version"],
     ]
 
 
@@ -205,7 +193,7 @@ def _state_values(before, after):
     values += [STATE_LABELS[side["calendar_state"]] for side in (before, after)]
     values += [ACTUAL_WORK_STATE_LABELS[side["actual_work_state"]] for side in (before, after)]
     return values + [
-        "安排跨度与非工作时段的交集（含计划保留与已保存班外实绩）",
+        "安排与非工作时段的交集（含计划保留与已保存班外报工）",
         "归档可排时段内超出资源同时看机上限的计划工序冲突（不含纯历史并行）",
     ]
 
@@ -256,16 +244,11 @@ def resource_rows(documents):
 
 
 def _coverage_sides(baseline):
-    return (("before", "基准"), ("after", "所选")) if baseline["state"] == "available" else (("after", "所选"),)
+    return (("before", "对比基准"), ("after", "所选")) if baseline["state"] == "available" else (("after", "所选"),)
 
 
-def coverage_operations(source):
-    """Both sides' saved coverage identities and the labels each is written with, read inside the export's snapshot.
-
-    Unplanned and deferred operations are this run's admitted ones, named by its operation catalog. A missing formal
-    one outside the catalog lies outside this run's selection (its plan held other batches): it is one of the baseline
-    version's arranged rows, named as that version published it (``baseline_operation_labels``), the same labels the
-    candidate baseline comparison gives it."""
+def coverage_operation_refs(source):
+    """Both sides' saved coverage identities and the set of operation refs whose labels must be materialized."""
     coverage = {
         "before": source.resources.coverage_operation_refs("reference"),
         "after": source.resources.coverage_operation_refs(source.selected_ref),
@@ -276,31 +259,23 @@ def coverage_operations(source):
         for field, _ in _COVERAGE_KINDS
         for ref in coverage[side][field]
     }
-    labels_by_ref = source.repo.operation_catalog_labels(source.run["run_ref"], wanted_refs) if wanted_refs else {}
-    formal_only = wanted_refs - labels_by_ref.keys()
-    if formal_only:
-        facts = source.facts
-        rows = {row["operation_ref"]: row for row in facts.baseline_archive.rows}
-        labels_by_ref.update((ref, facts.baseline_operation_labels(rows[ref])) for ref in formal_only)
-    return coverage, labels_by_ref
+    return coverage, wanted_refs
 
 
 def coverage_operation_rows(source, coverage, labels_by_ref):
-    """Keep every saved coverage identity (``coverage_operations``) in its own Excel row."""
+    """Keep every saved coverage operation with readable business identity in its own Excel row."""
     baseline = source.baseline
-    common = [source.run["run_ref"], baseline_ref(baseline), source.selected_ref]
     for side, side_label in _coverage_sides(baseline):
         for field, category in _COVERAGE_KINDS:
             for ref in coverage[side][field]:
                 labels = labels_by_ref[ref]
-                yield common + [
+                yield [
                     side_label,
                     category,
-                    ref,
-                    labels["batch_ref"],
                     labels["batch_label"],
                     labels["sequence"],
                     labels["process_label"],
+                    labels["piece_id"],
                 ]
 
 
@@ -331,10 +306,10 @@ def resource_day_rows(data):
 
 
 def resource_conflict_rows(data):
-    """Each conflict membership retains its paired operation and saved row."""
+    """Each conflict membership retains its paired operation with readable batch and process identity."""
     common = _scope(data, data["resource"])
     for row in data["items"]:
-        for side, side_label in (("before", "基准"), ("after", "所选")):
+        for side, side_label in (("before", "对比基准"), ("after", "所选")):
             tasks = {task["row_ref"]: task for task in row[side]["tasks"]}
             for conflict in row[side]["conflicts"]:
                 for row_ref in conflict["row_refs"]:
@@ -344,9 +319,6 @@ def resource_conflict_rows(data):
                         side_label,
                         local_time_text(conflict["start"]),
                         local_time_text(conflict["end"]),
-                        task["operation_ref"],
-                        row_ref,
-                        task["batch_ref"],
                         task["batch_label"],
                         task["process_label"],
                     ]

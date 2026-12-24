@@ -174,10 +174,14 @@ function useCommand(api) {
   }
 
   async function submit(kind, action, ref, context, input, listCategory, meta = null) {
-    if (running.current || refreshLock.isRefreshing() || ['sending', 'done'].includes(current.current.phase)) return;
-    const entry = intentKey.isUnconfirmed()
-      ? intentKey.frozen()
-      : intentKey.acquire(context.write_token, { kind, action, ref, input, listCategory }, meta);
+    if (
+      running.current ||
+      refreshLock.isRefreshing() ||
+      intentKey.isUnconfirmed() ||
+      ['sending', 'done'].includes(current.current.phase)
+    )
+      return;
+    const entry = intentKey.acquire(context.write_token, { kind, action, ref, input, listCategory }, meta);
     await runEntry(entry);
   }
 

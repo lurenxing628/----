@@ -51,6 +51,7 @@ from data.repositories.workbench_trial_repo import (
     public_change_history,
 )
 
+from .arrangements import trial_resource_codes
 from .evaluate import plan_edit
 from .facts import materialize_trial_checks, new_draft_capture, project_live, trial_source_state
 from .impacts import load_trial_impacts
@@ -121,13 +122,14 @@ def _archive_targets(base: LoadedBase) -> ArchiveTargets:
 
 
 class LoadedDraft(NamedTuple):
-    """An admitted draft's head, rows and sealed live read (``read_live_context``, one ``LivePreflightFacts.open``), and
-    its stored changes, as its read read them."""
+    """An admitted draft's head, rows and sealed live read (``read_live_context``, one ``LivePreflightFacts.open``),
+    its stored changes, and its machine/operator business-code map resolved in the read snapshot."""
 
     head: Dict[str, Any]
     rows: List[Dict[str, Any]]
     read: Dict[str, Any]
     change_rows: List[ChangeRow]
+    resource_codes: Dict[str, str]
 
 
 class WorkbenchTrialService:
@@ -292,7 +294,7 @@ class WorkbenchTrialService:
     def require_draft_header(self, draft_ref):
         header = self.repo.draft_scalar_header(draft_ref)
         if header is None:
-            reject("entity_not_found", "未找到指定草稿，未改查其他草稿或最新计划。", 404)
+            reject("entity_not_found", "未找到该试调草稿，请刷新列表后重新选择。", 404)
         return header
 
     def require_scenario_scalar_header(self, scenario_ref):
@@ -313,14 +315,26 @@ class WorkbenchTrialService:
             evaluated_at=self.clock(),
             names=True,
         )
-        return LoadedDraft(head, rows, read, self.repo.change_rows(draft_ref, through_revision=None))
+        resource_codes = trial_resource_codes(
+            self.conn,
+            read["origin"],
+            rows,
+            live_capture=read["capture"],
+            live_loaded=read["execution_facts"].loaded,
+        )
+        return LoadedDraft(head, rows, read, self.repo.change_rows(draft_ref, through_revision=None), resource_codes)
 
     def draft(self, loaded: LoadedDraft):
         """The draft's projection, checked and built with no transaction open from what ``load_draft`` read."""
-        head, rows, read, change_rows = loaded
+        head, rows, read, change_rows, resource_codes = loaded
         live = project_live(read)
         result = draft_projection(
-            head, rows, TrialValidator(head["admission"], rows, live).evaluate(), live, self.context_factory
+            head,
+            rows,
+            TrialValidator(head["admission"], rows, live).evaluate(),
+            live,
+            self.context_factory,
+            resource_codes=resource_codes,
         )
         result["change_history"] = public_change_history(change_rows)
         return result
@@ -330,10 +344,18 @@ class WorkbenchTrialService:
         ``header`` (``require_scenario_scalar_header``): the scenario with its save-time resources, its persisted
         impacts and its draft's stored changes; ``scenario_view`` projects them after that transaction ends."""
         scenario = bind_verified_scenario(self.repo, header)
+        resource_codes = trial_resource_codes(
+            self.conn,
+            scenario.origin,
+            scenario.rows,
+            saved_resources=scenario.resources,
+            saved_scenario=scenario.saved,
+        )
         return LoadedScenario(
             scenario,
             load_trial_impacts(self.conn, scenario.head["admission"], scenario_ref=scenario.saved["scenario_ref"]),
             self.repo.change_rows(scenario.head["draft_ref"], through_revision=header["revision"]),
+            resource_codes,
         )
 
     def _edit(self, action, ref, intent, token, key, prepare, mutate, *, names: bool = False):

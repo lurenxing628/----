@@ -91,7 +91,7 @@ function DraftScenarios({ id, draftRef, draftName, disabled, onOpen, openReason,
                   状态
                 </th>
                 <th scope="col" style={U.columnMin('qty')}>
-                  安排
+                  工序数
                 </th>
                 <th scope="col" style={U.columnMin('time')}>
                   保存时间
@@ -241,25 +241,23 @@ function Directory({ revision, onOpen, openReason, filterBase, fixedBase, disabl
           }}
         />
         <div className="tt-tools">
-          <label>
-            状态{' '}
-            <select
-              aria-label="列表状态"
-              value={activeQuery.status}
-              onChange={(e) => reset({ status: e.target.value })}
-            >
-              <option value="all">全部</option>
-              {isDrafts ? (
-                Object.entries(WorkbenchTerms.trial_draft_statuses).map(([code, label]) => (
+          {isDrafts && (
+            <label>
+              状态{' '}
+              <select
+                aria-label="列表状态"
+                value={activeQuery.status}
+                onChange={(e) => reset({ status: e.target.value })}
+              >
+                <option value="all">全部</option>
+                {Object.entries(WorkbenchTerms.trial_draft_statuses).map(([code, label]) => (
                   <option key={code} value={code}>
                     {label}
                   </option>
-                ))
-              ) : (
-                <option value="saved">{WorkbenchTerms.trial_scenario_status}</option>
-              )}
-            </select>
-          </label>
+                ))}
+              </select>
+            </label>
+          )}
           <label>
             每页{' '}
             <select
@@ -283,7 +281,7 @@ function Directory({ revision, onOpen, openReason, filterBase, fixedBase, disabl
                   reset();
                 }}
               />
-              仅此原来源
+              仅此来源方案
             </label>
           )}
           <U.Button icon="refresh-cw" aria-label="刷新试调列表" busy={read.loading} onClick={() => reset()} />
@@ -300,13 +298,13 @@ function Directory({ revision, onOpen, openReason, filterBase, fixedBase, disabl
                 名称
               </th>
               <th scope="col" style={U.columnMin('name')}>
-                原来源
+                来源方案
               </th>
               <th scope="col" style={U.columnMin('status')}>
                 状态
               </th>
               <th scope="col" style={U.columnMin('qty')}>
-                安排
+                工序数
               </th>
               {isDrafts && (
                 <th scope="col" style={U.columnMin('actions')}>
@@ -427,12 +425,12 @@ function SourceCatalog({ onSelect, selected, disabled = false }) {
   return (
     <>
       <U.Tabs
-        label="原来源类型"
+        label="来源类型"
         value={kind}
         disabled={disabled}
         options={[
-          ['plan', '原正式计划'],
-          ['candidate', '排产候选'],
+          ['plan', '正式计划'],
+          ['candidate', '候选方案'],
         ]}
         onChange={(value) => {
           setKind(value);
@@ -459,7 +457,7 @@ function SourceCatalog({ onSelect, selected, disabled = false }) {
           )}
           <U.Button
             icon="refresh-cw"
-            aria-label="刷新原来源列表"
+            aria-label="刷新来源列表"
             disabled={disabled}
             busy={read.loading}
             onClick={() => {
@@ -470,7 +468,7 @@ function SourceCatalog({ onSelect, selected, disabled = false }) {
         </div>
       </div>
       <U.ErrorBox error={read.error} />
-      {read.loading && <p role="status">正在读取原来源…</p>}
+      {read.loading && <p role="status">正在读取来源列表…</p>}
       {shown && (
         <div className="tt-source-list" aria-busy={read.loading}>
           {rows.map((r) => {
@@ -513,7 +511,7 @@ function SourceCatalog({ onSelect, selected, disabled = false }) {
                     ? r.is_current_official
                       ? WorkbenchTerms.current_official
                       : WorkbenchTerms.historical_official
-                    : r.task_count + ' 道安排'}
+                    : r.task_count + ' 道工序'}
                   {run && ' · ' + WorkbenchTerms.candidate_status(r.status)}
                 </span>
               </div>
@@ -634,12 +632,12 @@ function Create({ initialBase, initialLabel = '', initialScope, commands, onClos
     onExisting();
   }
   const isScenarioBase = Boolean(base && base.scenario_ref);
-  const sourceType = isScenarioBase ? '试调方案' : base && base.candidate_ref ? '排产候选' : '正式计划';
+  const sourceType = isScenarioBase ? '试调方案' : base && base.candidate_ref ? '候选方案' : '正式计划';
   const sourceName = d
     ? isScenarioBase
       ? '试调方案' +
         (label || (d.derivation && d.derivation.from_name) ? '《' + (label || d.derivation.from_name) + '》' : '') +
-        '（原来源：' +
+        '（对比基准：' +
         WorkbenchTerms.trial_source_label(d.base_identity) +
         '）'
       : WorkbenchTerms.trial_source_label(d.base_identity)
@@ -659,7 +657,7 @@ function Create({ initialBase, initialLabel = '', initialScope, commands, onClos
   }
   return (
     <U.Modal
-      title={isScenarioBase ? '从试调方案另起草稿' : '从原来源新增试调'}
+      title={isScenarioBase ? '从试调方案另起草稿' : '新增试调草稿'}
       icon="square-pen"
       onClose={close}
       guardOwner={guardOwner}
@@ -675,7 +673,7 @@ function Create({ initialBase, initialLabel = '', initialScope, commands, onClos
             </U.Button>
           )}
           <U.Button icon="refresh-cw" disabled={!base || actionBusy} onClick={recheckSource}>
-            核对原来源
+            核对来源
           </U.Button>
           <U.Button
             icon={commands.unconfirmed ? 'refresh-cw' : 'plus'}
@@ -685,17 +683,17 @@ function Create({ initialBase, initialLabel = '', initialScope, commands, onClos
               commands.unconfirmed
                 ? ''
                 : choosing
-                  ? '请先完成来源选择并核对原来源'
+                  ? '请先选择并核对试调来源'
                   : !d
-                    ? '请先核对原来源'
+                    ? '请先核对来源'
                     : expired
-                      ? '当前预检已过期，请重新核对原来源'
+                      ? '当前预检已过期，请重新核对来源'
                       : ''
             }
             disabled={actionBusy || (!commands.unconfirmed && (choosing || !d || expired))}
             onClick={confirmCreate}
           >
-            {commands.unconfirmed ? '重试核对上次结果' : '确认新增草稿'}
+            {commands.unconfirmed ? '重试并核对结果' : '确认新增草稿'}
           </U.Button>
         </>
       }
@@ -715,10 +713,10 @@ function Create({ initialBase, initialLabel = '', initialScope, commands, onClos
           {base && <WorkbenchReference value={Object.values(base)[0]} />}
         </section>
         <label className="tt-naming">
-          试调草稿名称（可选）
+          试调草稿名称（选填）
           <input
             aria-label="试调草稿名称"
-            placeholder="留空则按原来源自动命名"
+            placeholder="留空则按来源自动命名"
             maxLength={120}
             value={draftName}
             disabled={editLocked}
@@ -731,18 +729,18 @@ function Create({ initialBase, initialLabel = '', initialScope, commands, onClos
         </label>
         <U.ErrorBox error={preview.error} />
         <U.ErrorBox error={commands.error} />
-        {preview.loading && <p role="status">正在核对完整原来源…</p>}
+        {preview.loading && <p role="status">正在核对来源数据…</p>}
         {d && (
           <>
             <p>
               {isScenarioBase
-                ? '将按原来源另起草稿并沿用方案中的有效调整，共 ' + d.task_count + ' 道安排。'
-                : '将完整复制原方案的 ' + d.task_count + ' 道安排。'}
+                ? '将基于对比基准另起草稿并沿用方案中的有效调整，共 ' + d.task_count + ' 道工序。'
+                : '将复制来源方案的 ' + d.task_count + ' 道工序。'}
               新增的是独立草稿，正式计划保持不变。
             </p>
             {expired && !commands.unconfirmed && (
               <p className="tt-notice" role="status">
-                当前预检已过期，请重新点击「核对原来源」。
+                当前预检已过期，请重新点击「核对来源」。
               </p>
             )}
             <DerivationSummary derivation={d.derivation} />
@@ -832,20 +830,20 @@ function Refresh({ data, commands, onClose }) {
             disabled={actionBusy || (!commands.unconfirmed && (!d || expired))}
             onClick={confirmRefresh}
           >
-            {commands.unconfirmed ? '重试核对上次结果' : '确认生成新草稿'}
+            {commands.unconfirmed ? '重试并核对结果' : '确认生成新草稿'}
           </U.Button>
         </>
       }
     >
       <div className="trial-modal-body">
-        <p>将以当前最新正式计划和现场实绩另起底稿，并尽量沿用本草稿的手工调整；原草稿保留不自动放弃。</p>
+        <p>将以当前最新正式计划和现场报工另起草稿，并尽量沿用本草稿的手工调整；原草稿仍会保留。</p>
         <U.ErrorBox error={preview.error} />
         <U.ErrorBox error={commands.error} />
-        {preview.loading && <p role="status">正在核对最新正式计划与现场实绩…</p>}
+        {preview.loading && <p role="status">正在核对最新正式计划与现场报工…</p>}
         {d && (
           <>
             <p>
-              新底稿来源：{WorkbenchTerms.trial_source_label(d.base_identity)}，共 {d.task_count} 道安排。
+              新草稿来源：{WorkbenchTerms.trial_source_label(d.base_identity)}，共 {d.task_count} 道工序。
             </p>
             {expired && !commands.unconfirmed && (
               <p className="tt-notice" role="status">

@@ -87,13 +87,11 @@ def _text(key, value, required):
 
 def normalize_input(action, payload):
     if type(payload) is not dict:
-        raise WorkbenchCommandRejected("invalid_input", "提交内容格式不对，这次处置没有保存。请刷新页面后重试。", 400)
+        raise WorkbenchCommandRejected("invalid_input", "提交内容格式不对，请刷新页面后重试。", 400)
     allowed = {"reason"} if action == "reopen" else set(HANDLING_FIELDS) | {"target_status"}
     required = {"reason"} if action == "reopen" else {"target_status"}
     if not keys_conform(payload, required, allowed):
-        raise WorkbenchCommandRejected(
-            "invalid_input", "处置内容缺少必填项或含有多余项，这次处置没有保存。请刷新页面后重试。", 400
-        )
+        raise WorkbenchCommandRejected("invalid_input", "提交内容不完整或有无效项，请刷新页面后重试。", 400)
     result = {key: _text(key, value, required) for key, value in payload.items()}
     for key in required:
         if not result[key]:
@@ -112,7 +110,7 @@ def _dates(value, now):
             if date.fromisoformat(deadline).isoformat() != deadline:
                 raise ValueError()
         except (ValueError, TypeError):
-            invalid("deadline", "责任期限必须是有效的 YYYY-MM-DD 日期。")
+            invalid("deadline", "责任期限格式不对，请按 2026-09-13 这样填写。")
     completed = value["completed_at"]
     if completed is not None:
         try:
@@ -133,13 +131,13 @@ def _missing_message(missing: List[str], status: str) -> str:
         return "退回到更早的处置状态必须填写退回原因。"
     if status == "closed":
         if all(key in _CLOSE_REQUIRED for key in missing):
-            return "关闭必须填写完成时间、具体完成结果和可核对凭据。"
+            return "关闭必须填写完成时间、具体完成结果和凭据说明。"
         if all(key in _FOLLOW_REQUIRED for key in missing):
-            return "跟进、待验证或关闭必须填写责任人、期限和处置动作。"
-        return "关闭必须填写责任人、期限、处置动作、完成时间、具体完成结果和可核对凭据。"
+            return "跟进、待验证或关闭必须填写责任人、责任期限和处置行动。"
+        return "关闭必须填写责任人、责任期限、处置行动、完成时间、具体完成结果和凭据说明。"
     if "remark" in missing:
         return "退回处置必须填写退回原因及目标状态的必填项。"
-    return "跟进、待验证或关闭必须填写责任人、期限和处置动作。"
+    return "跟进、待验证或关闭必须填写责任人、责任期限和处置行动。"
 
 
 def validate_handling(value, now, *, required_fields):
@@ -176,7 +174,7 @@ def next_handling(action, before, payload, now) -> HandlingAction:
     target_status = payload["target_status"]
     rule = spec["transitions"].get(target_status)
     if rule is None:
-        raise WorkbenchCommandRejected("constraint_conflict", "已关闭条目只读，请通过独立重开动作填写原因。")
+        raise WorkbenchCommandRejected("constraint_conflict", "已关闭的记录不能直接修改，请先点「重新打开处置」。")
     after = dict(before, status=target_status)
     after.update({key: value for key, value in payload.items() if key in _STATE_FIELDS})
     submitted_reason = payload.get("remark")

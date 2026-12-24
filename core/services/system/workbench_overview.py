@@ -265,24 +265,26 @@ def _maintenance(conn) -> Dict[str, Any]:
     return result
 
 
+_SECTION_AVAILABLE_MESSAGES = {
+    "database": "数据库连接正常。",
+    "backups": "可查看备份列表、下载或恢复备份。",
+    "logs": "可查看运行日志与操作记录。",
+    "config": "已读取当前自动维护设置。",
+    "maintenance": "已读取最近自动维护结果。",
+}
+
+
 def _present(section: Dict[str, Any], name: str) -> Dict[str, Any]:
     state = section.pop("status")
     messages = {
-        "available": "已读取本机信息。",
-        "empty": "暂无对应记录或文件。",
-        "missing": "配置的目录不存在。",
-        "not_read": "数据来源未提供，尚未读取。",
-        "error": "读取失败，请查看错误详情。",
-        "partial": "部分信息未能读取或存在异常，请核对详情。",
+        "available": _SECTION_AVAILABLE_MESSAGES[name],
+        "empty": "暂无记录或文件。",
+        "missing": "对应文件夹不存在。",
+        "not_read": "尚未读取。",
+        "error": "读取失败，请稍后重试或查看日志。",
+        "partial": "部分信息读取失败或存在异常，请查看详情。",
     }
-    qualifications = {
-        "database": "可读取不代表已通过数据库完整性检查。",
-        "backups": "仅查看文件信息，尚未校验备份内容。",
-        "logs": "仅统计文件和操作记录，尚未读取日志正文。",
-        "config": "按现有规则读取有效值与缺省值，未保存或修正配置。",
-        "maintenance": "仅显示最近留存的自动任务结果，不代表当前运行健康。",
-    }
-    section.update(state=state, message=messages[state] + " " + qualifications[name])
+    section.update(state=state, message=messages[state])
     return section
 
 

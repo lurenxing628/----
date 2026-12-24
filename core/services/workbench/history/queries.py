@@ -70,7 +70,7 @@ def _anchor_descriptor(anchors, reference):
         return None
     value = anchors.get(reference)
     if value is None:
-        reject_history("所选历史条目或基准运行已不存在，请刷新历史。", "entity_not_found", 404)
+        reject_history("所选记录或对比基准已不存在，请刷新历史走势。", "entity_not_found", 404)
     return value
 
 
@@ -208,7 +208,7 @@ class _HistoryView:
                         "direction": "neutral",
                         "reference_value": reference["metrics"][key]["value"] if reference else None,
                         "selected_value": selected["metrics"][key]["value"] if selected else None,
-                        "reason": reason("history_pair_required", "比较指标需要实际历史条目和明确基准运行。"),
+                        "reason": reason("history_pair_required", "对比指标需要先选定当前记录和对比基准。"),
                     }
         else:
             conditions = (
@@ -242,7 +242,7 @@ def _read(conn, values, *, all_rows, section=None, export_format=None, bind_snap
     step), seal the reader and project after the snapshot closes, with no SQLite transaction open."""
     query, common_window = admit_history_query(values, strict_json=False)
     if set(query["metric_keys"]) - set(METRIC_DEFINITIONS_BY_KEY):
-        reject_history("指标列表含目录外项目，请从历史指标目录重新选择。")
+        reject_history("所选指标无效，请从指标列表重新选择。")
     selected_ref = query["selected_entry_ref"]
     reference_ref = "run:" + query["reference_run_ref"] if query["reference_run_ref"] else None
     anchor_refs = list(dict.fromkeys(ref for ref in (selected_ref, reference_ref) if ref is not None))
@@ -251,9 +251,7 @@ def _read(conn, values, *, all_rows, section=None, export_format=None, bind_snap
         totals, state, anchors = read_history_snapshot_context(conn, query, anchor_refs)
         if all_rows and need_entries and totals["filtered"] > MAX_HISTORY_EXPORT_ROWS:
             reject_history(
-                "筛选出的历史超过 "
-                + str(MAX_HISTORY_EXPORT_ROWS)
-                + " 条，没有开始下载。请缩小日期或状态范围后再导出。",
+                "筛选出的记录超过 " + str(MAX_HISTORY_EXPORT_ROWS) + " 条，已取消下载。请缩小日期或状态范围后再导出。",
                 "history_capacity_exceeded",
                 413,
             )

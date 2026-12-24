@@ -35,9 +35,7 @@ def _upload(kind):
     target = form.get("target_ref")
     if target is not None:
         process_scope.check_part_ref(target)
-    content = read_upload_file(
-        "文件超过本机允许的大小，一行都没有导入，也没有只导入前半部分。请缩小文件后重新选择，再点「开始预检」。"
-    )
+    content = read_upload_file("文件超过允许的大小，请缩小文件后重新选择，再点「开始预检」。")
     return content, fmt, mode, target
 
 

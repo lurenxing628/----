@@ -1,10 +1,15 @@
 """Trial projections read the same saved requirement and changeover facts."""
 
+from dataclasses import replace
 from itertools import chain
 from typing import AbstractSet, Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple, Union
 
 from core.models.enums import OperationRequirementRole
-from core.models.workbench_changeover import CHANGEOVER_METRIC_VERSION, ChangeoverArrangement
+from core.models.workbench_changeover import (
+    ARRANGEMENT_CONFLICT_CODE,
+    CHANGEOVER_METRIC_VERSION,
+    ChangeoverArrangement,
+)
 from core.models.workbench_run_effort import public_operation_effort
 from core.services.workbench.facts.candidate_facts import operation_type_ref
 from core.services.workbench.facts.changeover_scans import (
@@ -23,11 +28,13 @@ from core.services.workbench.facts.operation_effort_evidence import archived_sta
 from core.services.workbench.facts.plan_closeout import is_valid_completed_execution
 from core.services.workbench.facts.preparation_projection import (
     PREPARATION_METRIC_VERSION,
+    build_external_group_labels,
     operation_allocation,
     preparation_summary,
     project_operation_effort,
     public_preparation_metrics,
     public_preparation_roles,
+    resolve_external_group_label,
 )
 from core.services.workbench.facts.trial_origin import BATCH_WITHDRAWN, IDENTITY_CHANGED, TrialSource
 from core.services.workbench.facts.trial_policy import public_source_identity
@@ -40,9 +47,14 @@ from .effort import member_execution
 from .occupancy import UnarrangedActuals
 
 _FROZEN_MESSAGES = {
-    BATCH_WITHDRAWN: "所在批次已撤出，当前侧显示建草稿时冻结记录，不计入当前汇总。",
-    IDENTITY_CHANGED: "工序已删除或被替换，当前侧显示建草稿时冻结记录，不计入当前汇总。",
+    BATCH_WITHDRAWN: "所在批次已从正式计划撤出，此处仅保留建稿时的历史记录，不计入本次汇总。",
+    IDENTITY_CHANGED: "这道工序已删除或被替换，此处仅保留建稿时的历史记录，不计入本次汇总。",
 }
+
+
+def _operation_label(op: Mapping[str, Any]) -> str:
+    suffix = f"（分件 {op['piece_id']}）" if op["piece_id"] else ""
+    return f"{op['batch_id']} · {op['seq']} {op['op_type_name']}{suffix}"
 
 
 def saved_scenario_execution(saved: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[str, Any]]:
@@ -70,17 +82,16 @@ def effective_closed_out_unarranged_refs(
 
 def _side_effort(
     name,
-    ref,
     context,
-    records,
+    runtime,
     evidence,
     *,
     exec_for_project: Mapping[str, Any],
+    external_group_label: Optional[str],
     standard=None,
 ):
     op, execution = context["operation"], context["execution"]
     standard = archived_standard_effort(op, execution) if standard is None else standard
-    runtime = records.get(ref)
     is_before = name == "before"
     after_completed = not is_before and exec_for_project["execution_state"] == "complete"
     allocation_state = operation_allocation(
@@ -98,6 +109,7 @@ def _side_effort(
         source=op["source"],
         execution=exec_for_project,
         evidence_source=evidence,
+        external_group_label=external_group_label,
     )
     if not context["arranged"] and after_completed and runtime is None and op["source"] != "external":
         value.update(
@@ -137,11 +149,11 @@ def after_preparation_rows(
             continue
         row = _side_effort(
             "after",
-            ref,
             context,
-            after,
+            after.get(ref),
             current_evidence,
             exec_for_project=current_execution[ref],
+            external_group_label=None,
         )
         row["operation_ref"] = ref
         row["arranged"] = context["arranged"]
@@ -173,6 +185,17 @@ def preparation_projection(
     overview's preparation differences (``metric_delta``), each keeping the reason of the side missing its value."""
     pairs, summary_rows, closed_out_operations = {}, {"before": [], "after": []}, []
     origin = public_source_identity(admission["source"])
+    group_labels = build_external_group_labels(
+        (
+            context["operation"]["batch_id"],
+            records[ref]["external_group_id"],
+            context["operation"]["piece_id"],
+            context["operation"]["seq"],
+        )
+        for ref, context in contexts.items()
+        for records in (before, after)
+        if ref in records
+    )
     for ref, context in contexts.items():
         op, execution = context["operation"], context["execution"]
         standard = archived_standard_effort(op, execution)
@@ -197,8 +220,21 @@ def preparation_projection(
             ("before", before, origin, execution),
             ("after", after, current_evidence, after_execution),
         ):
+            runtime = records.get(ref)
+            group_label = resolve_external_group_label(
+                group_labels,
+                batch_id=op["batch_id"],
+                group_ref=None if runtime is None else runtime["external_group_id"],
+                piece_id=op["piece_id"],
+            )
             value = _side_effort(
-                name, ref, context, records, evidence, exec_for_project=exec_for_project, standard=standard
+                name,
+                context,
+                runtime,
+                evidence,
+                exec_for_project=exec_for_project,
+                external_group_label=group_label,
+                standard=standard,
             )
             pair[name] = public_operation_effort(value)
             if name == "before" or is_effective:
@@ -290,6 +326,7 @@ def _side_changeover_arrangements(rows, labels: _Labels, machine_name: _MachineN
         base_row_ref = row["row_ref"] if current else row["source_row_ref"]
         is_actual = side.role == COMPLETED_ACTUAL
         new_slot = slot and not is_actual
+        op_label = _operation_label(row["original"]["operation"])
         for idx, (seg_start, seg_end, seg_machine_ref, _operator_ref) in enumerate(side.history_segments):
             arrangements.append(
                 ChangeoverArrangement(
@@ -303,6 +340,7 @@ def _side_changeover_arrangements(rows, labels: _Labels, machine_name: _MachineN
                     start=seg_start,
                     end=seg_end,
                     sort_key=(row["operation_ref"], base_row_ref, idx),
+                    operation_label=op_label,
                 )
             )
         for idx, (seg_start, seg_end, seg_machine_ref, _operator_ref) in enumerate(side.segments):
@@ -319,6 +357,7 @@ def _side_changeover_arrangements(rows, labels: _Labels, machine_name: _MachineN
                     start=seg_start,
                     end=seg_end,
                     sort_key=(row["operation_ref"], base_row_ref, idx if is_actual else -1),
+                    operation_label=op_label,
                 )
             )
     return arrangements
@@ -333,6 +372,7 @@ def _unarranged_changeover_arrangements(actuals: Tuple[UnarrangedActuals, ...], 
     arrangements = []
     for actual in actuals:
         type_ref, type_label = labels.admission_work_type(actual.operation)
+        op_label = _operation_label(actual.operation)
         for idx, (seg_start, seg_end, seg_machine_ref, _operator_ref) in enumerate(actual.segments):
             arrangements.append(
                 ChangeoverArrangement(
@@ -346,6 +386,7 @@ def _unarranged_changeover_arrangements(actuals: Tuple[UnarrangedActuals, ...], 
                     start=seg_start,
                     end=seg_end,
                     sort_key=(actual.operation_ref, "", idx),
+                    operation_label=op_label,
                 )
             )
     return arrangements
@@ -360,9 +401,12 @@ def _source_unarranged_arrangements(source: TrialSource, arranged_refs: Abstract
     if isinstance(source, OfficialTrialSource):
         return []
     facts = source.facts
-    return unarranged_actual_arrangements(
+    arrangements = unarranged_actual_arrangements(
         facts, internal_actual_occupancies(facts, valid_reported_operation_refs(facts) - arranged_refs)
     )
+    return [
+        replace(item, operation_label=_operation_label(facts.operation(item.operation_ref))) for item in arrangements
+    ]
 
 
 def _current_changeover_arrangements(active_rows, labels: _Labels, *, trial_intervals, actuals):
@@ -431,14 +475,25 @@ def apply_preparation(tasks, unplanned, pairs):
         task["operation_effort"] = pairs[task["operation_ref"]]
 
 
-def apply_changeovers(comparison, scans: Tuple[ChangeoverScan, ChangeoverScan]):
+def _with_machine_codes(details: Dict[str, Any], resource_codes: Mapping[str, str]) -> Dict[str, Any]:
+    for event in details["events"]:
+        machine_ref = event["machine_ref"]
+        if machine_ref is not None:
+            event["machine_code"] = resource_codes[machine_ref]
+    for issue in details["issues"]:
+        if issue["code"] == ARRANGEMENT_CONFLICT_CODE and issue["machine_ref"] is not None:
+            issue["machine_code"] = resource_codes[issue["machine_ref"]]
+    return details
+
+
+def apply_changeovers(comparison, scans: Tuple[ChangeoverScan, ChangeoverScan], *, resource_codes: Mapping[str, str]):
     """Both sides' changeover details (``trial_changeovers``) and the current count with its unknown reason."""
     before, after = scans
     comparison["changeover_common"] = {
         "scope": "complete_trial",
         "metric_version": CHANGEOVER_METRIC_VERSION,
-        "before": before.details(),
-        "after": after.details(),
+        "before": _with_machine_codes(before.details(), resource_codes),
+        "after": _with_machine_codes(after.details(), resource_codes),
     }
     comparison["changeovers"] = after.count
     comparison["changeover_reason"] = after.reason

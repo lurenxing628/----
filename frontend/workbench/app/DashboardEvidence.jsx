@@ -19,6 +19,7 @@ const labels = {
   available_quantity: '可用量',
   unit: '单位',
   ready_status: '齐套状态',
+  readiness_issues: '齐套问题',
   due_date: '交期',
   planned_finish: T.arrangement_labels.planned_finish,
   delay_days: '预计超期天数',
@@ -44,8 +45,8 @@ const labels = {
   execution_state: '执行状态',
   data_quality: '记录完整性',
   hours: '工时依据',
-  effective_processing_hours: '有效加工小时',
-  quota_processing_hours: '定额加工小时',
+  effective_processing_hours: '有效工时（小时）',
+  quota_processing_hours: '定额工时（小时）',
   overrun: '是否超耗',
   downtimes: '停机依据',
   reason_code: '停机原因',
@@ -62,7 +63,7 @@ const labels = {
   risk: '风险判断',
   delivery_source: '交付依据',
   basis: '计算依据',
-  setup_or_elapsed_hours_included: '是否包括准备或停留时间',
+  setup_or_elapsed_hours_included: '是否含准备或等待时间',
 };
 // 按所在层登记：来源本身（交付、齐套、执行、停机、外协），交付评估，物料需求，数据缺口，外协回执。
 const referenceLabels = {
@@ -84,7 +85,6 @@ const referenceLabels = {
   time_basis: '时间计算方式',
   due_boundary: '交期截止计算方式',
   ready_date: '齐套日期',
-  readiness_issues: '齐套问题',
   completion_basis: '完工依据',
   risk_codes: '风险类型',
   known_overlap_hours: '已知停机重叠（小时）',
@@ -110,7 +110,7 @@ const referenceLabels = {
   local_operator: T.recorder,
   history_count: '登记次数',
   awaiting_return: '是否待回厂',
-  overdue: '是否超时',
+  overdue: '是否超期',
   source_state: '来源状态',
   execution: '报工衔接说明',
   can_preview: '可否预检',
@@ -123,18 +123,18 @@ const referenceLabels = {
 // （物料编号、名称、单位、原因说明、说明），照原值显示；登记过的枚举项遇到词表外的值显示“其他取值”。
 const fieldValues = {
   kind: {
-    planned_delivery: '正式计划交付推算',
+    planned_delivery: '正式计划交付',
     batch_readiness: '批次齐套检查',
     outsourcing_receipt: '外协物流登记',
-    registered_downtime_overlap: '已登记停机与正式安排重叠',
+    registered_downtime_overlap: '停机与计划冲突',
     execution_projection: '现场报工记录',
   },
   basis: {
-    batch_material_requirements_not_stock: '按批次物料需求判断，不看库存',
-    union_of_registered_downtime_intersections: '已登记有效停机与安排重叠时段合并计算',
-    not_currently_evaluated: '现在没有评估',
-    reported_processing_hours_vs_frozen_plan_quota: '累计有效加工工时与计划定额对照',
-    complete_report_processing_hours_vs_operation_unit_hours_times_target: '完整报工加工工时与单件定额乘以目标数量对照',
+    batch_material_requirements_not_stock: '按批次物料需求判断（不看库存）',
+    union_of_registered_downtime_intersections: '按已登记停机与计划重叠时段计算',
+    not_currently_evaluated: '未参与评估',
+    reported_processing_hours_vs_frozen_plan_quota: '按累计有效工时对比计划定额',
+    complete_report_processing_hours_vs_operation_unit_hours_times_target: '按完整报工工时对比单件定额与目标数量',
   },
   ready_status: T.ready_statuses,
   execution_state: T.execution_states,
@@ -142,7 +142,7 @@ const fieldValues = {
   risk: T.delivery_risks,
   delivery_source: Object.freeze({
     planned: '计划安排',
-    completed_actual: '已完工固定',
+    completed_actual: '已报工完工',
     closed_out_actual: '已结案退出',
   }),
   due_state: T.due_states,
@@ -176,6 +176,28 @@ const dateTimeKeys = new Set([
   'overlap_end',
   'recorded_at',
 ]);
+const dateTimePairs = Object.freeze({
+  planned_start: ['planned_end', 'start'],
+  planned_end: ['planned_start', 'end'],
+  first_actual_start: ['confirmed_finish', 'start'],
+  confirmed_finish: ['first_actual_start', 'end'],
+  start: ['end', 'start'],
+  end: ['start', 'end'],
+  overlap_start: ['overlap_end', 'start'],
+  overlap_end: ['overlap_start', 'end'],
+});
+const hasValue = (item) => item !== null && item !== undefined && item !== '';
+function dateTimeDisplay(value, key, context) {
+  if (!hasValue(value) || !dateTimeKeys.has(key)) return null;
+  const spec = own(dateTimePairs, key) ? dateTimePairs[key] : null;
+  if (spec && context && hasValue(context[spec[0]])) {
+    const range = spec[1] === 'start' ? F.rangeParts(value, context[spec[0]]) : F.rangeParts(context[spec[0]], value);
+    return spec[1] === 'start'
+      ? { text: range.startText, title: range.startExact }
+      : { text: range.endText, title: range.endExact };
+  }
+  return F.dateTimeWithTitle(value);
+}
 
 const hasUnknownEffectiveHours = (value, key, context) =>
   key === 'effective_processing_hours' &&
@@ -216,14 +238,13 @@ function display(value, key, context) {
     if (Number.isInteger(value)) return F.number(value, { digits: 0 });
     return (value < 0 ? '-' : '') + F.magnitude(value, { digits: 2 });
   }
-  if (dateTimeKeys.has(key)) return F.dateTime(value, { seconds: true, fractions: true });
   if (key === 'risk' && context && context.delivery_source)
-    return T.delivery_risk_label(value, context.delivery_source) || '其他取值';
+    return T.delivery_risk_label(value, context.delivery_source) || '未识别';
   if (key === 'completion_state' && context && context.delivery_source)
     return (
-      T.delivery_completion_label({ completion_state: value, delivery_source: context.delivery_source }) || '其他取值'
+      T.delivery_completion_label({ completion_state: value, delivery_source: context.delivery_source }) || '未识别'
     );
-  if (own(fieldValues, key)) return fieldValues[key][value] || '其他取值';
+  if (own(fieldValues, key)) return fieldValues[key][value] || '未识别';
   return String(value);
 }
 
@@ -246,6 +267,12 @@ function displayTitle(value, key, context) {
   return exactNumberTitle(value);
 }
 
+function formatScalar(value, key, context) {
+  const dt = dateTimeDisplay(value, key, context);
+  if (dt) return dt;
+  return { text: display(value, key, context), title: displayTitle(value, key, context) };
+}
+
 // field：这个值所在的项，按项取词和数量精度；列表里的每一项沿用列表所在的项。
 function Structure({ value, title, field, context }) {
   if (Array.isArray(value))
@@ -265,48 +292,43 @@ function Structure({ value, title, field, context }) {
         )}
       </>
     );
-  if (!value || typeof value !== 'object')
-    return referenceField(field, value) ? (
-      <WorkbenchReference value={value} />
-    ) : (
-      <span title={displayTitle(value, field, context)}>{display(value, field, context)}</span>
-    );
+  if (!value || typeof value !== 'object') {
+    if (referenceField(field, value)) return <WorkbenchReference value={value} />;
+    const fact = formatScalar(value, field, context);
+    return <span title={fact.title}>{fact.text}</span>;
+  }
   // Only keys in labels become visible facts. Opaque references, diagnostics and other keys fold into the
   // reference summary under their Chinese names, so a raw key never reads as a label on screen.
   const refs = {},
     fields = [];
-  let others = 0;
   const hasCompletionState = own(value, 'completion_state');
   const hasEffectiveHours = own(value, 'effective_processing_hours');
   Object.entries(value).forEach(([key, item]) => {
     if (key === 'schedule_complete' && hasCompletionState) return;
     if ((key === 'known_effective_processing_hours' || key === 'unknown_hour_reports') && hasEffectiveHours) return;
     if (own(labels, key) && !referenceField(key, item)) fields.push([key, item]);
-    else
-      refs[
-        own(labels, key)
-          ? fieldLabel(key, value)
-          : own(referenceLabels, key)
-            ? referenceLabels[key]
-            : '其他记录项 ' + ++others
-      ] = technical(item);
+    else if (own(labels, key)) refs[fieldLabel(key, value)] = technical(item);
+    else if (own(referenceLabels, key)) refs[referenceLabels[key]] = technical(item);
   });
   return (
     <>
       {title && <h4>{title}</h4>}
       <dl className="dy-source-facts">
-        {fields.map(([key, item]) => (
-          <div key={key}>
-            <dt>{fieldLabel(key, value)}</dt>
-            <dd>
-              {item && typeof item === 'object' ? (
-                <Structure value={item} field={key} context={value} />
-              ) : (
-                <span title={displayTitle(item, key, value)}>{display(item, key, value)}</span>
-              )}
-            </dd>
-          </div>
-        ))}
+        {fields.map(([key, item]) => {
+          const fact = item && typeof item === 'object' ? null : formatScalar(item, key, value);
+          return (
+            <div key={key}>
+              <dt>{fieldLabel(key, value)}</dt>
+              <dd>
+                {fact === null ? (
+                  <Structure value={item} field={key} context={value} />
+                ) : (
+                  <span title={fact.title}>{fact.text}</span>
+                )}
+              </dd>
+            </div>
+          );
+        })}
       </dl>
       {Object.keys(refs).length > 0 && <WorkbenchReference entries={refs} />}
     </>
@@ -330,9 +352,6 @@ function Evidence({ source }) {
   );
   return (
     <>
-      <WorkbenchReference
-        entries={{ [referenceLabels.plan_ref]: source.plan_ref, [referenceLabels.batch_ref]: source.batch_ref }}
-      />
       {source.kind === 'outsourcing_receipt' && (
         <>
           <h4>物流登记记录</h4>
@@ -346,6 +365,7 @@ function Evidence({ source }) {
         </>
       )}
       {source.requirements && <Structure title="物料需求" value={source.requirements} />}
+      {source.readiness_issues && <Issues issues={source.readiness_issues} />}
       {e && <Structure title="交付评估" value={e} />}
       {source.execution_state && (
         <div className="dy-note">

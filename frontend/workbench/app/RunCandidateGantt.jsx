@@ -353,6 +353,7 @@ function TaskCells({ task: t, planned, busy, onDetails, print }) {
       operator = M.resourceLabel(t, 'operator');
     return { primary: machine, secondary: operator, title: '设备：' + machine + '\n人员：' + operator };
   })();
+  const range = planned ? WorkbenchFormat.rangeParts(t.start, t.end) : null;
   return (
     <>
       <Cell role="cell" title={t.batch_label + '\n' + t.part_label}>
@@ -368,8 +369,8 @@ function TaskCells({ task: t, planned, busy, onDetails, print }) {
       <Cell role="cell" title={planned ? M.title(t) : t.reason.message}>
         {planned ? (
           <>
-            {WorkbenchFormat.dateTime(t.start)}
-            <small>{PointContract.isPoint(t) ? '零工时工序 · 不占设备人员' : WorkbenchFormat.dateTime(t.end)}</small>
+            {range.startText}
+            <small>{PointContract.isPoint(t) ? '零工时工序 · 不占设备人员' : range.endText}</small>
           </>
         ) : (
           t.reason.message
@@ -1371,7 +1372,7 @@ function RunCandidateGantt({
           <i className="rc-external" />
           外协工序
         </span>
-        <span>◇ 零工时点独立行，不占资源</span>
+        <span>◇ 零工时工序独立行，不占资源</span>
         <span className="rc-tools">
           <Button
             icon="chevron-left"
@@ -1388,22 +1389,26 @@ function RunCandidateGantt({
           />
         </span>
       </div>
-      {PointContract.isPoint(selected) && (
-        <dl className="rc-meta" data-candidate-point-facts>
-          <div>
-            <dt>安排类型</dt>
-            <dd>零工时工序</dd>
-          </div>
-          <div>
-            <dt>发生时间</dt>
-            <dd title={M.timeLabel(selected.start)}>{WorkbenchFormat.dateTime(selected.start)}</dd>
-          </div>
-          <div>
-            <dt>本工序占用</dt>
-            <dd>0 小时 · 不占设备人员</dd>
-          </div>
-        </dl>
-      )}
+      {PointContract.isPoint(selected) &&
+        (() => {
+          const pointRange = WorkbenchFormat.rangeParts(selected.start, selected.end);
+          return (
+            <dl className="rc-meta" data-candidate-point-facts>
+              <div>
+                <dt>安排类型</dt>
+                <dd>零工时工序</dd>
+              </div>
+              <div>
+                <dt>发生时间</dt>
+                <dd title={pointRange.title}>{pointRange.startText}</dd>
+              </div>
+              <div>
+                <dt>本工序占用</dt>
+                <dd>0 小时 · 不占设备人员</dd>
+              </div>
+            </dl>
+          );
+        })()}
       {hover && (
         <div
           role="tooltip"

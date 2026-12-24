@@ -15,11 +15,11 @@ from web.runtime_host import wall_clock
 
 from .request_json import BodyTexts, read_json_body, rejecter
 
-_UNREADABLE = "提交的内容格式不正确，现场进度还没有保存。请刷新页面后重新填写。"
+_UNREADABLE = "提交的内容格式不正确，请刷新页面后重新填写。"
 _COMMAND = BodyTexts(
     transport=_UNREADABLE,
     malformed=_UNREADABLE,
-    incomplete="提交的内容不完整或有多余项，现场进度还没有保存。请刷新页面后重新填写。",
+    incomplete="提交的内容不完整或有多余项，请刷新页面后重新填写。",
 )
 
 

@@ -34,9 +34,6 @@ const headers = [
   '原缺料未安排工序',
   '试调其他未安排工序',
   '试调缺料未安排工序',
-  '草稿编号',
-  '试调方案编号',
-  '原来源编号',
   '试调方案保存时间',
   '核对提示',
   ...DELAY_DIAGNOSIS_EXPORT_HEADERS,
@@ -44,7 +41,7 @@ const headers = [
 
 function note(data) {
   return (
-    '对比方案：' +
+    '对比基准：' +
     T.trial_source_label(data.base_identity) +
     '；更新时间：' +
     localTimeText(data.scenario_ref ? data.saved_at : data.updated_at) +
@@ -52,7 +49,7 @@ function note(data) {
     data.impacts.length +
     ' 批次、' +
     data.task_count +
-    ' 道安排、' +
+    ' 道工序、' +
     data.unplanned_operations.length +
     ' 道未安排工序。'
   );
@@ -70,11 +67,6 @@ function document(filename, columns, rows) {
       '\r\n',
   };
 }
-function baseRefLabel(base) {
-  if (base.plan_ref) return '计划：' + base.plan_ref;
-  if (base.candidate_ref) return '排产候选：' + base.candidate_ref;
-  return '试调方案：' + base.scenario_ref;
-}
 function csv(data) {
   const c = data.comparison;
   const constraints =
@@ -91,13 +83,7 @@ function csv(data) {
     T.trial_source_label(data.base_identity),
     c.changeovers,
   ];
-  const evidence = [
-    data.draft_ref,
-    data.scenario_ref,
-    baseRefLabel(data.base),
-    data.scenario_ref ? localTimeText(data.saved_at) : undefined,
-    note(data),
-  ];
+  const trailing = [data.scenario_ref ? localTimeText(data.saved_at) : undefined, note(data)];
   const finishText = (side, value) =>
     T.is_actual_delivery(side) && value ? '报工确认完工：' + localTimeText(value) : localTimeText(value);
   const rows = data.impacts.map((batch) => {
@@ -135,7 +121,7 @@ function csv(data) {
         after ? after.ordinary_unscheduled_operation_count : null,
         after ? after.deferred_operation_count : null,
       ],
-      evidence,
+      trailing,
       diagnosisCells,
     );
   });
@@ -152,11 +138,11 @@ function preparation(data) {
     '工序安排',
     '准备状态',
     '工序类别',
-    '原需求目标量',
+    '原需求数量',
     '原需求数量依据',
-    '本次执行目标量',
+    '本次执行数量',
     '本次执行数量依据',
-    '本次执行剩余',
+    '本次剩余数量',
     '准备标准工时（小时）',
     '加工标准工时（小时）',
     '所需标准工时（小时）',
@@ -168,17 +154,8 @@ function preparation(data) {
     '外协合并规则',
     '完整性',
     '缺项说明',
-    '工序编号',
-    '批次编号',
-    '任务编号',
-    '草稿编号',
-    '试调方案编号',
     '需求来源',
-    '源排产编号',
-    '源候选编号',
-    '源正式计划编号',
-    '源试调方案编号',
-    '当前汇总口径',
+    '汇总说明',
   ];
   const allRows = [
     ...data.tasks,
@@ -189,8 +166,7 @@ function preparation(data) {
   allRows.forEach((row) =>
     ['before', 'after'].forEach((side) => {
       const value = row.operation_effort[side],
-        standard = value.standard,
-        source = value.evidence_source;
+        standard = value.standard;
       const summaryScope =
         side === 'before'
           ? '计入原安排汇总'
@@ -220,34 +196,25 @@ function preparation(data) {
         standard.standard_total_hours,
         // 外协合并规则写中文；自制工序或外协没有合并规则时留空。
         value.external_cycle_days,
-        value.external_group_id,
+        value.external_group_label,
         T.merge_modes[value.external_merge_mode],
         T.effort_states[value.state],
         WorkbenchFormat.issueText(value.data_gaps.map((item) => item.message)),
-        row.operation_ref,
-        row.batch_ref,
-        row.task_ref || null,
-        data.draft_ref,
-        data.scenario_ref,
         T.effort_basis_labels[value.effort_basis],
-        source.run_ref,
-        source.candidate_ref,
-        source.plan_ref,
-        source.scenario_ref,
         summaryScope,
       ]);
     }),
   );
   return document('试调准备需求.csv', columns, rows);
 }
-// 汇总行的缺项说明：设备重叠逐对写出设备与两端，同机多段重叠各成一条。每端按这一侧的安排索引（arrangements，
-// TrialContract.sideArrangements）定位，写工序编号与所属安排编号（背景实绩写统一的背景端说明）和起止，再附设备编号：
-// 同机同起止但工序对不同的两条冲突也能分开核对。
+function endpointLabel(record, prefix, arrangements) {
+  const { operationLabel, task } = C.resolveTrialChangeoverEndpoint(record, prefix, arrangements);
+  return task ? C.taskLabel(task) : C.backgroundEndpointLabel(operationLabel);
+}
 function overlapEnd(row, prefix, label, arrangements) {
-  const { operationRef, rowRef, task } = C.resolveTrialChangeoverEndpoint(row, prefix, arrangements);
   return (
     label +
-    (task ? '工序 ' + operationRef + '（安排 ' + rowRef + '）' : C.backgroundEndpointLabel(operationRef)) +
+    endpointLabel(row, prefix, arrangements) +
     ' ' +
     localTimeText(row[prefix + '_start']) +
     ' 至 ' +
@@ -259,9 +226,7 @@ function changeoverIssueText(row, arrangements) {
   return (
     row.message +
     '（设备 ' +
-    (row.machine_label || T.changeover_name_missing.machine) +
-    '，设备编号 ' +
-    row.machine_ref +
+    C.changeoverMachine(row) +
     '：' +
     overlapEnd(row, 'previous', '前序', arrangements) +
     '；' +
@@ -279,6 +244,8 @@ function changeovers(data) {
     '未知工序数',
     '冲突数',
     '设备',
+    '前工序',
+    '后工序',
     '前工种',
     '后工种',
     '前序开工',
@@ -287,13 +254,6 @@ function changeovers(data) {
     '后序完工',
     '重叠',
     '缺项说明',
-    '设备编号',
-    '前工序编号',
-    '后工序编号',
-    '前安排编号',
-    '后安排编号',
-    '草稿编号',
-    '试调方案编号',
   ];
   const common = data.comparison.changeover_common,
     rows = [];
@@ -316,14 +276,9 @@ function changeovers(data) {
       null,
       null,
       null,
+      null,
+      null,
       WorkbenchFormat.issueText(value.issues.map((issue) => changeoverIssueText(issue, arrangements))),
-      null,
-      null,
-      null,
-      null,
-      null,
-      data.draft_ref,
-      data.scenario_ref,
     ]);
     value.events.forEach((event) =>
       rows.push([
@@ -333,7 +288,9 @@ function changeovers(data) {
         null,
         null,
         null,
-        event.machine_label,
+        C.changeoverMachine(event),
+        endpointLabel(event, 'previous', arrangements),
+        endpointLabel(event, 'next', arrangements),
         event.previous_type,
         event.next_type,
         localTimeText(event.previous_start),
@@ -342,13 +299,6 @@ function changeovers(data) {
         localTimeText(event.next_end),
         booleanText(event.overlap),
         event.conflict ? '此设备的实际安排存在重叠。' : '无',
-        event.machine_ref,
-        event.previous_operation_ref,
-        event.next_operation_ref,
-        event.previous_row_ref,
-        event.next_row_ref,
-        data.draft_ref,
-        data.scenario_ref,
       ]),
     );
   });

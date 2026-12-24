@@ -74,7 +74,7 @@ def load_reference_workspace_base(
     )
     source = decision_source(conn, run_ref, admitted_query=admitted_query)
     if source.baseline["state"] != "available":
-        reject("entity_not_found", "这次排产受理时没有正式计划，所选候选仍可查看。", 404)
+        reject("entity_not_found", "这次排产时没有正式计划，所选方案仍可查看。", 404)
     state_dict = source.state()
     base_scope = source.scope
     scope_template = {
@@ -91,6 +91,7 @@ def load_reference_workspace_base(
     default_window_bounds = source.window_bounds
     valid_candidate_refs = frozenset(row["candidate_ref"] for row in source.rows)
     _ = source.saved_run
+    _ = source.external_group_labels
     source.task_intervals("reference")
     saved_deliveries = _saved_deliveries(source, None)
     return sealed_load(
@@ -116,7 +117,7 @@ def load_reference_workspace(
 ) -> DecisionLoad:
     source = decision_source(conn, run_ref, admitted_query=admitted_query)
     if source.baseline["state"] != "available":
-        reject("entity_not_found", "这次排产受理时没有正式计划，所选候选仍可查看。", 404)
+        reject("entity_not_found", "这次排产时没有正式计划，所选方案仍可查看。", 404)
     full_view = source.resource_view == "full_candidate"
     if batch_ref is not None:
         if batch_ref not in source.batch_refs and (not full_view or batch_ref not in source.facts.baseline_batch_refs):
@@ -126,6 +127,7 @@ def load_reference_workspace(
     snapshot = bind_snapshot({"kind": "run-decision-reference", **source.scope, "batch_ref": batch_ref}, source.state())
     # The workspace projects from the saved run and the reference arrangements; saved deliveries are read here.
     _ = source.saved_run
+    _ = source.external_group_labels
     source.task_intervals("reference")
     return sealed_load(source, snapshot, _reference_workspace, batch_ref, _saved_deliveries(source, batch_ref))
 
@@ -282,7 +284,7 @@ def _build_reference_workspace_base(
                     operation_labels(facts, ref)[0],
                     "unscheduled",
                     "official_operation_unscheduled",
-                    "受理时的正式安排尚未覆盖这道工序。",
+                    "排产时的正式计划未包含这道工序。",
                 )
             )
 
@@ -458,7 +460,7 @@ def _reference_workspace(source, batch_ref, saved_deliveries):
                     operation_labels(facts, ref)[0],
                     "unscheduled",
                     "official_operation_unscheduled",
-                    "受理时的正式安排尚未覆盖这道工序。",
+                    "排产时的正式计划未包含这道工序。",
                 )
             )
     batches = {batch_ref} if batch_ref is not None else set(batch_refs)

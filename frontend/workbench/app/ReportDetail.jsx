@@ -12,9 +12,9 @@ import { EmptyState } from './ResourceControls.jsx';
 
 const fields = [
   ['actual_start', '实际开工'],
-  ['actual_end', '本次实际结束'],
+  ['actual_end', '本次完工'],
   ['completed_quantity', '本次完成数量'],
-  ['effective_processing_hours', '有效加工工时（小时）'],
+  ['effective_processing_hours', '有效工时（小时）'],
   ['remark', '备注'],
 ];
 const revisionColumns = [
@@ -30,10 +30,9 @@ function Evidence({ record }) {
         {record.record_kind_label} · {record.report_no} · {time(record.event_time, '未知')}
       </summary>
       <p>
-        登记时间：{time(record.recorded_at)}（现场记录时间）；记录人：{text(record.local_operator)}；经办人：
-        {text(record.declared_operator)}
+        登记时间：{time(record.recorded_at)}；报工来源：{WorkbenchTerms.report_sources[record.source]}；记录人：
+        {text(record.local_operator)}；经办人：{text(record.declared_operator)}
       </p>
-      <WorkbenchReference entries={{ 报工来源: WorkbenchTerms.report_sources[record.source] }} />
       <h4>逐次报工更正记录（{record.correction_history.length} 次）</h4>
       {record.correction_history.map((revision) => (
         <details key={revision.revision_ref}>
@@ -142,7 +141,7 @@ function Detail({ operationRef, input, busy, onClose, onOpenOperation, view, onV
               </dd>
             </div>
             <div>
-              <dt>有效加工工时</dt>
+              <dt>有效工时</dt>
               <dd>
                 {row.processing_hours_applicable === false ? (
                   '不适用'

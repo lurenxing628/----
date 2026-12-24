@@ -13,10 +13,10 @@ from typing import Any, Mapping, NamedTuple, Optional, Tuple
 #: 保存的切换事件按设备上的每段占用计（``ChangeoverArrangement.segment_index``），成员与未知工作按范围内的永久工序计。
 CHANGEOVER_METRIC_VERSION = "type_changeover_v2"
 #: 没有保存安排的一侧：它的扫描问题与原因，以及它的计数指标原因（``build_changeover_metrics``）。
-ARRANGEMENTS_UNAVAILABLE_MESSAGE = "比较对象缺少保存安排，工种切换次数未知。"
+ARRANGEMENTS_UNAVAILABLE_MESSAGE = "缺少已保存的排产安排，工种切换次数未知。"
 #: 一条安排缺设备或缺工种时报的缺口：(字段, 问题码, 消息)，按设备、工种的固定次序。
-MACHINE_GAP = ("machine_ref", "resource_identity_unknown", "保存安排缺少永久设备身份，切换顺序未知。")
-TYPE_GAP = ("type_ref", "process_type_unknown", "保存安排缺少实际工种身份，切换次数保留已知小计。")
+MACHINE_GAP = ("machine_ref", "resource_identity_unknown", "保存安排缺少设备信息，切换顺序未知。")
+TYPE_GAP = ("type_ref", "process_type_unknown", "保存安排缺少工种信息，切换次数仅含已确认部分。")
 ARRANGEMENT_CONFLICT_CODE = "arrangement_conflict"
 ARRANGEMENT_CONFLICT_MESSAGE = "设备上的不同工序安排重叠，工种切换统计附冲突状态。"
 
@@ -39,6 +39,7 @@ class ChangeoverArrangement:
     end: datetime
     sort_key: Tuple[Any, ...]
     display_segment_index: Optional[int] = None
+    operation_label: Optional[str] = None
 
 
 #: 一个物理占用：设备、工序与实际起止。共用它的安排（试调预约与其后记录在同一时段的报工）是同一个物理证人。

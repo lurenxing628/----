@@ -157,7 +157,7 @@ def normalize_scope(value, *, allow_check_task_ref: bool = False) -> FieldScope:
     if value.get("check_task_ref") is not None and (
         value.get("task_ref") is not None or value.get("operation_ref") is not None
     ):
-        invalid("核对任务在界状态不能与任务或工序定位同时使用。")
+        invalid("当前定位参数冲突，请刷新后重试。")
     # 省略或 None 的筛选键表示不筛；空串只对文字或枚举筛选键表示不筛，引用、批次与日期/时间边界的空串照样进入校验被拒。
     result = {
         key: item

@@ -9,7 +9,7 @@ import { useWriteSettlement } from './shared/session/write-settlement.js';
 import { SavedResult } from './shared/ui/SavedResult.jsx';
 import { isEntityNotFound, useSubjectLifecycle } from './shared/session/subject-lifecycle.js';
 import E from './ProcessStageEditor.jsx';
-import { Button, Modal, ErrorBox, Issues } from './ResourceControls.jsx';
+import { Button, CommandAction, Modal, ErrorBox, Issues } from './ResourceControls.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import ProcessFileButtons from './ProcessControls.jsx';
@@ -689,6 +689,7 @@ function DetailSession({
     onClose();
   }
   const selected = stage || (entity && entity.workflow.stage);
+  const childOwnsReplay = Boolean(entity && (entry || (!browsing && (selected === 'source' || selected === 'hours'))));
   useBrowseFocus(root, browsing, entity, selected, target);
   return (
     <div className="plana process-detail" ref={root}>
@@ -701,6 +702,16 @@ function DetailSession({
           </Button>
         )}
         <Feedback command={command} settlement={saveSettlement} />
+        {!childOwnsReplay && command.unconfirmed && (
+          <div className="toolbar">
+            <CommandAction
+              pending={command.unconfirmed}
+              busy={command.busy}
+              locked={locked}
+              onReplay={command.replay}
+            />
+          </div>
+        )}
         {fileNotice && <SavedNotice notice={fileNotice} onClose={() => setFileNotice(null)} />}
         {command.phase === 'done' && expectedStage && <SavedResult settlement={saveSettlement} subject="工艺详情" />}
         <ErrorBox error={reread.error} />
@@ -724,7 +735,6 @@ function DetailSession({
             />
             {entity.workflow.ready && (
               <div className="toolbar">
-                <span className="pill ok">三阶段资料已齐 · 已就绪</span>
                 {!browsing && (
                   <Button icon="check" onClick={() => changeStage('ready')} disabled={editingBlocked}>
                     查看汇总
@@ -779,6 +789,7 @@ function DetailSession({
                     basis={basis}
                     command={command}
                     guardOwner={guardOwner}
+                    active={!browsing && !entry && selected === 'source'}
                     disabled={editorDisabled}
                     subjectRetired={subject.retired}
                     onDirty={onDirty}
@@ -799,6 +810,7 @@ function DetailSession({
                     basis={basis}
                     command={command}
                     guardOwner={guardOwner}
+                    active={!browsing && !entry && selected === 'hours'}
                     disabled={editorDisabled}
                     subjectRetired={subject.retired}
                     onDirty={onDirty}
@@ -882,7 +894,7 @@ function DetailSession({
         >
           <div className="modal-b">
             {command.unconfirmed
-              ? '上次工艺提交结果尚未确认，放弃将丢失原提交编号，请先刷新核对。'
+              ? '上次工艺提交尚未收到结果，离开将无法核对本次结果，请先点「重试并核对结果」。'
               : '未保存的路线、归属和工时修改将被丢弃；已经保存成功的内容不受影响。'}
           </div>
         </Modal>

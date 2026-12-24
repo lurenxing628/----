@@ -55,7 +55,7 @@ class WorkbenchOutsourcingService:
     def header_from_row(header: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         """Admit a receipt header without reading its members again."""
         if header is None:
-            reject("外协原登记不存在，未改读其他对象。", "entity_not_found", 404)
+            reject("找不到这条外协登记，请刷新后重新选择。", "entity_not_found", 404)
         return header
 
     # ---- snapshots and projections ----

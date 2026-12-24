@@ -221,7 +221,12 @@ def _overlap_blocker(
                     "调整保留安排",
                 )
             else:
-                disposition, cap1_cause, other_label, action = other, "在制续占占用", "在制续占", "核对现场记录"
+                disposition, cap1_cause, other_label, action = (
+                    other,
+                    "正在加工工序（继续占机）",
+                    "正在加工工序（继续占机）",
+                    "核对现场记录",
+                )
         suffix = KEEP_MESSAGE + held.action(action)
     else:
         changes = ledger_changes_by_op[blamed["id"]]
@@ -233,7 +238,7 @@ def _overlap_blocker(
             cap1_cause, other_label = "实际生产占用", "实际生产占用"
             suffix = "请到现场记录核对报工时间，或调整预计完工时间或登记暂停。"
         else:
-            cap1_cause, other_label = "另一道在制工序连续占机", "另一道在制工序的续占"
+            cap1_cause, other_label = "另一道正在加工工序（继续占机）", "另一道正在加工工序（继续占机）"
             suffix = "请到现场记录核对预计完工时间或登记暂停。"
     if cap == 1:
         message = f"{prefix}，但{resource_label}在 {other_span} 已有{cap1_cause}。" + suffix

@@ -14,7 +14,7 @@ _METRIC_LABELS: Dict[str, Tuple[str, str]] = {
     "overdue_count": ("算法超期批次", "批次"),
     "total_tardiness_hours": ("算法总拖期", "小时"),
     "weighted_tardiness_hours": ("算法加权拖期", "小时"),
-    "makespan_hours": ("已排跨度", "小时"),
+    "makespan_hours": ("安排总时长", "小时"),
     "changeover_count": ("算法工种切换", "次"),
 }
 
@@ -46,9 +46,9 @@ OBJECTIVE_SPECS: Mapping[str, ObjectiveSpec] = MappingProxyType(
             target_objectives=("min_overdue", "min_tardiness", "min_changeover"),
         ),
         "min_tardiness": ObjectiveSpec(
-            choice_label="最少拖期小时",
-            process_label="最少拖期小时",
-            candidate_label="拖期更轻",
+            choice_label="最少总拖期小时",
+            process_label="最少总拖期小时",
+            candidate_label="超期更轻",
             metric_keys=(
                 "total_tardiness_hours",
                 "overdue_count",

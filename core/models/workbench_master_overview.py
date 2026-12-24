@@ -30,7 +30,7 @@ COLUMNS = {
         "issue_count",
         "summary",
     ),
-    "issues": ("business_code", "label", "domain", "status", "title", "evidence", "action", "rule"),
+    "issues": ("business_code", "label", "domain", "status", "title", "evidence", "action"),
 }
 
 
@@ -48,7 +48,7 @@ def _malformed_scope():
 
 
 def _oversized_scope():
-    invalid("主数据筛选范围过长。")
+    invalid("资料筛选范围过长。")
 
 
 def read_scope(text):

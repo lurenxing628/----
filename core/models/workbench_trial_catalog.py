@@ -29,9 +29,9 @@ class TrialCatalogScope:
         if self.status not in allowed:
             reject("invalid_input", "列表的状态筛选不对，请重新选择。", 400)
         if self.page > MAX_CATALOG_ROWS:
-            reject("invalid_input", "页码必须是 1 至 100000 的整数。", 400)
+            reject("invalid_input", "页码填写有误，请回到第 1 页重新查询。", 400)
         if self.size > 50:
-            reject("invalid_input", "每页条数必须是 1 至 50 的整数。", 400)
+            reject("invalid_input", "每页条数请选 1 至 50 之间。", 400)
         if (self.base_kind is None) != (self.base_ref is None):
             reject("invalid_input", "按来源筛选时，来源类型和来源编号要一起选。", 400)
         if self.draft_ref is not None:
@@ -40,7 +40,7 @@ class TrialCatalogScope:
             reference(self.draft_ref)
         if self.base_kind is not None:
             if self.base_kind not in TRIAL_BASE_KIND_VALUES:
-                reject("invalid_input", "基础来源类型必须为正式计划、排产候选或试调方案。", 400)
+                reject("invalid_input", "来源类型必须为正式计划、候选方案或试调方案。", 400)
             reference(self.base_ref)
 
     def scope(self):

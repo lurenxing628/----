@@ -74,8 +74,7 @@ function useCommands(onReceipt, currentTargetKey) {
   }
 
   async function execute(intent, token) {
-    if (running.current || refreshLock.isRefreshing()) return false;
-    if (intentKey.isUnconfirmed()) return dispatch(intentKey.frozen());
+    if (running.current || refreshLock.isRefreshing() || intentKey.isUnconfirmed()) return false;
     const originKey = activeKey.current;
     const entry = intentKey.acquire(token, { intent, originKey });
     return dispatch(entry);

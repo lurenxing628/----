@@ -83,7 +83,7 @@ function Timeline({ task }) {
           '\n' +
           C.date(row.start) +
           ' 至 ' +
-          (row.end ? C.date(row.end) : '结束未填写');
+          (row.end ? C.date(row.end) : '完工未填写');
         const left = row.startMs !== null ? position(row.startMs) : 0;
         const span = row.end ? position(row.endMs) - left : 0;
         const lines = V.taskLines(
@@ -141,7 +141,7 @@ function Timeline({ task }) {
               <strong>{row.label}</strong>
               <small>
                 {row.detail}
-                {!row.end && ' · 结束待补'}
+                {!row.end && ' · 完工待补'}
               </small>
             </div>
             <div className="field-timeline-track">
@@ -219,16 +219,16 @@ function History({ record }) {
   return (
     <div className="field-history">
       <dl>
-        <dt>录入时间</dt>
+        <dt>登记时间</dt>
         <dd>{C.date(record.recorded_at)}</dd>
         <dt>记录人</dt>
         <dd>{C.display(record.local_operator)}</dd>
         <dt>经办人</dt>
         <dd>{C.display(record.declared_operator)}</dd>
-        <dt>录入来源</dt>
+        <dt>报工来源</dt>
         <dd>{WorkbenchTerms.report_sources[record.source]}</dd>
       </dl>
-      <WorkbenchReference entries={{ 报工编号: record.report_ref, 报工版本编号: record.revision_ref }} />
+      <WorkbenchReference entries={{ 记录编号: record.report_ref, 版本编号: record.revision_ref }} />
       {history.map((item, index) => {
         const prior = index > 0 ? history[index - 1] : null,
           coverChanged = prior !== null && prior.temporary_cover !== item.temporary_cover;
@@ -679,7 +679,7 @@ function FieldDetail({
             </div>
             {p.open_pause && (
               <span className="field-note" data-field-pause-status>
-                暂停让机中（{C.date(p.open_pause.paused_at)} · {p.open_pause.reason}）
+                暂停中（{C.date(p.open_pause.paused_at)} · {p.open_pause.reason}）
               </span>
             )}
             {!p.open_pause && p.finish_estimate && (
@@ -696,7 +696,6 @@ function FieldDetail({
             )}
             <span className="field-note">
               计划应做 {C.quantity(task.quantity)} 件 · 批次 {C.quantity(task.batch_quantity)} 件
-              {task.quantity_reason ? ' · ' + C.quantityReasons[task.quantity_reason] : ''}
             </span>
             {ArrangementExecutor.isExternal(task.source) && (
               <span className="field-note">{ArrangementExecutor.supplierText(task.planned_supplier_label)}</span>
@@ -731,7 +730,7 @@ function FieldDetail({
               <thead>
                 <tr>
                   {[
-                    '报工编号',
+                    '报工单号',
                     '本次数量',
                     '实际开工',
                     '本次完工',

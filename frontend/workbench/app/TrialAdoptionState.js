@@ -120,7 +120,6 @@ function useSession({ data, disabled, onAdopted, beforeOpen, onReloadDraft, onSy
       : { reason: frozenValues.reason || '', declared_operator: frozenValues.declared_operator }
     : draft;
   const editLocked = effectiveBusy || unconfirmed || draftClosed;
-  const handlerHint = memory.hint(displayedDraft.declared_operator, !editLocked);
   const guardOwner = WorkbenchGuards.useDirtyGuard({
     owner: guardId,
     // 只读核对（预检与刷新）不算未保存内容：守卫只算在途采用、结果未决与用户填写的名称、原因和经办人。
@@ -402,8 +401,6 @@ function useSession({ data, disabled, onAdopted, beforeOpen, onReloadDraft, onSy
     result,
     committedInput,
     committedPreview,
-    memoryNotice: memory.notice,
-    handlerHint,
     draft: displayedDraft,
     open,
     preview,

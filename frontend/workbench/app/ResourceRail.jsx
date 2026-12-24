@@ -18,10 +18,9 @@ const READ_FALLBACK = '产能链读取失败，请刷新后重试。';
 const COLLAPSED_CHOICE_KEY = 'aps_resource_rail_collapsed';
 function readCollapsedChoice() {
   try {
-    const value = sessionStorage.getItem(COLLAPSED_CHOICE_KEY);
-    return { collapsed: value === 'true' ? true : value === 'false' ? false : null, error: '' };
+    return sessionStorage.getItem(COLLAPSED_CHOICE_KEY) === 'true';
   } catch (_) {
-    return { collapsed: null, error: '无法读取产能链显示设置，当前已展开，仍可手动收起。' };
+    return false;
   }
 }
 function processText(item) {
@@ -214,18 +213,14 @@ function ResourceRail({ node, counts, onNode, onNavigate, disabled }) {
     data = summary.result && summary.result.data,
     items = data ? data.readiness.items : null,
     calendar = data ? data.calendar : null;
-  const [choice, setChoice] = React.useState(readCollapsedChoice);
-  const compact = choice.collapsed === true;
+  const [compact, setCompact] = React.useState(readCollapsedChoice);
   const process = compact ? null : processText(items && items.process);
   function toggle() {
     const next = !compact;
-    let error = '';
     try {
       sessionStorage.setItem(COLLAPSED_CHOICE_KEY, String(next));
-    } catch (_) {
-      error = '无法保存产能链显示设置，当前显示已切换；重新打开时可能恢复原设置。';
-    }
-    setChoice({ collapsed: next, error });
+    } catch (_) {}
+    setCompact(next);
   }
   const readError = summary.error && errorText(summary.error, READ_FALLBACK);
   const countText = (key) => {
@@ -358,11 +353,6 @@ function ResourceRail({ node, counts, onNode, onNavigate, disabled }) {
           {compact ? '展开产能链' : '收起产能链'}
         </Button>
       </div>
-      {choice.error && (
-        <p className="muted" role="alert">
-          {choice.error}
-        </p>
-      )}
       {notices.length > 0 && (
         <ul className="rail-notices" role="alert">
           {notices.map((text) => (

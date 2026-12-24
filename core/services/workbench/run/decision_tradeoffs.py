@@ -3,11 +3,14 @@ and the dashboard name each difference's supporting detail targets."""
 
 from collections import Counter, defaultdict
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Any, Dict, cast
+from typing import Any, Dict, Mapping, cast
 
+from core.models.resource_identity import resource_display_label
+from core.models.workbench_resource_file import DISPLAY_NAMES
 from core.services.workbench.facts.resource_summary import supporting_resource_refs
 
 from .decision_changeovers import changeover_event_drill, changeover_event_ref
+from .decision_export_scope import DETAIL_TITLES
 from .decision_impact import drill_target
 
 _GROUP_PRIORITY = {"completeness": 0, "delivery": 1, "resources": 2, "preparation": 3, "stability": 4, "time": 5}
@@ -21,6 +24,19 @@ _EVENT_IDENTITY = (
     "previous_segment_index",
     "next_segment_index",
 )
+
+
+def format_operation_label(labels: Mapping[str, Any]) -> str:
+    """Readable operation text ``批次号 · 工序号 工序名（分件 X）`` (no parentheses without piece_id)."""
+    step = " ".join(str(v) for v in (labels["sequence"], labels["process_label"]) if v is not None and v != "")
+    piece_id = labels["piece_id"]
+    piece = f"（分件 {piece_id}）" if piece_id is not None and piece_id != "" else ""
+    return " · ".join(part for part in (labels["batch_label"], step + piece) if part)
+
+
+def _resource_support_label(source, kind: str, ref: str, name: str) -> str:
+    code = source.resource_business_codes((ref,)).get(ref)
+    return f"{DISPLAY_NAMES[kind]} · {resource_display_label(code, name)}"
 
 
 def detail_drill(source, candidate_ref, tab, query):
@@ -39,10 +55,11 @@ def detail_drill(source, candidate_ref, tab, query):
     }
 
 
-def detail_support(source, candidate_ref, kind, ref, tab, query):
+def detail_support(source, candidate_ref, kind, ref, tab, query, *, label: str):
     return {
         "kind": kind,
         "ref": ref,
+        "label": label,
         "candidate_ref": candidate_ref,
         "side": "selected",
         "drill": detail_drill(source, candidate_ref, tab, query),
@@ -52,7 +69,13 @@ def detail_support(source, candidate_ref, kind, ref, tab, query):
 def batch_support(source, candidate_ref, ref):
     """One batch in the batch detail with every delivery state listed."""
     support = detail_support(
-        source, candidate_ref, "batch", ref, "batches", {"batch_ref": ref, "delivery_filter": "all"}
+        source,
+        candidate_ref,
+        "batch",
+        ref,
+        "batches",
+        {"batch_ref": ref, "delivery_filter": "all"},
+        label=source.batch_label(ref),
     )
     support["drill"]["batch_ref"] = ref
     return support
@@ -63,9 +86,16 @@ def resource_supports(source, candidate_ref, definition, delta, before_window, a
     the common catalog and ``before_window(ref)`` / ``after_window(ref)``, called only for comparable non-zero
     per-resource differences), each opening its resource detail."""
     kind = definition["key"].split("_", 1)[0]
+    names_by_ref = {row["ref"]: row["label"] for row in source.resource_catalog if row["kind"] == kind}
     return [
         detail_support(
-            source, candidate_ref, "resource", ref, "resources", {"resource_kind": kind, "resource_ref": ref}
+            source,
+            candidate_ref,
+            "resource",
+            ref,
+            "resources",
+            {"resource_kind": kind, "resource_ref": ref},
+            label=_resource_support_label(source, kind, ref, names_by_ref[ref]),
         )
         for ref in supporting_resource_refs(source.resource_catalog, before_window, after_window, definition, delta)
     ]
@@ -92,6 +122,7 @@ def operation_support(source, candidate_ref, ref, *, row_ref, task_bounds, batch
     return {
         "kind": "operation",
         "ref": ref,
+        "label": format_operation_label(source.operation_labels((ref,))[ref]),
         "candidate_ref": candidate_ref,
         "side": "reference" if before else "selected",
         "drill": drill,
@@ -153,7 +184,13 @@ def changeover_supports(source, candidate_ref, definition, delta, events, bounds
     if definition["key"] == "changed_machine_count":
         return [
             detail_support(
-                source, candidate_ref, "resource", ref, "changeovers", {"machine_ref": ref, "event_side": side}
+                source,
+                candidate_ref,
+                "resource",
+                ref,
+                "changeovers",
+                {"machine_ref": ref, "event_side": side},
+                label=_resource_support_label(source, "machine", ref, target[ref][0]["machine_label"]),
             )
             for ref in sorted(set(target) - set(other))[:3]
         ]
@@ -166,11 +203,18 @@ def changeover_supports(source, candidate_ref, definition, delta, events, bounds
         ),
         key=_event_order,
     )[:3]
-    found = bounds(side, list(dict.fromkeys(row["next_operation_ref"] for row in rows)))
+    next_refs = list(dict.fromkeys(row["next_operation_ref"] for row in rows))
+    found = bounds(side, next_refs)
+    machine_codes = source.resource_business_codes({row["machine_ref"] for row in rows})
+    op_labels = source.operation_labels(next_refs)
     return [
         {
             "kind": "changeover",
             "ref": changeover_event_ref(side, row),
+            "label": (
+                f"{resource_display_label(machine_codes.get(row['machine_ref']), row['machine_label'])}："
+                f"{format_operation_label(op_labels[row['next_operation_ref']])}"
+            ),
             "candidate_ref": candidate_ref,
             "side": side,
             "drill": changeover_event_drill(
@@ -205,7 +249,12 @@ def collection_support(source, candidate_ref, definition):
         else "operations"
     )
     query = {"resource_kind": definition["key"].split("_", 1)[0]} if group == "resources" else {}
-    return detail_support(source, candidate_ref, "collection", None, tab, query)
+    label = (
+        f"{DETAIL_TITLES['resources']}（{DISPLAY_NAMES[query['resource_kind']]}）"
+        if tab == "resources"
+        else DETAIL_TITLES[tab]
+    )
+    return detail_support(source, candidate_ref, "collection", None, tab, query, label=label)
 
 
 def _number(value, unit, precision):
@@ -264,7 +313,7 @@ def tradeoff_entry(definition, delta, *, scope, supporting_refs, compared_batch_
     elif state == "not_applicable":
         text = label + "：" + reason["message"] if reason else label + "在当前范围不适用。"
     elif value == 0:
-        text = label + "与当前基准相同。"
+        text = label + "与对比基准相同。"
     else:
         text = _change(label, value, unit, precision)
     return {

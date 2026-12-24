@@ -1,34 +1,31 @@
 let listeners = [],
   current,
-  error = '';
+  storageWriteFailed = false;
 const valid = (value) => value === 'light' || value === 'dark';
 
 function read() {
   try {
-    // 本机偏好只有 aps_theme 一个键；没有时用服务端模板也在读的同名 cookie。
     const stored = localStorage.getItem('aps_theme');
+    if (valid(stored)) return stored;
     const cookie = document.cookie.match(/(?:^|;\s*)aps_theme=(light|dark)(?:;|$)/);
-    return {
-      theme: valid(stored) ? stored : cookie ? cookie[1] : 'light',
-      error: stored && !valid(stored) ? '已忽略无效的主题设置。' : '',
-    };
+    if (cookie) return cookie[1];
+    return current !== undefined ? current : 'light';
   } catch (_) {
-    return { theme: 'light', error: '无法读取本机主题偏好，当前使用浅色。' };
+    return current !== undefined ? current : 'light';
   }
 }
 
 function notify() {
   listeners.forEach((listener) => {
-    listener({ theme: current, error });
+    listener({ theme: current });
   });
 }
 
 function refresh() {
-  const result = read();
-  // Window focus and pageshow re-read the preference; an unchanged value must not re-render the whole shell.
-  if (result.theme === current && result.error === error) return;
-  current = result.theme;
-  error = result.error;
+  if (storageWriteFailed && current !== undefined) return;
+  const next = read();
+  if (next === current) return;
+  current = next;
   document.documentElement.setAttribute('data-theme', current);
   notify();
 }
@@ -36,21 +33,21 @@ function refresh() {
 // value 只来自顶栏与系统页的浅色/深色两个固定选项。
 function set(value) {
   current = value;
-  error = '';
   document.documentElement.setAttribute('data-theme', value);
   try {
     localStorage.setItem('aps_theme', value);
     document.cookie = 'aps_theme=' + value + '; Path=/; Max-Age=31536000; SameSite=Lax';
+    storageWriteFailed = false;
   } catch (_) {
-    error = '主题已切换，但本机偏好未保存。';
+    storageWriteFailed = true;
   }
   notify();
-  return { theme: current, error };
+  return { theme: current };
 }
 
 function get() {
   if (current === undefined) refresh();
-  return { theme: current, error };
+  return { theme: current };
 }
 
 function subscribe(listener) {

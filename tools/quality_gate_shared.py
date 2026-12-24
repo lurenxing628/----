@@ -47,6 +47,8 @@ ENTRY_DEAD_PATH_LITERALS = "dead_path_literals"
 ENTRY_OVER_DEFENSE = "over_defense"
 ENTRY_DEAD_CODE_ISLANDS = "dead_code_islands"
 ENTRY_READ_CACHE_BOUNDARY = "read_cache_boundary"
+ENTRY_UI_COPY = "ui_copy"
+ENTRY_TABLE_DOCS_SYNC = "table_docs_sync"
 ENTRY_SOLVER_GO_GATE = "solver_go_gate"
 ENTRY_FULL_TEST_DEBT = "full_test_debt"
 
@@ -57,6 +59,8 @@ DAILY_FAST_RATCHET_CHECK_IDS: Tuple[str, ...] = (
     ENTRY_DEAD_PATH_LITERALS,
     ENTRY_OVER_DEFENSE,
     ENTRY_READ_CACHE_BOUNDARY,
+    ENTRY_UI_COPY,
+    ENTRY_TABLE_DOCS_SYNC,
 )
 # 全量发版档的全部边界棘轮（含 dead_code_islands）。
 BOUNDARY_RATCHET_CHECK_IDS: Tuple[str, ...] = (
@@ -67,6 +71,7 @@ BOUNDARY_RATCHET_CHECK_IDS: Tuple[str, ...] = (
 FORMAL_FULL_TEST_PYTEST_ARGS = [
     "tests",
     "tools/host_tests/test_gate_entrypoints.py",
+    "tools/host_tests/test_scan_ui_copy.py",
     "-q",
     "--tb=short",
     "-ra",
@@ -476,6 +481,62 @@ def _boundary_ratchet_specs() -> List[GateCheckSpec]:
                 "tools/path_roles.py",
                 "tools/scan_read_cache_boundary.py",
             ),
+        ),
+        GateCheckSpec(
+            check_id=ENTRY_UI_COPY,
+            display="python -m tools.scan_ui_copy --quiet-when-clean",
+            args=("python", "-m", "tools.scan_ui_copy", "--quiet-when-clean"),
+            input_file_scopes=(
+                "frontend/workbench/app/**/*.js",
+                "frontend/workbench/app/**/*.jsx",
+                "templates/workbench/**/*.html",
+                "templates/error.html",
+                "templates/error_base.html",
+                "static/docs/scheduler_manual.md",
+                "core/services/workbench/**/*.py",
+                "core/services/execution/**/*.py",
+                "core/services/common/excel_validators.py",
+                "core/services/material/stage_availability.py",
+                "core/services/process/template_source.py",
+                "core/services/scheduler/config/config_field_spec.py",
+                "core/services/scheduler/template_lineage.py",
+                "core/services/scheduler/template_lineage_query.py",
+                "core/services/scheduler/execution/execution_ledger_adapter.py",
+                "core/services/scheduler/execution/execution_ledger_guard.py",
+                "core/services/system/workbench_overview.py",
+                "web/routes/workbench/**/*.py",
+                "web/viewmodels/page_manuals_registry.py",
+                "core/models/workbench_*.py",
+                "core/models/calendar_periods.py",
+                "core/models/external_context.py",
+                "core/models/objective.py",
+                "core/models/operation_log_labels.py",
+                "core/models/scheduler_public_errors.py",
+                "core/shared/app_error_messages.py",
+                "core/shared/field_labels.py",
+                "web/error_boundary.py",
+                "web/error_handlers.py",
+                "web/bootstrap/workbench_*.py",
+                "data/repositories/workbench_run_repo.py",
+            ),
+            config_file_scopes=("tools/ui_copy_glossary.json",),
+            tool_file_scopes=(
+                "tools/scan_ui_copy.py",
+                "tools/over_defense_comments.py",
+                "tools/long_gate_paths.py",
+            ),
+        ),
+        GateCheckSpec(
+            check_id=ENTRY_TABLE_DOCS_SYNC,
+            display="python -m tools.generate_table_docs --check",
+            args=("python", "-m", "tools.generate_table_docs", "--check"),
+            input_file_scopes=(
+                "static/docs/scheduler_manual.md",
+                "core/models/workbench_table_catalog.py",
+                "core/models/workbench_table_descriptor.py",
+                "core/models/workbench_*_file.py",
+            ),
+            tool_file_scopes=("tools/generate_table_docs.py", "tools/long_gate_paths.py"),
         ),
         _ratchet_spec(
             ENTRY_DEAD_CODE_ISLANDS,

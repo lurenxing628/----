@@ -14,7 +14,7 @@ from core.models.workbench_run_candidate import (
     RunCandidateReadScope,
     reject,
 )
-from core.services.workbench.facts.candidate_read_source import CandidateReadSource, candidate_snapshot_identity
+from core.services.workbench.facts.candidate_read_source import candidate_snapshot_identity
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
 from core.services.workbench.run.candidate_analysis import read_candidate_analysis
@@ -23,6 +23,7 @@ from core.services.workbench.run.candidate_export import write_run_candidate_exp
 from core.services.workbench.run.candidate_history import read_candidate_history
 from core.services.workbench.run.candidates import (
     CandidateWorkspaceBase,
+    CandidateWorkspaceSource,
     WorkbenchRunCandidateQueryService,
     build_candidate_workspace_base,
     project_candidate_workspace_from_base,
@@ -82,7 +83,7 @@ def candidate_response(token, run_read):
         issue_snapshot=snap.issue,
         byte_limit=MAX_RESPONSE_BYTES,
         too_large_code="candidate_capacity_exceeded",
-        too_large_message="这次要读的候选方案数据太多，系统没有给出不完整结果。请缩小筛选范围后点「刷新」。",
+        too_large_message="这次要读的候选方案数据太多，请缩小筛选范围后点「刷新」。",
     )
 
 
@@ -125,11 +126,11 @@ def run_candidate_workspace(candidate_ref):
         def _load_base(
             _ctx: Any,
             _publish_binding: Any,
-        ) -> Tuple[CandidateReadSource, Dict[str, Any]]:
+        ) -> Tuple[CandidateWorkspaceSource, Dict[str, Any]]:
             return WorkbenchRunCandidateQueryService(g.db).load_workspace_source(candidate_ref)
 
         def _project_base(
-            loaded: Tuple[CandidateReadSource, Dict[str, Any]],
+            loaded: Tuple[CandidateWorkspaceSource, Dict[str, Any]],
         ) -> Tuple[CandidateWorkspaceBase, Dict[str, Any]]:
             source, candidate_dto = loaded
             return build_candidate_workspace_base(source, candidate_dto=candidate_dto)
@@ -166,7 +167,7 @@ def run_candidate_workspace(candidate_ref):
         issue_snapshot=snap.issue,
         byte_limit=MAX_RESPONSE_BYTES,
         too_large_code="candidate_capacity_exceeded",
-        too_large_message="这次要读的候选方案数据太多，系统没有给出不完整结果。请缩小筛选范围后点「刷新」。",
+        too_large_message="这次要读的候选方案数据太多，请缩小筛选范围后点「刷新」。",
     )
 
 

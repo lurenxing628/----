@@ -50,9 +50,8 @@ def render_minimal_error_page(
         f'<p class="message"><strong>提示：</strong>{message_text}</p>'
         f"{extra_html}"
         f'<p class="hint"><strong>发生时刻：</strong>{occurred_at}</p>'
-        # 本页只在 render_template 抛错后输出，不依赖 Flask 的模板与路由构建，系统管理页的入口只写裸路径文本
-        '<p class="hint">可打开 /workbench?view=system 的「系统管理」页，按上面的发生时刻查找报错详情；'
-        "如果问题反复出现，请联系维护人员。</p>"
+        '<p class="hint">可打开 <a href="/workbench?view=system">系统管理</a> 按上面的发生时刻查找报错详情，'
+        '或返回 <a href="/workbench">工作台</a>；如果问题反复出现，请联系维护人员。</p>'
         "</main>"
         "</body>"
         "</html>"

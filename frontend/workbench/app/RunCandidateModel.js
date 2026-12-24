@@ -42,18 +42,47 @@ const executionTexts = {
 function executionValue(value, key = 'execution_state') {
   const table = executionTexts[key];
   if (table && value != null) return Object.prototype.hasOwnProperty.call(table, value) ? table[value] : '其他取值';
-  if (['first_actual_start', 'confirmed_finish'].includes(key)) return timeLabel(value);
   if (typeof value === 'boolean')
     return ['records_complete', 'quantity_complete'].includes(key) ? (value ? '完整' : '不完整') : value ? '是' : '否';
   return typeof value === 'string' ? value : number(value);
 }
-function executionField(task, key) {
-  const value = task.execution_at_generation[key];
-  if (value !== null && value !== undefined) return executionValue(value, key);
+function executionMissing(task, key) {
   const problem = task.data_gaps.find(
     (row) => row.field === 'execution_at_generation.' + key || row.field === 'execution_at_generation',
   );
   return problem ? problem.message : '保存时未记录' + executionLabels[key] + '。';
+}
+function executionField(task, key) {
+  const execution = task.execution_at_generation,
+    value = execution[key];
+  if (value === null || value === undefined) return executionMissing(task, key);
+  return executionValue(value, key);
+}
+function executionRows(task) {
+  const execution = task.execution_at_generation;
+  const range =
+    execution.first_actual_start || execution.confirmed_finish
+      ? WorkbenchFormat.rangeParts(execution.first_actual_start, execution.confirmed_finish)
+      : null;
+  return Object.keys(execution).map((key) => {
+    const value = execution[key];
+    if (
+      value === null ||
+      value === undefined ||
+      (value === '' && (key === 'first_actual_start' || key === 'confirmed_finish'))
+    )
+      return { key, label: executionLabels[key], text: executionMissing(task, key) };
+    if (key === 'first_actual_start' || key === 'confirmed_finish') {
+      const start = key === 'first_actual_start';
+      return {
+        key,
+        label: executionLabels[key],
+        text: start ? range.startText : range.endText,
+        title: start ? range.startExact : range.endExact,
+      };
+    }
+    return { key, label: executionLabels[key], text: executionValue(value, key) };
+  });
 }
 function quantityLabel(task, key = 'quantity') {
   if (task[key] !== null) return number(task[key]);
@@ -179,8 +208,8 @@ function segmentResourceLabel(side, seg, kind) {
 function laneLabel(row, reference) {
   const count = row.baseline || row.point ? row.laneCount : row.normalLaneCount;
   const suffix = count > 1 ? ' ' + (row.lane + 1) + '/' + count : '';
-  if (row.baseline) return '原安排' + (row.baselinePoint ? ' · 零工时点' : '') + suffix;
-  if (row.point) return (reference ? '正式归档 · ' : '') + '零工时点' + suffix;
+  if (row.baseline) return '原安排' + (row.baselinePoint ? ' · 零工时工序' : '') + suffix;
+  if (row.point) return (reference ? '正式归档 · ' : '') + '零工时工序' + suffix;
   return count > 1 ? (reference ? '正式归档 · ' : '') + '重叠子行' + suffix : reference ? '正式归档' : '新安排';
 }
 // segIndex 为 null 是整道工序；给出段序号时写这一段的起止与资源，并附整道起止。
@@ -196,10 +225,8 @@ function title(t, segIndex = null) {
     pieceLabel(t),
     '本工序目标量：' + quantityLabel(t) + ' · 归档整批量：' + quantityLabel(t, 'batch_quantity'),
     (seg ? SegmentLaneModel.segmentOrdinal(segIndex, t.occupied_segments.length, seg) : '') +
-      timeLabel(start) +
-      ' 至 ' +
-      timeLabel(end),
-    seg ? '整道工序：' + timeLabel(t.start) + ' 至 ' + timeLabel(t.end) : null,
+      WorkbenchFormat.rangeParts(start, end).text,
+    seg ? '整道工序：' + WorkbenchFormat.rangeParts(t.start, t.end).text : null,
     PointContract.isPoint(t) ? '零工时工序 · 不占设备人员' : null,
     WorkbenchTerms.is_retained(t) ? '保留原因：' + WorkbenchTerms.retention_reasons[t.retention_reason] : null,
     ArrangementExecutor.summary(t.source, t.supplier && t.supplier.label, '设备：' + machine + '\n人员：' + operator),
@@ -382,6 +409,7 @@ const RunCandidateModel = {
   executionLabels,
   executionValue,
   executionField,
+  executionRows,
 };
 export {
   RunCandidateModel,
@@ -412,5 +440,6 @@ export {
   executionLabels,
   executionValue,
   executionField,
+  executionRows,
 };
 export default RunCandidateModel;

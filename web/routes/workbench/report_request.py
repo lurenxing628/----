@@ -27,15 +27,11 @@ def arguments(export=False, detail=False):
     allowed = set(REPORT_SCOPE_KEYS) | {"topic", "page", "size", "sort", "direction", "snapshot_ref"}
     if export:
         allowed.add("format")
-    single_value_arguments(
-        allowed, message="报表的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。"
-    )
+    single_value_arguments(allowed, message="报表的筛选条件有重复或不支持的项，请刷新页面后重新选择。")
     scope = ReportScope(**{key: request.args[key] for key in REPORT_SCOPE_KEYS if key in request.args})
     topic = request.args.get("topic", DEFAULT_REPORT_TOPIC)
     if topic not in REPORT_TOPICS:
-        raise WorkbenchCommandRejected(
-            "invalid_input", "这个报表专题不支持，报表没有变化。请从侧栏进入「报表中心」重新选择。", 400
-        )
+        raise WorkbenchCommandRejected("invalid_input", "这个报表专题不支持，请从侧栏进入「报表中心」重新选择。", 400)
     page = _report_page(topic)
     token = request.args.get("snapshot_ref")
     if (export or detail) and not token:

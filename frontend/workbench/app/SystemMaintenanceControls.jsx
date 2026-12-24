@@ -1,6 +1,6 @@
 import React from './shared/runtime/react.js';
 import A from './SystemMaintenanceAPI.js';
-import { Button as BaseButton, Modal } from './ResourceControls.jsx';
+import { Button as BaseButton, CommandAction, Modal } from './ResourceControls.jsx';
 import { SMIcon } from './shared/ui/icons.jsx';
 import { WorkbenchError, WorkbenchReference } from './WorkbenchReferences.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
@@ -58,8 +58,6 @@ function Confirm({ action, row, reason, onClose, onConfirm }) {
             <strong>{row.filename}</strong>
             <br />
             文件修改时间 {WorkbenchFormat.dateTime(row.time)} · {row.size_bytes} 字节
-            <br />
-            文件存在，本次还没有做完整性检查。
           </p>
         )}
         <p>
@@ -103,7 +101,7 @@ function Confirm({ action, row, reason, onClose, onConfirm }) {
     </Modal>
   );
 }
-function Outcome({ command }) {
+function Outcome({ command, showConfigReplay }) {
   const { intent, result, error, busy, unconfirmedFile } = command;
   if (!intent && !result && !error && !unconfirmedFile) return null;
   const op = result && result.kind === 'file_operation' && result.operation;
@@ -117,7 +115,7 @@ function Outcome({ command }) {
       <div className="sm-section-head">
         <h3>{intent ? intent.summary : unconfirmedFile ? unconfirmedFile.summary : '维护操作结果'}</h3>
         <div className="sm-actions">
-          {!busy && !command.suspended && !unconfirmedFile && (
+          {(result || error) && !busy && !command.suspended && !unconfirmedFile && !command.configUnconfirmed && (
             <Button icon="check" disabled={command.configRefreshing} onClick={command.acknowledgeOutcome}>
               确认结果
             </Button>
@@ -125,17 +123,15 @@ function Outcome({ command }) {
         </div>
       </div>
       <ErrorBox error={error} />
-      {command.configUnconfirmed && !busy && !command.maintenanceRequired && (
+      {showConfigReplay && command.configUnconfirmed && !command.maintenanceRequired && (
         <div className="sm-actions">
-          <Button
-            icon="refresh-cw"
-            className="btn primary"
-            disabled={command.configReplayLocked || command.configRefreshing}
-            reason={command.configReplayReason}
-            onClick={command.replayConfig}
-          >
-            重试核对上次结果
-          </Button>
+          <CommandAction
+            pending={command.configUnconfirmed}
+            busy={busy}
+            locked={command.configReplayLocked || command.configRefreshing}
+            replayReason={command.configReplayReason}
+            onReplay={command.replayConfig}
+          />
         </div>
       )}
       {busy && <p role="status">正在执行维护操作，请稍候…</p>}
@@ -217,7 +213,7 @@ function Outcome({ command }) {
         <div role="status">
           <p>
             {result.command.result === 'committed'
-              ? '八项维护配置已保存，操作记录已留存。'
+              ? '维护配置已保存，操作记录已留存。'
               : '配置没有变化，没有写入新的操作记录。'}
           </p>
           <WorkbenchReference label="保存结果编号" value={result.command.receipt_ref} />
@@ -264,7 +260,7 @@ function Preferences({ theme, onSetTheme, pageSize, onPageSize }) {
     </section>
   );
 }
-const SystemMaintenanceControls = { Button, ErrorBox, Confirm, Outcome, Preferences };
+const SystemMaintenanceControls = { Button, CommandAction, ErrorBox, Confirm, Outcome, Preferences };
 
-export { SystemMaintenanceControls, Button, ErrorBox, Confirm, Outcome, Preferences };
+export { SystemMaintenanceControls, Button, CommandAction, ErrorBox, Confirm, Outcome, Preferences };
 export default SystemMaintenanceControls;

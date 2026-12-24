@@ -23,7 +23,7 @@ function Controls({
     criticalUnseen = active.critical.size - geometry.criticalVisible;
   return (
     <div className="wb-gantt-graph-tools">
-      <label title="关键任务始终用金色标记。开启后显示全部关键链；指向或选中工序时只显示该分件工艺。">
+      <label title="关键工序始终用金色标记。开启后显示全部关键链；指向或选中工序时只显示该分件工艺。">
         <input
           type="checkbox"
           checked={enabled && !incomplete}
@@ -44,7 +44,7 @@ function Controls({
           )
         ) : (
           <>
-            {active.critical.size} 道关键任务{criticalUnseen > 0 && '（画面外 ' + criticalUnseen + ' 道）'}
+            {active.critical.size} 道关键工序{criticalUnseen > 0 && '（画面外 ' + criticalUnseen + ' 道）'}
           </>
         )}
       </span>

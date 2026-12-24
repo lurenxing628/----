@@ -9,7 +9,7 @@ from core.models.workbench_trial_scenario_archive import SCENARIO_ROW_FORMAT, ch
 
 
 def invalid() -> NoReturn:
-    reject("adoption_history_invalid", "采用记录里的试调方案、草稿和结果对不上，这里没有改动原记录。请刷新后重试。")
+    reject("adoption_history_invalid", "采用记录里的试调方案、草稿和结果对不上，请刷新后重试。")
 
 
 def read_scenario_lineage(repo, scenario_ref: str) -> Dict[str, Any]:

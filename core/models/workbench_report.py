@@ -53,7 +53,7 @@ def validate_date_range(
 
 def validate_report_common(source: str, plan_ref: Optional[str], query: str) -> None:
     if source != "production":
-        reject("此入口只读取真实数据，不以演示数据替代。")
+        reject("当前数据来源无效，请刷新页面后重试。")
     reference(plan_ref)
     if type(query) is not str or len(query) > 200:
         reject("分析范围或搜索文字无效。")
@@ -150,7 +150,7 @@ class ReportPage:
     def _validate_pages(self, total: int) -> int:
         pages = page_count(total, self.size)
         if self.number > pages:
-            reject("页码超出当前范围，请明确选择有效页码。")
+            reject("页码超出当前范围，请重新选择有效页码。")
         return pages
 
     def _sort_rows(self, rows, key_getter: Optional[Callable[[Any, str], Any]] = None):

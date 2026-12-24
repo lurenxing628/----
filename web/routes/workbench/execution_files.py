@@ -68,7 +68,7 @@ def _classify_and_targets(files, cohorts, ws_scope, source):
 
 @read_endpoint
 def field_file_preview():
-    shape = "请先选择一个文件，报工还没有写入。请点「选择文件」后再点「开始预检」。"
+    shape = "请先选择一个文件，再点「开始预检」。"
     read_upload_form(set(), transport=shape, shape=shape)
     content = request.files["file"].read(BYTE_LIMIT + 1)
     # 文件先在读事务外解析，再在读快照内单次预分类、只读本文件实际待核对的目标任务与核对要读的事实，读快照结束后再核对。
@@ -98,9 +98,9 @@ def field_file_preview():
     context = preview_write_context(ref, expiry, ["import_confirm"])
     if not preview["can_confirm"]:
         reason = (
-            "文件里存在未通过检查的行，一条报工都没有写入。请修好文件后点「选择文件」重新选择，再点「开始预检」。"
+            "文件存在未通过检查的行，请修正后重新选择并预检。"
             if preview["summary"]["rejected"] > 0
-            else "文件里没有可导入的实际记录，一条报工都没有写入。请填写报工记录后点「选择文件」重新选择，再点「开始预检」。"
+            else "文件里没有可导入的实际记录，请填写后重新选择并预检。"
         )
         context.update(
             capabilities={"import_confirm": False}, blocked_reasons=[{"code": "constraint_conflict", "message": reason}]
@@ -113,9 +113,7 @@ def field_file_preview():
 def field_file_confirm():
     body = field_command()
     if not keys_conform(body["input"], ("preview_ref",)):
-        raise WorkbenchCommandRejected(
-            "invalid_input", "只能确认刚才预检过的那份文件，报工还没有写入。请点「重新预检」。", 400
-        )
+        raise WorkbenchCommandRejected("invalid_input", "只能确认刚才预检过的那份文件，请点「重新预检」。", 400)
     ref = body["input"]["preview_ref"]
     # Replay must remain possible after the retained source and edit tokens expire.
     service = WorkbenchProductionReportService(g.db, clock=wall_clock(current_app))
@@ -128,15 +126,13 @@ def field_file_confirm():
         ticket = admit_retained_context(PREVIEW_NAMESPACE, ref, body["write_token"])
         document, _source = ticket.value
         if not document["can_confirm"]:
-            raise WorkbenchCommandRejected(
-                "stale_write", "预检结果已过期，报工还没有写入，也没有替换任何内容。请点「重新预检」。"
-            )
+            raise WorkbenchCommandRejected("stale_write", "预检结果已过期，请点「重新预检」。")
         return ticket
 
     def read_items(ws_scope, retained):
         document, source = retained
         if _import_state(reader, ws_scope) != document["read_state"]:
-            raise WorkbenchCommandRejected("stale_write", "预检之后报工记录有变化，报工还没有写入。请点「重新预检」。")
+            raise WorkbenchCommandRejected("stale_write", "预检之后报工记录有变化，请点「重新预检」。")
         classified, targets = _classify_and_targets(files, cohorts, ws_scope, source)
         return files.read_confirm(ws_scope.ledger_scope, classified, targets)
 
@@ -157,7 +153,7 @@ def field_file_confirm():
 @read_endpoint
 def field_file_errors():
     arguments = single_value_arguments(
-        {"preview_ref"}, required={"preview_ref"}, message="预检结果已过期，没有开始下载。请点「重新预检」。"
+        {"preview_ref"}, required={"preview_ref"}, message="预检结果已过期，请点「重新预检」。"
     )
     document, _ = resolve_context(PREVIEW_NAMESPACE, arguments["preview_ref"], "snapshot_stale")
     return file_response(import_issues_csv("报工", document["issues"], locators=ISSUE_LOCATORS))

@@ -14,7 +14,7 @@ MAX_ARTIFACT_BYTES = 32 * 1024 * 1024
 MAX_COLLECTION_BYTES = 128 * 1024 * 1024
 MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 MAX_CANDIDATES = 256
-_CANDIDATE_WINDOW_MESSAGE = "起止时间要一起填，请按 2026-09-13T08:30:00 这样填写，起点要早于终点。"
+_CANDIDATE_WINDOW_MESSAGE = "起止时间要一起填，请按 2026-09-13 08:30 这样填写，起点要早于终点。"
 
 
 def reject(code, message, status=409) -> NoReturn:

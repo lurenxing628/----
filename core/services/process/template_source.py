@@ -10,13 +10,13 @@ from core.models.resource_capabilities import supports_source
 SOURCE_MESSAGES = {
     "source_missing": "尚未明确自制或外协归属。",
     "type_missing": "缺少明确工种。",
-    "type_source_mismatch": "的工种不支持本序归属，请先核对工艺。",
+    "type_source_mismatch": "的工种不支持当前归属，请先核对工艺。",
     "supplier_missing": "的供应商未填写。",
-    "supplier_invalid": "的供应商不存在、已停用或有停用原因，或未登记本序能力。",
-    "group_members_invalid": "的外协组包含非外协工序或超出范围的工序，请先核对成员。",
-    "group_supplier_mismatch": "的合并外协组成员与组头供应商不一致，请整段核对供应商。",
-    "group_supplier_invalid": "的合并外协组供应商不存在、已停用或未登记本序能力。",
-    "internal_external_binding": "是自制工序，不能保留外协供应商或外协组关系。",
+    "supplier_invalid": "的供应商不存在、已停用或暂不可用，或不能承接该工种。",
+    "group_members_invalid": "所属外协组包含非外协工序或超出范围的工序，请先核对成员。",
+    "group_supplier_mismatch": "所属合并外协组的成员与组头供应商不一致，请整段核对供应商。",
+    "group_supplier_invalid": "所属合并外协组的供应商不存在、已停用或暂不可用，或不能承接该工种。",
+    "internal_external_binding": "是自制工序，不能保留外协供应商或外协组。",
 }
 
 

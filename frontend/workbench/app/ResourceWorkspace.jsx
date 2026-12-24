@@ -124,7 +124,7 @@ function navigation(context) {
       throw failure('无法定位所选记录，请从列表重新选择。');
     }
     if (kind === 'op_type' && !['internal', 'external'].includes(context.category))
-      throw failure('定位缺少自制或外协类别，不做猜测。');
+      throw failure('定位缺少自制或外协类别。');
     if (
       kind === 'part' &&
       ((C.own(context, 'stage') && !['route', 'source', 'hours'].includes(context.stage)) ||
@@ -385,7 +385,7 @@ function ResourceWorkspace({
         dialog.kind === 'op_type' &&
         ![dialog.category, 'both'].includes(result.data.fields.category)
       )
-        throw failure('这条记录的来源、类型或工种类别和定位不一致，没有打开别的记录。');
+        throw failure('这条记录的来源、类型或工种类别与定位不一致。');
       return result;
     },
     [dialog && dialog.ref, dialog && dialog.kind],
@@ -599,21 +599,9 @@ function ResourceWorkspace({
         ) : (
           <>
             {node !== 'calendar' && (
-              <>
-                <div className="crumb">
-                  <span>产能链</span>
-                  <span className="sep">/</span>
-                  <span>{{ input: '输入', internal: '自制链', external: '外协链', global: '全局' }[config.chain]}</span>
-                  <span className="sep">/</span>
-                  <span className="cur">{config.label}</span>
-                </div>
-                <div className="chead wb-page-heading">
-                  <h2>
-                    {config.label}
-                    {node === 'material' ? ' · 基础资料' : ''}
-                  </h2>
-                </div>
-              </>
+              <div className="chead wb-page-heading">
+                <h2>{config.label}</h2>
+              </div>
             )}
             <ErrorBox error={externalError} />
             {notice && <Forms.SavedNotice notice={notice} onClose={() => setNotice(null)} />}

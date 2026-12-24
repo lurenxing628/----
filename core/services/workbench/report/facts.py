@@ -8,6 +8,7 @@ from types import MappingProxyType
 from typing import AbstractSet, Dict, Mapping, Optional
 
 from core.models.content import content_text
+from core.models.resource_identity import resource_display_label
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_execution import ProductionReport
 from core.models.workbench_load_limits import MAX_WINDOW_OPERATIONS, MAX_WINDOW_REPORTS
@@ -76,15 +77,22 @@ class WorkbenchReportFacts:
             if set(identities) != keys:
                 raise WorkbenchCommandRejected(
                     "identity_missing",
-                    "有批次或实际用到的设备人员在资料里查不到编号，分析没有生成。请到资料总览核对后重试。",
+                    "有批次或实际用到的设备人员在资料里查不到编号，请到资料总览核对后重试。",
                 )
-            # 批次按编号显示；设备、人员按计划行带出的现用名称显示，名称没填时显示「名称未填写」。
+            # 批次按编号显示；设备、人员按计划行带出的编号与现用名称显示。
             labels = (
                 {key: key for key in keys}
                 if kind == "batch"
-                else {row[column]: row[kind + "_name"] or "名称未填写" for row in rows if row[column] is not None}
+                else {
+                    row[column]: resource_display_label(row[column], row[kind + "_name"])
+                    for row in rows
+                    if row[column] is not None
+                }
             )
-            maps[kind] = {key: {"ref": identity.ref, "label": labels[key]} for key, identity in identities.items()}
+            maps[kind] = {
+                key: {"ref": identity.ref, "business_code": key, "label": labels[key]}
+                for key, identity in identities.items()
+            }
         return maps
 
     def _prefilter_rows(self, all_rows, scope, resource_identity):
@@ -191,7 +199,7 @@ class WorkbenchReportFacts:
                 if len(all_rows) > MAX_WINDOW_OPERATIONS:
                     raise WorkbenchCommandRejected(
                         "query_too_large",
-                        "这个范围的正式计划工序太多，一次读不完，没有生成结果。请缩小计划完工日期范围后重试。",
+                        "这个范围的正式计划工序太多，一次读不完。请缩小计划完工日期范围后重试。",
                         413,
                     )
                 rows = (
@@ -208,7 +216,7 @@ class WorkbenchReportFacts:
             # 台账分块装载时按报工事件预算把关：超出即拒，剩下的分块不再读、什么也不投影。
             event_limit = ReportEventLimit(
                 MAX_WINDOW_REPORTS,
-                "这个范围里的报工和更正记录太多，一次读不完，没有生成结果。请缩小计划完工日期范围后重试。",
+                "这个范围里的报工和更正记录太多，一次读不完。请缩小计划完工日期范围后重试。",
                 effective_reports=False,
             )
             narrowed = len(rows) < len(all_rows)

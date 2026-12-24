@@ -1,5 +1,6 @@
 """Render ledger reports without reinterpreting completion."""
 
+from core.models.resource_identity import resource_display_label
 from core.services.report.plan_labels import NOT_APPLICABLE_LABEL
 
 #: 外协工序不占本厂设备、人员：计划与逐次报工的设备、人员都写“不适用”，不写成“未填写”。
@@ -7,12 +8,20 @@ NOT_APPLICABLE_RESOURCE = {"ref": None, "label": NOT_APPLICABLE_LABEL}
 
 
 def build_resource_directory(resources, actual_resources):
-    """逐次报工实际设备、人员的名称目录；在 ``project_report_facts`` 中一次构建供本次请求复用。"""
+    """逐次报工实际设备、人员的名称与业务编码目录；在 ``project_report_facts`` 中一次构建供本次请求复用。"""
     result = {}
     for kind, collection in (("machine", "machines"), ("operator", "operators")):
         result[kind] = {row["ref"]: row for row in resources[kind].values()}
         result[kind].update(
-            (row["ref"], {key: row[key] for key in ("ref", "label", "available")})
+            (
+                row["ref"],
+                {
+                    "ref": row["ref"],
+                    "business_code": row["business_code"],
+                    "label": resource_display_label(row["business_code"], row["label"]),
+                    "available": row["available"],
+                },
+            )
             for row in actual_resources[collection]
         )
     return result
@@ -55,7 +64,6 @@ def _build_record_row(common, *, external: bool, directory, report, report_gaps,
         "record_kind": "production_report",
         "record_kind_label": "逐次报工",
         "event_time": report.actual_end or report.actual_start,
-        "recorded_at_time_basis": "factory_local",
         "data_quality": "incomplete" if report.report_ref in report_gaps else "complete",
     }
     for kind, actual_ref in (("machine", report.actual_machine_ref), ("operator", report.actual_operator_ref)):

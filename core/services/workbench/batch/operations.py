@@ -260,7 +260,7 @@ class WorkbenchBatchOperationService:
             if "supplier_id" in changes:
                 raise WorkbenchCommandRejected(
                     "constraint_conflict",
-                    "合并外协段不能单独更换供应商。请在工艺资料中整段改派，再预检并更新本批次工序。",
+                    "合并外协组不能单独更换供应商。请在工艺资料中整组改派，再预检并更新本批次工序。",
                 )
             members = verdicts.merged_members(operations, {batch["batch_id"]: batch["part_no"]})
             problem = merged_supplier_problem(

@@ -68,7 +68,7 @@ def create_input(value):
     fields(value, ("base",), ("scope", "name"))
     base = value["base"]
     if type(base) is not dict or len(base) != 1 or next(iter(base)) not in BASE_KIND_BY_INPUT_KEY:
-        reject("invalid_input", "必须明确选择一份正式计划、排产候选或试调方案，不能混用或自动改查最新计划。", 400)
+        reject("invalid_input", "请选择一份正式计划、候选方案或试调方案作为试调来源。", 400)
     key = next(iter(base))
     name = _admit_draft_name(value["name"]) if "name" in value else ""
     return {"base": {key: reference(base[key])}, "scope": _scope(value.get("scope", {})), "name": name}
@@ -109,11 +109,11 @@ class AdmittedTrialChange:
 def _scope(scope):
     fields(scope, (), ("range_start", "range_end", "batch_refs", "resource_type", "resource_ref", "query"))
     if any(key in scope and scope[key] is None for key in ("range_start", "range_end")):
-        reject("invalid_input", "显示范围起止时间必须一起提供。", 400)
+        reject("invalid_input", "显示范围起止时间必须同时填写。", 400)
     request_window(
         scope.get("range_start"),
         scope.get("range_end"),
-        missing_message="显示范围起止时间必须一起提供。",
+        missing_message="显示范围起止时间必须同时填写。",
         order_message="显示范围开始必须早于结束。",
     )
     if "batch_refs" in scope:

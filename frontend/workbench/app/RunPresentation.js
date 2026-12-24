@@ -30,12 +30,7 @@ function elapsed(run, now = Date.now()) {
   const elapsed = (end.whole - begin.whole) / 1000 + end.fraction - begin.fraction;
   if (elapsed < 0) return '时间记录待核对';
   const precision = Math.min(begin.precision, end.precision, 2);
-  if (elapsed < 1 && !precision)
-    return finish
-      ? begin.whole === end.whole
-        ? '起止记录在同一秒（记录精确到秒）'
-        : '起止记录相差不足 1 秒（记录精确到秒）'
-      : '不到 1 秒（起始记录精确到秒）';
+  if (elapsed < 1 && !precision) return '不到 1 秒';
   if (elapsed > 0 && precision && Number(elapsed.toFixed(2)) === 0) return '< 0.01 秒';
   const seconds = precision ? Number(elapsed.toFixed(precision)) : Math.floor(elapsed);
   const hours = Math.floor(seconds / 3600),

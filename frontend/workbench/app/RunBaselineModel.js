@@ -2,6 +2,7 @@ import M, { resourceLabel, segmentResourceLabel } from './RunCandidateModel.js';
 import PointContract from './PointContract.js';
 import PointGanttModel from './PointGanttModel.js';
 import SegmentLaneModel from './SegmentLaneModel.js';
+import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import ArrangementExecutor from './ArrangementExecutor.js';
 
@@ -28,10 +29,8 @@ function title(item, segIndex = item.segIndex) {
   return [
     '原安排 · ' + r.batch_label + ' · ' + M.number(r.sequence) + ' ' + r.process_label,
     (seg ? SegmentLaneModel.segmentOrdinal(segIndex, s.occupied_segments.length, seg) : '') +
-      M.timeLabel(start) +
-      ' 至 ' +
-      M.timeLabel(end),
-    ...(seg ? ['整道工序：' + M.timeLabel(s.start) + ' 至 ' + M.timeLabel(s.end)] : []),
+      WorkbenchFormat.rangeParts(start, end).text,
+    ...(seg ? ['整道工序：' + WorkbenchFormat.rangeParts(s.start, s.end).text] : []),
     '来源：' + sourceLabel(s),
     ...Object.keys(resourceLabels).map(
       (kind) =>

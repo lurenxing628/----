@@ -11,26 +11,21 @@ from core.models.workbench_relation_file import (
     table_descriptor,
 )
 from core.services.common.excel_templates import has_invalid_xlsx_text
-from core.services.workbench.facts.file_writer import write_template_xlsx
+from core.services.workbench.facts.file_writer import encode_clear_or_text, write_template_xlsx
 
 from .file_codec import file_error
 
 
 def _value(value, field, row, fmt):
     if value is None:
-        return r"\N"
+        return None
     if type(value) is not str:
         raise file_error("这个格子里存的内容不是文字，没有导出。请到资料总览修正后重试。", row, field)
-    if value.startswith("\\"):
-        value = "\\" + value
+    value = encode_clear_or_text(value, clearable=False)
     if fmt == "xlsx" and has_invalid_xlsx_text(value):
-        raise file_error(
-            "这个格子里有 XLSX 放不下的字符，或者超过 32767 个字，没有导出，内容也没有被截断。请改用 CSV。", row, field
-        )
+        raise file_error("这个格子里有 XLSX 放不下的字符，或超过 32767 个字，请改用 CSV 导出。", row, field)
     if fmt == "csv" and "\x00" in value:
-        raise file_error(
-            "这个格子里有 CSV 处理不了的空字符，没有导出，原内容也没有被删。请到资料总览修正后重试。", row, field
-        )
+        raise file_error("这个格子里有 CSV 处理不了的空字符，无法导出。请到资料总览修正后重试。", row, field)
     return value
 
 

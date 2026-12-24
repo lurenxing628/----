@@ -36,7 +36,7 @@ from .write_context import (
 
 PREVIEW_SCOPE = "workbench-resource-preview-v1"
 EXPORT_SCOPE = "workbench-resource-export-v1"
-EXPIRED_MESSAGE = "预检结果已过期，数据没有改动，范围也没有自动更换。请重新预检。"
+EXPIRED_MESSAGE = "预检结果已过期，请重新预检。"
 IMPORT_MISMATCH_MESSAGE = "预检结果和这次操作对不上，数据没有改动。请点「重新预检」。"
 STALE_REF_MESSAGE = "这次操作的编号已失效，数据没有改动。请关掉弹窗后重新打开。"
 CONFIRM_MISMATCH_MESSAGE = "只能确认刚才预检过的那一批，数据没有改动。请点「重新预检」。"
@@ -202,7 +202,7 @@ def upload_body():
         raise WorkbenchCommandRejected(
             "invalid_input", "只支持 CSV 或 XLSX 按编号增量导入；数据没有改动。请换用正确的文件后点「开始预检」。", 400
         )
-    content = read_upload_file("文件超过本机允许的大小，一行都没有导入。请缩小文件后重新选择，再点「开始预检」。")
+    content = read_upload_file("文件超过允许的大小，请缩小文件后重新选择，再点「开始预检」。")
     return content, fmt, mode
 
 

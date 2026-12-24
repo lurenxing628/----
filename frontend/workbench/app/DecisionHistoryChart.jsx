@@ -25,7 +25,7 @@ function missingText(metric, definition) {
   const member = WorkbenchTerms.member_units[metric.member_unit];
   const partial =
     metric.known_count > 0 && known(metric.known_subtotal)
-      ? '已知 ' +
+      ? '已统计部分 ' +
         A.numberText(metric.known_subtotal, metric.unit, definition.precision) +
         '，另有 ' +
         metric.unknown_count +
@@ -37,36 +37,40 @@ function missingText(metric, definition) {
         : '';
   return [state, metric.reason && metric.reason.message, partial].filter(Boolean).join('；');
 }
-function pointText(point, metricKey, definition, entry) {
+function windowText(window) {
+  if (window.start !== null && window.end !== null) return F.rangeParts(window.start, window.end).title;
+  return (
+    (window.start === null ? '未记录' : F.dateTime(window.start)) +
+    ' 至 ' +
+    (window.end === null ? '未记录' : F.dateTime(window.end))
+  );
+}
+function pointText(point, metricKey, definition) {
   const metric = point.metrics[metricKey],
     resourceWindow = point.resource_window;
-  const baseline = A.comparisonBaselineLabel(metric, entry.source_kind);
+  const baseline = metric.comparison_baseline_label;
+  const member = WorkbenchTerms.member_units[metric.member_unit];
   return (
     point.label +
     '；' +
-    (point.occurred_at === null
-      ? '发生时间未记录'
-      : F.dateTime(point.occurred_at, { seconds: true, fractions: true })) +
-    '；共 ' +
-    F.number(point.scope.batch_count, { digits: 0 }) +
-    ' 批' +
+    (point.occurred_at === null ? '发生时间未记录' : F.dateTime(point.occurred_at)) +
     '；' +
+    F.number(point.scope.batch_count, { digits: 0 }) +
+    ' 批 · ' +
     F.number(point.scope.operation_count, { digits: 0 }) +
     ' 道工序' +
     '；' +
     definition.label +
     '：' +
     valueText(metric, definition) +
-    (baseline ? '；对照基准：' + baseline : '') +
+    (baseline ? '；对比基准：' + baseline : '') +
     (!hasValue(metric)
       ? '；' + missingText(metric, definition)
       : metric.unknown_count > 0
-        ? '；' + metric.unknown_count + ' 项待确认'
+        ? '；' + metric.unknown_count + ' ' + member + '待确认'
         : '') +
-    (A.windowMetric(definition)
-      ? '；统计时间：' + F.dateTime(resourceWindow.start) + ' 至 ' + F.dateTime(resourceWindow.end) + '（不含结束）'
-      : '') +
-    (point.range_changed ? '；业务范围或资源窗口变化' : '')
+    (A.windowMetric(definition) ? '；统计时段：' + windowText(resourceWindow) : '') +
+    (point.range_changed ? '；排产批次或统计时段与上一条不同' : '')
   );
 }
 function valueDomain(values, integer) {
@@ -96,7 +100,7 @@ function prepare(data, metricKey) {
       timed = known(instant(point.occurred_at)),
       value = hasValue(metric);
     indexes.set(point.entry_ref, index);
-    labels.set(point.entry_ref, pointText(point, metricKey, definition, entries.get(point.entry_ref)));
+    labels.set(point.entry_ref, pointText(point, metricKey, definition));
     untimedPrefix.push(untimedPrefix[index] + Number(!timed));
     changedPrefix.push(
       changedPrefix[index] + Number(index > 0 && !A.sameMetricDefinition(points[index - 1].metrics[metricKey], metric)),
@@ -154,9 +158,7 @@ function Chart({ data, metricKey, selectedEntryRef, onSelect, busy = false, miss
   const { points, definition, entries, indexes, labels, plotted, missing, untimed, series, hasGaps } = prepared;
   const selectedIndex = indexes.get(selectedEntryRef) ?? -1,
     selected = points[selectedIndex];
-  const selectedBaseline = selected
-    ? A.comparisonBaselineLabel(selected.metrics[metricKey], entries.get(selected.entry_ref).source_kind)
-    : null;
+  const selectedBaseline = selected ? selected.metrics[metricKey].comparison_baseline_label : null;
   function choose(index, reveal = false) {
     if (!busy && points[index]) onSelect(entries.get(points[index].entry_ref), reveal);
   }
@@ -187,11 +189,8 @@ function Chart({ data, metricKey, selectedEntryRef, onSelect, busy = false, miss
         <figcaption className="dh-chart-caption" id={id + '-caption'}>
           {definition.label}
         </figcaption>
-        <span className="dh-muted">
-          本页 {points.length} 条记录 · 图中 {plotted.length} 条有数值
-        </span>
+        {plotted.length < points.length && <span className="dh-muted">图中显示 {plotted.length} 条有数值记录</span>}
       </div>
-      <p className="dh-chart-note">有数值的记录 · 按发生顺序排列</p>
       {series.length > 1 && <p className="dh-chart-note">记录单位不同，各图保留对应单位的原值。</p>}
       <div
         className="dh-chart-keyboard"
@@ -304,11 +303,11 @@ function Chart({ data, metricKey, selectedEntryRef, onSelect, busy = false, miss
                 <p className="dh-note">
                   {selected.occurred_at === null
                     ? '发生时间未记录'
-                    : F.dateTime(selected.occurred_at, { seconds: true, fractions: true })}{' '}
-                  · {F.number(selected.scope.batch_count, { digits: 0 }) + ' 批'} /{' '}
+                    : F.dateTime(selected.occurred_at, { seconds: true })}{' '}
+                  · {F.number(selected.scope.batch_count, { digits: 0 }) + ' 批'} ·{' '}
                   {F.number(selected.scope.operation_count, { digits: 0 }) + ' 道工序'}
                 </p>
-                {selectedBaseline && <p className="dh-note">{'对照基准：' + selectedBaseline}</p>}
+                {selectedBaseline && <p className="dh-note">{'对比基准：' + selectedBaseline}</p>}
               </div>
               <strong className="dh-chart-selected-value">
                 {definition.label}：{valueText(selected.metrics[metricKey], definition)}
@@ -343,11 +342,7 @@ function Chart({ data, metricKey, selectedEntryRef, onSelect, busy = false, miss
                 >
                   <span>
                     {point.label}
-                    <small>
-                      {point.occurred_at === null
-                        ? '发生时间未记录'
-                        : F.dateTime(point.occurred_at, { seconds: true, fractions: true })}
-                    </small>
+                    <small>{point.occurred_at === null ? '发生时间未记录' : F.dateTime(point.occurred_at)}</small>
                   </span>
                   <span>
                     {definition.label}：{valueText(point.metrics[metricKey], definition)}
@@ -360,7 +355,7 @@ function Chart({ data, metricKey, selectedEntryRef, onSelect, busy = false, miss
           </details>
         )}
         {untimed.length > 0 && (
-          <section className="dh-chart-untimed" aria-label="发生时间未记录的历史条目">
+          <section className="dh-chart-untimed" aria-label="发生时间未记录的历史记录">
             <h4>发生时间未记录</h4>
             <div className="dh-chart-missing-list">
               {untimed.map((point) => (

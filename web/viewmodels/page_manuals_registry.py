@@ -100,7 +100,7 @@ VIEW_MANUALS: Dict[str, Dict[str, Any]] = {
     "calib": {
         "title": "工时定额校准",
         "heading": "10.4 工时定额校准",
-        "summary": "用已确认的整道完工记录给单件工时提建议，核对后采用并更新模板当前定额（后续仍可继续修订）。",
+        "summary": "用已确认的整道完工记录给单件工时提建议，核对后采用并更新模板当前定额（后续仍可继续调整）。",
         "related": ("reports", "process"),
     },
     "system": {

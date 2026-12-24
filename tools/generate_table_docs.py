@@ -11,7 +11,7 @@
 import argparse
 import sys
 from pathlib import Path
-from typing import Dict, List
+from typing import Any, Dict, List, Set
 
 from core.models.workbench_table_catalog import all_descriptors, table_descriptor
 from core.models.workbench_table_descriptor import CARRY_OVER_HEADING, INSTRUCTION_SHEET, writable_columns
@@ -28,13 +28,13 @@ def _cell(text: str) -> str:
     return str(text).replace("|", "\\|")
 
 
-def _duty(column: Dict[str, object]) -> str:
+def _duty(column: Dict[str, Any]) -> str:
     if column["readonly"]:
         return "只读"
     return "是" if column["required"] else "否"
 
 
-def columns_table(descriptor: Dict[str, object]) -> List[str]:
+def columns_table(descriptor: Dict[str, Any]) -> List[str]:
     rows = ["| 列名 | 必填 | 能填什么 | 会报错的情况 |", "|---|---|---|---|"]
     for column in descriptor["columns"]:
         rows.append(
@@ -47,11 +47,11 @@ def columns_table(descriptor: Dict[str, object]) -> List[str]:
     return rows
 
 
-def rules_list(descriptor: Dict[str, object]) -> List[str]:
+def rules_list(descriptor: Dict[str, Any]) -> List[str]:
     return ["- " + _cell(rule) for rule in descriptor["general_rules"]]
 
 
-def sample_table(descriptor: Dict[str, object]) -> List[str]:
+def sample_table(descriptor: Dict[str, Any]) -> List[str]:
     labels = [column["label"] for column in writable_columns(descriptor)]
     rows = ["| " + " | ".join(_cell(label) for label in labels) + " |", "|" + "---|" * len(labels)]
     for sample in descriptor["sample_rows"]:
@@ -59,7 +59,7 @@ def sample_table(descriptor: Dict[str, object]) -> List[str]:
     return rows
 
 
-def table_section(descriptor: Dict[str, object]) -> List[str]:
+def table_section(descriptor: Dict[str, Any]) -> List[str]:
     """一张表的完整说明：列表格、通用规则、换到新库、示例。内容和模板里的「填写说明」表同源。"""
     lines = [_HINT, ""]
     lines.extend(columns_table(descriptor))
@@ -110,7 +110,7 @@ def overview_section() -> List[str]:
     return lines
 
 
-def _megabytes(byte_limit: object) -> str:
+def _megabytes(byte_limit: int) -> str:
     """上限一律按整 MB 写；协议要求是正整数字节，不到 1MB 的表目前没有。"""
     return str(int(byte_limit) // (1024 * 1024)) + "MB"
 
@@ -121,22 +121,61 @@ def _generate(name: str) -> List[str]:
     return table_section(table_descriptor(name))
 
 
+def expected_section_names() -> Set[str]:
+    """从表目录协议与总览区块推导出的唯一权威区块名集合。"""
+    return {"overview", *(str(descriptor["table_id"]) for descriptor in all_descriptors())}
+
+
 def render(text: str) -> str:
-    """把每个标记区间里的内容换成重新生成的结果，区间外一个字不动。"""
+    """把每个标记区间里的内容换成重新生成的结果，区间外一个字不动；并强制校验全部 13 个区块存在、唯一、闭合且无未知区块。"""
+    expected = expected_section_names()
     lines, result, index = text.split("\n"), [], 0
+    seen: List[str] = []
+    duplicates: List[str] = []
+    unknown: List[str] = []
     while index < len(lines):
         line = lines[index]
+        if line.strip() == END:
+            raise SystemExit(f"发现未配对的收尾标记（第 {index + 1} 行）：{line}")
         result.append(line)
         if not line.startswith(BEGIN):
             index += 1
             continue
-        name = line[len(BEGIN) :].split("-->")[0].strip()
-        closing = next((offset for offset in range(index + 1, len(lines)) if lines[offset].strip() == END), None)
+        tail = line[len(BEGIN) :]
+        if "-->" not in tail:
+            raise SystemExit(f"标记起始行格式非法（第 {index + 1} 行）：{line}")
+        name = tail.split("-->", 1)[0].strip()
+        closing = None
+        for offset in range(index + 1, len(lines)):
+            candidate = lines[offset]
+            if candidate.startswith(BEGIN):
+                raise SystemExit(f"标记区间没有收尾（第 {index + 1} 行）：{line}")
+            if candidate.strip() == END:
+                closing = offset
+                break
         if closing is None:
-            raise SystemExit("标记区间没有收尾：" + line)
-        result.extend(_generate(name))
+            raise SystemExit(f"标记区间没有收尾（第 {index + 1} 行）：{line}")
+        if name not in expected:
+            unknown.append(name)
+        else:
+            if name in seen:
+                duplicates.append(name)
+            result.extend(_generate(name))
+        seen.append(name)
         result.append(END)
         index = closing + 1
+    missing = sorted(expected - set(seen))
+    problems: List[str] = []
+    if unknown:
+        problems.append("未知区块：" + ", ".join(dict.fromkeys(unknown)))
+    if duplicates:
+        problems.append("重复区块：" + ", ".join(dict.fromkeys(duplicates)))
+    if missing:
+        problems.append("缺失区块：" + ", ".join(missing))
+    if problems:
+        raise SystemExit(
+            f"说明书表描述区块校验失败（期望 {len(expected)} 块，实际 {len(seen)} 块）：{'；'.join(problems)}"
+        )
     return "\n".join(result)
 
 

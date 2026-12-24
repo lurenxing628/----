@@ -1,7 +1,7 @@
 import React from './shared/runtime/react.js';
 import C from './DashboardContract.js';
 import P from './DashboardPanels.jsx';
-import { Button, Modal, ErrorBox } from './ResourceControls.jsx';
+import { Button, CommandAction, Modal, ErrorBox } from './ResourceControls.jsx';
 import { SavedResult } from './shared/ui/SavedResult.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
@@ -27,9 +27,7 @@ const HANDLING_FORM_FIELDS = [
 function draftFor(item) {
   return {
     target_status: item.handling.status,
-    ...Object.fromEntries(
-      C.fields.filter((k) => k !== 'evidence_ref' && k !== 'remark').map((k) => [k, item.handling[k] || '']),
-    ),
+    ...Object.fromEntries(C.fields.filter((k) => k !== 'remark').map((k) => [k, item.handling[k] || ''])),
     remark: '',
     reason: '',
   };
@@ -38,9 +36,7 @@ function sameHandlingDraft(a, b, reopen) {
   if (a === b) return true;
   if (reopen) return sameTrimText(a.reason, b.reason);
   if (a.target_status !== b.target_status) return false;
-  return C.fields
-    .filter((k) => k !== 'evidence_ref')
-    .every((k) => (k === 'completed_at' ? sameSecondText(a[k], b[k]) : sameTrimText(a[k], b[k])));
+  return C.fields.every((k) => (k === 'completed_at' ? sameSecondText(a[k], b[k]) : sameTrimText(a[k], b[k])));
 }
 
 // 状态转移的退回标记与必填项规则由后端 workbench_dashboard_input.transition_rules 随条目交付，前端直接消费，不按状态顺序自猜。
@@ -69,7 +65,7 @@ function inputFor(draft, item) {
   }
   const input = {
     target_status: draft.target_status,
-    ...Object.fromEntries(C.fields.filter((k) => k !== 'evidence_ref').map((k) => [k, normalized(draft[k])])),
+    ...Object.fromEntries(C.fields.map((k) => [k, normalized(draft[k])])),
   };
   if (input.completed_at && /^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(input.completed_at)) input.completed_at += ':00';
   const missing = rule.required_fields.filter((k) => !input[k]);
@@ -91,7 +87,7 @@ function inputFor(draft, item) {
 function receiptText(saved) {
   return WorkbenchTerms.outcomes.done(
     '处置',
-    saved.receipt.result === 'unchanged' ? '内容和原来一样，没有新增历史记录' : '处置和历史都已保存',
+    saved.receipt.result === 'unchanged' ? '内容没有变化，无需重复保存' : '已保存处置记录',
   );
 }
 // 已确认的回执留在窗内，直到宿主按这次回执读回值班台后关窗；读回进行中或失败由 SavedResult 说明，「刷新保存结果」只重读不重提交。
@@ -221,7 +217,7 @@ function Handling({ basis, scope, command, onClose, settlement }) {
     } else if (freshReopen) {
       nextDraft = { ...freshDraft, reason: draft.reason };
     } else {
-      const handlingKeys = ['target_status', ...C.fields.filter((k) => k !== 'evidence_ref')];
+      const handlingKeys = ['target_status', ...C.fields];
       const specs = [
         {
           keys: handlingKeys,
@@ -245,11 +241,7 @@ function Handling({ basis, scope, command, onClose, settlement }) {
     await command.replay();
   }
   async function submit() {
-    if (command.unconfirmed) {
-      await replay();
-      return;
-    }
-    if (locked || review || revoked || lifecycle.inactive) return;
+    if (command.unconfirmed || locked || review || revoked || lifecycle.inactive) return;
     try {
       const input = inputFor(draft, item);
       setError(null);
@@ -269,7 +261,7 @@ function Handling({ basis, scope, command, onClose, settlement }) {
     : lifecycle.outOfScope
       ? '这条记录在最新列表中已消除或不在当前筛选范围，请关闭后刷新列表查看。'
       : basis.loadFailed
-        ? '最新条目尚未刷新成功，请再次刷新或关闭窗口。'
+        ? '最新条目尚未刷新成功，请再次刷新或关闭弹窗。'
         : revoked
           ? '这条记录状态已变化，请点「刷新最新条目」核对，或请关闭后刷新列表重新打开。'
           : context.capabilities[action] !== true
@@ -293,31 +285,28 @@ function Handling({ basis, scope, command, onClose, settlement }) {
             </Button>
           )}
           {!saved && (
-            <Button
-              reasonDisplay={activeError && activeError.message === disabledReason ? 'tooltip' : 'inline'}
-              icon="check"
-              className="btn primary"
-              busy={locked}
-              disabled={!command.unconfirmed && (lifecycle.inactive || basis.loadFailed)}
-              reason={command.unconfirmed ? '' : disabledReason}
-              onClick={submit}
-            >
-              {reopen ? '确认重新打开' : '提交处置'}
-            </Button>
+            <CommandAction pending={command.unconfirmed} busy={command.busy} locked={locked} onReplay={replay}>
+              <Button
+                reasonDisplay={activeError && activeError.message === disabledReason ? 'tooltip' : 'inline'}
+                icon="check"
+                className="btn primary"
+                busy={locked}
+                disabled={lifecycle.inactive || basis.loadFailed}
+                reason={disabledReason}
+                onClick={submit}
+              >
+                {reopen ? '确认重新打开' : '提交处置'}
+              </Button>
+            </CommandAction>
           )}
         </>
       }
     >
       <div className="dy-dialog-body">
         <ErrorBox error={activeError} excludePaths={HANDLING_FORM_FIELDS} />
-        {command.unconfirmed && !command.busy && (
-          <Button icon="refresh-cw" className="btn primary" disabled={locked} onClick={replay}>
-            重试核对上次结果
-          </Button>
-        )}
         {review && (
           <div className="dy-note" role="status">
-            已读到最新条目（当前状态：{C.statuses[review.handling.status]}），您的填写内容未被覆盖。
+            已读到最新条目（当前状态：{C.statuses[review.handling.status]}），可核对并保留已填内容。
             <Button icon="check" disabled={locked} onClick={acceptReview}>
               采用最新条目并保留草稿
             </Button>

@@ -53,30 +53,30 @@ def _navigation(reader, descriptor):
                 "view": view,
                 "context": context,
                 "enabled": enabled,
-                "reason": None if enabled else "原记录缺少可打开的来源资料。",
+                "reason": None if enabled else "该记录缺少可查看的关联资料。",
             }
         )
 
     if kind in ("run", "candidate_adoption"):
         # Runs are permanent; a run reference in a verified catalog entry always opens.
-        add("打开原运行", "run", {"run_ref": refs["run_ref"]}, True)
+        add("查看原排产", "run", {"run_ref": refs["run_ref"]}, True)
         has_candidate = isinstance(packet, (RunPacket, LightRunPacket)) and packet.candidate_ref is not None
         add(
-            "打开原候选分析",
+            "查看原候选分析",
             "analysis",
             {"run_ref": refs["run_ref"], "candidate_ref": refs["candidate_ref"]},
             refs["run_ref"] and refs["candidate_ref"] and has_candidate,
         )
     elif kind == "trial_adoption":
         add(
-            "打开原试调",
+            "查看原试调",
             "trial",
             {"scenario_ref": refs["scenario_ref"]},
             refs["scenario_ref"] and isinstance(packet, TrialPacket),
         )
     if kind != "run":
         # Formal version identity comes from the saved binding, never the current plan.
-        add("打开正式甘特", "gantt", {"plan_ref": refs["plan_ref"]}, refs["plan_ref"] is not None)
+        add("查看正式甘特", "gantt", {"plan_ref": refs["plan_ref"]}, refs["plan_ref"] is not None)
     return result
 
 
@@ -182,12 +182,12 @@ def _comparison_packets(reader, before_descriptor, after_descriptor):
     before = (
         reader.read(before_descriptor)
         if before_descriptor is not None
-        else EmptyComparisonPacket(reason("reference_required", "请选择明确基准运行。"))
+        else EmptyComparisonPacket(reason("reference_required", "请先选择对比基准。"))
     )
     selected = (
         reader.read(after_descriptor)
         if after_descriptor is not None
-        else EmptyComparisonPacket(reason("selection_required", "请选择实际历史条目。"))
+        else EmptyComparisonPacket(reason("selection_required", "请先选择要查看的历史记录。"))
     )
     return before, selected
 
@@ -390,39 +390,43 @@ def trend_projection(
 def comparison_conclusion(mode, pair, deltas, has_pair):
     improved = [key for key, item in deltas.items() if item["state"] == "comparable" and item["direction"] == "better"]
     worsened = [key for key, item in deltas.items() if item["state"] == "comparable" and item["direction"] == "worse"]
-    state, message, cause = "observed", "显示原保存结果的业务走势。", None
+    state, message, cause = "observed", "以下为历次排产记录的实际指标走势。", None
     if mode == "same_conditions":
         if not has_pair:
             state, message, cause = (
                 "unavailable",
-                "选择实际历史条目和明确基准后查看同条件对照。",
-                reason("history_pair_required", "同条件对照需要实际历史条目和明确基准运行。"),
+                "请先选定当前记录和对比基准后再查看同条件对比。",
+                reason("history_pair_required", "同条件对比需要先选定当前记录和对比基准。"),
             )
         elif pair["conditions"]["state"] == "different":
             state, message, cause = (
                 "different_conditions",
-                "生产条件有变化，查看逐字段差异和实际观测值。",
-                reason("history_production_conditions_different", "两侧保存的生产条件不同。"),
+                "两次排产的生产条件不同，不能直接比好坏，请在下方查看具体差异。",
+                reason("history_production_conditions_different", "两次排产的生产条件不同。"),
             )
         elif pair["conditions"]["state"] == "unknown":
             state, message, cause = (
                 "unavailable",
-                "生产条件缺少归档依据，保留实际观测值。",
-                reason("history_production_conditions_unknown", "两侧生产条件缺少充分归档依据。"),
+                "生产条件资料不全，无法判断条件是否一致，请分别查看结果。",
+                reason("history_production_conditions_unknown", "两次排产的生产条件资料不全。"),
             )
         elif pair["objective"]["state"] != "equal":
             different = pair["objective"]["state"] == "different"
             state = "different_objective" if different else "unavailable"
-            message = "两侧优化目标不同，分别查看实际观测值。" if different else "优化目标缺少原保存依据。"
+            message = (
+                "两次排产的优化目标不同，不能直接比好坏，请分别查看结果。"
+                if different
+                else "未记录优化目标，无法判断是否一致。"
+            )
             cause = reason("history_objective_" + pair["objective"]["state"], message)
         elif not deltas or any(item["state"] != "comparable" for item in deltas.values()):
-            state, message = "unavailable", "部分指标的版本、覆盖或资源窗口缺少可比较依据。"
+            state, message = "unavailable", "部分指标的统计范围或计算方式不同，不能直接对比。"
             cause = next(
                 (item["reason"] for item in deltas.values() if item["state"] != "comparable"),
                 reason("history_metric_unavailable", message),
             )
         elif improved and worsened:
-            state, message = "comparable", "同条件下部分指标改善、部分指标变差，按实际指标作取舍。"
+            state, message = "comparable", "同条件下部分指标改善、部分指标变差，请结合业务目标取舍。"
         elif worsened:
             state, message = "worse", "所选指标在同条件下变差。"
         elif improved:
@@ -430,7 +434,7 @@ def comparison_conclusion(mode, pair, deltas, has_pair):
         elif all(item["direction"] == "equal" for item in deltas.values()):
             state, message = "equal", "所选指标在同条件下相同。"
         else:
-            state, message = "comparable", "所选指标具备同条件比较依据。"
+            state, message = "comparable", "生产条件和优化目标一致，以下指标可直接对比。"
     return {
         "state": state,
         "message": message,

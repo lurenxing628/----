@@ -75,7 +75,7 @@ def build_delivery_observation(item_plan_ref, head, batch_schedule_rows, row):
     obs = observation(
         "delivery",
         evaluation_row["batch_ref"],
-        evaluation_row["batch_id"] + " · " + (evaluation_row["part_label"] or "未填写名称"),
+        evaluation_row["batch_id"] + " · " + (evaluation_row["part_label"] or "名称未填写"),
         source,
         active,
         (
@@ -224,7 +224,7 @@ class MaterialBatchFact(NamedTuple):
 
     @property
     def subject(self) -> str:
-        label = self.part_name if type(self.part_name) is str else "未填写名称"
+        label = self.part_name if type(self.part_name) is str else "名称未填写"
         return self.batch_id + " · " + label
 
     @property
@@ -304,7 +304,7 @@ def project_material_batch_fact(fact: MaterialBatchFact) -> Dict[str, Any]:
     }
     active = fact.risk_active
     code, message = {
-        None: ("readiness_unknown", "齐套数据读不完整，算不出缺多少，也不能当作齐套。"),
+        None: ("readiness_unknown", "齐套数据不完整，暂无法判断是否齐套。"),
         True: ("not_ready", "批次或已登记物料需求尚未确认齐套。"),
         False: ("ready", "当前齐套检查无缺口。"),
     }[active]

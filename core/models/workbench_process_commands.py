@@ -114,7 +114,7 @@ def _normalize_group_input(payload):
         refs = process_unique(process_list(row["operation_refs"]), refs_only=True)
         if not refs or members.intersection(refs) or ref is not None and (ref in existing or ref in discarded_set):
             raise WorkbenchCommandRejected(
-                "invalid_input", "外协段必须包含工序，工序不能属于两段；同一段不能同时修改和解除。", 422
+                "invalid_input", "合并外协组必须包含工序，工序不能同时属于两个组；同一个组不能同时修改和解除。", 422
             )
         members.update(refs)
         if ref is not None:

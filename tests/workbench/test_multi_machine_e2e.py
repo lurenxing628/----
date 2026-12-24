@@ -216,4 +216,4 @@ def test_preflight_pinned_staggered_k3_to_k2_downgrade_blocker_contract(job_case
     assert "disposition_target" not in blocker
     assert "人员 O1已超过同时看管 2 台设备的上限。" in blocker["message"]
     assert "其他保留安排（2026-09-10 08:00:00 至 2026-09-10 11:00:00）" in blocker["message"]
-    assert "在制续占" not in blocker["message"]
+    assert "在加工继续占机" not in blocker["message"]

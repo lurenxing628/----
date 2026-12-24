@@ -115,5 +115,5 @@ def run_probe(work_dir: Path, start: date, summary: Summary) -> None:
         changes = apply_field_changes(client, summary, clock, effective_start, v1)
         v2 = adopt_trial(client, summary, v1, changes, operator_capacities)
         v3 = replan_with_chassis(client, summary, v2, changes, FAST_TIER, operator_capacities)
-        reconcile_readouts(client, summary, [v1, v2, v3])
+        reconcile_readouts(client, summary, [v1, v2, v3], database)
     reconcile_ledger(summary, database, built["counts"], seed["blueprint"], [v1, v2, v3], changes)

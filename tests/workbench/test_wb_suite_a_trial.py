@@ -22,8 +22,11 @@ from core.services.workbench.batch.materials import WorkbenchBatchMaterialServic
 from core.services.workbench.batch.scope import BatchFactScope
 from core.services.workbench.execution.progress import WorkbenchExecutionProgressService
 from core.services.workbench.facts.system_journal import system_journal_directory
+from core.services.workbench.resource.entities import WorkbenchResourceService
+from core.services.workbench.resource.queries import WorkbenchResourceQueryService
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from core.services.workbench.trial.adoption_history import WorkbenchTrialAdoptionHistoryService
+from data.repositories.operator_machine_repo import OperatorMachineRepository
 from tests._support.runtime_config_defaults import default_snapshot_values
 from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.wb_catalog_support import publish_official_plan
@@ -135,11 +138,16 @@ def test_trial_draft_change_reopen_save_and_discard_lifecycle(case, kind):
     )
     assert (task["machine_ref"], task["operator_ref"]) == (case.ref("machine", "M2"), case.ref("operator", "O2"))
     assert updated["validation"]["constraints_status"] == "valid"
+    assert len(updated["change_history"]) == 1
+    draft_entry = updated["change_history"][0]
+    assert (draft_entry["before"]["machine_code"], draft_entry["before"]["operator_code"]) == ("M1", "O1")
+    assert (draft_entry["after"]["machine_code"], draft_entry["after"]["operator_code"]) == ("M2", "O2")
 
     other_conn = connect(case.path)
     try:
         restored = read_draft(other_conn, draft["draft_ref"])
         assert restored["tasks"] == updated["tasks"]
+        assert restored["change_history"] == updated["change_history"]
         saved = written_scenario(
             trial_service(other_conn),
             trial_service(other_conn).save(
@@ -151,6 +159,10 @@ def test_trial_draft_change_reopen_save_and_discard_lifecycle(case, kind):
         )
         assert saved["scenario_ref"] != draft["draft_ref"]
         assert saved["tasks"][0]["task_ref"] != task["task_ref"]
+        assert len(saved["change_history"]) == 1
+        saved_entry = saved["change_history"][0]
+        assert (saved_entry["before"]["machine_code"], saved_entry["before"]["operator_code"]) == ("M1", "O1")
+        assert (saved_entry["after"]["machine_code"], saved_entry["after"]["operator_code"]) == ("M2", "O2")
 
         after_save = read_draft(other_conn, draft["draft_ref"])
         assert after_save["status"] == "editing" and after_save["write_context"]["write_token"] is not None
@@ -303,6 +315,14 @@ def test_trial_validation_editable_conflict_resource_overlap_and_cascade(case):
     cascaded_2 = next(t for t in after_cascade["tasks"] if t["batch_id"] == "B1" and t["sequence"] == 2)
     assert cascaded_2["start"] >= "2026-09-09T13:00:00"
     assert next(t for t in after_cascade["tasks"] if t["batch_id"] == "B2")["start"] == t_b2["start"]
+    assert len(after_cascade["change_history"]) == 1
+    cascade_entry = after_cascade["change_history"][0]
+    assert (cascade_entry["before"]["machine_code"], cascade_entry["before"]["operator_code"]) == ("M1", "O1")
+    assert (cascade_entry["after"]["machine_code"], cascade_entry["after"]["operator_code"]) == ("M1", "O1")
+    assert len(cascade_entry["cascaded"]) == 1
+    cascaded_hist = cascade_entry["cascaded"][0]
+    assert (cascaded_hist["before"]["machine_code"], cascaded_hist["before"]["operator_code"]) == ("M2", "O2")
+    assert (cascaded_hist["after"]["machine_code"], cascaded_hist["after"]["operator_code"]) == ("M2", "O2")
 
     # 制造资源重叠（把 B2 拖到 M1/O1 10:00 与 B1 seq1 重叠）
     overlapped = trial_service(case.conn).change(
@@ -431,3 +451,89 @@ def test_trial_respects_paused_execution_segment_constraint(case):
     draft = create(case, v1_intent, key="suite-trial-pause-dr1")
     task = draft["tasks"][0]
     assert task["edit_context"]["pause_constraint"] is not None
+
+
+def _delete_resource(conn, kind: str, ref: str, code: str) -> None:
+    reader = WorkbenchResourceQueryService(conn, kind)
+    domain = WorkbenchResourceService(conn, kind)
+    with TransactionManager(conn).transaction(begin_immediate=True):
+        preparation = reader.preparation(refs=(ref,), machine_authorizations=(kind == "machine"))
+        checked = preparation.states(kind, (code,))[code]
+        change = domain.prepare("delete", {}, checked, preparation)
+        outcome = domain.apply_prepared(change, now=datetime(2026, 9, 9, 12, 0))
+    assert outcome.result == "committed"
+
+
+def test_trial_change_history_preserves_deleted_intermediate_resource_codes(case):
+    case.conn.execute("INSERT INTO Machines(machine_id,name) VALUES ('M_TMP','Temp Lathe')")
+    case.conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('M_TMP','T1')")
+    case.conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('O_TMP','Temp Operator')")
+    case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O_TMP','M_TMP')")
+    case.conn.commit()
+    m1_ref, o1_ref = case.ref("machine", "M1"), case.ref("operator", "O1")
+    m_tmp_ref, o_tmp_ref = case.ref("machine", "M_TMP"), case.ref("operator", "O_TMP")
+    m2_ref, o2_ref = case.ref("machine", "M2"), case.ref("operator", "O2")
+
+    draft = create(case, official(case), key="suite-hist-del-create")
+    step1 = changed(
+        case,
+        draft,
+        start="2026-09-09T12:00:00",
+        machine="M_TMP",
+        operator="O_TMP",
+        key="suite-hist-del-step1",
+    )
+    step2 = changed(
+        case,
+        step1,
+        start="2026-09-09T13:00:00",
+        machine="M2",
+        operator="O2",
+        key="suite-hist-del-step2",
+    )
+
+    with TransactionManager(case.conn).transaction(begin_immediate=True):
+        OperatorMachineRepository(case.conn).remove("O_TMP", "M_TMP")
+    _delete_resource(case.conn, "operator", o_tmp_ref, "O_TMP")
+    _delete_resource(case.conn, "machine", m_tmp_ref, "M_TMP")
+
+    reopened = read_draft(case.conn, step2["draft_ref"])
+    saved = written_scenario(
+        trial_service(case.conn),
+        trial_service(case.conn).save(
+            reopened["draft_ref"],
+            {"name": "Saved after intermediate resource delete"},
+            reopened["write_context"]["write_token"],
+            "suite-hist-del-save",
+        ),
+    )
+
+    for view in (reopened, saved):
+        assert len(view["change_history"]) == 2
+        assert m_tmp_ref not in {r["ref"] for r in view["resources"]["machines"]}
+        assert o_tmp_ref not in {r["ref"] for r in view["resources"]["operators"]}
+        first, second = view["change_history"]
+        assert (
+            first["before"]["machine_ref"],
+            first["before"]["machine_code"],
+            first["before"]["operator_ref"],
+            first["before"]["operator_code"],
+        ) == (m1_ref, "M1", o1_ref, "O1")
+        assert (
+            first["after"]["machine_ref"],
+            first["after"]["machine_code"],
+            first["after"]["operator_ref"],
+            first["after"]["operator_code"],
+        ) == (m_tmp_ref, "M_TMP", o_tmp_ref, "O_TMP")
+        assert (
+            second["before"]["machine_ref"],
+            second["before"]["machine_code"],
+            second["before"]["operator_ref"],
+            second["before"]["operator_code"],
+        ) == (m_tmp_ref, "M_TMP", o_tmp_ref, "O_TMP")
+        assert (
+            second["after"]["machine_ref"],
+            second["after"]["machine_code"],
+            second["after"]["operator_ref"],
+            second["after"]["operator_code"],
+        ) == (m2_ref, "M2", o2_ref, "O2")

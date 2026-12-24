@@ -2,7 +2,6 @@ import React from './shared/runtime/react.js';
 import { Button, Modal } from './ResourceControls.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import T from './WorkbenchTerms.js';
-import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import { ImpactBadges } from './WorkbenchPlanImpact.jsx';
 import { DelayDiagnosisSummary } from './WorkbenchDelayDiagnosis.jsx';
 
@@ -50,20 +49,43 @@ function TradeoffValue({ value, sideState, item }) {
       : WorkbenchFormat.number(value, { digits: item.precision, trim: true }) + (item.unit ? ' ' + item.unit : '');
 }
 
-function TradeoffEvidence({ item }) {
+function formatMachineChangeOperation(op) {
+  const step = [op.sequence, op.process_label].filter((v) => v !== null && v !== undefined && v !== '').join(' ');
+  const piece =
+    op.piece_id !== null && op.piece_id !== undefined && op.piece_id !== '' ? '（分件 ' + op.piece_id + '）' : '';
+  return [op.batch_id, step + piece].filter(Boolean).join(' · ');
+}
+
+function supportIdentityKey(target) {
+  if (target.kind === 'collection') {
+    const drill = target.drill || {};
+    const query = drill.detail_query || {};
+    return `collection:${drill.comparison_tab || ''}:${query.resource_kind || ''}`;
+  }
+  return `${target.kind}:${target.side || ''}:${target.ref}`;
+}
+
+function TradeoffEvidence({ item, batchLabels }) {
+  const comparedBatches = item.sample_compared_batch_refs.map((ref) => batchLabels.get(ref)).filter(Boolean);
+  const seen = new Set();
+  const relatedLabels = [];
+  for (const target of item.supporting_refs) {
+    const key = supportIdentityKey(target);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    relatedLabels.push(target.label);
+  }
   return (
     <details className="wb-ref">
       <summary>比较范围与关联记录</summary>
       <p>{T.metric_scopes[item.scope]}</p>
-      {item.compared_batch_count > 0 && <p>双方工序都已排齐 {item.compared_batch_count} 批，展示最多 3 个编号</p>}
-      {item.sample_compared_batch_refs.map((ref) => (
-        <WorkbenchReference key={ref} value={ref} label="双方已排齐批次" />
-      ))}
-      {item.supporting_refs
-        .filter((target) => target.ref !== null)
-        .map((target, index) => (
-          <WorkbenchReference key={index} value={target.ref} label="关联记录" />
-        ))}
+      {item.compared_batch_count > 0 && (
+        <p>
+          双方工序都已排齐 {item.compared_batch_count} 批
+          {comparedBatches.length ? '（如 ' + comparedBatches.join('、') + '）' : ''}
+        </p>
+      )}
+      {relatedLabels.length > 0 && <p>关联项：{relatedLabels.join('；')}</p>}
     </details>
   );
 }
@@ -72,6 +94,7 @@ function TradeoffEvidence({ item }) {
 // 原因不再另写一行；其余正文（两侧范围不同等）不含具体原因，原因照写在正文下。
 function Tradeoffs({ data }) {
   const value = data.tradeoffs;
+  const batchLabels = new Map(data.batches.map((row) => [row.batch_ref, row.batch_id]));
   return (
     <section className="dy-tradeoffs" aria-label="方案收益与代价">
       <h3>方案收益与代价</h3>
@@ -107,12 +130,12 @@ function Tradeoffs({ data }) {
       <details className="dy-tradeoff-details">
         <summary>全部差值与比较依据 · {value.all_differences.length} 项</summary>
         <div className="wb-table-frame dy-scroll" data-sticky-head>
-          <table className="wb-table dy-analysis-table" aria-label="所选候选全部取舍差值">
+          <table className="wb-table dy-analysis-table" aria-label="所选方案全部差值">
             <thead>
               <tr>
                 <th scope="col">指标 / 范围</th>
                 <th scope="col">排产时的正式计划</th>
-                <th scope="col">所选候选方案</th>
+                <th scope="col">所选方案</th>
                 <th scope="col">变化 / 说明</th>
               </tr>
             </thead>
@@ -121,7 +144,7 @@ function Tradeoffs({ data }) {
                 <tr key={item.metric_key} data-comparison-tradeoff={item.metric_key}>
                   <th scope="row">
                     {item.label}
-                    <TradeoffEvidence item={item} />
+                    <TradeoffEvidence item={item} batchLabels={batchLabels} />
                   </th>
                   <td>
                     <TradeoffValue value={item.reference_value} sideState={item.reference_state} item={item} />
@@ -154,7 +177,7 @@ function Finish({ row }) {
   return (
     <>
       {row.planned_finish ? (
-        <span title={WorkbenchFormat.dateTime(row.planned_finish, { seconds: true, fractions: true })}>
+        <span title={WorkbenchFormat.dateTime(row.planned_finish, { seconds: true })}>
           {WorkbenchFormat.compactDateTime(row.planned_finish)}
         </span>
       ) : (
@@ -187,7 +210,7 @@ function Metrics({ data }) {
     selected = data.summary.after;
   const hasActual = T.has_actual_delivery(old) || T.has_actual_delivery(selected);
   return (
-    <section className="dy-comparison-metrics" aria-label="所选候选比较">
+    <section className="dy-comparison-metrics" aria-label="所选方案对比">
       <Tradeoffs data={data} />
       <h3>批次交付对比汇总</h3>
       <div className="wb-table-frame dy-scroll" data-sticky-head>
@@ -197,7 +220,7 @@ function Metrics({ data }) {
             <tr>
               <th scope="col">指标</th>
               <th scope="col">{T.baseline_plan}</th>
-              <th scope="col">所选候选方案</th>
+              <th scope="col">所选方案</th>
             </tr>
           </thead>
           <tbody>
@@ -279,15 +302,15 @@ function Metrics({ data }) {
             <thead>
               <tr>
                 <th>资源</th>
-                <th>原安排日峰值占用比例</th>
-                <th>候选日峰值占用比例</th>
+                <th>对比基准单日最高占用率</th>
+                <th>所选方案单日最高占用率</th>
               </tr>
             </thead>
             <tbody>
               {data.resources.map((row) => (
                 <tr key={row.resource_ref} data-comparison-resource={row.resource_ref}>
                   <td>
-                    {T.resource_kinds[row.kind]} · {row.label}
+                    {T.resource_kinds[row.kind]} · {WorkbenchFormat.resourceLabel(row.business_code, row.label)}
                   </td>
                   <td>{data.baseline.available ? <Peak value={row.before} /> : '排产时没有正式计划'}</td>
                   <td>
@@ -304,8 +327,8 @@ function Metrics({ data }) {
             <thead>
               <tr>
                 <th>资源类型</th>
-                <th>候选班内工序累计 / 可排时间</th>
-                <th>候选资源占用差异</th>
+                <th>所选方案工序合计占用比例</th>
+                <th>所选方案负荷不均度</th>
               </tr>
             </thead>
             <tbody>
@@ -325,7 +348,7 @@ function Metrics({ data }) {
             </tbody>
           </table>
         </div>
-        <p>资源占用差异按各资源的可排时间加权，比较占用比例的离散程度；数值越小，占用比例越接近。</p>
+        <p>负荷不均度反映各设备或人员的忙闲差距，数值越小说明分配越均匀。</p>
       </details>
       {!data.resource_scope_complete && (
         <div className="dy-note warning">
@@ -465,15 +488,15 @@ function Summary({ data, onClose }) {
         </dl>
         <p className="dy-context">{T.delivery_coverage(data.summary.after)}</p>
         <Tradeoffs data={data} />
-        <WorkbenchReference
-          entries={{ 候选编号: data.candidate.candidate_ref, 排产时正式计划编号: data.baseline.baseline_ref }}
-        />
         <details className="wb-ref">
-          <summary>换设备工序编号</summary>
-          {data.machine_changes.operation_refs.map((ref) => (
-            <p key={ref}>{ref}</p>
-          ))}
-          {!data.machine_changes.operation_refs.length && <p>没有已确认换设备的工序。</p>}
+          <summary>换设备工序明细</summary>
+          {data.machine_changes.operations.length > 0 ? (
+            data.machine_changes.operations.map((op) => (
+              <p key={op.operation_ref}>{formatMachineChangeOperation(op)}</p>
+            ))
+          ) : (
+            <p>没有已确认换设备的工序。</p>
+          )}
         </details>
       </div>
     </Modal>

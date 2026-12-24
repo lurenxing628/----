@@ -155,9 +155,7 @@ class WorkbenchExecutionProgressService:
                 admitted.operation_ref, verb="登记预计完工"
             )
             if projection.open_pause is not None:
-                reject(
-                    "这道工序当前处于暂停让机状态，请先取消暂停或复工报工后再填预计完工。", "constraint_conflict", 409
-                )
+                reject("这道工序当前处于暂停状态，请先取消暂停或复工报工后再填预计完工。", "constraint_conflict", 409)
             latest_actual = _latest_actual_time(projection)
             if latest_actual is not None and admitted.estimated_finish_dt <= latest_actual:
                 reject("预计完工时刻必须晚于已报工的实际时间。", fields=("estimated_finish_at",))
@@ -218,7 +216,7 @@ class WorkbenchExecutionProgressService:
             if self.repo.batch_pinned(operation["batch_id"]):
                 reject("这批已钉死，请先解除钉死再登记暂停。", "constraint_conflict", 409)
             if projection.open_pause is not None:
-                reject("这道工序已经处于暂停让机状态，不需要重复登记。", "constraint_conflict", 409)
+                reject("这道工序已经处于暂停状态，不需要重复登记。", "constraint_conflict", 409)
             return self._now(), projection.finish_estimate is not None
 
         def mutate(checked):
@@ -268,7 +266,7 @@ class WorkbenchExecutionProgressService:
             if current_open_ref is None:
                 reject("这道工序当前没有未关闭的暂停记录，请刷新页面后核对。", "stale_write", 409)
             if current_open_ref != pause_ref:
-                reject("这道工序当前已是另一笔暂停让机记录，不能取消原来的暂停。请刷新页面后核对。", "stale_write", 409)
+                reject("这道工序当前已是另一笔暂停记录，不能取消原来的暂停。请刷新页面后核对。", "stale_write", 409)
             return self._now()
 
         def mutate(now: datetime):

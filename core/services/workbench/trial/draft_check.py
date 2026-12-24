@@ -74,18 +74,18 @@ if TYPE_CHECKING:
 _OCCUPANCY_ISSUES = {
     VIOLATION_MACHINE_OVERLAP: ("machine_overlap", "设备安排重叠。"),
     VIOLATION_OPERATOR_OVERLAP: ("operator_overlap", "人员安排重叠。"),
-    VIOLATION_EXECUTION_RESOURCE_OVERLAP: ("execution_resource_overlap", "安排与真实生产资源占用重叠。"),
+    VIOLATION_EXECUTION_RESOURCE_OVERLAP: ("execution_resource_overlap", "与现场已报工的设备或人员占用时间重叠。"),
     VIOLATION_EXECUTION_RELEASE_UNKNOWN: (
         "execution_resource_release_unknown",
-        "同一资源仍有未确认整道完工的实际生产，不能推测释放时间。",
+        "该设备或人员上还有未完工的在加工工序，无法确认何时可用。",
     ),
     VIOLATION_EXECUTION_INTERVAL_UNKNOWN: (
         "execution_resource_interval_unknown",
-        "已有实际生产占用时间不完整，无法证明资源可用。",
+        "现场报工的起止时间不完整，无法确认设备或人员是否空闲。",
     ),
     VIOLATION_EXECUTION_RESOURCE_UNKNOWN: (
         "execution_resource_unknown",
-        "现场数据里没有设备人员编号，范围外的占用情况无法判断。",
+        "部分现场报工未填设备或人员，无法判断是否存在时间冲突。",
     ),
 }
 
@@ -219,7 +219,7 @@ class _DraftCheck:
         edited = self.edited.get(row["row_ref"])
         if edited is not None:
             if (start, end) != edited.estimated_span:
-                self.parts.append(issue("calendar_duration_conflict", "开完工与原工时、真实日历或效率不一致。", ref))
+                self.parts.append(issue("calendar_duration_conflict", "开完工时间与工序工时或班表不一致。", ref))
         else:
             work = self.validator.draft_row_work(row, point_proven=facts.original.witness is not None)
             if isinstance(work, WorkRejection):
@@ -265,7 +265,7 @@ class _DraftCheck:
                     (
                         "downtime",
                         len(self.downtime),
-                        issue("machine_downtime", "目标安排与实际设备停机重叠。", row["task_ref"]),
+                        issue("machine_downtime", "排程时间与设备停机时段重叠。", row["task_ref"]),
                     )
                 )
                 self.downtime.append((machine, datetime_to_us(start), datetime_to_us(end)))
@@ -332,7 +332,7 @@ class _DraftCheck:
             elif table == "dur":
                 verdict = response.dur_verdicts[idx].verdict
                 if verdict == DUR_CONFLICT:
-                    found.append(issue("calendar_duration_conflict", "开完工与原工时、真实日历或效率不一致。", payload))
+                    found.append(issue("calendar_duration_conflict", "开完工时间与工序工时或班表不一致。", payload))
                 elif verdict == DUR_UNPROVEN:
                     found.append(issue("calendar_unproven", UNPROVEN_WORK, payload))
             elif idx in hits[table]:
@@ -418,7 +418,7 @@ class _Occupancy:
 
     def issues(self, response: EvalResponse) -> List[Dict[str, Any]]:
         if response.occ_limit_exceeded:
-            reject("validation_too_large", "真实冲突数量超过50000条，本次没有截断冲突或提交调整。", 413)
+            reject("validation_too_large", "冲突数量超过 50000 条上限，请缩小调整范围后重试。", 413)
         return [
             issue(
                 *_OCCUPANCY_ISSUES[item.code],

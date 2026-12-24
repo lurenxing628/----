@@ -60,7 +60,7 @@ class WorkbenchResourceFileService:
         request = prepared.request()
         category = request["category"] if self.kind == "op_type" else None
         source, notices = prepared.parsed()
-        # 编号列在读文件时已转成文字；没有编号（留空、\N 或这一格已报错）的行不参与查库。
+        # 编号列在读文件时已转成文字；没有编号（留空或这一格已报错）的行不参与查库。
         codes = sorted({code for item in source for code in (item["values"].get("business_code"),) if code is not None})
         file_labels = (
             {
@@ -252,6 +252,8 @@ class WorkbenchResourceFileService:
                 & {"status", "default_days", "default_merge_mode", "category", "max_concurrent_machines"}
             )
         )
+        if row["requires_confirmation"]:
+            row["notes"].append("该记录已被其他资料使用，或涉及状态、排产资格变更，请核对影响后确认导入。")
 
     def confirm_import(self, preview, *, now: datetime):
         if not self.conn.in_transaction:

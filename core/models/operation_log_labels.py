@@ -14,11 +14,11 @@ MODULE_LABELS = {
 }
 
 ACTION_LABELS = {
-    "adopt_run_candidate": "正式采用排产候选",
-    "adopt_trial_scenario": "正式采用试调方案",
+    "adopt_run_candidate": "采用候选方案为正式计划",
+    "adopt_trial_scenario": "采用试调方案为正式计划",
     "backup": "备份",
     "backup_delete": "删除备份",
-    "batch_material_add": "添加批次物料",
+    "batch_material_add": "新增批次物料",
     "batch_material_delete": "删除批次物料",
     "batch_material_update": "更新批次物料",
     "cleanup": "清理",
@@ -30,7 +30,7 @@ ACTION_LABELS = {
     "logs_delete": "删除日志",
     "restore": "恢复",
     "schedule": "排产",
-    "simulate": "模拟排产",
+    "simulate": "试调",
     "toggle": "切换状态",
     "update": "更新",
     "workbench_config_save": "保存维护设置",

@@ -1,5 +1,5 @@
 import React from './shared/runtime/react.js';
-import { Pager, Button, Modal } from './ResourceControls.jsx';
+import { Pager, Button, CommandAction, Modal } from './ResourceControls.jsx';
 import A from './RunJobAPI.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import RunPresentation from './RunPresentation.js';
@@ -271,15 +271,11 @@ function Confirmation({
               重新核对
             </Button>
           )}
-          <Button
-            icon="play"
-            className="btn primary"
-            busy={busy}
-            disabled={!unconfirmed && !preview}
-            onClick={unconfirmed ? onReplay : onConfirm}
-          >
-            确认开始排产
-          </Button>
+          <CommandAction pending={unconfirmed} busy={busy} onReplay={onReplay}>
+            <Button icon="play" className="btn primary" busy={busy} disabled={!preview} onClick={onConfirm}>
+              确认开始排产
+            </Button>
+          </CommandAction>
         </>
       }
     >
@@ -296,16 +292,11 @@ function Confirmation({
         <p className="rj-muted">
           搜索深度用于一次共同优化，结果有 1—3
           份：没有在用正式计划时按各优化方向给出代表方案，几个方向的代表方案实际相同就合并成一份；有在用正式计划时按
-          A、B、C 三种策略分别列出可用方案，沿用同一排法的也分别列出。
+          A、B、C 三种方案分别列出可用方案，沿用同一排法的也分别列出。
           {preflight.run_options.algo_mode === 'greedy' && '快速计算可能得到一份方案。'}
         </p>
         {busy && !submitting && <p role="status">正在按本次搜索深度重新检查并核对排产条件。</p>}
         <WorkbenchError error={error} />
-        {unconfirmed && !busy && (
-          <Button icon="refresh-cw" className="btn primary" onClick={onReplay}>
-            重试核对上次结果
-          </Button>
-        )}
         <p className="rj-muted">计算完成后可比较候选方案，再选择是否采用为正式计划。</p>
         <h3>本次排产批次</h3>
         <ol className="rj-confirm-batches" start={(currentPage - 1) * 20 + 1}>
@@ -336,9 +327,11 @@ function Confirmation({
     </Modal>
   );
 }
-function Record({ run, paused, retryPaused, checking, verified, actions, navigation, onNavigate }) {
+function Record({ run, retryPaused, checking, verified, actions, navigation, onNavigate }) {
   const queryLabel = checking ? '正在读取排产记录' : '暂未读到这次排产记录';
   const terminal = A.terminal(run);
+  const runRange =
+    run && (run.started_at || run.finished_at) ? WorkbenchFormat.rangeParts(run.started_at, run.finished_at) : null;
   return (
     <section aria-label="本次排产记录" className="rj-record">
       <div className="rj-heading rj-business-heading">
@@ -375,18 +368,28 @@ function Record({ run, paused, retryPaused, checking, verified, actions, navigat
           <details className="rj-record-details">
             <summary>排产记录详情</summary>
             <dl className="rj-scope">
-              {[
-                ['提交时间', run.accepted_at],
-                ['开始处理', run.started_at],
-                ['结束时间', run.finished_at],
-              ]
-                .filter(([, value]) => value)
-                .map(([label, value]) => (
-                  <div key={label}>
-                    <dt>{label}</dt>
-                    <dd>{WorkbenchFormat.dateTime(value, { seconds: true, fractions: true })}</dd>
-                  </div>
-                ))}
+              {run.accepted_at && (
+                <div>
+                  <dt>提交时间</dt>
+                  <dd>{WorkbenchFormat.dateTime(run.accepted_at, { seconds: true })}</dd>
+                </div>
+              )}
+              {run.started_at && (
+                <div>
+                  <dt>开始处理</dt>
+                  <dd>
+                    <time title={runRange.startExact}>{runRange.startText}</time>
+                  </dd>
+                </div>
+              )}
+              {run.finished_at && (
+                <div>
+                  <dt>结束时间</dt>
+                  <dd>
+                    <time title={runRange.endExact}>{runRange.endText}</time>
+                  </dd>
+                </div>
+              )}
               <div>
                 <dt>保存的目标</dt>
                 <dd>{run.scope_summary.objective_label}</dd>
@@ -396,15 +399,11 @@ function Record({ run, paused, retryPaused, checking, verified, actions, navigat
           </details>
         </>
       )}
-      <p className="rj-muted rj-query-summary" role="status">
-        {retryPaused ? (
+      {retryPaused && (
+        <p className="rj-muted rj-query-summary" role="status">
           <span>已暂停自动查询。请点「刷新本次排产」再次核对。</span>
-        ) : (
-          !terminal && (
-            <span>{paused ? '页面已切走，返回后继续查询。' : checking ? '正在读取排产记录。' : '等待下次查询。'}</span>
-          )
-        )}
-      </p>
+        </p>
+      )}
     </section>
   );
 }

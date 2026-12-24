@@ -48,8 +48,7 @@ from .projection import (
 
 _MATERIAL_FACT_BATCH_CHUNK = 100
 _MATERIAL_FACT_LIMIT_MESSAGE = (
-    "全库物料需求或到料记录超过值班台单次评估上限，未截断或改报零风险；"
-    "请切到「影响分析」按页查看待排批次，或到「批次管理」筛选核对。"
+    "物料记录过多，暂无法在此一次性汇总，请切到「影响分析」按页查看待排批次，或到「批次管理」筛选核对。"
 )
 
 
@@ -411,7 +410,9 @@ class DashboardFacts:
     def _captured_plan(self, context, *, include_execution, include_downtime_revisions, include_planned_basis=False):
         history = context.repo.latest_history_row()
         if history is None:
-            self.plan_issues = [source_issue("no_official_plan", "当前没有正式计划，未改读候选结果。")]
+            self.plan_issues = [
+                source_issue("no_official_plan", "当前还没有正式计划，请先到「执行排产」生成并采用正式计划。")
+            ]
             return
         version = history["version"]
         ref = history["plan_ref"]
@@ -558,7 +559,9 @@ class DashboardFacts:
     def _load_scoped_plan_item(self, context, identity, *, include_diagnosis: bool = True):
         history = context.repo.latest_history_row()
         if history is None:
-            self.plan_issues = [source_issue("no_official_plan", "当前没有正式计划，未改读候选结果。")]
+            self.plan_issues = [
+                source_issue("no_official_plan", "当前还没有正式计划，请先到「执行排产」生成并采用正式计划。")
+            ]
             return
         ref = history["plan_ref"]
         entry, _ = context.selected(ref)

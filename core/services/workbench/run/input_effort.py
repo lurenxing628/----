@@ -193,14 +193,14 @@ def inherited_runtime_data_gaps(
                 _gap(
                     "external_cycle_us",
                     "external_cycle_not_constructed",
-                    "工序未进入本次外协排槽需求构造，实际外协周期未知。",
+                    "工序未进入本次外协排产安排，实际外协周期未知。",
                 ),
             )
         return (
             _gap(
                 "runtime_requirement",
                 "runtime_requirement_not_constructed",
-                "工序未进入本次排槽需求构造，实际标准需求未知。",
+                "工序未进入本次排产安排，实际标准工时未知。",
             ),
         )
     if saved is None:

@@ -20,9 +20,7 @@ BASE = "/api/workbench/v1/master-overview"
 
 def _request(extra=(), require_snapshot=False):
     allowed = {"scope", "snapshot_ref"} | set(extra)
-    single_value_arguments(
-        allowed, message="资料总览的查询条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。"
-    )
+    single_value_arguments(allowed, message="资料总览的查询条件有重复或不支持的项，请刷新页面后重新选择。")
     scope = read_scope(request.args.get("scope", "{}"))
     token = request.args.get("snapshot_ref")
     if require_snapshot and not token:
@@ -38,7 +36,7 @@ def _binder(scope, token):
 def _page(key):
     value = request.args.get(key, "1")
     if re.fullmatch(r"[1-9][0-9]{0,8}", value) is None:
-        invalid("页码填写不对，列表没有变化。请回到第 1 页重新查询。")
+        invalid("页码填写不对，请回到第 1 页重新查询。")
     return int(value)
 
 
@@ -57,7 +55,7 @@ def master_overview_detail(domain, ref):
     scope, token = _request(("section", "detail_page"), require_snapshot=True)
     section = request.args.get("section", "issues")
     if section not in ("issues", "relations", "fields"):
-        invalid("要看的详情类别不对，详情没有打开。请刷新页面后重新点开这一行。")
+        invalid("要看的详情类别不对，请刷新页面后重新点开这一行。")
     detail_page = _page("detail_page")
     view, snapshot = MasterOverviewService(g.db).read(
         as_of=current_snapshot_time(), bind_snapshot=_binder(scope, token)

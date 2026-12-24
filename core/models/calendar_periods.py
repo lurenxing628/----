@@ -128,7 +128,7 @@ def _interval_bounds(start_minutes: int, end_minutes: int, day_offset: int) -> T
 
 def _parse_period_item(item, *, first):
     if not keys_conform(item, (), ("start", "end", "day_offset")):
-        raise ValidationError("工作时段字段不正确。", field="periods")
+        raise ValidationError("工作时段内容不正确。", field="periods")
     offset = item.get("day_offset", 0)
     if type(offset) is not int or offset not in (0, 1) or (first and offset != 0):
         raise ValidationError("首段须从当天开始，后续时段可选择当天或次日。", field="periods")

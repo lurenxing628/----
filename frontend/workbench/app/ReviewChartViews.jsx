@@ -66,7 +66,7 @@ function TrendChart({ points, label, loading, hasResult }) {
     y = (value) => 190 - (value / max) * 180;
   const series = [
     ['planned', '计划累计完工'],
-    ['actual', '已确认整道完工'],
+    ['actual', '实际累计完工'],
   ];
   return (
     <figure className="aw-chart aw-trend" aria-labelledby={id}>
@@ -147,7 +147,7 @@ function TrendChart({ points, label, loading, hasResult }) {
                 <tr>
                   <th scope="col">日期</th>
                   <th scope="col">计划累计完工（道）</th>
-                  <th scope="col">已确认整道完工（道）</th>
+                  <th scope="col">实际累计完工（道）</th>
                 </tr>
               </thead>
               <tbody>
@@ -173,8 +173,8 @@ const resourceColumns = () =>
     ['operations', '涉及工序'],
     ['production_reports', '逐次报工数'],
     ['effective_processing_hours', '有效加工工时（小时）'],
-    ['known_effective_processing_hours', '已知工时小计（小时）'],
-    ['unknown_hour_events', '工时未知记录数'],
+    ['known_effective_processing_hours', '已记录工时（小时）'],
+    ['unknown_hour_events', '工时未填条数'],
   ].map(([key, label]) => ({ key, label }));
 
 const ReviewChartViews = { DistributionChart, TrendChart, resourceColumns };

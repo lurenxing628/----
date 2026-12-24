@@ -49,7 +49,7 @@ class FileReadMessages:
     xlsx_error: str
 
 
-_CSV_ERROR = "这个 CSV 的文字编码认不出来，或者引号不成对，一行都没有导入。请用 Excel 另存为 CSV 后重新上传。"
+_CSV_ERROR = "这个 CSV 的文字编码认不出来，或者引号不成对。请用 Excel 另存为 CSV 后重新上传。"
 DEFAULT_READ_MESSAGES = FileReadMessages(
     csv_encoding=_CSV_ERROR,
     csv_format=_CSV_ERROR,

@@ -12,30 +12,25 @@ const labels = {
   current: WorkbenchTerms.current_official,
   historical: WorkbenchTerms.historical_official,
 };
-const historyPatch = (state, snapshotRef) => ({
-  page: state.page,
-  size: state.size,
-  status: state.status,
-  snapshot_ref: snapshotRef,
-  tab: 'adoptions',
-});
+
 function Evidence({ item, source }) {
   const fromScenario = Boolean(source.base.scenario_ref);
   const rootLabel = WorkbenchTerms.trial_source_label(source.base_identity);
   const rootRef =
     source.base_identity.kind === 'official' ? source.base_identity.plan_ref : source.base_identity.candidate_ref;
+  const baseRef = Object.values(source.base)[0];
   return (
     <details className="wb-ref">
       <summary>来源与编号</summary>
       <dl className="tah-refs">
         {fromScenario ? (
           <>
-            <dt>原来源</dt>
+            <dt>来源方案</dt>
             <dd>
-              基于试调方案《{source.direct_source_name}》<br />
+              试调方案《{source.direct_source_name}》<br />
               {source.base.scenario_ref}
             </dd>
-            <dt>根来源</dt>
+            <dt>最初来源</dt>
             <dd>
               {rootLabel}
               <br />
@@ -44,11 +39,11 @@ function Evidence({ item, source }) {
           </>
         ) : (
           <>
-            <dt>原来源</dt>
+            <dt>对比基准</dt>
             <dd>
               {rootLabel}
               <br />
-              {Object.values(source.base)[0]}
+              {baseRef}
             </dd>
           </>
         )}
@@ -58,6 +53,8 @@ function Evidence({ item, source }) {
             ? '第 ' + source.baseline.version + ' 版 · ' + source.baseline.plan_ref
             : '当时还没有正式计划'}
         </dd>
+        <dt>记录人</dt>
+        <dd>{item.adoption.application_operator}</dd>
         <dt>试调方案编号</dt>
         <dd>{source.scenario_ref}</dd>
         <dt>试调草稿编号</dt>
@@ -76,60 +73,22 @@ function Evidence({ item, source }) {
         <dd>{item.request_key}</dd>
         <dt>提交时间</dt>
         <dd>{WorkbenchFormat.instant(item.committed_at_utc, { seconds: true })}</dd>
-        <dt>数据来源</dt>
-        <dd>
-          提交时间来自保存下来的操作结果；采用原因和经办人来自提交时核对的内容；采用人和采用时间来自正式计划的历史记录；当前状态是这次读取到的。
-        </dd>
       </dl>
     </details>
   );
 }
+
 function History({ data, onNavigate }) {
   const ref = data.scenario_ref;
-  const [query, setQuery] = React.useState(() => {
-    try {
-      return S.restore(ref);
-    } catch (error) {
-      return { error };
-    }
-  });
-  const [restartWarning, setRestartWarning] = React.useState(() => S.consumeRestartWarning(ref));
-  const [writeError, setWriteError] = React.useState(() => S.readWriteError(ref));
+  const [status, setStatus] = React.useState(() => S.restore(ref));
   const [revision, refresh] = React.useReducer((n) => n + 1, 0);
-  const snapshot = React.useRef(query.snapshot_ref);
-  React.useEffect(() => S.subscribe(ref, (_tab, nextWriteError) => setWriteError(nextWriteError)), [ref]);
-  // 同一采用状态下翻页与原地重读时列表不卸载、继续显示上一页（read.shown）；「查看正式计划」与翻页只认本次读取结果（read.result）。
-  const read = useQuery(
-    (signal) =>
-      A.read(
-        ref,
-        {
-          page: query.page,
-          size: query.size,
-          status: query.status,
-          ...(snapshot.current ? { snapshot_ref: snapshot.current } : {}),
-        },
-        signal,
-      ),
-    [ref, query.page, query.size, query.status, revision],
-    { enabled: !query.error, keep: query.status || 'all' },
-  );
-  React.useEffect(() => {
-    if (!read.result) return;
-    snapshot.current = read.result.meta.snapshot_ref;
-    S.remember(
-      ref,
-      historyPatch(query, snapshot.current),
-      '采用记录已读取，但查看状态保存失败；返回后筛选可能无法恢复。',
-    );
-  }, [read.result]);
-  function update(patch, reset = true) {
-    if (reset) snapshot.current = null;
-    setRestartWarning(null);
-    const next = { ...query, ...patch, error: null, snapshot_ref: snapshot.current };
-    S.remember(ref, historyPatch(next, next.snapshot_ref), '采用记录的筛选没有存上，返回后可能要重新选。');
-    setQuery(next);
-    refresh();
+  // 每个试调方案至多 1 条采用记录，始终无票直读第 1 页；同一状态下重读不卸载（read.shown），跳转只认本次结果（read.result）。
+  const read = useQuery((signal) => A.read(ref, { page: 1, size: 20, status }, signal), [ref, status, revision], {
+    keep: status,
+  });
+  function changeStatus(nextStatus) {
+    S.remember(ref, nextStatus);
+    setStatus(nextStatus);
   }
   const shown = read.shown,
     d = shown && shown.data,
@@ -141,28 +100,13 @@ function History({ data, onNavigate }) {
           采用状态
           <select
             aria-label="采用状态"
-            value={query.status || 'all'}
-            disabled={read.loading || !!query.error}
-            onChange={(e) => update({ status: e.target.value, page: 1 })}
+            value={status}
+            disabled={read.loading}
+            onChange={(e) => changeStatus(e.target.value)}
           >
             {Object.keys(labels).map((key) => (
               <option value={key} key={key}>
                 {labels[key]}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          每页
-          <select
-            aria-label="采用记录每页"
-            value={query.size || 20}
-            disabled={read.loading || !!query.error}
-            onChange={(e) => update({ size: Number(e.target.value), page: 1 })}
-          >
-            {[10, 20, 50].map((n) => (
-              <option value={n} key={n}>
-                {n} 条
               </option>
             ))}
           </select>
@@ -172,14 +116,13 @@ function History({ data, onNavigate }) {
           aria-label="刷新采用记录"
           title="刷新采用记录"
           busy={read.loading}
-          onClick={() => update({ page: 1, status: query.status || 'all', size: query.size || 20 })}
+          onClick={refresh}
         />
       </div>
-      <U.ErrorBox error={restartWarning} />
-      <U.ErrorBox error={query.error || writeError || read.error} />
+      <U.ErrorBox error={read.error} />
       {read.loading && (
         <p role="status" className="tah-meta">
-          正在读取这个试调方案的采用记录和当前正式计划…
+          正在读取这个试调方案的采用记录…
         </p>
       )}
       {d && (
@@ -188,7 +131,7 @@ function History({ data, onNavigate }) {
             共 {d.total_adoptions} 次采用{' '}
             <details className="wb-ref">
               <summary>本次查询详情</summary>
-              <p>刷新时间：{WorkbenchFormat.dateTime(shown.meta.as_of, { seconds: true, fractions: true })}</p>
+              <p>刷新时间：{WorkbenchFormat.dateTime(shown.meta.as_of, { seconds: true })}</p>
               <WorkbenchReference entries={{ 试调方案编号: d.source.scenario_ref }} />
             </details>
           </div>
@@ -212,9 +155,7 @@ function History({ data, onNavigate }) {
                     查看正式计划
                   </U.Button>
                 </div>
-                <p>
-                  采用人：{item.adoption.application_operator} · 经办人：{item.adoption.declared_operator}
-                </p>
+                <p>经办人：{item.adoption.declared_operator}</p>
                 <p>采用原因：{item.adoption.reason}</p>
                 <p className="tah-meta">
                   {U.timeLabel(item.adoption.adopted_at)} · 当时的正式计划{' '}
@@ -224,15 +165,13 @@ function History({ data, onNavigate }) {
               </li>
             ))}
           </ol>
-          <U.Pager label="采用记录" page={d.page} busy={!live} onPage={(page) => update({ page }, false)} />
         </>
       )}
     </section>
   );
 }
-// adoptions 是本页确收采用的次数：每确收一次，宿主先让存下的查看状态丢弃旧读票（TrialAdoptionHistoryState.restart），
-// 这里随之重建，打开着的记录立即从第一页无票重读；页签收起时没有挂载，下次打开读到的也是新的。
-// onNavigate 是试调页的导航（已带上试调自己的返回链接），「查看正式计划」经它打开正式计划甘特。
+
+// adoptions 是本页确收采用的次数：每确收一次，重建组件并无票直读最新记录。
 const TrialAdoptionHistory = function TrialAdoptionHistory({ data, adoptions, onNavigate }) {
   return data.scenario_ref ? (
     <History key={data.scenario_ref + ':' + adoptions} data={data} onNavigate={onNavigate} />

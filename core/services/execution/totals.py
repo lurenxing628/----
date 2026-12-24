@@ -16,6 +16,16 @@ class ReportTotals:
     gaps: list = field(default_factory=list)
 
 
+_MISSING_FIELD_LABELS = {
+    "actual_start": "实际开工",
+    "actual_end": "本次完工",
+    "completed_quantity": "本次完成数量",
+    "effective_processing_hours": "有效工时",
+    "actual_machine_ref": "实际设备",
+    "actual_operator_ref": "实际人员",
+}
+
+
 def _missing_fields(report, source):
     values = {
         "actual_start": report.actual_start,
@@ -38,10 +48,11 @@ def report_totals(reports, source):
         missing = _missing_fields(report, source)
         if missing:
             totals.records_complete = False
+            missing_text = "、".join(_MISSING_FIELD_LABELS[key] for key in missing)
             totals.gaps.append(
                 gap(
                     "report_fields_missing",
-                    "这条逐次报工还有必填项没填，系统按记录不完整处理，请补齐。",
+                    f"这条逐次报工缺少 {missing_text}，请补齐。",
                     report_ref=report.report_ref,
                     fields=missing,
                 )
@@ -54,7 +65,5 @@ def report_totals(reports, source):
 def quantity_consistency(totals, target):
     gaps = []
     if quantity_exceeds(totals.known, target):
-        gaps.append(
-            gap("quantity_exceeded", "已报的累计完工数量超过了这道工序的目标数量，旧完工记录仍然保留，请核对数量。")
-        )
+        gaps.append(gap("quantity_exceeded", "已报的累计完工数量超过了这道工序的计划应做数量，请核对数量。"))
     return gaps

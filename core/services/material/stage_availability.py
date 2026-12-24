@@ -76,7 +76,7 @@ def stage_target_problem(batch_id: str, target_operation: Optional[Mapping[str, 
     return None
 
 
-_MATERIAL_REVIEW_MESSAGE = "批次数量或用料口径尚未核对，请在物料需求中核对并保存后再排产或拆批。"
+_MATERIAL_REVIEW_MESSAGE = "批次数量或用料需求尚未核对，请在物料需求中核对并保存后再排产或拆批。"
 
 
 def row_review_required(row: Mapping[str, Any]) -> bool:

@@ -73,7 +73,7 @@ ARRANGEMENT_COLUMNS = (
 )
 ZERO_AVAILABLE_CAPACITY_REASON = {
     "code": "zero_available_capacity",
-    "message": "共同资源窗口内没有正容量，占用率不适用。",
+    "message": "共同资源时段内没有正容量，占用率不适用。",
 }
 DELTA_FIELDS = (
     "available_hours",

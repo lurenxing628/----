@@ -161,6 +161,20 @@ const stack = (first, second) => (
     </div>
   </div>
 );
+function timed(value) {
+  const formatted = WorkbenchFormat.dateTimeWithTitle(value);
+  return <span title={formatted.title}>{formatted.text}</span>;
+}
+function timeRangeStack(start, end, missing) {
+  if (start && end) {
+    const range = WorkbenchFormat.rangeParts(start, end);
+    return stack(
+      <span title={range.startExact}>{range.startText}</span>,
+      <span title={range.endExact}>{range.endText}</span>,
+    );
+  }
+  return stack(start ? timed(start) : missing, end ? timed(end) : missing);
+}
 function status(row) {
   return (
     <span
@@ -185,7 +199,7 @@ function Table({
 }) {
   const empty = noFeedback(data.summary);
   const actual = (value) => actualValue(value, empty);
-  const actualTime = (value) => (value == null && empty ? actual(value) : time(value));
+  const actualMissing = empty ? actual(null) : '未确认';
   const actualAmount = (value) => (value == null ? actual(value) : amount(value));
   let columns;
   const detail = (row) => (
@@ -210,13 +224,13 @@ function Table({
         key: 'planned_end',
         title: '计划开工 / 完工',
         min: 'time',
-        render: (row) => stack(time(row.planned_start, '未排'), time(row.planned_end, '未排')),
+        render: (row) => timeRangeStack(row.planned_start, row.planned_end, '未排'),
       },
       {
         key: 'confirmed_finish',
         title: '实际开工 / 整道完工',
         min: 'time',
-        render: (row) => stack(actualTime(row.actual_start), actualTime(row.confirmed_finish)),
+        render: (row) => timeRangeStack(row.actual_start, row.confirmed_finish, actualMissing),
       },
       {
         key: 'execution_label',
@@ -301,13 +315,9 @@ function Table({
       },
       {
         key: 'event_time',
-        title: '实际开工 / 本次实际结束',
+        title: '实际开工 / 本次完工',
         min: 'time',
-        render: (row) =>
-          stack(
-            currentReportValue(row.actual_start, WorkbenchFormat.dateTime),
-            currentReportValue(row.actual_end, WorkbenchFormat.dateTime),
-          ),
+        render: (row) => timeRangeStack(row.actual_start, row.actual_end, '未填写'),
       },
       {
         key: 'completed_quantity',
@@ -350,26 +360,24 @@ function Table({
       { key: 'production_report_count', title: '逐次报工数', min: 'qty' },
       {
         key: 'data_gaps_text',
-        title: '数据缺口',
+        title: '资料待补',
         min: 'name',
         render: (row) => <span className="rw-warning">{row.data_gaps_text}</span>,
       },
       { key: 'action', title: '详情', action: true, render: detail },
     ];
   else
-    columns = data.columns
-      .filter((column) => !column.key.endsWith('_ref'))
-      .map((column) => ({
-        key: column.key,
-        title: column.label,
-        min: numericColumns.has(column.key) ? 'qty' : 'name',
-        render: (row) => {
-          if (!hoursColumns.has(column.key)) return <CellText value={text(row[column.key])} label={column.label} />;
-          const hours = WorkbenchFormat.hoursWithTitle(row[column.key], { unit: false });
-          return <span title={hours.title}>{hours.text}</span>;
-        },
-        align: numericColumns.has(column.key) ? 'right' : undefined,
-      }));
+    columns = data.columns.map((column) => ({
+      key: column.key,
+      title: column.label,
+      min: numericColumns.has(column.key) ? 'qty' : 'name',
+      render: (row) => {
+        if (!hoursColumns.has(column.key)) return <CellText value={text(row[column.key])} label={column.label} />;
+        const hours = WorkbenchFormat.hoursWithTitle(row[column.key], { unit: false });
+        return <span title={hours.title}>{hours.text}</span>;
+      },
+      align: numericColumns.has(column.key) ? 'right' : undefined,
+    }));
   if (data.topic === 'records' && typeof onLocate === 'function')
     columns.push({
       key: 'locate',
@@ -430,24 +438,7 @@ function Metrics({ summary: s, topic }) {
           ['范围内工序', s.operations, s.reported_operations + ' 道有反馈；' + s.unreported + ' 道暂无反馈'],
           ['逐次报工', s.production_reports, '当前范围逐次报工'],
           [
-            '已知工时小计',
-            hoursNotApplicable
-              ? '不适用'
-              : s.known_effective_processing_hours == null
-                ? actual(null)
-                : amount(s.known_effective_processing_hours),
-            hoursNotApplicable
-              ? '外协工序不计有效工时'
-              : empty
-                ? '暂无已登记工时'
-                : s.unknown_hour_events > 0
-                  ? '工时待补 ' + s.unknown_hour_events + ' 条'
-                  : '无工时待补记录',
-            undefined,
-            hoursNotApplicable || s.known_effective_processing_hours == null ? undefined : '小时',
-          ],
-          [
-            '有效加工工时',
+            '有效工时',
             hoursNotApplicable
               ? '不适用'
               : s.effective_processing_hours == null
@@ -469,7 +460,7 @@ function Metrics({ summary: s, topic }) {
           ],
         ];
   return (
-    <MetricStrip columns={4} className="rw-metrics">
+    <MetricStrip columns={values.length} className="rw-metrics">
       {values.map(([label, value, helper, tone, unit]) => (
         <Metric key={label} label={label} value={value} unit={unit} helper={helper} tone={tone} />
       ))}

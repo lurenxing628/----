@@ -3,7 +3,6 @@ import C from './MasterOverviewContract.js';
 import { Button, ErrorBox, EmptyState } from './ResourceControls.jsx';
 import { Tabs, Pager } from './MasterOverviewTable.jsx';
 import WorkbenchDetailPanel from './WorkbenchDetailPanel.jsx';
-import { WorkbenchReference } from './WorkbenchReferences.jsx';
 
 function MasterOverviewDetail({
   result,
@@ -26,41 +25,33 @@ function MasterOverviewDetail({
   return (
     <WorkbenchDetailPanel
       title="资料详情"
-      subtitle={entity ? entity.business_code + ' · ' + (entity.label || '名称未填写') : '正在核对所选记录'}
+      subtitle={entity ? entity.business_code + ' · ' + (entity.label || '名称未填写') : '正在读取所选记录'}
       detailKey={selected.key}
       onClose={onBack}
       triggerRef={triggerRef}
       autoFocus={autoFocus}
     >
       <div className="mo-detail">
-        <Button className="mo-link" icon="chevron-left" onClick={onBack}>
-          返回清单
-        </Button>
         <ErrorBox error={error} />
-        {loading && <EmptyState kind="loading" title="正在核对资料详情…" />}
+        {loading && <EmptyState kind="loading" title="正在读取资料详情…" />}
         {entity ? (
           <>
             <div className="mo-detail-head">
-              <div>
-                <p className="mo-muted">
-                  {C.cell(entity, 'domain')} · {entity.business_code}
-                </p>
-                <h3>{entity.label || '名称未填写'}</h3>
-              </div>
+              <p className="mo-muted">
+                {C.cell(entity, 'domain')} ·{' '}
+                <span className="mo-status" data-status={entity.status}>
+                  {C.statuses[entity.status]}
+                </span>{' '}
+                · 已填 {entity.filled_fields} / {entity.checked_fields} 个检查项
+              </p>
               <Button
                 className="btn mo-icon"
                 icon="arrow-right"
-                aria-label="定位当前资料"
+                aria-label="前往维护当前资料"
                 reason={entity.target.unavailable_reason}
                 onClick={() => onMaintain(entity.target)}
               />
             </div>
-            <p className="mo-muted">
-              <span className="mo-status" data-status={entity.status}>
-                {C.statuses[entity.status]}
-              </span>{' '}
-              · 已填 {entity.filled_fields} / {entity.checked_fields} 个检查项
-            </p>
             {!entity.checks_complete && <p className="mo-muted">部分检查尚未完成，请查看待维护项和资料项。</p>}
           </>
         ) : (
@@ -86,9 +77,11 @@ function MasterOverviewDetail({
                 <p className="mo-muted">
                   {section === 'relations'
                     ? '暂无关联项。'
-                    : entity.checks_complete
-                      ? '暂无待维护项。'
-                      : '检查尚未完成，请核对资料项。'}
+                    : section === 'fields'
+                      ? '暂无资料项。'
+                      : entity.checks_complete
+                        ? '暂无待维护项。'
+                        : '检查尚未完成，请核对资料项。'}
                 </p>
               )}
               {section === 'fields' ? (
@@ -98,9 +91,6 @@ function MasterOverviewDetail({
                     <dd>
                       {field.state === 'unknown' ? '未知' : field.state === 'missing' ? '未填写' : C.value(field.value)}
                       {field.state === 'invalid' ? '（原值待核对）' : ''}
-                    </dd>
-                    <dd>
-                      <WorkbenchReference label="数据来源" entries={{ 数据来源: field.source }} />
                     </dd>
                   </dl>
                 ))
@@ -125,13 +115,11 @@ function MasterOverviewDetail({
                               {item.business_code} · {item.label}
                             </strong>
                           </button>
-                          <WorkbenchReference label="数据来源" entries={{ 数据来源: item.source }} />
                         </>
                       ) : (
                         <>
                           <strong>{item.title}</strong>
                           <p>{item.evidence}</p>
-                          <WorkbenchReference label="检查规则" entries={{ 检查规则: item.rule }} />
                           <Button
                             className="mo-link"
                             icon="arrow-right"

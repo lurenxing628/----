@@ -7,7 +7,7 @@ import { useQuery } from './shared/session/query.js';
 import { rejectSent } from './shared/session/command-session.js';
 import { usePublishedPreview } from './shared/session/preview-session.js';
 import E from './ProcessStageEditor.jsx';
-import { Button, FieldCell, Modal, ErrorBox, Issues, Icon } from './ResourceControls.jsx';
+import { Button, CommandAction, FieldCell, Modal, ErrorBox, Issues, Icon } from './ResourceControls.jsx';
 import { Pager as ResourceTablePager } from './ResourceTables.jsx';
 import ProcessOpTypeCreate from './ProcessOpTypeCreate.jsx';
 import { failure, reconcileNotice } from './shared/contract/kit.js';
@@ -73,7 +73,7 @@ function reconcile(draft, _before, after, original) {
       members.forEach((row) => {
         next[row.ref] = freshMap[row.ref];
       });
-      conflicts.push('外协段 ' + group.start_sequence + ' 至 ' + group.end_sequence + ' 供应商与工种');
+      conflicts.push('外协组 ' + group.start_sequence + ' 至 ' + group.end_sequence + ' 供应商与工种');
     }
   });
   return { draft: next, baseline: freshMap, notice: reconcileNotice({ conflicts }) };
@@ -202,7 +202,7 @@ function ProcessSourcePicker({ target, onSelect, onClose, disabled }) {
   }, [data, target]);
   const grouped = target.kind === 'supplier' && target.choice.group;
   const subject = grouped
-    ? '外协段 ' + grouped.start_sequence + ' 至 ' + grouped.end_sequence
+    ? '外协组 ' + grouped.start_sequence + ' 至 ' + grouped.end_sequence
     : '工序 ' + target.sequence;
   return (
     <Modal
@@ -219,7 +219,7 @@ function ProcessSourcePicker({ target, onSelect, onClose, disabled }) {
       <div className="modal-b scroll">
         {target.kind === 'supplier' && (
           <p>
-            {grouped ? '本次选择会统一用于本段全部工序：' : '请选择能承接本工序的供应商：'}
+            {grouped ? '本次选择会统一用于本组全部工序：' : '请选择能承接本工序的供应商：'}
             {target.choice.members.map((row) => row.sequence + ' ' + (row.op_type_label || '未选工种')).join('、')}
             。只有能承接全部所列工种的启用供应商可以采用。
           </p>
@@ -324,6 +324,7 @@ function ProcessSourceEditor({
   basis,
   command,
   guardOwner,
+  active: isActive = true,
   disabled,
   subjectRetired,
   onDirty,
@@ -520,13 +521,9 @@ function ProcessSourceEditor({
   const displayGroups = Array.from(
     new Map(entity.external_groups.concat(affected).map((row) => [row.ref, row])).values(),
   );
-  const saveReason = stageReason || (preview && (!acknowledgement ? '请确认解除下方受影响的外协组。' : ''));
+  const saveReason = stageReason || (preview && (!acknowledgement ? '请确认解除上方受影响的外协组。' : ''));
   async function save() {
-    if (command.unconfirmed && !blocked && !checking) {
-      await command.replay();
-      return;
-    }
-    if (blocked || retired || checking || saveReason) return;
+    if (command.unconfirmed || blocked || retired || checking || saveReason) return;
     if (!preview) {
       await preflight();
       return;
@@ -718,13 +715,13 @@ function ProcessSourceEditor({
                             <Button
                               icon="x"
                               aria-label={'清除工序 ' + row.sequence + ' 供应商'}
-                              title={segment ? '清除本外协段所有工序的供应商' : '清除供应商'}
+                              title={segment ? '清除本外协组所有工序的供应商' : '清除供应商'}
                               disabled={editBlocked}
                               onClick={() => clearSupplier(row)}
                             />
                           )}
                         </div>
-                        {segment && <div className="muted">选择或清除供应商会应用到本外协段。</div>}
+                        {segment && <div className="muted">选择或清除供应商会应用到本外协组。</div>}
                       </>
                     )}
                   </td>
@@ -753,9 +750,11 @@ function ProcessSourceEditor({
         onDiscard={preview ? setDiscarded : undefined}
         disabled={editBlocked || checking}
       />
-      {kept.size > 0 && <p className="muted">需要让段内工序改用不同供应商时，请先到工时定额页管理、拆分外协段。</p>}
+      {kept.size > 0 && <p className="muted">需要让组内工序改用不同供应商时，请先到工时定额页管理、拆分外协组。</p>}
       {preview && (affected.length > 0 || created.length > 0) && <Issues issues={preview.response.warnings} />}
-      {affected.length > 0 && <p role="status">本次修改将解除 {affected.length} 个外协组，请确认下方列出的变化。</p>}
+      {affected.length > 0 && (
+        <p role="status">本次修改将解除 {affected.length} 个外协组，请在上方外协组列表中确认变化。</p>
+      )}
       {created.map((group, index) => (
         <p key={index} role="status" data-process-created-group>
           {P.createdGroupText(group)}
@@ -769,17 +768,24 @@ function ProcessSourceEditor({
         page={E.errorPage(shownError, entity.operations, paging.page.size, rowKeys)}
       />
       <div className="pd-foot sticky">
-        <span className="muted">保存全部 {active.length} 道有效工序，包含其他页和筛选隐藏的工序。</span>
-        <Button
-          icon="check"
-          className="btn primary"
-          busy={checking}
-          disabled={blocked || (!command.unconfirmed && retired)}
-          reason={command.unconfirmed ? '' : saveReason}
-          onClick={save}
+        <span className="muted">保存全部 {active.length} 道有效工序（含其他页及筛选隐藏工序）。</span>
+        <CommandAction
+          pending={isActive && command.unconfirmed}
+          busy={command.busy}
+          locked={blocked || checking}
+          onReplay={command.replay}
         >
-          保存归属
-        </Button>
+          <Button
+            icon="check"
+            className="btn primary"
+            busy={checking}
+            disabled={blocked || retired}
+            reason={saveReason}
+            onClick={save}
+          >
+            保存归属
+          </Button>
+        </CommandAction>
       </div>
       {picker &&
         createPortal(

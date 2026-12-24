@@ -34,7 +34,7 @@ from data.repositories.workbench_resource_file_repo import WorkbenchResourceFile
 
 from ..queries import WorkbenchResourceQueryService
 from ..scope import ResourceFactScope
-from .file_codec import read_relation_file
+from .file_codec import ACTION_INVALID_MESSAGE, read_relation_file
 
 #: 导入只认导出写出的中文，反查同一张表。
 _IMPORT_CODES = {key: {label: code for code, label in labels.items()} for key, labels in EXPORT_LABELS.items()}
@@ -83,7 +83,7 @@ class WorkbenchRelationFileService:
         request = prepared.request()
         source, notices = prepared.parsed()
         # 人员和设备两端都只是这次选中的资料：按编号捕获身份与关联资料，不当写入主体去读档案、技能和班次。
-        # 两端编号在读文件时已转成文字；留空、\N 或这一格已报错的不参与查库。
+        # 两端编号在读文件时已转成文字；留空或这一格已报错的不参与查库。
         codes = {
             entity: {item["values"][field] for item in source if item["values"].get(field) is not None}
             for field, entity in _ENTITY_OF.items()
@@ -129,7 +129,7 @@ class WorkbenchRelationFileService:
         row["values"] = parsed
         # “操作”格没认出来（填了“删除”以外的字，或读文件时这一格已出错）：不知道这一行要新增、更新还是删除，动作留空。
         if "action" in values and values["action"] != DELETE_ACTION:
-            reject_action_row(row, "“操作”只能留空或填“删除”。", field="action")
+            reject_action_row(row, ACTION_INVALID_MESSAGE, field="action")
             return row
         if any(error["field"] == "action" for error in row["errors"]):
             return row
@@ -138,13 +138,10 @@ class WorkbenchRelationFileService:
             row.update(action="delete", input=None)
             return row
         row.update(action="upsert", input={})
-        # 文件里只有填了 \N 才会带上值为 None 的列；这两列在库里不能为空，留空才表示保持原样。
         for key, label in _ATTRIBUTES:
             if key not in values:
                 continue
-            if values[key] is None:
-                reject_action_row(row, label + "不能为空，不能用 \\N 清除；留空表示保持原样。", field=key)
-            elif values[key] not in _IMPORT_CODES[key]:
+            if values[key] not in _IMPORT_CODES[key]:
                 reject_action_row(
                     row, "“" + label + "”只能填：" + " / ".join(EXPORT_LABELS[key].values()) + "。", field=key
                 )

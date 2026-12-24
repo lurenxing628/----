@@ -150,7 +150,7 @@ function input(draft, selected, item) {
   } else {
     check(
       selected.length > 0 && selected.every((r) => r.can_register && !memberConflict(selected[0], r)),
-      '请选择同一批次、同一分件、同一外协供应商的真实可登记工序。',
+      '请选择同一批次、同一分件、同一外协供应商的可登记工序。',
     );
     p.target = target({
       kind: draft.kind,
@@ -193,7 +193,7 @@ function query(kind, value) {
       (q.batch_ref === undefined || ref48(q.batch_ref)) &&
       (q.query === undefined || (typeof q.query === 'string' && q.query.length <= 200 && !q.query.includes('\0'))) &&
       (q.page === 1 || nonempty(q.snapshot_ref)),
-    '外协的筛选或翻页条件无效，当前范围没有变化。请重新选择。',
+    '外协的筛选或翻页条件无效，请重新选择。',
   );
   return q;
 }
@@ -202,7 +202,7 @@ function normalizeCheckedRefs(refs) {
   if (refs === null || refs === undefined || refs.length === 0) return null;
   check(
     Array.isArray(refs) && refs.length <= 200 && refs.every(ref48) && new Set(refs).size === refs.length,
-    '外协的筛选或翻页条件无效，当前范围没有变化。请重新选择。',
+    '外协的筛选或翻页条件无效，请重新选择。',
   );
   return refs;
 }

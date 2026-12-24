@@ -77,10 +77,10 @@ def captured_calendar_tables(capture):
 def _bounds(low: datetime, high: datetime):
     """The window ``[low, high]`` a calendar is projected over; a point window (``low == high``) keeps its day."""
     if low > high:
-        raise WorkbenchCommandRejected("invalid_input", "资源比较窗口的结束不能早于开始。", 422)
+        raise WorkbenchCommandRejected("invalid_input", "资源比较时段的结束不能早于开始。", 422)
     last = (high - timedelta(microseconds=1)).date() if low < high else low.date()
     if (last - low.date()).days + 1 > MAX_CALENDAR_DATES:
-        raise WorkbenchCommandRejected("invalid_input", "资源比较窗口超过 3660 天，请缩小时间范围。", 422)
+        raise WorkbenchCommandRejected("invalid_input", "资源比较时段超过 3660 天，请缩小时间范围。", 422)
     return low, high
 
 

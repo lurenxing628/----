@@ -19,7 +19,7 @@ function readContext(context) {
   if (!Object.keys(context).length) return empty;
   if (context.read_view === undefined) {
     if (!ref48(context.entity_ref) || !C.domains.some((row) => row[0] === context.domain))
-      throw failure('定位条件缺少资料类别或记录编号，页面没有跳转。请刷新后重试。');
+      throw failure('定位条件缺少资料类别或记录编号，请刷新后重试。');
     return { ...empty, locate: { domain: context.domain, entity_ref: context.entity_ref } };
   }
   const view = context.read_view;
@@ -29,7 +29,7 @@ function readContext(context) {
     Array.isArray(view) ||
     Object.keys(view).some((key) => !['scope', 'page', 'selected', 'section', 'detail_page'].includes(key))
   )
-    throw failure('上次操作记录里只能保存浏览状态，页面没有恢复。请刷新后重试。');
+    throw failure('上次浏览位置信息异常，请刷新后重试。');
   const scope = C.scope(view.scope);
   if (
     !Number.isSafeInteger(view.page) ||
@@ -38,7 +38,7 @@ function readContext(context) {
     view.detail_page < 1 ||
     !['issues', 'relations', 'fields'].includes(view.section)
   )
-    throw failure('上次操作记录里的页码或页签不正确，页面没有恢复。请刷新后重试。');
+    throw failure('上次浏览的页码或页签无效，请刷新后重试。');
   const selected = view.selected;
   if (
     selected !== null &&
@@ -50,7 +50,7 @@ function readContext(context) {
       !C.domains.some((row) => row[0] === selected.domain) ||
       (selected.issue_ref !== undefined && !nonempty(selected.issue_ref)))
   )
-    throw failure('上次操作记录里的资料编号不正确，页面没有恢复。请刷新后重试。');
+    throw failure('上次查看的资料编号无效，请刷新后重试。');
   return { scope, page: view.page, selected, section: view.section, detailPage: view.detail_page, restored: true };
 }
 const closedDetail = { view: null, selected: null, section: 'issues', page: 1, captured: null };
@@ -100,24 +100,20 @@ function maintainContext(domain, selected, data) {
   };
   return byDomain[domain] || { source: 'production' };
 }
-// 读回一页清单后，详情选择跟到这一页：原地刷新沿用原来的选中项，以及当前或挂起期间暂存的页签和页码，选中项不在新清单里就收起；
-// 恢复浏览用保存的选中项、页签和页码（原项已变更/修复时自然收起）；显式定位打开目标资料；普通首访/筛选不强弹首行抽屉。
-// 收起时与主动关闭一样复位页签与页码（closedAt），不再把看不见的旧页签和旧详情页码记进浏览位置。
-function follow(view, request, current) {
+// 读回一页清单后，详情选择跟到这一页：恢复浏览用保存的选中项、页签和页码（原项已变更/修复时自然收起）；
+// 显式定位打开目标资料；普通首访/筛选不强弹首行抽屉。收起时与主动关闭一样复位页签与页码（closedAt）。
+function follow(view, request) {
   const data = view.list.data,
     restore = request.restore,
     focus = data.selected;
-  const row = request.inPlace
-    ? current.selected && data.rows.find((item) => same(item, current.selected))
-    : restore
-      ? view.restoredRow
-      : focus
-        ? data.rows.find((item) => item.ref === focus.entity_ref && item.domain === focus.domain)
-        : null;
+  const row = restore
+    ? view.restoredRow
+    : focus
+      ? data.rows.find((item) => item.ref === focus.entity_ref && item.domain === focus.domain)
+      : null;
   if (!row) return closedAt(view);
-  const target = current.pending || current;
-  const section = request.inPlace ? target.section : restore ? restore.section : 'issues';
-  const page = request.inPlace ? target.page : restore ? restore.detailPage : 1;
+  const section = restore ? restore.section : 'issues';
+  const page = restore ? restore.detailPage : 1;
   return { view, selected: selection(row), section, page, captured: capturedDetail(view, row, section, page) };
 }
 function Statistics({ overview, pending, error, scope, domainsId, onDomain }) {
@@ -131,7 +127,7 @@ function Statistics({ overview, pending, error, scope, domainsId, onDomain }) {
           ['entities', '资料条数'],
           ['issues', '待维护项'],
           ['affected', '涉及资料'],
-          ['relations', '已关联对数'],
+          ['relations', '关联数量'],
         ].map(([key, label]) => (
           <div className="wb-metric" key={key} data-tone={key === 'issues' ? 'warn' : undefined}>
             <span className="wb-metric-label">{label}</span>
@@ -170,7 +166,7 @@ function Statistics({ overview, pending, error, scope, domainsId, onDomain }) {
                       ? overview.domains[index].attention +
                         ' 条需维护' +
                         (overview.domains[index].unknown ? ' · ' + overview.domains[index].unknown + ' 条未检查' : '')
-                      : '来源未读取'}
+                      : '未读取'}
                 </MetricValue>
               </span>
             </button>
@@ -216,20 +212,19 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
   const [search, setSearch] = React.useState(initial.scope.query),
     [column, setColumn] = React.useState(null),
     [columnText, setColumnText] = React.useState('');
-  const [actionError, setActionError] = React.useState(null),
-    [stale, setStale] = React.useState(false);
+  const [actionError, setActionError] = React.useState(null);
   const opener = React.useRef(null),
     listRef = React.useRef(null);
   const exported = useAsyncAction([request]);
   const domainsId = React.useId();
   // 侧栏记住整份浏览位置（read_view：筛选、翻页、选中资料、详情页签与详情页码）：用户主动改这些时解除当前条目的侧栏锁；
-  // 原地刷新不解除，「刷新资料」只在它真的挪动了记住的位置时解除。
+  // 「刷新资料」只在它真的挪动了记住的位置时解除。
   const { unlockSidebar } = WorkbenchPageContext.usePageLocate();
   const detailFocus = React.useRef(!!(initial.locate || initial.selected));
   // 一次读取得到一页清单（显式定位时随页带回该条详情）。统计是整份快照的统计、与筛选无关，接续读取期间一直显示上一次结果（keep 不变）；
-  // 清单在原地刷新与同一筛选翻页时继续显示上一次结果（表格标 aria-busy，行内按钮与翻页在读取期间不可用），换筛选、定位与恢复先清空。导出与翻页只读当前结果。
+  // 清单在同一筛选翻页时继续显示上一次结果（表格标 aria-busy，行内按钮与翻页在读取期间不可用），换筛选、定位与恢复先清空。导出与翻页只读当前结果。
   const read = useQuery((signal) => readPage(request, signal), [request], { keep: 'master-overview' });
-  const view = request.inPlace || request.paging ? read.shown : read.result,
+  const view = request.paging ? read.shown : read.result,
     data = view && view.list.data,
     scope = data ? data.scope : request.scope;
   const pending = read.loading,
@@ -239,7 +234,7 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
     metrics = overview && overview.stats;
   // 详情选择记在它所属的那一页上；新读回的当前结果先按 follow 定下选择再渲染，这一页不在屏幕上时详情收起。
   const [chosen, setChosen] = React.useState(closedDetail);
-  const followed = read.result !== null && chosen.view !== read.result ? follow(read.result, request, chosen) : null;
+  const followed = read.result !== null && chosen.view !== read.result ? follow(read.result, request) : null;
   if (followed) setChosen(followed);
   const detailState = followed || (chosen.view === view ? chosen : closedDetail),
     { selected, section, page: detailPage, captured } = detailState;
@@ -274,34 +269,19 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
     const captured = list.data.selected_detail && { data: list.data.selected_detail };
     return { list, restoredRow, restoredMissing, captured };
   }
-  // 每次新读取先撤下上一次的提示和“可能已更新”标记，并停掉进行中的导出。
+  // 每次新读取先撤下上一次的提示，并停掉进行中的导出。
   function reread(next) {
-    setStale(false);
     setActionError(null);
     exported.cancel();
     setRequest(next);
   }
   // 「刷新资料」（含读取失败后的重试）回到第 1 页并收起详情：原先不在第 1 页、或详情开着时才改了记住的位置，才解除侧栏锁
-  // （关详情时已把详情页签与页码复位到待维护项第 1 页）；已在第 1 页且没有打开详情时原地刷新，保锁。「刷新本页」（refreshInPlace）保留原位。
+  // （关详情时已把详情页签与页码复位到待维护项第 1 页）；已在第 1 页且没有打开详情时原地刷新，保锁。
   const refresh = () => {
     if ((data ? data.page.number : request.page) !== 1 || selected) unlockSidebar();
     detailFocus.current = false;
     reread({ scope: currentScope.current, page: 1 });
   };
-  // Re-read the current page in place: page, selected row, detail section and detail page all survive the refresh.
-  const refreshInPlace = () => {
-    if (selected && !chosen.pending && effectiveDetailPage !== detailPage) {
-      setChosen((c) => (c.pending ? c : { ...c, pending: { section: c.section, page: effectiveDetailPage } }));
-    }
-    reread({ scope: currentScope.current, page: data.page.number, inPlace: true });
-  };
-  React.useEffect(() => {
-    const focused = () => setStale(true);
-    window.addEventListener('focus', focused);
-    return () => {
-      window.removeEventListener('focus', focused);
-    };
-  }, []);
   const shownMessage =
     exported.notice ||
     (read.result && read.result.restoredMissing ? '原查看的资料已变更或不在当前筛选范围内，已自动收起详情。' : '');
@@ -347,27 +327,19 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
       detailRead.reload();
     setChosen({ view, selected: next, section: 'issues', page: 1, captured: hit });
   }
-  // 详情换到 section 页签的第 page 页：读取挂起期间暂存到 pending，读回后作用在当前结果上；与屏上（或已暂存）的页签页码相同时不动，
-  // 只有真的换了页签或页码才改了记住的位置，才解除侧栏锁。
+  // 详情换到 section 页签的第 page 页：只有真的换了页签或页码才改了记住的位置，才解除侧栏锁。
   function moveDetail(nextSection, nextPage) {
-    const base = chosen.pending || chosen,
-      shownPage = currentDetail ? currentDetail.data.page.number : chosen.page;
-    const unchanged = read.result
-      ? chosen.section === nextSection && shownPage === nextPage
-      : base.section === nextSection && base.page === nextPage;
-    if (unchanged) return;
+    if (!read.result) return;
+    const shownPage = currentDetail ? currentDetail.data.page.number : chosen.page;
+    if (chosen.section === nextSection && shownPage === nextPage) return;
     unlockSidebar();
-    setChosen(
-      read.result
-        ? {
-            view,
-            selected: chosen.selected,
-            section: nextSection,
-            page: nextPage,
-            captured: capturedDetail(view, chosen.selected, nextSection, nextPage),
-          }
-        : { ...chosen, pending: { section: nextSection, page: nextPage } },
-    );
+    setChosen({
+      view,
+      selected: chosen.selected,
+      section: nextSection,
+      page: nextPage,
+      captured: capturedDetail(view, chosen.selected, nextSection, nextPage),
+    });
   }
   function clearFilters() {
     setSearch('');
@@ -475,14 +447,6 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
       {shownMessage && (
         <div className="mo-message" role="status">
           {shownMessage}
-        </div>
-      )}
-      {stale && !pending && data && (
-        <div className="mo-message mo-stale" role="status" data-master-stale>
-          <span>切回本页后资料可能已更新，当前页、选中项和详情都还保留着。</span>
-          <Button icon="refresh-cw" onClick={refreshInPlace}>
-            刷新本页
-          </Button>
         </div>
       )}
       <section className="mo-controls" aria-label="资料清单筛选">

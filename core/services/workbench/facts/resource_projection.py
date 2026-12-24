@@ -154,18 +154,18 @@ class ResourceTaskIndex:
     ):
         self.low, self.high = start, end
         if self.low > self.high:
-            raise WorkbenchCommandRejected("invalid_input", "资源比较窗口的结束不能早于开始。", 422)
+            raise WorkbenchCommandRejected("invalid_input", "资源比较时段的结束不能早于开始。", 422)
         last = (self.high - timedelta(microseconds=1)).date() if self.low < self.high else self.low.date()
         # 读了日历的窗口超过 3660 天是用户筛选越界；日历没读时内核不查视界，任何长度的窗口照常测占用。
         if (last - self.low.date()).days + 1 > MAX_CALENDAR_DATES and not isinstance(calendar, UnreadCalendar):
-            raise WorkbenchCommandRejected("invalid_input", "资源比较窗口超过 3660 天，请缩小时间范围。", 422)
+            raise WorkbenchCommandRejected("invalid_input", "资源比较时段超过 3660 天，请缩小时间范围。", 422)
         self.bounds: Tuple[int, int] = (datetime_to_us(start), datetime_to_us(end))
         self.calendar = calendar
         self.cross_window: bool = cross_window
         self.work_available, self.source = work_available, source
         self.work_state = "complete" if self.work_available else "unavailable"
         self.work_issues = (
-            [] if work_available else [_issue("arrangements_unavailable", "比较对象的安排归档缺项，占用和负荷未知。")]
+            [] if work_available else [_issue("arrangements_unavailable", "所选方案的安排归档缺项，占用和负荷未知。")]
         )
         self.identity_issues = []
         # 每个资源的占用行：(行, 完整区间微秒, 是否实绩)。

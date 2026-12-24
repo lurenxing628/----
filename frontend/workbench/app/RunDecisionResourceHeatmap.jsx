@@ -5,18 +5,11 @@ import T from './WorkbenchTerms.js';
 import F from './WorkbenchFormat.js';
 
 const modes = [
-  ['after', '当前方案占用'],
-  ['before', '对照占用'],
+  ['after', '所选方案占用'],
+  ['before', '对比基准占用'],
   ['delta', '占用差值'],
 ];
 const grains = { hour: '小时', shift: '班次', day: '天', week: '周' };
-function exactRange(value) {
-  return (
-    F.dateTime(value.start, { seconds: true, fractions: true }) +
-    ' 至 ' +
-    F.dateTime(value.end, { seconds: true, fractions: true })
-  );
-}
 function cellValue(cell, mode) {
   return mode === 'delta' ? cell.metric_deltas.utilization_ratio.value : cell[mode].utilization_ratio;
 }
@@ -34,9 +27,9 @@ function zeroCapacityHit(value) {
 }
 function zeroCapacityLabel(value) {
   if (value.off_shift_actual_work === true && value.zero_capacity_reservation === true)
-    return '非工作时段实绩 / 零容量时段预约';
-  if (value.off_shift_actual_work === true) return '非工作时段实绩';
-  return '零容量时段预约';
+    return '非工作时段报工 / 排在非工作时段';
+  if (value.off_shift_actual_work === true) return '非工作时段报工';
+  return '排在非工作时段';
 }
 function cellText(cell, mode, baselineState) {
   // 差值格读后端带状态的差值：缺值（含没有参照安排）写“待确认”，两侧确认无可排容量写“本范围不适用”。
@@ -61,13 +54,13 @@ function cellPresentation(row, cell, mode, pressureLabel, baselineState, codes) 
     side = mode === 'delta' || missing ? null : cell[mode];
   const sides = (mode === 'delta' ? ['after', 'before'] : [mode]).map((key) => ({
     key,
-    label: key === 'before' ? '固定对照' : '当前方案',
+    label: key === 'before' ? '对比基准' : '所选方案',
     value: cell[key],
   }));
   const warningFields = [
     ['high_pressure', pressureLabel, pressureLabel + '待确认'],
-    ['off_shift_actual_work', '非工作时段实绩', '非工作时段实绩待确认'],
-    ['zero_capacity_reservation', '零容量时段预约', '零容量时段预约待确认'],
+    ['off_shift_actual_work', '非工作时段报工', '非工作时段报工待确认'],
+    ['zero_capacity_reservation', '排在非工作时段', '排在非工作时段待确认'],
     ['demand_overload', '需求超载', '需求超载待确认'],
     ['conflict', '班表内冲突', '班表内冲突待确认'],
   ];
@@ -236,6 +229,7 @@ function Heatmap({ data, definitions, mode, focus, onMode, onCursor, onFocus, on
   const cursorRow = selectedRow >= 0 ? selectedRow : prepared.first,
     cursorCell = selectedCell === undefined ? 0 : selectedCell;
   const shown = heatmap.display_scope,
+    shownRange = shown && shown.start && shown.end ? F.rangeParts(shown.start, shown.end) : null,
     scopeLabel = grain === 'hour' ? '当前显示时段' : '所选日期范围';
   function keyboard(event, row, column) {
     if (disabled) return;
@@ -292,10 +286,10 @@ function Heatmap({ data, definitions, mode, focus, onMode, onCursor, onFocus, on
   return (
     <section className="rres-heatmap" aria-label="资源时段热力图">
       <div className="rc-heading rres-display-controls">
-        <span className="rres-window-note">
-          {shown && shown.start && shown.end && (
+        <span className="rres-window-note" title={shownRange ? shownRange.title : undefined}>
+          {shownRange && (
             <>
-              显示 {F.compactRange(shown.start, shown.end)}
+              显示 {shownRange.text}
               {grain === 'hour' && ' · 筛选当前时段'}
             </>
           )}
@@ -353,13 +347,13 @@ function Heatmap({ data, definitions, mode, focus, onMode, onCursor, onFocus, on
                   {T.resource_kinds[data.filters.resource_kind]}
                 </th>
                 {heatmap.buckets.map((bucket) => (
-                  <th key={bucket.key} scope="col" title={exactRange(bucket)}>
+                  <th key={bucket.key} scope="col" title={F.rangeParts(bucket.start, bucket.end).title}>
                     {bucket.label}
                   </th>
                 ))}
                 <th scope="col" className="rres-total-column wb-col-actions">
                   {mode === 'delta' ? '范围占用差值' : mode === 'before' ? '对照范围平均' : '范围平均'}
-                  <small>{mode !== 'after' ? '当前方案高负荷' : '高负荷时段'}</small>
+                  <small>{mode !== 'after' ? '所选方案高负荷' : '高负荷时段'}</small>
                 </th>
               </tr>
             </thead>
@@ -393,8 +387,8 @@ function Heatmap({ data, definitions, mode, focus, onMode, onCursor, onFocus, on
                         >
                           <div className="rres-period-cells">
                             {continuations.map((item) => {
-                              const contText = F.compactRange(item.continuation_start, item.continuation_end),
-                                fullSpan = exactRange(item);
+                              const contRange = F.rangeParts(item.continuation_start, item.continuation_end),
+                                fullSpan = F.rangeParts(item.start, item.end).title;
                               return (
                                 <Button
                                   key={item.bucket_key}
@@ -403,13 +397,15 @@ function Heatmap({ data, definitions, mode, focus, onMode, onCursor, onFocus, on
                                   data-resource-continuation={item.bucket_key}
                                   data-wb-print-value
                                   disabled={disabled}
-                                  aria-label={rowTitle + '，班段延续 ' + contText + '；查看原完整班段 ' + fullSpan}
+                                  aria-label={
+                                    rowTitle + '，班段延续 ' + contRange.text + '；查看原完整班段 ' + fullSpan
+                                  }
                                   title={'原完整班段：' + fullSpan}
                                   onFocus={() => onCursor(cursor(row, item, 'continuation'))}
                                   onClick={() => onFocus(row, item, 'continuation')}
                                 >
                                   <span>班段延续</span>
-                                  <small>{contText}</small>
+                                  <small>{contRange.text}</small>
                                 </Button>
                               );
                             })}
@@ -488,7 +484,7 @@ function Heatmap({ data, definitions, mode, focus, onMode, onCursor, onFocus, on
                             : metricText(resource[mode], 'utilization_ratio')}
                       </strong>
                       <small>
-                        {(mode !== 'after' ? '当前方案：' : '') +
+                        {(mode !== 'after' ? '所选方案：' : '') +
                           (summary.high_pressure_period_count === 0
                             ? '暂无高负荷'
                             : '高负荷 ' +
@@ -498,7 +494,7 @@ function Heatmap({ data, definitions, mode, focus, onMode, onCursor, onFocus, on
                       </small>
                       {grain === 'week' && (
                         <small>
-                          {(mode !== 'after' ? '当前方案：' : '') +
+                          {(mode !== 'after' ? '所选方案：' : '') +
                             '日峰值 ' +
                             metricText(resource.after, 'peak_utilization')}
                         </small>

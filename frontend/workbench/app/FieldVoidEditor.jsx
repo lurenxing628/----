@@ -1,7 +1,7 @@
 import React from './shared/runtime/react.js';
 import C from './FieldContract.js';
 import FieldAPI from './FieldAPI.js';
-import FieldControls, { Button, ErrorBox, Feedback, Issues } from './FieldControls.jsx';
+import FieldControls, { Button, CommandAction, ErrorBox, Feedback, Issues } from './FieldControls.jsx';
 import ResourceControls from './ResourceControls.jsx';
 import { stale } from './resource-contract.js';
 import { usePublishedPreview } from './shared/session/preview-session.js';
@@ -26,7 +26,6 @@ function FieldVoidEditor({ record, command, retained, guardOwner, refreshing, on
   });
   const [draft, setDraft] = React.useState(initial.draft),
     initialDraft = initial.initialDraft;
-  const memoryHint = WorkbenchHandlerMemory.useHint(draft.declared_operator);
   const hasRecord = Boolean(record);
   const [baseline, setBaseline] = React.useState(() =>
     retained
@@ -76,7 +75,7 @@ function FieldVoidEditor({ record, command, retained, guardOwner, refreshing, on
   );
   const busyLocked = command.busy || command.phase === 'done' || reading || refreshing,
     editLocked = busyLocked || command.unconfirmed;
-  const confirmable = !busyLocked && hasRecord && !changed && preview !== null && preview.can_confirm;
+  const confirmable = !editLocked && hasRecord && !changed && preview !== null && preview.can_confirm;
   const edited = draft.reason !== initialDraft.reason || draft.declared_operator !== initialDraft.declared_operator;
   React.useEffect(() => {
     if (baseline === null && hasRecord)
@@ -107,7 +106,7 @@ function FieldVoidEditor({ record, command, retained, guardOwner, refreshing, on
     command.clearRejection();
   }
   async function inspect() {
-    if (busyLocked || !form.current.reportValidity()) return;
+    if (editLocked || !form.current.reportValidity()) return;
     const targetReport = record.report_ref,
       targetRevision = record.revision_ref;
     // 普通重新查看不先撤旧预检：新结果发布前旧预检照常显示，结果未知的读取失败也不丢；新预检与它对应的修订一起发布。
@@ -118,7 +117,7 @@ function FieldVoidEditor({ record, command, retained, guardOwner, refreshing, on
       },
     );
   }
-  // 确认只认当前已发布且可确认的预检（结果未知时 submit 按冻结原键重放）；预检撤下后，重放入口在 Feedback，不依赖预检。
+  // 确认只认当前已发布且可确认的预检；结果未知时由操作区 CommandAction 脱离预检按冻结原键重放。
   async function save() {
     if (!confirmable || !form.current.reportValidity()) return;
     await command.submit('execution', 'report_void', record.report_ref, preview.write_context, input());
@@ -160,12 +159,7 @@ function FieldVoidEditor({ record, command, retained, guardOwner, refreshing, on
             onChange={(event) => change('reason', event.target.value)}
           />
         </ResourceControls.Field>
-        <ResourceControls.Field
-          label="经办人"
-          path="declared_operator"
-          error={shownError}
-          hint={memoryHint || undefined}
-        >
+        <ResourceControls.Field label="经办人" path="declared_operator" error={shownError}>
           <input
             aria-label="经办人"
             value={draft.declared_operator}
@@ -211,14 +205,21 @@ function FieldVoidEditor({ record, command, retained, guardOwner, refreshing, on
             刷新最新报工
           </Button>
         )}
-        <Button type="submit" icon="search" busy={reading} disabled={busyLocked}>
+        <Button type="submit" icon="search" busy={reading} disabled={editLocked}>
           {changed ? '按最新报工重新查看撤销影响' : '查看撤销影响'}
         </Button>
-        {preview && (
-          <Button icon="rotate-ccw" className="btn danger" disabled={!confirmable} onClick={save}>
-            确认撤销这次报工
-          </Button>
-        )}
+        <CommandAction
+          pending={command.unconfirmed}
+          busy={command.busy}
+          locked={command.phase === 'done' || reading || refreshing || Boolean(command.refreshing)}
+          onReplay={command.replay}
+        >
+          {preview && (
+            <Button icon="rotate-ccw" className="btn danger" disabled={!confirmable} onClick={save}>
+              确认撤销这次报工
+            </Button>
+          )}
+        </CommandAction>
       </div>
     </form>
   );

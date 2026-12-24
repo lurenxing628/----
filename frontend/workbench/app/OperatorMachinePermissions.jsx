@@ -6,7 +6,7 @@ import { useGuardedRun, usePublishedPreview } from './shared/session/preview-ses
 import { isEntityNotFound, useSubjectLifecycle } from './shared/session/subject-lifecycle.js';
 import { useWriteBasis } from './shared/session/write-basis.js';
 import APSResourceAPI from './resource-api.js';
-import { Button, Icon, ErrorBox, Modal, Status } from './ResourceControls.jsx';
+import { Button, CommandAction, Icon, ErrorBox, Modal, Status } from './ResourceControls.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import { failure, reconcileNotice } from './shared/contract/kit.js';
@@ -175,7 +175,7 @@ function OperatorMachinePermissions({ basis, command, onClose, settlement, Feedb
   // 人员详情票被明确判过期（预检或保存时）由登记表记着；预检报“所选设备已不存在”等 404 只在本次错误里提示。
   const stale = !basis.usable(current.write_context.write_token) || (!lifecycle.retired && C.stale(shownError));
   const reason = lifecycle.retired
-    ? '当前人员已删除或不存在，请关闭窗口。'
+    ? '当前人员已删除或不存在，请关闭弹窗。'
     : basis.loadFailed
       ? '最新资料尚未刷新成功，请再次刷新或取消关闭。'
       : review
@@ -325,33 +325,32 @@ function OperatorMachinePermissions({ basis, command, onClose, settlement, Feedb
             <Button onClick={close} disabled={command.busy || busy || settlement.loading}>
               {done || lifecycle.inactive ? '关闭' : '取消'}
             </Button>
-            {!done &&
-              (command.unconfirmed ? (
-                <Button icon="refresh-cw" className="btn primary" busy={disabled} onClick={replay}>
-                  重试核对上次结果
-                </Button>
-              ) : preview && !lifecycle.inactive ? (
-                <Button
-                  icon="check"
-                  className="btn primary"
-                  reason={reason}
-                  busy={disabled}
-                  onClick={confirmPermissions}
-                >
-                  确认保存设备关联
-                </Button>
-              ) : (
-                <Button
-                  icon="check"
-                  className="btn primary"
-                  reason={reason}
-                  busy={disabled}
-                  disabled={lifecycle.inactive}
-                  onClick={inspect}
-                >
-                  预览变更
-                </Button>
-              ))}
+            {!done && (
+              <CommandAction pending={command.unconfirmed} busy={command.busy} locked={disabled} onReplay={replay}>
+                {preview && !lifecycle.inactive ? (
+                  <Button
+                    icon="check"
+                    className="btn primary"
+                    reason={reason}
+                    busy={disabled}
+                    onClick={confirmPermissions}
+                  >
+                    确认保存设备关联
+                  </Button>
+                ) : (
+                  <Button
+                    icon="check"
+                    className="btn primary"
+                    reason={reason}
+                    busy={disabled}
+                    disabled={lifecycle.inactive}
+                    onClick={inspect}
+                  >
+                    预检变更
+                  </Button>
+                )}
+              </CommandAction>
+            )}
           </>
         }
       >
@@ -471,8 +470,8 @@ function OperatorMachinePermissions({ basis, command, onClose, settlement, Feedb
             </section>
           )}
           <ErrorBox error={shownError} />
-          <Feedback command={command} onReplay={replay} settlement={settlement} />
-          {!done && (shownError || command.error || stale) && (
+          <Feedback command={command} settlement={settlement} />
+          {!done && (basis.loadFailed || shownError || command.error || stale) && (
             <Button icon="refresh-cw" disabled={disabled || lifecycle.retired} onClick={reload}>
               {WorkbenchTerms.refresh_latest}
             </Button>
@@ -481,7 +480,7 @@ function OperatorMachinePermissions({ basis, command, onClose, settlement, Feedb
             <div role="status">
               <p>
                 已读到最新设备关联（共 {review.relationships.machine_permissions.length}{' '}
-                台），采用后将按设备合并您的增删改动并服从最新解除记录。
+                台），采用后会合并你的修改，并保留其他页面已解除的授权。
               </p>
               <Button icon="check" disabled={disabled || lifecycle.inactive} onClick={acceptReview}>
                 采用最新资料并保留编辑
@@ -771,33 +770,32 @@ function MachineOperatorPermissions({ entity, command, onClose, settlement, Feed
             <Button onClick={close} disabled={command.busy || busy || settlement.loading}>
               {done || lifecycle.inactive ? '关闭' : '取消'}
             </Button>
-            {!done &&
-              (command.unconfirmed ? (
-                <Button icon="refresh-cw" className="btn primary" busy={disabled} onClick={replay}>
-                  重试核对上次结果
-                </Button>
-              ) : preview && !lifecycle.inactive ? (
-                <Button
-                  icon="check"
-                  className="btn primary"
-                  reason={reason}
-                  busy={disabled}
-                  onClick={confirmPermissions}
-                >
-                  确认保存人员关联
-                </Button>
-              ) : (
-                <Button
-                  icon="check"
-                  className="btn primary"
-                  reason={reason}
-                  busy={disabled}
-                  disabled={lifecycle.inactive}
-                  onClick={inspect}
-                >
-                  预览变更
-                </Button>
-              ))}
+            {!done && (
+              <CommandAction pending={command.unconfirmed} busy={command.busy} locked={disabled} onReplay={replay}>
+                {preview && !lifecycle.inactive ? (
+                  <Button
+                    icon="check"
+                    className="btn primary"
+                    reason={reason}
+                    busy={disabled}
+                    onClick={confirmPermissions}
+                  >
+                    确认保存人员关联
+                  </Button>
+                ) : (
+                  <Button
+                    icon="check"
+                    className="btn primary"
+                    reason={reason}
+                    busy={disabled}
+                    disabled={lifecycle.inactive}
+                    onClick={inspect}
+                  >
+                    预检变更
+                  </Button>
+                )}
+              </CommandAction>
+            )}
           </>
         }
       >
@@ -868,8 +866,8 @@ function MachineOperatorPermissions({ entity, command, onClose, settlement, Feed
             </section>
           )}
           <ErrorBox error={shownError} />
-          <Feedback command={command} onReplay={replay} settlement={settlement} />
-          {!done && (shownError || command.error || stale) && (
+          <Feedback command={command} settlement={settlement} />
+          {!done && (basis.loadFailed || shownError || command.error || stale) && (
             <Button icon="refresh-cw" disabled={disabled || lifecycle.retired} onClick={reload}>
               {WorkbenchTerms.refresh_latest}
             </Button>
@@ -878,7 +876,7 @@ function MachineOperatorPermissions({ entity, command, onClose, settlement, Feed
             <div role="status">
               <p>
                 已读到最新人员关联（共 {authorizedRefs(review.data.operators).size}{' '}
-                人已授权），采用后将合并您的勾选改动并服从最新解除记录。
+                人已授权），采用后会合并你的修改，并保留其他页面已解除的授权。
               </p>
               <Button icon="check" disabled={disabled || lifecycle.inactive} onClick={acceptReview}>
                 采用最新资料并保留编辑

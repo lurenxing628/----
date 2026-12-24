@@ -1,18 +1,17 @@
 import React from './shared/runtime/react.js';
-import { Button, Modal, ErrorBox, Field } from './ResourceControls.jsx';
+import { Button, CommandAction, Modal, ErrorBox, Field } from './ResourceControls.jsx';
 import { text, amount, unitHours } from './CalibrationControls.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import WorkbenchTerms from './WorkbenchTerms.js';
-import WorkbenchHandlerMemory from './WorkbenchHandlerMemory.js';
 import RunAdoptionAPI from './RunAdoptionAPI.js';
 import { SavedResult } from './shared/ui/SavedResult.jsx';
 
 const time = (value) => (value ? WorkbenchFormat.dateTime(value, { seconds: true }) : '未知');
 const scope =
-  '采用后更新模板当前定额，并保留本次采用记录；新定额用于以后新增的批次，已有批次和历史计划保留原值。以后可以继续人工修改、导入或采用新建议。';
+  '采用后更新模板当前定额，并保留本次采用记录；新定额用于以后新增的批次，已有批次和历史计划保留原值。以后可以继续人工修改、导入或重新采用建议。';
 const doneText = (d) =>
-  WorkbenchTerms.outcomes.done('采用', '新定额 ' + unitHours(d.new_unit_hours) + '，以后仍可继续修订');
+  WorkbenchTerms.outcomes.done('采用', '新定额 ' + unitHours(d.new_unit_hours) + '，以后仍可继续修改');
 
 function Facts({ row }) {
   return (
@@ -105,18 +104,13 @@ function Samples({ preview, detail }) {
   );
 }
 
-function Receipt({ value, memoryNotice }) {
+function Receipt({ value }) {
   const d = value.data;
   return (
     <section aria-label="采用结果">
       <p className="cad-success" role="status">
         {doneText(d)}
       </p>
-      {memoryNotice && (
-        <p className="cad-notice" role="status">
-          {memoryNotice}
-        </p>
-      )}
       <dl className="cad-facts">
         {[
           ['原定额', unitHours(d.old_unit_hours)],
@@ -146,14 +140,12 @@ function Receipt({ value, memoryNotice }) {
   );
 }
 
-// 采用成功并按回执读回、落到页面后窗口已关，操作区留下这条可关闭的成功提示；模板已离开当前筛选（leftScope）时说明详情为何收起，
-// 本机经办人记忆写不进去时一并说明。
-function Notice({ value, leftScope, memoryNotice, onDismiss }) {
+// 采用成功并按回执读回、落到页面后窗口已关，操作区留下这条可关闭的成功提示；模板已离开当前筛选（leftScope）时说明详情为何收起。
+function Notice({ value, leftScope, onDismiss }) {
   return (
     <p className="cad-success" role="status">
       {doneText(value.data)}
       {leftScope && ' 这道模板工序已不在当前筛选结果里，详情已收起。'}
-      {memoryNotice && ' ' + memoryNotice}
       <Button icon="x" aria-label="关闭采用提示" onClick={onDismiss} />
     </p>
   );
@@ -161,7 +153,6 @@ function Notice({ value, leftScope, memoryNotice, onDismiss }) {
 
 function Dialog({ session: s, detail, loading, stale }) {
   const { preview, result } = s;
-  const memoryHint = WorkbenchHandlerMemory.useHint(s.draft.declared_operator);
   const row = detail && detail.suggestion;
   const isLoading = Boolean(loading);
   const inactive = Boolean(s.inactive);
@@ -188,15 +179,17 @@ function Dialog({ session: s, detail, loading, stale }) {
               <Button icon="search" busy={s.busy} disabled={blocked} onClick={s.inspect}>
                 检查是否可采用
               </Button>
-              <Button
-                icon="check"
-                className="btn primary"
-                busy={s.busy}
-                disabled={s.unconfirmed ? s.busy : blocked || !preview || !preview.validation.can_adopt}
-                onClick={() => (s.unconfirmed ? s.replay : s.submit)()}
-              >
-                确认采用
-              </Button>
+              <CommandAction pending={s.unconfirmed} busy={s.busy} onReplay={s.replay}>
+                <Button
+                  icon="check"
+                  className="btn primary"
+                  busy={s.busy}
+                  disabled={blocked || !preview || !preview.validation.can_adopt}
+                  onClick={s.submit}
+                >
+                  确认采用
+                </Button>
+              </CommandAction>
             </>
           )}
         </>
@@ -204,11 +197,6 @@ function Dialog({ session: s, detail, loading, stale }) {
     >
       <div className="modal-body cad-body">
         <ErrorBox error={s.error} excludePaths={RunAdoptionAPI.INPUT_FIELDS} />
-        {s.unconfirmed && !s.busy && (
-          <Button icon="refresh-cw" className="btn primary" onClick={s.replay}>
-            重试核对上次结果
-          </Button>
-        )}
         {stale && !result && <p className="cad-notice">{WorkbenchTerms.outcomes.stale}</p>}
         {!stale && inactive && !result && (
           <p className="cad-notice" role="status">
@@ -219,7 +207,7 @@ function Dialog({ session: s, detail, loading, stale }) {
         {!result && row && <Facts row={row} />}
         {result ? (
           <>
-            <Receipt value={result} memoryNotice={s.memoryNotice} />
+            <Receipt value={result} />
             <SavedResult settlement={s.settlement} subject="校准列表和所选模板" />
           </>
         ) : (
@@ -234,7 +222,7 @@ function Dialog({ session: s, detail, loading, stale }) {
                   onChange={(e) => s.change({ ...s.draft, reason: e.target.value })}
                 />
               </Field>
-              <Field label="经办人" path="declared_operator" error={s.error} hint={memoryHint}>
+              <Field label="经办人" path="declared_operator" error={s.error}>
                 <input
                   aria-label="经办人"
                   type="text"

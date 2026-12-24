@@ -1,34 +1,94 @@
 import React from './shared/runtime/react.js';
-import TrialControls from './TrialControls.jsx';
-import { object, failure, isSearchText } from './shared/contract/kit.js';
+import { object, isSearchText } from './shared/contract/kit.js';
 
-const PREFIX = 'aps_workbench_trial_view_v1:',
-  EVENT = 'aps-workbench-trial-view-changed';
+const PREFIX = 'aps_workbench_trial_view_v1:';
 const fields = ['mode', 'baseline', 'only_changed', 'query', 'result_tab'];
 const tabs = ['delivery', 'capacity', 'preparation', 'history', 'adoptions', 'issues', 'tasks', 'unplanned'];
+const memoryByKey = new Map();
+const subscribers = new Set();
+let listenedWindow = null;
+
+function parseKey(name) {
+  if (typeof name !== 'string' || !name.startsWith(PREFIX)) return null;
+  const rest = name.slice(PREFIX.length);
+  const sep = rest.indexOf(':');
+  if (sep <= 0) return null;
+  return { kind: rest.slice(0, sep), ref: rest.slice(sep + 1) };
+}
+
+function notifySubscribers(name, next) {
+  for (const subscriber of subscribers) {
+    if (name === null || subscriber.name === name) subscriber.onChange(next);
+  }
+}
+
+function getRawByKey(name) {
+  try {
+    return typeof window !== 'undefined' && window.localStorage ? window.localStorage.getItem(name) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function handleStorage(event) {
+  if (event.key === null) {
+    memoryByKey.clear();
+    notifySubscribers(null, null);
+    return;
+  }
+  const target = parseKey(event.key);
+  if (!target) return;
+  if (event.newValue === null) {
+    memoryByKey.delete(event.key);
+    notifySubscribers(event.key, null);
+    return;
+  }
+  const next = readByKey(target, event.key);
+  if (next) {
+    memoryByKey.set(event.key, next);
+    notifySubscribers(event.key, next);
+  } else {
+    memoryByKey.delete(event.key);
+    notifySubscribers(event.key, null);
+  }
+}
+
+function ensureStorageListener() {
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+  if (listenedWindow === window) return;
+  if (listenedWindow && typeof listenedWindow.removeEventListener === 'function') {
+    listenedWindow.removeEventListener('storage', handleStorage);
+  }
+  window.addEventListener('storage', handleStorage);
+  listenedWindow = window;
+}
+
+ensureStorageListener();
+
 const exact = (value, keys) =>
   object(value) &&
   Object.keys(value).length === keys.length &&
   keys.every((key) => Object.prototype.hasOwnProperty.call(value, key));
+
 // 偏好按打开的草稿或方案各存一份：试调读取结果自带它的编号。
 const identity = (data) =>
   data.scenario_ref === undefined
     ? { kind: 'draft', ref: data.draft_ref }
     : { kind: 'scenario', ref: data.scenario_ref };
+
 const key = (target) => PREFIX + target.kind + ':' + target.ref;
-function preferences(value) {
-  if (
-    !exact(value, fields) ||
-    !['machine', 'operator', 'batch'].includes(value.mode) ||
-    typeof value.baseline !== 'boolean' ||
-    typeof value.only_changed !== 'boolean' ||
-    !isSearchText(value.query) ||
-    !tabs.includes(value.result_tab)
-  ) {
-    throw failure('试调查看偏好的项或格式无效，原记录没有被覆盖。', { code: 'invalid_preferences' });
-  }
-  return value;
+
+function validPreferences(value) {
+  return (
+    exact(value, fields) &&
+    ['machine', 'operator', 'batch'].includes(value.mode) &&
+    typeof value.baseline === 'boolean' &&
+    typeof value.only_changed === 'boolean' &&
+    isSearchText(value.query) &&
+    tabs.includes(value.result_tab)
+  );
 }
+
 function defaults(data) {
   const scope = data.scope;
   return {
@@ -39,192 +99,99 @@ function defaults(data) {
     result_tab: 'delivery',
   };
 }
+
 function readByKey(target, name) {
-  let raw;
-  try {
-    raw = window.localStorage.getItem(name);
-  } catch (_) {
-    throw failure('本机试调查看偏好读取失败。', { code: 'read_unavailable' });
-  }
-  if (raw === null) return null;
-  const corrupt = () => failure('本机试调查看偏好损坏，原记录未覆盖。', { code: 'corrupt_preferences' });
-  if (raw.length > 2048) throw corrupt();
+  const raw = getRawByKey(name);
+  if (raw === null || raw.length > 2048) return null;
   let value;
   try {
     value = JSON.parse(raw);
   } catch (_) {
-    throw corrupt();
+    return null;
   }
   if (
     !exact(value, ['schema_version', 'kind', 'ref', 'preferences']) ||
     value.schema_version !== 1 ||
     value.kind !== target.kind ||
-    value.ref !== target.ref
+    value.ref !== target.ref ||
+    !validPreferences(value.preferences)
   ) {
-    throw failure('本机试调查看偏好的版本或所属记录不一致，没有恢复其他记录。', { code: 'invalid_identity' });
+    return null;
   }
-  return preferences(value.preferences);
+  return value.preferences;
 }
-const unsavedError = () => failure('本次查看偏好尚未保存，本页选择已保留。', { code: 'write_unavailable' });
-// 写前读一次最新存储再合并：本机存储另一页签可能刚写过。补丁只来自甘特与结果页签的固定项（分组、两个勾选、
-// 限长的搜索框和结果页签），不再校验；读回的存储照常经 preferences 准入。
-function writeByKey(target, name, initial, patch) {
-  const value = { ...(readByKey(target, name) || initial), ...patch };
+
+function writeByKey(target, name, value) {
+  ensureStorageListener();
+  memoryByKey.set(name, value);
   try {
-    window.localStorage.setItem(
-      name,
-      JSON.stringify({ schema_version: 1, kind: target.kind, ref: target.ref, preferences: value }),
-    );
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(
+        name,
+        JSON.stringify({ schema_version: 1, kind: target.kind, ref: target.ref, preferences: value }),
+      );
+    }
   } catch (_) {
-    throw unsavedError();
-  }
-  return value;
-}
-function clearByKey(name) {
-  try {
-    window.localStorage.removeItem(name);
-  } catch (_) {
-    throw failure('查看偏好清除失败，请重试。', { code: 'clear_unavailable' });
+    // 浏览器存储禁用或写满时静默留在内存，不打断查看。
   }
 }
-function useView(data, onReset) {
-  const target = identity(data),
-    name = key(target),
-    initial = defaults(data),
-    signature = JSON.stringify(initial);
-  const pending = React.useRef({ name, patch: {} }),
-    active = React.useRef(name);
-  active.current = name;
-  const onResetRef = React.useRef(onReset);
-  onResetRef.current = onReset;
-  if (pending.current.name !== name) pending.current = { name, patch: {} };
-  function loaded(fallbackBase = initial) {
-    try {
-      return { name, base: readByKey(target, name) || initial, error: null };
-    } catch (error) {
-      return { name, base: fallbackBase, error };
+
+function useView(data) {
+  const target = data ? identity(data) : null;
+  const name = target ? key(target) : '';
+  const initial = data ? defaults(data) : null;
+  const signature = initial ? JSON.stringify(initial) : '';
+
+  function resolveInitial() {
+    if (!target || !initial) return null;
+    const cached = memoryByKey.get(name);
+    if (cached) return cached;
+    const saved = readByKey(target, name);
+    if (saved) {
+      memoryByKey.set(name, saved);
+      return saved;
     }
+    return initial;
   }
-  const [state, setState] = React.useState(() => loaded());
-  const mountedKey = React.useRef({ name, signature });
-  const current = state.name === name ? state : loaded();
-  const hasPending = Object.keys(pending.current.patch).length > 0;
-  const currentValue = hasPending ? { ...current.base, ...pending.current.patch } : current.base;
-  const notify = (value, isReset) =>
-    window.dispatchEvent(new CustomEvent(EVENT, { detail: { key: name, value, reset: isReset, source: pending } }));
-  function change(patch) {
-    if (active.current !== name) return false;
-    const merged = { ...pending.current.patch, ...patch };
-    pending.current.patch = merged;
-    try {
-      const saved = writeByKey(target, name, initial, merged);
-      pending.current.patch = {};
-      setState({ name, base: saved, error: null });
-      notify(saved, false);
-      return true;
-    } catch (error) {
-      setState((previous) => ({ name, base: previous.name === name ? previous.base : current.base, error }));
-      return false;
-    }
-  }
-  function reload() {
-    if (active.current !== name) return;
-    if (Object.keys(pending.current.patch).length) change({});
-    else setState((previous) => loaded(previous.name === name ? previous.base : initial));
-  }
-  function reset() {
-    if (active.current !== name) return false;
-    try {
-      clearByKey(name);
-    } catch (error) {
-      setState((previous) => ({ name, base: previous.name === name ? previous.base : current.base, error }));
-      return false;
-    }
-    pending.current.patch = {};
-    setState({ name, base: initial, error: null });
-    notify(initial, true);
-    if (onResetRef.current) onResetRef.current();
-    return true;
-  }
+
+  const [state, setState] = React.useState(() => ({ name, value: resolveInitial() }));
+  const currentValue = state.name === name ? state.value : resolveInitial();
+
   React.useEffect(() => {
-    function applyBase(nextBase, nextError) {
-      setState((previous) => {
-        const prevBase = previous.name === name ? previous.base : initial;
-        const base = nextBase || prevBase;
-        const pendingNow = Object.keys(pending.current.patch).length > 0;
-        const error =
-          nextError ||
-          (pendingNow
-            ? previous.name === name && previous.error && previous.error.code === 'write_unavailable'
-              ? previous.error
-              : unsavedError()
-            : null);
-        return { name, base, error };
-      });
+    if (!name || !target || !initial) {
+      setState({ name: '', value: null });
+      return undefined;
     }
-    function refresh(peerValue) {
-      if (active.current !== name) return;
-      if (peerValue !== undefined) {
-        applyBase(peerValue, null);
-        return;
-      }
-      try {
-        applyBase(readByKey(target, name) || initial, null);
-      } catch (error) {
-        applyBase(null, error);
-      }
-    }
-    const local = (event) => {
-      const detail = event.detail;
-      if (!detail || detail.key !== name || detail.source === pending) return;
-      if (detail.reset) {
-        if (active.current !== name) return;
-        pending.current.patch = {};
-        setState({ name, base: detail.value, error: null });
-        if (onResetRef.current) onResetRef.current();
-        return;
-      }
-      refresh(detail.value);
+    ensureStorageListener();
+    setState((prev) => (prev.name === name ? prev : { name, value: resolveInitial() }));
+    const subscriber = {
+      name,
+      onChange(next) {
+        const resolved = next || initial;
+        setState((prev) => (prev.name === name && prev.value === resolved ? prev : { name, value: resolved }));
+      },
     };
-    const external = (event) => {
-      if (event.key === name || event.key === null) refresh();
-    };
-    const initialMount =
-      mountedKey.current && mountedKey.current.name === name && mountedKey.current.signature === signature;
-    mountedKey.current = null;
-    if (!initialMount) refresh();
-    window.addEventListener(EVENT, local);
-    window.addEventListener('storage', external);
+    subscribers.add(subscriber);
     return () => {
-      window.removeEventListener(EVENT, local);
-      window.removeEventListener('storage', external);
+      subscribers.delete(subscriber);
     };
   }, [name, signature]);
-  return { value: currentValue, error: current.error, pending: hasPending, change, reload, reset };
-}
-function Notice({ state, label }) {
-  if (!state.error) return null;
-  const U = TrialControls;
-  return React.createElement(
-    'div',
-    { className: 'tt-notice', role: 'region', 'aria-label': label },
-    React.createElement(U.ErrorBox, { error: state.error }),
-    React.createElement(
-      'div',
-      { className: 'tt-tools' },
-      React.createElement(
-        U.Button,
-        { icon: 'refresh-cw', onClick: state.reload, 'aria-label': '刷新' + label },
-        state.pending ? '重试保存偏好' : '刷新偏好',
-      ),
-      React.createElement(
-        U.Button,
-        { icon: 'rotate-ccw', onClick: state.reset, 'aria-label': '清除' + label },
-        '清除本机的这份偏好',
-      ),
-    ),
+
+  const change = React.useCallback(
+    (patch) => {
+      if (!name || !target || !initial) return;
+      const base = resolveInitial();
+      const next = { ...base, ...patch };
+      writeByKey(target, name, next);
+      setState({ name, value: next });
+      notifySubscribers(name, next);
+    },
+    [name, signature],
   );
+
+  return currentValue ? { value: currentValue, change } : null;
 }
-const TrialViewState = { useView, Notice };
-export { TrialViewState, useView, Notice };
+
+const TrialViewState = { useView };
+export { TrialViewState, useView };
 export default TrialViewState;

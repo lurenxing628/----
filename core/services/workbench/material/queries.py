@@ -44,7 +44,7 @@ def _validate_ref(ref):
 
 def _project(row: MaterialRow):
     raw = row.raw
-    issues = [{"code": "stock_level_unknown", "scope": "collection", "message": "还没有设置低库存的判断标准。"}]
+    issues = []
     if row.stock is None:
         issues.append({"code": "stock_unknown", "message": "库存数量还没填写。"})
     identity = WorkbenchEntityIdentity(row.ref, "material", raw["material_id"], raw["revision"], True)
@@ -124,17 +124,13 @@ class MaterialFactScope:
         for ref in refs:
             identity = identities.get(ref)
             if identity is None or not identity.active or identity.kind != "material":
-                raise WorkbenchCommandRejected(
-                    "entity_not_found", "这条物料已经不在了，请重新选择。请刷新后重新选择。", 404
-                )
+                raise WorkbenchCommandRejected("entity_not_found", "这条物料已经不在了，请刷新后重新选择。", 404)
 
     def detail(self, ref) -> MaterialReadRecord:
         _validate_ref(ref)
         row = self.reader.repo.get_by_ref(ref)
         if row is None:
-            raise WorkbenchCommandRejected(
-                "entity_not_found", "这条物料已经不在了，请重新选择。请刷新后重新选择。", 404
-            )
+            raise WorkbenchCommandRejected("entity_not_found", "这条物料已经不在了，请刷新后重新选择。", 404)
         return self._record(self._checked(row))
 
     def selected_rows(self, refs):
@@ -227,7 +223,5 @@ class WorkbenchMaterialQueryService:
         _validate_ref(ref)
         row = self.repo.get_by_ref(ref)
         if row is None:
-            raise WorkbenchCommandRejected(
-                "entity_not_found", "这条物料已经不在了，请重新选择。请刷新后重新选择。", 404
-            )
+            raise WorkbenchCommandRejected("entity_not_found", "这条物料已经不在了，请刷新后重新选择。", 404)
         return _project(material_row(row))

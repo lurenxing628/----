@@ -16,7 +16,7 @@ from data.repositories.workbench_identity_repo import WorkbenchIdentityRepositor
 from data.repositories.workbench_resource_state_repo import WorkbenchResourceStateRepository
 
 from .file_input import admit_imported_relation
-from .projection import resource_state_referenced
+from .projection import referenced_delete_message, resource_state_referenced
 from .states import ResourceChange
 
 
@@ -49,9 +49,7 @@ class WorkbenchResourceService:
         code = payload["business_code"] if identity is None else identity.entity_key
         if action == "delete":
             if resource_state_referenced(self.kind, checked):
-                raise WorkbenchCommandRejected(
-                    "constraint_conflict", "这个资源还被工序、授权、班表或历史报工使用，请先解除这些关联。"
-                )
+                raise WorkbenchCommandRejected("constraint_conflict", referenced_delete_message(self.kind))
             return ResourceChange(action, code, identity, {}, {})
         if action == "create":
             require_new_resource_code(self.kind, code, preparation)

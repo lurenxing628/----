@@ -97,11 +97,14 @@ def process_export_records(source, filters, *, include_all_objectives):
         **saved,
         "progress": {**saved["progress"], "points": _ordered_points(saved["progress"]["points"], filters)},
     }
+    scope_op_refs = {ref for scope in process["scopes"].values() for ref in scope["scheduled_operation_refs"]}
     return {
         "process": process,
         "shared": shared,
         "export_objectives": process["target_objectives"] if include_all_objectives else [filters["objective"]],
         "projected": selected,
+        "operation_labels": source.operation_labels(scope_op_refs),
+        "batch_labels": source.batch_labels,
     }
 
 

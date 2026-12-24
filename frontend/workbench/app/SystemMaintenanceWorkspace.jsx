@@ -194,7 +194,7 @@ function useCommand(onChanged, revision) {
     if (outcome.didChange || outcome.unknown) changed.current();
   }, [session.outcome]);
 
-  async function dispatchConfig(entry) {
+  async function dispatchConfig(entry, retry) {
     running.current = true;
     hostSequence.current++;
     if (fileSession.outcome) publishFileSession({ outcome: null });
@@ -203,29 +203,36 @@ function useCommand(onChanged, revision) {
     setResult(null);
     setError(null);
     let value = null,
-      didChange = false;
+      didChange = false,
+      succeeded = false;
     try {
       value = await A.command('config', entry.writeToken, entry.payload.input, entry.requestKey);
-      configKey.settle(null);
+      succeeded = true;
       didChange = A.hasChanged(value);
-      if (mounted.current) {
-        setResult(value);
-        if (didChange) changed.current();
-      }
     } catch (problem) {
       configKey.settle(problem);
       if (stale(problem)) ledger.reject(entry.writeToken);
       if (mounted.current) setError(problem);
     }
-    // 命令已到终态就放开执行锁；配置没变（unchanged 或被拒）时再按需查一次维护状态，这次只读查询由 hostBusy / hostSequence 自己管。
-    running.current = false;
+    const shouldRefresh = succeeded && (didChange || retry);
+    try {
+      if (succeeded) {
+        configKey.settle(null);
+        if (mounted.current) {
+          setResult(Object.freeze({ ...value, sourceRead: entry.meta, submittedValues: entry.payload.input }));
+          if (shouldRefresh) changed.current();
+        }
+      }
+    } finally {
+      running.current = false;
+      if (mounted.current) setBusy(false);
+    }
     if (!mounted.current) return value;
-    setBusy(false);
-    if (!didChange) await inspectHost();
+    if (!shouldRefresh) await inspectHost();
     return value;
   }
 
-  async function execute(action, token, input, selected = null) {
+  async function execute(action, target, input, selected = null) {
     if (
       running.current ||
       fileSession.inFlight ||
@@ -237,11 +244,11 @@ function useCommand(onChanged, revision) {
     )
       return undefined;
     if (action === 'config') {
-      if (configRefreshLock.isRefreshing()) return undefined;
-      if (configKey.isUnconfirmed()) return dispatchConfig(configKey.frozen());
-      const entry = configKey.acquire(token, { input });
-      return dispatchConfig(entry);
+      if (configRefreshLock.isRefreshing() || configKey.isUnconfirmed()) return undefined;
+      const entry = configKey.acquire(target.data.write_context.write_token, { input }, target);
+      return dispatchConfig(entry, false);
     }
+    const token = target;
     running.current = true;
     hostSequence.current++;
     const summary = A.actions[action];
@@ -324,7 +331,7 @@ function useCommand(onChanged, revision) {
       maintenanceRequired
     )
       return undefined;
-    return dispatchConfig(configKey.frozen());
+    return dispatchConfig(configKey.frozen(), true);
   }
 
   const fileBusy = Boolean(session.inFlight);
@@ -397,19 +404,16 @@ function useCommand(onChanged, revision) {
         : '';
   const configReplayLocked = Boolean(configReplayReason);
 
-  async function acknowledgeOutcome() {
+  function acknowledgeOutcome() {
     if (
       suspended ||
       running.current ||
       configRefreshLock.isRefreshing() ||
       fileSession.inFlight ||
-      fileSession.unconfirmed
+      fileSession.unconfirmed ||
+      configKey.isUnconfirmed()
     )
       return;
-    if (configKey.isUnconfirmed()) {
-      if (!(await WorkbenchGuards.confirmLeave())) return;
-      configKey.abandon();
-    }
     if (fileSession.outcome) publishFileSession({ outcome: null });
     setIntent(null);
     setResult(null);
@@ -564,7 +568,7 @@ function SystemMaintenanceWorkspace({
               </C.Button>
             </div>
           )}
-          <C.Outcome command={command} />
+          <C.Outcome command={command} showConfigReplay={!configActive} />
         </>
       )}
       {!command.maintenanceRequired && command.hostBusy && (

@@ -47,7 +47,6 @@ function OutsourcingView({ initialContext, onNavigate }) {
   const back = initialContext.return_to;
   return (
     <div className="plana outsourcing-view" data-outsourcing-view>
-      <h2 className="wb-page-title">外协收发</h2>
       {back && (
         <div className="toolbar">
           <ResourceControls.Button icon="arrow-left" onClick={() => onNavigate(back.view, back.context)}>
@@ -600,11 +599,6 @@ function App() {
             navigationError={navigationError}
             dismissMessage={(index) => setMessages((items) => items.filter((_value, current) => current !== index))}
           >
-            {preference.error && (
-              <p role="alert" className="sm-error">
-                {preference.error}
-              </p>
-            )}
             <WorkbenchBoundary key={view + ':' + page.key}>
               {page.error ? (
                 <WorkbenchError error={page.error} fallback={NAVIGATION_FALLBACK} />

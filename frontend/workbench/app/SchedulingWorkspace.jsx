@@ -75,8 +75,7 @@ function ReadRun({ runRef, onNavigate, initialContext, runHistoryReturn }) {
   const [checking, setChecking] = React.useState(false),
     [verified, setVerified] = React.useState(false),
     [retryPaused, setRetryPaused] = React.useState(false);
-  const [paused, setPaused] = React.useState(document.hidden),
-    [revision, refresh] = React.useReducer((v) => v + 1, 0);
+  const [revision, refresh] = React.useReducer((v) => v + 1, 0);
   React.useEffect(() => {
     if (!validRef) return undefined;
     setRetryPaused(false);
@@ -143,7 +142,6 @@ function ReadRun({ runRef, onNavigate, initialContext, runHistoryReturn }) {
       }
     }
     function visibility() {
-      setPaused(document.hidden);
       clearTimeout(timer);
       if (document.hidden) {
         if (controller) controller.abort();
@@ -215,7 +213,6 @@ function ReadRun({ runRef, onNavigate, initialContext, runHistoryReturn }) {
         <>
           <U.Record
             run={record}
-            paused={paused}
             checking={checking}
             verified={verified}
             retryPaused={retryPaused}

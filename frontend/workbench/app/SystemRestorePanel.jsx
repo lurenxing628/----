@@ -119,7 +119,7 @@ function SystemRestorePanel({ command, theme, onSetTheme }) {
       ? '不适用（仅恢复操作生成保护副本）'
       : (op && op.protection_filename) || '保护副本状态待确认';
   const hostStateText = inFlightRestore
-    ? '正在提交恢复请求（提交前最后实测：' + (host ? R.hostLabels[host.state] : '尚未读到') + '）'
+    ? '正在提交恢复操作（提交前状态：' + (host ? R.hostLabels[host.state] : '尚未读到') + '）'
     : host
       ? R.hostLabels[host.state]
       : '正在查询维护状态';

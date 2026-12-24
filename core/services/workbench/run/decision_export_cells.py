@@ -4,7 +4,7 @@ from core.models.workbench_terms import DECISION_DIRECTION_LABELS, RECOMMENDATIO
 from core.services.workbench.facts.export_cells import messages_text
 
 #: 覆盖与资料状态（应排范围、交付覆盖、指标覆盖、工序变化覆盖、班表与切换事件）的中文叫法；页面没有同一格的词，沿用导出现有写法。
-STATE_LABELS = {"complete": "完整", "partial": "部分", "unavailable": "缺少资料", "not_applicable": "范围无适用对象"}
+STATE_LABELS = {"complete": "完整", "partial": "部分", "unavailable": "缺少资料", "not_applicable": "本范围不适用"}
 
 
 def delta_direction_text(delta):
@@ -42,7 +42,3 @@ def overview_difference_cells(metric, delta):
 def code_issue_text(codes, labels):
     """缺项格，原因是代号：每个代号按这一列自己的词表 ``labels`` 写中文，多条用“；”连接，一条也没有写“无”。"""
     return messages_text([labels[code] for code in codes])
-
-
-def baseline_ref(baseline):
-    return baseline["candidate_ref"] if baseline["kind"] == "candidate" else baseline["baseline_ref"]

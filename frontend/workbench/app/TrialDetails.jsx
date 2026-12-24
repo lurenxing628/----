@@ -9,10 +9,10 @@ import PointContract from './PointContract.js';
 import RunOperationEffort from './RunOperationEffort.jsx';
 import ArrangementExecutor from './ArrangementExecutor.js';
 
-// 草稿写入依据失效时「保存调整」说明原因并指向本窗的「刷新工序」；是否失效、报哪一种由编辑会话的 writeLapse 给出（TrialEditSession.useDraftWriteState）。
+// 草稿写入依据失效时「保存调整」说明原因并指向本窗的「刷新草稿」；是否失效、报哪一种由编辑会话的 writeLapse 给出（TrialEditSession.useDraftWriteState）。
 const writeLapseReasons = {
-  revoked: '当前试调草稿或正式计划已更新，请点击「刷新工序」后再保存调整',
-  expired: '当前草稿页面已过期，请点击「刷新工序」后再保存调整',
+  revoked: '当前试调草稿或正式计划已更新，请点击「刷新草稿」后再保存调整',
+  expired: '当前草稿页面已过期，请点击「刷新草稿」后再保存调整',
 };
 const hoursBases = { effective_processing_hours: '有效加工工时', calendar_days: '日历天', unknown: '工时依据不明' };
 const exactTime = (value) => WorkbenchFormat.dateTime(value, { seconds: true, fractions: true });
@@ -23,18 +23,18 @@ function pauseNoticeText(pause) {
       '原因：' + pause.reason,
       '登记时间：' + exactTime(pause.paused_at),
       '剩余可重排 ' + U.number(pause.slot_quantity) + ' 件',
-      '余段最早可排时刻：' + exactTime(pause.pause_release_at),
+      '最早可开工时间：' + exactTime(pause.pause_release_at),
     ].join(' · ') + '。'
   );
 }
 function currentTimeLabels(task, prefix = '') {
   const basis = C.hasValidExecutionAnchor(task) && task.execution_anchor.basis;
   if (basis === 'completed_actuals') return [prefix + '实际开工', prefix + '实际完工'];
-  if (basis === 'merged_external_actuals') return ['同组实绩固定开工', '同组实绩固定完工'];
-  if (basis === 'wip_continuation') return [prefix + '续占开始', prefix + '预计完工'];
+  if (basis === 'merged_external_actuals') return ['合并外协实际开工', '合并外协实际完工'];
+  if (basis === 'wip_continuation') return [prefix + '续排开工', prefix + '预计完工'];
   return [prefix + '预计开工', prefix + '预计完工'];
 }
-function References({ task }) {
+function References({ task, currentRange, originalRange }) {
   const [startLabel, endLabel] = currentTimeLabels(task, '当前');
   return (
     <details className="tt-refs wb-ref">
@@ -57,13 +57,13 @@ function References({ task }) {
       <div>前序工序编号：{task.predecessor_operation_refs.join('、') || '无'}</div>
       <div>原工时依据：{hoursBases[task.hours.basis]}</div>
       <div>
-        {startLabel}：{WorkbenchFormat.dateTime(task.start, { seconds: true, fractions: true })}
+        {startLabel}：{currentRange ? currentRange.startExact : exactTime(task.start)}
       </div>
       <div>
-        {endLabel}：{WorkbenchFormat.dateTime(task.end, { seconds: true, fractions: true })}
+        {endLabel}：{currentRange ? currentRange.endExact : exactTime(task.end)}
       </div>
-      <div>原安排开工：{WorkbenchFormat.dateTime(task.original.start, { seconds: true, fractions: true })}</div>
-      <div>原安排完工：{WorkbenchFormat.dateTime(task.original.end, { seconds: true, fractions: true })}</div>
+      <div>原安排开工：{originalRange ? originalRange.startExact : exactTime(task.original.start)}</div>
+      <div>原安排完工：{originalRange ? originalRange.endExact : exactTime(task.original.end)}</div>
     </details>
   );
 }
@@ -167,6 +167,7 @@ function Editor({ data, task, commands, editSession, onRecheck }) {
   }
   async function submit(e) {
     e.preventDefault();
+    if (commands.unconfirmed) return;
     await editSession.submit(task);
   }
   return (
@@ -186,9 +187,9 @@ function Editor({ data, task, commands, editSession, onRecheck }) {
           ) : (
             <>
               <label>
-                调整设备
+                设备
                 <select
-                  aria-label="调整设备"
+                  aria-label="设备"
                   value={form.machine_ref || ''}
                   disabled={fieldDisabled}
                   required
@@ -197,14 +198,14 @@ function Editor({ data, task, commands, editSession, onRecheck }) {
                   <option value="">请选择</option>
                   {!editable && form.machine_ref && (
                     <option value={form.machine_ref}>
-                      {currentMachine ? currentMachine.business_code + ' · ' + currentMachine.label : '原资源'}
+                      {currentMachine ? currentMachine.business_code + ' · ' + currentMachine.label : '原设备'}
                     </option>
                   )}
                   {machineIneligible && (
                     <option value={form.machine_ref}>
                       {currentMachine
                         ? currentMachine.business_code + ' · ' + currentMachine.label + '（不符合资格）'
-                        : '原资源（不符合资格）'}
+                        : '原设备（不符合资格）'}
                     </option>
                   )}
                   {eligibleMachines.map((r) => (
@@ -218,9 +219,9 @@ function Editor({ data, task, commands, editSession, onRecheck }) {
                 <p className="tt-notice">没有符合工种与授权的设备，请到资料总览补资格或授权。</p>
               )}
               <label>
-                调整人员
+                人员
                 <select
-                  aria-label="调整人员"
+                  aria-label="人员"
                   value={form.operator_ref || ''}
                   disabled={fieldDisabled}
                   required
@@ -229,14 +230,14 @@ function Editor({ data, task, commands, editSession, onRecheck }) {
                   <option value="">请选择</option>
                   {!editable && form.operator_ref && (
                     <option value={form.operator_ref}>
-                      {currentOperator ? currentOperator.business_code + ' · ' + currentOperator.label : '原资源'}
+                      {currentOperator ? currentOperator.business_code + ' · ' + currentOperator.label : '原人员'}
                     </option>
                   )}
                   {operatorIneligible && (
                     <option value={form.operator_ref}>
                       {currentOperator
                         ? currentOperator.business_code + ' · ' + currentOperator.label + '（不符合资格）'
-                        : '原资源（不符合资格）'}
+                        : '原人员（不符合资格）'}
                     </option>
                   )}
                   {eligibleOperators.map((r) => (
@@ -252,11 +253,11 @@ function Editor({ data, task, commands, editSession, onRecheck }) {
             </>
           )}
           <label>
-            调整开工
+            开工时间
             <input
               type="text"
               data-picker-type="factory-local"
-              aria-label="调整开工"
+              aria-label="开工时间"
               placeholder="选择日期和时间"
               min={pauseConstraint ? pauseConstraint.pause_release_at : undefined}
               spellCheck={false}
@@ -268,7 +269,7 @@ function Editor({ data, task, commands, editSession, onRecheck }) {
           </label>
           {pauseConstraint && (
             <p className="tt-notice" role="status">
-              暂停让机余段可重排 {U.number(pauseConstraint.slot_quantity)} 件，开工不能早于余段最早可排时刻（
+              暂停工序剩余可重排 {U.number(pauseConstraint.slot_quantity)} 件，开工不能早于最早可开工时间（
               {exactTime(pauseConstraint.pause_release_at)}）。
             </p>
           )}
@@ -321,23 +322,28 @@ function Editor({ data, task, commands, editSession, onRecheck }) {
           <U.ErrorBox error={error} />
           <U.ErrorBox error={commands.error} />
           <div className="tt-tools">
-            <U.Button
-              icon={commands.unconfirmed ? 'refresh-cw' : 'check'}
-              className="btn primary"
-              type="submit"
+            <ResourceControls.CommandAction
+              pending={commands.unconfirmed}
               busy={commands.busy}
-              reason={editSession.writeLapse ? writeLapseReasons[editSession.writeLapse] : ''}
-              disabled={
-                commands.unconfirmed ? commands.busy || Boolean(commands.refreshing) : !editSession.canSubmitNew
-              }
+              locked={Boolean(commands.refreshing)}
+              onReplay={editSession.replay}
             >
-              {commands.unconfirmed ? '重试核对上次结果' : '保存调整'}
-            </U.Button>
+              <U.Button
+                icon="check"
+                className="btn primary"
+                type="submit"
+                busy={commands.busy}
+                reason={editSession.writeLapse ? writeLapseReasons[editSession.writeLapse] : ''}
+                disabled={!editSession.canSubmitNew}
+              >
+                保存调整
+              </U.Button>
+            </ResourceControls.CommandAction>
             <U.Button icon="x" disabled={commands.busy} onClick={editSession.cancel}>
               取消编辑
             </U.Button>
             <U.Button icon="refresh-cw" disabled={commands.busy || Boolean(commands.refreshing)} onClick={recheck}>
-              刷新工序
+              刷新草稿
             </U.Button>
           </div>
         </form>
@@ -358,10 +364,14 @@ function Detail({
   onCollapse,
 }) {
   const indexes = C.taskIndexes(data.tasks),
-    tasksByRef = indexes.byRef,
-    name = C.resourceLabel;
+    tasksByRef = indexes.byRef;
   const task = tasksByRef.get(selected);
   const frozen = task ? C.frozenReason(task) : null;
+  const currentRange = task && task.start && task.end ? WorkbenchFormat.rangeParts(task.start, task.end) : null;
+  const originalRange =
+    task && task.original.start && task.original.end
+      ? WorkbenchFormat.rangeParts(task.original.start, task.original.end)
+      : null;
   const panel = React.useRef(null),
     heading = React.useRef(null),
     body = React.useRef(null);
@@ -428,7 +438,7 @@ function Detail({
             <dl className="tt-facts">
               {[
                 ['分件', task.piece_id || WorkbenchTerms.shared_operation],
-                ['原目标量', U.number(task.quantity)],
+                ['工序数量', U.number(task.quantity)],
                 ['批次数量', U.number(task.batch_quantity)],
                 ...(PointContract.isPoint(task)
                   ? [
@@ -454,13 +464,27 @@ function Detail({
                         : [['外协周期', '本道周期 ' + U.number(task.hours.days) + ' 天']]),
                     ]
                   : []),
-                ['当前设备', ArrangementExecutor.slot(task.source, name(task.machine_ref, task.machine_label))],
-                ['当前人员', ArrangementExecutor.slot(task.source, name(task.operator_ref, task.operator_label))],
+                ['当前设备', ArrangementExecutor.slot(task.source, C.sideResource(task, 'machine'))],
+                ['当前人员', ArrangementExecutor.slot(task.source, C.sideResource(task, 'operator'))],
                 ...(() => {
                   const [startLabel, endLabel] = currentTimeLabels(task);
                   return [
-                    [startLabel, U.timeLabel(task.start)],
-                    [endLabel, U.timeLabel(task.end)],
+                    [
+                      startLabel,
+                      currentRange ? (
+                        <span title={currentRange.startExact}>{currentRange.startText}</span>
+                      ) : (
+                        U.timeLabel(task.start)
+                      ),
+                    ],
+                    [
+                      endLabel,
+                      currentRange ? (
+                        <span title={currentRange.endExact}>{currentRange.endText}</span>
+                      ) : (
+                        U.timeLabel(task.end)
+                      ),
+                    ],
                   ];
                 })(),
               ].map(([label, value]) => (
@@ -536,22 +560,24 @@ function Detail({
                           ],
                         ]
                       : []),
+                    ['原设备', ArrangementExecutor.slot(task.source, C.sideResource(task.original, 'machine'))],
+                    ['原人员', ArrangementExecutor.slot(task.source, C.sideResource(task.original, 'operator'))],
                     [
-                      '原设备',
-                      ArrangementExecutor.slot(
-                        task.source,
-                        name(task.original.machine_ref, task.original.machine_label),
+                      '原安排开工',
+                      originalRange ? (
+                        <span title={originalRange.startExact}>{originalRange.startText}</span>
+                      ) : (
+                        U.timeLabel(task.original.start)
                       ),
                     ],
                     [
-                      '原人员',
-                      ArrangementExecutor.slot(
-                        task.source,
-                        name(task.original.operator_ref, task.original.operator_label),
+                      '原安排完工',
+                      originalRange ? (
+                        <span title={originalRange.endExact}>{originalRange.endText}</span>
+                      ) : (
+                        U.timeLabel(task.original.end)
                       ),
                     ],
-                    ['原安排开工', U.timeLabel(task.original.start)],
-                    ['原安排完工', U.timeLabel(task.original.end)],
                     ['标准准备工时', U.hours(task.hours.setup_hours)],
                     ['单件标准工时', U.hours(task.hours.unit_hours)],
                     ['标准总工时', U.hours(task.hours.total_hours)],
@@ -575,13 +601,17 @@ function Detail({
                 />
                 <Execution
                   title={
-                    frozen ? '建草稿时的报工记录' : data.scenario_ref ? '保存方案时的报工记录' : '本次读取的报工记录'
+                    frozen
+                      ? '当前报工记录（已冻结，沿用建草稿记录）'
+                      : data.scenario_ref
+                        ? '保存方案时的报工记录'
+                        : '本次读取的报工记录'
                   }
                   value={task.execution}
                 />
               </div>
             </details>
-            <References task={task} />
+            <References task={task} currentRange={currentRange} originalRange={originalRange} />
           </>
         )}
       </div>

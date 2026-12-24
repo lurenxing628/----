@@ -123,8 +123,8 @@
       .run-history-workspace .rh-danger{color:var(--ui-danger-text)}
       .run-history-workspace .rh-warning{color:var(--ui-warning-text)}.run-history-workspace .rh-success{color:var(--ui-success-text)}.run-history-workspace .rh-accent{color:var(--ui-info-text);font-weight:600}
       .run-history-workspace .rh-state{font-size:var(--font-size-2);font-weight:600}.run-history-workspace .rh-table{width:100%;overflow:auto;max-height:calc(100vh - 450px);min-height:130px;border-top:1px solid var(--ui-border);border-bottom:1px solid var(--ui-border)}
-      /* 列宽（原内联 colgroup）：提交时间 19 / 状态 18 / 范围 25 / 起止 19 / 候选数 6 / 安排数 6 / 操作 7%。 */
-      .rh-table col.rh-col-submitted{width:19%}.rh-table col.rh-col-state{width:18%}.rh-table col.rh-col-scope{width:25%}.rh-table col.rh-col-times{width:19%}.rh-table col.rh-col-candidates{width:6%}.rh-table col.rh-col-tasks{width:6%}.rh-table col.rh-col-actions{width:7%}
+      /* 列宽（原内联 colgroup）：提交时间 19 / 状态 18 / 范围 25 / 起止 19 / 候选数 6 / 操作 7%。 */
+      .rh-table col.rh-col-submitted{width:19%}.rh-table col.rh-col-state{width:18%}.rh-table col.rh-col-scope{width:25%}.rh-table col.rh-col-times{width:19%}.rh-table col.rh-col-candidates{width:6%}.rh-table col.rh-col-actions{width:7%}
       .run-history-workspace table{border-collapse:separate;border-spacing:0;table-layout:fixed;width:100%;min-width:960px}.run-history-workspace th,.run-history-workspace td{text-align:left;padding:var(--space-2) 10px;border-bottom:1px solid var(--ui-border);vertical-align:middle;white-space:normal;overflow-wrap:anywhere;line-height:var(--wb-line-relaxed)}
       .run-history-workspace th{background:var(--ui-surface-muted);font-size:var(--font-size-1);color:var(--ui-info-muted);font-weight:500}.run-history-workspace tbody tr:last-child td{border-bottom:0}
       .run-history-workspace code{display:block;overflow-wrap:anywhere;font-size:var(--font-size-1);line-height:var(--wb-line-relaxed);color:var(--ui-text);margin-top:var(--space-1);font-family:monospace}
@@ -232,8 +232,6 @@
 .run-history-workspace .rh-pagination>.wb-pager{width:100%}
 .run-history-workspace .rh-table{--wb-table-max-height:calc(100vh - 450px)}
 
-/* 排产检查里不可配置的规则用静态文本呈现，不再渲染成点不动的单选组。 */
-.preflight-workspace .pf-rule>.pf-fixed{grid-column:1/-1;color:var(--ui-info-muted);font-size:var(--font-size-1);line-height:var(--wb-line-relaxed)}
 /* 候选页行动区分组：导航类靠左弱化，动作类靠右并与导航类留出分隔。 */
 .run-candidate-workspace .rc-nav,.run-candidate-workspace .rc-actions{display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap;min-width:0}
 .run-candidate-workspace .rc-nav:not(:empty)+.rc-actions{margin-left:var(--space-5);padding-left:var(--space-4);border-left:1px solid var(--ui-border)}

@@ -61,7 +61,7 @@ def preview_scheduling_run():
 def accept_scheduling_run():
     # 排产受理的业务输入是排产检查交回的 input_ref，不是普通命令的 input。
     value = command_body(
-        _BODY, payload="input_ref", stale="还没有确认开始排产，这次排产没有开始。请在排产检查页点「开始排产」。"
+        _BODY, payload="input_ref", stale="还没有确认开始排产，这次排产没有开始。请在排产检查页点「核对并开始排产」。"
     )
     dispatcher = run_dispatcher(current_app)
     try:

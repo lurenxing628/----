@@ -18,7 +18,7 @@ const fields = [
 const fieldNames = {
   completed_quantity: '本次完成数量',
   actual_start: '实际开工',
-  actual_end: '本次实际完工',
+  actual_end: '本次完工',
   effective_processing_hours: '有效工时',
   actual_machine_ref: '实际设备',
   actual_operator_ref: '实际人员',
@@ -47,12 +47,6 @@ function fieldReadonly(task, record, action, key) {
   if (action === 'supplement' && record && record[key] != null && record[key] !== '') return true;
   return false;
 }
-// 计划应做数量缺失的三种说法：现场记录、现场实际甘特、计划甘特提示共用，不再各写一份。
-const quantityReasons = {
-  plan_target_not_recorded: '原计划未记录应做数量',
-  plan_target_unavailable: '原计划应做数量读不到',
-  plan_target_invalid: '原计划应做数量无效',
-};
 const quantity = (value, options = { digits: 0 }) =>
   typeof value === 'string' ? WorkbenchFormat.integerText(value) : WorkbenchFormat.number(value, options);
 // 有效工时按录入精度最多显示三位小数，极小正工时显示「不到 0.001」不误读为 0；单位由表头或调用处补，没填写由调用处的 WorkbenchFormat.currentReportValue 写。
@@ -113,10 +107,7 @@ function input(value, { task, record, action, choice }) {
   return result;
 }
 const display = (value) => (value === null || value === undefined || value === '' ? '未知' : String(value));
-// Report times are second-precision (see the time pattern and step="1" inputs): seconds stay visible whenever they are
-// not :00, so nothing is lost while whole-minute times read as minutes. WorkbenchFormat has no auto option yet.
-const hasSeconds = (value) => typeof value === 'string' && /:\d\d:(?!00(?:\.0+)?$)\d\d(?:\.\d+)?$/.test(value);
-const date = (value) => WorkbenchFormat.dateTime(value, { seconds: hasSeconds(value), fractions: true });
+const date = (value) => WorkbenchFormat.dateTime(value, { seconds: 'auto', fractions: true });
 const FieldContract = {
   states,
   reportActions,
@@ -135,7 +126,6 @@ const FieldContract = {
   quantity,
   hours,
   pieceLabel,
-  quantityReasons,
 };
 export {
   FieldContract,
@@ -156,6 +146,5 @@ export {
   quantity,
   hours,
   pieceLabel,
-  quantityReasons,
 };
 export default FieldContract;

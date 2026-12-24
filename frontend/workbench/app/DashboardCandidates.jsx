@@ -6,7 +6,6 @@ import { Button, ErrorBox, Issues, EmptyState } from './ResourceControls.jsx';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import WorkbenchDatePickerModel from './WorkbenchDatePickerModel.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
-import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import { useQuery } from './shared/session/query.js';
 import WorkbenchPageContext from './WorkbenchPageContext.jsx';
 
@@ -121,6 +120,8 @@ function Candidates({ catalog, initialContext, onState, selectedBatch, onSelectB
       setRangeError(error);
     }
   }
+  const choiceRange =
+    choice.range_start && choice.range_end ? WorkbenchFormat.rangeParts(choice.range_start, choice.range_end) : null;
   return (
     <section
       aria-label="已保存候选方案同范围比较"
@@ -139,11 +140,8 @@ function Candidates({ catalog, initialContext, onState, selectedBatch, onSelectB
               aria-expanded={rangeOpen}
               aria-controls="dashboard-comparison-range"
               title={
-                choice.range_start && choice.range_end
-                  ? '开始（包含）' +
-                    WorkbenchFormat.dateTime(choice.range_start, { seconds: true, fractions: true }) +
-                    '；结束（不含）' +
-                    WorkbenchFormat.dateTime(choice.range_end, { seconds: true, fractions: true })
+                choiceRange
+                  ? '开始时间：' + choiceRange.startExact + '；结束时间：' + choiceRange.endExact
                   : '编辑比较时间范围'
               }
               aria-label="编辑候选比较时间范围"
@@ -152,9 +150,7 @@ function Candidates({ catalog, initialContext, onState, selectedBatch, onSelectB
                 setRangeOpen(!rangeOpen);
               }}
             >
-              {choice.range_start && choice.range_end
-                ? WorkbenchFormat.compactRange(choice.range_start, choice.range_end)
-                : '时间范围'}
+              {choiceRange ? choiceRange.text : '时间范围'}
             </Button>
           )}
           <Button reasonDisplay="inline" icon="refresh-cw" aria-label="刷新候选方案比较" onClick={refresh} />
@@ -184,8 +180,11 @@ function Candidates({ catalog, initialContext, onState, selectedBatch, onSelectB
       <ErrorBox error={rangeError || comparison.error} />
       {issueBatchRef && (
         <div className="dy-context">
-          仅比较原问题批次。
-          <WorkbenchReference entries={{ 原问题批次编号: issueBatchRef }} />
+          仅比较原问题批次
+          {shown && shown.batches.find((row) => row.batch_ref === issueBatchRef)
+            ? '：' + shown.batches.find((row) => row.batch_ref === issueBatchRef).batch_id
+            : ''}
+          。
           <Button reasonDisplay="inline" className="mini" icon="x" onClick={() => onSelectBatch(null)}>
             清除批次筛选
           </Button>
@@ -214,7 +213,7 @@ function Candidates({ catalog, initialContext, onState, selectedBatch, onSelectB
               <span>
                 <b>{row.label}</b>
                 <small>
-                  {WorkbenchTerms.candidate_status(row.status)} · {row.task_count} 道安排
+                  {WorkbenchTerms.candidate_status(row.status)} · {row.task_count} 道工序
                 </small>
               </span>
             </label>
@@ -225,7 +224,7 @@ function Candidates({ catalog, initialContext, onState, selectedBatch, onSelectB
       {choice.run_ref && rangeOpen && (
         <form id="dashboard-comparison-range" className="dy-compare-range" onSubmit={applyRange}>
           <label>
-            开始（包含）
+            开始时间
             <input
               type="text"
               data-picker-type="factory-local"
@@ -236,7 +235,7 @@ function Candidates({ catalog, initialContext, onState, selectedBatch, onSelectB
             />
           </label>
           <label>
-            结束（不含）
+            结束时间
             <input
               type="text"
               data-picker-type="factory-local"
@@ -251,7 +250,7 @@ function Candidates({ catalog, initialContext, onState, selectedBatch, onSelectB
           </Button>
         </form>
       )}
-      {comparison.loading && <p role="status">正在核对所选候选方案、排产时的正式计划和共同范围。</p>}
+      {comparison.loading && <p role="status">正在对比所选方案与排产时的正式计划…</p>}
       {shown && (
         <>
           <P.Metrics data={shown} />
@@ -301,10 +300,9 @@ function Candidates({ catalog, initialContext, onState, selectedBatch, onSelectB
               </div>
               <div>
                 <dt>已开工工序的规则</dt>
-                <dd>保留已登记的实际数据和受保护的安排</dd>
+                <dd>保留已报工进度和已锁定工序</dd>
               </div>
             </dl>
-            <WorkbenchReference entries={{ 排产编号: shown.generation.run_ref }} />
           </details>
           {summaryOf === result && <P.Summary data={data} onClose={() => setSummaryOf(null)} />}
         </>

@@ -6,7 +6,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, Iterator, Optional
+from typing import Any, Dict, Iterator, Mapping, Optional, Tuple
 from urllib.error import HTTPError
 
 from tools.wufenchang_demo.builder import serve_database
@@ -85,8 +85,8 @@ def request_key(client: SampleClient) -> str:
     return client.request_prefix + uuid.uuid4().hex
 
 
-def download(client: SampleClient, path: str) -> bytes:
-    """The bytes of one file download through the public route ``path``; a JSON rejection raises ``SampleAPIError``."""
+def download_with_headers(client: SampleClient, path: str) -> Tuple[bytes, Mapping[str, str]]:
+    """The bytes and response headers of one file download through public route ``path``."""
     client.request_count += 1
     try:
         response = urlopen_local(client.base_url + path, timeout=client.timeout)
@@ -94,5 +94,6 @@ def download(client: SampleClient, path: str) -> bytes:
         raise SampleAPIError(path, exc.code, exc.read().decode("utf-8")) from exc
     with response:
         content = response.read()
+        headers = {k.lower(): v for k, v in response.headers.items()}
         require(response.getcode() == 200, f"文件下载没有成功：{path} 返回 {response.getcode()}")
-    return content
+    return content, headers

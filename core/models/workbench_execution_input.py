@@ -13,7 +13,7 @@ from core.shared.strict_parse import ILLEGAL_XML_CHARS_RE, is_stored_number
 # 外协报工完整只看起止与数量：外协不占本厂设备人员，也不填有效工时。
 EXTERNAL_REQUIRED_FIELDS = ("actual_start", "actual_end", "completed_quantity")
 # 报工的实际数据：起止、数量、有效工时。当前模板为 14 列核心字段 + 末尾 2 列只读计划设备/人员参考列
-# （新行实际资源默认留空，兼容旧 14 列按计划预填回导），判断 Excel 新行填没填实际数据只认这四项。
+# （新行实际资源默认留空），判断 Excel 新行填没填实际数据只认这四项。
 ACTUAL_DATA_FIELDS = EXTERNAL_REQUIRED_FIELDS + ("effective_processing_hours",)
 REQUIRED_FIELDS = ACTUAL_DATA_FIELDS + ("actual_machine_ref", "actual_operator_ref")
 # 外协报工不填的项：只有自制工序的报工才有的有效工时与实际设备人员。
@@ -72,7 +72,7 @@ def _validate_quantity(value):
 
 def _validate_hours(value):
     if not is_stored_number(value):
-        reject("有效加工小时请填 0 或正数；不填就留空。", fields=("effective_processing_hours",))
+        reject("有效工时请填 0 或正数；不填就留空。", fields=("effective_processing_hours",))
 
 
 # 现场报工表单在人员缺这台设备授权时的二选一：仅本次临时顶班（记在这条修订上），或永久加入授权并提交（与报工同一事务写授权）。
@@ -117,7 +117,7 @@ def require_actual_data(payload):
     """真新增的报工至少要有一项实际数据。Excel 按已有单号导入的行是补齐，只带备注也行，所以这条只在
     定下真实动作之后核对（``prepare_report_batch``）。
 
-    当前模板为 14 列核心字段加末尾 2 列只读计划设备/人员参考列（新行实际设备、人员留空，兼容旧 14 列按计划预填回导），
+    当前模板为 14 列核心字段加末尾 2 列只读计划设备/人员参考列（新行实际设备、人员留空），
     仅留着实际设备、人员不说明现场报了工，所以 Excel 新增只认数量、起止和工时；表单里的设备人员是现场明确选的，单填它们也算。"""
     fields = ACTUAL_DATA_FIELDS if payload["source"] == ReportSource.EXCEL.value else REQUIRED_FIELDS
     if not any(key in payload and payload[key] is not None for key in fields):
@@ -143,7 +143,7 @@ def normalize_report_input(action, payload, *, parsed_times: Optional[Dict[str, 
     extra = {"declared_operator", *REPORT_CHOICE_FIELDS}
     extra |= {"source", "report_no"} if action == "create" else {"original_revision_ref", "reason"}
     if not keys_conform(payload, (), set(REPORT_FIELDS) | extra):
-        reject("报工内容含有不支持的项，这次没有保存。请刷新页面后重试。", status=400)
+        reject("报工内容含有不支持的项，请刷新页面后重试。", status=400)
     result = dict(payload)
     for key, value in result.items():
         _validate_field(key, value, parsed_times=parsed_times)
@@ -188,10 +188,10 @@ def validate_actual_values(values, now, *, parsed_times: Optional[Dict[str, date
     if len(times) == 2:
         span = (times["actual_end"] - times["actual_start"]).total_seconds() / 3600
         if span < 0:
-            reject("实际结束不能早于实际开始。", fields=("actual_end",))
+            reject("本次完工不能早于实际开工。", fields=("actual_end",))
         hours = values["effective_processing_hours"]
         if hours is not None and hours > span:
-            reject("有效加工小时不能超过实际起止时间的时长。", fields=("effective_processing_hours",))
+            reject("有效工时不能超过实际起止时间的时长。", fields=("effective_processing_hours",))
 
 
 def closed_write_context():
@@ -206,8 +206,8 @@ def closed_write_context():
 # 已结案退出当前正式计划的工序：原报工仅可补齐空备注，自制修改有效工时或备注走更正，外协不填有效工时；不能新增、不能撤销。
 # 写上下文的阻断原因与表单写入闸门的拒绝用同一句话。
 CLOSED_OUT_MESSAGES = {
-    "create": "这批已完工结案，不能新增报工。已结案原单仅可「补齐」空备注；自制工序修改有效工时或备注请在原单点「更正」，外协工序不填有效工时，仅可维护备注。",
-    "report_void": "这批已完工结案，不能撤销报工。已结案原单仅可「补齐」空备注；自制工序修改有效工时或备注请在原单点「更正」，外协工序不填有效工时，仅可维护备注。",
+    "create": "这批已完工结案，不能新增报工。已结案原单仅可补齐空备注；自制工序可点「更正」修改有效工时或备注，外协工序仅可维护备注。",
+    "report_void": "这批已完工结案，不能撤销报工。已结案原单仅可补齐空备注；自制工序可点「更正」修改有效工时或备注，外协工序仅可维护备注。",
 }
 # 补齐、更正时必须保持原值的报工字段：只剩有效工时和备注可改；临时顶班标志同样保持原值，也不能借此加设备授权。
 CLOSED_OUT_LOCKED_FIELDS = (

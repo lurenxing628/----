@@ -17,14 +17,14 @@ class WorkbenchBoundary extends React.Component {
       return (
         <section className="wb-render-failure" aria-label="工作区读取失败">
           <h2>工作区暂时无法显示</h2>
-          <p role="alert">页面显示出错。请点「重新打开此工作区」；仍不行请刷新页面。</p>
+          <p role="alert">页面显示异常。请点「重新加载」；若仍无法打开，请刷新页面。</p>
           <button
             type="button"
             className="btn"
             onClick={() => this.setState((previous) => ({ failed: false, attempt: previous.attempt + 1 }))}
           >
             <Ico name="refresh-cw" />
-            重新打开此工作区
+            重新加载
           </button>
         </section>
       );

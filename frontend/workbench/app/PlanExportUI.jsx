@@ -37,11 +37,11 @@ function PlanExportUI({ result, taskFacts, query, disabled }) {
   );
   const downloadBlocked = stale || incompleteMatch;
   const downloadReason = stale
-    ? '计划数据已更新，请先重新核对导出条数。'
+    ? '计划数据已更新，请点「刷新计划」后再下载。'
     : incompleteMatch
       ? busy
-        ? '正在核对搜索匹配的工序条数，请稍候。'
-        : '尚未核对完搜索匹配的工序条数，请先重新核对最新计划。'
+        ? '正在统计搜索匹配的工序数，请稍候。'
+        : '搜索匹配数尚未统计完，请点「刷新计划」后重试。'
       : '';
   React.useEffect(() => {
     if (!shouldCompleteTasks || active.current) return undefined;
@@ -100,7 +100,7 @@ function PlanExportUI({ result, taskFacts, query, disabled }) {
     setRefreshNotice('');
   }
   async function refreshLocal(target, base, controller) {
-    setRefreshNotice('计划数据已更新，正在按最新计划重新核对导出条数…');
+    setRefreshNotice('计划数据已更新，正在刷新最新计划…');
     const wsScope = {};
     if (target.data.scope.range_start !== null) {
       wsScope.range_start = target.data.scope.range_start;
@@ -114,7 +114,7 @@ function PlanExportUI({ result, taskFacts, query, disabled }) {
       setFresh({ base, value: updated });
       setStaleSnapshot(null);
       setError(null);
-      setRefreshNotice('计划数据已更新，已按最新计划重新核对导出条数，请确认后再次下载。');
+      setRefreshNotice('已刷新为最新计划，请确认后再次下载。');
     } catch (refreshFailure) {
       if (!controller.signal.aborted && active.current === controller && refreshFailure.name !== 'AbortError') {
         setRefreshNotice('');
@@ -204,7 +204,7 @@ function PlanExportUI({ result, taskFacts, query, disabled }) {
               <Button onClick={cancel}>{busy ? '取消导出' : '取消'}</Button>
               {(stale || incompleteMatch) && (
                 <Button icon="refresh-cw" busy={busy} onClick={recheck}>
-                  重新核对最新计划
+                  刷新计划
                 </Button>
               )}
               <Button
@@ -235,20 +235,18 @@ function PlanExportUI({ result, taskFacts, query, disabled }) {
               <strong>{current.data.plan.display_name}</strong>
             </p>
             <p>{M.scopeCaption(current.data)}</p>
-            <p>共 {current.data.task_count} 道工序安排，按当前读取的计划内容导出。</p>
+            <p>共 {current.data.task_count} 道工序，将导出所选时间范围内的全部内容。</p>
             {query.trim() &&
               (incompleteMatch ? (
                 busy ? (
-                  <p role="status">正在核对搜索“{query}”匹配的工序条数…</p>
+                  <p role="status">正在统计搜索“{query}”匹配的工序数…</p>
                 ) : (
-                  <p className="plan-danger">
-                    尚未核对完搜索“{query}”匹配的工序条数，请点「重新核对最新计划」后再导出。
-                  </p>
+                  <p className="plan-danger">搜索“{query}”的匹配数尚未统计完，请点「刷新计划」后再下载。</p>
                 )
               ) : (
                 <p className="plan-danger">
-                  搜索“{query}”找到 {matchedCount} 道安排；本次导出包含所选时间范围的全部 {current.data.task_count}{' '}
-                  道安排。
+                  当前搜索“{query}”命中 {matchedCount} 道，导出将包含所选时间范围内的全部 {current.data.task_count}{' '}
+                  道工序。
                 </p>
               ))}
             {refreshNotice && <p role="status">{refreshNotice}</p>}

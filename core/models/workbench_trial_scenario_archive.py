@@ -13,7 +13,7 @@ OMITTED_SCENARIO_KEYS = frozenset(
 )
 SCENARIO_RESOURCE_KEYS = frozenset(("machines", "operators", "authorizations", "op_types"))
 _HEADER_PREFIX = '{"format":"' + SCENARIO_ROW_FORMAT + '","snapshot":'
-_INVALID_SCENARIO = "试调方案任务的永久行或原始顺序不完整。请刷新后重试。"
+_INVALID_SCENARIO = "试调方案数据已损坏，无法打开，请刷新重试或联系维护人员。"
 # 一条已保存任务的载荷存保存时现场才有的事实（执行状态 execution 与保护判定 locked），
 # 以及三项血缘身份（草稿任务号 draft_task_ref、来源底稿行号 origin_row_ref、来源底稿任务号 origin_task_ref）；
 # 现安排存在方案行自身列上；原工作是它所出自的草稿行（source_row_ref）的原样，草稿行写入后永不改动，读回时按它联查。
@@ -42,7 +42,7 @@ def check_scenario_bytes(size: int) -> int:
     if size > MAX_TRIAL_BYTES:
         reject(
             "query_too_large",
-            f"这次试调的数据超过 {MAX_TRIAL_BYTES // (1024 * 1024)} MB 上限，没有读取。请缩小批次范围。",
+            f"这次试调的数据超过 {MAX_TRIAL_BYTES // (1024 * 1024)} MB 上限，无法处理。请缩小批次范围。",
             413,
         )
     return size

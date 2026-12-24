@@ -223,13 +223,13 @@ def check_resource_window_bounds(
     if admitted.display_window is not None:
         focus_start, focus_end = admitted.display_window.start, admitted.display_window.end
         if focus_start < win_start or focus_end > win_end:
-            reject("invalid_input", "资源显示或查看时段须位于完整比较窗口内。", 422)
+            reject("invalid_input", "资源显示或查看时段须在完整比较时段内。", 422)
     else:
         focus_start, focus_end = win_start, win_end
     if admitted.bucket_window is not None and (
         admitted.bucket_window.start < win_start or admitted.bucket_window.end > win_end
     ):
-        reject("invalid_input", "资源显示或查看时段须位于完整比较窗口内。", 422)
+        reject("invalid_input", "资源显示或查看时段须在完整比较时段内。", 422)
     return focus_start, focus_end
 
 
@@ -533,8 +533,8 @@ def resource_export_document(
     # A daily read always names its resource (``admit_resource_filters``).
     resource = selected_resource
     common = {
-        **_identities(source, filters),
-        "metric_version": RESOURCE_METRIC_VERSION,
+        "scope": source.scope,
+        "filters": filters,
         "resource": None if resource is None else {key: resource[key] for key in ("ref", "label", "kind")},
     }
     if filters["section"] == "resource-days":

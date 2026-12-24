@@ -57,7 +57,7 @@ class MasterOverviewGraph:
         self.by_key[(domain, key)] = entity
         return entity
 
-    def field(self, entity, label, value, source, *, valid=None, required=True):
+    def field(self, entity, label, value, *, valid=None, required=True):
         filled = value is not None and value != ""
         state = "known" if filled else "missing"
         if valid is False and filled:
@@ -66,7 +66,6 @@ class MasterOverviewGraph:
             {
                 "label": label,
                 "value": plain(value),
-                "source": source,
                 "state": state,
                 "checked": required,
                 "filled": filled and valid is not False,
@@ -105,7 +104,6 @@ class MasterOverviewGraph:
             "domain": entity["domain"],
             "business_code": entity["business_code"],
             "label": entity["label"],
-            "rule": rule,
             "title": title,
             "evidence": evidence,
             "action": action,
@@ -116,13 +114,11 @@ class MasterOverviewGraph:
         self._issue_index[signature] = item
         return item
 
-    def unknown(self, entity, label, source):
+    def unknown(self, entity, label):
         entity["checks_complete"] = False
-        entity["fields"].append(
-            {"label": label, "value": None, "source": source, "state": "unknown", "checked": False, "filled": False}
-        )
+        entity["fields"].append({"label": label, "value": None, "state": "unknown", "checked": False, "filled": False})
 
-    def link(self, entity, other, label, source, reverse=None):
+    def link(self, entity, other, label, reverse=None):
         marker = (entity["key"], other["key"], label)
         if marker in self._link_keys:
             return
@@ -136,26 +132,25 @@ class MasterOverviewGraph:
                 "business_code": other["business_code"],
                 "label": other["label"],
                 "relation": label,
-                "source": source,
                 "target": other["target"],
             }
         )
         if reverse:
-            self.link(other, entity, reverse, source)
+            self.link(other, entity, reverse)
 
-    def related(self, entity, domain, key, label, source, reverse, *, required=False, operation_ref=None, stage=None):
+    def related(self, entity, domain, key, label, reverse, *, rule=None, operation_ref=None, stage=None):
         if key is None:
-            if required:
+            if rule is not None:
                 self.issue(
                     entity,
-                    source + ".unbound",
+                    rule,
                     label + "未选",
                     "尚未设置关联，请选择对应记录。",
                     operation_ref=operation_ref,
                     stage=stage,
                 )
             return
-        self.link(entity, self.by_key[(domain, key)], label, source, reverse)
+        self.link(entity, self.by_key[(domain, key)], label, reverse)
 
     def finalize(self):
         for entity in self.entities:

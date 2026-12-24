@@ -1,7 +1,8 @@
-"""Export the admitted workspace only, with lossless text and explicit nulls.
+"""Export the admitted workspace only, using export_cells formatting.
 
-CSV text has one reversible apostrophe prefix. In both formats null is \\N and
-literal leading backslashes are escaped once, as in the resource file writer.
+CSV cells use ``csv_cell`` (empty string for nulls, collision-free apostrophe escaping for
+leading apostrophes, numeric-looking text, and formula prefixes). XLSX cells keep native
+empty, text, and numeric types via ``validate_xlsx_cell`` and ``mark_xlsx_text_cell``.
 No plan lookup, widened scope, receipts or writes belong in this codec.
 """
 
@@ -9,7 +10,7 @@ from core.models.workbench_action_values import FileDownload
 from core.models.workbench_load_limits import MAX_WINDOW_RESPONSE_BYTES
 from core.models.workbench_terms import DELAY_DIAGNOSIS_EXPORT_HEADERS
 from core.services.common.excel_instruction_sheet import close_write_only_sheets
-from core.services.common.excel_templates import configure_export_sheet, mark_xlsx_text_cell
+from core.services.common.excel_templates import configure_export_sheet, mark_xlsx_text_cell, validate_xlsx_cell
 from core.services.workbench.facts.bounded_export_stream import (
     bounded_export_stream,
     save_bounded_workbook,
@@ -21,27 +22,16 @@ from core.services.workbench.facts.export_cells import (
     batch_finish_label,
     batch_risk_label,
     boolean_text,
+    csv_cell,
     delay_diagnosis_cells,
     local_time_text,
     write_batch_diagnosis_sheet,
 )
-from core.services.workbench.facts.file_writer import export_row_values
 from core.services.workbench.facts.process_file_xml import preserve_carriage_returns
 
 HEADERS = (
-    "计划编号",
-    "来源版本",
-    "计划类型",
-    "计划名称",
-    "是否当前正式",
-    "数据版本",
-    "读取时间",
-    "范围起点（含）",
-    "范围终点",
-    "时间计算方式",
-    "任务编号",
-    "工序编号",
     "批次编号",
+    "分件编号",
     "工序号",
     "工序名称",
     "设备编号",
@@ -60,8 +50,26 @@ HEADERS = (
     "超期小时",
     "超期天数",
     "工序安排",
+    "计划版本",
+    "计划名称",
+    "是否当前正式",
+    "读取时间",
+    "范围起点（含）",
+    "范围终点",
 )
-CSV_HEADERS = HEADERS + DELAY_DIAGNOSIS_EXPORT_HEADERS
+
+
+def _includes_plan_end(data) -> bool:
+    return data["scope"]["range_start"] is None and data["plan_span"].get("end_inclusive") is True
+
+
+def export_headers(data, *, include_diagnosis: bool = False):
+    headers = (
+        tuple("范围终点（含末端零工时工序）" if name == "范围终点" else name for name in HEADERS)
+        if _includes_plan_end(data)
+        else HEADERS
+    )
+    return headers + DELAY_DIAGNOSIS_EXPORT_HEADERS if include_diagnosis else headers
 
 
 def _export_row_count(data):
@@ -83,26 +91,28 @@ def export_rows(data, snapshot, *, include_diagnosis: bool = False):
     plan = data["plan"]
     resources = {item["ref"]: item for item in data["resources"]}
     delivery = {item["batch_id"]: item for item in data["projections"]["delivery_risks"]["items"]}
-    includes_plan_end = data["scope"]["range_start"] is None and data["plan_span"].get("end_inclusive") is True
-    # 只有正式计划可导出（project_official_plan）：计划类型列固定写“正式计划”。
-    common = [
-        plan["plan_ref"],
+    plan_meta = [
         str(plan["version"]),
-        "正式计划",
         plan["display_name"],
         boolean_text(plan["is_current_official"]),
-        snapshot["snapshot_ref"],
         local_time_text(snapshot["as_of"]),
         local_time_text(data["time_scope"]["range_start"]),
         local_time_text(data["time_scope"]["range_end"]),
-        "包含末端零工时工序" if includes_plan_end else "含起点，不含结束时刻",
     ]
     seen_batches = set()
+
+    def _batch_diag(batch_id, item):
+        if not include_diagnosis:
+            return []
+        if batch_id not in seen_batches:
+            seen_batches.add(batch_id)
+            return list(delay_diagnosis_cells(item["delay_diagnosis"]))
+        return ["", "", "", ""]
+
     for task in data["tasks"]:
-        prefix = common + [
-            task["task_ref"],
-            task["operation_ref"],
+        prefix = [
             task["batch_id"],
+            task["piece_id"],
             task["sequence"],
             task["process_label"],
         ]
@@ -117,33 +127,20 @@ def export_rows(data, snapshot, *, include_diagnosis: bool = False):
             item["delay_hours"],
             item["delay_days"],
             batch_arrangement(item, True)[0],
+            *plan_meta,
         ]
         segments = task["occupied_segments"]
         if len(segments) > 1:
             for seg in segments:
-                diag_cells = []
-                if include_diagnosis:
-                    if task["batch_id"] not in seen_batches:
-                        seen_batches.add(task["batch_id"])
-                        diag_cells = list(delay_diagnosis_cells(item.get("delay_diagnosis")))
-                    else:
-                        diag_cells = ["", "", "", ""]
                 yield (
                     prefix
                     + _segment_pair(resources, seg["machine"])
                     + _segment_pair(resources, seg["operator"])
                     + [None, None, local_time_text(seg["start"]), local_time_text(seg["end"])]
                     + suffix
-                    + diag_cells
+                    + _batch_diag(task["batch_id"], item)
                 )
         else:
-            diag_cells = []
-            if include_diagnosis:
-                if task["batch_id"] not in seen_batches:
-                    seen_batches.add(task["batch_id"])
-                    diag_cells = list(delay_diagnosis_cells(item.get("delay_diagnosis")))
-                else:
-                    diag_cells = ["", "", "", ""]
             yield (
                 prefix
                 + _resource_pair(resources, task["machine_ref"], task["machine_label"])
@@ -151,7 +148,7 @@ def export_rows(data, snapshot, *, include_diagnosis: bool = False):
                 + _resource_pair(resources, task["supplier_ref"], task["supplier_label"])
                 + [local_time_text(task["start"]), local_time_text(task["end"])]
                 + suffix
-                + diag_cells
+                + _batch_diag(task["batch_id"], item)
             )
 
 
@@ -180,12 +177,10 @@ def _export_stream():
 
 
 def _csv(data, snapshot, row_count):
-    rows = (
-        export_row_values(row, number, "csv")
-        for number, row in enumerate(export_rows(data, snapshot, include_diagnosis=True), 2)
-    )
+    headers = export_headers(data, include_diagnosis=True)
+    rows = ([csv_cell(value) for value in row] for row in export_rows(data, snapshot, include_diagnosis=True))
     with _export_stream() as buffer:
-        return _download(write_utf8_csv_rows(buffer, CSV_HEADERS, rows), "csv", row_count)
+        return _download(write_utf8_csv_rows(buffer, headers, rows), "csv", row_count)
 
 
 def _xlsx(data, snapshot, row_count):
@@ -200,15 +195,19 @@ def _xlsx(data, snapshot, row_count):
         try:
             configure_export_sheet(ws)
             bold = Font(bold=True)
-            headers = [mark_xlsx_text_cell(WriteOnlyCell(ws, value=value), value) for value in HEADERS]
+            headers = [
+                mark_xlsx_text_cell(WriteOnlyCell(ws, value=value), value)
+                for value in export_headers(data, include_diagnosis=False)
+            ]
             for cell in headers:
                 cell.font = bold
             ws.append(headers)
-            for number, row in enumerate(export_rows(data, snapshot, include_diagnosis=False), 2):
+            for row in export_rows(data, snapshot, include_diagnosis=False):
                 ws.append(
                     [
-                        mark_xlsx_text_cell(WriteOnlyCell(ws, value=value), value)
-                        for value in export_row_values(row, number, "xlsx")
+                        mark_xlsx_text_cell(WriteOnlyCell(ws, value=cell_value), cell_value)
+                        for value in row
+                        for cell_value in (validate_xlsx_cell(value),)
                     ]
                 )
             write_batch_diagnosis_sheet(

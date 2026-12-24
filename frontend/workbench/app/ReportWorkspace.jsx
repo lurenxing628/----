@@ -24,22 +24,22 @@ const normalizeSelection = (selected, selectedReport = null) =>
 function admitResourceView(value) {
   if (value === undefined) return { kind: 'machine', page: 1 };
   if (!object(value) || Object.keys(value).some((key) => key !== 'kind' && key !== 'page'))
-    throw failure('资源工时查看状态无效，未改选其他资源。');
+    throw failure('资源工时查看状态无效，请重新选择。');
   const kind = value.kind === undefined ? 'machine' : value.kind;
   const page = value.page === undefined ? 1 : value.page;
   if (!['machine', 'operator'].includes(kind) || !Number.isSafeInteger(page) || page < 1)
-    throw failure('资源工时查看状态无效，未改选其他资源。');
+    throw failure('资源工时查看状态无效，请重新选择。');
   return { kind, page };
 }
 
 function admitDetailView(detail) {
   if (detail === undefined) return { page: 1, size: 10 };
   if (!object(detail) || Object.keys(detail).some((key) => key !== 'page' && key !== 'size'))
-    throw failure('报表记录详情分页无效，未改选其他记录。');
+    throw failure('报表记录详情分页无效，请重新选择。');
   const page = detail.page === undefined ? 1 : detail.page;
   const size = detail.size === undefined ? 10 : detail.size;
   if (!Number.isSafeInteger(page) || page < 1 || ![10, 20, 50].includes(size))
-    throw failure('报表记录详情分页无效，未改选其他记录。');
+    throw failure('报表记录详情分页无效，请重新选择。');
   return { page, size };
 }
 
@@ -300,7 +300,11 @@ function Workspace({
         <div>
           <h2 className="wb-page-title">{title}</h2>
           <p className="wb-page-context">
-            {view ? view.plan.display_name + ' · 当前正式计划与报工记录' : '当前正式计划'}
+            {view
+              ? (Number.isSafeInteger(view.plan.version)
+                  ? '正式计划第 ' + view.plan.version + ' 版'
+                  : view.plan.display_name) + ' · 当前正式计划与报工记录'
+              : '当前正式计划'}
             {shown && (
               <span className="rw-asof">{WorkbenchTerms.data_as_of(WorkbenchFormat.dateTime(shown.meta.as_of))}</span>
             )}
@@ -564,16 +568,16 @@ function GuardedWorkspace({ initialContext, ...props }) {
   try {
     initialScope = ReportAPI.scope(initialContext.scope);
     const topic = props.mode === 'review' || initialContext.topic === undefined ? 'delivery' : initialContext.topic;
-    if (!ReportAPI.topics.includes(topic)) throw failure('原报表专题无效，未改用默认专题。');
+    if (!ReportAPI.topics.includes(topic)) throw failure('原报表专题无效，请重新选择。');
     initialState = ReportAPI.table(initialContext.table, topic);
     if (initialContext.selected !== undefined && initialContext.selected !== null && !ref48(initialContext.selected))
-      throw failure('原工序编号无效，没有改选其他工序。');
+      throw failure('原工序无效，请重新选择。');
     if (
       initialContext.selectedReport !== undefined &&
       initialContext.selectedReport !== null &&
       (!initialContext.selected || !ref48(initialContext.selectedReport))
     )
-      throw failure('原报工编号无效，没有改选其他记录。');
+      throw failure('原报工单无效，请重新选择。');
     initialResourceView = admitResourceView(initialContext.resourceView);
     initialDetailView = admitDetailView(initialContext.detailView);
   } catch (error) {

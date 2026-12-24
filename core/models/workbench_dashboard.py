@@ -36,7 +36,7 @@ def reference(value):
 
 
 def reject_query_too_large() -> NoReturn:
-    raise WorkbenchCommandRejected("query_too_large", "值班台完整来源超过读取上限，未截断或改报零风险。", 413)
+    raise WorkbenchCommandRejected("query_too_large", "值班台数据量超过单次读取上限，请缩小筛选范围后重试。", 413)
 
 
 def bounded(value, limit=MAX_ROWS):
@@ -132,7 +132,7 @@ def page(items, number, size, sort):
     total = len(items)
     pages = page_count(total, size)
     if number > pages:
-        raise WorkbenchCommandRejected("invalid_input", "页码超出原读取范围，未跳回第一页。", 400)
+        raise WorkbenchCommandRejected("invalid_input", "当前页超出范围，请刷新后重试。", 400)
     return items[(number - 1) * size : number * size], {
         "number": number,
         "size": size,

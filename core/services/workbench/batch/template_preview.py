@@ -91,7 +91,7 @@ def _assignment_handling(step, carried, disposition):
         return "clear", "原来指定的设备、人员不再适用：" + problem + "按新工艺替换后不带指定，更新后请重新指定。"
     return (
         "pending",
-        "选“保留批次现状”时原来的设备、人员指定照旧；选“用新工艺”时不再适用：" + problem + "选用新工艺后请重新指定。",
+        "选“保留批次现状”时原来的设备、人员指定照旧；选“用新工艺”时不再适用：" + problem + "采用新工艺后请重新指定。",
     )
 
 

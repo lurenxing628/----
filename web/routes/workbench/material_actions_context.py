@@ -12,7 +12,7 @@ from .write_context import preview_write_context, retain_action_preview
 
 PREVIEW_SCOPE = "workbench-material-preview-v1"
 EXPORT_SCOPE = "workbench-material-export-v1"
-EXPIRED_MESSAGE = "预检结果已过期，物料没有改动，范围也没有自动更换。请点「重新预检」。"
+EXPIRED_MESSAGE = "预检结果已过期，请点「重新预检」。"
 
 
 read_endpoint = worded_read_endpoint(

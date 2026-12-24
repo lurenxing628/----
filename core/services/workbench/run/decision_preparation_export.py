@@ -1,8 +1,6 @@
 """Flat offline tables for saved requirements and exact type transition events."""
 
 from core.models.enums import MERGE_MODE_LABELS, SOURCE_TYPE_LABELS
-from core.models.workbench_changeover import CHANGEOVER_METRIC_VERSION
-from core.models.workbench_run_baseline import occupied_resource_text
 from core.models.workbench_terms import (
     CHANGEOVER_SIDE_LABELS,
     EFFORT_BASIS_LABELS,
@@ -14,9 +12,15 @@ from core.models.workbench_terms import (
     RECOMMENDATION_STATE_LABELS,
     SETUP_STATE_LABELS,
 )
-from core.services.workbench.facts.export_cells import boolean_text, detail_text, local_time_text
+from core.services.workbench.facts.export_cells import (
+    boolean_text,
+    detail_text,
+    local_time_text,
+    occupied_resource_display,
+    resource_display,
+)
 
-from .decision_export_cells import STATE_LABELS, baseline_ref, delta_direction_text, issue_text
+from .decision_export_cells import STATE_LABELS, delta_direction_text, issue_text
 
 EFFORT_FIELDS = (
     ("来源", "source"),
@@ -32,16 +36,12 @@ EFFORT_FIELDS = (
     ("安排类型", "requirement_role"),
     ("工序安排状态", "allocation_state"),
     ("外协周期天", "external_cycle_days"),
-    ("外协组编号", "external_group_id"),
+    ("外协组", "external_group_label"),
     ("外协合并模式", "external_merge_mode"),
     ("工时计算方式", "effort_basis"),
     ("工时资料状态", "state"),
     ("需求来源类型", "evidence_source.kind"),
-    ("需求来源排产编号", "evidence_source.run_ref"),
-    ("需求来源候选编号", "evidence_source.candidate_ref"),
-    ("需求来源试调编号", "evidence_source.scenario_ref"),
-    ("需求来源计划编号", "evidence_source.plan_ref"),
-    ("需求来源正式版本", "evidence_source.version"),
+    ("需求来源正式计划版本", "evidence_source.version"),
     ("归档标准准备工时", "standard.setup_standard_hours"),
     ("归档标准单件工时", "standard.unit_standard_hours"),
     ("归档标准目标量", "standard.target_quantity"),
@@ -65,28 +65,21 @@ _EFFORT_LABELS = {
     "standard.state": EFFORT_STATE_LABELS,
 }
 RUNTIME_OPERATION_HEADERS = tuple(
-    side + "所需工时：" + label for side in ("基准", "所选") for label, _field in EFFORT_FIELDS
+    side + "所需工时：" + label for side in ("对比基准", "所选") for label, _field in EFFORT_FIELDS
 )
 PREPARATION_HEADERS = (
     (
-        "排产编号",
-        "查看基准永久编号",
-        "所选方案编号",
-        "批次永久编号",
-        "批次编号",
-        "工序永久编号",
+        "批次号",
         "零件名称",
         "工序号",
         "工序名称",
-        "单件编号",
+        "分件编号",
     )
-    + tuple(side + label for side in ("基准", "所选") for label, _field in EFFORT_FIELDS)
+    + tuple(side + label for side in ("对比基准", "所选") for label, _field in EFFORT_FIELDS)
     + (
-        "基准设备编号",
-        "基准设备",
-        "所选设备编号",
+        "对比基准设备",
         "所选设备",
-        "基准安排记录",
+        "对比基准安排记录",
         "所选安排记录",
         "准备工时变化",
         "准备工时变化状态",
@@ -101,101 +94,88 @@ PREPARATION_HEADERS = (
     )
 )
 CHANGEOVER_HEADERS = (
-    "排产编号",
-    "查看基准永久编号",
-    "所选方案编号",
     "记录类型",
-    "事件编号",
     "事件侧",
-    "设备永久编号",
+    "设备编码",
     "设备名称",
     "设备序列位置",
-    "前序工序永久编号",
-    "前序安排永久编号",
-    "前序批次永久编号",
-    "前序批次编号",
+    "前序批次号",
     "前序工序名称",
-    "前序工种永久编号",
     "前序工种名称",
     "前序开始",
     "前序结束",
-    "后序工序永久编号",
-    "后序安排永久编号",
-    "后序批次永久编号",
-    "后序批次编号",
+    "后序批次号",
     "后序工序名称",
-    "后序工种永久编号",
     "后序工种名称",
     "后序开始",
     "后序结束",
-    "前序位于窗口之前",
+    "前序在统计时段之前",
     "前后安排重叠",
     "设备安排冲突",
     "事件状态",
     "事件缺项",
     "计算方式",
-    "事件指标版本",
 )
 _CHANGEOVER_RECORD_KIND_LABELS = {
     "changeover": "工种切换",
     "arrangement_conflict": "安排重叠诊断",
 }
 _CHANGEOVER_CALCULATION_RULES = {
-    "changeover": "同一设备上相邻两段实占的工种不同，后一段实占开始时间在所选范围内（含开始、不含结束）",
-    "arrangement_conflict": "同一设备上不同工序的两段非零实占时间重叠，工种切换统计附冲突状态",
+    "changeover": "同一设备上相邻两段占用的工种不同，后一段开始时间在所选范围内",
+    "arrangement_conflict": "同一设备上不同工序的两段非零占用时间重叠，工种切换统计附冲突状态",
 }
+_OCCUPIED_SEGMENT_ROLE_PREFIX = {"planned": "计划段", "actual": "实占"}
 
 
-def _resource_text(resource):
-    """One machine or operator of an arrangement record: its name with its permanent number, “名称（编号：永久编号）”,
-    so two resources sharing a name stay apart; the resource without a record reads “未记录”, as the page's
-    arrangement cell does."""
-    return "未记录" if resource is None else f"{resource['label']}（编号：{resource['ref']}）"
+def _resource_text(resource, codes):
+    return resource_display(resource, codes) or "未记录"
 
 
-def _arrangement_text(arrangement):
+def _segment_entry(segment, codes):
+    prefix = _OCCUPIED_SEGMENT_ROLE_PREFIX[segment["role"]]
+    return (
+        (prefix + "开始", local_time_text(segment["start"])),
+        (prefix + "结束", local_time_text(segment["end"])),
+        ("设备", _resource_text(segment["machine"], codes)),
+        ("人员", _resource_text(segment["operator"], codes)),
+    )
+
+
+def _arrangement_text(arrangement, codes):
     """One side's saved arrangement as one entry, then one entry per occupied segment in order, distinguishing
     historical actual segments from planned reservation segments; none written “无”."""
     if arrangement is None:
         return detail_text(())
     entries = [
         (
-            ("安排永久编号", arrangement["row_ref"]),
             ("开始", local_time_text(arrangement["start"])),
             ("结束", local_time_text(arrangement["end"])),
-            ("设备", _resource_text(arrangement["machine"])),
-            ("人员", _resource_text(arrangement["operator"])),
+            ("设备", _resource_text(arrangement["machine"], codes)),
+            ("人员", _resource_text(arrangement["operator"], codes)),
             ("来源", SOURCE_TYPE_LABELS[arrangement["source"]]),
-        )
-    ]
-    entries += [
-        (
-            ("计划段开始" if segment.get("role") == "planned" else "实占开始", local_time_text(segment["start"])),
-            ("计划段结束" if segment.get("role") == "planned" else "实占结束", local_time_text(segment["end"])),
-            ("设备", _resource_text(segment["machine"])),
-            ("人员", _resource_text(segment["operator"])),
-        )
-        for segment in arrangement["occupied_segments"]
+        ),
+        *(_segment_entry(segment, codes) for segment in arrangement["occupied_segments"]),
     ]
     return detail_text(entries)
 
 
-def _machine(side, field):
-    """``field`` of the machine one side ran on: every machine its arrangement occupied, in order; without an
-    arrangement, the machine its admission requirement saved."""
+def _machine(side, codes):
+    """Readable business code + name of the machine one side ran on."""
     if side["arrangement"] is not None:
-        return occupied_resource_text(side["arrangement"], "machine", field)
-    return side["machine"][field] if side["machine"] is not None else None
+        return occupied_resource_display(side["arrangement"], "machine", codes)
+    return resource_display(side["machine"], codes)
 
 
 def _effort_cell(value, field):
     group, _, key = field.partition(".")
     if group == "evidence_source":
-        # The requirement source is the one part that may be missing: an official operation its plan saved no
-        # requirement for has none, and each source carries its own keys (this run: kind, run_ref; an official
-        # candidate adds candidate_ref, plan_ref, version; an official trial: kind, scenario_ref, plan_ref, version).
         source = value["evidence_source"]
-        raw = None if source is None else source.get(key)
+        if source is None:
+            raw = None
+        elif key == "kind":
+            raw = source["kind"]
+        else:
+            raw = source["version"] if "plan_ref" in source else None
     else:
         raw = value[group][key] if key else value[group]
     if field in ("data_gaps", "standard.reason"):
@@ -215,18 +195,15 @@ def runtime_operation_values(row):
     return effort_values(row["runtime_effort"]["before"]) + effort_values(row["runtime_effort"]["after"])
 
 
-def preparation_rows(data):
-    common = [data["run_ref"], baseline_ref(data["baseline"]), data["candidate"]["candidate_ref"]]
-    for row in data["items"]:
+def preparation_rows(items, *, resource_codes):
+    codes = resource_codes
+    for row in items:
         before, after = row["before"], row["after"]
         yield (
-            common
-            + [
+            [
                 row[field]
                 for field in (
-                    "batch_ref",
                     "batch_label",
-                    "operation_ref",
                     "part_label",
                     "sequence",
                     "process_label",
@@ -236,8 +213,8 @@ def preparation_rows(data):
             + (
                 effort_values(before)
                 + effort_values(after)
-                + [_machine(side, field) for side in (before, after) for field in ("ref", "label")]
-                + [_arrangement_text(side["arrangement"]) for side in (before, after)]
+                + [_machine(side, codes) for side in (before, after)]
+                + [_arrangement_text(side["arrangement"], codes) for side in (before, after)]
                 + [
                     cell
                     for delta in (
@@ -255,31 +232,25 @@ def preparation_rows(data):
         )
 
 
-def changeover_rows(data):
-    common = [data["run_ref"], baseline_ref(data["baseline"]), data["candidate"]["candidate_ref"]]
-    for row in data["items"]:
+def changeover_rows(items, *, resource_codes):
+    codes = resource_codes
+    for row in items:
         kind = row["record_kind"]
         identities = []
         for prefix in ("previous", "next"):
             item = row[prefix]
             identities += [
-                row[prefix + "_operation_ref"],
-                row[prefix + "_row_ref"],
-                item["batch_ref"],
                 item["batch_label"],
                 item["process_label"],
-                item["type_ref"],
                 item["type_label"],
                 local_time_text(row[prefix + "_start"]),
                 local_time_text(row[prefix + "_end"]),
             ]
         yield (
-            common
-            + [
+            [
                 _CHANGEOVER_RECORD_KIND_LABELS[kind],
-                row["event_ref"],
                 CHANGEOVER_SIDE_LABELS[row["event_side"]],
-                row["machine_ref"],
+                codes.get(row["machine_ref"]),
                 row["machine_label"],
                 row["sequence"],
             ]
@@ -291,6 +262,5 @@ def changeover_rows(data):
                 STATE_LABELS[row["state"]],
                 issue_text(row["data_gaps"]),
                 _CHANGEOVER_CALCULATION_RULES[kind],
-                CHANGEOVER_METRIC_VERSION,
             ]
         )

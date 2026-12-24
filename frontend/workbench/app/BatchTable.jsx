@@ -6,7 +6,7 @@ import { Button, Modal, ErrorBox, EmptyState } from './ResourceControls.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchScrollShadows from './WorkbenchScrollShadows.js';
 
-// “齐套显示”列（单元格与列筛选值）显示的是有效齐套，其余列按字段原值显示。
+// “齐套状态”列（单元格与列筛选值）显示的是有效齐套，其余列按字段原值显示。
 const FIXED_WIDTHS = { selection: 30, actions: 242 };
 const cellLabel = (key, value) => (key === 'ready_status' ? B.readyLabel(value) : B.label(key, value));
 function ColumnFilter({ scope, field, onApply, onClose }) {
@@ -90,7 +90,7 @@ function OperationOverview({ row }) {
           <>
             {read.loading && <p role="status">正在读取工序…</p>}
             <ErrorBox error={read.error} />
-            {read.error && <Button onClick={read.reload}>重新读取工序</Button>}
+            {read.error && <Button onClick={read.reload}>刷新工序</Button>}
             {read.result &&
               (read.result.data.operations.length ? (
                 <div className="batch-operation-list" role="group" aria-label="工序明细" tabIndex={0}>
@@ -168,7 +168,7 @@ function BatchTable({
   };
   return (
     <>
-      <div className="batch-scroll-bar batch-scroll-actions" role="group" aria-label="批次表横向滚动">
+      <div className="batch-scroll-bar" role="group" aria-label="批次表横向滚动">
         <Button className="linkbtn" icon="arrow-left" onClick={() => scrollByStep(-1)}>
           向左滚动
         </Button>
@@ -273,16 +273,8 @@ function BatchTable({
                   </th>
                 );
               })}
-              <th scope="col" className="wb-col-actions" aria-label="操作" style={{ width: actionsWidth }}>
-                <div className="batch-scroll-actions">
-                  <Button className="linkbtn" icon="arrow-left" onClick={() => scrollByStep(-1)}>
-                    向左滚动
-                  </Button>
-                  操作
-                  <Button className="linkbtn" icon="arrow-right" onClick={() => scrollByStep(1)}>
-                    向右滚动
-                  </Button>
-                </div>
+              <th scope="col" className="wb-col-actions" style={{ width: actionsWidth }}>
+                操作
               </th>
             </tr>
           </thead>

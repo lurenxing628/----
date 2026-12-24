@@ -718,22 +718,6 @@ class WorkbenchRunRepository:
             )
         ]
 
-    def unarranged_batch_operation_refs(
-        self, run_ref: str, side_key: str, *, batch_refs: Sequence[str]
-    ) -> Dict[str, Dict[str, List[str]]]:
-        grouped: Dict[str, Dict[str, List[str]]] = {}
-        for batch_ref, op_ref, deferred in self.conn.execute(
-            "SELECT cat.batch_ref, cat.operation_ref, s.deferred FROM WorkbenchRunOperationCatalog cat "
-            "JOIN WorkbenchRunSideOperations s ON s.run_ref=cat.run_ref AND s.side_key=? AND s.operation_ref=cat.operation_ref "
-            "WHERE cat.run_ref=? AND s.arranged=0 AND s.allocation_state!='completed' AND cat.batch_ref IN (SELECT value FROM json_each(?)) "
-            "ORDER BY cat.batch_ref ASC, cat.operation_ref ASC",
-            (side_key, run_ref, json.dumps(list(batch_refs))),
-        ):
-            grouped.setdefault(batch_ref, {"deferred": [], "unplanned": []})[
-                "deferred" if deferred else "unplanned"
-            ].append(op_ref)
-        return grouped
-
     def operation_catalog_labels(self, run_ref: str, operation_refs) -> Dict[str, Dict[str, Any]]:
         return {
             op_ref: read_stored_json(raw, dict)
@@ -831,3 +815,55 @@ class WorkbenchRunRepository:
         return self._rows(
             _PREP_SELECT_SQL + join_where + " ORDER BY " + _prep_order_sql(filters["sort"], _direction(filters)), params
         )
+
+    def external_group_entries(
+        self, run_ref: str, *, baseline_version: Optional[int]
+    ) -> List[Tuple[str, str, Optional[str], int]]:
+        """Every archived operation's merged external group identity across all saved sides of ``run_ref``,
+        unified with its admission baseline version's historical effort ledger when ``baseline_version`` is not None,
+        as ``(batch_label, group_ref, piece_id, sequence)``, independent of arrangement, pagination or filters."""
+        side_from_where = (
+            "cat.batch_label, "
+            "json_extract(op.preparation_json, '$.external_group_id') AS group_ref, "
+            "json_extract(cat.label_json, '$.piece_id') AS piece_id, "
+            "cat.sequence "
+            "FROM WorkbenchRunSideOperations op "
+            "JOIN WorkbenchRunOperationCatalog cat "
+            "ON cat.run_ref=op.run_ref AND cat.operation_ref=op.operation_ref "
+            "WHERE op.run_ref=:run_ref AND json_extract(op.preparation_json, '$.external_group_id') IS NOT NULL"
+        )
+        if baseline_version is None:
+            sql = "SELECT DISTINCT " + side_from_where
+            params: Dict[str, Any] = {"run_ref": run_ref}
+        else:
+            sql = (
+                "SELECT " + side_from_where + " UNION "
+                "SELECT "
+                "CASE WHEN s.operation_ref IS NOT NULL THEN s.batch_id "
+                "WHEN d.operation_ref IS NOT NULL THEN d.batch_id "
+                "ELSE c.batch_label END AS batch_label, "
+                "json_extract(j.value, '$.external_group_id') AS group_ref, "
+                "CASE WHEN s.operation_ref IS NOT NULL THEN s.piece_id "
+                "WHEN d.operation_ref IS NOT NULL THEN d.piece_id "
+                "ELSE json_extract(c.label_json, '$.piece_id') END AS piece_id, "
+                "CASE WHEN s.operation_ref IS NOT NULL THEN s.seq "
+                "WHEN d.operation_ref IS NOT NULL THEN d.seq "
+                "ELSE c.sequence END AS sequence "
+                "FROM ScheduleHistory h "
+                "CROSS JOIN json_each(h.operation_effort_json, '$.items') j "
+                "LEFT JOIN Schedule s "
+                "ON s.version=h.version AND s.operation_ref=json_extract(j.value, '$.operation_ref') "
+                "LEFT JOIN ScheduleDeferredOperations d "
+                "ON d.version=h.version AND d.operation_ref=json_extract(j.value, '$.operation_ref') "
+                "LEFT JOIN WorkbenchRunOperationCatalog c "
+                "ON c.run_ref=:run_ref AND c.operation_ref=json_extract(j.value, '$.operation_ref') "
+                "WHERE h.version=:baseline_version "
+                "AND h.operation_effort_json IS NOT NULL "
+                "AND json_extract(j.value, '$.external_group_id') IS NOT NULL "
+                "AND (s.operation_ref IS NOT NULL OR d.operation_ref IS NOT NULL OR c.operation_ref IS NOT NULL)"
+            )
+            params = {"run_ref": run_ref, "baseline_version": baseline_version}
+        return [
+            (batch_label, group_ref, piece_id, sequence)
+            for batch_label, group_ref, piece_id, sequence in self.conn.execute(sql, params)
+        ]

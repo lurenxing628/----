@@ -42,7 +42,7 @@ def objective_winner_reason_text(reason_code):
 _WINNER_RELATION_TEXT = {
     "same_candidate": "与默认推荐方案一致。",
     "broader_coverage": "另有候选方案排齐范围更完整（已排工序或完整批次更多），可按需切换查看。",
-    "tied": "与默认推荐方案主目标评分并列（按策略顺序记为该方向代表），可按需切换查看。",
+    "tied": "与默认推荐方案主目标评分并列（按预设顺序记为该方向代表），可按需切换查看。",
     "strictly_better": "另有候选方案在主目标评分上更优，可按需切换查看。",
 }
 #: 默认推荐的策略卡：内核先推荐 B 卡，B 卡未通过时推荐 C 卡。

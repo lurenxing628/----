@@ -53,7 +53,7 @@ def save_preview(action, ref, payload, fingerprint, *, with_expiry=False):
 _RETRY = {
     "split_confirm": ("预检结果", "还没有保存", "重新点「预检可开工数量」"),
     "unsplit_confirm": ("预检结果", "还没有保存", "重新点「撤销拆批」"),
-    "sync_confirm": ("预检结果", "还没有保存", "点「重新预检」（若已关闭窗口，请点批次详情的「预检工序更新」）"),
+    "sync_confirm": ("预检结果", "还没有保存", "点「重新预检」（若已关闭弹窗，请点批次详情的「预检工序更新」）"),
     # 批量修改、复制所选、删除所选、批量生成工序和单个批次的删除（列表「删除」/详情「删除批次」）共用这一个确认动作；编号失效后分不出是哪一种。
     "bulk_confirm": (
         "预检结果",
@@ -89,7 +89,7 @@ def retry_message(action, reason, payload=None):
 def load_preview(token, action, ref):
     noun = _RETRY[action][0]
     code = "snapshot_stale" if action == "export" else "stale_write"
-    expired = retry_message(action, noun + "已过期，系统没有自动重做")
+    expired = retry_message(action, noun + "已过期")
     try:
         binding = resolve_public_token(PREVIEW_SCOPE, token, message=expired, field="preview_ref")
     except ValidationError as exc:
@@ -103,5 +103,5 @@ def admit_preview(token, action, ref, write_token) -> AdmittedPreviewToken:
     """Step 0 batch preview admission before taking the write lock."""
     binding = load_preview(token, action, ref)
     validate_preview_confirmation(write_token, token)
-    expired = retry_message(action, _RETRY[action][0] + "已过期，系统没有自动重做")
+    expired = retry_message(action, _RETRY[action][0] + "已过期")
     return AdmittedPreviewToken(PREVIEW_SCOPE, token, binding, expired)

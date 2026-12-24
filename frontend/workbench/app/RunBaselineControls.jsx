@@ -26,7 +26,7 @@ function useBaseline(data, available) {
 }
 function Toggle({ state }) {
   return (
-    <label className="rb-toggle" title="叠加提交试排时冻结的正式版安排，与新安排对照">
+    <label className="rb-toggle" title="叠加排产时冻结的正式计划安排，与新安排对照">
       <input type="checkbox" checked={state.enabled} onChange={(e) => state.toggle(e.target.checked)} />
       显示原安排
     </label>
@@ -53,27 +53,30 @@ function Segment({ row, chosen }) {
   return (
     <div className="rb-segments" data-baseline-segments role="region" aria-label="原安排完整分段">
       <div style={{ height: rows.length * 76, position: 'relative', minWidth: 510 }}>
-        {rows.map(({ seg, segIndex }, index) => (
-          <div
-            key={index}
-            data-baseline-segment={SegmentLaneModel.barKey(s.row_ref, segIndex)}
-            className="rb-segment"
-            style={{ top: index * 76 }}
-            aria-current={SegmentLaneModel.segmentPicked(chosen.segIndex, segIndex) ? 'true' : undefined}
-          >
-            <div>
-              {segIndex === null ? '' : SegmentLaneModel.segmentOrdinal(segIndex, rows.length, seg)}
-              {M.timeLabel(seg.start)} 至 {M.timeLabel(seg.end)}
+        {rows.map(({ seg, segIndex }, index) => {
+          const segRange = WorkbenchFormat.rangeParts(seg.start, seg.end);
+          return (
+            <div
+              key={index}
+              data-baseline-segment={SegmentLaneModel.barKey(s.row_ref, segIndex)}
+              className="rb-segment"
+              style={{ top: index * 76 }}
+              aria-current={SegmentLaneModel.segmentPicked(chosen.segIndex, segIndex) ? 'true' : undefined}
+            >
+              <div title={segRange.title}>
+                {segIndex === null ? '' : SegmentLaneModel.segmentOrdinal(segIndex, rows.length, seg)}
+                {segRange.text}
+              </div>
+              <div>
+                {B.sourceLabel(s)} · 设备 {M.segmentResourceLabel(s, seg, 'machine')} · 人员{' '}
+                {M.segmentResourceLabel(s, seg, 'operator')} · {ArrangementExecutor.terms.supplier}{' '}
+                {M.resourceLabel(s, 'supplier')} · {segIndex === null ? '' : '整道'}起止时长 {M.number(s.elapsed_hours)}{' '}
+                小时
+              </div>
+              <WorkbenchReference value={s.row_ref} />
             </div>
-            <div>
-              {B.sourceLabel(s)} · 设备 {M.segmentResourceLabel(s, seg, 'machine')} · 人员{' '}
-              {M.segmentResourceLabel(s, seg, 'operator')} · {ArrangementExecutor.terms.supplier}{' '}
-              {M.resourceLabel(s, 'supplier')} · {segIndex === null ? '' : '整道'}起止时长 {M.number(s.elapsed_hours)}{' '}
-              小时
-            </div>
-            <WorkbenchReference value={s.row_ref} />
-          </div>
-        ))}
+          );
+        })}
       </div>
       {!s && <div>原安排没有该工序安排。</div>}
     </div>
@@ -81,6 +84,7 @@ function Segment({ row, chosen }) {
 }
 function Detail({ row, chosen, workspace }) {
   const c = row.candidate,
+    cRange = c ? WorkbenchFormat.rangeParts(c.start, c.end) : null,
     delta = row.delta,
     execution = row.execution_at_generation;
   const deltaHours = (value) => WorkbenchFormat.signedDelta(value, { digits: 3, trim: true });
@@ -92,10 +96,9 @@ function Detail({ row, chosen, workspace }) {
       <WorkbenchReference entries={{ 工序编号: row.operation_ref }} />
       {c ? (
         <>
-          <div>
-            新安排：{M.timeLabel(c.start)} 至 {M.timeLabel(c.end)} · {B.sourceLabel(c)} · 设备{' '}
-            {M.resourceLabel(c, 'machine')} · 人员 {M.resourceLabel(c, 'operator')} ·{' '}
-            {ArrangementExecutor.terms.supplier} {M.resourceLabel(c, 'supplier')}
+          <div title={cRange.title}>
+            新安排：{cRange.text} · {B.sourceLabel(c)} · 设备 {M.resourceLabel(c, 'machine')} · 人员{' '}
+            {M.resourceLabel(c, 'operator')} · {ArrangementExecutor.terms.supplier} {M.resourceLabel(c, 'supplier')}
           </div>
           <WorkbenchReference entries={{ 新安排编号: c.row_ref }} />
           {!workspace.tasks.some((t) => t.row_ref === c.row_ref) && <div>该新安排在所选时间范围外。</div>}
@@ -114,7 +117,7 @@ function Detail({ row, chosen, workspace }) {
           </small>
         </div>
       )}
-      <div>生成时报工：{execution ? M.executionField(row, 'execution_state') : '提交试排时的报工记录缺失'}</div>
+      <div>生成时报工：{execution ? M.executionField(row, 'execution_state') : '排产时的报工记录缺失'}</div>
       {execution && (
         <>
           <div>

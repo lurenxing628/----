@@ -64,10 +64,50 @@ async function runFormatAndPickerContracts() {
     {
       startExact: '2026-09-12 08:00:00.125000',
       endExact: '2026-09-12 10:30:00.625000',
+      startText: '2026-09-12 08:00',
+      endText: '2026-09-12 10:30',
       text: '09-12 08:00 至 10:30',
       title: '2026-09-12 08:00:00.125000 至 2026-09-12 10:30:00.625000',
     }
   );
+  // 36-second short op (same minute, different seconds) shows :ss and strips microseconds
+  assert.deepEqual(
+    { ...F.rangeParts('2026-09-12T08:00:10.125000', '2026-09-12T08:00:46.625000') },
+    {
+      startExact: '2026-09-12 08:00:10.125000',
+      endExact: '2026-09-12 08:00:46.625000',
+      startText: '2026-09-12 08:00:10',
+      endText: '2026-09-12 08:00:46',
+      text: '09-12 08:00:10 至 08:00:46',
+      title: '2026-09-12 08:00:10.125000 至 2026-09-12 08:00:46.625000',
+    }
+  );
+  // Same second, different microseconds preserves sub-second precision
+  assert.deepEqual(
+    { ...F.rangeParts('2026-09-12T08:00:00.100000', '2026-09-12T08:00:00.900000') },
+    {
+      startExact: '2026-09-12 08:00:00.100000',
+      endExact: '2026-09-12 08:00:00.900000',
+      startText: '2026-09-12 08:00:00.100000',
+      endText: '2026-09-12 08:00:00.900000',
+      text: '09-12 08:00:00.100000 至 08:00:00.900000',
+      title: '2026-09-12 08:00:00.100000 至 2026-09-12 08:00:00.900000',
+    }
+  );
+  // Point event (start === end) renders once without expanding microseconds into display text
+  assert.deepEqual(
+    { ...F.rangeParts('2026-09-12T08:00:00.125000', '2026-09-12T08:00:00.125000') },
+    {
+      startExact: '2026-09-12 08:00:00.125000',
+      endExact: '2026-09-12 08:00:00.125000',
+      startText: '2026-09-12 08:00',
+      endText: '2026-09-12 08:00',
+      text: '09-12 08:00',
+      title: '2026-09-12 08:00:00.125000',
+    }
+  );
+  assert.equal(F.dateTime('2026-09-12T08:03:00', { seconds: 'auto' }), '2026-09-12 08:03');
+  assert.equal(F.dateTime('2026-09-12T08:03:36', { seconds: 'auto' }), '2026-09-12 08:03:36');
 
   // Instant always renders in Beijing time regardless of process TZ
   const originalTz = process.env.TZ;
@@ -98,6 +138,63 @@ async function runFormatAndPickerContracts() {
   assert.equal(picker.nextInstant('2026-12-31T23:59:59.999999'), '2027-01-01T00:00:00');
   assert.equal(picker.nextInstant('2028-02-28T23:59:59.999999'), '2028-02-29T00:00:00');
   invalid(() => picker.factoryTime('2026-09-12T08:03:09.1234567'));
+  // Microsecond roundtrip fidelity (.000000 / .000001 / .360000 / .500000) & rangeParts precision invariants
+  for (const [raw, formatted, canonical] of [
+    ['2026-09-12T08:03:09.000000', '2026-09-12 08:03:09', '2026-09-12T08:03:09'],
+    ['2026-09-12T08:03:09.000001', '2026-09-12 08:03:09.000001', '2026-09-12T08:03:09.000001'],
+    ['2026-09-12T08:03:09.360000', '2026-09-12 08:03:09.360000', '2026-09-12T08:03:09.360000'],
+    ['2026-09-12T08:03:09.500000', '2026-09-12 08:03:09.500000', '2026-09-12T08:03:09.500000'],
+  ]) {
+    const shown = F.dateTime(raw, { seconds: true, fractions: true });
+    assert.equal(shown, formatted);
+    assert.equal(picker.factoryTime(raw), canonical);
+    assert.equal(picker.factoryTime(shown), canonical);
+    const pUnits = picker.precision({ type: 'factory-local', value: shown });
+    const rebuilt = '2026-09-12T' + picker.timeValue(picker.readTime(shown, pUnits), pUnits);
+    assert.deepEqual(picker.validate({ type: 'factory-local' }, rebuilt), { valid: true, value: canonical, message: '' });
+  }
+  {
+    const subSec = F.rangeParts('2026-09-12T08:03:09.000001', '2026-09-12T08:03:09.500000');
+    assert.equal(subSec.startText, '2026-09-12 08:03:09.000001');
+    assert.equal(subSec.endText, '2026-09-12 08:03:09.500000');
+    assert.equal(subSec.text, '09-12 08:03:09.000001 至 08:03:09.500000');
+    assert.equal(subSec.title, '2026-09-12 08:03:09.000001 至 2026-09-12 08:03:09.500000');
+
+    const sameMin = F.rangeParts('2026-09-12T08:03:09.360000', '2026-09-12T08:03:45.000000');
+    assert.equal(sameMin.startText, '2026-09-12 08:03:09');
+    assert.equal(sameMin.endText, '2026-09-12 08:03:45');
+    assert.equal(sameMin.text, '09-12 08:03:09 至 08:03:45');
+    assert.equal(sameMin.title, '2026-09-12 08:03:09.360000 至 2026-09-12 08:03:45');
+
+    const crossMin = F.rangeParts('2026-09-12T08:03:09.360000', '2026-09-12T08:04:09.500000');
+    assert.equal(crossMin.startText, '2026-09-12 08:03');
+    assert.equal(crossMin.endText, '2026-09-12 08:04');
+    assert.equal(crossMin.text, '09-12 08:03 至 08:04');
+    assert.equal(crossMin.title, '2026-09-12 08:03:09.360000 至 2026-09-12 08:04:09.500000');
+
+    const reversed = F.rangeParts('2026-09-12T08:03:09.500000', '2026-09-12T08:03:09.360000');
+    assert.equal(reversed.text, '09-12 08:03:09.500000 至 08:03:09.360000');
+    assert.equal(reversed.title, '2026-09-12 08:03:09.500000 至 2026-09-12 08:03:09.360000');
+
+    // Non-zero sub-second deltas & minute threshold (PlanDetailsUI / ActualGanttModel shared directionalDelta contract)
+    const formatPlanDelta = (deltaMs) => {
+      const minutes = Math.abs(deltaMs) >= 60000;
+      return F.directionalDelta(deltaMs / (minutes ? 60000 : 1000), {
+        trim: true,
+        positive: '延后',
+        negative: '提前',
+        unit: minutes ? ' 分钟' : ' 秒',
+      });
+    };
+    assert.equal(formatPlanDelta(0.001), '延后不到 0.01 秒');
+    assert.equal(formatPlanDelta(3.637), '延后不到 0.01 秒');
+    assert.equal(formatPlanDelta(-3.637), '提前不到 0.01 秒');
+    assert.equal(formatPlanDelta(6), '延后 0.01 秒');
+    assert.equal(formatPlanDelta(370), '延后 0.37 秒');
+    assert.equal(formatPlanDelta(59990), '延后 59.99 秒');
+    assert.equal(formatPlanDelta(60000), '延后 1 分钟');
+    assert.equal(formatPlanDelta(-90000), '提前 1.5 分钟');
+  }
   const units = picker.precision({ type: 'factory-local', value: ' ' + precise + ' ' });
   const clock = picker.readTime(' ' + precise + ' ', units);
   assert.equal(picker.validate({ type: 'factory-local' }, '2026-09-13T' + picker.timeValue(clock, units)).value, '2026-09-13T08:03:09.123456');
@@ -225,8 +322,8 @@ async function runTermsExecutorPreflightAndRouteDraftContracts() {
   assert.deepEqual(Object.keys(T.retention_reasons).map(r => T.is_retained({ retention_reason: r })), [false, true, true, true, true, true, true]);
   assert.equal(T.condition_value('dispatch_mode', 'sgs'), '智能派工');
   assert.equal(T.condition_value('dispatch_rule', 'atc:k=4.0'), '综合判断更紧急的先做（交期视野 4.0）');
-  assert.equal(T.condition_value('dispatch_rule', 'unknown_rule'), '其他派工规则');
-  assert.equal(T.condition_value('sort_strategy', 'unknown'), '其他取值');
+  assert.equal(T.condition_value('dispatch_rule', 'unknown_rule'), '未识别');
+  assert.equal(T.condition_value('sort_strategy', 'unknown'), '未识别');
   assert.equal(T.condition_value('freeze_window_enabled', 'yes'), '是');
   assert.equal(T.condition_value('freeze_window_enabled', 'no'), '否');
   assert.equal(T.condition_value('part_no', 'yes'), 'yes');
@@ -234,7 +331,8 @@ async function runTermsExecutorPreflightAndRouteDraftContracts() {
   assert.equal(T.condition_value('due_date', '9999-12-31'), '未指定交期');
   assert.equal(T.condition_value('due_date', '2026-10-15'), '2026-10-15');
   assert.equal(T.condition_value('algo_mode', null), '未记录');
-  assert.equal(T.condition_value('status', 'archived'), '其他取值');
+  assert.equal(T.condition_value('status', 'archived'), '未识别');
+  assert.equal(T.condition_value('objective', 'min_tardiness'), '超期更轻');
   assert.equal(T.condition_value('objective', 'new_objective'), '其他优化目标');
   assert.equal(T.run_status('new_state'), undefined);
   assert.equal(T.trial_draft_status('saved'), undefined);
@@ -264,6 +362,94 @@ async function runTermsExecutorPreflightAndRouteDraftContracts() {
   const removedSplit = Object.freeze({ ...validDraft, material_strategy: 'split' });
   assert.throws(() => Preflight.initialState(removedSplit), /请核对已选批次/);
   assert.match(Preflight.admitDraft(removedSplit).error.message, /请核对已选批次/);
+
+  // PreflightContract unified task buckets & status labels align with backend counts
+  {
+    const blockedEligible = { status: 'eligible', blocked: true, issues: [{ code: 'locked_calendar_conflict' }] };
+    const readyEligible = { status: 'eligible', blocked: false, issues: [] };
+    const blockedAuto = { status: 'auto_assign_required', blocked: true, issues: [{ code: 'machine_missing' }] };
+    const dataGapBlocked = { status: 'blocked', blocked: true, issues: [{ code: 'operation_blocked' }] };
+    assert.equal(Preflight.matchesDetailFilter(blockedEligible, 'eligible'), false);
+    assert.equal(Preflight.matchesDetailFilter(blockedEligible, 'blocked'), true);
+    assert.equal(Preflight.taskStatusLabel(blockedEligible), '资料有效 · 排产受阻');
+    assert.equal(Preflight.matchesDetailFilter(readyEligible, 'eligible'), true);
+    assert.equal(Preflight.matchesDetailFilter(blockedAuto, 'auto_assign_required'), false);
+    assert.equal(Preflight.matchesDetailFilter(blockedAuto, 'missing_resource'), true);
+    assert.equal(Preflight.matchesDetailFilter(dataGapBlocked, 'data_gap'), true);
+    assert.equal(Preflight.taskStatusLabel(dataGapBlocked), '缺资料或超范围');
+  }
+
+  // TrialContract changeoverMachine & dual-sided task/original resource code+label contract
+  {
+    const TC = (await loadModule('TrialContract.js')).default;
+    assert.equal(TC.changeoverMachine({ machine_ref: null, machine_code: null, machine_label: null }), '不占设备人员');
+    assert.equal(TC.changeoverMachine({ machine_ref: ref(1), machine_code: 'M1', machine_label: '车床' }), 'M1 · 车床');
+    assert.equal(TC.changeoverMachine({ machine_ref: ref(1), machine_code: 'M1', machine_label: 'M10 车床' }), 'M1 · M10 车床');
+
+    const trialTask = {
+      machine_ref: ref(2),
+      machine_code: 'M2',
+      machine_label: '车床',
+      operator_ref: ref(12),
+      operator_code: 'O2',
+      operator_label: '王工',
+      original: {
+        machine_ref: ref(1),
+        machine_code: 'M1',
+        machine_label: '车床',
+        operator_ref: ref(11),
+        operator_code: 'O1',
+        operator_label: 'O10 班组张工',
+      },
+    };
+    assert.equal(TC.sideResource(trialTask, 'machine'), 'M2 · 车床');
+    assert.equal(TC.sideResource(trialTask, 'operator'), 'O2 · 王工');
+    assert.equal(TC.sideResource(trialTask.original, 'machine'), 'M1 · 车床');
+    assert.equal(TC.sideResource(trialTask.original, 'operator'), 'O1 · O10 班组张工');
+
+    const unoccupied = {
+      machine_ref: null,
+      machine_code: null,
+      machine_label: null,
+      operator_ref: null,
+      operator_code: null,
+      operator_label: null,
+      original: {
+        machine_ref: null,
+        machine_code: null,
+        machine_label: null,
+        operator_ref: ref(13),
+        operator_code: 'O3',
+        operator_label: null,
+      },
+    };
+    assert.equal(TC.sideResource(unoccupied, 'machine'), '不占设备人员');
+    assert.equal(TC.sideResource(unoccupied, 'operator'), '不占设备人员');
+    assert.equal(TC.sideResource(unoccupied.original, 'machine'), '不占设备人员');
+    assert.equal(TC.sideResource(unoccupied.original, 'operator'), 'O3 · ' + T.name_missing);
+    assert.equal(TC.resourceLabel(ref(1), 'M1', 'M10 车床'), 'M1 · M10 车床');
+    assert.equal(TC.resourceLabel(ref(1), 'M4', null), 'M4 · 名称未填写');
+    assert.equal(TC.resourceLabel(ref(1), null, null), '名称未填写');
+    assert.equal(TC.resourceLabel(null, null, null), '不占设备人员');
+  }
+
+  // BatchContract.opTypeLabel unified op-type display (null op_type, deduped code, alias)
+  {
+    const B = (await loadModule('BatchContract.js')).default;
+    assert.equal(B.opTypeLabel({ label: '自定义工种', resources: { op_type: null } }), '自定义工种');
+    assert.equal(
+      B.opTypeLabel({ label: '车削', resources: { op_type: { business_code: 'OT1', label: '车削' } } }),
+      'OT1 · 车削',
+    );
+    assert.equal(
+      B.opTypeLabel({ label: 'OT1 · 车削', resources: { op_type: { business_code: 'OT1', label: '车削' } } }),
+      'OT1 · 车削',
+    );
+    assert.equal(
+      B.opTypeLabel({ label: '精车', resources: { op_type: { business_code: 'OT1', label: '车削' } } }),
+      '精车（OT1 · 车削）',
+    );
+  }
 
   // ProcessRouteDraft & kit Python-3.8 whitespace boundary checks
   assert.equal(Draft.serialize([{ seq: '10', op_type_name: '\u0085车削\u0085' }]), '10: "\u0085车削\u0085"');
@@ -698,6 +884,10 @@ async function runGanttAlgorithmContracts() {
     assert(twoDayLabels.length > 0 && twoDayLabels.every(t => /^\d{2}:\d{2}$/.test(t.label)));
 
     assert.equal(GanttPresentation.taskLines({ sequence: 20, process: '车削', batch: 'B1', piece: '分件 A', resource: '张三' }, 'machine', 150).secondary, 'B1 · 张三 · 分件 A');
+    assert.equal(ActualGanttModel.finishDeviation({ deviation: { complete: false, finish_deviation_minutes: null } }), null);
+    assert.equal(ActualGanttModel.finishDeviation({ deviation: { complete: true, finish_deviation_minutes: 0 } }), '按计划完成');
+    assert.equal(ActualGanttModel.finishDeviation({ deviation: { complete: true, finish_deviation_minutes: 0.01 } }), '延后 0.01 分钟');
+    assert.equal(ActualGanttModel.finishDeviation({ deviation: { complete: true, finish_deviation_minutes: -2.5 } }), '提前 2.5 分钟');
     const laneNames = { machine: 'M1', operator: '张三' };
     assert.deepEqual(['machine', 'operator', 'batch'].map(m => GanttPresentation.laneResource(m, k => laneNames[k])), ['张三', 'M1', 'M1 / 张三']);
     assert.equal(PointContract.isPoint(tasks[2]), true);

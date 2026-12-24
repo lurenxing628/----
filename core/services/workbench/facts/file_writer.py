@@ -3,6 +3,7 @@
 import codecs
 import csv
 from tempfile import SpooledTemporaryFile
+from typing import Optional, overload
 
 from core.models.enums import OP_TYPE_CATEGORY_LABELS
 from core.models.workbench_action_values import FileDownload
@@ -10,10 +11,12 @@ from core.models.workbench_resource_file import (
     ENUM_CODES,
     ENUM_LABELS,
     MULTI_CODES,
+    NULLABLE,
     NUMERIC_FIELDS,
     READONLY,
     table_descriptor,
 )
+from core.models.workbench_resource_status import table_status_label
 from core.models.workbench_table_descriptor import cell_notes
 from core.services.common.excel_instruction_sheet import (
     add_enum_dropdowns,
@@ -32,7 +35,7 @@ from core.shared.strict_parse import (
 )
 
 from .bounded_export_stream import save_workbook_bytes
-from .file_codec import file_error
+from .file_codec import CLEAR_TOKEN, file_error, needs_clear_escape
 from .file_lists import encode_code_list
 from .process_file_xml import preserve_carriage_returns
 from .table_cells import number_text
@@ -43,43 +46,48 @@ def check_capacity(count, fmt):
         raise file_error("行数超过 XLSX 能放的 1048576 行（含表头），请改用 CSV。", count + 1)
 
 
-def export_cell_value(value, field, row, fmt, kind=None):
-    if kind is not None and field in READONLY[kind]:
-        # 只读参考列组行时已写成页面同一格的写法（resource/file_projection.file_resource），导入时不读值，不做回导编码；
-        # 人员“技能已声明（只读）”在“技能工种编号”填“清除”且该列存在时参与解释（resource/file_input.ResourceFileInput._field_changed）。
-        return _checked_text(value, field, row, fmt) if type(value) is str else value
-    if kind == "operator" and field == "skill_codes" and value is None:
-        # 未声明技能的人员导出为真正空格子（不写成 \N，也不写成“清除”），原样回导与删后重建均保持未声明。
-        return None
+@overload
+def encode_clear_or_text(value: str, *, clearable: bool) -> str: ...
+
+
+@overload
+def encode_clear_or_text(value: Optional[str], *, clearable: bool) -> Optional[str]: ...
+
+
+def encode_clear_or_text(value: Optional[str], *, clearable: bool) -> Optional[str]:
+    """统一编码 A 类可回导文件的空值与“清除”冲突族转义：
+    - value is None：可清空列写 "清除"，不可清空列返回 None（空白格）；
+    - value 属于“清除”冲突族（"清除"、"\\清除"……）：前置一个反斜杠；
+    - 其余文本原样返回。
+    """
     if value is None:
-        return r"\N"
+        return CLEAR_TOKEN if clearable else None
+    return "\\" + value if needs_clear_escape(value) else value
+
+
+def export_cell_value(value, field, row, fmt, kind):
+    if field in READONLY[kind]:
+        # 只读参考列组行时已写成页面同一格的写法（resource/file_projection.file_resource），导入时不读值，不做回导编码。
+        return _checked_text(value, field, row, fmt) if type(value) is str else value
+    if value is None:
+        return CLEAR_TOKEN if field in NULLABLE else None
     if field in MULTI_CODES:
+        if value == []:
+            return CLEAR_TOKEN
         try:
-            value = encode_code_list(value)
+            encoded = encode_code_list(value)
         except ValueError as exc:
             raise file_error("工种编号列表里有无效内容，没有导出。请到资料总览核对。", row, field) from exc
-    elif field in NUMERIC_FIELDS:
+        return _escaped_text(encoded, field, row, fmt)
+    if field in NUMERIC_FIELDS:
         if not is_exact_finite_number(value):
-            raise file_error(
-                "这个格子里存的数字不合法，没有导出，系统也没有替你改成 0。请到资料总览修正后重试。", row, field
-            )
+            raise file_error("这个格子里存的数字不合法，无法导出。请到资料总览修正后重试。", row, field)
         return value
-    elif type(value) is not str:
+    if type(value) is not str:
         raise file_error("这个格子里存的内容不是文字，没有导出。请到资料总览修正后重试。", row, field)
-    if kind is not None and field in ENUM_CODES[kind]:
-        value = ENUM_LABELS[field][value]
+    if field in ENUM_CODES[kind]:
+        value = table_status_label(kind, value) if field == "status" else ENUM_LABELS[field][value]
     return _escaped_text(value, field, row, fmt)
-
-
-def export_row_values(values, row_number, fmt):
-    """只读导出（正式计划、候选方案）的一行，每格按它的实际类型走 ``export_cell_value`` 同一套回导编码：数按数值列
-    （``default_days``）校验、仍是数（XLSX 数值格，CSV 写最短十进制）；文字按文字列校验，开头的反斜杠转义一次；
-    空写 ``\\N``。CSV 里文字一律加一撇。"""
-    cells = [
-        export_cell_value(value, "default_days" if type(value) in (int, float) else "text", row_number, fmt)
-        for value in values
-    ]
-    return [_csv_text(cell) for cell in cells] if fmt == "csv" else cells
 
 
 def _csv_text(value):
@@ -94,21 +102,15 @@ def _cell_text(value):
 
 
 def _escaped_text(value, field, row, fmt):
-    """Keep literal backslashes reversible and validate the selected file format."""
-    if value.startswith("\\"):
-        value = "\\" + value
-    return _checked_text(value, field, row, fmt)
+    """Keep literal backslashes and clear tokens reversible and validate the selected file format."""
+    return _checked_text(encode_clear_or_text(value, clearable=False), field, row, fmt)
 
 
 def _checked_text(value, field, row, fmt):
     if fmt == "xlsx" and has_invalid_xlsx_text(value):
-        raise file_error(
-            "这个格子里有 XLSX 放不下的字符，或者超过 32767 个字，没有导出，内容也没有被截断。请改用 CSV。", row, field
-        )
+        raise file_error("这个格子里有 XLSX 放不下的字符，或超过 32767 个字，请改用 CSV 导出。", row, field)
     if fmt == "csv" and "\x00" in value:
-        raise file_error(
-            "这个格子里有 CSV 处理不了的空字符，没有导出，原内容也没有被删。请到资料总览修正后重试。", row, field
-        )
+        raise file_error("这个格子里有 CSV 处理不了的空字符，无法导出。请到资料总览修正后重试。", row, field)
     return value
 
 

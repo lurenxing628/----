@@ -803,7 +803,7 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
         </p>
       )}
       {read.error && (
-        <div className="rc-empty">{rangeSide.readFailed}，可通过“读取范围”调整日期后重新读取，或点击刷新重试。</div>
+        <div className="rc-empty">{rangeSide.readFailed}，可打开“读取范围”调整日期后点“应用范围”，或点击刷新重试。</div>
       )}
       {(analysisRead.loading || historyRead.loading) && (
         <div className="rc-tools">
@@ -845,7 +845,7 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
           {isReference ? (
             <details className="rc-reasons">
               <summary>来源与记录编号</summary>
-              <div>提交试排时保存的正式计划：{shown.candidate.label}</div>
+              <div>排产时保存的正式计划：{shown.candidate.label}</div>
               <div>本次刷新：{M.timeLabel(result.meta.as_of)}</div>
               <WorkbenchReference
                 entries={{
@@ -889,7 +889,7 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
           {rangeOpen && (
             <form className="rc-range" onSubmit={rangeSubmit}>
               <label>
-                开始（包含）
+                开始
                 <input
                   type="text"
                   data-picker-type="factory-local"
@@ -901,7 +901,7 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
                 />
               </label>
               <label>
-                结束（不含）
+                结束
                 <input
                   type="text"
                   data-picker-type="factory-local"

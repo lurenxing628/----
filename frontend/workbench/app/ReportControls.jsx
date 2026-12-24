@@ -42,9 +42,9 @@ const focuses = [
   ['unreported', '待报工'],
   ['unclosed', '到期未确认完成'],
   ['late_open', '超时未确认完成'],
-  ['finish_late', '已确认晚完成'],
+  ['finish_late', '已确认晚完工'],
   ['complete', '已确认整道完工'],
-  ['data_gaps', '数据待补'],
+  ['data_gaps', '资料待补'],
 ];
 
 function Scope({ value, onChange, choices = {}, busy }) {

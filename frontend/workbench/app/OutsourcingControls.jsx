@@ -2,6 +2,7 @@ import React from './shared/runtime/react.js';
 import C from './OutsourcingContract.js';
 import {
   Button,
+  CommandAction,
   ErrorBox,
   Issues,
   Modal,
@@ -13,7 +14,6 @@ import {
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import WorkbenchGuards from './WorkbenchGuards.js';
-import WorkbenchHandlerMemory from './WorkbenchHandlerMemory.js';
 import ArrangementExecutor from './ArrangementExecutor.js';
 import { SavedResult } from './shared/ui/SavedResult.jsx';
 import { useQuery } from './shared/session/query.js';
@@ -452,7 +452,7 @@ function TargetPicker({
 // 同步生成完工报工被报工核对拒绝时（拒绝指向这个勾选），给出取消勾选、只登记物流的出口。
 const syncRefused = (error) => fieldMessages(fieldErrors(error), 'sync_production_report').length > 0;
 
-function FormFields({ draft, item, selected, update, disabled, error, operatorHint }) {
+function FormFields({ draft, item, selected, update, disabled, error }) {
   const arriving = C.arriving(draft);
   const sentValid = localSecond(normalizeSecondText(draft.sent));
   const processExtDays = !item ? C.processExtDays(draft.kind, selected) : null;
@@ -616,7 +616,7 @@ function FormFields({ draft, item, selected, update, disabled, error, operatorHi
             )}
         </>
       )}
-      <Field label="经办人" path="declared_operator" error={error} required hint={operatorHint || undefined}>
+      <Field label="经办人" path="declared_operator" error={error} required>
         <input
           type="text"
           aria-label="外协经办人"
@@ -694,12 +694,11 @@ function draftFor(item, operator) {
   };
 }
 
-// memory 是宿主的经办人记忆（开窗读一次初值，服务端确收后由宿主写一次）；settlement 是确收后宿主按这次回执重读列表的写后读结算，
+// memory 是宿主的经办人记忆（开窗读一次初值，确收后由宿主写一次）；settlement 是确收后宿主按这次回执重读列表的写后读结算，
 // 读回成功由宿主关窗；读回进行中锁住全部关闭入口，读回失败时窗口保持，SavedResult 给「刷新保存结果」（只重读，不重新提交），
 // 用户这时关窗由宿主经 settlement.dismiss 补交这次登记。
 function Editor({ item, initialTarget = null, command, memory, settlement, onClose, onOpen }) {
   const [draft, setDraft] = React.useState(() => draftFor(item, memory.open()));
-  const operatorHint = WorkbenchHandlerMemory.useHint(draft.declared_operator);
   const [selectedRows, setSelectedRows] = React.useState(() => new Map());
   const [initialSelectedRefs, setInitialSelectedRefs] = React.useState(() => []);
   const selectionTouchedRef = React.useRef(false);
@@ -855,7 +854,7 @@ function Editor({ item, initialTarget = null, command, memory, settlement, onClo
     await previewSession.run((signal) => C.preview(C.input(draft, selected, item), signal));
   }
   function confirmSave() {
-    if (command.unconfirmed) return command.replay();
+    if (command.unconfirmed) return;
     const d = preview.data;
     return command.submit(
       'outsourcing',
@@ -874,33 +873,35 @@ function Editor({ item, initialTarget = null, command, memory, settlement, onClo
       <Button disabled={locked} onClick={close}>
         取消
       </Button>
-      {preview ? (
-        <>
-          <Button icon="square-pen" disabled={locked} onClick={backToEdit}>
-            返回修改
-          </Button>
+      {preview && (
+        <Button icon="square-pen" disabled={locked} onClick={backToEdit}>
+          返回修改
+        </Button>
+      )}
+      <CommandAction pending={command.unconfirmed} busy={command.busy} locked={locked} onReplay={command.replay}>
+        {preview ? (
           <Button className="btn primary" icon="check" busy={locked} onClick={confirmSave}>
             确认保存外协登记
           </Button>
-        </>
-      ) : (
-        <Button
-          className="btn primary"
-          icon="search"
-          busy={locked}
-          disabled={pickerUnavailable}
-          reason={
-            pickerUnavailable
-              ? pickerState.loading
-                ? '正在刷新可登记工序，请稍候再预检。'
-                : '可登记工序列表读取失败，请先刷新列表后再预检。'
-              : ''
-          }
-          onClick={review}
-        >
-          预检核对
-        </Button>
-      )}
+        ) : (
+          <Button
+            className="btn primary"
+            icon="search"
+            busy={locked}
+            disabled={pickerUnavailable}
+            reason={
+              pickerUnavailable
+                ? pickerState.loading
+                  ? '正在刷新可登记工序，请稍候再预检。'
+                  : '可登记工序列表读取失败，请先刷新列表后再预检。'
+                : ''
+            }
+            onClick={review}
+          >
+            预检核对
+          </Button>
+        )}
+      </CommandAction>
     </>
   );
   return (
@@ -930,11 +931,6 @@ function Editor({ item, initialTarget = null, command, memory, settlement, onClo
               </Button>
             )}
           </div>
-        )}
-        {command.unconfirmed && !command.busy && (
-          <Button icon="refresh-cw" className="btn primary" disabled={locked} onClick={command.replay}>
-            重试核对上次结果
-          </Button>
         )}
         {saved ? (
           <>
@@ -985,7 +981,6 @@ function Editor({ item, initialTarget = null, command, memory, settlement, onClo
               update={update}
               disabled={editLocked}
               error={error || command.error}
-              operatorHint={operatorHint}
             />
           </>
         )}

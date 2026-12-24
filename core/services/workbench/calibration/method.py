@@ -22,7 +22,9 @@ _SUGGESTION_HOURS = {"old_unit_us": "old_unit_hours", "suggested_unit_us": "sugg
 _SAMPLE_HOURS = {"unit_us": "unit_hours"}
 
 OUTSIDE_RECENT_MESSAGE = f"这条完工记录不在最近 {MAX_SAMPLES} 条整道完工记录里。"
-_BELOW_PRECISION_MESSAGE = "建议单件工时的原始中位数大于 0，但按 3 位小数显示为 0。为避免把非零工时永久写成 0，本次不能采用；请核对工时和数量精度。"
+_BELOW_PRECISION_MESSAGE = (
+    "建议单件工时大于 0，但按 3 位小数显示为 0。为避免把非零工时写成 0，本次不能采用；请核对工时和数量精度。"
+)
 
 
 class CalibrationIssue(NamedTuple):

@@ -449,19 +449,6 @@ function ProcessWorkspace({ onCommitted, onNavigate, admittedContext, rememberEn
   return (
     <div className="process-workspace" data-process-workspace>
       {notice && <SavedNotice notice={notice} onClose={() => setNotice(null)} />}
-      <div className="statline wb-metrics" style={{ '--wb-columns': 4 }}>
-        {[
-          ['total', '零件总数', 'primary'],
-          ['source', '待定归属', 'warn'],
-          ['hours', '待填工时', 'warn'],
-          ['ready', '已就绪', 'ok'],
-        ].map(([key, label, tone]) => (
-          <div key={key} className="stat wb-metric" data-tone={tone}>
-            <span className="sl wb-metric-label">{label}</span>
-            <span className="sv wb-metric-value">{counts ? counts[key] : '未读取'}</span>
-          </div>
-        ))}
-      </div>
       <div className="process-list-controls">
         <div className="subtabs" role="group" aria-label="按工艺阶段筛选">
           {P.stages.map(([stage, label, key]) => (
@@ -526,7 +513,7 @@ function ProcessWorkspace({ onCommitted, onNavigate, admittedContext, rememberEn
         <div className="toolbar">
           <span className="muted" aria-live="polite">
             已选 <b data-process-selection-count>{selected.length}</b> 项
-            {selected.some((ref) => !pageRefs.has(ref)) ? ' · 含非当前页记录' : ''}
+            {selected.some((ref) => !pageRefs.has(ref)) ? ' · 含其他页已选' : ''}
           </span>
           <Button icon="x" aria-label="清除所有选择" disabled={blocked || !selected.length} onClick={() => select([])}>
             清除选择

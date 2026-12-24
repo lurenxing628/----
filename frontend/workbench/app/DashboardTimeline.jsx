@@ -297,7 +297,10 @@ function Timeline({ data, mode = 'delivery', selectedBatch, unlocated, disabled,
   }
   const focused = picker.byRef.get(focusTask);
   const hasActualDelivery = data.deliveries.some(WorkbenchTerms.is_actual_delivery);
-  const shownRange = WorkbenchFormat.rangeWithTitle(M.wire(model.start), M.wire(model.end));
+  const hasPoints = model.rows.some((row) => row.point);
+  const shownRange = hasPoints
+    ? WorkbenchFormat.rangeParts(M.wire(model.start), M.wire(model.end))
+    : WorkbenchFormat.rangeParts(data.time_scope.range_start, data.time_scope.range_end);
   return (
     <section
       className="dy-timeline"
@@ -360,8 +363,8 @@ function Timeline({ data, mode = 'delivery', selectedBatch, unlocated, disabled,
               <div className="dy-timeline-label">
                 <b>{row.label}</b>
                 <small>
-                  {row.taskCount} 道{row.point ? '零工时工序' : '安排'}
-                  {!row.point && row.trackCount > 1 ? ' · 时间重叠分行' : ''}
+                  {row.taskCount} 道{row.point ? '零工时工序' : '工序'}
+                  {!row.point && row.trackCount > 1 ? ' · 有重叠排程' : ''}
                 </small>
               </div>
               <div className="dy-timeline-track" style={{ width }} {...(row.point ? {} : trackPointer(items))}>
@@ -372,13 +375,12 @@ function Timeline({ data, mode = 'delivery', selectedBatch, unlocated, disabled,
                   model.windows.get(row.id).map((stop) => {
                     const low = Math.max(model.start, stop.startAt),
                       high = Math.min(model.end, stop.endAt);
+                    const stopRange = WorkbenchFormat.rangeParts(stop.start, stop.end);
                     const text = [
                       '停机：' +
                         WorkbenchTerms.downtime_reasons[stop.reason_code] +
                         (stop.reason ? ' · ' + stop.reason : ''),
-                      WorkbenchFormat.dateTime(stop.start, { seconds: true, fractions: true }) +
-                        ' 至 ' +
-                        WorkbenchFormat.dateTime(stop.end, { seconds: true, fractions: true }),
+                      stopRange.title,
                       '登记时间：' + M.timeLabel(stop.recorded_at),
                     ].join('\n');
                     return (
@@ -432,7 +434,7 @@ function Timeline({ data, mode = 'delivery', selectedBatch, unlocated, disabled,
           <i className="dy-selected-swatch" />
           选中批次
         </span>
-        {model.rows.some((row) => row.point) && (
+        {hasPoints && (
           <span>
             <i className="dy-point-swatch" />
             零工时工序

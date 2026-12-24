@@ -16,7 +16,7 @@ import TrialResults from './TrialResults.jsx';
 import TrialGantt from './TrialGantt.jsx';
 import TrialDetails from './TrialDetails.jsx';
 import GanttPresentationUI from './GanttPresentationUI.jsx';
-import TrialAdoptionHistoryState from './TrialAdoptionHistoryState.js';
+import TrialViewState from './TrialViewState.js';
 import { failure } from './shared/contract/kit.js';
 import { useQuery } from './shared/session/query.js';
 import { useWriteBasis } from './shared/session/write-basis.js';
@@ -54,7 +54,7 @@ function Finish({ data, kind, commands, writeState, guardOwner, onClose, onReche
   const keptNote =
     save && (hasIssues || hasUnplanned)
       ? '保存后' +
-        (hasIssues && hasUnplanned ? '当前校验问题和未安排工序' : hasIssues ? '当前校验问题' : '未安排工序') +
+        (hasIssues && hasUnplanned ? '当前约束问题和未安排工序' : hasIssues ? '当前约束问题' : '未安排工序') +
         '一并保留在方案里。'
       : '';
   // 守卫登记在页面的守卫主人下：刷新草稿有未决命令时由页面的受守卫读取统一确认离开，本窗不再另问一次。
@@ -116,7 +116,7 @@ function Finish({ data, kind, commands, writeState, guardOwner, onClose, onReche
             disabled={confirmDisabled}
             onClick={submit}
           >
-            {commands.unconfirmed ? '重试核对上次结果' : save ? '确认保存试调方案' : '确认放弃'}
+            {commands.unconfirmed ? '重试并核对结果' : save ? '确认保存试调方案' : '确认放弃'}
           </U.Button>
         </>
       }
@@ -271,6 +271,7 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
   // 刷新期间页面沿用同身份上次读到的内容；导出只收当前结果 read.result，保存、放弃、调整和采用由 actions.blocked 限定在读到当前结果之后。
   const result = read.result || (stored.current && stored.current.key === targetKey && stored.current.result),
     data = result && result.data;
+  const viewPrefs = TrialViewState.useView(data);
   const currentBase = key ? (read.result && !read.loading && !read.error ? read.result.data.base : null) : initialBase;
   const originalTask = React.useMemo(() => {
     if (!origin || !read.result) return { task: null, error: null };
@@ -338,12 +339,14 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
     refresh();
     setNotice(
       action === 'refresh'
-        ? '已按最新现场生成新草稿，原草稿保留未变。'
+        ? '已按最新现场生成新草稿。'
         : d.status === 'discarded'
           ? '草稿已放弃。'
-          : action === 'change' && d.cascaded_successor_count > 0
-            ? '试调已保存，并同步顺延 ' + d.cascaded_successor_count + ' 道后道工序。'
-            : '试调已保存。',
+          : action === 'create'
+            ? '已新增试调草稿。'
+            : action === 'change' && d.cascaded_successor_count > 0
+              ? '调整已保存，并同步顺延 ' + d.cascaded_successor_count + ' 道后道工序。'
+              : '调整已保存。',
     );
     notifyTarget(next, nextOrigin);
   }, key);
@@ -513,7 +516,7 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
       const planRef = await TrialCatalog.latestOfficialPlanRef(controller.signal);
       if (continueReqRef.current.token !== token) return;
       if (!planRef) {
-        setError(failure('当前还没有正式计划，无法基于正式计划新建试调。'));
+        setError(failure('当前还没有正式计划，无法基于正式计划新增试调。'));
         return;
       }
       openOfficialCreate(planRef);
@@ -562,7 +565,7 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
     dirty: !dialog && !editSession.active && (commands.busy || !!commands.unconfirmed),
     message: '上次操作结果尚未确认，离开前请先核对。',
   });
-  const scopeRange = data ? WorkbenchFormat.rangeWithTitle(data.time_scope.start, data.time_scope.end) : null;
+  const scopeRange = data ? WorkbenchFormat.rangeParts(data.time_scope.start, data.time_scope.end) : null;
   const rawReturnTo = initialTarget.return_to || null;
   const returnTo =
     rawReturnTo && !(historyOrigin && rawReturnTo.view === 'analysis' && rawReturnTo.context === historyOrigin)
@@ -594,8 +597,9 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
       ? data.base_identity.candidate_ref
       : data.base_identity.plan_ref
     : '';
+  const baseRef = data ? Object.values(data.base)[0] : '';
   const directSourceLabel = fromScenario
-    ? '基于试调方案' + (data.derivation && data.derivation.from_name ? '《' + data.derivation.from_name + '》' : '')
+    ? '试调方案' + (data.derivation && data.derivation.from_name ? '《' + data.derivation.from_name + '》' : '')
     : rootLabel;
   const baselineStale = Boolean(data && !data.scenario_ref && !data.baseline_freshness.current);
   const staleSuffix = data && data.status === 'editing' ? '，当前草稿仅供另存对比' : '';
@@ -668,18 +672,18 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
                   {fromScenario ? (
                     <>
                       <div>
-                        <dt>原来源</dt>
-                        <dd>{directSourceLabel} · 创建草稿时保存</dd>
+                        <dt>来源方案</dt>
+                        <dd>{directSourceLabel} · 新增草稿时保存</dd>
                       </div>
                       <div>
-                        <dt>根来源</dt>
+                        <dt>最初来源</dt>
                         <dd>{rootLabel}</dd>
                       </div>
                     </>
                   ) : (
                     <div>
-                      <dt>原安排</dt>
-                      <dd>{rootLabel} · 创建草稿时保存</dd>
+                      <dt>对比基准</dt>
+                      <dd>{rootLabel} · 新增草稿时保存</dd>
                     </div>
                   )}
                   <div>
@@ -694,16 +698,16 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
                   )}
                   <div>
                     <dt>开始</dt>
-                    <dd>{WorkbenchFormat.dateTime(data.time_scope.start, { seconds: true, fractions: true })}</dd>
+                    <dd>{scopeRange.startExact}</dd>
                   </div>
                   <div>
                     <dt>结束</dt>
-                    <dd>{WorkbenchFormat.dateTime(data.time_scope.end, { seconds: true, fractions: true })}</dd>
+                    <dd>{scopeRange.endExact}</dd>
                   </div>
                   {result && (
                     <div>
                       <dt>本次刷新时间</dt>
-                      <dd>{WorkbenchFormat.dateTime(result.meta.as_of, { seconds: true, fractions: true })}</dd>
+                      <dd>{WorkbenchFormat.dateTime(result.meta.as_of, { seconds: true })}</dd>
                     </div>
                   )}
                 </dl>
@@ -716,13 +720,13 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
                       ? {
                           草稿编号: data.draft_ref,
                           ...(data.scenario_ref ? { 试调方案编号: data.scenario_ref } : {}),
-                          原来源编号: data.base.scenario_ref,
-                          根来源编号: rootRef,
+                          来源方案编号: data.base.scenario_ref,
+                          最初来源编号: rootRef,
                         }
                       : {
                           草稿编号: data.draft_ref,
                           ...(data.scenario_ref ? { 试调方案编号: data.scenario_ref } : {}),
-                          来源编号: Object.values(data.base)[0],
+                          来源编号: baseRef,
                         }
                   }
                 />
@@ -741,7 +745,7 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
           disabled={read.loading || Boolean(commands.refreshing)}
           onClick={commands.replay}
         >
-          重试核对上次结果
+          重试并核对结果
         </U.Button>
       )}
       {commands.error && !dialog && !editorOwnsFeedback && (
@@ -803,6 +807,7 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
                   <TrialGantt
                     targetKey={targetKey}
                     data={data}
+                    preferences={viewPrefs}
                     selected={selected}
                     selectedSide={selectedSide}
                     onInspect={inspectTask}
@@ -834,6 +839,7 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
           <TrialResults.Results
             key={'results:' + targetKey}
             data={data}
+            preferences={viewPrefs}
             adoptions={adoptions}
             onSelect={inspectAndLocate}
             onFocusGantt={focusGantt}
@@ -884,7 +890,7 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
                       disabled={actions.blocked}
                       onClick={() => continueFromOfficial()}
                     >
-                      基于当前正式计划新建试调
+                      基于当前正式计划新增试调
                     </U.Button>
                   )}
                   <U.Button
@@ -933,13 +939,12 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
                   >
                     从此方案另起草稿
                   </U.Button>
-                  {/* 确收采用后详情与目录照常重读；这个方案的采用记录丢弃旧读票、从第一页重读（打开着的立即读，收起的下次打开再读）。 */}
+                  {/* 确收采用后详情与目录照常重读；采用记录无票直读最新结果。 */}
                   {renderAdoption({
                     data,
                     onNavigate,
                     disabled: actions.blocked,
                     onAdopted: () => {
-                      TrialAdoptionHistoryState.restart(data.scenario_ref);
                       noteAdoption();
                       refresh();
                     },

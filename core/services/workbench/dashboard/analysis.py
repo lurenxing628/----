@@ -107,7 +107,7 @@ def read_dashboard_analysis(conn, plan_ref=None, *, query, as_of, binding=None):
             include_downtime_revisions=False,
         )
         if plan_ref is not None and (facts.plan is None or facts.plan["plan_ref"] != plan_ref):
-            raise WorkbenchCommandRejected("snapshot_stale", "原正式计划已变化或无法读取，未切换到其他计划。", 409)
+            raise WorkbenchCommandRejected("snapshot_stale", "正式计划已更新，请刷新页面查看最新分析。", 409)
         if query.section == "material":
             low, high = (query.number - 1) * query.size, query.number * query.size
             facts.load_pending_materials(facts.pending_batches()[low:high])

@@ -293,11 +293,11 @@ def _official(export):
     scope, topic, page, token = arguments(export)
     if topic != DEFAULT_REPORT_TOPIC:
         raise WorkbenchCommandRejected(
-            "invalid_input", "正式执行复盘只能按工序完成专题看，报表没有变化。请选择工序完成专题后重试。", 400
+            "invalid_input", "正式执行复盘只能按工序完成专题查看，请选择工序完成专题后重试。", 400
         )
     if export and request.args.get("format", "xlsx") != "xlsx":
         raise WorkbenchCommandRejected(
-            "invalid_input", "正式执行复盘只提供 XLSX，没有开始下载。需要 CSV 请用五个专题的范围导出。", 400
+            "invalid_input", "正式执行复盘只提供 XLSX 格式；需要 CSV 请用五个专题的范围导出。", 400
         )
     reader = WorkbenchReportFacts(g.db, current_app.logger)
     snap = DeferredReadSnapshot(token)
@@ -314,7 +314,7 @@ def _official(export):
     data, ordered, decision = report_export_cohort(facts, snap.as_of, topic, page, include_summary=False)
     if decision is None:
         raise WorkbenchCommandRejected(
-            "empty_export", "当前范围里没有可导出的正式工序，没有开始下载。请放宽筛选范围后重新点「导出 XLSX」。", 422
+            "empty_export", "当前范围里没有可导出的正式工序，请放宽筛选范围后重新点「导出 XLSX」。", 422
         )
     snapshot = snap.export_snapshot()
     selected = project_export_rows(ordered, facts["rows"])
@@ -360,7 +360,7 @@ def _catalog(kind, export=False):
         allowed.add("format")
     single_value_arguments(
         allowed,
-        message="这张报表不支持这些筛选条件，当前筛选没有变化；系统没有把计划完工日期当成统计范围。请刷新页面后重新选择。",
+        message="这张报表不支持这些筛选条件，请刷新页面后重新选择。",
     )
     scope = ReportCatalogScope(
         kind,
@@ -377,7 +377,7 @@ def _catalog(kind, export=False):
             raise WorkbenchCommandRejected("snapshot_required", messages.STALE, 400)
         format_name = request.args.get("format", "xlsx")
         if format_name not in ("csv", "xlsx"):
-            raise WorkbenchCommandRejected("invalid_input", "只能导出 CSV 或 XLSX，没有开始下载。请重新选择格式。", 400)
+            raise WorkbenchCommandRejected("invalid_input", "只能导出 CSV 或 XLSX，请重新选择格式。", 400)
     snap = DeferredReadSnapshot(token)
     reader = WorkbenchReportFacts(g.db, current_app.logger)
     facts = _cached_catalog_facts(reader, scope, snap)

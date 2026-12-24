@@ -1,4 +1,5 @@
 import React from './shared/runtime/react.js';
+import B from './BatchContract.js';
 import { Issues } from './ResourceControls.jsx';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
@@ -21,7 +22,7 @@ function Operation({ row }) {
   return (
     <>
       <div>
-        {row.label} · {WorkbenchTerms.operation_sources[row.source]}
+        {B.opTypeLabel(row)} · {WorkbenchTerms.operation_sources[row.source]}
       </div>
       {row.source === 'internal' ? (
         <div>
@@ -38,10 +39,15 @@ function Operation({ row }) {
           </div>
           {group && (
             <div>
-              外协段：工序 {group.start_sequence} 至 {group.end_sequence}
+              外协组：工序 {group.start_sequence} 至 {group.end_sequence}
             </div>
           )}
-          <div>供应商：{row.resources.supplier ? row.resources.supplier.label : '未填写'}</div>
+          <div>
+            供应商：
+            {row.resources.supplier
+              ? WorkbenchFormat.resourceLabel(row.resources.supplier.business_code, row.resources.supplier.label)
+              : '未填写'}
+          </div>
         </>
       )}
     </>
@@ -65,7 +71,12 @@ function After({ row }) {
   return <Operation row={row.after} />;
 }
 const resourceText = (assignment) =>
-  [assignment.machine && '设备 ' + assignment.machine.label, assignment.operator && '人员 ' + assignment.operator.label]
+  [
+    assignment.machine &&
+      '设备 ' + WorkbenchFormat.resourceLabel(assignment.machine.business_code, assignment.machine.label),
+    assignment.operator &&
+      '人员 ' + WorkbenchFormat.resourceLabel(assignment.operator.business_code, assignment.operator.label),
+  ]
     .filter(Boolean)
     .join('；');
 function SyncPreview({ preview, draft, active, stale, expired, loading, disabled, onSelect }) {
@@ -152,7 +163,7 @@ function SyncPreview({ preview, draft, active, stale, expired, loading, disabled
                 row.pending_sequences.length > 0 &&
                   WorkbenchTerms.sync_dispositions.pending + '：第 ' + row.pending_sequences.join('、') + ' 道',
                 row.merge_mode === 'merged'
-                  ? '整段只计算一次 ' + WorkbenchFormat.number(row.total_days, ENTERED_DAYS) + ' 天'
+                  ? '整组只计算一次 ' + WorkbenchFormat.number(row.total_days, ENTERED_DAYS) + ' 天'
                   : '按各工序周期分别计算',
               ]
                 .filter(Boolean)
@@ -161,7 +172,7 @@ function SyncPreview({ preview, draft, active, stale, expired, loading, disabled
           ))}
         </ul>
       ) : (
-        '无外协段'
+        '无外协组'
       );
   // 设备人员指定按后端给的去向分两类列出：确认后清除的，与要看这道选哪种才定的；两类都没有才说没有要清除的。
   const assignmentList = (title, rows) =>
@@ -281,15 +292,15 @@ function SyncPreview({ preview, draft, active, stale, expired, loading, disabled
         </section>
       )}
       {(segments.before.length > 0 || segments.after.length > 0) && (
-        <section aria-label="外协段更新前后对照">
-          <h3>外协段更新前后对照</h3>
+        <section aria-label="外协组更新前后对照">
+          <h3>外协组更新前后对照</h3>
           <div className="wb-table-frame">
             <table className="tbl wb-table">
-              <caption className="wb-visually-hidden">外协段更新前后对照</caption>
+              <caption className="wb-visually-hidden">外协组更新前后对照</caption>
               <thead>
                 <tr>
-                  <th scope="col">当前批次外协段</th>
-                  <th scope="col">更新后外协段</th>
+                  <th scope="col">当前批次外协组</th>
+                  <th scope="col">更新后外协组</th>
                 </tr>
               </thead>
               <tbody>

@@ -38,7 +38,7 @@ function periodsText(periods) {
 // 工作日却没有可排工时：全局日历和个人日历编辑这一天时按草稿实时显示，不拦保存。事实句与日历文件导入预检
 // （calendar_files/files.py 的 zero_hour_workday_note）相同，后半句的操作提示针对表单控件：只补时段、两项许可都不允许仍排不了产。
 const zeroHoursNote =
-  '这一天是工作日，但可排工时是 0，排产时一道工序也排不进来。要上班请填写工作时间，并把要排的类别设为允许；要休息请改选休息。';
+  '这一天是工作日，但可排工时是 0，排产时一道工序也排不进来。要设为工作日请填写工作时间，并把要排的类别设为允许；要休息请改选休息日。';
 // 一天草稿里的上班安排（工作时段与两项许可），全局与个人日历的草稿共用这一份。
 // 上班 / 休息来回切换只换 type，这份安排原样保留，含用户明确清空的空时段和手动改的许可。
 // 原本休息、自己没存工作时段的一天，先放默认工作时段，普通件和急件都可以，第一次改上班就用它；
@@ -98,8 +98,8 @@ function reconcile(local, beforeDay, afterDay) {
           ? [
               { key: 'periods', label: '工作时段', kind: 'periods' },
               { key: 'eff', label: '效率', kind: 'number' },
-              { key: 'allowNormal', label: '允许普通件', kind: 'exact' },
-              { key: 'allowUrgent', label: '允许急件', kind: 'exact' },
+              { key: 'allowNormal', label: '允许普通件排产', kind: 'exact' },
+              { key: 'allowUrgent', label: '允许急件排产', kind: 'exact' },
             ]
           : []),
         { key: 'note', label: '备注', kind: 'trim' },

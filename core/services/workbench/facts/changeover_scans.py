@@ -109,6 +109,8 @@ def _ends(previous: ChangeoverArrangement, current: ChangeoverArrangement) -> Di
         "machine_label": current.machine_label,
         "previous_operation_ref": previous.operation_ref,
         "next_operation_ref": current.operation_ref,
+        "previous_operation_label": previous.operation_label,
+        "next_operation_label": current.operation_label,
         "previous_row_ref": previous.row_ref,
         "next_row_ref": current.row_ref,
         "previous_segment_index": previous.segment_index,

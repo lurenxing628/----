@@ -25,10 +25,10 @@ def plan_reference(value):
 
 
 _LOCAL_TIME_PATTERN = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{6})?")
-_DEFAULT_FORMAT_MESSAGE = "时间格式不对，请按 2026-09-13T08:30:00 这样填写。"
+_DEFAULT_FORMAT_MESSAGE = "时间格式不对，请按 2026-09-13 08:30 这样填写。"
 _DEFAULT_NONEXISTENT_MESSAGE = "时间不存在，请核对日期和时分秒。"
-_DEFAULT_MISSING_MESSAGE = "起止时间必须同时提供；不提供时读取该计划的完整真实范围。"
-_DEFAULT_ORDER_MESSAGE = "时间范围必须起点早于终点。"
+_DEFAULT_MISSING_MESSAGE = "起止时间必须同时填写；留空时查看完整计划。"
+_DEFAULT_ORDER_MESSAGE = "开始时间必须早于结束时间。"
 
 
 def parse_local_time(

@@ -19,7 +19,7 @@ from data.repositories.workbench_supplier_state_repo import WorkbenchSupplierSta
 
 from .entities import require_new_resource_code
 from .file_input import admit_imported_relation
-from .projection import resource_action_policy, resource_state_referenced
+from .projection import referenced_delete_message, resource_action_policy, resource_state_referenced
 from .states import ResourceChange
 
 LAST_AVAILABLE_SUPPLIER_MESSAGE = "全厂至少要保留一家可用供应商，不能停用或删除最后一家可用供应商。"
@@ -80,7 +80,7 @@ class WorkbenchSupplierService:
     def prepare_delete(self, checked, preparation) -> ResourceChange:
         identity = preparation.identity("supplier", checked["identity"]["ref"])
         if resource_state_referenced("supplier", checked):
-            raise WorkbenchCommandRejected("constraint_conflict", "这家供应商还被工序或外协组使用，请先解除这些关联。")
+            raise WorkbenchCommandRejected("constraint_conflict", referenced_delete_message("supplier"))
         return _delete_change(identity)
 
     def action_policies(self, records) -> List[Tuple[List[str], Dict[str, bool], List[Dict[str, str]]]]:

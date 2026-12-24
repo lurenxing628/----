@@ -152,7 +152,7 @@ class WorkbenchTrialAdoptionService(AdoptionCommandHost):
     _blocked_error = TrialAdoptionBlocked
     _disabled_code = "scenario_adoption_not_connected"
     _outer_message = "Scenario adoption must own the outer transaction"
-    _busy_message = "正在排产，这次采用没有执行。请等排产结束后点「重新预检」，核对通过后再确认采用。"
+    _busy_message = "正在排产，请等排产结束后点「重新预检」，核对通过后再确认正式采用。"
 
     def preview(self, scenario_ref):
         self._outer()
@@ -240,13 +240,13 @@ def _load_draft_save_and_adopt(
         header = repo.draft_scalar_header(draft_ref)
         evaluated_at = clock()
         if header is None:
-            reject("entity_not_found", "未找到指定草稿，未改查其他草稿或最新计划。", 404)
+            reject("entity_not_found", "未找到该试调草稿，请刷新列表后重新选择。", 404)
         if expected_revision is not None and header["revision"] != expected_revision:
             raise WorkbenchCommandRejected("stale_write", messages.STALE)
         if header["status"] != "editing":
             if confirm_snapshot is not None:
                 raise WorkbenchCommandRejected("stale_write", messages.STALE)
-            raise TrialAdoptionBlocked("draft_closed", "该草稿已明确放弃，只能读取原记录。")
+            raise TrialAdoptionBlocked("draft_closed", "该草稿已放弃，只能查看不能修改。")
         admitted = admitted_draft_scalars(repo, draft_ref)
         snapshot = draft_write_snapshot(
             header,
@@ -350,7 +350,7 @@ class WorkbenchTrialSaveAndAdoptService(AdoptionCommandHost):
     _blocked_error = TrialAdoptionBlocked
     _disabled_code = "scenario_adoption_not_connected"
     _outer_message = "Scenario adoption must own the outer transaction"
-    _busy_message = "正在排产，这次保存并采用没有执行。请等排产结束后点「重新预检」，核对通过后再确认采用。"
+    _busy_message = "正在排产，请等排产结束后点「重新预检」，核对通过后再点「确认保存并采用」。"
 
     def preview_save_and_adopt(self, draft_ref, *, expected_revision: int):
         self._outer()

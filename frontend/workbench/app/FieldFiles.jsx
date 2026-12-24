@@ -1,6 +1,6 @@
 import React from './shared/runtime/react.js';
 import FieldAPI from './FieldAPI.js';
-import { Button, Modal, ErrorBox, Feedback, Conflicts } from './FieldControls.jsx';
+import { Button, CommandAction, Modal, ErrorBox, Feedback, Conflicts } from './FieldControls.jsx';
 import APSWorkbenchTransport from './shared/network/transport.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import { useSnapshotTicket } from './shared/session/query.js';
@@ -85,8 +85,8 @@ function FieldFiles({ scope, snapshot, onRefreshSnapshot, command, reload, onImp
   });
   const closeLocked = activeBusy || command.busy || settlement.loading;
 
-  // 结果未知时按冻结原键重放；否则只能确认当前已发布、未过期且可确认的预检。预检撤下后重放入口在 Feedback（不依赖预检）。
-  const confirmable = !locked && (command.unconfirmed || (preview !== null && preview.can_confirm && !expired));
+  // 只能确认当前已发布、未过期且可确认的预检；结果未知时由页脚 CommandAction 按冻结原键重放。
+  const confirmable = !editLocked && preview !== null && preview.can_confirm && !expired;
   // 确认被判过期说明现场记录已变：下载模板或导出前先续读页面快照。
   React.useEffect(() => {
     if (command.stale) ticket.markStale();
@@ -135,10 +135,6 @@ function FieldFiles({ scope, snapshot, onRefreshSnapshot, command, reload, onImp
   }
   function confirm() {
     if (!confirmable) return;
-    if (command.unconfirmed) {
-      replayImport();
-      return;
-    }
     if (checkExpired()) return;
     setError(null);
     transfer.clear();
@@ -187,8 +183,8 @@ function FieldFiles({ scope, snapshot, onRefreshSnapshot, command, reload, onImp
         : preview.summary.rejected > 0
           ? {
               subtitle: '存在未通过检查的行',
-              status: '预检未通过，未写入任何报工。',
-              reason: '文件存在未通过检查的行，未写入任何报工。',
+              status: '预检未通过，请按问题清单修正后重新上传。',
+              reason: '文件存在未通过检查的行，请修正后重新预检。',
             }
           : {
               subtitle: '没有可导入的实际记录',
@@ -220,16 +216,20 @@ function FieldFiles({ scope, snapshot, onRefreshSnapshot, command, reload, onImp
               {done ? '关闭' : '取消'}
             </Button>
             {!preview && !done && previewButton}
-            {preview && !done && (
-              <Button
-                transfer="import"
-                className="btn primary"
-                disabled={!confirmable}
-                reason={command.unconfirmed ? '' : previewState.reason}
-                onClick={confirm}
-              >
-                确认导入
-              </Button>
+            {!done && (
+              <CommandAction pending={command.unconfirmed} busy={command.busy} locked={locked} onReplay={replayImport}>
+                {preview && (
+                  <Button
+                    transfer="import"
+                    className="btn primary"
+                    disabled={!confirmable}
+                    reason={previewState.reason}
+                    onClick={confirm}
+                  >
+                    确认导入
+                  </Button>
+                )}
+              </CommandAction>
             )}
           </>
         }
@@ -237,7 +237,7 @@ function FieldFiles({ scope, snapshot, onRefreshSnapshot, command, reload, onImp
         <div className="modal-b scroll rm-body">
           <ImportTemplateRow
             title="分次报工模板（.xlsx）"
-            subtitle="末尾附只读计划设备/人员参考列，空白新行实际资源列留空；旧版 14 列可直接回导"
+            subtitle="末尾附只读计划设备/人员参考列，空白新行实际资源列留空"
             disabled={locked}
             onDownload={() => run('template')}
             extraActions={
@@ -338,7 +338,7 @@ function FieldFiles({ scope, snapshot, onRefreshSnapshot, command, reload, onImp
           )}
           {done && <SavedResult settlement={settlement} subject="现场记录" />}
           <ErrorBox error={error || transfer.error || previewSession.error || sheet.error} />
-          <Feedback command={command.unconfirmed ? { ...command, replay: replayImport } : command} />
+          <Feedback command={command} />
         </div>
       </Modal>
     </div>

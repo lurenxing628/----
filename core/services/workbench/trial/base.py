@@ -88,7 +88,7 @@ def _uncovered_issues(origin):
     batch_ids = sorted({origin.unarranged[ref]["batch"]["batch_id"] for ref in origin.uncovered_refs})
     return [
         dict(
-            issue("trial_base_incomplete", "候选方案没有覆盖排产时的全部工序，没排上的工序也照样列出。"),
+            issue("trial_base_incomplete", "候选方案未包含排产时的全部工序，未安排工序已一并列出。"),
             batch_id=batch_id,
         )
         for batch_id in batch_ids
@@ -394,9 +394,9 @@ def prepare_base(facts: LivePreflightFacts, intent, *, root, latest: Mapping[str
             )
         )
     if not rows:
-        reject("trial_base_empty", "基础方案没有真实任务行，未从摘要重造任务。")
+        reject("trial_base_empty", "来源方案没有可试调的工序。")
     if len(rows) > MAX_WINDOW_OPERATIONS:
-        reject("query_too_large", f"完整基础范围超过{MAX_WINDOW_OPERATIONS}条，未按可见范围截断。", 413)
+        reject("query_too_large", f"来源方案工序超过 {MAX_WINDOW_OPERATIONS} 道上限，请缩小排产范围。", 413)
     origin = TrialOrigin(rows, capture=capture, source=source)
     live = project_live(
         read_live_context(facts, origin, baseline=official_baseline(capture), evaluated_at=evaluated_at)

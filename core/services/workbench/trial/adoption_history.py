@@ -32,7 +32,7 @@ class WorkbenchTrialAdoptionHistoryService:
     def read(self, scenario_ref, *, status, page, size, bind_snapshot):
         scope = history_scope(scenario_ref, status, size)
         if type(page) is not int or not 1 <= page <= 100000:
-            reject("invalid_input", "页码必须是 1 至 100000 的整数。", 400)
+            reject("invalid_input", "页码填写有误，请回到第 1 页重新查询。", 400)
         with candidate_read_snapshot(self.conn):
             return self._read(scope, page, bind_snapshot=bind_snapshot)
 

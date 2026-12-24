@@ -3,7 +3,7 @@
 from datetime import datetime
 from decimal import Decimal
 from fractions import Fraction
-from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple, Union
 
 from core.models.content import content_text
 from core.models.duration import HOUR_US
@@ -37,25 +37,6 @@ class ExcludedSample(NamedTuple):
 
 
 SampleOutcome = Union[EligibleSample, ExcludedSample]
-
-
-class ExportSampleEvidence(NamedTuple):
-    """Narrowly read evidence for one selected export sample."""
-
-    completed_quantity: int
-    confirmed_finish: str
-    lineage: CalibrationLineage
-    operation_source: str
-
-
-class SelectedExportEvidence(NamedTuple):
-    """Selected samples' evidence and active report versions read in one export follow-up snapshot."""
-
-    samples_by_ref: Dict[str, ExportSampleEvidence]
-    revision_refs_by_sample: Dict[str, List[str]]
-
-
-EMPTY_SELECTED_EXPORT_EVIDENCE = SelectedExportEvidence({}, {})
 
 
 def _round_thousandths(value: Fraction) -> int:
@@ -109,7 +90,7 @@ def _processing_reasons(
         reasons.append(issue("production_reports_missing", "尚无逐次报工记录，暂不能计算单件工时。"))
     elif total_hours is None and hours_applicable:
         # 外协报工不填有效工时，不算“未填写”；外协样本另按加工依据未确认剔除（``_lineage_reasons``）。
-        reasons.append(issue("processing_hours_unknown", "部分报工未填写有效加工工时。"))
+        reasons.append(issue("processing_hours_unknown", "部分报工未填写有效工时。"))
     if unknown_record_count:
         reasons.append(issue("quantity_unknown", "至少有一次报工的数量暂无数据。"))
     exact_ratio = (
@@ -141,7 +122,7 @@ def _execution_reasons(
     elif confirmed_finish_dt > as_of:
         reasons.append(issue("outside_as_of", "完工时间晚于这次读取的时间。"))
     if has_effective_pause:
-        reasons.append(issue("operation_paused", "这道工序发生过暂停让机，不计入单件工时校准。"))
+        reasons.append(issue("operation_paused", "这道工序发生过暂停，不计入单件工时校准。"))
     return reasons
 
 
@@ -314,47 +295,6 @@ def review_state_sample(
         outcome = EligibleSample(ref, confirmed_finish, exact_ratio)
     template_ref = lineage.template_operation_ref if lineage is not None else None
     return outcome, template_ref, confirmed_finish_dt
-
-
-def populate_selected_revisions(
-    rows: Sequence[Any],
-    evidence: SelectedExportEvidence,
-    *,
-    snapshot: Mapping[str, str],
-) -> List[Dict[str, Any]]:
-    """Populate template_snapshot and sample_revisions for exported suggestion rows from narrowly read evidence."""
-    hydrated: List[Dict[str, Any]] = []
-    for row in rows:
-        revisions = []
-        for sample_ref in row.sample_refs:
-            sample = evidence.samples_by_ref[sample_ref]
-            revision_refs = evidence.revision_refs_by_sample[sample_ref]
-            state = sample_revision_state(
-                operation_ref=sample_ref,
-                report_revision_refs=revision_refs,
-                data_gaps=[],
-                quantity=sample.completed_quantity,
-                finish=sample.confirmed_finish,
-                lineage=sample.lineage,
-                operation_source=sample.operation_source,
-            )
-            revisions.append(
-                {
-                    "sample_ref": sample_ref,
-                    "sample_revision": content_text(state),
-                    "template_revision": sample.lineage.template_revision,
-                    "report_revision_refs": revision_refs,
-                }
-            )
-        hydrated.append(
-            row.to_export_dict(
-                template_snapshot=template_snapshot_text(row.template_operation_ref, row.template_revision),
-                sample_revisions=revisions,
-                snapshot=snapshot,
-                generated_at=snapshot["as_of"],
-            )
-        )
-    return hydrated
 
 
 def review_sample(

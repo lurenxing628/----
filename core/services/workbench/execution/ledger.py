@@ -22,16 +22,28 @@ def resource_collections(rows):
     }
 
 
-def _effective_resource_refs(facts):
-    """Every machine and operator the loaded effective reports record, as ``project_loaded_operation`` gives
-    them to its reports: a fully read report's latest revision values, an active row's own columns."""
+def _effective_resource_refs(facts, *, include_history: bool):
+    """Every machine and operator the loaded effective reports record.
+
+    When ``include_history`` is False, reads each effective report's latest values (fully read latest revision or active
+    row). When True, also includes every revision in each effective report's correction history so exports can resolve
+    historical machine/operator business codes in the same read snapshot without N+1 queries."""
     voids = facts["voids"]
-    values = [
-        history[-1]["values"]
-        for group in facts["reports"].values()
-        for report_ref, history in group.items()
-        if report_ref not in voids
-    ]
+    if include_history:
+        values = [
+            entry["values"]
+            for group in facts["reports"].values()
+            for report_ref, history in group.items()
+            if report_ref not in voids
+            for entry in history
+        ]
+    else:
+        values = [
+            history[-1]["values"]
+            for group in facts["reports"].values()
+            for report_ref, history in group.items()
+            if report_ref not in voids
+        ]
     values.extend(row for rows in facts["active_reports"].values() for row in rows)
     return {value[key] for value in values for key in ("actual_machine_ref", "actual_operator_ref") if value[key]}
 
@@ -101,5 +113,5 @@ class ExecutionLedgerService(ExecutionLedgerReader):
             include_history=include_history,
             event_limit=event_limit,
         )
-        refs = _effective_resource_refs(facts)
+        refs = _effective_resource_refs(facts, include_history=include_history)
         return LedgerWindow(facts, include_history, self.resources(scope, refs))

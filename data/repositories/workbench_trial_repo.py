@@ -11,7 +11,14 @@ from core.shared.refs import new_ref
 
 
 def _public_arrangement(value):
-    return {key: value[key] for key in ("machine_ref", "operator_ref", "start", "end")}
+    return {
+        "machine_ref": value["machine_ref"],
+        "machine_code": value["machine_id"],
+        "operator_ref": value["operator_ref"],
+        "operator_code": value["operator_id"],
+        "start": value["start"],
+        "end": value["end"],
+    }
 
 
 @dataclass(frozen=True)

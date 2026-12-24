@@ -17,8 +17,8 @@ function ErrorBox({ error }) {
   if (!error) return null;
   return (
     <>
-      {error.code === 'snapshot_stale' && <strong>历史资料已更新。</strong>}
-      <WorkbenchError error={error} fallback="历史资料读取失败，请重新查询。" />
+      {error.code === 'snapshot_stale' && <strong>历史记录已更新。</strong>}
+      <WorkbenchError error={error} fallback="历史记录读取失败，请重试。" />
     </>
   );
 }
@@ -62,7 +62,7 @@ function Filters({ query, busy, onApply }) {
         <label>
           来源
           <select
-            aria-label="历史时间线"
+            aria-label="历史记录来源"
             value={query.timeline}
             aria-disabled={busy || undefined}
             onChange={(event) => {
@@ -104,7 +104,7 @@ function Filters({ query, busy, onApply }) {
         <label>
           状态
           <select
-            aria-label="历史条目状态"
+            aria-label="历史记录状态"
             value={draft.state}
             disabled={busy}
             onChange={(event) => set({ state: event.target.value })}
@@ -181,7 +181,7 @@ function MetricControls({ query, definitions, metricKey, page, busy, onMetric, o
         <label className="dh-chart-metric">
           指标{' '}
           <select
-            aria-label="历史趋势指标"
+            aria-label="历史走势指标"
             value={metricKey}
             aria-disabled={busy || undefined}
             onChange={(event) => {
@@ -233,7 +233,7 @@ function MetricControls({ query, definitions, metricKey, page, busy, onMetric, o
             <label>
               统计时段
               <select
-                aria-label="历史资源统计窗口"
+                aria-label="资源统计时段方式"
                 value={draft.range_start !== null ? 'absolute' : 'fixed_days'}
                 disabled={busy}
                 onChange={(event) =>
@@ -246,8 +246,8 @@ function MetricControls({ query, definitions, metricKey, page, busy, onMetric, o
                   }))
                 }
               >
-                <option value="fixed_days">各次排产起点后 {draft.resource_window_days} 天</option>
-                <option value="absolute">相同日期</option>
+                <option value="fixed_days">各次排产开始后 {draft.resource_window_days} 天</option>
+                <option value="absolute">统一统计时段</option>
               </select>
             </label>
             {draft.range_start === null ? (
@@ -255,7 +255,7 @@ function MetricControls({ query, definitions, metricKey, page, busy, onMetric, o
                 天数
                 <input
                   type="number"
-                  aria-label="历史资源窗口天数"
+                  aria-label="统计天数"
                   min="1"
                   max="366"
                   step="1"
@@ -273,7 +273,7 @@ function MetricControls({ query, definitions, metricKey, page, busy, onMetric, o
                   <input
                     type="text"
                     data-picker-type="factory-local"
-                    aria-label="历史资源共同窗口开始"
+                    aria-label="统一统计时段开始"
                     value={draft.range_start}
                     disabled={busy}
                     onChange={(event) => setDraft((old) => ({ ...old, range_start: event.target.value }))}
@@ -284,7 +284,7 @@ function MetricControls({ query, definitions, metricKey, page, busy, onMetric, o
                   <input
                     type="text"
                     data-picker-type="factory-local"
-                    aria-label="历史资源共同窗口结束"
+                    aria-label="统一统计时段结束"
                     value={draft.range_end}
                     disabled={busy}
                     onChange={(event) => setDraft((old) => ({ ...old, range_end: event.target.value }))}
@@ -337,11 +337,11 @@ function Table({ data, metricKey, selectedEntryRef, onSelect, onReference, busy 
       aria-busy={busy}
     >
       <table className="wb-table" aria-label="历史走势数值表">
-        <caption className="wb-visually-hidden">与当前页历史趋势图同源的原始数值</caption>
+        <caption className="wb-visually-hidden">与当前页历史走势图同源的数值</caption>
         <thead>
           <tr>
             <th scope="col" className="wb-col-key">
-              发生时间 / 条目
+              发生时间 / 记录
             </th>
             <th scope="col">来源与状态</th>
             <th scope="col">业务范围</th>
@@ -357,7 +357,7 @@ function Table({ data, metricKey, selectedEntryRef, onSelect, onReference, busy 
               </th>
             ))}
             <th scope="col" className="wb-col-actions">
-              对照
+              对比
             </th>
           </tr>
         </thead>
@@ -393,8 +393,8 @@ function Table({ data, metricKey, selectedEntryRef, onSelect, onReference, busy 
                 <small>{A.stateLabel(entry.state)}</small>
               </td>
               <td>
-                {F.number(entry.scope.batch_count, { digits: 0 })} 批 /{' '}
-                {F.number(entry.scope.operation_count, { digits: 0 })} 道
+                {F.number(entry.scope.batch_count, { digits: 0 })} 批 ·{' '}
+                {F.number(entry.scope.operation_count, { digits: 0 })} 道工序
                 {marked.includes(entry.entry_ref) && <small className="dh-range-change">统计范围有变化</small>}
               </td>
               {definitions.map((definition) => {
@@ -410,9 +410,15 @@ function Table({ data, metricKey, selectedEntryRef, onSelect, onReference, busy 
                   >
                     {A.metricText(metric, definition)}
                     {metric.value === null && metric.known_count > 0 && metric.known_subtotal !== null && (
-                      <small>已知小计 {A.numberText(metric.known_subtotal, metric.unit, definition.precision)}</small>
+                      <small>
+                        已统计部分：{A.numberText(metric.known_subtotal, metric.unit, definition.precision)}
+                      </small>
                     )}
-                    {metric.unknown_count > 0 && <small>{metric.unknown_count} 项待确认</small>}
+                    {metric.unknown_count > 0 && (
+                      <small>
+                        {metric.unknown_count} {WorkbenchTerms.member_units[metric.member_unit]}待确认
+                      </small>
+                    )}
                   </td>
                 );
               })}
@@ -421,17 +427,19 @@ function Table({ data, metricKey, selectedEntryRef, onSelect, onReference, busy 
                   <>
                     <C.Button
                       disabled={busy}
-                      aria-label={'将 ' + entry.label + ' 用作对照'}
-                      title={entry.source_kind === 'candidate_adoption' ? '对照其来源排产：' + entry.label : undefined}
+                      aria-label={'将 ' + entry.label + ' 设为对比基准'}
+                      title={
+                        entry.source_kind === 'candidate_adoption' ? '按原排产设为对比基准：' + entry.label : undefined
+                      }
                       onClick={() => onReference(entry)}
                     >
                       {data.selection.reference && data.selection.reference.identity.run_ref === entry.identity.run_ref
-                        ? '当前对照'
-                        : '用作对照'}
+                        ? '当前对比基准'
+                        : '设为对比基准'}
                     </C.Button>
                     {entry.source_kind === 'candidate_adoption' && (
                       <small>
-                        对照其来源排产
+                        按原排产对比
                         {data.selection.reference &&
                         data.selection.reference.identity.run_ref === entry.identity.run_ref
                           ? '：' + data.selection.reference.label
@@ -440,7 +448,7 @@ function Table({ data, metricKey, selectedEntryRef, onSelect, onReference, busy 
                     )}
                   </>
                 ) : (
-                  <span className="dh-muted">试调来源</span>
+                  <span className="dh-muted">试调方案不可作对比基准</span>
                 )}
               </td>
             </tr>
@@ -499,7 +507,7 @@ function Export({ result, query, busy: reading, onRefresh }) {
                     onRefresh();
                   }}
                 >
-                  刷新后重新核对
+                  刷新数据
                 </C.Button>
               )}
               <C.Button
@@ -507,7 +515,7 @@ function Export({ result, query, busy: reading, onRefresh }) {
                 className="btn primary"
                 busy={exported.busy}
                 disabled={stale}
-                reason={stale ? '历史数据已更新，请先刷新后重新核对导出条数。' : ''}
+                reason={stale ? '数据已更新，请先刷新后再导出。' : ''}
                 onClick={save}
               >
                 下载 {format.toUpperCase()}
@@ -539,14 +547,14 @@ function Export({ result, query, busy: reading, onRefresh }) {
                 disabled={exported.busy || stale}
                 onChange={(event) => setSection(event.target.value)}
               >
-                <option value="entries">当前筛选的全部历史条目</option>
-                <option value="conditions">选中条目与基准的生产条件</option>
-                <option value="configurations">选中条目与基准的算法配置</option>
-                {format === 'xlsx' && <option value="all">全部分区及指标口径、范围和缺项</option>}
+                <option value="entries">当前筛选的全部历史记录</option>
+                <option value="conditions">当前记录与对比基准的生产条件</option>
+                <option value="configurations">当前记录与对比基准的排产算法设置</option>
+                {format === 'xlsx' && <option value="all">全部内容（含记录、条件、设置及说明）</option>}
               </select>
             </label>
             <p>
-              条目文件包含当前筛选的全部页面；记录含指标值、范围引用和指标覆盖引用，永久编号按明细行完整保留。生产条件与算法配置对应当前选中条目和明确基准。
+              导出包含当前筛选下的全部记录（含成员明细，不只当前页）。生产条件与排产算法设置仅导出当前正在对比的两条记录。
             </p>
             <ErrorBox error={exported.error} />
           </div>
@@ -784,12 +792,16 @@ function Session({ start, pageContext, navigation, onNavigate, renderTopics }) {
               kind={displayData.totals[displayData.filters.timeline] === 0 ? 'empty' : 'filtered'}
               title={
                 displayData.totals[displayData.filters.timeline] === 0
-                  ? '这条时间线尚无记录'
+                  ? '暂无历史记录'
                   : displayData.page.total === 0
-                    ? '当前筛选没有历史条目'
-                    : '当前页没有历史条目'
+                    ? '当前筛选没有匹配记录'
+                    : '当前页没有记录'
               }
-              hint="历史走势读取已经保存的来源。"
+              hint={
+                displayData.totals[displayData.filters.timeline] === 0
+                  ? '完成排产或采用正式计划后，记录会自动显示在这里。'
+                  : '请放宽日期或状态筛选后重试。'
+              }
               action={
                 displayData.page.total > 0 ? (
                   <C.Button disabled={locked} onClick={() => change({ page: 1 }, true)}>
@@ -827,15 +839,13 @@ function Session({ start, pageContext, navigation, onNavigate, renderTopics }) {
             />
           </>
         )}
-        {read.loading && !displayData && (
-          <EmptyState kind="loading" title="正在读取历史走势" hint="正在读取保存的历史记录。" />
-        )}
+        {read.loading && !displayData && <EmptyState kind="loading" title="正在加载历史走势…" />}
         <div className="dh-page">
           <Pager
             page={displayData ? displayData.page : { number: query.page, size: query.size }}
             sizes={[20, 50]}
             unit="条"
-            label="历史条目"
+            label="历史记录"
             sizeLabel="历史每页条数"
             busy={locked}
             onPage={(number) => change({ page: number }, true)}

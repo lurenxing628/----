@@ -17,7 +17,7 @@ function accept(context) {
     (C.own(context, 'resource_kind') && !['machine', 'operator'].includes(context.resource_kind)) ||
     (C.own(context, 'resource_ref') && !ref48(context.resource_ref))
   )
-    throw failure('打开计划的定位信息无效，没有改选其他计划或工序。请从来源页面重新打开。');
+    throw failure('打开计划的定位信息无效，请从来源页面重新打开。');
   return context;
 }
 const APSPlanNavigation = { accept };

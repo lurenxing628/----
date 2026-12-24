@@ -36,7 +36,7 @@ function savedView(value) {
     Number.isFinite(value.zoom) &&
     value.zoom >= 1 &&
     value.zoom <= 1024;
-  if (!valid) throw failure('现场实际甘特的查看状态无效，没有改选其他工序。');
+  if (!valid) throw failure('现场实际甘特的查看状态无效，请重新打开。');
   const v = value.view;
   // “剩余安排预计晚完成”筛选已随剩余安排退役：浏览器里记住的旧查看状态按全部工序恢复，不让旧状态卡住首屏；其他未知筛选照常拒绝。
   const late = v.late === 'forecastLate' ? 'all' : v.late;
@@ -56,7 +56,7 @@ function savedView(value) {
     !Number.isFinite(value.position.top) ||
     value.position.top < 0
   )
-    throw failure('现场实际甘特的查看状态无效，没有改选其他工序。');
+    throw failure('现场实际甘特的查看状态无效，请重新打开。');
   return late === v.late && feedback === v.feedback ? value : { ...value, view: { ...v, late, feedback } };
 }
 // 顶层键集与 return_to 已由 WorkbenchNavigation.admit 按受控导航声明准入；查看范围只在 scope 里，这里核对范围与定位取值。
@@ -84,12 +84,12 @@ function initial(context) {
   ];
   let issue = Object.keys(input).some((key) => !allowed.includes(key)) ? '查询条件无效，请清除筛选后重试。' : null;
   if (input.baseline_ref && input.baseline_ref !== (context.plan_ref || input.plan_ref))
-    issue = '现场实际甘特以所选计划为对比基准，没有换成另一个计划版本。';
+    issue = '现场实际甘特以所选计划为对比基准，请核对计划版本。';
   if (input.query !== undefined && (typeof input.query !== 'string' || input.query.length > 200))
     issue = '来源搜索条件无效。';
   if (taskRef !== undefined && taskRef !== null && !ref48(taskRef)) issue = '来源任务编号无效，请从来源页面重新打开。';
   if (context.report_ref !== undefined && !ref48(context.report_ref))
-    issue = '来源报工编号无效，请从现场记录重新打开。';
+    issue = '来源报工单号无效，请从现场记录重新打开。';
   if (context.report_ref !== undefined && !ref48(taskRef)) issue = '报工关联的任务资料缺失，请刷新后重选。';
   for (const key of [
     'plan_ref',
@@ -756,7 +756,7 @@ function Content({ onNavigate, initialContext }) {
         const reportRef = part ? part.report_ref : node.entry_report_ref;
         const reportFact = fact.reportIndex.get(reportRef);
         if (!reportFact) {
-          setLocateNotice('关键链对应的冻结报工已作废或不在当前报工记录中，无法定位到该段报工。');
+          setLocateNotice('关键链对应的历史报工已撤销或不在当前记录中，无法定位到该段报工。');
           return;
         }
         if (!reportFact.mark) {
@@ -772,11 +772,11 @@ function Content({ onNavigate, initialContext }) {
         laneId = M.partLane(part, view.mode, node.batch_id, M.isExternal(fact.item));
         const targetGroup = grouped.groups.find((g) => g.id === laneId);
         if (!targetGroup || !targetGroup.members.has(taskRef)) {
-          setLocateNotice('关键链对应的本版预约泳道在当前甘特中无对应记录，无法定位。');
+          setLocateNotice('关键链对应的计划安排在当前甘特中无对应记录，无法定位。');
           return;
         }
       } else if (node && node.basis_kind === 'group_actual_derived') {
-        setLocateNotice('合并外协派生工序在当前甘特无对应可定位的关键链端点，无法定位。');
+        setLocateNotice('合并外协工序在当前甘特中无对应可定位的记录，无法定位。');
         return;
       }
     }
@@ -1122,7 +1122,11 @@ function Content({ onNavigate, initialContext }) {
           <div className="fg-heading-meta">
             <span className="fg-muted wb-page-context">
               {result
-                ? data.plan.display_name + ' · ' + WorkbenchTerms.data_as_of(M.time(result.meta.as_of))
+                ? (Number.isSafeInteger(data.plan.version)
+                    ? '正式计划第 ' + data.plan.version + ' 版'
+                    : data.plan.display_name) +
+                  ' · ' +
+                  WorkbenchTerms.data_as_of(M.time(result.meta.as_of))
                 : loading
                   ? '正在读取计划与现场记录'
                   : '计划与现场记录'}
@@ -1131,13 +1135,13 @@ function Content({ onNavigate, initialContext }) {
               <>
                 {' '}
                 <span className="fg-muted" data-actual-plan-status="historical">
-                  {'历史版本' + (Number.isSafeInteger(plan.version) ? ' v' + plan.version : '')}
+                  {'历史版本' + (Number.isSafeInteger(plan.version) ? ' 第 ' + plan.version + ' 版' : '')}
                 </span>
               </>
             )}
           </div>
           <small className="fg-muted">
-            计划条按原计划安排对照报工，工序路线与关键链对应当前所选正式版本的保存排程时刻。
+            计划条按原计划安排对照报工，工序路线与关键链对应当前所选正式计划的保存排程时刻。
           </small>
         </div>
         <div className="wb-actions">
@@ -1281,7 +1285,7 @@ function Content({ onNavigate, initialContext }) {
                 )}
                 {view.report && selected && !report && (
                   <div role="alert" className="fg-note">
-                    原报工记录不在所选工序中，未改指其他记录。
+                    原报工记录不在所选工序中。
                   </div>
                 )}
                 <div
@@ -1528,7 +1532,7 @@ function Content({ onNavigate, initialContext }) {
               道匹配工序及其逐次报工，不受滚动、折叠和详情开关影响。
             </p>
             <p>
-              本地搜索：{view.query.trim() || '无'}；{WorkbenchTerms.overdue}：{M.lateLabels[view.late]}
+              搜索：{view.query.trim() || '无'}；{WorkbenchTerms.overdue}：{M.lateLabels[view.late]}
               {view.feedback !== 'all' ? '；报工状态：' + M.feedbackLabels[view.feedback] : ''}；仅选中：
               {view.onlySelected ? '是' : '否'}。
             </p>

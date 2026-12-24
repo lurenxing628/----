@@ -4,7 +4,7 @@ import APSProcessAPI from './ProcessAPI.js';
 import { useSnapshotTicket } from './shared/session/query.js';
 import { useGuardedRun, usePublishedPreview } from './shared/session/preview-session.js';
 import { useWriteExpiry } from './shared/session/write-basis.js';
-import { Button, Modal, ErrorBox, Issues } from './ResourceControls.jsx';
+import { Button, CommandAction, Modal, ErrorBox, Issues } from './ResourceControls.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import ProcessActionPreview from './ProcessActionPreview.jsx';
@@ -41,7 +41,7 @@ function ProcessCollectionActions({ request, command, basis, onClose, onCommitte
   // “已核对全部明细”只属于勾选时的那份预检：预检撤下或换新，勾选随之失效。
   const ack = result !== null && ackedPreview === result;
   // 保存成功后父列表随即重读，现值会暂空；回执窗不再核对，也不读现值。
-  const review = create && !done && basis.current !== base;
+  const review = create && !done && basis.current !== null && basis.current !== base;
   // 离开提醒（R13）：新增看已填的字段；删除窗没有可填写的内容，只读的删除预检和它上面的核对勾选都不算草稿。
   // 两者都守提交在途与结果未决。
   const dirty =
@@ -66,8 +66,8 @@ function ProcessCollectionActions({ request, command, basis, onClose, onCommitte
   );
   const guardMessage = command.unconfirmed
     ? create
-      ? '上次新增零件的提交结果尚未确认，可能已生效；离开将放弃原提交编号，请先刷新列表核对。'
-      : '上次删除提交结果尚未确认，删除可能已生效；离开将放弃原提交编号，请先刷新列表核对。'
+      ? '上次新增零件操作尚未收到结果，可能已生效；离开将无法核对本次结果，请先点「重试并核对结果」或刷新列表核对。'
+      : '上次删除操作尚未收到结果，删除可能已生效；离开将无法核对本次结果，请先点「重试并核对结果」或刷新列表核对。'
     : create
       ? '新增零件的图号、名称或路线填写尚未保存，离开会丢弃当前内容。'
       : '批量删除正在提交，结果尚未确认；离开将放弃本次结果核对。';
@@ -131,7 +131,15 @@ function ProcessCollectionActions({ request, command, basis, onClose, onCommitte
       }
     }
   }
-  let reason = create ? A.createReason(base.data.create_context) : A.blocked(result);
+  const showRefresh =
+    create &&
+    !done &&
+    (reread.loading ||
+      basis.loadFailed ||
+      (review
+        ? !basis.usable(basis.current.data.create_context.write_token)
+        : !basis.usable(base.data.create_context.write_token) || command.stale));
+  let reason = create ? '' : A.blocked(result);
   if (!create && !reason && expired) reason = '预检已过期，请重新预检。';
   if (!create && !reason && !ack) reason = '请先核对并勾选完整删除范围。';
   if (create && !basis.usable(base.data.create_context.write_token)) reason = '本次未保存，请刷新资料后再试。';
@@ -150,11 +158,7 @@ function ProcessCollectionActions({ request, command, basis, onClose, onCommitte
   }
   function confirm(event) {
     if (event) event.preventDefault();
-    if (locked || done || preview.loading) return;
-    if (command.unconfirmed) {
-      replay();
-      return;
-    }
+    if (command.unconfirmed || locked || done || preview.loading) return;
     if (reason || (!create && checkExpired())) return;
     setError(null);
     preview.clearError();
@@ -186,18 +190,27 @@ function ProcessCollectionActions({ request, command, basis, onClose, onCommitte
                 {result || preview.error || command.phase === 'rejected' ? '重新预检' : '检查删除范围'}
               </Button>
             )}
-            {!done && (create || data) && (
-              <Button
-                icon={create ? 'plus' : 'trash-2'}
-                className={'btn ' + (create ? 'primary' : 'danger')}
-                disabled={locked || preview.loading}
-                reason={command.unconfirmed ? '' : reason}
-                type={create ? 'submit' : 'button'}
-                form={create ? formId : undefined}
-                onClick={create ? undefined : confirm}
+            {!done && (
+              <CommandAction
+                pending={command.unconfirmed}
+                busy={command.busy}
+                locked={locked || preview.loading}
+                onReplay={replay}
               >
-                {create ? '保存零件' : '确认删除'}
-              </Button>
+                {(create || data) && (
+                  <Button
+                    icon={create ? 'plus' : 'trash-2'}
+                    className={'btn ' + (create ? 'primary' : 'danger')}
+                    disabled={locked || preview.loading}
+                    reason={reason}
+                    type={create ? 'submit' : 'button'}
+                    form={create ? formId : undefined}
+                    onClick={create ? undefined : confirm}
+                  >
+                    {create ? '保存零件' : '确认删除'}
+                  </Button>
+                )}
+              </CommandAction>
             )}
             {done && create && (
               <Button icon="arrow-right" className="btn primary" busy={opening} disabled={locked} onClick={openCreated}>
@@ -242,9 +255,11 @@ function ProcessCollectionActions({ request, command, basis, onClose, onCommitte
           {create && !done && (
             <>
               <p>新增后，可打开工艺详情补齐路线、归属和工时。</p>
-              <Button icon="refresh-cw" disabled={locked} onClick={readCurrent}>
-                {WorkbenchTerms.refresh_latest}
-              </Button>
+              {showRefresh && (
+                <Button icon="refresh-cw" disabled={locked} onClick={readCurrent}>
+                  {WorkbenchTerms.refresh_latest}
+                </Button>
+              )}
             </>
           )}
           {review && (
@@ -263,10 +278,10 @@ function ProcessCollectionActions({ request, command, basis, onClose, onCommitte
           {!create && (
             <p>
               本次选中 {request.refs.length}{' '}
-              个零件，包含其他页的选择；已被批次使用的零件不能删除。有一项不能删，本次就一项也不删。
+              个零件（含其他页已选）；已被批次使用的零件不能删除。有一项不能删，本次就一项也不删。
             </p>
           )}
-          {preview.loading && <p role="status">正在检查完整删除范围，尚未删除…</p>}
+          {preview.loading && <p role="status">正在检查删除范围…</p>}
           <ErrorBox error={error} />
           <ErrorBox error={preview.error} />
           <Issues issues={(result && result.warnings) || []} />
@@ -287,7 +302,7 @@ function ProcessCollectionActions({ request, command, basis, onClose, onCommitte
               )}
             </>
           )}
-          <Feedback command={command} onReplay={replay} />
+          <Feedback command={command} />
           {done && (
             <p role="status">
               {create

@@ -80,9 +80,7 @@ def _upload():
             "物料导入只支持 CSV 或 XLSX，并且按物料编号增量更新；物料没有改动。请换用正确的文件后点「开始预检」。",
             400,
         )
-    content = read_upload_file(
-        "文件超过本机允许的大小，一行都没有导入，也没有只导入前半部分。请缩小文件后重新点「开始预检」。"
-    )
+    content = read_upload_file("文件超过允许的大小，请缩小文件后重新点「开始预检」。")
     return content, file_format, mode
 
 

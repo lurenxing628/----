@@ -33,7 +33,7 @@ def merged_group_identity(
 
 def _actual_group_conflict(op_id):
     return ValidationError(
-        "同一个合并外协组的实际记录和保持安排起止不一致，系统已停止排产，没有写入新结果。",
+        "同一个合并外协组的实际记录和保持安排起止不一致，系统已停止排产。",
         field="seed_results",
         details={"reason": "execution_merged_group_split", "op_id": op_id},
     )

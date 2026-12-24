@@ -35,7 +35,7 @@ function emptyAfter(row) {
 }
 // 被拒的行带着文件拟改的值（只有文件行会有）：拟值留作对照，并写明这一行不写入。
 function NotWritten({ row }) {
-  return row.result === 'rejected' && row.after !== null ? <div className="muted">文件拟改，本行不写入</div> : null;
+  return row.result === 'rejected' && row.after !== null ? <div className="muted">文件中的修改未写入</div> : null;
 }
 // 出错的格是表里的一列就点名到列；整行的错误（多余列、目标认不出等）只写行号。fields 为列名到中文名。
 function errorColumn(fields, error) {

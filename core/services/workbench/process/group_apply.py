@@ -24,21 +24,21 @@ def _members(row, active, positions):
     missing = set(row["operation_refs"]) - active.keys()
     if missing:
         raise WorkbenchCommandRejected(
-            "group_member_invalid", "所选工序已停用、已删除或属于其他零件。请刷新外协段。", 422
+            "group_member_invalid", "所选工序已停用、已删除或属于其他零件。请刷新合并外协组。", 422
         )
     members = sorted((active[ref] for ref in row["operation_refs"]), key=lambda op: op["seq"])
     span = positions[members[-1]["ref"]] - positions[members[0]["ref"]] + 1
     if span != len(members) or any(op["source"] != "external" for op in members):
         raise WorkbenchCommandRejected(
             "group_not_contiguous",
-            "同一次外协必须是路线中连续的外协工序，不能跳过自制工序或其他工序。请分别建立外协段。",
+            "同一次外协必须是路线中连续的外协工序，不能跳过自制工序或其他工序。请分别建立合并外协组。",
             422,
             fields=_member_paths(row, "external_group_ref"),
         )
     if len({op["supplier_id"] for op in members}) > 1:
         raise WorkbenchCommandRejected(
             "group_supplier_mismatch",
-            "所选工序当前分属不同供应商，请先在归属页核对为同一家供应商，再合成一段。",
+            "所选工序当前分属不同供应商，请先在归属页核对为同一家供应商，再合并成组。",
             422,
             fields=_member_paths(row, "supplier_ref"),
         )
@@ -49,7 +49,7 @@ def _prepare_group(row, members, old, replaced, identities, catalog):
     if any(op["ext_group_id"] is not None and op["ext_group_id"] not in replaced for op in members):
         raise WorkbenchCommandRejected(
             "group_overlap",
-            "所选工序仍属于其他外协段。请先调整或明确解除原段，不能覆盖其他段。",
+            "所选工序仍属于其他合并外协组。请先调整或解除原组，不能覆盖其他组。",
             422,
             fields=_member_paths(row, "external_group_ref"),
         )
@@ -68,7 +68,7 @@ def prepare_groups(payload, operations, groups, identities, *, catalog):
     touched = {row["ref"] for row in payload["groups"] if row["ref"] is not None} | set(payload["discard_group_refs"])
     if touched - set(stored):
         raise WorkbenchCommandRejected(
-            "group_invalid", "要修改或解除的外协段已删除或属于其他零件。请刷新后重新选择。", 422
+            "group_invalid", "要修改或解除的合并外协组已删除或属于其他零件。请刷新后重新选择。", 422
         )
     replaced = {stored[ref]["group_id"] for ref in touched}
     prepared = []

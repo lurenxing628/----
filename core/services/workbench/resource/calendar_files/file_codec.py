@@ -11,6 +11,8 @@ from core.models.workbench_calendar_file import (
     CODE_FIELDS,
     IMPORT_ROW_LIMIT,
     LABELS,
+    NULL_ONLY_FOR_REMARK,
+    NULLABLE,
     READONLY,
     REQUIRED,
     public_columns,
@@ -18,6 +20,7 @@ from core.models.workbench_calendar_file import (
 from core.models.workbench_table_descriptor import extra_sheet_notice
 from core.services.common.excel_cell_values import ClockWithHiddenDate, PartialClock
 from core.services.common.excel_validators import parse_spreadsheet_date_cell
+from core.services.workbench.facts.file_codec import decode_clear_or_text
 from core.services.workbench.facts.file_headers import match_headers
 from core.services.workbench.facts.file_source import cell_filled, code_text, has_extra_columns, source_rows
 
@@ -64,18 +67,28 @@ def read_clock(value, field="clock"):
     raise ValidationError("时刻必须填成 08:00 这样的 24 小时制，分钟到分为止。", field=field)
 
 
-def _decode(value, fmt):
+_CLEAR_REJECT_SUFFIX = {
+    "work_calendar": "。要把整天恢复成默认规则请到日历页用范围清除。",
+    "operator_calendar": "。要取消这一天的安排请到人员详情里按日期范围清除。",
+}
+
+
+def _decode(kind, value, field, fmt):
     if type(value) is str:
-        if fmt == "csv" and value.startswith("'"):
-            value = value[1:]
-        if value == r"\N":
-            return None
-        if value.startswith("\\\\"):
-            value = value[1:]
+        return decode_clear_or_text(
+            value,
+            field,
+            fmt,
+            label=LABELS[field],
+            clearable=field in NULLABLE[kind],
+            required=field in REQUIRED[kind],
+            reject_whitespace=False,
+            reject_message=NULL_ONLY_FOR_REMARK + _CLEAR_REJECT_SUFFIX[kind],
+        )
     return value
 
 
-def _parse(number, values, errors, fields, fmt, readonly, codes):
+def _parse(kind, number, values, errors, fields, fmt, readonly, codes):
     parsed, issues = {}, []
     if has_extra_columns(values, errors, len(fields)):
         issues.append(
@@ -96,7 +109,7 @@ def _parse(number, values, errors, fields, fmt, readonly, codes):
             if index in errors:
                 raise ValidationError(errors[index], field=field)
             if value is not None and value != "":
-                decoded = _decode(code_text(value, field) if field in codes else value, fmt)
+                decoded = _decode(kind, code_text(value, field) if field in codes else value, field, fmt)
                 if decoded != "":
                     parsed[field] = decoded
         except ValidationError as exc:
@@ -123,11 +136,10 @@ def read_calendar_file(kind, content, fmt):
                 continue
             if len(rows) == IMPORT_ROW_LIMIT:
                 raise file_error(
-                    "一次最多导入 " + str(IMPORT_ROW_LIMIT) + " 行，这个文件超了，一行都没有导入。"
-                    "请拆成几个小文件分次上传。",
+                    "一次最多导入 " + str(IMPORT_ROW_LIMIT) + " 行，请拆成多个文件分批上传。",
                     number,
                 )
-            rows.append(_parse(number, values, errors, fields, fmt, READONLY[kind], CODE_FIELDS[kind]))
+            rows.append(_parse(kind, number, values, errors, fields, fmt, READONLY[kind], CODE_FIELDS[kind]))
         return rows, extra_sheet_notice(state["sheets"])
     finally:
         source.close()

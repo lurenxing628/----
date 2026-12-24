@@ -79,7 +79,7 @@ def _kept_identity_error(mode, code, values, batch) -> Optional[str]:
         return None
     if mode == "append":
         return _identity_mismatch(code, "计划号", batch["plan_code"], plan_code)
-    return f"批次“{code}”建好后不能修改计划号；录错请删除后重新建立。"
+    return f"批次“{code}”建好后不能修改计划号；录错请删除后新增。"
 
 
 def _kept(original, fields):

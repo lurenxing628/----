@@ -51,7 +51,7 @@ def _matches_row(scope, row, needle):
         return False
     if not needle:
         return True
-    searchable = [row.get(key) for key in ("business_code", "label", "title", "evidence", "summary", "rule")]
+    searchable = [row.get(key) for key in ("business_code", "label", "title", "evidence", "summary")]
     searchable.extend(field["value"] for field in row.get("fields", []))
     return any(needle in text(value).casefold() for value in searchable if value is not None)
 
@@ -138,9 +138,7 @@ class MasterOverviewReadScope:
             raise WorkbenchCommandRejected("entity_not_found", "这条记录已失效，请重新选择。", 404)
         entity = self.entity_by_key.get((domain, ref))
         if entity is None:
-            raise WorkbenchCommandRejected(
-                "entity_not_found", "这条资料已经不在了，或者来源还没读取。请刷新后重新选择。", 404
-            )
+            raise WorkbenchCommandRejected("entity_not_found", "这条资料已不存在，请刷新后重新选择。", 404)
         return entity
 
     def detail(self, scope, domain, ref, section, page):
@@ -188,7 +186,7 @@ class MasterOverviewReadScope:
         rows = self.matched(scope)
         columns = (("domain", "资料类别"), ("business_code", "编号"), ("label", "名称"))
         columns += (
-            (("title", "待维护项"), ("evidence", "当前记录"), ("action", "维护建议"), ("rule", "检查规则编号"))
+            (("title", "待维护项"), ("evidence", "当前记录"), ("action", "维护建议"))
             if scope.view == "issues"
             else (
                 ("status", "检查状态"),

@@ -1,7 +1,7 @@
 import React from './shared/runtime/react.js';
 import C from './FieldContract.js';
 import M from './FieldDraftModel.js';
-import { Button, ErrorBox, Feedback, Modal } from './FieldControls.jsx';
+import { Button, CommandAction, ErrorBox, Feedback, Modal } from './FieldControls.jsx';
 import ResourceControls from './ResourceControls.jsx';
 import FieldEditorFields from './FieldEditorFields.jsx';
 import WorkbenchHandlerMemory from './WorkbenchHandlerMemory.js';
@@ -144,7 +144,7 @@ function FieldEditor({ task, record, action, basis, command, retained, refreshin
         : changed
           ? '原记录或任务已变化，暂存内容未写入；请取消后重新核对。'
           : basisStale
-            ? '当前写入依据已过期，请点「刷新写入依据」刷新后再保存。'
+            ? '本页数据已过期，请点「刷新数据」后再保存。'
             : C.blocked(context, action);
   const shownError = error || command.error;
   React.useEffect(() => {
@@ -221,12 +221,7 @@ function FieldEditor({ task, record, action, basis, command, retained, refreshin
     setError(notice ? failure(notice) : null);
   }
   async function save(value, next = false, choice = null) {
-    if (command.unconfirmed && !command.busy && command.phase !== 'done') {
-      setError(null);
-      await command.replay();
-      return;
-    }
-    if (disabled || reason) return;
+    if (command.unconfirmed || disabled || reason) return;
     try {
       const input = C.input(value, { task, record, action, choice });
       if (!form.current.reportValidity()) return;
@@ -268,6 +263,7 @@ function FieldEditor({ task, record, action, basis, command, retained, refreshin
       noValidate
       onSubmit={(event) => {
         event.preventDefault();
+        if (command.unconfirmed) return;
         save(draft);
       }}
     >
@@ -310,7 +306,7 @@ function FieldEditor({ task, record, action, basis, command, retained, refreshin
         </Button>
         {basisStale && (
           <Button icon="refresh-cw" disabled={command.busy || command.unconfirmed} onClick={onRefresh}>
-            刷新写入依据
+            刷新数据
           </Button>
         )}
         {canAcceptLatest && (
@@ -318,21 +314,33 @@ function FieldEditor({ task, record, action, basis, command, retained, refreshin
             {sameRecordUpdated ? '采用最新记录继续编辑' : '采用最新任务资料继续编辑'}
           </Button>
         )}
-        {fresh && (
-          <Button disabled={editLocked} reason={reason} reasonDisplay="tooltip" onClick={() => save(draft, true)}>
-            保存并继续
-          </Button>
-        )}
-        <Button
-          type="submit"
-          icon="check"
-          className="btn primary"
-          disabled={command.unconfirmed ? command.busy || command.phase === 'done' : disabled}
+        <CommandAction
+          pending={command.unconfirmed}
           busy={command.busy}
-          reason={command.unconfirmed ? '' : reason}
+          locked={command.phase === 'done' || Boolean(command.refreshing)}
+          onReplay={() => {
+            setError(null);
+            command.replay();
+          }}
         >
-          {action === 'correct' ? '保存更正' : '保存报工'}
-        </Button>
+          <>
+            {fresh && (
+              <Button disabled={editLocked} reason={reason} reasonDisplay="tooltip" onClick={() => save(draft, true)}>
+                保存并继续
+              </Button>
+            )}
+            <Button
+              type="submit"
+              icon="check"
+              className="btn primary"
+              disabled={disabled}
+              busy={command.busy}
+              reason={reason}
+            >
+              {action === 'correct' ? '保存更正' : '保存报工'}
+            </Button>
+          </>
+        </CommandAction>
       </div>
       {askCoverChoice && (
         <Modal

@@ -12,9 +12,7 @@ from .facts import to_calibration_template
 def require_template(repo, template_operation_ref):
     row = repo.template(template_operation_ref)
     if row is None:
-        raise WorkbenchCommandRejected(
-            "entity_not_found", "模板永久引用已失效或不存在，不能按图号和序号重新绑定。", 404
-        )
+        raise WorkbenchCommandRejected("entity_not_found", "这道工艺模板已失效或不存在，请刷新后重新选择。", 404)
     template = {key: value for key, value in row.items() if key != "part_name"}
     cal_template = to_calibration_template(
         {

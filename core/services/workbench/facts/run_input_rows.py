@@ -243,7 +243,7 @@ def preflight_classification(
 def _disposition_mismatch() -> NoReturn:
     fail(
         "admission_disposition_mismatch",
-        "受理时保存的工序处置和这次排产读到的工序对不上，这次排产没有计算。请重新做排产检查。",
+        "排产时保存的工序处置和这次排产读到的工序对不上，这次排产没有计算。请重新做排产检查。",
     )
 
 

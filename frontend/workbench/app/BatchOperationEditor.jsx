@@ -4,7 +4,7 @@ import APSBatchAPI from './BatchAPI.js';
 import { useQuery } from './shared/session/query.js';
 import { useGuardedRun } from './shared/session/preview-session.js';
 import { isEntityNotFound, subjectGuardDirty, useSubjectLifecycle } from './shared/session/subject-lifecycle.js';
-import { Button, Modal, ErrorBox, Field, focusFirstInvalid } from './ResourceControls.jsx';
+import { Button, CommandAction, Modal, ErrorBox, Field, focusFirstInvalid } from './ResourceControls.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
@@ -13,6 +13,11 @@ import { SavedResult } from './shared/ui/SavedResult.jsx';
 import { failure, parseDecimalText, sameNumText, reconcileDraft, reconcileNotice } from './shared/contract/kit.js';
 
 const sameField = (key, a, b) => (key.endsWith('_ref') ? a === b : sameNumText(a, b));
+function choiceUnavailable(key, row, allowedSet) {
+  if (!row.eligible) return row.unavailable_reason;
+  if (key === 'operator_ref' && allowedSet && !allowedSet.has(row.ref)) return '未获设备授权';
+  return '';
+}
 
 const missingOperation = '该工序已不存在或已被替换，请关闭后重新核对批次工序。';
 const missingBatch = '该批次已不存在，请关闭后返回批次列表。';
@@ -109,7 +114,9 @@ function BatchOperationEditor({ operationRef, basis, onReadFailure, subjectRetir
     const set = catalogIndex.authorizedByMachine.get(draft.machine_ref) || new Set();
     return {
       allowedSet: set,
-      allowedOperatorLabels: catalogs.operators.filter((row) => set.has(row.ref)).map((row) => row.label),
+      allowedOperatorLabels: catalogs.operators
+        .filter((row) => !choiceUnavailable('operator_ref', row, set))
+        .map((row) => WorkbenchFormat.resourceLabel(row.business_code, row.label)),
     };
   }, [catalogs, catalogIndex, draft.machine_ref]);
   const mismatch = allowedSet && draft.operator_ref && !allowedSet.has(draft.operator_ref);
@@ -118,8 +125,9 @@ function BatchOperationEditor({ operationRef, basis, onReadFailure, subjectRetir
         .filter((key) => key.endsWith('_ref') && draft[key])
         .map((key) => {
           const row = catalogIndex.byKey[catalogKeys[key]].get(draft[key]);
-          if (!row) return names[key] + '：当前候选已不存在，请重新选择或清空。';
-          return !row.eligible ? names[key] + '：' + row.unavailable_reason : null;
+          if (!row) return names[key] + '：当前候选已不存在，请重新选择或清除。';
+          const reason = choiceUnavailable(key, row, allowedSet);
+          return reason ? names[key] + '：' + reason : null;
         })
         .filter(Boolean)
     : [];
@@ -160,7 +168,7 @@ function BatchOperationEditor({ operationRef, basis, onReadFailure, subjectRetir
     let nextDraft = fresh,
       notice = '';
     if (freshInternal !== internal || freshMerged !== merged) {
-      notice = '该工序在最新资料中的归属或外协段状态已变化，已更新为最新资料，请核对后再保存。';
+      notice = '该工序在最新资料中的归属或外协组状态已变化，已更新为最新资料，请核对后再保存。';
     } else {
       const specs = internal
         ? [
@@ -192,19 +200,22 @@ function BatchOperationEditor({ operationRef, basis, onReadFailure, subjectRetir
         : basis.loadFailed
           ? '最新资料尚未刷新成功，请再次刷新或取消关闭。'
           : !basis.usable(entity.write_context.write_token)
-            ? '工序资料已变化，请先刷新并采用最新资料后再保存。'
+            ? '工序资料已变化，请先点「刷新最新资料」，核对后点「已核对，继续编辑」再保存。'
             : B.reason(entity.write_context, 'operation_update');
-  const saveBlocked = command.unconfirmed
-    ? locked || merged
-    : locked || merged || Boolean(submitReason) || !choicesReady || Boolean(mismatch) || unsuitable.length > 0;
+  const reviewToken = review ? latest.data.write_context.write_token : null;
+  const showRefresh =
+    !done &&
+    !merged &&
+    !retired &&
+    (reread.loading ||
+      basis.loadFailed ||
+      Boolean(choices.error) ||
+      (review ? !basis.usable(reviewToken) : !basis.usable(entity.write_context.write_token) || command.stale));
+  const saveBlocked =
+    locked || merged || Boolean(submitReason) || !choicesReady || Boolean(mismatch) || unsuitable.length > 0;
   async function submit(event) {
     event.preventDefault();
-    if (saveBlocked) return;
-    if (command.unconfirmed) {
-      setError(null);
-      await command.replay();
-      return;
-    }
+    if (command.unconfirmed || saveBlocked) return;
     try {
       const fields = {};
       for (const key of keys) {
@@ -249,16 +260,26 @@ function BatchOperationEditor({ operationRef, basis, onReadFailure, subjectRetir
             {done || merged || retired ? '关闭' : '取消'}
           </Button>
           {!done && !merged && (
-            <Button
-              form={form}
-              type="submit"
-              icon="check"
-              className="btn primary"
-              disabled={saveBlocked}
-              reason={command.unconfirmed ? '' : submitReason}
+            <CommandAction
+              pending={command.unconfirmed}
+              busy={command.busy}
+              locked={locked}
+              onReplay={() => {
+                setError(null);
+                command.replay();
+              }}
             >
-              保存工序
-            </Button>
+              <Button
+                form={form}
+                type="submit"
+                icon="check"
+                className="btn primary"
+                disabled={saveBlocked}
+                reason={submitReason}
+              >
+                保存工序
+              </Button>
+            </CommandAction>
           )}
         </>
       }
@@ -281,15 +302,11 @@ function BatchOperationEditor({ operationRef, basis, onReadFailure, subjectRetir
                   )}
                   {catalogs &&
                     catalogs[catalogKeys[key]].map((row) => {
-                      const unauthorized = key === 'operator_ref' && allowedSet && !allowedSet.has(row.ref);
+                      const unavailable = choiceUnavailable(key, row, allowedSet);
                       return (
-                        <option key={row.ref} value={row.ref} disabled={!row.eligible || unauthorized}>
+                        <option key={row.ref} value={row.ref} disabled={Boolean(unavailable)}>
                           {row.business_code} · {row.label}
-                          {row.unavailable_reason
-                            ? '（' + row.unavailable_reason + '）'
-                            : unauthorized
-                              ? '（未获设备授权）'
-                              : ''}
+                          {unavailable ? '（' + unavailable + '）' : ''}
                         </option>
                       );
                     })}
@@ -311,17 +328,22 @@ function BatchOperationEditor({ operationRef, basis, onReadFailure, subjectRetir
             <p>
               {operation.external_group.start_sequence != null && operation.external_group.end_sequence != null
                 ? '工序 ' + operation.external_group.start_sequence + ' 至 ' + operation.external_group.end_sequence
-                : '合并外协段'}{' '}
-              · 整段周期 {WorkbenchFormat.number(operation.external_group.total_days, { digits: 20, trim: true })}{' '}
+                : '合并外协组'}{' '}
+              · 整组周期 {WorkbenchFormat.number(operation.external_group.total_days, { digits: 20, trim: true })}{' '}
               天（只读）
             </p>
-            <p>合并外协段不能逐道更换供应商。请在工艺资料中整段改派，再到批次中预检工序更新。</p>
+            <p>合并外协组不能逐道更换供应商。请在工艺资料中整组改派，再到批次中预检工序更新。</p>
           </>
         )}
         {allowedSet && (
           <p style={mismatch ? { color: 'var(--ui-danger-text)' } : undefined}>
-            {mismatch ? '所选人员未获设备操作授权。' : '设备授权人员：'}
-            {allowedOperatorLabels.join('、') || '无'}
+            {mismatch
+              ? allowedOperatorLabels.length
+                ? '所选人员未获该设备操作授权，可选人员：' + allowedOperatorLabels.join('、') + '。'
+                : '所选人员未获该设备操作授权，当前没有可操作该设备的人员。'
+              : allowedOperatorLabels.length
+                ? '设备授权人员：' + allowedOperatorLabels.join('、')
+                : '当前没有可操作该设备的人员。'}
           </p>
         )}
         {unsuitable.length > 0 && <p role="status">{unsuitable.join('；')}</p>}
@@ -329,7 +351,7 @@ function BatchOperationEditor({ operationRef, basis, onReadFailure, subjectRetir
         <ErrorBox error={choices.error} />
         <Feedback command={command} excludePaths={error ? [] : paths} settlement={settlement} />
         {done && <SavedResult settlement={settlement} />}
-        {!done && !merged && (
+        {showRefresh && (
           <Button icon="refresh-cw" disabled={locked || retired} onClick={reload}>
             {WorkbenchTerms.refresh_latest}
           </Button>

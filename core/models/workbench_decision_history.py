@@ -45,7 +45,7 @@ def reject_history(message, code="invalid_input", status=422) -> NoReturn:
 
 def validate_history_entry_ref(value):
     if type(value) is not str or len(value) > 128 or _ENTRY.fullmatch(value) is None:
-        reject_history("历史条目编号无效，请从历史清单重新选择。")
+        reject_history("所选记录编号无效，请从历史记录重新选择。")
     return value
 
 
@@ -67,17 +67,17 @@ def _date_range(values):
         or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", start) is None
         or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", end) is None
     ):
-        reject_history("时间线起止日期须一起填写，开始日期须早于或等于结束日期。")
+        reject_history("发生起止日期请一起填写，且开始日期不能晚于结束日期。")
     try:
         parsed_start, parsed_end = date.fromisoformat(start), date.fromisoformat(end)
     except ValueError:
-        reject_history("时间线起止日期须一起填写，开始日期须早于或等于结束日期。")
+        reject_history("发生起止日期请一起填写，且开始日期不能晚于结束日期。")
     if parsed_start > parsed_end:
-        reject_history("时间线起止日期须一起填写，开始日期须早于或等于结束日期。")
+        reject_history("发生起止日期请一起填写，且开始日期不能晚于结束日期。")
     return start, end
 
 
-_HISTORY_WINDOW_MESSAGE = "资源共同窗口须同时填写有效工厂本地起止时间，结束时间须晚于开始时间。"
+_HISTORY_WINDOW_MESSAGE = "统计起止时间请一起填写（如 2026-09-13 08:30），且结束时间要晚于开始时间。"
 
 
 def _resource_range(raw_start: object, raw_end: object) -> Optional[LocalWindow]:
@@ -100,14 +100,14 @@ def _metric_keys(value):
         or any(type(key) is not str or re.fullmatch(r"[a-z][a-z0-9_]{0,79}", key) is None for key in values)
         or len(set(values)) != len(values)
     ):
-        reject_history("指标列表无效，请从指标目录重新选择。")
+        reject_history("所选指标无效，请重新选择。")
     return list(values)
 
 
 def admit_history_query(values, *, strict_json: bool) -> Tuple[Dict[str, Any], Optional[LocalWindow]]:
     """Accept API strings or strict JSON navigation values, returning a pure-JSON query dict and parsed LocalWindow."""
     if not keys_conform(values, (), QUERY_FIELDS):
-        reject_history("历史筛选含不支持的字段，请重新选择。")
+        reject_history("筛选条件有误，请重新选择。")
     timeline, comparison = values.get("timeline", "run"), values.get("comparison", "observed")
     state, sort, order = values.get("state", "all"), values.get("sort", "occurred_at"), values.get("order", "desc")
     if (
@@ -117,16 +117,16 @@ def admit_history_query(values, *, strict_json: bool) -> Tuple[Dict[str, Any], O
         or sort != "occurred_at"
         or order not in ("asc", "desc")
     ):
-        reject_history("历史时间线、比较方式、状态或排序条件无效。")
+        reject_history("筛选条件或排序方式无效，请重新选择。")
     reference = values.get("reference_run_ref")
     if reference is not None and not is_ref(reference):
-        reject_history("基准运行编号无效，请从运行记录重新选择。")
+        reject_history("对比基准编号无效，请从排产记录重新选择。")
     selected = values.get("selected_entry_ref")
     if selected is not None:
         validate_history_entry_ref(selected)
     snapshot = values.get("snapshot_ref")
     if snapshot is not None and (type(snapshot) is not str or not snapshot or len(snapshot) > 512):
-        reject_history("历史读取编号无效，请刷新历史。")
+        reject_history("数据已更新，请刷新后重试。")
     date_from, date_to = _date_range(values)
     raw_start, raw_end = values.get("range_start"), values.get("range_end")
     window = _resource_range(raw_start, raw_end)
@@ -142,12 +142,12 @@ def admit_history_query(values, *, strict_json: bool) -> Tuple[Dict[str, Any], O
         "range_start": range_start,
         "range_end": range_end,
         "resource_window_days": _integer(
-            values.get("resource_window_days", 7), "资源窗口天数", strict_json=strict_json, maximum=366
+            values.get("resource_window_days", 7), "统计天数", strict_json=strict_json, maximum=366
         ),
         "state": state,
         "sort": sort,
         "order": order,
-        "page": _integer(values.get("page", 1), "历史页码", strict_json=strict_json),
+        "page": _integer(values.get("page", 1), "页码", strict_json=strict_json),
         "size": _integer(values.get("size", 20), "每页条数", strict_json=strict_json, allowed=(20, 50)),
         "condition_page": _integer(values.get("condition_page", 1), "条件页码", strict_json=strict_json),
         "condition_size": _integer(

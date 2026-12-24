@@ -37,7 +37,7 @@ from .read_budget import PLAN_READ_SLOTS
 from .read_context import DeferredReadSnapshot, bind_revision_snapshot, page_integer, read_snapshot_time
 from .request_json import single_value_arguments
 
-_ARGUMENTS_REJECTED = "分析的查询条件有重复或不支持的项，当前范围没有变化。请点「刷新分析」后重试。"
+_ARGUMENTS_REJECTED = "分析的查询条件无效，请刷新页面后重试。"
 _MICRO_READ_SECTIONS = frozenset(("material", "downtime", "actual", "resource_days"))
 
 
@@ -111,7 +111,7 @@ def _read_micro_section(
                 if current_base == chassis.base_revisions:
                     if plan_ref is not None and (chassis.plan is None or chassis.plan["plan_ref"] != plan_ref):
                         raise WorkbenchCommandRejected(
-                            "snapshot_stale", "原正式计划已变化或无法读取，未切换到其他计划。", 409
+                            "snapshot_stale", "正式计划已更新，请刷新页面查看最新分析。", 409
                         )
                     narrow = load_analysis_section_narrow(
                         conn, chassis, query=query, as_of=as_of, narrow_plan=narrow_plan
@@ -178,7 +178,7 @@ def dashboard_analysis():
         if binding is not None and binding.revisions != chassis.base_revisions:
             raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
         if plan_ref is not None and (chassis.plan is None or chassis.plan["plan_ref"] != plan_ref):
-            raise WorkbenchCommandRejected("snapshot_stale", "原正式计划已变化或无法读取，未切换到其他计划。", 409)
+            raise WorkbenchCommandRejected("snapshot_stale", "正式计划已更新，请刷新页面查看最新分析。", 409)
         data = project_dashboard_analysis_from_chassis(chassis, query=query, as_of=as_of)
         resolved_as_of = as_of.isoformat(timespec="seconds")
         revisions = chassis.base_revisions

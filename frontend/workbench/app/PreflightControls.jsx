@@ -1,5 +1,6 @@
 import React from './shared/runtime/react.js';
 import { Pager, Button, ErrorBox } from './ResourceControls.jsx';
+import PreflightContract from './PreflightContract.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import RunPresentation from './RunPresentation.js';
@@ -138,7 +139,6 @@ function HoldWindow({ value, bounds, effective, holdProblem, onChange, disabled 
     </>
   );
 }
-const heldTimeText = (value) => WorkbenchFormat.dateTime(value, { seconds: true, fractions: true });
 function HeldRows({ rows, label }) {
   const [page, setPage] = React.useState(1),
     pages = Math.max(1, Math.ceil(rows.length / 100));
@@ -148,13 +148,15 @@ function HeldRows({ rows, label }) {
         {label} · {rows.length} 道
       </strong>
       <ul>
-        {rows.slice((page - 1) * 100, page * 100).map((row) => (
-          <li key={row.operation_code} data-held-basis={row.held.basis}>
-            {row.batch_id} · {row.sequence} {row.label}
-            {row.piece_id ? ' · ' + row.piece_id : ''} · 原安排 {heldTimeText(row.held.start)} 至{' '}
-            {heldTimeText(row.held.end)}
-          </li>
-        ))}
+        {rows.slice((page - 1) * 100, page * 100).map((row) => {
+          const heldRange = WorkbenchFormat.rangeParts(row.held.start, row.held.end);
+          return (
+            <li key={row.operation_code} data-held-basis={row.held.basis}>
+              {row.batch_id} · {row.sequence} {row.label}
+              {row.piece_id ? ' · ' + row.piece_id : ''} · 原安排 <span title={heldRange.title}>{heldRange.text}</span>
+            </li>
+          );
+        })}
       </ul>
       {pages > 1 && (
         <Pager page={page} pages={pages} total={rows.length} size={100} unit="道" label={label} onPage={setPage} />
@@ -261,27 +263,14 @@ function Rules({
           onChange={onChange}
           disabled={disabled}
         />
-        <div className="pf-rule">
-          <span className="pf-fixed">已开工工序：保留记录（不可修改）</span>
-        </div>
-        <div className="pf-rule pf-note">排产检查会记住本次选批与规则；确认窗的搜索深度仅用于当次运行。</div>
       </div>
     </section>
   );
 }
 function Metrics({ counts }) {
-  const items = [
-    ['selected_tasks', '范围内工序'],
-    ['ready_tasks', '资料有效'],
-    ['auto_assign_required', '自动分配待补'],
-    ['skipped_tasks', '本次跳过'],
-    ['blocked_tasks', '已阻断工序'],
-    ['no_route_batches', '未生成工艺批次'],
-    ['actual_fact_tasks', '已开工工序'],
-  ];
   return (
     <dl className="pf-metrics">
-      {items.map(([key, label]) => (
+      {PreflightContract.METRIC_ITEMS.map(([key, label]) => (
         <div key={key}>
           <dt>{label}</dt>
           <dd>{counts ? counts[key] : '未检查'}</dd>

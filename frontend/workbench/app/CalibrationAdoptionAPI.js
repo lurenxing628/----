@@ -3,7 +3,7 @@ import C from './CalibrationAPI.js';
 import { equal, failure, commandReceipt } from './shared/contract/kit.js';
 
 const BASE = '/api/workbench/v1/calibration/';
-const INVALID = '读到的采用结果不完整，没有确认采用。';
+const INVALID = '读到的采用结果不完整，请刷新后核对。';
 
 // 经办人与选填的采用原因只在确认时随采用请求送出（填写准入见 RunAdoptionAPI.input）；预检不收填写，改填写不让预检过期。
 const binding = (row) => Object.fromEntries(C.bindingFields.map((k) => [k, row[k]]));

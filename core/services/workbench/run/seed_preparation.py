@@ -111,7 +111,7 @@ def _raise_downstream_seed_conflict(
     if is_continuation:
         raise AppError(
             ErrorCode.SCHEDULE_CONFLICT,
-            "在制续占的前道工序有预计完工时间，后续工序不能早于预计完工开工。本次没有写入新排程。请到现场记录核对前道预计完工时间或报工后重新排。",
+            "正在加工工序（继续占机）的前道有预计完工时间，后续工序不能早于预计完工开工。请到现场记录核对前道预计完工时间或报工后重新排产。",
             details={
                 "reason": "execution_continuation_downstream_before_eta",
                 "op_id": int(op_id),
@@ -121,7 +121,7 @@ def _raise_downstream_seed_conflict(
     if is_execution:
         raise AppError(
             ErrorCode.SCHEDULE_CONFLICT,
-            "已完工的前道工序有真实完工时间，后续工序不能排在它之前。本次没有写入新排程。请刷新后重新排。",
+            "已完工的前道工序有真实完工时间，后续工序不能排在它之前。请刷新后重新排产。",
             details={
                 "reason": "execution_completed_downstream_before_actual_finish",
                 "op_id": int(op_id),
@@ -130,7 +130,7 @@ def _raise_downstream_seed_conflict(
         )
     raise AppError(
         ErrorCode.SCHEDULE_CONFLICT,
-        "要原样保留的前道原安排晚于同批后道的开工时间，本次没有写入新排程。请刷新后核对前后道安排与报工。",
+        "要原样保留的前道原安排晚于同批后道的开工时间。请刷新后核对前后道安排与报工。",
         details={
             "reason": "locked_predecessor_finish_conflict",
             "op_id": int(op_id),
@@ -142,7 +142,7 @@ def _raise_downstream_seed_conflict(
 def _raise_merged_seed_conflict(*, op_id: int, completed_op_id: int) -> None:
     raise AppError(
         ErrorCode.SCHEDULE_CONFLICT,
-        "同一个合并外协组的原安排起止不一致，本次没有写入新排程。请核对现场记录和原安排。",
+        "同一个合并外协组的原安排起止不一致，请核对现场记录和原安排。",
         details={"reason": "execution_merged_group_split", "op_id": op_id, "completed_op_id": completed_op_id},
     )
 

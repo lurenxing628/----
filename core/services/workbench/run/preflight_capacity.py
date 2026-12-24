@@ -448,11 +448,11 @@ def preflight_capacity_overview(
     if has_fixed_conflict:
         parts.append("存在待排前道按班表推算最早完工晚于同批固定后道开工时间，延长结束日期无法解决")
     if has_unprovable_chain:
-        parts.append("部分待排自制工序在当前班表视界内无可用班段，延长结束日期无法解决")
+        parts.append("部分待排自制工序在所选日期的班表里没有可用工作时段，延长结束日期无法解决")
     if capacity_short:
         parts.append(
             f"待排自制工时约 {overview['required_internal_hours']:g} 小时，"
-            f"当前日期范围名义班内供给上限约 {overview['nominal_window_supply_hours']:g} 小时"
+            f"所选日期内总班表工时约 {overview['nominal_window_supply_hours']:g} 小时"
         )
         if bottleneck_name:
             parts.append(f"主要瓶颈工种为「{bottleneck_name}」")

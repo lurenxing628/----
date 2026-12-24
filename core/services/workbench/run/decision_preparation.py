@@ -55,6 +55,7 @@ class DecisionPreparation:
             deferred_refs=source.reference_deferred_refs if key == "reference" else source.deferred_refs,
             official=source.official_details if formal else None,
             standards=None if formal else self.current_standards,
+            external_group_labels=source.external_group_labels,
             closed_out=ref in source.closed_out_operation_refs,
         )
 

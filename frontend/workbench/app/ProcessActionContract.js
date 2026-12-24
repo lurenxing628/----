@@ -23,7 +23,7 @@ function facetScope(value, column) {
 }
 function selection(refs, allowEmpty = false) {
   if (!Array.isArray(refs) || (!allowEmpty && !refs.length) || !refs.every(ref48) || new Set(refs).size !== refs.length)
-    throw failure('请重新选择零件；不能用图号代替原零件记录。');
+    throw failure('请重新选择零件。');
   return refs;
 }
 function listContext(request) {

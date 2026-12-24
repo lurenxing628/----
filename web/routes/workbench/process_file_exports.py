@@ -130,9 +130,7 @@ def process_file_export(kind):
         EXPORT_SCOPE, opaque_ref(request.args["export_ref"], _STALE_REF_MESSAGE), "snapshot_stale"
     )
     if saved["kind"] != kind:
-        raise WorkbenchCommandRejected(
-            "snapshot_stale", "预检结果属于另一类工艺文件，没有开始下载；系统没有替你换内容。请点「重新预检」。"
-        )
+        raise WorkbenchCommandRejected("snapshot_stale", "预检结果属于另一类工艺文件，没有开始下载。请点「重新预检」。")
     reader = WorkbenchProcessQueryService(g.db, current_app.logger, part_ref=saved["target_ref"])
     with reader.read_snapshot() as fact_scope:
         # 读票的范围随预检一起保存，这里只核事实。

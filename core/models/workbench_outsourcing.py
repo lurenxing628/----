@@ -61,7 +61,7 @@ def document_text(value):
     """Encode the actual document written to a receipt column exactly once."""
     encoded = canonical_json(value)
     if len(encoded.encode("utf-8")) > MAX_BYTES:
-        reject("外协保存资料超过 8 MB，这次没有保存。请缩小登记范围。", "query_too_large", 413)
+        reject("外协保存资料超过 8 MB，请缩小登记范围。", "query_too_large", 413)
     return encoded
 
 

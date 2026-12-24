@@ -57,7 +57,7 @@ function markerText({ before, point, changes }) {
       ? '阶段：' + phaseText(before.phase) + ' → ' + phaseText(point.phase)
       : '评价范围：' + sharedScopeText(before.shared_scope) + ' → ' + sharedScopeText(point.shared_scope),
   );
-  return seqText(point.seq) + '排法计算；' + descriptions.join('；') + '。';
+  return seqText(point.seq) + '尝试；' + descriptions.join('；') + '。';
 }
 function sharedScopeText(scope) {
   return (
@@ -69,7 +69,7 @@ function sharedScopeText(scope) {
     ' 批；' +
     (scope.is_complete ? '完整安排范围' : '部分安排范围') +
     '；' +
-    (scope.components_known ? '评分已知' : '评分缺项')
+    (scope.components_known ? '评分明细完整' : '评分缺项')
   );
 }
 function pointText(point, index, total, definition, observed) {
@@ -485,7 +485,7 @@ function Chart({ progress, objective, consumedDecodes, scopes, anchorSeq, lastIm
           ))}
         </div>
       </div>
-      <p className="rd-process-axis-title">排法计算序号 · {chartLabel}</p>
+      <p className="rd-process-axis-title">尝试方案序号 · {chartLabel}</p>
       <div className="rd-process-chart-legend">
         <span>{lineGroups.length ? (sampled ? '采样后的保留方案趋势' : '当时保留的方案') : '真实保存点'}</span>
         {sampled && (
@@ -493,7 +493,7 @@ function Chart({ progress, objective, consumedDecodes, scopes, anchorSeq, lastIm
             已保存 {saved.length} / {progress.event_total_count} 个进展事件；虚线间存在未保存变化。
           </span>
         )}
-        <span>选择或悬停定位保存的排法计算。</span>
+        <span>选择或悬停定位保存的方案记录。</span>
       </div>
       {!plotted.length && (
         <p className="rd-process-chart-note">所选指标缺项，当前没有可定位的点；仍可用键盘查看保存详情。</p>
@@ -522,13 +522,13 @@ function Chart({ progress, objective, consumedDecodes, scopes, anchorSeq, lastIm
         </Button>
       </div>
       <p className="rd-process-chart-keys wb-visually-hidden" id={id + '-keys'}>
-        聚焦图表后，用方向键选择保存点，Home / End 到首末点；点击、悬停和记录点选择均定位保存的排法计算。
+        聚焦图表后，用方向键选择保存点，Home / End 到首末点；点击、悬停和记录点选择均定位保存的方案记录。
       </p>
       {selected && (
         <div className="rd-process-point-card">
           <div>
             <strong>
-              {pointName(selected, cursor)} · {seqText(selected.seq)}排法计算
+              {pointName(selected, cursor)} · {seqText(selected.seq)}尝试
             </strong>
             <span>{phaseText(selected.phase)}</span>
           </div>
@@ -547,7 +547,7 @@ function Chart({ progress, objective, consumedDecodes, scopes, anchorSeq, lastIm
               );
             })}
           </div>
-          <small>{sharedScopeText(selected.shared_scope)}完整交付和待料工序在“交期与未排”中查看。</small>
+          <small>{sharedScopeText(selected.shared_scope)}；完整交付和待料工序在“交期与未排”中查看。</small>
         </div>
       )}
       {unselected && (

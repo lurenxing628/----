@@ -39,8 +39,9 @@ JS_SUPPRESS_RE = re.compile(
     re.IGNORECASE | re.ASCII,
 )
 
-JS, TAG, TEXT, TEMPLATE = "js", "tag", "text", "template"
-PAREN, CONTROL_PAREN = "paren", "control_paren"
+JS, TAG, TAG_SUPPRESSED, TEXT, TEMPLATE = "js", "tag", "tag_suppressed", "text", "template"
+PAREN, CONTROL_PAREN, SUPPRESSED_PAREN = "paren", "control_paren", "suppressed_paren"
+_PAREN_MODES = frozenset({PAREN, CONTROL_PAREN, SUPPRESSED_PAREN})
 START, VALUE = "start", "value"
 _COMMENT = r"//[^\n]*|/\*[\s\S]*?\*/"
 _MODE_TOKEN_RE: Dict[str, Pattern[str]] = {
@@ -51,6 +52,85 @@ _MODE_TOKEN_RE: Dict[str, Pattern[str]] = {
 }
 _JS_REGEX_RE = re.compile(r"/(?:[^/\\\[\n]|\\.|\[(?:[^\]\\\n]|\\.)*\])+/")
 _JSX_TAG_START_RE = re.compile(r"[A-Za-z_$>]")
+_JSX_TAG_NAME_RE = re.compile(r"([A-Za-z_$][\w$.-]*)")
+_JSX_ATTR_NAME_RE = re.compile(r"([A-Za-z_:][\w:.-]*)\s*=\s*\Z")
+_JSX_OBJ_KEY_RE = re.compile(r"([一-鿿A-Za-z0-9_$]*[一-鿿][一-鿿A-Za-z0-9_$]*)\s*:(?!:)")
+# HTML / 原生 JSX 小写标签中面向用户的可见文本属性，供 scan_ui_copy 的 HTMLParser 共用。
+HTML_VISIBLE_ATTRS = frozenset(
+    {
+        "alt",
+        "aria-description",
+        "aria-label",
+        "aria-placeholder",
+        "aria-roledescription",
+        "aria-valuetext",
+        "label",
+        "placeholder",
+        "title",
+    }
+)
+# `<input>` 省略 type 或使用以下静态 type 时，静态 value / defaultValue 面向用户可见。
+INPUT_VISIBLE_VALUE_TYPES = frozenset(
+    {"", "text", "search", "url", "tel", "email", "number", "button", "submit", "reset"}
+)
+_DYNAMIC_INPUT_TYPE = "<dynamic>"
+_DOM_SELECTOR_CALLS = frozenset({"querySelector", "querySelectorAll", "closest", "matches"})
+_CALL_TARGET_RE = re.compile(r"([\w$]+)(?:\s*\?\.)?\s*\Z")
+_URL_PREFIXES = ("/api/", "/workbench?", "/workbench/", "https://", "http://")
+# React 自定义组件（大写标签）上属于样式/DOM/路由/协议的非可见结构属性。
+_JSX_COMPONENT_STRUCTURAL_ATTRS = frozenset(
+    {
+        "aria-activedescendant",
+        "aria-atomic",
+        "aria-busy",
+        "aria-checked",
+        "aria-controls",
+        "aria-current",
+        "aria-describedby",
+        "aria-disabled",
+        "aria-expanded",
+        "aria-haspopup",
+        "aria-hidden",
+        "aria-invalid",
+        "aria-labelledby",
+        "aria-live",
+        "aria-modal",
+        "aria-orientation",
+        "aria-owns",
+        "aria-pressed",
+        "aria-readonly",
+        "aria-required",
+        "aria-selected",
+        "aria-sort",
+        "class",
+        "className",
+        "download",
+        "field",
+        "for",
+        "formAction",
+        "guardId",
+        "href",
+        "htmlFor",
+        "icon",
+        "id",
+        "initialSection",
+        "inputMode",
+        "key",
+        "kind",
+        "layout",
+        "method",
+        "metric",
+        "mode",
+        "path",
+        "ref",
+        "rel",
+        "role",
+        "src",
+        "target",
+        "transfer",
+        "type",
+    }
+)
 # 片段末尾的有效记号：（可带成员访问点的）单词，或 ++/--/单个运算符。
 _JS_TAIL_RE = re.compile(r"(?:(\.)\s*)?([\w$]+)\s*\Z|(\+\+|--|\S)\s*\Z")
 _VALUE_OPERATORS = frozenset({"]", "++", "--"})
@@ -103,21 +183,67 @@ def _tail(fragment: str) -> Tuple[Optional[str], str]:
     return (START if word in _JS_REGEX_AFTER_WORDS else VALUE), word
 
 
+def input_value_is_visible(input_type: Optional[str]) -> bool:
+    if input_type is None:
+        return True
+    return input_type.strip().lower() in INPUT_VISIBLE_VALUE_TYPES
+
+
+def _is_url_text(text: str) -> bool:
+    return text.startswith(_URL_PREFIXES)
+
+
+def _jsx_attr_visible(tag_name: str, attr_name: str) -> bool:
+    if not attr_name:
+        return False
+    lower = attr_name.lower()
+    if lower.startswith("data-") or lower == "style":
+        return False
+    if tag_name and tag_name[0].islower():
+        return lower in HTML_VISIBLE_ATTRS
+    return attr_name not in _JSX_COMPONENT_STRUCTURAL_ATTRS
+
+
 class JsToken(NamedTuple):
     kind: str
     value: str
     line: int
 
 
+class _OpenTag:
+    __slots__ = ("name", "input_type", "input_values")
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.input_type: Optional[str] = None
+        self.input_values: List[Tuple[int, str]] = []
+
+
+class _TemplateFrame:
+    __slots__ = ("buf", "start_line", "is_url")
+
+    def __init__(self, start_line: int) -> None:
+        self.buf: List[str] = []
+        self.start_line = start_line
+        self.is_url: Optional[bool] = None
+
+
 class _JsLexer:
-    def __init__(self, text: str, collect_tokens: bool = False) -> None:
+    def __init__(self, text: str, collect_tokens: bool = False, collect_copy: bool = False) -> None:
         self.text = text
         self.comments: List[Tuple[int, str]] = []
         self.tokens: List[JsToken] = []
+        self.copy_texts: List[Tuple[int, str]] = []
         self.collect_tokens = collect_tokens
+        self.collect_copy = collect_copy
         self.stack: List[str] = []
+        self._tag_stack: List[_OpenTag] = []
+        self._elem_suppressed: List[bool] = []
+        self._template_stack: List[_TemplateFrame] = []
+        self._suppressed_depth = 0
         self.mode, self.prev, self.index = JS, START, 0
         self.word = ""
+        self._call_word = ""
         self.line, self.counted = 1, 0
 
     def _line_at(self, offset: int) -> int:
@@ -129,6 +255,30 @@ class _JsLexer:
     def _emit_token(self, kind: str, value: str, offset: int) -> None:
         if self.collect_tokens:
             self.tokens.append(JsToken(kind, value, self._line_at(offset)))
+
+    def _emit_copy_from_line(self, text: str, start_line: int) -> None:
+        if not self.collect_copy or self._suppressed_depth > 0 or not text:
+            return
+        for line_offset, chunk in enumerate(text.split("\n")):
+            stripped = chunk.strip()
+            if stripped:
+                self.copy_texts.append((start_line + line_offset, stripped))
+
+    def _emit_copy_lines(self, text: str, base_offset: int) -> None:
+        if not self.collect_copy or self._suppressed_depth > 0 or not text:
+            return
+        self._emit_copy_from_line(text, self._line_at(base_offset))
+
+    def _flush_open_tag(self, tag: _OpenTag) -> None:
+        if self.collect_copy and tag.name == "input" and tag.input_values and input_value_is_visible(tag.input_type):
+            for start_line, raw_value in tag.input_values:
+                self._emit_copy_from_line(raw_value, start_line)
+
+    def _emit_gap_obj_keys(self, gap: str, base_offset: int) -> None:
+        if not self.collect_copy or self._suppressed_depth > 0 or not gap:
+            return
+        for match in _JSX_OBJ_KEY_RE.finditer(gap):
+            self.copy_texts.append((self._line_at(base_offset + match.start()), match.group(1)))
 
     def _emit_gap_tokens(self, gap: str, base_offset: int) -> None:
         if not self.collect_tokens or not gap:
@@ -155,6 +305,7 @@ class _JsLexer:
             if token is None:
                 if self.mode == JS:
                     self._emit_gap_tokens(self.text[self.index :], self.index)
+                    self._emit_gap_obj_keys(self.text[self.index :], self.index)
                 return self.comments
             steps[self.mode](token)
 
@@ -171,15 +322,20 @@ class _JsLexer:
         value, start = token.group(), token.start()
         gap = self.text[self.index : start]
         self._emit_gap_tokens(gap, self.index)
+        self._emit_gap_obj_keys(gap, self.index)
         if value[0] in "/(<":
             kind, word = _tail(gap)
             if kind is not None:
                 self.prev, self.word = kind, word
+        if self.collect_copy and (value == "(" or value.startswith(("//", "/*"))) and gap.strip():
+            call_match = _CALL_TARGET_RE.search(gap)
+            self._call_word = call_match.group(1) if call_match is not None else ""
         self.index = token.end()
         if value.startswith(("//", "/*")):
             self._comment(token)
             return
         word, self.word = self.word, ""
+        call_word, self._call_word = self._call_word, ""
         if value == "/":
             literal = _JS_REGEX_RE.match(self.text, start) if self.prev == START else None
             if literal is not None:
@@ -188,66 +344,140 @@ class _JsLexer:
             self.prev = START if literal is None else VALUE
         elif value == "(":
             self._emit_token("punct", "(", start)
-            self.stack.append(CONTROL_PAREN if word in _CONTROL_WORDS else PAREN)
+            if word in _CONTROL_WORDS:
+                self.stack.append(CONTROL_PAREN)
+            elif self.collect_copy and call_word in _DOM_SELECTOR_CALLS:
+                self._suppressed_depth += 1
+                self.stack.append(SUPPRESSED_PAREN)
+            else:
+                self.stack.append(PAREN)
             self.prev = START
         elif value == ")":
             self._emit_token("punct", ")", start)
-            if self.stack and self.stack[-1] in (PAREN, CONTROL_PAREN):
-                self.prev = START if self.stack.pop() == CONTROL_PAREN else VALUE
+            if self.stack and self.stack[-1] in _PAREN_MODES:
+                popped = self.stack.pop()
+                if popped == SUPPRESSED_PAREN:
+                    self._suppressed_depth -= 1
+                self.prev = START if popped == CONTROL_PAREN else VALUE
             else:
                 self.prev = VALUE
         elif value == "<":
             if self.prev == START and _JSX_TAG_START_RE.match(self.text, self.index):
                 self.stack.append(JS)
                 self.mode = TAG
+                name_match = _JSX_TAG_NAME_RE.match(self.text, self.index)
+                self._tag_stack.append(_OpenTag(name_match.group(1) if name_match is not None else ""))
             self._emit_token("other", "<", start)
             self.prev = START
         elif value == "{":
             self._emit_token("punct", "{", start)
             self._enter_js(JS, start)
         elif value == "}":
-            popped = self.stack.pop() if self.stack and self.stack[-1] not in (PAREN, CONTROL_PAREN) else None
+            popped = self.stack.pop() if self.stack and self.stack[-1] not in _PAREN_MODES else None
             if popped is not None:
-                self.mode = popped
+                if popped == TAG_SUPPRESSED:
+                    self._suppressed_depth -= 1
+                    self.mode = TAG
+                else:
+                    self.mode = popped
+                    if popped == TEMPLATE and self.collect_copy:
+                        self._template_stack[-1].start_line = self._line_at(self.index)
             is_js_brace = popped is None or popped == JS
             self._emit_token("punct" if is_js_brace else "other", "}", start)
             self.prev = START
         elif value == "`":
             self._emit_token("other", "`", start)
             self.mode = TEMPLATE
+            if self.collect_copy:
+                self._template_stack.append(_TemplateFrame(self._line_at(self.index)))
         else:
-            self._emit_token("str", value[1:-1], start)
+            raw = value[1:-1]
+            self._emit_token("str", raw, start)
+            if not _is_url_text(raw):
+                self._emit_copy_lines(raw, start)
             self.prev = VALUE
 
     def _tag(self, token: Match[str]) -> None:
-        value = token.group()
+        value, start = token.group(), token.start()
+        gap = self.text[self.index : start]
         self.index = token.end()
         if value.startswith(("//", "/*")):
             self._comment(token)
         elif value == "{":
-            self._enter_js(TAG, token.start())
+            attr_match = _JSX_ATTR_NAME_RE.search(gap)
+            tag = self._tag_stack[-1]
+            attr_name = attr_match.group(1) if attr_match is not None else ""
+            if self.collect_copy and tag.name == "input" and attr_name.lower() == "type":
+                tag.input_type = _DYNAMIC_INPUT_TYPE
+            if self.collect_copy and attr_name and not _jsx_attr_visible(tag.name, attr_name):
+                self._suppressed_depth += 1
+                self._enter_js(TAG_SUPPRESSED, start)
+            else:
+                self._enter_js(TAG, start)
         elif value == "/>":
+            self._flush_open_tag(self._tag_stack.pop())
             self.mode, self.prev = self.stack.pop(), VALUE
         elif value == ">":
+            tag = self._tag_stack.pop()
+            self._flush_open_tag(tag)
+            suppress_body = self.collect_copy and tag.name == "style"
+            self._elem_suppressed.append(suppress_body)
+            if suppress_body:
+                self._suppressed_depth += 1
             self.mode = TEXT
+        elif self.collect_copy:
+            attr_match = _JSX_ATTR_NAME_RE.search(gap)
+            attr_name = attr_match.group(1) if attr_match is not None else ""
+            tag = self._tag_stack[-1]
+            raw = value[1:-1]
+            if tag.name == "input":
+                if attr_name.lower() == "type":
+                    tag.input_type = raw
+                    return
+                if attr_name in ("value", "defaultValue"):
+                    tag.input_values.append((self._line_at(start), raw))
+                    return
+            if _jsx_attr_visible(tag.name, attr_name):
+                self._emit_copy_lines(raw, start)
 
     def _text(self, token: Match[str]) -> None:
-        value = token.group()
+        value, start = token.group(), token.start()
+        if self.collect_copy:
+            self._emit_copy_lines(self.text[self.index : start], self.index)
         self.index = token.end()
         if value == "<":
             self.stack.append(TEXT)
             self.mode = TAG
+            name_match = _JSX_TAG_NAME_RE.match(self.text, self.index)
+            self._tag_stack.append(_OpenTag(name_match.group(1) if name_match is not None else ""))
         elif value == "{":
-            self._enter_js(TEXT, token.start())
+            self._enter_js(TEXT, start)
         else:
+            if self._elem_suppressed.pop():
+                self._suppressed_depth -= 1
             self.mode, self.prev = self.stack.pop(), VALUE
 
     def _template(self, token: Match[str]) -> None:
-        value = token.group()
+        value, start = token.group(), token.start()
+        if self.collect_copy:
+            frame = self._template_stack[-1]
+            if value.startswith("\\"):
+                frame.buf.append(self.text[self.index : token.end()])
+            else:
+                frame.buf.append(self.text[self.index : start])
+                segment = "".join(frame.buf)
+                frame.buf.clear()
+                if frame.is_url is None:
+                    frame.is_url = _is_url_text(segment)
+                    if frame.is_url:
+                        self._suppressed_depth += 1
+                self._emit_copy_from_line(segment, frame.start_line)
         self.index = token.end()
         if value == "${":
-            self._enter_js(TEMPLATE, token.start())
+            self._enter_js(TEMPLATE, start)
         elif value == "`":
+            if self.collect_copy and self._template_stack.pop().is_url:
+                self._suppressed_depth -= 1
             self.mode, self.prev = JS, VALUE
 
 
@@ -261,6 +491,13 @@ def js_code_tokens(text: str) -> List[JsToken]:
     lexer = _JsLexer(text, collect_tokens=True)
     lexer.run()
     return lexer.tokens
+
+
+def js_copy_texts(text: str) -> List[Tuple[int, str]]:
+    """前端 JS/JSX 里的用户可见文案候选 (行号, 文本)：字符串字面量、模板文本段、JSX 文本、中文对象键与可见 JSX 属性。"""
+    lexer = _JsLexer(text, collect_copy=True)
+    lexer.run()
+    return lexer.copy_texts
 
 
 def _comment_hits(

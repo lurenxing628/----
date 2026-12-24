@@ -27,8 +27,6 @@ from core.models.workbench_calendar_file import (
     FILE_SPAN_TEXT,
     LABELS,
     MAX_RANGE_DAYS,
-    NULL_ONLY_FOR_REMARK,
-    NULLABLE,
     NUMERIC,
     PERMISSION_REMEDY,
     READONLY,
@@ -66,18 +64,31 @@ def row_blocked(row) -> bool:
     return bool(row["errors"])
 
 
-def zero_hour_workday_note(after: Dict[str, Any], periods, subject: str) -> Optional[str]:
-    """工作日却没有可排工时时的预检提醒；全局与个人日历文件共用这句事实和补救办法，subject 写明排不进来的是谁。
-
-    只有把工作时段数明确填成 0 才会走到这里：假期改成工作日却没填时段，在保存规则里就被拒绝了。
-    补上时段还不够：两项许可都是否时这一天照样排不了产，所以补救办法连许可一起说。
-    """
-    if after["day_type"] != "workday" or periods:
-        return None
-    return (
-        "这一天是工作日，但可排工时是 0，排产时" + subject + "一道工序也排不进来。"
-        "要上班请填班次起止或工作时段，并把要排的那一类（允许普通件或允许急件）填「是」；要休息请把类型填成「假期」。"
-    )
+def calendar_row_note(
+    after: Dict[str, Any],
+    facts: PeriodFacts,
+    *,
+    schedulable: bool,
+    subject: str,
+    defaulted_type: bool,
+) -> Optional[str]:
+    """日历文件单行写入前的异常确认说明；全局与个人日历共用，返回非空说明即要求用户确认。"""
+    if after["day_type"] == "holiday" and schedulable:
+        return "这一天是假期但安排了工时，能排产，日历页上这一天显示为可排产；" + EFFICIENCY_BLANK_RULE + "。"
+    if facts.periods and not schedulable:
+        weekend_default = defaulted_type and after["day_type"] == "holiday"
+        return (
+            "这一天安排了工时，但普通件和急件都不允许，"
+            + subject
+            + "实际一道工序也排不进来。"
+            + (WEEKEND_DEFAULT_RULE if weekend_default else PERMISSION_REMEDY)
+        )
+    if after["day_type"] == "workday" and not facts.periods:
+        return (
+            "这一天是工作日，但可排工时是 0，排产时" + subject + "一道工序也排不进来。"
+            "要上班请填班次起止或工作时段，并把要排的那一类（允许普通件或允许急件）填「是」；要休息请把类型填成「假期」。"
+        )
+    return None
 
 
 def schedulable_hours(row: Dict[str, Any], facts: PeriodFacts) -> float:
@@ -132,7 +143,7 @@ def check_calendar_file_span(start_day: date, end_day: date) -> None:
     """导入文件里未阻断行的最早与最晚日期跨度准入；全局与个人日历文件共用。"""
     if (end_day - start_day).days + 1 > MAX_RANGE_DAYS:
         raise ValidationError(
-            FILE_SPAN_TEXT + "超过 " + str(MAX_RANGE_DAYS) + " 天，一行都没有导入。请拆成几个文件分次上传。",
+            FILE_SPAN_TEXT + "超过 " + str(MAX_RANGE_DAYS) + " 天，请拆成多个文件分批上传。",
             field="date",
         )
 
@@ -338,10 +349,6 @@ class WorkbenchCalendarFileService:
 
     def _value(self, key: str, raw: Any) -> Any:
         if raw is None:
-            if key not in NULLABLE[self.kind]:
-                raise ValidationError(
-                    NULL_ONLY_FOR_REMARK + "。要把整天恢复成默认规则请到日历页用范围清除。", field=key
-                )
             return None
         if key in CLOCK_FIELDS[self.kind]:
             return operator_clock(read_clock(raw, key), key)
@@ -411,33 +418,18 @@ class WorkbenchCalendarFileService:
                 if row["before"][key] != row["after"][key]
             }
             row["result"] = "update" if row["changes"] else "unchanged"
-        self._add_notes(row, after, periods=facts.periods, defaulted_type=builds_from_default(fields, before["row"]))
-
-    def _add_notes(self, row, after, *, periods: PeriodFactsCache, defaulted_type: bool) -> None:
-        # 不写入的行不提醒、也不要求确认：原样再导一次已确认过的天，不必每次再勾一遍（与关系文件同一口径）。
-        if after is None or row["result"] == "unchanged":
-            return
-        facts = periods.get(after["periods_json"])
-        schedulable = is_working_row(after, facts.periods)
-        if after["day_type"] == "holiday" and schedulable:
-            row["notes"].append(
-                "这一天是假期但安排了工时，能排产，日历页上这一天显示为可排产；" + EFFICIENCY_BLANK_RULE + "。"
+        if after is not None and row["result"] != "unchanged":
+            period_facts = facts.periods.get(after["periods_json"])
+            note = calendar_row_note(
+                after,
+                period_facts,
+                schedulable=is_working_row(after, period_facts.periods),
+                subject="",
+                defaulted_type=builds_from_default(fields, before["row"]),
             )
-            row["requires_confirmation"] = True
-        if facts.periods and not schedulable:
-            # 有工时却两项许可都是否，排产时一道工序也排不进来（roadmap 4.5 要求预检说清楚）。
-            # 没登记过、类型留空而存成假期的只有按默认规则的周末，它两项默认为否，附上填写说明里那条周末规则；
-            # 其余情况的否都是文件或原记录给的，只说补救办法。
-            weekend_default = defaulted_type and after["day_type"] == "holiday"
-            row["notes"].append(
-                "这一天安排了工时，但普通件和急件都不允许，实际一道工序也排不进来。"
-                + (WEEKEND_DEFAULT_RULE if weekend_default else PERMISSION_REMEDY)
-            )
-            row["requires_confirmation"] = True
-        zero_hours = zero_hour_workday_note(after, facts.periods, "")
-        if zero_hours is not None:
-            row["notes"].append(zero_hours)
-            row["requires_confirmation"] = True
+            if note is not None:
+                row["notes"].append(note)
+                row["requires_confirmation"] = True
 
     @staticmethod
     def _public_row(row: Dict[str, Any], *, periods: PeriodFactsCache) -> Dict[str, Any]:

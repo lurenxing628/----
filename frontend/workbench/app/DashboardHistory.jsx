@@ -46,9 +46,9 @@ function History({ read, item, selected, onPage, onSelect, rows, onHandle, busy 
       </div>
       {item && (
         <div className="dy-tools">
+          <span className="dy-muted">当前：</span>
           <P.Risk risk={item.risk} />
           <P.Status handling={item.handling} />
-          <span>当前状态</span>
         </div>
       )}
       <ErrorBox error={read.error} />
@@ -57,18 +57,18 @@ function History({ read, item, selected, onPage, onSelect, rows, onHandle, busy 
       {history && (
         <>
           {!history.items.length && <EmptyState kind="empty" title="该条目尚无处置历史。" />}
-          {history.items.map((h) => (
-            <article className="dy-history" key={h.history_ref} data-history-sequence={h.sequence}>
+          {history.items.map((entry) => (
+            <article className="dy-history" key={entry.history_ref} data-history-sequence={entry.sequence}>
               <div className="dy-heading">
                 <b>
-                  第 {h.sequence} 次 · {C.statuses[h.before.status]} → {C.statuses[h.after.status]}
-                  {h.action === 'reopen' ? ' · 重新打开' : ''}
+                  第 {entry.sequence} 次 · {C.statuses[entry.before.status]} → {C.statuses[entry.after.status]}
+                  {entry.action === 'reopen' ? ' · 重新打开' : ''}
                 </b>
-                <time>{WorkbenchFormat.dateTime(h.recorded_at)}</time>
+                <time>{WorkbenchFormat.dateTime(entry.recorded_at)}</time>
               </div>
-              <p>{(h.action === 'reopen' ? '重开原因：' : '原因说明：') + P.value(h.reason)}</p>
-              <div className="dy-muted">记录人 {h.local_operator}</div>
-              <WorkbenchReference entries={{ 结果编号: h.receipt_ref }} />
+              <p>{(entry.action === 'reopen' ? '重开原因：' : '原因说明：') + P.value(entry.reason)}</p>
+              <div className="dy-muted">记录人 {entry.local_operator}</div>
+              <WorkbenchReference entries={{ 结果编号: entry.receipt_ref }} />
               <details className="dy-evidence">
                 <summary>变更前后及完成凭据</summary>
                 <div className="wb-table-frame dy-scroll" data-sticky-head>
@@ -82,35 +82,32 @@ function History({ read, item, selected, onPage, onSelect, rows, onHandle, busy 
                       </tr>
                     </thead>
                     <tbody>
-                      {['status', ...C.fields.filter((k) => k !== 'evidence_ref')].map((k) => (
+                      {['status', ...C.fields].map((k) => (
                         <tr key={k}>
                           <td>{C.labels[k]}</td>
-                          <td>{k === 'status' ? C.statuses[h.before[k]] : P.value(h.before[k])}</td>
-                          <td>{k === 'status' ? C.statuses[h.after[k]] : P.value(h.after[k])}</td>
+                          <td>{k === 'status' ? C.statuses[entry.before[k]] : P.value(entry.before[k])}</td>
+                          <td>{k === 'status' ? C.statuses[entry.after[k]] : P.value(entry.after[k])}</td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
                 </div>
-                <WorkbenchReference
-                  entries={{ 变更前附件编号: h.before.evidence_ref, 变更后附件编号: h.after.evidence_ref }}
-                />
               </details>
               <Button
                 reasonDisplay="inline"
                 className="mini"
                 icon="search"
-                aria-label={'查看第 ' + h.sequence + ' 次原始依据'}
-                onClick={() => setSource(source === h.history_ref ? '' : h.history_ref)}
+                aria-label={'查看第 ' + entry.sequence + ' 次原始依据'}
+                onClick={() => setSource(source === entry.history_ref ? '' : entry.history_ref)}
               >
                 原始依据
               </Button>
-              {source === h.history_ref && (
+              {source === entry.history_ref && (
                 <div className="dy-note">
-                  <div>当时来源 · {WorkbenchFormat.dateTime(h.source_snapshot.as_of)}</div>
-                  <WorkbenchReference entries={{ 历史来源编号: h.source_snapshot.snapshot_ref }} />
-                  <P.Risk risk={h.source_snapshot.source.risk} />
-                  <P.Evidence source={h.source_snapshot.source.source} />
+                  <div>当时记录 · {WorkbenchFormat.dateTime(entry.source_snapshot.as_of)}</div>
+                  <WorkbenchReference entries={{ 历史来源编号: entry.source_snapshot.snapshot_ref }} />
+                  <P.Risk risk={entry.source_snapshot.source.risk} />
+                  <P.Evidence source={entry.source_snapshot.source.source} />
                 </div>
               )}
             </article>

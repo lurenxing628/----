@@ -206,8 +206,8 @@ function Chain({ index, model, selected, report, criticalVisible, disabled = fal
         const targets =
           inSeg !== null && outSeg !== null && inSeg !== outSeg
             ? [
-                { segIndex: inSeg, role: 'in', prefix: '入段 · ' },
-                { segIndex: outSeg, role: 'out', prefix: '出段 · ' },
+                { segIndex: inSeg, role: 'in', prefix: '前接 · ' },
+                { segIndex: outSeg, role: 'out', prefix: '后接 · ' },
               ]
             : [{ segIndex: inSeg !== null ? inSeg : outSeg, role: null, prefix: '' }];
         return (
@@ -228,7 +228,7 @@ function Chain({ index, model, selected, report, criticalVisible, disabled = fal
                     ' / ' +
                     parts.length +
                     ' 段' +
-                    (part.kind === 'planned' ? '计划' : '实占')
+                    (part.kind === 'planned' ? '计划' : '报工')
                   : null;
               const start = part ? part.start : node.start,
                 end = part ? part.end : node.end;
@@ -358,9 +358,7 @@ function Range({ scope, resources, onApply, busy }) {
           }}
         >
           {resources === null ? (
-            <option value={draft.resource_ref || ''}>
-              {draft.resource_ref ? '已选资源（选项待读取）' : '资源选项待读取'}
-            </option>
+            <option value={draft.resource_ref || ''}>{draft.resource_ref ? '已选资源（加载中）' : '资源加载中'}</option>
           ) : (
             <>
               <option value="">全部计划或实际资源</option>
@@ -393,7 +391,7 @@ function Range({ scope, resources, onApply, busy }) {
         />
       </label>
       <Button icon="plus" disabled={!entry.trim()} onClick={add}>
-        添加批次
+        加入批次
       </Button>
       {batches.length > 0 && (
         <details className="fg-batch-list" open={listOpen} onToggle={(e) => setListOpen(e.currentTarget.open)}>
@@ -420,7 +418,7 @@ function Range({ scope, resources, onApply, busy }) {
               setEntry('');
             }}
           >
-            清空批次
+            清除批次
           </Button>
         </details>
       )}

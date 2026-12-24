@@ -2,7 +2,7 @@ import React from './shared/runtime/react.js';
 import B from './BatchContract.js';
 import APSBatchAPI from './BatchAPI.js';
 import T from './WorkbenchTerms.js';
-import { Button, Modal, ErrorBox, Issues, Icon, Field } from './ResourceControls.jsx';
+import { Button, CommandAction, Modal, ErrorBox, Issues, Icon, Field } from './ResourceControls.jsx';
 import APSWorkbenchTransport from './shared/network/transport.js';
 import { display, rawDateEntry } from './BatchControls.jsx';
 import { useImportFlow } from './shared/session/useImportFlow.js';
@@ -96,7 +96,7 @@ function PreviewRow({ row }) {
                   })}
                 {readiness !== null && <div>确认后页面显示：{B.readyLabel(readiness.display_ready_status)}</div>}
                 {readiness !== null && readiness.material_review_required && (
-                  <div>改了数量，这个批次的物料需求要逐行复核需求量，复核前齐套显示待核对。</div>
+                  <div>改了数量，这个批次的物料需求要逐行复核需求量，复核前齐套状态为待核对。</div>
                 )}
               </div>
             )}
@@ -156,7 +156,8 @@ function BatchFiles({ mode: operation, scope, selected, ticket, command, onClose
     dirty: importing && !!file,
     guardId,
     guardMessage: '批次导入还没有完成，离开会放弃已选文件、预检结果或未确认的提交。',
-    unconfirmedMessage: '上次批次导入提交结果尚未确认，可能已生效；离开将放弃原提交编号，请先刷新列表核对。',
+    unconfirmedMessage:
+      '上次批次导入操作尚未收到结果，可能已生效；离开将无法核对本次结果，请先点「重试并核对结果」或刷新列表核对。',
     onCommitted: importing ? onCommitted : undefined,
     onClose,
     onCleanup: () => {
@@ -265,8 +266,8 @@ function BatchFiles({ mode: operation, scope, selected, ticket, command, onClose
           : replacing && !acknowledged
             ? '请先核对将删除的全部批次，并勾选确认。'
             : '';
-  // 「确认导入」按钮与发送函数读同一份条件：只看当前已发布的预检；未决时只按原键重放。
-  const importBlocked = command.unconfirmed ? locked : locked || preview === null || Boolean(importReason);
+  // 「确认导入」按钮与发送函数共用同一条件：仅表达可发起新导入；未决时由 CommandAction 按原键重放。
+  const importBlocked = editLocked || preview === null || Boolean(importReason);
   const shownError = error || template.error || previewSession.error || exporter.error || sheet.error;
   // 清除重导要删的批次里有物料需求时，后端带一条清料提醒（与批量删除同一条）：放在核对勾选旁边，不在提示列表里重复。
   const purge = preview === null ? null : preview.warnings.find((item) => item.code === PURGE);
@@ -290,10 +291,6 @@ function BatchFiles({ mode: operation, scope, selected, ticket, command, onClose
   }
   function confirmImport() {
     if (importBlocked) return;
-    if (command.unconfirmed) {
-      replayImport();
-      return;
-    }
     if (checkExpired()) return;
     setError(null);
     template.clear();
@@ -327,17 +324,24 @@ function BatchFiles({ mode: operation, scope, selected, ticket, command, onClose
                   >
                     {hasRecheck ? '重新预检' : '开始预检'}
                   </Button>
-                  {preview && (
-                    <Button
-                      transfer="import"
-                      className={'btn ' + (replacing ? 'danger' : 'primary')}
-                      disabled={importBlocked}
-                      reason={command.unconfirmed ? '' : importReason}
-                      onClick={confirmImport}
-                    >
-                      确认导入
-                    </Button>
-                  )}
+                  <CommandAction
+                    pending={command.unconfirmed}
+                    busy={command.busy}
+                    locked={locked}
+                    onReplay={replayImport}
+                  >
+                    {preview && (
+                      <Button
+                        transfer="import"
+                        className={'btn ' + (replacing ? 'danger' : 'primary')}
+                        disabled={importBlocked}
+                        reason={importReason}
+                        onClick={confirmImport}
+                      >
+                        确认导入
+                      </Button>
+                    )}
+                  </CommandAction>
                 </>
               )
             ) : (
@@ -483,7 +487,7 @@ function BatchFiles({ mode: operation, scope, selected, ticket, command, onClose
                   disabled={locked || !selected.length}
                   onChange={() => setSelection('selected')}
                 />
-                导出选中 {selected.length} 个批次（含隐藏选中项）
+                导出选中 {selected.length} 个批次（含其他页已选）
               </label>
               <label>
                 <input
@@ -497,7 +501,7 @@ function BatchFiles({ mode: operation, scope, selected, ticket, command, onClose
               </label>
             </div>
           )}
-          <Feedback command={command} onReplay={replayImport} />
+          <Feedback command={command} />
           {done && importing && command.result && <p role="status">{batchImportSummary(command.result)}</p>}
         </div>
       </Modal>

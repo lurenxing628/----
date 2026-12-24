@@ -42,7 +42,7 @@ function toggleKeys(value, changed, enabled) {
     if ((mode === 'include') === enabled) keys.add(key);
     else keys.delete(key);
   });
-  if (keys.size > 50000) throw failure('本次选择会使本列筛选超过 50000 个值，原条件没有改动。请先清除或减少已选范围。');
+  if (keys.size > 50000) throw failure('本次选择会使本列筛选超过 50000 个值，请先清除或减少已选范围。');
   return { mode, values: Array.from(keys).sort() };
 }
 function groupState(value, keys) {

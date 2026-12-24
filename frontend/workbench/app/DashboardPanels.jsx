@@ -3,7 +3,6 @@ import C from './DashboardContract.js';
 import T from './WorkbenchTerms.js';
 import { Button, Issues, MetricValue, Pager as BasePager, EmptyState, Modal, ErrorBox } from './ResourceControls.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
-import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import DashboardEvidence from './DashboardEvidence.jsx';
 import ArrangementExecutor from './ArrangementExecutor.js';
 import WorkbenchDetailPanel from './WorkbenchDetailPanel.jsx';
@@ -28,11 +27,11 @@ function navigationTarget(n) {
       Object.prototype.hasOwnProperty.call(navigationLabels, n.view) &&
       object(n.context) &&
       typeof n.enabled === 'boolean',
-    '这条记录的跳转目标不对，页面没有跳转。请刷新后重试。',
+    '这条记录的跳转目标无效，请刷新后重试。',
   );
   C.check(
     n.enabled || (typeof n.reason === 'string' && n.reason.trim().length > 0),
-    '这条记录暂时打不开，页面没有跳转。请刷新后重试。',
+    '这条记录暂时打不开，请刷新后重试。',
   );
   return navigationLabels[n.view];
 }
@@ -102,8 +101,8 @@ const overviewScopes = {
   actual: '当前正式计划',
   external: '当前正式计划 · 已登记外协单',
   downtime: '当前正式计划',
-  material: '全库活跃批次',
-  pending: '全库活跃',
+  material: '全部未结案批次',
+  pending: '全部未结案批次',
 };
 
 function Overview({
@@ -145,7 +144,7 @@ function Overview({
               </strong>
               <small data-overview-scope={k}>{overviewScopes[k]}</small>
               <small>
-                {k === 'pressure' ? (pressureUnavailable ? '暂无法计算' : '日峰值占用率 ≥ 90%') : '全部待排批次'}
+                {k === 'pressure' ? (pressureUnavailable ? '暂无法计算' : '单日最高占用率 ≥ 90%') : '全部待排批次'}
               </small>
               {p &&
                 k === 'pressure' &&
@@ -154,10 +153,10 @@ function Overview({
                   <small>
                     {[
                       p.unknown_resources > 0 &&
-                        (analysis.issues.some(isCalendarLimitIssue) ? '班表未读取 ' : '可排时间未记录 ') +
+                        (analysis.issues.some(isCalendarLimitIssue) ? '班表未读取 ' : '未配班表 ') +
                           p.unknown_resources +
                           ' 项',
-                      p.zero_capacity_resources > 0 && '没有可排时间 ' + p.zero_capacity_resources + ' 项',
+                      p.zero_capacity_resources > 0 && '可用工时为 0（' + p.zero_capacity_resources + ' 项）',
                     ]
                       .filter(Boolean)
                       .join(' · ')}
@@ -340,7 +339,7 @@ function Pager({ page, busy, onPage, onSize, label = '清单' }) {
       onPage={onPage}
       onSize={onSize}
       label={label}
-      sizeLabel="每页条目数"
+      sizeLabel="每页条数"
       unit="项"
     />
   );
@@ -561,29 +560,22 @@ function Gaps({ categories, selected, analysis }) {
 
 function Facts({ handling }) {
   return (
-    <>
-      <dl className="dy-facts">
-        {['status', ...C.fields.filter((k) => k !== 'evidence_ref')].map((k) => (
-          <div key={k}>
-            <dt>{C.labels[k]}</dt>
-            <dd>
-              {k === 'status'
-                ? C.statuses[handling.status]
-                : k === 'completed_at'
-                  ? WorkbenchFormat.dateTime(handling[k])
-                  : k === 'deadline'
-                    ? dateOnly(handling[k])
-                    : value(handling[k])}
-            </dd>
-          </div>
-        ))}
-      </dl>
-      {handling.evidence_ref ? (
-        <WorkbenchReference entries={{ 已核验附件编号: handling.evidence_ref }} />
-      ) : (
-        <p className="dy-muted">未关联已核验附件</p>
-      )}
-    </>
+    <dl className="dy-facts">
+      {['status', ...C.fields].map((k) => (
+        <div key={k}>
+          <dt>{C.labels[k]}</dt>
+          <dd>
+            {k === 'status'
+              ? C.statuses[handling.status]
+              : k === 'completed_at'
+                ? WorkbenchFormat.dateTime(handling[k])
+                : k === 'deadline'
+                  ? dateOnly(handling[k])
+                  : value(handling[k])}
+          </dd>
+        </div>
+      ))}
+    </dl>
   );
 }
 
@@ -602,9 +594,6 @@ function Detail({ item, busy, onHandle, onHistory, navigate, onClose }) {
     >
       <section className="dy-detail" aria-label="条目详情" data-detail-ref={item.item_ref} aria-busy={busy}>
         <div className="dy-heading">
-          <h3>
-            {item.subject} · {C.categories[item.category]}
-          </h3>
           <div className="dy-tools">
             <Risk risk={item.risk} />
             <Status handling={item.handling} />
@@ -666,10 +655,8 @@ function NavigationConfirmation({ entry, error, onClose, onConfirm }) {
           {item.subject} · {C.categories[item.category]}
         </h3>
         <p role="status">{navigation.reason}</p>
-        <div className="dy-context">{item.source_state === 'current' ? '当前来源' : '这条来源现在没有评估'}</div>
-        <WorkbenchReference entries={{ 条目编号: item.item_ref }} />
+        {item.source_state !== 'current' && <div className="dy-context">该记录已不在当前正式计划或当前范围内。</div>}
         <Evidence source={item.source} />
-        <p>这条记录和它的处置状态都没有变。</p>
         <ErrorBox error={error} />
       </div>
     </Modal>
@@ -703,7 +690,7 @@ function Candidates({ data, busy, navigate }) {
       </div>
       <Issues issues={c.issues} />
       {c.state === 'unavailable' ? (
-        <EmptyState kind="empty" title="候选方案列表读不到。" hint="请点右上角的「刷新值班台」按钮重试。" />
+        <EmptyState kind="empty" title="候选方案列表暂时无法读取。" hint="请点页面顶部的「刷新」按钮重试。" />
       ) : !c.runs.length ? (
         <EmptyState kind="empty" title="还没有排产记录。" />
       ) : (
@@ -769,7 +756,7 @@ function ExternalRegistration({ summary, busy, navigate }) {
           <dl className="dy-facts">
             {[
               ['receipt_count', '全部登记'],
-              ['current_receipt_count', '来源未失效的登记'],
+              ['current_receipt_count', '有效外协单'],
               ['awaiting_return_count', '待回厂'],
               ['overdue_count', '超期未回'],
               ['returned_count', '已回厂'],

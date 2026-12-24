@@ -131,7 +131,7 @@ class DraftPrecedence:
                 "请按最新现场刷新或基于新排产结果重新试调。"
                 if inactive
                 else "前一道工序不在这份草稿里，现场也没有它已确认完工的记录，系统定不了这道工序的开工时间。"
-                "请基于已安排前道的正式计划或候选重新建立试调，或待最新现场补齐后按最新现场刷新。"
+                "请基于已安排前道的正式计划或候选方案新增试调，或待最新现场补齐后按最新现场刷新。"
             )
             return issue(name, message, edge.row["task_ref"], related)
         template = (
@@ -139,7 +139,7 @@ class DraftPrecedence:
             "请按最新现场刷新或基于新排产结果重新试调。"
             if inactive
             else "{label}已实际开工，但前一道工序不在这份草稿里且现场没有确认完工记录，无法核定开工依据。"
-            "请基于已安排前道的正式计划或候选重新建立试调，或待最新现场补齐后按最新现场刷新。"
+            "请基于已安排前道的正式计划或候选方案新增试调，或待最新现场补齐后按最新现场刷新。"
         )
         return _node_issue(edge.node, name, template, related)
 

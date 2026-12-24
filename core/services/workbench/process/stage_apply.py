@@ -133,7 +133,7 @@ def source_group_changes(changes, operations, groups, *, include_issues: bool):
         elif not group_suppliers_consistent(group, (row[2] for row in values)):
             raise WorkbenchCommandRejected(
                 "group_supplier_mismatch",
-                "外协段 {} 至 {} 的供应商必须一致。请整段更换供应商，或先在工时定额页拆分外协段。".format(
+                "合并外协组 {} 至 {} 的供应商必须一致。请整组更换供应商，或先在工时定额页拆分合并外协组。".format(
                     group["start_seq"], group["end_seq"]
                 ),
                 422,
@@ -148,9 +148,7 @@ def _merged_hours_groups(payload, active, groups):
     active_groups = {row["ext_group_id"] for row in active.values() if row["ext_group_id"] is not None}
     merged = {row["ref"]: row for row in groups if row["group_id"] in active_groups and row["merge_mode"] == "merged"}
     if set(merged) != {row["ref"] for row in payload["groups"]}:
-        raise WorkbenchCommandRejected(
-            "group_set_mismatch", "必须完整提供当前有效合并外协组的总周期，不能包含逐序组或其他组。"
-        )
+        raise WorkbenchCommandRejected("group_set_mismatch", "必须完整提供当前有效合并外协组的总周期，不能包含其他组。")
     return merged
 
 
@@ -164,7 +162,7 @@ def _hours_fields(row, old, merged_keys):
         if row["ext_us"] is not None and row["ext_us"] != old["ext_us"]:
             raise WorkbenchCommandRejected(
                 "group_cycle_only",
-                "工序 {} 使用整段外协周期，请修改外协段总周期；逐序旧周期不会参与当前排产。".format(old["seq"]),
+                "工序 {} 使用合并外协组总周期，请修改合并周期；逐序旧周期不会参与当前排产。".format(old["seq"]),
                 422,
                 fields=("operations." + old["ref"] + ".external_days",),
             )
@@ -172,7 +170,7 @@ def _hours_fields(row, old, merged_keys):
     if "ext_us" in row and row["ext_us"] is None:
         raise WorkbenchCommandRejected(
             "external_days_required",
-            "不是合并组的外协工序必须填正数周期，不能留空。",
+            "非合并外协组的外协工序必须填正数周期，不能留空。",
             422,
             fields=("operations." + old["ref"] + ".external_days",),
         )

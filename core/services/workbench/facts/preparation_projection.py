@@ -1,6 +1,7 @@
 """The saved standard requirement, its actual allocation and coverage summaries."""
 
-from typing import Any, Dict, Mapping, Optional
+from collections import defaultdict
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from core.models.enums import OperationQuantityBasis, OperationRequirementRole, OperationSetupState, SourceType
 from core.models.workbench_run_effort import hours_or_none
@@ -88,6 +89,44 @@ def _execution_fields(execution) -> Dict[str, Any]:
     }
 
 
+def build_external_group_labels(entries) -> Dict[Tuple[str, str, Optional[str]], str]:
+    """Map each real merged-external cycle key ``(batch_id, group_ref, piece_id)`` to a stable readable Chinese label
+    ordered by earliest sequence (then ``group_ref``) within each ``(batch_id, piece_id)``."""
+    first_seq: Dict[Tuple[str, str, Optional[str]], int] = {}
+    for batch_id, group_ref, piece_id, seq in entries:
+        if group_ref is None:
+            continue
+        key = (batch_id, group_ref, piece_id)
+        if key not in first_seq or seq < first_seq[key]:
+            first_seq[key] = seq
+    by_scope: Dict[Tuple[str, Optional[str]], List[Tuple[int, str]]] = defaultdict(list)
+    for (batch_id, group_ref, piece_id), seq in first_seq.items():
+        by_scope[(batch_id, piece_id)].append((seq, group_ref))
+    labels: Dict[Tuple[str, str, Optional[str]], str] = {}
+    for (batch_id, piece_id), members in by_scope.items():
+        members.sort()
+        prefix = f"{batch_id} · 分件 {piece_id}" if piece_id is not None and piece_id != "" else batch_id
+        for index, (_seq, group_ref) in enumerate(members, 1):
+            labels[(batch_id, group_ref, piece_id)] = f"{prefix} · 外协组 {index}"
+    return labels
+
+
+def resolve_external_group_label(
+    group_labels: Mapping[Tuple[str, str, Optional[str]], str],
+    *,
+    batch_id: str,
+    group_ref: Optional[str],
+    piece_id: Optional[str],
+) -> Optional[str]:
+    if group_ref is None:
+        return None
+    return group_labels[(batch_id, group_ref, piece_id)]
+
+
+def with_external_group_label(effort: Mapping[str, Any], label: Optional[str]) -> Dict[str, Any]:
+    return {**effort, "external_group_label": label}
+
+
 def project_operation_effort(
     runtime,
     standard,
@@ -97,6 +136,7 @@ def project_operation_effort(
     execution: Optional[Mapping[str, Any]],
     evidence_source,
     source_available=True,
+    external_group_label: Optional[str] = None,
 ) -> Dict[str, Any]:
     """The old standard remains visible without inventing a runtime split.
 
@@ -141,7 +181,7 @@ def project_operation_effort(
                         "code": "runtime_requirement_missing" if source_available else "reference_required",
                         "message": "这条记录未分别保存准备和加工所需的标准工时。"
                         if source_available
-                        else "此比较没有可用的基准安排。",
+                        else "此比较没有可用的对比基准安排。",
                     }
                 ]
             ),
@@ -179,6 +219,7 @@ def project_operation_effort(
         allocation_state=allocation_state,
         evidence_source=evidence_source,
         standard=standard,
+        external_group_label=external_group_label,
     )
     return result
 
@@ -202,7 +243,7 @@ def metric_summary(rows, field, *, available=True):
         else "complete"
     )
     reason = (
-        {"code": "reference_required", "message": "此比较没有可用的基准需求。"}
+        {"code": "reference_required", "message": "此比较没有可用的对比基准需求。"}
         if not available
         else {
             "code": "runtime_requirement_missing",

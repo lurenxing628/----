@@ -12,12 +12,25 @@
     "backend": [
       "core/services/workbench",
       "core/services/execution",
+      "core/services/common/excel_validators.py",
+      "core/services/material/stage_availability.py",
+      "core/services/process/template_source.py",
+      "core/services/scheduler/config/config_field_spec.py",
       "core/services/scheduler/template_lineage.py",
       "core/services/scheduler/template_lineage_query.py",
       "core/services/scheduler/execution/execution_ledger_adapter.py",
+      "core/services/scheduler/execution/execution_ledger_guard.py",
+      "core/services/system/workbench_overview.py",
       "web/routes/workbench",
+      "web/viewmodels/page_manuals_registry.py",
       "core/models/workbench_*.py",
+      "core/models/calendar_periods.py",
+      "core/models/external_context.py",
+      "core/models/objective.py",
+      "core/models/operation_log_labels.py",
+      "core/models/scheduler_public_errors.py",
       "core/shared/app_error_messages.py",
+      "core/shared/field_labels.py",
       "web/error_boundary.py",
       "web/error_handlers.py",
       "web/bootstrap/workbench_*.py",
@@ -356,7 +369,7 @@
     },
     {
       "term": "英文机制词",
-      "pattern": "Blob|MIME|SQLite|int64|(?<![A-Za-z])NUL(?![A-Za-z])|MiB|(?<![A-Za-z])key(?![A-Za-z])",
+      "pattern": "Blob|MIME|SQLite|int64|(?<![A-Za-z0-9_])NUL(?![A-Za-z0-9_])|MiB|(?<![A-Za-z0-9_])key(?![A-Za-z0-9_])",
       "replace": "不出现"
     },
     {
@@ -366,8 +379,9 @@
     },
     {
       "term": "表名列名",
-      "pattern": "(?<![A-Za-z.])[A-Z][A-Za-z]+\\.[a-z_]{2,}(?![A-Za-z])",
-      "replace": "不出现；只能进折叠编号区并配中文标签"
+      "pattern": "(?<![A-Za-z0-9_./])[A-Z][A-Za-z]+\\.(?!js\\b|jsx\\b|mjs\\b|cjs\\b|css\\b|html\\b|json\\b|svg\\b|png\\b|md\\b|py\\b|txt\\b|csv\\b|xlsx\\b)[a-z_]{2,}(?![A-Za-z0-9_])",
+      "replace": "不出现；只能进折叠编号区并配中文标签",
+      "scope": "any"
     },
     {
       "term": "分钟英文",
@@ -378,6 +392,56 @@
       "term": "北京时间",
       "pattern": "北京时间|时区|工厂本地|本地时间",
       "replace": "不写时区和“工厂本地”这类限定词，直接写提交时间 / 登记时间；格式提示写“请按 2026-09-13 08:30 这样填”"
+    },
+    {
+      "term": "底盘工序",
+      "pattern": "底盘工序|硬底保留|保留底盘",
+      "replace": "已有排产基础 / 沿用原计划"
+    },
+    {
+      "term": "算法黑话",
+      "pattern": "试切点|图搜索|排法计算预算|复用已算排法|进步曲线数值等价表|评分分量已知|松弛资源",
+      "replace": "按急单交期分批试排 / 工序关联优化 / 方案尝试次数上限 / 已复用方案 / 评分变化 / 放宽资源限制"
+    },
+    {
+      "term": "排产机制黑话",
+      "pattern": "零容量时段预约|名义班内供给上限|班表视界|背景实绩|排槽|在制续占",
+      "replace": "排在非工作时段 / 班表可排上限 / 班表范围 / 已报工，本侧无安排 / 安排时段 / 在加工继续占机"
+    },
+    {
+      "term": "系统内部黑话",
+      "pattern": "写入依据|远端删除|永久资源身份|保留的预检来源|全库活跃批次|按整包保存|服从最新解除记录|未进行像素|页面环境自检",
+      "replace": "改写为一线计划员易懂的短白话，不暴露内部存储或自检机制"
+    },
+    {
+      "term": "防呆自证句",
+      "pattern": "没有偷偷|没有替你|没有自动改成|没有自动换成|没有只导入前半部分|一行都没有导入|没有当成导出成功|不以演示数据替代|不会换成编号相同的|不会标为完成|原记录未覆盖|业务数据和刚才的操作结果都没有变化",
+      "replace": "直接说明实际结果和下一步操作，删除自证尾巴"
+    },
+    {
+      "term": "假警告与未开通附件",
+      "pattern": "还没有设置低库存的判断标准|未关联已核验附件",
+      "replace": "删除假低库存提示或未开通附件占位"
+    },
+    {
+      "term": "清空暗号",
+      "pattern": "\\\\N",
+      "replace": "改用中文“清除”，不在用户提示中暴露 \\N"
+    },
+    {
+      "term": "开发类型与上限词",
+      "pattern": "文字或 null|256 KiB|9007199254740991|(?<![A-Za-z0-9_])bool(?![A-Za-z0-9_])",
+      "replace": "改写为大白话（如“请填文字或留空 / 文件过大 / 超出允许范围 / 是或否”）"
+    },
+    {
+      "term": "重新新增",
+      "pattern": "重新新增",
+      "replace": "新增"
+    },
+    {
+      "term": "请下方查看",
+      "pattern": "请下方查看",
+      "replace": "请在下方查看"
     }
   ],
   "units": [
@@ -418,12 +482,6 @@
     },
     {
       "path": "static/docs/scheduler_manual.md",
-      "term": "(h) 表头",
-      "text": "换型时间\\(h\\)|单件工时\\(h\\)|有效加工工时\\(h\\)",
-      "why": "Excel 导入模板的真实列名，用户必须照抄"
-    },
-    {
-      "path": "static/docs/scheduler_manual.md",
       "term": "策略",
       "text": "外协周期策略",
       "why": "导入表的真实列名，用户必须照抄；与 core/models/workbench_resource_file.py 同一条豁免"
@@ -439,11 +497,6 @@
       "term": "预览",
       "text": "现在叫|→",
       "why": "旧名称对照表必须列出旧叫法"
-    },
-    {
-      "path": "core/models/workbench_process_file.py",
-      "term": "(h) 表头",
-      "why": "导入模板表头匹配键，改了旧文件导不进"
     },
     {
       "path": "core/models/workbench_dashboard_input.py",
@@ -463,51 +516,10 @@
       "why": "导入模板表头匹配键"
     },
     {
-      "path": "core/models/workbench_field_report_file.py",
-      "term": "(h) 表头",
-      "why": "现场报工导入文件的表头匹配键，改了旧文件导不进"
-    },
-    {
-      "path": "core/services/workbench/outsourcing/service.py",
-      "term": "对象",
-      "text": "未改读其他对象",
-      "why": "自 data/repositories 仓储层逐字上提的既有对外文案（仓储不裁决分簇要求错误码与文案逐字不变）；仓储目录从未纳入词表扫描，改词属独立文案裁决，待另行处理"
-    },
-    {
-      "path": "core/services/workbench/calibration/adoption_policy.py",
-      "term": "引用",
-      "text": "模板永久引用已失效或不存在，不能按图号和序号重新绑定。",
-      "why": "自 data/repositories 仓储层逐字上提的既有对外文案（仓储不裁决分簇要求错误码与文案逐字不变）；仓储目录从未纳入词表扫描，改词属独立文案裁决，待另行处理"
-    },
-    {
-      "path": "core/services/workbench/calibration/facts.py",
-      "term": "样本",
-      "text": "道，请缩小零件范围；未截断样本。",
-      "why": "自 data/repositories 仓储层逐字上提的既有对外文案（仓储不裁决分簇要求错误码与文案逐字不变）；仓储目录从未纳入词表扫描，改词属独立文案裁决，待另行处理"
-    },
-    {
-      "path": "core/services/workbench/trial/catalog.py",
-      "term": "明确刷新",
-      "text": "目录页码超过当前范围，请明确刷新目录。",
-      "why": "自 data/repositories 仓储层逐字上提的既有对外文案（仓储不裁决分簇要求错误码与文案逐字不变）；仓储目录从未纳入词表扫描，改词属独立文案裁决，待另行处理"
-    },
-    {
-      "path": "core/services/workbench/trial/catalog.py",
-      "term": "目录",
-      "text": "目录页码超过当前范围，请明确刷新目录。",
-      "why": "自 data/repositories 仓储层逐字上提的既有对外文案（仓储不裁决分簇要求错误码与文案逐字不变）；仓储目录从未纳入词表扫描，改词属独立文案裁决，待另行处理"
-    },
-    {
-      "path": "core/services/workbench/facts/trial_policy.py",
-      "term": "场景",
-      "text": "未找到指定试调场景。",
-      "why": "自 data/repositories 仓储层逐字上提的既有对外文案（仓储不裁决分簇要求错误码与文案逐字不变）；仓储目录从未纳入词表扫描，改词属独立文案裁决，待另行处理"
-    },
-    {
-      "path": "core/services/workbench/facts/trial_policy.py",
-      "term": "字段",
-      "text": "草稿安排字段不完整。",
-      "why": "自 data/repositories 仓储层逐字上提的既有对外文案（仓储不裁决分簇要求错误码与文案逐字不变）；仓储目录从未纳入词表扫描，改词属独立文案裁决，待另行处理"
+      "path": "frontend/workbench/app/ResourceFileContract.js",
+      "term": "策略",
+      "text": "外协周期策略",
+      "why": "导入表的真实列名，与 workbench_resource_file.py 和说明书一致"
     }
   ]
 }

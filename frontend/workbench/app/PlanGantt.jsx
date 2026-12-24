@@ -58,8 +58,8 @@ function Segment({ value, options, onChange, label, disabled = false }) {
 // 确保长资源名折行时各段起止与设备人员仍同行对应；单段或没有实占段的写整道工序。
 function PrintTasks({ items }) {
   return (
-    <section className="plan-print-tasks" aria-label="打印任务明细">
-      <h3>任务明细（图中编号）</h3>
+    <section className="plan-print-tasks" aria-label="打印工序明细">
+      <h3>工序明细（图中编号）</h3>
       {Array.from({ length: Math.ceil(items.length / 10) }, (_, chunk) => (
         <table key={chunk} className="plan-print-table plan-print-chunk">
           <colgroup>
@@ -79,6 +79,7 @@ function PrintTasks({ items }) {
           <tbody>
             {items.slice(chunk * 10, (chunk + 1) * 10).map(({ task, baseline }, index) => {
               const segments = task.occupied_segments.length > 1 ? task.occupied_segments : null;
+              const taskRange = segments ? null : F.rangeParts(task.start, task.end);
               return (
                 <tr
                   key={SegmentLaneModel.barKey(task.task_ref, null, baseline)}
@@ -99,24 +100,27 @@ function PrintTasks({ items }) {
                   </td>
                   {segments ? (
                     <td colSpan={2} className="plan-print-segments">
-                      {segments.map((seg, segIndex) => (
-                        <div key={segIndex} className="plan-print-segment" data-plan-print-segment={segIndex}>
-                          <div data-plan-print-segment-time>
-                            {segIndex + 1}. {F.compactDateTime(seg.start)}
-                            <small>{F.compactDateTime(seg.end)}</small>
+                      {segments.map((seg, segIndex) => {
+                        const segRange = F.rangeParts(seg.start, seg.end);
+                        return (
+                          <div key={segIndex} className="plan-print-segment" data-plan-print-segment={segIndex}>
+                            <div data-plan-print-segment-time>
+                              {segIndex + 1}. {segRange.startText}
+                              <small>{segRange.endText}</small>
+                            </div>
+                            <div data-plan-print-segment-resource>
+                              {segIndex + 1}. {M.barLabel({ task, seg }, 'machine')}
+                              <small>{M.barLabel({ task, seg }, 'operator')}</small>
+                            </div>
                           </div>
-                          <div data-plan-print-segment-resource>
-                            {segIndex + 1}. {M.barLabel({ task, seg }, 'machine')}
-                            <small>{M.barLabel({ task, seg }, 'operator')}</small>
-                          </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </td>
                   ) : (
                     <>
                       <td>
-                        {F.compactDateTime(task.start)}
-                        <small>{F.compactDateTime(task.end)}</small>
+                        {taskRange.startText}
+                        <small>{taskRange.endText}</small>
                       </td>
                       <td>
                         {M.executorText(
@@ -283,7 +287,7 @@ function PrintLane({ row, layout, model, ticks, active, deliveryRisks, geometry,
             row.label,
             meta,
             summary,
-            !row.before && !row.point && row.trackCount > 1 ? '同一组存在同时进行的安排，已上下分行' : null,
+            !row.before && !row.point && row.trackCount > 1 ? '同一组有同时进行的工序，已分行显示' : null,
           ]
             .filter(Boolean)
             .join(' · ')}
@@ -311,7 +315,7 @@ function PrintLane({ row, layout, model, ticks, active, deliveryRisks, geometry,
               className="plan-print-svg"
               viewBox={'0 0 ' + width + ' ' + layout.baseHeight}
               role="img"
-              aria-label={row.label + '，' + row.taskCount + ' 道' + (row.before ? '原安排' : '安排')}
+              aria-label={row.label + '，' + row.taskCount + ' 道' + (row.before ? '原安排' : '工序')}
             >
               {renderGrid(layout.baseHeight)}
               {layout.marks.map((mark) => {
@@ -461,16 +465,16 @@ function Source({ data }) {
         <strong>当前安排：{identity(data.plan)}</strong>
         {p.source_kind === 'candidate_adoption' ? (
           <>
-            ，采用算法生成的候选「{p.source_label}」；算法：{algorithm.mode_label} · {algorithm.strategy_label}。
+            ，采用排产候选方案「{p.source_label}」（排产方式：{algorithm.mode_label} · {algorithm.strategy_label}）。
           </>
         ) : (
-          <>，采用保存的试调方案「{p.source_label}」。</>
+          <>，采用试调方案「{p.source_label}」。</>
         )}
       </div>
       {baseline.state === 'available' ? (
         <div>
           <strong>原安排：{identity(baseline.baseline_plan)}</strong>，
-          {captured.kind === 'admission_official' ? '提交该次试排时' : '创建该次试调时'}自动保存。
+          {captured.kind === 'admission_official' ? '排产时' : '新增该次试调时'}自动保存。
         </div>
       ) : (
         <div>原安排：{baseline.reason}</div>
@@ -1229,8 +1233,8 @@ function PlanGantt({
           <Button
             icon="search"
             className="btn plan-icon"
-            aria-label="定位选中任务"
-            title="定位选中任务 (L)"
+            aria-label="定位选中工序"
+            title="定位选中工序 (L)"
             disabled={!canLocateSelected}
             onClick={() => locate()}
           />
@@ -1373,14 +1377,14 @@ function PlanGantt({
               // 原安排行的说明带上重叠子行序号；组名只写在组的第一行（row.groupFirst），悬浮提示另在前面写组名。
               const meta = row.before
                 ? '原安排' +
-                  (!row.point && row.trackCount > 1 ? ' · 重叠子行 ' + row.subrow + '/' + row.trackCount : '')
+                  (!row.point && row.trackCount > 1 ? ' · 同时排程 ' + row.subrow + '/' + row.trackCount : '')
                 : [
                     row.code,
                     row.groupTaskCount + ' 道工序',
                     row.point
-                      ? '零工时节点 · 不占资源'
+                      ? '零工时工序 · 不占资源'
                       : row.trackCount > 1
-                        ? '重叠子行 ' + row.subrow + '/' + row.trackCount
+                        ? '同时排程 ' + row.subrow + '/' + row.trackCount
                         : null,
                   ]
                     .filter(Boolean)
@@ -1425,7 +1429,7 @@ function PlanGantt({
                       row.label,
                       meta,
                       summary,
-                      !row.before && !row.point && row.trackCount > 1 ? '同一组存在同时进行的安排，已上下分行' : null,
+                      !row.before && !row.point && row.trackCount > 1 ? '同一组有同时进行的工序，已分行显示' : null,
                     ]
                       .filter(Boolean)
                       .join(' · ')}
@@ -1482,7 +1486,7 @@ function PlanGantt({
                           <small className="plan-resource-summary" aria-label={summary}>
                             <span>
                               {labelWidth >= 170 && '已占 '}
-                              {hours}h
+                              {hours} 小时
                             </span>
                             {percent && (
                               <b>
@@ -1589,10 +1593,10 @@ function PlanGantt({
                   kind={query || effectiveChangedOnly ? 'filtered' : 'empty'}
                   title={
                     effectiveChangedOnly
-                      ? '当前范围没有匹配的变更安排。'
+                      ? '当前范围没有匹配的变更工序。'
                       : query
-                        ? '没有匹配安排，完整计划的时间范围保持不变。'
-                        : '该读取范围没有安排。'
+                        ? '没有匹配的工序。'
+                        : '所选时间范围内没有工序。'
                   }
                   action={
                     query || effectiveChangedOnly ? (
@@ -1614,7 +1618,7 @@ function PlanGantt({
         <div className="plan-footer">
           {(query.trim() || effectiveChangedOnly) && (
             <span data-plan-search-count>
-              匹配 {model.tasks.length} / {data.task_count} 道安排
+              匹配 {model.tasks.length} / {data.task_count} 道工序
             </span>
           )}
           <span className="plan-legend">
@@ -1653,15 +1657,15 @@ function PlanGantt({
             <Button
               className="btn plan-icon"
               icon="chevron-left"
-              aria-label="上一匹配任务"
+              aria-label="上一匹配工序"
               disabled={currentIndex <= 0}
               onClick={() => move(-1)}
             />
-            <span>{currentIndex < 0 ? '未选任务' : '第 ' + (currentIndex + 1) + ' 道匹配'}</span>
+            <span>{currentIndex < 0 ? '未选工序' : '第 ' + (currentIndex + 1) + ' 道匹配'}</span>
             <Button
               className="btn plan-icon"
               icon="chevron-right"
-              aria-label="下一匹配任务"
+              aria-label="下一匹配工序"
               disabled={!model.tasks.length || currentIndex >= model.tasks.length - 1}
               onClick={() => move(1)}
             />

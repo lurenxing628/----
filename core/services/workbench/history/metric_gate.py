@@ -25,13 +25,13 @@ def gate_history_metric(
         state = "different_conditions" if production_state == "different" else "unavailable"
         reason = metric_reason(
             "history_production_conditions_" + production_state,
-            "生产条件有变化。" if state == "different_conditions" else "生产条件缺少充分归档依据。",
+            "生产条件有变化。" if state == "different_conditions" else "生产条件资料不全，无法对比。",
         )
     elif objective_state != "equal":
         state = "different_objective" if objective_state == "different" else "unavailable"
         reason = metric_reason(
             "history_objective_" + objective_state,
-            "两侧优化目标不同。" if state == "different_objective" else "优化目标缺少保存依据。",
+            "两次排产的优化目标不同。" if state == "different_objective" else "未记录优化目标，无法对比。",
         )
     elif (
         previous is None
@@ -44,19 +44,22 @@ def gate_history_metric(
             for item in (before_metric, after_metric)
         )
     ):
-        state, reason = "unavailable", metric_reason("history_metric_incomplete", "两侧指标仍有未确认的数值或覆盖。")
+        state, reason = (
+            "unavailable",
+            metric_reason("history_metric_incomplete", "部分指标数值或统计范围尚未确认，无法对比。"),
+        )
     elif any(
         before_metric.get(key) is None or before_metric.get(key) != after_metric.get(key)
         for key in ("unit", "metric_version")
     ):
         state, reason = (
             "different_version",
-            metric_reason("history_metric_version_changed", "两侧指标的单位或保存口径版本不同。"),
+            metric_reason("history_metric_version_changed", "两条记录的指标单位或计算方式不同，不能直接对比。"),
         )
     elif before_metric.get("scope") != after_metric.get("scope") or not window_comparable:
         state, reason = (
             "different_coverage",
-            metric_reason("history_metric_scope_changed", "两侧统计范围或资源窗口不同。"),
+            metric_reason("history_metric_scope_changed", "两条记录的统计范围或统计时段不同，不能直接对比。"),
         )
     elif (
         definition["source"] == "archived_resource_calendar"
@@ -69,7 +72,7 @@ def gate_history_metric(
     ):
         state, reason = (
             "unavailable",
-            metric_reason("history_resource_ratio_evidence_missing", "资源比例指标缺少真实占用分子或容量分母。"),
+            metric_reason("history_resource_ratio_evidence_missing", "缺少已排工时或可排总工时，无法计算占用比例。"),
         )
     elif (
         definition["source"] == "archived_resource_calendar"
@@ -78,7 +81,7 @@ def gate_history_metric(
     ):
         state, reason = (
             "different_coverage",
-            metric_reason("history_resource_capacity_changed", "两侧资源比例指标的容量分母不同。"),
+            metric_reason("history_resource_capacity_changed", "两条记录的可排总工时不同，占用比例不能直接对比。"),
         )
     elif definition["key"] in ("changed_operation_count", "machine_change_count") and (
         before_metric.get("comparison_baseline") is None
@@ -86,7 +89,7 @@ def gate_history_metric(
     ):
         state, reason = (
             "different_coverage",
-            metric_reason("history_stability_baseline_changed", "两侧安排变化指标的对照基准不同。"),
+            metric_reason("history_stability_baseline_changed", "两条记录计算变动时参照的对比基准不同，不能直接对比。"),
         )
     else:
         origin = definition["source"]
@@ -119,12 +122,12 @@ def gate_history_metric(
         if not members_known:
             state, reason = (
                 "unavailable",
-                metric_reason("history_metric_members_missing", "保存指标缺少其实际覆盖成员。"),
+                metric_reason("history_metric_members_missing", "缺少该指标的统计范围明细，无法对比。"),
             )
         elif not same:
             state, reason = (
                 "different_coverage",
-                metric_reason("history_metric_coverage_changed", "两侧指标覆盖的实际成员不同。"),
+                metric_reason("history_metric_coverage_changed", "两条记录统计的批次、工序或资源不同，不能直接对比。"),
             )
         else:
             state, reason = "comparable", None

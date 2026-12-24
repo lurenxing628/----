@@ -47,9 +47,9 @@ const columns = {
 const INVALID = '读到的基础资料不完整，请刷新后重试。';
 function scope(value) {
   if (!object(value) || Object.keys(value).some((key) => !Object.hasOwnProperty.call(defaults, key)))
-    throw failure('基础资料的筛选条件不正确，当前筛选没有变化。请重新选择。');
+    throw failure('基础资料的筛选条件不正确，请重新选择。');
   if (value.column_filters !== undefined && !object(value.column_filters))
-    throw failure('列筛选条件格式不对，当前筛选没有变化。请重新填写。');
+    throw failure('列筛选条件格式不对，请重新填写。');
   const result = { ...defaults, ...value, column_filters: { ...value.column_filters } };
   if (
     !['issues', 'entities'].includes(result.view) ||
@@ -61,10 +61,10 @@ function scope(value) {
     typeof result.query !== 'string' ||
     result.query.length > 1000
   )
-    throw failure('基础资料的筛选范围无效，当前筛选没有变化。请重新选择。');
+    throw failure('基础资料的筛选范围无效，请重新选择。');
   const allowed = columns[result.view]
     .map((row) => row[0])
-    .concat(result.view === 'issues' ? ['status', 'action', 'rule'] : []);
+    .concat(result.view === 'issues' ? ['status', 'action'] : []);
   if (
     Object.keys(result.column_filters).some(
       (key) =>
@@ -73,7 +73,7 @@ function scope(value) {
         result.column_filters[key].length > 1000,
     )
   )
-    throw failure('列筛选条件无效，当前筛选没有变化。请重新填写。');
+    throw failure('列筛选条件无效，请重新填写。');
   return result;
 }
 function target(value) {
@@ -88,7 +88,7 @@ function target(value) {
     c.source !== 'production' ||
     !['material', 'op_type', 'machine', 'operator', 'supplier', 'part', 'calendar'].includes(c.kind)
   )
-    throw failure('维护目标的来源或类型不正确，页面没有跳转。请刷新后重试。');
+    throw failure('维护目标无效，请刷新后重试。');
   if (value.unavailable_reason !== undefined) {
     if (typeof value.unavailable_reason !== 'string' || !value.unavailable_reason) throw failure(INVALID);
     return value;
@@ -100,13 +100,13 @@ function target(value) {
       typeof c.date !== 'string' ||
       !/^\d{4}-\d{2}-\d{2}$/.test(c.date)
     )
-      throw failure('工作日历的定位日期不正确，页面没有跳转。请刷新后重试。');
+      throw failure('工作日历的定位日期不正确，请刷新后重试。');
   } else if (!ref48(c.entity_ref)) throw failure('这条记录已失效，请重新选择。');
   if (c.category !== undefined && (c.kind !== 'op_type' || !['internal', 'external'].includes(c.category)))
     throw failure('工种类别不正确。');
   if (c.stage !== undefined && !['route', 'source', 'hours'].includes(c.stage)) throw failure('工艺阶段不正确。');
   for (const key of ['template_operation_ref', 'template_external_group_ref'])
-    if (c[key] !== undefined && !ref48(c[key])) throw failure('模板定位编号不正确，页面没有跳转。请刷新后重试。');
+    if (c[key] !== undefined && !ref48(c[key])) throw failure('定位编号不正确，请刷新后重试。');
   return value;
 }
 function value(input) {

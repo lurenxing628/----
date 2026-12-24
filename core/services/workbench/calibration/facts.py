@@ -6,11 +6,9 @@ samples are evaluated from them after it is released.
 """
 
 from datetime import datetime
-from typing import Any, ContextManager, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, ContextManager, Dict, NamedTuple, Optional, Tuple
 
 from core.models.workbench_calibration import (
-    EXPORT_TOO_LARGE_MESSAGE,
-    MAX_EXPORT_BYTES,
     MAX_TEMPLATES,
     CalibrationTemplate,
 )
@@ -21,7 +19,6 @@ from core.services.workbench.execution.ledger import ExecutionLedgerService
 from core.services.workbench.facts.source_revisions import CALIBRATION_SOURCE_KEYS, read_source_revisions
 from data.repositories.workbench_calibration_query_repo import WorkbenchCalibrationQueryRepository
 
-from .samples import ExportSampleEvidence, SelectedExportEvidence, lineage_from_row
 from .template_lineage_calibration import (
     CalibrationEvaluation,
     SingleTemplateCalibration,
@@ -56,7 +53,7 @@ def read_templates(repo, query, *, part_identity):
         search=query.query,
     )
     if len(rows) > MAX_TEMPLATES:
-        raise WorkbenchCommandRejected("query_too_large", "模板范围超过10000道，请按零件缩小范围；未截断数据。", 413)
+        raise WorkbenchCommandRejected("query_too_large", "模板范围超过10000道，请按零件缩小范围。", 413)
     return [to_calibration_template(row) for row in rows]
 
 
@@ -82,7 +79,7 @@ def read_single_template_row(
 def _check_instance_rows(rows):
     if len(rows) > MAX_WINDOW_OPERATIONS:
         raise WorkbenchCommandRejected(
-            "query_too_large", f"待核对执行工序超过{MAX_WINDOW_OPERATIONS}道，请缩小零件范围；未截断样本。", 413
+            "query_too_large", f"待核对执行工序超过{MAX_WINDOW_OPERATIONS}道，请缩小零件范围。", 413
         )
     return rows
 
@@ -95,11 +92,6 @@ def read_candidate_instances(repo, part_numbers, template_refs):
 def read_template_candidate_instances(repo, part_no: str, template_ref: str):
     """Point lookup of candidate instances for one template and same-part unbound rows."""
     return _check_instance_rows(repo.template_candidate_instance_rows(part_no, template_ref, MAX_WINDOW_OPERATIONS))
-
-
-# 导出的“完工记录版本”列给每条选中报工把 48 位当前版本编号写两遍（样本版本内文与版本编号清单），每条远超
-# 64 字节；报工条数超过这个数的导出必然超过 16 MB，续读当场拒绝，不把整份结果读进内存、不久占读事务。
-MAX_EXPORT_REPORTS = MAX_EXPORT_BYTES // 64
 
 
 class CalibrationRows(NamedTuple):
@@ -161,29 +153,6 @@ class CalibrationFacts:
             [row.operation_ref for row in templates],
         )
         return CalibrationRows(templates, instances)
-
-    def read_selected_export_evidence(self, sample_refs, *, bind_snapshot) -> SelectedExportEvidence:
-        """An export's narrow follow-up read of non-empty ``sample_refs`` inside the caller's read snapshot: the same
-        snapshot must still bind, then only the filtered samples' effective report versions and sample revision
-        evidence are looked up, refused in the read transaction once there are more reports than a complete export can
-        hold."""
-        self._bind(bind_snapshot)
-        report_rows = self.repo.selected_report_refs(sample_refs, limit=MAX_EXPORT_REPORTS)
-        if len(report_rows) > MAX_EXPORT_REPORTS:
-            raise WorkbenchCommandRejected("export_too_large", EXPORT_TOO_LARGE_MESSAGE, 413)
-        revision_refs_by_sample: Dict[str, List[str]] = {}
-        for row in report_rows:
-            revision_refs_by_sample.setdefault(row["operation_ref"], []).append(row["current_revision_ref"])
-        evidence_rows = self.repo.selected_sample_evidence_rows(sample_refs)
-        samples_by_ref: Dict[str, ExportSampleEvidence] = {}
-        for row in evidence_rows:
-            samples_by_ref[row["operation_ref"]] = ExportSampleEvidence(
-                completed_quantity=row["known_completed_quantity"],
-                confirmed_finish=row["max_actual_end"],
-                lineage=lineage_from_row(row),
-                operation_source=row["source"],
-            )
-        return SelectedExportEvidence(samples_by_ref, revision_refs_by_sample)
 
     def load_single_template(self, ledger_scope: ExecutionLedgerReadScope, template: CalibrationTemplate):
         """One template's candidate instances and their stored ledger facts, read inside ``ledger_scope``."""

@@ -27,19 +27,19 @@ function completionSummary(scope) {
   return items.join('；');
 }
 
-// 比较一侧没有对应安排时的说法：批次影响、工序安排、值班台与候选分析的“比较基准缺失”同一个词；与后端 DECISION_ARRANGEMENT_STATE_LABELS 同字。
+// 比较一侧没有对应安排时的说法：批次影响、工序安排、值班台与候选分析的“无对比方案”同一个词；与后端 DECISION_ARRANGEMENT_STATE_LABELS 同字。
 const arrangementStates = Object.freeze({
   deferred: '待料未排',
   closed_out: '已结案退出',
   missing: '未安排',
-  unavailable: '比较基准缺失',
+  unavailable: '无对比方案',
 });
-// 逐批差值格（拖期变化、批次末端变化）：候选分析、值班台与方案对比批次详情同一优先级。没有比较基准写“比较基准缺失”；
-// 两侧交付依据或实绩时间不同（后端批次行 delivery_comparable 为 false）写这一句；有差值按各页格式写数；缺值时交期已清空
-// （dueMissing，只用于拖期）写“未记录交期”，其余写各页自己的待确认词。未指定交期的写法由各页先判。
+// 逐批差值格（超期变化、批次末端变化）：候选分析、值班台与方案对比批次详情同一优先级。没有对比基准写“无对比方案”；
+// 两侧完工依据不同（后端批次行 delivery_comparable 为 false）写这一句；有差值按各页格式写数；缺值时交期已清除
+// （dueMissing，只用于超期）写“未记录交期”，其余写各页自己的待确认词。未指定交期的写法由各页先判。
 function batchDeltaText(value, { baselineAvailable, comparable, dueMissing }, pending, format) {
   if (!baselineAvailable) return arrangementStates.unavailable;
-  if (comparable === false) return '交付依据或实绩时间不同';
+  if (comparable === false) return '两版完工依据不同，暂不对比';
   if (value !== null) return format(value);
   return dueMissing ? '未记录交期' : pending;
 }
@@ -66,16 +66,16 @@ const executionStates = Object.freeze({
   partial: '部分完成',
   complete: '已完工',
 });
-const effortQuantityBases = Object.freeze({ piece: '分件工序数量', batch: '批次目标数量', unknown: '数量依据待确认' });
+const effortQuantityBases = Object.freeze({ piece: '分件工序数量', batch: '批次目标数量', unknown: '数量待确认' });
 // 一条安排的保留原因（候选任务与正式计划行的 retention_reason，取值由表结构 CHECK 约束）：候选甘特、工序详情与方案对比共用；
 // 与后端 workbench_terms.RETENTION_REASON_LABELS 同字。none 是按本次排产重新安排，不画保留标记。
 const retentionReasons = Object.freeze({
   none: '无',
-  report_protected: '报工保护',
-  group_derived: '合并外协组推导',
-  wip_continuation: '在制续占',
+  report_protected: '已有报工，保留原安排',
+  group_derived: '随合并外协组保留',
+  wip_continuation: '在加工继续占机',
   hold_window: '不重排时段保留',
-  batch_pinned: '批次钉死',
+  batch_pinned: '批次已锁定',
   baseline_fill: '沿用原计划',
 });
 // 变更影响颜色档、差值归因、影响原因与策略卡角色：方案决策、值班台与试调共用；与后端 workbench_terms 同字。
@@ -124,7 +124,7 @@ const conditionValues = Object.freeze({
     atc: '综合判断更紧急的先做',
   }),
   algo_mode: Object.freeze({ greedy: '快速计算', improve: '精细计算' }),
-  graph_analysis_mode: Object.freeze({ off: '关闭', report: '关闭图搜索（不生成报告）', on: '参与排产' }),
+  graph_analysis_mode: Object.freeze({ off: '关闭', report: '不参与排产', on: '参与排产' }),
   search_depth_tier: depthTiers,
   auto_assign_enabled: yesNo,
   freeze_window_enabled: yesNo,
@@ -146,28 +146,28 @@ const objectiveFields = Object.freeze(['objective', 'objective_name', 'primary_o
 function dispatchRule(token) {
   const match = /^atc:k=([0-9.]+)$/.exec(token);
   if (match) return conditionValues.dispatch_rule.atc + '（交期视野 ' + match[1] + '）';
-  return conditionValues.dispatch_rule[token] || '其他派工规则';
+  return conditionValues.dispatch_rule[token] || '未识别';
 }
-// 保存的条件值：登记过的字段显示中文，词表外的码显示“其他取值”，不显示原文。
+// 保存的条件值：登记过的字段显示中文，词表外的码显示“未识别”，不显示原文。
 function conditionValue(field, value) {
   if (value === null || value === undefined || value === '') return '未记录';
   if (field === 'due_date') return value === '9999-12-31' ? '未指定交期' : String(value);
   if (field === 'dispatch_rule') return dispatchRule(value);
   if (objectiveFields.includes(field)) return objectiveLabel(value);
   if (!Object.prototype.hasOwnProperty.call(conditionValues, field)) return String(value);
-  return conditionValues[field][value] || '其他取值';
+  return conditionValues[field][value] || '未识别';
 }
 // 求解阶段：求解内核的 9 个阶段码（后端 core/infrastructure/solve_host.py 的 SOLVE_STAGE_CODES），运行进度、候选来源与计算过程共用。
 const searchStages = Object.freeze({
-  construct: '生成起始排法',
+  construct: '生成初始方案',
   insert_only: '只插入新批次',
-  cutpoints: '按急单交付试切点',
-  relax: '放宽资源后重排',
-  profiles: '按规则生成排法',
-  graph_ready: '按优先顺序安排工序',
-  repair: '局部调整排法',
-  vns: '换着方式调整排法',
-  iterated_greedy: '继续调整工序顺序',
+  cutpoints: '按急单交期分批试排',
+  relax: '放宽资源限制重排',
+  profiles: '按规则生成方案',
+  graph_ready: '按工序关联顺序排入',
+  repair: '局部微调方案',
+  vns: '多方式交叉调整',
+  iterated_greedy: '继续优化工序顺序',
 });
 // 排产记录状态（后端 RunState）：值班台、执行排产、排产记录、方案对比、历史与试调来源列表共用。
 // 键序就是排产记录状态筛选的选项顺序；WorkbenchHistoryEntries.state 与 WorkbenchRuns.state 均已由表结构 CHECK 约束。
@@ -267,16 +267,16 @@ const WorkbenchTerms = Object.freeze({
   resource_metric_labels: Object.freeze({
     available_hours: '可排总时长',
     occupied_hours: '班表内已占时间',
-    summed_load_hours: '班表内逐工序占用合计',
-    overlap_hours: '班表内排程冲突额外负荷',
-    outside_calendar_hours: '安排跨度跨非工作时段',
+    summed_load_hours: '班内工序总工时',
+    overlap_hours: '班内冲突时长',
+    outside_calendar_hours: '非工作时段时长',
     utilization_ratio: '班表内占用比例',
     demand_ratio: '工序合计占用比例',
     span_occupied_hours: '全部已占时间',
-    span_summed_hours: '逐工序占用合计',
-    span_overlap_hours: '排程冲突额外负荷',
-    peak_utilization: '单日最高占用比例',
-    balance_cv: '资源占用差异',
+    span_summed_hours: '工序总工时',
+    span_overlap_hours: '总冲突时长',
+    peak_utilization: '单日最高占用率',
+    balance_cv: '负荷不均度',
     unknown_days: '班表待确认天数',
   }),
   resource_states: Object.freeze({
@@ -285,13 +285,13 @@ const WorkbenchTerms = Object.freeze({
     unavailable: '资料待确认',
     not_applicable: '不适用',
   }),
-  // 工时资料状态（准备需求的完整性、工时与归档标准状态）：外协写“外协按周期”，在制续占写“按预计完工续占，本次不计标准工时”；与后端 workbench_terms.EFFORT_STATE_LABELS 同字。
+  // 工时资料状态（准备需求的完整性、工时与归档标准状态）：外协写“外协按周期”，在加工延续写“在加工按预计完工延续（本次不另计标准工时）”；与后端 workbench_terms.EFFORT_STATE_LABELS 同字。
   effort_states: Object.freeze({
     complete: '完整',
     partial: '部分',
     unavailable: '缺少资料',
     not_applicable: '外协按周期',
-    retained_continuation: '按预计完工续占，本次不计标准工时',
+    retained_continuation: '在加工按预计完工延续（本次不另计标准工时）',
   }),
   // 指标统计范围（指标定义与差值的 scope）：方案对比、值班台候选取舍、推荐说明与历史走势共用；与后端 workbench_terms.METRIC_SCOPE_LABELS 同字。
   metric_scopes: Object.freeze({
@@ -366,7 +366,8 @@ const WorkbenchTerms = Object.freeze({
     unknown: '安排方式待确认',
   }),
   effort_quantity_bases: effortQuantityBases,
-  changeover_sides: Object.freeze({ selected: '所选候选', reference: '比较基准' }),
+  comparison_baseline: '对比基准',
+  changeover_sides: Object.freeze({ selected: '所选方案', reference: '对比基准' }),
   trial_draft: '试调草稿',
   trial_scenario: '试调方案',
   hours_unit: '小时',
@@ -434,7 +435,7 @@ const WorkbenchTerms = Object.freeze({
   run_statuses: runStatuses,
   run_status: (code) => runStatuses[code],
   candidate_statuses: candidateStatuses,
-  candidate_status: (code) => candidateStatuses[code] || '其他状态',
+  candidate_status: (code) => candidateStatuses[code] || '未识别',
   // 试调草稿状态、方案状态与约束检查结果：试调列表、试调页、试调结果与试调导出共用同一套叫法。
   trial_draft_statuses: trialDraftStatuses,
   trial_draft_status: (code) => trialDraftStatuses[code],

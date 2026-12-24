@@ -9,11 +9,7 @@ import { ImpactSummaryStrip } from './WorkbenchPlanImpact.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 
 function Scope({ value, label, baseIdentity, name, saveAndAdopt, draftTaskCount, impactSummary }) {
-  const impactSource = impactSummary
-    ? baseIdentity.kind === 'candidate'
-      ? '排产候选《' + WorkbenchTerms.trial_source_label(baseIdentity) + '》'
-      : WorkbenchTerms.trial_source_label(baseIdentity)
-    : null;
+  const impactSource = impactSummary ? WorkbenchTerms.trial_source_label(baseIdentity) : null;
   return (
     <>
       <dl className="ta-scope">
@@ -72,7 +68,7 @@ function Fields({ session: s }) {
           onChange={(e) => s.change({ ...s.draft, reason: e.target.value })}
         />
       </Field>
-      <Field label={WorkbenchTerms.handler} path="declared_operator" error={s.error} hint={s.handlerHint}>
+      <Field label={WorkbenchTerms.handler} path="declared_operator" error={s.error}>
         <input
           value={s.draft.declared_operator}
           disabled={s.editLocked}
@@ -137,7 +133,7 @@ function Dialog({
     isSaveAndAdopt && onContinue && baseIdentity && (s.result || (!s.draftClosed && baselineChanged)),
   );
   const continueLabel =
-    baseIdentity && baseIdentity.kind === 'official' ? '按最新现场刷新' : '基于当前正式计划新建试调';
+    baseIdentity && baseIdentity.kind === 'official' ? '按最新现场刷新' : '基于当前正式计划新增试调';
   const continueIcon = baseIdentity && baseIdentity.kind === 'official' ? 'refresh-cw' : 'plus';
   async function handleContinue() {
     if (s.busy) return;
@@ -204,7 +200,7 @@ function Dialog({
                 disabled={s.unconfirmed ? s.busy : !canConfirm}
                 onClick={s.unconfirmed ? s.replay : s.submit}
               >
-                {s.unconfirmed ? '重试核对上次结果' : isSaveAndAdopt ? '确认保存并采用' : '确认正式采用'}
+                {s.unconfirmed ? '重试并核对结果' : isSaveAndAdopt ? '确认保存并采用' : '确认正式采用'}
               </Button>
             </>
           )}
@@ -216,7 +212,7 @@ function Dialog({
         <ErrorBox error={s.error} excludePaths={excludePaths} />
         {!s.result && s.disabled && !s.draftClosed && (
           <div className="ta-notice" role="status">
-            {isSaveAndAdopt ? '试调草稿正在读取，暂时不能保存并采用。' : '试调方案正在读取，暂时不能开始采用。'}
+            正在读取，暂时不能采用。
           </div>
         )}
         {s.result && (
@@ -227,27 +223,25 @@ function Dialog({
             <p>当前正式计划可在计划列表查看。</p>
           </div>
         )}
-        {!s.result && (
+        {!s.result && (s.submitting || s.replaying || s.inspecting || !s.unconfirmed) && (
           <p className="ta-note" role="status" aria-label="当前采用预检">
             {s.submitting
               ? isSaveAndAdopt
-                ? '正在提交保存并采用请求。'
-                : '正在提交正式采用请求。'
+                ? '正在保存并正式采用…'
+                : '正在提交正式采用…'
               : s.replaying
-                ? '正在核对上次采用请求结果。'
+                ? '正在重试并核对上次采用结果…'
                 : s.inspecting
-                  ? '正在核对当前采用条件。'
-                  : s.unconfirmed
-                    ? '上次采用请求结果尚未确认，请点击「重试核对上次结果」按原请求继续核对。'
-                    : s.preview
-                      ? valid
-                        ? expired
-                          ? '本次采用预检已过期，请点击「重新预检」后再确认采用。'
-                          : warnings.length > 0
-                            ? '本次采用预检已通过，但包含不重排时段调整提示，核对后即可确认采用。'
-                            : '本次采用预检已通过，核对经办人后即可确认采用。'
-                        : '本次采用预检未通过，请按提示处理后重新预检。'
-                      : '当前采用条件尚未完成预检。'}
+                  ? '正在核对当前采用条件…'
+                  : s.preview
+                    ? valid
+                      ? expired
+                        ? '本次采用预检已过期，请点击「重新预检」后再确认采用。'
+                        : warnings.length > 0
+                          ? '本次采用预检已通过，但包含不重排时段调整提示，核对后即可确认采用。'
+                          : '本次采用预检已通过，核对经办人后即可确认采用。'
+                      : '本次采用预检未通过，请按提示处理后重新预检。'
+                    : '当前采用条件尚未完成预检。'}
           </p>
         )}
         <Scope
@@ -286,11 +280,6 @@ function Dialog({
               <dd>{s.committedInput.declared_operator}</dd>
             </div>
           </dl>
-        )}
-        {s.result && s.memoryNotice && (
-          <p className="ta-note" role="status">
-            {s.memoryNotice}
-          </p>
         )}
         <Records value={value} result={s.result} />
       </div>

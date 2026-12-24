@@ -88,6 +88,23 @@ function Button({
     </span>
   );
 }
+function CommandAction({ pending, busy = false, locked = false, replayReason = '', onReplay, children, ...props }) {
+  if (!pending) return children;
+  return (
+    <Button
+      {...props}
+      type="button"
+      className="btn primary"
+      icon="refresh-cw"
+      busy={busy}
+      disabled={locked}
+      reason={replayReason}
+      onClick={onReplay}
+    >
+      重试并核对结果
+    </Button>
+  );
+}
 // excludePaths 是页面上已经就地标红的输入框路径：这些项的文案不在总错误框里重复。
 function ErrorBox({ error, excludePaths = [] }) {
   if (!error) return null;
@@ -1153,6 +1170,7 @@ function TimelineZoom({ zoom, max, scope = '', onZoom, onFit, disabled, classNam
 const ResourceControls = {
   Icon,
   Button,
+  CommandAction,
   Search,
   ErrorBox,
   Issues,
@@ -1180,6 +1198,7 @@ export {
   ResourceControls,
   Icon,
   Button,
+  CommandAction,
   Search,
   ErrorBox,
   Issues,

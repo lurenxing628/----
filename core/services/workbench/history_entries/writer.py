@@ -165,7 +165,7 @@ def record_run_finished(conn, entry: EncodedRunEntry, receipt_ref: str) -> None:
         raise ValueError("Run history entry update did not affect exactly one row")
 
 
-_ADOPTION_LABELS = {"candidate_adoption": "候选正式采用", "trial_adoption": "试调正式采用"}
+_ADOPTION_LABELS = {"candidate_adoption": "候选采用", "trial_adoption": "试调采用"}
 
 
 def record_adoption_entry(
@@ -207,7 +207,7 @@ def record_adoption_entry(
             adopted_at.date().isoformat(),
             datetime_to_us(adopted_at),
             "adopted_at_factory_local",
-            f"{label} · 正式计划 v{plan_version}",
+            f"正式计划 v{plan_version}（{label}）",
             provenance["run_ref"],
             provenance["source_ref"] if by_candidate else None,
             None if by_candidate else provenance["source_ref"],

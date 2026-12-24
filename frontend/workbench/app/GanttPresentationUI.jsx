@@ -128,7 +128,7 @@ function PickList({ pick, onChoose, onClose }) {
       role="listbox"
       tabIndex={-1}
       className="wb-control-popup wb-gantt-pick"
-      aria-label={'此处重叠 ' + options.length + ' 条安排，选择要查看的一条'}
+      aria-label={'此处重叠 ' + options.length + ' 道工序，选择要查看的一道'}
       aria-activedescendant={id + active}
       style={{
         left: Math.max(8, Math.min(x + 8, innerWidth - 336)),

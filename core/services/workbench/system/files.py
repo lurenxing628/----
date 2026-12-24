@@ -25,15 +25,13 @@ from core.services.workbench.facts.system_reads import backup_signature
 _BACKUP_REJECTED = (
     "所选备份无法读取、文件损坏或结构不完整，原数据库没有改动，软件照常可用，不用重启。请换一个完整备份再试。"
 )
-_MAINTENANCE_UNAVAILABLE = (
-    "维护记录无法写入磁盘，这次维护没有开始，备份文件和主数据库均未改动，软件照常可用。请检查磁盘空间和目录权限后重试。"
-)
+_MAINTENANCE_UNAVAILABLE = "维护记录无法写入磁盘，这次维护没有开始，备份文件和主数据库均未改动，软件照常可用。请检查磁盘空间和文件夹权限后重试。"
 _BACKUP_STAGE_ERRORS = (OSError, sqlite3.Error, BackupIntegrityError)
 
 
 def maintenance_unconfirmed_error(job_ref: str, *, host_stopped: bool) -> WorkbenchCommandRejected:
     """Unified 503 unconfirmed failure once a maintenance job_ref is durably accepted."""
-    stop_text = "系统已停止维护" if host_stopped else "后续维护已阻断"
+    stop_text = "系统已停止维护" if host_stopped else "后续维护已暂停"
     return WorkbenchCommandRejected(
         "maintenance_unconfirmed",
         f"维护记录写入失败，这次维护结果未能确认，{stop_text}。请保留维护记录编号 {job_ref} 并联系维护人员核对，勿重复提交。",
@@ -321,7 +319,7 @@ class SystemFileWorkspace:
             return (
                 "failed",
                 "before_restore_backup_failed",
-                "恢复开始前维护记录写入失败，原数据库没有改动。请检查磁盘空间和目录权限，重启本软件后再试。",
+                "恢复开始前维护记录写入失败，原数据库没有改动。请检查磁盘空间和文件夹权限，重启本软件后再试。",
             )
         try:
             manager.overwrite(admitted.connection)
@@ -420,6 +418,4 @@ class SystemFileWorkspace:
                 "新增备份失败，没有生成正式备份文件，原数据库没有改动，软件照常可用。请检查磁盘空间和备份目录权限后重试。",
             ), None
         verification = {**row["source_verification"], "target": "verified", "sqlite_integrity": "passed"}
-        return ("succeeded", "backup_verified", "备份已新增并通过完整性检查；还没有做过恢复演练。"), {
-            "source_verification": verification
-        }
+        return ("succeeded", "backup_verified", "备份已新增并通过完整性检查。"), {"source_verification": verification}

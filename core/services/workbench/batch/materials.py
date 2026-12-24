@@ -90,7 +90,7 @@ class WorkbenchBatchMaterialService:
             raise WorkbenchCommandRejected("stale_write", "要修改的物料需求已变化，请刷新后重新核对。")
         identity = scope.resolve(item["material_ref"], "material")
         if key is not None and old[key]["material_id"] != identity.entity_key:
-            raise WorkbenchCommandRejected("constraint_conflict", "已有需求不能直接更换物料，请明确移除后重新新增。")
+            raise WorkbenchCommandRejected("constraint_conflict", "已有需求不能直接更换物料，请明确移除后新增。")
         if key is None and materials[identity.entity_key]["status"] != "active":
             raise WorkbenchCommandRejected("constraint_conflict", "所选物料已停用，请选择启用的物料。")
         if "unit" in item and (item["unit"] or "") != (materials[identity.entity_key]["unit"] or "").strip():

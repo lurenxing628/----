@@ -1,8 +1,8 @@
 """Bytes-only material CSV/XLSX codec, using the repository's pinned openpyxl.
 
 Headers are the exported Chinese HEADERS only (facts/file_headers.match_headers); business_code is required.
-Missing columns and empty cells mean omission. The literal \\N means null (only
-spec/unit/remark can be cleared). Double an initial backslash for literal text.
+Missing columns and empty cells mean omission. The literal 清除 means null (only
+spec/unit/remark can be cleared). Escape the 清除 conflict family with a leading backslash.
 CSV reads as UTF-8 (optional BOM), or strictly as GB18030 when it is not valid
 UTF-8; exported CSV is UTF-8 with BOM. Exported text has one reversible apostrophe prefix
 to prevent formula execution and automatic identifier/date coercion. XLSX text
@@ -25,12 +25,13 @@ from core.models.workbench_material_file import (
     HEADER_FIELDS,
     HEADERS,
     IMPORT_ROW_LIMIT,
+    NULLABLE,
     REQUIRED,
     STATUS_LABELS,
     STATUS_VALUES,
     table_descriptor,
 )
-from core.models.workbench_table_descriptor import WHITESPACE_ONLY_CELL_MESSAGE, cell_notes, extra_sheet_notice
+from core.models.workbench_table_descriptor import cell_notes, extra_sheet_notice
 from core.services.common.excel_instruction_sheet import (
     add_enum_dropdowns,
     append_instruction_sheet,
@@ -44,7 +45,7 @@ from core.services.common.excel_templates import (
     mark_xlsx_text_cell,
 )
 from core.services.workbench.facts.bounded_export_stream import save_workbook_bytes
-from core.services.workbench.facts.file_codec import NUMBER
+from core.services.workbench.facts.file_codec import NUMBER, decode_clear_or_text
 from core.services.workbench.facts.file_headers import match_headers
 from core.services.workbench.facts.file_source import (
     FileReadMessages,
@@ -53,10 +54,11 @@ from core.services.workbench.facts.file_source import (
     has_extra_columns,
     source_rows,
 )
+from core.services.workbench.facts.file_writer import encode_clear_or_text
 from core.services.workbench.facts.process_file_xml import preserve_carriage_returns
 from core.services.workbench.facts.table_cells import number_text
 
-_CLEARABLE = ("spec", "unit", "remark")
+_FIELD_LABELS = dict(zip(COLUMNS, HEADERS))
 _SPOOL_BYTES = 4 * 1024 * 1024
 _READ_MESSAGES = FileReadMessages(
     csv_encoding="CSV 的文字编码认不出来，请用 Excel 重新另存为 CSV。",
@@ -78,18 +80,16 @@ def _decode_value(value, field, file_format):
     if field == "business_code":
         value = code_text(value, field)
     if type(value) is str:
-        if "\x00" in value:
-            raise ValidationError("这一格含有不支持的空字符，请删除后重新导入。", field=field)
-        if file_format == "csv" and value.startswith("'"):
-            value = value[1:]
-            if value == "":
-                return value
-        if value == r"\N":
-            return None
-        if value.startswith("\\\\"):
-            value = value[1:]
-        if not value.strip():
-            raise ValidationError(WHITESPACE_ONLY_CELL_MESSAGE, field=field)
+        value = decode_clear_or_text(
+            value,
+            field,
+            file_format,
+            label=_FIELD_LABELS[field],
+            clearable=field in NULLABLE,
+            required=field in REQUIRED,
+        )
+        if value == "" or value is None:
+            return value
         # 导出的 XLSX 把库存写成文本格（保住全部有效数字），所以 XLSX 里的文本数字和 CSV 一样按数字读。
         if field == "stock_qty":
             if NUMBER.fullmatch(value) is None:
@@ -139,7 +139,7 @@ def read_material_file(content: bytes, file_format: str):
             if not errors and all(v is None or v == "" for v in values):
                 continue
             if len(result) == IMPORT_ROW_LIMIT:
-                raise _file_error("一次最多导入 2000 行；这次一行都没有导入。", number)
+                raise _file_error("一次最多导入 2000 行，请拆成多个文件分批上传。", number)
             result.append(_parse_row(number, values, errors, fields, file_format))
         return result, extra_sheet_notice(state["sheets"])
     finally:
@@ -152,10 +152,10 @@ def _export_value(value, field, number, file_format):
     if field == "status":
         value = STATUS_LABELS[value]
     if value is None:
-        return r"\N" if field in _CLEARABLE else None
+        return encode_clear_or_text(None, clearable=field in NULLABLE)
     if type(value) is not str:
         raise _file_error("此项必须为文字，请修正。", number, field)
-    value = "\\" + value if value.startswith("\\") else value
+    value = encode_clear_or_text(value, clearable=False)
     _check_export_text(value, field, number, file_format)
     return value
 
@@ -169,18 +169,14 @@ def _number_text(value):
 def _check_export_text(value, field, number, file_format):
     if file_format == "csv":
         if "\x00" in value:
-            raise _file_error("这段文字里有 CSV 打不开的隐藏字符，系统没有删除或替换原文。", number, field)
+            raise _file_error("这段文字里有 CSV 打不开的隐藏字符，请修改后重试。", number, field)
     elif has_invalid_xlsx_text(value):
-        raise _file_error(
-            "这段文字里有 XLSX 放不了的隐藏字符，或者超过单元格 32767 字的上限；系统没有截断内容。", number, field
-        )
+        raise _file_error("这段文字里有 XLSX 放不了的隐藏字符，或超过 32767 字上限，请改用 CSV 导出。", number, field)
 
 
 def check_export_capacity(row_count, file_format):
     if file_format == "xlsx" and row_count + 1 > XLSX_MAX_ROWS:
-        raise _file_error(
-            "行数超过 XLSX 单张工作表 1048576 行的上限（含表头），系统没有截断；请改导 CSV。", row_count + 1
-        )
+        raise _file_error("行数超过 XLSX 单张工作表 1048576 行的上限（含表头），请改导 CSV。", row_count + 1)
 
 
 def write_material_file(rows, file_format, *, template=False):

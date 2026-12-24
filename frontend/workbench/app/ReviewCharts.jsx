@@ -56,7 +56,7 @@ function ResourceHours({ data, onSelect, view, onChange, loading, disabled }) {
             incomplete ? row.known_effective_processing_hours : row.effective_processing_hours,
           );
           const tip = incomplete
-            ? '已知小计 ' + hours.title + '；待补 ' + row.unknown_hour_events + ' 条'
+            ? '已记录 ' + hours.title + '（另有 ' + row.unknown_hour_events + ' 条工时未填）'
             : '有效工时 ' + hours.title;
           return (
             <div
@@ -90,7 +90,7 @@ function ResourceHours({ data, onSelect, view, onChange, loading, disabled }) {
               </Button>
               <span className="er-resource-value" title={hours.title}>
                 {incomplete
-                  ? '总工时未知 · 已知小计 ' + hours.text + ' · 待补 ' + row.unknown_hour_events + ' 条'
+                  ? '已记录 ' + hours.text + '（另有 ' + row.unknown_hour_events + ' 条工时未填）'
                   : hours.text}
               </span>
             </div>
@@ -113,9 +113,7 @@ function ResourceHours({ data, onSelect, view, onChange, loading, disabled }) {
         disabled={disabled}
         onPage={(number) => onChange({ kind, page: number })}
       />
-      <p className="er-method">
-        点击资源按实际报工精准筛选明细与导出；再次点击已选资源可取消该维筛选，切换设备/人员可叠加筛选。
-      </p>
+      <p className="er-method">点击资源可按该资源筛选明细，再次点击取消。</p>
       {!loading && hasResult && (
         <Table
           selectedRow={selectedRow}
@@ -182,18 +180,17 @@ function Charts({
           {insights && (
             <>
               <p>
-                已确认晚完成 {insights.finish_late} 道；到期未确认 {insights.unclosed_due} 道。
+                已完工但超期 {insights.finish_late} 道；到期未完工 {insights.unclosed_due} 道。
               </p>
               <p>逐次报工 {insights.production_reports} 条。</p>
               {!noFeedback(insights) && (
                 <p>
                   {insights.processing_hours_applicable === false ? (
-                    '有效加工工时 不适用（外协工序不计有效工时）。'
+                    '外协工序不计有效加工工时。'
                   ) : insights.unknown_hour_events > 0 ? (
                     <>
-                      有效加工工时 {insightHours(insights.effective_processing_hours)}；已知小计{' '}
-                      {insightHours(insights.known_effective_processing_hours)}；工时未知 {insights.unknown_hour_events}{' '}
-                      条。
+                      已记录有效加工工时 {insightHours(insights.known_effective_processing_hours)}（另有{' '}
+                      {insights.unknown_hour_events} 条工时未填）。
                     </>
                   ) : (
                     <>有效加工工时 {insightHours(insights.effective_processing_hours)}。</>
@@ -202,8 +199,8 @@ function Charts({
               )}
               <div className="rw-actions">
                 {[
-                  ['finish_late', '晚完成明细'],
-                  ['unclosed', '未确认明细'],
+                  ['finish_late', '超期完工明细'],
+                  ['unclosed', '到期未完工明细'],
                   [data.scope.focus, '工序明细'],
                 ].map(([focus, label]) => (
                   <Button
@@ -221,10 +218,10 @@ function Charts({
         </section>
       </div>
       <div className="er-distribution-grid">
-        <DistributionChart items={finish} label="已确认整道完工偏差" loading={loading} hasResult={hasResult} />
-        <DistributionChart items={aging} label="到期未确认已过时长" loading={loading} hasResult={hasResult} />
+        <DistributionChart items={finish} label="已完工时间偏差" loading={loading} hasResult={hasResult} />
+        <DistributionChart items={aging} label="到期未完工已过时长" loading={loading} hasResult={hasResult} />
       </div>
-      <p className="er-method">按当前完工记录汇总每日累计完工数；待确认时长从计划完工时间起计算。</p>
+      <p className="er-method">按当前完工记录汇总每日累计完工数；到期未完工时长从计划完工时间起计算。</p>
       <ResourceHours
         data={data}
         loading={loading}

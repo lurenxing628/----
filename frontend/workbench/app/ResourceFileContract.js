@@ -10,9 +10,8 @@ const importHint =
   '按编号更新已有资料，新增尚未登记的编号。文件里没有的记录保持原样。更新已有资料时，可写项目留空会保留原值。';
 const codeListHint = '工种列表可填多个工种编号，用顿号分开。';
 const authorizationHint = '设备权限需在人员或设备详情设置。';
-// 人员的“技能已声明”这一格是否为空会参与导入解释；上传前拿不到后端说明，这里写清前提，再指向 Excel 模板的「填写说明」和说明书“人员”一节。
 const operatorImportHint =
-  '同时看机上限可填 1 到 16 的整数，新增留空默认为 1，已有记录留空保持原值，不能清除。原来没登记技能的人，在‘技能工种编号’填‘清除’时，保留‘技能已声明’这一格原样，仍算没登记。清空这一格或删掉这一列再导入，就算明确登记为没有技能。详见 Excel 模板的「填写说明」，或在“帮助”里打开“阅读整本说明书”看“人员”一节。';
+  '同时看机上限可填 1 到 16 的整数，新增留空默认为 1，已有记录留空保持原值，不能清除。技能工种编号未登记可留空，明确无技能填“清除”，有技能填工种编号；只读列仅供参考，不导入。详见 Excel 模板的「填写说明」，或在“帮助”里打开“阅读整本说明书”看“人员”一节。';
 const importHints = {
   machine: importHint + codeListHint + authorizationHint,
   operator: importHint + codeListHint + authorizationHint + operatorImportHint,
@@ -20,10 +19,10 @@ const importHints = {
 };
 const templateHint = '模板的数据表只含表头。各列的填法见 Excel 模板的「填写说明」。';
 const clearHints = {
-  op_type: '外协周期策略和备注要清空，请填 \\N（大写）。',
-  machine: '设备组编号要清空，请填 \\N（大写）。可做工种编号要全部移除，请填‘清除’。',
-  operator: '班次编号要清空，请填 \\N（大写）。技能工种编号要全部移除，请填‘清除’。',
-  supplier: '外协工种编号要全部移除，请填‘清除’。',
+  op_type: '外协周期策略和备注要清除，请填“清除”。',
+  machine: '设备组编号、备注要清除或可做工种编号要全部移除，请填“清除”。',
+  operator: '班次编号、备注要清除或技能工种编号要全部移除，请填“清除”。',
+  supplier: '外协工种编号要全部移除或备注要清除，请填“清除”。',
 };
 const detailFields = {
   skill_details: { op_type_code: '工种编号', skill_level: '技能级别', is_primary: '是否主要', created_at: '创建时间' },

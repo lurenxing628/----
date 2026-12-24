@@ -119,7 +119,7 @@ class HoursFilePreview:
                 for row in related:
                     reject_action_row(
                         row,
-                        "同一个合并组的周期在文件中不一致，这批不能写入。请统一后重新导入。",
+                        "同一个合并外协组的周期在文件中不一致，这批不能写入。请统一后重新导入。",
                         field="group_total_days",
                         code="group_value_conflict",
                     )
@@ -129,9 +129,9 @@ class HoursFilePreview:
                 for row in related:
                     reject_action_row(
                         row,
-                        "合并组里有不合法的成员，工时导入不能改它的关系。请到「"
+                        "合并外协组里有不合法的成员，工时导入不能改它的关系。请到「"
                         + MAINTENANCE_ENTRY_PATHS["part"]
-                        + "」核对外协组。",
+                        + "」核对合并外协组。",
                         code="group_invalid",
                     )
                 continue

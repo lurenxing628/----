@@ -1,8 +1,7 @@
 import React from './shared/runtime/react.js';
 import { MetricStrip, Metric } from './shared/ui/Metric.jsx';
 import { SMIcon } from './shared/ui/icons.jsx';
-import { SMStatus, SMUnavailable } from './shell/SystemManagementScreen.jsx';
-import { inspectEnvironment } from './shared/runtime/environment.js';
+import { SMUnavailable } from './shell/SystemManagementScreen.jsx';
 import APSWorkbenchTheme from './shared/runtime/theme.js';
 import APSWorkbenchTransport from './shared/network/transport.js';
 import SystemMaintenanceAPI from './SystemMaintenanceAPI.js';
@@ -15,16 +14,13 @@ import WorkbenchFormat from './WorkbenchFormat.js';
 import { WorkbenchError } from './WorkbenchReferences.jsx';
 import { useQuery } from './shared/session/query.js';
 
-const READ_FAILED = '本机状态读取失败，请重试。',
-  EXPORT_FAILED = '页面诊断导出失败，请重试。';
+const READ_FAILED = '本机状态读取失败，请重试。';
 
 function SystemLive({ boot, theme, initialContext, onNavigate }) {
   const [revision, refresh] = React.useReducer((value) => value + 1, 0);
   const [start] = React.useState(() => SystemMaintenanceAPI.pageContext(initialContext));
   const [tab, setTab] = React.useState(start.tab);
-  // 页面诊断导出的结果：{ text } 是已开始下载的提示，{ error } 是导出失败的原错误对象，上屏文案由 WorkbenchError 判定。
-  const [notice, setNotice] = React.useState(null),
-    [pageSize, setPageSize] = React.useState(start.page_size);
+  const [pageSize, setPageSize] = React.useState(start.page_size);
   // 侧栏记住所在页签、每页条数与各清单的浏览位置：用户切页签、改每页条数时解除当前条目的侧栏锁。
   const { unlockSidebar } = WorkbenchPageContext.usePageLocate();
   const changePageSize = (size) => {
@@ -42,12 +38,8 @@ function SystemLive({ boot, theme, initialContext, onNavigate }) {
   const [readState, setReadState] = React.useState({ suspended: true, reason: '正在查询维护状态。' });
   const readSuspended = readState.suspended;
   const onReadState = React.useCallback((suspended, reason) => setReadState({ suspended, reason }), []);
-  const [local, setLocal] = React.useState(() => ({ checks: [], checkedAt: new Date().toISOString() }));
-  React.useLayoutEffect(() => {
-    setLocal(inspectEnvironment(globalThis));
-  }, [revision]);
   // 系统管理只读本机数据；维护操作结果没确认前暂停读取，不用别的数据顶替：暂停也算换了一次读取（readSuspended 进读取身份），
-  // 暂停期间没有结果，恢复后重读。重新检查期间继续显示上一次结果；出错或暂停之后不再保留。导出只读当前结果。
+  // 暂停期间没有结果，恢复后重读。重新检查期间继续显示上一次结果；出错或暂停之后不再保留。
   const read = useQuery(
     (signal) => APSWorkbenchTransport.read(boot.overview_url, {}, { signal, timeout: 20000 }),
     [revision, readSuspended],
@@ -70,23 +62,8 @@ function SystemLive({ boot, theme, initialContext, onNavigate }) {
       unlockSidebar();
     }
     setTab(next);
-    setNotice(null);
     document.getElementById('sm-tab-' + next).focus();
   };
-  const diagnosticName = '页面诊断.json';
-  const exportDiagnostic = () => {
-    try {
-      APSWorkbenchTransport.downloadJSON(diagnosticName, {
-        instance: boot.instance_label || '本机数据',
-        page_check: local,
-        system: read.result,
-      });
-      setNotice({ text: WorkbenchTerms.download_started(diagnosticName) });
-    } catch (problem) {
-      setNotice({ error: problem });
-    }
-  };
-  const ready = local.checks.filter((item) => item.status === 'available').length;
   const stateLabel = (state) =>
     ({
       available: '可读取',
@@ -104,18 +81,7 @@ function SystemLive({ boot, theme, initialContext, onNavigate }) {
           <p className="wb-page-context">本机备份恢复、日志与自动维护</p>
         </div>
         <div className="sm-actions">
-          <Button
-            icon="refresh-cw"
-            aria-label="重新检查"
-            disabled={loading || readSuspended}
-            onClick={() => {
-              refresh();
-              setNotice(null);
-            }}
-          />
-          <Button transfer="export" disabled={read.result === null} onClick={exportDiagnostic}>
-            导出页面诊断
-          </Button>
+          <Button icon="refresh-cw" aria-label="重新检查" disabled={loading || readSuspended} onClick={refresh} />
         </div>
       </header>
       <div className="sm-source-bar">
@@ -123,8 +89,7 @@ function SystemLive({ boot, theme, initialContext, onNavigate }) {
           {payload ? WorkbenchTerms.data_as_of(WorkbenchFormat.dateTime(payload.meta.as_of)) : '尚未完成读取'}
         </span>
       </div>
-      <MetricStrip columns={4} className="sm-metrics">
-        <Metric label="当前页面检查" value={ready + ' / ' + local.checks.length} helper="仅页面依赖与资源" />
+      <MetricStrip columns={2} className="sm-metrics">
         <Metric
           label="本机数据读取"
           value={readSuspended ? '读取已暂停' : loading ? '读取中' : error ? '读取失败' : payload ? '已连接' : '未读取'}
@@ -134,23 +99,10 @@ function SystemLive({ boot, theme, initialContext, onNavigate }) {
         <Metric
           label="数据库状态"
           value={data ? stateLabel(data.database.state) : '未读取'}
-          helper="尚未执行完整性检查"
+          helper={data && data.database.table_count != null ? data.database.table_count + ' 张数据表' : '本机数据库'}
           tone={data && data.database.state === 'error' ? 'danger' : undefined}
         />
-        <Metric
-          label="备份校验"
-          value="未校验"
-          helper={data && data.backups.count != null ? data.backups.count + ' 个备份文件' : '尚未校验'}
-        />
       </MetricStrip>
-      {notice &&
-        (notice.error ? (
-          <WorkbenchError error={notice.error} fallback={EXPORT_FAILED} />
-        ) : (
-          <p className="sm-notice" role="status">
-            {notice.text}
-          </p>
-        ))}
       {error && (
         <div className="sm-notice sm-tone-danger" role="alert">
           <WorkbenchError error={error} fallback={READ_FAILED} />
@@ -209,21 +161,21 @@ function SystemLive({ boot, theme, initialContext, onNavigate }) {
               正在读取本机状态…
             </p>
           )}
-          <SystemLiveOverview data={data} report={local} ready={ready} onTab={onTab} loading={loading} />
+          <SystemLiveOverview data={data} onTab={onTab} loading={loading} />
         </SystemMaintenanceWorkspace>
       </div>
     </div>
   );
 }
 
-function SystemLiveOverview({ data, report, ready, onTab, loading = false }) {
+function SystemLiveOverview({ data, onTab, loading = false }) {
   const entries = data
     ? [
         {
           tab: 'backups',
           title: '备份与恢复',
           icon: 'folder-open',
-          status: data.backups.count == null ? '备份信息待核对' : data.backups.count + ' 个备份文件 · 未校验',
+          status: data.backups.count == null ? '备份信息待核对' : data.backups.count + ' 个备份文件',
           description: data.backups.message,
         },
         {
@@ -309,38 +261,6 @@ function SystemLiveOverview({ data, report, ready, onTab, loading = false }) {
             ))}
         </details>
       </section>
-      <details className="sm-section sm-environment">
-        <summary>
-          页面环境自检
-          <span className="sm-meta">
-            {ready} / {report.checks.length} 项可用
-          </span>
-        </summary>
-        <p className="sm-meta">检查时间 {WorkbenchFormat.instant(report.checkedAt)}</p>
-        <div className="wb-table-shell wb-table-frame" data-sticky-head>
-          <table className="wb-table sm-table sm-check-table">
-            <caption className="wb-visually-hidden">当前页面环境检查</caption>
-            <thead>
-              <tr>
-                <th scope="col">检查项</th>
-                <th scope="col">结果</th>
-                <th scope="col">检查范围</th>
-              </tr>
-            </thead>
-            <tbody>
-              {report.checks.map((item) => (
-                <tr key={item.id}>
-                  <th scope="row">{item.label}</th>
-                  <td>
-                    <SMStatus state={item.status} />
-                  </td>
-                  <td>{item.detail}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </details>
     </div>
   );
 }

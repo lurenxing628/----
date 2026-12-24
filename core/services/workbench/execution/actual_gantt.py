@@ -146,7 +146,7 @@ def _window_report_limit() -> Iterator[ReportEventLimit]:
     try:
         yield ReportEventLimit(
             MAX_WINDOW_REPORTS,
-            f"所选范围超过一次能读的 {MAX_WINDOW_REPORTS} 条报工上限，系统没有返回截断后的记录。",
+            f"所选范围超过一次能读的 {MAX_WINDOW_REPORTS} 条报工上限。",
             effective_reports=True,
         )
     except WorkbenchCommandRejected as exc:
@@ -342,6 +342,7 @@ class ActualGanttService:
         tasks = project_tasks(scope.plan_ref, selected, None)
         planned_resources = resource_directory(row_resource_entries(selected))
         return {
+            "plan": project_plan(entry, scope.plan_ref),
             "scope": scope.scope(),
             "items": _items(tasks, projection),
             "resources": self._merge_version_resources(

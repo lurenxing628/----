@@ -8,16 +8,16 @@ _FIELD_LABELS: Dict[str, str] = {
     "algo_mode": "计算模式",
     "auto_assign_enabled": "未指定设备或人员时，系统自动分配",
     "dispatch_mode": "派工方式",
-    "dispatch_rule": "智能派工策略",
+    "dispatch_rule": "智能派工规则",
     "due_weight": "交期权重",
     "freeze_window_days": "锁定天数",
     "freeze_window_enabled": "锁定近期排程",
-    "graph_analysis_mode": "工序图分析",
+    "graph_analysis_mode": "工序关联优化",
     "holiday_default_efficiency_bp": "假期工作效率",
     "objective": "优化目标",
     "priority_weight": "优先级权重",
     "ready_weight": "齐套权重",
-    "sort_strategy": "排产策略",
+    "sort_strategy": "排序方式",
     "search_depth_tier": "搜索深度",
     "batch_id": "批次号",
     "batch_ids": "批次",
@@ -28,20 +28,20 @@ _FIELD_LABELS: Dict[str, str] = {
     "event_time": "反馈时间",
     "expected_state_revision": "页面状态",
     "handling_status": "处理状态",
-    "idempotency_key": "重复提交标记",
+    "idempotency_key": "提交编号",
     "impact_minutes": "预计影响时间",
     "machine_id": "设备",
     "operator_id": "人员",
     "op_id": "工序编号",
     "period_preset": "日期范围",
-    "plan_context": "计划上下文",
-    "plan_identity": "计划上下文",
+    "plan_context": "所选计划",
+    "plan_identity": "所选计划",
     "query_date": "查询日期",
     "quantity_done": "完成数量",
     "quantity_scrapped": "报废数量",
     "reason_code": "原因",
     "remark": "情况说明",
-    "scenario_id": "模拟预览",
+    "scenario_id": "试调方案",
     "schedule_id": "排程记录",
     "schedule_version": "排程版本",
     "severity": "严重程度",
@@ -63,9 +63,9 @@ def user_field_label(field: Any) -> str:
     return _FIELD_LABELS.get(str(field or "").strip(), "")
 
 
-def display_field_label(field: Any, fallback: str = "字段") -> str:
+def display_field_label(field: Any, fallback: str = "输入项") -> str:
     label = user_field_label(field)
-    return label or str(fallback or "字段")
+    return label or str(fallback or "输入项")
 
 
 __all__ = [

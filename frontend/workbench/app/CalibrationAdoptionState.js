@@ -210,8 +210,7 @@ function useSession({ selected, detail, loading, stale, onStageRefresh }) {
     }
   }
   async function submit() {
-    if (lock.current || refreshLock.isRefreshing() || previewSession.loading) return;
-    if (intentKey.isUnconfirmed()) return dispatchAdopt(intentKey.frozen());
+    if (lock.current || refreshLock.isRefreshing() || previewSession.loading || intentKey.isUnconfirmed()) return;
     if (openReason || !preview || !preview.validation.can_adopt) return;
     let values;
     try {
@@ -264,7 +263,6 @@ function useSession({ selected, detail, loading, stale, onStageRefresh }) {
     result,
     settlement,
     notice,
-    memoryNotice: memory.notice,
     draft,
     open,
     preview,

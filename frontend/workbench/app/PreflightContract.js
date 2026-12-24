@@ -134,7 +134,7 @@ function initialState(context, defaultWindow) {
       !refs(scope.batch_refs) ||
       Object.keys(scope).some((key) => !['source', 'batch_refs'].includes(key))
     )
-      throw failure('排产范围无法确认，未切换到新数据。');
+      throw failure('排产范围无法确认，请重新选择批次。');
     value.batch_refs = scope.batch_refs;
   }
   if (context.entity_ref !== undefined) {
@@ -145,6 +145,89 @@ function initialState(context, defaultWindow) {
   if (admitted.error) throw admitted.error;
   return { value: admitted.input, bounds: admitted.bounds };
 }
+const RESOURCE_GAP_CODES = Object.freeze([
+  'machine_missing',
+  'operator_missing',
+  'operator_skill_missing',
+  'machine_authorization_missing',
+]);
+const TASK_STATUS_LABELS = Object.freeze({
+  eligible: '资料有效',
+  auto_assign_required: '待自动分配',
+  skipped: '本次跳过',
+  blocked: '缺资料或超范围',
+  protected: '已开工保护',
+});
+function isDataGapTask(row) {
+  return row.issues.some((item) => item.code === 'operation_blocked');
+}
+function isMissingResourceTask(row) {
+  return row.issues.some((item) => RESOURCE_GAP_CODES.includes(item.code));
+}
+const TASK_BUCKETS = Object.freeze({
+  eligible: Object.freeze({
+    label: '资料有效',
+    countKey: 'ready_tasks',
+    match: (row) => row.status === 'eligible' && !row.blocked,
+  }),
+  auto_assign_required: Object.freeze({
+    label: '待自动分配',
+    countKey: 'auto_assign_required',
+    match: (row) => row.status === 'auto_assign_required' && !row.blocked,
+  }),
+  skipped: Object.freeze({
+    label: '本次跳过',
+    countKey: 'skipped_tasks',
+    match: (row) => row.status === 'skipped',
+  }),
+  blocked: Object.freeze({
+    label: '排产受阻',
+    countKey: 'blocked_tasks',
+    match: (row) => Boolean(row.blocked),
+  }),
+  data_gap: Object.freeze({
+    label: '缺资料或超范围',
+    countKey: null,
+    match: isDataGapTask,
+  }),
+  missing_resource: Object.freeze({
+    label: '缺资源',
+    countKey: 'missing_resource_tasks',
+    match: isMissingResourceTask,
+  }),
+  protected: Object.freeze({
+    label: '已开工保护',
+    countKey: 'protected_tasks',
+    match: (row) => row.status === 'protected',
+  }),
+});
+const METRIC_ITEMS = Object.freeze([
+  ['selected_tasks', '范围内工序'],
+  [TASK_BUCKETS.eligible.countKey, TASK_BUCKETS.eligible.label],
+  [TASK_BUCKETS.auto_assign_required.countKey, TASK_BUCKETS.auto_assign_required.label],
+  [TASK_BUCKETS.skipped.countKey, TASK_BUCKETS.skipped.label],
+  [TASK_BUCKETS.blocked.countKey, TASK_BUCKETS.blocked.label],
+  ['no_route_batches', '未生成工艺批次'],
+  ['actual_fact_tasks', '已开工工序'],
+]);
+const DETAIL_STATUS_FILTERS = Object.freeze([
+  ['all', '全部'],
+  ['blocked', TASK_BUCKETS.blocked.label],
+  ['data_gap', TASK_BUCKETS.data_gap.label],
+  ['missing_resource', TASK_BUCKETS.missing_resource.label],
+  ['auto_assign_required', TASK_BUCKETS.auto_assign_required.label],
+  ['skipped', TASK_BUCKETS.skipped.label],
+  ['protected', TASK_BUCKETS.protected.label],
+  ['eligible', TASK_BUCKETS.eligible.label],
+]);
+function matchesDetailFilter(row, key) {
+  if (key === 'all') return true;
+  return TASK_BUCKETS[key].match(row);
+}
+function taskStatusLabel(row) {
+  const base = TASK_STATUS_LABELS[row.status];
+  return row.blocked && row.status !== 'blocked' ? base + ' · ' + TASK_BUCKETS.blocked.label : base;
+}
 const PreflightContract = {
   admitDraft,
   initialState,
@@ -152,6 +235,15 @@ const PreflightContract = {
   joinRunDraft,
   windowEndForPreset,
   QUICK_WINDOW_PRESETS,
+  RESOURCE_GAP_CODES,
+  TASK_STATUS_LABELS,
+  TASK_BUCKETS,
+  METRIC_ITEMS,
+  DETAIL_STATUS_FILTERS,
+  isDataGapTask,
+  isMissingResourceTask,
+  matchesDetailFilter,
+  taskStatusLabel,
 };
 export {
   PreflightContract,
@@ -161,5 +253,14 @@ export {
   joinRunDraft,
   windowEndForPreset,
   QUICK_WINDOW_PRESETS,
+  RESOURCE_GAP_CODES,
+  TASK_STATUS_LABELS,
+  TASK_BUCKETS,
+  METRIC_ITEMS,
+  DETAIL_STATUS_FILTERS,
+  isDataGapTask,
+  isMissingResourceTask,
+  matchesDetailFilter,
+  taskStatusLabel,
 };
 export default PreflightContract;

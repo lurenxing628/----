@@ -191,16 +191,23 @@ def config_input(value):
     for key in CONFIG_FIELDS:
         raw = value[key]
         if key.endswith("_enabled"):
-            valid = isinstance(raw, str) and raw in ("yes", "no")
+            if not (isinstance(raw, str) and raw in ("yes", "no")):
+                raise WorkbenchCommandRejected(
+                    "invalid_input",
+                    "维护开关设置不对，这次保存没有生效。请选择开启或关闭后重新保存。",
+                    422,
+                    fields=(key,),
+                )
         else:
-            valid = type(raw) is int and 1 <= raw <= config_int_max(key)
-        if not valid:
-            raise WorkbenchCommandRejected(
-                "invalid_input",
-                "维护设置里有一项填写不对，这次保存没有生效。请检查开关和天数、分钟数后重新保存。",
-                422,
-                fields=(key,),
-            )
+            limit = config_int_max(key)
+            if not (type(raw) is int and 1 <= raw <= limit):
+                unit = "天" if key.endswith("_days") else "分钟"
+                raise WorkbenchCommandRejected(
+                    "invalid_input",
+                    f"请输入 1～{limit} 之间的整数（单位：{unit}），这次保存没有生效。",
+                    422,
+                    fields=(key,),
+                )
     return value
 
 
@@ -295,7 +302,7 @@ def filter_records(rows, query):
             not text
             or text
             in " ".join(
-                str(row.get(key) or "") for key in ("summary", "body", "filename", "note", "time", "file")
+                str(row.get(key) or "") for key in ("summary", "body", "filename", "note", "time", "file", "event_ref")
             ).lower()
         )
 

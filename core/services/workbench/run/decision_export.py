@@ -8,7 +8,7 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 
 from core.models.enums import BATCH_PRIORITY_LABELS, SOURCE_TYPE_LABELS
 from core.models.workbench_action_values import FileDownload
-from core.models.workbench_run_baseline import occupied_resource_text
+from core.models.workbench_run_baseline import occupied_resources
 from core.models.workbench_run_candidate import reject
 from core.models.workbench_terms import (
     CANDIDATE_STATUS_LABELS,
@@ -26,6 +26,7 @@ from core.models.workbench_terms import (
     PLAN_IMPACT_COLOR_TIER_LABELS,
     PLAN_IMPACT_REASON_LABELS,
     RETENTION_REASON_LABELS,
+    STRATEGY_ROLE_LABELS,
 )
 from core.services.common.excel_instruction_sheet import close_write_only_sheets
 from core.services.common.excel_templates import (
@@ -46,12 +47,19 @@ from core.services.workbench.facts.export_cells import (
     csv_cell,
     delay_diagnosis_cells,
     local_time_text,
+    occupied_resource_display,
+    resource_display,
 )
 from core.services.workbench.facts.process_file_xml import preserve_carriage_returns
 from core.services.workbench.facts.table_cells import percent_number
 
 from .decision import decision_overview, decision_summary, materialize_overview, materialize_summary
-from .decision_export_cells import STATE_LABELS, baseline_ref, code_issue_text, issue_text, overview_difference_cells
+from .decision_export_cells import (
+    STATE_LABELS,
+    code_issue_text,
+    issue_text,
+    overview_difference_cells,
+)
 from .decision_export_scope import DEFINITION_HEADERS, DETAIL_TITLES, PERIOD_TITLES, definition_rows, scope_rows
 from .decision_preparation_export import (
     CHANGEOVER_HEADERS,
@@ -86,8 +94,8 @@ from .decision_resource_export import (
     RESOURCE_CONFLICT_HEADERS,
     RESOURCE_DAY_HEADERS,
     RESOURCE_HEADERS,
+    coverage_operation_refs,
     coverage_operation_rows,
-    coverage_operations,
     resource_conflict_rows,
     resource_day_rows,
     resource_rows,
@@ -104,22 +112,17 @@ from .decision_session import decision_snapshot_scope, known_decision_fields, kn
 from .decision_source import DecisionSource, admit_decision_query
 
 HEADERS = (
-    "排产编号",
-    "归档编号",
-    "查看基准编号",
-    "查看基准名称",
-    "所选方案编号",
-    "推荐方案编号",
-    "范围起点（含）",
-    "范围终点（不含）",
-    "候选编号",
+    "对比基准",
+    "所选方案",
+    "推荐方案",
+    "范围开始",
+    "范围结束",
     "候选名称",
     "搜索状态",
     "应排范围状态",
     "交付覆盖状态",
     "指标",
     "单位",
-    "指标版本",
     "指标范围",
     "指标计算方式",
     "覆盖状态",
@@ -128,18 +131,14 @@ HEADERS = (
     "已知数量",
     "未知数量",
     "总数量",
-    "基准数值",
-    "差值（候选减基准）",
+    "对比基准数值",
+    "差值（候选减对比基准）",
     "差值状态",
     "变化方向",
     "缺项说明",
 )
 BATCH_HEADERS = (
-    "排产编号",
-    "查看基准永久编号",
-    "所选方案编号",
-    "批次永久编号",
-    "批次编号",
+    "批次号",
     "零件编号",
     "零件名称",
     "数量",
@@ -147,31 +146,29 @@ BATCH_HEADERS = (
     "交期",
     "交期状态",
     "交期缺项",
-    "基准工序安排",
+    "对比基准工序安排",
     "所选工序安排",
-    "基准交付状态",
+    "对比基准交付状态",
     "所选交付状态",
-    "基准预计完工",
+    "对比基准预计完工",
     "所选预计完工",
-    "基准已排部分预计结束",
+    "对比基准已排部分预计结束",
     "所选已排部分预计结束",
     "结束变化（小时）",
-    "基准拖期（小时）",
-    "所选拖期（小时）",
-    "拖期变化（小时）",
+    "对比基准超期（小时）",
+    "所选超期（小时）",
+    "超期变化（小时）",
     "变化类型",
     "工序总数",
-    "基准已排工序数",
+    "对比基准已排工序数",
     "所选已排工序数",
-    "基准未排工序数",
+    "对比基准未排工序数",
     "所选未排工序数",
-    "基准缺料未安排工序数",
+    "对比基准缺料未安排工序数",
     "所选缺料未安排工序数",
-    "基准其他未安排工序数",
+    "对比基准其他未安排工序数",
     "所选其他未安排工序数",
-    "所选缺料未安排工序编号",
-    "所选其他未安排工序编号",
-    "基准缺项",
+    "对比基准缺项",
     "所选缺项",
 )
 BATCH_HEADERS += (
@@ -189,34 +186,25 @@ BATCH_HEADERS += (
     "调整原因",
 ) + DELAY_DIAGNOSIS_EXPORT_HEADERS
 OPERATION_HEADERS = (
-    "排产编号",
-    "查看基准永久编号",
-    "所选方案编号",
-    "批次永久编号",
-    "批次编号",
-    "工序永久编号",
+    "批次号",
     "零件名称",
     "工序号",
     "工序名称",
-    "单件编号",
+    "分件编号",
     "数量",
-    "基准开始",
+    "对比基准开始",
     "所选开始",
     "开始变化（小时）",
-    "基准结束",
+    "对比基准结束",
     "所选结束",
     "结束变化（小时）",
-    "基准设备编号",
-    "基准设备",
-    "所选设备编号",
+    "对比基准设备",
     "所选设备",
     "设备变化",
-    "基准人员编号",
-    "基准人员",
-    "所选人员编号",
+    "对比基准人员",
     "所选人员",
     "人员变化",
-    "基准来源",
+    "对比基准来源",
     "所选来源",
     "来源变化",
     "变化类型",
@@ -228,26 +216,24 @@ OPERATION_HEADERS = (
     "工时计算方式",
     "工时状态",
     "排产时保护",
-    "基准保留原因",
+    "对比基准保留原因",
     "所选保留原因",
     "排产时执行状态",
     "排产时已完数量",
     "排产时首次实开",
     "排产时确认完工",
-    "基准缺项",
+    "对比基准缺项",
     "所选缺项",
 )
 OPERATION_HEADERS += RUNTIME_OPERATION_HEADERS
 OPERATION_HEADERS += (
-    "基准排产状态",
+    "对比基准排产状态",
     "所选排产状态",
     "排产状态变化",
-    "基准未排说明",
+    "对比基准未排说明",
     "所选未排说明",
-    "已确认变化字段",
-    "基准供方编号",
-    "基准供方",
-    "所选供方编号",
+    "已确认变化项",
+    "对比基准供方",
     "所选供方",
     "供方变化",
 )
@@ -272,21 +258,17 @@ def _display_number(value, definition):
 
 
 def overview_rows(data):
-    scope, baseline = data["scope"], data["baseline"]
+    scope, baseline, identities = data["scope"], data["baseline"], data["export_identities"]
     common = [
-        data["run"]["run_ref"],
-        data["capture_ref"],
-        baseline_ref(baseline),
         baseline["label"],
-        scope["selected_candidate_ref"],
-        data["recommendation"]["candidate_ref"],
+        identities["selected_label"],
+        identities["recommended_label"],
         local_time_text(scope["range_start"]),
         local_time_text(scope["range_end"]),
     ]
     for candidate in data["candidates"]:
         coverage = candidate["coverage"]
         identity = [
-            candidate["candidate_ref"],
             candidate["label"],
             CANDIDATE_STATUS_LABELS[candidate["status"]],
             STATE_LABELS[coverage["schedulable"]["state"]],
@@ -304,7 +286,6 @@ def overview_rows(data):
                 + [
                     definition["label"],
                     definition["unit"],
-                    metric["metric_version"],
                     METRIC_SCOPE_LABELS[metric["scope"]],
                     METRIC_SOURCE_LABELS[definition["source"]],
                     STATE_LABELS[metric["state"]],
@@ -324,18 +305,17 @@ def _change_kinds(kinds):
     return "、".join(DECISION_CHANGE_KIND_LABELS[kind] for kind in kinds)
 
 
-def batch_rows(data):
-    common = [data["run_ref"], baseline_ref(data["baseline"]), data["candidate"]["candidate_ref"]]
-    baseline_available = data["baseline"]["state"] == "available"
-    unarranged = data["export_unarranged_operations"]
-    for row in data["items"]:
+_SINGLE_DETAIL_CSV_IDENTITY_HEADERS = ("对比基准", "所选方案", "推荐方案")
+_SINGLE_DETAIL_SECTIONS = frozenset(
+    ("batches", "operations", "resources", "resource-days", "preparation", "changeovers")
+)
+
+
+def batch_rows(items, *, baseline_available: bool):
+    for row in items:
         before, after = row["before"], row["after"]
-        batch_unarranged = unarranged.get(row["batch_ref"])
-        deferred_refs = batch_unarranged["deferred"] if batch_unarranged is not None else ()
-        unplanned_refs = batch_unarranged["unplanned"] if batch_unarranged is not None else ()
         due_issue = row["due_issue"]
-        yield common + [
-            row["batch_ref"],
+        yield [
             row["batch_id"],
             row["part_no"],
             row["part_label"],
@@ -366,8 +346,6 @@ def batch_rows(data):
             after["deferred_operation_count"],
             before["ordinary_unscheduled_operation_count"],
             after["ordinary_unscheduled_operation_count"],
-            "、".join(deferred_refs) or None,
-            "、".join(unplanned_refs) or None,
             code_issue_text(before["issues"], DELIVERY_ISSUE_LABELS),
             code_issue_text(after["issues"], DELIVERY_ISSUE_LABELS),
             "、".join(_ATTENTION_LABELS[kind] for kind in row["attention_kinds"]) or None,
@@ -382,15 +360,13 @@ def batch_rows(data):
             boolean_text(row["due_date_changed"]),
             "" if row["attribution_kind"] is None else PLAN_IMPACT_ATTRIBUTION_LABELS[row["attribution_kind"]],
             None if row["reason_code"] is None else PLAN_IMPACT_REASON_LABELS[row["reason_code"]],
-            *delay_diagnosis_cells(after.get("delay_diagnosis")),
+            *delay_diagnosis_cells(after["delay_diagnosis"]),
         ]
 
 
-def _resources(row, kind):
-    """Each side's occupied ``kind`` resources: refs, then labels (``occupied_resource_text``)."""
-    return [
-        occupied_resource_text(row[side], kind, field) for side in ("before", "after") for field in ("ref", "label")
-    ]
+def _resources(row, kind, codes):
+    """Each side's occupied ``kind`` resources with business code + name."""
+    return [occupied_resource_display(row[side], kind, codes) for side in ("before", "after")]
 
 
 def _segment_cells(segment):
@@ -410,18 +386,15 @@ def _retention_text(reason):
     return None if reason is None else RETENTION_REASON_LABELS[reason]
 
 
-def operation_rows(data):
-    common = [data["run_ref"], baseline_ref(data["baseline"]), data["candidate"]["candidate_ref"]]
-    for row in data["items"]:
+def operation_rows(items, *, resource_codes):
+    codes = resource_codes
+    for row in items:
         before_start, before_end, before_source, before_gaps = _segment_cells(row["before"])
         after_start, after_end, after_source, after_gaps = _segment_cells(row["after"])
         effort, constraints = row["effort"], row["constraints"]
         yield (
-            common
-            + [
-                row["batch_ref"],
+            [
                 row["batch_label"],
-                row["operation_ref"],
                 row["part_label"],
                 row["sequence"],
                 row["process_label"],
@@ -433,9 +406,9 @@ def operation_rows(data):
                 before_end,
                 after_end,
                 row["end_delta_hours"],
-                *_resources(row, "machine"),
+                *_resources(row, "machine", codes),
                 boolean_text(row["machine_changed"]),
-                *_resources(row, "operator"),
+                *_resources(row, "operator", codes),
                 boolean_text(row["operator_changed"]),
                 before_source,
                 after_source,
@@ -466,7 +439,7 @@ def operation_rows(data):
                 issue_text(row["before_state"]["reason"]),
                 issue_text(row["after_state"]["reason"]),
                 "、".join(_CHANGED_FIELD_LABELS[field] for field in row["changed_fields"]) or None,
-                *_resources(row, "supplier"),
+                *_resources(row, "supplier", codes),
                 boolean_text(row["supplier_changed"]),
             ]
         )
@@ -519,7 +492,7 @@ def read_decision_export(
     if filters and detail_section is None:
         reject("invalid_input", "请指定明细筛选页签后导出筛选结果。", 422)
     if detail_section is not None and detail_section != "process" and admitted_query.selected_candidate_ref is None:
-        reject("invalid_input", "明细导出需要指定所选候选方案。", 422)
+        reject("invalid_input", "明细导出需要指定所选方案。", 422)
     active_filters, admitted_resource = (
         _export_filters(detail_section, filters) if detail_section is not None else (None, None)
     )
@@ -595,8 +568,13 @@ def read_decision_export(
             materialize_overview(source)
         elif section == "recommendation":
             materialize_summary(source)
+        scope_op_refs = set()
         if process_filters is not None:
-            _ = source.saved_process
+            saved_process = source.saved_process
+            _ = source.batch_labels
+            scope_op_refs = {
+                ref for scope in saved_process["scopes"].values() for ref in scope["scheduled_operation_refs"]
+            }
         details = {}
         # 所选页签筛选里每个所选对象准入时交出的那一行（没选为 None），写「比较范围」附页时取它的名称。
         admitted = {}
@@ -613,14 +591,7 @@ def read_decision_export(
                     filters=MappingProxyType(normalize_filters(name, batch_ref=batch)),
                     resource=None,
                 )
-            detail_doc = _export_document(source, decision_export_items(source, current_admitted))
-            if name == "batches":
-                detail_doc["export_unarranged_operations"] = source.repo.unarranged_batch_operation_refs(
-                    source.run["run_ref"],
-                    source.selected_ref,
-                    batch_refs=[row["batch_ref"] for row in detail_doc["items"]],
-                )
-            details["export_" + name] = detail_doc
+            details["export_" + name] = decision_export_items(source, current_admitted)
         machine_ref = filters.get("machine_ref") if detail_section in ("preparation", "changeovers") else None
         preparation_filters = {
             name: active_filters
@@ -630,21 +601,40 @@ def read_decision_export(
             if section in (name, "all")
         }
         if "preparation" in preparation_filters:
-            details["export_preparation"] = _export_document(
-                source, preparation_export_items(source, preparation_filters["preparation"])
-            )
+            details["export_preparation"] = preparation_export_items(source, preparation_filters["preparation"])
         if "changeovers" in preparation_filters:
             source.changeovers.materialize_export(preparation_filters["changeovers"])
         if section in ("resources", "resource-days", "all"):
             source.resources.materialize_windows(["reference", source.selected_ref])
-        coverage = (
-            coverage_operations(source) if fmt == "xlsx" and section in ("resources", "resource-days", "all") else None
+        coverage, coverage_wanted_refs = (
+            coverage_operation_refs(source)
+            if fmt == "xlsx" and section in ("resources", "resource-days", "all")
+            else (None, set())
         )
+        all_op_refs = coverage_wanted_refs | scope_op_refs
+        if all_op_refs:
+            source.operation_labels(all_op_refs)
         # 名称只写进 XLSX 的「比较范围」附页；CSV 与没有筛选页签的导出不读。
         batch_names = (
             _filter_batch_names(source, detail_section, active_filters)
             if fmt == "xlsx" and detail_section is not None
             else None
+        )
+        filter_resource_refs = {
+            row["ref"]
+            for row in (
+                admitted_detail.resource if admitted_detail is not None else None,
+                selected_resource,
+                admitted_machine,
+            )
+            if row is not None
+        }
+        resource_codes = _resolve_export_resource_codes(
+            source,
+            details=details,
+            include_changeovers="changeovers" in preparation_filters,
+            include_resources=section in ("resources", "resource-days", "all"),
+            extra_refs=filter_resource_refs,
         )
         source.seal()
     # 单格时段导出的时段在读快照外按已读出的归档日历展开（与资源明细 ``resource_details`` 同一处），先于其余投影核对。
@@ -658,6 +648,8 @@ def read_decision_export(
         if section in ("overview", "all")
         else (decision_summary(source) if section == "recommendation" else _export_context(source))
     )
+    data["export_identities"] = _export_identities(source)
+    data["export_resource_codes"] = resource_codes
     if section in ("recommendation", "all"):
         data["export_recommendation"] = recommendation_export_records(source, data)
     if process_filters is not None:
@@ -669,9 +661,7 @@ def read_decision_export(
         admitted["process_candidate_ref"] = data["export_process"]["projected"]["candidate"]
     data.update(details)
     if "changeovers" in preparation_filters:
-        data["export_changeovers"] = _export_document(
-            source, preparation_export_items(source, preparation_filters["changeovers"])
-        )
+        data["export_changeovers"] = preparation_export_items(source, preparation_filters["changeovers"])
     _attach_resource_exports(
         source,
         data,
@@ -680,9 +670,12 @@ def read_decision_export(
         admitted_resource,
         selected_resource,
         selected_bounds,
+        resource_codes=resource_codes,
     )
     if coverage is not None:
-        data["export_coverage_operations"] = list(coverage_operation_rows(source, *coverage))
+        data["export_coverage_operations"] = list(
+            coverage_operation_rows(source, coverage, source.operation_labels(coverage_wanted_refs))
+        )
     if detail_section in ("resources", "resource-days"):
         admitted["resource_ref"] = selected_resource
     if detail_section in ("preparation", "changeovers"):
@@ -692,7 +685,14 @@ def read_decision_export(
     data["export_filter_names"] = (
         None
         if batch_names is None
-        else {**{key: row["label"] for key, row in admitted.items() if row is not None}, **batch_names}
+        else {
+            **{
+                key: resource_display(row, resource_codes) if key in ("resource_ref", "machine_ref") else row["label"]
+                for key, row in admitted.items()
+                if row is not None
+            },
+            **batch_names,
+        }
     )
     return data, snapshot
 
@@ -707,13 +707,60 @@ def _filter_batch_names(source, section, filters):
     }
 
 
-def _export_document(source, items):
-    """One detail table's rows with the identities each exported row repeats."""
+def _collect_segment_resource_refs(segment, refs, kinds=("machine", "operator", "supplier")) -> None:
+    if segment is None:
+        return
+    for kind in kinds:
+        for res in occupied_resources(segment, kind):
+            refs.add(res["ref"])
+
+
+def _resolve_export_resource_codes(
+    source,
+    *,
+    details: Dict[str, Any],
+    include_changeovers: bool,
+    include_resources: bool,
+    extra_refs=(),
+) -> Dict[str, str]:
+    """Resolve readable resource business codes once inside the read snapshot before sealing."""
+    refs = set(extra_refs)
+    if "export_operations" in details:
+        for row in details["export_operations"]:
+            _collect_segment_resource_refs(row["before"], refs)
+            _collect_segment_resource_refs(row["after"], refs)
+    if "export_preparation" in details:
+        for row in details["export_preparation"]:
+            for side in (row["before"], row["after"]):
+                if side["arrangement"] is not None:
+                    _collect_segment_resource_refs(side["arrangement"], refs, kinds=("machine", "operator"))
+                elif side["machine"] is not None:
+                    refs.add(side["machine"]["ref"])
+    if include_changeovers:
+        refs.update(source.archive_machines)
+    if include_resources:
+        refs.update(item["ref"] for item in source.resource_catalog)
+    return source.resource_business_codes(refs) if refs else {}
+
+
+def _candidate_display(row: Optional[Dict[str, Any]]) -> Tuple[Optional[str], Optional[str]]:
+    if row is None:
+        return None, None
+    role = row["strategy_role"]
+    return row["label"], None if role is None else STRATEGY_ROLE_LABELS[role]
+
+
+def _export_identities(source) -> Dict[str, Optional[str]]:
+    """Readable selected and recommended candidate labels/roles shared by full and single-section exports."""
+    by_ref = {row["candidate_ref"]: row for row in source.rows}
+    selected_label, selected_role = _candidate_display(source.selected)
+    rec_ref = source.basis["selected_candidate_ref"]
+    recommended_label, recommended_role = _candidate_display(by_ref[rec_ref] if rec_ref is not None else None)
     return {
-        "run_ref": source.run["run_ref"],
-        "baseline": source.baseline,
-        "candidate": {"candidate_ref": source.selected_ref, "label": source.selected["label"]},
-        "items": items,
+        "selected_label": selected_label,
+        "selected_role": selected_role,
+        "recommended_label": recommended_label,
+        "recommended_role": recommended_role,
     }
 
 
@@ -725,6 +772,8 @@ def _attach_resource_exports(
     admitted_resource: Optional[AdmittedResourceFilters],
     selected_resource: Optional[Dict[str, Any]],
     selected_bounds,
+    *,
+    resource_codes: Dict[str, str],
 ):
     if admitted_resource is not None:
         if section in ("resources", "all"):
@@ -741,30 +790,34 @@ def _attach_resource_exports(
                     "order": "desc",
                 }
             )
-            data["export_resources"] = [
-                resource_export_document(
-                    source,
-                    resource_filters,
-                    selected_resource=selected_resource,
-                    display_window=admitted_resource.display_window,
-                )
-            ]
+            doc = resource_export_document(
+                source,
+                resource_filters,
+                selected_resource=selected_resource,
+                display_window=admitted_resource.display_window,
+            )
+            doc["resource_codes"] = resource_codes
+            data["export_resources"] = [doc]
         if detail_section == "resource-days" and section in ("resource-days", "all"):
-            data["export_resource_days"] = resource_export_document(
+            day_doc = resource_export_document(
                 source,
                 admitted_resource.filters,
                 selected_resource=selected_resource,
                 selected_bounds=selected_bounds,
                 display_window=admitted_resource.display_window,
             )
+            day_doc["resource_codes"] = resource_codes
+            data["export_resource_days"] = day_doc
     elif section in ("resources", "all"):
-        data["export_resources"] = [
-            resource_export_document(
+        docs = []
+        for kind in ("machine", "operator"):
+            doc = resource_export_document(
                 source,
                 admit_resource_filters("resources", resource_kind=kind).filters,
             )
-            for kind in ("machine", "operator")
-        ]
+            doc["resource_codes"] = resource_codes
+            docs.append(doc)
+        data["export_resources"] = docs
 
 
 def _export_filters(section, filters) -> Tuple[Dict[str, Any], Optional[AdmittedResourceFilters]]:
@@ -783,16 +836,9 @@ def _export_filters(section, filters) -> Tuple[Dict[str, Any], Optional[Admitted
 
 def _export_context(source):
     return {
-        "run": source.run,
         "scope": source.scope,
-        "capture_ref": source.run["run_ref"],
         "baseline": source.baseline,
-        "selection_basis": source.basis,
         "metric_definitions": metric_definitions(),
-        "recommendation": {
-            "candidate_ref": source.basis["selected_candidate_ref"],
-            "recommendation_version": "decision-recommendation-v1",
-        },
     }
 
 
@@ -801,12 +847,19 @@ def write_run_decision_export(data, snapshot, fmt, section="overview"):
         csv_table = recommendation_csv(data, snapshot) if section == "recommendation" else process_csv(data, snapshot)
         return FileDownload("排产方案对比.csv", "text/csv; charset=utf-8", csv_bytes(*csv_table), len(csv_table[1]))
     tables = {}
+    resource_codes = data["export_resource_codes"]
     if section in ("overview", "all"):
         tables["方案总览"] = (HEADERS, list(overview_rows(data)))
     if section in ("batches", "all"):
-        tables[DETAIL_TITLES["batches"]] = (BATCH_HEADERS, list(batch_rows(data["export_batches"])))
+        tables[DETAIL_TITLES["batches"]] = (
+            BATCH_HEADERS,
+            list(batch_rows(data["export_batches"], baseline_available=data["baseline"]["state"] == "available")),
+        )
     if section in ("operations", "all"):
-        tables[DETAIL_TITLES["operations"]] = (OPERATION_HEADERS, list(operation_rows(data["export_operations"])))
+        tables[DETAIL_TITLES["operations"]] = (
+            OPERATION_HEADERS,
+            list(operation_rows(data["export_operations"], resource_codes=resource_codes)),
+        )
     if section in ("resources", "all"):
         tables[DETAIL_TITLES["resources"]] = (RESOURCE_HEADERS, list(resource_rows(data["export_resources"])))
     if section == "resource-days" or section == "all" and "export_resource_days" in data:
@@ -820,14 +873,29 @@ def write_run_decision_export(data, snapshot, fmt, section="overview"):
     if fmt == "xlsx" and section in ("resources", "resource-days", "all"):
         tables["覆盖工序"] = (COVERAGE_OPERATION_HEADERS, data["export_coverage_operations"])
     if section in ("preparation", "all"):
-        tables[DETAIL_TITLES["preparation"]] = (PREPARATION_HEADERS, list(preparation_rows(data["export_preparation"])))
+        tables[DETAIL_TITLES["preparation"]] = (
+            PREPARATION_HEADERS,
+            list(preparation_rows(data["export_preparation"], resource_codes=resource_codes)),
+        )
     if section in ("changeovers", "all"):
-        tables[DETAIL_TITLES["changeovers"]] = (CHANGEOVER_HEADERS, list(changeover_rows(data["export_changeovers"])))
+        tables[DETAIL_TITLES["changeovers"]] = (
+            CHANGEOVER_HEADERS,
+            list(changeover_rows(data["export_changeovers"], resource_codes=resource_codes)),
+        )
     if section in ("recommendation", "all"):
         tables.update(recommendation_export_tables(data, snapshot))
     if section in ("process", "all"):
         tables.update(process_export_tables(data, snapshot))
-    content = csv_bytes(*next(iter(tables.values()))) if fmt == "csv" else _xlsx(data, snapshot, tables)
+    if fmt == "csv":
+        headers, rows = next(iter(tables.values()))
+        if section in _SINGLE_DETAIL_SECTIONS:
+            identities = data["export_identities"]
+            prefix = [data["baseline"]["label"], identities["selected_label"], identities["recommended_label"]]
+            headers = _SINGLE_DETAIL_CSV_IDENTITY_HEADERS + headers
+            rows = [prefix + row for row in rows]
+        content = csv_bytes(headers, rows)
+    else:
+        content = _xlsx(data, snapshot, tables)
     mime = (
         "text/csv; charset=utf-8"
         if fmt == "csv"

@@ -231,7 +231,7 @@ function Issues({ rows, subjects, layout = 'table', currentTaskRef, onLocate }) 
         ['级别', ({ r }) => severity(r), 'status'],
         ['问题', ({ r }) => r.message, 'name'],
         [
-          '涉及对象',
+          '涉及工序',
           ({ primaryTaskRef, relatedTaskRef, primaryLabel, relatedLabel, scope }) => (
             <span className="tt-tools">
               {primaryTaskRef && primaryLabel && onLocate ? (
@@ -296,7 +296,7 @@ function Overlaps({ rows, onSelect, arrangements }) {
     })),
   }));
   const text = (r, end) =>
-    (end.task ? C.taskLabel(end.task) : C.backgroundEndpointLabel(end.operationRef)) +
+    (end.task ? C.taskLabel(end.task) : C.backgroundEndpointLabel(end.operationLabel)) +
     ' ' +
     WorkbenchFormat.rangeParts(r[end.prefix + '_start'], r[end.prefix + '_end']).title;
   const link = (end) =>
@@ -310,7 +310,7 @@ function Overlaps({ rows, onSelect, arrangements }) {
         {C.taskLabel(end.task)}
       </Button>
     ) : (
-      <span className="tt-ref">{C.backgroundEndpointLabel(end.operationRef)}</span>
+      <span className="tt-muted">{C.backgroundEndpointLabel(end.operationLabel)}</span>
     );
   return (
     <Table
@@ -324,7 +324,7 @@ function Overlaps({ rows, onSelect, arrangements }) {
           '问题',
           ({ r, ends: [previous, next] }) => (
             <>
-              {r.message}（设备：{r.machine_label || WorkbenchTerms.changeover_name_missing.machine}；前序：
+              {r.message}（设备：{C.changeoverMachine(r)}；前序：
               {text(r, previous)}；后序：{text(r, next)}）
             </>
           ),
@@ -391,7 +391,7 @@ function Download({ data }) {
           footer={
             <>
               <Button onClick={() => setOpen(false)}>取消</Button>
-              <Button transfer="export" disabled={!data} onClick={() => save('csv')}>
+              <Button transfer="export" className="btn primary" disabled={!data} onClick={() => save('csv')}>
                 下载 CSV（方案对比）
               </Button>
               <Button transfer="export" disabled={!data} onClick={() => save('preparation')}>
@@ -400,15 +400,15 @@ function Download({ data }) {
               <Button transfer="export" disabled={!data} onClick={() => save('changeovers')}>
                 下载 CSV（工种切换）
               </Button>
-              <Button transfer="export" className="btn primary" disabled={!data} onClick={() => save('raw')}>
+              <Button transfer="export" disabled={!data} onClick={() => save('raw')}>
                 下载 JSON（原始数据）
               </Button>
             </>
           }
         >
           <div className="modal-b trial-modal-body">
-            <p>导出当前读取的完整试调方案。空白表示该项没有值；提前量为负数表示延后。</p>
-            <p>方案对比 CSV：逐批次的交付对比。普通文字保留原样，空值留空。</p>
+            <p>导出当前读取的完整试调方案。空白表示该项无数据；提前量为负数表示延后。</p>
+            <p>方案对比 CSV：逐批次的交付对比，无数据时留空。</p>
             <p>准备需求 CSV：逐工序原需求与执行目标、准备和加工标准工时。工种切换 CSV：完整汇总与前后工序事件。</p>
             <p>原始数据 JSON：包含任务、资源、班表、报工和调整记录。</p>
             {waiting && (

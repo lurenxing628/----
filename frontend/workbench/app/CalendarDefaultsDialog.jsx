@@ -4,7 +4,7 @@ import { useQuery } from './shared/session/query.js';
 import { useGuardedRun } from './shared/session/preview-session.js';
 import { useWriteBasis } from './shared/session/write-basis.js';
 import APSResourceAPI from './resource-api.js';
-import { Button, ErrorBox, Modal, focusFirstInvalid } from './ResourceControls.jsx';
+import { Button, CommandAction, ErrorBox, Modal, focusFirstInvalid } from './ResourceControls.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkPeriodFields from './WorkPeriodFields.jsx';
 import { Feedback } from './ResourceForms.jsx';
@@ -69,11 +69,7 @@ function CalendarDefaultsDialog({ command, onClose, settlement }) {
           : '';
   async function save(event) {
     event.preventDefault();
-    if (command.unconfirmed && !disabled) {
-      await command.replay();
-      return;
-    }
-    if (disabled || reason) return;
+    if (command.unconfirmed || disabled || reason) return;
     await command.submit('calendar', 'defaults', 'calendar-defaults', base.data.write_context, { periods });
   }
   // 重读默认工作时间：replaceDraft 为真时按新读取重新填写，否则保留草稿、新读取交给核对。读取失败由 request.error 展示并锁住保存；
@@ -113,15 +109,22 @@ function CalendarDefaultsDialog({ command, onClose, settlement }) {
             {done ? '关闭' : '取消'}
           </Button>
           {!done && (
-            <Button
-              type="submit"
-              form={formId}
-              className="btn primary"
-              disabled={command.unconfirmed ? disabled : disabled || !!review}
-              reason={command.unconfirmed ? '' : reason}
+            <CommandAction
+              pending={command.unconfirmed}
+              busy={command.busy}
+              locked={disabled}
+              onReplay={command.replay}
             >
-              保存默认工作时间
-            </Button>
+              <Button
+                type="submit"
+                form={formId}
+                className="btn primary"
+                disabled={disabled || !!review}
+                reason={reason}
+              >
+                保存默认工作时间
+              </Button>
+            </CommandAction>
           )}
         </>
       }
@@ -157,8 +160,8 @@ function CalendarDefaultsDialog({ command, onClose, settlement }) {
           <div role="status">
             {hasConflict ? (
               <p>
-                默认工作时间存在并发修改冲突：您的草稿为「{periodsText(periods)}」，最新已存设置为「
-                {periodsText(review.data.periods)}」。由于默认工作时间按整包保存，请选择要保留的版本：
+                其他页面刚修改了默认工作时间：您的草稿为「{periodsText(periods)}」，最新已存设置为「
+                {periodsText(review.data.periods)}」。请选择要保留的版本：
               </p>
             ) : sameAsReview ? (
               <p>已读到最新默认工作时间（{periodsText(review.data.periods)}），与您当前填写一致，采用后可继续保存。</p>

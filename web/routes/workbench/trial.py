@@ -50,12 +50,12 @@ def _command_service():
     return _service(wall_clock(current_app))
 
 
-_UNREADABLE = "提交的内容格式不正确，试调还没有保存。请刷新页面后重新填写。"
+_UNREADABLE = "提交的内容格式不正确，本次操作未生效。请刷新页面后重试。"
 _BODY = BodyTexts(transport=_UNREADABLE, malformed=_UNREADABLE, incomplete=SHAPE_REJECTED)
 
 
 def _command():
-    return command_body(_BODY, stale="本页数据已过期，试调还没有保存。请刷新页面后重新填写。")
+    return command_body(_BODY, stale="本页数据已过期，本次操作未生效。请刷新页面后重试。")
 
 
 def _draft_state():
@@ -177,14 +177,12 @@ def _catalog(collection):
     allowed = {"page", "size", "status", "base_kind", "base_ref", "snapshot_ref"}
     if collection == "scenarios":
         allowed.add("draft_ref")
-    single_value_arguments(
-        allowed, message="试调列表的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。"
-    )
+    single_value_arguments(allowed, message="试调列表的筛选条件有误，请刷新页面后重新选择。")
     numbers = {}
     for key, default in (("page", "1"), ("size", "20")):
         raw = request.args.get(key, default)
         if re.fullmatch(r"[1-9][0-9]{0,5}", raw) is None:
-            reject("invalid_input", "页码或每页数量填写不对，列表没有变化。请回到第 1 页重新查询。", 400)
+            reject("invalid_input", "页码或每页条数填写有误，请回到第 1 页重新查询。", 400)
         numbers[key] = int(raw)
     scope = TrialCatalogScope(
         collection,

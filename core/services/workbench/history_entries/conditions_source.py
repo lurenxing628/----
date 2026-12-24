@@ -5,11 +5,9 @@ from functools import cached_property
 from typing import (
     AbstractSet,
     Any,
-    Callable,
     Dict,
     FrozenSet,
     Iterator,
-    List,
     Mapping,
     NamedTuple,
     Optional,
@@ -18,17 +16,42 @@ from typing import (
     Union,
 )
 
+from core.models.resource_identity import resource_display_label
 from core.models.schedule_arrangement import is_point_work
 from core.models.workbench_changeover import ChangeoverPhysicalKey, segment_key
 from core.models.workbench_preflight import AdmittedRunInput
 from core.services.execution.projection import execution_report_timeline
 from core.services.workbench.facts.archived_calendar import CALENDAR_TABLES, ArchivedCalendar
 from core.services.workbench.facts.decision_metrics import admission_operation_refs
+from core.services.workbench.facts.preparation_projection import (
+    build_external_group_labels,
+    resolve_external_group_label,
+)
+from core.services.workbench.facts.production_capture import FactsCaptureBase
 from core.services.workbench.facts.run_input_codec import restore_execution_projection
 from core.services.workbench.facts.trial_origin import TrialSource
 from core.services.workbench.facts.trial_source_candidate import CandidateTrialSource
 
 from .packets import EmptyComparisonPacket, RunPacket, TrialPacket
+
+_RESOURCE_DISPLAY_SPECS = {
+    "part": ("Parts", "part_no", "part_name"),
+    "op_type": ("OpTypes", "op_type_id", "name"),
+    "machine": ("Machines", "machine_id", "name"),
+    "operator": ("Operators", "operator_id", "name"),
+    "supplier": ("Suppliers", "supplier_id", "name"),
+}
+_FIELD_RESOURCE_KINDS = {
+    ("batch", "part_no"): "part",
+    ("requirements", "op_type_id"): "op_type",
+    ("requirements", "machine_id"): "machine",
+    ("requirements", "operator_id"): "operator",
+    ("requirements", "supplier_id"): "supplier",
+    ("materials_outsource", "supplier_id"): "supplier",
+    ("resource_qualifications", "work_type_ref"): "op_type",
+    ("execution_baseline", "actual_machine_ref"): "machine",
+    ("execution_baseline", "actual_operator_ref"): "operator",
+}
 
 
 def _table_paths(rows, key, prefix):
@@ -194,10 +217,11 @@ class ConditionSource:
         self._operation_paths: Dict[str, Tuple[str, Optional[str], str]] = {}
         self._batch_paths: Dict[str, Tuple[str, Optional[str], str]] = {}
         self._origins: Dict[str, Tuple[str, Optional[str], str]] = {}
-        # Every available source binds, once, where its tables are read: its environment tables, and the tables its
-        # original work relations were saved in (the same ones except for a trial based on a run candidate).
-        self._environment_tables: Callable[[str], List[Dict[str, Any]]]
-        self._original_tables: Callable[[str], List[Dict[str, Any]]]
+        # Every available source binds, once, the archived captures its tables and display indexes read from:
+        # its environment capture, and the capture its original work relations were saved in (the same one except
+        # for a trial based on a run candidate).
+        self._environment_capture: FactsCaptureBase
+        self._original_capture: FactsCaptureBase
         self._source_cache = {}
         if isinstance(packet, RunPacket):
             self._run(packet)
@@ -220,7 +244,7 @@ class ConditionSource:
         self.raw_tasks = packet.raw_tasks
         self.entity_refs = self.original_entity_refs = facts.entity_refs
         self.operation_refs_by_id = facts.operation_refs
-        self._environment_tables = self._original_tables = facts.table
+        self._environment_capture = self._original_capture = facts.archived_capture
         self._work_indexes(
             facts.tables["BatchOperations"],
             facts.tables["Batches"],
@@ -252,7 +276,7 @@ class ConditionSource:
         }
         admission = packet.head["admission"]
         self.execution, self.baseline = admission["execution"], admission["baseline"]
-        self._environment_tables = packet.origin.capture.table
+        self._environment_capture = packet.origin.capture
         self.entity_refs = packet.origin.admission_entity_refs
         self.operation_refs_by_id = packet.origin.admission_refs_by_op_id
         for index, row in enumerate(self.trial_rows):
@@ -275,14 +299,14 @@ class ConditionSource:
             entity_refs = facts.entity_refs
             origin_kind, origin_ref, prefix = "run", source.run_ref, "capture.facts"
             self._origins["input"] = ("run", source.run_ref, "capture.input")
-            self._original_tables = facts.table
+            self._original_capture = facts.archived_capture
             located = {}
         else:
             op_rows, batch_rows = self.table("BatchOperations"), self.table("Batches")
             entity_refs = self.entity_refs
             origin_kind, origin_ref, prefix = "trial", self.ref, "head.admission.facts"
             self._origins["input"] = ("trial", self.ref, "head.admission.source.material_policy")
-            self._original_tables = self._environment_tables
+            self._original_capture = self._environment_capture
             # 正式计划来源里建稿前已删除或被替换的待料工序没有现场原样，工序与批次取来源记下的（retired_deferred）。
             located = {}
             for index, item in enumerate(source.document["retired_deferred"]):
@@ -365,13 +389,72 @@ class ConditionSource:
             for index, row in enumerate(self.table("Batches"))
         }
 
+    @cached_property
+    def baseline_rows_by_operation(self) -> Dict[str, Mapping[str, Any]]:
+        """Saved baseline ``Schedule`` rows indexed by permanent operation ref for frozen resource labels."""
+        return {row["operation_ref"]: row for row in self.baseline["rows"]}
+
+    @cached_property
+    def external_group_labels(self) -> Dict[Tuple[str, str, Optional[str]], str]:
+        """Stable readable external-group labels built once from the original archive's external contexts."""
+        ops_by_id = self._original_capture.index("BatchOperations", "id")
+        entries = []
+        for row in self.original_table("BatchExternalContexts"):
+            group_ref = row["group_ref"]
+            if group_ref is None:
+                continue
+            op = ops_by_id[row["operation_id"]]
+            entries.append((op["batch_id"], group_ref, op["piece_id"], op["seq"]))
+        return build_external_group_labels(entries)
+
+    def _resource_display(self, kind: str, ref: str, *, origin: str) -> Optional[str]:
+        capture = self._original_capture if origin == "original" else self._environment_capture
+        code = capture.entity_keys_by_ref.get((kind, ref))
+        if code is None:
+            return None
+        table_name, key_col, name_col = _RESOURCE_DISPLAY_SPECS[kind]
+        row = capture.index(table_name, key_col).get(code)
+        return resource_display_label(code, row[name_col]) if row is not None else code
+
+    def display_value(
+        self, *, category: str, entity: str, field: str, value: Any, origin: str, path: Optional[str]
+    ) -> Optional[str]:
+        """Materialize a human-readable label for a compared permanent ref or external group from this side's archive."""
+        if not self.available or type(value) is not str:
+            return None
+        kind = _FIELD_RESOURCE_KINDS.get((category, field))
+        if kind is not None:
+            return self._resource_display(kind, value, origin=origin)
+        if category == "execution_baseline" and field in ("machine_id", "operator_id") and entity.endswith(":formal:0"):
+            row = self.baseline_rows_by_operation[entity[: -len(":formal:0")]]
+            res_kind = "machine" if field == "machine_id" else "operator"
+            return resource_display_label(row[res_kind + "_id"], row[res_kind + "_label"]) or None
+        if category == "materials_outsource":
+            if field == "group_ref":
+                op = self.operations[entity]
+                return resolve_external_group_label(
+                    self.external_group_labels,
+                    batch_id=op["batch_id"],
+                    group_ref=value,
+                    piece_id=op["piece_id"],
+                )
+            if field == "material_ref":
+                return self._environment_capture.entity_keys_by_ref[("material", value)]
+            if field == "use_operation_ref":
+                op = self.operations[value]
+                return f"{op['op_code']} · {op['op_type_name']}"
+        if category == "resource_qualifications" and field == "resource_ref":
+            res_kind = "machine" if path is not None and path.startswith("tables.Machines") else "operator"
+            return self._resource_display(res_kind, value, origin=origin)
+        return None
+
     def table(self, name):
         """One admitted archive table, decoded once."""
-        return self._environment_tables(name)
+        return self._environment_capture.table(name)
 
     def original_table(self, name):
         """Read original work relations without replacing trial environment facts."""
-        return self._original_tables(name)
+        return self._original_capture.table(name)
 
     def source(self, path, origin="environment"):
         """Locate saved fields, including original work indexed by permanent ref."""

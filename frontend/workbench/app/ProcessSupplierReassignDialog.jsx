@@ -6,7 +6,7 @@ import C from './resource-contract.js';
 import { useQuery, useSnapshotTicket } from './shared/session/query.js';
 import { usePublishedPreview } from './shared/session/preview-session.js';
 import { useWriteExpiry } from './shared/session/write-basis.js';
-import { Button, Modal, ErrorBox, Issues } from './ResourceControls.jsx';
+import { Button, CommandAction, Modal, ErrorBox, Issues } from './ResourceControls.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import { Feedback } from './ResourceForms.jsx';
@@ -102,7 +102,7 @@ function ReassignPreview({ data }) {
                 工种
               </th>
               <th scope="col" style={{ width: '20%' }}>
-                保持周期 / 新商默认
+                保持周期 / 新供应商默认周期
               </th>
               <th scope="col" style={{ width: '22%' }}>
                 结果 / 说明
@@ -126,7 +126,7 @@ function ReassignPreview({ data }) {
                     <td>
                       {row.scope_kind === 'merged_group' ? (
                         <>
-                          <span className="pill info">合并外协段</span>
+                          <span className="pill info">合并外协组</span>
                           <div>
                             工序 {row.start_sequence} 至 {row.end_sequence}
                           </div>
@@ -138,7 +138,7 @@ function ReassignPreview({ data }) {
                     <td>{row.op_type_label}</td>
                     <td>
                       <div>保持 {formatDays(row.kept_days)}</div>
-                      <div className="muted">新商默认 {formatDays(row.new_supplier_default_days)}</div>
+                      <div className="muted">新供应商默认周期 {formatDays(row.new_supplier_default_days)}</div>
                     </td>
                   </>
                 )}
@@ -217,7 +217,7 @@ function ProcessSupplierReassignDialog({ request, command, onClose, onCommitted 
     owner: guardId,
     dirty,
     message: command.unconfirmed
-      ? '上次批量改派提交结果尚未核对，改派可能已生效；离开将放弃原提交编号，请先刷新列表核对。'
+      ? '上次批量改派操作尚未收到结果，改派可能已生效；离开将无法核对本次结果，请先点「重试并核对结果」或刷新列表核对。'
       : '批量改派供应商的预检或确认尚未完成，离开会放弃当前核对。',
   });
 
@@ -277,11 +277,7 @@ function ProcessSupplierReassignDialog({ request, command, onClose, onCommitted 
   if (!reason && expired) reason = '预检已过期，请重新预检。';
 
   function confirm() {
-    if (locked || done || preview.loading) return;
-    if (command.unconfirmed) {
-      replay();
-      return;
-    }
+    if (command.unconfirmed || locked || done || preview.loading) return;
     if (!data || reason || checkExpired()) return;
     setError(null);
     preview.clearError();
@@ -323,16 +319,25 @@ function ProcessSupplierReassignDialog({ request, command, onClose, onCommitted 
                 {result || preview.error || command.phase === 'rejected' ? '重新预检' : '预检改派范围'}
               </Button>
             )}
-            {!done && data && (
-              <Button
-                icon="truck"
-                className="btn primary"
-                disabled={locked || preview.loading}
-                reason={command.unconfirmed ? '' : reason}
-                onClick={confirm}
+            {!done && (
+              <CommandAction
+                pending={command.unconfirmed}
+                busy={command.busy}
+                locked={locked || preview.loading}
+                onReplay={replay}
               >
-                确认改派
-              </Button>
+                {data && (
+                  <Button
+                    icon="truck"
+                    className="btn primary"
+                    disabled={locked || preview.loading}
+                    reason={reason}
+                    onClick={confirm}
+                  >
+                    确认改派
+                  </Button>
+                )}
+              </CommandAction>
             )}
           </>
         }
@@ -340,7 +345,7 @@ function ProcessSupplierReassignDialog({ request, command, onClose, onCommitted 
         <div className="modal-b scroll rm-body">
           <p>
             本次选中 {request.refs.length}{' '}
-            个零件，包含其他页的选择。只改派挂原供应商的活跃外协工序与合并外协段；新供应商不承接的工种不改派并逐项列出，逐序工序保持原周期，已有批次不受影响。
+            个零件（含其他页已选）。只改派挂原供应商的活跃外协工序与合并外协组；新供应商不承接的工种不改派并逐项列出，逐序工序保持原周期，已有批次不受影响。
           </p>
           {!done && (
             <div className="fgrid">
@@ -391,12 +396,12 @@ function ProcessSupplierReassignDialog({ request, command, onClose, onCommitted 
               刷新供应商列表
             </Button>
           )}
-          {preview.loading && <p role="status">正在预检批量改派范围，尚未修改工艺…</p>}
+          {preview.loading && <p role="status">正在预检批量改派范围…</p>}
           <ErrorBox error={error} />
           <ErrorBox error={preview.error} />
           <Issues issues={(result && result.warnings) || []} />
           {data && <ReassignPreview key={data.preview_ref} data={data} />}
-          <Feedback command={command} onReplay={replay} />
+          <Feedback command={command} />
           {done && (
             <p role="status">
               已改派 {saved.updated_part_count} 个零件、{saved.updated_operation_count} 道工序

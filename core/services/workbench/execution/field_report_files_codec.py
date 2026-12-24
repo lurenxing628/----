@@ -15,7 +15,7 @@ from core.models.workbench_field_report_file import (
     EXPORT_HEADERS,
     FIELDS,
     HEADERS,
-    READONLY_HEADERS,
+    READONLY_FIELDS,
     ROW_LIMIT,
     table_descriptor,
 )
@@ -242,8 +242,8 @@ def _header_error(message, _row, _field):
 
 
 def _column_fields(header_values):
-    """第一行每一列的字段（``match_headers``）：原 14 列都要有，末尾 2 个只读参考列可带可省（认成 None），列的先后不限。"""
-    names = {**dict(zip(HEADERS, FIELDS)), **{header: None for header in READONLY_HEADERS}}
+    """第一行每一列的字段（``match_headers``）：原 14 列都要有，末尾 2 个只读参考列可带可省，列的先后不限。"""
+    names: Dict[str, str] = dict(zip(EXPORT_HEADERS, EXPORT_FIELDS))
     return match_headers(header_values, names, dict(zip(FIELDS, HEADERS)), error=_header_error)
 
 
@@ -277,7 +277,7 @@ def _decode_row(cells, number, fields, raw_cells, uncached_cols, epoch, read_err
     """一行的各项取值、格错误与是否实际有内容或格错：读不出的格不给取值，问题记在 ``errors``；没写到的列取值为 None。"""
     row = {"row": number, "values": {}, "errors": []}
     for index, field in enumerate(fields):
-        if field is None:
+        if field in READONLY_FIELDS:
             continue
         if index in uncached_cols:
             row["errors"].append({"row": number, "field": field, "message": UNCACHED_FORMULA_MESSAGE})

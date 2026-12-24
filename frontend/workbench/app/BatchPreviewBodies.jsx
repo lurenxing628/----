@@ -13,10 +13,10 @@ const ENTERED_HOURS = { exact: true },
 // 拆批、撤销拆批的物料份额是后端实际写入的值（十进制整份），页面按批次详情的口径原样显示，不在前端相加或凑整：
 // 已有到料与分次到料像物料编辑那样分开列出，分次到料逐笔写日期。
 const supply = (initial, arrivals) =>
-  '已有到料 ' +
+  '当前已到料 ' +
   B.amount(initial) +
   (arrivals.length
-    ? '；分次到料 ' + arrivals.map((item) => item.arrival_date + ' ' + B.amount(item.quantity)).join('、')
+    ? '；分批到料 ' + arrivals.map((item) => item.arrival_date + ' ' + B.amount(item.quantity)).join('、')
     : '');
 const count = (value) => WorkbenchFormat.number(value, { digits: 0 });
 
@@ -41,7 +41,7 @@ function BulkValue({ row }) {
           {op.business_code} · {op.sequence} · {op.label} · {WorkbenchTerms.operation_sources[op.source]} ·
           {Object.values(op.resources)
             .filter(Boolean)
-            .map((resource) => resource.label)
+            .map((resource) => WorkbenchFormat.resourceLabel(resource.business_code, resource.label))
             .join(' / ')}{' '}
           ·{' '}
           {op.source === 'internal' ? (
@@ -104,7 +104,7 @@ function GenerationRows({ preview }) {
         ))}
       </div>
       {preview.groups.generate === 0 && (
-        <p role="status">所选批次都已有工序或零件工艺未齐，这次没有可以生成工序的批次，只供查看。</p>
+        <p role="status">所选批次都已有工序或零件工艺未齐，本次没有可生成工序的批次。</p>
       )}
       <div className="batch-preview wb-table-frame" data-sticky-head>
         <table className="tbl wb-table">
@@ -245,7 +245,7 @@ function UnsplitPlan({ preview }) {
         道工序，这些工序上的设备、人员指定一并删除。
       </p>
       <p>
-        撤销后 {preview.parent_code} 的齐套显示为{B.readyLabel(preview.parent_display_ready_status)}；维护齐套标记为
+        撤销后 {preview.parent_code} 的齐套状态为{B.readyLabel(preview.parent_display_ready_status)}；手工标记为
         {B.label('ready_status', preview.parent_ready_status)}。
       </p>
       {preview.materials.length > 0 && (

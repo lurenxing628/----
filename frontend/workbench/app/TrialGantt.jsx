@@ -7,13 +7,12 @@ import PointContract from './PointContract.js';
 import SegmentLaneModel from './SegmentLaneModel.js';
 import GanttViewport from './GanttViewport.js';
 import C from './TrialContract.js';
-import TrialViewState from './TrialViewState.js';
 import GanttPresentationUI from './GanttPresentationUI.jsx';
 import GanttPresentation from './GanttPresentation.js';
 import PointGantt from './PointGantt.jsx';
 import { SEARCH_MAX_LENGTH } from './shared/contract/kit.js';
 import ArrangementExecutor from './ArrangementExecutor.js';
-import WorkbenchTerms from './WorkbenchTerms.js';
+import WorkbenchFormat from './WorkbenchFormat.js';
 import PlanGanttModel from './PlanGanttModel.js';
 
 // Axis numbers encode factory-local wall-clock fields; UTC extraction must not shift them to the browser timezone.
@@ -29,41 +28,40 @@ const executorLine = (t, original) => {
   return ArrangementExecutor.summary(
     t.source,
     side.supplier_label,
-    C.resourceLabel(side.machine_ref, side.machine_label) +
-      ' / ' +
-      C.resourceLabel(side.operator_ref, side.operator_label),
+    C.sideResource(side, 'machine') + ' / ' + C.sideResource(side, 'operator'),
   );
 };
-// 资源名：甘特泳道、试调搜索与按资源统计的表按资源编号分组，读这一份。资源目录（草稿取现场、方案取保存时的资源表）写“编号 · 名称”；
-// 目录里已经没有的资源（建稿后从现场删除或同号重建的那台）写任务自己记下的归档名称（当前侧 machine_label / operator_label，
-// 原侧 task.original 的同名字段），两处都没记名称时写“名称未填写”。
-// 设备或人员的搜索词（search）是现名并上这一侧冻结、条上与详情显示的名称：冻结名配上资源目录里的编码，与计划甘特按冻结名搜
-// （PlanGanttModel resourceTerm）同一口径（resourceSearchText），资源改名后按现名或冻结名都能搜到。
-// 名称与编码同一次扫资源目录得出，按读取结果身份缓存：同一份结果在甘特与结果页共用同一组函数。
+// 共享资源目录（泳道、搜索、资源占用与调整记录共用，按读取结果身份缓存）：
+// 先纳入当前或保存时资源目录，再用任务两侧补齐目录外或缺名资源的冻结真名，出口由 C.resourceLabel 延迟生成占位。
 const resourceDirectoryCache = new WeakMap();
 function resourceDirectory(data) {
   let directory = resourceDirectoryCache.get(data);
   if (!directory) {
-    const names = new Map(),
-      codes = new Map();
-    for (const t of data.tasks)
-      for (const side of [t, t.original])
+    const names = new Map();
+    for (const k of ['machines', 'operators']) {
+      for (const r of data.resources[k]) {
+        names.set(r.ref, { code: r.business_code, label: r.label });
+      }
+    }
+    for (const t of data.tasks) {
+      for (const side of [t, t.original]) {
         for (const kind of ['machine', 'operator']) {
-          const ref = side[kind + '_ref'],
-            label = side[kind + '_label'];
-          if (ref !== null && label !== null && !names.has(ref)) names.set(ref, label);
+          const ref = side[kind + '_ref'];
+          if (ref === null) continue;
+          const existing = names.get(ref);
+          const label = side[kind + '_label'];
+          if (!existing || (existing.label === null && label !== null)) {
+            names.set(ref, { code: side[kind + '_code'], label });
+          }
         }
-    ['machines', 'operators'].forEach((k) =>
-      data.resources[k].forEach((r) => {
-        names.set(r.ref, r.business_code + ' · ' + r.label);
-        codes.set(r.ref, r.business_code);
-      }),
-    );
-    const name = (ref) => (ref === null ? '不占设备人员' : names.get(ref) || WorkbenchTerms.name_missing);
-    const search = (ref, label) =>
-      ref === null || label === null
-        ? name(ref)
-        : name(ref) + ' ' + PlanGanttModel.resourceSearchText(codes.get(ref), label);
+      }
+    }
+    const name = (ref, code = null) => {
+      const resource = names.get(ref);
+      return resource ? C.resourceLabel(ref, resource.code, resource.label) : C.resourceLabel(ref, code, null);
+    };
+    const search = (ref, code, label) =>
+      ref === null ? name(ref) : name(ref) + ' ' + PlanGanttModel.resourceSearchText(code, label);
     directory = { name, search };
     resourceDirectoryCache.set(data, directory);
   }
@@ -150,8 +148,8 @@ function matchesQuery(task, needle, search, baseline) {
     const words = (side) =>
       ArrangementExecutor.searchWords(task.source, {
         supplier: side.supplier_label,
-        machine: search(side.machine_ref, side.machine_label),
-        operator: search(side.operator_ref, side.operator_label),
+        machine: search(side.machine_ref, side.machine_code, side.machine_label),
+        operator: search(side.operator_ref, side.operator_code, side.operator_label),
       });
     cached = {
       search,
@@ -180,6 +178,7 @@ function matching(data, filter, query, changed, search, baseline) {
 }
 function Gantt({
   data,
+  preferences,
   targetKey,
   selected,
   selectedSide = 'current',
@@ -191,8 +190,6 @@ function Gantt({
   expanded = false,
   onToggleExpanded,
 }) {
-  const V = TrialViewState;
-  const preferences = V.useView(data);
   const values = preferences.value;
   // A trial compares with its own original arrangements, not the official plan at creation.
   const view = values.mode,
@@ -443,7 +440,7 @@ function Gantt({
       U.timeLabel(t.start) +
       '\n' +
       (C.hasValidExecutionAnchor(t)
-        ? '报工零时长完工结案 · 按实绩固定 · 不占设备人员'
+        ? '零工时工序已报工完工 · 按实绩固定 · 不占设备人员'
         : frozen
           ? '原试调安排 · ' + frozen.message
           : '原试调安排 · 报工依据已变更')
@@ -915,7 +912,7 @@ function Gantt({
         resource: ArrangementExecutor.summary(
           t.source,
           t.supplier_label,
-          GanttPresentation.laneResource(view, (kind) => C.resourceLabel(t[kind + '_ref'], t[kind + '_label'])),
+          GanttPresentation.laneResource(view, (kind) => C.sideResource(t, kind)),
         ),
       },
       view,
@@ -937,16 +934,14 @@ function Gantt({
         aria-pressed={selected === t.task_ref && selectedSide === 'current'}
         title={
           label +
-          '\n本工序目标量 ' +
+          '\n工序数量 ' +
           U.number(t.quantity) +
-          ' · 整批量 ' +
+          ' · 批次数量 ' +
           U.number(t.batch_quantity) +
           '\n' +
           executorLine(t, false) +
           '\n' +
-          U.timeLabel(t.start) +
-          ' 至 ' +
-          U.timeLabel(t.end)
+          WorkbenchFormat.rangeParts(t.start, t.end).text
         }
         style={place.style}
         onFocus={() => {
@@ -969,7 +964,6 @@ function Gantt({
       data-printing={printing || undefined}
       onKeyDown={onBoardKeyDown}
     >
-      <V.Notice state={preferences} label="试调甘特查看偏好" />
       <div className="tt-tools tt-gantt-tools">
         <U.Tabs
           value={view}
@@ -1119,7 +1113,7 @@ function Gantt({
                     aria-pressed={rowSelected}
                     aria-label={'选择工序 ' + label}
                     title={
-                      label + '\n本工序目标量 ' + U.number(r.t.quantity) + ' · 整批量 ' + U.number(r.t.batch_quantity)
+                      label + '\n工序数量 ' + U.number(r.t.quantity) + ' · 批次数量 ' + U.number(r.t.batch_quantity)
                     }
                   >
                     <strong>
@@ -1127,7 +1121,7 @@ function Gantt({
                     </strong>
                     <small>
                       {r.t.batch_id} · {pieceLabel(r.t)}
-                      {r.ghost ? ' · 原资源' : ''}
+                      {r.ghost ? (view === 'operator' ? ' · 原人员' : ' · 原设备') : ''}
                     </small>
                     {printing && !r.ghost && <small data-trial-print-current>{executorLine(r.t, false)}</small>}
                     {printing && r.showOriginal && (
@@ -1145,41 +1139,28 @@ function Gantt({
                           ? zeroActualMarker(r.t, r.ghost)
                           : bar(r.t, r.ghost))}
                     {r.showOriginal &&
-                      (origIsPoint ? (
-                        pointMarker(r.t, true, r.ghost)
-                      ) : (
-                        <button
-                          type="button"
-                          className="tt-baseline"
-                          data-baseline-ref={r.t.task_ref}
-                          data-trial-side="original"
-                          data-trial-bar-key={baseBarKey}
-                          aria-pressed={selected === r.t.task_ref && selectedSide === 'original'}
-                          style={placement.get(r.t.original).style}
-                          onFocus={() => {
-                            focusedBarRef.current = baseBarKey;
-                          }}
-                          onClick={() => onInspect(r.t.task_ref, { side: 'original' })}
-                          aria-label={
-                            '原安排 ' +
-                            label +
-                            '，' +
-                            U.timeLabel(r.t.original.start) +
-                            ' 至 ' +
-                            U.timeLabel(r.t.original.end)
-                          }
-                          title={
-                            '原安排 ' +
-                            label +
-                            '\n' +
-                            executorLine(r.t, true) +
-                            '\n' +
-                            U.timeLabel(r.t.original.start) +
-                            ' 至 ' +
-                            U.timeLabel(r.t.original.end)
-                          }
-                        />
-                      ))}
+                      (origIsPoint
+                        ? pointMarker(r.t, true, r.ghost)
+                        : (() => {
+                            const originalRange = WorkbenchFormat.rangeParts(r.t.original.start, r.t.original.end);
+                            return (
+                              <button
+                                type="button"
+                                className="tt-baseline"
+                                data-baseline-ref={r.t.task_ref}
+                                data-trial-side="original"
+                                data-trial-bar-key={baseBarKey}
+                                aria-pressed={selected === r.t.task_ref && selectedSide === 'original'}
+                                style={placement.get(r.t.original).style}
+                                onFocus={() => {
+                                  focusedBarRef.current = baseBarKey;
+                                }}
+                                onClick={() => onInspect(r.t.task_ref, { side: 'original' })}
+                                aria-label={'原安排 ' + label + '，' + originalRange.text}
+                                title={'原安排 ' + label + '\n' + executorLine(r.t, true) + '\n' + originalRange.text}
+                              />
+                            );
+                          })())}
                   </div>
                 </div>
               </React.Fragment>

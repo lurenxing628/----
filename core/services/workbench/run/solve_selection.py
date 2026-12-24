@@ -25,7 +25,7 @@ from .solve_outcome_types import SolveCard, SolveDirection, SolveHeldConflict, S
 _INSERT_ONLY = RunCandidateStrategyRole.INSERT_ONLY.value
 _RUSH = RunCandidateStrategyRole.RUSH_MINIMAL_SHIFT.value
 _GLOBAL = RunCandidateStrategyRole.GLOBAL_REOPTIMIZE.value
-_A_INFEASIBLE = "原计划不动方案不可行：部分底盘工序的原安排在当前条件下已不成立。"
+_A_INFEASIBLE = "原计划不动方案不可行：部分原正式计划工序的原安排在当前条件下已不成立。"
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -122,9 +122,9 @@ def _held_conflict_message(item: SolveHeldConflict, held: str, *, operators: Map
             return f"{held}，但人员 {key} 在 {span} 超出同时看管 {cap} 台设备的上限。"
         return f"{held}，但设备 {key} 在 {span} 已有其他保留安排冲突。"
     if item.code == "locked_resource_overlap":
-        return f"{held}，与硬底保留工序占用冲突。"
+        return f"{held}，与已开工或已锁定工序占用冲突。"
     assert item.code == "locked_predecessor_finish_conflict", item.code
-    return f"{held}，与同批硬底保留工序的前后顺序冲突。"
+    return f"{held}，与同批已开工或已锁定工序的前后顺序冲突。"
 
 
 # ---------------------------------------------------------------------------------------------------------------------

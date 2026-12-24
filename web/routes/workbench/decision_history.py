@@ -16,9 +16,7 @@ from .request_json import single_value_arguments
 
 
 def _query(extra=()):
-    return single_value_arguments(
-        QUERY_FIELDS + extra, message="历史筛选含重复或不支持的字段，请重新选择。", status=422
-    )
+    return single_value_arguments(QUERY_FIELDS + extra, message="筛选条件有误，请重新选择。", status=422)
 
 
 @api_endpoint
@@ -42,9 +40,11 @@ def decision_history_export():
         or fmt == "csv"
         and section == "all"
     ):
-        raise WorkbenchCommandRejected("invalid_input", "CSV 可导出单个分区，XLSX 可导出分区或全部历史资料。", 422)
+        raise WorkbenchCommandRejected(
+            "invalid_input", "CSV 只能导出单项内容，导出全部内容请选择 Excel（XLSX）格式。", 422
+        )
     if not token:
-        raise WorkbenchCommandRejected("invalid_input", "请刷新历史资料后导出。", 422)
+        raise WorkbenchCommandRejected("invalid_input", "请先刷新历史记录后再导出。", 422)
     with PLAN_READ_SLOTS.slot():
         from core.services.workbench.history.export import (
             HISTORY_EXPORT_VERSION,

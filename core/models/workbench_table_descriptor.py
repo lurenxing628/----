@@ -31,12 +31,12 @@ UPSERT_ONLY = ("已有的就更新，没有的就新增",)
 #: 读取器和写出器按"csv / 其余就是 xlsx"分派，以后加格式要连读写实现一起加。
 FILE_FORMATS = ("csv", "xlsx")
 
-#: 换到新库：新版本程序不升级迁移旧版本的库，要在新的空目录建新库，再把旧库导出的表导进去。每张表的文件能不能这样带到
+#: 换到新库：新版本程序不升级迁移旧版本的库，要在新的空目录建新库，再按当前版本模板导入资料表。每张表的文件能不能这样带到
 #: 新库，由表描述的 ``carry_over`` 说明（``label`` 是总览表里的一格，``rule`` 是完整规则）；说明书总览的「换到新库」列、
 #: 各表规则和模板「填写说明」都从这里出，不在别处另写。
 CARRY_OVER_HEADING = "换到新库"
 _REBUILD_LABEL = "可以，按编号重建"
-_REBUILD_RULE = "新版本程序在新的空文件夹建了新库后，可以把旧库导出的这张表导入新库，按文件里的编号重建；文件里用到的其他资料要先导入新库。"
+_REBUILD_RULE = "在新的空文件夹建立新库后，可以把当前版本导出的这张表（或按当前版本模板整理后的文件）导入新库，按文件里的编号重建；文件里用到的其他资料要先导入新库。"
 #: 现场报工：任务编号和工序永久编号是生成这份文件的数据库自己生成的，别的库里没有，所以只能导回原库。
 SOURCE_DATABASE_ONLY = {
     "label": "不能，只能导回原库",
@@ -67,9 +67,6 @@ def carry_over_by_code(
 
 
 _HEADER = ("列名", "必填", "能填什么", "会报错的情况")
-#: 只读列里唯一一个会在“技能工种编号”填“清除”且保留该列时参与导入解释的：人员的“技能已声明（只读）”
-#: （规则写在它自己的列说明里，见 workbench_resource_file.py）。它的职责与表头批注不能说“不导入”“导入时不看”；其余只读列确实不参与导入。
-_BLANK_READ_COLUMN = "skills_declared"
 
 
 def extra_sheet_notice(sheet_count: int) -> List[Dict[str, str]]:
@@ -104,22 +101,16 @@ def enum_columns(descriptor: Dict[str, Any]) -> List[Tuple[int, Sequence[str]]]:
 
 def _duty(column: Dict[str, Any]) -> str:
     if column["readonly"]:
-        return "只读" if column["key"] == _BLANK_READ_COLUMN else "只读，不导入"
+        return "只读，不导入"
     return "必填" if column["required"] else "选填"
 
 
 def cell_notes(descriptor: Dict[str, Any]) -> List[str]:
-    """模板表头每一列的批注。只留一句示例值，规则一律去说明表看，避免同一段话贴满整行。
-    “技能已声明（只读）”在“技能工种编号”填“清除”且保留该列时会参与解释，批注直接用它的列说明，不另写一句漏掉前提的。"""
+    """模板表头每一列的批注。只留一句示例值，规则一律去说明表看，避免同一段话贴满整行。"""
     sample, position, notes = descriptor["sample_rows"][0], 0, []
     for column in descriptor["columns"]:
         if column["readonly"]:
-            notes.append(
-                (column["value_hint"] if column["key"] == _BLANK_READ_COLUMN else "这是只读列，导入时不看这一列。")
-                + "规则见「"
-                + INSTRUCTION_SHEET
-                + "」表。"
-            )
+            notes.append("这是只读列，导入时不看这一列。规则见「" + INSTRUCTION_SHEET + "」表。")
             continue
         value = sample[position]
         position += 1

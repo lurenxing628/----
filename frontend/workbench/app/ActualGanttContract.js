@@ -19,7 +19,7 @@ const allowedKeys = ['plan_ref', 'source', ...scalarKeys, 'batch_ids'];
 // （绑定计划就是它自己的，跟随态取当次读到的最新正式计划），不再重新准入。
 function scope(value) {
   if (!object(value) || Reflect.ownKeys(value).some((key) => !allowedKeys.includes(key)))
-    throw failure('现场实际甘特的查询范围里有不认识的项，没有忽略来源条件。');
+    throw failure('现场实际甘特的查询范围里有不支持的项，请重新选择。');
   if ((own(value, 'plan_ref') && !ref48(value.plan_ref)) || (own(value, 'source') && value.source !== 'production'))
     throw failure('请选择有效的生产计划。');
   if (own(value, 'task_ref') && !own(value, 'plan_ref')) throw failure('来源范围缺少计划，请选择计划。');

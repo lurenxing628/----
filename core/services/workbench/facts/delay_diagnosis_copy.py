@@ -69,7 +69,7 @@ PHASE_SPECS: Dict[int, Tuple[str, str]] = {
     DELAY_PHASE_PLANNED_NON_WORKING: ("planned_non_working", "计划跨休息时段"),
     DELAY_PHASE_PLANNED_CALENDAR_UNKNOWN: ("planned_calendar_unknown", "班次不明的计划时段"),
     DELAY_PHASE_ACTUAL_OCCUPIED: ("actual_occupied", "实际报工占用"),
-    DELAY_PHASE_CONTINUATION: ("continuation", "在制续占"),
+    DELAY_PHASE_CONTINUATION: ("continuation", "在加工继续占机"),
     DELAY_PHASE_EXTERNAL_CYCLE: ("external_cycle", "外协周期"),
     DELAY_PHASE_UNRESOLVED: ("unresolved", "暂时无法分清的时段"),
 }

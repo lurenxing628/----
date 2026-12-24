@@ -27,7 +27,7 @@ const sorts = {
 
 function input(value = {}) {
   if (!object(value) || Object.keys(value).some((key) => !(key in defaults) && key !== 'snapshot_ref'))
-    throw failure('筛选条件不受支持，未切换到其他范围。');
+    throw failure('筛选条件不受支持，请重新选择。');
   const result = { ...defaults, ...value };
   if (
     typeof result.query !== 'string' ||

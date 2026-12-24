@@ -18,20 +18,17 @@
     nav { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 24px; }
     a { display: inline-flex; align-items: center; min-height: 40px; padding: 7px 14px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface); color: var(--accent); text-decoration: none; }
     a:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
-    .preference-error { display: none; }
-    [data-preference-error="true"] .preference-error { display: block; }
   </style>
   <script>
-  // 与 theme.js 同一口径：只认合法的 aps_theme；没有时沿用服务端按 cookie 给出的主题。
+  // 只认合法的 aps_theme；没有时沿用页面初始主题。
   try { var theme = localStorage.getItem('aps_theme');
     if (theme === 'dark' || theme === 'light') document.documentElement.dataset.theme = theme;
-  } catch (error) { document.documentElement.dataset.preferenceError = 'true'; }
+  } catch (error) {}
   </script>
 </head>
 <body>
   <header>APS 智能排产</header>
   <main><h1>{{ title or "工作台暂不可用" }}</h1><p role="alert">{{ message }}</p>
-    <p class="muted preference-error" role="status">读不到深浅色设置，本页沿用打开时的主题。业务数据没有变化。</p>
     {% set messages = get_flashed_messages(with_categories=true) %}
     {% if messages %}<section aria-label="操作结果">{% for category, text in messages %}<p role="status">{{ text }}</p>{% endfor %}</section>{% endif %}
     <nav aria-label="恢复入口"><a href="{{ url_for('workbench.index') }}">打开工作台</a><a href="{{ request.path }}{% if request.query_string %}?{{ request.query_string.decode('utf-8') }}{% endif %}">重新加载</a></nav>

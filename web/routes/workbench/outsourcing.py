@@ -30,7 +30,7 @@ from .read_context import DeferredReadSnapshot, current_snapshot_time, page_inte
 from .request_json import BodyTexts, command_body, read_json_body, rejecter, single_value_arguments
 from .write_context import admit_write_context, issue_write_context
 
-_STALE = "外协来源或登记内容有变化，还没有保存；系统没有偷偷用新数据。请点「刷新」后重新核对。"
+_STALE = "外协数据已更新，请点「刷新」后重新查看。"
 
 
 def _check_operation_refs(raw):
@@ -50,9 +50,7 @@ def _arguments(kind):
         allowed.add("check_operation_refs")
     if kind == "receipts":
         allowed.add("status")
-    args = single_value_arguments(
-        allowed, message="外协的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。"
-    )
+    args = single_value_arguments(allowed, message="外协的筛选条件有重复或不支持的项，请刷新页面后重新选择。")
     number = page_integer(args.pop("page", "1"))
     size = page_integer(args.pop("size", "20"))
     if number > 1 and not args.get("snapshot_ref"):
@@ -111,11 +109,11 @@ def outsourcing_history(outsourcing_ref):
     return _read("history", outsourcing_ref)
 
 
-_UNREADABLE = "提交的内容格式不正确，外协登记还没有保存。请刷新页面后重新填写。"
+_UNREADABLE = "提交的内容格式不正确，请刷新页面后重新填写。"
 _BODY = BodyTexts(
     transport=_UNREADABLE,
     malformed=_UNREADABLE,
-    incomplete="提交的内容不完整或有多余项，外协登记还没有保存。请刷新页面后重新填写。",
+    incomplete="提交的内容不完整或有多余项，请刷新页面后重新填写。",
 )
 
 
@@ -134,7 +132,7 @@ def outsourcing_preview():
 
 @api_endpoint
 def outsourcing_confirm():
-    body = command_body(_BODY, stale="本页数据已过期，外协登记还没有保存。请刷新页面后重新填写。")
+    body = command_body(_BODY, stale="本页数据已过期，请点「刷新」后重新填写。")
     if type(body["input"]) is not dict:
         rejecter(_BODY.incomplete)()
     service = WorkbenchOutsourcingCommandService(

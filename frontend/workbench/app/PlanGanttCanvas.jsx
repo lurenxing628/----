@@ -146,7 +146,7 @@ function DenseRow({
         '，' +
         row.taskCount +
         ' 道' +
-        (row.before ? '原安排' : '安排') +
+        (row.before ? '原安排' : '工序') +
         (cursorItem
           ? '\n' +
             (cursorItem.baseline ? '原安排\n' : '') +
@@ -248,7 +248,7 @@ function Overview({ model, prepared: facts, cache, width, viewport, left, onPan 
       <canvas
         ref={ref}
         role="img"
-        aria-label="真实安排时间分布"
+        aria-label="工序时间分布"
         onClick={(event) => {
           const r = ref.current.getBoundingClientRect();
           onPan(((event.clientX - r.left) / r.width) * width - viewport / 2);

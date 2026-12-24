@@ -1,5 +1,5 @@
 import React from './shared/runtime/react.js';
-import { Button, ErrorBox, Modal, Issues } from './ResourceControls.jsx';
+import { Button, CommandAction, ErrorBox, Modal, Issues } from './ResourceControls.jsx';
 import FieldContract from './FieldContract.js';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 
@@ -21,7 +21,7 @@ function Conflicts({ rows = [] }) {
             ：{item.message}
             {item.plan && (
               <div>
-                正式 v{item.plan.version} 安排：{C.date(item.plan.start)} 至 {C.date(item.plan.end)}
+                正式计划第 {item.plan.version} 版安排：{C.date(item.plan.start)} 至 {C.date(item.plan.end)}
               </div>
             )}
             <WorkbenchReference
@@ -42,27 +42,17 @@ function Conflicts({ rows = [] }) {
     </section>
   ) : null;
 }
-// 一笔现场命令的在途与失败反馈：错误、冲突明细、结果未知时的重放入口。确收后由宿主收口（内嵌报工、撤销由 FieldWorkspace 收起编辑器并重读，
-// 文件导入由 FieldFiles 的写后读结算关窗），这里不再给第二个“刷新已确认结果”入口。
+// 一笔现场命令的在途与失败反馈（纯提示）：错误与冲突明细。未决重放由各入口操作区的 CommandAction 独占。
+// 确收后由宿主收口（内嵌报工、撤销由 FieldWorkspace 收起编辑器并重读，文件导入由 FieldFiles 的写后读结算关窗）。
 function Feedback({ command, excludePaths = [] }) {
   return (
     <div aria-live="polite">
       <ErrorBox error={command.error} excludePaths={excludePaths} />
-      {command.unconfirmed && !command.busy && (
-        <Button
-          icon="refresh-cw"
-          className="btn primary"
-          disabled={Boolean(command.refreshing)}
-          onClick={command.replay}
-        >
-          重试核对上次结果
-        </Button>
-      )}
       <Conflicts rows={command.error ? command.error.conflicts : undefined} />
       {command.busy && <div className="field-note">正在保存，请稍候…</div>}
     </div>
   );
 }
-const FieldControls = { Button, ErrorBox, Modal, Issues, State, Feedback, Conflicts };
-export { FieldControls, Button, ErrorBox, Modal, Issues, State, Feedback, Conflicts };
+const FieldControls = { Button, CommandAction, ErrorBox, Modal, Issues, State, Feedback, Conflicts };
+export { FieldControls, Button, CommandAction, ErrorBox, Modal, Issues, State, Feedback, Conflicts };
 export default FieldControls;

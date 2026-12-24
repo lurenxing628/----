@@ -453,7 +453,7 @@ def _collect_delivery(
     for idx, row in enumerate(chassis.delivery_items):
         active = row["is_overdue"]
         unspecified = row["due_state"] == DueState.UNSPECIFIED.value
-        subject = row["batch_id"] + " · " + (row["part_label"] or "未填写名称")
+        subject = row["batch_id"] + " · " + (row["part_label"] or "名称未填写")
         if active is True:
             known += 1
         elif active is None and not unspecified:
@@ -633,7 +633,7 @@ def _collect_material(
                     "source_ref": fact.batch_ref,
                     "subject": fact.subject,
                     "code": "readiness_unknown",
-                    "message": "齐套数据读不完整，算不出缺多少，也不能当作齐套。",
+                    "message": "齐套数据不完整，暂无法判断是否齐套。",
                 }
             )
         elif active is True:

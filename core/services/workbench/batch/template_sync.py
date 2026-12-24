@@ -232,7 +232,7 @@ def _choice_problems(steps, choices):
         _problem(
             "choice_missing",
             "第 " + str(step.sequence) + " 道（" + step.label + "）工艺改了，批次也改过这道工序或改过数量，"
-            "请选用新工艺还是保留批次现状。",
+            "请选择采用新工艺还是保留批次现状。",
         )
         for step in steps
         if step.outcome == "choose" and step.choice is None
@@ -317,10 +317,10 @@ def _merged_segment_problems(steps):
                     + str(merged.start_sequence)
                     + "～"
                     + str(merged.end_sequence)
-                    + " 道是一个合并外协段，"
+                    + " 道是一个合并外协组，"
                     + "、".join(map(_describe, outside))
-                    + "不在这一段里，会把这一段拆开。"
-                    "请对这些工序改选用新工艺。",
+                    + "不在这一组里，会把这一组拆开。"
+                    "请对这些工序改用新工艺。",
                 )
             )
     return problems

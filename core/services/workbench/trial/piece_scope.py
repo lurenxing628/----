@@ -103,7 +103,8 @@ def evaluate_trial_piece_scope(
     issues.extend(
         dict(
             issue(
-                "piece_scope_incomplete", "试调要包含全部共同工序和分件工序，现在有缺漏。请点「刷新当前试调」重新试调。"
+                "piece_scope_incomplete",
+                "试调要包含全部共同工序和分件工序，现在有缺漏。请点「按最新现场刷新」生成新草稿。",
             ),
             batch_id=batch_id,
         )
@@ -113,7 +114,7 @@ def evaluate_trial_piece_scope(
     issues.extend(
         issue(
             "piece_dependency_mismatch",
-            "原共同工序或分件工序的前后关系和完整范围对不上。请点「刷新当前试调」重新试调。",
+            "原共同工序或分件工序的前后关系和完整范围对不上。请点「按最新现场刷新」生成新草稿。",
             row["task_ref"],
         )
         for row in split_rows

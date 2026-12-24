@@ -3,11 +3,13 @@
 from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple
 
 from core.models.content import read_stored_json
 from core.models.workbench_run_candidate import RunCandidateReadScope, blocked_reasons, reference, reject
 from core.models.workbench_run_effort import public_operation_effort
+from core.services.workbench.facts.candidate_effort import candidate_operation_effort_projection
 from core.services.workbench.facts.candidate_projection import (
     algorithm_facts,
     baseline_capture,
@@ -30,6 +32,8 @@ from core.services.workbench.facts.candidate_tasks import (
 )
 from core.services.workbench.facts.delay_diagnosis_copy import admit_public_delay_diagnosis
 from core.services.workbench.facts.delivery_projection import delivery_summary, empty_delivery_summary
+from core.services.workbench.facts.preparation_projection import build_external_group_labels
+from core.services.workbench.facts.production_capture import official_version
 from core.services.workbench.facts.run_history_projection import scope_input_values
 from core.shared.pagination import page_dict
 from data.repositories.workbench_run_repo import WorkbenchRunRepository
@@ -41,6 +45,15 @@ from .workspace_rows import (
     WorkspaceUnplannedRow,
     compact_task_span,
 )
+
+
+@dataclass(frozen=True)
+class CandidateWorkspaceSource:
+    """只读快照内读取的候选工作区专用源数据（通用候选源、已保存批次明细与本轮固定外协组图）。"""
+
+    candidate_source: CandidateReadSource
+    saved_batch_details: Mapping[str, Dict[str, Any]]
+    external_group_labels: Mapping[Tuple[str, str, Optional[str]], str]
 
 
 @dataclass(frozen=True)
@@ -61,6 +74,7 @@ class CandidateWorkspaceBase:
     delivery_items_by_batch_ref: Mapping[str, Dict[str, Any]]
     delivery_batch_order: Tuple[str, ...]
     full_delivery_summary: Dict[str, Any]
+    resource_business_codes: Mapping[str, str]
 
 
 def load_scoped_candidate(store, scope, *, bind_snapshot, continuation: bool):
@@ -123,18 +137,26 @@ class WorkbenchRunCandidateQueryService:
             data = self.store.candidate_identity(candidate_ref)
             return data, bind_snapshot(read_scope, {"read_contract_version": 1, **data})
 
-    def load_workspace_source(self, candidate_ref: str) -> Tuple[CandidateReadSource, Dict[str, Any]]:
+    def load_workspace_source(self, candidate_ref: str) -> Tuple[CandidateWorkspaceSource, Dict[str, Any]]:
         """在调用方已持有的只读快照内读取单个候选的完整工作区源数据（不含投影与内核调用）。"""
         saved, candidate = load_saved_candidate(self.store, candidate_ref)
+        run_ref = candidate["run_ref"]
         saved_batch_details = {
             batch_ref: read_stored_json(raw, dict)
-            for batch_ref, raw in self.store.run_repo.side_batch_details(candidate["run_ref"], candidate_ref)
+            for batch_ref, raw in self.store.run_repo.side_batch_details(run_ref, candidate_ref)
         }
-        source = CandidateReadSource.of(
+        external_group_labels = build_external_group_labels(
+            self.store.run_repo.external_group_entries(run_ref, baseline_version=official_version(saved.facts))
+        )
+        candidate_source = CandidateReadSource.of(
             saved,
             candidate,
             validate_candidate_tasks(self.store, candidate, saved.facts),
+        )
+        source = CandidateWorkspaceSource(
+            candidate_source=candidate_source,
             saved_batch_details=saved_batch_details,
+            external_group_labels=external_group_labels,
         )
         candidate_dto = saved_candidate_catalog(self.store, candidate)
         return source, candidate_dto
@@ -213,6 +235,7 @@ class WorkbenchRunCandidateQueryService:
                 "unplanned_operations": unplanned,
                 "time_scope": {"range_start": scope.range_start, "range_end": scope.range_end},
                 "delivery_risks": {"items": [saved_by_ref[ref] for ref in batch_refs]},
+                "resource_business_codes": saved.facts.resource_business_codes,
             }
         return data, snapshot
 
@@ -230,18 +253,19 @@ def _delivery_actual_basis(summary: Mapping[str, Any]) -> str:
 
 
 def build_candidate_workspace_base(
-    source: CandidateReadSource,
+    source: CandidateWorkspaceSource,
     *,
     candidate_dto: Dict[str, Any],
 ) -> Tuple[CandidateWorkspaceBase, Dict[str, Any]]:
     """从关闭的读快照产物构建候选紧凑共享底盘与待编码原始甘特图（含全量甘特关键链与逐批交期）。"""
-    all_tasks_raw = source.tasks
-    all_unplanned_raw = source.unplanned
-    facts = source.facts
-    intervals = source.task_intervals
+    cand_source = source.candidate_source
+    all_tasks_raw = cand_source.tasks
+    all_unplanned_raw = cand_source.unplanned
+    facts = cand_source.facts
+    intervals = cand_source.task_intervals
     interner = WorkspaceRowInterner()
     if all_tasks_raw or all_unplanned_raw:
-        effort = source.operation_effort_projection
+        effort = candidate_operation_effort_projection(cand_source, external_group_labels=source.external_group_labels)
         all_tasks: Tuple[CandidateTaskRow, ...] = tuple(
             interner.pack_candidate_task(
                 row,
@@ -273,9 +297,9 @@ def build_candidate_workspace_base(
         unplanned_grouped[row.batch_ref].append(row)
     unplanned_by_batch = {ref: tuple(items) for ref, items in unplanned_grouped.items()}
 
-    candidate_ref = source.candidate["candidate_ref"]
-    run_ref = source.run["run_ref"]
-    settings = source.capture["input"].settings
+    candidate_ref = cand_source.candidate["candidate_ref"]
+    run_ref = cand_source.run["run_ref"]
+    settings = cand_source.capture["input"].settings
     saved_details = source.saved_batch_details
     all_batch_keys = sorted(
         {facts.operation(task["operation_ref"])["batch_id"] for task in all_tasks_raw}
@@ -297,15 +321,15 @@ def build_candidate_workspace_base(
     full_delivery_summary = delivery_summary(delivery_items) if delivery_items else empty_delivery_summary()
     delivery_items_by_batch_ref = {item["batch_ref"]: item for item in delivery_items}
     delivery_batch_order = tuple(item["batch_ref"] for item in delivery_items)
-    business_fields = business_candidate_fields(source.candidate["artifact"])
+    business_fields = business_candidate_fields(cand_source.candidate["artifact"])
     base = CandidateWorkspaceBase(
-        run_ref=source.run["run_ref"],
+        run_ref=run_ref,
         candidate_ref=candidate_ref,
         candidate_dto=candidate_dto,
-        generation=_generation(source, business_fields=business_fields),
-        candidate_task_count=source.candidate["task_count"],
-        candidate_span=candidate_interval_span(source.raw_tasks, intervals, facts),
-        admitted_batch_refs=frozenset(source.capture["input"].settings["batch_refs"]),
+        generation=_generation(cand_source, business_fields=business_fields),
+        candidate_task_count=cand_source.candidate["task_count"],
+        candidate_span=candidate_interval_span(cand_source.raw_tasks, intervals, facts),
+        admitted_batch_refs=frozenset(cand_source.capture["input"].settings["batch_refs"]),
         all_tasks=all_tasks,
         tasks_by_batch=tasks_by_batch,
         all_unplanned=all_unplanned,
@@ -313,8 +337,9 @@ def build_candidate_workspace_base(
         delivery_items_by_batch_ref=delivery_items_by_batch_ref,
         delivery_batch_order=delivery_batch_order,
         full_delivery_summary=full_delivery_summary,
+        resource_business_codes=MappingProxyType(facts.resource_business_codes),
     )
-    return base, source.gantt_graph
+    return base, cand_source.gantt_graph
 
 
 def project_candidate_workspace_from_base(
@@ -402,6 +427,7 @@ def project_candidate_workspace_from_base(
         "batch_ref": scope.batch_ref,
         "blocked_reasons": blocked_reasons(),
         "delivery_risks": delivery,
+        "resource_business_codes": dict(base.resource_business_codes),
     }
 
 

@@ -47,20 +47,20 @@ def _structured_failure_message(detail: Mapping[str, Any]) -> str:
     if code in ("schedule_window_exceeded", "fixed_successor_deadline_exceeded"):
         deadline = public_safe_identifier(detail["deadline"])
         batch_id = public_safe_identifier(detail["batch_id"])
-        raw_end = public_safe_identifier(detail.get("estimated_end_time"))
         if detail["source"] == "external":
-            if detail.get("ext_merge_mode") == "merged":
-                target = f"外协组 {public_safe_identifier(detail['ext_group_id'])}"
+            if detail["ext_merge_mode"] == "merged":
+                target = f"合并外协工序 {op_code}"
             else:
                 target = f"外协工序 {op_code}"
         else:
             target = f"自制工序 {op_code}"
         if code == "fixed_successor_deadline_exceeded":
+            raw_end = public_safe_identifier(detail.get("estimated_end_time"))
             if raw_end:
                 return f"受固定后道工序开工时间 {deadline} 限制：{target}（批次 {batch_id}）预计完工 {raw_end} 晚于后道开工"
             return f"受固定后道工序开工时间 {deadline} 限制：{target}（批次 {batch_id}）无法在后道开工前完成"
-        end_time = raw_end or "-"
-        return f"排产窗口截止到 {deadline}：{target}（批次 {batch_id}）预计完工 {end_time} 超出窗口"
+        end_time = public_safe_identifier(detail["estimated_end_time"])
+        return f"排产日期截止到 {deadline}：{target}（批次 {batch_id}）预计完工 {end_time}，超出排产截止日期"
     if code == "skipped_after_batch_failure":
         return f"工序 {op_code}：同批前序工序 {public_safe_identifier(detail['failed_op_code'])} 排产失败，本次跳过。"
     if code == "graph_blocked_after_failure":
@@ -92,7 +92,7 @@ def failure_minute_label(at: datetime) -> str:
 
 
 CALENDAR_NO_WORKING_TIME = "calendar_no_working_time"
-CALENDAR_NO_WORKING_TIME_CAUSE = "当前班表视界内没有可用工作班段（或关联人员班次已停用、被停机或占用挤满）"
+CALENDAR_NO_WORKING_TIME_CAUSE = "所选日期的班表里没有可用工作时段（或关联人员班次已停用、被停机或占用挤满）"
 CALENDAR_NO_WORKING_TIME_CHECK_ITEMS = "工作日历、个人日历、班次设置、设备停机及设备和人员占用"
 #: 日历推算在视界内推不出时刻时的日历异常（``ErrorCode.CALENDAR_ERROR``）文案：排产日历引擎、点事件推算与正式采用的
 #: 内核点判定共用。
@@ -121,7 +121,7 @@ UNSCHEDULED_REASON_LABELS: Dict[str, str] = {
     "auto_assign_missing_machine_pool": "缺少支持该工种的已启用设备",
     "auto_assign_no_operator_combination": "缺少具备资格且获授权的在岗设备人员组合",
     "execution_resource_interval_unknown": "涉及范围外未确认占用时段的设备或人员",
-    CALENDAR_NO_WORKING_TIME: "当前班表视界内无可用工作班段",
+    CALENDAR_NO_WORKING_TIME: "所选日期的班表里没有可用工作时段",
 }
 
 _WINDOW_SKIP_CODES: FrozenSet[str] = frozenset({"ready_after_window", "material_after_window"})

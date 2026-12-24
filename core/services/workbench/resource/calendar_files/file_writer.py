@@ -4,16 +4,16 @@ import codecs
 import csv
 from tempfile import SpooledTemporaryFile
 
-from core.models.calendar_period_columns import PERIOD_COLUMNS
 from core.models.duration import bp_to_percent
 from core.models.workbench_action_values import FileDownload
 from core.models.workbench_calendar_file import (
+    NULLABLE,
     file_columns,
     public_columns,
     table_descriptor,
 )
 from core.services.common.excel_templates import has_invalid_xlsx_text
-from core.services.workbench.facts.file_writer import write_template_xlsx
+from core.services.workbench.facts.file_writer import encode_clear_or_text, write_template_xlsx
 from core.services.workbench.facts.table_cells import number_text
 
 from .file_codec import file_error
@@ -27,21 +27,16 @@ def percent_text(efficiency_bp: int) -> str:
     return number_text(bp_to_percent(efficiency_bp))
 
 
-def _value(value, field, row, fmt):
+def _value(kind, value, field, row, fmt):
     if value is None:
-        return r"\N"
+        return encode_clear_or_text(None, clearable=field in NULLABLE[kind])
     if type(value) is not str:
         raise file_error("这个格子里存的内容不是文字，没有导出。请到日历页修正后重试。", row, field)
-    if value.startswith("\\"):
-        value = "\\" + value
+    value = encode_clear_or_text(value, clearable=False)
     if fmt == "xlsx" and has_invalid_xlsx_text(value):
-        raise file_error(
-            "这个格子里有 XLSX 放不下的字符，或者超过 32767 个字，没有导出，内容也没有被截断。请改用 CSV。", row, field
-        )
+        raise file_error("这个格子里有 XLSX 放不下的字符，或超过 32767 个字，请改用 CSV 导出。", row, field)
     if fmt == "csv" and "\x00" in value:
-        raise file_error(
-            "这个格子里有 CSV 处理不了的空字符，没有导出，原内容也没有被删。请到日历页修正后重试。", row, field
-        )
+        raise file_error("这个格子里有 CSV 处理不了的空字符，无法导出。请到日历页修正后重试。", row, field)
     return value
 
 
@@ -55,7 +50,7 @@ def write_calendar_file(kind, rows, fmt, *, template=False):
         filename,
         template,
         descriptor,
-        cell_value=lambda raw, field, row_no: _value(raw, field, row_no, "xlsx"),
+        cell_value=lambda raw, field, row_no: _value(kind, raw, field, row_no, "xlsx"),
     )
 
 
@@ -67,15 +62,8 @@ def _csv(kind, rows, filename):
         writer = csv.writer(text, lineterminator="\r\n")
         writer.writerow([item["label"] for item in public_columns(kind)])
         for count, row in enumerate(rows, 1):
-            values = [_value(row[field], field, count + 1, "csv") for field in columns]
-            writer.writerow(
-                [
-                    ""
-                    if (field in PERIOD_COLUMNS or field in ("shift_start", "shift_end")) and value == ""
-                    else "'" + value
-                    for field, value in zip(columns, values)
-                ]
-            )
+            values = [_value(kind, row[field], field, count + 1, "csv") for field in columns]
+            writer.writerow(["" if not value else "'" + value for value in values])
         text.flush()
         buffer.seek(0)
         return FileDownload(filename + ".csv", "text/csv; charset=utf-8", buffer.read(), count)

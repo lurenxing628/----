@@ -61,9 +61,9 @@ function RoleTotals({ data }) {
             <strong>{T.effort_roles[role]}</strong>
             {['before', 'after'].map((side) => (
               <div key={side}>
-                <small>{side === 'before' ? '基准' : '当前方案'}</small>
+                <small>{side === 'before' ? '对比基准' : '所选方案'}</small>
                 {side === 'before' && data.baseline.state !== 'available' ? (
-                  <span>比较基准缺失</span>
+                  <span>无对比方案</span>
                 ) : (
                   <>
                     <span>{roles[side][role].count} 道工序</span>
@@ -100,8 +100,8 @@ function PreparationSummary({ data, definitions, keys, record = false }) {
         <thead>
           <tr>
             <th scope="col">本次全部工序 · 小时</th>
-            <th scope="col">比较基准</th>
-            <th scope="col">当前方案</th>
+            <th scope="col">对比基准</th>
+            <th scope="col">所选方案</th>
             <th scope="col">差值</th>
           </tr>
         </thead>
@@ -119,20 +119,20 @@ function PreparationSummary({ data, definitions, keys, record = false }) {
                   <details className="rd-summary-basis">
                     <summary aria-label={def.label + '依据'}>依据</summary>
                     <div>
-                      <strong>基准</strong>
+                      <strong>对比基准</strong>
                       {data.baseline.state !== 'available' ? (
                         <span>{referenceNotice(data)}</span>
                       ) : (
                         <Metric metric={data.summary.before[key]} definition={def} />
                       )}
-                      <strong>当前方案</strong>
+                      <strong>所选方案</strong>
                       <Metric metric={data.summary.after[key]} definition={def} delta={data.summary.deltas[key]} />
                     </div>
                   </details>
                 </th>
                 <td>
                   {data.baseline.state !== 'available' ? (
-                    <span title={referenceNotice(data)}>比较基准缺失</span>
+                    <span title={referenceNotice(data)}>无对比方案</span>
                   ) : (
                     <CompactValue metric={data.summary.before[key]} definition={def} />
                   )}
@@ -181,7 +181,7 @@ function Summary({ data, definitions, section }) {
               <strong>{def.label}</strong>
               <div className="rd-effort-pair">
                 <div>
-                  <small>比较基准</small>
+                  <small>对比基准</small>
                   {data.baseline.state !== 'available' ? (
                     <span>{referenceNotice(data)}</span>
                   ) : (
@@ -189,7 +189,7 @@ function Summary({ data, definitions, section }) {
                   )}
                 </div>
                 <div>
-                  <small>当前方案</small>
+                  <small>所选方案</small>
                   <Metric metric={data.summary.after[key]} definition={def} delta={data.summary.deltas[key]} />
                 </div>
               </div>
@@ -202,7 +202,7 @@ function Summary({ data, definitions, section }) {
           // 换型汇总两侧恒带 issues 列表（run/decision_changeovers.py 的 public_summary ← facts/changeover_scans.py 的 ChangeoverScan.issues()）：
           // 设备重叠逐对列出，不按同文合并；其余资料缺项按同文合并。
           const issues = data.summary[side].issues,
-            owner = side === 'before' ? '基准' : '当前方案';
+            owner = side === 'before' ? '对比基准' : '所选方案';
           if (!issues.length || (side === 'before' && data.baseline.state !== 'available')) return null;
           const overlaps = issues.filter((row) => row.code === 'arrangement_conflict'),
             gaps = issues.filter((row) => row.code !== 'arrangement_conflict');
@@ -297,8 +297,8 @@ function Difference({ value }) {
               <strong>{T.operation_effort_labels[key]}</strong>
               <dl>
                 {[
-                  ['reference_value', '基准原值'],
-                  ['selected_value', '当前原值'],
+                  ['reference_value', '对比基准原值'],
+                  ['selected_value', '所选方案原值'],
                   ['value', '保存差值'],
                 ].map(([field, label]) => (
                   <div key={field}>
@@ -332,7 +332,7 @@ function Locate({ drill, onDrill }) {
         icon="chart-gantt"
         className="mini"
         disabled={!onDrill || !drill.selected}
-        title={!drill.selected ? '当前方案不含该已结案工序' : undefined}
+        title={!drill.selected ? '所选方案不含该已结案工序' : undefined}
         onClick={() => onDrill(drill.selected)}
       >
         查看当前甘特
@@ -355,7 +355,7 @@ function PreparationTable({ data, onDrill }) {
   }, [data]);
   return (
     <>
-      <p className="rd-preparation-direction">工时：对照 → 当前；相同值显示一次。</p>
+      <p className="rd-preparation-direction">工时：对比基准 → 所选方案；相同值显示一次。</p>
       <div className="rc-table wb-table-frame rd-preparation-frame" data-sticky-head data-sticky-actions>
         <table className="wb-table rd-preparation-table" aria-label="逐道准备与加工需求">
           <caption className="wb-visually-hidden">逐道工序准备与加工工时及安排方式</caption>
@@ -389,7 +389,7 @@ function PreparationTable({ data, onDrill }) {
                       data-preparation-operation={row.operation_ref}
                       data-wb-print-value
                       disabled={!onDrill || !row.drill.selected}
-                      title={!row.drill.selected ? '当前方案不含该已结案工序' : undefined}
+                      title={!row.drill.selected ? '所选方案不含该已结案工序' : undefined}
                       onClick={() => onDrill(row.drill.selected)}
                     >
                       {row.batch_label} · {E.amount(row.sequence)} {row.process_label}
@@ -423,7 +423,7 @@ function PreparationTable({ data, onDrill }) {
                       icon="chart-gantt"
                       className="mini"
                       disabled={!onDrill || !row.drill.selected}
-                      title={!row.drill.selected ? '当前方案不含该已结案工序' : undefined}
+                      title={!row.drill.selected ? '所选方案不含该已结案工序' : undefined}
                       onClick={() => onDrill(row.drill.selected)}
                     >
                       看甘特
@@ -435,7 +435,7 @@ function PreparationTable({ data, onDrill }) {
                     <td colSpan={6}>
                       <div className="rd-preparation-effort-pair">
                         <div>
-                          <h4>对照</h4>
+                          <h4>对比基准</h4>
                           <E.Effort
                             value={row.before}
                             absent={data.baseline.state !== 'available'}
@@ -444,7 +444,7 @@ function PreparationTable({ data, onDrill }) {
                           />
                         </div>
                         <div>
-                          <h4>当前方案</h4>
+                          <h4>所选方案</h4>
                           <E.Effort value={row.after} showMachines resourceCodes={data.resource_business_codes} />
                         </div>
                       </div>
@@ -508,9 +508,7 @@ function ChangeoverTable({ data, onDrill }) {
                   <small>{T.changeover_sides[row.event_side]}</small>
                 </td>
                 <td>
-                  <span title={F.dateTime(row.next_start, { seconds: true, fractions: true })}>
-                    {F.dateTime(row.next_start)}
-                  </span>
+                  <span title={F.dateTime(row.next_start, { seconds: true })}>{F.dateTime(row.next_start)}</span>
                 </td>
                 <td>
                   <div className="rd-changeover-flow">
@@ -519,7 +517,7 @@ function ChangeoverTable({ data, onDrill }) {
                       data-changeover-operation={row.previous_operation_ref}
                       data-wb-print-value
                       disabled={!onDrill || !row.drill.previous}
-                      title={!row.drill.previous ? '当前方案无该前序排程行' : undefined}
+                      title={!row.drill.previous ? '所选方案无该前序排程行' : undefined}
                       onClick={() => onDrill(row.drill.previous)}
                     >
                       {row.previous.batch_label} · {row.previous.process_label}
@@ -558,7 +556,7 @@ function ChangeoverTable({ data, onDrill }) {
                       icon="chart-gantt"
                       className="mini"
                       disabled={!onDrill || !row.drill.previous}
-                      title={!row.drill.previous ? '当前方案无该前序排程行' : undefined}
+                      title={!row.drill.previous ? '所选方案无该前序排程行' : undefined}
                       onClick={() => onDrill(row.drill.previous)}
                     >
                       看前序甘特
@@ -757,7 +755,7 @@ function Pane({ result, stale, section, query, onQuery, onDrill, enabled }) {
           </label>
         )}
         <details className="rd-preparation-more">
-          <summary>排序与分页</summary>
+          <summary>排序</summary>
           <div className="rd-detail-filters">
             <label>
               排序
@@ -882,7 +880,7 @@ function Pane({ result, stale, section, query, onQuery, onDrill, enabled }) {
             <p>
               {preparation
                 ? '工时汇总包含本次全部工序；明细按上方条件筛选。未安排工序包含缺料和其他原因，数量与工时沿用排产时保存记录。'
-                : '按后一段实占的开始时间筛选切换记录，包含范围开始前的前序实占段。范围开始时间包含在内，结束时间不包含在内。'}
+                : '按后一段占用的开始时间筛选切换记录，包含范围开始前的前序占用段。'}
             </p>
           </details>
         </>

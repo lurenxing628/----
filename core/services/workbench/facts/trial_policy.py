@@ -27,13 +27,10 @@ from data.repositories.schedule_version_archive_repo import ScheduleVersionArchi
 
 _CURRENT_FIELDS = frozenset(ARRANGEMENT_GEOMETRY_KEYS)
 _SOURCE_BASIS_KINDS = ("planned", "execution_seed", "group_actual_derived")
-_DRAFT_BAD_BASIS = "草稿原始行缺少有效的排程来源类型。"
-_DRAFT_BAD_CURRENT = "草稿安排字段不完整。"
-_SCENARIO_BAD_BASIS = "试调方案原始行缺少有效的排程来源类型。"
-_SCENARIO_BAD_CURRENT = "试调方案安排字段不完整。"
-_SCENARIO_BAD_ROWS = "试调方案任务的永久行或原始顺序不完整。请刷新后重试。"
-_SCENARIO_NOT_FOUND = "未找到指定试调场景。"
-REFRESH_CANDIDATE_ROOT = "这份试调来自排产候选，请重新排产后再试调。"
+_DRAFT_CORRUPT = "试调草稿数据已损坏，无法打开，请刷新重试或联系维护人员。"
+_SCENARIO_CORRUPT = "试调方案数据已损坏，无法打开，请刷新重试或联系维护人员。"
+_SCENARIO_NOT_FOUND = "未找到这份试调方案，请刷新试调列表后重新选择。"
+REFRESH_CANDIDATE_ROOT = "这份试调来自候选方案，请重新排产后再试调。"
 #: 草稿准入只存正式基准身份；排程行与冻结实绩段已在同一份归档的 ``Schedule`` 与 ``ScheduleFrozenSegments`` 表中
 #: （``scoped_archive`` 按基准版本只留这一版），不另存一份，读回时由 ``admit_draft_header`` 从那里派生。
 _STORED_BASELINE_KEYS = ("plan_ref", "version")
@@ -175,7 +172,7 @@ def admit_draft_header(raw):
     from its ``Schedule`` and ``ScheduleFrozenSegments`` archive tables (``stored_admission``), so every reader of the
     stored admission sees the baseline its creation captured."""
     if raw is None:
-        reject("entity_not_found", "未找到指定草稿，未改查其他草稿或最新计划。", 404)
+        reject("entity_not_found", "未找到该试调草稿，请刷新列表后重新选择。", 404)
     head = dict(raw)
     admission: Dict[str, Any] = load_object(head.pop("admission_json"))
     if "facts" not in admission:
@@ -236,15 +233,15 @@ def _admitted_draft_rows(repo, head) -> List[Dict[str, Any]]:
     rows = repo.draft_rows(head["draft_ref"])
     for index, item in enumerate(rows):
         if item["ordinal"] != index:
-            reject("trial_snapshot_invalid", "草稿原始行顺序缺失。")
+            reject("trial_snapshot_invalid", _DRAFT_CORRUPT)
         item["original"] = load_object(item.pop("original_json"))
         if item["original"].get("source_basis_kind") not in _SOURCE_BASIS_KINDS:
-            reject("trial_snapshot_invalid", _DRAFT_BAD_BASIS)
+            reject("trial_snapshot_invalid", _DRAFT_CORRUPT)
         item["current"] = load_object(item.pop("current_json"))
         if not _current_fields(item["current"]):
-            reject("trial_snapshot_invalid", _DRAFT_BAD_CURRENT)
+            reject("trial_snapshot_invalid", _DRAFT_CORRUPT)
     if len(rows) != head["row_count"] or not 0 < len(rows) <= MAX_WINDOW_OPERATIONS:
-        reject("trial_snapshot_invalid", "草稿原范围行数不一致，未截断或重建。")
+        reject("trial_snapshot_invalid", _DRAFT_CORRUPT)
     return rows
 
 
@@ -266,18 +263,18 @@ def read_refresh_draft_spec(repo, header: Mapping[str, Any]) -> RefreshDraftSpec
     count = 0
     for item in repo.iter_draft_replay_rows(header["draft_ref"]):
         if item["ordinal"] != count:
-            reject("trial_snapshot_invalid", "草稿原始行顺序缺失。")
+            reject("trial_snapshot_invalid", _DRAFT_CORRUPT)
         original = load_object(item["original_json"])
         if original.get("source_basis_kind") not in _SOURCE_BASIS_KINDS:
-            reject("trial_snapshot_invalid", _DRAFT_BAD_BASIS)
+            reject("trial_snapshot_invalid", _DRAFT_CORRUPT)
         current = load_object(item["current_json"])
         if not _current_fields(current):
-            reject("trial_snapshot_invalid", _DRAFT_BAD_CURRENT)
+            reject("trial_snapshot_invalid", _DRAFT_CORRUPT)
         count += 1
         if _is_net_edit(original, current):
             net_edits.append({"operation_ref": item["operation_ref"], "original": original, "current": current})
     if count != header["row_count"] or not 0 < count <= MAX_WINDOW_OPERATIONS:
-        reject("trial_snapshot_invalid", "草稿原范围行数不一致，未截断或重建。")
+        reject("trial_snapshot_invalid", _DRAFT_CORRUPT)
     return RefreshDraftSpec(identity, scope, from_name, net_edits)
 
 
@@ -297,22 +294,22 @@ def read_scenario_replay_source(repo, scenario_ref: str) -> Tuple[Dict[str, str]
     bodies = 0
     for row in repo.iter_scenario_replay_rows(scenario_ref):
         if row["ordinal"] != count:
-            reject("trial_snapshot_invalid", "试调方案原始行顺序缺失。")
+            reject("trial_snapshot_invalid", _SCENARIO_CORRUPT)
         original = load_object(row["original_json"])
         if original.get("source_basis_kind") not in _SOURCE_BASIS_KINDS:
-            reject("trial_snapshot_invalid", _SCENARIO_BAD_BASIS)
+            reject("trial_snapshot_invalid", _SCENARIO_CORRUPT)
         current, current_bytes = load_object_with_size(row["current_json"])
         bodies += current_bytes
         check_scenario_bytes(bodies)
         if not _current_fields(current):
-            reject("trial_snapshot_invalid", _SCENARIO_BAD_CURRENT)
+            reject("trial_snapshot_invalid", _SCENARIO_CORRUPT)
         count += 1
         if count > MAX_WINDOW_OPERATIONS:
-            reject("trial_snapshot_invalid", _SCENARIO_BAD_ROWS)
+            reject("trial_snapshot_invalid", _SCENARIO_CORRUPT)
         if _is_net_edit(original, current):
             net_edits.append({"operation_ref": row["operation_ref"], "original": original, "current": current})
     if count == 0:
-        reject("trial_snapshot_invalid", _SCENARIO_BAD_ROWS)
+        reject("trial_snapshot_invalid", _SCENARIO_CORRUPT)
     return root, name, net_edits
 
 
@@ -345,26 +342,26 @@ def _load_scenario_core(
         bodies = 0
         for row in repo.iter_scenario_rows(scenario_ref):
             if row["ordinal"] != count:
-                reject("trial_snapshot_invalid", "试调方案原始行顺序缺失。")
+                reject("trial_snapshot_invalid", _SCENARIO_CORRUPT)
             original = load_object(row["original_json"])
             if original.get("source_basis_kind") not in _SOURCE_BASIS_KINDS:
-                reject("trial_snapshot_invalid", _SCENARIO_BAD_BASIS)
+                reject("trial_snapshot_invalid", _SCENARIO_CORRUPT)
             current, current_bytes = load_object_with_size(row["current_json"])
             bodies += current_bytes
             check_scenario_bytes(header_size + bodies)
             if not _current_fields(current):
-                reject("trial_snapshot_invalid", _SCENARIO_BAD_CURRENT)
+                reject("trial_snapshot_invalid", _SCENARIO_CORRUPT)
             payload, payload_bytes = load_object_with_size(row["payload_json"])
             bodies += payload_bytes
             check_scenario_bytes(header_size + bodies)
             count += 1
             if count > MAX_WINDOW_OPERATIONS:
-                reject("trial_snapshot_invalid", _SCENARIO_BAD_ROWS)
+                reject("trial_snapshot_invalid", _SCENARIO_CORRUPT)
             yield row, original, current, payload
 
     snapshot, rows = scenario_snapshot(archive, _stream_rows())
     if count == 0:
-        reject("trial_snapshot_invalid", _SCENARIO_BAD_ROWS)
+        reject("trial_snapshot_invalid", _SCENARIO_CORRUPT)
     return snapshot, rows
 
 

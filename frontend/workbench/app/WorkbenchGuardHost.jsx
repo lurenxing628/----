@@ -11,14 +11,14 @@ function WorkbenchGuardHost() {
   return createPortal(
     <div className="plana wb-guard-host">
       <Modal
-        title="离开前确认"
+        title="继续操作前确认"
         icon="circle-alert"
         onClose={close}
         footer={
           <>
             <Button onClick={close}>留在当前页面</Button>
             <Button className="btn danger" onClick={() => G.resolvePrompt(prompt.id, true)}>
-              放弃未保存内容并继续
+              确认继续
             </Button>
           </>
         }
@@ -29,7 +29,9 @@ function WorkbenchGuardHost() {
               <li key={message}>{message}</li>
             ))}
           </ul>
-          <p>继续将放弃尚未保存的输入。</p>
+          <p>
+            若离开当前页面或关闭弹窗，未保存的修改不会保留；若为原地刷新（保留草稿），已填草稿仍会保留供核对差异，仅放弃上次未确认操作的原重试入口。
+          </p>
         </div>
       </Modal>
     </div>,

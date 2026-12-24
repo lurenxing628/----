@@ -8,7 +8,7 @@
 {% if manual_mode == "page" and full_manual_section_url %}<a href="{{ full_manual_section_url }}">{{ current_manual.full_manual_label }}</a>{% endif %}
 </nav>
 </div>
-{% if not manual_available %}<p class="notice" data-level="warning">说明书文件现在读不到，下面显示的是读取失败的原因；下载也暂时不可用。</p>{% endif %}
+{% if not manual_available %}<p class="notice" data-level="warning">说明书文件暂时无法读取，下载也暂不可用。</p>{% endif %}
 <nav class="manual-outline" aria-label="说明书章节">
 <ul>{% for item in outline %}
 <li><a href="#{{ item.anchor }}">{{ item.title }}</a>{% if item.children %}

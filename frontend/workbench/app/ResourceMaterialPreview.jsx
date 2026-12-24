@@ -157,7 +157,7 @@ function ResourceMaterialPreview({ data, mode, contract = M, label = '物料' })
                   </td>
                   <td>
                     {row.result === 'rejected' && row.after !== null && (
-                      <div className="rm-danger">文件拟改，本行不写入</div>
+                      <div className="rm-danger">文件中的修改未写入</div>
                     )}
                     <Facts
                       facts={row.after}
@@ -171,7 +171,7 @@ function ResourceMaterialPreview({ data, mode, contract = M, label = '物料' })
                     <td>{row.reference_count === null ? '—' : row.reference_count + ' 项'}</td>
                   )}
                 </tr>
-                {(row.errors.length > 0 || row.requires_confirmation || row.notes.length > 0) && (
+                {(row.errors.length > 0 || row.notes.length > 0) && (
                   <tr className="rm-row-note">
                     <td />
                     <td colSpan={columnCount - 1}>
@@ -183,7 +183,6 @@ function ResourceMaterialPreview({ data, mode, contract = M, label = '物料' })
                       {row.notes.map((note, index) => (
                         <div key={'note-' + index}>{note}</div>
                       ))}
-                      {row.requires_confirmation && !row.notes.length && <div>{contract.confirmationHint}</div>}
                     </td>
                   </tr>
                 )}

@@ -427,7 +427,7 @@ class WorkbenchCalendarService:
         for index, day in enumerate(dates):
             before = self.day_state(facts, day)
             if expected is not None and before != expected.days[index]["before"]:
-                raise WorkbenchCommandRejected("snapshot_stale", "范围里的日历已经变了，请重新点「预览变更」。")
+                raise WorkbenchCommandRejected("snapshot_stale", "范围里的日历已经变了，请点「重新预检」。")
             if request["operation"] == "upsert":
                 try:
                     model, row = self.proposed_row(proposed_fields, before, facts)
@@ -454,9 +454,7 @@ class WorkbenchCalendarService:
                 "effective": before["effective"] if row == before["row"] else effective_day(after_days[day]),
             }
             if expected is not None and after != expected.days[index]["after"]:
-                raise WorkbenchCommandRejected(
-                    "snapshot_stale", "范围里的日历或命中的日期已经变了，请重新点「预览变更」。"
-                )
+                raise WorkbenchCommandRejected("snapshot_stale", "范围里的日历或命中的日期已经变了，请点「重新预检」。")
             calendars.append(model)
             days.append({"date": day, "before": before, "after": after})
         return {"dates": dates, "days": days, "calendars": calendars}

@@ -87,15 +87,19 @@ def failure_details(card: SolveCard, *, business, card_business) -> List[Dict[st
 
     def identity(op_id: int, code: str) -> Dict[str, Any]:
         op = ops[op_id]
-        return {"op_id": op_id, "op_code": op.op_code, "batch_id": op.batch_id, "code": code}
+        detail: Dict[str, Any] = {"op_id": op_id, "op_code": op.op_code, "batch_id": op.batch_id, "code": code}
+        if code in _BOUNDED_FAILURES:
+            detail["source"] = op.source
+            if op.source == "external":
+                detail["ext_merge_mode"] = contexts[op.id]["merge_mode"]
+        return detail
 
     details = []
     for failure in card.failures:
-        op, detail = ops[failure.op_id], identity(failure.op_id, failure.code)
+        detail = identity(failure.op_id, failure.code)
         if failure.source_op_id is not None:
             detail["failed_op_code"] = ops[failure.source_op_id].op_code
         if failure.code in _BOUNDED_FAILURES:
-            detail["source"] = op.source
             if failure.code == FIXED_SUCCESSOR_DEADLINE_EXCEEDED:
                 group = card_business.topology.group_by_op_id.get(failure.op_id)
                 detail["deadline"] = failure_minute_label(
@@ -105,16 +109,9 @@ def failure_details(card: SolveCard, *, business, card_business) -> List[Dict[st
                 detail["deadline"] = business.end_date.isoformat()
             if failure.estimated_end is not None:
                 detail["estimated_end_time"] = failure_minute_label(failure.estimated_end)
-            if op.source == "external":
-                context = contexts[op.id]
-                detail.update(ext_merge_mode=context["merge_mode"], ext_group_id=context["group_ref"])
         details.append(detail)
     for item in card.pre_exclusions:
-        op, detail = ops[item.op_id], identity(item.op_id, item.code)
-        if item.code in _BOUNDED_FAILURES:
-            detail["source"] = op.source
-            if op.source == "external" and contexts[op.id]["merge_mode"] == "merged":
-                detail.update(ext_merge_mode="merged", ext_group_id=contexts[op.id]["group_ref"])
+        detail = identity(item.op_id, item.code)
         if item.root_op_id is not None:
             detail["failed_op_code"] = ops[item.root_op_id].op_code
         if item.deadline is not None:

@@ -5,7 +5,7 @@ import APSProcessAPI from './ProcessAPI.js';
 import { useSnapshotTicket } from './shared/session/query.js';
 import { usePublishedPreview } from './shared/session/preview-session.js';
 import { useWriteExpiry } from './shared/session/write-basis.js';
-import { Button, Modal, ErrorBox, Issues } from './ResourceControls.jsx';
+import { Button, CommandAction, Modal, ErrorBox, Issues } from './ResourceControls.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import { Feedback } from './ResourceForms.jsx';
@@ -127,7 +127,7 @@ function MatchPreview({ data }) {
             ))}
             {!rows.length && (
               <tr>
-                <td colSpan={7}>{data.rows.length ? '当前筛选没有记录。' : '当前范围内没有待补工种的已解析工序。'}</td>
+                <td colSpan={7}>{data.rows.length ? '当前筛选没有记录。' : '当前范围内没有待补工种的工序。'}</td>
               </tr>
             )}
           </tbody>
@@ -184,7 +184,7 @@ function ProcessOpTypeMatchDialog({ request, command, onClose, onCommitted }) {
     owner: guardId,
     dirty,
     message: command.unconfirmed
-      ? '上次自动匹配工种的提交结果尚未确认，可能已生效；离开将放弃原提交编号，请先刷新列表核对。'
+      ? '上次自动匹配工种操作尚未收到结果，可能已生效；离开将无法核对本次结果，请先点「重试并核对结果」或刷新列表核对。'
       : '自动匹配工种的确认正在提交，离开将放弃本次核对。',
   });
 
@@ -244,11 +244,7 @@ function ProcessOpTypeMatchDialog({ request, command, onClose, onCommitted }) {
   if (!reason && expired) reason = '预检已过期，请重新预检。';
 
   function confirm() {
-    if (locked || done || preview.loading) return;
-    if (command.unconfirmed) {
-      replay();
-      return;
-    }
+    if (command.unconfirmed || locked || done || preview.loading) return;
     if (!data || reason || checkExpired()) return;
     setError(null);
     preview.clearError();
@@ -258,8 +254,8 @@ function ProcessOpTypeMatchDialog({ request, command, onClose, onCommitted }) {
   }
 
   const scopeHint = request.refs.length
-    ? '本次检查已选的 ' + request.refs.length + ' 个零件（含其他页的选择）。'
-    : '当前未勾选具体零件，将检查当前筛选范围内所有含待补工种的已解析零件。';
+    ? '本次检查已选的 ' + request.refs.length + ' 个零件（含其他页已选）。'
+    : '当前未勾选具体零件，将检查当前筛选范围内所有含待补工种的零件。';
 
   return (
     <div className={'plana rm-actions' + (data ? ' rm-wide' : '')}>
@@ -279,16 +275,25 @@ function ProcessOpTypeMatchDialog({ request, command, onClose, onCommitted }) {
                 重新预检
               </Button>
             )}
-            {!done && data && (
-              <Button
-                icon="check"
-                className="btn primary"
-                disabled={locked || preview.loading}
-                reason={command.unconfirmed ? '' : reason}
-                onClick={confirm}
+            {!done && (
+              <CommandAction
+                pending={command.unconfirmed}
+                busy={command.busy}
+                locked={locked || preview.loading}
+                onReplay={replay}
               >
-                确认匹配
-              </Button>
+                {data && (
+                  <Button
+                    icon="check"
+                    className="btn primary"
+                    disabled={locked || preview.loading}
+                    reason={reason}
+                    onClick={confirm}
+                  >
+                    确认匹配
+                  </Button>
+                )}
+              </CommandAction>
             )}
           </>
         }
@@ -296,14 +301,14 @@ function ProcessOpTypeMatchDialog({ request, command, onClose, onCommitted }) {
         <div className="modal-b scroll rm-body">
           <p>
             {scopeHint}
-            只对待补工种的活跃工序原地补齐已登记同名工种、归属及可用默认外协信息；已绑工序与已录工时保持不变，也不会重切原紧凑路线。
+            只对待补工种的工序补齐已登记同名工种、归属及默认外协信息；已选工种的工序和已填工时保持不变，路线顺序也不变。
           </p>
-          {preview.loading && <p role="status">正在检查可匹配的已登记工种，尚未修改工艺…</p>}
+          {preview.loading && <p role="status">正在检查可匹配的已登记工种…</p>}
           <ErrorBox error={error} />
           <ErrorBox error={preview.error} />
           <Issues issues={(result && result.warnings) || []} />
           {data && <MatchPreview key={data.preview_ref} data={data} />}
-          <Feedback command={command} onReplay={replay} />
+          <Feedback command={command} />
           {done && (
             <p role="status">
               已匹配 {saved.updated_part_count} 个零件、{saved.updated_operation_count}{' '}

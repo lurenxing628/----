@@ -12,6 +12,7 @@ from .decision_tradeoffs import (
     collection_support,
     detail_drill,
     detail_support,
+    format_operation_label,
     operation_support,
     resource_supports,
     tradeoff_entry,
@@ -122,7 +123,8 @@ class RecommendationSupport:
         if name in ("unplanned_operation_count", "deferred_operation_count"):
             remaining = source.completion.scope(key)
             allocation = "unplanned" if name == "unplanned_operation_count" else "deferred"
-            refs = remaining[allocation + "_operation_refs"]
+            refs = remaining[allocation + "_operation_refs"][:3]
+            op_labels = source.operation_labels(refs)
             values = [
                 detail_support(
                     source,
@@ -135,8 +137,9 @@ class RecommendationSupport:
                         "allocation_state": allocation,
                         "batch_ref": source.operation_batch_ref(ref),
                     },
+                    label=format_operation_label(op_labels[ref]),
                 )
-                for ref in refs[:3]
+                for ref in refs
             ]
         elif group == "delivery":
             values = self.batches(delta["direction"], name)
@@ -145,7 +148,8 @@ class RecommendationSupport:
         elif definition["source"] == "runtime_operation_effort":
             if self._effort_support is None:
                 remaining = source.completion.scope(key)
-                refs = remaining["unplanned_operation_refs"] + remaining["deferred_operation_refs"]
+                refs = (remaining["unplanned_operation_refs"] + remaining["deferred_operation_refs"])[:3]
+                op_labels = source.operation_labels(refs)
                 self._effort_support = [
                     detail_support(
                         source,
@@ -154,8 +158,9 @@ class RecommendationSupport:
                         ref,
                         "preparation",
                         {"work_scope": "remaining", "batch_ref": source.operation_batch_ref(ref)},
+                        label=format_operation_label(op_labels[ref]),
                     )
-                    for ref in refs[:3]
+                    for ref in refs
                 ]
             values = self._effort_support
         elif definition["source"] == "archived_changeover_events":

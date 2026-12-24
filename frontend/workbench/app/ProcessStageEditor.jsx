@@ -85,8 +85,8 @@ function locate(entity, target) {
   const operation = target.operationRef && entity.operations.find((row) => row.ref === target.operationRef);
   const group = target.groupRef && entity.external_groups.find((row) => row.ref === target.groupRef);
   if (target.operationRef && (!operation || operation.status !== 'active'))
-    throw failure('目标工序已删除、停用或不属于此零件，未按序号或同名替代。');
-  if (target.groupRef && !group) throw failure('目标外协组已删除或不属于此零件，未按工序范围替代。');
+    throw failure('目标工序已删除、停用或不属于此零件。');
+  if (target.groupRef && !group) throw failure('目标外协组已删除或不属于此零件。');
   if (operation && group && operation.external_group_ref !== group.ref)
     throw failure('要定位的工序不属于指定外协组，不能混用两种定位。');
   return target;
@@ -432,6 +432,9 @@ function useDraft({
   const dirty = React.useMemo(() => !sameDraft(draft, baseline), [draft, baseline, sameDraft]);
   const stale = !command.ledger.usable(base, token(base));
   const review = current !== base && current === record.checked ? current : null;
+  const reviewStale = Boolean(review && !command.ledger.usable(review, token(review)));
+  const needsRefresh =
+    !retired && (Boolean(reloadingPart) || basis.loadFailed || (review ? reviewStale : stale || command.stale));
   const preview = React.useMemo(
     () => (review ? reconcile(draft, base.data, review.data, baseline) : null),
     [review, draft, base.data, baseline, reconcile],
@@ -484,6 +487,7 @@ function useDraft({
     loadFailed: basis.loadFailed,
     busy: reloadingPart,
     stale,
+    needsRefresh,
     retired,
     commitReload,
     accept,
@@ -514,9 +518,11 @@ function Feedback({ model, disabled, paging, page }) {
           定位到第 {page} 页
         </Button>
       )}
-      <Button icon="refresh-cw" busy={model.busy} disabled={disabled || model.retired} onClick={model.reload}>
-        {WorkbenchTerms.refresh_latest}
-      </Button>
+      {(model.needsRefresh || model.busy) && !model.retired && (
+        <Button icon="refresh-cw" busy={model.busy} disabled={disabled} onClick={model.reload}>
+          {WorkbenchTerms.refresh_latest}
+        </Button>
+      )}
       {model.review && !model.retired && (
         <Review
           before={model.base.data}
@@ -529,7 +535,7 @@ function Feedback({ model, disabled, paging, page }) {
   );
 }
 function reason(model, stage) {
-  if (model.retired) return '当前零件已删除或不存在，请关闭窗口。';
+  if (model.retired) return '当前零件已删除或不存在，请关闭弹窗。';
   const entity = model.base.data;
   return model.busy
     ? '正在读取最新资料。'
@@ -538,16 +544,14 @@ function reason(model, stage) {
       : model.review
         ? '请先核对最新资料。'
         : model.stale
-          ? '当前零件资料已变化，请先刷新并采用最新资料后再保存。'
+          ? '当前零件资料已变化，请先点「刷新最新资料」，核对后点「已核对，继续编辑」再保存。'
           : entity.workflow[stage === 'source' ? 'route' : 'source'].state !== 'confirmed'
             ? stage === 'source'
               ? '请先保存路线。'
               : '请先补齐归属。'
             : entity.workflow.route.state !== 'confirmed'
               ? '请先保存路线。'
-              : stage === 'hours'
-                ? C.missingContext(entity.write_context)
-                : '';
+              : '';
 }
 const ProcessStageEditor = {
   active,

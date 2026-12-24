@@ -156,8 +156,8 @@ def _balance_fields(rows, identity_unknown, work_available):
     else:
         state, value = ("complete", known) if known is not None else ("not_applicable", None)
         reasons = {
-            "no_positive_capacity": "共同资源集合在此窗口没有正容量，均衡度不适用。",
-            "no_occupied_resources": "共同窗口内没有资源占用，均衡度不适用。",
+            "no_positive_capacity": "共同资源集合在此时间范围没有正容量，均衡度不适用。",
+            "no_occupied_resources": "共同时间范围内没有资源占用，均衡度不适用。",
         }
         reason_value = {"code": reason, "message": reasons[reason]} if reason else None
     return {"balance_cv": value, "known_balance_cv": known, "balance_state": state, "balance_reason": reason_value}

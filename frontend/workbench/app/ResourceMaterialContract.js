@@ -37,7 +37,7 @@ function create(kind = 'material', label = '物料') {
   function category(request) {
     if (kind !== 'op_type') return undefined;
     const value = request.scope && request.scope.category;
-    if (!['internal', 'external'].includes(value)) throw failure('缺少工种类别，请关闭向导，重新打开自制或外协工种。');
+    if (!['internal', 'external'].includes(value)) throw failure('缺少工种类别，请关闭弹窗，重新打开自制或外协工种。');
     return value;
   }
   function listContext(request) {
@@ -59,7 +59,7 @@ function create(kind = 'material', label = '物料') {
     const snapshot = request.snapshot_ref;
     const size = input.size;
     if (!token32(snapshot) || !Number.isSafeInteger(size) || size < 1 || size > 200)
-      throw failure('翻页位置已失效，请关闭向导后回到第 1 页重新查询。');
+      throw failure('列表状态已失效，请关闭弹窗后返回列表刷新。');
     return { scope, snapshot_ref: snapshot, page_size: size };
   }
   function requestBody(mode, request, selected) {
@@ -80,13 +80,10 @@ function create(kind = 'material', label = '物料') {
       throw failure('文件内容不是 CSV 文本，请用 Excel 另存为 CSV 后重新选择。');
   }
   function saveDownload(download, format) {
-    if (download.contentType !== APSWorkbenchTransport.types[format])
-      throw failure('下载文件与所选格式不一致，没有保存文件。');
+    if (download.contentType !== APSWorkbenchTransport.types[format]) throw failure('下载文件与所选格式不一致。');
     APSWorkbenchTransport.saveBlob(download.filename, download.blob);
     return download.filename;
   }
-  const confirmationHint =
-    kind === 'material' ? '涉及已有物料需求，需核对修改前后内容。' : '涉及关键项或已有关联，需核对修改前后内容。';
   const acknowledgeHint =
     kind === 'material'
       ? '已核对在用物料的修改前后内容，确认这些更新。'
@@ -103,7 +100,6 @@ function create(kind = 'material', label = '物料') {
     requestBody,
     validateFile,
     saveDownload,
-    confirmationHint,
     acknowledgeHint,
     referenceColumn: true,
   };

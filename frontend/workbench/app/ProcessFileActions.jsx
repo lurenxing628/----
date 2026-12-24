@@ -9,7 +9,7 @@ import { useAsyncAction } from './shared/session/async-action.js';
 import { useImportFlow } from './shared/session/useImportFlow.js';
 import { ImportFormatToggle, ImportTemplateRow, ImportFilePicker } from './shared/ui/ImportDialogShell.jsx';
 import M from './ResourceMaterialContract.js';
-import { Button, Modal, ErrorBox, Issues, Icon } from './ResourceControls.jsx';
+import { Button, CommandAction, Modal, ErrorBox, Issues, Icon } from './ResourceControls.jsx';
 import { errorText } from './WorkbenchReferences.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
@@ -77,7 +77,10 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
     dirty: importing && Boolean(selectedFile),
     guardId,
     guardMessage: label + '导入文件尚未保存或提交结果待核对。',
-    unconfirmedMessage: '上次' + label + '导入结果尚未确认，导入可能已生效；离开将放弃原提交编号，请先刷新列表核对。',
+    unconfirmedMessage:
+      '上次' +
+      label +
+      '导入操作尚未收到结果，导入可能已生效；离开将无法核对本次结果，请先点「重试并核对结果」或刷新列表核对。',
     onCommitted,
     onClose,
     onCleanup: () => {
@@ -173,11 +176,7 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
     return command.replay();
   }
   function confirm() {
-    if (!importing || controlsDisabled) return;
-    if (command.unconfirmed) {
-      replayImport();
-      return;
-    }
+    if (!importing || controlsDisabled || command.unconfirmed) return;
     if (!data || reason || checkExpired()) return;
     setError(null);
     template.clear();
@@ -219,16 +218,25 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
                 {result || preview.error || sheet.error || command.phase === 'rejected' ? '重新预检' : '开始预检'}
               </Button>
             )}
-            {importing && !done && data && (
-              <Button
-                transfer="import"
-                className="btn primary"
-                disabled={controlsDisabled}
-                reason={command.unconfirmed ? '' : reason}
-                onClick={confirm}
+            {importing && !done && (
+              <CommandAction
+                pending={command.unconfirmed}
+                busy={command.busy}
+                locked={controlsDisabled}
+                onReplay={replayImport}
               >
-                确认导入
-              </Button>
+                {data && (
+                  <Button
+                    transfer="import"
+                    className="btn primary"
+                    disabled={controlsDisabled}
+                    reason={reason}
+                    onClick={confirm}
+                  >
+                    确认导入
+                  </Button>
+                )}
+              </CommandAction>
             )}
             {!importing && (
               <Button
@@ -275,7 +283,7 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
                     : [
                         ['filtered', '当前筛选结果（全部页）'],
                         ['all', '全部零件'],
-                        ['explicit', '已选零件（含其他页）'],
+                        ['explicit', '已选零件（含其他页已选）'],
                       ]
                   ).map(([value, title]) => (
                     <label key={value} className={'iorow' + (selection === value ? ' on' : '')}>
@@ -295,7 +303,7 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
               )}
             </>
           )}
-          {busy && <p role="status">正在预检，尚未修改零件…</p>}
+          {busy && <p role="status">正在预检…</p>}
           {exporter.busy && <p role="status">正在核对导出范围并读取文件…</p>}
           <ErrorBox error={error || template.error} />
           <ErrorBox error={preview.error} />
@@ -337,7 +345,7 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
           )}
           {sheet.name && <p role="status">{WorkbenchTerms.download_started(sheet.name)}</p>}
           {template.notice && <p role="status">{template.notice}</p>}
-          {importing && <Feedback command={done ? { ...command, phase: 'idle' } : command} onReplay={replayImport} />}
+          {importing && <Feedback command={done ? { ...command, phase: 'idle' } : command} />}
           {done && kind === 'hours' && <ProcessFileReceipt data={saved} />}
           {done && <SavedResult settlement={settlement} subject={request.target_ref ? '工艺详情' : '工艺列表'} />}
         </div>

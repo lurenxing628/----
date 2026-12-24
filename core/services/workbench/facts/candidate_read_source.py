@@ -8,7 +8,6 @@ from core.models.content import read_stored_json
 from core.models.scheduler_public_errors import failure_reasons_by_op_id
 from core.models.workbench_run_receipt import PersistedReceipt, RunReceipt
 
-from .candidate_effort import candidate_operation_effort_projection
 from .candidate_facts import GenerationFacts
 from .candidate_projection import completed_dispositions, validate_manifest, validate_single_candidate_receipt
 from .candidate_tasks import (
@@ -130,7 +129,6 @@ class CandidateReadSource:
     task_intervals: dict
     prepared_tasks: dict
     saved_run: SavedRun = field(repr=False, compare=False)
-    saved_batch_details: Dict[str, Dict[str, Any]] = field(default_factory=dict, repr=False, compare=False)
     _task_by_row_ref: dict = field(default_factory=dict, repr=False)
 
     @classmethod
@@ -139,8 +137,6 @@ class CandidateReadSource:
         run: SavedRun,
         candidate,
         tasks: ValidatedCandidateTasks,
-        *,
-        saved_batch_details: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> "CandidateReadSource":
         """A candidate of a run already read in this snapshot."""
         return cls(
@@ -155,7 +151,6 @@ class CandidateReadSource:
             tasks.task_intervals,
             tasks.prepared_tasks,
             run,
-            {} if saved_batch_details is None else saved_batch_details,
         )
 
     @property
@@ -202,10 +197,6 @@ class CandidateReadSource:
         """The run's material-deferred operations, op id → deferral reason (``material_deferred_reasons``): the
         candidate's effort and delivery views read this one result."""
         return material_deferred_reasons(self.disposition.values(), self.capture["input"].settings)
-
-    @cached_property
-    def operation_effort_projection(self):
-        return candidate_operation_effort_projection(self)
 
 
 def saved_candidate_catalog(store, candidate: Dict[str, Any]) -> Dict[str, Any]:

@@ -34,20 +34,14 @@ function parts(value, dateOnly) {
 
 function dateTime(value, { seconds = false, fractions = false } = {}) {
   if (empty(value)) return unknown;
-  if (typeof seconds !== 'boolean' || typeof fractions !== 'boolean') return invalid('日期时间选项');
+  if ((typeof seconds !== 'boolean' && seconds !== 'auto') || typeof fractions !== 'boolean')
+    return invalid('日期时间选项');
   const p = parts(value, false);
+  const sec = p[6] || '00';
   const fraction = fractions && p[7] && /[1-9]/.test(p[7]) ? '.' + p[7] : '';
+  const showSeconds = seconds === 'auto' ? sec !== '00' : seconds;
   return (
-    p[1] +
-    '-' +
-    p[2] +
-    '-' +
-    p[3] +
-    ' ' +
-    p[4] +
-    ':' +
-    p[5] +
-    (seconds || fraction ? ':' + (p[6] || '00') + fraction : '')
+    p[1] + '-' + p[2] + '-' + p[3] + ' ' + p[4] + ':' + p[5] + (showSeconds || fraction ? ':' + sec + fraction : '')
   );
 }
 
@@ -66,38 +60,63 @@ function dateTimeWithTitle(value) {
   return { text, title: text + ':' + (p[6] || '00') + fraction };
 }
 
-function compactRangeFromExact(start, end, exactFirst, exactLast) {
-  if (empty(start) || empty(end)) {
-    return (
-      (empty(start) ? unknown : exactFirst.slice(0, 16)) + ' 至 ' + (empty(end) ? unknown : exactLast.slice(0, 16))
-    );
-  }
-  let first = exactFirst.slice(0, 16),
-    last = exactLast.slice(0, 16);
-  if (first === last && exactFirst !== exactLast) {
-    first = exactFirst;
-    last = exactLast;
-  }
-  const sameYear = first.slice(0, 4) === last.slice(0, 4);
-  const sameDate = first.slice(0, 10) === last.slice(0, 10);
-  return (sameYear ? first.slice(5) : first) + ' 至 ' + (sameDate ? last.slice(11) : sameYear ? last.slice(5) : last);
-}
-
 function rangeParts(start, end) {
   const startExact = dateTime(start, { seconds: true, fractions: true });
   const endExact = !empty(start) && start === end ? startExact : dateTime(end, { seconds: true, fractions: true });
+  if (empty(start) || empty(end)) {
+    const startText = empty(start) ? unknown : startExact.slice(0, 16);
+    const endText = empty(end) ? unknown : endExact.slice(0, 16);
+    return {
+      startExact,
+      endExact,
+      startText,
+      endText,
+      text: startText + ' 至 ' + endText,
+      title: startExact + ' 至 ' + endExact,
+    };
+  }
+  const startMinute = startExact.slice(0, 16),
+    endMinute = endExact.slice(0, 16);
+  if (startExact === endExact) {
+    return {
+      startExact,
+      endExact,
+      startText: startMinute,
+      endText: startMinute,
+      text: startMinute.slice(5),
+      title: startExact,
+    };
+  }
+  let startText = startMinute,
+    endText = endMinute;
+  if (startMinute === endMinute) {
+    const startSecond = startExact.slice(0, 19),
+      endSecond = endExact.slice(0, 19);
+    if (startSecond !== endSecond) {
+      startText = startSecond;
+      endText = endSecond;
+    } else {
+      startText = startExact;
+      endText = endExact;
+    }
+  }
+  const sameYear = startText.slice(0, 4) === endText.slice(0, 4);
+  const sameDate = startText.slice(0, 10) === endText.slice(0, 10);
   return {
     startExact,
     endExact,
-    text: compactRangeFromExact(start, end, startExact, endExact),
+    startText,
+    endText,
+    text:
+      (sameYear ? startText.slice(5) : startText) +
+      ' 至 ' +
+      (sameDate ? endText.slice(11) : sameYear ? endText.slice(5) : endText),
     title: startExact + ' 至 ' + endExact,
   };
 }
 
 function compactRange(start, end) {
-  const exactFirst = dateTime(start, { seconds: true, fractions: true });
-  const exactLast = !empty(start) && start === end ? exactFirst : dateTime(end, { seconds: true, fractions: true });
-  return compactRangeFromExact(start, end, exactFirst, exactLast);
+  return rangeParts(start, end).text;
 }
 
 function rangeWithTitle(start, end) {

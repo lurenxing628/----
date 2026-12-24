@@ -9,10 +9,6 @@ from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_execution_input import public_ref
 from core.services.workbench import messages
 from core.services.workbench.calibration.export import export_calibration
-from core.services.workbench.calibration.samples import (
-    EMPTY_SELECTED_EXPORT_EVIDENCE,
-    populate_selected_revisions,
-)
 from core.services.workbench.calibration.service import (
     WorkbenchCalibrationService,
     calibration_workspace,
@@ -34,7 +30,7 @@ from .read_context import (
 )
 from .request_json import rejecter, single_value_arguments
 
-_TOO_LARGE = "这次要读的校准明细超过 8 MB，系统没有给出不完整内容。请缩小筛选范围后点「刷新」。"
+_TOO_LARGE = "这次要读的校准明细超过 8 MB，请缩小筛选范围后点「刷新」。"
 
 
 def _arguments(*, export, detail):
@@ -129,23 +125,8 @@ def _export():
     )
     assert snapshot is not None
     rows = export_suggestions(chassis.evaluation, query)
-    sample_refs = [ref for row in rows for ref in row.sample_refs]
-    if sample_refs:
-        service = WorkbenchCalibrationService(g.db)
-
-        def bind(content):
-            return rebind_read_snapshot(query.scope(), content, token, binding=binding)
-
-        # 只为筛选命中的样本开一次窄续读：先按同一快照编号核对来源没变（变了就是快照过期），再点查它们的报工版本与样本证据。
-        with PLAN_READ_SLOTS.slot():
-            with service.read_snapshot():
-                evidence = service.read_selected_export_evidence(sample_refs, bind_snapshot=bind)
-    else:
-        # 命中的建议都没有选中样本：第一段读取已按快照编号核对过，不必为空清单再开续读。
-        evidence = EMPTY_SELECTED_EXPORT_EVIDENCE
-    exported_rows = populate_selected_revisions(rows, evidence, snapshot=snapshot)
     source_constraints = [item.to_dict() for item in chassis.evaluation.source_constraints]
-    file = export_calibration(query.scope(), source_constraints, exported_rows, snapshot, format_name)
+    file = export_calibration(query.scope(), source_constraints, rows, snapshot, format_name)
     response = send_file(
         file.data,
         mimetype=file.content_type,

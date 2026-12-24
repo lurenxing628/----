@@ -51,7 +51,7 @@ from core.services.workbench.facts.decision_selection import selection_basis
 from core.services.workbench.facts.delay_diagnosis_copy import admit_public_delay_diagnosis
 from core.services.workbench.facts.delivery_projection import DELIVERY_SOURCES
 from core.services.workbench.facts.operation_effort_evidence import saved_operation_efforts
-from core.services.workbench.facts.preparation_projection import preparation_summary
+from core.services.workbench.facts.preparation_projection import build_external_group_labels, preparation_summary
 from core.services.workbench.facts.resource_projection import OccupancyBudget
 from core.shared.local_datetime import LocalWindow
 from data.repositories.workbench_identity_repo import WorkbenchIdentityRepository
@@ -109,7 +109,7 @@ def admit_decision_query(
     if comparison_mode is not None and comparison_mode not in ("candidates", "admission_official"):
         reject("invalid_input", "请选择同次候选方案或排产时的正式计划作为比较模式。", 422)
     if comparison_mode == "admission_official" and reference_candidate_ref is not None:
-        reject("invalid_input", "比较排产时的正式计划时，请清除候选方案基准。", 422)
+        reject("invalid_input", "比较排产时的正式计划时，请清除候选对比基准。", 422)
     effective_mode = (
         "candidates" if comparison_mode is None and reference_candidate_ref is not None else comparison_mode
     )
@@ -121,8 +121,8 @@ def admit_decision_query(
         status=422,
         missing_message="比较时间范围要同时填写开始和结束时间。",
         order_message="比较时间范围结束时间须晚于开始时间。",
-        format_message="比较时间范围需要有效的本地时间。",
-        nonexistent_message="比较时间范围需要有效的本地时间。",
+        format_message="比较时间范围请按 2026-09-13 08:30 这样填写有效时间。",
+        nonexistent_message="比较时间范围请按 2026-09-13 08:30 这样填写有效时间。",
     )
     return AdmittedDecisionQuery(
         comparison_mode=effective_mode,
@@ -229,6 +229,14 @@ class DecisionRunFacts:
             )["actual_background"]
         )
 
+    @cached_property
+    def external_group_labels(self) -> Dict[Tuple[str, str, Optional[str]], str]:
+        """Stable readable external-group labels over the run's full archived sides plus admission baseline version."""
+        baseline_version = self.context["official_members"]["identity"]["version"]
+        return build_external_group_labels(
+            self.repo.external_group_entries(self.run["run_ref"], baseline_version=baseline_version)
+        )
+
 
 class DecisionSource:
     def __init__(
@@ -264,6 +272,7 @@ class DecisionSource:
         self._batch_impacts: Dict[Tuple[str, Tuple[str, ...]], Dict[str, Dict[str, Any]]] = {}
         self._supporting_operations: Dict[Tuple[str, str], List[Tuple[str, bool, str]]] = {}
         self._identity_codes: Dict[str, Optional[str]] = {}
+        self._operation_labels: Dict[str, Dict[str, Any]] = {}
         self.run, self.finished = run_facts.run, run_facts.finished
         self.context, self.memberships = run_facts.context, run_facts.memberships
         self.header, self.rows = run_facts.header, run_facts.rows
@@ -500,6 +509,11 @@ class DecisionSource:
         )
         return self.memberships.refs(raw_metric["covered_batch_refs"], "batch")
 
+    @property
+    def external_group_labels(self) -> Dict[Tuple[str, str, Optional[str]], str]:
+        """Fixed full-run merged external-group labels shared across every comparison mode and read path."""
+        return self._run_facts.external_group_labels
+
     @cached_property
     def _context_resource_codes(self) -> Dict[str, str]:
         return {item["ref"]: item["saved_id"] for item in self.context["resources"]}
@@ -533,6 +547,33 @@ class DecisionSource:
             if code is not None:
                 result[ref] = code
         return result
+
+    def operation_labels(self, refs: Iterable[str]) -> Dict[str, Dict[str, Any]]:
+        """Batch-resolve readable operation labels from the run's operation catalog (falling back to the baseline
+        version's own archive for formal-only operations outside the admitted catalog), cached on this source so
+        projections after ``seal()`` read what the read step materialized."""
+        wanted = sorted({ref for ref in refs if ref})
+        if not wanted:
+            return {}
+        missing = [ref for ref in wanted if ref not in self._operation_labels]
+        if missing:
+            fetched = self.repo.operation_catalog_labels(self.run["run_ref"], missing)
+            self._operation_labels.update(fetched)
+            formal_only = [ref for ref in missing if ref not in fetched]
+            if formal_only:
+                facts = self.facts
+                rows = {row["operation_ref"]: row for row in facts.baseline_archive.rows}
+                for ref in formal_only:
+                    self._operation_labels[ref] = facts.baseline_operation_labels(rows[ref])
+        return {ref: self._operation_labels[ref] for ref in wanted}
+
+    def batch_label(self, batch_ref: str) -> str:
+        """One admitted batch's batch number, reading already-decoded batch deliveries before ``batch_labels``."""
+        if self.selected_ref is not None:
+            cached = self._batch_deliveries.get((self.selected_ref, batch_ref))
+            if cached is not None:
+                return cached["batch_id"]
+        return self.batch_labels[batch_ref]
 
     def _default_resource_cohort(self, key: str) -> Optional[Dict[str, Any]]:
         """This side's saved default resource cohort of the read's comparison mode and resource view, still in its

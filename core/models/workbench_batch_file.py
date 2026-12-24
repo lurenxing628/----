@@ -46,7 +46,7 @@ _VALUE_HINTS = {
     "priority": " / ".join(ENUMS["priority"]),
     "ready_status": " / ".join(ENUMS["ready_status"]) + "；保存的维护标记，可能与按当前日期和物料计算的有效齐套不同",
     "ready_date": "齐套日期，填成 2026-01-25 这样的年月日；没有就留空",
-    "remark": "随便写",
+    "remark": "选填备注",
 }
 _ERROR_HINTS = {
     "business_code": "留空却没有同时填计划号和图号、填了小数或日期、新增批次的批次号只填了空格或有首尾空格、或同一份文件里出现了两次",

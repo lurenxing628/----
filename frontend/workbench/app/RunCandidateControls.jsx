@@ -44,7 +44,7 @@ function ScoringScope({ value }) {
       </span>
       <small>
         {labels[value.objective_scope]} · {value.is_complete ? '完整安排范围' : '部分安排范围'} ·{' '}
-        {value.components_known ? '评分分量已知' : '评分分量待确认'}
+        {value.components_known ? '评分明细完整' : '评分明细待确认'}
       </small>
     </div>
   );
@@ -82,7 +82,7 @@ function GenerationMetadata({ value, runRef }) {
             entries={{
               运行永久编号: runRef,
               生成阶段: W.search_stage(origin.phase),
-              生成策略: W.condition_value('sort_strategy', origin.strategy),
+              生成规则: W.condition_value('sort_strategy', origin.strategy),
               派工模式: W.condition_value('dispatch_mode', origin.dispatch_mode),
               派工规则: origin.dispatch_rule === null ? null : W.condition_value('dispatch_rule', origin.dispatch_rule),
               搜索方向: G.objectiveLabel(origin.search_objective),
@@ -121,7 +121,6 @@ function Catalog({ result, selectedRef, busy, query, onQuery, onSelect }) {
       </summary>
       <section aria-label="候选比较">
         <div className="rc-heading">
-          <h3>候选比较{d && ' · ' + d.candidate_count + ' 项'}</h3>
           <div className="rc-tools">
             <label>
               状态{' '}
@@ -237,7 +236,8 @@ function Catalog({ result, selectedRef, busy, query, onQuery, onSelect }) {
 function Generation({ data, analysis, meta }) {
   const g = data.generation,
     input = g.input,
-    M = RunCandidateModel;
+    M = RunCandidateModel,
+    runRange = WorkbenchFormat.rangeParts(g.accepted_at, g.finished_at);
   return (
     <div className="rc-source-summary" aria-label="全方案资料">
       <details className="rc-reasons rc-generation wb-ref">
@@ -252,8 +252,8 @@ function Generation({ data, analysis, meta }) {
           <div>
             <dt>提交 / 结束时间</dt>
             <dd>
-              {M.timeLabel(g.accepted_at)}
-              <small>{M.timeLabel(g.finished_at)}</small>
+              <time title={runRange.startExact}>{runRange.startText}</time>
+              <small title={runRange.endExact}>{runRange.endText}</small>
             </dd>
           </div>
           {meta && (
@@ -309,11 +309,11 @@ function Generation({ data, analysis, meta }) {
         <div>
           原安排：
           {g.baseline.version === null
-            ? '提交试排时没有正式计划'
-            : '提交试排时保存的正式 v' + M.number(g.baseline.version) + ' · ' + M.timeLabel(g.baseline.captured_at)}
+            ? '排产时没有正式计划'
+            : '排产时保存的正式计划 v' + M.number(g.baseline.version) + ' · ' + M.timeLabel(g.baseline.captured_at)}
         </div>
         <div className="rc-muted">
-          生成资料：提交试排时保存。{analysis && analysis.baseline.reason && analysis.baseline.reason.message}
+          生成资料：排产时保存。{analysis && analysis.baseline.reason && analysis.baseline.reason.message}
         </div>
         <div className="rc-muted">
           {analysis
@@ -397,6 +397,8 @@ function Detail({
   // 自制工序不带外协供应商（写入边界保证），供应商一行只属于外协工序。
   const supplierApplicable = task && ArrangementExecutor.isExternal(task.source);
   const sourceKeys = new Set(['归档整批量', ArrangementExecutor.terms.supplier, '来源', '保留原因']);
+  const segRange = seg ? WorkbenchFormat.rangeParts(seg.start, seg.end) : null;
+  const taskRange = task && (task.start || task.end) ? WorkbenchFormat.rangeParts(task.start, task.end) : null;
   const facts = task
     ? [
         ['零件', task.part_label],
@@ -418,21 +420,21 @@ function Detail({
                 SegmentLaneModel.roleLabel(seg),
                 '第 ' + (segmentIndex + 1) + ' / ' + task.occupied_segments.length + ' 段',
               ],
-              ['本段开始', M.timeLabel(seg.start)],
-              ['本段结束', M.timeLabel(seg.end)],
+              ['本段开始', segRange.startText],
+              ['本段结束', segRange.endText],
               ['本段设备', M.segmentResourceLabel(task, seg, 'machine')],
               ['本段人员', M.segmentResourceLabel(task, seg, 'operator')],
             ]
           : []),
-        [seg ? '整道开始' : '开始', task.start && M.timeLabel(task.start)],
-        [seg ? '整道结束' : '结束', task.end && M.timeLabel(task.end)],
+        [seg ? '整道开始' : '开始', task.start && taskRange.startText],
+        [seg ? '整道结束' : '结束', task.end && taskRange.endText],
         ['设备', M.resourceLabel(task, 'machine')],
         ['人员', M.resourceLabel(task, 'operator')],
         ...(supplierApplicable ? [[ArrangementExecutor.terms.supplier, M.resourceLabel(task, 'supplier')]] : []),
         ['来源', WorkbenchTerms.operation_sources[task.source]],
         // 保留原因只属于已排的安排；未安排的工序（row_ref 为 null）没有这一项。
         ...(task.row_ref != null ? [['保留原因', WorkbenchTerms.retention_reasons[task.retention_reason]]] : []),
-        ['安排状态', task.reason ? task.reason.message : data.reference ? '已保存正式归档安排' : '已保存候选安排'],
+        ...(task.reason ? [['安排状态', task.reason.message]] : []),
       ]
     : [];
   const reference = task && (
@@ -453,6 +455,8 @@ function Detail({
   const baseRow = !task && baselineItem ? baselineItem.comparison : null;
   const baseSeg = !task && baselineItem && baselineItem.segment ? baselineItem.segment : null;
   const baseSubSeg = baseSeg && baselineItem.segIndex != null ? baseSeg.occupied_segments[baselineItem.segIndex] : null;
+  const baseSubRange = baseSubSeg ? WorkbenchFormat.rangeParts(baseSubSeg.start, baseSubSeg.end) : null;
+  const baseRange = baseSeg ? WorkbenchFormat.rangeParts(baseSeg.start, baseSeg.end) : null;
   const baseFacts =
     baseRow && baseSeg
       ? [
@@ -464,12 +468,12 @@ function Detail({
                   SegmentLaneModel.roleLabel(baseSubSeg),
                   '第 ' + (baselineItem.segIndex + 1) + ' / ' + baseSeg.occupied_segments.length + ' 段',
                 ],
-                ['本段开始', M.timeLabel(baseSubSeg.start)],
-                ['本段结束', M.timeLabel(baseSubSeg.end)],
+                ['本段开始', baseSubRange.startText],
+                ['本段结束', baseSubRange.endText],
               ]
             : []),
-          ['开始', M.timeLabel(baseSeg.start)],
-          ['结束', M.timeLabel(baseSeg.end)],
+          ['开始', baseRange.startText],
+          ['结束', baseRange.endText],
           [
             '设备',
             baseSubSeg ? M.segmentResourceLabel(baseSeg, baseSubSeg, 'machine') : M.resourceLabel(baseSeg, 'machine'),
@@ -547,13 +551,13 @@ function Detail({
               <div className={compact ? 'wb-gantt-detail-section-body' : undefined}>
                 {task.execution_at_generation ? (
                   <DetailFacts
-                    rows={Object.keys(task.execution_at_generation).map((key) => [
-                      M.executionLabels[key],
-                      M.executionField(task, key),
+                    rows={M.executionRows(task).map((row) => [
+                      row.label,
+                      row.title ? <time title={row.title}>{row.text}</time> : row.text,
                     ])}
                   />
                 ) : (
-                  <p className="rc-muted">提交试排时的开工和完工记录缺失，请核对该工序的生成资料。</p>
+                  <p className="rc-muted">排产时的开工和完工记录缺失，请核对该工序的生成资料。</p>
                 )}
               </div>
             </RecordSection>
@@ -657,7 +661,7 @@ function Delivery({ data, onLast, busy, onDiagnosisTarget }) {
                       ? F.dateTime(row.planned_finish)
                       : ['complete', 'unknown'].includes(row.completion_state)
                         ? '预计完工时间待确认'
-                        : '待工序排齐后确定'}
+                        : '待工序排齐后确认'}
                     {actual && row.planned_finish && <small>报工确认完工</small>}
                     {!actual && !row.planned_finish && row.partial_planned_finish && (
                       <small title={M.timeLabel(row.partial_planned_finish)}>

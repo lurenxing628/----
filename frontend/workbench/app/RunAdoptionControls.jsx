@@ -1,6 +1,5 @@
 import React from './shared/runtime/react.js';
-import { Button, Modal, ErrorBox, Field } from './ResourceControls.jsx';
-import WorkbenchHandlerMemory from './WorkbenchHandlerMemory.js';
+import { Button, CommandAction, Modal, ErrorBox, Field } from './ResourceControls.jsx';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import RunAdoptionAPI from './RunAdoptionAPI.js';
 
@@ -14,7 +13,7 @@ function Scope({ value, candidateDisplay }) {
         </div>
         <div>
           <dt>目标候选方案</dt>
-          <dd>{candidateDisplay ? candidateDisplay.label : '候选名称未记录'}</dd>
+          <dd>{candidateDisplay ? candidateDisplay.label : '候选名称未填写'}</dd>
         </div>
         {candidateDisplay &&
           candidateDisplay.batch_count !== undefined &&
@@ -35,9 +34,7 @@ function Scope({ value, candidateDisplay }) {
           <dd>本次可排工序及全部当前正式安排</dd>
         </div>
       </dl>
-      <p className="ra-note">
-        将核对通过的安排采用为新一版正式计划，保留历史版本。分阶段放行时，缺料工序仍待排，不会标为完成。恢复旧安排需重新排产并采用。
-      </p>
+      <p className="ra-note">将核对通过的安排采用为新一版正式计划，保留历史版本。恢复旧安排需重新排产并采用。</p>
     </>
   );
 }
@@ -58,7 +55,6 @@ function Records({ value, result }) {
   );
 }
 function Fields({ draft, onChange, busy, error }) {
-  const memoryHint = WorkbenchHandlerMemory.useHint(draft.declared_operator);
   return (
     <div className="ra-fields">
       <Field label="采用原因（选填）" path="reason" error={error}>
@@ -69,7 +65,7 @@ function Fields({ draft, onChange, busy, error }) {
           onChange={(e) => onChange({ ...draft, reason: e.target.value })}
         />
       </Field>
-      <Field label={WorkbenchTerms.handler} path="declared_operator" error={error} hint={memoryHint}>
+      <Field label={WorkbenchTerms.handler} path="declared_operator" error={error}>
         <input
           value={draft.declared_operator}
           disabled={busy}
@@ -107,7 +103,6 @@ function Dialog({
   value,
   result,
   committedInput,
-  memoryNotice,
   preview,
   candidateDisplay,
   draft,
@@ -148,15 +143,17 @@ function Dialog({
               <Button icon="refresh-cw" busy={busy} disabled={!canStart || externalLocked} onClick={onPreview}>
                 重新预检
               </Button>
-              <Button
-                icon="check"
-                className="btn primary"
-                busy={busy}
-                disabled={externalLocked || (unconfirmed ? busy : !canConfirm)}
-                onClick={unconfirmed ? onReplay : onConfirm}
-              >
-                确认正式采用
-              </Button>
+              <CommandAction pending={unconfirmed} busy={busy} locked={externalLocked} onReplay={onReplay}>
+                <Button
+                  icon="check"
+                  className="btn primary"
+                  busy={busy}
+                  disabled={externalLocked || !canConfirm}
+                  onClick={onConfirm}
+                >
+                  确认正式采用
+                </Button>
+              </CommandAction>
             </>
           )}
         </>
@@ -165,15 +162,9 @@ function Dialog({
       <div className="modal-body ra-body">
         {/* 采用原因与经办人就地认领后端 422 的字段错误，总错误框不再重复这两项。 */}
         <ErrorBox error={error} excludePaths={RunAdoptionAPI.INPUT_FIELDS} />
-        {unconfirmed && !busy && (
-          <Button icon="refresh-cw" className="btn primary" disabled={externalLocked} onClick={onReplay}>
-            重试核对上次结果
-          </Button>
-        )}
         {result && (
           <div className="ra-result" role="status">
             已确认：本次生成第 {result.data.official_plan.version} 版正式计划，共 {result.data.row_count} 道工序。
-            <p>当前正式计划可在计划列表查看。</p>
           </div>
         )}
         {value.baseline ? (
@@ -204,11 +195,6 @@ function Dialog({
               <dd>{committedInput.declared_operator}</dd>
             </div>
           </dl>
-        )}
-        {result && memoryNotice && (
-          <p className="ra-note" role="status">
-            {memoryNotice}
-          </p>
         )}
         <Records value={value} result={result} />
       </div>

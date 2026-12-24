@@ -41,9 +41,9 @@ def reject_external_inapplicable(
         any(values[key] is not None for key in EXTERNAL_EXCLUDED_FIELDS) or temporary_cover or grant_permission
     ):
         message = (
-            "外协工序不占本厂设备人员、也不填有效工时：请把文件里的有效加工工时、实际设备和实际人员这几格清除后重新预检。"
+            "外协工序不填有效工时、实际设备和实际人员，请清除这几格后重新预检。"
             if from_file
-            else "外协工序不占本厂设备人员、也不填有效工时：实际设备、实际人员和有效工时请留空；跟进人请填在经办人里。"
+            else "外协工序不填设备、人员和有效工时，跟进人请填经办人。"
         )
         reject(message, "constraint_conflict", 409)
 

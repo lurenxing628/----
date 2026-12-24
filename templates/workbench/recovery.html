@@ -27,51 +27,45 @@
     @media(max-width:700px){main{padding:16px}.facts{grid-template-columns:minmax(0,1fr)}header{padding:12px 16px}}
   </style>
   <script>
-    (function(){try{var theme=localStorage.getItem('aps_theme');if(theme==='dark'||theme==='light')document.documentElement.dataset.theme=theme;}catch(error){document.documentElement.dataset.theme='light';document.documentElement.dataset.preferenceError='true';}})();
+    (function(){try{var theme=localStorage.getItem('aps_theme');if(theme==='dark'||theme==='light')document.documentElement.dataset.theme=theme;}catch(error){document.documentElement.dataset.theme='light';}})();
   </script>
 </head>
 <body data-restore-maintenance="cold">
   <header><strong>APS 智能排产 · 系统维护</strong><fieldset id="themes"><legend>主题</legend><label><input type="radio" name="theme" value="light">浅色</label><label><input type="radio" name="theme" value="dark">深色</label></fieldset></header>
   <main>
-    <h1>{{ '系统已暂停，维护结果待确认' if uncertain else '维护已结束，请重启整个软件' }}</h1>
-    <p class="muted">维护状态 · 业务操作已暂停</p>
+    <h1>{{ '系统已暂停，维护结果待确认' if uncertain else '维护已结束，请重启本软件' }}</h1>
     <noscript><p class="notice">浏览器没有允许运行脚本，仍然可以查询维护结果和导出诊断文件。</p></noscript>
     <section aria-label="维护结果">
       <h2 class="{{ 'success' if operation and operation.state == 'succeeded' and not uncertain else 'warning' }}">{{ operation.state_label if operation else '尚未查到可确认的维护结果' }}</h2>
-      <p class="notice">{% if uncertain %}恢复结果待核对，请保留维护记录编号和备份，联系维护人员；勿重复恢复。{% else %}请关闭整个 APS 软件后重新启动。{% endif %}</p>
-      {% if uncertain %}<p>维护状态待确认，请联系维护人员处理后再启动。</p>{% endif %}
+      <p class="notice">{% if uncertain %}恢复结果待核对，请保留维护记录编号和备份，联系维护人员处理后再启动，勿重复恢复。{% else %}请关闭整个 APS 软件后重新启动。{% endif %}</p>
       {% if error %}<p class="notice warning" role="alert">{{ error }}</p>{% endif %}
       {% if operation %}<p>{{ operation.message }}</p>{% endif %}
       {% if result and result.kind == 'not_recorded' %}<p role="status">{{ result.message }} 请查询结果，勿重复提交。</p>{% endif %}
       {% set file_label = '新增备份文件' if operation and operation.action == 'create' else ('目标备份文件' if operation and operation.action == 'delete' else '选定备份') %}
       {% set protection_value = '不适用（仅恢复操作生成保护副本）' if operation and operation.action != 'restore' else (operation.protection_filename if operation and operation.protection_filename else '保护副本状态待确认') %}
       <dl class="facts">
-        <div><dt>结果来源</dt><dd>维护记录</dd></div>
-        <div><dt>该次维护记录的数据库来源</dt><dd>{{ action_origin }}</dd></div>
-        <div><dt>{{ file_label }}</dt><dd>{{ operation.filename if operation and operation.filename else '维护记录尚未确认' }}</dd></div>
+        <div><dt>数据库来源</dt><dd>{{ action_origin }}</dd></div>
+        <div><dt>{{ file_label }}</dt><dd>{{ operation.filename if operation and operation.filename else '尚未确认' }}</dd></div>
         <div><dt>恢复前保护副本</dt><dd>{{ protection_value }}</dd></div>
         {% if operation and operation.note %}<div><dt>备份备注</dt><dd>{{ operation.note }}</dd></div>{% endif %}
         <div><dt>操作记录</dt><dd>{{ '已留存' if operation and operation.audit_persisted else '未确认留存' }}</dd></div>
-        <div><dt>软件状态</dt><dd>业务操作已停用。请先确认维护结果，再重启整个软件。</dd></div>
       </dl>
       {% if operation %}<p class="muted">更新时间 {{ operation.updated_at.replace('T', ' ') }}</p>{% endif %}
       {% if operation and host.job_ref and host.job_ref != operation.job_ref %}
-      <p class="muted">当前显示历史维护记录；软件仍处于维护停止状态。</p>
+      <p class="muted">当前显示的是历史维护记录。</p>
       {% elif operation and not host.job_ref %}
-      <p class="muted">当前维护归属编号待确认；请核对这条记录是否对应本次维护，软件仍处于维护停止状态。</p>{% endif %}
+      <p class="muted">请核对这条记录是否对应本次维护。</p>{% endif %}
       <div class="actions"><form action="/workbench" method="get"><input type="hidden" name="reference" value="{{ reference }}"><button type="submit" name="download" value="diagnostic">导出维护诊断</button></form><a href="/workbench?view=dashboard">重新检查启动状态</a></div>
     </section>
     <section aria-label="按编号查询"><h2>查询维护结果</h2><form action="/workbench" method="get">
       <div class="query"><label class="field"><span>维护记录编号</span><input id="reference" type="text" name="reference" value="{{ reference }}" maxlength="128" autocomplete="off" spellcheck="false"></label><button type="submit">查询维护结果</button></div>
-      <p class="muted" id="local-note">输入维护记录编号，查询本次结果。</p>
     </form></section>
     {% if operation %}<details><summary>维护阶段与核对信息</summary>
       <p>维护记录编号：<code>{{ operation.job_ref }}</code> · 结果代码：<code>{{ operation.code }}</code></p>
       {% for step in operation.history %}<p>{{ step.time.replace('T', ' ') }} · {{ step.label }}</p>{% endfor %}
       {% for fact in source_facts %}<p>{{ fact.label }}：{{ fact.value }}</p>{% endfor %}
-      <p>内容与完整性状态来自对应维护任务。</p>
     </details>{% endif %}
-    <section aria-label="最近维护记录"><h2>最近维护记录</h2><p class="muted">最多列出最近 20 条。</p>
+    <section aria-label="最近维护记录"><h2>最近维护记录</h2>
       {% if history_error %}<p role="alert" class="warning">{{ history_error }}</p>
       {% elif not history_loaded %}<p class="muted">尚未读取最近维护记录。</p>
       {% elif rows %}<div class="table-scroll"><table><caption>最近维护记录（最多 20 条）</caption><thead><tr><th scope="col">时间</th><th scope="col">维护状态</th><th scope="col">目标文件</th><th scope="col">操作</th></tr></thead><tbody>
@@ -80,15 +74,13 @@
         >查看这条结果</a></td></tr>{% endfor %}
       </tbody></table></div>{% else %}<p>暂无维护记录，当前维护结果待确认。</p>{% endif %}
     </section>
-    <p class="muted" id="theme-note">诊断文件包含当前维护状态。</p>
   </main>
   <script>
     (function(){
       var choices=document.querySelectorAll('#themes input');
-      if(document.documentElement.dataset.preferenceError==='true')document.getElementById('theme-note').textContent='读不到上次的深浅色设置，本页按浅色显示。';
       choices.forEach(function(input){input.checked=input.value===document.documentElement.dataset.theme;input.addEventListener('change',function(){
         document.documentElement.dataset.theme=input.value;
-        try{localStorage.setItem('aps_theme',input.value);}catch(error){document.getElementById('theme-note').textContent='深浅色已切换，但这台电脑没能记住这个设置。';}
+        try{localStorage.setItem('aps_theme',input.value);}catch(error){}
       });});
     })();
   </script>

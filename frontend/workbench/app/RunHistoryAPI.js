@@ -9,7 +9,7 @@ const queryKeys = ['page', 'size', 'state', 'accepted_from', 'accepted_to', 'sor
 function scope(query = {}) {
   check(
     object(query) && Object.keys(query).every((k) => queryKeys.includes(k)),
-    '查询条件里有不认识的项，没有自动忽略。请从侧栏重新打开排产记录。',
+    '查询条件无效，请从侧栏重新打开排产记录。',
   );
   const q = { page: 1, size: 20, state: 'all', sort: 'accepted_at', order: 'desc', ...query };
   check(

@@ -88,6 +88,10 @@ _CALENDAR_TESTS = (
     "tests/calendar_maintenance/test_freeze_window_bounds.py",
 )
 
+_FILE_PROTOCOL_TESTS = ("tests/workbench/test_workbench_file_clear_protocol.py",)
+
+_UI_COPY_TESTS = ("tools/host_tests/test_scan_ui_copy.py",)
+
 QUALITY_GATE_REQUIRED_TESTS = (
     *_SCHEDULER_TESTS,
     *_WORKBENCH_TESTS,
@@ -95,6 +99,8 @@ QUALITY_GATE_REQUIRED_TESTS = (
     *_DATA_IO_TESTS,
     *_DOMAIN_TESTS,
     *_CALENDAR_TESTS,
+    *_FILE_PROTOCOL_TESTS,
+    *_UI_COPY_TESTS,
 )
 
 #: 五分厂样板库的建库数据：workbench 组的 CMD_SOLVE 黄金快照与 data_io 组的配置契约都按它建库。
@@ -301,6 +307,41 @@ REQUIRED_REGRESSION_GROUPS: Tuple[RegistryGroup, ...] = (
             "core/services/common/**/*.py",
             "core/infrastructure/**/*.py",
             "data/**/*.py",
+        ),
+    ),
+    _group(
+        "file_protocol",
+        "Workbench file clear/import/export protocol and table descriptors",
+        _FILE_PROTOCOL_TESTS,
+        (
+            "core/models/workbench_table_catalog.py",
+            "core/models/workbench_table_descriptor.py",
+            "core/models/workbench_*_file.py",
+            "core/services/workbench/facts/file_*.py",
+            "core/services/workbench/material/file*.py",
+            "core/services/workbench/process/file*.py",
+            "core/services/workbench/resource/file*.py",
+            "core/services/workbench/resource/calendar_files/**/*.py",
+            "core/services/workbench/resource/relation_files/**/*.py",
+            "core/services/workbench/execution/field_report_files*.py",
+            "core/services/workbench/batch/file*.py",
+        ),
+    ),
+    _group(
+        "ui_copy",
+        "UI copy glossary scanner and table documentation sync",
+        _UI_COPY_TESTS,
+        (
+            "tools/ui_copy_glossary.json",
+            "static/docs/scheduler_manual.md",
+            "core/models/workbench_table_catalog.py",
+            "core/models/workbench_table_descriptor.py",
+            "core/models/workbench_*_file.py",
+        ),
+        tool_file_scopes=(
+            "tools/scan_ui_copy.py",
+            "tools/over_defense_comments.py",
+            "tools/generate_table_docs.py",
         ),
     ),
 )

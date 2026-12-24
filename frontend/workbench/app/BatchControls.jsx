@@ -108,9 +108,9 @@ function BaseFields({ value, setValue, disabled, entity, choices, error }) {
       {select('priority', '优先级', B.priority)}
       {entity && entity.relationships.material_requirement_count > 0 ? (
         <Field
-          label="当前有效齐套"
+          label="齐套状态"
           hint={
-            '原维护标记：' +
+            '手工标记：' +
             B.label('ready_status', value.ready_status) +
             '。请在物料需求中核对；修改数量后需要重新确认齐套。'
           }
@@ -118,7 +118,7 @@ function BaseFields({ value, setValue, disabled, entity, choices, error }) {
           <input readOnly value={B.readyLabel(entity.display_ready_status)} />
         </Field>
       ) : (
-        select('ready_status', '齐套显示', B.ready)
+        select('ready_status', '齐套状态', B.ready)
       )}
       {input('ready_date', '齐套日期', 'date')}
       {input('remark', '备注')}

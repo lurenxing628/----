@@ -2,7 +2,6 @@ import React from './shared/runtime/react.js';
 import C from './FieldContract.js';
 import { Button } from './FieldControls.jsx';
 import ResourceControls from './ResourceControls.jsx';
-import WorkbenchHandlerMemory from './WorkbenchHandlerMemory.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import { localSecond, normalizeSecondText, parseDecimalText } from './shared/contract/kit.js';
 
@@ -71,7 +70,6 @@ function FieldEditorFields({
     reasonLabel = action === 'supplement' ? '补齐原因' : '更正原因';
   // 补齐只填原来空着的项，原因选填；更正改的是已有事实，原因必填。
   const reasonRequired = action === 'correct';
-  const memoryHint = WorkbenchHandlerMemory.useHint(draft.declared_operator);
   // 外协不占本厂设备和人员、也不填有效工时，不提供实际设备、人员选择和工时核对。
   const external = task.source === 'external';
   const quantityReadonly = readonly('completed_quantity');
@@ -122,7 +120,7 @@ function FieldEditorFields({
             )}
           </div>
           <p className="field-note">
-            已知累计 <output aria-label="已知累计">{cumulative === null ? '未核对' : cumulative}</output> / 执行目标{' '}
+            已知累计 <output aria-label="已知累计">{cumulative === null ? '未核对' : cumulative}</output> / 计划应做{' '}
             {C.quantity(task.execution.target_quantity)} 件
             {task.execution.unknown_record_count > 0 && (
               <small> · 原记录数量待补 {task.execution.unknown_record_count} 条</small>
@@ -139,7 +137,7 @@ function FieldEditorFields({
           <div className="field-time-grid">
             {[
               ['actual_start', '实际开工'],
-              ['actual_end', '本次实际完工'],
+              ['actual_end', '本次完工'],
             ].map(([key, label]) => (
               <div key={key}>
                 <Field
@@ -208,7 +206,7 @@ function FieldEditorFields({
         <div className="field-extra">
           {external && (
             <p className="field-note" role="note">
-              外协工序不占用本厂设备和人员、也不填有效工时，不用填实际设备、实际人员和有效工时；跟进人请填在经办人里。
+              外协工序不填设备、人员和有效工时，跟进人请填经办人。
             </p>
           )}
           {!external && (
@@ -218,7 +216,14 @@ function FieldEditorFields({
                   带入计划资源
                 </Button>
                 <small className="field-note">
-                  计划参考：{task.planned_machine_label || '未指定设备'} / {task.planned_operator_label || '未指定人员'}
+                  计划参考：
+                  {task.planned_machine_business_code || task.planned_machine_label
+                    ? WorkbenchFormat.resourceLabel(task.planned_machine_business_code, task.planned_machine_label)
+                    : '未指定设备'}{' '}
+                  /{' '}
+                  {task.planned_operator_business_code || task.planned_operator_label
+                    ? WorkbenchFormat.resourceLabel(task.planned_operator_business_code, task.planned_operator_label)
+                    : '未指定人员'}
                   ；点击后才填入可写项。
                 </small>
               </div>
@@ -256,7 +261,7 @@ function FieldEditorFields({
               />
             </Field>
           )}
-          <Field label="经办人" path="declared_operator" error={error} hint={memoryHint || undefined}>
+          <Field label="经办人" path="declared_operator" error={error}>
             <input
               aria-label="经办人"
               value={draft.declared_operator}

@@ -198,10 +198,6 @@ _SQLITE_STATES = {
     "passed": "完整性检查通过",
     "not_checked": "尚未检查",
 }
-_CREATE_SQLITE_STATES = {
-    "passed": "完整性检查通过（尚未做恢复演练）",
-    "not_checked": "尚未检查",
-}
 
 
 def operation_origin_label(action: str, database_origin: str) -> str:
@@ -218,7 +214,7 @@ def operation_source_facts(
     if action == "create":
         return [
             {"label": "新增备份文件", "value": _CREATE_FILE_STATES[source_verification["target"]]},
-            {"label": "备份完整性检查", "value": _CREATE_SQLITE_STATES[source_verification["sqlite_integrity"]]},
+            {"label": "备份完整性检查", "value": _SQLITE_STATES[source_verification["sqlite_integrity"]]},
         ]
     if action == "delete":
         return [

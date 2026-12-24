@@ -98,13 +98,11 @@ def _person_fields(entity, row, parent_code, skills, authorizations):
         issues.append(
             {
                 "code": "legacy_authorization_fallback",
-                "message": "还没单独登记技能，资格暂时按设备授权算；系统没有替你补技能记录。",
+                "message": "还没单独登记技能，资格暂时按设备权限计算。",
             }
         )
     if not matching:
-        issues.append(
-            {"code": "matching_machine_authorization_missing", "message": "请为该人员设置此工种设备的操作授权。"}
-        )
+        issues.append({"code": "matching_machine_authorization_missing", "message": "请为该人员设置此工种的设备权限。"})
     elif not enabled:
         issues.append(
             {"code": "enabled_matching_machine_missing", "message": "有授权的匹配设备都没有启用，不算当前可用。"}

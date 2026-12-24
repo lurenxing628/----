@@ -73,7 +73,7 @@ def adoption_input(value, *, default_reason: str) -> Dict[str, str]:
     the plan history both record.
     """
     if not keys_conform(value, ("declared_operator",), ("reason",)):
-        raise WorkbenchCommandRejected("invalid_input", "采用只收经办人和选填的采用原因，不要带其他内容。", 400)
+        raise WorkbenchCommandRejected("invalid_input", "请填写经办人（采用原因选填），不要包含其他内容。", 400)
     return adoption_fields(value, default_reason=default_reason)
 
 
@@ -81,13 +81,13 @@ def adoption_fields(value, *, default_reason: str) -> Dict[str, str]:
     """The admitted declared operator and reason of an adoption input whose key set the caller already admitted: it
     holds ``declared_operator`` and may hold ``reason``; an omitted reason becomes ``default_reason``."""
     result = {"reason": default_reason}
-    for key, limit in (("reason", 1000), ("declared_operator", 100)):
+    for key, limit, label in (("reason", 1000, "采用原因"), ("declared_operator", 100, "经办人")):
         if key not in value:  # 只有原因可以省略，经办人已由键集保证必有。
             continue
         text = value[key]
         if not is_filled_text(text, limit):
             raise WorkbenchCommandRejected(
-                "invalid_input", "采用原因或声明操作人为空、过长或含无效字符。", 422, fields=(key,)
+                "invalid_input", f"{label}不能为空、超过 {limit} 字或包含无效字符。", 422, fields=(key,)
             )
         result[key] = text.strip()
     return result

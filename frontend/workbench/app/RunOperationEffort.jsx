@@ -148,7 +148,7 @@ function Source({ value, showHours }) {
   );
 }
 function Effort({ value, absent = false, showStandard = true, showMachines = false, resourceCodes }) {
-  if (absent) return <span className="rc-muted">比较基准缺失</span>;
+  if (absent) return <span className="rc-muted">无对比方案</span>;
   const resourceName = (resource) => F.resourceLabel(resourceCodes[resource.ref], resource.label);
   const keys = ['setup_standard_hours', 'processing_standard_hours', 'required_standard_hours'];
   const nonStandard = isNonStandardState(value.state),
@@ -215,7 +215,7 @@ function Effort({ value, absent = false, showStandard = true, showMachines = fal
             {T.operation_effort_labels.external_cycle_days} {amount(value.external_cycle_days)}
           </span>
           <small>
-            外协组 {value.external_group_id || '未记录'} ·{' '}
+            {value.external_group_label || '外协组 未记录'} ·{' '}
             {T.merge_modes[value.external_merge_mode] || '合并规则未记录'}
           </small>
         </>

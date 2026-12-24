@@ -713,7 +713,7 @@ def run_decision_reference_workspace(run_ref):
     token = values.pop("snapshot_ref", None)
     base_query, extra = _split_query(values)
     admitted_query = _admit_base_query(base_query, default_comparison_mode="admission_official")
-    admitted_query.require_official_selected("受理时正式时间轴需要指定所选候选和正式基准模式。")
+    admitted_query.require_official_selected("查看排产时的正式计划时间轴需要指定所选方案和正式计划对比基准。")
     batch_ref = extra.get("batch_ref")
     if batch_ref is not None:
         reference(batch_ref)

@@ -2,6 +2,7 @@ import React from './shared/runtime/react.js';
 import C from './resource-contract.js';
 import {
   Button,
+  CommandAction,
   Icon,
   ErrorBox,
   Issues,
@@ -65,7 +66,7 @@ function doneText(kind, operation, result) {
 }
 // settlement：宿主按这次回执做写后读结算（useWriteSettlement）并用 SavedResult 显示结算状态时传入；结算落定前，
 // 保存已确收这件事由 SavedResult 说（正在刷新、已保存但还没刷新到最新），这里不再重复一行完成提示，读回成功后才写完成提示。
-function Feedback({ command, action, excludePaths = [], onReplay = command.replay, settlement = null }) {
+function Feedback({ command, action, excludePaths = [], settlement = null }) {
   const phase = command.phase,
     intent = command.intent || {},
     operation = action || intent.action;
@@ -78,11 +79,6 @@ function Feedback({ command, action, excludePaths = [], onReplay = command.repla
         <p role="status">{doneText(intent.kind, operation, command.result)}</p>
       )}
       <ErrorBox error={command.error} excludePaths={excludePaths} />
-      {command.unconfirmed && !command.busy && (
-        <Button icon="refresh-cw" className="btn primary" disabled={Boolean(command.refreshing)} onClick={onReplay}>
-          重试核对上次结果
-        </Button>
-      )}
       <Issues issues={(command.result && command.result.warnings) || []} />
     </>
   );
@@ -269,11 +265,22 @@ function ResourceForms({
   const disabled = command.busy || done || catalogBusy || contextBusy,
     editLocked = disabled || Boolean(command.unconfirmed) || lifecycle.inactive;
   // 成功读到的列表和详情必带写入上下文和写票；能否发起新保存只看持有者：最近一次刷新失败、或这张票已被明确判过期都要先刷新。
+  const tokenUnavailable = !basis.usable(writeContext.write_token);
+  const showRefresh =
+    !done &&
+    !command.busy &&
+    !lifecycle.retired &&
+    (contextBusy ||
+      contextFailed ||
+      Boolean(contextError) ||
+      tokenUnavailable ||
+      command.stale ||
+      Boolean(command.error && !C.fieldErrors(command.error).length));
   const reason = lifecycle.retired
-    ? '当前资料已删除或不存在，请关闭窗口。'
+    ? '当前资料已删除或不存在，请关闭弹窗。'
     : contextBusy || contextFailed
       ? '最新资料尚未刷新成功，请再次刷新或取消关闭。'
-      : !basis.usable(writeContext.write_token)
+      : tokenUnavailable
         ? '当前资料已变化，请先点「刷新最新资料」核对后再保存。'
         : action === 'delete'
           ? C.blocked(writeContext, kind, 'delete')
@@ -352,12 +359,7 @@ function ResourceForms({
   }
   async function submit(event) {
     event.preventDefault();
-    if (command.unconfirmed && !disabled) {
-      setError(null);
-      await command.replay();
-      return;
-    }
-    if (disabled || reason) return;
+    if (command.unconfirmed || disabled || reason) return;
     try {
       const invalidNumbers = Array.from(event.currentTarget.elements).filter(
         (element) => element.type === 'number' && element.validity.badInput,
@@ -429,8 +431,8 @@ function ResourceForms({
     kind === 'material' && action === 'update' ? entity.relationships.batch_requirement_count : 0;
   const unitLocked = materialRefCount > 0;
   const unitHint = unitLocked
-    ? '已被 ' + materialRefCount + ' 条批次物料需求引用，不能修改或清空计量单位。'
-    : '已被批次物料需求引用的物料不可修改或清空计量单位。';
+    ? '已被 ' + materialRefCount + ' 条批次物料需求使用，不能修改或清除计量单位。'
+    : '已被批次物料需求使用的物料不可修改或清除计量单位。';
   // 开窗后刷新成功、表单已接纳新资料时，提示一次并列出当前已保存的资料；刷新进行中或最近一次失败时不提示。
   const refreshed = base !== opened && !contextBusy && !contextFailed ? base : null;
   const stateField = () => (
@@ -474,17 +476,27 @@ function ResourceForms({
             {done || lifecycle.inactive ? '关闭' : '取消'}
           </Button>
           {!done && (
-            <Button
-              form={formId}
-              type="submit"
-              icon={action === 'delete' ? 'trash-2' : 'check'}
-              className={action === 'delete' ? 'btn danger' : 'btn primary'}
-              reason={command.unconfirmed ? '' : reason}
-              busy={disabled}
-              disabled={!command.unconfirmed && lifecycle.inactive}
+            <CommandAction
+              pending={command.unconfirmed}
+              busy={command.busy}
+              locked={catalogBusy || contextBusy || Boolean(command.refreshing)}
+              onReplay={() => {
+                setError(null);
+                command.replay();
+              }}
             >
-              {action === 'delete' ? '确认删除' : '保存'}
-            </Button>
+              <Button
+                form={formId}
+                type="submit"
+                icon={action === 'delete' ? 'trash-2' : 'check'}
+                className={action === 'delete' ? 'btn danger' : 'btn primary'}
+                reason={reason}
+                busy={disabled}
+                disabled={lifecycle.inactive}
+              >
+                {action === 'delete' ? '确认删除' : '保存'}
+              </Button>
+            </CommandAction>
           )}
         </>
       }
@@ -548,7 +560,7 @@ function ResourceForms({
                     label="默认周期规则"
                     path="fields.default_merge_mode"
                     error={currentError}
-                    hint="用于新增外协段的默认选择；已有外协段的周期规则保持不变。"
+                    hint="用于新增合并外协组的默认选择；已有合并外协组的周期规则保持不变。"
                   >
                     <select
                       name="default_merge_mode"
@@ -613,7 +625,7 @@ function ResourceForms({
         <ErrorBox error={error} excludePaths={fieldPaths} />
         <Feedback command={command} action={action} excludePaths={error ? [] : fieldPaths} settlement={settlement} />
         <ErrorBox error={contextError || (creating && !done ? basisError : null)} />
-        {!done && !command.busy && (
+        {showRefresh && (
           <Button
             icon="refresh-cw"
             busy={contextBusy}

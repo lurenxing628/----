@@ -19,7 +19,7 @@ from __future__ import annotations
 import hashlib
 from collections import Counter, defaultdict, deque
 from decimal import Decimal
-from typing import Any, Dict, Iterator, List, MutableMapping, NamedTuple, Optional, Tuple, Union
+from typing import Any, Dict, Iterator, List, Mapping, MutableMapping, NamedTuple, Optional, Tuple, Union
 
 from core.models.duration import bp_to_ratio, us_to_days, us_to_hours
 from core.models.enums import SKILL_LEVEL_RANKS, RetentionReason
@@ -29,8 +29,10 @@ from core.models.resource_capabilities import (
     machine_type_index,
     supports_source,
 )
+from core.models.resource_identity import resource_display_label
 from core.models.workbench_preflight import default_hold_window, window_text
 from core.services.personnel.operator_qualification import OperatorQualificationService
+from core.services.workbench.facts.export_cells import local_time_text
 from core.shared.local_datetime import LocalWindow, row_interval
 from core.shared.pagination import page_dict
 from core.shared.strict_json import canonical_json
@@ -47,7 +49,7 @@ _CATEGORIES = (
     ("calendar_downtime", "有效日历与停机"),
     ("resource_qualifications", "资源与人员资格"),
     ("execution_baseline", "报工与正式原安排"),
-    ("freeze", "不重排窗口与成员"),
+    ("freeze", "不重排时段与工序"),
 )
 _CONFIG_KEYS = (
     "sort_strategy",
@@ -83,8 +85,16 @@ _PUBLIC_FIELDS = {
 }
 
 
-def _reason(code="not_recorded", message="原保存资料缺少这一项，条件未知。"):
+def _reason(code="not_recorded", message="当时未保存这项资料，条件待确认。"):
     return {"code": code, "message": message}
+
+
+def _operation_label(row: Mapping[str, Any]) -> str:
+    return f"{row['op_code']} · {row['op_type_name']}"
+
+
+def _op_label(source: ConditionSource, ref: str) -> str:
+    return _operation_label(source.execution_operations[ref])
 
 
 def _is_known(value, *, nullable: bool, present: bool) -> bool:
@@ -201,6 +211,7 @@ class _Projection:
             "present": False,
             "state": "known" if known else "unknown",
             "value": None,
+            "display_value": None,
             "source": source,
             "reason": None if known else reason or _reason(),
         }
@@ -260,16 +271,24 @@ def _state(counts):
     return "different" if counts["different"] else "unknown" if counts["unknown"] else "equal"
 
 
-def _materialize_cell(projection: _Projection, row_tuple, field, fallback_family, public_value):
+def _materialize_cell(projection: _Projection, row_tuple, category, entity, field, fallback_family, public_value):
     if row_tuple is None:
         return projection.absent(fallback_family)
     known, clean_value, present, _family, _label, path, origin, reason, dot_field = row_tuple
     full_path = f"{path}.{field}" if dot_field else path
     value = clean_value if public_value is None or clean_value is None else public_value(clean_value)
+    display_value = (
+        projection.source.display_value(
+            category=category, entity=entity, field=field, value=value, origin=origin, path=path
+        )
+        if known and present and value is not None
+        else None
+    )
     return {
         "present": present,
         "state": "known" if known else "unknown",
         "value": value,
+        "display_value": display_value,
         "source": projection.source.source(full_path, origin),
         "reason": None if known else reason or _reason(),
     }
@@ -291,8 +310,8 @@ def _materialize_row(before: _Projection, after: _Projection, key, state, paired
         "entity": {"key": entity, "label": label},
         "field": public_field,
         "state": state,
-        "before": _materialize_cell(before, left, field, family, public_value),
-        "after": _materialize_cell(after, right, field, family, public_value),
+        "before": _materialize_cell(before, left, category, entity, field, family, public_value),
+        "after": _materialize_cell(after, right, category, entity, field, family, public_value),
     }
 
 
@@ -531,7 +550,7 @@ def _scope(projection: _ConditionProjection):
         projection.add(
             "scope",
             ref,
-            row["op_code"],
+            _operation_label(row),
             "operation_member",
             True,
             "operations." + ref,
@@ -589,7 +608,7 @@ def _work(projection: _ConditionProjection, batches, operations):
         pinned, pin_path = batch_pins[ref]
         projection.add("batch", ref, row["batch_id"], "pinned", pinned, pin_path, "batch_pins")
     for ref, row in operations.items():
-        label, path = row["op_code"], "operations." + ref
+        label, path = _operation_label(row), "operations." + ref
         projection.fields(
             "requirements",
             ref,
@@ -727,7 +746,7 @@ def _outsourcing(projection: _ConditionProjection, operations):
     for key, ref in external.items():
         index = positions[key]
         row, path = contexts[index], context_path + "[" + str(index) + "]"
-        label = operations[ref]["op_code"]
+        label = _operation_label(operations[ref])
         for field in ("part_no", "sequence", "start_sequence", "end_sequence", "merge_mode", "total_us", "group_ref"):
             projection.add(
                 category,
@@ -776,7 +795,7 @@ def _outsourcing(projection: _ConditionProjection, operations):
             projection.fields(
                 category,
                 _ref_key(ref, row["supplier_id"]),
-                row["name"],
+                resource_display_label(row["supplier_id"], row["name"]),
                 row,
                 ("status", "default_ext_us"),
                 "tables.Suppliers[" + str(index) + "]",
@@ -806,12 +825,13 @@ def _resources(projection: _ConditionProjection, operations):
         projection.add(
             category,
             _ref_key(ref, key),
-            row["name"] if row is not None else key,
+            resource_display_label(key, row["name"]) if row is not None else key,
             "internal_work_type_eligible",
             eligible,
             "tables.OpTypes",
             "OpTypes",
         )
+    machine_index = {row["machine_id"]: row for row in machines}
     machine_types = machine_type_index(machines, capabilities)
     relevant_machines = {
         row["machine_id"]
@@ -847,7 +867,7 @@ def _resources(projection: _ConditionProjection, operations):
                 continue
             ref, label, path = (
                 _reference(source, kind, saved_id),
-                row["name"],
+                resource_display_label(saved_id, row["name"]),
                 "tables." + ("Machines" if kind == "machine" else "Operators") + "[" + str(index) + "]",
             )
             entity = _ref_key(ref, kind + ":" + saved_id)
@@ -866,10 +886,11 @@ def _resources(projection: _ConditionProjection, operations):
             if kind == "machine":
                 for key in sorted(machine_types[saved_id] & supported):
                     type_ref = _reference(source, "op_type", key)
+                    type_label = resource_display_label(key, type_rows[key]["name"])
                     projection.add(
                         category,
                         entity + ":type:" + _ref_key(type_ref, key),
-                        label,
+                        f"{label} / {type_label}",
                         "work_type_ref",
                         type_ref,
                         "tables.MachineOpTypes",
@@ -879,11 +900,12 @@ def _resources(projection: _ConditionProjection, operations):
                 # Legacy authorization and declared skills can permit the same work. Compare that permission, rather than registration mode.
                 for key in sorted(supported):
                     type_ref = _reference(source, "op_type", key)
+                    type_label = resource_display_label(key, type_rows[key]["name"])
                     eligible = has_work_type_qualification(qualifications[saved_id], key)
                     projection.add(
                         category,
                         entity + ":skill:" + _ref_key(type_ref, key),
-                        label,
+                        f"{label} / {type_label}",
                         "work_type_eligible",
                         eligible,
                         "tables",
@@ -897,10 +919,13 @@ def _resources(projection: _ConditionProjection, operations):
         )
         entity = _ref_key(machine, row["machine_id"]) + ":operator:" + _ref_key(operator, row["operator_id"])
         path = "tables.OperatorMachine[" + str(index) + "]"
+        operator_label = resource_display_label(row["operator_id"], operator_index[row["operator_id"]]["name"])
+        machine_label = resource_display_label(row["machine_id"], machine_index[row["machine_id"]]["name"])
+        pair_label = f"{operator_label} / {machine_label}"
         projection.add(
             category,
             entity,
-            row["operator_id"] + " / " + row["machine_id"],
+            pair_label,
             "authorization",
             True,
             path,
@@ -910,7 +935,7 @@ def _resources(projection: _ConditionProjection, operations):
             projection.add(
                 category,
                 entity,
-                row["operator_id"],
+                pair_label,
                 field,
                 value,
                 path + "." + ("skill_level" if field == "skill_rank" else field),
@@ -928,7 +953,7 @@ def _calendar(projection: _ConditionProjection, resources, known, window: Option
         "calendar_resources",
         "tables.WorkCalendar",
         known and not missing_window,
-        reason=_reason("history_window_start_missing", "统计时间尚未确定，请选择记录后核对资源日历。")
+        reason=_reason("history_window_start_missing", "统计时段尚未确认，请选择记录后核对班表。")
         if missing_window
         else None,
     )
@@ -939,7 +964,7 @@ def _calendar(projection: _ConditionProjection, resources, known, window: Option
         for day in calendar["days"]:
             entity = ref + ":day:" + day["date"]
             available = day["state"] == "available"
-            reason = _reason("calendar_unknown", "原保存日历缺少或无法解释该资源当日有效窗口。")
+            reason = _reason("calendar_unknown", "当时未保存该设备或人员当日的可用班表。")
             projection.declare(category, "windows:" + entity, "tables", available, reason=reason)
             projection.add(
                 category,
@@ -968,17 +993,29 @@ def _calendar(projection: _ConditionProjection, resources, known, window: Option
             for row in windows:
                 wired_row = {**row, "start": row["start"].isoformat(), "end": row["end"].isoformat()}
                 key = entity + ":window:" + wired_row["start"] + ":" + wired_row["end"]
+                window_label = (
+                    f"{label} · 工作时段 · {local_time_text(wired_row['start'])} 至 {local_time_text(wired_row['end'])}"
+                )
                 for field in ("start", "end", "efficiency_bp", "allow_normal", "allow_urgent"):
-                    projection.add(category, key, label, field, wired_row[field], "tables", "windows:" + entity)
+                    projection.add(category, key, window_label, field, wired_row[field], "tables", "windows:" + entity)
             if not available:
                 # Downtime is projected on known days only.
                 continue
             for row in day["downtime_windows"]:
                 wired_row = {"start": row["start"].isoformat(), "end": row["end"].isoformat()}
                 key = entity + ":downtime:" + wired_row["start"] + ":" + wired_row["end"]
+                downtime_label = (
+                    f"{label} · 停机时段 · {local_time_text(wired_row['start'])} 至 {local_time_text(wired_row['end'])}"
+                )
                 for field in ("start", "end"):
                     projection.add(
-                        category, key, label, field, wired_row[field], "tables.MachineDowntimes", "windows:" + entity
+                        category,
+                        key,
+                        downtime_label,
+                        field,
+                        wired_row[field],
+                        "tables.MachineDowntimes",
+                        "windows:" + entity,
                     )
 
 
@@ -1010,7 +1047,7 @@ def _outside_facts(projection: _ConditionProjection, refs, consulted_actual_keys
         projection.fact(
             "execution_baseline",
             report.operation_ref + ":outside_actual",
-            report.operation_ref,
+            _op_label(projection.source, report.operation_ref),
             report.values,
             report.paths,
             report.report_ref,
@@ -1051,11 +1088,11 @@ def _outside_work(projection: _ConditionProjection, outside, refs):
     """Outside work in progress on a selected resource: its state, open pause and the selected resources it holds."""
     category, paths = "execution_baseline", projection.source.execution_paths
     for ref, row in outside.items():
-        path = paths[ref]
+        path, label = paths[ref], _op_label(projection.source, ref)
         projection.fields(
             category,
             ref,
-            ref,
+            label,
             row,
             ("first_actual_start", "execution_state", "finish_estimate"),
             path,
@@ -1063,7 +1100,7 @@ def _outside_work(projection: _ConditionProjection, outside, refs):
             origin="execution",
             nullable=("first_actual_start", "finish_estimate"),
         )
-        _add_open_pause(projection, category, ref, ref, row, path)
+        _add_open_pause(projection, category, ref, label, row, path)
         for kind in ("machine", "operator"):
             for resource_ref in sorted(
                 {
@@ -1075,7 +1112,7 @@ def _outside_work(projection: _ConditionProjection, outside, refs):
                 projection.add(
                     category,
                     ref + ":actual:" + resource_ref,
-                    ref,
+                    label,
                     "actual_" + kind + "_ref",
                     resource_ref,
                     path,
@@ -1097,7 +1134,7 @@ def _selected_execution(projection: _ConditionProjection, selected, operations):
         "effective_processing_hours",
     )
     for ref, row in selected.items():
-        path, label = paths[ref], operations[ref]["op_code"]
+        path, label = paths[ref], _operation_label(operations[ref])
         projection.fields(
             category,
             ref,
@@ -1146,9 +1183,17 @@ def _formal_arrangements(projection: _ConditionProjection, selected, outside, op
         start, end = row_interval(row)
         if ref in outside:
             duration = (end - start).total_seconds() / 3600
-            projection.add(category, entity, ref, "reserved_wall_hours", duration, path, "formal_arrangements")
+            projection.add(
+                category,
+                entity,
+                _op_label(projection.source, ref),
+                "reserved_wall_hours",
+                duration,
+                path,
+                "formal_arrangements",
+            )
             continue
-        label = operations[ref]["op_code"]
+        label = _operation_label(operations[ref])
         for field, value in (("start_time", start), ("end_time", end)):
             projection.add(
                 category, entity, label, field, value.isoformat(), path, "formal_arrangements", dot_field=True
@@ -1157,7 +1202,7 @@ def _formal_arrangements(projection: _ConditionProjection, selected, outside, op
             _ref_field(projection, category, entity, label, row, field, kind, path, "formal_arrangements")
 
 
-def _freeze(projection: _ConditionProjection, operations):
+def _freeze(projection: _ConditionProjection):
     source, category = projection.source, "freeze"
     if source.kind == "trial":
         # 保存方案记下保存时实际生效的不重排时段（archive_freeze_policy）与它保留的成员（没有时段就没有成员），都已知。
@@ -1199,7 +1244,7 @@ def _freeze(projection: _ConditionProjection, operations):
         projection.add(
             category,
             ref,
-            operations[ref]["op_code"] if ref in operations else ref,
+            _op_label(source, ref),
             "frozen_member",
             True,
             member_path,
@@ -1229,7 +1274,7 @@ def _project_production_conditions(projection: _ConditionProjection):
     _materials(projection, batches, operations)
     resources, known = _resources(projection, operations)
     _execution(projection, operations, resources)
-    _freeze(projection, operations)
+    _freeze(projection)
     return resources, known
 
 
@@ -1244,8 +1289,9 @@ def _objective_not_recorded(location):
         "present": False,
         "state": "unknown",
         "value": None,
+        "display_value": None,
         "source": location,
-        "reason": _reason("objective_basis_not_recorded", "原记录缺少适用于该候选的目标名称或实际评分字段顺序。"),
+        "reason": _reason("objective_basis_not_recorded", "当时未记录该方案的优化目标或评分规则。"),
     }
 
 
@@ -1272,6 +1318,7 @@ def saved_objective(packet):
         "present": True,
         "state": "known",
         "value": {"name": name, "field_order": selection["objective_field_order"][name]},
+        "display_value": None,
         "source": {"kind": packet.kind, "ref": packet.ref, "path": "receipt.selection"},
         "reason": None,
     }
@@ -1286,7 +1333,7 @@ def _run_options(projection: _Projection, packet):
             projection.add(
                 "algorithm",
                 "run_options",
-                "本次保存的优化策略和搜索深度",
+                "排产目标与搜索深度",
                 key,
                 None,
                 None,
@@ -1298,7 +1345,7 @@ def _run_options(projection: _Projection, packet):
         projection.add(
             "algorithm",
             "run_options",
-            "本次保存的优化策略和搜索深度",
+            "排产目标与搜索深度",
             key,
             value,
             "receipt.selection." + key,
@@ -1310,7 +1357,7 @@ def _run_options(projection: _Projection, packet):
     projection.add(
         "algorithm",
         "run_options",
-        "本次保存的优化策略和搜索深度",
+        "排产目标与搜索深度",
         "search_depth_tier",
         settings["search_depth_tier"] if recorded else None,
         "search_depth_tier" if recorded else None,
@@ -1332,7 +1379,7 @@ def _experiments(source, packet):
     for key in _CONFIG_KEYS:
         if key in cfg:
             value, path = cfg[key]
-            projection.add("algorithm", "archived_settings", "原保存算法设置", key, value, path, "archived_settings")
+            projection.add("algorithm", "archived_settings", "排产算法设置", key, value, path, "archived_settings")
     _run_options(projection, packet)
     # A trial and a run without a saved result have no chosen candidate.
     artifact = source.artifact
@@ -1353,7 +1400,7 @@ def _experiments(source, packet):
                 projection.add(
                     "algorithm",
                     "used_params",
-                    "实际策略参数",
+                    "排产规则参数",
                     key,
                     value,
                     "candidate.artifact.used_params." + key,
@@ -1531,7 +1578,7 @@ def extract_entry_condition_digests(packet: Union[RunPacket, TrialPacket], windo
 def compare_history_configurations(before, after):
     before_configurations, previous = ensure_history_configurations(before)
     after_configurations, current = ensure_history_configurations(after)
-    configurations = _compare(before_configurations, after_configurations, (("algorithm", "算法实验设置"),))
+    configurations = _compare(before_configurations, after_configurations, (("algorithm", "排产算法设置"),))
     objective_state = objective_comparison_state(previous, current)
     objective = {
         "category": "algorithm",

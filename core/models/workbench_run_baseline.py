@@ -56,18 +56,6 @@ def resource_identity_token(side, kind) -> str:
     return ",".join(resource_identity(side, kind))
 
 
-def occupied_resource_text(side, kind, field) -> Optional[str]:
-    """One export cell: ``field`` (ref or label) of ``occupied_resources`` in order, joined; empty for an unarranged
-    side or one without such a resource. Every occupied resource holds both (``resource_identity``), its label the
-    name its source recorded at that time."""
-    if side is None:
-        return None
-    resources = occupied_resources(side, kind)
-    if not resources:
-        return None
-    return "、".join(resource[field] for resource in resources)
-
-
 def _resource_change(before, after, kind) -> bool:
     return resource_identity(before, kind) != resource_identity(after, kind)
 

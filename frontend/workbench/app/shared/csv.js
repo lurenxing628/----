@@ -6,11 +6,18 @@ const NUMERIC_TEXT = /^[+-]?(?:\p{Nd}+(?:\.\p{Nd}*)?|\.\p{Nd}+)(?:[eE][+-]?\p{Nd
 // 公式前缀：去掉开头空白后以 = + - @ 开头，或首字符是制表、回车、换行（与后端 sanitize_export_cell 相同）。
 const FORMULA_PREFIX = /^(?:\s*[=+@-]|[\t\r\n])/;
 
-// 一个 CSV 格：空值写空；数按数写；文本凡是数字样式或公式前缀一律加一撇，其余原样；文本格一律加双引号。
+// 一个 CSV 格：空值写空；数按数写；文本凡是以单撇开头、数字样式或公式前缀一律加一撇，其余原样；文本格一律加双引号。
 function csvCell(value) {
   if (typeof value === 'number') return String(value);
   const text = String(value == null ? '' : value);
-  return '"' + (NUMERIC_TEXT.test(text) || FORMULA_PREFIX.test(text) ? "'" + text : text).replace(/"/g, '""') + '"';
+  return (
+    '"' +
+    (NUMERIC_TEXT.test(text) || FORMULA_PREFIX.test(text) || text.startsWith("'") ? "'" + text : text).replace(
+      /"/g,
+      '""',
+    ) +
+    '"'
+  );
 }
 
 // 工厂本地时刻写成 YYYY-MM-DD HH:MM:SS：把日期与时刻之间的 T 换成空格，秒与小数秒按已存原样保留；没有时刻的格子保持空。

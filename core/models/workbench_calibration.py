@@ -16,7 +16,7 @@ MAX_TEMPLATES = 10000
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_EXPORT_BYTES = 16 * 1024 * 1024
 # 完整导出超过 MAX_EXPORT_BYTES 时，读取上限和编码上限给出同一句拒绝。
-EXPORT_TOO_LARGE_MESSAGE = "完整导出超过 16 MB，请缩小范围后重试；系统没有截断内容。"
+EXPORT_TOO_LARGE_MESSAGE = "完整导出超过 16 MB，请缩小范围后重试。"
 TABLE_COLUMNS = (
     "part_no",
     "operation_label",

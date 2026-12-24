@@ -85,7 +85,7 @@ function ResourceCalendar({ admittedContext, onOpenFile, rememberEnabled = true,
     if (admittedContext.date) {
       const day = data.days.find((row) => row.date === admittedContext.date);
       if (!day || !day.explicit) {
-        setNavigationError(failure('这一天的单独设置已经不存在了，没有新增，也没有用默认规则代替。'));
+        setNavigationError(failure('这一天的单独设置已不存在。'));
         return;
       }
       setDialog({ mode: 'view', day });
@@ -135,13 +135,6 @@ function ResourceCalendar({ admittedContext, onOpenFile, rememberEnabled = true,
   ];
   return (
     <section className="resource-calendar" aria-label="工作日历">
-      <div className="crumb">
-        <span>产能链</span>
-        <span className="sep">/</span>
-        <span>全局</span>
-        <span className="sep">/</span>
-        <span>工作日历</span>
-      </div>
       <div className="chead wb-page-heading">
         <div>
           <h2>工作日历</h2>

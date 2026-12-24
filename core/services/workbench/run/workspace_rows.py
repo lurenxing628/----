@@ -115,6 +115,7 @@ class WorkspaceEffort(NamedTuple):
     requirement_role: Optional[str]
     external_cycle_days: Optional[float]
     external_group_id: Optional[str]
+    external_group_label: Optional[str]
     external_merge_mode: Optional[str]
     effort_basis: Optional[str]
     execution_quantity_basis: Optional[str]
@@ -138,6 +139,7 @@ class WorkspaceEffort(NamedTuple):
             "requirement_role": self.requirement_role,
             "external_cycle_days": self.external_cycle_days,
             "external_group_id": self.external_group_id,
+            "external_group_label": self.external_group_label,
             "external_merge_mode": self.external_merge_mode,
             "effort_basis": self.effort_basis,
             "execution_quantity_basis": self.execution_quantity_basis,
@@ -543,6 +545,7 @@ class WorkspaceRowInterner:
             requirement_role=self.intern_str(raw["requirement_role"]),
             external_cycle_days=raw["external_cycle_days"],
             external_group_id=self.intern_str(raw["external_group_id"]),
+            external_group_label=self.intern_str(raw["external_group_label"]),
             external_merge_mode=self.intern_str(raw["external_merge_mode"]),
             effort_basis=self.intern_str(raw["effort_basis"]),
             execution_quantity_basis=self.intern_str(raw["execution_quantity_basis"]),

@@ -3,7 +3,7 @@ import SystemRestoreStatus from './SystemRestoreStatus.js';
 import { object, text, nonempty, failure, checker, commandReceipt } from './shared/contract/kit.js';
 
 const BASE = '/api/workbench/v1/system';
-const actions = { create: '新增备份', delete: '删除所选备份', restore: '恢复所选备份', config: '保存八项维护配置' };
+const actions = { create: '新增备份', delete: '删除所选备份', restore: '恢复所选备份', config: '保存维护配置' };
 const fields = [
   ['auto_backup_enabled', '自动备份', 'backup'],
   ['auto_backup_interval_minutes', '备份检查间隔', 'backup'],
@@ -19,6 +19,7 @@ const fields = [
   group,
   switch: key.endsWith('_enabled'),
   unit: key.endsWith('_days') ? '天' : '分钟',
+  ...(key.endsWith('_enabled') ? {} : { min: 1, max: key.endsWith('_days') ? 365 : 1440 }),
 }));
 const count = (value) => Number.isSafeInteger(value) && value >= 0;
 const INVALID = '读到的维护数据不完整，页面没有改动。请刷新后重试。';
@@ -57,8 +58,10 @@ function normalize(draft) {
     const raw = draft[field.key];
     if (field.switch) values[field.key] = raw;
     else {
-      if (!/^-?\d+$/.test(String(raw)) || !Number.isSafeInteger(Number(raw))) errors[field.key] = '请输入整数。';
-      values[field.key] = Number(raw);
+      const num = Number(raw);
+      if (!/^-?\d+$/.test(String(raw)) || !Number.isSafeInteger(num) || num < field.min || num > field.max)
+        errors[field.key] = '请输入 ' + field.min + '～' + field.max + ' 之间的整数（单位：' + field.unit + '）。';
+      values[field.key] = num;
     }
   });
   return { values, errors, valid: !Object.keys(errors).length };
@@ -143,7 +146,7 @@ async function host() {
     return SystemRestoreStatus.host(await T.read(BASE + '/restore-host', {}, { timeout: TIMEOUT, raw: true }));
   } catch (problem) {
     if (problem.status === 404)
-      throw failure('维护状态接口未注册，请检查服务启动配置。', { code: problem.code, status: problem.status });
+      throw failure('维护状态功能未启用，请检查软件启动配置。', { code: problem.code, status: problem.status });
     throw problem;
   }
 }

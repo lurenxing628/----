@@ -29,7 +29,7 @@ from core.services.workbench.batch.facts import BatchFacts
 from core.services.workbench.batch.materials import WorkbenchBatchMaterialService
 from core.services.workbench.batch.scope import BatchFactScope
 from core.services.workbench.facts.system_journal import system_journal_directory
-from core.services.workbench.plan.export import CSV_HEADERS as PLAN_CSV_HEADERS
+from core.services.workbench.plan.export import export_headers as plan_export_headers
 from core.services.workbench.plan.export import write_plan_export
 from core.services.workbench.plan.queries import WorkbenchPlanQueryService
 from core.services.workbench.run.candidate_export import CSV_HEADERS as CANDIDATE_CSV_HEADERS
@@ -232,7 +232,6 @@ def test_preflight_rejects_unpadded_due_date_and_tracks_held_arrangements(diag_c
 
 def test_delay_diagnosis_carriers_exports_and_deferred_snapshot_isolation(diag_case):
     case = diag_case
-    assert PLAN_CSV_HEADERS[-4:] == DELAY_DIAGNOSIS_EXPORT_HEADERS
     assert CANDIDATE_CSV_HEADERS[-4:] == DELAY_DIAGNOSIS_EXPORT_HEADERS
     assert DECISION_BATCH_HEADERS[-4:] == DELAY_DIAGNOSIS_EXPORT_HEADERS
 
@@ -260,20 +259,38 @@ def test_delay_diagnosis_carriers_exports_and_deferred_snapshot_isolation(diag_c
     base, _ = build_candidate_workspace_base(source, candidate_dto=cand_dto)
     cand_ws = project_candidate_workspace_from_base(base, RunCandidateReadScope(cand_ref))
     cand_by_ref = {row["batch_ref"]: row for row in cand_ws["delivery_risks"]["items"]}
-    _assert_public_diagnosis(
-        cand_by_ref[b1_ref]["delay_diagnosis"], expected_kind="planned_overdue", expected_basis="run_admission"
-    )
+    b1_cand_diag = cand_by_ref[b1_ref]["delay_diagnosis"]
+    _assert_public_diagnosis(b1_cand_diag, expected_kind="planned_overdue", expected_basis="run_admission")
     assert cand_by_ref[b2_ref]["delay_diagnosis"] is None
     assert cand_by_ref[b3_ref]["completion_state"] == "deferred"
 
     snap = {"snapshot_ref": "s" * 32, "as_of": "2026-09-09T08:00:00"}
     cand_csv = write_run_candidate_export(cand_ws, snap, "csv")
-    cand_rows = list(csv.DictReader(io.StringIO(cand_csv.content.decode("utf-8-sig"))))
+    cand_reader_csv = csv.DictReader(io.StringIO(cand_csv.content.decode("utf-8-sig")))
+    assert tuple(cand_reader_csv.fieldnames or ())[-4:] == DELAY_DIAGNOSIS_EXPORT_HEADERS
+    cand_rows = list(cand_reader_csv)
     assert len(cand_rows) >= 2
+    b1_cand_rows = [row for row in cand_rows if row["批次号"] == "B1"]
+    b2_cand_rows = [row for row in cand_rows if row["批次号"] == "B2"]
+    assert b1_cand_rows and b2_cand_rows
+    assert b1_cand_rows[0]["超期概况"] == b1_cand_diag["summary"]
+    assert b1_cand_rows[0]["已确认情况与可能线索"] == b1_cand_diag["explanation"]
+    assert b1_cand_rows[0]["建议先核对"] == b1_cand_diag["suggestion"]
+    assert all(row["超期概况"] == "" for row in b2_cand_rows)
+    assert b1_cand_rows[0]["设备名称"] == "M1 · Original lathe"
+    assert b1_cand_rows[0]["人员名称"] == "O1 · Original operator"
+
     cand_xlsx = write_run_candidate_export(cand_ws, snap, "xlsx")
     wb = load_workbook(io.BytesIO(cand_xlsx.content), read_only=True, data_only=True)
     try:
-        assert len(wb.sheetnames) >= 2
+        assert "批次超期核对" in wb.sheetnames
+        diag_sheet_rows = list(wb["批次超期核对"].iter_rows(values_only=True))
+        diag_headers = diag_sheet_rows[0]
+        assert tuple(diag_headers)[-4:] == DELAY_DIAGNOSIS_EXPORT_HEADERS
+        diag_by_batch = {row[0]: dict(zip(diag_headers, row)) for row in diag_sheet_rows[1:]}
+        assert diag_by_batch["B1"]["超期概况"] == b1_cand_diag["summary"]
+        assert diag_by_batch["B2"]["超期概况"] in ("", None)
+        assert diag_by_batch["B3"]["工序安排"] == "因缺料暂未安排"
     finally:
         wb.close()
 
@@ -306,15 +323,24 @@ def test_delay_diagnosis_carriers_exports_and_deferred_snapshot_isolation(diag_c
     with plan_svc.read_snapshot() as rscope:
         plan_load = plan_svc.workspace(rscope, PlanReadScope(v1["plan_ref"]))
     plan_ws = plan_load.project()
+    assert plan_export_headers(plan_ws, include_diagnosis=True)[-4:] == DELAY_DIAGNOSIS_EXPORT_HEADERS
     plan_by_ref = {row["batch_ref"]: row for row in plan_ws["projections"]["delivery_risks"]["items"]}
-    _assert_public_diagnosis(
-        plan_by_ref[b1_ref]["delay_diagnosis"], expected_kind="planned_overdue", expected_basis="official_archive"
-    )
+    b1_plan_diag = plan_by_ref[b1_ref]["delay_diagnosis"]
+    _assert_public_diagnosis(b1_plan_diag, expected_kind="planned_overdue", expected_basis="official_archive")
     assert plan_by_ref[b2_ref]["delay_diagnosis"] is None
     assert plan_by_ref[b3_ref]["completion_state"] == "deferred"
 
     plan_csv = write_plan_export(plan_ws, snap, "csv")
-    assert len(list(csv.DictReader(io.StringIO(plan_csv.content.decode("utf-8-sig"))))) >= 2
+    plan_reader_csv = csv.DictReader(io.StringIO(plan_csv.content.decode("utf-8-sig")))
+    assert tuple(plan_reader_csv.fieldnames or ()) == plan_export_headers(plan_ws, include_diagnosis=True)
+    plan_rows = list(plan_reader_csv)
+    b1_plan_rows = [row for row in plan_rows if row["批次编号"] == "B1"]
+    b2_plan_rows = [row for row in plan_rows if row["批次编号"] == "B2"]
+    assert b1_plan_rows and b2_plan_rows
+    assert b1_plan_rows[0]["超期概况"] == b1_plan_diag["summary"]
+    assert b1_plan_rows[0]["已确认情况与可能线索"] == b1_plan_diag["explanation"]
+    assert b1_plan_rows[0]["建议先核对"] == b1_plan_diag["suggestion"]
+    assert all(row["超期概况"] == "" for row in b2_plan_rows)
 
     # 报表路由返回超期诊断
     rep_app = Flask("suite-a-diag-reports")

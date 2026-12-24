@@ -176,7 +176,7 @@ function CandidateTable({ data, selectedRef, referenceRef, comparisonMode, onSel
           <p className="rd-strategy-reason">{insertOnly.reason}</p>
           {insertOnly.conflicts.length > 0 && (
             <details className="rd-card-disclosure">
-              <summary>{'共 ' + countText(insertOnly.conflicts.length) + ' 道底盘工序原安排冲突'}</summary>
+              <summary>{'共 ' + countText(insertOnly.conflicts.length) + ' 道原正式计划工序原安排冲突'}</summary>
               <ul className="rd-strategy-conflicts" aria-label="原计划不动冲突工序">
                 {insertOnly.conflicts.map((item) => (
                   <li key={item.operation_ref} data-insert-only-conflict={item.operation_ref}>
@@ -280,7 +280,7 @@ function CandidateTable({ data, selectedRef, referenceRef, comparisonMode, onSel
                       ? '已知超期'
                       : definition.key === 'weighted_tardiness_hours'
                         ? '已知加权拖期'
-                        : '已知拖期'
+                        : '已知总拖期'
                     : definition.label;
                   const value = known ? metric.known_subtotal : metric.value;
                   return (
@@ -429,7 +429,7 @@ function Details({ data, selectedRef }) {
     <section aria-label="全部候选详细指标比较" className="rd-details">
       <div className="rc-heading">
         <h3>详细比较</h3>
-        <span className="rc-muted">差值 = 各方案 − 对照方案</span>
+        <span className="rc-muted">差值 = 各方案 − 对比基准</span>
       </div>
       <div className="rc-table wb-table-frame" data-sticky-head data-sticky-actions>
         <table className="wb-table rd-metric-table" aria-label="全部候选核心指标比较">
@@ -590,7 +590,7 @@ function DifferenceSummary({ data, busy }) {
       : WorkbenchFormat.signedDelta(item.value, { digits: item.precision, trim: true, compact: true });
   const sharedReasons = [...new Set(summary.items.map((item) => item.reason && item.reason.message).filter(Boolean))];
   return (
-    <div className="rd-difference-summary" aria-label="当前方案相对固定对照的三项变化" aria-busy={busy || undefined}>
+    <div className="rd-difference-summary" aria-label="所选方案相对对比基准的三项变化" aria-busy={busy || undefined}>
       {summary.items.map((item) => {
         const mainText = numeric(item);
         const directionText = deltaDirectionText(item);
@@ -608,18 +608,18 @@ function DifferenceSummary({ data, busy }) {
               <summary>数值与范围</summary>
               <small>{WorkbenchTerms.metric_scopes[item.scope]}</small>
               <small>
-                固定对照{' '}
+                对比基准{' '}
                 {item.reference_value === null
                   ? sideMissing(item.reference_coverage.state)
                   : formatMetricValue(item.reference_value, item)}{' '}
-                → 当前查看{' '}
+                → 所选方案{' '}
                 {item.selected_value === null
                   ? sideMissing(item.selected_coverage.state)
                   : formatMetricValue(item.selected_value, item)}
               </small>
               {[
-                ['reference_coverage', '固定对照'],
-                ['selected_coverage', '当前查看'],
+                ['reference_coverage', '对比基准'],
+                ['selected_coverage', '所选方案'],
               ].map(([key, label]) => (
                 <small key={key}>
                   {label}：已知 {countText(item[key].known_count)} / {countText(item[key].total_count)}；待确认{' '}
@@ -1312,8 +1312,8 @@ function Workspace({
     }
   }
   const windowRange = data && WorkbenchFormat.rangeParts(data.scope.range_start, data.scope.range_end);
-  const windowTitle =
-    windowRange && '统计时间：开始（包含）' + windowRange.startExact + '，结束（不含）' + windowRange.endExact;
+  const windowTitle = windowRange && '统计时间：' + windowRange.startExact + ' 至 ' + windowRange.endExact;
+  const runRange = data && WorkbenchFormat.rangeParts(data.run.accepted_at, data.run.finished_at);
   const primaryTab = panelTab(tab);
   const sameCandidate =
     data &&
@@ -1484,7 +1484,7 @@ function Workspace({
           return (
             <div className="rc-notice" role="status" data-decision-pin-pending>
               <span>
-                上次「{pending.meta.batchId} {label}」提交结果尚未确认，请按上次提交重试核对。
+                上次「{pending.meta.batchId} {label}」尚未收到结果，请点「重试并核对结果」（不会重复执行）。
               </span>
               <Button
                 icon="refresh-cw"
@@ -1493,7 +1493,7 @@ function Workspace({
                 disabled={pinBusy}
                 onClick={replayPin}
               >
-                重试核对上次结果
+                重试并核对结果
               </Button>
               <Button icon="x" data-decision-pin-abandon disabled={pinBusy} onClick={abandonPin}>
                 放弃本次重试
@@ -1535,7 +1535,7 @@ function Workspace({
           {rangeOpen && tab !== 'resources' && (
             <form className="rc-range" onSubmit={applyRange}>
               <label>
-                开始（包含）
+                开始
                 <input
                   type="text"
                   data-picker-type="factory-local"
@@ -1546,7 +1546,7 @@ function Workspace({
                 />
               </label>
               <label>
-                结束（不含）
+                结束
                 <input
                   type="text"
                   data-picker-type="factory-local"
@@ -1608,9 +1608,9 @@ function Workspace({
               </div>
             )}
             <label className="rd-reference-choice" ref={referenceChoice}>
-              对照方案
+              对比基准
               <select
-                aria-label="候选比较基准"
+                aria-label="候选对比基准"
                 disabled={pinLocked}
                 value={
                   intendedComparisonMode === 'admission_official'
@@ -1630,7 +1630,7 @@ function Workspace({
                 }
               >
                 {intendedComparisonMode === 'candidates' && !intendedReferenceRef && data.candidates.length > 0 && (
-                  <option value="">请选择对照方案</option>
+                  <option value="">请选择对比基准</option>
                 )}
                 {data.candidates.length === 0 && <option value="candidates">同次候选</option>}
                 {data.candidates.map((row) => (
@@ -1821,7 +1821,7 @@ function Workspace({
                           enabled={tab === panel}
                         />
                       ) : (
-                        <p className="rc-empty">选择当前方案查看工序安排。</p>
+                        <p className="rc-empty">请选择方案查看工序安排。</p>
                       )
                     ) : panel === 'differences' && subjectSwitching ? null : selected ? (
                       panel === 'resources' ? (
@@ -1943,21 +1943,21 @@ function Workspace({
             <dl className="rc-meta">
               <div>
                 <dt>开始计算</dt>
-                <dd>{M.timeLabel(data.run.accepted_at)}</dd>
+                <dd>
+                  <time title={runRange.startExact}>{runRange.startText}</time>
+                </dd>
               </div>
               <div>
                 <dt>计算结束</dt>
-                <dd>{M.timeLabel(data.run.finished_at)}</dd>
+                <dd>
+                  <time title={runRange.endExact}>{runRange.endText}</time>
+                </dd>
               </div>
               <div>
                 <dt>候选搜索</dt>
                 <dd>
                   <RunCoverage data={data} />
                 </dd>
-              </div>
-              <div>
-                <dt>资料依据</dt>
-                <dd>排产时选中的批次和工序、保存的候选安排与推荐原因</dd>
               </div>
               {liveData && (
                 <div>
@@ -1968,15 +1968,15 @@ function Workspace({
               {read.result && (
                 <div>
                   <dt>本次刷新时间</dt>
-                  <dd>{WorkbenchFormat.dateTime(read.result.meta.as_of, { seconds: true, fractions: true })}</dd>
+                  <dd>{WorkbenchFormat.dateTime(read.result.meta.as_of, { seconds: true })}</dd>
                 </div>
               )}
             </dl>
             <WorkbenchReference
               entries={{
                 排产记录: runRef,
-                当前查看候选: liveData ? liveData.scope.selected_candidate_ref : null,
-                比较基准: liveData ? liveData.scope.reference.candidate_ref : null,
+                所选方案: liveData ? liveData.scope.selected_candidate_ref : null,
+                对比基准: liveData ? liveData.scope.reference.candidate_ref : null,
               }}
             />
           </details>

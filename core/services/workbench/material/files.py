@@ -2,7 +2,7 @@
 
 preview_import(content: bytes, *, file_format, mode) returns a
 MaterialPreview. The upload route admits csv|xlsx and mode=upsert. Blank
-cells/columns are omitted, \\N clears only nullable fields. Headers and
+cells/columns are omitted, 清除 clears only nullable fields. Headers and
 escaping are documented in material_file_codec.
 created_at is exported for reference and is never part of imported changes.
 
@@ -79,7 +79,7 @@ class WorkbenchMaterialFileService:
     def _prepare_import(self, prepared):
         request = prepared.request()
         source, notices = prepared.parsed()
-        # 编号列在读文件时已转成文字；没有编号（留空、\N 或这一格已报错）的行不参与查库。
+        # 编号列在读文件时已转成文字；没有编号（留空或这一格已报错）的行不参与查库。
         codes = set()
         for item in source:
             code = item["values"].get("business_code")
@@ -184,6 +184,8 @@ class WorkbenchMaterialFileService:
         row["result"] = "update" if diff else "unchanged"
         _, capabilities, _ = material_action_policy(raw["requirement_count"])
         row["requires_confirmation"] = bool(diff and not capabilities["material.delete"])
+        if row["requires_confirmation"]:
+            row["notes"].append("该物料已被批次用料使用，修改后会影响齐套核算，请核对后确认导入。")
         return PreparedMaterialChange("update", identity, identity.entity_key, diff)
 
     def confirm_import(self, preview):

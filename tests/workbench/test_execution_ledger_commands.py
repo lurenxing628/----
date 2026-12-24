@@ -898,8 +898,8 @@ def test_report_analytics_and_exports_mark_external_hours_not_applicable_and_dis
     )
     assert len(deliv_csv) == 1
     assert (
-        deliv_csv[0]["有效加工工时（小时）"],
-        deliv_csv[0]["已知加工工时小计（小时）"],
+        deliv_csv[0]["有效工时（小时）"],
+        deliv_csv[0]["已知工时小计（小时）"],
         deliv_csv[0]["工时未知记录"],
     ) == ("不适用", "不适用", "0")
 
@@ -907,12 +907,12 @@ def test_report_analytics_and_exports_mark_external_hours_not_applicable_and_dis
         BytesIO(download("delivery", "xlsx", ext_delivery_resp["meta"]["snapshot_ref"], query="Plating"))
     )
     summary_map = {row[0]: row[1] for row in deliv_wb["范围与计算方式"].iter_rows(values_only=True) if row[0]}
-    assert summary_map["有效加工工时（小时）"] == "不适用"
-    assert summary_map["已知加工工时小计（小时）"] == "不适用"
+    assert summary_map["有效工时（小时）"] == "不适用"
+    assert summary_map["已知工时小计（小时）"] == "不适用"
     assert summary_map["工时未知记录（条）"] == 0
     deliv_headers = [cell.value for cell in deliv_wb["范围全部结果"][1]]
     deliv_row = dict(zip(deliv_headers, [cell.value for cell in deliv_wb["范围全部结果"][2]]))
-    assert (deliv_row["有效加工工时（小时）"], deliv_row["已知加工工时小计（小时）"], deliv_row["工时未知记录"]) == (
+    assert (deliv_row["有效工时（小时）"], deliv_row["已知工时小计（小时）"], deliv_row["工时未知记录"]) == (
         "不适用",
         "不适用",
         0,
@@ -928,7 +928,7 @@ def test_report_analytics_and_exports_mark_external_hours_not_applicable_and_dis
         )
     )
     assert len(rec_csv) == 1
-    assert rec_csv[0]["有效加工工时（小时）"] == "不适用"
+    assert rec_csv[0]["有效工时（小时）"] == "不适用"
     assert "有效加工工时（小时）：不适用" in rec_csv[0]["完整更正记录"]
     assert "有效加工工时（小时）：不适用 → 不适用" in rec_csv[0]["完整更正记录"]
     assert "有效加工工时（小时）：未知" not in rec_csv[0]["完整更正记录"]
@@ -938,7 +938,7 @@ def test_report_analytics_and_exports_mark_external_hours_not_applicable_and_dis
     )
     rec_headers = [cell.value for cell in rec_wb["范围全部结果"][1]]
     rec_row = dict(zip(rec_headers, [cell.value for cell in rec_wb["范围全部结果"][2]]))
-    assert rec_row["有效加工工时（小时）"] == "不适用"
+    assert rec_row["有效工时（小时）"] == "不适用"
     assert "有效加工工时（小时）：不适用" in rec_row["完整更正记录"]
     assert "有效加工工时（小时）：不适用 → 不适用" in rec_row["完整更正记录"]
     assert "有效加工工时（小时）：未知" not in rec_row["完整更正记录"]

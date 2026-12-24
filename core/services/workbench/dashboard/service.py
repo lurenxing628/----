@@ -62,9 +62,9 @@ def navigation(item, *, current=True):
                 "context": {},
                 "enabled": False,
                 "reason": (
-                    "这条安排已经不是当前正式计划里的了，请先核对原记录。"
+                    "这条安排已不在当前正式计划中，请先核对原记录。"
                     if views[0] == "fieldgantt"
-                    else "这条来源这次没有参与评估；系统保留原记录，不会换成编号相同的另一条。"
+                    else "这条记录已不在当前范围内，无法直接定位。"
                 ),
             }
         ]
@@ -201,7 +201,7 @@ class WorkbenchDashboardService:
     def _not_found():
         return WorkbenchCommandRejected(
             "entity_not_found",
-            "这一条不在当前查询范围里，系统不会改去读别的来源。请刷新后重试。",
+            "这条记录已不在当前筛选结果中，请刷新后重试。",
             404,
         )
 
@@ -365,7 +365,7 @@ class WorkbenchDashboardService:
             risk={
                 "active": None,
                 "code": "source_not_currently_evaluated",
-                "message": "原来源当前未评估或已非当前正式，不能认定风险已消除。",
+                "message": "该记录属于旧计划或已不在当前范围，请人工确认风险是否已解除。",
             },
             _guard={"source_revision": None},
         )

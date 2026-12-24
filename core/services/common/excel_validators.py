@@ -71,7 +71,7 @@ def _normalize_batch_date_cell(value: Any, field_label: str) -> Tuple[Optional[s
         )
         return (
             None,
-            f"“{field_label}”不合法：日期字段不允许包含时间（当前值：{current}）。请仅填写日期：YYYY-MM-DD 或 YYYY/MM/DD（例：2026-01-25）。",
+            f"“{field_label}”不合法：日期列不允许包含时间（当前值：{current}）。请仅填写日期：YYYY-MM-DD 或 YYYY/MM/DD（例：2026-01-25）。",
         )
     text = str(value).strip()
     if error == "nonexistent_date":

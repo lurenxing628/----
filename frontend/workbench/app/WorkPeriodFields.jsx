@@ -4,6 +4,11 @@ import { periodHours } from './CalendarContract.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import ResourceControls from './ResourceControls.jsx';
 
+function endDayLabel(row) {
+  const overnight = Boolean(row.start && row.end && row.end <= row.start);
+  if (row.day_offset === 1) return overnight ? '再下一天结束' : '次日结束';
+  return overnight ? '次日结束' : '当天结束';
+}
 // path 是这组时段在请求里的位置（日历 fields.periods / periods，班次档 fields.pattern.<i>.periods）。时段合法性只由后端准入，
 // 这里只编辑草稿并实时显示合计工时；后端 422 落在这条路径上时整组认领：每个输入都标红并指向同一条错误，聚焦落在第一项。
 // 一段都没有时（删空后被拒）组里唯一能操作的是「新增工作时段」，由它标红并承接聚焦。
@@ -54,9 +59,7 @@ function WorkPeriodFields({ value, onChange, disabled, label = '工作时段', p
             />
           </Field>
           <div className="field">
-            <span className="muted">
-              {row.start && row.end && row.end <= row.start ? '跨到下一天结束' : '当天结束'}
-            </span>
+            <span className="muted">{endDayLabel(row)}</span>
             <Button disabled={disabled} onClick={() => onChange(value.filter((_, i) => i !== index))}>
               移除第 {index + 1} 段
             </Button>

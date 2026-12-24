@@ -82,7 +82,7 @@ _RESOURCE_KEYS = frozenset(
 #: Where a saved scenario keeps each of its operation counts: its rows (``WorkbenchTrialScenarioRows``), its draft's
 #: admission members or the plan impacts its save froze.
 _TRIAL_COUNT_PATHS = {
-    "scheduled_operation_count": "WorkbenchTrialScenarioRows.operation_ref",
+    "scheduled_operation_count": "试调方案工序安排",
     "expected_operation_count": "head.admission",
     "unplanned_operation_count": "head.admission",
     "deferred_operation_count": "head.admission",
@@ -111,6 +111,13 @@ def _source(packet: HistoryPacket, path):
     return {"kind": packet.kind, "ref": packet.ref, "path": path}
 
 
+_BASELINE_LABELS = {
+    ("run", "candidate"): "本次排产推荐方案",
+    ("trial", "candidate"): "试调原方案",
+    ("trial", "plan"): "试调原正式计划",
+}
+
+
 def _metric(item, definition, packet, path):
     value = {key: item[key] for key in _VALUE_FIELDS}
     value["reason"] = _public_reason(value["reason"])
@@ -118,7 +125,11 @@ def _metric(item, definition, packet, path):
     value.update({key: sorted(set(item[key])) if item.get(key) is not None else None for key in COVERAGE_FIELDS})
     value.update({key: item.get(key) for key in _RESOURCE_FIELDS})
     if "comparison_baseline" in item:
-        value["comparison_baseline"] = item["comparison_baseline"]
+        baseline = item["comparison_baseline"]
+        value["comparison_baseline"] = baseline
+        value["comparison_baseline_label"] = _BASELINE_LABELS[(packet.kind, baseline.partition(":")[0])]
+    else:
+        value["comparison_baseline_label"] = None
     return value
 
 
@@ -128,7 +139,7 @@ def _missing(definition, packet, reason):
         unknown=1,
         scope=definition["scope"],
         metric_version=definition["metric_version"],
-        reason=reason or metric_reason("history_metric_not_recorded", "保存来源未记录此指标。"),
+        reason=reason or metric_reason("history_metric_not_recorded", "这条记录当时未保存该指标。"),
         member_unit="record",
     )
     return _metric(item, definition, packet, None)
@@ -138,7 +149,7 @@ def _quantity(packet, refs, batches):
     """The recorded batches' quantity: every saved batch row keeps its positive whole quantity, so the sum is exact."""
     subtotal = sum(batches[ref]["quantity"] for ref in refs)
     item = metric_value(subtotal, total=len(refs), scope="selected_batches", covered_refs=refs, member_unit="batch")
-    return _metric(item, {"unit": "件"}, packet, "Batches.quantity")
+    return _metric(item, {"unit": "件"}, packet, "批次数量")
 
 
 def _scope(packet, batch_refs, operation_refs, *, batches, demand_us=None):
@@ -186,7 +197,7 @@ def _unscheduled_run(reader, packet: RunPacket, window, wanted):
     operation_refs = members.refs(context["admission_operation_refs"], "operation")
     window.update(
         state="unavailable",
-        reason=metric_reason("history_result_missing", "此事件尚未保存任务安排，资源集合与占用未知。"),
+        reason=metric_reason("history_result_missing", "这次排产还没有生成安排结果，无法统计设备与人员占用。"),
     )
     values = {}
     if {"expected_operation_count", "deferred_operation_count"} & wanted:
@@ -239,7 +250,7 @@ def _candidate_window(source, ref, data, window):
         source.resources.summary(ref, kind)["state"] in ("partial", "unavailable") for kind in ("machine", "operator")
     ):
         window.update(
-            state="partial", reason=metric_reason("resource_evidence_incomplete", "部分归档班表或安排资料缺项。")
+            state="partial", reason=metric_reason("resource_evidence_incomplete", "部分班表或排产安排资料不全。")
         )
 
 
@@ -297,7 +308,7 @@ def _candidate_path(source, definition):
     if origin == "archived_resource_calendar":
         return "summary_json.default_resource_cohorts" if source.is_default_window else "decision_read_model.calendar"
     return {
-        "candidate_comparison": "WorkbenchRunSideOperations",
+        "candidate_comparison": "候选方案工序对比",
         "runtime_operation_effort": "receipt.operation_effort.by_candidate",
     }[origin]
 
@@ -360,7 +371,7 @@ def _trial_resources(
     }
     if any(summary["state"] in ("partial", "unavailable") for summary in summaries.values()):
         window.update(
-            state="partial", reason=metric_reason("resource_evidence_incomplete", "部分归档班表或安排资料缺项。")
+            state="partial", reason=metric_reason("resource_evidence_incomplete", "部分班表或排产安排资料不全。")
         )
     requested = _RESOURCE_KEYS & wanted
     if not requested:
@@ -385,8 +396,8 @@ def _trial_changeovers(packet: TrialPacket, bounds: LocalWindow, *, reader, want
     if scan.consulted_background:
         return _evidence(values, "head.admission.execution")
     if scan.consulted_row_actuals:
-        return _evidence(values, "WorkbenchTrialScenarioRows.payload_json.execution")
-    return _evidence(values, "WorkbenchTrialScenarioRows.current_json")
+        return _evidence(values, "试调方案报工记录")
+    return _evidence(values, "试调方案当前安排")
 
 
 def _trial(packet: TrialPacket, window, bounds: LocalWindow, *, reader, metric_keys):
@@ -429,7 +440,7 @@ def _trial(packet: TrialPacket, window, bounds: LocalWindow, *, reader, metric_k
         )
     if "makespan_hours" in wanted:
         values["makespan_hours"] = HistoryMetricEvidence(
-            _trial_makespan(side.active_rows, origin, side.intervals.rows), "WorkbenchTrialScenarioRows.current_json"
+            _trial_makespan(side.active_rows, origin, side.intervals.rows), "试调方案当前安排"
         )
     if _CHANGEOVER_KEYS & wanted:
         values.update(_trial_changeovers(packet, bounds, reader=reader, wanted=wanted))
@@ -563,7 +574,9 @@ def project_history_metrics(reader, descriptor, query):
             else _run(reader, packet, window, bounds, metric_keys=keys)
         )
         source_reason = (
-            metric_reason("history_result_missing", "此事件未保存可用的结果来源。") if state == "unavailable" else None
+            metric_reason("history_result_missing", "这次排产没有可查看的排产结果。")
+            if state == "unavailable"
+            else None
         )
         metrics = {
             key: (

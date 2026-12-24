@@ -33,7 +33,7 @@ def require_protection_window(count: int, scene: str) -> None:
     if count > MAX_WINDOW_OPERATIONS:
         raise WorkbenchCommandRejected(
             "query_too_large",
-            f"{scene}要核对的真实执行保护范围超过{MAX_WINDOW_OPERATIONS}道工序，范围外占用没有截断，这次{scene}没有继续。",
+            f"{scene}需要核对的现场报工工序超过 {MAX_WINDOW_OPERATIONS} 道，已停止本次{scene}，请缩小范围后重试。",
             413,
         )
 

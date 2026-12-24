@@ -1,6 +1,7 @@
 import React from './shared/runtime/react.js';
 import C from './FieldContract.js';
 import ArrangementExecutor from './ArrangementExecutor.js';
+import WorkbenchFormat from './WorkbenchFormat.js';
 import { Button, State } from './FieldControls.jsx';
 import { EmptyState } from './ResourceControls.jsx';
 
@@ -42,7 +43,7 @@ function FieldTable({
               '计划设备 / 人员',
               '计划开工 / 完工',
               '累计完成 / 计划应做',
-              '执行剩余',
+              '剩余数量',
               '状态',
               '操作',
             ].map((label, index) => (
@@ -83,8 +84,13 @@ function FieldTable({
                     task.source,
                     task.planned_supplier_label,
                     <>
-                      {C.display(task.planned_machine_label)}
-                      <small>{C.display(task.planned_operator_label)}</small>
+                      {WorkbenchFormat.resourceLabel(task.planned_machine_business_code, task.planned_machine_label)}
+                      <small>
+                        {WorkbenchFormat.resourceLabel(
+                          task.planned_operator_business_code,
+                          task.planned_operator_label,
+                        )}
+                      </small>
                     </>,
                   )}
                 </td>
@@ -95,7 +101,6 @@ function FieldTable({
                 <td data-field-quantity>
                   {C.display(task.execution.known_completed_quantity)} / {C.quantity(task.quantity)}
                   <small>批次 {C.quantity(task.batch_quantity)} 件</small>
-                  <small>{C.quantityReasons[task.quantity_reason]}</small>
                   <small>
                     {task.execution.unknown_record_count ? task.execution.unknown_record_count + ' 条数量待补' : ''}
                   </small>
@@ -110,7 +115,7 @@ function FieldTable({
                         ? ''
                         : '资料待补'}
                   </small>
-                  {task.execution.open_pause && <small data-field-open-pause>暂停让机中</small>}
+                  {task.execution.open_pause && <small data-field-open-pause>暂停中</small>}
                   {!task.execution.open_pause && task.execution.finish_estimate && (
                     <small data-field-finish-estimate>预计完工 {C.date(task.execution.finish_estimate)}</small>
                   )}

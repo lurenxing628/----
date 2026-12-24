@@ -7,12 +7,11 @@ import { useAsyncAction } from './shared/session/async-action.js';
 import { useImportFlow } from './shared/session/useImportFlow.js';
 import { ImportFormatToggle, ImportTemplateRow, ImportFilePicker } from './shared/ui/ImportDialogShell.jsx';
 import APSResourceMaterial from './ResourceMaterialContract.js';
-import { Button, Modal, Icon, ErrorBox, Issues } from './ResourceControls.jsx';
+import { Button, CommandAction, Modal, Icon, ErrorBox, Issues } from './ResourceControls.jsx';
 import { Feedback } from './ResourceForms.jsx';
 import Preview from './ResourceMaterialPreview.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
-import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import { SavedResult } from './shared/ui/SavedResult.jsx';
 import { failure } from './shared/contract/kit.js';
 
@@ -27,13 +26,10 @@ const rewordFailure = (problem, message) =>
     requestRef: problem.requestRef,
     fields: [],
   });
-function mapPreviewError(problem, { mode, unconfirmed, source, sourceEnded, canReplay, canPreflight, canReplaceFile }) {
+function mapPreviewError(problem, { mode, unconfirmed, source, sourceEnded, canPreflight, canReplaceFile }) {
   if (unconfirmed) {
     const expired409 = sourceEnded && problem.status === 409;
-    const base = expired409
-      ? '本次预检已过期，报错行没有剔除；上次提交结果尚未确认'
-      : '本次重新预检没有完成；上次提交结果尚未确认';
-    return rewordFailure(problem, base + (canReplay ? '，请点「重试核对上次结果」或点「取消」放弃。' : '。'));
+    return rewordFailure(problem, expired409 ? '本次预检已过期，报错行未剔除。' : '本次重新预检未完成。');
   }
   if (mode !== 'import') return problem;
   const unanswered = problem.status === null && problem.code === null;
@@ -41,21 +37,19 @@ function mapPreviewError(problem, { mode, unconfirmed, source, sourceEnded, canR
     if (problem.status === 409) {
       return rewordFailure(
         problem,
-        '预检结果已过期，报错行没有剔除，数据没有改动。' +
-          (canReplaceFile ? '请点「更换文件」重新选择文件后预检。' : ''),
+        '预检结果已过期，报错行未剔除。' + (canReplaceFile ? '请点「更换文件」重新选择文件后预检。' : ''),
       );
     }
     if (problem.status === 422) {
       return rewordFailure(
         problem,
-        '去掉报错的行以后没有可保留的有效行，数据没有改动。' +
-          (canReplaceFile ? '请改好文件后点「更换文件」重新选择。' : ''),
+        '去掉报错的行后没有可导入的有效行。' + (canReplaceFile ? '请改好文件后点「更换文件」重新选择。' : ''),
       );
     }
     if (unanswered) {
       return rewordFailure(
         problem,
-        '本次重新预检没有收到结果，保留的预检来源已过期。' +
+        '本次重新预检未收到结果，上次剔除后的预检已过期。' +
           (canReplaceFile ? '请点「更换文件」重新选择文件后预检。' : ''),
       );
     }
@@ -211,10 +205,7 @@ function ResourceFileActionFlow({ mode, request, settlement, onClose, onCommitte
       (isExport ? '导出' : mode === 'bulk' ? '删除' : '导入') +
       '还没有完成，离开会放弃已选文件、预检结果或未确认的提交。',
     unconfirmedMessage:
-      '上次' +
-      label +
-      (mode === 'bulk' ? '删除' : '导入') +
-      '提交结果尚未确认，可能已生效；离开将放弃原提交编号，请先刷新列表核对。',
+      '上次' + label + (mode === 'bulk' ? '删除' : '导入') + '尚未收到结果，可能已生效；离开后请先刷新列表核对。',
     onCommitted,
     onClose,
     onCleanup: () => {
@@ -258,18 +249,14 @@ function ResourceFileActionFlow({ mode, request, settlement, onClose, onCommitte
   function endExpiredRetainedSource(cur) {
     command.clearRejection({ includeStale: true });
     endRetainedSource(cur);
-    setError(failure('预检结果已过期，保留的内容已失效，数据没有改动。请点「更换文件」重新选择文件后预检。'));
+    setError(failure('预检结果已过期，请点「更换文件」重新选择文件后预检。'));
   }
   function rejectExpiredPrune(cur) {
     flow.checkExpired();
     if (cur.kind === 'retained') {
       if (command.isUnconfirmed()) {
         preview.clearError();
-        setError(
-          failure(
-            '当前保留的预检来源已过期，没有重新预检。请先点「重试核对上次结果」核对上次提交结果，或点「取消」放弃未确认提交。',
-          ),
-        );
+        setError(failure('当前预检已过期，报错行未剔除。'));
       } else {
         endExpiredRetainedSource(cur);
       }
@@ -278,7 +265,7 @@ function ResourceFileActionFlow({ mode, request, settlement, onClose, onCommitte
     preview.withdraw(() => true);
     setAcknowledged(false);
     setStaleLocal(true);
-    setError(failure('预检结果已过期，没有剔除报错行。原文件仍在，请点「重新预检」重新核对。'));
+    setError(failure('预检结果已过期，未剔除报错行。原文件仍在，请点「重新预检」重新核对。'));
   }
   React.useEffect(
     () => () => {
@@ -498,11 +485,7 @@ function ResourceFileActionFlow({ mode, request, settlement, onClose, onCommitte
     return command.replay();
   }
   function confirm() {
-    if (controlsDisabled) return;
-    if (command.unconfirmed) {
-      replayConfirm();
-      return;
-    }
+    if (controlsDisabled || command.unconfirmed) return;
     if (confirmReason || !data || flow.checkExpired()) return;
     setError(null);
     template.clear();
@@ -540,7 +523,6 @@ function ResourceFileActionFlow({ mode, request, settlement, onClose, onCommitte
         unconfirmed: Boolean(command.unconfirmed),
         source,
         sourceEnded,
-        canReplay,
         canPreflight,
         canReplaceFile,
       })
@@ -552,8 +534,8 @@ function ResourceFileActionFlow({ mode, request, settlement, onClose, onCommitte
           error: rewordFailure(
             command.error,
             !canReplay
-              ? '这次提交结果尚未确认，正在重新预检；请勿刷新页面，可点「取消」放弃，或等预检结束后按原编号核对。'
-              : '这次提交结果尚未确认，请勿刷新页面，直接点「重试核对上次结果」按原编号核对；如仍无法连接，请确认软件仍在运行后再试。',
+              ? '上次操作尚未收到结果，正在重新预检；请勿刷新页面，可点「取消」放弃，或等预检结束后重试并核对结果。'
+              : '上次操作尚未收到结果，请点「重试并核对结果」（不会重复执行）；如仍无法连接，请确认软件仍在运行后再试。',
           ),
         }
       : !command.unconfirmed && sourceEnded && command.error && command.error.status === 409
@@ -561,13 +543,11 @@ function ResourceFileActionFlow({ mode, request, settlement, onClose, onCommitte
             ...command,
             error: rewordFailure(
               command.error,
-              canReplaceFile
-                ? '预检结果已过期，数据没有改动。请点「更换文件」重新选择文件后预检。'
-                : '预检结果已过期，数据没有改动。',
+              canReplaceFile ? '预检结果已过期。请点「更换文件」重新选择文件后预检。' : '预检结果已过期。',
             ),
           }
         : !command.unconfirmed && command.error && !canPreflight
-          ? { ...command, error: rewordFailure(command.error, '本次确认未提交，数据没有改动。') }
+          ? { ...command, error: rewordFailure(command.error, '本次确认未提交。') }
           : command;
   return (
     <div className={'plana rm-actions' + (data ? ' rm-wide' : '')}>
@@ -609,17 +589,26 @@ function ResourceFileActionFlow({ mode, request, settlement, onClose, onCommitte
                 导出
               </Button>
             )}
-            {!done && data && (
-              <Button
-                icon={mode === 'bulk' ? 'trash-2' : 'check'}
-                className={'btn ' + (mode === 'bulk' ? 'danger' : 'primary wb-action wb-primary')}
+            {!isExport && !done && (
+              <CommandAction
+                pending={command.unconfirmed}
                 busy={command.busy}
-                disabled={controlsDisabled}
-                reason={confirmReason}
-                onClick={confirm}
+                locked={controlsDisabled}
+                onReplay={replayConfirm}
               >
-                {mode === 'bulk' ? '确认删除' : '确认导入'}
-              </Button>
+                {data && (
+                  <Button
+                    icon={mode === 'bulk' ? 'trash-2' : 'check'}
+                    className={'btn ' + (mode === 'bulk' ? 'danger' : 'primary wb-action wb-primary')}
+                    busy={command.busy}
+                    disabled={controlsDisabled}
+                    reason={confirmReason}
+                    onClick={confirm}
+                  >
+                    {mode === 'bulk' ? '确认删除' : '确认导入'}
+                  </Button>
+                )}
+              </CommandAction>
             )}
           </>
         }
@@ -640,11 +629,11 @@ function ResourceFileActionFlow({ mode, request, settlement, onClose, onCommitte
                     ? prunedRows(source.removed) + '。'
                     : '上次剔除第 ' + rowList(source.job.removing) + '的重新预检没有收到结果。') +
                     (command.unconfirmed
-                      ? canReplay
-                        ? canPreflight
-                          ? '可先点「重试核对上次结果」核对上次提交，也可点「重新预检」按保留内容重新核对。'
-                          : '当前保留的预检来源已过期；请点「重试核对上次结果」核对上次提交，或点「取消」放弃。'
-                        : ''
+                      ? canPreflight
+                        ? source.removed.length
+                          ? '也可点「重新预检」按剔除后的内容重新核对。'
+                          : '也可点「重新预检」重试这次剔除。'
+                        : '当前预检已过期。'
                       : canPreflight
                         ? source.removed.length
                           ? '点「重新预检」按原文件其余的行重新核对，不会重新上传文件；要改用别的文件请点「更换文件」。'
@@ -657,13 +646,9 @@ function ResourceFileActionFlow({ mode, request, settlement, onClose, onCommitte
                 subtitle={
                   source
                     ? sourceEnded
-                      ? command.unconfirmed
-                        ? canReplay
-                          ? '当前保留的预检来源已结束；上次提交结果尚未确认，请先点「重试核对上次结果」或点「取消」放弃'
-                          : '当前保留的预检来源已结束；上次提交结果仍待确认'
-                        : canReplaceFile
-                          ? '当前保留的预检来源已结束，请点「更换文件」重新选择文件'
-                          : '当前保留的预检来源已结束'
+                      ? canReplaceFile
+                        ? '当前预检已失效，请点「更换文件」重新选择文件'
+                        : '当前预检已失效'
                       : source.kind === 'retained'
                         ? source.removed.length
                           ? '已剔除报错的行'
@@ -686,8 +671,7 @@ function ResourceFileActionFlow({ mode, request, settlement, onClose, onCommitte
               <p className="iohint">
                 {M.importHint || (
                   <>
-                    按编号增量更新：编号已有的更新，没有的新增，文件以外的物料不会删除。空白格保持原值；要清除规格、单位或备注，请在格子里填{' '}
-                    <code>{'\\N'}</code>（大写）。已被批次物料需求引用的物料不可修改或清空计量单位。
+                    按编号增量更新：编号已有的更新，没有的新增，文件以外的物料不会删除。空白格保持原值；要清除规格、单位或备注，请在格子里填“清除”。已被批次物料需求使用的物料不可修改或清除计量单位。
                   </>
                 )}
               </p>
@@ -814,8 +798,7 @@ function ResourceFileActionFlow({ mode, request, settlement, onClose, onCommitte
           {sheet.name && <p role="status">{WorkbenchTerms.download_started(sheet.name)}</p>}
           {template.busy && <p role="status">正在读取下载文件…</p>}
           {template.notice && <p role="status">{template.notice}</p>}
-          {!isExport && <Feedback command={feedbackCommand} onReplay={replayConfirm} settlement={importSettlement} />}
-          {command.intent && <WorkbenchReference entries={{ 操作编号: command.intent.request_key }} />}
+          {!isExport && <Feedback command={feedbackCommand} settlement={importSettlement} />}
           {done && mode === 'bulk' && <p role="status">{'已删除 ' + command.result.data.deleted_count + ' 条。'}</p>}
           {done && importSettlement && <SavedResult settlement={importSettlement} subject="当前页面" />}
         </div>

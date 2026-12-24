@@ -2,30 +2,29 @@
   // frontend/workbench/app/shared/runtime/theme.js
   var listeners = [];
   var current;
-  var error = "";
+  var storageWriteFailed = false;
   var valid = (value) => value === "light" || value === "dark";
   function read() {
     try {
       const stored = localStorage.getItem("aps_theme");
+      if (valid(stored)) return stored;
       const cookie = document.cookie.match(/(?:^|;\s*)aps_theme=(light|dark)(?:;|$)/);
-      return {
-        theme: valid(stored) ? stored : cookie ? cookie[1] : "light",
-        error: stored && !valid(stored) ? "已忽略无效的主题设置。" : ""
-      };
+      if (cookie) return cookie[1];
+      return current !== void 0 ? current : "light";
     } catch (_) {
-      return { theme: "light", error: "无法读取本机主题偏好，当前使用浅色。" };
+      return current !== void 0 ? current : "light";
     }
   }
   function notify() {
     listeners.forEach((listener) => {
-      listener({ theme: current, error });
+      listener({ theme: current });
     });
   }
   function refresh() {
-    const result = read();
-    if (result.theme === current && result.error === error) return;
-    current = result.theme;
-    error = result.error;
+    if (storageWriteFailed && current !== void 0) return;
+    const next = read();
+    if (next === current) return;
+    current = next;
     document.documentElement.setAttribute("data-theme", current);
     notify();
   }

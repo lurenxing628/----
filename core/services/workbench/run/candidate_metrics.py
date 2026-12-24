@@ -1,6 +1,7 @@
 """Candidate comparison metrics from the same verified admission capture only."""
 
 from datetime import datetime
+from typing import Mapping
 
 from core.services.workbench.facts.archived_calendar import ArchivedCalendar, archived_calendar_tables
 from core.services.workbench.facts.arrangement_segments import occupied_segments_overlap_window
@@ -43,6 +44,7 @@ def resource_comparison(
     reference_task_intervals,
     actual_occupancy_refs,
     reference_actual_occupancy_refs,
+    resource_business_codes: Mapping[str, str],
 ):
     """Each resource's whole-window peak on both sides, and each side's cohort totals with the resource metrics the
     decision page reads from the same window facts (``build_resource_metrics_from_summaries``): the per-resource
@@ -93,6 +95,7 @@ def resource_comparison(
             {
                 "resource_ref": resource["ref"],
                 "kind": resource["kind"],
+                "business_code": resource_business_codes.get(resource["ref"]),
                 "label": resource["label"],
                 **{
                     name: {"state": side["state"], "peak_utilization": side["peak_utilization"]}

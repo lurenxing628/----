@@ -47,7 +47,7 @@ def _read(export=False, operation_ref=None):
     if export:
         format_name = request.args.get("format", "csv")
         if format_name not in ("csv", "xlsx"):
-            raise WorkbenchCommandRejected("invalid_input", "只能导出 CSV 或 XLSX，没有开始下载。请重新选择格式。", 400)
+            raise WorkbenchCommandRejected("invalid_input", "只能导出 CSV 或 XLSX，请重新选择格式。", 400)
     reader = WorkbenchReportFacts(g.db, current_app.logger)
     snap = DeferredReadSnapshot(token)
     if operation_ref is not None:
@@ -117,7 +117,7 @@ def _read(export=False, operation_ref=None):
         as_of_text=snap.as_of_text,
         issue_snapshot=snap.issue,
         byte_limit=MAX_WINDOW_RESPONSE_BYTES,
-        too_large_message="这次要读的报表数据太多，系统没有给出不完整结果。请缩小筛选范围后点「刷新」。",
+        too_large_message="这次要读的报表数据太多，请缩小筛选范围后点「刷新」。",
     )
 
 

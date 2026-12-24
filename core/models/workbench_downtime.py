@@ -19,7 +19,7 @@ def _time(value) -> datetime:
     return parse_local_time(
         value,
         status=422,
-        format_message="停机起止时间格式不对，请按 2026-09-13T08:30:00 这样填写。",
+        format_message="停机起止时间格式不对，请按 2026-09-13 08:30 这样填写。",
         nonexistent_message="停机日期或时刻不存在，请核对。",
     )
 

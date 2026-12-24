@@ -1,13 +1,14 @@
 """Trial geometry stays separate from saved standard requirement evidence; each segment's names follow who holds it."""
 
 from functools import cached_property
-from typing import AbstractSet, Any, Dict, Mapping, NamedTuple, Optional, Tuple, Union
+from typing import AbstractSet, Any, Dict, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 from core.models.workbench_trial import same_arrangement
+from core.services.execution.ledger_reader import active_report_resource_refs
 from core.services.workbench.facts.candidate_facts import operation_type_identity
 from core.services.workbench.facts.trial_origin import IDENTITY_CHANGED
 from core.services.workbench.facts.trial_source_candidate import CandidateTrialSource
-from core.services.workbench.facts.trial_source_official import OfficialTrialSource
+from core.services.workbench.facts.trial_source_official import OfficialTrialSource, settles_seed_segments
 from core.services.workbench.plan.official_persistence import (
     NO_RESOURCE,
     AdoptedResource,
@@ -15,6 +16,7 @@ from core.services.workbench.plan.official_persistence import (
     generation_resource,
 )
 from core.services.workbench.run.schedule_row_constraints import PLANNED, WIP_CONTINUATION, TrialRowFacts
+from data.repositories.workbench_identity_repo import WorkbenchIdentityRepository
 
 from .constraints import base_arrangement
 
@@ -24,6 +26,7 @@ _NAMED_TABLES = {
     "operator": ("Operators", "operator_id"),
     "op_type": ("OpTypes", "op_type_id"),
 }
+_RESOURCE_KINDS = frozenset(("machine", "operator"))
 
 
 class TrialOperationChange(NamedTuple):
@@ -297,3 +300,86 @@ class TrialLabels:
         if frozen is not None:
             return AdoptedResource(ref, frozen[actual_index][kind + "_label"])
         return AdoptedResource(ref, source.published.segment_name(row["operation_ref"], kind, ref))
+
+
+def _collect_execution_resource_refs(execution: Mapping[str, Mapping[str, Any]], refs: Set[Optional[str]]) -> None:
+    for snap in execution.values():
+        for report in snap["reports"]:
+            refs.add(report["actual_machine_ref"])
+            refs.add(report["actual_operator_ref"])
+
+
+def trial_resource_codes(
+    conn,
+    origin,
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    live_capture=None,
+    live_loaded: Optional[Mapping[str, Any]] = None,
+    saved_resources: Optional[Mapping[str, Any]] = None,
+    saved_scenario: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, str]:
+    """Resolve ``resource_ref -> business_code`` for machines and operators inside the caller's read snapshot from
+    captured identity maps and saved resources first, querying ``WorkbenchIdentityRepository.map_by_refs`` only for
+    any historical refs still missing."""
+    codes: Dict[str, str] = {
+        ref: key for (kind, ref), key in origin.capture.entity_keys_by_ref.items() if kind in _RESOURCE_KINDS
+    }
+    source = origin.source
+    if isinstance(source, CandidateTrialSource):
+        for (kind, ref), key in source.facts.archived_capture.entity_keys_by_ref.items():
+            if kind in _RESOURCE_KINDS:
+                codes.setdefault(ref, key)
+    if live_capture is not None:
+        for (kind, ref), key in live_capture.entity_keys_by_ref.items():
+            if kind in _RESOURCE_KINDS:
+                codes.setdefault(ref, key)
+    if saved_resources is not None:
+        for bucket in ("machines", "operators"):
+            for item in saved_resources[bucket]:
+                codes.setdefault(item["ref"], item["business_code"])
+
+    referenced: Set[Optional[str]] = set()
+    for row in rows:
+        original = row["original"]
+        for arr in (original["arrangement"], row["current"]):
+            referenced.add(arr["machine_ref"])
+            referenced.add(arr["operator_ref"])
+        frozen = original.get("source_frozen_segments")
+        if frozen is not None:
+            for seg in frozen:
+                referenced.add(seg["machine_ref"])
+                referenced.add(seg["operator_ref"])
+        anchor = original.get("execution_anchor")
+        if anchor is not None:
+            anchor_arr = anchor["arrangement"]
+            referenced.add(anchor_arr["machine_ref"])
+            referenced.add(anchor_arr["operator_ref"])
+        for report in original["execution"]["reports"]:
+            referenced.add(report["actual_machine_ref"])
+            referenced.add(report["actual_operator_ref"])
+        if isinstance(source, OfficialTrialSource) and settles_seed_segments(original):
+            for _, _, seg_machine_ref, seg_operator_ref in source.published.seed_segments(row["operation_ref"]):
+                referenced.add(seg_machine_ref)
+                referenced.add(seg_operator_ref)
+    _collect_execution_resource_refs(origin.admission["execution"], referenced)
+    if isinstance(source, CandidateTrialSource):
+        _collect_execution_resource_refs(source.facts.execution, referenced)
+    if live_loaded is not None:
+        referenced.update(active_report_resource_refs(live_loaded))
+    if saved_scenario is not None:
+        for task in saved_scenario["tasks"]:
+            for report in task["execution"]["reports"]:
+                referenced.add(report["actual_machine_ref"])
+                referenced.add(report["actual_operator_ref"])
+        _collect_execution_resource_refs(saved_scenario["unplanned_execution"], referenced)
+        for tail in saved_scenario["continuation_tails"].values():
+            referenced.add(tail["machine_ref"])
+            referenced.add(tail["operator_ref"])
+
+    missing = sorted(ref for ref in referenced if ref is not None and ref not in codes)
+    if missing:
+        for ref, identity in WorkbenchIdentityRepository(conn).map_by_refs(missing).items():
+            if identity.kind in _RESOURCE_KINDS:
+                codes[ref] = identity.entity_key
+    return codes

@@ -49,8 +49,8 @@ const batchSorts = [
   ['current_priority', '当前风险优先'],
   ['worsened', '恶化优先'],
   ['improved', '改善优先'],
-  ['after_delay_hours', '当前拖期'],
-  ['delay_delta_hours', '拖期变化'],
+  ['after_delay_hours', '当前超期'],
+  ['delay_delta_hours', '超期变化'],
   ['finish_delta_hours', '完工变化'],
   ['batch_id', '批次编号'],
 ];
@@ -208,7 +208,7 @@ function SummarySide({ summary, label, absent, formal }) {
     <div className="rd-summary-side">
       <strong>{label}</strong>
       {absent ? (
-        <p>{formal ? '排产时尚无正式计划，比较基准缺失。' : '请在上方选择比较基准候选。'}</p>
+        <p>{formal ? '排产时尚无正式计划，无对比方案。' : '请在上方选择对比基准。'}</p>
       ) : (
         <>
           <span>
@@ -246,11 +246,11 @@ function Summary({ data }) {
     <div className="rd-impact-summary">
       <SummarySide
         summary={summary.before}
-        label="比较基准"
+        label="对比基准"
         absent={data.baseline.state !== 'available'}
         formal={data.baseline.kind === 'admission_official'}
       />
-      <SummarySide summary={summary.after} label="当前方案" />
+      <SummarySide summary={summary.after} label="所选方案" />
       <details className="rd-common-delivery">
         <summary>双方都已排齐 · {summary.common_completed_batch_count} 批</summary>
         {summary.common_completed_batch_count === 0 ? (
@@ -294,7 +294,7 @@ function Locate({ row, onDrill }) {
         icon="chart-gantt"
         className="mini"
         disabled={!onDrill || !row.drill.selected}
-        title={!row.drill.selected ? '当前方案不含该已结案工序' : undefined}
+        title={!row.drill.selected ? '所选方案不含该已结案工序' : undefined}
         onClick={() => onDrill(row.drill.selected)}
       >
         查看当前甘特
@@ -328,11 +328,7 @@ function BatchDelivery({ value, absent }) {
     return (
       <>
         <strong>{T.delivery_completion_label(value) + ' · ' + amount(value.operation_count, ' 道工序')}</strong>
-        <span
-          title={
-            value.planned_finish ? F.dateTime(value.planned_finish, { seconds: true, fractions: true }) : undefined
-          }
-        >
+        <span title={value.planned_finish ? F.dateTime(value.planned_finish, { seconds: true }) : undefined}>
           {value.planned_finish
             ? '报工确认完工：' + F.compactDateTime(value.planned_finish, { year: true })
             : '报工完工待确认'}
@@ -355,13 +351,11 @@ function BatchDelivery({ value, absent }) {
       </strong>
       {missing && <small>{missing}</small>}
       {value.partial_planned_finish && (
-        <small title={F.dateTime(value.partial_planned_finish, { seconds: true, fractions: true })}>
+        <small title={F.dateTime(value.partial_planned_finish, { seconds: true })}>
           {T.arrangement_labels.partial_finish} {F.compactDateTime(value.partial_planned_finish, { year: true })}
         </small>
       )}
-      <span
-        title={value.planned_finish ? F.dateTime(value.planned_finish, { seconds: true, fractions: true }) : undefined}
-      >
+      <span title={value.planned_finish ? F.dateTime(value.planned_finish, { seconds: true }) : undefined}>
         {value.planned_finish
           ? T.arrangement_labels.planned_finish + '：' + F.compactDateTime(value.planned_finish, { year: true })
           : '批次完工待确认'}
@@ -419,6 +413,10 @@ function Constraints({ value }) {
   // 保留原因为空表示这一侧没有安排（导出同列留空）。
   const retention = (reason) => (reason === null ? '无安排' : T.retention_reasons[reason]);
   const reported = value.execution_state !== 'unreported';
+  const actualRange =
+    value.first_actual_start || value.confirmed_finish
+      ? F.rangeParts(value.first_actual_start, value.confirmed_finish)
+      : null;
   return (
     <>
       {value.protected_at_admission && <strong>排产时保留原安排</strong>}
@@ -434,16 +432,8 @@ function Constraints({ value }) {
         </>
       )}
       {!reported && value.data_quality === 'invalid' && <span>报工资料需复核</span>}
-      {value.first_actual_start && (
-        <small title={F.dateTime(value.first_actual_start, { seconds: true, fractions: true })}>
-          实际开工 {F.compactDateTime(value.first_actual_start)}
-        </small>
-      )}
-      {value.confirmed_finish && (
-        <small title={F.dateTime(value.confirmed_finish, { seconds: true, fractions: true })}>
-          报工完工 {F.compactDateTime(value.confirmed_finish)}
-        </small>
-      )}
+      {value.first_actual_start && <small title={actualRange.startExact}>实际开工 {actualRange.startText}</small>}
+      {value.confirmed_finish && <small title={actualRange.endExact}>报工完工 {actualRange.endText}</small>}
       <details className="rd-effort-record">
         <summary>报工与保留记录</summary>
         <span>
@@ -453,8 +443,8 @@ function Constraints({ value }) {
           已完工 {amount(value.known_completed_quantity, ' 件')} · 剩余 {amount(value.remaining_quantity, ' 件')}
         </span>
         <span>
-          排产时保留 {value.protected_at_admission ? '是' : '否'} · 当前方案保留原因{' '}
-          {retention(value.selected_retention_reason)} · 固定对照保留原因 {retention(value.reference_retention_reason)}
+          排产时保留 {value.protected_at_admission ? '是' : '否'} · 所选方案保留原因{' '}
+          {retention(value.selected_retention_reason)} · 对比基准保留原因 {retention(value.reference_retention_reason)}
         </span>
       </details>
       <Reasons rows={value.reasons} />
@@ -500,14 +490,14 @@ function BatchList({
     <div className="wb-table-frame rd-master-frame" data-sticky-head aria-busy={Boolean(stale)}>
       <table
         className={'wb-table rd-master-table' + (difference ? ' rd-master-differences' : '')}
-        aria-label={difference ? '批次工序安排差异' : '当前方案交期与未排批次'}
+        aria-label={difference ? '批次工序安排差异' : '所选方案交期与未排批次'}
       >
         <thead>
           <tr>
             <th scope="col">批次</th>
             <th scope="col">交期</th>
             <th scope="col">{T.finish_label(hasActual)} / 待料</th>
-            {difference && <th scope="col">与固定对照的变化</th>}
+            {difference && <th scope="col">与对比基准的变化</th>}
             <th scope="col">交付状态</th>
           </tr>
         </thead>
@@ -550,11 +540,7 @@ function BatchList({
               </td>
               <td>
                 <span
-                  title={
-                    row.after.planned_finish
-                      ? F.dateTime(row.after.planned_finish, { seconds: true, fractions: true })
-                      : undefined
-                  }
+                  title={row.after.planned_finish ? F.dateTime(row.after.planned_finish, { seconds: true }) : undefined}
                 >
                   {row.after.planned_finish
                     ? F.compactDateTime(row.after.planned_finish)
@@ -562,7 +548,7 @@ function BatchList({
                 </span>
                 {T.is_actual_delivery(row.after) && row.after.planned_finish && <small>报工确认完工</small>}
                 {!row.after.planned_finish && row.after.partial_planned_finish && (
-                  <small title={F.dateTime(row.after.partial_planned_finish, { seconds: true, fractions: true })}>
+                  <small title={F.dateTime(row.after.partial_planned_finish, { seconds: true })}>
                     已排部分至 {F.compactDateTime(row.after.partial_planned_finish)}
                   </small>
                 )}
@@ -610,28 +596,29 @@ function ChainTimeline({ row, bounds, difference }) {
   if (!bounds) return <span className="rc-muted">安排时间待确认</span>;
   const sides = difference
       ? [
-          ['before', '固定对照'],
-          ['after', '当前查看'],
+          ['before', '对比基准'],
+          ['after', '所选方案'],
         ]
-      : [['after', '当前查看']],
+      : [['after', '所选方案']],
     span = bounds.end - bounds.start;
-  const rangeText = (bar) =>
-    F.dateTime(bar.start, { seconds: true, fractions: true }) +
-    ' 至 ' +
-    F.dateTime(bar.end, { seconds: true, fractions: true });
   const descriptions = [],
     tracks = sides.map(([key, label]) => {
       const part = row[key],
         status = row[key + '_state'].status;
       // 有分段的安排按各段分别画条与读屏，段间空档不算占用。
-      const bars = part ? SegmentLaneModel.pieces(part) : [];
-      const describeBar = ({ seg: bar, segIndex }) =>
-        (segIndex !== null && bar.role ? SegmentLaneModel.roleLabel(bar) + ' ' : '') + rangeText(bar);
+      const bars = part
+        ? SegmentLaneModel.pieces(part).map((piece) => ({
+            ...piece,
+            range: F.rangeParts(piece.seg.start, piece.seg.end),
+          }))
+        : [];
+      const describeBar = ({ seg: bar, segIndex, range }) =>
+        (segIndex !== null && bar.role ? SegmentLaneModel.roleLabel(bar) + ' ' : '') + range.title;
       descriptions.push(label + '：' + (part ? bars.map(describeBar).join('、') : T.arrangement_states[status]));
       return (
         <div key={key} className={'rd-chain-track rd-chain-' + key}>
           <span className="wb-visually-hidden">{label}</span>
-          {bars.map(({ seg: bar }, index) => {
+          {bars.map(({ seg: bar, range }, index) => {
             const start = instant(bar.start),
               end = instant(bar.end);
             const rolePrefix = bar.role ? SegmentLaneModel.roleLabel(bar) + ' · ' : '';
@@ -640,7 +627,7 @@ function ChainTimeline({ row, bounds, difference }) {
                 key={index}
                 className={'rd-chain-bar' + (start === end ? ' rd-chain-point' : '')}
                 data-segment-role={bar.role || undefined}
-                title={label + ' · ' + rolePrefix + rangeText(bar)}
+                title={label + ' · ' + rolePrefix + range.title}
                 style={{
                   left: ((start - bounds.start) / span) * 100 + '%',
                   width: start === end ? undefined : ((end - start) / span) * 100 + '%',
@@ -663,9 +650,9 @@ function OperationFacts({ row, baseline }) {
       <summary>工时需求、保留与报工</summary>
       <div className="rd-chain-facts-body">
         <div>
-          <strong>当前保存的需求</strong>
+          <strong>所选方案需求</strong>
           <RunOperationEffort.Effort value={row.runtime_effort.after} showStandard={false} />
-          <strong>固定对照需求</strong>
+          <strong>对比基准需求</strong>
           <RunOperationEffort.Effort value={row.runtime_effort.before} absent={baseline.state !== 'available'} />
           <RunOperationEffort.Standard value={row.effort} />
         </div>
@@ -695,13 +682,14 @@ function OperationChain({ data, difference, onDrill }) {
   const low = intervals.length ? intervals.reduce((a, b) => (a.start < b.start ? a : b)) : null,
     high = intervals.length ? intervals.reduce((a, b) => (a.end > b.end ? a : b)) : null;
   const bounds = low && high ? { start: low.start, end: high.end > low.start ? high.end : low.start + 1 } : null;
+  const axisRange = low && high ? F.rangeParts(low.startText, high.endText) : null;
   return (
     <div className="rd-chain">
       {bounds && (
         <div className="rd-chain-axis">
           <span>本页工序时间轴</span>
-          <span>{F.dateTime(low.startText, { seconds: true, fractions: true })}</span>
-          <span>{F.dateTime(high.endText, { seconds: true, fractions: true })}</span>
+          <span title={axisRange.startExact}>{axisRange.startText}</span>
+          <span title={axisRange.endExact}>{axisRange.endText}</span>
         </div>
       )}
       {data.items.map((row) => (
@@ -719,7 +707,7 @@ function OperationChain({ data, difference, onDrill }) {
             <div className="rd-chain-arrangements">
               {difference && (
                 <div>
-                  <small>固定对照</small>
+                  <small>对比基准</small>
                   <Arrangement
                     row={row.before}
                     absent={data.baseline.state !== 'available'}
@@ -729,7 +717,7 @@ function OperationChain({ data, difference, onDrill }) {
                 </div>
               )}
               <div>
-                {difference && <small>当前查看</small>}
+                {difference && <small>所选方案</small>}
                 <Arrangement row={row.after} state={row.after_state} codes={codes} />
               </div>
             </div>
@@ -891,15 +879,15 @@ function BatchChain({
         <summary>批次交付与记录依据</summary>
         <div className="rd-batch-source-sides">
           <div>
-            <strong>固定对照</strong>
+            <strong>对比基准</strong>
             <BatchDelivery value={batch.before} absent={result.data.baseline.state !== 'available'} />
           </div>
           <div>
-            <strong>当前查看</strong>
+            <strong>所选方案</strong>
             <BatchDelivery value={batch.after} />
           </div>
           <div>
-            <strong>批次末端与拖期</strong>
+            <strong>批次末端与超期</strong>
             <span>
               {T.finish_label(
                 (result.data.baseline.state === 'available' && batch.before && T.is_actual_delivery(batch.before)) ||
@@ -917,7 +905,7 @@ function BatchChain({
               )}
             </span>
             <span>
-              拖期{' '}
+              超期{' '}
               {batch.due_state === 'unspecified'
                 ? '未指定交期'
                 : T.batch_delta_text(
@@ -936,7 +924,7 @@ function BatchChain({
         </div>
         {batch.after && batch.after.delay_diagnosis && (
           <DelayDiagnosisPanel
-            title="当前查看超期核对"
+            title="所选方案超期核对"
             diagnosis={batch.after.delay_diagnosis}
             onNavigateTarget={onDiagnosisTarget}
             disabled={stale || !onDiagnosisTarget}
@@ -944,7 +932,7 @@ function BatchChain({
         )}
         {result.data.baseline.state === 'available' && batch.before && batch.before.delay_diagnosis && (
           <DelayDiagnosisPanel
-            title="固定对照超期核对"
+            title="对比基准超期核对"
             diagnosis={batch.before.delay_diagnosis}
             onNavigateTarget={onDiagnosisTarget}
             disabled={stale || !onDiagnosisTarget}

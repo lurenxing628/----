@@ -1,4 +1,5 @@
 import { object, ref48, localTime, checker, isSearchText } from './shared/contract/kit.js';
+import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 
 // 定型对象：transport 校验过的信封——数据在 .data，数据版本在 .meta.snapshot_ref，提示在 .warnings，其余元信息在 .meta。
@@ -78,10 +79,18 @@ function hasValidExecutionAnchor(task) {
 // 问题、调整记录与采用预检里点名一道工序时的可读标签；甘特另按甘特的分件写法标注。
 const taskLabel = (t) =>
   `${t.batch_id} · ${t.sequence} ${t.process_label}${t.piece_id ? '（分件 ' + t.piece_id + '）' : ''}`;
-// 一道安排自己记下的设备或人员名称：当前侧读 task.machine_label / operator_label，原侧读 task.original.machine_label / operator_label。
-// 详情、结果表与甘特条都读整道安排两侧各自的名称，同一永久资源在保留安排和新槽上可以分别显示建稿名与保存名；泳道、搜索和按资源统计的表仍按资源目录。
-const resourceLabel = (ref, label) =>
-  ref === null ? '不占设备人员' : label === null ? WorkbenchTerms.name_missing : label;
+// 一道安排自己记下的设备或人员（编码 · 名称）：当前侧读 task 的 machine_*/operator_*，原侧读 task.original 的同名字段。
+// 详情、结果表与甘特条都读整道安排两侧各自的名称与永久编码，同一永久资源在保留安排和新槽上可以分别显示建稿名与保存名；泳道、搜索和按资源统计的表仍按资源目录。
+const resourceLabel = (ref, code, label) =>
+  ref === null
+    ? '不占设备人员'
+    : WorkbenchFormat.resourceLabel(code, label === null ? WorkbenchTerms.name_missing : label);
+const sideResource = (side, kind) => resourceLabel(side[kind + '_ref'], side[kind + '_code'], side[kind + '_label']);
+// 试调工种切换与设备重叠里的设备显示：无设备引用走空态，其余统一输出“编码 · 名称”。
+const changeoverMachine = (record) =>
+  record.machine_ref === null
+    ? '不占设备人员'
+    : WorkbenchFormat.resourceLabel(record.machine_code, record.machine_label);
 // 试调页各组件共用的任务与工序对象索引：一次读取的数组只读，刷新读回新数组，按数组身份缓存。
 // byRef 按当前任务编号（task_ref）、byOpRef 按工序编号（operation_ref，传入未安排与已结案无槽工序时一并纳入）、
 // byRowRef 按当前试调安排号（task.row_ref）、byOriginalRowRef 按原安排号（task.original.row_ref）找对象；换型端点按侧取用（sideArrangements）。
@@ -126,16 +135,16 @@ function sideArrangements(tasks, side) {
   return side === 'before' ? index.byOriginalRowRef : index.byRowRef;
 }
 // 换型事件或设备重叠的一端（prefix 为 previous / next）按它所属的安排定位：arrangementsByRowRef 是这一侧的安排索引（sideArrangements）。
-// 只有 row_ref 为 null 的一端是没有安排的背景实绩：只有工序编号，task 为 null、不可定位。其余一端的安排号都在这一侧的任务里，
-// 工序身份取自这道安排。换型事件表、设备重叠表和工种切换 CSV 都按这里定位。
+// 只有 row_ref 为 null 的一端是已报工但本侧无安排的工序：展示后端下传的可读工序标签，task 为 null、不可定位。
 function resolveTrialChangeoverEndpoint(record, prefix, arrangementsByRowRef) {
   const rowRef = record[prefix + '_row_ref'];
-  if (rowRef === null) return { operationRef: record[prefix + '_operation_ref'], rowRef, task: null };
-  const task = arrangementsByRowRef.get(rowRef);
-  return { operationRef: task.operation_ref, rowRef, task };
+  const operationLabel = record[prefix + '_operation_label'] || null;
+  if (rowRef === null) return { operationLabel, task: null };
+  return { operationLabel, task: arrangementsByRowRef.get(rowRef) };
 }
-// 背景实绩一端（task 为 null）的唯一写法：工序编号加「背景实绩」，不给定位。换型事件表、设备重叠表和工种切换 CSV 都写这一句。
-const backgroundEndpointLabel = (operationRef) => '工序 ' + operationRef + '（背景实绩，无安排）';
+// 已报工但本侧无安排的一端（task 为 null）的唯一写法：可读工序标签加说明，不露内部编号、不给定位。
+const backgroundEndpointLabel = (operationLabel) =>
+  operationLabel ? `${operationLabel}（已报工，本侧无安排）` : '其他工序（已报工，本侧无安排）';
 const TrialContract = {
   check,
   target,
@@ -144,6 +153,8 @@ const TrialContract = {
   hasValidExecutionAnchor,
   taskLabel,
   resourceLabel,
+  sideResource,
+  changeoverMachine,
   taskIndexes,
   sideArrangements,
   resolveTrialChangeoverEndpoint,
@@ -158,6 +169,8 @@ export {
   hasValidExecutionAnchor,
   taskLabel,
   resourceLabel,
+  sideResource,
+  changeoverMachine,
   taskIndexes,
   sideArrangements,
   resolveTrialChangeoverEndpoint,

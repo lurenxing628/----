@@ -13,7 +13,7 @@
 # ============================================================
 
 #: 需求数量依据、执行数量依据。WorkbenchTerms.effort_quantity_bases（契约钉住）。
-EFFORT_QUANTITY_BASIS_LABELS = {"piece": "分件工序数量", "batch": "批次目标数量", "unknown": "数量依据待确认"}
+EFFORT_QUANTITY_BASIS_LABELS = {"piece": "分件工序数量", "batch": "批次目标数量", "unknown": "数量待确认"}
 #: 准备状态。WorkbenchTerms.setup_states（契约钉住）。
 SETUP_STATE_LABELS = {
     "pending": "尚需准备",
@@ -48,13 +48,13 @@ EFFORT_BASIS_LABELS = {
     "archived_operation_standard": "保存的工序标准",
 }
 #: 工时资料状态（工序变化“工时状态”、两侧所需工时与准备需求的“工时资料状态”“归档标准状态”）。页面同一格：外协工序写
-#: “外协按周期”，在制续占工序写“按预计完工续占，本次不计标准工时”（RunOperationEffort.jsx 的 hours 与 Standard、TrialResults.jsx 的工时格）。WorkbenchTerms.effort_states（契约钉住）。
+#: “外协按周期”，在加工延续工序写“在加工按预计完工延续（本次不另计标准工时）”。WorkbenchTerms.effort_states（契约钉住）。
 EFFORT_STATE_LABELS = {
     "complete": "完整",
     "partial": "部分",
     "unavailable": "缺少资料",
     "not_applicable": "外协按周期",
-    "retained_continuation": "按预计完工续占，本次不计标准工时",
+    "retained_continuation": "在加工按预计完工延续（本次不另计标准工时）",
 }
 #: 需求来源类型（evidence_source.kind）。RunOperationEffort.jsx 的 Source 组件内的 labels，页面写在函数里，契约用例读不到。
 EFFORT_EVIDENCE_SOURCE_LABELS = {
@@ -71,23 +71,25 @@ EFFORT_EVIDENCE_SOURCE_LABELS = {
 # 方案对比各表的公共列与工种切换
 # ============================================================
 
+#: 对比基准统一叫法。WorkbenchTerms.comparison_baseline。
+COMPARISON_BASELINE_LABEL = "对比基准"
 #: 工种切换的事件侧。WorkbenchTerms.changeover_sides（契约钉住）。
-CHANGEOVER_SIDE_LABELS = {"selected": "所选候选", "reference": "比较基准"}
+CHANGEOVER_SIDE_LABELS = {"selected": "所选方案", "reference": "对比基准"}
 #: 资源视角。WorkbenchTerms.resource_views（契约钉住）。
 RESOURCE_VIEW_LABELS = {"selected_batches": "本次选中批次", "full_candidate": "整份候选方案"}
-#: 比较模式。RunDecisionComparison.jsx「对照方案」下拉的行内选项文字，与后端「比较范围」附页现有写法相同。
+#: 比较模式。RunDecisionComparison.jsx「对比基准」下拉的行内选项文字，与后端「比较范围」附页现有写法相同。
 COMPARISON_MODE_LABELS = {"candidates": "同次候选", "admission_official": "排产时的正式计划"}
-#: 查看基准类型。WorkbenchTerms.candidate 与 WorkbenchTerms.baseline_plan（契约钉住）。
+#: 对比基准类型。WorkbenchTerms.candidate 与 WorkbenchTerms.baseline_plan（契约钉住）。
 BASELINE_KIND_LABELS = {"candidate": "候选方案", "admission_official": "排产时的正式计划"}
 #: 一条安排的保留原因（候选任务与正式计划行的 retention_reason，取值即 core/models/enums.py 的 RETENTION_REASON_VALUES，
 #: 两张表都由 CHECK 约束）：候选导出与方案对比导出的保留原因各格。WorkbenchTerms.retention_reasons（契约钉住）。
 RETENTION_REASON_LABELS = {
     "none": "无",
-    "report_protected": "报工保护",
-    "group_derived": "合并外协组推导",
-    "wip_continuation": "在制续占",
+    "report_protected": "已有报工，保留原安排",
+    "group_derived": "随合并外协组保留",
+    "wip_continuation": "在加工继续占机",
     "hold_window": "不重排时段保留",
-    "batch_pinned": "批次钉死",
+    "batch_pinned": "批次已锁定",
     "baseline_fill": "沿用原计划",
 }
 
@@ -183,15 +185,15 @@ SEARCH_DEPTH_TIER_LABELS = {"fast": "快速", "standard": "常规", "deep": "深
 #: 求解阶段（求解内核的 9 个阶段码，唯一映射在 core/infrastructure/solve_host.py 的 SOLVE_STAGE_CODES）：运行进度、候选来源
 #: 与保存过程的阶段都读它。WorkbenchTerms.js 的 searchStages，经 WorkbenchTerms.search_stage 读出（契约钉住）。
 SEARCH_STAGE_LABELS = {
-    "construct": "生成起始排法",
+    "construct": "生成初始方案",
     "insert_only": "只插入新批次",
-    "cutpoints": "按急单交付试切点",
-    "relax": "放宽资源后重排",
-    "profiles": "按规则生成排法",
-    "graph_ready": "按优先顺序安排工序",
-    "repair": "局部调整排法",
-    "vns": "换着方式调整排法",
-    "iterated_greedy": "继续调整工序顺序",
+    "cutpoints": "按急单交期分批试排",
+    "relax": "放宽资源限制重排",
+    "profiles": "按规则生成方案",
+    "graph_ready": "按工序关联顺序排入",
+    "repair": "局部微调方案",
+    "vns": "多方式交叉调整",
+    "iterated_greedy": "继续优化工序顺序",
 }
 #: 进步标记。WorkbenchTerms.js 的 processFlags，经 WorkbenchTerms.process_flag 读出（契约钉住）。
 PROCESS_FLAG_LABELS = {
@@ -263,8 +265,8 @@ RESOURCE_DETAIL_FIELD_LABELS = {
 
 #: 计划数量依据。PlanDetailsUI.jsx 工序详情「数量依据」一格的行内写法。
 PLAN_QUANTITY_BASIS_LABELS = {
-    "run_admission": "来自上次排产候选方案的数据，已核对采用记录",
-    "trial_creation": "来自新增试调草稿时的数据，已核对采用记录",
+    "run_admission": "来自排产候选方案",
+    "trial_creation": "来自试调草稿",
 }
 #: 计划事件类型。PlanDetailsUI.jsx 工序详情「安排类型」一格的行内写法；普通工序没有这一项。
 PLAN_EVENT_KIND_LABELS = {"point": "零工时工序"}
@@ -365,17 +367,17 @@ DECISION_BATCH_SORT_LABELS = {
     "current_priority": "当前风险优先",
     "worsened": "恶化优先",
     "improved": "改善优先",
-    "after_delay_hours": "当前拖期",
-    "delay_delta_hours": "拖期变化",
+    "after_delay_hours": "当前超期",
+    "delay_delta_hours": "超期变化",
     "finish_delta_hours": "完工变化",
     "batch_id": "批次编号",
 }
 #: 资源影响的排序。RunDecisionResources.jsx 的 sorts（契约钉住）。
 DECISION_RESOURCE_SORT_LABELS = {
-    "after_peak_utilization": "当前单日最高占用比例",
+    "after_peak_utilization": "当前单日最高占用率",
     "after_utilization": "当前班表内占用比例",
     "utilization_delta": "占用比例增幅",
-    "after_demand_hours": "当前逐工序占用合计",
+    "after_demand_hours": "当前班内工序总工时",
     "after_available_hours": "当前可排总时长",
     "label": "资源名称",
 }
@@ -384,8 +386,8 @@ DECISION_PRESSURE_FILTER_LABELS = {
     "all": "全部资源",
     "high_pressure": "高负荷",
     "demand_overload": "需求超载",
-    "off_shift_actual_work": "非工作时段实绩",
-    "zero_capacity_reservation": "零容量时段预约",
+    "off_shift_actual_work": "非工作时段报工",
+    "zero_capacity_reservation": "排在非工作时段",
     "conflicts": "班表内冲突",
     "unknown": "班表待确认",
 }
@@ -414,9 +416,8 @@ DECISION_PROCESS_SORT_LABELS = {"seq": "排法计算顺序", "primary_value": "�
 # 新起叫法：页面暂无对应叫法，叫法按产生它的代码定
 # ============================================================
 
-#: 实际工作片段状态。页面暂无对应叫法。资源投影按时段内有无已保存的现场报工实绩段写 recorded / not_recorded
-#: （facts/resource_projection.py）；计划安排跨度不算实际工作片段。资源导出的「实际工作片段状态」列用这组叫法。
-ACTUAL_WORK_STATE_LABELS = {"recorded": "已保存现场工作片段", "not_recorded": "未记录实际工作片段"}
+#: 实际工作片段状态。资源投影按时段内有无已保存的现场报工写 recorded / not_recorded。
+ACTUAL_WORK_STATE_LABELS = {"recorded": "有现场报工", "not_recorded": "无现场报工"}
 #: 范围成员类型。页面暂无对应叫法。评价范围的两组成员：已安排工序、已排齐批次；
 #: 页面同一组数字写作“已安排 N 道工序，已排齐 N 批”（RunCandidateControls.jsx）。
 SCOPE_MEMBER_KIND_LABELS = {"scheduled_operation": "已安排工序", "complete_batch": "已排齐批次"}
@@ -511,7 +512,7 @@ DECISION_ARRANGEMENT_STATE_LABELS = {
     "deferred": "待料未排",
     "closed_out": "已结案退出",
     "missing": "未安排",
-    "unavailable": "比较基准缺失",
+    "unavailable": "无对比方案",
 }
 #: 「比较范围」附页“筛选条件”的项目名，按明细页签分开（同一个 change_kind 在批次页签叫“变化”、在工序页签叫“工序变化”）；
 #: 每个页签的键就是这个页签导出时收的全部筛选条件。取各页筛选控件旁的行内标签（RunDecisionDetails.jsx、RunDecisionResources.jsx、
@@ -538,8 +539,8 @@ DECISION_FILTER_FIELD_LABELS = {
     "resources": {
         "resource_kind": "资源类型",
         "grain": "时间粒度",
-        "display_start": "小时筛选起点（含）",
-        "display_end": "小时筛选终点（不含）",
+        "display_start": "小时筛选起点",
+        "display_end": "小时筛选终点",
         "pressure_threshold": "关注线",
         "resource_ref": "资源",
         "pressure_filter": "状态",
@@ -550,10 +551,10 @@ DECISION_FILTER_FIELD_LABELS = {
         "resource_kind": "资源类型",
         "resource_ref": "资源",
         "grain": "时间粒度",
-        "display_start": "小时筛选起点（含）",
-        "display_end": "小时筛选终点（不含）",
-        "bucket_start": "所选时段起点（含）",
-        "bucket_end": "所选时段终点（不含）",
+        "display_start": "小时筛选起点",
+        "display_end": "小时筛选终点",
+        "bucket_start": "所选时段起点",
+        "bucket_end": "所选时段终点",
         "pressure_threshold": "关注线",
     },
     "preparation": {

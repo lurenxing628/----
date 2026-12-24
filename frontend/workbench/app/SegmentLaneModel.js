@@ -9,18 +9,18 @@ import { instant } from './PointGanttModel.js';
 function barKey(rowRef, segIndex, baseline = false) {
   return (baseline ? 'baseline:' : '') + rowRef + (segIndex === null ? '' : '#seg:' + segIndex);
 }
-// 分段角色：'planned' 为续占尾段/计划预约段，其余（'actual' 或历史无 role 字段）为历史实绩段。
+// 分段角色：'planned' 为续排段，'actual' 为报工段，其余历史无 role 字段写“分段”。
 const isPlanned = (seg) => seg.role === 'planned';
 const isActual = (seg) => seg.role !== 'planned';
-const roleLabel = (seg) => (isPlanned(seg) ? '计划段' : seg.role === 'actual' ? '实绩段' : '实占段');
-// 分段序号对用户从 1 数起，并写出这道工序共有几段；带 role 时区分实绩与计划，历史无 role 字段沿用“实占”。
+const roleLabel = (seg) => (isPlanned(seg) ? '续排段' : seg.role === 'actual' ? '报工段' : '分段');
+// 分段序号对用户从 1 数起，并写出这道工序共有几段；带 role 时区分报工与续排。
 const segmentOrdinal = (segIndex, count, seg) =>
   '第 ' +
   (segIndex + 1) +
   ' / ' +
   count +
   ' 段' +
-  (isPlanned(seg) ? '计划' : seg.role === 'actual' ? '实绩' : '实占') +
+  (isPlanned(seg) ? '（续排）' : seg.role === 'actual' ? '（报工）' : '') +
   '：';
 function actualSegments(side) {
   return side.occupied_segments.filter(isActual);

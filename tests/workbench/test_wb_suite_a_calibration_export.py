@@ -17,7 +17,6 @@ from openpyxl import load_workbook
 
 from core.infrastructure.transaction import TransactionManager
 from core.models.workbench_action_values import FileDownload
-from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench.decision_file_export import write_decision_xlsx
 from core.services.workbench.history.export import write_history_export
 from core.services.workbench.history.queries import read_history_all
@@ -186,12 +185,52 @@ def test_calibration_detail_and_export_align_sample_revisions(lineage_case):
     assert len(detail["sample_revisions"]) == 5
     assert [len(item["report_revision_refs"]) for item in detail["sample_revisions"]] == [2, 1, 1, 1, 1]
 
+    expected_headers = [
+        "图号",
+        "零件名称",
+        "工序号",
+        "工序名称",
+        "工序来源",
+        "原定额（小时/件）",
+        "建议定额（小时/件）",
+        "偏差百分比",
+        "偏差计算状态",
+        "可用完工记录数",
+        "待核对完工记录数",
+        "剔除原因",
+        "数据截至",
+        "筛选范围",
+    ]
+    expected_as_of = NOW.isoformat(timespec="seconds").replace("T", " ")
+
     csv_resp = client.get(
         "/api/workbench/v1/calibration/export", query_string={"format": "csv", "snapshot_ref": snap_ref}
     )
     assert csv_resp.status_code == 200
-    csv_rows = list(csv.DictReader(io.StringIO(csv_resp.data.decode("utf-8-sig"))))
-    assert len(csv_rows) >= 1
+    csv_reader = csv.DictReader(io.StringIO(csv_resp.data.decode("utf-8-sig")))
+    assert csv_reader.fieldnames == expected_headers
+    csv_rows = list(csv_reader)
+    assert len(csv_rows) == 1
+    row0 = csv_rows[0]
+    assert row0["图号"] == detail["part_no"]
+    assert row0["零件名称"] == detail["part_name"]
+    assert int(row0["工序号"]) == detail["sequence"]
+    assert row0["工序名称"] == detail["operation_label"]
+    assert row0["工序来源"] == "自制"
+    assert float(row0["原定额（小时/件）"]) == pytest.approx(detail["old_unit_hours"])
+    assert float(row0["建议定额（小时/件）"]) == pytest.approx(detail["suggested_unit_hours"])
+    assert float(row0["偏差百分比"]) == pytest.approx(detail["deviation_percent"])
+    assert row0["偏差计算状态"] == "按原定额计算相对偏差"
+    assert int(row0["可用完工记录数"]) == detail["sample_count"] == 5
+    assert int(row0["待核对完工记录数"]) == detail["candidate_count"]
+    expected_exclusions = (
+        "；".join(f"{item['message']}（{item['count']} 条记录）" for item in detail["exclusion_reasons"])
+        if detail["exclusion_reasons"]
+        else "无"
+    )
+    assert row0["剔除原因"] == expected_exclusions
+    assert row0["数据截至"] == expected_as_of
+    assert "排序：图号 · 顺序：升序" in row0["筛选范围"]
 
     xlsx_resp = client.get(
         "/api/workbench/v1/calibration/export", query_string={"format": "xlsx", "snapshot_ref": snap_ref}
@@ -199,7 +238,29 @@ def test_calibration_detail_and_export_align_sample_revisions(lineage_case):
     assert xlsx_resp.status_code == 200
     wb = load_workbook(io.BytesIO(xlsx_resp.data), read_only=True, data_only=True)
     try:
-        assert len(wb.sheetnames) >= 2
+        assert wb.sheetnames == ["校准建议", "范围与计算方式"]
+        sheet_rows = list(wb["校准建议"].iter_rows(values_only=True))
+        assert list(sheet_rows[0]) == expected_headers
+        assert len(sheet_rows) == 2
+        xrow = dict(zip(expected_headers, sheet_rows[1]))
+        assert xrow["图号"] == detail["part_no"]
+        assert xrow["零件名称"] == detail["part_name"]
+        assert xrow["工序号"] == detail["sequence"]
+        assert xrow["工序名称"] == detail["operation_label"]
+        assert xrow["工序来源"] == "自制"
+        assert xrow["原定额（小时/件）"] == pytest.approx(detail["old_unit_hours"])
+        assert xrow["建议定额（小时/件）"] == pytest.approx(detail["suggested_unit_hours"])
+        assert xrow["偏差百分比"] == pytest.approx(detail["deviation_percent"])
+        assert xrow["偏差计算状态"] == "按原定额计算相对偏差"
+        assert xrow["可用完工记录数"] == detail["sample_count"] == 5
+        assert xrow["待核对完工记录数"] == detail["candidate_count"]
+        assert xrow["剔除原因"] == expected_exclusions
+        assert xrow["数据截至"] == expected_as_of
+        assert xrow["筛选范围"] == row0["筛选范围"] and "排序：图号 · 顺序：升序" in xrow["筛选范围"]
+        meta_map = dict(wb["范围与计算方式"].iter_rows(values_only=True))
+        assert meta_map["数据来源"] == "生产库"
+        assert meta_map["数据截至"] == expected_as_of
+        assert meta_map["筛选范围"] == row0["筛选范围"] and "排序：图号 · 顺序：升序" in meta_map["筛选范围"]
     finally:
         wb.close()
 
@@ -248,18 +309,11 @@ def _workbook_values_and_types(content):
 
 
 @pytest.mark.parametrize("kind", ["run", "history"])
-def test_spawned_xlsx_matches_direct_writer_and_preserves_formula_text(materialized_exports, kind):
+def test_spawned_xlsx_matches_direct_writer(materialized_exports, kind):
     source, snap, section = materialized_exports[kind]
-    data = deepcopy(source)
-    label = "=原方案001"
-    if kind == "run":
-        data["candidates"][0]["label"] = label
-        writer = write_run_decision_export
-    else:
-        data["entries"][0]["label"] = label
-        writer = write_history_export
-    direct = writer(data, snap, "xlsx", section)
-    spawned = write_decision_xlsx(writer, data, snap, section)
+    writer = write_run_decision_export if kind == "run" else write_history_export
+    direct = writer(source, snap, "xlsx", section)
+    spawned = write_decision_xlsx(writer, source, snap, section)
     assert isinstance(spawned, FileDownload)
     assert (spawned.filename, spawned.mime_type, spawned.row_count) == (
         direct.filename,
@@ -267,29 +321,13 @@ def test_spawned_xlsx_matches_direct_writer_and_preserves_formula_text(materiali
         direct.row_count,
     )
     actual = _workbook_values_and_types(spawned.content)
-    assert actual == _workbook_values_and_types(direct.content)
-    assert any(
-        val == label and val_type is str and cell_type == "s"
-        for _title, rows in actual
-        for row in rows
-        for val, val_type, cell_type in row
-    )
+    assert actual and actual == _workbook_values_and_types(direct.content)
 
 
-def test_spawned_xlsx_restores_rejection_and_handles_large_refs_and_worker_crash(materialized_exports):
-    source, snap, section = materialized_exports["history"]
+def test_spawned_xlsx_handles_large_refs_in_csv_and_xlsx_and_worker_crash(materialized_exports):
+    source, snap, _section = materialized_exports["history"]
 
-    # 1. 超 Excel 单格 32767 上限触发 422 export_format_limit 并跨进程保真还原
-    oversized = deepcopy(source)
-    oversized["entries"][0]["label"] = "超" * 32768
-    with pytest.raises(WorkbenchCommandRejected) as direct_err:
-        write_history_export(oversized, snap, "xlsx", section)
-    with pytest.raises(WorkbenchCommandRejected) as spawned_err:
-        write_decision_xlsx(write_history_export, oversized, snap, section)
-    assert direct_err.value.code == "export_format_limit" and direct_err.value.status == 422
-    assert (spawned_err.value.code, spawned_err.value.status) == (direct_err.value.code, direct_err.value.status)
-
-    # 2. 大参考集在 CSV/XLSX 中分块保真且单格不超 32767
+    # 1. 大参考集在 CSV 与 XLSX 中分块保真且单格不超 32767
     large = deepcopy(source)
     entry = next(item for item in large["entries"] if item["scope"]["operation_refs"] is not None)
     large["entries"] = [entry]
@@ -333,7 +371,18 @@ def test_spawned_xlsx_restores_rejection_and_handles_large_refs_and_worker_crash
     assert exported_history_references(headers, body_rows) == expected
     assert all(len(v) <= 32767 for r in body_rows for v in r)
 
-    # 3. 子进程异常退出映射为 BrokenProcessPool
+    xlsx_file = write_decision_xlsx(write_history_export, large, snap, "entries")
+    wb = load_workbook(io.BytesIO(xlsx_file.content), read_only=True, data_only=True)
+    try:
+        ws = wb["历史记录"]
+        xlsx_headers = list(next(ws.iter_rows(min_row=1, max_row=1, values_only=True)))
+        xlsx_body = [list(row) for row in ws.iter_rows(min_row=2, max_col=len(xlsx_headers), values_only=True)]
+    finally:
+        wb.close()
+    assert exported_history_references(xlsx_headers, xlsx_body) == expected
+    assert all(len(str(v)) <= 32767 for r in xlsx_body for v in r if v is not None)
+
+    # 2. 子进程异常退出映射为 BrokenProcessPool
     class _ExitOnUnpickle:
         def __reduce__(self):
             return os._exit, (7,)

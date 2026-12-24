@@ -251,11 +251,10 @@ def export_utilization_xlsx(
                 "班表内占用(小时)",
                 "任务数",
                 "可用工时(小时)",
-                "整窗占用率(%)",
+                "班表占用率(%)",
                 "累计负荷(小时)",
                 "重叠负荷(小时)",
                 "班表外占用(小时)",
-                "计算方式版本",
                 "计算说明",
             ]
             if write_only:
@@ -273,7 +272,6 @@ def export_utilization_xlsx(
                     row["summed_load_hours"],
                     row["overlap_hours"],
                     row["outside_calendar_hours"],
-                    row["metric_version"],
                     row["availability_note"],
                 ]
                 if write_only:

@@ -1,6 +1,6 @@
 import React from './shared/runtime/react.js';
 import B from './BatchContract.js';
-import { Button, Modal, Field, focusFirstInvalid } from './ResourceControls.jsx';
+import { Button, CommandAction, Modal, Field, focusFirstInvalid } from './ResourceControls.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchHandlerMemory from './WorkbenchHandlerMemory.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
@@ -28,7 +28,6 @@ function BatchWithdrawDialog({ basis, subjectRetired, command, onClose, settleme
   const editLocked = locked || command.unconfirmed;
   const entered = memory.changed(value.declared_operator) || value.reason !== '';
   const filled = value.declared_operator.trim() !== '' && value.reason.trim() !== '';
-  const memoryHint = memory.hint(value.declared_operator, !editLocked);
   const guardOwner = WorkbenchGuards.useDirtyGuard({
     dirty: subjectGuardDirty(subjectRetired, entered, { done, busy: command.busy, unconfirmed: command.unconfirmed }),
     message: '撤出登记尚未完成，离开会放弃本次填写。',
@@ -57,14 +56,10 @@ function BatchWithdrawDialog({ basis, subjectRetired, command, onClose, settleme
     : !basis.usable(context.write_token)
       ? '批次资料已变化，请关闭后重新打开撤出，会先读取最新资料。'
       : B.reason(context, 'withdraw') || (!filled ? '请填写' + WorkbenchTerms.handler + '和撤出原因。' : '');
-  const blocked = command.unconfirmed ? locked : locked || Boolean(reason);
+  const blocked = locked || Boolean(reason);
   function submit(event) {
     event.preventDefault();
-    if (blocked) return;
-    if (command.unconfirmed) {
-      command.replay();
-      return;
-    }
+    if (command.unconfirmed || blocked) return;
     command.submit('batch', 'withdraw', entity.ref, context, value);
   }
   const set = (key) => (event) => {
@@ -84,17 +79,19 @@ function BatchWithdrawDialog({ basis, subjectRetired, command, onClose, settleme
             {done ? '关闭' : '取消'}
           </Button>
           {!done && (
-            <Button
-              type="submit"
-              form={form}
-              icon="check"
-              className="btn danger"
-              disabled={blocked}
-              reasonDisplay="inline"
-              reason={command.unconfirmed ? '' : reason}
-            >
-              确认撤出
-            </Button>
+            <CommandAction pending={command.unconfirmed} busy={command.busy} locked={locked} onReplay={command.replay}>
+              <Button
+                type="submit"
+                form={form}
+                icon="check"
+                className="btn danger"
+                disabled={blocked}
+                reasonDisplay="inline"
+                reason={reason}
+              >
+                确认撤出
+              </Button>
+            </CommandAction>
           )}
         </>
       }
@@ -103,13 +100,7 @@ function BatchWithdrawDialog({ basis, subjectRetired, command, onClose, settleme
         <p>当前计划：{B.membership(entity.plan_membership)}</p>
         <p>撤出后不能撤销；要做时在排产里重新勾选这个批次；历史版本照常可以回看。</p>
         <div className="fgrid batch-fields">
-          <Field
-            label={WorkbenchTerms.handler}
-            path="declared_operator"
-            error={command.error}
-            hint={memoryHint || undefined}
-            required
-          >
+          <Field label={WorkbenchTerms.handler} path="declared_operator" error={command.error} required>
             <input
               value={value.declared_operator}
               maxLength={200}
@@ -121,11 +112,6 @@ function BatchWithdrawDialog({ basis, subjectRetired, command, onClose, settleme
             <textarea value={value.reason} disabled={editLocked} onChange={set('reason')} />
           </Field>
         </div>
-        {memory.notice && (
-          <p className="fhint" role="status">
-            {memory.notice}
-          </p>
-        )}
         <Feedback command={command} excludePaths={['declared_operator', 'reason']} settlement={settlement} />
         {done && <SavedResult settlement={settlement} />}
       </form>

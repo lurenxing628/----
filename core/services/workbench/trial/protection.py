@@ -133,7 +133,7 @@ def pinned_issue(row, seed, *, changed):
     if changed:
         return issue(
             "pinned_arrangement_changed",
-            head + "；试调里的安排和它不同，不能正式采用。请处理现场或先解除该批次钉死。",
+            head + "；试调里的安排和它不同，不能正式采用。请改回原安排，或先解除该批次钉死。",
             row["task_ref"],
         )
     return issue("task_pinned", head + "，试调不能改它。如需调整，请先解除该批次钉死。", row["task_ref"])
@@ -353,13 +353,13 @@ class TrialProtection:
         ):
             return issue(
                 "scenario_execution_anchor_outdated",
-                "这道工序原排产依据的报工记录已撤销或变更，不能继续调整或采用，请重新排产。",
+                "这道工序原来的报工记录已撤销或变更，不能继续调整或采用，请重新排产。",
                 ref,
             )
         if orig_is_merged and op_id not in self.cycles:
             return issue(
                 "scenario_execution_anchor_outdated",
-                "这道工序原排产依据的合并外协组报工记录已撤销或变更，不能继续调整或采用，请重新排产。",
+                "这道工序原来的合并外协组报工记录已撤销或变更，不能继续调整或采用，请重新排产。",
                 ref,
             )
         fact = self.dispositions.get(op_id)
@@ -369,7 +369,7 @@ class TrialProtection:
         ):
             return issue(
                 "scenario_execution_anchor_outdated",
-                "这道工序原排产依据的在制续占记录已变更，不能继续调整或采用，请重新排产。",
+                "这道工序的在制开工或预计完工记录已变更，不能继续调整或采用，请重新排产。",
                 ref,
             )
         live_issue = self._live_execution_issue(op_ref, op_id)
@@ -383,7 +383,7 @@ class TrialProtection:
         if original["execution"]["execution_state"] != "unreported":
             return issue(
                 "scenario_execution_anchor_outdated",
-                "这道工序原排产依据的报工记录已撤销或变更，不能继续调整或采用，请重新排产。",
+                "这道工序原来的报工记录已撤销或变更，不能继续调整或采用，请重新排产。",
                 ref,
             )
         return None

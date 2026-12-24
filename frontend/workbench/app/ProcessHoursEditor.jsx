@@ -3,7 +3,7 @@ import C from './resource-contract.js';
 import P from './ProcessContract.js';
 import { useGuardedRun } from './shared/session/preview-session.js';
 import E from './ProcessStageEditor.jsx';
-import { Button, FieldCell, Issues } from './ResourceControls.jsx';
+import { Button, CommandAction, FieldCell, Issues } from './ResourceControls.jsx';
 import ProcessFileButtons from './ProcessControls.jsx';
 import ProcessGroupEditor from './ProcessGroupEditor.jsx';
 import { failure, parseDecimalText, sameNumText, sameRefSet, reconcileNotice } from './shared/contract/kit.js';
@@ -186,6 +186,7 @@ function ProcessHoursEditor({
   basis,
   command,
   guardOwner,
+  active: isActive = true,
   disabled,
   subjectRetired,
   onDirty,
@@ -272,12 +273,7 @@ function ProcessHoursEditor({
     command.clearRejection();
   }
   async function save() {
-    if (command.unconfirmed && !blocked) {
-      model.setError(null);
-      await command.replay();
-      return;
-    }
-    if (blocked || retired || stageReason) return;
+    if (command.unconfirmed || blocked || retired || stageReason) return;
     try {
       const body = input(entity, draft);
       model.setError(null);
@@ -432,11 +428,11 @@ function ProcessHoursEditor({
             disabled={blocked || retired || Boolean(command.unconfirmed) || entity.workflow.route.state !== 'confirmed'}
             onClick={() => setGroupsOpen(true)}
           >
-            管理外协段
+            管理合并外协组
           </Button>
         </div>
         <p className="muted">
-          同一次送出的连续外协工序可设为一段，整段只计算一次统一周期。中间回厂加工后再送出的工序请另建一段。
+          同一次送出的连续外协工序可设为一个合并外协组，整组只计算一次合并周期。中间回厂加工后再送出的工序请另建一组。
         </p>
         <div className="wb-table-frame">
           <table className="tbl wb-table wb-table--editable" aria-label="外协周期明细">
@@ -466,7 +462,7 @@ function ProcessHoursEditor({
                       {cycle ? (
                         <span className="process-group-cycle" data-process-cycle-group={row.external_group_ref}>
                           {cycle}
-                          <small>在下方外协组填写统一周期</small>
+                          <small>在下方外协组填写合并周期</small>
                         </span>
                       ) : (
                         cell(row, 'external_days', '外协周期', true)
@@ -490,7 +486,7 @@ function ProcessHoursEditor({
             totals={draft.groups}
             disabled={editBlocked}
             onTotal={changeGroup}
-            title="外协段统一周期"
+            title="外协组合并周期"
             error={shownError}
           />
         )}
@@ -536,16 +532,26 @@ function ProcessHoursEditor({
         page={E.errorPage(shownError, entity.operations, paging.page.size, cellKeys)}
       />
       <div className="pd-foot sticky">
-        <span className="muted">保存全部 {active.length} 道有效工序，包含其他页和筛选隐藏的工序。</span>
-        <Button
-          className="btn primary"
-          icon="check"
-          disabled={blocked || (!command.unconfirmed && retired)}
-          reason={command.unconfirmed ? '' : stageReason}
-          onClick={save}
+        <span className="muted">保存全部 {active.length} 道有效工序（含其他页及筛选隐藏工序）。</span>
+        <CommandAction
+          pending={isActive && !groupsOpen && command.unconfirmed}
+          busy={command.busy}
+          locked={blocked}
+          onReplay={() => {
+            model.setError(null);
+            command.replay();
+          }}
         >
-          保存工时
-        </Button>
+          <Button
+            className="btn primary"
+            icon="check"
+            disabled={blocked || retired}
+            reason={stageReason}
+            onClick={save}
+          >
+            保存工时
+          </Button>
+        </CommandAction>
       </div>
       {groupsOpen && (
         <ProcessGroupEditor

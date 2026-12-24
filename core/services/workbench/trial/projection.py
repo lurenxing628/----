@@ -46,7 +46,7 @@ def _baseline_freshness(admission_baseline: Mapping[str, Any], live_baseline: Ma
         "current": current,
         "baseline": {"plan_ref": admission_baseline["plan_ref"], "version": admission_baseline["version"]},
         "current_official": {"plan_ref": live_baseline["plan_ref"], "version": live_baseline["version"]},
-        "message": None if current else "建草稿时的正式计划已经变了，草稿没有自动切到最新计划。",
+        "message": None if current else "建草稿时的正式计划已更新。",
     }
 
 
@@ -60,6 +60,7 @@ def tasks_projection(
     after_efforts,
     closed_reasons,
     labels: TrialLabels,
+    resource_codes: Mapping[str, str],
 ):
     """A draft's tasks: ``evaluation`` is the check of these rows (``TrialEvaluation``); every task also says why the
     draft takes no edit (``closed_reasons``: its ``draft_closed`` once discarded), after the task's own reasons.
@@ -98,6 +99,7 @@ def tasks_projection(
             change=row_changes[row["row_ref"]],
             hours_result=hours_result,
             labels=labels,
+            resource_codes=resource_codes,
         )
         reasons = [value for value in (blocked, task["duration_reason"]) if value] + closed_reasons
         paused = evaluation.paused_remainders.get(op_ref)
@@ -119,7 +121,18 @@ def tasks_projection(
     return tasks
 
 
-def scenario_tasks(saved, rows, origin, *, trial_intervals, active_refs, effective_refs, saved_efforts, labels):
+def scenario_tasks(
+    saved,
+    rows,
+    origin,
+    *,
+    trial_intervals,
+    active_refs,
+    effective_refs,
+    saved_efforts,
+    labels,
+    resource_codes: Mapping[str, str],
+):
     """A saved scenario's public tasks, projected again by the draft's task projection from its rows
     (``rows`` in the same order as ``saved["tasks"]``; ``active_refs`` and
     ``effective_refs`` the operation refs of the rows and the members still effective when it was saved,
@@ -155,6 +168,7 @@ def scenario_tasks(saved, rows, origin, *, trial_intervals, active_refs, effecti
             change=trial_row_change(row, settled, participating, origin=origin),
             hours_result=hours_result,
             labels=labels,
+            resource_codes=resource_codes,
         )
         task["edit_context"] = scenario_edit_context(row["task_ref"], left[row["row_ref"]])
         tasks.append(task)
@@ -222,6 +236,7 @@ def _task_projection(
     change,
     hours_result,
     labels,
+    resource_codes: Mapping[str, str],
 ):
     """One trial row as a task: everything but its edit context comes from the row, its settled facts (``settled``,
     ``TrialRowFacts``: both sides' witnesses, its timepoint execution, its selected current arrangement and the current
@@ -254,6 +269,10 @@ def _task_projection(
     original_dto.update(
         row_ref=row["source_row_ref"],
         **{
+            kind + "_code": None if orig_arr[kind + "_ref"] is None else resource_codes[orig_arr[kind + "_ref"]]
+            for kind in ("machine", "operator")
+        },
+        **{
             kind + "_label": labels.original_resource(row, kind, orig_arr[kind + "_ref"], actual_index=None).label
             for kind in ("machine", "operator")
         },
@@ -282,6 +301,10 @@ def _task_projection(
         "due_date": due_batch["due_date"],
         "locked": locked,
         **{key: current[key] for key in ("machine_ref", "operator_ref", "start", "end")},
+        **{
+            kind + "_code": None if current[kind + "_ref"] is None else resource_codes[current[kind + "_ref"]]
+            for kind in ("machine", "operator")
+        },
         **{
             kind + "_label": labels.current_resource(kind, current[kind + "_ref"], new_slot=new_slot).label
             for kind in ("machine", "operator")
@@ -499,7 +522,7 @@ def _display_fields(task):
         task[key] = value
 
 
-def draft_projection(head, rows, evaluation, live, context_factory):
+def draft_projection(head, rows, evaluation, live, context_factory, *, resource_codes: Mapping[str, str]):
     """A draft read's full view. ``evaluation`` is the check of ``rows`` (``TrialEvaluation``); every part of the
     projection reads it. The current side's capacity counts the completed actuals of the closed-out members without a
     trial row (``occupancy.closed_out_actuals``). Its changeovers count the completed work its effective rows do not
@@ -512,9 +535,7 @@ def draft_projection(head, rows, evaluation, live, context_factory):
     # 已放弃的草稿只读：写入上下文与每道任务（排在任务自身原因之后）同说这一条；写入绑定只给还能改的草稿签发，
     # 已放弃的草稿不建写入快照。
     closed = (
-        []
-        if head["status"] == "editing"
-        else [{"code": "draft_closed", "message": "该草稿已明确放弃，只能读取原记录。"}]
+        [] if head["status"] == "editing" else [{"code": "draft_closed", "message": "该草稿已放弃，只能查看不能修改。"}]
     )
     if not closed:
         context = context_factory(
@@ -572,6 +593,7 @@ def draft_projection(head, rows, evaluation, live, context_factory):
         after_efforts=after_efforts,
         closed_reasons=closed,
         labels=labels,
+        resource_codes=resource_codes,
     )
     pairs, preparation = preparation_projection(
         admission,
@@ -612,6 +634,7 @@ def draft_projection(head, rows, evaluation, live, context_factory):
             active_refs=evaluation.active_refs,
             actuals=admission_actuals(origin, evaluation.active_refs),
         ),
+        resource_codes=resource_codes,
     )
     capacity = trial_capacity(
         origin.calendar_tables,
@@ -669,8 +692,8 @@ def draft_projection(head, rows, evaluation, live, context_factory):
 
 #: 没有安排、建稿前已退出本次试调或之后已删除的来源成员在未安排清单里的说明，按原因码。
 _UNPLANNED_EXIT_MESSAGES = {
-    IDENTITY_CHANGED: "这道工序在基础方案中没有安排，之后已删除或被替换。",
-    BATCH_WITHDRAWN: "这道工序在基础方案中没有安排，所在批次已在当前正式计划撤出，不参与本次试调。",
+    IDENTITY_CHANGED: "这道工序在来源计划中没有安排，之后已删除或被替换。",
+    BATCH_WITHDRAWN: "这道工序在来源计划中没有安排，所在批次已在当前正式计划撤出，不参与本次试调。",
 }
 
 
@@ -706,9 +729,9 @@ def unplanned_operations(contexts, unarranged_issues, *, closed_out_unarranged_r
         else:
             item["reason"] = {
                 "code": "base_operation_unscheduled",
-                "message": "这道工序在基础方案中因待料暂缓安排。"
+                "message": "这道工序在来源计划中因待料暂缓安排。"
                 if context["source_deferred"]
-                else "这道工序在基础方案中没有安排。",
+                else "这道工序在来源计划中没有安排。",
             }
         result.append(item)
     return result

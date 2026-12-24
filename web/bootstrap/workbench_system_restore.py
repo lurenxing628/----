@@ -256,7 +256,7 @@ class WorkbenchSystemRestoreHost(SystemRestoreHost):
         conn = g.get("db")
         if conn is None or conn.in_transaction:
             raise MaintenanceAdmissionRejected(
-                "maintenance_active", "还有没结束的数据库操作，恢复没有执行。请稍后重新点「恢复」。"
+                "maintenance_active", "还有没结束的数据库操作，恢复没有执行。请稍后重新点「恢复备份」。"
             )
         row, admitted = self._prepare(service, guard, job_ref=job_ref)
         with closing(admitted.connection):
@@ -284,7 +284,7 @@ class WorkbenchSystemRestoreHost(SystemRestoreHost):
                     state="failed",
                     code="busy",
                     database_origin="unchanged",
-                    message="还有没结束的请求或排产任务，恢复没有执行，原数据库没有改动。请重启本软件后再试。",
+                    message="还有没结束的操作或排产任务，恢复没有执行，原数据库没有改动。请重启本软件后再试。",
                     log_message="Restore drain-failure journal write failed: job_ref=%s",
                 )
             try:
@@ -415,7 +415,7 @@ class WorkbenchSystemRestoreHost(SystemRestoreHost):
     def _require_accepting(self):
         if not self._accepting():
             raise MaintenanceWindowError(
-                "busy", "本软件正在停止或另有维护在进行，恢复没有执行，原数据库没有改动。请稍后重新点「恢复」。"
+                "busy", "本软件正在停止或另有维护在进行，恢复没有执行，原数据库没有改动。请稍后重新点「恢复备份」。"
             )
 
     def _check_ready(self):

@@ -11,6 +11,7 @@ from core.infrastructure.wire_codec import (
     DLV_OVERDUE_PLANNED,
 )
 from core.models.enums import DueState
+from core.models.resource_identity import resource_display_label
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_plan_scope import PlanReadScope
 from core.models.workbench_resource_file import DISPLAY_NAMES
@@ -62,7 +63,7 @@ CATALOG_COLUMNS = {
         ("hours", "班表内占用（小时）"),
         ("task_count", "计划任务数"),
         ("capacity_hours", "可用工时（小时）"),
-        ("utilization_percent", "整窗占用率（%）"),
+        ("utilization_percent", "班表占用率（%）"),
         ("summed_load_hours", "累计负荷（小时）"),
         ("overlap_hours", "重叠负荷（小时）"),
         ("outside_calendar_hours", "班表外占用（小时）"),
@@ -84,13 +85,13 @@ CATALOG_CONTEXT = {
     ),
     "utilization": (
         "当前正式计划与逐资源工作日历",
-        "整窗占用率按班表内有效占用 ÷ 可用工时计算；设备扣除停机按单台计，人员使用个人日历并按同时看机上限折算机位容量。超出上限的重叠负荷与班表外占用单列，班表效率不改变时间轴占用。",
+        "占用率按班表内有效占用 ÷ 可用工时计算；设备扣除停机按单台计，人员使用个人日历并按同时看机上限折算机位容量。超出上限的重叠负荷与班表外占用单列，班表效率不改变时间轴占用。",
     ),
     "downtime": ("当前正式计划与有效停机记录", "按已登记的停机记录统计。"),
 }
 
-# 各报表的读快照只绑它实际读到的来源：超期读批次交期与报工台账，整窗占用率与停机影响不读批次与报工，
-# 现场报工和改批次不让它们过期；只有整窗占用率读逐资源日历与人员，停机影响只读停机设备的名称与计划区间。
+# 各报表的读快照只绑它实际读到的来源：超期读批次交期与报工台账，班表占用率与停机影响不读批次与报工，
+# 现场报工和改批次不让它们过期；只有班表占用率读逐资源日历与人员，停机影响只读停机设备的名称与计划区间。
 CATALOG_SOURCE_KEYS = {
     "overdue": OVERDUE_CATALOG_SOURCE_KEYS,
     "utilization": UTILIZATION_CATALOG_SOURCE_KEYS,
@@ -169,7 +170,7 @@ def catalog_facts(
         mapping = plan_context.active_map(kind, values)
         if set(mapping) != values:
             raise WorkbenchCommandRejected(
-                "identity_missing", "这张报表里有批次或资源的编号读不到，报表没有生成。请到资料总览核对后再打开。"
+                "identity_missing", "这张报表里有批次或资源的编号读不到，请到资料总览核对后再打开。"
             )
         identities[kind] = {key: value.ref for key, value in mapping.items()}
     if scope.kind == "overdue":
@@ -329,10 +330,9 @@ def _resource_rows(facts, report):
     for kind, collection in RESOURCE_COLLECTIONS[scope.kind]:
         for row in report[collection]:
             resource_ref = _identity(facts, kind, row[kind + "_id"])
-            # 名称没填时显示「名称未填写」；其余列都是报表算出的必有键。
             public = {
                 "resource_ref": resource_ref,
-                "resource_label": row[kind + "_name"] or "名称未填写",
+                "resource_label": resource_display_label(row[kind + "_id"], row[kind + "_name"]),
                 "resource_kind": kind,
                 "resource_kind_label": DISPLAY_NAMES[kind],
             }
@@ -453,9 +453,7 @@ def catalog_export_cohort(facts, page, *, as_of: datetime, include_sources: bool
 
 def export_catalog_xlsx(reader, data, ordered, selected, snapshot, decision):
     if not selected:
-        raise WorkbenchCommandRejected(
-            "empty_export", "当前筛选范围里没有可导出的结果，没有开始下载。请放宽筛选条件后重试。", 422
-        )
+        raise WorkbenchCommandRejected("empty_export", "当前筛选范围里没有可导出的结果，请放宽筛选条件后重试。", 422)
     kind = data["topic"]
 
     def render(write_only=False):

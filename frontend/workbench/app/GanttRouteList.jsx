@@ -13,9 +13,7 @@ function RouteGroup({ group, target, previous, loadedRefs, onSelect, disabled, c
       {group.nodes.map((node) => {
         const outside = !loadedRefs.has(node.task_ref),
           parents = previous.get(node.task_ref);
-        const start = F.dateTime(node.start),
-          end = F.dateTime(node.end),
-          sameDay = start.slice(0, 10) === end.slice(0, 10);
+        const range = F.rangeParts(node.start, node.end);
         return (
           <li
             key={node.task_ref}
@@ -30,15 +28,11 @@ function RouteGroup({ group, target, previous, loadedRefs, onSelect, disabled, c
               aria-current={node.task_ref === target.task_ref ? 'step' : undefined}
               aria-label={'定位工序 ' + pieceLabel(node) + ' · ' + operationLabel(node)}
               onClick={() => onSelect(node.task_ref)}
-              title={
-                F.dateTime(node.start, { seconds: true, fractions: true }) +
-                ' 至 ' +
-                F.dateTime(node.end, { seconds: true, fractions: true })
-              }
+              title={range.title}
             >
               <strong>{operationLabel(node)}</strong>
               <small>
-                {start.slice(5)} → {end.slice(sameDay ? 11 : 5)}
+                {range.text}
                 {outside && ' · 范围外'}
               </small>
             </Button>
@@ -89,12 +83,12 @@ function GanttRouteList({ index, targetRef, loadedRefs, onSelect, disabled = fal
       {graph.state !== 'available' ? (
         <p className="gantt-route-summary">{graph.reason}</p>
       ) : !route ? (
-        <p className="gantt-route-summary">此工序未安排，暂无甘特节点。</p>
+        <p className="gantt-route-summary">该工序暂未排程。</p>
       ) : (
         <>
           <p className="gantt-route-summary">
-            {route.target.batch_id} · {route.count} 道已安排{pieceCount > 0 && ' · ' + pieceCount + ' 个分件'}
-            。点击工序定位；前序按实际关系显示。
+            {route.target.batch_id} · {route.count} 道工序{pieceCount > 0 && ' · ' + pieceCount + ' 个分件'}
+            ，点击工序定位。
           </p>
           {route.groups.map((group) => (
             <RouteGroup

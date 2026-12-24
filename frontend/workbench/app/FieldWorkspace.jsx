@@ -2,7 +2,7 @@ import React from './shared/runtime/react.js';
 import S from './shared/session/command-session.js';
 import { useQuery } from './shared/session/query.js';
 import { subjectGuardDirty } from './shared/session/subject-lifecycle.js';
-import { Button, ErrorBox, Feedback } from './FieldControls.jsx';
+import { Button, CommandAction, ErrorBox, Feedback } from './FieldControls.jsx';
 import api from './FieldAPI.js';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchHandlerMemory from './WorkbenchHandlerMemory.js';
@@ -60,16 +60,16 @@ function isEntryInactive(entry) {
 
 const PROGRESS_OUTCOME_LABELS = {
   finish_estimate: '已保存预计完工时间',
-  register_pause: '已登记暂停让机',
+  register_pause: '已登记暂停',
   cancel_pause: '已取消暂停登记',
 };
 
 // 单条报工与撤销确收后的反馈；文件导入的反馈由 FieldFiles 读回现场记录后交回（见 FieldFiles 的 onImported）。
-function classifyCommandOutcome(intent, receipt, hasHandler) {
+function classifyCommandOutcome(intent, receipt) {
   if (intent.action === 'report_void') {
-    return { kind: 'reportVoided', hasHandler };
+    return { kind: 'reportVoided' };
   }
-  return { kind: 'reportSaved', grants: receipt.data.machine_permissions_added, hasHandler, continuation: null };
+  return { kind: 'reportSaved', grants: receipt.data.machine_permissions_added, continuation: null };
 }
 
 function sameProgressAction(left, right) {
@@ -218,7 +218,7 @@ function FieldWorkspace({ onNavigate, initialContext }) {
   const progressGuardOwner = WorkbenchGuards.useDirtyGuard({
     dirty: progressLocked || progressDraftDirty,
     message: progressLocked
-      ? '上次现场进度提交结果尚未确认，离开前请先重试核对或放弃本次重试。'
+      ? '上次现场进度提交结果尚未确认，离开前请先重试并核对结果或放弃本次重试。'
       : '当前现场进度填写有未保存内容，离开或切换会丢弃这些输入。',
   });
   const dirtyStateRef = React.useRef({
@@ -656,18 +656,17 @@ function FieldWorkspace({ onNavigate, initialContext }) {
   }, [editor, opened, data, read.loading, refreshBlocked]);
   // 单条报工与撤销确收（详情内嵌编辑器的结算流）：收起编辑器、用这次冻结提交的经办人记一次本机记忆（留空的没有可记的），
   // 再按回执重读列表，已开详情随新读票重读；「保存并继续」的下一条等新详情读回后由 continueReady 核对再开。
-  // 记忆和写不进去的原因都在结果提示下方显示。文件导入由 FieldFiles 的写后读结算收口，不经这里。
+  // 文件导入由 FieldFiles 的写后读结算收口，不经这里。
   function done() {
     const meta = session.meta,
       intent = session.intent,
       receipt = session.result;
     if (!session.reset()) return;
-    const hasHandler = Boolean(intent.input.declared_operator);
-    if (hasHandler) memory.confirmed(intent.input.declared_operator);
+    if (intent.input.declared_operator) memory.confirmed(intent.input.declared_operator);
     if (editor) drafts.current.delete(editor.taskRef);
     setNextDraft(meta && meta.continueAfter ? meta : null);
     setEditor(null);
-    reloadAfterCommand(classifyCommandOutcome(intent, receipt, hasHandler));
+    reloadAfterCommand(classifyCommandOutcome(intent, receipt));
   }
   React.useEffect(() => {
     if (session.phase === 'done' && !files) done();
@@ -678,7 +677,7 @@ function FieldWorkspace({ onNavigate, initialContext }) {
     return read.reloadAndWait();
   }
   function deliverImport(notice, grants) {
-    setFeedback({ kind: 'fileImported', grants, hasHandler: false, notice });
+    setFeedback({ kind: 'fileImported', grants, notice });
   }
   function continueReady(task) {
     if (!nextDraft || command.busy) return;
@@ -770,10 +769,9 @@ function FieldWorkspace({ onNavigate, initialContext }) {
       else await api.cancelPause(operationRef, pauseRef, entry.requestKey);
       progressIntent.settle(null);
       if (!aliveRef.current) return;
-      const hasHandler = Boolean(entry.meta.handler);
-      if (hasHandler) memory.confirmed(entry.meta.handler);
+      if (entry.meta.handler) memory.confirmed(entry.meta.handler);
       setProgressDraft(null);
-      reloadAfterCommand({ kind: 'progressCommitted', action, hasHandler }, { keepPage: true });
+      reloadAfterCommand({ kind: 'progressCommitted', action }, { keepPage: true });
     } catch (problem) {
       progressIntent.settle(problem);
       if (aliveRef.current) {
@@ -853,12 +851,12 @@ function FieldWorkspace({ onNavigate, initialContext }) {
         </span>
         {isHistoricalPlan && (
           <span className="field-note" data-field-plan-status="historical">
-            {'历史版本' + (Number.isSafeInteger(plan.version) ? ' v' + plan.version : '')}
+            {'历史版本' + (Number.isSafeInteger(plan.version) ? ' 第 ' + plan.version + ' 版' : '')}
           </span>
         )}
         {!isHistoricalPlan && pinned && (
           <span className="field-note" data-field-plan-status="pinned">
-            {'固定版本' + (plan && Number.isSafeInteger(plan.version) ? ' v' + plan.version : '')}
+            {'固定版本' + (plan && Number.isSafeInteger(plan.version) ? ' 第 ' + plan.version + ' 版' : '')}
           </span>
         )}
         <span className="field-space" />
@@ -901,10 +899,24 @@ function FieldWorkspace({ onNavigate, initialContext }) {
           报工文件
         </Button>
       </div>
-      {(!editor || editorInactive) && !files && <Feedback command={command} />}
+      {(!editor || editorInactive) && !files && (
+        <>
+          <Feedback command={command} />
+          {command.unconfirmed && (
+            <div className="field-note" role="status">
+              <CommandAction
+                pending={command.unconfirmed}
+                busy={command.busy}
+                locked={Boolean(command.refreshing)}
+                onReplay={command.replay}
+              />
+            </div>
+          )}
+        </>
+      )}
       {progressPending && (
         <div className="field-note" role="status" data-field-progress-pending>
-          <span>上次「{progressPending.meta.label}」提交结果尚未确认，请按上次提交重试核对。</span>
+          <span>上次「{progressPending.meta.label}」提交结果尚未确认，请点「重试并核对结果」。</span>
           <ErrorBox error={progressPendingError} />
           <Button
             icon="refresh-cw"
@@ -913,7 +925,7 @@ function FieldWorkspace({ onNavigate, initialContext }) {
             disabled={progressReplayDisabled}
             onClick={replayProgress}
           >
-            重试核对上次结果
+            重试并核对结果
           </Button>
           <Button icon="x" data-field-action="progress-abandon" disabled={progressBusy} onClick={abandonProgress}>
             放弃本次重试
@@ -922,7 +934,7 @@ function FieldWorkspace({ onNavigate, initialContext }) {
       )}
       {!progressPending && progressReplayRejected && (
         <div className="field-note" role="status" data-field-progress-replay-rejected>
-          <span>上次「{progressReplayRejected.label}」重试核对结果：服务端已明确拒绝，未写入。</span>
+          <span>上次「{progressReplayRejected.label}」已被拒绝，未写入。</span>
           <ErrorBox error={progressReplayRejected.error} />
         </div>
       )}
@@ -936,11 +948,6 @@ function FieldWorkspace({ onNavigate, initialContext }) {
           {'这次保存同时永久加入了设备授权：' +
             savedGrants.map((item) => item.operator_id + ' 可操作 ' + item.machine_id).join('；') +
             '。'}
-        </p>
-      )}
-      {feedback && feedback.hasHandler && memory.notice && (
-        <p className="field-note" role="status">
-          {memory.notice}
         </p>
       )}
       <FieldFilters
@@ -972,14 +979,14 @@ function FieldWorkspace({ onNavigate, initialContext }) {
           {shownData.closed_out_batches.map((item) => (
             <p key={item.batch_id} data-field-closed-out={item.batch_id}>
               <span>
-                批次 {item.batch_id} 已结案，可查看最后排程 v{item.last_version}
+                批次 {item.batch_id} 已结案，可查看最后排程第 {item.last_version} 版
               </span>
               <Button
                 icon="history"
                 disabled={refreshBlocked || read.loading}
                 onClick={() => switchVersion({ plan_ref: item.last_plan_ref, batch_ids: [item.batch_id] })}
               >
-                查看最后排程 v{item.last_version}
+                查看最后排程第 {item.last_version} 版
               </Button>
             </p>
           ))}

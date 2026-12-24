@@ -8,9 +8,9 @@ import WorkbenchDetailPanel from './WorkbenchDetailPanel.jsx';
 
 const fields = [
   ['actual_start', '实际开工'],
-  ['actual_end', '本次结束'],
+  ['actual_end', '本次完工'],
   ['completed_quantity', '完成数量'],
-  ['effective_processing_hours', '有效加工工时（小时）'],
+  ['effective_processing_hours', '有效工时（小时）'],
   ['remark', '备注'],
 ];
 
@@ -52,7 +52,8 @@ function Report({ report }) {
       </summary>
       <Refs
         rows={[
-          ['单号', report.report_no],
+          ['报工单号', report.report_no],
+          ['报工来源', WorkbenchTerms.report_sources[report.source]],
           ['记录编号', report.report_ref],
           ['记录人', report.local_operator],
           ['经办人', report.declared_operator],
@@ -76,7 +77,6 @@ function Report({ report }) {
         entries={{
           设备编号: report.actual_machine_ref,
           人员编号: report.actual_operator_ref,
-          报工来源: WorkbenchTerms.report_sources[report.source],
         }}
       />
       <h4>登记与更正记录（{report.correction_history.length} 条）</h4>
@@ -134,7 +134,7 @@ function Report({ report }) {
 }
 
 function Sample({ sample, opened, onOpen }) {
-  const state = sample.selected ? '可用记录' : sample.template_operation_ref === null ? '未关联核对' : '已关联但剔除';
+  const state = sample.selected ? '可用记录' : sample.template_operation_ref === null ? '未关联模板' : '已关联但剔除';
   return (
     <details
       className="ca-evidence ca-sample"
@@ -182,7 +182,7 @@ function Sample({ sample, opened, onOpen }) {
           ))}
           {!!sample.data_gaps.length && (
             <>
-              <h4>数据缺口</h4>
+              <h4>资料待补</h4>
               <ul>
                 {sample.data_gaps.map((gap, index) => (
                   <li key={index}>{gap.message}</li>
@@ -253,7 +253,7 @@ function Detail({ result, busy, error, selected, sampleRef, onSample, onClose, o
         groups: [
           ['可用记录', 'selected', []],
           ['已关联但剔除', 'excluded', []],
-          ['同零件未关联核对', 'unbound', []],
+          ['同零件未关联模板', 'unbound', []],
         ],
       };
     const byRef = new Map(data.samples.map((sample) => [sample.sample_ref, sample]));
@@ -266,7 +266,7 @@ function Detail({ result, busy, error, selected, sampleRef, onSample, onClose, o
           'excluded',
           data.samples.filter((sample) => sample.template_operation_ref !== null && !sample.selected),
         ],
-        ['同零件未关联核对', 'unbound', data.samples.filter((sample) => sample.template_operation_ref === null)],
+        ['同零件未关联模板', 'unbound', data.samples.filter((sample) => sample.template_operation_ref === null)],
       ],
     };
   }, [data]);

@@ -10,7 +10,6 @@ from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_resource_action import ResourceColumnRejected
 from core.models.workbench_resource_file import (
     MULTI_CODES,
-    NULLABLE,
     RELATIONS,
     WRITABLE,
     column_label,
@@ -22,7 +21,6 @@ from core.models.workbench_resource_input import (
     normalize_resource_fields_and_relations,
 )
 from core.models.workbench_terms import MAINTENANCE_ENTRY_PATHS
-from core.services.workbench.facts.export_cells import boolean_text
 from core.shared.strict_parse import parse_required_int
 
 
@@ -80,7 +78,6 @@ class ResourceFileInput:
     ):
         """``before`` 是原记录的文件列写法（新编号为 None），``stored`` 是原记录本身（新编号为 None）。"""
         changes = self._changes(values, before, stored, category)
-        self._clear_fields(changes)
         payload: Dict[str, Any] = {"fields": {}}
         relationships: Dict[str, Any] = {}
         related = {}
@@ -119,15 +116,15 @@ class ResourceFileInput:
         for key, value in values.items():
             if key not in WRITABLE[self.kind] or key == "business_code":
                 continue
-            if key == "default_days" and value is not None:
+            if key == "default_days":
                 # 供应商默认周期（天）的格子原值在这里一次准入成整数微秒，拒绝指向这一列；和原记录的整数微秒比较，
-                # 准入好的微秒交给供应商规范化。显式 \N 照常进变更集，由 _clear_fields 拒绝。
+                # 准入好的微秒交给供应商规范化。不可清空列的“清除”已在解码层拦截。
                 cycle_us = admit_external_cycle_us(value, field=key, label=column_label(self.kind, key))
                 if stored is None or cycle_us != stored["default_ext_us"]:
                     changes["default_ext_us"] = cycle_us
-            elif key == "max_concurrent_machines" and value is not None:
+            elif key == "max_concurrent_machines":
                 # 同时看机上限先精确准入为 1..16 的整数，再与原记录比较，防止布尔或非法值绕过校验。
-                # 显式 \N 照常进变更集，由 _clear_fields 拒绝。
+                # 不可清空列的“清除”已在解码层拦截。
                 try:
                     limit = parse_required_int(
                         value,
@@ -144,24 +141,9 @@ class ResourceFileInput:
                     ) from None
                 if stored is None or limit != stored["max_concurrent_machines"]:
                     changes[key] = limit
-            elif self._field_changed(key, value, values, before):
+            elif before is None or not _same_column(key, value, before[key]):
                 changes[key] = value
         return changes
-
-    def _field_changed(self, key, value, values, before):
-        """决定某一可写列是否进入变更集。
-
-        人员在“技能工种编号”填“清除”（解码为 []）时，结合原状态与“技能已声明（只读）”一次判定：
-        - 新增人员：未带该只读占位，或占位明确读出“是”→ 声明无技能；占位读出“否”或其他非“是”内容/格错 → 保持未声明新增。
-        - 已有未声明人员：保留非空只读占位（含格错）→ 保持未声明；清除该格或删列再填“清除”→ 明确声明无技能（写 skills_declared=1）。
-        - 已有已声明人员：沿用常规列变更比较（原非空则清除技能、原已空则不变）。
-        """
-        if self.kind == "operator" and key == "skill_codes" and value == []:
-            if before is None:
-                return "skills_declared" not in values or values["skills_declared"] == boolean_text(True)
-            if not before["skills_declared"]:
-                return "skills_declared" not in values
-        return before is None or not _same_column(key, value, before[key])
 
     def _new_fields(self, changes, category, errored_fields):
         if self.kind == "op_type":
@@ -173,16 +155,6 @@ class ResourceFileInput:
             )
         if self.kind == "operator" and "max_concurrent_machines" not in errored_fields:
             changes.setdefault("max_concurrent_machines", 1)
-
-    def _clear_fields(self, changes):
-        for key, value in changes.items():
-            if value is None and key not in NULLABLE:
-                raise ValidationError(
-                    _column(self.kind, key)
-                    + "不能用 \\N 清除，这一行没有导入。"
-                    + ("要移除全部工种，请填‘清除’。" if key in MULTI_CODES else ""),
-                    field=key,
-                )
 
     def _relation(self, value, field, kind, target_category):
         """文件里选的关联编号对应的永久编号，以及签进预检的关联资料（``related_fact``）。"""
@@ -242,7 +214,10 @@ def proposed_fields(kind, code, before, payload, related):
         and "default_merge_mode" not in payload["fields"]
     ):
         after["default_merge_mode"] = None
-    if before is not None:
+    if before is None:
+        if kind == "operator":
+            after["skills_declared"] = "skill_codes" in related
+    else:
         # Server-generated timestamp and changed relation provenance are not known until commit.
         after.pop("updated_at", None)
         if "skill_codes" in related:

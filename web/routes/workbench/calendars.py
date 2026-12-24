@@ -114,11 +114,11 @@ def calendar_day_command(action):
     return json_response(outcome)
 
 
-_PREVIEW_UNREADABLE = "提交的内容格式不正确，日历还没有修改。请刷新页面后重新点「预览变更」。"
+_PREVIEW_UNREADABLE = "提交的内容格式不正确，日历还没有修改。请刷新页面后重新点「预检变更」。"
 _PREVIEW = BodyTexts(
     transport=_PREVIEW_UNREADABLE,
     malformed=_PREVIEW_UNREADABLE,
-    incomplete="提交的内容有多余项，日历还没有修改。请刷新页面后重新点「预览变更」。",
+    incomplete="提交的内容有多余项，日历还没有修改。请刷新页面后重新点「预检变更」。",
 )
 
 

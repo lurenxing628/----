@@ -52,7 +52,7 @@ const types = {
 // 恢复各阶段的叫法只在 SystemRestoreStatus.labels 维护一份；这里只补日志、备份文件与清理记录自己的状态。
 const states = {
   recorded: '已记录',
-  unverified: '未校验',
+  unverified: '已保存',
   partial: '部分异常',
   skipped: '已跳过',
   unknown: '结果不确定',
@@ -104,7 +104,7 @@ function Filters({ kind, value, onChange, onSubmit, onReset, loading }) {
             maxLength={200}
             value={value.query}
             onChange={(event) => onChange({ ...value, query: event.target.value })}
-            placeholder={kind === 'logs' ? '摘要、已读取详情、来源' : '备份文件名、备注'}
+            placeholder={kind === 'logs' ? '摘要、已读取详情、来源' : '备份文件名、备注、维护编号'}
           />
         </span>
       </label>
@@ -248,7 +248,7 @@ function Detail({
           {kind === 'logs'
             ? sourceText(row.file) + ' · ' + levelText(row.level) + ' · 已记录'
             : file
-              ? '未校验 · ' + row.size_bytes + ' 字节'
+              ? row.size_bytes + ' 字节'
               : states[row.status]}
         </span>
       </div>
@@ -268,7 +268,7 @@ function Detail({
       )}
       {row.note && <p className="sm-note">备份备注：{row.note}</p>}
       <p className="sm-detail-summary">{row.summary}</p>
-      <pre className="sm-detail-body">{row.body}</pre>
+      {row.body && <pre className="sm-detail-body">{row.body}</pre>}
       {row.content_truncated && <p className="sm-tone-warning">本条详情已截断，不是完整原始内容。</p>}
       {file && (
         <>
@@ -277,7 +277,6 @@ function Detail({
               {rowStale}
             </p>
           )}
-          <p className="sm-note">校验状态：未校验。</p>
           <div className="sm-actions">
             <C.Button
               transfer="export"
@@ -563,8 +562,7 @@ function SystemMaintenanceRecords({
       : '';
   const sharedReason = kind === 'backups' ? writeReason || (data && data.capabilities.blocked_reason) || '' : '';
   const tokenOf = (row) => (row ? row.write_context.write_token : data.create_context.write_token);
-  const staleReason = (row) =>
-    basis.usable(tokenOf(row)) ? '' : '这份备份清单已过期，请先点「刷新清单」重新读取后再操作。';
+  const staleReason = (row) => (basis.usable(tokenOf(row)) ? '' : '这份备份清单已过期，请先点「刷新清单」后再操作。');
   // 恢复、删除只由备份文件详情发起（Detail 只给 backup_file 渲染这两个按钮）。
   const ask = (action, row) => setConfirm({ action, row });
   const hasFilter = Object.values(filters).some(Boolean);
@@ -635,14 +633,6 @@ function SystemMaintenanceRecords({
       {notice && (
         <p className="sm-notice" role="status">
           {notice}
-        </p>
-      )}
-      {selection && data && !selected && (
-        <p className="sm-notice" role="status">
-          这一页里找不到原先选中的记录，没有自动换成别的记录。请重新选择。
-          <C.Button icon="x" onClick={() => chooseRecord(null)}>
-            清除原选择
-          </C.Button>
         </p>
       )}
       {kind === 'backups' && sharedReason && (
