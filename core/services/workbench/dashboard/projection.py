@@ -4,12 +4,9 @@ from collections import defaultdict
 from typing import Any, Dict, NamedTuple, Optional, Tuple
 
 from core.models.enums import DueState
-from core.services.material.stage_availability import MaterialReadiness
 from core.shared.local_datetime import us_to_iso
 from core.shared.stored_dates import stored_date
 from data.repositories.schedule_version_archive_repo import VERSION_HEAD_FIELDS
-
-from .material_views import project_batch_material_view
 
 
 def category(state="loaded", *, issues=None, assessed=0, unknown=0):
@@ -140,12 +137,7 @@ def delivery(facts):
                     row,
                 )
             )
-    return items, delivery_category_summary(
-        facts.plan_state,
-        facts.plan_issues,
-        facts.delivery_items,
-        facts.delivery["summary"] if facts.delivery is not None else None,
-    )
+    return items
 
 
 def project_material_source(stored_batch, status, requirements, availability, diagnosis):
@@ -162,24 +154,6 @@ def project_material_source(stored_batch, status, requirements, availability, di
         "readiness_issues": reasons,
         "basis": "batch_material_requirements_not_stock",
     }
-
-
-def project_pending_material_items(facts, pending_batches):
-    if not pending_batches:
-        return []
-    day = facts.now.date().isoformat()
-    availability = MaterialReadiness(
-        requirements=facts.raw["BatchMaterials"],
-        day_arrival_totals=facts.raw["day_arrival_totals"],
-    )
-    by_material = {row["material_id"]: row for row in facts.raw["Materials"]}
-    items = []
-    for batch in pending_batches:
-        diagnosis = availability.readiness_diagnostics(batch, day)
-        status, requirements = project_batch_material_view(batch, availability, by_material, diagnosis)
-        source = project_material_source(batch, status, requirements, availability, diagnosis)
-        items.append({**source, "part_label": batch["part_name"]})
-    return items
 
 
 class MaterialRequirementFact(NamedTuple):

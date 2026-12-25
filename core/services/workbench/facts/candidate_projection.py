@@ -5,9 +5,8 @@ or built in this run from the same key table, so its keys are indexed directly a
 """
 
 from dataclasses import dataclass
-from typing import AbstractSet, Any, Callable, Dict, List, Mapping, NoReturn, Sequence
+from typing import AbstractSet, Any, Callable, Dict, List, NoReturn, Sequence
 
-from core.models.scheduler_public_errors import summarize_unscheduled_reasons
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_run_artifact import BUSINESS_FIELDS
 from core.models.workbench_run_candidate import reference
@@ -171,28 +170,6 @@ def candidate_state_fields(row, disposition, *, scheduled_op_ids, closed_out_ids
         row, disposition, scheduled_op_ids=scheduled_op_ids, closed_out_ids=closed_out_ids
     )
     return {"status": "partial" if completeness == "partial" else "completed", "completeness": completeness}
-
-
-def unplanned_reason_summary(
-    artifact: Mapping[str, Any],
-    disposition: Mapping[str, Mapping[str, Any]],
-    *,
-    missing_resource_policy: str,
-    scheduled_op_ids: AbstractSet[int],
-    closed_out_op_ids: AbstractSet[int],
-    hard_reason_by_op: Mapping[int, str],
-    group_by_op_id: Mapping[int, Any],
-) -> Dict[str, Any]:
-    """按当前候选已证实的失败明细与跳过处置汇总未排原因，供 partial 方案横幅与快捷调期按钮消费。"""
-    return summarize_unscheduled_reasons(
-        artifact["summary"]["failure_details"],
-        disposition.values(),
-        missing_resource_policy=missing_resource_policy,
-        scheduled_op_ids=scheduled_op_ids,
-        closed_out_op_ids=closed_out_op_ids,
-        hard_reason_by_op=hard_reason_by_op,
-        group_by_op_id=group_by_op_id,
-    )
 
 
 def candidate_summary(

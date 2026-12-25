@@ -12,7 +12,7 @@ from core.services.workbench.facts.execution_values import minutes
 from core.shared.local_datetime import us_to_datetime
 from core.shared.strict_json import clone_json
 
-from .projection import category, observation
+from .projection import observation
 
 
 class ActualHoursAssessment(NamedTuple):
@@ -254,7 +254,7 @@ def project_actual_assessment(assessment: ActualRiskAssessment, task, raw_task):
         "unknown_record_count": assessment.unknown_record_count,
         "report_revisions": [[ref, rev] for ref, rev in assessment.report_revisions],
     }
-    item = observation(
+    return observation(
         "actual",
         task["task_ref"],
         subject,
@@ -269,7 +269,6 @@ def project_actual_assessment(assessment: ActualRiskAssessment, task, raw_task):
         ),
         source_revision,
     )
-    return item, assessment.active is None
 
 
 def project_actual_operation(execution_facts, now, task, raw_task):
@@ -286,23 +285,11 @@ def project_actual_operation(execution_facts, now, task, raw_task):
     return project_actual_assessment(assessment, task, raw_task)
 
 
-def assessed_count(facts):
-    """``actual()`` 的行数：执行视图按已装配的在用计划基准任务计数，非执行视图按同快照窄查基准计数。"""
-    if facts.execution_facts is not None:
-        return len(facts.planned_tasks)
-    if facts.plan_state != "loaded":
-        return 0
-    return facts.planned_basis_count
-
-
 def actual(facts):
     """当前正式计划在用任务的报工评估（``DashboardFacts.planned_tasks`` 只含在用任务），每道一行。"""
-    items, unknown = [], 0
-    if facts.execution_facts is not None:
-        for task, raw_task in zip(facts.planned_tasks, facts.planned_task_rows):
-            item, undetermined = project_actual_operation(facts.execution_facts, facts.now, task, raw_task)
-            items.append(item)
-            unknown += undetermined
-    if facts.plan_state != "loaded":
-        return items, category(facts.plan_state, issues=facts.plan_issues)
-    return items, category("loaded" if items else "no_data", assessed=len(items) - unknown, unknown=unknown)
+    if facts.execution_facts is None:
+        return []
+    return [
+        project_actual_operation(facts.execution_facts, facts.now, task, raw_task)
+        for task, raw_task in zip(facts.planned_tasks, facts.planned_task_rows)
+    ]

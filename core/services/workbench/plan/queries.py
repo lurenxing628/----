@@ -178,30 +178,29 @@ class OfficialGanttGraphInputs:
 
 def read_official_gantt_graph_inputs(
     repo: SchedulePlanQueryRepository,
-    archive: ScheduleVersionArchiveRepository,
     version: int,
     *,
     scoped_batch_ids: Optional[Collection[str]] = None,
     include_reservations: bool = False,
 ) -> OfficialGanttGraphInputs:
     """在只读快照内读取正式版 ``version`` 甘特关系图的结构化输入（全版或命中批次 ∪ 关键链窄读）。"""
-    ver = int(version)
-    chain_raw = archive.get_critical_chain_json(ver)
+    archive = ScheduleVersionArchiveRepository(repo.conn, logger=repo.logger)
+    chain_raw = archive.get_critical_chain_json(version)
     if chain_raw is None:
         raise StoredJsonCorrupt()
     raw_critical_refs, raw_critical_edges = chain_raw
     critical_task_refs = read_stored_json(raw_critical_refs, list)
     rows = repo.list_gantt_graph_rows(
-        ver,
+        version,
         scoped_batch_ids=scoped_batch_ids,
         critical_task_refs=critical_task_refs,
         include_reservations=include_reservations,
     )
-    raw_relations = archive.get_version_relations_json(ver)
+    raw_relations = archive.get_version_relations_json(version)
     frozen_rows = (
-        archive.list_frozen_segments(ver)
+        archive.list_frozen_segments(version)
         if scoped_batch_ids is None
-        else archive.list_frozen_segments(ver, operation_refs=[row["operation_ref"] for row in rows])
+        else archive.list_frozen_segments(version, operation_refs=[row["operation_ref"] for row in rows])
     )
     return OfficialGanttGraphInputs(
         rows=rows,
@@ -210,20 +209,6 @@ def read_official_gantt_graph_inputs(
         critical_task_refs=critical_task_refs,
         raw_critical_edges=raw_critical_edges,
         include_reservations=include_reservations,
-    )
-
-
-def read_actual_version_gantt_inputs(
-    repo: SchedulePlanQueryRepository,
-    version: int,
-) -> OfficialGanttGraphInputs:
-    """在只读快照内读取正式版 ``version`` 全版现场实际甘特图输入（含正时长计划预约）。"""
-    return read_official_gantt_graph_inputs(
-        repo,
-        ScheduleVersionArchiveRepository(repo.conn, logger=repo.logger),
-        version,
-        scoped_batch_ids=None,
-        include_reservations=True,
     )
 
 
@@ -252,7 +237,7 @@ def read_window_index_inputs(
 def resolve_plan_version(conn: Any, plan_ref: str, *, logger: Any = None) -> int:
     """按永久计划编号解析正式版本号（不存在时抛 404）。"""
     try:
-        return int(WorkbenchPlanIdentityRepository(conn, logger=logger).fetch_plan_version(plan_ref))
+        return WorkbenchPlanIdentityRepository(conn, logger=logger).fetch_plan_version(plan_ref)
     except WorkbenchPlanReferenceError as exc:
         raise WorkbenchCommandRejected("entity_not_found", str(exc), 404) from exc
 
@@ -555,7 +540,6 @@ class WorkbenchPlanQueryService:
             _bound_window(window_count)
         graph_inputs = read_official_gantt_graph_inputs(
             context.repo,
-            context.archive,
             version,
             scoped_batch_ids=scoped_batch_ids,
             include_reservations=False,

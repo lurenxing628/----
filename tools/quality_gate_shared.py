@@ -48,6 +48,7 @@ ENTRY_OVER_DEFENSE = "over_defense"
 ENTRY_DEAD_CODE_ISLANDS = "dead_code_islands"
 ENTRY_READ_CACHE_BOUNDARY = "read_cache_boundary"
 ENTRY_UI_COPY = "ui_copy"
+ENTRY_CSS_DISCIPLINE = "css_discipline"
 ENTRY_TABLE_DOCS_SYNC = "table_docs_sync"
 ENTRY_SOLVER_GO_GATE = "solver_go_gate"
 ENTRY_FULL_TEST_DEBT = "full_test_debt"
@@ -60,6 +61,7 @@ DAILY_FAST_RATCHET_CHECK_IDS: Tuple[str, ...] = (
     ENTRY_OVER_DEFENSE,
     ENTRY_READ_CACHE_BOUNDARY,
     ENTRY_UI_COPY,
+    ENTRY_CSS_DISCIPLINE,
     ENTRY_TABLE_DOCS_SYNC,
 )
 # 全量发版档的全部边界棘轮（含 dead_code_islands）。
@@ -527,6 +529,21 @@ def _boundary_ratchet_specs() -> List[GateCheckSpec]:
             ),
         ),
         GateCheckSpec(
+            check_id=ENTRY_CSS_DISCIPLINE,
+            display="python -m tools.scan_css_discipline --quiet-when-clean",
+            args=("python", "-m", "tools.scan_css_discipline", "--quiet-when-clean"),
+            input_file_scopes=(
+                "frontend/workbench/app/styles/**/*.css",
+                "frontend/workbench/app/**/*.js",
+                "frontend/workbench/app/**/*.jsx",
+            ),
+            tool_file_scopes=(
+                "tools/scan_css_discipline.py",
+                "tools/over_defense_comments.py",
+                "tools/long_gate_paths.py",
+            ),
+        ),
+        GateCheckSpec(
             check_id=ENTRY_TABLE_DOCS_SYNC,
             display="python -m tools.generate_table_docs --check",
             args=("python", "-m", "tools.generate_table_docs", "--check"),
@@ -558,7 +575,7 @@ def _boundary_ratchet_specs() -> List[GateCheckSpec]:
 
 
 def daily_fast_ratchet_specs() -> Tuple[GateCheckSpec, ...]:
-    """日常快档并发执行的 5 个快边界棘轮（不含 dead_code_islands 和 import_cycles）。"""
+    """日常快档并发执行的快边界棘轮集合（按 DAILY_FAST_RATCHET_CHECK_IDS，不含 dead_code_islands 和 import_cycles）。"""
     by_id = {spec.check_id: spec for spec in _boundary_ratchet_specs()}
     return tuple(by_id[check_id] for check_id in DAILY_FAST_RATCHET_CHECK_IDS)
 

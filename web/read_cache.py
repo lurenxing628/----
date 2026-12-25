@@ -346,11 +346,9 @@ class WorkbenchReadCache:
         self,
         key: Hashable,
         payload: Any,
-        *,
-        version_key: Optional[Hashable] = None,
     ) -> bool:
         """Store a pre-encoded ``bytes`` or ``EncodedBytesPayload`` entry directly in the byte pool."""
-        entry = CachedValue.encoded_bytes(payload, version_key=version_key)
+        entry = CachedValue.encoded_bytes(payload)
         prepared = self._prepare_entry(key, entry)
         if prepared is None:
             return False
@@ -443,7 +441,7 @@ class WorkbenchReadCache:
         error_factory: Optional[Callable[[], BaseException]] = None,
         aborted: bool = False,
         binding_fact: Any = None,
-        actual_key: Optional[Hashable] = None,
+        actual_key: Optional[Hashable],
         prepared_store: Optional[_PreparedStore] = None,
     ) -> None:
         with self._lock:

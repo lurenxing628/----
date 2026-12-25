@@ -1,3 +1,181 @@
+.plana .cal-wrap {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 280px;
+  gap: 16px;
+  align-items: start;
+}
+.plana .cal-panel {
+  min-width: 0;
+  background: var(--ui-card-bg);
+  border: 0;
+  border-radius: var(--wb-radius-surface);
+  padding: 18px;
+  box-shadow: none;
+}
+.plana .cal-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-bottom: 14px;
+}
+.plana .cal-title {
+  font-size: var(--font-size-4);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.plana .cal-nav {
+  width: 38px;
+  height: 38px;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--wb-radius-control);
+  background: var(--ui-card-bg);
+  cursor: pointer;
+  color: var(--ui-text);
+  flex: none;
+}
+.plana .cal-nav:hover {
+  background: var(--ui-surface-muted);
+}
+.plana .cal-grid-scroll {
+  overflow-x: auto;
+  max-width: 100%;
+}
+.plana .cal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(88px, 1fr));
+  gap: 5px;
+}
+.plana .cal-wd {
+  text-align: center;
+  font-size: var(--font-size-1);
+  font-weight: 700;
+  color: var(--ui-muted);
+  padding: 4px 0 8px;
+}
+.plana .cal-cell {
+  min-height: 72px;
+  aspect-ratio: 1.15 / 1;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--wb-radius-control);
+  background: var(--ui-card-bg);
+  display: flex;
+  flex-direction: column;
+  padding: 7px 9px;
+  cursor: pointer;
+  transition: 0.12s;
+}
+.plana .cal-cell:hover {
+  border-color: var(--kit-border-strong);
+  background: var(--ui-surface-muted);
+}
+.plana .cal-cell.empty {
+  border: 0;
+  background: transparent;
+  cursor: default;
+}
+.plana .cal-cell .d {
+  font-size: var(--font-size-2);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.plana .cal-cell .tag {
+  margin-top: auto;
+  font-size: var(--font-size-1);
+  font-weight: 700;
+  line-height: 1.35;
+}
+.plana .cal-cell.we .d {
+  color: var(--ui-danger);
+}
+.plana .cal-cell.cfg {
+  background: var(--ui-primary-soft);
+  border-color: var(--ui-info-border);
+}
+.plana .cal-cell.cfg .d {
+  color: var(--ui-info-text);
+}
+.plana .cal-cell.cfg .tag {
+  color: var(--ui-info-text);
+}
+.plana .cal-cell.rest {
+  background: var(--ui-warning-bg);
+  border-color: var(--ui-warning-border);
+}
+.plana .cal-cell.rest .d {
+  color: var(--ui-warning-text);
+}
+.plana .cal-cell.rest .tag {
+  color: var(--ui-warning-text);
+}
+.plana .cal-cell.today {
+  outline: 2px solid var(--ui-primary);
+  outline-offset: -2px;
+}
+.plana .cal-side h3 {
+  margin: 0 0 4px;
+  font-size: var(--font-size-3);
+  font-weight: 700;
+}
+.plana .cal-side p {
+  margin: 0 0 14px;
+  font-size: var(--font-size-2);
+  color: var(--ui-muted);
+  line-height: 1.65;
+}
+.plana .cal-leg {
+  display: flex;
+  flex-direction: column;
+  flex-wrap: wrap;
+  gap: 9px;
+  margin-bottom: 16px;
+}
+.plana .cal-leg div {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: var(--font-size-2);
+}
+.plana .cal-leg .sw {
+  width: 16px;
+  height: 16px;
+  border-radius: var(--wb-radius-control);
+  border: 1px solid var(--ui-border);
+  flex: none;
+}
+.plana .cal-leg .sw.cfg {
+  background: var(--ui-primary-soft);
+  border-color: var(--ui-info-border);
+}
+.plana .cal-leg .sw.rest {
+  background: var(--ui-warning-bg);
+  border-color: var(--ui-warning-border);
+}
+.plana .cal-leg .sw.we {
+  background: var(--ui-danger-bg);
+  border-color: var(--ui-danger-border);
+}
+.plana.wb-operator-calendar .modal.lg {
+  width: min(840px, 100%);
+}
+@media (max-width: 1180px) {
+  .plana .cal-wrap {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .plana .cal-side .cal-leg {
+    flex-direction: row;
+    gap: 9px 18px;
+  }
+}
+.plana .cal-title,
+.plana .cal-side h3 {
+  font-size: var(--font-size-4);
+  font-weight: 600;
+}
+.plana .cal-wd,
+.plana .cal-cell .tag {
+  font-size: var(--font-size-1);
+}
 .outsourcing-live {
   width: 100%;
   min-width: 0;
@@ -28,7 +206,6 @@
 }
 .outsourcing-live .os-heading,
 .outsourcing-live .os-tools,
-.outsourcing-live .os-pager,
 .outsourcing-live .os-modes {
   display: flex;
   align-items: center;
@@ -102,22 +279,6 @@
 .outsourcing-live .os-state.danger {
   color: var(--ui-danger-text);
   background: var(--ui-danger-bg);
-}
-.outsourcing-live .os-empty {
-  padding: var(--space-5) var(--space-2);
-  color: var(--ui-info-muted);
-}
-.outsourcing-live .os-pager {
-  justify-content: flex-end;
-  padding: 10px 0;
-}
-.outsourcing-live .os-pager label {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-}
-.outsourcing-live .os-pager select {
-  width: 72px;
 }
 .outsourcing-live .os-detail {
   border-top: 1px solid var(--ui-border);
@@ -258,10 +419,6 @@
     padding: var(--space-3);
   }
 }
-
-.resource-workspace .rail-collapsed + .content .resource-calendar > .crumb {
-  display: none;
-}
 .resource-calendar .chead > div {
   display: flex;
   align-items: baseline;
@@ -332,7 +489,6 @@
     grid-auto-rows: 1fr;
   }
 }
-/* 原型 plana.css 给周末日期裸 --ui-danger（浅色白底 4.5:1 临界、深色卡底不足）；周末 / 休息 / 已设置三种 tone 互斥，只换周末这档成文本级红。 */
 body.aps-workbench .plana .cal-cell.we .d {
   color: var(--ui-danger-text);
 }
@@ -361,7 +517,6 @@ body.aps-workbench .plana .cal-cell.we .d {
   --wb-table-max-height: min(56vh, 520px);
   --wb-table-min: 680px;
 }
-/* 可登记工序表的限高与最小宽度只经标准表框变量给出（表框规则优先级更高，直接写 max-height / min-width 不生效）；第二道键列贴在 52px 宽的勾选列右侧。 */
 .outsourcing-live .os-pick-scroll {
   --wb-table-max-height: 248px;
   --wb-table-min: 570px;
@@ -421,7 +576,6 @@ body.aps-workbench .outsourcing-live .wb-table-frame[data-sticky-actions] > tabl
     max-width: 100%;
   }
 }
-/* Resource catalogs share the same bounded modal table layout. */
 .resource-catalog .modal.lg {
   width: min(860px, 100%);
 }
@@ -442,7 +596,6 @@ body.aps-workbench .outsourcing-live .wb-table-frame[data-sticky-actions] > tabl
 .resource-catalog .rc-toolbar .field {
   min-width: 130px;
 }
-/* 工具栏里的选择框走 32px 标准档（.field 内默认是 36px 编辑档，改高度变量才能连 min-height 一起降下来，与旁边的搜索框同高）。 */
 .resource-catalog .rc-toolbar .field select {
   --wb-field-height: var(--wb-control-height);
 }
@@ -491,7 +644,6 @@ body.aps-workbench .outsourcing-live .wb-table-frame[data-sticky-actions] > tabl
 .resource-catalog .rc-pattern-table .field input,
 .resource-catalog .rc-pattern-table select {
   padding-left: 6px;
-  padding-right: 6px;
   min-width: 0;
 }
 .resource-catalog .rc-note {
@@ -532,8 +684,6 @@ body.aps-workbench .outsourcing-live .wb-table-frame[data-sticky-actions] > tabl
   --wb-table-max-height: 38vh;
   --wb-table-min: 540px;
 }
-
-/* 外协：去掉页面叠加的第二层缩进，给工序选择留足宽度。 */
 body.aps-workbench .plana.outsourcing-view {
   padding: 0;
   max-width: none;
@@ -546,7 +696,6 @@ body.aps-workbench .plana.outsourcing-view {
   padding-bottom: var(--space-2);
 }
 body.aps-workbench .outsourcing-live .os-register-scroll {
-  border-block: 1px solid var(--ui-border);
   border-radius: 0;
 }
 body.aps-workbench .outsourcing-live > .wb-pager {

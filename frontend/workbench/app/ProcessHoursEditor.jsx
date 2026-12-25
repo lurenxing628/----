@@ -404,11 +404,7 @@ function ProcessHoursEditor({
               </thead>
               <tbody>
                 {undecided.map((row) => (
-                  <tr
-                    key={row.ref}
-                    data-process-pending-choice={row.pending === null ? undefined : row.pending.code}
-                    style={P.pendingRowStyle(row.pending)}
-                  >
+                  <tr key={row.ref} data-process-pending-choice={row.pending === null ? undefined : row.pending.code}>
                     <td>{operation(row)}</td>
                     <td>{row.pending === null ? '—' : <E.Pending pending={row.pending} />}</td>
                     <td>{record(row)}</td>

@@ -1,6 +1,105 @@
-/* Dashboard delivery and downtime timelines use the same calendar and task hierarchy as the other Gantts. */
 .dashboard-live .dy-timeline-board {
-  isolation: isolate;
+  position: relative;
+  overflow: auto;
+  max-width: 100%;
+  border: 1px solid var(--ui-border);
+  background: var(--ui-card-bg);
+}
+.dashboard-live .dy-timeline-inner {
+  position: relative;
+}
+.dashboard-live .dy-timeline-axis {
+  position: sticky;
+  top: 0;
+  display: flex;
+  border-bottom: 1px solid var(--ui-border);
+}
+.dashboard-live .dy-timeline-corner {
+  position: sticky;
+  left: 0;
+  width: var(--dy-label-width);
+  flex-shrink: 0;
+  padding: var(--space-3);
+  border-right: 1px solid var(--ui-border);
+}
+.dashboard-live .dy-timeline-ticks {
+  position: relative;
+  flex-shrink: 0;
+}
+.dashboard-live .dy-timeline-ticks > div {
+  font-size: var(--font-size-1);
+  white-space: nowrap;
+}
+.dashboard-live .dy-timeline-row {
+  position: absolute;
+  display: flex;
+  border-bottom: 1px solid var(--ui-border);
+}
+.dashboard-live .dy-timeline-label {
+  position: sticky;
+  left: 0;
+  width: var(--dy-label-width);
+  flex-shrink: 0;
+  border-right: 1px solid var(--ui-border);
+  overflow: hidden;
+}
+.dashboard-live .dy-timeline-label b,
+.dashboard-live .dy-timeline-label small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dashboard-live .dy-timeline-label small {
+  font-size: var(--font-size-1);
+  color: var(--ui-info-muted);
+}
+.dashboard-live .dy-timeline-track {
+  position: relative;
+  flex-shrink: 0;
+}
+.dashboard-live .dy-timeline-grid {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-left: 1px solid var(--ui-border);
+  pointer-events: none;
+}
+.dashboard-live .dy-downtime-window {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  border: 1px dashed var(--ui-danger-text);
+}
+.dashboard-live .dy-analysis-bar {
+  position: absolute;
+  border-radius: 3px;
+  cursor: pointer;
+  overflow: hidden;
+  white-space: nowrap;
+  text-align: left;
+}
+.dashboard-live .dy-analysis-bar span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dashboard-live .dy-analysis-tooltip {
+  position: fixed;
+  z-index: var(--wb-z-popup);
+  width: 360px;
+  max-width: calc(100vw - 16px);
+  max-height: 210px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 10px var(--space-3);
+  background: var(--ui-card-bg);
+  color: var(--ui-text);
+  border: 1px solid var(--ui-border);
+  box-shadow: 0 4px 16px var(--ui-border);
+  font-size: var(--font-size-1);
+  pointer-events: none;
 }
 .dashboard-live .dy-timeline-axis {
   height: 52px;
@@ -38,7 +137,6 @@
   color: var(--wb-gantt-primary-ink);
   z-index: var(--wb-z-gantt-mark);
 }
-/* 轨道上的条按钮不接指针，悬停与点击由轨道按绘制几何统一命中；条的两端留隙已在几何里（barGeometry 的 withInset），条面铺满按钮。 */
 .dashboard-live .dy-timeline-track > .dy-analysis-bar {
   pointer-events: none;
 }

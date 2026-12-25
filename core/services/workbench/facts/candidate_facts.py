@@ -450,7 +450,7 @@ class GenerationFacts:
             gaps.append(gap("execution_at_generation", "source_missing"))
             return None
         values = {
-            key: number(row[key], "execution_at_generation." + key, gaps, integer=True)
+            key: number(row[key], "execution_at_generation." + key, gaps)
             for key in ("target_quantity", "known_completed_quantity", "remaining_quantity")
         }
         domains = {

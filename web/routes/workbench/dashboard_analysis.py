@@ -13,9 +13,9 @@ from core.services.workbench import messages
 from core.services.workbench.dashboard.analysis import (
     load_analysis_section_narrow,
     prepare_analysis_section_narrow,
-    read_dashboard_analysis,
 )
 from core.services.workbench.dashboard.analysis_projection import project_dashboard_analysis_from_chassis
+from core.services.workbench.dashboard.calendar_capture import project_resource_days_narrow
 from core.services.workbench.dashboard.chassis import (
     BASE_SOURCE_KEYS,
     DashboardPlanChassis,
@@ -86,47 +86,64 @@ def get_dashboard_plan_chassis(
     )
 
 
+def _check_plan_ref(plan_ref: Optional[str], current_plan_ref: Optional[str]) -> None:
+    if plan_ref is not None and current_plan_ref != plan_ref:
+        raise WorkbenchCommandRejected("snapshot_stale", "正式计划已更新，请刷新页面查看最新分析。", 409)
+
+
 def _read_micro_section(
     conn,
     chassis: DashboardPlanChassis,
     *,
-    plan_ref,
+    plan_ref: Optional[str],
     query: DashboardAnalysisQuery,
     scope,
     as_of,
     binding,
     section_source_keys,
-):
+) -> Tuple[DashboardPlanChassis, Any, Dict[str, int]]:
     expected_revisions = binding.revisions if binding is not None else None
     for attempt in range(2):
         narrow_plan = prepare_analysis_section_narrow(chassis, query=query)
-        narrow = None
-        revisions = None
-        matched = False
-        current_base = None
+        fresh_facts: Optional[DashboardFacts] = None
         with PLAN_READ_SLOTS.slot():
             with TransactionManager(conn).transaction():
                 revisions = DashboardFacts.precheck_binding(conn, scope, binding, source_keys=section_source_keys)
                 current_base = {key: revisions[key] for key in BASE_SOURCE_KEYS}
                 if current_base == chassis.base_revisions:
-                    if plan_ref is not None and (chassis.plan is None or chassis.plan["plan_ref"] != plan_ref):
-                        raise WorkbenchCommandRejected(
-                            "snapshot_stale", "正式计划已更新，请刷新页面查看最新分析。", 409
-                        )
+                    _check_plan_ref(plan_ref, chassis.item_plan_ref)
                     narrow = load_analysis_section_narrow(
                         conn, chassis, query=query, as_of=as_of, narrow_plan=narrow_plan
                     )
-                    matched = True
-        if matched:
-            data = project_dashboard_analysis_from_chassis(chassis, query=query, as_of=as_of, narrow=narrow)
-            return data, as_of.isoformat(timespec="seconds"), revisions
-        if attempt == 0:
-            chassis = get_dashboard_plan_chassis(
-                conn, probe_revisions=current_base, expected_revisions=expected_revisions
-            )
-        else:
-            with PLAN_READ_SLOTS.slot():
-                return read_dashboard_analysis(conn, plan_ref, query=query, as_of=as_of, binding=binding)
+                elif attempt == 1:
+                    fresh_facts = capture_plan_chassis_facts(
+                        conn,
+                        delivery_cache=OfficialVersionDeliveryCache(get_read_cache(current_app)),
+                    )
+                    _check_plan_ref(plan_ref, fresh_facts.item_plan_ref)
+                    narrow = (
+                        None
+                        if query.section == "resource_days"
+                        else load_analysis_section_narrow(conn, fresh_facts, query=query, as_of=as_of, narrow_plan=None)
+                    )
+                else:
+                    narrow = None
+            if fresh_facts is not None:
+                chassis = build_plan_chassis(fresh_facts, current_base)
+        if current_base == chassis.base_revisions:
+            if fresh_facts is None:
+                if query.section == "resource_days" and narrow is not None:
+                    narrow = project_resource_days_narrow(narrow)
+            elif query.section == "resource_days":
+                assert query.resource_ref is not None
+                resource = chassis.resource_by_ref.get(query.resource_ref)
+                low, high = (query.number - 1) * query.size, query.number * query.size
+                if resource is not None and low < chassis.resource_day_count:
+                    narrow = fresh_facts.pressure_metrics.resource_days(
+                        resource["kind"], resource["resource_ref"], low, high
+                    )
+            return chassis, narrow, revisions
+        chassis = get_dashboard_plan_chassis(conn, probe_revisions=current_base, expected_revisions=expected_revisions)
     raise RuntimeError("Unreachable micro-section retry state")
 
 
@@ -164,7 +181,7 @@ def dashboard_analysis():
     expected_revisions = binding.revisions if binding is not None else None
     chassis = get_dashboard_plan_chassis(g.db, probe_revisions=probe_revs, expected_revisions=expected_revisions)
     if query.section in _MICRO_READ_SECTIONS:
-        data, resolved_as_of, revisions = _read_micro_section(
+        chassis, narrow, revisions = _read_micro_section(
             g.db,
             chassis,
             plan_ref=plan_ref,
@@ -177,11 +194,12 @@ def dashboard_analysis():
     else:
         if binding is not None and binding.revisions != chassis.base_revisions:
             raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
-        if plan_ref is not None and (chassis.plan is None or chassis.plan["plan_ref"] != plan_ref):
-            raise WorkbenchCommandRejected("snapshot_stale", "正式计划已更新，请刷新页面查看最新分析。", 409)
-        data = project_dashboard_analysis_from_chassis(chassis, query=query, as_of=as_of)
-        resolved_as_of = as_of.isoformat(timespec="seconds")
+        _check_plan_ref(plan_ref, chassis.item_plan_ref)
+        narrow = None
         revisions = chassis.base_revisions
+
+    data = project_dashboard_analysis_from_chassis(chassis, query=query, as_of=as_of, narrow=narrow)
+    resolved_as_of = data["as_of"]
 
     snapshot = (
         bind_revision_snapshot(scope, token, as_of=resolved_as_of, binding=binding, revisions=revisions)

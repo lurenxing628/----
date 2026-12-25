@@ -638,7 +638,6 @@ function ProcessSourceEditor({
                   key={row.ref}
                   data-process-location={row.ref}
                   data-process-pending-choice={pending === null ? undefined : pending.code}
-                  style={P.pendingRowStyle(pending)}
                 >
                   <td>
                     <b>{row.sequence}</b> {row.label}

@@ -178,7 +178,7 @@ function ResourceCalendar({ admittedContext, onOpenFile, rememberEnabled = true,
             <Button
               className="cal-nav cal-today-btn"
               title="回到本月"
-              style={{ width: 'auto', padding: '0 10px', fontSize: 12, fontWeight: 600 }}
+              style={{ width: 'auto' }}
               disabled={blocked}
               onClick={() => {
                 const next = thisMonth();

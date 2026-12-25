@@ -235,12 +235,14 @@ class _OpenTag:
 
 
 class _TemplateFrame:
-    __slots__ = ("buf", "start_line", "is_url")
+    __slots__ = ("buf", "start_line", "open_line", "is_url", "head_emitted")
 
     def __init__(self, start_line: int) -> None:
         self.buf: List[str] = []
         self.start_line = start_line
+        self.open_line = start_line
         self.is_url: Optional[bool] = None
+        self.head_emitted = False
 
 
 class _JsLexer:
@@ -403,7 +405,7 @@ class _JsLexer:
         elif value == "`":
             self._emit_token("other", "`", start)
             self.mode = TEMPLATE
-            if self.collect_copy:
+            if self.collect_copy or self.collect_tokens:
                 self._template_stack.append(_TemplateFrame(self._line_at(self.index)))
         else:
             raw = value[1:-1]
@@ -414,7 +416,8 @@ class _JsLexer:
 
     def _tag(self, token: Match[str]) -> None:
         value, start = token.group(), token.start()
-        gap = self.text[self.index : start]
+        gap_start = self.index
+        gap = self.text[gap_start:start]
         self.index = token.end()
         if value.startswith(("//", "/*")):
             self._comment(token)
@@ -422,6 +425,8 @@ class _JsLexer:
             attr_match = _JSX_ATTR_NAME_RE.search(gap)
             tag = self._tag_stack[-1]
             attr_name = attr_match.group(1) if attr_match is not None else ""
+            if attr_match is not None:
+                self._emit_token("jsx_attr", attr_name, gap_start + attr_match.start(1))
             if self.collect_copy and tag.name == "input" and attr_name.lower() == "type":
                 tag.input_type = _DYNAMIC_INPUT_TYPE
             if self.collect_copy and attr_name and not _jsx_attr_visible(tag.name, attr_name):
@@ -474,7 +479,7 @@ class _JsLexer:
 
     def _template(self, token: Match[str]) -> None:
         value, start = token.group(), token.start()
-        if self.collect_copy:
+        if self.collect_copy or self.collect_tokens:
             frame = self._template_stack[-1]
             if value.startswith("\\"):
                 frame.buf.append(self.text[self.index : token.end()])
@@ -482,17 +487,23 @@ class _JsLexer:
                 frame.buf.append(self.text[self.index : start])
                 segment = "".join(frame.buf)
                 frame.buf.clear()
-                if frame.is_url is None:
-                    frame.is_url = _is_url_text(segment)
-                    if frame.is_url:
-                        self._suppressed_depth += 1
-                self._emit_copy_from_line(segment, frame.start_line)
+                if self.collect_tokens and not frame.head_emitted:
+                    frame.head_emitted = True
+                    self.tokens.append(JsToken("tpl_head" if value == "${" else "tpl_static", segment, frame.open_line))
+                if self.collect_copy:
+                    if frame.is_url is None:
+                        frame.is_url = _is_url_text(segment)
+                        if frame.is_url:
+                            self._suppressed_depth += 1
+                    self._emit_copy_from_line(segment, frame.start_line)
         self.index = token.end()
         if value == "${":
             self._enter_js(TEMPLATE, start)
         elif value == "`":
-            if self.collect_copy and self._template_stack.pop().is_url:
-                self._suppressed_depth -= 1
+            if self.collect_copy or self.collect_tokens:
+                popped_frame = self._template_stack.pop()
+                if self.collect_copy and popped_frame.is_url:
+                    self._suppressed_depth -= 1
             self.mode, self.prev = JS, VALUE
 
 
@@ -517,7 +528,7 @@ def js_comments(text: str) -> List[Tuple[int, str]]:
 
 
 def js_code_tokens(text: str) -> List[JsToken]:
-    """前端 JS/JSX 代码区的轻量词法记号流（剥离注释、正则、模板文本与 JSX 文本，保留字符串键与成员访问符号）。"""
+    """前端 JS/JSX 代码区的轻量词法记号流（剥离注释、正则、模板非首段文本与 JSX 文本，保留 str、tpl_head、tpl_static、jsx_attr 与成员访问符号）。"""
     lexer = _JsLexer(text, collect_tokens=True)
     lexer.run()
     return lexer.tokens

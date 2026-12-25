@@ -98,10 +98,6 @@ function pendingText(pending, sourceFirst = false) {
   return pendingLabels[pending.code];
 }
 const pendingAt = (pending, field) => pending !== null && pendingFields[pending.code] === field;
-const pendingRowStyle = (pending) =>
-  pending === null
-    ? undefined
-    : { background: pendingTone(pending.code) === 'danger' ? 'var(--ui-danger-bg)' : 'var(--ui-warning-bg)' };
 // 一组工序的待选原因（null 表示不缺）按原因计数，与 relationships.pending_counts 同形。
 function pendingCounts(pendings) {
   const counts = Object.fromEntries(pendingCodes.map((code) => [code, 0]));
@@ -149,7 +145,6 @@ const APSProcessContract = {
   pendingTone,
   pendingText,
   pendingAt,
-  pendingRowStyle,
   pendingCounts,
   pendingCountItems,
   createdGroupText,
@@ -170,7 +165,6 @@ export {
   pendingTone,
   pendingText,
   pendingAt,
-  pendingRowStyle,
   pendingCounts,
   pendingCountItems,
   createdGroupText,

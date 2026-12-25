@@ -59,7 +59,7 @@ class RunArchive:
             operations=self.facts.tables["BatchOperations"].values(),
             context_verdicts=self.facts.context_verdicts,
             batches_by_id=self.facts.tables["Batches"],
-        )[1]
+        )
 
 
 @dataclass(frozen=True)

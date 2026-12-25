@@ -1,6 +1,6 @@
 """日常门禁的范围计划：本次改了哪些路径，据此决定细粒度 pytest 影响组、ruff 范围、快棘轮列表，以及是否跑 solver_go 门禁与台账同步检查。
 
-- 日常快档只调度 5 个快边界棘轮（`daily_fast_ratchet_specs`），不跑 `scan_dead_code_islands`（140s）
+- 日常快档只调度快边界棘轮集合（`daily_fast_ratchet_specs`），不跑 `scan_dead_code_islands`（140s）
   与 `scan_import_cycles --all-scopes`（30.5s），两项重扫描留在 `scripts/run_quality_gate.py` 全量发版档。
 - 工作台改动按子域选测，共享内核改动运行工作台整组测试。
 """
@@ -256,7 +256,7 @@ _RUFF_CONFIG_PATTERNS: Tuple[str, ...] = (
 
 
 def scanner_specs(_repo_root: str = "") -> Tuple[GateCheckSpec, ...]:
-    """日常快档只返回 5 个快边界棘轮（不含 140s dead_code_islands 与 30.5s import_cycles）。"""
+    """日常快档只返回快边界棘轮集合（不含 140s dead_code_islands 与 30.5s import_cycles）。"""
     return daily_fast_ratchet_specs()
 
 

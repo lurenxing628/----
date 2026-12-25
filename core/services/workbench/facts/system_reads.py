@@ -64,7 +64,7 @@ def backup_records(directory):
 def _runtime_rows(log_dir, name):
     path = os.path.join(log_dir, name)
     try:
-        entries = read_log_entries_tail(path, max_entries=201, include_origin=True)
+        entries = read_log_entries_tail(path, max_entries=201)
     except FileNotFoundError:
         return [], {"source": name, "state": "missing", "window": 200, "count": None, "truncated": False}
     rows = []

@@ -87,11 +87,6 @@ def is_exact_finite_number(value: Any) -> bool:
         return False
 
 
-def is_exact_non_negative_number(value: Any, *, positive: bool = False) -> bool:
-    """is_exact_finite_number and >= 0; > 0 with positive=True."""
-    return is_exact_finite_number(value) and (value > 0 if positive else value >= 0)
-
-
 def is_stored_number(value: Any, *, positive: bool = False, integer: bool = False) -> bool:
     """A stored count or amount that can be used as is: an exact finite number (an exact int with integer=True) in
     0..2**53-1, or 1..2**53-1 / (0, 2**53-1] with positive=True.
@@ -155,7 +150,7 @@ def _ensure_min_int(
     *,
     field: str,
     min_value: Optional[int],
-    max_value: Optional[int] = None,
+    max_value: Optional[int],
 ) -> int:
     if min_value is not None and value < int(min_value):
         raise ValidationError(f"“{field}”必须大于等于 {min_value}", field=field)
@@ -186,9 +181,9 @@ def _parse_finite_int(
     value: Any,
     *,
     field: str,
-    reject_integer_float: bool = False,
-    min_value: Optional[int] = None,
-    max_value: Optional[int] = None,
+    reject_integer_float: bool,
+    min_value: Optional[int],
+    max_value: Optional[int],
 ) -> int:
     if isinstance(value, bool):
         raise ValidationError(f"“{field}”必须是整数", field=field)

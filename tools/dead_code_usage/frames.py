@@ -7,16 +7,25 @@ from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from .program import ClassInfo, FunctionInfo
 from .scope import Scope
-from .values import EMPTY, KeyMap, Site, Values, join, keymap_join
+from .values import EMPTY, KeyMap, Site, SyncSlot, Values, join, keymap_join
 
-SyncSlot = Tuple[str, str, str]  # ("param", qual, param_name) | ("field", cid, attr_name)
 PARAM_CALL_NONE = 0
 PARAM_CALL_MAY = 1
 PARAM_CALL_DEF = 2
 
 
 class Frame:
-    __slots__ = ("scope", "names", "var_origins", "param_aliases", "maybe_unbound", "source_qual", "cls", "function")
+    __slots__ = (
+        "scope",
+        "names",
+        "var_origins",
+        "param_aliases",
+        "sync_slots",
+        "maybe_unbound",
+        "source_qual",
+        "cls",
+        "function",
+    )
 
     def __init__(
         self, scope: Scope, source_qual: str, cls: Optional[ClassInfo] = None, function: Optional[FunctionInfo] = None
@@ -25,6 +34,7 @@ class Frame:
         self.names: Dict[str, Values] = {}
         self.var_origins: Dict[str, FrozenSet[str]] = {}
         self.param_aliases: Dict[str, FrozenSet[str]] = {}
+        self.sync_slots: Dict[str, FrozenSet[SyncSlot]] = {}
         self.maybe_unbound: Set[str] = set()
         self.source_qual = source_qual
         self.cls = cls
@@ -47,6 +57,7 @@ class FrameSnap:
     origins: Dict[str, FrozenSet[str]]
     maybe_unbound: FrozenSet[str]
     param_aliases: Dict[str, FrozenSet[str]] = field(default_factory=dict)
+    sync_slots: Dict[str, FrozenSet[SyncSlot]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

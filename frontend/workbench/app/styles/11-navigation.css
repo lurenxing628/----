@@ -103,3 +103,11 @@
   outline: 2px solid var(--ui-primary);
   outline-offset: 2px;
 }
+@media (max-width: 600px) {
+  .operations-shell .header-controls {
+    gap: 6px;
+  }
+  .operations-shell .hdr-pill {
+    padding: 0 8px;
+  }
+}

@@ -192,16 +192,19 @@ def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[str
         )
         conn.execute(
             "INSERT INTO Batches(batch_id, part_no, part_name, quantity, due_date, priority, ready_status, "
-            "remark, pinned, created_at, updated_at) "
-            "VALUES ('PB1', 'PP1', '齿轮轴', 4, '2026-09-20', 'urgent', 'yes', '', 0, ?, ?)",
-            (STAMP, STAMP),
+            "remark, pinned, created_at, updated_at) VALUES "
+            "('PB1', 'PP1', '齿轮轴', 4, '2026-09-20', 'urgent', 'yes', '', 0, ?, ?), "
+            "('PB2', 'PP1', '齿轮轴', 4, '2026-09-20', 'normal', 'yes', '', 0, ?, ?)",
+            (STAMP, STAMP, STAMP, STAMP),
         )
         conn.execute(
             "INSERT INTO BatchOperations(id, op_code, batch_id, seq, op_type_id, op_type_name, source, "
             "machine_id, operator_id, supplier_id, setup_us, unit_us, ext_us, created_at) VALUES "
             "(41, 'PB1_01', 'PB1', 1, 'PT-IN', '车削', 'internal', 'PM1', 'PO1', NULL, 0, 1800000000, NULL, ?), "
-            "(42, 'PB1_02', 'PB1', 2, 'PT-EXT', '热处理', 'external', NULL, NULL, 'PS1', NULL, NULL, 86400000000, ?)",
-            (STAMP, STAMP),
+            "(42, 'PB1_02', 'PB1', 2, 'PT-EXT', '热处理', 'external', NULL, NULL, 'PS1', NULL, NULL, 86400000000, ?), "
+            "(43, 'PB2_01', 'PB2', 1, 'PT-IN', '车削', 'internal', 'PM1', 'PO1', NULL, 0, 1800000000, NULL, ?), "
+            "(44, 'PB2_02', 'PB2', 2, 'PT-EXT', '热处理', 'external', NULL, NULL, 'PS1', NULL, NULL, 86400000000, ?)",
+            (STAMP, STAMP, STAMP, STAMP),
         )
         p1 = _write_plan_version(
             conn,
@@ -216,6 +219,8 @@ def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[str
             [
                 (41, "PB1_01", "PB1", "internal", 1, "2026-09-09T08:00:00", "2026-09-09T10:00:00", "urgent"),
                 (42, "PB1_02", "PB1", "external", 2, "2026-09-09T10:00:00", "2026-09-10T10:00:00", "urgent"),
+                (43, "PB2_01", "PB2", "internal", 1, "2026-09-09T10:00:00", "2026-09-09T12:00:00", "normal"),
+                (44, "PB2_02", "PB2", "external", 2, "2026-09-09T12:00:00", "2026-09-10T12:00:00", "normal"),
             ],
         )
         assert not conn.execute("PRAGMA foreign_key_check").fetchall()
@@ -238,17 +243,18 @@ def test_official_plan_list_workspace_tasks_gantt_capacity_baseline_export(env: 
     snap = ws_json["meta"]["snapshot_ref"]
     ws_data = ws_json["data"]
     assert ws_data["gantt_graph"]["state"] == "available"
-    assert ws_data["gantt_graph"]["node_count"] == 2
+    assert ws_data["gantt_graph"]["node_count"] == 4
     assert client.get(f"{API}/plans/{p2}/tasks").status_code == 400
 
     tasks = client.get(f"{API}/plans/{p2}/tasks", query_string={"snapshot_ref": snap})
-    assert tasks.status_code == 200 and len(tasks.get_json()["data"]["tasks"]) == 2
+    assert tasks.status_code == 200 and len(tasks.get_json()["data"]["tasks"]) == 4
 
     graph = client.get(f"{API}/plans/{p2}/gantt-graph", query_string={"snapshot_ref": snap})
     assert graph.status_code == 200
     gdata = graph.get_json()["data"]["gantt_graph"]
-    assert len(gdata["nodes"]) == 2
+    assert len(gdata["nodes"]) == 4
     assert any(node.get("predecessor_operation_refs") for node in gdata["nodes"])
+    assert all("reservation" not in node for node in gdata["nodes"])
 
     cap = client.get(f"{API}/plans/{p2}/capacity", query_string={"snapshot_ref": snap})
     assert cap.status_code == 200 and cap.get_json()["ok"] is True
@@ -278,7 +284,9 @@ def test_actual_gantt_workspace_and_export_with_real_reports(env: Tuple[Any, Pat
     # 读现场工作台拿合法写票并提交自制报工
     tasks_resp = client.post(f"{API}/execution/tasks", json={})
     assert tasks_resp.status_code == 200, tasks_resp.get_json()
-    in_task = next(r for r in tasks_resp.get_json()["data"]["tasks"] if r["source"] == "internal")
+    in_task = next(
+        r for r in tasks_resp.get_json()["data"]["tasks"] if r["batch_id"] == "PB1" and r["source"] == "internal"
+    )
     detail_resp = client.post(
         f"{API}/execution/tasks/{in_task['task_ref']}",
         json={"plan_ref": in_task["plan_ref"]},
@@ -303,6 +311,34 @@ def test_actual_gantt_workspace_and_export_with_real_reports(env: Tuple[Any, Pat
     )
     assert rep.status_code == 200, rep.get_json()
 
+    def assert_actual_reservations(
+        gantt_graph: Dict[str, Any],
+        *,
+        expected_nodes: List[Tuple[str, int]],
+    ) -> None:
+        nodes = gantt_graph["nodes"]
+        assert sorted((node["batch_id"], node["sequence"]) for node in nodes) == expected_nodes
+        by_seq = {node["sequence"]: node for node in nodes if node["batch_id"] == "PB1"}
+        assert set(by_seq) == {1, 2}
+        internal_node = by_seq[1]
+        assert internal_node["task_ref"] == in_task["task_ref"]
+        assert internal_node["operation_ref"] == in_task["operation_ref"]
+        assert internal_node["reservation"] == {
+            "start": "2026-09-09T08:00:00",
+            "end": "2026-09-09T10:00:00",
+            "machine_ref": m_ref,
+            "operator_ref": o_ref,
+            "retention_reason": "none",
+        }
+        external_node = by_seq[2]
+        assert external_node["reservation"] == {
+            "start": "2026-09-09T10:00:00",
+            "end": "2026-09-10T10:00:00",
+            "machine_ref": None,
+            "operator_ref": None,
+            "retention_reason": "none",
+        }
+
     ag = client.post(
         f"{API}/actual-gantt",
         json={"plan_ref": p2},
@@ -310,6 +346,32 @@ def test_actual_gantt_workspace_and_export_with_real_reports(env: Tuple[Any, Pat
     assert ag.status_code == 200, ag.get_json()
     ag_json = ag.get_json()
     assert len(ag_json["data"]["items"]) >= 1
+    assert_actual_reservations(
+        ag_json["data"]["gantt_graph"],
+        expected_nodes=[("PB1", 1), ("PB1", 2), ("PB2", 1), ("PB2", 2)],
+    )
+
+    ag_narrow = client.post(
+        f"{API}/actual-gantt",
+        json={"plan_ref": p2, "batch_ids": ["PB1"]},
+    )
+    assert ag_narrow.status_code == 200, ag_narrow.get_json()
+    assert_actual_reservations(
+        ag_narrow.get_json()["data"]["gantt_graph"],
+        expected_nodes=[("PB1", 1), ("PB1", 2)],
+    )
+
+    ag_pb2 = client.post(
+        f"{API}/actual-gantt",
+        json={"plan_ref": p2, "batch_ids": ["PB2"]},
+    )
+    assert ag_pb2.status_code == 200, ag_pb2.get_json()
+    pb2_nodes = ag_pb2.get_json()["data"]["gantt_graph"]["nodes"]
+    assert sorted((node["batch_id"], node["sequence"]) for node in pb2_nodes) == [
+        ("PB1", 1),
+        ("PB2", 1),
+        ("PB2", 2),
+    ]
 
     ag_exp = client.post(
         f"{API}/actual-gantt/export",

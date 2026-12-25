@@ -22,10 +22,7 @@ class Config:
     # 备份
     BACKUP_KEEP_DAYS = 7
 
-    # Excel模板
-    # 上限的唯一来源是表描述协议：各表自己声明 byte_limit（批次 10MB、报工 8MB、
-    # 其余按默认 16MB），传输层只需要放行其中最大的那个。原来这里独立写 16MB，
-    # 说明书跟着写"统一 16MB"，而批次和报工在自己的读取器里另有更小的值，三处各说各的。
+    # Excel模板：以表描述协议默认上限作为传输层最大值，各表在自身列目录声明更小上限。
     EXCEL_MAX_UPLOAD_BYTES = DEFAULT_IMPORT_BYTE_LIMIT  # 16MB（Excel 文件本体）
     # multipart/form-data 会包含 boundary/header 等额外开销，请求体上限需略大于文件本体上限。
     MAX_CONTENT_LENGTH = EXCEL_MAX_UPLOAD_BYTES + 1 * 1024 * 1024

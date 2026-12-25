@@ -24,7 +24,6 @@ from .frames import (
     LoopExits,
     NonlocalWrite,
     Snapshot,
-    SyncSlot,
     TryFinallyFrame,
     merge_dict_states,
     merge_nonlocal_maps,
@@ -51,6 +50,7 @@ from .protocols import (
     FORMAT,
     FORWARD,
     HASH,
+    TRUTH,
     Chain,
     IteratorProtocol,
 )
@@ -76,11 +76,14 @@ from .values import (
     EMPTY,
     KEYMAP_BOTTOM,
     NONE_VAL,
+    SLOT_ABSENT,
+    SLOT_BOTTOM,
     ClassObj,
     ContainerMethod,
     DictView,
     ExternalRef,
     Func,
+    GenKey,
     Inst,
     KeyMap,
     LazyIter,
@@ -88,10 +91,13 @@ from .values import (
     MapT,
     Method,
     ModuleRef,
+    NoneVal,
     PartialV,
     SeqT,
     Site,
+    Slot,
     SuperV,
+    SyncSlot,
     Tup,
     Value,
     Values,
@@ -149,6 +155,10 @@ def _container_allows_method(value: Value, name: str) -> bool:
     return False
 
 
+_EMPTY_SLOTS: FrozenSet[SyncSlot] = frozenset()
+_CONTAINER_OR_INST_TYPES = (Inst, Site, DictView, ContainerMethod, Tup, SeqT, MapT, KeyMap, PartialV, LazyIter)
+
+
 class Walker:
     def __init__(self, solver: Solver, unit: Unit, origin: str) -> None:
         self.solver = solver
@@ -166,10 +176,17 @@ class Walker:
         self.dicts: Dict[Site, DictState] = {}
         self.nl_writes: Dict[Tuple[int, str], NonlocalWrite] = {}
         self.nl_return_snaps: List[Dict[Tuple[int, str], NonlocalWrite]] = []
-        self.var_sync_slots: Dict[str, Set[SyncSlot]] = {}
         self.inst_field_funcs: Dict[str, Set[str]] = {}
+        self.local_field_sync: Dict[Tuple[str, str], Set[SyncSlot]] = {}
+        self.local_inst_sync: Dict[str, Set[SyncSlot]] = {}
+        self.local_seq_sync: Dict[Site, Set[SyncSlot]] = {}
         self.local_created_classes: Set[str] = set()
+        self.local_created_seq_sites: Set[Site] = set()
+        self.escaped_seq_sites: Set[Site] = set()
         self.local_seq_elems: Dict[Site, Set[Value]] = {}
+        self.local_seq_len_marks: Dict[Site, Set[str]] = {}
+        self.local_gen_nodes: Dict[GenKey, ast.GeneratorExp] = {}
+        self.active_genexps: Set[GenKey] = set()
         self.def_called_params: FrozenSet[str] = frozenset()
         self.may_called_params: Set[str] = set()
         self.def_return_params: List[FrozenSet[str]] = []
@@ -182,6 +199,7 @@ class Walker:
         self.except_acc_stack: List[Tuple[int, List[Snapshot]]] = []
         self.with_raise_acc_stack: List[Tuple[int, List[Snapshot]]] = []
         self._stmt_may_raise = False
+        self._ev_capture: Optional[Dict[int, Values]] = None
 
     # --- 统一跨帧 + 字典 + nonlocal 控制流快照 ----------------------------------------------------------
 
@@ -189,7 +207,13 @@ class Walker:
         frames = self.frames if frame_depth is None else self.frames[:frame_depth]
         return Snapshot(
             frames=tuple(
-                FrameSnap(dict(f.names), dict(f.var_origins), frozenset(f.maybe_unbound), dict(f.param_aliases))
+                FrameSnap(
+                    dict(f.names),
+                    dict(f.var_origins),
+                    frozenset(f.maybe_unbound),
+                    dict(f.param_aliases),
+                    dict(f.sync_slots),
+                )
                 for f in frames
             ),
             dicts=dict(self.dicts),
@@ -203,6 +227,7 @@ class Walker:
             frame.var_origins = dict(fsnap.origins)
             frame.maybe_unbound = set(fsnap.maybe_unbound)
             frame.param_aliases = dict(fsnap.param_aliases)
+            frame.sync_slots = dict(fsnap.sync_slots)
         self.dicts = dict(snap.dicts)
         self.nl_writes = dict(snap.nl_writes)
         self.def_called_params = snap.def_called_params
@@ -249,6 +274,7 @@ class Walker:
                 s.frames[idx].names == f0.names
                 and s.frames[idx].origins == f0.origins
                 and s.frames[idx].param_aliases == f0.param_aliases
+                and s.frames[idx].sync_slots == f0.sync_slots
                 for s in snaps[1:]
             ):
                 merged_frames.append(f0)
@@ -256,6 +282,7 @@ class Walker:
             merged_names: Dict[str, Values] = dict(f0.names)
             merged_origins: Dict[str, FrozenSet[str]] = dict(f0.origins)
             merged_aliases: Dict[str, FrozenSet[str]] = dict(f0.param_aliases)
+            merged_sync: Dict[str, FrozenSet[SyncSlot]] = dict(f0.sync_slots)
             all_keys: Set[str] = set(f0.names.keys()) if is_class else set()
             for snap in snaps[1:]:
                 fsnap = snap.frames[idx]
@@ -279,12 +306,20 @@ class Walker:
                         merged_aliases[name] = pset
                     elif prev_p is not pset:
                         merged_aliases[name] = prev_p | pset
+                for name, sset in fsnap.sync_slots.items():
+                    prev_s = merged_sync.get(name)
+                    if prev_s is None:
+                        merged_sync[name] = sset
+                    elif prev_s is not sset:
+                        merged_sync[name] = prev_s | sset
             maybe_unbound: Set[str] = set()
             if is_class:
                 for key in all_keys:
                     if any(key not in s.frames[idx].names or key in s.frames[idx].maybe_unbound for s in snaps):
                         maybe_unbound.add(key)
-            merged_frames.append(FrameSnap(merged_names, merged_origins, frozenset(maybe_unbound), merged_aliases))
+            merged_frames.append(
+                FrameSnap(merged_names, merged_origins, frozenset(maybe_unbound), merged_aliases, merged_sync)
+            )
         d0 = first.dicts
         if all(s.dicts == d0 for s in snaps[1:]):
             merged_dicts = dict(d0)
@@ -318,7 +353,7 @@ class Walker:
             self.frames.append(frame)
             self.body(self.module.tree.body)
             for name, values in frame.names.items():
-                calls.publish_dict_sites(self, values)
+                calls.publish_escaping_values(self, values)
                 self.solver.write(export_global_key(self.rel, name), values)
                 # 顶层函数自身定义名不标逃逸；通过别的名字或容器对外导出的函数按逃逸处理
                 self_qual = f"{self.rel}::{name}"
@@ -337,6 +372,8 @@ class Walker:
             self.parents.append(node)
             result = self.ev(node.body)
             self.parents.pop()
+            calls.publish_escaping_values(self, result)
+            self.mark_escaped_values(result)
             if self.nl_writes:
                 self.nl_return_snaps.append(dict(self.nl_writes))
             self.def_return_params.append(self.def_called_params)
@@ -349,8 +386,6 @@ class Walker:
             if self.reachable:
                 self.nl_return_snaps.append(dict(self.nl_writes))
                 self.def_return_params.append(self.def_called_params)
-        calls.publish_dict_sites(self, result)
-        self.mark_escaped_values(result)
         self.solver.write(return_key(function.qual), result)
         if self.reachable:
             self.write_closure_exit()
@@ -365,7 +400,7 @@ class Walker:
             merged_nl = merge_nonlocal_maps(self.nl_return_snaps)
             is_escaped = function.qual in self.solver.escaped_funcs
             for (scope_id, name), eff in merged_nl.items():
-                calls.publish_dict_sites(self, eff.values)
+                calls.publish_escaping_values(self, eff.values)
                 self.solver.write_nonlocal_out(function.qual, scope_id, name, eff)
                 if is_escaped:
                     if eff.values:
@@ -379,8 +414,8 @@ class Walker:
         escaped = function.qual in self.solver.escaped_funcs
         kwarg_name = signature.kwarg
         for name in param_names(function):
-            self.var_sync_slots.setdefault(name, set()).add(("param", function.qual, name))
             frame.param_aliases[name] = frozenset({name})
+            frame.sync_slots[name] = frozenset({("param", function.qual, name)})
             if name == kwarg_name:
                 continue
             vals = self.solver.read(param_key(function.qual, name))
@@ -405,7 +440,7 @@ class Walker:
         scope_id = id(target.scope.node)
         if scope_id in self.solver.closure_scope_ids:
             for name, values in target.names.items():
-                calls.publish_dict_sites(self, values)
+                calls.publish_escaping_values(self, values)
                 self.solver.write(closure_exit_key(scope_id, name), values)
             for name, origins in target.var_origins.items():
                 self.solver.write_origins(closure_exit_origin_key(scope_id, name), origins)
@@ -413,6 +448,8 @@ class Walker:
     def _read_nonlocal_for_forward(
         self, caller_qual: str, scope_id: int, name: str, *, include_exit: bool
     ) -> Tuple[Values, FrozenSet[str]]:
+        if scope_id == id(self.module.tree):
+            return self._scope_values(self.module.scope, name), self._scope_origins(self.module.scope, name)
         vals = self.solver.read(free_var_key(caller_qual, scope_id, name))
         origs = self.solver.read_origins(free_origin_key(caller_qual, scope_id, name))
         if include_exit and caller_qual in self.solver.escaped_funcs:
@@ -432,7 +469,7 @@ class Walker:
             if frame is not None:
                 val = frame.names.get(name, EMPTY)
                 if val:
-                    calls.publish_dict_sites(self, val)
+                    calls.publish_escaping_values(self, val)
                     self.solver.write(free_var_key(callee.qual, scope_id, name), val)
                 orig = frame.var_origins.get(name, frozenset())
                 if orig:
@@ -453,64 +490,18 @@ class Walker:
                 if can_supply and scope_id in self.solver._module_scope_rel:
                     self.solver.delivered_global_funcs.add((callee.qual, scope_id, name))
 
-    def has_capturing_closure(self, values: Values) -> bool:
-        """快速判断值集是否携带需活动栈捕获投递的仓内闭包（避免对普通 DTO/self 注册 sync_slot 监听）。"""
-        if not values:
-            return False
-        pending: List[Value] = list(values)
-        seen: Set[Value] = set()
-        while pending:
-            val = pending.pop()
-            if val in seen:
-                continue
-            seen.add(val)
-            if isinstance(val, (Func, Method)):
-                if self.solver.needed_free_vars[val.qual]:
-                    return True
-            elif isinstance(val, PartialV):
-                pending.append(val.func)
-                for arg in val.args:
-                    pending.extend(arg.slot.values)
-                pending.extend(val.keywords.all_values())
-            elif isinstance(val, LazyIter):
-                pending.extend(val.funcs)
-                for slot in val.arg_slots:
-                    pending.extend(slot.values)
-            elif isinstance(val, ContainerMethod):
-                pending.extend(val.receivers)
-            elif isinstance(val, DictView):
-                pending.extend(val.sites)
-            elif isinstance(val, Tup):
-                for item in val.items:
-                    pending.extend(item)
-            elif isinstance(val, SeqT):
-                pending.extend(val.elems)
-            elif isinstance(val, MapT):
-                pending.extend(val.values)
-            elif calls.is_dict_site(val):
-                assert isinstance(val, Site)
-                local_st = self.dicts.get(val)
-                if local_st is not None:
-                    pending.extend(local_st.mapping.all_values())
-            elif isinstance(val, Site):
-                local_elems = self.local_seq_elems.get(val)
-                if local_elems:
-                    pending.extend(local_elems)
-            elif isinstance(val, Inst):
-                if val.cls in self.inst_field_funcs:
-                    return True
-                for owner in self.program.all_mro_owners(val.cls):
-                    if owner in self.solver.sync_fields_by_cls or self.solver.values.get(dyn_field_key(owner)):
-                        return True
-        return False
+    def has_container_or_inst(self, values: Values) -> bool:
+        return any(isinstance(v, _CONTAINER_OR_INST_TYPES) for v in values)
 
-    def deliver_active_captures(self, values: Values) -> None:
-        """将当前活动栈帧的捕获变量与来源直接投递给实参或字段中的仓内闭包（零跨域广播）。"""
+    def extract_sync_callables(self, values: Values, *, subscribe: bool = False) -> Set[str]:
+        """提取值集及内嵌容器/持有对象中的仓内 callable 限定名；``subscribe=False`` 零全局订阅。"""
         if not values:
-            return
+            return set()
         quals: Set[str] = set()
         pending: List[Value] = list(values)
         seen_vals: Set[Value] = set()
+        read_vals = self.solver.read if subscribe else (lambda k: self.solver.values.get(k, EMPTY))
+        read_origs = self.solver.read_origins if subscribe else (lambda k: self.solver.origins.get(k, frozenset()))
         while pending:
             val = pending.pop()
             if val in seen_vals:
@@ -520,13 +511,8 @@ class Walker:
                 quals.add(val.qual)
             elif isinstance(val, PartialV):
                 pending.append(val.func)
-                for arg in val.args:
-                    pending.extend(arg.slot.values)
-                pending.extend(val.keywords.all_values())
             elif isinstance(val, LazyIter):
-                pending.extend(val.funcs)
-                for slot in val.arg_slots:
-                    pending.extend(slot.values)
+                pending.extend(val.func_slot.values)
             elif isinstance(val, ContainerMethod):
                 pending.extend(val.receivers)
             elif isinstance(val, DictView):
@@ -538,98 +524,51 @@ class Walker:
                 pending.extend(val.elems)
             elif isinstance(val, MapT):
                 pending.extend(val.values)
+            elif isinstance(val, KeyMap):
+                pending.extend(val.all_values())
             elif calls.is_dict_site(val):
                 assert isinstance(val, Site)
                 local_st = self.dicts.get(val)
                 if local_st is not None:
                     pending.extend(local_st.mapping.all_values())
+                for key_kind in ("dict_state", "dict_mut_ext"):
+                    for km in read_vals((key_kind, val)):
+                        if isinstance(km, KeyMap):
+                            pending.extend(km.all_values())
             elif isinstance(val, Site):
                 local_elems = self.local_seq_elems.get(val)
                 if local_elems:
                     pending.extend(local_elems)
+                solver_elems = read_vals(("elems", val))
+                if solver_elems:
+                    pending.extend(solver_elems)
             elif isinstance(val, Inst):
                 stored = self.inst_field_funcs.get(val.cls)
                 if stored:
                     quals.update(stored)
+                for member in self.program.resolve_members(val.cls, "__call__"):
+                    if member.kind in (METHOD, STATIC, CLASSMETHOD) and member.function is not None:
+                        quals.add(member.function.qual)
                 for owner in self.program.all_mro_owners(val.cls):
-                    for fname in self.solver.sync_fields_by_cls.get(owner, ()):
-                        pending.extend(self.solver.values.get(field_key(owner, fname), EMPTY))
-                    dyn_vals = self.solver.values.get(dyn_field_key(owner), EMPTY)
-                    if dyn_vals:
-                        pending.extend(dyn_vals)
-        if not quals:
-            return
-        active_by_scope = {id(frame.scope.node): frame for frame in self.frames}
-        caller_qual = self.unit.qual if isinstance(self.unit, FunctionInfo) else None
+                    if owner in self.program.classes:
+                        held = read_origs(("held", owner))
+                        if held:
+                            quals.update(held)
+        return quals
+
+    def deliver_sync_callables(self, quals: Sequence[str]) -> None:
+        """同步回调槽激活后，由原始持有点统一经 ``deliver_free_vars`` 登记供应关系并投递活动快照。"""
         for qual in quals:
-            needs = self.solver.needed_free_vars[qual]
-            if not needs:
-                continue
-            for scope_id, name in needs:
-                frame = active_by_scope.get(scope_id)
-                if frame is not None:
-                    val = frame.names.get(name, EMPTY)
-                    if val:
-                        calls.publish_dict_sites(self, val)
-                        self.solver.write(free_var_key(qual, scope_id, name), val)
-                    orig = frame.var_origins.get(name, frozenset())
-                    if orig:
-                        self.solver.write_origins(free_origin_key(qual, scope_id, name), orig)
-                    if frame.scope.kind == MODULE:
-                        self.solver.delivered_global_funcs.add((qual, scope_id, name))
-                elif caller_qual is not None and self.solver.caller_can_supply(self.unit, scope_id):
-                    forwarded, forwarded_orig = self._read_nonlocal_for_forward(
-                        caller_qual, scope_id, name, include_exit=True
-                    )
-                    if forwarded:
-                        self.solver.write(free_var_key(qual, scope_id, name), forwarded)
-                    if forwarded_orig:
-                        self.solver.write_origins(free_origin_key(qual, scope_id, name), forwarded_orig)
-                    if scope_id in self.solver._module_scope_rel:
-                        self.solver.delivered_global_funcs.add((qual, scope_id, name))
+            self.deliver_free_vars(self.program.by_qual[qual])
 
-    def expr_sync_slots(self, expr: ast.AST) -> Set[SyncSlot]:
-        """提取表达式静态关联的当前函数形参槽或对象同步回调字段槽。"""
-        if isinstance(expr, ast.Name):
-            return set(self.var_sync_slots.get(expr.id, ()))
-        if isinstance(expr, ast.Subscript):
-            return self.expr_sync_slots(expr.value)
-        if isinstance(expr, ast.Attribute):
-            slots: Set[SyncSlot] = set()
-            if isinstance(expr.value, ast.Name):
-                for frame in reversed(self.frames):
-                    if expr.value.id in frame.names:
-                        for val in frame.names[expr.value.id]:
-                            if isinstance(val, Inst):
-                                members = self.program.resolve_members(val.cls, expr.attr)
-                                if not members or not all(m.kind in (METHOD, STATIC, CLASSMETHOD) for m in members):
-                                    for owner in self.program.all_mro_owners(val.cls):
-                                        if owner in self.program.classes:
-                                            slots.add(("field", owner, expr.attr))
-                                    slots.update(self.expr_sync_slots(expr.value))
-                        break
-            return slots
-        if isinstance(expr, ast.IfExp):
-            return self.expr_sync_slots(expr.body) | self.expr_sync_slots(expr.orelse)
-        if isinstance(expr, ast.NamedExpr):
-            return self.expr_sync_slots(expr.value)
-        if isinstance(expr, ast.Call):
-            if isinstance(expr.func, ast.Attribute) and expr.func.attr == "get":
-                return self.expr_sync_slots(expr.func.value)
-            if expr.args:
-                return self.expr_sync_slots(expr.args[0])
-        return set()
-
-    def propagate_sync_slots(self, target: ast.AST, slots: Set[SyncSlot]) -> None:
-        if not slots:
-            return
-        if isinstance(target, ast.Name):
-            self.var_sync_slots.setdefault(target.id, set()).update(slots)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            for elt in target.elts:
-                self.propagate_sync_slots(elt, slots)
-        elif isinstance(target, ast.Starred):
-            self.propagate_sync_slots(target.value, slots)
+    def name_sync_slots(self, name: str) -> FrozenSet[SyncSlot]:
+        scope = self.frame.scope.binding_scope(name)
+        if scope is None:
+            return _EMPTY_SLOTS
+        for frame in reversed(self.frames):
+            if frame.scope is scope:
+                return frame.sync_slots.get(name, _EMPTY_SLOTS)
+        return _EMPTY_SLOTS
 
     def expr_param_aliases(self, expr: ast.AST) -> FrozenSet[str]:
         """提取表达式在当前函数作用域指向的未重绑原始形参名集合。"""
@@ -686,19 +625,40 @@ class Walker:
         self.parents.pop()
         self.statement_base = saved
 
-    def ev(self, node: ast.AST, callee: bool = False) -> Values:
+    def ev_sync(self, node: ast.AST, callee: bool = False) -> Tuple[Values, FrozenSet[SyncSlot]]:
         if self.with_raise_acc_stack and isinstance(node, _MAY_RAISE_EXPRS):
             self._stmt_may_raise = True
         self.parents.append(node)
-        handler = exprs.EXPRESSIONS.get(type(node))
-        if handler is not None:
-            result = handler(self, node, callee)
+        sync_handler = exprs.EXPRESSIONS_SYNC.get(type(node))
+        if sync_handler is not None:
+            result, slots = sync_handler(self, node, callee)
         else:
-            for child in ast.iter_child_nodes(node):
-                self.ev(child)
-            result = EMPTY
+            handler = exprs.EXPRESSIONS.get(type(node))
+            if handler is not None:
+                result = handler(self, node, callee)
+            else:
+                for child in ast.iter_child_nodes(node):
+                    self.ev(child)
+                result = EMPTY
+            slots = _EMPTY_SLOTS
         self.parents.pop()
-        return result
+        if self._ev_capture is not None:
+            self._ev_capture[id(node)] = result
+        return result, slots
+
+    def ev(self, node: ast.AST, callee: bool = False) -> Values:
+        return self.ev_sync(node, callee)[0]
+
+    def eval_with_capture(self, node: ast.AST) -> Dict[int, Values]:
+        """单次求值表达式并暂存该次遍历中各 AST 节点抽象值，结束后立即释放捕获器。"""
+        prev = self._ev_capture
+        captured: Dict[int, Values] = {}
+        self._ev_capture = captured
+        try:
+            self.ev(node)
+        finally:
+            self._ev_capture = prev
+        return captured
 
     def _class_frame_name(self, frame: Frame, name: str) -> Tuple[Values, FrozenSet[str]]:
         """类体运行期 ``LOAD_NAME``：确定已绑定取类局部；未绑定/可能未绑定回退模块作用域与内置（跳过外层函数）。"""
@@ -796,6 +756,7 @@ class Walker:
         *,
         var_origins: Optional[FrozenSet[str]] = None,
         param_aliases: Optional[FrozenSet[str]] = None,
+        sync_slots: Optional[FrozenSet[SyncSlot]] = None,
     ) -> None:
         scope = self.frame.scope.binding_scope(name)
         assert scope is not None
@@ -809,7 +770,7 @@ class Walker:
             else:
                 origins = var_origins
             if not (isinstance(self.unit, ModuleInfo) and self.frames[0].scope is scope):
-                calls.publish_dict_sites(self, values)
+                calls.publish_escaping_values(self, values)
                 self.mark_escaped_values(values)
                 self.solver.write(export_global_key(self.rel, name), values)
                 self.solver.write_origins(export_origin_key(self.rel, name), origins)
@@ -821,6 +782,10 @@ class Walker:
                         frame.var_origins[name] = origins
                     else:
                         frame.var_origins.pop(name, None)
+                    if sync_slots:
+                        frame.sync_slots[name] = sync_slots
+                    else:
+                        frame.sync_slots.pop(name, None)
                     return
             return
         for frame in reversed(self.frames):
@@ -835,10 +800,14 @@ class Walker:
                     frame.param_aliases[name] = param_aliases
                 else:
                     frame.param_aliases.pop(name, None)
+                if sync_slots:
+                    frame.sync_slots[name] = sync_slots
+                else:
+                    frame.sync_slots.pop(name, None)
                 return
         if scope.kind != CLASS:
             scope_id = id(scope.node)
-            calls.publish_dict_sites(self, values)
+            calls.publish_escaping_values(self, values)
             self.nl_writes[(scope_id, name)] = NonlocalWrite(values, var_origins or frozenset(), definite=True)
 
     def delete_name(self, name: str, node: ast.Name) -> None:
@@ -849,6 +818,7 @@ class Walker:
             self.frame.names.pop(name, None)
             self.frame.var_origins.pop(name, None)
             self.frame.param_aliases.pop(name, None)
+            self.frame.sync_slots.pop(name, None)
             self.frame.maybe_unbound.discard(name)
         elif scope is not None and scope.kind not in (MODULE, CLASS):
             for frame in reversed(self.frames):
@@ -856,6 +826,7 @@ class Walker:
                     frame.names.pop(name, None)
                     frame.var_origins.pop(name, None)
                     frame.param_aliases.pop(name, None)
+                    frame.sync_slots.pop(name, None)
                     return
             self.nl_writes[(id(scope.node), name)] = NonlocalWrite(EMPTY, frozenset(), definite=True)
 
@@ -867,16 +838,39 @@ class Walker:
 
     # --- 唯一类成员命名空间读写删 -----------------------------------------------------------------------
 
-    def attribute_load(self, receivers: Values, name: str, node: ast.AST, callee: bool) -> Values:
+    def attribute_load_sync(
+        self,
+        receivers: Values,
+        recv_slots: FrozenSet[SyncSlot],
+        name: str,
+        node: ast.AST,
+        callee: bool,
+    ) -> Tuple[Values, FrozenSet[SyncSlot]]:
         found: List[Values] = []
+        attr_slots: Set[SyncSlot] = set()
         tracked = with_members(receivers)
         resolved = bool(tracked)
         only_recv = len(receivers) == 1
         for receiver in tracked:
             if _container_allows_method(receiver, name):
                 values: Optional[Values] = frozenset({ContainerMethod(name, frozenset({receiver}), only_recv)})
+                if recv_slots:
+                    attr_slots.update(recv_slots)
             elif isinstance(receiver, Inst):
                 values = self._instance_attribute(receiver, name, node)
+                members = self.program.resolve_members(receiver.cls, name)
+                if not members or not all(m.kind in (METHOD, STATIC, CLASSMETHOD) for m in members):
+                    if recv_slots:
+                        attr_slots.update(recv_slots)
+                    local_fs = self.local_field_sync.get((receiver.cls, name))
+                    if local_fs:
+                        attr_slots.update(local_fs)
+                    local_dyn = self.local_field_sync.get((receiver.cls, "*"))
+                    if local_dyn:
+                        attr_slots.update(local_dyn)
+                    for owner in self.program.all_mro_owners(receiver.cls):
+                        if owner in self.program.classes:
+                            attr_slots.add(("field", owner, name))
             elif isinstance(receiver, ClassObj):
                 values = self._class_attribute(receiver, name)
             elif isinstance(receiver, ModuleRef):
@@ -897,7 +891,12 @@ class Walker:
         result = join(*found)
         if not callee:
             self.record_reference(result, node)
-        return result
+        return result, (
+            frozenset(attr_slots) if (attr_slots and calls.values_need_sync(self, result)) else _EMPTY_SLOTS
+        )
+
+    def attribute_load(self, receivers: Values, name: str, node: ast.AST, callee: bool) -> Values:
+        return self.attribute_load_sync(receivers, _EMPTY_SLOTS, name, node, callee)[0]
 
     def _dynamic_class_attrs_on_mro(self, owners: Sequence[str], name: str, stop_at: Optional[str]) -> List[Values]:
         """沿单条 MRO 收集直到并包含 ``stop_at``（静态首提供者）为止的动态 ``class_attr_key`` 写入。"""
@@ -1075,6 +1074,27 @@ class Walker:
                     param_insts.update(self.frames[0].names.get(p, EMPTY))
         return param_insts
 
+    def _record_inst_field_callables(
+        self,
+        receiver: Inst,
+        name: str,
+        cb_quals: FrozenSet[str],
+        value_sync_slots: FrozenSet[SyncSlot],
+        param_insts: Set[Value],
+        values: Values,
+    ) -> None:
+        if cb_quals:
+            for owner in self.program.all_mro_owners(receiver.cls):
+                if owner in self.program.classes:
+                    self.solver.write_origins(("held", owner), cb_quals)
+        if value_sync_slots:
+            self.local_field_sync.setdefault((receiver.cls, name), set()).update(value_sync_slots)
+            self.local_inst_sync.setdefault(receiver.cls, set()).update(value_sync_slots)
+        if receiver in param_insts or receiver.cls not in self.local_created_classes:
+            self.mark_escaped_values(values)
+        elif cb_quals:
+            self.inst_field_funcs.setdefault(receiver.cls, set()).update(cb_quals)
+
     def attribute_store(
         self,
         receivers: Values,
@@ -1082,23 +1102,14 @@ class Walker:
         values: Values,
         node: ast.AST,
         *,
-        value_sync_slots: Optional[Set[SyncSlot]] = None,
+        value_sync_slots: FrozenSet[SyncSlot] = _EMPTY_SLOTS,
     ) -> None:
-        calls.publish_dict_sites(self, values)
+        calls.publish_escaping_values(self, values)
         param_insts = self._param_inst_values()
+        cb_quals = frozenset(self.extract_sync_callables(values, subscribe=False)) if values else frozenset()
         for receiver in receivers:
             if isinstance(receiver, Inst):
-                for owner in self.program.all_mro_owners(receiver.cls):
-                    if owner in self.program.classes and value_sync_slots:
-                        fslot: SyncSlot = ("field", owner, name)
-                        for src_slot in value_sync_slots:
-                            self.solver.link_sync_slot(src_slot, fslot)
-                if receiver in param_insts or receiver.cls not in self.local_created_classes:
-                    self.mark_escaped_values(values)
-                else:
-                    stored = self._collect_func_quals(values)
-                    if stored:
-                        self.inst_field_funcs.setdefault(receiver.cls, set()).update(stored)
+                self._record_inst_field_callables(receiver, name, cb_quals, value_sync_slots, param_insts, values)
                 members = self.program.resolve_members(receiver.cls, name)
                 setters = [m for m in members if m.kind == GETTER]
                 if setters:
@@ -1125,23 +1136,19 @@ class Walker:
         values: Values,
         node: ast.AST,
         *,
-        value_sync_slots: Optional[Set[SyncSlot]] = None,
+        value_sync_slots: FrozenSet[SyncSlot],
     ) -> None:
         """动态属性名 ``setattr(obj, key, val)`` 写入：落入 ``dyn_field_key`` 并按目标生命周期处理闭包逃逸。"""
-        calls.publish_dict_sites(self, values)
+        calls.publish_escaping_values(self, values)
         if not receivers:
             self.mark_escaped_values(values)
             return
         param_insts = self._param_inst_values()
+        cb_quals = frozenset(self.extract_sync_callables(values, subscribe=False)) if values else frozenset()
         for receiver in receivers:
             if isinstance(receiver, Inst):
                 self.solver.write(dyn_field_key(receiver.cls), values)
-                if receiver in param_insts or receiver.cls not in self.local_created_classes:
-                    self.mark_escaped_values(values)
-                else:
-                    stored = self._collect_func_quals(values)
-                    if stored:
-                        self.inst_field_funcs.setdefault(receiver.cls, set()).update(stored)
+                self._record_inst_field_callables(receiver, "*", cb_quals, value_sync_slots, param_insts, values)
             else:
                 self.mark_escaped_values(values)
 
@@ -1161,14 +1168,18 @@ class Walker:
         target: ast.AST,
         values: Values,
         *,
-        value_sync_slots: Optional[Set[SyncSlot]] = None,
+        value_sync_slots: FrozenSet[SyncSlot] = _EMPTY_SLOTS,
         value_param_aliases: Optional[FrozenSet[str]] = None,
     ) -> None:
         self.parents.append(target)
         if isinstance(target, ast.Name):
-            self.bind_name(target.id, values, target, param_aliases=value_param_aliases)
-            if value_sync_slots:
-                self.var_sync_slots.setdefault(target.id, set()).update(value_sync_slots)
+            self.bind_name(
+                target.id,
+                values,
+                target,
+                param_aliases=value_param_aliases,
+                sync_slots=value_sync_slots,
+            )
         elif isinstance(target, (ast.Tuple, ast.List)):
             self.record_may_raise_point()
             self._unpack(target.elts, values, target, value_sync_slots=value_sync_slots)
@@ -1179,7 +1190,7 @@ class Walker:
             self.attribute_store(self.ev(target.value), target.attr, values, target, value_sync_slots=value_sync_slots)
         elif isinstance(target, ast.Subscript):
             self.record_may_raise_point()
-            calls.subscript_store(self, self.ev(target.value), target, values)
+            calls.subscript_store(self, self.ev(target.value), target, values, value_sync_slots=value_sync_slots)
         self.parents.pop()
 
     def _unpack(
@@ -1188,27 +1199,52 @@ class Walker:
         values: Values,
         node: ast.AST,
         *,
-        value_sync_slots: Optional[Set[SyncSlot]] = None,
+        value_sync_slots: FrozenSet[SyncSlot] = _EMPTY_SLOTS,
     ) -> None:
         star = next((index for index, target in enumerate(targets) if isinstance(target, ast.Starred)), None)
         slots: List[List[Values]] = [[] for _ in targets]
+        target_sync: List[Set[SyncSlot]] = [set() for _ in targets]
         for value in values:
             if isinstance(value, Tup) and star is None and len(value.items) == len(targets):
+                has_slots = len(value.slots) == len(value.items)
                 for index, item in enumerate(value.items):
                     slots[index].append(item)
+                    if value_sync_slots:
+                        target_sync[index].update(value_sync_slots)
+                    if has_slots and value.slots[index].sync_slots:
+                        target_sync[index].update(value.slots[index].sync_slots)
             elif isinstance(value, Tup) and star is not None and len(value.items) >= len(targets) - 1:
+                has_slots = len(value.slots) == len(value.items)
                 tail = len(targets) - star - 1
+                mid_end = len(value.items) - tail
                 for index in range(star):
                     slots[index].append(value.items[index])
-                slots[star].append(frozenset({SeqT(join(*value.items[star : len(value.items) - tail]))}))
+                    if value_sync_slots:
+                        target_sync[index].update(value_sync_slots)
+                    if has_slots and value.slots[index].sync_slots:
+                        target_sync[index].update(value.slots[index].sync_slots)
+                slots[star].append(frozenset({SeqT(join(*value.items[star:mid_end]))}))
+                if value_sync_slots:
+                    target_sync[star].update(value_sync_slots)
+                if has_slots:
+                    for mid_idx in range(star, mid_end):
+                        target_sync[star].update(value.slots[mid_idx].sync_slots)
                 for offset in range(tail):
-                    slots[star + 1 + offset].append(value.items[len(value.items) - tail + offset])
+                    src_idx = mid_end + offset
+                    dst_idx = star + 1 + offset
+                    slots[dst_idx].append(value.items[src_idx])
+                    if value_sync_slots:
+                        target_sync[dst_idx].update(value_sync_slots)
+                    if has_slots and value.slots[src_idx].sync_slots:
+                        target_sync[dst_idx].update(value.slots[src_idx].sync_slots)
             else:
-                elements = self.iterate(frozenset({value}), node)
+                elements, elem_sync = self.iterate_sync(frozenset({value}), node, iter_sync_slots=value_sync_slots)
                 for index in range(len(targets)):
                     slots[index].append(frozenset({SeqT(elements)}) if index == star else elements)
-        for target, parts in zip(targets, slots):
-            self.bind(target, join(*parts), value_sync_slots=value_sync_slots)
+                    if elem_sync:
+                        target_sync[index].update(elem_sync)
+        for target, parts, sync_set in zip(targets, slots, target_sync):
+            self.bind(target, join(*parts), value_sync_slots=frozenset(sync_set) if sync_set else _EMPTY_SLOTS)
 
     def record(
         self, kind: str, target: str, node: ast.AST, *, binding: Optional[Binding] = None, detail: str = ""
@@ -1260,7 +1296,7 @@ class Walker:
                     pending.extend(arg.slot.values)
                 pending.extend(val.keywords.all_values())
             elif isinstance(val, LazyIter):
-                pending.extend(val.funcs)
+                pending.extend(val.func_slot.values)
                 for slot in val.arg_slots:
                     pending.extend(slot.values)
             elif isinstance(val, ContainerMethod):
@@ -1292,10 +1328,6 @@ class Walker:
                 if stored:
                     quals.update(stored)
         return quals, methods
-
-    def _collect_func_quals(self, values: Values) -> Set[str]:
-        quals, _methods = self._collect_escaped_callables(values)
-        return quals
 
     def mark_escaped_values(self, values: Values) -> None:
         """函数值真实离开当前单元/传给不可控外部边界时标记闭包逃逸，并向逃逸绑定方法投递其 receiver。"""
@@ -1447,6 +1479,8 @@ class Walker:
         method, prepare = protocol
         found: List[Values] = []
         for value in values:
+            if isinstance(value, NoneVal):
+                continue
             if calls.is_dict_site(value):
                 assert isinstance(value, Site)
                 found.append(frozenset({DictView("keys", frozenset({value}))}))
@@ -1462,26 +1496,98 @@ class Walker:
                         continue
                     single = frozenset({value})
                     self.protocol(single, prepare, node)
-                    found.append(frozenset({LazyIter("seqiter", EMPTY, (slot_present(single),))}))
+                    found.append(frozenset({LazyIter("seqiter", SLOT_BOTTOM, (slot_present(single),))}))
             else:
-                elements = self.elements(value)
-                if elements:
-                    found.append(frozenset({SeqT(elements)}))
+                found.append(frozenset({SeqT(self.elements(value))}))
         return join(*found)
 
-    def advance(self, iterators: Values, node: ast.AST) -> Values:
-        parts = [self.protocol(iterators, ("__next__",), node)]
-        for value in iterators:
-            if isinstance(value, LazyIter):
-                parts.append(calls.consume_lazy_iter(self, value, node))
-            else:
-                parts.append(self.elements(value))
-        return join(*parts)
+    def eval_genexp_body(
+        self,
+        gen_node: ast.GeneratorExp,
+        first_iter_slot: Slot,
+        iter_sync_slots: FrozenSet[SyncSlot],
+    ) -> Slot:
+        """在当前活动帧中按真实消费时机推进生成器表达式：前序为空时阻断后续子句与结果求值。"""
+        gen_key: GenKey = (self.rel, gen_node.lineno, gen_node.col_offset, gen_node.end_col_offset or 0)
+        if gen_key in self.active_genexps:
+            return SLOT_BOTTOM
+        self.active_genexps.add(gen_key)
+        try:
+            first_elem = calls.advance_iter_slot(
+                self, first_iter_slot, gen_node.generators[0].iter, iter_sync_slots=iter_sync_slots
+            )
+            if first_elem.is_bottom:
+                return SLOT_BOTTOM
+            if not first_elem.present:
+                return SLOT_ABSENT
+            self.frames.append(Frame(self.module.scopes[id(gen_node)], self.frame.source_qual, function=None))
+            self.loop_depth += 1
+            try:
+                self.bind(gen_node.generators[0].target, first_elem.values, value_sync_slots=first_elem.sync_slots)
+                for cond in gen_node.generators[0].ifs:
+                    self.protocol(self.ev(cond), TRUTH, cond)
+                for generator in gen_node.generators[1:]:
+                    sub_iter, sub_sync = self.ev_sync(generator.iter)
+                    sub_iter_slot = calls.create_iter_slot(
+                        self, slot_present(sub_iter, sync_slots=sub_sync), generator.iter
+                    )
+                    sub_elem = calls.advance_iter_slot(
+                        self, sub_iter_slot, generator.iter, iter_sync_slots=_EMPTY_SLOTS
+                    )
+                    if sub_elem.is_bottom:
+                        return SLOT_BOTTOM
+                    if not sub_elem.present:
+                        return SLOT_ABSENT
+                    self.bind(generator.target, sub_elem.values, value_sync_slots=sub_elem.sync_slots)
+                    for cond in generator.ifs:
+                        self.protocol(self.ev(cond), TRUTH, cond)
+                elt_vals, elt_sync = self.ev_sync(gen_node.elt)
+                self.write_closure_exit(self.frame)
+                return slot_present(elt_vals, sync_slots=elt_sync)
+            finally:
+                self.frames.pop()
+                self.loop_depth -= 1
+        finally:
+            self.active_genexps.discard(gen_key)
 
-    def iterate(self, values: Values, node: ast.AST) -> Values:
-        return self.advance(self.iterator(values, node), node)
+    def advance_sync(
+        self,
+        iterators: Values,
+        node: ast.AST,
+        *,
+        iter_sync_slots: FrozenSet[SyncSlot],
+    ) -> Tuple[Values, FrozenSet[SyncSlot]]:
+        if not iterators:
+            return EMPTY, _EMPTY_SLOTS
+        slot = calls.advance_iter_values_sync(self, iterators, node, iter_sync_slots=iter_sync_slots)
+        return slot.values, slot.sync_slots
 
-    def contains(self, values: Values, needle: Values, node: ast.AST) -> None:
+    def iterate_sync(
+        self,
+        values: Values,
+        node: ast.AST,
+        *,
+        iter_sync_slots: FrozenSet[SyncSlot],
+    ) -> Tuple[Values, FrozenSet[SyncSlot]]:
+        return self.advance_sync(self.iterator(values, node), node, iter_sync_slots=iter_sync_slots)
+
+    def iterate(
+        self,
+        values: Values,
+        node: ast.AST,
+        *,
+        iter_sync_slots: FrozenSet[SyncSlot],
+    ) -> Values:
+        return self.iterate_sync(values, node, iter_sync_slots=iter_sync_slots)[0]
+
+    def contains(
+        self,
+        values: Values,
+        needle: Values,
+        node: ast.AST,
+        *,
+        iter_sync_slots: FrozenSet[SyncSlot],
+    ) -> None:
         members = frozenset(
             value
             for value in values
@@ -1489,7 +1595,7 @@ class Walker:
         )
         self.protocol(members, ("__contains__",), node, (needle,))
         calls.hash_keys(w=self, containers=values, keys=needle, node=node)
-        self.compare(self.iterate(values - members, node), ast.Eq, needle, node)
+        self.compare(self.iterate(values - members, node, iter_sync_slots=iter_sync_slots), ast.Eq, needle, node)
 
     def _has_callable_member(self, cid: str, name: str) -> bool:
         return any(m.kind in (METHOD, STATIC, CLASSMETHOD) for m in self.program.resolve_members(cid, name))

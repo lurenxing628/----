@@ -1,6 +1,6 @@
 """时长、外协周期与日历效率的唯一准入与公开换算（``core.models.duration``）。
 
-准入按十进制字面值精确换成有理数，乘单位微秒后四舍六入五成双；公开出口换回小时、天、百分数或比值后再准入，
+准入按十进制字面值精确换成有理数，乘单位微秒后四舍六入五成双；公开出口换回小时、天、百分数后再准入，
 必须回到同一个整数。属性测试用真实录入形态（十进制小数）与整数微秒两种来源，各自先证命中非空。限定小数位的展示
 出口从精确有理数舍入一次；产品代码里 ``round(us_to_*(...))`` 的二次舍入由 AST 守护拦截。
 """
@@ -215,12 +215,11 @@ def test_total_internal_demand_bound_is_inclusive():
     )
 
 
-def test_efficiency_every_basis_point_round_trips_through_both_public_scales():
+def test_efficiency_every_basis_point_round_trips_through_percent():
     for bp in range(1, EFFICIENCY_BP_MAX + 1):
-        percent, ratio = bp_to_percent(bp), bp_to_ratio(bp)
+        percent = bp_to_percent(bp)
         assert admit_efficiency_bp(percent, field="eff") == bp
         assert admit_efficiency_bp(json.loads(json.dumps(percent)), field="eff") == bp
-        assert admit_efficiency_bp(ratio, field="efficiency", scale="ratio") == bp
     assert bp == EFFICIENCY_BP_MAX
 
 
@@ -232,21 +231,19 @@ def test_efficiency_public_shapes():
 
 
 @pytest.mark.parametrize(
-    "raw, scale, message",
+    "raw, message",
     [
-        (0.001, "percent", "效率最多填到两位小数。"),
-        (80.125, "percent", "效率最多填到两位小数。"),
-        (0, "percent", "效率须大于 0 且不超过 200%。"),
-        (-5, "percent", "效率须大于 0 且不超过 200%。"),
-        (200.01, "percent", "效率须大于 0 且不超过 200%。"),
-        (0.00005, "ratio", "效率最多填到四位小数。"),
-        (2.0001, "ratio", "效率须大于 0 且不超过 2。"),
-        (True, "percent", "效率必须填数字。"),
+        (0.001, "效率最多填到两位小数。"),
+        (80.125, "效率最多填到两位小数。"),
+        (0, "效率须大于 0 且不超过 200%。"),
+        (-5, "效率须大于 0 且不超过 200%。"),
+        (200.01, "效率须大于 0 且不超过 200%。"),
+        (True, "效率必须填数字。"),
     ],
 )
-def test_efficiency_refusals_are_precise_not_truncated(raw, scale, message):
+def test_efficiency_refusals_are_precise_not_truncated(raw, message):
     with pytest.raises(ValidationError) as caught:
-        admit_efficiency_bp(raw, field="fields.eff", scale=scale)
+        admit_efficiency_bp(raw, field="fields.eff")
     assert (caught.value.field, caught.value.message) == ("fields.eff", message)
 
 

@@ -123,28 +123,42 @@ def _lookup(reference, status, observe_job, format_result, journal, records_by_r
     return status, format_result(row, status, journal), synced_row, "", active_error
 
 
+def _recovery_payload(
+    status,
+    *,
+    query_error,
+    result=None,
+    operation=None,
+    active_error=None,
+    history_error=None,
+    reference="",
+    recent_records=None,
+):
+    return {
+        "host": status,
+        "result": result,
+        "query_error": query_error or None,
+        "active_error": active_error or None,
+        "history_error": history_error or None,
+        "query": {"reference": reference},
+        "recent_records": [] if recent_records is None else recent_records,
+        "scope": "read_only_maintenance",
+        "result_source": "external_maintenance_journal",
+        "database_checked_by_page": False,
+        "history_limit": 20,
+        "action_origin": operation["action_origin"] if operation else ORIGIN_LABELS["unconfirmed"],
+        "source_facts": operation["source_facts"] if operation else [],
+        "note": "这一页只显示本次读到的维护状态，不含数据库内容和完整日志；打开这一页不会改动任何数据。",
+    }
+
+
 def recovery_response(environ, journal_factory, status, observe_job, format_result, logger):
     request = Request(environ)
     try:
         explicit_reference = _admit_query(request)
     except WorkbenchCommandRejected as exc:
-        data = {
-            "host": status,
-            "result": None,
-            "query_error": str(exc),
-            "active_error": None,
-            "history_error": None,
-            "query": {"reference": ""},
-            "recent_records": [],
-            "scope": "read_only_maintenance",
-            "result_source": "external_maintenance_journal",
-            "database_checked_by_page": False,
-            "history_limit": 20,
-            "action_origin": ORIGIN_LABELS["unconfirmed"],
-            "source_facts": [],
-            "note": "这一页只显示本次读到的维护状态，不含数据库内容和完整日志；打开这一页不会改动任何数据。",
-        }
-        return _page(data, None, exc.status, history_loaded=False)
+        data = _recovery_payload(status, query_error=str(exc))
+        return _page(data, None, None, exc.status, history_loaded=False)
     journal = journal_factory()
     records_by_ref, overflow_paths, history_error = _history(journal, logger)
     history_records = records_by_ref
@@ -162,22 +176,16 @@ def recovery_response(environ, journal_factory, status, observe_job, format_resu
             history_records[synced_row["job_ref"]] = synced_row
         rows = _recent_records(journal, history_records.values())
     operation = result["operation"] if result and result["kind"] == "file_operation" else None
-    data = {
-        "host": status,
-        "result": result,
-        "query_error": error or None,
-        "active_error": active_error or None,
-        "history_error": history_error or None,
-        "query": {"reference": reference},
-        "recent_records": rows,
-        "scope": "read_only_maintenance",
-        "result_source": "external_maintenance_journal",
-        "database_checked_by_page": False,
-        "history_limit": 20,
-        "action_origin": operation["action_origin"] if operation else ORIGIN_LABELS["unconfirmed"],
-        "source_facts": operation["source_facts"] if operation else [],
-        "note": "这一页只显示本次读到的维护状态，不含数据库内容和完整日志；打开这一页不会改动任何数据。",
-    }
+    data = _recovery_payload(
+        status,
+        result=result,
+        operation=operation,
+        query_error=error,
+        active_error=active_error,
+        history_error=history_error,
+        reference=reference,
+        recent_records=rows,
+    )
     if request.args.get("download") == "diagnostic":
         # 与工作台里的「导出维护诊断」同名：维护诊断.json；ASCII 备用名给不认 UTF-8 文件名的浏览器。
         headers = {
@@ -197,12 +205,11 @@ def recovery_response(environ, journal_factory, status, observe_job, format_resu
         active_operation = operation
     else:
         active_operation = journal.public(synced_row)
-    return _page(data, active_operation, 503, history_loaded=True)
+    return _page(data, operation, active_operation, 503, history_loaded=True)
 
 
-def _page(data, active_operation, code, *, history_loaded):
+def _page(data, operation, active_operation, code, *, history_loaded):
     status, result = data["host"], data["result"]
-    operation = result["operation"] if result and result["kind"] == "file_operation" else None
     uncertain = (
         status["state"] == "recovery_required"
         or not active_operation

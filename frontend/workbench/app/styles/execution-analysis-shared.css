@@ -5,7 +5,6 @@
   color: var(--ui-text);
   min-width: 0;
 }
-/* 筛选条按可用宽度自动换行：字段各占一份弹性宽度，查询、更多筛选、清除这组按钮靠右，放不下就整组折到下一行，不越出筛选区。 */
 .aw-scope-main {
   display: flex;
   flex-wrap: wrap;

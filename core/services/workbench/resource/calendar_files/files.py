@@ -355,7 +355,7 @@ class WorkbenchCalendarFileService:
         if key in DATE_FIELDS[self.kind]:
             return read_date(raw, key)
         if key in NUMERIC[self.kind]:
-            return admit_efficiency_bp(raw, field=key, scale="percent")
+            return admit_efficiency_bp(raw, field=key)
         if key in ENUMS:
             text = raw.strip() if type(raw) is str else raw
             if text not in ENUMS[key]:

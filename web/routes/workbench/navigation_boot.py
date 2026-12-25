@@ -151,8 +151,8 @@ def _query_value(view, args):
     return args["nav"]
 
 
-def _nonempty_text(value, maximum: int = 512) -> None:
-    if type(value) is not str or not value or len(value) > maximum or "\x00" in value:
+def _nonempty_text(value) -> None:
+    if type(value) is not str or not value or len(value) > 512 or "\x00" in value:
         _unreadable()
 
 

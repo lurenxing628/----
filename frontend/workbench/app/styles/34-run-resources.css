@@ -1,3 +1,236 @@
+.rd-workspace .rres-pane {
+  min-width: 0;
+}
+.rd-workspace .rres-summary {
+  margin: var(--space-2) 0;
+}
+.rd-workspace .rres-summary-table {
+  --wb-table-min: 920px;
+  table-layout: fixed;
+  --wb-table-cell-py: 5px;
+}
+.rd-workspace .rres-summary-table th:first-child {
+  width: 200px;
+}
+.rd-workspace .rres-summary-table th:last-child {
+  width: 220px;
+}
+.rd-workspace .rres-summary-table th[scope="row"] {
+  font-weight: 500;
+}
+.rd-workspace .rres-summary > p,
+.rd-workspace .rres-basis,
+.rd-workspace .rres-coverage {
+  font-size: var(--font-size-1);
+  line-height: var(--wb-line-relaxed);
+  margin: var(--space-2) 0;
+}
+.rd-workspace .rres-basis p,
+.rd-workspace .rres-coverage p {
+  color: var(--ui-info-muted);
+  margin: var(--space-1) 0;
+}
+.rd-workspace .rres-coverage > div {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-2) 0;
+  border-bottom: 1px solid var(--ui-border);
+}
+.rd-workspace .rres-coverage details > div {
+  padding: var(--space-1) 0;
+}
+.rd-workspace .rres-rankings {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+  font-size: var(--font-size-1);
+  margin: var(--space-2) 0;
+}
+.rd-workspace .rres-rankings > details {
+  border: 1px solid var(--ui-border);
+  padding: var(--space-2) var(--space-3);
+  min-width: 0;
+}
+.rd-workspace .rres-rankings summary {
+  font-weight: 500;
+}
+.rd-workspace .rres-rankings ol {
+  margin: var(--space-1) 0;
+  padding-left: var(--space-4);
+}
+.rd-workspace .rres-rankings li {
+  padding: var(--space-1) 0;
+}
+.rd-workspace .rres-rankings li > span {
+  margin-left: var(--space-2);
+  font-variant-numeric: tabular-nums;
+}
+.rd-workspace .rres-table-frame {
+  --wb-table-max-height: 44vh;
+  max-height: 44vh;
+}
+.rd-workspace .rres-resource-table,
+.rd-workspace .rres-days-table {
+  table-layout: fixed;
+  --wb-table-min: 1120px;
+  --wb-table-cell-py: 6px;
+}
+.rd-workspace .rres-resource-table th.wb-col-key,
+.rd-workspace .rres-resource-table td.wb-col-key {
+  width: 175px;
+}
+.rd-workspace .rres-days-table th.wb-col-key,
+.rd-workspace .rres-days-table td.wb-col-key {
+  width: 210px;
+}
+.rd-workspace .rres-resource-table th:last-child,
+.rd-workspace .rres-resource-table td:last-child,
+.rd-workspace .rres-days-table th:last-child,
+.rd-workspace .rres-days-table td:last-child {
+  width: 120px;
+}
+.rd-workspace .rres-resource-table th:nth-last-child(2),
+.rd-workspace .rres-days-table th:nth-last-child(2) {
+  width: 190px;
+}
+.rd-workspace .rres-resource-table td,
+.rd-workspace .rres-days-table td {
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.rd-workspace .rres-resource-table td > strong,
+.rd-workspace .rres-days-table td > strong {
+  display: block;
+  font-weight: 500;
+}
+.rd-workspace .rres-flags {
+  display: flex;
+  gap: var(--space-1);
+  flex-wrap: wrap;
+  margin-top: var(--space-1);
+}
+.rd-workspace .rres-pressure,
+.rd-workspace .rres-zero {
+  color: var(--ui-warning-text);
+}
+.rd-workspace .rres-conflict {
+  color: var(--ui-danger-text);
+}
+.rd-workspace .rres-resource-pages {
+  margin: var(--space-2) 0;
+}
+.rd-workspace .rres-heatmap {
+  margin: var(--space-3) 0;
+  min-width: 0;
+}
+.rd-workspace .rres-heatmap h3,
+.rd-workspace .rres-days h3 {
+  font-size: var(--font-size-3);
+  margin: 0;
+}
+.rd-workspace .rres-heatmap > p,
+.rd-workspace .rres-days > p {
+  font-size: var(--font-size-1);
+  line-height: var(--wb-line-relaxed);
+  margin: var(--space-2) 0;
+}
+.rd-workspace .rres-heatmap .rc-tools label {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-size: var(--font-size-1);
+}
+.rd-workspace .rres-heatmap-table {
+  table-layout: fixed;
+}
+.rd-workspace .rres-heatmap-table td {
+  vertical-align: middle;
+}
+.rd-workspace .rres-day-cell {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  border: 2px solid transparent;
+  border-radius: var(--wb-radius-control);
+  background: var(--ui-card-bg);
+  color: var(--ui-text);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  overflow: hidden;
+}
+.rd-workspace .rres-day-cell:before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: var(--ui-primary);
+  opacity: var(--rres-intensity);
+}
+.rd-workspace .rres-day-cell[data-change="decrease"]:before {
+  background: var(--ui-info-muted);
+}
+.rd-workspace .rres-day-cell[data-value-state="unknown"] {
+  background: var(--ui-surface-muted);
+  color: var(--ui-info-muted);
+}
+.rd-workspace .rres-day-cell[data-pressure="true"],
+.rd-workspace .rres-day-cell[data-zero-capacity="true"] {
+  background: var(--ui-warning-bg);
+  color: var(--ui-warning-text);
+}
+.rd-workspace .rres-day-cell[data-conflict="true"] {
+  background: var(--ui-danger-bg);
+  color: var(--ui-danger-text);
+}
+.rd-workspace .rres-day-cell[data-pressure="true"]:before,
+.rd-workspace .rres-day-cell[data-zero-capacity="true"]:before,
+.rd-workspace .rres-day-cell[data-conflict="true"]:before {
+  opacity: 0;
+}
+.rd-workspace .rres-day-cell small {
+  color: inherit;
+}
+.rd-workspace .rres-day-cell[aria-pressed="true"] {
+  border-color: var(--wb-tab-selected);
+}
+.rd-workspace .rres-day-cell:focus-visible {
+  outline: 2px solid var(--wb-tab-selected);
+  outline-offset: -2px;
+}
+.rd-workspace .rres-heatmap-legend {
+  display: flex;
+  gap: var(--space-2) var(--space-3);
+  flex-wrap: wrap;
+  font-size: var(--font-size-1);
+  color: var(--ui-info-muted);
+}
+.rd-workspace .rres-days {
+  margin: var(--space-3) 0;
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--ui-border);
+}
+.rd-workspace .rres-day-facts {
+  font-size: var(--font-size-1);
+  margin: var(--space-1) 0;
+}
+.rd-workspace .rres-day-facts > div {
+  padding: var(--space-2) 0;
+  border-top: 1px solid var(--ui-border);
+}
+.rd-workspace .rres-day-facts > div > span {
+  display: block;
+}
+@media (max-width: 800px) {
+  .rd-workspace .rres-rankings {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .rd-workspace .rres-heatmap > .rc-heading {
+    align-items: flex-start;
+  }
+}
 .rd-workspace .rres-business-heading {
   margin: var(--space-3) 0 var(--space-2);
   align-items: flex-start;
@@ -265,11 +498,7 @@ body.aps-workbench .rd-workspace .rres-heatmap-table .rres-resource-total {
   margin: var(--space-3) 0 var(--space-1);
 }
 .rd-workspace .rres-contribution-row .btn.link {
-  padding: 0;
-  height: auto;
-  white-space: normal;
   text-align: left;
-  line-height: var(--wb-line-body);
 }
 .rd-workspace .rres-contribution-pages label {
   display: flex;

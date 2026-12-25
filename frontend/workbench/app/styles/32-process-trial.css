@@ -1,6 +1,300 @@
-/* Process and trial workspace presentation. */
-
-/* ProcessDetail.jsx */
+.subtabs {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--ui-border);
+}
+.subtab {
+  padding: 10px 14px;
+  border: 0;
+  background: transparent;
+  color: var(--ui-muted);
+  font-family: inherit;
+  font-size: var(--font-size-3);
+  font-weight: 600;
+  cursor: pointer;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+}
+.subtab:hover {
+  color: var(--ui-text);
+}
+.subtab.on {
+  color: var(--ui-primary);
+  border-bottom-color: var(--ui-primary);
+}
+.plana .subtabs {
+  display: inline-flex;
+  gap: 3px;
+  padding: 4px;
+  border-radius: var(--wb-radius-control);
+  background: var(--ui-surface-soft);
+  border: 1px solid var(--ui-border);
+  margin: 0 0 16px;
+}
+.plana .subtab {
+  height: 34px;
+  padding: 0 15px;
+  border: 0;
+  background: transparent;
+  font-family: inherit;
+  font-size: var(--font-size-2);
+  font-weight: 600;
+  color: var(--ui-muted);
+  cursor: pointer;
+  border-radius: var(--wb-radius-control);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.plana .subtab:hover {
+  color: var(--ui-text);
+}
+.plana .subtab.on {
+  background: var(--ui-card-bg);
+  color: var(--ui-text);
+  box-shadow: inset 0 -2px var(--wb-tab-selected);
+}
+.plana .subtab.on .cnt {
+  color: var(--ui-primary);
+}
+.plana .cnt {
+  color: var(--ui-muted);
+}
+.plana .pipe {
+  display: inline-flex;
+  align-items: center;
+}
+.plana .pp {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 11px;
+  border-radius: var(--wb-radius-control);
+  font-size: var(--font-size-1);
+  line-height: 18px;
+  letter-spacing: 0;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.plana .pp.done {
+  background: var(--ui-success-bg);
+  color: var(--ui-success-text);
+}
+.plana .pp.warn {
+  background: var(--ui-warning-bg);
+  color: var(--ui-warning-text);
+}
+.plana .pp.lock {
+  background: var(--ui-surface-soft);
+  color: var(--ui-muted);
+}
+.plana .pp-arr {
+  width: 16px;
+  height: 2px;
+  background: var(--kit-line);
+  margin: 0 5px;
+  flex: none;
+  position: relative;
+}
+.plana .pp-arr::after {
+  content: "";
+  position: absolute;
+  right: -1px;
+  top: 50%;
+  width: 5px;
+  height: 5px;
+  border-top: 2px solid var(--kit-line);
+  border-right: 2px solid var(--kit-line);
+  transform: translateY(-50%) rotate(45deg);
+}
+.plana .stepper {
+  display: flex;
+  margin: 0 0 22px;
+  border: 0;
+  border-radius: var(--wb-radius-surface);
+  overflow: hidden;
+  background: var(--ui-card-bg);
+  box-shadow: none;
+}
+.plana .stp {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 15px 18px;
+  min-width: 0;
+}
+.plana .stp-n {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: var(--font-size-2);
+  font-weight: 700;
+  flex: none;
+  border: 1.5px solid var(--ui-border);
+  color: var(--ui-muted);
+  background: var(--ui-surface-muted);
+}
+.plana .stp-b {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.plana .stp-t {
+  font-size: var(--font-size-3);
+  font-weight: 700;
+}
+.plana .stp-s {
+  font-size: var(--font-size-1);
+  line-height: 18px;
+  letter-spacing: 0;
+  color: var(--ui-muted);
+}
+.plana .stp.done .stp-n {
+  background: var(--ui-success-bg);
+  border-color: var(--ui-success-border);
+  color: var(--ui-success-text);
+}
+.plana .stp.active {
+  background: var(--ui-primary-soft);
+}
+.plana .stp.active .stp-n {
+  background: var(--ui-primary);
+  border-color: var(--ui-primary);
+  color: var(--ui-text-inverse);
+}
+.plana .stp.active .stp-t {
+  color: var(--ui-info-text);
+}
+.plana .segm {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: var(--wb-radius-control);
+  background: var(--ui-surface-soft);
+  border: 1px solid var(--ui-border);
+  gap: 2px;
+}
+.plana .segm button {
+  height: 28px;
+  padding: 0 13px;
+  border: 0;
+  background: transparent;
+  border-radius: var(--wb-radius-control);
+  font-family: inherit;
+  font-size: var(--font-size-2);
+  font-weight: 700;
+  color: var(--ui-muted);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: 0.12s;
+}
+.plana .segm button:hover {
+  color: var(--ui-text);
+}
+.plana .segm button.on.int {
+  background: var(--ui-primary);
+  color: var(--ui-text-inverse);
+}
+.plana .segm button.on.ext {
+  background: var(--ui-warning);
+  color: var(--ui-text-inverse);
+}
+.plana .modal-b.pd-modal-b {
+  padding: 18px 20px;
+  scroll-padding-bottom: 132px;
+  color: var(--ui-text);
+  max-height: min(80vh, 780px);
+}
+.plana .modal-b.pd-modal-b .stepper {
+  margin-top: 0;
+}
+.plana .modal-b.pd-modal-b .pd-foot.sticky {
+  bottom: 0;
+  margin: 16px -20px -18px;
+  padding: 12px 20px;
+  border-radius: 0;
+}
+.plana .wt-in {
+  width: 78px;
+  height: 32px;
+  padding: 0 9px;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--wb-radius-control);
+  background: var(--ui-card-bg);
+  font-family: inherit;
+  font-size: var(--font-size-2);
+  color: var(--ui-text);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  transition:
+    border-color 0.15s,
+    box-shadow 0.15s;
+}
+.plana .wt-in:focus-visible {
+  outline: none;
+  border-color: var(--ui-primary);
+  box-shadow: var(--ui-focus-ring);
+}
+.plana .pd-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+}
+.plana .pd-foot.sticky {
+  position: sticky;
+  bottom: 0;
+  z-index: var(--wb-z-sticky);
+  margin-top: 16px;
+  padding: 12px 16px;
+  background: var(--ui-card-bg);
+  border: 0;
+  border-top: 1px solid var(--ui-border);
+  border-radius: var(--wb-radius-surface);
+  box-shadow: none;
+}
+.plana .pd-foot .muted {
+  font-size: var(--font-size-2);
+  line-height: 1.6;
+  flex: 1 1 320px;
+}
+.plana .seg.re-mode {
+  background: var(--ui-surface-soft);
+  border: 1px solid var(--ui-border);
+  border-radius: var(--wb-radius-control);
+  padding: 4px;
+  gap: 4px;
+}
+.seg.re-mode button {
+  flex: 1;
+  height: 36px;
+  border: 0;
+  background: transparent;
+  border-radius: var(--wb-radius-control);
+  color: var(--ui-muted);
+  font-weight: 600;
+  transition:
+    background 0.12s,
+    color 0.12s;
+}
+.plana .seg.re-mode button:hover {
+  border-color: transparent;
+  color: var(--ui-text);
+  background: var(--ui-card-bg);
+}
+.plana .seg.re-mode button.on,
+.plana .seg.re-mode button.on:hover {
+  background: var(--ui-primary);
+  color: var(--ui-text-inverse);
+  border: 0;
+  box-shadow: none;
+}
 .process-detail .modal.lg {
   width: min(1120px, 100%);
   max-height: calc(100vh - 48px);
@@ -95,8 +389,6 @@
     gap: var(--space-2);
   }
 }
-
-/* Stage tables share one scroll frame and separate editable fields from records. */
 .process-detail .process-fields {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -158,8 +450,6 @@
 .process-detail .process-route-section > .toolbar h3 {
   margin: 0;
 }
-
-/* ProcessWorkspace.jsx */
 .process-workspace {
   min-width: 0;
 }
@@ -184,7 +474,6 @@
   padding: 0;
   font: inherit;
 }
-
 .process-workspace .process-list-controls > .subtabs {
   margin: 0;
   border-bottom: 1px solid var(--wb-rule);
@@ -193,14 +482,9 @@
   border: 0;
   border-radius: 0;
   background: none;
-  box-shadow: none;
   min-height: 36px;
   padding: 6px var(--space-3);
   font-size: var(--font-size-2);
-}
-.plana.resource-workspace .process-list-controls .subtab.on {
-  color: var(--wb-tab-selected);
-  box-shadow: inset 0 -2px var(--wb-tab-selected);
 }
 .plana.resource-workspace .process-list-controls .subtab:hover {
   background: var(--ui-surface-muted);
@@ -217,8 +501,6 @@
   font-size: var(--font-size-2);
   margin-inline-end: auto;
 }
-
-/* TrialStyles.jsx */
 .plana.trial-workspace {
   width: 100%;
   max-width: none;
@@ -347,7 +629,6 @@ body.aps-workbench .tt-gantt > .wb-pager {
   padding: var(--space-2) var(--space-3);
   border-top: 1px solid var(--ui-border);
 }
-/* 试调列表在页首，表框按共享表框的最低限高收矮。 */
 .tt-directory-frame {
   --wb-table-max-height: 180px;
 }
@@ -357,7 +638,6 @@ body.aps-workbench .tt-gantt > .wb-pager {
 .tt-nowrap {
   white-space: nowrap;
 }
-/* 表格里折成多行的按钮文字靠左，与单元格文字对齐。 */
 .trial-workspace .wb-table-frame .btn {
   text-align: left;
 }
@@ -430,7 +710,6 @@ body.aps-workbench .tt-gantt > .wb-pager {
   line-height: var(--wb-line-body);
   font-weight: 600;
 }
-/* 试调甘特 + 工序详情两栏的列宽、间距、吸顶、限高与堆叠都由共享甘特详情布局给出（39-gantt-details.css 的 .wb-gantt-detail-layout / .wb-gantt-detail-panel，并排预算按容器 data-detail-stacked）。 */
 .tt-detail section {
   margin-top: var(--space-3);
   padding-top: var(--space-2);
@@ -562,7 +841,6 @@ body.aps-workbench .tt-editor input:not([type="checkbox"]) {
   min-width: 370px;
   margin-top: var(--space-2);
 }
-/* 前序工序按钮：高度 / 换行归 20-controls 按钮合同，这里只收宽度并把多行标签靠左。 */
 .tt-relation-button {
   min-width: 0;
   max-width: 100%;
@@ -573,229 +851,6 @@ body.aps-workbench .tt-editor input:not([type="checkbox"]) {
   min-width: 0;
   overflow-wrap: anywhere;
   word-break: break-word;
-}
-.tt-gantt {
-  min-width: 0;
-}
-.tt-gantt > .tt-heading {
-  margin: 0;
-  padding: var(--space-2) var(--space-3);
-}
-.tt-gantt-tools {
-  background: var(--ui-surface-muted);
-  padding: 6px var(--space-3);
-  border-block: 1px solid var(--ui-border);
-  gap: var(--space-2) var(--space-3);
-}
-.tt-point-tooltip {
-  position: fixed;
-  z-index: var(--wb-z-popup);
-  pointer-events: none;
-  max-width: 320px;
-  padding: 10px var(--space-3);
-  border: 1px solid var(--ui-border);
-  border-radius: var(--wb-radius-control);
-  background: var(--ui-surface);
-  color: var(--ui-text);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  font-size: var(--font-size-1);
-  line-height: 1.6;
-}
-.tt-gantt-tools .tt-tabs {
-  gap: var(--space-3);
-  border: 0;
-}
-.tt-board {
-  position: relative;
-  max-height: 380px;
-  overflow: auto;
-  isolation: isolate;
-  border-bottom: 1px solid var(--ui-border);
-  background: var(--ui-card-bg);
-}
-.tt-timeline {
-  --tt-label: 230px;
-  min-width: 720px;
-}
-.tt-axis,
-.tt-gantt-row {
-  display: grid;
-  grid-template-columns: var(--tt-label) minmax(0, 1fr);
-}
-.tt-axis {
-  position: sticky;
-  top: 0;
-  z-index: var(--wb-z-gantt-axis);
-  height: 38px;
-  background: var(--ui-surface-muted);
-  border-bottom: 1px solid var(--ui-border);
-  font-size: var(--font-size-1);
-}
-.tt-corner {
-  position: sticky;
-  left: 0;
-  z-index: var(--wb-z-gantt-corner);
-  background: var(--ui-surface-muted);
-  padding: 10px;
-  border-right: 1px solid var(--ui-border);
-}
-.tt-ticks {
-  position: relative;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 0 6px;
-  color: var(--ui-info-muted);
-  gap: var(--space-2);
-}
-.tt-ticks span {
-  white-space: nowrap;
-}
-.tt-ticks .tt-tick {
-  position: absolute;
-}
-.tt-tick small {
-  display: block;
-}
-.tt-group {
-  display: flex;
-  align-items: center;
-  min-height: 28px;
-  line-height: 28px;
-  background: var(--ui-surface-muted);
-  color: var(--ui-info-muted);
-  font-size: var(--font-size-1);
-  white-space: nowrap;
-  border-bottom: 1px solid var(--ui-border);
-}
-/* 组名与「折叠 / 展开外协」按钮冻结在左视口：横滚时间轴时停在左侧不被裁切，底色不透明盖住身后滚过的内容。 */
-.tt-group-head {
-  position: sticky;
-  left: 0;
-  z-index: var(--wb-z-gantt-frozen);
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  padding: 0 10px;
-  background: var(--ui-surface-muted);
-}
-.tt-group-collapsed {
-  min-height: 36px;
-  color: var(--ui-text);
-}
-.tt-gantt-row {
-  height: 62px;
-  border-bottom: 1px solid var(--ui-border);
-}
-.tt-task-label {
-  position: sticky;
-  left: 0;
-  z-index: var(--wb-z-gantt-frozen);
-  padding: 7px 10px;
-  background: var(--ui-card-bg);
-  border: 0;
-  border-right: 1px solid var(--ui-border);
-  color: var(--ui-text);
-  text-align: left;
-  overflow: hidden;
-  min-width: 0;
-}
-.tt-task-label strong,
-.tt-task-label small {
-  display: block;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  line-height: 20px;
-  font-size: var(--font-size-1);
-  font-weight: 500;
-}
-.tt-task-label small {
-  color: var(--ui-info-muted);
-}
-.tt-gantt-row.selected .tt-task-label {
-  background: var(--ui-info-bg);
-  box-shadow: inset 3px 0 var(--ui-primary);
-}
-.tt-track {
-  position: relative;
-  z-index: var(--wb-z-gantt-track);
-  overflow: hidden;
-  min-width: 0;
-  background-image: linear-gradient(to right, var(--ui-border) 1px, transparent 1px);
-  background-size: 10% 100%;
-}
-.tt-bar {
-  position: absolute;
-  top: 10px;
-  height: 24px;
-  min-width: 0;
-  padding: 0;
-  border: 0;
-  border-radius: 3px;
-  overflow: hidden;
-  background: var(--wb-gantt-primary-fill);
-  box-shadow: inset 0 0 0 1px var(--wb-gantt-primary-edge);
-}
-.tt-bar.conflict {
-  background: var(--wb-gantt-critical-stripe), var(--wb-gantt-critical-fill);
-  box-shadow: inset 0 0 0 1px var(--wb-gantt-critical-edge);
-}
-.tt-bar.warning {
-  background: var(--wb-gantt-urgent-fill);
-  box-shadow: inset 0 0 0 1px var(--wb-gantt-urgent-edge);
-}
-.tt-bar.locked {
-  background: var(--wb-gantt-success-fill);
-  box-shadow: var(--wb-gantt-success-ring);
-}
-.tt-baseline {
-  position: absolute;
-  top: 44px;
-  height: 6px;
-  padding: 0;
-  border: 0;
-  background: var(--wb-gantt-plan-fill);
-  box-shadow: inset 0 0 0 1px var(--wb-gantt-plan-edge);
-  border-radius: 2px;
-}
-.tt-legend {
-  display: flex;
-  gap: var(--space-4);
-  flex-wrap: wrap;
-  font-size: var(--font-size-1);
-  color: var(--ui-info-muted);
-}
-.tt-legend span {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-}
-.tt-legend i {
-  display: inline-block;
-  width: 20px;
-  height: 10px;
-  background: var(--wb-gantt-primary-fill);
-  border: 1px solid var(--wb-gantt-primary-edge);
-  border-radius: 2px;
-}
-.tt-legend i.baseline {
-  height: 6px;
-  background: var(--wb-gantt-plan-fill);
-  border-color: var(--wb-gantt-plan-edge);
-}
-.tt-legend i.conflict {
-  background: var(--wb-gantt-critical-stripe), var(--wb-gantt-critical-fill);
-  border-color: var(--wb-gantt-critical-edge);
-}
-.tt-legend i.warning {
-  background: var(--wb-gantt-urgent-fill);
-  border-color: var(--wb-gantt-urgent-edge);
-}
-.tt-legend i.locked {
-  background: var(--wb-gantt-success-fill);
-  box-shadow: var(--wb-gantt-success-ring);
 }
 .tt-footer {
   display: flex;
@@ -817,14 +872,6 @@ body.aps-workbench .tt-editor input:not([type="checkbox"]) {
   outline: 2px solid var(--ui-primary);
   outline-offset: 2px;
 }
-@media (max-width: 1600px) {
-  .tt-timeline {
-    --tt-label: 210px;
-  }
-  .tt-board {
-    max-height: 350px;
-  }
-}
 @media (max-width: 1280px) {
   .tt-summary {
     grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -838,8 +885,6 @@ body.aps-workbench .tt-editor input:not([type="checkbox"]) {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
-
-/* TrialAdoptionControls.jsx */
 .plana.trial-adoption-action {
   display: inline-flex;
   align-items: center;
@@ -963,8 +1008,6 @@ body.aps-workbench .tt-editor input:not([type="checkbox"]) {
     padding: var(--space-3);
   }
 }
-
-/* TrialAdoptionHistoryStyles.jsx */
 .tah-toolbar {
   display: flex;
   align-items: center;
@@ -1142,8 +1185,6 @@ body.aps-workbench .tt-editor input:not([type="checkbox"]) {
 .tt-cascaded-list li {
   margin: var(--space-1) 0;
 }
-
-/* 试调：主操作与返回分组，目录标题、表格与分页表头同轴。 */
 .trial-workspace > header.tt-tools {
   padding-bottom: var(--space-2);
 }
@@ -1187,13 +1228,12 @@ body.aps-workbench .tt-editor input:not([type="checkbox"]) {
   font-size: 18px;
   line-height: 24px;
 }
-.trial-workspace > .tt-summary + .tt-main .tt-gantt {
-  border-top: 0;
+tr[data-process-pending-choice] {
+  --wb-row-rest-bg: var(--ui-warning-bg);
 }
-.trial-workspace .tt-gantt-tools > .tt-tabs {
-  border-right: 1px solid var(--ui-border);
-  padding-right: var(--space-3);
+tr[data-process-pending-choice~="no_supplier_available"] {
+  --wb-row-rest-bg: var(--ui-danger-bg);
 }
-.trial-workspace .tt-gantt-tools > .wb-button-host:last-child {
-  margin-left: auto;
+.rm-table:not(.wb-table) > tbody > tr[data-process-pending-choice] {
+  background: var(--wb-row-rest-bg);
 }

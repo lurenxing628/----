@@ -218,12 +218,11 @@ class WorkbenchBatchQueryService:
         self.as_of = as_of
         self.facts = BatchFacts(conn, logger, material_day=as_of.date().isoformat())
 
-    def _begin_query_snapshot(self, bind: Optional[Callable[[str], Any]]) -> Tuple[Dict[str, Any], str, str]:
+    def _begin_query_snapshot(self, bind: Callable[[str], Any]) -> Tuple[Dict[str, Any], str, str]:
         day = self.facts.material_day
         revisions = read_source_revisions(self.facts.conn, BATCH_SOURCE_KEYS)
         fingerprint = facts_fingerprint(revisions, day)
-        if bind is not None:
-            bind(fingerprint)
+        bind(fingerprint)
         return revisions, day, fingerprint
 
     def _assemble_page_entities(
@@ -231,8 +230,8 @@ class WorkbenchBatchQueryService:
         closure_facts: Dict[str, Any],
         page_refs: Tuple[str, ...],
         *,
-        readiness_states: Optional[Mapping[str, Tuple[Optional[str], List[Dict[str, Any]]]]] = None,
-        gaps: Optional[_GapEvaluation] = None,
+        readiness_states: Optional[Mapping[str, Tuple[Optional[str], List[Dict[str, Any]]]]],
+        gaps: Optional[_GapEvaluation],
     ) -> List[Dict[str, Any]]:
         """这一页（非空）各批的摘要与动作能力。"""
         projection = BatchProjection(
@@ -251,9 +250,7 @@ class WorkbenchBatchQueryService:
             entities.append(entity)
         return entities
 
-    def read_page(
-        self, query: Mapping[str, Any], *, bind: Optional[Callable[[str], Any]] = None
-    ) -> Tuple[Dict[str, Any], str]:
+    def read_page(self, query: Mapping[str, Any], *, bind: Callable[[str], Any]) -> Tuple[Dict[str, Any], str]:
         with read_transaction(self.facts.conn):
             revisions, day, fingerprint = self._begin_query_snapshot(bind)
             need_readiness = _list_needs_readiness(query)
@@ -329,12 +326,10 @@ class WorkbenchBatchQueryService:
             fingerprint,
         )
 
-    def read_facets(
-        self, query: Mapping[str, Any], field: str, *, bind: Optional[Callable[[str], Any]] = None
-    ) -> Tuple[Dict[str, Any], str]:
+    def read_facets(self, query: Mapping[str, Any], field: str, *, bind: Callable[[str], Any]) -> Dict[str, Any]:
         need_readiness = _facet_needs_readiness(query, field)
         with read_transaction(self.facts.conn):
-            _, day, fingerprint = self._begin_query_snapshot(bind)
+            _, day, _ = self._begin_query_snapshot(bind)
             if not need_readiness and query["focus"] != "gaps":
                 values = self.facts.listing.query_facet_values_stage1(query, field, max_values=5000)
             else:
@@ -363,46 +358,15 @@ class WorkbenchBatchQueryService:
             values.sort(key=lambda value: (value is None, _business_order(field, value)))
         else:
             values.sort(key=lambda value: (value is None, str(value)))
-        return {"field": field, "values": values, "count": len(values)}, fingerprint
+        return {"field": field, "values": values, "count": len(values)}
 
-    def read_selection(
-        self, query: Mapping[str, Any], *, bind: Optional[Callable[[str], Any]] = None
-    ) -> Tuple[Dict[str, Any], str]:
-        need_readiness = _list_needs_readiness(query)
-        with read_transaction(self.facts.conn):
-            _, day, fingerprint = self._begin_query_snapshot(bind)
-            if not need_readiness and query["focus"] != "gaps":
-                total, refs = self.facts.listing.query_export_refs_stage1(query, max_rows=MAX_WINDOW_BATCHES)
-                if total > MAX_WINDOW_BATCHES:
-                    raise _selection_limit_exceeded()
-                return {"refs": refs, "count": len(refs)}, fingerprint
-            if not _filters_by_readiness(query) and query["focus"] != "gaps":
-                total = self.facts.listing.count_stage1(query)
-                if total > MAX_WINDOW_BATCHES:
-                    raise _selection_limit_exceeded()
-                if total == 0:
-                    return {"refs": [], "count": 0}, fingerprint
-            rows = _evaluate_candidates(
-                self.facts,
-                query,
-                material_day=day,
-                need_readiness=need_readiness,
-                need_derived=(query["focus"] == "gaps" or query["sort"] == "status"),
-                ordered=False,
-                retain_stage2=False,
-            ).rows
-            if len(rows) > MAX_WINDOW_BATCHES:
-                raise _selection_limit_exceeded()
-        _sort_candidates(rows, query)
-        refs = [row["batch_ref"] for row in rows]
-        return {"refs": refs, "count": len(refs)}, fingerprint
-
-    def read_export_selection(
+    def _read_filtered_refs(
         self,
         query: Mapping[str, Any],
         *,
         max_rows: int,
-        bind: Optional[Callable[[str], Any]] = None,
+        on_limit: Callable[[int], WorkbenchCommandRejected],
+        bind: Callable[[str], Any],
     ) -> Tuple[List[str], str]:
         need_readiness = _list_needs_readiness(query)
         with read_transaction(self.facts.conn):
@@ -410,12 +374,12 @@ class WorkbenchBatchQueryService:
             if not need_readiness and query["focus"] != "gaps":
                 total, refs = self.facts.listing.query_export_refs_stage1(query, max_rows=max_rows)
                 if total > max_rows:
-                    raise _export_limit_exceeded(total, max_rows)
+                    raise on_limit(total)
                 return refs, fingerprint
             if not _filters_by_readiness(query) and query["focus"] != "gaps":
                 total = self.facts.listing.count_stage1(query)
                 if total > max_rows:
-                    raise _export_limit_exceeded(total, max_rows)
+                    raise on_limit(total)
                 if total == 0:
                     return [], fingerprint
             rows = _evaluate_candidates(
@@ -428,9 +392,32 @@ class WorkbenchBatchQueryService:
                 retain_stage2=False,
             ).rows
             if len(rows) > max_rows:
-                raise _export_limit_exceeded(len(rows), max_rows)
+                raise on_limit(len(rows))
         _sort_candidates(rows, query)
         return [row["batch_ref"] for row in rows], fingerprint
+
+    def read_selection(self, query: Mapping[str, Any], *, bind: Callable[[str], Any]) -> Dict[str, Any]:
+        refs, _ = self._read_filtered_refs(
+            query,
+            max_rows=MAX_WINDOW_BATCHES,
+            on_limit=lambda _total: _selection_limit_exceeded(),
+            bind=bind,
+        )
+        return {"refs": refs, "count": len(refs)}
+
+    def read_export_selection(
+        self,
+        query: Mapping[str, Any],
+        *,
+        max_rows: int,
+        bind: Callable[[str], Any],
+    ) -> Tuple[List[str], str]:
+        return self._read_filtered_refs(
+            query,
+            max_rows=max_rows,
+            on_limit=lambda total: _export_limit_exceeded(total, max_rows),
+            bind=bind,
+        )
 
     def detail(self, scope: BatchFactScope, ref):
         """Expand complete operation details for the requested batch, with its ``split_lineage``; its ``write_context``

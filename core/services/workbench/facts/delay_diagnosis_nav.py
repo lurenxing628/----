@@ -174,7 +174,7 @@ def _resource_and_domain_targets(
     return targets
 
 
-def _dedupe_targets(candidates: List[Dict[str, Any]], limit: int = 5) -> List[Dict[str, Any]]:
+def _dedupe_targets(candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     seen: Set[Tuple[str, Tuple[Tuple[str, Any], ...]]] = set()
     result: List[Dict[str, Any]] = []
     for item in candidates:
@@ -183,7 +183,7 @@ def _dedupe_targets(candidates: List[Dict[str, Any]], limit: int = 5) -> List[Di
             continue
         seen.add(sig)
         result.append(item)
-        if len(result) >= limit:
+        if len(result) >= 5:
             break
     label_counts: Dict[str, int] = {}
     for item in result:
@@ -311,4 +311,4 @@ def build_check_targets(
         if batch_ref:
             priority4.append(_target("查看批次资料", "batches", {"entity_ref": batch_ref}))
 
-    return _dedupe_targets([*priority1, *priority2, *priority3, *priority4], limit=5)
+    return _dedupe_targets([*priority1, *priority2, *priority3, *priority4])

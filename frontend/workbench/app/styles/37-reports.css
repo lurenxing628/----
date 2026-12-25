@@ -1,9 +1,412 @@
 .rw-workbench {
+  min-width: 0;
+  color: var(--ui-text);
+  font: var(--font-size-2) / 1.55 var(--font-family);
+}
+.rw-workbench * {
+  box-sizing: border-box;
+  letter-spacing: 0;
+}
+.rw-workbench h2 {
+  font-size: var(--font-size-5);
+  font-weight: 600;
+  line-height: 30px;
+  margin: 0;
+  color: var(--ui-text);
+}
+.rw-workbench h3 {
+  font-size: var(--font-size-4);
+  font-weight: 600;
+  line-height: 24px;
+  margin: 0;
+  color: var(--ui-text);
+}
+.rw-workbench p {
+  font-size: var(--font-size-1);
+  color: var(--ui-info-muted);
+  margin: 4px 0 0;
+  overflow-wrap: anywhere;
+}
+.rw-header,
+.rw-table-heading,
+.rw-section-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.rw-header {
+  margin-bottom: 8px;
+}
+.rw-workbench .rw-header p {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+}
+.rw-asof {
+  font-variant-numeric: tabular-nums;
+}
+.rw-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  margin-left: auto;
+}
+.rw-workbench .rw-actions svg,
+.rw-workbench .rw-icon-button svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  vertical-align: middle;
+}
+.rw-workbench .rw-icon-button {
+  width: 32px;
+  min-width: 32px;
+}
+:where(.rw-workbench) select,
+:where(.rw-workbench) input {
+  height: 32px;
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--wb-radius-control);
+  background: var(--ui-card-bg);
+  color: var(--ui-text);
+  padding: 5px 8px;
+  font: var(--font-size-2) var(--font-family);
+}
+.rw-workbench .rw-metrics {
+  margin: 8px 0 0;
+  border-top: 0;
+  border-bottom: 0;
+}
+.rw-workbench .wb-metric {
+  min-height: 80px;
+  padding: 6px 12px;
+}
+.rw-workbench .aw-scope {
+  padding: 4px 0;
+}
+.rw-tabs {
+  display: flex;
+  gap: 4px 24px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--ui-border);
+  margin-bottom: 4px;
+}
+.rw-tabs button {
+  border: 0;
+  border-bottom: 2px solid transparent;
+  padding: 7px 0;
+  font: 500 var(--font-size-2) / 1.5 var(--font-family);
+  background: transparent;
+  color: var(--ui-info-muted);
+  cursor: pointer;
+}
+.rw-tabs button[aria-selected="true"] {
+  border-bottom-color: var(--ui-info-text);
+  color: var(--ui-info-text);
+}
+.rw-filters {
+  display: flex;
+  align-items: center;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  padding: 0;
+  margin-left: auto;
+}
+.rw-filters label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ui-info-muted);
+  font-size: var(--font-size-1);
+  min-width: 0;
+}
+.rw-filters select {
+  max-width: 172px;
+}
+.rw-limitations {
+  margin: 0 0 8px;
+  color: var(--ui-info-muted);
+  font-size: var(--font-size-1);
+  overflow-wrap: anywhere;
+}
+.rw-limitations > summary {
+  padding: 8px 0;
+  cursor: pointer;
+}
+.rw-limitations > ul {
+  margin: 0;
+  padding-left: 18px;
+}
+.rw-limitations li + li {
+  margin-top: 4px;
+}
+.rw-workbench .rw-table {
+  table-layout: fixed;
+}
+body.aps-workbench .rw-table-scroll table.wb-table thead th {
+  border-top: 0;
+}
+body.aps-workbench .rw-workbench table.wb-table td {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  vertical-align: top;
+}
+.rw-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.rw-header > div,
+.rw-section-heading > div {
+  min-width: 0;
+}
+.rw-header h2,
+.rw-section-heading h3 {
+  overflow-wrap: anywhere;
+}
+.rw-actions button {
+  max-width: 100%;
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+.rw-stack small,
+.rw-muted {
+  font-size: var(--font-size-1);
+  color: var(--ui-info-muted);
+}
+.rw-success {
+  color: var(--ui-success-text);
+}
+body.aps-workbench .rw-workbench .rw-warning {
+  color: var(--ui-warning-text);
+}
+.rw-danger {
+  color: var(--ui-danger-text);
+}
+.rw-workbench .rw-notice,
+.rw-workbench p.rw-notice {
+  padding: 10px 12px;
+  margin: 0 0 12px;
+  background: var(--ui-info-bg);
+  border-left: 3px solid var(--ui-info-text);
+}
+.rw-table-heading {
+  padding: 8px 0;
+  margin: 0;
+}
+.rw-table-title {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.rw-table-title h3 {
+  font-size: var(--font-size-3);
+  line-height: 20px;
+}
+.rw-table-title > span {
+  color: var(--ui-info-muted);
+  font-size: var(--font-size-1);
+}
+.rw-detail {
+  padding-top: 0;
+  margin-top: 24px;
+  min-width: 0;
+}
+.rw-detail .wb-detail-heading h2 {
+  white-space: pre-wrap;
+}
+.rw-detail-facts {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+  padding: 12px 0;
+  margin: 10px 0;
+  border-block: 1px solid var(--ui-border);
+}
+.rw-detail-facts dt {
+  font-size: var(--font-size-1);
+  color: var(--ui-info-muted);
+}
+.rw-detail-facts dd {
+  font-size: var(--font-size-3);
+  margin: 4px 0 0;
+}
+.rw-catalog {
+  margin-top: 24px;
+}
+.rw-catalog > summary {
+  padding: 12px 0;
+  cursor: pointer;
+  font-size: var(--font-size-1);
+  color: var(--ui-info-muted);
+}
+.rw-workbench button:focus-visible,
+.rw-workbench input:focus-visible,
+.rw-workbench select:focus-visible,
+.rw-workbench summary:focus-visible,
+.rw-detail:focus-visible {
+  outline: 2px solid var(--ui-info-text);
+  outline-offset: 2px;
+}
+@media (max-width: 700px) {
+  .rw-filters label {
+    flex: 1 1 130px;
+  }
+  .rw-filters select {
+    width: 100%;
+    max-width: none;
+  }
+  .rw-detail-facts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .rw-header > .rw-actions,
+  .rw-table-heading > .rw-actions {
+    width: 100%;
+  }
+}
+@media (max-width: 480px) {
+  .rw-workbench input,
+  .rw-workbench select,
+  .rw-workbench .rw-icon-button {
+    min-height: 40px;
+    height: 40px;
+  }
+}
+.er-workbench {
+  min-width: 0;
+  max-width: 100%;
+  color: var(--ui-text);
+  font: var(--font-size-2) / 1.55 var(--font-family);
+  letter-spacing: 0;
+}
+.er-workbench * {
+  box-sizing: border-box;
+  letter-spacing: 0;
+}
+.er-workbench h2 {
+  margin: 0;
+  font-size: var(--font-size-5);
+  font-weight: 600;
+  line-height: 30px;
+  color: var(--ui-text);
+}
+.er-workbench h3 {
+  margin: 0;
+  font-size: var(--font-size-4);
+  font-weight: 600;
+  line-height: 24px;
+  color: var(--ui-text);
+}
+.er-workbench p {
+  margin: 4px 0 0;
+  color: var(--ui-info-muted);
+  font-size: var(--font-size-1);
+  overflow-wrap: anywhere;
+}
+.er-workbench button svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  vertical-align: middle;
+}
+.er-workbench .aw-scope {
+  padding: 8px 0;
+}
+.er-workbench .wb-metric {
+  min-height: 80px;
+  padding: 8px 12px;
+}
+:where(.er-workbench) select {
+  min-width: 0;
+  max-width: 100%;
+  height: 32px;
+  padding: 5px 8px;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--wb-radius-control);
+  background: var(--ui-card-bg);
+  color: var(--ui-text);
+  font: var(--font-size-2) / 1.5 var(--font-family);
+}
+.er-workbench [data-er-task][aria-pressed="true"] {
+  background: var(--ui-info-bg);
+  outline: 2px solid var(--ui-info-text);
+  outline-offset: -2px;
+}
+.er-chart-disclosure {
+  margin-top: 24px;
+  border-top: 1px solid var(--ui-border);
+  font-size: var(--font-size-2);
+  color: var(--ui-info-muted);
+}
+.er-chart-disclosure > summary {
+  padding: 10px 0;
+  cursor: pointer;
+}
+.er-overview-grid,
+.er-distribution-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+  align-items: start;
+}
+.er-section {
+  min-width: 0;
+  padding: 0 0 24px;
+  border: 0;
+  border-top: 1px solid var(--ui-border);
+  border-radius: 0;
   background: transparent;
   box-shadow: none;
 }
-
-/* Each page owns its range, result list and detail surfaces. Controls keep one border. */
+.er-trend {
+  border-top: 0;
+}
+.er-insights {
+  border-top: 0;
+}
+.er-trend > svg {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+}
+.er-workbench .er-method {
+  margin-top: 12px;
+  font-size: var(--font-size-1);
+  line-height: 1.65;
+}
+:where(.er-workbench) button:focus-visible,
+:where(.er-workbench) select:focus-visible,
+:where(.er-workbench) summary:focus-visible {
+  outline: 2px solid var(--ui-info-text);
+  outline-offset: 2px;
+}
+@media (max-width: 390px) {
+  .er-section {
+    padding: 14px 0;
+  }
+}
+body.aps-workbench .rw-workbench :is(.rw-metrics, .wb-metric) {
+  background: transparent;
+}
+body.aps-workbench .rw-detail-pager .wb-pager button.btn {
+  min-height: var(--wb-control-mini-height);
+  padding: var(--space-1) 9px;
+}
+.rw-workbench {
+  background: transparent;
+  box-shadow: none;
+}
 .calibration-live .ca-overview,
 .calibration-live .ca-list-pane,
 .rw-workbench .er-chart-disclosure,
@@ -105,7 +508,6 @@ body.aps-workbench .rw-workbench :is(.rw-query, .rw-results) {
 }
 .rw-workbench .rw-list-pane > .rw-primary-table {
   border-top: 0;
-  border-bottom: 1px solid var(--ui-border);
 }
 .rw-workbench .er-chart-disclosure,
 .rw-workbench .rw-support {
@@ -122,7 +524,6 @@ body.aps-workbench .rw-workbench :is(.rw-query, .rw-results) {
   border-bottom: 1px solid var(--ui-border);
   margin-bottom: var(--space-3);
 }
-/* 执行复盘把图表当主体：section.er-chart-expanded 常开、不折叠，h3.er-chart-title 顶替 summary 的位置与分隔线（14px/600）。 */
 .rw-workbench .er-chart-expanded {
   margin-top: 0;
   padding-inline: var(--space-3);
@@ -190,11 +591,9 @@ body.aps-workbench .rw-workbench :is(.rw-query, .rw-results) {
   gap: var(--space-2);
   white-space: nowrap;
 }
-/* 其他报表的筛选行靠左起排（原型 .rw-filters 是 margin-left:auto 靠右）。 */
 .rw-workbench .rw-filters-start {
   margin-left: 0;
 }
-/* 表头标签（实际开工 / 整道完工、有效工时（小时）…）在列宽下限内允许折成最多两行，不被省略号裁掉。 */
 .rw-workbench .rw-table th .aps-th-label {
   display: -webkit-box;
   -webkit-box-orient: vertical;
@@ -261,7 +660,6 @@ body.aps-workbench .rw-workbench :is(.rw-query, .rw-results) {
   border-left: 0;
   border-top: 1px solid var(--ui-border);
 }
-
 .calibration-live {
   min-width: 0;
   color: var(--ui-text);
@@ -390,7 +788,6 @@ body.aps-workbench .rw-workbench :is(.rw-query, .rw-results) {
 }
 .ca-table-scroll {
   overflow: auto;
-  max-height: 560px;
   max-height: min(560px, 54vh);
   border-top: 1px solid var(--ui-border);
   border-bottom: 1px solid var(--ui-border);
@@ -531,7 +928,6 @@ body.aps-workbench .rw-workbench :is(.rw-query, .rw-results) {
     min-width: 760px;
   }
 }
-
 .er-resource-hours .er-resource-row {
   display: grid;
   grid-template-columns: minmax(120px, 1fr) minmax(100px, 2fr) minmax(160px, 1fr);
@@ -579,7 +975,6 @@ body.aps-workbench .rw-workbench :is(.rw-query, .rw-results) {
     grid-column: 1 / -1;
   }
 }
-
 .rw-workbench .rw-header,
 .rw-workbench .rw-header > div,
 .rw-workbench .rw-list-pane,
@@ -607,7 +1002,6 @@ body.aps-workbench .rw-workbench :is(.rw-query, .rw-results) {
 .rw-workbench .rw-no-feedback-value {
   color: var(--ui-info-muted);
 }
-/* 工序详情抽屉：单条记录的折叠证据要能在 320px 抽屉里折行；记录分页行紧凑（按钮 mini 档在 20-controls 覆盖合同里）。 */
 .rw-workbench .rw-record-evidence {
   overflow-wrap: anywhere;
 }
@@ -647,7 +1041,6 @@ body.aps-workbench .rw-workbench :is(.rw-query, .rw-results) {
 .calibration-live .ca-table td {
   padding: var(--wb-table-cell-py) var(--wb-table-cell-px);
 }
-/* 校准明细表同理（980px 表 vs ~910px 框）：表头标签走 ResourceTableHeader 的 .wb-th-title，31-batches-resources 给的是单行省略号（无 !important），这里放开成最多两行；排序按钮从 30px 定高改成下限，th 已是 vertical-align:middle。 */
 .rw-workbench .rw-table th {
   text-align: left;
 }
@@ -683,7 +1076,6 @@ body.aps-workbench .rw-workbench :is(.rw-query, .rw-results) {
 .rw-workbench .er-distribution-grid > * {
   min-width: 0;
 }
-/* 宽屏趋势图占左列。两张分布图均无数据时，其空态与记录要点合用右列。 */
 @media (min-width: 1150px) {
   .rw-workbench .er-chart-disclosure {
     --review-columns: minmax(0, 1.3fr) minmax(340px, 1fr);
@@ -748,7 +1140,6 @@ body.aps-workbench .rw-workbench :is(.rw-query, .rw-results) {
     padding-block: var(--space-1);
   }
 }
-/* 读取失败的空库先给出原因和刷新入口，后面仍能看到全部原有区域。 */
 .rw-workbench[data-ready="false"] #analytics-view-panel:has(.rw-results > .wb-error) {
   display: flex;
   flex-direction: column;
@@ -761,7 +1152,6 @@ body.aps-workbench .rw-workbench :is(.rw-query, .rw-results) {
   justify-content: flex-end;
   margin-block: var(--space-2);
 }
-
 .plana.calibration-adoption {
   display: inline-flex;
   gap: var(--space-2);
@@ -886,8 +1276,6 @@ body.aps-workbench .rw-workbench :is(.rw-query, .rw-results) {
     padding: var(--space-3);
   }
 }
-
-/* Distribution bars carry a 0 / half / max axis so a bar length can be read without hovering it. */
 .aw-distribution .aw-scale {
   padding-top: 0;
 }

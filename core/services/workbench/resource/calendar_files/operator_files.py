@@ -177,7 +177,7 @@ class WorkbenchOperatorCalendarFileService:
         if key in CLOCK_FIELDS[self.kind]:
             return operator_clock(read_clock(raw, key), key)
         if key in NUMERIC[self.kind]:
-            return admit_efficiency_bp(raw, field=key, scale="percent")
+            return admit_efficiency_bp(raw, field=key)
         if key in ENUMS:
             return self._choice(raw, key)
         text = str(raw).strip(PYTHON38_ISSPACE_CHARS) if not isinstance(raw, str) else raw.strip(PYTHON38_ISSPACE_CHARS)

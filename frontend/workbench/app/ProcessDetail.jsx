@@ -147,7 +147,6 @@ function Operations({ entity, stage, focusRef = null }) {
                   key={row.ref}
                   data-process-location={row.ref}
                   data-process-pending-choice={pending === null ? undefined : pending.code}
-                  style={P.pendingRowStyle(pending)}
                   tabIndex={row.ref === focusRef ? -1 : undefined}
                   aria-current={row.ref === focusRef ? 'true' : undefined}
                 >

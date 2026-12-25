@@ -222,7 +222,7 @@ class ResourceTaskIndex:
         if self.missing(resource, needs):
             prepare_measures([(self, resource, needs)])
 
-    def _cell(self, resource, low: datetime, high: datetime, whole=False):
+    def _cell(self, resource, low: datetime, high: datetime, whole):
         """The measures (``OccCellRow`` or ``OccDayCellRow``) of one measured cell."""
         return self.measured[resource["kind"], resource["ref"]].cells[datetime_to_us(low), datetime_to_us(high), whole]
 
@@ -283,10 +283,10 @@ class ResourceTaskIndex:
 
     # 折叠 ---------------------------------------------------------------------------------------------------------
 
-    def _cell_values(self, resource, low, high, days: DaySpan, *, whole=False) -> Tuple[Any, CellValues]:
-        """One measured cell over [low, high] and its integer values on ``days``."""
+    def _cell_values(self, resource, low, high, days: DaySpan, *, whole) -> CellValues:
+        """One measured cell's integer values over [low, high] on ``days``."""
         cell = self._cell(resource, low, high, whole)
-        return cell, cell_values(
+        return cell_values(
             cell, days, self.work_available, potential_work=cell.task_count > 0 or not self.work_available
         )
 
@@ -325,7 +325,7 @@ class ResourceTaskIndex:
             result[us_key(field)] = result[us_key("known_" + field)] = val
         return result, measures, complete, known, signal_unknown, off_shift, zero_capacity, conflict
 
-    def _cell_facts(self, resource, low, high, days: DaySpan, *, whole=False):
+    def _cell_facts(self, resource, low, high, days: DaySpan, *, whole):
         """One measured cell's public facts, with its values."""
         cell = self._cell(resource, low, high, whole)
         result, measures, complete, known, signal_unknown, off_shift, zero_capacity, conflict = self._base_cell_facts(
@@ -581,7 +581,7 @@ class ResourceTaskIndex:
         facts = []
         for bound in bounds:
             first, last, _group, _placeholder = bound
-            _cell, values = self._cell_values(
+            values = self._cell_values(
                 resource,
                 first,
                 last,

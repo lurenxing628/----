@@ -178,11 +178,6 @@
   padding: 10px 0;
   overflow-wrap: anywhere;
 }
-.field-empty {
-  padding: 38px 18px;
-  color: var(--muted);
-  text-align: center;
-}
 .field-error {
   padding: var(--space-3) 18px;
 }
@@ -270,18 +265,6 @@
     grid-template-columns: 1fr;
   }
 }
-.field-upload {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  flex-wrap: wrap;
-}
-.field-upload > span {
-  overflow-wrap: anywhere;
-  min-width: 0;
-}
-
-/* Field workspace owns its scroll budget; headers stick inside this frame. */
 .field-workspace > .field-toolbar {
   padding: 0 0 var(--space-3);
   border-bottom: 0;
@@ -299,7 +282,6 @@
   border-top: 1px solid var(--wb-rule);
   border-bottom: 0;
 }
-/* the border override for .field-workspace > .field-scroll lives in 20-controls.css per the style contract. */
 body.aps-workbench .field-workspace > .field-scroll {
   background: var(--surface);
 }
@@ -335,7 +317,6 @@ body.aps-workbench .field-workspace .field-detail > .field-scroll {
 body.aps-workbench .field-workspace .field-detail .field-table {
   min-width: 900px;
 }
-/* 任务表按比例分列，报工明细的操作列按按钮宽度预留。 */
 .field-table col.field-task-col-task {
   width: 20%;
 }
@@ -457,7 +438,6 @@ body.aps-workbench .field-workspace .field-detail .field-table {
   gap: var(--space-1);
   max-width: 100%;
 }
-/* File previews scroll inside the dialog, keeping its title and actions in the viewport. */
 .field-workspace > .modal-bg {
   padding: var(--space-4);
 }
@@ -486,7 +466,6 @@ body.aps-workbench .field-workspace .field-detail .field-table {
     padding-left: 0;
   }
 }
-
 .field-workspace form.field-filters > label:first-child {
   flex: 1 1 236px;
 }
@@ -538,4 +517,7 @@ body.aps-workbench .field-workspace .field-table td {
 }
 .field-workspace .field-point-tip {
   border-radius: var(--wb-radius-overlay);
+}
+body.aps-workbench .field-workspace > .field-scroll {
+  border-block: 1px solid var(--wb-rule);
 }

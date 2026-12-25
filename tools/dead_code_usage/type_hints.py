@@ -8,12 +8,12 @@ Callable 给对应结构。
 from __future__ import annotations
 
 import ast
-from typing import TYPE_CHECKING, Callable, List, Optional
+from typing import TYPE_CHECKING, List, Mapping, Optional, Set
 
 from .ast_nodes import subscript_index
 from .imports import CLASS, EXTERNAL
 from .scope import Scope
-from .values import EMPTY, CallableT, ClassObj, Inst, MapT, SeqT, Tup, Values, external_instance, join
+from .values import EMPTY, CallableT, ClassObj, ExternalRef, Inst, MapT, SeqT, Tup, Values, external_instance, join
 
 if TYPE_CHECKING:
     from .imports import ModuleInfo
@@ -62,6 +62,16 @@ def _parse_eval(text: str) -> Optional[ast.expr]:
         return None
 
 
+def runtime_type_values(program: Program, values: Values) -> Values:
+    found = set()
+    for value in values:
+        if isinstance(value, ClassObj):
+            found.add(Inst(value.cls))
+        elif isinstance(value, ExternalRef):
+            found.update(external_instance(program.index.externals, value.name))
+    return frozenset(found) if found else EMPTY
+
+
 def annotation_values(
     program: Program,
     scope: Scope,
@@ -71,7 +81,7 @@ def annotation_values(
     allow_string: bool = True,
     def_node: Optional[ast.AST] = None,
     allow_forward: bool = False,
-    dynamic_eval: Optional[Callable[[ast.AST], Values]] = None,
+    evaluated_nodes: Optional[Mapping[int, Values]] = None,
 ) -> Values:
     if node is None:
         return EMPTY
@@ -97,7 +107,7 @@ def annotation_values(
                             allow_string=True,
                             def_node=def_node,
                             allow_forward=allow_forward,
-                            dynamic_eval=dynamic_eval,
+                            evaluated_nodes=evaluated_nodes,
                         )
                         for elt in node.elts
                     )
@@ -105,8 +115,8 @@ def annotation_values(
             }
         )
     if isinstance(node, (ast.Name, ast.Attribute)):
-        if dynamic_eval is not None:
-            return dynamic_eval(node)
+        if evaluated_nodes is not None:
+            return runtime_type_values(program, evaluated_nodes.get(id(node), EMPTY))
         symbols = program.static_expr(
             scope,
             module,
@@ -126,7 +136,7 @@ def annotation_values(
                 allow_string=True,
                 def_node=def_node,
                 allow_forward=allow_forward,
-                dynamic_eval=dynamic_eval,
+                evaluated_nodes=evaluated_nodes,
             ),
             annotation_values(
                 program,
@@ -136,7 +146,7 @@ def annotation_values(
                 allow_string=True,
                 def_node=def_node,
                 allow_forward=allow_forward,
-                dynamic_eval=dynamic_eval,
+                evaluated_nodes=evaluated_nodes,
             ),
         )
     if isinstance(node, ast.Subscript):
@@ -147,8 +157,10 @@ def annotation_values(
             node,
             def_node=def_node,
             allow_forward=allow_forward,
-            dynamic_eval=dynamic_eval,
+            evaluated_nodes=evaluated_nodes,
         )
+    if evaluated_nodes is not None:
+        return runtime_type_values(program, evaluated_nodes.get(id(node), EMPTY))
     return EMPTY
 
 
@@ -185,23 +197,6 @@ def _class_instances(program: Program, symbol) -> Values:
     return EMPTY
 
 
-def _generic_kind(
-    program: Program,
-    scope: Scope,
-    module: ModuleInfo,
-    head: ast.AST,
-    *,
-    def_node: Optional[ast.AST] = None,
-    allow_forward: bool = False,
-) -> Optional[str]:
-    for symbol in program.static_expr(
-        scope, module, head, allow_type_checking=True, def_node=def_node, allow_forward=allow_forward
-    ):
-        if symbol.kind == EXTERNAL and symbol.module.startswith(_TYPING_MODULES):
-            return symbol.module.rpartition(".")[2]
-    return None
-
-
 def _subscript_values(
     program: Program,
     scope: Scope,
@@ -210,24 +205,47 @@ def _subscript_values(
     *,
     def_node: Optional[ast.AST] = None,
     allow_forward: bool = False,
-    dynamic_eval: Optional[Callable[[ast.AST], Values]] = None,
+    evaluated_nodes: Optional[Mapping[int, Values]] = None,
 ) -> Values:
     inner = subscript_index(node)
     args: List[ast.AST] = list(inner.elts) if isinstance(inner, ast.Tuple) else [inner]
-    kind = _generic_kind(program, scope, module, node.value, def_node=def_node, allow_forward=allow_forward)
-    if kind is None:
-        return annotation_values(
-            program,
-            scope,
-            module,
-            node.value,
-            allow_string=False,
-            def_node=def_node,
-            allow_forward=allow_forward,
-            dynamic_eval=dynamic_eval,
+    kinds: Set[str] = set()
+    ordinary = EMPTY
+    head_vals = evaluated_nodes.get(id(node.value), EMPTY) if evaluated_nodes is not None else EMPTY
+    if head_vals:
+        non_generic = set()
+        for val in head_vals:
+            if isinstance(val, ExternalRef) and val.name.startswith(_TYPING_MODULES):
+                kinds.add(val.name.rpartition(".")[2])
+            else:
+                non_generic.add(val)
+        if non_generic:
+            ordinary = runtime_type_values(program, frozenset(non_generic))
+    else:
+        symbols = program.static_expr(
+            scope, module, node.value, allow_type_checking=True, def_node=def_node, allow_forward=allow_forward
         )
-    if kind == "Literal" or not args:
-        return EMPTY
+        ordinary_parts: List[Values] = []
+        for symbol in symbols:
+            if symbol.kind == EXTERNAL and symbol.module.startswith(_TYPING_MODULES):
+                kinds.add(symbol.module.rpartition(".")[2])
+            else:
+                ordinary_parts.append(_class_instances(program, symbol))
+        if ordinary_parts:
+            ordinary = join(*ordinary_parts)
+        elif not kinds:
+            ordinary = annotation_values(
+                program,
+                scope,
+                module,
+                node.value,
+                allow_string=False,
+                def_node=def_node,
+                allow_forward=allow_forward,
+                evaluated_nodes=evaluated_nodes,
+            )
+    if not kinds:
+        return ordinary
 
     def values(arg: ast.AST) -> Values:
         return annotation_values(
@@ -238,23 +256,28 @@ def _subscript_values(
             allow_string=True,
             def_node=def_node,
             allow_forward=allow_forward,
-            dynamic_eval=dynamic_eval,
+            evaluated_nodes=evaluated_nodes,
         )
 
-    if kind in _FIRST_ARGUMENT:
-        return values(args[0])
-    if kind == "Union":
-        return join(*(values(arg) for arg in args))
-    if kind in ("Tuple", "tuple"):
-        if len(args) == 2 and isinstance(args[1], ast.Constant) and args[1].value is Ellipsis:
+    def interpret(kind: str) -> Values:
+        if kind == "Literal" or not args:
+            return EMPTY
+        if kind in _FIRST_ARGUMENT:
+            return values(args[0])
+        if kind == "Union":
+            return join(*(values(arg) for arg in args))
+        if kind in ("Tuple", "tuple"):
+            if len(args) == 2 and isinstance(args[1], ast.Constant) and args[1].value is Ellipsis:
+                return frozenset({SeqT(values(args[0]))})
+            return frozenset({Tup(tuple(values(arg) for arg in args))})
+        if kind in _SEQUENCES:
             return frozenset({SeqT(values(args[0]))})
-        return frozenset({Tup(tuple(values(arg) for arg in args))})
-    if kind in _SEQUENCES:
-        return frozenset({SeqT(values(args[0]))})
-    if kind in _MAPPINGS and len(args) == 2:
-        return frozenset({MapT(values(args[0]), values(args[1]))})
-    if kind in ("Type", "type"):
-        return frozenset(ClassObj(value.cls) for value in values(args[0]) if isinstance(value, Inst))
-    if kind == "Callable" and len(args) == 2:
-        return frozenset({CallableT(values(args[1]))})
-    return EMPTY
+        if kind in _MAPPINGS and len(args) == 2:
+            return frozenset({MapT(values(args[0]), values(args[1]))})
+        if kind in ("Type", "type"):
+            return frozenset(ClassObj(value.cls) for value in values(args[0]) if isinstance(value, Inst))
+        if kind == "Callable" and len(args) == 2:
+            return frozenset({CallableT(values(args[1]))})
+        return EMPTY
+
+    return join(ordinary, *(interpret(kind) for kind in sorted(kinds)))

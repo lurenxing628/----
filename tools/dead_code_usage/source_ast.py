@@ -8,7 +8,8 @@
    ``\\N{...}``、``\\{``/``\\}``、调试 ``=``、转换符与 ``format_spec``）；
 3. 提供纯函数 ``identifier_span_utf16(lines, node)`` 按需计算 ``ast.Name``、``ast.Attribute`` 与
    ``FunctionDef``/``AsyncFunctionDef`` 名称的真实 UTF-16 跨度，原生兼容组合音标与全角 NFKC 标识符；
-4. 提供唯一语句写入名称提取原语 ``iter_stmt_assigned_names`` 与流敏感 ``TYPE_CHECKING`` 运行时分支分类。
+4. 提供唯一语句写入名称提取原语 ``iter_stmt_assigned_names``、流敏感 ``TYPE_CHECKING`` 运行时分支分类与
+   标准 ``@overload`` 存根分类（``OVERLOAD_EXTERNAL_SYMBOLS`` / ``classify_overload_stubs``）。
 """
 
 from __future__ import annotations
@@ -19,19 +20,36 @@ import io
 import re
 import tokenize
 from dataclasses import dataclass
-from typing import AbstractSet, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import AbstractSet, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 Pos2D = Tuple[int, int]  # (1-based line, 0-based UTF-16 code unit col)
 Span2D = Tuple[Pos2D, Pos2D]  # 左闭右开二维区间 [start, end)
 
 _PHYS_LINE_RE = re.compile(r"\r\n|\n|\r")
 _LOCATED = (ast.expr, ast.stmt, ast.excepthandler, ast.arg)
+_FUNCTION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef)
 _COMPREHENSION_NODES = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 _TYPING_MODS = frozenset({"typing", "typing_extensions"})
+OVERLOAD_EXTERNAL_SYMBOLS = frozenset({"typing.overload", "typing_extensions.overload"})
 _TC_MOD = "typing_mod"
 _TC_FLAG = "typing_flag"
 _TC_OTHER = "other"
 _TcEnv = Dict[str, str]
+_OV_MOD = "<ov_mod>"
+_OV_FUNC = "<ov_func>"
+_OV_OTHER = "<ov_other>"
+_OV_UNBOUND = "<ov_unbound>"
+_OV_FUNC_SET: FrozenSet[object] = frozenset({_OV_FUNC})
+_OV_OTHER_SET: FrozenSet[object] = frozenset({_OV_OTHER})
+_OV_UNBOUND_SET: FrozenSet[object] = frozenset({_OV_UNBOUND})
+_OV_CONSUMERS = frozenset({"next", "list", "tuple", "set"})
+_OvKey = Tuple["_OvScope", str]
+_OvEnv = Dict[_OvKey, FrozenSet[object]]
+
+
+@dataclass(frozen=True)
+class _OvInst:
+    cls: ast.ClassDef
 
 
 @dataclass(frozen=True)
@@ -484,6 +502,45 @@ def _fix_joined_strs(root: ast.AST, lines: Sequence[str], string_tokens: Sequenc
 # --- 唯一运行时名称写入提取原语与 TYPE_CHECKING 运行时分支分类 -----------------------------------------
 
 
+def has_future_annotations(tree: ast.Module) -> bool:
+    """判断模块是否启用 ``from __future__ import annotations``。"""
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__":
+            if any(alias.name == "annotations" for alias in stmt.names):
+                return True
+        elif not (
+            isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str)
+        ):
+            break
+    return False
+
+
+def iter_signature_annotations(
+    node: Union[ast.FunctionDef, ast.AsyncFunctionDef],
+) -> Iterable[Tuple[Optional[ast.arg], ast.expr]]:
+    """按 Python 3.8.10 真实求值顺序枚举签名注解（普通位置、仅位置、*args、仅关键字、**kwargs、返回）。"""
+    args = node.args
+    for arg in (*args.args, *args.posonlyargs, args.vararg, *args.kwonlyargs, args.kwarg):
+        if arg is not None and arg.annotation is not None:
+            yield arg, arg.annotation
+    if node.returns is not None:
+        yield None, node.returns
+
+
+def _iter_comp_exprs(node: ast.AST, *, include_first_iter: bool = True) -> Iterable[ast.expr]:
+    """按执行顺序枚举推导式/生成器表达式的子表达式（可选跳过首个 ``iter``）。"""
+    assert isinstance(node, _COMPREHENSION_NODES)
+    for idx, gen in enumerate(node.generators):
+        if idx > 0 or include_first_iter:
+            yield gen.iter
+        yield from gen.ifs
+    if isinstance(node, ast.DictComp):
+        yield node.key
+        yield node.value
+    else:
+        yield node.elt
+
+
 def iter_stmt_assigned_names(stmt: ast.stmt) -> List[str]:
     """提取单条语句自身（不进入子语句块、嵌套函数/类/lambda 体及推导式循环目标）写入的名称。
 
@@ -514,16 +571,7 @@ def iter_stmt_assigned_names(stmt: ast.stmt) -> List[str]:
             stack.extend(reversed(defaults))
             continue
         if isinstance(cur, _COMPREHENSION_NODES):
-            children: List[ast.AST] = []
-            for gen in cur.generators:
-                children.append(gen.iter)
-                children.extend(gen.ifs)
-            if isinstance(cur, ast.DictComp):
-                children.append(cur.key)
-                children.append(cur.value)
-            else:
-                children.append(cur.elt)
-            stack.extend(reversed(children))
+            stack.extend(reversed(list(_iter_comp_exprs(cur))))
             continue
         if isinstance(cur, ast.ExceptHandler):
             if cur.type is not None:
@@ -587,14 +635,7 @@ def _tc_function_locals(node: ast.AST) -> List[str]:
             stack.extend(val for val in cur.args.kw_defaults if val is not None)
             continue
         if isinstance(cur, _COMPREHENSION_NODES):
-            for gen in cur.generators:
-                stack.append(gen.iter)
-                stack.extend(gen.ifs)
-            if isinstance(cur, ast.DictComp):
-                stack.append(cur.key)
-                stack.append(cur.value)
-            else:
-                stack.append(cur.elt)
+            stack.extend(_iter_comp_exprs(cur))
             continue
         if isinstance(cur, ast.Global):
             declared_global.update(cur.names)
@@ -736,6 +777,579 @@ def type_checking_if_arm(node: ast.If, tc_ifs: Mapping[int, bool]) -> Optional[S
     if branch is None:
         return None
     return node.body if branch else node.orelse
+
+
+# --- 纯标准库 AST 级标准 @overload 存根分类 ------------------------------------------------------------
+
+
+class _OvScope:
+    __slots__ = ("kind", "node", "parent", "locals", "declared_global", "declared_nonlocal")
+
+    def __init__(self, kind: str, node: ast.AST, parent: Optional[_OvScope]) -> None:
+        self.kind = kind
+        self.node = node
+        self.parent = parent
+        self.locals: Set[str] = set()
+        self.declared_global: Set[str] = set()
+        self.declared_nonlocal: Set[str] = set()
+
+    def binding_scope(self, name: str) -> Optional[_OvScope]:
+        scope: Optional[_OvScope] = self
+        own = True
+        while scope is not None:
+            if scope.kind == "class" and not own:
+                scope = scope.parent
+                continue
+            if name in scope.declared_global:
+                cur = scope
+                while cur.parent is not None:
+                    cur = cur.parent
+                return cur
+            if name in scope.locals and name not in scope.declared_nonlocal:
+                return scope
+            scope = scope.parent
+            own = False
+        return None
+
+    def outer_binding_scope(self, name: str) -> Optional[_OvScope]:
+        scope = self.parent
+        while scope is not None:
+            if scope.kind == "class":
+                scope = scope.parent
+                continue
+            if name in scope.declared_global:
+                cur = scope
+                while cur.parent is not None:
+                    cur = cur.parent
+                return cur
+            if name in scope.locals and name not in scope.declared_nonlocal:
+                return scope
+            scope = scope.parent
+        return None
+
+
+def _scan_ov_comp_walrus(roots: Iterable[ast.AST], scope: _OvScope) -> None:
+    stack: List[ast.AST] = list(roots)
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, ast.NamedExpr):
+            scope.locals.add(cur.target.id)
+            stack.append(cur.value)
+        elif isinstance(cur, ast.Lambda):
+            stack.extend(cur.args.defaults)
+            stack.extend(val for val in cur.args.kw_defaults if val is not None)
+        elif isinstance(cur, _COMPREHENSION_NODES):
+            stack.extend(_iter_comp_exprs(cur))
+        else:
+            stack.extend(ast.iter_child_nodes(cur))
+
+
+def _build_ov_scope(node: ast.AST, kind: str, parent: Optional[_OvScope], scopes: Dict[int, _OvScope]) -> _OvScope:
+    scope = _OvScope(kind, node, parent)
+    scopes[id(node)] = scope
+    if isinstance(node, _FUNCTION_NODES):
+        scope.locals.update(_tc_param_names(node.args))
+    assert isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+    stack: List[ast.AST] = list(node.body)
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, _FUNCTION_NODES):
+            scope.locals.add(cur.name)
+            stack.extend(cur.decorator_list)
+            stack.extend(cur.args.defaults)
+            stack.extend(val for val in cur.args.kw_defaults if val is not None)
+            for arg in (*cur.args.posonlyargs, *cur.args.args, *cur.args.kwonlyargs, cur.args.vararg, cur.args.kwarg):
+                if arg is not None and arg.annotation is not None:
+                    stack.append(arg.annotation)
+            if cur.returns is not None:
+                stack.append(cur.returns)
+            _build_ov_scope(cur, "function", scope, scopes)
+        elif isinstance(cur, ast.ClassDef):
+            scope.locals.add(cur.name)
+            stack.extend(cur.decorator_list)
+            stack.extend(cur.bases)
+            stack.extend(kw.value for kw in cur.keywords)
+            _build_ov_scope(cur, "class", scope, scopes)
+        elif isinstance(cur, ast.Lambda):
+            stack.extend(cur.args.defaults)
+            stack.extend(val for val in cur.args.kw_defaults if val is not None)
+        elif isinstance(cur, _COMPREHENSION_NODES):
+            stack.append(cur.generators[0].iter)
+            _scan_ov_comp_walrus(_iter_comp_exprs(cur, include_first_iter=False), scope)
+        elif isinstance(cur, ast.Name):
+            if not isinstance(cur.ctx, ast.Load):
+                scope.locals.add(cur.id)
+        elif isinstance(cur, (ast.Import, ast.ImportFrom)):
+            for alias in cur.names:
+                if alias.name != "*":
+                    scope.locals.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(cur, ast.Global):
+            scope.declared_global.update(cur.names)
+        elif isinstance(cur, ast.Nonlocal):
+            scope.declared_nonlocal.update(cur.names)
+        elif isinstance(cur, ast.ExceptHandler):
+            if cur.name:
+                scope.locals.add(cur.name)
+            stack.extend(ast.iter_child_nodes(cur))
+        else:
+            stack.extend(ast.iter_child_nodes(cur))
+    return scope
+
+
+def _has_typing_import(tree: ast.Module) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                target = alias.name if alias.asname else alias.name.split(".")[0]
+                if target in _TYPING_MODS:
+                    return True
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0 and (node.module or "") in _TYPING_MODS:
+                return True
+    return False
+
+
+def _ov_import_entries(stmt: ast.stmt) -> List[Tuple[str, FrozenSet[object]]]:
+    entries: List[Tuple[str, FrozenSet[object]]] = []
+    if isinstance(stmt, ast.Import):
+        for alias in stmt.names:
+            bound = alias.asname or alias.name.split(".")[0]
+            target = alias.name if alias.asname else bound
+            val: FrozenSet[object] = frozenset({_OV_MOD}) if target in _TYPING_MODS else _OV_OTHER_SET
+            entries.append((bound, val))
+    elif isinstance(stmt, ast.ImportFrom):
+        is_std = stmt.level == 0 and (stmt.module or "") in _TYPING_MODS
+        for alias in stmt.names:
+            if alias.name == "*":
+                continue
+            bound = alias.asname or alias.name
+            val = _OV_FUNC_SET if (is_std and alias.name == "overload") else _OV_OTHER_SET
+            entries.append((bound, val))
+    return entries
+
+
+def _ov_merge_envs(envs: Sequence[_OvEnv]) -> _OvEnv:
+    if not envs:
+        return {}
+    if len(envs) == 1:
+        return dict(envs[0])
+    keys: Set[_OvKey] = set()
+    for env in envs:
+        keys.update(env.keys())
+    merged: _OvEnv = {}
+    for key in keys:
+        merged[key] = frozenset().union(*(env.get(key, _OV_UNBOUND_SET) for env in envs))
+    return merged
+
+
+def _ov_bind(scope: _OvScope, name: str, vals: FrozenSet[object], env: _OvEnv) -> None:
+    owner = scope.binding_scope(name)
+    if owner is not None:
+        env[(owner, name)] = vals
+
+
+def _ov_delete(scope: _OvScope, name: str, env: _OvEnv) -> None:
+    owner = scope.binding_scope(name)
+    if owner is None:
+        return
+    if owner.kind == "class":
+        env.pop((owner, name), None)
+    else:
+        env[(owner, name)] = _OV_UNBOUND_SET
+
+
+def _ov_ancestor_scopes(scope: _OvScope) -> FrozenSet[_OvScope]:
+    ancestors: Set[_OvScope] = set()
+    cur = scope.parent
+    while cur is not None:
+        if cur.kind != "class":
+            ancestors.add(cur)
+        cur = cur.parent
+    return frozenset(ancestors)
+
+
+def _comp_target_names(comp: ast.AST) -> Set[str]:
+    assert isinstance(comp, _COMPREHENSION_NODES)
+    names: Set[str] = set()
+    for gen in comp.generators:
+        for sub in ast.walk(gen.target):
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                names.add(sub.id)
+    return names
+
+
+def classify_overload_stubs(
+    tree: ast.Module,
+    tc_ifs: Mapping[int, bool],
+) -> FrozenSet[int]:
+    """纯标准库 AST 级唯一真值：仅当函数节点所有可达执行期绑定均为标准 ``overload`` 时纳入存根集。"""
+    if not _has_typing_import(tree):
+        return frozenset()
+    is_future = has_future_annotations(tree)
+    scopes: Dict[int, _OvScope] = {}
+    mod_scope = _build_ov_scope(tree, "module", None, scopes)
+    seen_stub: Dict[int, Set[bool]] = {}
+    called_fns: Set[int] = set()
+    active_calls: Set[int] = set()
+    cls_attrs: Dict[int, Dict[str, FrozenSet[object]]] = {}
+    gen_scopes: Dict[int, _OvScope] = {}
+    fn_cache: Dict[
+        Tuple[int, Tuple[Tuple[int, str, FrozenSet[object]], ...]],
+        Tuple[Dict[_OvKey, FrozenSet[object]], FrozenSet[ast.GeneratorExp]],
+    ] = {}
+
+    def lookup_name(scope: _OvScope, name: str, env: _OvEnv) -> FrozenSet[object]:
+        if scope.kind == "class":
+            local_vals = env.get((scope, name))
+            if local_vals is None:
+                outer = scope.outer_binding_scope(name)
+                return env.get((outer, name), _OV_UNBOUND_SET) if outer is not None else _OV_OTHER_SET
+            if _OV_UNBOUND not in local_vals:
+                return local_vals
+            outer = scope.outer_binding_scope(name)
+            fb = env.get((outer, name), _OV_UNBOUND_SET) if outer is not None else _OV_OTHER_SET
+            return (local_vals - _OV_UNBOUND_SET) | fb
+        owner = scope.binding_scope(name)
+        if owner is None:
+            return _OV_OTHER_SET
+        return env.get((owner, name), _OV_UNBOUND_SET)
+
+    def run_function(fn: ast.AST, env: _OvEnv) -> Tuple[Dict[_OvKey, FrozenSet[object]], FrozenSet[ast.GeneratorExp]]:
+        assert isinstance(fn, _FUNCTION_NODES)
+        fid = id(fn)
+        if fid in active_calls:
+            return {}, frozenset()
+        fn_scope = scopes[fid]
+        ancestors = _ov_ancestor_scopes(fn_scope)
+        anc_env: _OvEnv = {k: v for k, v in env.items() if k[0] in ancestors}
+        sig = tuple(sorted(((id(k[0]), k[1], v) for k, v in anc_env.items()), key=lambda item: (item[0], item[1])))
+        cache_key = (fid, sig)
+        cached = fn_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        active_calls.add(fid)
+        try:
+            body_env: _OvEnv = dict(anc_env)
+            for pname in _tc_param_names(fn.args):
+                body_env[(fn_scope, pname)] = _OV_OTHER_SET
+            defined: List[ast.AST] = []
+            ret_gens: Set[ast.GeneratorExp] = set()
+            exit_env, _ = walk_block(fn.body, fn_scope, body_env, defined, in_tc=False, ret_gens=ret_gens)
+            for sub in defined:
+                if id(sub) not in called_fns:
+                    run_function(sub, dict(exit_env))
+            delta = {k: v for k, v in exit_env.items() if k[0] in ancestors and anc_env.get(k) != v}
+            result = (delta, frozenset(ret_gens))
+            fn_cache[cache_key] = result
+            return result
+        finally:
+            active_calls.discard(fid)
+
+    def eval_comp_rest(comp: ast.AST, def_scope: _OvScope, env: _OvEnv, *, in_tc: bool) -> None:
+        assert isinstance(comp, _COMPREHENSION_NODES)
+        cid = id(comp)
+        if cid in active_calls:
+            return
+        active_calls.add(cid)
+        comp_scope = _OvScope("comp", comp, def_scope)
+        comp_scope.locals.update(_comp_target_names(comp))
+        try:
+            for idx, gen in enumerate(comp.generators):
+                if idx > 0:
+                    eval_expr(gen.iter, comp_scope, env, in_tc=in_tc)
+                bind_target(gen.target, _OV_OTHER_SET, comp_scope, env, in_tc=in_tc)
+                for cond in gen.ifs:
+                    eval_expr(cond, comp_scope, env, in_tc=in_tc)
+            if isinstance(comp, ast.DictComp):
+                eval_expr(comp.key, comp_scope, env, in_tc=in_tc)
+                eval_expr(comp.value, comp_scope, env, in_tc=in_tc)
+            else:
+                eval_expr(comp.elt, comp_scope, env, in_tc=in_tc)
+        finally:
+            for key in [k for k in env if k[0] is comp_scope]:
+                del env[key]
+            active_calls.discard(cid)
+
+    def consume_generators(vals: FrozenSet[object], env: _OvEnv, *, in_tc: bool) -> None:
+        for val in vals:
+            if isinstance(val, ast.GeneratorExp):
+                def_scope = gen_scopes.get(id(val))
+                if def_scope is not None:
+                    eval_comp_rest(val, def_scope, env, in_tc=in_tc)
+
+    def eval_expr(expr: ast.AST, scope: _OvScope, env: _OvEnv, *, in_tc: bool) -> FrozenSet[object]:
+        if isinstance(expr, ast.Name):
+            return lookup_name(scope, expr.id, env)
+        if isinstance(expr, ast.Attribute):
+            base_vals = eval_expr(expr.value, scope, env, in_tc=in_tc)
+            found: Set[object] = set()
+            for val in base_vals:
+                if val == _OV_MOD and expr.attr == "overload":
+                    found.add(_OV_FUNC)
+                elif isinstance(val, _OvInst):
+                    found.update(cls_attrs.get(id(val.cls), {}).get(expr.attr, _OV_OTHER_SET))
+                elif isinstance(val, ast.ClassDef):
+                    found.update(cls_attrs.get(id(val), {}).get(expr.attr, _OV_OTHER_SET))
+                else:
+                    found.add(_OV_OTHER)
+            return frozenset(found) if found else _OV_OTHER_SET
+        if isinstance(expr, ast.Call):
+            callees = eval_expr(expr.func, scope, env, in_tc=in_tc)
+            arg_vals = [eval_expr(arg, scope, env, in_tc=in_tc) for arg in expr.args]
+            for kw in expr.keywords:
+                eval_expr(kw.value, scope, env, in_tc=in_tc)
+            if (
+                isinstance(expr.func, ast.Name)
+                and expr.func.id in _OV_CONSUMERS
+                and scope.binding_scope(expr.func.id) is None
+                and arg_vals
+            ):
+                consume_generators(arg_vals[0], env, in_tc=in_tc)
+            fns = [c for c in callees if isinstance(c, _FUNCTION_NODES)]
+            ret_gens: Set[ast.GeneratorExp] = set()
+            if fns and not in_tc:
+                called_fns.update(id(fn) for fn in fns)
+                if len(callees) == 1:
+                    delta, rg = run_function(fns[0], env)
+                    env.update(delta)
+                    ret_gens.update(rg)
+                else:
+                    branch_envs: List[_OvEnv] = []
+                    for fn in fns:
+                        b_env = dict(env)
+                        delta, rg = run_function(fn, env)
+                        b_env.update(delta)
+                        ret_gens.update(rg)
+                        branch_envs.append(b_env)
+                    if len(fns) < len(callees):
+                        branch_envs.append(dict(env))
+                    merged = _ov_merge_envs(branch_envs)
+                    env.clear()
+                    env.update(merged)
+            insts: Set[object] = {_OvInst(c) for c in callees if isinstance(c, ast.ClassDef)}
+            if ret_gens:
+                insts.update(ret_gens)
+            if len(insts) < len(callees) or not insts:
+                insts.add(_OV_OTHER)
+            return frozenset(insts)
+        if isinstance(expr, ast.IfExp):
+            eval_expr(expr.test, scope, env, in_tc=in_tc)
+            b_env = dict(env)
+            e_env = dict(env)
+            b_vals = eval_expr(expr.body, scope, b_env, in_tc=in_tc)
+            e_vals = eval_expr(expr.orelse, scope, e_env, in_tc=in_tc)
+            merged = _ov_merge_envs((b_env, e_env))
+            env.clear()
+            env.update(merged)
+            return b_vals | e_vals
+        if isinstance(expr, ast.NamedExpr):
+            vals = eval_expr(expr.value, scope, env, in_tc=in_tc)
+            target_scope = scope
+            while target_scope.kind == "comp" and target_scope.parent is not None:
+                target_scope = target_scope.parent
+            _ov_bind(target_scope, expr.target.id, vals, env)
+            return vals
+        if isinstance(expr, ast.Lambda):
+            for d in expr.args.defaults:
+                eval_expr(d, scope, env, in_tc=in_tc)
+            for d in expr.args.kw_defaults:
+                if d is not None:
+                    eval_expr(d, scope, env, in_tc=in_tc)
+            return _OV_OTHER_SET
+        if isinstance(expr, ast.GeneratorExp):
+            eval_expr(expr.generators[0].iter, scope, env, in_tc=in_tc)
+            gen_scopes[id(expr)] = scope
+            return frozenset({expr})
+        if isinstance(expr, _COMPREHENSION_NODES):
+            eval_expr(expr.generators[0].iter, scope, env, in_tc=in_tc)
+            eval_comp_rest(expr, scope, env, in_tc=in_tc)
+            return _OV_OTHER_SET
+        for child in ast.iter_child_nodes(expr):
+            if isinstance(child, (ast.expr, ast.slice)):
+                eval_expr(child, scope, env, in_tc=in_tc)
+        return _OV_OTHER_SET
+
+    def bind_target(target: ast.AST, vals: FrozenSet[object], scope: _OvScope, env: _OvEnv, *, in_tc: bool) -> None:
+        if isinstance(target, ast.Name):
+            _ov_bind(scope, target.id, vals, env)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                bind_target(elt, _OV_OTHER_SET, scope, env, in_tc=in_tc)
+        elif isinstance(target, ast.Starred):
+            bind_target(target.value, _OV_OTHER_SET, scope, env, in_tc=in_tc)
+        elif isinstance(target, ast.Attribute):
+            eval_expr(target.value, scope, env, in_tc=in_tc)
+        elif isinstance(target, ast.Subscript):
+            eval_expr(target.value, scope, env, in_tc=in_tc)
+            eval_expr(target.slice, scope, env, in_tc=in_tc)
+
+    def walk_block(
+        stmts: Sequence[ast.stmt],
+        scope: _OvScope,
+        env: _OvEnv,
+        defined: List[ast.AST],
+        *,
+        in_tc: bool,
+        ret_gens: Optional[Set[ast.GeneratorExp]] = None,
+    ) -> Tuple[_OvEnv, bool]:
+        cur = dict(env)
+        for stmt in stmts:
+            if isinstance(stmt, _FUNCTION_NODES):
+                dec_vals = [eval_expr(dec, scope, cur, in_tc=in_tc) for dec in stmt.decorator_list]
+                for d in stmt.args.defaults:
+                    eval_expr(d, scope, cur, in_tc=in_tc)
+                for d in stmt.args.kw_defaults:
+                    if d is not None:
+                        eval_expr(d, scope, cur, in_tc=in_tc)
+                if not is_future:
+                    for _arg, ann in iter_signature_annotations(stmt):
+                        eval_expr(ann, scope, cur, in_tc=in_tc)
+                is_std_stub = any(vals == _OV_FUNC_SET for vals in dec_vals)
+                seen_stub.setdefault(id(stmt), set()).add(is_std_stub)
+                defined.append(stmt)
+                if not is_std_stub:
+                    _ov_bind(scope, stmt.name, frozenset({stmt}), cur)
+            elif isinstance(stmt, ast.ClassDef):
+                for part in (*stmt.decorator_list, *stmt.bases, *(kw.value for kw in stmt.keywords)):
+                    eval_expr(part, scope, cur, in_tc=in_tc)
+                cls_scope = scopes[id(stmt)]
+                cls_defined: List[ast.AST] = []
+                cls_exit, _ = walk_block(stmt.body, cls_scope, cur, cls_defined, in_tc=in_tc)
+                cls_attrs[id(stmt)] = {k[1]: v for k, v in cls_exit.items() if k[0] is cls_scope}
+                defined.extend(cls_defined)
+                cur = {k: v for k, v in cls_exit.items() if k[0] is not cls_scope}
+                _ov_bind(scope, stmt.name, frozenset({stmt}), cur)
+            elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                for bound, vals in _ov_import_entries(stmt):
+                    _ov_bind(scope, bound, vals, cur)
+            elif isinstance(stmt, ast.Assign):
+                vals = eval_expr(stmt.value, scope, cur, in_tc=in_tc)
+                for target in stmt.targets:
+                    bind_target(target, vals, scope, cur, in_tc=in_tc)
+            elif isinstance(stmt, ast.AnnAssign):
+                if stmt.value is not None:
+                    vals = eval_expr(stmt.value, scope, cur, in_tc=in_tc)
+                    bind_target(stmt.target, vals, scope, cur, in_tc=in_tc)
+            elif isinstance(stmt, ast.AugAssign):
+                eval_expr(stmt.value, scope, cur, in_tc=in_tc)
+                bind_target(stmt.target, _OV_OTHER_SET, scope, cur, in_tc=in_tc)
+            elif isinstance(stmt, ast.Delete):
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name):
+                        _ov_delete(scope, target.id, cur)
+                    else:
+                        eval_expr(target, scope, cur, in_tc=in_tc)
+            elif isinstance(stmt, ast.If):
+                tc_arm = type_checking_if_arm(stmt, tc_ifs)
+                if tc_arm is not None:
+                    walk_block(tc_arm, scope, dict(cur), [], in_tc=True)
+                    (run_arm,) = runtime_if_branches(stmt, tc_ifs)
+                    cur, reach = walk_block(run_arm, scope, cur, defined, in_tc=in_tc, ret_gens=ret_gens)
+                    if not reach:
+                        return cur, False
+                    continue
+                eval_expr(stmt.test, scope, cur, in_tc=in_tc)
+                b_env, b_reach = walk_block(stmt.body, scope, dict(cur), defined, in_tc=in_tc, ret_gens=ret_gens)
+                e_env, e_reach = walk_block(stmt.orelse, scope, dict(cur), defined, in_tc=in_tc, ret_gens=ret_gens)
+                live = [e for e, r in ((b_env, b_reach), (e_env, e_reach)) if r]
+                if not live:
+                    return _ov_merge_envs((b_env, e_env)), False
+                cur = _ov_merge_envs(live)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                iter_vals = eval_expr(stmt.iter, scope, cur, in_tc=in_tc)
+                consume_generators(iter_vals, cur, in_tc=in_tc)
+                before = dict(cur)
+                header = dict(cur)
+                for _ in range(2):
+                    step_env = dict(header)
+                    bind_target(stmt.target, _OV_OTHER_SET, scope, step_env, in_tc=in_tc)
+                    after_body, _ = walk_block(stmt.body, scope, step_env, defined, in_tc=in_tc, ret_gens=ret_gens)
+                    next_header = _ov_merge_envs((before, after_body))
+                    if next_header == header:
+                        break
+                    header = next_header
+                cur, reach = walk_block(stmt.orelse, scope, header, defined, in_tc=in_tc, ret_gens=ret_gens)
+                if not reach:
+                    return cur, False
+            elif isinstance(stmt, ast.While):
+                before = dict(cur)
+                header = dict(cur)
+                for _ in range(2):
+                    step_env = dict(header)
+                    eval_expr(stmt.test, scope, step_env, in_tc=in_tc)
+                    after_body, _ = walk_block(stmt.body, scope, step_env, defined, in_tc=in_tc, ret_gens=ret_gens)
+                    next_header = _ov_merge_envs((before, after_body))
+                    if next_header == header:
+                        break
+                    header = next_header
+                cur, reach = walk_block(stmt.orelse, scope, header, defined, in_tc=in_tc, ret_gens=ret_gens)
+                if not reach:
+                    return cur, False
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for item in stmt.items:
+                    eval_expr(item.context_expr, scope, cur, in_tc=in_tc)
+                    if item.optional_vars is not None:
+                        bind_target(item.optional_vars, _OV_OTHER_SET, scope, cur, in_tc=in_tc)
+                cur, reach = walk_block(stmt.body, scope, cur, defined, in_tc=in_tc, ret_gens=ret_gens)
+                if not reach:
+                    return cur, False
+            elif isinstance(stmt, ast.Try):
+                before = dict(cur)
+                after_body, body_reach = walk_block(
+                    stmt.body, scope, dict(cur), defined, in_tc=in_tc, ret_gens=ret_gens
+                )
+                live_exits: List[_OvEnv] = []
+                for handler in stmt.handlers:
+                    if handler.type is not None:
+                        eval_expr(handler.type, scope, dict(before), in_tc=in_tc)
+                    h_env = _ov_merge_envs((before, after_body))
+                    if handler.name:
+                        _ov_bind(scope, handler.name, _OV_OTHER_SET, h_env)
+                    h_out, h_reach = walk_block(handler.body, scope, h_env, defined, in_tc=in_tc, ret_gens=ret_gens)
+                    if h_reach:
+                        live_exits.append(h_out)
+                if body_reach:
+                    e_out, e_reach = walk_block(
+                        stmt.orelse, scope, dict(after_body), defined, in_tc=in_tc, ret_gens=ret_gens
+                    )
+                    if e_reach:
+                        live_exits.append(e_out)
+                reach = bool(live_exits)
+                cur = _ov_merge_envs(live_exits) if reach else _ov_merge_envs((before, after_body))
+                if stmt.finalbody:
+                    cur, fin_reach = walk_block(stmt.finalbody, scope, cur, defined, in_tc=in_tc, ret_gens=ret_gens)
+                    reach = reach and fin_reach
+                if not reach:
+                    return cur, False
+            elif isinstance(stmt, ast.Return):
+                if stmt.value is not None:
+                    rvals = eval_expr(stmt.value, scope, cur, in_tc=in_tc)
+                    if ret_gens is not None:
+                        for v in rvals:
+                            if isinstance(v, ast.GeneratorExp):
+                                ret_gens.add(v)
+                return cur, False
+            elif isinstance(stmt, ast.Raise):
+                for child in ast.iter_child_nodes(stmt):
+                    if isinstance(child, ast.expr):
+                        eval_expr(child, scope, cur, in_tc=in_tc)
+                return cur, False
+            elif isinstance(stmt, (ast.Break, ast.Continue)):
+                return cur, False
+            elif isinstance(stmt, ast.Expr):
+                eval_expr(stmt.value, scope, cur, in_tc=in_tc)
+            elif isinstance(stmt, ast.Assert):
+                eval_expr(stmt.test, scope, cur, in_tc=in_tc)
+                if stmt.msg is not None:
+                    eval_expr(stmt.msg, scope, cur, in_tc=in_tc)
+        return cur, True
+
+    top_defined: List[ast.AST] = []
+    top_exit, _ = walk_block(tree.body, mod_scope, {}, top_defined, in_tc=False)
+    for fn in top_defined:
+        if id(fn) not in called_fns:
+            run_function(fn, dict(top_exit))
+    return frozenset(nid for nid, flags in seen_stub.items() if flags == {True})
 
 
 def _has_joined_str(root: ast.AST) -> bool:

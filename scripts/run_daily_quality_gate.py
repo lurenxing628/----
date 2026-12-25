@@ -2,7 +2,7 @@
 """Run the fast local development gate.
 
 This script is intentionally smaller than scripts/run_quality_gate.py:
-- Runs the 7 fast static ratchets concurrently via ThreadPoolExecutor (~10s wall clock).
+- Runs the fast static ratchets (`DAILY_FAST_RATCHET_CHECK_IDS`) concurrently via ThreadPoolExecutor (~10s wall clock).
 - Keeps slow scans (scan_dead_code_islands, scan_import_cycles --all-scopes) in run_quality_gate.py.
 - Uses `tools/run_solver_go_gate.py --mode daily` when Go files change.
 - Runs the two smoke checks in one process and parallelizes impact tests with pytest-xdist.
@@ -62,7 +62,7 @@ def _xdist_available() -> bool:
 
 
 def build_fast_static_commands(scope: DailyGateScope, specs: Sequence[GateCheckSpec]) -> List[Tuple[str, List[str]]]:
-    """构造可并发执行的快静态检查批（staged artifacts + ruff + 5 快棘轮 + debt ledger sync）。"""
+    """构造可并发执行的快静态检查批（staged artifacts + ruff + 快棘轮集合 + debt ledger sync）。"""
     ruff_plan = scope.ruff_plan
     commands: List[Tuple[str, List[str]]] = [
         (

@@ -117,11 +117,11 @@ def resolve_export(ref, kind):
     return document, read_binding
 
 
-def admit_retained_context(namespace, ref, write_token, *, expired_message=EXPIRED_MESSAGE) -> AdmittedPreviewToken:
+def admit_retained_context(namespace, ref, write_token) -> AdmittedPreviewToken:
     """Step 0 retained-context admission: resolve once and validate write_token before prefetch or write lock."""
-    document, content = resolve_context(namespace, ref, "stale_write", expired_message=expired_message)
+    document, content = resolve_context(namespace, ref, "stale_write")
     validate_preview_confirmation(write_token, ref)
-    return AdmittedPreviewToken(namespace, ref, (document, content), expired_message)
+    return AdmittedPreviewToken(namespace, ref, (document, content), EXPIRED_MESSAGE)
 
 
 def issue_preview(kind, preview):

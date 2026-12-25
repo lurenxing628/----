@@ -90,7 +90,7 @@ def batch_selection():
         nonlocal snapshot
         snapshot = bind_read_snapshot(snapshot_scope(query), fingerprint, query["snapshot_ref"], as_of=reader.as_of)
 
-    data, _ = reader.read_selection(query, bind=bind)
+    data = reader.read_selection(query, bind=bind)
     return query_success(data, snapshot)
 
 
@@ -297,7 +297,7 @@ def batch_facets():
         nonlocal snapshot
         snapshot = bind_read_snapshot(snapshot_scope(query), fingerprint, query["snapshot_ref"], as_of=reader.as_of)
 
-    data, _ = reader.read_facets(facet_query, body["field"], bind=bind)
+    data = reader.read_facets(facet_query, body["field"], bind=bind)
     return query_success(data, snapshot)
 
 

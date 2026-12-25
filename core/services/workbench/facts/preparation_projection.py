@@ -338,10 +338,10 @@ def preparation_summary(rows, *, available=True):
     }
 
 
-def preparation_demand(rows, *, available=True):
+def preparation_demand(rows):
     """The work still to arrange over ``rows``: the required standard work (whole microseconds) of their pending
     internal operations (``_pending``), as ``preparation_summary`` reports it."""
-    return _demand(_pending(_internal(rows)), available=available)
+    return _demand(_pending(_internal(rows)), available=True)
 
 
 def preparation_delta(selected, previous):

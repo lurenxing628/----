@@ -5,9 +5,9 @@ from dataclasses import replace
 from typing import Any, Dict
 
 from core.models.enums import OperationEffortBasis, RunCandidateStrategyRole
+from core.models.scheduler_public_errors import summarize_unscheduled_reasons
 from core.models.workbench_run_compute import PreparedRunResult
 from core.models.workbench_run_receipt import PersistedReceipt
-from core.services.workbench.facts.candidate_projection import unplanned_reason_summary
 from core.services.workbench.facts.decision_read_model import build_decision_read_models
 from core.services.workbench.facts.retention import retention_reason
 from core.services.workbench.facts.run_impacts import RunOperationChanges, build_published_run_impact_rows
@@ -184,9 +184,9 @@ def prepare_run_result(computation, *, run, capture, admission, facts, dispositi
             input_key = id(card_input)
             if input_key not in hard_reasons_by_input:
                 hard_reasons_by_input[input_key] = diagnose_skipped_window_hard_reasons(card_input)
-            unplanned_summary = unplanned_reason_summary(
-                candidate["artifact"],
-                disposition,
+            unplanned_summary = summarize_unscheduled_reasons(
+                candidate["artifact"]["summary"]["failure_details"],
+                disposition.values(),
                 missing_resource_policy=card_input.settings["missing_resource_policy"],
                 scheduled_op_ids=payload.scheduled_op_ids,
                 closed_out_op_ids=card_input.closed_out_op_ids,

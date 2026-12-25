@@ -44,16 +44,15 @@ def _failure_message(message):
     return COMPUTATION_FAILED
 
 
-def job_clocks(row):
+def validate_job_clocks(row) -> None:
     try:
         accepted = local_datetime(row["accepted_at"])
         started = local_datetime(row["started_at"]) if row["started_at"] is not None else None
         finished = local_datetime(row["finished_at"]) if row["finished_at"] is not None else None
-        if (started is not None and started < accepted) or (finished is not None and finished < (started or accepted)):
-            inconsistent()
-    except (ValueError, TypeError):
+    except ValueError:
         inconsistent()
-    return started, finished
+    if (started is not None and started < accepted) or (finished is not None and finished < (started or accepted)):
+        inconsistent()
 
 
 def _stored_error(row, result):

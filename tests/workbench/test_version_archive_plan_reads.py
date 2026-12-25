@@ -12,14 +12,15 @@ import pytest
 from core.models.duration import HOUR_US
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_dashboard import DashboardAnalysisQuery
-from core.services.workbench.dashboard.analysis import read_dashboard_analysis
-from core.services.workbench.dashboard.facts import DashboardFacts
+from core.services.workbench.dashboard.analysis_projection import project_dashboard_analysis_from_chassis
+from core.services.workbench.dashboard.chassis import BASE_SOURCE_KEYS, build_plan_chassis, capture_plan_chassis_facts
 from core.services.workbench.dashboard.service import WorkbenchDashboardService
 from core.services.workbench.execution.field_report_files_codec import decode_reports
 from core.services.workbench.facts.candidate_read_source import read_candidate_source
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.decision_baseline import read_decision_baseline
 from core.services.workbench.facts.production_capture import ProductionFactsCapture
+from core.services.workbench.facts.source_revisions import read_source_revisions
 from core.services.workbench.run.decision import load_run_decision
 from core.services.workbench.run.decision_source import admit_decision_query
 from core.services.workbench.run.decision_workspace import load_reference_workspace
@@ -226,11 +227,15 @@ def test_dashboard_and_field_isolate_v1_archive_from_active_chassis(tmp_path):
         # 值班台回看 V1 保留旧 B1 归档头；待排池按在用底盘看到新 B1
         reader = WorkbenchDashboardService(case.conn)
         with reader.read_snapshot():
-            facts = DashboardFacts(case.conn, NOW).load(include_execution=False, include_downtime_revisions=False)
+            base_revs = read_source_revisions(case.conn, BASE_SOURCE_KEYS)
+            facts = capture_plan_chassis_facts(case.conn)
+        chassis = build_plan_chassis(facts, base_revs)
         delivery_heads = {r["batch_id"]: (r["batch_ref"], r["part_label"], r["due_date"]) for r in facts.delivery_items}
         assert delivery_heads["B1"] == (case.v1_refs["B1"], "一号件", "2026-09-20")
         assert [row["ref"] for row in facts.pending_batches()] == [new_b1_ref]
-        timeline, *_ = read_dashboard_analysis(case.conn, query=DashboardAnalysisQuery("timeline", size=100), as_of=NOW)
+        timeline = project_dashboard_analysis_from_chassis(
+            chassis, query=DashboardAnalysisQuery("timeline", size=100), as_of=NOW
+        )
         assert {t["batch_ref"] for t in timeline["tasks"]} == {case.v1_refs["B1"], case.v1_refs["B2"]}
 
         # 现场待报队列与模板仅包含仍在用的 B2；报工已删 B1 被 404 拦下

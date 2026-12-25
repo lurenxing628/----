@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any, Tuple
 
 from core.errors import ValidationError
-from core.shared.field_labels import display_field_label
+from core.shared.field_labels import user_field_label
 from core.shared.strict_parse import parse_required_float, parse_required_int
 
 from .schedule_config_runtime_fields import RuntimeConfigFieldSpec, get_field_spec
@@ -15,14 +15,14 @@ _NO_TEXTS = {"no", "n", "false", "0", "off"}
 def _required_text(raw_value: Any, *, field_name: str) -> str:
     text = "" if raw_value is None else str(raw_value).strip().lower()
     if text == "":
-        raise ValidationError(f"“{display_field_label(field_name, fallback='配置项')}”不能为空", field=field_name)
+        raise ValidationError(f"“{user_field_label(field_name)}”不能为空", field=field_name)
     return text
 
 
 def _coerce_choice(raw_value: Any, *, field_name: str, choices: Tuple[str, ...]) -> str:
     text = _required_text(raw_value, field_name=field_name)
     if text not in choices:
-        label = display_field_label(field_name, fallback="配置项")
+        label = user_field_label(field_name)
         raise ValidationError(f"“{label}”填写不正确：{raw_value}（可填写：{' / '.join(choices)}）", field=field_name)
     return text
 
@@ -33,7 +33,7 @@ def _coerce_yes_no(raw_value: Any, *, field_name: str) -> str:
         return "yes"
     if text in _NO_TEXTS:
         return "no"
-    label = display_field_label(field_name, fallback="配置项")
+    label = user_field_label(field_name)
     raise ValidationError(f"“{label}”填写不正确：{raw_value}（请填写：是 / 否）", field=field_name)
 
 
@@ -56,7 +56,7 @@ def coerce_config_field(key: str, value: Any, *, missing: bool, field_label: str
     """Strictly coerce one stored configuration value; a missing, blank or invalid value is an error."""
     spec = get_field_spec(key)
     if missing:
-        raise ValidationError(f"缺少“{display_field_label(spec.key, fallback='配置项')}”配置", field=spec.key)
+        raise ValidationError(f"缺少“{user_field_label(spec.key)}”配置", field=spec.key)
     if spec.field_type == "enum":
         return _coerce_choice(value, field_name=spec.key, choices=spec.choices)
     if spec.field_type == "yes_no":

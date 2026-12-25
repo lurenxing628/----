@@ -1,4 +1,592 @@
-/* Plan and actual Gantt views: layout only; business spans remain untouched. */
+@media print {
+  .plan-workspace .wb-gantt-graph-lines {
+    width: calc(100% - var(--plan-label)) !important;
+  }
+}
+.plana.plan-workspace {
+  padding: 0;
+  max-width: none;
+  width: 100%;
+  min-width: 0;
+  color: var(--ui-text);
+  font: var(--font-size-2) / 1.55 var(--font-family);
+  font-variant-numeric: tabular-nums;
+}
+.plan-workspace * {
+  box-sizing: border-box;
+  letter-spacing: 0;
+}
+.plan-workspace h2,
+.plan-workspace h3,
+.plan-workspace p {
+  margin: 0;
+}
+.plan-workspace h2 {
+  font-size: var(--font-size-4);
+  line-height: 24px;
+  font-weight: 600;
+}
+.plan-workspace h3 {
+  font-size: var(--font-size-3);
+  line-height: 22px;
+  font-weight: 600;
+}
+.plan-workspace button,
+.plan-workspace input {
+  font-family: inherit;
+}
+.plan-workspace :focus-visible {
+  outline: 2px solid var(--ui-primary);
+  outline-offset: 2px;
+}
+.plan-workspace .plan-muted {
+  color: var(--ui-info-muted);
+  font-size: var(--font-size-1);
+}
+.plan-workspace .plan-danger {
+  color: var(--ui-danger-text);
+}
+.plan-toolbar,
+.plan-footer,
+.plan-pager {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+}
+.plan-toolbar {
+  padding: var(--space-2) var(--space-3);
+  background: var(--ui-surface-muted);
+  border-bottom: 1px solid var(--ui-border);
+}
+.plan-workspace .plan-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-left: auto;
+}
+.plan-workspace .plan-up svg {
+  transform: rotate(180deg);
+}
+.plan-state {
+  display: inline-flex;
+  align-items: center;
+  white-space: normal;
+  padding: 2px 6px;
+  font-size: var(--font-size-1);
+  border-radius: var(--wb-radius-control);
+  background: var(--ui-info-bg);
+  color: var(--ui-info-text);
+}
+.plan-state.official {
+  color: var(--ui-success-text);
+  background: var(--ui-success-bg);
+}
+.plan-catalog {
+  margin-bottom: var(--space-4);
+  border-block: 1px solid var(--ui-border);
+}
+.plan-catalog-scroll {
+  max-height: 180px;
+  overflow: auto;
+}
+.plan-workspace table {
+  width: 100%;
+  border-collapse: collapse;
+  font: inherit;
+  text-align: left;
+}
+.plan-workspace th {
+  background: var(--ui-surface-muted);
+  color: var(--ui-info-muted);
+  font-weight: 500;
+}
+.plan-workspace th,
+.plan-workspace td {
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--ui-border);
+  overflow-wrap: anywhere;
+}
+.plan-catalog td:first-child {
+  width: 34%;
+}
+.plan-catalog label {
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
+  cursor: pointer;
+}
+.plan-pager {
+  min-height: 40px;
+  padding: 5px var(--space-3);
+  background: var(--ui-card-bg);
+}
+.plan-check {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.plan-workspace .plan-search {
+  position: relative;
+  display: block;
+  width: 220px;
+  min-width: 140px;
+  max-width: 100%;
+  height: var(--wb-control-height);
+}
+.plan-workspace .plan-search .ic {
+  position: absolute;
+  left: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  color: var(--ui-info-muted);
+}
+.plan-workspace .plan-search input {
+  width: 100%;
+  min-width: 0;
+}
+.plan-range {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: 10px 0;
+}
+.plan-range .field {
+  margin: 0;
+  width: 210px;
+  max-width: 100%;
+}
+.plan-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--wb-detail-w);
+  gap: var(--wb-detail-gap);
+  align-items: start;
+}
+.plan-main > div,
+.plan-inspector {
+  min-width: 0;
+}
+.plan-board-frame {
+  border: 1px solid var(--ui-border);
+  background: var(--ui-card-bg);
+  overflow: hidden;
+}
+.plan-board {
+  overflow: auto;
+  height: auto;
+  max-height: 440px;
+  min-height: 160px;
+  position: relative;
+  overscroll-behavior: contain;
+}
+.plan-board-inner {
+  position: relative;
+  min-height: 100%;
+}
+.plan-axis {
+  position: sticky;
+  top: 0;
+  height: 52px;
+  z-index: var(--wb-z-gantt-axis);
+  display: flex;
+  background: var(--ui-surface-muted);
+  border-bottom: 1px solid var(--ui-border);
+}
+.plan-corner {
+  position: sticky;
+  left: 0;
+  z-index: var(--wb-z-gantt-corner);
+  width: var(--plan-label);
+  min-width: var(--plan-label);
+  height: 52px;
+  background: var(--ui-surface-muted);
+  border-right: 1px solid var(--ui-border);
+  padding: 7px var(--space-3);
+}
+.plan-corner small {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.plan-workspace .plan-corner-count {
+  display: block;
+}
+.plan-ticks {
+  position: relative;
+  overflow: hidden;
+  flex: none;
+}
+.plan-lane {
+  position: absolute;
+  left: 0;
+  display: flex;
+  border-bottom: 1px solid var(--ui-border);
+}
+.plan-resource {
+  position: sticky;
+  left: 0;
+  z-index: var(--wb-z-gantt-frozen);
+  width: var(--plan-label);
+  min-width: var(--plan-label);
+  height: 100%;
+  border-right: 1px solid var(--ui-border);
+  padding: 3px var(--space-3);
+  background: var(--ui-surface-muted);
+  overflow: hidden;
+}
+.plan-resource strong {
+  display: block;
+  font-weight: 500;
+  line-height: 18px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.plan-resource small {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: var(--font-size-1);
+  line-height: 16px;
+  color: var(--ui-info-muted);
+}
+@media screen {
+  .plan-resource small.plan-resource-summary,
+  .plan-resource .plan-resource-meta:has(.plan-resource-code) {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 4px;
+    font-variant-numeric: tabular-nums;
+  }
+  .plan-resource-code {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .plan-resource-summary b {
+    color: var(--ui-text);
+    font-weight: 600;
+  }
+}
+.plan-lane.baseline .plan-resource {
+  padding-block: 3px;
+}
+.plan-track {
+  position: relative;
+  height: 100%;
+  overflow: hidden;
+  flex: none;
+}
+.plan-gridline {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-left: 1px solid var(--ui-border);
+  pointer-events: none;
+}
+.plan-workspace .plan-bar {
+  position: absolute;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--wb-gantt-primary-ink);
+  cursor: pointer;
+  overflow: hidden;
+}
+.plan-track > .plan-bar {
+  pointer-events: none;
+}
+.plan-bar-face {
+  position: absolute;
+  inset: 0;
+  border: 1px solid var(--wb-gantt-primary-edge);
+  background: var(--wb-gantt-primary-fill);
+  border-radius: var(--wb-gantt-radius-bar);
+  padding: 2px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  text-align: left;
+  pointer-events: none;
+}
+.plan-bar strong {
+  flex: none;
+  font-size: var(--font-size-1);
+  line-height: 18px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.plan-bar small {
+  flex: none;
+  font-size: var(--font-size-1);
+  line-height: 15px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.plan-bar-face:has(.wb-gantt-on-time) small {
+  padding-right: 10px;
+}
+.plan-workspace .plan-bar.critical {
+  color: var(--wb-gantt-critical-ink);
+}
+.plan-bar.critical .plan-bar-face {
+  background: var(--wb-gantt-critical-fill);
+  border-color: var(--wb-gantt-critical-edge);
+}
+.plan-bar.conflict .plan-bar-face {
+  border-style: dashed;
+}
+.plan-bar.conflict .plan-bar-face::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--wb-gantt-overlap-stripe);
+  opacity: 0.25;
+}
+.plan-bar.conflict .plan-bar-face > strong,
+.plan-bar.conflict .plan-bar-face > small {
+  position: relative;
+}
+.plan-workspace .plan-bar:focus-visible {
+  outline: 2px solid var(--ui-text);
+  outline-offset: 1px;
+}
+.plan-bar.before .plan-bar-face {
+  background: var(--wb-gantt-plan-fill);
+  border: 1px dashed var(--wb-gantt-plan-edge);
+  padding: 0;
+}
+.plan-row-canvas {
+  position: absolute;
+  top: 0;
+  height: 100%;
+}
+.plan-row-canvas:focus-visible {
+  outline-offset: -2px;
+}
+.plan-global {
+  padding: var(--space-2) var(--space-3);
+  background: var(--ui-card-bg);
+  border-bottom: 1px solid var(--ui-border);
+}
+.plan-global-labels {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: var(--font-size-1);
+  color: var(--ui-info-muted);
+}
+.plan-global canvas {
+  display: block;
+  width: 100%;
+  height: 26px;
+  cursor: crosshair;
+}
+.plan-global input {
+  width: 100%;
+}
+.plan-footer {
+  padding: var(--space-2) var(--space-3);
+  border-top: 1px solid var(--ui-border);
+  font-size: var(--font-size-1);
+  color: var(--ui-info-muted);
+}
+.plan-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+.plan-swatch {
+  display: inline-block;
+  width: 20px;
+  height: 9px;
+  background: var(--wb-gantt-primary-fill);
+  border: 1px solid var(--wb-gantt-primary-edge);
+}
+.plan-swatch.critical {
+  background: var(--wb-gantt-critical-fill);
+  border-color: var(--wb-gantt-critical-edge);
+}
+.plan-swatch.conflict {
+  background: var(--wb-gantt-overlap-stripe), var(--wb-gantt-primary-fill);
+  border-style: dashed;
+}
+.plan-swatch.before {
+  height: 6px;
+  background: var(--wb-gantt-plan-fill);
+  border: 1px dashed var(--wb-gantt-plan-edge);
+}
+.plan-inspector {
+  position: sticky;
+  top: 16px;
+  background: var(--ui-card-bg);
+  padding: 14px;
+  border-left: 1px solid var(--ui-border);
+  max-height: calc(100vh - var(--wb-header-height) - 32px);
+  overflow: auto;
+}
+.plan-facts {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr);
+  gap: 7px var(--space-2);
+  margin: var(--space-3) 0;
+}
+.plan-facts dt {
+  color: var(--ui-info-muted);
+}
+.plan-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.plan-workspace .plan-wrap {
+  overflow-wrap: anywhere;
+}
+.plan-workspace .plan-inspector-kind {
+  margin-top: var(--space-2);
+  font-size: var(--font-size-2);
+  line-height: 18px;
+}
+.plan-workspace .plan-inspector-title {
+  margin-top: var(--space-1);
+  font-size: var(--font-size-3);
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+.plan-workspace .plan-inspector :is(.plan-wrap, time, dd) {
+  font-size: var(--font-size-3);
+  line-height: 20px;
+  font-variant-numeric: tabular-nums;
+}
+.plan-inspector-title + .plan-wrap {
+  padding-bottom: var(--space-2);
+  border-bottom: 1px solid var(--wb-hairline);
+}
+.plan-workspace .plan-inspector .gantt-route {
+  margin-top: var(--space-3);
+}
+.plan-inspector section + section {
+  margin-top: var(--space-4);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--ui-border);
+}
+.plan-workspace .plan-projections + .plan-projections {
+  border-top: 0;
+}
+.plan-projection-table {
+  overflow: auto;
+  max-height: 270px;
+}
+.plan-projections .plan-segment {
+  border: 0;
+  padding: var(--space-1) 0;
+  gap: var(--space-3);
+}
+.plan-projections .plan-segment button {
+  border-radius: 0;
+  padding: 5px 0;
+  min-width: 70px;
+  height: var(--wb-control-height);
+}
+.plan-projections .plan-segment button[aria-pressed="true"] {
+  background: transparent;
+  border-color: transparent transparent var(--ui-primary);
+}
+.plan-meter {
+  display: block;
+  width: 100%;
+  height: 4px;
+  background: var(--ui-border);
+  margin-top: var(--space-1);
+}
+.plan-meter i {
+  display: block;
+  height: 100%;
+  background: var(--wb-gantt-primary-progress);
+}
+.plan-empty {
+  padding: 30px var(--space-4);
+  text-align: center;
+  color: var(--ui-info-muted);
+}
+.plan-note {
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--font-size-1);
+  overflow-wrap: anywhere;
+  background: var(--ui-surface-muted);
+}
+.plan-tooltip {
+  position: fixed;
+  z-index: var(--wb-z-popup);
+  pointer-events: none;
+  max-width: 320px;
+  padding: 9px var(--space-3);
+  background: var(--ui-card-bg);
+  color: var(--ui-text);
+  border: 1px solid var(--ui-border);
+  border-radius: var(--wb-radius-overlay);
+  box-shadow: var(--ui-shadow-md);
+  white-space: pre-line;
+  font-size: var(--font-size-1);
+  overflow-wrap: anywhere;
+}
+.plan-export-summary {
+  white-space: normal;
+  padding: var(--space-4);
+}
+.plan-export-summary p + p {
+  margin-top: var(--space-2);
+}
+.plan-workspace .plan-main[data-detail-stacked="true"] {
+  grid-template-columns: minmax(0, 1fr);
+}
+.plan-main[data-detail-stacked="true"] > .plan-inspector {
+  position: static;
+  max-height: min(55vh, 420px);
+}
+.plan-main[data-detail-stacked="true"] .plan-actions {
+  margin-left: 0;
+}
+@media (max-width: 620px) {
+  .plan-catalog table {
+    min-width: 570px;
+  }
+  .plan-range .field {
+    width: 100%;
+  }
+  .plan-global-labels {
+    flex-wrap: wrap;
+  }
+  .plan-projection-table table {
+    min-width: 620px;
+  }
+}
+.plan-workspace .plan-bar[data-gantt-critical] .plan-bar-face {
+  border-color: var(--wb-gantt-gold);
+  box-shadow: inset 0 3px 0 var(--wb-gantt-gold);
+}
+.plan-workspace .plan-bar[data-gantt-related]:not([data-gantt-critical]):not([aria-pressed="true"]) .plan-bar-face {
+  border-color: var(--wb-gantt-gold);
+  box-shadow: inset 0 0 0 0.5px var(--wb-gantt-gold);
+}
+.plan-workspace .plan-bar[aria-pressed="true"] .plan-bar-face {
+  box-shadow: inset 0 0 0 2px var(--ui-choice-icon);
+}
+.plan-workspace .plan-bar[data-gantt-critical][aria-pressed="true"] .plan-bar-face {
+  box-shadow:
+    inset 0 3px 0 var(--wb-gantt-gold),
+    inset 0 0 0 2px var(--ui-choice-icon);
+}
 body.aps-workbench .plan-view-tabs {
   margin-bottom: 0;
   padding: 0 var(--wb-section-padding);
@@ -77,14 +665,8 @@ body.aps-workbench .plan-workspace .plan-scope {
 .plan-workspace .plan-read-state {
   border-top: 1px solid var(--ui-border);
 }
-/* border overrides for .plan-scope>.wb-metrics live in 20-controls.css per the style contract. */
 body.aps-workbench .plan-scope > .wb-metrics {
   margin: 0;
-  background: var(--ui-surface-muted);
-}
-.plan-workspace .plan-heading {
-  margin-bottom: var(--space-1);
-  gap: var(--space-2) var(--space-2);
 }
 .plan-workspace .plan-catalog {
   margin-bottom: var(--space-3);
@@ -218,31 +800,14 @@ body.aps-workbench .plan-workspace .plan-global input[type="range"] {
   max-height: max(240px, calc(100vh - 440px));
   min-height: 0;
 }
-.aps-workbench .fg-live .fg-mark.fg-act,
-.aps-workbench .fg-live .fg-mark.fg-plan {
-  background: transparent;
-  border: 0;
-  box-shadow: none;
-  overflow: visible;
+body.aps-workbench .plan-workspace .wb-metric {
+  --wb-metric-size: 18px;
+  --wb-metric-height: 24px;
+  min-height: 56px;
+  padding: var(--space-1) 10px;
 }
-.aps-workbench .fg-live .fg-mark > .fg-mark-face {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  padding: 0;
-  overflow: hidden;
-  pointer-events: none;
-  border-radius: var(--wb-gantt-radius-bar);
-}
-.aps-workbench .fg-live .fg-mark.fg-act > .fg-mark-face {
-  background: var(--wb-gantt-primary-fill);
-  box-shadow: inset 0 0 0 1px var(--wb-gantt-primary-edge);
-}
-.aps-workbench .fg-live .fg-mark.fg-plan > .fg-mark-face {
-  background: transparent;
-  border: 1px dashed var(--wb-gantt-plan-edge);
-}
-.aps-workbench .fg-live .fg-mark:focus-visible {
-  outline: 2px solid var(--ui-text);
-  outline-offset: 1px;
+body.aps-workbench .plan-scope > .wb-metrics {
+  border-inline: 0;
+  border-bottom: 0;
+  border-radius: 0;
 }

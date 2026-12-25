@@ -36,9 +36,6 @@ class OperationLogger:
     ) -> bool:
         auto_commit = False
         try:
-            # 注意：不要在外层事务（TransactionManager）中隐式 commit()，否则会破坏原子性。
-            # 这里通过 transaction 上下文标记来判断是否应自动提交。
-            # 另外：若调用方已处于 sqlite 事务中（conn.in_transaction=True），也不能“顺手 commit”，避免误提交调用方未提交写入。
             pre_in_tx = bool(self.conn.in_transaction)
             auto_commit = (not pre_in_tx) and (not in_transaction_context(self.conn))
             self.conn.execute(

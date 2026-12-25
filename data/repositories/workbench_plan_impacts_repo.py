@@ -196,8 +196,6 @@ class WorkbenchPlanImpactsRepository:
         target_ref: str,
         reference_kind: str,
         reference_ref: str,
-        filters: Optional[Mapping[str, Any]] = None,
-        exclude_reference_only: bool = False,
     ) -> Dict[str, int]:
         """Single-pass five-tier color counts for one compared pair without decoding per-batch JSON details."""
         where_sql, params = _where_sql(
@@ -205,8 +203,8 @@ class WorkbenchPlanImpactsRepository:
             target_ref=target_ref,
             reference_kind=reference_kind,
             reference_ref=reference_ref,
-            filters=filters,
-            exclude_reference_only=exclude_reference_only,
+            filters=None,
+            exclude_reference_only=False,
         )
         return self._color_tier_summary_where(where_sql, params)
 
@@ -220,7 +218,6 @@ class WorkbenchPlanImpactsRepository:
         filters: Mapping[str, Any],
         offset: int,
         limit: int,
-        exclude_reference_only: bool = False,
     ) -> Tuple[List[Dict[str, Any]], int, Dict[str, int]]:
         base_where_sql, base_params = _where_sql(
             target_kind=target_kind,
@@ -228,7 +225,7 @@ class WorkbenchPlanImpactsRepository:
             reference_kind=reference_kind,
             reference_ref=reference_ref,
             filters=filters,
-            exclude_reference_only=exclude_reference_only,
+            exclude_reference_only=True,
         )
         impact_summary = self._color_tier_summary_where(base_where_sql, base_params)
         color_tier = filters["color_tier"]

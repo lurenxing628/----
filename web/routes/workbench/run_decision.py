@@ -200,10 +200,9 @@ def _response_bytes(data_bytes: bytes, snapshot):
 def _base_query_key(
     base: Mapping[str, str],
     *,
-    default_comparison_mode: Optional[str] = None,
-    defaults: Optional[Tuple[Optional[str], ...]] = None,
+    defaults: Optional[Tuple[Optional[str], ...]],
 ) -> Tuple[Optional[str], ...]:
-    raw_mode = base.get("comparison_mode", default_comparison_mode)
+    raw_mode = base.get("comparison_mode")
     reference_ref = base.get("reference_candidate_ref")
     selected_ref = base.get("selected_candidate_ref")
     range_start = base.get("range_start")
@@ -233,8 +232,6 @@ def _extract_run_defaults(
     base_query: Mapping[str, str],
     scope: Mapping[str, Any],
     data: Mapping[str, Any],
-    *,
-    default_comparison_mode: Optional[str] = None,
 ) -> Optional[Tuple[Optional[str], ...]]:
     if base_query.get("range_start") is not None or base_query.get("range_end") is not None:
         return None
@@ -255,7 +252,7 @@ def _extract_run_defaults(
             default_candidates_ref = default_selected
         return (default_mode, default_selected, default_candidates_ref, scope["range_start"], scope["range_end"])
     if (
-        base_query.get("comparison_mode", default_comparison_mode) is None
+        base_query.get("comparison_mode") is None
         and base_query.get("selected_candidate_ref") is None
         and base_query.get("reference_candidate_ref") is None
     ):
@@ -272,7 +269,7 @@ def _decision_cache_key(
     projection_id: str,
     version_key: Hashable,
     base_key: Tuple[Optional[str], ...],
-    extra_key: Hashable = None,
+    extra_key: Hashable,
 ) -> Tuple[Any, ...]:
     return ("decision", projection_id, version_key, base_key, extra_key)
 
@@ -333,9 +330,8 @@ def _cached_decision_read(
     run_loader: Callable[..., DecisionLoad],
     parse_extra: Optional[Callable[[AdmittedDecisionQuery], Tuple[Hashable, Any]]] = None,
     known_view: Callable[[AdmittedDecisionQuery, Any], Tuple[Dict[str, Any], Optional[Mapping[str, Any]]]],
-    default_comparison_mode: Optional[str] = None,
 ):
-    admitted_query = _admit_base_query(base_query, default_comparison_mode=default_comparison_mode)
+    admitted_query = _admit_base_query(base_query)
     extra_key, parsed = (None, None) if parse_extra is None else parse_extra(admitted_query)
     binding = None if token is None else resolve_read_snapshot(token)
     as_of_text = "" if token is not None else current_snapshot_time().isoformat(timespec="seconds")
@@ -352,11 +348,7 @@ def _cached_decision_read(
 
     cache = get_read_cache(current_app)
     defaults = cache.get_run_defaults(probe_version)
-    base_key = _base_query_key(
-        base_query,
-        default_comparison_mode=default_comparison_mode,
-        defaults=defaults,
-    )
+    base_key = _base_query_key(base_query, defaults=defaults)
     probe_key = _decision_cache_key(projection_id, probe_version, base_key, extra_key)
     admit_binding: Optional[Callable[[Tuple[str, Tuple[str, bytes]]], Optional[Dict[str, Any]]]] = None
     if token is not None:
@@ -388,9 +380,7 @@ def _cached_decision_read(
     ) -> Tuple[Any, str, Tuple[str, bytes], Optional[Tuple[Optional[str], ...]]]:
         view, (scope, scope_text, state_fp) = loaded
         data = view.project()
-        observed_defaults = _extract_run_defaults(
-            base_query, scope, data, default_comparison_mode=default_comparison_mode
-        )
+        observed_defaults = _extract_run_defaults(base_query, scope, data)
         return data, scope_text, state_fp, observed_defaults
 
     def encode(
@@ -405,11 +395,7 @@ def _cached_decision_read(
         )
         store_key: Optional[Tuple[Any, ...]] = None
         if observed_defaults is not None and defaults is None:
-            canonical_base_key = _base_query_key(
-                base_query,
-                default_comparison_mode=default_comparison_mode,
-                defaults=observed_defaults,
-            )
+            canonical_base_key = _base_query_key(base_query, defaults=observed_defaults)
             store_key = _decision_cache_key(projection_id, probe_version, canonical_base_key, extra_key)
         return CachedValue.encoded_bytes(
             cached_entry,

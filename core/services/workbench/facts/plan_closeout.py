@@ -274,11 +274,11 @@ def closed_out_disposition_ids(
     operations: Iterable[Mapping[str, Any]],
     context_verdicts: ExternalContextVerdicts,
     batches_by_id: Mapping[str, Mapping[str, Any]],
-) -> Tuple[FrozenSet[str], FrozenSet[int]]:
+) -> FrozenSet[int]:
     """``rows`` 是排产准入/回执保存的工序处置行（每行含 ``op_id``、``batch_id``、``operation_ref``、``execution``），
     ``window_start`` 是这次排产已准入的起日 00:00（``AdmittedRunInput.dates.start``），``context_verdicts`` 是这份存档的
     外协记录结论（``GenerationFacts.context_verdicts``）；返回在 ``window_start`` 已整批结案且无合并外协周期分裂的
-    ``(closed_out_batch_ids, closed_out_op_ids)``。"""
+    ``closed_out_op_ids``。"""
     by_batch: Dict[str, List[Mapping[str, Any]]] = defaultdict(list)
     for row in rows:
         by_batch[row["batch_id"]].append(row)
@@ -298,7 +298,7 @@ def closed_out_disposition_ids(
         )
     )
     if not candidate_batches:
-        return frozenset(), frozenset()
+        return frozenset()
     operation_refs = {
         row["op_id"]: row["operation_ref"] for batch_id in candidate_batches for row in by_batch[batch_id]
     }
@@ -317,8 +317,7 @@ def closed_out_disposition_ids(
         )
     }
     closed_batches = candidate_batches - split_batches
-    closed_ops = frozenset(row["op_id"] for batch_id in closed_batches for row in by_batch[batch_id])
-    return closed_batches, closed_ops
+    return frozenset(row["op_id"] for batch_id in closed_batches for row in by_batch[batch_id])
 
 
 def active_official_op_ids(chassis: ActiveChassis, closed_out: AbstractSet[str]) -> FrozenSet[int]:

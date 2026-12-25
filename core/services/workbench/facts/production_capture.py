@@ -155,15 +155,13 @@ def resolve_active_scope(
     conn,
     *,
     batch_refs: Iterable[str] = (),
-    extra_batch_ids: Iterable[str] = (),
 ) -> CaptureScope:
-    """在调用方的读快照里点查活跃闭包：最新正式计划头（只查这一次）；``batch_refs`` 的有效批次、这一版批次头里身份仍
-    有效的批次（含整批待料、没有排程行的批次）与 ``extra_batch_ids``。"""
+    """在调用方的读快照里点查活跃闭包：最新正式计划头（只查这一次）；``batch_refs`` 的有效批次与这一版批次头里
+    身份仍有效的批次（含整批待料、没有排程行的批次）。"""
     return scope_at_version(
         conn,
         WorkbenchActiveScopeRepository(conn).latest_official_head(),
         batch_refs=batch_refs,
-        extra_batch_ids=extra_batch_ids,
     )
 
 

@@ -15,14 +15,14 @@ from typing import Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tup
 
 from .ast_nodes import COMPREHENSION_NODES, FUNCTION_NODES, lambda_label, subscript_index
 from .binder import FieldSpec, Signature, signature_of
-from .imports import CLASS, DEF, EXTERNAL, MODULE, ModuleIndex, ModuleInfo, Symbol
+from .imports import CLASS, DEF, EXTERNAL, MODULE, ModuleIndex, ModuleInfo, Symbol, is_overload_stub
 from .model import FunctionRecord, rel_join
 from .protocols import TRANSPARENT_DECORATORS
 from .scope import CLASS as CLASS_SCOPE
 from .scope import FUNCTION as FUNCTION_SCOPE
 from .scope import MODULE as MODULE_SCOPE
 from .scope import Scope
-from .source_ast import parse_source, runtime_if_branches
+from .source_ast import iter_signature_annotations, parse_source, runtime_if_branches
 from .values import EMPTY, ClassObj, ExternalRef, Func, ModuleRef, Values
 
 BUILTIN_NAMES = frozenset(dir(builtins))
@@ -125,16 +125,6 @@ def _has_property_accessor_decorator(node: ast.AST) -> bool:
     return any(isinstance(dec, ast.Attribute) and dec.attr in ("setter", "deleter") for dec in node.decorator_list)
 
 
-def _is_overload_decorator(node: ast.AST) -> bool:
-    if not isinstance(node, FUNCTION_NODES):
-        return False
-    return any(
-        (isinstance(dec, ast.Name) and dec.id == "overload")
-        or (isinstance(dec, ast.Attribute) and dec.attr == "overload")
-        for dec in node.decorator_list
-    )
-
-
 def _c3_merge(cid: str, bases: Sequence[str], base_mros: Sequence[Sequence[str]]) -> Optional[Tuple[str, ...]]:
     if len(set(bases)) != len(bases):
         return None
@@ -229,19 +219,20 @@ class Program:
         for child in nodes:
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
                 label = lambda_label(child) if isinstance(child, ast.Lambda) else child.name
-                rec_qual = self._record_quals.get((info.rel, child.lineno, label))
-                if rec_qual is not None:
-                    qual = rec_qual
-                elif _is_overload_decorator(child):
+                if is_overload_stub(info, child):
                     qual = f"{info.rel}::{prefix}{label}@overload:{child.lineno}"
                 else:
-                    base_qual = f"{info.rel}::{prefix}{label}"
-                    if base_qual in self._seen_quals and not _has_property_accessor_decorator(child):
-                        qual = f"{base_qual}@{child.lineno}"
-                        if qual in self._seen_quals:
-                            qual = f"{base_qual}@{child.lineno}:{child.col_offset}"
+                    rec_qual = self._record_quals.get((info.rel, child.lineno, label))
+                    if rec_qual is not None:
+                        qual = rec_qual
                     else:
-                        qual = base_qual
+                        base_qual = f"{info.rel}::{prefix}{label}"
+                        if base_qual in self._seen_quals and not _has_property_accessor_decorator(child):
+                            qual = f"{base_qual}@{child.lineno}"
+                            if qual in self._seen_quals:
+                                qual = f"{base_qual}@{child.lineno}:{child.col_offset}"
+                        else:
+                            qual = base_qual
                 self._seen_quals.add(qual)
                 self.functions[id(child)] = FunctionInfo(qual, label, info, child, owner)
                 outer: List[ast.AST] = [
@@ -250,6 +241,8 @@ class Program:
                 ]
                 if not isinstance(child, ast.Lambda):
                     outer.extend(child.decorator_list)
+                    if not info.has_future_annotations:
+                        outer.extend(expr for _arg, expr in iter_signature_annotations(child))
                 self._index_nodes(info, outer, prefix, None)
                 body: List[ast.AST] = [child.body] if isinstance(child, ast.Lambda) else list(child.body)
                 local_prefix = qual.split("::", 1)[1]
@@ -563,6 +556,8 @@ class Program:
                     self._scan_class_body(cls, branch)
 
     def _register_class_def(self, cls: ClassInfo, stmt: Union[ast.FunctionDef, ast.AsyncFunctionDef]) -> None:
+        if is_overload_stub(cls.module, stmt):
+            return
         fn = self.functions[id(stmt)]
         prop_op = self._property_decorator_op(cls, stmt.decorator_list)
         if prop_op is not None:
@@ -693,7 +688,13 @@ class Program:
         members = self._resolve_class_aliases(cls, expr)
         return members[0].function if len(members) == 1 else None
 
-    def is_transparent(self, function: FunctionInfo, decorator: ast.expr) -> bool:
+    def is_transparent(
+        self,
+        function: FunctionInfo,
+        decorator: ast.expr,
+        *,
+        callees: Optional[Values] = None,
+    ) -> bool:
         """装饰后仍按原名、原签名调用（property、staticmethod、lru_cache 等，及同类/跨类 property setter/deleter）。"""
         if (
             function.owner is not None
@@ -702,8 +703,12 @@ class Program:
             and self._property_target(function.owner, decorator.value) is not None
         ):
             return True
+        if callees:
+            return all(isinstance(v, ExternalRef) and v.name in TRANSPARENT_DECORATORS for v in callees)
         outer = function.scope.parent
         assert outer is not None
+        if function.has_enclosing_function and _uses_mutated_module_binding(outer, function.module, decorator):
+            return False
         names = self.decorator_names(outer, function.module, decorator, def_node=function.node)
         return bool(names) and all(name in TRANSPARENT_DECORATORS for name in names)
 
@@ -911,6 +916,17 @@ def _is_abstract_interface_stub(function: FunctionInfo, program: Program, outer:
     return isinstance(target, ast.Name) and target.id == "NotImplementedError"
 
 
+def _uses_mutated_module_binding(scope: Scope, module: ModuleInfo, decorator: ast.expr) -> bool:
+    """判断装饰器表达式是否引用了在模块中可重绑的全局名（禁止嵌套函数凭旧定义快照跳过用户装饰器）。"""
+    target: ast.expr = decorator.func if isinstance(decorator, ast.Call) else decorator
+    while isinstance(target, ast.Attribute):
+        target = target.value
+    if not isinstance(target, ast.Name):
+        return False
+    owner = scope.binding_scope(target.id)
+    return owner is module.scope and target.id in module.mutated_globals
+
+
 def _has_enclosing_function(function: FunctionInfo) -> bool:
     cur = function.scope.parent
     while cur is not None:
@@ -962,16 +978,7 @@ def _collect_free_and_nonlocal(
                 *(v for v in node.args.kw_defaults if v is not None),
             ]
             if eager_annotations:
-                all_args = [
-                    *node.args.posonlyargs,
-                    *node.args.args,
-                    *node.args.kwonlyargs,
-                    node.args.vararg,
-                    node.args.kwarg,
-                ]
-                parts.extend(arg.annotation for arg in all_args if arg is not None and arg.annotation is not None)
-                if node.returns is not None:
-                    parts.append(node.returns)
+                parts.extend(expr for _arg, expr in iter_signature_annotations(node))
             for part in parts:
                 visit(part, cur_scope)
             return

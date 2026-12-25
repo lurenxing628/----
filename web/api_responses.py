@@ -79,11 +79,9 @@ def failure_payload(code, message, status, *, fields=None, conflicts=None, row_n
     return {"ok": False, "committed": False, "error": error}
 
 
-def failure(code, message, status, *, fields=None, conflicts=None, row_number=None, request_ref=None):
+def failure(code, message, status, *, fields=None, request_ref=None):
     return json_response(
-        failure_payload(
-            code, message, status, fields=fields, conflicts=conflicts, row_number=row_number, request_ref=request_ref
-        ),
+        failure_payload(code, message, status, fields=fields, request_ref=request_ref),
         status=status,
     )
 

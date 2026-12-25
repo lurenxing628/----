@@ -29,6 +29,15 @@ from web.routes.workbench.reports import register_report_routes
 from web.routes.workbench.write_context import admit_write_context, issue_write_context
 
 
+def _load_actual_item(conn, task_ref):
+    dashboard = WorkbenchDashboardService(conn)
+    with dashboard.read_snapshot():
+        facts = DashboardFacts(conn, NOW)
+        facts.load_plan_item({"category": "actual", "task_ref": task_ref})
+    (item,) = actual(facts)
+    return item
+
+
 def test_correct_keeps_stable_number_and_every_original_value(ledger_case):
     case = ledger_case
     task = case.task(1, case.op_id)
@@ -315,10 +324,8 @@ def test_field_report_calibration_and_dashboard_hours_share_exact_totals(
         {hour_reason} if hour_reason else set()
     )
 
-    dashboard = WorkbenchDashboardService(case.conn)
-    with dashboard.read_snapshot():
-        facts = DashboardFacts(case.conn, NOW).load(include_downtime_revisions=False)
-    item = next(row for row in actual(facts)[0] if row["source"]["operation_ref"] == operation_ref)
+    item = _load_actual_item(case.conn, task)
+    assert item["source"]["operation_ref"] == operation_ref
     assert item["source"]["hours"]["effective_processing_hours"] == total
 
 
@@ -429,10 +436,8 @@ def test_external_reports_without_hours_complete_the_operation_and_count_no_pend
     )
     assert "processing_hours_unknown" not in {row["code"] for row in sample["exclusion_reasons"]}
 
-    dashboard = WorkbenchDashboardService(conn)
-    with dashboard.read_snapshot():
-        facts = DashboardFacts(conn, NOW).load(include_downtime_revisions=False)
-    item = next(row for row in actual(facts)[0] if row["source"]["operation_ref"] == external_ref)
+    item = _load_actual_item(conn, case.task(2, external_id))
+    assert item["source"]["operation_ref"] == external_ref
     assert item["source"]["hours"]["effective_processing_hours"] is None
 
 
@@ -1018,10 +1023,8 @@ def test_calibration_detail_and_dashboard_execution_expose_external_hours_applic
     assert ext_sample["reports"][0]["processing_hours_applicable"] is False
 
     # 值班台执行偏差：外协晚完工 2 小时保留 finish_late 与 120 分钟偏差，hours.basis 为 not_currently_evaluated
-    dashboard = WorkbenchDashboardService(conn)
-    with dashboard.read_snapshot():
-        facts = DashboardFacts(conn, NOW).load(include_downtime_revisions=False)
-    ext_item = next(row for row in actual(facts)[0] if row["source"]["operation_ref"] == external_ref)
+    ext_item = _load_actual_item(conn, case.task(2, external_id))
+    assert ext_item["source"]["operation_ref"] == external_ref
     assert ext_item["source"]["risk_codes"] == ["finish_late"]
     assert ext_item["source"]["finish_deviation_minutes"] == 120.0
     assert ext_item["source"]["hours"]["basis"] == "not_currently_evaluated"
@@ -1198,10 +1201,12 @@ def test_dashboard_external_risk_summary_distinguishes_partial_incomplete_late_a
         == "committed"
     )
 
-    dashboard = WorkbenchDashboardService(conn)
-    with dashboard.read_snapshot():
-        facts = DashboardFacts(conn, NOW).load(include_downtime_revisions=False)
-    by_batch = {row["source"]["batch_id"]: row for row in actual(facts)[0]}
+    all_op_ids = (*ext_ops.values(), int_partial_op, int_incomplete_op)
+    by_batch = {
+        item["source"]["batch_id"]: item
+        for item in (_load_actual_item(conn, case.task(2, op_id)) for op_id in all_op_ids)
+    }
+    assert len(by_batch) == 8
 
     partial = by_batch["EXT-PARTIAL"]
     assert partial["risk"] == {

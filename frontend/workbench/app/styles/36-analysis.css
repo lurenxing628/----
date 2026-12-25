@@ -1,4 +1,21 @@
-/* DashboardStyles.jsx application styles. */
+.dashboard-live .dy-form .req {
+  color: var(--ui-danger);
+  margin-left: 2px;
+}
+.dashboard-live .dy-form label.err :is(input, select, textarea) {
+  border-color: var(--ui-danger);
+}
+.dashboard-live .dy-external-due {
+  margin-top: var(--space-3);
+}
+.dashboard-live .dy-external-due h4 {
+  margin: 0 0 var(--space-1);
+  font-size: var(--font-size-2);
+  font-weight: 600;
+}
+.dashboard-live .dy-external-due p {
+  margin: 0 0 var(--space-2);
+}
 .dashboard-live {
   width: 100%;
   max-width: none;
@@ -102,9 +119,6 @@
 }
 .dashboard-live .dy-danger {
   color: var(--ui-danger-text);
-}
-.dashboard-live .dy-warning {
-  color: var(--ui-warning-text);
 }
 .dashboard-live .dy-metrics {
   display: flex;
@@ -395,33 +409,8 @@
   flex: none;
   background: var(--ui-surface-muted);
 }
-.dashboard-live .dy-meter {
-  width: 110px;
-  max-width: 100%;
-  height: 7px;
-  overflow: hidden;
-  background: var(--ui-surface-muted);
-  margin-top: 6px;
-}
-.dashboard-live .dy-meter i {
-  display: block;
-  height: 100%;
-  background: var(--ui-info-text);
-}
-.dashboard-live .dy-meter.hot i {
-  background: var(--ui-danger-text);
-}
 .dashboard-live .dy-resource {
   --wb-table-min: 860px;
-}
-.dashboard-live .dy-footer {
-  display: flex;
-  justify-content: space-between;
-  gap: var(--space-3);
-  flex-wrap: wrap;
-  color: var(--ui-info-muted);
-  font-size: var(--font-size-1);
-  margin-top: var(--space-3);
 }
 .dashboard-live :focus-visible {
   outline: 2px solid var(--ui-primary);
@@ -519,128 +508,6 @@
 .dashboard-live .dy-analysis-table small {
   display: block;
   color: var(--ui-info-muted);
-}
-.dashboard-live .dy-timeline-board {
-  position: relative;
-  overflow: auto;
-  max-width: 100%;
-  border: 1px solid var(--ui-border);
-  background: var(--ui-card-bg);
-}
-.dashboard-live .dy-timeline-inner {
-  position: relative;
-}
-.dashboard-live .dy-timeline-axis {
-  position: sticky;
-  top: 0;
-  z-index: var(--wb-z-sticky);
-  display: flex;
-  height: 48px;
-  background: var(--ui-surface-soft);
-  border-bottom: 1px solid var(--ui-border);
-}
-.dashboard-live .dy-timeline-corner {
-  position: sticky;
-  left: 0;
-  z-index: var(--wb-z-sticky);
-  width: var(--dy-label-width);
-  flex-shrink: 0;
-  padding: var(--space-3);
-  background: var(--ui-surface-soft);
-  border-right: 1px solid var(--ui-border);
-}
-.dashboard-live .dy-timeline-ticks {
-  position: relative;
-  flex-shrink: 0;
-}
-.dashboard-live .dy-timeline-ticks > div {
-  position: absolute;
-  top: 5px;
-  padding-left: 5px;
-  font-size: var(--font-size-1);
-  white-space: nowrap;
-}
-.dashboard-live .dy-timeline-ticks small {
-  display: block;
-}
-.dashboard-live .dy-timeline-row {
-  position: absolute;
-  display: flex;
-  border-bottom: 1px solid var(--ui-border);
-}
-.dashboard-live .dy-timeline-label {
-  position: sticky;
-  left: 0;
-  z-index: var(--wb-z-sticky);
-  width: var(--dy-label-width);
-  flex-shrink: 0;
-  padding: 5px 10px;
-  background: var(--ui-card-bg);
-  border-right: 1px solid var(--ui-border);
-  overflow: hidden;
-}
-.dashboard-live .dy-timeline-label b,
-.dashboard-live .dy-timeline-label small {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.dashboard-live .dy-timeline-label small {
-  font-size: var(--font-size-1);
-  color: var(--ui-info-muted);
-}
-.dashboard-live .dy-timeline-track {
-  position: relative;
-  flex-shrink: 0;
-}
-.dashboard-live .dy-timeline-grid {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  border-left: 1px solid var(--ui-border);
-  pointer-events: none;
-}
-.dashboard-live .dy-downtime-window {
-  position: absolute;
-  top: 2px;
-  bottom: 2px;
-  background: var(--ui-danger-bg);
-  border: 1px dashed var(--ui-danger-text);
-}
-.dashboard-live .dy-analysis-bar {
-  position: absolute;
-  padding: 0 6px;
-  border: 1px solid var(--ui-info-text);
-  border-radius: 3px;
-  background: var(--ui-primary-soft);
-  color: var(--ui-text);
-  cursor: pointer;
-  overflow: hidden;
-  white-space: nowrap;
-  text-align: left;
-}
-.dashboard-live .dy-analysis-bar span {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.dashboard-live .dy-analysis-tooltip {
-  position: fixed;
-  z-index: var(--wb-z-popup);
-  width: 360px;
-  max-width: calc(100vw - 16px);
-  max-height: 210px;
-  overflow: auto;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  padding: 10px var(--space-3);
-  background: var(--ui-card-bg);
-  color: var(--ui-text);
-  border: 1px solid var(--ui-border);
-  box-shadow: 0 4px 16px var(--ui-border);
-  font-size: var(--font-size-1);
-  pointer-events: none;
 }
 .dashboard-live .dy-run-picker {
   display: flex;
@@ -751,8 +618,6 @@
     max-width: 100%;
   }
 }
-
-/* MasterOverviewStyles.jsx application styles. */
 .master-overview {
   min-width: 0;
   color: var(--ui-text);
@@ -816,7 +681,6 @@
   display: grid;
   margin-bottom: 0;
 }
-/* metric border overrides for .mo-domains / .mo-metrics live in 20-controls.css per the style contract. */
 .master-overview .mo-domains {
   --wb-columns: 4;
   margin: 0;
@@ -839,7 +703,6 @@
   margin: 0;
   padding: 0;
 }
-/* compact padding / min-height / value line-height for .mo-domains .wb-metric live in 20-controls.css: workbench-ui.css pins them with !important, so the plain rules here never took effect. */
 .master-overview .mo-domain {
   cursor: pointer;
   text-align: left;
@@ -971,7 +834,6 @@ body.aps-workbench .master-overview table.mo-table :is(th, td).wb-col-actions {
   overflow-wrap: anywhere;
   max-width: 100%;
 }
-/* button.btn / .mo-icon 的几何与配色全部由 20-controls.css 合同（!important）决定：.mo-icon 走那里的 32px 图标按钮档，本文件原来的 30px/自定义配色从未生效，已删。 */
 .master-overview .mo-sort-asc svg {
   transform: rotate(180deg);
 }
@@ -1025,15 +887,6 @@ body.aps-workbench .master-overview table.mo-table :is(th, td).wb-col-actions {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.master-overview .mo-focus {
-  border-left: 2px solid var(--ui-warning-text);
-  padding: 6px 10px;
-  margin-top: var(--space-2);
-}
-.master-overview .mo-focus strong {
-  font-size: var(--font-size-2);
-  color: var(--ui-warning-text);
-}
 .master-overview .mo-filter-band {
   padding: 10px 0;
   display: flex;
@@ -1071,14 +924,6 @@ body.aps-workbench .master-overview table.mo-table :is(th, td).wb-col-actions {
     width: 100%;
   }
 }
-/* four-column row border overrides for .mo-domains>.wb-metric (901px to 1280px) live in 20-controls.css per the style contract. */
-
-/* 2026-09-21 B2：原“Supported workbench viewports”尾段对上面同名选择器的整体覆盖已并回各自首次定义
-   （.dy-work / .dy-metric / .dy-table th:last-child / .dy-scroll / .dy-detail / .dy-meter / .mo-domains / .mo-tools / .mo-filter-band input），
-   合并后每个选择器的级联结果与合并前逐属性一致；下面只剩尾段独有的规则与媒体查询（媒体块之间保持原有先后顺序）。 */
-/* 值班台各滚动表格（.dy-scroll）都是标准表框 .wb-table-frame[data-sticky-head]，处置清单与到期待办另带 data-sticky-actions：
-   表头吸顶、键列与操作列固定和释放全由 21-table-frame.css 负责，表头底色与字色由 20-controls.css 的 table.wb-table thead th 给出（同为 surface-muted / ui-text），
-   限高同样按表框统一的 --wb-table-max-height；本文件不再自写 sticky 定位与滚动框，最小宽度经 --wb-table-min 交给表框。 */
 .dashboard-live .wb-detail .dy-facts {
   grid-template-columns: minmax(0, 1fr);
 }
@@ -1209,8 +1054,6 @@ body.aps-workbench .wb-sr-only {
 .dashboard-live .dy-gap-table tbody tr:last-child td {
   border-bottom: 0;
 }
-
-/* 值班台。明细展开后单独占行，7 项风险指标的标签、读数从同一基线开始。 */
 @media screen {
   .dashboard-live[data-dashboard-workspace] {
     display: grid;
@@ -1328,4 +1171,56 @@ body.aps-workbench .wb-sr-only {
   .dashboard-live .dy-metrics .dy-metric {
     flex-basis: 50%;
   }
+}
+body.aps-workbench .master-overview .mo-metrics .wb-metric {
+  min-height: 0;
+  padding: 5px 12px;
+  flex-direction: row;
+  align-items: baseline;
+  justify-content: space-between;
+}
+body.aps-workbench .master-overview .mo-metrics .wb-metric-value {
+  font-size: var(--font-size-4);
+  line-height: 22px;
+}
+.master-overview .mo-domains {
+  border-top: 0;
+}
+.master-overview :is(.mo-metrics, .mo-domains) {
+  border-left: 1px solid var(--ui-border);
+  border-right: 1px solid var(--ui-border);
+}
+@media (min-width: 901px) {
+  .master-overview .mo-domains > .wb-metric:nth-child(n + 5) {
+    border-top: 1px solid var(--ui-border);
+  }
+  .master-overview .mo-domains > .wb-metric:nth-child(4n) {
+    border-right: 0;
+  }
+}
+@media (min-width: 361px) and (max-width: 900px) {
+  .master-overview :is(.mo-metrics, .mo-domains) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .master-overview :is(.mo-metrics, .mo-domains) > .wb-metric:nth-child(odd) {
+    border-right: 1px solid var(--wb-rule);
+  }
+  .master-overview :is(.mo-metrics, .mo-domains) > .wb-metric:nth-child(even) {
+    border-right: 0;
+  }
+}
+.master-overview .mo-domains .wb-metric {
+  display: grid;
+  padding: 6px var(--space-3);
+  min-height: 0;
+}
+.master-overview .mo-domains .mo-domain[aria-pressed="true"] {
+  background: var(--ui-choice-bg);
+}
+.master-overview .mo-domains .wb-metric-label {
+  color: var(--ui-text);
+}
+.master-overview .mo-domains .wb-metric-value {
+  font-size: var(--font-size-4);
+  line-height: 24px;
 }

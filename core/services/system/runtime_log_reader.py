@@ -15,13 +15,12 @@ from __future__ import annotations
 
 import os
 import re
-from typing import BinaryIO, List, Literal, Tuple, TypedDict, Union, overload
+from typing import BinaryIO, List, Tuple, TypedDict
 
 from core.infrastructure.safe_files import open_fixed_file_for_read_binary_with_stat
 
 # 页面白名单：只认三个固定文件名，严格相等匹配（目录遍历红线）
 LOG_FILE_CHOICES = ("aps_error.log", "aps.log", "launcher.log")
-MAX_ENTRIES = 200  # 页面单次最多条目
 TAIL_BLOCK_SIZE = 64 * 1024  # 尾读块步进
 MAX_ENTRY_BYTES = 256 * 1024  # 单条目内存硬上限：超长条目转「弃中段巡锚」，保头尾各半
 ENTRY_HUNT_BUDGET_BYTES = 4 * 1024 * 1024  # 巡锚 IO 预算：超预算仍无锚点时只留尾半，作为无锚点条目并停止向前切分
@@ -41,47 +40,24 @@ TRUNCATION_MARKER = "……（条目过长，中段已截断）"
 NO_ANCHOR_HEAD = "（无法按时间戳切分，原样显示尾部内容）"
 
 
-class LogEntry(TypedDict):
-    head: str
-    body: str
-    level: str
-
-
 class LogOrigin(TypedDict):
     device: int
     inode: int
     offset: int
 
 
-class LogEntryWithOrigin(LogEntry):
+class LogEntryWithOrigin(TypedDict):
+    head: str
+    body: str
+    level: str
     _origin: LogOrigin
 
 
-@overload
-def read_log_entries_tail(
-    log_path: str, *, max_entries: int = MAX_ENTRIES, include_origin: Literal[False] = False
-) -> List[LogEntry]: ...
-
-
-@overload
-def read_log_entries_tail(
-    log_path: str, *, max_entries: int = MAX_ENTRIES, include_origin: Literal[True]
-) -> List[LogEntryWithOrigin]: ...
-
-
-@overload
-def read_log_entries_tail(
-    log_path: str, *, max_entries: int = MAX_ENTRIES, include_origin: bool
-) -> Union[List[LogEntry], List[LogEntryWithOrigin]]: ...
-
-
-def read_log_entries_tail(
-    log_path: str, *, max_entries: int = MAX_ENTRIES, include_origin: bool = False
-) -> Union[List[LogEntry], List[LogEntryWithOrigin]]:
+def read_log_entries_tail(log_path: str, *, max_entries: int) -> List[LogEntryWithOrigin]:
     """从文件尾读取最近 max_entries 条日志条目，倒序返回（最新在前）。
 
-    返回 [{"head": 首行, "body": 余下行, "level": "ERROR"}, ...]。
-    include_origin 另带内部 _origin（实际文件身份和字节位置），仅供系统显示键使用。
+    返回 [{"head": 首行, "body": 余下行, "level": "ERROR", "_origin": {...}}, ...]。
+    内部 _origin 记录实际文件身份和字节位置，仅供系统显示键使用。
     文件不存在抛 FileNotFoundError，供调用方区分 missing/empty。
     IO 失败抛 OSError，由路由层明示。
 
@@ -91,14 +67,8 @@ def read_log_entries_tail(
     f, origin = open_fixed_file_for_read_binary_with_stat(log_path)
     with f:
         regions = _scan_tail_regions(f, max_entries)
-    entries = [_build_entry(region) for region in regions]
-    if include_origin:
-        entries_with_origin: List[LogEntryWithOrigin] = [
-            {**entry, "_origin": {"device": origin.st_dev, "inode": origin.st_ino, "offset": region[-1]}}
-            for entry, region in zip(entries, regions)
-        ]
-        return entries_with_origin
-    return entries
+    dev, ino = origin.st_dev, origin.st_ino
+    return [_build_entry(region, device=dev, inode=ino) for region in regions]
 
 
 def _scan_tail_regions(f: BinaryIO, max_entries: int) -> List[Tuple]:
@@ -142,7 +112,7 @@ def _valid_anchor_offsets(buffer: bytes, *, at_file_start: bool) -> List[int]:
 
 
 def _consume_anchored(
-    buffer: bytes, anchors: List[int], regions: List[Tuple], max_entries: int, *, file_offset: int = 0
+    buffer: bytes, anchors: List[int], regions: List[Tuple], max_entries: int, *, file_offset: int
 ) -> bytes:
     """按锚点切出条目（靠后的更新、先收），返回首锚点之前的剩余字节。"""
     bounds = anchors + [len(buffer)]
@@ -214,11 +184,12 @@ def _skip_partial_utf8_start(data: bytes) -> bytes:
     return data[skip:]
 
 
-def _build_entry(region: Tuple) -> LogEntry:
+def _build_entry(region: Tuple, *, device: int, inode: int) -> LogEntryWithOrigin:
+    entry_origin: LogOrigin = {"device": device, "inode": inode, "offset": region[-1]}
     kind = region[0]
     if kind == "unanchored":
         body = _skip_partial_utf8_start(region[1]).decode("utf-8", errors="replace")
-        return {"head": NO_ANCHOR_HEAD, "body": body.strip("\n"), "level": "UNKNOWN"}
+        return {"head": NO_ANCHOR_HEAD, "body": body.strip("\n"), "level": "UNKNOWN", "_origin": entry_origin}
     if kind == "truncated":
         head_text = _trim_partial_utf8_end(region[1]).decode("utf-8", errors="replace")
         tail_text = _skip_partial_utf8_start(region[2]).decode("utf-8", errors="replace")
@@ -229,4 +200,4 @@ def _build_entry(region: Tuple) -> LogEntry:
     head, _, body = text.partition("\n")
     match = _HEAD_LEVEL_RE.match(head)
     level = match.group(1) if match else "UNKNOWN"
-    return {"head": head, "body": body, "level": level}
+    return {"head": head, "body": body, "level": level, "_origin": entry_origin}

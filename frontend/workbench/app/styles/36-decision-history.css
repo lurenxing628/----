@@ -18,10 +18,9 @@
   margin-bottom: var(--space-3);
 }
 body.aps-workbench .run-history-workspace .dh-topic-tabs button.btn[role="tab"][aria-selected="true"] {
-  background: var(--ui-info-bg) !important;
-  color: var(--wb-tab-selected) !important;
-  border-color: var(--wb-tab-selected) !important;
-  font-weight: 600;
+  background: var(--ui-info-bg);
+  color: var(--wb-tab-selected);
+  border-color: var(--wb-tab-selected);
 }
 .dh-filters {
   display: grid;
@@ -129,7 +128,7 @@ body.aps-workbench .run-history-workspace .dh-topic-tabs button.btn[role="tab"][
   border: 1px solid var(--ui-border);
   border-radius: var(--wb-radius-control);
   background: var(--ui-card-bg);
-  box-shadow: var(--shadow-2);
+  box-shadow: var(--ui-shadow-md);
 }
 .dh-metric-options > label {
   display: flex;
@@ -401,8 +400,6 @@ body.aps-workbench .run-history-workspace .dh-topic-tabs button.btn[role="tab"][
   margin: var(--space-3) 0 var(--space-2);
   font-size: var(--font-size-3);
 }
-/* 历史数值表按内容排列宽（排产记录区表格默认 table-layout:fixed，指标一多就把各列均分成窄列）：发生时间、来源与状态、业务范围、各指标数值列和对照操作列
-   各以常用列最小可读宽为下限，框比各列下限合计还窄时整表横滚；数值格不换行，长指标名表头在列宽内折行。 */
 .dh-history-table table {
   table-layout: auto;
 }
@@ -442,7 +439,6 @@ body.aps-workbench .run-history-workspace .dh-topic-tabs button.btn[role="tab"][
 .dh-row-choice {
   min-width: 0;
   text-align: left;
-  white-space: normal !important;
   flex-direction: column;
   align-items: flex-start;
 }

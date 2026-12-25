@@ -3,7 +3,7 @@
 Only the current official plan's in-use tasks are assessed: a task whose operation was deleted or whose batch was
 withdrawn (``DashboardFacts.exited_tasks``) stays in the plan's archive but has no downtime impact to report.
 
-The overlaps come from one aps-solver ``project`` task-intersection scan per snapshot (``DashboardFacts`` keeps it):
+The overlaps come from one aps-solver ``project`` task-intersection scan:
 the stored integer microseconds go in; each task's overlap with the union of its machine's downtimes and the downtimes
 it strictly intersects, ordered by downtime id, come back. Hours and ISO texts are derived once at the public item."""
 
@@ -26,7 +26,7 @@ from core.models.workbench_dashboard import MAX_FACT_ROWS, reject_query_too_larg
 from core.services.workbench import messages
 from core.shared.local_datetime import us_to_iso
 
-from .projection import category, observation
+from .projection import observation
 
 _EMPTY_DOWNTIME_REVISION = hashlib.blake2b(digest_size=16).hexdigest()
 _NO_OVERLAP = TaskDowntimeOverlapRow(0, 0, 0)
@@ -51,11 +51,11 @@ def is_downtime_assessed(raw_task, exited) -> bool:
     )
 
 
-def _scan(facts, raw_tasks, *, need_hit_details) -> ProjectResponse:
+def _scan(facts, raw_tasks) -> ProjectResponse:
     """一次内核任务相交扫描；没有要评估的任务或没有有效停机时不组帧，结果即全零。累计相交对数超过上限即拒绝。"""
     if not raw_tasks or not facts.raw["MachineDowntimes"]:
         empty = ProjectResponse._make([False, 0] + [[] for _field in ProjectResponse._fields[2:]])
-        return empty._replace(task_overlaps=[_NO_OVERLAP] * len(raw_tasks) if need_hit_details else [])
+        return empty._replace(task_overlaps=[_NO_OVERLAP] * len(raw_tasks))
     downtimes = facts.raw["MachineDowntimes"]
     machine_index: Dict[str, int] = {}
     for row in downtimes:
@@ -67,7 +67,7 @@ def _scan(facts, raw_tasks, *, need_hit_details) -> ProjectResponse:
         ProjectRequest(
             output_mask=BIT_DOWNTIME_OVERLAP,
             mode=PROJECT_MODE_TASK_INTERSECTION_SCAN,
-            need_hit_details=need_hit_details,
+            need_hit_details=True,
             max_intersections=MAX_FACT_ROWS,
             machine_count=len(machine_index),
             operator_count=0,
@@ -100,14 +100,7 @@ def scan_downtime_hits(facts) -> DowntimeHits:
         for task, raw_task in zip(facts.tasks, facts.task_rows)
         if is_downtime_assessed(raw_task, exited)
     ]
-    return DowntimeHits(tasks, _scan(facts, [raw_task for _, raw_task in tasks], need_hit_details=True))
-
-
-def count_downtime_overlaps(facts) -> int:
-    """只数与停机有重叠的在用本厂计划任务，不要明细，也不配对任务投影。"""
-    exited = facts.exited_tasks
-    raw_tasks = [raw_task for raw_task in facts.task_rows if is_downtime_assessed(raw_task, exited)]
-    return _scan(facts, raw_tasks, need_hit_details=False).overlapped_task_count
+    return DowntimeHits(tasks, _scan(facts, [raw_task for _, raw_task in tasks]))
 
 
 def _hit_row(row, hit: TaskDowntimeHitRow, recorded_at: str):
@@ -171,7 +164,7 @@ def build_downtime_observation(
         "task_source": raw_task["source"],
         "downtime_revisions": machine_downtime_revisions.get(key, _EMPTY_DOWNTIME_REVISION),
     }
-    result = observation(
+    return observation(
         "downtime",
         task["task_ref"],
         task["batch_id"] + " · " + task["process_label"],
@@ -181,30 +174,26 @@ def build_downtime_observation(
         message,
         source_revision,
     )
-    return result, bad
 
 
 def downtime(facts):
-    hits = facts.downtime_hits()
-    result, unknown = [], 0
-    if hits.tasks:
-        resource_rows = {row["machine_id"]: row for row in facts.raw["Machines"]}
-        downtimes = facts.raw["MachineDowntimes"]
-        task_hits = hits.response.task_hits
-        revisions = facts.raw["machine_downtime_revisions"]
-        for (task, raw_task), overlap in zip(hits.tasks, hits.response.task_overlaps):
-            item, bad = build_downtime_observation(
-                task,
-                raw_task,
-                resource_rows,
-                downtimes,
-                task_hits,
-                overlap,
-                revisions,
-                facts.recorded_downtime_time,
-            )
-            result.append(item)
-            unknown += bad
-    if facts.plan_state != "loaded":
-        return result, category(facts.plan_state, issues=facts.plan_issues)
-    return result, category("loaded" if result else "no_data", assessed=len(result) - unknown, unknown=unknown)
+    hits = scan_downtime_hits(facts)
+    if not hits.tasks:
+        return []
+    resource_rows = {row["machine_id"]: row for row in facts.raw["Machines"]}
+    downtimes = facts.raw["MachineDowntimes"]
+    task_hits = hits.response.task_hits
+    revisions = facts.raw["machine_downtime_revisions"]
+    return [
+        build_downtime_observation(
+            task,
+            raw_task,
+            resource_rows,
+            downtimes,
+            task_hits,
+            overlap,
+            revisions,
+            facts.recorded_downtime_time,
+        )
+        for (task, raw_task), overlap in zip(hits.tasks, hits.response.task_overlaps)
+    ]

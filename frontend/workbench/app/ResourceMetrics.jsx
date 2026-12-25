@@ -49,9 +49,7 @@ function ResourceMetrics({ node, data }) {
           title={data ? data.metrics.basis[key] : undefined}
         >
           <span className="sl wb-metric-label">{label}</span>
-          <span className="sv wb-metric-value" style={!data ? { fontSize: 16 } : undefined}>
-            {data ? data.metrics.counts[key] : '未读取'}
-          </span>
+          <span className="sv wb-metric-value">{data ? data.metrics.counts[key] : '未读取'}</span>
         </div>
       ))}
     </div>

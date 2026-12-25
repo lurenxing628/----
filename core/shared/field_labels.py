@@ -63,12 +63,6 @@ def user_field_label(field: Any) -> str:
     return _FIELD_LABELS.get(str(field or "").strip(), "")
 
 
-def display_field_label(field: Any, fallback: str = "输入项") -> str:
-    label = user_field_label(field)
-    return label or str(fallback or "输入项")
-
-
 __all__ = [
-    "display_field_label",
     "user_field_label",
 ]

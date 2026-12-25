@@ -259,7 +259,7 @@ _PAIR_CHANGES = (
 _NON_ORDINARY_UNPLANNED_STATUSES = ("arranged", "unavailable", "closed_out")
 
 
-def _side_state(status, disposition=None, *, failure_reason=None):
+def _side_state(status, disposition, *, failure_reason):
     """``status`` is the comparison's side status (``WorkbenchRunRepository`` operation comparison)."""
     if status == "arranged":
         return {"status": status, "reason": None}
@@ -298,7 +298,7 @@ def _materialize_operation_row(
     *,
     before_failure: Optional[Dict[str, str]],
     after_failure: Optional[Dict[str, str]],
-    include_drill=True,
+    include_drill,
 ):
     b_arr = read_stored_json(row["b_arr_json"], dict) if row["b_arr_json"] is not None else None
     a_arr = read_stored_json(row["a_arr_json"], dict) if row["a_arr_json"] is not None else None
@@ -471,7 +471,6 @@ def read_detail_page(source, admitted: AdmittedDetailFilters, *, page: int = 1, 
             filters=filters,
             offset=offset,
             limit=size,
-            exclude_reference_only=True,
         )
         page_refs = [row["batch_ref"] for row in rows]
         anchor_ref = filters["selected_batch_ref"]

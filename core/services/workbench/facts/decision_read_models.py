@@ -24,7 +24,7 @@ from .decision_metrics import RESOURCE_METRICS, metric_value, ratio_difference
 from .resource_intervals import KINDS, OccupancyKey, occupancy_key
 from .resource_projection import RESOURCE_METRIC_VERSION
 from .resource_summary import HOUR_FIELDS, resource_metric_known, us_key
-from .run_history_projection import failure_reason, job_clocks
+from .run_history_projection import failure_reason, validate_job_clocks
 
 OPERATION_MEMBERS = frozenset(
     (
@@ -564,7 +564,7 @@ def _head_candidates(head, admission, header):
     # 状态的值域及各状态下执行者与开始、结束时间是否齐全，由 WorkbenchRunJobs 的 CHECK 保证；
     # 这里只解析保存的时刻并核对先后。
     state = head["state"]
-    job_clocks(head)
+    validate_job_clocks(head)
     if type(admission) is not dict or type(admission.get("scope_summary")) is not dict:
         corrupt()
     if state in RUN_TERMINAL_STATES:

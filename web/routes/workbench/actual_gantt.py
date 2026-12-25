@@ -25,7 +25,7 @@ from core.services.workbench.facts.source_revisions import ACTUAL_GANTT_SOURCE_K
 from core.services.workbench.plan.queries import (
     OfficialGanttGraphInputs,
     open_window_seed_snapshot,
-    read_actual_version_gantt_inputs,
+    read_official_gantt_graph_inputs,
     resolve_plan_version,
 )
 from core.shared.key_sets import keys_conform
@@ -61,17 +61,21 @@ def _request(export=False):
     return body, ActualGanttScope.parse({key: body[key] for key in COHORT_KEYS if key in body})
 
 
+def _read_snapshot_state(conn: Any) -> str:
+    # 报工台账各表的写入由触发器推进 execution_ledger，指纹只绑实际甘特真实读取的来源修订。
+    return content_text({"revisions": read_source_revisions(conn, ACTUAL_GANTT_SOURCE_KEYS)})
+
+
 def _get_actual_version_gantt_bytes(
     cache: WorkbenchReadCache,
     conn: Any,
     version: int,
     *,
-    logger: Any = None,
-    expected_revisions: Optional[Mapping[str, int]] = None,
+    logger: Any,
+    expected_revisions: Optional[Mapping[str, int]],
 ) -> bytes:
     """槽外按 ``("actual_version_gantt_bytes", version)`` 缓存已合成正时长预约的全版静态甘特图 JSON 字节。"""
-    ver = int(version)
-    key = ("actual_version_gantt_bytes", ver)
+    key = ("actual_version_gantt_bytes", version)
 
     def load(repo: Any, _publish_binding: Callable[[Any], Any]) -> OfficialGanttGraphInputs:
         if (
@@ -79,7 +83,7 @@ def _get_actual_version_gantt_bytes(
             and read_source_revisions(repo.conn, ACTUAL_GANTT_SOURCE_KEYS) != expected_revisions
         ):
             raise PrivateRequestAbort(WorkbenchCommandRejected("snapshot_stale", messages.STALE))
-        return read_actual_version_gantt_inputs(repo, ver)
+        return read_official_gantt_graph_inputs(repo, version, include_reservations=True)
 
     return cache.get_or_compute(
         key,
@@ -121,10 +125,11 @@ def actual_gantt_workspace():
         with reader.read_snapshot() as gantt_scope:
             if token is not None:
                 gantt_scope.plan_context.resolve(scope.plan_ref)
-                snapshot = rebind_read_snapshot(
-                    scope.scope(), reader.snapshot_state(gantt_scope), token, binding=binding
-                )
-            data, state = reader.workspace(gantt_scope, scope, include_gantt_graph=not use_full_graph_cache)
+                state = _read_snapshot_state(g.db)
+                snapshot = rebind_read_snapshot(scope.scope(), state, token, binding=binding)
+            data = reader.workspace(gantt_scope, scope, include_gantt_graph=not use_full_graph_cache)
+            if token is None:
+                state = _read_snapshot_state(g.db)
     as_of_text = snapshot["as_of"] if snapshot is not None else as_of.isoformat(timespec="seconds")
     data = bind_axis_time(data, as_of_text)
     if gantt_graph_bytes is not None:
@@ -159,15 +164,15 @@ def actual_gantt_export():
         raise WorkbenchCommandRejected("invalid_input", "现场实际甘特只支持导出 CSV 格式。", 400)
     _, binding = read_snapshot_time(token)
     resolve_plan_version(g.db, scope.plan_ref, logger=current_app.logger)
-    probe_state = content_text({"revisions": read_source_revisions(g.db, ACTUAL_GANTT_SOURCE_KEYS)})
+    probe_state = _read_snapshot_state(g.db)
     rebind_read_snapshot(scope.scope(), probe_state, token, binding=binding)
     reader = ActualGanttService(g.db, current_app.logger)
     with PLAN_READ_SLOTS.slot():
         with reader.read_snapshot() as gantt_scope:
             gantt_scope.plan_context.resolve(scope.plan_ref)
-            snapshot = rebind_read_snapshot(scope.scope(), reader.snapshot_state(gantt_scope), token, binding=binding)
+            snapshot = rebind_read_snapshot(scope.scope(), _read_snapshot_state(g.db), token, binding=binding)
             view = admit_actual_gantt_view({key: body[key] for key in VIEW_KEYS if key in body})
-            data, _ = reader.export_workspace(gantt_scope, scope)
+            data = reader.export_workspace(gantt_scope, scope)
     if view.late in ("finishLate", "unclosed"):
         data = bind_item_deviations(data, snapshot["as_of"])
     content, rows, operations = actual_gantt_csv(

@@ -1,7 +1,7 @@
 """Current-official and unified execution adapters under one caller read snapshot.
 
-``load`` and the single-item loads only read inside that snapshot; the delivery rows, the delivery view and the
-resource pressure are projected from what they read on first use, after the snapshot closes."""
+``load`` and the single-item loads only read inside that snapshot; the delivery rows and the resource pressure are
+projected from what they read on first use, after the snapshot closes."""
 
 from collections import deque
 from dataclasses import dataclass
@@ -12,7 +12,7 @@ from core.models.content import content_text
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_dashboard import MAX_FACT_ROWS
 from core.models.workbench_plan_scope import PlanReadScope
-from core.services.material.stage_availability import MaterialReadiness, fold_batch_arrivals, row_reviewed
+from core.services.material.stage_availability import MaterialReadiness, fold_batch_arrivals
 from core.services.workbench import messages
 from core.services.workbench.execution.ledger import ExecutionLedgerService
 from core.services.workbench.facts.source_revisions import DASHBOARD_SOURCE_KEYS, read_source_revisions
@@ -22,7 +22,6 @@ from core.services.workbench.plan.delivery import (
     PlanDeliveryAdmission,
     admit_plan_delivery,
     admit_plan_delivery_batch,
-    plan_delivery_view,
 )
 from core.services.workbench.plan.occupancy import EMPTY_VERSION_OCCUPANCY, VersionOccupancy
 from core.services.workbench.plan.projection import project_plan, project_tasks
@@ -35,9 +34,8 @@ from .calendar_capture import (
     capture_resource_calendar,
     project_resource_pressure,
 )
-from .downtime import DowntimeHits, count_downtime_overlaps, downtime, scan_downtime_hits, stored_time
-from .execution import actual, assessed_count
-from .planned_basis import count_planned_basis, resolve_planned_basis
+from .downtime import stored_time
+from .planned_basis import resolve_planned_basis
 from .projection import (
     MaterialBatchFact,
     category,
@@ -198,29 +196,22 @@ class DashboardFacts:
         self.raw: Dict[str, Any] = {}
         self.plan, self.tasks = None, []
         self.item_plan_ref: Optional[str] = None
-        # 读快照里读出的交付准入与计划范围；逐批交付、汇总与交付视图在首次使用时由它们一次投影。
+        # 读快照里读出的交付准入；逐批交付与汇总在首次使用时由它一次投影。
         self._delivery_admission: Optional[PlanDeliveryAdmission] = None
-        self._delivery_scope: Optional[PlanReadScope] = None
         self._plan_delivery: Optional[PlanDelivery] = None
-        self._delivery: Optional[Dict[str, Any]] = None
         self.plan_state, self.plan_issues = "no_official_plan", []
         self.task_rows, self.execution_facts = [], None
-        # 当前正式计划里已退出在用的任务（工序身份已失效或所在批次已登记撤出）到它有没有计划基准行：时间线与原计划
+        # 当前正式计划里已退出在用的任务编号集合（工序身份已失效或所在批次已登记撤出）：时间线与原计划
         # 占用照常展示这些归档行，现场催报、报工与停机评估及人员机台资格告警都不评估它们。
-        self.exited_tasks: Dict[str, bool] = {}
+        self.exited_tasks: FrozenSet[str] = frozenset()
         # The physical rows' frozen occupancy segments, read from this version's ScheduleFrozenSegments.
         self.occupancy: VersionOccupancy = EMPTY_VERSION_OCCUPANCY
         self.planned_task_rows, self.planned_tasks = [], []
-        self.planned_basis_count: int = 0
         # 读快照里读出的计划窗口日历来源；资源压力在首次使用时由它投影。
         self._calendar_capture: Optional[ResourceCalendarCapture] = None
-        self._pressure: Optional[Tuple[Dict[str, Any], Optional[ResourcePressureMetrics]]] = None
+        self._pressure: Optional[Tuple[Dict[str, Any], ResourcePressureMetrics]] = None
         self.downtime_total: int = 0
-        self.downtime_page: List[Dict[str, Any]] = []
         self.analysis_machines: Dict[str, Tuple[str, str]] = {}
-        self._observations = {}
-        self._downtime_recorded_at: Dict[int, str] = {}
-        self._downtime_hits: Optional[DowntimeHits] = None
         self._plan_batch_ids: Optional[FrozenSet[str]] = None
         self._pending_batches: Optional[List[Dict[str, Any]]] = None
 
@@ -236,45 +227,23 @@ class DashboardFacts:
             raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
         return revisions
 
-    def load(
-        self,
-        *,
-        include_execution: bool = True,
-        include_downtime_revisions: bool,
-        include_planned_basis: bool = False,
-    ):
+    def load(self):
         """Read sources under the caller's snapshot; downstream projections work on them without SQLite."""
         with query_only(self.conn):
             self.repo = DashboardSourceRepository(self.conn)
             self.context = PlanReadContext(self.conn)
-            return self._load_sources(
-                include_execution=include_execution,
-                include_downtime_revisions=include_downtime_revisions,
-                include_planned_basis=include_planned_basis,
-            )
-
-    def _load_sources(
-        self,
-        *,
-        include_execution,
-        include_downtime_revisions,
-        include_planned_basis,
-    ):
-        for table in ("SchemaVersion", "Batches"):
-            self.raw[table] = self.repo.table(table)
-        with self.context.read_scope():
-            self._captured_plan(
-                self.context,
-                include_execution=include_execution,
-                include_downtime_revisions=include_downtime_revisions,
-                include_planned_basis=include_planned_basis,
-            )
-        # 待排池按这份集合剔除当前正式计划在用底盘的批次（含整批待料）或已有报工的批次。
-        if self._plan_batch_ids is not None:
-            self.raw["scheduled_or_reported_batch_ids"] = self._plan_batch_ids | self.repo.reported_active_batch_ids()
-        else:
-            self.raw["scheduled_or_reported_batch_ids"] = frozenset()
-        return self
+            for table in ("SchemaVersion", "Batches"):
+                self.raw[table] = self.repo.table(table)
+            with self.context.read_scope():
+                self._captured_plan(self.context)
+            # 待排池按这份集合剔除当前正式计划在用底盘的批次（含整批待料）或已有报工的批次。
+            if self._plan_batch_ids is not None:
+                self.raw["scheduled_or_reported_batch_ids"] = (
+                    self._plan_batch_ids | self.repo.reported_active_batch_ids()
+                )
+            else:
+                self.raw["scheduled_or_reported_batch_ids"] = frozenset()
+            return self
 
     def pending_batches(self) -> List[Dict[str, Any]]:
         """待排批次：不在当前正式计划在用底盘（含整批待料）且尚无报工的活跃批次，单快照算一次复用。"""
@@ -283,38 +252,18 @@ class DashboardFacts:
             self._pending_batches = [row for row in self.raw["Batches"] if row["batch_id"] not in scheduled_or_reported]
         return self._pending_batches
 
-    def load_pending_materials(self, batches: Sequence[Mapping[str, Any]]) -> None:
-        """在同一读快照内仅读取当前待排页批次的物料需求、已复核需求当日到料归约及有效物料档案。"""
-        day = self.now.date().isoformat()
-        with query_only(self.conn):
-            req_rows = self.repo.rows_in("BatchMaterials", "batch_id", [row["batch_id"] for row in batches])
-            reviewed_ids = [row["id"] for row in req_rows if row_reviewed(row)]
-            self.raw["BatchMaterials"] = req_rows
-            self.raw["day_arrival_totals"] = self.repo.reviewed_arrival_totals(reviewed_ids, day)
-            self.raw["Materials"] = self.repo.rows_in(
-                "Materials", "material_id", [row["material_id"] for row in req_rows]
-            )
-
-    def load_downtime_page(self, *, number: int, size: int) -> None:
-        offset = (number - 1) * size
-        if offset >= self.downtime_total:
-            self.downtime_page = []
-            return
-        with query_only(self.conn):
-            self.downtime_page = self.repo.page_active_downtimes(
-                tuple(self.analysis_machines), limit=size, offset=offset
-            )
+    @property
+    def plan_delivery(self) -> Optional[PlanDelivery]:
+        """交付准入的逐批交付与汇总，在读快照外投影一次；没有准入时为 None。"""
+        if self._plan_delivery is None and self._delivery_admission is not None:
+            self._plan_delivery = self._delivery_admission.project(carrier="dashboard")
+        return self._plan_delivery
 
     @property
     def delivery_items(self) -> List[Dict[str, Any]]:
         """这一版逐批交付；没有准入时为空。"""
-        return [] if self._delivery_admission is None else self._projected_delivery().items
-
-    def _projected_delivery(self) -> PlanDelivery:
-        """交付准入的逐批交付与汇总，在读快照外投影一次。"""
-        if self._plan_delivery is None:
-            self._plan_delivery = cast(PlanDeliveryAdmission, self._delivery_admission).project(carrier="dashboard")
-        return self._plan_delivery
+        projected = self.plan_delivery
+        return [] if projected is None else projected.items
 
     @property
     def delivery_batch_refs(self) -> List[str]:
@@ -324,57 +273,24 @@ class DashboardFacts:
         return [head["batch_ref"] for head in self.raw["version_batches"].values()]
 
     @property
-    def delivery(self) -> Optional[Dict[str, Any]]:
-        """整份看板的当前正式计划交付视图；单条读取与没有正式计划时为 None。"""
-        if self._delivery is None and self._delivery_scope is not None:
-            self._delivery = plan_delivery_view(self._delivery_scope, self._projected_delivery())
-        return self._delivery
-
-    @property
     def pressure(self) -> Dict[str, Any]:
         return self._pressure_projection()[0]
 
     @property
-    def pressure_metrics(self) -> Optional[ResourcePressureMetrics]:
+    def pressure_metrics(self) -> ResourcePressureMetrics:
         return self._pressure_projection()[1]
 
-    def _pressure_projection(self) -> Tuple[Dict[str, Any], Optional[ResourcePressureMetrics]]:
-        """计划窗口的资源压力，由日历来源投影一次；没有正式计划时只有空问题清单。"""
+    def _pressure_projection(self) -> Tuple[Dict[str, Any], ResourcePressureMetrics]:
+        """计划窗口的资源压力，由已捕获的日历来源投影一次。"""
         if self._pressure is None:
-            capture = self._calendar_capture
-            self._pressure = ({"issues": []}, None) if capture is None else project_resource_pressure(capture)
+            assert self._calendar_capture is not None
+            self._pressure = project_resource_pressure(self._calendar_capture)
         return self._pressure
 
-    def observations(self, category):
-        """List and analysis share each full projection and summary; a caller that changes a summary copies it."""
-        if category not in self._observations:
-            self._observations[category] = {"actual": actual, "downtime": downtime}[category](self)
-        return self._observations[category]
-
-    def execution_count(self):
-        """报工评估条数，与 ``observations("actual")`` 的行数同一资格口径：已缓存时直接复用行数，否则只数资格、不装配报工投影。"""
-        if "actual" in self._observations:
-            return len(self._observations["actual"][0])
-        return assessed_count(self)
-
-    def downtime_hits(self) -> DowntimeHits:
-        """在用本厂计划任务与有效停机的逐条重叠及命中明细：单快照只让内核扫一次，停机列表、单条处置与重叠计数共用。"""
-        if self._downtime_hits is None:
-            self._downtime_hits = scan_downtime_hits(self)
-        return self._downtime_hits
-
-    def downtime_overlap_count(self) -> int:
-        """与停机有重叠的在用本厂计划任务条数：本快照已有明细扫描时复用它的计数，否则只让内核按计数模式数。"""
-        if self._downtime_hits is not None:
-            return self._downtime_hits.response.overlapped_task_count
-        return count_downtime_overlaps(self)
-
-    def recorded_downtime_time(self, row) -> str:
-        """停机记录登记时刻的界面文本；同一快照里每条记录（按 id）最多换算一次。"""
-        key = row["id"]
-        if key not in self._downtime_recorded_at:
-            self._downtime_recorded_at[key] = stored_time(row["created_at"])
-        return self._downtime_recorded_at[key]
+    @staticmethod
+    def recorded_downtime_time(row) -> str:
+        """停机记录登记时刻的界面文本。"""
+        return stored_time(row["created_at"])
 
     def _set_planned_basis(
         self,
@@ -382,25 +298,19 @@ class DashboardFacts:
         plan_ref: str,
         task_rows: List[Dict[str, Any]],
         tasks: List[Dict[str, Any]],
-        *,
-        include_execution: bool,
-        include_planned_basis: bool = False,
     ) -> None:
-        """装配在用任务的计划基准供报工评估，或只数它们供非执行视图计数；已退出在用的任务不评估。"""
+        """装配在用任务的计划基准供报工评估；已退出在用的任务不评估。"""
+        planned_rows, planned_tasks = resolve_planned_basis(self.conn, version, plan_ref, task_rows, tasks)
         exited = self.exited_tasks
-        if include_execution or include_planned_basis:
-            planned_rows, planned_tasks = resolve_planned_basis(self.conn, version, plan_ref, task_rows, tasks)
-            if not exited:
-                self.planned_task_rows = planned_rows
-                self.planned_tasks = planned_tasks
-                return
-            in_use = [index for index, task in enumerate(planned_tasks) if task["task_ref"] not in exited]
-            self.planned_task_rows = [planned_rows[index] for index in in_use]
-            self.planned_tasks = [planned_tasks[index] for index in in_use]
+        if not exited:
+            self.planned_task_rows = planned_rows
+            self.planned_tasks = planned_tasks
             return
-        self.planned_basis_count = count_planned_basis(self.conn, version, task_rows) - sum(exited.values())
+        in_use = [index for index, task in enumerate(planned_tasks) if task["task_ref"] not in exited]
+        self.planned_task_rows = [planned_rows[index] for index in in_use]
+        self.planned_tasks = [planned_tasks[index] for index in in_use]
 
-    def _captured_plan(self, context, *, include_execution, include_downtime_revisions, include_planned_basis):
+    def _captured_plan(self, context):
         history = context.repo.latest_history_row()
         if history is None:
             self.plan_issues = [
@@ -410,7 +320,6 @@ class DashboardFacts:
         version = history["version"]
         ref = history["plan_ref"]
         original_rows = context.schedule_rows(version)
-        self.raw["Schedule"] = original_rows
         entry, _ = context.selected(ref)
         plan = project_plan(entry, ref)
 
@@ -436,9 +345,6 @@ class DashboardFacts:
             plan,
             original_rows,
             identities,
-            include_execution=include_execution,
-            include_downtime_revisions=include_downtime_revisions,
-            include_planned_basis=include_planned_basis,
         )
 
     def _load_plan(
@@ -449,15 +355,9 @@ class DashboardFacts:
         plan,
         original_rows,
         resources,
-        *,
-        include_execution,
-        include_downtime_revisions,
-        include_planned_basis,
     ):
         self.task_rows = original_rows
         self._project_tasks(scope.plan_ref, entry.version, original_rows)
-        if include_execution:
-            self._load_execution()
         selected = context.calendar_selection(entry, scope)
         plan_machine_ids = [row["machine_id"] for row in original_rows if row["machine_id"] is not None]
         plan_machine_ids.extend(
@@ -468,15 +368,12 @@ class DashboardFacts:
         self.raw["MachineDowntimes"] = self.repo.window_downtimes(
             plan_machine_ids, start_us=win_start_us, end_us=win_end_us
         )
-        if include_downtime_revisions:
-            planned_internal_machines = [
-                r["machine_id"]
-                for r in original_rows
-                if r["source"] == "internal" and r["basis_kind"] == "planned" and r["machine_id"] is not None
-            ]
-            self.raw["machine_downtime_revisions"] = self.repo.machine_downtime_revisions(planned_internal_machines)
-        else:
-            self.raw["machine_downtime_revisions"] = {}
+        planned_internal_machines = [
+            r["machine_id"]
+            for r in original_rows
+            if r["source"] == "internal" and r["basis_kind"] == "planned" and r["machine_id"] is not None
+        ]
+        self.raw["machine_downtime_revisions"] = self.repo.machine_downtime_revisions(planned_internal_machines)
         analysis_machines: Dict[str, Tuple[str, str]] = {}
         for task, raw in zip(self.tasks, original_rows):
             if task["machine_ref"] is not None and raw["source"] == "internal":
@@ -486,14 +383,7 @@ class DashboardFacts:
                 analysis_machines.setdefault(identity.entity_key, (identity.ref, self.occupancy.labels["machine", key]))
         self.analysis_machines = analysis_machines
         self.downtime_total = self.repo.count_active_downtimes(tuple(self.analysis_machines))
-        self._set_planned_basis(
-            entry.version,
-            scope.plan_ref,
-            original_rows,
-            self.tasks,
-            include_execution=include_execution,
-            include_planned_basis=include_planned_basis,
-        )
+        self._set_planned_basis(entry.version, scope.plan_ref, original_rows, self.tasks)
         # 仅收录这一版的批次头（含整批待料批次），不混入 Batches 全表待排批次。
         self.raw["analysis_batch_refs"] = {
             batch_id: head["batch_ref"] for batch_id, head in self.raw["version_batches"].items()
@@ -510,9 +400,8 @@ class DashboardFacts:
             schema_version=self.raw["SchemaVersion"],
             plan_tasks=(self.tasks, self.task_rows),
             occupancy=self.occupancy,
-            exited_task_refs=self.exited_tasks.keys(),
+            exited_task_refs=self.exited_tasks,
         )
-        self._delivery_scope = scope
 
     def _project_tasks(self, plan_ref, version: int, rows):
         """The physical rows' tasks under this version's frozen history segments."""
@@ -520,12 +409,7 @@ class DashboardFacts:
         self.tasks = project_tasks(plan_ref, rows, self.occupancy)
 
     def _load_execution(self):
-        exited = self.exited_tasks
-        refs = (
-            [row["operation_ref"] for row in self.task_rows if row["task_ref"] not in exited]
-            if exited
-            else [row["operation_ref"] for row in self.task_rows]
-        )
+        refs = [row["operation_ref"] for row in self.task_rows]
         ledger = ExecutionLedgerService(self.conn, current_plan_provider=None)
         with ledger.read_snapshot(plan_catalog=self.context.catalog) as scope:
             self.execution_facts = ledger.load(scope, refs, include_history=False)
@@ -549,12 +433,9 @@ class DashboardFacts:
             with self.context.read_scope():
                 self._load_scoped_plan_item(self.context, identity, include_diagnosis=include_diagnosis)
 
-    def _load_scoped_plan_item(self, context, identity, *, include_diagnosis: bool = True):
+    def _load_scoped_plan_item(self, context, identity, *, include_diagnosis: bool):
         history = context.repo.latest_history_row()
         if history is None:
-            self.plan_issues = [
-                source_issue("no_official_plan", "当前还没有正式计划，请先到「执行排产」生成并采用正式计划。")
-            ]
             return
         ref = history["plan_ref"]
         entry, _ = context.selected(ref)
@@ -584,13 +465,7 @@ class DashboardFacts:
         # 也不读那些分段的实际设备人员身份。
         self.tasks = project_tasks(cast(str, self.item_plan_ref), rows, None)
         if category_name == "actual":
-            self._set_planned_basis(
-                version,
-                cast(str, self.item_plan_ref),
-                rows,
-                self.tasks,
-                include_execution=True,
-            )
+            self._set_planned_basis(version, cast(str, self.item_plan_ref), rows, self.tasks)
             return
         machine_id = raw_row["machine_id"]
         if machine_id is not None:
@@ -612,7 +487,7 @@ class DashboardFacts:
             self.raw["version_batches"] = {item.batch["batch_id"]: item.batch for item in admission.batches}
         self._delivery_admission = admission
 
-    def _load_delivery_item(self, context, entry, batch_ref, *, include_diagnosis: bool = True):
+    def _load_delivery_item(self, context, entry, batch_ref, *, include_diagnosis: bool):
         """One batch's delivery under the same per-batch rule as the list; nothing is read for a batch the plan
         neither arranges nor defers."""
         admission = admit_plan_delivery_batch(context, entry.version, batch_ref, include_diagnosis=include_diagnosis)

@@ -18,6 +18,7 @@ import pytest
 from tools import scan_dead_code_islands as scanner
 from tools.dead_code_usage.binder import ArgSource, signature_of
 from tools.dead_code_usage.call_bind import CallPack, PosItem, bind_call_pack
+from tools.dead_code_usage.imports import ModuleInfo
 from tools.dead_code_usage.model import (
     CALL,
     CALLBACK,
@@ -31,6 +32,7 @@ from tools.dead_code_usage.model import (
 )
 from tools.dead_code_usage.reference_index import build_reference_index
 from tools.dead_code_usage.scip_usage import ScipUsageError, collect_scip_usage
+from tools.dead_code_usage.source_ast import parse_source
 from tools.dead_code_usage.values import (
     EMPTY,
     KEYMAP_EMPTY,
@@ -7096,3 +7098,1844 @@ def test_r7_classes_dataclasses_defaultdict_finally_classmethod_and_open_methods
     assert f"{M}::BaseCap.holds" not in dead_abs
     assert f"{M}::SubCap.holds" not in dead_abs
     assert f"{M}::BaseCap.unused_hook" in dead_abs and f"{M}::SubCap.unused_hook" in dead_abs
+
+
+def test_r8_overload_stubs_and_multilevel_module_forwarding(tmp_path):
+    # 1. 两级模块自由变量转发：重绑前仅见 Old.go、重绑后仅见 New.go、前后均调双见
+    relay_before = textwrap.dedent(
+        """
+        class Old:
+            def go(self):
+                return 1
+
+        class New:
+            def go(self):
+                return 2
+
+        T = Old
+
+        def outer():
+            def inner(x: T):
+                return x.go()
+
+            return inner
+
+        def bridge():
+            return outer()
+
+        def relay():
+            return bridge()
+
+        fn = relay()
+        T = New
+        """
+    ).lstrip("\n")
+    idx_before = _index(tmp_path / "r8_relay_before", {M: relay_before})
+    assert _uses(idx_before, "Old.go") and _uses(idx_before, "New.go") == []
+
+    relay_after = textwrap.dedent(
+        """
+        class Old:
+            def go(self):
+                return 1
+
+        class New:
+            def go(self):
+                return 2
+
+        T = Old
+
+        def outer():
+            def inner(x: T):
+                return x.go()
+
+            return inner
+
+        def bridge():
+            return outer()
+
+        def relay():
+            return bridge()
+
+        T = New
+        fn = relay()
+        """
+    ).lstrip("\n")
+    idx_after = _index(tmp_path / "r8_relay_after", {M: relay_after})
+    assert _uses(idx_after, "New.go") and _uses(idx_after, "Old.go") == []
+
+    relay_both = textwrap.dedent(
+        """
+        class Old:
+            def go(self):
+                return 1
+
+        class New:
+            def go(self):
+                return 2
+
+        T = Old
+
+        def outer():
+            def inner(x: T):
+                return x.go()
+
+            return inner
+
+        def bridge():
+            return outer()
+
+        def relay():
+            return bridge()
+
+        f1 = relay()
+        T = New
+        f2 = relay()
+        """
+    ).lstrip("\n")
+    idx_both = _index(tmp_path / "r8_relay_both", {M: relay_both})
+    assert _uses(idx_both, "Old.go") and _uses(idx_both, "New.go")
+
+    # 2. 未在重绑前顶层调用的开放函数转发链：bridge -> caller 读取模块终态导出 b，不命中旧值 a
+    open_chain = textwrap.dedent(
+        """
+        def a():
+            return 1
+
+        def b():
+            return 2
+
+        f = a
+        f = b
+
+        def caller():
+            return f()
+
+        def bridge():
+            return caller()
+        """
+    ).lstrip("\n")
+    idx_open = _index(tmp_path / "r8_open_chain", {M: open_chain})
+    assert [(k, q) for k, q in _uses(idx_open, "b") if k == CALL] == [(CALL, f"{M}::caller")]
+    assert [(k, q) for k, q in _uses(idx_open, "a") if k == CALL] == []
+
+    # 3. @overload 存根不污染 mutated_globals、不覆盖真实实现，同时保留存根上的装饰器/默认值/嵌套即时注解求值
+    overload_src = textwrap.dedent(
+        """
+        import typing as t
+        import typing_extensions as te
+        from typing import overload as ov
+
+        def deco_factory():
+            def passthrough(fn):
+                return fn
+
+            return passthrough
+
+        def make_default():
+            return 0
+
+        def ann_marker():
+            return 1
+
+        def ret_marker():
+            return 2
+
+        @ov
+        def decode_clear_or_text(raw, *, multi: bool = False): ...
+
+        @t.overload
+        def decode_clear_or_text(raw, *, multi: bool = True): ...
+
+        @te.overload
+        def decode_clear_or_text(raw, *, multi: int = 0): ...
+
+        def decode_clear_or_text(raw, *, multi=False):
+            return [raw] if multi else raw
+
+        def same_module_caller(raw):
+            one = decode_clear_or_text(raw, multi=False)
+            many = decode_clear_or_text(raw, multi=True)
+            return one, many
+
+        def make_nested():
+            @deco_factory()
+            @ov
+            def helper(x: ann_marker = make_default()) -> ret_marker: ...
+
+            def helper(x=None):
+                return x
+
+            return helper(1)
+        """
+    ).lstrip("\n")
+    idx_ov = _index(tmp_path / "r8_overload", {M: overload_src})
+    decode_refs = [ref for ref in idx_ov.references.get(f"{M}::decode_clear_or_text", ()) if ref.kind == CALL]
+    assert len(decode_refs) == 2
+    assert {ref.source_qual for ref in decode_refs} == {f"{M}::same_module_caller"}
+    assert _uses(idx_ov, "deco_factory") == [(CALL, f"{M}::make_nested")]
+    assert _uses(idx_ov, "make_default") == [(CALL, f"{M}::make_nested")]
+    assert _uses(idx_ov, "ann_marker") == [(REFERENCE, f"{M}::make_nested")]
+    assert _uses(idx_ov, "ret_marker") == [(REFERENCE, f"{M}::make_nested")]
+
+    # 4. 负对照：自定义同名 @overload 装饰器（含遮蔽 typing.overload 与嵌套局部遮蔽）绝不误判为存根
+    shadow_src = textwrap.dedent(
+        """
+        from typing import overload
+
+        def custom_hook():
+            return 1
+
+        def overload(fn):
+            custom_hook()
+            return fn
+
+        @overload
+        def real_top():
+            return 42
+
+        def call_top():
+            return real_top()
+
+        def outer_shadow():
+            def inner_hook():
+                return 2
+
+            def overload(fn):
+                inner_hook()
+                return fn
+
+            @overload
+            def real_inner():
+                return 7
+
+            return real_inner()
+        """
+    ).lstrip("\n")
+    exec(compile(shadow_src, M, "exec", dont_inherit=True), {})
+    idx_shadow = _index(tmp_path / "r8_shadow", {M: shadow_src})
+    assert f"{M}::real_top" in idx_shadow.functions
+    assert [(k, q) for k, q in _uses(idx_shadow, "real_top") if k == CALL] == [(CALL, f"{M}::call_top")]
+    assert _uses(idx_shadow, "custom_hook") == [(CALL, f"{M}::overload")]
+    assert [(k, q) for k, q in _uses(idx_shadow, "outer_shadow.<locals>.real_inner") if k == CALL] == [
+        (CALL, f"{M}::outer_shadow")
+    ]
+    assert _uses(idx_shadow, "outer_shadow.<locals>.inner_hook") == [(CALL, f"{M}::outer_shadow.<locals>.overload")]
+
+
+def test_b1_1_overload_identity_and_late_rebind(tmp_path):
+    # 1. 顶层 typing.overload 存根后重绑自定义同名装饰器：真实 scan 入口下 f/f@5 假死归零、g 保留、自定义 overload 恢复 CALL
+    top_rebind_root = tmp_path / "b1_1_top_rebind"
+    top_rebind_src = textwrap.dedent(
+        """
+        from typing import overload
+
+        @overload
+        def f(x: int) -> int: ...
+
+        @overload
+        def f(x: str) -> str: ...
+
+        def f(x):
+            return x
+
+        def custom_hook():
+            return 1
+
+        def overload(fn):
+            custom_hook()
+            return fn
+
+        @overload
+        def g():
+            return 2
+
+        RESULT = f(1)
+        """
+    ).lstrip("\n")
+    _write(top_rebind_root, _p("core", "__init__.py"), "")
+    _write(top_rebind_root, M, top_rebind_src)
+    scan_res = scanner.scan(str(top_rebind_root), mode="quick")
+    dead_paths = {entry["path"] for entry in scan_res["entries"]}
+    assert not any(path == f"{M}::f" or path.startswith(f"{M}::f@") for path in dead_paths)
+    assert f"{M}::overload" not in dead_paths
+    assert f"{M}::custom_hook" not in dead_paths
+    idx_top = _index(top_rebind_root, {M: top_rebind_src})
+    assert f"{M}::f" in idx_top.functions
+    assert f"{M}::g" in idx_top.functions
+    assert [(k, q) for k, q in _uses(idx_top, "overload") if k == CALL] == [(CALL, "<module>")]
+    assert [(k, q) for k, q in _uses(idx_top, "custom_hook") if k == CALL] == [(CALL, f"{M}::overload")]
+
+    # 2. 嵌套函数在模块末尾重绑自定义 overload 后执行（分开验收）：恢复 active 真实 CALL 及实参 flag=True
+    nested_after_root = tmp_path / "b1_1_nested_after"
+    nested_after_src = textwrap.dedent(
+        """
+        from typing import overload
+
+        def outer():
+            @overload
+            def active(flag=False):
+                return flag
+
+            return active(True)
+
+        def overload(fn):
+            return fn
+
+        OUT = outer()
+        """
+    ).lstrip("\n")
+    idx_nested_after = _index(nested_after_root, {M: nested_after_src})
+    active_calls = [
+        ref for ref in idx_nested_after.references.get(f"{M}::outer.<locals>.active", ()) if ref.kind == CALL
+    ]
+    assert len(active_calls) == 1
+    assert active_calls[0].source_qual == f"{M}::outer"
+    assert active_calls[0].binding is not None
+    flag_origin = dict(active_calls[0].binding.arguments)["flag"]
+    assert any(isinstance(src.expr, ast.Constant) and src.expr.value is True for src in flag_origin.sources)
+    _write(nested_after_root, _p("core", "__init__.py"), "")
+    nested_scan = scanner.scan(str(nested_after_root), mode="quick")
+    assert f"{M}::outer.<locals>.active" not in {entry["path"] for entry in nested_scan["entries"]}
+
+    # 3. 嵌套函数在模块重绑前调用：精确断言实现行号、主名、make -> pick -> New.run、Old.run 无 CALL
+    nested_before_root = tmp_path / "b1_1_nested_before"
+    nested_before_src = textwrap.dedent(
+        """
+        from typing import overload
+
+        class Old:
+            def run(self):
+                return 1
+
+        class New:
+            def run(self):
+                return 2
+
+        def make():
+            @overload
+            def pick(x: Old, flag: bool = False) -> int: ...
+
+            @overload
+            def pick(x: New, flag: bool = False) -> int: ...
+
+            def pick(x, flag=False):
+                return x.run()
+
+            return pick(New(), flag=True)
+
+        OUT = make()
+
+        def overload(fn):
+            return fn
+        """
+    ).lstrip("\n")
+    idx_before = _index(nested_before_root, {M: nested_before_src})
+    pick_qual = f"{M}::make.<locals>.pick"
+    assert pick_qual in idx_before.functions
+    assert idx_before.functions[pick_qual].line == 18
+    pick_calls = [ref for ref in idx_before.references.get(pick_qual, ()) if ref.kind == CALL]
+    assert len(pick_calls) == 1
+    assert pick_calls[0].source_qual == f"{M}::make"
+    assert pick_calls[0].binding is not None
+    pick_flag = dict(pick_calls[0].binding.arguments)["flag"]
+    assert any(isinstance(src.expr, ast.Constant) and src.expr.value is True for src in pick_flag.sources)
+    assert _uses(idx_before, "New.run") == [(CALL, pick_qual)]
+    assert _uses(idx_before, "Old.run") == []
+    _write(nested_before_root, _p("core", "__init__.py"), "")
+    before_scan = scanner.scan(str(nested_before_root), mode="quick")
+    before_dead = {entry["path"] for entry in before_scan["entries"]}
+    assert pick_qual not in before_dead
+    assert f"{M}::New.run" not in before_dead
+    assert f"{M}::Old.run" in before_dead
+
+    # 4. 类体局部重绑前后 + TYPE_CHECKING 独立臂不污染 mutated_globals + 函数局部导入 overload
+    cls_tc_root = tmp_path / "b1_1_cls_tc"
+    cls_tc_src = textwrap.dedent(
+        """
+        from typing import TYPE_CHECKING, overload
+
+        if TYPE_CHECKING:
+            from typing import overload as tc_ov
+
+            @tc_ov
+            def helper(x: int) -> int: ...
+
+            TC_ONLY = 1
+
+        def helper(x):
+            return x
+
+        class Box:
+            @overload
+            def method(self, x: int) -> int: ...
+
+            def method(self, x):
+                return x
+
+            def overload(fn):
+                return fn
+
+            @overload
+            def real_decorated(self):
+                return 9
+
+        def with_local_import():
+            from typing import overload as local_ov
+
+            @local_ov
+            def step(x: int) -> int: ...
+
+            def step(x):
+                return x
+
+            return step(1)
+
+        VAL = (helper(1), Box().method(2), with_local_import())
+        """
+    ).lstrip("\n")
+    ns: dict = {}
+    exec(compile(cls_tc_src, M, "exec"), ns)
+    assert ns["Box"]().real_decorated() == 9
+    mod_info = ModuleInfo(M, parse_source(cls_tc_src, M))
+    assert "helper" not in mod_info.mutated_globals
+    assert "TC_ONLY" not in mod_info.var_names
+    assert "tc_ov" not in mod_info.mutated_globals
+    idx_cls_tc = _index(cls_tc_root, {M: cls_tc_src})
+    assert f"{M}::Box.method" in idx_cls_tc.functions
+    assert f"{M}::Box.real_decorated" in idx_cls_tc.functions
+    assert [(k, q) for k, q in _uses(idx_cls_tc, "Box.method") if k == CALL] == [(CALL, "<module>")]
+    assert [(k, q) for k, q in _uses(idx_cls_tc, "with_local_import.<locals>.step") if k == CALL] == [
+        (CALL, f"{M}::with_local_import")
+    ]
+
+    # 5. try/except ImportError 标准双导入恢复主名，且混合迟绑定（重绑前后双调）保留自定义装饰器与真实实现
+    try_import_root = tmp_path / "b1_1_try_import"
+    try_import_src = textwrap.dedent(
+        """
+        try:
+            from typing import overload
+        except ImportError:
+            from typing_extensions import overload
+
+        class Old:
+            def run(self):
+                return 1
+
+        class New:
+            def run(self):
+                return 2
+
+        @overload
+        def pick(x: Old, flag: bool = False) -> int: ...
+
+        @overload
+        def pick(x: New, flag: bool = False) -> int: ...
+
+        def pick(x, flag=False):
+            return x.run()
+
+        OUT = pick(New(), flag=True)
+        """
+    ).lstrip("\n")
+    idx_try = _index(try_import_root, {M: try_import_src})
+    assert f"{M}::pick" in idx_try.functions
+    assert idx_try.functions[f"{M}::pick"].line == 20
+    assert _uses(idx_try, "New.run") == [(CALL, f"{M}::pick")]
+    assert _uses(idx_try, "Old.run") == []
+    _write(try_import_root, _p("core", "__init__.py"), "")
+    try_dead = {entry["path"] for entry in scanner.scan(str(try_import_root), mode="quick")["entries"]}
+    assert f"{M}::pick" not in try_dead
+    assert f"{M}::Old.run" in try_dead
+
+    mixed_root = tmp_path / "b1_1_mixed"
+    mixed_src = textwrap.dedent(
+        """
+        from typing import overload
+
+        def custom_hook():
+            return 1
+
+        def make():
+            @overload
+            def pick(x: int) -> int: ...
+
+            def pick(x):
+                return x
+
+            return pick(1)
+
+        A = make()
+
+        def overload(fn):
+            custom_hook()
+            return fn
+
+        B = make()
+        """
+    ).lstrip("\n")
+    idx_mixed = _index(mixed_root, {M: mixed_src})
+    assert [(k, q) for k, q in _uses(idx_mixed, "custom_hook") if k == CALL] == [(CALL, f"{M}::overload")]
+    _write(mixed_root, _p("core", "__init__.py"), "")
+    mixed_dead = {entry["path"] for entry in scanner.scan(str(mixed_root), mode="quick")["entries"]}
+    assert f"{M}::custom_hook" not in mixed_dead
+    assert f"{M}::overload" not in mixed_dead
+    assert not any(path.startswith(f"{M}::make.<locals>.pick@10") for path in mixed_dead)
+
+
+def test_b1_2_eager_signature_annotations_single_eval(tmp_path):
+    # 1. 非 future 模块：Python 3.8.10 合法类型夹具 + 4 处独立 pop 杀双次求值变异，且真实独立编译执行零异常
+    eager_src = textwrap.dedent(
+        """
+        from typing import Tuple, overload
+
+        def marker(flag):
+            return int if flag else str
+
+        def positive(pred):
+            return int if pred(1) else str
+
+        def stub_ann():
+            return int
+
+        def ret_ann():
+            return int
+
+        class Target:
+            def go(self):
+                return 1
+
+        def existing():
+            return Target
+
+        def fallback_new():
+            return Target
+
+        mod_handlers = {"data": existing}
+        stub_handlers = {"data": existing}
+        cls_handlers = {"data": existing}
+
+        @overload
+        def api(x: Tuple[int, stub_ann()], s: stub_handlers.pop("data", fallback_new)()) -> ret_ann(): ...
+
+        def api(
+            x: Tuple[int, marker(True)],
+            /,
+            y: Tuple[int, positive(lambda v: v > 0)] = 1,
+            z: mod_handlers.pop("data", fallback_new)() = None,
+        ):
+            return x + y
+
+        class Holder:
+            def method(self, x: cls_handlers.pop("data", fallback_new)()) -> Target:
+                return x
+
+        def outer():
+            handlers = {"data": existing}
+
+            def inner(x: handlers.pop("data", fallback_new)()) -> Target:
+                return x.go()
+
+            return inner
+
+        OUT = (api(1), Holder().method(Target()).go(), outer()(Target()))
+        """
+    ).lstrip("\n")
+    ns: dict = {}
+    exec(compile(eager_src, M, "exec", dont_inherit=True), ns)
+    assert ns["OUT"] == (2, 1, 1)
+
+    idx_eager = _index(tmp_path / "b1_2_eager", {M: eager_src})
+    marker_calls = [ref for ref in idx_eager.references.get(f"{M}::marker", ()) if ref.kind == CALL]
+    assert len(marker_calls) == 1
+    assert marker_calls[0].binding is not None
+    flag_orig = dict(marker_calls[0].binding.arguments)["flag"]
+    assert any(isinstance(src.expr, ast.Constant) and src.expr.value is True for src in flag_orig.sources)
+    assert len([ref for ref in idx_eager.references.get(f"{M}::stub_ann", ()) if ref.kind == CALL]) == 1
+    assert len([ref for ref in idx_eager.references.get(f"{M}::ret_ann", ()) if ref.kind == CALL]) == 1
+    assert len([ref for ref in idx_eager.references.get(f"{M}::positive", ()) if ref.kind == CALL]) == 1
+    lambda_quals = [q for q in idx_eager.functions if "<lambda>" in q]
+    assert len(lambda_quals) == 1
+    assert [ref for ref in idx_eager.references.get(lambda_quals[0], ()) if ref.kind == CALL]
+    # 模块函数、类方法、存根、嵌套函数四处即时注解各自只求值一次（4 次 existing、0 次 fallback_new）
+    assert len([ref for ref in idx_eager.references.get(f"{M}::existing", ()) if ref.kind == CALL]) == 4
+    assert [ref for ref in idx_eager.references.get(f"{M}::fallback_new", ()) if ref.kind == CALL] == []
+    assert _uses(idx_eager, "Target.go") == [
+        (CALL, "<module>"),
+        (CALL, f"{M}::outer.<locals>.inner"),
+    ]
+
+    # 2. 负对照：from __future__ import annotations 保持零提前执行
+    future_src = "from __future__ import annotations\n" + eager_src
+    ns_future: dict = {}
+    exec(compile(future_src, M, "exec", dont_inherit=True), ns_future)
+    assert ns_future["OUT"] == (2, 1, 1)
+    idx_future = _index(tmp_path / "b1_2_future", {M: future_src})
+    assert [ref for ref in idx_future.references.get(f"{M}::marker", ()) if ref.kind == CALL] == []
+    assert [ref for ref in idx_future.references.get(f"{M}::stub_ann", ()) if ref.kind == CALL] == []
+    assert [ref for ref in idx_future.references.get(f"{M}::positive", ()) if ref.kind == CALL] == []
+    assert [ref for ref in idx_future.references.get(f"{M}::existing", ()) if ref.kind == CALL] == []
+    assert [ref for ref in idx_future.references.get(f"{M}::fallback_new", ()) if ref.kind == CALL] == []
+
+
+def test_b1_2_multi_candidate_generic_annotations_deterministic(tmp_path):
+    # 多候选泛型（List / Optional）与混合普通类（List / Box）确定性合流，跨 PYTHONHASHSEED 稳定不漏分支
+    src = textwrap.dedent(
+        """
+        from typing import Generic, List, Optional, TypeVar
+
+        T = TypeVar("T")
+
+        class Target:
+            def from_opt(self):
+                return 1
+
+            def from_list(self):
+                return 2
+
+            def elem_only(self):
+                return 3
+
+        class Box(Generic[T]):
+            def box_only(self):
+                return 4
+
+        def make(flag):
+            Kind = List if flag else Optional
+            Mix = List if flag else Box
+
+            def handle_kind(x: Kind[Target]):
+                x.from_opt()
+                for item in x:
+                    item.from_list()
+
+            def handle_mix(y: Mix[Target]):
+                y.box_only()
+                for item in y:
+                    item.elem_only()
+
+            return handle_kind, handle_mix
+
+        OUT = make(True)
+        """
+    ).lstrip("\n")
+    idx = _index(tmp_path / "b1_2_multi_generic", {M: src})
+    assert _uses(idx, "Target.from_opt") == [(CALL, f"{M}::make.<locals>.handle_kind")]
+    assert _uses(idx, "Target.from_list") == [(CALL, f"{M}::make.<locals>.handle_kind")]
+    assert _uses(idx, "Box.box_only") == [(CALL, f"{M}::make.<locals>.handle_mix")]
+    assert _uses(idx, "Target.elem_only") == [(CALL, f"{M}::make.<locals>.handle_mix")]
+
+
+def test_b2_cross_module_sync_callback_delivery(tmp_path):
+    U = _p("core", "util.py")
+    util_src = textwrap.dedent(
+        """
+        from functools import reduce
+
+        def relay(cb):
+            return cb()
+
+        def relay2(cb):
+            return relay(cb)
+
+        def noop(cb):
+            return None
+
+        def replace_cb(cb):
+            cb = lambda: 1
+            return cb()
+
+        def relay_first(cb, other):
+            return cb()
+
+        def apply_map(cb, xs):
+            return list(map(cb, xs))
+
+        def unconsumed_map(cb, xs):
+            _it = map(cb, xs)
+            return None
+
+        def apply_filter(cb, xs):
+            return list(filter(cb, xs))
+
+        def unconsumed_filter(cb, xs):
+            _it = filter(cb, xs)
+            return None
+
+        def apply_iter2(cb):
+            return list(iter(cb, None))
+
+        def unconsumed_iter2(cb):
+            _it = iter(cb, None)
+            return None
+
+        def consume_iter(it):
+            return list(it)
+
+        def apply_reduce(cb, xs):
+            return reduce(cb, xs)
+
+        def apply_reduce_empty(cb):
+            return reduce(cb, (), 0)
+
+        def apply_sorted(xs, key):
+            return sorted(xs, key=key)
+
+        def rec_relay(cb, n):
+            if n:
+                return rec_relay(cb, n - 1)
+            return cb()
+        """
+    ).lstrip("\n")
+
+    # 1. 重绑前调用（含两跳转发 + 后到需求）：只有 Old.run，绝不被模块终态 New 污染
+    before_src = textwrap.dedent(
+        """
+        from core import util
+
+        class Old:
+            def run(self):
+                return 1
+
+        class New:
+            def run(self):
+                return 2
+
+        dispatch = Old()
+
+        def leaf():
+            return dispatch.run()
+
+        def bridge():
+            return leaf()
+
+        def wrap():
+            return util.relay2(bridge)
+
+        wrap()
+        dispatch = New()
+        """
+    ).lstrip("\n")
+    idx_before = _index(tmp_path / "b2_before", {U: util_src, M: before_src})
+    assert _uses(idx_before, "Old.run") == [(CALL, f"{M}::leaf")]
+    assert _uses(idx_before, "New.run") == []
+
+    # 2. 重绑后调用：只有 New.run，绝无 Old.run
+    after_src = textwrap.dedent(
+        """
+        from core import util
+
+        class Old:
+            def run(self):
+                return 1
+
+        class New:
+            def run(self):
+                return 2
+
+        dispatch = Old()
+
+        def bridge():
+            return dispatch.run()
+
+        def wrap():
+            return util.relay(bridge)
+
+        dispatch = New()
+        wrap()
+        """
+    ).lstrip("\n")
+    idx_after = _index(tmp_path / "b2_after", {U: util_src, M: after_src})
+    assert _uses(idx_after, "New.run") == [(CALL, f"{M}::bridge")]
+    assert _uses(idx_after, "Old.run") == []
+
+    # 3. 重绑前后均调用：双见 Old.run 与 New.run
+    both_src = textwrap.dedent(
+        """
+        from core import util
+
+        class Old:
+            def run(self):
+                return 1
+
+        class New:
+            def run(self):
+                return 2
+
+        dispatch = Old()
+
+        def bridge():
+            return dispatch.run()
+
+        def wrap():
+            return util.relay(bridge)
+
+        wrap()
+        dispatch = New()
+        wrap()
+        """
+    ).lstrip("\n")
+    idx_both = _index(tmp_path / "b2_both", {U: util_src, M: both_src})
+    assert _uses(idx_both, "Old.run") == [(CALL, f"{M}::bridge")]
+    assert _uses(idx_both, "New.run") == [(CALL, f"{M}::bridge")]
+
+    # 4. 仅传递未调用 / 形参被 lambda 局部替换 / 未消费 map/filter/iter / 空序列 reduce 均不投递 Old，局部闭包也不被投递
+    uncalled_src = textwrap.dedent(
+        """
+        from core import util
+
+        class Old:
+            def run(self):
+                return 1
+
+        class New:
+            def run(self):
+                return 2
+
+        class LocalOnly:
+            def run(self):
+                return 3
+
+        dispatch = Old()
+
+        def bridge(*_args):
+            return dispatch.run()
+
+        def wrap_local():
+            local_obj = LocalOnly()
+
+            def local_cb(*_args):
+                return local_obj.run()
+
+            util.noop(local_cb)
+            util.replace_cb(local_cb)
+            util.unconsumed_map(local_cb, [1])
+            util.unconsumed_filter(local_cb, [1])
+            util.unconsumed_iter2(local_cb)
+            util.apply_reduce_empty(local_cb)
+
+        util.noop(bridge)
+        util.replace_cb(bridge)
+        util.unconsumed_map(bridge, [1])
+        util.unconsumed_filter(bridge, [1])
+        util.unconsumed_iter2(bridge)
+        util.apply_reduce_empty(bridge)
+        wrap_local()
+        dispatch = New()
+        """
+    ).lstrip("\n")
+    idx_uncalled = _index(tmp_path / "b2_uncalled", {U: util_src, M: uncalled_src})
+    assert _uses(idx_uncalled, "Old.run") == []
+    assert _uses(idx_uncalled, "LocalOnly.run") == []
+    assert [ref for ref in idx_uncalled.references.get(f"{M}::bridge", ()) if ref.kind == CALL] == []
+
+    # 5. 双形参交换不同回调不串槽：f1 仅在 Old 时进入 cb 槽，f2 仅在 New 时进入 cb 槽
+    swap_src = textwrap.dedent(
+        """
+        from core import util
+
+        class Old:
+            def run1(self):
+                return 1
+
+            def run2(self):
+                return 2
+
+        class New:
+            def run1(self):
+                return 3
+
+            def run2(self):
+                return 4
+
+        dispatch = Old()
+
+        def f1():
+            return dispatch.run1()
+
+        def f2():
+            return dispatch.run2()
+
+        util.relay_first(f1, f2)
+        dispatch = New()
+        util.relay_first(f2, f1)
+        """
+    ).lstrip("\n")
+    idx_swap = _index(tmp_path / "b2_swap", {U: util_src, M: swap_src})
+    assert _uses(idx_swap, "Old.run1") == [(CALL, f"{M}::f1")]
+    assert _uses(idx_swap, "New.run1") == []
+    assert _uses(idx_swap, "New.run2") == [(CALL, f"{M}::f2")]
+    assert _uses(idx_swap, "Old.run2") == []
+
+    # 6. 跨模块 map / filter / 双参 iter / 跨模块消费 LazyIter / reduce / sorted(key=...) / 递归转发：均精准投递 Old
+    hof_src = textwrap.dedent(
+        """
+        from core import util
+
+        class Old:
+            def run_map(self): return 1
+            def run_filter(self): return 1
+            def run_iter2(self): return 1
+            def run_consume(self): return 1
+            def run_reduce(self): return 1
+            def run_sort(self): return 1
+            def run_rec(self): return 1
+
+        class New:
+            def run_map(self): return 2
+            def run_filter(self): return 2
+            def run_iter2(self): return 2
+            def run_consume(self): return 2
+            def run_reduce(self): return 2
+            def run_sort(self): return 2
+            def run_rec(self): return 2
+
+        dispatch = Old()
+
+        def cb_map(x): return dispatch.run_map()
+        def cb_filter(x): return dispatch.run_filter()
+        iter_steps = [1, None]
+        def cb_iter2():
+            dispatch.run_iter2()
+            return iter_steps.pop(0)
+        def cb_consume(x): return dispatch.run_consume()
+        def cb_reduce(a, b): return dispatch.run_reduce()
+        def cb_sort(x): return dispatch.run_sort()
+        def cb_rec(): return dispatch.run_rec()
+
+        util.apply_map(cb_map, [1])
+        util.apply_filter(cb_filter, [1])
+        util.apply_iter2(cb_iter2)
+        util.consume_iter(map(cb_consume, [1]))
+        util.apply_reduce(cb_reduce, [1, 2])
+        util.apply_sorted([1, 2], key=cb_sort)
+        util.rec_relay(cb_rec, 2)
+        dispatch = New()
+        """
+    ).lstrip("\n")
+    idx_hof = _index(tmp_path / "b2_hof", {U: util_src, M: hof_src})
+    for suffix, fn_name in [
+        ("run_map", "cb_map"),
+        ("run_filter", "cb_filter"),
+        ("run_iter2", "cb_iter2"),
+        ("run_consume", "cb_consume"),
+        ("run_reduce", "cb_reduce"),
+        ("run_sort", "cb_sort"),
+        ("run_rec", "cb_rec"),
+    ]:
+        assert _uses(idx_hof, f"Old.{suffix}") == [(CALL, f"{M}::{fn_name}")]
+        assert _uses(idx_hof, f"New.{suffix}") == []
+
+    # 7. 普通真实跨域直调保留原有跨域终态语义
+    direct_util = textwrap.dedent(
+        """
+        from core import m
+
+        def direct_call():
+            return m.bridge()
+        """
+    ).lstrip("\n")
+    direct_src = textwrap.dedent(
+        """
+        class Old:
+            def run(self):
+                return 1
+
+        class New:
+            def run(self):
+                return 2
+
+        dispatch = Old()
+
+        def bridge():
+            return dispatch.run()
+
+        dispatch = New()
+        """
+    ).lstrip("\n")
+    idx_direct = _index(tmp_path / "b2_direct", {U: direct_util, M: direct_src})
+    assert _uses(idx_direct, "New.run") == [(CALL, f"{M}::bridge")]
+    assert _uses(idx_direct, "Old.run") == []
+
+
+def test_b2_1_field_supply_and_partial_callback_precision(tmp_path):
+    U = _p("core", "util.py")
+    util_src = textwrap.dedent(
+        """
+        def run_box(b):
+            return b.cb()
+
+        def relay(fn):
+            return fn()
+
+        def call_arg(x):
+            return x()
+
+        def ignore_arg(x):
+            return 1
+        """
+    ).lstrip("\n")
+
+    # 1. 本地对象字段不提前捕获，真实调用时用当时活动帧；跨模块传对象与 setattr 均精准投递
+    local_field_src = textwrap.dedent(
+        """
+        class Old:
+            def run_before(self): return 1
+            def run_after(self): return 2
+
+        class New:
+            def run_before(self): return 3
+            def run_after(self): return 4
+
+        class BoxBefore:
+            pass
+
+        class BoxAfter:
+            pass
+
+        def run():
+            dispatch = Old()
+
+            def cb_before():
+                return dispatch.run_before()
+
+            def cb_after():
+                return dispatch.run_after()
+
+            b1 = BoxBefore()
+            b1.cb = cb_before
+            b1.cb()
+
+            b2 = BoxAfter()
+            setattr(b2, "cb", cb_after)
+            dispatch = New()
+            b2.cb()
+
+        run()
+        """
+    ).lstrip("\n")
+    idx_local = _index(tmp_path / "b2_1_local_field", {M: local_field_src})
+    assert _uses(idx_local, "Old.run_before") == [(CALL, f"{M}::run.<locals>.cb_before")]
+    assert _uses(idx_local, "New.run_before") == []
+    assert _uses(idx_local, "New.run_after") == [(CALL, f"{M}::run.<locals>.cb_after")]
+    assert _uses(idx_local, "Old.run_after") == []
+
+    cross_field_src = textwrap.dedent(
+        """
+        from core import util
+
+        class Old:
+            def run_obj(self): return 1
+            def run_set(self): return 2
+
+        class New:
+            def run_obj(self): return 3
+            def run_set(self): return 4
+
+        class BoxA:
+            pass
+
+        class BoxB:
+            pass
+
+        dispatch = Old()
+
+        def cb_obj():
+            return dispatch.run_obj()
+
+        def cb_set():
+            return dispatch.run_set()
+
+        def run():
+            ba = BoxA()
+            ba.cb = cb_obj
+            util.run_box(ba)
+
+            bb = BoxB()
+            setattr(bb, "cb", cb_set)
+            util.run_box(bb)
+
+        run()
+        dispatch = New()
+        """
+    ).lstrip("\n")
+    idx_cross = _index(tmp_path / "b2_1_cross_field", {U: util_src, M: cross_field_src})
+    assert _uses(idx_cross, "Old.run_obj") == [(CALL, f"{M}::cb_obj")]
+    assert _uses(idx_cross, "New.run_obj") == []
+    assert _uses(idx_cross, "Old.run_set") == [(CALL, f"{M}::cb_set")]
+    assert _uses(idx_cross, "New.run_set") == []
+
+    # 2. partial(other, bridge)：调用预绑实参恢复 Old.run，未调用预绑实参绝不提前投递
+    partial_src = textwrap.dedent(
+        """
+        from functools import partial
+        from core import util
+
+        class Old:
+            def run_called(self): return 1
+            def run_ignored(self): return 2
+
+        class New:
+            def run_called(self): return 3
+            def run_ignored(self): return 4
+
+        dispatch = Old()
+
+        def cb_called():
+            return dispatch.run_called()
+
+        def cb_ignored():
+            return dispatch.run_ignored()
+
+        def run():
+            p_called = partial(util.call_arg, cb_called)
+            p_ignored = partial(util.ignore_arg, cb_ignored)
+            util.relay(p_called)
+            util.relay(p_ignored)
+
+        run()
+        dispatch = New()
+        """
+    ).lstrip("\n")
+    idx_partial = _index(tmp_path / "b2_1_partial", {U: util_src, M: partial_src})
+    assert _uses(idx_partial, "Old.run_called") == [(CALL, f"{M}::cb_called")]
+    assert _uses(idx_partial, "New.run_called") == []
+    assert _uses(idx_partial, "Old.run_ignored") == []
+    assert [ref for ref in idx_partial.references.get(f"{M}::cb_ignored", ()) if ref.kind == CALL] == []
+
+
+def test_b2_2_construction_origin_and_seven_compound_no_cross_slot(tmp_path):
+    U = _p("core", "util.py")
+    util_src = textwrap.dedent(
+        """
+        from functools import partial
+
+        def rebind_after_map(cb, other):
+            it = map(cb, [1])
+            cb = other
+            return [x for x in it]
+
+        def consume_star_and_extend(cb_star, other, ext_iter):
+            it1 = map(cb_star, [1])
+            cb_star = other
+            xs = [*it1]
+            xs.extend(ext_iter)
+            return xs
+
+        def s1_list_map_list(cb, other):
+            return list(map(cb, [other]))
+
+        def s2_list_map_tuple(cb, other):
+            return list(map(cb, (other,)))
+
+        def s3_var_map_list(cb, other):
+            x = map(cb, [other])
+            return list(x)
+
+        def s4_tuple_subscript(cb, other):
+            p = (cb, other)
+            return p[0]()
+
+        def s5_dict_subscript(cb, other):
+            p = {"a": cb, "b": other}
+            return p["a"]()
+
+        def s6_tuple_unpack(cb, other):
+            a, b = cb, other
+            return a()
+
+        def s7_partial_call(cb, other):
+            return partial(cb, other)()
+        """
+    ).lstrip("\n")
+
+    # 1. 构造后 cb = other 重绑 + 推导式 / 星号展开 / extend 独立回调，杀死 extend 丢 sync_slots 变异
+    rebind_src = textwrap.dedent(
+        """
+        from core import util
+
+        class Old:
+            def run_cb(self): return 1
+            def run_star(self): return 2
+            def run_extend(self): return 3
+            def run_other(self): return 4
+
+        class New:
+            def run_cb(self): return 5
+            def run_star(self): return 6
+            def run_extend(self): return 7
+            def run_other(self): return 8
+
+        dispatch = Old()
+
+        def f_cb(x): return dispatch.run_cb()
+        def f_star(x): return dispatch.run_star()
+        def f_extend(x): return dispatch.run_extend()
+        def f_other(x): return dispatch.run_other()
+
+        util.rebind_after_map(f_cb, f_other)
+        util.consume_star_and_extend(f_star, f_other, filter(f_extend, [1]))
+        dispatch = New()
+        """
+    ).lstrip("\n")
+    idx_rebind = _index(tmp_path / "b2_2_rebind", {U: util_src, M: rebind_src})
+    assert _uses(idx_rebind, "Old.run_cb") == [(CALL, f"{M}::f_cb")]
+    assert _uses(idx_rebind, "New.run_cb") == []
+    assert _uses(idx_rebind, "Old.run_star") == [(CALL, f"{M}::f_star")]
+    assert _uses(idx_rebind, "New.run_star") == []
+    assert _uses(idx_rebind, "Old.run_extend") == [(CALL, f"{M}::f_extend")]
+    assert _uses(idx_rebind, "New.run_extend") == []
+    assert _uses(idx_rebind, "Old.run_other") == []
+    assert [ref for ref in idx_rebind.references.get(f"{M}::f_other", ()) if ref.kind == CALL] == []
+
+    # 2. 7 类复合场景全交换对照：f1 仅在 Old 时走主位，f2 仅在 New 时走主位，严禁串槽
+    for fn_name in (
+        "s1_list_map_list",
+        "s2_list_map_tuple",
+        "s3_var_map_list",
+        "s4_tuple_subscript",
+        "s5_dict_subscript",
+        "s6_tuple_unpack",
+        "s7_partial_call",
+    ):
+        swap_src = textwrap.dedent(
+            f"""
+            from core import util
+
+            class Old:
+                def run1(self): return 1
+                def run2(self): return 2
+
+            class New:
+                def run1(self): return 3
+                def run2(self): return 4
+
+            dispatch = Old()
+
+            def f1(*_a): return dispatch.run1()
+            def f2(*_a): return dispatch.run2()
+
+            util.{fn_name}(f1, f2)
+            dispatch = New()
+            util.{fn_name}(f2, f1)
+            """
+        ).lstrip("\n")
+        idx_s = _index(tmp_path / f"b2_2_{fn_name}", {U: util_src, M: swap_src})
+        assert _uses(idx_s, "Old.run1") == [(CALL, f"{M}::f1")], fn_name
+        assert _uses(idx_s, "New.run1") == [], fn_name
+        assert _uses(idx_s, "New.run2") == [(CALL, f"{M}::f2")], fn_name
+        assert _uses(idx_s, "Old.run2") == [], fn_name
+
+
+def test_b2_3_empty_and_single_element_callback_short_circuit(tmp_path):
+    src = textwrap.dedent(
+        """
+        from functools import reduce
+
+        def dead_reduce_list(a, b): return a + b
+        def dead_reduce_tup(a, b): return a + b
+        def dead_sorted_tup(x): return x
+        def dead_list_sort(x): return x
+        def dead_max_empty(x): return x
+
+        def live_reduce_init_none(a, b): return b
+        def live_reduce_two(a, b): return a + b
+        def live_reduce_mut_append(a, b): return a + b
+        def live_reduce_mut_mul(a, b): return a + b
+        def live_reduce_mut_iadd(a, b): return a + b
+        def live_sorted_single(x): return x
+        def live_sort_single(x): return x
+        def live_min_single(x): return x
+        def live_reduce_unknown(a, b): return a + b
+
+        # 短路零调用
+        reduce(dead_reduce_list, [1])
+        reduce(dead_reduce_tup, (1,))
+        sorted((), key=dead_sorted_tup)
+        [].sort(key=dead_list_sort)
+        max((), default=0, key=dead_max_empty)
+
+        # 真实调用保留
+        reduce(live_reduce_init_none, [1], None)
+        reduce(live_reduce_two, [1, 2])
+        xs1 = [1]
+        xs1.append(2)
+        reduce(live_reduce_mut_append, xs1)
+        xs2 = [1]
+        xs2 *= 2
+        reduce(live_reduce_mut_mul, xs2)
+        xs3 = [1]
+        xs3 += [2]
+        reduce(live_reduce_mut_iadd, xs3)
+        sorted([1], key=live_sorted_single)
+        [1].sort(key=live_sort_single)
+        min([1], key=live_min_single)
+
+        def with_unknown(xs):
+            return reduce(live_reduce_unknown, xs)
+        """
+    ).lstrip("\n")
+    idx = _index(tmp_path / "b2_3_short_circuit", {M: src})
+    for dead_fn in (
+        "dead_reduce_list",
+        "dead_reduce_tup",
+        "dead_sorted_tup",
+        "dead_list_sort",
+        "dead_max_empty",
+    ):
+        assert [ref for ref in idx.references.get(f"{M}::{dead_fn}", ()) if ref.kind == CALL] == [], dead_fn
+    for live_fn in (
+        "live_reduce_init_none",
+        "live_reduce_two",
+        "live_reduce_mut_append",
+        "live_reduce_mut_mul",
+        "live_reduce_mut_iadd",
+        "live_sorted_single",
+        "live_sort_single",
+        "live_min_single",
+        "live_reduce_unknown",
+    ):
+        assert [ref for ref in idx.references.get(f"{M}::{live_fn}", ()) if ref.kind == CALL], live_fn
+
+
+def _exec_isolated_pkg(modules: dict) -> dict:
+    """在隔离内存模块表下以 ``compile(..., dont_inherit=True)`` 真实执行 Python 3.8.10 夹具源码。"""
+    saved = {}
+    created = []
+    pkg_name = "dcu_exec_pkg"
+    pkg_mod = types.ModuleType(pkg_name)
+    pkg_mod.__path__ = []  # type: ignore[attr-defined]
+    sys.modules[pkg_name] = pkg_mod
+    created.append(pkg_name)
+    last_ns: dict = {}
+    try:
+        for mod_name, src in modules.items():
+            full = f"{pkg_name}.{mod_name}"
+            if full in sys.modules:
+                saved[full] = sys.modules[full]
+            mod = types.ModuleType(full)
+            sys.modules[full] = mod
+            setattr(pkg_mod, mod_name, mod)
+            created.append(full)
+            rewritten = src.replace("from core import ", f"from {pkg_name} import ")
+            exec(compile(rewritten, f"{mod_name}.py", "exec", dont_inherit=True), mod.__dict__)
+            last_ns = mod.__dict__
+        return last_ns
+    finally:
+        for name in reversed(created):
+            if name in saved:
+                sys.modules[name] = saved[name]
+            else:
+                sys.modules.pop(name, None)
+
+
+def test_d1_overload_comp_slice_tc_and_genexp_timing(tmp_path):
+    # 1. 急切推导式 / Py3.8 下标切片 / 非 future 注解 / 生成器延后重绑消费 + TYPE_CHECKING 静态分支不污染运行期函数
+    src = textwrap.dedent(
+        """
+        from typing import TYPE_CHECKING, overload
+
+        class Target:
+            def run(self, flag=False):
+                return flag
+
+        def custom(fn):
+            return fn
+
+        def rebind_ov():
+            global overload
+            overload = custom
+            return 0
+
+        def tc_only_target():
+            @overload
+            def pick(x: int) -> int: ...
+
+            def pick(x):
+                return x
+
+            return pick(1)
+
+        if TYPE_CHECKING:
+            overload = custom
+            tc_only_target()
+
+            @overload
+            def tc_stub(x: int) -> int: ...
+
+        TC_RES = tc_only_target()
+
+        # 生成器构造在重绑前，消费在重绑后：消费时 overload 已为 custom，故 real_after_gen 保留并恢复 Target.run(flag=True)
+        def make_after_gen():
+            @overload
+            def real_after_gen():
+                return Target().run(True)
+
+            return real_after_gen()
+
+        gen = (make_after_gen() for _ in [1])
+
+        class Grid:
+            def __getitem__(self, item):
+                return item
+
+        _ = [rebind_ov() for _ in [1]]
+        _ = Grid()[rebind_ov():rebind_ov(), rebind_ov()]
+
+        def ann_rebind(x: (rebind_ov(), int)[1]):
+            return x
+
+        RES = (list(gen), ann_rebind(1), TC_RES)
+        """
+    ).lstrip("\n")
+    ns = _exec_isolated_pkg({"m": src})
+    assert ns["RES"] == ([True], 1, 1)
+
+    idx = _index(tmp_path / "d1_combo", {M: src})
+    # 生成器延后消费后 real_after_gen 不被误分类为存根，Target.run 恢复 flag=True 调用
+    run_calls = [ref for ref in idx.references.get(f"{M}::Target.run", ()) if ref.kind == CALL]
+    assert len(run_calls) == 1
+    assert run_calls[0].binding is not None
+    flag_orig = dict(run_calls[0].binding.arguments)["flag"]
+    assert any(isinstance(s.expr, ast.Constant) and s.expr.value is True for s in flag_orig.sources)
+    # 静态分支内 overload=custom + tc_only_target() 绝不污染运行期 tc_only_target.<locals>.pick 的实现行号
+    assert f"{M}::tc_only_target.<locals>.pick" in idx.functions
+    assert idx.functions[f"{M}::tc_only_target.<locals>.pick"].line == 19
+    assert not any("@17" in q for q in idx.functions)
+    # 静态分支内自身声明的 tc_stub 因之前 overload=custom 而非标准存根；独立测试静态分支内标准 @overload 存根分类
+    tc_std_src = textwrap.dedent(
+        """
+        from typing import TYPE_CHECKING, overload
+
+        if TYPE_CHECKING:
+            @overload
+            def tc_stub(x: int) -> int: ...
+
+        def tc_stub(x):
+            return x
+        """
+    ).lstrip("\n")
+    tc_mod = ModuleInfo(M, parse_source(tc_std_src, M))
+    tc_stub_nodes = sorted(
+        (node for node in ast.walk(tc_mod.tree) if isinstance(node, ast.FunctionDef) and node.name == "tc_stub"),
+        key=lambda n: n.lineno,
+    )
+    assert len(tc_stub_nodes) == 2
+    assert id(tc_stub_nodes[0]) in tc_mod.overload_stub_nodes
+    assert id(tc_stub_nodes[1]) not in tc_mod.overload_stub_nodes
+
+    # 2. 独立核验急切推导式、Py3.8 ExtSlice、非 future 注解与 for 消费生成器各自触发重绑，不误判为存根并恢复调用
+    for label, trigger in (
+        ("listcomp", "_ = [rebind_ov() for _ in [1]]"),
+        ("dictcomp", "_ = {k: rebind_ov() for k in [1]}"),
+        ("extslice", "_ = Grid()[0:1, rebind_ov()]"),
+        ("eager_ann", "def f_ann(x: (rebind_ov(), int)[1]): return x"),
+        ("gen_for", "g = (rebind_ov() for _ in [1])\nfor _ in g: pass"),
+    ):
+        case_src = (
+            textwrap.dedent(
+                """
+                from typing import overload
+
+                def custom(fn):
+                    return fn
+
+                def rebind_ov():
+                    global overload
+                    overload = custom
+                    return 0
+
+                class Grid:
+                    def __getitem__(self, item):
+                        return item
+                """
+            ).lstrip("\n")
+            + f"\n{trigger}\n\n"
+            + textwrap.dedent(
+                """
+                def run_case():
+                    @overload
+                    def kept():
+                        return 7
+
+                    return kept()
+
+                OUT = run_case()
+                """
+            ).lstrip("\n")
+        )
+        c_ns = _exec_isolated_pkg({"m": case_src})
+        assert c_ns["OUT"] == 7, label
+        c_mod = ModuleInfo(M, parse_source(case_src, M))
+        kept_nodes = [
+            node for node in ast.walk(c_mod.tree) if isinstance(node, ast.FunctionDef) and node.name == "kept"
+        ]
+        assert len(kept_nodes) == 1 and id(kept_nodes[0]) not in c_mod.overload_stub_nodes, label
+        c_idx = _index(tmp_path / f"d1_{label}", {M: case_src})
+        kept_qual = f"{M}::run_case.<locals>.kept"
+        assert kept_qual in c_idx.functions, label
+        assert [ref for ref in c_idx.references.get(kept_qual, ()) if ref.kind == CALL], label
+
+
+def test_d2_compound_target_data_separation_and_late_rebind(tmp_path):
+    U = _p("core", "util.py")
+    util_src = textwrap.dedent(
+        """
+        def relay(fn):
+            return fn()
+
+        def relay_deep(fn):
+            return relay(fn)
+
+        def apply_cb(cb):
+            return cb()
+
+        def consume_discard(it):
+            list(it)
+            return None
+
+        def consume_return(it):
+            return list(it)
+        """
+    ).lstrip("\n")
+
+    # 1. relay(partial(cb, other)) 与 consume_discard(map/filter(cb, [other])) 严禁把数据槽混入外层目标串槽
+    no_cross_src = textwrap.dedent(
+        """
+        from functools import partial
+        from core import util
+
+        class Old:
+            def r1(self): return 1
+            def r2(self): return 2
+
+        class New:
+            def r1(self): return 3
+            def r2(self): return 4
+
+        dispatch = Old()
+
+        def f1(*_a): return dispatch.r1()
+        def f2(*_a): return dispatch.r2()
+
+        util.relay(partial(f1, f2))
+        util.consume_discard(map(f1, [f2]))
+        util.consume_discard(filter(f1, [f2]))
+        dispatch = New()
+        util.relay(partial(f2, f1))
+        util.consume_discard(map(f2, [f1]))
+        util.consume_discard(filter(f2, [f1]))
+        """
+    ).lstrip("\n")
+    _exec_isolated_pkg({"util": util_src, "m": no_cross_src})
+    idx_nc = _index(tmp_path / "d2_no_cross", {U: util_src, M: no_cross_src})
+    assert _uses(idx_nc, "Old.r1") == [(CALL, f"{M}::f1")]
+    assert _uses(idx_nc, "New.r1") == []
+    assert _uses(idx_nc, "New.r2") == [(CALL, f"{M}::f2")]
+    assert _uses(idx_nc, "Old.r2") == []
+
+    # 2. 构造 partial / map / filter 后重绑再传参（含多层 relay_deep），真实被调内嵌数据必须读取 New 而非 Old
+    late_src = textwrap.dedent(
+        """
+        from functools import partial
+        from core import util
+
+        class Old:
+            def rp(self): return 1
+            def rm(self): return 2
+            def rf(self): return 3
+
+        class New:
+            def rp(self): return 4
+            def rm(self): return 5
+            def rf(self): return 6
+
+        dispatch = Old()
+
+        def inner_p(): return dispatch.rp()
+        def inner_m(): return dispatch.rm()
+        def inner_f(): return dispatch.rf()
+
+        p = partial(util.apply_cb, inner_p)
+        m_it = map(util.apply_cb, [inner_m])
+        f_it = filter(util.apply_cb, [inner_f])
+        dispatch = New()
+        OUT = (util.relay_deep(p), util.consume_discard(m_it), util.consume_discard(f_it))
+        """
+    ).lstrip("\n")
+    l_ns = _exec_isolated_pkg({"util": util_src, "m": late_src})
+    assert l_ns["OUT"] == (4, None, None)
+    idx_late = _index(tmp_path / "d2_late", {U: util_src, M: late_src})
+    assert _uses(idx_late, "New.rp") == [(CALL, f"{M}::inner_p")]
+    assert _uses(idx_late, "Old.rp") == []
+    assert _uses(idx_late, "New.rm") == [(CALL, f"{M}::inner_m")]
+    assert _uses(idx_late, "Old.rm") == []
+    assert _uses(idx_late, "New.rf") == [(CALL, f"{M}::inner_f")]
+    assert _uses(idx_late, "Old.rf") == []
+
+
+def test_d3_iter_next_reversed_tuple_and_dict_views_sync_sources(tmp_path):
+    U = _p("core", "util.py")
+    util_src = textwrap.dedent(
+        """
+        def via_next_iter(it):
+            return next(iter(it))()
+
+        def via_next_iter_list(bridge):
+            return next(iter([bridge]))()
+
+        def via_next_reversed(it):
+            return next(reversed(it))()
+
+        def via_tuple_for(it):
+            for fn in (it,):
+                return fn()
+
+        def via_dict_copy(d):
+            c = d.copy()
+            return c["fn"]()
+
+        def via_dict_values(d):
+            for fn in d.values():
+                return fn()
+
+        def via_dict_items(d):
+            for _k, fn in d.items():
+                return fn()
+
+        def via_zip_first_only(xs, ys):
+            for a, _b in zip(xs, ys):
+                return a()
+        """
+    ).lstrip("\n")
+    src = textwrap.dedent(
+        """
+        from core import util
+
+        class Old:
+            def run(self): return 1
+            def other(self): return 2
+
+        class New:
+            def run(self): return 3
+            def other(self): return 4
+
+        dispatch = Old()
+
+        def f_next(): return dispatch.run()
+        def f_bridge(): return dispatch.run()
+        def f_rev(): return dispatch.run()
+        def f_tup(): return dispatch.run()
+        def f_copy(): return dispatch.run()
+        def f_vals(): return dispatch.run()
+        def f_items(): return dispatch.run()
+        def f_zip1(): return dispatch.run()
+        def f_zip2(): return dispatch.other()
+
+        OUT = (
+            util.via_next_iter([f_next]),
+            util.via_next_iter_list(f_bridge),
+            util.via_next_reversed([f_rev]),
+            util.via_tuple_for(f_tup),
+            util.via_dict_copy({"fn": f_copy}),
+            util.via_dict_values({"fn": f_vals}),
+            util.via_dict_items({"fn": f_items}),
+            util.via_zip_first_only([f_zip1], [f_zip2]),
+        )
+        dispatch = New()
+        """
+    ).lstrip("\n")
+    ns = _exec_isolated_pkg({"util": util_src, "m": src})
+    assert ns["OUT"] == (1, 1, 1, 1, 1, 1, 1, 1)
+    idx = _index(tmp_path / "d3_sources", {U: util_src, M: src})
+    assert _uses(idx, "Old.run") == [
+        (CALL, f"{M}::f_bridge"),
+        (CALL, f"{M}::f_copy"),
+        (CALL, f"{M}::f_items"),
+        (CALL, f"{M}::f_next"),
+        (CALL, f"{M}::f_rev"),
+        (CALL, f"{M}::f_tup"),
+        (CALL, f"{M}::f_vals"),
+        (CALL, f"{M}::f_zip1"),
+    ]
+    assert _uses(idx, "New.run") == []
+    assert _uses(idx, "Old.other") == []
+    assert [ref for ref in idx.references.get(f"{M}::f_zip2", ()) if ref.kind == CALL] == []
+
+
+def test_d4_genexp_laziness_cross_unit_rebind_and_consumers(tmp_path):
+    U = _p("core", "util.py")
+    util_src = textwrap.dedent(
+        """
+        def consume(it):
+            return list(it)
+
+        def ignore(it):
+            return None
+
+        def call_all(it):
+            return [fn() for fn in it]
+        """
+    ).lstrip("\n")
+    src = textwrap.dedent(
+        """
+        from core import util
+
+        class IterBox:
+            def __init__(self, vals):
+                self._vals = list(vals)
+            def __iter__(self):
+                return self
+            def __next__(self):
+                if not self._vals:
+                    raise StopIteration
+                return self._vals.pop(0)
+
+        def dead_zip_empty(x): return x + 1
+        def live_zip_right(x): return x + 1
+        def live_zip_left(x): return x + 1
+        def dead_unconsumed(x): return x + 1
+        def dead_ignored(x): return x + 1
+        def live_join(x): return str(x)
+        def live_fromkeys(x): return x
+
+        # 1. zip 短路与未消费生成器零回调
+        A = list(zip([], (dead_zip_empty(x) for x in IterBox([1]))))
+        B = list(zip([1], (live_zip_right(x) for x in IterBox([1]))))
+        C = list(zip((live_zip_left(x) for x in IterBox([1])), []))
+        _unused = (dead_unconsumed(x) for x in [1])
+        util.ignore((dead_ignored(x) for x in [1]))
+
+        # 2. 字符串字面量 join 与 dict.fromkeys 真实消费路径
+        J = ",".join(live_join(x) for x in [1, 2])
+        K = dict.fromkeys(live_fromkeys(x) for x in [1, 2])
+
+        # 3. 创建后重绑再交给外部函数消费（含先 ignore 再重绑再 consume、传出后再重绑、以及 return 后消费）
+        class Old:
+            def run_pass(self): return 10
+            def run_ret(self): return 20
+            def run_cb(self): return 30
+            def run_after(self): return 40
+
+        class New:
+            def run_pass(self): return 11
+            def run_ret(self): return 21
+            def run_cb(self): return 31
+            def run_after(self): return 41
+
+        dispatch = Old()
+        g_pass = (dispatch.run_pass() for _ in [1])
+        util.ignore(g_pass)
+        dispatch = New()
+        P = util.consume(g_pass)
+
+        def make_ret():
+            local_d = Old()
+            g = (local_d.run_ret() for _ in [1])
+            box = [g]
+            local_d = New()
+            return box
+
+        R = list(make_ret()[0])
+
+        def cb_fn():
+            return dispatch.run_cb()
+
+        dispatch = Old()
+        g_cb = (cb_fn for _ in [1])
+        dispatch = New()
+        CB = util.call_all(g_cb)
+
+        dispatch = Old()
+        g_before = (dispatch.run_after() for _ in [1])
+        BF = util.consume(g_before)
+        dispatch = New()
+
+        OUT = (A, B, C, J, sorted(K), P, R, CB, BF)
+        """
+    ).lstrip("\n")
+    ns = _exec_isolated_pkg({"util": util_src, "m": src})
+    assert ns["OUT"] == ([], [(1, 2)], [], "1,2", [1, 2], [11], [21], [31], [40])
+    idx = _index(tmp_path / "d4_genexp", {U: util_src, M: src})
+    for dead_fn in ("dead_zip_empty", "dead_unconsumed", "dead_ignored"):
+        assert [ref for ref in idx.references.get(f"{M}::{dead_fn}", ()) if ref.kind == CALL] == [], dead_fn
+    for live_fn in ("live_zip_right", "live_zip_left", "live_join", "live_fromkeys"):
+        assert [ref for ref in idx.references.get(f"{M}::{live_fn}", ()) if ref.kind == CALL], live_fn
+    assert _uses(idx, "New.run_pass") == [(CALL, "<module>")]
+    assert _uses(idx, "Old.run_pass") == []
+    assert _uses(idx, "New.run_ret") == [(CALL, f"{M}::make_ret")]
+    assert _uses(idx, "Old.run_ret") == []
+    assert _uses(idx, "New.run_cb") == [(CALL, f"{M}::cb_fn")]
+    assert _uses(idx, "Old.run_cb") == []
+    assert _uses(idx, "Old.run_after") == [(CALL, "<module>")]
+    assert _uses(idx, "New.run_after") == []
+
+
+def test_d5_len_cap_subscript_slice_update_list_and_range_branch(tmp_path):
+    src = textwrap.dedent(
+        """
+        from functools import reduce
+
+        def dead_index_overwrite(a, b): return a + b
+        def dead_slice_empty(x): return x
+        def dead_set_single(a, b): return a + b
+        def dead_list_single(a, b): return a + b
+        def dead_list_empty(x): return x
+        def dead_set_ctor_single(a, b): return a + b
+
+        def live_slice_two(a, b): return a + b
+        def live_set_two_args(a, b): return a + b
+        def live_range_branch(a, b): return a + b
+        def live_overwritten_fn(): return 99
+
+        # 1. 单下标覆写 count=0（不误涨长度），但仍更新元素值与来源
+        xs_single = [1]
+        xs_single[0] = 2
+        R1 = reduce(dead_index_overwrite, xs_single)
+        fn_box = [None]
+        fn_box[0] = live_overwritten_fn
+        R_FN = fn_box[0]()
+
+        # 2. 切片赋值按 RHS 上界更新
+        xs_empty = []
+        xs_empty[:] = []
+        R2 = sorted(xs_empty, key=dead_slice_empty)
+        xs_slice = []
+        xs_slice[:] = [1, 2]
+        R3 = reduce(live_slice_two, xs_slice)
+
+        # 3. set.update 多参数累加封顶 2
+        s_one = set()
+        s_one.update([], [1])
+        R4 = reduce(dead_set_single, s_one)
+        s_two = set()
+        s_two.update([1], [2])
+        R5 = reduce(live_set_two_args, s_two)
+
+        # 4. list(x) / set(x) 传参同样构造真实 Site 保留上界
+        R6 = reduce(dead_list_single, list([1]))
+        R7 = sorted(list([]), key=dead_list_empty)
+        R8 = reduce(dead_set_ctor_single, set([1]))
+
+        # 5. [1] if single else range(2) 未知可迭代分支合流保留上界 2
+        def pick_branch(single):
+            seq = [1] if single else range(2)
+            return reduce(live_range_branch, seq)
+
+        OUT = (R1, R_FN, R2, R3, R4, R5, R6, R7, R8, pick_branch(True), pick_branch(False))
+        """
+    ).lstrip("\n")
+    ns = _exec_isolated_pkg({"m": src})
+    assert ns["OUT"] == (2, 99, [], 3, 1, 3, 1, [], 1, 1, 1)
+    idx = _index(tmp_path / "d5_len_cap", {M: src})
+    for dead_fn in (
+        "dead_index_overwrite",
+        "dead_slice_empty",
+        "dead_set_single",
+        "dead_list_single",
+        "dead_list_empty",
+        "dead_set_ctor_single",
+    ):
+        assert [ref for ref in idx.references.get(f"{M}::{dead_fn}", ()) if ref.kind == CALL] == [], dead_fn
+    for live_fn in ("live_slice_two", "live_set_two_args", "live_range_branch", "live_overwritten_fn"):
+        assert [ref for ref in idx.references.get(f"{M}::{live_fn}", ()) if ref.kind == CALL], live_fn

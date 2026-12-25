@@ -235,7 +235,6 @@ TRANSPARENT_DECORATORS = frozenset(
         "functools.wraps",
         "abc.abstractmethod",
         "contextlib.contextmanager",
-        "typing.overload",
         "typing.final",
     }
 )

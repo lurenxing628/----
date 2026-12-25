@@ -15,7 +15,7 @@ from heapq import heappop, heappush
 from typing import TYPE_CHECKING, Callable, Dict, FrozenSet, Hashable, List, Optional, Set, Tuple, Type, Union
 
 from .ast_nodes import FUNCTION_NODES
-from .frames import PARAM_CALL_DEF, PARAM_CALL_MAY, PARAM_CALL_NONE, NonlocalWrite, SyncSlot
+from .frames import PARAM_CALL_DEF, PARAM_CALL_MAY, PARAM_CALL_NONE, NonlocalWrite
 from .imports import ModuleInfo
 from .model import AttributeSite, Reference
 from .program import (
@@ -138,10 +138,6 @@ class Solver:
         self.delivered_global_funcs: Set[Tuple[str, int, str]] = set()
         self.mutated_global_waiters: Set[int] = set()
         self.fallback_mutated_globals = False
-        self.sync_call_slots: Set[SyncSlot] = set()
-        self.sync_slot_edges: Dict[SyncSlot, Set[SyncSlot]] = defaultdict(set)
-        self.sync_slot_waiters: Dict[SyncSlot, Set[int]] = defaultdict(set)
-        self.sync_fields_by_cls: Dict[str, Set[str]] = defaultdict(set)
         self.nl_outs: Dict[str, Dict[Tuple[int, str], NonlocalWrite]] = {}
         self.pending_nl_outs: Dict[str, Dict[Tuple[int, str], NonlocalWrite]] = {}
         self.nl_readers: Dict[str, Set[int]] = defaultdict(set)
@@ -210,36 +206,6 @@ class Solver:
             if further:
                 self._propagate_free_needs(caller_unit.qual, further)
         return callee_needs
-
-    def mark_sync_slot(self, slot: SyncSlot) -> None:
-        """标记同步调用槽（形参或实例字段），并沿转发边反向扩散唤醒等待投递的调用方单元。"""
-        work: List[SyncSlot] = [slot]
-        while work:
-            cur = work.pop()
-            if cur in self.sync_call_slots:
-                continue
-            self.sync_call_slots.add(cur)
-            if cur[0] == "field":
-                self.sync_fields_by_cls[cur[1]].add(cur[2])
-            for uid in self.sync_slot_waiters.get(cur, ()):
-                if uid in self._admitted:
-                    self._enqueue(uid)
-            for src in self.sync_slot_edges.get(cur, ()):
-                if src not in self.sync_call_slots:
-                    work.append(src)
-
-    def link_sync_slot(self, src_slot: SyncSlot, dst_slot: SyncSlot) -> None:
-        """登记形参/字段同步转发边；若目标槽已标记同步调用则立即反向激活源槽。"""
-        if src_slot == dst_slot:
-            return
-        self.sync_slot_edges[dst_slot].add(src_slot)
-        if dst_slot in self.sync_call_slots:
-            self.mark_sync_slot(src_slot)
-
-    def watch_sync_slot(self, slot: SyncSlot, unit_id: int) -> bool:
-        """登记调用方/写入方单元等待该槽变为同步调用槽，并返回当前是否已激活。"""
-        self.sync_slot_waiters[slot].add(unit_id)
-        return slot in self.sync_call_slots
 
     def read_nonlocal_out(self, qual: str) -> Dict[Tuple[int, str], NonlocalWrite]:
         self.nl_readers[qual].add(self.current)

@@ -3,7 +3,7 @@
 from typing import NoReturn
 
 from core.models.workbench_run_candidate import reject
-from core.shared.strict_parse import is_exact_non_negative_number, wire_int
+from core.shared.strict_parse import is_exact_finite_number, wire_int
 
 
 def corrupt() -> NoReturn:
@@ -31,9 +31,9 @@ def is_blob_metadata(value) -> bool:
     return type(value) is dict and set(value) == {"$sqlite_blob"} and type(value["$sqlite_blob"]) is str
 
 
-def number(value, field, gaps, *, integer=False):
-    if (type(value) is int or not integer) and is_exact_non_negative_number(value):
-        return wire_int(value) if type(value) is int else value
+def number(value, field, gaps):
+    if type(value) is int and is_exact_finite_number(value) and value >= 0:
+        return wire_int(value)
     gaps.append(gap(field, "not_recorded" if value is None else "invalid_stored_value"))
     return None
 

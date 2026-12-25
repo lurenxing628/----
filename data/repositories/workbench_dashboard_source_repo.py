@@ -5,12 +5,10 @@ import json
 from decimal import Decimal
 from typing import Any, Dict, FrozenSet, Iterator, List, Optional, Sequence, Tuple
 
-from core.infrastructure.single_pass_indexes_schema import planned_basis_row_predicate
 from core.models.workbench_dashboard import MAX_FACT_ROWS, MAX_ROWS, bounded
 from core.shared.stored_dates import accumulate_arrival_day
 from core.shared.strict_json import canonical_json
 
-from .schedule_lineage_sql import has_planned_basis_sql
 from .schedule_version_archive_repo import ACTIVE_CHASSIS_BATCH_IDS_SQL
 from .sqlite_rows import raw_table_select_sql
 from .workbench_execution_repo import in_use_schedule_row_sql
@@ -86,15 +84,9 @@ _PAGE_ACTIVE_DOWNTIMES_SQL = (
     'CROSS JOIN "MachineDowntimes" d ON d.id = p.id '
     'CROSS JOIN "WorkbenchDashboardDowntimeRefs" r ON r.source_id = d.id AND r.active = 1'
 )
-# 正式计划 V 里已退出在用的任务行（工序身份已失效或所在批次已在 V 登记撤出，``in_use_schedule_row_sql`` 的反面），
-# 及每行有没有计划基准行（自身就是，或这道工序在 V 及以前有过）。参数 (V, V)。
+# 正式计划 V 里已退出在用的任务行（工序身份已失效或所在批次已在 V 登记撤出，``in_use_schedule_row_sql`` 的反面）。参数 (V,)。
 _EXITED_TASKS_SQL = (
-    "SELECT s.task_ref, CASE WHEN "
-    + planned_basis_row_predicate("s.")
-    + " THEN 1 ELSE EXISTS ("
-    + has_planned_basis_sql("s.operation_ref")
-    + ") END AS has_planned_basis"
-    " FROM Schedule s WHERE s.version = ? AND NOT (" + in_use_schedule_row_sql("s") + ")"
+    "SELECT s.task_ref FROM Schedule s WHERE s.version = ? AND NOT (" + in_use_schedule_row_sql("s") + ")"
 )
 _MACHINE_DOWNTIME_REVISIONS_SQL = (
     "SELECT d.machine_id, d.id, d.status, d.start_us, d.end_us, r.ref, r.revision "
@@ -222,14 +214,14 @@ class DashboardSourceRepository:
         """当前正式计划 ``version`` 在用底盘批次的当前批次号（含已排程与整批待料批次，不含已删除与登记撤出的批次）。"""
         return frozenset(row[0] for row in self.conn.execute(ACTIVE_CHASSIS_BATCH_IDS_SQL, (version,)))
 
-    def exited_tasks(self, version: int, *, task_ref: Optional[str] = None) -> Dict[str, bool]:
-        """正式计划 ``version`` 里已退出在用的任务（给了 ``task_ref`` 就只点查这一条）：任务编号到它有没有计划基准行。
+    def exited_tasks(self, version: int, *, task_ref: Optional[str] = None) -> FrozenSet[str]:
+        """正式计划 ``version`` 里已退出在用的任务编号集合（给了 ``task_ref`` 就只点查这一条）。
         值班台的现场催报、报工与停机评估及人员机台资格告警都不评估这些任务。"""
         if task_ref is None:
-            cursor = self.conn.execute(_EXITED_TASKS_SQL, (version, version))
+            cursor = self.conn.execute(_EXITED_TASKS_SQL, (version,))
         else:
-            cursor = self.conn.execute(_EXITED_TASKS_SQL + " AND s.task_ref = ?", (version, version, task_ref))
-        return {row[0]: bool(row[1]) for row in cursor}
+            cursor = self.conn.execute(_EXITED_TASKS_SQL + " AND s.task_ref = ?", (version, task_ref))
+        return frozenset(row[0] for row in cursor)
 
     def reviewed_arrival_totals(self, requirement_ids: Sequence[int], day: str) -> Dict[int, Optional[Decimal]]:
         """按已复核需求主键集合流式归约 ``<= day`` 的精确到料累计量；任一到料行日期非法则记 ``None``，空集合零 SQL。"""

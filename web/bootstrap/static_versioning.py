@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from typing import Any, Callable, Dict, Tuple
+from typing import Any, Callable, Dict
 
 from flask import Flask
 from flask import url_for as flask_url_for
@@ -29,11 +29,6 @@ def _warn_once(app: Flask, code: str, message: str) -> None:
 
 def build_versioned_url_for(app: Flask, static_dir: str) -> Callable[..., str]:
     fixed_version = os.environ.get("APS_STATIC_VERSION", "").strip()
-    # 版本缓存：一个 key 一次性写入 (mtime, version) 元组。threaded=True 下所有请求
-    # 线程无锁共享本缓存；拆成两个 dict「先写 mtime 再写 version」存在 check-then-act
-    # 竞态窗口（读侧命中新 mtime 却读到空/旧 version，audit 2026-07-19 D05）。
-    # 单 dict 单次赋值在 GIL 下原子：读侧要么命中完整旧对，要么命中完整新对。
-    version_cache: Dict[str, Tuple[int, str]] = {}
 
     def _mtime_version(filename: Any) -> str:
         rel = _normalize_filename(filename)
@@ -46,12 +41,7 @@ def build_versioned_url_for(app: Flask, static_dir: str) -> Callable[..., str]:
         except OSError as exc:
             _warn_once(app, f"mtime:{cache_key}", f"静态资源版本号读取失败，已使用原始 URL：{rel}（{exc}）")
             return ""
-        cached = version_cache.get(cache_key)
-        if cached is not None and cached[0] == mtime:
-            return cached[1]
-        ver = str(mtime)
-        version_cache[cache_key] = (mtime, ver)
-        return ver
+        return str(mtime)
 
     def _versioned_url_for(endpoint: str, **values: Any) -> str:
         if endpoint == "static" and "v" not in values:

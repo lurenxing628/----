@@ -261,7 +261,6 @@ function RouteSummary({ value, defaultOpen }) {
                 <tr
                   key={row.sequence + ':' + (first + index)}
                   data-process-pending-choice={pending === null ? undefined : pending.code}
-                  style={P.pendingRowStyle(pending)}
                 >
                   <td>{row.sequence}</td>
                   <td>{labels[row.change]}</td>

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
 
 from . import calls
 from .ast_nodes import constant_int, subscript_index
@@ -27,24 +27,30 @@ from .protocols import (
 from .values import (
     EMPTY,
     NONE_VAL,
+    SLOT_BOTTOM,
     ClassObj,
     ExternalInst,
     Func,
     Inst,
+    LazyIter,
     MapT,
     SeqT,
     Site,
+    SyncSlot,
     Tup,
     Value,
     Values,
     join,
     keymap_from_unknown,
+    slot_present,
 )
 
 if TYPE_CHECKING:
     from .walker import Walker
 
 Handler = Callable[["Walker", ast.AST, bool], Values]
+SyncHandler = Callable[["Walker", ast.AST, bool], Tuple[Values, FrozenSet[SyncSlot]]]
+_EMPTY_SLOTS: FrozenSet[SyncSlot] = frozenset()
 _CONVERSIONS = {ord("s"): TO_STR, ord("r"): REPR, ord("a"): REPR, -1: FORMAT}
 _PERCENT_SPEC = re.compile(
     r"%(?:\((?P<key>[^)]*)\))?[-#0 +]*(?P<width>\*|\d*)(?:\.(?P<precision>\*|\d*))?[hlL]?(?P<conversion>.)",
@@ -52,26 +58,35 @@ _PERCENT_SPEC = re.compile(
 )
 
 
-def _name(w: Walker, node: ast.AST, callee: bool) -> Values:
+def _name_sync(w: Walker, node: ast.AST, callee: bool) -> Tuple[Values, FrozenSet[SyncSlot]]:
     assert isinstance(node, ast.Name)
-    return w.load_name(node.id, node, callee)
+    return w.load_name(node.id, node, callee), w.name_sync_slots(node.id)
 
 
-def _attribute(w: Walker, node: ast.AST, callee: bool) -> Values:
+def _attribute_sync(w: Walker, node: ast.AST, callee: bool) -> Tuple[Values, FrozenSet[SyncSlot]]:
     assert isinstance(node, ast.Attribute)
-    return w.attribute_load(w.ev(node.value), node.attr, node, callee)
+    receivers, recv_slots = w.ev_sync(node.value)
+    return w.attribute_load_sync(receivers, recv_slots, node.attr, node, callee)
 
 
-def _subscript(w: Walker, node: ast.AST, callee: bool) -> Values:
+def _subscript_sync(w: Walker, node: ast.AST, callee: bool) -> Tuple[Values, FrozenSet[SyncSlot]]:
     assert isinstance(node, ast.Subscript)
-    receivers = w.ev(node.value)
+    receivers, recv_slots = w.ev_sync(node.value)
     index = subscript_index(node)
-    return subscript_load(w, receivers, index, w.ev(index), node)
+    return subscript_load_sync(w, receivers, recv_slots, index, w.ev(index), node)
 
 
-def subscript_load(w: Walker, receivers: Values, index: ast.AST, key: Values, node: ast.AST) -> Values:
-    """``receivers[index]``：实例调 ``__getitem__``；泛型类下标调 ``__class_getitem__`` 或保 ``ClassObj``；容器按种类取元素。"""
+def subscript_load_sync(
+    w: Walker,
+    receivers: Values,
+    recv_slots: FrozenSet[SyncSlot],
+    index: ast.AST,
+    key: Values,
+    node: ast.AST,
+) -> Tuple[Values, FrozenSet[SyncSlot]]:
+    """``receivers[index]``：单遍取值并同步交出被选中子槽的 ``sync_slots``。"""
     found: List[Values] = [w.protocol(receivers, (SUBSCRIPT_MEMBERS[ast.Load],), node, (key,))]
+    found_slots: Set[SyncSlot] = set()
     calls.hash_keys(w, receivers, key, node)
     sliced = isinstance(index, ast.Slice)
     ckey = calls.constant_key(index)
@@ -90,27 +105,68 @@ def subscript_load(w: Walker, receivers: Values, index: ast.AST, key: Values, no
                 found.append(frozenset({value}))
         elif calls.is_dict_site(value):
             assert isinstance(value, Site)
-            found.append(calls.dict_read(w, value, ckey))
+            km = calls.dict_read_map(w, value)
+            if ckey is not None:
+                slot = km.get(ckey)
+                found.append(slot.values)
+                if slot.sync_slots:
+                    found_slots.update(slot.sync_slots)
+            else:
+                found.append(km.all_values())
+                for _k, s in km.entries:
+                    if s.sync_slots:
+                        found_slots.update(s.sync_slots)
+                if km.default.sync_slots:
+                    found_slots.update(km.default.sync_slots)
+            if recv_slots:
+                found_slots.update(recv_slots)
         elif isinstance(value, Site):
             found.append(frozenset({value}) if sliced else w.solver.read(("elems", value)))
+            if recv_slots:
+                found_slots.update(recv_slots)
+            local_ss = w.local_seq_sync.get(value)
+            if local_ss:
+                found_slots.update(local_ss)
         elif isinstance(value, SeqT):
             found.append(frozenset({value}) if sliced else value.elems)
+            if recv_slots:
+                found_slots.update(recv_slots)
         elif isinstance(value, MapT):
             found.append(value.values)
+            if recv_slots:
+                found_slots.update(recv_slots)
         elif isinstance(value, Tup):
             position = constant_int(index)
+            has_slots = len(value.slots) == len(value.items)
             if sliced:
                 found.append(frozenset({SeqT(join(*value.items))}))
+                if has_slots:
+                    for s in value.slots:
+                        found_slots.update(s.sync_slots)
             elif position is not None and -len(value.items) <= position < len(value.items):
                 found.append(value.items[position])
+                if has_slots and value.slots[position].sync_slots:
+                    found_slots.update(value.slots[position].sync_slots)
             else:
                 found.append(join(*value.items))
-    return join(*found)
+                if has_slots:
+                    for s in value.slots:
+                        found_slots.update(s.sync_slots)
+            if recv_slots:
+                found_slots.update(recv_slots)
+        elif isinstance(value, Inst) and recv_slots:
+            found_slots.update(recv_slots)
+    result = join(*found)
+    return result, (frozenset(found_slots) if (found_slots and calls.values_need_sync(w, result)) else _EMPTY_SLOTS)
 
 
-def _call(w: Walker, node: ast.AST, callee: bool) -> Values:
+def subscript_load(w: Walker, receivers: Values, index: ast.AST, key: Values, node: ast.AST) -> Values:
+    return subscript_load_sync(w, receivers, _EMPTY_SLOTS, index, key, node)[0]
+
+
+def _call_sync(w: Walker, node: ast.AST, callee: bool) -> Tuple[Values, FrozenSet[SyncSlot]]:
     assert isinstance(node, ast.Call)
-    return calls.evaluate_call(w, node)
+    return calls.evaluate_call_sync(w, node)
 
 
 def _bin_op(w: Walker, node: ast.AST, callee: bool) -> Values:
@@ -210,43 +266,47 @@ def _expr_may_mutate(node: ast.AST, *, has_dicts: bool, has_nonlocal_targets: bo
     return False
 
 
-def _bool_op(w: Walker, node: ast.AST, callee: bool) -> Values:
+def _bool_op_sync(w: Walker, node: ast.AST, callee: bool) -> Tuple[Values, FrozenSet[SyncSlot]]:
     assert isinstance(node, ast.BoolOp)
     has_dicts = bool(w.dicts)
     has_nl = w.has_nonlocal_targets()
     if not any(_expr_may_mutate(expr, has_dicts=has_dicts, has_nonlocal_targets=has_nl) for expr in node.values[1:]):
-        operands = [w.ev(expr) for expr in node.values]
-        for val in operands[:-1]:
+        pairs = [w.ev_sync(expr) for expr in node.values]
+        for val, _s in pairs[:-1]:
             w.protocol(val, TRUTH, node)
-        return join(*operands)
-    operands = []
+        slots = frozenset().union(*(s for _v, s in pairs))
+        return join(*(v for v, _s in pairs)), slots
+    operands: List[Values] = []
+    slot_parts: List[FrozenSet[SyncSlot]] = []
     snaps: List[Snapshot] = []
     last = len(node.values) - 1
     for idx, expr in enumerate(node.values):
-        val = w.ev(expr)
+        val, sl = w.ev_sync(expr)
         operands.append(val)
+        if sl:
+            slot_parts.append(sl)
         if idx < last:
             w.protocol(val, TRUTH, node)
             snaps.append(w.snapshot())
     snaps.append(w.snapshot())
     w.apply_merged(*snaps)
-    return join(*operands)
+    return join(*operands), (frozenset().union(*slot_parts) if slot_parts else _EMPTY_SLOTS)
 
 
 def _compare(w: Walker, node: ast.AST, callee: bool) -> Values:
     assert isinstance(node, ast.Compare)
     left = w.ev(node.left)
     for operator, comparator in zip(node.ops, node.comparators):
-        right = w.ev(comparator)
+        right, right_sync = w.ev_sync(comparator)
         if isinstance(operator, (ast.In, ast.NotIn)):
-            w.contains(right, left, node)
+            w.contains(right, left, node, iter_sync_slots=right_sync)
         elif type(operator) in COMPARE_OPERATORS:
             w.compare(left, type(operator), right, node)
         left = right
     return EMPTY
 
 
-def _if_exp(w: Walker, node: ast.AST, callee: bool) -> Values:
+def _if_exp_sync(w: Walker, node: ast.AST, callee: bool) -> Tuple[Values, FrozenSet[SyncSlot]]:
     assert isinstance(node, ast.IfExp)
     w.protocol(w.ev(node.test), TRUTH, node)
     has_dicts = bool(w.dicts)
@@ -254,14 +314,16 @@ def _if_exp(w: Walker, node: ast.AST, callee: bool) -> Values:
     if not _expr_may_mutate(node.body, has_dicts=has_dicts, has_nonlocal_targets=has_nl) and not _expr_may_mutate(
         node.orelse, has_dicts=has_dicts, has_nonlocal_targets=has_nl
     ):
-        return join(w.ev(node.body, callee), w.ev(node.orelse, callee))
+        b_val, b_sync = w.ev_sync(node.body, callee)
+        e_val, e_sync = w.ev_sync(node.orelse, callee)
+        return join(b_val, e_val), (b_sync | e_sync)
     before = w.snapshot()
-    body_val = w.ev(node.body, callee)
+    body_val, body_sync = w.ev_sync(node.body, callee)
     after_body = w.snapshot()
     w.restore(before)
-    else_val = w.ev(node.orelse, callee)
+    else_val, else_sync = w.ev_sync(node.orelse, callee)
     w.apply_merged(after_body, w.snapshot())
-    return join(body_val, else_val)
+    return join(body_val, else_val), (body_sync | else_sync)
 
 
 def _joined_str(w: Walker, node: ast.AST, callee: bool) -> Values:
@@ -274,22 +336,27 @@ def _joined_str(w: Walker, node: ast.AST, callee: bool) -> Values:
     return EMPTY
 
 
-def _sequence_items(w: Walker, elts: List[ast.expr]) -> Values:
-    found = []
-    for element in elts:
-        if isinstance(element, ast.Starred):
-            found.append(w.iterate(w.ev(element.value), element))
-        else:
-            found.append(w.ev(element))
-    return join(*found)
-
-
 def _list(w: Walker, node: ast.AST, callee: bool) -> Values:
     assert isinstance(node, (ast.List, ast.Set))
     site = calls.new_container(w, node, "set" if isinstance(node, ast.Set) else "list")
-    items = _sequence_items(w, node.elts)
-    has_non_empty = any(not isinstance(e, ast.Starred) for e in node.elts) or bool(items)
-    calls.add_elements(w, site, items, node, mark_non_empty=has_non_empty)
+    w.local_created_seq_sites.add(site)
+    found: List[Values] = []
+    elem_sync: Set[SyncSlot] = set()
+    count = 0
+    for element in node.elts:
+        if isinstance(element, ast.Starred):
+            raw, raw_sync = w.ev_sync(element.value)
+            count = min(2, count + calls.iter_len_cap(w, raw))
+            iter_vals, iter_sync = w.iterate_sync(raw, element, iter_sync_slots=raw_sync)
+            found.append(iter_vals)
+            elem_sync.update(iter_sync)
+        else:
+            vals, sync = w.ev_sync(element)
+            found.append(vals)
+            elem_sync.update(sync)
+            count = min(2, count + 1)
+    items = join(*found)
+    calls.add_elements(w, site, items, node, count=count, sync_slots=frozenset(elem_sync))
     return frozenset({site})
 
 
@@ -312,37 +379,48 @@ def _dict(w: Walker, node: ast.AST, callee: bool) -> Values:
 
 
 def _comprehension(w: Walker, node: ast.AST, callee: bool) -> Values:
-    assert isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp))
-    iterable = w.ev(node.generators[0].iter)
+    assert isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp))
+    iterable, iter_sync = w.ev_sync(node.generators[0].iter)
     w.frames.append(Frame(w.module.scopes[id(node)], w.frame.source_qual, function=None))
     w.loop_depth += 1
     for index, generator in enumerate(node.generators):
         if index:
-            iterable = w.ev(generator.iter)
-        w.bind(generator.target, w.iterate(iterable, generator.iter))
+            iterable, iter_sync = w.ev_sync(generator.iter)
+        elem_vals, elem_sync = w.iterate_sync(iterable, generator.iter, iter_sync_slots=iter_sync)
+        w.bind(generator.target, elem_vals, value_sync_slots=elem_sync)
         for condition in generator.ifs:
             w.protocol(w.ev(condition), TRUTH, condition)
     if isinstance(node, ast.DictComp):
-        keys, values = w.ev(node.key), w.ev(node.value)
+        keys = w.ev(node.key)
+        values, val_sync = w.ev_sync(node.value)
         w.write_closure_exit(w.frame)
         w.mark_escaped_values(keys)
         w.mark_escaped_values(values)
         w.frames.pop()
         w.loop_depth -= 1
         site = calls.new_container(w, node, "dict")
-        calls.init_dict_site(w, site, keymap_from_unknown(values), keys)
+        calls.init_dict_site(w, site, keymap_from_unknown(values, sync_slots=val_sync), keys)
         calls.hash_keys(w, (site,), keys, node)
         return frozenset({site})
-    element = w.ev(node.elt)
+    element, elt_sync = w.ev_sync(node.elt)
     w.write_closure_exit(w.frame)
     w.mark_escaped_values(element)
     w.frames.pop()
     w.loop_depth -= 1
-    if isinstance(node, ast.GeneratorExp):
-        return frozenset({SeqT(element)})
     site = calls.new_container(w, node, "set" if isinstance(node, ast.SetComp) else "list")
-    calls.add_elements(w, site, element, node, mark_non_empty=True)
+    w.local_created_seq_sites.add(site)
+    calls.add_elements(w, site, element, node, count=2, sync_slots=elt_sync)
     return frozenset({site})
+
+
+def _gen_exp(w: Walker, node: ast.AST, callee: bool) -> Values:
+    """生成器表达式惰性构造：仅求值首个迭代源并取迭代器，剩余子句推迟到真实消费点推进。"""
+    assert isinstance(node, ast.GeneratorExp)
+    gen_key = (w.rel, node.lineno, node.col_offset, node.end_col_offset or 0)
+    w.local_gen_nodes[gen_key] = node
+    iterable, iter_sync = w.ev_sync(node.generators[0].iter)
+    iter_slot = calls.create_iter_slot(w, slot_present(iterable, sync_slots=iter_sync), node.generators[0].iter)
+    return frozenset({LazyIter("genexp", SLOT_BOTTOM, (iter_slot,), gen_key)})
 
 
 def _lambda(w: Walker, node: ast.AST, callee: bool) -> Values:
@@ -353,17 +431,22 @@ def _lambda(w: Walker, node: ast.AST, callee: bool) -> Values:
     return frozenset({Func(function.qual)})
 
 
-def _named_expr(w: Walker, node: ast.AST, callee: bool) -> Values:
+def _named_expr_sync(w: Walker, node: ast.AST, callee: bool) -> Tuple[Values, FrozenSet[SyncSlot]]:
     assert isinstance(node, ast.NamedExpr)
-    values = w.ev(node.value)
+    values, sync_slots = w.ev_sync(node.value)
     w.parents.append(node.target)
-    w.bind_name(node.target.id, values, node.target, param_aliases=w.expr_param_aliases(node.value))
-    w.propagate_sync_slots(node.target, w.expr_sync_slots(node.value))
+    w.bind_name(
+        node.target.id,
+        values,
+        node.target,
+        param_aliases=w.expr_param_aliases(node.value),
+        sync_slots=sync_slots,
+    )
     w.parents.pop()
     w.record_except_point()
     if w.with_raise_acc_stack:
         w.flush_may_raise_snapshot()
-    return values
+    return values, sync_slots
 
 
 def _await(w: Walker, node: ast.AST, callee: bool) -> Values:
@@ -374,17 +457,20 @@ def _await(w: Walker, node: ast.AST, callee: bool) -> Values:
 def _yield(w: Walker, node: ast.AST, callee: bool) -> Values:
     assert isinstance(node, (ast.Yield, ast.YieldFrom))
     if node.value is not None:
-        values = w.ev(node.value)
-        calls.publish_dict_sites(w, values)
+        values, sync_slots = w.ev_sync(node.value)
+        calls.publish_escaping_values(w, values)
         w.mark_escaped_values(values)
-        w.yields.append(w.iterate(values, node) if isinstance(node, ast.YieldFrom) else values)
+        w.yields.append(
+            w.iterate(values, node, iter_sync_slots=sync_slots) if isinstance(node, ast.YieldFrom) else values
+        )
     w.write_closure_exit()
     return EMPTY
 
 
 def _starred(w: Walker, node: ast.AST, callee: bool) -> Values:
     assert isinstance(node, ast.Starred)
-    return w.iterate(w.ev(node.value), node)
+    vals, sync_slots = w.ev_sync(node.value)
+    return w.iterate(vals, node, iter_sync_slots=sync_slots)
 
 
 def _constant(w: Walker, node: ast.AST, callee: bool) -> Values:
@@ -392,16 +478,20 @@ def _constant(w: Walker, node: ast.AST, callee: bool) -> Values:
     return frozenset({NONE_VAL}) if node.value is None else EMPTY
 
 
+EXPRESSIONS_SYNC: Dict[type, SyncHandler] = {
+    ast.Name: _name_sync,
+    ast.Attribute: _attribute_sync,
+    ast.Subscript: _subscript_sync,
+    ast.Call: _call_sync,
+    ast.BoolOp: _bool_op_sync,
+    ast.IfExp: _if_exp_sync,
+    ast.NamedExpr: _named_expr_sync,
+}
+
 EXPRESSIONS: Dict[type, Handler] = {
-    ast.Name: _name,
-    ast.Attribute: _attribute,
-    ast.Subscript: _subscript,
-    ast.Call: _call,
     ast.BinOp: _bin_op,
     ast.UnaryOp: _unary_op,
-    ast.BoolOp: _bool_op,
     ast.Compare: _compare,
-    ast.IfExp: _if_exp,
     ast.JoinedStr: _joined_str,
     ast.List: _list,
     ast.Set: _list,
@@ -410,9 +500,8 @@ EXPRESSIONS: Dict[type, Handler] = {
     ast.ListComp: _comprehension,
     ast.SetComp: _comprehension,
     ast.DictComp: _comprehension,
-    ast.GeneratorExp: _comprehension,
+    ast.GeneratorExp: _gen_exp,
     ast.Lambda: _lambda,
-    ast.NamedExpr: _named_expr,
     ast.Await: _await,
     ast.Yield: _yield,
     ast.YieldFrom: _yield,

@@ -15134,7 +15134,6 @@
     return pendingLabels[pending2.code];
   }
   var pendingAt = (pending2, field) => pending2 !== null && pendingFields[pending2.code] === field;
-  var pendingRowStyle = (pending2) => pending2 === null ? void 0 : { background: pendingTone(pending2.code) === "danger" ? "var(--ui-danger-bg)" : "var(--ui-warning-bg)" };
   function pendingCounts(pendings) {
     const counts = Object.fromEntries(pendingCodes.map((code) => [code, 0]));
     pendings.forEach((pending2) => {
@@ -15166,7 +15165,6 @@
     pendingTone,
     pendingText,
     pendingAt,
-    pendingRowStyle,
     pendingCounts,
     pendingCountItems,
     createdGroupText
@@ -16476,7 +16474,7 @@
         title: data ? data.metrics.basis[key3] : void 0
       },
       /* @__PURE__ */ react_default.createElement("span", { className: "sl wb-metric-label" }, label3),
-      /* @__PURE__ */ react_default.createElement("span", { className: "sv wb-metric-value", style: !data ? { fontSize: 16 } : void 0 }, data ? data.metrics.counts[key3] : "未读取")
+      /* @__PURE__ */ react_default.createElement("span", { className: "sv wb-metric-value" }, data ? data.metrics.counts[key3] : "未读取")
     )));
   }
   var ResourceMetrics_default = ResourceMetrics;
@@ -17821,7 +17819,6 @@
         type: "checkbox",
         checked: form.replaceNote,
         disabled,
-        style: { width: 15, height: 15 },
         onChange: (event) => setForm({ ...form, replaceNote: event.target.checked })
       }
     ), "同时替换备注（留空即清除；不勾选时每天保留原来的备注）")), /* @__PURE__ */ react_default.createElement("div", { className: "wb-actions", style: { marginTop: 12 } }, /* @__PURE__ */ react_default.createElement(Button, { icon: "list-checks", disabled: previewDisabled, reason: previewReason, busy, onClick: onPreview }, upsert ? "预检变更" : "预检清除"), /* @__PURE__ */ react_default.createElement(CommandAction, { pending: unconfirmed, busy: commandBusy, locked: actionDisabled, onReplay }, data && /* @__PURE__ */ react_default.createElement(
@@ -19691,8 +19688,7 @@
         "tr",
         {
           key: row.sequence + ":" + (first + index),
-          "data-process-pending-choice": pending2 === null ? void 0 : pending2.code,
-          style: ProcessContract_default.pendingRowStyle(pending2)
+          "data-process-pending-choice": pending2 === null ? void 0 : pending2.code
         },
         /* @__PURE__ */ react_default.createElement("td", null, row.sequence),
         /* @__PURE__ */ react_default.createElement("td", null, labels12[row.change]),
@@ -21165,8 +21161,7 @@
           {
             key: row.ref,
             "data-process-location": row.ref,
-            "data-process-pending-choice": pending2 === null ? void 0 : pending2.code,
-            style: ProcessContract_default.pendingRowStyle(pending2)
+            "data-process-pending-choice": pending2 === null ? void 0 : pending2.code
           },
           /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement("b", null, row.sequence), " ", row.label, cycle2 && /* @__PURE__ */ react_default.createElement("div", { className: "muted", "data-process-cycle-group": row.external_group_ref }, cycle2)),
           /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(FieldCell, { path: at("op_type_ref"), error: shownError }, /* @__PURE__ */ react_default.createElement("span", null, current2.op_type_label || "未选工种")), ProcessContract_default.pendingAt(pending2, "op_type") && /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement(ProcessStageEditor_default.Pending, { pending: pending2, sourceFirst: current2.source === null })), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement(
@@ -21949,17 +21944,7 @@
         hoursOnly: true,
         onAction: onFileAction
       }
-    )), /* @__PURE__ */ react_default.createElement("section", { className: "process-hours-section", "aria-label": "自制工时" }, /* @__PURE__ */ react_default.createElement("h3", null, "自制工时"), /* @__PURE__ */ react_default.createElement("p", { className: "muted" }, "加工时长 = 换型工时 + 单件工时 × 批次数量。"), /* @__PURE__ */ react_default.createElement("div", { className: "wb-table-frame" }, /* @__PURE__ */ react_default.createElement("table", { className: "tbl wb-table wb-table--editable", "aria-label": "自制工时明细" }, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-visually-hidden" }, "自制工时明细"), /* @__PURE__ */ react_default.createElement("colgroup", null, /* @__PURE__ */ react_default.createElement("col", { style: { width: "32%" } }), /* @__PURE__ */ react_default.createElement("col", { style: { width: "22%" } }), /* @__PURE__ */ react_default.createElement("col", { style: { width: "22%" } }), /* @__PURE__ */ react_default.createElement("col", { style: { width: "24%" } })), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "工序 / 工种"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "换型工时（小时）"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "单件工时（小时）"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "资料状态"))), /* @__PURE__ */ react_default.createElement("tbody", null, internal.map((row) => /* @__PURE__ */ react_default.createElement("tr", { key: row.ref }, /* @__PURE__ */ react_default.createElement("td", null, operation(row)), /* @__PURE__ */ react_default.createElement("td", null, cell3(row, "setup_hours", "换型工时")), /* @__PURE__ */ react_default.createElement("td", null, cell3(row, "unit_hours", "单件工时")), /* @__PURE__ */ react_default.createElement("td", null, record(row)))), !internal.length && /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("td", { colSpan: 4 }, "当前页没有自制工序。")))))), !!undecided.length && /* @__PURE__ */ react_default.createElement("section", { className: "process-hours-section", "aria-label": "归属未定", "data-process-undecided-source": true }, /* @__PURE__ */ react_default.createElement("h3", null, "归属未定"), /* @__PURE__ */ react_default.createElement("p", { className: "muted" }, "以下工序还没定自制或外协，请先到「归属」页补选，再填写工时或周期。"), /* @__PURE__ */ react_default.createElement("div", { className: "wb-table-frame" }, /* @__PURE__ */ react_default.createElement("table", { className: "tbl wb-table", "aria-label": "归属未定工序" }, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-visually-hidden" }, "归属未定工序"), /* @__PURE__ */ react_default.createElement("colgroup", null, /* @__PURE__ */ react_default.createElement("col", { style: { width: "32%" } }), /* @__PURE__ */ react_default.createElement("col", { style: { width: "44%" } }), /* @__PURE__ */ react_default.createElement("col", { style: { width: "24%" } })), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "工序 / 工种"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "待选"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "资料状态"))), /* @__PURE__ */ react_default.createElement("tbody", null, undecided.map((row) => /* @__PURE__ */ react_default.createElement(
-      "tr",
-      {
-        key: row.ref,
-        "data-process-pending-choice": row.pending === null ? void 0 : row.pending.code,
-        style: ProcessContract_default.pendingRowStyle(row.pending)
-      },
-      /* @__PURE__ */ react_default.createElement("td", null, operation(row)),
-      /* @__PURE__ */ react_default.createElement("td", null, row.pending === null ? "—" : /* @__PURE__ */ react_default.createElement(ProcessStageEditor_default.Pending, { pending: row.pending })),
-      /* @__PURE__ */ react_default.createElement("td", null, record(row))
-    )))))), /* @__PURE__ */ react_default.createElement("section", { className: "process-hours-section", "aria-label": "外协周期" }, /* @__PURE__ */ react_default.createElement("div", { className: "toolbar" }, /* @__PURE__ */ react_default.createElement("h3", null, "外协周期"), /* @__PURE__ */ react_default.createElement("span", { className: "tb-spacer" }), /* @__PURE__ */ react_default.createElement(
+    )), /* @__PURE__ */ react_default.createElement("section", { className: "process-hours-section", "aria-label": "自制工时" }, /* @__PURE__ */ react_default.createElement("h3", null, "自制工时"), /* @__PURE__ */ react_default.createElement("p", { className: "muted" }, "加工时长 = 换型工时 + 单件工时 × 批次数量。"), /* @__PURE__ */ react_default.createElement("div", { className: "wb-table-frame" }, /* @__PURE__ */ react_default.createElement("table", { className: "tbl wb-table wb-table--editable", "aria-label": "自制工时明细" }, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-visually-hidden" }, "自制工时明细"), /* @__PURE__ */ react_default.createElement("colgroup", null, /* @__PURE__ */ react_default.createElement("col", { style: { width: "32%" } }), /* @__PURE__ */ react_default.createElement("col", { style: { width: "22%" } }), /* @__PURE__ */ react_default.createElement("col", { style: { width: "22%" } }), /* @__PURE__ */ react_default.createElement("col", { style: { width: "24%" } })), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "工序 / 工种"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "换型工时（小时）"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "单件工时（小时）"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "资料状态"))), /* @__PURE__ */ react_default.createElement("tbody", null, internal.map((row) => /* @__PURE__ */ react_default.createElement("tr", { key: row.ref }, /* @__PURE__ */ react_default.createElement("td", null, operation(row)), /* @__PURE__ */ react_default.createElement("td", null, cell3(row, "setup_hours", "换型工时")), /* @__PURE__ */ react_default.createElement("td", null, cell3(row, "unit_hours", "单件工时")), /* @__PURE__ */ react_default.createElement("td", null, record(row)))), !internal.length && /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("td", { colSpan: 4 }, "当前页没有自制工序。")))))), !!undecided.length && /* @__PURE__ */ react_default.createElement("section", { className: "process-hours-section", "aria-label": "归属未定", "data-process-undecided-source": true }, /* @__PURE__ */ react_default.createElement("h3", null, "归属未定"), /* @__PURE__ */ react_default.createElement("p", { className: "muted" }, "以下工序还没定自制或外协，请先到「归属」页补选，再填写工时或周期。"), /* @__PURE__ */ react_default.createElement("div", { className: "wb-table-frame" }, /* @__PURE__ */ react_default.createElement("table", { className: "tbl wb-table", "aria-label": "归属未定工序" }, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-visually-hidden" }, "归属未定工序"), /* @__PURE__ */ react_default.createElement("colgroup", null, /* @__PURE__ */ react_default.createElement("col", { style: { width: "32%" } }), /* @__PURE__ */ react_default.createElement("col", { style: { width: "44%" } }), /* @__PURE__ */ react_default.createElement("col", { style: { width: "24%" } })), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "工序 / 工种"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "待选"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "资料状态"))), /* @__PURE__ */ react_default.createElement("tbody", null, undecided.map((row) => /* @__PURE__ */ react_default.createElement("tr", { key: row.ref, "data-process-pending-choice": row.pending === null ? void 0 : row.pending.code }, /* @__PURE__ */ react_default.createElement("td", null, operation(row)), /* @__PURE__ */ react_default.createElement("td", null, row.pending === null ? "—" : /* @__PURE__ */ react_default.createElement(ProcessStageEditor_default.Pending, { pending: row.pending })), /* @__PURE__ */ react_default.createElement("td", null, record(row)))))))), /* @__PURE__ */ react_default.createElement("section", { className: "process-hours-section", "aria-label": "外协周期" }, /* @__PURE__ */ react_default.createElement("div", { className: "toolbar" }, /* @__PURE__ */ react_default.createElement("h3", null, "外协周期"), /* @__PURE__ */ react_default.createElement("span", { className: "tb-spacer" }), /* @__PURE__ */ react_default.createElement(
       Button,
       {
         icon: "square-pen",
@@ -22081,20 +22066,7 @@
       ["same_sequence_changed", "同序号内容变化"]
     ].map(([key3, label3]) => /* @__PURE__ */ react_default.createElement(react_default.Fragment, { key: key3 }, /* @__PURE__ */ react_default.createElement("dt", null, label3), /* @__PURE__ */ react_default.createElement("dd", null, d.changes[key3].length ? d.changes[key3].join("、") : "无")))), /* @__PURE__ */ react_default.createElement("div", { className: "wb-table-frame wb-table-shell", "data-sticky-head": true }, /* @__PURE__ */ react_default.createElement("table", { className: "tbl wb-table", "aria-label": "路线预检工序", style: { minWidth: 900, tableLayout: "fixed" } }, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-visually-hidden" }, "路线预检工序"), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col", style: { width: 90 } }, "工序号"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", style: { width: 160 } }, "工种"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", style: { width: 140 } }, "建议归属"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", style: { width: 180 } }, "供应商"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", style: { width: 120 } }, "周期（天）"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "依据 / 问题"))), /* @__PURE__ */ react_default.createElement("tbody", null, paging.rows.map((row, index) => {
       const pending2 = row.pending;
-      return /* @__PURE__ */ react_default.createElement(
-        "tr",
-        {
-          key: index,
-          "data-process-pending-choice": pending2 === null ? void 0 : pending2.code,
-          style: ProcessContract_default.pendingRowStyle(pending2)
-        },
-        /* @__PURE__ */ react_default.createElement("td", null, row.sequence),
-        /* @__PURE__ */ react_default.createElement("td", null, row.op_type_name, /* @__PURE__ */ react_default.createElement("div", { className: "muted" }, row.op_type_ref === null ? "未识别" : "已识别"), ProcessContract_default.pendingAt(pending2, "op_type") && /* @__PURE__ */ react_default.createElement(ProcessStageEditor_default.Pending, { pending: pending2 })),
-        /* @__PURE__ */ react_default.createElement("td", null, ProcessContract_default.pendingAt(pending2, "source") ? /* @__PURE__ */ react_default.createElement(ProcessStageEditor_default.Pending, { pending: pending2 }) : ProcessContract_default.sourceLabel(row.source_suggestion)),
-        /* @__PURE__ */ react_default.createElement("td", null, ProcessContract_default.pendingAt(pending2, "supplier") ? /* @__PURE__ */ react_default.createElement(ProcessStageEditor_default.Pending, { pending: pending2 }) : row.supplier_label === null ? "未选" : row.supplier_label),
-        /* @__PURE__ */ react_default.createElement("td", null, ProcessContract_default.valueText(row.external_days)),
-        /* @__PURE__ */ react_default.createElement("td", null, row.basis, /* @__PURE__ */ react_default.createElement(Issues, { issues: row.issues }))
-      );
+      return /* @__PURE__ */ react_default.createElement("tr", { key: index, "data-process-pending-choice": pending2 === null ? void 0 : pending2.code }, /* @__PURE__ */ react_default.createElement("td", null, row.sequence), /* @__PURE__ */ react_default.createElement("td", null, row.op_type_name, /* @__PURE__ */ react_default.createElement("div", { className: "muted" }, row.op_type_ref === null ? "未识别" : "已识别"), ProcessContract_default.pendingAt(pending2, "op_type") && /* @__PURE__ */ react_default.createElement(ProcessStageEditor_default.Pending, { pending: pending2 })), /* @__PURE__ */ react_default.createElement("td", null, ProcessContract_default.pendingAt(pending2, "source") ? /* @__PURE__ */ react_default.createElement(ProcessStageEditor_default.Pending, { pending: pending2 }) : ProcessContract_default.sourceLabel(row.source_suggestion)), /* @__PURE__ */ react_default.createElement("td", null, ProcessContract_default.pendingAt(pending2, "supplier") ? /* @__PURE__ */ react_default.createElement(ProcessStageEditor_default.Pending, { pending: pending2 }) : row.supplier_label === null ? "未选" : row.supplier_label), /* @__PURE__ */ react_default.createElement("td", null, ProcessContract_default.valueText(row.external_days)), /* @__PURE__ */ react_default.createElement("td", null, row.basis, /* @__PURE__ */ react_default.createElement(Issues, { issues: row.issues })));
     })))), /* @__PURE__ */ react_default.createElement(ProcessStageEditor_default.Pager, { paging }));
   }
   var openingText = (data, rows2) => rows2.length ? ProcessRouteDraft_default.serialize(rows2) : data.fields.route_raw === null ? "" : data.fields.route_raw;
@@ -22701,7 +22673,6 @@
             key: row.ref,
             "data-process-location": row.ref,
             "data-process-pending-choice": pending2 === null ? void 0 : pending2.code,
-            style: ProcessContract_default.pendingRowStyle(pending2),
             tabIndex: row.ref === focusRef ? -1 : void 0,
             "aria-current": row.ref === focusRef ? "true" : void 0
           },
@@ -23393,7 +23364,6 @@
       ))),
       /* @__PURE__ */ react_default.createElement("tbody", null, entities.map((row) => {
         const pending2 = ProcessContract_default.pendingCountItems(row.relationships.pending_counts);
-        const worst = pending2.length ? pending2.find((item) => item.tone === "danger") || pending2[0] : null;
         const checked = selectedSet.has(row.ref);
         return /* @__PURE__ */ react_default.createElement(
           "tr",
@@ -23401,8 +23371,7 @@
             key: row.ref,
             "data-selected": checked,
             "data-process-ref": row.ref,
-            "data-process-pending-choice": worst === null ? void 0 : pending2.map((item) => item.code).join(" "),
-            style: ProcessContract_default.pendingRowStyle(worst)
+            "data-process-pending-choice": pending2.length > 0 ? pending2.map((item) => item.code).join(" ") : void 0
           },
           /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(
             "input",
@@ -23429,7 +23398,7 @@
           )),
           /* @__PURE__ */ react_default.createElement("td", null, row.label, row.issues.length > 0 && /* @__PURE__ */ react_default.createElement(Issues, { issues: row.issues })),
           /* @__PURE__ */ react_default.createElement("td", { className: "r" }, row.relationships.operation_count),
-          /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(Pipeline, { entity: row }), worst !== null && /* @__PURE__ */ react_default.createElement(
+          /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(Pipeline, { entity: row }), pending2.length > 0 && /* @__PURE__ */ react_default.createElement(
             "div",
             {
               style: { display: "flex", flexWrap: "wrap", gap: 6, marginTop: 4 },
@@ -24340,7 +24309,6 @@
             type: "checkbox",
             checked: replaceNote,
             disabled: editLocked,
-            style: { width: 15, height: 15 },
             onChange: (event) => setReplaceNote(event.target.checked)
           }
         ), "同时替换备注（留空即清除）"), /* @__PURE__ */ react_default.createElement(
@@ -24491,7 +24459,7 @@
       {
         className: "cal-nav cal-today-btn",
         title: "回到本月",
-        style: { width: "auto", padding: "0 10px", fontSize: 12, fontWeight: 600 },
+        style: { width: "auto" },
         disabled: blocked5,
         onClick: () => {
           const next = thisMonth();

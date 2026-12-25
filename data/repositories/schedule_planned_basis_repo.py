@@ -11,11 +11,10 @@ import json
 from datetime import date, datetime
 from typing import Any, Collection, Dict, List, Optional, Sequence, Tuple, cast
 
-from core.infrastructure.single_pass_indexes_schema import planned_basis_row_predicate
 from core.shared.local_datetime import LocalWindow, datetime_to_us, us_to_datetime
 
 from .base_repo import BaseRepository
-from .schedule_lineage_sql import has_planned_basis_sql, latest_planned_row_id_sql, planned_basis_join_sql
+from .schedule_lineage_sql import latest_planned_row_id_sql, planned_basis_join_sql
 from .schedule_plan_query_repo import range_overlap_sql, schedule_batch_in_sql, schedule_row_columns
 
 # ``s`` 是 V 的任务行，``p`` 是它的计划基准行：计划基准行按主键自连；其余行按工序反向点查 V 及以前
@@ -105,21 +104,6 @@ class SchedulePlannedBasisRepository(BaseRepository):
             "ORDER BY s.start_us, s.id LIMIT ?",
             (normalized, normalized, end_us, start_us, limit + 1),
         )
-
-    def count_non_planned_basis_rows(self, version: int) -> int:
-        """V 中自身不是计划基准行、且存在历史计划基准行的可比较任务数（用于非执行视图的报工资格计数）。"""
-        normalized = int(version)
-        row = cast(
-            Dict[str, Any],
-            self.fetchone(
-                "SELECT COUNT(*) AS cnt "
-                "FROM Schedule s "
-                f"WHERE s.version = ? AND NOT ({planned_basis_row_predicate('s.')}) "
-                f"AND EXISTS ({has_planned_basis_sql('s.operation_ref')})",
-                (normalized, normalized),
-            ),
-        )
-        return int(row["cnt"])
 
     def list_rows_for_task_refs(
         self,

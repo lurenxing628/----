@@ -25,6 +25,10 @@ MAX_DEPTH = 3
 MAX_PARTIAL_ARGS = 8
 MAX_ARG_SOURCES = 16
 MAX_MAP_KEYS = 64
+SyncSlot = Tuple[
+    str, str, str
+]  # ("param", qual, param_name) | ("param_data", qual, tag) | ("field", cid, attr) | ("gen", rel, span)
+GenKey = Tuple[str, int, int, int]  # (rel, lineno, col_offset, end_col_offset)
 
 
 @dataclass(frozen=True)
@@ -90,6 +94,7 @@ class Slot:
     sources: FrozenSet[ArgSource] = frozenset()
     has_synthetic: bool = False
     non_none: bool = False
+    sync_slots: FrozenSet[SyncSlot] = frozenset()
 
     @property
     def is_bottom(self) -> bool:
@@ -193,15 +198,17 @@ class PartialV:
     args: Tuple[PosItem, ...]
     keywords: KeyMap
     exact_kw: bool = True
+    func_sync_slots: FrozenSet[SyncSlot] = frozenset()
 
 
 @dataclass(frozen=True)
 class LazyIter:
-    """惰性高阶迭代器（``map`` / ``filter`` / ``enumerate`` / ``zip`` / 双参 ``iter``）：仅在消费迭代时触发回调与自由变量投递。"""
+    """惰性高阶迭代器（``map`` / ``filter`` / ``enumerate`` / ``zip`` / 双参 ``iter`` / 生成器表达式）：仅在消费迭代时触发回调与自由变量投递。"""
 
     op: str
-    funcs: FrozenSet[Value]
+    func_slot: Slot
     arg_slots: Tuple[Slot, ...]
+    gen_key: Optional[GenKey] = None
 
 
 @dataclass(frozen=True)
@@ -269,7 +276,13 @@ def _merge_sources(
     return frozenset(sorted(merged, key=lambda s: (s.rel, s.expr.lineno, s.expr.col_offset))[:MAX_ARG_SOURCES]), True
 
 
-def slot_present(values: Values, *, source: Optional[ArgSource] = None, non_none: bool = False) -> Slot:
+def slot_present(
+    values: Values,
+    *,
+    source: Optional[ArgSource] = None,
+    non_none: bool = False,
+    sync_slots: FrozenSet[SyncSlot] = frozenset(),
+) -> Slot:
     eff_non_none = non_none or bool(values - {NONE_VAL})
     if source is None:
         return Slot(
@@ -279,6 +292,7 @@ def slot_present(values: Values, *, source: Optional[ArgSource] = None, non_none
             sources=frozenset(),
             has_synthetic=True,
             non_none=eff_non_none,
+            sync_slots=sync_slots,
         )
     return Slot(
         present=True,
@@ -287,6 +301,7 @@ def slot_present(values: Values, *, source: Optional[ArgSource] = None, non_none
         sources=frozenset({source}),
         has_synthetic=False,
         non_none=eff_non_none,
+        sync_slots=sync_slots,
     )
 
 
@@ -303,6 +318,7 @@ def slot_join(left: Slot, right: Slot) -> Slot:
         sources=sources,
         has_synthetic=has_syn,
         non_none=left.non_none or right.non_none,
+        sync_slots=left.sync_slots | right.sync_slots,
     )
 
 
@@ -317,6 +333,7 @@ def slot_overlay(left: Slot, right: Slot) -> Slot:
         sources=right.sources,
         has_synthetic=right.has_synthetic,
         non_none=right.non_none,
+        sync_slots=right.sync_slots,
     )
     return slot_join(right_only, left)
 
@@ -336,6 +353,7 @@ def slot_combine(left: Slot, right: Slot) -> Tuple[Slot, bool]:
         sources=sources,
         has_synthetic=has_syn,
         non_none=left.non_none or right.non_none,
+        sync_slots=left.sync_slots | right.sync_slots,
     )
     return merged, conflict
 
@@ -389,9 +407,19 @@ def keymap_combine(left: KeyMap, right: KeyMap) -> Tuple[KeyMap, bool]:
     return make_keymap(merged, default), conflict
 
 
-def keymap_from_unknown(values: Values) -> KeyMap:
+def keymap_from_unknown(values: Values, *, sync_slots: FrozenSet[SyncSlot] = frozenset()) -> KeyMap:
     """来自 ``MapT`` 或未知键迭代的映射：每个键都可能存在（值为 values）也可能缺失。"""
-    return KeyMap((), Slot(present=True, absent=True, values=values, sources=frozenset(), has_synthetic=True))
+    return KeyMap(
+        (),
+        Slot(
+            present=True,
+            absent=True,
+            values=values,
+            sources=frozenset(),
+            has_synthetic=True,
+            sync_slots=sync_slots,
+        ),
+    )
 
 
 def _cap_slot(slot: Slot, depth: int) -> Slot:
@@ -404,6 +432,7 @@ def _cap_slot(slot: Slot, depth: int) -> Slot:
         sources=slot.sources,
         has_synthetic=slot.has_synthetic,
         non_none=slot.non_none,
+        sync_slots=slot.sync_slots,
     )
 
 
@@ -496,7 +525,7 @@ def _merge_structural(values: FrozenSet[Value], depth: int) -> Values:
     tuples: Dict[int, List[Tup]] = {}
     callables: List[Values] = []
     partials: Dict[Tuple[Value, Tuple[bool, ...]], List[PartialV]] = {}
-    lazy_iters: Dict[Tuple[str, int], List[LazyIter]] = {}
+    lazy_iters: Dict[Tuple[str, int, Optional[GenKey]], List[LazyIter]] = {}
     container_methods: Dict[str, List[ContainerMethod]] = {}
     dict_views: Dict[str, List[FrozenSet[Site]]] = {}
     for value in values:
@@ -515,7 +544,7 @@ def _merge_structural(values: FrozenSet[Value], depth: int) -> Values:
             shape = (value.func, tuple(arg.starred for arg in value.args))
             partials.setdefault(shape, []).append(value)
         elif isinstance(value, LazyIter):
-            lazy_iters.setdefault((value.op, len(value.arg_slots)), []).append(value)
+            lazy_iters.setdefault((value.op, len(value.arg_slots), value.gen_key), []).append(value)
         elif isinstance(value, ContainerMethod):
             container_methods.setdefault(value.name, []).append(value)
         elif isinstance(value, DictView):
@@ -538,15 +567,18 @@ def _merge_structural(values: FrozenSet[Value], depth: int) -> Values:
         merged_partial = _merge_partials(func, star_shape, partial_rows, depth)
         if merged_partial is not None:
             merged.append(merged_partial)
-    for (op, arity), lazy_rows in lazy_iters.items():
-        merged_funcs = _capped([row.funcs for row in lazy_rows], depth)
+    for (op, arity, gen_key), lazy_rows in lazy_iters.items():
+        func_acc = SLOT_BOTTOM
+        for row in lazy_rows:
+            func_acc = slot_join(func_acc, row.func_slot)
+        merged_func_slot = _cap_slot(func_acc, depth)
         merged_slots = []
         for idx in range(arity):
             slot_acc = SLOT_BOTTOM
             for row in lazy_rows:
                 slot_acc = slot_join(slot_acc, row.arg_slots[idx])
             merged_slots.append(_cap_slot(slot_acc, depth))
-        merged.append(LazyIter(op, merged_funcs, tuple(merged_slots)))
+        merged.append(LazyIter(op, merged_func_slot, tuple(merged_slots), gen_key))
     for cm_name, cm_rows in container_methods.items():
         merged_recvs = _capped([row.receivers for row in cm_rows], depth)
         if merged_recvs:
@@ -618,10 +650,12 @@ def _merge_partials(
         merged_args.append(PosItem(_cap_slot(acc, depth), starred, variants))
     kw_acc = partial_rows[0].keywords
     exact_kw = partial_rows[0].exact_kw
+    func_sync = partial_rows[0].func_sync_slots
     for row in partial_rows[1:]:
         kw_acc = keymap_join(kw_acc, row.keywords)
         exact_kw = exact_kw and row.exact_kw
-    return PartialV(merged_func, tuple(merged_args), _cap_keymap(kw_acc, depth), exact_kw)
+        func_sync = func_sync | row.func_sync_slots
+    return PartialV(merged_func, tuple(merged_args), _cap_keymap(kw_acc, depth), exact_kw, func_sync)
 
 
 def _capped(groups: List[Values], depth: int) -> Values:

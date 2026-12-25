@@ -86,11 +86,11 @@ def _choice(key: str, raw: Any) -> str:
     return raw
 
 
-def calendar_efficiency_bp(value: Any, *, field: str = "eff") -> int:
+def calendar_efficiency_bp(value: Any) -> int:
     """全局与个人日历表单的效率：JSON 只收数字，按百分数（最多两位小数）准入成万分比。"""
     if type(value) not in (int, float):
-        raise ValidationError("效率必须填数字。", field=field)
-    return admit_efficiency_bp(value, field=field, scale="percent")
+        raise ValidationError("效率必须填数字。", field="eff")
+    return admit_efficiency_bp(value, field="eff")
 
 
 def _field_value(key: str, raw: Any) -> Any:

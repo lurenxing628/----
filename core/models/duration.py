@@ -23,8 +23,6 @@ EFFICIENCY_BP_SCALE = 10000
 
 _UNIT_NAMES = {HOUR_US: "小时", DAY_US: "天"}
 _YEAR_DAYS = 365
-# 一个百分点、一个比值单位各是多少万分比。
-_BP_PER_UNIT = {"percent": 100, "ratio": EFFICIENCY_BP_SCALE}
 
 
 def _exact_number(raw: Any, *, field: str, label: str) -> Fraction:
@@ -121,20 +119,17 @@ def total_internal_demand_us(setup_us: int, unit_us: int, quantity: int, *, fiel
     return total
 
 
-def admit_efficiency_bp(raw: Any, *, field: str, scale: str = "percent", label: str = "效率") -> int:
-    """日历效率准入成万分比整数 ``1..20000``。
+def admit_efficiency_bp(raw: Any, *, field: str) -> int:
+    """日历效率百分数（``80``、``80.25``、``0.01``，最多两位小数）准入成万分比整数 ``1..20000``。
 
-    ``scale="percent"`` 收百分数（``80``、``80.25``、``0.01``，最多两位小数）；``scale="ratio"`` 收比值
-    （``0.8``，最多四位小数）。多出的小数位按字段拒收，不截断。
+    多出的小数位按字段拒收，不截断。
     """
-    exact = _exact_number(raw, field=field, label=label)
-    bp = exact * _BP_PER_UNIT[scale]
+    exact = _exact_number(raw, field=field, label="效率")
+    bp = exact * 100
     if exact <= 0 or bp > EFFICIENCY_BP_MAX:
-        raise ValidationError(
-            label + "须大于 0 且不超过 " + ("200%" if scale == "percent" else "2") + "。", field=field
-        )
+        raise ValidationError("效率须大于 0 且不超过 200%。", field=field)
     if bp.denominator != 1:
-        raise ValidationError(label + "最多填到" + ("两" if scale == "percent" else "四") + "位小数。", field=field)
+        raise ValidationError("效率最多填到两位小数。", field=field)
     return int(bp)
 
 

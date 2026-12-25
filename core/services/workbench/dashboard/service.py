@@ -27,8 +27,8 @@ from .compact_rows import (
     task_delivery_row,
     task_downtime_dicts,
 )
-from .downtime import build_downtime_observation
-from .execution import project_actual_assessment
+from .downtime import build_downtime_observation, downtime
+from .execution import actual, project_actual_assessment
 from .external import load_external_item
 from .external_handling import project_external_item
 from .facts import DashboardFacts
@@ -225,9 +225,11 @@ class WorkbenchDashboardService:
         if isinstance(captured, MaterialItemCapture):
             found = captured.observations
         elif identity["category"] == "delivery":
-            found, _ = delivery(captured.facts)
+            found = delivery(captured.facts)
+        elif identity["category"] == "actual":
+            found = actual(captured.facts)
         else:
-            found, _ = captured.facts.observations(identity["category"])
+            found = downtime(captured.facts)
         if found:
             obs = found[0]
             if obs["risk"]["active"] is not True and saved is None:
@@ -311,7 +313,7 @@ class WorkbenchDashboardService:
             hits = chassis.downtime_hits
             assert hits is not None and chassis.item_plan_ref is not None
             task = hits.tasks[entry.payload_key]
-            obs, _ = build_downtime_observation(
+            obs = build_downtime_observation(
                 *task_downtime_dicts(task, chassis.item_plan_ref),
                 chassis.machine_by_id,
                 chassis.machine_downtimes,
@@ -323,7 +325,7 @@ class WorkbenchDashboardService:
         elif entry.category == "actual":
             task_idx, assessment = entry.payload_key
             task = chassis.planned_tasks[task_idx]
-            obs, _ = project_actual_assessment(assessment, *task_actual_dicts(task, chassis.item_plan_ref))
+            obs = project_actual_assessment(assessment, *task_actual_dicts(task, chassis.item_plan_ref))
         elif entry.category == "material":
             obs = project_material_batch_fact(entry.payload_key)
         else:

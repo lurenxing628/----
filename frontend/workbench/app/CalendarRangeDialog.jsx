@@ -395,7 +395,6 @@ function CalendarRangeDialog({ month, defaultPeriods, command, onClose, settleme
                       type="checkbox"
                       checked={replaceNote}
                       disabled={editLocked}
-                      style={{ width: 15, height: 15 }}
                       onChange={(event) => setReplaceNote(event.target.checked)}
                     />
                     同时替换备注（留空即清除）

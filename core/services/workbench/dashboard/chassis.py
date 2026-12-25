@@ -30,7 +30,7 @@ from .compact_rows import (
     make_string_interner,
     task_external_row,
 )
-from .downtime import is_downtime_assessed, stored_time
+from .downtime import is_downtime_assessed, scan_downtime_hits, stored_time
 from .execution import ActualRiskAssessment, evaluate_actual_operation
 from .external import load_external_from_plan
 from .external_handling import external_identities, handling_counts
@@ -70,7 +70,6 @@ class DashboardPlanChassis:
     plan_issues: Tuple[Dict[str, Any], ...]
     tasks: Tuple[DashboardTask, ...]
     planned_tasks: Tuple[DashboardTask, ...]
-    planned_basis_count: int
     version_batches: Dict[str, Dict[str, Any]]
     tasks_by_batch: Dict[str, Tuple[DashboardTask, ...]]
     delivery_items: List[Dict[str, Any]]
@@ -84,7 +83,6 @@ class DashboardPlanChassis:
     machine_downtime_revisions: Dict[str, str]
     downtime_hits: Optional[CompactDowntimeHits]
     downtime_overlap_indices: Tuple[int, ...]
-    downtime_overlap_count: int
     downtime_total: int
     analysis_machines: Dict[str, Tuple[str, str]]
     batches: List[Dict[str, Any]]
@@ -112,11 +110,7 @@ def capture_plan_chassis_facts(
     delivery_cache: Optional[OfficialDeliveryCache] = None,
 ) -> DashboardFacts:
     """Read time-independent plan chassis facts inside a caller-owned SQLite read snapshot."""
-    return DashboardFacts(conn, _CHASSIS_EPOCH, delivery_cache=delivery_cache).load(
-        include_execution=False,
-        include_downtime_revisions=True,
-        include_planned_basis=True,
-    )
+    return DashboardFacts(conn, _CHASSIS_EPOCH, delivery_cache=delivery_cache).load()
 
 
 def build_plan_chassis(facts: DashboardFacts, base_revisions: Dict[str, int]) -> DashboardPlanChassis:
@@ -132,7 +126,6 @@ def build_plan_chassis(facts: DashboardFacts, base_revisions: Dict[str, int]) ->
             plan_issues=tuple(facts.plan_issues),
             tasks=(),
             planned_tasks=(),
-            planned_basis_count=0,
             version_batches={},
             tasks_by_batch={},
             delivery_items=[],
@@ -146,7 +139,6 @@ def build_plan_chassis(facts: DashboardFacts, base_revisions: Dict[str, int]) ->
             machine_downtime_revisions={},
             downtime_hits=None,
             downtime_overlap_indices=(),
-            downtime_overlap_count=0,
             downtime_total=0,
             analysis_machines={},
             batches=batches,
@@ -164,13 +156,12 @@ def build_plan_chassis(facts: DashboardFacts, base_revisions: Dict[str, int]) ->
 
     intern = make_string_interner()
     intern_int = make_int_interner()
-    delivery_view = facts.delivery
-    assert delivery_view is not None
-    delivery_items = facts.delivery_items
+    plan_delivery = facts.plan_delivery
+    assert plan_delivery is not None
+    delivery_items = plan_delivery.items
     scope = facts.pressure["time_scope"]
     resources, resource_common, pressure = project_resources(facts, scope)
     metrics = facts.pressure_metrics
-    assert metrics is not None
     compact_tasks, compact_planned = compact_tasks_and_planned(
         facts.tasks, facts.task_rows, facts.planned_tasks, facts.planned_task_rows, intern, intern_int
     )
@@ -178,7 +169,7 @@ def build_plan_chassis(facts: DashboardFacts, base_revisions: Dict[str, int]) ->
         metrics.calendar.issues[0]["code"] if isinstance(metrics.calendar, UnreadCalendar) else None
     )
 
-    raw_hits = facts.downtime_hits()
+    raw_hits = scan_downtime_hits(facts)
     downtime_tasks = tuple(
         task for task, raw in zip(compact_tasks, facts.task_rows) if is_downtime_assessed(raw, facts.exited_tasks)
     )
@@ -210,11 +201,10 @@ def build_plan_chassis(facts: DashboardFacts, base_revisions: Dict[str, int]) ->
         plan_issues=tuple(facts.plan_issues),
         tasks=compact_tasks,
         planned_tasks=compact_planned,
-        planned_basis_count=len(compact_planned),
         version_batches=facts.raw["version_batches"],
         tasks_by_batch=tasks_by_batch,
         delivery_items=delivery_items,
-        delivery_summary=delivery_view["summary"],
+        delivery_summary=plan_delivery.summary,
         analysis_batch_refs=analysis_batch_refs,
         plan_batch_refs=frozenset(analysis_batch_refs.values()),
         first_machine_task_index_by_batch_ref=first_machine_task,
@@ -224,7 +214,6 @@ def build_plan_chassis(facts: DashboardFacts, base_revisions: Dict[str, int]) ->
         machine_downtime_revisions=facts.raw["machine_downtime_revisions"],
         downtime_hits=compact_hits,
         downtime_overlap_indices=overlap_indices,
-        downtime_overlap_count=compact_hits.response.overlapped_task_count,
         downtime_total=facts.downtime_total,
         analysis_machines=facts.analysis_machines,
         batches=batches,

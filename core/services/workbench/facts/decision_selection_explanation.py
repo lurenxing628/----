@@ -9,10 +9,9 @@ def _entry(
     label,
     text,
     *,
-    state="complete",
+    state,
     unit=None,
     selected=None,
-    source="saved_selection",
     scope="fixed_algorithm_selection",
 ):
     return {
@@ -22,7 +21,7 @@ def _entry(
         "state": state,
         "unit": unit,
         "selected_value": selected,
-        "source": source,
+        "source": "saved_selection",
         "scope": scope,
     }
 
@@ -74,7 +73,6 @@ def _strategy_card_explanation(basis, candidates_by_ref):
             "默认方案推荐",
             f"存在在用正式计划，本轮生成{count_label}候选方案并默认推荐“{selected_label}”。",
             state="complete",
-            source="saved_selection",
             scope="fixed_algorithm_selection",
         ),
         _entry(
@@ -82,7 +80,6 @@ def _strategy_card_explanation(basis, candidates_by_ref):
             f"主目标（{primary_label}）方向代表",
             winner_text,
             state="unavailable" if relation == "unavailable" else "complete",
-            source="saved_selection",
             scope="shared_search",
         ),
     ]
@@ -127,7 +124,6 @@ def selection_explanation(basis, candidates_by_ref):
             "共同优化",
             "多个业务方向共用一次求解和一份安排档案。",
             state="complete",
-            source="saved_selection",
             scope="shared_search",
         )
     ]

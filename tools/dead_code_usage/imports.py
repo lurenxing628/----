@@ -18,6 +18,8 @@ from .protocols import ExternalSymbols
 from .scope import Scope, build_scopes
 from .source_ast import (
     ParsedSource,
+    classify_overload_stubs,
+    has_future_annotations,
     iter_stmt_assigned_names,
     resolve_script_sibling_module,
     root_module_heads,
@@ -64,7 +66,7 @@ class ModuleInfo:
         self.tree = parsed.tree
         self.tc_ifs = parsed.tc_ifs
         self.is_package = rel.endswith("/__init__.py") or rel == "__init__.py"
-        self.has_future_annotations = _has_future_annotations(parsed.tree)
+        self.has_future_annotations = has_future_annotations(parsed.tree)
         self.scopes: Dict[int, Scope] = build_scopes(parsed.tree)
         self.scope = self.scopes[id(parsed.tree)]
         self.type_checking_bindings: _BindingEnv = {}
@@ -72,6 +74,7 @@ class ModuleInfo:
         self.var_names: Set[str] = set()
         self._bind_counts: Dict[str, int] = {}
         self._deleted_globals: Set[str] = set()
+        self.overload_stub_nodes: FrozenSet[int] = classify_overload_stubs(parsed.tree, parsed.tc_ifs)
         self.top_bindings: _BindingEnv = _collect_block(self, parsed.tree.body, {})
         self.mutated_globals: FrozenSet[str] = frozenset(
             {name for name, count in self._bind_counts.items() if count > 1} | self._deleted_globals
@@ -228,18 +231,6 @@ class ModuleIndex:
         return () if symbol is None else (Symbol(EXTERNAL, symbol, ""),)
 
 
-def _has_future_annotations(tree: ast.Module) -> bool:
-    for stmt in tree.body:
-        if isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__":
-            if any(alias.name == "annotations" for alias in stmt.names):
-                return True
-        elif not (
-            isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str)
-        ):
-            break
-    return False
-
-
 def _merge_buckets(left: Tuple[_Binding, ...], right: Tuple[_Binding, ...]) -> Tuple[_Binding, ...]:
     if not left:
         return right
@@ -270,10 +261,16 @@ def _record_nested_def_envs(info: ModuleInfo, node: ast.AST, snapshot: Mapping[s
         stack.extend(ast.iter_child_nodes(cur))
 
 
-def _collect_block(info: ModuleInfo, body: Iterable[ast.stmt], env: _BindingEnv) -> _BindingEnv:
+def _collect_block(
+    info: ModuleInfo,
+    body: Iterable[ast.stmt],
+    env: _BindingEnv,
+    *,
+    in_type_checking: bool = False,
+) -> _BindingEnv:
     cur = env
     for node in body:
-        cur = _collect_stmt(info, node, cur)
+        cur = _collect_stmt(info, node, cur, in_type_checking=in_type_checking)
     return cur
 
 
@@ -288,82 +285,103 @@ def _alias_binding_value(node: ast.stmt) -> Optional[ast.expr]:
     return None
 
 
+def is_overload_stub(info: ModuleInfo, node: ast.AST) -> bool:
+    """判断函数定义节点是否为静态确定的标准 ``typing.overload`` / ``typing_extensions.overload`` 存根。"""
+    return id(node) in info.overload_stub_nodes
+
+
 def _touch_global(info: ModuleInfo, name: str) -> None:
     info._bind_counts[name] = info._bind_counts.get(name, 0) + 1
 
 
-def _collect_stmt(info: ModuleInfo, node: ast.stmt, env: _BindingEnv) -> _BindingEnv:
+def _collect_stmt(
+    info: ModuleInfo,
+    node: ast.stmt,
+    env: _BindingEnv,
+    *,
+    in_type_checking: bool = False,
+) -> _BindingEnv:
     if isinstance(node, FUNCTION_NODES):
-        snapshot = dict(env)
-        _record_nested_def_envs(info, node, snapshot)
-        _touch_global(info, node.name)
-        env[node.name] = (_Binding(DEF, node),)
+        if not in_type_checking:
+            snapshot = dict(env)
+            _record_nested_def_envs(info, node, snapshot)
+            if id(node) not in info.overload_stub_nodes:
+                _touch_global(info, node.name)
+                env[node.name] = (_Binding(DEF, node),)
+        elif id(node) not in info.overload_stub_nodes:
+            env[node.name] = (_Binding(DEF, node),)
         return env
     if isinstance(node, ast.ClassDef):
-        snapshot = dict(env)
-        _record_nested_def_envs(info, node, snapshot)
-        _touch_global(info, node.name)
+        if not in_type_checking:
+            snapshot = dict(env)
+            _record_nested_def_envs(info, node, snapshot)
+            _touch_global(info, node.name)
         env[node.name] = (_Binding(CLASS, node),)
         return env
     if isinstance(node, ast.Import):
         for alias in node.names:
-            if alias.asname:
-                _touch_global(info, alias.asname)
-                env[alias.asname] = (_Binding(MODULE, node, alias.name),)
-            else:
-                head = alias.name.split(".")[0]
-                _touch_global(info, head)
-                env[head] = (_Binding(MODULE, node, head),)
+            bound = alias.asname or alias.name.split(".")[0]
+            target = alias.name if alias.asname else bound
+            if not in_type_checking:
+                _touch_global(info, bound)
+            env[bound] = (_Binding(MODULE, node, target),)
         return env
     if isinstance(node, ast.ImportFrom):
         base = info.import_base(node)
         for alias in node.names:
             if alias.name != "*":
                 bound = alias.asname or alias.name
-                _touch_global(info, bound)
+                if not in_type_checking:
+                    _touch_global(info, bound)
                 env[bound] = (_Binding(_FROM, node, base, alias.name),)
         return env
     if isinstance(node, ast.Delete):
         for target in node.targets:
             if isinstance(target, ast.Name):
-                info._deleted_globals.add(target.id)
+                if not in_type_checking:
+                    info._deleted_globals.add(target.id)
                 env.pop(target.id, None)
         return env
     if isinstance(node, ast.If):
-        return _collect_if(info, node, env)
+        return _collect_if(info, node, env, in_type_checking=in_type_checking)
     if isinstance(node, (ast.For, ast.AsyncFor)):
         before = dict(env)
         for name in iter_stmt_assigned_names(node):
-            info.var_names.add(name)
-            _touch_global(info, name)
+            if not in_type_checking:
+                info.var_names.add(name)
+                _touch_global(info, name)
             env[name] = (_Binding(VAR, node),)
-        after_body = _collect_block(info, node.body, env)
+        after_body = _collect_block(info, node.body, env, in_type_checking=in_type_checking)
         merged = _merge_envs(before, after_body)
-        return _collect_block(info, node.orelse, merged)
+        return _collect_block(info, node.orelse, merged, in_type_checking=in_type_checking)
     if isinstance(node, ast.While):
         for name in iter_stmt_assigned_names(node):
-            info.var_names.add(name)
-            _touch_global(info, name)
+            if not in_type_checking:
+                info.var_names.add(name)
+                _touch_global(info, name)
             env[name] = (_Binding(VAR, node),)
         before = dict(env)
-        after_body = _collect_block(info, node.body, env)
+        after_body = _collect_block(info, node.body, env, in_type_checking=in_type_checking)
         merged = _merge_envs(before, after_body)
-        return _collect_block(info, node.orelse, merged)
+        return _collect_block(info, node.orelse, merged, in_type_checking=in_type_checking)
     if isinstance(node, (ast.With, ast.AsyncWith)):
         for name in iter_stmt_assigned_names(node):
-            info.var_names.add(name)
-            _touch_global(info, name)
+            if not in_type_checking:
+                info.var_names.add(name)
+                _touch_global(info, name)
             env[name] = (_Binding(VAR, node),)
-        return _collect_block(info, node.body, env)
+        return _collect_block(info, node.body, env, in_type_checking=in_type_checking)
     if isinstance(node, ast.Try):
-        return _collect_try(info, node, env)
+        return _collect_try(info, node, env, in_type_checking=in_type_checking)
     snapshot = dict(env)
-    _record_nested_def_envs(info, node, snapshot)
+    if not in_type_checking:
+        _record_nested_def_envs(info, node, snapshot)
     alias_expr = _alias_binding_value(node)
     stored = iter_stmt_assigned_names(node)
     for name in stored:
-        info.var_names.add(name)
-        _touch_global(info, name)
+        if not in_type_checking:
+            info.var_names.add(name)
+            _touch_global(info, name)
         if alias_expr is not None and len(stored) == 1:
             env[name] = (_Binding(_ALIAS, node, expr=alias_expr, env=snapshot),)
         else:
@@ -371,33 +389,47 @@ def _collect_stmt(info: ModuleInfo, node: ast.stmt, env: _BindingEnv) -> _Bindin
     return env
 
 
-def _collect_if(info: ModuleInfo, node: ast.If, env: _BindingEnv) -> _BindingEnv:
+def _collect_if(
+    info: ModuleInfo,
+    node: ast.If,
+    env: _BindingEnv,
+    *,
+    in_type_checking: bool = False,
+) -> _BindingEnv:
     tc_arm = type_checking_if_arm(node, info.tc_ifs)
     if tc_arm is not None:
-        tc_env = _collect_block(info, tc_arm, {})
+        tc_env = _collect_block(info, tc_arm, {}, in_type_checking=True)
         for name, items in tc_env.items():
             info.type_checking_bindings[name] = _merge_buckets(info.type_checking_bindings.get(name, ()), items)
         (run_arm,) = runtime_if_branches(node, info.tc_ifs)
-        return _collect_block(info, run_arm, env)
+        return _collect_block(info, run_arm, env, in_type_checking=in_type_checking)
     for name in iter_stmt_assigned_names(node):
-        info.var_names.add(name)
-        _touch_global(info, name)
+        if not in_type_checking:
+            info.var_names.add(name)
+            _touch_global(info, name)
         env[name] = (_Binding(VAR, node),)
-    after_body = _collect_block(info, node.body, dict(env))
-    after_else = _collect_block(info, node.orelse, dict(env))
+    after_body = _collect_block(info, node.body, dict(env), in_type_checking=in_type_checking)
+    after_else = _collect_block(info, node.orelse, dict(env), in_type_checking=in_type_checking)
     return _merge_envs(after_body, after_else)
 
 
-def _collect_try(info: ModuleInfo, node: ast.Try, env: _BindingEnv) -> _BindingEnv:
+def _collect_try(
+    info: ModuleInfo,
+    node: ast.Try,
+    env: _BindingEnv,
+    *,
+    in_type_checking: bool = False,
+) -> _BindingEnv:
     before = dict(env)
-    after_body = _collect_block(info, node.body, dict(env))
+    after_body = _collect_block(info, node.body, dict(env), in_type_checking=in_type_checking)
     handler_envs: List[_BindingEnv] = []
     for handler in node.handlers:
         h_env = _merge_envs(before, after_body)
         if handler.name:
-            info.var_names.add(handler.name)
+            if not in_type_checking:
+                info.var_names.add(handler.name)
             h_env[handler.name] = (_Binding(VAR, node),)
-        handler_envs.append(_collect_block(info, handler.body, h_env))
-    after_else = _collect_block(info, node.orelse, dict(after_body))
+        handler_envs.append(_collect_block(info, handler.body, h_env, in_type_checking=in_type_checking))
+    after_else = _collect_block(info, node.orelse, dict(after_body), in_type_checking=in_type_checking)
     merged = _merge_envs(after_else, *handler_envs)
-    return _collect_block(info, node.finalbody, merged)
+    return _collect_block(info, node.finalbody, merged, in_type_checking=in_type_checking)

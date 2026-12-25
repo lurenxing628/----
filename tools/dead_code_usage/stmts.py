@@ -6,14 +6,22 @@ import ast
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import calls
-from .ast_nodes import FUNCTION_NODES, subscript_index
+from .ast_nodes import FUNCTION_NODES, constant_int, subscript_index
 from .exprs import binary_value, subscript_load
 from .frames import Frame, LoopExits, Snapshot, TryFinallyFrame
 from .model import CALLBACK, DECORATOR
-from .program import ATTR, CLASSMETHOD, GENERATED_INIT, METHOD, STATIC, ClassInfo, FunctionInfo
+from .program import (
+    ATTR,
+    CLASSMETHOD,
+    GENERATED_INIT,
+    METHOD,
+    STATIC,
+    ClassInfo,
+    FunctionInfo,
+)
 from .protocols import BINARY_OPERATORS, EXTERNAL_CALLBACKS, SUBSCRIPT_MEMBERS, TRUTH
 from .solver import class_attr_key, field_default_key, field_factory_key, field_key, param_key, return_key
-from .source_ast import is_always_true_test, runtime_if_branches
+from .source_ast import OVERLOAD_EXTERNAL_SYMBOLS, is_always_true_test, iter_signature_annotations, runtime_if_branches
 from .type_hints import annotation_values, type_comment_values
 from .values import (
     EMPTY,
@@ -52,10 +60,9 @@ def _expr(w: Walker, node: ast.AST) -> None:
 
 def _assign(w: Walker, node: ast.AST) -> None:
     assert isinstance(node, ast.Assign)
-    values = w.ev(node.value)
+    values, sync_slots = w.ev_sync(node.value)
     if node.type_comment:
         values = join(values, type_comment_values(w.program, w.frame.scope, w.module, node.type_comment))
-    sync_slots = w.expr_sync_slots(node.value)
     p_aliases = w.expr_param_aliases(node.value)
     for target in node.targets:
         w.bind(target, values, value_sync_slots=sync_slots, value_param_aliases=p_aliases)
@@ -85,10 +92,10 @@ def _ann_assign(w: Walker, node: ast.AST) -> None:
         if spec is not None and frame.cls.is_dataclass:
             default_vals, factory_vals = _eval_dataclass_field_rhs(w, node, spec)
             if spec.default_expr is not None and default_vals:
-                calls.publish_dict_sites(w, default_vals)
+                calls.publish_escaping_values(w, default_vals)
                 w.solver.write(field_default_key(frame.cls.cid, target.id), default_vals)
             if spec.factory_expr is not None and factory_vals:
-                calls.publish_dict_sites(w, factory_vals)
+                calls.publish_escaping_values(w, factory_vals)
                 w.solver.write(field_factory_key(frame.cls.cid, target.id), factory_vals)
                 if not spec.is_initvar:
                     builtin_sites = {
@@ -112,7 +119,7 @@ def _ann_assign(w: Walker, node: ast.AST) -> None:
                 if spec.factory_expr is not None and factory_vals:
                     fac_res = calls.invoke(w, factory_vals, spec.factory_expr, calls.library_pack(()))
                     if fac_res:
-                        calls.publish_dict_sites(w, fac_res)
+                        calls.publish_escaping_values(w, fac_res)
                         w.solver.write(field_key(frame.cls.cid, target.id), fac_res)
             # @dataclass(init=False) / 手写 __init__ / 字段 init=False 保留真实类属性；生成 __init__ 的 init=True 字段不污染显式覆盖实例
             has_gen_init = any(m.kind == GENERATED_INIT for m in frame.cls.members.get("__init__", ()))
@@ -129,10 +136,10 @@ def _ann_assign(w: Walker, node: ast.AST) -> None:
         if node.value is not None:
             if spec is not None:
                 if spec.has_default and rhs:
-                    calls.publish_dict_sites(w, rhs)
+                    calls.publish_escaping_values(w, rhs)
                     w.solver.write(field_default_key(frame.cls.cid, target.id), rhs)
                 if not spec.is_initvar and values:
-                    calls.publish_dict_sites(w, values)
+                    calls.publish_escaping_values(w, values)
                     w.solver.write(field_key(frame.cls.cid, target.id), values)
             if target.id not in frame.cls.removed_field_attrs:
                 frame.names[target.id] = values
@@ -141,11 +148,11 @@ def _ann_assign(w: Walker, node: ast.AST) -> None:
             # 裸类型注解 x: T 只声明实例字段类型，不产生类属性。
             w.solver.write(field_key(frame.cls.cid, target.id), declared)
     elif node.value is not None:
-        rhs = w.ev(node.value)
+        rhs, rhs_sync = w.ev_sync(node.value)
         w.bind(
             target,
             join(declared, rhs),
-            value_sync_slots=w.expr_sync_slots(node.value),
+            value_sync_slots=rhs_sync,
             value_param_aliases=w.expr_param_aliases(node.value),
         )
     elif isinstance(target, ast.Name) and frame.function is not None:
@@ -164,12 +171,25 @@ def _aug_assign(w: Walker, node: ast.AST) -> None:
         assert isinstance(target, ast.Subscript)
         index = subscript_index(target)
         current = subscript_load(w, w.ev(target.value), index, w.ev(index), target)
-    value = w.ev(node.value)
+    value, val_sync = w.ev_sync(node.value)
     forward, _reflected, inplace = BINARY_OPERATORS[type(node.op)]
     sites = frozenset(site for site in current if isinstance(site, Site))
+    mult_n = constant_int(node.value) if isinstance(node.op, ast.Mult) else None
     for site in sites:
         if isinstance(node.op, _IN_PLACE_ADDS.get(site.kind, ())):
-            calls.add_elements(w, site, w.iterate(value, node), node)
+            rhs_cap = calls.iter_len_cap(w, value)
+            elem_vals, elem_sync = w.iterate_sync(value, node, iter_sync_slots=val_sync)
+            calls.add_elements(
+                w,
+                site,
+                elem_vals,
+                node,
+                count=rhs_cap,
+                sync_slots=elem_sync,
+            )
+        elif site.kind == "list" and isinstance(node.op, ast.Mult):
+            if (mult_n is None or mult_n > 1) and calls.site_len_cap(w, site) > 0:
+                calls.add_elements(w, site, EMPTY, node, count=2)
     others = current - sites
     result: Values = sites
     if others or not current:
@@ -179,9 +199,9 @@ def _aug_assign(w: Walker, node: ast.AST) -> None:
 
 def _for(w: Walker, node: ast.AST) -> None:
     assert isinstance(node, (ast.For, ast.AsyncFor))
-    iter_slots = w.expr_sync_slots(node.iter)
     w.record_may_raise_point()
-    iterators = w.iterator(w.ev(node.iter), node.iter)
+    iter_vals, iter_slots = w.ev_sync(node.iter)
+    iterators = w.iterator(iter_vals, node.iter)
     header = w.snapshot()
     exit_breaks: List[Snapshot] = []
     w.loop_depth += 1
@@ -189,10 +209,10 @@ def _for(w: Walker, node: ast.AST) -> None:
         w.restore(header)
         w.reachable = True
         w.record_may_raise_point()
-        elements = w.advance(iterators, node.iter)
+        elements, elem_slots = w.advance_sync(iterators, node.iter, iter_sync_slots=iter_slots)
         if node.type_comment:
             elements = join(elements, type_comment_values(w.program, w.frame.scope, w.module, node.type_comment))
-        w.bind(node.target, elements, value_sync_slots=iter_slots)
+        w.bind(node.target, elements, value_sync_slots=elem_slots)
         w.record_except_point()
         exits = LoopExits()
         w.loop_stack.append(exits)
@@ -470,7 +490,7 @@ def _try(w: Walker, node: ast.AST) -> None:
                 w.finally_stack[-1].returns.append((merged_ret, w.snapshot()))
             else:
                 if merged_ret is not None:
-                    calls.publish_dict_sites(w, merged_ret)
+                    calls.publish_escaping_values(w, merged_ret)
                     w.mark_escaped_values(merged_ret)
                     w.returns.append(merged_ret)
                 w.nl_return_snaps.append(dict(w.nl_writes))
@@ -532,7 +552,7 @@ def _return(w: Walker, node: ast.AST) -> None:
         w.finally_stack[-1].returns.append((val, w.snapshot()))
     else:
         if val is not None:
-            calls.publish_dict_sites(w, val)
+            calls.publish_escaping_values(w, val)
             w.mark_escaped_values(val)
             w.returns.append(val)
         w.nl_return_snaps.append(dict(w.nl_writes))
@@ -628,6 +648,10 @@ def _is_in_repo_decorator(callee: Value) -> bool:
     return False
 
 
+def _is_runtime_overload(callees: Values) -> bool:
+    return bool(callees) and all(isinstance(v, ExternalRef) and v.name in OVERLOAD_EXTERNAL_SYMBOLS for v in callees)
+
+
 def _apply_decorators(
     w: Walker,
     decorators: Sequence[ast.expr],
@@ -636,11 +660,11 @@ def _apply_decorators(
     *,
     is_class: bool,
     fallback_qual: Optional[str] = None,
-    skip_transparent_fn=None,
+    skip_transparent_fn: Optional[Callable[[ast.expr, Values], bool]] = None,
 ) -> Values:
     """函数与类共用装饰器应用链路：统一经 ``calls.invoke``（天然支持 ``PartialV`` 等可调用体）。"""
     for decorator, callees in reversed(list(zip(decorators, dec_values))):
-        if skip_transparent_fn is not None and skip_transparent_fn(decorator):
+        if skip_transparent_fn is not None and skip_transparent_fn(decorator, callees):
             continue
         in_repo = frozenset(c for c in callees if _is_in_repo_decorator(c))
         has_unknown = (not callees) or (len(in_repo) < len(callees))
@@ -657,39 +681,31 @@ def _apply_decorators(
     return value
 
 
-def _eval_nested_eager_annotations(w: Walker, function: FunctionInfo, node: ast.AST) -> None:
-    """嵌套 ``def`` 在宿主执行到定义语句时按当前活动环境求值即时参数与返回注解。"""
+def _eval_eager_annotations(w: Walker, function: FunctionInfo, node: ast.AST, is_stub: bool) -> None:
+    """非 ``from __future__ import annotations`` 模块在定义执行点对签名注解真实求值一次。
+
+    模块级与类方法的静态类型播种保留在 ``solver._seed``，此处仅做运行期求值；
+    非存根嵌套函数复用单次求值暂存的节点抽象值解释类型，结束后立即释放。
+    """
     assert isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-
-    def dyn_eval(expr: ast.AST) -> Values:
-        return calls.runtime_type_values(w, w.ev(expr))
-
     args = node.args
-    for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs]:
-        if arg.annotation is not None:
-            vals = annotation_values(
-                w.program, w.frame.scope, w.module, arg.annotation, def_node=node, dynamic_eval=dyn_eval
-            )
-            if vals:
-                w.solver.write(param_key(function.qual, arg.arg), vals)
-    if args.vararg is not None and args.vararg.annotation is not None:
-        v_vals = annotation_values(
-            w.program, w.frame.scope, w.module, args.vararg.annotation, def_node=node, dynamic_eval=dyn_eval
-        )
-        if v_vals:
-            w.solver.write(param_key(function.qual, args.vararg.arg), frozenset({SeqT(v_vals)}))
-    if args.kwarg is not None and args.kwarg.annotation is not None:
-        k_vals = annotation_values(
-            w.program, w.frame.scope, w.module, args.kwarg.annotation, def_node=node, dynamic_eval=dyn_eval
-        )
-        if k_vals:
-            w.solver.write(param_key(function.qual, args.kwarg.arg), frozenset({MapT(EMPTY, k_vals)}))
-    if node.returns is not None:
-        r_vals = annotation_values(
-            w.program, w.frame.scope, w.module, node.returns, def_node=node, dynamic_eval=dyn_eval
-        )
-        if r_vals:
-            w.solver.write(return_key(function.qual), r_vals)
+    interpret = function.has_enclosing_function and not is_stub
+    for arg, expr in iter_signature_annotations(node):
+        if not interpret:
+            w.ev(expr)
+            continue
+        captured = w.eval_with_capture(expr)
+        vals = annotation_values(w.program, w.frame.scope, w.module, expr, def_node=node, evaluated_nodes=captured)
+        if not vals:
+            continue
+        if arg is None:
+            w.solver.write(return_key(function.qual), vals)
+        elif arg is args.vararg:
+            w.solver.write(param_key(function.qual, arg.arg), frozenset({SeqT(vals)}))
+        elif arg is args.kwarg:
+            w.solver.write(param_key(function.qual, arg.arg), frozenset({MapT(EMPTY, vals)}))
+        else:
+            w.solver.write(param_key(function.qual, arg.arg), vals)
 
 
 def _function_def(w: Walker, node: ast.AST) -> None:
@@ -697,8 +713,10 @@ def _function_def(w: Walker, node: ast.AST) -> None:
     function = w.program.functions[id(node)]
     decorators = [w.ev(decorator) for decorator in node.decorator_list]
     calls.write_defaults(w, function)
-    if function.has_enclosing_function and not function.module.has_future_annotations:
-        _eval_nested_eager_annotations(w, function, node)
+    runtime_overload = any(_is_runtime_overload(callees) for callees in decorators)
+    is_stub = id(node) in w.module.overload_stub_nodes or runtime_overload
+    if not function.module.has_future_annotations:
+        _eval_eager_annotations(w, function, node, is_stub)
     value: Values = frozenset({Func(function.qual)})
     value = _apply_decorators(
         w,
@@ -707,9 +725,12 @@ def _function_def(w: Walker, node: ast.AST) -> None:
         value,
         is_class=False,
         fallback_qual=function.qual,
-        skip_transparent_fn=lambda dec: w.program.is_transparent(function, dec),
+        skip_transparent_fn=lambda dec, callees: (
+            _is_runtime_overload(callees) or w.program.is_transparent(function, dec, callees=callees)
+        ),
     )
-    w.bind_name(node.name, value, node)
+    if not is_stub:
+        w.bind_name(node.name, value, node)
 
 
 def _class_def(w: Walker, node: ast.AST) -> None:
@@ -730,7 +751,7 @@ def _class_def(w: Walker, node: ast.AST) -> None:
         for name, values in class_frame.names.items():
             members = cls.members.get(name, ())
             if any(m.kind == ATTR for m in members):
-                calls.publish_dict_sites(w, values)
+                calls.publish_escaping_values(w, values)
                 w.mark_escaped_values(values)
                 w.solver.write(class_attr_key(cls.cid, name), values)
         _invoke_class_callbacks(w, cls)

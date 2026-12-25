@@ -1,25 +1,24 @@
 :root {
+  --wb-radius-surface: 0px;
+  --wb-radius-control: 4px;
+  --wb-radius-overlay: 8px;
+}
+:root {
   --wb-z-sticky: 10;
   --wb-z-dropdown: 1000;
   --wb-z-expanded: 2000;
   --wb-z-modal: 10000;
   --wb-z-popup: 12000;
-  --wb-z-toast: 13000;
   --wb-header-height: 52px;
   --wb-rule: var(--ui-rule);
   --wb-hairline: var(--ui-hairline);
   --wb-heading-bg: var(--ui-heading-bg);
   --wb-field-line: var(--ui-field-line);
-  --wb-sticky-top: 0px;
   --wb-sidebar-item-h: 32px;
   --wb-sidebar-group-h: 22px;
-  /* 主区 + 右侧详情两栏的并排预算：容器内容宽 < 主区最小可读宽 + 详情宽 + 两栏实际间距时上下堆叠。
-     shared/ui/detail-stack.js 每次实测从布局容器的计算样式读 --wb-main-min / --wb-detail-w 与容器实际 column-gap，JS 不另存常量；
-     --wb-detail-gap 是两栏布局间距的默认取值，布局可局部改写（甘特布局改成 --space-3，报表结果区直接 gap:0）。 */
   --wb-main-min: 720px;
   --wb-detail-w: 320px;
   --wb-detail-gap: var(--space-4);
-  /* 常用列的最小可读宽：列 min-width 与表格 --wb-table-min 按列累加时取用。 */
   --wb-col-code-min: 120px;
   --wb-col-name-min: 140px;
   --wb-col-time-min: 140px;
@@ -30,46 +29,32 @@
   --wb-table-cell-py: 9px;
   --wb-table-cell-px: 8px;
   --wb-table-max-height: calc(100vh - 280px);
-  --wb-control-radius: var(--wb-radius-control);
   --wb-line-tight: 1.3;
   --wb-line-body: 1.5;
   --wb-line-relaxed: 1.7;
-  --wb-gantt-radius-control: var(--wb-radius-control);
   --wb-gantt-overlap-fill: var(--wb-gantt-primary-fill);
   --wb-gantt-overlap-edge: var(--wb-gantt-primary-edge);
   --wb-gantt-overlap-ink: var(--wb-gantt-primary-ink);
   --wb-gantt-overlap-stripe: repeating-linear-gradient(135deg, var(--wb-gantt-overlap-edge) 0 1px, transparent 1px 6px);
-  /* 外协工序斜纹：RunCandidateGantt 画布按 10px 水平步距画 --wb-gantt-plan-edge 细线（左上→右下），换算成垂直于条纹的周期 ≈ 7px；图例 .rc-external 用它与画布对齐。 */
   --wb-gantt-external-stripe: repeating-linear-gradient(45deg, var(--wb-gantt-plan-edge) 0 1px, transparent 1px 7px);
-  /* 与 DOM 任务条同字号，正式与候选画布从共同展示层读取。 */
   --wb-gantt-font: 12px sans-serif;
   --wb-sev-ok: var(--ui-success);
   --wb-sev-notice: var(--ui-primary);
   --wb-sev-warning: var(--ui-warning);
   --wb-sev-danger: var(--ui-danger);
-  --wb-sev-ok-text: var(--ui-success-text);
   --wb-sev-notice-text: var(--ui-info-text);
-  --wb-sev-warning-text: var(--ui-warning-text);
   --wb-sev-danger-text: var(--ui-danger-text);
-  --wb-sev-ok-bg: var(--ui-success-bg);
-  --wb-sev-notice-bg: var(--ui-info-bg);
-  --wb-sev-warning-bg: var(--ui-warning-bg);
   --wb-sev-danger-bg: var(--ui-danger-bg);
   --wb-secondary-copy: var(--ui-info-muted);
   --wb-scroll-shadow: var(--ui-scroll-shadow);
-  /* 选中页签落在 .wb-surface 卡片上时的强调色；深色卡底上 --ui-primary 只有 3.98:1，要换更亮一档。 */
   --wb-tab-selected: var(--ui-primary);
-  /* 主按钮三件套：浅色沿用饱和蓝底白字；深色下 --ui-info-text 是浅蓝，直接当底色会变成浅底深字、还和链接撞色，所以深色单独映射。 */
   --wb-primary-button-bg: var(--ui-info-text);
   --wb-primary-button-text: var(--ui-card-bg);
   --wb-primary-button-hover-bg: var(--ui-info-text);
-  /* 固定列盖住数据列时的提示阴影：偏移 / 模糊 / 收缩两侧镜像，色值走半透明 --wb-scroll-shadow，柔和提示横向仍有内容而不遮挡文字或操作按钮。 */
   --wb-scroll-shadow-right: -10px 0 12px -8px var(--wb-scroll-shadow);
   --wb-scroll-shadow-left: 10px 0 12px -8px var(--wb-scroll-shadow);
-  /* 弹窗遮罩压暗量：原型遮罩底色 rgb(15 23 42 / .45) 在浅色页面上够暗；深色页面底色与它同色等于没变暗，改用 backdrop-filter 把弹窗后面压暗（样式合同不放行字面颜色，故不另定义遮罩色）。 */
   --wb-modal-backdrop-dim: none;
 }
-
 html[data-theme="dark"] {
   --wb-sev-ok: var(--ui-success);
   --wb-sev-notice: var(--ui-primary);

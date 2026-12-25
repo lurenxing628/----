@@ -4,9 +4,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from math import fsum
-from typing import Dict, Iterator, Optional
+from typing import Dict, Iterator
 
-from core.models.content import content_text
 from core.models.hours import exact_hours_text
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_load_limits import MAX_WINDOW_REPORTS
@@ -16,7 +15,6 @@ from core.services.execution.ledger_reader import (
     project_archived_operation,
 )
 from core.services.workbench.facts.execution_values import execution_deviation
-from core.services.workbench.facts.source_revisions import ACTUAL_GANTT_SOURCE_KEYS, read_source_revisions
 from core.services.workbench.plan.projection import (
     project_plan,
     project_tasks,
@@ -208,18 +206,16 @@ def _span(plan_span, items):
     return {"start": min(times), "end": max(times)}
 
 
-@dataclass
+@dataclass(frozen=True)
 class ActualGanttReadScope:
     """One read transaction shared by the plan context and execution ledger."""
 
     plan_context: PlanReadContext
     ledger_scope: ExecutionLedgerReadScope
-    state: Optional[str] = None
 
 
 class ActualGanttService:
     def __init__(self, conn, logger=None):
-        self.conn = conn
         self.plans = WorkbenchPlanQueryService(conn, logger)
         self.ledger = ExecutionLedgerService(conn)
         self.planned_basis = SchedulePlannedBasisRepository(conn, logger)
@@ -229,16 +225,6 @@ class ActualGanttService:
         with self.plans.read_snapshot() as plan_context:
             with self.ledger.read_snapshot(plan_catalog=plan_context.catalog) as ledger_scope:
                 yield ActualGanttReadScope(plan_context=plan_context, ledger_scope=ledger_scope)
-
-    def snapshot_state(self, gantt_scope: ActualGanttReadScope):
-        # 报工台账各表的写入由触发器推进 execution_ledger，指纹只绑实际甘特真实读取的来源修订。
-        if gantt_scope.state is None:
-            gantt_scope.state = content_text(
-                {
-                    "revisions": read_source_revisions(self.conn, ACTUAL_GANTT_SOURCE_KEYS),
-                }
-            )
-        return gantt_scope.state
 
     def _resource_rows(self, rows, row_refs, scope):
         """The window ``rows`` (operations ``row_refs``) the resource filter shows: planned on the resource, or with
@@ -300,8 +286,7 @@ class ActualGanttService:
             projection = self._resource_execution(ledger_scope, row_refs, selected, selected_refs)
         else:
             projection = self._execution(ledger_scope, selected, selected_refs)
-        state = self.snapshot_state(gantt_scope)
-        return entry, span, rows, selected, projection, state
+        return entry, span, rows, selected, projection
 
     def _merge_version_resources(
         self,
@@ -336,7 +321,7 @@ class ActualGanttService:
 
     def export_workspace(self, gantt_scope: ActualGanttReadScope, scope):
         """CSV 导出只读当前筛选范围的计划基准与执行投影，不加载甘特关系图。"""
-        entry, _, _, selected, projection, state = self._load_scoped_projection(
+        entry, _, _, selected, projection = self._load_scoped_projection(
             gantt_scope, scope, include_window_resources=False
         )
         tasks = project_tasks(scope.plan_ref, selected, None)
@@ -348,7 +333,7 @@ class ActualGanttService:
             "resources": self._merge_version_resources(
                 gantt_scope, entry.version, planned_resources, projection["resources"]
             ),
-        }, state
+        }
 
     def workspace(
         self,
@@ -359,7 +344,7 @@ class ActualGanttService:
     ):
         """现场实际甘特工作区：``include_gantt_graph=False`` 时由路由层拼接版本级静态图字节缓存，
         否则在同快照内按命中批次 ∪ 关键链窄读并投影 ``gantt_graph``。"""
-        entry, span, rows, selected, projection, state = self._load_scoped_projection(
+        entry, span, rows, selected, projection = self._load_scoped_projection(
             gantt_scope, scope, include_window_resources=True
         )
         # 报工上限已在台账装载时核过：之后才投影计划任务和工序图，超限拒绝时不白算。
@@ -393,13 +378,11 @@ class ActualGanttService:
             graph_batches = (
                 {row["batch_id"] for row in rows} if scope.task_ref is not None else (scope.batch_ids or None)
             )
-            context = gantt_scope.plan_context
             graph_inputs = read_official_gantt_graph_inputs(
-                context.repo,
-                context.archive,
+                gantt_scope.plan_context.repo,
                 entry.version,
                 scoped_batch_ids=graph_batches,
                 include_reservations=True,
             )
             data["gantt_graph"] = graph_inputs.project()
-        return data, state
+        return data

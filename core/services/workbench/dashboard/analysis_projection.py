@@ -11,7 +11,6 @@ from core.services.workbench.facts.resource_summary import resource_summary
 from core.shared.local_datetime import row_interval
 from core.shared.strict_json import clone_json
 
-from .calendar_capture import project_resource_days_narrow
 from .compact_rows import (
     task_actual_dicts,
     task_downtime_dicts,
@@ -20,7 +19,7 @@ from .compact_rows import (
 from .downtime import build_downtime_observation
 from .execution import project_actual_operation
 from .material_views import project_batch_material_view
-from .projection import project_material_source, project_pending_material_items
+from .projection import project_material_source
 
 if TYPE_CHECKING:
     from .chassis import DashboardPlanChassis
@@ -35,41 +34,6 @@ def _pending_view(rows):
         "issues": [],
         "basis": "unplanned_unreported_batches",
     }
-
-
-def _pending(facts):
-    """待排批次（``DashboardFacts.pending_batches``）：不在当前正式计划的在用底盘里（含整批待料）、也没有报工的活跃批次；
-    已结案的批次必有报工。"""
-    rows = facts.pending_batches()
-    return _pending_view(rows), rows
-
-
-def _project_task_rows(refs, source_tasks, source_rows, *, selected_refs=None, slice_range=None):
-    tasks = source_tasks if slice_range is None else source_tasks[slice_range[0] : slice_range[1]]
-    raw_rows = source_rows if slice_range is None else source_rows[slice_range[0] : slice_range[1]]
-    result = []
-    for task, raw in zip(tasks, raw_rows):
-        if selected_refs is not None and task["task_ref"] not in selected_refs:
-            continue
-        start_dt, end_dt = row_interval(raw)
-        result.append(
-            {
-                **task,
-                "batch_ref": refs[task["batch_id"]],
-                "machine_label": raw["machine_label"],
-                "operator_label": raw["operator_label"],
-                "source": raw["source"],
-                "span_hours": (end_dt - start_dt).total_seconds() / 3600,
-            }
-        )
-    return result
-
-
-def _tasks(facts, *, selected_refs=None, slice_range=None, planned=False):
-    refs = facts.raw["analysis_batch_refs"]
-    source_tasks = facts.planned_tasks if planned else facts.tasks
-    source_rows = facts.planned_task_rows if planned else facts.task_rows
-    return _project_task_rows(refs, source_tasks, source_rows, selected_refs=selected_refs, slice_range=slice_range)
 
 
 def project_resources(facts, scope):
@@ -210,159 +174,6 @@ def _project_pending_material_slice(pending_batches, narrow: Mapping[str, Any], 
     return items
 
 
-def project_dashboard_analysis(facts, *, query):
-    pending, pending_batches = _pending(facts)
-    section = query.section
-    if facts.plan_state != "loaded":
-        resources, overlaps, deliveries, execution_rows = [], [], [], []
-        downtime_count = overlap_count = execution_count = 0
-        # 没有正式计划时待排齐套明细照常读取，其余分区都说明计划为什么读不到。
-        result = {
-            "plan": None,
-            "state": facts.plan_state,
-            "time_scope": None,
-            "tasks": [],
-            "resources": [],
-            "downtimes": [],
-            "overlaps": [],
-            "deliveries": [],
-            "execution": [],
-            "pending": pending,
-            "pressure": pressure_summary((), zero_capacity_resources=0, work_available=False),
-            "resource_common": None,
-            "issues": [] if section == "material" else facts.plan_issues,
-        }
-    else:
-        scope = facts.pressure["time_scope"]
-        resources, resource_common, pressure = project_resources(facts, scope)
-        downtime_count = facts.downtime_total
-        if section == "downtime":
-            observations, _state = facts.observations("downtime")
-            overlaps = [item["source"] for item in observations if item["source"]["known_overlap_hours"]]
-            overlap_count = len(overlaps)
-        else:
-            overlaps = []
-            overlap_count = facts.downtime_overlap_count()
-        deliveries = facts.delivery["items"]
-        # 只有执行明细分区逐行构造报工观察，取一次、计数和分页切片共用；其余分区只按同一资格口径取条数。
-        if section == "actual":
-            execution_rows = facts.observations("actual")[0]
-            execution_count = len(execution_rows)
-        else:
-            execution_rows, execution_count = [], facts.execution_count()
-        result = {
-            "plan": facts.plan,
-            "state": "available",
-            "time_scope": scope,
-            "tasks": [],
-            "resources": [],
-            "downtimes": [],
-            "overlaps": [],
-            "deliveries": [],
-            "execution": [],
-            "pending": pending,
-            "pressure": pressure,
-            "resource_common": resource_common,
-            "issues": _section_issues(section, facts.pressure["issues"]),
-        }
-    totals = {
-        "tasks": len(facts.tasks) if facts.plan_state == "loaded" else 0,
-        "resources": len(resources),
-        "downtimes": downtime_count,
-        "overlaps": overlap_count,
-        "deliveries": len(deliveries),
-        "execution": execution_count,
-        "pending": pending["known_count"],
-        "resource_days": 0,
-    }
-    if section == "resource_days":
-        resource = next((row for row in resources if row["resource_ref"] == query.resource_ref), None)
-        if resource is None:
-            raise WorkbenchCommandRejected(
-                "entity_not_found", "所选资源不在当前正式计划范围内，请刷新后重新选择。", 404
-            )
-        total = totals["resource_days"] = facts.pressure_metrics.day_count
-    elif section == "downtime":
-        total = max(totals["overlaps"], totals["downtimes"])
-    else:
-        total = (
-            0
-            if section == "overview"
-            else totals[
-                {
-                    "delivery": "deliveries",
-                    "timeline": "tasks",
-                    "actual": "execution",
-                    "material": "pending",
-                    "pressure": "resources",
-                }[section]
-            ]
-        )
-    number = query.number
-    if query.locate_batch_ref is not None:
-        # 定位到该批第一道设备工序所在页；整批待料、纯外协这类计划内批次没有设备工序，照常返回所请求的页并说明没能定位。
-        refs = facts.raw["analysis_batch_refs"] if facts.plan_state == "loaded" else {}
-        index = (
-            next(
-                (
-                    index
-                    for index, (task, raw) in enumerate(zip(facts.tasks, facts.task_rows))
-                    if refs[task["batch_id"]] == query.locate_batch_ref
-                    and raw["source"] == "internal"
-                    and task["machine_ref"]
-                ),
-                None,
-            )
-            if facts.plan_state == "loaded"
-            else None
-        )
-        if index is not None:
-            number = index // query.size + 1
-        elif not any(row["batch_ref"] == query.locate_batch_ref for row in deliveries):
-            raise WorkbenchCommandRejected(
-                "entity_not_found", "所选批次不在当前正式计划范围内，请刷新后重新选择。", 404
-            )
-        result["located_batch"] = index is not None
-    _, pagination = page(range(total), number, query.size, [])
-    low, high = (number - 1) * query.size, number * query.size
-    if section == "delivery":
-        result["deliveries"] = deliveries[low:high]
-    elif section == "timeline" and facts.plan_state == "loaded":
-        result["tasks"] = _tasks(facts, slice_range=(low, high))
-        batches = {task["batch_ref"] for task in result["tasks"]}
-        result["deliveries"] = [row for row in deliveries if row["batch_ref"] in batches]
-    elif section == "actual" and facts.plan_state == "loaded":
-        selected_execution = execution_rows[low:high]
-        task_refs = {row["source"]["task_ref"] for row in selected_execution}
-        result["tasks"] = _tasks(facts, selected_refs=task_refs, planned=True)
-        result["execution"] = _project_execution_slice(selected_execution, result["tasks"])
-    elif section == "downtime" and facts.plan_state == "loaded":
-        selected_overlaps = overlaps[low:high]
-        task_refs = {source["task_ref"] for source in selected_overlaps}
-        result["tasks"] = _tasks(facts, selected_refs=task_refs)
-        result["overlaps"] = _downtime_overlaps(selected_overlaps, result["tasks"])
-        result["downtimes"] = _downtime_page_records(
-            facts.downtime_page, facts.analysis_machines, facts.recorded_downtime_time
-        )
-        batches = {task["batch_ref"] for task in result["tasks"]}
-        result["deliveries"] = [row for row in deliveries if row["batch_ref"] in batches]
-    elif section == "material":
-        result["pending"] = {**pending, "items": project_pending_material_items(facts, pending_batches[low:high])}
-    elif section == "pressure":
-        result["resources"] = resources[low:high]
-    elif section == "resource_days":
-        result["resources"] = [
-            {
-                **resource,
-                "days": facts.pressure_metrics.resource_days(resource["kind"], resource["resource_ref"], low, high),
-            }
-        ]
-    result["pagination"] = {key: pagination[key] for key in ("number", "size", "total", "pages")}
-    result["pagination"].update(section=section, totals=totals)
-    result.update(as_of=facts.now.isoformat(timespec="seconds"), basis="current_official_plan_and_readiness_sources")
-    return result
-
-
 def project_dashboard_analysis_from_chassis(
     chassis: "DashboardPlanChassis",
     *,
@@ -396,9 +207,9 @@ def project_dashboard_analysis_from_chassis(
     else:
         resources = chassis.resources
         downtime_count = chassis.downtime_total
-        overlap_count = chassis.downtime_overlap_count
+        overlap_count = len(chassis.downtime_overlap_indices)
         deliveries = chassis.delivery_items
-        execution_count = chassis.planned_basis_count
+        execution_count = len(chassis.planned_tasks)
         result = {
             "plan": clone_json(chassis.plan),
             "state": "available",
@@ -481,7 +292,7 @@ def project_dashboard_analysis_from_chassis(
             plan_ref = chassis.item_plan_ref
             assert plan_ref is not None
             selected_execution = [
-                project_actual_operation(narrow, as_of, *task_actual_dicts(task, plan_ref))[0] for task in page_tasks
+                project_actual_operation(narrow, as_of, *task_actual_dicts(task, plan_ref)) for task in page_tasks
             ]
             result["tasks"] = [
                 task_to_analysis_dto(task, plan_ref=plan_ref, batch_ref=chassis.analysis_batch_refs[task.batch_id])
@@ -504,7 +315,7 @@ def project_dashboard_analysis_from_chassis(
                     hits.response.task_overlaps[idx],
                     chassis.machine_downtime_revisions,
                     chassis.recorded_downtime_time,
-                )[0]["source"]
+                )["source"]
                 for idx, task in zip(selected_indices, selected_tasks)
             ]
             result["tasks"] = [
@@ -529,7 +340,7 @@ def project_dashboard_analysis_from_chassis(
         result["resources"] = [
             {
                 **clone_json(resource),
-                "days": project_resource_days_narrow(narrow),
+                "days": narrow,
             }
         ]
     result["pagination"] = {key: pagination[key] for key in ("number", "size", "total", "pages")}

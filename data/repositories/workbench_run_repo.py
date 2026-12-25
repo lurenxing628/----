@@ -401,14 +401,12 @@ class WorkbenchRunRepository:
         ).fetchone()
         return dict(row) if row is not None else None
 
-    def candidate_read_models(self, run_ref, fields=("summary",)):
-        columns = self._read_columns(fields, prefix="m.")
+    def candidate_read_models(self, run_ref):
         return [
             dict(row)
             for row in self.conn.execute(
-                "SELECT m.candidate_ref,m.run_ref,"
-                + columns
-                + " FROM WorkbenchRunCandidateReadModels m JOIN WorkbenchRunCandidates c ON c.candidate_ref=m.candidate_ref "
+                "SELECT m.candidate_ref,m.run_ref,m.summary_json"
+                " FROM WorkbenchRunCandidateReadModels m JOIN WorkbenchRunCandidates c ON c.candidate_ref=m.candidate_ref "
                 "WHERE m.run_ref=? ORDER BY c.sequence",
                 (run_ref,),
             )
@@ -445,8 +443,8 @@ class WorkbenchRunRepository:
         }
 
     @staticmethod
-    def _read_columns(fields, prefix=""):
-        return ",".join(prefix + field + "_json" for field in fields)
+    def _read_columns(fields):
+        return ",".join(field + "_json" for field in fields)
 
     def side_batch_labels(self, run_ref: str, side_key: str) -> Dict[str, str]:
         """One side's saved batch number (``batch_label`` is the batch's ``batch_id``) by admitted batch ref, in

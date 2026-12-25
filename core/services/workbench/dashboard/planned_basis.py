@@ -37,11 +37,3 @@ def resolve_planned_basis(
     merged.extend(zip(fetched_rows, fetched_tasks))
     merged.sort(key=lambda pair: (pair[0]["start_us"], pair[0]["id"]))
     return [row for row, _ in merged], [task for _, task in merged]
-
-
-def count_planned_basis(conn, version: int, task_rows: List[Dict[str, Any]]) -> int:
-    """非执行视图产出具备计划基准的任务条数：已读计划基准行直接计数，其余行按 SQL COUNT(*) 补齐。"""
-    planned_count = sum(is_planned_basis_row(row) for row in task_rows)
-    if planned_count == len(task_rows):
-        return planned_count
-    return planned_count + SchedulePlannedBasisRepository(conn).count_non_planned_basis_rows(version)

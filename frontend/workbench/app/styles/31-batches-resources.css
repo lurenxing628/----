@@ -1,3 +1,432 @@
+.plana .rail {
+  border: 1px solid var(--ui-border);
+  border-radius: 16px;
+  background: var(--ui-card-bg);
+  padding: 18px 20px 20px;
+  box-shadow:
+    0 1px 2px rgb(15 23 42 / 0.04),
+    0 14px 34px -24px rgb(15 23 42 / 0.22);
+}
+.plana .rail-bar {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 18px;
+}
+.plana .rail-cap {
+  font-size: var(--font-size-3);
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--ui-text);
+}
+.plana .flow {
+  display: flex;
+  align-items: stretch;
+  gap: 0;
+}
+.plana .stage {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.plana .rail-foot {
+  margin-top: 20px;
+  padding-top: 18px;
+  border-top: 1px solid var(--kit-divider);
+}
+.plana .ready {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 18px;
+  padding: 14px 18px;
+  border-radius: var(--wb-radius-surface);
+  border: 0;
+  background: var(--ui-card-bg);
+}
+.plana .node {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+  padding: 13px 15px 14px;
+  border-radius: var(--wb-radius-control);
+  border: 1px solid var(--ui-border);
+  background: var(--ui-card-bg);
+  color: var(--ui-text);
+  cursor: pointer;
+  transition:
+    border-color 0.15s,
+    background-color 0.15s,
+    transform 0.15s,
+    box-shadow 0.15s;
+  text-align: left;
+  box-shadow: none;
+}
+.plana .node:hover {
+  border-color: var(--kit-border-strong);
+  transform: none;
+  box-shadow: none;
+}
+.plana .node.on {
+  border-color: var(--ui-primary);
+  background: var(--ui-primary-soft);
+  box-shadow: 0 0 0 3px rgb(37 99 235 / 0.12);
+}
+.plana .conn {
+  align-self: center;
+  flex: none;
+  width: 34px;
+  height: 2px;
+  background: var(--kit-line);
+  position: relative;
+  margin: 0 12px;
+}
+.plana .conn::after {
+  content: "";
+  position: absolute;
+  right: -1px;
+  top: 50%;
+  width: 7px;
+  height: 7px;
+  border-top: 2px solid var(--kit-line);
+  border-right: 2px solid var(--kit-line);
+  transform: translateY(-50%) rotate(45deg);
+}
+.plana .fork {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+}
+.plana .lane {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.plana .lane + .lane {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px dashed var(--ui-border);
+}
+@media (max-width: 1280px) {
+  .plana .flow {
+    flex-wrap: wrap;
+  }
+}
+@media (max-width: 700px) {
+  .plana .flow {
+    flex-direction: column;
+    gap: 16px;
+  }
+  .plana .conn {
+    display: none;
+  }
+}
+.plana .hb-hub {
+  display: grid;
+  grid-template-columns: minmax(190px, 1fr) 52px minmax(420px, 1.7fr) 52px minmax(200px, 1fr);
+  align-items: stretch;
+}
+.plana .hb-block {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.plana .hb-cal-block {
+  cursor: pointer;
+  border: 1px solid transparent;
+  border-radius: var(--wb-radius-control);
+  background: transparent;
+}
+.plana .hb-cal-block:hover {
+  border-color: var(--kit-border-strong);
+  background: var(--ui-surface-soft);
+}
+.plana .hb-bhead {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 28px;
+  margin-bottom: 15px;
+}
+.plana .hb-bdot {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  flex: none;
+}
+.plana .hb-bdot.io {
+  background: var(--ui-muted);
+}
+.plana .hb-bdot.fk {
+  background: var(--ui-primary);
+}
+.plana .hb-bdot.cal {
+  background: var(--ui-success);
+}
+.plana .hb-bname {
+  font-size: var(--font-size-3);
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+.plana .hb-bmeas {
+  font-size: var(--font-size-1);
+  font-weight: 700;
+  padding: 2px 9px;
+  border-radius: var(--wb-radius-control);
+  background: var(--ui-surface-muted);
+  color: var(--ui-muted);
+  white-space: nowrap;
+  flex: none;
+}
+.plana .hb-bbody {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex: 1;
+}
+.plana .hb-tile {
+  position: relative;
+  display: flex;
+  align-items: center;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--wb-radius-control);
+  background: var(--ui-card-bg);
+  color: var(--ui-text);
+  cursor: pointer;
+  text-align: left;
+  font-family: inherit;
+}
+.plana .hb-tile:hover {
+  border-color: var(--kit-border-strong);
+  background: var(--ui-surface-muted);
+}
+.plana .hb-tico {
+  display: grid;
+  place-items: center;
+  flex: none;
+  border-radius: var(--wb-radius-control);
+}
+.plana .hb-tico svg {
+  width: 20px;
+  height: 20px;
+}
+.plana .hb-tile.io .hb-tico {
+  background: var(--ui-surface-soft);
+  color: var(--ui-muted);
+}
+.plana .hb-tile.int .hb-tico {
+  background: var(--kit-int-fill);
+  color: var(--ui-primary);
+}
+.plana .hb-tile.ext .hb-tico {
+  background: var(--kit-ext-fill);
+  color: var(--ui-warning-muted);
+}
+.plana .hb-tbody {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.plana .hb-tname {
+  font-size: var(--font-size-3);
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+.plana .hb-tmeta {
+  font-size: var(--font-size-1);
+  color: var(--ui-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.plana .hb-lane {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.plana .hb-lane-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 22px;
+}
+.plana .hb-lane-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex: none;
+}
+.plana .hb-lane.intl .hb-lane-dot {
+  background: var(--ui-primary);
+}
+.plana .hb-lane.extl .hb-lane-dot {
+  background: var(--ui-warning);
+}
+.plana .hb-lane-name {
+  font-size: var(--font-size-2);
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+.plana .hb-lane-meas {
+  font-size: var(--font-size-1);
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: var(--wb-radius-control);
+  white-space: nowrap;
+}
+.plana .hb-lane.intl .hb-lane-meas {
+  background: var(--kit-int-fill);
+  color: var(--ui-info-text);
+}
+.plana .hb-lane.extl .hb-lane-meas {
+  background: var(--kit-ext-fill);
+  color: var(--ui-warning-muted);
+}
+.plana .hb-lane-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(100px, 1fr));
+  gap: 10px;
+}
+.plana .hb-lane + .hb-lane {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--ui-border);
+}
+.plana .hb-ops .hb-bbody {
+  gap: 0;
+  justify-content: stretch;
+}
+.plana .hb-ops .hb-lane {
+  flex: 1 1 0;
+  min-height: 0;
+  justify-content: center;
+}
+.plana .hb-ops .hb-lane-row {
+  flex: 1 1 auto;
+  align-content: stretch;
+}
+.plana .hb-ops .hb-lane-row .hb-tile {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr);
+  gap: 8px;
+  padding: 12px;
+  min-width: 0;
+  height: 100%;
+  min-height: 72px;
+}
+.plana .hb-ops .hb-tico {
+  width: 28px;
+  height: 28px;
+}
+.plana .hb-ops .hb-tico svg {
+  width: 16px;
+  height: 16px;
+}
+.plana .hb-ops .hb-tile .hb-tname {
+  font-size: var(--font-size-2);
+  line-height: 1.45;
+  letter-spacing: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.plana .hb-ops .hb-tmeta {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.plana .hb-cal-strip {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 5px;
+  margin-bottom: 14px;
+}
+.plana .hb-seg {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+}
+.plana .hb-sl {
+  font-size: var(--font-size-1);
+  font-weight: 700;
+  color: var(--ui-muted);
+}
+.plana .hb-seg.rest .hb-sl {
+  color: var(--ui-warning-text);
+}
+.plana .hb-flowarr {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  color: var(--kit-line);
+}
+.plana .hb-flowarr svg {
+  width: 30px;
+  height: 30px;
+}
+.plana .hb-r-top {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 15px 18px;
+}
+.plana .hb-r-spacer {
+  flex: 1 1 auto;
+}
+.plana .hb-r-next {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 40px;
+  padding: 0 18px;
+  border: 1px solid var(--ui-primary);
+  border-radius: 10px;
+  background: var(--ui-primary);
+  color: var(--ui-text-inverse);
+  font-family: inherit;
+  font-size: var(--font-size-2);
+  font-weight: 700;
+  cursor: pointer;
+  transition: 0.15s;
+  white-space: nowrap;
+}
+.plana .hb-r-next:hover {
+  background: var(--ui-primary-hover);
+  border-color: var(--ui-primary-hover);
+}
+.plana .rail .hb-bmeas,
+.plana .rail .hb-lane-meas,
+.plana .rail .hb-sl {
+  font-size: var(--font-size-1);
+  line-height: 18px;
+}
+.plana .rail * {
+  letter-spacing: 0;
+}
+@media (max-width: 1280px) {
+  .plana .hb-hub {
+    grid-template-columns: 1fr;
+  }
+  .plana .hb-flowarr {
+    padding: 4px 0;
+  }
+  .plana .hb-flowarr svg {
+    transform: rotate(90deg);
+  }
+  .plana .hb-r-top {
+    flex-wrap: wrap;
+  }
+}
 .plana.batch-workspace {
   padding: 0;
   max-width: none;
@@ -18,8 +447,6 @@
   margin: 0 0 var(--space-4);
   line-height: var(--wb-line-body);
 }
-
-/* 同一工作面内，工具栏、分页、批量操作固定在表格框外。少量记录按内容收起。 */
 body.aps-workbench .wb-surface-body:has(> .batch-workspace) {
   padding: 0;
 }
@@ -46,7 +473,6 @@ body.aps-workbench .wb-surface-body:has(> .batch-workspace) {
   body.aps-workbench .batch-workspace > .batch-table-frame:has(tbody > tr:only-child) {
     min-height: 0;
   }
-  /* 只滚动明细，避免系统滚动条挤占标题宽度。 */
   .batch-table-frame td details[open] > summary {
     width: 100%;
     background: var(--ui-surface-muted);
@@ -147,9 +573,6 @@ body.aps-workbench .batch-workspace > .wb-pager {
     border-inline-start: 1px solid var(--wb-rule);
   }
 }
-.batch-workspace .pager {
-  color: var(--ui-info-muted);
-}
 .batch-workspace table {
   width: 100%;
   table-layout: fixed;
@@ -180,6 +603,8 @@ body.aps-workbench .batch-table-frame :is(th, td):first-child:not([colspan]) {
 }
 .batch-workspace .batch-table-frame [data-column="quantity"] {
   text-align: right;
+}
+.batch-workspace .batch-table-frame td[data-column="quantity"] {
   font-variant-numeric: tabular-nums;
 }
 .batch-workspace .batch-table-frame td[data-column="quantity"] {
@@ -228,7 +653,6 @@ body.aps-workbench .batch-scroll-bar button.linkbtn {
     display: inline-flex;
   }
 }
-
 .plana.batch-workspace .batch-fields {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -253,8 +677,6 @@ body.aps-workbench .batch-scroll-bar button.linkbtn {
   max-width: 100%;
   box-sizing: border-box;
 }
-
-/* 详情以可用宽度决定摘要分列，基础信息与工艺并排时仍为独立操作区。 */
 .batch-workspace [data-batch-detail] {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -436,12 +858,6 @@ body.aps-workbench .batch-scroll-bar button.linkbtn {
   border: 1px solid var(--ui-border);
   border-radius: var(--wb-radius-control);
 }
-.batch-workspace .batch-actions {
-  display: flex;
-  gap: var(--space-2);
-  flex-wrap: wrap;
-  margin-top: var(--space-4);
-}
 .batch-workspace .batch-progress {
   display: flex;
   gap: var(--space-1);
@@ -484,9 +900,8 @@ body.aps-workbench .batch-scroll-bar button.linkbtn {
   box-sizing: border-box;
   --wb-table-cell-px: var(--space-1);
 }
-/* override: 20-controls.css table.wb-table thead th padding; 右侧 8px 容纳 7px 拖柄，筛选按钮另占 18px。 */
 body.aps-workbench .batch-workspace table.wb-table thead th.batch-col-resizable {
-  padding-right: calc(var(--wb-table-cell-px) + 4px) !important;
+  padding-right: calc(var(--wb-table-cell-px) + 4px);
 }
 .batch-workspace .wb-table thead th .batch-head {
   gap: 0;
@@ -573,7 +988,6 @@ body.aps-workbench .batch-workspace table.wb-table thead th.batch-col-resizable 
   align-items: center;
   overflow-wrap: anywhere;
 }
-/* 删除确认勾选行，与 .rm-actions .rm-check 同款。 */
 .batch-workspace .batch-check {
   display: flex;
   align-items: flex-start;
@@ -594,16 +1008,12 @@ body.aps-workbench .batch-workspace table.wb-table thead th.batch-col-resizable 
     padding: 14px;
   }
 }
-
 .batch-workspace .wb-table th {
   position: relative;
 }
 .batch-workspace .wb-col-actions .batch-head {
   justify-content: center;
   flex-wrap: nowrap;
-}
-.batch-workspace .wb-col-actions .btn {
-  white-space: nowrap;
 }
 .batch-workspace .batch-head .wb-reason {
   flex-basis: 100%;
@@ -637,7 +1047,6 @@ th:focus-within .wb-resource-th .wb-th-filter,
 .plana.resource-workspace {
   padding: 0;
 }
-/* 容器查询只挂在产能链 .rail 上：挂在包着弹窗的工作区根上时，container-type 带来的布局隔离会让 position:fixed 的弹窗遮罩以工作区为包含块，盖不满视口。 */
 .plana.resource-workspace > .rail {
   padding: 0 0 8px;
   border: 0;
@@ -650,8 +1059,6 @@ th:focus-within .wb-resource-th .wb-th-filter,
 .plana.resource-workspace .rail-bar {
   margin-bottom: 6px;
 }
-
-/* 产能链展开时页面可整体滚动。收起后长表只占剩余高度，短表和空表按内容结束。 */
 @media screen {
   .resource-workspace .rail:not(.rail-collapsed) + .content > :is(.card, .process-workspace) > .wb-table-frame {
     --wb-table-max-height: max(550px, calc(100vh - 182px));
@@ -672,7 +1079,7 @@ th:focus-within .wb-resource-th .wb-th-filter,
     min-height: 0;
     flex: 0 1 auto;
   }
-  .resource-workspace :is(.rail, .crumb, .chead, .wb-metrics, .process-list-controls, .toolbar, .wb-pager, .muted) {
+  .resource-workspace :is(.rail, .chead, .wb-metrics, .process-list-controls, .toolbar, .wb-pager, .muted) {
     flex: none;
   }
   body.aps-workbench .resource-workspace .rail-collapsed + .content > :is(.card, .process-workspace) > .wb-table-frame {
@@ -683,9 +1090,6 @@ th:focus-within .wb-resource-th .wb-th-filter,
 }
 .plana.resource-workspace > .content {
   margin-top: 10px;
-}
-.plana.resource-workspace .content .crumb {
-  margin: 0 0 var(--space-1);
 }
 .plana.resource-workspace .content .chead {
   margin: 0 0 var(--space-2);
@@ -727,7 +1131,6 @@ body.aps-workbench .resource-workspace :is(.content, .process-workspace) > .wb-p
   margin: 0;
   padding: var(--space-2) 0 0;
 }
-
 .plana.resource-workspace .wb-table-frame {
   width: 100%;
   max-width: 100%;
@@ -838,7 +1241,6 @@ body.aps-workbench .resource-workspace :is(.content, .process-workspace) > .wb-p
 .plana.resource-workspace .rail-pending {
   color: var(--ui-warning-text);
 }
-/* 选中态跟随当前入口，自制、外协仍由链标题和未选图标区分。 */
 .plana.resource-workspace .rail :is(.hb-tile, .hb-cal-block, .rail-compact > button)[aria-pressed="true"] {
   background: var(--ui-choice-bg);
   border-color: var(--ui-choice-border);
@@ -1085,7 +1487,6 @@ body.aps-workbench .resource-workspace :is(.content, .process-workspace) > .wb-p
 }
 .plana.resource-workspace .hb-r-next {
   min-height: 32px;
-  padding: 0 12px;
   border-radius: var(--wb-radius-control);
   font-weight: 500;
 }
@@ -1114,7 +1515,6 @@ body.aps-workbench .resource-workspace :is(.content, .process-workspace) > .wb-p
   margin: 4px 0;
 }
 @container resource-rail (min-width: 937px) {
-  /* 两条链共用标签列，行高与左侧工艺、物料平分。标签换行不会单独挤低一组按钮。 */
   .plana.resource-workspace .hb-ops .hb-bbody {
     display: grid;
     position: relative;
@@ -1203,7 +1603,6 @@ body.aps-workbench .resource-workspace :is(.content, .process-workspace) > .wb-p
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }
-/* 收起态只跟随用户选择，快捷切换已标出当前节点，下方省去重复面包屑。 */
 .plana.resource-workspace .rail-bar:has(.rail-toggle) {
   align-items: center;
 }
@@ -1257,14 +1656,9 @@ body.aps-workbench .resource-workspace :is(.content, .process-workspace) > .wb-p
     grid-column: 1 / -1;
   }
 }
-/* 收起态的快捷切换条已经标出当前节点，面包屑省掉。 */
-.plana.resource-workspace .rail:is([data-collapsed="true"], .rail-collapsed) + .content > .crumb {
-  display: none;
-}
 .plana.resource-workspace .rail:is([data-collapsed="true"], .rail-collapsed) + .content > .chead {
   margin-bottom: 6px;
 }
-
 .wb-resource-th {
   user-select: none;
 }
@@ -1360,7 +1754,6 @@ body.aps-workbench .resource-workspace :is(.content, .process-workspace) > .wb-p
 .wb-resource-table-filter .wb-table-facet-option:hover {
   background: var(--ui-surface-muted);
 }
-/* 表头筛选浮层（ResourceTableFilter）：外框沿用 .wb-control-popup，这里只补原内联的排布；类名以 JSX 实际渲染为准。 */
 body.aps-workbench .wb-filter-pop {
   display: flex;
   flex-direction: column;
@@ -1447,7 +1840,6 @@ body.aps-workbench .wb-filter-pop-foot {
   justify-content: space-between;
   align-items: center;
 }
-
 .plana.rm-actions .modal.lg {
   width: min(620px, 100%);
 }
@@ -1530,7 +1922,6 @@ body.aps-workbench .wb-filter-pop-foot {
   text-align: left;
   font-weight: 500;
 }
-/* 裸 .rm-table（没进标准表框）自带表头吸顶；进了 .wb-table-frame[data-sticky-head] 的 .rm-table.wb-table 由表框合同吸顶。 */
 .rm-actions .rm-table:not(.wb-table) thead th {
   position: sticky;
   top: 0;
@@ -1617,7 +2008,6 @@ body.aps-workbench .wb-filter-pop-foot {
     flex-wrap: wrap;
   }
 }
-
 .wb-resource-association {
   margin-top: 20px;
   border-top: 1px solid var(--ui-border);
@@ -1744,4 +2134,23 @@ body.aps-workbench .wb-resource-relation:hover:not(:disabled) {
   height: 16px;
   color: var(--ui-info-muted);
   pointer-events: none;
+}
+body.aps-workbench .resource-workspace .content .statline .wb-metric {
+  min-height: 0;
+  padding: 5px 12px;
+  flex-direction: row;
+  align-items: baseline;
+  justify-content: space-between;
+}
+body.aps-workbench .resource-workspace .content .statline .wb-metric-value {
+  font-size: var(--font-size-4);
+  line-height: 22px;
+}
+body.aps-workbench .resource-workspace .wb-col-actions .rowact button.mini {
+  padding-inline: 4px;
+  gap: 4px;
+}
+body.aps-workbench .batch-workspace .wb-col-actions button.btn {
+  padding: 5px 4px;
+  gap: 4px;
 }

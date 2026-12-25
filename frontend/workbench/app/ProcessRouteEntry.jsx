@@ -96,11 +96,7 @@ function Preview({ result }) {
             {paging.rows.map((row, index) => {
               const pending = row.pending;
               return (
-                <tr
-                  key={index}
-                  data-process-pending-choice={pending === null ? undefined : pending.code}
-                  style={P.pendingRowStyle(pending)}
-                >
+                <tr key={index} data-process-pending-choice={pending === null ? undefined : pending.code}>
                   <td>{row.sequence}</td>
                   <td>
                     {row.op_type_name}

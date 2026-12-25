@@ -188,16 +188,15 @@ function ProcessTable({
         <tbody>
           {entities.map((row) => {
             const pending = P.pendingCountItems(row.relationships.pending_counts);
-            // 有“无人承接”的零件按它标色，其余待选按警示色。
-            const worst = pending.length ? pending.find((item) => item.tone === 'danger') || pending[0] : null;
             const checked = selectedSet.has(row.ref);
             return (
               <tr
                 key={row.ref}
                 data-selected={checked}
                 data-process-ref={row.ref}
-                data-process-pending-choice={worst === null ? undefined : pending.map((item) => item.code).join(' ')}
-                style={P.pendingRowStyle(worst)}
+                data-process-pending-choice={
+                  pending.length > 0 ? pending.map((item) => item.code).join(' ') : undefined
+                }
               >
                 <td>
                   <input
@@ -230,7 +229,7 @@ function ProcessTable({
                 <td className="r">{row.relationships.operation_count}</td>
                 <td>
                   <Pipeline entity={row} />
-                  {worst !== null && (
+                  {pending.length > 0 && (
                     <div
                       style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 4 }}
                       data-process-pending-badges

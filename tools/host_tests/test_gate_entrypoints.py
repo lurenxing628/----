@@ -17,6 +17,7 @@ from tools import git_hook_checks as hook_checks
 from tools import run_solver_go_gate as go_gate
 from tools.quality_gate_shared import (
     DAILY_FAST_RATCHET_CHECK_IDS,
+    ENTRY_CSS_DISCIPLINE,
     ENTRY_DEAD_CODE_ISLANDS,
     ENTRY_FULL_TEST_DEBT,
     ENTRY_IMPORT_CYCLES_ALL_SCOPES,
@@ -136,6 +137,7 @@ def test_daily_format_scope_and_production_build():
             assert "check-format" in command
             assert command[-1] == source
             assert "over_defense" in commands
+            assert ENTRY_CSS_DISCIPLINE in commands
 
 
 def test_daily_gate_commands_use_parallel_fast_static_xdist_and_daily_go_mode():
@@ -211,6 +213,7 @@ def test_full_quality_gate_preserves_all_checks_and_merged_import_cycles():
         "over_defense",
         "read_cache_boundary",
         ENTRY_UI_COPY,
+        ENTRY_CSS_DISCIPLINE,
         ENTRY_TABLE_DOCS_SYNC,
         ENTRY_DEAD_CODE_ISLANDS,
         ENTRY_SOLVER_GO_GATE,

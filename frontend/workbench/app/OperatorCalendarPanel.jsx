@@ -367,7 +367,6 @@ function RangeEditor({
               type="checkbox"
               checked={form.replaceNote}
               disabled={disabled}
-              style={{ width: 15, height: 15 }}
               onChange={(event) => setForm({ ...form, replaceNote: event.target.checked })}
             />
             同时替换备注（留空即清除；不勾选时每天保留原来的备注）
