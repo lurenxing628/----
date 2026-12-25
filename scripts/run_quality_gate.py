@@ -30,6 +30,7 @@ from tools.quality_gate_shared import (
     build_quality_gate_check_specs,
     now_shanghai_iso,
 )
+from tools.test_registry import validate_test_registry
 from web.bootstrap.launcher_contract_result import read_runtime_contract_result
 from web.bootstrap.launcher_health import probe_runtime_health_result
 from web.bootstrap.launcher_lock_result import read_runtime_lock_result
@@ -329,9 +330,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         _assert_no_active_runtime(ctx)
+        validate_test_registry(ctx.repo_root)
         head_sha = _git_head_sha(ctx)
         status_lines = _git_status_lines(ctx)
-    except QualityGateError as exc:
+    except (QualityGateError, ValueError) as exc:
         print(f"[quality-gate] ERROR: {exc}", file=sys.stderr, flush=True)
         return 2
 

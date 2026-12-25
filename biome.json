@@ -1,6 +1,10 @@
 {
   "files": {
-    "includes": ["frontend/workbench/app/**/*.js", "frontend/workbench/app/**/*.jsx"]
+    "includes": [
+      "frontend/workbench/app/**/*.js",
+      "frontend/workbench/app/**/*.jsx",
+      "frontend/workbench/app/**/*.css"
+    ]
   },
   "formatter": {
     "indentStyle": "space",

@@ -391,11 +391,11 @@ def check_format(repo_root: Path, args: argparse.Namespace) -> int:
             return 1
 
     app = "frontend/workbench/app"
-    js_files = [p for p in files if p.startswith(app + "/") and p.endswith((".js", ".jsx"))]
+    frontend_files = [p for p in files if p.startswith(app + "/") and p.endswith((".js", ".jsx", ".css"))]
     manifest = repo_root / "scripts/workbench/package.json"
     if full or "biome.json" in paths or "scripts/workbench/package.json" in paths:
-        js_files = [app]
-    if js_files:
+        frontend_files = [app]
+    if frontend_files:
         biome = manifest.parent / "node_modules/@biomejs/biome"
         pinned = json.loads(manifest.read_text(encoding="utf-8"))["devDependencies"]["@biomejs/biome"]
         installed = biome / "package.json"
@@ -405,7 +405,7 @@ def check_format(repo_root: Path, args: argparse.Namespace) -> int:
             )
             return 1
         return subprocess.call(
-            [select_node_runtime().realpath, str(biome / "bin/biome"), "format", *js_files], cwd=repo_root
+            [select_node_runtime().realpath, str(biome / "bin/biome"), "format", *frontend_files], cwd=repo_root
         )
     return 0
 

@@ -25,7 +25,7 @@ RE_IMP_BIZ = re.compile(r"^\s*(?:from|import)\s+(core|web|data)\b[.\w]*", re.M)
 RE_SUBPROC = re.compile(r"\bsubprocess\.(Popen|run|call|check_)")
 RE_GLOBAL_PATCH = re.compile(r"(sys\.modules\[|setattr\(|\.Popen\s*=|time\.time\s*=)")
 RE_FINALLY = re.compile(r"^\s*finally\s*:", re.M)
-RE_CREATE_APP = re.compile(r"\b(create_app|test_client|app\.test_client)\b")
+RE_CREATE_APP = re.compile(r"\b(create_app|create_app_core|test_client|app\.test_client)\b")
 RE_DB = re.compile(r"\b(ensure_schema|sqlite3\.connect)\b")
 RE_FRR = re.compile(r"def find_repo_root|find_repo_root\(\)")
 

@@ -13,6 +13,7 @@ from core.infrastructure.single_pass_indexes_schema import ADDED
 from core.infrastructure.sqlite_integrity import BackupIntegrityError, BackupVersionIncompatibleError
 from data.repositories.workbench_calibration_adoption_repo import WorkbenchCalibrationAdoptionRepository
 from data.repositories.workbench_resource_table_repo import WorkbenchResourceTableRepository
+from tests._support.sqlite_connection import ensure_schema
 from tests.workbench.wb_catalog_support import ensure_history_head, insert_schedule_row, insert_schedule_rows
 
 LOGGER = logging.getLogger(__name__)
@@ -26,28 +27,22 @@ def _plan(conn):
     insert_schedule_row(conn, 1, 1, "2026-10-15T08:00:00", "2026-10-15T09:00:00", schedule_id=1)
 
 
-def test_current_startup_check_reads_structure_without_writes(tmp_path, monkeypatch):
+def test_current_startup_check_reads_structure_without_writes(tmp_path):
     path = str(tmp_path / "current.db")
-    database.ensure_schema(path, LOGGER)
+    ensure_schema(path, LOGGER)
     with closing(database.get_connection(path)) as conn, conn:
         _plan(conn)
     statements = []
-    connect = database.get_connection
-
-    def observed(path):
-        conn = connect(path)
+    with closing(database.get_connection(path)) as conn:
+        conn.execute("PRAGMA query_only = ON")
         conn.set_trace_callback(statements.append)
-        return conn
-
-    monkeypatch.setattr(database, "get_connection", observed)
-    database.ensure_schema(path, LOGGER)
-    writes = ("INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "REPLACE")
-    assert statements and not [sql for sql in statements if sql.split(None, 1)[0].upper() in writes]
+        database.ensure_schema_on_connection(conn, LOGGER)
+    assert statements
 
 
 def test_single_pass_indexes_are_present_and_used_for_single_column_lookups(tmp_path):
     path = str(tmp_path / "current.db")
-    database.ensure_schema(path, LOGGER)
+    ensure_schema(path, LOGGER)
     with database.get_connection(path) as conn:
         indexes = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
         assert set(ADDED) <= indexes
@@ -89,7 +84,7 @@ def test_restore_admission_refuses_a_non_current_backup(tmp_path, backup_kind, r
     if backup_kind == "v50":
         # 上一版程序做的备份：SchemaVersion 停在 50；版本号先于结构核对，旧版本一律拒绝。
         path = str(tmp_path / "live.db")
-        database.ensure_schema(path, LOGGER)
+        ensure_schema(path, LOGGER)
         with closing(database.get_connection(path)) as conn, conn:
             _plan(conn)
         source = BackupManager(path, str(tmp_path / "backups"), logger=LOGGER).backup(suffix="external")
@@ -119,7 +114,7 @@ def test_retained_sql_readers_use_integer_endpoints_without_row_udf_parsing(tmp_
     from data.repositories.schedule_planned_basis_repo import SchedulePlannedBasisRepository
 
     path = str(tmp_path / "time-readers.db")
-    database.ensure_schema(path, LOGGER)
+    ensure_schema(path, LOGGER)
     conn = database.get_connection(path)
     try:
         _plan(conn)
@@ -318,7 +313,7 @@ def test_source_revision_triggers_run_on_updates_of_machines_hours_and_downtimes
     from core.shared.local_datetime import datetime_to_us
 
     path = str(tmp_path / "revisions.db")
-    database.ensure_schema(path, LOGGER)
+    ensure_schema(path, LOGGER)
     with database.get_connection(path) as conn:
         _plan(conn)
         operation_ref, task_ref = conn.execute("SELECT operation_ref, task_ref FROM Schedule").fetchone()
@@ -377,7 +372,7 @@ def test_storage_rejects_non_canonical_enum_values_and_time_shapes(tmp_path, sta
     import sqlite3
 
     path = str(tmp_path / "checks.db")
-    database.ensure_schema(path, LOGGER)
+    ensure_schema(path, LOGGER)
     with database.get_connection(path) as conn:
         _plan(conn)
         conn.execute("INSERT INTO Machines(machine_id, name) VALUES ('M1', 'Lathe')")
@@ -418,7 +413,7 @@ def test_storage_types_microsecond_and_count_columns_as_exact_integers(tmp_path,
     from core.shared.local_datetime import datetime_to_us
 
     path = str(tmp_path / "integers.db")
-    database.ensure_schema(path, LOGGER)
+    ensure_schema(path, LOGGER)
     with database.get_connection(path) as conn:
         _plan(conn)
         conn.execute("INSERT INTO Machines(machine_id, name) VALUES ('M1', 'Lathe')")
@@ -472,7 +467,7 @@ def test_storage_types_external_cycle_columns_as_microseconds_in_one_century(tmp
     import sqlite3
 
     path = str(tmp_path / "cycles.db")
-    database.ensure_schema(path, LOGGER)
+    ensure_schema(path, LOGGER)
     with database.get_connection(path) as conn:
         _plan(conn)
         _cycles(conn)
@@ -487,7 +482,7 @@ def test_storage_keeps_in_range_cycles_and_bumps_their_source_revisions(tmp_path
     from core.infrastructure.workbench_source_revisions_schema import select_source_revisions
 
     path = str(tmp_path / "cycles.db")
-    database.ensure_schema(path, LOGGER)
+    ensure_schema(path, LOGGER)
     with database.get_connection(path) as conn:
         _plan(conn)
         _cycles(conn)
@@ -527,7 +522,7 @@ def test_storage_types_work_duration_columns_as_microseconds_up_to_250000_hours(
     import sqlite3
 
     path = str(tmp_path / "durations.db")
-    database.ensure_schema(path, LOGGER)
+    ensure_schema(path, LOGGER)
     with database.get_connection(path) as conn:
         _plan(conn)
         _cycles(conn)
@@ -540,7 +535,7 @@ def test_storage_keeps_zero_and_maximum_work_durations_and_bumps_their_source_re
     from core.infrastructure.workbench_source_revisions_schema import select_source_revisions
 
     path = str(tmp_path / "durations.db")
-    database.ensure_schema(path, LOGGER)
+    ensure_schema(path, LOGGER)
     keys = {"PartOperations": "part_operations", "BatchOperations": "batch_operations", "Schedule": "schedule_rows"}
     with database.get_connection(path) as conn:
         _plan(conn)
@@ -573,7 +568,7 @@ def test_storage_types_calendar_efficiency_as_basis_points(tmp_path, table, valu
     import sqlite3
 
     path = str(tmp_path / "efficiency.db")
-    database.ensure_schema(path, LOGGER)
+    ensure_schema(path, LOGGER)
     with database.get_connection(path) as conn:
         _calendar_days(conn)
         with pytest.raises(sqlite3.IntegrityError, match="(CHECK|NOT NULL) constraint failed"):
@@ -585,7 +580,7 @@ def test_storage_keeps_extreme_calendar_efficiencies_and_bumps_their_source_revi
     from core.infrastructure.workbench_source_revisions_schema import select_source_revisions
 
     path = str(tmp_path / "efficiency.db")
-    database.ensure_schema(path, LOGGER)
+    ensure_schema(path, LOGGER)
     with database.get_connection(path) as conn:
         _calendar_days(conn)
         keys = ("work_calendar", "operator_calendar")
@@ -603,7 +598,7 @@ def test_storage_types_plan_impact_spans_as_signed_microseconds(tmp_path):
     import sqlite3
 
     path = str(tmp_path / "impacts.db")
-    database.ensure_schema(path, LOGGER)
+    ensure_schema(path, LOGGER)
     with database.get_connection(path) as conn:
         _plan(conn)
         batch_ref = conn.execute(
@@ -640,7 +635,7 @@ def test_storage_requires_the_adopted_unit_duration_of_a_calibration(tmp_path):
     import sqlite3
 
     path = str(tmp_path / "calibration.db")
-    database.ensure_schema(path, LOGGER)
+    ensure_schema(path, LOGGER)
     with database.get_connection(path) as conn:
         _plan(conn)
         _cycles(conn)
@@ -778,7 +773,7 @@ def test_storage_types_frozen_external_context_and_arrival_quantity(tmp_path, ta
     import sqlite3
 
     path = str(tmp_path / "contexts.db")
-    database.ensure_schema(path, LOGGER)
+    ensure_schema(path, LOGGER)
     with database.get_connection(path) as conn:
         _plan(conn)
         _context_and_arrival(conn)
@@ -797,7 +792,7 @@ def test_storage_types_batch_quantity_as_every_writer_admits_it(tmp_path, value)
     import sqlite3
 
     path = str(tmp_path / "batches.db")
-    database.ensure_schema(path, LOGGER)
+    ensure_schema(path, LOGGER)
     with database.get_connection(path) as conn:
         _plan(conn)
         with pytest.raises(sqlite3.IntegrityError, match="constraint failed"):
@@ -810,7 +805,7 @@ def test_storage_types_batch_quantity_as_every_writer_admits_it(tmp_path, value)
 def test_storage_keeps_every_frozen_context_mode_and_in_range_arrival(tmp_path):
     """两种合并方式、没有外协组时的 NULL、100 年整组周期、小数与 2**53-1 的到料量、1 到 2**53-1 的核对批量都收。"""
     path = str(tmp_path / "contexts.db")
-    database.ensure_schema(path, LOGGER)
+    ensure_schema(path, LOGGER)
     with database.get_connection(path) as conn:
         _plan(conn)
         _context_and_arrival(conn)
@@ -889,7 +884,7 @@ def test_storage_types_operation_sequences_and_ordered_ranges(tmp_path, statemen
     import sqlite3
 
     path = str(tmp_path / "sequences.db")
-    database.ensure_schema(path, LOGGER)
+    ensure_schema(path, LOGGER)
     with database.get_connection(path) as conn:
         _plan(conn)
         _context_and_arrival(conn)
@@ -920,7 +915,7 @@ def test_storage_types_operation_sequences_and_ordered_ranges(tmp_path, statemen
 def test_storage_keeps_every_datetime_instant_as_the_same_exact_integer(tmp_path, instant):
     """时间微秒是有符号时刻：datetime 能表示的都收（负数、零、超过 2**53-1），读回来是同一个精确整数。"""
     path = str(tmp_path / "instants.db")
-    database.ensure_schema(path, LOGGER)
+    ensure_schema(path, LOGGER)
     with database.get_connection(path) as conn:
         _plan(conn)
         conn.execute("UPDATE Schedule SET start_us = ?, end_us = ?, is_point_event = 1", (instant, instant))
@@ -931,7 +926,7 @@ def test_storage_keeps_every_datetime_instant_as_the_same_exact_integer(tmp_path
 def test_empty_file_db_bootstraps_current_version_in_single_pass(tmp_path):
     fresh_db = tmp_path / "fresh_single_pass.db"
     fresh_db.touch()
-    database.ensure_schema(str(fresh_db), LOGGER)
+    ensure_schema(str(fresh_db), LOGGER)
     with database.get_connection(str(fresh_db)) as conn:
         version_row = conn.execute("SELECT version FROM SchemaVersion WHERE id = 1").fetchone()
         assert version_row is not None and version_row[0] == CURRENT_SCHEMA_VERSION
@@ -942,7 +937,7 @@ def test_storage_types_operation_names_and_piece_ids(tmp_path):
     import sqlite3
 
     path = str(tmp_path / "op_text_checks.db")
-    database.ensure_schema(path, LOGGER)
+    ensure_schema(path, LOGGER)
     with database.get_connection(path) as conn:
         _plan(conn)
         conn.execute("INSERT INTO PartOperations(part_no, seq, op_type_name) VALUES ('P', 1, 'Turning')")
@@ -976,7 +971,7 @@ def test_storage_keeps_every_operation_group_on_its_own_part(tmp_path):
     import sqlite3
 
     path = str(tmp_path / "group_fk.db")
-    database.ensure_schema(path, LOGGER)
+    ensure_schema(path, LOGGER)
     with database.get_connection(path) as conn:
         conn.executescript("""INSERT INTO Parts(part_no,part_name) VALUES ('P','Part'),('Q','Other');
             INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq) VALUES ('G','P',1,2),('GQ','Q',1,1);""")

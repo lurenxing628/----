@@ -6,7 +6,6 @@ import uuid
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from io import BytesIO
-from types import SimpleNamespace
 
 import pytest
 from flask import Blueprint, Flask, g, request
@@ -23,10 +22,17 @@ from core.services.workbench.batch.scope import BatchFactScope
 from core.services.workbench.calibration.adoption import WorkbenchCalibrationAdoptionService
 from core.services.workbench.calibration.facts import evaluate_calibration
 from core.services.workbench.calibration.service import WorkbenchCalibrationService
+from core.services.workbench.dashboard.chassis import (
+    BASE_SOURCE_KEYS,
+    build_dashboard_board,
+    build_plan_chassis,
+    capture_dashboard_board_from_facts,
+    capture_plan_chassis_facts,
+)
 from core.services.workbench.dashboard.commands import WorkbenchDashboardCommandService
 from core.services.workbench.dashboard.policy import read_history
 from core.services.workbench.dashboard.service import WorkbenchDashboardService
-from core.services.workbench.execution.production_report import WorkbenchProductionReportService
+from core.services.workbench.facts.source_revisions import DASHBOARD_SOURCE_KEYS, read_source_revisions
 from core.services.workbench.outsourcing.commands import WorkbenchOutsourcingCommandService
 from core.services.workbench.outsourcing.service import WorkbenchOutsourcingService
 from core.shared.local_datetime import datetime_to_us
@@ -438,28 +444,30 @@ def outsourcing_api(case, monkeypatch):
 
 class DashboardCase:
     def __init__(self, path, conn, operation_id: int):
-        self.path, self.conn, self.op, self.app, self.counter = path, conn, operation_id, Flask(__name__), 0
+        self.path, self.conn, self.op, self.app = path, conn, operation_id, Flask(__name__)
 
-    def read(self, query=None):
+    def read(self):
         reader = WorkbenchDashboardService(self.conn, context_factory=issue_write_context)
         with reader.read_snapshot():
-            sources = reader.load(NOW)
-        data = reader.project(sources)
-        return reader.prepare_workspace(data, query or DashboardQuery(size=100))[0], data
+            revisions = read_source_revisions(self.conn, DASHBOARD_SOURCE_KEYS)
+            facts = capture_plan_chassis_facts(self.conn)
+            capture = capture_dashboard_board_from_facts(self.conn, facts, NOW, revisions)
+        chassis = build_plan_chassis(facts, {key: revisions[key] for key in BASE_SOURCE_KEYS})
+        board = build_dashboard_board(capture, chassis)
+        return reader.prepare_workspace(board, DashboardQuery(size=100), chassis=chassis)[0]
 
-    def item(self, category="delivery"):
-        return next(r for r in self.read()[0]["items"] if r["category"] == category)
+    def item(self, category):
+        return next(r for r in self.read()["items"] if r["category"] == category)
 
-    def command(self, item, payload, *, action="transition", key=None, conn=None):
-        self.counter += 1
+    def command(self, item, payload, *, key, conn=None):
         writer = WorkbenchDashboardCommandService(
             conn or self.conn, clock=lambda: NOW, actor_provider=lambda: "local-test-operator"
         )
         return writer.execute(
-            action,
+            "transition",
             item["item_ref"],
             payload,
-            request_key=key or f"dashboard-test-{self.counter:08d}",
+            request_key=key,
             admission=PLAN_READ_SLOTS.slot,
             admit_context=lambda ref, verb: admit_write_context(item["write_context"]["write_token"], ref, verb),
         )
@@ -484,29 +492,6 @@ class DashboardCase:
                 }
             ],
             adopted_at="2026-09-08T12:00:00",
-        )
-
-    def report(self, quantity=2, **patch):
-        task = self.conn.execute("SELECT task_ref FROM Schedule WHERE version = 1 ORDER BY id ASC LIMIT 1").fetchone()[
-            0
-        ]
-        res = lambda kind: self.conn.execute(
-            "SELECT ref FROM WorkbenchEntityRefs WHERE kind=? AND active=1", (kind,)
-        ).fetchone()[0]  # noqa: E731
-        vals = {
-            "actual_start": "2026-09-09T08:00:00",
-            "actual_end": "2026-09-09T10:20:00",
-            "completed_quantity": quantity,
-            "effective_processing_hours": 1.5,
-            "actual_machine_ref": res("machine"),
-            "actual_operator_ref": res("operator"),
-            "remark": "real fixture report",
-            **patch,
-        }
-        noop = SimpleNamespace(confirm=lambda _s: None, confirm_live=lambda: None)
-        self.counter += 1
-        return WorkbenchProductionReportService(self.conn, clock=lambda: NOW).execute(
-            "create", task, vals, request_key=f"dashboard-report-{self.counter:08d}", admit_context=lambda *_: noop
         )
 
 

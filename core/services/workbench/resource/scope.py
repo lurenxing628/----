@@ -194,14 +194,6 @@ class ResourceFactScope:
             return self.table_index(query).filter_keys(query)
         return self.repo.toolbar_keys(query)
 
-    def matching_keys(self, query):
-        order = sql_order(query)
-        if order is None:
-            return self.table_index(query).matching_keys(query)
-        if query.kind != self.kind:
-            raise WorkbenchCommandRejected("invalid_input", "查询类型与当前资源不一致。", 400)
-        return self.repo.toolbar_keys(query, order)
-
     def matching_identities(self, query) -> List[WorkbenchEntityIdentity]:
         order = sql_order(query)
         if order is None:

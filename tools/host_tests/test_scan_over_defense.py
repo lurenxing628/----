@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 import textwrap
+from pathlib import Path
 
+from scripts.workbench.node_runtime import select_node_runtime
 from tools import over_defense_comments as comments
 from tools import over_defense_findings as findings
 from tools import scan_over_defense as scanner
@@ -419,6 +422,248 @@ def test_python_comment_rule_treats_pyright_ignore_as_suppression():
     assert [(hit.line, hit.kind, hit.symbol) for hit in comments.python_comment_hits("note.py", text)] == [
         (1, "suppression_or_todo_comment", "pyright: ignore"),
     ]
+
+
+def _run_biome_format(source_text: str, stdin_file_path: str = "sample.css") -> subprocess.CompletedProcess:
+    repo_root = Path(__file__).resolve().parents[2]
+    biome = repo_root / "scripts/workbench/node_modules/@biomejs/biome/bin/biome"
+    assert biome.is_file(), f"缺少仓内 Biome 可执行脚本：{biome}"
+    return subprocess.run(
+        [select_node_runtime().realpath, str(biome), "format", f"--stdin-file-path={stdin_file_path}"],
+        input=source_text,
+        text=True,
+        capture_output=True,
+        cwd=repo_root,
+    )
+
+
+def _assert_biome_parses_css(css_text: str) -> None:
+    proc = _run_biome_format(css_text, "sample.css")
+    assert proc.returncode == 0, f"CSS 夹具未被 Biome 正常解析：\n{proc.stderr}"
+
+
+def test_css_comment_lexer_and_over_defense_scan(tmp_path):
+    css_text = (
+        '.quoted::before { content: "a \\" /* TODO */ \\\n/* 兜底 */"; }\r\n'
+        ".single::after { content: 'b \\' /* workaround */ \\\n/* FIXME */'; }\n"
+        ".unquoted { background: url(https://cdn.local/a/*TODO*/b.svg); }\n"
+        ".upper-url { mask-image: URL(data:image/svg+xml,/*兜底*/); }\n"
+        ".multiline-url { background: url(\n  /assets/*TODO*/icon.svg\n); }\n"
+        ".url-adj { background: url(a.svg)/* TODO */; }\n"
+        '.quoted-url { background: url("https://cdn.local/a/* TODO */.svg" /* FIXME */); }\n'
+        "/*\r\n"
+        " * 多行说明\r\n"
+        " * workaround：按命中词所在行定位\r\n"
+        " */\n"
+        '.non-js-check { --loader: fetch("/x"); --expiry: "Date.parse(data.expires_at)"; content: "typeof command.reset === \'function\'"; } /* 兜底 */\n'
+        '.size-2\\" /* TODO */ [type="button"] { color: red; }\n'
+        ".size-2\\' /* HACK */ [data-k='v'] { color: blue; }\n"
+        ".escaped-backslash\\\\/* TODO */ { color: green; }\n"
+        '.escaped-bs-str { --v: a\\\\"/* TODO */"; }\n'
+        ".calc-esc { --x: calc(1\\/*2); } /* FIXME */\n"
+        ".escaped-url { background: \\url(a/*TODO*/b); }\n"
+        ".custom-url { background: my-url(a/*HACK*/); }\n"
+    )
+    _assert_biome_parses_css(css_text)
+    assert comments.css_comments(css_text) == [
+        (10, "/* TODO */"),
+        (11, "/* FIXME */"),
+        (12, "/*\r\n * 多行说明\r\n * workaround：按命中词所在行定位\r\n */"),
+        (16, "/* 兜底 */"),
+        (17, "/* TODO */"),
+        (18, "/* HACK */"),
+        (19, "/* TODO */"),
+        (21, "/* FIXME */"),
+        (23, "/*HACK*/"),
+    ]
+    # 字符串内 \<LF> 续行 + 规则闭合后 CRLF：校验真实 Biome 2.3.14 解析退出码 0 且行号精准落在第 3 行。
+    crlf_sample = '.crlf { content: "a \\\n/* TODO */"; }\r\n/* FIXME */\r\n'
+    _assert_biome_parses_css(crlf_sample)
+    assert comments.css_comments(crlf_sample) == [(3, "/* FIXME */")]
+
+    css_path = _p("frontend/workbench/app/styles", "sample.css")
+    proto_path = _p("frontend/workbench/prototype", "proto.css")
+    css_file = tmp_path / css_path
+    css_file.parent.mkdir(parents=True, exist_ok=True)
+    # 显式按二进制写入含 CRLF 的样本，防止 Windows 文本模式二次换行破坏行号契约。
+    css_file.write_bytes(css_text.encode("utf-8"))
+    _write(tmp_path, proto_path, "/* TODO 兜底 */\n")
+
+    result = scanner.scan(str(tmp_path))
+    assert _hits(result, "suppression_or_todo_comment") == [
+        (css_path, 10),
+        (css_path, 11),
+        (css_path, 17),
+        (css_path, 18),
+        (css_path, 19),
+        (css_path, 21),
+        (css_path, 23),
+    ]
+    assert _hits(result, "excuse_comment") == [(css_path, 14), (css_path, 16)]
+    assert result["kind_totals"]["js_raw_fetch"] == 0
+    assert result["kind_totals"]["js_raw_write_expiry"] == 0
+    assert result["kind_totals"]["js_typeof_command_reset"] == 0
+
+
+def test_biome_multi_category_format_suppression_rules():
+    css_sample = "\n".join(
+        [
+            "/* biome-ignore format: keep */",
+            "/* biome-ignore lint format: reason */",
+            "/* biome-ignore lint/a11y format: reason */",
+            "/* biome-ignore-all lint format: reason */",
+            "/* biome-ignore-start lint/style format: reason */",
+            "/* biome-ignore-end format: reason */",
+            "/* biome-ignore lint(background: red) format: keep */",
+            "/* biome-ignoreformat: keep */",
+            "/* biome-ignore-endformat: keep */",
+            "/*\n  biome-ignore format: multiline-offset\n*/",
+            "/** biome-ignore format: jsdoc-single */",
+            "/* foo\n * biome-ignore format: block-line-2\n */",
+            "/**\n * 说明\n * biome-ignore lint: ok\n * biome-ignore lint format: block-line-4\n */",
+            "/*\n  biome-ignore lint format: keep\n*/",
+            "/* 　biome-ignore format: keep */",
+            "/*\n *　biome-ignore format: keep\n */",
+            "/* BIOME-IGNORE format: biome-ignore */",
+            "/* biome-ignore-ALL format: biome-ignore-all */",
+            "/* biome-ignore format(a): keep */",
+            "/* biome-ignore lint format/sub: keep */",
+            "/* biome-ignore format/sub: keep */",
+            "/* BIOME-IGNORE FORMAT: upper */",
+            "/* BIOME-IGNORE format: keep */",
+            "/* biome_ignore format: keep */",
+            "/* biome-ignore-All format: biome-ignore-all */",
+            "/* biome-ignore_all format: biome-ignore-all */",
+            "/* biome-ignore format (a): keep */",
+            "/* biome-ignore format: */",
+            "/* biome-ignore format:　*/",
+            "/* biome-ignore lint　format: keep */",
+            "/* biome-ignore format　: keep */",
+            "/* biome-ignore lint: do not format this */",
+            "/* biome-ignore lint/a11y: format later */",
+            "/* biome-ignore lint/rule(format): keep */",
+            "/* biome-ignore lint/rule(a: b): format later */",
+            "/* 不用 biome-ignore lint 或 format */",
+            "/* 不用 biome-ignore lint format: 普通句子 */",
+            "/*\n * 不用 biome-ignore lint 或 format: 说明\n */",
+            "/* foo\n * * biome-ignore format: extra-star\n */",
+            "/** * biome-ignore format: jsdoc-extra-star */",
+            "/* biome-ignore lint format\n: keep */",
+            "/* biome-ignore lint\n * format */",
+            "/* biome-ignore lint(unclosed format: keep */",
+            "/* biome-ignore lint) format: keep */",
+            "/* biome-ignore lint/style/useFormat: keep */",
+            "/* stylelint-disable color-no-hex */",
+            "/* prettier-ignore */",
+        ]
+    )
+    assert [
+        (hit.line, hit.kind, hit.symbol) for hit in comments.frontend_comment_hits("styles/34-run.css", css_sample)
+    ] == [
+        (1, "suppression_or_todo_comment", "biome-ignore format"),
+        (2, "suppression_or_todo_comment", "biome-ignore lint format"),
+        (3, "suppression_or_todo_comment", "biome-ignore lint/a11y format"),
+        (4, "suppression_or_todo_comment", "biome-ignore-all lint format"),
+        (5, "suppression_or_todo_comment", "biome-ignore-start lint/style format"),
+        (6, "suppression_or_todo_comment", "biome-ignore-end format"),
+        (7, "suppression_or_todo_comment", "biome-ignore lint(background: red) format"),
+        (8, "suppression_or_todo_comment", "biome-ignoreformat"),
+        (9, "suppression_or_todo_comment", "biome-ignore-endformat"),
+        (11, "suppression_or_todo_comment", "biome-ignore format"),
+        (13, "suppression_or_todo_comment", "biome-ignore format"),
+        (15, "suppression_or_todo_comment", "biome-ignore format"),
+        (20, "suppression_or_todo_comment", "biome-ignore lint format"),
+        (23, "suppression_or_todo_comment", "biome-ignore lint format"),
+        (25, "suppression_or_todo_comment", "biome-ignore format"),
+        (27, "suppression_or_todo_comment", "biome-ignore format"),
+        (29, "suppression_or_todo_comment", "BIOME-IGNORE format"),
+        (30, "suppression_or_todo_comment", "biome-ignore-ALL format"),
+        (31, "suppression_or_todo_comment", "biome-ignore format"),
+    ]
+
+    js_sample = "\n".join(
+        [
+            "// biome-ignore format: keep",
+            "// biome-ignore lint format: reason",
+            "// biome-ignore lint/suspicious format: reason",
+            "/* biome-ignore-all lint format: reason */",
+            "// biome-ignore lint/a11y/useAltText(a: b) format: keep",
+            "// biome-ignoreformat: keep",
+            "// biome-ignore-endformat: keep",
+            "/** biome-ignore format: keep */",
+            "/* foo\n * biome-ignore format: keep\n */",
+            "/**\n * 说明\n * biome-ignore lint format: keep\n */",
+            "// * biome-ignore format: star-in-line-comment",
+            "/*\n * 不用 biome-ignore lint 或 format: 说明\n */",
+            "// biome-ignore lint: do not format this",
+            "/* biome-ignore lint/style: keep format */",
+            "// biome-ignore lint/rule(format): keep",
+            "// 不用 biome-ignore lint 或 format: 普通句子",
+            "/* biome-ignore lint format\n: keep */",
+            "/* biome-ignore lint/style/useFormat: keep */",
+            "// biome-ignore format/sub: keep",
+            "// BIOME-IGNORE FORMAT: upper",
+        ]
+    )
+    assert [(hit.line, hit.kind, hit.symbol) for hit in comments.frontend_comment_hits("Sample.jsx", js_sample)] == [
+        (1, "suppression_or_todo_comment", "biome-ignore format"),
+        (2, "suppression_or_todo_comment", "biome-ignore lint format"),
+        (3, "suppression_or_todo_comment", "biome-ignore lint/suspicious format"),
+        (4, "suppression_or_todo_comment", "biome-ignore-all lint format"),
+        (5, "suppression_or_todo_comment", "biome-ignore lint/a11y/useAltText(a: b) format"),
+        (6, "suppression_or_todo_comment", "biome-ignoreformat"),
+        (7, "suppression_or_todo_comment", "biome-ignore-endformat"),
+        (8, "suppression_or_todo_comment", "biome-ignore format"),
+        (10, "suppression_or_todo_comment", "biome-ignore format"),
+        (14, "suppression_or_todo_comment", "biome-ignore lint format"),
+    ]
+    assert comments.biome_format_skip("/** biome-ignore format: keep */") == (4, "biome-ignore format")
+    assert comments.biome_format_skip("/* foo\r\n * biome-ignore format: crlf\r\n */") == (11, "biome-ignore format")
+    assert comments.biome_format_skip("/* 　biome-ignore format: keep */") == (4, "biome-ignore format")
+    assert comments.biome_format_skip("/*\n *　biome-ignore format: keep\n */") == (6, "biome-ignore format")
+    assert comments.biome_format_skip("/* BIOME-IGNORE format: biome-ignore */") == (3, "BIOME-IGNORE format")
+    assert comments.biome_format_skip("/* biome-ignore-ALL format: biome-ignore-all */") == (
+        3,
+        "biome-ignore-ALL format",
+    )
+    assert comments.biome_format_skip("/* biome-ignore format(a): keep */") == (3, "biome-ignore format")
+    assert comments.biome_format_skip("/* BIOME-IGNORE FORMAT: upper */") is None
+    assert comments.biome_format_skip("/* biome-ignore lint format/sub: keep */") is None
+    assert comments.biome_format_skip("/* biome-ignore lint/rule(format): no */") is None
+    assert comments.biome_format_skip("// * biome-ignore format: no") is None
+
+    # 仓内真实 Biome 2.3.14 CLI 格式化保留差分：Python 解析器与真实格式化抑制行为逐条对齐。
+    cli_diff_cases = [
+        ("/* 　biome-ignore format: keep */", True),
+        ("/*\n *　biome-ignore format: keep\n */", True),
+        ("/* biome-ignore lint(background: red) format: keep */", True),
+        ("/* biome-ignore lint/a11y/useAltText(a: b) format: keep */", True),
+        ("/* BIOME-IGNORE format: biome-ignore */", True),
+        ("/* biome-ignore-ALL format: biome-ignore-all */", True),
+        ("/* biome-ignore format(a): keep */", True),
+        ("/* biome-ignore lint(a)format: keep */", True),
+        ("/* biome-ignore format(a)(b): keep */", False),
+        ("/* biome-ignore format:　*/", False),
+        ("/* biome-ignore format: */", False),
+        ("/* BIOME-IGNORE format: keep */", False),
+        ("/* biome_ignore format: keep */", False),
+        ("/* biome-ignore-All format: biome-ignore-all */", False),
+        ("/* biome-ignore_all format: biome-ignore-all */", False),
+        ("/* biome-ignore format (a): keep */", False),
+        ("/* biome-ignore format/sub: keep */", False),
+        ("/* BIOME-IGNORE FORMAT: upper */", False),
+    ]
+    for comment_text, expected_effective in cli_diff_cases:
+        proc = _run_biome_format(f"{comment_text}\n.a{{color:red}}\n", "sample.css")
+        assert proc.returncode == 0, f"Biome 格式化异常（{comment_text!r}）：\n{proc.stderr}"
+        preserved = ".a{color:red}" in proc.stdout
+        assert preserved is expected_effective, f"Biome 2.3.14 真实行为不符：{comment_text!r} -> {proc.stdout!r}"
+        assert (comments.biome_format_skip(comment_text) is not None) is expected_effective
+
+    # 全角分隔在 Biome 2.3.14 会触发上游 panic，扫描器必须安全返回 None 不崩溃。
+    assert comments.biome_format_skip("/* biome-ignore lint　format: keep */") is None
+    assert comments.biome_format_skip("/* biome-ignore format　: keep */") is None
+    assert comments.frontend_comment_hits("styles/34-run.css", "/* biome-ignore lint　format: keep */\n") == []
 
 
 VACUOUS_SAMPLE = """

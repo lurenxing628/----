@@ -1,134 +1,193 @@
-"""调用图函数/方法/嵌套 callable 与 import alias 的 AST 索引。纯标准库、Py3.8。"""
+"""调用图函数/方法/嵌套 callable 的 AST 索引。纯标准库、Py3.8。"""
+
 from __future__ import annotations
 
 import ast
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 import callgraph_call_sites as _callsites
 
 FuncInfo = Dict[str, Any]
 
 
-def _end_lineno(node: ast.AST, fallback: int) -> int:
-    return int(getattr(node, "end_lineno", fallback) or fallback)
+_TYPING_MODS = frozenset({"typing", "typing_extensions"})
+
+
+def _collect_overload_aliases(tree: ast.Module, tc_ifs: Mapping[int, bool]) -> Tuple[Set[str], Set[str]]:
+    """收集模块顶层绑定到 ``typing.overload`` 的名字与绑定到 ``typing`` 模块的别名。"""
+    overload_names: Set[str] = set()
+    typing_mods: Set[str] = set()
+    for stmt in _callsites.iter_runtime_stmts(tree.body, tc_ifs):
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                if alias.name in _TYPING_MODS:
+                    typing_mods.add(bound)
+                else:
+                    typing_mods.discard(bound)
+                    overload_names.discard(bound)
+        elif isinstance(stmt, ast.ImportFrom):
+            is_typing = stmt.level == 0 and (stmt.module or "") in _TYPING_MODS
+            for alias in stmt.names:
+                if alias.name == "*":
+                    continue
+                bound = alias.asname or alias.name
+                if is_typing and alias.name == "overload":
+                    overload_names.add(bound)
+                else:
+                    overload_names.discard(bound)
+                    typing_mods.discard(bound)
+    return overload_names, typing_mods
+
+
+def _is_overload_stub(node: _callsites.CallableNode, overload_names: Set[str], typing_mods: Set[str]) -> bool:
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return False
+    for dec in node.decorator_list:
+        if isinstance(dec, ast.Name) and dec.id in overload_names:
+            return True
+        if (
+            isinstance(dec, ast.Attribute)
+            and dec.attr == "overload"
+            and isinstance(dec.value, ast.Name)
+            and dec.value.id in typing_mods
+        ):
+            return True
+    return False
+
+
+def _unique_scope(base_scope: str, node: _callsites.CallableNode, used_scopes: Set[str]) -> str:
+    scope = base_scope
+    if scope in used_scopes:
+        scope = f"{base_scope}@{node.lineno}"
+        if scope in used_scopes:
+            scope = f"{base_scope}@{node.lineno}:{node.col_offset}"
+    used_scopes.add(scope)
+    return scope
 
 
 def _function_info(
     rel: str,
-    node: ast.AST,
+    node: _callsites.CallableNode,
     name: str,
     cls: Optional[str],
+    tc_ifs: Mapping[int, bool],
     *,
     scope: str,
     parent: Optional[str],
     nested: bool,
 ) -> FuncInfo:
-    line = int(getattr(node, "lineno", 0) or 0)
+    line = node.lineno
+    assert node.end_lineno is not None
+    end = node.end_lineno
     return {
         "qual": f"{rel}::{scope}",
         "rel": rel,
         "line": line,
-        "end": _end_lineno(node, line),
+        "end": end,
         "cls": cls,
         "name": name,
         "scope": scope,
         "parent": parent,
         "nested": nested,
         "node": node,
-        "body": _callsites.RuntimeBody(node),
+        "body": _callsites.RuntimeBody(node, tc_ifs),
     }
 
 
-def _callable_label(node: ast.AST) -> str:
+def _callable_label(node: _callsites.CallableNode) -> str:
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         return node.name
-    return f"<lambda>@{getattr(node, 'lineno', 0)}:{getattr(node, 'col_offset', 0)}"
+    return f"<lambda>@{node.lineno}:{node.col_offset}"
 
 
-def _nested_functions(parent: FuncInfo) -> List[FuncInfo]:
+def _nested_functions(
+    parent: FuncInfo,
+    tc_ifs: Mapping[int, bool],
+    used_scopes: Set[str],
+    overload_names: Set[str],
+    typing_mods: Set[str],
+) -> List[FuncInfo]:
     functions: List[FuncInfo] = []
     for child in parent["body"].nested:
+        if _is_overload_stub(child, overload_names, typing_mods):
+            continue
         label = _callable_label(child)
+        scope = _unique_scope(f"{parent['scope']}.<locals>.{label}", child, used_scopes)
         info = _function_info(
-            parent["rel"], child, label, parent["cls"],
-            scope=f"{parent['scope']}.<locals>.{label}", parent=parent["qual"], nested=True,
+            parent["rel"],
+            child,
+            label,
+            parent["cls"],
+            tc_ifs,
+            scope=scope,
+            parent=parent["qual"],
+            nested=True,
         )
         functions.append(info)
-        functions.extend(_nested_functions(info))
+        functions.extend(_nested_functions(info, tc_ifs, used_scopes, overload_names, typing_mods))
     return functions
 
 
-def _module_functions(tree: ast.Module, rel: str) -> List[FuncInfo]:
+def _module_functions(
+    tree: ast.Module,
+    rel: str,
+    tc_ifs: Mapping[int, bool],
+    used_scopes: Set[str],
+    overload_names: Set[str],
+    typing_mods: Set[str],
+) -> List[FuncInfo]:
     functions: List[FuncInfo] = []
-    for node in tree.body:
+    for node in _callsites.iter_runtime_stmts(tree.body, tc_ifs):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
-        info = _function_info(rel, node, node.name, None, scope=node.name, parent=None, nested=False)
+        if _is_overload_stub(node, overload_names, typing_mods):
+            continue
+        scope = _unique_scope(node.name, node, used_scopes)
+        info = _function_info(rel, node, node.name, None, tc_ifs, scope=scope, parent=None, nested=False)
         functions.append(info)
-        functions.extend(_nested_functions(info))
+        functions.extend(_nested_functions(info, tc_ifs, used_scopes, overload_names, typing_mods))
     return functions
 
 
-def _class_functions(tree: ast.Module, rel: str) -> List[FuncInfo]:
+def _class_functions(
+    tree: ast.Module,
+    rel: str,
+    tc_ifs: Mapping[int, bool],
+    used_scopes: Set[str],
+    overload_names: Set[str],
+    typing_mods: Set[str],
+) -> List[FuncInfo]:
     functions: List[FuncInfo] = []
-    for class_node in tree.body:
+    class_labels = _callsites.collect_class_labels(tree, tc_ifs)
+    for class_node in _callsites.iter_runtime_stmts(tree.body, tc_ifs):
         if not isinstance(class_node, ast.ClassDef):
             continue
-        for node in class_node.body:
+        cls_label = class_labels[id(class_node)]
+        for node in _callsites.iter_runtime_stmts(class_node.body, tc_ifs):
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            scope = f"{class_node.name}.{node.name}"
+            if _is_overload_stub(node, overload_names, typing_mods):
+                continue
+            scope = _unique_scope(f"{cls_label}.{node.name}", node, used_scopes)
             info = _function_info(
                 rel,
                 node,
                 node.name,
-                class_node.name,
+                cls_label,
+                tc_ifs,
                 scope=scope,
                 parent=None,
                 nested=False,
             )
             functions.append(info)
-            functions.extend(_nested_functions(info))
+            functions.extend(_nested_functions(info, tc_ifs, used_scopes, overload_names, typing_mods))
     return functions
 
 
-def _module_name_from_rel(rel: str) -> str:
-    normalized = rel.replace("\\", "/")
-    return normalized[:-3].replace("/", ".") if normalized.endswith(".py") else normalized.replace("/", ".")
-
-
-def _relative_import_module(rel: str, level: int, module: str) -> str:
-    package_parts = _module_name_from_rel(rel).split(".")[:-1]
-    if level > 1:
-        package_parts = package_parts[: -(level - 1)]
-    base = ".".join(package_parts)
-    return f"{base}.{module}" if base and module else (module or base)
-
-
-def _remember_import_aliases(imports: Dict[str, str], node: ast.AST, rel: str) -> None:
-    if isinstance(node, ast.Import):
-        for alias in node.names:
-            imports[alias.asname or alias.name.split(".")[0]] = alias.name
-    elif isinstance(node, ast.ImportFrom):
-        module = _relative_import_module(rel, int(node.level or 0), node.module or "") if node.level else (node.module or "")
-        for alias in node.names:
-            imports[alias.asname or alias.name] = f"{module}.{alias.name}" if module else alias.name
-
-
-def _import_aliases(tree: ast.Module, rel: str) -> Dict[str, str]:
-    imports: Dict[str, str] = {}
-    for node in tree.body:
-        _remember_import_aliases(imports, node, rel)
-    return imports
-
-
-def function_import_aliases(body: _callsites.RuntimeBody, rel: str) -> Dict[str, str]:
-    """收集当前 callable 运行体内的 import alias，不吞入嵌套 callable。"""
-    imports: Dict[str, str] = {}
-    for node in body.imports:
-        _remember_import_aliases(imports, node, rel)
-    return imports
-
-
-def collect(tree: ast.Module, rel: str) -> Tuple[List[FuncInfo], Dict[str, str]]:
-    return _module_functions(tree, rel) + _class_functions(tree, rel), _import_aliases(tree, rel)
+def collect(tree: ast.Module, rel: str, tc_ifs: Mapping[int, bool]) -> List[FuncInfo]:
+    used_scopes: Set[str] = set()
+    overload_names, typing_mods = _collect_overload_aliases(tree, tc_ifs)
+    return _module_functions(tree, rel, tc_ifs, used_scopes, overload_names, typing_mods) + _class_functions(
+        tree, rel, tc_ifs, used_scopes, overload_names, typing_mods
+    )

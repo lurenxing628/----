@@ -200,17 +200,6 @@ def load_external_from_plan(conn, now, *, plan_state, analysis_batch_refs, plann
     return result, captured
 
 
-def load_external(conn, now, facts):
-    """Capture receipt facts, completed-without-receipt gaps and current-plan due dispatches once."""
-    return load_external_from_plan(
-        conn,
-        now,
-        plan_state=facts.plan_state,
-        analysis_batch_refs=facts.raw.get("analysis_batch_refs", {}),
-        planned_task_rows=facts.planned_task_rows,
-    )
-
-
 def load_external_item(conn, now, outsourcing_ref):
     """Capture a single receipt's facts, verified source and nullable source_gap without scanning unregistered targets."""
     reader = WorkbenchOutsourcingService(conn)

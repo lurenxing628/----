@@ -102,7 +102,6 @@ def read_dashboard_analysis(conn, plan_ref=None, *, query, as_of, binding=None):
             conn, query.scope(plan_ref), binding, source_keys=dashboard_analysis_source_keys(query.section)
         )
         facts = DashboardFacts(conn, as_of).load(
-            include_candidates=False,
             include_execution=query.section == "actual",
             include_downtime_revisions=False,
         )

@@ -1,4 +1,4 @@
-"""表达式求值：名字、属性、下标、运算、字面量、推导式与 lambda。调用见 calls.py。"""
+"""表达式求值：名字、属性、下标（含泛型类下标）、短路控制流、字面量、推导式与 lambda。调用见 calls.py。"""
 
 from __future__ import annotations
 
@@ -8,7 +8,10 @@ from typing import TYPE_CHECKING, Callable, Dict, List, Optional
 
 from . import calls
 from .ast_nodes import constant_int, subscript_index
-from .frames import Frame, param_names
+from .call_bind import expand_pos_variants
+from .frames import Frame, Snapshot
+from .model import PROTOCOL
+from .program import CLASSMETHOD, EXTERNAL_MEMBER, METHOD, STATIC
 from .protocols import (
     BINARY_OPERATORS,
     COMPARE_OPERATORS,
@@ -21,15 +24,28 @@ from .protocols import (
     UNARY_OPERATORS,
     Chain,
 )
-from .solver import param_key, return_key
-from .values import EMPTY, ExternalInst, Func, Inst, MapT, SeqT, Site, Tup, Value, Values, join
+from .values import (
+    EMPTY,
+    NONE_VAL,
+    ClassObj,
+    ExternalInst,
+    Func,
+    Inst,
+    MapT,
+    SeqT,
+    Site,
+    Tup,
+    Value,
+    Values,
+    join,
+    keymap_from_unknown,
+)
 
 if TYPE_CHECKING:
     from .walker import Walker
 
 Handler = Callable[["Walker", ast.AST, bool], Values]
 _CONVERSIONS = {ord("s"): TO_STR, ord("r"): REPR, ord("a"): REPR, -1: FORMAT}
-# 一个 ``%`` 转换说明：可选的 (键)、标志、宽度、精度、长度修饰，最后是转换符。
 _PERCENT_SPEC = re.compile(
     r"%(?:\((?P<key>[^)]*)\))?[-#0 +]*(?P<width>\*|\d*)(?:\.(?P<precision>\*|\d*))?[hlL]?(?P<conversion>.)",
     re.S,
@@ -54,13 +70,27 @@ def _subscript(w: Walker, node: ast.AST, callee: bool) -> Values:
 
 
 def subscript_load(w: Walker, receivers: Values, index: ast.AST, key: Values, node: ast.AST) -> Values:
-    """``receivers[index]``：仓库实例以下标的取值 key 调用 ``__getitem__``；容器按种类取元素，字典按键查找时对键取哈希。"""
+    """``receivers[index]``：实例调 ``__getitem__``；泛型类下标调 ``__class_getitem__`` 或保 ``ClassObj``；容器按种类取元素。"""
     found: List[Values] = [w.protocol(receivers, (SUBSCRIPT_MEMBERS[ast.Load],), node, (key,))]
     calls.hash_keys(w, receivers, key, node)
     sliced = isinstance(index, ast.Slice)
+    ckey = calls.constant_key(index)
     for value in receivers:
-        if isinstance(value, Site) and value.kind == "dict":
-            found.append(calls.dict_read(w, value, calls.constant_key(index)))
+        if isinstance(value, ClassObj):
+            cg_members = w.program.resolve_members(value.cls, "__class_getitem__")
+            in_repo_cg = [m for m in cg_members if m.kind in (METHOD, STATIC, CLASSMETHOD) and m.function is not None]
+            if in_repo_cg:
+                for member in in_repo_cg:
+                    assert member.function is not None
+                    recv = None if member.kind == STATIC else value
+                    found.append(w.call_member(PROTOCOL, member.function, recv, node, (key,), "__class_getitem__"))
+            elif "typing.Generic" in w.program.all_mro_owners(value.cls) or any(
+                m.kind == EXTERNAL_MEMBER for m in cg_members
+            ):
+                found.append(frozenset({value}))
+        elif calls.is_dict_site(value):
+            assert isinstance(value, Site)
+            found.append(calls.dict_read(w, value, ckey))
         elif isinstance(value, Site):
             found.append(frozenset({value}) if sliced else w.solver.read(("elems", value)))
         elif isinstance(value, SeqT):
@@ -89,7 +119,6 @@ def _bin_op(w: Walker, node: ast.AST, callee: bool) -> Values:
     right = w.ev(node.right)
     if isinstance(node.op, ast.Mod):
         if isinstance(node.left, ast.Constant) and isinstance(node.left.value, str):
-            # 常量格式串由 str.__mod__ 自己格式化，不会交给右操作数的 __rmod__。
             _percent_format(w, node.left.value, right, node)
             return EMPTY
         if not isinstance(node.left, ast.Constant) and _may_be_text(w, left):
@@ -98,7 +127,6 @@ def _bin_op(w: Walker, node: ast.AST, callee: bool) -> Values:
 
 
 def binary_value(w: Walker, left: Values, right: Values, operator: ast.operator, chain: Chain, node: ast.AST) -> Values:
-    """``left op right`` 的值：被调运算方法的返回值（``Walker.binary``）；内置序列相加得到新序列。"""
     result = w.binary(left, chain, right, BINARY_OPERATORS[type(operator)][1], node)
     if isinstance(operator, ast.Add):
         sequences = [value for value in left | right if isinstance(value, (Site, SeqT, Tup))]
@@ -108,17 +136,14 @@ def binary_value(w: Walker, left: Values, right: Values, operator: ast.operator,
 
 
 def _may_be_text(w: Walker, values: Values) -> bool:
-    """左操作数可能是字符串：类型未知，或含 str 的实例。"""
-    return not values or any(
+    real = values - {NONE_VAL}
+    return not real or any(
         isinstance(value, ExternalInst) and "builtins.str" in w.program.index.externals.mro(value.symbol)
-        for value in values
+        for value in real
     )
 
 
 def _percent_format(w: Walker, template: Optional[str], operands: Values, node: ast.AST) -> None:
-    """字符串 ``%`` 格式化按转换符对操作数调用协议成员（``PERCENT_CONVERSIONS``）：元组按位置对应各转换（``*`` 宽度
-    与精度各占一个整数实参），映射形式 ``%(键)s`` 按键取值（仓库实例经 ``__getitem__``）；不是元组的单个操作数
-    对应第一个转换。格式串不是常量（template 为 None）时每种转换都可能。"""
     if template is None:
         items = join(*(_format_items(value) for value in operands))
         for chain in dict.fromkeys(PERCENT_CONVERSIONS.values()):
@@ -148,7 +173,6 @@ def _percent_format(w: Walker, template: Optional[str], operands: Values, node: 
 
 
 def _format_items(value: Value) -> Values:
-    """格式串未知时一个操作数可能交出的值：元组与序列的元素，或它本身。"""
     if isinstance(value, Tup):
         return join(*value.items)
     if isinstance(value, SeqT):
@@ -157,10 +181,10 @@ def _format_items(value: Value) -> Values:
 
 
 def _mapped(w: Walker, operands: Values, key: str, node: ast.AST) -> Values:
-    """映射形式的格式化按键取到的值。"""
     found: List[Values] = []
     for value in operands:
-        if isinstance(value, Site) and value.kind == "dict":
+        if calls.is_dict_site(value):
+            assert isinstance(value, Site)
             found.append(calls.dict_read(w, value, key))
         elif isinstance(value, MapT):
             found.append(value.values)
@@ -170,17 +194,42 @@ def _mapped(w: Walker, operands: Values, key: str, node: ast.AST) -> Values:
 
 
 def _unary_op(w: Walker, node: ast.AST, callee: bool) -> Values:
-    """一元运算的值是被调协议方法的返回值；``not`` 只做真值测试，结果是布尔。"""
     assert isinstance(node, ast.UnaryOp)
     result = w.protocol(w.ev(node.operand), UNARY_OPERATORS[type(node.op)], node)
     return EMPTY if isinstance(node.op, ast.Not) else result
 
 
+def _expr_may_mutate(node: ast.AST, *, has_dicts: bool, has_nonlocal_targets: bool) -> bool:
+    for child in ast.walk(node):
+        if isinstance(child, ast.NamedExpr):
+            return True
+        if has_dicts and isinstance(child, (ast.Call, ast.Dict, ast.DictComp)):
+            return True
+        if has_nonlocal_targets and isinstance(child, ast.Call):
+            return True
+    return False
+
+
 def _bool_op(w: Walker, node: ast.AST, callee: bool) -> Values:
     assert isinstance(node, ast.BoolOp)
-    operands = [w.ev(value) for value in node.values]
-    for values in operands[:-1]:
-        w.protocol(values, TRUTH, node)
+    has_dicts = bool(w.dicts)
+    has_nl = w.has_nonlocal_targets()
+    if not any(_expr_may_mutate(expr, has_dicts=has_dicts, has_nonlocal_targets=has_nl) for expr in node.values[1:]):
+        operands = [w.ev(expr) for expr in node.values]
+        for val in operands[:-1]:
+            w.protocol(val, TRUTH, node)
+        return join(*operands)
+    operands = []
+    snaps: List[Snapshot] = []
+    last = len(node.values) - 1
+    for idx, expr in enumerate(node.values):
+        val = w.ev(expr)
+        operands.append(val)
+        if idx < last:
+            w.protocol(val, TRUTH, node)
+            snaps.append(w.snapshot())
+    snaps.append(w.snapshot())
+    w.apply_merged(*snaps)
     return join(*operands)
 
 
@@ -200,7 +249,19 @@ def _compare(w: Walker, node: ast.AST, callee: bool) -> Values:
 def _if_exp(w: Walker, node: ast.AST, callee: bool) -> Values:
     assert isinstance(node, ast.IfExp)
     w.protocol(w.ev(node.test), TRUTH, node)
-    return join(w.ev(node.body, callee), w.ev(node.orelse, callee))
+    has_dicts = bool(w.dicts)
+    has_nl = w.has_nonlocal_targets()
+    if not _expr_may_mutate(node.body, has_dicts=has_dicts, has_nonlocal_targets=has_nl) and not _expr_may_mutate(
+        node.orelse, has_dicts=has_dicts, has_nonlocal_targets=has_nl
+    ):
+        return join(w.ev(node.body, callee), w.ev(node.orelse, callee))
+    before = w.snapshot()
+    body_val = w.ev(node.body, callee)
+    after_body = w.snapshot()
+    w.restore(before)
+    else_val = w.ev(node.orelse, callee)
+    w.apply_merged(after_body, w.snapshot())
+    return join(body_val, else_val)
 
 
 def _joined_str(w: Walker, node: ast.AST, callee: bool) -> Values:
@@ -226,27 +287,27 @@ def _sequence_items(w: Walker, elts: List[ast.expr]) -> Values:
 def _list(w: Walker, node: ast.AST, callee: bool) -> Values:
     assert isinstance(node, (ast.List, ast.Set))
     site = calls.new_container(w, node, "set" if isinstance(node, ast.Set) else "list")
-    calls.add_elements(w, site, _sequence_items(w, node.elts), node)
+    items = _sequence_items(w, node.elts)
+    has_non_empty = any(not isinstance(e, ast.Starred) for e in node.elts) or bool(items)
+    calls.add_elements(w, site, items, node, mark_non_empty=has_non_empty)
     return frozenset({site})
 
 
 def _tuple(w: Walker, node: ast.AST, callee: bool) -> Values:
     assert isinstance(node, ast.Tuple)
-    if any(isinstance(element, ast.Starred) for element in node.elts):
-        return frozenset({SeqT(_sequence_items(w, node.elts))})
-    return frozenset({Tup(tuple(w.ev(element) for element in node.elts))})
+    pos_items = calls.eval_pos_items(w, node.elts)
+    variants = expand_pos_variants(pos_items)
+    if variants is None:
+        return frozenset({SeqT(join(*(item.slot.values for item in pos_items)))})
+    if not variants:
+        return EMPTY
+    return frozenset(Tup(tuple(slot.values for slot in row), row) for row in variants)
 
 
 def _dict(w: Walker, node: ast.AST, callee: bool) -> Values:
     assert isinstance(node, ast.Dict)
     site = calls.new_container(w, node, "dict")
-    for key, value in zip(node.keys, node.values):
-        values = w.ev(value)
-        if key is None:
-            for source in values:
-                calls.dict_write(w, site, None, *calls.mapping_items(w, source, node), node)
-        else:
-            calls.dict_write(w, site, key, w.ev(key), values, node)
+    calls.init_dict_literal(w, site, node)
     return frozenset({site})
 
 
@@ -254,6 +315,7 @@ def _comprehension(w: Walker, node: ast.AST, callee: bool) -> Values:
     assert isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp))
     iterable = w.ev(node.generators[0].iter)
     w.frames.append(Frame(w.module.scopes[id(node)], w.frame.source_qual, function=None))
+    w.loop_depth += 1
     for index, generator in enumerate(node.generators):
         if index:
             iterable = w.ev(generator.iter)
@@ -262,30 +324,32 @@ def _comprehension(w: Walker, node: ast.AST, callee: bool) -> Values:
             w.protocol(w.ev(condition), TRUTH, condition)
     if isinstance(node, ast.DictComp):
         keys, values = w.ev(node.key), w.ev(node.value)
+        w.write_closure_exit(w.frame)
+        w.mark_escaped_values(keys)
+        w.mark_escaped_values(values)
         w.frames.pop()
+        w.loop_depth -= 1
         site = calls.new_container(w, node, "dict")
-        calls.dict_write(w, site, None, keys, values, node)
+        calls.init_dict_site(w, site, keymap_from_unknown(values), keys)
+        calls.hash_keys(w, (site,), keys, node)
         return frozenset({site})
     element = w.ev(node.elt)
+    w.write_closure_exit(w.frame)
+    w.mark_escaped_values(element)
     w.frames.pop()
+    w.loop_depth -= 1
     if isinstance(node, ast.GeneratorExp):
         return frozenset({SeqT(element)})
     site = calls.new_container(w, node, "set" if isinstance(node, ast.SetComp) else "list")
-    calls.add_elements(w, site, element, node)
+    calls.add_elements(w, site, element, node, mark_non_empty=True)
     return frozenset({site})
 
 
 def _lambda(w: Walker, node: ast.AST, callee: bool) -> Values:
+    """lambda 默认值在定义点求值，函数体作为独立单元在真实调用点或逃逸出口求解。"""
     assert isinstance(node, ast.Lambda)
     function = w.program.functions[id(node)]
     calls.write_defaults(w, function)
-    frame = Frame(function.scope, function.qual, function=None)
-    for name in param_names(function):
-        frame.names[name] = w.solver.read(param_key(function.qual, name))
-    w.frames.append(frame)
-    result = w.ev(node.body)
-    w.frames.pop()
-    w.solver.write(return_key(function.qual), result)
     return frozenset({Func(function.qual)})
 
 
@@ -293,8 +357,12 @@ def _named_expr(w: Walker, node: ast.AST, callee: bool) -> Values:
     assert isinstance(node, ast.NamedExpr)
     values = w.ev(node.value)
     w.parents.append(node.target)
-    w.bind_name(node.target.id, values, node.target)
+    w.bind_name(node.target.id, values, node.target, param_aliases=w.expr_param_aliases(node.value))
+    w.propagate_sync_slots(node.target, w.expr_sync_slots(node.value))
     w.parents.pop()
+    w.record_except_point()
+    if w.with_raise_acc_stack:
+        w.flush_may_raise_snapshot()
     return values
 
 
@@ -307,18 +375,21 @@ def _yield(w: Walker, node: ast.AST, callee: bool) -> Values:
     assert isinstance(node, (ast.Yield, ast.YieldFrom))
     if node.value is not None:
         values = w.ev(node.value)
+        calls.publish_dict_sites(w, values)
+        w.mark_escaped_values(values)
         w.yields.append(w.iterate(values, node) if isinstance(node, ast.YieldFrom) else values)
+    w.write_closure_exit()
     return EMPTY
 
 
 def _starred(w: Walker, node: ast.AST, callee: bool) -> Values:
-    """调用实参里的 ``*x``：展开成 x 的各个元素，取值就是元素（落到哪些形参由 ``binder`` 决定）。"""
     assert isinstance(node, ast.Starred)
     return w.iterate(w.ev(node.value), node)
 
 
 def _constant(w: Walker, node: ast.AST, callee: bool) -> Values:
-    return EMPTY
+    assert isinstance(node, ast.Constant)
+    return frozenset({NONE_VAL}) if node.value is None else EMPTY
 
 
 EXPRESSIONS: Dict[type, Handler] = {

@@ -113,7 +113,6 @@ def capture_plan_chassis_facts(
 ) -> DashboardFacts:
     """Read time-independent plan chassis facts inside a caller-owned SQLite read snapshot."""
     return DashboardFacts(conn, _CHASSIS_EPOCH, delivery_cache=delivery_cache).load(
-        include_candidates=False,
         include_execution=False,
         include_downtime_revisions=True,
         include_planned_basis=True,

@@ -46,7 +46,7 @@ import json
 from collections import Counter, defaultdict
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Tuple
 
-from tools.dead_code_usage.binder import Binding
+from tools.dead_code_usage.binder import ArgOrigin, ArgSource, Binding
 from tools.dead_code_usage.model import CALL, DELETE, LOAD, STORE, CodeRoles, Reference, rel_join
 from tools.dead_code_usage.reference_index import FunctionDefinition, ReferenceIndex, build_reference_index
 from tools.long_gate_paths import resolve_repo_root
@@ -162,13 +162,26 @@ def _literal(node: ast.expr) -> Value:
     return ("literal", repr(ast.literal_eval(node)))
 
 
-def _value(reference: Reference, name: str, default: ast.expr) -> Tuple[Value, Optional[ast.expr]]:
-    """一次可判定调用里形参的有效取值，及显式传入时的实参表达式（没传时为 None）。"""
-    arguments = dict(_binding(reference).arguments)
-    if name not in arguments:
-        return (_literal(default) if _is_literal(default) else ("default",)), None
-    passed = arguments[name]
-    return (_literal(passed) if _is_literal(passed) else ("other",)), passed
+def _value(reference: Reference, name: str, default: ast.expr) -> Tuple[Value, Optional[ArgSource], bool]:
+    """一次可判定调用里形参的有效取值、唯一真实来源（没传或无唯一真实来源时为 None）以及是否显式传参。"""
+    binding = _binding(reference)
+    if name == binding.receiver:
+        return ("other",), None, True
+    if name in binding.defaulted:
+        return (_literal(default) if _is_literal(default) else ("default",)), None, False
+    origins: Dict[str, ArgOrigin] = dict(binding.arguments)
+    origin = origins[name]
+    if origin.has_synthetic or not origin.sources:
+        return ("other",), None, True
+    if len(origin.sources) == 1:
+        src = origin.sources[0]
+        return (_literal(src.expr) if _is_literal(src.expr) else ("other",)), src, True
+    # 多个真实来源时，仅当全部为字面量且求值完全一致才视为同一恒定值。
+    if all(_is_literal(src.expr) for src in origin.sources):
+        vals = {_literal(src.expr) for src in origin.sources}
+        if len(vals) == 1:
+            return next(iter(vals)), origin.sources[0], True
+    return ("other",), None, True
 
 
 def _name_of(qual: str) -> Tuple[str, bool]:
@@ -207,11 +220,11 @@ def _parameter_finding(
 ) -> Optional[Dict[str, Any]]:
     default = definition.signature.defaults[name]
     values = [_value(reference, name, default) for reference in calls]
-    keys = {value for value, _passed in values}
+    keys = {value for value, _src, _passed in values}
     if len(keys) != 1 or ("other",) in keys:
         return None
     (constant,) = keys
-    omitted = sum(1 for _value_key, passed in values if passed is None)
+    omitted = sum(1 for _value_key, _src, passed in values if not passed)
     source = "default" if omitted == len(values) else "literal" if omitted == 0 else "default_and_literal"
     default_text = sources.text(definition.rel, default)
     return {
@@ -237,10 +250,15 @@ def _test_deviations(
         if reference.kind != CALL or not _binding(reference).decidable:
             found.append({"site": _site(reference), "value": f"不可判定的引用（{reference.kind}）"})
             continue
-        value, passed = _value(reference, name, default)
+        value, src, passed = _value(reference, name, default)
         if value == constant:
             continue
-        shown = "没传（用默认值）" if passed is None else f"传 {sources.text(reference.source_rel, passed)}"
+        if not passed:
+            shown = "没传（用默认值）"
+        elif src is None:
+            shown = f"不可判定的引用（{reference.kind}）"
+        else:
+            shown = f"传 {sources.text(src.rel, src.expr)}"
         found.append({"site": _site(reference), "value": shown})
     return found
 

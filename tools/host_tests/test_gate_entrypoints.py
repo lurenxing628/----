@@ -5,6 +5,9 @@ from __future__ import annotations
 import subprocess
 import sys
 from pathlib import Path
+from typing import Tuple
+
+import pytest
 
 from scripts import run_daily_quality_gate as daily_gate
 from scripts import run_quality_gate as full_gate
@@ -27,10 +30,36 @@ from tools.quality_gate_shared import (
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_regression_groups_cover_product_sources_and_required_tests():
+def test_regression_groups_reject_uncovered_product_sources(tmp_path):
     from tools.test_registry import validate_test_registry
+    from tools.test_registry_data import RegistryGroup
 
-    validate_test_registry(str(REPO_ROOT))
+    covered = tmp_path / "core" / "covered.py"
+    covered.parent.mkdir(parents=True)
+    covered.write_text("VALUE = 1\n", encoding="utf-8")
+    target = tmp_path / "tests" / "test_core.py"
+    target_rel = target.relative_to(tmp_path).as_posix()
+    covered_rel = covered.relative_to(tmp_path).as_posix()
+    groups: Tuple[RegistryGroup, ...] = (
+        {
+            "group_id": "core_only",
+            "label": "Core only",
+            "target_paths": (target_rel,),
+            "input_file_scopes": (covered_rel,),
+            "config_file_scopes": (),
+            "tool_file_scopes": (),
+            "dependency_file_scopes": (),
+            "env_keys": (),
+        },
+    )
+    required = (target_rel,)
+    assert validate_test_registry(str(tmp_path), required_paths=required, groups=groups)["uncovered_sources"] == []
+
+    orphan = tmp_path / "core" / "uncovered_module.py"
+    orphan.write_text("VALUE = 2\n", encoding="utf-8")
+    orphan_rel = orphan.relative_to(tmp_path).as_posix()
+    with pytest.raises(ValueError, match=f"uncovered_sources={orphan_rel}"):
+        validate_test_registry(str(tmp_path), required_paths=required, groups=groups)
 
 
 def test_daily_scanner_specs_exclude_slow_dead_code_and_import_cycle_scans():
@@ -94,6 +123,7 @@ def test_daily_format_scope_and_production_build():
         "biome.json",
         "scripts/workbench/package.json",
         "frontend/workbench/app/ReportWorkspace.jsx",
+        "frontend/workbench/app/styles/34-run.css",
         "static/workbench/app/main.js",
     ):
         scope = scope_mod.plan_daily_gate_scope(
@@ -101,9 +131,11 @@ def test_daily_format_scope_and_production_build():
         )
         assert "tests/workbench/test_pure_js_contracts.py" in scope.impact_plan.target_paths
         if source.startswith("frontend/"):
-            command = dict(daily_gate.build_fast_static_commands(scope, specs))["source_format"]
+            commands = dict(daily_gate.build_fast_static_commands(scope, specs))
+            command = commands["source_format"]
             assert "check-format" in command
             assert command[-1] == source
+            assert "over_defense" in commands
 
 
 def test_daily_gate_commands_use_parallel_fast_static_xdist_and_daily_go_mode():

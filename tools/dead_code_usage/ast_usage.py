@@ -1,10 +1,10 @@
-"""死代码扫描用的使用证据：公开引用索引里指向调用图函数的引用，去掉函数对自身的引用（递归）。"""
+"""死代码扫描用的使用证据：公开引用索引里指向候选强连通分量的环外函数类引用（排除模块变量 LOAD/STORE/DELETE）。"""
 
 from __future__ import annotations
 
-from typing import Dict, List, Sequence
+from typing import Dict, FrozenSet, List, Sequence
 
-from .model import CodeRoles, FunctionRecord, UsageEvidence
+from .model import FUNCTION_KINDS, CodeRoles, FunctionRecord, UsageEvidence, is_external_to_group
 from .reference_index import build_reference_index
 
 
@@ -14,21 +14,26 @@ def collect_ast_usage(
     rels: Sequence[str],
     roles: CodeRoles,
     *,
-    candidates: Sequence[str],
+    candidate_groups: Sequence[FrozenSet[str]],
 ) -> Dict[str, List[UsageEvidence]]:
-    """解析 rels 列出的文件（仓库相对路径，由调用方按路径角色给出），只为候选函数收集判定孤岛所需的证据。
-
-    证据的 source_rel 是引用所在文件，origin 是给出它的代码角色（见 ``Reference.origin``），调用方按 origin 分栏。
-    """
-    index = build_reference_index(repo_root, records, rels, roles, candidates=frozenset(candidates))
+    """解析 rels 列出的文件，只为候选强连通分量收集环外函数类使用证据。"""
+    group_of = {qual: group for group in candidate_groups for qual in group}
+    index = build_reference_index(repo_root, records, rels, roles, candidate_groups=candidate_groups)
     evidence: Dict[str, List[UsageEvidence]] = {}
     for target, references in index.references.items():
+        group = group_of[target]
         items = [
             UsageEvidence(
-                target, reference.source_rel, reference.line, reference.kind, reference.source_qual, reference.origin
+                target=target,
+                source_rel=reference.source_rel,
+                line=reference.line,
+                kind=reference.kind,
+                detail=reference.source_qual,
+                origin=reference.origin,
+                source_qual=reference.source_qual,
             )
             for reference in references
-            if reference.source_qual != target
+            if reference.kind in FUNCTION_KINDS and is_external_to_group(reference.source_qual, group)
         ]
         if items:
             evidence[target] = items

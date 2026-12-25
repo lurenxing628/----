@@ -5,14 +5,14 @@ from __future__ import annotations
 import ast
 import os
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
 from .binder import Binding
 
 # 函数引用的种类。
 CALL = "call"  # 已解析的调用（含库调用赋给外部属性的值，合成在赋值处），附实参绑定
 CONSTRUCTOR = "constructor"  # 构造类实例时调用到的 __init__ / __new__
-REFERENCE = "reference"  # 非调用引用：函数或绑定方法作为值被取走（逃逸）
+REFERENCE = "reference"  # 非调用引用：函数或绑定方法作为值被读取（是否逃逸由真实消费边界判定）
 PROPERTY = "property"  # 属性读取或赋值命中 property 的 getter / setter
 PROTOCOL = "protocol"  # 运算、内置函数或外部 API 隐式调用的协议成员
 DECORATOR = "decorator"  # 函数交给会改写它的装饰器（外部注册、仓库装饰器）
@@ -21,6 +21,7 @@ CALLBACK = "callback"  # 外部基类会回调的确切方法
 LOAD = "load"
 STORE = "store"
 DELETE = "delete"
+FUNCTION_KINDS = frozenset({CALL, CONSTRUCTOR, REFERENCE, PROPERTY, PROTOCOL, DECORATOR, CALLBACK})
 
 
 @dataclass(frozen=True)
@@ -44,7 +45,7 @@ class FunctionRecord:
 
 @dataclass(frozen=True)
 class UsageEvidence:
-    """一条使用证据；origin 的含义同 ``Reference.origin``。"""
+    """一条使用证据；origin 的含义同 ``Reference.origin``，source_qual 为调用方函数限定名（顶层记 ``<module>``）。"""
 
     target: str
     source_rel: str
@@ -52,6 +53,7 @@ class UsageEvidence:
     kind: str
     detail: str
     origin: str
+    source_qual: str = "<module>"
 
 
 @dataclass(frozen=True)
@@ -115,6 +117,23 @@ def records_from_functions(functions: Dict[str, Dict[str, Any]]) -> Dict[str, Fu
         )
         for qual, info in functions.items()
     }
+
+
+def is_external_to_group(source_qual: str, group: FrozenSet[str]) -> bool:
+    """一条引用是否来自强连通分量 group 之外。"""
+    return source_qual not in group
+
+
+def external_group_evidence(
+    group: FrozenSet[str], evidence_by_target: Mapping[str, Sequence[UsageEvidence]]
+) -> List[UsageEvidence]:
+    """收集强连通分量 group 全部成员收到的环外使用证据。"""
+    return [
+        item
+        for qual in group
+        for item in evidence_by_target.get(qual, ())
+        if is_external_to_group(item.source_qual, group)
+    ]
 
 
 def rel_join(root: str, rel: str) -> str:

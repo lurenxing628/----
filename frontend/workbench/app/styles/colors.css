@@ -11,7 +11,7 @@
   /* ---- Brand / action ---- */
   --ui-primary: #2563eb;
   --ui-primary-hover: #1d4ed8;
-  --ui-primary-soft: #eff6ff;   /* tint: active nav, result highlight */
+  --ui-primary-soft: #eff6ff; /* tint: active nav, result highlight */
 
   --ui-rule: #c2cfdd;
   --ui-hairline: #dae2ec;
@@ -28,15 +28,15 @@
   --ui-warning: #d97706;
 
   /* ---- Surfaces & ink ---- */
-  --ui-bg: #f1f5f9;          /* app canvas */
-  --ui-card-bg: #ffffff;     /* cards, panels */
-  --ui-text: #263548;        /* primary ink */
-  --ui-muted: #586980;       /* secondary copy */
-  --ui-border: var(--ui-hairline);      /* hairline */
+  --ui-bg: #f1f5f9; /* app canvas */
+  --ui-card-bg: #ffffff; /* cards, panels */
+  --ui-text: #263548; /* primary ink */
+  --ui-muted: #586980; /* secondary copy */
+  --ui-border: var(--ui-hairline); /* hairline */
 
   --ui-surface: var(--ui-card-bg);
-  --ui-surface-muted: #f8fafc;   /* table head, sub-cards, insets */
-  --ui-surface-soft: #f1f5f9;    /* row hover, soft fills */
+  --ui-surface-muted: #f8fafc; /* table head, sub-cards, insets */
+  --ui-surface-soft: #f1f5f9; /* row hover, soft fills */
   --ui-surface-raised: #ffffff;
 
   --ui-text-strong: #172033;
@@ -52,31 +52,53 @@
      on THREE channels at once (fill + badge + dot) so it stays
      colour-blind-safe. notice = info-blue; ok = success-green.
      ============================================================ */
-  --ui-neutral-bg: #f8fafc; --ui-neutral-border: var(--ui-border);
-  --ui-neutral-text: var(--ui-text); --ui-neutral-muted: var(--ui-muted);
+  --ui-neutral-bg: #f8fafc;
+  --ui-neutral-border: var(--ui-border);
+  --ui-neutral-text: var(--ui-text);
+  --ui-neutral-muted: var(--ui-muted);
 
-  --ui-info-bg: #eff6ff;    --ui-info-border: #bfdbfe;    --ui-info-text: #1d4ed8;    --ui-info-muted: #475569;
-  --ui-success-bg: #f0fdf4; --ui-success-border: #bbf7d0; --ui-success-text: #15803d; --ui-success-muted: #166534;
-  --ui-warning-bg: #fffbeb; --ui-warning-border: #fde68a; --ui-warning-text: #b45309; --ui-warning-muted: #92400e;
-  --ui-danger-bg: #fef2f2;  --ui-danger-border: #fecaca;  --ui-danger-text: #b91c1c;  --ui-danger-muted: #991b1b;
+  --ui-info-bg: #eff6ff;
+  --ui-info-border: #bfdbfe;
+  --ui-info-text: #1d4ed8;
+  --ui-info-muted: #475569;
+  --ui-success-bg: #f0fdf4;
+  --ui-success-border: #bbf7d0;
+  --ui-success-text: #15803d;
+  --ui-success-muted: #166534;
+  --ui-warning-bg: #fffbeb;
+  --ui-warning-border: #fde68a;
+  --ui-warning-text: #b45309;
+  --ui-warning-muted: #92400e;
+  --ui-danger-bg: #fef2f2;
+  --ui-danger-border: #fecaca;
+  --ui-danger-text: #b91c1c;
+  --ui-danger-muted: #991b1b;
 
   /* ---- Table tokens ---- */
-  --ui-table-cell-py: 10px; --ui-table-cell-px: 12px;
-  --ui-table-head-bg: var(--ui-heading-bg); --ui-table-row-hover-bg: #f1f5f9; --ui-table-row-even-bg: #fcfcfc;
-  --ui-scroll-shadow: rgba(15, 23, 42, 0.10);
+  --ui-table-cell-py: 10px;
+  --ui-table-cell-px: 12px;
+  --ui-table-head-bg: var(--ui-heading-bg);
+  --ui-table-row-hover-bg: #f1f5f9;
+  --ui-table-row-even-bg: #fcfcfc;
+  --ui-scroll-shadow: rgba(15, 23, 42, 0.1);
 
   /* ---- Badge palette (status pills inside tables) ---- */
-  --badge-primary-bg: #dbeafe; --badge-primary-text: #1e40af;
-  --badge-success-bg: #d1fae5; --badge-success-text: #065f46;
-  --badge-warning-bg: #fef3c7; --badge-warning-text: #92400e;
-  --badge-danger-bg: #fee2e2;  --badge-danger-text: #991b1b;
-  --badge-secondary-bg: #f1f5f9; --badge-secondary-text: #475569;
+  --badge-primary-bg: #dbeafe;
+  --badge-primary-text: #1e40af;
+  --badge-success-bg: #d1fae5;
+  --badge-success-text: #065f46;
+  --badge-warning-bg: #fef3c7;
+  --badge-warning-text: #92400e;
+  --badge-danger-bg: #fee2e2;
+  --badge-danger-text: #991b1b;
+  --badge-secondary-bg: #f1f5f9;
+  --badge-secondary-text: #475569;
 
   /* ---- Gantt bar fills (rectangular frappe-gantt bars) ---- */
-  --gantt-normal: #94a3b8;   /* priority-normal  · slate */
-  --gantt-urgent: #f59e0b;   /* priority-urgent  · amber */
+  --gantt-normal: #94a3b8; /* priority-normal  · slate */
+  --gantt-urgent: #f59e0b; /* priority-urgent  · amber */
   --gantt-critical: #ef4444; /* priority-critical / overdue · red */
-  --gantt-holiday: #fee2e2;  /* holiday wash */
+  --gantt-holiday: #fee2e2; /* holiday wash */
   --gantt-nonworking: #fecaca; /* shutdown wash */
 
   /* ============================================================

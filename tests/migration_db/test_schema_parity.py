@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Tuple
 import pytest
 
 from core.infrastructure.backup import admit_backup
-from core.infrastructure.database import ensure_schema, get_connection
+from core.infrastructure.database import get_connection
 from core.infrastructure.migration_state import (
     CURRENT_SCHEMA_VERSION,
     MigrationContractError,
@@ -19,7 +19,8 @@ from core.infrastructure.migration_state import (
 )
 from core.infrastructure.sqlite_integrity import BackupIntegrityError, BackupVersionIncompatibleError
 from tests._support.paths import REPO_ROOT
-from tools.generate_schema_sql import build_baseline_database, generate_schema_text
+from tests._support.sqlite_connection import ensure_schema
+from tools.generate_schema_sql import generate_schema_text, initialize_baseline_connection
 
 SCHEMA_PATH = REPO_ROOT / "schema.sql"
 
@@ -205,10 +206,10 @@ _CURRENT_DATABASE_ADMISSIONS = [
 def test_fresh_schema_matches_ddl_baseline_and_generated_schema_text(tmp_path: Path) -> None:
     assert generate_schema_text() == SCHEMA_PATH.read_text(encoding="utf-8")
     fresh_path = build_fresh_database(tmp_path)
-    baseline_path = build_baseline_database(tmp_path)
     fresh_conn = get_connection(str(fresh_path))
-    baseline_conn = get_connection(str(baseline_path))
+    baseline_conn = get_connection(":memory:")
     try:
+        initialize_baseline_connection(baseline_conn)
         assert _version(fresh_conn) == CURRENT_SCHEMA_VERSION
         assert _version(baseline_conn) == CURRENT_SCHEMA_VERSION
         diffs = diff_structures(snapshot_structure(fresh_conn), snapshot_structure(baseline_conn))
@@ -775,14 +776,14 @@ def test_v54_schema_has_no_v53_float_duration_or_efficiency_columns(tmp_path: Pa
     }
 
 
-def test_schema_contract_checks_schema_version_ddl_and_rejects_unexpected_objects(tmp_path: Path) -> None:
+def test_schema_contract_checks_schema_version_ddl_and_rejects_unexpected_objects() -> None:
     """SchemaVersion 纳入唯一登记核对，且按 (type, name) 反向拒绝任何未声明的多余表、触发器、索引或视图。"""
     from core.infrastructure.schema_registry import schema_contract_issues
     from core.infrastructure.schema_structure import SchemaStructure
 
-    db_path = build_baseline_database(tmp_path)
-    conn = get_connection(str(db_path))
+    conn = get_connection(":memory:")
     try:
+        initialize_baseline_connection(conn)
         assert schema_contract_issues(SchemaStructure(conn)) == []
 
         # 1. 未声明的残留触发器被反向核查拒绝

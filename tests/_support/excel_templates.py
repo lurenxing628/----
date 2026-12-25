@@ -1,11 +1,11 @@
 """测试套件共享的 Excel 模板目录——一个目录，多用例复用。
 
-历史上这里要 WARM 预建 11 个交付模板：create_app 启动时会调 ensure_excel_templates，
+历史上这里要 WARM 预建 11 个交付模板：应用启动时会调 ensure_excel_templates，
 每个用例各建一个空目录就等于 COLD 重写 11 个模板（~174ms/次×数百次）。
 
-2026-09 启动期模板生成整套退役后，create_app 只 makedirs 这个目录，不再往里写东西，
+2026-09 启动期模板生成整套退役后，应用启动只 makedirs 这个目录，不再往里写东西，
 所以这里不再预建任何文件，只负责给出一个共享路径并把 APS_EXCEL_TEMPLATE_DIR 指过去。
-需要独立目录的用例（如 test_app_factory_runtime_env_refresh）仍然保留各自私有目录。
+需要独立目录的用例仍然保留各自私有目录。
 
 fail loud：未发布就 point 即 raise——不静默兜底。
 """

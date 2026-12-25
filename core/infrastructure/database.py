@@ -19,7 +19,6 @@ from .schema_probe import user_table_count
 
 __all__ = [
     "get_connection",
-    "ensure_schema",
     "ensure_schema_on_connection",
 ]
 
@@ -90,12 +89,3 @@ def ensure_schema_on_connection(
         # 失败尽最大努力回滚，避免半初始化状态
         _rollback_failed_schema_initialization(conn, init_exc, logger)
         raise
-
-
-def ensure_schema(db_path: str, logger: logging.Logger, schema_path: Optional[str] = None) -> None:
-    """确保数据库表结构存在且符合当前版本契约（规则见 ``ensure_schema_on_connection``）。"""
-    conn = get_connection(db_path)
-    try:
-        ensure_schema_on_connection(conn, logger, schema_path=schema_path)
-    finally:
-        conn.close()

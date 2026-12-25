@@ -1,85 +1,189 @@
 /* Internal scrolling gives every sticky cell one bounded containing block. */
 body.aps-workbench .wb-table-frame {
-  position: relative; isolation: isolate; width: 100%; min-width: 0; max-width: 100%;
-  max-height: max(180px, var(--wb-table-max-height)); overflow: auto; overscroll-behavior: contain;
-  background: var(--ui-card-bg); border-radius: var(--wb-radius-surface);
+  position: relative;
+  isolation: isolate;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  max-height: max(180px, var(--wb-table-max-height));
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--ui-card-bg);
+  border-radius: var(--wb-radius-surface);
 }
 /* 弹窗里的表格框不截断滚轮：表格到底后滚轮要继续滚弹窗正文，否则光标停在表格上时永远够不到底部按钮（AZ modal-scroll 合同）。 */
-body.aps-workbench .modal-b .wb-table-frame { overscroll-behavior: auto; }
-body.aps-workbench .wb-table-frame > table.wb-table {
-  width: 100%; min-width: var(--wb-table-min, 0px); border-spacing: 0;
+body.aps-workbench .modal-b .wb-table-frame {
+  overscroll-behavior: auto;
 }
-body.aps-workbench .wb-table-frame > table.wb-table :is(th,td).wb-col-actions { vertical-align: middle; }
-body.aps-workbench .wb-table-frame:is(:not([data-sticky-actions]),[data-sticky-release]) > table.wb-table :is(th,td).wb-col-actions:not(:first-child) { border-left: 1px solid var(--wb-hairline); }
-body.aps-workbench .wb-table-frame > table.wb-table :is(.wb-th-title,.batch-sort-label,button.lnk,button.linkbtn) { font-size: var(--font-size-3); line-height: 20px; }
-body.aps-workbench .wb-table-frame > table.wb-table td :is(.muted,summary,.pill) { font-size: var(--font-size-2); line-height: 18px; }
+body.aps-workbench .wb-table-frame > table.wb-table {
+  width: 100%;
+  min-width: var(--wb-table-min, 0px);
+  border-spacing: 0;
+}
+body.aps-workbench .wb-table-frame > table.wb-table :is(th, td).wb-col-actions {
+  vertical-align: middle;
+}
+body.aps-workbench
+  .wb-table-frame:is(:not([data-sticky-actions]), [data-sticky-release])
+  > table.wb-table
+  :is(th, td).wb-col-actions:not(:first-child) {
+  border-left: 1px solid var(--wb-hairline);
+}
+body.aps-workbench .wb-table-frame > table.wb-table :is(.wb-th-title, .batch-sort-label, button.lnk, button.linkbtn) {
+  font-size: var(--font-size-3);
+  line-height: 20px;
+}
+body.aps-workbench .wb-table-frame > table.wb-table td :is(.muted, summary, .pill) {
+  font-size: var(--font-size-2);
+  line-height: 18px;
+}
 /* Editing columns need visible boundaries between independently entered values. */
-body.aps-workbench table.wb-table--editable :is(th,td) + :is(th,td) { border-left: 1px solid var(--ui-border); }
-body.aps-workbench table.wb-table--editable td :is(input:not([type="checkbox"]),select) { --wb-field-height: var(--wb-control-edit-height); width: 100%; }
+body.aps-workbench table.wb-table--editable :is(th, td) + :is(th, td) {
+  border-left: 1px solid var(--ui-border);
+}
+body.aps-workbench table.wb-table--editable td :is(input:not([type="checkbox"]), select) {
+  --wb-field-height: var(--wb-control-edit-height);
+  width: 100%;
+}
 body.aps-workbench .wb-table-frame[data-sticky-head] > table.wb-table thead th {
-  position: sticky; top: 0; z-index: var(--wb-z-sticky);
+  position: sticky;
+  top: 0;
+  z-index: var(--wb-z-sticky);
 }
 /* 固定列：data-sticky-actions 表框里键列（.wb-col-key，可以有多道）贴左、操作列（.wb-col-actions）贴右。
    WorkbenchScrollShadows 在固定列把中间业务列挤到不够读时写 data-sticky-release："right" 释放操作列，"both" 连键列一起释放
    （右侧详情抽屉 .wb-detail 里恒为 "both"）。被释放的列不再贴边、随表格横滚；表头格仍按 data-sticky-head 吸顶。 */
-body.aps-workbench .wb-table-frame[data-sticky-actions]:not([data-sticky-release]) > table.wb-table :is(th,td).wb-col-actions {
-  position: sticky; right: 0; z-index: var(--wb-z-sticky);
-  background: var(--ui-card-bg); box-shadow: var(--wb-row-focus-shadow, 0 0 transparent), -1px 0 0 var(--ui-border);
+body.aps-workbench .wb-table-frame[data-sticky-actions]:not([data-sticky-release])
+  > table.wb-table
+  :is(th, td).wb-col-actions {
+  position: sticky;
+  right: 0;
+  z-index: var(--wb-z-sticky);
+  background: var(--ui-card-bg);
+  box-shadow:
+    var(--wb-row-focus-shadow, 0 0 transparent),
+    -1px 0 0 var(--ui-border);
 }
-body.aps-workbench .wb-table-frame[data-sticky-actions]:not([data-sticky-release="both"]) > table.wb-table :is(th,td).wb-col-key {
-  position: sticky; left: 0; z-index: var(--wb-z-sticky);
-  background: var(--ui-card-bg); box-shadow: var(--wb-row-focus-shadow, 0 0 transparent), 1px 0 0 var(--ui-border);
+body.aps-workbench
+  .wb-table-frame[data-sticky-actions]:not([data-sticky-release="both"])
+  > table.wb-table
+  :is(th, td).wb-col-key {
+  position: sticky;
+  left: 0;
+  z-index: var(--wb-z-sticky);
+  background: var(--ui-card-bg);
+  box-shadow:
+    var(--wb-row-focus-shadow, 0 0 transparent),
+    1px 0 0 var(--ui-border);
 }
 /* WorkbenchScrollShadows 写溢出标记：仍贴边的固定列下面压着内容时，阴影画在固定列内缘；没有贴边固定列的一侧画在表框内侧（下方 @media screen）。 */
-body.aps-workbench .wb-table-frame[data-sticky-actions]:not([data-sticky-release])[data-overflow-right] > table.wb-table :is(th,td).wb-col-actions {
-  box-shadow: var(--wb-row-focus-shadow, 0 0 transparent), -1px 0 0 var(--ui-border), var(--wb-scroll-shadow-right);
+body.aps-workbench .wb-table-frame[data-sticky-actions]:not([data-sticky-release])[data-overflow-right]
+  > table.wb-table
+  :is(th, td).wb-col-actions {
+  box-shadow:
+    var(--wb-row-focus-shadow, 0 0 transparent),
+    -1px 0 0 var(--ui-border),
+    var(--wb-scroll-shadow-right);
 }
-body.aps-workbench .wb-table-frame[data-sticky-actions]:not([data-sticky-release="both"])[data-overflow-left] > table.wb-table :is(th,td).wb-col-key {
-  box-shadow: var(--wb-row-focus-shadow, 0 0 transparent), 1px 0 0 var(--ui-border), var(--wb-scroll-shadow-left);
+body.aps-workbench
+  .wb-table-frame[data-sticky-actions]:not([data-sticky-release="both"])[data-overflow-left]
+  > table.wb-table
+  :is(th, td).wb-col-key {
+  box-shadow:
+    var(--wb-row-focus-shadow, 0 0 transparent),
+    1px 0 0 var(--ui-border),
+    var(--wb-scroll-shadow-left);
 }
 @media screen {
-  body.aps-workbench .wb-table-frame:is(:not([data-sticky-actions]),[data-sticky-release])[data-overflow-right] {
+  body.aps-workbench .wb-table-frame:is(:not([data-sticky-actions]), [data-sticky-release])[data-overflow-right] {
     /* override: workbench-ui.css .wb-table-frame box-shadow:none!important; 右侧没有贴边操作列（普通横滚框或操作列已释放）且仍有溢出内容时提供内侧边缘阴影。 */
     box-shadow: inset var(--wb-scroll-shadow-right) !important;
   }
-  body.aps-workbench .wb-table-frame:is(:not([data-sticky-actions]),[data-sticky-release="both"])[data-overflow-left] {
+  body.aps-workbench .wb-table-frame:is(:not([data-sticky-actions]), [data-sticky-release="both"])[data-overflow-left] {
     /* override: workbench-ui.css .wb-table-frame box-shadow:none!important; 左侧没有贴边键列（普通横滚框或键列已释放）且仍有溢出内容时提供内侧边缘阴影。 */
     box-shadow: inset var(--wb-scroll-shadow-left) !important;
   }
-  body.aps-workbench .wb-table-frame:is(:not([data-sticky-actions]),[data-sticky-release="both"])[data-overflow-left][data-overflow-right] {
+  body.aps-workbench
+    .wb-table-frame:is(
+      :not([data-sticky-actions]),
+      [data-sticky-release="both"]
+    )[data-overflow-left][data-overflow-right] {
     /* override: workbench-ui.css .wb-table-frame box-shadow:none!important; 左右两侧都没有贴边固定列且同时溢出时合并显示双侧内阴影。 */
-    box-shadow: inset var(--wb-scroll-shadow-left), inset var(--wb-scroll-shadow-right) !important;
+    box-shadow:
+      inset var(--wb-scroll-shadow-left),
+      inset var(--wb-scroll-shadow-right) !important;
   }
-  body.aps-workbench .wb-table-frame:is(:not([data-sticky-actions]),[data-sticky-release="both"])[data-overflow-left] > table.wb-table,
-  body.aps-workbench .wb-table-frame:is(:not([data-sticky-actions]),[data-sticky-release])[data-overflow-right] > table.wb-table,
-  body.aps-workbench .wb-table-frame:is(:not([data-sticky-actions]),[data-sticky-release="both"])[data-overflow-left] > table.wb-table > tbody > tr:not(:hover):not(:focus-within):not([aria-selected="true"]):not([aria-current="true"]):not([data-selected="true"]):not(.selected):not(.is-selected),
-  body.aps-workbench .wb-table-frame:is(:not([data-sticky-actions]),[data-sticky-release])[data-overflow-right] > table.wb-table > tbody > tr:not(:hover):not(:focus-within):not([aria-selected="true"]):not([aria-current="true"]):not([data-selected="true"]):not(.selected):not(.is-selected) {
+  body.aps-workbench
+    .wb-table-frame:is(:not([data-sticky-actions]), [data-sticky-release="both"])[data-overflow-left]
+    > table.wb-table,
+  body.aps-workbench
+    .wb-table-frame:is(:not([data-sticky-actions]), [data-sticky-release])[data-overflow-right]
+    > table.wb-table,
+  body.aps-workbench
+    .wb-table-frame:is(:not([data-sticky-actions]), [data-sticky-release="both"])[data-overflow-left]
+    > table.wb-table
+    > tbody
+    > tr:not(:hover):not(:focus-within):not([aria-selected="true"]):not([aria-current="true"]):not(
+      [data-selected="true"]
+    ):not(.selected):not(.is-selected),
+  body.aps-workbench
+    .wb-table-frame:is(:not([data-sticky-actions]), [data-sticky-release])[data-overflow-right]
+    > table.wb-table
+    > tbody
+    > tr:not(:hover):not(:focus-within):not([aria-selected="true"]):not([aria-current="true"]):not(
+      [data-selected="true"]
+    ):not(.selected):not(.is-selected) {
     /* override: workbench-ui.css table.wb-table / tbody tr background!important; 表框画内侧边缘阴影时让静止行（未悬停、未行内聚焦、未选中）透出阴影。 */
     background: transparent !important;
   }
 }
 /* CJK header labels break only at spaces or slashes, never inside a word. */
-body.aps-workbench table thead th { word-break: keep-all; }
+body.aps-workbench table thead th {
+  word-break: keep-all;
+}
 /* Sortable header labels read as headers, not as links. */
-body.aps-workbench table thead button.linkbtn { color: inherit; }
+body.aps-workbench table thead button.linkbtn {
+  color: inherit;
+}
 /* A stacking context on the header keeps corner cells above scrolling body cells. */
 body.aps-workbench .wb-table-frame[data-sticky-head] > table.wb-table thead {
-  position: relative; z-index: var(--wb-z-dropdown);
-}
-body.aps-workbench .wb-table-frame[data-sticky-head][data-sticky-actions] > table.wb-table thead th:is(.wb-col-key,.wb-col-actions) {
+  position: relative;
   z-index: var(--wb-z-dropdown);
 }
-body.aps-workbench .wb-table-frame .wb-col-actions { white-space: nowrap; }
+body.aps-workbench
+  .wb-table-frame[data-sticky-head][data-sticky-actions]
+  > table.wb-table
+  thead
+  th:is(.wb-col-key, .wb-col-actions) {
+  z-index: var(--wb-z-dropdown);
+}
+body.aps-workbench .wb-table-frame .wb-col-actions {
+  white-space: nowrap;
+}
 /* 固定列自带不透明底色（盖住横滚经过的内容），状态底色跟随所在行（行底色见 20-controls.css）：未选中行悬停或行内聚焦用行悬停底色，
    已选中行（下一条，同优先级排在后面）无论静止、悬停还是行内聚焦都保持选中底色。两条都要压过上面贴边固定列的卡片底色。 */
-body.aps-workbench .wb-table-frame[data-sticky-actions] > table.wb-table > tbody > tr:is(:hover,:focus-within) > :is(.wb-col-key,.wb-col-actions) {
+body.aps-workbench .wb-table-frame[data-sticky-actions]
+  > table.wb-table
+  > tbody
+  > tr:is(:hover, :focus-within)
+  > :is(.wb-col-key, .wb-col-actions) {
   background: var(--ui-table-row-hover-bg);
 }
-body.aps-workbench .wb-table-frame[data-sticky-actions] > table.wb-table > tbody > tr:is([aria-selected="true"],[aria-current="true"],[data-selected="true"],.selected,.is-selected) > :is(.wb-col-key,.wb-col-actions) {
+body.aps-workbench
+  .wb-table-frame[data-sticky-actions]
+  > table.wb-table
+  > tbody
+  > tr:is([aria-selected="true"], [aria-current="true"], [data-selected="true"], .selected, .is-selected)
+  > :is(.wb-col-key, .wb-col-actions) {
   background: var(--ui-info-bg);
 }
 /* 行内焦点离开后保留选中标记。固定列沿用同一个阴影变量，滚动阴影仍能叠加。 */
-body.aps-workbench .wb-table-frame tbody tr:is([aria-selected="true"],[aria-current="true"],[data-selected="true"],.selected,.is-selected):not(:focus-within) > td:first-child {
+body.aps-workbench .wb-table-frame
+  tbody
+  tr:is([aria-selected="true"], [aria-current="true"], [data-selected="true"], .selected, .is-selected):not(
+    :focus-within
+  )
+  > td:first-child {
   --wb-row-focus-shadow: inset 2px 0 0 var(--ui-choice-icon);
   box-shadow: var(--wb-row-focus-shadow);
 }
@@ -92,36 +196,113 @@ body.aps-workbench .wb-table-frame tbody tr:focus-within > td {
   box-shadow: var(--wb-row-focus-shadow);
 }
 body.aps-workbench .wb-table-frame tbody tr:focus-within > td:first-child,
-body.aps-workbench .wb-table-frame[data-overflow-left]:not([data-sticky-release="both"]) tbody tr:focus-within > td.wb-col-key {
-  --wb-row-focus-shadow: inset 2px 0 0 var(--ui-primary), inset 0 2px 0 var(--ui-primary), inset 0 -2px 0 var(--ui-primary);
+body.aps-workbench
+  .wb-table-frame[data-overflow-left]:not([data-sticky-release="both"])
+  tbody
+  tr:focus-within
+  > td.wb-col-key {
+  --wb-row-focus-shadow:
+    inset 2px 0 0 var(--ui-primary), inset 0 2px 0 var(--ui-primary), inset 0 -2px 0 var(--ui-primary);
 }
 body.aps-workbench .wb-table-frame tbody tr:focus-within > td:last-child {
-  --wb-row-focus-shadow: inset -2px 0 0 var(--ui-primary), inset 0 2px 0 var(--ui-primary), inset 0 -2px 0 var(--ui-primary);
+  --wb-row-focus-shadow:
+    inset -2px 0 0 var(--ui-primary), inset 0 2px 0 var(--ui-primary), inset 0 -2px 0 var(--ui-primary);
 }
 body.aps-workbench .wb-table-frame tbody tr:focus-within > td:only-child {
   --wb-row-focus-shadow: inset 0 0 0 2px var(--ui-primary);
 }
-body.aps-workbench .aps-th { position: relative; }
-body.aps-workbench .aps-th-label { overflow: hidden; text-overflow: ellipsis; }
-body.aps-workbench .aps-th-resize { position: absolute; top: 0; right: 0; height: 100%; width: 10px; cursor: col-resize; user-select: none; touch-action: none; z-index: 4; }
-body.aps-workbench .aps-th-resize::after { content: ''; position: absolute; right: 3px; top: 22%; height: 56%; width: 2px; border-radius: 2px; background: transparent; transition: background-color .12s; }
+body.aps-workbench .aps-th {
+  position: relative;
+}
+body.aps-workbench .aps-th-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+body.aps-workbench .aps-th-resize {
+  position: absolute;
+  top: 0;
+  right: 0;
+  height: 100%;
+  width: 10px;
+  cursor: col-resize;
+  user-select: none;
+  touch-action: none;
+  z-index: 4;
+}
+body.aps-workbench .aps-th-resize::after {
+  content: "";
+  position: absolute;
+  right: 3px;
+  top: 22%;
+  height: 56%;
+  width: 2px;
+  border-radius: 2px;
+  background: transparent;
+  transition: background-color 0.12s;
+}
 body.aps-workbench .aps-th-resize:hover::after,
-body.aps-workbench .aps-th-resize.dragging::after { background: var(--ui-primary); }
+body.aps-workbench .aps-th-resize.dragging::after {
+  background: var(--ui-primary);
+}
 body.aps-workbench .wb-visually-hidden {
-  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
-  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
-body.aps-workbench .wb-ref { min-width: 0; max-width: 100%; font-size: var(--font-size-1); color: var(--ui-info-muted); }
-body.aps-workbench .wb-ref > summary { cursor: pointer; color: var(--ui-text); }
-body.aps-workbench .wb-ref dl { display: grid; gap: var(--space-1); margin: var(--space-2) 0; }
-body.aps-workbench .wb-ref dl > div { display: grid; grid-template-columns: minmax(60px, auto) minmax(0, 1fr); gap: var(--space-3); min-width: 0; }
-body.aps-workbench .wb-ref :is(dt,dd) { min-width: 0; margin: 0; overflow-wrap: anywhere; }
-body.aps-workbench .wb-ref code { white-space: pre-wrap; overflow-wrap: anywhere; }
+body.aps-workbench .wb-ref {
+  min-width: 0;
+  max-width: 100%;
+  font-size: var(--font-size-1);
+  color: var(--ui-info-muted);
+}
+body.aps-workbench .wb-ref > summary {
+  cursor: pointer;
+  color: var(--ui-text);
+}
+body.aps-workbench .wb-ref dl {
+  display: grid;
+  gap: var(--space-1);
+  margin: var(--space-2) 0;
+}
+body.aps-workbench .wb-ref dl > div {
+  display: grid;
+  grid-template-columns: minmax(60px, auto) minmax(0, 1fr);
+  gap: var(--space-3);
+  min-width: 0;
+}
+body.aps-workbench .wb-ref :is(dt, dd) {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+body.aps-workbench .wb-ref code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 body.aps-workbench .wb-error {
-  padding: 10px var(--space-3); border: 1px solid var(--ui-danger-border); border-left: 3px solid var(--wb-sev-danger);
-  background: var(--wb-sev-danger-bg); color: var(--wb-sev-danger-text); border-radius: var(--wb-radius-control); overflow-wrap: anywhere;
+  padding: 10px var(--space-3);
+  border: 1px solid var(--ui-danger-border);
+  border-left: 3px solid var(--wb-sev-danger);
+  background: var(--wb-sev-danger-bg);
+  color: var(--wb-sev-danger-text);
+  border-radius: var(--wb-radius-control);
+  overflow-wrap: anywhere;
 }
-body.aps-workbench .wb-error p { margin: 0; overflow-wrap: anywhere; }
+body.aps-workbench .wb-error p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
 /* 深色下原型遮罩 rgb(15 23 42 / .45) 与页面底色同色等于没变暗；--wb-modal-backdrop-dim 只在深色块给值，把弹窗后面的画面压暗，弹窗本体不受影响。 */
-body.aps-workbench .plana .modal-bg { z-index: var(--wb-z-modal); backdrop-filter: var(--wb-modal-backdrop-dim); }
-body.aps-workbench .wb-guard-host > .modal-bg { z-index: var(--wb-z-popup); }
+body.aps-workbench .plana .modal-bg {
+  z-index: var(--wb-z-modal);
+  backdrop-filter: var(--wb-modal-backdrop-dim);
+}
+body.aps-workbench .wb-guard-host > .modal-bg {
+  z-index: var(--wb-z-popup);
+}

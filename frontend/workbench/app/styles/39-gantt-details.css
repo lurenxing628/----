@@ -1,183 +1,202 @@
 /* Formal and candidate Gantt details share one collapsible layout. */
 body.aps-workbench .wb-gantt-detail-layout {
   /* 甘特布局两栏间距改用 --space-3（与它同元素的 .plan-main 也按 --wb-detail-gap 取间距）；shared/ui/detail-stack.js 按容器实际 column-gap 计算并排预算。 */
-  --wb-detail-gap:var(--space-3);
-  display:grid;
-  grid-template-columns:minmax(0,1fr);
-  gap:var(--wb-detail-gap);
-  align-items:start;
+  --wb-detail-gap: var(--space-3);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--wb-detail-gap);
+  align-items: start;
 }
-body.aps-workbench .wb-gantt-detail-layout[data-details-open=true] {
-  grid-template-columns:minmax(0,1fr) var(--wb-detail-w);
+body.aps-workbench .wb-gantt-detail-layout[data-details-open="true"] {
+  grid-template-columns: minmax(0, 1fr) var(--wb-detail-w);
 }
-.wb-gantt-detail-layout .wb-gantt-main-column { min-width:0; }
+.wb-gantt-detail-layout .wb-gantt-main-column {
+  min-width: 0;
+}
 body.aps-workbench .wb-gantt-detail-layout .wb-gantt-detail-panel {
-  position:sticky;
-  top:16px;
-  display:flex;
-  flex-direction:column;
-  min-width:0;
-  min-height:0;
-  max-height:calc(100vh - var(--wb-header-height) - 32px);
-  padding:0;
-  overflow:hidden;
-  border:1px solid var(--ui-border);
-  border-radius:0;
-  background:var(--ui-card-bg);
+  position: sticky;
+  top: 16px;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  max-height: calc(100vh - var(--wb-header-height) - 32px);
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--ui-border);
+  border-radius: 0;
+  background: var(--ui-card-bg);
 }
 .wb-gantt-detail-panel .wb-gantt-detail-header {
-  display:flex;
-  align-items:center;
-  justify-content:space-between;
-  flex:none;
-  gap:var(--space-2);
-  padding:var(--space-2) var(--space-3);
-  border-bottom:1px solid var(--wb-rule);
-  background:var(--ui-surface-muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: none;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--wb-rule);
+  background: var(--ui-surface-muted);
 }
 .wb-gantt-detail-panel .wb-gantt-detail-header h2,
 .wb-gantt-detail-panel .wb-gantt-detail-header h3 {
-  margin:0;
-  font-size:15px;
-  line-height:22px;
-  font-weight:600;
+  margin: 0;
+  font-size: 15px;
+  line-height: 22px;
+  font-weight: 600;
 }
 .wb-gantt-detail-panel .wb-gantt-detail-body {
-  min-height:0;
-  padding:0 var(--space-3) var(--space-3);
-  overflow:auto;
-  overscroll-behavior:contain;
-  overflow-wrap:anywhere;
+  min-height: 0;
+  padding: 0 var(--space-3) var(--space-3);
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
 }
 .wb-gantt-detail-panel .wb-gantt-detail-section {
-  margin:0;
-  padding:0;
-  border:0;
+  margin: 0;
+  padding: 0;
+  border: 0;
 }
-.wb-gantt-detail-panel .wb-gantt-detail-section+.wb-gantt-detail-section {
-  border-top:1px solid var(--ui-border);
+.wb-gantt-detail-panel .wb-gantt-detail-section + .wb-gantt-detail-section {
+  border-top: 1px solid var(--ui-border);
 }
-.wb-gantt-detail-panel .wb-gantt-detail-section>summary {
-  padding:var(--space-3) 0;
-  color:var(--ui-text);
-  font-size:var(--font-size-2);
-  line-height:22px;
-  font-weight:600;
-  cursor:pointer;
+.wb-gantt-detail-panel .wb-gantt-detail-section > summary {
+  padding: var(--space-3) 0;
+  color: var(--ui-text);
+  font-size: var(--font-size-2);
+  line-height: 22px;
+  font-weight: 600;
+  cursor: pointer;
 }
-.wb-gantt-detail-panel .wb-gantt-detail-section-body { padding-bottom:var(--space-3); }
-.wb-gantt-detail-panel .wb-gantt-detail-section-body>:first-child { margin-top:0; }
-.wb-gantt-detail-panel .wb-gantt-detail-section-body>:last-child { margin-bottom:0; }
+.wb-gantt-detail-panel .wb-gantt-detail-section-body {
+  padding-bottom: var(--space-3);
+}
+.wb-gantt-detail-panel .wb-gantt-detail-section-body > :first-child {
+  margin-top: 0;
+}
+.wb-gantt-detail-panel .wb-gantt-detail-section-body > :last-child {
+  margin-bottom: 0;
+}
 .wb-gantt-detail-panel .gantt-route-group {
-  margin:0;
-  padding:0;
-  border:0;
+  margin: 0;
+  padding: 0;
+  border: 0;
 }
-.wb-gantt-detail-panel .gantt-route-group+.gantt-route-group {
-  margin-top:var(--space-2);
-  border-top:1px solid var(--ui-border);
+.wb-gantt-detail-panel .gantt-route-group + .gantt-route-group {
+  margin-top: var(--space-2);
+  border-top: 1px solid var(--ui-border);
 }
 .wb-gantt-detail-panel .gantt-route-group-heading {
-  margin:0;
-  padding:var(--space-2) 0;
-  font-size:var(--font-size-2);
-  line-height:20px;
-  font-weight:500;
-  color:var(--ui-text);
+  margin: 0;
+  padding: var(--space-2) 0;
+  font-size: var(--font-size-2);
+  line-height: 20px;
+  font-weight: 500;
+  color: var(--ui-text);
 }
-.wb-gantt-detail-panel summary.gantt-route-group-heading { cursor:pointer; }
+.wb-gantt-detail-panel summary.gantt-route-group-heading {
+  cursor: pointer;
+}
 .wb-gantt-detail-panel .gantt-route-group-heading small {
-  font-size:var(--font-size-1);
-  color:var(--ui-info-muted);
-  font-weight:400;
+  font-size: var(--font-size-1);
+  color: var(--ui-info-muted);
+  font-weight: 400;
 }
-.wb-gantt-detail-panel summary:focus-visible { outline:2px solid var(--ui-primary);outline-offset:2px; }
+.wb-gantt-detail-panel summary:focus-visible {
+  outline: 2px solid var(--ui-primary);
+  outline-offset: 2px;
+}
 body.aps-workbench .wb-gantt-detail-panel.rc-detail dl {
-  display:block;
-  margin:0;
+  display: block;
+  margin: 0;
 }
-.wb-gantt-detail-panel.rc-detail dl>div {
-  display:grid;
-  grid-template-columns:96px minmax(0,1fr);
-  gap:var(--space-2);
+.wb-gantt-detail-panel.rc-detail dl > div {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr);
+  gap: var(--space-2);
 }
-.wb-gantt-detail-panel.rc-detail dt { color:var(--ui-info-muted); }
-.wb-gantt-detail-panel.rc-detail dd { margin:0; }
+.wb-gantt-detail-panel.rc-detail dt {
+  color: var(--ui-info-muted);
+}
+.wb-gantt-detail-panel.rc-detail dd {
+  margin: 0;
+}
 
 @media screen {
   body.aps-workbench .wb-gantt-detail-layout.wb-gantt-expanded {
-    position:fixed;
-    inset:16px;
-    z-index:var(--wb-z-expanded);
-    align-items:stretch;
-    padding:var(--space-3);
-    border:1px solid var(--ui-border);
-    border-radius:var(--wb-radius-control);
-    background:var(--ui-card-bg);
-    box-shadow:var(--ui-shadow-md);
-    overflow:hidden;
+    position: fixed;
+    inset: 16px;
+    z-index: var(--wb-z-expanded);
+    align-items: stretch;
+    padding: var(--space-3);
+    border: 1px solid var(--ui-border);
+    border-radius: var(--wb-radius-control);
+    background: var(--ui-card-bg);
+    box-shadow: var(--ui-shadow-md);
+    overflow: hidden;
   }
-  body.aps-workbench .wb-gantt-detail-layout.wb-gantt-expanded>.wb-gantt-main-column {
-    display:flex;
-    flex-direction:column;
-    min-width:0;
-    min-height:0;
-    height:100%;
+  body.aps-workbench .wb-gantt-detail-layout.wb-gantt-expanded > .wb-gantt-main-column {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    height: 100%;
   }
-  body.aps-workbench .wb-gantt-detail-layout.wb-gantt-expanded :is(.plan-gantt,.rc-gantt,.tt-gantt) {
-    flex:1;
-    min-height:0;
-    display:flex;
-    flex-direction:column;
+  body.aps-workbench .wb-gantt-detail-layout.wb-gantt-expanded :is(.plan-gantt, .rc-gantt, .tt-gantt) {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
   }
-  body.aps-workbench .wb-gantt-detail-layout.wb-gantt-expanded .plan-gantt>.plan-board-frame {
-    flex:1;
-    min-height:0;
-    display:flex;
-    flex-direction:column;
+  body.aps-workbench .wb-gantt-detail-layout.wb-gantt-expanded .plan-gantt > .plan-board-frame {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
   }
-  body.aps-workbench .wb-gantt-detail-layout.wb-gantt-expanded :is(.plan-board,.rc-scroll,.tt-board) {
-    flex:1;
-    min-height:0;
-    height:auto;
-    max-height:none;
+  body.aps-workbench .wb-gantt-detail-layout.wb-gantt-expanded :is(.plan-board, .rc-scroll, .tt-board) {
+    flex: 1;
+    min-height: 0;
+    height: auto;
+    max-height: none;
   }
-  body.aps-workbench .wb-gantt-detail-layout.wb-gantt-expanded .plan-gantt>:not(.plan-board-frame),
-  body.aps-workbench .wb-gantt-detail-layout.wb-gantt-expanded .plan-gantt .plan-board-frame>:not(.plan-board),
-  body.aps-workbench .wb-gantt-detail-layout.wb-gantt-expanded .rc-gantt>:not(.rc-scroll),
-  body.aps-workbench .wb-gantt-detail-layout.wb-gantt-expanded .tt-gantt>:not(.tt-board) {
-    flex:none;
+  body.aps-workbench .wb-gantt-detail-layout.wb-gantt-expanded .plan-gantt > :not(.plan-board-frame),
+  body.aps-workbench .wb-gantt-detail-layout.wb-gantt-expanded .plan-gantt .plan-board-frame > :not(.plan-board),
+  body.aps-workbench .wb-gantt-detail-layout.wb-gantt-expanded .rc-gantt > :not(.rc-scroll),
+  body.aps-workbench .wb-gantt-detail-layout.wb-gantt-expanded .tt-gantt > :not(.tt-board) {
+    flex: none;
   }
-  body.aps-workbench .wb-gantt-detail-layout.wb-gantt-expanded>aside {
-    position:static;
-    top:auto;
-    height:100%;
-    max-height:100%;
-    min-height:0;
+  body.aps-workbench .wb-gantt-detail-layout.wb-gantt-expanded > aside {
+    position: static;
+    top: auto;
+    height: 100%;
+    max-height: 100%;
+    min-height: 0;
   }
-  body.aps-workbench .wb-gantt-detail-layout.wb-gantt-expanded>.rc-detail:not(.wb-gantt-detail-panel) {
-    overflow:auto;
+  body.aps-workbench .wb-gantt-detail-layout.wb-gantt-expanded > .rc-detail:not(.wb-gantt-detail-panel) {
+    overflow: auto;
   }
-  body.aps-workbench .wb-gantt-detail-layout.wb-gantt-expanded[data-details-open=true][data-detail-stacked=true] {
-    grid-template-rows:minmax(0,1fr) auto;
+  body.aps-workbench .wb-gantt-detail-layout.wb-gantt-expanded[data-details-open="true"][data-detail-stacked="true"] {
+    grid-template-rows: minmax(0, 1fr) auto;
   }
-  body.aps-workbench .wb-gantt-detail-layout.wb-gantt-expanded[data-detail-stacked=true]>aside {
-    height:auto;
-    max-height:min(45vh,360px);
+  body.aps-workbench .wb-gantt-detail-layout.wb-gantt-expanded[data-detail-stacked="true"] > aside {
+    height: auto;
+    max-height: min(45vh, 360px);
   }
 }
 
 /* 容器内容宽不够主区最小可读宽 + 详情宽 + 两栏间距时，data-detail-stacked 由 shared/ui/detail-stack.js 按容器实测写成 true：详情改到甘特下方（展开态的行高与抽屉高度上限见上面 @media screen）。 */
-body.aps-workbench .wb-gantt-detail-layout[data-details-open=true][data-detail-stacked=true] {
-  grid-template-columns:minmax(0,1fr);
+body.aps-workbench .wb-gantt-detail-layout[data-details-open="true"][data-detail-stacked="true"] {
+  grid-template-columns: minmax(0, 1fr);
 }
-body.aps-workbench .wb-gantt-detail-layout[data-detail-stacked=true] .wb-gantt-detail-panel {
-  position:static;
-  max-height:min(55vh,420px);
+body.aps-workbench .wb-gantt-detail-layout[data-detail-stacked="true"] .wb-gantt-detail-panel {
+  position: static;
+  max-height: min(55vh, 420px);
 }
 @media print {
-  body.aps-workbench .wb-gantt-detail-layout[data-details-open=true] {
-    grid-template-columns:minmax(0,1fr);
+  body.aps-workbench .wb-gantt-detail-layout[data-details-open="true"] {
+    grid-template-columns: minmax(0, 1fr);
   }
-  body.aps-workbench .wb-gantt-detail-layout .wb-gantt-detail-panel { display:none; }
+  body.aps-workbench .wb-gantt-detail-layout .wb-gantt-detail-panel {
+    display: none;
+  }
 }

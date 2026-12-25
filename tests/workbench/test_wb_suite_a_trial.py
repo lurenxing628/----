@@ -12,7 +12,6 @@ from typing import Any
 import pytest
 from flask import Flask
 
-from core.infrastructure.database import ensure_schema
 from core.infrastructure.transaction import TransactionManager
 from core.models.duration import HOUR_US
 from core.models.workbench_batch_material import normalize_material_changes
@@ -29,6 +28,7 @@ from core.services.workbench.trial.adoption_history import WorkbenchTrialAdoptio
 from data.repositories.operator_machine_repo import OperatorMachineRepository
 from tests._support.runtime_config_defaults import default_snapshot_values
 from tests._support.solve_host_support import SHARED_SOLVE_HOST
+from tests._support.sqlite_connection import ensure_schema
 from tests.workbench.wb_catalog_support import publish_official_plan
 from tests.workbench.wb_run_support import CANDIDATE_ADOPT_INTENT as INTENT
 from tests.workbench.wb_run_support import JobCase

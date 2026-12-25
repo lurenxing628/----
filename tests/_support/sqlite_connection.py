@@ -1,11 +1,22 @@
 """测试用 SQLite 连接：打开参数（锁等待、连接类）由测试决定，打开后的配置与产品连接走同一条路。"""
 
+import logging
 import sqlite3
 from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Optional
 
+from core.infrastructure.database import ensure_schema_on_connection, get_connection
 from core.infrastructure.sqlite_udf import configure_connection, ensure_sqlite_runtime
+
+
+def ensure_schema(db_path: str, logger: logging.Logger, schema_path: Optional[str] = None) -> None:
+    """按产品连接与结构准入契约初始化或核验测试文件库。"""
+    conn = get_connection(db_path)
+    try:
+        ensure_schema_on_connection(conn, logger, schema_path=schema_path)
+    finally:
+        conn.close()
 
 
 def open_test_connection(target, *, timeout=5.0, factory=sqlite3.Connection):

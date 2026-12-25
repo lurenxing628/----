@@ -1,13 +1,32 @@
 """Atomic receipts, original-intent replay, correction history and dry-run batches."""
 
+import csv
 import sqlite3
+from io import BytesIO, StringIO
 
+import openpyxl
 import pytest
+from flask import Blueprint, Flask
 
+from core.infrastructure.transaction import TransactionManager
+from core.models.workbench_calibration import CalibrationQuery
 from core.models.workbench_command import WorkbenchCommandRejected
-from tests.workbench.wb_catalog_support import all_rows
+from core.services.workbench.calibration.service import WorkbenchCalibrationService, suggestion_detail
+from core.services.workbench.dashboard.execution import actual
+from core.services.workbench.dashboard.facts import DashboardFacts
+from core.services.workbench.dashboard.service import WorkbenchDashboardService
+from data.repositories.workbench_field_query_repo import WorkbenchFieldQueryRepository, summarize_field_matches
+from tests.workbench.wb_catalog_support import LEDGER_END as END
+from tests.workbench.wb_catalog_support import LEDGER_START as START
+from tests.workbench.wb_catalog_support import NOW, all_rows, publish_official_plan
 from tests.workbench.wb_catalog_support import ledger_case as ledger_fixture  # noqa: F401
+from tests.workbench.wb_ledger_support import FieldAPI, calibration, instance_for
+from tests.workbench.wb_ledger_support import create_lineage_copy as create
+from tests.workbench.wb_ledger_support import field_success as success
 from tests.workbench.wb_ledger_support import lineage_case as lineage_fixture  # noqa: F401
+from web.routes.workbench.calibration import register_calibration_routes
+from web.routes.workbench.reports import register_report_routes
+from web.routes.workbench.write_context import admit_write_context, issue_write_context
 
 
 def test_correct_keeps_stable_number_and_every_original_value(ledger_case):
@@ -87,10 +106,6 @@ def test_correction_allows_late_finish_without_downstream_actuals_and_rejects_af
     ledger_case,
 ):
     """本版后建报工在后道零实际报工时更正晚于后道旧计划起点正常放行；后道录有实际开工后，与实际开工相等交接放行、晚于则 409 拦下并附带正式安排。"""
-    from tests.workbench.wb_catalog_support import LEDGER_END as END
-    from tests.workbench.wb_catalog_support import LEDGER_START as START
-    from tests.workbench.wb_catalog_support import publish_official_plan
-
     case = ledger_case
     downstream = case.op("OP2", seq=2)
     publish_official_plan(
@@ -246,17 +261,6 @@ def test_field_report_calibration_and_dashboard_hours_share_exact_totals(
     lineage_case, reports, total, known, unknown, hour_reason
 ):
     """同一道工序的报工经四个出口：0.1+0.2 精确为 0.3；空集与未知工时都不当 0，合计只在全部已知时给出。"""
-    from flask import Blueprint
-
-    from core.services.workbench.dashboard.execution import actual
-    from core.services.workbench.dashboard.service import WorkbenchDashboardService
-    from data.repositories.workbench_field_query_repo import WorkbenchFieldQueryRepository
-    from tests.workbench.wb_catalog_support import NOW
-    from tests.workbench.wb_ledger_support import FieldAPI, calibration
-    from tests.workbench.wb_ledger_support import create_lineage_copy as create
-    from tests.workbench.wb_ledger_support import field_success as success
-    from web.routes.workbench.reports import register_report_routes
-
     case = lineage_case
     op_id = create(case, "HOURS-001")
     case.plan(2, [op_id])
@@ -267,8 +271,6 @@ def test_field_report_calibration_and_dashboard_hours_share_exact_totals(
         )
         assert created["result"] == "committed"
     operation_ref = case.conn.execute("SELECT operation_ref FROM Schedule WHERE task_ref = ?", (task,)).fetchone()[0]
-
-    from data.repositories.workbench_field_query_repo import summarize_field_matches
 
     field_matches = WorkbenchFieldQueryRepository(case.conn).field_page_matches(
         2, {}, finish_bounds_us=None, range_bounds_us=None, archived=False
@@ -293,9 +295,6 @@ def test_field_report_calibration_and_dashboard_hours_share_exact_totals(
         report["unknown_hour_events"],
     ) == (total, known, unknown)
 
-    from core.models.workbench_calibration import CalibrationQuery
-    from core.services.workbench.calibration.service import WorkbenchCalibrationService, suggestion_detail
-
     cal_svc = WorkbenchCalibrationService(case.conn)
     cal_eval = calibration(case)
     with cal_svc.read_snapshot() as cal_scope:
@@ -318,26 +317,14 @@ def test_field_report_calibration_and_dashboard_hours_share_exact_totals(
 
     dashboard = WorkbenchDashboardService(case.conn)
     with dashboard.read_snapshot():
-        sources = dashboard.load(NOW)
-    item = next(row for row in actual(sources.facts)[0] if row["source"]["operation_ref"] == operation_ref)
+        facts = DashboardFacts(case.conn, NOW).load(include_downtime_revisions=False)
+    item = next(row for row in actual(facts)[0] if row["source"]["operation_ref"] == operation_ref)
     assert item["source"]["hours"]["effective_processing_hours"] == total
 
 
 def test_external_reports_without_hours_complete_the_operation_and_count_no_pending_hours_on_any_exit(lineage_case):
     """外协完整只看起止与数量：两次回厂各报一条、不填有效工时，数量达标即完工，台账汇总与读侧四态一致；
     现场汇总、复盘、校准与值班台都只按自制工序算工时，外协不算待补。"""
-    from flask import Blueprint
-
-    from core.infrastructure.transaction import TransactionManager
-    from core.services.workbench.dashboard.execution import actual
-    from core.services.workbench.dashboard.service import WorkbenchDashboardService
-    from data.repositories.workbench_field_query_repo import WorkbenchFieldQueryRepository
-    from tests.workbench.wb_catalog_support import NOW, publish_official_plan
-    from tests.workbench.wb_ledger_support import FieldAPI, calibration, instance_for
-    from tests.workbench.wb_ledger_support import create_lineage_copy as create
-    from tests.workbench.wb_ledger_support import field_success as success
-    from web.routes.workbench.reports import register_report_routes
-
     case = lineage_case
     conn = case.conn
     with TransactionManager(conn).transaction():
@@ -397,7 +384,6 @@ def test_external_reports_without_hours_complete_the_operation_and_count_no_pend
         True,
         "complete",
     )
-    from data.repositories.workbench_field_query_repo import summarize_field_matches
 
     field_matches = WorkbenchFieldQueryRepository(conn).field_page_matches(
         2, {}, finish_bounds_us=None, range_bounds_us=None, archived=False
@@ -426,9 +412,6 @@ def test_external_reports_without_hours_complete_the_operation_and_count_no_pend
     (external_row,) = [row for row in delivery["rows"] if row["operation_ref"] == external_ref]
     assert (external_row["effective_processing_hours"], external_row["unknown_hour_events"]) == (None, 0)
 
-    from core.models.workbench_calibration import CalibrationQuery
-    from core.services.workbench.calibration.service import WorkbenchCalibrationService, suggestion_detail
-
     cal_svc = WorkbenchCalibrationService(conn)
     cal_eval = calibration(case)
     ext_suggestion = next(row for row in cal_eval.rows if row.source == "external")
@@ -448,18 +431,13 @@ def test_external_reports_without_hours_complete_the_operation_and_count_no_pend
 
     dashboard = WorkbenchDashboardService(conn)
     with dashboard.read_snapshot():
-        sources = dashboard.load(NOW)
-    item = next(row for row in actual(sources.facts)[0] if row["source"]["operation_ref"] == external_ref)
+        facts = DashboardFacts(conn, NOW).load(include_downtime_revisions=False)
+    item = next(row for row in actual(facts)[0] if row["source"]["operation_ref"] == external_ref)
     assert item["source"]["hours"]["effective_processing_hours"] is None
 
 
 def test_json_excel_create_with_voided_report_no_rejects_report_voided(ledger_case):
     """M3：JSON create(source='excel') 携带撤销前真实签发写票及同工序已撤销单号时，先于核票稳定返回 409 report_voided。"""
-    from flask import Flask
-
-    from core.models.workbench_command import WorkbenchCommandRejected
-    from web.routes.workbench.write_context import admit_write_context, issue_write_context
-
     case = ledger_case
     task = case.task(1, case.op_id)
     base_values = case.values(1, source="excel", report_no="BG-VOID-JSON-01", remark="初始备注")
@@ -509,12 +487,6 @@ def test_json_excel_create_with_voided_report_no_rejects_report_voided(ledger_ca
 def test_field_summary_hours_follow_selected_state_and_report_applicability_on_current_and_archived_plans(lineage_case):
     """hrs-1 & hrs-2：现场汇总工时指标、已知小计、待补条数与工时适用性同所选状态范围一致（当前版与归档版共用），
     状态按钮计数保持全范围；严格区分空范围、有自制未报工与纯外协；列表与详情任务/有效报工/已撤销报工均交出适用性。"""
-    from core.infrastructure.transaction import TransactionManager
-    from tests.workbench.wb_catalog_support import publish_official_plan
-    from tests.workbench.wb_ledger_support import FieldAPI
-    from tests.workbench.wb_ledger_support import create_lineage_copy as create
-    from tests.workbench.wb_ledger_support import field_success as success
-
     case = lineage_case
     conn = case.conn
     with TransactionManager(conn).transaction():
@@ -757,19 +729,6 @@ def test_report_analytics_and_exports_mark_external_hours_not_applicable_and_dis
 ):
     """hrs-2（复盘）：投影与导出统一按工序来源交出工时适用性；区分空范围、有自制未报工与纯外协；
     交付与逐次报工两专题的 CSV/XLSX（含摘要与完整更正历史）外协工时均写“不适用”。"""
-    import csv
-    from io import BytesIO, StringIO
-
-    import openpyxl
-    from flask import Blueprint
-
-    from core.infrastructure.transaction import TransactionManager
-    from tests.workbench.wb_catalog_support import publish_official_plan
-    from tests.workbench.wb_ledger_support import FieldAPI, instance_for
-    from tests.workbench.wb_ledger_support import create_lineage_copy as create
-    from tests.workbench.wb_ledger_support import field_success as success
-    from web.routes.workbench.reports import register_report_routes
-
     case = lineage_case
     conn = case.conn
     with TransactionManager(conn).transaction():
@@ -947,17 +906,6 @@ def test_report_analytics_and_exports_mark_external_hours_not_applicable_and_dis
 def test_calibration_detail_and_dashboard_execution_expose_external_hours_applicability(lineage_case):
     """hrs-2（校准 & 值班台）：校准样本按实例真实来源交出 processing_hours_applicable（不从模板倒推未关联样本），
     其下每条报工同步带出；值班台外协晚完工 2 小时保留晚完工偏差并以 basis=not_currently_evaluated 表达工时不评估。"""
-    from flask import Blueprint
-
-    from core.infrastructure.transaction import TransactionManager
-    from core.services.workbench.dashboard.execution import actual
-    from core.services.workbench.dashboard.service import WorkbenchDashboardService
-    from tests.workbench.wb_catalog_support import NOW, publish_official_plan
-    from tests.workbench.wb_ledger_support import FieldAPI, instance_for
-    from tests.workbench.wb_ledger_support import create_lineage_copy as create
-    from tests.workbench.wb_ledger_support import field_success as success
-    from web.routes.workbench.calibration import register_calibration_routes
-
     case = lineage_case
     conn = case.conn
     with TransactionManager(conn).transaction():
@@ -1072,8 +1020,8 @@ def test_calibration_detail_and_dashboard_execution_expose_external_hours_applic
     # 值班台执行偏差：外协晚完工 2 小时保留 finish_late 与 120 分钟偏差，hours.basis 为 not_currently_evaluated
     dashboard = WorkbenchDashboardService(conn)
     with dashboard.read_snapshot():
-        sources = dashboard.load(NOW)
-    ext_item = next(row for row in actual(sources.facts)[0] if row["source"]["operation_ref"] == external_ref)
+        facts = DashboardFacts(conn, NOW).load(include_downtime_revisions=False)
+    ext_item = next(row for row in actual(facts)[0] if row["source"]["operation_ref"] == external_ref)
     assert ext_item["source"]["risk_codes"] == ["finish_late"]
     assert ext_item["source"]["finish_deviation_minutes"] == 120.0
     assert ext_item["source"]["hours"]["basis"] == "not_currently_evaluated"
@@ -1085,11 +1033,6 @@ def test_dashboard_external_risk_summary_distinguishes_partial_incomplete_late_a
     """值班台执行风险以有效报工集合为唯一“有无报工”事实源：
     只填完成数量未填起止时间的报工归入数据缺口（绝不误报 feedback_pending/暂无报工记录），
     未到计划开工时间且零报工单列说明，外协正常部分报工/缺口/真零报工/按时/晚完工与自制对照分别准确。"""
-    from core.infrastructure.transaction import TransactionManager
-    from core.services.workbench.dashboard.execution import actual
-    from core.services.workbench.dashboard.service import WorkbenchDashboardService
-    from tests.workbench.wb_catalog_support import NOW, publish_official_plan
-
     case = ledger_case
     conn = case.conn
     with TransactionManager(conn).transaction():
@@ -1257,8 +1200,8 @@ def test_dashboard_external_risk_summary_distinguishes_partial_incomplete_late_a
 
     dashboard = WorkbenchDashboardService(conn)
     with dashboard.read_snapshot():
-        sources = dashboard.load(NOW)
-    by_batch = {row["source"]["batch_id"]: row for row in actual(sources.facts)[0]}
+        facts = DashboardFacts(conn, NOW).load(include_downtime_revisions=False)
+    by_batch = {row["source"]["batch_id"]: row for row in actual(facts)[0]}
 
     partial = by_batch["EXT-PARTIAL"]
     assert partial["risk"] == {

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import logging
 
-from core.infrastructure.database import ensure_schema, get_connection
+from core.infrastructure.database import get_connection
 from core.services.common.plan_query import SchedulePlanQueryService
 from core.services.workbench.batch.facts import BLOCKER_MESSAGES
 from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository
 from tests._support.paths import REPO_ROOT
+from tests._support.sqlite_connection import ensure_schema
 from tests.workbench.wb_catalog_support import ensure_history_head, insert_schedule_row
 from tests.workbench.wb_web_api_support import BATCH_BASE as BASE
 from tests.workbench.wb_web_api_support import batch_assert_error as assert_error

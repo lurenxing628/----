@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any, Dict, List, Optional, Tuple
 
-from .schedule_plan_query_repo import HISTORY_HEADER_COLUMNS, SchedulePlanQueryRepository
+from .schedule_plan_query_repo import SchedulePlanQueryRepository
 
 
 class WorkbenchPlanCatalogRepository(SchedulePlanQueryRepository):
@@ -51,10 +51,7 @@ class WorkbenchPlanCatalogRepository(SchedulePlanQueryRepository):
     def get_history_row(self, version: int) -> Optional[Dict[str, Any]]:
         normalized = int(version)
         if normalized not in self._histories:
-            row = self.fetchone(
-                f"SELECT {HISTORY_HEADER_COLUMNS} FROM ScheduleHistory WHERE version = ?",
-                (normalized,),
-            )
+            row = super().get_history_row(normalized)
             if row is not None:
                 self.cache_history_row(row)
             else:

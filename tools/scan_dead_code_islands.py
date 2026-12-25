@@ -3,7 +3,7 @@
 
 候选：用 .codestable/checkup/scripts/callgraph_extract.py（固定 --mode light --index-only，产物写到 OS 临时目录，
 不碰已提交的 latest/callgraph/）取函数与调用边，去掉测试角色（路径角色见 tools/path_roles.py）的函数
-及其相连的边后，仍没有任何调用边的函数。
+及其相连的边后，按确定边求强连通分量（单点补为单元集），取没有任何环外非测试入边（含模糊边）的分量成员。
 
 使用证据按来源分栏（``Reference.origin``）：只用生产与宿主工具代码求解就有引用的算在用，不报；
 只有测试证据的记 test_only（测试文件里的引用，及测试传入的类型经生产代码形成的引用）；没有任何引用的记 suspect_dead。
@@ -29,15 +29,21 @@ import subprocess
 import sys
 import tempfile
 from collections import defaultdict
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 if __name__ == "__main__":  # 按文件路径运行时让仓库根下的 tools 包可导入
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tools.boundary_baseline import add_ratchet_arguments, run_ratchet_cli
 from tools.dead_code_usage.ast_usage import collect_ast_usage
-from tools.dead_code_usage.model import CodeRoles, UsageEvidence, records_from_functions
+from tools.dead_code_usage.model import (
+    CodeRoles,
+    UsageEvidence,
+    external_group_evidence,
+    records_from_functions,
+)
 from tools.dead_code_usage.scip_usage import ScipUsageError, collect_scip_usage, load_precise_index
+from tools.import_cycle_graph import tarjan
 from tools.long_gate_paths import resolve_repo_root
 from tools.path_roles import ROLES, TEST, iter_role_files, role_of, role_roots
 
@@ -46,8 +52,8 @@ CALLGRAPH_EXTRACT_REL = os.path.join(".codestable", "checkup", "scripts", "callg
 RULE = "dead_code_islands"
 KINDS = ("suspect_dead", "test_only")
 BASELINE_NOTE = (
-    "死代码疑似项棘轮基线：候选是去掉测试角色后调用图里没有任何边的函数；"
-    "suspect_dead=没有任何引用，test_only=只有测试代码引用。条目只减不增，"
+    "死代码疑似项棘轮基线：候选是去掉测试角色后按确定边求得且无环外非测试入边（含模糊边）的强连通分量成员；"
+    "suspect_dead=整环无任何环外引用，test_only=整环只有环外测试代码引用。条目只减不增，"
     "受控刷新：python -m tools.scan_dead_code_islands --mode quick --refresh。"
 )
 
@@ -81,14 +87,27 @@ def _callgraph(repo_root: str) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str
         shutil.rmtree(out_dir, ignore_errors=True)
 
 
-def _candidates(functions: Dict[str, Dict[str, Any]], edges: Iterable[Dict[str, Any]]) -> List[str]:
-    """非测试函数里，和其他非测试函数之间没有任何调用边（含模糊边）的函数。"""
+def _candidate_groups(functions: Dict[str, Dict[str, Any]], edges: Iterable[Dict[str, Any]]) -> List[FrozenSet[str]]:
+    """非测试函数按确定边求强连通分量（单点补为单元集），取没有任何环外非测试入边（含模糊边）的分量。"""
     non_test = {qual for qual, info in functions.items() if role_of(info["rel"]) != TEST}
-    linked: Set[str] = set()
+    definite_graph: Dict[str, List[str]] = defaultdict(list)
+    non_test_edges: List[Tuple[str, str]] = []
     for edge in edges:
-        if edge["from"] in non_test and edge["to"] in non_test:
-            linked.update((edge["from"], edge["to"]))
-    return sorted(non_test - linked)
+        src, dst = edge["from"], edge["to"]
+        if src in non_test and dst in non_test:
+            non_test_edges.append((src, dst))
+            if not edge["ambiguous"]:
+                definite_graph[src].append(dst)
+    multi_sccs = [frozenset(component) for component in tarjan(definite_graph)]
+    in_multi = {qual for scc in multi_sccs for qual in scc}
+    all_sccs = [*multi_sccs, *(frozenset((qual,)) for qual in non_test - in_multi)]
+    scc_of = {qual: scc for scc in all_sccs for qual in scc}
+    has_external_in: Set[FrozenSet[str]] = set()
+    for src, dst in non_test_edges:
+        dst_scc = scc_of[dst]
+        if src not in dst_scc:
+            has_external_in.add(dst_scc)
+    return sorted((scc for scc in all_sccs if scc not in has_external_in), key=min)
 
 
 def _by_origin(items: Iterable[UsageEvidence]) -> Dict[str, List[UsageEvidence]]:
@@ -103,7 +122,7 @@ def scan(repo_root: str, mode: str = "quick", index_path: Optional[str] = None) 
     scip_docs = load_precise_index(repo_root, index_path=index_path) if mode == "precise" else None
     functions, edges = _callgraph(repo_root)
     records = records_from_functions(functions)
-    candidates = _candidates(functions, edges)
+    groups = _candidate_groups(functions, edges)
     roles = CodeRoles(role_of, TEST)
     scip_evidence = collect_scip_usage(repo_root, scip_docs, records, roles) if scip_docs is not None else {}
     evidence = collect_ast_usage(
@@ -111,22 +130,28 @@ def scan(repo_root: str, mode: str = "quick", index_path: Optional[str] = None) 
         records,
         iter_role_files(repo_root, ROLES, (".py",)),
         roles,
-        candidates=candidates,
+        candidate_groups=groups,
     )
     for target, items in scip_evidence.items():
         evidence.setdefault(target, []).extend(items)
     entries: List[Dict[str, Any]] = []
     live_count = 0
-    for qual in candidates:
-        by_origin = _by_origin(evidence.get(qual, []))
+    for group in groups:
+        group_items = external_group_evidence(group, evidence)
+        by_origin = _by_origin(group_items)
         if set(by_origin) - {TEST}:
-            live_count += 1
+            live_count += len(group)
             continue
         if by_origin:
-            refs = sorted({f"{item.source_rel}:{item.line}" for item in by_origin[TEST]})
-            entries.append({"path": qual, "kind": "test_only", "count": 1, "test_refs": refs})
+            test_items = by_origin[TEST]
+            group_refs = sorted({f"{item.source_rel}:{item.line}" for item in test_items})
+            for qual in sorted(group):
+                member_refs = sorted({f"{item.source_rel}:{item.line}" for item in test_items if item.target == qual})
+                entries.append({"path": qual, "kind": "test_only", "count": 1, "test_refs": member_refs or group_refs})
         else:
-            entries.append({"path": qual, "kind": "suspect_dead", "count": 1})
+            for qual in sorted(group):
+                entries.append({"path": qual, "kind": "suspect_dead", "count": 1})
+    entries.sort(key=lambda entry: entry["path"])
     kind_totals = {kind: 0 for kind in KINDS}
     for entry in entries:
         kind_totals[entry["kind"]] += 1
@@ -134,7 +159,7 @@ def scan(repo_root: str, mode: str = "quick", index_path: Optional[str] = None) 
         "rule": RULE,
         "mode": mode,
         "scan_roots": list(role_roots(ROLES)),
-        "candidate_count": len(candidates),
+        "candidate_count": sum(len(group) for group in groups),
         "live_count": live_count,
         "kind_totals": kind_totals,
         "total": len(entries),

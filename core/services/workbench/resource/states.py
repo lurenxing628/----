@@ -42,12 +42,6 @@ class ResourceChangePreparation:
     def identity_by_code(self, kind, code):
         return self.facts.identity(kind, code)
 
-    def current(self, kind, identity):
-        current = self.identity(kind, identity.ref)
-        if current != identity:
-            raise WorkbenchCommandRejected("stale_write", "资源或相关资料已经变了，请刷新后重新核对。")
-        return current
-
     def find_identity(self, kind, code):
         return self.identity_by_code(kind, code) if (kind, code) in self.facts.identities else None
 

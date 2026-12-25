@@ -41,9 +41,9 @@ def resolve_runtime_db_path(base_dir: str) -> str:
     """解析本次启动将要使用的数据库路径（APS_DB_PATH 优先，否则 shared-data root 下 db/aps.db）。
 
     合同：与 web/bootstrap/factory.py `_runtime_path_config` 共用 resolve_runtime_paths 同一实现——
-    运行时锁的 db-scope 命名空间（B03）依赖这里的结果与 create_app 实际打开的库一致；
+    运行时锁的 db-scope 命名空间（B03）依赖这里的结果与 create_app_core 实际打开的库一致；
     两处共享唯一原语，消除"锁锚定 A、库锚定 B"的同库双开缺口
-    （tests/app_runtime/test_runtime_db_scope_lock.py 以合同测试锁定同源性）。
+    （tests/app_runtime/test_portable_runtime_paths.py 以合同测试锁定同源性）。
     """
     return resolve_runtime_paths(base_dir).database_path
 

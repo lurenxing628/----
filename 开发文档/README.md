@@ -20,7 +20,7 @@ npm install --prefix scripts/workbench --no-package-lock --ignore-scripts
 
 ## 源码排版
 
-[治理方案与实施取舍](ADR/0011-防代码污染与过度工程化治理.md)记录了各项检查的适用范围。开发主机使用 Ruff 0.15.22、项目 Go 同目录的 gofmt 和 Biome 2.3.14。提交检查只读，改动前端源码后按生产脚本重建并一起提交静态产物。以下写入命令按语言选用，Go 只传改过的手写文件。
+[治理方案与实施取舍](ADR/0011-防代码污染与过度工程化治理.md)记录了各项检查的适用范围。开发主机使用 Ruff 0.15.22、项目 Go 同目录的 gofmt 和 Biome 2.3.14（覆盖 `frontend/workbench/app` 下的 JS/JSX/CSS）。提交检查只读，改动前端源码或样式后按生产脚本重建并一起提交静态产物（`main.js`、`workbench.css`）。以下写入命令按语言选用，Go 只传改过的手写文件。
 
 ```bash
 .venv/bin/python -m ruff format

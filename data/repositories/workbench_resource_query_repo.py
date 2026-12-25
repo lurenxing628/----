@@ -26,13 +26,12 @@ class WorkbenchResourceQueryRepository(BaseRepository):
     def _order(query, order: SqlOrder, key):
         return order_by(order, query.direction, alias="source", status=_public_status(query.kind), code="source." + key)
 
-    def toolbar_keys(self, query, order: Optional[SqlOrder] = None):
-        """工具栏范围内的编号；给了 ``order`` 按它排（导出等要顺序的读取），否则无序返回。"""
+    def toolbar_keys(self, query):
+        """工具栏范围内的编号。"""
         key, source, where, params = self._scope(query)
-        order_sql = "" if order is None else " ORDER BY " + self._order(query, order, key)
         return [
             row["business_code"]
-            for row in self.fetchall("SELECT source." + key + " AS business_code" + source + where + order_sql, params)
+            for row in self.fetchall("SELECT source." + key + " AS business_code" + source + where, params)
         ]
 
     def toolbar_count(self, query) -> int:

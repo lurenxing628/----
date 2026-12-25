@@ -69,7 +69,7 @@ from .workbench_system_restore_recovery import (
 if TYPE_CHECKING:
     from .workbench_run_runtime import WorkbenchRunRuntime
 
-# atexit 退出备份服务于不经 entrypoint 停机的宿主（如脚本直接调用 create_app）；
+# atexit 退出备份服务于不经 entrypoint 停机的宿主（如脚本直接调用 create_app_core）；
 # entrypoint 在停机 finally 里经 run_exit_backup_now 接管。去重避免 create_app_core() 多次调用重复注册。
 _EXIT_BACKUP_MANAGER = None
 _EXIT_BACKUP_REGISTERED = False
@@ -93,7 +93,7 @@ _MEMORY_ONLY_ENDPOINTS = frozenset({("POST", "/api/workbench/v1/calendar/range/r
 
 
 def resolve_startup_debug_flag() -> bool:
-    # 此处只读同一配置源；锁归属判定仍先于 create_app 的数据库及退出备份副作用。
+    # 此处只读同一配置源；锁归属判定仍先于 create_app_core 的数据库及退出备份副作用。
     return bool(resolve_config_class(_config_map).DEBUG)
 
 

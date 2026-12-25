@@ -18,10 +18,10 @@ import threading
 from pathlib import Path
 from typing import Dict, Optional, Tuple, Type, Union
 
-from core.infrastructure.database import ensure_schema, ensure_schema_on_connection
+from core.infrastructure.database import ensure_schema_on_connection
 from core.infrastructure.sqlite_udf import configure_connection
 from tests._support.paths import REPO_ROOT
-from tests._support.sqlite_connection import open_test_connection
+from tests._support.sqlite_connection import ensure_schema, open_test_connection
 
 DEFAULT_SCHEMA_PATH: Path = REPO_ROOT / "schema.sql"
 

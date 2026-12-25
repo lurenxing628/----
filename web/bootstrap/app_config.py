@@ -8,7 +8,7 @@ class Config:
 
     # 基础配置
     # 注意：不提供弱默认值（如 "aps-dev-key"）。
-    # SECRET_KEY 将由环境变量 SECRET_KEY 或 app.create_app() 内的运行时逻辑确保。
+    # SECRET_KEY 将由环境变量 SECRET_KEY 或 web.bootstrap.factory.create_app_core() 内的运行时逻辑确保。
     SECRET_KEY = os.environ.get("SECRET_KEY")
 
     # 应用名（用于日志等）

@@ -10,8 +10,6 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional
 
-from flask import Flask
-
 from core.infrastructure.kernel_session import close_default_kernel_session
 from core.infrastructure.migration_state import SchemaVersionMismatchError
 from web.runtime_host import runtime_identity
@@ -65,17 +63,13 @@ class EntryPointDeps:
     should_use_runtime_reloader: Callable[[bool], bool]
     should_own_runtime_resources: Callable[[bool], bool]
     install_run_runtime: Callable[..., Any]
-    # 锁先于 create_app 的归属判定所需（app 尚不存在时解析 DEBUG）。
+    # 锁先于 create_app_core 的归属判定所需（app 尚不存在时解析 DEBUG）。
     resolve_startup_debug_flag: Callable[[], bool]
     # B03 锁命名空间与 DB 绑定：db-scope 锁所需的 DB 路径解析（与 factory._runtime_path_config
     # 同源，合同测试锁定）。
     resolve_runtime_db_path: Callable[[str], str]
     # 预先占住监听端口并作为唯一监听端点事实源。
     prepare_runtime_server: Callable[..., Any]
-
-
-def create_app() -> Flask:
-    return create_app_core()
 
 
 def create_runtime_host(base_dir: str) -> Any:
@@ -193,7 +187,7 @@ def app_main(
     lock_scope_target = prelaunch_log_dir if is_frozen else runtime_dir
     lock_scope_log_dir = prelaunch_log_dir if is_frozen else None
     runtime_owner = deps.current_runtime_owner()
-    # 双开防线：运行时锁必须先于 create_app 的一切共享库副作用（ensure_schema 迁移、退出备份注册）。
+    # 双开防线：运行时锁必须先于 create_app_core 的一切共享库副作用（schema 初始化与结构校验、退出备份注册）。
     runtime_lock_state: Dict[str, Any] = {}
     rc = _acquire_runtime_lock_before_app(
         deps,
@@ -397,7 +391,7 @@ def _acquire_runtime_lock_before_app(
     prelaunch_log_dir,
     runtime_lock_state: Dict[str, Any],
 ) -> Optional[int]:
-    # 副作用时序：acquire_lock → create_app（迁移/退出备份注册）→ 发布并保存契约身份；停机清理全部由
+    # 副作用时序：acquire_lock → create_app_core（schema 初始化与校验/退出备份注册）→ 发布并保存契约身份；停机清理全部由
     # app_main / _serve_created_app 的 finally 承担。锁必须是第一个共享资源副作用（双开防线）。
     # 13 只允许启动器等待当前壳目录的同一实例。拿锁前本进程没有发布共享启动错误的所有权。
     # B03：壳锁命名空间锚定日志目录（bat/stop 读取端合同），与 DB 的 env 锚点（APS_DB_PATH/shared-data root）
@@ -431,7 +425,7 @@ def _publish_runtime_contract(
     runtime_owner,
     lock_state: Dict[str, Any],
 ) -> Optional[int]:
-    # 契约失败用 app.logger（区别于锁/create_app 失败用 None），文案不统一化。返回 None=成功继续；15=契约失败。
+    # 契约失败用 app.logger（区别于锁/create_host 失败用 None），文案不统一化。返回 None=成功继续；15=契约失败。
     try:
         publication = configure_runtime_contract(
             app,

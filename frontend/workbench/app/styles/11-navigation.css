@@ -15,7 +15,11 @@
   text-decoration: none;
   color: var(--ui-text);
 }
-.operations-shell .hdr-pill { display: inline-flex; align-items: center; gap: var(--space-1); }
+.operations-shell .hdr-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
 .wb-view-tabs {
   display: flex;
   align-items: stretch;
@@ -41,8 +45,15 @@
   font-weight: 600;
 }
 .wb-view-tabs > [role="tab"]:focus-visible,
-.operations-shell .hdr-pill:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 2px; }
-.wb-server-messages { display: grid; gap: var(--space-2); margin-bottom: var(--space-4); }
+.operations-shell .hdr-pill:focus-visible {
+  outline: 2px solid var(--ui-primary);
+  outline-offset: 2px;
+}
+.wb-server-messages {
+  display: grid;
+  gap: var(--space-2);
+  margin-bottom: var(--space-4);
+}
 .wb-server-message {
   display: flex;
   align-items: flex-start;
@@ -54,11 +65,27 @@
   background: var(--ui-surface);
   color: var(--ui-text);
 }
-.wb-server-message[data-kind="error"], .wb-server-message[data-kind="danger"] { border-left-color: var(--wb-sev-danger); }
-.wb-server-message[data-kind="warning"] { border-left-color: var(--wb-sev-warning); }
-.wb-server-message[data-kind="success"] { border-left-color: var(--wb-sev-ok); }
-.wb-server-message p { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; }
-.wb-server-badge { flex: 0 0 auto; font-size: var(--font-size-1); font-weight: 600; }
+.wb-server-message[data-kind="error"],
+.wb-server-message[data-kind="danger"] {
+  border-left-color: var(--wb-sev-danger);
+}
+.wb-server-message[data-kind="warning"] {
+  border-left-color: var(--wb-sev-warning);
+}
+.wb-server-message[data-kind="success"] {
+  border-left-color: var(--wb-sev-ok);
+}
+.wb-server-message p {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.wb-server-badge {
+  flex: 0 0 auto;
+  font-size: var(--font-size-1);
+  font-weight: 600;
+}
 .wb-server-message button {
   flex: 0 0 var(--wb-control-mini-height);
   width: var(--wb-control-mini-height);
@@ -72,4 +99,7 @@
   border-radius: var(--wb-radius-control);
   cursor: pointer;
 }
-.wb-server-message button:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 2px; }
+.wb-server-message button:focus-visible {
+  outline: 2px solid var(--ui-primary);
+  outline-offset: 2px;
+}

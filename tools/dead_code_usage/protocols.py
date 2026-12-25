@@ -92,11 +92,12 @@ PERCENT_CONVERSIONS: Dict[str, Chain] = {
 @dataclass(frozen=True)
 class ProtocolCall:
     """外部 API 对形参 param 的实参按 chain 调用的协议成员；operands 是它按位置转交给该成员的实参：形参名取调用处
-    传入的值（没传就不转交），None 是库自己算出的整数（如插入位置）。"""
+    传入的值，None 是库自己算出的值。``omit_if_none`` 仅用于 ``round(x, ndigits)``（缺省或 ``None`` 均走 0 参）。"""
 
     param: str
     chain: Chain
     operands: Tuple[Optional[str], ...] = ()
+    omit_if_none: bool = False
 
 
 @dataclass(frozen=True)
@@ -139,8 +140,15 @@ _INSORT = _api(
 )
 _BISECT = _api("a, x, lo=0, hi=None", [ProtocolCall("a", LENGTH), ProtocolCall("a", ("__getitem__",), (None,))])
 _PICK = _api("*args, key=None, default=None", returns=["default"])
-# 列表的 ``sort`` 方法：新建列表与序列值调用它时按这个签名绑定实参（``calls.container_method``）。
+_WSGI_SERVER_PARAMS = "host, port, app, handler=None, passthrough_errors=False, ssl_context=None, fd=None"
+_WSGI_SERVER = _api(_WSGI_SERVER_PARAMS)
+_WSGI_SERVER_INIT = _api(f"self, {_WSGI_SERVER_PARAMS}")
+# 列表与字典方法签名：容器接收者调用时统一经 ``bind_call_pack`` 绑定实参（``calls.container_methods``）。
 LIST_SORT = _api("*, key=None, reverse=False")
+DICT_GET = _api("key, default=None, /")
+DICT_POP = _api("key, default=None, /")
+DICT_SETDEFAULT = _api("key, default=None, /")
+DICT_UPDATE = _api("m=(), /, **kwargs")
 
 # 外部函数全名 → 它的签名与它对实参做的事；返回值的形状、迭代方式与对元素做的运算（any/all 的真值测试、sum 的
 # 加法、min/max/sorted 的比较）见 ``calls._EXTERNAL_RESULTS``。
@@ -160,7 +168,9 @@ EXTERNAL_API: Dict[str, ExternalApi] = {
     "builtins.int": _api("x=0, /, base=10", [ProtocolCall("x", INT)]),
     "builtins.float": _api("x=0.0, /", [ProtocolCall("x", FLOAT)]),
     "builtins.round": _api(
-        "number, ndigits=None", [ProtocolCall("number", ("__round__",), ("ndigits",))], protocol_result=True
+        "number, ndigits=None",
+        [ProtocolCall("number", ("__round__",), ("ndigits",), omit_if_none=True)],
+        protocol_result=True,
     ),
     "builtins.next": _api("iterator, default=None, /", returns=["default"]),
     "builtins.iter": _api("object, sentinel=None, /"),
@@ -170,16 +180,17 @@ EXTERNAL_API: Dict[str, ExternalApi] = {
     "builtins.set": _SEQUENCE,
     "builtins.frozenset": _SEQUENCE,
     "builtins.dict": _api("iterable=(), /, **kwargs"),
+    "collections.defaultdict": _api("default_factory=None, /, *args, **kwargs"),
     "builtins.sorted": _api("iterable, /, *, key=None, reverse=False", iterates=["iterable"]),
     "builtins.sum": _api("iterable, /, start=0", iterates=["iterable"]),
     "builtins.any": _api("iterable, /", iterates=["iterable"]),
     "builtins.all": _api("iterable, /", iterates=["iterable"]),
     "builtins.min": _PICK,
     "builtins.max": _PICK,
-    "builtins.enumerate": _api("iterable, start=0", iterates=["iterable"]),
-    "builtins.zip": _api("*iterables", iterates=["iterables"]),
-    "builtins.map": _api("func, /, *iterables", iterates=["iterables"]),
-    "builtins.filter": _api("function, iterable, /", iterates=["iterable"]),
+    "builtins.enumerate": _api("iterable, start=0"),
+    "builtins.zip": _api("*iterables"),
+    "builtins.map": _api("func, /, *iterables"),
+    "builtins.filter": _api("function, iterable, /"),
     "builtins.type": _api("object, bases=None, dict=None, /"),
     "builtins.getattr": _api("object, name, default=None, /", returns=["default"]),
     "builtins.setattr": _api("object, name, value, /"),
@@ -199,7 +210,17 @@ EXTERNAL_API: Dict[str, ExternalApi] = {
         returns=["default"],
     ),
     "dataclasses.replace": _api("obj, /, **changes"),
+    "functools.partial": _api("func, /, *args, **keywords"),
+    "functools.reduce": _api("function, sequence, initial=None, /"),
     "pytest.main": _api("args=None, plugins=None", iterates=["plugins"]),
+    "werkzeug.serving.BaseWSGIServer": _WSGI_SERVER,
+    "werkzeug.serving.ThreadedWSGIServer": _WSGI_SERVER,
+    "werkzeug.serving.BaseWSGIServer.__init__": _WSGI_SERVER_INIT,
+    "werkzeug.serving.ThreadedWSGIServer.__init__": _WSGI_SERVER_INIT,
+    "werkzeug.serving.make_server": _api(
+        "host, port, app, threaded=False, processes=1, request_handler=None, "
+        "passthrough_errors=False, ssl_context=None, fd=None"
+    ),
 }
 
 # 不改变函数被调用方式的装饰器：被装饰的函数仍按名字调用，装饰本身不算使用。
@@ -255,6 +276,56 @@ EXTERNAL_CALLBACKS: Dict[str, FrozenSet[str]] = {
     "builtins.BaseException": frozenset({"__str__"}),
     # 包进 BufferedReader 后由它在 C 层回调；关闭外层读取器时也回调底层的 close。
     "io.RawIOBase": frozenset({"readable", "readinto", "close"}),
+    # ast.NodeVisitor.visit 按节点类名动态派发到 visit_<ClassName> 与 generic_visit。
+    "ast.NodeVisitor": frozenset(
+        {"visit", "generic_visit"}
+        | {
+            f"visit_{name}"
+            for name, obj in vars(ast).items()
+            if isinstance(obj, type) and issubclass(obj, ast.AST) and obj is not ast.AST
+        }
+    ),
+    # 标准库请求处理器基类：由 socketserver / http.server 在请求生命周期中回调。
+    "socketserver.BaseRequestHandler": frozenset({"setup", "handle", "finish"}),
+    "http.server.BaseHTTPRequestHandler": frozenset(
+        {
+            "parse_request",
+            "handle_expect_100",
+            "handle_one_request",
+            "send_error",
+            "send_response",
+            "send_response_only",
+            "send_header",
+            "end_headers",
+            "flush_headers",
+            "log_request",
+            "log_error",
+            "log_message",
+            "version_string",
+            "date_time_string",
+            "log_date_time_string",
+            "address_string",
+            "do_GET",
+            "do_HEAD",
+            "do_POST",
+            "do_PUT",
+            "do_DELETE",
+            "do_OPTIONS",
+            "do_PATCH",
+            "do_CONNECT",
+            "do_TRACE",
+        }
+    ),
+    # Werkzeug 请求处理器在服务循环里由服务器回调。
+    "werkzeug.serving.WSGIRequestHandler": frozenset(
+        {
+            "make_environ",
+            "run_wsgi",
+            "connection_dropped",
+            "port_integer",
+            "log",
+        }
+    ),
 }
 
 
@@ -275,6 +346,16 @@ WSGI_APPLICATION = ResponderSlot(("environ", "start_response"), (("close",),))
 EXTERNAL_ATTRIBUTE_SLOTS: Dict[Tuple[str, str], ResponderSlot] = {
     # Flask.__call__ 把每个请求交给实例的 wsgi_app。
     ("flask.app.Flask", "wsgi_app"): WSGI_APPLICATION,
+}
+
+# (外部可调用全名, 形参名) → 库怎样使用传给该形参的值。
+# 覆盖外部直接调用、仓库子类无自定义 __init__ 构造、子类 __init__ 中的 super().__init__(...) 与显式外部 .__init__。
+EXTERNAL_CALL_SLOTS: Dict[Tuple[str, str], ResponderSlot] = {
+    ("werkzeug.serving.BaseWSGIServer", "app"): WSGI_APPLICATION,
+    ("werkzeug.serving.ThreadedWSGIServer", "app"): WSGI_APPLICATION,
+    ("werkzeug.serving.BaseWSGIServer.__init__", "app"): WSGI_APPLICATION,
+    ("werkzeug.serving.ThreadedWSGIServer.__init__", "app"): WSGI_APPLICATION,
+    ("werkzeug.serving.make_server", "app"): WSGI_APPLICATION,
 }
 
 
@@ -307,6 +388,8 @@ class ExternalSymbols:
         self._read = functools.lru_cache(maxsize=None)(self._read_path)
         self._resolve = functools.lru_cache(maxsize=None)(self._resolve_path)
         self.mro = functools.lru_cache(maxsize=None)(self._class_mro)
+        self.defines = functools.lru_cache(maxsize=None)(self._class_defines)
+        self.generic_base_info = functools.lru_cache(maxsize=None)(self._generic_base_info)
 
     def symbol(self, dotted: str) -> Optional[str]:
         """仓库外的导入目标 dotted（``import a.b``、``from a import b`` 的 ``a.b``）读到的外部符号：首段是顶层模块，
@@ -408,16 +491,34 @@ class ExternalSymbols:
     def _repository_path(self, path: str) -> bool:
         return _inside(path, self._repo_root) and not any(_inside(path, directory) for directory in self._library_dirs)
 
+    def _class_obj(self, symbol: str) -> Optional[type]:
+        target = self._read(symbol)[1]
+        origin = typing.get_origin(target)
+        klass = target if origin is None else origin
+        return klass if inspect.isclass(klass) else None
+
+    def _class_defines(self, symbol: str, name: str) -> bool:
+        """外部类 symbol 自身（不含父类）是否直接定义了成员 name。"""
+        klass = self._class_obj(symbol)
+        return klass is not None and name in vars(klass)
+
+    def _generic_base_info(self, symbol: str) -> Tuple[bool, bool, bool]:
+        """外部符号在 Python 3.8 typing 中的泛型基类身份：(是否 _GenericAlias, 是否具名别名, 是否带开放 __parameters__)。"""
+        target = self._read(symbol)[1]
+        generic_alias = getattr(typing, "_GenericAlias", None)
+        is_alias = generic_alias is not None and isinstance(target, generic_alias)
+        has_name = bool(getattr(target, "_name", None)) if is_alias else False
+        has_open_params = bool(getattr(target, "__parameters__", ()))
+        return is_alias, has_name, has_open_params
+
     def _class_mro(self, symbol: str) -> Tuple[str, ...]:
         """外部符号的真实继承链（含自身），每项是 ``模块.类名``；符号不代表类时为空。
 
         typing 的泛型别名（``Dict``、``MutableSequence`` 等）取它代表的类。终点不是类（函数、``Any``、
         ``datetime.datetime.now`` 这类类属性）或读不到时，调用它得到的值类型未知。
         """
-        target = self._read(symbol)[1]
-        origin = typing.get_origin(target)
-        klass = target if origin is None else origin
-        if not inspect.isclass(klass):
+        klass = self._class_obj(symbol)
+        if klass is None:
             return ()
         return tuple(f"{base.__module__}.{base.__qualname__}" for base in inspect.getmro(klass))
 

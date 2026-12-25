@@ -268,7 +268,6 @@ def project_actual_assessment(assessment: ActualRiskAssessment, task, raw_task):
             execution_state=assessment.execution_state,
         ),
         source_revision,
-        evaluation_gap=gap,
     )
     return item, assessment.active is None
 

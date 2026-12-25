@@ -1192,18 +1192,17 @@ def test_accept_prefers_input_already_used_over_expired_ticket_and_rejection_ski
 
 
 def test_real_create_app_run_preview_admits_expired_input_ref_before_opening_db(db_env, monkeypatch):
-    """OD10 + MINOR 4：真实 create_app() 下 POST /scheduling/runs/preview 延迟开库（坏票/过期真票开库 0 次，
+    """OD10 + MINOR 4：真实 create_app_core() 下 POST /scheduling/runs/preview 延迟开库（坏票/过期真票开库 0 次，
     有效活票开库 1 次）；同路径 GET/HEAD 正常挂库并按无效排产编号返 400 invalid_input。"""
     import time
 
-    from app import create_app
     from core.infrastructure.database import get_connection
     from tests.workbench.wb_run_support import preflight_ref_for as preflight_batch_ref
     from tests.workbench.wb_run_support import preflight_seed as seed_preflight
     from web import public_token_registry as registry_mod
     from web.bootstrap import factory
 
-    app = create_app()
+    app = factory.create_app_core()
     with get_connection(db_env) as conn:
         seed_preflight(conn)
         batch_ref = preflight_batch_ref(conn)

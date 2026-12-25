@@ -74,7 +74,7 @@ def build_fast_static_commands(scope: DailyGateScope, specs: Sequence[GateCheckS
     paths = [
         p
         for p in changed.paths
-        if p.endswith((".py", ".pyi", ".go", ".js", ".jsx"))
+        if p.endswith((".py", ".pyi", ".go", ".js", ".jsx", ".css"))
         or p
         in (
             "biome.json",

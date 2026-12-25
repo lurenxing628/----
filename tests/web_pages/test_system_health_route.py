@@ -51,7 +51,7 @@ def test_system_health_and_shutdown_routes(tmp_path, monkeypatch) -> None:
         "request_runtime_server_shutdown",
         lambda logger=None: calls.append(shutdown_state[0]) or shutdown_state[0],
     )
-    app = app_mod.create_app()
+    app = factory_mod.create_app_core()
     app.config["APS_RUNTIME_SHUTDOWN_TOKEN"] = "aps-shutdown-route-token"
     monkeypatch.setattr(
         factory_mod, "get_connection", lambda *a, **k: (_ for _ in ()).throw(AssertionError("不应触库"))

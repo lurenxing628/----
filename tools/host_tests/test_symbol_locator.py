@@ -25,6 +25,10 @@ def _fixture_repo(root: Path) -> Path:
     tools_dir.mkdir(parents=True)
     for name in ("__init__.py", "long_gate_paths.py"):
         shutil.copy2(REPO_ROOT / "tools" / name, tools_dir / name)
+    usage_dir = tools_dir / "dead_code_usage"
+    usage_dir.mkdir()
+    for name in ("__init__.py", "source_ast.py"):
+        shutil.copy2(REPO_ROOT / "tools" / "dead_code_usage" / name, usage_dir / name)
     shutil.copytree(
         REPO_ROOT / "tools" / "symbol_locator",
         tools_dir / "symbol_locator",

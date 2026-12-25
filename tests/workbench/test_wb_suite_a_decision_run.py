@@ -16,7 +16,6 @@ import pytest
 from flask import Blueprint, Flask, g
 from openpyxl import load_workbook
 
-from core.infrastructure.database import ensure_schema
 from core.infrastructure.transaction import TransactionManager
 from core.models.duration import HOUR_US
 from core.models.enums import RunCandidateStrategyRole
@@ -32,6 +31,7 @@ from core.services.workbench.run.preflight import PreflightService
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from tests._support.runtime_config_defaults import default_snapshot_values
 from tests._support.solve_host_support import SHARED_SOLVE_HOST
+from tests._support.sqlite_connection import ensure_schema
 from tests.workbench.wb_catalog_support import record_template_births
 from tests.workbench.wb_run_support import CANDIDATE_ADOPT_BASE as ADOPT_BASE
 from tests.workbench.wb_run_support import CANDIDATE_ADOPT_INTENT as INTENT

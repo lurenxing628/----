@@ -13,6 +13,7 @@ from core.models.duration import HOUR_US
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_dashboard import DashboardAnalysisQuery
 from core.services.workbench.dashboard.analysis import read_dashboard_analysis
+from core.services.workbench.dashboard.facts import DashboardFacts
 from core.services.workbench.dashboard.service import WorkbenchDashboardService
 from core.services.workbench.execution.field_report_files_codec import decode_reports
 from core.services.workbench.facts.candidate_read_source import read_candidate_source
@@ -225,12 +226,10 @@ def test_dashboard_and_field_isolate_v1_archive_from_active_chassis(tmp_path):
         # 值班台回看 V1 保留旧 B1 归档头；待排池按在用底盘看到新 B1
         reader = WorkbenchDashboardService(case.conn)
         with reader.read_snapshot():
-            sources = reader.load(NOW)
-        delivery_heads = {
-            r["batch_id"]: (r["batch_ref"], r["part_label"], r["due_date"]) for r in sources.facts.delivery_items
-        }
+            facts = DashboardFacts(case.conn, NOW).load(include_execution=False, include_downtime_revisions=False)
+        delivery_heads = {r["batch_id"]: (r["batch_ref"], r["part_label"], r["due_date"]) for r in facts.delivery_items}
         assert delivery_heads["B1"] == (case.v1_refs["B1"], "一号件", "2026-09-20")
-        assert [row["ref"] for row in sources.facts.pending_batches()] == [new_b1_ref]
+        assert [row["ref"] for row in facts.pending_batches()] == [new_b1_ref]
         timeline, *_ = read_dashboard_analysis(case.conn, query=DashboardAnalysisQuery("timeline", size=100), as_of=NOW)
         assert {t["batch_ref"] for t in timeline["tasks"]} == {case.v1_refs["B1"], case.v1_refs["B2"]}
 

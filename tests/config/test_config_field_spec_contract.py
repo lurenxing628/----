@@ -8,7 +8,7 @@ from dataclasses import asdict
 import pytest
 
 from core.errors import ValidationError
-from core.infrastructure.database import ensure_schema, get_connection
+from core.infrastructure.database import get_connection
 from core.models.calendar_periods import admit_periods
 from core.services.scheduler.config.config_field_spec import list_config_fields
 from core.services.scheduler.config.config_snapshot import build_schedule_config_snapshot
@@ -16,6 +16,7 @@ from core.services.workbench.resource.calendar_admin import CalendarAdmin
 from data.repositories.config_repo import ConfigRepository
 from tests._support.calendar_normalization import work_calendar_normalization_context
 from tests._support.paths import REPO_ROOT
+from tests._support.sqlite_connection import ensure_schema
 from tests._support.wufenchang_business import SKIP_WITHOUT_WUFENCHANG_DEMO
 from web.bootstrap.schedule_config import bootstrap_schedule_config
 

@@ -17,7 +17,6 @@ from flask import Blueprint, Flask, g
 from openpyxl import load_workbook
 from werkzeug.datastructures import MultiDict
 
-from core.infrastructure.database import ensure_schema
 from core.infrastructure.transaction import TransactionManager
 from core.models.batch import parse_stored_due_date
 from core.models.duration import HOUR_US
@@ -45,6 +44,7 @@ from core.services.workbench.run.decision_source import admit_decision_query
 from core.services.workbench.run.preflight import PreflightService
 from core.services.workbench.run.preflight_result import project_preflight_public_data
 from tests._support.runtime_config_defaults import default_snapshot_values
+from tests._support.sqlite_connection import ensure_schema
 from tests.workbench.wb_run_support import CANDIDATE_ADOPT_INTENT as INTENT
 from tests.workbench.wb_run_support import RUN_NOW, JobCase, compute, read_view
 from tests.workbench.wb_run_support import candidate_adopt_service as adoption_service

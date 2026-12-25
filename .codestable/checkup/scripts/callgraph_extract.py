@@ -6,6 +6,7 @@
 调用消解保守+标注：能确定的画实边，不能确定的标 ambiguous，动态调用单列不画假边。
 只读源码。产物默认写到 .checkup/callgraph/（可通过 CHECKUP_CALLGRAPH 覆盖）。
 """
+
 from __future__ import annotations
 
 import argparse
@@ -16,30 +17,45 @@ import json
 import os
 import sys
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-REPO_ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
+TOOL_ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
+REPO_ROOT = TOOL_ROOT
 OUT_DIR = os.path.abspath(os.environ.get("CHECKUP_CALLGRAPH") or os.path.join(HERE, "..", "latest", "callgraph"))
 
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
-import callgraph_call_sites as _callsites  # 保留完整接收者的调用点提取 leaf helper
+if TOOL_ROOT not in sys.path:
+    sys.path.insert(0, TOOL_ROOT)
+import callgraph_call_sites as _callsites  # 保留 AST 身份的调用点提取与词法绑定
 import callgraph_dataflow as _flow  # 敏感值共现与风险数据流 leaf helper
-import callgraph_function_index as _findex  # callable/import alias AST 索引 leaf helper
+import callgraph_function_index as _findex  # callable AST 索引 leaf helper
 import callgraph_type_resolver as _tresolver  # 两档类型消解（Tier 1 AST + Tier 2 SCIP/Runtime）
 
+from tools.dead_code_usage.source_ast import ParsedSource, parse_source
+
 FIRST_PARTY_ROOTS = ("src", "core", "web", "data", "app", "tools", "scripts", "desktop")
-EXCLUDE = {".git", "__pycache__", ".venv", "venv", "node_modules", "vendor",
-           "backups", "evidence", ".ruff_cache", ".pytest_cache", "dist", "build"}
+EXCLUDE = {
+    ".git",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "node_modules",
+    "vendor",
+    "backups",
+    "evidence",
+    ".ruff_cache",
+    ".pytest_cache",
+    "dist",
+    "build",
+}
 
 FuncInfo = Dict[str, Any]
 IndexResult = Tuple[
     Dict[str, FuncInfo],
     Dict[str, List[str]],
-    Dict[str, List[FuncInfo]],
-    Dict[str, Dict[str, str]],
-    Dict[str, ast.Module],
+    Dict[str, ParsedSource],
     List[str],
 ]
 EdgeResult = Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Dict[str, List[str]]]]
@@ -61,13 +77,10 @@ def _iter_py() -> List[str]:
     return sorted(out)
 
 
-_collect = _findex.collect
-
-
-def _parse_file(fp: str, rel: str) -> Tuple[Optional[ast.Module], str]:
+def _parse_file(fp: str, rel: str) -> Tuple[Optional[ParsedSource], str]:
     try:
         with open(fp, encoding="utf-8") as fh:
-            return ast.parse(fh.read(), filename=rel), ""
+            return parse_source(fh.read(), rel), ""
     except (OSError, UnicodeError, SyntaxError) as exc:
         return None, f"{rel}: {exc}"
 
@@ -75,65 +88,22 @@ def _parse_file(fp: str, rel: str) -> Tuple[Optional[ast.Module], str]:
 def _index_codebase() -> IndexResult:
     all_funcs: Dict[str, FuncInfo] = {}
     name_to_quals: Dict[str, List[str]] = defaultdict(list)
-    file_funcs: Dict[str, List[FuncInfo]] = defaultdict(list)
-    file_imports: Dict[str, Dict[str, str]] = {}
-    trees: Dict[str, ast.Module] = {}
+    parsed_by_rel: Dict[str, ParsedSource] = {}
     parse_errors: List[str] = []
 
     for fp in _iter_py():
         rel = _rel(fp)
-        tree, error = _parse_file(fp, rel)
-        if error:
+        parsed, error = _parse_file(fp, rel)
+        if parsed is None:
             parse_errors.append(error)
             continue
-        if tree is not None:
-            trees[rel] = tree
-        funcs, imports = _collect(tree, rel) if tree is not None else ([], {})
-        file_imports[rel] = imports
-        for info in funcs:
-            all_funcs[info["qual"]] = info
-            name_to_quals[info["name"]].append(info["qual"])
-            file_funcs[rel].append(info)
-    return all_funcs, name_to_quals, file_funcs, file_imports, trees, parse_errors
-
-
-def _local_function_targets(
-    file_funcs: Dict[str, List[FuncInfo]],
-    info: FuncInfo,
-) -> Dict[str, List[str]]:
-    functions = file_funcs[info["rel"]]
-    tiers: List[List[FuncInfo]] = [
-        [function for function in functions if function.get("parent") == info["qual"]],
-    ]
-    if info.get("parent"):
-        tiers.append(
-            [function for function in functions if function.get("parent") == info.get("parent")]
-        )
-    tiers.append(
-        [
-            function
-            for function in functions
-            if function["cls"] is None and not function.get("nested")
-        ]
-    )
-    targets: Dict[str, List[str]] = {}
-    for tier in tiers:
-        grouped: Dict[str, List[str]] = defaultdict(list)
-        for function in tier:
-            grouped[str(function["name"])].append(str(function["qual"]))
-        for name, rows in grouped.items():
-            targets.setdefault(name, sorted(set(rows)))
-    return targets
-
-
-def _method_names(file_funcs: Dict[str, List[FuncInfo]], info: FuncInfo) -> Set[str]:
-    if not info["cls"]:
-        return set()
-    return {
-        f["name"]
-        for f in file_funcs[info["rel"]]
-        if f["cls"] == info["cls"] and not f.get("nested")
-    }
+        parsed_by_rel[rel] = parsed
+        for info in _findex.collect(parsed.tree, rel, parsed.tc_ifs):
+            qual = info["qual"]
+            if qual not in all_funcs:
+                name_to_quals[info["name"]].append(qual)
+            all_funcs[qual] = info
+    return all_funcs, name_to_quals, parsed_by_rel, parse_errors
 
 
 def _edge(source: str, target: str, kind: str, ambiguous: bool) -> Dict[str, Any]:
@@ -144,139 +114,178 @@ def _edge_key(edge: Dict[str, Any]) -> Tuple[str, str, str, bool]:
     return (str(edge["from"]), str(edge["to"]), str(edge["kind"]), bool(edge["ambiguous"]))
 
 
+def _append_unique_edge(
+    edges: List[Dict[str, Any]],
+    seen: Set[Tuple[str, str, str, bool]],
+    source: str,
+    target: str,
+    kind: str,
+    ambiguous: bool,
+) -> None:
+    edge = _edge(source, target, kind, ambiguous)
+    key = _edge_key(edge)
+    if key not in seen:
+        seen.add(key)
+        edges.append(edge)
+
+
 def _add_bare_edges(
     edges: List[Dict[str, Any]],
+    seen_edges: Set[Tuple[str, str, str, bool]],
     qual: str,
-    names: Set[str],
-    local: Dict[str, List[str]],
-    name_to_quals: Dict[str, List[str]],
-    imports: Dict[str, str],
-    all_funcs: Dict[str, FuncInfo],
-    bound_vars: Set[str],
+    rel: str,
+    bare_calls: Sequence[Tuple[ast.Name, _callsites.LexicalScope]],
+    binding_index: _callsites.ModuleBindingIndex,
 ) -> None:
-    for name in sorted(names):
-        imported = imports.get(name)
-        if imported:
-            module, separator, attr = imported.rpartition(".")
-            target = _module_attr_target(module, attr, all_funcs) if separator else None
-            if target:
-                edges.append(_edge(qual, target, "import", False))
+    for name_node, scope in bare_calls:
+        raw_atoms = binding_index.raw_name_bindings(rel, name_node, scope)
+        if not raw_atoms:
             continue
-        local_candidates = local.get(name, [])
-        if len(local_candidates) == 1:
-            edges.append(_edge(qual, local_candidates[0], "local", False))
+        resolved = binding_index.resolve_atoms(raw_atoms)
+        func_targets = sorted({atom.target for atom in resolved if atom.kind == "func"})
+        if not func_targets:
             continue
-        if len(local_candidates) > 1:
-            edges.extend(_edge(qual, candidate, "local", True) for candidate in local_candidates)
-            continue
-        if name in bound_vars:
-            continue
-        candidates = sorted(
-            c for c in name_to_quals.get(name, [])
-            if all_funcs[c].get("cls") is None and not all_funcs[c].get("nested")
-        )
-        if len(candidates) == 1:
-            edges.append(_edge(qual, candidates[0], "name", False))
-        elif len(candidates) > 1:
-            edges.extend(_edge(qual, candidate, "name", True) for candidate in candidates)
+        kind = "import" if all(atom.kind == "import_attr" for atom in raw_atoms) else "local"
+        amb = len(func_targets) > 1 or any(atom.kind != "func" for atom in resolved)
+        for target in func_targets:
+            _append_unique_edge(edges, seen_edges, qual, target, kind, amb)
 
 
-def _add_attr_edges(edges: List[Dict[str, Any]], qual: str, info: FuncInfo,
-                    calls: Set[Tuple[str, str, int]], methods: Set[str],
-                    name_to_quals: Dict[str, List[str]],
-                    all_funcs: Dict[str, FuncInfo],
-                    imports: Dict[str, str]) -> None:
-    self_methods: Set[str] = set()
+def _add_attr_edges(
+    edges: List[Dict[str, Any]],
+    seen_edges: Set[Tuple[str, str, str, bool]],
+    qual: str,
+    info: FuncInfo,
+    unresolved_calls: Sequence[Tuple[ast.Call, _callsites.LexicalScope]],
+    name_to_quals: Dict[str, List[str]],
+    all_funcs: Dict[str, FuncInfo],
+    visible_imports: Dict[str, str],
+) -> None:
     unresolved_names: Set[str] = set()
-    for receiver, name, _line in sorted(calls):
-        if receiver == "self" and name in methods:
-            self_methods.add(name)
-        else:
-            unresolved_names.add(name)
-    for name in sorted(self_methods):
-        edges.append(_edge(qual, f"{info['rel']}::{info['cls']}.{name}", "self", False))
+    for call_node, _scope in unresolved_calls:
+        assert isinstance(call_node.func, ast.Attribute)
+        unresolved_names.add(call_node.func.attr)
     for name in sorted(unresolved_names):
         raw_cands = [c for c in name_to_quals.get(name, []) if c != qual]
-        candidates = sorted(_tresolver.filter_attr_candidates(info["rel"], name, raw_cands, all_funcs, imports))
+        candidates = sorted(_tresolver.filter_attr_candidates(info["rel"], name, raw_cands, all_funcs, visible_imports))
         if 1 <= len(candidates) <= 6:
-            edges.extend(_edge(qual, candidate, "attr", True) for candidate in candidates)
+            for candidate in candidates:
+                _append_unique_edge(edges, seen_edges, qual, candidate, "attr", True)
 
 
-def _module_attr_target(module: str, attr: str, all_funcs: Dict[str, FuncInfo]) -> Optional[str]:
-    candidates = [
-        f"{module.replace('.', '/')}.py::{attr}",
-        f"{module.replace('.', '/')}/__init__.py::{attr}",
-    ]
-    for candidate in candidates:
-        if candidate in all_funcs:
-            return candidate
-    return None
-
-
-def _add_imported_module_attr_edges(edges: List[Dict[str, Any]], qual: str,
-                                    calls: Set[Tuple[str, str, int]], imports: Dict[str, str],
-                                    all_funcs: Dict[str, FuncInfo]) -> Set[Tuple[str, str, int]]:
-    resolved_pairs: Set[Tuple[str, str]] = set()
-    for base, attr in sorted({(base, attr) for base, attr, _line in calls}):
-        module = imports.get(base)
-        if not module:
+def _add_imported_module_attr_edges(
+    edges: List[Dict[str, Any]],
+    seen_edges: Set[Tuple[str, str, str, bool]],
+    qual: str,
+    rel: str,
+    attr_calls: Sequence[Tuple[ast.Call, _callsites.LexicalScope]],
+    binding_index: _callsites.ModuleBindingIndex,
+) -> Set[int]:
+    resolved_ids: Set[int] = set()
+    for call_node, scope in attr_calls:
+        attr_node = call_node.func
+        assert isinstance(attr_node, ast.Attribute)
+        base_atoms = binding_index.resolve_expr_atoms(rel, attr_node.value, scope)
+        if not base_atoms or not all(atom.kind == "import_module" for atom in base_atoms):
             continue
-        target = _module_attr_target(module, attr, all_funcs)
+        target_atoms: Set[_callsites.BindingAtom] = set()
+        for atom in base_atoms:
+            target_atoms.update(binding_index.resolve_module_attr(atom.target, attr_node.attr))
+        func_targets = sorted({atom.target for atom in target_atoms if atom.kind == "func"})
+        amb = len(func_targets) > 1 or any(atom.kind != "func" for atom in target_atoms)
+        for target in func_targets:
+            _append_unique_edge(edges, seen_edges, qual, target, "module_import_attr", amb)
+        resolved_ids.add(id(call_node))
+    return resolved_ids
+
+
+def _add_function_reference_edges(
+    edges: List[Dict[str, Any]],
+    seen_edges: Set[Tuple[str, str, str, bool]],
+    qual: str,
+    rel: str,
+    references: Sequence[Tuple[ast.Name, _callsites.LexicalScope]],
+    decorated_defs: Sequence[ast.AST],
+    node_to_qual: Dict[int, str],
+    binding_index: _callsites.ModuleBindingIndex,
+) -> None:
+    for name_node, scope in references:
+        resolved = binding_index.resolve_name_node(rel, name_node, scope)
+        func_targets = sorted({atom.target for atom in resolved if atom.kind == "func"})
+        if not func_targets:
+            continue
+        amb = len(func_targets) > 1 or any(atom.kind != "func" for atom in resolved)
+        for target in func_targets:
+            _append_unique_edge(edges, seen_edges, qual, target, "function_reference", amb)
+    for def_node in decorated_defs:
+        target = node_to_qual.get(id(def_node))
         if target:
-            edges.append(_edge(qual, target, "module_import_attr", False))
-            resolved_pairs.add((base, attr))
-    return {call for call in calls if (call[0], call[1]) in resolved_pairs}
+            _append_unique_edge(edges, seen_edges, qual, target, "function_reference", False)
 
 
-def _add_function_reference_edges(edges: List[Dict[str, Any]], qual: str, names: Set[str],
-                                  local: Dict[str, List[str]], imports: Dict[str, str],
-                                  all_funcs: Dict[str, FuncInfo]) -> None:
-    for name in sorted(names):
-        if name in local:
-            amb = len(local[name]) > 1
-            edges.extend(_edge(qual, target, "function_reference", amb) for target in local[name])
-            continue
-        imported = imports.get(name)
-        if imported and "." in imported:
-            module, _, attr = imported.rpartition(".")
-            target = _module_attr_target(module, attr, all_funcs)
-            if target:
-                edges.append(_edge(qual, target, "function_reference", False))
-
-
-def _resolve_edges(all_funcs: Dict[str, FuncInfo], name_to_quals: Dict[str, List[str]],
-                   file_funcs: Dict[str, List[FuncInfo]], file_imports: Dict[str, Dict[str, str]],
-                   trees: Dict[str, ast.Module], *, index_only: bool) -> EdgeResult:
+def _resolve_edges(
+    all_funcs: Dict[str, FuncInfo],
+    name_to_quals: Dict[str, List[str]],
+    parsed_by_rel: Dict[str, ParsedSource],
+    *,
+    index_only: bool,
+) -> EdgeResult:
     edges: List[Dict[str, Any]] = []
+    seen_edges: Set[Tuple[str, str, str, bool]] = set()
     dynamic_unresolved: List[Dict[str, Any]] = []
     dataflow_nodes: Dict[str, Dict[str, List[str]]] = {}
-    resolver = _tresolver.TypeResolver(trees, all_funcs, file_imports)
+    node_to_qual = {id(info["node"]): qual for qual, info in all_funcs.items()}
+    binding_index = _callsites.build_module_binding_index(parsed_by_rel, node_to_qual)
+    scoped_sites = {
+        qual: _callsites.collect_scoped_sites(
+            info["node"],
+            binding_index.module_scopes[info["rel"]],
+            parsed_by_rel[info["rel"]].tc_ifs,
+        )
+        for qual, info in all_funcs.items()
+    }
+    resolver = _tresolver.TypeResolver(
+        parsed_by_rel,
+        all_funcs,
+        binding_index=binding_index,
+        node_to_qual=node_to_qual,
+        scoped_sites=scoped_sites,
+    )
     for qual, info in sorted(all_funcs.items()):
-        if info.get("nested") and isinstance(info["node"], ast.Lambda) and info.get("parent") in all_funcs:
-            edges.append(_edge(str(info["parent"]), qual, "lambda_definition", False))
+        if info["nested"] and isinstance(info["node"], ast.Lambda) and info["parent"] in all_funcs:
+            _append_unique_edge(edges, seen_edges, str(info["parent"]), qual, "lambda_definition", False)
         body = info["body"]
-        bare, attr, dyn, module_attr = _callsites.collect_calls(body)
-        local_targets = _local_function_targets(file_funcs, info)
-        bound_vars = _tresolver.local_bound_names(info, all_funcs) - set(local_targets)
-        references = (body.references - bare) - bound_vars
+        rel = info["rel"]
+        sites = scoped_sites[qual]
         if not index_only:
             dataflow = _flow.collect(body)
             if any(dataflow.values()):
                 dataflow_nodes[qual] = dataflow
-            if dyn:
-                dynamic_unresolved.append({"func": qual, "rel": info["rel"], "line": info["line"], "hints": sorted(dyn)})
-        imports = dict(file_imports.get(info["rel"], {}))
-        imports.update(_tresolver.module_top_aliases(trees.get(info["rel"]), imports))
-        imports.update(_findex.function_import_aliases(body, info["rel"]))
-        _add_bare_edges(edges, qual, bare, local_targets, name_to_quals, imports, all_funcs, bound_vars)
-        _add_function_reference_edges(edges, qual, references, local_targets, imports, all_funcs)
-        resolved_module_attr = _add_imported_module_attr_edges(edges, qual, module_attr, imports, all_funcs)
-        remaining_attr = attr - resolved_module_attr
-        typed_edges, resolved_typed = resolver.resolve_attr_calls(qual, info, remaining_attr, imports)
-        edges.extend(typed_edges)
+            if sites.dynamic:
+                dynamic_unresolved.append(
+                    {"func": qual, "rel": rel, "line": info["line"], "hints": sorted(sites.dynamic)}
+                )
+        _add_bare_edges(edges, seen_edges, qual, rel, sites.bare_calls, binding_index)
+        _add_function_reference_edges(
+            edges, seen_edges, qual, rel, sites.references, sites.decorated_defs, node_to_qual, binding_index
+        )
+        resolved_module_attr = _add_imported_module_attr_edges(
+            edges, seen_edges, qual, rel, sites.attr_calls, binding_index
+        )
+        remaining_attr = [(call, scope) for call, scope in sites.attr_calls if id(call) not in resolved_module_attr]
+        typed_edges, resolved_typed = resolver.resolve_attr_calls(qual, info, remaining_attr)
+        for edge in typed_edges:
+            _append_unique_edge(edges, seen_edges, edge["from"], edge["to"], edge["kind"], bool(edge["ambiguous"]))
+        unresolved_attr = [(call, scope) for call, scope in remaining_attr if id(call) not in resolved_typed]
         _add_attr_edges(
-            edges, qual, info, remaining_attr - resolved_typed,
-            _method_names(file_funcs, info), name_to_quals, all_funcs, imports,
+            edges,
+            seen_edges,
+            qual,
+            info,
+            unresolved_attr,
+            name_to_quals,
+            all_funcs,
+            resolver.visible_imports(rel, qual),
         )
     return edges, dynamic_unresolved, dataflow_nodes
 
@@ -340,7 +349,9 @@ def _graph_metrics(all_funcs: Dict[str, FuncInfo], edges: List[Dict[str, Any]]) 
     graph.add_edges_from((edge["from"], edge["to"]) for edge in edges if not edge["ambiguous"])
     total_graph.add_edges_from((edge["from"], edge["to"]) for edge in edges)
     cycles = _bounded_cycles(nx, graph)
-    islands = [node for node in total_graph.nodes if total_graph.in_degree(node) == 0 and total_graph.out_degree(node) == 0]
+    islands = [
+        node for node in total_graph.nodes if total_graph.in_degree(node) == 0 and total_graph.out_degree(node) == 0
+    ]
     articulation = _articulation_points(nx, graph)
     _write_json("cycles.json", cycles)
     _write_json("islands.json", sorted(islands))
@@ -360,7 +371,8 @@ def _graph_metrics(all_funcs: Dict[str, FuncInfo], edges: List[Dict[str, Any]]) 
 def _high_fan_in(all_funcs: Dict[str, FuncInfo], fan_in: Dict[str, int]) -> List[Dict[str, Any]]:
     rows = (
         {"func": qual, "rel": all_funcs[qual]["rel"], "line": all_funcs[qual]["line"], "fan_in": count}
-        for qual, count in fan_in.items() if count >= 5
+        for qual, count in fan_in.items()
+        if count >= 5
     )
     return sorted(rows, key=lambda item: (-item["fan_in"], item["rel"], item["line"], item["func"]))[:60]
 
@@ -373,22 +385,33 @@ def _functions_payload(
     ambiguous_fan_out: Dict[str, int],
 ) -> Dict[str, Dict[str, Any]]:
     return {
-        qual: {"rel": info["rel"], "line": info["line"], "end": info["end"], "cls": info["cls"],
-               "name": info["name"],
-               "fan_in": fan_in.get(qual, 0) + ambiguous_fan_in.get(qual, 0),
-               "fan_out": fan_out.get(qual, 0) + ambiguous_fan_out.get(qual, 0),
-               "fan_in_confident": fan_in.get(qual, 0),
-               "fan_out_confident": fan_out.get(qual, 0),
-               "fan_in_ambiguous": ambiguous_fan_in.get(qual, 0),
-               "fan_out_ambiguous": ambiguous_fan_out.get(qual, 0)}
+        qual: {
+            "rel": info["rel"],
+            "line": info["line"],
+            "end": info["end"],
+            "cls": info["cls"],
+            "name": info["name"],
+            "fan_in": fan_in.get(qual, 0) + ambiguous_fan_in.get(qual, 0),
+            "fan_out": fan_out.get(qual, 0) + ambiguous_fan_out.get(qual, 0),
+            "fan_in_confident": fan_in.get(qual, 0),
+            "fan_out_confident": fan_out.get(qual, 0),
+            "fan_in_ambiguous": ambiguous_fan_in.get(qual, 0),
+            "fan_out_ambiguous": ambiguous_fan_out.get(qual, 0),
+        }
         for qual, info in all_funcs.items()
     }
 
 
-def _summary(all_funcs: Dict[str, FuncInfo], edges: List[Dict[str, Any]],
-             dynamic_unresolved: List[Dict[str, Any]], dataflow_nodes: Dict[str, Dict[str, List[str]]],
-             risk: List[Dict[str, Any]], high_fan_in: List[Dict[str, Any]],
-             graph_metrics: Dict[str, Any], parse_errors: List[str]) -> Dict[str, Any]:
+def _summary(
+    all_funcs: Dict[str, FuncInfo],
+    edges: List[Dict[str, Any]],
+    dynamic_unresolved: List[Dict[str, Any]],
+    dataflow_nodes: Dict[str, Dict[str, List[str]]],
+    risk: List[Dict[str, Any]],
+    high_fan_in: List[Dict[str, Any]],
+    graph_metrics: Dict[str, Any],
+    parse_errors: List[str],
+) -> Dict[str, Any]:
     return {
         "total_functions": len(all_funcs),
         "total_edges": len(edges),
@@ -404,9 +427,15 @@ def _summary(all_funcs: Dict[str, FuncInfo], edges: List[Dict[str, Any]],
     }
 
 
-def _write_outputs(all_funcs: Dict[str, FuncInfo], edges: List[Dict[str, Any]],
-                   dynamic_unresolved: List[Dict[str, Any]], dataflow_nodes: Dict[str, Dict[str, List[str]]],
-                   parse_errors: List[str], *, index_only: bool) -> None:
+def _write_outputs(
+    all_funcs: Dict[str, FuncInfo],
+    edges: List[Dict[str, Any]],
+    dynamic_unresolved: List[Dict[str, Any]],
+    dataflow_nodes: Dict[str, Dict[str, List[str]]],
+    parse_errors: List[str],
+    *,
+    index_only: bool,
+) -> None:
     fan_in, fan_out, ambiguous_fan_in, ambiguous_fan_out = _fan_counts(edges)
     edges = sorted(edges, key=_edge_key)
     _write_json("functions.json", _functions_payload(all_funcs, fan_in, fan_out, ambiguous_fan_in, ambiguous_fan_out))
@@ -417,7 +446,9 @@ def _write_outputs(all_funcs: Dict[str, FuncInfo], edges: List[Dict[str, Any]],
     graph_metrics = _graph_metrics(all_funcs, edges)
     risk = _flow.risk_rows(dataflow_nodes, all_funcs, fan_in, fan_out)
     high_fan_in = _high_fan_in(all_funcs, fan_in)
-    summary = _summary(all_funcs, edges, dynamic_unresolved, dataflow_nodes, risk, high_fan_in, graph_metrics, parse_errors)
+    summary = _summary(
+        all_funcs, edges, dynamic_unresolved, dataflow_nodes, risk, high_fan_in, graph_metrics, parse_errors
+    )
     _write_json("dynamic_unresolved.json", dynamic_unresolved)
     _write_json("dataflow_nodes.json", dataflow_nodes)
     _write_json("risk_dataflow.json", risk)
@@ -452,7 +483,9 @@ def _print_summary(summary: Dict[str, Any], risk: List[Dict[str, Any]]) -> None:
 
 
 def main(argv: Optional[List[str]] = None) -> None:
-    parser = argparse.ArgumentParser(description="函数级调用图提取器（支持 light 轻量 AST 档与 deep 重型 SCIP/Runtime 档）")
+    parser = argparse.ArgumentParser(
+        description="函数级调用图提取器（支持 light 轻量 AST 档与 deep 重型 SCIP/Runtime 档）"
+    )
     parser.add_argument(
         "--mode",
         choices=("light", "deep"),
@@ -469,10 +502,13 @@ def main(argv: Optional[List[str]] = None) -> None:
         REPO_ROOT = os.path.abspath(args.repo_root)
 
     os.makedirs(OUT_DIR, exist_ok=True)
-    all_funcs, name_to_quals, file_funcs, file_imports, trees, parse_errors = _index_codebase()
+    all_funcs, name_to_quals, parsed_by_rel, parse_errors = _index_codebase()
     _raise_parse_errors(parse_errors)
     edges, dynamic_unresolved, dataflow_nodes = _resolve_edges(
-        all_funcs, name_to_quals, file_funcs, file_imports, trees, index_only=args.index_only,
+        all_funcs,
+        name_to_quals,
+        parsed_by_rel,
+        index_only=args.index_only,
     )
     if args.mode == "deep":
         scip_path = args.scip_index or os.path.join(HERE, "..", "latest", "scip", "index.scip")

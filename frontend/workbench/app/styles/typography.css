@@ -15,7 +15,10 @@
    on machines without it. */
 @font-face {
   font-family: "Microsoft YaHei";
-  src: local("Microsoft YaHei"), local("微软雅黑"), url("../assets/MicrosoftYaHei-Regular.ttf") format("truetype");
+  src:
+    local("Microsoft YaHei"),
+    local("微软雅黑"),
+    url("../assets/MicrosoftYaHei-Regular.ttf") format("truetype");
   font-weight: 400;
   font-style: normal;
   font-display: swap;
@@ -23,18 +26,18 @@
 
 :root {
   /* ---- Family (Win7-offline-friendly system stack) ---- */
-  --font-family: "Segoe UI", "Microsoft YaHei", "Microsoft YaHei UI", system-ui,
-    -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB",
-    "Noto Sans CJK SC", "Noto Sans SC", Arial, sans-serif;
+  --font-family:
+    "Segoe UI", "Microsoft YaHei", "Microsoft YaHei UI", system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC",
+    "Hiragino Sans GB", "Noto Sans CJK SC", "Noto Sans SC", Arial, sans-serif;
   --font-sans: var(--font-family);
   --aps-font: var(--font-family);
 
   /* ---- Size scale (px) — 5 levels + KPI ---- */
-  --font-size-1: 12px;   /* captions, meta, badges */
-  --font-size-2: 13px;   /* secondary body, helper */
-  --font-size-3: 14px;   /* default body */
-  --font-size-4: 17px;   /* card / section heads */
-  --font-size-5: 22px;   /* page titles, section heads */
+  --font-size-1: 12px; /* captions, meta, badges */
+  --font-size-2: 13px; /* secondary body, helper */
+  --font-size-3: 14px; /* default body */
+  --font-size-4: 17px; /* card / section heads */
+  --font-size-5: 22px; /* page titles, section heads */
   --font-size-kpi: 28px; /* KPI tile numerals */
   --font-size-display: 36px; /* risk / hero callout numerals (hero lead steps larger) */
 
@@ -43,9 +46,9 @@
      (not 600) is the canonical weight for any callout numeral.
      400 body · 500 buttons · 600 headings/section heads · 700 numerals/badges/emphasis */
   --font-w-regular: 400; /* @kind font */
-  --font-w-medium: 500;  /* @kind font */
-  --font-w-semibold: 600;/* @kind font */
-  --font-w-bold: 700;    /* @kind font */
+  --font-w-medium: 500; /* @kind font */
+  --font-w-semibold: 600; /* @kind font */
+  --font-w-bold: 700; /* @kind font */
 
   /* ---- Line heights ---- */
 

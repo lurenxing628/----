@@ -14,6 +14,6 @@
     "scripts",
     "*.py"
   ],
-  "note": "死代码疑似项棘轮基线：候选是去掉测试角色后调用图里没有任何边的函数；suspect_dead=没有任何引用，test_only=只有测试代码引用。条目只减不增，受控刷新：python -m tools.scan_dead_code_islands --mode quick --refresh。",
+  "note": "死代码疑似项棘轮基线：候选是去掉测试角色后按确定边求得且无环外非测试入边（含模糊边）的强连通分量成员；suspect_dead=整环无任何环外引用，test_only=整环只有环外测试代码引用。条目只减不增，受控刷新：python -m tools.scan_dead_code_islands --mode quick --refresh。",
   "entries": []
 }

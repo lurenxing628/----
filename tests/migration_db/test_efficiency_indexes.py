@@ -27,12 +27,13 @@ from data.repositories.workbench_command_repo import WorkbenchCommandRepository
 from data.repositories.workbench_process_query_repo import WorkbenchProcessQueryRepository
 from data.repositories.workbench_run_query_repo import WorkbenchRunHistoryQueryRepository
 from tests._support.production_facts_dump import production_facts
+from tests._support.sqlite_connection import ensure_schema
 
 
 @pytest.fixture
 def indexed_db(tmp_path):
     path = str(tmp_path / "efficiency-indexes.sqlite")
-    database.ensure_schema(path, logging.getLogger(__name__))
+    ensure_schema(path, logging.getLogger(__name__))
     conn = database.get_connection(path)
     try:
         yield path, conn

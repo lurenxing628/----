@@ -47,7 +47,7 @@ from tools.path_roles import PRODUCTION, TEST, TOOL, iter_files, iter_role_files
 
 RULE = "over_defense"
 FRONTEND_ROOT = "frontend/workbench/app"
-FRONTEND_SUFFIXES = (".js", ".jsx")
+FRONTEND_SUFFIXES = (".js", ".jsx", ".css")
 SCAN_ROOTS = role_roots((PRODUCTION, TEST, TOOL)) + ("typings", FRONTEND_ROOT)
 XLANG_ROOTS = ("frontend", "tests", "templates", "static", "scripts", "packaging")
 XLANG_SUFFIXES = (".js", ".jsx", ".cjs", ".mjs", ".html", ".json", ".bat", ".ps1", ".spec", ".txt")
@@ -464,6 +464,8 @@ def _frontend_code_hits(rel_path: str, text: str) -> List[Hit]:
 
 
 def _frontend_hits(rel_path: str, text: str) -> List[Hit]:
+    if rel_path.endswith(".css"):
+        return frontend_comment_hits(rel_path, text)
     hits = [
         Hit(rel_path, "js_typeof_command_reset", text.count("\n", 0, match.start()) + 1, "command.reset")
         for match in JS_RESET_RE.finditer(text)

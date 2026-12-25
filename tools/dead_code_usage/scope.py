@@ -18,7 +18,16 @@ COMPREHENSION = "comprehension"
 
 
 class Scope:
-    __slots__ = ("kind", "node", "parent", "locals", "declared_global", "declared_nonlocal")
+    __slots__ = (
+        "kind",
+        "node",
+        "parent",
+        "locals",
+        "declared_global",
+        "declared_nonlocal",
+        "is_generator",
+        "_binding_cache",
+    )
 
     def __init__(self, kind: str, node: ast.AST, parent: Optional[Scope]) -> None:
         self.kind = kind
@@ -27,6 +36,8 @@ class Scope:
         self.locals: Set[str] = set()
         self.declared_global: Set[str] = set()
         self.declared_nonlocal: Set[str] = set()
+        self.is_generator = False
+        self._binding_cache: Dict[str, Optional[Scope]] = {}
 
     def module_scope(self) -> Scope:
         scope = self
@@ -39,19 +50,26 @@ class Scope:
 
         类作用域只对自己的类体直接可见：方法与类体内的推导式都跳过它。
         """
+        cache = self._binding_cache
+        if name in cache:
+            return cache[name]
         scope: Optional[Scope] = self
         own = True
+        result: Optional[Scope] = None
         while scope is not None:
             if scope.kind == CLASS and not own:
                 scope = scope.parent
                 continue
             if name in scope.declared_global:
-                return scope.module_scope()
+                result = scope.module_scope()
+                break
             if name in scope.locals and name not in scope.declared_nonlocal:
-                return scope
+                result = scope
+                break
             scope = scope.parent
             own = False
-        return None
+        cache[name] = result
+        return result
 
 
 def build_scopes(tree: ast.Module) -> Dict[int, Scope]:
@@ -133,6 +151,13 @@ def _scan(node: ast.AST, scope: Scope, scopes: Dict[int, Scope]) -> None:
         scope.declared_global.update(node.names)
     elif isinstance(node, ast.Nonlocal):
         scope.declared_nonlocal.update(node.names)
+    elif isinstance(node, (ast.Yield, ast.YieldFrom)):
+        owner = scope
+        while owner.kind == COMPREHENSION and owner.parent is not None:
+            owner = owner.parent
+        owner.is_generator = True
+        if node.value is not None:
+            _scan(node.value, scope, scopes)
     elif isinstance(node, ast.ExceptHandler):
         if node.name:
             scope.locals.add(node.name)

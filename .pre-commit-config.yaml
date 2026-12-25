@@ -11,7 +11,7 @@ repos:
         entry: python tools/git_hook_checks.py check-format --staged
         language: system
         pass_filenames: false
-        files: '([.]pyi?$|^solver_go/.*[.]go$|^frontend/workbench/app/.*[.]jsx?$|^biome[.]json$|^scripts/workbench/package[.]json$|^pyproject[.]toml$)'
+        files: '([.]pyi?$|^solver_go/.*[.]go$|^frontend/workbench/app/.*[.](?:jsx?|css)$|^biome[.]json$|^scripts/workbench/package[.]json$|^pyproject[.]toml$)'
         stages: [pre-commit]
       - id: block-local-artifacts
         name: block local runtime/generated artifacts

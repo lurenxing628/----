@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import gc
-import importlib
 import logging
 import os
 from contextlib import contextmanager
@@ -19,6 +18,7 @@ from core.infrastructure.logging import AppLogger
 from core.infrastructure.runtime_paths import resolve_runtime_paths
 from core.services.workbench.facts.system_journal import system_journal_directory
 from web.bootstrap import workbench_request_lifecycle as request_lifecycle_mod
+from web.bootstrap.factory import create_app_core
 from web.bootstrap.schedule_config import bootstrap_schedule_config
 from web.bootstrap.workbench_request_lifecycle_state import WorkbenchRequestLifecycle
 from web.runtime_host import (
@@ -191,17 +191,13 @@ def _release_shared_app(slot: _SharedAppSlot) -> bool:
     return gate_clean and (slot.app.wsgi_app is slot.base_wsgi_app)
 
 
-def _create_fresh_app() -> Flask:
-    return importlib.import_module("app").create_app()
-
-
 @contextmanager
 def borrow_shared_app() -> Iterator[Flask]:
     """借出绑定当前 `APS_*` 环境的 Flask app；开发态默认跨用例复用蓝图与路由表，退出时对称复位。"""
     global _SLOT
 
     if not _can_use_shared_app():
-        fresh = _create_fresh_app()
+        fresh = create_app_core()
         try:
             yield fresh
         finally:
@@ -211,7 +207,7 @@ def borrow_shared_app() -> Iterator[Flask]:
 
     slot = _SLOT
     if slot is None:
-        app = _create_fresh_app()
+        app = create_app_core()
         gate = app.extensions.get(REQUEST_LIFECYCLE_EXTENSION)
         if app.extensions.get(_RECOVERY_EXT) or not isinstance(gate, WorkbenchRequestLifecycle):
             try:

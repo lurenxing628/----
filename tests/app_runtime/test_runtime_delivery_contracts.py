@@ -28,7 +28,7 @@ import web.bootstrap.launcher_runtime_lock as lock_mod
 from core.infrastructure import database as database_mod
 from core.infrastructure import sqlite_udf
 from core.infrastructure.backup import admit_backup
-from core.infrastructure.database import ensure_schema, get_connection
+from core.infrastructure.database import get_connection
 from core.infrastructure.kernel_session import PORTABLE_SOLVER_REL_PATH, solver_binary_path
 from core.infrastructure.migration_state import CURRENT_SCHEMA_VERSION
 from core.infrastructure.sqlite_integrity import BackupIntegrityError
@@ -36,10 +36,11 @@ from scripts import portable_release, ready_portable_delivery
 from scripts.check_win7_build import REPO_ROOT, sqlite_runtime_errors
 from scripts.prepare_win7_offline import SQLITE_PTH_LINE, load_manifest, stage_sqlite
 from tests._support.excel_templates import point_env_at_shared
-from tests._support.sqlite_connection import open_readonly_immutable
+from tests._support.sqlite_connection import ensure_schema, open_readonly_immutable
 from tests._support.workbench_web_contract import boot_payload
 from web.bootstrap import launcher_cleanup_result as cleanup_mod
 from web.bootstrap.entrypoint import EntryPointDeps
+from web.bootstrap.factory import create_app_core
 from web.bootstrap.launcher_health import probe_runtime_health_result
 from web.bootstrap.launcher_lock_result import read_runtime_lock_result
 from web.bootstrap.launcher_paths import db_scope_lock_path, resolve_runtime_db_path, runtime_lock_path
@@ -532,7 +533,8 @@ def test_local_http_clients_bypass_system_proxy_for_loopback(tmp_path: Path, mon
 def test_app_create_app_smoke(db_env, monkeypatch) -> None:
     monkeypatch.setenv("SECRET_KEY", "aps-smoke-app-key")
     assert not hasattr(app_mod, "app")
-    client = app_mod.create_app().test_client()
+    assert callable(app_mod._entrypoint_module().app_main)
+    client = create_app_core().test_client()
     root = client.get("/")
     assert root.status_code == 302 and root.headers["Location"] == "/workbench"
     boot = boot_payload(client.get(root.headers["Location"]))

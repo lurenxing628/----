@@ -1,7 +1,8 @@
 """反过度防御扫描的注释规则：OD-C2 开脱注释（excuse_comment）与 OD-C1 屏蔽指令/待办（suppression_or_todo_comment）。
 
-只取真实注释，不看字符串字面量与 JSX 文本：Python 用 tokenize 的 COMMENT 记号；前端 .js/.jsx 用 `re.search`
-跳到下一个有意义的记号，按四种模式取 `//...`、`/*...*/`：
+只取真实注释，不看字符串字面量与 JSX 文本：Python 用 tokenize 的 COMMENT 记号；前端 .css 用分支互斥、零回溯的
+线性正则跳过转义斜杠/引号、单/双引号字符串（含转义与 CRLF 跨行）与无引号 `url(...)` 后提取 `/*...*/` 块注释；前端 .js/.jsx 用
+`re.search` 跳到下一个有意义的记号，按四种模式取 `//...`、`/*...*/`：
 
 - JS：整段跳过单/双引号字符串；`/` 按前一有效记号定性——前一记号是值（`return`、`typeof` 等关键字以外的
   标识符、数字、`]`、`++`/`--`、字符串、正则、普通括号闭合、模板或 JSX 元素结束）时是除号，否则先试正则字面量；
@@ -15,8 +16,9 @@
 与栈顶对不上的闭合不动栈。命中的行号是注释里命中词所在的行。
 
 - 开脱说法（大小写不敏感）：为了兼容、兜底、防御性、临时绕过、workaround、just in case。
-- 屏蔽指令与待办标记（大小写不敏感）：Python 为 noqa、type: ignore、pyright: ignore，前端为 eslint-disable、
-  @ts-ignore、@ts-expect-error，两边都查 TODO/FIXME/HACK/XXX。
+- 屏蔽指令与待办标记（大小写不敏感）：Python 为 noqa、type: ignore、pyright: ignore 与格式跳过指令；前端 JS/JSX
+  为 biome-ignore format（含多类别写法）、eslint-disable、@ts-ignore、@ts-expect-error，CSS 为 biome-ignore
+  format（含多类别写法）；三者都查 TODO/FIXME/HACK/XXX。
 """
 
 from __future__ import annotations
@@ -31,12 +33,25 @@ from tools.over_defense_findings import Hit
 # 词表写在字符串里而不是注释里：扫描器读到自己的源码时不会自我命中。
 EXCUSE_RE = re.compile(r"为了兼容|兜底|防御性|临时绕过|workaround|just in case", re.IGNORECASE)
 FORMAT_SKIP = re.compile(r"\b(?:fmt:\s*(?:off|skip)|yapf:\s*disable)\b", re.ASCII | re.IGNORECASE)
+_TODO_MARKERS = r"\b(?:TODO|FIXME|HACK|XXX)\b"
 PY_SUPPRESS_RE = re.compile(
-    FORMAT_SKIP.pattern + r"|\bnoqa\b|(?:type|pyright):\s*ignore|\b(?:TODO|FIXME|HACK|XXX)\b", re.IGNORECASE | re.ASCII
+    FORMAT_SKIP.pattern + r"|\bnoqa\b|(?:type|pyright):\s*ignore|" + _TODO_MARKERS,
+    re.IGNORECASE | re.ASCII,
 )
 JS_SUPPRESS_RE = re.compile(
-    r"biome-ignore(?:-all|-start)?\s+format\b|eslint-disable|@ts-ignore|@ts-expect-error|\b(?:TODO|FIXME|HACK|XXX)\b",
+    r"eslint-disable|@ts-ignore|@ts-expect-error|" + _TODO_MARKERS,
     re.IGNORECASE | re.ASCII,
+)
+CSS_SUPPRESS_RE = re.compile(_TODO_MARKERS, re.IGNORECASE | re.ASCII)
+_BIOME_PREFIX_RE = re.compile(r"[Bb][Ii][Oo][Mm][Ee][-_][Ii][Gg][Nn][Oo][Rr][Ee](-ALL|-all|-START|-start|-END|-end)?")
+_BIOME_STEP_RE = re.compile(r"[ \t]*(?:(:)|([^ \t:()]+))")
+_BIOME_CATEGORY_RE = re.compile(r"[a-z][A-Za-z0-9]*(?:/[A-Za-z0-9_]+)*\Z")
+_CSS_TOKEN_RE = re.compile(
+    r"(/\*[\s\S]*?(?:\*/|\Z))"
+    r"""|\\[\\/"']"""
+    r'|"(?:[^"\\\r\n]|\\(?:\r\n|[\s\S]))*"'
+    r"|'(?:[^'\\\r\n]|\\(?:\r\n|[\s\S]))*'"
+    r"""|(?i:(?<![A-Za-z0-9_-])url\(\s*(?![\s"'])(?:[^"'()\\\s]|\\(?:\r\n|[\s\S]))+\s*\))"""
 )
 
 JS, TAG, TAG_SUPPRESSED, TEXT, TEMPLATE = "js", "tag", "tag_suppressed", "text", "template"
@@ -481,6 +496,21 @@ class _JsLexer:
             self.mode, self.prev = JS, VALUE
 
 
+def css_comments(text: str) -> List[Tuple[int, str]]:
+    """前端 CSS 源码里的真实块注释 (起始行, 原文)。"""
+    comments: List[Tuple[int, str]] = []
+    line, counted = 1, 0
+    for match in _CSS_TOKEN_RE.finditer(text):
+        comment = match.group(1)
+        if comment is None:
+            continue
+        start = match.start()
+        line += text.count("\n", counted, start)
+        counted = start
+        comments.append((line, comment))
+    return comments
+
+
 def js_comments(text: str) -> List[Tuple[int, str]]:
     """前端源码里的真实注释 (起始行, 原文)。"""
     return _JsLexer(text).run()
@@ -500,28 +530,120 @@ def js_copy_texts(text: str) -> List[Tuple[int, str]]:
     return lexer.copy_texts
 
 
+def _match_biome_header(stripped: str, offset: int, comment: str) -> Optional[Tuple[int, str]]:
+    prefix = _BIOME_PREFIX_RE.match(stripped)
+    if prefix is None:
+        return None
+    suffix = prefix.group(1)
+    canonical = "biome-ignore" if suffix is None else f"biome-ignore{suffix.lower()}"
+    if canonical not in comment:
+        return None
+    pos, end = prefix.end(), len(stripped)
+    hit_end: Optional[int] = None
+    while pos < end:
+        step = _BIOME_STEP_RE.match(stripped, pos)
+        if step is None:
+            return None
+        colon = step.group(1)
+        pos = step.end()
+        if colon is not None:
+            if hit_end is None or not stripped[pos:].strip():
+                return None
+            return offset, stripped[:hit_end]
+        category = step.group(2)
+        if category == "format":
+            if hit_end is None:
+                hit_end = pos
+        elif category.startswith("format/") or _BIOME_CATEGORY_RE.match(category) is None:
+            return None
+        if pos < end and stripped[pos] == "(":
+            close = stripped.find(")", pos + 1)
+            if close == -1:
+                return None
+            pos = close + 1
+    return None
+
+
+def biome_format_skip(comment: str) -> Optional[Tuple[int, str]]:
+    """解析单条 JS/CSS 注释是否含 Biome 格式化抑制指令；命中返回 (起始偏移, 前缀至首个 format 类别的片段)。"""
+    if comment.startswith("//"):
+        line_body = comment[2:].split("\n", 1)[0].split("\r", 1)[0]
+        stripped = line_body.lstrip()
+        return _match_biome_header(stripped, 2 + len(line_body) - len(stripped), comment)
+    if not comment.startswith("/*"):
+        return None
+    inner = comment[2:-2] if comment.endswith("*/") else comment[2:]
+    pos, inner_len = 0, len(inner)
+    while pos <= inner_len:
+        nl = inner.find("\n", pos)
+        if nl == -1:
+            raw_end, next_pos = inner_len, inner_len + 1
+        else:
+            raw_end = nl - 1 if nl > pos and inner[nl - 1] == "\r" else nl
+            next_pos = nl + 1
+        line_body = inner[pos:raw_end]
+        stripped = line_body.lstrip()
+        if stripped.startswith("*"):
+            stripped = stripped.lstrip("*").lstrip()
+        matched = _match_biome_header(stripped, 2 + pos + len(line_body) - len(stripped), comment)
+        if matched is not None:
+            return matched
+        pos = next_pos
+    return None
+
+
+class _CommentRule(NamedTuple):
+    kind: str
+    prefilter: Callable[[str], bool]
+    match: Callable[[str], Optional[Tuple[int, str]]]
+
+
+def _regex_rule(kind: str, pattern: Pattern[str]) -> _CommentRule:
+    def _match(comment: str) -> Optional[Tuple[int, str]]:
+        hit = pattern.search(comment)
+        return None if hit is None else (hit.start(), hit.group())
+
+    return _CommentRule(kind, lambda text: pattern.search(text) is not None, _match)
+
+
+def _frontend_suppress_rule(pattern: Pattern[str]) -> _CommentRule:
+    def _prefilter(text: str) -> bool:
+        return "biome-ignore" in text or pattern.search(text) is not None
+
+    def _match(comment: str) -> Optional[Tuple[int, str]]:
+        biome = biome_format_skip(comment)
+        if biome is not None:
+            return biome
+        hit = pattern.search(comment)
+        return None if hit is None else (hit.start(), hit.group())
+
+    return _CommentRule("suppression_or_todo_comment", _prefilter, _match)
+
+
 def _comment_hits(
     rel_path: str,
     text: str,
     extract: Callable[[str], List[Tuple[int, str]]],
-    rules: Tuple[Tuple[str, Pattern[str]], ...],
+    rules: Tuple[_CommentRule, ...],
 ) -> List[Hit]:
     # 注释是源码的子串：全文都没有词表里的词时不必提取注释。
-    if not any(pattern.search(text) for _, pattern in rules):
+    if not any(rule.prefilter(text) for rule in rules):
         return []
     hits: List[Hit] = []
     for line, comment in extract(text):
-        for kind, pattern in rules:
-            match = pattern.search(comment)
-            if match is not None:
-                hits.append(Hit(rel_path, kind, line + comment.count("\n", 0, match.start()), match.group()))
+        for rule in rules:
+            matched = rule.match(comment)
+            if matched is not None:
+                offset, symbol = matched
+                hits.append(Hit(rel_path, rule.kind, line + comment.count("\n", 0, offset), symbol))
     return hits
 
 
-_EXCUSE = ("excuse_comment", EXCUSE_RE)
-_PY_RULES = (_EXCUSE, ("suppression_or_todo_comment", PY_SUPPRESS_RE))
-_FORMAT_RULES = (("suppression_or_todo_comment", FORMAT_SKIP),)
-_JS_RULES = (_EXCUSE, ("suppression_or_todo_comment", JS_SUPPRESS_RE))
+_EXCUSE = _regex_rule("excuse_comment", EXCUSE_RE)
+_PY_RULES = (_EXCUSE, _regex_rule("suppression_or_todo_comment", PY_SUPPRESS_RE))
+_FORMAT_RULES = (_regex_rule("suppression_or_todo_comment", FORMAT_SKIP),)
+_JS_RULES = (_EXCUSE, _frontend_suppress_rule(JS_SUPPRESS_RE))
+_CSS_RULES = (_EXCUSE, _frontend_suppress_rule(CSS_SUPPRESS_RE))
 
 
 def python_comment_hits(rel_path: str, text: str, *, format_only: bool = False) -> List[Hit]:
@@ -529,4 +651,6 @@ def python_comment_hits(rel_path: str, text: str, *, format_only: bool = False) 
 
 
 def frontend_comment_hits(rel_path: str, text: str) -> List[Hit]:
+    if rel_path.endswith(".css"):
+        return _comment_hits(rel_path, text, css_comments, _CSS_RULES)
     return _comment_hits(rel_path, text, js_comments, _JS_RULES)

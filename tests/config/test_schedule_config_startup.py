@@ -13,12 +13,7 @@ from core.services.scheduler.config.config_snapshot import build_schedule_config
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.wb_run_support import JobCase
-
-
-def create_application():
-    from app import create_app
-
-    return create_app()
+from web.bootstrap.factory import create_app_core
 
 
 def config_rows(conn):
@@ -35,7 +30,7 @@ def test_fresh_application_first_real_worker_run_needs_no_config_page(db_env):
     conn = get_connection(db_env)
     try:
         assert conn.execute("SELECT COUNT(*) FROM ScheduleConfig").fetchone()[0] == 0
-        app = create_application()
+        app = create_app_core()
         assert _stored_snapshot(conn).sort_strategy.value == get_field_spec("sort_strategy").default
         assert conn.execute("SELECT COUNT(*) FROM ScheduleConfig").fetchone()[0] == len(list_config_fields())
         initialized = config_rows(conn)
@@ -58,7 +53,7 @@ def test_fresh_application_first_real_worker_run_needs_no_config_page(db_env):
         assert outcome["candidates"]
         assert conn.execute("SELECT COUNT(*) FROM WorkbenchRunCandidateTasks").fetchone()[0] > 0
         assert config_rows(conn) == initialized
-        create_application()
+        create_app_core()
         assert config_rows(conn) == initialized
     finally:
         conn.close()
@@ -66,7 +61,7 @@ def test_fresh_application_first_real_worker_run_needs_no_config_page(db_env):
 
 @pytest.mark.parametrize("damage", ["missing", "invalid"])
 def test_restart_preserves_existing_missing_or_invalid_configuration(db_env, damage):
-    create_application()
+    create_app_core()
     conn = get_connection(db_env)
     try:
         if damage == "missing":
@@ -75,7 +70,7 @@ def test_restart_preserves_existing_missing_or_invalid_configuration(db_env, dam
             conn.execute("UPDATE ScheduleConfig SET config_value='bad-strategy' WHERE config_key='sort_strategy'")
         conn.commit()
         before = config_rows(conn)
-        create_application()
+        create_app_core()
         assert config_rows(conn) == before
         with pytest.raises(ValidationError) as exc:
             _stored_snapshot(conn)

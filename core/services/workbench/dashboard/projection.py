@@ -32,8 +32,6 @@ def observation(
     code,
     message,
     source_revision,
-    *,
-    evaluation_gap=None,
 ):
     return {
         "category": category_name,
@@ -42,7 +40,6 @@ def observation(
         "source": source,
         "risk": {"active": active, "code": code, "message": message},
         "_guard": {"source_revision": source_revision},
-        "_evaluation_gap": evaluation_gap,
     }
 
 

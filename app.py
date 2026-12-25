@@ -1,12 +1,9 @@
 from __future__ import annotations
 
 import time
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 _PYTHON_STARTED_AT = time.perf_counter()
-
-if TYPE_CHECKING:
-    from flask import Flask
 
 PRELAUNCH_PUBLIC_MESSAGE = "应用启动失败：程序文件加载失败，请把 launcher.log 发给维护人员排查。"
 
@@ -31,10 +28,6 @@ def _entrypoint_module() -> Any:
     from web.bootstrap.entrypoint_loader import load_entrypoint
 
     return load_entrypoint(__file__, _PYTHON_STARTED_AT)
-
-
-def create_app() -> Flask:
-    return _entrypoint_module().create_app()
 
 
 def main(argv=None, deps=None) -> int:

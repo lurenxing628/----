@@ -35,7 +35,6 @@ from .calendar_capture import (
     capture_resource_calendar,
     project_resource_pressure,
 )
-from .catalogs import candidate_catalog
 from .downtime import DowntimeHits, count_downtime_overlaps, downtime, scan_downtime_hits, stored_time
 from .execution import actual, assessed_count
 from .planned_basis import count_planned_basis, resolve_planned_basis
@@ -213,7 +212,6 @@ class DashboardFacts:
         self.occupancy: VersionOccupancy = EMPTY_VERSION_OCCUPANCY
         self.planned_task_rows, self.planned_tasks = [], []
         self.planned_basis_count: int = 0
-        self.candidates = {"state": "unavailable", "run_count": None, "issues": []}
         # 读快照里读出的计划窗口日历来源；资源压力在首次使用时由它投影。
         self._calendar_capture: Optional[ResourceCalendarCapture] = None
         self._pressure: Optional[Tuple[Dict[str, Any], Optional[ResourcePressureMetrics]]] = None
@@ -241,9 +239,8 @@ class DashboardFacts:
     def load(
         self,
         *,
-        include_candidates: bool = True,
         include_execution: bool = True,
-        include_downtime_revisions: bool = True,
+        include_downtime_revisions: bool,
         include_planned_basis: bool = False,
     ):
         """Read sources under the caller's snapshot; downstream projections work on them without SQLite."""
@@ -251,7 +248,6 @@ class DashboardFacts:
             self.repo = DashboardSourceRepository(self.conn)
             self.context = PlanReadContext(self.conn)
             return self._load_sources(
-                include_candidates=include_candidates,
                 include_execution=include_execution,
                 include_downtime_revisions=include_downtime_revisions,
                 include_planned_basis=include_planned_basis,
@@ -260,10 +256,9 @@ class DashboardFacts:
     def _load_sources(
         self,
         *,
-        include_candidates,
         include_execution,
         include_downtime_revisions,
-        include_planned_basis=False,
+        include_planned_basis,
     ):
         for table in ("SchemaVersion", "Batches"):
             self.raw[table] = self.repo.table(table)
@@ -279,8 +274,6 @@ class DashboardFacts:
             self.raw["scheduled_or_reported_batch_ids"] = self._plan_batch_ids | self.repo.reported_active_batch_ids()
         else:
             self.raw["scheduled_or_reported_batch_ids"] = frozenset()
-        if include_candidates:
-            self.candidates = candidate_catalog(self.conn)
         return self
 
     def pending_batches(self) -> List[Dict[str, Any]]:
@@ -407,7 +400,7 @@ class DashboardFacts:
             return
         self.planned_basis_count = count_planned_basis(self.conn, version, task_rows) - sum(exited.values())
 
-    def _captured_plan(self, context, *, include_execution, include_downtime_revisions, include_planned_basis=False):
+    def _captured_plan(self, context, *, include_execution, include_downtime_revisions, include_planned_basis):
         history = context.repo.latest_history_row()
         if history is None:
             self.plan_issues = [
@@ -459,7 +452,7 @@ class DashboardFacts:
         *,
         include_execution,
         include_downtime_revisions,
-        include_planned_basis=False,
+        include_planned_basis,
     ):
         self.task_rows = original_rows
         self._project_tasks(scope.plan_ref, entry.version, original_rows)

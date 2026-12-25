@@ -80,5 +80,5 @@ html[data-theme="dark"] {
   --wb-primary-button-bg: var(--ui-primary-hover);
   --wb-primary-button-text: var(--ui-bg);
   --wb-primary-button-hover-bg: var(--ui-primary-hover);
-  --wb-modal-backdrop-dim: brightness(.5);
+  --wb-modal-backdrop-dim: brightness(0.5);
 }

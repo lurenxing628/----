@@ -1,8 +1,6 @@
 """External disposition handling on the unified dashboard ledger."""
 
-from core.models.workbench_dashboard import bounded
 from core.shared.strict_json import clone_json
-from data.repositories.workbench_dashboard_repo import WorkbenchDashboardRepository
 
 from .policy import mapped_anchors
 
@@ -93,20 +91,3 @@ def external_identities(repo, receipts, stored_by_anchor):
     if missing_refs:
         identities.update(mapped_anchors(repo.mappings("external", missing_refs), missing_refs))
     return identities
-
-
-class DashboardExternalHandling:
-    def __init__(self, conn):
-        self.repo = WorkbenchDashboardRepository(conn)
-
-    def read(self, receipts, stored, stored_by_anchor):
-        """The receipts' handled observations and the external category's handling counts."""
-        mappings = external_identities(self.repo, receipts, stored_by_anchor)
-        observations = []
-        for ref, mapped in mappings.items():
-            saved = stored.get(mapped["item_ref"])
-            projected = project_external_item(mapped["item_ref"], ref, receipts[ref], saved)
-            if projected is not None:
-                observations.append((projected, saved, mapped))
-        handling = handling_counts([row for row in stored.values() if row["category"] == "external"])
-        return bounded(observations), handling

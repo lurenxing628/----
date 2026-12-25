@@ -116,7 +116,7 @@ def render_ledger_markdown(ledger: Dict[str, Any]) -> str:
         - 本台账仅管辖超长文件（`oversize_allowlist`）、高圈复杂度（`complexity_allowlist`）、静默回退（`silent_fallback`）与已接受风险（`accepted_risks`）四类受控登记。
         - 全量 pytest 不登记测试债务：`tools/check_full_test_debt.py` 对任何失败或 xfail 直接拒绝。
         - 分层与代码边界棘轮（SQL 边界与仓储策略 `tools/scan_sql_boundary.py`、跨模块私有导入 `tools/scan_private_imports.py`、失效仓库路径字面量 `tools/scan_dead_path_literals.py`、反过度防御信号 `tools/scan_over_defense.py`、循环依赖 `tools/scan_import_cycles.py`、疑似死代码孤岛 `tools/scan_dead_code_islands.py`）各自维护在 `.codestable/checkup/*_baseline.json`，不并入本台账结构块。
-        - 经典多页 HTML 路由、`RequestServices` 容器与旧双轨入口已退役；当前生产入口统一为 `app.py`（`create_app()`）与 `web/routes/workbench/`。
+        - 经典多页 HTML 路由、`RequestServices` 容器与旧双轨入口已退役；当前生产入口统一为 `app.py`（`main()` → `web/bootstrap/entrypoint.py::create_runtime_host` → `web/bootstrap/factory.py::create_app_core`）与 `web/routes/workbench/`。
         - 本节是人工治理说明，不改变当前静默回退门禁分类口径。
 
         ## 受控结构块

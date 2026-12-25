@@ -85,8 +85,8 @@ def _isolate_factory_exit_backup_globals():
 
 
 # ---- 共享 DB/app fixture ----
-# 磁盘库与内存库统一走 tests._support.schema_template 进程级只读模板克隆（首次由生产 ensure_schema
-# 构建，之后 shutil.copyfile / sqlite3.Connection.backup 复制）；app_client 默认复用会话级 Flask app
+# 磁盘库与内存库统一走 tests._support.schema_template 进程级只读模板克隆（首次由当前 schema.sql
+# 建库初始化，之后 shutil.copyfile / sqlite3.Connection.backup 复制）；app_client 默认复用会话级 Flask app
 # 并在每例对称重绑独立 DB 与运行时状态，避免每例重复编译 238 条 Werkzeug 路由。
 
 
@@ -108,7 +108,7 @@ def mem_conn():
 
 @pytest.fixture
 def db_path(tmp_path):
-    """临时文件库路径（str），从进程级 ensure_schema 模板库克隆，满足完整迁移契约。"""
+    """临时文件库路径（str），从进程级 schema 模板库克隆，满足当前完整 schema 契约。"""
     path = tmp_path / "aps_test.db"
     clone_schema_db(path, schema_path=SCHEMA_PATH)
     return str(path)
@@ -148,7 +148,7 @@ def app_client(db_env):
 
 @pytest.fixture
 def schema_path():
-    """schema.sql 的绝对路径（str），供需自建特定版本旧库（迁移测试）而不能用 db_path 的用例。"""
+    """schema.sql 的绝对路径（str），供需直接读取当前 schema.sql 定义而不能用 db_path 的用例。"""
     return str(SCHEMA_PATH)
 
 

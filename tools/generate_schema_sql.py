@@ -33,7 +33,7 @@ HEADER = (
 )
 
 
-def _initialize_baseline_connection(conn: sqlite3.Connection) -> None:
+def initialize_baseline_connection(conn: sqlite3.Connection) -> None:
     """在已打开连接上按登记顺序写入全部 DDL、CURRENT_SCHEMA_VERSION 与种子行。"""
     for source in DDL_SOURCES:
         for sql in source().values():
@@ -42,17 +42,6 @@ def _initialize_baseline_connection(conn: sqlite3.Connection) -> None:
     for seed in SEED_STATEMENT_SOURCES:
         conn.execute(seed())
     conn.commit()
-
-
-def build_baseline_database(work_dir: Path) -> Path:
-    """直接由 DDL 模块构建 CURRENT_SCHEMA_VERSION 基线库。"""
-    db_path = work_dir / "generated.db"
-    conn = get_connection(str(db_path))
-    try:
-        _initialize_baseline_connection(conn)
-    finally:
-        conn.close()
-    return db_path
 
 
 def render_schema_sql(conn: sqlite3.Connection) -> str:
@@ -77,7 +66,7 @@ def render_schema_sql(conn: sqlite3.Connection) -> str:
 def generate_schema_text() -> str:
     conn = get_connection(":memory:")
     try:
-        _initialize_baseline_connection(conn)
+        initialize_baseline_connection(conn)
         return render_schema_sql(conn)
     finally:
         conn.close()
