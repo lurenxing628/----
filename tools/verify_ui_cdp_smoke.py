@@ -60,6 +60,8 @@ def find_chrome_binary(explicit: Optional[str] = None) -> Optional[str]:
         if found:
             return found
     for fixed in (
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
         "/usr/bin/google-chrome",
         "/usr/bin/chromium",
         "/usr/bin/chromium-browser",
