@@ -123,10 +123,6 @@ def resolve_external_group_label(
     return group_labels[(batch_id, group_ref, piece_id)]
 
 
-def with_external_group_label(effort: Mapping[str, Any], label: Optional[str]) -> Dict[str, Any]:
-    return {**effort, "external_group_label": label}
-
-
 def project_operation_effort(
     runtime,
     standard,

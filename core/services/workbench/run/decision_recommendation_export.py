@@ -211,7 +211,6 @@ def _explanations(data):
 def materialize_recommendation_export(source) -> None:
     """Read what ``recommendation_export_records`` writes beyond the overview or summary: every candidate's (and an
     admission official reference's) saved deliveries and completion with its remaining operations."""
-    _ = source.external_group_labels
     keys = [row["candidate_ref"] for row in source.rows]
     if source.comparison_mode == "admission_official":
         keys.append("reference")

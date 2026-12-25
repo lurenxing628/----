@@ -6,20 +6,14 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from core.models.content import read_stored_json
 from core.models.workbench_changeover import CHANGEOVER_METRIC_VERSION
 from core.models.workbench_run_candidate import reference, reject
-from core.models.workbench_run_effort import public_operation_effort
 from core.services.workbench.facts.arrangement_segments import arrangement_resource_refs
 from core.services.workbench.facts.decision_metrics import METRIC_VERSION
 from core.services.workbench.facts.decision_read_models import us_bounds
-from core.services.workbench.facts.preparation_projection import (
-    preparation_delta,
-    public_preparation_delta,
-    resolve_external_group_label,
-    with_external_group_label,
-)
+from core.services.workbench.facts.preparation_projection import preparation_delta, public_preparation_delta
 from core.shared.pagination import page_dict
 
 from .decision_impact import drill_target
-from .decision_queries import saved_batch_options
+from .decision_queries import public_decision_effort, saved_batch_options
 from .decision_session import DecisionLoad, decision_snapshot_scope, decision_source, sealed_load
 from .decision_source import AdmittedDecisionQuery
 
@@ -95,52 +89,30 @@ def preparation_options(source, section):
     return {"machines": sorted(machines.values(), key=lambda row: (row["label"], row["ref"])), "batches": batches}
 
 
-def _prep_side(prep, arr_obj, saved_machine, *, formal: bool, external_group_label: Optional[str]):
+def _prep_side(source, cat, prep, arr_obj, *, formal: bool):
     task = arr_obj["segment"] if arr_obj is not None else None
     if task is not None:
         machine = task["machine"]
         basis = "saved_arrangement"
     else:
-        machine = None if formal else saved_machine
+        machine = None if formal else cat["saved_machine"]
         basis = "admission_requirement" if machine is not None else None
     return {
-        **with_external_group_label(public_operation_effort(prep), external_group_label),
+        **public_decision_effort(source, cat, prep),
         "machine": machine,
         "machine_basis": basis,
         "arrangement": {field: task[field] for field in _PREP_ARR_FIELDS} if task is not None else None,
     }
 
 
-def _materialize_prep_row(source, row, window_bounds, *, group_labels, include_drill: bool):
+def _materialize_prep_row(source, row, window_bounds, *, include_drill: bool):
     cat = read_stored_json(row["label_json"], dict)
     ref = cat["operation_ref"]
     b_arr = read_stored_json(row["b_arr_json"], dict) if row["b_arr_json"] is not None else None
     a_arr = read_stored_json(row["a_arr_json"], dict) if row["a_arr_json"] is not None else None
     before_prep, after_prep = read_stored_json(row["b_prep_json"], dict), read_stored_json(row["a_prep_json"], dict)
-    previous = _prep_side(
-        before_prep,
-        b_arr,
-        cat["saved_machine"],
-        formal=source.comparison_mode == "admission_official",
-        external_group_label=resolve_external_group_label(
-            group_labels,
-            batch_id=cat["batch_label"],
-            group_ref=before_prep["external_group_id"],
-            piece_id=cat["piece_id"],
-        ),
-    )
-    selected = _prep_side(
-        after_prep,
-        a_arr,
-        cat["saved_machine"],
-        formal=False,
-        external_group_label=resolve_external_group_label(
-            group_labels,
-            batch_id=cat["batch_label"],
-            group_ref=after_prep["external_group_id"],
-            piece_id=cat["piece_id"],
-        ),
-    )
+    previous = _prep_side(source, cat, before_prep, b_arr, formal=source.comparison_mode == "admission_official")
+    selected = _prep_side(source, cat, after_prep, a_arr, formal=False)
     deltas = {
         name + "_hours": public_preparation_delta(
             preparation_delta(
@@ -224,11 +196,7 @@ def admit_preparation_filters(source, filters, *, preload_full_official: bool = 
 
 
 def _prep_items(source, rows, *, include_drill: bool):
-    group_labels = source.external_group_labels
-    return [
-        _materialize_prep_row(source, row, source.window_bounds, group_labels=group_labels, include_drill=include_drill)
-        for row in rows
-    ]
+    return [_materialize_prep_row(source, row, source.window_bounds, include_drill=include_drill) for row in rows]
 
 
 def _option_resource_refs(options, selected_machine) -> Set[str]:

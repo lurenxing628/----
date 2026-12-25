@@ -14,10 +14,6 @@ from core.services.workbench.facts.candidate_tasks import unplanned_reason
 from core.services.workbench.facts.decision_metrics import METRIC_VERSION
 from core.services.workbench.facts.decision_read_models import us_bounds
 from core.services.workbench.facts.plan_impacts import projected_machine_change_count
-from core.services.workbench.facts.preparation_projection import (
-    resolve_external_group_label,
-    with_external_group_label,
-)
 from core.shared.pagination import page_dict
 from core.shared.strict_parse import JS_SAFE_INT_MAX, parse_bounded_positive_int
 from data.repositories.workbench_plan_identity_repo import WorkbenchPlanIdentityRepository
@@ -285,6 +281,15 @@ def _flag(value):
     return None if value is None else value == 1
 
 
+def public_decision_effort(source, cat, prep) -> Dict[str, Any]:
+    effort = public_operation_effort(prep)
+    group_ref = prep["external_group_id"]
+    effort["external_group_label"] = (
+        None if group_ref is None else source.external_group_labels[cat["batch_label"], group_ref, cat["piece_id"]]
+    )
+    return effort
+
+
 def _materialize_operation_row(
     source,
     row,
@@ -293,7 +298,6 @@ def _materialize_operation_row(
     *,
     before_failure: Optional[Dict[str, str]],
     after_failure: Optional[Dict[str, str]],
-    group_labels: Mapping[Any, str],
     include_drill=True,
 ):
     b_arr = read_stored_json(row["b_arr_json"], dict) if row["b_arr_json"] is not None else None
@@ -345,24 +349,8 @@ def _materialize_operation_row(
         **delta,
         "effort": public_standard_effort(cat["effort"]),
         "runtime_effort": {
-            "before": with_external_group_label(
-                public_operation_effort(before_prep),
-                resolve_external_group_label(
-                    group_labels,
-                    batch_id=cat["batch_label"],
-                    group_ref=before_prep["external_group_id"],
-                    piece_id=cat["piece_id"],
-                ),
-            ),
-            "after": with_external_group_label(
-                public_operation_effort(after_prep),
-                resolve_external_group_label(
-                    group_labels,
-                    batch_id=cat["batch_label"],
-                    group_ref=after_prep["external_group_id"],
-                    piece_id=cat["piece_id"],
-                ),
-            ),
+            "before": public_decision_effort(source, cat, before_prep),
+            "after": public_decision_effort(source, cat, after_prep),
         },
         "constraints": constraints,
         "data_gaps": cat["data_gaps"],
@@ -415,7 +403,6 @@ def _materialize_operation_rows(source, rows, window_bounds, *, include_drill: b
         }
     else:
         op_id_by_ref, reasons_by_cand = {}, {}
-    group_labels = source.external_group_labels
     return [
         _materialize_operation_row(
             source,
@@ -432,7 +419,6 @@ def _materialize_operation_rows(source, rows, window_bounds, *, include_drill: b
                 if need_after and cat["operation_ref"] in op_id_by_ref
                 else None
             ),
-            group_labels=group_labels,
             include_drill=include_drill,
         )
         for row, cat, need_before, need_after in decoded
