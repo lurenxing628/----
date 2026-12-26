@@ -1,24 +1,24 @@
-import React from './shared/runtime/react.js';
-import P from './ProcessContract.js';
-import F from './ProcessFileContract.js';
-import S from './shared/session/command-session.js';
 import APSProcessAPI from './ProcessAPI.js';
+import P from './ProcessContract.js';
+import ProcessFileButtons from './ProcessControls.jsx';
+import ProcessFileActions from './ProcessFileActions.jsx';
+import F from './ProcessFileContract.js';
+import ProcessHoursEditor from './ProcessHoursEditor.jsx';
+import ProcessRouteEntry from './ProcessRouteEntry.jsx';
+import ProcessSourceEditor from './ProcessSourceEditor.jsx';
+import E from './ProcessStageEditor.jsx';
+import { Button, CommandAction, ErrorBox, Issues, Modal, useFormErrorReveal } from './ResourceControls.jsx';
+import { Feedback, SavedNotice } from './ResourceForms.jsx';
+import React from './shared/runtime/react.js';
+import S from './shared/session/command-session.js';
 import { useQuery } from './shared/session/query.js';
+import { isEntityNotFound, useSubjectLifecycle } from './shared/session/subject-lifecycle.js';
 import { useWriteBasis } from './shared/session/write-basis.js';
 import { useWriteSettlement } from './shared/session/write-settlement.js';
 import { SavedResult } from './shared/ui/SavedResult.jsx';
-import { isEntityNotFound, useSubjectLifecycle } from './shared/session/subject-lifecycle.js';
-import E from './ProcessStageEditor.jsx';
-import { Button, CommandAction, Modal, ErrorBox, Issues } from './ResourceControls.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
-import { WorkbenchReference } from './WorkbenchReferences.jsx';
-import ProcessFileButtons from './ProcessControls.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
-import { Feedback, SavedNotice } from './ResourceForms.jsx';
-import ProcessSourceEditor from './ProcessSourceEditor.jsx';
-import ProcessHoursEditor from './ProcessHoursEditor.jsx';
-import ProcessRouteEntry from './ProcessRouteEntry.jsx';
-import ProcessFileActions from './ProcessFileActions.jsx';
+import { WorkbenchReference } from './WorkbenchReferences.jsx';
 
 function Steps({ entity, stage, onStage, disabled, panelId, sharedPanel = false }) {
   const items = [
@@ -689,6 +689,9 @@ function DetailSession({
   }
   const selected = stage || (entity && entity.workflow.stage);
   const childOwnsReplay = Boolean(entity && (entry || (!browsing && (selected === 'source' || selected === 'hours'))));
+  const commandFeedbackRef = React.useRef(null);
+  const detailActive = !entry && !overlay && !discard && !fileAction;
+  useFormErrorReveal({ error: command.error, scopeRef: root, feedbackRef: commandFeedbackRef, active: detailActive });
   useBrowseFocus(root, browsing, entity, selected, target);
   return (
     <div className="plana process-detail" ref={root}>
@@ -700,7 +703,9 @@ function DetailSession({
             刷新详情
           </Button>
         )}
-        <Feedback command={command} settlement={saveSettlement} />
+        <div ref={commandFeedbackRef}>
+          <Feedback command={command} settlement={saveSettlement} />
+        </div>
         {!childOwnsReplay && command.unconfirmed && (
           <div className="toolbar">
             <CommandAction

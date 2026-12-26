@@ -9,20 +9,24 @@ memory: it has no connection, no stamp and nothing to read later. Both share the
 from contextlib import contextmanager
 from functools import cached_property, partial
 from typing import (
-    TYPE_CHECKING,
     AbstractSet,
     Any,
     Callable,
     Dict,
     Iterable,
     Iterator,
+    Mapping,
     Optional,
     Tuple,
     TypeVar,
 )
 
-from core.errors import ValidationError
 from core.models.content import content_text
+from core.models.schedule_config_runtime_snapshot import (
+    ScheduleConfigSnapshot,
+    build_schedule_config_snapshot,
+    default_schedule_config_snapshot,
+)
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.execution.ledger_reader import (
     AdmittedExecutionProjections,
@@ -30,20 +34,17 @@ from core.services.execution.ledger_reader import (
     active_report_resource_refs,
 )
 from core.services.execution.plan_identity import official_plan_identity
-from core.services.scheduler.config.config_snapshot import build_schedule_config_snapshot
 from core.services.scheduler.execution.execution_ledger_adapter import ledger_read_snapshot
-from core.services.workbench.command_prefetch import read_at_stamp, write_stamp
+from core.services.workbench.command_prefetch import DomainRevisionStamp, read_at_stamp, revision_stamp
 from core.services.workbench.facts.archived_capture import ArchivedFactsCapture
 from core.services.workbench.facts.archived_ledger_reader import ArchivedLedgerReadScope, archived_ledger_snapshot
 from core.services.workbench.facts.history_documents import HistoryDocuments
 from core.services.workbench.facts.preflight_checks import ExternalContextVerdicts, PreflightChecks
 from core.services.workbench.facts.production_capture import CaptureScope, ProductionFactsCapture, ReadSeal
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
+from core.services.workbench.facts.source_revisions import PREFLIGHT_SOURCE_KEYS
 
 from .reported_execution import load_execution
-
-if TYPE_CHECKING:
-    from core.models.schedule_config_runtime_snapshot import ScheduleConfigSnapshot
 
 _ReadT = TypeVar("_ReadT")
 
@@ -66,7 +67,6 @@ PREFLIGHT_TABLES = (
     "Suppliers",
     "WorkbenchSupplierOpTypes",
     "WorkbenchOperatorProfiles",
-    "ScheduleConfig",
 )
 
 
@@ -88,7 +88,9 @@ class SelectedBatchMissing(WorkbenchCommandRejected):
         super().__init__("entity_not_found", "选中批次已失效，请刷新列表后重新选择。", 404)
 
 
-def _read_at(conn, stamp, seal: ReadSeal, ledger: ExecutionLedgerReadScope, reader: Callable[[], _ReadT]) -> _ReadT:
+def _read_at(
+    conn, stamp: DomainRevisionStamp, seal: ReadSeal, ledger: ExecutionLedgerReadScope, reader: Callable[[], _ReadT]
+) -> _ReadT:
     """Run ``reader`` in a short read transaction that still sees the database at ``stamp`` (``command_prefetch.
     read_at_stamp``, ``FactsChanged`` once it moved on), the sealed capture and ledger scope reading again inside it."""
 
@@ -112,9 +114,6 @@ class PreflightFactsView:
     identities, the bound execution scope, checks and configuration. ``LivePreflightFacts`` and
     ``ArchivedPreflightFacts`` say how the tables the computation goes on to need are read (``captured_tables``)."""
 
-    config_snapshot: Optional["ScheduleConfigSnapshot"]
-    _config_error: Optional["ValidationError"]
-
     def __init__(self, *, ledger: Any, capture: Any):
         self.ledger: Any = ledger
         self.capture: Any = capture
@@ -125,8 +124,6 @@ class PreflightFactsView:
         self.resource_execution = {}
         self.external_groups = {}
         self._checks = None
-        self._configuration_ready = False
-        self.config_snapshot, self._config_error = None, None
 
     def captured_tables(self, names: Tuple[str, ...]) -> Dict[str, Any]:
         """The capture's tables ``names`` (name to rows), each read once the computation needs it."""
@@ -221,19 +218,9 @@ class PreflightFactsView:
             )
         return self._checks
 
-    def _ensure_configuration(self) -> None:
-        if not self._configuration_ready:
-            try:
-                self.config_snapshot = build_schedule_config_snapshot(rows=self.capture.table("ScheduleConfig"))
-            except ValidationError as exc:
-                self._config_error = exc
-            self._configuration_ready = True
-
-    def configuration(self):
-        self._ensure_configuration()
-        if self._config_error is not None:
-            raise self._config_error.with_traceback(None)
-        return self.config_snapshot
+    def configuration(self) -> ScheduleConfigSnapshot:
+        """The scheduling configuration snapshot for this read source."""
+        raise NotImplementedError
 
     def saved_history_documents(self, version: int) -> Optional[HistoryDocuments]:
         """正式版本 ``version`` 的文档，只在捕获已持有的计划头行里找（``FactsCaptureBase.saved_history_documents``），
@@ -271,6 +258,7 @@ class ArchivedPreflightFacts(PreflightFactsView):
 
     def __init__(self, *, ledger: ArchivedLedgerReadScope, capture: ArchivedFactsCapture):
         super().__init__(ledger=ledger, capture=capture)
+        self._config_snapshot: Optional[ScheduleConfigSnapshot] = None
 
     @classmethod
     @contextmanager
@@ -283,6 +271,11 @@ class ArchivedPreflightFacts(PreflightFactsView):
     def captured_tables(self, names: Tuple[str, ...]) -> Dict[str, Any]:
         return {name: self.capture.table(name) for name in names}
 
+    def configuration(self) -> ScheduleConfigSnapshot:
+        if self._config_snapshot is None:
+            self._config_snapshot = build_schedule_config_snapshot(self.capture.archive["schedule_config"])
+        return self._config_snapshot
+
 
 class LivePreflightFacts(PreflightFactsView):
     """Production facts read in one read transaction (Phase 1, ``open``), sealed when it ends however it ends; computing
@@ -291,24 +284,34 @@ class LivePreflightFacts(PreflightFactsView):
     def __init__(self, conn, *, ledger: ExecutionLedgerReadScope, capture: ProductionFactsCapture):
         super().__init__(ledger=ledger, capture=capture)
         self.conn = conn
-        #: 第一阶段读事务正常读完时的写入标记（``open``）；读事务还开着或没有正常读完时为 None。
-        self.stamp: Optional[Any] = None
+        #: 第一阶段读事务正常读完时的域修订标记（``open``）；读事务还开着或没有正常读完时为 None。
+        self._stamp: Optional[DomainRevisionStamp] = None
         self._history_documents: Dict[int, HistoryDocuments] = {}
 
     @classmethod
     @contextmanager
-    def open(cls, conn, *, capture: Optional[ProductionFactsCapture] = None) -> Iterator["LivePreflightFacts"]:
+    def open(
+        cls,
+        conn,
+        *,
+        capture: Optional[ProductionFactsCapture] = None,
+        stamp_keys: Tuple[str, ...] = PREFLIGHT_SOURCE_KEYS,
+        stamp_revisions: Optional[Mapping[str, int]] = None,
+    ) -> Iterator["LivePreflightFacts"]:
         """在一个读事务里读第一阶段的事实（``capture`` 缺省时新建这次事务的捕获）。无论怎样退出，捕获都随读事务封存
-        （台账读作用域随它的读快照退出封存）；正常读完时还在读事务里记下这份事实所在的写入标记（``stamp``），之后只用已读的
+        （台账读作用域随它的读快照退出封存）；正常读完时还在读事务里记下这份事实所在的域修订标记（``stamp``），之后只用已读的
         事实计算，依赖计算结果的补读经 ``read_at_stamp``。"""
         with candidate_read_snapshot(conn), ledger_read_snapshot(conn) as ledger:
             facts = cls(conn, ledger=ledger, capture=ProductionFactsCapture(conn) if capture is None else capture)
             try:
                 yield facts
-                stamp = write_stamp(conn)
+                revisions = stamp_revisions
+                if revisions is None and stamp_keys == PREFLIGHT_SOURCE_KEYS:
+                    revisions = facts.capture.revisions
+                stamp = revision_stamp(conn, stamp_keys, revisions=revisions)
             finally:
                 facts.capture.seal()
-        facts.stamp = stamp
+        facts._stamp = stamp
 
     def bind_scope(self, scope: CaptureScope) -> CaptureScope:
         """第一阶段：给共享捕获绑定这次读快照的最终活跃闭包（``ProductionFactsCapture.bind_scope``），并把闭包所在读快照
@@ -320,19 +323,20 @@ class LivePreflightFacts(PreflightFactsView):
         self.ledger.bind_current_plan(None if head["version"] is None else official_plan_identity(head))
         return scope
 
-    def _sealed_stamp(self) -> Any:
-        if self.stamp is None:
+    @property
+    def stamp(self) -> DomainRevisionStamp:
+        if self._stamp is None:
             raise RuntimeError(
-                "Live preflight facts read at their write stamp only once their read transaction (open) has read them "
-                "through; read what Phase 1 needs in that transaction instead"
+                "Live preflight facts read at their domain revision stamp only once their read transaction (open) "
+                "has read them through; read what Phase 1 needs in that transaction instead"
             )
-        return self.stamp
+        return self._stamp
 
     def read_at_stamp(self, reader: Callable[[], _ReadT]) -> _ReadT:
         """补读依赖计算结果的事实（范围外实占按算出的下界、真要建日历时的日历表、设备时段要核的停机、受理归档按算出的忙工序、
-        真要比对时的正式版本文档单列）：封存后在库仍停在 ``stamp`` 的短读事务里读进同一份捕获与台账
-        （``command_prefetch.read_at_stamp``，库已变即抛 ``FactsChanged``）。读事务还没正常读完（没有 ``stamp``）时调用即拒绝。"""
-        return _read_at(self.conn, self._sealed_stamp(), self.capture.read_seal, self.ledger, reader)
+        真要比对时的正式版本文档单列）：封存后在域修订仍停在 ``stamp`` 的短读事务里读进同一份捕获与台账
+        （``command_prefetch.read_at_stamp``，域事实已变即抛 ``FactsChanged``）。读事务还没正常读完（没有 ``stamp``）时调用即拒绝。"""
+        return _read_at(self.conn, self.stamp, self.capture.read_seal, self.ledger, reader)
 
     def captured_tables(self, names: Tuple[str, ...]) -> Dict[str, Any]:
         """捕获的 ``names`` 这几张表：都已持有（已读过，或从仍与现场吻合的已准入归档整表取，``holds``）时不开事务；
@@ -341,6 +345,9 @@ class LivePreflightFacts(PreflightFactsView):
         if not all(capture.holds(name) for name in names):
             self.read_at_stamp(lambda: capture.materialize(names))
         return {name: capture.table(name) for name in names}
+
+    def configuration(self) -> ScheduleConfigSnapshot:
+        return default_schedule_config_snapshot()
 
     def materialize_preflight(self) -> None:
         """第一阶段：在读事务里读完检查与采用复核按名读的表（``PREFLIGHT_TABLES``）、闭包各正式版本的计划头行（排产的正式
@@ -375,7 +382,7 @@ class LivePreflightFacts(PreflightFactsView):
         if documents is not None:
             return documents
         if version not in self._history_documents:
-            read_at = partial(_read_at, self.conn, self._sealed_stamp(), self.capture.read_seal, self.ledger)
+            read_at = partial(_read_at, self.conn, self.stamp, self.capture.read_seal, self.ledger)
             self._history_documents[version] = HistoryDocuments(
                 partial(_read_column_at, read_at, self.capture.history_column_reader(version))
             )

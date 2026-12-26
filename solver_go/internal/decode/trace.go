@@ -28,6 +28,7 @@ func TraceBlockers(c *model.CardEnv, dec Decision, out *Outcome) []OpBlocker {
 		d.lower = make([]int64, c.OpCount())
 	} else {
 		d.progress = make([]int64, len(c.Request().SolveBatches))
+		d.nextIdx = make([]int, len(c.Request().SolveBatches))
 	}
 	d.injectTiming()
 	trace := make([]OpBlocker, c.OpCount())
@@ -41,9 +42,6 @@ func TraceBlockers(c *model.CardEnv, dec Decision, out *Outcome) []OpBlocker {
 		entry.HasRelease = true
 		if row.External {
 			entry.ReleaseUs = r.StartUs
-			if row.HasExtGroup && !d.groups[row.ExtGroupIdx].set {
-				d.groups[row.ExtGroupIdx] = groupBlock{set: true, startUs: r.StartUs, endUs: r.EndUs}
-			}
 		} else {
 			m, p := c.ResultResources(r)
 			probe := d.probe(op, resourcePair{m, p}, d.prevEnd(op))
@@ -58,7 +56,7 @@ func TraceBlockers(c *model.CardEnv, dec Decision, out *Outcome) []OpBlocker {
 				d.lower[succ] = max(d.lower[succ], r.EndUs)
 			}
 		} else {
-			d.progress[row.BatchIdx] = max(d.progress[row.BatchIdx], r.EndUs)
+			d.advanceLinearProgress(row.BatchIdx, &row, r.EndUs)
 		}
 	}
 	for _, f := range out.Failures {
@@ -68,7 +66,7 @@ func TraceBlockers(c *model.CardEnv, dec Decision, out *Outcome) []OpBlocker {
 		row := rows[f.OpIdx]
 		rel := max(d.prevEnd(f.OpIdx), c.ReleaseUs(int(f.OpIdx)))
 		if row.External && row.HasExtGroup {
-			if g := d.groups[row.ExtGroupIdx]; g.set && g.endUs == f.EstimatedEndUs {
+			if g := d.groups[row.ExtGroupIdx]; g.set {
 				rel = g.startUs
 			}
 		}

@@ -43,13 +43,14 @@ from core.models.workbench_resource_input import (
 from core.models.workbench_resource_query import ResourcePageRequest
 from core.models.workbench_table_descriptor import WHITESPACE_ONLY_CELL_MESSAGE
 from core.models.workbench_terms import MAINTENANCE_ENTRY_PATHS
-from core.services.workbench.command_prefetch import write_stamp
+from core.services.workbench.command_prefetch import DomainRevisionStamp, revision_stamp
+from core.services.workbench.facts.source_revisions import OPERATOR_CALENDAR_IMPORT_SOURCE_KEYS
 from data.repositories.workbench_calendar_query_repo import WorkbenchCalendarQueryRepository
 from data.repositories.workbench_resource_file_repo import WorkbenchResourceFileRepository
 
-from ..calendar_admin import CalendarAdmin, CalendarNormalizationContext, read_holiday_efficiency_value
+from ..calendar_admin import CalendarAdmin
 from ..calendar_reading import is_working_row
-from ..operator_calendars import WorkbenchOperatorCalendarService, date_key
+from ..operator_calendars import WorkbenchOperatorCalendarService
 from ..queries import WorkbenchResourceQueryService
 from .file_codec import read_calendar_file, read_clock, read_date
 from .file_writer import number_text, percent_text
@@ -73,13 +74,12 @@ KIND = "operator_calendar"
 
 @dataclass(frozen=True)
 class OperatorCalendarFileReading:
-    """一个读事务里读回的个人日历文件事实：文件涉及工号的人员原行与永久编号历史、
-    能对上人员的未阻断行按精确 (工号, 日期) 读回的日历状态，以及假期默认效率。"""
+    """一个读事务里读回的个人日历文件事实：文件涉及工号的人员原行与永久编号历史，
+    以及能对上人员的未阻断行按精确 (工号, 日期) 读回的日历状态。"""
 
     operators: Dict[str, Dict[str, Any]]
     histories: Dict[str, List[Dict[str, Any]]]
     states: Dict[str, Dict[str, Dict[str, Any]]]
-    context: CalendarNormalizationContext
 
 
 class WorkbenchOperatorCalendarFileService:
@@ -125,11 +125,11 @@ class WorkbenchOperatorCalendarFileService:
             reading = self._read(prepared.parsed()[0])
         return self._preview_import(prepared, reading)[0]
 
-    def prepare_confirm(self, preview) -> Tuple[PreparedImportConfirm, Any]:
-        """确认的第一、二阶段：短读事务读回文件涉及的人员与日历事实并取写入标记，读事务外按保留源重算预检、与原预检整批核对。"""
+    def prepare_confirm(self, preview) -> Tuple[PreparedImportConfirm, DomainRevisionStamp]:
+        """确认的第一、二阶段：短读事务读回文件涉及的人员与日历事实并取域修订标记，读事务外按保留源重算预检、与原预检整批核对。"""
         with self.tx.transaction():
             reading = self._read(preview.source.parsed()[0])
-            stamp = write_stamp(self.conn)
+            stamp = revision_stamp(self.conn, OPERATOR_CALENDAR_IMPORT_SOURCE_KEYS)
         current, models = self._preview_import(preview.source, reading)
         body = preview.check_current(current)
         calendars = [models[row["row"]] for row in body["rows"] if row["result"] != "unchanged"]
@@ -150,7 +150,7 @@ class WorkbenchOperatorCalendarFileService:
         self._resolve_operators(rows, reading)
         for row, spec in zip(rows, specs):
             if not row_blocked(row):
-                self._classify(row, spec, reading.states, context=reading.context)
+                self._classify(row, spec, reading.states)
         calendars = {row["row"]: row.pop("calendar") for row in rows if "calendar" in row}
         return AtomicActionPreview.build(self.kind + ".import", request, rows, notices, source=prepared), calendars
 
@@ -164,7 +164,6 @@ class WorkbenchOperatorCalendarFileService:
             operators,
             histories,
             self._load_states(resolved),
-            CalendarNormalizationContext(read_holiday_efficiency_value(self.conn, self.logger)),
         )
 
     def _value(self, key: str, raw: Any) -> Any:
@@ -234,14 +233,14 @@ class WorkbenchOperatorCalendarFileService:
         histories = self._query.operator_identity_rows_for_pairs(pairs)
         return {code: WorkbenchOperatorCalendarService.states_from_rows(rows[code], histories[code]) for code in rows}
 
-    def _classify(self, row, spec: PreparedCalendarRow, states, *, context) -> None:
+    def _classify(self, row, spec: PreparedCalendarRow, states) -> None:
         code, day = row["values"]["operator_code"], row["values"]["date"]
         calendar = self._calendar(code)
         before = calendar.day_state(day, states[code])
         fields = self._fields_for(row, spec, before)
         if fields is None:
             return
-        after = self._after_row(row, calendar, fields, before, context=context)
+        after = self._after_row(row, calendar, fields, before)
         if after is None:
             return
         row["expected"] = {**row["expected"], "state": before}
@@ -272,12 +271,10 @@ class WorkbenchOperatorCalendarFileService:
         calendar,
         fields,
         before,
-        *,
-        context,
     ) -> Optional[OperatorCalendar]:
         """交给人员详情那条链算出保存后的行；它不认的组合按原因标红这一行。"""
         try:
-            return calendar.proposed_row(fields, before, context=context, periods=self._periods)
+            return calendar.proposed_row(fields, before, periods=self._periods)
         except WorkbenchCommandRejected as exc:
             reject_action_row(row, str(exc), code=exc.code, field="date")
         except ValidationError as exc:
@@ -354,7 +351,6 @@ class WorkbenchOperatorCalendarFileService:
         for code in ordered_codes:
             label = operators[code]["name"]
             for row in rows_by_code[code]:
-                date_key(row["date"])
                 result.append(self._public(row, label))
         return result
 

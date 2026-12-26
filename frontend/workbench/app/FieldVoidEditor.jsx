@@ -1,9 +1,10 @@
-import React from './shared/runtime/react.js';
-import C from './FieldContract.js';
 import FieldAPI from './FieldAPI.js';
+import C from './FieldContract.js';
 import FieldControls, { Button, CommandAction, ErrorBox, Feedback, Issues } from './FieldControls.jsx';
-import ResourceControls from './ResourceControls.jsx';
+import ResourceControls, { useFormErrorReveal } from './ResourceControls.jsx';
 import { stale } from './resource-contract.js';
+import { failure } from './shared/contract/kit.js';
+import React from './shared/runtime/react.js';
 import { usePublishedPreview } from './shared/session/preview-session.js';
 import WorkbenchFormat, { currentReportValue } from './WorkbenchFormat.js';
 import WorkbenchHandlerMemory from './WorkbenchHandlerMemory.js';
@@ -25,6 +26,7 @@ function FieldVoidEditor({ record, command, retained, guardOwner, refreshing, on
     return { draft: value, initialDraft: value };
   });
   const [draft, setDraft] = React.useState(initial.draft),
+    [localError, setLocalError] = React.useState(null),
     initialDraft = initial.initialDraft;
   const hasRecord = Boolean(record);
   const [baseline, setBaseline] = React.useState(() =>
@@ -36,7 +38,9 @@ function FieldVoidEditor({ record, command, retained, guardOwner, refreshing, on
   );
   const form = React.useRef(null),
     inputRef = React.useRef(null),
-    focused = React.useRef(false);
+    focused = React.useRef(false),
+    previewFeedbackRef = React.useRef(null),
+    commandFeedbackRef = React.useRef(null);
   const lastSubject = React.useRef(null);
   if (
     hasRecord &&
@@ -102,11 +106,23 @@ function FieldVoidEditor({ record, command, retained, guardOwner, refreshing, on
   });
   function change(key, value) {
     setDraft((current) => ({ ...current, [key]: value }));
+    setLocalError(null);
     clearPreview();
     command.clearRejection();
   }
+  function validateDraft() {
+    const fields = [];
+    if (!draft.reason.trim()) fields.push({ path: 'reason', message: '请填写撤销原因。' });
+    if (!draft.declared_operator.trim()) fields.push({ path: 'declared_operator', message: '请填写经办人。' });
+    if (fields.length) {
+      setLocalError(failure(fields[0].message, { fields }));
+      return false;
+    }
+    setLocalError(null);
+    return true;
+  }
   async function inspect() {
-    if (editLocked || !form.current.reportValidity()) return;
+    if (editLocked || !validateDraft()) return;
     const targetReport = record.report_ref,
       targetRevision = record.revision_ref;
     // 普通重新查看不先撤旧预检：新结果发布前旧预检照常显示，结果未知的读取失败也不丢；新预检与它对应的修订一起发布。
@@ -119,17 +135,49 @@ function FieldVoidEditor({ record, command, retained, guardOwner, refreshing, on
   }
   // 确认只认当前已发布且可确认的预检；结果未知时由操作区 CommandAction 脱离预检按冻结原键重放。
   async function save() {
-    if (!confirmable || !form.current.reportValidity()) return;
+    if (!confirmable || !validateDraft()) return;
     await command.submit('execution', 'report_void', record.report_ref, preview.write_context, input());
   }
-  if (!hasRecord) return null;
-  const shownError = error || command.error,
+  const shownError = localError || error || command.error,
     mapped = ['reason', 'declared_operator'];
+  useFormErrorReveal({
+    error: localError || error,
+    scopeRef: form,
+    feedbackRef: previewFeedbackRef,
+    active: hasRecord,
+  });
+  useFormErrorReveal({
+    error: command.error,
+    scopeRef: form,
+    feedbackRef: commandFeedbackRef,
+    active: hasRecord,
+  });
+  if (!hasRecord) return null;
+  const progressImpacts = [];
+  if (preview) {
+    if (preview.before.has_effective_pause && !preview.after.has_effective_pause) {
+      progressImpacts.push('撤销后将取消这道工序的全部有效暂停记录。');
+    } else if (!preview.before.open_pause && preview.after.open_pause) {
+      progressImpacts.push(
+        '撤销后将恢复暂停状态（' +
+          C.date(preview.after.open_pause.paused_at) +
+          ' · ' +
+          preview.after.open_pause.reason +
+          '）。',
+      );
+    } else if (preview.before.open_pause && !preview.after.open_pause) {
+      progressImpacts.push('撤销后工序将按完工关闭暂停，保留暂停历史。');
+    }
+    if (preview.before.finish_estimate !== null && preview.after.finish_estimate === null) {
+      progressImpacts.push('撤销后将清除当前预计完工时间（原预计 ' + C.date(preview.before.finish_estimate) + '）。');
+    }
+  }
   return (
     <form
       ref={form}
       className="field-editor"
       aria-label="撤销这次报工"
+      noValidate
       onSubmit={(event) => {
         event.preventDefault();
         inspect();
@@ -159,9 +207,10 @@ function FieldVoidEditor({ record, command, retained, guardOwner, refreshing, on
             onChange={(event) => change('reason', event.target.value)}
           />
         </ResourceControls.Field>
-        <ResourceControls.Field label="经办人" path="declared_operator" error={shownError}>
+        <ResourceControls.Field label="经办人" path="declared_operator" error={shownError} required>
           <input
             aria-label="经办人"
+            required
             value={draft.declared_operator}
             disabled={editLocked}
             onChange={(event) => change('declared_operator', event.target.value)}
@@ -176,6 +225,11 @@ function FieldVoidEditor({ record, command, retained, guardOwner, refreshing, on
             {C.quantity(preview.after.known_completed_quantity)} 件；剩余 {C.quantity(preview.after.remaining_quantity)}{' '}
             件；状态 {C.states[preview.after.execution_state]}。
           </p>
+          {progressImpacts.map((line, index) => (
+            <p key={index} data-field-void-progress-impact>
+              {line}
+            </p>
+          ))}
           {preview.downstream_impacts.length > 0 && (
             <>
               <p role="alert">以下关联记录需要先处理，本次不能撤销：</p>
@@ -187,8 +241,8 @@ function FieldVoidEditor({ record, command, retained, guardOwner, refreshing, on
         </section>
       )}
       {changed && <p role="alert">原报工已有更新，请核对最新记录后重新查看撤销影响。</p>}
-      <ErrorBox error={error} excludePaths={mapped} />
-      <Feedback command={command} excludePaths={error ? [] : mapped} />
+      <ErrorBox ref={previewFeedbackRef} error={localError || error} excludePaths={mapped} />
+      <Feedback ref={commandFeedbackRef} command={command} excludePaths={localError || error ? [] : mapped} />
       <div className="field-footer">
         <Button onClick={onClose} disabled={command.busy || reading}>
           取消

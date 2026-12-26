@@ -25,7 +25,7 @@ import json
 import os
 import re
 import sys
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from tools.boundary_baseline import add_ratchet_arguments, evaluate_ratchet_rule
 from tools.path_roles import iter_files
@@ -46,8 +46,8 @@ POLICY_NAMES = frozenset({"reject", "inconsistent", "fail", "WorkbenchCommandRej
 POLICY_EXCEPTIONS = frozenset({"WorkbenchCommandRejected"})
 POLICY_CALLS = frozenset({"reject", "inconsistent", "fail"})
 
-_SQL_LITERAL_RE = re.compile(r"^\s*(SELECT|INSERT|UPDATE|DELETE|WITH|CREATE|DROP|ALTER)\s+\S")
-_PRAGMA_RE = re.compile(r"^\s*PRAGMA\s+\S")
+_SQL_LITERAL_RE = re.compile(r"^\s*(?:_\s+)?(SELECT|INSERT|UPDATE|DELETE|WITH|CREATE|DROP|ALTER)\s+\S", re.IGNORECASE)
+_PRAGMA_RE = re.compile(r"^\s*PRAGMA\s+\S", re.IGNORECASE)
 _IDENTIFIER_SQL_RE = re.compile(r"\b(FROM|INTO|UPDATE|JOIN)\s*$|\b(FROM|INTO|UPDATE|JOIN)\s+\S*$", re.IGNORECASE)
 
 BASELINE_NOTES = {
@@ -71,13 +71,41 @@ def _is_conn_like(node: ast.AST) -> bool:
     return tail is not None and tail in CONN_NAMES
 
 
-def _string_parts(node: ast.AST) -> Iterable[str]:
+def _docstring_node_ids(tree: ast.AST) -> Set[int]:
+    """仅收集模块、类、普通函数和异步函数首条真实 docstring 的字符串常量节点 id。"""
+    ids: Set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+            first = node.body[0]
+            if (
+                isinstance(first, ast.Expr)
+                and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)
+            ):
+                ids.add(id(first.value))
+    return ids
+
+
+def _joined_str_child_ids(tree: ast.AST) -> Set[int]:
+    """收集 f-string 直接子常量节点 id，避免 JoinedStr 整体扫描后再被子常量重复计数。"""
+    ids: Set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.JoinedStr):
+            for value in node.values:
+                if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                    ids.add(id(value))
+    return ids
+
+
+def _string_text(node: ast.AST) -> Optional[str]:
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        yield node.value
-    elif isinstance(node, ast.JoinedStr):
-        for value in node.values:
-            if isinstance(value, ast.Constant) and isinstance(value.value, str):
-                yield value.value
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        return "".join(
+            value.value if isinstance(value, ast.Constant) and isinstance(value.value, str) else "_"
+            for value in node.values
+        )
+    return None
 
 
 def _call_name(node: ast.Call) -> Optional[str]:
@@ -107,6 +135,7 @@ def _imports_repository(node: Union[ast.Import, ast.ImportFrom]) -> bool:
 def scan_sql_boundary_file(rel_path: str, source: str) -> List[Dict[str, Any]]:
     """返回该文件的命中列表：{kind, line}。解析失败直接抛错，门禁 fail closed。"""
     tree = ast.parse(source, filename=rel_path)
+    skip_string_ids = _docstring_node_ids(tree) | _joined_str_child_ids(tree)
     hits: List[Dict[str, Any]] = []
     route = rel_path.startswith(ROUTE_PREFIX)
     for node in ast.walk(tree):
@@ -126,11 +155,15 @@ def scan_sql_boundary_file(rel_path: str, source: str) -> List[Dict[str, Any]]:
                 and _receiver_tail(node.func.value) == "sqlite3"
             ):
                 hits.append({"kind": "sqlite_connect", "line": node.lineno})
-        for text in _string_parts(node):
-            if "sqlite_master" in text or _PRAGMA_RE.match(text):
-                hits.append({"kind": "schema_probe", "line": getattr(node, "lineno", 0)})
-            elif _SQL_LITERAL_RE.match(text):
-                hits.append({"kind": "sql_literal", "line": getattr(node, "lineno", 0)})
+        if id(node) in skip_string_ids:
+            continue
+        text = _string_text(node)
+        if text is None:
+            continue
+        if "sqlite_master" in text.lower() or _PRAGMA_RE.match(text):
+            hits.append({"kind": "schema_probe", "line": getattr(node, "lineno", 0)})
+        elif _SQL_LITERAL_RE.match(text):
+            hits.append({"kind": "sql_literal", "line": getattr(node, "lineno", 0)})
     return hits
 
 
@@ -171,7 +204,7 @@ def _identifier_param_hits(func: ast.AST, params: Set[str]) -> List[int]:
             for index, leaf in enumerate(leaves):
                 if isinstance(leaf, ast.Name) and leaf.id in params and index > 0:
                     previous = leaves[index - 1]
-                    text = "".join(_string_parts(previous))
+                    text = _string_text(previous)
                     if text and _IDENTIFIER_SQL_RE.search(text):
                         lines.append(node.lineno)
                         break

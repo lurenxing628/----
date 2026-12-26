@@ -4,18 +4,17 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any, Collection, Dict, FrozenSet, List, Optional, Set
+from typing import Any, Collection, Dict, FrozenSet, List, Optional
 
 from data.repositories.base_repo import BaseRepository
 
 
 @dataclass(frozen=True)
 class ExecutionProgressBatch:
-    """一次批量读取交出的工序进度事实：最近暂停、预计完工记录（含更新时间）与有效暂停集合。"""
+    """一次批量读取交出的工序进度事实：最近有效暂停（已排除 cancelled）与预计完工记录（含更新时间）。"""
 
     latest_pauses: Dict[str, Dict[str, Any]]
     finish_estimates: Dict[str, Dict[str, str]]
-    effective_paused: Set[str]
 
 
 class OperationExecutionProgressRepository(BaseRepository):
@@ -52,6 +51,15 @@ class OperationExecutionProgressRepository(BaseRepository):
         self.execute(
             "UPDATE OperationExecutionPauses SET closed_at = NULL, closed_kind = NULL WHERE pause_ref = ?",
             (pause_ref,),
+        )
+
+    def cancel_effective_pauses(self, operation_ref: str, *, closed_at: str) -> None:
+        """工序全部报工撤回后，将该工序全部未取消的有效暂停统一置为 cancelled（保留已有关闭时刻）。"""
+        self.execute(
+            """UPDATE OperationExecutionPauses
+               SET closed_at = COALESCE(closed_at, ?), closed_kind = 'cancelled'
+               WHERE operation_ref = ? AND (closed_kind IS NULL OR closed_kind != 'cancelled')""",
+            (closed_at, operation_ref),
         )
 
     def upsert_finish_estimate(
@@ -93,37 +101,32 @@ class OperationExecutionProgressRepository(BaseRepository):
         return None if value is None else str(value)
 
     def execution_progress(self, refs: Collection[str]) -> ExecutionProgressBatch:
-        """按工序一次批量读取最近暂停、是否存在非取消有效暂停、预计完工时刻及更新时间。"""
+        """按工序一次批量读取最近有效暂停（已排除 cancelled）、预计完工时刻及更新时间。"""
         encoded = json.dumps(list(refs))
         pause_rows = self.fetchall(
-            """SELECT pause_ref, operation_ref, paused_at, reason, closed_at, closed_kind, has_effective
+            """SELECT pause_ref, operation_ref, paused_at, reason, closed_at, closed_kind
                FROM (
                    SELECT pause_ref, operation_ref, paused_at, reason, closed_at, closed_kind,
                           ROW_NUMBER() OVER (
                               PARTITION BY operation_ref ORDER BY paused_at DESC, rowid DESC
-                          ) AS rn,
-                          MAX(CASE WHEN closed_kind IS NULL OR closed_kind != 'cancelled' THEN 1 ELSE 0 END) OVER (
-                              PARTITION BY operation_ref
-                          ) AS has_effective
+                          ) AS rn
                    FROM OperationExecutionPauses
                    WHERE operation_ref IN (SELECT value FROM json_each(?))
+                     AND (closed_kind IS NULL OR closed_kind != 'cancelled')
                )
                WHERE rn = 1""",
             (encoded,),
         )
-        latest_pauses: Dict[str, Dict[str, Any]] = {}
-        effective_paused: Set[str] = set()
-        for row in pause_rows:
-            op_ref = row["operation_ref"]
-            if row["has_effective"]:
-                effective_paused.add(op_ref)
-            latest_pauses[op_ref] = {
+        latest_pauses: Dict[str, Dict[str, Any]] = {
+            row["operation_ref"]: {
                 "pause_ref": row["pause_ref"],
                 "paused_at": row["paused_at"],
                 "reason": row["reason"],
                 "closed_at": row["closed_at"],
                 "closed_kind": row["closed_kind"],
             }
+            for row in pause_rows
+        }
         estimate_rows = self.fetchall(
             """SELECT operation_ref, estimated_finish_at, updated_at
                FROM OperationFinishEstimates
@@ -140,7 +143,6 @@ class OperationExecutionProgressRepository(BaseRepository):
         return ExecutionProgressBatch(
             latest_pauses=latest_pauses,
             finish_estimates=finish_estimates,
-            effective_paused=effective_paused,
         )
 
     def batch_pinned(self, batch_id: str) -> bool:

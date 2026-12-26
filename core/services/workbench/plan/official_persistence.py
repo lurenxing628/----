@@ -3,7 +3,7 @@
 ``prepare_official_plan`` builds every row, the frozen history segments, the frozen process relations
 (``ScheduleVersionRelations``), the critical chain (``ScheduleCriticalChain``) and the audit from the validated
 evidence, draws the plan's and tasks' random refs and encodes every row's insert parameters;
-``write_official_plan_in_tx`` only allocates the version and writes them under it.
+``write_official_plan_in_tx`` inserts the head (letting ``AUTOINCREMENT`` allocate the version) and writes them under it.
 """
 
 from __future__ import annotations
@@ -480,14 +480,13 @@ def prepare_official_plan(
 
 
 def write_official_plan_in_tx(conn, plan: PreparedOfficialPlan) -> OfficialPlanWrite:
-    """Allocate the next official version under the caller's write lock and write ``plan`` under it."""
+    """Write ``plan`` under the caller's write lock, allocating its official version via ``AUTOINCREMENT``."""
     if not conn.in_transaction:
         raise RuntimeError("Official plan persistence requires the caller's write transaction")
     history = ScheduleHistoryRepository(conn)
-    version = history.allocate_next_version()
-    # 写入顺序跟外键走：头行先写，版本批头按版本引用头行，排程行与待料工序再按版本批头引用它；
+    # 写入顺序跟外键走：头行先写（AUTOINCREMENT 分配版本号），版本批头按版本引用头行，排程行与待料工序再按版本批头引用它；
     # 冻结历史分段引用排程行 (version, operation_ref)，因此与工艺前驱、关键链在排程行之后写入。
-    schedule_time = history.create(version, plan.head)
+    version, schedule_time = history.create(plan.head)
     archive = ScheduleVersionArchiveRepository(conn)
     archive.create(version, plan.batch_rows, plan.deferred_rows)
     ScheduleRepository(conn).bulk_create(version, plan.schedule_rows)

@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import sqlite3
 import struct
+import subprocess
 import sys
 import threading
 import urllib.request
@@ -32,7 +34,7 @@ from core.infrastructure.database import get_connection
 from core.infrastructure.kernel_session import PORTABLE_SOLVER_REL_PATH, solver_binary_path
 from core.infrastructure.migration_state import CURRENT_SCHEMA_VERSION
 from core.infrastructure.sqlite_integrity import BackupIntegrityError
-from scripts import portable_release, ready_portable_delivery
+from scripts import portable_delivery, portable_release, ready_portable_delivery
 from scripts.check_win7_build import REPO_ROOT, sqlite_runtime_errors
 from scripts.prepare_win7_offline import SQLITE_PTH_LINE, load_manifest, stage_sqlite
 from tests._support.excel_templates import point_env_at_shared
@@ -46,8 +48,8 @@ from web.bootstrap.launcher_lock_result import read_runtime_lock_result
 from web.bootstrap.launcher_paths import db_scope_lock_path, resolve_runtime_db_path, runtime_lock_path
 from web.bootstrap.launcher_processes import current_process_executable
 from web.bootstrap.launcher_stop import _request_runtime_shutdown
-from web.bootstrap.sample_http import SampleClient
 from web.bootstrap.workbench_run_runtime import install_workbench_run_runtime
+from web.sample_suite.sample_http import SampleClient
 
 _OWNER = "LOCALBOX\\tester"
 
@@ -79,16 +81,59 @@ def _build_win7_x64_pe(
     return bytes(buf)
 
 
+def _write_valid_static_fixture(root: Path) -> None:
+    """写入小体积合法工作台静态闭包（含 manifest、脚本/样式/许可与 CSS 字体引用），不干扰分卷上限夹具。"""
+    manifest = {
+        "schema_version": 1,
+        "target": "chrome109",
+        "entry": "wb-fixture",
+        "styles": ["workbench/app/workbench.css"],
+        "scripts": ["workbench/vendor/react-18.3.1.production.min.js", "workbench/app/main.js"],
+        "theme_script": "workbench/app/theme.js",
+        "notices": ["workbench/vendor/react.LICENSE"],
+    }
+    files = {
+        "static/workbench/asset-manifest.json": json.dumps(manifest).encode("utf-8"),
+        "static/workbench/app/workbench.css": b'@font-face { src: url("assets/font.ttf"); }\nbody { margin: 0; }\n',
+        "static/workbench/app/assets/font.ttf": b"ttf-fixture",
+        "static/workbench/vendor/react-18.3.1.production.min.js": b"/* react */",
+        "static/workbench/app/main.js": b"var v=1;",
+        "static/workbench/app/theme.js": b"/* theme */",
+        "static/workbench/vendor/react.LICENSE": b"MIT",
+    }
+    for rel, content in files.items():
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+
+
 def test_win7_pe_header_validation_and_frozen_solver_location(tmp_path: Path, monkeypatch) -> None:
-    for rel in validate_dist_exe._STATIC_BUNDLE_ANCHORS:
-        anchor = tmp_path.joinpath(*rel.split("/"))
-        anchor.parent.mkdir(parents=True, exist_ok=True)
-        anchor.write_bytes(b"payload")
+    _write_valid_static_fixture(tmp_path)
 
     solver = tmp_path.joinpath(*PORTABLE_SOLVER_REL_PATH.split("/"))
     solver.parent.mkdir(parents=True, exist_ok=True)
     solver.write_bytes(_build_win7_x64_pe())
-    validate_dist_exe._assert_static_bundled(str(tmp_path))
+    closure = validate_dist_exe._assert_static_bundled(str(tmp_path))
+    assert "workbench/app/assets/font.ttf" in closure.css_assets
+    assert closure.expected_page_assets == (
+        ("script", "/static/workbench/app/theme.js"),
+        ("style", "/static/workbench/app/workbench.css"),
+        ("script", "/static/workbench/vendor/react-18.3.1.production.min.js"),
+        ("script", "/static/workbench/app/main.js"),
+    )
+
+    # 静态闭包任一文件为空（包括 React 脚本或 CSS 引用的字体）必须被验收与打包双双拒绝。
+    for rel in ("static/workbench/vendor/react-18.3.1.production.min.js", "static/workbench/app/assets/font.ttf"):
+        target = tmp_path / rel
+        original = target.read_bytes()
+        target.write_bytes(b"")
+        try:
+            with pytest.raises(RuntimeError, match="static 静态闭包校验失败"):
+                validate_dist_exe._assert_static_bundled(str(tmp_path))
+            with pytest.raises(ValueError, match="Empty|empty"):
+                portable_release.admit_workbench_static_assets(tmp_path)
+        finally:
+            target.write_bytes(original)
 
     prefix = "计算内核不能在 Win7 x64 上运行：" + PORTABLE_SOLVER_REL_PATH + "："
     suffix = "。请用 Win7 兼容 Go 1.27 工具链按 GOOS=windows GOARCH=amd64 重新运行 build_win7_onedir.bat。"
@@ -120,6 +165,7 @@ def test_win7_pe_header_validation_and_frozen_solver_location(tmp_path: Path, mo
     assert Path(solver_binary_path()) == tmp_path.resolve().joinpath(*PORTABLE_SOLVER_REL_PATH.split("/"))
 
     pkg = tmp_path / "pkg"
+    _write_valid_static_fixture(pkg)
     schema_bytes = (REPO_ROOT / "schema.sql").read_bytes()
     for name in portable_release.ONEDIR_REQUIRED_FILES:
         if name == PORTABLE_SOLVER_REL_PATH:
@@ -129,6 +175,47 @@ def test_win7_pe_header_validation_and_frozen_solver_location(tmp_path: Path, mo
         target.write_bytes(schema_bytes if name == "schema.sql" else b"payload")
     with pytest.raises(ValueError, match="Missing or empty portable payload: " + PORTABLE_SOLVER_REL_PATH):
         portable_release.prepare_portable_directory(pkg)
+
+    # 运行时身份契约强核：PID、非空 instance_id、db_path 与 owner 任一不匹配均拒绝。
+    db_abs = validate_dist_exe._normalize_db_path(str(tmp_path / "db" / "aps.db"))
+    contract = validate_dist_exe.RuntimeContractSnapshot(
+        host="127.0.0.1",
+        port=6322,
+        db_path=db_abs,
+        pid=4321,
+        instance_id="inst-a",
+        owner=_OWNER,
+        shutdown_token="tok",
+        shutdown_path="/system/runtime/shutdown",
+    )
+    good_health = {
+        "app": "aps",
+        "status": "ok",
+        "contract_version": 1,
+        "pid": 4321,
+        "instance_id": "inst-a",
+        "db_path": db_abs,
+        "owner": _OWNER,
+    }
+    validate_dist_exe._assert_runtime_identity(
+        contract, good_health, expected_pid=4321, expected_db_path=db_abs, expected_owner=_OWNER
+    )
+    with pytest.raises(RuntimeError, match="instance_id 不一致"):
+        validate_dist_exe._assert_runtime_identity(
+            contract,
+            {**good_health, "instance_id": "inst-b"},
+            expected_pid=4321,
+            expected_db_path=db_abs,
+            expected_owner=_OWNER,
+        )
+    with pytest.raises(RuntimeError, match="PID 身份不一致"):
+        validate_dist_exe._assert_runtime_identity(
+            contract,
+            {**good_health, "pid": 9999},
+            expected_pid=4321,
+            expected_db_path=db_abs,
+            expected_owner=_OWNER,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -356,6 +443,7 @@ def test_app_main_rejects_incompatible_schema_version_and_releases_locks(
 
 def _fixture_portable_payload(tmp_path: Path) -> Path:
     payload = tmp_path / "APS_Portable"
+    _write_valid_static_fixture(payload)
     schema_bytes = (REPO_ROOT / "schema.sql").read_bytes()
     for name in portable_release.REQUIRED_FILES:
         target = payload / name
@@ -366,6 +454,40 @@ def _fixture_portable_payload(tmp_path: Path) -> Path:
     (payload / portable_release.README).write_bytes(b"\xef\xbb\xbfportable readme\r\n")
     (payload / portable_release.ACCEPTANCE).write_bytes(b"\xef\xbb\xbfwin7 acceptance\r\n")
     return payload
+
+
+def test_portable_delivery_native_crc_rejects_same_length_stale_volume_and_allows_empty_files(tmp_path: Path) -> None:
+    extractor = shutil.which("7zz") or shutil.which("7za") or shutil.which("7z")
+    if not extractor:
+        pytest.skip("7-Zip extractor not installed on host")
+    payload = _fixture_portable_payload(tmp_path)
+    (payload / "empty-placeholder.txt").write_bytes(b"")
+    vol_dir = tmp_path / "volumes"
+    vol_dir.mkdir()
+    archive_base = vol_dir / "APS_Portable.7z"
+    subprocess.run(
+        [extractor, "a", "-v1000000b", str(archive_base), str(payload)],
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    volumes = sorted(vol_dir.glob("APS_Portable.7z.*"))
+    expected_bytes = sum(v.stat().st_size for v in volumes)
+    admitted_files, admitted_dirs = portable_release.admit_portable_payload_tree(payload)
+
+    # 合法分卷（含 0 字节文件空 CRC）通过原生 CRC + 7z t 校验。
+    portable_delivery._verify_volumes_match_payload(
+        extractor, volumes, expected_bytes, payload, admitted_files, admitted_dirs
+    )
+
+    # 等长旧分卷（main.js 均为 8 字节，但内容不同）必须被原生 CRC 拦截。
+    main_js = payload / "static/workbench/app/main.js"
+    assert main_js.read_bytes() == b"var v=1;"
+    main_js.write_bytes(b"var v=2;")
+    with pytest.raises(ValueError, match="CRC mismatch"):
+        portable_delivery._verify_volumes_match_payload(
+            extractor, volumes, expected_bytes, payload, admitted_files, admitted_dirs
+        )
 
 
 def test_ready_delivery_packages_consistent_wal_snapshot_and_enforces_admission(tmp_path: Path) -> None:
@@ -409,6 +531,9 @@ def test_ready_delivery_packages_consistent_wal_snapshot_and_enforces_admission(
 
     restored_db = restored / "APS/user-data/db/aps.db"
     assert restored_db.read_bytes()[18:20] == b"\x01\x01"
+    restored_launcher = restored / "APS/Start.cmd"
+    assert restored_launcher.is_file()
+    assert restored_launcher.read_bytes() == (payload / portable_release.LAUNCHER).read_bytes()
     with closing(admit_backup(str(restored_db)).connection) as conn:
         assert conn.execute("SELECT version FROM SchemaVersion").fetchall() == [(CURRENT_SCHEMA_VERSION,)]
         assert conn.execute(
@@ -472,6 +597,18 @@ def test_local_http_clients_bypass_system_proxy_for_loopback(tmp_path: Path, mon
                 self._send(200, b'{"ok":true,"data":{"pong":true}}')
             elif self.path == "/static/workbench/app/main.js":
                 self._send(200, b"console.log('ok');", "application/javascript")
+            elif self.path == "/static/workbench/app/redirect.js":
+                self.send_response(302)
+                self.send_header("Location", "/static/workbench/app/main.js")
+                self.end_headers()
+            elif self.path == "/static/workbench/app/html-ct.js":
+                self._send(200, b"/* disguised */", "text/html; charset=utf-8")
+            elif self.path == "/static/workbench/app/html-body.js":
+                self._send(200, b"<!doctype html><html><body>fallback</body></html>", "application/javascript")
+            elif self.path == "/static/workbench/app/assets/good.ttf":
+                self._send(200, b"\x00\x01\x00\x00ttf-ok", "font/ttf")
+            elif self.path == "/static/workbench/app/assets/bad.ttf":
+                self._send(200, b"not-a-ttf", "font/ttf")
             else:
                 self._send(404, b"not found", "text/plain")
 
@@ -518,9 +655,32 @@ def test_local_http_clients_bypass_system_proxy_for_loopback(tmp_path: Path, mon
             validate_dist_exe._http_get_bytes(base + "/static/workbench/app/main.js", timeout=2.0)
             == b"console.log('ok');"
         )
+        assert (
+            validate_dist_exe._http_get_bytes(base + "/static/workbench/app/assets/good.ttf", timeout=2.0)
+            == b"\x00\x01\x00\x00ttf-ok"
+        )
+        with pytest.raises(RuntimeError, match="重定向"):
+            validate_dist_exe._http_get_bytes(base + "/static/workbench/app/redirect.js", timeout=2.0)
+        with pytest.raises(RuntimeError, match="HTML"):
+            validate_dist_exe._http_get_bytes(base + "/static/workbench/app/html-ct.js", timeout=2.0)
+        with pytest.raises(RuntimeError, match="HTML"):
+            validate_dist_exe._http_get_bytes(base + "/static/workbench/app/html-body.js", timeout=2.0)
+        with pytest.raises(RuntimeError, match="字体"):
+            validate_dist_exe._http_get_bytes(base + "/static/workbench/app/assets/bad.ttf", timeout=2.0)
         assert validate_dist_exe._http_get_page(base + "/retired", timeout=2.0)[:2] == (404, "not found")
         assert proxy_hits == []
-        assert len(app_hits) == 6
+        assert {
+            ("GET", "/system/health"),
+            ("POST", "/system/runtime/shutdown"),
+            ("GET", "/api/workbench/v1/ping"),
+            ("GET", "/static/workbench/app/main.js"),
+            ("GET", "/static/workbench/app/redirect.js"),
+            ("GET", "/static/workbench/app/html-ct.js"),
+            ("GET", "/static/workbench/app/html-body.js"),
+            ("GET", "/static/workbench/app/assets/good.ttf"),
+            ("GET", "/static/workbench/app/assets/bad.ttf"),
+            ("GET", "/retired"),
+        }.issubset(set(app_hits))
     finally:
         proxy_srv.shutdown()
         app_srv.shutdown()

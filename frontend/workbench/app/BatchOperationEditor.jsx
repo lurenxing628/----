@@ -1,16 +1,16 @@
-import React from './shared/runtime/react.js';
-import B from './BatchContract.js';
 import APSBatchAPI from './BatchAPI.js';
-import { useQuery } from './shared/session/query.js';
-import { useGuardedRun } from './shared/session/preview-session.js';
-import { isEntityNotFound, subjectGuardDirty, useSubjectLifecycle } from './shared/session/subject-lifecycle.js';
-import { Button, CommandAction, Modal, ErrorBox, Field, focusFirstInvalid } from './ResourceControls.jsx';
-import WorkbenchGuards from './WorkbenchGuards.js';
-import WorkbenchFormat from './WorkbenchFormat.js';
-import WorkbenchTerms from './WorkbenchTerms.js';
+import B from './BatchContract.js';
+import { Button, CommandAction, ErrorBox, Field, Modal, useFormErrorReveal } from './ResourceControls.jsx';
 import { Feedback } from './ResourceForms.jsx';
+import { failure, parseDecimalText, reconcileDraft, reconcileNotice, sameNumText } from './shared/contract/kit.js';
+import React from './shared/runtime/react.js';
+import { useGuardedRun } from './shared/session/preview-session.js';
+import { useQuery } from './shared/session/query.js';
+import { isEntityNotFound, subjectGuardDirty, useSubjectLifecycle } from './shared/session/subject-lifecycle.js';
 import { SavedResult } from './shared/ui/SavedResult.jsx';
-import { failure, parseDecimalText, sameNumText, reconcileDraft, reconcileNotice } from './shared/contract/kit.js';
+import WorkbenchFormat from './WorkbenchFormat.js';
+import WorkbenchGuards from './WorkbenchGuards.js';
+import WorkbenchTerms from './WorkbenchTerms.js';
 
 const sameField = (key, a, b) => (key.endsWith('_ref') ? a === b : sameNumText(a, b));
 function choiceUnavailable(key, row, allowedSet) {
@@ -50,6 +50,8 @@ function BatchOperationEditor({ operationRef, basis, onReadFailure, subjectRetir
   const locked = command.busy || command.refreshing || done || reread.loading,
     editLocked = locked || command.unconfirmed || retired || basis.loadFailed;
   const formElement = React.useRef(null),
+    errorRef = React.useRef(null),
+    feedbackRef = React.useRef(null),
     paths = keys.map((key) => 'fields.' + key),
     currentError = error || command.error;
   const guardOwner = WorkbenchGuards.useDirtyGuard({
@@ -61,9 +63,8 @@ function BatchOperationEditor({ operationRef, basis, onReadFailure, subjectRetir
     ),
     message: '批次工序补充资料尚未保存或存在待核对提交，离开会丢失本次填写。',
   });
-  React.useEffect(() => {
-    if (currentError) focusFirstInvalid(formElement.current);
-  }, [currentError]);
+  useFormErrorReveal({ error, scopeRef: formElement, feedbackRef: errorRef });
+  useFormErrorReveal({ error: command.error, scopeRef: formElement, feedbackRef });
   async function close(detail) {
     if (command.busy || reread.loading || settlement.loading) return;
     if (
@@ -347,9 +348,11 @@ function BatchOperationEditor({ operationRef, basis, onReadFailure, subjectRetir
           </p>
         )}
         {unsuitable.length > 0 && <p role="status">{unsuitable.join('；')}</p>}
-        <ErrorBox error={error} excludePaths={paths} />
+        <ErrorBox ref={errorRef} error={error} excludePaths={paths} />
         <ErrorBox error={choices.error} />
-        <Feedback command={command} excludePaths={error ? [] : paths} settlement={settlement} />
+        <div ref={feedbackRef}>
+          <Feedback command={command} excludePaths={error ? [] : paths} settlement={settlement} />
+        </div>
         {done && <SavedResult settlement={settlement} />}
         {showRefresh && (
           <Button icon="refresh-cw" disabled={locked || retired} onClick={reload}>

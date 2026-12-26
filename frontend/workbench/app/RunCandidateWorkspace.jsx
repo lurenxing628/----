@@ -1,27 +1,27 @@
-import React from './shared/runtime/react.js';
-import A from './RunCandidateAPI.js';
-import D from './RunDecisionAPI.js';
-import C from './RunCandidateControls.jsx';
-import { useQuery } from './shared/session/query.js';
-import { useAsyncAction } from './shared/session/async-action.js';
-import APSWorkbenchTransport from './shared/network/transport.js';
-import WorkbenchTerms from './WorkbenchTerms.js';
-import ResourceControls, { Button } from './ResourceControls.jsx';
-import RunCandidateModel from './RunCandidateModel.js';
-import WorkbenchFormat from './WorkbenchFormat.js';
-import RunCandidateAnalysis from './RunCandidateAnalysis.jsx';
-import WorkbenchCaption from './WorkbenchCaption.jsx';
 import GanttGraph from './GanttGraph.js';
-import WorkbenchPageContext from './WorkbenchPageContext.jsx';
-import WorkbenchDatePickerModel from './WorkbenchDatePickerModel.js';
-import { WorkbenchReference, WorkbenchError } from './WorkbenchReferences.jsx';
-import RunCandidateGantt from './RunCandidateGantt.jsx';
-import BC from './RunBaselineControls.jsx';
 import GanttPresentationUI from './GanttPresentationUI.jsx';
+import ResourceControls, { Button } from './ResourceControls.jsx';
+import BC from './RunBaselineControls.jsx';
+import RunCandidateAnalysis from './RunCandidateAnalysis.jsx';
+import A from './RunCandidateAPI.js';
+import C from './RunCandidateControls.jsx';
+import RunCandidateGantt from './RunCandidateGantt.jsx';
+import RunCandidateModel from './RunCandidateModel.js';
+import D from './RunDecisionAPI.js';
 import RunDecisionComparison from './RunDecisionComparison.jsx';
 import { Reasons } from './RunReasons.jsx';
 import { failure, ref48 } from './shared/contract/kit.js';
+import APSWorkbenchTransport from './shared/network/transport.js';
+import React from './shared/runtime/react.js';
+import { useAsyncAction } from './shared/session/async-action.js';
+import { useQuery } from './shared/session/query.js';
 import { useDetailStack } from './shared/ui/detail-stack.js';
+import WorkbenchCaption from './WorkbenchCaption.jsx';
+import WorkbenchDatePickerModel from './WorkbenchDatePickerModel.js';
+import WorkbenchFormat from './WorkbenchFormat.js';
+import WorkbenchPageContext from './WorkbenchPageContext.jsx';
+import { WorkbenchError, WorkbenchReference } from './WorkbenchReferences.jsx';
+import WorkbenchTerms from './WorkbenchTerms.js';
 
 // One 导出 button opens the format dialog, the same walk as the plan, trial and actual-gantt exports.
 // result 只收当前读取结果：刷新期间是 null，导出按钮保留但不可点；调用方按快照 key 重建本组件，打开的对话框随之收起。
@@ -30,6 +30,7 @@ function Export({ result, scope, query, onRefresh }) {
   const exported = useAsyncAction();
   const stale = Boolean(exported.error && exported.error.code === 'snapshot_stale');
   const d = result && result.data;
+  const extraDelivery = d ? A.extraDeliveryCount(d) : 0;
   function cancel() {
     exported.cancel();
     setFormat(null);
@@ -45,6 +46,7 @@ function Export({ result, scope, query, onRefresh }) {
       if (!isCurrent()) return;
       APSWorkbenchTransport.saveBlob(file.filename, file.blob);
       setFormat(null);
+      const batchNote = fmt === 'csv' && extraDelivery > 0 ? '，批次交付 ' + extraDelivery : '';
       return (
         WorkbenchTerms.download_started(file.filename) +
         '，共 ' +
@@ -53,6 +55,7 @@ function Export({ result, scope, query, onRefresh }) {
         d.task_count +
         '，未安排 ' +
         d.unplanned_operation_count +
+        batchNote +
         '）。'
       );
     });
@@ -129,8 +132,11 @@ function Export({ result, scope, query, onRefresh }) {
               <strong>{d.candidate.label}</strong>
             </p>
             <p>
-              导出当前读取范围全部安排与未安排记录：安排 {d.task_count} 道，未安排 {d.unplanned_operation_count}{' '}
-              道。搜索不改变导出范围。
+              导出当前读取范围全部安排与未安排记录：安排 {d.task_count} 道，未安排 {d.unplanned_operation_count} 道
+              {extraDelivery > 0
+                ? '，另含无工序批次交付 ' + extraDelivery + ' 批（CSV 追加批次交付行，XLSX 见批次超期核对表）'
+                : ''}
+              。搜索不改变导出范围。
             </p>
             <C.ErrorBox error={exported.error} />
           </div>

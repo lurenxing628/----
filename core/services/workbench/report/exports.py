@@ -1,4 +1,4 @@
-"""Download the entire snapshot cohort: CSV is encoded row by row while it is sent, XLSX uses the existing safe renderer."""
+"""Download the entire snapshot cohort: CSV is encoded row by row while it is sent, XLSX uses a spooled write-only stream."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import codecs
 import csv
 import io
 
-from core.models.report_export import ReportExport, ReportExportDecision
+from core.models.report_export import ReportExport
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_resource_file import DISPLAY_NAMES
 from core.models.workbench_terms import (
@@ -20,6 +20,7 @@ from core.models.workbench_terms import (
 )
 from core.services.report.exporters.xlsx import append_write_only_row, close_workbook
 from core.services.report.report_engine import ReportEngine
+from core.services.workbench.facts.bounded_export_stream import save_workbook_stream
 from core.services.workbench.facts.execution_projection import DATA_QUALITY_TEXT
 from core.services.workbench.facts.export_cells import boolean_text, csv_cell, detail_text, local_time_text
 from core.services.workbench.facts.export_names import export_stamp
@@ -54,17 +55,23 @@ def _revision_value(key, value, *, hours_applicable):
     return value
 
 
+def _declared_operator_text(value: str) -> str:
+    return value or "未填写"
+
+
 def correction_history_text(history, *, hours_applicable, resource_codes):
-    """完整更正记录：每次更正一条，列动作、登记时间、原因、记录人、经办人、更正前后各项与可读原/新设备编码及人员工号。"""
+    """完整更正记录：每次更正一条，列动作、登记时间、原因、记录人、经办人、更正前后各项、临时顶班与可读原/新设备编码及人员工号。"""
     entries = []
+    prev_cover = None
     for revision in history:
         before, after = revision["before"], revision["after"]
+        current_cover = revision["temporary_cover"]
         items = [
             ("动作", REPORT_ACTION_LABELS[revision["action"]]),
             ("登记时间", local_time_text(revision["recorded_at"])),
             ("原因", revision["reason"] or "无"),
             ("记录人", revision["local_operator"]),
-            ("经办人", revision["declared_operator"]),
+            ("经办人", _declared_operator_text(revision["declared_operator"])),
         ]
         if before is None:
             items.append(("更正前", "新增，无原值"))
@@ -72,6 +79,7 @@ def correction_history_text(history, *, hours_applicable, resource_codes):
                 (label, _revision_value(key, after[key], hours_applicable=hours_applicable))
                 for key, label in REPORT_REVISION_FIELD_LABELS.items()
             ]
+            cover_text = boolean_text(current_cover) if hours_applicable else "不适用"
         else:
             items += [
                 (
@@ -81,6 +89,9 @@ def correction_history_text(history, *, hours_applicable, resource_codes):
                 )
                 for key, label in REPORT_REVISION_FIELD_LABELS.items()
             ]
+            cover_text = f"{boolean_text(prev_cover)} → {boolean_text(current_cover)}" if hours_applicable else "不适用"
+        items.append(("临时顶班", cover_text))
+        prev_cover = current_cover
         resource_items = []
         for key, kind, old_label, new_label in _REVISION_RESOURCES:
             codes = resource_codes[kind]
@@ -106,6 +117,7 @@ _CELL_WRITERS = {
         local_time_text,
     ),
     "records_complete": boolean_text,
+    "declared_operator": _declared_operator_text,
 }
 
 
@@ -204,18 +216,17 @@ def metadata(data, snapshot):
     ]
 
 
-def ensure_export_size(count: int) -> ReportExportDecision:
-    decision = ReportEngine.build_export_decision(count)
-    if decision.mode == "reject_need_async":
+def ensure_export_size(count: int) -> int:
+    if count > ReportEngine.EXPORT_MAX_ROWS:
         raise WorkbenchCommandRejected(
             "export_too_large",
             "这次筛出来的条数超过一次能导出的上限，请缩小筛选范围后再点「导出」。",
             413,
         )
-    return decision
+    return count
 
 
-def _iter_export_values(topic, columns, rows, *, resource_codes):
+def iter_export_values(topic, columns, rows, *, resource_codes):
     """逐行生成导出格子，不先把整份结果展开成一张二维表。"""
     keys = [column["key"] for column in columns]
     check_hours = topic in _HOURS_APPLICABILITY_TOPICS
@@ -284,7 +295,7 @@ class _ChunkReader(io.RawIOBase):
         super().close()
 
 
-def export_table(engine, data, rows, snapshot, format_name, decision):
+def export_table(data, rows, snapshot, format_name, estimated_rows: int) -> ReportExport:
     if not rows:
         raise WorkbenchCommandRejected("empty_export", "当前筛选范围里没有可导出的结果，请放宽筛选条件后重试。", 422)
     topic = data["topic"]
@@ -309,14 +320,13 @@ def export_table(engine, data, rows, snapshot, format_name, decision):
         ]
         body = (
             [csv_cell(value) for value in row] + static_values
-            for row in _iter_export_values(topic, columns, rows, resource_codes=resource_codes)
+            for row in iter_export_values(topic, columns, rows, resource_codes=resource_codes)
         )
         stream = io.BufferedReader(_ChunkReader(_csv_chunks(header, body)))
-        return ReportExport(filename + ".csv", "text/csv;charset=utf-8", stream, estimated_rows=decision.estimated_rows)
+        return ReportExport(filename + ".csv", "text/csv;charset=utf-8", stream, estimated_rows=estimated_rows)
     import openpyxl
 
     workbook = openpyxl.Workbook(write_only=True)
-    output = io.BytesIO()
     saved = False
     try:
         sheet = workbook.create_sheet("范围与计算方式")
@@ -334,13 +344,12 @@ def export_table(engine, data, rows, snapshot, format_name, decision):
             )
         sheet = workbook.create_sheet("范围全部结果")
         append_write_only_row(sheet, [column["label"] for column in columns], is_header=True)
-        for row in _iter_export_values(topic, columns, rows, resource_codes=resource_codes):
+        for row in iter_export_values(topic, columns, rows, resource_codes=resource_codes):
             append_write_only_row(sheet, row)
         for ws in workbook.worksheets:
             preserve_carriage_returns(ws)
-        workbook.save(output)
+        output = save_workbook_stream(workbook)
         saved = True
-        output.seek(0)
     finally:
         close_workbook(workbook, saved=saved)
-    return ReportExport(filename + ".xlsx", engine.XLSX_CONTENT_TYPE, output, estimated_rows=decision.estimated_rows)
+    return ReportExport(filename + ".xlsx", ReportEngine.XLSX_CONTENT_TYPE, output, estimated_rows=estimated_rows)

@@ -58,7 +58,7 @@ func FuzzDecodeInvariants(f *testing.F) {
 }
 
 // decodeFuzzSeeds 是 FuzzDecodeInvariants 的种子语料。
-var decodeFuzzSeeds = []uint64{2, 314159, 7, 11, 216, 271828, 2186, 104, 69, 232, 179}
+var decodeFuzzSeeds = []uint64{2, 314159, 7, 11, 216, 271828, 2186, 104, 69, 232, 179, 74}
 
 // decodeFuzzCoverage 是种子语料的覆盖面：checkDecodeSeed 按 propertyCoverage 记派工路径、钉选、失败、预隔离、种子分段、同窗的合并
 // 外协组与换型，另记被非同组已排前道推迟开工（开工恰是前道完工、晚于放行下界）的建组块成员。
@@ -126,30 +126,26 @@ func checkDecodeSeed(t *testing.T, seed uint64, cov *decodeFuzzCoverage) {
 }
 
 // checkScheduledOrder 核本趟自制结果的日历推进与已排直接前后道的先后，交出核过推进的自制结果数、核过的前后道对数与被非同组已排前道
-// 推迟开工（开工恰是该前道完工、晚于本卡放行下界）的建组块成员数：后道是本趟结果时，它的每个本卡待排前道都已排（本趟结果或硬底
-// 种子）；前后道至少一方是本趟结果时，前道完工不晚于后道开工。合并外协组里组块已由本卡固定安排或先到的成员定下时，后到的成员沿用
-// 组块，不比前道完工；同组前后道共用组块（同起止由 sharedGroupWindows 核），也不比；组里没有本卡固定安排时，按派工顺序首个排出的
-// 成员建组块，与其余工序一样核前道完工。硬底种子之间的先后是执行实绩，不核。
+// 推迟开工（开工恰是该前道完工、晚于本卡放行下界）的合并外协组成员数：后道是本趟结果时，它的每个本卡待排前道都已排（本趟结果或硬底
+// 种子）；前后道至少一方是本趟结果且不同属同一合并外协组时，前道完工不晚于后道开工（同组前后道共用组窗，由 sharedGroupWindows 核同起止）。
+// 硬底种子之间的先后是执行实绩，不核。
 func checkScheduledOrder(t *testing.T, req *wire.SolveRequest, c *model.CardEnv, dec *Decision, out Outcome) (internal, edges, delayed int) {
 	t.Helper()
 	ops := req.SolveOps
 	n := len(ops)
 	pending := pendingRows(c)
-	isResult, follower := make([]bool, n), make([]bool, n)
+	isResult := make([]bool, n)
 	startOf, endOf := make([]int64, n), make([]int64, n)
-	groupSet := make([]bool, len(req.SolveExtGroups))
 	for _, s := range c.Seeds() {
 		startOf[s.OpIdx], endOf[s.OpIdx] = s.StartUs, s.EndUs
-		if op := &ops[s.OpIdx]; op.HasExtGroup {
-			groupSet[op.ExtGroupIdx] = true
-		}
 	}
+	groupScheduled := make([]int, len(req.SolveExtGroups))
 	for _, row := range out.Results {
 		i := row.OpIdx
 		isResult[i], startOf[i], endOf[i] = true, row.StartUs, row.EndUs
 		op := &ops[i]
 		if op.HasExtGroup {
-			follower[i], groupSet[op.ExtGroupIdx] = groupSet[op.ExtGroupIdx], true
+			groupScheduled[op.ExtGroupIdx]++
 		}
 		if op.External {
 			continue
@@ -180,7 +176,7 @@ func checkScheduledOrder(t *testing.T, req *wire.SolveRequest, c *model.CardEnv,
 				continue
 			}
 			sameGroup := ops[i].HasExtGroup && ops[p].HasExtGroup && ops[i].ExtGroupIdx == ops[p].ExtGroupIdx
-			if !isResult[i] && !isResult[p] || follower[i] || sameGroup {
+			if !isResult[i] && !isResult[p] || sameGroup {
 				continue
 			}
 			edges++
@@ -190,7 +186,7 @@ func checkScheduledOrder(t *testing.T, req *wire.SolveRequest, c *model.CardEnv,
 			}
 			pushed = pushed || endOf[p] == startOf[i] && startOf[i] > c.ReleaseUs(i)
 		}
-		if pushed && isResult[i] && ops[i].HasExtGroup {
+		if pushed && isResult[i] && ops[i].HasExtGroup && c.IsMovableExtGroup(ops[i].ExtGroupIdx) && groupScheduled[ops[i].ExtGroupIdx] >= 2 {
 			delayed++
 		}
 	}

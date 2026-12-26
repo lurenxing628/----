@@ -12,8 +12,15 @@ class SupplierRepository(BaseRepository):
 
     def create(self, supplier: Supplier) -> None:
         self.execute(
-            "INSERT INTO Suppliers (supplier_id, name, default_ext_us, status, remark) VALUES (?, ?, ?, ?, ?)",
-            (supplier.supplier_id, supplier.name, supplier.default_ext_us, supplier.status, supplier.remark),
+            "INSERT INTO Suppliers (supplier_id, name, default_ext_us, status, inactive_reason, remark) VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                supplier.supplier_id,
+                supplier.name,
+                supplier.default_ext_us,
+                supplier.status,
+                supplier.inactive_reason,
+                supplier.remark,
+            ),
         )
 
     def update(self, supplier_id: str, updates: Dict[str, Any]) -> None:

@@ -90,8 +90,7 @@ def schedule_version_archive_objects() -> Dict[str, str]:
     reason              TEXT NOT NULL {nonblank_text_check("reason")},
     request_key         TEXT NOT NULL UNIQUE,
     PRIMARY KEY (version, batch_ref),
-    FOREIGN KEY (version, batch_ref) REFERENCES ScheduleVersionBatches(version, batch_ref),
-    FOREIGN KEY (request_key) REFERENCES WorkbenchCommandReceipts(request_key) DEFERRABLE INITIALLY DEFERRED
+    FOREIGN KEY (version, batch_ref) REFERENCES ScheduleVersionBatches(version, batch_ref)
 )""",
         "wb_schedule_withdrawals_no_update": (
             "CREATE TRIGGER wb_schedule_withdrawals_no_update BEFORE UPDATE ON ScheduleBatchWithdrawals "

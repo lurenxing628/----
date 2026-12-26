@@ -190,6 +190,21 @@ def template_snapshot_text(operation_ref: str, revision: int) -> str:
     return content_text({"source_ref": operation_ref, "revision": revision})
 
 
+def active_sample_reports(sample):
+    """Materialize a sample's active reports without wide correction histories for first-screen detail pages."""
+    reports = sample["reports"]
+    if reports:
+        hours_applicable = sample["processing_hours_applicable"]
+        sample["reports"] = [
+            {
+                **report.to_dict(),
+                "processing_hours_applicable": hours_applicable,
+            }
+            for report in reports
+        ]
+    return sample
+
+
 def ensure_sample_reports(sample, *, report_histories):
     """Materialize a freshly projected sample's reports with already-validated correction histories."""
     reports = sample["reports"]
@@ -239,7 +254,7 @@ def project_instance_lineage(row) -> Tuple[Optional[CalibrationLineage], list]:
 
 def review_state_sample(
     row, *, by_ref, as_of: datetime, has_effective_pause: bool
-) -> Tuple[SampleOutcome, Optional[str], Optional[datetime]]:
+) -> Tuple[SampleOutcome, Optional[CalibrationLineage], Optional[datetime]]:
     """Evaluate one candidate instance from OperationExecutionStates without building a public sample dict."""
     ref = row["operation_ref"]
     source = row["source"]
@@ -293,13 +308,10 @@ def review_state_sample(
     else:
         assert confirmed_finish is not None and exact_ratio is not None
         outcome = EligibleSample(ref, confirmed_finish, exact_ratio)
-    template_ref = lineage.template_operation_ref if lineage is not None else None
-    return outcome, template_ref, confirmed_finish_dt
+    return outcome, lineage, confirmed_finish_dt
 
 
-def review_sample(
-    candidate, *, template, as_of: datetime, problems, has_effective_pause: bool
-) -> Tuple[Dict[str, Any], SampleOutcome]:
+def review_sample(candidate, *, template, as_of: datetime, problems, has_effective_pause: bool) -> Dict[str, Any]:
     projection = candidate.execution
     lineage = candidate.lineage
     has_reports = bool(projection.reports)
@@ -329,11 +341,6 @@ def review_sample(
         has_effective_pause=has_effective_pause,
     )
     eligible = not reasons
-    if eligible:
-        assert projection.confirmed_finish is not None and exact_ratio is not None
-        outcome: SampleOutcome = EligibleSample(projection.operation_ref, projection.confirmed_finish, exact_ratio)
-    else:
-        outcome = ExcludedSample(tuple(reasons))
     revision_refs = [row.revision_ref for row in projection.reports]
     state = sample_revision_state(
         operation_ref=projection.operation_ref,
@@ -366,4 +373,4 @@ def review_sample(
         "selected": False,
         "exclusion_reasons": reasons,
     }
-    return sample, outcome
+    return sample

@@ -27,7 +27,6 @@ def execution_ledger_objects():
         "WorkbenchProductionReports": f"""CREATE TABLE WorkbenchProductionReports (
             report_ref {_REF.format("report_ref")} PRIMARY KEY,
             report_no TEXT NOT NULL UNIQUE CHECK(length(report_no) BETWEEN 1 AND 64),
-            report_no_generated INTEGER NOT NULL {flag_check("report_no_generated")},
             operation_ref TEXT NOT NULL,
             recorded_against_task_ref {_REF.format("recorded_against_task_ref")},
             recorded_against_plan_ref TEXT NOT NULL,
@@ -57,11 +56,11 @@ def execution_ledger_objects():
             local_operator TEXT NOT NULL {nonblank_text_check("local_operator")},
             declared_operator TEXT NOT NULL, recorded_at TEXT NOT NULL,
             request_key TEXT NOT NULL,
+            receipt_ref TEXT NOT NULL CHECK(length(receipt_ref) = 32 AND receipt_ref NOT GLOB '*[^0-9a-f]*'),
             temporary_cover INTEGER NOT NULL DEFAULT 0 {flag_check("temporary_cover")},
             UNIQUE(report_ref, sequence), UNIQUE(previous_revision_ref),
             FOREIGN KEY(report_ref) REFERENCES WorkbenchProductionReports(report_ref),
-            FOREIGN KEY(previous_revision_ref) REFERENCES WorkbenchProductionReportRevisions(revision_ref),
-            FOREIGN KEY(request_key) REFERENCES WorkbenchCommandReceipts(request_key) DEFERRABLE INITIALLY DEFERRED
+            FOREIGN KEY(previous_revision_ref) REFERENCES WorkbenchProductionReportRevisions(revision_ref)
         )""",
         "OperationExecutionStates": f"""CREATE TABLE OperationExecutionStates (
             operation_ref {_REF.format("operation_ref")} PRIMARY KEY,
@@ -81,12 +80,10 @@ def execution_ledger_objects():
         "idx_wb_exec_reports_active_op": "CREATE INDEX idx_wb_exec_reports_active_op ON WorkbenchProductionReports(operation_ref, recorded_at, report_no) WHERE voided = 0",
         "idx_wb_exec_reports_active_machine": "CREATE INDEX idx_wb_exec_reports_active_machine ON WorkbenchProductionReports(actual_machine_ref, operation_ref) WHERE voided = 0 AND actual_machine_ref IS NOT NULL",
         "idx_wb_exec_reports_active_operator": "CREATE INDEX idx_wb_exec_reports_active_operator ON WorkbenchProductionReports(actual_operator_ref, operation_ref) WHERE voided = 0 AND actual_operator_ref IS NOT NULL",
-        "idx_wb_execution_revisions_request": "CREATE INDEX idx_wb_execution_revisions_request ON WorkbenchProductionReportRevisions(request_key)",
         "idx_wb_execution_resource_history": "CREATE INDEX idx_wb_execution_resource_history ON WorkbenchEntityRefs(kind, entity_key)",
         "wb_execution_reports_identity_immutable": """CREATE TRIGGER wb_execution_reports_identity_immutable BEFORE UPDATE ON WorkbenchProductionReports
             WHEN NEW.report_ref IS NOT OLD.report_ref
               OR NEW.report_no IS NOT OLD.report_no
-              OR NEW.report_no_generated IS NOT OLD.report_no_generated
               OR NEW.operation_ref IS NOT OLD.operation_ref
               OR NEW.recorded_against_task_ref IS NOT OLD.recorded_against_task_ref
               OR NEW.recorded_against_plan_ref IS NOT OLD.recorded_against_plan_ref

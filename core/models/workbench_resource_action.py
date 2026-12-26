@@ -86,5 +86,13 @@ def reject_action_row(row, message, *, field="input", code="invalid_input"):
     row["errors"].append({"row": row["row"], "field": field, "code": code, "message": message})
 
 
+def reject_duplicate_rows(rows, *, field, subject):
+    if len(rows) < 2:
+        return
+    message = f"{subject}在文件里重复，首次出现在第 {rows[0]['row']} 行，共 {len(rows)} 行。这些行都没有导入，请核对重复项后重新上传。"
+    for row in rows:
+        reject_action_row(row, message, field=field, code="duplicate_entry")
+
+
 def public_action_row(row):
     return {key: value for key, value in row.items() if key not in ("expected", "input", "related")}

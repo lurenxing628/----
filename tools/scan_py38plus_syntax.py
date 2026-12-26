@@ -84,7 +84,6 @@ DEFAULT_SCAN_PATHS: Tuple[str, ...] = (
     "core",
     "data",
     "web",
-    "desktop",
     "scripts",
     "tools",
     "tests",

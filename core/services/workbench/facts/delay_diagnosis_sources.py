@@ -1216,8 +1216,8 @@ def attach_trial_delay_diagnosis(
                     gates.append((DELAY_GATE_PAUSE, datetime_to_us(paused.pause_release_at)))
                 if side.role == "planned" and origin.source.settings.get("ready_check"):
                     ready = evaluation.batch_ready_dates[original["batch"]["batch_id"]]
-                    if ready.start_at is not None:
-                        gates.append((DELAY_GATE_READY, datetime_to_us(ready.start_at)))
+                    if ready is not None:
+                        gates.append((DELAY_GATE_READY, datetime_to_us(ready)))
                 mat_date = material_ready_days.get(op_ref)
                 if mat_date:
                     mat_day = stored_day(mat_date)

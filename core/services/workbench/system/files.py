@@ -107,7 +107,7 @@ class SystemFileWorkspace:
 
     def execute(self, *, action, guard, audit, on_accepted=None, on_unconfirmed=None, job_ref=None, note=""):
         """Create or delete a backup file (the route fixes ``action``)."""
-        with maintenance_window(self.database_path, logger=self.logger, action="workbench_" + action):
+        with maintenance_window(self.database_path):
             readiness = self.journal.admit_readiness(job_ref=job_ref)
             scope = readiness.database_scope
             if readiness.matched_job is not None:
@@ -182,7 +182,7 @@ class SystemFileWorkspace:
         publishing ``accepted``) and ``publish_checking`` (which publishes ``checking`` and switches the host to
         ``draining``) hold the short host lock around ``os.replace``.
         """
-        with maintenance_window(self.database_path, logger=self.logger, action="restore_accept"):
+        with maintenance_window(self.database_path):
             readiness = self.journal.admit_readiness(job_ref=job_ref)
             scope = readiness.database_scope
             check_ready()
@@ -260,7 +260,7 @@ class SystemFileWorkspace:
 
         ``row`` is the record ``accept_restore`` wrote; while the host drains nothing else writes the journal.
         """
-        with maintenance_window(self.database_path, logger=self.logger, action="restore_host"):
+        with maintenance_window(self.database_path):
             outcome = self._perform_restore(row, admitted)
             return self._finish(
                 row,

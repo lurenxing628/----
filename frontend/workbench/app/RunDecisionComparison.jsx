@@ -697,11 +697,14 @@ function Workspace({
   }
   const pinKey = useIntentKey('decision-pin'),
     pinRunningRef = React.useRef(false);
+  const pinExpired = pinKey.replayExpired();
   const pinLocked = pinBusy || pinKey.unconfirmed;
   const pinActionLocked = pinLocked || adoptionLocked;
   WorkbenchGuards.useDirtyGuard({
     dirty: pinLocked,
-    message: '上次批次钉死操作结果尚未确认，离开前请先重试核对或放弃本次重试。',
+    message: pinExpired
+      ? '上次批次钉死操作尚未确认且已超过 24 小时，离开前请先刷新核对或放弃本次未确认操作。'
+      : '上次批次钉死操作结果尚未确认，离开前请先重试核对或放弃本次重试。',
   });
   const aliveRef = React.useRef(true);
   React.useEffect(() => {
@@ -759,10 +762,13 @@ function Workspace({
   });
   // 同一比较主体换条件（刷新、换时间窗、换统计对象）的交接：记下发起时屏上的首屏（from）和明细当时用的条件（details），见 handingOff。
   const [handoff, setHandoff] = React.useState(null);
+  const canLookup = !runRef && ref48(initialContext.candidate_ref);
   const lookup = useQuery(
     (signal) => A.identity(initialContext.candidate_ref, signal),
     [initialContext.candidate_ref],
-    { enabled: !runRef && ref48(initialContext.candidate_ref) },
+    {
+      enabled: canLookup,
+    },
   );
   React.useEffect(() => {
     if (lookup.result) setRunRef(lookup.result.data.run_ref);
@@ -1153,6 +1159,10 @@ function Workspace({
     setHandoff(result && { from: result, details: shownDetails });
   }
   function reload() {
+    if (canLookup) {
+      lookup.reload();
+      return;
+    }
     handOff();
     resetDetailQueries();
     refresh();
@@ -1240,7 +1250,7 @@ function Workspace({
   }
   async function replayPin() {
     if (pinRunningRef.current || pinBusy || !pinKey.isUnconfirmed()) return;
-    await executePin(pinKey.frozen());
+    await pinKey.runReplay(executePin, (problem) => setPinError(problem));
   }
   function abandonPin() {
     if (pinRunningRef.current || pinBusy) return;
@@ -1405,7 +1415,7 @@ function Workspace({
   // 键盘在刷新按钮、候选卡片等读取期间暂置 disabled 的控件上触发读取时，浏览器会把焦点暂落回 body；
   // 读取结束且该控件仍留在工作区并恢复可点时，把焦点归还给它。
   React.useLayoutEffect(() => {
-    if (read.loading) return;
+    if (lookup.loading || read.loading) return;
     const owner = focusOwner.current;
     if (
       owner &&
@@ -1415,7 +1425,7 @@ function Workspace({
     ) {
       owner.focus({ preventScroll: true });
     }
-  }, [read.loading]);
+  }, [lookup.loading, read.loading]);
   return (
     <div className="plana run-candidate-workspace rd-workspace" ref={workspaceRef} data-run-decision-workspace>
       <div className="rc-heading rd-heading scheduling-page-tools">
@@ -1462,8 +1472,8 @@ function Workspace({
               icon="refresh-cw"
               id="rd-refresh"
               aria-label="刷新方案对比"
-              disabled={!runRef || pinLocked}
-              busy={read.loading}
+              disabled={(!runRef && !canLookup) || pinLocked}
+              busy={lookup.loading || read.loading}
               onClick={reload}
             />
           </div>
@@ -1484,19 +1494,42 @@ function Workspace({
           return (
             <div className="rc-notice" role="status" data-decision-pin-pending>
               <span>
-                上次「{pending.meta.batchId} {label}」尚未收到结果，请点「重试并核对结果」（不会重复执行）。
+                {pinExpired
+                  ? '上次「' +
+                    pending.meta.batchId +
+                    ' ' +
+                    label +
+                    '」已超过 24 小时，不能直接重发，请先刷新页面核对最新结果或放弃本次未确认操作。'
+                  : '上次「' +
+                    pending.meta.batchId +
+                    ' ' +
+                    label +
+                    '」尚未收到结果，请点「重试并核对结果」（不会重复执行）。'}
               </span>
-              <Button
-                icon="refresh-cw"
-                className="btn primary"
-                data-decision-pin-replay
-                disabled={pinBusy}
-                onClick={replayPin}
-              >
-                重试并核对结果
-              </Button>
+              {pinExpired ? (
+                <Button
+                  icon="refresh-cw"
+                  className="btn primary"
+                  data-decision-pin-refresh
+                  disabled={(!runRef && !canLookup) || pinBusy}
+                  busy={lookup.loading || read.loading}
+                  onClick={reload}
+                >
+                  刷新核对最新结果
+                </Button>
+              ) : (
+                <Button
+                  icon="refresh-cw"
+                  className="btn primary"
+                  data-decision-pin-replay
+                  disabled={pinBusy}
+                  onClick={replayPin}
+                >
+                  重试并核对结果
+                </Button>
+              )}
               <Button icon="x" data-decision-pin-abandon disabled={pinBusy} onClick={abandonPin}>
-                放弃本次重试
+                {pinExpired ? '放弃本次未确认操作' : '放弃本次重试'}
               </Button>
             </div>
           );

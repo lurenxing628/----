@@ -56,7 +56,7 @@ from tests._support.wufenchang_business import (
     stored_settings,
 )
 from tests.workbench.wb_catalog_support import publish_official_plan
-from web.bootstrap.sample_constraint_checks import CapacitySpan, check_positive_interval_capacity
+from web.sample_suite.sample_constraint_checks import CapacitySpan, check_positive_interval_capacity
 
 _OPERATIONS, _BATCHES = 858, 93
 #: 有底盘变体：先发布这 4 批以外 89 批的正式计划，再带上这 4 批新单重排。
@@ -275,9 +275,11 @@ def greedy(wufenchang_databases, tmp_path_factory) -> Dict[str, Solved]:
 def test_wufenchang_requests_cover_every_operation_resource_and_chassis_fill(greedy):
     request, directory = greedy["free"].encoded
     assert len(directory.op_ids) == _OPERATIONS and len(directory.batch_ids) == _BATCHES
-    assert list(directory.op_ids) == sorted(directory.op_ids) and len(request.solve_ext_groups) == 132
+    assert list(directory.op_ids) == sorted(directory.op_ids) and len(request.solve_ext_groups) == 12
     assert {row.role for row in request.solve_ops} == {wire_codec.SOLVE_OP_PENDING}
     assert sum(row.external for row in request.solve_ops) == 147 and not request.solve_seeds
+    ext_group_sizes = Counter(row.ext_group_idx for row in request.solve_ops if row.has_ext_group)
+    assert len(ext_group_sizes) == 12 and sum(ext_group_sizes.values()) == 27 and min(ext_group_sizes.values()) >= 2
     assert len(request.solve_preds) == sum(row.pred_count for row in request.solve_ops) > 700
     assert request.cal_first_day < epoch_day(date(2026, 12, 21)) and request.cal_last_day > epoch_day(date(2027, 2, 14))
     assert (request.machine_count, request.operator_count) == (len(directory.machines), len(directory.operators))
@@ -791,7 +793,13 @@ def test_wufenchang_k2_completed_continuation_and_outside_occupancies(wufenchang
         )
         est = progress.set_finish_estimate(
             cont_op_ref,
-            {"estimated_finish_at": "2026-12-22T14:00:00", "declared_operator": "班长"},
+            {
+                "task_ref": cont_row["task_ref"],
+                "execution_state": "partial",
+                "previous_estimated_finish_at": None,
+                "estimated_finish_at": "2026-12-22T14:00:00",
+                "declared_operator": "班长",
+            },
             request_key="solve-wire-k2-eta-0001",
         )
         assert est["result"] == "committed", est

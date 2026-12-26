@@ -98,20 +98,20 @@ class SampleInjector:
             "discard_group_refs": [],
         }
         self._stage(ref, "source_confirm", source, detail)
-        detail = self.client.document(collection + "/" + ref)
-        groups = {
-            "groups": [
-                {
-                    "ref": None,
-                    "operation_refs": [operations[seq]["ref"] for seq in group["sequences"]],
-                    "supplier_ref": self.refs["supplier"][group["supplier_code"]],
-                    "total_days": group["total_days"],
-                }
-                for group in row["groups"]
-            ],
-            "discard_group_refs": [group["ref"] for group in detail["data"]["external_groups"]],
-        }
-        if groups["groups"]:
+        if row["groups"]:
+            detail = self.client.document(collection + "/" + ref)
+            groups = {
+                "groups": [
+                    {
+                        "ref": None,
+                        "operation_refs": [operations[seq]["ref"] for seq in group["sequences"]],
+                        "supplier_ref": self.refs["supplier"][group["supplier_code"]],
+                        "total_days": group["total_days"],
+                    }
+                    for group in row["groups"]
+                ],
+                "discard_group_refs": [group["ref"] for group in detail["data"]["external_groups"]],
+            }
             self._stage(ref, "groups_confirm", groups, detail)
         detail = self.client.get(collection + "/" + ref)
         hours = {
@@ -121,7 +121,7 @@ class SampleInjector:
                     **(
                         {"setup_hours": op["setup_hours"], "unit_hours": op["unit_hours"]}
                         if op["source"] == "internal"
-                        else {"external_days": None}
+                        else {"external_days": op["external_days"]}
                     ),
                 )
                 for op in row["operations"]

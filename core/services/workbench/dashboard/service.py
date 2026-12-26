@@ -10,9 +10,10 @@ from core.models.content import read_stored_json
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_dashboard import (
     DashboardQuery,
+    dashboard_item_identity,
     empty_handling,
     page,
-    reference,
+    parse_dashboard_item_ref,
 )
 from core.models.workbench_dashboard_input import transition_rules
 from core.shared.strict_json import clone_json
@@ -22,7 +23,6 @@ from .chassis import DashboardBoard, DashboardPlanChassis
 from .compact_rows import (
     EMPTY_HANDLING_VIEW,
     DashboardListEntry,
-    entry_identity,
     task_actual_dicts,
     task_delivery_row,
     task_downtime_dicts,
@@ -32,7 +32,7 @@ from .execution import actual, project_actual_assessment
 from .external import load_external_item
 from .external_handling import project_external_item
 from .facts import DashboardFacts
-from .projection import build_delivery_observation, delivery, project_material_batch_fact
+from .projection import build_live_delivery_observation, delivery, project_material_batch_fact
 
 # 每类风险的目的页与一组定位键（目的页键名, 来源键名）：正式计划甘特用自己的焦点字段 selected_*，
 # 现场执行（实际甘特与现场记录）和批次页保留各自的协议；当前未评估的来源不带定位，直接打开目的页概览。
@@ -109,7 +109,7 @@ class ExternalItemCapture:
     now: datetime
     identity: Dict[str, Any]
     saved: Optional[Dict[str, Any]]
-    entry: Dict[str, Any]
+    entry: Optional[Dict[str, Any]]
 
 
 @dataclass(frozen=True)
@@ -159,14 +159,18 @@ class WorkbenchDashboardService:
             404,
         )
 
-    def item_identity(self, item_ref):
-        """One item's identity under the caller's snapshot; a dashboard command reads it first, so that read fixes the
-        snapshot before the command samples its clock (``load_command_item``)."""
+    def load_saved_state(self, item_ref) -> Optional[Dict[str, Any]]:
+        """Read one item's stored handling state under the caller's snapshot; dashboard commands read this first so
+        SQLite fixes the read snapshot before the command samples its clock."""
         self._require_snapshot()
-        identity = self.repo.item_by_ref(item_ref)
-        if identity is None:
-            raise self._not_found()
-        return identity
+        raw_saved = self.repo.stored_by_ref(item_ref)
+        if raw_saved is None:
+            return None
+        return {
+            "revision": raw_saved["revision"],
+            "handling": read_stored_json(raw_saved["handling_json"], dict),
+            "origin": read_stored_json(raw_saved["origin_json"], dict),
+        }
 
     def load_command_item(
         self,
@@ -174,22 +178,11 @@ class WorkbenchDashboardService:
         identity,
         as_of,
         *,
+        saved: Optional[Dict[str, Any]],
         include_diagnosis: bool = True,
     ) -> CommandItemCapture:
-        """Read the rest of one item's source closure under the snapshot its ``identity`` (``item_identity``) was read
-        in; project_command_item() needs no SQLite."""
-        raw_saved = self.repo.stored_by_ref(item_ref)
-        saved = (
-            None
-            if raw_saved is None
-            else {
-                **identity,
-                "revision": raw_saved["revision"],
-                "updated_at": raw_saved["updated_at"],
-                "handling": read_stored_json(raw_saved["handling_json"], dict),
-                "origin": read_stored_json(raw_saved["origin_json"], dict),
-            }
-        )
+        """Read the rest of one item's source closure under the snapshot ``saved`` (``load_saved_state``) was read in;
+        project_command_item() needs no SQLite."""
         category_name = identity["category"]
         if category_name == "external":
             entry = load_external_item(self.conn, as_of, identity["outsourcing_ref"])
@@ -202,17 +195,19 @@ class WorkbenchDashboardService:
         return PlanItemCapture(item_ref, as_of, identity, saved, facts)
 
     def load_detail_item(self, item_ref, as_of, query) -> CommandItemCapture:
-        """Read one detail item's source closure after verifying its permanent ref and category filter."""
-        reference(item_ref)
-        identity = self.item_identity(item_ref)
+        """Read one detail item's source closure after verifying its deterministic ref and category filter."""
+        identity = parse_dashboard_item_ref(item_ref)
         if query.category != "all" and identity["category"] != query.category:
             raise self._not_found()
-        return self.load_command_item(item_ref, identity, as_of)
+        saved = self.load_saved_state(item_ref)
+        return self.load_command_item(item_ref, identity, as_of, saved=saved)
 
     def project_command_item(self, captured: CommandItemCapture) -> Dict[str, Any]:
         """Project a single captured command item with the exact list-side decoration and guard."""
         identity, saved, now = captured.identity, captured.saved, captured.now
         if isinstance(captured, ExternalItemCapture):
+            if captured.entry is None:
+                raise self._not_found()
             projected = project_external_item(
                 captured.item_ref,
                 identity["outsourcing_ref"],
@@ -265,12 +260,19 @@ class WorkbenchDashboardService:
 
     def _decorate(self, item, saved, identity, now):
         handling = saved["handling"] if saved else empty_handling()
+        guard_source = item["source"]
+        if item["category"] == "delivery" and item["risk"]["code"] == "unscheduled_overdue":
+            ev = guard_source["evaluation"]
+            guard_source = {
+                **guard_source,
+                "evaluation": {key: value for key, value in ev.items() if key not in ("delay_hours", "delay_days")},
+            }
         item["_guard"] = {
             "source_state": item["source_state"],
             "source_revision": item["_guard"]["source_revision"],
             "identity": identity,
             "revision": saved["revision"] if saved else 0,
-            "source": item["source"],
+            "source": guard_source,
             "risk": item["risk"],
             "handling": handling,
         }
@@ -297,18 +299,31 @@ class WorkbenchDashboardService:
         board: DashboardBoard,
         chassis: DashboardPlanChassis,
         entry: DashboardListEntry,
+        origins_by_ref: Mapping[str, str],
     ) -> Dict[str, Any]:
-        identity = entry_identity(entry)
+        identity = dashboard_item_identity(entry.category, entry.anchor_ref)
         if entry.source_state == "not_currently_evaluated" and entry.category != "external":
             assert entry.saved is not None
-            return self._decorate(self._not_currently_evaluated(entry.saved), entry.saved, identity, board.as_of)
-        if entry.category == "delivery":
-            row = chassis.delivery_items[entry.payload_key]
-            batch_id = row["batch_id"]
-            batch_rows = [task_delivery_row(task) for task in chassis.tasks_by_batch.get(batch_id, ())]
-            obs = build_delivery_observation(
-                chassis.item_plan_ref, chassis.version_batches[batch_id], batch_rows, clone_json(row)
+            saved_with_origin = {
+                **entry.saved,
+                "origin": read_stored_json(origins_by_ref[entry.item_ref], dict),
+            }
+            return self._decorate(
+                self._not_currently_evaluated(saved_with_origin), saved_with_origin, identity, board.as_of
             )
+        if entry.category == "delivery":
+            assert chassis.item_plan_ref is not None
+            ev = entry.payload_key
+            batch_rows = [task_delivery_row(task) for task in chassis.tasks_by_batch.get(ev.batch_id, ())]
+            official_item = chassis.official_delivery_by_batch_ref.get(ev.batch_ref)
+            obs = build_live_delivery_observation(
+                chassis.item_plan_ref,
+                ev,
+                batch_rows,
+                official_item=official_item,
+            )
+            if obs["delay_diagnosis"] is not None:
+                obs["delay_diagnosis"] = clone_json(obs["delay_diagnosis"])
         elif entry.category == "downtime":
             hits = chassis.downtime_hits
             assert hits is not None and chassis.item_plan_ref is not None
@@ -368,7 +383,13 @@ class WorkbenchDashboardService:
         page_entries, pagination = page(
             selected, query.number, query.size, [{"field": query.sort, "direction": query.direction}]
         )
-        page_items = [self._materialize_board_entry(board, chassis, entry) for entry in page_entries]
+        missing_origin_refs = [
+            entry.item_ref
+            for entry in page_entries
+            if entry.source_state == "not_currently_evaluated" and entry.category != "external"
+        ]
+        origins_by_ref = self.repo.stored_origins_by_refs(missing_origin_refs) if missing_origin_refs else {}
+        page_items = [self._materialize_board_entry(board, chassis, entry, origins_by_ref) for entry in page_entries]
         result: Dict[str, Any] = {
             "plan": clone_json(chassis.plan),
             "as_of": board.as_of_text,

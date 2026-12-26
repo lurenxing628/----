@@ -28,25 +28,41 @@ WIP_ETA_EXPIRED_CODE = "wip_eta_expired"
 WIP_ETA_EXPIRED_MESSAGE = "预计完工已过，请到现场填预计完工或登记暂停。"
 PAUSED_REMAINING_UNKNOWN_CODE = "paused_remaining_quantity_unknown"
 PAUSED_REMAINING_UNKNOWN_MESSAGE = "暂停的工序剩余数量未知，请先补齐报工数量。"
+PAUSED_ZERO_REMAINING_REASON = "paused_zero_remaining_quantity"
+PAUSED_ZERO_REMAINING_MESSAGE = (
+    "暂停的工序已完成全部计划件数（剩余数量为 0），无法安排剩余加工。"
+    "请到现场记录补齐完工时间或有效工时完成报工，或先更正完成数量。"
+)
 EXTERNAL_EXECUTION_INCOMPLETE_CODE = "external_execution_incomplete"
 
 
-def wip_blocker_code(reasons: Tuple[str, ...]) -> Optional[str]:
-    """受阻原因 ``reasons`` 里在制专属的阻断码（预计完工已过、暂停剩余数量未知），没有时为 None。"""
-    if WIP_ETA_EXPIRED_CODE in reasons:
-        return WIP_ETA_EXPIRED_CODE
-    if PAUSED_REMAINING_UNKNOWN_CODE in reasons:
+def paused_remaining_reason(remaining_quantity: Optional[int]) -> Optional[str]:
+    """暂停工序剩余数量的受阻原因：未知、为零或可排（None）。"""
+    if remaining_quantity is None:
         return PAUSED_REMAINING_UNKNOWN_CODE
+    if remaining_quantity == 0:
+        return PAUSED_ZERO_REMAINING_REASON
+    return None
+
+
+def wip_blocker(reasons: Tuple[str, ...]) -> Optional[Tuple[str, str]]:
+    """受阻原因 ``reasons`` 里在制专属的 ``(公开阻断码, 阻断文案)``，没有时为 None。"""
+    if WIP_ETA_EXPIRED_CODE in reasons:
+        return WIP_ETA_EXPIRED_CODE, WIP_ETA_EXPIRED_MESSAGE
+    if PAUSED_REMAINING_UNKNOWN_CODE in reasons:
+        return PAUSED_REMAINING_UNKNOWN_CODE, PAUSED_REMAINING_UNKNOWN_MESSAGE
+    if PAUSED_ZERO_REMAINING_REASON in reasons:
+        return "execution_review_required", PAUSED_ZERO_REMAINING_MESSAGE
     return None
 
 
 def protection_blocker_code(reasons: Tuple[str, ...], *, merged_external: bool) -> str:
     """已报工但执行不能沿用的工序的阻断码，排产检查、排产受理与候选采用同一口径：在制专属码优先
-    （``wip_blocker_code``）；其余按 ``merged_external``（这道工序在合并外协组里）报合并外协组报工待核对，只阻断本工序，
+    （``wip_blocker``）；其余按 ``merged_external``（这道工序在合并外协组里）报合并外协组报工待核对，只阻断本工序，
     同组已证成员照常推出周期；不在组里的报报工待核对。"""
-    wip_code = wip_blocker_code(reasons)
-    if wip_code is not None:
-        return wip_code
+    blocker = wip_blocker(reasons)
+    if blocker is not None:
+        return blocker[0]
     if merged_external:
         return "execution_ledger_requires_reconciliation"
     return "execution_review_required"
@@ -54,10 +70,9 @@ def protection_blocker_code(reasons: Tuple[str, ...], *, merged_external: bool) 
 
 def protection_blocker_message(state: Optional[str], reasons: Tuple[str, ...]) -> str:
     """排产检查与受理守卫共用的阻断文案，单一事实源。"""
-    if WIP_ETA_EXPIRED_CODE in reasons:
-        return WIP_ETA_EXPIRED_MESSAGE
-    if PAUSED_REMAINING_UNKNOWN_CODE in reasons:
-        return PAUSED_REMAINING_UNKNOWN_MESSAGE
+    blocker = wip_blocker(reasons)
+    if blocker is not None:
+        return blocker[1]
     if state == "complete":
         return LEDGER_SEED_UNREPRESENTABLE_MESSAGE
     if EXTERNAL_EXECUTION_INCOMPLETE_CODE in reasons:
@@ -222,8 +237,9 @@ def ledger_fact_changes(
         paused_at = timeline.paused_at
         last_history_end = max((seg[1] for seg in frozen_segments), default=None)
         pause_release_at = paused_at if last_history_end is None else max(paused_at, last_history_end)
-        if projection.remaining_quantity is None:
-            reasons.append(PAUSED_REMAINING_UNKNOWN_CODE)
+        paused_reason = paused_remaining_reason(projection.remaining_quantity)
+        if paused_reason is not None:
+            reasons.append(paused_reason)
         if not reasons:
             disposition_kind = "paused"
             slot_quantity = projection.remaining_quantity
@@ -265,6 +281,7 @@ def ledger_fact_changes(
         "slot_quantity": slot_quantity,
         "first_actual_start": timeline.first_actual_start,
         "open_pause_ref": timeline.open_pause_ref,
+        "continuation_report_ref": valid_open_ref if disposition_kind == "continuation" else None,
     }
 
 

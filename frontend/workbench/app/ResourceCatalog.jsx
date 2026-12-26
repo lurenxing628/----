@@ -1,27 +1,27 @@
-import React from './shared/runtime/react.js';
-import C from './resource-contract.js';
-import S from './shared/session/command-session.js';
-import APSResourceAPI from './resource-api.js';
-import { useQuery } from './shared/session/query.js';
+import Editor from './ResourceCatalogEditor.jsx';
 import M from './ResourceCatalogModel.js';
 import {
-  Modal,
   Button,
   CommandAction,
+  EmptyState,
   ErrorBox,
   Issues,
-  focusFirstInvalid,
-  EmptyState,
+  Modal,
   Pager,
+  useFormErrorReveal,
 } from './ResourceControls.jsx';
-import Editor from './ResourceCatalogEditor.jsx';
+import { Feedback } from './ResourceForms.jsx';
+import APSResourceAPI from './resource-api.js';
+import C from './resource-contract.js';
+import { failure } from './shared/contract/kit.js';
+import React from './shared/runtime/react.js';
+import S from './shared/session/command-session.js';
+import { useGuardedRun } from './shared/session/preview-session.js';
+import { useQuery } from './shared/session/query.js';
+import { isEntityNotFound, useSubjectLifecycle } from './shared/session/subject-lifecycle.js';
+import { useWriteBasis } from './shared/session/write-basis.js';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
-import { Feedback } from './ResourceForms.jsx';
-import { useGuardedRun } from './shared/session/preview-session.js';
-import { useWriteBasis } from './shared/session/write-basis.js';
-import { isEntityNotFound, useSubjectLifecycle } from './shared/session/subject-lifecycle.js';
-import { failure } from './shared/contract/kit.js';
 
 const initialScope = () => ({ query: '', status: '', page: 1, size: 20, sort: 'business_code', direction: 'asc' });
 function CatalogList({ kind, list, scope, setScope, onOpen, disabled }) {
@@ -192,6 +192,8 @@ function ResourceCatalog({ kind, onClose, onCommitted }) {
     generation = React.useRef(0),
     alive = React.useRef(true),
     root = React.useRef(null),
+    errorRef = React.useRef(null),
+    feedbackRef = React.useRef(null),
     formId = React.useId();
   const changesRef = React.useRef(new Map());
   const basis = useWriteBasis(command.ledger, editor && editor.read);
@@ -219,9 +221,8 @@ function ResourceCatalog({ kind, onClose, onCommitted }) {
       lifecycle.guardDirty(draftDirty, { done, busy: command.busy, unconfirmed: command.unconfirmed }),
     message: M.names[kind] + '有尚未保存的填写内容或待核对提交。',
   });
-  React.useEffect(() => {
-    if (error || command.error) focusFirstInvalid(root.current);
-  }, [error, command.error]);
+  useFormErrorReveal({ error, scopeRef: root, feedbackRef: errorRef });
+  useFormErrorReveal({ error: command.error, scopeRef: root, feedbackRef });
   const list = useQuery((signal) => api.list(kind, scope, signal), [kind, scope], { enabled: showList });
   React.useEffect(() => {
     const selector = done
@@ -469,8 +470,10 @@ function ResourceCatalog({ kind, onClose, onCommitted }) {
               />
             </form>
           )}
-          <ErrorBox error={error} excludePaths={markedPaths} />
-          <Feedback command={command} excludePaths={markedPaths} />
+          <ErrorBox ref={errorRef} error={error} excludePaths={markedPaths} />
+          <div ref={feedbackRef}>
+            <Feedback command={command} excludePaths={markedPaths} />
+          </div>
           {editor && !done && !command.busy && (showRefresh || (review && !lifecycle.retired)) && (
             <div className="rc-pattern">
               {showRefresh && (

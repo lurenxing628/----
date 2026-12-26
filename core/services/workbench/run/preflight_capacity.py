@@ -224,22 +224,16 @@ def chain_rows(
     checks: Any,
     settings: Mapping[str, Any],
     start: datetime,
-    ready_dates_by_batch: Mapping[str, Tuple[Optional[str], bool]],
-    capacity: bool,
+    ready_dates_by_batch: Mapping[str, Optional[str]],
     ledger_changes_by_op: Mapping[int, Mapping[str, Any]],
     cycles: Collection[int],
     seed_op_ids: AbstractSet[int],
 ) -> List[PfChainRow]:
-    """排产检查任务行的链路行（``pf_chain``），按任务行顺序；要算概览且有内核要推算的自制行时（``pf_ops`` 是与任务行
-    逐行对齐的工序表行，固定完工取处置、合并外协派生周期 ``cycles`` 与保留种子 ``seed_op_ids``），帧从排产起点按日历推算。
-    暂停余段的余段数量与放行时刻直接取它的处置（``ledger_changes_by_op``）；坏值齐套日（``ready_dates_by_batch``）已归一为
-    没有齐套日。"""
+    """排产检查任务行的链路行（``pf_chain``），按任务行顺序；只要有内核要按日历正向推进的自制行（含零工时点，
+    ``pf_ops`` 是与任务行逐行对齐的工序表行，固定完工取处置、合并外协派生周期 ``cycles`` 与保留种子 ``seed_op_ids``），
+    无论是否算产能概览，帧都从排产起点按日历推算。暂停余段的余段数量与放行时刻直接取它的处置（``ledger_changes_by_op``）。"""
     ready_check = settings["ready_check"]
-    ready_by_batch = _batch_ready_days(
-        checks,
-        ready_check,
-        ((batch_id, day) for batch_id, (day, _) in ready_dates_by_batch.items()),
-    )
+    ready_by_batch = _batch_ready_days(checks, ready_check, ready_dates_by_batch.items())
     result = []
     for row in rows:
         op = ops_by_id[row["op_id"]]
@@ -276,7 +270,7 @@ def chain_rows(
                 material_day=_epoch_day(material),
             )
         )
-    if capacity and _has_reachable_internal_candidate(
+    if _has_reachable_internal_candidate(
         pf_ops,
         rows,
         external=[row["source"] == "external" for row in rows],
@@ -394,7 +388,6 @@ def diagnose_skipped_window_hard_reasons(business: PreparedBusinessInput) -> Dic
     response = frame.run(
         facts,
         checks,
-        qualified=any(op.source == "internal" for op in target_ops),
         window_start_us=start_us,
         auto_assign=auto_assign,
         **op_fields(pf_ops),

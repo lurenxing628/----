@@ -232,21 +232,30 @@ func (o *occOracleSubject) zeroCapacity(cal calendar.Calendar, s calendar.Subjec
 		}
 	}
 	var leftA, leftK, rightA, rightK []bool
+	hLo, hHi := cal.Horizon()
+	leftLo, leftHi := max(leftMin, hLo), min(o.ws, hHi)
+	rightLo, rightHi := max(o.we, hLo), min(rightMax, hHi)
 	if len(pending) > 0 && !cross {
 		hits.add("不跨窗的伸出行", true)
 	}
 	if len(pending) > 0 && cross {
-		if leftMin < o.ws && cal.Covers(leftMin, o.ws) {
-			leftA, leftK, _ = occCalendarMinutes(cal.Project(s, leftMin, o.ws), leftMin, occMinutes(leftMin, o.ws))
-			hits.add("跨窗外扩", true)
-		} else if leftMin < o.ws {
-			hits.add("外扩越出视界", true)
+		if leftMin < o.ws {
+			if leftLo < leftHi {
+				leftA, leftK, _ = occCalendarMinutes(cal.Project(s, leftLo, leftHi), leftLo, occMinutes(leftLo, leftHi))
+				hits.add("跨窗外扩", true)
+			}
+			if leftMin < hLo {
+				hits.add("外扩越出视界", true)
+			}
 		}
-		if rightMax > o.we && cal.Covers(o.we, rightMax) {
-			rightA, rightK, _ = occCalendarMinutes(cal.Project(s, o.we, rightMax), o.we, occMinutes(o.we, rightMax))
-			hits.add("跨窗外扩", true)
-		} else if rightMax > o.we {
-			hits.add("外扩越出视界", true)
+		if rightMax > o.we {
+			if rightLo < rightHi {
+				rightA, rightK, _ = occCalendarMinutes(cal.Project(s, rightLo, rightHi), rightLo, occMinutes(rightLo, rightHi))
+				hits.add("跨窗外扩", true)
+			}
+			if rightMax > hHi {
+				hits.add("外扩越出视界", true)
+			}
 		}
 	}
 	for _, p := range pending {
@@ -256,11 +265,11 @@ func (o *occOracleSubject) zeroCapacity(cal calendar.Calendar, s calendar.Subjec
 			switch i, ok := inWindow(t); {
 			case ok:
 				a, k = o.allowed[i], o.known[i]
-			case t < o.ws && leftA != nil:
-				j := occMinutes(leftMin, t)
+			case t >= leftLo && t < leftHi && leftA != nil:
+				j := occMinutes(leftLo, t)
 				a, k = leftA[j], leftK[j]
-			case t >= o.we && rightA != nil:
-				j := occMinutes(o.we, t)
+			case t >= rightLo && t < rightHi && rightA != nil:
+				j := occMinutes(rightLo, t)
 				a, k = rightA[j], rightK[j]
 			}
 			hit += int(occFlagOf(a))

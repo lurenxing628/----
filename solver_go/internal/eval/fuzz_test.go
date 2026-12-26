@@ -24,7 +24,7 @@ const (
 type evalFuzzHits struct {
 	occIssues, occOver, multiCapAllowed, multiCapSingleEnded int
 	unblocked, pushed, aligned, pausedRelease, inPlace       int
-	rowRejected, unarrangedStarted                           int
+	rowRejected, rowStarted, unarrangedStarted               int
 }
 
 func (h *evalFuzzHits) add(o evalFuzzHits) {
@@ -38,6 +38,7 @@ func (h *evalFuzzHits) add(o evalFuzzHits) {
 	h.pausedRelease += o.pausedRelease
 	h.inPlace += o.inPlace
 	h.rowRejected += o.rowRejected
+	h.rowStarted += o.rowStarted
 	h.unarrangedStarted += o.unarrangedStarted
 }
 
@@ -46,23 +47,29 @@ func (h *evalFuzzHits) add(o evalFuzzHits) {
 // 余段不早于可重排时刻、非主组合并外协组整组同周期对齐、套用的自制行与日历工时相符；被阻断时阻断对象确是宿主已拒绝的行或已开工的
 // 无槽工序。
 func FuzzEvalOccupancyAndCascade(f *testing.F) {
+	for _, s := range evalFuzzSeeds {
+		f.Add(s[0], s[1])
+	}
+	f.Fuzz(func(t *testing.T, s1, s2 uint64) { checkEvalFuzz(t, s1, s2) })
+}
+
+// TestEvalFuzzSeedsCover 独立核对 FuzzEvalOccupancyAndCascade 固定种子集合覆盖全部预期分支，避免在 fuzz worker 初始化阶段重复执行。
+func TestEvalFuzzSeedsCover(t *testing.T) {
 	var total evalFuzzHits
 	for _, s := range evalFuzzSeeds {
-		total.add(checkEvalFuzz(f, s[0], s[1]))
-		f.Add(s[0], s[1])
+		total.add(checkEvalFuzz(t, s[0], s[1]))
 	}
 	for name, n := range map[string]int{
 		"占用出问题": total.occIssues, "占用超上限": total.occOver, "多机未超容放行": total.multiCapAllowed, "多机单端超容": total.multiCapSingleEnded,
 		"顺延放行": total.unblocked, "被推挤套用": total.pushed,
 		"非主组整组对齐": total.aligned, "暂停放行决定套用开工": total.pausedRelease, "原地不动跳过后道倒挂": total.inPlace,
-		"按行被拒阻断": total.rowRejected, "无槽工序已开工阻断": total.unarrangedStarted,
+		"按行被拒阻断": total.rowRejected, "已开工有行阻断": total.rowStarted, "无槽工序已开工阻断": total.unarrangedStarted,
 	} {
 		if n == 0 {
-			f.Fatalf("种子语料没有命中%s", name)
+			t.Fatalf("种子语料没有命中%s", name)
 		}
 	}
-	f.Logf("种子语料命中 %+v", total)
-	f.Fuzz(func(t *testing.T, s1, s2 uint64) { checkEvalFuzz(t, s1, s2) })
+	t.Logf("种子语料命中 %+v", total)
 }
 
 // checkEvalFuzz 由种子 (s1, s2) 出一帧占用与 cascadeFramesPerIteration 帧顺延逐帧核对，交出命中的分支：每帧都断言自己命中的
@@ -437,21 +444,26 @@ func randomCascade(rng *rand.Rand) cascadeCase {
 				work = 0
 			}
 			var release mark
+			var start int64
 			switch k := rng.IntN(4); {
 			case k == 0 || op == last && k == 2:
-				started = mark{set: true, us: begin}
-				release = mark{set: true, us: begin + int64(1+rng.IntN(4))*halfHourUs}
-				begin += slack()
 				if mayGuard && rng.IntN(2) == 0 {
-					release.us = max(release.us, shiftStart(begin, work)+int64(1+rng.IntN(16))*halfHourUs)
+					start = shiftStart(begin, work)
+					started = mark{set: true, us: start + int64(2+rng.IntN(6))*halfHourUs}
+					release = mark{set: true, us: started.us + int64(1+rng.IntN(10))*halfHourUs}
 				} else {
-					begin = max(begin, release.us)
+					started = mark{set: true, us: begin}
+					release = mark{set: true, us: begin + int64(1+rng.IntN(4))*halfHourUs}
+					begin = max(begin+slack(), release.us)
+					start = shiftStart(begin, work)
 				}
 			case k == 1 && mayGuard:
 				started = mark{set: true, us: begin}
 				begin += slack()
+				start = shiftStart(begin, work)
+			default:
+				start = shiftStart(begin, work)
 			}
-			start := shiftStart(begin, work)
 			row = inner(uint32(op), start, start+work)
 			row.HasPause, row.PauseReleaseUs = release.set, release.us
 			row.OperatorIdx, row.Urgent = uint32(rng.IntN(2)), urgent
@@ -504,12 +516,14 @@ func randomCascade(rng *rand.Rand) cascadeCase {
 	drag.StartUs = primary.CurStartUs
 	if !stay {
 		drag.StartUs += int64(rng.IntN(29)-8) * halfHourUs
-		if tail := req.CascadeRows[c.rowOf[last]]; tail.HasPause && tail.CurStartUs < tail.PauseReleaseUs && rng.IntN(2) == 0 {
+		if tail := req.CascadeRows[c.rowOf[last]]; tail.HasPause && tail.CurStartUs < req.CascadeOps[last].StartedAtUs && rng.IntN(2) == 0 {
 			shut := tail.CurStartUs/dayUs*dayUs + 17*hourUs
-			end := tail.CurStartUs + (min(tail.PauseReleaseUs, shut)-tail.CurStartUs)/2
-			if start := end - primary.WorkUs; primary.External ||
-				shiftStart(start, primary.WorkUs) == start && (!primary.HasPause || start >= primary.PauseReleaseUs) {
-				drag.StartUs = start
+			if upper := min(req.CascadeOps[last].StartedAtUs, shut); tail.CurStartUs < upper {
+				end := tail.CurStartUs + (upper-tail.CurStartUs+1)/2
+				if start := end - primary.WorkUs; primary.External ||
+					shiftStart(start, primary.WorkUs) == start && (!primary.HasPause || start >= primary.PauseReleaseUs) {
+					drag.StartUs = start
+				}
 			}
 		}
 	}
@@ -557,6 +571,8 @@ func (c cascadeCase) check(t testing.TB) evalFuzzHits {
 			t.Fatalf("阻断时交出了顺延结果 %+v\n%+v", resp.CascadeApplied, c.req)
 		case resp.CascadeBlockKind == wire.CascadeBlockRowRejected && idx < len(rows) && rows[idx].Blocked:
 			hits.rowRejected++
+		case resp.CascadeBlockKind == wire.CascadeBlockRowStarted && idx < len(rows) && !rows[idx].Blocked && ops[rows[idx].OpIdx].HasStarted:
+			hits.rowStarted++
 		case resp.CascadeBlockKind == wire.CascadeBlockUnarrangedStarted && idx < len(ops) && c.rowOf[idx] < 0 && ops[idx].HasStarted:
 			hits.unarrangedStarted++
 		default:
@@ -632,6 +648,9 @@ func (c cascadeCase) check(t testing.TB) evalFuzzHits {
 			if start[r] < in[op].us {
 				t.Fatalf("行 %d 开工 %d 早于单元外前序完工下界 %d\n%+v\n%+v", r, start[r], in[op].us, resp.CascadeApplied, c.req)
 			}
+		}
+		if o := ops[op]; o.HasStarted && guard.set && o.StartedAtUs < guard.us {
+			t.Fatalf("已开工的有行工序 %d（行 %d）首开 %d 被推过（下界 %d）\n%+v", op, r, o.StartedAtUs, guard.us, c.req)
 		}
 		if row.Protected && guard.set && row.SettledStartUs < guard.us {
 			t.Fatalf("受保护行 %d 首开 %d 被推过（下界 %d）\n%+v", r, row.SettledStartUs, guard.us, c.req)

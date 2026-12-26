@@ -74,7 +74,7 @@ type keyInput struct {
 func (d *decoder) scoreCandidate(op uint32) candidate {
 	row := d.c.Request().SolveOps[op]
 	m := d.borrowMemo(op)
-	if row.External && !row.HasExtGroup && m.hasKey {
+	if row.External && m.hasKey {
 		return candidate{op: op, key: m.lastKey, extStart: m.lastKeyIn.startUs, extEnd: m.lastKeyIn.endUs}
 	}
 	prevEndUs := d.prevEnd(op)
@@ -182,19 +182,20 @@ func (d *decoder) dueSpan(subject model.ResourceID, urgent bool, fromUs, dueUs i
 	return below + above + d.c.WorkingUsBetween(subject, urgent, min(fromUs, h), min(max(dueUs, lo), h))
 }
 
-// externalWindow 是外协工序的窗口：开工 max(进度下界, 本卡放行下界)；合并外协组已有组块时取组块，否则自然时长推组周期；单道按自身
-// 周期。
+// externalWindow 是外协工序的窗口：含固定安排的合并外协组沿用注入的固定组块；可移动合并外协组与单道外协均按
+// max(进度下界, 本卡放行下界) 推组周期或自身周期（可移动组的 ReleaseUs 与派工前驱已在 CardEnv 上按整组统一，不依赖先到成员定窗）。
 func (d *decoder) externalWindow(op uint32, prevEndUs int64) (startUs, endUs int64) {
 	req := d.c.Request()
 	row := req.SolveOps[op]
+	if row.HasExtGroup {
+		if g := d.groups[row.ExtGroupIdx]; g.set {
+			return g.startUs, g.endUs
+		}
+		startUs = max(prevEndUs, d.c.ReleaseUs(int(op)))
+		return startUs, startUs + req.SolveExtGroups[row.ExtGroupIdx].TotalUs
+	}
 	startUs = max(prevEndUs, d.c.ReleaseUs(int(op)))
-	if !row.HasExtGroup {
-		return startUs, startUs + row.WorkUs
-	}
-	if g := d.groups[row.ExtGroupIdx]; g.set {
-		return g.startUs, g.endUs
-	}
-	return startUs, startUs + req.SolveExtGroups[row.ExtGroupIdx].TotalUs
+	return startUs, startUs + row.WorkUs
 }
 
 // failureOf 是自制估算的失败（found 时按槽位结局；!found 是自动派工失败）；failed 为假表示可以派工。

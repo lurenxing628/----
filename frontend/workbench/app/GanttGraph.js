@@ -305,21 +305,30 @@ function paths(active, model, width, viewport, { locationIndex: prepared, withIn
       b = x(to.start);
     let d,
       endY = to.y,
-      arrowX = Math.min(4, b - a),
+      arrowX = 0,
       arrowY = 0,
       minY,
       maxY;
     if (b < a) {
-      // A backward detour is reserved for a real overlap in the scheduled dependency.
-      const detourY = from.bottom - 3;
-      d = 'M' + a + ',' + from.y + ' H' + (a + 6) + ' V' + detourY + ' H' + (b - 6) + ' V' + to.y + ' H' + b;
-      arrowX = 4;
+      // 倒退边按目标真实上下方位选择走廊，水平转折点夹在 [0, width] 内；箭翼方向严格跟随最终进入目标的线段。
+      const detourY = to.y < from.y ? from.top + 3 : from.bottom - 3;
+      const exitX = Math.max(0, Math.min(width, a + 6));
+      const entryX = Math.max(0, Math.min(width, b - 6));
+      const exitStep = exitX !== a ? ' H' + exitX : '';
+      if (b - entryX >= 4) {
+        d = 'M' + a + ',' + from.y + exitStep + ' V' + detourY + ' H' + entryX + ' V' + to.y + ' H' + b;
+        arrowX = 4;
+      } else {
+        endY = detourY < to.markTop ? to.markTop : to.markBottom;
+        d = 'M' + a + ',' + from.y + exitStep + ' V' + detourY + ' H' + b + ' V' + endY;
+        arrowY = Math.sign(endY - detourY) * Math.min(4, Math.abs(endY - detourY));
+      }
       minY = Math.min(from.y, detourY, endY);
       maxY = Math.max(from.y, detourY, endY);
     } else if (from.y === to.y) {
-      // Adjacent operations share one seam: a compact arrow is enough, without drawing a loop.
+      // 同排相邻或极窄间距保留可辨认的紧凑水平箭头，不额外绕行。
       d = 'M' + a + ',' + from.y + ' H' + b;
-      if (a === b) arrowX = 3;
+      arrowX = b - a < 3 ? 3 : Math.min(4, b - a);
       minY = maxY = from.y;
     } else {
       const down = to.y > from.y,
@@ -329,20 +338,30 @@ function paths(active, model, width, viewport, { locationIndex: prepared, withIn
       maxY = Math.max(startY, endY);
       if (a === b) {
         d = 'M' + a + ',' + startY + ' V' + endY;
-        arrowX = 0;
         arrowY = Math.sign(endY - startY) * Math.min(4, Math.abs(endY - startY));
       } else {
-        const middle = (a + b) / 2;
-        d = 'M' + a + ',' + startY + ' H' + middle + ' V' + endY + ' H' + b;
-        arrowX = Math.min(4, b - middle);
+        const halfGap = (b - a) / 2,
+          halfVert = Math.abs(endY - startY) / 2;
+        if (halfGap < 4 && halfVert > halfGap) {
+          // 跨行极窄水平间距优先经中线走廊垂直入条，避免箭翼被 1.5px 线宽吞没。
+          const midY = (startY + endY) / 2;
+          d = 'M' + a + ',' + startY + ' V' + midY + ' H' + b + ' V' + endY;
+          arrowY = Math.sign(endY - midY) * Math.min(4, Math.abs(endY - midY));
+        } else {
+          const middle = (a + b) / 2;
+          d = 'M' + a + ',' + startY + ' H' + middle + ' V' + endY + ' H' + b;
+          arrowX = Math.min(4, b - middle);
+        }
       }
     }
     const wing = Math.min(2.5, Math.abs(arrowX || arrowY));
     const cap = arrowY
       ? ' M' + (b - wing) + ',' + (endY - arrowY) + ' L' + b + ',' + endY + ' L' + (b + wing) + ',' + (endY - arrowY)
       : ' M' + (b - arrowX) + ',' + (endY - wing) + ' L' + b + ',' + endY + ' L' + (b - arrowX) + ',' + (endY + wing);
-    const top = (arrowY ? minY : Math.min(minY, endY - wing)) - 1;
-    const bottom = (arrowY ? maxY : Math.max(maxY, endY + wing)) + 1;
+    const capMinY = arrowY ? Math.min(endY, endY - arrowY) : endY - wing;
+    const capMaxY = arrowY ? Math.max(endY, endY - arrowY) : endY + wing;
+    const top = Math.min(minY, capMinY) - 1;
+    const bottom = Math.max(maxY, capMaxY) + 1;
     return { ...edge, d: d + cap, top, bottom };
   });
   return { paths: drawn, criticalVisible, relatedVisible, focused: !!active.target };

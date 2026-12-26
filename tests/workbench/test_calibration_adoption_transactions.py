@@ -168,13 +168,15 @@ def test_adoption_keeps_raw_reports_once_and_binds_source_versions(ready_adoptio
     assert all(type(sample["unit_us"]) is int for sample in evidence["samples"])
     assert not any("unit_hours" in sample for sample in evidence["samples"])
     binding = evidence["snapshot"]
-    assert binding["schema_version"] == 2 and "facts_fingerprint" not in binding
+    assert binding["schema_version"] == 3 and "facts_fingerprint" not in binding and "source_revisions" not in binding
     assert isinstance(binding["source_constraints"], list)
     assert json.loads(binding["suggestion"]["template_snapshot"]) == {
         "source_ref": case.template_ref,
         "revision": result["data"]["template_revision_before"],
     }
-    assert len(binding["source_revisions"]) >= len(evidence["samples"])
+    digest = binding["candidate_digest"]
+    assert digest["algorithm"] == "sha256" and len(digest["digest"]) == 64
+    assert digest["linked_count"] >= len(evidence["samples"])
     for sample in evidence["samples"]:
         revision = json.loads(sample["sample_revision"])
         assert revision["source_ref"] == sample["sample_ref"]
@@ -185,10 +187,6 @@ def test_adoption_keeps_raw_reports_once_and_binds_source_versions(ready_adoptio
         assert not {"birth_event_id", "event_ids", "reports"}.intersection(revision["lineage"])
         assert not {"reports", "execution", "instance_snapshot"}.intersection(revision)
         assert len(sample["reports"]) == 1
-    assert all(
-        set(row) == {"sample_ref", "sample_revision", "eligible", "exclusion_reasons"}
-        for row in binding["source_revisions"]
-    )
     sample = evidence["samples"][0]
     impacts = adopted_quota_impacts(case.conn, sample["report_refs"][0], sample["sample_ref"])
     assert [row["adoption_ref"] for row in impacts] == [result["data"]["adoption_ref"]]
@@ -254,13 +252,21 @@ def test_confirm_reads_evidence_again_when_a_sample_report_changes_after_its_rea
     assert case.conn.execute("SELECT count(*) FROM WorkbenchCalibrationAdoptions").fetchone()[0] == 0
 
 
-@pytest.mark.parametrize("drifts", [1, 2], ids=["unrelated-commit-retries", "drift-twice-stale"])
+@pytest.mark.parametrize(
+    "mode,drifts",
+    [
+        pytest.param("unrelated", 1, id="unrelated-operator-commits-once"),
+        pytest.param("domain", 1, id="domain-commit-retries"),
+        pytest.param("domain", 2, id="domain-drift-twice-stale"),
+    ],
+)
 def test_confirm_builds_evidence_outside_any_transaction_while_another_writer_commits(
-    ready_adoption_case, monkeypatch, drifts
+    ready_adoption_case, monkeypatch, mode, drifts
 ):
     """三段式采用确认：读事务外生成依据时本线程没有 SQLite 事务、本连接不发一条 SQL，生产默认 DELETE 回滚日志模式下
-    另一条连接（busy_timeout=200ms）能立刻 BEGIN IMMEDIATE → INSERT → COMMIT。那次提交推进了写入标记：漂移一轮时
-    锁外重读重算后照常写入采用记录；连续两轮漂移返回 snapshot_stale，采用记录与命令回执一行都不写。"""
+    另一条连接（busy_timeout=200ms）能立刻 BEGIN IMMEDIATE → 写 → COMMIT。插入无关人员不推进校准域修订，一轮直接提交；
+    域内提交（改 Batches 备注）推进校准域修订：漂移一轮时锁外重读重算后照常写入采用记录，连续两轮漂移返回 snapshot_stale，
+    采用记录与命令回执一行都不写。"""
     import sqlite3
     from contextlib import closing
 
@@ -280,10 +286,16 @@ def test_confirm_builds_evidence_outside_any_transaction_while_another_writer_co
                     other.execute("PRAGMA busy_timeout = 200")
                     window["journal_mode"] = other.execute("PRAGMA journal_mode").fetchone()[0]
                     other.execute("BEGIN IMMEDIATE")
-                    other.execute(
-                        "INSERT INTO Operators(operator_id,name) VALUES (?,?)",
-                        ("LOCK-FREE-" + str(len(windows)), "并发写者"),
-                    )
+                    if mode == "unrelated":
+                        other.execute(
+                            "INSERT INTO Operators(operator_id,name) VALUES (?,?)",
+                            ("LOCK-FREE-" + str(len(windows)), "并发写者"),
+                        )
+                    else:
+                        other.execute(
+                            "UPDATE Batches SET remark=? WHERE batch_id=(SELECT batch_id FROM Batches LIMIT 1)",
+                            ("LOCK-FREE-" + str(len(windows)),),
+                        )
                     other.execute("COMMIT")
             return original_build(facts)
         finally:
@@ -299,16 +311,55 @@ def test_confirm_builds_evidence_outside_any_transaction_while_another_writer_co
             service(case.conn).confirm(case.template_ref, write_token, KEY, INTENT)
         assert (rejected.value.code, rejected.value.status) == ("snapshot_stale", 409)
 
-    assert [(window["in_transaction"], window["sql"]) for window in windows] == [(False, [])] * 2
+    expected_rounds = 1 if mode == "unrelated" else 2
+    assert [(window["in_transaction"], window["sql"]) for window in windows] == [(False, [])] * expected_rounds
     assert [window["journal_mode"] for window in windows[:drifts]] == ["delete"] * drifts
     assert not case.conn.in_transaction
-    assert (
-        case.conn.execute("SELECT COUNT(*) FROM Operators WHERE operator_id LIKE 'LOCK-FREE-%'").fetchone()[0] == drifts
-    )
+    if mode == "unrelated":
+        assert (
+            case.conn.execute("SELECT COUNT(*) FROM Operators WHERE operator_id LIKE 'LOCK-FREE-%'").fetchone()[0] == 1
+        )
     assert case.conn.execute("SELECT COUNT(*) FROM WorkbenchCalibrationAdoptions").fetchone()[0] == (
         1 if drifts == 1 else 0
     )
     assert (service(case.conn).commands.repo.get(KEY) is None) is (drifts == 2)
+
+
+def test_confirm_detects_concurrent_same_template_adoption_even_when_template_quota_unchanged(
+    adoption_case, monkeypatch
+):
+    """同模板并发追加采用记录（哪怕模板单件定额值未变、CALIBRATION_SOURCE_KEYS 零推进）仍通过 latest_adoption.adoption_ref 拦截旧票。"""
+    from core.models.workbench_calibration_adoption import CalibrationAdoptionEvidence
+    from core.services.workbench.facts.source_revisions import CALIBRATION_SOURCE_KEYS, read_source_revisions
+    from tests.workbench.wb_ledger_support import completed
+
+    case = adoption_case
+    old_hours = (
+        case.conn.execute("SELECT unit_us FROM PartOperations WHERE id=?", (case.template_id,)).fetchone()[0] / HOUR_US
+    )
+    case.ids, case.reports = completed(case, [old_hours] * 5)
+    # 先完成一次同定额采用，使 hours_confirmed_at 已定型，随后再次同定额并发采用不会改动任何 CALIBRATION_SOURCE_KEYS 表。
+    seed = service(case.conn).confirm(case.template_ref, token(case), "cal-same-quota-seed-00", INTENT)
+    assert seed["result"] == "committed"
+    write_token = token(case)
+    concurrent_token = token(case)
+    revs_before = read_source_revisions(case.conn, CALIBRATION_SOURCE_KEYS)
+    original_require, injected = CalibrationAdoptionEvidence.require_adoptable, []
+
+    def require_with_concurrent_adopt(evidence):
+        original_require(evidence)
+        if not injected:
+            injected.append(True)
+            other = service(case.conn).confirm(case.template_ref, concurrent_token, "cal-same-quota-winner-01", INTENT)
+            assert other["result"] == "committed"
+            # 模板定额与确认时间均未变，校准来源修订全部不变，全靠 latest_adoption.adoption_ref 捕获并发采用。
+            assert read_source_revisions(case.conn, CALIBRATION_SOURCE_KEYS) == revs_before
+
+    monkeypatch.setattr(CalibrationAdoptionEvidence, "require_adoptable", require_with_concurrent_adopt)
+    with pytest.raises(WorkbenchCommandRejected) as rejected:
+        service(case.conn).confirm(case.template_ref, write_token, "cal-same-quota-loser-02", INTENT)
+    assert (rejected.value.code, rejected.value.status) == ("stale_write", 409)
+    assert case.conn.execute("SELECT COUNT(*) FROM WorkbenchCalibrationAdoptions").fetchone()[0] == 2
 
 
 def test_audit_records_the_commit_time_apart_from_the_evidence_time(ready_adoption_case):

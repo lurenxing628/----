@@ -61,6 +61,7 @@ _ROW_COLUMNS = (
     "entry_report_ref",
     "exit_report_ref",
     "pause_ref",
+    "continuation_report_ref",
     "first_actual_start_us",
 )
 

@@ -116,13 +116,13 @@ def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[()]
             (STAMP, STAMP),
         )
         conn.execute(
-            "INSERT INTO Operators(operator_id, name, status, max_concurrent_machines, remark, team_id, created_at, updated_at) "
-            "VALUES ('O1', '张工', 'active', 1, '', 'T1', ?, ?)",
+            "INSERT INTO Operators(operator_id, name, status, max_concurrent_machines, remark, created_at, updated_at) "
+            "VALUES ('O1', '张工', 'active', 1, '', ?, ?)",
             (STAMP, STAMP),
         )
         conn.execute(
-            "INSERT INTO Machines(machine_id, name, category, status, remark, team_id, created_at, updated_at) "
-            "VALUES ('M1', '数控车1', 'precision', 'active', '', 'T1', ?, ?)",
+            "INSERT INTO Machines(machine_id, name, category, status, remark, created_at, updated_at) "
+            "VALUES ('M1', '数控车1', 'precision', 'active', '', ?, ?)",
             (STAMP, STAMP),
         )
         conn.execute("INSERT INTO MachineOpTypes(machine_id, op_type_id) VALUES ('M1', 'OT1')")
@@ -226,9 +226,16 @@ def test_list_query_selection_facets_choices_and_snapshot_guard(env: Tuple[Any, 
     assert listed["data"]["page"]["total"] == 1
     assert listed["data"]["entities"][0]["plan_code"] == "PLAN-A"
 
-    # 三态过滤合法，非法旧枚举被拒绝；列筛选旧值返回空集
-    for state in ("pending", "processing", "completed"):
-        assert client.post(BASE + "/query", json={"status": state}).status_code == 200
+    # 三态过滤合法且返回精确批号集合，非法旧枚举被拒绝；列筛选旧值返回空集
+    expected_by_state = {
+        "pending": {"FREE-001", "INPLAN-001"},
+        "processing": set(),
+        "completed": set(),
+    }
+    for state, expected_codes in expected_by_state.items():
+        resp = client.post(BASE + "/query", json={"status": state})
+        assert resp.status_code == 200
+        assert {row["business_code"] for row in resp.get_json()["data"]["entities"]} == expected_codes
     _assert_err(client.post(BASE + "/query", json={"status": "scheduled"}), "invalid_input", 400)
     stale_col = client.post(BASE + "/query", json={"column_filters": {"status": ["scheduled"]}})
     assert stale_col.status_code == 200 and stale_col.get_json()["data"]["entities"] == []
@@ -325,8 +332,9 @@ def test_operation_update_and_template_sync_lifecycle(env: Tuple[Any, Path]) -> 
     assert upd.status_code == 200, upd.get_json()
     assert _get_detail(client, free_ref)["data"]["operations"][0]["unit_hours"] == 1.5
 
-    # 工艺模板新增第 2 道工序后，执行 sync-preview 与 sync-confirm
+    # 工艺模板同步修改第 1 道工序工时并新增第 2 道工序，使首次 sync-preview 产生真实人工冲突，显式传 keep_batch 确认
     with closing(open_test_connection(str(db_path))) as conn:
+        conn.execute("UPDATE PartOperations SET unit_us = 1800000000 WHERE id = 21")
         conn.execute(
             "INSERT INTO PartOperations(id, part_no, seq, op_type_id, op_type_name, source, supplier_id, "
             "ext_us, ext_group_id, setup_us, unit_us, status, source_confirmed_at, hours_confirmed_at, created_at) "
@@ -341,15 +349,16 @@ def test_operation_update_and_template_sync_lifecycle(env: Tuple[Any, Path]) -> 
     )
     assert preview.status_code == 200, preview.get_json()
     pdata = preview.get_json()["data"]
-    # 人工编辑过的第 1 道工序需要明确决策（保留或按模板覆盖）
-    choices = {item["operation_ref"]: "keep" for item in pdata.get("pending_choices", [])}
-    if not pdata["can_confirm"]:
-        preview = client.post(
-            BASE + "/" + free_ref + "/sync-preview",
-            json={"input": {"choices": choices}, "snapshot_ref": after_tpl["meta"]["snapshot_ref"]},
-        )
-        assert preview.status_code == 200, preview.get_json()
-        pdata = preview.get_json()["data"]
+    # 人工编辑过的第 1 道工序与模板新工时产生真实冲突，必须显式传入 keep_batch 后才允许确认
+    assert pdata["can_confirm"] is False
+    pending_ops = [item["operation_ref"] for item in pdata["changes"] if item["disposition"] == "pending"]
+    assert pending_ops == [op_ref]
+    preview = client.post(
+        BASE + "/" + free_ref + "/sync-preview",
+        json={"input": {"choices": {op_ref: "keep_batch"}}, "snapshot_ref": after_tpl["meta"]["snapshot_ref"]},
+    )
+    assert preview.status_code == 200, preview.get_json()
+    pdata = preview.get_json()["data"]
     assert pdata["can_confirm"] is True
     confirm = client.post(
         BASE + "/" + free_ref + "/sync-confirm",
@@ -361,20 +370,32 @@ def test_operation_update_and_template_sync_lifecycle(env: Tuple[Any, Path]) -> 
 
 
 @pytest.mark.parametrize(
-    "quantity, required, initial, arrival_today, steps",
+    "quantity, required, initial, arrival_spec, steps",
     [
-        (7, 0.12, 0.01, 0.11, (("split", "main", 1, "a"), ("unsplit", "a"))),
-        (6, 0.7, 0.7, 0.0, (("split", "main", 3, "a"), ("split", "a", 1, "b"), ("unsplit", "b"), ("unsplit", "a"))),
-        (6, 0.2, 0.2, 0.0, (("split", "main", 3, "a"), ("split", "main", 1, "b"), ("unsplit", "a"), ("unsplit", "b"))),
+        (
+            7,
+            0.12,
+            0.01,
+            ((TODAY, 0.05), (TODAY, 0.03), ((date.today() + timedelta(days=2)).isoformat(), 0.03)),
+            (("split", "main", 1, "a"), ("unsplit", "a")),
+        ),
+        (6, 0.7, 0.7, (), (("split", "main", 3, "a"), ("split", "a", 1, "b"), ("unsplit", "b"), ("unsplit", "a"))),
+        (
+            6,
+            0.2,
+            0.17,
+            (((date.today() + timedelta(days=2)).isoformat(), 0.03),),
+            (("split", "main", 3, "a"), ("split", "main", 1, "b"), ("unsplit", "a"), ("unsplit", "b")),
+        ),
     ],
-    ids=["single-split-with-arrival", "nested-cards", "siblings-oldest-first"],
+    ids=["single-split-with-same-day-multi-arrivals", "nested-cards", "siblings-oldest-first"],
 )
 def test_split_and_unsplit_conserve_quantity_and_decimal_material_shares(
     env: Tuple[Any, Path],
     quantity: int,
     required: float,
     initial: float,
-    arrival_today: float,
+    arrival_spec: Tuple[Tuple[str, float], ...],
     steps: Tuple[Tuple[Any, ...], ...],
 ) -> None:
     client, db_path = env
@@ -390,7 +411,7 @@ def test_split_and_unsplit_conserve_quantity_and_decimal_material_shares(
         == 200
     )
 
-    arrivals = [{"arrival_date": TODAY, "quantity": arrival_today}] if arrival_today > 0 else []
+    arrivals = [{"arrival_date": d, "quantity": q} for d, q in arrival_spec]
     ctx = _get_detail(client, main_ref)["data"]["write_context"]
     mat_resp = client.post(
         BASE + "/" + main_ref + "/materials_update",
@@ -414,18 +435,32 @@ def test_split_and_unsplit_conserve_quantity_and_decimal_material_shares(
     )
     assert mat_resp.status_code == 200, mat_resp.get_json()
 
-    def _mat_tuple(ref: str) -> Tuple[Decimal, Decimal, Decimal]:
+    def _mat_state(ref: str) -> Tuple[Tuple[Decimal, Decimal, Decimal], Dict[str, Decimal]]:
         req_row = _get_detail(client, ref)["data"]["materials"]["requirements"][0]
-        arr_sum = sum((Decimal(str(a["quantity"])) for a in req_row["arrivals"]), Decimal("0"))
-        return Decimal(str(req_row["required_quantity"])), Decimal(str(req_row["available_quantity"])), arr_sum
+        by_date: Dict[str, Decimal] = {}
+        for arr in req_row["arrivals"]:
+            day = arr["arrival_date"]
+            by_date[day] = by_date.get(day, Decimal("0")) + Decimal(str(arr["quantity"]))
+        arr_sum = sum(by_date.values(), Decimal("0"))
+        return (
+            Decimal(str(req_row["required_quantity"])),
+            Decimal(str(req_row["available_quantity"])),
+            arr_sum,
+        ), by_date
 
-    original = _mat_tuple(main_ref)
+    def _merge_dates(left: Dict[str, Decimal], right: Dict[str, Decimal]) -> Dict[str, Decimal]:
+        merged = dict(left)
+        for day, qty in right.items():
+            merged[day] = merged.get(day, Decimal("0")) + qty
+        return merged
+
+    original, original_dates = _mat_state(main_ref)
     cards: Dict[str, str] = {"main": main_ref}
     for idx, step in enumerate(steps):
         if step[0] == "split":
             _, src_name, split_qty, child_name = step
             src_ref = cards[src_name]
-            before_src = _mat_tuple(src_ref)
+            before_src, before_dates = _mat_state(src_ref)
             snap = _get_detail(client, src_ref)["meta"]["snapshot_ref"]
             prev = client.post(
                 BASE + "/" + src_ref + "/split-preview",
@@ -441,9 +476,10 @@ def test_split_and_unsplit_conserve_quantity_and_decimal_material_shares(
             assert conf.status_code == 200, conf.get_json()
             child_ref = conf.get_json()["data"]["child_ref"]
             cards[child_name] = child_ref
-            src_after = _mat_tuple(src_ref)
-            child_after = _mat_tuple(child_ref)
+            src_after, src_dates = _mat_state(src_ref)
+            child_after, child_dates = _mat_state(child_ref)
             assert tuple(a + b for a, b in zip(src_after, child_after)) == before_src
+            assert _merge_dates(src_dates, child_dates) == before_dates
         else:
             _, card_name = step
             card_ref = cards[card_name]
@@ -452,13 +488,40 @@ def test_split_and_unsplit_conserve_quantity_and_decimal_material_shares(
             assert prev.status_code == 200, prev.get_json()
             pdata = prev.get_json()["data"]
             assert pdata["can_confirm"] is True
+            mat_preview = pdata["materials"][0]
+            planned_arrivals = mat_preview["after"]["arrivals"]
+            parent_arr = mat_preview["parent"]["arrivals"] if mat_preview["parent"] else []
+            child_arr = mat_preview["child"]["arrivals"] if mat_preview["child"] else []
+            expected_arrivals = (
+                sorted(parent_arr + child_arr, key=lambda a: (a["arrival_date"], Decimal(str(a["quantity"]))))
+                if child_arr
+                else parent_arr
+            )
+
+            def _arrival_ids() -> List[int]:
+                with closing(open_test_connection(str(db_path))) as conn:
+                    return [r[0] for r in conn.execute("SELECT id FROM BatchMaterialArrivals ORDER BY id").fetchall()]
+
+            before_ids = _arrival_ids()
             conf = client.post(
                 BASE + "/" + card_ref + "/unsplit-confirm",
                 json=_cmd(pdata["write_context"], {"preview_ref": pdata["preview_ref"]}, f"unsplit-step-{idx:03d}"),
             )
             assert conf.status_code == 200, conf.get_json()
+            if arrival_spec:
+                # M10：同日多笔分次到料归回后保留每笔不按天合并，预览与落库逐笔对齐；无子批退料不重写父批到料主键。
+                stored_arrivals = _get_detail(client, main_ref)["data"]["materials"]["requirements"][0]["arrivals"]
+                assert planned_arrivals == expected_arrivals == stored_arrivals
+                if child_arr:
+                    assert [a["quantity"] for a in stored_arrivals if a["arrival_date"] == TODAY] == [
+                        0.007142,
+                        0.022858,
+                        0.05,
+                    ]
+                else:
+                    assert before_ids and _arrival_ids() == before_ids
 
-    assert _mat_tuple(main_ref) == original
+    assert _mat_state(main_ref) == (original, original_dates)
     assert _get_detail(client, main_ref)["data"]["fields"]["quantity"] == quantity
 
 
@@ -595,50 +658,35 @@ def test_batch_xlsx_template_import_issues_and_export_roundtrip(env: Tuple[Any, 
     tpl = client.get(BASE + "/template")
     assert tpl.status_code == 200 and tpl.headers["X-Workbench-Row-Count"] == "0" and len(tpl.data) > 100
 
+    def _import_preview(mode: str, content: bytes, snap_ref: str, name: str) -> Dict[str, Any]:
+        resp = client.post(
+            BASE + "/import-preview",
+            data={"mode": mode, "scope": json.dumps({}), "snapshot_ref": snap_ref, "file": (BytesIO(content), name)},
+            content_type="multipart/form-data",
+        )
+        assert resp.status_code == 200, resp.get_json()
+        return resp.get_json()["data"]
+
     # 2) 导入预检：含非法行拒绝确认并可下载问题清单 CSV
-    listed = _get_list(client)
-    snap = listed["meta"]["snapshot_ref"]
+    snap = _get_list(client)["meta"]["snapshot_ref"]
     bad_xlsx = write_batch_file(
         [
             [" B-PAD ", None, "P1", 5, "2026-10-20", "普通", "齐套", "", "", "未开工", "齐套"],
             ["B-MISS", None, "NO-SUCH-PART", 5, "2026-10-20", "普通", "齐套", "", "", "未开工", "齐套"],
         ]
     )
-    bad_prev = client.post(
-        BASE + "/import-preview",
-        data={
-            "mode": "append",
-            "scope": json.dumps({}),
-            "snapshot_ref": snap,
-            "file": (BytesIO(bad_xlsx), "bad.xlsx"),
-        },
-        content_type="multipart/form-data",
-    )
-    assert bad_prev.status_code == 200, bad_prev.get_json()
-    bdata = bad_prev.get_json()["data"]
+    bdata = _import_preview("append", bad_xlsx, snap, "bad.xlsx")
     assert bdata["can_confirm"] is False and bdata["write_context"] is None
     issues_csv = client.get(BASE + "/import-errors", query_string={"preview_ref": bdata["preview_ref"]})
     assert issues_csv.status_code == 200 and "B-MISS" in issues_csv.data.decode("utf-8-sig")
 
-    # 3) 合法文件追加导入（含内部空格批号保真）+ 确认落库
+    # 3) 合法文件追加导入（含内部空格批号保真与真实齐套日期）+ 确认落库
     future_day = (date.today() + timedelta(days=10)).isoformat()
+
     ok_xlsx = write_batch_file(
-        [
-            ["IMP 001", "PLAN-IMP", "P1", 9, future_day, "普通", "齐套", "", "from-xlsx", "未开工", "齐套"],
-        ]
+        [["IMP 001", "PLAN-IMP", "P1", 9, future_day, "普通", "齐套", future_day, "from-xlsx", "未开工", "齐套"]]
     )
-    ok_prev = client.post(
-        BASE + "/import-preview",
-        data={
-            "mode": "append",
-            "scope": json.dumps({}),
-            "snapshot_ref": snap,
-            "file": (BytesIO(ok_xlsx), "ok.xlsx"),
-        },
-        content_type="multipart/form-data",
-    )
-    assert ok_prev.status_code == 200, ok_prev.get_json()
-    odata = ok_prev.get_json()["data"]
+    odata = _import_preview("append", ok_xlsx, snap, "ok.xlsx")
     assert odata["can_confirm"] is True, odata["rows"]
     conf = client.post(
         BASE + "/import-confirm",
@@ -648,10 +696,221 @@ def test_batch_xlsx_template_import_issues_and_export_roundtrip(env: Tuple[Any, 
     imp_ref = _ref(db_path, "batch", "IMP 001")
     assert _get_detail(client, imp_ref)["data"]["fields"]["quantity"] == 9
 
-    # 4) 导出预检与下载
+    # 4) 导出预检与下载 + M02（9 个可填列禁纯空白、三列“清除”与 \清除往返对称）
     after_list = client.post(BASE + "/query", json={"query": "IMP 001"}).get_json()
     exp_scope = {"query": "IMP 001", "snapshot_ref": after_list["meta"]["snapshot_ref"]}
     exp_prev = client.post(BASE + "/export-preview", json={"selection": "filtered", "scope": exp_scope})
     assert exp_prev.status_code == 200 and exp_prev.get_json()["data"]["count"] == 1
     exp_dl = client.get(BASE + "/export", query_string={"export_ref": exp_prev.get_json()["data"]["export_ref"]})
     assert exp_dl.status_code == 200 and exp_dl.headers["X-Workbench-Row-Count"] == "1" and len(exp_dl.data) > 100
+
+    rt_snap = _get_list(client)["meta"]["snapshot_ref"]
+    rt_prev = _import_preview("overwrite", exp_dl.data, rt_snap, "roundtrip.xlsx")
+    assert rt_prev["can_confirm"] is True and [r["action"] for r in rt_prev["rows"]] == ["unchanged"]
+
+    # 9 个可填列全覆盖纯空白拒收 + 不可清空枚举列拒收“清除”
+    import openpyxl
+
+    from core.models.workbench_batch_file import HEADERS as BATCH_HEADERS
+    from core.models.workbench_table_descriptor import WHITESPACE_ONLY_CELL_MESSAGE
+
+    base_row = ["IMP 001", None, "P1", 9, future_day, "普通", "齐套", future_day, "ok", "未开工", "齐套"]
+    ws_rows = [base_row[:i] + ["   "] + base_row[i + 1 :] for i in range(9)] + [
+        ["IMP 001", None, "P1", 9, future_day, "清除", "齐套", future_day, "", "未开工", "齐套"]
+    ]
+    ws_prev = _import_preview("append", write_batch_file(ws_rows), rt_snap, "ws.xlsx")
+    assert ws_prev["can_confirm"] is False
+    for idx, label in enumerate(BATCH_HEADERS):
+        assert any(label in msg and WHITESPACE_ONLY_CELL_MESSAGE in msg for msg in ws_prev["rows"][idx]["errors"])
+    assert any("不能填“清除”" in msg for msg in ws_prev["rows"][9]["errors"])
+
+    # 更新清空三列（due_date/ready_date/remark 均由真值置 None）+ 导出核三处“清除”+ 字面 \清除往返对称
+    clr_xlsx = write_batch_file(
+        [
+            ["IMP 001", None, None, None, "清除", None, None, "清除", "清除", None, None],
+            [r"\清除", None, "P1", 3, future_day, "普通", "齐套", future_day, r"\清除", None, None],
+        ]
+    )
+    clr_prev = _import_preview("overwrite", clr_xlsx, rt_snap, "clear.xlsx")
+    assert clr_prev["can_confirm"] is True, clr_prev["rows"]
+    assert (
+        client.post(
+            BASE + "/import-confirm",
+            json=_cmd(clr_prev["write_context"], {"preview_ref": clr_prev["preview_ref"]}, "batch-m02-clear-01"),
+        ).status_code
+        == 200
+    )
+    imp_fields = _get_detail(client, imp_ref)["data"]["fields"]
+    assert (imp_fields["due_date"], imp_fields["ready_date"], imp_fields["remark"]) == (None, None, None)
+    lit_ref = _ref(db_path, "batch", "清除")
+    assert _get_detail(client, lit_ref)["data"]["fields"]["remark"] == "清除"
+
+    # 导出清空后的 IMP 001 直接核 3 处“清除”单元格，并验证字面“清除”导出回导全 unchanged
+    def _export_query(q: str) -> bytes:
+        lst = client.post(BASE + "/query", json={"query": q}).get_json()
+        ep = client.post(
+            BASE + "/export-preview",
+            json={"selection": "filtered", "scope": {"query": q, "snapshot_ref": lst["meta"]["snapshot_ref"]}},
+        ).get_json()["data"]
+        dl = client.get(BASE + "/export", query_string={"export_ref": ep["export_ref"]})
+        assert dl.status_code == 200
+        return dl.data
+
+    wb_clr = openpyxl.load_workbook(BytesIO(_export_query("IMP 001")), data_only=True)
+    try:
+        ws_clr = wb_clr.worksheets[0]
+        hdrs = [c.value for c in ws_clr[1]]
+        vals = dict(zip(hdrs, [c.value for c in ws_clr[2]]))
+    finally:
+        wb_clr.close()
+    assert (vals["交期"], vals["齐套日期"], vals["备注"]) == ("清除", "清除", "清除")
+    lit_rt = _import_preview(
+        "overwrite", _export_query("清除"), _get_list(client)["meta"]["snapshot_ref"], "lit_rt.xlsx"
+    )
+    assert lit_rt["can_confirm"] is True and [r["action"] for r in lit_rt["rows"]] == ["unchanged"]
+
+    # 5) M09：空需求手工标齐套空列表保存保原态；稀疏更新不改写未提交行；删除最后一条物料需求置回 'no'
+    m09_ref = _ref(db_path, "batch", "FREE-001")
+
+    def _save_mats(rows: List[Dict[str, Any]], removed: List[str], key: str) -> Dict[str, Any]:
+        resp = client.post(
+            BASE + "/" + m09_ref + "/materials_update",
+            json=_cmd(
+                _get_detail(client, m09_ref)["data"]["write_context"], {"rows": rows, "removed_keys": removed}, key
+            ),
+        )
+        assert resp.status_code == 200, resp.get_json()
+        return resp.get_json()
+
+    assert (
+        client.post(
+            BASE + "/" + m09_ref + "/update",
+            json=_cmd(
+                _get_detail(client, m09_ref)["data"]["write_context"],
+                {"fields": {"ready_status": "yes"}},
+                "m09-mark-yes-001",
+            ),
+        ).status_code
+        == 200
+    )
+    assert _get_detail(client, m09_ref)["data"]["fields"]["ready_status"] == "yes"
+    assert _save_mats([], [], "m09-empty-1")["result"] == "unchanged"
+    assert _get_detail(client, m09_ref)["data"]["fields"]["ready_status"] == "yes"
+
+    mat1_ref = _ref(db_path, "material", "MAT1")
+    with closing(open_test_connection(str(db_path))) as conn:
+        conn.execute(
+            "INSERT INTO Materials(material_id, name, spec, unit, stock_qty, status, remark, created_at) "
+            "VALUES ('MAT2', '铜棒', 'Φ20', 'kg', 100, 'active', '', ?)",
+            (STAMP,),
+        )
+        conn.commit()
+    mat2_ref = _ref(db_path, "material", "MAT2")
+    future_arrival = (date.today() + timedelta(days=2)).isoformat()
+    _save_mats(
+        [
+            {
+                "row_key": None,
+                "material_ref": mat1_ref,
+                "required_quantity": 10,
+                "available_quantity": 0,
+                "operation_ref": None,
+                "arrivals": [{"arrival_date": future_arrival, "quantity": 10}],
+            },
+            {
+                "row_key": None,
+                "material_ref": mat2_ref,
+                "required_quantity": 5,
+                "available_quantity": 5,
+                "operation_ref": None,
+                "arrivals": [],
+            },
+        ],
+        [],
+        "m09-add-two",
+    )
+    before_qty = _get_detail(client, m09_ref)["data"]
+    by_code = {r["business_code"]: r for r in before_qty["materials"]["requirements"]}
+    # 通过真实批次改量触发 MAT1 进入待复核（reviewed_batch_quantity=NULL, quantity_review_required=1）
+    assert (
+        client.post(
+            BASE + "/" + m09_ref + "/update",
+            json=_cmd(
+                before_qty["write_context"],
+                {"fields": {"quantity": before_qty["fields"]["quantity"] + 1}},
+                "m09-change-qty",
+            ),
+        ).status_code
+        == 200
+    )
+    # 工厂时钟推进到到料日再稀疏更新 MAT2，未提交行 MAT1 仍保原落库核对字段；先删 MAT1 使整批真变 yes，再删末项 MAT2 验 yes -> no
+    from web.runtime_host import install_wall_clock
+
+    arrival_dt = datetime.combine(date.today() + timedelta(days=2), datetime.min.time())
+    install_wall_clock(client.application, lambda: arrival_dt)
+    _save_mats(
+        [
+            {
+                "row_key": by_code["MAT2"]["row_key"],
+                "material_ref": mat2_ref,
+                "required_quantity": 6,
+                "available_quantity": 6,
+                "operation_ref": None,
+            }
+        ],
+        [],
+        "m09-sparse-upd",
+    )
+    with closing(open_test_connection(str(db_path))) as conn:
+        mat1_stored = conn.execute(
+            "SELECT ready_status, reviewed_batch_quantity, quantity_review_required FROM BatchMaterials "
+            "WHERE batch_id='FREE-001' AND material_id='MAT1'"
+        ).fetchone()
+    assert tuple(mat1_stored) == ("no", None, 1)
+
+    _save_mats([], [by_code["MAT1"]["row_key"]], "m09-del-mat1")
+    assert _get_detail(client, m09_ref)["data"]["fields"]["ready_status"] == "yes"
+    _save_mats([], [by_code["MAT2"]["row_key"]], "m09-del-last")
+    assert _get_detail(client, m09_ref)["data"]["fields"]["ready_status"] == "no"
+
+
+def test_batch_desc_nulls_last_and_numeric_quantity_facets(env: Tuple[Any, Path]) -> None:
+    """W5B：交期降序 SQL 与 Python 路径均 NULLS LAST 且同值按批号升序；数量分面按原生数值升序（2 < 10 < 100）。"""
+    client, db_path = env
+    with closing(open_test_connection(str(db_path))) as conn:
+        conn.execute("BEGIN")
+        conn.executemany(
+            "INSERT INTO Batches(batch_id, part_no, part_name, quantity, due_date, priority, ready_status, "
+            "remark, pinned, created_at, updated_at) VALUES (?, 'P1', '轴类', ?, ?, 'normal', 'no', '', 0, ?, ?)",
+            [
+                ("S-NULL", 10, None, STAMP, STAMP),
+                ("S-TIE-A", 2, "2026-06-01", STAMP, STAMP),
+                ("S-TIE-B", 100, "2026-06-01", STAMP, STAMP),
+                ("S-MAX", 3, "9999-12-31", STAMP, STAMP),
+            ],
+        )
+        conn.commit()
+
+    # 1) SQL 路径（无齐套筛选）
+    sql_resp = client.post(BASE + "/query", json={"query": "S-", "sort": "due_date", "direction": "desc", "size": 20})
+    assert sql_resp.status_code == 200, sql_resp.get_json()
+    sql_codes = [row["business_code"] for row in sql_resp.get_json()["data"]["entities"]]
+    assert sql_codes == ["S-MAX", "S-TIE-A", "S-TIE-B", "S-NULL"]
+
+    # 2) Python 路径（带 focus=unready 触发 _sort_candidates）
+    py_resp = client.post(
+        BASE + "/query",
+        json={"query": "S-", "focus": "unready", "sort": "due_date", "direction": "desc", "size": 20},
+    )
+    assert py_resp.status_code == 200, py_resp.get_json()
+    py_codes = [row["business_code"] for row in py_resp.get_json()["data"]["entities"]]
+    assert py_codes == ["S-MAX", "S-TIE-A", "S-TIE-B", "S-NULL"]
+
+    # 3) 数量分面保持原生数值升序
+    base_scope = {"query": "S-", "sort": "due_date", "direction": "desc", "size": 20}
+    facets = client.post(
+        BASE + "/facets",
+        json={"scope": dict(base_scope, snapshot_ref=sql_resp.get_json()["meta"]["snapshot_ref"]), "field": "quantity"},
+    )
+    assert facets.status_code == 200, facets.get_json()
+    assert facets.get_json()["data"]["values"] == [2, 3, 10, 100]

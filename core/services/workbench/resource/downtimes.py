@@ -67,8 +67,6 @@ class WorkbenchDowntimeService:
                 {
                     **fields,
                     "machine_id": state["machine_id"],
-                    "scope_type": "machine",
-                    "scope_value": state["machine_id"],
                     "status": "active",
                 }
             )

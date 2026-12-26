@@ -15,7 +15,6 @@ from core.models.enums import (
 )
 from core.models.workbench_batch import BATCH_QUANTITY_MAX
 from core.models.workbench_terms import MAINTENANCE_ENTRY_PATHS
-from core.services.common.normalize import normalize_text
 from core.shared.strict_parse import parse_required_int
 
 # 导入只认导出和模板下拉写出的中文；空格子按默认值处理。
@@ -25,8 +24,11 @@ _SPREADSHEET_DATE_RE = re.compile(r"([0-9]{4})[/-]([0-9]{1,2})[/-]([0-9]{1,2})\Z
 
 
 def _label_code(value: Any, labels: dict, default: str) -> Optional[str]:
-    text = normalize_text(value)
-    return default if text is None else labels.get(text)
+    if value is None:
+        return default
+    if type(value) is not str:
+        return None
+    return labels.get(value.strip())
 
 
 def parse_spreadsheet_date_cell(value: Any) -> Tuple[Optional[date], Optional[str]]:

@@ -1,7 +1,6 @@
 """把表描述协议落成工作簿里的第二张「填写说明」表和数据表的枚举下拉。
 
-12 张导入表共用这一份写法。两派写出方式（openpyxl 只写工作簿与普通工作簿）都走同一个入口，
-差别只有一处：只写表没有 `add_data_validation`，下拉只能直接挂到集合上。
+12 张导入表统一走 openpyxl 只写工作簿与同一套下拉挂接路径。
 """
 
 import os
@@ -29,7 +28,7 @@ def append_instruction_sheet(wb, descriptor: Dict[str, Any]) -> Any:
     return ws
 
 
-def add_enum_dropdowns(ws, descriptor: Dict[str, Any], row_count: int, *, write_only: bool) -> None:
+def add_enum_dropdowns(ws, descriptor: Dict[str, Any], row_count: int) -> None:
     """给可填的枚举列挂下拉，覆盖已有数据行再往下留出可填区。"""
     from openpyxl.utils import get_column_letter
     from openpyxl.worksheet.datavalidation import DataValidation
@@ -39,11 +38,8 @@ def add_enum_dropdowns(ws, descriptor: Dict[str, Any], row_count: int, *, write_
         letter = get_column_letter(index)
         rule = DataValidation(type="list", formula1='"' + ",".join(choices) + '"', allow_blank=True)
         rule.add(letter + "2:" + letter + str(last))
-        if write_only:
-            # 只写表在保存前没有 add_data_validation，直接挂集合是 openpyxl 3.0.10 唯一可行的路径。
-            ws.data_validations.dataValidation.append(rule)
-        else:
-            ws.add_data_validation(rule)
+        # 只写表在保存前没有 add_data_validation，直接挂集合是 openpyxl 3.0.10 唯一可行的路径。
+        ws.data_validations.dataValidation.append(rule)
 
 
 def close_write_only_sheets(sheets: List[Any]) -> None:

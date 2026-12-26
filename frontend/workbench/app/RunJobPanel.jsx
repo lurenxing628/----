@@ -1,11 +1,12 @@
-import React from './shared/runtime/react.js';
+import { Reasons } from './PreflightControls.jsx';
+import { useFormErrorReveal } from './ResourceControls.jsx';
 import A from './RunJobAPI.js';
 import U from './RunJobControls.jsx';
-import WorkbenchGuards from './WorkbenchGuards.js';
-import { useIntentKey, useRefreshLock, NO_FAILURE, commandFailure } from './shared/session/command-session.js';
+import React from './shared/runtime/react.js';
+import { commandFailure, NO_FAILURE, useIntentKey, useRefreshLock } from './shared/session/command-session.js';
 import { usePublishedPreview } from './shared/session/preview-session.js';
+import WorkbenchGuards from './WorkbenchGuards.js';
 import { WorkbenchError } from './WorkbenchReferences.jsx';
-import { Reasons } from './PreflightControls.jsx';
 
 function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
   const [confirming, setConfirming] = React.useState(false);
@@ -21,7 +22,9 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
     tierSeq = React.useRef(0);
   const refreshLock = useRefreshLock(locked);
   const confirmationSession = React.useRef(null),
-    activeInput = React.useRef(null);
+    activeInput = React.useRef(null),
+    panelRef = React.useRef(null),
+    feedbackRef = React.useRef(null);
   const inputRef = preflight ? preflight.input_ref : null;
   const hasBlockers = Boolean(preflight && preflight.blockers.length > 0);
   const acceptedRunRef = acceptedRun && acceptedRun.inputRef === inputRef ? acceptedRun.runRef : null;
@@ -58,6 +61,12 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
   const preview = previewSession.value;
   const error = previewSession.error || failure.error;
   const effectiveBusy = submitting || previewSession.loading || refreshLock.refreshing;
+  useFormErrorReveal({
+    error,
+    scopeRef: panelRef,
+    feedbackRef,
+    active: !(confirming && confirmationData),
+  });
 
   function clearConfirmation() {
     tierSeq.current++;
@@ -212,7 +221,10 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
   }
   async function replay() {
     if (locked.current || refreshLock.isRefreshing() || !runKey.isUnconfirmed()) return;
-    return dispatchRun(runKey.frozen());
+    return runKey.runReplay(dispatchRun, (e, entry) => {
+      previewSession.clearError();
+      if (alive.current) setFailure(commandFailure(e, entry.writeToken, false));
+    });
   }
 
   const effectiveRefs = preflight && preflight.effective_batch_refs;
@@ -238,7 +250,7 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
             ? '这份检查结果已经开始过排产，请点「重新检查」后再开始下一次。'
             : unavailable;
   return (
-    <section className="plana run-job-panel" data-run-job-panel="true" aria-label="候选排产">
+    <section ref={panelRef} className="plana run-job-panel" data-run-job-panel="true" aria-label="候选排产">
       <div className="rj-heading">
         <div>
           <h3>候选排产</h3>
@@ -280,7 +292,7 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
           </U.Button>
         </div>
       )}
-      <WorkbenchError error={error} />
+      <WorkbenchError ref={feedbackRef} error={error} />
       {matchedPreview && !confirming && (
         <>
           <U.Scope preview={matchedPreview} effective={effective} />

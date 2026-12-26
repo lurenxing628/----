@@ -34,7 +34,7 @@ const PreflightAPI = {
     );
   },
   replayPreferences(prefKey) {
-    return executePreferences(prefKey.frozen());
+    return prefKey.runReplay(executePreferences);
   },
   preflight(input, signal) {
     return transport.preview('scheduling/preflight', input, signal);

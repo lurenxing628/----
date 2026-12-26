@@ -2,15 +2,11 @@
 
 import csv
 import io
-import json
 import re
 from decimal import Decimal
-from urllib.error import HTTPError
 from urllib.parse import urlencode
 
-from .launcher_network import urlopen_local
 from .sample_constraint_checks import require
-from .sample_http import SampleAPIError
 
 _NUMERIC_TEXT = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 _CODE_PREFIX_TAIL = re.compile(r"^(?:\s*·\s*|\s+)(\S[\s\S]*)$")
@@ -167,12 +163,6 @@ def _required_resource_display(resource, codes):
         if match:
             return f"{raw_code} · {match.group(1)}"
     return f"{raw_code} · {raw_name}"
-
-
-def resource_display_str(resource, codes):
-    if resource is None:
-        return None
-    return _required_resource_display(resource, codes)
 
 
 def occupied_resource_str(side, kind, codes):
@@ -432,15 +422,7 @@ def _read_export_rows(content, fmt):
 
 
 def _download(client, path, fmt, document, folder, name):
-    client.request_count += 1
-    try:
-        response = urlopen_local(client.base_url + path, timeout=client.timeout)
-    except HTTPError as exc:
-        body = json.loads(exc.read().decode("utf-8"))
-        raise SampleAPIError(path, exc.code, body) from exc
-    with response:
-        content, headers = response.read(), dict(response.headers)
-        require(response.getcode() == 200, "实际文件下载没有成功。")
+    content, headers = client.download(path)
     if folder is not None:
         folder.mkdir(parents=True, exist_ok=True)
         (folder / (name + "." + fmt)).write_bytes(content)
@@ -450,8 +432,8 @@ def _download(client, path, fmt, document, folder, name):
         "bytes": len(content),
         "rows": len(rows) - 1,
         "format": fmt,
-        "content_type": headers.get("Content-Type"),
-        "content_disposition": headers.get("Content-Disposition"),
+        "content_type": headers.get("content-type"),
+        "content_disposition": headers.get("content-disposition"),
         "operation_times_identical": True,
         "all_columns_match_real_scope": True,
         "file": str(folder / (name + "." + fmt)) if folder else None,

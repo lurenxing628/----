@@ -70,7 +70,9 @@ function admit(value, normalizeHold) {
     prepared.completed_policy !== 'preserve_actuals' ||
     (own(prepared, 'search_depth_tier') && !RunGenerationContract.searchDepthTier(prepared.search_depth_tier));
   if (scopeInvalid || hold.problem) {
-    const error = scopeInvalid ? failure(SCOPE_MESSAGE) : failure(hold.problem, { fields: ['hold_window'] });
+    const error = scopeInvalid
+      ? failure(SCOPE_MESSAGE)
+      : failure(hold.problem, { fields: [{ path: 'hold_window', message: hold.problem }] });
     return { input: null, bounds, error, holdProblem: hold.problem };
   }
   const normalized = Object.fromEntries(

@@ -58,10 +58,10 @@ from .resource_action_context import (
     import_issues_response,
     issue_file_preview,
     json_body,
-    prune_import_preview,
     read_endpoint,
     resolve_export,
     retain_export,
+    retained_import_preview,
     upload_body,
 )
 from .write_context import admit_action_preview
@@ -111,11 +111,11 @@ def calendar_import_preview(kind):
 
 
 @read_endpoint
-def calendar_import_prune(kind):
+def calendar_import_retained(kind):
     calendar_kind(kind)
     as_of = current_snapshot_time()
     return _import_response(
-        kind, prune_import_preview(PREVIEW_SCOPE, kind + ".import", _service(kind).preview_source), as_of
+        kind, retained_import_preview(PREVIEW_SCOPE, kind + ".import", _service(kind).preview_source), as_of
     )
 
 
@@ -144,7 +144,7 @@ def calendar_import_confirm(kind):
             mismatch_message=IMPORT_MISMATCH_MESSAGE,
         ),
         prefetch=lambda ticket: service.prepare_confirm(ticket.value),
-        confirm_in_lock=lambda ticket, _facts_changed: ticket.confirm_live(),
+        confirm_in_lock=lambda ticket: ticket.confirm_live(),
         mutate=service.apply_confirm,
     )
     return json_response(outcome)
@@ -218,7 +218,7 @@ def calendar_template(kind):
 
 def register_calendar_file_routes(bp):
     bp.add_url_rule(BASE + "/<kind>/preview", view_func=calendar_import_preview, methods=["POST"])
-    bp.add_url_rule(BASE + "/<kind>/preview-prune", view_func=calendar_import_prune, methods=["POST"])
+    bp.add_url_rule(BASE + "/<kind>/preview-retained", view_func=calendar_import_retained, methods=["POST"])
     bp.add_url_rule(BASE + "/<kind>/import-errors", view_func=calendar_import_issues, methods=["GET"])
     bp.add_url_rule(BASE + "/<kind>/confirm", view_func=calendar_import_confirm, methods=["POST"])
     bp.add_url_rule(BASE + "/<kind>/export-preview", view_func=calendar_export_preview, methods=["POST"])

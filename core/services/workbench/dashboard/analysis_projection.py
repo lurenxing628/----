@@ -25,11 +25,11 @@ if TYPE_CHECKING:
     from .chassis import DashboardPlanChassis
 
 
-def _pending_view(rows):
+def _pending_view(count: int):
     return {
         "state": "available",
-        "count": len(rows),
-        "known_count": len(rows),
+        "count": count,
+        "known_count": count,
         "items": [],
         "issues": [],
         "basis": "unplanned_unreported_batches",
@@ -182,8 +182,7 @@ def project_dashboard_analysis_from_chassis(
     narrow: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Project one analysis section directly from a shared ``DashboardPlanChassis`` plus optional page-narrow facts."""
-    pending_batches = chassis.pending_batches
-    pending = _pending_view(pending_batches)
+    pending = _pending_view(chassis.pending_batch_count)
     section = query.section
     if chassis.plan_state != "loaded":
         resources = []
@@ -331,7 +330,7 @@ def project_dashboard_analysis_from_chassis(
         assert narrow is not None
         result["pending"] = {
             **pending,
-            "items": _project_pending_material_slice(pending_batches[low:high], narrow, as_of),
+            "items": _project_pending_material_slice(narrow["pending_batches"], narrow, as_of),
         }
     elif section == "pressure":
         result["resources"] = [clone_json(row) for row in resources[low:high]]

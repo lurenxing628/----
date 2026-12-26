@@ -58,6 +58,7 @@ function MaterialRules({ value, onChange, disabled }) {
 }
 // 不重排时段：没动过时不带这一项（按交付设置），检查后用本次生效的时段填显示值；改任一端就按本次单独填的发送，点「不设」发送 null。
 function HoldWindow({ value, bounds, effective, holdProblem, onChange, disabled }) {
+  const errorId = React.useId();
   const explicit = value.hold_window !== undefined;
   const shown = explicit ? value.hold_window : effective ? effective.hold_window : null;
   const min = bounds !== null ? bounds.min : undefined,
@@ -82,7 +83,7 @@ function HoldWindow({ value, bounds, effective, holdProblem, onChange, disabled 
   }
   return (
     <>
-      <div className="pf-rule pf-hold" role="group" aria-label="不重排时段">
+      <div className="pf-rule pf-hold" role="group" aria-label="不重排时段" data-field-path="hold_window">
         <div className="pf-hold-head">
           <strong>不重排时段</strong>
           <span className="pf-muted" data-hold-source={explicit ? 'explicit' : effective ? 'default' : 'unchecked'}>
@@ -109,6 +110,7 @@ function HoldWindow({ value, bounds, effective, holdProblem, onChange, disabled 
                   value={shown ? shown[key] : ''}
                   disabled={disabled}
                   aria-invalid={!!holdProblem || undefined}
+                  aria-describedby={holdProblem ? errorId : undefined}
                   onChange={(event) => edit(key, event.target.value)}
                 />
               </label>
@@ -132,7 +134,7 @@ function HoldWindow({ value, bounds, effective, holdProblem, onChange, disabled 
         甘特图上落在这段时间里的工序保持原安排不动，同批次排在前面的工序也一起不动；其余照常重排。
       </div>
       {holdProblem && (
-        <div className="pf-rule pf-note pf-hold-error" role="alert">
+        <div id={errorId} className="pf-rule pf-note pf-hold-error wb-field-error" role="alert">
           {holdProblem}
         </div>
       )}

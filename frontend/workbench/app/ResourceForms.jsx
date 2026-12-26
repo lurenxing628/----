@@ -11,7 +11,7 @@ import {
   Choice,
   Relation,
   Field,
-  focusFirstInvalid,
+  useFormErrorReveal,
 } from './ResourceControls.jsx';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import WorkbenchGuards from './WorkbenchGuards.js';
@@ -20,6 +20,7 @@ import ResourceDetailRelations from './ResourceDetailRelations.jsx';
 import { useGuardedRun } from './shared/session/preview-session.js';
 import { isEntityNotFound, useSubjectLifecycle } from './shared/session/subject-lifecycle.js';
 import { failure } from './shared/contract/kit.js';
+import { findBadNativeInputs } from './shared/dom/native-input-validity.js';
 import { SavedResult } from './shared/ui/SavedResult.jsx';
 
 const icons = { material: 'box', op_type: 'wrench', machine: 'machine', operator: 'users', supplier: 'truck' };
@@ -234,7 +235,10 @@ function ResourceForms({
   const lifecycle = useSubjectLifecycle(creating ? null : entity.ref);
   const [baseline, setBaseline] = React.useState(() => C.draft(kind, entity, category));
   const [draft, setDraft] = React.useState(baseline);
-  const form = React.useRef(null);
+  const form = React.useRef(null),
+    errorRef = React.useRef(null),
+    feedbackRef = React.useRef(null),
+    contextErrorRef = React.useRef(null);
   const [error, setError] = React.useState(null),
     [catalogBusy, setCatalogBusy] = React.useState(false);
   const [contextError, setContextError] = React.useState(null);
@@ -293,9 +297,14 @@ function ResourceForms({
     dirty: lifecycle.guardDirty(draftDirty, { done, busy: command.busy, unconfirmed: command.unconfirmed }),
     message: '基础资料里有尚未保存的填写内容或待核对提交。',
   });
-  React.useEffect(() => {
-    if (currentError) focusFirstInvalid(form.current);
-  }, [currentError]);
+  useFormErrorReveal({ error, scopeRef: form, feedbackRef: errorRef, active: !catalogBusy });
+  useFormErrorReveal({ error: command.error, scopeRef: form, feedbackRef, active: !catalogBusy });
+  useFormErrorReveal({
+    error: [contextError, creating && !done ? basisError : null],
+    scopeRef: form,
+    feedbackRef: contextErrorRef,
+    active: !catalogBusy,
+  });
   const fieldPaths =
     action === 'delete'
       ? []
@@ -361,13 +370,8 @@ function ResourceForms({
     event.preventDefault();
     if (command.unconfirmed || disabled || reason) return;
     try {
-      const invalidNumbers = Array.from(event.currentTarget.elements).filter(
-        (element) => element.type === 'number' && element.validity.badInput,
-      );
-      if (invalidNumbers.length)
-        throw failure('请核对标红的数字。', {
-          fields: invalidNumbers.map((element) => ({ path: 'fields.' + element.name, message: '请输入有效数字。' })),
-        });
+      const badInput = findBadNativeInputs(event.currentTarget);
+      if (badInput) throw badInput;
       const inputDraft = adjustingStock ? C.draft(kind, entity, category) : draft;
       if (adjustingStock) inputDraft.fields.stock_qty = draft.fields.stock_qty;
       const input = action === 'delete' ? {} : C.input(kind, inputDraft, entity, category);
@@ -622,9 +626,11 @@ function ResourceForms({
           </div>
         )}
         {entity && <Issues issues={entity.issues} />}
-        <ErrorBox error={error} excludePaths={fieldPaths} />
-        <Feedback command={command} action={action} excludePaths={error ? [] : fieldPaths} settlement={settlement} />
-        <ErrorBox error={contextError || (creating && !done ? basisError : null)} />
+        <ErrorBox ref={errorRef} error={error} excludePaths={fieldPaths} />
+        <div ref={feedbackRef}>
+          <Feedback command={command} action={action} excludePaths={error ? [] : fieldPaths} settlement={settlement} />
+        </div>
+        <ErrorBox ref={contextErrorRef} error={contextError || (creating && !done ? basisError : null)} />
         {showRefresh && (
           <Button
             icon="refresh-cw"

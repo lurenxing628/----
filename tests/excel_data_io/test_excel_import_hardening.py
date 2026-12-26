@@ -5,7 +5,6 @@ from __future__ import annotations
 import io
 import os
 import tempfile
-from zipfile import ZIP_DEFLATED, ZipFile
 
 import openpyxl
 import pytest
@@ -14,37 +13,33 @@ from openpyxl.worksheet._writer import ALL_TEMP_FILES
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.common.excel_templates import (
     XLSX_MAX_CELL_CHARS,
-    preserve_xlsx_archive_carriage_returns,
     sanitize_export_cell,
 )
 from core.services.report.exporters.xlsx import (
-    export_downtime_impact_xlsx,
     export_execution_review_xlsx,
-    export_overdue_xlsx,
-    export_utilization_xlsx,
+    export_report_table_xlsx,
 )
 from core.services.workbench.facts.export_cells import boolean_text, csv_cell, detail_text, local_time_text
+from core.services.workbench.report.catalog import CATALOG_COLUMNS
+
+_OVERDUE_HEADERS = [label for _, label in CATALOG_COLUMNS["overdue"]]
 
 
-def _overdue_item(**overrides) -> dict:
-    item = {
-        "bucket_label": "已超期",
-        "batch_id": "B1",
-        "part_no": "P1",
+def _overdue_row(**overrides) -> list:
+    values = {
+        "batch_label": "B1",
         "part_name": "轴承座",
-        "quantity": 1,
+        "bucket_label": "实际超期",
         "due_date": "2026-10-01",
-        "finish_time": "2026-10-02 10:00",
-        "as_of_time": "2026-10-02 10:00",
-        "delay_days": 1,
+        "finish_time": "2026-10-02 10:00:00",
         "delay_hours": 10.0,
         "delay_summary": "",
         "delay_explanation": "",
         "delay_gap_text": "",
         "delay_suggestion": "",
     }
-    item.update(overrides)
-    return item
+    values.update(overrides)
+    return [values[key] for key, _ in CATALOG_COLUMNS["overdue"]]
 
 
 def test_export_cells_escape_formula_like_strings() -> None:
@@ -79,35 +74,13 @@ def test_export_cells_keep_numeric_text_as_text_and_write_local_times_and_yes_no
     assert (detail_text([]), detail_text([], empty="未选")) == ("无", "未选")
 
 
-@pytest.mark.parametrize("write_only", [False, True])
 @pytest.mark.parametrize("case_kind", ["plain_overlong", "escaped_overlong"])
-def test_native_report_xlsx_exporters_reject_overlong_cells_instead_of_truncating(
-    write_only: bool,
-    case_kind: str,
-) -> None:
+def test_native_report_xlsx_exporters_reject_overlong_cells_instead_of_truncating(case_kind: str) -> None:
     overlong = "x" * (XLSX_MAX_CELL_CHARS + 1) if case_kind == "plain_overlong" else "=" + "x" * XLSX_MAX_CELL_CHARS
-    utilization_machine = {
-        "machine_id": "M1",
-        "machine_name": overlong,
-        "hours": 8.0,
-        "task_count": 1,
-        "capacity_hours": 8.0,
-        "utilization": 1.0,
-        "summed_load_hours": 8.0,
-        "overlap_hours": 0.0,
-        "outside_calendar_hours": 0.0,
-        "utilization_percent": 100.0,
-        "metric_version": "v1",
-        "availability_note": "",
-    }
-    downtime_machine = {
-        "machine_id": "M1",
-        "machine_name": overlong,
-        "downtime_hours": 2.0,
-        "downtime_count": 1,
-        "schedule_overlap_hours": 1.0,
-        "schedule_overlap_count": 1,
-    }
+    util_headers = [label for _, label in CATALOG_COLUMNS["utilization"]]
+    util_row = [overlong, "设备", 8.0, 1, 8.0, 100.0, 8.0, 0.0, 0.0, ""]
+    downtime_headers = [label for _, label in CATALOG_COLUMNS["downtime"]]
+    downtime_row = [overlong, 2.0, 1, 1.0, 1]
     review_row = {
         "batch_id_label": "B1",
         "operation_label": overlong,
@@ -123,17 +96,15 @@ def test_native_report_xlsx_exporters_reject_overlong_cells_instead_of_truncatin
     }
 
     for call in (
-        lambda: export_overdue_xlsx(
-            [_overdue_item(part_name=overlong)], summary_rows=[["计划编号", "P1"]], write_only=write_only
+        lambda: export_report_table_xlsx(
+            "超期批次", _OVERDUE_HEADERS, [_overdue_row(part_name=overlong)], summary_rows=[["计划编号", "P1"]]
         ),
-        lambda: export_utilization_xlsx(
-            [utilization_machine], [], summary_rows=[["计划编号", "P1"]], write_only=write_only
+        lambda: export_report_table_xlsx("资源负荷", util_headers, [util_row], summary_rows=[["计划编号", "P1"]]),
+        lambda: export_report_table_xlsx(
+            "停机影响", downtime_headers, [downtime_row], summary_rows=[["计划编号", "P1"]]
         ),
-        lambda: export_downtime_impact_xlsx(
-            [downtime_machine], summary_rows=[["计划编号", "P1"]], write_only=write_only
-        ),
-        lambda: export_execution_review_xlsx([review_row], summary_rows=[["计划编号", "P1"]], write_only=write_only),
-        lambda: export_overdue_xlsx([], summary_rows=[["计划编号", overlong]], write_only=write_only),
+        lambda: export_execution_review_xlsx([review_row], summary_rows=[["计划编号", "P1"]]),
+        lambda: export_report_table_xlsx("超期批次", _OVERDUE_HEADERS, [], summary_rows=[["计划编号", overlong]]),
     ):
         with pytest.raises(WorkbenchCommandRejected) as exc_info:
             call()
@@ -141,16 +112,17 @@ def test_native_report_xlsx_exporters_reject_overlong_cells_instead_of_truncatin
         assert exc_info.value.status == 413
 
 
-@pytest.mark.parametrize("write_only", [False, True])
-def test_native_xlsx_preserves_raw_text_without_extra_apostrophe_and_rejects_control_chars(
-    write_only: bool,
-) -> None:
-    stream = export_overdue_xlsx(
-        [_overdue_item(batch_id="'A100", part_no="=1+1", part_name="-10A")],
+def test_native_xlsx_preserves_raw_text_without_extra_apostrophe_and_rejects_control_chars() -> None:
+    stream = export_report_table_xlsx(
+        "超期批次",
+        _OVERDUE_HEADERS,
+        [_overdue_row(batch_label="'A100", part_name="=1+1", bucket_label="-10A")],
         summary_rows=[["计划编号", "=plan-01"], ["数据版本编号", "+snap-02"], ["筛选范围", "=not-an-identity"]],
-        write_only=write_only,
     )
-    wb = openpyxl.load_workbook(io.BytesIO(stream.read()), read_only=False, data_only=False)
+    try:
+        wb = openpyxl.load_workbook(io.BytesIO(stream.read()), read_only=False, data_only=False)
+    finally:
+        stream.close()
     try:
         summary_cells = list(wb["查询摘要"].iter_rows(min_row=2, max_row=4))
         assert [(row[0].value, row[1].value, row[1].data_type, row[1].number_format) for row in summary_cells] == [
@@ -158,9 +130,13 @@ def test_native_xlsx_preserves_raw_text_without_extra_apostrophe_and_rejects_con
             ("数据版本编号", "+snap-02", "s", "@"),
             ("筛选范围", "=not-an-identity", "s", "@"),
         ]
-        detail_row = next(wb["超期清单"].iter_rows(min_row=2, max_row=2))
+        detail_ws = wb["超期批次"]
+        headers = [cell.value for cell in detail_ws[1]]
+        detail_row = next(detail_ws.iter_rows(min_row=2, max_row=2))
+        by_header = {headers[idx]: detail_row[idx] for idx in range(len(headers))}
         assert [
-            (detail_row[idx].value, detail_row[idx].data_type, detail_row[idx].number_format) for idx in (1, 2, 3)
+            (by_header[name].value, by_header[name].data_type, by_header[name].number_format)
+            for name in ("批次", "零件", "风险类别")
         ] == [
             ("'A100", "s", "@"),
             ("=1+1", "s", "@"),
@@ -171,7 +147,7 @@ def test_native_xlsx_preserves_raw_text_without_extra_apostrophe_and_rejects_con
 
     for bad_text in ("=plan\x00-01", "+snap\x07-02"):
         with pytest.raises(WorkbenchCommandRejected) as exc_info:
-            export_overdue_xlsx([], summary_rows=[["计划编号", bad_text]], write_only=write_only)
+            export_report_table_xlsx("超期批次", _OVERDUE_HEADERS, [], summary_rows=[["计划编号", bad_text]])
         assert exc_info.value.code == "invalid_export_character"
         assert exc_info.value.status == 422
 
@@ -182,42 +158,33 @@ def test_write_only_xlsx_rejection_cleans_up_openpyxl_temp_files(tmp_path, monke
     before_tracked = set(ALL_TEMP_FILES)
 
     with pytest.raises(WorkbenchCommandRejected) as exc_info:
-        export_overdue_xlsx([_overdue_item(part_name=overlong)], summary_rows=[["计划编号", "P1"]], write_only=True)
+        export_report_table_xlsx(
+            "超期批次", _OVERDUE_HEADERS, [_overdue_row(part_name=overlong)], summary_rows=[["计划编号", "P1"]]
+        )
 
     assert exc_info.value.code == "export_too_large"
     assert {name for name in os.listdir(tmp_path) if name.startswith("openpyxl.")} == set()
     assert set(ALL_TEMP_FILES) - before_tracked == set()
 
 
-@pytest.mark.parametrize("write_only", [False, True])
-def test_report_xlsx_exporters_preserve_cr_and_crlf(write_only: bool) -> None:
+def test_report_xlsx_exporters_preserve_cr_and_crlf() -> None:
     cr_text = "甲\r\n乙\r丙"
-    stream = export_overdue_xlsx(
-        [_overdue_item(part_name=cr_text)],
+    stream = export_report_table_xlsx(
+        "超期批次",
+        _OVERDUE_HEADERS,
+        [_overdue_row(part_name=cr_text)],
         summary_rows=[["说明", cr_text]],
-        write_only=write_only,
     )
-    archive_bytes = stream.read()
+    try:
+        archive_bytes = stream.read()
+    finally:
+        stream.close()
     wb = openpyxl.load_workbook(io.BytesIO(archive_bytes), read_only=False, data_only=False)
     try:
         assert wb["查询摘要"]["B2"].value == cr_text
-        assert wb["超期清单"]["D2"].value == cr_text
+        detail_ws = wb["超期批次"]
+        headers = [cell.value for cell in detail_ws[1]]
+        part_col = headers.index("零件") + 1
+        assert detail_ws.cell(2, part_col).value == cr_text
     finally:
         wb.close()
-
-    if not write_only:
-        assert preserve_xlsx_archive_carriage_returns(archive_bytes) is archive_bytes
-        raw_cr_zip = io.BytesIO()
-        with ZipFile(io.BytesIO(archive_bytes), "r") as zin, ZipFile(raw_cr_zip, "w", ZIP_DEFLATED) as zout:
-            for item in zin.infolist():
-                part_bytes = zin.read(item.filename)
-                if item.filename == "xl/sharedStrings.xml" or item.filename.startswith("xl/worksheets/"):
-                    part_bytes = part_bytes.replace(b"&#13;", b"\r")
-                zout.writestr(item, part_bytes)
-        patched_bytes = preserve_xlsx_archive_carriage_returns(raw_cr_zip.getvalue())
-        reloaded = openpyxl.load_workbook(io.BytesIO(patched_bytes), read_only=False, data_only=False)
-        try:
-            assert reloaded["查询摘要"]["B2"].value == cr_text
-            assert reloaded["超期清单"]["D2"].value == cr_text
-        finally:
-            reloaded.close()

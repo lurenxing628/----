@@ -1152,7 +1152,10 @@ html[data-theme="dark"] .plana {
   animation: fade 0.12s ease;
 }
 .plana .modal {
+  display: flex;
+  flex-direction: column;
   width: min(440px, 100%);
+  max-height: calc(100vh - 48px);
   background: var(--ui-card-bg);
   border: 1px solid var(--ui-border);
   border-radius: var(--wb-radius-overlay);
@@ -1163,6 +1166,10 @@ html[data-theme="dark"] .plana {
   width: min(580px, 100%);
 }
 .plana .modal-b {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  scroll-padding-bottom: 16px;
   padding: 10px 20px 18px;
   font-size: var(--font-size-3);
   color: var(--ui-muted);
@@ -1173,6 +1180,7 @@ html[data-theme="dark"] .plana {
   font-weight: 600;
 }
 .plana .modal-f {
+  flex-shrink: 0;
   display: flex;
   justify-content: flex-end;
   gap: var(--space-2);
@@ -1189,6 +1197,7 @@ html[data-theme="dark"] .plana {
   }
 }
 .plana .modal-head {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: var(--space-3);
@@ -1225,11 +1234,11 @@ html[data-theme="dark"] .plana {
   flex: none;
 }
 .plana .modal-b.scroll {
+  flex: 1 1 auto;
   max-height: min(60vh, 520px);
-  overflow-y: auto;
 }
 .plana .modal-b.form {
-  padding: 18px 20px 6px;
+  padding-top: 18px;
   color: var(--ui-text);
 }
 .plana .modal-b.form > .fgrid + .field,
@@ -2223,12 +2232,12 @@ body.aps-workbench button.btn.link:is(:disabled, [aria-disabled="true"]) {
   color: var(--ui-info-muted);
   text-decoration: none;
 }
-body.aps-workbench :is(button.btn.danger, button.mini.danger):hover:not(:disabled) {
+body.aps-workbench :is(button.btn.danger, button.mini.danger):hover:not(:disabled):not([aria-disabled="true"]) {
   color: var(--ui-danger-text);
   border-color: var(--ui-danger-border);
   background: var(--ui-danger-bg);
 }
-body.aps-workbench :is(button.btn.danger, button.mini.danger):active:not(:disabled) {
+body.aps-workbench :is(button.btn.danger, button.mini.danger):active:not(:disabled):not([aria-disabled="true"]) {
   border-color: var(--ui-danger-text);
 }
 body.aps-workbench
@@ -2254,13 +2263,6 @@ body.aps-workbench
   opacity: 1;
   filter: none;
   cursor: default;
-}
-body.aps-workbench
-  :is(button.wb-primary, button.btn.primary, button.hb-r-next)[aria-disabled="true"]:hover:not(:disabled) {
-  background: var(--ui-info-text);
-  border-color: var(--ui-border);
-  color: var(--ui-info-muted);
-  box-shadow: inset 0 0 0 2px var(--ui-card-bg);
 }
 body.aps-workbench .wb-action .wb-transfer-icon {
   width: 16px;
@@ -6611,6 +6613,7 @@ body.aps-workbench .batch-workspace table.wb-table thead th.batch-col-resizable 
   flex: 1 1 auto;
   min-height: 0;
   overflow: auto;
+  scroll-padding-bottom: 16px;
 }
 .batch-workspace .batch-value-list {
   max-height: 42vh;
@@ -7484,7 +7487,9 @@ body.aps-workbench .wb-filter-pop-foot {
   width: min(1120px, 100%);
 }
 .plana.rm-actions .modal-b.scroll {
+  min-height: 0;
   max-height: min(70vh, 760px);
+  scroll-padding-bottom: 16px;
 }
 .rm-actions .rm-body {
   color: var(--ui-text);
@@ -7714,6 +7719,7 @@ body.aps-workbench .wb-resource-relation:hover:not(:disabled) {
   flex: 1 1 auto;
   min-height: 0;
   overflow: auto;
+  scroll-padding-bottom: 16px;
 }
 .wb-machine-permissions .toolbar {
   align-items: center;
@@ -9532,15 +9538,6 @@ body.aps-workbench .tt-editor input:not([type="checkbox"]) {
   padding: var(--space-2) 0;
   border-bottom: 1px solid var(--ui-border);
 }
-.tah-toolbar label {
-  display: flex;
-  gap: var(--space-2);
-  align-items: center;
-  font-size: var(--font-size-1);
-}
-.tah-toolbar select {
-  max-width: 160px;
-}
 .tah-meta {
   font-size: var(--font-size-1);
   color: var(--ui-info-muted);
@@ -10057,6 +10054,7 @@ tr[data-process-pending-choice~="no_supplier_available"] {
   box-shadow: inset 0 0 0 1px var(--ui-choice-icon);
 }
 .trial-workspace :is(.tt-bar, .tt-baseline):focus-visible {
+  z-index: 1;
   outline: 2px solid var(--ui-text);
   outline-offset: 1px;
 }

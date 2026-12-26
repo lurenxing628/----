@@ -1,16 +1,17 @@
-import React from './shared/runtime/react.js';
 import FieldAPI from './FieldAPI.js';
-import { Button, CommandAction, Modal, ErrorBox, Feedback, Conflicts } from './FieldControls.jsx';
+import { Button, CommandAction, Conflicts, ErrorBox, Feedback, Modal } from './FieldControls.jsx';
+import { Icon } from './ResourceControls.jsx';
+import { failure } from './shared/contract/kit.js';
 import APSWorkbenchTransport from './shared/network/transport.js';
-import WorkbenchFormat from './WorkbenchFormat.js';
-import { useSnapshotTicket } from './shared/session/query.js';
-import { usePublishedPreview, useIssueSheet } from './shared/session/preview-session.js';
+import React from './shared/runtime/react.js';
 import { useAsyncAction } from './shared/session/async-action.js';
+import { useIssueSheet, usePublishedPreview } from './shared/session/preview-session.js';
+import { useSnapshotTicket } from './shared/session/query.js';
 import { useImportFlow } from './shared/session/useImportFlow.js';
 import { useWriteSettlement } from './shared/session/write-settlement.js';
+import { ImportFilePicker } from './shared/ui/ImportDialogShell.jsx';
 import { SavedResult } from './shared/ui/SavedResult.jsx';
-import { ImportTemplateRow, ImportFilePicker } from './shared/ui/ImportDialogShell.jsx';
-import { failure } from './shared/contract/kit.js';
+import WorkbenchFormat from './WorkbenchFormat.js';
 
 const fileToken = (value) => value.write_context.write_token;
 
@@ -29,10 +30,15 @@ const importNotice = (receipt) =>
     ? '报工文件内容没有变化'
     : '已导入报工文件（写入 ' + receipt.data.summary.changed + ' 行）';
 
+const NEW_ROW_OPTIONS = Array.from({ length: 20 }, (_, index) => index + 1);
+const HISTORICAL_TEMPLATE_REASON =
+  '当前正在回看历史计划，请先点「跟随最新正式计划」后再下载分次报工模板；导出当前范围仍可使用';
+
 // reload 由宿主给出：导入确收后重读现场记录，返回读回的 Promise。读回成功就关窗，并经 onImported 把导入提示与这次加入的设备授权交回宿主；
 // 读回进行中锁住所有关闭入口，读回失败留窗给「刷新保存结果」（只重读、不重新导入），用户手动关窗时补交一次导入提示。
-function FieldFiles({ scope, snapshot, onRefreshSnapshot, command, reload, onImported, onClose }) {
+function FieldFiles({ scope, snapshot, isHistoricalPlan, onRefreshSnapshot, command, reload, onImported, onClose }) {
   const [originalScope] = React.useState(() => scope);
+  const [newRowsPerOperation, setNewRowsPerOperation] = React.useState(1);
   const [file, setFile] = React.useState(null),
     [error, setError] = React.useState(null);
   const guardId = React.useId();
@@ -66,13 +72,25 @@ function FieldFiles({ scope, snapshot, onRefreshSnapshot, command, reload, onImp
     guardId,
     guardMessage: '报工文件导入尚未完成，离开会放弃已选文件、预检结果或未确认的提交。',
     unconfirmedMessage: '上次报工文件导入结果尚未确认，可能已生效；离开将放弃原提交编号，请先刷新列表核对。',
+    extraErrors: [error, transfer.error, sheet.error],
     onClose,
     onCleanup: () => {
       sheet.reset();
       transfer.cancel();
     },
   });
-  const { acceptFiles, expired, checkExpired, done, guardOwner, requestClose } = flow;
+  const {
+    acceptFiles,
+    expired,
+    checkExpired,
+    replayExpired,
+    done,
+    guardOwner,
+    requestClose,
+    scopeRef,
+    previewFeedbackRef,
+    commandFeedbackRef,
+  } = flow;
   const locked = activeBusy || command.busy || done,
     editLocked = locked || command.unconfirmed;
   const deliver = () => onImported(importNotice(command.result), command.result.data.machine_permissions_added);
@@ -151,7 +169,7 @@ function FieldFiles({ scope, snapshot, onRefreshSnapshot, command, reload, onImp
     return sheet.download('execution/files/errors', preview.preview_ref);
   }
   async function run(action) {
-    if (locked) return;
+    if (locked || (action === 'template' && isHistoricalPlan)) return;
     if (action === 'preview') {
       await previewFile();
       return;
@@ -159,10 +177,13 @@ function FieldFiles({ scope, snapshot, onRefreshSnapshot, command, reload, onImp
     setError(null);
     previewSession.clearError();
     await transfer.run(async (signal, isCurrent) => {
-      const download = await ticket.withFresh((snap) => FieldAPI.download(action, originalScope, snap, signal), {
-        isAlive: isCurrent,
-        signal,
-      });
+      const download = await ticket.withFresh(
+        (snap) => FieldAPI.download(action, originalScope, snap, signal, newRowsPerOperation),
+        {
+          isAlive: isCurrent,
+          signal,
+        },
+      );
       if (download && isCurrent()) APSWorkbenchTransport.saveBlob(download.filename, download.blob);
     });
   }
@@ -216,7 +237,7 @@ function FieldFiles({ scope, snapshot, onRefreshSnapshot, command, reload, onImp
               {done ? '关闭' : '取消'}
             </Button>
             {!preview && !done && previewButton}
-            {!done && (
+            {!done && !replayExpired && (
               <CommandAction pending={command.unconfirmed} busy={command.busy} locked={locked} onReplay={replayImport}>
                 {preview && (
                   <Button
@@ -234,21 +255,50 @@ function FieldFiles({ scope, snapshot, onRefreshSnapshot, command, reload, onImp
           </>
         }
       >
-        <div className="modal-b scroll rm-body">
-          <ImportTemplateRow
-            title="分次报工模板（.xlsx）"
-            subtitle="末尾附只读计划设备/人员参考列，空白新行实际资源列留空"
-            disabled={locked}
-            onDownload={() => run('template')}
-            extraActions={
-              <Button className="mini" transfer="export" disabled={locked} onClick={() => run('export')}>
-                导出当前范围
-              </Button>
-            }
-          />
+        <div ref={scopeRef} className="modal-b scroll rm-body">
+          <div className="tmpl-row">
+            <span className="tmpl-ico">
+              <Icon name="file-input" />
+            </span>
+            <div>
+              <div className="tmpl-t">分次报工模板（.xlsx）</div>
+              <div className="tmpl-s">
+                列出待补已有报工并按每道未完工工序预留新报工行；末尾附只读计划设备/人员参考列，空白新行实际资源列留空
+              </div>
+            </div>
+            <Button className="mini" transfer="export" disabled={locked} onClick={() => run('export')}>
+              导出当前范围
+            </Button>
+          </div>
+          <div className="field-progress-actions">
+            <label className="wb-pager-size">
+              <span>每道未完工工序预留新行数</span>
+              <select
+                aria-label="每道未完工工序预留新行数"
+                value={newRowsPerOperation}
+                disabled={locked || isHistoricalPlan}
+                onChange={(event) => setNewRowsPerOperation(Number(event.target.value))}
+              >
+                {NEW_ROW_OPTIONS.map((count) => (
+                  <option key={count} value={count}>
+                    {count} 行
+                  </option>
+                ))}
+              </select>
+            </label>
+            <Button
+              className="mini"
+              transfer="template"
+              disabled={locked}
+              reason={isHistoricalPlan ? HISTORICAL_TEMPLATE_REASON : ''}
+              onClick={() => run('template')}
+            >
+              下载模板
+            </Button>
+          </div>
           <div className="field-note">
             XLSX ·
-            任务编号、工序范围、单件编号、工序永久编号已预填，不可修改；导入按工序永久编号记到当前正式计划，不受页面筛选影响
+            任务编号、工序范围、单件编号、工序永久编号已预填，不可修改；待导入行的报工单号必须原样保留、不可清除或复制，同一工序多行请使用各自独立的预配单号；导入按工序永久编号记到当前正式计划，不受页面筛选影响
           </div>
           {!done && (
             <ImportFilePicker
@@ -337,8 +387,8 @@ function FieldFiles({ scope, snapshot, onRefreshSnapshot, command, reload, onImp
             </>
           )}
           {done && <SavedResult settlement={settlement} subject="现场记录" />}
-          <ErrorBox error={error || transfer.error || previewSession.error || sheet.error} />
-          <Feedback command={command} />
+          <ErrorBox ref={previewFeedbackRef} error={error || transfer.error || previewSession.error || sheet.error} />
+          <Feedback ref={commandFeedbackRef} command={command} />
         </div>
       </Modal>
     </div>

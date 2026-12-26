@@ -96,10 +96,10 @@ func calDayRender(req wire.ProjectRequest) string {
 	}
 	piece, downtime := 0, 0
 	for _, d := range resp.CalDayNaturalDays {
-		fmt.Fprintf(&b, "day known=%t pieces=%d downtimes=%d avail=%s/%s normal=%s/%s urgent=%s/%s dt=%s/%s\n",
+		fmt.Fprintf(&b, "day known=%t pieces=%d downtimes=%d avail=%s/%s normal=%s/%s urgent=%s/%s dt=%s\n",
 			d.Known, d.PieceCount, d.DowntimeCount, dur(d.AvailableUs), dur(d.EffectiveScaled/10000),
 			dur(d.NormalAvailableUs), dur(d.NormalEffectiveScaled/10000), dur(d.UrgentAvailableUs), dur(d.UrgentEffectiveScaled/10000),
-			dur(d.DowntimeScopeUs), dur(d.DowntimeAvailableUs))
+			dur(d.DowntimeScopeUs))
 		if !req.CalDayNeedPieces {
 			continue
 		}
@@ -162,20 +162,20 @@ func TestCalendarDaysProjectionGolden(t *testing.T) {
 	calDayProject(&req, wire.CalSubjectOperator, 1, hm(0, 0), hm(24, 0))
 	calDayProject(&req, wire.CalSubjectOperator, 2, hm(0, 0), hm(24, 0))
 	calDayProject(&req, wire.CalSubjectGlobal, 0, hm(9, 0), hm(9, 0))
-	want := `day known=true pieces=2 downtimes=1 avail=5h15m/5h15m normal=5h15m/5h15m urgent=5h15m/5h15m dt=3h45m/2h5m
+	want := `day known=true pieces=2 downtimes=1 avail=5h15m/5h15m normal=5h15m/5h15m urgent=5h15m/5h15m dt=3h45m
   piece [08:30,10:00) day=+0 eff=10000 n=true u=true prov=1
   piece [13:45,17:30) day=+0 eff=10000 n=true u=true prov=1
   downtime [10:00,13:45)
-day known=true pieces=0 downtimes=1 avail=0/0 normal=0/0 urgent=0/0 dt=1h/1h
+day known=true pieces=0 downtimes=1 avail=0/0 normal=0/0 urgent=0/0 dt=1h
   downtime [09:00,10:00)
-day known=true pieces=1 downtimes=0 avail=4h/4h normal=4h/4h urgent=4h/4h dt=0/0
+day known=true pieces=1 downtimes=0 avail=4h/4h normal=4h/4h urgent=4h/4h dt=0
   piece [d+2 20:00,d+3 00:00) day=+2 eff=10000 n=true u=true prov=0
-day known=true pieces=1 downtimes=0 avail=6h/6h normal=6h/6h urgent=6h/6h dt=0/0
+day known=true pieces=1 downtimes=0 avail=6h/6h normal=6h/6h urgent=6h/6h dt=0
   piece [d+3 00:00,d+3 06:00) day=+2 eff=10000 n=true u=true prov=0
-day known=true pieces=1 downtimes=0 avail=4h/4h48m normal=4h/4h48m urgent=4h/4h48m dt=0/0
+day known=true pieces=1 downtimes=0 avail=4h/4h48m normal=4h/4h48m urgent=4h/4h48m dt=0
   piece [08:00,12:00) day=+0 eff=12000 n=true u=true prov=4
-day known=false pieces=0 downtimes=0 avail=0/0 normal=0/0 urgent=0/0 dt=0/0
-day known=true pieces=0 downtimes=0 avail=0/0 normal=0/0 urgent=0/0 dt=0/0
+day known=false pieces=0 downtimes=0 avail=0/0 normal=0/0 urgent=0/0 dt=0
+day known=true pieces=0 downtimes=0 avail=0/0 normal=0/0 urgent=0/0 dt=0
 tables policies=0 windows=0 owned=0 days=7 pieces=5 downtimes=2
 `
 	if got := calDayRender(req); got != want {
@@ -205,8 +205,8 @@ func TestCalendarDaysUnreadProjection(t *testing.T) {
 		CalDayNeedPieces: true,
 	}
 	calDayProject(&req, wire.CalSubjectMachine, 0, hm(20, 0), hm(28, 0))
-	want := `day known=false pieces=0 downtimes=0 avail=0/0 normal=0/0 urgent=0/0 dt=0/0
-day known=false pieces=0 downtimes=0 avail=0/0 normal=0/0 urgent=0/0 dt=0/0
+	want := `day known=false pieces=0 downtimes=0 avail=0/0 normal=0/0 urgent=0/0 dt=0
+day known=false pieces=0 downtimes=0 avail=0/0 normal=0/0 urgent=0/0 dt=0
 tables policies=0 windows=0 owned=0 days=2 pieces=0 downtimes=0
 `
 	if got := calDayRender(req); got != want {
@@ -384,7 +384,7 @@ func TestCalendarDaysMatchCalendar(t *testing.T) {
 					DowntimeCount: d.DowntimeCount, AvailableUs: c.AvailableUs, EffectiveScaled: c.EffectiveScaled,
 					NormalAvailableUs: c.NormalAvailableUs, NormalEffectiveScaled: c.NormalEffectiveScaled,
 					UrgentAvailableUs: c.UrgentAvailableUs, UrgentEffectiveScaled: c.UrgentEffectiveScaled,
-					DowntimeScopeUs: d.DowntimeScopeUs, DowntimeAvailableUs: d.DowntimeAvailableUs})
+					DowntimeScopeUs: d.DowntimeScopeUs})
 				pieces += int(d.PieceCount)
 				downtimes += int(d.DowntimeCount)
 			}

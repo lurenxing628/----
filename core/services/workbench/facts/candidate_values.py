@@ -18,17 +18,10 @@ def gap(field, code):
     texts = {
         "not_recorded": "排产时没有记下这一项。",
         "invalid_stored_value": "排产时记下的这一项格式不对。",
-        "blob_metadata": "排产时这一项的记录格式无法显示，请联系维护人员核对。",
         "source_missing": "排产时的原始记录已不存在。",
         "undefined_metric": "排产时未计算此指标。",
     }
     return {"field": field, "code": code, "message": texts[code]}
-
-
-def is_blob_metadata(value) -> bool:
-    if type(value) is bytes:
-        return True
-    return type(value) is dict and set(value) == {"$sqlite_blob"} and type(value["$sqlite_blob"]) is str
 
 
 def number(value, field, gaps):

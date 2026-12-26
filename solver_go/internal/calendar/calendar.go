@@ -99,16 +99,15 @@ type Capacity struct {
 
 // NaturalDay 是查询窗口裁到自然日 Day 的一段 [StartUs, EndUs)，点窗口得一个零长日。Known 是整日完整性：主体在场（日历已读、
 // 资源不缺失）且该日策略不是 Invalid（零长日恒已知）。PieceCount 与 DowntimeCount 是本日在 Projection.Pieces 与 Downtimes 里的
-// 段数，未知日照实计入前一日跨入的尾段；六项容量与停机两项是整日量，只在已知日给出（停机只属机台，机台走全局日策略，在场时恒已知）。
+// 段数，未知日照实计入前一日跨入的尾段；六项容量与停机覆盖时长是整日量，只在已知日给出（停机只属机台，机台走全局日策略，在场时恒已知）。
 type NaturalDay struct {
-	Day                 int32
-	StartUs, EndUs      int64
-	Known               bool
-	PieceCount          uint32
-	DowntimeCount       uint32
-	Capacity            Capacity
-	DowntimeScopeUs     int64
-	DowntimeAvailableUs int64
+	Day             int32
+	StartUs, EndUs  int64
+	Known           bool
+	PieceCount      uint32
+	DowntimeCount   uint32
+	Capacity        Capacity
+	DowntimeScopeUs int64
 }
 
 // Projection 是一个主体在一个窗口上的逐自然日投影，三项事实互相独立：Days[i].Known 是整日完整性；Pieces 是有效班段，按日顺序

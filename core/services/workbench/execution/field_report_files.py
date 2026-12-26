@@ -5,16 +5,15 @@ reports go to that operation's in-use task in the current official plan (``Field
 confirmation admit the rows and read every fact checking them needs inside one read snapshot (``read_preview`` /
 ``read_confirm``), then check them after it closes (``check_preview`` / ``check_confirm``)."""
 
-import uuid
-from collections import Counter, defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import AbstractSet, Any, Dict, FrozenSet, Iterator, List, Mapping, Optional, Set, Tuple, Union, cast
+from typing import AbstractSet, Any, Dict, Iterator, List, Mapping, Optional, Set, Tuple, Union, cast
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_execution import ProductionReport
 from core.models.workbench_execution_input import ACTUAL_DATA_FIELDS
+from core.models.workbench_field_report_file import allocate_template_report_no, is_valid_template_report_no
 from core.models.workbench_terms import MAINTENANCE_ENTRY_PATHS, REPORT_SOURCE_LABELS
 from core.services.execution.ledger_reader import ExecutionLedgerReadScope
 from core.services.workbench.facts.execution_projection import (
@@ -31,7 +30,7 @@ from .field_file_cohort import FieldFileTargets
 from .field_report_files_codec import encode_reports
 from .field_report_files_identity import identity_values, source_operation
 from .production_report import ReadReportFileBatch
-from .production_report_prepare import PreparedReportBatch, new_report_key
+from .production_report_prepare import PreparedReportBatch
 from .production_report_validation import excel_supplement_target
 
 # 一行报工自己填写的内容。判断新报工行是否为空白行只看这四项与备注；
@@ -91,30 +90,15 @@ def _build_row_delta(
     return {"fields": [], "summary": _DELTA_STATUS_SUMMARY[result]}
 
 
-def _generated_blank_report_no(source_ref: str, row_number: int) -> str:
-    return "BG-X-" + source_ref + "-" + str(row_number)
-
-
 @dataclass(frozen=True)
 class ClassifiedReportRows:
-    """单次源行预分类产物：在读快照内分出拒绝、空白、待核对行，并产出待核对行的任务编号、其中空单号行的任务编号与预读单号表。"""
+    """单次源行预分类产物：在读快照内分出拒绝、空白、待核对行，并产出待核对行的任务编号与预读单号表。"""
 
-    source_ref: str
     rows: List[Dict[str, Any]]
     active: List[Tuple[Dict[str, Any], str]]
     task_refs: Tuple[str, ...]
-    blank_number_task_refs: FrozenSet[str]
     persisted_by_number: Dict[str, Any]
     parsed_times: Dict[str, datetime]
-
-
-@dataclass(frozen=True)
-class PreloadedReportTargets:
-    """文件行解析后的预读单号表与逐行补齐目标：显式单号命中的同工序活跃报工、空单号按内容认回的生成单号报工，
-    都在这里给出原报工引用；其余行为新增（``None``）。"""
-
-    by_number: Dict[str, Any]
-    supplement_targets: Tuple[Optional[str], ...]
 
 
 @dataclass(frozen=True)
@@ -124,8 +108,7 @@ class PreparedReportItems:
     rows: List[Dict[str, Any]]
     items: List[Dict[str, Any]]
     task_operation_refs: Dict[str, str]
-    preloaded: PreloadedReportTargets
-    generated_report_nos: Set[str]
+    supplement_targets: Tuple[Optional[str], ...]
 
 
 @dataclass
@@ -140,7 +123,6 @@ class PreviewPresentation:
 class FilePreviewReads:
     """预检在读快照内准入的文件行与展示收集；没有拒绝行且有待写报工时带上这批报工核对要读的全部事实（``read``）。"""
 
-    classified: ClassifiedReportRows
     prepared: PreparedReportItems
     presentation: PreviewPresentation
     read: Optional[ReadReportFileBatch]
@@ -158,27 +140,6 @@ def _row_rejections_stale() -> Iterator[None]:
         if exc.row_number is None:
             raise
         raise WorkbenchCommandRejected("stale_write", _CONFIRM_STALE) from exc
-
-
-def _content_numbers(
-    blank_counts: Counter,
-    claimed_by_operation: Mapping[str, Set[str]],
-    content_indexes: Mapping[str, Mapping[Tuple[Any, ...], List[str]]],
-) -> Dict[Tuple[str, Tuple[Any, ...]], Optional[str]]:
-    """每组同工序同内容的空单号行只决定一次：没有未被认领的旧报工就开新单，一行对一条就认回，其余分不清。
-
-    按工序聚组：同一道工序不同版本的模板行（任务编号不同）也是同一组，认领的是这道工序的报工。"""
-    resolved: Dict[Tuple[str, Tuple[Any, ...]], Optional[str]] = {}
-    for (operation_ref, content_key), count in blank_counts.items():
-        all_matches = content_indexes[operation_ref].get(content_key, ())
-        claimed = claimed_by_operation.get(operation_ref, ())
-        if not any(no not in claimed for no in all_matches):
-            resolved[(operation_ref, content_key)] = "new"
-        elif len(all_matches) == 1 and count == 1:
-            resolved[(operation_ref, content_key)] = all_matches[0]
-        else:
-            resolved[(operation_ref, content_key)] = None
-    return resolved
 
 
 def _issue_location(conflict) -> Tuple[Any, ...]:
@@ -219,7 +180,6 @@ class FieldReportFileService:
     def classify_source(self, source) -> ClassifiedReportRows:
         return self.classify_rows(
             source.parsed(),
-            source_ref=source.source_ref,
             parsed_times=source.parsed_times(),
         )
 
@@ -227,23 +187,23 @@ class FieldReportFileService:
         self,
         rows: List[Dict[str, Any]],
         *,
-        source_ref: str,
         parsed_times: Dict[str, datetime],
     ) -> ClassifiedReportRows:
-        """单次源行预分类：先于范围匹配与任务读取分出解码错、空白与未入库模板空行。
+        """单次源行预分类：先于范围匹配与任务读取分出解码错、空白、空单号与同文件重号行。
 
-        对无实际填报内容但带显式单号的行，在读快照内结合同文件有内容行已认领单号与库内
+        对无实际填报内容（``_FILLED_FIELDS`` 全空）但带显式单号的行，在读快照内结合同文件有内容行已认领单号与库内
         ``WorkbenchProductionReports`` 单次闭包查询判定；既未被同文件有内容行认领也不在库中的单号
         （如模板预填的 ``BG-T-*`` 未填行）直接标为 ``blank``，不收集进 ``task_refs``、不再核对身份。
+        对其余全部待核对行执行空单号拒绝与全文件单号唯一性校验。
         """
-        pending: List[Tuple[Dict[str, Any], str, bool]] = []
+        pending: List[Tuple[Dict[str, Any], Optional[str], bool]] = []
         claimed_by_filled: Set[str] = set()
         for row in rows:
             if row["errors"]:
                 row["result"] = "rejected"
                 continue
             value = row["values"]
-            number = value["report_no"]
+            number: Optional[str] = value["report_no"]
             has_filled = any(value[key] not in (None, "") for key in _FILLED_FIELDS)
             if not has_filled and not number:
                 row["result"] = "blank"
@@ -255,42 +215,53 @@ class FieldReportFileService:
             else:
                 pending.append((row, number, True))
 
-        unclaimed_unfilled_numbers = {
-            number for _, number, is_unfilled in pending if is_unfilled and number not in claimed_by_filled
-        }
-        filled_query_numbers = {
-            number if number else _generated_blank_report_no(source_ref, row["row"])
-            for row, number, is_unfilled in pending
-            if not is_unfilled
-        }
-        persisted_by_number = self.execution_repo.report_headers(filled_query_numbers | unclaimed_unfilled_numbers)
-        if unclaimed_unfilled_numbers:
-            active: List[Tuple[Dict[str, Any], str]] = []
-            for row, number, is_unfilled in pending:
-                if is_unfilled and number not in claimed_by_filled and number not in persisted_by_number:
-                    row["result"] = "blank"
-                    continue
-                active.append((row, number))
-        else:
-            active = [(row, number) for row, number, _ in pending]
-
+        query_numbers = {number for _, number, _ in pending if number}
+        persisted_by_number = self.execution_repo.report_headers(query_numbers)
+        active: List[Tuple[Dict[str, Any], str]] = []
+        first_row_by_number: Dict[str, int] = {}
         refs: List[str] = []
         seen_refs: Set[str] = set()
-        blank_number_task_refs: Set[str] = set()
-        for row, number in active:
+        for row, number, is_unfilled in pending:
+            if is_unfilled and number not in claimed_by_filled and number not in persisted_by_number:
+                row["result"] = "blank"
+                continue
+            if not number:
+                row["result"] = "rejected"
+                row["errors"].append(
+                    {
+                        "row": row["row"],
+                        "message": (
+                            "报工单号不能为空。请保留模板里预填的报工单号；"
+                            "同一道工序需要多条新报工时，请在下载模板时调大每道未完工工序预留新行数。"
+                        ),
+                        "code": "invalid_input",
+                    }
+                )
+                continue
+            first_row = first_row_by_number.get(number)
+            if first_row is not None:
+                row["result"] = "rejected"
+                row["errors"].append(
+                    {
+                        "row": row["row"],
+                        "message": (
+                            f"报工单号“{number}”在同一份文件里重复出现（首次出现在第 {first_row} 行）。"
+                            "每条报工请使用各自预填的报工单号，不要复制。"
+                        ),
+                        "code": "invalid_input",
+                    }
+                )
+                continue
+            first_row_by_number[number] = row["row"]
+            active.append((row, number))
             task_ref = row["values"]["task_ref"]
-            if task_ref:
-                if task_ref not in seen_refs:
-                    seen_refs.add(task_ref)
-                    refs.append(task_ref)
-                if not number:
-                    blank_number_task_refs.add(task_ref)
+            if task_ref and task_ref not in seen_refs:
+                seen_refs.add(task_ref)
+                refs.append(task_ref)
         return ClassifiedReportRows(
-            source_ref=source_ref,
             rows=rows,
             active=active,
             task_refs=tuple(refs),
-            blank_number_task_refs=frozenset(blank_number_task_refs),
             persisted_by_number=persisted_by_number,
             parsed_times=parsed_times,
         )
@@ -338,20 +309,22 @@ class FieldReportFileService:
             )
         return next(iter(options))
 
-    def _candidates(
+    def _items_from_classified(
         self,
         targets: FieldFileTargets,
         classified: ClassifiedReportRows,
         *,
-        display_out: Optional[Dict[str, str]],
-    ):
-        """对预分类后的待核对行按工序永久编号核对身份、复用轻读交付的旧空单号内容索引并解析资源。
+        preview: Optional[PreviewPresentation] = None,
+    ) -> PreparedReportItems:
+        """对预分类后的待核对行按工序永久编号核对身份、判定已有原单补齐或预配单号新增，并批量解析实际资源。
 
         每行的报工对象是它这道工序在当前正式计划里的在用任务；工序没有在用任务（已撤出、删除或结案退出）时留文件里的
-        任务编号，由台账核对按原报工补齐或按行拒绝新单。"""
-        matched: List[Tuple[Dict[str, Any], str, str, str]] = []
+        任务编号，由台账核对按原报工补齐或按行拒绝新单。
+        仅预检路径传入 ``PreviewPresentation`` 收集 Excel 行号与资源展示名；确认路径不传，保持零构造。"""
         persisted_by_number = classified.persisted_by_number
-        content_indexes: Dict[str, Mapping[Tuple[Any, ...], List[str]]] = {}
+        valid_matched: List[Tuple[Dict[str, Any], str, str, Dict[str, Any], str, Optional[str]]] = []
+        machine_terms: Set[str] = set()
+        operator_terms: Set[str] = set()
         for row, number in classified.active:
             try:
                 operation_ref = source_operation(row, targets.sources)
@@ -359,26 +332,40 @@ class FieldReportFileService:
                 row["result"] = "rejected"
                 row["errors"].append({"row": row["row"], "message": str(exc), "code": exc.code})
                 continue
-            task_ref = targets.current_tasks.get(operation_ref, row["values"]["task_ref"])
-            matched.append((row, task_ref, operation_ref, number))
-            if not number and operation_ref not in content_indexes:
-                by_content, generated_headers = targets.content_indexes[operation_ref]
-                content_indexes[operation_ref] = by_content
-                for report_no, header in generated_headers.items():
-                    persisted_by_number.setdefault(report_no, header)
-
-        valid_matched: List[Tuple[Dict[str, Any], str, str, Dict[str, Any], str, Optional[str]]] = []
-        machine_terms: Set[str] = set()
-        operator_terms: Set[str] = set()
-        for row, task_ref, operation_ref, number in matched:
-            supplement_ref: Optional[str] = None
-            if number:
+            existing = persisted_by_number.get(number)
+            if existing is not None:
                 try:
-                    supplement_ref = excel_supplement_target(persisted_by_number.get(number), operation_ref)
+                    supplement_ref = excel_supplement_target(existing, operation_ref)
                 except WorkbenchCommandRejected as exc:
                     row["result"] = "rejected"
                     row["errors"].append({"row": row["row"], "message": str(exc), "code": exc.code})
                     continue
+                if supplement_ref is None:
+                    row["result"] = "rejected"
+                    row["errors"].append(
+                        {
+                            "row": row["row"],
+                            "message": "这个报工单号已经属于另一道工序，不能改到当前工序。请保留模板里预填的报工单号。",
+                            "code": "constraint_conflict",
+                        }
+                    )
+                    continue
+            else:
+                if not is_valid_template_report_no(number, operation_ref):
+                    row["result"] = "rejected"
+                    row["errors"].append(
+                        {
+                            "row": row["row"],
+                            "message": (
+                                "这个报工单号不是当前工序的有效预留单号，可能被改写、多出空格或从其他工序复制。"
+                                "请保留模板里预填的报工单号，需要更多新报工行时请在下载模板时调大预留新行数。"
+                            ),
+                            "code": "invalid_input",
+                        }
+                    )
+                    continue
+                supplement_ref = None
+            task_ref = targets.current_tasks.get(operation_ref, row["values"]["task_ref"])
             value = row["values"]
             if value["machine_label"]:
                 machine_terms.add(value["machine_label"])
@@ -387,16 +374,20 @@ class FieldReportFileService:
             valid_matched.append((row, task_ref, operation_ref, value, number, supplement_ref))
 
         resources = (
-            self._resource_index(machine_terms, operator_terms, display_out=display_out)
+            self._resource_index(
+                machine_terms,
+                operator_terms,
+                display_out=None if preview is None else preview.resource_display,
+            )
             if (machine_terms or operator_terms)
             else None
         )
-        candidates = []
-        claimed_by_operation: Dict[str, Set[str]] = defaultdict(set)
-        blank_counts: Counter = Counter()
+        items: List[Dict[str, Any]] = []
+        supplement_targets: List[Optional[str]] = []
+        task_operation_refs: Dict[str, str] = {}
         for row, task_ref, operation_ref, value, number, supplement_ref in valid_matched:
             try:
-                payload = {key: value[key] for key in _FILLED_FIELDS if value[key] not in (None, "")}
+                payload: Dict[str, Any] = {key: value[key] for key in _FILLED_FIELDS if value[key] not in (None, "")}
                 for kind in ("machine", "operator"):
                     selected = self._resource(resources, kind, value[kind + "_label"])
                     if selected is not None:
@@ -405,86 +396,29 @@ class FieldReportFileService:
                 row["result"] = "rejected"
                 row["errors"].append({"row": row["row"], "message": str(exc), "code": exc.code})
                 continue
-            payload["source"] = "excel"
-            if number:
-                claimed_by_operation[operation_ref].add(number)
-                candidates.append((row, task_ref, operation_ref, payload, number, None, supplement_ref))
-            else:
-                content_key = new_report_key(payload)
-                blank_counts[(operation_ref, content_key)] += 1
-                candidates.append((row, task_ref, operation_ref, payload, None, content_key, None))
-        return (
-            candidates,
-            _content_numbers(blank_counts, claimed_by_operation, content_indexes),
-            persisted_by_number,
-        )
-
-    def _items_from_classified(
-        self,
-        targets: FieldFileTargets,
-        classified: ClassifiedReportRows,
-        *,
-        preview: Optional[PreviewPresentation] = None,
-    ) -> PreparedReportItems:
-        """两遍解析：先认下文件里显式填写的报工编号，再给空单号行按内容找回系统生成编号的旧导入报工。
-
-        早先的空单号导入只存了生成的编号，没存原文件；同工序里一条旧报工只能被一行空单号认回，
-        多行争同一条、一行对多条、或同内容旧报工只被认领了一部分，都要用户填原报工编号，不能悄悄合并。
-        仅预检路径传入 ``PreviewPresentation`` 收集 Excel 行号与资源展示名；确认路径不传，保持零构造。"""
-        candidates, resolved, persisted_by_number = self._candidates(
-            targets, classified, display_out=None if preview is None else preview.resource_display
-        )
-        items, supplement_targets, generated_report_nos = [], [], set()
-        task_operation_refs: Dict[str, str] = {}
-        for row, task_ref, operation_ref, payload, fixed_no, content_key, supplement_ref in candidates:
-            if fixed_no is None:
-                fixed_no = resolved[(operation_ref, content_key)]
-                if fixed_no == "new":
-                    fixed_no = _generated_blank_report_no(classified.source_ref, row["row"])
-                    generated_report_nos.add(fixed_no)
-                elif fixed_no is None:
-                    row["result"] = "rejected"
-                    row["errors"].append(
-                        {
-                            "row": row["row"],
-                            "message": "内容相同的导入报工无法唯一对应，请填写原报工单号。",
-                            "code": "invalid_input",
-                        }
-                    )
-                    continue
-                else:
-                    supplement_ref = persisted_by_number[fixed_no]["report_ref"]
-            payload["report_no"] = fixed_no
+            payload["report_no"] = number
             items.append({"action": "create", "ref": task_ref, "payload": payload})
             task_operation_refs[task_ref] = operation_ref
             if preview is not None:
                 preview.positions.append(row["row"])
                 row["result"] = "pending"
             supplement_targets.append(supplement_ref)
-        preloaded = PreloadedReportTargets(
-            by_number=persisted_by_number,
-            supplement_targets=tuple(supplement_targets),
-        )
         return PreparedReportItems(
             rows=classified.rows,
             items=items,
             task_operation_refs=task_operation_refs,
-            preloaded=preloaded,
-            generated_report_nos=generated_report_nos,
+            supplement_targets=tuple(supplement_targets),
         )
 
     def _read_batch(
-        self, ledger_scope, classified: ClassifiedReportRows, targets: FieldFileTargets, prepared: PreparedReportItems
+        self, ledger_scope: ExecutionLedgerReadScope, classified: ClassifiedReportRows, prepared: PreparedReportItems
     ) -> ReadReportFileBatch:
         return self.production.read_file_batch(
             ledger_scope,
             prepared.items,
             task_operation_refs=prepared.task_operation_refs,
-            preloaded_by_number=prepared.preloaded.by_number,
-            supplement_targets=prepared.preloaded.supplement_targets,
-            generated_report_nos=prepared.generated_report_nos,
+            supplement_targets=prepared.supplement_targets,
             parsed_times=classified.parsed_times,
-            before_projections=targets.before_projections,
         )
 
     def read_preview(
@@ -499,13 +433,13 @@ class FieldReportFileService:
         read = None
         if prepared.items and not any(row["errors"] for row in prepared.rows):
             try:
-                read = self._read_batch(ledger_scope, classified, targets, prepared)
+                read = self._read_batch(ledger_scope, classified, prepared)
             except WorkbenchCommandRejected as exc:
                 # 没有行号的是整批拒绝（如报工历史超过读取上限），原样作为这次请求的错误返回。
                 if exc.row_number is None:
                     raise
                 self._preview_error(exc, prepared.rows, presentation.positions)
-        return FilePreviewReads(classified, prepared, presentation, read)
+        return FilePreviewReads(prepared, presentation, read)
 
     def check_preview(self, reads: FilePreviewReads) -> Dict[str, Any]:
         """读快照结束后：状态模拟并构造行级写入差量与公开预检行。"""
@@ -544,7 +478,6 @@ class FieldReportFileService:
             "rows": public,
             "summary": summary,
             "can_confirm": not rejected and bool(reads.prepared.items),
-            "actual_source_ref": reads.classified.source_ref,
         }
 
     def read_confirm(
@@ -558,7 +491,7 @@ class FieldReportFileService:
         if any(row["errors"] for row in prepared.rows) or not prepared.items:
             raise WorkbenchCommandRejected("stale_write", _CONFIRM_STALE)
         with _row_rejections_stale():
-            return self._read_batch(ledger_scope, classified, targets, prepared)
+            return self._read_batch(ledger_scope, classified, prepared)
 
     def check_confirm(self, read: ReadReportFileBatch) -> PreparedReportBatch:
         """读快照结束后：状态模拟与整批核对，直接产出写入用的报工批，不构造差量摘要与公开预检行。"""
@@ -598,7 +531,7 @@ class FieldReportFileService:
         }
         if report is None:
             return {
-                "report_no": "BG-T-" + uuid.uuid4().hex,
+                "report_no": allocate_template_report_no(task["operation_ref"]),
                 "batch_id": task["batch_id"],
                 "operation_label": task["operation_label"],
                 "completed_quantity": None,

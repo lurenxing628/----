@@ -13,13 +13,11 @@ from typing import Any, Dict, Iterator, List, Optional
 from flask import Flask
 from flask.testing import FlaskClient
 
-from core.infrastructure.database import get_connection
 from core.infrastructure.logging import AppLogger
 from core.infrastructure.runtime_paths import resolve_runtime_paths
 from core.services.workbench.facts.system_journal import system_journal_directory
 from web.bootstrap import workbench_request_lifecycle as request_lifecycle_mod
 from web.bootstrap.factory import create_app_core
-from web.bootstrap.schedule_config import bootstrap_schedule_config
 from web.bootstrap.workbench_request_lifecycle_state import WorkbenchRequestLifecycle
 from web.runtime_host import (
     REQUEST_LIFECYCLE_EXTENSION,
@@ -175,12 +173,6 @@ def _rebind_shared_app(slot: _SharedAppSlot) -> None:
 
     _restore_base_extensions(slot)
     _rebind_gate(slot.gate, paths.database_path)
-
-    conn = get_connection(paths.database_path)
-    try:
-        bootstrap_schedule_config(conn, app.logger)
-    finally:
-        conn.close()
 
 
 def _release_shared_app(slot: _SharedAppSlot) -> bool:

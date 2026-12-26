@@ -11,11 +11,13 @@ import os
 import uuid
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Callable, ContextManager, Dict, List, Mapping, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, ContextManager, Dict, Mapping, Optional, TypeVar, Union
 
 if TYPE_CHECKING:
-    from core.services.workbench.facts.system_journal import MaintenanceReadiness
+    from core.services.workbench.facts.system_journal import SystemMaintenanceJournal
     from web.bootstrap.workbench_run_runtime import WorkbenchRunRuntime
+
+_T = TypeVar("_T")
 
 RUNTIME_HOST_EXTENSION = "aps.runtime_host"
 RESTORE_HOST_EXTENSION = "workbench_system_restore_host"
@@ -100,13 +102,16 @@ class SystemRestoreHost(ABC):
     def status(self) -> Dict[str, Any]: ...
 
     @abstractmethod
+    def static_status(self) -> Dict[str, Any]: ...
+
+    @abstractmethod
     def execute(self, service, *, guard, audit, job_ref=None): ...
 
     @abstractmethod
     def execute_file(self, service, *, action, guard, audit, job_ref=None, note=""): ...
 
     @abstractmethod
-    def capture_maintenance_records(self) -> Tuple[List[Dict[str, Any]], MaintenanceReadiness]: ...
+    def capture_maintenance_records(self, read: Callable[[SystemMaintenanceJournal], _T]) -> _T: ...
 
     @abstractmethod
     def stop_unconfirmed(self) -> None: ...

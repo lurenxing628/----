@@ -1,13 +1,14 @@
-import React, { createPortal } from './shared/runtime/react.js';
-import P from './ProcessContract.js';
 import APSProcessAPI from './ProcessAPI.js';
+import P from './ProcessContract.js';
+import { ProcessSourcePicker, supplierChoice } from './ProcessSourceEditor.jsx';
+import E from './ProcessStageEditor.jsx';
+import { Button, CommandAction, FieldCell, Modal, useFormErrorReveal, useRevealSignal } from './ResourceControls.jsx';
+import { Feedback } from './ResourceForms.jsx';
+import C from './resource-contract.js';
+import { failure, parseDecimalText, reconcileNotice, sameNumText, sameRefSet } from './shared/contract/kit.js';
+import React, { createPortal } from './shared/runtime/react.js';
 import { rejectSent } from './shared/session/command-session.js';
 import { usePublishedPreview } from './shared/session/preview-session.js';
-import E from './ProcessStageEditor.jsx';
-import { Button, CommandAction, FieldCell, Modal } from './ResourceControls.jsx';
-import { Feedback } from './ResourceForms.jsx';
-import { ProcessSourcePicker, supplierChoice } from './ProcessSourceEditor.jsx';
-import { failure, parseDecimalText, sameNumText, sameRefSet, reconcileNotice } from './shared/contract/kit.js';
 
 const build = () => ({ groups: [], discard_group_refs: [] });
 function sameGroupDraft(a, b) {
@@ -110,10 +111,10 @@ function reconcile(draft, before, after, original) {
 // 提交的 groups 与草稿同序：第 i 段的整段周期报 groups.<i>.total_days（后端预检与提交同一口径）。
 const totalPath = (index) => 'groups.' + index + '.total_days';
 function input(draft) {
-  const message = '每组请选择连续外协工序、供应商，并填写合并周期。';
+  const message = '每组请选择至少 2 道连续外协工序、供应商，并填写合并周期。';
   return {
     groups: draft.groups.map((row, index) => {
-      if (!row.operation_refs.length || !row.supplier_ref) throw failure(message);
+      if (row.operation_refs.length < 2 || !row.supplier_ref) throw failure(message);
       // 整段周期提交前只确认能解析成十进制有限数；取值范围由后端校验。
       const parsed = parseDecimalText(row.total_days);
       if (parsed === null) throw failure(message, { fields: [{ path: totalPath(index), message }] });
@@ -155,7 +156,11 @@ function ProcessGroupEditor({
     [picker, setPicker] = React.useState(null),
     [discard, setDiscard] = React.useState(false);
   const serial = React.useRef(0),
-    reviewRoot = React.useRef(null);
+    reviewRoot = React.useRef(null),
+    bodyRef = React.useRef(null),
+    commandFeedbackRef = React.useRef(null),
+    stageErrorRef = React.useRef(null),
+    locate = useRevealSignal();
   // 确认保存送出的是这份预检签出的写票；确认被拒或重检被服务端明确拒绝即撤下（规则见 preview-session.js）。
   const previewSession = usePublishedPreview({
     intent: command,
@@ -170,6 +175,34 @@ function ProcessGroupEditor({
   const current = draft.groups.find((row) => row.key === editing);
   // 本页预检的错误优先；否则是上次确认保存被拒的错误。
   const shownError = model.error || command.error;
+  const fieldErrors = C.fieldErrors(shownError);
+  const isSupplierQualificationError =
+    Boolean(shownError) &&
+    (shownError.code === 'supplier_unavailable' || shownError.code === 'supplier_capability_mismatch');
+  const memberErrorKeys = isSupplierQualificationError
+    ? ['external_group_ref']
+    : ['external_group_ref', 'supplier_ref'];
+  function groupErrorFields(row, index) {
+    if (!fieldErrors.length) return [];
+    const paths = new Set([totalPath(index)]);
+    row.operation_refs.forEach((ref) => {
+      paths.add('operations.' + ref + '.external_group_ref');
+      paths.add('operations.' + ref + '.supplier_ref');
+    });
+    return fieldErrors.filter((field) => paths.has(field.path));
+  }
+  const currentIndex = current ? draft.groups.indexOf(current) : -1;
+  const currentErrors = current ? groupErrorFields(current, currentIndex) : [];
+  const currentErrorPaths = new Set(currentErrors.map((field) => field.path));
+  const currentSupplierField = isSupplierQualificationError
+    ? currentErrors.find((field) => field.path.endsWith('.supplier_ref')) || null
+    : null;
+  const errorTarget = current
+    ? E.errorPage({ fields: currentErrors }, operations, paging.page.size, memberErrorKeys)
+    : null;
+  useFormErrorReveal({ error: model.error, scopeRef: bodyRef, feedbackRef: stageErrorRef, active: !picker });
+  useFormErrorReveal({ error: command.error, scopeRef: bodyRef, feedbackRef: commandFeedbackRef, active: !picker });
+  useFormErrorReveal({ error: locate.signal, scopeRef: bodyRef, feedbackRef: stageErrorRef, active: !picker });
   const validPreview =
     !retired &&
     !model.loadFailed &&
@@ -243,7 +276,25 @@ function ProcessGroupEditor({
   function patch(values) {
     edit((old) => ({ ...old, groups: old.groups.map((row) => (row.key === editing ? { ...row, ...values } : row)) }));
   }
+  function openDraftGroup(row, index) {
+    setEditing(row.key);
+    const targetField = groupErrorFields(row, index)[0];
+    if (!targetField) return;
+    const memberTarget = E.errorPage({ fields: [targetField] }, operations, paging.page.size, memberErrorKeys);
+    if (memberTarget) {
+      paging.setQuery('');
+      paging.setNumber(memberTarget.page);
+    }
+    locate.trigger({ fields: [targetField] });
+  }
   function start(group) {
+    if (group) {
+      const existingIndex = draft.groups.findIndex((item) => item.key === group.ref);
+      if (existingIndex >= 0) {
+        openDraftGroup(draft.groups[existingIndex], existingIndex);
+        return;
+      }
+    }
     const row = group
       ? {
           key: group.ref,
@@ -261,12 +312,11 @@ function ProcessGroupEditor({
           supplier_label: null,
           total_days: '',
         };
-    if (!draft.groups.some((item) => item.key === row.key))
-      edit((old) => ({
-        ...old,
-        groups: old.groups.concat(row),
-        discard_group_refs: old.discard_group_refs.filter((ref) => ref !== row.ref),
-      }));
+    edit((old) => ({
+      ...old,
+      groups: old.groups.concat(row),
+      discard_group_refs: old.discard_group_refs.filter((ref) => ref !== row.ref),
+    }));
     setEditing(row.key);
   }
   function remove(row) {
@@ -411,9 +461,10 @@ function ProcessGroupEditor({
           </>
         }
       >
-        <div className="modal-b scroll">
+        <div className="modal-b scroll" ref={bodyRef}>
           <p>
-            一组表示一次送出、一次回厂。只选路线中连续且属于同一家供应商的外协工序；两次送出请分别建组。合并周期只计算一次，保存后系统会自动更新工时资料状态。
+            一组表示一次送出、一次回厂。请选择路线中至少 2
+            道连续且属于同一家供应商的外协工序；两次送出请分别建组。合并周期只计算一次，保存后系统会自动更新工时资料状态。
           </p>
           <p className="muted">
             拆分时先缩小原组的工序范围，再新增另一组；解除后各工序恢复原逐序周期，原来未填写的请补齐。未编辑的组及历史记录保留。
@@ -466,33 +517,27 @@ function ProcessGroupEditor({
             <section>
               <h3>本次新增 / 修改</h3>
               {draft.groups.map((row, index) => {
-                const summary = (
-                  <span>
-                    {row.ref ? '修改' : '新增'}外协组 · 工序{' '}
-                    {membersByKey
-                      .get(row.key)
-                      .map((op) => op.sequence)
-                      .join('、') || '待选择'}{' '}
-                    · {row.supplier_label || '待选供应商'} · {row.total_days || '待填'} 天
-                  </span>
-                );
-                // 正在编辑的组由“合并周期”输入框认领周期错误，其余组在这一行认领。
+                const ownedField = row.key === editing ? null : groupErrorFields(row, index)[0] || null;
+                // 正在编辑的组由下方对应可操作控件认领错误，其余组由本行「编辑」按钮认领，保证每条路径唯一归属。
                 return (
                   <div className="toolbar" key={row.key}>
-                    {row.key === editing ? (
-                      summary
-                    ) : (
-                      <FieldCell path={totalPath(index)} error={shownError}>
-                        {summary}
-                      </FieldCell>
-                    )}
-                    <Button
-                      disabled={editLocked}
-                      aria-label={'编辑本次第 ' + (index + 1) + ' 组'}
-                      onClick={() => setEditing(row.key)}
-                    >
-                      编辑
-                    </Button>
+                    <span>
+                      {row.ref ? '修改' : '新增'}外协组 · 工序{' '}
+                      {membersByKey
+                        .get(row.key)
+                        .map((op) => op.sequence)
+                        .join('、') || '待选择'}{' '}
+                      · {row.supplier_label || '待选供应商'} · {row.total_days || '待填'} 天
+                    </span>
+                    <FieldCell path={ownedField ? ownedField.path : ''} error={ownedField ? shownError : null}>
+                      <Button
+                        disabled={editLocked}
+                        aria-label={'编辑本次第 ' + (index + 1) + ' 组'}
+                        onClick={() => openDraftGroup(row, index)}
+                      >
+                        编辑
+                      </Button>
+                    </FieldCell>
                     <Button disabled={editLocked} onClick={() => remove(row)}>
                       撤销本次编辑
                     </Button>
@@ -524,13 +569,21 @@ function ProcessGroupEditor({
                         !removedRefs.has(row.external_group_ref);
                       const checked = current.operation_refs.includes(row.ref);
                       const unavailable = row.source !== 'external' || elsewhere || !!occupied;
-                      // 成员不连续、与别组重叠报在 external_group_ref（勾选框），供应商不合适报在 supplier_ref（归属 / 供应商）。
+                      const checkboxErrorPath = checked
+                        ? currentErrorPaths.has('operations.' + row.ref + '.external_group_ref')
+                          ? 'operations.' + row.ref + '.external_group_ref'
+                          : !isSupplierQualificationError &&
+                              currentErrorPaths.has('operations.' + row.ref + '.supplier_ref')
+                            ? 'operations.' + row.ref + '.supplier_ref'
+                            : null
+                        : null;
+                      // 成员不连续、重叠或原供应商不一致报在成员勾选框（整组选商资格错误由下方「选择整组供应商」按钮认领）。
                       // 本地已勾选但已失效的工序保持可取消勾选，避免死锁。
                       return (
                         <tr key={row.ref} data-selected={checked}>
                           <td>
                             <label>
-                              <FieldCell path={'operations.' + row.ref + '.external_group_ref'} error={shownError}>
+                              <FieldCell path={checkboxErrorPath || ''} error={checkboxErrorPath ? shownError : null}>
                                 <input
                                   type="checkbox"
                                   aria-label={'外协组包含工序 ' + row.sequence}
@@ -562,12 +615,10 @@ function ProcessGroupEditor({
                             {row.sequence} · {row.label}
                           </td>
                           <td>
-                            <FieldCell path={'operations.' + row.ref + '.supplier_ref'} error={shownError}>
-                              <span>
-                                {P.sourceLabel(row.source)} ·{' '}
-                                {row.source === 'internal' ? '不适用供应商' : row.supplier_label || '未选供应商'}
-                              </span>
-                            </FieldCell>
+                            <span>
+                              {P.sourceLabel(row.source)} ·{' '}
+                              {row.source === 'internal' ? '不适用供应商' : row.supplier_label || '未选供应商'}
+                            </span>
                           </td>
                         </tr>
                       );
@@ -578,25 +629,31 @@ function ProcessGroupEditor({
               <E.Pager paging={paging} disabled={blocked || checking} />
               <div className="toolbar">
                 <span>供应商：{current.supplier_label || '未选择'}</span>
-                <Button
-                  icon="search"
-                  disabled={editLocked || !currentMembers.length}
-                  onClick={() => {
-                    setPicker({
-                      kind: 'supplier',
-                      sequence: currentMembers[0].sequence,
-                      choice: supplierChoice(currentMembers, entity.supplier_candidates, {
-                        start_sequence: currentMembers[0].sequence,
-                        end_sequence: currentMembers[currentMembers.length - 1].sequence,
-                      }),
-                    });
-                  }}
+                <FieldCell
+                  path={currentSupplierField ? currentSupplierField.path : ''}
+                  error={currentSupplierField ? shownError : null}
                 >
-                  选择整组供应商
-                </Button>
+                  <Button
+                    icon="search"
+                    disabled={editLocked || currentMembers.length < 2}
+                    reason={currentMembers.length < 2 ? '请至少选择 2 道连续外协工序。' : ''}
+                    onClick={() => {
+                      setPicker({
+                        kind: 'supplier',
+                        sequence: currentMembers[0].sequence,
+                        choice: supplierChoice(currentMembers, entity.supplier_candidates, {
+                          start_sequence: currentMembers[0].sequence,
+                          end_sequence: currentMembers[currentMembers.length - 1].sequence,
+                        }),
+                      });
+                    }}
+                  >
+                    选择整组供应商
+                  </Button>
+                </FieldCell>
                 <label>
                   合并周期（天）
-                  <FieldCell path={totalPath(draft.groups.indexOf(current))} error={shownError}>
+                  <FieldCell path={totalPath(currentIndex)} error={shownError}>
                     <input
                       className="wt-in"
                       type="number"
@@ -617,8 +674,17 @@ function ProcessGroupEditor({
               最新资料中有外协组或工序已失效。继续编辑后会移除失效组的草稿和失效工序选择，保留仍有效的组草稿。
             </p>
           )}
-          <Feedback command={command} />
-          <E.Feedback model={feedbackModel} disabled={blocked || checking} />
+          <div ref={commandFeedbackRef}>
+            <Feedback command={command} />
+          </div>
+          <E.Feedback
+            model={feedbackModel}
+            disabled={blocked || checking}
+            paging={paging}
+            target={errorTarget}
+            locate={locate}
+            errorRef={stageErrorRef}
+          />
           {validPreview && (
             <section role="status" ref={reviewRoot} tabIndex={-1}>
               <h3>保存前核对</h3>

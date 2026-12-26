@@ -299,8 +299,8 @@ func preferBlock(cur slot.Slot, curKind blockKind, s slot.Slot, kind blockKind) 
 	return cur, curKind
 }
 
-// boundViolation 是区间 [startUs, endUs) 对排产半开窗口与本卡固定后道闭截止的越界：完工晚于截止先记固定后道截止；否则开工不早于窗
-// 口止点或完工晚于窗口止点记越出窗口。
+// boundViolation 是区间 [startUs, endUs) 对排产半开窗口与本卡硬闭截止（可移动合并外协组已归并为全组最早闭截止）的越界：
+// 完工晚于截止先记固定后道截止；否则开工不早于窗口止点或完工晚于窗口止点记越出窗口。
 func (d *decoder) boundViolation(op uint32, startUs, endUs int64) (wire.SolveFailCode, bool) {
 	windowEndUs := d.c.Request().WindowEndExclUs
 	finishByUs, hasFinishBy := d.c.FinishBy(int(op))

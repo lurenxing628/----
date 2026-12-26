@@ -6,6 +6,7 @@ import re
 from collections import Counter
 from typing import Any, Dict, List, NoReturn, Tuple, TypedDict
 
+from core.models.enums import PYTHON38_ISSPACE_CODEPOINTS
 from core.models.process_route_text import (
     MAX_ROUTE_TEXT_BYTES,
     MISSING_START_SEQ_ERROR,
@@ -23,6 +24,9 @@ from core.shared.strict_parse import JS_SAFE_INT_MAX
 # PartOperations.seq is an exact JSON-safe positive integer (1..JS_SAFE_INT_MAX).
 MAX_ROUTE_SEQUENCE = JS_SAFE_INT_MAX
 _EMPTY_ROUTE_MESSAGE = "这条工艺路线里没有可检查的工序。请先填写工序。"
+_COMPACT_DIGIT_GAP = re.compile(
+    r"(?<=\d)[" + re.escape("".join(chr(cp) for cp in PYTHON38_ISSPACE_CODEPOINTS)) + r"\-—–→>＞]+(?=\d)"
+)
 
 
 def route_diagnostic(code, message, *, severity="error", sequence=None):
@@ -114,24 +118,36 @@ def _explicit_rows(explicit: List[Tuple[str, str]], diagnostics: List[Dict[str, 
     return result
 
 
-def _segment_diagnostics(segment: str, normalized: str, tail, diagnostics: List[Dict[str, Any]]) -> None:
+def _segment_diagnostics(
+    normalized: str,
+    tail,
+    sequences: List[int],
+    diagnostics: List[Dict[str, Any]],
+    *,
+    is_route_tail: bool,
+) -> None:
     if re.match(r"^\d", normalized) is None:
         diagnostics.append(route_diagnostic("missing_sequence", MISSING_START_SEQ_ERROR))
     if tail is not None:
-        diagnostics.append(
-            route_diagnostic(
-                "missing_operation_name",
-                missing_tail_op_error(tail.group(1)),
-                sequence=route_sequence(tail.group(1)),
-            )
+        raw_seq = tail.group(1)
+        seq = route_sequence(raw_seq)
+        message = (
+            missing_tail_op_error(raw_seq)
+            if is_route_tail
+            else (f"工序{seq}缺少工种名称。" if seq is not None else f"工序{raw_seq}缺少工种名称。")
         )
-    if _segment_ambiguities(segment):
-        diagnostics.append(
-            route_diagnostic(
-                "ambiguous_route_format",
-                "工艺路线里有符号、小数、指数或空格，拼不出明确的工序。请改用逐行填工序号和工种名。",
+        diagnostics.append(route_diagnostic("missing_operation_name", message, sequence=seq))
+        if seq is None:
+            diagnostics.append(
+                route_diagnostic(
+                    "invalid_sequence",
+                    "最后一道工序号必须是正整数，而且不能超出可用范围。"
+                    if is_route_tail
+                    else "工序号必须是正整数，而且不能超出可用范围。",
+                )
             )
-        )
+        else:
+            sequences.append(seq)
 
 
 def _append_compact_tokens(
@@ -149,35 +165,42 @@ def _append_compact_tokens(
             operations.append((sequence, name.strip()))
 
 
-def _append_compact_tail(tail, sequences: List[int], diagnostics: List[Dict[str, Any]]) -> None:
-    if tail is None:
-        return
-    sequence = route_sequence(tail.group(1))
-    if sequence is None:
-        diagnostics.append(route_diagnostic("invalid_sequence", "最后一道工序号必须是正整数，而且不能超出可用范围。"))
-    else:
-        sequences.append(sequence)
-
-
 def _compact_rows(raw: str, diagnostics: List[Dict[str, Any]]) -> List[Tuple[int, str]]:
     operations: List[Tuple[int, str]] = []
     sequences: List[int] = []
     input_count = 0
-    # Hard boundaries must survive until each fragment's missing prefix/tail is diagnosed.
+    # Hard boundaries and digit-to-digit separator gaps must survive until each fragment's missing prefix/tail is diagnosed.
+    segment_fragments: List[Tuple[str, List[str]]] = []
     for segment in re.split(r"[,，、;；\r\n]", raw):
-        normalized = preprocess_route_string(segment)
-        if not normalized:
-            continue
-        # Bound digit runs before the formal regexes; an invalid huge token becomes
-        # a diagnosed invalid zero, never an expensive regex/int conversion.
-        normalized = re.sub(r"\d{20,}", lambda match: str(route_sequence(match.group()) or 0), normalized)
-        tokens = route_tokens(normalized)
-        tail = re.search(r"(\d+)$", normalized)
-        input_count += max(1, len(tokens) + bool(tail))
-        check_route_capacity(input_count)
-        _segment_diagnostics(segment, normalized, tail, diagnostics)
-        _append_compact_tokens(tokens, operations, sequences, diagnostics)
-        _append_compact_tail(tail, sequences, diagnostics)
+        fragments = [
+            normalized
+            for part in _COMPACT_DIGIT_GAP.split(segment)
+            for normalized in (preprocess_route_string(part),)
+            if normalized
+        ]
+        if fragments:
+            segment_fragments.append((segment, fragments))
+    last_segment = len(segment_fragments) - 1
+    for seg_index, (segment, fragments) in enumerate(segment_fragments):
+        last_fragment = len(fragments) - 1
+        for frag_index, normalized in enumerate(fragments):
+            # Bound digit runs before the formal regexes; an invalid huge token becomes
+            # a diagnosed invalid zero, never an expensive regex/int conversion.
+            normalized = re.sub(r"\d{20,}", lambda match: str(route_sequence(match.group()) or 0), normalized)
+            tokens = route_tokens(normalized)
+            tail = re.search(r"(\d+)$", normalized)
+            input_count += max(1, len(tokens) + bool(tail))
+            check_route_capacity(input_count)
+            is_route_tail = seg_index == last_segment and frag_index == last_fragment
+            _segment_diagnostics(normalized, tail, sequences, diagnostics, is_route_tail=is_route_tail)
+            _append_compact_tokens(tokens, operations, sequences, diagnostics)
+        if _segment_ambiguities(segment):
+            diagnostics.append(
+                route_diagnostic(
+                    "ambiguous_route_format",
+                    "工艺路线里有符号、小数、指数或空格，拼不出明确的工序。请改用逐行填工序号和工种名。",
+                )
+            )
     append_duplicate_diagnostics(sequences, diagnostics)
     return operations
 

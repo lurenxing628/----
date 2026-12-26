@@ -9,13 +9,20 @@ from dataclasses import dataclass
 from typing import Dict, Mapping, Optional, Sequence, Tuple
 
 from core.models.enums import SkillLevel, YesNo
-from core.models.operator_machine import OperatorMachine
 
 LinkKey = Tuple[str, str]
 #: 一条关系自己的两个属性：技能等级和是否主操。主操是每条关系的属性，一个人可以有多台主操设备。
 LINK_FIELDS = ("skill_level", "is_primary")
 #: 新关系没指定的属性取这里。
 NEW_LINK = {"skill_level": SkillLevel.NORMAL.value, "is_primary": YesNo.NO.value}
+
+
+@dataclass
+class OperatorMachine:
+    operator_id: str
+    machine_id: str
+    skill_level: str  # beginner/normal/expert
+    is_primary: str  # yes/no（预留）
 
 
 @dataclass(frozen=True)

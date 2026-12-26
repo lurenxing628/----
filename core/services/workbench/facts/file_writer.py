@@ -1,8 +1,5 @@
 """One-pass offline downloads; identifiers and formula-like text stay text."""
 
-import codecs
-import csv
-from tempfile import SpooledTemporaryFile
 from typing import Optional, overload
 
 from core.models.enums import OP_TYPE_CATEGORY_LABELS
@@ -34,7 +31,7 @@ from core.shared.strict_parse import (
     is_exact_finite_number,
 )
 
-from .bounded_export_stream import save_workbook_bytes
+from .bounded_export_stream import save_workbook_bytes, spooled_csv_bytes_with_count
 from .file_codec import CLEAR_TOKEN, file_error, needs_clear_escape
 from .file_lists import encode_code_list
 from .process_file_xml import preserve_carriage_returns
@@ -137,18 +134,14 @@ def write_resource_file(kind, rows, fmt, *, template=False, category=None):
 def _csv(kind, rows, filename, descriptor):
     columns = descriptor["columns"]
     fields = [item["key"] for item in columns]
-    count = 0
-    with SpooledTemporaryFile(max_size=4 * 1024 * 1024, mode="w+b") as buffer:
-        text = codecs.getwriter("utf-8-sig")(buffer)
-        writer = csv.writer(text, lineterminator="\r\n")
-        writer.writerow([item["label"] for item in columns])
-        for count, row in enumerate(rows, 1):
-            writer.writerow(
-                [_csv_text(export_cell_value(row[field], field, count + 1, "csv", kind)) for field in fields]
-            )
-        text.flush()
-        buffer.seek(0)
-        return FileDownload(filename + ".csv", "text/csv; charset=utf-8", buffer.read(), count)
+    content, count = spooled_csv_bytes_with_count(
+        [item["label"] for item in columns],
+        (
+            [_csv_text(export_cell_value(row[field], field, row_no, "csv", kind)) for field in fields]
+            for row_no, row in enumerate(rows, 2)
+        ),
+    )
+    return FileDownload(filename + ".csv", "text/csv; charset=utf-8", content, count)
 
 
 def _headers(ws, template, descriptor):
@@ -186,7 +179,7 @@ def write_template_xlsx(rows, filename, template, descriptor, *, cell_value, min
                 cells.append(mark_xlsx_text_cell(WriteOnlyCell(ws, value=value), value))
             ws.append(cells)
         filter_export_rows(ws, len(fields), count)
-        add_enum_dropdowns(ws, descriptor, count, write_only=True)
+        add_enum_dropdowns(ws, descriptor, count)
         preserve_carriage_returns(ws)
         append_instruction_sheet(wb, descriptor)
         return FileDownload(

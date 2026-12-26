@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import os
-from io import BytesIO
 from typing import Any, Iterable, Iterator
-from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.shared.strict_parse import ILLEGAL_XML_CHARS_RE
@@ -29,10 +27,6 @@ def filter_export_rows(sheet, columns: int, rows: int) -> None:
     sheet.auto_filter.ref = f"A1:{get_column_letter(columns)}{rows + 1}"
 
 
-def _is_xlsx_text_part(filename: str) -> bool:
-    return filename == "xl/sharedStrings.xml" or (filename.startswith("xl/worksheets/") and filename.endswith(".xml"))
-
-
 def escaped_worksheet_blocks(blocks: Iterable[bytes]) -> Iterator[bytes]:
     """Undo et_xmlfile's Windows text-mode newline expansion before escaping cell CRs."""
     from et_xmlfile import xmlfile
@@ -51,29 +45,6 @@ def escaped_worksheet_blocks(blocks: Iterable[bytes]) -> Iterator[bytes]:
         yield block.replace(b"\r", b"&#13;")
     if pending:
         yield b"&#13;"
-
-
-def preserve_xlsx_archive_carriage_returns(xlsx_bytes: bytes) -> bytes:
-    """将普通 Workbook() 打包出的 XML 单元格裸 CR 替换为 &#13;，回读不被 XML 解析器归一为 LF。"""
-    with ZipFile(BytesIO(xlsx_bytes), "r") as source:
-        infos = source.infolist()
-        patched = {}
-        for item in infos:
-            if _is_xlsx_text_part(item.filename):
-                raw = source.read(item.filename)
-                if b"\r" in raw:
-                    patched[item.filename] = b"".join(escaped_worksheet_blocks((raw,)))
-        if not patched:
-            return xlsx_bytes
-        output = BytesIO()
-        with ZipFile(output, "w", ZIP_DEFLATED) as target:
-            for item in infos:
-                data = patched[item.filename] if item.filename in patched else source.read(item.filename)
-                info = ZipInfo(filename=item.filename, date_time=item.date_time)
-                info.compress_type = item.compress_type
-                info.external_attr = item.external_attr
-                target.writestr(info, data)
-        return output.getvalue()
 
 
 def has_invalid_xlsx_text(value: Any) -> bool:

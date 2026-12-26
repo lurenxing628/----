@@ -24,10 +24,7 @@ _DETAIL_VALUE_LABELS = {"skill_level": SKILL_LEVEL_LABELS, "is_primary": YES_NO_
 
 def resource_export_state(facts: ResourceTableFacts, kind, code):
     """Use captured file fields without loading write-conflict dependencies."""
-    raw = facts.raw_record(kind, code)
-    if kind == "supplier":
-        return _supplier_export_state(facts, code, raw)
-    state = {"record": raw}
+    state = {"record": facts.raw_record(kind, code)}
     if kind == "op_type":
         state["profile"] = facts.raw_lookup("policies", "op_type_id").get(code)
     elif kind == "machine":
@@ -39,16 +36,9 @@ def resource_export_state(facts: ResourceTableFacts, kind, code):
         state["profile"] = profile
         state["skills"] = facts.grouped("skills", "operator_id")[code]
         state["shift_profile_code"] = profile["shift_profile_id"] if profile else None
+    elif kind == "supplier":
+        state["op_type_codes"] = facts.supplier_types(code)
     return state
-
-
-def _supplier_export_state(facts: ResourceTableFacts, code, raw):
-    supplier = dict(
-        raw,
-        profile=facts.raw_lookup("supplier_profiles", "supplier_id").get(code),
-        op_type_codes=facts.supplier_types(code),
-    )
-    return {"supplier": supplier}
 
 
 def _authorization(row):
@@ -62,24 +52,23 @@ def _authorization(row):
 
 
 def flat_resource(kind, identity, state, authorizations):
-    raw = state["supplier"] if kind == "supplier" else state["record"]
+    raw = state["record"]
     result = {key: raw.get(key) for key in file_columns(kind)}
     result.update({key: local_created_at(result[key]) for key in _STORED_TIMES if key in result})
     result.update(business_code=identity.entity_key, label=raw["name"])
     if kind == "op_type":
         result["default_merge_mode"] = state["profile"]["default_merge_mode"] if state["profile"] else None
     else:
-        profile = raw["profile"] if kind == "supplier" else state.get("profile")
+        profile = raw if kind == "supplier" else state.get("profile")
         result["status"] = public_resource_status(kind, raw["status"], profile)
     if kind in ("machine", "operator"):
-        result["team_code"] = raw["team_id"]
         result["machine_authorizations"] = [_authorization(row) for row in authorizations]
     if kind == "machine":
         result.update(group_code=state["group_code"], op_type_codes=state["op_type_codes"])
     if kind == "operator":
         result.update(_operator_fields(state))
     if kind == "supplier":
-        result.update(_supplier_fields(raw))
+        result.update(default_days=us_to_days(raw["default_ext_us"]), op_type_codes=state["op_type_codes"])
     return result
 
 
@@ -101,14 +90,6 @@ def _operator_fields(state):
             }
             for row in state["skills"]
         ],
-    }
-
-
-def _supplier_fields(raw):
-    return {
-        "default_days": us_to_days(raw["default_ext_us"]),
-        "op_type_codes": raw["op_type_codes"],
-        "inactive_reason": raw["profile"]["inactive_reason"] if raw["profile"] else None,
     }
 
 

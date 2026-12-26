@@ -1,29 +1,34 @@
 """Bytes-only first-sheet XLSX read through the shared cell-value source, and typed output text."""
 
-from io import BytesIO
-from typing import cast
-
 from core.errors import ValidationError
 from core.models.workbench_batch_file import (
+    CLEARABLE_HEADERS,
     CODE_HEADERS,
     EFFECTIVE_READY_HEADER,
     FILE_HEADERS,
     HEADERS,
-    MAX_BYTES,
     MAX_ROWS,
     READONLY_HEADERS,
     STATUS_HEADER,
     table_descriptor,
 )
 from core.models.workbench_table_descriptor import cell_notes, extra_sheet_notice
-from core.services.common.excel_instruction_sheet import add_enum_dropdowns, append_instruction_sheet
+from core.services.common.excel_instruction_sheet import (
+    add_enum_dropdowns,
+    append_instruction_sheet,
+    close_write_only_sheets,
+)
 from core.services.common.excel_templates import (
+    configure_export_sheet,
+    filter_export_rows,
     has_invalid_xlsx_text,
     mark_xlsx_text_cell,
-    preserve_xlsx_archive_carriage_returns,
 )
+from core.services.workbench.facts.bounded_export_stream import save_workbook_bytes
+from core.services.workbench.facts.file_codec import decode_clear_or_text
 from core.services.workbench.facts.file_headers import match_headers
 from core.services.workbench.facts.file_source import FileReadMessages, code_text, has_extra_columns, source_rows
+from core.services.workbench.facts.process_file_xml import preserve_carriage_returns
 
 # 列宽按列名：编号类三列放宽，备注最宽，其余一样宽。
 _COLUMN_WIDTHS = {"批次号": 22, "计划号": 22, "图号": 22, "备注": 36}
@@ -46,8 +51,8 @@ def _file_error(message, row=1, field="file"):
 
 
 def read_batch_file(content):
-    if not isinstance(content, bytes) or not content or len(content) > MAX_BYTES:
-        raise ValidationError("请选择不超过10MB的有效批次XLSX文件。", field="file")
+    if not content:
+        raise ValidationError("请选择有效的批次XLSX文件。", field="file")
     state = {"sheets": 1}
     source = source_rows(content, "xlsx", state, error=_file_error, messages=_READ_MESSAGES)
     try:
@@ -58,7 +63,7 @@ def read_batch_file(content):
         reference_columns = [col for col in headers if col in READONLY_HEADERS]
         rows = []
         for line, values, cell_errors in source:
-            if not cell_errors and all(v is None for v in values):
+            if not cell_errors and all(v is None or v == "" for v in values):
                 continue
             if len(rows) == MAX_ROWS:
                 raise ValidationError("一次最多导入 5000 行，请拆成多个文件分批上传。", field="file")
@@ -98,59 +103,72 @@ def _read_data_row(line, values, cell_errors, headers):
         errors.append("数据行里有表头之外的多余列。")
     parsed = {}
     for index, key in enumerate(headers):
-        if key not in HEADERS:
+        if key not in HEADERS or index in cell_errors:
             continue
         value = values[index] if index < len(values) else None
-        if key in CODE_HEADERS and value is not None and index not in cell_errors:
-            # 编号格只认出两件事：真正的空格子（别的工具存下的空文字也是空格子）记 None，不是文字或整数的格子报格错误；
-            # 只填空白、首尾空白交给预检按批次号、计划号、图号各自的规则判断。
+        if value is None or value == "":
+            continue
+        if key in CODE_HEADERS:
             try:
-                text = code_text(value, key)
+                value = code_text(value, key)
             except ValidationError as exc:
                 errors.append(f"“{key}”不合法：{exc.message}")
-                value = None
-            else:
-                value = None if text == "" else text
+                continue
+        if type(value) is str:
+            try:
+                value = decode_clear_or_text(
+                    value,
+                    key,
+                    "xlsx",
+                    label=key,
+                    clearable=key in CLEARABLE_HEADERS,
+                    reject_whitespace=True,
+                )
+            except ValidationError as exc:
+                errors.append(f"“{key}”：{exc.message}")
+                continue
+        # 省略键表示真空格（更新保原值、新建走默认）；键存在且值为 None 唯一表示可清空列填了“清除”。
         parsed[key] = value
     return {"row": line, "values": parsed, "errors": errors}
 
 
 def write_batch_file(rows):
     import openpyxl
+    from openpyxl.cell import WriteOnlyCell
     from openpyxl.comments import Comment
     from openpyxl.styles import Font
-    from openpyxl.utils import get_column_letter
-    from openpyxl.worksheet.worksheet import Worksheet
 
     # 导出行数由导出预检在签票时按 MAX_ROWS 把关（web/routes/workbench/batch_files.py），票里的范围写成文件前不再数。
     descriptor = table_descriptor()
     notes = cell_notes(descriptor)
-    workbook = openpyxl.Workbook()
-    sheet = cast(Worksheet, workbook.worksheets[0])
-    sheet.title = descriptor["sheet_name"]
-    sheet.freeze_panes = "A2"
-    headers = FILE_HEADERS
-    for index, header in enumerate(headers, 1):
-        cell = sheet.cell(1, index, header)
-        mark_xlsx_text_cell(cell, header)
-        cell.font = Font(bold=True)
-        if index <= len(notes):
-            cell.comment = Comment(notes[index - 1], "APS")
-        sheet.column_dimensions[get_column_letter(index)].width = _COLUMN_WIDTHS.get(header, 16)
-    for number, row in enumerate(rows, 2):
-        for index, value in enumerate(row, 1):
-            if has_invalid_xlsx_text(value):
-                raise ValidationError(
-                    "这段文字里有 Excel 放不了的字符，或者太长；系统没有删除或截断内容。", field="file"
-                )
-            cell = sheet.cell(number, index, value)
-            mark_xlsx_text_cell(cell, value)
-    sheet.auto_filter.ref = "A1:" + get_column_letter(len(headers)) + str(max(1, len(rows) + 1))
-    add_enum_dropdowns(sheet, descriptor, len(rows), write_only=False)
-    append_instruction_sheet(workbook, descriptor)
+    workbook = openpyxl.Workbook(write_only=True)
+    sheet = workbook.create_sheet(descriptor["sheet_name"])
+    count = 0
     try:
-        buffer = BytesIO()
-        workbook.save(buffer)
-        return preserve_xlsx_archive_carriage_returns(buffer.getvalue())
+        configure_export_sheet(sheet, (_COLUMN_WIDTHS.get(header, 16) for header in FILE_HEADERS))
+        bold = Font(bold=True)
+        header_cells = []
+        for index, header in enumerate(FILE_HEADERS):
+            cell = mark_xlsx_text_cell(WriteOnlyCell(sheet, value=header), header)
+            cell.font = bold
+            cell.comment = Comment(notes[index], "APS")
+            header_cells.append(cell)
+        sheet.append(header_cells)
+        for row in rows:
+            count += 1
+            row_cells = []
+            for value in row:
+                if has_invalid_xlsx_text(value):
+                    raise ValidationError(
+                        "这段文字里有 Excel 放不了的字符，或者太长；系统没有删除或截断内容。", field="file"
+                    )
+                row_cells.append(mark_xlsx_text_cell(WriteOnlyCell(sheet, value=value), value))
+            sheet.append(row_cells)
+        filter_export_rows(sheet, len(FILE_HEADERS), count)
+        add_enum_dropdowns(sheet, descriptor, count)
+        preserve_carriage_returns(sheet)
+        append_instruction_sheet(workbook, descriptor)
+        return save_workbook_bytes(workbook)
     finally:
+        close_write_only_sheets(workbook.worksheets)
         workbook.close()

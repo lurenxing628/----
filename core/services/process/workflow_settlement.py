@@ -84,9 +84,7 @@ def settle_part_workflows(
         {row["supplier_id"] for row in active + groups if row["supplier_id"] is not None},
     )
     op_types = {row["op_type_id"]: row for row in catalog["OpTypes"]}
-    source_facts = TemplateSourceFacts(
-        active, groups, catalog["Suppliers"], catalog["WorkbenchSupplierOpTypes"], catalog["WorkbenchSupplierProfiles"]
-    )
+    source_facts = TemplateSourceFacts(active, groups, catalog["Suppliers"], catalog["WorkbenchSupplierOpTypes"])
     stamp = confirmation_stamp(now)
     operations_of: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for op in operations:

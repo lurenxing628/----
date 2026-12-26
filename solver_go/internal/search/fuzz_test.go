@@ -232,7 +232,7 @@ func hostShaped(req *wire.SolveRequest) {
 // 有效卡数，arrangedOps 是有效卡上有安排的活动工序数。
 type searchFuzzCoverage struct {
 	chassis, representative, piece, linear, greedy, improve, validCards, completeCards, arrangedOps, busyIntervals int
-	multiCapParallel, ownMultiCapParallel, ownContParallel, seedSegs, outsideSpans                                 int
+	multiCapParallel, ownMultiCapParallel, ownContParallel, seedSegs, outsideSpans, ownSingleExternal, ownExtGroup int
 }
 
 func (c *searchFuzzCoverage) add(o searchFuzzCoverage) {
@@ -251,6 +251,8 @@ func (c *searchFuzzCoverage) add(o searchFuzzCoverage) {
 	c.ownContParallel += o.ownContParallel
 	c.seedSegs += o.seedSegs
 	c.outsideSpans += o.outsideSpans
+	c.ownSingleExternal += o.ownSingleExternal
+	c.ownExtGroup += o.ownExtGroup
 }
 
 // checkSearchSeed 对种子生成的请求跑完整求解并核：① 准入放行；② GOMAXPROCS = 1 与 4 的结果体与进度帧逐字节相同；③ 实耗不超过预算，
@@ -360,6 +362,8 @@ func checkSearchSeed(t testing.TB, seed uint64) searchFuzzCoverage {
 		cov.ownContParallel += arr.ownContParallel
 		cov.seedSegs += arr.seedSegs
 		cov.outsideSpans += arr.outsideSpans
+		cov.ownSingleExternal += arr.ownSingleExternal
+		cov.ownExtGroup += arr.ownExtGroup
 	}
 	if len(results) != 0 || len(fills) != 0 {
 		t.Fatalf("种子 %d：按各卡计数取完后还剩结果行 %d 条、保留底盘 %d 条", seed, len(results), len(fills))
@@ -389,6 +393,8 @@ type cardArrangementStats struct {
 	ownContParallel     int
 	seedSegs            int
 	outsideSpans        int
+	ownSingleExternal   int
+	ownExtGroup         int
 }
 
 // checkCardArrangement 核一张有效卡的最终安排：硬底种子、本卡保留的底盘候选 kept 与本卡结果 own 合起来每道工序至多一份安排；
@@ -433,7 +439,11 @@ func checkCardArrangement(t testing.TB, req *wire.SolveRequest, kept []wire.Solv
 		}
 	}
 	segPos := 0
+	fixedGroup := make([]bool, len(req.SolveExtGroups))
 	for _, s := range req.SolveSeeds {
+		if op := &req.SolveOps[s.OpIdx]; op.HasExtGroup {
+			fixedGroup[op.ExtGroupIdx] = true
+		}
 		recordOp(s.OpIdx, s.StartUs, s.EndUs)
 		segs := req.SolveSeedSegs[segPos : segPos+int(s.SegCount)]
 		segPos += int(s.SegCount)
@@ -460,6 +470,9 @@ func checkCardArrangement(t testing.TB, req *wire.SolveRequest, kept []wire.Solv
 	}
 	for _, k := range kept {
 		fl := &req.SolveFills[k.FillIdx]
+		if op := &req.SolveOps[fl.OpIdx]; op.HasExtGroup {
+			fixedGroup[op.ExtGroupIdx] = true
+		}
 		recordOp(fl.OpIdx, fl.StartUs, fl.EndUs)
 		checkResources(fl.OpIdx, fl.HasMachine, fl.HasOperator, "保留底盘")
 		if !req.SolveOps[fl.OpIdx].External {
@@ -469,6 +482,21 @@ func checkCardArrangement(t testing.TB, req *wire.SolveRequest, kept []wire.Solv
 	for _, r := range own {
 		recordOp(r.OpIdx, r.StartUs, r.EndUs)
 		checkResources(r.OpIdx, r.HasMachine, r.HasOperator, "新排结果")
+		if op := &req.SolveOps[r.OpIdx]; op.External {
+			if !op.HasExtGroup {
+				stats.ownSingleExternal++
+				if r.EndUs-r.StartUs != op.WorkUs {
+					t.Fatalf("新排单道外协工序 %d 时长 %d，应为 %d", r.OpIdx, r.EndUs-r.StartUs, op.WorkUs)
+				}
+			} else if !fixedGroup[op.ExtGroupIdx] {
+				stats.ownExtGroup++
+				if want := req.SolveExtGroups[op.ExtGroupIdx].TotalUs; r.EndUs-r.StartUs != want {
+					t.Fatalf("新排合并外协工序 %d（组 %d）时长 %d，应为组周期 %d", r.OpIdx, op.ExtGroupIdx, r.EndUs-r.StartUs, want)
+				}
+			} else if r.EndUs <= r.StartUs {
+				t.Fatalf("新排固定组外协工序 %d 非正长 %+v", r.OpIdx, r)
+			}
+		}
 		addOcc(req.SolveOps[r.OpIdx].OpID, r.StartUs, r.EndUs, r.HasMachine, r.MachineIdx, r.HasOperator, r.OperatorIdx, true, true, false)
 	}
 	for _, o := range req.SolveOutside {
@@ -621,7 +649,7 @@ func TestSearchFuzzSeedsCoverEveryShape(t *testing.T) {
 	if cov.chassis == 0 || cov.representative == 0 || cov.piece == 0 || cov.linear == 0 || cov.greedy == 0 || cov.improve == 0 ||
 		cov.validCards == 0 || cov.completeCards == 0 || cov.completeCards == cov.validCards || cov.arrangedOps == 0 ||
 		cov.busyIntervals == 0 || cov.multiCapParallel == 0 || cov.ownMultiCapParallel == 0 || cov.ownContParallel == 0 ||
-		cov.seedSegs == 0 || cov.outsideSpans == 0 {
+		cov.seedSegs == 0 || cov.outsideSpans == 0 || cov.ownSingleExternal == 0 || cov.ownExtGroup == 0 {
 		t.Fatalf("种子语料覆盖不全：%+v", cov)
 	}
 }

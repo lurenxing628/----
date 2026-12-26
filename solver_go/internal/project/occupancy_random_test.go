@@ -107,10 +107,9 @@ func occRandomFrame(rng *rand.Rand) *occTestFrame {
 				if rng.Intn(4) == 0 {
 					continue
 				}
-				segments := rng.Intn(2) == 0
 				f.req.OccSubjects = append(f.req.OccSubjects, wire.OccSubjectInputRow{
-					SourceIdx: uint32(s), IsOperator: operator, ResourceIdx: uint32(idx), NeedSegments: segments,
-					SegmentsMultiOnly: segments && rng.Intn(2) == 0, NeedConflictSegments: rng.Intn(2) == 0, NeedDayCells: rng.Intn(2) == 0,
+					SourceIdx: uint32(s), IsOperator: operator, ResourceIdx: uint32(idx), NeedSegments: rng.Intn(2) == 0,
+					NeedConflictSegments: rng.Intn(2) == 0, NeedDayCells: rng.Intn(2) == 0,
 				})
 			}
 		}

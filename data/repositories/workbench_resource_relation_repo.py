@@ -49,16 +49,10 @@ _SUPPLIERS_BASE = """
     CROSS JOIN WorkbenchEntityRefs AS r
       ON r.kind='supplier' AND r.entity_key=c.supplier_id AND r.active=1
 """
-_SUPPLIERS_COUNT_FROM = _SUPPLIERS_BASE + "    WHERE c.op_type_id=:op_type\n"
-_SUPPLIERS_PAGE_FROM = (
-    _SUPPLIERS_BASE
-    + """    LEFT JOIN WorkbenchSupplierProfiles AS p ON p.supplier_id=c.supplier_id
-    WHERE c.op_type_id=:op_type
-"""
-)
+_SUPPLIERS_FROM = _SUPPLIERS_BASE + "    WHERE c.op_type_id=:op_type\n"
 _SUPPLIERS_SELECT = """
     SELECT c.supplier_id AS business_code,s.name,s.status,s.remark,s.default_ext_us,
-           p.inactive_reason,r.ref
+           s.inactive_reason,r.ref
 """
 _RELATION_SQL = {
     "machines": (
@@ -66,7 +60,7 @@ _RELATION_SQL = {
         _MACHINES_FROM,
         _MACHINES_FROM,
         _MACHINES_SELECT,
-        "AND (instr(lower(m.machine_id), lower(:query)) > 0 OR instr(lower(m.name), lower(:query)) > 0)",
+        "AND (instr(aps_casefold(m.machine_id), :query) > 0 OR instr(aps_casefold(m.name), :query) > 0)",
         "m.machine_id",
     ),
     "operators": (
@@ -74,15 +68,15 @@ _RELATION_SQL = {
         _OPERATORS_COUNT_FROM,
         _OPERATORS_PAGE_FROM,
         _OPERATORS_SELECT,
-        "WHERE (instr(lower(o.operator_id), lower(:query)) > 0 OR instr(lower(o.name), lower(:query)) > 0)",
+        "WHERE (instr(aps_casefold(o.operator_id), :query) > 0 OR instr(aps_casefold(o.name), :query) > 0)",
         "selected.operator_id",
     ),
     "suppliers": (
         "",
-        _SUPPLIERS_COUNT_FROM,
-        _SUPPLIERS_PAGE_FROM,
+        _SUPPLIERS_FROM,
+        _SUPPLIERS_FROM,
         _SUPPLIERS_SELECT,
-        "AND (instr(lower(s.supplier_id), lower(:query)) > 0 OR instr(lower(s.name), lower(:query)) > 0)",
+        "AND (instr(aps_casefold(s.supplier_id), :query) > 0 OR instr(aps_casefold(s.name), :query) > 0)",
         "c.supplier_id",
     ),
 }
@@ -114,7 +108,7 @@ class WorkbenchResourceRelationRepository(BaseRepository):
         extra_where = ""
         if query:
             extra_where = " " + search_clause
-            params["query"] = query
+            params["query"] = query.casefold()
         page_params = {**params, "limit": limit, "offset": offset}
         rows = self.fetchall(
             cte

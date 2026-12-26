@@ -74,10 +74,9 @@ def _resource_state(facts: ResourceTableFacts, kind, code, counts, patterns):
 
 
 def _supplier_state(facts: ResourceTableFacts, code, counts):
-    """供应商写状态：身份，以及原记录连同档案、外协工种关联资料和引用计数。"""
+    """供应商写状态：身份，以及原记录连同外协工种关联资料和引用计数。"""
     supplier = dict(
         facts.raw_record("supplier", code),
-        profile=facts.raw_lookup("supplier_profiles", "supplier_id").get(code),
         op_types=[facts.raw_related("op_type", key) for key in facts.supplier_types(code)],
         counts=counts,
     )

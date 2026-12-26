@@ -8,7 +8,6 @@
   "core",
   "data",
   "web",
-  "desktop",
   "solver_go",
   "app.py",
   "tools",
@@ -21,15 +20,6 @@
  "delayed_dir_cycles": [],
  "runtime_file_cycles": [],
  "unresolved_dynamic_imports": [
-  {
-   "file": "tests/web_pages/test_system_health_route.py",
-   "scope": "_load_module",
-   "context": "lazy",
-   "loader_kind": "import_module",
-   "expression": "name",
-   "call_ast": "Call(func=Attribute(value=Name(id='importlib'), attr='import_module'), args=[Name(id='name')], keywords=[])",
-   "count": 1
-  },
   {
    "file": "tools/dead_code_usage/protocols.py",
    "scope": "ExternalSymbols._module",

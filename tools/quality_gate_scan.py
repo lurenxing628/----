@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, Optional, Sequence
 
 from .architecture_scan_cache import scan_files_with_cache
 from .long_gate_paths import GateContext, resolve_repo_root
@@ -14,7 +14,6 @@ from .quality_gate_operations import architecture_silent_scan_entries, reconcile
 from .quality_gate_scan_primitives import validate_startup_samples
 from .quality_gate_shared import (
     QualityGateError,
-    collect_globbed_files,
     collect_quality_rule_files,
     is_startup_scope_path,
     repo_abs,
@@ -71,11 +70,6 @@ def run_strict_silent_fallback_gate(ctx: GateContext, *, emit_json: bool) -> int
     return 0
 
 
-def _production_inventory_paths(repo_root: str) -> List[str]:
-    roots = ("core", "data", "web", "desktop")
-    return sorted({*collect_globbed_files(repo_root, [f"{root}/**/*.py" for root in roots]), "app.py"})
-
-
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="APS quality-gate scan utilities")
     parser.add_argument(
@@ -102,7 +96,7 @@ def _run_inventory_summary(repo_root: str, paths: Optional[Sequence[str]], *, em
     scan_paths = (
         [repo_rel(repo_root, repo_abs(repo_root, path)) for path in paths]
         if paths
-        else _production_inventory_paths(repo_root)
+        else collect_quality_rule_files(repo_root)
     )
     facts = scan_files_with_cache(repo_root, scan_paths, fact_kinds=("silent",))
     entries = [entry for fact in facts for entry in fact["silent_fallback_entries"]]

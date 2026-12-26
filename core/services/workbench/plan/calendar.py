@@ -171,13 +171,12 @@ def plan_calendar_dto(
             projection = result.projection(handle)
             item = {**_projected(BASES[kind], projection, include_windows=include_windows), "status": raw["status"]}
             if item["state"] == "available":
-                scope_us, available_us = projection.downtime_totals()
+                scope_us = projection.downtime_scope_total()
                 item.update(
                     downtime_windows=[public_span(low, high) for low, high in projection.merged_downtimes()]
                     if include_windows
                     else [],
                     downtime_scope_hours=us_to_hours(scope_us),
-                    downtime_available_hours=us_to_hours(available_us),
                 )
             has_windows = has_windows or _has_windows(projection)
         item.update(public_resource(kind, key, merged_resources, raw))

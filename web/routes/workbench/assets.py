@@ -29,7 +29,7 @@ def _entry_paths(manifest):
     return paths
 
 
-def _validate_file(root: Path, workbench_root: Path, value: str) -> None:
+def _validate_file(root: Path, value: str) -> None:
     relative = PurePosixPath(value)
     invalid = (
         not value.startswith("workbench/")
@@ -42,12 +42,6 @@ def _validate_file(root: Path, workbench_root: Path, value: str) -> None:
     if invalid:
         raise WorkbenchAssetsUnavailable("页面文件不在本机安装位置内，页面没有打开。请联系维护人员重新安装本机程序。")
     target = root / str(relative)
-    try:
-        target.resolve().relative_to(workbench_root)
-    except ValueError as exc:
-        raise WorkbenchAssetsUnavailable(
-            "页面文件位置超出本机安装位置，页面没有打开。请联系维护人员重新安装本机程序。"
-        ) from exc
     if not target.is_file():
         raise WorkbenchAssetsUnavailable("页面文件缺失，页面没有打开。请联系维护人员重新安装本机程序。")
 
@@ -60,8 +54,6 @@ def read_asset_manifest(static_root: Optional[str]) -> Dict[str, Any]:
         manifest = json.loads((root / "workbench" / "asset-manifest.json").read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise WorkbenchAssetsUnavailable("页面文件清单读不到，页面没有打开。请联系维护人员重新安装本机程序。") from exc
-    paths = _entry_paths(manifest)
-    workbench_root = (root / "workbench").resolve()
-    for value in paths:
-        _validate_file(root, workbench_root, value)
+    for value in _entry_paths(manifest):
+        _validate_file(root, value)
     return manifest

@@ -40,8 +40,8 @@ def plan_gantt_summary(node_count: int, *, scoped: bool) -> Dict[str, Any]:
 
 class _CapacityFrame:
     """The selection's calendar and occupancy registered in one kernel frame, run after the read snapshot closed;
-    ``detailed`` asks for the calendar's windows and every occupancy segment (the capacity page), else only the
-    multi-operation segments (the workspace summary). Other contributors may join ``frame`` before it runs."""
+    ``detailed`` asks for the calendar's day windows (the capacity page). Other contributors may join ``frame`` before
+    it runs."""
 
     def __init__(
         self, calendar: PlanCalendarRead, *, selected: SelectedPlanContext, occupancy: VersionOccupancy, detailed: bool
@@ -57,9 +57,7 @@ class _CapacityFrame:
         self.queries = plan_calendar_queries(self.days, calendar, selected=selected)
         if self.queries is not None:
             self.days.submit(need_pieces=detailed, need_owned=False)
-        self.plan_occupancy = PlanOccupancy(
-            self.frame, selected=selected, occupancy=occupancy, sources=calendar.rows, include_segments=detailed
-        )
+        self.plan_occupancy = PlanOccupancy(self.frame, selected=selected, occupancy=occupancy, sources=calendar.rows)
 
     def dtos(self, response: ProjectResponse, *, scope, resources) -> _Capacity:
         """The calendar and occupancy DTOs from the response of ``frame``."""

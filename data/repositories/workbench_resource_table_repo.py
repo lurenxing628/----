@@ -38,7 +38,6 @@ def select_resource_source_revisions(conn, keys: Tuple[str, ...], kind: str) -> 
 _RELATION_TABLES = {
     "groups": ("WorkbenchMachineGroupMembers", ("machine_id",)),
     "operator_profiles": ("WorkbenchOperatorProfiles", ("operator_id",)),
-    "supplier_profiles": ("WorkbenchSupplierProfiles", ("supplier_id",)),
     "policies": ("WorkbenchOpTypePolicies", ("op_type_id",)),
     "skills": ("OperatorSkill", ("operator_id", "op_type_id")),
     "authorizations": ("OperatorMachine", ("operator_id", "machine_id")),
@@ -138,6 +137,18 @@ class WorkbenchResourceTableRepository(BaseRepository):
         for row in rows:
             result[row["code"]] = row["amount"]
         return result
+
+    def has_active_shift_operators(self, shift_profile_id: str) -> bool:
+        """Return whether any active operator is currently bound to ``shift_profile_id``."""
+        return (
+            self.fetchone(
+                "SELECT 1 FROM WorkbenchOperatorProfiles p "
+                "JOIN Operators o ON o.operator_id = p.operator_id "
+                "WHERE p.shift_profile_id = ? AND o.status = 'active' LIMIT 1",
+                (shift_profile_id,),
+            )
+            is not None
+        )
 
     def page_relations(self, kind, codes):
         if kind != "shift_profile":

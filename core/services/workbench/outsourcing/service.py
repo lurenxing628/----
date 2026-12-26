@@ -5,12 +5,11 @@ receipt, row caps) lives here; the repository only reads.
 """
 
 from contextlib import contextmanager
-from typing import Any, Dict, Optional, Tuple, TypedDict, cast
+from typing import Any, Dict, Optional, Tuple, cast
 
 from core.infrastructure.transaction import TransactionManager
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_outsourcing import (
-    MAX_ROWS,
     page_meta,
     pagination,
     reference,
@@ -31,11 +30,6 @@ from .source import (
     project_target_rows,
     resolve_target_external_cycles,
 )
-
-
-class CapturedReceiptFacts(TypedDict):
-    header: Dict[str, Any]
-    latest: Dict[str, Any]
 
 
 class WorkbenchOutsourcingService:
@@ -73,12 +67,6 @@ class WorkbenchOutsourcingService:
         if not self.conn.in_transaction:
             raise RuntimeError("Outsourcing reads require a caller-owned snapshot")
         bind_snapshot({"revisions": read_source_revisions(self.conn, keys)})
-
-    def capture_receipts(self) -> Dict[str, CapturedReceiptFacts]:
-        count, captured = self.repo.all_receipt_facts(MAX_ROWS)
-        if count > MAX_ROWS:
-            reject(f"外协登记超过{MAX_ROWS}项，请限定批次。", "query_too_large", 413)
-        return cast(Dict[str, CapturedReceiptFacts], captured)
 
     @staticmethod
     def _receipt_item(header, latest, now, *, target_quantity, state: str, issues: list) -> Dict[str, Any]:

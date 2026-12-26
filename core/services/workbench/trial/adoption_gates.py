@@ -24,7 +24,6 @@ from core.services.workbench.facts.plan_closeout import (
 )
 from core.services.workbench.facts.preflight_dependencies import material_deferred_reasons
 from core.services.workbench.facts.production_capture import CaptureScope
-from core.services.workbench.facts.run_input_rows import batch_ready_date
 from core.services.workbench.facts.trial_policy import AdmittedDraftScalars
 from core.services.workbench.facts.trial_scenario_archive import saved_effective_members, schedule_rows
 from core.services.workbench.facts.trial_source_candidate import CandidateTrialSource
@@ -194,15 +193,6 @@ def _prepare_trial_adoption_plan(*, rows, origin, live, evaluation) -> VerifiedA
     active_rows = [row for row in rows if row["operation_ref"] in origin.participating_refs]
     try:
         raw_batches, operations = selected_rows(facts, evaluation.run_input.settings["batch_refs"])
-        # 有试调行的批次复用这次核对已定型的齐套日结论；整批待料、没有试调行的参与批次按它的批次原值判定。
-        ready_date_invalid_by_batch = {
-            row["batch_id"]: (
-                evaluation.batch_ready_dates[row["batch_id"]].invalid
-                if row["batch_id"] in evaluation.batch_ready_dates
-                else batch_ready_date(row)[1]
-            )
-            for row in raw_batches
-        }
         prepared = prepare_business_input(
             evaluation.run_input,
             projections,
@@ -214,7 +204,6 @@ def _prepare_trial_adoption_plan(*, rows, origin, live, evaluation) -> VerifiedA
             held=evaluation.held,
             include_outside_occupancies=False,
             admitted_official_scope=live["official_scope"],
-            ready_date_invalid_by_batch=ready_date_invalid_by_batch,
             readiness_end_for=evaluation.readiness_end_for,
         )
     except CandidateRunInputError as exc:

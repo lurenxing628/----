@@ -54,7 +54,7 @@ def _is_builtin_like(tag: str) -> bool:
     return tag == BUILTIN_TYPE_TAG or tag.startswith(_DEFAULTDICT_PREFIX)
 
 
-_FIRST_PARTY_TOP_MODS = frozenset({"src", "core", "web", "data", "app", "tools", "scripts", "desktop"})
+_FIRST_PARTY_TOP_MODS = frozenset({"src", "core", "web", "data", "app", "tools", "scripts"})
 BUILTIN_CONSTRUCTORS = frozenset(
     {
         "list",

@@ -43,16 +43,9 @@ def objects():
             side_key TEXT NOT NULL,
             batch_ref TEXT NOT NULL,
             batch_label TEXT,
-            is_overdue INTEGER,
-            finish_us INTEGER {finish_us},
-            status TEXT NOT NULL,
-            deferred_count INTEGER NOT NULL,
-            unplanned_count INTEGER NOT NULL,
             detail_json TEXT NOT NULL,
             PRIMARY KEY(run_ref, side_key, batch_ref),
-            FOREIGN KEY(run_ref) REFERENCES WorkbenchRunJobs(run_ref))""".format(
-            _REF.format("run_ref"), finish_us=nullable_time_us_check("finish_us")
-        ),
+            FOREIGN KEY(run_ref) REFERENCES WorkbenchRunJobs(run_ref))""".format(_REF.format("run_ref")),
         "WorkbenchRunOperationCatalog": """CREATE TABLE WorkbenchRunOperationCatalog (
             run_ref {},
             operation_ref TEXT NOT NULL,

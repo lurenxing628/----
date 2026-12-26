@@ -1,9 +1,10 @@
 // Command wiregen 是 Python 宿主与 aps-solver 之间二进制帧协议的唯一事实源。
 //
-// 协议表只在本文件定义一次，生成三份产物：
+// 协议表只在本文件定义一次，生成四份产物：
 //   - internal/wire/wire_gen.go：aps-solver 用的请求解码与响应编码；
 //   - cmd/aps-solver/wire_mirror_gen_test.go：进程测试用的请求编码与响应解码；
-//   - ../core/infrastructure/wire_codec.py：Python 宿主用的请求编码与响应解码。
+//   - ../core/infrastructure/wire_codec.py：Python 宿主用的请求编码与响应解码；
+//   - cmd/gatecheck/wire_resources_gen.go：gatecheck T1 监管的请求方向资源/日历/班次/停机/资质字段清单。
 //
 // 在 solver_go 目录运行 `go run ./cmd/wiregen` 重写生成物，`go run ./cmd/wiregen --check` 只核对、不一致即非零退出。
 package main
@@ -16,6 +17,7 @@ import (
 	"hash/fnv"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -54,15 +56,17 @@ var kindPyTypes = map[kind]string{
 }
 
 type field struct {
-	name  string   // Go 导出名；Python 名按蛇形转换
-	kind  kind     // 线上编码
-	named string   // 具名枚举类型（只用于 u8），空串表示内建整数
-	row   *message // kindList 的行表
+	name     string   // Go 导出名；Python 名按蛇形转换
+	kind     kind     // 线上编码
+	named    string   // 具名枚举类型（只用于 u8），空串表示内建整数
+	row      *message // kindList 的行表
+	resource bool     // 请求方向受 gatecheck T1 监管的资源/日历/班次/停机/资质字段（不进协议摘要）
 }
 
 type message struct {
-	name   string
-	fields []field
+	name              string
+	fields            []field
+	allResourceFields bool // 请求方向全字段受 gatecheck T1 监管的输入行（不进协议摘要）
 }
 
 type enumValue struct {
@@ -423,6 +427,7 @@ var enums = append([]enumDef{commandEnum()}, []enumDef{
 		{"CascadeBlockRowRejected", "CASCADE_BLOCK_ROW_REJECTED", 0},
 		{"CascadeBlockCalendarUnproven", "CASCADE_BLOCK_CALENDAR_UNPROVEN", 1},
 		{"CascadeBlockUnarrangedStarted", "CASCADE_BLOCK_UNARRANGED_STARTED", 2},
+		{"CascadeBlockRowStarted", "CASCADE_BLOCK_ROW_STARTED", 3},
 	}},
 	{goType: "PreflightMode", values: []enumValue{
 		{"PreflightModeEvaluate", "PREFLIGHT_MODE_EVALUATE", 1},
@@ -684,7 +689,7 @@ var plainConsts = []constDef{
 	{"ProcPointFinal", "PROC_POINT_FINAL", "uint8", 8},
 }
 
-var downtimeInputRow = &message{name: "DowntimeInputRow", fields: []field{
+var downtimeInputRow = &message{name: "DowntimeInputRow", allResourceFields: true, fields: []field{
 	{name: "MachineIdx", kind: kindU32},
 	{name: "StartUs", kind: kindI64},
 	{name: "EndUs", kind: kindI64},
@@ -692,8 +697,8 @@ var downtimeInputRow = &message{name: "DowntimeInputRow", fields: []field{
 }}
 
 var taskInputRow = &message{name: "TaskInputRow", fields: []field{
-	{name: "HasMachine", kind: kindBool},
-	{name: "MachineIdx", kind: kindU32},
+	{name: "HasMachine", kind: kindBool, resource: true},
+	{name: "MachineIdx", kind: kindU32, resource: true},
 	{name: "StartUs", kind: kindI64},
 	{name: "EndUs", kind: kindI64},
 }}
@@ -737,10 +742,10 @@ var ganttPredecessorInputRow = &message{name: "GanttPredecessorInputRow", fields
 var ganttSegmentInputRow = &message{name: "GanttSegmentInputRow", fields: []field{
 	{name: "StartUs", kind: kindI64},
 	{name: "EndUs", kind: kindI64},
-	{name: "HasMachine", kind: kindBool},
-	{name: "MachineIdx", kind: kindU32},
-	{name: "HasOperator", kind: kindBool},
-	{name: "OperatorIdx", kind: kindU32},
+	{name: "HasMachine", kind: kindBool, resource: true},
+	{name: "MachineIdx", kind: kindU32, resource: true},
+	{name: "HasOperator", kind: kindBool, resource: true},
+	{name: "OperatorIdx", kind: kindU32, resource: true},
 }}
 
 var ganttCriticalTaskRow = &message{name: "GanttCriticalTaskRow", fields: []field{
@@ -760,17 +765,17 @@ var ganttCriticalEdgeRow = &message{name: "GanttCriticalEdgeRow", fields: []fiel
 // ---- 组合输出位（BitCalendarDays 起）。分组一律只给计数：组行按顺序首尾相接铺满明细表，Σ 计数 == 明细表长。
 
 // 日历上下文：一帧一份。时段集每集 Count 段铺满 CalPeriods；分钟偏移相对策略日零点，跨零点的段 HighMin > 1440。
-var calPeriodSetRow = &message{name: "CalPeriodSetRow", fields: []field{
+var calPeriodSetRow = &message{name: "CalPeriodSetRow", allResourceFields: true, fields: []field{
 	{name: "Count", kind: kindU32},
 }}
 
-var calPeriodRow = &message{name: "CalPeriodRow", fields: []field{
+var calPeriodRow = &message{name: "CalPeriodRow", allResourceFields: true, fields: []field{
 	{name: "LowMin", kind: kindU16},
 	{name: "HighMin", kind: kindU16},
 }}
 
 // 全局日历行按 Day 严格升序，只含视界内的日。
-var calGlobalDayRow = &message{name: "CalGlobalDayRow", fields: []field{
+var calGlobalDayRow = &message{name: "CalGlobalDayRow", allResourceFields: true, fields: []field{
 	{name: "Day", kind: kindI32},
 	{name: "Holiday", kind: kindBool},
 	{name: "AllowNormal", kind: kindBool},
@@ -780,7 +785,7 @@ var calGlobalDayRow = &message{name: "CalGlobalDayRow", fields: []field{
 }}
 
 // 个人日历行按 (OperatorIdx, Day) 严格升序，只含视界内的日。
-var calPersonalDayRow = &message{name: "CalPersonalDayRow", fields: []field{
+var calPersonalDayRow = &message{name: "CalPersonalDayRow", allResourceFields: true, fields: []field{
 	{name: "OperatorIdx", kind: kindU32},
 	{name: "Day", kind: kindI32},
 	{name: "Holiday", kind: kindBool},
@@ -791,23 +796,23 @@ var calPersonalDayRow = &message{name: "CalPersonalDayRow", fields: []field{
 }}
 
 // 合法完整的启用班次档：轮换日按档顺序、day_offset 0..CycleDays-1 铺满 CalShiftDays。
-var calShiftProfileRow = &message{name: "CalShiftProfileRow", fields: []field{
+var calShiftProfileRow = &message{name: "CalShiftProfileRow", allResourceFields: true, fields: []field{
 	{name: "AnchorDay", kind: kindI32},
 	{name: "CycleDays", kind: kindU32},
 }}
 
-var calShiftDayRow = &message{name: "CalShiftDayRow", fields: []field{
+var calShiftDayRow = &message{name: "CalShiftDayRow", allResourceFields: true, fields: []field{
 	{name: "PeriodSet", kind: kindU32},
 }}
 
 // 机台状态，日历已读时恰好 MachineCount 行。
-var calMachineRow = &message{name: "CalMachineRow", fields: []field{
+var calMachineRow = &message{name: "CalMachineRow", allResourceFields: true, fields: []field{
 	{name: "State", kind: kindU8, named: "CalResourceState"},
 }}
 
 // 人员状态、班次绑定与最大同时看机数，日历已读或携带静态目录时恰好 OperatorCount 行；Shift 不是 CalShiftProfile 时 ShiftProfileIdx 为 0；
 // 在岗/停用人员 MaxMachines ∈ [1, 16]，Missing 人员 MaxMachines == 0。
-var calOperatorRow = &message{name: "CalOperatorRow", fields: []field{
+var calOperatorRow = &message{name: "CalOperatorRow", allResourceFields: true, fields: []field{
 	{name: "State", kind: kindU8, named: "CalResourceState"},
 	{name: "Shift", kind: kindU8, named: "CalShiftBinding"},
 	{name: "ShiftProfileIdx", kind: kindU32},
@@ -825,24 +830,24 @@ var arrangementInputRow = &message{name: "ArrangementInputRow", fields: []field{
 	{name: "StartUs", kind: kindI64},
 	{name: "EndUs", kind: kindI64},
 	{name: "OpIdx", kind: kindU32},
-	{name: "HasMachine", kind: kindBool},
-	{name: "MachineIdx", kind: kindU32},
-	{name: "HasOperator", kind: kindBool},
-	{name: "OperatorIdx", kind: kindU32},
+	{name: "HasMachine", kind: kindBool, resource: true},
+	{name: "MachineIdx", kind: kindU32, resource: true},
+	{name: "HasOperator", kind: kindBool, resource: true},
+	{name: "OperatorIdx", kind: kindU32, resource: true},
 }}
 
 // 日历日：配置口径查询主体在策略日 [FirstDay, FirstDay+DayCount) 逐日求策略。
 var calDayPolicyQueryRow = &message{name: "CalDayPolicyQueryRow", fields: []field{
-	{name: "Kind", kind: kindU8, named: "CalSubjectKind"},
-	{name: "Idx", kind: kindU32},
+	{name: "Kind", kind: kindU8, named: "CalSubjectKind", resource: true},
+	{name: "Idx", kind: kindU32, resource: true},
 	{name: "FirstDay", kind: kindI32},
 	{name: "DayCount", kind: kindU32},
 }}
 
 // 日历日：投影口径查询主体在 Windows[WindowIdx] 上逐自然日投影。
 var calDayProjectionQueryRow = &message{name: "CalDayProjectionQueryRow", fields: []field{
-	{name: "Kind", kind: kindU8, named: "CalSubjectKind"},
-	{name: "Idx", kind: kindU32},
+	{name: "Kind", kind: kindU8, named: "CalSubjectKind", resource: true},
+	{name: "Idx", kind: kindU32, resource: true},
 	{name: "WindowIdx", kind: kindU32},
 }}
 
@@ -855,34 +860,34 @@ var rcRowInputRow = &message{name: "RcRowInputRow", fields: []field{
 	{name: "WorkTypeIdx", kind: kindU32},
 }}
 
-var rcWorkTypeInputRow = &message{name: "RcWorkTypeInputRow", fields: []field{
+var rcWorkTypeInputRow = &message{name: "RcWorkTypeInputRow", allResourceFields: true, fields: []field{
 	{name: "InternalAllowed", kind: kindBool},
 }}
 
 // 日历已读时恰好 MachineCount 行。
-var rcMachineInputRow = &message{name: "RcMachineInputRow", fields: []field{
+var rcMachineInputRow = &message{name: "RcMachineInputRow", allResourceFields: true, fields: []field{
 	{name: "HasCapability", kind: kindBool},
 }}
 
 // (MachineIdx, WorkTypeIdx) 严格升序。
-var rcMachineTypeInputRow = &message{name: "RcMachineTypeInputRow", fields: []field{
+var rcMachineTypeInputRow = &message{name: "RcMachineTypeInputRow", allResourceFields: true, fields: []field{
 	{name: "MachineIdx", kind: kindU32},
 	{name: "WorkTypeIdx", kind: kindU32},
 }}
 
 // (OperatorIdx, MachineIdx) 严格升序。
-var rcAuthorizationInputRow = &message{name: "RcAuthorizationInputRow", fields: []field{
+var rcAuthorizationInputRow = &message{name: "RcAuthorizationInputRow", allResourceFields: true, fields: []field{
 	{name: "OperatorIdx", kind: kindU32},
 	{name: "MachineIdx", kind: kindU32},
 }}
 
 // 日历已读时恰好 OperatorCount 行。
-var rcOperatorInputRow = &message{name: "RcOperatorInputRow", fields: []field{
+var rcOperatorInputRow = &message{name: "RcOperatorInputRow", allResourceFields: true, fields: []field{
 	{name: "SkillsDeclared", kind: kindBool},
 }}
 
 // (OperatorIdx, WorkTypeIdx) 严格升序。
-var rcSkillInputRow = &message{name: "RcSkillInputRow", fields: []field{
+var rcSkillInputRow = &message{name: "RcSkillInputRow", allResourceFields: true, fields: []field{
 	{name: "OperatorIdx", kind: kindU32},
 	{name: "WorkTypeIdx", kind: kindU32},
 }}
@@ -910,10 +915,9 @@ var occRowInputRow = &message{name: "OccRowInputRow", fields: []field{
 // (SourceIdx, IsOperator, ResourceIdx) 唯一。
 var occSubjectInputRow = &message{name: "OccSubjectInputRow", fields: []field{
 	{name: "SourceIdx", kind: kindU32},
-	{name: "IsOperator", kind: kindBool},
-	{name: "ResourceIdx", kind: kindU32},
+	{name: "IsOperator", kind: kindBool, resource: true},
+	{name: "ResourceIdx", kind: kindU32, resource: true},
 	{name: "NeedSegments", kind: kindBool},
-	{name: "SegmentsMultiOnly", kind: kindBool},
 	{name: "NeedConflictSegments", kind: kindBool},
 	{name: "NeedDayCells", kind: kindBool},
 }}
@@ -938,8 +942,8 @@ var chgArrangementRow = &message{name: "ChgArrangementRow", fields: []field{
 	{name: "EndUs", kind: kindI64},
 	{name: "SortRank", kind: kindU32},
 	{name: "OperationIdx", kind: kindU32},
-	{name: "HasMachine", kind: kindBool},
-	{name: "MachineIdx", kind: kindU32},
+	{name: "HasMachine", kind: kindBool, resource: true},
+	{name: "MachineIdx", kind: kindU32, resource: true},
 	{name: "HasType", kind: kindBool},
 	{name: "TypeIdx", kind: kindU32},
 	{name: "Kind", kind: kindU8, named: "ChgArrangementKind"},
@@ -1075,7 +1079,6 @@ var calDayNaturalDayRow = &message{name: "CalDayNaturalDayRow", fields: []field{
 	{name: "UrgentAvailableUs", kind: kindI64},
 	{name: "UrgentEffectiveScaled", kind: kindI64},
 	{name: "DowntimeScopeUs", kind: kindI64},
-	{name: "DowntimeAvailableUs", kind: kindI64},
 }}
 
 var calDayPieceRow = &message{name: "CalDayPieceRow", fields: []field{
@@ -1123,7 +1126,6 @@ var occDayCellRow = &message{name: "OccDayCellRow", fields: occMeasureFields}
 var occSubjectRow = &message{name: "OccSubjectRow", fields: []field{
 	{name: "DayCellCount", kind: kindU32},
 	{name: "SegmentCount", kind: kindU32},
-	{name: "SegmentsTruncated", kind: kindBool},
 	{name: "ConflictSegmentCount", kind: kindU32},
 }}
 
@@ -1324,11 +1326,11 @@ var projectRequest = &message{name: "ProjectRequest", fields: []field{
 	{name: "Mode", kind: kindU8, named: "ProjectMode"},
 	{name: "NeedHitDetails", kind: kindBool},
 	{name: "MaxIntersections", kind: kindU32},
-	{name: "MachineCount", kind: kindU32},
-	{name: "OperatorCount", kind: kindU32},
+	{name: "MachineCount", kind: kindU32, resource: true},
+	{name: "OperatorCount", kind: kindU32, resource: true},
 	{name: "WindowStartUs", kind: kindI64},
 	{name: "WindowEndExclUs", kind: kindI64},
-	{name: "Downtimes", kind: kindList, row: downtimeInputRow},
+	{name: "Downtimes", kind: kindList, row: downtimeInputRow, resource: true},
 	{name: "Tasks", kind: kindList, row: taskInputRow},
 	{name: "GanttTasks", kind: kindList, row: ganttTaskInputRow},
 	{name: "GanttPredecessors", kind: kindList, row: ganttPredecessorInputRow},
@@ -1336,35 +1338,35 @@ var projectRequest = &message{name: "ProjectRequest", fields: []field{
 	{name: "CalUnread", kind: kindBool},
 	{name: "CalDayNeedPieces", kind: kindBool},
 	{name: "CalDayNeedOwned", kind: kindBool},
-	{name: "CalFirstDay", kind: kindI32},
-	{name: "CalLastDay", kind: kindI32},
-	{name: "CalDefaultPeriodSet", kind: kindU32},
+	{name: "CalFirstDay", kind: kindI32, resource: true},
+	{name: "CalLastDay", kind: kindI32, resource: true},
+	{name: "CalDefaultPeriodSet", kind: kindU32, resource: true},
 	{name: "RcWindowIdx", kind: kindU32},
 	{name: "RcEndIncludesPoint", kind: kindBool},
 	{name: "ChgOperationCount", kind: kindU32},
 	{name: "DlvAsOfUs", kind: kindI64},
-	{name: "CalPeriodSets", kind: kindList, row: calPeriodSetRow},
-	{name: "CalPeriods", kind: kindList, row: calPeriodRow},
-	{name: "CalGlobalDays", kind: kindList, row: calGlobalDayRow},
-	{name: "CalPersonalDays", kind: kindList, row: calPersonalDayRow},
-	{name: "CalShiftProfiles", kind: kindList, row: calShiftProfileRow},
-	{name: "CalShiftDays", kind: kindList, row: calShiftDayRow},
-	{name: "CalMachines", kind: kindList, row: calMachineRow},
-	{name: "CalOperators", kind: kindList, row: calOperatorRow},
+	{name: "CalPeriodSets", kind: kindList, row: calPeriodSetRow, resource: true},
+	{name: "CalPeriods", kind: kindList, row: calPeriodRow, resource: true},
+	{name: "CalGlobalDays", kind: kindList, row: calGlobalDayRow, resource: true},
+	{name: "CalPersonalDays", kind: kindList, row: calPersonalDayRow, resource: true},
+	{name: "CalShiftProfiles", kind: kindList, row: calShiftProfileRow, resource: true},
+	{name: "CalShiftDays", kind: kindList, row: calShiftDayRow, resource: true},
+	{name: "CalMachines", kind: kindList, row: calMachineRow, resource: true},
+	{name: "CalOperators", kind: kindList, row: calOperatorRow, resource: true},
 	{name: "Windows", kind: kindList, row: windowInputRow},
 	{name: "Arrangements", kind: kindList, row: arrangementInputRow},
-	{name: "CalDayPolicyQueries", kind: kindList, row: calDayPolicyQueryRow},
-	{name: "CalDayProjectionQueries", kind: kindList, row: calDayProjectionQueryRow},
+	{name: "CalDayPolicyQueries", kind: kindList, row: calDayPolicyQueryRow, resource: true},
+	{name: "CalDayProjectionQueries", kind: kindList, row: calDayProjectionQueryRow, resource: true},
 	{name: "RcRows", kind: kindList, row: rcRowInputRow},
-	{name: "RcWorkTypes", kind: kindList, row: rcWorkTypeInputRow},
-	{name: "RcMachines", kind: kindList, row: rcMachineInputRow},
-	{name: "RcMachineTypes", kind: kindList, row: rcMachineTypeInputRow},
-	{name: "RcAuthorizations", kind: kindList, row: rcAuthorizationInputRow},
-	{name: "RcOperators", kind: kindList, row: rcOperatorInputRow},
-	{name: "RcSkills", kind: kindList, row: rcSkillInputRow},
+	{name: "RcWorkTypes", kind: kindList, row: rcWorkTypeInputRow, resource: true},
+	{name: "RcMachines", kind: kindList, row: rcMachineInputRow, resource: true},
+	{name: "RcMachineTypes", kind: kindList, row: rcMachineTypeInputRow, resource: true},
+	{name: "RcAuthorizations", kind: kindList, row: rcAuthorizationInputRow, resource: true},
+	{name: "RcOperators", kind: kindList, row: rcOperatorInputRow, resource: true},
+	{name: "RcSkills", kind: kindList, row: rcSkillInputRow, resource: true},
 	{name: "OccSources", kind: kindList, row: occSourceInputRow},
 	{name: "OccRows", kind: kindList, row: occRowInputRow},
-	{name: "OccSubjects", kind: kindList, row: occSubjectInputRow},
+	{name: "OccSubjects", kind: kindList, row: occSubjectInputRow, resource: true},
 	{name: "OccQueries", kind: kindList, row: occQueryInputRow},
 	{name: "ChgSources", kind: kindList, row: chgSourceRow},
 	{name: "ChgArrangements", kind: kindList, row: chgArrangementRow},
@@ -1434,7 +1436,7 @@ var projectResponse = &message{name: "ProjectResponse", fields: []field{
 
 // 资质查询：QualPlanned 核设备与人员资格四项，QualProtected 核受保护行的原设备、人员身份，QualExternal 核外协是否占内部
 // 资源。无工种、无设备、无人员时对应索引为 0。
-var evalQualQueryRow = &message{name: "EvalQualQueryRow", fields: []field{
+var evalQualQueryRow = &message{name: "EvalQualQueryRow", allResourceFields: true, fields: []field{
 	{name: "Kind", kind: kindU8, named: "QualKind"},
 	{name: "HasWorkType", kind: kindBool},
 	{name: "WorkTypeIdx", kind: kindU32},
@@ -1447,16 +1449,16 @@ var evalQualQueryRow = &message{name: "EvalQualQueryRow", fields: []field{
 // 工时判定：DurSubjectOperator 从 StartUs 按 OperatorIdx 人员日历推 WorkUs 有效工时（0 是点事件）；DurSubjectGlobal 是
 // 永久人员已删除的自制工序，按全局工作日历推；DurSubjectExternal 是外协，按自然时长 WorkUs。后两者 OperatorIdx 为 0。
 var evalDurQueryRow = &message{name: "EvalDurQueryRow", fields: []field{
-	{name: "Subject", kind: kindU8, named: "DurSubject"},
+	{name: "Subject", kind: kindU8, named: "DurSubject", resource: true},
 	{name: "Urgent", kind: kindBool},
-	{name: "OperatorIdx", kind: kindU32},
+	{name: "OperatorIdx", kind: kindU32, resource: true},
 	{name: "StartUs", kind: kindI64},
 	{name: "EndUs", kind: kindI64},
 	{name: "WorkUs", kind: kindI64},
 }}
 
 // 停机查询：正时长占机区间 [StartUs, EndUs) 是否与该设备停机重叠。
-var evalDowntimeQueryRow = &message{name: "EvalDowntimeQueryRow", fields: []field{
+var evalDowntimeQueryRow = &message{name: "EvalDowntimeQueryRow", allResourceFields: true, fields: []field{
 	{name: "MachineIdx", kind: kindU32},
 	{name: "StartUs", kind: kindI64},
 	{name: "EndUs", kind: kindI64},
@@ -1494,30 +1496,30 @@ var evalOccIntervalRow = &message{name: "EvalOccIntervalRow", fields: []field{
 	{name: "OperationIdx", kind: kindU32},
 	{name: "Role", kind: kindU8, named: "OccRole"},
 	{name: "TaskIdx", kind: kindU32},
-	{name: "HasMachine", kind: kindBool},
-	{name: "MachineIdx", kind: kindU32},
-	{name: "HasOperator", kind: kindBool},
-	{name: "OperatorIdx", kind: kindU32},
+	{name: "HasMachine", kind: kindBool, resource: true},
+	{name: "MachineIdx", kind: kindU32, resource: true},
+	{name: "HasOperator", kind: kindBool, resource: true},
+	{name: "OperatorIdx", kind: kindU32, resource: true},
 }}
 
 // 资源持有者：工序 OperationIdx 在恰好一种资源（设备或人员）上释放未知或实际占用时间不完整。
 var evalOccHolderRow = &message{name: "EvalOccHolderRow", fields: []field{
 	{name: "Kind", kind: kindU8, named: "OccHold"},
 	{name: "OperationIdx", kind: kindU32},
-	{name: "HasMachine", kind: kindBool},
-	{name: "MachineIdx", kind: kindU32},
-	{name: "HasOperator", kind: kindBool},
-	{name: "OperatorIdx", kind: kindU32},
+	{name: "HasMachine", kind: kindBool, resource: true},
+	{name: "MachineIdx", kind: kindU32, resource: true},
+	{name: "HasOperator", kind: kindBool, resource: true},
+	{name: "OperatorIdx", kind: kindU32, resource: true},
 }}
 
 // 释放核对：一条自制试调行当前侧要用的、仍在现场的设备与人员。
 var evalOccCheckRow = &message{name: "EvalOccCheckRow", fields: []field{
 	{name: "TaskIdx", kind: kindU32},
 	{name: "OperationIdx", kind: kindU32},
-	{name: "HasMachine", kind: kindBool},
-	{name: "MachineIdx", kind: kindU32},
-	{name: "HasOperator", kind: kindBool},
-	{name: "OperatorIdx", kind: kindU32},
+	{name: "HasMachine", kind: kindBool, resource: true},
+	{name: "MachineIdx", kind: kindU32, resource: true},
+	{name: "HasOperator", kind: kindBool, resource: true},
+	{name: "OperatorIdx", kind: kindU32, resource: true},
 }}
 
 // 采用占用段：候选计划段（IsHistory 为 false）与历史实占段，落在各自的设备、人员时间轴上。
@@ -1525,10 +1527,10 @@ var evalAdoptSegmentRow = &message{name: "EvalAdoptSegmentRow", fields: []field{
 	{name: "StartUs", kind: kindI64},
 	{name: "EndUs", kind: kindI64},
 	{name: "IsHistory", kind: kindBool},
-	{name: "HasMachine", kind: kindBool},
-	{name: "MachineIdx", kind: kindU32},
-	{name: "HasOperator", kind: kindBool},
-	{name: "OperatorIdx", kind: kindU32},
+	{name: "HasMachine", kind: kindBool, resource: true},
+	{name: "MachineIdx", kind: kindU32, resource: true},
+	{name: "HasOperator", kind: kindBool, resource: true},
+	{name: "OperatorIdx", kind: kindU32, resource: true},
 }}
 
 // 调整：按请求开工 StartUs 估一条安排、不提前开工；外协 WorkUs 是周期（OperatorIdx 为 0），自制 WorkUs 为 0 是点事件。
@@ -1536,7 +1538,7 @@ var evalAdjustmentRow = &message{name: "EvalAdjustmentRow", fields: []field{
 	{name: "StartUs", kind: kindI64},
 	{name: "External", kind: kindBool},
 	{name: "Urgent", kind: kindBool},
-	{name: "OperatorIdx", kind: kindU32},
+	{name: "OperatorIdx", kind: kindU32, resource: true},
 	{name: "WorkUs", kind: kindI64},
 }}
 
@@ -1552,7 +1554,7 @@ var evalCascadeRow = &message{name: "EvalCascadeRow", fields: []field{
 	{name: "Blocked", kind: kindBool},
 	{name: "External", kind: kindBool},
 	{name: "Urgent", kind: kindBool},
-	{name: "OperatorIdx", kind: kindU32},
+	{name: "OperatorIdx", kind: kindU32, resource: true},
 	{name: "WorkUs", kind: kindI64},
 	{name: "HasPause", kind: kindBool},
 	{name: "PauseReleaseUs", kind: kindI64},
@@ -1613,33 +1615,33 @@ var evalCascadeAppliedRow = &message{name: "EvalCascadeAppliedRow", fields: []fi
 
 var evalRequest = &message{name: "EvalRequest", fields: []field{
 	{name: "Mode", kind: kindU8, named: "EvalMode"},
-	{name: "MachineCount", kind: kindU32},
-	{name: "OperatorCount", kind: kindU32},
-	{name: "CalFirstDay", kind: kindI32},
-	{name: "CalLastDay", kind: kindI32},
-	{name: "CalDefaultPeriodSet", kind: kindU32},
+	{name: "MachineCount", kind: kindU32, resource: true},
+	{name: "OperatorCount", kind: kindU32, resource: true},
+	{name: "CalFirstDay", kind: kindI32, resource: true},
+	{name: "CalLastDay", kind: kindI32, resource: true},
+	{name: "CalDefaultPeriodSet", kind: kindU32, resource: true},
 	{name: "MaxOccupancyIssues", kind: kindU32},
 	{name: "OccResourceUnknown", kind: kindBool},
 	{name: "PredRowEdgeCount", kind: kindU32},
 	{name: "CascadePrimaryRow", kind: kindU32},
 	// CascadePrimaryUnchanged：拖动行所选设备与人员的永久身份没换（只变工时依据不算换）；新区间又等于当前区间时不顺延。
 	{name: "CascadePrimaryUnchanged", kind: kindBool},
-	{name: "CalPeriodSets", kind: kindList, row: calPeriodSetRow},
-	{name: "CalPeriods", kind: kindList, row: calPeriodRow},
-	{name: "CalGlobalDays", kind: kindList, row: calGlobalDayRow},
-	{name: "CalPersonalDays", kind: kindList, row: calPersonalDayRow},
-	{name: "CalShiftProfiles", kind: kindList, row: calShiftProfileRow},
-	{name: "CalShiftDays", kind: kindList, row: calShiftDayRow},
-	{name: "CalMachines", kind: kindList, row: calMachineRow},
-	{name: "CalOperators", kind: kindList, row: calOperatorRow},
-	{name: "Downtimes", kind: kindList, row: downtimeInputRow},
-	{name: "QualMachineTypes", kind: kindList, row: rcMachineTypeInputRow},
-	{name: "QualAuthorizations", kind: kindList, row: rcAuthorizationInputRow},
-	{name: "QualOperators", kind: kindList, row: rcOperatorInputRow},
-	{name: "QualSkills", kind: kindList, row: rcSkillInputRow},
-	{name: "QualQueries", kind: kindList, row: evalQualQueryRow},
-	{name: "DurQueries", kind: kindList, row: evalDurQueryRow},
-	{name: "DowntimeQueries", kind: kindList, row: evalDowntimeQueryRow},
+	{name: "CalPeriodSets", kind: kindList, row: calPeriodSetRow, resource: true},
+	{name: "CalPeriods", kind: kindList, row: calPeriodRow, resource: true},
+	{name: "CalGlobalDays", kind: kindList, row: calGlobalDayRow, resource: true},
+	{name: "CalPersonalDays", kind: kindList, row: calPersonalDayRow, resource: true},
+	{name: "CalShiftProfiles", kind: kindList, row: calShiftProfileRow, resource: true},
+	{name: "CalShiftDays", kind: kindList, row: calShiftDayRow, resource: true},
+	{name: "CalMachines", kind: kindList, row: calMachineRow, resource: true},
+	{name: "CalOperators", kind: kindList, row: calOperatorRow, resource: true},
+	{name: "Downtimes", kind: kindList, row: downtimeInputRow, resource: true},
+	{name: "QualMachineTypes", kind: kindList, row: rcMachineTypeInputRow, resource: true},
+	{name: "QualAuthorizations", kind: kindList, row: rcAuthorizationInputRow, resource: true},
+	{name: "QualOperators", kind: kindList, row: rcOperatorInputRow, resource: true},
+	{name: "QualSkills", kind: kindList, row: rcSkillInputRow, resource: true},
+	{name: "QualQueries", kind: kindList, row: evalQualQueryRow, resource: true},
+	{name: "DurQueries", kind: kindList, row: evalDurQueryRow, resource: true},
+	{name: "DowntimeQueries", kind: kindList, row: evalDowntimeQueryRow, resource: true},
 	{name: "BoundQueries", kind: kindList, row: evalBoundQueryRow},
 	{name: "PredEdges", kind: kindList, row: evalPredEdgeRow},
 	{name: "SplitGroups", kind: kindList, row: evalCountRow},
@@ -1706,10 +1708,10 @@ var pfChainRow = &message{name: "PfChainRow", fields: []field{
 	{name: "Mandatory", kind: kindBool},
 	{name: "HasWorkType", kind: kindBool},
 	{name: "WorkTypeIdx", kind: kindU32},
-	{name: "HasMachine", kind: kindBool},
-	{name: "MachineIdx", kind: kindU32},
-	{name: "HasOperator", kind: kindBool},
-	{name: "OperatorIdx", kind: kindU32},
+	{name: "HasMachine", kind: kindBool, resource: true},
+	{name: "MachineIdx", kind: kindU32, resource: true},
+	{name: "HasOperator", kind: kindBool, resource: true},
+	{name: "OperatorIdx", kind: kindU32, resource: true},
 	{name: "SlotWorkUs", kind: kindI64},
 	{name: "ReleaseUs", kind: kindI64},
 	{name: "ExtCycleUs", kind: kindI64},
@@ -1730,18 +1732,18 @@ var pfLedgerRow = &message{name: "PfLedgerRow", fields: []field{
 	{name: "FirstStartUs", kind: kindI64},
 	{name: "StartUs", kind: kindI64},
 	{name: "EndUs", kind: kindI64},
-	{name: "HasMachine", kind: kindBool},
-	{name: "MachineIdx", kind: kindU32},
-	{name: "HasOperator", kind: kindBool},
-	{name: "OperatorIdx", kind: kindU32},
+	{name: "HasMachine", kind: kindBool, resource: true},
+	{name: "MachineIdx", kind: kindU32, resource: true},
+	{name: "HasOperator", kind: kindBool, resource: true},
+	{name: "OperatorIdx", kind: kindU32, resource: true},
 	{name: "SegCount", kind: kindU32},
 }}
 
 var pfFrozenSegRow = &message{name: "PfFrozenSegRow", fields: []field{
 	{name: "StartUs", kind: kindI64},
 	{name: "EndUs", kind: kindI64},
-	{name: "MachineIdx", kind: kindU32},
-	{name: "OperatorIdx", kind: kindU32},
+	{name: "MachineIdx", kind: kindU32, resource: true},
+	{name: "OperatorIdx", kind: kindU32, resource: true},
 }}
 
 // 合并外协组按实际周期推导的未报工成员（Evaluate），按 OpIdx 严格升序。
@@ -1764,10 +1766,10 @@ var pfSeedRow = &message{name: "PfSeedRow", fields: []field{
 	{name: "External", kind: kindBool},
 	{name: "HasWorkType", kind: kindBool},
 	{name: "WorkTypeIdx", kind: kindU32},
-	{name: "HasMachine", kind: kindBool},
-	{name: "MachineIdx", kind: kindU32},
-	{name: "HasOperator", kind: kindBool},
-	{name: "OperatorIdx", kind: kindU32},
+	{name: "HasMachine", kind: kindBool, resource: true},
+	{name: "MachineIdx", kind: kindU32, resource: true},
+	{name: "HasOperator", kind: kindBool, resource: true},
+	{name: "OperatorIdx", kind: kindU32, resource: true},
 	{name: "FieldGaps", kind: kindBool},
 	{name: "MaterialBlocked", kind: kindBool},
 	{name: "HasMaterialDay", kind: kindBool},
@@ -1783,17 +1785,17 @@ var pfOutsideRow = &message{name: "PfOutsideRow", fields: []field{
 	{name: "OpID", kind: kindI64},
 	{name: "StartUs", kind: kindI64},
 	{name: "EndUs", kind: kindI64},
-	{name: "MachineIdx", kind: kindU32},
-	{name: "OperatorIdx", kind: kindU32},
+	{name: "MachineIdx", kind: kindU32, resource: true},
+	{name: "OperatorIdx", kind: kindU32, resource: true},
 }}
 
 // 范围外未证占用区间的设备、人员（Evaluate、DiagnoseSkipped），各按下标严格升序。
 var pfUnprovenMachineRow = &message{name: "PfUnprovenMachineRow", fields: []field{
-	{name: "MachineIdx", kind: kindU32},
+	{name: "MachineIdx", kind: kindU32, resource: true},
 }}
 
 var pfUnprovenOperatorRow = &message{name: "PfUnprovenOperatorRow", fields: []field{
-	{name: "OperatorIdx", kind: kindU32},
+	{name: "OperatorIdx", kind: kindU32, resource: true},
 }}
 
 // 跳过诊断的固定窗（DiagnoseSkipped，与 PfOps 对齐）：Seeded 时本行是保留种子、SeedEndUs 是它的原安排完工；HasRelease 时
@@ -1900,33 +1902,31 @@ var pfHardReasonRow = &message{name: "PfHardReasonRow", fields: []field{
 }}
 
 // 请求标量：WindowStartUs 是排产起点；WindowEndExclUs 是排产止日次日零点，只在 EvaluateCapacity 时非 0；AutoAssign 是缺资源
-// 按自动派工（Evaluate、DiagnoseSkipped）；ResourceAdmission 是范围外占用已证、要做资源准入（Evaluate）；EvaluateCapacity 是要
-// 算有界名义产能概览（Evaluate）。
+// 按自动派工（Evaluate、DiagnoseSkipped）；EvaluateCapacity 是要算有界名义产能概览（Evaluate）。
 var preflightRequest = &message{name: "PreflightRequest", fields: []field{
 	{name: "Mode", kind: kindU8, named: "PreflightMode"},
-	{name: "MachineCount", kind: kindU32},
-	{name: "OperatorCount", kind: kindU32},
-	{name: "CalFirstDay", kind: kindI32},
-	{name: "CalLastDay", kind: kindI32},
-	{name: "CalDefaultPeriodSet", kind: kindU32},
+	{name: "MachineCount", kind: kindU32, resource: true},
+	{name: "OperatorCount", kind: kindU32, resource: true},
+	{name: "CalFirstDay", kind: kindI32, resource: true},
+	{name: "CalLastDay", kind: kindI32, resource: true},
+	{name: "CalDefaultPeriodSet", kind: kindU32, resource: true},
 	{name: "WindowStartUs", kind: kindI64},
 	{name: "WindowEndExclUs", kind: kindI64},
 	{name: "AutoAssign", kind: kindBool},
-	{name: "ResourceAdmission", kind: kindBool},
 	{name: "EvaluateCapacity", kind: kindBool},
-	{name: "CalPeriodSets", kind: kindList, row: calPeriodSetRow},
-	{name: "CalPeriods", kind: kindList, row: calPeriodRow},
-	{name: "CalGlobalDays", kind: kindList, row: calGlobalDayRow},
-	{name: "CalPersonalDays", kind: kindList, row: calPersonalDayRow},
-	{name: "CalShiftProfiles", kind: kindList, row: calShiftProfileRow},
-	{name: "CalShiftDays", kind: kindList, row: calShiftDayRow},
-	{name: "CalMachines", kind: kindList, row: calMachineRow},
-	{name: "CalOperators", kind: kindList, row: calOperatorRow},
-	{name: "Downtimes", kind: kindList, row: downtimeInputRow},
-	{name: "QualMachineTypes", kind: kindList, row: rcMachineTypeInputRow},
-	{name: "QualAuthorizations", kind: kindList, row: rcAuthorizationInputRow},
-	{name: "QualOperators", kind: kindList, row: rcOperatorInputRow},
-	{name: "QualSkills", kind: kindList, row: rcSkillInputRow},
+	{name: "CalPeriodSets", kind: kindList, row: calPeriodSetRow, resource: true},
+	{name: "CalPeriods", kind: kindList, row: calPeriodRow, resource: true},
+	{name: "CalGlobalDays", kind: kindList, row: calGlobalDayRow, resource: true},
+	{name: "CalPersonalDays", kind: kindList, row: calPersonalDayRow, resource: true},
+	{name: "CalShiftProfiles", kind: kindList, row: calShiftProfileRow, resource: true},
+	{name: "CalShiftDays", kind: kindList, row: calShiftDayRow, resource: true},
+	{name: "CalMachines", kind: kindList, row: calMachineRow, resource: true},
+	{name: "CalOperators", kind: kindList, row: calOperatorRow, resource: true},
+	{name: "Downtimes", kind: kindList, row: downtimeInputRow, resource: true},
+	{name: "QualMachineTypes", kind: kindList, row: rcMachineTypeInputRow, resource: true},
+	{name: "QualAuthorizations", kind: kindList, row: rcAuthorizationInputRow, resource: true},
+	{name: "QualOperators", kind: kindList, row: rcOperatorInputRow, resource: true},
+	{name: "QualSkills", kind: kindList, row: rcSkillInputRow, resource: true},
 	{name: "PfOps", kind: kindList, row: pfOpRow},
 	{name: "PfPreds", kind: kindList, row: pfIndexRow},
 	{name: "PfChain", kind: kindList, row: pfChainRow},
@@ -1935,8 +1935,8 @@ var preflightRequest = &message{name: "PreflightRequest", fields: []field{
 	{name: "PfCycles", kind: kindList, row: pfCycleRow},
 	{name: "PfSeeds", kind: kindList, row: pfSeedRow},
 	{name: "PfOutside", kind: kindList, row: pfOutsideRow},
-	{name: "PfUnprovenMachines", kind: kindList, row: pfUnprovenMachineRow},
-	{name: "PfUnprovenOperators", kind: kindList, row: pfUnprovenOperatorRow},
+	{name: "PfUnprovenMachines", kind: kindList, row: pfUnprovenMachineRow, resource: true},
+	{name: "PfUnprovenOperators", kind: kindList, row: pfUnprovenOperatorRow, resource: true},
 	{name: "PfFixed", kind: kindList, row: pfFixedRow},
 }}
 
@@ -1982,7 +1982,7 @@ var preflightResponse = &message{name: "PreflightResponse", fields: []field{
 // 整数微秒（本地无时区时刻按纪元微秒），日是纪元日。日历上下文须覆盖派工评分与日历可达证明要查的全部工作时段（含早于窗口的历史交期）。
 
 // 授权：(MachineIdx, OperatorIdx) 严格升序。授权秩 = (IsPrimary ? 0 : 1) × 10 + SkillLevel，越小越优先。
-var solveAuthorizationRow = &message{name: "SolveAuthorizationRow", fields: []field{
+var solveAuthorizationRow = &message{name: "SolveAuthorizationRow", allResourceFields: true, fields: []field{
 	{name: "MachineIdx", kind: kindU32},
 	{name: "OperatorIdx", kind: kindU32},
 	{name: "IsPrimary", kind: kindBool},
@@ -2029,10 +2029,10 @@ var solveOpRow = &message{name: "SolveOpRow", fields: []field{
 	{name: "ExtGroupIdx", kind: kindU32},
 	{name: "HasPiece", kind: kindBool},
 	{name: "PieceIdx", kind: kindU32},
-	{name: "HasMachine", kind: kindBool},
-	{name: "MachineIdx", kind: kindU32},
-	{name: "HasOperator", kind: kindBool},
-	{name: "OperatorIdx", kind: kindU32},
+	{name: "HasMachine", kind: kindBool, resource: true},
+	{name: "MachineIdx", kind: kindU32, resource: true},
+	{name: "HasOperator", kind: kindBool, resource: true},
+	{name: "OperatorIdx", kind: kindU32, resource: true},
 	{name: "WorkUs", kind: kindI64},
 	{name: "HasMaterialDay", kind: kindBool},
 	{name: "MaterialDay", kind: kindI32},
@@ -2060,18 +2060,18 @@ var solveExtGroupRow = &message{name: "SolveExtGroupRow", fields: []field{
 var solveSeedRow = &message{name: "SolveSeedRow", fields: []field{
 	{name: "OpIdx", kind: kindU32},
 	{name: "Kind", kind: kindU8, named: "SolveSeedKind"},
-	{name: "HasMachine", kind: kindBool},
-	{name: "MachineIdx", kind: kindU32},
-	{name: "HasOperator", kind: kindBool},
-	{name: "OperatorIdx", kind: kindU32},
+	{name: "HasMachine", kind: kindBool, resource: true},
+	{name: "MachineIdx", kind: kindU32, resource: true},
+	{name: "HasOperator", kind: kindBool, resource: true},
+	{name: "OperatorIdx", kind: kindU32, resource: true},
 	{name: "StartUs", kind: kindI64},
 	{name: "EndUs", kind: kindI64},
 	{name: "SegCount", kind: kindU32},
 }}
 
 var solveSeedSegRow = &message{name: "SolveSeedSegRow", fields: []field{
-	{name: "MachineIdx", kind: kindU32},
-	{name: "OperatorIdx", kind: kindU32},
+	{name: "MachineIdx", kind: kindU32, resource: true},
+	{name: "OperatorIdx", kind: kindU32, resource: true},
 	{name: "StartUs", kind: kindI64},
 	{name: "EndUs", kind: kindI64},
 }}
@@ -2083,14 +2083,14 @@ var solveFillRow = &message{name: "SolveFillRow", fields: []field{
 	{name: "OpIdx", kind: kindU32},
 	{name: "StartUs", kind: kindI64},
 	{name: "EndUs", kind: kindI64},
-	{name: "HasMachine", kind: kindBool},
-	{name: "MachineIdx", kind: kindU32},
-	{name: "HasOperator", kind: kindBool},
-	{name: "OperatorIdx", kind: kindU32},
+	{name: "HasMachine", kind: kindBool, resource: true},
+	{name: "MachineIdx", kind: kindU32, resource: true},
+	{name: "HasOperator", kind: kindBool, resource: true},
+	{name: "OperatorIdx", kind: kindU32, resource: true},
 }}
 
 // 可用时刻不明的本厂资源：(IsOperator, ResourceIdx) 严格升序。
-var solveUnprovenRow = &message{name: "SolveUnprovenRow", fields: []field{
+var solveUnprovenRow = &message{name: "SolveUnprovenRow", allResourceFields: true, fields: []field{
 	{name: "IsOperator", kind: kindBool},
 	{name: "ResourceIdx", kind: kindU32},
 }}
@@ -2099,8 +2099,8 @@ var solveUnprovenRow = &message{name: "SolveUnprovenRow", fields: []field{
 // 批次进度、不出结果行；OpID 命中本次工序行的是暂停工序的历史段。
 var solveOutsideRow = &message{name: "SolveOutsideRow", fields: []field{
 	{name: "OpID", kind: kindI64},
-	{name: "MachineIdx", kind: kindU32},
-	{name: "OperatorIdx", kind: kindU32},
+	{name: "MachineIdx", kind: kindU32, resource: true},
+	{name: "OperatorIdx", kind: kindU32, resource: true},
 	{name: "HasWorkType", kind: kindBool},
 	{name: "WorkTypeIdx", kind: kindU32},
 	{name: "StartUs", kind: kindI64},
@@ -2109,7 +2109,7 @@ var solveOutsideRow = &message{name: "SolveOutsideRow", fields: []field{
 
 // 纯换型背景：窗前已结案实绩，只作最终换型统计的左邻背景，不进时间线、不计忙时。
 var solveChangeoverBgRow = &message{name: "SolveChangeoverBgRow", fields: []field{
-	{name: "MachineIdx", kind: kindU32},
+	{name: "MachineIdx", kind: kindU32, resource: true},
 	{name: "HasWorkType", kind: kindBool},
 	{name: "WorkTypeIdx", kind: kindU32},
 	{name: "OpID", kind: kindI64},
@@ -2132,26 +2132,26 @@ var solveRequest = &message{name: "SolveRequest", fields: []field{
 	{name: "AutoAssign", kind: kindBool},
 	{name: "PriorityWeight", kind: kindU16},
 	{name: "DueWeight", kind: kindU16},
-	{name: "MachineCount", kind: kindU32},
-	{name: "OperatorCount", kind: kindU32},
-	{name: "CalFirstDay", kind: kindI32},
-	{name: "CalLastDay", kind: kindI32},
-	{name: "CalDefaultPeriodSet", kind: kindU32},
+	{name: "MachineCount", kind: kindU32, resource: true},
+	{name: "OperatorCount", kind: kindU32, resource: true},
+	{name: "CalFirstDay", kind: kindI32, resource: true},
+	{name: "CalLastDay", kind: kindI32, resource: true},
+	{name: "CalDefaultPeriodSet", kind: kindU32, resource: true},
 	{name: "WindowStartUs", kind: kindI64},
 	{name: "WindowEndExclUs", kind: kindI64},
-	{name: "CalPeriodSets", kind: kindList, row: calPeriodSetRow},
-	{name: "CalPeriods", kind: kindList, row: calPeriodRow},
-	{name: "CalGlobalDays", kind: kindList, row: calGlobalDayRow},
-	{name: "CalPersonalDays", kind: kindList, row: calPersonalDayRow},
-	{name: "CalShiftProfiles", kind: kindList, row: calShiftProfileRow},
-	{name: "CalShiftDays", kind: kindList, row: calShiftDayRow},
-	{name: "CalMachines", kind: kindList, row: calMachineRow},
-	{name: "CalOperators", kind: kindList, row: calOperatorRow},
-	{name: "Downtimes", kind: kindList, row: downtimeInputRow},
-	{name: "QualMachineTypes", kind: kindList, row: rcMachineTypeInputRow},
-	{name: "SolveAuthorizations", kind: kindList, row: solveAuthorizationRow},
-	{name: "QualOperators", kind: kindList, row: rcOperatorInputRow},
-	{name: "QualSkills", kind: kindList, row: rcSkillInputRow},
+	{name: "CalPeriodSets", kind: kindList, row: calPeriodSetRow, resource: true},
+	{name: "CalPeriods", kind: kindList, row: calPeriodRow, resource: true},
+	{name: "CalGlobalDays", kind: kindList, row: calGlobalDayRow, resource: true},
+	{name: "CalPersonalDays", kind: kindList, row: calPersonalDayRow, resource: true},
+	{name: "CalShiftProfiles", kind: kindList, row: calShiftProfileRow, resource: true},
+	{name: "CalShiftDays", kind: kindList, row: calShiftDayRow, resource: true},
+	{name: "CalMachines", kind: kindList, row: calMachineRow, resource: true},
+	{name: "CalOperators", kind: kindList, row: calOperatorRow, resource: true},
+	{name: "Downtimes", kind: kindList, row: downtimeInputRow, resource: true},
+	{name: "QualMachineTypes", kind: kindList, row: rcMachineTypeInputRow, resource: true},
+	{name: "SolveAuthorizations", kind: kindList, row: solveAuthorizationRow, resource: true},
+	{name: "QualOperators", kind: kindList, row: rcOperatorInputRow, resource: true},
+	{name: "QualSkills", kind: kindList, row: rcSkillInputRow, resource: true},
 	{name: "SolveBatches", kind: kindList, row: solveBatchRow},
 	{name: "SolveOps", kind: kindList, row: solveOpRow},
 	{name: "SolvePreds", kind: kindList, row: solvePredRow},
@@ -2159,7 +2159,7 @@ var solveRequest = &message{name: "SolveRequest", fields: []field{
 	{name: "SolveSeeds", kind: kindList, row: solveSeedRow},
 	{name: "SolveSeedSegs", kind: kindList, row: solveSeedSegRow},
 	{name: "SolveFills", kind: kindList, row: solveFillRow},
-	{name: "SolveUnproven", kind: kindList, row: solveUnprovenRow},
+	{name: "SolveUnproven", kind: kindList, row: solveUnprovenRow, resource: true},
 	{name: "SolveOutside", kind: kindList, row: solveOutsideRow},
 	{name: "SolveChangeoverBg", kind: kindList, row: solveChangeoverBgRow},
 }}
@@ -3293,6 +3293,14 @@ func generatePython(hash uint64, rows []*message) []byte {
 	e.p("    schema_hash, frame_kind, command_id, reserved, request_seq, det_len, obs_len = _RESPONSE_HEADER.unpack(buf)")
 	e.p("    if schema_hash != WIRE_SCHEMA_HASH or reserved != 0:")
 	e.p(`        raise WireFormatError("内核响应帧头与协议表不符")`)
+	e.p("    if frame_kind in (FRAME_OK, FRAME_ADMISSION_REJECTED):")
+	e.p("        if obs_len != _COMMAND_OBSERVATION_HEAD_0.size:")
+	e.p(`            raise WireFormatError("内核响应帧头与协议表不符")`)
+	e.p("    elif frame_kind == FRAME_SOLVE_PROGRESS:")
+	e.p("        if obs_len != 0:")
+	e.p(`            raise WireFormatError("内核响应帧头与协议表不符")`)
+	e.p("    else:")
+	e.p(`        raise WireFormatError("内核响应帧头与协议表不符")`)
 	e.p("    return ResponseHeader(frame_kind, command_id, request_seq, det_len, obs_len)")
 	e.codecFunctions()
 	return e.b.Bytes()
@@ -3321,6 +3329,53 @@ func (e *pyEmitter) codecFunctions() {
 	}
 }
 
+// collectRequestResourceFields 只从请求方向（pythonEncodes）的消息及其行表收集受 gatecheck T1 监管的字段，
+// 键形如 "StructName.FieldName"，按字典序去重排序。
+func collectRequestResourceFields() []string {
+	var out []string
+	seenMsg := map[string]bool{}
+	var visit func(m *message)
+	visit = func(m *message) {
+		if seenMsg[m.name] {
+			return
+		}
+		seenMsg[m.name] = true
+		for _, f := range m.fields {
+			if f.kind == kindPad3 {
+				continue
+			}
+			if m.allResourceFields || f.resource {
+				out = append(out, m.name+"."+f.name)
+			}
+			if f.kind == kindList {
+				visit(f.row)
+			}
+		}
+	}
+	for _, t := range topMessages {
+		if t.dir == pythonEncodes {
+			visit(t.msg)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func generateGatecheckWireResources() ([]byte, error) {
+	g := &goEmitter{}
+	g.p(generatedNotice)
+	g.p("")
+	g.p("package main")
+	g.p("")
+	g.p("// wireResourceFieldSpecs 是 internal/wire 请求方向受 T1 监管的资源、日历、班次、停机与资质字段清单（键为 StructName.FieldName）。")
+	g.p("var wireResourceFieldSpecs = map[string]bool{")
+	for _, key := range collectRequestResourceFields() {
+		g.p("%q: true,", key)
+	}
+	g.p("}")
+	return format.Source(g.b.Bytes())
+}
+
 // ---------------------------------------------------------------- 入口
 
 // output 是一份生成物：路径与它应有的内容。
@@ -3339,10 +3394,15 @@ func outputs(moduleRoot string, hash uint64) ([]output, error) {
 	if err != nil {
 		return nil, fmt.Errorf("format wire_mirror_gen_test.go: %w", err)
 	}
+	gatecheckResourcesGo, err := generateGatecheckWireResources()
+	if err != nil {
+		return nil, fmt.Errorf("format wire_resources_gen.go: %w", err)
+	}
 	return []output{
 		{filepath.Join(moduleRoot, "internal", "wire", "wire_gen.go"), wireGo},
 		{filepath.Join(moduleRoot, "cmd", "aps-solver", "wire_mirror_gen_test.go"), mirrorGo},
 		{filepath.Join(moduleRoot, "..", "core", "infrastructure", "wire_codec.py"), generatePython(hash, rows)},
+		{filepath.Join(moduleRoot, "cmd", "gatecheck", "wire_resources_gen.go"), gatecheckResourcesGo},
 	}, nil
 }
 

@@ -16,7 +16,7 @@ from typing import Optional, Set, Tuple
 
 from .static_index import FUNCTIONS_FILE
 
-_FIRST_PARTY = ("src", "core", "web", "data", "app", "tools", "scripts", "desktop")
+_FIRST_PARTY = ("src", "core", "web", "data", "app", "tools", "scripts")
 _EXCLUDE = {
     ".git",
     "__pycache__",

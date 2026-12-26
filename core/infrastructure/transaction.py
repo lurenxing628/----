@@ -11,22 +11,9 @@ logger = logging.getLogger(__name__)
 class _TxLocal(threading.local):
     def __init__(self) -> None:
         self.depth_map: Dict[int, int] = {}
-        self.poison_map: Dict[int, BaseException] = {}
 
 
 _TX_LOCAL = _TxLocal()
-
-
-def _mark_poisoned(conn, exc: BaseException) -> None:
-    _TX_LOCAL.poison_map[id(conn)] = exc
-
-
-def _poison_reason(conn) -> Optional[BaseException]:
-    return _TX_LOCAL.poison_map.get(id(conn))
-
-
-def _clear_poison(conn) -> None:
-    _TX_LOCAL.poison_map.pop(id(conn), None)
 
 
 def _inc_depth(conn) -> int:
@@ -61,7 +48,7 @@ def in_transaction_context(conn) -> bool:
 def has_active_transaction_on_current_thread() -> bool:
     """当前线程是否正处在任一连接的 ``TransactionManager.transaction()`` 上下文里（读快照与写事务都算）。
 
-    用途：跨进程内核调用只许发生在一切 SQLite 事务之外，``KernelSession.call`` 进门先查这里。"""
+    用途：跨进程内核调用只许发生在一切 SQLite 事务之外，``KernelSession`` 发帧前先查这里。"""
     return bool(_TX_LOCAL.depth_map)
 
 
@@ -157,27 +144,17 @@ def _transaction_scope(conn, begin_sql: str) -> Iterator[None]:
         sp_name = _begin_scope(conn, depth, _owns_transaction(conn, depth), begin_sql)
         try:
             yield
-            reason = _poison_reason(conn)
-            if reason is not None:
-                raise RuntimeError(f"事务状态不可信，已阻止提交：{reason}") from reason
         except BaseException as e:
             try:
                 _rollback_scope(conn, sp_name)
             except Exception as rollback_exc:
-                _mark_poisoned(conn, rollback_exc)
                 logger.error(f"事务回滚失败，连接状态不可信：原始异常={e}; 回滚异常={rollback_exc}")
                 raise RuntimeError("事务回滚失败，连接状态不可信") from rollback_exc
             # 回滚成功只把原异常交还调用方；它由真正处理它的边界记一次（接口 5xx、后台作业、启动失败），
             # 业务拒绝（4xx）不当错误记录。
             raise
-        try:
-            _commit_scope(conn, sp_name)
-        except Exception as commit_exc:
-            _mark_poisoned(conn, commit_exc)
-            raise
+        _commit_scope(conn, sp_name)
     finally:
-        if depth <= 1:
-            _clear_poison(conn)
         _dec_depth(conn)
 
 
@@ -198,8 +175,6 @@ class TransactionManager:
         - 外层失败：整体回滚。
         - 若进入本上下文前连接已处于事务中（conn.in_transaction=True），则不在外层自动 commit/rollback，
           仅负责本层 SAVEPOINT 的 release/rollback（由外层事务边界负责提交/回滚）。
-        - 内层回滚失败会把连接标成不可信：外层不再提交，改为整体回滚并报错；这次回滚也失败时报回滚失败，
-          异常链依次保留回滚异常、阻止提交的原因和最初的不可信原因。
         - ``BEGIN``/``COMMIT`` 的 SQLite 原生异常（如锁忙）原样抛出，调用方据此判断能否重试。
         """
         begin_sql = "BEGIN IMMEDIATE" if begin_immediate else "BEGIN"

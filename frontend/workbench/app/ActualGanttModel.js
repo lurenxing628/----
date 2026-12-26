@@ -8,6 +8,10 @@ import PointContract from './PointContract.js';
 import PointGanttModel, { instant } from './PointGanttModel.js';
 import Hours from './shared/hours.js';
 import ArrangementExecutor from './ArrangementExecutor.js';
+import {
+  ACTUAL_GANTT_FEEDBACK_FILTER_LABELS as feedbackLabels,
+  ACTUAL_GANTT_LATE_FILTER_LABELS as lateLabels,
+} from './shared/generated/workbench-terms.generated.js';
 
 const HOUR = 3600000;
 const wire = (value) => new Date(value).toISOString().slice(0, 19);
@@ -19,8 +23,6 @@ const hours = (value) => WorkbenchFormat.hours(value, { digits: 2 });
 const pieceLabel = (task) => (task.piece_id === null ? '共同工序' : '分件 ' + task.piece_id);
 const taskLabel = (task) => task.batch_id + ' · ' + task.sequence + ' ' + task.process_label + ' · ' + pieceLabel(task);
 const views = { machine: '设备', operator: '人员', batch: '批次' };
-const lateLabels = { all: '全部工序', finishLate: '已晚完成', unclosed: '到期未确认完成' };
-const feedbackLabels = { all: '全部工序', reported: '有报工', unreported: '待报工' };
 // 这条工序的报工计不计有效工时：外协工序不填有效工时，与后端 processing_hours_apply 同一口径（来源取这一版排程行冻结的工作）。
 const isExternal = (item) => ArrangementExecutor.isExternal(item.task.source);
 const processingHoursApply = (item) => !isExternal(item);
@@ -368,18 +370,6 @@ function layoutPrepared(prepared, collapsed, { printing = false } = {}) {
     asOf: prepared.asOf,
   };
 }
-function visibleRows(rows, top, bottom) {
-  let low = 0,
-    high = rows.length;
-  while (low < high) {
-    const mid = (low + high) >> 1;
-    if (rows[mid].top + rows[mid].height <= top) low = mid + 1;
-    else high = mid;
-  }
-  const result = [];
-  for (let at = low; at < rows.length && rows[at].top < bottom; at++) result.push(rows[at]);
-  return result;
-}
 function visibleMarks(marks, modelStart, scale, left, viewport) {
   if (!marks.length || !(scale > 0) || !(viewport >= 0)) return marks;
   const minX = left - 12,
@@ -569,9 +559,6 @@ function graphLocations(model, graph) {
   }
   return result;
 }
-function tickStep(model, width) {
-  return PlanGanttModel.tickStep(model.start, model.end, width);
-}
 function tickLabel(step) {
   const unit = [
     [24 * HOUR, '天'],
@@ -580,9 +567,6 @@ function tickLabel(step) {
     [1000, '秒'],
   ].find(([size]) => step % size === 0);
   return step / unit[0] + ' ' + unit[1];
-}
-function ticks(model, width, left, viewport) {
-  return PlanGanttModel.ticks(model.start, model.end, width, left, viewport);
 }
 // 计划执行主体一句话：外协写这一版冻结的外协供应商，自制写计划设备 / 人员。悬浮说明与批次模式打印的工序行标签共用。
 const plannedResource = (t, labels) =>
@@ -708,14 +692,11 @@ const ActualGanttModel = {
   groupPrepared,
   selectPrepared,
   layoutPrepared,
-  visibleRows,
   visibleMarks,
   partLane,
   criticalParts,
   graphLocations,
-  tickStep,
   tickLabel,
-  ticks,
   describe,
   markTitle,
   metrics,
@@ -746,14 +727,11 @@ export {
   groupPrepared,
   selectPrepared,
   layoutPrepared,
-  visibleRows,
   visibleMarks,
   partLane,
   criticalParts,
   graphLocations,
-  tickStep,
   tickLabel,
-  ticks,
   describe,
   markTitle,
   metrics,

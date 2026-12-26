@@ -14,10 +14,6 @@ cell errors. created_at is an optional reference column, not an importable times
 
 from __future__ import annotations
 
-import codecs
-import csv
-from tempfile import SpooledTemporaryFile
-
 from core.errors import ValidationError
 from core.models.workbench_action_values import FileDownload
 from core.models.workbench_material_file import (
@@ -44,7 +40,11 @@ from core.services.common.excel_templates import (
     has_invalid_xlsx_text,
     mark_xlsx_text_cell,
 )
-from core.services.workbench.facts.bounded_export_stream import save_workbook_bytes
+from core.services.workbench.facts.bounded_export_stream import (
+    DEFAULT_SPOOL_MAX_BYTES,
+    save_workbook_bytes,
+    spooled_csv_bytes_with_count,
+)
 from core.services.workbench.facts.file_codec import NUMBER, decode_clear_or_text
 from core.services.workbench.facts.file_headers import match_headers
 from core.services.workbench.facts.file_source import (
@@ -59,7 +59,7 @@ from core.services.workbench.facts.process_file_xml import preserve_carriage_ret
 from core.services.workbench.facts.table_cells import number_text
 
 _FIELD_LABELS = dict(zip(COLUMNS, HEADERS))
-_SPOOL_BYTES = 4 * 1024 * 1024
+_SPOOL_BYTES = DEFAULT_SPOOL_MAX_BYTES
 _READ_MESSAGES = FileReadMessages(
     csv_encoding="CSV 的文字编码认不出来，请用 Excel 重新另存为 CSV。",
     csv_format="CSV 格式错误，请核对引号和分隔符。",
@@ -189,18 +189,13 @@ def write_material_file(rows, file_format, *, template=False):
 
 
 def _write_csv(rows, filename):
-    count = 0
-    with SpooledTemporaryFile(max_size=_SPOOL_BYTES, mode="w+b") as buffer:
-        text = codecs.getwriter("utf-8-sig")(buffer)
-        writer = csv.writer(text, lineterminator="\r\n")
-        writer.writerow(HEADERS)
-        for count, row in enumerate(rows, 1):
-            values = [_export_value(row[field], field, count + 1, "csv") for field in COLUMNS]
+    def _rows():
+        for row_no, row in enumerate(rows, 2):
+            values = [_export_value(row[field], field, row_no, "csv") for field in COLUMNS]
             # 文字前加撇号防公式和自动转换；库存数字不加，写成和页面一样的 7、0.0000001。
-            writer.writerow(["'" + value if type(value) is str else _number_text(value) for value in values])
-        text.flush()
-        buffer.seek(0)
-        content = buffer.read()
+            yield ["'" + value if type(value) is str else _number_text(value) for value in values]
+
+    content, count = spooled_csv_bytes_with_count(HEADERS, _rows(), spool_max_size=_SPOOL_BYTES)
     return FileDownload(filename + ".csv", "text/csv; charset=utf-8", content, count)
 
 
@@ -241,7 +236,7 @@ def _write_xlsx(rows, filename, template, descriptor):
         for count, row in enumerate(rows, 1):
             ws.append(_xlsx_row(ws, row, count + 1))
         filter_export_rows(ws, len(HEADERS), count)
-        add_enum_dropdowns(ws, descriptor, count, write_only=True)
+        add_enum_dropdowns(ws, descriptor, count)
         preserve_carriage_returns(ws)
         append_instruction_sheet(wb, descriptor)
         content = save_workbook_bytes(wb, spool_max_size=_SPOOL_BYTES)

@@ -343,10 +343,7 @@ func appendResourcePrev(prev [][]control, buckets [][]resourceSeg, caps []uint8,
 			return cmp.Or(cmp.Compare(a.endUs, b.endUs), cmp.Compare(a.order, b.order), cmp.Compare(a.local, b.local))
 		})
 		pool := make([]ganttCandidate, 0, int(cap)+1)
-		var active ganttActiveSet
-		if cap > 1 {
-			active.pos = map[uint32]int{}
-		}
+		active := ganttActiveSet{pos: map[uint32]int{}}
 		released, entered, exited := 0, 0, 0
 		for _, cur := range byStart {
 			for ; byEnd[released].endUs <= cur.startUs; released++ {

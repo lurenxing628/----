@@ -27,31 +27,26 @@ function useQuery(load, dependencies, { enabled = true, keep } = {}) {
   const [state, setState] = React.useState({ loading: enabled, result: null, error: null });
   const [revision, setRevision] = React.useState(0);
   const requested = React.useRef(null),
-    completed = React.useRef(null),
     kept = React.useRef(null);
   const identity = React.useMemo(() => ({}), dependencies.concat([revision]));
+  const current = state.identity === identity ? state : { loading: enabled, result: null, error: null };
   React.useEffect(() => {
     let active = true;
     const controller = new AbortController(),
       next = requested.current;
     requested.current = null;
-    const previous = completed.current && completed.current.identity === identity ? completed.current : null;
     if (!enabled) {
-      setState({ identity, loading: false, result: previous ? previous.result : null, error: null });
+      setState({ identity, loading: false, result: current.result, error: null });
       if (next) next.reject(new DOMException('读取已取消', 'AbortError'));
       return () => controller.abort();
     }
-    if (previous) {
-      setState({ identity, loading: false, result: previous.result, error: null });
-      return () => controller.abort();
-    }
+    if (current.result !== null) return undefined;
     setState({ identity, loading: true, result: null, error: null });
     Promise.resolve()
       .then(() => (next ? next.load : load)(controller.signal))
       .then(
         (result) => {
           if (active) {
-            completed.current = { identity, result };
             setState({ identity, loading: false, result, error: null });
             if (next) next.resolve(result);
           }
@@ -77,7 +72,6 @@ function useQuery(load, dependencies, { enabled = true, keep } = {}) {
     },
     [],
   );
-  const current = state.identity === identity ? state : { loading: enabled, result: null, error: null };
   usePendingRead(enabled && current.loading);
   if (current.result !== null) kept.current = keep === undefined ? null : { keep, result: current.result };
   else if (!current.loading || (kept.current && kept.current.keep !== keep)) kept.current = null;

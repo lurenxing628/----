@@ -15,6 +15,7 @@ import pytest
 
 from core.services.workbench.facts.archived_calendar import ArchivedCalendar, archived_calendar_tables
 from core.shared.local_datetime import datetime_to_us
+from core.shared.refs import new_ref
 from tests._support.schema_template import clone_schema_db
 from tests._support.sqlite_connection import open_test_connection
 from tests.workbench.wb_web_api_support import seeded_db_path as seeded_db_path
@@ -42,13 +43,13 @@ def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[()]
             (STAMP,),
         )
         conn.execute(
-            "INSERT INTO Operators(operator_id, name, status, max_concurrent_machines, remark, team_id, created_at, updated_at) "
-            "VALUES ('O1', '陈工', 'active', 1, '', 'T1', ?, ?)",
+            "INSERT INTO Operators(operator_id, name, status, max_concurrent_machines, remark, created_at, updated_at) "
+            "VALUES ('O1', '陈工', 'active', 1, '', ?, ?)",
             (STAMP, STAMP),
         )
         conn.execute(
-            "INSERT INTO Machines(machine_id, name, category, status, remark, team_id, created_at, updated_at) "
-            "VALUES ('M1', '车床1', 'precision', 'active', '', 'T1', ?, ?)",
+            "INSERT INTO Machines(machine_id, name, category, status, remark, created_at, updated_at) "
+            "VALUES ('M1', '车床1', 'precision', 'active', '', ?, ?)",
             (STAMP, STAMP),
         )
         conn.execute("INSERT INTO MachineOpTypes(machine_id, op_type_id) VALUES ('M1', 'OT1')")
@@ -182,9 +183,18 @@ def test_material_crud_import_export_stale_snapshot_and_master_overview(env: Tup
     stale_dl = client.get(f"{API}/exports/material", query_string={"export_ref": eref, "format": "csv"})
     assert stale_dl.status_code == 409 and stale_dl.get_json()["error"]["code"] == "snapshot_stale"
 
-    # 3) 主数据总览齐套诊断（含缺料项）
+    # 3) 主数据总览齐套诊断（核对物料 MAT-SEED 对应批次 B-MAT 缺料）
     overview = client.get(f"{API}/master-overview")
     assert overview.status_code == 200 and overview.get_json()["ok"] is True
+    ov_rows = overview.get_json()["data"]["rows"]
+    shortage_rows = [
+        row
+        for row in ov_rows
+        if row["business_code"] == "MAT-SEED"
+        and row.get("title") == "批次到料记录不足"
+        and "B-MAT" in row.get("evidence", "")
+    ]
+    assert len(shortage_rows) == 1
 
 
 def test_global_calendar_defaults_day_range_and_file_roundtrip(env: Tuple[Any, Path]) -> None:
@@ -345,6 +355,15 @@ def test_operator_calendar_day_and_range_lifecycle(env: Tuple[Any, Path]) -> Non
         },
     )
     assert rc.status_code == 200, rc.get_json()
+    after_range = client.get(
+        f"{API}/entities/operator/{op_ref}/calendar/month", query_string={"year": 2026, "month": 10}
+    )
+    assert after_range.status_code == 200, after_range.get_json()
+    days_by_date = {row["date"]: row for row in after_range.get_json()["data"]["days"]}
+    for day_str in ("2026-10-12", "2026-10-13"):
+        assert days_by_date[day_str]["explicit"] is True
+        assert days_by_date[day_str]["day_type"] == "workday"
+        assert days_by_date[day_str]["periods"] == WORK_FIELDS["periods"]
 
 
 def test_archived_calendar_isolates_cancelled_downtime_and_half_open_windows(env: Tuple[Any, Path]) -> None:
@@ -360,15 +379,17 @@ def test_archived_calendar_isolates_cancelled_downtime_and_half_open_windows(env
             '\'[{"start":"22:00","end":"06:00","day_offset":0}]\')'
         )
         conn.execute(
-            "INSERT INTO MachineDowntimes(id, machine_id, scope_type, scope_value, start_time, end_time, "
+            "INSERT INTO MachineDowntimes(id, downtime_ref, machine_id, start_time, end_time, "
             "start_us, end_us, reason_code, reason_detail, status, created_at, updated_at) VALUES "
-            "(101, 'M1', 'machine', 'M1', '2026-10-13 08:00:00', '2026-10-13 12:00:00', ?, ?, 'maintenance', 'active', 'active', ?, ?), "
-            "(102, 'M1', 'machine', 'M1', '2026-10-14 08:00:00', '2026-10-14 12:00:00', ?, ?, 'maintenance', 'cancelled', 'cancelled', ?, ?)",
+            "(101, ?, 'M1', '2026-10-13 08:00:00', '2026-10-13 12:00:00', ?, ?, 'maintenance', 'active', 'active', ?, ?), "
+            "(102, ?, 'M1', '2026-10-14 08:00:00', '2026-10-14 12:00:00', ?, ?, 'maintenance', 'cancelled', 'cancelled', ?, ?)",
             (
+                new_ref(),
                 datetime_to_us(datetime(2026, 10, 13, 8, 0)),
                 datetime_to_us(datetime(2026, 10, 13, 12, 0)),
                 STAMP,
                 STAMP,
+                new_ref(),
                 datetime_to_us(datetime(2026, 10, 14, 8, 0)),
                 datetime_to_us(datetime(2026, 10, 14, 12, 0)),
                 STAMP,
@@ -391,5 +412,26 @@ def test_archived_calendar_isolates_cancelled_downtime_and_half_open_windows(env
     by_ref = {r["ref"]: cal for r, cal in proj.resources}
     assert set(by_ref) == {machine_ref, operator_ref}
     m_days = {d["date"]: d for d in by_ref[machine_ref]["days"]}
-    assert m_days["2026-10-13"]["downtime_scope_hours"] > 0 and len(m_days["2026-10-13"]["downtime_windows"]) == 1
+    o_days = {d["date"]: d for d in by_ref[operator_ref]["days"]}
+    assert m_days["2026-10-13"]["known_windows"][0] == {
+        "start": datetime(2026, 10, 13, 0, 0),
+        "end": datetime(2026, 10, 13, 6, 0),
+        "policy_date": "2026-10-12",
+        "allow_normal": False,
+        "allow_urgent": True,
+        "efficiency_bp": 8000,
+        "provenance": "work_calendar",
+    }
+    assert m_days["2026-10-13"]["downtime_scope_hours"] == 4.0 and len(m_days["2026-10-13"]["downtime_windows"]) == 1
+    assert o_days["2026-10-13"]["downtime_scope_hours"] == 0.0 and o_days["2026-10-13"]["downtime_windows"] == []
     assert m_days["2026-10-14"]["downtime_scope_hours"] == 0.0 and m_days["2026-10-14"]["downtime_windows"] == []
+
+
+def test_material_query_search_unicode_casefold(env: Tuple[Any, Path]) -> None:
+    """W5B：物料搜索统一走 aps_casefold，Φ120 与 φ120 互相命中。"""
+    client, db_path = env
+    with closing(open_test_connection(str(db_path))) as conn:
+        conn.execute("UPDATE Materials SET spec='Φ120' WHERE material_id='MAT-SEED'")
+        conn.commit()
+    resp = client.post(f"{API}/entities/material/query", json={"query": "φ120"})
+    assert resp.status_code == 200 and resp.get_json()["data"]["page"]["total"] == 1

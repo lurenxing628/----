@@ -8,6 +8,8 @@ import (
 
 const (
 	hourUs = int64(3_600_000_000)
+	// probeDays 是统一日期预算：从排产起日起至多推算的自然日数，同宿主 MAX_CALENDAR_DATES。
+	probeDays = 3660
 	// monday 是 1970-01-05；测试日历视界是 monday-1 .. lastDay（覆盖完整的统一日期预算），工作日 08:00–16:00 上班、周末休息。
 	monday  = int32(4)
 	lastDay = monday + probeDays
@@ -218,10 +220,8 @@ func (w *world) cycle(row int, startUs, endUs int64) {
 	w.req.PfCycles = append(w.req.PfCycles, wire.PfCycleRow{OpIdx: uint32(row), StartUs: startUs, EndUs: endUs})
 }
 
-// outside 追加一条范围外已完工实占（工序主键 opID）[start, end) 在机台 machine、人员 operator 上。宿主只在范围外报工核对得了时
-// 编范围外占用，这一帧于是照常做资源准入。
+// outside 追加一条范围外已完工实占（工序主键 opID）[start, end) 在机台 machine、人员 operator 上。
 func (w *world) outside(opID, startUs, endUs int64, machine, operator uint32) {
-	w.req.ResourceAdmission = true
 	w.req.PfOutside = append(w.req.PfOutside, wire.PfOutsideRow{
 		OpID: opID, StartUs: startUs, EndUs: endUs, MachineIdx: machine, OperatorIdx: operator,
 	})

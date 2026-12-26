@@ -1,7 +1,7 @@
 """Snapshot-local route dependencies and final execution facts for one report command.
 
-Routes and the ledger facts of their operations are read on first use inside the ledger read snapshot; a batch checked
-after the snapshot closes reads them inside it first (``read_routes``)."""
+Routes and external contexts are batch-preloaded inside the ledger read snapshot via ``preload_batches``,
+``read_routes``, or ``prepare`` before building route graphs."""
 
 from collections import defaultdict
 
@@ -66,24 +66,33 @@ class ReportDependencies:
         self._relative_scope = None
         self._relative_rows = {}
 
-    def _read_route(self, batch_id):
-        """``batch_id``'s route rows, in ``(seq, id)`` order, and the external contexts of its outsourced operations,
-        read once."""
-        if batch_id not in self._route_rows:
-            rows = self.repo.batch_operation_rows(batch_id)
-            external = [row["id"] for row in rows if row["source"] == "external"]
-            contexts = (
-                BatchExternalContextRepository(self.ledger_scope.conn).for_operations(external) if external else []
-            )
-            self._route_rows[batch_id] = rows, contexts
-        return self._route_rows[batch_id]
+    def preload_batches(self, batch_ids):
+        """Batch-load routes and external contexts for any ``batch_ids`` not yet cached."""
+        missing = list(dict.fromkeys(batch_id for batch_id in batch_ids if batch_id not in self._route_rows))
+        if not missing:
+            return
+        grouped_rows = self.repo.batch_operation_rows(missing)
+        op_to_batch = {
+            row["id"]: batch_id
+            for batch_id, rows in grouped_rows.items()
+            for row in rows
+            if row["source"] == "external"
+        }
+        grouped_contexts = {batch_id: [] for batch_id in missing}
+        if op_to_batch:
+            for context in BatchExternalContextRepository(self.ledger_scope.conn).for_operations(list(op_to_batch)):
+                grouped_contexts[op_to_batch[context["operation_id"]]].append(context)
+        for batch_id in missing:
+            self._route_rows[batch_id] = (grouped_rows[batch_id], grouped_contexts[batch_id])
 
     def read_routes(self, operations):
         """Read now, inside the ledger read snapshot, the routes of the batches of ``operations`` (operation rows the
         caller already loaded) and the ledger facts of every other operation on them: every dependency a check of
         reports on ``operations`` can look up afterwards (``prepare``)."""
         loaded = {operation["operation_ref"] for operation in operations}
-        routes = [self._read_route(batch_id)[0] for batch_id in dict.fromkeys(row["batch_id"] for row in operations)]
+        batch_ids = list(dict.fromkeys(row["batch_id"] for row in operations))
+        self.preload_batches(batch_ids)
+        routes = [self._route_rows[batch_id][0] for batch_id in batch_ids]
         refs = sorted({row["operation_ref"] for rows in routes for row in rows} - loaded)
         reader = self.ledger_scope.reader
         for start in range(0, len(refs), MAX_OPERATIONS):
@@ -92,7 +101,7 @@ class ReportDependencies:
     def _route(self, batch_id):
         if batch_id in self.routes:
             return self.routes[batch_id]
-        rows, contexts = self._read_route(batch_id)
+        rows, contexts = self._route_rows[batch_id]
         refs = {row["id"]: row["operation_ref"] for row in rows}
         # 按 (seq, id) 行序建图：前序工序的顺序号更小，键序即拓扑序，报工核对可单趟正向遍历。
         predecessors = _predecessors(rows)
@@ -132,6 +141,7 @@ class ReportDependencies:
         batches = defaultdict(set)
         for operation in operations:
             batches[operation["batch_id"]].add(operation["operation_ref"])
+        self.preload_batches(batches)
         refs, cycles = set(), set()
         for batch_id, roots in batches.items():
             parents, children = self._route(batch_id)

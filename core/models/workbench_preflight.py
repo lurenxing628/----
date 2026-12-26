@@ -1,11 +1,11 @@
-"""One-run input and the remembered scheduling preferences. No ScheduleConfig mutation or business-code selection."""
+"""One-run input and the remembered scheduling preferences. No business-code selection."""
 
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, NoReturn, Optional, Sequence, Tuple
 
-from core.models.schedule_config_runtime_fields import get_field_spec
+from core.models.schedule_config_runtime_snapshot import get_field_spec
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_load_limits import MAX_WINDOW_BATCHES, too_many_batches
 from core.models.workbench_plan_scope import parse_local_time

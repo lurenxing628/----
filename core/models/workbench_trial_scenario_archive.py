@@ -130,7 +130,8 @@ def scenario_snapshot(
     if (
         any(key in metadata for key in OMITTED_SCENARIO_KEYS)
         or "operation_effort" not in metadata
-        or not _frozen_refs_valid(metadata.get("frozen_operation_refs"))
+        or not _unique_refs_valid(metadata.get("frozen_operation_refs"))
+        or not _unique_refs_valid(metadata.get("admitted_paused_refs"))
         or not _freeze_policy_valid(metadata.get("freeze_policy"))
         or not _unplanned_execution_valid(metadata.get("unplanned_execution"))
         or not _continuation_tails_valid(metadata.get("continuation_tails"))
@@ -159,9 +160,9 @@ def scenario_snapshot(
     return dict(metadata, tasks=tasks), rows
 
 
-def _frozen_refs_valid(frozen: Any) -> bool:
-    """A saved scenario records the operations it kept for the hold window as distinct stored refs."""
-    return type(frozen) is list and all(is_ref(ref) for ref in frozen) and len(frozen) == len(set(frozen))
+def _unique_refs_valid(refs: Any) -> bool:
+    """A saved scenario records operation ref sets (frozen operations, admitted paused remainders) as distinct stored refs."""
+    return type(refs) is list and all(is_ref(ref) for ref in refs) and len(refs) == len(set(refs))
 
 
 def _freeze_policy_valid(policy: Any) -> bool:

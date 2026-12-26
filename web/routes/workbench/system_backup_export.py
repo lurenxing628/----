@@ -10,32 +10,25 @@ from core.infrastructure.safe_files import open_fixed_file_for_read_binary_with_
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench.facts.system_reads import backup_file_signature
 
-from .system_context import (
-    admit_system_token,
-    confirm_system_context,
-    journal,
-    read_journal,
-    system_endpoint,
-)
-from .system_reads import admit_collection_request, collection
+from .read_context import rebind_bound_facts
+from .system_context import admit_system_token, confirm_system_context, system_endpoint
+from .system_reads import admit_collection_request, capture_maintenance_page
 
 
-def _selected_filename(selected, rows):
-    name = selected["filename"]
-    row = next((row for row in rows if row["record_kind"] == "backup_file" and row["filename"] == name), None)
-    if row is None:
+def _selected_filename(selected, matched_row):
+    if matched_row is None:
         raise WorkbenchCommandRejected(
             "entity_not_found", "所选备份不在当前清单里，没有开始下载。请刷新页面后重新选择备份。", 404
         )
-    if row["_signature"] != selected["signature"]:
+    if matched_row["_signature"] != selected["signature"]:
         raise WorkbenchCommandRejected(
             "snapshot_stale", "备份文件有变化，没有开始下载。请刷新页面后重新点「下载备份」。"
         )
-    return name
+    return selected["filename"]
 
 
-def _selected_bytes(selected, rows):
-    name = _selected_filename(selected, rows)
+def _selected_bytes(selected, matched_row):
+    name = _selected_filename(selected, matched_row)
     path = os.path.join(current_app.config["BACKUP_DIR"], name)
     try:
         with backup_file_io_lock(path):
@@ -62,14 +55,16 @@ def _selected_bytes(selected, rows):
 def system_backup_export(backup_ref):
     admitted = admit_collection_request("backups", require_snapshot=True)
     backup_ticket = admit_system_token("backup", backup_ref)
-    event_journal = journal()
-    records = read_journal(event_journal.collection, purpose="read")
-    database = event_journal.database_scope_of(records)
-    selected = confirm_system_context(backup_ticket, database=database)
-    rows, _sources, _query, _snapshot = collection(
-        "backups", admitted=admitted, event_journal=event_journal, journal_records=records
+    selected_name = backup_ticket.payload["value"]["filename"]
+    # Complete the journal scan and release the capture slot BEFORE acquiring backup_file_io_lock
+    # so concurrent manual delete (backup_file_io_lock -> write journal gate) cannot deadlock.
+    page_result, _capabilities = capture_maintenance_page(
+        admitted, selected_filename=selected_name, materialize_page=False
     )
-    data, name = _selected_bytes(selected, rows)
+    selected = confirm_system_context(backup_ticket, database=page_result.readiness.database_scope)
+    assert admitted.token is not None and admitted.binding is not None
+    rebind_bound_facts(page_result.facts, admitted.token, admitted.binding)
+    data, name = _selected_bytes(selected, page_result.selected_backup)
     response = Response(data, content_type="application/vnd.sqlite3")
     response.headers["Content-Disposition"] = "attachment; filename=aps-backup.db; filename*=UTF-8''" + quote(
         name, safe=""

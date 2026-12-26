@@ -8,7 +8,6 @@ from core.models.enums import OperationEffortBasis, RetentionReason, ScheduleBas
 from core.models.target_quantity import target_quantity
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_load_limits import MAX_WINDOW_OPERATIONS
-from core.models.workbench_plan_reference import WorkbenchPlanReferenceError
 from core.models.workbench_trial import issue, reject
 from core.services.workbench.facts.candidate_projection import candidate_completeness
 from core.services.workbench.facts.candidate_read_source import read_candidate_source
@@ -22,14 +21,15 @@ from core.services.workbench.plan.projection import project_official_plan
 from core.services.workbench.run.preflight_facts import LivePreflightFacts
 from core.shared.local_datetime import row_interval, us_to_datetime
 from core.shared.refs import new_ref
-from core.shared.stored_dates import stored_day
 from data.repositories.schedule_version_archive_repo import VERSION_HEAD_FIELDS
-from data.repositories.workbench_plan_identity_repo import WorkbenchPlanIdentityRepository
+from data.repositories.workbench_plan_identity_repo import (
+    WorkbenchPlanIdentityRepository,
+    WorkbenchPlanReferenceError,
+)
 
 from .effort import preparation_dispositions, slot_operation_types
 from .execution_anchors import attach_execution_anchors, resolve_execution_anchors
 from .facts import project_live, read_live_context
-from .materials import parse_trial_batch_ready_dates
 from .source_publication import archived_external_judge, external_group, version_publication
 from .topology import source_predecessors
 
@@ -273,40 +273,6 @@ def _plan_capture(facts: LivePreflightFacts, ref, latest: Mapping[str, Any]):
     )
 
 
-def _date_issues(rows, delivery_batches, batch_ready_dates):
-    """各行批次的交期按它显示的批次头（``TrialOrigin.delivery_batches``）判，可开工日期按原工作判。"""
-    due_invalid: Dict[str, bool] = {}
-    issues = []
-    for row in rows:
-        batch_ref, batch_id = row["original"]["batch_ref"], row["original"]["batch"]["batch_id"]
-        if batch_ref not in due_invalid:
-            due_value = delivery_batches[batch_ref]["due_date"]
-            due_invalid[batch_ref] = due_value is not None and stored_day(due_value) is None
-        if due_invalid[batch_ref]:
-            issues.append(
-                dict(
-                    issue(
-                        "trial_base_date_invalid",
-                        "原批次交期或可开工日期无效；保留原值，不能正式采用。",
-                        row["task_ref"],
-                    ),
-                    field="due_date",
-                )
-            )
-        if batch_ready_dates[batch_id].invalid:
-            issues.append(
-                dict(
-                    issue(
-                        "trial_base_date_invalid",
-                        "原批次交期或可开工日期无效；保留原值，不能正式采用。",
-                        row["task_ref"],
-                    ),
-                    field="ready_date",
-                )
-            )
-    return issues
-
-
 #: 候选任务行已保存的保留原因（``facts/retention``）里由区间来源决定的两种，各对应它的区间来源；其余都是计划行。
 _SOURCE_BASIS_KINDS = {
     RetentionReason.REPORT_PROTECTED.value: ScheduleBasisKind.EXECUTION_SEED.value,
@@ -428,12 +394,7 @@ def prepare_base(facts: LivePreflightFacts, intent, *, root, latest: Mapping[str
             capture.index("OpTypes", "op_type_id"),
         )
     )
-    batch_ready_dates = parse_trial_batch_ready_dates(rows)
-    issues = _uncovered_issues(origin) + _date_issues(
-        (row for row in rows if row["operation_ref"] not in origin.exited_refs),
-        origin.delivery_batches,
-        batch_ready_dates,
-    )
+    issues = _uncovered_issues(origin)
     # 原前后关系只在来源的全部成员里找（正式计划来源是这一版归档里的成员）。
     source_preds = _predecessors(rows, origin, issues)
     admission["base_issues"] = issues
@@ -442,7 +403,7 @@ def prepare_base(facts: LivePreflightFacts, intent, *, root, latest: Mapping[str
     attach_execution_anchors(rows, resolved_anchors.anchors)
     # 重放前底稿的准备处置随准入落盘：行之后退出本次有效范围时冻结在这份底稿，暂停余段的槽数量只在建稿这次核对里有。
     admission["preparation_dispositions"] = preparation_dispositions(rows, resolved_anchors.dispositions)
-    return admission, rows, live, resolved_anchors, batch_ready_dates, source_preds
+    return admission, rows, live, resolved_anchors, source_preds
 
 
 def _original_external_judge(source: TrialSource, live):

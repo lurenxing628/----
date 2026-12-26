@@ -74,9 +74,8 @@ _ORDINARY_SOURCE_TABLES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
         "MachineDowntimes",
         (
             "id",
+            "downtime_ref",
             "machine_id",
-            "scope_type",
-            "scope_value",
             "start_time",
             "end_time",
             "start_us",
@@ -84,6 +83,7 @@ _ORDINARY_SOURCE_TABLES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
             "reason_code",
             "reason_detail",
             "status",
+            "revision",
             "created_at",
             "updated_at",
         ),
@@ -104,7 +104,11 @@ _ORDINARY_SOURCE_TABLES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
         ("id", "operator_id", "machine_id", "skill_level", "is_primary", "created_at"),
     ),
     ("materials", "Materials", ("material_id", "name", "spec", "unit", "stock_qty", "status", "remark", "created_at")),
-    ("suppliers", "Suppliers", ("supplier_id", "name", "default_ext_us", "status", "remark", "created_at")),
+    (
+        "suppliers",
+        "Suppliers",
+        ("supplier_id", "name", "default_ext_us", "status", "inactive_reason", "remark", "created_at"),
+    ),
     (
         "work_calendar",
         "WorkCalendar",
@@ -122,7 +126,6 @@ _ORDINARY_SOURCE_TABLES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
         ("operator_id", "shift_profile_id", "skills_declared", "inactive_reason"),
     ),
     ("workbench_supplier_op_types", "WorkbenchSupplierOpTypes", ("supplier_id", "op_type_id")),
-    ("workbench_supplier_profiles", "WorkbenchSupplierProfiles", ("supplier_id", "inactive_reason")),
     ("workbench_machine_groups", "WorkbenchMachineGroups", ("group_id", "name", "status", "remark", "created_at")),
     ("workbench_machine_group_members", "WorkbenchMachineGroupMembers", ("machine_id", "group_id")),
     (
@@ -138,7 +141,7 @@ _ORDINARY_SOURCE_TABLES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
     (
         "workbench_calendar_defaults",
         "WorkbenchCalendarDefaults",
-        ("singleton", "state_ref", "revision", "periods_json"),
+        ("singleton", "revision", "periods_json"),
     ),
     ("workbench_op_type_policies", "WorkbenchOpTypePolicies", ("op_type_id", "default_merge_mode")),
     (
@@ -239,94 +242,9 @@ _ORDINARY_SOURCE_TABLES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
     ),
     # 渊源身份列建后不可改，唯一可改的是 instance_modified 由 0 单向置 1（wb_lineage_origin_no_update）。
     ("workbench_template_lineage", "WorkbenchTemplateLineageOrigins", ("instance_modified",)),
-    # 计划与配置
-    (
-        "schedule_history",
-        "ScheduleHistory",
-        (
-            "version",
-            "plan_ref",
-            "schedule_time",
-            "adopted_at",
-            "batch_count",
-            "op_count",
-            "request_key",
-            "declared_operator",
-            "application_operator",
-            "reason",
-            "source_kind",
-            "source_ref",
-            "source_label",
-            "run_ref",
-            "draft_ref",
-            "accepted_at",
-            "finished_at",
-            "algorithm_json",
-            "baseline_version",
-            "baseline_ref",
-            "baseline_kind",
-            "baseline_captured_at",
-            "baseline_captured_task_count",
-            "material_policy_json",
-            "operation_effort_json",
-            "plan_start_time",
-            "plan_end_time",
-            "end_includes_point",
-        ),
-    ),
-    (
-        "schedule_history",
-        "ScheduleVersionBatches",
-        ("version", "batch_ref", "batch_id", "plan_code", "part_no", "part_name", "quantity", "due_date", "priority"),
-    ),
-    (
-        "schedule_history",
-        "ScheduleDeferredOperations",
-        (
-            "version",
-            "operation_ref",
-            "op_code",
-            "batch_ref",
-            "batch_id",
-            "seq",
-            "piece_id",
-            "op_type_name",
-            "op_type_ref",
-            "op_type_label",
-            "source",
-            "setup_us",
-            "unit_us",
-            "ext_us",
-            "quantity",
-            "batch_quantity",
-            "quantity_basis",
-            "quantity_reason",
-            "supplier_id",
-            "supplier_ref",
-            "supplier_label",
-            "reason",
-        ),
-    ),
+    # 正式计划归档由 ScheduleHistory 插入事件一次推进 schedule_history + schedule_references（见 _schedule_history_triggers）；
+    # 撤出批次是独立事件，仅推进 schedule_history。
     ("schedule_history", "ScheduleBatchWithdrawals", ()),
-    (
-        "schedule_history",
-        "ScheduleFrozenSegments",
-        (
-            "version",
-            "operation_ref",
-            "segment_index",
-            "start_us",
-            "end_us",
-            "machine_ref",
-            "machine_label",
-            "operator_ref",
-            "operator_label",
-            "report_ref",
-        ),
-    ),
-    ("schedule_history", "ScheduleVersionRelations", ("version", "predecessor_refs_json")),
-    ("schedule_history", "ScheduleCriticalChain", ("version", "critical_task_refs_json", "critical_edges_json")),
-    ("schedule_config", "ScheduleConfig", ("id", "config_key", "config_value", "description", "updated_at")),
     # 执行、外协、看板、校准、运行、试调
     # 报工身份列（编号、工序、所报任务与计划、来源、登记时刻）建后不可改（wb_execution_reports_identity_immutable），
     # 只监听当前修订带出的可变列。
@@ -397,71 +315,21 @@ _ORDINARY_SOURCE_TABLES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
         ),
     ),
     ("outsourcing", "WorkbenchOutsourcingFacts", ()),
-    ("dashboard_items", "WorkbenchDashboardItems", ()),
-    ("dashboard_items", "WorkbenchDashboardDowntimeRefs", ("ref", "source_id", "active", "revision")),
     # 处置状态的条目与来源建后不可改（wb_dashboard_state_identity），只监听处置修订、内容与更新时刻。
     ("dashboard_handling", "WorkbenchDashboardStates", ("revision", "handling_json", "updated_at")),
     ("dashboard_handling", "WorkbenchDashboardHistory", ()),
-    # 运行子表只在写 WorkbenchRunJobs 的同一事务里追加（受理插入任务行，终态更新任务行），所以只由任务行推进 run_jobs；
-    # 受理列与试调草稿/行基线列建后不可改（wb_run_admission_immutable、wb_trialdrafts_identity、wb_trialrows_identity），
-    # 更新只需监听可变列，不读取不可变大 JSON 溢出页。
+    # 运行子表与试调子表只在写各自父头（WorkbenchRunJobs / WorkbenchTrialDrafts / WorkbenchTrialScenarios）的同一事务里同步写入，
+    # 由父头事件推进对应来源修订；不可变大 JSON 列不进入 AFTER UPDATE 监听。
     ("run_jobs", "WorkbenchRunJobs", ("state", "executor_ref", "started_at", "finished_at", "error_json")),
     ("trial_records", "WorkbenchTrialDrafts", ("revision", "status", "validation_json", "updated_at")),
-    ("trial_records", "WorkbenchTrialRows", ("current_json",)),
-    ("trial_records", "WorkbenchTrialChanges", ()),
     ("trial_records", "WorkbenchTrialScenarios", ()),
-    ("trial_records", "WorkbenchTrialScenarioRows", ()),
 )
 
-_SCHEDULE_COLUMNS = (
-    "id",
-    "version",
-    "task_ref",
-    "op_id",
-    "op_code",
-    "operation_ref",
-    "start_time",
-    "end_time",
-    "start_us",
-    "end_us",
-    "is_point_event",
-    "batch_id",
-    "batch_priority",
-    "piece_id",
-    "seq",
-    "op_type_name",
-    "op_type_ref",
-    "op_type_label",
-    "source",
-    "setup_us",
-    "unit_us",
-    "quantity",
-    "remaining_quantity",
-    "batch_quantity",
-    "quantity_basis",
-    "quantity_reason",
-    "machine_id",
-    "machine_ref",
-    "machine_label",
-    "operator_id",
-    "operator_ref",
-    "operator_label",
-    "supplier_id",
-    "supplier_ref",
-    "supplier_label",
-    "retention_reason",
-    "basis_kind",
-    "entry_report_ref",
-    "exit_report_ref",
-    "pause_ref",
-    "first_actual_start_us",
-    "created_at",
-)
 SOURCE_REVISION_KEYS: Tuple[str, ...] = tuple(
     dict.fromkeys(
         [source_key for source_key, _table, _cols in _ORDINARY_SOURCE_TABLES]
         + [
-            "schedule_rows",
+            "schedule_history",
             "schedule_references",
         ]
     )
@@ -483,20 +351,15 @@ _NO_DELETE_TABLES = frozenset(
         "WorkbenchProductionReportVoids",
         "WorkbenchOutsourcingMembers",
         "WorkbenchOutsourcingFacts",
-        "WorkbenchDashboardItems",
         "WorkbenchDashboardHistory",
-        "WorkbenchTrialChanges",
         "WorkbenchTrialScenarios",
-        "WorkbenchTrialScenarioRows",
         "ScheduleBatchWithdrawals",
         "WorkbenchTemplateLineageOrigins",
         "WorkbenchProductionReports",
         "WorkbenchOutsourcingReceipts",
-        "WorkbenchDashboardDowntimeRefs",
         "WorkbenchDashboardStates",
         "WorkbenchRunJobs",
         "WorkbenchTrialDrafts",
-        "WorkbenchTrialRows",
         "OperationExecutionPauses",
     }
 )
@@ -518,21 +381,13 @@ def _ordinary_triggers(source_key: str, table: str, columns: Tuple[str, ...]) ->
     return triggers
 
 
-def _schedule_triggers() -> Dict[str, str]:
-    bump_rows = _bump_sql("schedule_rows")
-    bump_refs = _bump_sql("schedule_references")
-    changed_all = _changed_predicate(_SCHEDULE_COLUMNS)
-    changed_refs = (
-        'OLD."op_id" IS NOT NEW."op_id" OR OLD."operation_ref" IS NOT NEW."operation_ref"'
-        ' OR OLD."version" IS NOT NEW."version"'
+def _schedule_history_triggers() -> Dict[str, str]:
+    bump = (
+        "UPDATE WorkbenchSourceRevisions SET revision = revision + 1 "
+        "WHERE source_key IN ('schedule_history', 'schedule_references');"
     )
     return {
-        "wb_src_rev_schedule_rows_insert": f'CREATE TRIGGER wb_src_rev_schedule_rows_insert AFTER INSERT ON "Schedule" BEGIN {bump_rows} END',
-        "wb_src_rev_schedule_rows_update": f'CREATE TRIGGER wb_src_rev_schedule_rows_update AFTER UPDATE ON "Schedule" WHEN {changed_all} BEGIN {bump_rows} END',
-        "wb_src_rev_schedule_rows_delete": f'CREATE TRIGGER wb_src_rev_schedule_rows_delete AFTER DELETE ON "Schedule" BEGIN {bump_rows} END',
-        "wb_src_rev_schedule_references_insert": f'CREATE TRIGGER wb_src_rev_schedule_references_insert AFTER INSERT ON "Schedule" BEGIN {bump_refs} END',
-        "wb_src_rev_schedule_references_update": f'CREATE TRIGGER wb_src_rev_schedule_references_update AFTER UPDATE ON "Schedule" WHEN {changed_refs} BEGIN {bump_refs} END',
-        "wb_src_rev_schedule_references_delete": f'CREATE TRIGGER wb_src_rev_schedule_references_delete AFTER DELETE ON "Schedule" BEGIN {bump_refs} END',
+        "wb_src_rev_schedulehistory_insert": f'CREATE TRIGGER wb_src_rev_schedulehistory_insert AFTER INSERT ON "ScheduleHistory" BEGIN {bump} END',
     }
 
 
@@ -545,7 +400,7 @@ def source_revisions_objects() -> Dict[str, str]:
     }
     for source_key, table, columns in _ORDINARY_SOURCE_TABLES:
         objects.update(_ordinary_triggers(source_key, table, columns))
-    objects.update(_schedule_triggers())
+    objects.update(_schedule_history_triggers())
     return objects
 
 

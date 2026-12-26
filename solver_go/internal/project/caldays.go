@@ -58,7 +58,7 @@ func calendarDays(req *wire.ProjectRequest, cal calendar.Calendar, projections *
 				AvailableUs: c.AvailableUs, EffectiveScaled: c.EffectiveScaled,
 				NormalAvailableUs: c.NormalAvailableUs, NormalEffectiveScaled: c.NormalEffectiveScaled,
 				UrgentAvailableUs: c.UrgentAvailableUs, UrgentEffectiveScaled: c.UrgentEffectiveScaled,
-				DowntimeScopeUs: d.DowntimeScopeUs, DowntimeAvailableUs: d.DowntimeAvailableUs,
+				DowntimeScopeUs: d.DowntimeScopeUs,
 			})
 		}
 		if req.CalDayNeedPieces {

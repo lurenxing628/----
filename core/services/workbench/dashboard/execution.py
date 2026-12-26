@@ -8,7 +8,7 @@ from core.models.hours import public_hours, sum_hours
 from core.models.workbench_execution import ExecutionProjection
 from core.models.workbench_execution_input import processing_hours_apply
 from core.services.execution.ledger_reader import project_loaded_operation
-from core.services.workbench.facts.execution_values import minutes
+from core.services.workbench.facts.execution_values import LATE_TOLERANCE_US, delta_us, rounded_minutes
 from core.shared.local_datetime import us_to_datetime
 from core.shared.strict_json import clone_json
 
@@ -54,7 +54,7 @@ class ActualRiskAssessment(NamedTuple):
     data_gaps: Tuple[Dict[str, Any], ...]
     hours: ActualHoursAssessment
     risk_codes: Tuple[str, ...]
-    finish_deviation_minutes: Optional[int]
+    finish_deviation_minutes: Optional[float]
     report_revisions: Tuple[Tuple[str, str], ...]
     active: Optional[bool]
 
@@ -132,8 +132,9 @@ def _hours(
 
 def _risk_codes(
     planned_start, planned_end, projection: ExecutionProjection, hours: ActualHoursAssessment, now
-) -> Tuple[Tuple[str, ...], Optional[int]]:
-    late = minutes(planned_end, projection.confirmed_finish)
+) -> Tuple[Tuple[str, ...], Optional[float]]:
+    late_us = delta_us(planned_end, projection.confirmed_finish)
+    late = None if late_us is None else rounded_minutes(late_us)
     codes = []
     if not projection.reports:
         if planned_start <= now:
@@ -141,7 +142,7 @@ def _risk_codes(
         return tuple(codes), late
     if planned_end < now and projection.execution_state != "complete":
         codes.append("unclosed_past_planned_end")
-    if late is not None and late > 10:
+    if late_us is not None and late_us > LATE_TOLERANCE_US:
         codes.append("finish_late")
     if hours.overrun is True:
         codes.append("processing_hours_overrun")

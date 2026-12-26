@@ -9,10 +9,12 @@ from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_execution_input import public_ref
 from core.services.workbench import messages
 from core.services.workbench.calibration.export import export_calibration
+from core.services.workbench.calibration.facts import DetailSamplePageRequest
 from core.services.workbench.calibration.service import (
     WorkbenchCalibrationService,
     calibration_workspace,
     export_suggestions,
+    sample_reports_detail,
     suggestion_detail,
 )
 from core.shared.strict_json import load_strict_json
@@ -31,9 +33,34 @@ from .read_context import (
 from .request_json import rejecter, single_value_arguments
 
 _TOO_LARGE = "这次要读的校准明细超过 8 MB，请缩小筛选范围后点「刷新」。"
+_SAMPLE_PAGE_PARAMS = ("excluded_page", "excluded_size", "unbound_page", "unbound_size", "sample_ref")
 
 
-def _arguments(*, export, detail):
+def _sample_page_request() -> DetailSamplePageRequest:
+    excluded_page = page_integer(request.args.get("excluded_page", "1"), max_digits=7)
+    excluded_size = page_integer(request.args.get("excluded_size", "10"), max_digits=3)
+    unbound_page = page_integer(request.args.get("unbound_page", "1"), max_digits=7)
+    unbound_size = page_integer(request.args.get("unbound_size", "10"), max_digits=3)
+    if (
+        not 1 <= excluded_page <= 1000000
+        or not 1 <= unbound_page <= 1000000
+        or not 1 <= excluded_size <= 100
+        or not 1 <= unbound_size <= 100
+    ):
+        raise WorkbenchCommandRejected("invalid_input", "完工记录页码须为1至1000000，每页须为1至100条。", 400)
+    locate_sample_ref = request.args.get("sample_ref")
+    if locate_sample_ref is not None:
+        public_ref(locate_sample_ref)
+    return DetailSamplePageRequest(
+        excluded_page=excluded_page,
+        excluded_size=excluded_size,
+        unbound_page=unbound_page,
+        unbound_size=unbound_size,
+        locate_sample_ref=locate_sample_ref,
+    )
+
+
+def _arguments(*, export, detail, sample_paging=False):
     allowed = {
         "query",
         "part_ref",
@@ -49,17 +76,16 @@ def _arguments(*, export, detail):
     }
     if export:
         allowed.add("format")
+    if sample_paging:
+        allowed.update(_SAMPLE_PAGE_PARAMS)
     if not export and not detail:
         # 只有列表接受核对编号：它只问“这条建议在不在当前筛选结果里”，不进筛选范围，也不进快照票绑定。
         allowed.add("check_suggestion_ref")
     single_value_arguments(
         allowed, message="工时校准的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。"
     )
-    fields: Dict[str, Any] = {
-        key: value
-        for key, value in request.args.items()
-        if key not in ("snapshot_ref", "format", "page", "size", "check_suggestion_ref")
-    }
+    ignored = ("snapshot_ref", "format", "page", "size", "check_suggestion_ref") + _SAMPLE_PAGE_PARAMS
+    fields: Dict[str, Any] = {key: value for key, value in request.args.items() if key not in ignored}
     fields.update(
         number=page_integer(request.args.get("page", "1"), max_digits=7),
         size=page_integer(request.args.get("size", "20"), max_digits=7),
@@ -141,7 +167,8 @@ def _export():
 
 
 def _detail(suggestion_ref):
-    query, token, _ = _arguments(export=False, detail=True)
+    query, token, _ = _arguments(export=False, detail=True, sample_paging=True)
+    paging = _sample_page_request()
     public_ref(suggestion_ref)
     binding = resolve_read_snapshot(token)
     as_of = binding.as_of_time
@@ -153,10 +180,30 @@ def _detail(suggestion_ref):
                 query,
                 suggestion_ref,
                 bind_snapshot=lambda content: rebind_read_snapshot(query.scope(), content, token, binding=binding),
+                sample_paging=paging,
             )
-        # 读事务已释放：样本评估、报工明细和更正记录只在内存里用已读出的事实投影，仍占着读额度。
+        # 读事务已释放：只投影当页可见样本与入选修订，仍占着读额度。
         data = suggestion_detail(detail, query, as_of=as_of)
     return query_success(data, detail["snapshot"], byte_limit=MAX_RESPONSE_BYTES, too_large_message=_TOO_LARGE)
+
+
+def _sample_reports(suggestion_ref, sample_ref):
+    query, token, _ = _arguments(export=False, detail=True, sample_paging=False)
+    public_ref(suggestion_ref)
+    public_ref(sample_ref)
+    binding = resolve_read_snapshot(token)
+    service = WorkbenchCalibrationService(g.db)
+    with PLAN_READ_SLOTS.slot():
+        with service.read_snapshot() as ledger_scope:
+            loaded = service.read_sample_reports(
+                ledger_scope,
+                query,
+                suggestion_ref,
+                sample_ref,
+                bind_snapshot=lambda content: rebind_read_snapshot(query.scope(), content, token, binding=binding),
+            )
+        data = sample_reports_detail(loaded)
+    return query_success(data, loaded["snapshot"], byte_limit=MAX_RESPONSE_BYTES, too_large_message=_TOO_LARGE)
 
 
 @api_endpoint
@@ -170,6 +217,11 @@ def calibration_detail(suggestion_ref):
 
 
 @api_endpoint
+def calibration_sample_reports(suggestion_ref, sample_ref):
+    return _sample_reports(suggestion_ref, sample_ref)
+
+
+@api_endpoint
 def calibration_export():
     return _export()
 
@@ -178,4 +230,9 @@ def register_calibration_routes(bp):
     bp.add_url_rule("/api/workbench/v1/calibration", view_func=calibration_list, methods=["GET"])
     bp.add_url_rule("/api/workbench/v1/calibration/export", view_func=calibration_export, methods=["GET"])
     bp.add_url_rule("/api/workbench/v1/calibration/<suggestion_ref>", view_func=calibration_detail, methods=["GET"])
+    bp.add_url_rule(
+        "/api/workbench/v1/calibration/<suggestion_ref>/samples/<sample_ref>/reports",
+        view_func=calibration_sample_reports,
+        methods=["GET"],
+    )
     register_calibration_table_routes(bp)

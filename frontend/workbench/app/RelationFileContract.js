@@ -20,7 +20,7 @@ function create(kind) {
     displayValue,
     paths: {
       import: 'relation-files/' + kind + '/preview',
-      prune: 'relation-files/' + kind + '/preview-prune',
+      retained: 'relation-files/' + kind + '/preview-retained',
       errors: 'relation-files/' + kind + '/import-errors',
       export: 'relation-files/' + kind + '/export-preview',
       download: 'relation-files/' + kind + '/export',

@@ -144,18 +144,18 @@ class Measured:
 
 def horizon_extension(bounds: Tuple[int, int], planned: Sequence[Tuple[int, int]]) -> Optional[Tuple[int, int]]:
     """The policy days a frame's calendar horizon must also hold for the planned reservations crossing the window
-    ``bounds``: widened one side at a time while the whole horizon stays within the kernel's limit (a side left out is
-    judged unknown); None when no reservation crosses."""
+    ``bounds``: widened left then right up to the remaining ``_HORIZON_DAYS`` budget so every queryable day within
+    budget stays available; None when no reservation crosses."""
     low, high = bounds
     left = min((start for start, _end in planned if start < low), default=None)
     right = max((end for _start, end in planned if end > high), default=None)
     if left is None and right is None:
         return None
     first, last = low // DAY_US - 1, max(high - 1, low) // DAY_US
-    if left is not None and last - (left // DAY_US - 1) < _HORIZON_DAYS:
-        first = left // DAY_US - 1
-    if right is not None and (right - 1) // DAY_US - first < _HORIZON_DAYS:
-        last = (right - 1) // DAY_US
+    if left is not None:
+        first = min(first, max(left // DAY_US - 1, last - _HORIZON_DAYS + 1))
+    if right is not None:
+        last = max(last, min((right - 1) // DAY_US, first + _HORIZON_DAYS - 1))
     return first, last
 
 

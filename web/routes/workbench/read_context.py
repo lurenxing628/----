@@ -126,17 +126,6 @@ def page_integer(
     return number
 
 
-def precheck_read_facts(
-    partial_scope: Mapping[str, Any],
-    facts: Tuple[str, bytes],
-    binding: ReadBinding,
-) -> None:
-    """Verify already-resolved scope fields and fact digest against ``binding`` before expensive scope queries."""
-    binding.require_scope_fields(partial_scope, filters=None)
-    if binding.fingerprint != facts:
-        raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
-
-
 def rebind_bound_facts(facts: Tuple[str, bytes], token: str, binding: ReadBinding, *, stale_message=messages.STALE):
     """Rebind ``token`` whose resolved ``binding`` already names this read's scope: only the ``fact_value`` digest
     ``facts`` read now is compared. The snapshot keeps the token and its as_of and never reads the clock."""
@@ -236,11 +225,6 @@ class DeferredReadSnapshot:
         only the archive resolves. Another read's token is stale (409); a first read has no token to check."""
         if self.binding is not None:
             self.binding.require_scope_fields(requested, filters=None, allowed_extra=allowed_extra)
-
-    def precheck(self, partial_scope: Dict[str, Any], fingerprint: Any) -> None:
-        """A continuation's stateless early check of resolved scope fields and facts before expensive queries."""
-        if self.binding is not None:
-            precheck_read_facts(partial_scope, fact_value(fingerprint), self.binding)
 
     def bind(self, scope: Any, fingerprint: Any, *, stale_message=messages.STALE) -> Optional[Dict[str, str]]:
         """Rebind the continuation to ``scope`` and ``fingerprint`` (``stale_message`` when the facts changed) and

@@ -327,17 +327,3 @@ def candidate_interval_span(raw_tasks, intervals, facts):
         "start": min(starts).isoformat(),
         "end": max(ends).isoformat(),
     }
-
-
-def task_span(tasks):
-    if not tasks:
-        return None
-    starts = []
-    ends = []
-    for row in tasks:
-        starts.append(row["start"])
-        ends.append(row["end"])
-        for seg in row["occupied_segments"]:
-            starts.append(seg["start"])
-            ends.append(seg["end"])
-    return {"start": min(starts), "end": max(ends)}

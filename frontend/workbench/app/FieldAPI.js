@@ -39,10 +39,14 @@ const FieldAPI = {
     body.set('file', file);
     return api.preview('execution/files/preview', body, signal);
   },
-  download(mode, scope, snapshot, signal) {
+  download(mode, scope, snapshot, signal, newRowsPerOperation) {
+    const body =
+      mode === 'template'
+        ? { ...scope, snapshot_ref: snapshot, new_rows_per_operation: newRowsPerOperation }
+        : { ...scope, snapshot_ref: snapshot };
     return api.download('execution/files/' + mode, {}, signal, {
       types: [APSWorkbenchTransport.types.xlsx],
-      body: { ...scope, snapshot_ref: snapshot },
+      body,
     });
   },
   finishEstimate(operationRef, input, requestKey) {

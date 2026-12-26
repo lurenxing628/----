@@ -58,8 +58,9 @@ class WorkbenchProcessFileService:
                 scope.identity_of(target_ref)
             domain = self._domain(kind)
             rows, extra, shared_refs, applied = domain.preview_rows(prepared_rows, scope, target_ref)
-            # The state binds the closure and, only when routes are saved, the shared dictionary entries those
-            # routes and closure actually reference: unrelated op types, suppliers or machines leave it current.
+            # Route files bind the closure plus the shared dictionary entries those routes reference; hours files bind
+            # the closure (including op_type_id) and each file row's before/after effective op-type name, so renaming
+            # an unreferenced op type leaves an hours preview current.
             request.update(
                 state=scope.state_fingerprint(shared_dictionaries=False if shared_refs is None else shared_refs),
                 acknowledgements={

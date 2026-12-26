@@ -7,7 +7,7 @@ import {
   Issues,
   Modal,
   Field,
-  focusFirstInvalid,
+  useFormErrorReveal,
   EmptyState,
   Pager as BasePager,
 } from './ResourceControls.jsx';
@@ -27,6 +27,7 @@ import {
   sameRefSet,
 } from './shared/contract/kit.js';
 import { fieldErrors, fieldMessages } from './resource-contract.js';
+import { findBadNativeInputs } from './shared/dom/native-input-validity.js';
 
 function sameOutsourcingDraft(a, b) {
   return (
@@ -839,9 +840,7 @@ function Editor({ item, initialTarget = null, command, memory, settlement, onClo
     }
     previewSession.clear();
   }
-  React.useEffect(() => {
-    if (error && !focusFirstInvalid(formRef.current) && errorRef.current) errorRef.current.focus();
-  }, [error]);
+  useFormErrorReveal({ error: [error, command.error], scopeRef: formRef, feedbackRef: errorRef });
   function update(k, v) {
     setDraft((d) => ({ ...d, [k]: v }));
     previewSession.clear();
@@ -851,7 +850,11 @@ function Editor({ item, initialTarget = null, command, memory, settlement, onClo
   // 未决的上次登记由预检会话先确认离开、发布成功才放弃原键；发布成功即结束上一笔拒绝的反馈。
   async function review() {
     if (locked || saved || pickerUnavailable) return;
-    await previewSession.run((signal) => C.preview(C.input(draft, selected, item), signal));
+    await previewSession.run((signal) => {
+      const badInput = findBadNativeInputs(formRef.current);
+      if (badInput) throw badInput;
+      return C.preview(C.input(draft, selected, item), signal);
+    });
   }
   function confirmSave() {
     if (command.unconfirmed) return;
@@ -914,9 +917,7 @@ function Editor({ item, initialTarget = null, command, memory, settlement, onClo
       footer={footer}
     >
       <div className="os-dialog-body" ref={formRef}>
-        <div tabIndex={-1} ref={errorRef}>
-          <ErrorBox error={error || command.error} excludePaths={saved || preview ? [] : formPaths} />
-        </div>
+        <ErrorBox ref={errorRef} error={error || command.error} excludePaths={saved || preview ? [] : formPaths} />
         {initialNote && !saved && !preview && (
           <div className="os-note warning" role="status">
             {initialNote.message}

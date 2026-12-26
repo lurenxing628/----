@@ -19,9 +19,12 @@ class ProcessHoursFileOperations:
         self.conn = conn
 
     def preview_rows(self, decoded_rows, scope: ProcessFactScope, target_ref):
-        """The rows, the public extra, no shared-dictionary references (hours never read shared dictionaries) and
-        what ``apply_rows`` writes: the located operations and changed merged-group cycles."""
-        rows, extra, applied = HoursFilePreview(scope.raw_facts(), target_ref).build(decoded_rows)
+        """The rows, the public extra, no extra shared dictionary binding (each row's ``before``/``after`` already
+        carries the target operation's effective op-type name while the closure binds ``op_type_id``), and what
+        ``apply_rows`` writes."""
+        raw = scope.raw_facts()
+        op_type_names = scope.hours_op_type_names(raw)
+        rows, extra, applied = HoursFilePreview(raw, target_ref, op_type_names=op_type_names).build(decoded_rows)
         return rows, extra, None, applied
 
     def apply_rows(self, applied, *, now: datetime):

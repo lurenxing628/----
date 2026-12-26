@@ -11,7 +11,7 @@ from typing import Callable, cast
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
 from core.models.workbench_outsourcing import reject
 from core.models.workbench_outsourcing_input import normalize_input, receipt_record, receipt_times
-from core.services.workbench.commands import WorkbenchCommandService
+from core.services.workbench.commands import WorkbenchCommandService, current_command_receipt_ref
 from core.services.workbench.execution.production_report import WorkbenchProductionReportService
 from core.services.workbench.execution.production_report_commit import commit_prepared_reports
 from core.services.workbench.execution.production_report_dependencies import ReportDependencies
@@ -33,6 +33,7 @@ def _require_one_period(ledger_scope, execution, members):
     if len(members) <= 1:
         return None
     dependencies = ReportDependencies(ledger_scope, {})
+    dependencies.preload_batches(execution["operations"][op]["batch_id"] for op in members)
     if not set(members[1:]) <= set(dependencies.cycle_peers(execution["operations"][members[0]])):
         reject(
             "这几道工序在工艺上有先后，不能共用同一段时间，不能同步生成完工报工。"
@@ -97,7 +98,11 @@ class WorkbenchOutsourcingCommandService:
             if times is None:
                 earliest_arrival = (
                     self.reader.repo.earliest_arrival_at(payload["outsourcing_ref"])
-                    if before is not None and "sent" in payload and payload["sent"] != before["sent"]
+                    if before is not None
+                    and "sent" in payload
+                    and payload["sent"] != before["sent"]
+                    and before["returned_quantity"] > 0
+                    and payload.get("returned_quantity") != 0
                     else None
                 )
                 times = receipt_times(
@@ -230,7 +235,13 @@ class WorkbenchOutsourcingCommandService:
             report_rows = (
                 []
                 if reports is None
-                else commit_prepared_reports(self.conn, reports, request_key=request_key, now=now)["rows"]
+                else commit_prepared_reports(
+                    self.conn,
+                    reports,
+                    request_key=request_key,
+                    receipt_ref=current_command_receipt_ref(),
+                    now=now,
+                )["rows"]
             )
             record = prepared["record"]
             return WorkbenchCommandOutcome(

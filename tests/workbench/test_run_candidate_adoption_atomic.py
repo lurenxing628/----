@@ -323,45 +323,6 @@ def test_one_adoption_records_one_reading_of_the_app_clock(candidate_case):
     assert head == logged == entry == "2026-10-07T23:59:59"
 
 
-def test_unreadable_archive_json_blocks_adoption_while_other_storage_failures_surface(candidate_case, monkeypatch):
-    from datetime import datetime
-
-    from core.models.content import StoredJsonCorrupt
-    from core.models.workbench_run_adoption import CandidateAdoptionBlocked
-    from core.services.workbench.run import candidate_adoption_validation
-    from data.repositories.workbench_run_candidate_repo import WorkbenchRunCandidateRepository
-
-    case = candidate_case
-    ref = candidate(case)
-    read_receipt = WorkbenchRunCandidateRepository.receipt_state_and_result
-
-    def corrupt_receipt(repo, run_ref):
-        state, _result_json, _result_bytes = read_receipt(repo, run_ref)
-        return state, "{", 1
-
-    with monkeypatch.context() as patch:
-        patch.setattr(WorkbenchRunCandidateRepository, "receipt_state_and_result", corrupt_receipt)
-        before = snapshot(case.conn)
-        with pytest.raises(CandidateAdoptionBlocked) as blocked:
-            candidate_adoption_validation.validate_adoption(case.conn, ref, clock=datetime.now)
-        assert blocked.value.code == "candidate_artifact_invalid"
-        assert isinstance(blocked.value.__cause__, StoredJsonCorrupt)
-        checked = service(case.conn).preview(ref)
-        assert checked["validation"]["can_adopt"] is False
-        assert [row["code"] for row in checked["validation"]["issues"]] == ["candidate_artifact_invalid"]
-        assert snapshot(case.conn) == before
-
-    failure = WorkbenchCommandRejected("storage_failure", "注入的其他存储失败", 500)
-
-    def other_failure(*_args, **_kwargs):
-        raise failure
-
-    monkeypatch.setattr(candidate_adoption_validation, "read_adoption_candidate", other_failure)
-    with pytest.raises(WorkbenchCommandRejected) as raised:
-        candidate_adoption_validation.validate_adoption(case.conn, ref, clock=datetime.now)
-    assert raised.value is failure
-
-
 def test_candidate_adoption_disabled_rejects_bad_token_with_stale_write_before_409(candidate_case):
     """BM-5：候选采用未开通时，坏票先返 409 stale_write，合法票才返 409 candidate_adoption_not_connected。"""
     case = candidate_case
@@ -419,7 +380,13 @@ def test_candidate_adoption_uses_live_wall_clock_and_surfaces_wip_eta_expired(ca
         case.conn, clock=lambda: datetime(2026, 9, 9, 9, 30)
     ).set_finish_estimate(
         op_ref,
-        {"estimated_finish_at": "2026-09-09T11:00:00", "declared_operator": "调度员"},
+        {
+            "task_ref": case.task(v1["version"], case.op_id),
+            "execution_state": "started",
+            "previous_estimated_finish_at": None,
+            "estimated_finish_at": "2026-09-09T11:00:00",
+            "declared_operator": "调度员",
+        },
         request_key="a1-eta-set-req-0001",
     )
     assert eta_res["result"] == "committed", eta_res

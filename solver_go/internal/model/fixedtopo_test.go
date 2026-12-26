@@ -5,22 +5,22 @@ import (
 	"testing"
 )
 
-// TestEndpointOrder：完工“更晚”按 (时刻, 工序序号) 严格更大、不看名次；首开“更早”按 (时刻, 工序序号, 名次) 严格更小；完全相同的
-// 端点两边都不算更优。
+// TestEndpointOrder：完工“更晚”按 (时刻, 工序序号) 严格更大、不看工序主键；首开“更早”按 (时刻, 工序主键) 严格更小、不看序号；
+// 完全相同的端点两边都不算更优。
 func TestEndpointOrder(t *testing.T) {
-	base := Endpoint{At: 10, Seq: 5, Rank: 7}
+	base := Endpoint{At: 10, Seq: 5, OpID: 70}
 	cases := []struct {
 		name           string
 		a              Endpoint
 		later, earlier bool
 	}{
 		{"相同", base, false, false},
-		{"时刻更晚", Endpoint{At: 11, Seq: 0, Rank: 0}, true, false},
-		{"时刻更早", Endpoint{At: 9, Seq: 9, Rank: 9}, false, true},
-		{"同刻序号更大", Endpoint{At: 10, Seq: 6, Rank: 0}, true, false},
-		{"同刻序号更小", Endpoint{At: 10, Seq: 4, Rank: 9}, false, true},
-		{"同刻同序号名次更大", Endpoint{At: 10, Seq: 5, Rank: 8}, false, false},
-		{"同刻同序号名次更小", Endpoint{At: 10, Seq: 5, Rank: 6}, false, true},
+		{"时刻更晚", Endpoint{At: 11, Seq: 0, OpID: 10}, true, false},
+		{"时刻更早", Endpoint{At: 9, Seq: 9, OpID: 90}, false, true},
+		{"同刻序号更大主键更小", Endpoint{At: 10, Seq: 6, OpID: 60}, true, true},
+		{"同刻序号更小主键更大", Endpoint{At: 10, Seq: 4, OpID: 80}, false, false},
+		{"同刻同序号主键更大", Endpoint{At: 10, Seq: 5, OpID: 80}, false, false},
+		{"同刻同序号主键更小", Endpoint{At: 10, Seq: 5, OpID: 60}, false, true},
 	}
 	for _, c := range cases {
 		if got := LaterFinish(c.a, base); got != c.later {

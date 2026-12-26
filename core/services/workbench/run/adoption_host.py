@@ -13,7 +13,7 @@ from core.models.schedule_arrangement import ValidatedSchedulePayload
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
 from core.services.scheduler.schedule_lock import RUN_SCHEDULE_LOCK
 from core.services.workbench import messages
-from core.services.workbench.command_prefetch import run_with_stamp_retry
+from core.services.workbench.command_prefetch import DomainRevisionStamp, run_with_stamp_retry
 from core.services.workbench.commands import (
     AdmittedTicket,
     WorkbenchCommandService,
@@ -84,12 +84,12 @@ class AdoptionCommandHost:
         request_key,
         intent,
         *,
-        prefetch: Callable[[Any], Tuple[_PreparedT, Any]],
+        prefetch: Callable[[Any], Tuple[_PreparedT, DomainRevisionStamp]],
         write: Callable[[_PreparedT], WorkbenchCommandOutcome],
     ):
         """``prefetch(ticket)`` reads the adoption's facts in a short read transaction (sampling ``self.clock`` once
         after its first read), then with no transaction open validates them, confirms ``ticket``'s snapshot and prepares
-        the official plan and its history digests, returning ``(prepared, write_stamp)``. ``write(prepared)`` only
+        the official plan and its history digests, returning ``(prepared, stamp)``. ``write(prepared)`` only
         writes, under the write lock that re-checks the ticket is still live."""
         prepared_intent = admit_command_intent(action=self._action, context_ref=context_ref, normalized_input=intent)
         # A committed intent replays even while the scheduler refuses new work or the ticket expired.
@@ -108,7 +108,7 @@ class AdoptionCommandHost:
         if not isinstance(admitted, AdmittedTicket):
             return admitted
 
-        def confirm_in_lock(ticket, _facts_changed):
+        def confirm_in_lock(ticket):
             ticket.confirm_live()
 
         # Short adoption requests share one mutex; never wait behind a long run.

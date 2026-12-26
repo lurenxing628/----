@@ -9,11 +9,15 @@ from core.errors import AppError, ErrorCode, error_response
 from core.shared.field_labels import user_field_label
 
 _INTERNAL_ASCII_RE = re.compile(r"[A-Za-z]")
-_INTERNAL_KEY_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]*\b")
 _MACHINE_FIELD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 _PATH_LIKE_RE = re.compile(r"(^|[\s:：,，;；(（\[{])(/[A-Za-z0-9_.-]|[A-Za-z]:[\\/]|\\\\|\.{1,2}/)")
 _PUBLIC_LITERAL_MESSAGE_FIELDS = {"version"}
 _SYSTEM_INTERNAL_FIELDS = frozenset({"expected_state_revision", "idempotency_key", "plan_context", "plan_identity"})
+_SYSTEM_INTERNAL_FIELD_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    + "|".join(sorted(re.escape(item) for item in _SYSTEM_INTERNAL_FIELDS))
+    + r")(?![A-Za-z0-9_])"
+)
 _GENERIC_ERROR_MESSAGES = {
     ErrorCode.NOT_FOUND: "要找的内容不存在或已不可用。",
     ErrorCode.PERMISSION_DENIED: "当前操作没有权限或不允许执行。",
@@ -49,7 +53,7 @@ def _generic_app_error_message(code: ErrorCode) -> str:
 def _looks_internal_non_validation_message(message: str) -> bool:
     return (
         _looks_internal_message(message)
-        or _message_mentions_machine_key(message)
+        or _message_mentions_system_internal_field(message)
         or _message_mentions_path_like(message)
     )
 
@@ -59,11 +63,11 @@ def _message_mentions_internal_field(message: str, field: str) -> bool:
         return False
     if not _MACHINE_FIELD_RE.match(field):
         return False
-    return field in message
+    return re.search(rf"(?<![A-Za-z0-9_]){re.escape(field)}(?![A-Za-z0-9_])", message) is not None
 
 
-def _message_mentions_machine_key(message: str) -> bool:
-    return bool(_INTERNAL_KEY_RE.search(message))
+def _message_mentions_system_internal_field(message: str) -> bool:
+    return bool(_SYSTEM_INTERNAL_FIELD_RE.search(message))
 
 
 def _message_mentions_path_like(message: str) -> bool:

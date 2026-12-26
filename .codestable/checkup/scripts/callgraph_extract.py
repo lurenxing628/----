@@ -35,7 +35,7 @@ import callgraph_type_resolver as _tresolver  # 两档类型消解（Tier 1 AST 
 
 from tools.dead_code_usage.source_ast import ParsedSource, parse_source
 
-FIRST_PARTY_ROOTS = ("src", "core", "web", "data", "app", "tools", "scripts", "desktop")
+FIRST_PARTY_ROOTS = ("src", "core", "web", "data", "app", "tools", "scripts")
 EXCLUDE = {
     ".git",
     "__pycache__",

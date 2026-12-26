@@ -1,20 +1,20 @@
-import React from './shared/runtime/react.js';
-import M from './PlanGanttModel.js';
-import F from './WorkbenchFormat.js';
-import T from './WorkbenchTerms.js';
+import GanttGraph from './GanttGraph.js';
+import GanttGraphLayer from './GanttGraphLayer.jsx';
 import V from './GanttPresentation.js';
-import { Button, ErrorBox, Icon, Issues, TimelineZoom, timelineZoomKey } from './ResourceControls.jsx';
+import GanttPresentationUI from './GanttPresentationUI.jsx';
+import GanttViewport from './GanttViewport.js';
 import { DenseRow, Overview } from './PlanGanttCanvas.jsx';
+import M from './PlanGanttModel.js';
 import PointContract from './PointContract.js';
 import PointGantt from './PointGantt.jsx';
-import GanttPresentationUI from './GanttPresentationUI.jsx';
-import WorkbenchControls from './WorkbenchControls.jsx';
-import GanttGraph from './GanttGraph.js';
 import PointGanttModel from './PointGanttModel.js';
+import { Button, ErrorBox, Icon, Issues, TimelineZoom } from './ResourceControls.jsx';
 import SegmentLaneModel from './SegmentLaneModel.js';
-import GanttViewport from './GanttViewport.js';
-import GanttGraphLayer from './GanttGraphLayer.jsx';
 import { SEARCH_MAX_LENGTH } from './shared/contract/kit.js';
+import React from './shared/runtime/react.js';
+import WorkbenchControls from './WorkbenchControls.jsx';
+import F from './WorkbenchFormat.js';
+import T from './WorkbenchTerms.js';
 
 const ZOOM_MAX = 1024;
 // 一行可见条超过这个数时改在画布上绘制（PlanGanttCanvas.DenseRow），否则逐条绘 DOM 按钮（Bar）。
@@ -912,8 +912,8 @@ function PlanGantt({
     if (!shown) return;
     const node = board.current.querySelector(
       shown.items.length > DENSE_ROW
-        ? '[data-plan-dense-row="' + target.row + '"]'
-        : '[data-plan-bar="' + target.bar + '"]',
+        ? V.attrSelector('data-plan-dense-row', target.row)
+        : V.attrSelector('data-plan-bar', target.bar),
     );
     if (node) {
       focusTarget.current = null;
@@ -1008,28 +1008,17 @@ function PlanGantt({
   }
   // 行内逐条（ArrowLeft/Right/Home/End）与跨行（ArrowUp/Down）键盘移动：只移动真实 DOM 焦点与游标，不自动选中或展开抽屉。
   function stepKey(event, row, index) {
-    const next = V.stepIndex(event.key, index, row.items.length);
-    if (next !== undefined) {
-      event.preventDefault();
-      setHover(null);
-      moveFocusTo(row, row.items[next]);
-      return;
-    }
-    if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
-      const rowIndex = effectiveModel.rows.indexOf(row);
-      const nextRow = V.adjacentRow(
-        effectiveModel.rows,
-        rowIndex,
-        event.key === 'ArrowDown' ? 1 : -1,
-        (r) => !r.collapsedGroup && r.items.length > 0,
-      );
-      if (!nextRow) return;
-      event.preventDefault();
-      const currentItem = row.items[Math.max(0, index)];
-      const center = currentItem ? (currentItem.start + currentItem.end) / 2 : effectiveModel.start;
-      setHover(null);
-      moveFocusTo(nextRow, V.nearestByTime(nextRow.items, center));
-    }
+    const target = V.stepGridKey(event.key, {
+      rows: effectiveModel.rows,
+      row,
+      index,
+      isNavigable: (r) => !r.collapsedGroup && r.items.length > 0,
+      fallbackTime: effectiveModel.start,
+    });
+    if (!target) return;
+    event.preventDefault();
+    setHover(null);
+    moveFocusTo(target.row, target.item);
   }
   // 一行上指针下的条：x 是时间轴像素，y 是行内纵坐标。正时长条按绘制几何取盖住它的全部条（GanttPresentation.paintedBarsAt），
   // 零工时点按命中半径取一个。
@@ -1151,37 +1140,16 @@ function PlanGantt({
       className="plan-gantt"
       data-plan-gantt
       data-printing={printing || undefined}
-      onKeyDown={(event) => {
-        if (
-          event.defaultPrevented ||
-          event.ctrlKey ||
-          event.metaKey ||
-          event.altKey ||
-          event.target.closest('input,textarea,select,[role=dialog]')
-        )
-          return;
-        if (event.key === '/') {
-          event.preventDefault();
-          search.current.focus();
-        }
-        const zoomAction = timelineZoomKey(event);
-        if (zoomAction === 'in') {
-          event.preventDefault();
-          changeZoom(zoom * 2);
-        }
-        if (zoomAction === 'out') {
-          event.preventDefault();
-          changeZoom(zoom / 2);
-        }
-        if (zoomAction === 'fit') {
-          event.preventDefault();
-          fit();
-        }
-        if (event.key.toLowerCase() === 'l') {
-          event.preventDefault();
-          locate();
-        }
-      }}
+      onKeyDown={(event) =>
+        V.handleBoardHotkeys(event, {
+          zoom,
+          maxZoom: ZOOM_MAX,
+          onZoom: changeZoom,
+          onFit: fit,
+          onSearch: () => search.current.focus(),
+          onLocate: locate,
+        })
+      }
     >
       <div className="plan-toolbar">
         <Segment value={mode} options={Object.entries(M.kindLabels)} onChange={onModeChange} label="甘特分组" />

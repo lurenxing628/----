@@ -34,13 +34,19 @@ def public_hours(values):
     }
 
 
-def flat_hours(operation, group, stored):
+def effective_op_type_name(operation, op_type_names):
+    """Bound op type's current effective name; ``None`` when the operation is unbound."""
+    op_type_id = operation["op_type_id"]
+    return None if op_type_id is None else op_type_names[op_type_id]
+
+
+def flat_hours(operation, group, stored, *, op_type_names):
     """``operation`` 在工时文件里的一整行（公开写法）；``stored`` 是它的 ``stored_hours``。"""
     shown = public_hours(stored)
     return {
         "business_code": operation["part_no"],
         "sequence": operation["seq"],
-        "op_type_name": operation["op_type_name"],
+        "op_type_name": effective_op_type_name(operation, op_type_names),
         "source": operation["source"],
         "setup_hours": shown["setup_hours"],
         "unit_hours": shown["unit_hours"],
@@ -51,17 +57,14 @@ def flat_hours(operation, group, stored):
     }
 
 
-def assertions(values, operation, group):
-    original = {
-        "source": operation["source"],
-        "op_type_name": operation["op_type_name"],
-        "group_start": group["start_seq"] if group else None,
-        "group_end": group["end_seq"] if group else None,
-    }
-    for field, previous in original.items():
+_ASSERTION_FIELDS = ("source", "op_type_name", "group_start", "group_end")
+
+
+def assertions(values, before):
+    for field in _ASSERTION_FIELDS:
         if field not in values:
             continue
-        if values[field] != previous:
+        if values[field] != before[field]:
             raise ValidationError("这一列只用来核对原记录，改不了归属、工种或外协组范围。", field=field)
 
 

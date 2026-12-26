@@ -1,8 +1,8 @@
 """Request transport for workbench routes: strict JSON, command envelopes, URL arguments, opaque refs and bounded uploads.
 
 Bodies and JSON-valued arguments both decode through ``core.shared.strict_json``: duplicate keys and
-non-finite numbers are rejected. Uploaded import files share one byte limit. Key sets are judged by
-``core.shared.key_sets.keys_conform``. Codes and statuses are shared here, wording stays with the route.
+non-finite numbers are rejected. Key sets are judged by ``core.shared.key_sets.keys_conform``. Codes and
+statuses are shared here, wording stays with the route.
 """
 
 import re
@@ -24,15 +24,15 @@ def rejecter(message: str, code: str = "invalid_input", status: int = 400) -> Re
     return reject
 
 
-def read_upload_file(too_large: str) -> bytes:
-    """The single multipart ``file`` within ``EXCEL_MAX_UPLOAD_BYTES``.
+def read_upload_file(too_large: str, *, limit: Optional[int] = None) -> bytes:
+    """The single multipart ``file`` within ``limit`` (defaults to ``EXCEL_MAX_UPLOAD_BYTES``).
 
     Reads at most one byte past the limit; a larger file is rejected whole (413), never imported in part.
     """
-    limit = current_app.config["EXCEL_MAX_UPLOAD_BYTES"]
-    content = request.files["file"].read(limit + 1)
-    if len(content) > limit:
-        rejecter(too_large, "invalid_input", 413)()
+    max_bytes: int = current_app.config["EXCEL_MAX_UPLOAD_BYTES"] if limit is None else limit
+    content = request.files["file"].read(max_bytes + 1)
+    if len(content) > max_bytes:
+        rejecter(too_large, "file_too_large", 413)()
     return content
 
 

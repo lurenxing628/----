@@ -27,6 +27,9 @@ HEADER_FIELDS: Dict[str, str] = dict(zip(HEADERS, COLUMNS))
 FIELD_LABELS: Dict[str, str] = dict(zip(COLUMNS, HEADERS))
 #: 填编号的三列。读文件时先转成文字（facts/file_source.code_text），再按编号查库。
 CODE_HEADERS = ("批次号", "计划号", "图号")
+#: 支持填“清除”显式清空的三列（真空格子更新时保原值，新建走默认；字面量“清除”写 \清除）。
+CLEARABLE_FIELDS = frozenset(("due_date", "ready_date", "remark"))
+CLEARABLE_HEADERS = frozenset(FIELD_LABELS[field] for field in CLEARABLE_FIELDS)
 MAX_ROWS = 5000
 MAX_BYTES = 10 * 1024 * 1024
 MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -42,28 +45,28 @@ _VALUE_HINTS = {
     "plan_code": "选填，留空就是不带计划号；同一计划号下，同一图号只能建一个主批；建批后不能修改，维护已有批次时留空沿用原计划号",
     "part_no": "已存在的零件图号，例如 A1234；新增或清除重导时必填，维护已有批次时可以留空，沿用原图号",
     "quantity": "数量，填正整数，不要带单位；新增或清除重导时必填，维护已有批次时可以留空，沿用原数量",
-    "due_date": "交期，填成 2026-01-25 这样的年月日，不要带时分",
+    "due_date": "交期，填成 2026-01-25 这样的年月日，不要带时分；更新时留空保留原值，填“清除”可清除",
     "priority": " / ".join(ENUMS["priority"]),
     "ready_status": " / ".join(ENUMS["ready_status"]) + "；保存的维护标记，可能与按当前日期和物料计算的有效齐套不同",
-    "ready_date": "齐套日期，填成 2026-01-25 这样的年月日；没有就留空",
-    "remark": "选填备注",
+    "ready_date": "齐套日期，填成 2026-01-25 这样的年月日；更新时留空保留原值，填“清除”可清除",
+    "remark": "选填备注；更新时留空保留原值，填“清除”可清除（字面就是“清除”时写 \\清除）",
 }
 _ERROR_HINTS = {
-    "business_code": "留空却没有同时填计划号和图号、填了小数或日期、新增批次的批次号只填了空格或有首尾空格、或同一份文件里出现了两次",
-    "plan_code": "填了小数或日期、只填了空格、新增批次的计划号有首尾空格、这个计划号下这个图号已经有主批、或者给已有批次填了不同的计划号",
-    "part_no": "新增或清除重导时留空、只填了空格、填了小数或日期、这个图号在系统里找不到，或者给已有批次填了别的图号",
-    "quantity": "新增或清除重导时留空、不是正整数，或者填了「是/否」",
-    "due_date": "不是真实日期、或者带了时分",
-    "priority": "填了" + "、".join(ENUMS["priority"]) + "以外的词",
-    "ready_status": "填了" + "、".join(ENUMS["ready_status"]) + "以外的词",
-    "ready_date": "不是真实日期，或者带了时分",
-    "remark": "基本不会报错",
+    "business_code": "留空却没有同时填计划号和图号、只填了空格、填了“清除”、填了小数或日期、新增批次的批次号有首尾空格、或同一份文件里出现了两次",
+    "plan_code": "填了小数或日期、只填了空格、填了“清除”、新增批次的计划号有首尾空格、这个计划号下这个图号已经有主批、或者给已有批次填了不同的计划号",
+    "part_no": "新增或清除重导时留空、只填了空格、填了“清除”、填了小数或日期、这个图号在系统里找不到，或者给已有批次填了别的图号",
+    "quantity": "新增或清除重导时留空、只填了空格、填了“清除”、不是正整数，或者填了「是/否」",
+    "due_date": "只填了空格、不是真实日期、或者带了时分",
+    "priority": "只填了空格、填了“清除”，或者填了" + "、".join(ENUMS["priority"]) + "以外的词",
+    "ready_status": "只填了空格、填了“清除”，或者填了" + "、".join(ENUMS["ready_status"]) + "以外的词",
+    "ready_date": "只填了空格、不是真实日期、或者带了时分",
+    "remark": "只填了空格（要清除请填“清除”），或者超长、含不支持字符",
 }
 _GENERAL_RULES = (
     "一次最多 " + str(MAX_ROWS) + " 行。",
     "批次号、计划号、图号填文字或整数；以 0 开头的编号请把格子设成文本，否则 Excel 会去掉前导零。日期只填年月日，不要带时分。",
-    "批次号、计划号、图号只填了空格不算留空，这一行不导入；要留空请把空格删掉。",
-    "更新已有批次可只保留批次号和要修改的列；空格子不覆盖原值。",
+    "全部可填写列只填空格都不算留空，会直接报错；要保持原值请真正留空。",
+    "更新已有批次可只保留批次号和要修改的列；真正留空的格子不覆盖原值。交期、齐套日期、备注三列填“清除”可清除原值（文字本身就是“清除”时写 \\清除），其余列不能填“清除”。",
     "新增或清除重导须填写图号和数量；交期可稍后补充。",
     "零件工艺已齐的新批次导入后自动生成工序；工艺未齐的先建批次，工艺齐了再到批次列表点「批量生成工序」。",
     "只新增没有的批次时，已有批次照旧跳过，但文件里填了的图号、计划号要和系统里一致，不一致的行不导入。",
@@ -111,7 +114,7 @@ def table_descriptor():
             "value_hint": _VALUE_HINTS[key],
             "error_hint": _ERROR_HINTS[key],
             "enum": ENUMS.get(key),
-            "nullable": False,
+            "nullable": key in CLEARABLE_FIELDS,
         }
         for key, label in zip(COLUMNS, HEADERS)
     ]

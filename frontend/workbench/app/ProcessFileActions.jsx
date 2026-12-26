@@ -1,22 +1,22 @@
-import React from './shared/runtime/react.js';
 import A from './ProcessActionContract.js';
-import F from './ProcessFileContract.js';
-import S from './shared/session/command-session.js';
 import APSProcessAPI from './ProcessAPI.js';
-import { useSnapshotTicket } from './shared/session/query.js';
-import { usePublishedPreview, useOneStepExport, useIssueSheet } from './shared/session/preview-session.js';
-import { useAsyncAction } from './shared/session/async-action.js';
-import { useImportFlow } from './shared/session/useImportFlow.js';
-import { ImportFormatToggle, ImportTemplateRow, ImportFilePicker } from './shared/ui/ImportDialogShell.jsx';
+import F from './ProcessFileContract.js';
+import { ProcessFilePreview, ProcessFileReceipt } from './ProcessFilePreview.jsx';
+import { Button, CommandAction, ErrorBox, Icon, Issues, Modal } from './ResourceControls.jsx';
+import { Feedback } from './ResourceForms.jsx';
 import M from './ResourceMaterialContract.js';
-import { Button, CommandAction, Modal, ErrorBox, Issues, Icon } from './ResourceControls.jsx';
-import { errorText } from './WorkbenchReferences.jsx';
+import { failure, ref48 } from './shared/contract/kit.js';
+import React from './shared/runtime/react.js';
+import { useAsyncAction } from './shared/session/async-action.js';
+import S from './shared/session/command-session.js';
+import { useIssueSheet, useOneStepExport, usePublishedPreview } from './shared/session/preview-session.js';
+import { useSnapshotTicket } from './shared/session/query.js';
+import { useImportFlow } from './shared/session/useImportFlow.js';
+import { ImportFilePicker, ImportFormatToggle, ImportTemplateRow } from './shared/ui/ImportDialogShell.jsx';
+import { SavedResult } from './shared/ui/SavedResult.jsx';
+import { errorText } from './WorkbenchErrorCopy.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
-import { ProcessFilePreview, ProcessFileReceipt } from './ProcessFilePreview.jsx';
-import { Feedback } from './ResourceForms.jsx';
-import { SavedResult } from './shared/ui/SavedResult.jsx';
-import { failure, ref48 } from './shared/contract/kit.js';
 
 // settlement：宿主（工艺列表或零件详情）对导入回执的写后读结算：确收后窗口留着，宿主重读完路线导入就关窗、工时导入留窗看逐行回执；
 // 重读进行中锁住全部关闭入口，读不到时窗内给「刷新保存结果」。导出不经它。带 target_ref 的请求来自零件详情，重读的是这道零件。
@@ -81,6 +81,7 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
       '上次' +
       label +
       '导入操作尚未收到结果，导入可能已生效；离开将无法核对本次结果，请先点「重试并核对结果」或刷新列表核对。',
+    extraErrors: [error, template.error, exporter.error, sheet.error],
     onCommitted,
     onClose,
     onCleanup: () => {
@@ -89,7 +90,7 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
       template.cancel();
     },
   });
-  const { templateFormat, setTemplateFormat, expired, checkExpired, done, guardOwner } = flow;
+  const { templateFormat, setTemplateFormat, expired, checkExpired, replayExpired, done, guardOwner } = flow;
   const saved = done ? command.result.data : null;
 
   async function runPreflight(targetJob, signal) {
@@ -218,7 +219,7 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
                 {result || preview.error || sheet.error || command.phase === 'rejected' ? '重新预检' : '开始预检'}
               </Button>
             )}
-            {importing && !done && (
+            {importing && !done && !replayExpired && (
               <CommandAction
                 pending={command.unconfirmed}
                 busy={command.busy}
@@ -252,7 +253,7 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
           </>
         }
       >
-        <div className="modal-b scroll rm-body">
+        <div className="modal-b scroll rm-body" ref={flow.scopeRef}>
           {!done && (
             <>
               <ImportFormatToggle value={templateFormat} onChange={setTemplateFormat} disabled={controlsDisabled} />
@@ -305,10 +306,12 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
           )}
           {busy && <p role="status">正在预检…</p>}
           {exporter.busy && <p role="status">正在核对导出范围并读取文件…</p>}
-          <ErrorBox error={error || template.error} />
-          <ErrorBox error={preview.error} />
-          <ErrorBox error={exporter.error} />
-          <ErrorBox error={sheet.error} />
+          <div ref={flow.previewFeedbackRef}>
+            <ErrorBox error={error || template.error} />
+            <ErrorBox error={preview.error} />
+            <ErrorBox error={exporter.error} />
+            <ErrorBox error={sheet.error} />
+          </div>
           <Issues issues={(result && result.warnings) || []} />
           {data && !done && (
             <>
@@ -345,7 +348,11 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
           )}
           {sheet.name && <p role="status">{WorkbenchTerms.download_started(sheet.name)}</p>}
           {template.notice && <p role="status">{template.notice}</p>}
-          {importing && <Feedback command={done ? { ...command, phase: 'idle' } : command} />}
+          {importing && (
+            <div ref={flow.commandFeedbackRef}>
+              <Feedback command={done ? { ...command, phase: 'idle' } : command} />
+            </div>
+          )}
           {done && kind === 'hours' && <ProcessFileReceipt data={saved} />}
           {done && <SavedResult settlement={settlement} subject={request.target_ref ? '工艺详情' : '工艺列表'} />}
         </div>

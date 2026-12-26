@@ -178,12 +178,6 @@ class MachineDowntimeReason(str, Enum):
     OTHER = "other"
 
 
-class DowntimeScopeType(str, Enum):
-    MACHINE = "machine"
-    CATEGORY = "category"
-    ALL = "all"
-
-
 class SkillLevel(str, Enum):
     BEGINNER = "beginner"
     NORMAL = "normal"
@@ -221,8 +215,6 @@ BATCH_EXTERNAL_CONTEXT_ORIGIN_VALUES = tuple(m.value for m in BatchExternalConte
 PART_OPERATION_STATUS_VALUES = tuple(m.value for m in PartOperationStatus)
 MACHINE_DOWNTIME_STATUS_VALUES = tuple(m.value for m in MachineDowntimeStatus)
 MACHINE_DOWNTIME_REASON_VALUES = tuple(m.value for m in MachineDowntimeReason)
-
-DOWNTIME_SCOPE_TYPE_VALUES = tuple(m.value for m in DowntimeScopeType)
 
 
 # ============================================================
@@ -465,10 +457,9 @@ def nullable_nonblank_text_check(column: str) -> str:
     return "CHECK(" + column + " IS NULL OR (" + _nonblank_text_predicate(column) + "))"
 
 
-def nonnegative_amount_check(column: str) -> str:
-    """必填非负数值列（批次已有到料量）的约束：``0..2**53-1`` 的有限非负数，列本身另写 ``NOT NULL``。"""
+def _nonnegative_amount_predicate(column: str) -> str:
     return (
-        "CHECK(typeof("
+        "typeof("
         + column
         + ") IN ('integer', 'real') AND "
         + column
@@ -476,8 +467,31 @@ def nonnegative_amount_check(column: str) -> str:
         + column
         + " <= "
         + str(JS_SAFE_INT_MAX)
-        + ")"
     )
+
+
+def nonnegative_amount_check(column: str) -> str:
+    """必填非负数值列（批次已有到料量）的约束：``0..2**53-1`` 的有限非负数，列本身另写 ``NOT NULL``。"""
+    return "CHECK(" + _nonnegative_amount_predicate(column) + ")"
+
+
+def nullable_nonnegative_amount_check(column: str) -> str:
+    """可空非负数值列（物料库存数量，NULL 表示未知库存）的约束：``NULL`` 或 ``0..2**53-1`` 的有限非负数。"""
+    return "CHECK(" + column + " IS NULL OR (" + _nonnegative_amount_predicate(column) + "))"
+
+
+def _calendar_date_predicate(column: str) -> str:
+    return column + " >= '0001-01-01' AND date(" + column + ", '+0 days') IS " + column
+
+
+def calendar_date_check(column: str) -> str:
+    """必填真实公历日期列（``YYYY-MM-DD``，拒绝 2026-02-30/2026-9-9/0000-01-01）的约束，列本身另写 ``NOT NULL``。"""
+    return "CHECK(" + _calendar_date_predicate(column) + ")"
+
+
+def nullable_calendar_date_check(column: str) -> str:
+    """可空真实公历日期列的约束：``NULL`` 或真实公历 ``YYYY-MM-DD``。"""
+    return "CHECK(" + column + " IS NULL OR (" + _calendar_date_predicate(column) + "))"
 
 
 def flag_check(column: str) -> str:

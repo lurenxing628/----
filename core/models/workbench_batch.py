@@ -66,11 +66,6 @@ _BLANK_REMEDIES = {
 }
 
 
-def is_blank(value: str) -> bool:
-    """文字里只有空白（Python 3.8 认的全部空白字符）；编号格只填了空格不算留空。"""
-    return not value.strip(PYTHON38_ISSPACE_CHARS)
-
-
 def entry_code(value: Optional[str], field: str, remedy: str) -> Optional[str]:
     """人工录入的批次号或计划号（``field``）的唯一准入，表单建批与三种导入方式的新增行共用：``None`` 是真正没输入
     （表单的 null、文件的真空格子），就是没填；其余必须是 200 字以内、不含 NUL 的文字，只填了空白或带首尾空白都点名

@@ -171,7 +171,7 @@ def app_main(
 
     runtime_dir = runtime_base_dir(anchor_file=anchor_file)
     if args.sample_inject:
-        from .sample_injection import main as inject_complex_sample
+        from web.sample_suite.sample_injection import main as inject_complex_sample
 
         return int(inject_complex_sample(runtime_dir))
 

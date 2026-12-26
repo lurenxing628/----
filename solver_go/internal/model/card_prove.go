@@ -24,11 +24,12 @@ type proveInput struct {
 
 // proveResult 是日历可达证明的结论：excluded 是被隔离的行（含 prior 的），rows 是 prior.rows 之后接本次按证明推进顺序新增的
 // 预隔离行，exhausted 是本次证明下自动派工工序的逐工序排除人员（视界内无足够班段的候选人员，ResourceID 升序；只在该工序还有
-// 能排的人员时记）。
+// 能排的人员时记），extGroupBounds 是未预隔离且无固定成员的可移动合并外协组统一静态放行下界与硬闭截止。
 type proveResult struct {
-	excluded  []bool
-	rows      []wire.SolveCardPreExclusionRow
-	exhausted [][]ResourceID
+	excluded       []bool
+	rows           []wire.SolveCardPreExclusionRow
+	exhausted      [][]ResourceID
+	extGroupBounds []extGroupBound
 }
 
 // proveNodes 是本卡证明拓扑的超节点序：活跃行（本卡固定安排与 excluded 之外的待排行）按处置行序（TopoOrder）参与收缩，活跃非固定
@@ -51,21 +52,32 @@ func (f *Frame) proveNodes(in proveInput, excluded []bool) []Supernode {
 // prover 是一次证明的推进状态：帧与输入按值持有（切片与日历缓存同原件共用），earliest 是已推进行的最早完工（固定安排是它的完工），
 // rootOf 是本次被隔离行的首个被隔离源头，people 是逐行候选人员的复用缓冲。
 type prover struct {
-	f        Frame
-	in       proveInput
-	res      proveResult
-	earliest []int64
-	rootOf   []int
-	maxDay   int32
-	people   []ResourceID
+	f           Frame
+	in          proveInput
+	res         proveResult
+	earliest    []int64
+	rootOf      []int
+	seededGroup []bool
+	maxDay      int32
+	people      []ResourceID
 }
 
 // proveCard 正推最早完工，返回同一份拓扑供派工截止逆推。
 func (f *Frame) proveCard(in proveInput) (proveResult, []Supernode) {
 	n := f.OpCount()
+	var seededGroup []bool
+	if ng := len(f.req.SolveExtGroups); ng > 0 {
+		seededGroup = make([]bool, ng)
+		for i, op := range f.req.SolveOps {
+			if op.HasExtGroup && in.windows.rows[i].seeded {
+				seededGroup[op.ExtGroupIdx] = true
+			}
+		}
+	}
 	p := prover{
-		f: *f, in: in, earliest: make([]int64, n), rootOf: make([]int, n), maxDay: calendar.SearchEndDay(f.req.WindowStartUs),
-		res: proveResult{excluded: make([]bool, n), rows: slices.Clone(in.prior.rows), exhausted: make([][]ResourceID, n)},
+		f: *f, in: in, earliest: make([]int64, n), rootOf: make([]int, n), seededGroup: seededGroup,
+		maxDay: calendar.SearchEndDay(f.req.WindowStartUs),
+		res:    proveResult{excluded: make([]bool, n), rows: slices.Clone(in.prior.rows), exhausted: make([][]ResourceID, n)},
 	}
 	copy(p.res.excluded, in.prior.excluded)
 	nodes := f.proveNodes(in, p.res.excluded)
@@ -114,22 +126,32 @@ func (p *prover) lower(row int, outside []int) int64 {
 	return lower
 }
 
-// advanceGroup 推进一个可移动合并外协组：下界取各成员下界之大者，完工 = 下界 + 整组周期，截止取各成员截止之最早者。
+// advanceGroup 推进一个可移动合并外协组：先一次归并各成员静态放行下界与硬闭截止，再叠加外部前道最早完工与整组周期；
+// 未被隔离且无固定成员的组直接把归并后的静态边界交出给 CardEnv，不污染 Frame.hard。
 func (p *prover) advanceGroup(nd Supernode) {
-	lower := p.lower(nd.Members[0], nd.Outside)
-	var finishBy int64
-	bounded := false
+	first := nd.Members[0]
+	b := extGroupBound{movable: true, releaseUs: p.in.windows.releaseUs(&p.f, first)}
 	for _, m := range nd.Members {
-		lower = max(lower, p.in.windows.releaseUs(&p.f, m))
+		b.releaseUs = max(b.releaseUs, p.in.windows.releaseUs(&p.f, m))
 		if fb, ok := p.in.windows.finishBy(m); ok {
-			if !bounded {
-				finishBy = fb
+			if !b.hasFinishBy || fb < b.finishByUs {
+				b.finishByUs, b.hasFinishBy = fb, true
 			}
-			finishBy, bounded = min(finishBy, fb), true
 		}
 	}
-	total := p.f.req.SolveExtGroups[p.f.req.SolveOps[nd.Members[0]].ExtGroupIdx].TotalUs
-	p.settleExternal(nd.Members, lower+total, finishBy, bounded)
+	lower := b.releaseUs
+	for _, q := range nd.Outside {
+		lower = max(lower, p.earliest[q])
+	}
+	gIdx := p.f.req.SolveOps[first].ExtGroupIdx
+	total := p.f.req.SolveExtGroups[gIdx].TotalUs
+	p.settleExternal(nd.Members, lower+total, b.finishByUs, b.hasFinishBy)
+	if !p.res.excluded[first] && !p.seededGroup[gIdx] {
+		if p.res.extGroupBounds == nil {
+			p.res.extGroupBounds = make([]extGroupBound, len(p.f.req.SolveExtGroups))
+		}
+		p.res.extGroupBounds[gIdx] = b
+	}
 }
 
 // settleExternal 定型外协（单道或合并组成员）的最早完工 finishUs；越过闭截止时各成员按固定后道截止隔离，各自是源头。

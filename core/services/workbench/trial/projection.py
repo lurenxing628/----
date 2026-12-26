@@ -4,8 +4,9 @@ import math
 from collections import defaultdict
 from typing import Any, Dict, Mapping, Sequence
 
+from core.models.workbench_action_values import StagedWriteSnapshot
 from core.models.workbench_run_effort import days_or_none, hours_or_none, public_effort_ledger
-from core.models.workbench_trial import ACTIONS, draft_write_snapshot, same_baseline_version
+from core.models.workbench_trial import ACTIONS, draft_head_snapshot, draft_write_snapshot, same_baseline_version
 from core.services.workbench.facts.delivery_projection import delivery_summaries
 from core.services.workbench.facts.trial_origin import (
     BATCH_WITHDRAWN,
@@ -13,6 +14,7 @@ from core.services.workbench.facts.trial_origin import (
 )
 from core.services.workbench.facts.trial_policy import public_source_identity, root_base
 from core.services.workbench.facts.zero_duration import point_event_dto
+from core.services.workbench.run.schedule_row_constraints import COMPLETED_ACTUAL
 
 from .arrangements import TrialLabels, is_new_slot, trial_row_change
 from .capacity import trial_capacity
@@ -268,6 +270,7 @@ def _task_projection(
         original_dto = {key: orig_arr[key] for key in ("machine_ref", "operator_ref", "start", "end")}
     original_dto.update(
         row_ref=row["source_row_ref"],
+        occupancy=_occupancy(settled.original),
         **{
             kind + "_code": None if orig_arr[kind + "_ref"] is None else resource_codes[orig_arr[kind + "_ref"]]
             for kind in ("machine", "operator")
@@ -355,12 +358,23 @@ def _task_projection(
 
 
 def _occupancy(side):
-    """The current side's occupied segments (``TrialSide.history_segments`` and ``segments``, the one segment fact its
-    resources, capacity and changeovers read) by start and end, timed as the task is; external work and point events
-    occupy none."""
+    """One side's occupied segments (``TrialSide.history_segments`` as ``actual`` and ``segments`` as ``actual`` on a
+    completed anchor else ``planned``, the one segment fact resources, capacity and changeovers read), sorted stably
+    by ``(start, end)``; external work and pure point events without positive actual reports occupy none."""
+    seg_role = "actual" if side.role == COMPLETED_ACTUAL else "planned"
+    tagged = [(start, end, machine, operator, "actual") for start, end, machine, operator in side.history_segments] + [
+        (start, end, machine, operator, seg_role) for start, end, machine, operator in side.segments
+    ]
+    tagged.sort(key=lambda seg: seg[:2])
     return [
-        {"start": start.isoformat(), "end": end.isoformat(), "machine_ref": machine, "operator_ref": operator}
-        for start, end, machine, operator in sorted(side.history_segments + side.segments, key=lambda seg: seg[:2])
+        {
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "machine_ref": machine,
+            "operator_ref": operator,
+            "role": role,
+        }
+        for start, end, machine, operator, role in tagged
     ]
 
 
@@ -541,10 +555,13 @@ def draft_projection(head, rows, evaluation, live, context_factory, *, resource_
         context = context_factory(
             ref,
             ACTIONS,
-            draft_write_snapshot(
-                head,
-                baseline_ref=live["baseline"]["plan_ref"],
-                baseline_version=live["baseline"]["version"],
+            StagedWriteSnapshot(
+                head_snapshot=draft_head_snapshot(head),
+                full_snapshot=draft_write_snapshot(
+                    head,
+                    baseline_ref=live["baseline"]["plan_ref"],
+                    baseline_version=live["baseline"]["version"],
+                ),
             ),
         )
     else:

@@ -111,7 +111,6 @@ func (d *decoder) initReady() {
 		}
 		return
 	}
-	clear(d.nextIdx)
 	for _, b := range d.batchOrder {
 		d.addReady(d.c.PendingOps(b)[0])
 	}
@@ -180,9 +179,6 @@ func (d *decoder) dispatch(c candidate) {
 			d.fail(op, code, true, c.extEnd)
 			return
 		}
-		if row.HasExtGroup && !d.groups[row.ExtGroupIdx].set {
-			d.groups[row.ExtGroupIdx] = groupBlock{set: true, startUs: c.extStart, endUs: c.extEnd}
-		}
 		d.succeed(op, model.NoResource, model.NoResource, c.extStart, c.extEnd)
 		return
 	}
@@ -223,15 +219,29 @@ func (d *decoder) succeed(op uint32, machine, operator model.ResourceID, startUs
 		return
 	}
 	b := row.BatchIdx
-	d.progress[b] = max(d.progress[b], endUs)
+	pending, next := d.advanceLinearProgress(b, &row, endUs)
 	if d.dec.Mode == wire.SolveDispatchBatchOrder {
 		return
 	}
 	d.removeReady(op)
-	d.nextIdx[b]++
-	if pending := d.c.PendingOps(b); d.nextIdx[b] < len(pending) {
-		d.addReady(pending[d.nextIdx[b]])
+	if next < len(pending) {
+		d.addReady(pending[next])
 	}
+}
+
+// advanceLinearProgress 推进非图模式下批次 b 的线性游标与进度：同属一个可移动合并外协组的连续成员共享进入该组前的批次进度，
+// 仅在该组最后一名成员排出后按整组推进一次进度。
+func (d *decoder) advanceLinearProgress(b uint32, row *wire.SolveOpRow, endUs int64) (pending []uint32, next int) {
+	pending = d.c.PendingOps(b)
+	next = d.nextIdx[b] + 1
+	d.nextIdx[b] = next
+	sameMovableGroup := row.HasExtGroup && d.c.IsMovableExtGroup(row.ExtGroupIdx) &&
+		next < len(pending) && d.c.Request().SolveOps[pending[next]].HasExtGroup &&
+		d.c.Request().SolveOps[pending[next]].ExtGroupIdx == row.ExtGroupIdx
+	if !sameMovableGroup {
+		d.progress[b] = max(d.progress[b], endUs)
+	}
+	return pending, next
 }
 
 // fail 记一次派工失败：线性 SGS 把同批剩余工序记连带跳过；图模式先沿后继传播阻塞（见 propagate），批内剩余未完成、未阻塞的工序记

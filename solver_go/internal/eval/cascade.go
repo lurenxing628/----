@@ -161,7 +161,8 @@ func (w *walk) unarranged(op int, incoming, moved instant) bool {
 }
 
 // arranged 处理一个行单元或非主组的合并外协组单元：组单元受推挤时先核组内无槽成员已开工；与被拖行同组的行不替用户挪，
-// 只透传下界与推挤信号；其余单元按受推挤与否顺延成员，组单元再向组外输出整组完工下界。
+// 只透传下界与推挤信号；随后在未推早退之前先核所有有行成员的实际首开（恰在实际开工合法；越过首开时宿主已拒的报行被拒，
+// 其余如暂停余段报行已实际开工）；其余单元按受推挤与否顺延成员，组单元再向组外输出整组完工下界。
 func (w *walk) arranged(unit *cascadeUnit, incoming, moved instant) bool {
 	if unit.kind == unitGroup {
 		for _, op := range unit.ops {
@@ -175,6 +176,18 @@ func (w *walk) arranged(unit *cascadeUnit, incoming, moved instant) bool {
 		b := later(done(w.rows[r].FinishUs), incoming)
 		w.bound(w.rowOp(r), b, pushedBy(moved, b))
 		return true
+	}
+	if moved.set {
+		for _, r := range unit.rows {
+			if o := w.ops[w.rowOp(r)]; o.HasStarted && moved.us > o.StartedAtUs {
+				if w.rows[r].Blocked {
+					w.stop(wire.CascadeBlockRowRejected, r)
+				} else {
+					w.stop(wire.CascadeBlockRowStarted, r)
+				}
+				return false
+			}
+		}
 	}
 	if !w.pushMembers(unit, incoming, moved) {
 		return false
@@ -205,22 +218,15 @@ func (w *walk) pushMembers(unit *cascadeUnit, incoming, moved instant) bool {
 		target = max(target, w.rows[r].CurStartUs)
 	}
 	if unit.kind == unitGroup {
-		return w.pushGroup(unit.rows, target, moved.us)
+		return w.pushGroup(unit.rows, target)
 	}
 	_, ok := w.apply(unit.rows[0], target)
 	return ok
 }
 
-// pushGroup 整组对齐到 target：推挤越过实际开工的有行成员按行序先阻断（恰在实际开工不阻断；已在目标开工、不必重估的成员
-// 也照样核）；合并外协组的成员都不占内部资源，已在目标开工的成员留到最后，组内外协按周期从 target 开工，其完工与首个重估出的
-// 完工相同就不再重估。
-func (w *walk) pushGroup(rows []int, target, movedUs int64) bool {
-	for _, r := range rows {
-		if o := w.ops[w.rowOp(r)]; o.HasStarted && movedUs > o.StartedAtUs {
-			w.stop(wire.CascadeBlockRowRejected, r)
-			return false
-		}
-	}
+// pushGroup 整组对齐到 target：合并外协组的成员都不占内部资源，已在目标开工的成员留到最后，组内外协按周期从 target 开工，
+// 其完工与首个重估出的完工相同就不再重估。
+func (w *walk) pushGroup(rows []int, target int64) bool {
 	var needMove, atStart []int
 	for _, r := range rows {
 		if w.rows[r].CurStartUs == target {

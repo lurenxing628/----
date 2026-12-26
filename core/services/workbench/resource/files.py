@@ -13,6 +13,7 @@ from core.models.workbench_resource_action import (
     action_row,
     check_category,
     reject_action_row,
+    reject_duplicate_rows,
     resource_refs,
 )
 from core.models.workbench_resource_file import MULTI_CODES, READONLY, RELATIONS, WRITABLE, import_request
@@ -144,15 +145,10 @@ class WorkbenchResourceFileService:
                     if file_label is not None:
                         explicit.add(value)
         for value, repeated in seen.items():
-            if len(repeated) > 1 and value in explicit:
-                numbers = ", ".join(str(row["row"]) for row in repeated)
-                for row in repeated:
-                    reject_action_row(
-                        row,
-                        "文件里有重复的编号或名称，这些行都没有导入：第 " + numbers + " 行。请去掉重复项后重新上传。",
-                        field=field,
-                        code="duplicate_entry",
-                    )
+            if value in explicit:
+                reject_duplicate_rows(
+                    repeated, field=field, subject="同一编号" if field == "business_code" else "同一名称"
+                )
 
     def _import_row(
         self, source, category, preparation, identities, states, histories, inputs, file_labels, prepare_change

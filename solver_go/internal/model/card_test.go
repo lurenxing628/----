@@ -339,149 +339,116 @@ func TestCardDispatchGraphPiece(t *testing.T) {
 	}
 }
 
-// 急单争用资源测试的工种下标：B 排在最前，没有工种的行 WorkTypeIdx 缺省为 0，正落在资源池有键的 B 上。
-const (
-	rushB = iota
-	rushA
-	rushC
-	rushD
-)
-
-// rushPoolCase 是 MarkHardRushResources 测试共用的帧（fillCase 的日历、窗口与人机状态，自动派工）：设备 m0 做 A、m1 做 A 与 B、m2 做 C；
-// 人员 o0 未声明技能、o1 只有 A、o2 只有 B；授权 (m0,o0)(m0,o1)(m0,o2)(m1,o0)(m1,o2)(m2,o0)。待排自制工序 p1 两侧都不预设、工种 A，
-// p2 只预设人员 o2、工种 B。于是硬底资源池的工种键是 A（m0、m1）与 B（m1），C 没有待排工序消费；p1 消费 m0、m1 上的授权（(m0,o2)
-// 不算数：o2 不能做 m0 的任何工种），p2 消费 (m1,o2)；(m2,o0) 没有被消费。m1 做两个工种，设备上的人员还要按工种资格筛。
-func rushPoolCase() (c *fillCase, p1, p2 uint32) {
-	c = newFillCase()
-	c.req.QualMachineTypes = []wire.RcMachineTypeInputRow{
-		{MachineIdx: 0, WorkTypeIdx: rushA}, {MachineIdx: 1, WorkTypeIdx: rushB}, {MachineIdx: 1, WorkTypeIdx: rushA},
-		{MachineIdx: 2, WorkTypeIdx: rushC},
-	}
-	c.req.SolveAuthorizations = []wire.SolveAuthorizationRow{
-		{MachineIdx: 0, OperatorIdx: 0}, {MachineIdx: 0, OperatorIdx: 1}, {MachineIdx: 0, OperatorIdx: 2},
-		{MachineIdx: 1, OperatorIdx: 0}, {MachineIdx: 1, OperatorIdx: 2}, {MachineIdx: 2, OperatorIdx: 0},
-	}
-	c.req.QualOperators[1].SkillsDeclared, c.req.QualOperators[2].SkillsDeclared = true, true
-	c.req.QualSkills = []wire.RcSkillInputRow{{OperatorIdx: 1, WorkTypeIdx: rushA}, {OperatorIdx: 2, WorkTypeIdx: rushB}}
-	p1 = c.pending()
-	c.req.SolveOps[p1].WorkTypeIdx = rushA
-	p2 = c.pending()
-	c.req.SolveOps[p2].HasOperator, c.req.SolveOps[p2].OperatorIdx = true, 2
-	return c, p1, p2
-}
-
-// rushProbe 追加一道自制硬底种子行（点种子，不占资源）作探针：typ 小于 0 表示没有工种，m、o 小于 0 表示该侧不预设。
-func rushProbe(c *fillCase, typ, m, o int) uint32 {
-	i := c.seed(wire.SolveSeedPinned, 0, 0, at(monday, 9), at(monday, 9), nil)
-	op := &c.req.SolveOps[i]
-	op.HasWorkType, op.WorkTypeIdx = typ >= 0, uint32(max(typ, 0))
-	op.HasMachine, op.MachineIdx = m >= 0, uint32(max(m, 0))
-	op.HasOperator, op.OperatorIdx = o >= 0, uint32(max(o, 0))
-	return i
-}
-
-type rushCase struct {
-	name string
-	row  uint32
-	want []ResourceID
-}
-
-// checkRushMarks 准入 c，逐条核硬底卡上 MarkHardRushResources 给行标记的资源（ResourceID 升序）。
-func checkRushMarks(t *testing.T, c *fillCase, cases []rushCase) {
-	t.Helper()
+// TestCardMovableExtGroupBoundsAndDispatch 核 B1：在宿主合法分件汇合图（10A/B -> 20共同m0 -> 30共同m1 -> 40A待排/40B固定）上，
+// 可移动合并外协组复用超节点归并组放行下界与硬闭截止（不污染 Frame.hard），派工图让同组成员共享组外前驱（无组内边）、
+// 组外后道依赖全部成员；含固定成员的组保持固定语义不被误标为可移动。
+func TestCardMovableExtGroupBoundsAndDispatch(t *testing.T) {
+	c := newFillCase()
+	c.req.GraphSearchEnabled = true
+	g := c.group(2 * hourUs)
+	a := c.pending()
+	b := c.pending()
+	c.req.SolveOps[a].Seq, c.req.SolveOps[a].HasPiece, c.req.SolveOps[a].PieceIdx = 1, true, 0
+	c.req.SolveOps[b].Seq, c.req.SolveOps[b].HasPiece, c.req.SolveOps[b].PieceIdx = 1, true, 1
+	m0 := c.member(g, wire.SolveOpPending, 0, 0, 0, a, b)
+	m1 := c.member(g, wire.SolveOpPending, 0, 0, 0, m0)
+	c.req.SolveOps[m0].Seq = 2
+	c.req.SolveOps[m1].Seq = 3
+	c.req.SolveOps[m0].HasMaterialDay, c.req.SolveOps[m0].MaterialDay = true, monday+1
+	c.req.SolveOps[m1].HasMaterialDay, c.req.SolveOps[m1].MaterialDay = true, monday+2
+	after := c.pending(m1)
+	sFixed := c.seed(wire.SolveSeedPinned, 0, 0, at(monday+3, 12), at(monday+3, 13), nil, m1)
+	c.req.SolveOps[after].Seq, c.req.SolveOps[after].HasPiece, c.req.SolveOps[after].PieceIdx = 4, true, 0
+	c.req.SolveOps[sFixed].Seq, c.req.SolveOps[sFixed].HasPiece, c.req.SolveOps[sFixed].PieceIdx = 4, true, 1
 	f := c.frame(t)
+	hardBefore := slices.Clone(f.hard.rows)
 	card := f.Card(CardSpec{})
-	for _, k := range cases {
-		used := make([]bool, card.ResourceCount())
-		card.MarkHardRushResources(int(k.row), used)
-		var got []ResourceID
-		for r, on := range used {
-			if on {
-				got = append(got, ResourceID(r))
-			}
-		}
-		if !slices.Equal(got, k.want) {
-			t.Errorf("%s：标记 %v，应为 %v", k.name, got, k.want)
-		}
+
+	if !card.IsMovableExtGroup(g) {
+		t.Fatalf("无固定成员的合并外协组 %d 应为可移动组", g)
+	}
+	wantRel := at(monday+2, 0)
+	if card.ReleaseUs(int(m0)) != wantRel || card.ReleaseUs(int(m1)) != wantRel {
+		t.Fatalf("组放行下界 m0=%d m1=%d，均应为 %d", card.ReleaseUs(int(m0)), card.ReleaseUs(int(m1)), wantRel)
+	}
+	wantFin := at(monday+3, 12)
+	if fb0, ok0 := card.FinishBy(int(m0)); !ok0 || fb0 != wantFin {
+		t.Fatalf("m0 组硬闭截止 (%d, %t)，应为 (%d, true)", fb0, ok0, wantFin)
+	}
+	if fb1, ok1 := card.FinishBy(int(m1)); !ok1 || fb1 != wantFin {
+		t.Fatalf("m1 组硬闭截止 (%d, %t)，应为 (%d, true)", fb1, ok1, wantFin)
+	}
+	// f.hard 不被原地污染（m0 帧级自身放行仍为 monday+1）。
+	if !slices.Equal(f.hard.rows, hardBefore) || f.hard.releaseUs(&f, int(m0)) != at(monday+1, 0) {
+		t.Fatalf("Card 派生污染了 Frame.hard：m0 release=%d", f.hard.releaseUs(&f, int(m0)))
+	}
+	if !slices.Equal(card.DispatchPreds(int(m0)), []uint32{a, b}) || !slices.Equal(card.DispatchPreds(int(m1)), []uint32{a, b}) {
+		t.Fatalf("同组成员应共享组外前驱 [%d %d]：m0=%v m1=%v", a, b, card.DispatchPreds(int(m0)), card.DispatchPreds(int(m1)))
+	}
+	if !slices.Equal(card.DispatchPreds(int(after)), []uint32{m0, m1}) || !slices.Equal(card.DispatchPreds(int(sFixed)), []uint32{m0, m1}) {
+		t.Fatalf("组外后道应依赖全组成员 [%d %d]：after=%v fixed=%v", m0, m1, card.DispatchPreds(int(after)), card.DispatchPreds(int(sFixed)))
+	}
+	if !slices.Equal(card.DispatchSuccs(int(a)), []uint32{m0, m1}) || !slices.Equal(card.DispatchSuccs(int(b)), []uint32{m0, m1}) {
+		t.Fatalf("组外前驱后道应指向全组成员：a=%v b=%v", card.DispatchSuccs(int(a)), card.DispatchSuccs(int(b)))
+	}
+	// 松弛不改原卡且同样保持组边界。
+	relaxed := card.Relax([]uint32{a})
+	if relaxed.ReleaseUs(int(m0)) != wantRel || !slices.Equal(f.hard.rows, hardBefore) {
+		t.Fatal("Relax 破坏组边界或污染 Frame.hard")
+	}
+
+	// 含固定成员的合并外协组（solveFrame 组 0）不是可移动组。
+	sf := mustAdmitFrame(t, solveFrame())
+	sc := sf.Card(CardSpec{})
+	if sc.IsMovableExtGroup(0) {
+		t.Fatal("含固定种子的合并外协组不应标为可移动")
 	}
 }
 
-const rushNone = -1
-
-var (
-	rm0, rm1, rm2 = ResourceID(0), ResourceID(1), ResourceID(2)
-	ro0, ro1, ro2 = operatorRes(0), operatorRes(1), operatorRes(2)
-)
-
-// TestMarkHardRushResources 核急单争用资源在硬底资源池上的全矩阵（口径见 rushPoolCase）：有效预设总算；两侧都不预设取工种键下的
-// 设备，没有键（未消费的工种、没有工种）时什么都不标；只预设设备时键下有它才带上它的人员，没有键时照样带上；只预设人员时取他的消费
-// 授权设备，有键时限在键下；设备上只算消费授权人员，m1 做两个工种时还要有该工种资格；双预设只标预设。
-func TestMarkHardRushResources(t *testing.T) {
-	c, p1, p2 := rushPoolCase()
-	checkRushMarks(t, c, []rushCase{
-		{"待排两侧都不预设：工种 A 的 m0、m1 与其上有 A 资格的人员（o2 只有 B）", p1, []ResourceID{rm0, rm1, ro0, ro1}},
-		{"待排只预设人员：他的消费授权设备限在工种 B 的 m1", p2, []ResourceID{rm1, ro2}},
-		{"两侧都不预设、未消费工种 C：不标（m2 做 C、(m2,o0) 有授权也不算）", rushProbe(c, rushC, rushNone, rushNone), nil},
-		{"两侧都不预设、没有工种：不标", rushProbe(c, rushNone, rushNone, rushNone), nil},
-		{"两侧都不预设、工种 B：m1 与其上有 B 资格的人员", rushProbe(c, rushB, rushNone, rushNone), []ResourceID{rm1, ro0, ro2}},
-		{"只预设设备 m0、工种 B 有键但 m0 不在键下：只标预设", rushProbe(c, rushB, 0, rushNone), []ResourceID{rm0}},
-		{"只预设设备 m1、工种 B 键下有它：带上 m1 的人员", rushProbe(c, rushB, 1, rushNone), []ResourceID{rm1, ro0, ro2}},
-		{"只预设设备 m0、工种 C 没有键：带上 m0 上有 C 资格的人员（o1 只有 A）", rushProbe(c, rushC, 0, rushNone), []ResourceID{rm0, ro0}},
-		{"只预设设备 m0、没有工种：只有未声明技能的人员算合格", rushProbe(c, rushNone, 0, rushNone), []ResourceID{rm0, ro0}},
-		{"只预设设备 m2：它的授权没有被消费，没有人员", rushProbe(c, rushC, 2, rushNone), []ResourceID{rm2}},
-		{"只预设人员 o0、工种 B：消费授权设备 m0、m1 限在键下的 m1", rushProbe(c, rushB, rushNone, 0), []ResourceID{rm1, ro0}},
-		{"只预设人员 o0、工种 C 没有键：全部消费授权设备（不含未消费的 m2）", rushProbe(c, rushC, rushNone, 0), []ResourceID{rm0, rm1, ro0}},
-		{"只预设人员 o0、没有工种：全部消费授权设备", rushProbe(c, rushNone, rushNone, 0), []ResourceID{rm0, rm1, ro0}},
-		{"只预设人员 o2、工种 C 没有键：不算数的 (m0,o2) 不在内", rushProbe(c, rushC, rushNone, 2), []ResourceID{rm1, ro2}},
-		{"只预设人员 o1、工种 A：消费授权设备 m0", rushProbe(c, rushA, rushNone, 1), []ResourceID{rm0, ro1}},
-		{"双预设只标预设", rushProbe(c, rushA, 2, 1), []ResourceID{rm2, ro1}},
-	})
-
-	// 消费授权只收在用、可用时刻已证的人员：o1 停用或不明时 p1 在 m0 上只剩 o0，只预设 o1 的行没有消费授权设备。
-	for _, k := range []struct {
-		name string
-		edit func(r *wire.SolveRequest)
-	}{
-		{"停用", func(r *wire.SolveRequest) { r.CalOperators[1].State = inactive }},
-		{"不明", func(r *wire.SolveRequest) {
-			r.SolveUnproven = []wire.SolveUnprovenRow{{IsOperator: true, ResourceIdx: 1}}
-		}},
-	} {
-		c, p1, _ := rushPoolCase()
-		k.edit(&c.req)
-		checkRushMarks(t, c, []rushCase{
-			{"人员 o1 " + k.name + "：p1", p1, []ResourceID{rm0, rm1, ro0}},
-			{"人员 o1 " + k.name + "：只预设 o1", rushProbe(c, rushA, rushNone, 1), []ResourceID{ro1}},
-		})
-	}
-}
-
-// TestMarkHardRushResourcesSkillFilter 核工种资格筛的开关按相关设备（工种键下的设备）的完整工种数定：只预设设备 m0、工种 C（没有键）的
-// 行带上 m0 上的人员，开关打开时只有有 C 资格的 o0，关闭时 o0、o1 都算。
-func TestMarkHardRushResourcesSkillFilter(t *testing.T) {
+// TestCheckPublicationSameGroupFixedEndpoint 核 B2：符合宿主准入的同组固定成员（钉死/保留底盘，且无异组固定后继）阻断未排同组前道时，
+// CheckPublication 不发生 int32(-1) 转 uint32 下溢，直接消费已定型固定端点（工序身份、有效首开、FixedBasis 同源），
+// 且严禁把同组固定成员首开写成另一成员的普通完工截止 FinishBy。
+func TestCheckPublicationSameGroupFixedEndpoint(t *testing.T) {
 	cases := []struct {
-		name  string
-		types []wire.RcMachineTypeInputRow
-		want  []ResourceID
+		name        string
+		seedKind    wire.SolveSeedKind
+		useFill     bool
+		wantStartUs int64
+		wantBasis   wire.FixedBasis
 	}{
-		{"m1 做 A、B：打开", nil, []ResourceID{rm0, ro0}},
-		{"相关设备都只做一个工种：关闭", []wire.RcMachineTypeInputRow{
-			{MachineIdx: 0, WorkTypeIdx: rushA}, {MachineIdx: 1, WorkTypeIdx: rushB}, {MachineIdx: 2, WorkTypeIdx: rushC},
-		}, []ResourceID{rm0, ro0, ro1}},
-		{"做多个工种的 m2 不是相关设备：仍关闭", []wire.RcMachineTypeInputRow{
-			{MachineIdx: 0, WorkTypeIdx: rushA}, {MachineIdx: 1, WorkTypeIdx: rushB}, {MachineIdx: 2, WorkTypeIdx: rushC},
-			{MachineIdx: 2, WorkTypeIdx: rushD},
-		}, []ResourceID{rm0, ro0, ro1}},
-		{"相关设备 m0 另做键外工种 C：按完整工种数打开", []wire.RcMachineTypeInputRow{
-			{MachineIdx: 0, WorkTypeIdx: rushA}, {MachineIdx: 0, WorkTypeIdx: rushC}, {MachineIdx: 1, WorkTypeIdx: rushB},
-			{MachineIdx: 2, WorkTypeIdx: rushC},
-		}, []ResourceID{rm0, ro0}},
+		{"同组钉死", wire.SolveSeedPinned, false, at(monday, 10), wire.FixedBasisBatchPinned},
+		{"同组保留底盘", 0, true, at(monday, 10), wire.FixedBasisBaselineFill},
 	}
-	for _, k := range cases {
-		c, _, _ := rushPoolCase()
-		if k.types != nil {
-			c.req.QualMachineTypes = k.types
-		}
-		checkRushMarks(t, c, []rushCase{{k.name, rushProbe(c, rushC, 0, rushNone), k.want}})
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newFillCase()
+			g := c.group(2 * hourUs)
+			pred := c.member(g, wire.SolveOpPending, 0, 0, 0)
+			var succ uint32
+			var spec CardSpec
+			if tc.useFill {
+				succ = c.member(g, wire.SolveOpPending, 0, 0, 0, pred)
+				c.extFill(succ, at(monday, 10), at(monday, 12))
+				spec.Fills = []uint32{0}
+			} else {
+				succ = c.member(g, wire.SolveOpHardSeed, tc.seedKind, at(monday, 10), at(monday, 12), pred)
+			}
+			f := c.frame(t)
+			card := f.Card(spec)
+			if _, bounded := card.FinishBy(int(pred)); bounded {
+				t.Fatalf("同组固定成员首开不得写入另一成员的普通完工截止 FinishBy")
+			}
+			got, rejected := card.CheckPublication(nil)
+			want := wire.SolveCardRejectionRow{
+				Code:        wire.SolveRejectPredBlockedByFixed,
+				OpIdx:       pred,
+				SuccOpIdx:   succ,
+				SuccStartUs: tc.wantStartUs,
+				SuccBasis:   tc.wantBasis,
+			}
+			if !rejected || got != want {
+				t.Fatalf("得 (%+v, %t)，期望 (%+v, true)", got, rejected, want)
+			}
+		})
 	}
 }

@@ -4,15 +4,18 @@ import os
 from datetime import datetime
 
 from core.infrastructure.safe_files import stat_regular_file
+from core.models.operation_log import public_operation_log_detail_text
 from core.models.operation_log_labels import operation_log_summary
-from core.models.operation_log_public_projection import public_operation_log_detail_text
 from core.models.workbench_system import normalize_log_level
 from core.services.system.runtime_log_reader import LOG_FILE_CHOICES, NO_ANCHOR_HEAD, read_log_entries_tail
 from core.services.workbench.messages import stored_utc_text
 from core.shared.strict_json import canonical_json
 from data.repositories.operation_log_repo import OperationLogRepository
 
-from .system_redaction import public_system_text
+
+def truncate_text(text: object, limit: int = 8192) -> str:
+    result = "" if text is None else str(text)
+    return result[:limit] + ("\n[展示长度已截断]" if len(result) > limit else "")
 
 
 def backup_file_signature(info: os.stat_result):
@@ -29,7 +32,14 @@ def backup_records(directory):
         names = os.listdir(directory)
     except FileNotFoundError:
         return rows, [{"code": "directory_missing", "message": "备份目录尚不存在。"}]
-    for name in names:
+    except OSError:
+        return rows, [
+            {
+                "code": "directory_unreadable",
+                "message": "备份目录无法读取，当前无法列出备份文件。请检查备份目录权限或让维护人员排查。",
+            }
+        ]
+    for name in sorted(names, reverse=True):
         if not name.startswith("aps_backup_") or not name.endswith(".db"):
             continue
         try:
@@ -61,6 +71,14 @@ def backup_records(directory):
     return rows, issues
 
 
+def _runtime_entry_time(head: str):
+    raw = head[1:20] if head.startswith("[") else head[:19]
+    try:
+        return datetime.strptime(raw, "%Y-%m-%d %H:%M:%S").strftime("%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return None
+
+
 def _runtime_rows(log_dir, name):
     path = os.path.join(log_dir, name)
     try:
@@ -69,11 +87,7 @@ def _runtime_rows(log_dir, name):
         return [], {"source": name, "state": "missing", "window": 200, "count": None, "truncated": False}
     rows = []
     for item in entries[:200]:
-        time = item["head"][:19]
-        try:
-            time = datetime.strptime(time, "%Y-%m-%d %H:%M:%S").strftime("%Y-%m-%dT%H:%M:%S")
-        except ValueError:
-            time = None
+        time = _runtime_entry_time(item["head"])
         rows.append(
             {
                 "key": canonical_json(["runtime", name, item["_origin"]]),
@@ -82,8 +96,8 @@ def _runtime_rows(log_dir, name):
                 "status": "recorded",
                 "level": item["level"],
                 "file": name,
-                "summary": public_system_text(item["head"], 1000),
-                "body": public_system_text(item["body"]),
+                "summary": truncate_text(item["head"], 1000),
+                "body": truncate_text(item["body"]),
                 "content_truncated": len(item["body"]) > 8192 or "中段已截断" in item["body"],
             }
         )
@@ -122,10 +136,8 @@ def log_records(conn, log_dir, logger):
         # 整个窗口投影成功后才发布：中途出错时不留半截日志行，与来源的 error 状态一致。
         operation_rows = []
         for item in operations[:500]:
-            summary = public_system_text(operation_log_summary(item.module, item.action), 1000)
-            body = public_system_text(
-                public_operation_log_detail_text(item.detail) + "\n" + str(item.error_message or "")
-            )
+            summary = truncate_text(operation_log_summary(item.module, item.action), 1000)
+            body = truncate_text(public_operation_log_detail_text(item.detail) + "\n" + str(item.error_message or ""))
             operation_rows.append(
                 {
                     "key": canonical_json(["OperationLogs", str(item.id)]),

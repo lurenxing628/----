@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import logging
 import re
 import shutil
 from contextlib import nullcontext
 from datetime import date, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, Tuple
 
 import pytest
@@ -29,10 +31,9 @@ from core.services.workbench.run.candidate_comparison import read_candidate_comp
 from core.services.workbench.run.decision import CORE_COVERAGE, CORE_METRIC_KEYS
 from core.services.workbench.run.preflight import PreflightService
 from core.services.workbench.run.worker import WorkbenchRunWorker
-from tests._support.runtime_config_defaults import default_snapshot_values
 from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests._support.sqlite_connection import ensure_schema
-from tests.workbench.wb_catalog_support import record_template_births
+from tests.workbench.wb_catalog_support import LedgerCase, record_template_births
 from tests.workbench.wb_run_support import CANDIDATE_ADOPT_BASE as ADOPT_BASE
 from tests.workbench.wb_run_support import CANDIDATE_ADOPT_INTENT as INTENT
 from tests.workbench.wb_run_support import SCHEDULING_BASE as SCHED_BASE
@@ -81,14 +82,9 @@ def _run_template_db(tmp_path_factory):
         conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('O1','Original operator')")
         conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O1','M1')")
         conn.execute("INSERT INTO Parts(part_no,part_name) VALUES ('P1','Original part')")
-        for key, value in default_snapshot_values().items():
-            conn.execute(
-                "INSERT OR REPLACE INTO ScheduleConfig(config_key,config_value) VALUES (?,?)", (key, str(value))
-            )
         case: Any = JobCase(conn)
         case.batch("B1")
         case.operation()
-        case.config(algo_mode="greedy", search_depth_tier="deep", freeze_window_enabled="no")
         conn.commit()
     finally:
         conn.close()
@@ -390,6 +386,57 @@ def test_multi_objective_decision_summary_full_details_and_exports_align(run_cas
         )
         assert exp.status_code == 200 and len(exp.data) > 0
 
+    # B1 报完工结案退出 + B2 保留 1 条普通任务的完整范围混合候选导出：CSV 须 2 行（工序安排 B2 + 批次交付 B1），XLSX 主表 1 行、超期核对含 B1/B2
+    ledger = LedgerCase(case.conn)
+    ledger.plan(1, [case.op_id], start="2026-09-08T08:00:00", end="2026-09-08T10:00:00")
+    ledger.command(
+        "create",
+        ledger.task(1, case.op_id),
+        ledger.values(
+            1,
+            effective_processing_hours=2,
+            actual_start="2026-09-08T08:00:00",
+            actual_end="2026-09-08T10:00:00",
+        ),
+    )
+    _, mixed_refs = compute(case, case.settings("B1", "B2"), key="run-request-00000002")
+    mixed_cand_ref = mixed_refs[0]
+    cand_ws = client.get(f"{SCHED_BASE}/candidates/{mixed_cand_ref}/workspace")
+    assert cand_ws.status_code == 200, cand_ws.get_json()
+    cand_ws_json = cand_ws.get_json()
+    cand_data = cand_ws_json["data"]
+    assert cand_data["task_count"] == 1 and [t["batch_label"] for t in cand_data["tasks"]] == ["B2"]
+    assert cand_data["unplanned_operation_count"] == 0
+    assert [item["batch_id"] for item in cand_data["delivery_risks"]["items"]] == ["B1", "B2"]
+    assert cand_data["delivery_risks"]["summary"]["closed_out_batch_count"] == 1
+    cand_snap = cand_ws_json["meta"]["snapshot_ref"]
+
+    cand_csv = client.get(
+        f"{SCHED_BASE}/candidates/{mixed_cand_ref}/export",
+        query_string={"format": "csv", "snapshot_ref": cand_snap},
+    )
+    assert cand_csv.status_code == 200
+    assert cand_csv.headers["X-Workbench-Row-Count"] == "2"
+    cand_rows = list(csv.reader(io.StringIO(cand_csv.data.decode("utf-8-sig"))))
+    assert len(cand_rows[0]) == 29 and len(cand_rows) == 3
+    assert all(len(row) == 29 for row in cand_rows[1:])
+    assert [(row[0], row[8]) for row in cand_rows[1:]] == [("工序安排", "B2"), ("批次交付", "B1")]
+
+    cand_xlsx = client.get(
+        f"{SCHED_BASE}/candidates/{mixed_cand_ref}/export",
+        query_string={"format": "xlsx", "snapshot_ref": cand_snap},
+    )
+    assert cand_xlsx.status_code == 200
+    assert cand_xlsx.headers["X-Workbench-Row-Count"] == "1"
+    cwb = load_workbook(io.BytesIO(cand_xlsx.data), read_only=True, data_only=True)
+    try:
+        main_rows = list(cwb["候选任务"].iter_rows(values_only=True))
+        diag_rows = list(cwb["批次超期核对"].iter_rows(values_only=True))
+    finally:
+        cwb.close()
+    assert [(row[0], row[8]) for row in main_rows[1:]] == [("工序安排", "B2")]
+    assert [r[0] for r in diag_rows[1:]] == ["B1", "B2"]
+
 
 def _seed_dual_external_group_batch(case) -> int:
     day_us = 24 * HOUR_US
@@ -402,49 +449,53 @@ def _seed_dual_external_group_batch(case) -> int:
     case.conn.execute("INSERT INTO Parts(part_no, part_name) VALUES ('P-EXT', '双外协件')")
     case.conn.execute(
         "INSERT INTO ExternalGroups(group_id, part_no, start_seq, end_seq, merge_mode, total_us, supplier_id) VALUES "
-        "('EG1', 'P-EXT', 2, 2, 'merged', ?, 'SUP1'), "
-        "('EG2', 'P-EXT', 4, 4, 'merged', ?, 'SUP1')",
+        "('EG1', 'P-EXT', 2, 3, 'merged', ?, 'SUP1'), "
+        "('EG2', 'P-EXT', 5, 6, 'merged', ?, 'SUP1')",
         (2 * day_us, 2 * day_us),
     )
     case.conn.execute(
         "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, supplier_id, ext_us, ext_group_id, setup_us, unit_us) VALUES "
         "('P-EXT', 1, 'T1', 'Turning', 'internal', NULL, NULL, NULL, 0, ?), "
         "('P-EXT', 2, 'EXT', '热处理', 'external', 'SUP1', ?, 'EG1', NULL, NULL), "
-        "('P-EXT', 3, 'T1', 'Turning', 'internal', NULL, NULL, NULL, 0, ?), "
-        "('P-EXT', 4, 'EXT', '热处理', 'external', 'SUP1', ?, 'EG2', NULL, NULL)",
-        (HOUR_US, 2 * day_us, HOUR_US, 2 * day_us),
+        "('P-EXT', 3, 'EXT', '热处理', 'external', 'SUP1', ?, 'EG1', NULL, NULL), "
+        "('P-EXT', 4, 'T1', 'Turning', 'internal', NULL, NULL, NULL, 0, ?), "
+        "('P-EXT', 5, 'EXT', '热处理', 'external', 'SUP1', ?, 'EG2', NULL, NULL), "
+        "('P-EXT', 6, 'EXT', '热处理', 'external', 'SUP1', ?, 'EG2', NULL, NULL)",
+        (HOUR_US, day_us, day_us, HOUR_US, day_us, day_us),
     )
     case.batch("B-EXT", part_no="P-EXT", quantity=1, due_date="2026-09-25")
     case.operation("B-EXT", seq=1, unit_us=HOUR_US)
-    case.operation(
-        "B-EXT",
-        seq=2,
-        op_type_id="EXT",
-        op_type_name="热处理",
-        source="external",
-        machine_id=None,
-        operator_id=None,
-        supplier_id="SUP1",
-        setup_us=None,
-        unit_us=None,
-        ext_us=2 * day_us,
-    )
-    op3_id = case.operation("B-EXT", seq=3, unit_us=HOUR_US)
-    case.operation(
-        "B-EXT",
-        seq=4,
-        op_type_id="EXT",
-        op_type_name="热处理",
-        source="external",
-        machine_id=None,
-        operator_id=None,
-        supplier_id="SUP1",
-        setup_us=None,
-        unit_us=None,
-        ext_us=2 * day_us,
-    )
+    for seq in (2, 3):
+        case.operation(
+            "B-EXT",
+            seq=seq,
+            op_type_id="EXT",
+            op_type_name="热处理",
+            source="external",
+            machine_id=None,
+            operator_id=None,
+            supplier_id="SUP1",
+            setup_us=None,
+            unit_us=None,
+            ext_us=day_us,
+        )
+    mid_op_id = case.operation("B-EXT", seq=4, unit_us=HOUR_US)
+    for seq in (5, 6):
+        case.operation(
+            "B-EXT",
+            seq=seq,
+            op_type_id="EXT",
+            op_type_name="热处理",
+            source="external",
+            machine_id=None,
+            operator_id=None,
+            supplier_id="SUP1",
+            setup_us=None,
+            unit_us=None,
+            ext_us=day_us,
+        )
     case.conn.commit()
-    return op3_id
+    return mid_op_id
 
 
 def _process_api(case):
@@ -464,13 +515,13 @@ def _process_api(case):
 
 
 def test_merged_external_group_labels_stay_stable_across_unplanned_and_filtered_exports(run_case):
-    """两组独立合并外协（第 2、4 序各 2 天）：短窗致第二组未排、采用后改第 3 序工时按 moved 筛选导出，
+    """两组独立合并外协（第 2–3、5–6 序各 2 天）：短窗致第二组未排、采用后改第 4 序工时按 moved 筛选导出，
     HTTP DTO 与《工序变化》/《准备需求》/《剩余需求》跨表始终稳定为外协组 1 与外协组 2。"""
     case = run_case
-    op3_id = _seed_dual_external_group_batch(case)
+    mid_op_id = _seed_dual_external_group_batch(case)
     client = decision_api(case)
 
-    # 1) 短窗（09-09 ~ 09-11）令第 2 序（外协组 1）排入、第 4 序（外协组 2）超出窗口未排
+    # 1) 短窗（09-09 ~ 09-11）令第 2–3 序（外协组 1）排入、第 5–6 序（外协组 2）超出窗口未排
     short_run_ref, short_refs = compute(
         case,
         case.settings("B-EXT", start_date="2026-09-09", end_date="2026-09-11"),
@@ -482,8 +533,10 @@ def test_merged_external_group_labels_stay_stable_across_unplanned_and_filtered_
     short_ops_resp = client.get(f"{SCHED_BASE}/runs/{short_run_ref}/decision/operations", query_string=short_q)
     assert short_ops_resp.status_code == 200, short_ops_resp.get_json()
     short_ops_by_seq = {row["sequence"]: row for row in short_ops_resp.get_json()["data"]["items"]}
-    assert short_ops_by_seq[2]["runtime_effort"]["after"]["external_group_label"] == "B-EXT · 外协组 1"
-    assert short_ops_by_seq[4]["runtime_effort"]["after"]["external_group_label"] == "B-EXT · 外协组 2"
+    for seq in (2, 3):
+        assert short_ops_by_seq[seq]["runtime_effort"]["after"]["external_group_label"] == "B-EXT · 外协组 1"
+    for seq in (5, 6):
+        assert short_ops_by_seq[seq]["runtime_effort"]["after"]["external_group_label"] == "B-EXT · 外协组 2"
 
     short_prep_resp = client.get(
         f"{SCHED_BASE}/runs/{short_run_ref}/decision/preparation",
@@ -492,9 +545,9 @@ def test_merged_external_group_labels_stay_stable_across_unplanned_and_filtered_
     assert short_prep_resp.status_code == 200, short_prep_resp.get_json()
     short_prep_json = short_prep_resp.get_json()
     short_rem_prep_seqs = [row["sequence"] for row in short_prep_json["data"]["items"]]
-    assert 2 not in short_rem_prep_seqs and 4 in short_rem_prep_seqs
-    short_rem_prep_op4 = next(row for row in short_prep_json["data"]["items"] if row["sequence"] == 4)
-    assert short_rem_prep_op4["after"]["external_group_label"] == "B-EXT · 外协组 2"
+    assert 2 not in short_rem_prep_seqs and 3 not in short_rem_prep_seqs and 5 in short_rem_prep_seqs
+    short_rem_prep_op5 = next(row for row in short_prep_json["data"]["items"] if row["sequence"] == 5)
+    assert short_rem_prep_op5["after"]["external_group_label"] == "B-EXT · 外协组 2"
 
     short_prep_csv = client.get(
         f"{SCHED_BASE}/runs/{short_run_ref}/decision/export",
@@ -509,7 +562,7 @@ def test_merged_external_group_labels_stay_stable_across_unplanned_and_filtered_
     assert short_prep_csv.status_code == 200, short_prep_csv.data
     short_prep_rows = list(csv.DictReader(io.StringIO(short_prep_csv.data.decode("utf-8-sig"))))
     assert [int(r["工序号"]) for r in short_prep_rows] == short_rem_prep_seqs
-    assert next(r for r in short_prep_rows if int(r["工序号"]) == 4)["所选外协组"] == "B-EXT · 外协组 2"
+    assert next(r for r in short_prep_rows if int(r["工序号"]) == 5)["所选外协组"] == "B-EXT · 外协组 2"
 
     short_dec_snap = client.get(f"{SCHED_BASE}/runs/{short_run_ref}/decision", query_string=short_q).get_json()["meta"][
         "snapshot_ref"
@@ -524,22 +577,22 @@ def test_merged_external_group_labels_stay_stable_across_unplanned_and_filtered_
         ops_sheet = list(wb_short["工序变化"].iter_rows(values_only=True))
         ops_dicts = [dict(zip(ops_sheet[0], r)) for r in ops_sheet[1:]]
         assert next(r for r in ops_dicts if r["工序号"] == 2)["所选所需工时：外协组"] == "B-EXT · 外协组 1"
-        assert next(r for r in ops_dicts if r["工序号"] == 4)["所选所需工时：外协组"] == "B-EXT · 外协组 2"
+        assert next(r for r in ops_dicts if r["工序号"] == 5)["所选所需工时：外协组"] == "B-EXT · 外协组 2"
 
         prep_sheet = list(wb_short["准备需求"].iter_rows(values_only=True))
         prep_dicts = [dict(zip(prep_sheet[0], r)) for r in prep_sheet[1:]]
         assert next(r for r in prep_dicts if r["工序号"] == 2)["所选外协组"] == "B-EXT · 外协组 1"
-        assert next(r for r in prep_dicts if r["工序号"] == 4)["所选外协组"] == "B-EXT · 外协组 2"
+        assert next(r for r in prep_dicts if r["工序号"] == 5)["所选外协组"] == "B-EXT · 外协组 2"
 
         rem_sheet = list(wb_short["剩余需求"].iter_rows(values_only=True))
         rem_dicts = [dict(zip(rem_sheet[0], r)) for r in rem_sheet[1:]]
-        rem_op4_rows = [r for r in rem_dicts if r["批次号"] == "B-EXT" and r["工序号"] == 4]
-        assert rem_op4_rows
-        assert {r["外协组"] for r in rem_op4_rows} == {"B-EXT · 外协组 2"}
+        rem_op5_rows = [r for r in rem_dicts if r["批次号"] == "B-EXT" and r["工序号"] == 5]
+        assert rem_op5_rows
+        assert {r["外协组"] for r in rem_op5_rows} == {"B-EXT · 外协组 2"}
     finally:
         wb_short.close()
 
-    # 2) 长窗排产并采用为正式计划 V1 → 改第 3 序工时重排 V2 → 按 change_kind=moved 筛选导出（第 2 序被过滤）
+    # 2) 长窗排产并采用为正式计划 V1 → 改第 4 序工时重排 V2 → 按 change_kind=moved 筛选导出（第 2–3 序被过滤）
     _, v1_refs = compute(
         case,
         case.settings("B-EXT", start_date="2026-09-09", end_date="2026-09-20"),
@@ -550,7 +603,7 @@ def test_merged_external_group_labels_stay_stable_across_unplanned_and_filtered_
     assert v1_prev["validation"]["can_adopt"] is True, v1_prev
     adopter.adopt(v1_refs[0], v1_prev["write_context"]["write_token"], "ext-group-v1-adopt-01", INTENT)
 
-    case.conn.execute("UPDATE BatchOperations SET unit_us=? WHERE id=?", (3 * HOUR_US, op3_id))
+    case.conn.execute("UPDATE BatchOperations SET unit_us=? WHERE id=?", (3 * HOUR_US, mid_op_id))
     case.conn.commit()
     v2_run_ref, v2_refs = compute(
         case,
@@ -567,10 +620,10 @@ def test_merged_external_group_labels_stay_stable_across_unplanned_and_filtered_
     assert moved_ops_resp.status_code == 200, moved_ops_resp.get_json()
     moved_ops_json = moved_ops_resp.get_json()
     moved_seqs = [row["sequence"] for row in moved_ops_json["data"]["items"]]
-    assert 2 not in moved_seqs and 4 in moved_seqs
-    moved_op4 = next(row for row in moved_ops_json["data"]["items"] if row["sequence"] == 4)
-    assert moved_op4["runtime_effort"]["before"]["external_group_label"] == "B-EXT · 外协组 2"
-    assert moved_op4["runtime_effort"]["after"]["external_group_label"] == "B-EXT · 外协组 2"
+    assert 2 not in moved_seqs and 3 not in moved_seqs and 5 in moved_seqs
+    moved_op5 = next(row for row in moved_ops_json["data"]["items"] if row["sequence"] == 5)
+    assert moved_op5["runtime_effort"]["before"]["external_group_label"] == "B-EXT · 外协组 2"
+    assert moved_op5["runtime_effort"]["after"]["external_group_label"] == "B-EXT · 外协组 2"
 
     moved_ops_csv = client.get(
         f"{SCHED_BASE}/runs/{v2_run_ref}/decision/export",
@@ -585,9 +638,9 @@ def test_merged_external_group_labels_stay_stable_across_unplanned_and_filtered_
     assert moved_ops_csv.status_code == 200, moved_ops_csv.data
     moved_csv_rows = list(csv.DictReader(io.StringIO(moved_ops_csv.data.decode("utf-8-sig"))))
     assert [int(r["工序号"]) for r in moved_csv_rows] == moved_seqs
-    moved_csv_op4 = next(r for r in moved_csv_rows if int(r["工序号"]) == 4)
-    assert moved_csv_op4["对比基准所需工时：外协组"] == "B-EXT · 外协组 2"
-    assert moved_csv_op4["所选所需工时：外协组"] == "B-EXT · 外协组 2"
+    moved_csv_op5 = next(r for r in moved_csv_rows if int(r["工序号"]) == 5)
+    assert moved_csv_op5["对比基准所需工时：外协组"] == "B-EXT · 外协组 2"
+    assert moved_csv_op5["所选所需工时：外协组"] == "B-EXT · 外协组 2"
 
     v2_prep_resp = client.get(f"{SCHED_BASE}/runs/{v2_run_ref}/decision/preparation", query_string=v2_q)
     assert v2_prep_resp.status_code == 200, v2_prep_resp.get_json()
@@ -595,8 +648,8 @@ def test_merged_external_group_labels_stay_stable_across_unplanned_and_filtered_
     v2_prep_by_seq = {row["sequence"]: row for row in v2_prep_json["data"]["items"]}
     assert v2_prep_by_seq[2]["before"]["external_group_label"] == "B-EXT · 外协组 1"
     assert v2_prep_by_seq[2]["after"]["external_group_label"] == "B-EXT · 外协组 1"
-    assert v2_prep_by_seq[4]["before"]["external_group_label"] == "B-EXT · 外协组 2"
-    assert v2_prep_by_seq[4]["after"]["external_group_label"] == "B-EXT · 外协组 2"
+    assert v2_prep_by_seq[5]["before"]["external_group_label"] == "B-EXT · 外协组 2"
+    assert v2_prep_by_seq[5]["after"]["external_group_label"] == "B-EXT · 外协组 2"
 
     v2_prep_csv = client.get(
         f"{SCHED_BASE}/runs/{v2_run_ref}/decision/export",
@@ -612,20 +665,20 @@ def test_merged_external_group_labels_stay_stable_across_unplanned_and_filtered_
     v2_prep_csv_by_seq = {int(r["工序号"]): r for r in v2_prep_rows}
     assert v2_prep_csv_by_seq[2]["对比基准外协组"] == "B-EXT · 外协组 1"
     assert v2_prep_csv_by_seq[2]["所选外协组"] == "B-EXT · 外协组 1"
-    assert v2_prep_csv_by_seq[4]["对比基准外协组"] == "B-EXT · 外协组 2"
-    assert v2_prep_csv_by_seq[4]["所选外协组"] == "B-EXT · 外协组 2"
+    assert v2_prep_csv_by_seq[5]["对比基准外协组"] == "B-EXT · 外协组 2"
+    assert v2_prep_csv_by_seq[5]["所选外协组"] == "B-EXT · 外协组 2"
 
 
 def test_merged_external_group_labels_survive_official_member_replacement_across_all_views(run_case):
-    """长窗采用 V1 → 撤出 B-EXT → 经真实工艺仅解除第 2 序 EG1 合并外协 → sync_operations → 短窗重排（第 4 序未排）：
-    第 2 序永久工序被替换而第 4 序保持原永久工序与组引用；两比较模式下全部 6 类入口均稳定显示「B-EXT · 外协组 2」。"""
+    """长窗采用 V1 → 撤出 B-EXT → 经真实工艺仅解除第 2–3 序 EG1 合并外协 → sync_operations → 短窗重排（第 5–6 序未排）：
+    第 2–3 序永久工序被替换而第 5–6 序保持原永久工序与组引用；两比较模式下全部 6 类入口均稳定显示「B-EXT · 外协组 2」。"""
     case = run_case
     _seed_dual_external_group_batch(case)
     settle_part_template(case.conn, "P-EXT")
     record_template_births(case.conn, "B-EXT")
     client = decision_api(case)
 
-    # 1) 长窗排产并采用为正式计划 V1，记录第 2、4 序原始永久工序引用与第 4 序永久组引用
+    # 1) 长窗排产并采用为正式计划 V1，记录第 2、5 序原始永久工序引用与第 5 序永久组引用
     v1_run_ref, v1_refs = compute(
         case,
         case.settings("B-EXT", start_date="2026-09-09", end_date="2026-09-20"),
@@ -638,17 +691,17 @@ def test_merged_external_group_labels_survive_official_member_replacement_across
     assert v1_ops_resp.status_code == 200, v1_ops_resp.get_json()
     v1_ops_by_seq = {row["sequence"]: row for row in v1_ops_resp.get_json()["data"]["items"]}
     old_op2_ref = v1_ops_by_seq[2]["operation_ref"]
-    old_op4_ref = v1_ops_by_seq[4]["operation_ref"]
-    old_op4_group_id = v1_ops_by_seq[4]["runtime_effort"]["after"]["external_group_id"]
+    old_op5_ref = v1_ops_by_seq[5]["operation_ref"]
+    old_op5_group_id = v1_ops_by_seq[5]["runtime_effort"]["after"]["external_group_id"]
     assert v1_ops_by_seq[2]["runtime_effort"]["after"]["external_group_id"] is not None
-    assert old_op4_group_id is not None
+    assert old_op5_group_id is not None
 
     adopter = adoption_service(case.conn)
     v1_prev = adopter.preview(v1_refs[0])
     assert v1_prev["validation"]["can_adopt"] is True, v1_prev
     adopter.adopt(v1_refs[0], v1_prev["write_context"]["write_token"], "ext-replace-v1-adopt-01", INTENT)
 
-    # 2) 撤出 B-EXT → 经真实工艺 stage-preview + groups_confirm 仅解除第 2 序 EG1 → sync_operations
+    # 2) 撤出 B-EXT → 经真实工艺 stage-preview + groups_confirm 仅解除第 2–3 序 EG1 → sync_operations
     withdraw_batch(case.conn, "B-EXT")
     proc_client = _process_api(case)
     part_ref = case.ref("part", "P-EXT")
@@ -657,14 +710,14 @@ def test_merged_external_group_labels_survive_official_member_replacement_across
     detail_json = detail_resp.get_json()
     active_ops_by_seq = {op["sequence"]: op for op in detail_json["data"]["operations"] if op["status"] == "active"}
     ext_groups = detail_json["data"]["external_groups"]
-    eg1 = next(g for g in ext_groups if g["start_sequence"] == 2 and g["end_sequence"] == 2)
-    eg2 = next(g for g in ext_groups if g["start_sequence"] == 4 and g["end_sequence"] == 4)
+    eg1 = next(g for g in ext_groups if g["start_sequence"] == 2 and g["end_sequence"] == 3)
+    eg2 = next(g for g in ext_groups if g["start_sequence"] == 5 and g["end_sequence"] == 6)
     grp_payload = {
         "groups": [
             {
                 "ref": eg2["ref"],
-                "operation_refs": [active_ops_by_seq[4]["ref"]],
-                "supplier_ref": active_ops_by_seq[4]["supplier_ref"],
+                "operation_refs": [active_ops_by_seq[5]["ref"], active_ops_by_seq[6]["ref"]],
+                "supplier_ref": active_ops_by_seq[5]["supplier_ref"],
                 "total_days": eg2["total_days"],
             }
         ],
@@ -687,7 +740,7 @@ def test_merged_external_group_labels_survive_official_member_replacement_across
 
     sync_operations(case, "B-EXT", "ext-replace-sync-01")
 
-    # 3) 短窗（09-09 ~ 09-11）重排，第 4 序未排入
+    # 3) 短窗（09-09 ~ 09-11）重排，第 5–6 序未排入
     v2_run_ref, v2_refs = compute(
         case,
         case.settings("B-EXT", start_date="2026-09-09", end_date="2026-09-11"),
@@ -701,16 +754,16 @@ def test_merged_external_group_labels_survive_official_member_replacement_across
         "selected_candidate_ref": v2_cand,
     }
 
-    # 先验证第 2 序永久工序已替换（无外协组），第 4 序永久工序与永久组引用均未变
+    # 先验证第 2 序永久工序已替换（无外协组），第 5 序永久工序与永久组引用均未变
     first_ops_resp = client.get(f"{SCHED_BASE}/runs/{v2_run_ref}/decision/operations", query_string=official_q)
     assert first_ops_resp.status_code == 200, first_ops_resp.get_json()
     first_ops_by_seq = {row["sequence"]: row for row in first_ops_resp.get_json()["data"]["items"]}
     assert first_ops_by_seq[2]["operation_ref"] != old_op2_ref
     assert first_ops_by_seq[2]["runtime_effort"]["after"]["external_group_id"] is None
     assert first_ops_by_seq[2]["runtime_effort"]["after"]["external_group_label"] is None
-    assert first_ops_by_seq[4]["operation_ref"] == old_op4_ref
-    assert first_ops_by_seq[4]["runtime_effort"]["before"]["external_group_id"] == old_op4_group_id
-    assert first_ops_by_seq[4]["runtime_effort"]["after"]["external_group_id"] == old_op4_group_id
+    assert first_ops_by_seq[5]["operation_ref"] == old_op5_ref
+    assert first_ops_by_seq[5]["runtime_effort"]["before"]["external_group_id"] == old_op5_group_id
+    assert first_ops_by_seq[5]["runtime_effort"]["after"]["external_group_id"] == old_op5_group_id
 
     # 4) 跨正式比较与候选自比核对：/decision/operations、/decision/preparation?work_scope=remaining、
     #    单分区 XLSX（operations / preparation）与整本 section=all XLSX（工序变化 / 准备需求 / 剩余需求）
@@ -719,14 +772,14 @@ def test_merged_external_group_labels_survive_official_member_replacement_across
         assert ops_resp.status_code == 200, (mode_name, ops_resp.get_json())
         ops_json = ops_resp.get_json()
         ops_by_seq = {row["sequence"]: row for row in ops_json["data"]["items"]}
-        assert ops_by_seq[4]["runtime_effort"]["before"]["external_group_label"] == "B-EXT · 外协组 2", mode_name
-        assert ops_by_seq[4]["runtime_effort"]["after"]["external_group_label"] == "B-EXT · 外协组 2", mode_name
-        after_reason_msg = ops_by_seq[4]["after_state"]["reason"]["message"]
-        assert "合并外协工序 B-EXT-4" in after_reason_msg, (mode_name, after_reason_msg)
+        assert ops_by_seq[5]["runtime_effort"]["before"]["external_group_label"] == "B-EXT · 外协组 2", mode_name
+        assert ops_by_seq[5]["runtime_effort"]["after"]["external_group_label"] == "B-EXT · 外协组 2", mode_name
+        after_reason_msg = ops_by_seq[5]["after_state"]["reason"]["message"]
+        assert "合并外协工序 B-EXT-5" in after_reason_msg, (mode_name, after_reason_msg)
         assert not _HEX48_RE.search(after_reason_msg), (mode_name, after_reason_msg)
         if mode_name == "candidates":
-            before_reason_msg = ops_by_seq[4]["before_state"]["reason"]["message"]
-            assert "合并外协工序 B-EXT-4" in before_reason_msg, (mode_name, before_reason_msg)
+            before_reason_msg = ops_by_seq[5]["before_state"]["reason"]["message"]
+            assert "合并外协工序 B-EXT-5" in before_reason_msg, (mode_name, before_reason_msg)
             assert not _HEX48_RE.search(before_reason_msg), (mode_name, before_reason_msg)
 
         prep_resp = client.get(
@@ -736,10 +789,10 @@ def test_merged_external_group_labels_survive_official_member_replacement_across
         assert prep_resp.status_code == 200, (mode_name, prep_resp.get_json())
         prep_json = prep_resp.get_json()
         rem_items = prep_json["data"]["items"]
-        assert 4 in [row["sequence"] for row in rem_items], (mode_name, rem_items)
-        rem_op4 = next(row for row in rem_items if row["sequence"] == 4)
-        assert rem_op4["before"]["external_group_label"] == "B-EXT · 外协组 2", mode_name
-        assert rem_op4["after"]["external_group_label"] == "B-EXT · 外协组 2", mode_name
+        assert 5 in [row["sequence"] for row in rem_items], (mode_name, rem_items)
+        rem_op5 = next(row for row in rem_items if row["sequence"] == 5)
+        assert rem_op5["before"]["external_group_label"] == "B-EXT · 外协组 2", mode_name
+        assert rem_op5["after"]["external_group_label"] == "B-EXT · 外协组 2", mode_name
 
         # 单分区 XLSX：section=operations
         ops_xlsx = client.get(
@@ -756,19 +809,19 @@ def test_merged_external_group_labels_survive_official_member_replacement_across
         try:
             ops_sheet = list(wb_ops["工序变化"].iter_rows(values_only=True))
             ops_rows = [dict(zip(ops_sheet[0], r)) for r in ops_sheet[1:]]
-            op4_row = next(r for r in ops_rows if r["工序号"] == 4)
-            assert op4_row["对比基准所需工时：外协组"] == "B-EXT · 外协组 2", mode_name
-            assert op4_row["所选所需工时：外协组"] == "B-EXT · 外协组 2", mode_name
-            assert "合并外协工序 B-EXT-4" in str(op4_row["所选未排说明"]), (mode_name, op4_row["所选未排说明"])
-            assert not _HEX48_RE.search(str(op4_row["所选未排说明"])), (mode_name, op4_row["所选未排说明"])
+            op5_row = next(r for r in ops_rows if r["工序号"] == 5)
+            assert op5_row["对比基准所需工时：外协组"] == "B-EXT · 外协组 2", mode_name
+            assert op5_row["所选所需工时：外协组"] == "B-EXT · 外协组 2", mode_name
+            assert "合并外协工序 B-EXT-5" in str(op5_row["所选未排说明"]), (mode_name, op5_row["所选未排说明"])
+            assert not _HEX48_RE.search(str(op5_row["所选未排说明"])), (mode_name, op5_row["所选未排说明"])
             if mode_name == "candidates":
-                assert "合并外协工序 B-EXT-4" in str(op4_row["对比基准未排说明"]), (
+                assert "合并外协工序 B-EXT-5" in str(op5_row["对比基准未排说明"]), (
                     mode_name,
-                    op4_row["对比基准未排说明"],
+                    op5_row["对比基准未排说明"],
                 )
-                assert not _HEX48_RE.search(str(op4_row["对比基准未排说明"])), (
+                assert not _HEX48_RE.search(str(op5_row["对比基准未排说明"])), (
                     mode_name,
-                    op4_row["对比基准未排说明"],
+                    op5_row["对比基准未排说明"],
                 )
         finally:
             wb_ops.close()
@@ -789,9 +842,9 @@ def test_merged_external_group_labels_survive_official_member_replacement_across
         try:
             prep_sheet = list(wb_prep["准备需求"].iter_rows(values_only=True))
             prep_rows = [dict(zip(prep_sheet[0], r)) for r in prep_sheet[1:]]
-            prep_op4_row = next(r for r in prep_rows if r["工序号"] == 4)
-            assert prep_op4_row["对比基准外协组"] == "B-EXT · 外协组 2", mode_name
-            assert prep_op4_row["所选外协组"] == "B-EXT · 外协组 2", mode_name
+            prep_op5_row = next(r for r in prep_rows if r["工序号"] == 5)
+            assert prep_op5_row["对比基准外协组"] == "B-EXT · 外协组 2", mode_name
+            assert prep_op5_row["所选外协组"] == "B-EXT · 外协组 2", mode_name
         finally:
             wb_prep.close()
 
@@ -808,32 +861,32 @@ def test_merged_external_group_labels_survive_official_member_replacement_across
         try:
             all_ops_sheet = list(wb_all["工序变化"].iter_rows(values_only=True))
             all_ops_rows = [dict(zip(all_ops_sheet[0], r)) for r in all_ops_sheet[1:]]
-            all_op4 = next(r for r in all_ops_rows if r["工序号"] == 4)
-            assert all_op4["对比基准所需工时：外协组"] == "B-EXT · 外协组 2", mode_name
-            assert all_op4["所选所需工时：外协组"] == "B-EXT · 外协组 2", mode_name
-            assert "合并外协工序 B-EXT-4" in str(all_op4["所选未排说明"]), (mode_name, all_op4["所选未排说明"])
-            assert not _HEX48_RE.search(str(all_op4["所选未排说明"])), (mode_name, all_op4["所选未排说明"])
+            all_op5 = next(r for r in all_ops_rows if r["工序号"] == 5)
+            assert all_op5["对比基准所需工时：外协组"] == "B-EXT · 外协组 2", mode_name
+            assert all_op5["所选所需工时：外协组"] == "B-EXT · 外协组 2", mode_name
+            assert "合并外协工序 B-EXT-5" in str(all_op5["所选未排说明"]), (mode_name, all_op5["所选未排说明"])
+            assert not _HEX48_RE.search(str(all_op5["所选未排说明"])), (mode_name, all_op5["所选未排说明"])
             if mode_name == "candidates":
-                assert "合并外协工序 B-EXT-4" in str(all_op4["对比基准未排说明"]), (
+                assert "合并外协工序 B-EXT-5" in str(all_op5["对比基准未排说明"]), (
                     mode_name,
-                    all_op4["对比基准未排说明"],
+                    all_op5["对比基准未排说明"],
                 )
-                assert not _HEX48_RE.search(str(all_op4["对比基准未排说明"])), (
+                assert not _HEX48_RE.search(str(all_op5["对比基准未排说明"])), (
                     mode_name,
-                    all_op4["对比基准未排说明"],
+                    all_op5["对比基准未排说明"],
                 )
 
             all_prep_sheet = list(wb_all["准备需求"].iter_rows(values_only=True))
             all_prep_rows = [dict(zip(all_prep_sheet[0], r)) for r in all_prep_sheet[1:]]
-            all_prep_op4 = next(r for r in all_prep_rows if r["工序号"] == 4)
-            assert all_prep_op4["对比基准外协组"] == "B-EXT · 外协组 2", mode_name
-            assert all_prep_op4["所选外协组"] == "B-EXT · 外协组 2", mode_name
+            all_prep_op5 = next(r for r in all_prep_rows if r["工序号"] == 5)
+            assert all_prep_op5["对比基准外协组"] == "B-EXT · 外协组 2", mode_name
+            assert all_prep_op5["所选外协组"] == "B-EXT · 外协组 2", mode_name
 
             all_rem_sheet = list(wb_all["剩余需求"].iter_rows(values_only=True))
             all_rem_rows = [dict(zip(all_rem_sheet[0], r)) for r in all_rem_sheet[1:]]
-            rem_op4_rows = [r for r in all_rem_rows if r["批次号"] == "B-EXT" and r["工序号"] == 4]
-            assert rem_op4_rows, mode_name
-            assert {r["外协组"] for r in rem_op4_rows} == {"B-EXT · 外协组 2"}, mode_name
+            rem_op5_rows = [r for r in all_rem_rows if r["批次号"] == "B-EXT" and r["工序号"] == 5]
+            assert rem_op5_rows, mode_name
+            assert {r["外协组"] for r in rem_op5_rows} == {"B-EXT · 外协组 2"}, mode_name
         finally:
             wb_all.close()
 
@@ -842,15 +895,15 @@ def test_merged_external_group_labels_survive_official_member_replacement_across
         cand_ws_resp = client.get(f"{SCHED_BASE}/candidates/{v2_cand}/workspace")
         assert cand_ws_resp.status_code == 200, (attempt, cand_ws_resp.get_json())
         unplanned_by_seq = {row["sequence"]: row for row in cand_ws_resp.get_json()["data"]["unplanned_operations"]}
-        assert 4 in unplanned_by_seq, (attempt, unplanned_by_seq)
-        assert unplanned_by_seq[4]["operation_ref"] == old_op4_ref
-        assert unplanned_by_seq[4]["operation_effort"]["external_group_id"] == old_op4_group_id
-        assert unplanned_by_seq[4]["operation_effort"]["external_group_label"] == "B-EXT · 外协组 2"
-        ws_reason_msg = unplanned_by_seq[4]["reason"]["message"]
-        assert "合并外协工序 B-EXT-4" in ws_reason_msg, (attempt, ws_reason_msg)
+        assert 5 in unplanned_by_seq, (attempt, unplanned_by_seq)
+        assert unplanned_by_seq[5]["operation_ref"] == old_op5_ref
+        assert unplanned_by_seq[5]["operation_effort"]["external_group_id"] == old_op5_group_id
+        assert unplanned_by_seq[5]["operation_effort"]["external_group_label"] == "B-EXT · 外协组 2"
+        ws_reason_msg = unplanned_by_seq[5]["reason"]["message"]
+        assert "合并外协工序 B-EXT-5" in ws_reason_msg, (attempt, ws_reason_msg)
         assert not _HEX48_RE.search(ws_reason_msg), (attempt, ws_reason_msg)
 
-    # 6) 正式参考工作区：默认视图（冷读与热缓存两次）第 4 序恒为外协组 2；full_candidate 视图含被替换的旧第 2 序（外协组 1）与第 4 序（外协组 2）
+    # 6) 正式参考工作区：默认视图（冷读与热缓存两次）第 5 序恒为外协组 2；full_candidate 视图含被替换的旧第 2 序（外协组 1）与第 5 序（外协组 2）
     for attempt in range(2):
         ref_ws_resp = client.get(
             f"{SCHED_BASE}/runs/{v2_run_ref}/decision/reference-workspace",
@@ -858,10 +911,10 @@ def test_merged_external_group_labels_survive_official_member_replacement_across
         )
         assert ref_ws_resp.status_code == 200, (attempt, ref_ws_resp.get_json())
         ref_tasks_by_seq = {row["sequence"]: row for row in ref_ws_resp.get_json()["data"]["tasks"]}
-        assert 4 in ref_tasks_by_seq, (attempt, ref_tasks_by_seq)
-        assert ref_tasks_by_seq[4]["operation_ref"] == old_op4_ref
-        assert ref_tasks_by_seq[4]["operation_effort"]["external_group_id"] == old_op4_group_id
-        assert ref_tasks_by_seq[4]["operation_effort"]["external_group_label"] == "B-EXT · 外协组 2"
+        assert 5 in ref_tasks_by_seq, (attempt, ref_tasks_by_seq)
+        assert ref_tasks_by_seq[5]["operation_ref"] == old_op5_ref
+        assert ref_tasks_by_seq[5]["operation_effort"]["external_group_id"] == old_op5_group_id
+        assert ref_tasks_by_seq[5]["operation_effort"]["external_group_label"] == "B-EXT · 外协组 2"
 
     for attempt in range(2):
         ref_full_resp = client.get(
@@ -872,9 +925,9 @@ def test_merged_external_group_labels_survive_official_member_replacement_across
         ref_full_by_seq = {row["sequence"]: row for row in ref_full_resp.get_json()["data"]["tasks"]}
         assert ref_full_by_seq[2]["operation_ref"] == old_op2_ref
         assert ref_full_by_seq[2]["operation_effort"]["external_group_label"] == "B-EXT · 外协组 1"
-        assert ref_full_by_seq[4]["operation_ref"] == old_op4_ref
-        assert ref_full_by_seq[4]["operation_effort"]["external_group_id"] == old_op4_group_id
-        assert ref_full_by_seq[4]["operation_effort"]["external_group_label"] == "B-EXT · 外协组 2"
+        assert ref_full_by_seq[5]["operation_ref"] == old_op5_ref
+        assert ref_full_by_seq[5]["operation_effort"]["external_group_id"] == old_op5_group_id
+        assert ref_full_by_seq[5]["operation_effort"]["external_group_label"] == "B-EXT · 外协组 2"
 
 
 def test_partial_run_stage_deferral_adopts_and_unmasked_skip_blocks(run_case):
@@ -907,20 +960,59 @@ def test_partial_run_stage_deferral_adopts_and_unmasked_skip_blocks(run_case):
     assert adopted.status_code == 200, adopted.get_json()
     assert [row[0] for row in case.conn.execute("SELECT op_id FROM Schedule WHERE version=1")] == [case.op_id]
 
-    # 2. 另加缺资源跳过批次 B2 -> 待料不掩盖 B2 跳过，采用预检以 candidate_incomplete 拒绝
+    # 2. 另加缺资源跳过批次 B2 与正常同机批次 B4 -> 待料不掩盖 B2 跳过，采用预检以 candidate_incomplete 拒绝
     case.batch("B2")
     case.operation("B2", machine_id=None)
+    case.batch("B4")
+    case.operation("B4")
     case.conn.commit()
     acc2 = case.accept(
         key="suite-partial-run-0002",
-        settings=case.settings("B1", "B2", material_strategy="stage", missing_resource_policy="exclude"),
+        settings=case.settings("B1", "B2", "B4", material_strategy="stage", missing_resource_policy="exclude"),
     )
     res2 = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
         acc2["run_ref"], admit_claim=nullcontext(True)
     )
-    denied = adoption_service(case.conn).preview(res2["candidates"][0]["candidate_ref"])
+    cand2_ref = res2["candidates"][0]["candidate_ref"]
+    denied = adoption_service(case.conn).preview(cand2_ref)
     assert denied["validation"]["can_adopt"] is False
     assert [item["code"] for item in denied["validation"]["issues"]] == ["candidate_incomplete"]
+
+    # A5: 候选对比基线按开始/结束时间降序时，非空时间严格降序且未安排工序（空值）必须沉底（NULLS LAST）
+    baseline_client = decision_api(SimpleNamespace(app=make_isolated_app("suite-a-baseline"), path=case.path))
+    for sort_field in ("start", "end"):
+        desc_resp = baseline_client.get(
+            f"{SCHED_BASE}/candidates/{cand2_ref}/baseline",
+            query_string={"sort": sort_field, "order": "desc"},
+        )
+        assert desc_resp.status_code == 200, desc_resp.get_json()
+        rows = desc_resp.get_json()["data"]["comparisons"]
+        times = [(r["candidate"] or r["baseline_segment"] or {}).get(sort_field) for r in rows]
+        non_null = [t for t in times if t is not None]
+        assert len(non_null) == 2 and non_null[0] > non_null[1], times
+        assert times == non_null + [None] * (len(times) - len(non_null)) and len(times) > len(non_null), times
+
+    # 3. 整批齐套越窗（ready_date > end_date）同时存在工序缺料 -> 两种原因并存，stage 豁免不得掩盖 ready_after_window
+    case.batch("B3", ready_date="2026-09-20")
+    b3_op1 = case.operation("B3", seq=1)
+    _require_missing_material(case, "B3", b3_op1)
+    case.conn.commit()
+    acc3 = case.accept(
+        key="suite-partial-run-0003",
+        settings=case.settings("B1", "B3", start_date="2026-09-09", end_date="2026-09-12", material_strategy="stage"),
+    )
+    res3 = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
+        acc3["run_ref"], admit_claim=nullcontext(True)
+    )
+    row_json = case.conn.execute(
+        "SELECT dispositions_json FROM WorkbenchRunJobs WHERE run_ref=?", (acc3["run_ref"],)
+    ).fetchone()[0]
+    b3_disp = next(row for row in json.loads(row_json) if row["op_id"] == b3_op1)
+    assert b3_disp["status"] == "skipped"
+    assert {"material_not_ready", "ready_after_window"} <= {item["code"] for item in b3_disp["issues"]}
+    denied3 = adoption_service(case.conn).preview(res3["candidates"][0]["candidate_ref"])
+    assert denied3["validation"]["can_adopt"] is False
+    assert [item["code"] for item in denied3["validation"]["issues"]] == ["candidate_incomplete"]
 
 
 def test_strategy_cards_after_official_v1_expose_valid_roles_and_winners(run_case):
@@ -978,6 +1070,99 @@ def test_strategy_cards_after_official_v1_expose_valid_roles_and_winners(run_cas
     for support in all_supports:
         assert isinstance(support["label"], str) and support["label"].strip()
         assert not _HEX48_RE.search(support["label"]), support
+
+    # A1 + A2: 夜间零可排窗必须保持公开状态 available（不能退化为原始 complete），单批筛选仅覆盖目标批次
+    night_cmp, _ = read_candidate_comparison(
+        case.conn,
+        RunCandidateReadScope(
+            basis["selected_candidate_ref"],
+            range_start="2026-09-09T20:00:00",
+            range_end="2026-09-09T22:00:00",
+        ),
+        require_scope=lambda *_args, **_kwargs: None,
+        bind_snapshot=lambda _scope, state: state,
+    )
+    assert night_cmp["resources"]
+    for res_row in night_cmp["resources"]:
+        assert res_row["before"]["state"] == "available" and res_row["before"]["peak_utilization"] is None, res_row
+        assert res_row["after"]["state"] == "available" and res_row["after"]["peak_utilization"] is None, res_row
+
+    b2_ref = case.ref("batch", "B2")
+    single_cmp, _ = read_candidate_comparison(
+        case.conn,
+        RunCandidateReadScope(basis["selected_candidate_ref"], batch_ref=b2_ref),
+        require_scope=lambda *_args, **_kwargs: None,
+        bind_snapshot=lambda _scope, state: state,
+    )
+    assert single_cmp["batch_refs"] == [b2_ref]
+    by_code = {(row["kind"], row["business_code"]): row for row in single_cmp["resources"]}
+    for pair in (("machine", "M1"), ("operator", "O1")):
+        assert by_code[pair]["before"]["peak_utilization"] == 0, by_code[pair]
+        assert by_code[pair]["after"]["peak_utilization"] == pytest.approx(0.375), by_code[pair]
+
+    # A4: 候选互比（基准即推荐自身）导出不自比输出“否”；正式基准已排齐而候选未排齐时，正式基准行不自比输出“否”
+    rec_ref = basis["selected_candidate_ref"]
+    cand_self_q = {
+        "comparison_mode": "candidates",
+        "reference_candidate_ref": rec_ref,
+        "selected_candidate_ref": rec_ref,
+    }
+    cand_snap = client.get(f"{SCHED_BASE}/runs/{acc['run_ref']}/decision", query_string=cand_self_q).get_json()["meta"][
+        "snapshot_ref"
+    ]
+    cand_rec_xlsx = client.get(
+        f"{SCHED_BASE}/runs/{acc['run_ref']}/decision/export",
+        query_string={**cand_self_q, "snapshot_ref": cand_snap, "section": "recommendation", "format": "xlsx"},
+    )
+    assert cand_rec_xlsx.status_code == 200, cand_rec_xlsx.data
+    wb_cand = load_workbook(io.BytesIO(cand_rec_xlsx.data), read_only=True, data_only=True)
+    try:
+        comp_sheet = list(wb_cand["工序安排"].iter_rows(values_only=True))
+        comp_rows = [dict(zip(comp_sheet[0], r)) for r in comp_sheet[1:]]
+        rec_label = next(c["label"] for c in summary["candidates"] if c["candidate_ref"] == rec_ref)
+        ref_cand_rows = [r for r in comp_rows if r["候选名称"] == rec_label]
+        other_cand_rows = [r for r in comp_rows if r["候选名称"] != rec_label]
+        assert ref_cand_rows and all(r["双方工序都已排齐"] == "否" for r in ref_cand_rows), ref_cand_rows
+        assert other_cand_rows and all(r["双方工序都已排齐"] == "是" for r in other_cand_rows), other_cand_rows
+        scope_map = {
+            r[0]: (r[1] if len(r) > 1 else None) for r in list(wb_cand["比较范围"].iter_rows(values_only=True))[1:]
+        }
+        assert (
+            scope_map["推荐方案比较范围"]
+            == "各候选与当前对比基准比较（对比基准行与推荐方案比较）；交期差值只比较双方工序都已排齐的批次"
+        )
+    finally:
+        wb_cand.close()
+
+    _require_missing_material(case, "B1", case.op_id)
+    acc_miss = case.accept(
+        key="suite-sc-v3-miss-0001",
+        settings=case.settings("B1", "B2", start_date="2026-09-09", material_strategy="stage"),
+    )
+    comp_miss = WorkbenchRunWorker(case.conn, clock=lambda: run_now, solve_host=SHARED_SOLVE_HOST).execute(
+        acc_miss["run_ref"], admit_claim=nullcontext(True)
+    )
+    assert comp_miss["candidates"]
+    off_q = {
+        "comparison_mode": "admission_official",
+        "selected_candidate_ref": comp_miss["candidates"][0]["candidate_ref"],
+    }
+    off_snap = client.get(f"{SCHED_BASE}/runs/{acc_miss['run_ref']}/decision", query_string=off_q).get_json()["meta"][
+        "snapshot_ref"
+    ]
+    off_xlsx = client.get(
+        f"{SCHED_BASE}/runs/{acc_miss['run_ref']}/decision/export",
+        query_string={**off_q, "snapshot_ref": off_snap, "section": "recommendation", "format": "xlsx"},
+    )
+    assert off_xlsx.status_code == 200, off_xlsx.data
+    wb_off = load_workbook(io.BytesIO(off_xlsx.data), read_only=True, data_only=True)
+    try:
+        off_sheet = list(wb_off["工序安排"].iter_rows(values_only=True))
+        off_rows = [dict(zip(off_sheet[0], r)) for r in off_sheet[1:]]
+        formal_b1 = [r for r in off_rows if r["安排来源类型"] == "排产时的正式计划" and r["批次号"] == "B1"]
+        assert formal_b1 and all(r["双方工序都已排齐"] == "否" for r in formal_b1), formal_b1
+    finally:
+        wb_off.close()
 
 
 def test_scheduling_preferences_save_replay_and_stale_token_rejection(pf):
@@ -1191,8 +1376,6 @@ def test_decision_history_timelines_metrics_and_exports(_history_template, tmp_p
 
 
 def test_run_jobs_http_preview_accept_and_status_read(run_case):
-    from types import SimpleNamespace
-
     case = run_case
     case.app.config["WORKBENCH_RUN_JOBS_ENABLED"] = True
     case.app.extensions["workbench_run_dispatcher"] = SimpleNamespace(wake=lambda: None)
@@ -1222,3 +1405,28 @@ def test_run_jobs_http_preview_accept_and_status_read(run_case):
     status_resp = client.get(f"{SCHED_BASE}/runs/{run_ref}")
     assert status_resp.status_code == 200
     assert status_resp.get_json()["data"]["run_ref"] == run_ref
+
+    # A3: 正式参考工作区保留运行/候选不存在（404）与排队非终态携带他轮候选（422）拒绝契约
+    _, other_cands = compute(case, case.settings("B1"), key="suite-run-http-other-0001")
+    other_cand = other_cands[0]
+    dec_client = decision_api(SimpleNamespace(app=make_isolated_app("suite-a-ref-ws-ro"), path=case.path))
+    missing_run_ref = "0" * 48
+    missing_cand_ref = "f" * 48
+    r_no_run = dec_client.get(
+        f"{SCHED_BASE}/runs/{missing_run_ref}/decision/reference-workspace",
+        query_string={"selected_candidate_ref": other_cand},
+    )
+    assert r_no_run.status_code == 404 and r_no_run.get_json()["error"]["code"] == "entity_not_found"
+    r_queued_foreign = dec_client.get(
+        f"{SCHED_BASE}/runs/{run_ref}/decision/reference-workspace",
+        query_string={"selected_candidate_ref": other_cand},
+    )
+    assert r_queued_foreign.status_code == 422 and r_queued_foreign.get_json()["error"]["code"] == "invalid_input"
+    r_queued_missing_cand = dec_client.get(
+        f"{SCHED_BASE}/runs/{run_ref}/decision/reference-workspace",
+        query_string={"selected_candidate_ref": missing_cand_ref},
+    )
+    assert (
+        r_queued_missing_cand.status_code == 404
+        and r_queued_missing_cand.get_json()["error"]["code"] == "entity_not_found"
+    )

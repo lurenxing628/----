@@ -4,41 +4,22 @@ Every function reads the run settings the trial's typed source recorded (``Trial
 run input, or the material policy an official plan recorded when it was adopted.
 """
 
-from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from core.models.workbench_preflight import AdmittedRunInput, RunDates
 from core.services.workbench.run.schedule_row_constraints import TrialRowFacts
-from core.shared.stored_dates import stored_day
 
 
-@dataclass(frozen=True)
-class ParsedBatchReadyDate:
-    """原试调批次齐套日的单次定型结果：当天零点供待料窗口与行级时间约束，无效标记供基础问题与采用输入共用。"""
-
-    start_at: Optional[datetime]
-    invalid: bool
-
-
-def parse_batch_ready_date(raw: Any) -> ParsedBatchReadyDate:
-    """存储齐套日原文：未填是 ``(None, False)``，规范日期带当天零点，其余写法记为无效。"""
-    if raw is None:
-        return ParsedBatchReadyDate(None, False)
-    day = stored_day(raw)
-    if day is None:
-        return ParsedBatchReadyDate(None, True)
-    return ParsedBatchReadyDate(datetime(day.year, day.month, day.day), False)
-
-
-def parse_trial_batch_ready_dates(rows: Sequence[Mapping[str, Any]]) -> Dict[str, ParsedBatchReadyDate]:
-    """按原批次编号一次性解析试调各行的齐套日期，同批多工序共用一份定型结果。"""
-    parsed: Dict[str, ParsedBatchReadyDate] = {}
+def parse_trial_batch_ready_dates(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Optional[datetime]]:
+    """按原批次编号一次性解析试调各行的齐套日期，同批多工序共用一份当天零点结果。"""
+    parsed: Dict[str, Optional[datetime]] = {}
     for row in rows:
         batch = row["original"]["batch"]
         batch_id = batch["batch_id"]
         if batch_id not in parsed:
-            parsed[batch_id] = parse_batch_ready_date(batch["ready_date"])
+            raw = batch["ready_date"]
+            parsed[batch_id] = None if raw is None else datetime.fromisoformat(raw)
     return parsed
 
 

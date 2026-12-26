@@ -43,6 +43,7 @@ _INDEXES = {
     "idx_workbench_refs_active_key": "CREATE UNIQUE INDEX idx_workbench_refs_active_key ON WorkbenchEntityRefs(kind, entity_key) WHERE active = 1",
     "idx_workbench_refs_kind": "CREATE INDEX idx_workbench_refs_kind ON WorkbenchEntityRefs(kind, active)",
     "idx_workbench_batch_materials_material": "CREATE INDEX idx_workbench_batch_materials_material ON BatchMaterials(material_id)",
+    "idx_wb_command_receipts_committed": "CREATE INDEX idx_wb_command_receipts_committed ON WorkbenchCommandReceipts(committed_at_utc, request_key)",
 }
 
 

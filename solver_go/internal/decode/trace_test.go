@@ -266,150 +266,58 @@ func TestTraceBlockersPieceGraphConvergence(t *testing.T) {
 	verifyTraceSlots(t, &card, dec, &out, got)
 }
 
-func TestTraceBlockersCrossBatchExtGroupFailure(t *testing.T) {
-	t.Run("firstMemberSetsGroupBlock", func(t *testing.T) {
-		req := world{machines: 1, operators: 1, types: [][2]uint32{{0, 0}}, auths: [][3]int32{{0, 0, 0}}}.request()
-		req.GraphSearchEnabled = true
-		req.SolveBatches = []wire.SolveBatchRow{
-			batch(wire.SolvePriorityNormal, monday),
-			batch(wire.SolvePriorityNormal, monday+1),
-			batch(wire.SolvePriorityNormal, monday),
-		}
-		req.SolveOps = []wire.SolveOpRow{
-			fixed(internalOp(0, 10, 1, 0, hourUs), 0, 0),
-			groupMember(0, 20, 2, 0),
-			groupMember(1, 30, 1, 0),
-			seedOp(externalOp(1, 40, 2, hourUs)),
-			fixed(internalOp(2, 50, 1, 0, 2*hourUs), 0, 0),
-		}
-		req.SolveExtGroups = []wire.SolveExtGroupRow{{TotalUs: 2 * hourUs}}
-		req.SolveSeeds = []wire.SolveSeedRow{pinnedSeed(3, at(monday, 12), at(monday, 13))}
-		finalize(&req, chain(&req))
-		card := cardOf(t, &req)
-		want := []OpBlocker{
-			{at(monday, 8), 4, opSet(4), true},
-			{at(monday, 11), -1, opSet(), true},
-			{at(monday, 11), -1, opSet(), true},
-			{0, -1, opSet(), false},
-			{at(monday, 8), -1, opSet(), true},
-		}
-		batchOrder := decisionFor(&req, wire.SolveDispatchBatchOrder)
-		batchOrder.BatchOrder = []uint32{2, 0, 1}
-		ranked := configured(&req)
-		ranked.GraphRanks = []uint32{1, 2, 3, 4, 0}
-		for _, dec := range []Decision{batchOrder, ranked} {
-			out := decodeOnce(&card, dec)
-			if len(out.Results) != 3 || len(out.Failures) == 0 {
-				t.Fatalf("决策 %+v 预期 3 排且次成员越截止失败，实际 %+v", dec, out)
-			}
-			var sawDeadline bool
-			for _, f := range out.Failures {
-				if f.OpIdx == 2 && !f.HasSourceOp && f.Code == wire.SolveFailFixedSuccessorDeadline {
-					sawDeadline = true
-				}
-			}
-			if !sawDeadline {
-				t.Fatalf("决策 %+v 预期工序 2 命中固定后继截止根失败，实际 %+v", dec, out.Failures)
-			}
-			got := TraceBlockers(&card, dec, &out)
-			if !slices.Equal(got, want) {
-				t.Fatalf("决策 %+v，阻塞表 %+v，期望 %+v", dec, got, want)
-			}
-			verifyTraceSlots(t, &card, dec, &out, got)
-		}
-	})
-
-	t.Run("seedSetsGroupBlock", func(t *testing.T) {
-		req := world{}.request()
-		req.GraphSearchEnabled = true
-		req.SolveBatches = []wire.SolveBatchRow{
-			batch(wire.SolvePriorityNormal, monday),
-			batch(wire.SolvePriorityNormal, monday+1),
-		}
-		req.SolveOps = []wire.SolveOpRow{
-			seedOp(groupMember(0, 10, 1, 0)),
-			groupMember(1, 20, 1, 0),
-			seedOp(externalOp(1, 30, 2, hourUs)),
-		}
-		req.SolveExtGroups = []wire.SolveExtGroupRow{{TotalUs: 2 * hourUs}}
-		groupSeed := pinnedSeed(0, at(monday, 11), at(monday, 13))
-		groupSeed.Kind = wire.SolveSeedGroupDerived
-		req.SolveSeeds = []wire.SolveSeedRow{
-			groupSeed,
-			pinnedSeed(2, at(monday, 12), at(monday, 13)),
-		}
-		finalize(&req, chain(&req))
-		card := cardOf(t, &req)
-		want := []OpBlocker{
-			{0, -1, opSet(), false},
-			{at(monday, 11), -1, opSet(), true},
-			{0, -1, opSet(), false},
-		}
-		batchOrder := decisionFor(&req, wire.SolveDispatchBatchOrder)
-		batchOrder.BatchOrder = []uint32{1}
-		linearSgs := configured(&req)
-		ranked := configured(&req)
-		ranked.GraphRanks = []uint32{0, 1, 2}
-		for _, dec := range []Decision{batchOrder, linearSgs, ranked} {
-			out := decodeOnce(&card, dec)
-			var sawDeadline bool
-			for _, f := range out.Failures {
-				if f.OpIdx == 1 && !f.HasSourceOp && f.Code == wire.SolveFailFixedSuccessorDeadline {
-					sawDeadline = true
-				}
-			}
-			if !sawDeadline {
-				t.Fatalf("决策 %+v 预期工序 1 命中种子组块越截止根失败，实际 %+v", dec, out.Failures)
-			}
-			got := TraceBlockers(&card, dec, &out)
-			if !slices.Equal(got, want) {
-				t.Fatalf("决策 %+v，阻塞表 %+v，期望 %+v", dec, got, want)
-			}
-			verifyTraceSlots(t, &card, dec, &out, got)
-		}
-	})
-
-	t.Run("failedBeforeLaterMemberSetsGroupBlock", func(t *testing.T) {
-		req := world{machines: 1, operators: 1, types: [][2]uint32{{0, 0}}, auths: [][3]int32{{0, 0, 0}}}.request()
-		req.SolveBatches = []wire.SolveBatchRow{
-			batch(wire.SolvePriorityNormal, monday),
-			batch(wire.SolvePriorityNormal, monday+1),
-			batch(wire.SolvePriorityNormal, monday),
-		}
-		req.SolveOps = []wire.SolveOpRow{
-			fixed(internalOp(0, 10, 1, 0, 2*hourUs), 0, 0),
-			groupMember(0, 20, 2, 0),
-			seedOp(externalOp(0, 30, 3, hourUs)),
-			released(groupMember(1, 40, 1, 0), at(monday, 9)),
-			fixed(internalOp(2, 50, 1, 0, 2*hourUs), 0, 0),
-		}
-		req.SolveExtGroups = []wire.SolveExtGroupRow{{TotalUs: 2 * hourUs}}
-		req.SolveSeeds = []wire.SolveSeedRow{pinnedSeed(2, at(monday, 12), at(monday, 13))}
-		finalize(&req, chain(&req))
-		card := cardOf(t, &req)
-		dec := decisionFor(&req, wire.SolveDispatchBatchOrder)
-		dec.BatchOrder = []uint32{2, 0, 1}
+// TestTraceBlockersExtGroupFailure 核同批可移动合并外协组触及固定后继截止失败时的放行回放：
+// 同批可移动合并外协组 {1,2} 共享成员 2 的固定后继截止 12:00；前道 0 被批 1 推至 10..11 后，
+// 整组在 11..13 越过 12:00，成员 1 记根因失败（ReleaseUs=11:00）且同组成员 2 连带跳过，不出现半组排出半组失败。
+func TestTraceBlockersExtGroupFailure(t *testing.T) {
+	req := world{machines: 1, operators: 1, types: [][2]uint32{{0, 0}}, auths: [][3]int32{{0, 0, 0}}}.request()
+	req.GraphSearchEnabled = true
+	req.SolveBatches = []wire.SolveBatchRow{
+		batch(wire.SolvePriorityNormal, monday+1),
+		batch(wire.SolvePriorityCritical, monday),
+	}
+	req.SolveOps = []wire.SolveOpRow{
+		fixed(internalOp(0, 10, 1, 0, hourUs), 0, 0),
+		groupMember(0, 20, 2, 0),
+		groupMember(0, 30, 3, 0),
+		seedOp(externalOp(0, 40, 4, hourUs)),
+		fixed(internalOp(1, 50, 1, 0, 2*hourUs), 0, 0),
+	}
+	req.SolveExtGroups = []wire.SolveExtGroupRow{{TotalUs: 2 * hourUs}}
+	req.SolveSeeds = []wire.SolveSeedRow{pinnedSeed(3, at(monday, 12), at(monday, 13))}
+	finalize(&req, chain(&req))
+	card := cardOf(t, &req)
+	want := []OpBlocker{
+		{at(monday, 8), 4, opSet(4), true},
+		{at(monday, 11), -1, opSet(), true},
+		{0, -1, opSet(), false},
+		{0, -1, opSet(), false},
+		{at(monday, 8), -1, opSet(), true},
+	}
+	batchOrder := decisionFor(&req, wire.SolveDispatchBatchOrder)
+	batchOrder.BatchOrder = []uint32{1, 0}
+	ranked := configured(&req)
+	ranked.GraphRanks = []uint32{1, 2, 3, 4, 0}
+	for _, dec := range []Decision{batchOrder, ranked} {
 		out := decodeOnce(&card, dec)
-		if len(out.Results) != 3 || out.Results[2].OpIdx != 3 || out.Results[2].StartUs != at(monday, 9) {
-			t.Fatalf("预期后批成员 3 在 09:00 成功定组块，实际 %+v", out.Results)
+		if len(out.Results) != 2 {
+			t.Fatalf("决策 %+v 预期仅排出 op4 与 op0（整组 1/2 均不排出），实际 %+v", dec, out)
 		}
-		if len(out.Failures) != 1 || out.Failures[0].OpIdx != 1 || out.Failures[0].HasSourceOp ||
-			out.Failures[0].Code != wire.SolveFailFixedSuccessorDeadline {
-			t.Fatalf("预期前批成员 1 先命中固定后继截止根失败，实际 %+v", out.Failures)
+		var sawDeadline bool
+		for _, f := range out.Failures {
+			if f.OpIdx == 1 && !f.HasSourceOp && f.Code == wire.SolveFailFixedSuccessorDeadline {
+				sawDeadline = true
+			}
 		}
-		want := []OpBlocker{
-			{at(monday, 8), 4, opSet(4), true},
-			{at(monday, 12), -1, opSet(), true},
-			{0, -1, opSet(), false},
-			{at(monday, 9), -1, opSet(), true},
-			{at(monday, 8), -1, opSet(), true},
+		if !sawDeadline {
+			t.Fatalf("决策 %+v 预期成员 1 命中组固定后继截止根失败，实际 %+v", dec, out.Failures)
 		}
 		got := TraceBlockers(&card, dec, &out)
 		if !slices.Equal(got, want) {
-			t.Fatalf("阻塞表 %+v，期望 %+v", got, want)
+			t.Fatalf("决策 %+v，阻塞表 %+v，期望 %+v", dec, got, want)
 		}
 		verifyTraceSlots(t, &card, dec, &out, got)
-	})
+	}
 }
 
 // TestTraceBlockersMultiMachineOperator：人员 0 容量 K=2，三台设备上的三道工序共用人员 0，前两道 08:00 并行无阻塞，

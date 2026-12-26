@@ -4,13 +4,11 @@ import math
 import re
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
-from io import BytesIO
 from itertools import islice
-from typing import Dict, NoReturn, cast
+from typing import Dict, NoReturn
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_field_report_file import (
-    BYTE_LIMIT,
     EXPORT_FIELDS,
     EXPORT_HEADERS,
     FIELDS,
@@ -19,7 +17,6 @@ from core.models.workbench_field_report_file import (
     ROW_LIMIT,
     table_descriptor,
 )
-from core.models.workbench_table_descriptor import INSTRUCTION_SHEET
 from core.services.common.excel_cell_values import (
     ExcelCellDecodeError,
     cell_number_format,
@@ -31,15 +28,18 @@ from core.services.common.excel_cell_values import (
     serial_datetime_kind,
     xlsx_read_errors,
 )
-from core.services.common.excel_instruction_sheet import append_instruction_sheet
+from core.services.common.excel_instruction_sheet import append_instruction_sheet, close_write_only_sheets
 from core.services.common.excel_templates import (
     XLSX_MAX_CELL_CHARS,
+    configure_export_sheet,
+    filter_export_rows,
     has_invalid_xlsx_text,
     mark_xlsx_text_cell,
-    preserve_xlsx_archive_carriage_returns,
 )
+from core.services.workbench.facts.bounded_export_stream import save_workbook_bytes
 from core.services.workbench.facts.file_headers import match_headers
 from core.services.workbench.facts.file_source import CODE_CELL_MESSAGE, UNCACHED_FORMULA_MESSAGE
+from core.services.workbench.facts.process_file_xml import preserve_carriage_returns
 from core.services.workbench.facts.table_cells import number_text
 from core.shared.stored_dates import stored_local_iso_datetime
 from core.shared.strict_parse import ILLEGAL_XML_CHARS_RE, decimal_integral_span, scaled_decimal
@@ -177,6 +177,11 @@ def _value(cell, field, raw_cell, epoch, read_errors, parsed_times: Dict[str, da
     if field in ("actual_start", "actual_end"):
         return _timestamp(raw_value, cell, raw_cell, epoch, read_errors, parsed_times)
     if field in _CODE_FIELDS:
+        if (
+            isinstance(raw_cell, Decimal)
+            and serial_datetime_kind(_read_cell_number_format(cell, read_errors), float(raw_cell)) != "other"
+        ):
+            reject(CODE_CELL_MESSAGE)
         try:
             raw_value = code_cell_text(raw_value)
         except ExcelCellDecodeError:
@@ -187,7 +192,7 @@ def _value(cell, field, raw_cell, epoch, read_errors, parsed_times: Dict[str, da
         reject("这一格的文字超过了 Excel 单元格能放的长度。")
     if ILLEGAL_XML_CHARS_RE.search(raw_value) is not None:
         reject("这一格含有 Excel 不支持的隐藏字符，请改掉后重新导入。")
-    return raw_value.strip() if field in ("operation_scope", "report_no") else raw_value
+    return raw_value.strip() if field == "operation_scope" else raw_value
 
 
 def _exact_decimal_quantity(decimal: Decimal, *, scale10: int = 0) -> int:
@@ -300,8 +305,8 @@ def _decode_row(cells, number, fields, raw_cells, uncached_cols, epoch, read_err
 
 
 def decode_reports(content, *, parsed_times: Dict[str, datetime]):
-    if type(content) is not bytes or not content or len(content) > BYTE_LIMIT:
-        reject("请选择不超过 8 MB 的 XLSX 文件。")
+    if not content:
+        reject("请选择有效的 XLSX 文件。")
     raw_cells, uncached_by_row, last_payload_row = check_package(content)
     read_errors = xlsx_read_errors()
     try:
@@ -367,52 +372,68 @@ def _export_value(value, field):
     return _check_export_cell(value)
 
 
-def _append_report(sheet, row):
-    sheet.append([_export_value(row[field], field) for field in EXPORT_FIELDS])
+def _write_styled_sheet(book, title, header_values, body_rows, *, is_report: bool, styles):
+    from openpyxl.cell import WriteOnlyCell
 
-
-def _style(page, is_report):
-    from openpyxl.styles import Alignment, Color, Font, PatternFill
-
-    header_font, header_fill = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor=Color(rgb="38625A"))
-    body_alignment = Alignment(vertical="top", wrap_text=True)
-    # 每张表都从 A1 的表头写起，整张表就是 A1 到最后一行的最后一格。
-    rows = tuple(page.iter_rows())
-    page.freeze_panes = "A2"
-    page.auto_filter.ref = "A1:" + rows[-1][-1].coordinate
-    for cell in rows[0]:
+    header_font, header_fill, body_alignment = styles
+    ws = book.create_sheet(title)
+    widths = [48 if is_report and idx == 10 else (26 if is_report else 32) for idx in range(1, len(header_values) + 1)]
+    configure_export_sheet(ws, widths)
+    header_cells = []
+    for value in header_values:
+        cell = mark_xlsx_text_cell(WriteOnlyCell(ws, value=value), value)
         cell.font = header_font
         cell.fill = header_fill
-        page.column_dimensions[cell.column_letter].width = 26 if is_report else 32
-    for row in rows:
-        for cell in row:
-            mark_xlsx_text_cell(cell, cell.value)
+        cell.alignment = body_alignment
+        header_cells.append(cell)
+    ws.append(header_cells)
+    data_count = 0
+    for row in body_rows:
+        data_count += 1
+        cells = []
+        for value in row:
+            cell = mark_xlsx_text_cell(WriteOnlyCell(ws, value=value), value)
             cell.alignment = body_alignment
-    if is_report:
-        page.column_dimensions["J"].width = 48
+            cells.append(cell)
+        ws.append(cells)
+    filter_export_rows(ws, len(header_values), data_count)
+    preserve_carriage_returns(ws)
 
 
 def encode_reports(rows, *, summaries, metadata):
-    from openpyxl import Workbook
-    from openpyxl.worksheet.worksheet import Worksheet
+    import openpyxl
+    from openpyxl.styles import Alignment, Color, Font, PatternFill
 
-    book = Workbook()
-    sheet = cast(Worksheet, book.active)
-    sheet.title = "报工记录"
-    sheet.append(EXPORT_HEADERS)
-    for row in rows:
-        _append_report(sheet, row)
-    # 模板和导出都带说明表，位置固定在数据表后面；回导时它会被当成多余的表忽略。
-    append_instruction_sheet(book, table_descriptor())
-    for title, values in [("工序汇总", summaries), ("录入信息", metadata)]:
-        if values:
-            extra = book.create_sheet(title)
-            for row in values:
-                extra.append([_check_export_cell(item) for item in row])
-    for page in book:
-        if page.title != INSTRUCTION_SHEET:
-            _style(page, page is sheet)
-    output = BytesIO()
-    book.save(output)
-    book.close()
-    return preserve_xlsx_archive_carriage_returns(output.getvalue())
+    styles = (
+        Font(bold=True, color="FFFFFF"),
+        PatternFill("solid", fgColor=Color(rgb="38625A")),
+        Alignment(vertical="top", wrap_text=True),
+    )
+    book = openpyxl.Workbook(write_only=True)
+    try:
+        _write_styled_sheet(
+            book,
+            "报工记录",
+            EXPORT_HEADERS,
+            ([_export_value(row[field], field) for field in EXPORT_FIELDS] for row in rows),
+            is_report=True,
+            styles=styles,
+        )
+        # 模板和导出都带说明表，位置固定在数据表后面；回导时它会被当成多余的表忽略。
+        append_instruction_sheet(book, table_descriptor())
+        for title, values in [("工序汇总", summaries), ("录入信息", metadata)]:
+            it = iter(values)
+            first = next(it, None)
+            if first is not None:
+                _write_styled_sheet(
+                    book,
+                    title,
+                    [_check_export_cell(item) for item in first],
+                    ([_check_export_cell(item) for item in row] for row in it),
+                    is_report=False,
+                    styles=styles,
+                )
+        return save_workbook_bytes(book)
+    finally:
+        close_write_only_sheets(book.worksheets)
+        book.close()

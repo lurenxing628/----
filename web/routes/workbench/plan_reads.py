@@ -14,8 +14,8 @@ The scope is exact; unknown parameters (including unsupported filters) are refus
 from __future__ import annotations
 
 import re
+from contextlib import suppress
 from dataclasses import dataclass
-from io import BytesIO
 from typing import Any, Callable, Dict, FrozenSet, Hashable, List, Mapping, Optional, Tuple
 
 from flask import current_app, g, request, send_file
@@ -413,17 +413,22 @@ def plan_export(plan_ref):
             loaded = reader.export_workspace(context, scope)
         data = loaded.project()
     download = write_plan_export(data, snapshot, fmt)
-    response = send_file(
-        BytesIO(download.content),
-        mimetype=download.mime_type,
-        as_attachment=True,
-        download_name=download.filename,
-        max_age=0,
-    )
-    response.headers["X-Workbench-Row-Count"] = str(download.row_count)
-    response.headers["X-Workbench-Snapshot-Ref"] = snapshot["snapshot_ref"]
-    response.headers["X-Workbench-Plan-Ref"] = scope.plan_ref
-    return response
+    try:
+        response = send_file(
+            download.stream,
+            mimetype=download.mime_type,
+            as_attachment=True,
+            download_name=download.filename,
+            max_age=0,
+        )
+        response.headers["X-Workbench-Row-Count"] = str(download.row_count)
+        response.headers["X-Workbench-Snapshot-Ref"] = snapshot["snapshot_ref"]
+        response.headers["X-Workbench-Plan-Ref"] = scope.plan_ref
+        return response
+    except BaseException:
+        with suppress(OSError):
+            download.stream.close()
+        raise
 
 
 def register_plan_read_routes(bp):

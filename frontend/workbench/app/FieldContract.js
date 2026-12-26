@@ -100,7 +100,7 @@ function input(value, { task, record, action, choice }) {
     if (!Object.keys(result).length) throw failure('内容没有变化。');
     result.original_revision_ref = record.revision_ref;
     result.reason = value.reason.trim();
-  } else result.source = 'manual';
+  }
   // 补齐不改已有值、完工不早于开工、工时不超过起止时长这些业务规则由后端校验，422 带字段路径。
   if (errors.length) throw failure('请核对标红的项。', { fields: errors });
   result.declared_operator = value.declared_operator.trim();

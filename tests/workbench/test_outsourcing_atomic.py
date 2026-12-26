@@ -169,3 +169,139 @@ def test_concurrent_new_registration_reports_stale_write_instead_of_constraint_c
         assert (stale.value.code, stale.value.status) == ("stale_write", 409)
     finally:
         other.close()
+
+
+def test_w1a_outsourcing_sent_time_lower_bound_after_zero_reset_and_quantity_correction(outsourcing_case):
+    """W1A 闭环 5（M08+S06）：
+    1) 08:00 发出 → 09:00 误收 → 归零 → 12:00 重新实收 → 发出时间往后改到 10:00 通过、改到 12:00 被 422 拒绝；
+    2) 08:00 发出 → 件数更正确认 09:00 到货 → 12:00 再实收 → 改发出时间到 10:00 被 09:00 历史到货下界 422 拦截。"""
+    case = outsourcing_case
+
+    # 场景 1：误收归零后重收，归零前的 09:00 误收不再锁住发出时间下界
+    init1 = case.confirm(
+        case.preview(
+            case.payload(
+                sent="2026-09-08T08:00:00",
+                planned="2026-09-09T18:00:00",
+            )
+        ),
+        key="w1a-outsourcing-s1-init-0001",
+    )
+    ref1 = init1["data"]["outsourcing_ref"]
+
+    # 09:00 误收 4 件
+    case.confirm(
+        case.preview(
+            {
+                "outsourcing_ref": ref1,
+                "arrival_quantity": 4,
+                "arrival_at": "2026-09-08T09:00:00",
+                "sync_production_report": False,
+                "declared_operator": "收货员",
+            }
+        ),
+        key="w1a-outsourcing-s1-wrong-001",
+    )
+    # 归零退回在途
+    case.confirm(
+        case.preview(
+            {
+                "outsourcing_ref": ref1,
+                "returned_quantity": 0,
+                "last_arrival_at": None,
+                "confirmedState": "in_transit",
+                "reason": "误收归零重算",
+                "declared_operator": "收货员",
+            }
+        ),
+        key="w1a-outsourcing-s1-zero-0001",
+    )
+    # 12:00 重新实收 5 件
+    case.confirm(
+        case.preview(
+            {
+                "outsourcing_ref": ref1,
+                "arrival_quantity": 5,
+                "arrival_at": "2026-09-08T12:00:00",
+                "sync_production_report": False,
+                "declared_operator": "收货员",
+            }
+        ),
+        key="w1a-outsourcing-s1-real-0001",
+    )
+    # 发出时间往后改到 10:00 通过（严格早于有效最早实收 12:00）
+    moved_ok = case.confirm(
+        case.preview(
+            {
+                "outsourcing_ref": ref1,
+                "sent": "2026-09-08T10:00:00",
+                "reason": "核对发运单为10点",
+                "declared_operator": "收货员",
+            }
+        ),
+        key="w1a-outsourcing-s1-sent-1000",
+    )
+    assert moved_ok["result"] == "committed" and moved_ok["data"]["sent"] == "2026-09-08T10:00:00"
+
+    # 发出时间往后改到 12:00 拒绝（不早于有效最早实收 12:00）
+    with pytest.raises(WorkbenchCommandRejected) as sent_12_err:
+        case.preview(
+            {
+                "outsourcing_ref": ref1,
+                "sent": "2026-09-08T12:00:00",
+                "reason": "尝试改到12点",
+                "declared_operator": "收货员",
+            }
+        )
+    assert (sent_12_err.value.status, sent_12_err.value.code, sent_12_err.value.fields) == (
+        422,
+        "invalid_input",
+        ("sent",),
+    )
+
+    # 场景 2：件数更正确认 09:00 到货 → 12:00 再实收 → 改发出时间 10:00 被 09:00 下界拦截
+    p2 = case.payload(sent="2026-09-08T08:00:00", planned="2026-09-09T18:00:00")
+    p2["target"]["operation_refs"] = [case.operation_ref("XO2")]
+    ref2 = case.confirm(case.preview(p2), key="w1a-outsourcing-s2-init-0001")["data"]["outsourcing_ref"]
+
+    # 通过件数更正确认首批 09:00 到货 3 件（无 arrival_at，仅记 last_arrival_at）
+    case.confirm(
+        case.preview(
+            {
+                "outsourcing_ref": ref2,
+                "returned_quantity": 3,
+                "last_arrival_at": "2026-09-08T09:00:00",
+                "reason": "按对账单补认09点首批到货",
+                "declared_operator": "收货员",
+            }
+        ),
+        key="w1a-outsourcing-s2-corr-0900",
+    )
+    # 12:00 再实收 2 件（将 09:00 留在 before_json.last_arrival_at 中）
+    case.confirm(
+        case.preview(
+            {
+                "outsourcing_ref": ref2,
+                "arrival_quantity": 2,
+                "arrival_at": "2026-09-08T12:00:00",
+                "sync_production_report": False,
+                "declared_operator": "收货员",
+            }
+        ),
+        key="w1a-outsourcing-s2-real-1200",
+    )
+    # 改发出时间到 10:00 必被 09:00 历史到货下界拦截
+    with pytest.raises(WorkbenchCommandRejected) as sent_10_err:
+        case.preview(
+            {
+                "outsourcing_ref": ref2,
+                "sent": "2026-09-08T10:00:00",
+                "reason": "尝试越过09点件数更正到货下界",
+                "declared_operator": "收货员",
+            }
+        )
+    assert (sent_10_err.value.status, sent_10_err.value.code, sent_10_err.value.fields) == (
+        422,
+        "invalid_input",
+        ("sent",),
+    )

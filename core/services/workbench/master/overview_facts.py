@@ -55,7 +55,6 @@ class MasterOverviewFactScope:
             self.rows("ExternalGroups"),
             self.rows("Suppliers"),
             self.rows("WorkbenchSupplierOpTypes"),
-            self.rows("WorkbenchSupplierProfiles"),
         )
 
     def rows(self, table: str) -> List[Dict[str, Any]]:

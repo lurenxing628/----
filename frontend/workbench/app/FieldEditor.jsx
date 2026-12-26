@@ -1,11 +1,11 @@
-import React from './shared/runtime/react.js';
 import C from './FieldContract.js';
-import M from './FieldDraftModel.js';
 import { Button, CommandAction, ErrorBox, Feedback, Modal } from './FieldControls.jsx';
-import ResourceControls from './ResourceControls.jsx';
+import M from './FieldDraftModel.js';
 import FieldEditorFields from './FieldEditorFields.jsx';
-import WorkbenchHandlerMemory from './WorkbenchHandlerMemory.js';
+import ResourceControls from './ResourceControls.jsx';
 import { failure, reconcileNotice } from './shared/contract/kit.js';
+import React from './shared/runtime/react.js';
+import WorkbenchHandlerMemory from './WorkbenchHandlerMemory.js';
 
 const RESOURCE_FIELDS = [
   ['actual_machine_ref', 'machine'],
@@ -131,7 +131,9 @@ function FieldEditor({ task, record, action, basis, command, retained, refreshin
     onDraft({ draft, baseline, initialDraft: baseDraft, suggestions, selectedResources, dirty });
   }, [draft, baseline, baseDraft, suggestions, selectedResources, dirty, onDraft]);
   const form = React.useRef(null),
-    first = React.useRef(null);
+    first = React.useRef(null),
+    localFeedbackRef = React.useRef(null),
+    commandFeedbackRef = React.useRef(null);
   const title = action === 'create' ? '本次报工' : action === 'supplement' ? '补齐本次报工' : '更正报工';
   const disabled = command.busy || command.phase === 'done' || changed || refreshing,
     editLocked = disabled || command.unconfirmed;
@@ -154,9 +156,6 @@ function FieldEditor({ task, record, action, basis, command, retained, refreshin
       : first.current;
     if (target) target.focus({ preventScroll: true });
   }, []);
-  React.useEffect(() => {
-    if (shownError) ResourceControls.focusFirstInvalid(form.current);
-  }, [shownError]);
   // 人员缺这台设备授权、技能又对得上时服务端拒绝并请用户二选一；选完是改了载荷的新提交（换新操作编号），
   // 「返回修改」只收起弹窗，标红的设备和人员留在表单上。
   const [choiceDismissed, setChoiceDismissed] = React.useState(null);
@@ -165,6 +164,17 @@ function FieldEditor({ task, record, action, basis, command, retained, refreshin
     command.error &&
     command.error.code === C.coverChoiceCode &&
     command.error !== choiceDismissed;
+  ResourceControls.useFormErrorReveal({
+    error,
+    scopeRef: form,
+    feedbackRef: localFeedbackRef,
+  });
+  ResourceControls.useFormErrorReveal({
+    error: command.error,
+    scopeRef: form,
+    feedbackRef: commandFeedbackRef,
+    active: !askCoverChoice,
+  });
   const submittedNext = React.useRef(false);
   function change(key, value, selectedMeta) {
     setDraft((current) => ({ ...current, [key]: value }));
@@ -298,8 +308,8 @@ function FieldEditor({ task, record, action, basis, command, retained, refreshin
         }}
         error={shownError}
       />
-      <ErrorBox error={error} excludePaths={mapped} />
-      <Feedback command={command} excludePaths={mapped} />
+      <ErrorBox ref={localFeedbackRef} error={error} excludePaths={mapped} />
+      <Feedback ref={commandFeedbackRef} command={command} excludePaths={mapped} />
       <div className="field-footer">
         <Button onClick={onClose} disabled={command.busy}>
           取消

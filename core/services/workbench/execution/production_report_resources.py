@@ -23,8 +23,8 @@ from data.repositories.operator_qualification_repo import OperatorQualificationR
 from data.repositories.workbench_report_validation_repo import WorkbenchReportValidationRepository
 
 _ACTUAL_PAIR = ("actual_machine_ref", "actual_operator_ref")
-# The fields an existing report keeps as evidence of its original actual resources and interval.
-_ACTUAL_EVIDENCE = _ACTUAL_PAIR + ("actual_start", "actual_end")
+# The fields an existing report keeps as evidence of its original actual resources and start.
+_ACTUAL_EVIDENCE = _ACTUAL_PAIR + ("actual_start",)
 MachineGrant = Tuple[str, str]
 
 
@@ -170,9 +170,9 @@ class ReportResourceValidator:
         passes by its authorization is remembered for the rest of the batch; a cover or a requested authorization is
         not, so a later row of the same pair without either is checked again. A cover is refused as stale once the
         operator holds the authorization, except on a cover report that keeps its own operator and machine."""
-        # An existing report is evidence for its original actual resources, interval and cover. Maintaining
-        # quantity/hours/remark must retain their permanent identities, but must not reapply today's capabilities,
-        # current active status, or permissions.
+        # An existing report is evidence for its original actual resources, start and cover. Completing or
+        # adjusting end/quantity/hours/remark must retain their permanent identities, but must not reapply
+        # today's capabilities, current active status, or permissions.
         if (
             previous is not None
             and temporary_cover == previous["temporary_cover"]

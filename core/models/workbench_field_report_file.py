@@ -3,7 +3,36 @@
 和其余 11 张表一样，列目录放在 models 里，字节层只管读写。
 """
 
+import hashlib
+import re
+import uuid
+
 from core.models.workbench_table_descriptor import SOURCE_DATABASE_ONLY, UPSERT_ONLY
+
+_TEMPLATE_REPORT_NO_RE = re.compile(r"^BG-T-([0-9a-f]{20})-([0-9a-f]{16})$", re.ASCII)
+
+
+def _template_report_tag(operation_ref: str, nonce: str) -> str:
+    return hashlib.blake2b(
+        f"aps-field-report-v1:{operation_ref}:{nonce}".encode("ascii"),
+        digest_size=8,
+    ).hexdigest()
+
+
+def allocate_template_report_no(operation_ref: str) -> str:
+    """为分次报工模板的预留新行生成绑定到工序永久编号的无状态预配报工单号（42 字符）。"""
+    nonce = uuid.uuid4().hex[:20]
+    return f"BG-T-{nonce}-{_template_report_tag(operation_ref, nonce)}"
+
+
+def is_valid_template_report_no(report_no: str, operation_ref: str) -> bool:
+    """校验预配报工单号是否格式完整且绑定到当前行的工序永久编号。"""
+    match = _TEMPLATE_REPORT_NO_RE.fullmatch(report_no)
+    if match is None:
+        return False
+    nonce, tag = match.group(1), match.group(2)
+    return tag == _template_report_tag(operation_ref, nonce)
+
 
 HEADERS = (
     "报工单号",
@@ -46,7 +75,7 @@ ROW_LIMIT = 5000
 #: 读取器和路由也从这里取，一个数只有一处定义。
 BYTE_LIMIT = 8 * 1024 * 1024
 _VALUE_HINTS = {
-    "report_no": "系统预填的报工单号，请原样保留",
+    "report_no": "系统预填的报工单号（模板预留新行已无状态绑定本工序，已有报工带原单号），请原样保留，不要清除、手填或复制到别行",
     "batch_id": "批次号，例如 B001",
     "operation_label": "工序，例如 10 车削",
     "completed_quantity": "本次完成数量，填数字；确实是零就填 0，没做就留空",
@@ -66,7 +95,7 @@ _READONLY_VALUE_HINTS = {
     "planned_operator_label": "模板和导出按正式计划带出的计划人员编号，仅供核对参考，导入时不看这一列",
 }
 _ERROR_HINTS = {
-    "report_no": "改动了预填的编号",
+    "report_no": "留空、手工编造、改写了预填单号、带了多余空格、填成日期格式，或同一份文件里出现重复单号",
     "batch_id": "留空，或者这个批次号在系统里找不到",
     "operation_label": "留空，或者这道工序在这个批次里找不到；重名分不清也会被拒绝",
     "completed_quantity": "不是数字、填了「是/否」，或者公式没有保存计算结果",
@@ -83,13 +112,16 @@ _ERROR_HINTS = {
 }
 _GENERAL_RULES = (
     "一次最多导入 " + str(ROW_LIMIT) + " 行；预检只看不保存。",
-    "新报工行里，本次完成数量、实际开工、本次完工、有效工时和备注都没填的算空白行，不导入；确实是零请填 0，"
-    "不要留空。模板在末尾「计划设备（只读）」「计划人员（只读）」列列出计划安排供参考，新报工行的「实际设备」「实际人员」默认留空，"
-    "请按现场实际核对填写；带已有报工单号的行带出已保存的实际设备、实际人员，可补齐空缺项。",
+    "未入库的模板预留新行里，本次完成数量、实际开工、本次完工、有效工时和备注都没填的算空白行，不导入；确实是零请填 0，"
+    "不要留空。模板会为每道未完工工序先带出待补齐原报工，再附带所选数量的预留新报工行，并在末尾「计划设备（只读）」"
+    "「计划人员（只读）」列列出计划安排供参考；预留新行的「实际设备」「实际人员」默认留空，请按现场实际核对填写；"
+    "带已有报工单号的行带出已保存的实际设备、实际人员，可补齐空缺项。",
     "只填备注的行要保留原报工单号，备注补到那条原报工上；新的报工至少要填本次完成数量、实际开工、本次完工或有效工时中的一项。",
-    "报工单号请保留；任务编号、工序范围、单件编号和工序永久编号由系统预填，不要改，也不用手抄。",
-    "导入按工序永久编号找这道工序在当前正式计划里的安排，不受页面筛选影响：重新排产后，用旧计划时下载的模板照样能导入，"
-    "新报工记到当前正式计划。",
+    "报工单号、任务编号、工序范围、单件编号和工序永久编号均由系统预填，必须原样保留，不要清除、改动或复制到别行；"
+    "同一份文件里同一报工单号只能出现一次。预留新行的报工单号无状态绑定本道工序，一次要为同一道工序填多条新报工时，"
+    "请在下载模板时调大「每道未完工工序预留新行数」（1 到 20 行）。",
+    "导入按工序永久编号找这道工序在当前正式计划里的安排，不受页面筛选影响：历史正式计划下不能新下载模板，"
+    "但重新排产后，用旧计划时下载的有效模板照样能导回，新报工记到当前正式计划。",
     "工序已不在当前正式计划里（批次撤出、工序删除或整批结案）时不能新增报工；已结案工序的原报工在 Excel 里只能按原报工单号补齐空备注——自制工序修改有效工时请到「现场记录」打开原单点「更正」，外协工序不填有效工时。",
     "工序范围是单件时，单件编号必须和预填值一致；共同工序的单件编号必须留空。",
     "实际设备和人员要按现场核对后填，不能拿计划里的当实际。",
@@ -100,7 +132,7 @@ _GENERAL_RULES = (
 )
 _SAMPLE_ROWS = (
     (
-        "R-0001",
+        "BG-00000001",
         "B001",
         "10 车削",
         "1",
@@ -115,7 +147,22 @@ _SAMPLE_ROWS = (
         "P-0001",
         "G-0001",
     ),
-    ("R-0002", "B001", "20 钻孔", "0", "", "", "", "", "", "当天未开工", "T-0002", "共同工序", "", "G-0002"),
+    (
+        "BG-T-00000000000000000001-" + _template_report_tag("G-0002", "00000000000000000001"),
+        "B001",
+        "20 钻孔",
+        "0",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "当天未开工",
+        "T-0002",
+        "共同工序",
+        "",
+        "G-0002",
+    ),
 )
 
 
@@ -125,8 +172,7 @@ def table_descriptor():
         {
             "key": field,
             "label": HEADERS[index],
-            # 一行至少要有一项实际数据，单看某一列都不是必填，所以这里不给必填标记。
-            "required": False,
+            "required": field == "report_no",
             "readonly": False,
             "value_hint": _VALUE_HINTS[field],
             "error_hint": _ERROR_HINTS[field],

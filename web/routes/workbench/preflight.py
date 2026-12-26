@@ -63,8 +63,7 @@ def _preflight_semantics(prepared: "PreparedPreflight"):
     blocker_signatures = frozenset(
         (item["code"], item.get("operation_ref"), item.get("batch_ref")) for item in prepared.blockers
     )
-    config_error_code = None if prepared.config_error is None else prepared.config_error.code.value
-    return semantics, blocker_signatures, config_error_code
+    return semantics, blocker_signatures
 
 
 def _work_scope(prepared: "PreparedPreflight") -> Optional[str]:
@@ -87,7 +86,7 @@ def _work_scope(prepared: "PreparedPreflight") -> Optional[str]:
 def issue_preflight_input_token(prepared: "PreparedPreflight", *, ttl_seconds=900):
     """签发私有排产检查续读令牌：把这次检查定型的排产输入、指纹、处置语义、阻断身份签名集合与排产工作范围一并绑定，另绑正式版本
     与在用底盘，续用时由 ``load_preflight_input`` 先于读表核对。"""
-    semantics, blocker_signatures, config_error_code = _preflight_semantics(prepared)
+    semantics, blocker_signatures = _preflight_semantics(prepared)
     work_scope = _work_scope(prepared)
     if work_scope is None:
         raise RuntimeError(
@@ -98,7 +97,6 @@ def issue_preflight_input_token(prepared: "PreparedPreflight", *, ttl_seconds=90
         "fingerprint": prepared.fingerprint,
         "disposition_semantics": semantics,
         "blocker_codes": blocker_signatures,
-        "config_error_code": config_error_code,
         "baseline_version": prepared.baseline_version,
         "chassis_batch_refs": prepared.chassis_batch_refs,
         "work_scope": work_scope,
@@ -137,7 +135,6 @@ def admit_preflight_input_token(input_ref: str) -> AdmittedPreflightInput:
         expires_at=expires_at,
         disposition_semantics=bound["disposition_semantics"],
         blocker_codes=bound["blocker_codes"],
-        config_error_code=bound["config_error_code"],
         baseline_version=bound["baseline_version"],
         chassis_batch_refs=bound["chassis_batch_refs"],
         work_scope=bound["work_scope"],
@@ -158,17 +155,16 @@ def load_preflight_input(conn, admitted: AdmittedPreflightInput, *, facts: "Live
 def evaluate_preflight_input(
     loaded: "LoadedPreflight", admitted: AdmittedPreflightInput, *, material_day: str, evaluated_at: datetime
 ) -> "PreparedPreflight":
-    """续用排产检查票的第二阶段，不开 SQLite 事务：在读完的事实上重做检查。指纹变了再比排产工作范围、处置语义、保持安排、
-    阻断身份与配置错误码：只有非工作改动（备注、展示名、排产偏好）免重检放行。"""
+    """续用排产检查票的第二阶段，不开 SQLite 事务：在读完的事实上重做检查。指纹变了再比排产工作范围、处置语义、保持安排
+    与阻断身份：只有非工作改动（备注、展示名、排产偏好）免重检放行。"""
     prepared = evaluate_preflight(loaded, material_day=material_day, evaluated_at=evaluated_at)
     if prepared.fingerprint == admitted.fingerprint:
         return prepared
-    semantics, blocker_signatures, config_error_code = _preflight_semantics(prepared)
+    semantics, blocker_signatures = _preflight_semantics(prepared)
     if (
         _work_scope(prepared) != admitted.work_scope
         or not same(semantics, admitted.disposition_semantics)
         or blocker_signatures != admitted.blocker_codes
-        or config_error_code != admitted.config_error_code
     ):
         raise WorkbenchCommandRejected("snapshot_stale", PREFLIGHT_CHANGED)
     return prepared

@@ -39,7 +39,6 @@ def _change_relations(repo, roots, machine_authorizations):
     scopes = {
         "groups": (("machine_id", roots["machine"]),),
         "operator_profiles": (("operator_id", roots["operator"]),),
-        "supplier_profiles": (("supplier_id", roots["supplier"]),),
         "policies": (("op_type_id", roots["op_type"]),),
         "skills": (("operator_id", roots["operator"]),),
         "machine_capabilities": (("machine_id", roots["machine"]),),
@@ -76,10 +75,7 @@ _EXPORT_RELATIONS = {
         ("skills", "operator_id"),
         ("authorizations", "operator_id"),
     ),
-    "supplier": (
-        ("supplier_profiles", "supplier_id"),
-        ("capabilities", "supplier_id"),
-    ),
+    "supplier": (("capabilities", "supplier_id"),),
 }
 
 
@@ -114,11 +110,7 @@ def capture_scoped_export_facts(
 _INDEX_RELATIONS = {
     "machine": (("groups", "machine_id"), ("machine_capabilities", "machine_id")),
     "operator": (("operator_profiles", "operator_id"), ("skills", "operator_id")),
-    "supplier": (("supplier_profiles", "supplier_id"), ("capabilities", "supplier_id")),
-}
-_PROFILE_KINDS = {
-    ("operator_profiles", "operator_id"): "operator",
-    ("supplier_profiles", "supplier_id"): "supplier",
+    "supplier": (("capabilities", "supplier_id"),),
 }
 
 
@@ -328,12 +320,13 @@ class ResourceTableFacts:
             return self.metrics.op_type_policies()
         if name in RESOURCE_KEYS and key == RESOURCE_KEYS[name]:
             return self.metrics.kind_records(name)
-        profile_kind = _PROFILE_KINDS.get((name, key))
-        if profile_kind is not None:
-            if profile_kind not in self.metrics.profiles:
-                self.metrics.load_facts([name])
-                self.metrics.profiles[profile_kind] = {row[key]: row for row in self.metrics.facts[name]}
-            return self.metrics.profiles[profile_kind]
+        if name == "operator_profiles" and key == "operator_id":
+            if "operator" not in self.metrics.profiles:
+                self.metrics.load_facts(["operator_profiles"])
+                self.metrics.profiles["operator"] = {
+                    row["operator_id"]: row for row in self.metrics.facts["operator_profiles"]
+                }
+            return self.metrics.profiles["operator"]
         lookup_key = (name, key)
         if lookup_key not in self._raw_maps:
             self.metrics.load_facts([name])

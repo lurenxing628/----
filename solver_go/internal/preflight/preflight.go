@@ -17,11 +17,7 @@ import (
 	"aps/solver_go/internal/wire"
 )
 
-const (
-	dayUs = 86_400_000_000
-	// probeDays 是统一日期预算：从排产起日起至多推算的自然日数，同宿主 MAX_CALENDAR_DATES。
-	probeDays = 3660
-)
+const dayUs = 86_400_000_000
 
 // Run 先由 model 准入资源、资质与日历，再核对本包名下的字段，最后按模式计算。准入不过时第三个返回值为 false，拒绝码与
 // 出错行下标在第二个返回值里。
@@ -44,10 +40,13 @@ func Run(req wire.PreflightRequest) (wire.PreflightResponse, wire.AdmissionRejec
 	return resp, wire.AdmissionRejection{}, true
 }
 
-// admit 核对 model 之外的约定：要算产能概览时排产止日不早于排产起日。
+// admit 核对 model 之外的约定：要算产能概览时排产止日须晚于排产起点且不超过统一日期预算末日次日零点。
 func admit(req *wire.PreflightRequest) (wire.AdmissionRejection, bool) {
-	if req.EvaluateCapacity && req.WindowEndExclUs <= midnight(calendar.DayOf(req.WindowStartUs)) {
-		return wire.AdmissionRejection{Code: wire.RejectInvalidWindow}, false
+	if req.EvaluateCapacity {
+		maxEndExcl := midnight(calendar.SearchEndDay(req.WindowStartUs) + 1)
+		if req.WindowEndExclUs <= req.WindowStartUs || req.WindowEndExclUs > maxEndExcl {
+			return wire.AdmissionRejection{Code: wire.RejectInvalidWindow}, false
+		}
 	}
 	return wire.AdmissionRejection{}, true
 }
@@ -150,21 +149,27 @@ func (f *frame) initialStates() []rowState {
 	return states
 }
 
-// evaluate 按包说明的顺序算完一帧排产检查。资源准入只在范围外占用已证时做；产能概览只在宿主要求时算。
+// evaluate 按包说明的顺序算完一帧排产检查：资源准入恒执行，固定前后道后整帧单次推进链路（用于待排前道赶不上固定后道
+// 阻断/暂停提醒，以及宿主要求时的有界名义产能概览）。
 func (f *frame) evaluate(env *model.PreflightEnv, req *wire.PreflightRequest, resp *wire.PreflightResponse) {
 	states := f.initialStates()
 	resp.SeedIssues = f.excludedSeeds(states, f.seedIssues(env))
-	if req.ResourceAdmission {
-		resp.AdmitIssues = f.admitResources(env, states)
-	}
+	resp.AdmitIssues = f.admitResources(env, states)
 	resp.ScanConflicts = f.scan(env, states)
-	fixed := f.precedence(states, resp, req.EvaluateCapacity)
+	fixed := f.precedence(states, resp)
 	resp.RowStates = make([]wire.PfRowStateRow, len(states))
 	for row, st := range states {
 		resp.RowStates[row] = wire.PfRowStateRow{Status: st.status, Held: st.held}
 	}
+	res := f.runChain(env, chainInput{
+		states:       states,
+		fixedFinish:  fixed.finish,
+		fixedRelease: fixed.release,
+		fixedSucc:    fixed.successor,
+	}, false, req.EvaluateCapacity)
+	f.reportDeadlineFailures(states, fixed, res.deadlines, resp)
 	if req.EvaluateCapacity {
-		f.capacity(env, states, fixed, resp)
+		f.capacity(env, res, resp)
 	}
 }
 
@@ -178,17 +183,6 @@ type instant struct {
 type day struct {
 	set bool
 	d   int32
-}
-
-// earlier 把可缺的时刻 o 并进可缺的最早时刻。
-func (x instant) earlier(o instant) instant {
-	if !x.set {
-		return o
-	}
-	if o.set {
-		x.us = min(x.us, o.us)
-	}
-	return x
 }
 
 // later 把 d 并进可缺的最晚日。

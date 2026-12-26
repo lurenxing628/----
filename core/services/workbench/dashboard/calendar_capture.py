@@ -39,7 +39,7 @@ from core.services.workbench.facts.resource_frames import (
     natural_day_count,
 )
 from core.services.workbench.facts.resource_intervals import OccupancyKey, resource_cohort, resource_identity_issues
-from core.services.workbench.facts.resource_pressure import pressure_from_index
+from core.services.workbench.facts.resource_pressure import pressure_from_window
 from core.services.workbench.facts.resource_projection import DayCalendar, ResourceTaskIndex
 from core.services.workbench.facts.resource_streaming import measure_streamed
 from core.services.workbench.plan.calendar_context import public_resource
@@ -69,8 +69,8 @@ def _state(states):
 
 
 def _keyed_pressure(index, resource, calendar):
-    """One resource's compact pressure facts (``pressure_from_index``) under its ``(kind, ref)``."""
-    return (resource["kind"], resource["ref"]), pressure_from_index(index, resource, calendar)
+    """One resource's compact pressure facts (``pressure_from_window``) under its ``(kind, ref)``."""
+    return (resource["kind"], resource["ref"]), pressure_from_window(index.window(resource, calendar))
 
 
 def _named(values, resource):

@@ -98,6 +98,10 @@ class SolveHost:
                 if self._closed:
                     raise KernelClosedError("aps-solver 求解宿主已关闭")
             body = wire_codec.encode_solve_request(request)
+            if len(body) > wire_codec.MAX_WIRE_BODY_BYTES:
+                raise KernelProtocolError(
+                    f"aps-solver 求解请求体长度超限：{len(body)} > {wire_codec.MAX_WIRE_BODY_BYTES}"
+                )
             stderr_path = stderr_log_path(_SOLVE_STDERR_LOG_NAME)
             child = launch_kernel(solver_binary_path(), stderr_path, creationflags=_SOLVE_CREATION_FLAGS)
             logger.info("aps-solver 求解进程已启动：run_ref=%s pid=%d", run_ref, child.popen.pid)
@@ -190,16 +194,14 @@ class SolveHost:
         while True:
             header = wire_codec.decode_response_header(read_exact(child.stdout, wire_codec.RESPONSE_HEADER_SIZE))
             kind = header.frame_kind
-            if (
-                header.command_id != wire_codec.CMD_SOLVE
-                or header.request_seq != _SOLVE_SEQ
-                or kind
-                not in (wire_codec.FRAME_OK, wire_codec.FRAME_ADMISSION_REJECTED, wire_codec.FRAME_SOLVE_PROGRESS)
-                or (kind == wire_codec.FRAME_SOLVE_PROGRESS and header.obs_len != 0)
-            ):
+            if header.command_id != wire_codec.CMD_SOLVE or header.request_seq != _SOLVE_SEQ:
                 raise KernelProtocolError(
                     f"aps-solver 的求解响应帧对不上：命令 {header.command_id}，序号 {header.request_seq}，"
                     f"帧类型 {kind}，观测体 {header.obs_len} 字节"
+                )
+            if header.det_len + header.obs_len > wire_codec.MAX_WIRE_BODY_BYTES:
+                raise KernelProtocolError(
+                    f"aps-solver 的求解响应体总长度超限：{header.det_len + header.obs_len} > {wire_codec.MAX_WIRE_BODY_BYTES}"
                 )
             det = read_exact(child.stdout, header.det_len)
             if kind == wire_codec.FRAME_SOLVE_PROGRESS:

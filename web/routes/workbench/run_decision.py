@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
-from io import BytesIO
 from typing import Any, Callable, Dict, Hashable, List, Mapping, Optional, Tuple
 
 from flask import current_app, g, send_file
@@ -13,7 +13,6 @@ from core.models.content import content_text
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_run_candidate import MAX_RESPONSE_BYTES, reference, reject
 from core.models.workbench_terms import DECISION_FILTER_FIELD_LABELS
-from core.services.workbench.decision_file_export import write_decision_xlsx
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.candidate_values import corrupt
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
@@ -59,7 +58,6 @@ from core.services.workbench.run.decision_session import (
 from core.services.workbench.run.decision_source import AdmittedDecisionQuery, admit_decision_query
 from core.services.workbench.run.decision_workspace import (
     ReferenceWorkspaceBase,
-    load_reference_workspace,
     load_reference_workspace_base,
     project_reference_workspace_from_base,
 )
@@ -712,22 +710,15 @@ def run_decision_reference_workspace(run_ref):
             {**known_decision_fields("run-decision-reference", run_ref, admitted_query), "batch_ref": batch_ref},
             None,
         )
-    if not is_terminal:
-        return _run_nonterminal_decision_read(
-            token=token,
-            binding=binding,
-            as_of_text=as_of_text,
-            load_fn=lambda binder: load_reference_workspace(
-                g.db,
-                run_ref,
-                bind_snapshot=binder,
-                admitted_query=admitted_query,
-                batch_ref=batch_ref,
-            ),
-        )
-
     assert admitted_query.selected_candidate_ref is not None
     selected_ref = admitted_query.selected_candidate_ref
+    if not is_terminal:
+        if probe_version is None:
+            reject("entity_not_found", "找不到这次排产，页面没有打开。请到「排产记录」重新选择。", 404)
+        if CandidateStore(g.db).candidate_run(selected_ref) != run_ref:
+            reject("invalid_input", "比较候选属于另一轮排产，请选择本次排产中的方案。", 422)
+        corrupt()
+
     cache = get_read_cache(current_app)
     ref_base_key = ("reference_workspace_base", probe_version, admitted_query.resource_view)
     cached_entry: Optional[_CachedReferenceWorkspaceBase] = cache.get_cached(ref_base_key)
@@ -1376,22 +1367,23 @@ def run_decision_export(run_ref):
             bind_snapshot=lambda scope, state: rebind_read_snapshot(scope, state, token, binding=binding),
             **values,
         )
-    download = (
-        write_decision_xlsx(write_run_decision_export, data, snapshot, section)
-        if fmt == "xlsx"
-        else write_run_decision_export(data, snapshot, fmt, section)
-    )
-    response = send_file(
-        BytesIO(download.content),
-        mimetype=download.mime_type,
-        as_attachment=True,
-        download_name=download.filename,
-        max_age=0,
-    )
-    response.headers["X-Workbench-Run-Ref"] = run_ref
-    response.headers["X-Workbench-Snapshot-Ref"] = snapshot["snapshot_ref"]
-    response.headers["X-Workbench-Row-Count"] = str(download.row_count)
-    return response
+    download = write_run_decision_export(data, snapshot, fmt, section)
+    try:
+        response = send_file(
+            download.stream,
+            mimetype=download.mime_type,
+            as_attachment=True,
+            download_name=download.filename,
+            max_age=0,
+        )
+        response.headers["X-Workbench-Run-Ref"] = run_ref
+        response.headers["X-Workbench-Snapshot-Ref"] = snapshot["snapshot_ref"]
+        response.headers["X-Workbench-Row-Count"] = str(download.row_count)
+        return response
+    except BaseException:
+        with suppress(OSError):
+            download.stream.close()
+        raise
 
 
 def register_run_decision_routes(bp):

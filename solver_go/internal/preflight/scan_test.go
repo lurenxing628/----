@@ -76,7 +76,6 @@ func TestScanWithoutHeldSeeds(t *testing.T) {
 // 冲突）；仍保留的自制种子照样与在制续占按活跃段对照。
 func TestScanTimelineMembership(t *testing.T) {
 	w := newWorld(wire.PreflightModeEvaluate, 2, 5)
-	w.req.ResourceAdmission = true
 	w.unproven(nil, []uint32{0})
 	rows := []int{w.op(), w.op(), w.op(), w.op(), w.op(), w.op(), w.op()}
 	// rows[0] 在制续占机台 0、人员 1，尾段 08:00–10:00；处置按工序主键升序，它排在其余处置之前。

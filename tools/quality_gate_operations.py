@@ -429,6 +429,36 @@ def reconcile_silent_entries(
     _raise_silent_drifts(drifts)
 
 
+def _raise_unregistered_startup_size_or_complexity(
+    startup_oversize_by_path: Dict[str, Dict[str, Any]],
+    registered_oversize_paths: Set[str],
+    startup_complexity_map: Dict[str, Dict[str, Any]],
+    registered_complexity_keys: Set[str],
+) -> None:
+    violations: List[str] = []
+    for path in sorted(startup_oversize_by_path.keys() - registered_oversize_paths):
+        current_value = startup_oversize_by_path[path]["current_value"]
+        violations.append(
+            f"[STARTUP-OVERSIZE] {path}｜事实：启动冻结域文件共 {current_value} 行，"
+            f"超过上限 {FILE_SIZE_LIMIT} 行且未登记在治理台账"
+            f"｜源头修法：按职责拆分模块将文件降到 {FILE_SIZE_LIMIT} 行及以下，"
+            "或将非启动辅助代码移出 web/bootstrap/"
+            "｜禁止修法：禁止未复核直接跑 scan-startup-baseline 吸收、手改台账 JSON，"
+            "或把超长逻辑原样搬进新包装壳掩盖问题"
+        )
+    for key in sorted(startup_complexity_map.keys() - registered_complexity_keys):
+        item = startup_complexity_map[key]
+        violations.append(
+            f"[STARTUP-COMPLEXITY] {item['path']}::{item['symbol']}｜事实：启动冻结域符号圈复杂度 "
+            f"{item['current_value']} 超过阈值 {COMPLEXITY_THRESHOLD} 且未登记在治理台账"
+            f"｜源头修法：按阶段拆解分支与职责，将圈复杂度降到 {COMPLEXITY_THRESHOLD} 及以下"
+            "｜禁止修法：禁止未复核直接跑 scan-startup-baseline 吸收、手改台账 JSON，"
+            "或把分支原样搬进新 helper/兜底壳掩盖复杂度"
+        )
+    if violations:
+        raise QualityGateError("\n".join(violations))
+
+
 def validate_ledger_against_current_scan(repo_root: str, ledger: Dict[str, Any]) -> Dict[str, Any]:
     """把已准入台账与当前扫描逐条对账；静默回退与超长/复杂度都对齐后才校验启动链样本。
 
@@ -442,6 +472,21 @@ def validate_ledger_against_current_scan(repo_root: str, ledger: Dict[str, Any])
     reconcile_silent_entries(silent_scan, silent_entries)
 
     oversize_entries = ledger["oversize_allowlist"]
+    complexity_entries = ledger["complexity_allowlist"]
+
+    startup_paths = collect_startup_scope_files(repo_root)
+    startup_path_set = set(startup_paths)
+    startup_scan = _cached_architecture_aggregate(repo_root, startup_paths, ("complexity",))
+    startup_oversize_by_path = {item["path"]: item for item in startup_scan["oversize_entries"]}
+    startup_complexity_map = startup_scan["complexity_map"]
+
+    _raise_unregistered_startup_size_or_complexity(
+        startup_oversize_by_path,
+        {oversize_entry_key(entry) for entry in oversize_entries},
+        startup_complexity_map,
+        {complexity_entry_key(entry) for entry in complexity_entries},
+    )
+
     line_counts = _cached_file_line_counts(repo_root, [entry["path"] for entry in oversize_entries])
     for entry in oversize_entries:
         current_value = line_counts[entry["path"]]
@@ -449,8 +494,13 @@ def validate_ledger_against_current_scan(repo_root: str, ledger: Dict[str, Any])
             _reject_fixed_entry(entry, "超长文件")
         if current_value != entry["current_value"]:
             raise QualityGateError(f"oversize 条目 current_value 与当前扫描不一致：{entry['id']}")
-    complexity_entries = ledger["complexity_allowlist"]
-    complexity_scan = _cached_complexity_scan_map(repo_root, [entry["path"] for entry in complexity_entries])
+
+    non_startup_complexity_paths = [
+        entry["path"] for entry in complexity_entries if entry["path"] not in startup_path_set
+    ]
+    complexity_scan = dict(startup_complexity_map)
+    if non_startup_complexity_paths:
+        complexity_scan.update(_cached_complexity_scan_map(repo_root, non_startup_complexity_paths))
     for entry in complexity_entries:
         key = complexity_entry_key(entry)
         if key not in complexity_scan:

@@ -309,7 +309,6 @@ func (m refModel) project(s Subject, lo, hi int64) Projection {
 			}
 			var pieces []Piece
 			var downtimes []Span
-			var base Capacity
 			cuts := m.cuts(s, cur, next)
 			for i := 0; i+1 < len(cuts); i++ {
 				a, b := cuts[i], cuts[i+1]
@@ -327,7 +326,6 @@ func (m refModel) project(s Subject, lo, hi int64) Projection {
 				}
 				piece := Piece{StartUs: a, EndUs: b, PolicyDay: pd, EffBp: p.eff, AllowNormal: p.normal, AllowUrgent: p.urgent,
 					Provenance: p.provenance}
-				refAdd(&base, piece)
 				if !down {
 					pieces = refAppend(pieces, piece)
 				}
@@ -336,7 +334,6 @@ func (m refModel) project(s Subject, lo, hi int64) Projection {
 			for _, p := range pieces {
 				refAdd(&kept, p)
 			}
-			nd.DowntimeAvailableUs = base.AvailableUs - kept.AvailableUs
 			nd.DowntimeCount = uint32(len(downtimes))
 			out.Downtimes = append(out.Downtimes, downtimes...)
 			if state == wire.CalResourceActive {

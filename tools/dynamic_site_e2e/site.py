@@ -2,21 +2,18 @@
 
 import sys
 import time
-import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, Iterator, Mapping, Optional, Tuple
-from urllib.error import HTTPError
+from typing import Any, Dict, Iterator, Optional
 
 from tools.wufenchang_demo.builder import serve_database
-from web.bootstrap.launcher_network import urlopen_local
 from web.bootstrap.launcher_paths import current_runtime_owner
 from web.bootstrap.launcher_runtime_lock import acquire_runtime_lock, release_runtime_lock
-from web.bootstrap.sample_constraint_checks import require
-from web.bootstrap.sample_http import SampleAPIError, SampleClient
 from web.bootstrap.workbench_run_runtime import install_workbench_run_runtime
 from web.runtime_host import install_wall_clock
+from web.sample_suite.sample_constraint_checks import require
+from web.sample_suite.sample_http import SampleClient
 
 _RUNTIME_STOP_SECONDS = 60
 _RUNTIME_EXTENSION = "workbench_run_runtime"
@@ -78,22 +75,3 @@ def served_site(database: Path, work_dir: Path, clock: FactoryClock) -> Iterator
                     released = release_runtime_lock(scope, expected_payload=lock)
                     if not released and primary_exc is None:
                         raise RuntimeError(f"排产运行锁释放失败：{scope}")
-
-
-def request_key(client: SampleClient) -> str:
-    """A fresh idempotency key for one command this probe submits."""
-    return client.request_prefix + uuid.uuid4().hex
-
-
-def download_with_headers(client: SampleClient, path: str) -> Tuple[bytes, Mapping[str, str]]:
-    """The bytes and response headers of one file download through public route ``path``."""
-    client.request_count += 1
-    try:
-        response = urlopen_local(client.base_url + path, timeout=client.timeout)
-    except HTTPError as exc:
-        raise SampleAPIError(path, exc.code, exc.read().decode("utf-8")) from exc
-    with response:
-        content = response.read()
-        headers = {k.lower(): v for k, v in response.headers.items()}
-        require(response.getcode() == 200, f"文件下载没有成功：{path} 返回 {response.getcode()}")
-    return content, headers

@@ -1,15 +1,15 @@
-import React from './shared/runtime/react.js';
 import A from './ProcessActionContract.js';
 import APSProcessAPI from './ProcessAPI.js';
+import { Button, CommandAction, ErrorBox, Issues, Modal, useFormErrorReveal } from './ResourceControls.jsx';
+import { Feedback } from './ResourceForms.jsx';
 import APSResourceAPI from './resource-api.js';
 import C from './resource-contract.js';
-import { useQuery, useSnapshotTicket } from './shared/session/query.js';
+import React from './shared/runtime/react.js';
 import { usePublishedPreview } from './shared/session/preview-session.js';
+import { useQuery, useSnapshotTicket } from './shared/session/query.js';
 import { useWriteExpiry } from './shared/session/write-basis.js';
-import { Button, CommandAction, Modal, ErrorBox, Issues } from './ResourceControls.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchGuards from './WorkbenchGuards.js';
-import { Feedback } from './ResourceForms.jsx';
 
 const RESULT_LABELS = { update: '改派', unchanged: '不改派', rejected: '不能提交' };
 const RESULT_TONES = { update: 'ok', unchanged: 'warn', rejected: 'danger' };
@@ -188,6 +188,9 @@ function ProcessSupplierReassignDialog({ request, command, onClose, onCommitted 
     [toRef, setToRef] = React.useState('');
   const [error, setError] = React.useState(null);
   const notified = React.useRef(null);
+  const bodyRef = React.useRef(null),
+    topErrorRef = React.useRef(null),
+    commandFeedbackRef = React.useRef(null);
   const guardId = 'process-reassign-' + React.useId();
   const suppliersQuery = useQuery(loadAllSuppliers, []);
   const suppliers = suppliersQuery.result || [];
@@ -203,6 +206,8 @@ function ProcessSupplierReassignDialog({ request, command, onClose, onCommitted 
     APSProcessAPI.refreshPartSnapshot(request, signal),
   );
 
+  useFormErrorReveal({ error: [error, preview.error], scopeRef: bodyRef, feedbackRef: topErrorRef });
+  useFormErrorReveal({ error: command.error, scopeRef: bodyRef, feedbackRef: commandFeedbackRef });
   const done = command.phase === 'done';
   const saved = done ? command.result.data : null;
   const result = preview.value,
@@ -342,7 +347,7 @@ function ProcessSupplierReassignDialog({ request, command, onClose, onCommitted 
           </>
         }
       >
-        <div className="modal-b scroll rm-body">
+        <div className="modal-b scroll rm-body" ref={bodyRef}>
           <p>
             本次选中 {request.refs.length}{' '}
             个零件（含其他页已选）。只改派挂原供应商的活跃外协工序与合并外协组；新供应商不承接的工种不改派并逐项列出，逐序工序保持原周期，已有批次不受影响。
@@ -397,11 +402,15 @@ function ProcessSupplierReassignDialog({ request, command, onClose, onCommitted 
             </Button>
           )}
           {preview.loading && <p role="status">正在预检批量改派范围…</p>}
-          <ErrorBox error={error} />
-          <ErrorBox error={preview.error} />
+          <div ref={topErrorRef}>
+            <ErrorBox error={error} />
+            <ErrorBox error={preview.error} />
+          </div>
           <Issues issues={(result && result.warnings) || []} />
           {data && <ReassignPreview key={data.preview_ref} data={data} />}
-          <Feedback command={command} />
+          <div ref={commandFeedbackRef}>
+            <Feedback command={command} />
+          </div>
           {done && (
             <p role="status">
               已改派 {saved.updated_part_count} 个零件、{saved.updated_operation_count} 道工序

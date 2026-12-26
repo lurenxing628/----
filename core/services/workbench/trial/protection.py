@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 from datetime import datetime
-from typing import Any, Dict, FrozenSet, List, Mapping, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 from core.models.enums import RetentionReason
 from core.models.workbench_preflight import HoldWindowSpec, default_hold_window, window_label, window_text
@@ -60,7 +60,7 @@ def settle_row_identities(rows, origin, live_work) -> SettledRowIdentities:
     )
 
 
-def prepare_frozen_arrangements(active_rows, live, *, hold: HoldWindowSpec) -> RetainedArrangements:
+def prepare_frozen_arrangements(active_rows, live, live_work, *, hold: HoldWindowSpec) -> RetainedArrangements:
     """试调核对与采用共用的保留安排：钉死批次读当前正式计划在用底盘（实时硬约束），不重排时段原预约锚定
     建稿准入正式版（``TrialOrigin.window_basis``，换版重读不丢黄灯提示）。
 
@@ -88,7 +88,7 @@ def prepare_frozen_arrangements(active_rows, live, *, hold: HoldWindowSpec) -> R
         window_basis = live["origin"].window_basis
         if window_basis is None and not pinned_batch_ids:
             return RetainedArrangements(freeze=NOT_HELD)
-    operations = _retained_operations(active_rows, live)
+    operations = _retained_operations(active_rows, live, live_work)
     closed_out_batches = live["official_scope"].closed_out_batch_ids
     closed_out_op_ids = frozenset(op.id for op in operations if op.batch_id in closed_out_batches)
     if hold_bounds is not None and window_basis is not None:
@@ -117,14 +117,20 @@ def archive_freeze_policy(held: RetainedArrangements) -> Dict[str, Any]:
     return {"hold_window": window_text(held.freeze.hold_window)}
 
 
-def _retained_operations(active_rows, live):
-    """试调有效行（``settle_row_identities``：永久身份仍是同一捕获的活工序）的现场工序，按主键升序直接取同一捕获的
-    行，交 ``retained_from_plan_rows`` 统一扣减结案/已报工并物化保留种子。"""
+def _retained_operations(active_rows, live, live_work):
+    """试调有效行与仍有效参与的无槽成员（``settle_row_identities`` / ``live_work.live_identity``，与
+    ``topology.unarranged_started_successors`` 同口径）的现场工序，按主键升序直接取同一捕获的行，交
+    ``retained_from_plan_rows`` 统一扣减结案/已报工并物化保留种子。"""
+    origin = live["origin"]
     ops = live["capture"].index("BatchOperations", "id")
-    return [
-        stored_batch_operation(ops[op_id])
-        for op_id in sorted(row["original"]["operation"]["id"] for row in active_rows)
-    ]
+    op_ids = {row["original"]["operation"]["id"] for row in active_rows}
+    for op_ref, member in origin.unarranged.items():
+        if op_ref not in origin.participating_refs:
+            continue
+        op_id = member["operation"]["id"]
+        if live_work.live_identity(op_id, op_ref):
+            op_ids.add(op_id)
+    return [stored_batch_operation(ops[op_id]) for op_id in sorted(op_ids)]
 
 
 def pinned_issue(row, seed, *, changed):
@@ -148,19 +154,64 @@ def keeps_frozen(row, seed, span):
     )
 
 
+def _released_closure(
+    released_op_ids: FrozenSet[int],
+    origin,
+    predecessors: Mapping[int, Sequence[str]],
+    group_keys: Mapping[str, Optional[Tuple[Any, Any, Any]]],
+) -> Set[str]:
+    """以 ``released_op_ids`` 为起点，沿批内后继及同 ``(batch_id, group_ref, piece_id)`` 非空合并外协组兄弟
+    双向 + 下游拓扑传播（允许穿过非冻结中间节点），返回所有应一并释放的工序永久编号集合。"""
+    refs_by_op_id = origin.refs_by_op_id
+    successors: Dict[str, List[str]] = {}
+    for succ_op_id, pred_refs in predecessors.items():
+        succ_ref = refs_by_op_id[succ_op_id]
+        for pred_ref in pred_refs:
+            successors.setdefault(pred_ref, []).append(succ_ref)
+    group_members: Dict[Tuple[Any, Any, Any], List[str]] = {}
+    for op_ref, group_key in group_keys.items():
+        if group_key is not None:
+            group_members.setdefault(group_key, []).append(op_ref)
+    released_refs = {refs_by_op_id[op_id] for op_id in released_op_ids}
+    stack = list(released_refs)
+    while stack:
+        current = stack.pop()
+        for nxt in successors.get(current, ()):
+            if nxt not in released_refs:
+                released_refs.add(nxt)
+                stack.append(nxt)
+        group_key = group_keys[current]
+        if group_key is not None:
+            for sibling in group_members[group_key]:
+                if sibling not in released_refs:
+                    released_refs.add(sibling)
+                    stack.append(sibling)
+    return released_refs
+
+
 def kept_hold_arrangements(
     held: RetainedArrangements,
     frozen: Mapping[int, Mapping[str, Any]],
     active_rows,
-    participating_refs,
+    origin,
     intervals,
-) -> RetainedArrangements:
-    """Trim ``held.freeze`` to the hold-window seeds still participating, still ``PLANNED`` on the current side, and
-    still matching their frozen arrangement, while keeping ``held.pinned_*`` intact. Always returns a
-    ``RetainedArrangements`` (even when emptied) so adoption never recomputes the original hold window."""
+    *,
+    get_predecessors: Callable[[], Mapping[int, Sequence[str]]],
+    group_keys: Mapping[str, Optional[Tuple[Any, Any, Any]]],
+) -> Tuple[RetainedArrangements, FrozenSet[int]]:
+    """返回 ``(kept_held, matched_op_ids)``，将行级黄灯提示与归档/采用冻结集合分离：
+
+    - ``matched_op_ids`` 是仍参与、当前侧仍为 ``PLANNED`` 且逐行原位匹配原冻结安排的工序集合，专供
+      ``hold_window_override`` 判断（前道改期但后道自身原位未动时，不给未动后道误亮假黄灯）；
+    - ``kept_held`` 以 ``原冻结集合 - matched_op_ids`` 为起点，沿批内后继及同非空合并外协组兄弟双向 + 下游
+      拓扑传播（可穿过非冻结中间节点），收缩归档与采用使用的 ``freeze.frozen_op_ids`` / ``seed_results``，
+      完整保留 ``held.pinned_*`` 与 ``hold_window`` 策略。Always returns a ``RetainedArrangements`` (even when
+      emptied) so adoption never recomputes the original hold window.
+    """
     if not frozen:
-        return held
-    kept_op_ids = frozenset(
+        return held, frozenset()
+    participating_refs = origin.participating_refs
+    matched_op_ids = frozenset(
         row["original"]["operation"]["id"]
         for row in active_rows
         if row["operation_ref"] in participating_refs
@@ -173,14 +224,18 @@ def kept_hold_arrangements(
         )
     )
     freeze = held.freeze
-    if kept_op_ids == freeze.frozen_op_ids:
-        return held
+    released_op_ids = freeze.frozen_op_ids - matched_op_ids
+    if not released_op_ids:
+        return held, matched_op_ids
+    released_refs = _released_closure(released_op_ids, origin, get_predecessors(), group_keys)
+    refs_by_op_id = origin.refs_by_op_id
+    kept_op_ids = frozenset(op_id for op_id in matched_op_ids if refs_by_op_id[op_id] not in released_refs)
     kept_freeze = replace(
         freeze,
         frozen_op_ids=kept_op_ids,
         seed_results=tuple(seed for seed in freeze.seed_results if seed["op_id"] in kept_op_ids),
     )
-    return replace(held, freeze=kept_freeze)
+    return replace(held, freeze=kept_freeze), matched_op_ids
 
 
 def hold_window_override(
@@ -191,7 +246,8 @@ def hold_window_override(
     kept: bool,
     span: Tuple[datetime, datetime],
 ):
-    """Warning when an editable row differs from a hold-window seed or is moved into this trial's hold window."""
+    """Warning when an editable row differs from its own hold-window seed (``kept`` is its per-row in-place match,
+    never upstream/sibling topological release) or is moved into this trial's hold window."""
     if window is None:
         return None
     unchanged = same_arrangement(row["current"], row["original"]["arrangement"])

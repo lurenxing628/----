@@ -33,6 +33,7 @@ from core.infrastructure.wire_codec import (
     ADJUST_CALENDAR_UNPROVEN,
     ADJUST_POINT_CALENDAR_CONFLICT,
     CASCADE_BLOCK_CALENDAR_UNPROVEN,
+    CASCADE_BLOCK_ROW_STARTED,
     CASCADE_BLOCK_UNARRANGED_STARTED,
     DUR_SUBJECT_EXTERNAL,
     DUR_SUBJECT_GLOBAL,
@@ -414,14 +415,15 @@ class _Cascade:
 
     def _reject(self, kind: int, idx: int) -> NoReturn:
         """A blocked unarranged member by its operation; any other block by its row: a calendar that cannot place the
-        row, else the row's own admission rejection (its protection, which also blocks a started member pushed past its
-        first actual start)."""
+        row, a started row pushed past its first actual start, else the row's own admission rejection."""
         if kind == CASCADE_BLOCK_UNARRANGED_STARTED:
             node = self.started[self.op_refs[idx]]
             _reject_cascade(node.batch_id, node.piece_id, node.seq, node.op_type_name, "已实际开工")
         row, admission = self.rows[idx], self.admissions[idx]
         if kind == CASCADE_BLOCK_CALENDAR_UNPROVEN:
             message = str(_adjustment_rejection(cast(Adjustment, admission), ADJUST_CALENDAR_UNPROVEN))
+        elif kind == CASCADE_BLOCK_ROW_STARTED:
+            message = "已实际开工"
         else:
             message = cast(str, admission)
         original = row["original"]

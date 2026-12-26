@@ -10,9 +10,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import pytest
 
-from core.models.content import content_text
 from core.models.enums import DeferredOperationReason
-from core.models.workbench_command import WorkbenchCommandOutcome
 from core.models.workbench_execution import ExecutionProjection
 from core.services.execution.ledger_reader import (
     ExecutionLedgerReader,
@@ -36,7 +34,6 @@ from data.repositories.schedule_version_archive_repo import (
     encode_frozen_segments,
     encode_version_batches,
 )
-from data.repositories.workbench_command_repo import WorkbenchCommandRepository
 from data.repositories.workbench_plan_identity_repo import WorkbenchPlanIdentityRepository
 from data.repositories.workbench_template_lineage_repo import WorkbenchTemplateLineageRepository
 from tests._support.schema_template import clone_schema_db
@@ -58,14 +55,16 @@ SEED_ROWS = {
         status="active",
         max_concurrent_machines=1,
         remark="operator-note",
-        team_id="T1",
     ),
-    "Machines": dict(
-        machine_id="M1", name="lathe", category="precision", status="maintain", remark="machine-note", team_id="T1"
-    ),
+    "Machines": dict(machine_id="M1", name="lathe", category="precision", status="maintain", remark="machine-note"),
     "MachineOpTypes": dict(machine_id="M1", op_type_id="OT1"),
     "Suppliers": dict(
-        supplier_id="S1", name="supplier", default_ext_us=280_800_000_000, status="inactive", remark="supplier-note"
+        supplier_id="S1",
+        name="supplier",
+        default_ext_us=280_800_000_000,
+        status="inactive",
+        inactive_reason="disabled",
+        remark="supplier-note",
     ),
     "Parts": dict(
         part_no="P1",
@@ -142,8 +141,8 @@ RELATION_ROWS = {
         supplier_id="S1",
         ext_us=108_000_000_000,
         ext_group_id="EG1",
-        setup_us=1_800_000_000,
-        unit_us=450_000_000,
+        setup_us=None,
+        unit_us=None,
         status="active",
         source_confirmed_at=None,
         hours_confirmed_at=None,
@@ -176,9 +175,9 @@ RELATION_ROWS = {
     ),
     "MachineDowntimes": dict(
         id=61,
+        downtime_ref="6" * 48,
+        revision=1,
         machine_id="M1",
-        scope_type="category",
-        scope_value="precision",
         start_time="2026-09-12 22:00:00",
         end_time="2026-09-13 07:00:00",
         start_us=datetime_to_us(datetime(2026, 9, 12, 22)),
@@ -701,6 +700,16 @@ def insert_schedule_rows(
             )
             else None
         )
+        cont_ref = (
+            tl.open_segment.report.report_ref
+            if (
+                src == "internal"
+                and bkind == "planned"
+                and rreason == "wip_continuation"
+                and tl.open_segment is not None
+            )
+            else None
+        )
         first_act = (
             datetime_to_us(tl.first_actual_start)
             if src == "internal" and bkind != "execution_seed" and tl.first_actual_start is not None
@@ -748,6 +757,7 @@ def insert_schedule_rows(
                 sel_r[0].report.report_ref if sel_r else None,
                 sel_r[-1].report.report_ref if sel_r else None,
                 pause,
+                cont_ref,
                 first_act,
             )
         )
@@ -758,9 +768,9 @@ def insert_schedule_rows(
             batch_id, batch_priority, piece_id, seq, op_type_name, op_type_ref, op_type_label, source, setup_us, unit_us,
             quantity, remaining_quantity, batch_quantity, quantity_basis, quantity_reason, machine_id, machine_ref, machine_label,
             operator_id, operator_ref, operator_label, supplier_id, supplier_ref, supplier_label, retention_reason, basis_kind,
-            entry_report_ref, exit_report_ref, pause_ref, first_actual_start_us
+            entry_report_ref, exit_report_ref, pause_ref, continuation_report_ref, first_actual_start_us
         ) VALUES ("""
-        + ",".join("?" for _ in range(41))
+        + ",".join("?" for _ in range(42))
         + ")",
         params,
     )
@@ -853,7 +863,7 @@ def official_plan_ref(conn, version):
     return conn.execute("SELECT plan_ref FROM ScheduleHistory WHERE version=?", (version,)).fetchone()[0]
 
 
-def publish_official_plan(conn, version, rows, *, adopted_at=LEDGER_START, deferred_op_ids=()):
+def publish_official_plan(conn, version, rows, *, adopted_at=LEDGER_START, deferred_op_ids=(), hold_window=None):
     cand_ref, run_ref = format(0xC0000000 + version, "048x"), format(0xA0000000 + version, "048x")
     req_key = "fixture-plan-adopt-" + format(version, "04d")
     prev = conn.execute("SELECT max(version) FROM ScheduleHistory WHERE version<?", (version,)).fetchone()[0]
@@ -862,7 +872,16 @@ def publish_official_plan(conn, version, rows, *, adopted_at=LEDGER_START, defer
         conn.execute("SELECT COUNT(*) FROM Schedule WHERE version=?", (prev,)).fetchone()[0] if prev is not None else 0
     )
     times = [r[k] for r in rows for k in ("start_time", "end_time")]
-    conn.execute("INSERT INTO ScheduleVersionSeq(version) VALUES (?)", (version,))
+    material_policy: Dict[str, Any] = {
+        "ready_check": True,
+        "material_strategy": "strict",
+        "start_date": min(times)[:10],
+        "end_date": max(times)[:10],
+    }
+    if hold_window is not None:
+        material_policy["start_date"] = min(material_policy["start_date"], hold_window["start"][:10])
+        material_policy["end_date"] = max(material_policy["end_date"], hold_window["end"][:10])
+        material_policy["hold_window"] = hold_window
     plan_ref = ensure_history_head(
         conn,
         version,
@@ -882,34 +901,10 @@ def publish_official_plan(conn, version, rows, *, adopted_at=LEDGER_START, defer
         baseline_kind="admission_official",
         baseline_captured_at=adopted_at,
         baseline_captured_task_count=b_cnt,
-        material_policy={
-            "ready_check": True,
-            "material_strategy": "strict",
-            "start_date": min(times)[:10],
-            "end_date": max(times)[:10],
-        },
+        material_policy=material_policy,
         deferred_op_ids=deferred_op_ids,
     )
     insert_schedule_rows(conn, version, rows)
-    official = {
-        "plan_ref": plan_ref,
-        "version": version,
-        "kind": "official",
-        "is_current_official": True,
-        "baseline_ref": b_ref,
-        "source_run_ref": run_ref,
-    }
-    WorkbenchCommandRepository(conn).insert(
-        request_key=req_key,
-        receipt_ref=format(0xB0000000 + version, "032x"),
-        action="scheduling.candidate.adopt",
-        context_ref=cand_ref,
-        input_json=content_text(PLAN_INTENT, json_input=True),
-        outcome=WorkbenchCommandOutcome(
-            "committed",
-            {"candidate_ref": cand_ref, "run_ref": run_ref, "official_plan": official, "row_count": len(rows)},
-        ),
-    )
     return plan_ref
 
 
@@ -926,11 +921,12 @@ class LedgerCase:
             (code, batch, seq, piece),
         ).lastrowid
 
-    def plan(self, version, ids, *, start=LEDGER_START, end=LEDGER_END):
+    def plan(self, version, ids, *, start=LEDGER_START, end=LEDGER_END, hold_window=None):
         publish_official_plan(
             self.conn,
             version,
             [{"op_id": i, "machine_id": "M1", "operator_id": "O1", "start_time": start, "end_time": end} for i in ids],
+            hold_window=hold_window,
         )
         self.conn.commit()
 

@@ -30,7 +30,7 @@ from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchComm
 from core.models.workbench_operator_calendar import normalize_operator_calendar_input
 from data.repositories.workbench_calendar_query_repo import WorkbenchCalendarQueryRepository
 
-from .calendar_admin import CalendarAdmin, CalendarNormalizationContext, read_holiday_efficiency_value
+from .calendar_admin import CalendarAdmin
 from .calendar_defaults import WorkbenchCalendarDefaultsService
 from .calendar_reading import is_working_row
 
@@ -55,9 +55,6 @@ class WorkbenchOperatorCalendarService:
         self._periods = PeriodFactsCache()
         self._query = WorkbenchCalendarQueryRepository(conn, logger=logger)
 
-    def _normalization_context(self) -> CalendarNormalizationContext:
-        return CalendarNormalizationContext(read_holiday_efficiency_value(self.conn, self.logger))
-
     @staticmethod
     def normalize(action: str, payload: Any) -> Dict[str, Any]:
         return normalize_operator_calendar_input(action, payload)
@@ -74,9 +71,7 @@ class WorkbenchOperatorCalendarService:
     @staticmethod
     def states_from_rows(calendar_rows, identities) -> Dict[str, Dict[str, Any]]:
         """单人读取和文件批读共用同一条日期、永久编号与历史状态规则。"""
-        rows: Dict[str, Dict[str, Any]] = {}
-        for row in calendar_rows:
-            rows[date_key(row["date"])] = row
+        rows: Dict[str, Dict[str, Any]] = {row["date"]: row for row in calendar_rows}
         histories: Dict[str, List[Dict[str, Any]]] = {}
         for identity in identities:
             day = date_key(identity["entity_key"].split(":", 1)[1])
@@ -209,7 +204,6 @@ class WorkbenchOperatorCalendarService:
         fields: Dict[str, Any],
         before: Dict[str, Any],
         *,
-        context: CalendarNormalizationContext,
         periods: PeriodFactsCache,
     ) -> OperatorCalendar:
         """以这一天的原行为基底再打补丁，没给的项保持原样，并复用和登记 ``periods`` 时段缓存。
@@ -222,7 +216,7 @@ class WorkbenchOperatorCalendarService:
             periods.register(facts)
         elif before["row"] is not None:
             periods.get(payload["periods_json"])
-        return self._admin.build_operator_calendar_from_payload(payload, context=context)
+        return self._admin.build_operator_calendar_from_payload(payload)
 
     # ---------- 写 ----------
 
@@ -236,14 +230,13 @@ class WorkbenchOperatorCalendarService:
         ``action`` 是路由注册的单日动作（upsert/delete），入参已经 ``normalize()`` 准入。"""
         if action != "upsert":
             return self._write(before, None)
-        context = self._normalization_context()
         try:
             row_payload, facts = self._prepare_operator_payload(
                 calendar_domain_fields(normalized_input["fields"]), before
             )
             if facts is None and before["row"] is not None:
                 decode_period_facts(row_payload["periods_json"])
-            after = self._admin.build_operator_calendar_from_payload(row_payload, context=context)
+            after = self._admin.build_operator_calendar_from_payload(row_payload)
         except ValidationError as exc:
             # 表单入口：领域规则报的中立字段名在这里映射成界面路径。
             raise form_field_error(exc) from exc
@@ -288,8 +281,7 @@ class WorkbenchOperatorCalendarService:
 
         ``request`` 是路由边界 ``normalize("range", ...)`` 交出的范围操作。按「应用到」展开日期（``calendar_range_dates``）：
         设置覆盖每一个选中日期，含还没有个人行的日子，每天以原行为基底套同一份已准入字段，与单日保存同一构造；
-        清除只取其中已有个人行的日子，写入后为 None。逐日事实是原始状态加写入后的行：新增的休息日效率取当时的
-        假期默认效率，默认效率变了，写入后的行跟着变，写票随之作废。"""
+        清除只取其中已有个人行的日子，写入后为 None。逐日事实是原始状态加写入后的行。"""
         self._require_read_transaction()
         states = self.range_states(request["start_date"], request["end_date"])
         dates = calendar_range_dates(request)
@@ -304,12 +296,11 @@ class WorkbenchOperatorCalendarService:
             ]
         else:
             patch = calendar_domain_fields(request["fields"])
-            context = self._normalization_context()
             changes = []
             for day in dates:
                 before = self._identified(self._raw_day(day, states))
                 payload, _facts = self._prepare_operator_payload(patch, before)
-                changes.append((before, self._admin.build_operator_calendar_from_payload(payload, context=context)))
+                changes.append((before, self._admin.build_operator_calendar_from_payload(payload)))
         facts = [{**before, "after": None if after is None else after.to_dict()} for before, after in changes]
         return changes, facts
 

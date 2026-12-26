@@ -5,6 +5,7 @@ core.services.workbench.outsourcing.source; this module only returns what is sto
 """
 
 import json
+from typing import Any, Dict, FrozenSet, List, Sequence, Set
 
 from core.models.workbench_outsourcing import MEMBER_KEYS, OPERATION_REVISION_KEYS
 
@@ -60,15 +61,40 @@ _TARGET_SEARCH_JOINS = (
 
 _TARGET_SEARCH_PREDICATE = (
     "AND ("
-    "instr(lower(o.op_code),lower(?))>0 OR "
-    "instr(lower(o.op_type_name),lower(?))>0 OR "
-    "instr(lower(o.batch_id),lower(?))>0 OR "
-    "instr(lower(batch.part_no),lower(?))>0 OR "
-    "instr(lower(COALESCE(part.part_name,'')),lower(?))>0 OR "
-    "instr(lower(COALESCE(o.supplier_id,'')),lower(?))>0 OR "
-    "instr(lower(COALESCE(supplier.name,'')),lower(?))>0 OR "
-    "instr(lower(COALESCE(o.piece_id,'')),lower(?))>0)"
+    "instr(aps_casefold(o.op_code),?)>0 OR "
+    "instr(aps_casefold(o.op_type_name),?)>0 OR "
+    "instr(aps_casefold(o.batch_id),?)>0 OR "
+    "instr(aps_casefold(batch.part_no),?)>0 OR "
+    "instr(aps_casefold(COALESCE(part.part_name,'')),?)>0 OR "
+    "instr(aps_casefold(COALESCE(o.supplier_id,'')),?)>0 OR "
+    "instr(aps_casefold(COALESCE(supplier.name,'')),?)>0 OR "
+    "instr(aps_casefold(COALESCE(o.piece_id,'')),?)>0)"
 )
+
+
+def _completed_external_exec_state_sql() -> str:
+    return sql_execution_state_expr(
+        target_sql=sql_target_quantity_expr(piece_id_sql="o.piece_id", batch_quantity_sql="batch.quantity"),
+        rep_cnt_sql="oes.active_report_count",
+        known_qty_sql="oes.known_completed_quantity",
+        unk_qty_sql="oes.unknown_quantity_count",
+        records_complete_sql="oes.external_complete_flag",
+        any_end_sql="oes.any_actual_end",
+    )
+
+
+def _completed_unregistered_from_where() -> str:
+    exec_state_sql = _completed_external_exec_state_sql()
+    return (
+        "FROM BatchOperations o "
+        "CROSS JOIN WorkbenchPlanSourceRefs r ON r.active = 1 AND r.source_key = CAST(o.id AS TEXT) "
+        "CROSS JOIN OperationExecutionStates oes ON oes.operation_ref = r.ref "
+        "CROSS JOIN Batches batch ON batch.batch_id = o.batch_id "
+        "CROSS JOIN WorkbenchEntityRefs b ON b.kind = 'batch' AND b.active = 1 AND b.entity_key = batch.batch_id "
+        "WHERE o.source = 'external' AND oes.active_report_count > 0 "
+        "AND NOT EXISTS (SELECT 1 FROM WorkbenchOutsourcingMembers m WHERE m.operation_ref = r.ref) "
+        "AND " + exec_state_sql + " = 'complete'"
+    )
 
 
 class WorkbenchOutsourcingSourceFacts:
@@ -299,7 +325,7 @@ class WorkbenchOutsourcingSourceRepository:
                 + " "
                 + _TARGET_SEARCH_PREDICATE
             )
-            filter_params = params + (query,) * 8
+            filter_params = params + (query.casefold(),) * 8
         else:
             from_where = "FROM BatchOperations o WHERE o.source='external'" + batch_where
             filter_params = params
@@ -391,31 +417,58 @@ class WorkbenchOutsourcingSourceRepository:
             )
         return contexts_by_op_id, merged_member_ops
 
-    def completed_unregistered_external_rows(self, limit: int):
-        """Up to limit + 1 active external operations already confirmed complete in the execution ledger
-        (including closed-out batches) without any outsourcing receipt membership.
-
-        Driven by partial index idx_wb_outsourcing_external_ops in _EXTERNAL_OP_ORDER so SQLite avoids
-        scanning OperationExecutionStates and avoids a temp B-tree sort."""
-        exec_state_sql = sql_execution_state_expr(
-            target_sql=sql_target_quantity_expr(piece_id_sql="o.piece_id", batch_quantity_sql="batch.quantity"),
-            rep_cnt_sql="oes.active_report_count",
-            known_qty_sql="oes.known_completed_quantity",
-            unk_qty_sql="oes.unknown_quantity_count",
-            records_complete_sql="oes.external_complete_flag",
-            any_end_sql="oes.any_actual_end",
+    def registered_operation_refs(self, operation_refs: Sequence[str]) -> FrozenSet[str]:
+        """Subset of candidate operation refs already present in WorkbenchOutsourcingMembers."""
+        unique_refs = list(dict.fromkeys(operation_refs))
+        if not unique_refs:
+            return frozenset()
+        found: Set[str] = set()
+        sql = (
+            "SELECT m.operation_ref "
+            "FROM json_each(?) j "
+            "CROSS JOIN WorkbenchOutsourcingMembers m ON m.operation_ref = j.value"
         )
+        for offset in range(0, len(unique_refs), 2000):
+            chunk = unique_refs[offset : offset + 2000]
+            found.update(row[0] for row in self.conn.execute(sql, (json.dumps(chunk),)))
+        return frozenset(found)
+
+    def completed_external_operation_refs(self, operation_refs: Sequence[str]) -> FrozenSet[str]:
+        """Subset of candidate active external operations already confirmed complete in the execution ledger."""
+        unique_refs = list(dict.fromkeys(operation_refs))
+        if not unique_refs:
+            return frozenset()
+        exec_state_sql = _completed_external_exec_state_sql()
+        found: Set[str] = set()
+        sql = (
+            "SELECT r.ref "
+            "FROM json_each(?) j "
+            "CROSS JOIN WorkbenchPlanSourceRefs r ON r.ref = j.value AND r.active = 1 "
+            "CROSS JOIN OperationExecutionStates oes ON oes.operation_ref = r.ref "
+            "CROSS JOIN BatchOperations o ON o.id = CAST(r.source_key AS INTEGER) "
+            "CROSS JOIN Batches batch ON batch.batch_id = o.batch_id "
+            "WHERE o.source = 'external' AND oes.active_report_count > 0 "
+            "AND " + exec_state_sql + " = 'complete'"
+        )
+        for offset in range(0, len(unique_refs), 2000):
+            chunk = unique_refs[offset : offset + 2000]
+            found.update(row[0] for row in self.conn.execute(sql, (json.dumps(chunk),)))
+        return frozenset(found)
+
+    def count_completed_unregistered_external(self) -> int:
+        """Total active external operations already confirmed complete (including closed-out batches)
+        without any outsourcing receipt membership."""
+        return int(self.conn.execute("SELECT COUNT(*) " + _completed_unregistered_from_where()).fetchone()[0])
+
+    def page_completed_unregistered_external(self, *, limit: int, offset: int) -> List[Dict[str, Any]]:
+        """One page of active external operations already confirmed complete (including closed-out batches)
+        without any outsourcing receipt membership, in _EXTERNAL_OP_ORDER."""
         rows = self.conn.execute(
             "SELECT r.ref AS operation_ref, o.op_code, o.op_type_name, o.batch_id, b.ref AS batch_ref "
-            "FROM BatchOperations o "
-            "CROSS JOIN WorkbenchPlanSourceRefs r ON r.active = 1 AND r.source_key = CAST(o.id AS TEXT) "
-            "CROSS JOIN OperationExecutionStates oes ON oes.operation_ref = r.ref "
-            "CROSS JOIN Batches batch ON batch.batch_id = o.batch_id "
-            "CROSS JOIN WorkbenchEntityRefs b ON b.kind = 'batch' AND b.active = 1 AND b.entity_key = batch.batch_id "
-            "WHERE o.source = 'external' AND oes.active_report_count > 0 "
-            "AND NOT EXISTS (SELECT 1 FROM WorkbenchOutsourcingMembers m WHERE m.operation_ref = r.ref) "
-            "AND " + exec_state_sql + " = 'complete' "
-            "ORDER BY " + _EXTERNAL_OP_ORDER + " LIMIT ?",
-            (limit + 1,),
+            + _completed_unregistered_from_where()
+            + " ORDER BY "
+            + _EXTERNAL_OP_ORDER
+            + " LIMIT ? OFFSET ?",
+            (limit, offset),
         ).fetchall()
         return [dict(row) for row in rows]

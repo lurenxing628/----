@@ -1,16 +1,16 @@
-import React from './shared/runtime/react.js';
+import { Button, CommandAction, ErrorBox, Icon, Modal, Status, useFormErrorReveal } from './ResourceControls.jsx';
+import APSResourceAPI from './resource-api.js';
 import C from './resource-contract.js';
-import { useQuery } from './shared/session/query.js';
+import { failure, reconcileNotice } from './shared/contract/kit.js';
+import React from './shared/runtime/react.js';
 import { rejectSent } from './shared/session/command-session.js';
 import { useGuardedRun, usePublishedPreview } from './shared/session/preview-session.js';
+import { useQuery } from './shared/session/query.js';
 import { isEntityNotFound, useSubjectLifecycle } from './shared/session/subject-lifecycle.js';
 import { useWriteBasis } from './shared/session/write-basis.js';
-import APSResourceAPI from './resource-api.js';
-import { Button, CommandAction, Icon, ErrorBox, Modal, Status } from './ResourceControls.jsx';
+import { SavedResult } from './shared/ui/SavedResult.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
-import { failure, reconcileNotice } from './shared/contract/kit.js';
-import { SavedResult } from './shared/ui/SavedResult.jsx';
 
 const levels = Object.entries(WorkbenchTerms.skill_levels),
   primaries = Object.entries(WorkbenchTerms.primary_machine);
@@ -151,6 +151,9 @@ function OperatorMachinePermissions({ basis, command, onClose, settlement, Feedb
   const [draft, setDraft] = React.useState(() => permissionDraft(original));
   const [search, setSearch] = React.useState('');
   const [error, setError] = React.useState(null);
+  const bodyRef = React.useRef(null),
+    previewErrorRef = React.useRef(null),
+    commandFeedbackRef = React.useRef(null);
   const guardId = 'operator-machine-permissions-' + React.useId();
   // 预检送人员详情票，确认送预检签出的确认票；确认被拒或重检被服务端明确否决时由预检会话撤下预检（规则见 preview-session.js）。
   const previewSession = usePublishedPreview({
@@ -170,6 +173,8 @@ function OperatorMachinePermissions({ basis, command, onClose, settlement, Feedb
   const groups = React.useMemo(() => (read.result ? machineGroups(read.result) : []), [read.result]);
   const filter = search.trim().toLowerCase();
   const shownError = error || previewSession.error;
+  useFormErrorReveal({ error: [error, previewSession.error], scopeRef: bodyRef, feedbackRef: previewErrorRef });
+  useFormErrorReveal({ error: command.error, scopeRef: bodyRef, feedbackRef: commandFeedbackRef });
   // 待采用的最新资料是派生的：持有者现值不是草稿所依据的那次读取；重读进行中或最近一次重读失败时不提供采用。
   const review = !reread.loading && !basis.loadFailed && basis.current !== base ? basis.current.data : null;
   // 人员详情票被明确判过期（预检或保存时）由登记表记着；预检报“所选设备已不存在”等 404 只在本次错误里提示。
@@ -354,7 +359,7 @@ function OperatorMachinePermissions({ basis, command, onClose, settlement, Feedb
           </>
         }
       >
-        <div className="modal-b scroll wb-machine-permissions">
+        <div className="modal-b scroll wb-machine-permissions" ref={bodyRef}>
           <p>
             可操作设备决定这个人能分配到哪些设备。下面按工种列出全部设备，勾选就是可以操作，一台设备能做几个工种就在几个组里出现。工种技能在人员资料中单独维护；标成主操的设备会优先安排这个人，一个人可以有多台主操设备。
           </p>
@@ -469,8 +474,10 @@ function OperatorMachinePermissions({ basis, command, onClose, settlement, Feedb
               <p className="muted">保存后，新的资源分配按这份设备关联判断；已保存的计划和报工记录保留。</p>
             </section>
           )}
-          <ErrorBox error={shownError} />
-          <Feedback command={command} settlement={settlement} />
+          <ErrorBox ref={previewErrorRef} error={shownError} />
+          <div ref={commandFeedbackRef}>
+            <Feedback command={command} settlement={settlement} />
+          </div>
           {!done && (basis.loadFailed || shownError || command.error || stale) && (
             <Button icon="refresh-cw" disabled={disabled || lifecycle.retired} onClick={reload}>
               {WorkbenchTerms.refresh_latest}
@@ -574,6 +581,9 @@ function MachineOperatorPermissions({ entity, command, onClose, settlement, Feed
   const [selected, setSelected] = React.useState(() => new Set());
   const [search, setSearch] = React.useState('');
   const [error, setError] = React.useState(null);
+  const bodyRef = React.useRef(null),
+    previewErrorRef = React.useRef(null),
+    commandFeedbackRef = React.useRef(null);
   const guardId = 'machine-operator-permissions-' + React.useId();
   const previewSession = usePublishedPreview({
     intent: command,
@@ -636,6 +646,8 @@ function MachineOperatorPermissions({ entity, command, onClose, settlement, Feed
   const editLocked = disabled || Boolean(command.unconfirmed) || lifecycle.inactive || !data;
   const filter = search.trim().toLowerCase();
   const shownError = error || previewSession.error || autoRead.error;
+  useFormErrorReveal({ error: [error, previewSession.error], scopeRef: bodyRef, feedbackRef: previewErrorRef });
+  useFormErrorReveal({ error: command.error, scopeRef: bodyRef, feedbackRef: commandFeedbackRef });
   const review =
     !autoRead.loading && !reread.loading && !basis.loadFailed && basis.current !== null && basis.current !== base
       ? basis.current
@@ -799,7 +811,7 @@ function MachineOperatorPermissions({ entity, command, onClose, settlement, Feed
           </>
         }
       >
-        <div className="modal-b scroll wb-machine-permissions">
+        <div className="modal-b scroll wb-machine-permissions" ref={bodyRef}>
           <p>
             勾选可操作这台设备的人员。已有授权人员（含请假、停用或技能不匹配）保留原有技能等级与主操标记；新勾选的人员按普通、非主操新增；取消勾选即解除授权。
           </p>
@@ -865,8 +877,10 @@ function MachineOperatorPermissions({ entity, command, onClose, settlement, Feed
               <p className="muted">保存后，新的资源分配按这份人员关联判断；已保存的计划和报工记录保留。</p>
             </section>
           )}
-          <ErrorBox error={shownError} />
-          <Feedback command={command} settlement={settlement} />
+          <ErrorBox ref={previewErrorRef} error={shownError} />
+          <div ref={commandFeedbackRef}>
+            <Feedback command={command} settlement={settlement} />
+          </div>
           {!done && (basis.loadFailed || shownError || command.error || stale) && (
             <Button icon="refresh-cw" disabled={disabled || lifecycle.retired} onClick={reload}>
               {WorkbenchTerms.refresh_latest}

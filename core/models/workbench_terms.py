@@ -1,9 +1,11 @@
-"""导出文件要用、原先只在页面上有的中文叫法：代号 → 页面同一格的词。
+"""工作台页面与导出共用的中文词表：代号 → 页面与导出同一格的词。
 
-词表决策：.codestable/compound/2026-09-13-decision-ui-copy-glossary.md。词以页面为准，键和值照抄注释里写的前端出处，
-一个字不改；标“契约钉住”的表由 tests/workbench/test_pure_js_contracts.py 的跨语言词表用例逐字比对，前端改词后端没跟会红。
-后端已有的词表不在这里抄第二份：批次优先级、工序来源、技能级别、是否等见 core/models/enums.py 的 ``*_LABELS``，
-报工状态、完成依据、资料完整性见 core/services/workbench/facts/execution_projection.py。
+词表决策：.codestable/compound/2026-09-13-decision-ui-copy-glossary.md。本模块（以及 workbench_outsourcing.py、
+objective.py、execution_projection.py、plan_labels.py、enums.py、report/columns.py）是前后端共享词表的唯一事实源；
+前端共享模块 frontend/workbench/app/shared/generated/workbench-terms.generated.js 由
+``python -m tools.generate_workbench_terms_js --write`` 单向生成，并由 ``--check`` 门禁锁死漂移（存在有意场景差异的文案如
+``algo_mode.improve`` 除外）。后端已有的枚举与执行状态词表仍保留在各自源模块：批次优先级、工序来源、技能级别、是否等见
+core/models/enums.py，报工状态与资料完整性见 core/services/workbench/facts/execution_projection.py。
 页面词表带兜底文案（词表外的码显示“其他状态”之类）的，这里只立表；某一列要不要兜底，由写这一列的导出按取值是否受控决定，
 兜底文案写在各表注释里。
 """
@@ -119,7 +121,7 @@ DELIVERY_COMPLETION_STATE_LABELS = {
 #: 按实绩定交付的批次（delivery_source）的安排状态，优先于 completion_state。WorkbenchTerms.delivery_completion_label（契约钉住）。
 ACTUAL_DELIVERY_COMPLETION_LABELS = {"closed_out_actual": "已结案退出", "completed_actual": "已完工固定"}
 #: 交期状态。WorkbenchTerms.due_states（契约钉住）。
-DUE_STATE_LABELS = {"specified": "明确交期", "unspecified": "未指定交期", "invalid": "交期无效"}
+DUE_STATE_LABELS = {"specified": "明确交期", "unspecified": "未指定交期", "invalid": "交期未知"}
 #: 交期缺项（due_issue）。WorkbenchTerms.due_issues（契约钉住）。
 DUE_ISSUE_LABELS = {"due_date_missing": "交期缺失", "due_date_invalid": "交期无效"}
 

@@ -1,27 +1,28 @@
-import React from './shared/runtime/react.js';
-import A from './TrialAPI.js';
-import C from './TrialContract.js';
-import U from './TrialControls.jsx';
-import S from './TrialSession.js';
-import TrialEditSession from './TrialEditSession.js';
-import WorkbenchGuards from './WorkbenchGuards.js';
-import WorkbenchTerms from './WorkbenchTerms.js';
-import { WorkbenchReference } from './WorkbenchReferences.jsx';
-import WorkbenchCaption from './WorkbenchCaption.jsx';
-import WorkbenchPageContext from './WorkbenchPageContext.jsx';
 import DecisionHistoryAPI from './DecisionHistoryAPI.js';
-import WorkbenchFormat from './WorkbenchFormat.js';
-import TrialCatalog from './TrialCatalog.jsx';
-import TrialResults from './TrialResults.jsx';
-import TrialGantt from './TrialGantt.jsx';
-import TrialDetails from './TrialDetails.jsx';
 import GanttPresentationUI from './GanttPresentationUI.jsx';
-import TrialViewState from './TrialViewState.js';
+import { useFormErrorReveal } from './ResourceControls.jsx';
 import { failure } from './shared/contract/kit.js';
+import React from './shared/runtime/react.js';
+import { useGuardedRun } from './shared/session/preview-session.js';
 import { useQuery } from './shared/session/query.js';
 import { useWriteBasis } from './shared/session/write-basis.js';
-import { useGuardedRun } from './shared/session/preview-session.js';
 import { useDetailStack } from './shared/ui/detail-stack.js';
+import A from './TrialAPI.js';
+import TrialCatalog from './TrialCatalog.jsx';
+import C from './TrialContract.js';
+import U from './TrialControls.jsx';
+import TrialDetails from './TrialDetails.jsx';
+import TrialEditSession from './TrialEditSession.js';
+import TrialGantt from './TrialGantt.jsx';
+import TrialResults from './TrialResults.jsx';
+import S from './TrialSession.js';
+import TrialViewState from './TrialViewState.js';
+import WorkbenchCaption from './WorkbenchCaption.jsx';
+import WorkbenchFormat from './WorkbenchFormat.js';
+import WorkbenchGuards from './WorkbenchGuards.js';
+import WorkbenchPageContext from './WorkbenchPageContext.jsx';
+import { WorkbenchReference } from './WorkbenchReferences.jsx';
+import WorkbenchTerms from './WorkbenchTerms.js';
 
 // 草稿写入依据失效时确认按钮说明原因并指向本窗的「刷新草稿」；是否失效、报哪一种由页面派生的 writeState 给出（TrialEditSession.useDraftWriteState）。
 const finishLapseReasons = {
@@ -36,6 +37,9 @@ function Finish({ data, kind, commands, writeState, guardOwner, onClose, onReche
   const initialName = save ? data.name : '';
   const [name, setName] = React.useState(initialName),
     [confirm, setConfirm] = React.useState(false);
+  const bodyRef = React.useRef(null),
+    feedbackRef = React.useRef(null);
+  useFormErrorReveal({ error: commands.error, scopeRef: bodyRef, feedbackRef });
   const { lapse, checkExpired } = writeState;
   const editLocked = commands.busy || !!commands.unconfirmed;
   const capable = data.write_context.capabilities['trial.' + kind] === true;
@@ -121,7 +125,7 @@ function Finish({ data, kind, commands, writeState, guardOwner, onClose, onReche
         </>
       }
     >
-      <div className="trial-modal-body">
+      <div ref={bodyRef} className="trial-modal-body">
         {!closedReason && (
           <p>
             {save
@@ -139,7 +143,7 @@ function Finish({ data, kind, commands, writeState, guardOwner, onClose, onReche
           </p>
         )}
         {save && (
-          <label className="tt-naming">
+          <label className="tt-naming" data-field-path="name">
             试调方案名称
             <input
               aria-label="试调方案名称"
@@ -164,7 +168,7 @@ function Finish({ data, kind, commands, writeState, guardOwner, onClose, onReche
             确认放弃当前草稿
           </label>
         )}
-        <U.ErrorBox error={commands.error} />
+        <U.ErrorBox ref={feedbackRef} error={commands.error} />
       </div>
     </U.Modal>
   );
@@ -470,6 +474,21 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
       setError(error);
     }
   }
+  // 目录一键放弃草稿成功后：若当前正打开着同一份草稿，同步刷新为已放弃只读态并清理编辑抽屉；
+  // 若当前未打开该草稿（未开稿、已开他稿或已开方案），留在目录绝不自动打开已弃草稿。
+  function handleDirectoryDiscarded(discardedDraftRef) {
+    if (isScenario || target.draft_ref !== discardedDraftRef) return;
+    cancelContinue();
+    setCreateBase(undefined);
+    setModal(null);
+    if (editSession.active) {
+      commands.clearRejection();
+      editSession.clear();
+    }
+    setDetailsOpen(false);
+    setLastSavedScenario(null);
+    refresh();
+  }
   // 刷新当前试调：有未决命令时先确认离开（守卫主人覆盖工序编辑器与保存/放弃窗），读回成功才放弃它；
   // 刷新锁、请求代次与“读取期间换了试调就作废”由受守卫的读取负责。读取失败由 read.error 显示。
   // 读回当前试调的新详情才结束上一笔命令失败；没有打开试调时只刷新目录（以 null 交接），不清。
@@ -560,6 +579,15 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
   const finishing = !!data && ['save', 'discard'].includes(modal);
   const dialog = modal === 'create' || (!!data && (modal === 'derive' || modal === 'refresh')) || finishing;
   const editorOwnsFeedback = editSession.active && detailsOpen;
+  const localFeedbackRef = React.useRef(null),
+    commandFeedbackRef = React.useRef(null);
+  useFormErrorReveal({ error, scopeRef: localFeedbackRef, feedbackRef: localFeedbackRef });
+  useFormErrorReveal({
+    error: commands.error,
+    scopeRef: commandFeedbackRef,
+    feedbackRef: commandFeedbackRef,
+    active: !dialog && !editorOwnsFeedback,
+  });
   WorkbenchGuards.useDirtyGuard({
     owner: guardOwner,
     dirty: !dialog && !editSession.active && (commands.busy || !!commands.unconfirmed),
@@ -735,8 +763,8 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
           </>
         )}
       </header>
-      <U.ErrorBox error={error} />
-      {!dialog && !editorOwnsFeedback && <U.ErrorBox error={commands.error} />}
+      <U.ErrorBox ref={localFeedbackRef} error={error} />
+      {!dialog && !editorOwnsFeedback && <U.ErrorBox ref={commandFeedbackRef} error={commands.error} />}
       <U.ErrorBox error={originalTask.error} />
       {!dialog && !editorOwnsFeedback && commands.unconfirmed && !commands.busy && (
         <U.Button
@@ -779,6 +807,7 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
           disabled={commands.busy}
           filterBase={currentBase}
           fixedBase={origin ? { plan_ref: origin.plan_ref } : null}
+          onDiscarded={handleDirectoryDiscarded}
         />
       )}
       <U.ErrorBox error={read.error} />

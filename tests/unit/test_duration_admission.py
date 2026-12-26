@@ -249,12 +249,12 @@ def test_efficiency_refusals_are_precise_not_truncated(raw, message):
 
 def _calibration_suggestion(old_unit_us, sample_unit_hours):
     from core.models.workbench_calibration import CalibrationTemplate
-    from core.services.workbench.calibration.method import build_suggestion_record, summarize_samples
+    from core.services.workbench.calibration.method import SampleAccumulator, build_suggestion_record
     from core.services.workbench.calibration.samples import EligibleSample
 
-    outcomes = [
-        EligibleSample(f"s{index}", f"2026-12-{index + 1:02d}", hours) for index, hours in enumerate(sample_unit_hours)
-    ]
+    acc = SampleAccumulator()
+    for index, hours in enumerate(sample_unit_hours):
+        acc.add(EligibleSample(f"s{index}", f"2026-12-{index + 1:02d}", hours))
     template = CalibrationTemplate(
         operation_ref="t",
         revision=1,
@@ -266,7 +266,7 @@ def _calibration_suggestion(old_unit_us, sample_unit_hours):
         source="internal",
         old_unit_us=old_unit_us,
     )
-    return build_suggestion_record(template, summarize_samples(outcomes))
+    return build_suggestion_record(template, acc.summarize())
 
 
 def test_calibration_twenty_minutes_to_twenty_four_is_exactly_twenty_percent_not_over():

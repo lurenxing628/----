@@ -61,12 +61,15 @@ class AppLogger:
         self.logger = logging.getLogger(app_name)
         self.logger.setLevel(self.log_level)
 
-        # 避免重复添加 handler（例如热重载/多次 create_app）
+        # 避免重复添加 handler（例如热重载/多次 create_app）；APS 独占管理与关闭，core 共享且保持 propagate=True 供 caplog。
         if self._needs_reconfigure():
             self._reset_handlers()
             self._add_console_handler()
             self._add_file_handler()
             self._add_error_file_handler()
+        else:
+            self._sync_handler_levels()
+        self._sync_core_logger()
 
     def _expected_log_files(self) -> Tuple[str, str]:
         return (
@@ -92,8 +95,31 @@ class AppLogger:
         )
         return (not has_console) or expected_log not in existing_files or expected_error_log not in existing_files
 
+    def _sync_handler_levels(self) -> None:
+        _, expected_error_log = self._expected_log_files()
+        for handler in self.logger.handlers:
+            if (
+                isinstance(handler, logging.FileHandler)
+                and handler.baseFilename
+                and os.path.abspath(str(handler.baseFilename)) == expected_error_log
+            ):
+                handler.setLevel(logging.ERROR)
+            else:
+                handler.setLevel(self.log_level)
+
+    def _sync_core_logger(self) -> None:
+        core_logger = logging.getLogger("core")
+        core_logger.setLevel(self.log_level)
+        if core_logger is not self.logger:
+            core_logger.handlers = list(self.logger.handlers)
+
     def _reset_handlers(self) -> None:
-        for handler in list(self.logger.handlers):
+        old_handlers = list(self.logger.handlers)
+        core_logger = logging.getLogger("core")
+        if core_logger is not self.logger and old_handlers:
+            old_ids = {id(handler) for handler in old_handlers}
+            core_logger.handlers = [handler for handler in core_logger.handlers if id(handler) not in old_ids]
+        for handler in old_handlers:
             self.logger.removeHandler(handler)
             try:
                 handler.close()

@@ -95,11 +95,12 @@ def build_operation_catalog_rows(facts, refs, disposition, *, standard_efforts) 
 
 
 def build_side_batch_rows(side_key: str, batch_refs, delivery_items, selected_tasks, intervals) -> List[Dict[str, Any]]:
-    """Each admitted batch's saved detail on one side: its delivery row and the bounds of its tasks among
-    ``selected_tasks`` (the side's task views of the admitted operations, in the order the side saved them). A
-    candidate's row also saves, beside the delivery, the tied last operations among them (``last_operations``) its
-    comparison and analysis read; the official side's are read by nobody. A candidate's admitted operations hold every
-    operation of an admitted batch, so its group is the batch's whole arrangement in task ordinal order."""
+    """Each admitted batch's saved detail on one side (``side_key``, ``batch_ref``, ``batch_label``, ``detail``): its
+    delivery row and the bounds of its tasks among ``selected_tasks`` (the side's task views of the admitted
+    operations, in the order the side saved them). A candidate's row also saves, beside the delivery, the tied last
+    operations among them (``last_operations``) its comparison and analysis read; the official side's are read by
+    nobody. A candidate's admitted operations hold every operation of an admitted batch, so its group is the batch's
+    whole arrangement in task ordinal order."""
     delivery_by_ref = {row["batch_ref"]: row for row in delivery_items}
     tasks_by_batch = defaultdict(list)
     for task in selected_tasks:
@@ -116,9 +117,6 @@ def build_side_batch_rows(side_key: str, batch_refs, delivery_items, selected_ta
                 "side_key": side_key,
                 "batch_ref": ref,
                 "batch_label": item["batch_id"],
-                "status": item["completion_state"],
-                "deferred_count": item["deferred_operation_count"] or 0,
-                "unplanned_count": item["ordinary_unscheduled_operation_count"] or 0,
                 "detail": detail,
             }
         )

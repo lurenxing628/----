@@ -1,15 +1,13 @@
 import T from './shared/network/transport.js';
 import { ref48, failure } from './shared/contract/kit.js';
+import {
+  DEFAULT_REPORT_TOPIC as defaultTopic,
+  REPORT_TOPIC_DEFS as topicDefs,
+  REPORT_TOPIC_SORTS as sorts,
+} from './shared/generated/workbench-terms.generated.js';
 
 const ROOT = '/api/workbench/v1/';
-const topicDefs = Object.freeze([
-  Object.freeze({ key: 'delivery', label: '工序完成情况' }),
-  Object.freeze({ key: 'records', label: '报工记录' }),
-  Object.freeze({ key: 'machines', label: '设备工时' }),
-  Object.freeze({ key: 'people', label: '人员工时' }),
-  Object.freeze({ key: 'quality', label: '数据完整性' }),
-]);
-const topics = topicDefs.map((item) => item.key);
+const topics = Object.freeze(topicDefs.map((item) => item.key));
 const topicLabels = Object.freeze(Object.fromEntries(topicDefs.map((item) => [item.key, item.label])));
 const scopeKeys = [
   'source',
@@ -24,13 +22,6 @@ const scopeKeys = [
   'query',
   'focus',
 ];
-const sorts = {
-  delivery: ['batch_label', 'planned_end', 'finish_deviation_minutes', 'effective_processing_hours'],
-  records: ['event_time', 'batch_label', 'completed_quantity', 'effective_processing_hours'],
-  machines: ['resource_label', 'production_reports', 'effective_processing_hours'],
-  people: ['resource_label', 'production_reports', 'effective_processing_hours'],
-  quality: ['batch_label', 'production_report_count', 'data_quality'],
-};
 
 // 报表只读当前正式计划，后端 plan_ref 留空就跟随最新正式版本，所以页面筛选里没有计划版本：
 // 页面状态、页面快照、清除筛选和跨页钻取都只带 filterScope；导航与筛选准入 scope() 收到 plan_ref 直接拒绝（后端导航启动同样拒绝）。
@@ -60,7 +51,7 @@ function scope(value = {}) {
   return filterScope(value);
 }
 
-function table(value = {}, topic = 'delivery') {
+function table(value = {}, topic = defaultTopic) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw failure('报表查看状态无效，请重新打开报表。');
   const result = {
     topic,
@@ -118,6 +109,7 @@ const ReportAPI = {
   requestScope,
   filterScope,
   table,
+  defaultTopic,
   topicDefs,
   topics,
   topicLabels,
@@ -134,6 +126,7 @@ export {
   requestScope,
   filterScope,
   table,
+  defaultTopic,
   topicDefs,
   topics,
   topicLabels,

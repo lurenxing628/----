@@ -20,7 +20,10 @@ function useResultSlice(read, { when, load }) {
   );
   usePendingRead(needed);
   React.useEffect(() => {
-    if (!needed) return undefined;
+    if (!needed) {
+      setState((current) => (current.result === shown || current.result === result ? current : empty));
+      return undefined;
+    }
     const controller = new AbortController();
     const settle = (patch) =>
       setState((current) =>
@@ -41,7 +44,7 @@ function useResultSlice(read, { when, load }) {
       controller.abort();
       settle({});
     };
-  }, [result, needed]);
+  }, [result, shown, needed]);
   const request = React.useCallback(
     () =>
       setState((current) =>

@@ -24,9 +24,9 @@ func DueExclusive(hasDueDay bool, dueDay int32) (dueExclUs int64, known bool) {
 	return (int64(dueDay) + 1) * DayUs, true
 }
 
-// Frame 是通过准入的 CMD_SOLVE 冻结事实闭包：目录、各表已核过的行与准入时一次建好的只读索引（静态候选与硬底资源池、未裁剪工艺图
-// 及其按批切分的拓扑序、种子与底盘下标、硬底种子占用、按设备分桶的纯换型背景、硬底固定端点）。准入之后不再写入，按值复制的副本共享
-// 同一份底层数组，全部卡与并发解码共用。
+// Frame 是通过准入的 CMD_SOLVE 冻结事实闭包：目录、各表已核过的行与准入时一次建好的只读索引（静态候选、未裁剪工艺图及其按批
+// 切分的拓扑序、种子与底盘下标、硬底种子占用、按设备分桶的纯换型背景、硬底固定端点）。准入之后不再写入，按值复制的副本共享同一份
+// 底层数组，全部卡与并发解码共用。
 type Frame struct {
 	catalog
 	req wire.SolveRequest
@@ -57,7 +57,6 @@ type Frame struct {
 	typeMachines []wire.RcMachineTypeInputRow // AutoAssign 时建：设备工种表按（工种，设备）升序的副本
 	candidates   [][]MachineCandidate         // 按工序行：Pending 自制工序在有效预设下的静态候选，其余为空
 	covers       []pairCover                  // AutoAssign 时按工序行：静态候选配对的覆盖描述
-	hardPool     hardResourcePool             // AutoAssign 时建：硬底证明前的消费级资源池（急单争用资源的口径）
 
 	bgLo   []uint32 // 设备 m 的纯换型背景是 bgRows[bgLo[m]:bgLo[m+1]]
 	bgRows []wire.SolveChangeoverBgRow
@@ -66,20 +65,6 @@ type Frame struct {
 	pieceGraph    bool // 有活动分件工艺图
 
 	hard boundResult // 硬底固定端点（只有硬底种子时的 boundWindows，card_bounds.go）：硬底卡直接用，A 卡 S4 在它上面核前后顺序
-}
-
-// hardResourcePool 是硬底证明前全部待排自制工序 P 消费的资源池（B 卡急单争用资源在硬底卡上查的就是它）。设备只取在用且可用时刻已
-// 证的（M）。
-type hardResourcePool struct {
-	// machinesByType 是工种 → 能做它的 M 中设备（ResourceID 升序）。P 非空时键恰是 P 的工种（没有可用设备的工种也留空键），P 为空时
-	// 键是 M 中设备的全部工种。出现在某个值里的设备是相关设备。
-	machinesByType map[uint32][]ResourceID
-	// operatorsByMachine 按 MachineIdx：相关设备上被 P 消费的有效授权人员（在用、可用时刻已证、授权算数），OperatorIdx 升序。
-	operatorsByMachine [][]uint32
-	// machinesByOperator 按 OperatorIdx：同一批消费授权的设备，ResourceID 升序。
-	machinesByOperator [][]ResourceID
-	// filterSkills 是有相关设备能做多个工种（按设备的完整工种数）：此时设备上的人员还要有该工种资格才算。
-	filterSkills bool
 }
 
 // MachineCandidate 是一道待排自制工序的一台合格设备：Operators 是这台设备上的合格人员（按 ResourceID 升序）。

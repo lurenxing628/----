@@ -108,7 +108,7 @@ def calendar_day_command(action):
         normalized_input=calendar_command_json(payload),
         admit_ticket=lambda: admit_write_context(body["write_token"], subject, command),
         prefetch=prefetch,
-        confirm_in_lock=lambda ticket, _facts_changed: ticket.confirm_live(),
+        confirm_in_lock=lambda ticket: ticket.confirm_live(),
         mutate=domain.write_day,
     )
     return json_response(outcome)
@@ -177,7 +177,7 @@ def calendar_range_confirm():
         validate_preview_confirmation(body["write_token"], ref)
         return preview
 
-    def confirm_in_lock(preview, _facts_changed):
+    def confirm_in_lock(preview):
         confirm_preview_live(preview)
 
     try:

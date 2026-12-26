@@ -93,6 +93,8 @@ class ExecutionLedgerService(ExecutionLedgerReader):
             "plan": facts["plan"],
             "reports": reports,
             "voids": {ref: facts["voids"][ref] for ref in reports if ref in facts["voids"]},
+            "latest_pause": facts["latest_pauses"].get(operation_ref),
+            "finish_estimate": facts["finish_estimates"].get(operation_ref),
         }
 
     def workspace_window(

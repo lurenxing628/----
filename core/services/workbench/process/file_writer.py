@@ -1,9 +1,5 @@
 """One-pass process file downloads; no import row cap or implicit row selection."""
 
-import codecs
-import csv
-from tempfile import SpooledTemporaryFile
-
 from core.models.workbench_action_values import FileDownload
 from core.models.workbench_process_file import (
     LABELS,
@@ -23,7 +19,7 @@ from core.services.common.excel_templates import (
     filter_export_rows,
     mark_xlsx_text_cell,
 )
-from core.services.workbench.facts.bounded_export_stream import save_workbook_bytes
+from core.services.workbench.facts.bounded_export_stream import save_workbook_bytes, spooled_csv_bytes_with_count
 from core.services.workbench.facts.process_file_xml import preserve_carriage_returns
 
 from .file_values import export_value
@@ -41,17 +37,14 @@ def encode_export_row(columns, row, number, file_format):
 
 def write_csv(kind, rows):
     columns = file_columns(kind)
-    count = 0
-    with SpooledTemporaryFile(max_size=4 * 1024 * 1024, mode="w+b") as buffer:
-        text = codecs.getwriter("utf-8-sig")(buffer)
-        writer = csv.writer(text, lineterminator="\r\n")
-        writer.writerow([LABELS[field] for field in columns])
-        for count, row in enumerate(rows, 1):
-            values = encode_export_row(columns, row, count + 1, "csv")
-            writer.writerow(["'" + value if value is not None else None for value in values])
-        text.flush()
-        buffer.seek(0)
-        return FileDownload(_filename(kind, "csv"), "text/csv; charset=utf-8", buffer.read(), count)
+    content, count = spooled_csv_bytes_with_count(
+        [LABELS[field] for field in columns],
+        (
+            ["'" + value if value is not None else None for value in encode_export_row(columns, row, row_no, "csv")]
+            for row_no, row in enumerate(rows, 2)
+        ),
+    )
+    return FileDownload(_filename(kind, "csv"), "text/csv; charset=utf-8", content, count)
 
 
 def _filename(kind, file_format):
@@ -86,7 +79,7 @@ def write_xlsx(kind, rows, template):
             ]
             ws.append(cells)
         filter_export_rows(ws, len(headers), count)
-        add_enum_dropdowns(ws, descriptor, count, write_only=True)
+        add_enum_dropdowns(ws, descriptor, count)
         # 这一步会关掉数据表并改写它的临时 XML，说明表要在它之后再建，各写各的。
         preserve_carriage_returns(ws)
         append_instruction_sheet(wb, descriptor)

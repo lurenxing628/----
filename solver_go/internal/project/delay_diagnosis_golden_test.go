@@ -298,4 +298,53 @@ func TestDelayDiagnosisGolden(t *testing.T) {
 			t.Fatalf("间隔前半已知后半越界应精确报告 FirstCalendarUnknownUs=48:00(s) 而非 24:00(lo): res=%+v", r3)
 		}
 	})
+
+	t.Run("已报实绩后暂停续排_实绩前间隙归齐套门控_续排前间隙归暂停门控", func(t *testing.T) {
+		req := delayCalRequest(testDay0-1, testDay0+2, calendar.FullEffBp, activeMachines(1), activeOperators(1))
+		req.Arrangements = []wire.ArrangementInputRow{
+			{StartUs: hm(9, 0), EndUs: hm(16, 0), OpIdx: 0, HasMachine: true, HasOperator: true},
+			{StartUs: hm(9, 0), EndUs: hm(11, 0), OpIdx: 0, HasMachine: true, HasOperator: true},
+			{StartUs: hm(14, 0), EndUs: hm(16, 0), OpIdx: 0, HasMachine: true, HasOperator: true},
+		}
+		req.DlvBatches = []wire.DlvBatchInputRow{{
+			Kind: wire.DlvBatchSettled, DueKind: wire.DlvDueSpecified, Completion: wire.DlvCompletionComplete,
+			Source: wire.DlvSourcePlanned, HasFinish: true, DeadlineUs: hm(14, 0), FinishUs: hm(16, 0),
+		}}
+		req.DelaySources = []wire.DelaySourceInputRow{{AnchorUs: hm(8, 0)}}
+		req.DelayTargets = []wire.DelayTargetInputRow{{DlvBatchIdx: 0, SourceIdx: 0, NodeCount: 1}}
+		req.DelayNodes = []wire.DelayNodeInputRow{{
+			ArrangementIdx: 0, GateCount: 2, Role: wire.DelayRolePaused, HasWork: true, WorkUs: 2 * hourUs, SegCount: 2,
+		}}
+		req.DelayNodeSegments = []wire.DelayNodeSegmentInputRow{
+			{ArrangementIdx: 1, IsActual: true},
+			{ArrangementIdx: 2, IsActual: false},
+		}
+		req.DelayGates = []wire.DelayGateInputRow{
+			{Kind: wire.DelayGateReady, ReleaseUs: hm(9, 0)},
+			{Kind: wire.DelayGatePause, ReleaseUs: hm(14, 0)},
+		}
+		resp, rej, ok := Run(req)
+		if !ok {
+			t.Fatalf("Run 失败: %+v", rej)
+		}
+		if len(resp.DelayResults) != 1 {
+			t.Fatalf("期望 1 条结果，得到 %d: %+v", len(resp.DelayResults), resp.DelayResults)
+		}
+		buckets := resp.DelayBuckets[:resp.DelayResults[0].BucketCount]
+		if sumBuckets(buckets) != 8*hourUs {
+			t.Fatalf("总账应守恒 8h，得到 %s: %+v", dur(sumBuckets(buckets)), buckets)
+		}
+		if got := bucketDuration(buckets, wire.DelayPhaseGap, wire.DelayEvidenceGateReady); got != hourUs {
+			t.Fatalf("实绩段前间隙应为 1h GateReady，得到 %s: %+v", dur(got), buckets)
+		}
+		if got := bucketDuration(buckets, wire.DelayPhaseActualOccupied, 0); got != 2*hourUs {
+			t.Fatalf("实绩段应为 2h ActualOccupied，得到 %s: %+v", dur(got), buckets)
+		}
+		if got := bucketDuration(buckets, wire.DelayPhaseGap, wire.DelayEvidenceGatePause); got != 3*hourUs {
+			t.Fatalf("续排前间隙应为 3h GatePause，得到 %s: %+v", dur(got), buckets)
+		}
+		if got := bucketDuration(buckets, wire.DelayPhasePlannedWorking, 0); got != 2*hourUs {
+			t.Fatalf("计划余段应为 2h PlannedWorking，得到 %s: %+v", dur(got), buckets)
+		}
+	})
 }

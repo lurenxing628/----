@@ -238,8 +238,17 @@ function display(value, key, context) {
     if (Number.isInteger(value)) return F.number(value, { digits: 0 });
     return (value < 0 ? '-' : '') + F.magnitude(value, { digits: 2 });
   }
-  if (key === 'risk' && context && context.delivery_source)
+  if (key === 'risk' && context && context.delivery_source) {
+    if (
+      context.delivery_source === 'planned' &&
+      value === 'overdue' &&
+      context.completion_state &&
+      context.completion_state !== 'complete'
+    ) {
+      return '未排程超期';
+    }
     return T.delivery_risk_label(value, context.delivery_source) || '未识别';
+  }
   if (key === 'completion_state' && context && context.delivery_source)
     return (
       T.delivery_completion_label({ completion_state: value, delivery_source: context.delivery_source }) || '未识别'
@@ -256,8 +265,24 @@ const actualDeliveryLabels = Object.freeze({
   delay_hours: '实际超期小时',
   delay_days: '实际超期天数',
 });
-const fieldLabel = (key, context) =>
-  context && T.is_actual_delivery(context) && own(actualDeliveryLabels, key) ? actualDeliveryLabels[key] : labels[key];
+const unscheduledOverdueLabels = Object.freeze({
+  delay_hours: '当前超期小时',
+  delay_days: '当前超期天数',
+});
+const fieldLabel = (key, context) => {
+  if (context && T.is_actual_delivery(context) && own(actualDeliveryLabels, key)) return actualDeliveryLabels[key];
+  if (
+    context &&
+    context.delivery_source === 'planned' &&
+    context.risk === 'overdue' &&
+    context.completion_state &&
+    context.completion_state !== 'complete' &&
+    own(unscheduledOverdueLabels, key)
+  ) {
+    return unscheduledOverdueLabels[key];
+  }
+  return labels[key];
+};
 
 const exactNumberTitle = (item) => (typeof item === 'number' && Number.isFinite(item) ? String(item) : undefined);
 function displayTitle(value, key, context) {

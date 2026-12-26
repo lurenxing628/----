@@ -79,6 +79,7 @@ class WorkbenchRequestLifecycle:
         self._failures = 0
         self._owner: Optional[MaintenanceOwner] = None
         self._drain_hooks: List[Callable[[], None]] = []
+        self._idle_hooks: List[Callable[[], None]] = []
 
     def register_drain_hook(self, callback: Callable[[], None]) -> None:
         """Run ``callback`` outside the lifecycle lock once admission leaves ``accepting``."""
@@ -90,6 +91,20 @@ class WorkbenchRequestLifecycle:
                 run_now = True
         if run_now:
             callback()
+
+    def register_idle_hook(self, callback: Callable[[], None]) -> Callable[[], None]:
+        """Run ``callback`` outside the lifecycle lock whenever the last active request ticket releases."""
+        with self._condition:
+            self._idle_hooks.append(callback)
+
+        def unregister() -> None:
+            with self._condition:
+                try:
+                    self._idle_hooks.remove(callback)
+                except ValueError:
+                    return
+
+        return unregister
 
     @property
     def status(self):
@@ -112,6 +127,7 @@ class WorkbenchRequestLifecycle:
 
     def release(self, ticket: RequestTicket) -> None:
         hooks: List[Callable[[], None]] = []
+        idle_hooks: List[Callable[[], None]] = []
         with self._condition:
             if ticket.finished:
                 return
@@ -123,8 +139,12 @@ class WorkbenchRequestLifecycle:
                 self._failures += 1
                 self._state = "stopping"
                 hooks, self._drain_hooks = self._drain_hooks, []
+            if not self._active:
+                idle_hooks = list(self._idle_hooks)
             self._condition.notify_all()
         for hook in hooks:
+            hook()
+        for hook in idle_hooks:
             hook()
 
     def shutdown(self, wait=True, timeout=None):
@@ -265,7 +285,7 @@ class RequestFrame:
                 if not entry.closed:
                     try:
                         self._close_entry(ticket, entry)
-                    except BaseException:
+                    except Exception:
                         self.app.logger.exception("HTTP request DB cleanup failed; lifecycle drain is unsafe")
         finally:
             self.gate.release(ticket)

@@ -40,9 +40,18 @@ func (c *CardEnv) CheckPublication(results []wire.SolveResultRow) (wire.SolveCar
 				continue
 			}
 			w := c.windows.rows[p]
+			var succIdx uint32
+			var succStartUs int64
+			var succBasis wire.FixedBasis
+			if w.succ >= 0 {
+				succIdx, succStartUs, succBasis = uint32(w.succ), w.succStartUs, w.succBasis
+			} else {
+				fixed := c.windows.seedStarts[i]
+				succIdx, succStartUs, succBasis = uint32(i), fixed.startUs, fixed.basis
+			}
 			return wire.SolveCardRejectionRow{
 				Code: wire.SolveRejectPredBlockedByFixed, OpIdx: p,
-				SuccOpIdx: uint32(w.succ), SuccStartUs: w.succStartUs, SuccBasis: w.succBasis,
+				SuccOpIdx: succIdx, SuccStartUs: succStartUs, SuccBasis: succBasis,
 			}, true
 		}
 	}

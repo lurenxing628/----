@@ -11,7 +11,6 @@ import logging
 import os
 import pickle
 import platform
-import re
 import signal
 import sqlite3
 import subprocess
@@ -605,42 +604,66 @@ def test_go_toolchain_must_be_a_runnable_go_1_27(tmp_path, monkeypatch, fresh_go
     assert str(tmp_path) in str(missing.value)
 
 
-_FUZZ_DOMAIN_PACKAGES = {
-    "internal/calendar",
-    "internal/num",
-    "internal/project",
-    "internal/model",
-    "internal/slot",
-    "internal/preflight",
-    "internal/eval",
-    "internal/decode",
-    "internal/search",
-}
+def test_fuzz_seed_event_verification_requires_all_domain_packages_and_nonzero_seeds():
+    import json
 
+    from tools import run_solver_go_fuzz as fuzz_mod
 
-def test_fuzz_patrol_finds_native_targets_in_every_domain_package_and_passes_their_seed_corpora():
-    # 巡检脚本按 go test -list 列出的真实目标运行：9 个领域包都有原生 Fuzz、合计至少 14 个，默认模式跑完全部种子语料退出 0，
-    # 汇总行报出的通过目标数等于发现目标数，种子子测试数多于目标数（每个目标都真跑过种子）。
-    completed = subprocess.run(
-        [sys.executable, "-m", "tools.run_solver_go_fuzz"],
-        cwd=str(kernel_session._REPO_ROOT),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        encoding="utf-8",
-        errors="replace",
-    )
-    assert completed.returncode == 0, completed.stdout
-    listed = dict(re.findall(r"^\[solver-go-fuzz\]   (\S+): (.+)$", completed.stdout, re.MULTILINE))
-    assert set(listed) >= _FUZZ_DOMAIN_PACKAGES, completed.stdout
-    targets = [name for names in listed.values() for name in names.split()]
-    assert len(targets) >= 14 and all(name.startswith("Fuzz") for name in targets), completed.stdout
-    summary = re.findall(
-        r"^\[solver-go-fuzz\] 种子语料通过：(\d+)/(\d+) 个目标，(\d+) 条种子$", completed.stdout, re.MULTILINE
-    )
-    assert len(summary) == 1, completed.stdout
-    passed, selected, seeds = (int(value) for value in summary[0])
-    assert passed == selected == len(targets), completed.stdout
-    assert seeds > len(targets), completed.stdout
+    assert fuzz_mod.MIN_TARGETS == 15
+    assert len(fuzz_mod.REQUIRED_PACKAGES) == 9
+
+    def _event_lines(targets, *, zero_seed_target=None, skip_pass_target=None):
+        lines = [
+            # 混入普通单测事件，核对不会误计为 Fuzz 目标
+            json.dumps(
+                {
+                    "Action": "run",
+                    "Package": f"{fuzz_mod.MODULE_PATH}/internal/decode",
+                    "Test": "TestDecodeFuzzSeedsCover",
+                }
+            ),
+            json.dumps(
+                {
+                    "Action": "pass",
+                    "Package": f"{fuzz_mod.MODULE_PATH}/internal/decode",
+                    "Test": "TestDecodeFuzzSeedsCover",
+                }
+            ),
+        ]
+        for pkg, name in targets:
+            full_pkg = f"{fuzz_mod.MODULE_PATH}/{pkg}"
+            lines.append(json.dumps({"Action": "run", "Package": full_pkg, "Test": name}))
+            if (pkg, name) != zero_seed_target:
+                lines.append(json.dumps({"Action": "pass", "Package": full_pkg, "Test": f"{name}/seed#0"}))
+            if (pkg, name) != skip_pass_target:
+                lines.append(json.dumps({"Action": "pass", "Package": full_pkg, "Test": name}))
+        return "\n".join(lines) + "\n"
+
+    base_targets = [(pkg, f"FuzzTarget{i}") for i, pkg in enumerate(fuzz_mod.REQUIRED_PACKAGES)]
+    extra_targets = [(fuzz_mod.REQUIRED_PACKAGES[i % 9], f"FuzzExtra{i}") for i in range(6)]
+    all_15 = base_targets + extra_targets
+
+    # 正例：9 包 15 目标且每个目标至少 1 条直接种子子测试通过
+    ok = fuzz_mod.verify_seed_events(fuzz_mod.read_seed_events(_event_lines(all_15)))
+    assert ok.coverage_errors == []
+    assert ok.missing == []
+    assert len(ok.targets) == 15 and ok.seeds == 15
+
+    # 负例 1：顶层 pass 但 0 条种子子测试必须拦截（防空种子假绿）
+    zero_res = fuzz_mod.verify_seed_events(fuzz_mod.read_seed_events(_event_lines(all_15, zero_seed_target=all_15[0])))
+    assert zero_res.coverage_errors == []
+    assert zero_res.missing == [fuzz_mod.FuzzTarget(*all_15[0])]
+
+    # 负例 2：顶层 run 但未 pass（如被跳过）不得在目标集中消失且必须拦截
+    skip_res = fuzz_mod.verify_seed_events(fuzz_mod.read_seed_events(_event_lines(all_15, skip_pass_target=all_15[1])))
+    assert skip_res.missing == [fuzz_mod.FuzzTarget(*all_15[1])]
+
+    # 负例 3：少于 15 目标或缺必需领域包必须拦截
+    short_res = fuzz_mod.verify_seed_events(fuzz_mod.read_seed_events(_event_lines(all_15[:-1])))
+    assert any("15" in err for err in short_res.coverage_errors)
+    without_first_pkg = [item for item in all_15 if item[0] != fuzz_mod.REQUIRED_PACKAGES[0]]
+    missing_pkg_res = fuzz_mod.verify_seed_events(fuzz_mod.read_seed_events(_event_lines(without_first_pkg)))
+    assert any(fuzz_mod.REQUIRED_PACKAGES[0] in err for err in missing_pkg_res.coverage_errors)
 
 
 def test_dev_build_compiles_a_host_native_kernel_whatever_go_settings_the_shell_left_behind(
@@ -672,3 +695,123 @@ def test_dev_build_compiles_a_host_native_kernel_whatever_go_settings_the_shell_
     monkeypatch.setenv("APS_GO_WIN7_BIN", sys.executable)
     with pytest.raises(KernelToolchainError, match="APS_GO_WIN7_BIN"):
         solver_binary_path()
+
+
+def test_frame_limit_locked_decode_discard_stderr_cleanup_and_core_logger(
+    solver_exe, tmp_path, monkeypatch, caplog, kernel_log
+):
+    """核对请求/响应帧限、锁内解码并发阻塞与坏进程废弃、空 stderr 清理容错与 AppLogger 共享 core 双日志实写。"""
+    import io
+    import struct
+
+    from core.infrastructure.logging import AppLogger
+
+    # 1) 请求超帧限在启动子进程前即拒（0 进程拉起），走公开 project() 入口。
+    session = _session(solver_exe, tmp_path)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(wire, "MAX_WIRE_BODY_BYTES", 16)
+            with pytest.raises(KernelProtocolError, match="超限"):
+                session.project(_summary(5))
+        assert session._generation == 0
+
+        # 2) 响应帧头 det_len + obs_len > MAX_WIRE_BODY_BYTES 在分配正文前即拒。
+        bad_header = struct.pack(
+            "<QBBHIII",
+            wire.WIRE_SCHEMA_HASH,
+            wire.FRAME_OK,
+            wire.CMD_PROJECT,
+            0,
+            1,
+            wire.MAX_WIRE_BODY_BYTES,
+            8,
+        )
+        fake_pipes = kernel_session.KernelPipes(
+            popen=None,  # type: ignore[arg-type]
+            stdin=io.BytesIO(),  # type: ignore[arg-type]
+            stdout=io.BytesIO(bad_header),  # type: ignore[arg-type]
+            stderr_log=io.BytesIO(),
+        )
+        with pytest.raises(KernelProtocolError, match="超限"):
+            kernel_session._exchange(fake_pipes, wire.CMD_PROJECT, 1, b"")
+
+        # 3) 首请求解码挂起时次请求必在 _call_lock 外阻塞；首请求解码抛 WireFormatError 释锁前废弃第 1 代，次请求在第 2 代成功。
+        _assert_summary(session.project(_summary(5)), 5)
+        assert session._generation == 1
+        real_decode = wire.decode_project_response
+        decode_entered, release_decode = threading.Event(), threading.Event()
+        injected = {"done": False}
+
+        def fail_once_blocking(data):
+            if not injected["done"]:
+                injected["done"] = True
+                decode_entered.set()
+                assert release_decode.wait(timeout=10)
+                raise wire.WireFormatError("injected corrupt body")
+            return real_decode(data)
+
+        monkeypatch.setattr(wire, "decode_project_response", fail_once_blocking)
+        first_thread, first_outcome = _run_in_thread(lambda: session.project(_summary(6)))
+        assert decode_entered.wait(timeout=10)
+        second_thread, second_outcome = _run_in_thread(lambda: session.project(_summary(7)))
+        second_thread.join(0.15)
+        assert second_thread.is_alive(), "锁内解码未结束前，次请求不得越过 _call_lock 复用第 1 代进程"
+        assert session._generation == 1
+        release_decode.set()
+        first_thread.join(10)
+        second_thread.join(10)
+        assert not first_thread.is_alive() and not second_thread.is_alive()
+        assert isinstance(first_outcome["error"], KernelProtocolError)
+        assert "解码失败" in str(first_outcome["error"])
+        _assert_summary(second_outcome["value"], 7)
+        assert [generation for generation, _ in _events(kernel_log, _STARTED)] == [1, 2]
+        ((discarded_gen, discarded_reason, _returncode),) = _events(kernel_log, _DISCARDED)
+        assert discarded_gen == 1 and discarded_reason.startswith("WireFormatError")
+    finally:
+        session.close()
+
+    # 4) remove_empty_stderr_log 对不存在静默返回，对其他 OSError 仅记 warning 不抛出。
+    kernel_session.remove_empty_stderr_log(str(tmp_path / "missing.stderr.log"))
+    empty_file = tmp_path / "locked.stderr.log"
+    empty_file.write_bytes(b"")
+    monkeypatch.setattr(os, "remove", lambda _p: (_ for _ in ()).throw(PermissionError("locked")))
+    with caplog.at_level(logging.WARNING, logger=_LOGGER):
+        kernel_session.remove_empty_stderr_log(str(empty_file))
+    assert "清理空的内核 stderr 日志失败" in caplog.text
+
+    # 5) AppLogger：APS 独占管理、core 共享 handlers 且保持 propagate=True 供 caplog，实发 INFO/ERROR 双日志文件真实命中。
+    log_dir = tmp_path / "app-logs"
+    app_logger = AppLogger(app_name="APS", log_dir=str(log_dir), log_level="WARNING")
+    app_logger2 = None
+    try:
+        core_logger = logging.getLogger("core")
+        assert core_logger.propagate is True
+        assert core_logger.handlers == app_logger.logger.handlers
+        assert core_logger.level == logging.WARNING
+        app_logger2 = AppLogger(app_name="APS", log_dir=str(log_dir), log_level="INFO")
+        assert app_logger2.logger.level == logging.INFO and core_logger.level == logging.INFO
+        error_path = os.path.abspath(str(log_dir / "aps_error.log"))
+        for handler in app_logger2.logger.handlers:
+            if isinstance(handler, logging.FileHandler) and os.path.abspath(handler.baseFilename) == error_path:
+                assert handler.level == logging.ERROR
+            else:
+                assert handler.level == logging.INFO
+
+        probe_logger = logging.getLogger("core.test_kernel_dual_log")
+        info_marker = "core-dual-log-info-probe"
+        error_marker = "core-dual-log-error-probe"
+        probe_logger.info(info_marker)
+        probe_logger.error(error_marker)
+        for handler in app_logger2.logger.handlers:
+            handler.flush()
+        main_log_text = (log_dir / "aps.log").read_text(encoding="utf-8")
+        error_log_text = (log_dir / "aps_error.log").read_text(encoding="utf-8")
+        assert main_log_text.count(info_marker) == 1
+        assert main_log_text.count(error_marker) == 1
+        assert error_log_text.count(info_marker) == 0
+        assert error_log_text.count(error_marker) == 1
+    finally:
+        if app_logger2 is not None:
+            app_logger2._reset_handlers()
+        else:
+            app_logger._reset_handlers()

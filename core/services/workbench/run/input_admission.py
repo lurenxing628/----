@@ -22,8 +22,6 @@ def prepare_candidate_admission(*, prepared: PreparedPreflight) -> PreparedAdmis
     """The run's business input from the preflight's own handoff: its selection, official plan, admitted execution
     scope, configuration and held arrangements."""
     try:
-        if prepared.config_error is not None:
-            raise prepared.config_error.with_traceback(None)
         business_input = prepare_business_input(
             prepared.run_input,
             prepared.execution_projections,

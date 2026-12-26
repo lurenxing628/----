@@ -12,11 +12,16 @@ from typing import Any, Dict, List, Tuple
 
 import openpyxl
 import pytest
+from openpyxl.chart import BarChart, Reference
 
+from core.errors import BusinessError, ErrorCode, ValidationError
+from core.models.operation_log_labels import operation_log_summary
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_field_report_file import HEADERS as FIELD_REPORT_HEADERS
 from core.models.workbench_resource_file import column_label
 from core.services.workbench.execution.field_report_files_codec import decode_reports
+from core.services.workbench.facts.file_source import UNCACHED_FORMULA_MESSAGE
+from core.shared.app_error_messages import user_visible_app_error_message
 from tests._support.schema_template import clone_schema_db
 from tests._support.sqlite_connection import open_test_connection
 from tests.workbench.wb_web_api_support import seeded_db_path as seeded_db_path
@@ -55,17 +60,17 @@ def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[()]
             'VALUES (\'SP1\', 0, 0, \'[{"start":"08:00","end":"16:00","day_offset":0}]\')'
         )
         conn.execute(
-            "INSERT INTO Machines(machine_id, name, category, status, remark, team_id, created_at, updated_at) "
-            "VALUES ('M1', '数控车1', 'precision', 'active', '旧设备备注', 'T1', ?, ?)",
+            "INSERT INTO Machines(machine_id, name, category, status, remark, created_at, updated_at) "
+            "VALUES ('M1', '数控车1', 'precision', 'active', '旧设备备注', ?, ?)",
             (STAMP, STAMP),
         )
         conn.execute("INSERT INTO MachineOpTypes(machine_id, op_type_id) VALUES ('M1', 'OT1')")
         conn.execute("INSERT INTO WorkbenchMachineGroupMembers(machine_id, group_id) VALUES ('M1', 'MG1')")
         conn.execute(
-            "INSERT INTO Operators(operator_id, name, status, max_concurrent_machines, remark, team_id, created_at, updated_at) VALUES "
-            "('O-UNDECL', '未登记员', 'active', 1, '旧人员备注', 'T1', ?, ?), "
-            "('O-EMPTY', '无技能员', 'active', 1, '', 'T1', ?, ?), "
-            "('O-SKILL', '有技能员', 'active', 1, '有技能备注', 'T1', ?, ?)",
+            "INSERT INTO Operators(operator_id, name, status, max_concurrent_machines, remark, created_at, updated_at) VALUES "
+            "('O-UNDECL', '未登记员', 'active', 1, '旧人员备注', ?, ?), "
+            "('O-EMPTY', '无技能员', 'active', 1, '', ?, ?), "
+            "('O-SKILL', '有技能员', 'active', 1, '有技能备注', ?, ?)",
             (STAMP, STAMP, STAMP, STAMP, STAMP, STAMP),
         )
         conn.execute(
@@ -160,47 +165,54 @@ def _confirm_preview(client: Any, url: str, preview: Dict[str, Any], request_key
     return resp.get_json()
 
 
+def _import_commit(
+    client: Any, base_url: str, content: bytes, request_key: str, *, fmt: str = "csv", extra: Dict[str, Any] = None
+) -> Dict[str, Any]:
+    prev = _upload_preview(client, f"{base_url}/preview", content, fmt=fmt, extra=extra)
+    return _confirm_preview(client, f"{base_url}/confirm", prev, request_key)
+
+
+def _export_entity(client: Any, kind: str, *, fmt: str = "csv") -> bytes:
+    listed = client.get(f"{API}/entities/{kind}").get_json()
+    ep = client.post(
+        f"{API}/exports/{kind}/preview",
+        json={"selection": "all", "scope": {}, "snapshot_ref": listed["meta"]["snapshot_ref"]},
+    ).get_json()["data"]
+    dl = client.get(f"{API}/exports/{kind}", query_string={"export_ref": ep["export_ref"], "format": fmt})
+    assert dl.status_code == 200
+    return dl.data
+
+
 def test_clearable_columns_clear_keep_and_escape_roundtrip_across_all_a_class_files(env: Tuple[Any, Path]) -> None:
     client, db_path = env
 
     # 1) 物料：已有值填“清除”清空为 None，空白格保持原值，\清除 落库为字面量“清除”并可导出/回导往返保真（CSV + XLSX）
-    mat_csv = _csv_bytes(
-        ("物料编号", "规格", "单位", "备注"),
-        [["MAT-1", "清除", "", r"\清除"]],
+    _import_commit(
+        client,
+        f"{API}/imports/material",
+        _csv_bytes(("物料编号", "规格", "单位", "备注"), [["MAT-1", "清除", "", r"\清除"]]),
+        "clear-proto-mat-01",
     )
-    mat_prev = _upload_preview(client, f"{API}/imports/material/preview", mat_csv)
-    _confirm_preview(client, f"{API}/imports/material/confirm", mat_prev, "clear-proto-mat-01")
+    mat_detail = client.get(f"{API}/entities/material/{_ref(db_path, 'material', 'MAT-1')}").get_json()["data"]
+    assert (mat_detail["fields"]["spec"], mat_detail["fields"]["unit"], mat_detail["fields"]["remark"]) == (
+        None,
+        "kg",
+        "清除",
+    )
 
-    mat_ref = _ref(db_path, "material", "MAT-1")
-    mat_detail = client.get(f"{API}/entities/material/{mat_ref}").get_json()["data"]
-    assert mat_detail["fields"]["spec"] is None
-    assert mat_detail["fields"]["unit"] == "kg"
-    assert mat_detail["fields"]["remark"] == "清除"
-
-    mat_list = client.get(f"{API}/entities/material").get_json()
-    mat_ep = client.post(
-        f"{API}/exports/material/preview",
-        json={"selection": "all", "scope": {}, "snapshot_ref": mat_list["meta"]["snapshot_ref"]},
-    ).get_json()["data"]
     for fmt in ("csv", "xlsx"):
-        dl = client.get(f"{API}/exports/material", query_string={"export_ref": mat_ep["export_ref"], "format": fmt})
-        assert dl.status_code == 200
+        raw = _export_entity(client, "material", fmt=fmt)
         if fmt == "csv":
-            rows = _parse_csv_dicts(dl.data)
-            mat1 = next(r for r in rows if r["物料编号"] == "'MAT-1")
-            assert mat1["规格"] == "'清除"
-            assert mat1["单位"] == "'kg"
-            assert mat1["备注"] == r"'\清除"
+            mat1 = next(r for r in _parse_csv_dicts(raw) if r["物料编号"] == "'MAT-1")
+            assert (mat1["规格"], mat1["单位"], mat1["备注"]) == ("'清除", "'kg", r"'\清除")
         else:
-            wb = openpyxl.load_workbook(BytesIO(dl.data))
+            wb = openpyxl.load_workbook(BytesIO(raw))
             ws = wb.worksheets[0]
             headers = [cell.value for cell in ws[1]]
             xlsx_rows = [dict(zip(headers, [cell.value for cell in row])) for row in ws.iter_rows(min_row=2)]
             mat1 = next(r for r in xlsx_rows if r["物料编号"] == "MAT-1")
-            assert mat1["规格"] == "清除"
-            assert mat1["单位"] == "kg"
-            assert mat1["备注"] == r"\清除"
-        rt_prev = _upload_preview(client, f"{API}/imports/material/preview", dl.data, fmt=fmt)
+            assert (mat1["规格"], mat1["单位"], mat1["备注"]) == ("清除", "kg", r"\清除")
+        rt_prev = _upload_preview(client, f"{API}/imports/material/preview", raw, fmt=fmt)
         assert rt_prev["can_confirm"] is True
         assert {(r["business_code"], r["result"]) for r in rt_prev["rows"]} == {
             ("MAT-1", "unchanged"),
@@ -210,38 +222,36 @@ def test_clearable_columns_clear_keep_and_escape_roundtrip_across_all_a_class_fi
 
     # 2) 资源（设备 + 外协工种）：设备组编号清空为 None、名称留空保持、备注 \清除 往返保真；工种外协周期策略清空
     mach_headers = tuple(column_label("machine", k) for k in ("business_code", "label", "group_code", "remark"))
-    mach_csv = _csv_bytes(mach_headers, [["M1", "", "清除", r"\清除"]])
-    mach_prev = _upload_preview(client, f"{API}/imports/machine/preview", mach_csv)
-    _confirm_preview(client, f"{API}/imports/machine/confirm", mach_prev, "clear-proto-mach-01")
-
-    m1_ref = _ref(db_path, "machine", "M1")
-    m1_detail = client.get(f"{API}/entities/machine/{m1_ref}").get_json()["data"]
-    assert m1_detail["label"] == "数控车1"
-    assert m1_detail["fields"]["remark"] == "清除"
+    _import_commit(
+        client,
+        f"{API}/imports/machine",
+        _csv_bytes(mach_headers, [["M1", "", "清除", r"\清除"]]),
+        "clear-proto-mach-01",
+    )
+    m1_detail = client.get(f"{API}/entities/machine/{_ref(db_path, 'machine', 'M1')}").get_json()["data"]
+    assert m1_detail["label"] == "数控车1" and m1_detail["fields"]["remark"] == "清除"
     with closing(open_test_connection(str(db_path))) as conn:
         assert (
             conn.execute("SELECT group_id FROM WorkbenchMachineGroupMembers WHERE machine_id='M1'").fetchone() is None
         )
 
-    mach_list = client.get(f"{API}/entities/machine").get_json()
-    mach_ep = client.post(
-        f"{API}/exports/machine/preview",
-        json={"selection": "all", "scope": {}, "snapshot_ref": mach_list["meta"]["snapshot_ref"]},
-    ).get_json()["data"]
-    mach_dl = client.get(f"{API}/exports/machine", query_string={"export_ref": mach_ep["export_ref"], "format": "csv"})
-    assert mach_dl.status_code == 200
-    m1_exported = next(
-        r for r in _parse_csv_dicts(mach_dl.data) if r[column_label("machine", "business_code")] == "'M1"
-    )
-    assert m1_exported[column_label("machine", "group_code")] == "'清除"
-    assert m1_exported[column_label("machine", "remark")] == r"'\清除"
-    mach_rt = _upload_preview(client, f"{API}/imports/machine/preview", mach_dl.data)
+    mach_raw = _export_entity(client, "machine")
+    m1_exported = next(r for r in _parse_csv_dicts(mach_raw) if r[column_label("machine", "business_code")] == "'M1")
+    assert (
+        m1_exported[column_label("machine", "group_code")],
+        m1_exported[column_label("machine", "remark")],
+    ) == ("'清除", r"'\清除")
+    mach_rt = _upload_preview(client, f"{API}/imports/machine/preview", mach_raw)
     assert mach_rt["can_confirm"] is True and [r["result"] for r in mach_rt["rows"]] == ["unchanged"]
 
     ot_headers = tuple(column_label("op_type", k) for k in ("business_code", "default_merge_mode", "remark"))
-    ot_csv = _csv_bytes(ot_headers, [["OT-EXT", "清除", ""]])
-    ot_prev = _upload_preview(client, f"{API}/imports/op_type/preview", ot_csv, extra={"category": "external"})
-    _confirm_preview(client, f"{API}/imports/op_type/confirm", ot_prev, "clear-proto-ot-01")
+    _import_commit(
+        client,
+        f"{API}/imports/op_type",
+        _csv_bytes(ot_headers, [["OT-EXT", "清除", ""]]),
+        "clear-proto-ot-01",
+        extra={"category": "external"},
+    )
     with closing(open_test_connection(str(db_path))) as conn:
         assert (
             conn.execute("SELECT default_merge_mode FROM WorkbenchOpTypePolicies WHERE op_type_id='OT-EXT'").fetchone()
@@ -250,16 +260,19 @@ def test_clearable_columns_clear_keep_and_escape_roundtrip_across_all_a_class_fi
         assert conn.execute("SELECT remark FROM OpTypes WHERE op_type_id='OT-EXT'").fetchone()[0] == "旧外协备注"
 
     # 3) 工艺路线文件：备注清空为 None、名称与路线留空保持、\清除 落库与导出/回导往返保真
-    route_clear = _csv_bytes(("图号", "名称", "工艺路线", "备注"), [["P1", "", "", "清除"]])
-    r_prev1 = _upload_preview(client, f"{API}/process-files/route/preview", route_clear)
-    _confirm_preview(client, f"{API}/process-files/route/confirm", r_prev1, "clear-proto-route-01")
+    _import_commit(
+        client,
+        f"{API}/process-files/route",
+        _csv_bytes(("图号", "名称", "工艺路线", "备注"), [["P1", "", "", "清除"]]),
+        "clear-proto-route-01",
+    )
     with closing(open_test_connection(str(db_path))) as conn:
         p1_row = conn.execute("SELECT part_name, route_raw, remark FROM Parts WHERE part_no='P1'").fetchone()
         assert (p1_row["part_name"], p1_row["route_raw"], p1_row["remark"]) == ("主轴", "10: 车削", None)
 
-    route_lit = _csv_bytes(("图号", "备注"), [["P1", r"\清除"]])
-    r_prev2 = _upload_preview(client, f"{API}/process-files/route/preview", route_lit)
-    _confirm_preview(client, f"{API}/process-files/route/confirm", r_prev2, "clear-proto-route-02")
+    _import_commit(
+        client, f"{API}/process-files/route", _csv_bytes(("图号", "备注"), [["P1", r"\清除"]]), "clear-proto-route-02"
+    )
     with closing(open_test_connection(str(db_path))) as conn:
         assert conn.execute("SELECT remark FROM Parts WHERE part_no='P1'").fetchone()[0] == "清除"
 
@@ -275,11 +288,11 @@ def test_clearable_columns_clear_keep_and_escape_roundtrip_across_all_a_class_fi
         },
     )
     assert p_ep_resp.status_code == 200, p_ep_resp.get_json()
-    p_ep = p_ep_resp.get_json()["data"]
-    p_dl = client.get(f"{API}/process-files/route/export", query_string={"export_ref": p_ep["export_ref"]})
+    p_dl = client.get(
+        f"{API}/process-files/route/export", query_string={"export_ref": p_ep_resp.get_json()["data"]["export_ref"]}
+    )
     assert p_dl.status_code == 200, p_dl.get_json()
-    p1_exported = next(r for r in _parse_csv_dicts(p_dl.data) if r["图号"] == "'P1")
-    assert p1_exported["备注"] == r"'\清除"
+    assert next(r for r in _parse_csv_dicts(p_dl.data) if r["图号"] == "'P1")["备注"] == r"'\清除"
     p_rt = _upload_preview(client, f"{API}/process-files/route/preview", p_dl.data)
     assert p_rt["can_confirm"] is True and [r["result"] for r in p_rt["rows"]] == ["unchanged"]
 
@@ -287,28 +300,25 @@ def test_clearable_columns_clear_keep_and_escape_roundtrip_across_all_a_class_fi
     tpl = client.get(f"{API}/calendar-files/work_calendar/template", query_string={"format": "csv"})
     assert tpl.status_code == 200
     cal_headers = tuple(next(csv.reader(StringIO(tpl.data.decode("utf-8-sig")))))
-    cal_seed = _csv_bytes(cal_headers, [["2026-11-10", "工作日", "08:00", "16:00", "100", "是", "是", "旧日历备注"]])
-    _confirm_preview(
+    _import_commit(
         client,
-        f"{API}/calendar-files/work_calendar/confirm",
-        _upload_preview(client, f"{API}/calendar-files/work_calendar/preview", cal_seed),
+        f"{API}/calendar-files/work_calendar",
+        _csv_bytes(cal_headers, [["2026-11-10", "工作日", "08:00", "16:00", "100", "是", "是", "旧日历备注"]]),
         "clear-proto-cal-01",
     )
-    cal_clear = _csv_bytes(("日期", "备注"), [["2026-11-10", "清除"]])
-    _confirm_preview(
+    _import_commit(
         client,
-        f"{API}/calendar-files/work_calendar/confirm",
-        _upload_preview(client, f"{API}/calendar-files/work_calendar/preview", cal_clear),
+        f"{API}/calendar-files/work_calendar",
+        _csv_bytes(("日期", "备注"), [["2026-11-10", "清除"]]),
         "clear-proto-cal-02",
     )
     with closing(open_test_connection(str(db_path))) as conn:
         assert conn.execute("SELECT remark FROM WorkCalendar WHERE date='2026-11-10'").fetchone()[0] is None
 
-    cal_lit = _csv_bytes(("日期", "备注"), [["2026-11-10", r"\清除"]])
-    _confirm_preview(
+    _import_commit(
         client,
-        f"{API}/calendar-files/work_calendar/confirm",
-        _upload_preview(client, f"{API}/calendar-files/work_calendar/preview", cal_lit),
+        f"{API}/calendar-files/work_calendar",
+        _csv_bytes(("日期", "备注"), [["2026-11-10", r"\清除"]]),
         "clear-proto-cal-03",
     )
     with closing(open_test_connection(str(db_path))) as conn:
@@ -323,8 +333,7 @@ def test_clearable_columns_clear_keep_and_escape_roundtrip_across_all_a_class_fi
         query_string={"export_ref": cal_ep["export_ref"], "format": "csv"},
     )
     assert cal_dl.status_code == 200
-    c_exported = next(r for r in _parse_csv_dicts(cal_dl.data) if r["日期"] == "'2026-11-10")
-    assert c_exported["备注"] == r"'\清除"
+    assert next(r for r in _parse_csv_dicts(cal_dl.data) if r["日期"] == "'2026-11-10")["备注"] == r"'\清除"
     cal_rt = _upload_preview(client, f"{API}/calendar-files/work_calendar/preview", cal_dl.data)
     assert cal_rt["can_confirm"] is True and [r["result"] for r in cal_rt["rows"]] == ["unchanged"]
 
@@ -333,25 +342,22 @@ def test_zero_legacy_compatibility_and_conflict_family_escaping(env: Tuple[Any, 
     client, db_path = env
 
     # 1) \N 不再触发清空，而是按字面量原样落库并原样导出；普通反斜杠路径不被双写，\清除 / \\清除 冲突族精确往返
-    mat_literal_csv = _csv_bytes(("物料编号", "规格", "单位", "备注"), [["MAT-0", r"\N", r"C:\bin", r"\\清除"]])
-    mat_prev = _upload_preview(client, f"{API}/imports/material/preview", mat_literal_csv)
-    _confirm_preview(client, f"{API}/imports/material/confirm", mat_prev, "literal-backslash-mat-01")
+    _import_commit(
+        client,
+        f"{API}/imports/material",
+        _csv_bytes(("物料编号", "规格", "单位", "备注"), [["MAT-0", r"\N", r"C:\bin", r"\\清除"]]),
+        "literal-backslash-mat-01",
+    )
     with closing(open_test_connection(str(db_path))) as conn:
         spec, unit, remark = conn.execute(
             "SELECT spec, unit, remark FROM Materials WHERE material_id='MAT-0'"
         ).fetchone()
         assert (spec, unit, remark) == (r"\N", r"C:\bin", r"\清除")
 
-    mat_list = client.get(f"{API}/entities/material").get_json()
-    mat_ep = client.post(
-        f"{API}/exports/material/preview",
-        json={"selection": "all", "scope": {}, "snapshot_ref": mat_list["meta"]["snapshot_ref"]},
-    ).get_json()["data"]
-    mat_dl = client.get(f"{API}/exports/material", query_string={"export_ref": mat_ep["export_ref"], "format": "csv"})
-    assert mat_dl.status_code == 200
-    mat0 = next(r for r in _parse_csv_dicts(mat_dl.data) if r["物料编号"] == "'MAT-0")
+    mat_raw = _export_entity(client, "material")
+    mat0 = next(r for r in _parse_csv_dicts(mat_raw) if r["物料编号"] == "'MAT-0")
     assert (mat0["规格"], mat0["单位"], mat0["备注"]) == (r"'\N", r"'C:\bin", r"'\\清除")
-    mat_rt = _upload_preview(client, f"{API}/imports/material/preview", mat_dl.data)
+    mat_rt = _upload_preview(client, f"{API}/imports/material/preview", mat_raw)
     assert mat_rt["can_confirm"] is True
     assert {(r["business_code"], r["result"]) for r in mat_rt["rows"]} == {
         ("MAT-1", "unchanged"),
@@ -384,18 +390,12 @@ def test_zero_legacy_compatibility_and_conflict_family_escaping(env: Tuple[Any, 
         ]
         assert skills == ["清除"]
 
-    op_list = client.get(f"{API}/entities/operator").get_json()
-    op_ep = client.post(
-        f"{API}/exports/operator/preview",
-        json={"selection": "all", "scope": {}, "snapshot_ref": op_list["meta"]["snapshot_ref"]},
-    ).get_json()["data"]
-    op_dl = client.get(f"{API}/exports/operator", query_string={"export_ref": op_ep["export_ref"], "format": "csv"})
-    assert op_dl.status_code == 200
+    op_raw = _export_entity(client, "operator")
     o_skill_row = next(
-        r for r in _parse_csv_dicts(op_dl.data) if r[column_label("operator", "business_code")] == "'O-SKILL"
+        r for r in _parse_csv_dicts(op_raw) if r[column_label("operator", "business_code")] == "'O-SKILL"
     )
     assert o_skill_row[column_label("operator", "skill_codes")] == r"'\清除"
-    op_rt = _upload_preview(client, f"{API}/imports/operator/preview", op_dl.data)
+    op_rt = _upload_preview(client, f"{API}/imports/operator/preview", op_raw)
     assert op_rt["can_confirm"] is True
     assert {(r["business_code"], r["result"]) for r in op_rt["rows"]} == {
         ("O-UNDECL", "unchanged"),
@@ -715,3 +715,274 @@ def test_material_on_hand_no_false_low_stock_and_master_overview_issues_csv_cont
             if idx == 1:
                 continue  # 编号列是业务编码，非规则码
             assert _ENGLISH_RULE_CODE_RE.search(cell) is None, f"Unexpected English rule code in cell: {cell!r}"
+
+
+def _build_chartsheet_first_xlsx(headers: Tuple[str, ...], row_values: List[Any]) -> bytes:
+    """用 openpyxl 原生 API 构造首张标签为图表页、第二张标签为含未缓存公式的工作簿。"""
+    wb = openpyxl.Workbook()
+    ws = wb.worksheets[0]
+    ws.title = "数据表"
+    ws.append(list(headers))
+    ws.append(row_values)
+    chart = BarChart()
+    chart.add_data(Reference(ws, min_col=3, min_row=2, max_row=2))
+    wb.create_chartsheet("图表", 0).add_chart(chart)
+    out = BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
+def test_preview_retained_refresh_vs_prune_and_chartsheet_first_xlsx(env: Tuple[Any, Path]) -> None:
+    client, db_path = env
+
+    # 1) 首次剔错进入保留源；第二轮产生新错后，用该错误票再 refresh 仍保 [(2,1),(4,0)]，再 prune 得 [(4,0)]
+    csv_bytes = _csv_bytes(
+        ("物料编号", "名称", "单位"), [["MAT-1", "", "清除"], ["MAT-BAD", "", "kg"], ["MAT-0", "", "kg"]]
+    )
+    initial = _upload_preview(client, f"{API}/imports/material/preview", csv_bytes)
+    assert initial["can_confirm"] is False
+    assert [r["business_code"] for r in initial["rows"]] == ["MAT-1", "MAT-BAD", "MAT-0"]
+
+    bad_action = client.post(
+        f"{API}/imports/material/preview-retained",
+        json={"preview_ref": initial["preview_ref"], "action": "unknown"},
+    )
+    assert bad_action.status_code == 400 and bad_action.get_json()["error"]["code"] == "invalid_input"
+
+    pruned = client.post(
+        f"{API}/imports/material/preview-retained",
+        json={"preview_ref": initial["preview_ref"], "action": "prune"},
+    ).get_json()["data"]
+    assert pruned["can_confirm"] is True
+    assert [(r["row"], r["business_code"]) for r in pruned["rows"]] == [(2, "MAT-1"), (4, "MAT-0")]
+
+    with closing(open_test_connection(str(db_path))) as conn:
+        conn.execute(
+            "INSERT INTO Batches(batch_id, part_no, part_name, quantity) VALUES ('B-MAT-LOCK', 'P1', '主轴', 1)"
+        )
+        conn.execute(
+            "INSERT INTO BatchMaterials(batch_id, material_id, required_qty, ready_status) "
+            "VALUES ('B-MAT-LOCK', 'MAT-1', 1.0, 'no')"
+        )
+        conn.commit()
+
+    refreshed = client.post(
+        f"{API}/imports/material/preview-retained",
+        json={"preview_ref": pruned["preview_ref"], "action": "refresh"},
+    ).get_json()["data"]
+    assert refreshed["can_confirm"] is False
+    assert [(r["row"], len(r["errors"])) for r in refreshed["rows"]] == [(2, 1), (4, 0)]
+
+    refreshed_again = client.post(
+        f"{API}/imports/material/preview-retained",
+        json={"preview_ref": refreshed["preview_ref"], "action": "refresh"},
+    ).get_json()["data"]
+    assert refreshed_again["can_confirm"] is False
+    assert [(r["row"], len(r["errors"])) for r in refreshed_again["rows"]] == [(2, 1), (4, 0)]
+
+    pruned_second = client.post(
+        f"{API}/imports/material/preview-retained",
+        json={"preview_ref": refreshed_again["preview_ref"], "action": "prune"},
+    ).get_json()["data"]
+    assert pruned_second["can_confirm"] is True
+    assert [(r["row"], len(r["errors"])) for r in pruned_second["rows"]] == [(4, 0)]
+
+    # 2) M03：首张标签为 /chartsheet、第二张标签为 /worksheet 时命中未缓存公式格；并复用该全错来源验剔空保护 422
+    xlsx_bytes = _build_chartsheet_first_xlsx(("物料编号", "名称", "库存数量"), ["MAT-FORMULA", "公式料", "=1+1"])
+    formula_prev = _upload_preview(client, f"{API}/imports/material/preview", xlsx_bytes, fmt="xlsx")
+    assert formula_prev["can_confirm"] is False and formula_prev["rows"][0]["business_code"] == "MAT-FORMULA"
+    assert any(err["message"] == UNCACHED_FORMULA_MESSAGE for err in formula_prev["rows"][0]["errors"])
+    assert (
+        client.post(
+            f"{API}/imports/material/preview-retained",
+            json={"preview_ref": formula_prev["preview_ref"], "action": "prune"},
+        ).status_code
+        == 422
+    )
+
+
+def test_seven_file_import_families_log_once_per_commit_and_skip_replay_or_unchanged(env: Tuple[Any, Path]) -> None:
+    client, db_path = env
+
+    def _op_logs() -> List[Dict[str, Any]]:
+        with closing(open_test_connection(str(db_path))) as conn:
+            return [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT module, action, target_type, target_id, operator, detail FROM OperationLogs ORDER BY id"
+                ).fetchall()
+            ]
+
+    # 1) 物料（MAT-1 修改、MAT-0 原样 -> changed_rows=1, total_rows=2）
+    mat_prev = _upload_preview(
+        client,
+        f"{API}/imports/material/preview",
+        _csv_bytes(("物料编号", "备注"), [["MAT-1", "日志备注"], ["MAT-0", "零库存备注"]]),
+    )
+    _confirm_preview(client, f"{API}/imports/material/confirm", mat_prev, "audit-mat-commit-0001")
+    # 幂等重放不重复写日志
+    _confirm_preview(client, f"{API}/imports/material/confirm", mat_prev, "audit-mat-commit-0001")
+    # 无改动确认（unchanged）不写日志
+    mat_same = _upload_preview(
+        client, f"{API}/imports/material/preview", _csv_bytes(("物料编号", "备注"), [["MAT-1", "日志备注"]])
+    )
+    res_same = _confirm_preview(client, f"{API}/imports/material/confirm", mat_same, "audit-mat-unchanged-001")
+    assert res_same["result"] == "unchanged"
+
+    # 2) 资源（设备）
+    _import_commit(
+        client,
+        f"{API}/imports/machine",
+        _csv_bytes(
+            (column_label("machine", "business_code"), column_label("machine", "remark")), [["M1", "设备日志备注"]]
+        ),
+        "audit-mach-commit-001",
+    )
+
+    # 3) 工艺（路线）
+    _import_commit(
+        client,
+        f"{API}/process-files/route",
+        _csv_bytes(("图号", "备注"), [["P1", "工艺日志备注"]]),
+        "audit-route-commit-01",
+    )
+
+    # 4) 批次（XLSX）
+    batch_list = client.get(f"{API}/entities/batch").get_json()
+    batch_tpl = client.get(f"{API}/entities/batch/template").data
+    wb = openpyxl.load_workbook(BytesIO(batch_tpl))
+    ws = wb.worksheets[0]
+    headers = [c.value for c in ws[1]]
+    row_map = {"批次号": "B-LOG-01", "图号": "P1", "数量": 5}
+    ws.append([row_map.get(h) for h in headers])
+    batch_buf = BytesIO()
+    wb.save(batch_buf)
+    b_prev_resp = client.post(
+        f"{API}/entities/batch/import-preview",
+        data={
+            "file": (BytesIO(batch_buf.getvalue()), "batches.xlsx"),
+            "mode": "append",
+            "scope": json.dumps({}),
+            "snapshot_ref": batch_list["meta"]["snapshot_ref"],
+        },
+        content_type="multipart/form-data",
+    )
+    assert b_prev_resp.status_code == 200, b_prev_resp.get_json()
+    _confirm_preview(
+        client, f"{API}/entities/batch/import-confirm", b_prev_resp.get_json()["data"], "audit-batch-commit-01"
+    )
+
+    # 5) 可操作设备关系
+    _import_commit(
+        client,
+        f"{API}/relation-files/operator_machine",
+        _csv_bytes(("工号", "设备编号", "技能等级", "主操设备"), [["O-SKILL", "M1", "熟练", "是"]]),
+        "audit-rel-commit-0001",
+    )
+
+    # 6) 工作日历
+    wc_tpl = client.get(f"{API}/calendar-files/work_calendar/template", query_string={"format": "csv"}).data
+    wc_headers = tuple(next(csv.reader(StringIO(wc_tpl.decode("utf-8-sig")))))
+    _import_commit(
+        client,
+        f"{API}/calendar-files/work_calendar",
+        _csv_bytes(wc_headers, [["2026-11-12", "工作日", "08:00", "16:00", "100", "是", "是", "日历日志"]]),
+        "audit-wc-commit-00001",
+    )
+
+    # 7) 个人日历
+    oc_tpl = client.get(f"{API}/calendar-files/operator_calendar/template", query_string={"format": "csv"}).data
+    oc_headers = tuple(next(csv.reader(StringIO(oc_tpl.decode("utf-8-sig")))))
+    _import_commit(
+        client,
+        f"{API}/calendar-files/operator_calendar",
+        _csv_bytes(oc_headers, [["O-SKILL", "2026-11-12", "工作日", "08:00", "16:00", "100", "是", "是", "个人日志"]]),
+        "audit-oc-commit-00001",
+    )
+
+    logs = _op_logs()
+    expected_pairs = [
+        ("material", "import_material"),
+        ("equipment", "import_machine"),
+        ("process", "import_route"),
+        ("batch", "import_batch"),
+        ("personnel", "import_operator_machine"),
+        ("calendar", "import_work_calendar"),
+        ("calendar", "import_operator_calendar"),
+    ]
+    assert [(item["module"], item["action"]) for item in logs] == expected_pairs
+    for idx, item in enumerate(logs):
+        assert item["operator"] is None and item["target_id"]
+        detail = json.loads(item["detail"])
+        assert (detail["changed_rows"], detail["total_rows"]) == ((1, 2) if idx == 0 else (1, 1))
+        summary = operation_log_summary(item["module"], item["action"])
+        assert "其他模块" not in summary and "其他操作" not in summary
+
+
+def test_upload_413_file_too_large_and_business_code_error_preservation(
+    env: Tuple[Any, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from web.routes.workbench import batch_files, execution_files
+
+    client, _ = env
+    app = client.application
+
+    # 1) 物料/批次/报工三路真实单文件超限统一返回 413 file_too_large（三路互斥上限 64/40/32，分别传 65/41/33 字节锁各自 limit）
+    monkeypatch.setitem(app.config, "EXCEL_MAX_UPLOAD_BYTES", 64)
+    monkeypatch.setattr(batch_files, "MAX_BYTES", 40)
+    monkeypatch.setattr(execution_files, "BYTE_LIMIT", 32)
+    batch_snap = client.get(f"{API}/entities/batch").get_json()["meta"]["snapshot_ref"]
+    for url, form in (
+        (
+            f"{API}/imports/material/preview",
+            {"file": (BytesIO(b"a" * 65), "big.csv"), "format": "csv", "mode": "upsert"},
+        ),
+        (
+            f"{API}/entities/batch/import-preview",
+            {"file": (BytesIO(b"a" * 41), "big.xlsx"), "mode": "append", "scope": "{}", "snapshot_ref": batch_snap},
+        ),
+        (f"{API}/execution/files/preview", {"file": (BytesIO(b"a" * 33), "big.xlsx")}),
+    ):
+        over = client.post(url, data=form, content_type="multipart/form-data")
+        assert over.status_code == 413 and over.get_json()["error"]["code"] == "file_too_large", url
+
+    # 2) MAX_CONTENT_LENGTH 触发整包超限（仅 1 字节文件，确保不命中单文件上限而只命中整包上限）返回 413 file_too_large
+    monkeypatch.setitem(app.config, "MAX_CONTENT_LENGTH", 64)
+    over_body = client.post(
+        f"{API}/imports/material/preview",
+        data={"file": (BytesIO(b"b"), "tiny.csv"), "format": "csv", "mode": "upsert"},
+        content_type="multipart/form-data",
+    )
+    assert over_body.status_code == 413 and over_body.get_json()["error"]["code"] == "file_too_large"
+
+    # 3) normalize_read_failure 绝不覆盖已有 413 专用错误码信封
+    with app.test_request_context(f"{API}/imports/material/preview"):
+        from web.api_responses import failure as api_failure
+        from web.routes.workbench.pages import normalize_read_failure
+
+        for preserved_code in ("query_too_large", "export_too_large", "candidate_capacity_exceeded"):
+            kept = normalize_read_failure(api_failure(preserved_code, "超出上限。", 413))
+            assert kept.status_code == 413 and kept.get_json()["error"]["code"] == preserved_code
+
+    # 4) M12 后端：含业务编码的中文报错原样保真；纯英文、无同名 field 的系统内部字段、精确字段名与路径继续拦截
+    for kept_msg in (
+        "批次 BATCH_01 不存在",
+        "批次 batch_01 已结案",
+        "设备 CNC_01 已停用",
+        "零件 PART.01 未维护",
+        "零件 part.01 未维护",
+        "规格 100/A 不匹配",
+    ):
+        assert user_visible_app_error_message(BusinessError(ErrorCode.NOT_FOUND, kept_msg)) == kept_msg
+        assert user_visible_app_error_message(ValidationError(kept_msg, field="batch_id")) == kept_msg
+    assert user_visible_app_error_message(ValidationError("物料 valid 不可用", field="id")) == "物料 valid 不可用"
+    assert "id" not in user_visible_app_error_message(ValidationError("字段id不能为空", field="id"))
+    assert "expected_state_revision" not in user_visible_app_error_message(
+        BusinessError(ErrorCode.SCHEDULE_CONFLICT, "参数 expected_state_revision 已过期")
+    )
+    assert "database is locked" not in user_visible_app_error_message(
+        BusinessError(ErrorCode.DB_QUERY_ERROR, "database is locked")
+    )
+    assert "/etc/passwd" not in user_visible_app_error_message(
+        BusinessError(ErrorCode.NOT_FOUND, "无法读取 /etc/passwd")
+    )

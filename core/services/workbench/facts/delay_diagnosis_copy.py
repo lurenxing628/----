@@ -682,22 +682,29 @@ def build_non_kernel_diagnosis(
     issues = tuple(row.get("issues") or ())
 
     if due_state == DueState.INVALID.value:
+        missing = "due_date_missing" in issues
+        code = "due_date_missing" if missing else "due_date_invalid"
         return _assemble_stored_diagnosis(
             kind="invalid_due",
             basis=basis,
-            summary="交期填写无效，无法核算超期时长。",
+            summary="未填写交期，无法判断是否超期。" if missing else "交期填写无效，无法核算超期时长。",
             confirmed_items=[
                 _make_item(
-                    "due_date_invalid",
-                    "交期无效",
-                    "批次交期格式无效，无法核算交期截止时刻。",
+                    code,
+                    "未填写交期" if missing else "交期无效",
+                    "未填写交期，无法核算交期截止时刻。" if missing else "批次交期格式无效，无法核算交期截止时刻。",
                     references=_collect_refs(("批次编号", batch_ref)),
                 )
             ],
             possible_clues=[],
             ledger_items=[],
-            data_gaps=[{"code": "due_date_invalid", "message": "批次交期填写无效，无法判断是否超期。"}],
-            suggestion="建议先到批次管理修正交期。",
+            data_gaps=[
+                {
+                    "code": code,
+                    "message": "未填写交期，无法判断是否超期。" if missing else "批次交期填写无效，无法判断是否超期。",
+                }
+            ],
+            suggestion="建议先到批次管理补填交期。" if missing else "建议先到批次管理修正交期。",
             nav_facts={"batch_ref": batch_ref, "focuses": []},
         )
 

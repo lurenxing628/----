@@ -32,12 +32,9 @@ def test_current_startup_check_reads_structure_without_writes(tmp_path):
     ensure_schema(path, LOGGER)
     with closing(database.get_connection(path)) as conn, conn:
         _plan(conn)
-    statements = []
     with closing(database.get_connection(path)) as conn:
         conn.execute("PRAGMA query_only = ON")
-        conn.set_trace_callback(statements.append)
         database.ensure_schema_on_connection(conn, LOGGER)
-    assert statements
 
 
 def test_single_pass_indexes_are_present_and_used_for_single_column_lookups(tmp_path):
@@ -149,7 +146,7 @@ def test_retained_sql_readers_use_integer_endpoints_without_row_udf_parsing(tmp_
         rows = repo.list_planned_machine_spans_between(
             **common, machine_ids=["M1"], start=datetime(2026, 10, 15, 8), end=datetime(2026, 10, 15, 10), limit=10
         )
-        basis_rows = basis_repo.list_detail_rows_between(
+        util_rows = repo.list_utilization_operation_rows(
             **common, start=datetime(2026, 10, 15, 8), end=datetime(2026, 10, 15, 10), limit=10
         )
         # 设备 M1 上只读出那段区间，按保存的整数微秒比较；亚秒点事件不占设备时长，在 SQL 里就排除。
@@ -157,7 +154,7 @@ def test_retained_sql_readers_use_integer_endpoints_without_row_udf_parsing(tmp_
             (datetime_to_us(datetime(2026, 10, 15, 9)), datetime_to_us(datetime(2026, 10, 15, 9, 30)))
         ]
         # 利用率明细同样只读占资源时长的正时长本厂跨度，在 SQL 层排除亚秒点事件。
-        assert [(row["start_us"], row["end_us"]) for row in basis_rows] == [
+        assert [(row["start_us"], row["end_us"]) for row in util_rows] == [
             (datetime_to_us(datetime(2026, 10, 15, 8)), datetime_to_us(datetime(2026, 10, 15, 9))),
             (datetime_to_us(datetime(2026, 10, 15, 9)), datetime_to_us(datetime(2026, 10, 15, 9, 30))),
         ]
@@ -168,6 +165,7 @@ def test_retained_sql_readers_use_integer_endpoints_without_row_udf_parsing(tmp_
             finish_bounds_us=None,
             batch_ids=(),
             task_ref=None,
+            in_use_only=False,
         )
         point_us = datetime_to_us(datetime(2026, 10, 15, 8, 0, 0, 123456))
         assert len(full_basis) == 3 and (point_us, point_us) in [(row["start_us"], row["end_us"]) for row in full_basis]
@@ -195,13 +193,13 @@ def test_startup_captures_journal_once_and_wsgi_only_observes_memory(db_env, tmp
     from web.bootstrap.workbench_run_runtime import install_workbench_run_runtime
 
     monkeypatch.setenv("APS_ENV", "production")
-    json_paths, scans = SystemMaintenanceJournal._json_paths, []
+    journal_scan, scans = SystemMaintenanceJournal.scan, []
 
-    def count_scans(journal):
+    def count_scans(journal, *args, **kwargs):
         scans.append(journal.directory)
-        return json_paths(journal)
+        return journal_scan(journal, *args, **kwargs)
 
-    monkeypatch.setattr(SystemMaintenanceJournal, "_json_paths", count_scans)
+    monkeypatch.setattr(SystemMaintenanceJournal, "scan", count_scans)
     scope = str(tmp_path / "launcher")
     payload = acquire_runtime_lock(
         scope, owner=current_runtime_owner(), exe_path=current_process_executable(), db_path=db_env
@@ -219,7 +217,7 @@ def test_startup_captures_journal_once_and_wsgi_only_observes_memory(db_env, tmp
         assert "workbench_startup_maintenance_verified" not in app.extensions
         calls = {"ownership": 0, "open_maintenance": 0, "presentation_maintenance": 0}
         verify = controller.verify
-        boundary = factory.is_maintenance_window_active
+        boundary = factory.has_active_maintenance_lock
         presentation = workbench_system_restore.has_active_maintenance_lock
 
         def ownership():
@@ -235,7 +233,7 @@ def test_startup_captures_journal_once_and_wsgi_only_observes_memory(db_env, tmp
             return presentation(*args, **kwargs)
 
         monkeypatch.setattr(controller, "verify", ownership)
-        monkeypatch.setattr(factory, "is_maintenance_window_active", at_open)
+        monkeypatch.setattr(factory, "has_active_maintenance_lock", at_open)
         monkeypatch.setattr(workbench_system_restore, "has_active_maintenance_lock", at_presentation)
         client = app.test_client()
         assert client.get("/api/workbench/v1/not-found", buffered=True).status_code == 404
@@ -270,13 +268,13 @@ def test_lifecycle_enters_recovery_without_recapturing_startup_journal(db_env, t
     startup_journal = SystemMaintenanceJournal(system_journal_directory(db_env), db_env)
     startup_scope = startup_journal.admission()
     startup_journal.begin("create", database_scope=startup_scope, now=datetime.now())
-    json_paths, scans = SystemMaintenanceJournal._json_paths, []
+    journal_scan, scans = SystemMaintenanceJournal.scan, []
 
-    def count_scans(journal):
+    def count_scans(journal, *args, **kwargs):
         scans.append(journal.directory)
-        return json_paths(journal)
+        return journal_scan(journal, *args, **kwargs)
 
-    monkeypatch.setattr(SystemMaintenanceJournal, "_json_paths", count_scans)
+    monkeypatch.setattr(SystemMaintenanceJournal, "scan", count_scans)
     scope = str(tmp_path / "recovery-launcher")
     payload = acquire_runtime_lock(
         scope, owner=current_runtime_owner(), exe_path=current_process_executable(), db_path=db_env
@@ -321,14 +319,14 @@ def test_source_revision_triggers_run_on_updates_of_machines_hours_and_downtimes
         start_us = datetime_to_us(datetime(2026, 10, 15, 8))
         conn.execute("INSERT INTO Machines(machine_id, name) VALUES ('M1', 'Lathe')")
         conn.execute(
-            "INSERT INTO MachineDowntimes(machine_id, start_time, end_time, start_us, end_us, reason_code) "
-            "VALUES ('M1', '2026-10-15 08:00:00', '2026-10-15 09:00:00', ?, ?, 'maintenance')",
-            (start_us, start_us + 3600 * 10**6),
+            "INSERT INTO MachineDowntimes(downtime_ref, machine_id, start_time, end_time, start_us, end_us, reason_code) "
+            "VALUES (?, 'M1', '2026-10-15 08:00:00', '2026-10-15 09:00:00', ?, ?, 'maintenance')",
+            ("d" * 48, start_us, start_us + 3600 * 10**6),
         )
         conn.execute(
-            "INSERT INTO WorkbenchProductionReports(report_ref, report_no, report_no_generated, operation_ref, recorded_against_task_ref, "
+            "INSERT INTO WorkbenchProductionReports(report_ref, report_no, operation_ref, recorded_against_task_ref, "
             "recorded_against_plan_ref, source, recorded_at, effective_processing_hours) "
-            "VALUES (?, 'R1', 0, ?, ?, ?, 'manual', '2026-10-15T09:00:00', '0.1')",
+            "VALUES (?, 'R1', ?, ?, ?, 'manual', '2026-10-15T09:00:00', '0.1')",
             ("a" * 48, operation_ref, task_ref, plan_ref),
         )
         keys = ("machines", "machine_downtimes", "execution_ledger")
@@ -350,8 +348,8 @@ def test_source_revision_triggers_run_on_updates_of_machines_hours_and_downtimes
         "INSERT INTO OperatorMachine(operator_id, machine_id, is_primary) VALUES ('O1', 'M1', '主操')",
         "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name) VALUES ('  ', 'B', 2, 'Turning')",
         "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name) VALUES ('B-2 ', 'B', 2, 'Turning')",
-        "INSERT INTO MachineDowntimes(machine_id, start_time, end_time, start_us, end_us, reason_code) "
-        "VALUES ('M1', '2026-10-15 08:00:00', '2026-10-15 08:00:00', 1, 1, 'maintenance')",
+        "INSERT INTO MachineDowntimes(downtime_ref, machine_id, start_time, end_time, start_us, end_us, reason_code) "
+        "VALUES ('111111111111111111111111111111111111111111111111', 'M1', '2026-10-15 08:00:00', '2026-10-15 08:00:00', 1, 1, 'maintenance')",
         "UPDATE Schedule SET is_point_event = 1",
     ],
     ids=[
@@ -419,9 +417,9 @@ def test_storage_types_microsecond_and_count_columns_as_exact_integers(tmp_path,
         conn.execute("INSERT INTO Machines(machine_id, name) VALUES ('M1', 'Lathe')")
         start_us = datetime_to_us(datetime(2026, 10, 15, 8))
         conn.execute(
-            "INSERT INTO MachineDowntimes(machine_id, start_time, end_time, start_us, end_us, reason_code) "
-            "VALUES ('M1', '2026-10-15 08:00:00', '2026-10-15 09:00:00', ?, ?, 'maintenance')",
-            (start_us, start_us + 3600 * 10**6),
+            "INSERT INTO MachineDowntimes(downtime_ref, machine_id, start_time, end_time, start_us, end_us, reason_code) "
+            "VALUES (?, 'M1', '2026-10-15 08:00:00', '2026-10-15 09:00:00', ?, ?, 'maintenance')",
+            ("d" * 48, start_us, start_us + 3600 * 10**6),
         )
         with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
             conn.execute(statement)
@@ -525,28 +523,61 @@ def test_storage_types_work_duration_columns_as_microseconds_up_to_250000_hours(
     ensure_schema(path, LOGGER)
     with database.get_connection(path) as conn:
         _plan(conn)
-        _cycles(conn)
+        conn.execute(
+            "INSERT INTO PartOperations(part_no, seq, op_type_name, source) VALUES ('P', 1, 'Turning', 'internal')"
+        )
         with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
             conn.execute("UPDATE " + table + " SET " + column + " = " + str(value))
 
 
 def test_storage_keeps_zero_and_maximum_work_durations_and_bumps_their_source_revisions(tmp_path):
-    """250000 小时上限与 0（零工时）照收、读回同一整数；准备工时、单件工时各自改一次就推进所在表的修订号。"""
+    """250000 小时上限与 0（零工时）照收、读回同一整数；自制工序改工时推进修订号，正式发布推进历史+引用、撤批仅推进历史。"""
     from core.infrastructure.workbench_source_revisions_schema import select_source_revisions
+    from data.repositories.schedule_version_archive_repo import ScheduleVersionArchiveRepository
 
     path = str(tmp_path / "durations.db")
     ensure_schema(path, LOGGER)
-    keys = {"PartOperations": "part_operations", "BatchOperations": "batch_operations", "Schedule": "schedule_rows"}
+    keys = {"PartOperations": "part_operations", "BatchOperations": "batch_operations"}
     with database.get_connection(path) as conn:
         _plan(conn)
-        _cycles(conn)
+        conn.execute(
+            "INSERT INTO PartOperations(part_no, seq, op_type_name, source) VALUES ('P', 1, 'Turning', 'internal')"
+        )
         for value in (_DEMAND_US_MAX, 0):
             for table, column in _DEMAND_COLUMNS:
-                key = keys[table]
-                before = select_source_revisions(conn, (key,))[key]
+                key = keys.get(table)
+                before = select_source_revisions(conn, (key,))[key] if key is not None else None
                 conn.execute("UPDATE " + table + " SET " + column + " = ?", (value,))
                 _assert_stored_integer(conn, table, column, value)
-                assert select_source_revisions(conn, (key,))[key] > before, table + "." + column
+                if key is not None:
+                    assert select_source_revisions(conn, (key,))[key] > before, table + "." + column
+
+        before_pub = select_source_revisions(conn, ("schedule_history", "schedule_references"))
+        ensure_history_head(conn, 2, schedule_time="2026-10-15T10:00:00")
+        after_pub = select_source_revisions(conn, ("schedule_history", "schedule_references"))
+        assert after_pub == {
+            "schedule_history": before_pub["schedule_history"] + 1,
+            "schedule_references": before_pub["schedule_references"] + 1,
+        }
+
+        batch_ref = conn.execute(
+            "SELECT ref FROM WorkbenchEntityRefs WHERE kind='batch' AND entity_key='B' AND active=1"
+        ).fetchone()[0]
+        ScheduleVersionArchiveRepository(conn).record_withdrawal(
+            version=1,
+            batch_ref=batch_ref,
+            batch_id="B",
+            withdrawn_at="2026-10-15T11:00:00",
+            local_operator="local",
+            declared_operator="planner",
+            reason="改期",
+            request_key="single-pass-withdraw-01",
+        )
+        after_wd = select_source_revisions(conn, ("schedule_history", "schedule_references"))
+        assert after_wd == {
+            "schedule_history": after_pub["schedule_history"] + 1,
+            "schedule_references": after_pub["schedule_references"],
+        }
 
 
 def _calendar_days(conn):
@@ -559,8 +590,8 @@ def _calendar_days(conn):
 
 @pytest.mark.parametrize(
     "value",
-    [0, -1, _EFFICIENCY_BP_MAX + 1, 0.8, 1.5, "'later'", "NULL"],
-    ids=["zero", "negative", "beyond-200-percent", "ratio", "fraction", "text", "null"],
+    [0, -1, _EFFICIENCY_BP_MAX + 1, 0.8, 1.5, "''", "'  '", "'later'", "NULL"],
+    ids=["zero", "negative", "beyond-200-percent", "ratio", "fraction", "empty", "spaces", "text", "null"],
 )
 @pytest.mark.parametrize("table", ["WorkCalendar", "OperatorCalendar"])
 def test_storage_types_calendar_efficiency_as_basis_points(tmp_path, table, value):
@@ -576,7 +607,7 @@ def test_storage_types_calendar_efficiency_as_basis_points(tmp_path, table, valu
 
 
 def test_storage_keeps_extreme_calendar_efficiencies_and_bumps_their_source_revisions(tmp_path):
-    """0.01%（1）与 200%（20000）照收、读回同一整数；改效率照常推进两本日历的修订号。"""
+    """0.01%（1）、75%（7500）与 200%（20000）照收、读回同一整数；改效率照常推进两本日历的修订号。"""
     from core.infrastructure.workbench_source_revisions_schema import select_source_revisions
 
     path = str(tmp_path / "efficiency.db")
@@ -584,7 +615,7 @@ def test_storage_keeps_extreme_calendar_efficiencies_and_bumps_their_source_revi
     with database.get_connection(path) as conn:
         _calendar_days(conn)
         keys = ("work_calendar", "operator_calendar")
-        for value in (1, _EFFICIENCY_BP_MAX):
+        for value in (1, 7500, _EFFICIENCY_BP_MAX):
             before = select_source_revisions(conn, keys)
             for table in ("WorkCalendar", "OperatorCalendar"):
                 conn.execute("UPDATE " + table + " SET efficiency_bp = ?", (value,))
@@ -652,11 +683,6 @@ def test_storage_requires_the_adopted_unit_duration_of_a_calibration(tmp_path):
 
         def adopt(number, old_unit_us, new_unit_us):
             request_key = "calibration-req-" + str(number).zfill(4)
-            conn.execute(
-                "INSERT INTO WorkbenchCommandReceipts(request_key, receipt_ref, action, context_ref, outcome_json, "
-                "input_json) VALUES (?, ?, 'calibration.adopt', 'ctx', '{}', '{}')",
-                (request_key, format(number, "032x")),
-            )
             conn.execute(insert, (format(number, "048x"), template_ref, request_key, old_unit_us, new_unit_us))
 
         adopt(1, None, 1_440_000_000)
@@ -1011,8 +1037,8 @@ def test_storage_keeps_every_operation_group_on_its_own_part(tmp_path):
 def test_restore_host_status_is_pure_read_and_never_deletes_stale_lock_or_probes_on_invalid_request(
     db_env, tmp_path, monkeypatch
 ):
-    """AOD-27: /restore-host 纯读不清理陈旧维护锁，非法方法/查询串先验返 400 不触发动态检查或冷恢复读盘。"""
-    from datetime import timedelta
+    """AOD-27: /restore-host 纯读忽略残留磁盘锁且维护期实时反映不可用，非法方法/查询串先验返 400 不触发动态检查或冷恢复读盘。"""
+    import threading
     from pathlib import Path
     from types import SimpleNamespace
 
@@ -1021,7 +1047,7 @@ def test_restore_host_status_is_pure_read_and_never_deletes_stale_lock_or_probes
 
     from core.infrastructure import maintenance_lock
     from core.services.workbench.facts.system_journal import SystemMaintenanceJournal, system_journal_directory
-    from web.bootstrap import factory, workbench_system_restore
+    from web.bootstrap import factory, workbench_system_restore, workbench_system_restore_recovery
     from web.bootstrap.launcher_paths import current_runtime_owner
     from web.bootstrap.launcher_processes import current_process_executable
     from web.bootstrap.launcher_runtime_lock import acquire_runtime_lock, release_runtime_lock
@@ -1041,10 +1067,6 @@ def test_restore_host_status_is_pure_read_and_never_deletes_stale_lock_or_probes
             SimpleNamespace(install_run_runtime=install_workbench_run_runtime), app, {"payload": payload}
         )
         controller = app.extensions["workbench_system_restore_host"]
-        lock_path = Path(controller.db_path + ".maintenance.lock")
-        stale_ts = (datetime.now() - timedelta(seconds=600)).isoformat()
-        lock_path.write_text(f"pid=99999999 action=backup ts={stale_ts}", encoding="utf-8")
-        monkeypatch.setattr(maintenance_lock, "_pid_exists", lambda _pid: False)
 
         verify_calls = 0
         lock_calls = 0
@@ -1074,12 +1096,29 @@ def test_restore_host_status_is_pure_read_and_never_deletes_stale_lock_or_probes
             assert bad_resp.get_json()["error"]["code"] == "invalid_input"
         assert (verify_calls, lock_calls) == (0, 0)
 
-        # 合法 GET /restore-host：超龄陈旧锁返回 operations_available=True 且绝不删除磁盘锁文件。
+        # 合法 GET /restore-host：空闲时返回 operations_available=True；维护窗活跃时无阻塞返回 False。
         ok_resp = client.get("/api/workbench/v1/system/restore-host")
         assert ok_resp.status_code == 200
         assert ok_resp.get_json()["data"]["host"]["operations_available"] is True
-        assert lock_path.exists()
         assert (verify_calls, lock_calls) == (1, 1)
+
+        entered, release = threading.Event(), threading.Event()
+
+        def hold_window():
+            with maintenance_lock.maintenance_window(controller.db_path):
+                entered.set()
+                assert release.wait(5)
+
+        holder = threading.Thread(target=hold_window, daemon=True)
+        holder.start()
+        try:
+            assert entered.wait(3)
+            busy_resp = client.get("/api/workbench/v1/system/restore-host")
+            assert busy_resp.status_code == 200
+            assert busy_resp.get_json()["data"]["host"]["operations_available"] is False
+        finally:
+            release.set()
+            holder.join(timeout=3)
     finally:
         if runtime is not None:
             assert runtime.shutdown(timeout=15)
@@ -1097,9 +1136,9 @@ def test_restore_host_status_is_pure_read_and_never_deletes_stale_lock_or_probes
         disk_calls.append((args, kwargs))
         raise AssertionError("Invalid recovery receipt request must not read journal from disk")
 
-    monkeypatch.setattr(SystemMaintenanceJournal, "_json_paths", forbid_disk)
+    monkeypatch.setattr(SystemMaintenanceJournal, "scan", forbid_disk)
     monkeypatch.setattr(SystemMaintenanceJournal, "lookup_job", forbid_disk)
-    cold_app = workbench_system_restore.make_workbench_system_restore_recovery_app(
+    cold_app = workbench_system_restore_recovery.make_workbench_system_restore_recovery_app(
         str(cold_db), str(journal_dir), LOGGER, job_ref=None
     )
     cold_client = Client(cold_app, Response)

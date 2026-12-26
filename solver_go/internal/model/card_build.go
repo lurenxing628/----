@@ -27,6 +27,7 @@ func (c *CardEnv) buildExpected() {
 func (c *CardEnv) prove(prior proveResult, ownCands bool) {
 	var nodes []Supernode
 	c.proof, nodes = c.proveCard(proveInput{pending: c.pending, candidates: c.cands, windows: c.windows, prior: prior})
+	c.extGroupBounds = c.proof.extGroupBounds
 	c.settleCandidates(ownCands)
 	c.buildPending()
 	c.latestFinish = c.propagateFinish(nodes)
@@ -156,31 +157,25 @@ func compareBool(a, b bool) int {
 	return -1
 }
 
-// buildDispatchGraph 建本卡工艺图就绪派工图（口径见 DispatchPreds）：活动行是非待料、跳过且未被预隔离的行；后道由前道反转，OpIdx
-// 升序。
+// buildDispatchGraph 建本卡工艺图就绪派工图（口径见 DispatchPreds）：活动行是非待料、跳过且未被预隔离的行；
+// 可移动合并外协组的所有成员共享组外前驱、不含组内边，其组外后道依赖该组全部成员；后道由前道反转，OpIdx 升序。
 func (c *CardEnv) buildDispatchGraph() {
 	ops := c.req.SolveOps
 	n := len(ops)
 	active := func(i uint32) bool { return ops[i].Role != wire.SolveOpInactive && !c.proof.excluded[i] }
-	c.dispatchPreds = make([][]uint32, n)
-	var items []uint32
+	rawPreds := make([][]uint32, n)
 	if c.pieceGraph {
-		items = make([]uint32, 0, len(c.req.SolvePreds))
 		for i := range n {
 			if !active(uint32(i)) {
 				continue
 			}
-			lo := len(items)
 			for _, p := range c.preds[i] {
 				if active(p) {
-					items = append(items, p)
+					rawPreds[i] = append(rawPreds[i], p)
 				}
 			}
-			slices.Sort(items[lo:])
-			c.dispatchPreds[i] = items[lo:]
 		}
 	} else {
-		items = make([]uint32, 0, n)
 		for b := range len(c.req.SolveBatches) {
 			prev := -1
 			for _, i := range c.topo[c.batchLo[b]:c.batchLo[b+1]] {
@@ -188,18 +183,79 @@ func (c *CardEnv) buildDispatchGraph() {
 					continue
 				}
 				if prev >= 0 {
-					items = append(items, uint32(prev))
-					c.dispatchPreds[i] = items[len(items)-1:]
+					rawPreds[i] = []uint32{uint32(prev)}
 				}
 				prev = i
 			}
 		}
 	}
-	succCount := make([]int, n)
-	for _, p := range items {
-		succCount[p]++
+	movableGroupOf := func(i uint32) (uint32, bool) {
+		if op := &ops[i]; op.HasExtGroup && !c.IsSeed(int(i)) && c.IsMovableExtGroup(op.ExtGroupIdx) {
+			return op.ExtGroupIdx, true
+		}
+		return 0, false
 	}
-	succItems := make([]uint32, len(items))
+	var groupMembers, groupOutsidePreds [][]uint32
+	if len(c.extGroupBounds) > 0 {
+		groupMembers = make([][]uint32, len(c.extGroupBounds))
+		for i := range n {
+			if !active(uint32(i)) {
+				continue
+			}
+			if g, ok := movableGroupOf(uint32(i)); ok {
+				groupMembers[g] = append(groupMembers[g], uint32(i))
+			}
+		}
+		groupOutsidePreds = make([][]uint32, len(c.extGroupBounds))
+		for g, members := range groupMembers {
+			if len(members) == 0 {
+				continue
+			}
+			var ps []uint32
+			for _, m := range members {
+				for _, p := range rawPreds[m] {
+					if pg, ok := movableGroupOf(p); ok {
+						if pg == uint32(g) {
+							continue
+						}
+						ps = append(ps, groupMembers[pg]...)
+					} else {
+						ps = append(ps, p)
+					}
+				}
+			}
+			slices.Sort(ps)
+			groupOutsidePreds[g] = slices.Compact(ps)
+		}
+	}
+	c.dispatchPreds = make([][]uint32, n)
+	succCount := make([]int, n)
+	totalEdges := 0
+	for i := range n {
+		if !active(uint32(i)) {
+			continue
+		}
+		var ps []uint32
+		if g, ok := movableGroupOf(uint32(i)); ok {
+			ps = groupOutsidePreds[g]
+		} else {
+			for _, p := range rawPreds[i] {
+				if pg, ok := movableGroupOf(p); ok {
+					ps = append(ps, groupMembers[pg]...)
+				} else {
+					ps = append(ps, p)
+				}
+			}
+			slices.Sort(ps)
+			ps = slices.Compact(ps)
+		}
+		c.dispatchPreds[i] = ps
+		totalEdges += len(ps)
+		for _, p := range ps {
+			succCount[p]++
+		}
+	}
+	succItems := make([]uint32, totalEdges)
 	c.dispatchSuccs = make([][]uint32, n)
 	lo := 0
 	for i, k := range succCount {

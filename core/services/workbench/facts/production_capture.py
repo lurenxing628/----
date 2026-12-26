@@ -1,9 +1,10 @@
 """One transaction owns lossless production originals and their business views.
 
-A saved production facts archive has one shape: ``{"columns", "tables", "revisions"}``. ``tables`` holds
-exactly ``SCOPED_ARCHIVE_TABLES``, each row a list in the order of that table's ``columns``, which are the
+A saved production facts archive has one shape: ``{"columns", "tables", "revisions", "schedule_config"}``. ``tables``
+holds exactly ``SCOPED_ARCHIVE_TABLES``, each row a list in the order of that table's ``columns``, which are the
 table's current declared columns (one Schema version; an older database is refused, never migrated).
-``revisions`` are the source revisions it was captured under.
+``revisions`` are the source revisions it was captured under, and ``schedule_config`` freezes the static delivery
+scheduling configuration adopted at capture time.
 """
 
 import weakref
@@ -26,6 +27,10 @@ from typing import (
 )
 
 from core.infrastructure.schema_declaration import declared_tables
+from core.models.schedule_config_runtime_snapshot import (
+    default_schedule_config_archive,
+    is_valid_archived_schedule_config,
+)
 from core.services.workbench.facts.captured_resources import RESOURCE_FACT_TABLES, CapturedResourceFacts
 from core.services.workbench.facts.history_documents import HistoryDocuments, frozen_segment_dicts
 from core.services.workbench.facts.source_revisions import PREFLIGHT_SOURCE_KEYS, read_source_revisions
@@ -54,7 +59,6 @@ if TYPE_CHECKING:
 
 SCOPED_ARCHIVE_FULL_TABLES = (
     "SchemaVersion",
-    "ScheduleConfig",
     "Machines",
     "MachineOpTypes",
     "MachineDowntimes",
@@ -64,7 +68,6 @@ SCOPED_ARCHIVE_FULL_TABLES = (
     "WorkbenchOperatorProfiles",
     "Suppliers",
     "WorkbenchSupplierOpTypes",
-    "WorkbenchSupplierProfiles",
     "OpTypes",
     "WorkbenchOpTypePolicies",
     "WorkbenchMachineGroups",
@@ -191,11 +194,13 @@ def _valid_revisions(revisions):
 
 
 def validate_production_archive(archived):
-    """Admit a saved production facts archive's top-level structure, declared columns, row widths and revisions."""
+    """Admit a saved production facts archive's top-level structure, declared columns, row widths, revisions and
+    frozen schedule_config."""
     if (
         type(archived) is not dict
-        or archived.keys() != {"columns", "tables", "revisions"}
+        or archived.keys() != {"columns", "tables", "revisions", "schedule_config"}
         or not _valid_revisions(archived["revisions"])
+        or not is_valid_archived_schedule_config(archived["schedule_config"])
     ):
         raise ValueError(CORRUPT_ARCHIVE)
     columns, tables = archived["columns"], archived["tables"]
@@ -697,4 +702,5 @@ class ProductionFactsCapture(FactsCaptureBase):
             "columns": {name: list(declared[name].columns) for name in tables},
             "tables": tables,
             "revisions": self.revisions,
+            "schedule_config": default_schedule_config_archive(),
         }

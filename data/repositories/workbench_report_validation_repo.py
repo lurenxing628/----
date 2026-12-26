@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Collection, Dict, List
+from typing import Any, Collection, Dict, List, Sequence
 
 from .base_repo import BaseRepository
 from .machine_capability_repo import MachineCapabilityRepository
@@ -36,15 +36,20 @@ class WorkbenchReportValidationRepository(BaseRepository):
             row["op_type_ids"] = capabilities[row["entity_key"]] if row["kind"] == "machine" else []
         return result
 
-    def batch_operation_rows(self, batch_id: str) -> List[Dict[str, Any]]:
-        """Complete active batch route with its active permanent operation refs."""
-        return self.fetchall(
+    def batch_operation_rows(self, batch_ids: Sequence[str]) -> Dict[str, List[Dict[str, Any]]]:
+        """Complete active batch routes for non-empty deduplicated ``batch_ids``, grouped by batch_id."""
+        rows = self.fetchall(
             """SELECT bo.*,b.quantity AS batch_quantity,b.part_no,o.ref AS operation_ref
             FROM BatchOperations bo JOIN Batches b ON b.batch_id=bo.batch_id
             JOIN WorkbenchPlanSourceRefs o ON o.active=1 AND o.source_key=CAST(bo.id AS TEXT)
-            WHERE bo.batch_id=? ORDER BY bo.seq,bo.id""",
-            (batch_id,),
+            WHERE bo.batch_id IN (SELECT value FROM json_each(?))
+            ORDER BY bo.batch_id,bo.seq,bo.id""",
+            (json.dumps(batch_ids),),
         )
+        grouped: Dict[str, List[Dict[str, Any]]] = {batch_id: [] for batch_id in batch_ids}
+        for row in rows:
+            grouped[row["batch_id"]].append(row)
+        return grouped
 
     def calibration_adoptions_mentioning(self, report_ref: str) -> List[Dict[str, Any]]:
         """evidence_json 里出现过该报工编号的定额采用记录（最多 10001 行）。"""

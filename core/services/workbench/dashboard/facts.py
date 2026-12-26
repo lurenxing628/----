@@ -10,7 +10,6 @@ from typing import AbstractSet, Any, Dict, FrozenSet, List, Mapping, Optional, S
 from core.infrastructure.connection_guards import query_only
 from core.models.content import content_text
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.models.workbench_dashboard import MAX_FACT_ROWS
 from core.models.workbench_plan_scope import PlanReadScope
 from core.services.material.stage_availability import MaterialReadiness, fold_batch_arrivals
 from core.services.workbench import messages
@@ -27,6 +26,7 @@ from core.services.workbench.plan.occupancy import EMPTY_VERSION_OCCUPANCY, Vers
 from core.services.workbench.plan.projection import project_plan, project_tasks
 from core.services.workbench.plan.read_context import PlanReadContext
 from data.repositories.workbench_dashboard_source_repo import DashboardSourceRepository
+from data.repositories.workbench_plan_delivery_repo import WorkbenchPlanDeliveryRepository
 
 from .calendar_capture import (
     ResourceCalendarCapture,
@@ -44,9 +44,6 @@ from .projection import (
 )
 
 _MATERIAL_FACT_BATCH_CHUNK = 100
-_MATERIAL_FACT_LIMIT_MESSAGE = (
-    "物料记录过多，暂无法在此一次性汇总，请切到「影响分析」按页查看待排批次，或到「批次管理」筛选核对。"
-)
 
 
 def source_issue(code, message):
@@ -55,9 +52,8 @@ def source_issue(code, message):
 
 @dataclass(frozen=True)
 class DashboardMaterialFacts:
-    """Bounded material readiness facts captured inside one read snapshot for list and service reads."""
+    """Chunk-reduced material readiness facts captured inside one read snapshot for list and service reads."""
 
-    over_limit: bool
     facts: Tuple[MaterialBatchFact, ...]
     unknown_count: int
     batch_count: int
@@ -65,16 +61,36 @@ class DashboardMaterialFacts:
 
 def material_category_summary(material: DashboardMaterialFacts) -> Dict[str, Any]:
     """Base category summary shared by cached board and service projection."""
-    if material.over_limit:
-        return category(
-            "unavailable",
-            issues=[source_issue("material_fact_limit", _MATERIAL_FACT_LIMIT_MESSAGE)],
-        )
     return category(
         "loaded" if material.batch_count else "no_data",
         assessed=material.batch_count - material.unknown_count,
         unknown=material.unknown_count,
     )
+
+
+def _iter_material_chunks(
+    repo: DashboardSourceRepository,
+    batches: Sequence[Mapping[str, Any]],
+):
+    pending_chunks = deque(
+        batches[offset : offset + _MATERIAL_FACT_BATCH_CHUNK]
+        for offset in range(0, len(batches), _MATERIAL_FACT_BATCH_CHUNK)
+    )
+    while pending_chunks:
+        chunk = pending_chunks.popleft()
+        if len(chunk) == 1:
+            req_rows = repo.child_rows("BatchMaterials", "batch_id", chunk[0]["batch_id"])
+        else:
+            try:
+                req_rows = repo.rows_in("BatchMaterials", "batch_id", [row["batch_id"] for row in chunk])
+            except WorkbenchCommandRejected as exc:
+                if exc.code != "query_too_large":
+                    raise
+                mid = len(chunk) // 2
+                pending_chunks.appendleft(chunk[mid:])
+                pending_chunks.appendleft(chunk[:mid])
+                continue
+        yield chunk, req_rows
 
 
 def _extract_material_chunk(
@@ -113,76 +129,60 @@ def load_material_batch_facts(
     chunk's raw rows immediately before advancing to the next chunk."""
     if not batches:
         return []
-    pending_chunks = deque(
-        batches[offset : offset + _MATERIAL_FACT_BATCH_CHUNK]
-        for offset in range(0, len(batches), _MATERIAL_FACT_BATCH_CHUNK)
-    )
     facts: List[MaterialBatchFact] = []
-    while pending_chunks:
-        chunk = pending_chunks.popleft()
-        if len(chunk) == 1:
-            req_rows = repo.child_rows("BatchMaterials", "batch_id", chunk[0]["batch_id"])
-        else:
-            try:
-                req_rows = repo.rows_in("BatchMaterials", "batch_id", [row["batch_id"] for row in chunk])
-            except WorkbenchCommandRejected as exc:
-                if exc.code != "query_too_large":
-                    raise
-                mid = len(chunk) // 2
-                pending_chunks.appendleft(chunk[mid:])
-                pending_chunks.appendleft(chunk[:mid])
-                continue
+    for chunk, req_rows in _iter_material_chunks(repo, batches):
         facts.extend(_extract_material_chunk(repo, chunk, req_rows, day))
     return facts
 
 
 def capture_dashboard_material(
     repo: DashboardSourceRepository,
-    batches: Sequence[Mapping[str, Any]],
     handled_refs: AbstractSet[str],
     day: str,
 ) -> DashboardMaterialFacts:
-    """Capture material readiness facts under the caller's read snapshot.
-
-    When full-table ``BatchMaterials`` or ``BatchMaterialArrivals`` exceeds ``MAX_FACT_ROWS``, skip the full scan
-    (marking the category unavailable) while still evaluating active handled batches through the same
-    ``load_material_batch_facts`` primitive used by detail and command reads."""
-    over_limit = (
-        repo.count_rows("BatchMaterials") > MAX_FACT_ROWS or repo.count_rows("BatchMaterialArrivals") > MAX_FACT_ROWS
-    )
-    if over_limit:
-        handled_batches = [batch for batch in batches if batch["ref"] in handled_refs]
-        return DashboardMaterialFacts(
-            over_limit=True,
-            facts=tuple(load_material_batch_facts(repo, handled_batches, day)),
-            unknown_count=0,
-            batch_count=len(batches),
-        )
-    req_rows = repo.table("BatchMaterials")
-    arr_rows = repo.table("BatchMaterialArrivals")
-    availability = MaterialReadiness(requirements=req_rows, arrivals=arr_rows)
-    selected: List[Tuple[Mapping[str, Any], Dict[str, Any]]] = []
+    """Stream every active batch in bounded chunks under the caller's read snapshot,
+    retaining only unready, unknown, or already-handled batch facts."""
+    facts: List[MaterialBatchFact] = []
     unknown = 0
-    for batch in batches:
-        diagnosis = availability.readiness_diagnostics(batch, day)
-        status = diagnosis["status"]
-        if status is None:
-            unknown += 1
-        if status != "yes" or batch["ref"] in handled_refs:
-            selected.append((batch, diagnosis))
-    referenced_ids = [
-        req["material_id"] for batch, _diag in selected for req in availability.requirements[batch["batch_id"]]
-    ]
-    mat_rows = repo.rows_in("Materials", "material_id", referenced_ids)
-    by_material = {row["material_id"]: row for row in mat_rows}
-    facts = tuple(
-        extract_material_batch_fact(batch, availability, diagnosis, by_material) for batch, diagnosis in selected
-    )
+    batch_count = 0
+    for batch_chunk in repo.iter_active_batch_chunks(chunk_size=_MATERIAL_FACT_BATCH_CHUNK):
+        for chunk, req_rows in _iter_material_chunks(repo, batch_chunk):
+            req_ids = [row["id"] for row in req_rows]
+            totals, arrival_revisions = fold_batch_arrivals(
+                req_rows,
+                repo.iter_arrivals(req_ids),
+                day,
+            )
+            availability = MaterialReadiness(
+                requirements=req_rows,
+                day_arrival_totals=totals,
+                arrival_revisions=arrival_revisions,
+            )
+            selected: List[Tuple[Mapping[str, Any], Dict[str, Any]]] = []
+            for batch in chunk:
+                batch_count += 1
+                diagnosis = availability.readiness_diagnostics(batch, day)
+                status = diagnosis["status"]
+                if status is None:
+                    unknown += 1
+                if status != "yes" or batch["ref"] in handled_refs:
+                    selected.append((batch, diagnosis))
+            if selected:
+                referenced_ids = [
+                    req["material_id"]
+                    for batch, _diag in selected
+                    for req in availability.requirements[batch["batch_id"]]
+                ]
+                mat_rows = repo.rows_in("Materials", "material_id", referenced_ids)
+                by_material = {row["material_id"]: row for row in mat_rows}
+                facts.extend(
+                    extract_material_batch_fact(batch, availability, diagnosis, by_material)
+                    for batch, diagnosis in selected
+                )
     return DashboardMaterialFacts(
-        over_limit=False,
-        facts=facts,
+        facts=tuple(facts),
         unknown_count=unknown,
-        batch_count=len(batches),
+        batch_count=batch_count,
     )
 
 
@@ -212,8 +212,8 @@ class DashboardFacts:
         self._pressure: Optional[Tuple[Dict[str, Any], ResourcePressureMetrics]] = None
         self.downtime_total: int = 0
         self.analysis_machines: Dict[str, Tuple[str, str]] = {}
-        self._plan_batch_ids: Optional[FrozenSet[str]] = None
-        self._pending_batches: Optional[List[Dict[str, Any]]] = None
+        self._plan_version: Optional[int] = None
+        self.pending_batch_count: int = 0
 
     @staticmethod
     def precheck_binding(conn, scope, binding, *, source_keys=DASHBOARD_SOURCE_KEYS) -> Dict[str, int]:
@@ -232,25 +232,11 @@ class DashboardFacts:
         with query_only(self.conn):
             self.repo = DashboardSourceRepository(self.conn)
             self.context = PlanReadContext(self.conn)
-            for table in ("SchemaVersion", "Batches"):
-                self.raw[table] = self.repo.table(table)
+            self.raw["SchemaVersion"] = self.repo.table("SchemaVersion")
             with self.context.read_scope():
                 self._captured_plan(self.context)
-            # 待排池按这份集合剔除当前正式计划在用底盘的批次（含整批待料）或已有报工的批次。
-            if self._plan_batch_ids is not None:
-                self.raw["scheduled_or_reported_batch_ids"] = (
-                    self._plan_batch_ids | self.repo.reported_active_batch_ids()
-                )
-            else:
-                self.raw["scheduled_or_reported_batch_ids"] = frozenset()
+            self.pending_batch_count = self.repo.count_pending_batches(self._plan_version)
             return self
-
-    def pending_batches(self) -> List[Dict[str, Any]]:
-        """待排批次：不在当前正式计划在用底盘（含整批待料）且尚无报工的活跃批次，单快照算一次复用。"""
-        if self._pending_batches is None:
-            scheduled_or_reported = self.raw["scheduled_or_reported_batch_ids"]
-            self._pending_batches = [row for row in self.raw["Batches"] if row["batch_id"] not in scheduled_or_reported]
-        return self._pending_batches
 
     @property
     def plan_delivery(self) -> Optional[PlanDelivery]:
@@ -264,13 +250,6 @@ class DashboardFacts:
         """这一版逐批交付；没有准入时为空。"""
         projected = self.plan_delivery
         return [] if projected is None else projected.items
-
-    @property
-    def delivery_batch_refs(self) -> List[str]:
-        """交付准入的逐批永久编号（与 ``delivery_items`` 同序）：读快照里定位来源映射只要它，不投影交付。"""
-        if self._delivery_admission is None:
-            return []
-        return [head["batch_ref"] for head in self.raw["version_batches"].values()]
 
     @property
     def pressure(self) -> Dict[str, Any]:
@@ -326,16 +305,18 @@ class DashboardFacts:
         self.item_plan_ref = ref
         scope = PlanReadScope(ref)
         # 交付、分析定位只读这一版自有的批次头与待料工序，批次删改或同号重建都不改变这版的回看。
-        admission = admit_plan_delivery(
+        self._delivery_admission = admit_plan_delivery(
             context,
             entry,
             scope,
             scoped_rows=original_rows,
             delivery_cache=self.delivery_cache,
         )
-        self._set_delivery(admission, version_batches=context.version_batches(version))
-        # 待排池按当下在用底盘剔除：已删除或登记撤出的批次不算排入，同号重建的新批次是另一个身份。
-        self._plan_batch_ids = self.repo.active_chassis_batch_ids(version)
+        # 仅收录这一版的批次头（含整批待料批次），且必从 context.version_batches 构建以保住版本交付缓存命中。
+        self.raw["analysis_batch_refs"] = {
+            batch_id: head["batch_ref"] for batch_id, head in context.version_batches(version).items()
+        }
+        self._plan_version = version
         self.exited_tasks = self.repo.exited_tasks(version)
         identities = self.context.resource_identities(original_rows)
         self._load_plan(
@@ -384,10 +365,6 @@ class DashboardFacts:
         self.analysis_machines = analysis_machines
         self.downtime_total = self.repo.count_active_downtimes(tuple(self.analysis_machines))
         self._set_planned_basis(entry.version, scope.plan_ref, original_rows, self.tasks)
-        # 仅收录这一版的批次头（含整批待料批次），不混入 Batches 全表待排批次。
-        self.raw["analysis_batch_refs"] = {
-            batch_id: head["batch_ref"] for batch_id, head in self.raw["version_batches"].items()
-        }
         self.plan = plan
         self.plan_state = "loaded"
         self._calendar_capture = capture_resource_calendar(
@@ -479,19 +456,19 @@ class DashboardFacts:
         else:
             self.raw = {"Machines": [], "MachineDowntimes": [], "machine_downtime_revisions": {}}
 
-    def _set_delivery(self, admission, *, version_batches=None):
-        """这一版交付准入（逐批交付由它投影）与各批的版本批次头（交付来源修订按它核对）。"""
-        if version_batches is not None:
-            self.raw["version_batches"] = version_batches
-        else:
-            self.raw["version_batches"] = {item.batch["batch_id"]: item.batch for item in admission.batches}
-        self._delivery_admission = admission
-
     def _load_delivery_item(self, context, entry, batch_ref, *, include_diagnosis: bool):
-        """One batch's delivery under the same per-batch rule as the list; nothing is read for a batch the plan
-        neither arranges nor defers."""
-        admission = admit_plan_delivery_batch(context, entry.version, batch_ref, include_diagnosis=include_diagnosis)
-        if admission is None:
+        """单批实时交期事实（与超期报表同源）：仅在当前正式计划在用底盘内评估；已撤出/删除批次退出当前风险。"""
+        fact = context.repo.get_active_chassis_delivery_fact(version=entry.version, batch_ref=batch_ref)
+        if fact is None:
             return
-        self.raw["Schedule"] = admission.rows
-        self._set_delivery(admission)
+        self.raw["live_delivery_fact"] = fact
+        self.raw["live_delivery_include_diagnosis"] = include_diagnosis
+        if include_diagnosis:
+            admission = admit_plan_delivery_batch(context, entry.version, batch_ref)
+            assert admission is not None
+            self._delivery_admission = admission
+            self.raw["Schedule"] = admission.rows
+        else:
+            self.raw["Schedule"] = WorkbenchPlanDeliveryRepository(context.conn, logger=context.logger).list_batch_rows(
+                entry.version, [fact["batch_id"]]
+            )

@@ -1,9 +1,5 @@
 """一次性离线下载。编号与看起来像公式的文字一律按文本写出；空文字写成空格子。"""
 
-import codecs
-import csv
-from tempfile import SpooledTemporaryFile
-
 from core.models.workbench_action_values import FileDownload
 from core.models.workbench_relation_file import (
     file_columns,
@@ -11,6 +7,7 @@ from core.models.workbench_relation_file import (
     table_descriptor,
 )
 from core.services.common.excel_templates import has_invalid_xlsx_text
+from core.services.workbench.facts.bounded_export_stream import spooled_csv_bytes_with_count
 from core.services.workbench.facts.file_writer import encode_clear_or_text, write_template_xlsx
 
 from .file_codec import file_error
@@ -44,16 +41,13 @@ def write_relation_file(kind, rows, fmt, *, template=False):
 
 
 def _csv(kind, rows, filename):
-    count = 0
     columns = file_columns(kind)
-    with SpooledTemporaryFile(max_size=4 * 1024 * 1024, mode="w+b") as buffer:
-        text = codecs.getwriter("utf-8-sig")(buffer)
-        writer = csv.writer(text, lineterminator="\r\n")
-        writer.writerow([item["label"] for item in public_columns(kind)])
-        for count, row in enumerate(rows, 1):
-            values = [_value(row[field], field, count + 1, "csv") for field in columns]
+
+    def _rows():
+        for row_no, row in enumerate(rows, 2):
+            values = [_value(row[field], field, row_no, "csv") for field in columns]
             # 文字前加一撇防公式；空文字写真空格子，导回就是留空（加了撇会成为只填了撇号的非法格子）。
-            writer.writerow(["'" + value if value else "" for value in values])
-        text.flush()
-        buffer.seek(0)
-        return FileDownload(filename + ".csv", "text/csv; charset=utf-8", buffer.read(), count)
+            yield ["'" + value if value else "" for value in values]
+
+    content, count = spooled_csv_bytes_with_count([item["label"] for item in public_columns(kind)], _rows())
+    return FileDownload(filename + ".csv", "text/csv; charset=utf-8", content, count)

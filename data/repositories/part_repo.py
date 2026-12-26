@@ -50,6 +50,11 @@ class PartRepository(BaseRepository):
         params = [*updates.values(), part_no]
         sql = f"UPDATE Parts SET {', '.join(set_parts)} WHERE part_no = ?"
         self.execute(sql, tuple(params))
+        if "part_name" in updates:
+            self.execute(
+                "UPDATE Batches SET part_name = ? WHERE part_no = ?",
+                (updates["part_name"], part_no),
+            )
 
     def delete(self, part_no: str) -> None:
         self.execute("DELETE FROM Parts WHERE part_no = ?", (part_no,))

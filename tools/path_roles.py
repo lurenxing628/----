@@ -27,7 +27,6 @@ _ROLE_ROOTS: Tuple[Tuple[str, str], ...] = (
     ("core", PRODUCTION),
     ("data", PRODUCTION),
     ("web", PRODUCTION),
-    ("desktop", PRODUCTION),
     ("solver_go", PRODUCTION),
     ("app.py", PRODUCTION),
     ("tools", TOOL),

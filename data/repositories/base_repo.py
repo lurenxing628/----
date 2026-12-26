@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import sqlite3
-from itertools import islice
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Union
 
 from core.errors import AppError, ErrorCode
@@ -34,7 +33,7 @@ class BaseRepository:
         except sqlite3.IntegrityError as e:
             raise self._translate_integrity_error(e) from e
         except sqlite3.Error as e:
-            self._log_db_error(sql, params, e)
+            self._log_db_error(sql, e)
             raise AppError(ErrorCode.DB_QUERY_ERROR, "数据库执行失败，请查看日志。", cause=e) from e
 
     def executemany(self, sql: str, seq_of_params: Iterable[Params]) -> sqlite3.Cursor:
@@ -43,7 +42,7 @@ class BaseRepository:
         except sqlite3.IntegrityError as e:
             raise self._translate_integrity_error(e) from e
         except sqlite3.Error as e:
-            self._log_db_error(sql, None, e)
+            self._log_db_error(sql, e)
             raise AppError(ErrorCode.DB_QUERY_ERROR, "数据库批量执行失败，请查看日志。", cause=e) from e
 
     def fetchone(self, sql: str, params: Optional[Params] = None) -> Optional[Dict[str, Any]]:
@@ -107,49 +106,7 @@ class BaseRepository:
             cause=e,
         )
 
-    def _log_db_error(self, sql: str, params: Optional[Params], e: Exception) -> None:
+    def _log_db_error(self, sql: str, e: Exception) -> None:
         if not self.logger:
             return
-
-        def _truncate(s: str, max_len: int) -> str:
-            s = s.replace("\r", "\\r").replace("\n", "\\n")
-            return s if len(s) <= max_len else (s[: max_len - 3] + "...")
-
-        def _is_sensitive_key(k: str) -> bool:
-            kk = k.lower()
-            return any(
-                x in kk for x in ("password", "passwd", "token", "secret", "apikey", "api_key", "cookie", "session")
-            )
-
-        def _safe_value(v: Any) -> Any:
-            if v is None:
-                return None
-            if isinstance(v, (bytes, bytearray, memoryview)):
-                return f"<{type(v).__name__} len={len(v)}>"
-            try:
-                return _truncate(repr(v), max_len=200)
-            except Exception:
-                return f"<unreprable {type(v).__name__}>"
-
-        def _safe_params(p: Optional[Params]) -> Any:
-            if p is None:
-                return None
-            try:
-                if isinstance(p, dict):
-                    out: Dict[str, Any] = {}
-                    for k, v in islice(p.items(), 30):
-                        ks = _truncate(str(k), max_len=80)
-                        out[ks] = "<redacted>" if _is_sensitive_key(ks) else _safe_value(v)
-                    if len(p) > 30:
-                        out["..."] = f"+{len(p) - 30} more"
-                    return out
-                if isinstance(p, (list, tuple)):
-                    out2 = [_safe_value(v) for v in islice(p, 30)]
-                    if len(p) > 30:
-                        out2.append(f"...+{len(p) - 30} more")
-                    return out2
-                return _safe_value(p)
-            except Exception:
-                return "<unloggable params>"
-
-        self.logger.error("数据库错误：%s；SQL=%s；params=%s", e, sql, _safe_params(params))
+        self.logger.error("数据库错误：%s；SQL=%s", e, sql)

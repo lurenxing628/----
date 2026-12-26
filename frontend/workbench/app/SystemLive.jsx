@@ -1,22 +1,22 @@
-import React from './shared/runtime/react.js';
-import { MetricStrip, Metric } from './shared/ui/Metric.jsx';
-import { SMIcon } from './shared/ui/icons.jsx';
-import { SMUnavailable } from './shell/SystemManagementScreen.jsx';
-import APSWorkbenchTheme from './shared/runtime/theme.js';
-import APSWorkbenchTransport from './shared/network/transport.js';
 import SystemMaintenanceAPI from './SystemMaintenanceAPI.js';
-import SystemMaintenanceWorkspace from './SystemMaintenanceWorkspace.jsx';
 import { Button } from './SystemMaintenanceControls.jsx';
-import WorkbenchPageContext from './WorkbenchPageContext.jsx';
-import WorkbenchGuards from './WorkbenchGuards.js';
-import WorkbenchTerms from './WorkbenchTerms.js';
-import WorkbenchFormat from './WorkbenchFormat.js';
-import { WorkbenchError } from './WorkbenchReferences.jsx';
+import SystemMaintenanceWorkspace from './SystemMaintenanceWorkspace.jsx';
+import APSWorkbenchTransport from './shared/network/transport.js';
+import React from './shared/runtime/react.js';
+import APSWorkbenchTheme from './shared/runtime/theme.js';
 import { useQuery } from './shared/session/query.js';
+import { SMIcon } from './shared/ui/icons.jsx';
+import { Metric, MetricStrip } from './shared/ui/Metric.jsx';
+import { SMUnavailable } from './shell/SystemManagementScreen.jsx';
+import WorkbenchFormat from './WorkbenchFormat.js';
+import WorkbenchGuards from './WorkbenchGuards.js';
+import WorkbenchPageContext from './WorkbenchPageContext.jsx';
+import { WorkbenchError } from './WorkbenchReferences.jsx';
+import WorkbenchTerms from './WorkbenchTerms.js';
 
 const READ_FAILED = '本机状态读取失败，请重试。';
 
-function SystemLive({ boot, theme, initialContext, onNavigate }) {
+function SystemLive({ boot, theme, initialContext, onNavigate, lockCurrentSlot }) {
   const [revision, refresh] = React.useReducer((value) => value + 1, 0);
   const [start] = React.useState(() => SystemMaintenanceAPI.pageContext(initialContext));
   const [tab, setTab] = React.useState(start.tab);
@@ -155,6 +155,7 @@ function SystemLive({ boot, theme, initialContext, onNavigate }) {
           recordContexts={recordContexts}
           onRecordContext={recordContext}
           onNavigate={onNavigate}
+          lockCurrentSlot={lockCurrentSlot}
         >
           {loading && (
             <p role="status" className="sm-note">

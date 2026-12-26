@@ -7,8 +7,7 @@
     "web",
     "tests",
     "tools",
-    "scripts",
-    "desktop"
+    "scripts"
   ],
   "exclude": [
     "**/node_modules",

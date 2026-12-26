@@ -6,7 +6,7 @@ from io import BytesIO, StringIO
 
 import openpyxl
 import pytest
-from flask import Blueprint, Flask
+from flask import Blueprint
 
 from core.infrastructure.transaction import TransactionManager
 from core.models.workbench_calibration import CalibrationQuery
@@ -26,7 +26,6 @@ from tests.workbench.wb_ledger_support import field_success as success
 from tests.workbench.wb_ledger_support import lineage_case as lineage_fixture  # noqa: F401
 from web.routes.workbench.calibration import register_calibration_routes
 from web.routes.workbench.reports import register_report_routes
-from web.routes.workbench.write_context import admit_write_context, issue_write_context
 
 
 def _load_actual_item(conn, task_ref):
@@ -41,7 +40,9 @@ def _load_actual_item(conn, task_ref):
 def test_correct_keeps_stable_number_and_every_original_value(ledger_case):
     case = ledger_case
     task = case.task(1, case.op_id)
-    saved = case.command("create", task, case.values(4, remark="original"))["data"]["rows"][0]
+    saved = case.command("create", task, case.values(4, remark="original", declared_operator="initial-worker"))["data"][
+        "rows"
+    ][0]
     original = case.report_projection(saved["report_ref"])
     payload = {
         "completed_quantity": 6,
@@ -56,9 +57,12 @@ def test_correct_keeps_stable_number_and_every_original_value(ledger_case):
     assert result.completed_quantity == 6
     history = case.report_history(original.report_ref)["correction_history"]
     assert history[0]["after"]["completed_quantity"] == 4
+    assert history[0]["declared_operator"] == "initial-worker"
     assert history[1]["before"]["remark"] == "original"
     assert history[1]["reason"] == "Checked counter"
-    assert result.local_operator == "local-os-user" and result.declared_operator == "declared-foreman"
+    assert history[1]["declared_operator"] == "declared-foreman"
+    # 顶层始终保留首次登记归属，不随更正覆写。
+    assert result.local_operator == "local-os-user" and result.declared_operator == "initial-worker"
     with pytest.raises(WorkbenchCommandRejected) as error:
         case.command("correct", original.report_ref, payload)
     assert error.value.code == "stale_write"
@@ -83,22 +87,37 @@ def test_invalid_report_times_are_rejected_before_writing(ledger_case, field, va
     assert all_rows(case.conn) == before
 
 
-@pytest.mark.parametrize(
-    "payload",
-    [{"remark": "只写了备注"}, {"source": "excel", "report_no": "BG-NEW-0001", "remark": "只写了备注"}],
-    ids=["manual", "excel-new-number"],
-)
-def test_new_report_without_actual_data_is_rejected(ledger_case, payload):
-    """只带备注的 Excel 行只能补到已有单号上；单号是新的就是真新增，和表单新增一样至少要有一项实际数据。"""
+def test_new_report_without_actual_data_is_rejected(ledger_case):
+    """表单新增至少要填一项实际数据，只写备注时 422 拒绝且零写入。"""
     case = ledger_case
     before = all_rows(case.conn)
     with pytest.raises(WorkbenchCommandRejected) as error:
-        case.command("create", case.task(1, case.op_id), payload)
+        case.command("create", case.task(1, case.op_id), {"remark": "只写了备注"})
     assert (error.value.code, error.value.status, str(error.value)) == (
         "invalid_input",
         422,
         "报工至少要填一项实际数据。",
     )
+    assert all_rows(case.conn) == before
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"source": "excel"},
+        {"source": "manual"},
+        {"report_no": "BG-CLIENT-0001"},
+        {"source": "excel", "report_no": "BG-1"},
+    ],
+    ids=["source-excel", "source-manual", "report-no", "both"],
+)
+def test_public_json_create_rejects_client_source_and_report_no(ledger_case, extra):
+    """契约 A.1 / M03：公开 JSON 新增严禁客户端自传 source 或 report_no，一律 400 拦截且零写入。"""
+    case = ledger_case
+    before = all_rows(case.conn)
+    with pytest.raises(WorkbenchCommandRejected) as error:
+        case.command("create", case.task(1, case.op_id), {**case.values(1), **extra})
+    assert (error.value.code, error.value.status) == ("invalid_input", 400)
     assert all_rows(case.conn) == before
 
 
@@ -243,12 +262,13 @@ def test_ledger_counts_and_quantities_are_typed_by_their_table_checks(ledger_cas
     for value in (0, 1.5, "bad-seq"):
         rejected(
             "INSERT INTO WorkbenchProductionReportRevisions(revision_ref, report_ref, sequence, previous_revision_ref, "
-            "action, values_json, reason, local_operator, declared_operator, recorded_at, request_key) "
-            "VALUES (?, ?, ?, ?, 'correct', '{}', 'r', 'op', 'op', '2026-09-09T11:00:00', 'k')",
+            "action, values_json, reason, local_operator, declared_operator, recorded_at, request_key, receipt_ref) "
+            "VALUES (?, ?, ?, ?, 'correct', '{}', 'r', 'op', 'op', '2026-09-09T11:00:00', 'k', ?)",
             "b" * 48,
             report,
             value,
             saved["revision_ref"],
+            "c" * 32,
         )
     case.conn.rollback()
 
@@ -441,52 +461,69 @@ def test_external_reports_without_hours_complete_the_operation_and_count_no_pend
     assert item["source"]["hours"]["effective_processing_hours"] is None
 
 
-def test_json_excel_create_with_voided_report_no_rejects_report_voided(ledger_case):
-    """M3：JSON create(source='excel') 携带撤销前真实签发写票及同工序已撤销单号时，先于核票稳定返回 409 report_voided。"""
+def test_excel_file_import_with_voided_report_no_is_rejected(ledger_case):
+    """真实 XLSX 模板预配号导入并撤销后，用同一份（及改备注后的）XLSX 再上传预检稳定按已撤销单号拒绝。"""
+    from core.services.workbench.execution.field_report_files_codec import decode_reports, encode_reports
+
     case = ledger_case
-    task = case.task(1, case.op_id)
-    base_values = case.values(1, source="excel", report_no="BG-VOID-JSON-01", remark="初始备注")
-    created = case.command("create", task, base_values)
-    assert created["result"] == "committed"
-    row = created["data"]["rows"][0]
+    api = FieldAPI(case)
+    reading = api.read()
+    tpl = api.client.post(
+        "/api/workbench/v1/execution/files/template",
+        json={**reading["data"]["scope"], "snapshot_ref": reading["meta"]["snapshot_ref"]},
+    )
+    assert tpl.status_code == 200
+    [tpl_row] = [r["values"] for r in decode_reports(tpl.data, parsed_times={})]
+    assert str(tpl_row["report_no"]).startswith("BG-T-")
 
-    # 撤销前按真实执行事实快照签发有效写票；撤销后事实快照已变，若顺序颠倒会先报 stale_write 而非 report_voided。
-    app = Flask("exec-void-real-ticket")
-    app.config["SECRET_KEY"] = "exec-void-real-ticket-secret"
-    with app.app_context():
-        with case.ledger.read_snapshot() as scope:
-            before_facts = case.ledger.load(scope, [row["operation_ref"]])
-            before_void_snapshot = case.ledger.fact_snapshot(before_facts, row["operation_ref"])
-        real_token = issue_write_context(task, ["create"], before_void_snapshot)["write_token"]
+    base_row = {
+        **tpl_row,
+        "planned_machine_label": "M1",
+        "planned_operator_label": "O1",
+        "completed_quantity": 2,
+        "actual_start": "2026-09-09 08:00:00",
+        "actual_end": "2026-09-09 09:00:00",
+        "effective_processing_hours": 1.0,
+        "machine_label": "M1",
+        "operator_label": "O1",
+        "remark": "初始导入",
+    }
+    first_bytes = encode_reports([base_row], summaries=(), metadata=())
+    first_preview = success(api.upload(first_bytes))
+    assert first_preview["data"]["can_confirm"] is True
+    confirmed = success(
+        api.client.post("/api/workbench/v1/execution/files/confirm", json=api.confirm_body(first_preview))
+    )
+    assert confirmed["result"] == "committed"
 
-        voided = case.command(
-            "report_void",
-            row["report_ref"],
-            {"original_revision_ref": row["revision_ref"], "reason": "误录撤销", "declared_operator": "张三"},
+    detail = api.task()
+    (created_report,) = detail["execution"]["reports"]
+    assert created_report["report_no"] == tpl_row["report_no"]
+    void_payload = {
+        "original_revision_ref": created_report["revision_ref"],
+        "reason": "误录撤销",
+        "declared_operator": "张三",
+    }
+    vp = success(
+        api.client.post(
+            f"/api/workbench/v1/execution/reports/{created_report['report_ref']}/void-preview",
+            json={"input": void_payload},
         )
-        assert voided["result"] == "committed"
+    )
+    assert vp["data"]["can_confirm"] is True
+    vd = success(
+        api.client.post(
+            f"/api/workbench/v1/execution/reports/{created_report['report_ref']}/void",
+            json=api.body(vp["data"]["write_context"], void_payload),
+        )
+    )
+    assert vd["result"] == "committed"
 
-        for idx, payload in enumerate((base_values, {**base_values, "remark": "改备注重提"}), 1):
-            with pytest.raises(WorkbenchCommandRejected) as rejected:
-                case.writer.execute(
-                    "create",
-                    task,
-                    payload,
-                    request_key=f"m3-voided-real-ticket-{idx:02d}",
-                    admit_context=lambda subject, operation: admit_write_context(real_token, subject, operation),
-                )
-            assert (rejected.value.code, rejected.value.status) == ("report_voided", 409)
-
-        # 对照：同一张撤销前真实写票改用新单号提交时，确由真实快照核票拦截为 stale_write。
-        with pytest.raises(WorkbenchCommandRejected) as stale:
-            case.writer.execute(
-                "create",
-                task,
-                {**base_values, "report_no": "BG-NEW-AFTER-VOID-01"},
-                request_key="m3-voided-real-ticket-stale",
-                admit_context=lambda subject, operation: admit_write_context(real_token, subject, operation),
-            )
-        assert (stale.value.code, stale.value.status) == ("stale_write", 409)
+    for content in (first_bytes, encode_reports([{**base_row, "remark": "改备注重提"}], summaries=(), metadata=())):
+        re_preview = success(api.upload(content))["data"]
+        assert re_preview["can_confirm"] is False
+        assert re_preview["rows"][0]["result"] == "rejected"
+        assert any(err["code"] == "report_voided" for err in re_preview["rows"][0]["errors"])
 
 
 def test_field_summary_hours_follow_selected_state_and_report_applicability_on_current_and_archived_plans(lineage_case):
@@ -1278,3 +1315,799 @@ def test_dashboard_external_risk_summary_distinguishes_partial_incomplete_late_a
         "code": "no_deviation",
         "message": "在制报工正常，目前未发现偏差。",
     }
+
+
+def _progress_basis_for_task(case, task_ref: str) -> dict:
+    proj = case.task_projection(task_ref)
+    return {
+        "task_ref": task_ref,
+        "execution_state": proj.execution_state,
+        "previous_estimated_finish_at": proj.finish_estimate,
+    }
+
+
+def test_w1a_wip_continuation_cross_version_lifecycle_supplement_and_correction(ledger_case):
+    """W1A 闭环 1：仅填开工 → 换版(wip_continuation) → 解绑人员设备授权后补完工(早于/等于/晚于预计) → v2 新增分次
+    → 再更正 v1 原单退回 partial → 后道实际开工依赖冲突拦截 & 禁撤销唯一开工锚点 & 禁改原单开工时刻/人机。"""
+    from datetime import datetime
+
+    from core.services.workbench.execution.progress import WorkbenchExecutionProgressService
+
+    case = ledger_case
+    conn = case.conn
+    op2 = case.op("OP2", seq=2)
+    publish_official_plan(
+        conn,
+        2,
+        [
+            {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1", "start_time": START, "end_time": END},
+            {
+                "op_id": op2,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T11:30:00",
+                "end_time": "2026-09-09T13:00:00",
+            },
+        ],
+    )
+    conn.commit()
+    v1_task1 = case.task(2, case.op_id)
+    op1_ref = conn.execute(
+        "SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key=?", (str(case.op_id),)
+    ).fetchone()[0]
+    m1_ref, o1_ref = case.ref("machine", "M1"), case.ref("operator", "O1")
+
+    # 1) 旧版(v2) 仅填开工（开放原单），设预计完工 11:00
+    r1 = case.command(
+        "create",
+        v1_task1,
+        {
+            "actual_start": "2026-09-09T08:00:00",
+            "actual_machine_ref": m1_ref,
+            "actual_operator_ref": o1_ref,
+            "remark": "v1仅开工",
+        },
+    )["data"]["rows"][0]
+    progress = WorkbenchExecutionProgressService(conn, clock=lambda: datetime(2026, 9, 9, 9, 0))
+    eta = progress.set_finish_estimate(
+        op1_ref,
+        {
+            **_progress_basis_for_task(case, v1_task1),
+            "estimated_finish_at": "2026-09-09T11:00:00",
+            "declared_operator": "调度员",
+        },
+        request_key="w1a-wip-eta-0001",
+    )
+    assert eta["result"] == "committed"
+
+    # 2) 换版发布新版(v3)：OP1 作为 wip_continuation（08:00-11:00），OP2 安排 11:30-13:00
+    publish_official_plan(
+        conn,
+        3,
+        [
+            {
+                "op_id": case.op_id,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T08:00:00",
+                "end_time": "2026-09-09T11:00:00",
+                "retention_reason": "wip_continuation",
+            },
+            {
+                "op_id": op2,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T11:30:00",
+                "end_time": "2026-09-09T13:00:00",
+            },
+        ],
+    )
+    # 开工后人员 O1 解绑 M1 授权（实体仍有效），验证 M01 补齐/更正终点与数量沿用登记时资格；
+    # 同时验证 Schedule.continuation_report_ref 冻结了开放尾单，且删除全部老命令回执后跨版开放尾单仍能多轮更正。
+    assert (
+        conn.execute(
+            "SELECT continuation_report_ref FROM Schedule WHERE version=3 AND op_id=?", (case.op_id,)
+        ).fetchone()[0]
+        == r1["report_ref"]
+    )
+    conn.execute("DELETE FROM WorkbenchCommandReceipts")
+    conn.execute("DELETE FROM OperatorMachine WHERE operator_id='O1' AND machine_id='M1'")
+    conn.commit()
+    v2_task1 = case.task(3, case.op_id)
+    v2_task2 = case.task(3, op2)
+
+    # 3) 先误把 actual_end 也补成与开工相同的 08:00（qty=4, 工时留空）通过 → 立即更正为早于预计 10:00(6件, 2h)
+    # → 更正等于预计(11:00, 10件) → 更正晚于预计(11:15, 10件)
+    mis_s1 = case.command(
+        "supplement",
+        r1["report_ref"],
+        {
+            "original_revision_ref": r1["revision_ref"],
+            "actual_end": "2026-09-09T08:00:00",
+            "completed_quantity": 4,
+            "reason": "误补与开工相同的完工时刻",
+        },
+    )["data"]["rows"][0]
+    s1 = case.command(
+        "correct",
+        r1["report_ref"],
+        {
+            "original_revision_ref": mis_s1["revision_ref"],
+            "actual_end": "2026-09-09T10:00:00",
+            "completed_quantity": 6,
+            "effective_processing_hours": 2.0,
+            "reason": "修正误补完工并补早于预计完工",
+        },
+    )["data"]["rows"][0]
+    assert case.task_projection(v2_task1).execution_state == "partial"
+
+    c_eq = case.command(
+        "correct",
+        r1["report_ref"],
+        {
+            "original_revision_ref": s1["revision_ref"],
+            "actual_end": "2026-09-09T11:00:00",
+            "completed_quantity": 10,
+            "effective_processing_hours": 3.0,
+            "reason": "更正等于预计完工",
+        },
+    )["data"]["rows"][0]
+    assert case.task_projection(v2_task1).execution_state == "complete"
+
+    c_late = case.command(
+        "correct",
+        r1["report_ref"],
+        {
+            "original_revision_ref": c_eq["revision_ref"],
+            "actual_end": "2026-09-09T11:15:00",
+            "reason": "更正晚于预计完工",
+        },
+    )["data"]["rows"][0]
+    assert case.report_projection(r1["report_ref"]).actual_end == "2026-09-09T11:15:00"
+
+    # 4) 再更正 v1 原单改数量 10 → 6 退回 partial，在 v2 新增分次 4 件重新完工
+    c_back = case.command(
+        "correct",
+        r1["report_ref"],
+        {
+            "original_revision_ref": c_late["revision_ref"],
+            "completed_quantity": 6,
+            "reason": "数量核减退回在制",
+        },
+    )["data"]["rows"][0]
+    assert case.task_projection(v2_task1).execution_state == "partial"
+
+    # 新增 v2 分次需要当前有效授权，给另一位合格人员或恢复 M1 授权用于 v2 新单
+    conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('O2','Operator 2')")
+    conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O2','M1')")
+    conn.commit()
+    r2 = case.command(
+        "create",
+        v2_task1,
+        {
+            "actual_start": "2026-09-09T11:15:00",
+            "actual_end": "2026-09-09T11:30:00",
+            "completed_quantity": 4,
+            "effective_processing_hours": 0.25,
+            "actual_machine_ref": m1_ref,
+            "actual_operator_ref": case.ref("operator", "O2"),
+            "remark": "v2续补4件",
+        },
+    )["data"]["rows"][0]
+    assert r2["report_ref"] != r1["report_ref"]
+    assert case.task_projection(v2_task1).execution_state == "complete"
+
+    # 5) 后道 OP2 录入实际开工前（且恢复 O1/M1 授权消除授权遮挡），验证禁改 v1 续占原单 actual_start 与禁撤销唯一开工锚点 r1
+    conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O1','M1')")
+    conn.commit()
+    with pytest.raises(WorkbenchCommandRejected) as start_err:
+        case.command(
+            "correct",
+            r1["report_ref"],
+            {
+                "original_revision_ref": c_back["revision_ref"],
+                "actual_start": "2026-09-09T08:10:00",
+                "reason": "篡改原开工时刻",
+            },
+        )
+    assert start_err.value.code == "constraint_conflict"
+    assert {c["code"] for c in start_err.value.conflicts} == {
+        "adopted_execution_basis_changed",
+        "adopted_actual_period_changed",
+    }
+
+    with pytest.raises(WorkbenchCommandRejected) as void_err:
+        case.command(
+            "report_void",
+            r1["report_ref"],
+            {
+                "original_revision_ref": c_back["revision_ref"],
+                "reason": "尝试撤销开工锚点",
+                "declared_operator": "调度员",
+            },
+        )
+    assert void_err.value.code == "constraint_conflict"
+    assert {c["code"] for c in void_err.value.conflicts} == {
+        "adopted_execution_basis_changed",
+        "adopted_actual_period_changed",
+        "adopted_actual_resource_changed",
+    }
+
+    # 6) 后道 OP2 录入实际开工 11:30；更正尾单 r2 终点到 11:45 越过后道实开 → 409 downstream_time_conflict
+    r_op2 = case.command(
+        "create",
+        v2_task2,
+        {
+            "actual_start": "2026-09-09T11:30:00",
+            "actual_end": "2026-09-09T12:00:00",
+            "completed_quantity": 5,
+            "effective_processing_hours": 0.5,
+            "actual_machine_ref": m1_ref,
+            "actual_operator_ref": case.ref("operator", "O2"),
+            "remark": "后道开工",
+        },
+    )["data"]["rows"][0]
+    with pytest.raises(WorkbenchCommandRejected) as downstream_err:
+        case.command(
+            "correct",
+            r2["report_ref"],
+            {
+                "original_revision_ref": r2["revision_ref"],
+                "actual_end": "2026-09-09T11:45:00",
+                "reason": "越过后道实开",
+            },
+        )
+    assert downstream_err.value.code == "constraint_conflict"
+    assert any(c["code"] == "downstream_time_conflict" for c in downstream_err.value.conflicts)
+
+    # 7) 先撤后道 OP2，再撤销 v3 新建分次 r2 并清空全部命令回执后，r1 全部多轮修订历史与 r2 撤销历史及各自 receipt_ref 仍完整读回
+    from core.services.execution.ledger_reader import project_loaded_operation
+    from core.services.execution.projection import history_view
+
+    void_op2 = case.command(
+        "report_void",
+        r_op2["report_ref"],
+        {
+            "original_revision_ref": r_op2["revision_ref"],
+            "reason": "先撤后道再验前道尾单回执自持",
+            "declared_operator": "调度员",
+        },
+    )
+    assert void_op2["result"] == "committed"
+    void_r2 = case.command(
+        "report_void",
+        r2["report_ref"],
+        {"original_revision_ref": r2["revision_ref"], "reason": "核销尾单验证回执自持", "declared_operator": "调度员"},
+    )
+    assert void_r2["result"] == "committed"
+    conn.execute("DELETE FROM WorkbenchCommandReceipts")
+    conn.commit()
+    with case.ledger.read_snapshot() as scope:
+        loaded = case.ledger.load(scope, [op1_ref], comparison_task_refs={op1_ref: v2_task1})
+        view = history_view(project_loaded_operation(loaded, op1_ref), loaded["reports"][op1_ref], loaded["voids"])
+    r1_hist = next(row for row in view["reports"] if row["report_ref"] == r1["report_ref"])["correction_history"]
+    assert len(r1_hist) == 6 and all(len(entry["receipt_ref"]) == 32 for entry in r1_hist)
+    (voided_r2,) = view["voided_reports"]
+    assert voided_r2["report"]["report_ref"] == r2["report_ref"]
+    assert len(voided_r2["report"]["correction_history"]) == 1
+    assert len(voided_r2["report"]["correction_history"][0]["receipt_ref"]) == 32
+    assert voided_r2["void_fact"]["receipt_ref"] == void_r2["receipt_ref"]
+
+
+def test_w1a_pause_settlement_orthogonal_matrix_and_calibration_eligibility(lineage_case):
+    """W1A 闭环 2（契约 C.1 11 格正交表）：覆盖暂停/复工/多复工单/撤销恢复暂停(含钉死拦截与 void-preview)/
+    全撤取消全部有效暂停(含钉死放行)/重开仅报数量不复活旧暂停/完工具备校准资格/取消后暂停不遮挡前有效暂停/
+    暂停态改暂停前旧单直接完工无条件关暂停为 completed。"""
+    from datetime import datetime
+
+    from core.services.workbench.execution.progress import WorkbenchExecutionProgressService
+
+    case = lineage_case
+    conn = case.conn
+    op_a = create(case, "PAUSE-MTX-A")
+    op_b = create(case, "PAUSE-MTX-B")
+    op_c = create(case, "PAUSE-MTX-C")
+    publish_official_plan(
+        conn,
+        2,
+        [
+            {"op_id": op_a, "machine_id": "M1", "operator_id": "O1", "start_time": START, "end_time": END},
+            {"op_id": op_b, "machine_id": "M1", "operator_id": "O1", "start_time": START, "end_time": END},
+            {"op_id": op_c, "machine_id": "M1", "operator_id": "O1", "start_time": START, "end_time": END},
+        ],
+    )
+    conn.commit()
+    api = FieldAPI(case)
+    ref_a = instance_for(case, op_a)["operation_ref"]
+    ref_b = instance_for(case, op_b)["operation_ref"]
+    ref_c = instance_for(case, op_c)["operation_ref"]
+    task_a, task_b, task_c = case.task(2, op_a), case.task(2, op_b), case.task(2, op_c)
+    progress = WorkbenchExecutionProgressService(conn, clock=lambda: datetime(2026, 9, 9, 9, 30))
+
+    # --- 工序 A：暂停 → 双复工单 → 撤一留一保持关闭 → 设预计 → 钉死拦恢复暂停 → 解钉撤销最后复工单恢复暂停并清预计 → 全撤取消暂停(含钉死放行) → 仅报数量不复活 → 完工入校准 ---
+    ra1 = case.command(
+        "create",
+        task_a,
+        case.values(
+            2, actual_start="2026-09-09T08:00:00", actual_end="2026-09-09T09:00:00", effective_processing_hours=1
+        ),
+    )["data"]["rows"][0]
+    p_a1 = progress.register_pause(
+        ref_a,
+        {**_progress_basis_for_task(case, task_a), "reason": "让急单A1", "declared_operator": "班长"},
+        request_key="w1a-mtx-a-pause-0001",
+    )
+    assert p_a1["result"] == "committed"
+    # 两条复工报工（均 >= paused_at 09:30）
+    ra2 = case.command(
+        "create",
+        task_a,
+        case.values(
+            2, actual_start="2026-09-09T10:00:00", actual_end="2026-09-09T10:30:00", effective_processing_hours=0.5
+        ),
+    )["data"]["rows"][0]
+    ra3 = case.command(
+        "create",
+        task_a,
+        case.values(
+            2, actual_start="2026-09-09T11:00:00", actual_end="2026-09-09T11:30:00", effective_processing_hours=0.5
+        ),
+    )["data"]["rows"][0]
+    assert case.task_projection(task_a).open_pause is None
+    assert case.task_projection(task_a).has_effective_pause is True
+
+    # 撤掉 ra3（仍有 ra2 >= paused_at）：保持暂停已关闭
+    case.command(
+        "report_void",
+        ra3["report_ref"],
+        {"original_revision_ref": ra3["revision_ref"], "reason": "撤第二复工单", "declared_operator": "班长"},
+    )
+    assert case.task_projection(task_a).open_pause is None
+
+    # 设预计完工，再检查 void-preview 撤最后复工单 ra2：预览应展示恢复暂停且清空预计
+    eta_a = progress.set_finish_estimate(
+        ref_a,
+        {
+            **_progress_basis_for_task(case, task_a),
+            "estimated_finish_at": "2026-09-09T16:00:00",
+            "declared_operator": "班长",
+        },
+        request_key="w1a-mtx-a-eta-0001",
+    )
+    assert eta_a["result"] == "committed"
+    vp_a = success(
+        api.client.post(
+            f"/api/workbench/v1/execution/reports/{ra2['report_ref']}/void-preview",
+            json={
+                "input": {
+                    "original_revision_ref": ra2["revision_ref"],
+                    "reason": "撤最后复工单",
+                    "declared_operator": "班长",
+                }
+            },
+        )
+    )["data"]
+    assert vp_a["before"]["open_pause"] is None and vp_a["after"]["open_pause"] is not None
+    assert vp_a["before"]["finish_estimate"] == "2026-09-09T16:00:00" and vp_a["after"]["finish_estimate"] is None
+
+    # 批次钉死时撤销最后复工单 ra2 恢复暂停：void-preview 必 409 拦截，且钉死前签出的旧票确认时 409 stale_write 拦截
+    conn.execute("UPDATE Batches SET pinned=1 WHERE batch_id='PAUSE-MTX-A'")
+    conn.commit()
+    pinned_prev = api.client.post(
+        f"/api/workbench/v1/execution/reports/{ra2['report_ref']}/void-preview",
+        json={
+            "input": {
+                "original_revision_ref": ra2["revision_ref"],
+                "reason": "钉死下撤复工",
+                "declared_operator": "班长",
+            }
+        },
+    )
+    assert pinned_prev.status_code == 409 and pinned_prev.get_json()["error"]["code"] == "constraint_conflict"
+    pinned_stale = api.client.post(
+        f"/api/workbench/v1/execution/reports/{ra2['report_ref']}/void",
+        json=api.body(
+            vp_a["write_context"],
+            {
+                "original_revision_ref": ra2["revision_ref"],
+                "reason": "撤最后复工单",
+                "declared_operator": "班长",
+            },
+        ),
+    )
+    assert pinned_stale.status_code == 409 and pinned_stale.get_json()["error"]["code"] == "stale_write"
+
+    # 解除钉死后撤销 ra2：恢复暂停且清预计
+    conn.execute("UPDATE Batches SET pinned=0 WHERE batch_id='PAUSE-MTX-A'")
+    conn.commit()
+    case.command(
+        "report_void",
+        ra2["report_ref"],
+        {"original_revision_ref": ra2["revision_ref"], "reason": "撤最后复工单", "declared_operator": "班长"},
+    )
+    proj_reopened = case.task_projection(task_a)
+    assert proj_reopened.open_pause is not None and proj_reopened.finish_estimate is None
+
+    # 再复工并设钉死，然后连续撤销全部报工退回 unreported：绝不被钉死误拦，且全部暂停转 cancelled、has_effective_pause=False
+    ra4 = case.command(
+        "create",
+        task_a,
+        case.values(
+            2, actual_start="2026-09-09T10:00:00", actual_end="2026-09-09T10:30:00", effective_processing_hours=0.5
+        ),
+    )["data"]["rows"][0]
+    case.command(
+        "report_void",
+        ra1["report_ref"],
+        {"original_revision_ref": ra1["revision_ref"], "reason": "先撤首单", "declared_operator": "班长"},
+    )
+    conn.execute("UPDATE Batches SET pinned=1 WHERE batch_id='PAUSE-MTX-A'")
+    conn.commit()
+    vp_clear = success(
+        api.client.post(
+            f"/api/workbench/v1/execution/reports/{ra4['report_ref']}/void-preview",
+            json={
+                "input": {
+                    "original_revision_ref": ra4["revision_ref"],
+                    "reason": "全撤退回未报工",
+                    "declared_operator": "班长",
+                }
+            },
+        )
+    )["data"]
+    assert vp_clear["before"]["has_effective_pause"] is True and vp_clear["after"]["has_effective_pause"] is False
+    case.command(
+        "report_void",
+        ra4["report_ref"],
+        {"original_revision_ref": ra4["revision_ref"], "reason": "全撤退回未报工", "declared_operator": "班长"},
+    )
+    proj_unrep = case.task_projection(task_a)
+    assert (
+        proj_unrep.execution_state,
+        proj_unrep.open_pause,
+        proj_unrep.finish_estimate,
+        proj_unrep.has_effective_pause,
+    ) == (
+        "unreported",
+        None,
+        None,
+        False,
+    )
+    pause_kinds = [
+        row[0]
+        for row in conn.execute("SELECT closed_kind FROM OperationExecutionPauses WHERE operation_ref=?", (ref_a,))
+    ]
+    assert pause_kinds and all(k == "cancelled" for k in pause_kinds)
+
+    # 解除钉死后重新仅报数量首报（无 actual_start），不复活旧暂停；随后补齐完工，校准样本不含暂停剔除
+    conn.execute("UPDATE Batches SET pinned=0 WHERE batch_id='PAUSE-MTX-A'")
+    conn.commit()
+    ra_fresh = case.command("create", task_a, {"completed_quantity": 4})["data"]["rows"][0]
+    proj_fresh = case.task_projection(task_a)
+    assert (proj_fresh.execution_state, proj_fresh.open_pause, proj_fresh.has_effective_pause) == (
+        "partial",
+        None,
+        False,
+    )
+    case.command(
+        "supplement",
+        ra_fresh["report_ref"],
+        {
+            "original_revision_ref": ra_fresh["revision_ref"],
+            "actual_start": "2026-09-09T08:00:00",
+            "actual_end": "2026-09-09T10:00:00",
+            "effective_processing_hours": 1.5,
+            "actual_machine_ref": case.ref("machine", "M1"),
+            "actual_operator_ref": case.ref("operator", "O1"),
+            "reason": "补齐时间工时",
+        },
+    )
+    case.command(
+        "create",
+        task_a,
+        case.values(
+            6, actual_start="2026-09-09T10:00:00", actual_end="2026-09-09T12:00:00", effective_processing_hours=2.0
+        ),
+    )
+    cal_svc = WorkbenchCalibrationService(conn)
+    cal_eval = calibration(case)
+    with cal_svc.read_snapshot() as cal_scope:
+        cal_detail = cal_svc.read_detail(
+            cal_scope,
+            CalibrationQuery(),
+            cal_eval.rows[0].template_operation_ref,
+            bind_snapshot=lambda _c: {"snapshot_ref": "s", "as_of": NOW.isoformat(timespec="seconds")},
+        )
+    sample_a = next(
+        s for s in suggestion_detail(cal_detail, CalibrationQuery(), as_of=NOW)["samples"] if s["sample_ref"] == ref_a
+    )
+    assert sample_a["eligible"] is True and not sample_a["exclusion_reasons"]
+
+    # --- 工序 B：暂停 P1 → 复工关闭 → 暂停 P2 → 取消 P2（cancelled）→ 不遮挡前一条有效暂停 P1 ---
+    case.command(
+        "create",
+        task_b,
+        case.values(
+            3, actual_start="2026-09-09T08:00:00", actual_end="2026-09-09T09:00:00", effective_processing_hours=1
+        ),
+    )
+    progress.register_pause(
+        ref_b,
+        {**_progress_basis_for_task(case, task_b), "reason": "P1暂停", "declared_operator": "班长"},
+        request_key="w1a-mtx-b-pause-0001",
+    )
+    case.command(
+        "create",
+        task_b,
+        case.values(
+            3, actual_start="2026-09-09T10:00:00", actual_end="2026-09-09T10:30:00", effective_processing_hours=0.5
+        ),
+    )
+    p_b2 = WorkbenchExecutionProgressService(conn, clock=lambda: datetime(2026, 9, 9, 11, 0)).register_pause(
+        ref_b,
+        {**_progress_basis_for_task(case, task_b), "reason": "P2误登记", "declared_operator": "班长"},
+        request_key="w1a-mtx-b-pause-0002",
+    )
+    WorkbenchExecutionProgressService(conn, clock=lambda: datetime(2026, 9, 9, 11, 5)).cancel_pause(
+        ref_b, {"pause_ref": p_b2["data"]["pause_ref"]}, request_key="w1a-mtx-b-p2-cancel-01"
+    )
+    proj_b = case.task_projection(task_b)
+    assert proj_b.open_pause is None and proj_b.has_effective_pause is True
+
+    # --- 工序 C：暂停态无暂停后开工，靠更正暂停前旧单直接完工 → 无条件关闭活跃暂停为 completed ---
+    rc1 = case.command(
+        "create",
+        task_c,
+        case.values(
+            5, actual_start="2026-09-09T08:00:00", actual_end="2026-09-09T09:00:00", effective_processing_hours=1
+        ),
+    )["data"]["rows"][0]
+    p_c = progress.register_pause(
+        ref_c,
+        {**_progress_basis_for_task(case, task_c), "reason": "C暂停后发现其实已满件", "declared_operator": "班长"},
+        request_key="w1a-mtx-c-pause-0001",
+    )
+    case.command(
+        "correct",
+        rc1["report_ref"],
+        {"original_revision_ref": rc1["revision_ref"], "completed_quantity": 10, "reason": "实清10件直接完工"},
+    )
+    proj_c = case.task_projection(task_c)
+    assert (proj_c.execution_state, proj_c.open_pause, proj_c.has_effective_pause) == ("complete", None, True)
+    c_kind = conn.execute(
+        "SELECT closed_kind FROM OperationExecutionPauses WHERE pause_ref=?", (p_c["data"]["pause_ref"],)
+    ).fetchone()[0]
+    assert c_kind == "completed"
+
+
+def test_w1a_zero_remaining_pause_block_preflight_guard_and_input_boundaries(ledger_case):
+    """W1A 闭环 2（B01 + 边界）：零剩余件数禁登记暂停；先暂停后补满数量走 PreflightService 返 execution_review_required 不抛 KeyError；
+    更正禁清空全部 6 实绩字段；撤销空经办人 422。"""
+    from datetime import datetime
+
+    from core.services.workbench.execution.progress import WorkbenchExecutionProgressService
+    from core.services.workbench.run.preflight import PreflightService
+
+    case = ledger_case
+    conn = case.conn
+    op_zero = case.op("OP-ZERO-REM", seq=2)
+    publish_official_plan(
+        conn,
+        2,
+        [
+            {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1", "start_time": START, "end_time": END},
+            {
+                "op_id": op_zero,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": END,
+                "end_time": "2026-09-09T11:00:00",
+            },
+        ],
+    )
+    conn.commit()
+    task_zero = case.task(2, op_zero)
+    op_zero_ref = conn.execute(
+        "SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key=?", (str(op_zero),)
+    ).fetchone()[0]
+    progress = WorkbenchExecutionProgressService(conn, clock=lambda: datetime(2026, 9, 9, 9, 30))
+
+    # 1) 零剩余件数（10/10 件但未填完工时间，仍处于 partial）禁登记暂停
+    r_zero = case.command(
+        "create",
+        task_zero,
+        {
+            "actual_start": "2026-09-09T09:00:00",
+            "completed_quantity": 10,
+            "actual_machine_ref": case.ref("machine", "M1"),
+            "actual_operator_ref": case.ref("operator", "O1"),
+            "remark": "满件待补完工时刻",
+        },
+    )["data"]["rows"][0]
+    assert case.task_projection(task_zero).remaining_quantity == 0
+    with pytest.raises(WorkbenchCommandRejected) as pause_zero_err:
+        progress.register_pause(
+            op_zero_ref,
+            {**_progress_basis_for_task(case, task_zero), "reason": "零余量尝试暂停", "declared_operator": "班长"},
+            request_key="w1a-zero-rem-pause-01",
+        )
+    assert (pause_zero_err.value.status, pause_zero_err.value.code) == (409, "constraint_conflict")
+
+    # 2) 更正禁清空全部 6 实绩字段；撤销空经办人 422
+    with pytest.raises(WorkbenchCommandRejected) as clear_all_err:
+        case.command(
+            "correct",
+            r_zero["report_ref"],
+            {
+                "original_revision_ref": r_zero["revision_ref"],
+                "actual_start": None,
+                "completed_quantity": None,
+                "actual_machine_ref": None,
+                "actual_operator_ref": None,
+                "reason": "试图全清空实绩",
+            },
+        )
+    assert (clear_all_err.value.status, clear_all_err.value.code) == (422, "invalid_input")
+
+    for blank_operator in ("", "   "):
+        with pytest.raises(WorkbenchCommandRejected) as void_op_err:
+            case.command(
+                "report_void",
+                r_zero["report_ref"],
+                {
+                    "original_revision_ref": r_zero["revision_ref"],
+                    "reason": "误录",
+                    "declared_operator": blank_operator,
+                },
+            )
+        assert (void_op_err.value.status, void_op_err.value.code, void_op_err.value.fields) == (
+            422,
+            "invalid_input",
+            ("declared_operator",),
+        )
+
+    # 3) 单一开放原单暂停后更正至满件零余量（完工时间仍为空）→ 排产预检精确命中零余量提示及 disposition_target
+    from core.services.scheduler.execution.execution_ledger_guard import PAUSED_ZERO_REMAINING_MESSAGE
+
+    task1 = case.task(2, case.op_id)
+    op1_ref = conn.execute(
+        "SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key=?", (str(case.op_id),)
+    ).fetchone()[0]
+    r_open = case.command(
+        "create",
+        task1,
+        {
+            "actual_start": "2026-09-09T08:00:00",
+            "completed_quantity": 5,
+            "effective_processing_hours": 1.0,
+            "actual_machine_ref": case.ref("machine", "M1"),
+            "actual_operator_ref": case.ref("operator", "O1"),
+        },
+    )["data"]["rows"][0]
+    progress.register_pause(
+        op1_ref,
+        {**_progress_basis_for_task(case, task1), "reason": "暂停后再更正满件", "declared_operator": "班长"},
+        request_key="w1a-b01-pause-0001",
+    )
+    case.command(
+        "correct",
+        r_open["report_ref"],
+        {"original_revision_ref": r_open["revision_ref"], "completed_quantity": 10, "reason": "核清满件未补完工时刻"},
+    )
+    proj1 = case.task_projection(task1)
+    assert proj1.open_pause is not None and proj1.remaining_quantity == 0
+
+    b1_ref = case.ref("batch", "B1")
+    prepared = PreflightService(conn).evaluate_input(
+        {
+            "batch_refs": [b1_ref],
+            "start_date": "2026-09-09",
+            "end_date": "2026-09-20",
+            "ready_check": False,
+            "missing_resource_policy": "auto_assign",
+            "completed_policy": "preserve_actuals",
+            "material_strategy": "strict",
+        },
+        material_day="2026-09-09",
+        evaluated_at=datetime(2026, 9, 9, 10, 0),
+    )
+    op1_blockers = [b for b in prepared.blockers if b.get("operation_ref") == op1_ref]
+    assert len(op1_blockers) == 1, prepared.blockers
+    assert op1_blockers[0]["code"] == "execution_review_required"
+    assert PAUSED_ZERO_REMAINING_MESSAGE in op1_blockers[0]["message"]
+    assert op1_blockers[0]["disposition_target"]["operation_ref"] == op1_ref
+
+
+def test_command_replay_coordinates_in_flight_same_key_without_write_lock(tmp_path):
+    """R-08：同键正在最终写事务中提交时，过期票重试只等待同键提交落定后执行纯 SELECT 重放（零 BEGIN IMMEDIATE）；
+    同键提交成功则重放、回滚则保留原拒绝、同键异意图则报 request_key_conflict，异键不阻塞。"""
+    import logging
+    from contextlib import closing
+    from threading import Event, Thread
+
+    from core.infrastructure.database import ensure_schema_on_connection, get_connection
+    from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
+    from core.services.workbench.commands import WorkbenchCommandService, admit_command_intent
+
+    db_path = str(tmp_path / "replay_coord.sqlite")
+    with closing(get_connection(db_path)) as conn_a, closing(get_connection(db_path)) as conn_b:
+        ensure_schema_on_connection(conn_a, logging.getLogger("test.replay_coord"))
+        svc_b = WorkbenchCommandService(conn_b)
+        for mode in ("success", "rollback", "mismatch"):
+            key = f"coord-replay-key-{mode}"
+            kw = dict(action="calendar.confirm", context_ref="ctx-ref", normalized_input={"preview_ref": "p1"})
+            intent = admit_command_intent(**kw)
+            entered, rejected_started, release = Event(), Event(), Event()
+            owner_out = {}
+            loser_out = {}
+            trace = []
+
+            def after_receipt(_ref, _ts):
+                entered.set()
+                assert release.wait(timeout=5)
+                if mode == "rollback":
+                    raise WorkbenchCommandRejected("stale_write", "forced rollback")
+
+            def run_owner():
+                try:
+                    owner_out["result"] = WorkbenchCommandService(conn_a).execute(
+                        request_key=key,
+                        **kw,
+                        admit_ticket=lambda: "ticket",
+                        guard=lambda t: t,
+                        mutate=lambda _: WorkbenchCommandOutcome("unchanged", {}, after_receipt=after_receipt),
+                    )
+                except WorkbenchCommandRejected as exc:
+                    owner_out["error"] = exc.code
+
+            def fail_expired():
+                rejected_started.set()
+                raise WorkbenchCommandRejected("stale_write", "expired")
+
+            def run_loser():
+                check_intent = (
+                    intent
+                    if mode != "mismatch"
+                    else admit_command_intent(**{**kw, "normalized_input": {"preview_ref": "other"}})
+                )
+                try:
+                    loser_out["result"] = svc_b.admit_ticket_or_replay(
+                        request_key=key,
+                        intent=check_intent,
+                        admit_ticket=fail_expired,
+                    )
+                except WorkbenchCommandRejected as exc:
+                    loser_out["error"] = exc.code
+
+            t_owner = Thread(target=run_owner)
+            t_loser = Thread(target=run_loser)
+            t_owner.start()
+            try:
+                assert entered.wait(timeout=5)
+                conn_b.set_trace_callback(trace.append)
+                # 异键过期票不因同进程另一键在途提交而阻塞，且只执行纯 SELECT
+                other_intent = admit_command_intent(**kw)
+                with pytest.raises(WorkbenchCommandRejected) as other_rej:
+                    svc_b.admit_ticket_or_replay(
+                        request_key="coord-other-key-not-writing",
+                        intent=other_intent,
+                        admit_ticket=lambda: (_ for _ in ()).throw(WorkbenchCommandRejected("stale_write", "expired")),
+                    )
+                assert other_rej.value.code == "stale_write"
+                t_loser.start()
+                assert rejected_started.wait(timeout=5)
+            finally:
+                release.set()
+                t_owner.join(timeout=5)
+                t_loser.join(timeout=5)
+            conn_b.set_trace_callback(None)
+            assert not t_owner.is_alive() and not t_loser.is_alive()
+            assert trace and all(sql.lstrip().upper().startswith("SELECT") for sql in trace), trace
+            assert "BEGIN IMMEDIATE" not in trace
+            if mode == "success":
+                assert loser_out["result"]["replayed"] is True
+                assert loser_out["result"]["receipt_ref"] == owner_out["result"]["receipt_ref"]
+            elif mode == "rollback":
+                assert owner_out["error"] == "stale_write" and loser_out["error"] == "stale_write"
+            else:
+                assert loser_out["error"] == "request_key_conflict"

@@ -1,12 +1,12 @@
-import React from './shared/runtime/react.js';
+import { Modal, useFormErrorReveal, useRevealSignal } from './ResourceControls.jsx';
+import { fieldErrors, fieldMessages, stale } from './resource-contract.js';
 import A from './SystemMaintenanceAPI.js';
 import C from './SystemMaintenanceControls.jsx';
-import WorkbenchGuards from './WorkbenchGuards.js';
-import { Modal } from './ResourceControls.jsx';
-import { fieldErrors, fieldMessages, stale } from './resource-contract.js';
-import { useQuery } from './shared/session/query.js';
+import { failure, reconcileDraft, reconcileNotice, sameFieldValue } from './shared/contract/kit.js';
+import React from './shared/runtime/react.js';
 import { useGuardedRun } from './shared/session/preview-session.js';
-import { failure, sameFieldValue, reconcileDraft, reconcileNotice } from './shared/contract/kit.js';
+import { useQuery } from './shared/session/query.js';
+import WorkbenchGuards from './WorkbenchGuards.js';
 
 const fieldKind = (field) => (field.switch ? 'exact' : 'number');
 const sameConfig = (a, b) => A.fields.every((field) => sameFieldValue(fieldKind(field), a[field.key], b[field.key]));
@@ -19,6 +19,12 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
     [replace, setReplace] = React.useState(false),
     [mergeError, setMergeError] = React.useState(null);
   const latestReadRef = React.useRef(null);
+  const formRef = React.useRef(null),
+    localErrorRef = React.useRef(null),
+    configNoticeRef = React.useRef(null),
+    mergeFeedbackRef = React.useRef(null);
+  const localReveal = useRevealSignal();
+  const clearLocalReveal = localReveal.clear;
   const onConfigTab = tab === 'config';
   const request = useQuery((signal) => A.read('config', {}, signal), [revision, onConfigTab], { enabled: active }),
     incomingRead = request.result,
@@ -50,10 +56,11 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
       setBase(null);
       setDraft(null);
       setValidated(false);
+      clearLocalReveal();
       setReplace(false);
       setMergeError(null);
     }
-  }, [onConfigTab, cancelReread]);
+  }, [onConfigTab, cancelReread, clearLocalReveal]);
   React.useEffect(() => {
     if (!onConfigTab && !command.busy && !configRefreshing && command.configUnconfirmed) {
       command.abandonConfig();
@@ -65,6 +72,7 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
     if (nextDraft !== undefined) {
       setDraft(nextDraft);
       setValidated(false);
+      clearLocalReveal();
     }
     setMergeError(nextMergeError);
     if (stale(configError)) command.clearConfigRejection();
@@ -97,6 +105,7 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
     setBase({ kind: 'confirmed', config: confirmed });
     setDraft({ ...confirmed.values });
     setValidated(false);
+    clearLocalReveal();
     setMergeError(null);
   }, [configReceipt]);
   // 保存被拒时后端把出错的那一项报在设置键名上；记下被拒时的草稿，草稿没再改就标在那一行，改了任何一项交给下次保存再判。
@@ -167,6 +176,24 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
     setMergeError(null);
     setDraft({ ...draft, [key]: nextValue });
   }
+  useFormErrorReveal({
+    error: localReveal.signal,
+    scopeRef: formRef,
+    feedbackRef: localErrorRef,
+    active,
+  });
+  useFormErrorReveal({
+    error: configError,
+    scopeRef: formRef,
+    feedbackRef: configNoticeRef,
+    active,
+  });
+  useFormErrorReveal({
+    error: mergeError,
+    scopeRef: mergeFeedbackRef,
+    feedbackRef: mergeFeedbackRef,
+    active,
+  });
   return (
     <div className="sm-configuration sm-configuration-full">
       <C.Preferences {...preferences} />
@@ -182,14 +209,18 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
           />
         </div>
         <C.ErrorBox error={request.error} />
-        <C.ErrorBox error={mergeError} />
+        {mergeError && (
+          <div ref={mergeFeedbackRef}>
+            <C.ErrorBox error={mergeError} />
+          </div>
+        )}
         {refreshing && (
           <p className="sm-note" role="status">
             正在读取维护配置…
           </p>
         )}
         {baseRejected && ready && (
-          <div className="sm-notice" role="status">
+          <div ref={configNoticeRef} className="sm-notice" role="status">
             当前维护配置数据已过期，请刷新最新配置以保留您的修改并核对差异。
             <div className="sm-actions">
               <C.Button
@@ -204,7 +235,7 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
           </div>
         )}
         {command.configUnconfirmed && !baseRejected && !needsMerge && (
-          <div className="sm-notice" role="status">
+          <div ref={configNoticeRef} className="sm-notice" role="status">
             {changed
               ? '上次配置保存结果尚未确认；请先点下方「重试并核对结果」。如需改读最新配置核对差异，可刷新并保留当前草稿，或在下方放弃草稿并刷新。'
               : '上次配置保存结果尚未确认；请先点下方「重试并核对结果」，也可改读最新配置核对结果。'}
@@ -248,6 +279,7 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
         )}
         {draft && baseConfig && (
           <form
+            ref={formRef}
             className="sm-config-form"
             noValidate
             onSubmit={(event) => {
@@ -255,6 +287,7 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
               if (!canSave) return;
               setValidated(true);
               if (validation.valid) command.execute('config', baseRead, validation.values);
+              else localReveal.trigger();
             }}
           >
             <div className="sm-config-groups">
@@ -288,7 +321,7 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
                               : baseConfig.values[field.key] + ' ' + field.unit)
                           : '';
                       return (
-                        <div className="sm-config-row sm-config-row-wide" key={field.key}>
+                        <div className="sm-config-row sm-config-row-wide" data-field-path={field.key} key={field.key}>
                           <label htmlFor={'sm-maintenance-' + field.key}>{field.label}</label>
                           <div>
                             {field.switch ? (
@@ -372,7 +405,7 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
               </div>
             </div>
             {validated && !validation.valid && (
-              <p className="sm-error" role="alert">
+              <p ref={localErrorRef} className="sm-error" role="alert">
                 有几项填得不对，配置没有保存。请修正标红的项。
               </p>
             )}

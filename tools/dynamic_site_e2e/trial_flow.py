@@ -4,15 +4,15 @@ working day later with its successors pushed along (both ``CMD_EVALUATE``), save
 from datetime import datetime
 from typing import Any, Dict, Mapping
 
-from web.bootstrap.sample_constraint_checks import require
-from web.bootstrap.sample_http import BASE, SampleClient
+from web.sample_suite.sample_constraint_checks import require
+from web.sample_suite.sample_http import BASE, SampleClient
 
 from .facts import FieldChanges
 from .field_changes import DECLARED, batches
-from .invariants import plan_invariants, protected_facts
+from .invariants import check_batch_scope_and_quantities, plan_invariants, protected_facts
 from .report import Summary
 from .scheduling import formal_plan
-from .site_targets import cascade_target
+from .site_targets import ShiftCalendar, SiteIndex, cascade_target
 
 
 def _draft(client: SampleClient, plan_ref: str) -> str:
@@ -74,6 +74,8 @@ def adopt_trial(
     v1: Dict[str, Any],
     changes: FieldChanges,
     operator_capacities: Mapping[str, int],
+    site_index: SiteIndex,
+    calendar: ShiftCalendar,
 ) -> Dict[str, Any]:
     rows = v1["document"]["data"]["tasks"]
     by_batch = batches(rows)
@@ -81,7 +83,7 @@ def adopt_trial(
         draft_ref = _draft(client, v1["plan"]["plan_ref"])
         path = BASE + "/trial/drafts/" + draft_ref
         resumed = _resume_paused(client, path, changes)
-        tail, target = cascade_target(client, rows, by_batch, [fact.batch_id for fact in changes.facts])
+        tail, target = cascade_target(calendar, rows, by_batch, [fact.batch_id for fact in changes.facts])
         dragged = _drag(client, path, resumed["draft"], tail["operation_ref"], target)
         require(dragged["cascaded"] >= 1, f"拖动 {tail['batch_id']}#{tail['sequence']} 没有顺延任何后道。")
         draft = dragged["draft"]
@@ -112,10 +114,19 @@ def adopt_trial(
         require(plan["version"] == 2, f"试调采用的正式版本不是 v2：{plan}")
         document = formal_plan(client, plan["plan_ref"], draft["tasks"])
         tasks = document["data"]["tasks"]
+        pieces = check_batch_scope_and_quantities(tasks, site_index.operation_refs(), site_index.batch_quantities())
         protected = protected_facts(tasks, changes)
-        verdict = plan_invariants(tasks, operator_capacities=operator_capacities)
+        verdict = plan_invariants(
+            tasks,
+            operator_capacities=operator_capacities,
+            merged_external_groups=site_index.merged_external_groups(),
+        )
         batch_refs = {row["batch_ref"] for row in draft["tasks"]}
-        facts.append("v2 工序{} 批次{} 实绩保护{}道".format(document["data"]["task_count"], len(batch_refs), protected))
+        facts.append(
+            "v2 工序{} 批次{}({}件) 实绩保护{}道".format(
+                document["data"]["task_count"], len(batch_refs), pieces, protected
+            )
+        )
         facts.append(
             "前后道{}对 资源超容0（人员并发峰值{}）".format(
                 verdict["precedence_pairs"], verdict["peak_operator_concurrency"]

@@ -1,7 +1,7 @@
 """Immutable values shared by collection previews and file responses."""
 
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Dict
+from typing import Any, BinaryIO, ClassVar, Dict
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.shared.strict_json import canonical_json
@@ -74,4 +74,12 @@ class FileDownload:
     filename: str
     mime_type: str
     content: bytes
+    row_count: int
+
+
+@dataclass(frozen=True)
+class SpooledFileDownload:
+    filename: str
+    mime_type: str
+    stream: BinaryIO
     row_count: int

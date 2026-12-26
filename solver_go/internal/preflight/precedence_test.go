@@ -98,8 +98,9 @@ func TestPausedSuccessorWithoutMandatorySeedWarns(t *testing.T) {
 	}
 }
 
-// TestPendingSuccessorBoundaries：待排前道能否在后道首开（周一 08:00）前完工的边界。外协前道从排产起点零点放行，按周期恰好赶上放过、
-// 多 1µs 告警；自制前道是 07:00 首开后暂停的余段，按余段放行时刻比：零工时可以同刻、晚 1µs 告警；正工时要严格早于首开。
+// TestPendingSuccessorBoundaries：待排前道能否在后道首开（周一 08:00，班表 08:00–16:00）前按真实日历与工时完工的边界，以及
+// 整链推进（两道连续 1h 自制赶不上 09:00 已开工/暂停后道，关闭概览仍生效）、零工时点早于首班（07:00 首开）与同刻固定后继按 OpID
+// 较小者胜出。
 func TestPendingSuccessorBoundaries(t *testing.T) {
 	outsourced := func(cycleUs int64) func(*world, int, int64) {
 		return func(w *world, row int, releaseUs int64) {
@@ -123,7 +124,7 @@ func TestPendingSuccessorBoundaries(t *testing.T) {
 		{"外协晚 1µs", at(monday, 0), outsourced(8*hourUs + 1), true},
 		{"零工时同刻", at(monday, 8), remainder(0, -1, -1), false},
 		{"零工时晚 1µs", at(monday, 8) + 1, remainder(0, -1, -1), true},
-		{"正工时早 1µs 放行", at(monday, 8) - 1, remainder(hourUs, -1, -1), false},
+		{"正工时早 1µs 放行但班表推进后赶不上", at(monday, 8) - 1, remainder(hourUs, -1, -1), true},
 		{"正工时同刻放行", at(monday, 8), remainder(hourUs, -1, -1), true},
 		{"预设齐全的待排行同样核", at(monday, 8), remainder(hourUs, 0, 0), true},
 		{"已跳过的行不核", midnight(afterWindow), func(w *world, row int, _ int64) {
@@ -143,6 +144,71 @@ func TestPendingSuccessorBoundaries(t *testing.T) {
 			}
 		})
 	}
+	// 两道连续 1h 自制（班表 08:00–16:00，最早 10:00 完工）→ 第三道 09:00 已开工（必出阻断）或暂停（仅暂停提醒），关闭概览仍生效。
+	t.Run("整链推进赶不上固定后道与零工时首班边界", func(t *testing.T) {
+		for _, mandatorySucc := range []bool{true, false} {
+			w := newWorld(wire.PreflightModeEvaluate, 1, 1)
+			a := w.op()
+			b := w.op(a)
+			c := w.op(b)
+			w.internal(a, hourUs, -1, -1)
+			w.internal(b, hourUs, -1, -1)
+			w.internal(c, hourUs, 0, 0)
+			if mandatorySucc {
+				w.mandatory(c)
+				w.ledger(c, wire.PfLedgerCompleted, at(monday, 9), at(monday, 10), 0, 0)
+			} else {
+				w.pause(c, at(monday, 9))
+			}
+			resp := run(t, w)
+			if mandatorySucc {
+				want := []wire.PfWindowBlockRow{{
+					RowIdx: uint32(b), LowerUs: at(monday, 9), SuccRowIdx: uint32(c), SuccStartUs: at(monday, 9), SuccBasis: wire.FixedBasisActual,
+				}}
+				if !slices.Equal(resp.WindowBlocks, want) || len(resp.PausedWarnings) != 0 {
+					t.Fatalf("必出后道整链阻断 %+v，告警 %+v", resp.WindowBlocks, resp.PausedWarnings)
+				}
+			} else {
+				want := []wire.PfPausedWarningRow{{
+					RowIdx: uint32(b), LowerUs: at(monday, 9), SuccRowIdx: uint32(c), SuccStartUs: at(monday, 9),
+				}}
+				if !slices.Equal(resp.PausedWarnings, want) || len(resp.WindowBlocks) != 0 {
+					t.Fatalf("暂停后道整链提醒 %+v，阻断 %+v", resp.PausedWarnings, resp.WindowBlocks)
+				}
+			}
+		}
+		// 零工时点：班表 08:00 开始，后道 07:00 已开工 -> 首个合法班段 08:00 > 07:00，报阻断。
+		w := newWorld(wire.PreflightModeEvaluate, 1, 1)
+		pt := w.op()
+		done := w.op(pt)
+		w.internal(pt, 0, -1, -1)
+		w.internal(done, hourUs, 0, 0)
+		w.mandatory(done)
+		w.ledger(done, wire.PfLedgerCompleted, at(monday, 7), at(monday, 8), 0, 0)
+		want := []wire.PfWindowBlockRow{{
+			RowIdx: uint32(pt), LowerUs: at(monday, 0), SuccRowIdx: uint32(done), SuccStartUs: at(monday, 7), SuccBasis: wire.FixedBasisActual,
+		}}
+		if got := run(t, w).WindowBlocks; !slices.Equal(got, want) {
+			t.Fatalf("零工时点越过首班前已开工后道：%v，期望 %v", got, want)
+		}
+		// 同刻两个固定后继（工序 40 在行 1 序号 2，工序 30 在行 2 序号 3）：统一按实际 OpID 较小者（工序 30）归因。
+		w = newWorld(wire.PreflightModeEvaluate, 1, 1)
+		pre := w.op()
+		s40 := w.op(pre)
+		s30 := w.op(pre)
+		w.req.PfOps[s40].OpID, w.req.PfOps[s40].Seq = 40, 2
+		w.req.PfOps[s30].OpID, w.req.PfOps[s30].Seq = 30, 3
+		w.internal(pre, 2*hourUs, -1, -1)
+		for _, row := range []int{s30, s40} {
+			w.internal(row, hourUs, 0, 0)
+			w.mandatory(row)
+			w.ledger(row, wire.PfLedgerCompleted, at(monday, 9), at(monday, 10), 0, 0)
+		}
+		resp := run(t, w)
+		if len(resp.WindowBlocks) != 1 || resp.WindowBlocks[0].SuccRowIdx != uint32(s30) {
+			t.Fatalf("同刻固定后继应取较小 OpID（行 %d）：%+v", s30, resp.WindowBlocks)
+		}
+	})
 }
 
 // TestPendingLowerIncludesFixedPredecessor：待排行的下界并入可达固定前道的最晚完工：自身从排产起点零点放行、前道 09:00 才完工时取

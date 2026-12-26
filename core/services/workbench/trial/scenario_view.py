@@ -136,4 +136,5 @@ def scenario_view(loaded: LoadedScenario) -> Dict[str, Any]:
     result.pop("unplanned_execution")
     result.pop("continuation_tails")
     result.pop("merged_cycles")
+    result.pop("admitted_paused_refs")
     return result

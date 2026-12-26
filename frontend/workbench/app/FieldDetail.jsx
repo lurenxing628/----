@@ -1,25 +1,25 @@
-import React from './shared/runtime/react.js';
-import C from './FieldContract.js';
+import ArrangementExecutor from './ArrangementExecutor.js';
 import FieldAPI from './FieldAPI.js';
+import C from './FieldContract.js';
 import { Button, ErrorBox, Issues, State } from './FieldControls.jsx';
-import WorkbenchControls from './WorkbenchControls.jsx';
+import FieldEditor from './FieldEditor.jsx';
+import FieldVoidEditor from './FieldVoidEditor.jsx';
 import GanttPresentation from './GanttPresentation.js';
-import PointContract from './PointContract.js';
-import PointGanttModel from './PointGanttModel.js';
 import GanttPresentationUI from './GanttPresentationUI.jsx';
+import PointContract from './PointContract.js';
 import PointGantt from './PointGantt.jsx';
+import PointGanttModel from './PointGanttModel.js';
+import { EmptyState, Field, useFormErrorReveal } from './ResourceControls.jsx';
+import { failure } from './shared/contract/kit.js';
+import React from './shared/runtime/react.js';
+import { useQuery } from './shared/session/query.js';
+import { isEntityNotFound } from './shared/session/subject-lifecycle.js';
+import { useWriteBasis } from './shared/session/write-basis.js';
+import WorkbenchControls from './WorkbenchControls.jsx';
+import WorkbenchDatePickerModel from './WorkbenchDatePickerModel.js';
+import WorkbenchFormat, { currentReportValue } from './WorkbenchFormat.js';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import WorkbenchTerms from './WorkbenchTerms.js';
-import ArrangementExecutor from './ArrangementExecutor.js';
-import WorkbenchFormat, { currentReportValue } from './WorkbenchFormat.js';
-import WorkbenchDatePickerModel from './WorkbenchDatePickerModel.js';
-import { useQuery } from './shared/session/query.js';
-import { useWriteBasis } from './shared/session/write-basis.js';
-import { isEntityNotFound } from './shared/session/subject-lifecycle.js';
-import { failure } from './shared/contract/kit.js';
-import { EmptyState, Field, focusFirstInvalid } from './ResourceControls.jsx';
-import FieldVoidEditor from './FieldVoidEditor.jsx';
-import FieldEditor from './FieldEditor.jsx';
 
 function Timeline({ task }) {
   const [selected, setSelected] = React.useState(null),
@@ -212,31 +212,43 @@ function Timeline({ task }) {
     </div>
   );
 }
-const yesNo = (value) => (value ? '是' : '否');
-// 每条修订各带自己的临时顶班标志：与上一条不同就显示这次的变化；首条按临时顶班登记的在标题后注明。
 function History({ record }) {
   const history = record.correction_history;
+  const { first, latest, correctionCount } = WorkbenchFormat.reportHistorySummary(history);
+  const hoursApplicable = record.processing_hours_applicable;
   return (
     <div className="field-history">
       <dl>
         <dt>登记时间</dt>
-        <dd>{C.date(record.recorded_at)}</dd>
-        <dt>记录人</dt>
-        <dd>{C.display(record.local_operator)}</dd>
-        <dt>经办人</dt>
-        <dd>{C.display(record.declared_operator)}</dd>
+        <dd>{C.date(first.recorded_at)}</dd>
+        <dt>首次记录人</dt>
+        <dd>{C.display(first.local_operator)}</dd>
+        <dt>首次经办人</dt>
+        <dd>{currentReportValue(first.declared_operator)}</dd>
+        {correctionCount > 0 && (
+          <>
+            <dt>最近修改时间</dt>
+            <dd>{C.date(latest.recorded_at)}</dd>
+            <dt>最近记录人</dt>
+            <dd>{C.display(latest.local_operator)}</dd>
+            <dt>最近经办人</dt>
+            <dd>{currentReportValue(latest.declared_operator)}</dd>
+          </>
+        )}
+        <dt>更正次数</dt>
+        <dd>补齐及更正 {correctionCount} 次</dd>
         <dt>报工来源</dt>
         <dd>{WorkbenchTerms.report_sources[record.source]}</dd>
       </dl>
       <WorkbenchReference entries={{ 记录编号: record.report_ref, 版本编号: record.revision_ref }} />
       {history.map((item, index) => {
-        const prior = index > 0 ? history[index - 1] : null,
-          coverChanged = prior !== null && prior.temporary_cover !== item.temporary_cover;
+        const cover = WorkbenchFormat.reportTemporaryCoverTransition(history, index, { applicable: hoursApplicable });
         return (
-          <div key={index}>
+          <div key={item.revision_ref}>
             <strong>{C.reportActions[item.action]}</strong> {C.date(item.recorded_at)}
+            {' · 记录人 ' + C.display(item.local_operator) + ' · 经办人 ' + currentReportValue(item.declared_operator)}
             {item.reason ? ' · ' + item.reason : ''}
-            {prior === null && item.temporary_cover ? ' · 临时顶班' : ''}
+            {index === 0 ? ' · 临时顶班：' + cover.text : ''}
             {item.before && (
               <dl>
                 {C.fields
@@ -259,20 +271,16 @@ function History({ record }) {
                       <dd>
                         {key.endsWith('_ref')
                           ? '资源已更正'
-                          : WorkbenchFormat.reportRevisionValue(key, item.before[key], {
-                              hoursApplicable: record.processing_hours_applicable,
-                            }) +
+                          : WorkbenchFormat.reportRevisionValue(key, item.before[key], { hoursApplicable }) +
                             ' → ' +
-                            WorkbenchFormat.reportRevisionValue(key, item.after[key], {
-                              hoursApplicable: record.processing_hours_applicable,
-                            })}
+                            WorkbenchFormat.reportRevisionValue(key, item.after[key], { hoursApplicable })}
                       </dd>
                     </React.Fragment>
                   ))}
-                {coverChanged && (
+                {cover.changed && (
                   <>
                     <dt>临时顶班</dt>
-                    <dd>{yesNo(prior.temporary_cover) + ' → ' + yesNo(item.temporary_cover)}</dd>
+                    <dd>{cover.text}</dd>
                   </>
                 )}
               </dl>
@@ -293,10 +301,11 @@ const ETA_FIELD_PATHS = ['estimated_finish_at', 'declared_operator'];
 const PAUSE_FIELD_PATHS = ['reason', 'declared_operator'];
 function ProgressPanel({ task, p, progress, disabled }) {
   const formRef = React.useRef(null);
+  const formFeedbackRef = React.useRef(null);
+  const cancelFeedbackRef = React.useRef(null);
   const draft = progress.draft;
   const mode = draft ? draft.mode : null;
   const formError = draft ? draft.formError : null;
-  const canProgress = ['started', 'partial'].includes(p.execution_state);
   const openPauseRef = p.open_pause ? p.open_pause.pause_ref : null;
   const hasOpenPause = openPauseRef !== null;
   const activeAction =
@@ -316,14 +325,26 @@ function ProgressPanel({ task, p, progress, disabled }) {
     progress.registerHost(activeAction);
     return () => progress.registerHost(null);
   }, [progress.registerHost, task.operation_ref, mode, openPauseRef]);
-  React.useEffect(() => {
-    if (activeFormError) focusFirstInvalid(formRef.current);
-  }, [activeFormError]);
+  useFormErrorReveal({
+    error: activeFormError,
+    scopeRef: formRef,
+    feedbackRef: formFeedbackRef,
+    active: mode === 'eta' || mode === 'pause',
+  });
+  useFormErrorReveal({
+    error: cancelError,
+    scopeRef: cancelFeedbackRef,
+    feedbackRef: cancelFeedbackRef,
+    active: mode === null && openPauseRef !== null,
+  });
   function openEta() {
     const initialValue = p.finish_estimate ? p.finish_estimate.replace('T', ' ') : '';
     const initialOperator = progress.memory.open();
     return progress.openDraft({
       operationRef: task.operation_ref,
+      taskRef: task.task_ref,
+      executionState: p.execution_state,
+      previousEstimatedFinishAt: p.finish_estimate,
       mode: 'eta',
       initialValue,
       value: initialValue,
@@ -336,6 +357,9 @@ function ProgressPanel({ task, p, progress, disabled }) {
     const initialOperator = progress.memory.open();
     return progress.openDraft({
       operationRef: task.operation_ref,
+      taskRef: task.task_ref,
+      executionState: p.execution_state,
+      previousEstimatedFinishAt: p.finish_estimate,
       mode: 'pause',
       initialValue: '',
       value: '',
@@ -377,7 +401,13 @@ function ProgressPanel({ task, p, progress, disabled }) {
       {
         action: 'finish_estimate',
         operationRef: task.operation_ref,
-        input: { estimated_finish_at: estimated, declared_operator: handler },
+        input: {
+          task_ref: draft.taskRef,
+          execution_state: draft.executionState,
+          previous_estimated_finish_at: draft.previousEstimatedFinishAt,
+          estimated_finish_at: estimated,
+          declared_operator: handler,
+        },
       },
       { label: '保存预计完工', handler },
     );
@@ -401,7 +431,13 @@ function ProgressPanel({ task, p, progress, disabled }) {
       {
         action: 'register_pause',
         operationRef: task.operation_ref,
-        input: { reason: reasonText, declared_operator: handler },
+        input: {
+          task_ref: draft.taskRef,
+          execution_state: draft.executionState,
+          previous_estimated_finish_at: draft.previousEstimatedFinishAt,
+          reason: reasonText,
+          declared_operator: handler,
+        },
       },
       { label: '登记暂停', handler },
     );
@@ -413,21 +449,24 @@ function ProgressPanel({ task, p, progress, disabled }) {
       { label: '取消暂停', handler: null },
     );
   }
-  const pinnedReason = task.batch_pinned ? '这批已钉死，请先解除钉死' : '';
+  const pauseReason = [
+    task.batch_pinned ? '这批已钉死，请先解除钉死' : '',
+    p.remaining_quantity === 0 ? '已完成全部计划件数，请补齐完工报工或核对数量' : '',
+  ]
+    .filter(Boolean)
+    .join('；');
   return (
     <div className="field-progress" data-field-progress>
       <div className="field-progress-actions">
-        {canProgress && (
-          <Button
-            icon="clock-3"
-            data-field-action="finish-estimate"
-            disabled={locked || mode === 'eta'}
-            reason={hasOpenPause ? '当前已登记暂停，请先取消暂停再填预计完工。' : ''}
-            onClick={openEta}
-          >
-            填预计完工
-          </Button>
-        )}
+        <Button
+          icon="clock-3"
+          data-field-action="finish-estimate"
+          disabled={locked || mode === 'eta'}
+          reason={hasOpenPause ? '当前已登记暂停，请先取消暂停再填预计完工。' : ''}
+          onClick={openEta}
+        >
+          填预计完工
+        </Button>
         {openPauseRef !== null ? (
           <Button
             icon="rotate-ccw"
@@ -439,21 +478,19 @@ function ProgressPanel({ task, p, progress, disabled }) {
             取消暂停
           </Button>
         ) : (
-          canProgress && (
-            <Button
-              icon="minus"
-              data-field-action="pause"
-              disabled={locked || mode === 'pause'}
-              reason={pinnedReason}
-              onClick={openPause}
-            >
-              登记暂停
-            </Button>
-          )
+          <Button
+            icon="minus"
+            data-field-action="pause"
+            disabled={locked || mode === 'pause'}
+            reason={pauseReason}
+            onClick={openPause}
+          >
+            登记暂停
+          </Button>
         )}
       </div>
       {cancelError && (
-        <div data-field-cancel-pause-error>
+        <div ref={cancelFeedbackRef} data-field-cancel-pause-error>
           <ErrorBox error={cancelError} />
         </div>
       )}
@@ -479,7 +516,7 @@ function ProgressPanel({ task, p, progress, disabled }) {
               onChange={(event) => changeField('operator', event.target.value, 'finish_estimate')}
             />
           </Field>
-          <ErrorBox error={etaError} excludePaths={ETA_FIELD_PATHS} />
+          <ErrorBox ref={formFeedbackRef} error={etaError} excludePaths={ETA_FIELD_PATHS} />
           <Button icon="check" type="submit" className="btn primary" disabled={locked} busy={progress.busy}>
             保存预计完工
           </Button>
@@ -509,7 +546,7 @@ function ProgressPanel({ task, p, progress, disabled }) {
               onChange={(event) => changeField('operator', event.target.value, 'register_pause')}
             />
           </Field>
-          <ErrorBox error={pauseError} excludePaths={PAUSE_FIELD_PATHS} />
+          <ErrorBox ref={formFeedbackRef} error={pauseError} excludePaths={PAUSE_FIELD_PATHS} />
           <Button icon="check" type="submit" className="btn primary" disabled={locked} busy={progress.busy}>
             确认登记暂停
           </Button>
@@ -701,16 +738,14 @@ function FieldDetail({
               <span className="field-note">{ArrangementExecutor.supplierText(task.planned_supplier_label)}</span>
             )}
           </div>
-          {isCurrentOfficial &&
-            task.source !== 'external' &&
-            (['started', 'partial'].includes(p.execution_state) || Boolean(p.open_pause)) && (
-              <ProgressPanel
-                task={task}
-                p={p}
-                progress={progress}
-                disabled={command.busy || !!editor || !!nextDraft || taskOutOfScope || reading}
-              />
-            )}
+          {isCurrentOfficial && task.source !== 'external' && ['started', 'partial'].includes(p.execution_state) && (
+            <ProgressPanel
+              task={task}
+              p={p}
+              progress={progress}
+              disabled={command.busy || !!editor || !!nextDraft || taskOutOfScope || reading}
+            />
+          )}
           {timeline && <Timeline task={task} />}
           <Issues issues={p.data_gaps} />
           <div

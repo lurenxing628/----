@@ -1,9 +1,10 @@
 """Latest twenty eligible completed operations, median and strict relative deviation."""
 
+import heapq
 from collections import Counter
 from fractions import Fraction
 from statistics import median
-from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Tuple
 
 from core.models.duration import HOUR_US, us_to_hours
 from core.models.workbench_calibration import (
@@ -251,49 +252,63 @@ def _identity(value: Any) -> Any:
     return value
 
 
-def summarize_samples(
-    outcomes: Sequence[SampleOutcome],
-    *,
-    intern: Callable[[Any], Any] = _identity,
-) -> SampleSummary:
-    """Select latest MAX_SAMPLES eligible outcomes, compute exact Fraction median and deduped exclusion counts."""
-    eligible: List[EligibleSample] = []
-    counts: Counter = Counter()
-    messages: Dict[str, str] = {}
-    for item in outcomes:
-        if isinstance(item, EligibleSample):
-            eligible.append(item)
-            continue
+class SampleAccumulator:
+    """Bounded streaming accumulator: retains only top MAX_SAMPLES eligible samples by (confirmed_finish, sample_ref)."""
+
+    __slots__ = ("candidate_count", "eligible_count", "_top_eligible", "_counts", "_messages")
+
+    def __init__(self) -> None:
+        self.candidate_count: int = 0
+        self.eligible_count: int = 0
+        self._top_eligible: List[Tuple[str, str, EligibleSample]] = []
+        self._counts: Counter = Counter()
+        self._messages: Dict[str, str] = {}
+
+    def add(self, outcome: SampleOutcome) -> None:
+        self.candidate_count += 1
+        if isinstance(outcome, EligibleSample):
+            self.eligible_count += 1
+            entry = (outcome.confirmed_finish, outcome.sample_ref, outcome)
+            if len(self._top_eligible) < MAX_SAMPLES:
+                heapq.heappush(self._top_eligible, entry)
+            elif entry[:2] > self._top_eligible[0][:2]:
+                heapq.heapreplace(self._top_eligible, entry)
+            return
         seen_codes = set()
-        for reason in item.exclusion_reasons:
+        for reason in outcome.exclusion_reasons:
             code = reason["code"]
             if code not in seen_codes:
                 seen_codes.add(code)
-                counts[code] += 1
-                messages[code] = reason["message"]
-    eligible.sort(key=lambda item: (item.confirmed_finish, item.sample_ref), reverse=True)
-    selected = eligible[:MAX_SAMPLES]
-    raw_suggested = median([item.exact_unit_hours for item in selected]) if len(selected) >= MIN_SAMPLES else None
-    overflow = len(eligible) - len(selected)
-    if overflow > 0:
-        counts["outside_recent_20"] += overflow
-        messages["outside_recent_20"] = OUTSIDE_RECENT_MESSAGE
-    exclusions = intern(
-        tuple(
-            intern(CalibrationExclusionCount(intern(code), intern(messages[code]), intern(count)))
-            for code, count in sorted(counts.items())
+                self._counts[code] += 1
+                self._messages[code] = reason["message"]
+
+    def summarize(self, *, intern: Callable[[Any], Any] = _identity) -> SampleSummary:
+        selected = [
+            item for _, _, item in sorted(self._top_eligible, key=lambda pair: (pair[0], pair[1]), reverse=True)
+        ]
+        raw_suggested = median([item.exact_unit_hours for item in selected]) if len(selected) >= MIN_SAMPLES else None
+        counts = dict(self._counts)
+        messages = dict(self._messages)
+        overflow = self.eligible_count - len(selected)
+        if overflow > 0:
+            counts["outside_recent_20"] = counts.get("outside_recent_20", 0) + overflow
+            messages["outside_recent_20"] = OUTSIDE_RECENT_MESSAGE
+        exclusions = intern(
+            tuple(
+                intern(CalibrationExclusionCount(intern(code), intern(messages[code]), intern(count)))
+                for code, count in sorted(counts.items())
+            )
         )
-    )
-    return SampleSummary(
-        sample_count=len(selected),
-        eligible_sample_count=len(eligible),
-        candidate_count=len(outcomes),
-        excluded_count=len(outcomes) - len(selected),
-        sample_refs=tuple(item.sample_ref for item in selected),
-        suggested_unit_us=quantize_us(raw_suggested) if raw_suggested is not None else None,
-        exclusion_reasons=exclusions,
-        raw_suggested=raw_suggested,
-    )
+        return SampleSummary(
+            sample_count=len(selected),
+            eligible_sample_count=self.eligible_count,
+            candidate_count=self.candidate_count,
+            excluded_count=self.candidate_count - len(selected),
+            sample_refs=tuple(item.sample_ref for item in selected),
+            suggested_unit_us=quantize_us(raw_suggested) if raw_suggested is not None else None,
+            exclusion_reasons=exclusions,
+            raw_suggested=raw_suggested,
+        )
 
 
 def _deviation(

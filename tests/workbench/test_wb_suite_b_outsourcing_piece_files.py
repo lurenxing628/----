@@ -45,14 +45,14 @@ def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[str
             (STAMP, STAMP),
         )
         conn.execute(
-            "INSERT INTO Machines(machine_id, name, category, status, remark, team_id, created_at, updated_at) "
-            "VALUES ('XM1', '磨床1', 'precision', 'active', '', 'T1', ?, ?)",
+            "INSERT INTO Machines(machine_id, name, category, status, remark, created_at, updated_at) "
+            "VALUES ('XM1', '磨床1', 'precision', 'active', '', ?, ?)",
             (STAMP, STAMP),
         )
         conn.execute("INSERT INTO MachineOpTypes(machine_id, op_type_id) VALUES ('XM1', 'XT-IN')")
         conn.execute(
-            "INSERT INTO Operators(operator_id, name, status, max_concurrent_machines, remark, team_id, created_at, updated_at) "
-            "VALUES ('XO1', '孙工', 'active', 1, '', 'T1', ?, ?)",
+            "INSERT INTO Operators(operator_id, name, status, max_concurrent_machines, remark, created_at, updated_at) "
+            "VALUES ('XO1', '孙工', 'active', 1, '', ?, ?)",
             (STAMP, STAMP),
         )
         conn.execute(
@@ -221,9 +221,17 @@ def test_outsourcing_dispatch_partial_arrivals_report_sync_and_history(env: Tupl
     batch_ref = _ref(db_path, "batch", "XB1")
     sup_ref = _ref(db_path, "supplier", "XS1")
 
-    # 1) 目标列表可读
+    # 1) 目标列表可读且返回预期外协工序、供应商与 10 件目标数量
     targets = client.get(f"{OUT}/targets")
     assert targets.status_code == 200 and targets.get_json()["ok"] is True
+    target_items = targets.get_json()["data"]["items"]
+    assert len(target_items) == 1
+    assert (
+        target_items[0]["operation_ref"],
+        target_items[0]["supplier_ref"],
+        target_items[0]["target_quantity"],
+        target_items[0]["can_register"],
+    ) == (ext_op_ref, sup_ref, 10, True)
 
     # 2) 发出登记预检与确认（并验证幂等重放）
     reg_payload = {
@@ -277,11 +285,15 @@ def test_outsourcing_dispatch_partial_arrivals_report_sync_and_history(env: Tupl
     hist = client.get(f"{OUT}/receipts/{out_ref}/history")
     assert hist.status_code == 200 and len(hist.get_json()["data"]["history"]["items"]) == 3
     with closing(open_test_connection(str(db_path))) as conn:
-        rep_qty = conn.execute(
-            "SELECT COUNT(*), SUM(completed_quantity) FROM WorkbenchProductionReports WHERE operation_ref=? AND voided=0",
+        rep_rows = conn.execute(
+            "SELECT completed_quantity, actual_start, actual_end FROM WorkbenchProductionReports "
+            "WHERE operation_ref=? AND voided=0 ORDER BY actual_start, actual_end",
             (ext_op_ref,),
-        ).fetchone()
-        assert tuple(rep_qty) == (2, 10)
+        ).fetchall()
+        assert [tuple(row) for row in rep_rows] == [
+            (4, "2026-09-07T09:00:00", "2026-09-08T10:00:00"),
+            (6, "2026-09-08T10:00:00", "2026-09-09T15:00:00"),
+        ]
 
 
 def test_piece_chain_downstream_projection_and_command_envelope_guards(env: Tuple[Any, Path, str, str]) -> None:
@@ -368,3 +380,56 @@ def test_file_cell_codec_issues_csv_and_canonical_content_contracts() -> None:
     assert read_stored_json(encoded, dict) == payload
     with pytest.raises(ValueError):
         unpacked({"storage_type": "datetime", "iso": "2026-10-18 24:00"})
+
+
+def test_outsourcing_targets_and_receipts_search_unicode_casefold(env: Tuple[Any, Path, str, str]) -> None:
+    """W5B：外协目标与外协登记搜索统一走 aps_casefold，Φ120 与 φ120 互相命中。"""
+    client, db_path, _, _ = env
+    with closing(open_test_connection(str(db_path))) as conn:
+        conn.execute("UPDATE Parts SET part_name='精密轴Φ120' WHERE part_no='XP1'")
+        conn.execute("UPDATE Batches SET part_name='精密轴Φ120' WHERE batch_id='XB1'")
+        conn.commit()
+    t_resp = client.get(f"{OUT}/targets", query_string={"query": "φ120"})
+    assert t_resp.status_code == 200 and t_resp.get_json()["data"]["page"]["total"] >= 1
+    target = t_resp.get_json()["data"]["items"][0]
+    prev = client.post(
+        f"{OUT}/receipts/preview",
+        json={
+            "input": {
+                "target": {
+                    "kind": "single",
+                    "batch_ref": target["batch_ref"],
+                    "supplier_ref": target["supplier_ref"],
+                    "operation_refs": [target["operation_ref"]],
+                },
+                "sent": "2026-09-08T10:00:00",
+                "planned": "2026-09-10T10:00:00",
+                "confirmedState": "in_transit",
+                "declared_operator": "孙工",
+                "reason": "Φ120外协",
+            }
+        },
+    ).get_json()["data"]
+    reg = client.post(
+        f"{OUT}/receipts",
+        json={
+            "request_key": "wb-w5b-out-casefold-01",
+            "write_token": prev["write_context"]["write_token"],
+            "input": {
+                "target": {
+                    "kind": "single",
+                    "batch_ref": target["batch_ref"],
+                    "supplier_ref": target["supplier_ref"],
+                    "operation_refs": [target["operation_ref"]],
+                },
+                "sent": "2026-09-08T10:00:00",
+                "planned": "2026-09-10T10:00:00",
+                "confirmedState": "in_transit",
+                "declared_operator": "孙工",
+                "reason": "Φ120外协",
+            },
+        },
+    )
+    assert reg.status_code == 200, reg.get_json()
+    r_resp = client.get(f"{OUT}/receipts", query_string={"query": "φ120"})
+    assert r_resp.status_code == 200 and r_resp.get_json()["data"]["page"]["total"] == 1

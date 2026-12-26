@@ -134,12 +134,10 @@ class _RegisteredTarget:
 
 
 def _bounded_policy_days(min_us: int, max_us: int) -> Tuple[int, int]:
-    """Compute a valid ``[first_day, last_day]`` calendar horizon capped at ``MAX_CALENDAR_DATES``."""
+    """Compute a valid ``[first_day, last_day]`` calendar horizon capped at ``MAX_CALENDAR_DATES + 1`` policy days."""
     first_day = min_us // DAY_US - 1
     last_day = (max_us - 1) // DAY_US if max_us > min_us else min_us // DAY_US
-    if last_day - first_day + 1 > MAX_CALENDAR_DATES:
-        last_day = first_day + MAX_CALENDAR_DATES - 1
-    return first_day, last_day
+    return first_day, min(last_day, first_day + MAX_CALENDAR_DATES)
 
 
 class DelayDiagnosisRequest:
@@ -284,8 +282,6 @@ class DelayDiagnosisRequest:
             pos_by_op = {node.operation_ref: local_idx for local_idx, node in enumerate(target.nodes)}
             group_ids: Dict[str, int] = {}
             for node in target.nodes:
-                if min_us is None or node.start_us < min_us:
-                    min_us = node.start_us
                 if max_us is None or node.end_us > max_us:
                     max_us = node.end_us
                 meta = DelayArrangementMeta(
@@ -319,6 +315,8 @@ class DelayDiagnosisRequest:
                 else:
                     group_plus_one = 0
                 for seg in node.segments:
+                    if max_us is None or seg.end_us > max_us:
+                        max_us = seg.end_us
                     seg_arr_idx = _register_arr(
                         node.operation_ref,
                         seg.start_us,

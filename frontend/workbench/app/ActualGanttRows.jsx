@@ -1,5 +1,6 @@
 import React from './shared/runtime/react.js';
 import M from './ActualGanttModel.js';
+import PlanGanttModel from './PlanGanttModel.js';
 import { Button } from './ResourceControls.jsx';
 import ActualGanttWindow from './ActualGanttWindow.js';
 import PointGantt from './PointGantt.jsx';
@@ -219,7 +220,9 @@ function Rows({
     [selected, report],
   );
   const visible = React.useMemo(() => {
-    const rows = printing ? model.rows : M.visibleRows(model.rows, Math.max(0, top - 100), top + height + 100);
+    const rows = printing
+      ? model.rows
+      : PlanGanttModel.visibleRows(model.rows, Math.max(0, top - 100), top + height + 100);
     return rows.map((row) => ({
       row,
       visibleMarks:
@@ -231,7 +234,7 @@ function Rows({
     }));
   }, [model, printing, top, height, width, left, viewport]);
   const ticks = React.useMemo(
-    () => M.ticks(model, width, left, viewport),
+    () => PlanGanttModel.ticks(model.start, model.end, width, left, viewport),
     [model.start, model.end, width, left, viewport],
   );
   return (

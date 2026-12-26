@@ -1,7 +1,10 @@
 """One scheduler lock, short claim/result transactions, actual read-only computation."""
 
+import logging
+import sqlite3
+import time
 from datetime import datetime
-from typing import Any, Callable, ContextManager, Dict, NamedTuple, Union, cast
+from typing import Any, Callable, ContextManager, Dict, NamedTuple, TypeVar, Union, cast
 
 from core.errors import AppError
 from core.infrastructure.kernel_session import KernelClosedError
@@ -36,8 +39,12 @@ from .terminal import (
     record_run_terminal,
     record_terminal_without_results,
 )
-from .worker_claim import claim_run
+from .worker_claim import claim_run, is_sqlite_lock
 from .worker_recovery import INTERRUPTED_RECEIPT
+
+_LOGGER = logging.getLogger(__name__)
+_LOCK_RETRY_MAX = 12
+_T = TypeVar("_T")
 
 
 def failure_diagnostic(exc: Exception) -> Dict[str, str]:
@@ -113,7 +120,7 @@ class WorkbenchRunWorker:
                 existing = claim_run(self.conn, run_ref, self._now)
             if existing is not None:
                 return existing
-            row = cast(Dict[str, Any], self.repo.get(run_ref))
+            row = self._retry_sqlite_lock(run_ref, "read_archive", lambda: cast(Dict[str, Any], self.repo.get(run_ref)))
             capture = decode_capture_row(run_ref, row)
             facts = admit_generation_facts(capture)
             try:
@@ -135,13 +142,36 @@ class WorkbenchRunWorker:
         finally:
             lock.release()
 
+    def _retry_sqlite_lock(self, run_ref: str, stage: str, operation: Callable[[], _T]) -> _T:
+        """已认领任务在读归档、读决策基线或落库终态遇瞬时 SQLite 锁忙时，仅重跑该最小阶段，绝不重算求解。"""
+        attempt = 0
+        while True:
+            try:
+                return operation()
+            except sqlite3.OperationalError as exc:
+                if not is_sqlite_lock(exc) or attempt >= _LOCK_RETRY_MAX:
+                    raise
+                attempt += 1
+                backoff = min(0.5, 0.05 * attempt)
+                _LOGGER.warning(
+                    "Workbench run %s busy; retrying after %.2fs: run_ref=%s attempt=%s",
+                    stage,
+                    backoff,
+                    run_ref,
+                    attempt,
+                )
+                time.sleep(backoff)
+
     def _compute(self, row, capture, facts: GenerationFacts) -> Union[PreparedRunResult, FailedReceipt]:
         solved = compute_archived_run(row, capture, facts, solve_host=self.solve_host)
         if isinstance(solved, FailedReceipt):
             return solved
-        admission = decode_model(
-            self.repo.decision_read_model(row["run_ref"], DECISION_BASELINE_FIELDS), DECISION_BASELINE_FIELDS
+        baseline_row = self._retry_sqlite_lock(
+            row["run_ref"],
+            "read_decision_baseline",
+            lambda: self.repo.decision_read_model(row["run_ref"], DECISION_BASELINE_FIELDS),
         )
+        admission = decode_model(baseline_row, DECISION_BASELINE_FIELDS)
         return prepare_run_result(
             solved.computation,
             run=row,
@@ -153,11 +183,15 @@ class WorkbenchRunWorker:
 
     def _persist(self, prepared: PreparedRunResult, terminal: PreparedTerminal):
         run_ref = terminal.run_ref
-        with TransactionManager(self.conn).transaction(begin_immediate=True):
-            self.results.save(run_ref, prepared.candidates)
-            self.repo.finish_prepared_decision_read_models(run_ref, prepared.read_models)
-            WorkbenchPlanImpactsRepository(self.conn).insert_encoded(prepared.encoded_impacts)
-            return record_run_terminal(self.conn, terminal)
+
+        def _write():
+            with TransactionManager(self.conn).transaction(begin_immediate=True):
+                self.results.save(run_ref, prepared.candidates)
+                self.repo.finish_prepared_decision_read_models(run_ref, prepared.read_models)
+                WorkbenchPlanImpactsRepository(self.conn).insert_encoded(prepared.encoded_impacts)
+                return record_run_terminal(self.conn, terminal)
+
+        return self._retry_sqlite_lock(run_ref, "persist_result", _write)
 
     def _public_error(self, exc):
         """未捕获异常给用户看的失败说明；内部异常原文（堆栈、SQL、英文校验）只进 diagnostic。"""
@@ -167,6 +201,10 @@ class WorkbenchRunWorker:
 
     def _record_failure(self, row, capture, facts: GenerationFacts, result: FailedReceipt):
         failed = prepare_terminal_without_results(row, capture, facts, result, self._now())
-        with TransactionManager(self.conn).transaction(begin_immediate=True):
-            written = record_terminal_without_results(self.conn, failed)
+
+        def _write():
+            with TransactionManager(self.conn).transaction(begin_immediate=True):
+                return record_terminal_without_results(self.conn, failed)
+
+        written = self._retry_sqlite_lock(row["run_ref"], "record_failure", _write)
         return {"run_ref": row["run_ref"], **written, "error": result.error, "candidates": []}

@@ -14,11 +14,11 @@ type GroupRef struct {
 // Same 报告 g 与 o 同组。
 func (g GroupRef) Same(o GroupRef) bool { return g.Has && o.Has && g.Idx == o.Idx }
 
-// Endpoint 是沿工艺图传播的一个固定端点：时刻、所在行与该行的工序序号、名次、组。
+// Endpoint 是沿工艺图传播的一个固定端点：时刻、所在行与该行的工序序号、工序主键、组。
 type Endpoint struct {
 	At    int64
 	Seq   int64
-	Rank  uint32
+	OpID  int64
 	Row   int
 	Group GroupRef
 }
@@ -28,9 +28,9 @@ func LaterFinish(a, b Endpoint) bool {
 	return cmp.Or(cmp.Compare(a.At, b.At), cmp.Compare(a.Seq, b.Seq)) == 1
 }
 
-// EarlierStart 是后道首开的“更早”：(时刻, 工序序号, 名次) 严格更小。
+// EarlierStart 是后道首开的“更早”：(时刻, 工序主键) 严格更小。
 func EarlierStart(a, b Endpoint) bool {
-	return cmp.Or(cmp.Compare(a.At, b.At), cmp.Compare(a.Seq, b.Seq), cmp.Compare(a.Rank, b.Rank)) == -1
+	return cmp.Or(cmp.Compare(a.At, b.At), cmp.Compare(a.OpID, b.OpID)) == -1
 }
 
 // MaybeEndpoint 是一行可缺的自身端点。

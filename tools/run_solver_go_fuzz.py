@@ -48,7 +48,7 @@ REQUIRED_PACKAGES = (
     "internal/decode",
     "internal/search",
 )
-MIN_TARGETS = 14
+MIN_TARGETS = 15
 SEED_MODE_FUZZTIME = "0"
 
 _TAG = "[solver-go-fuzz]"
@@ -103,33 +103,83 @@ def _corpus_files(target: FuzzTarget) -> List[str]:
 
 
 class SeedEvents(NamedTuple):
-    """``go test -json`` 种子快检的事件归并；包键是完整导入路径（``aps/solver_go/internal/...``）。"""
+    """``go test -json`` 事件归并；包键是完整导入路径（``aps/solver_go/internal/...``）。"""
 
-    passed: Set[Tuple[str, str]]  # 顶层通过的（包, 目标）
-    seeds: Dict[Tuple[str, str], int]  # （包, 目标）下通过的种子子测试数
-    failed_packages: Set[str]  # 包级结论为 fail 的包（含构建失败）
+    run_targets: Set[Tuple[str, str]]  # 顶层 run 事件里出现的 Fuzz 目标（包, 目标）
+    passed: Set[Tuple[str, str]]  # 顶层通过的 Fuzz 目标（包, 目标）
+    seeds: Dict[Tuple[str, str], int]  # Fuzz 目标下通过的直接种子子测试数
+    failed_packages: Set[str]  # 包级结论为 fail 或构建失败的包
     outputs: Dict[str, List[str]]  # 各包原样输出，构建输出归到被构建的包
 
 
+class SeedVerification(NamedTuple):
+    """Fuzz 种子核验结果：实际核验目标列表、未通过目标、覆盖度问题与通过的种子子测试总数。"""
+
+    targets: List[FuzzTarget]
+    missing: List[FuzzTarget]
+    coverage_errors: List[str]
+    seeds: int
+
+
 def read_seed_events(stdout: str) -> SeedEvents:
-    events = SeedEvents(set(), {}, set(), {})
+    events = SeedEvents(set(), set(), {}, set(), {})
     for line in stdout.splitlines():
+        if not line.strip():
+            continue
         event = json.loads(line)
         action = event["Action"]
         if action == "build-output":
             events.outputs.setdefault(event["ImportPath"].split(" ")[0], []).append(event["Output"])
+        elif action == "build-fail":
+            events.failed_packages.add(event["ImportPath"].split(" ")[0])
         elif action == "output":
             events.outputs.setdefault(event["Package"], []).append(event["Output"])
         elif action == "fail" and "Test" not in event:
             events.failed_packages.add(event["Package"])
+        elif action == "run" and "Test" in event:
+            test_name = event["Test"]
+            if "/" not in test_name and _TARGET_LINE.match(test_name):
+                events.run_targets.add((event["Package"], test_name))
         elif action == "pass" and "Test" in event:
-            target, _, seed = event["Test"].partition("/")
+            target, sep, seed = event["Test"].partition("/")
+            if not _TARGET_LINE.match(target):
+                continue
             key = (event["Package"], target)
-            if not seed:
+            if not sep:
                 events.passed.add(key)
             elif "/" not in seed:
                 events.seeds[key] = events.seeds.get(key, 0) + 1
     return events
+
+
+def verify_seed_events(
+    events: SeedEvents,
+    expected_targets: Optional[Sequence[FuzzTarget]] = None,
+) -> SeedVerification:
+    """核验 ``go test -json`` 事件里的 Fuzz 目标覆盖与非空种子通过。
+
+    ``expected_targets`` 为 None 时（全量 ``go test -json -count=1 ./...``），从顶层 ``run`` 事件识别全部
+    ``^Fuzz`` 目标并检查 ``REQUIRED_PACKAGES`` 与 ``MIN_TARGETS``；传入目标列表时逐项核验。
+    """
+    if expected_targets is None:
+        prefix = MODULE_PATH + "/"
+        targets = sorted(
+            (FuzzTarget(pkg[len(prefix) :], name) for pkg, name in events.run_targets if pkg.startswith(prefix)),
+            key=lambda item: (item.package, item.name),
+        )
+        coverage_errors = coverage_problems(targets)
+    else:
+        targets = list(expected_targets)
+        coverage_errors = []
+    missing: List[FuzzTarget] = []
+    seeds = 0
+    for target in targets:
+        key = (f"{MODULE_PATH}/{target.package}", target.name)
+        if key in events.passed and events.seeds.get(key, 0) > 0:
+            seeds += events.seeds[key]
+        else:
+            missing.append(target)
+    return SeedVerification(targets=targets, missing=missing, coverage_errors=coverage_errors, seeds=seeds)
 
 
 def _run_seeds(go: str, env: Dict[str, str], targets: Sequence[FuzzTarget]) -> int:
@@ -144,19 +194,12 @@ def _run_seeds(go: str, env: Dict[str, str], targets: Sequence[FuzzTarget]) -> i
         errors="replace",
     )
     events = read_seed_events(completed.stdout)
-    missing = []
-    seeds = 0
-    for target in targets:
-        key = (f"{MODULE_PATH}/{target.package}", target.name)
-        if key in events.passed and events.seeds.get(key, 0) > 0:
-            seeds += events.seeds[key]
-        else:
-            missing.append(target)
-    shown = events.failed_packages | {f"{MODULE_PATH}/{target.package}" for target in missing}
+    result = verify_seed_events(events, targets)
+    shown = events.failed_packages | {f"{MODULE_PATH}/{target.package}" for target in result.missing}
     for package, lines in sorted(events.outputs.items()):
         if package in shown:
             print("".join(lines), end="", flush=True)
-    for target in missing:
+    for target in result.missing:
         print(
             f"{_TAG} 未通过：{target.package} {target.name}（须顶层通过且至少一条种子子测试通过）",
             file=sys.stderr,
@@ -164,9 +207,9 @@ def _run_seeds(go: str, env: Dict[str, str], targets: Sequence[FuzzTarget]) -> i
         )
     if completed.returncode != 0:
         return completed.returncode
-    if missing:
+    if result.missing:
         return 1
-    print(f"{_TAG} 种子语料通过：{len(targets)}/{len(targets)} 个目标，{seeds} 条种子", flush=True)
+    print(f"{_TAG} 种子语料通过：{len(result.targets)}/{len(result.targets)} 个目标，{result.seeds} 条种子", flush=True)
     return 0
 
 

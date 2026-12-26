@@ -111,7 +111,6 @@ class ProcessRouteFacts:
             self._rows.groups,
             references["Suppliers"],
             references["WorkbenchSupplierOpTypes"],
-            references["WorkbenchSupplierProfiles"],
         )
 
     def source_issues(self, op: Mapping[str, Any], group) -> List[str]:

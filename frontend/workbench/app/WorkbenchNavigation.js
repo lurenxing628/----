@@ -1,5 +1,6 @@
-import { object, checker, isSearchText } from './shared/contract/kit.js';
-const own = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
+import { checker, failure, isSearchText, object } from './shared/contract/kit.js';
+
+const own = (value, key) => Object.hasOwn(value, key);
 const position = (value) => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0);
 const bootInstanceId = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
 let nextEntryUid = 0;
@@ -7,15 +8,13 @@ let nextEntryUid = 0;
 const check = checker('页面地址里的定位信息无效，请从侧栏重新打开。');
 // 浏览器里记住的页面状态（history.state 与侧栏记忆）是跨请求存储，读到旧形状或不支持的键一律按定位无效处理。
 const restorable = checker('定位信息无效，请从侧栏重新打开。');
-// 侧栏记忆：点左侧导航栏回到的页面状态，按页面存 { context, auxiliary, scroll? }。放在当前标签页的 sessionStorage，
-// 同时在模块级保留单标签页内存镜像与按条目 owner 隔离的有效辅助状态缓存：写满抛错后切页返回不回退旧态。
+// 侧栏记忆：点左侧导航栏回到的页面状态，按页面存 { context, scroll? }。放在当前标签页的 sessionStorage，
+// 同时在模块级保留单标签页内存镜像：写满抛错后切页返回不回退旧态。
 // 当前历史条目（F5、前进后退、页内返回）另在 history.state.workbench。
 const SIDEBAR_KEY = 'aps.workbench.sidebarPages.v1';
 let memorySidebarPages = null;
-const memoryAuxiliaryByOwner = new Map();
 
-// 受控导航声明（boot.navigation_rules，后端 navigation_metadata.NAVIGATION_RULES 下发）的前端唯一解释器；
-// 后端 navigation_boot._restore 解释同一份声明。规则说明见声明处。
+// 受控导航声明（boot.navigation_rules，后端 navigation_metadata.NAVIGATION_RULES 下发）的唯一解释器。规则说明见声明处。
 function matches(when, context) {
   if (when === null) return true;
   if (own(when, 'has')) return when.has.some((key) => own(context, key));
@@ -142,28 +141,6 @@ function view(boot) {
   return values.length ? values[0] : 'dashboard';
 }
 
-function explicit(boot, current) {
-  const values = new URL(location.href).searchParams.getAll('nav');
-  check(values.length <= 1);
-  if (!values.length) return null;
-  let value;
-  try {
-    value = JSON.parse(values[0]);
-  } catch (_) {
-    check(false);
-  }
-  check(
-    object(value) &&
-      Object.keys(value).length === 3 &&
-      value.version === 1 &&
-      value.view === current &&
-      own(boot.titles, value.view) &&
-      object(value.context),
-  );
-  check(same(value, boot.navigation));
-  return { raw: values[0], context: boot.navigation.context };
-}
-
 function normalizedEntry(saved) {
   let entry = saved;
   if (own(saved, 'scroll')) entry = { ...entry, scroll: normalizedScroll(saved.scroll) };
@@ -178,22 +155,20 @@ function readState(boot) {
   const current = view(boot),
     saved = history.state && history.state.workbench;
   check(own(boot.titles, current));
-  const target = explicit(boot, current);
-  // 冷深链按跨页钻取对待：带 entry 的定位一进来就锁住侧栏（见 writeEntry 上方说明）。
-  if (target && (!object(saved) || saved.entry_nav !== target.raw)) {
-    return {
-      entry: {
-        view: current,
-        context: target.context,
-        key: 0,
-        entry_nav: target.raw,
-        ...(drilling(boot, current, target.context) ? { sidebar_locked: true } : {}),
-      },
-      resumed: false,
-    };
-  }
-  if (!history.state || !own(history.state, 'workbench'))
+  if (!history.state || !own(history.state, 'workbench')) {
+    if (current === 'gantt' && boot.initial_plan_ref) {
+      return {
+        entry: {
+          view: current,
+          context: { plan_ref: boot.initial_plan_ref },
+          key: 0,
+          sidebar_locked: true,
+        },
+        resumed: false,
+      };
+    }
     return { entry: { view: current, context: {}, key: 0 }, resumed: false };
+  }
   check(
     object(saved) &&
       saved.view === current &&
@@ -233,48 +208,6 @@ function helpUrl(boot, page) {
   url.searchParams.set('page', manualPage);
   if (history) url.hash = '排产记录';
   return url.pathname + url.search + url.hash;
-}
-
-// history.state 里工作台条目以外的键（例如试调采用记录的查看状态）随侧栏记忆一起恢复；
-// 按条目 owner 隔离保存有效辅助状态，避免 history.replaceState 抛错后切页返回丢失最新状态。
-function auxiliary(state) {
-  const result = {};
-  if (!object(state)) return result;
-  Object.keys(state).forEach((key) => {
-    if (key !== 'workbench') result[key] = state[key];
-  });
-  return result;
-}
-function auxiliaryOwnerOf(entry) {
-  return entry && Number.isSafeInteger(entry.uid) && entry.uid > 0 ? entry.boot_id + ':' + entry.uid : 'root';
-}
-function currentAuxiliaryOwner() {
-  const state = typeof history !== 'undefined' ? history.state : null;
-  return auxiliaryOwnerOf(state && state.workbench);
-}
-function effectiveAuxiliary(entry) {
-  const id = entry ? auxiliaryOwnerOf(entry) : currentAuxiliaryOwner();
-  const fromHistory = auxiliary(typeof history !== 'undefined' ? history.state : null);
-  const cached = memoryAuxiliaryByOwner.get(id);
-  return cached ? { ...fromHistory, ...cached } : fromHistory;
-}
-function readAuxiliary(key) {
-  if (key === 'workbench') return undefined;
-  const id = currentAuxiliaryOwner();
-  const cached = memoryAuxiliaryByOwner.get(id);
-  if (cached && own(cached, key)) return cached[key];
-  const state = typeof history !== 'undefined' ? history.state : null;
-  return object(state) && own(state, key) ? state[key] : undefined;
-}
-function writeAuxiliary(key, value) {
-  if (key === 'workbench') return;
-  const id = currentAuxiliaryOwner();
-  const next = { ...effectiveAuxiliary(), [key]: value };
-  memoryAuxiliaryByOwner.set(id, next);
-  try {
-    const currentState = typeof history !== 'undefined' && object(history.state) ? history.state : {};
-    history.replaceState({ ...currentState, ...next }, '', location.href);
-  } catch (_) {}
 }
 
 // Inner panes (plan catalog, gantt board, inspector, projection tables) scroll inside .main-content and are
@@ -365,8 +298,8 @@ function owner(entry) {
   return entry.uid === undefined ? undefined : entry.boot_id + ':' + entry.uid;
 }
 
-// 历史条目的唯一写入点：history.state 里工作台以外的键（试调采用记录的查看状态等）原样保留，侧栏记忆不碰。
-// 侧栏锁 sidebar_locked：经浏览器前进后退（lockSidebar）、页内返回或跨页钻取（navigate、冷深链 read）进入的条目带着它，
+// 历史条目的唯一写入点：只写当前历史条目，不碰侧栏记忆。
+// 侧栏锁 sidebar_locked：经浏览器前进后退（lockSidebar）、页内返回或跨页钻取（navigate、指定正式版入口 read）进入的条目带着它，
 // F5 后仍在。锁住的条目上页面的被动首读、原地刷新、窗口变化、F5 都不写侧栏记忆。用户在它上面主动改了侧栏记忆键时，壳层只在
 // 内存里登记解锁意图；等页面交来侧栏投影（sidebarProjection）确实变了的新可发布快照，壳层写当前条目时（rememberHistory 的 unlock）
 // 把新上下文与解锁写进同一次 replaceState，随即发布侧栏记忆。新快照落定前的滚动保存、离开、取消或读取失败、F5，条目都仍是锁住的旧状态。
@@ -375,7 +308,7 @@ function writeEntry(boot, page, update) {
   const current = read(boot);
   check(current.view === page.view && current.key === page.key);
   const entry = update(current);
-  history.replaceState({ ...effectiveAuxiliary(entry), workbench: entry }, '', location.href);
+  history.replaceState({ workbench: entry }, '', location.href);
   return entry;
 }
 // entry 是调用方刚构造的新条目：unlock 为真时就地去掉它的侧栏锁。
@@ -431,7 +364,7 @@ function lockSidebar(page, captured) {
     ...(captured.scroll === undefined ? {} : { scroll: captured.scroll }),
     sidebar_locked: true,
   };
-  history.replaceState({ ...effectiveAuxiliary(entry), workbench: entry }, '', location.href);
+  history.replaceState({ workbench: entry }, '', location.href);
   return entry;
 }
 
@@ -446,7 +379,6 @@ function publishSidebar(boot, entry) {
   pages[sidebarSlot(entry.view)] = {
     view: entry.view,
     context: projection.kept,
-    auxiliary: effectiveAuxiliary(entry),
     owner: owner(entry),
     ...(projection.entry ? {} : { scroll: entry.scroll }),
   };
@@ -508,7 +440,7 @@ function navigate(boot, page, target, supplied, preferSaved = false, returnBack 
       : {}),
     ...(depth > 0 && scrolls.length ? { return_scrolls: scrolls } : {}),
   };
-  history.pushState({ ...(resume ? saved.auxiliary : {}), workbench: next }, '', href(boot, target));
+  history.pushState({ workbench: next }, '', href(boot, target));
   return { ...next, resumed: resume };
 }
 
@@ -627,68 +559,174 @@ function scrollMemory(save, delay = 200) {
   return { schedule, flush, cancel };
 }
 
-function guardHistory(boot, { hasDirty, confirmLeave, onRestore, onError }) {
+const GUARD_HISTORY_TIMEOUT = 400;
+
+function guardHistory(boot, { hasDirty, confirmLeave, cancelLeave, onRestore, onError }) {
+  const slotLocks = new Set();
   let accepted,
     pending = null,
+    slotReturn = null,
+    timer = 0,
     disposed = false;
+  function clearTimer() {
+    if (timer) {
+      clearTimeout(timer);
+      timer = 0;
+    }
+  }
+  function armTimer(token, onTimeout) {
+    clearTimer();
+    timer = setTimeout(() => {
+      timer = 0;
+      if (disposed || (pending !== token && slotReturn !== token)) return;
+      onTimeout(token);
+    }, GUARD_HISTORY_TIMEOUT);
+  }
   function capture(page = read(boot)) {
     return { page, state: history.state, url: location.href };
   }
   function sync() {
-    if (!pending) accepted = capture();
+    if (!pending && !slotLocks.size && !slotReturn) accepted = capture();
   }
   sync();
-  function recover(error) {
+  function restoreAccepted() {
+    clearTimer();
     pending = null;
     history.replaceState(accepted.state, '', accepted.url);
+  }
+  function recover(error) {
+    restoreAccepted();
     onError(error);
   }
   function accept(page) {
+    clearTimer();
     pending = null;
     accepted = capture(page);
     onRestore(page);
   }
+  function finishReplay(entry) {
+    clearTimer();
+    try {
+      history.replaceState(entry.state, '', entry.url);
+      accept(entry.target);
+    } catch (error) {
+      recover(error);
+    }
+  }
+  function expireSlotReturn(token) {
+    if (slotReturn !== token) return;
+    clearTimer();
+    slotReturn = null;
+    onError(failure('维护期间页面历史归位超时，未切换当前页面。'));
+  }
+  function startSlotReturn() {
+    const token = {};
+    slotReturn = token;
+    armTimer(token, expireSlotReturn);
+  }
+  function lockCurrentSlot() {
+    if (disposed) return () => {};
+    const token = {};
+    const wasLocked = slotLocks.size > 0;
+    slotLocks.add(token);
+    if (!wasLocked) {
+      const returningToAccepted = Boolean(
+        pending && (pending.phase === 'return' || (pending.phase === 'confirm' && timer !== 0)),
+      );
+      if (pending) {
+        clearTimer();
+        pending = null;
+      }
+      if (cancelLeave) cancelLeave();
+      if (returningToAccepted && !slotReturn) startSlotReturn();
+    }
+    return () => {
+      slotLocks.delete(token);
+    };
+  }
   function confirm(entry) {
+    clearTimer();
     entry.phase = 'confirm';
     Promise.resolve()
-      .then(confirmLeave)
+      .then(() => {
+        if (disposed || pending !== entry || slotLocks.size > 0) return false;
+        return confirmLeave();
+      })
       .then((allowed) => {
-        if (disposed || pending !== entry) return;
+        if (disposed || pending !== entry || slotLocks.size > 0) return;
         if (!allowed) {
+          clearTimer();
           pending = null;
           return;
         }
         entry.phase = 'replay';
+        armTimer(entry, finishReplay);
         history.go(entry.delta);
       })
       .catch((error) => {
-        if (!disposed && pending === entry) recover(error);
+        if (!disposed && pending === entry && slotLocks.size === 0) recover(error);
       });
+  }
+  function handleLockedPop() {
+    let target;
+    try {
+      target = read(boot);
+    } catch (error) {
+      if (slotReturn) {
+        clearTimer();
+        slotReturn = null;
+      }
+      onError(error);
+      return;
+    }
+    const delta = accepted.page.key - target.key;
+    if (slotReturn) {
+      if (delta === 0) {
+        clearTimer();
+        slotReturn = null;
+      }
+      return;
+    }
+    if (delta === 0) return;
+    startSlotReturn();
+    history.go(delta);
   }
   function pop() {
     if (disposed) return;
+    if (slotLocks.size > 0 || slotReturn) {
+      handleLockedPop();
+      return;
+    }
     try {
       const target = read(boot),
         delta = target.key - accepted.page.key;
       if (pending) {
-        if (pending.phase === 'replay' && target.key === pending.target.key && location.href === pending.url) {
-          accept(target);
+        if (pending.phase === 'replay') {
+          if (target.key === pending.target.key && location.href === pending.url) accept(target);
+          else finishReplay(pending);
           return;
         }
         if (target.key === accepted.page.key && location.href === accepted.url) {
+          clearTimer();
           if (pending.phase === 'return') confirm(pending);
           return;
         }
-        check(delta !== 0);
-        history.go(-delta);
+        if (pending.phase === 'confirm' && !timer && delta !== 0) {
+          armTimer(pending, restoreAccepted);
+          history.go(-delta);
+          return;
+        }
+        restoreAccepted();
         return;
       }
+      if (delta === 0 && location.href === accepted.url) return;
       if (!hasDirty()) {
         accept(target);
         return;
       }
       check(delta !== 0);
-      pending = { phase: 'return', delta, target, url: location.href };
+      pending = { phase: 'return', delta, target, state: history.state, url: location.href };
+      armTimer(pending, restoreAccepted);
       history.go(-delta);
     } catch (error) {
       recover(error);
@@ -697,9 +735,14 @@ function guardHistory(boot, { hasDirty, confirmLeave, onRestore, onError }) {
   window.addEventListener('popstate', pop);
   return {
     sync,
-    busy: () => !!pending,
+    lockCurrentSlot,
+    busy: () => Boolean(pending || slotLocks.size || slotReturn),
     dispose: () => {
       disposed = true;
+      clearTimer();
+      pending = null;
+      slotReturn = null;
+      slotLocks.clear();
       window.removeEventListener('popstate', pop);
     },
   };
@@ -727,8 +770,6 @@ const WorkbenchNavigation = {
   origin,
   same,
   owner,
-  readAuxiliary,
-  writeAuxiliary,
   guardHistory,
   scrollMemory,
   captureScroll,
@@ -755,8 +796,6 @@ export {
   origin,
   same,
   owner,
-  readAuxiliary,
-  writeAuxiliary,
   guardHistory,
   scrollMemory,
   captureScroll,

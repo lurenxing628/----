@@ -179,9 +179,16 @@ class PreflightFrame(KernelFrame):
             ],
         }
 
-    def run(self, facts: Any, checks: PreflightChecks, *, qualified: bool, **fields: Any) -> PreflightResponse:
+    def run(
+        self,
+        facts: Any,
+        checks: PreflightChecks,
+        *,
+        pf_chain: Sequence[PfChainRow],
+        **fields: Any,
+    ) -> PreflightResponse:
         """一次取齐本帧要的日历表（本帧按日历推算时）与停机表（有正时长自制占机段时，``facts.captured_tables``），连同
-        ``qualified`` 时的资质四表与 ``fields`` 调内核。``qualified`` 是本帧有自制链路行或要核资源的种子。"""
+        有自制链路行时的资质四表与 ``fields`` 调内核。"""
         names = (
             *(CAPTURE_CALENDAR_TABLES if self.needs_work_calendar else ()),
             *(("MachineDowntimes",) if self.needs_downtimes else ()),
@@ -190,6 +197,8 @@ class PreflightFrame(KernelFrame):
         request = self.calendar_fields(EvalCalendar(tables.__getitem__, checks.catalogs))
         if self.needs_downtimes:
             request["downtimes"] = directory_downtimes(tables["MachineDowntimes"], self.machines)
-        if qualified:
+        if any(not row.external for row in pf_chain):
             request.update(qualification_fields(checks, self, planned_qual=True))
-        return default_kernel_session().preflight(PreflightRequest(mode=self.mode, **request, **fields))
+        return default_kernel_session().preflight(
+            PreflightRequest(mode=self.mode, pf_chain=pf_chain, **request, **fields)
+        )

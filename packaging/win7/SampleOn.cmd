@@ -1,6 +1,9 @@
 @echo off
-setlocal DisableDelayedExpansion
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0Start.ps1" -Mode SampleOn
+setlocal EnableExtensions DisableDelayedExpansion
+set "ERRORLEVEL="
+set "APS_POWERSHELL=%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+if not exist "%APS_POWERSHELL%" set "APS_POWERSHELL=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+"%APS_POWERSHELL%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0Start.ps1" -Mode SampleOn
 set "APS_RESULT=%ERRORLEVEL%"
 if not "%APS_RESULT%"=="0" pause
 exit /b %APS_RESULT%

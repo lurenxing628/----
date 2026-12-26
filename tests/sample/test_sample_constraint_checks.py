@@ -5,7 +5,7 @@ from datetime import datetime
 
 import pytest
 
-from web.bootstrap.sample_constraint_checks import check_candidate, check_positive_interval_capacity
+from web.sample_suite.sample_constraint_checks import check_candidate, check_positive_interval_capacity
 
 
 @pytest.fixture
@@ -138,12 +138,23 @@ def test_qualification_rules_are_not_weakened(candidate_inputs, kind, relation, 
 
 def test_permission_and_release_rules_are_not_weakened(candidate_inputs):
     workspace, seed, preflight = candidate_inputs
+    original_permissions = seed["blueprint"]["operator_machine_permissions"]
     seed["blueprint"]["operator_machine_permissions"] = []
     with pytest.raises(RuntimeError, match="操作关系"):
         check_candidate(workspace, seed, preflight)
+    seed["blueprint"]["operator_machine_permissions"] = original_permissions
+
+    original_material_ready_date = preflight["tasks"][0]["material_ready_date"]
     preflight["tasks"][0]["material_ready_date"] = "2026-09-02"
     with pytest.raises(RuntimeError, match="物料放行"):
         check_candidate(workspace, seed, preflight)
+    preflight["tasks"][0]["material_ready_date"] = original_material_ready_date
+
+    original_ready_date = seed["blueprint"]["batches"][0]["fields"]["ready_date"]
+    seed["blueprint"]["batches"][0]["fields"]["ready_date"] = "2026-09-02"
+    with pytest.raises(RuntimeError, match="批次齐套日期"):
+        check_candidate(workspace, seed, preflight)
+    seed["blueprint"]["batches"][0]["fields"]["ready_date"] = original_ready_date
 
 
 def test_shared_resource_overlap_is_still_rejected(candidate_inputs):

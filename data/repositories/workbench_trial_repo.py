@@ -259,7 +259,11 @@ class WorkbenchTrialRepository:
             "UPDATE WorkbenchTrialRows SET current_json=? WHERE row_ref=? AND draft_ref=?",
             [(current_json, row_ref, head["draft_ref"]) for current_json, row_ref in change.rows],
         )
-        revision = self._transition(head, head["status"], change.validation_json, now)
+        revision = self.conn.execute(
+            """UPDATE WorkbenchTrialDrafts SET status=?,revision=revision+1,
+               validation_json=?,updated_at=? WHERE draft_ref=? RETURNING revision""",
+            (head["status"], change.validation_json, now, head["draft_ref"]),
+        ).fetchone()[0]
         self.conn.execute(
             """INSERT INTO WorkbenchTrialChanges
             (change_ref,draft_ref,task_ref,revision,before_json,after_json,validation_json,
@@ -279,16 +283,13 @@ class WorkbenchTrialRepository:
         )
         return revision
 
-    def transition(self, head, status, validation_json: str, now) -> int:
-        """Advance the editing draft head to ``status`` with its encoded check ``validation_json``."""
+    def discard(self, draft_ref: str, now: str) -> int:
+        """Mark an editing draft discarded without reading or rewriting its archived JSON payloads."""
         self._transaction()
-        return self._transition(head, status, validation_json, now)
-
-    def _transition(self, head, status: str, checked_json: str, now: str) -> int:
         return self.conn.execute(
-            """UPDATE WorkbenchTrialDrafts SET status=?,revision=revision+1,
-               validation_json=?,updated_at=? WHERE draft_ref=? RETURNING revision""",
-            (status, checked_json, now, head["draft_ref"]),
+            """UPDATE WorkbenchTrialDrafts SET status='discarded',revision=revision+1,
+               updated_at=? WHERE draft_ref=? RETURNING revision""",
+            (now, draft_ref),
         ).fetchone()[0]
 
     def save(

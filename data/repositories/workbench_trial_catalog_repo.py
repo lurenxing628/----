@@ -53,12 +53,12 @@ def _query(scope) -> Tuple[str, List[Any]]:
     if scope.collection == "drafts":
         order = "d.updated_at DESC,d.draft_ref ASC"
         page = (
-            "(SELECT draft_ref,name,base_kind,base_ref,row_count,status,created_at,updated_at,local_operator "
+            "(SELECT draft_ref,name,base_kind,base_ref,row_count,revision,status,created_at,updated_at,local_operator "
             "FROM WorkbenchTrialDrafts d WHERE " + where + " ORDER BY " + order + " LIMIT ? OFFSET ?) d"
         )
         columns = (
             _BASE_COLUMNS
-            + ",d.name,d.status,d.created_at,d.updated_at,d.local_operator,"
+            + ",d.name,d.revision,d.status,d.created_at,d.updated_at,d.local_operator,"
             + "(SELECT COUNT(*) FROM WorkbenchTrialScenarios s WHERE s.draft_ref=d.draft_ref) AS scenario_count,"
             + "(SELECT MAX(s.saved_at) FROM WorkbenchTrialScenarios s WHERE s.draft_ref=d.draft_ref) AS latest_saved_at"
         )

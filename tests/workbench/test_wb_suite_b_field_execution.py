@@ -7,10 +7,10 @@ from __future__ import annotations
 import csv
 import json
 from contextlib import closing
-from datetime import datetime
+from datetime import date, datetime
 from io import BytesIO, StringIO
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Set, Tuple
 
 import openpyxl
 import pytest
@@ -27,6 +27,7 @@ from tests._support.schema_template import clone_schema_db
 from tests._support.sqlite_connection import open_test_connection
 from tests.workbench.wb_web_api_support import seeded_db_path as seeded_db_path
 from tests.workbench.wb_web_api_support import seeded_env as seeded_env
+from web.runtime_host import install_wall_clock
 
 API = "/api/workbench/v1"
 EXEC = API + "/execution"
@@ -44,16 +45,16 @@ def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[str
             (STAMP,),
         )
         conn.execute(
-            "INSERT INTO Machines(machine_id, name, category, status, remark, team_id, created_at, updated_at) VALUES "
-            "('FM1', '车床1', 'precision', 'active', '', 'T1', ?, ?), "
-            "('FM2', '车床2', 'precision', 'active', '', 'T1', ?, ?)",
+            "INSERT INTO Machines(machine_id, name, category, status, remark, created_at, updated_at) VALUES "
+            "('FM1', '车床1', 'precision', 'active', '', ?, ?), "
+            "('FM2', '车床2', 'precision', 'active', '', ?, ?)",
             (STAMP, STAMP, STAMP, STAMP),
         )
         conn.execute("INSERT INTO MachineOpTypes(machine_id, op_type_id) VALUES ('FM1', 'FT1'), ('FM2', 'FT1')")
         conn.execute(
-            "INSERT INTO Operators(operator_id, name, status, max_concurrent_machines, remark, team_id, created_at, updated_at) VALUES "
-            "('FO1', '赵工', 'active', 1, '', 'T1', ?, ?), "
-            "('FO2', '钱工', 'active', 1, '', 'T1', ?, ?)",
+            "INSERT INTO Operators(operator_id, name, status, max_concurrent_machines, remark, created_at, updated_at) VALUES "
+            "('FO1', '赵工', 'active', 1, '', ?, ?), "
+            "('FO2', '钱工', 'active', 1, '', ?, ?)",
             (STAMP, STAMP, STAMP, STAMP),
         )
         conn.execute(
@@ -80,23 +81,30 @@ def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[str
             (STAMP,),
         )
         conn.execute(
-            "INSERT INTO MachineDowntimes(id, machine_id, scope_type, scope_value, start_time, end_time, "
+            "INSERT INTO MachineDowntimes(id, downtime_ref, machine_id, start_time, end_time, "
             "start_us, end_us, reason_code, reason_detail, status, created_at, updated_at) "
-            "VALUES (71, 'FM1', 'machine', 'FM1', '2026-09-10 08:00:00', '2026-09-10 10:00:00', ?, ?, 'maintenance', '例检', 'active', ?, ?)",
-            (datetime_to_us(datetime(2026, 9, 10, 8)), datetime_to_us(datetime(2026, 9, 10, 10)), STAMP, STAMP),
+            "VALUES (71, ?, 'FM1', '2026-09-10 08:00:00', '2026-09-10 10:00:00', ?, ?, 'maintenance', '例检', 'active', ?, ?)",
+            (
+                new_ref(),
+                datetime_to_us(datetime(2026, 9, 10, 8)),
+                datetime_to_us(datetime(2026, 9, 10, 10)),
+                STAMP,
+                STAMP,
+            ),
         )
         plan_ref = new_ref()
         task_ref = new_ref()
+        v1_cand_ref = new_ref()
         conn.execute(
             "INSERT INTO ScheduleHistory (version, plan_ref, schedule_time, adopted_at, batch_count, op_count, "
             "request_key, declared_operator, application_operator, reason, source_kind, source_ref, source_label, "
             "run_ref, baseline_kind, baseline_captured_at, baseline_captured_task_count, material_policy_json, "
             "plan_start_time, plan_end_time, end_includes_point) "
-            "VALUES (1, ?, '2026-09-09T08:00:00', '2026-09-08T12:00:00', 1, 1, 'seed-field-v1', '调度员', 'tester', "
+            "VALUES (1, ?, '2026-09-09T08:00:00', '2026-09-08T12:00:00', 1, 1, 'seed-field-adopt-v1', '调度员', 'tester', "
             "'seed', 'candidate_adoption', ?, 'seed', ?, 'admission_official', '2026-09-08T12:00:00', 0, "
             '\'{"start_date":"2026-09-09","end_date":"2026-09-30","ready_check":true,"material_strategy":"strict"}\', '
             "'2026-09-09T08:00:00', '2026-09-09T13:00:00', 0)",
-            (plan_ref, new_ref(), new_ref()),
+            (plan_ref, v1_cand_ref, new_ref()),
         )
         b = conn.execute(
             "SELECT r.ref AS batch_ref, b.batch_id, "
@@ -174,6 +182,11 @@ def test_field_report_create_supplement_correct_void_and_quantity_conservation(e
     m1 = _ref(db_path, "machine", "FM1")
     o1 = _ref(db_path, "operator", "FO1")
 
+    def _batch_codes_by_status(status: str) -> Set[str]:
+        r = client.post(f"{API}/entities/batch/query", json={"status": status})
+        assert r.status_code == 200, r.get_json()
+        return {row["business_code"] for row in r.get_json()["data"]["entities"]}
+
     # 1) 创建第一条进行中报工（未填结束时间与数量），再补录完工 4 件
     t0 = _task_detail(client, task_ref, plan_ref)
     create_resp = client.post(
@@ -195,6 +208,8 @@ def test_field_report_create_supplement_correct_void_and_quantity_conservation(e
     assert create_resp.status_code == 200, create_resp.get_json()
     t1 = _task_detail(client, task_ref, plan_ref)
     assert t1["execution"]["execution_state"] == "started"
+    assert _batch_codes_by_status("processing") == {"FB1"}
+    assert _batch_codes_by_status("completed") == set()
     rep1 = t1["execution"]["reports"][0]
     report_ref = rep1["report_ref"]
     supp = client.post(
@@ -259,6 +274,8 @@ def test_field_report_create_supplement_correct_void_and_quantity_conservation(e
     assert rep_b.status_code == 200, rep_b.get_json()
     t4 = _task_detail(client, task_ref, plan_ref)
     assert t4["execution"]["known_completed_quantity"] == 10 and t4["execution"]["execution_state"] == "complete"
+    assert _batch_codes_by_status("completed") == {"FB1"}
+    assert _batch_codes_by_status("processing") == set()
     rep_b_rec = next(r for r in t4["execution"]["reports"] if r["report_ref"] != report_ref)
     rep_b_ref = rep_b_rec["report_ref"]
 
@@ -287,6 +304,7 @@ def test_field_report_create_supplement_correct_void_and_quantity_conservation(e
 
 def test_field_progress_estimate_pause_and_report_files_roundtrip(env: Tuple[Any, Path, str, str]) -> None:
     client, db_path, plan_ref, task_ref = env
+    install_wall_clock(client.application, lambda: datetime(2026, 9, 10, 12))
     m1 = _ref(db_path, "machine", "FM1")
     o1 = _ref(db_path, "operator", "FO1")
     t0 = _task_detail(client, task_ref, plan_ref)
@@ -311,31 +329,44 @@ def test_field_progress_estimate_pause_and_report_files_roundtrip(env: Tuple[Any
     )
     assert rep.status_code == 200, rep.get_json()
 
+    def _progress_basis() -> Dict[str, Any]:
+        cur = _task_detail(client, task_ref, plan_ref)
+        return {
+            "task_ref": cur["task_ref"],
+            "execution_state": cur["execution"]["execution_state"],
+            "previous_estimated_finish_at": cur["execution"]["finish_estimate"],
+        }
+
     est = client.post(
         f"{EXEC}/operations/{op_ref}/finish-estimate",
         json={
             "request_key": "wb-suite-b-prog-est-001",
-            "input": {"estimated_finish_at": "2027-01-10T16:00:00", "declared_operator": "班组长"},
+            "input": {**_progress_basis(), "estimated_finish_at": "2027-01-10T16:00:00", "declared_operator": "班组长"},
         },
     )
     assert est.status_code == 200, est.get_json()
+    assert _task_detail(client, task_ref, plan_ref)["execution"]["finish_estimate"] == "2027-01-10T16:00:00"
 
     paused = client.post(
         f"{EXEC}/operations/{op_ref}/pause",
         json={
             "request_key": "wb-suite-b-prog-pause-01",
-            "input": {"reason": "换刀待料", "declared_operator": "班组长"},
+            "input": {**_progress_basis(), "reason": "换刀待料", "declared_operator": "班组长"},
         },
     )
     assert paused.status_code == 200, paused.get_json()
     pause_ref = paused.get_json()["data"]["pause_ref"]
+    t_paused = _task_detail(client, task_ref, plan_ref)["execution"]
+    assert t_paused["open_pause"] is not None and t_paused["open_pause"]["pause_ref"] == pause_ref
+    assert t_paused["finish_estimate"] is None
     cancel_p = client.post(
         f"{EXEC}/operations/{op_ref}/pause/cancel",
         json={"request_key": "wb-suite-b-prog-unp-001", "input": {"pause_ref": pause_ref}},
     )
     assert cancel_p.status_code == 200, cancel_p.get_json()
+    assert _task_detail(client, task_ref, plan_ref)["execution"]["open_pause"] is None
 
-    # 报工模板下载、导出下载与 XLSX 预检往返（清空 report_no 作为新分次报工行，用 FM2/FO2 避免与 FM1/FO1 冲突）
+    # 报工模板下载、导出下载与 XLSX 预检往返（用 FM2/FO2 避免与 FM1/FO1 冲突）
     listed = client.post(f"{EXEC}/tasks", json={}).get_json()
     snap = listed["meta"]["snapshot_ref"]
     tpl = client.post(f"{EXEC}/files/template", json={"snapshot_ref": snap})
@@ -360,10 +391,11 @@ def test_field_progress_estimate_pause_and_report_files_roundtrip(env: Tuple[Any
     assert summary_rows[1][:3] == ["FB1", None, "1 车削"]
 
     rows = decode_reports(tpl.data, parsed_times={})
-    assert len(rows) >= 1
-    row0 = {"planned_machine_label": None, "planned_operator_label": None, **rows[0]["values"]}
+    assert len(rows) >= 2
+    assert any(not str(r["values"]["report_no"]).startswith("BG-T-") for r in rows)
+    reserved = next(r["values"] for r in rows if str(r["values"]["report_no"]).startswith("BG-T-"))
+    row0 = {"planned_machine_label": None, "planned_operator_label": None, **reserved}
     row0.update(
-        report_no=None,
         actual_start="2026-09-09T11:00:00",
         actual_end="2026-09-09T12:00:00",
         completed_quantity=3,
@@ -449,8 +481,18 @@ def test_analytics_and_standard_report_catalog_and_exports(env: Tuple[Any, Path,
             qs.update(window_date_from="2026-09-09", window_date_to="2026-09-12")
         resp = client.get(f"{API}/reports/{kind}", query_string=qs)
         assert resp.status_code == 200, (kind, resp.get_json())
-        assert resp.get_json()["ok"] is True
-        snap = resp.get_json()["meta"]["snapshot_ref"]
+        body = resp.get_json()
+        assert body["ok"] is True
+        if kind == "downtime":
+            rows = body["data"]["rows"]
+            assert len(rows) == 1
+            assert (
+                rows[0]["resource_ref"],
+                rows[0]["resource_label"],
+                rows[0]["downtime_hours"],
+                rows[0]["schedule_overlap_hours"],
+            ) == (m1, "FM1 · 车床1", 2.0, 0.0)
+        snap = body["meta"]["snapshot_ref"]
         fmt = "xlsx" if kind == "official-review" else "csv"
         exp = client.get(
             f"{API}/reports/{kind}/export",
@@ -622,7 +664,7 @@ def test_piece_summary_and_same_named_resources_in_reports_and_exports(env: Tupl
     review_by_op = {r[h.index("工序")]: (r[h.index("计划资源")], r[h.index("实际资源")]) for r in rows[1:]}
     assert review_by_op["FB1_01 / 车削"] == ("FM1 · 车床 / FO1 · 赵工", "FM1 · 车床、FM2 · 车床 / FO1 · 赵工")
 
-    # 3) 资源负荷目录 CSV & XLSX：CSV 对齐编码 · 名称且无内部版本名/句号分号，XLSX 用“班表占用率(%)”且去内部版本列
+    # 3) 资源负荷目录 CSV & XLSX：单张明细表与页面、CSV 共用 10 列公开业务行与全角“班表占用率（%）”且无内部版本名/句号分号
     qs = {"plan_ref": plan_ref, "window_date_from": "2026-09-09", "window_date_to": "2026-09-12"}
     util_snap = client.get(f"{API}/reports/utilization", query_string=qs).get_json()["meta"]["snapshot_ref"]
     util_csv = client.get(
@@ -640,9 +682,509 @@ def test_piece_summary_and_same_named_resources_in_reports_and_exports(env: Tupl
     assert util_xlsx.status_code == 200
     uwb = openpyxl.load_workbook(BytesIO(util_xlsx.data), read_only=True, data_only=True)
     try:
-        m_headers = list(next(uwb["设备负荷"].iter_rows(values_only=True)))
+        assert uwb.sheetnames == ["查询摘要", "资源负荷"]
+        u_rows = [list(r) for r in uwb["资源负荷"].iter_rows(values_only=True)]
         all_cells = [str(v) for s in uwb.worksheets for r in s.iter_rows(values_only=True) for v in r if v is not None]
     finally:
         uwb.close()
-    assert "班表占用率(%)" in m_headers and "整窗占用率(%)" not in m_headers and "计算方式版本" not in m_headers
+    u_headers = u_rows[0]
+    assert u_headers == [
+        "资源",
+        "类型",
+        "班表内占用（小时）",
+        "计划任务数",
+        "可用工时（小时）",
+        "班表占用率（%）",
+        "累计负荷（小时）",
+        "重叠负荷（小时）",
+        "班表外占用（小时）",
+        "计算说明",
+    ]
+    assert [row[0] for row in u_rows[1:]] == [row["资源"] for row in util_rows]
     assert all("available_occupancy_v2" not in text and "。；" not in text for text in all_cells)
+
+
+def test_w1a_field_report_files_template_rows_history_and_rejection_rules(env: Tuple[Any, Path, str, str]) -> None:
+    """W1A 闭环 3：分次报工模板 new_rows_per_operation（待补原单+N条预配号新行、非法值/5000行边界、历史计划409禁下模板但可导出且旧有效模板可跨版回导）、
+    0件工时行与满件行交换行序一致、全待核对行同号拦截、空单号/篡改单号/跨工序预配号/Excel日期格式编号格拦截。"""
+    client, db_path, plan_ref, task_ref = env
+    m1 = _ref(db_path, "machine", "FM1")
+    o1 = _ref(db_path, "operator", "FO1")
+
+    # 1) 参数边界校验
+    listed = client.post(f"{EXEC}/tasks", json={}).get_json()
+    snap = listed["meta"]["snapshot_ref"]
+    for bad_n in (0, 21, -1, "2", True):
+        r_bad = client.post(f"{EXEC}/files/template", json={"snapshot_ref": snap, "new_rows_per_operation": bad_n})
+        assert r_bad.status_code == 400 and r_bad.get_json()["error"]["code"] == "invalid_input", (
+            bad_n,
+            r_bad.get_json(),
+        )
+    r_exp_bad = client.post(f"{EXEC}/files/export", json={"snapshot_ref": snap, "new_rows_per_operation": 2})
+    assert r_exp_bad.status_code == 400 and r_exp_bad.get_json()["error"]["code"] == "invalid_input"
+
+    # 2) C01：先在尚未创建任何不完整原单的干净工序上下载 new_rows_per_operation=2 模板，
+    # 验证“0 件完整工时行 + 10 件完整报工行”正反两种顺序预检完全一致
+    tpl_clean = client.post(f"{EXEC}/files/template", json={"snapshot_ref": snap, "new_rows_per_operation": 2})
+    assert tpl_clean.status_code == 200
+    clean_reserved = [r["values"] for r in decode_reports(tpl_clean.data, parsed_times={})]
+    assert len(clean_reserved) == 2 and all(str(r["report_no"]).startswith("BG-T-") for r in clean_reserved)
+    zero_qty_row = {
+        "planned_machine_label": "FM1",
+        "planned_operator_label": "FO1",
+        **clean_reserved[0],
+        "actual_start": "2026-09-09T09:00:00",
+        "actual_end": "2026-09-09T09:30:00",
+        "completed_quantity": 0,
+        "effective_processing_hours": 0.5,
+        "machine_label": "FM2",
+        "operator_label": "FO2",
+        "remark": "零件试切",
+    }
+    full_qty_row = {
+        "planned_machine_label": "FM1",
+        "planned_operator_label": "FO1",
+        **clean_reserved[1],
+        "actual_start": "2026-09-09T10:00:00",
+        "actual_end": "2026-09-09T11:30:00",
+        "completed_quantity": 10,
+        "effective_processing_hours": 1.5,
+        "machine_label": "FM2",
+        "operator_label": "FO2",
+        "remark": "满件加工",
+    }
+    p_ab = client.post(
+        f"{EXEC}/files/preview",
+        data={"file": (BytesIO(encode_reports([zero_qty_row, full_qty_row], summaries=(), metadata=())), "ab.xlsx")},
+        content_type="multipart/form-data",
+    ).get_json()["data"]
+    p_ba = client.post(
+        f"{EXEC}/files/preview",
+        data={"file": (BytesIO(encode_reports([full_qty_row, zero_qty_row], summaries=(), metadata=())), "ba.xlsx")},
+        content_type="multipart/form-data",
+    ).get_json()["data"]
+    assert p_ab["can_confirm"] is True and p_ba["can_confirm"] is True
+    assert p_ab["summary"]["changed"] == p_ba["summary"]["changed"] == 2
+
+    # 3) 再造 1 条待补原单，传 new_rows_per_operation=2 下载模板：输出 1 条待补原单 + 2 条 BG-T- 预配新行
+    t0 = _task_detail(client, task_ref, plan_ref)
+    assert (
+        client.post(
+            f"{EXEC}/tasks/{task_ref}/reports",
+            json={
+                "request_key": "wb-w1a-tpl-open-01",
+                "write_token": t0["execution"]["write_context"]["write_token"],
+                "input": {
+                    "actual_start": "2026-09-09T08:00:00",
+                    "actual_machine_ref": m1,
+                    "actual_operator_ref": o1,
+                    "remark": "待补原单",
+                },
+            },
+        ).status_code
+        == 200
+    )
+    snap2 = client.post(f"{EXEC}/tasks", json={}).get_json()["meta"]["snapshot_ref"]
+    tpl2 = client.post(f"{EXEC}/files/template", json={"snapshot_ref": snap2, "new_rows_per_operation": 2})
+    assert tpl2.status_code == 200
+    decoded = [r["values"] for r in decode_reports(tpl2.data, parsed_times={})]
+    assert len(decoded) == 3
+    existing_rows = [r for r in decoded if not str(r["report_no"]).startswith("BG-T-")]
+    reserved_rows = [r for r in decoded if str(r["report_no"]).startswith("BG-T-")]
+    assert len(existing_rows) == 1 and len(reserved_rows) == 2
+    assert len({r["report_no"] for r in reserved_rows}) == 2
+
+    # 4) M02：全待核对行同号第 2 行报错（第 2 行只补人机、第 3 行同号补数量）
+    dup_pending_1 = {
+        "planned_machine_label": "FM1",
+        "planned_operator_label": "FO1",
+        **reserved_rows[0],
+        "machine_label": "FM2",
+        "operator_label": "FO2",
+    }
+    dup_pending_2 = {
+        "planned_machine_label": "FM1",
+        "planned_operator_label": "FO1",
+        **reserved_rows[0],
+        "completed_quantity": 2,
+    }
+    p_dup = client.post(
+        f"{EXEC}/files/preview",
+        data={"file": (BytesIO(encode_reports([dup_pending_1, dup_pending_2], summaries=(), metadata=())), "dup.xlsx")},
+        content_type="multipart/form-data",
+    ).get_json()["data"]
+    assert p_dup["can_confirm"] is False
+    assert p_dup["rows"][1]["result"] == "rejected"
+    assert any("2" in err["message"] for err in p_dup["rows"][1]["errors"])
+
+    # 5) 空单号 / 篡改单号（含前后空格）/ 跨工序预配号 / Excel 日期格式编号格拦截
+    from core.models.workbench_field_report_file import allocate_template_report_no
+
+    other_op_token = allocate_template_report_no(new_ref())
+    for label, bad_no in (
+        ("empty", None),
+        ("padded", " " + reserved_rows[0]["report_no"] + " "),
+        ("forged", "BG-T-" + "0" * 20 + "-" + "1" * 16),
+        ("cross-op", other_op_token),
+    ):
+        bad_row = {**full_qty_row, "report_no": bad_no}
+        pr = client.post(
+            f"{EXEC}/files/preview",
+            data={"file": (BytesIO(encode_reports([bad_row], summaries=(), metadata=())), f"{label}.xlsx")},
+            content_type="multipart/form-data",
+        ).get_json()["data"]
+        assert pr["can_confirm"] is False, (label, pr)
+        assert pr["rows"][0]["result"] == "rejected", (label, pr)
+
+    # 午夜整序列日期格写入实际人员列拦截：即使库内存在编码等于该 Excel 整数序列号的有效人员，仍须在 operator_label 拒绝
+    serial_code = str((date(2026, 9, 9) - date(1899, 12, 30)).days)
+    with closing(open_test_connection(str(db_path))) as conn:
+        conn.execute("BEGIN")
+        conn.execute(
+            "INSERT INTO Operators(operator_id, name, status, max_concurrent_machines, remark, created_at, updated_at) "
+            "VALUES (?, '日期编号员工', 'active', 1, '', ?, ?)",
+            (serial_code, STAMP, STAMP),
+        )
+        conn.execute(
+            "INSERT INTO OperatorMachine(operator_id, machine_id, skill_level, is_primary, created_at) "
+            "VALUES (?, 'FM2', 'expert', 'yes', ?)",
+            (serial_code, STAMP),
+        )
+        conn.commit()
+    serial_row = {
+        "planned_machine_label": "FM1",
+        "planned_operator_label": "FO1",
+        **reserved_rows[0],
+        "actual_start": "2026-09-09T10:00:00",
+        "actual_end": "2026-09-09T11:30:00",
+        "completed_quantity": 4,
+        "effective_processing_hours": 1.5,
+        "machine_label": "FM2",
+        "operator_label": serial_code,
+        "remark": "纯数字工号正常放行",
+    }
+    pr_text_code = client.post(
+        f"{EXEC}/files/preview",
+        data={"file": (BytesIO(encode_reports([serial_row], summaries=(), metadata=())), "text-serial-code.xlsx")},
+        content_type="multipart/form-data",
+    ).get_json()["data"]
+    assert pr_text_code["can_confirm"] is True, pr_text_code
+
+    date_bytes = encode_reports([serial_row], summaries=(), metadata=())
+    wb_date = openpyxl.load_workbook(BytesIO(date_bytes))
+    ws_date = wb_date.active
+    headers_date = [cell.value for cell in ws_date[1]]
+    col_op = headers_date.index("实际人员") + 1
+    ws_date.cell(row=2, column=col_op, value=datetime(2026, 9, 9, 0, 0, 0))
+    date_buf = BytesIO()
+    wb_date.save(date_buf)
+    wb_date.close()
+    pr_date = client.post(
+        f"{EXEC}/files/preview",
+        data={"file": (BytesIO(date_buf.getvalue()), "date-operator-code.xlsx")},
+        content_type="multipart/form-data",
+    ).get_json()["data"]
+    assert pr_date["can_confirm"] is False and pr_date["rows"][0]["result"] == "rejected"
+    assert any(
+        err.get("field") == "operator_label" and err["message"] == "编号请填文字或整数。"
+        for err in pr_date["rows"][0]["errors"]
+    ), pr_date["rows"][0]["errors"]
+
+    # 6) 历史计划 409 禁下模板但保留导出，且 v1 有效模板可跨版回导至 v2；并验证 5000 行上限边界
+    v2_plan_ref = new_ref()
+    v2_task_ref = new_ref()
+    with closing(open_test_connection(str(db_path))) as conn:
+        conn.execute("BEGIN")
+        v2_cand_ref = new_ref()
+        conn.execute(
+            "INSERT INTO ScheduleHistory (version, plan_ref, schedule_time, adopted_at, batch_count, op_count, "
+            "request_key, declared_operator, application_operator, reason, source_kind, source_ref, source_label, "
+            "run_ref, baseline_kind, baseline_captured_at, baseline_captured_task_count, material_policy_json, "
+            "plan_start_time, plan_end_time, end_includes_point) "
+            "VALUES (2, ?, '2026-09-09T08:00:00', '2026-09-08T13:00:00', 1, 1, 'seed-field-adopt-v2', '调度员', 'tester', "
+            "'seed-v2', 'candidate_adoption', ?, 'seed-v2', ?, 'admission_official', '2026-09-08T13:00:00', 0, "
+            '\'{"start_date":"2026-09-09","end_date":"2026-09-30","ready_check":true,"material_strategy":"strict"}\', '
+            "'2026-09-09T08:00:00', '2026-09-09T13:00:00', 0)",
+            (v2_plan_ref, v2_cand_ref, new_ref()),
+        )
+        b1 = conn.execute(
+            "SELECT r.ref AS batch_ref, b.batch_id, "
+            + ", ".join("b." + c for c in VERSION_HEAD_FIELDS)
+            + " FROM Batches b JOIN WorkbenchEntityRefs r ON r.kind='batch' AND r.active=1 AND r.entity_key=b.batch_id "
+            "WHERE b.batch_id='FB1'"
+        ).fetchone()
+        head1 = {"batch_ref": b1["batch_ref"], "batch_id": b1["batch_id"]}
+        for c in VERSION_HEAD_FIELDS:
+            head1[c] = b1[c]
+        ScheduleVersionArchiveRepository(conn).create(2, encode_version_batches([head1]), ())
+        s1 = conn.execute("SELECT * FROM Schedule WHERE version=1 AND op_id=61").fetchone()
+        open_report_ref = conn.execute(
+            "SELECT report_ref FROM WorkbenchProductionReports WHERE operation_ref=? AND voided=0",
+            (s1["operation_ref"],),
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO Schedule (version, task_ref, op_id, op_code, operation_ref, start_time, end_time, "
+            "start_us, end_us, is_point_event, batch_id, batch_priority, seq, op_type_name, op_type_ref, "
+            "op_type_label, source, setup_us, unit_us, quantity, remaining_quantity, batch_quantity, "
+            "quantity_basis, machine_id, machine_ref, machine_label, operator_id, operator_ref, operator_label, "
+            "retention_reason, basis_kind, continuation_report_ref, created_at) "
+            "VALUES (2, ?, 61, 'FB1_01', ?, '2026-09-09T08:00:00', '2026-09-09T13:00:00', ?, ?, 0, 'FB1', 'urgent', 1, "
+            "'车削', ?, '车削', 'internal', 0, 1800000000, 10, 10, 10, 'run_admission', "
+            "'FM1', ?, '车床1', 'FO1', ?, '赵工', 'wip_continuation', 'planned', ?, ?)",
+            (
+                v2_task_ref,
+                s1["operation_ref"],
+                s1["start_us"],
+                s1["end_us"],
+                s1["op_type_ref"],
+                s1["machine_ref"],
+                s1["operator_ref"],
+                open_report_ref,
+                STAMP,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO ScheduleVersionRelations(version, predecessor_refs_json) VALUES (2, ?)",
+            (json.dumps({s1["operation_ref"]: []}),),
+        )
+        conn.execute(
+            "INSERT INTO ScheduleCriticalChain(version, critical_task_refs_json, critical_edges_json) VALUES (2, ?, '[]')",
+            (json.dumps([v2_task_ref]),),
+        )
+        # 删除历史命令回执后（外键开启），跨版续占开放尾单仍可按 Schedule.continuation_report_ref 多轮补录与更正
+        conn.execute("DELETE FROM WorkbenchCommandReceipts")
+        conn.commit()
+
+    hist_list = client.post(f"{EXEC}/tasks", json={"plan_ref": plan_ref}).get_json()
+    hist_snap = hist_list["meta"]["snapshot_ref"]
+    hist_tpl = client.post(f"{EXEC}/files/template", json={"plan_ref": plan_ref, "snapshot_ref": hist_snap})
+    assert hist_tpl.status_code == 409 and hist_tpl.get_json()["error"]["code"] == "plan_not_writable"
+    hist_exp = client.post(f"{EXEC}/files/export", json={"plan_ref": plan_ref, "snapshot_ref": hist_snap})
+    assert hist_exp.status_code == 200
+
+    # 已有 v2 续占开放原单：HTTP supplement 误补 08:00 与开工相同 → correct 更正为 10:00 正常放行
+    v2_open = _task_detail(client, v2_task_ref, v2_plan_ref)["execution"]["reports"][0]
+    mis_supp = client.post(
+        f"{EXEC}/reports/{v2_open['report_ref']}/supplement",
+        json={
+            "request_key": "wb-w1a-wip-eq-supp-01",
+            "write_token": v2_open["write_context"]["write_token"],
+            "input": {
+                "original_revision_ref": v2_open["revision_ref"],
+                "actual_end": "2026-09-09T08:00:00",
+                "completed_quantity": 4,
+                "reason": "误补同开工时刻",
+            },
+        },
+    )
+    assert mis_supp.status_code == 200, mis_supp.get_json()
+    v2_after_supp = _task_detail(client, v2_task_ref, v2_plan_ref)["execution"]["reports"][0]
+    corr_open = client.post(
+        f"{EXEC}/reports/{v2_open['report_ref']}/correct",
+        json={
+            "request_key": "wb-w1a-wip-eq-corr-01",
+            "write_token": v2_after_supp["write_context"]["write_token"],
+            "input": {
+                "original_revision_ref": v2_after_supp["revision_ref"],
+                "actual_end": "2026-09-09T10:00:00",
+                "reason": "修正误补完工时刻",
+                "declared_operator": "班长",
+            },
+        },
+    )
+    assert corr_open.status_code == 200, corr_open.get_json()
+    assert (
+        _task_detail(client, v2_task_ref, v2_plan_ref)["execution"]["reports"][0]["actual_end"] == "2026-09-09T10:00:00"
+    )
+
+    # v1 阶段下载的有效预配模板可跨版回导至当前正式计划 v2
+    cross_row = {
+        "planned_machine_label": "FM1",
+        "planned_operator_label": "FO1",
+        **reserved_rows[0],
+        "actual_start": "2026-09-09T11:00:00",
+        "actual_end": "2026-09-09T12:00:00",
+        "completed_quantity": 3,
+        "effective_processing_hours": 1.0,
+        "machine_label": "FM2",
+        "operator_label": "FO2",
+        "remark": "v1模板跨版回导v2",
+    }
+    cross_prev = client.post(
+        f"{EXEC}/files/preview",
+        data={"file": (BytesIO(encode_reports([cross_row], summaries=(), metadata=())), "cross-v1-to-v2.xlsx")},
+        content_type="multipart/form-data",
+    )
+    assert cross_prev.status_code == 200, cross_prev.get_json()
+    cp = cross_prev.get_json()["data"]
+    assert cp["can_confirm"] is True, cp
+    cross_conf = client.post(
+        f"{EXEC}/files/confirm",
+        json={
+            "request_key": "wb-w1a-cross-v1-v2-01",
+            "write_token": cp["write_context"]["write_token"],
+            "input": {"preview_ref": cp["preview_ref"]},
+        },
+    )
+    assert cross_conf.status_code == 200, cross_conf.get_json()
+    v2_after = _task_detail(client, v2_task_ref, v2_plan_ref)
+    assert any(r["remark"] == "v1模板跨版回导v2" for r in v2_after["execution"]["reports"])
+
+    # 7) 5000 行上限边界：250 道工序 * 20 行 + 1 条待补原单 = 5001 > 5000 被拒绝
+    with closing(open_test_connection(str(db_path))) as conn:
+        conn.execute("BEGIN")
+        s2 = conn.execute("SELECT * FROM Schedule WHERE version=2 AND op_id=61").fetchone()
+        for seq_idx in range(2, 251):
+            op_id = 1000 + seq_idx
+            conn.execute(
+                "INSERT INTO BatchOperations(id, op_code, batch_id, seq, op_type_id, op_type_name, source, "
+                "machine_id, operator_id, setup_us, unit_us, created_at) "
+                "VALUES (?, ?, 'FB1', ?, 'FT1', '车削', 'internal', 'FM1', 'FO1', 0, 1800000000, ?)",
+                (op_id, f"FB1_{seq_idx:03d}", seq_idx, STAMP),
+            )
+            op_ref_i = conn.execute(
+                "SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key=?", (str(op_id),)
+            ).fetchone()[0]
+            conn.execute(
+                "INSERT INTO Schedule (version, task_ref, op_id, op_code, operation_ref, start_time, end_time, "
+                "start_us, end_us, is_point_event, batch_id, batch_priority, seq, op_type_name, op_type_ref, "
+                "op_type_label, source, setup_us, unit_us, quantity, remaining_quantity, batch_quantity, "
+                "quantity_basis, machine_id, machine_ref, machine_label, operator_id, operator_ref, operator_label, "
+                "retention_reason, basis_kind, created_at) "
+                "VALUES (2, ?, ?, ?, ?, '2026-09-09T08:00:00', '2026-09-09T13:00:00', ?, ?, 0, 'FB1', 'urgent', ?, "
+                "'车削', ?, '车削', 'internal', 0, 1800000000, 10, 10, 10, 'run_admission', "
+                "'FM1', ?, '车床1', 'FO1', ?, '赵工', 'none', 'planned', ?)",
+                (
+                    new_ref(),
+                    op_id,
+                    f"FB1_{seq_idx:03d}",
+                    op_ref_i,
+                    s2["start_us"],
+                    s2["end_us"],
+                    seq_idx,
+                    s2["op_type_ref"],
+                    s2["machine_ref"],
+                    s2["operator_ref"],
+                    STAMP,
+                ),
+            )
+        conn.commit()
+    v2_snap_big = client.post(f"{EXEC}/tasks", json={"plan_ref": v2_plan_ref}).get_json()["meta"]["snapshot_ref"]
+    over_5000 = client.post(
+        f"{EXEC}/files/template",
+        json={"plan_ref": v2_plan_ref, "snapshot_ref": v2_snap_big, "new_rows_per_operation": 20},
+    )
+    assert over_5000.status_code == 422 and over_5000.get_json()["error"]["code"] == "invalid_input"
+
+
+def test_w1a_progress_and_report_concurrent_stale_write_and_idempotent_replay(env: Tuple[Any, Path, str, str]) -> None:
+    """W1A 闭环 4：set_finish_estimate / register_pause / 单条报工写票双页签并发 409 stale_write 防覆盖，
+    以及原 request_key 重放幂等返回原回执。"""
+    client, db_path, plan_ref, task_ref = env
+    install_wall_clock(client.application, lambda: datetime(2026, 9, 10, 12))
+    m1 = _ref(db_path, "machine", "FM1")
+    o1 = _ref(db_path, "operator", "FO1")
+    t0 = _task_detail(client, task_ref, plan_ref)
+    op_ref = t0["operation_ref"]
+
+    # 先开启一条在制报工
+    assert (
+        client.post(
+            f"{EXEC}/tasks/{task_ref}/reports",
+            json={
+                "request_key": "wb-w1a-conc-seed-01",
+                "write_token": t0["execution"]["write_context"]["write_token"],
+                "input": {
+                    "actual_start": "2026-09-09T08:00:00",
+                    "actual_machine_ref": m1,
+                    "actual_operator_ref": o1,
+                    "remark": "在制并发基准",
+                },
+            },
+        ).status_code
+        == 200
+    )
+
+    # 页签 A 与页签 B 同时读取同一初始基线与报工写票
+    tab_a = _task_detail(client, task_ref, plan_ref)
+    tab_b = _task_detail(client, task_ref, plan_ref)
+    tab_a_basis = {
+        "task_ref": tab_a["task_ref"],
+        "execution_state": tab_a["execution"]["execution_state"],
+        "previous_estimated_finish_at": tab_a["execution"]["finish_estimate"],
+    }
+    stale_basis = {
+        "task_ref": tab_b["task_ref"],
+        "execution_state": tab_b["execution"]["execution_state"],
+        "previous_estimated_finish_at": tab_b["execution"]["finish_estimate"],
+    }
+    stale_report_token = tab_b["execution"]["write_context"]["write_token"]
+    assert tab_a_basis == stale_basis and stale_basis["previous_estimated_finish_at"] is None
+
+    # 1) 页签 A 提交预计完工成功，同 request_key 重放幂等返原回执
+    eta_payload = {
+        "request_key": "wb-w1a-conc-eta-a1",
+        "input": {**tab_a_basis, "estimated_finish_at": "2027-01-10T18:00:00", "declared_operator": "班长A"},
+    }
+    eta_first = client.post(f"{EXEC}/operations/{op_ref}/finish-estimate", json=eta_payload)
+    assert eta_first.status_code == 200, eta_first.get_json()
+    eta_replay = client.post(f"{EXEC}/operations/{op_ref}/finish-estimate", json=eta_payload)
+    assert eta_replay.status_code == 200, eta_replay.get_json()
+    assert eta_replay.get_json()["replayed"] is True
+    assert eta_replay.get_json()["receipt_ref"] == eta_first.get_json()["receipt_ref"]
+
+    # 2) 页签 B 持旧基线提交预计完工 / 暂停，以及持旧报工写票提交报工，均被 409 stale_write 拦截
+    stale_eta = client.post(
+        f"{EXEC}/operations/{op_ref}/finish-estimate",
+        json={
+            "request_key": "wb-w1a-conc-eta-b1",
+            "input": {**stale_basis, "estimated_finish_at": "2027-01-10T19:00:00", "declared_operator": "班长B"},
+        },
+    )
+    assert stale_eta.status_code == 409 and stale_eta.get_json()["error"]["code"] == "stale_write"
+
+    stale_pause = client.post(
+        f"{EXEC}/operations/{op_ref}/pause",
+        json={
+            "request_key": "wb-w1a-conc-pause-b1",
+            "input": {**stale_basis, "reason": "旧草稿覆盖新预计", "declared_operator": "班长B"},
+        },
+    )
+    assert stale_pause.status_code == 409 and stale_pause.get_json()["error"]["code"] == "stale_write"
+
+    stale_report = client.post(
+        f"{EXEC}/tasks/{task_ref}/reports",
+        json={
+            "request_key": "wb-w1a-conc-rep-b1",
+            "write_token": stale_report_token,
+            "input": {
+                "actual_start": "2026-09-09T09:00:00",
+                "actual_end": "2026-09-09T10:00:00",
+                "completed_quantity": 2,
+                "effective_processing_hours": 1.0,
+                "actual_machine_ref": m1,
+                "actual_operator_ref": o1,
+                "remark": "旧写票报工",
+            },
+        },
+    )
+    assert stale_report.status_code == 409 and stale_report.get_json()["error"]["code"] == "stale_write"
+
+    # 3) 刷新最新基线提交登记暂停成功，同 request_key 重放返回原暂停回执
+    fresh = _task_detail(client, task_ref, plan_ref)
+    assert fresh["execution"]["finish_estimate"] == "2027-01-10T18:00:00"
+    pause_payload = {
+        "request_key": "wb-w1a-conc-pause-fresh-01",
+        "input": {
+            "task_ref": fresh["task_ref"],
+            "execution_state": fresh["execution"]["execution_state"],
+            "previous_estimated_finish_at": fresh["execution"]["finish_estimate"],
+            "reason": "刷新后登记暂停",
+            "declared_operator": "班长B",
+        },
+    }
+    p_first = client.post(f"{EXEC}/operations/{op_ref}/pause", json=pause_payload)
+    assert p_first.status_code == 200, p_first.get_json()
+    p_replay = client.post(f"{EXEC}/operations/{op_ref}/pause", json=pause_payload)
+    assert p_replay.status_code == 200 and p_replay.get_json()["replayed"] is True
+    assert p_replay.get_json()["receipt_ref"] == p_first.get_json()["receipt_ref"]

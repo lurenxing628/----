@@ -16,6 +16,7 @@ from core.infrastructure.transaction import TransactionManager
 from core.models.duration import HOUR_US
 from core.models.workbench_batch_material import normalize_material_changes
 from core.models.workbench_command import WorkbenchCommandRejected
+from core.models.workbench_trial_catalog import TrialCatalogScope
 from core.services.workbench.batch.facts import BatchFacts
 from core.services.workbench.batch.materials import WorkbenchBatchMaterialService
 from core.services.workbench.batch.scope import BatchFactScope
@@ -24,9 +25,8 @@ from core.services.workbench.facts.system_journal import system_journal_director
 from core.services.workbench.resource.entities import WorkbenchResourceService
 from core.services.workbench.resource.queries import WorkbenchResourceQueryService
 from core.services.workbench.run.worker import WorkbenchRunWorker
-from core.services.workbench.trial.adoption_history import WorkbenchTrialAdoptionHistoryService
+from core.services.workbench.trial.catalog import WorkbenchTrialCatalogService
 from data.repositories.operator_machine_repo import OperatorMachineRepository
-from tests._support.runtime_config_defaults import default_snapshot_values
 from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests._support.sqlite_connection import ensure_schema
 from tests.workbench.wb_catalog_support import publish_official_plan
@@ -47,6 +47,7 @@ from tests.workbench.wb_trial_support import trial_changed as changed
 from tests.workbench.wb_trial_support import trial_connect as connect
 from tests.workbench.wb_trial_support import trial_create as create
 from tests.workbench.wb_trial_support import trial_snapshot as snapshot
+from web.routes.workbench.write_context import issue_write_context
 from web.runtime_host import install_wall_clock
 
 SCHEMA_PATH = Path(__file__).resolve().parents[2] / "schema.sql"
@@ -72,14 +73,9 @@ def _trial_template_db(tmp_path_factory):
             conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES (?,'T1')", (f"M{i}",))
             conn.execute("INSERT INTO Operators(operator_id,name) VALUES (?,?)", (f"O{i}", f"Operator {i}"))
             conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES (?,?)", (f"O{i}", f"M{i}"))
-        for key, value in default_snapshot_values().items():
-            conn.execute(
-                "INSERT OR REPLACE INTO ScheduleConfig(config_key,config_value) VALUES (?,?)", (key, str(value))
-            )
         case: Any = JobCase(conn)
         case.batch("B1")
         case.operation(setup_us=0, unit_us=HOUR_US)
-        case.config(algo_mode="greedy", search_depth_tier="deep", freeze_window_enabled="no")
         conn.commit()
     finally:
         conn.close()
@@ -166,21 +162,46 @@ def test_trial_draft_change_reopen_save_and_discard_lifecycle(case, kind):
 
         after_save = read_draft(other_conn, draft["draft_ref"])
         assert after_save["status"] == "editing" and after_save["write_context"]["write_token"] is not None
+        if kind == "candidate":
+            cat_data, _ = WorkbenchTrialCatalogService(other_conn, context_factory=issue_write_context).catalog(
+                TrialCatalogScope(
+                    "drafts", status="editing", base_kind=None, base_ref=None, page=1, size=20, draft_ref=None
+                ),
+                bind_snapshot=lambda _s, st: st,
+            )
+            cat_item = next(row for row in cat_data["items"] if row["draft_ref"] == draft["draft_ref"])
+            assert cat_item["discard_write_context"]["capabilities"] == {"trial.discard": True}
+            discard_token = cat_item["discard_write_context"]["write_token"]
+        else:
+            discard_token = after_save["write_context"]["write_token"]
 
-        discarded = trial_service(other_conn).discard(
+        discard_out = trial_service(other_conn).discard(
             draft["draft_ref"],
             {"confirm": True},
-            after_save["write_context"]["write_token"],
+            discard_token,
             "suite-trial-discard-" + kind,
-        )["data"]
-        assert discarded["status"] == "discarded"
+        )
+        assert discard_out["data"] == {
+            "draft_ref": draft["draft_ref"],
+            "status": "discarded",
+            "revision": after_save["revision"] + 1,
+            "history_retained": True,
+        }
+        # 同 request_key 幂等重放仍返回相同标量回执
+        replay_discard = trial_service(other_conn).discard(
+            draft["draft_ref"],
+            {"confirm": True},
+            discard_token,
+            "suite-trial-discard-" + kind,
+        )
+        assert replay_discard["replayed"] is True and replay_discard["data"] == discard_out["data"]
         assert read_draft(other_conn, draft["draft_ref"])["write_context"]["write_token"] is None
 
         with pytest.raises(WorkbenchCommandRejected):
             trial_service(other_conn).discard(
                 draft["draft_ref"],
                 {"confirm": True},
-                after_save["write_context"]["write_token"],
+                discard_token,
                 "suite-discard-stale-" + kind,
             )
     finally:
@@ -217,18 +238,32 @@ def test_save_and_adopt_atomic_commit_replay_and_blocker_rejection(case):
     assert replay.get_json()["replayed"] is True
     assert replay.get_json()["data"]["scenario_ref"] == scenario_ref
 
-    # 正式排程、方案、历史条目与采用历史一致
+    # 正式排程、方案、历史条目与单条采用读取一致
     sched = case.conn.execute(
         "SELECT machine_id, operator_id, start_time, end_time FROM Schedule WHERE version=2 AND op_id=?",
         (case.op_id,),
     ).fetchone()
     assert tuple(sched) == ("M2", "O2", "2026-09-09T13:00:00", "2026-09-09T16:00:00")
     assert read_scenario(case.conn, scenario_ref)["tasks"][0]["start"] == "2026-09-09T13:00:00"
-    history, _ = WorkbenchTrialAdoptionHistoryService(case.conn).read(
-        scenario_ref, status="all", page=1, size=20, bind_snapshot=lambda _scope, content: content
-    )
-    assert history["total_adoptions"] == 1
-    assert history["items"][0]["adoption"]["declared_operator"] == SAVE_ADOPT_INPUT["declared_operator"]
+    adopted_resp = client.get(f"/api/workbench/v1/trial/scenarios/{scenario_ref}/adoption")
+    assert adopted_resp.status_code == 200, adopted_resp.get_json()
+    adopted_record = adopted_resp.get_json()["data"]["adoption"]
+    assert adopted_record is not None
+    assert (adopted_record["scenario_ref"], adopted_record["draft_ref"]) == (scenario_ref, moved["draft_ref"])
+    assert adopted_record["current_state"] == "current"
+    assert adopted_record["committed_plan"] == {
+        "plan_ref": committed["data"]["official_plan"]["plan_ref"],
+        "version": 2,
+        "row_count": 1,
+    }
+    assert adopted_record["adoption"]["declared_operator"] == SAVE_ADOPT_INPUT["declared_operator"]
+    assert adopted_record["adoption"]["reason"] == SAVE_ADOPT_INPUT["reason"]
+    assert adopted_record["save_request_key"] == key
+    assert adopted_record["saved_by"]
+
+    missing_resp = client.get(f"/api/workbench/v1/trial/scenarios/{'0' * 48}/adoption")
+    assert missing_resp.status_code == 404
+    assert missing_resp.get_json()["error"]["code"] == "entity_not_found"
 
     # 基于最新 V2 建新草稿拿合法写票，再停用 O2 触发 409 阻断，不得新增方案或版本
     draft_v2 = create(case, {"base": {"plan_ref": case.plan_ref(2)}}, key="suite-sa-v2-create-01")
@@ -249,6 +284,9 @@ def test_save_and_adopt_atomic_commit_replay_and_blocker_rejection(case):
         },
     )
     assert blocked.status_code == 409
+    blocked_err = blocked.get_json()["error"]
+    assert blocked_err["code"] == "scenario_constraint_unproven"
+    assert "operator_missing" in {item["code"] for item in blocked_err["conflicts"]}
     assert snapshot(case.conn) == before_blocked
 
 
@@ -297,6 +335,7 @@ def test_trial_validation_editable_conflict_resource_overlap_and_cascade(case):
 
     draft2 = create(case, {"base": {"plan_ref": case.plan_ref(2)}}, key="suite-cascade-create01")
     t_b1_1 = next(t for t in draft2["tasks"] if t["batch_id"] == "B1" and t["sequence"] == 1)
+    t_b1_2 = next(t for t in draft2["tasks"] if t["batch_id"] == "B1" and t["sequence"] == 2)
     t_b2 = next(t for t in draft2["tasks"] if t["batch_id"] == "B2")
     outcome = trial_service(case.conn).change(
         draft2["draft_ref"],
@@ -313,7 +352,7 @@ def test_trial_validation_editable_conflict_resource_overlap_and_cascade(case):
     assert outcome["ok"] is True
     after_cascade = read_draft(case.conn, draft2["draft_ref"])
     cascaded_2 = next(t for t in after_cascade["tasks"] if t["batch_id"] == "B1" and t["sequence"] == 2)
-    assert cascaded_2["start"] >= "2026-09-09T13:00:00"
+    assert (t_b1_2["start"], cascaded_2["start"]) == ("2026-09-09T11:00:00", "2026-09-09T13:00:00")
     assert next(t for t in after_cascade["tasks"] if t["batch_id"] == "B2")["start"] == t_b2["start"]
     assert len(after_cascade["change_history"]) == 1
     cascade_entry = after_cascade["change_history"][0]
@@ -321,8 +360,18 @@ def test_trial_validation_editable_conflict_resource_overlap_and_cascade(case):
     assert (cascade_entry["after"]["machine_code"], cascade_entry["after"]["operator_code"]) == ("M1", "O1")
     assert len(cascade_entry["cascaded"]) == 1
     cascaded_hist = cascade_entry["cascaded"][0]
-    assert (cascaded_hist["before"]["machine_code"], cascaded_hist["before"]["operator_code"]) == ("M2", "O2")
-    assert (cascaded_hist["after"]["machine_code"], cascaded_hist["after"]["operator_code"]) == ("M2", "O2")
+    assert (
+        cascaded_hist["before"]["start"],
+        cascaded_hist["before"]["end"],
+        cascaded_hist["before"]["machine_code"],
+        cascaded_hist["before"]["operator_code"],
+    ) == ("2026-09-09T11:00:00", "2026-09-09T14:00:00", "M2", "O2")
+    assert (
+        cascaded_hist["after"]["start"],
+        cascaded_hist["after"]["end"],
+        cascaded_hist["after"]["machine_code"],
+        cascaded_hist["after"]["operator_code"],
+    ) == ("2026-09-09T13:00:00", "2026-09-09T16:00:00", "M2", "O2")
 
     # 制造资源重叠（把 B2 拖到 M1/O1 10:00 与 B1 seq1 重叠）
     overlapped = trial_service(case.conn).change(
@@ -420,6 +469,38 @@ def test_trial_multi_scenario_and_stage_material_deferral(case):
     )
     assert adopted["result"] == "committed"
 
+    # 同草稿保存的两份方案隔离：未采用的 s1 返回 {"adoption": None}，已采用的 s2 返回详情，换版后转为 historical
+    client = adoption_api(case)
+    s1_resp = client.get(f"/api/workbench/v1/trial/scenarios/{s1['scenario_ref']}/adoption")
+    assert s1_resp.status_code == 200 and s1_resp.get_json()["data"] == {"adoption": None}
+
+    s2_resp = client.get(f"/api/workbench/v1/trial/scenarios/{s2['scenario_ref']}/adoption")
+    assert s2_resp.status_code == 200, s2_resp.get_json()
+    s2_record = s2_resp.get_json()["data"]["adoption"]
+    assert s2_record["current_state"] == "current"
+    assert s2_record["committed_plan"]["plan_ref"] == adopted["data"]["official_plan"]["plan_ref"]
+    assert s2_record["saved_by"] == "trial-local-user"
+    assert s2_record["save_request_key"] == "suite-trial-ms-0002"
+
+    next_version = adopted["data"]["official_plan"]["version"] + 1
+    publish_official_plan(
+        case.conn,
+        next_version,
+        [
+            {
+                "op_id": case.op_id,
+                "machine_id": "M2",
+                "operator_id": "O2",
+                "start_time": "2026-09-09T13:00:00",
+                "end_time": "2026-09-09T16:00:00",
+            }
+        ],
+    )
+    case.conn.commit()
+    s2_hist = client.get(f"/api/workbench/v1/trial/scenarios/{s2['scenario_ref']}/adoption")
+    assert s2_hist.status_code == 200
+    assert s2_hist.get_json()["data"]["adoption"]["current_state"] == "historical"
+
 
 def test_trial_respects_paused_execution_segment_constraint(case):
     case.conn.execute("UPDATE Batches SET quantity=10 WHERE batch_id='B1'")
@@ -443,14 +524,186 @@ def test_trial_respects_paused_execution_segment_constraint(case):
     )
     p1 = WorkbenchExecutionProgressService(case.conn, clock=lambda: datetime(2026, 9, 9, 9, 0)).register_pause(
         _op_ref(case.conn, case.op_id),
-        {"reason": "让急单", "declared_operator": "调度员"},
+        {
+            "task_ref": case.task(1, case.op_id),
+            "execution_state": "partial",
+            "previous_estimated_finish_at": None,
+            "reason": "让急单",
+            "declared_operator": "调度员",
+        },
         request_key="suite-trial-pause-001",
     )
     assert p1["result"] == "committed"
 
     draft = create(case, v1_intent, key="suite-trial-pause-dr1")
     task = draft["tasks"][0]
-    assert task["edit_context"]["pause_constraint"] is not None
+    pause_constraint = task["edit_context"]["pause_constraint"]
+    assert pause_constraint is not None and pause_constraint["slot_quantity"] == 5
+    trial = trial_service(case.conn)
+    moved = trial.change(
+        draft["draft_ref"],
+        {
+            "task_ref": task["task_ref"],
+            "start": "2026-09-09T09:00:00",
+            "machine_ref": task["machine_ref"],
+            "operator_ref": task["operator_ref"],
+            "cascade_downstream": False,
+        },
+        draft["write_context"]["write_token"],
+        "suite-trial-pause-move1",
+    )
+    assert moved["ok"] is True
+    draft = read_draft(case.conn, draft["draft_ref"])
+    task = draft["tasks"][0]
+    assert (task["start"], task["end"]) == ("2026-09-09T09:00:00", "2026-09-09T11:00:00")
+    op_ref = _op_ref(case.conn, case.op_id)
+    m1_ref, o1_ref = case.ref("machine", "M1"), case.ref("operator", "O1")
+    assert task["occupancy"] == [
+        {
+            "start": "2026-09-09T08:00:00",
+            "end": "2026-09-09T09:00:00",
+            "machine_ref": m1_ref,
+            "operator_ref": o1_ref,
+            "role": "actual",
+        },
+        {
+            "start": "2026-09-09T09:00:00",
+            "end": "2026-09-09T11:00:00",
+            "machine_ref": m1_ref,
+            "operator_ref": o1_ref,
+            "role": "planned",
+        },
+    ]
+    assert task["original"]["occupancy"] == [
+        {
+            "start": task["original"]["start"],
+            "end": task["original"]["end"],
+            "machine_ref": task["original"]["machine_ref"],
+            "operator_ref": task["original"]["operator_ref"],
+            "role": "planned",
+        }
+    ]
+    # 保存为方案并重开：归档落盘 admitted_paused_refs，公开视图剥离内部键且双侧分段角色保真
+    saved = written_scenario(
+        trial,
+        trial.save(
+            draft["draft_ref"],
+            {"name": "暂停余段保存方案"},
+            draft["write_context"]["write_token"],
+            "suite-trial-pause-save1",
+        ),
+    )
+    assert "admitted_paused_refs" not in saved
+    loaded = trial.load_scenario(header=trial.require_scenario_scalar_header(saved["scenario_ref"])).scenario
+    assert loaded.saved["admitted_paused_refs"] == [op_ref]
+    assert saved["tasks"][0]["occupancy"] == task["occupancy"]
+    assert saved["tasks"][0]["original"]["occupancy"] == task["original"]["occupancy"]
+
+
+def test_trial_paused_zero_remaining_blocks_all_entries_and_stays_wip_unproven(case):
+    from core.services.scheduler.execution.execution_ledger_guard import PAUSED_ZERO_REMAINING_MESSAGE
+    from core.services.workbench.trial.constraints import build_archived_trial_intervals
+    from core.services.workbench.trial.scenario_view import saved_effective_members, saved_scenario_execution
+
+    case.conn.execute("UPDATE Batches SET quantity=10 WHERE batch_id='B1'")
+    case.conn.execute("UPDATE BatchOperations SET setup_us=0, unit_us=1440000000 WHERE id=?", (case.op_id,))
+    case.conn.commit()
+    v1_intent = _adopt_official_v1(case)
+    op_ref = _op_ref(case.conn, case.op_id)
+    rep = case.command(
+        "create",
+        case.task(1, case.op_id),
+        {
+            "actual_start": "2026-09-09T08:00:00",
+            "completed_quantity": 5,
+            "effective_processing_hours": 1.0,
+            "actual_machine_ref": case.ref("machine", "M1"),
+            "actual_operator_ref": case.ref("operator", "O1"),
+        },
+    )["data"]["rows"][0]
+    assert (
+        WorkbenchExecutionProgressService(case.conn, clock=lambda: datetime(2026, 9, 9, 9, 0)).register_pause(
+            op_ref,
+            {
+                "task_ref": case.task(1, case.op_id),
+                "execution_state": "partial",
+                "previous_estimated_finish_at": None,
+                "reason": "让急单后核清满件",
+                "declared_operator": "调度员",
+            },
+            request_key="suite-trial-pause-zero-01",
+        )["result"]
+        == "committed"
+    )
+    assert (
+        case.command(
+            "correct",
+            rep["report_ref"],
+            {"original_revision_ref": rep["revision_ref"], "completed_quantity": 10, "reason": "核清满件未补完工时刻"},
+        )["result"]
+        == "committed"
+    )
+
+    def _assert_zero_rem_blocked(view, *, adopt_preview: bool = False):
+        if adopt_preview:
+            assert view["validation"]["can_adopt"] is False
+        else:
+            assert view["validation"]["constraints_status"] == "blocked"
+        issues = [
+            item
+            for item in view["validation"]["issues"]
+            if item["code"] == "execution_review_required" and PAUSED_ZERO_REMAINING_MESSAGE in item["message"]
+        ]
+        assert issues, view["validation"]["issues"]
+
+    draft = create(case, v1_intent, key="suite-trial-pause-zero-dr1")
+    _assert_zero_rem_blocked(draft)
+    reopened = read_draft(case.conn, draft["draft_ref"])
+    _assert_zero_rem_blocked(reopened)
+    trial = trial_service(case.conn)
+    saved = written_scenario(
+        trial,
+        trial.save(
+            reopened["draft_ref"],
+            {"name": "暂停零余量方案"},
+            reopened["write_context"]["write_token"],
+            "suite-trial-pause-zero-save1",
+        ),
+    )
+    _assert_zero_rem_blocked(saved)
+    loaded = trial.load_scenario(header=trial.require_scenario_scalar_header(saved["scenario_ref"])).scenario
+    _, active_refs, _ = saved_effective_members(loaded.saved, loaded.rows, loaded.origin)
+    archived_intervals = build_archived_trial_intervals(
+        loaded.rows,
+        loaded.origin,
+        saved=loaded.saved,
+        execution=saved_scenario_execution(loaded.saved, loaded.rows),
+        active_refs=active_refs,
+    )
+    archived_current = archived_intervals.rows[op_ref].current
+    assert loaded.saved["admitted_paused_refs"] == []
+    assert archived_current.role == "wip_unproven"
+    assert archived_current.segments == ()
+    assert saved["tasks"][0]["occupancy"] == [
+        {
+            "start": "2026-09-09T08:00:00",
+            "end": "2026-09-09T09:00:00",
+            "machine_ref": case.ref("machine", "M1"),
+            "operator_ref": case.ref("operator", "O1"),
+            "role": "actual",
+        }
+    ]
+    assert saved["tasks"][0]["original"]["occupancy"] == [
+        {
+            "start": saved["tasks"][0]["original"]["start"],
+            "end": saved["tasks"][0]["original"]["end"],
+            "machine_ref": saved["tasks"][0]["original"]["machine_ref"],
+            "operator_ref": saved["tasks"][0]["original"]["operator_ref"],
+            "role": "planned",
+        }
+    ]
+    preview = trial_adoption_service(case.conn).preview(saved["scenario_ref"])
+    _assert_zero_rem_blocked(preview, adopt_preview=True)
 
 
 def _delete_resource(conn, kind: str, ref: str, code: str) -> None:
@@ -537,3 +790,82 @@ def test_trial_change_history_preserves_deleted_intermediate_resource_codes(case
             second["after"]["operator_ref"],
             second["after"]["operator_code"],
         ) == (m2_ref, "M2", o2_ref, "O2")
+
+
+def test_trial_closeout_closure_reports_added_op_wip_blocker_and_catalog_scalar_discard(case):
+    # 1. 建稿后同批新增第 2 道并发布 v2，仅第 2 道开工且预计完工已过，重读旧稿必须产出执行锚诊断
+    draft = create(case, official(case), key="suite-c2-create-01")
+    detail_token = draft["write_context"]["write_token"]
+    op2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
+    publish_official_plan(
+        case.conn,
+        2,
+        [
+            {
+                "op_id": case.op_id,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T08:00:00",
+                "end_time": "2026-09-09T11:00:00",
+            },
+            {
+                "op_id": op2,
+                "machine_id": "M2",
+                "operator_id": "O2",
+                "start_time": "2026-09-09T11:00:00",
+                "end_time": "2026-09-09T14:00:00",
+            },
+        ],
+    )
+    case.conn.commit()
+    assert (
+        case.command(
+            "create",
+            case.task(2, op2),
+            {
+                "actual_start": "2026-09-09T11:00:00",
+                "actual_machine_ref": case.ref("machine", "M2"),
+                "actual_operator_ref": case.ref("operator", "O2"),
+            },
+        )["result"]
+        == "committed"
+    )
+    reopened = read_draft(case.conn, draft["draft_ref"])
+    assert reopened["validation"]["constraints_status"] == "blocked"
+    assert any(i["code"] == "wip_eta_expired" and i.get("batch_id") == "B1" for i in reopened["validation"]["issues"])
+
+    # 2. 目录仅对编辑中草稿签发专用于放弃的三键写票，且不可用于保存
+    cat_svc = WorkbenchTrialCatalogService(case.conn, context_factory=issue_write_context)
+    cat_data, _ = cat_svc.catalog(
+        TrialCatalogScope("drafts", status="editing", base_kind=None, base_ref=None, page=1, size=20, draft_ref=None),
+        bind_snapshot=lambda _s, st: st,
+    )
+    item = next(row for row in cat_data["items"] if row["draft_ref"] == draft["draft_ref"])
+    assert item["revision"] == draft["revision"]
+    discard_token = item["discard_write_context"]["write_token"]
+    assert item["discard_write_context"]["capabilities"] == {"trial.discard": True}
+
+    with pytest.raises(WorkbenchCommandRejected):
+        trial_service(case.conn).save(draft["draft_ref"], {"name": "不应成功"}, discard_token, "suite-d-save-reject-01")
+
+    # 3. 换版前旧详情票跨版保存被 409 stale_write 拒绝，但同一张旧详情票的三键头核对允许直接放弃
+    with pytest.raises(WorkbenchCommandRejected) as stale:
+        trial_service(case.conn).save(draft["draft_ref"], {"name": "跨版旧票"}, detail_token, "suite-d-save-stale-01")
+    assert stale.value.status == 409 and stale.value.code == "stale_write"
+
+    discarded = trial_service(case.conn).discard(
+        draft["draft_ref"], {"confirm": True}, detail_token, "suite-d-detail-discard-01"
+    )
+    assert discarded["result"] == "committed" and discarded["replayed"] is False
+    assert discarded["data"] == {
+        "draft_ref": draft["draft_ref"],
+        "status": "discarded",
+        "revision": draft["revision"] + 1,
+        "history_retained": True,
+    }
+    cat_after, _ = cat_svc.catalog(
+        TrialCatalogScope("drafts", status="all", base_kind=None, base_ref=None, page=1, size=20, draft_ref=None),
+        bind_snapshot=lambda _s, st: st,
+    )
+    after_item = next(row for row in cat_after["items"] if row["draft_ref"] == draft["draft_ref"])
+    assert after_item["status"] == "discarded" and "discard_write_context" not in after_item

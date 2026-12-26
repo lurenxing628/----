@@ -229,13 +229,10 @@ class _DraftCheck:
                     self.operators.add(work.operator_id)
                 self.parts.append(("dur", len(self.dur), ref))
                 self.dur.append((work, start_us, end_us))
-        batch = row["original"]["batch"]
-        if self.settings["ready_check"] and batch["ready_date"]:
-            ready = self.validator.batch_ready_dates[batch["batch_id"]]
-            if ready.start_at is None:
-                self.parts.append(issue("calendar_unproven", UNPROVEN_WORK, ref))
-            else:
-                self._bound(start_us, ready.start_at, issue("before_ready_date", "安排早于原批次可开工日期。", ref))
+        if self.settings["ready_check"]:
+            ready_at = self.validator.batch_ready_dates[row["original"]["batch"]["batch_id"]]
+            if ready_at is not None:
+                self._bound(start_us, ready_at, issue("before_ready_date", "安排早于原批次可开工日期。", ref))
         if edited is None:
             paused = self.validator.paused_remainders.get(row["operation_ref"])
             if paused is not None:

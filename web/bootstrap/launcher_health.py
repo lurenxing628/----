@@ -5,7 +5,8 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
-from .launcher_network import urlopen_local
+from web.local_http import urlopen_local
+
 from .launcher_observability import launcher_log_warning
 
 

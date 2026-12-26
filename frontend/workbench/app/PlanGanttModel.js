@@ -582,7 +582,7 @@ function visibleRows(rows, start, end) {
     high = rows.length;
   while (low < high) {
     const mid = (low + high) >> 1;
-    if (rows[mid].top + rows[mid].height < start) low = mid + 1;
+    if (rows[mid].top + rows[mid].height <= start) low = mid + 1;
     else high = mid;
   }
   const result = [];

@@ -11,7 +11,7 @@ from typing import AbstractSet, Any, Dict, Sized
 
 from core.models.enums import OBJECTIVE_SCOPE_VALUES
 from core.models.objective import OBJECTIVE_SPECS
-from core.models.schedule_config_runtime_fields import get_field_spec
+from core.models.schedule_config_runtime_snapshot import get_field_spec
 from core.models.workbench_run_artifact import BUSINESS_FIELDS, ORIGIN_FIELDS
 from core.shared.strict_parse import is_exact_positive_int, is_stored_number
 

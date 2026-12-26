@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"go/ast"
 	"go/constant"
 	"go/token"
@@ -207,33 +208,136 @@ func (ps *pass) markFieldRead(field *types.Var) {
 	}
 }
 
-// checkEnumSwitches 核对核心包里以封闭具名整数枚举为标签的 switch：每个核心包声明单元在它的每个层 1 实例下（没有实例的泛型
-// 声明按约束投影）按标签求值后的类型判定，每个 case 都是编译期常量，且按值覆盖该枚举在声明作用域（包级或函数内）里的全部常量
-// （T5，有 default 也不豁免）；不留空操作或只返回零值的 default（T4）。
+// checkEnumSwitches 核对运行时包（含 internal/* 与 cmd/aps-solver）里封闭具名整数枚举的 switch：
+// ① 带标签 switch 按标签求值后的类型判定，每个 case 都是编译期常量，且按值覆盖该枚举在声明作用域（包级或函数内）里的全部常量
+// （T5，有 default 也不豁免）；② 无标签 switch 仅当全部非 default 分支均为同一标识符或字段选择链与同一封闭枚举常量的 == 比较
+// （含括号与 ||）时按常量的值核穷举，多主体或混合条件整条跳过；两类均不留空操作或只返回零值的 default（T4）。
 func (ps *pass) checkEnumSwitches() {
 	for _, u := range ps.units {
-		if !isInternal(u.pkg.rel) {
-			continue
-		}
 		info := u.pkg.info
 		for _, e := range ps.envs(u) {
 			ps.walk(u, func(n ast.Node, _ []ast.Node) bool {
 				sw, ok := n.(*ast.SwitchStmt)
-				if !ok || sw.Tag == nil {
+				if !ok {
 					return true
 				}
-				named, consts := enumConsts(e.eval(sw.Tag))
-				if len(consts) == 0 {
+				if sw.Tag != nil {
+					named, consts := enumConsts(e.eval(sw.Tag))
+					if len(consts) == 0 {
+						return true
+					}
+					ps.checkEnumSwitch(info, sw, named, consts, nil)
 					return true
 				}
-				ps.checkEnumSwitch(info, sw, named, consts)
+				if named, consts, exprs, ok := ps.taglessEnumSwitch(info, e, sw); ok {
+					ps.checkEnumSwitch(info, sw, named, consts, exprs)
+				}
 				return true
 			})
 		}
 	}
 }
 
-func (ps *pass) checkEnumSwitch(info *types.Info, sw *ast.SwitchStmt, named *types.Named, consts []*types.Const) {
+func (ps *pass) taglessEnumSwitch(info *types.Info, e *env, sw *ast.SwitchStmt) (*types.Named, []*types.Const, []ast.Expr, bool) {
+	var exprs []ast.Expr
+	var subject string
+	var enumNamed *types.Named
+	var enumList []*types.Const
+	for _, stmt := range sw.Body.List {
+		clause := stmt.(*ast.CaseClause)
+		if clause.List == nil {
+			continue
+		}
+		var terms []*ast.BinaryExpr
+		for _, item := range clause.List {
+			if !collectOrEqualityTerms(item, &terms) {
+				return nil, nil, nil, false
+			}
+		}
+		for _, eq := range terms {
+			xConst := info.Types[eq.X].Value != nil
+			yConst := info.Types[eq.Y].Value != nil
+			if xConst == yConst {
+				return nil, nil, nil, false
+			}
+			subj, val := eq.X, eq.Y
+			if xConst {
+				subj, val = eq.Y, eq.X
+			}
+			key, ok := enumSubjectKey(info, subj)
+			if !ok {
+				return nil, nil, nil, false
+			}
+			named, consts := enumConsts(e.eval(subj))
+			if len(consts) == 0 {
+				return nil, nil, nil, false
+			}
+			if subject == "" {
+				subject, enumNamed, enumList = key, named, consts
+			} else if key != subject || !types.Identical(named, enumNamed) {
+				return nil, nil, nil, false
+			}
+			exprs = append(exprs, val)
+		}
+	}
+	if len(exprs) == 0 {
+		return nil, nil, nil, false
+	}
+	return enumNamed, enumList, exprs, true
+}
+
+func collectOrEqualityTerms(expr ast.Expr, out *[]*ast.BinaryExpr) bool {
+	be, ok := ast.Unparen(expr).(*ast.BinaryExpr)
+	if !ok {
+		return false
+	}
+	switch be.Op {
+	case token.LOR:
+		return collectOrEqualityTerms(be.X, out) && collectOrEqualityTerms(be.Y, out)
+	case token.EQL:
+		*out = append(*out, be)
+		return true
+	default:
+		return false
+	}
+}
+
+func enumSubjectKey(info *types.Info, expr ast.Expr) (string, bool) {
+	switch x := ast.Unparen(expr).(type) {
+	case *ast.Ident:
+		obj, ok := info.Uses[x].(*types.Var)
+		if !ok || obj == nil {
+			return "", false
+		}
+		return fmt.Sprintf("var:%p", obj), true
+	case *ast.SelectorExpr:
+		if sel := info.Selections[x]; sel != nil {
+			if sel.Kind() != types.FieldVal {
+				return "", false
+			}
+			base, ok := enumSubjectKey(info, x.X)
+			if !ok {
+				return "", false
+			}
+			return base + "." + x.Sel.Name, true
+		}
+		pkgIdent, ok := ast.Unparen(x.X).(*ast.Ident)
+		if !ok {
+			return "", false
+		}
+		if _, isPkg := info.Uses[pkgIdent].(*types.PkgName); !isPkg {
+			return "", false
+		}
+		obj, ok := info.Uses[x.Sel].(*types.Var)
+		if !ok || obj == nil {
+			return "", false
+		}
+		return fmt.Sprintf("var:%p", obj), true
+	}
+	return "", false
+}
+
+func (ps *pass) checkEnumSwitch(info *types.Info, sw *ast.SwitchStmt, named *types.Named, consts []*types.Const, taglessValues []ast.Expr) {
 	enum, constPrefix := ps.enumLabel(named)
 	covered := map[string]bool{}
 	for _, stmt := range sw.Body.List {
@@ -243,6 +347,9 @@ func (ps *pass) checkEnumSwitch(info *types.Info, sw *ast.SwitchStmt, named *typ
 				"对具名整数枚举 "+enum+" 的 switch 带空操作或只返回零值的 default 分支",
 				"穷举全部枚举值；值来自外部输入就在准入处一次拒绝并返回具名拒绝码",
 				"禁止保留静默 default，也禁止把它改写成返回零值的 helper"))
+		}
+		if taglessValues != nil {
+			continue
 		}
 		for _, e := range clause.List {
 			if v := info.Types[e].Value; v != nil {
@@ -254,6 +361,9 @@ func (ps *pass) checkEnumSwitch(info *types.Info, sw *ast.SwitchStmt, named *typ
 				"case 只写 "+enum+" 的具名常量；运行时才知道的值先在准入处翻译成该枚举，再按常量分派",
 				"禁止用变量、字段或函数调用当 case 绕过穷举核对"))
 		}
+	}
+	for _, e := range taglessValues {
+		covered[info.Types[e].Value.ExactString()] = true
 	}
 	var missing []string
 	for _, c := range consts {

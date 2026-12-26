@@ -104,7 +104,7 @@ func checkModule(dir, goBin string, mutate bool, log io.Writer) ([]diag, error) 
 	all = append(all, linkDiags...)
 	fmt.Fprintln(log, linkSummary)
 
-	canaryDiags, err := runCanary(dir, goBin, mod.goVersion)
+	canaryDiags, err := runCanaryFiles(canaryFiles, goBin, mod.goVersion)
 	if err != nil {
 		return nil, err
 	}

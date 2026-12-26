@@ -1,7 +1,7 @@
-import React from './shared/runtime/react.js';
-import { Button, CommandAction, Modal, ErrorBox, Field } from './ResourceControls.jsx';
-import WorkbenchTerms from './WorkbenchTerms.js';
+import { Button, CommandAction, ErrorBox, Field, Modal, useFormErrorReveal } from './ResourceControls.jsx';
 import RunAdoptionAPI from './RunAdoptionAPI.js';
+import React from './shared/runtime/react.js';
+import WorkbenchTerms from './WorkbenchTerms.js';
 
 function Scope({ value, candidateDisplay }) {
   return (
@@ -122,6 +122,9 @@ function Dialog({
   const valid = preview && preview.validation.can_adopt === true;
   const canConfirm = canStart && valid;
   const editLocked = busy || unconfirmed || externalLocked;
+  const bodyRef = React.useRef(null);
+  const feedbackRef = React.useRef(null);
+  useFormErrorReveal({ error, scopeRef: bodyRef, feedbackRef });
   return (
     <Modal
       title={result ? '正式采用结果' : '确认正式采用'}
@@ -159,9 +162,9 @@ function Dialog({
         </>
       }
     >
-      <div className="modal-body ra-body">
+      <div ref={bodyRef} className="modal-body ra-body">
         {/* 采用原因与经办人就地认领后端 422 的字段错误，总错误框不再重复这两项。 */}
-        <ErrorBox error={error} excludePaths={RunAdoptionAPI.INPUT_FIELDS} />
+        <ErrorBox ref={feedbackRef} error={error} excludePaths={RunAdoptionAPI.INPUT_FIELDS} />
         {result && (
           <div className="ra-result" role="status">
             已确认：本次生成第 {result.data.official_plan.version} 版正式计划，共 {result.data.row_count} 道工序。

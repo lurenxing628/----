@@ -14,6 +14,7 @@ from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_run_adoption import CandidateAdoptionBlocked, adoption_business_rejection
 from core.models.workbench_run_compute import CandidateRunInputError
 from core.models.workbench_trial_adoption import TrialAdoptionBlocked, TrialAdoptionEvidence
+from core.services.workbench.command_prefetch import DomainRevisionStamp
 from core.services.workbench.facts.candidate_projection import baseline_capture
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
 from core.services.workbench.facts.trial_policy import admitted_draft_scalars
@@ -177,9 +178,11 @@ def validate_trial_adoption_preview(conn, scenario_ref, *, clock: Callable[[], d
         )
 
 
-def validate_trial_adoption(conn, scenario_ref, *, clock: Callable[[], datetime]) -> Tuple[TrialAdoptionEvidence, Any]:
-    """The checked adoption evidence of a saved scenario and the ``write_stamp`` of the read transaction its facts were
-    read in. Its save-time resources are read only once every gate passed, at that same stamp
+def validate_trial_adoption(
+    conn, scenario_ref, *, clock: Callable[[], datetime]
+) -> Tuple[TrialAdoptionEvidence, DomainRevisionStamp]:
+    """The checked adoption evidence of a saved scenario and the domain revision stamp of the read transaction its
+    facts were read in. Its save-time resources are read only once every gate passed, at that same stamp
     (``LivePreflightFacts.read_at_stamp``)."""
     with adoption_error_boundary():
         with candidate_read_snapshot(conn):

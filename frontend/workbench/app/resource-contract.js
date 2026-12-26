@@ -11,6 +11,12 @@ import {
   reconcileNotice,
 } from './shared/contract/kit.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
+import {
+  DEFAULT_SHIFT_PROFILE_LABEL,
+  EMPTY_FIELD_LABEL,
+  EMPTY_RELATION_LABEL,
+  INACTIVE_REASON_LABELS,
+} from './shared/generated/workbench-terms.generated.js';
 
 const nodes = {
   process: { kind: 'part', label: '工艺', icon: 'database', chain: 'input', unit: '项' },
@@ -182,10 +188,6 @@ function fieldLabels(kind, category) {
   if (kind === 'machine') labels.category = '设备分类（只读）';
   return labels;
 }
-// 基础资料关系列、默认班次与表单空值文案（与后端 core/models/workbench_terms.py 同字）。
-const EMPTY_RELATION_LABEL = '未选';
-const DEFAULT_SHIFT_PROFILE_LABEL = '跟随全局工作日历';
-const EMPTY_FIELD_LABEL = '未填写';
 // 词表里的三项取值受库表 CHECK 约束（OpTypes.category、WorkbenchOpTypePolicies.default_merge_mode、人员与供应商资料的
 // inactive_reason），导入预览的提议值也先过同一套资料准入，词表外的码进不来；其余项是数字或自由文本，照原值显示。
 function fieldValue(kind, key, value) {
@@ -193,7 +195,7 @@ function fieldValue(kind, key, value) {
   const values = {
     category: WorkbenchTerms.op_type_categories,
     default_merge_mode: WorkbenchTerms.merge_modes,
-    inactive_reason: { disabled: '停用', leave: '请假', pending_review: '待复核' },
+    inactive_reason: INACTIVE_REASON_LABELS,
   };
   if (key === 'status') return statusLabel(kind, value);
   if (key === 'category' && kind !== 'op_type') return String(value);

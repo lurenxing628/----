@@ -1,12 +1,12 @@
-import React from './shared/runtime/react.js';
-import { Pager, Button, CommandAction, Modal } from './ResourceControls.jsx';
-import A from './RunJobAPI.js';
-import WorkbenchTerms from './WorkbenchTerms.js';
-import RunPresentation from './RunPresentation.js';
+import { Reasons } from './PreflightControls.jsx';
+import { Button, CommandAction, Modal, Pager, useFormErrorReveal } from './ResourceControls.jsx';
 import RunGenerationContract from './RunGenerationContract.js';
+import A from './RunJobAPI.js';
+import RunPresentation from './RunPresentation.js';
+import React from './shared/runtime/react.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import { WorkbenchError } from './WorkbenchReferences.jsx';
-import { Reasons } from './PreflightControls.jsx';
+import WorkbenchTerms from './WorkbenchTerms.js';
 
 function Progress({ run }) {
   const [now, setNow] = React.useState(Date.now);
@@ -254,6 +254,9 @@ function Confirmation({
   const currentPage = Math.min(page, pages);
   const labels = new Map(batches.map((row) => [row.batch_ref, row])),
     warnings = preview ? preview.warnings : preflight.warnings;
+  const bodyRef = React.useRef(null),
+    feedbackRef = React.useRef(null);
+  useFormErrorReveal({ error, scopeRef: bodyRef, feedbackRef });
   return (
     <Modal
       title="确认本次候选排产"
@@ -279,7 +282,7 @@ function Confirmation({
         </>
       }
     >
-      <div className="modal-body run-job-panel rj-confirm">
+      <div ref={bodyRef} className="modal-body run-job-panel rj-confirm">
         <Scope preview={preflight} effective={effective} operationCount={operationCount} />
         <DepthTier
           value={preflight.run_options.search_depth_tier}
@@ -296,7 +299,7 @@ function Confirmation({
           {preflight.run_options.algo_mode === 'greedy' && '快速计算可能得到一份方案。'}
         </p>
         {busy && !submitting && <p role="status">正在按本次搜索深度重新检查并核对排产条件。</p>}
-        <WorkbenchError error={error} />
+        <WorkbenchError ref={feedbackRef} error={error} />
         <p className="rj-muted">计算完成后可比较候选方案，再选择是否采用为正式计划。</p>
         <h3>本次排产批次</h3>
         <ol className="rj-confirm-batches" start={(currentPage - 1) * 20 + 1}>

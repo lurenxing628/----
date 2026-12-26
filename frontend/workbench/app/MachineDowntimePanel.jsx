@@ -1,17 +1,17 @@
+import { Button, CommandAction, ErrorBox, Field, Modal, useFormErrorReveal } from './ResourceControls.jsx';
+import { Feedback } from './ResourceForms.jsx';
+import APSResourceAPI from './resource-api.js';
+import { failure, reconcileDraft, reconcileNotice, sameLocalTimeText, sameTrimText } from './shared/contract/kit.js';
 import React from './shared/runtime/react.js';
 import S from './shared/session/command-session.js';
-import APSResourceAPI from './resource-api.js';
-import { Button, CommandAction, Modal, Field, ErrorBox } from './ResourceControls.jsx';
-import WorkbenchGuards from './WorkbenchGuards.js';
-import WorkbenchFormat from './WorkbenchFormat.js';
-import WorkbenchDatePickerModel from './WorkbenchDatePickerModel.js';
-import { Feedback } from './ResourceForms.jsx';
 import { useGuardedRun } from './shared/session/preview-session.js';
+import { isEntityNotFound, useSubjectLifecycle } from './shared/session/subject-lifecycle.js';
 import { useWriteBasis } from './shared/session/write-basis.js';
 import { useWriteSettlement } from './shared/session/write-settlement.js';
 import { SavedResult } from './shared/ui/SavedResult.jsx';
-import { isEntityNotFound, useSubjectLifecycle } from './shared/session/subject-lifecycle.js';
-import { failure, sameLocalTimeText, sameTrimText, reconcileDraft, reconcileNotice } from './shared/contract/kit.js';
+import WorkbenchDatePickerModel from './WorkbenchDatePickerModel.js';
+import WorkbenchFormat from './WorkbenchFormat.js';
+import WorkbenchGuards from './WorkbenchGuards.js';
 
 const blank = () => ({ start_time: '', end_time: '', reason_code: 'maintenance', reason_detail: '' });
 function toDraft(row) {
@@ -48,7 +48,12 @@ function MachineDowntimePanel({ entity, onClose, onCommitted }) {
     [original, setOriginal] = React.useState(blank),
     [error, setError] = React.useState(null);
   const [confirmCancel, setConfirmCancel] = React.useState(false);
+  const formRef = React.useRef(null),
+    errorRef = React.useRef(null),
+    feedbackRef = React.useRef(null);
   const ownerId = 'machine-downtime-' + React.useId();
+  useFormErrorReveal({ error, scopeRef: formRef, feedbackRef: errorRef });
+  useFormErrorReveal({ error: command.error, scopeRef: formRef, feedbackRef });
   const reread = useGuardedRun({ intent: command, guardOwner: ownerId, getSubject: () => entity.ref });
   // 开窗首读与手动重读是同一串读取：后开始的一次让先开始的作废。
   const autoSeq = React.useRef(0),
@@ -221,24 +226,19 @@ function MachineDowntimePanel({ entity, onClose, onCommitted }) {
       return;
     }
     const freshDraft = toDraft(freshRow);
-    if (confirmCancel) {
-      const remoteEdited = !sameDowntimeDraft(freshDraft, original);
-      setSelection(freshRow);
-      setOriginal(freshDraft);
-      setDraft(freshDraft);
-      if (remoteEdited) {
-        setConfirmCancel(false);
-        setError(failure('该停机计划在最新记录中已有改动，已取消撤销确认，请核对后再操作。'));
-      } else {
-        setError(null);
-      }
-      return;
-    }
+    const remoteEdited = !sameDowntimeDraft(freshDraft, original);
     const merged = reconcileDraft(draft, original, freshDraft, downtimeSpecs);
     const notice = reconcileNotice(merged);
     setSelection(freshRow);
     setOriginal(freshDraft);
     setDraft(merged.draft);
+    if (confirmCancel && remoteEdited) {
+      setConfirmCancel(false);
+      setError(
+        failure('该停机计划在最新记录中已有改动，已退出取消确认，请核对后再操作。' + (notice ? ' ' + notice : '')),
+      );
+      return;
+    }
     setError(notice ? failure(notice) : null);
   }
   const saveReason = lifecycle.retired
@@ -286,7 +286,7 @@ function MachineDowntimePanel({ entity, onClose, onCommitted }) {
         </>
       }
     >
-      <form id={form} className="modal-b form scroll" onSubmit={save}>
+      <form id={form} ref={formRef} className="modal-b form scroll" onSubmit={save}>
         <p>停机计划按起止时间限制排产。设备改为可用后，已有有效停机计划仍然生效；取消计划会保留原记录。</p>
         <ErrorBox error={autoRead.error} />
         {autoRead.loading && <p role="status">正在读取停机记录…</p>}
@@ -369,7 +369,22 @@ function MachineDowntimePanel({ entity, onClose, onCommitted }) {
                 {confirmCancel ? '返回编辑' : '取消这段停机'}
               </Button>
             )}
-            {confirmCancel && <p>确认后，该时段不再限制设备排产。已有排程不会自动重排。</p>}
+            {confirmCancel && (
+              <div role="status">
+                <p>
+                  已保存停机记录：
+                  <b>
+                    {WorkbenchFormat.dateTime(selection.start_time, { seconds: true, fractions: true })} 至{' '}
+                    {WorkbenchFormat.dateTime(selection.end_time, { seconds: true, fractions: true })}
+                  </b>
+                  （{data.reasons[selection.reason_code]}
+                  {selection.reason_detail ? ' · ' + selection.reason_detail : ''}）。
+                </p>
+                <p>
+                  将取消上述已保存停机记录，上方未保存草稿不会生效。确认后，该时段不再限制设备排产，已有排程不会自动重排。
+                </p>
+              </div>
+            )}
             <Button onClick={reload} disabled={locked || lifecycle.retired}>
               读取最新记录
             </Button>
@@ -383,8 +398,10 @@ function MachineDowntimePanel({ entity, onClose, onCommitted }) {
             </Button>
           </div>
         )}
-        <ErrorBox error={error} />
-        <Feedback command={command} settlement={settlement} />
+        <ErrorBox ref={errorRef} error={error} />
+        <div ref={feedbackRef}>
+          <Feedback command={command} settlement={settlement} />
+        </div>
         {done && <SavedResult settlement={settlement} subject="停机记录" />}
       </form>
     </Modal>

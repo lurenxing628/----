@@ -7,10 +7,6 @@ from typing import TYPE_CHECKING
 from core.models.calendar_periods import decode_period_facts
 from core.models.content import StoredJsonCorrupt
 from core.models.duration import bp_to_ratio
-from core.shared.stored_dates import stored_date
-
-from .overview_facts import plain
-from .overview_graph import text
 
 if TYPE_CHECKING:
     from .overview_graph import MasterOverviewGraph
@@ -21,18 +17,9 @@ VALUE_TEXT = {"workday": "工作日", "holiday": "节假日", "yes": "允许", "
 
 def add_calendar(graph: MasterOverviewGraph):
     for row in graph.facts.rows("WorkCalendar"):
-        day = plain(row["date"])
-        entity = graph.add("calendar", row["date"], day, "全局工作日历")
-        valid = stored_date(day) is not None
-        graph.field(entity, "日期", day, valid=valid)
-        if not valid:
-            evidence = (
-                "这一天的日期还没有填写，请按年-月-日格式填写。"
-                if day is None or day == ""
-                else "资料里记的日期是「" + text(day) + "」，不是年-月-日格式。"
-            )
-            graph.issue(entity, "calendar.date", "日历日期无效", evidence)
-            entity["target"]["unavailable_reason"] = "这一天的日期填得不对，无法定位到对应月份，请先核对资料里的日期。"
+        day = row["date"]
+        entity = graph.add("calendar", day, day, "全局工作日历")
+        graph.field(entity, "日期", day)
         for key, label in (
             ("day_type", "日期类型"),
             ("allow_normal", "允许普通任务"),

@@ -249,7 +249,7 @@ class WorkbenchReportFacts:
                 choice_resources = resources if include_choices else None
             # 报工记录导出没有搜索、关注项和资源钻取这些后置筛选时，导出行正好是装载出的每条有效报工：
             # 在投影前按它的条数判导出上限。有后置筛选时导出行更少，由导出按筛出的行数判。
-            export_decision = None
+            export_row_count = None
             if (
                 check_records_export_limit
                 and not scope.query.strip()
@@ -258,7 +258,7 @@ class WorkbenchReportFacts:
                 and not scope.actual_machine_ref
                 and not scope.actual_operator_ref
             ):
-                export_decision = ensure_export_size(unvoided_report_count(window.facts))
+                export_row_count = ensure_export_size(unvoided_report_count(window.facts))
         return {
             "plan": plan,
             "scope": scope,
@@ -266,7 +266,7 @@ class WorkbenchReportFacts:
             "window": window,
             "resources": resources,
             "choice_resources": choice_resources,
-            "export_decision": export_decision,
+            "export_row_count": export_row_count,
             "fingerprint": fingerprint,
             "revisions": dict(revisions),
         }
@@ -308,7 +308,7 @@ def project_report_facts(read):
         "resources": read["resources"],
         "resource_directory": directory,
         "choices": choices,
-        "export_decision": read["export_decision"],
+        "export_row_count": read["export_row_count"],
         "fingerprint": read["fingerprint"],
         "revisions": MappingProxyType(read["revisions"]),
     }

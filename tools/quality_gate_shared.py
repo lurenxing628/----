@@ -20,8 +20,10 @@ from tools import (
 )
 from tools.long_gate_paths import LEDGER_REL
 from tools.path_roles import (
+    PRODUCTION,
     ROLES,
     ROOT_FILE_SCOPE_PREFIX,
+    iter_role_files,
     python_file_scopes,
     role_python_file_scopes,
     role_roots,
@@ -50,6 +52,7 @@ ENTRY_READ_CACHE_BOUNDARY = "read_cache_boundary"
 ENTRY_UI_COPY = "ui_copy"
 ENTRY_CSS_DISCIPLINE = "css_discipline"
 ENTRY_TABLE_DOCS_SYNC = "table_docs_sync"
+ENTRY_WORKBENCH_TERMS_SYNC = "workbench_terms_sync"
 ENTRY_SOLVER_GO_GATE = "solver_go_gate"
 ENTRY_FULL_TEST_DEBT = "full_test_debt"
 
@@ -63,6 +66,7 @@ DAILY_FAST_RATCHET_CHECK_IDS: Tuple[str, ...] = (
     ENTRY_UI_COPY,
     ENTRY_CSS_DISCIPLINE,
     ENTRY_TABLE_DOCS_SYNC,
+    ENTRY_WORKBENCH_TERMS_SYNC,
 )
 # 全量发版档的全部边界棘轮（含 dead_code_islands）。
 BOUNDARY_RATCHET_CHECK_IDS: Tuple[str, ...] = (
@@ -72,8 +76,7 @@ BOUNDARY_RATCHET_CHECK_IDS: Tuple[str, ...] = (
 
 FORMAL_FULL_TEST_PYTEST_ARGS = [
     "tests",
-    "tools/host_tests/test_gate_entrypoints.py",
-    "tools/host_tests/test_scan_ui_copy.py",
+    "tools/host_tests",
     "-q",
     "--tb=short",
     "-ra",
@@ -89,14 +92,6 @@ LEDGER_SCHEMA_VERSION = 3
 FILE_SIZE_LIMIT = 500
 COMPLEXITY_THRESHOLD = 15
 
-CORE_DIRS = [
-    "web/routes",
-    "core/services",
-    "data/repositories",
-    "core/models",
-    "core/infrastructure",
-    "web/viewmodels",
-]
 STARTUP_SCOPE_PATTERNS = ["web/bootstrap/**/*.py"]
 
 FALLBACK_KIND_VALUES = {
@@ -236,22 +231,6 @@ def slugify(value: Any) -> str:
     return text or "item"
 
 
-def collect_py_files(repo_root: str, *rel_dirs: str) -> List[str]:
-    files: List[str] = []
-    for rel_dir in rel_dirs:
-        base = repo_abs(repo_root, rel_dir)
-        if not os.path.isdir(base):
-            continue
-        for dirpath, _, filenames in os.walk(base):
-            for name in filenames:
-                if not name.endswith(".py"):
-                    continue
-                if name != "__init__.py" and name.startswith("__"):
-                    continue
-                files.append(repo_rel(repo_root, os.path.join(dirpath, name)))
-    return sorted(set(files))
-
-
 def collect_globbed_files(repo_root: str, patterns: Sequence[str]) -> List[str]:
     files: List[str] = []
     for pattern in patterns:
@@ -266,7 +245,7 @@ def collect_startup_scope_files(repo_root: str) -> List[str]:
 
 
 def collect_quality_rule_files(repo_root: str) -> List[str]:
-    return sorted(set(collect_py_files(repo_root, *CORE_DIRS) + collect_startup_scope_files(repo_root)))
+    return iter_role_files(repo_root, (PRODUCTION,), (".py",))
 
 
 def is_startup_scope_path(path: str) -> bool:
@@ -375,7 +354,11 @@ def solver_go_gate_spec(*, mode: str = "full", include_gatecheck_tests: bool = F
             "solver_go/**/testdata/**",
             "core/infrastructure/wire_codec.py",
         ),
-        tool_file_scopes=("tools/run_solver_go_gate.py", "core/infrastructure/kernel_session.py"),
+        tool_file_scopes=(
+            "tools/run_solver_go_gate.py",
+            "tools/run_solver_go_fuzz.py",
+            "core/infrastructure/kernel_session.py",
+        ),
     )
 
 
@@ -390,7 +373,6 @@ def debt_ledger_sync_spec() -> GateCheckSpec:
             "core/**/*.py",
             "data/**/*.py",
             "web/**/*.py",
-            "desktop/**/*.py",
             "scripts/**/*.py",
             "tools/**/*.py",
             "tests/**/*.py",
@@ -500,14 +482,13 @@ def _boundary_ratchet_specs() -> List[GateCheckSpec]:
                 "core/services/common/excel_validators.py",
                 "core/services/material/stage_availability.py",
                 "core/services/process/template_source.py",
-                "core/services/scheduler/config/config_field_spec.py",
+                "core/models/schedule_config_runtime_snapshot.py",
                 "core/services/scheduler/template_lineage.py",
                 "core/services/scheduler/template_lineage_query.py",
                 "core/services/scheduler/execution/execution_ledger_adapter.py",
                 "core/services/scheduler/execution/execution_ledger_guard.py",
                 "core/services/system/workbench_overview.py",
                 "web/routes/workbench/**/*.py",
-                "web/viewmodels/page_manuals_registry.py",
                 "core/models/workbench_*.py",
                 "core/models/calendar_periods.py",
                 "core/models/external_context.py",
@@ -554,6 +535,27 @@ def _boundary_ratchet_specs() -> List[GateCheckSpec]:
                 "core/models/workbench_*_file.py",
             ),
             tool_file_scopes=("tools/generate_table_docs.py", "tools/long_gate_paths.py"),
+        ),
+        GateCheckSpec(
+            check_id=ENTRY_WORKBENCH_TERMS_SYNC,
+            display="python -m tools.generate_workbench_terms_js --check --quiet-when-clean",
+            args=("python", "-m", "tools.generate_workbench_terms_js", "--check", "--quiet-when-clean"),
+            input_file_scopes=(
+                "frontend/workbench/app/shared/generated/workbench-terms.generated.js",
+                "core/models/workbench_terms.py",
+                "core/models/workbench_outsourcing.py",
+                "core/models/objective.py",
+                "core/models/enums.py",
+                "core/services/workbench/facts/execution_projection.py",
+                "core/services/report/plan_labels.py",
+                "core/services/workbench/report/columns.py",
+            ),
+            config_file_scopes=("biome.json", "scripts/workbench/package.json"),
+            tool_file_scopes=(
+                "tools/generate_workbench_terms_js.py",
+                "tools/long_gate_paths.py",
+                "scripts/workbench/node_runtime.py",
+            ),
         ),
         _ratchet_spec(
             ENTRY_DEAD_CODE_ISLANDS,

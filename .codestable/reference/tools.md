@@ -16,6 +16,7 @@
 
 ```bash
 .venv/bin/python scripts/workbench/build.py
+.venv/bin/python -m tools.generate_workbench_terms_js --check
 .venv/bin/python -m pytest tests/workbench/test_pure_js_contracts.py -q
 ```
 

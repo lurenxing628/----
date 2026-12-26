@@ -1,7 +1,7 @@
 # APS 开发入口
 
 - 业务范围见[业务规则](../.codestable/requirements/VISION.md)，操作步骤见[调度员手册](../static/docs/scheduler_manual.md)，端到端验收见[业务流程](用户视角业务流程地图.md)。
-- 从[架构总览](../.codestable/architecture/ARCHITECTURE.md)进入排产、工作台和甘特图。外协模板为什么不能直接回查，见[批次快照决策](ADR/0010-ext-group-id-快照策略.md)。
+- 从[架构总览](../.codestable/architecture/ARCHITECTURE.md)进入排产、工作台和甘特图。外协模板为什么不能直接回查，见[批次快照决策](ADR/0010-ext-group-id-快照策略.md)；单机并发边界、导出流式化与 Schema v57 收敛见[ADR 0012](ADR/0012-单机并发边界导出流式化与Schema-v57收敛.md)。
 - 改代码前查[项目约定](../AGENTS.md)和[函数调用关系](../.codestable/reference/symbol-locator.md)。打包与换库见[Win7 交付](../DELIVERY_WIN7.md)。
 
 ## 开发环境
@@ -29,11 +29,11 @@ node scripts/workbench/node_modules/@biomejs/biome/bin/biome format --write fron
 .venv/bin/python scripts/workbench/build.py
 ```
 
-用 `.venv/bin/python tools/git_hook_checks.py check-format` 只读核查全仓。用 `.venv/bin/python -m tools.scan_import_cycles --include-tests` 查看无人导入及仅测试导入的模块线索。工序协议生成文件由 wiregen 管理。
+用 `.venv/bin/python tools/git_hook_checks.py check-format` 只读核查全仓。改后端共享词表后运行 `.venv/bin/python -m tools.generate_workbench_terms_js --write`（`--check` 已接入日常/全量门禁），改导入表协议后运行 `.venv/bin/python -m tools.generate_table_docs --write`。用 `.venv/bin/python -m tools.scan_import_cycles --include-tests` 查看无人导入及仅测试导入的模块线索。工序协议生成文件由 wiregen 管理。
 
 ## 质量治理入口
 
-日常门禁先并发执行快速静态检查，再按改动选测。只跑应用启动和离线资源两项冒烟时使用单进程，有业务回归时用 `pytest-xdist`。产品回归在 `tests/`，分组见 `tools/test_registry_data.py`。全量门禁还执行 `tools/host_tests/test_gate_entrypoints.py`，核对选测和命令入口。
+日常门禁先并发执行快速静态检查，再按改动选测。只跑应用启动和离线资源两项冒烟时使用单进程，有业务回归时用 `pytest-xdist`。产品回归在 `tests/`，分组见 `tools/test_registry_data.py`。全量门禁还执行 `tools/host_tests/` 全目录宿主测试，核对选测、命令入口与静态扫描器双轨回归。
 
 ```bash
 .venv/bin/python scripts/run_daily_quality_gate.py

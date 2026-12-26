@@ -1,13 +1,13 @@
-import React from './shared/runtime/react.js';
-import U from './TrialControls.jsx';
-import ResourceControls from './ResourceControls.jsx';
-import C from './TrialContract.js';
-import WorkbenchFormat from './WorkbenchFormat.js';
-import RunCandidateModel from './RunCandidateModel.js';
-import WorkbenchTerms from './WorkbenchTerms.js';
-import PointContract from './PointContract.js';
-import RunOperationEffort from './RunOperationEffort.jsx';
 import ArrangementExecutor from './ArrangementExecutor.js';
+import PointContract from './PointContract.js';
+import ResourceControls from './ResourceControls.jsx';
+import RunCandidateModel from './RunCandidateModel.js';
+import RunOperationEffort from './RunOperationEffort.jsx';
+import React from './shared/runtime/react.js';
+import C from './TrialContract.js';
+import U from './TrialControls.jsx';
+import WorkbenchFormat from './WorkbenchFormat.js';
+import WorkbenchTerms from './WorkbenchTerms.js';
 
 // 草稿写入依据失效时「保存调整」说明原因并指向本窗的「刷新草稿」；是否失效、报哪一种由编辑会话的 writeLapse 给出（TrialEditSession.useDraftWriteState）。
 const writeLapseReasons = {
@@ -126,6 +126,21 @@ function Editor({ data, task, commands, editSession, onRecheck }) {
   const editable = data.status === 'editing' && task.edit_context.can_change;
   const pauseConstraint = task.edit_context.pause_constraint;
   const fieldDisabled = !editable || editLocked;
+  const formRef = React.useRef(null),
+    localFeedbackRef = React.useRef(null),
+    commandFeedbackRef = React.useRef(null);
+  ResourceControls.useFormErrorReveal({
+    error,
+    scopeRef: formRef,
+    feedbackRef: localFeedbackRef,
+    active: editing,
+  });
+  ResourceControls.useFormErrorReveal({
+    error: commands.error,
+    scopeRef: formRef,
+    feedbackRef: commandFeedbackRef,
+    active: editing,
+  });
   // 有未决调整时由页面的受守卫读取按同一守卫主人确认离开一次。
   async function recheck() {
     if (commands.busy || commands.refreshing) return;
@@ -178,7 +193,7 @@ function Editor({ data, task, commands, editSession, onRecheck }) {
           调整此工序
         </U.Button>
       ) : (
-        <form onSubmit={submit} className="tt-editor">
+        <form ref={formRef} onSubmit={submit} className="tt-editor">
           <h4>调整工序</h4>
           {external ? (
             <p className="tt-muted">
@@ -186,7 +201,7 @@ function Editor({ data, task, commands, editSession, onRecheck }) {
             </p>
           ) : (
             <>
-              <label>
+              <label data-field-path="machine_ref">
                 设备
                 <select
                   aria-label="设备"
@@ -218,7 +233,7 @@ function Editor({ data, task, commands, editSession, onRecheck }) {
               {editable && eligibleMachines.length === 0 && (
                 <p className="tt-notice">没有符合工种与授权的设备，请到资料总览补资格或授权。</p>
               )}
-              <label>
+              <label data-field-path="operator_ref">
                 人员
                 <select
                   aria-label="人员"
@@ -252,7 +267,7 @@ function Editor({ data, task, commands, editSession, onRecheck }) {
               )}
             </>
           )}
-          <label>
+          <label data-field-path="start">
             开工时间
             <input
               type="text"
@@ -319,8 +334,8 @@ function Editor({ data, task, commands, editSession, onRecheck }) {
               当前工序已转为只读，已保留本地草稿供核对，无法提交新调整；可点击「取消编辑」放弃草稿。
             </p>
           )}
-          <U.ErrorBox error={error} />
-          <U.ErrorBox error={commands.error} />
+          <U.ErrorBox ref={localFeedbackRef} error={error} />
+          <U.ErrorBox ref={commandFeedbackRef} error={commands.error} />
           <div className="tt-tools">
             <ResourceControls.CommandAction
               pending={commands.unconfirmed}

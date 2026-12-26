@@ -4,13 +4,14 @@ from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
+from core.models.content import StoredJsonCorrupt, read_stored_json
 from core.models.enums import DeferredOperationReason
 from core.models.workbench_run_candidate import reject
 from core.models.workbench_run_effort import public_operation_effort
 from core.services.workbench.facts.candidate_delivery import last_operations
-from core.services.workbench.facts.candidate_tasks import operation_labels, operation_sequence_order, task_span
+from core.services.workbench.facts.candidate_tasks import operation_labels, operation_sequence_order
 from core.services.workbench.facts.decision_delivery import admit_official_delivery
 from core.services.workbench.facts.delay_diagnosis import DelayDiagnosisRequest
 from core.services.workbench.facts.delay_diagnosis_sources import (
@@ -18,9 +19,8 @@ from core.services.workbench.facts.delay_diagnosis_sources import (
     register_run_official_delay,
 )
 from core.services.workbench.facts.delivery_projection import DeliveryRequest, delivery_summary
-from core.services.workbench.facts.gantt_graph import official_gantt_graph
+from data.repositories.schedule_version_archive_repo import ScheduleVersionArchiveRepository
 
-from .candidate_metrics import scoped_rows
 from .decision_session import DecisionLoad, decision_source, sealed_load
 from .decision_source import AdmittedDecisionQuery
 from .workspace_rows import (
@@ -55,6 +55,57 @@ class ReferenceWorkspaceBase:
     delivery_by_batch_ref: Mapping[str, Dict[str, Any]]
     full_deliveries: Tuple[Dict[str, Any], ...]
     full_delivery_summary: Dict[str, Any]
+
+
+def _read_baseline_critical_chain(conn, source) -> Tuple[str, str]:
+    chain_raw = ScheduleVersionArchiveRepository(conn).get_critical_chain_json(source.baseline["version"])
+    if chain_raw is None:
+        raise StoredJsonCorrupt()
+    return chain_raw
+
+
+def _frozen_reference_gantt_graph(
+    tasks: Sequence[Mapping[str, Any]],
+    relations: Mapping[str, Sequence[str]],
+    chain_raw: Tuple[str, str],
+    *,
+    full_view: bool,
+) -> Dict[str, Any]:
+    """基于正式基准发布时冻结的 ``ScheduleCriticalChain`` 与 ``ScheduleVersionRelations`` 组装参考工作区甘特图。
+
+    ``full_candidate`` 保留整条冻结关键链；``selected_batches`` 仅保留本视图完整任务集内的节点及双端均在
+    集合内的原关键边（保留 ``from_segment``/``to_segment``，不跨缺口补边，不按时间窗或单批钻取二次裁图）。"""
+    raw_task_refs, raw_edges = chain_raw
+    critical_task_refs = read_stored_json(raw_task_refs, list)
+    critical_edges = read_stored_json(raw_edges, list)
+    nodes = [
+        {
+            "task_ref": task["row_ref"],
+            "operation_ref": task["operation_ref"],
+            "batch_id": task["batch_label"],
+            "piece_id": task["piece_id"],
+            "sequence": task["sequence"],
+            "process_label": task["process_label"],
+            "start": task["start"],
+            "end": task["end"],
+            "predecessor_operation_refs": list(relations[task["operation_ref"]]),
+        }
+        for task in tasks
+    ]
+    if not full_view:
+        allowed = {task["row_ref"] for task in tasks}
+        critical_task_refs = [ref for ref in critical_task_refs if ref in allowed]
+        critical_edges = [
+            edge for edge in critical_edges if edge["from_task_ref"] in allowed and edge["to_task_ref"] in allowed
+        ]
+    return {
+        "state": "available",
+        "reason": None,
+        "scope": "admission_official",
+        "nodes": nodes,
+        "critical_task_refs": critical_task_refs,
+        "critical_edges": critical_edges,
+    }
 
 
 def load_reference_workspace_base(
@@ -93,7 +144,8 @@ def load_reference_workspace_base(
     _ = source.saved_run
     _ = source.external_group_labels
     source.task_intervals("reference")
-    saved_deliveries = _saved_deliveries(source, None)
+    saved_deliveries = _saved_deliveries(source)
+    chain_raw = _read_baseline_critical_chain(conn, source)
     return sealed_load(
         source,
         state_fp,
@@ -104,55 +156,23 @@ def load_reference_workspace_base(
         default_range_end,
         default_window_bounds,
         saved_deliveries,
+        chain_raw,
     )
 
 
-def load_reference_workspace(
-    conn,
-    run_ref,
-    *,
-    bind_snapshot,
-    admitted_query: AdmittedDecisionQuery,
-    batch_ref=None,
-) -> DecisionLoad:
-    source = decision_source(conn, run_ref, admitted_query=admitted_query)
-    if source.baseline["state"] != "available":
-        reject("entity_not_found", "这次排产时没有正式计划，所选方案仍可查看。", 404)
-    full_view = source.resource_view == "full_candidate"
-    if batch_ref is not None:
-        if batch_ref not in source.batch_refs and (not full_view or batch_ref not in source.facts.baseline_batch_refs):
-            reject("entity_not_found", "该批次不在这次排产的归档范围，请重新选择。", 404)
-    elif not full_view:
-        source.preload_official()
-    snapshot = bind_snapshot({"kind": "run-decision-reference", **source.scope, "batch_ref": batch_ref}, source.state())
-    # The workspace projects from the saved run and the reference arrangements; saved deliveries are read here.
-    _ = source.saved_run
-    _ = source.external_group_labels
-    source.task_intervals("reference")
-    return sealed_load(source, snapshot, _reference_workspace, batch_ref, _saved_deliveries(source, batch_ref))
-
-
-def _saved_deliveries(source, batch_ref):
+def _saved_deliveries(source):
     """Read every admitted batch's saved official delivery row inside the read snapshot, keyed by ``batch_ref``.
 
     Admitted batches always come from ``WorkbenchRunSideBatches`` (or the run's saved reference projection) so
     existing legacy runs keep their saved judgment; only baseline batches outside this run's admission are
     re-projected with ``DelayDiagnosisRequest`` outside the transaction.
     """
-    if batch_ref is not None:
-        if batch_ref not in source.batch_refs:
-            return {}, None
-        rows_by_ref = {batch_ref: source.side_deliveries("reference", (batch_ref,))[batch_ref]}
-        whole = len(source.batch_refs) == 1
-        return rows_by_ref, source.side_delivery_summary("reference") if whole else None
     if source.resource_view == "full_candidate":
         rows_by_ref = source.side_deliveries("reference", source.batch_refs)
         whole = source.facts.baseline_batch_refs <= set(source.batch_refs)
         return rows_by_ref, source.side_delivery_summary("reference") if whole else None
     rows = source.completion.delivery("reference")
-    rows_by_ref = {row["batch_ref"]: row for row in rows}
-    whole = frozenset(rows_by_ref) == frozenset(source.batch_refs)
-    return rows_by_ref, source.side_delivery_summary("reference") if whole else None
+    return {row["batch_ref"]: row for row in rows}, source.side_delivery_summary("reference")
 
 
 #: 原正式版本按版本归档记的延后原因说明它保留的待料工序。
@@ -181,22 +201,20 @@ def _attach_reference_delivery_fields(rows, all_tasks):
     enriched = []
     for row in rows:
         item = dict(row)
-        item["issues"] = list(item.get("issues") or ())
         item["last_operations"] = last_operations(item, tasks_by_batch.get(item["batch_ref"], ()))
         enriched.append(item)
     return enriched
 
 
-def _delivery_risks(source, batch_ref, batch_refs, all_tasks, saved_deliveries):
+def _delivery_risks(source, batch_refs, all_tasks, saved_deliveries):
     """Assemble reference deliveries by ``batch_ref``: admitted batches keep their saved rows, while baseline-only
     batches are projected outside SQLite via ``DeliveryRequest + DelayDiagnosisRequest`` in one archived frame."""
     saved_by_ref, saved_summary = saved_deliveries
-    target_refs = [batch_ref] if batch_ref is not None else list(batch_refs)
-    extra_refs = [ref for ref in target_refs if ref not in saved_by_ref]
-    if not extra_refs:
+    target_refs = list(batch_refs)
+    if saved_summary is not None:
         rows = [saved_by_ref[ref] for ref in target_refs]
-        summary = delivery_summary(rows) if saved_summary is None else saved_summary
-        return _attach_reference_delivery_fields(rows, all_tasks), summary
+        return _attach_reference_delivery_fields(rows, all_tasks), saved_summary
+    extra_refs = [ref for ref in target_refs if ref not in saved_by_ref]
 
     request = DeliveryRequest()
     diag_request = DelayDiagnosisRequest()
@@ -253,6 +271,7 @@ def _build_reference_workspace_base(
     default_range_end: str,
     default_window_bounds: Tuple[datetime, datetime],
     saved_deliveries,
+    chain_raw: Tuple[str, str],
 ) -> Tuple[ReferenceWorkspaceBase, Dict[str, Any]]:
     facts = source.facts
     full_view = source.resource_view == "full_candidate"
@@ -316,8 +335,10 @@ def _build_reference_workspace_base(
     for row in all_unplanned:
         unplanned_grouped.setdefault(row.batch_ref, []).append(row)
 
-    deliveries, summary = _delivery_risks(source, None, batch_refs, all_tasks_raw, saved_deliveries)
-    graph = official_gantt_graph(all_tasks_raw, facts, task_intervals=task_intervals)
+    deliveries, summary = _delivery_risks(source, batch_refs, all_tasks_raw, saved_deliveries)
+    graph = _frozen_reference_gantt_graph(
+        all_tasks_raw, facts.baseline_archive.relations, chain_raw, full_view=full_view
+    )
     base = ReferenceWorkspaceBase(
         resource_view=source.resource_view,
         run=source.run,
@@ -410,129 +431,6 @@ def project_reference_workspace_from_base(
         "time_scope": {
             "range_start": scope["range_start"],
             "range_end": scope["range_end"],
-            "interval": "half_open_overlap",
-            "time_basis": "factory_local",
-            "unplanned_policy": "included_without_time_interval",
-        },
-        "data_gaps": gaps,
-        "delivery_risks": {
-            "items": deliveries,
-            "summary": summary,
-            "state": summary["state"],
-            "batch_count": len(deliveries),
-            "issues": [],
-        },
-    }
-
-
-def _reference_workspace(source, batch_ref, saved_deliveries):
-    """The admission official plan as its version published it. ``full_candidate`` shows that version whole: every
-    batch head, arranged task and deferred operation of it, plus the admitted operations it did not cover;
-    ``selected_batches`` only this run's admitted batches and operations. A deferred operation reads the version's own
-    archive (labels, reason and work standard), an operation the version did not cover this run's admission."""
-    facts = source.facts
-    full_view = source.resource_view == "full_candidate"
-    deferred = facts.baseline_archive.deferred
-    if full_view:
-        all_tasks = source.official_details["tasks"]
-        batch_refs = sorted(set(source.batch_refs) | facts.baseline_batch_refs)
-        operation_refs = set(source.admitted_operation_refs) | set(deferred)
-    else:
-        all_tasks = source.before_tasks
-        batch_refs = source.batch_refs
-        operation_refs = set(source.admitted_operation_refs)
-    arranged = {row["operation_ref"] for row in all_tasks}
-    unplanned = []
-    for ref in operation_refs - arranged - source.closed_out_operation_refs:
-        row = deferred.get(ref)
-        if row is not None:
-            unplanned.append(
-                _unplanned(
-                    facts.baseline_operation_labels(row),
-                    "skipped",
-                    "material_deferred",
-                    _DEFERRED_MESSAGES[row["reason"]],
-                )
-            )
-        else:
-            unplanned.append(
-                _unplanned(
-                    operation_labels(facts, ref)[0],
-                    "unscheduled",
-                    "official_operation_unscheduled",
-                    "排产时的正式计划未包含这道工序。",
-                )
-            )
-    batches = {batch_ref} if batch_ref is not None else set(batch_refs)
-    tasks = scoped_rows(
-        all_tasks,
-        batches,
-        *source.window_bounds,
-        task_intervals=source.task_intervals("reference"),
-    )
-    tasks.sort(key=lambda row: (row["start"], row["operation_ref"], row["row_ref"]))
-    unplanned = [row for row in unplanned if row["batch_ref"] in batches]
-    unplanned.sort(key=operation_sequence_order)
-    tasks = [
-        dict(
-            row, operation_effort=public_operation_effort(source.preparation.compact("reference", row["operation_ref"]))
-        )
-        for row in tasks
-    ]
-    unplanned = [
-        dict(
-            row, operation_effort=public_operation_effort(source.preparation.compact("reference", row["operation_ref"]))
-        )
-        for row in unplanned
-    ]
-    deliveries, summary = _delivery_risks(source, batch_ref, batch_refs, all_tasks, saved_deliveries)
-    graph = official_gantt_graph(all_tasks, source.facts, task_intervals=source.task_intervals("reference"))
-    gaps = [gap for row in tasks for gap in row["data_gaps"]]
-    candidate = {
-        "candidate_ref": source.selected_ref,
-        "run_ref": source.run["run_ref"],
-        "label": source.baseline["label"],
-        "kind": "admission_official",
-        "status": "completed" if summary["incomplete_batch_count"] == 0 else "partial",
-        "task_count": len(all_tasks),
-        "completeness": "complete" if summary["incomplete_batch_count"] == 0 else "partial",
-        "metrics": {},
-        "data_gaps": gaps,
-    }
-    return {
-        "candidate": candidate,
-        "reference": source.baseline,
-        "plan_ref": source.baseline["plan_ref"],
-        "scope": source.scope,
-        "workspace_scope": {
-            "resource_view": source.resource_view,
-            "batch_refs": batch_refs,
-            "operation_refs": sorted(arranged | operation_refs),
-        },
-        "generation": {
-            "run_ref": source.run["run_ref"],
-            "accepted_at": source.run["accepted_at"],
-            "finished_at": source.run["finished_at"],
-            "input": source.capture["input"].settings,
-            "baseline": source.baseline,
-            "algorithm": None,
-            "metadata_basis": "captured_at_run_admission",
-            "execution_basis": "captured_at_run_admission",
-            "data_gaps": gaps,
-        },
-        "tasks": tasks,
-        "task_count": len(tasks),
-        "candidate_task_count": len(all_tasks),
-        "tasks_complete": True,
-        "task_span": task_span(tasks),
-        "candidate_span": task_span(all_tasks),
-        "gantt_graph": graph,
-        "unplanned_operations": unplanned,
-        "unplanned_operation_count": len(unplanned),
-        "batch_ref": batch_ref,
-        "time_scope": {
-            "range_start": source.scope["range_start"],
-            "range_end": source.scope["range_end"],
             "interval": "half_open_overlap",
             "time_basis": "factory_local",
             "unplanned_policy": "included_without_time_interval",

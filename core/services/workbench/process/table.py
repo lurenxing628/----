@@ -2,7 +2,7 @@
 
 from typing import Dict
 
-from core.models.workbench_process_query import PROCESS_STAGES
+from core.models.workbench_process_table_query import PROCESS_STAGES
 from core.services.workbench.facts.table_cells import TableCell, count_cell, text_cell
 from core.services.workbench.facts.table_index import ResourceTableIndex
 from core.shared.pagination import page_count

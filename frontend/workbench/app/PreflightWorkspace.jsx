@@ -1,16 +1,16 @@
-import React from './shared/runtime/react.js';
-import C from './PreflightContract.js';
-import { Button, ErrorBox, Rules, Metrics, Reasons, HoldSummary } from './PreflightControls.jsx';
-import WorkbenchFormat from './WorkbenchFormat.js';
-import { FieldCell, Pager, CommandAction } from './ResourceControls.jsx';
+import BatchSplitPanel from './BatchSplitPanel.jsx';
 import PreflightAPI from './PreflightAPI.js';
+import PreflightBatchPicker from './PreflightBatchPicker.jsx';
+import C from './PreflightContract.js';
+import { Button, ErrorBox, HoldSummary, Metrics, Reasons, Rules } from './PreflightControls.jsx';
+import { CommandAction, FieldCell, Pager, useFormErrorReveal, useRevealSignal } from './ResourceControls.jsx';
+import RunPresentation from './RunPresentation.js';
+import { equal } from './shared/contract/kit.js';
+import React from './shared/runtime/react.js';
+import { useIntentKey } from './shared/session/command-session.js';
+import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchPageContext from './WorkbenchPageContext.jsx';
-import { useIntentKey } from './shared/session/command-session.js';
-import { equal } from './shared/contract/kit.js';
-import RunPresentation from './RunPresentation.js';
-import PreflightBatchPicker from './PreflightBatchPicker.jsx';
-import BatchSplitPanel from './BatchSplitPanel.jsx';
 
 function resolveContext(initialContext, savedInput, resumed) {
   if (resumed) return savedInput === null ? undefined : savedInput;
@@ -274,6 +274,9 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
     savingPrefRef = React.useRef(false);
   const prefKey = useIntentKey('preferences'),
     splitGuardOwner = React.useId();
+  const workspaceRef = React.useRef(null),
+    errorFeedbackRef = React.useRef(null);
+  const localReveal = useRevealSignal();
   const prefGuardOwner = WorkbenchGuards.useDirtyGuard({
     dirty: savingPref || prefKey.unconfirmed,
     message: '排产偏好保存结果尚未确认，离开前请先核对。',
@@ -319,6 +322,7 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
     if (active.current) active.current.abort();
     setResult(null);
     setError(null);
+    localReveal.clear();
     setBusy(false);
     setSavingPref(false);
   }
@@ -433,7 +437,10 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
       prefKey.settle(null);
     } catch (problem) {
       prefKey.settle(problem);
-      if (serial.current === id) setError(problem);
+      if (serial.current === id) {
+        setError(problem);
+        if (problem === admitted.error) localReveal.trigger(problem);
+      }
     } finally {
       if (serial.current === id) {
         savingPrefRef.current = false;
@@ -587,7 +594,14 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
   const noChassisReason = chassisRefs.length === 0 ? '当前没有在用正式计划批次，无法仅重算在用计划。' : '';
   const gapTasks = React.useMemo(() => (data ? data.tasks.filter(C.isDataGapTask) : []), [data]);
   const unread = defaultWindow === null;
-  const inputDisabled = unread || !!initial.error || busy || splitBusy || prefKey.unconfirmed;
+  const externalDisabled = unread || !!initial.error || busy || prefKey.unconfirmed;
+  const inputDisabled = externalDisabled || splitBusy;
+  useFormErrorReveal({
+    error: error === admitted.error ? localReveal.signal : error,
+    scopeRef: workspaceRef,
+    feedbackRef: errorFeedbackRef,
+    active: !unread,
+  });
   async function inspectMaterials() {
     if (inputDisabled || !value.ready_check) return;
     if (splitExpanded) {
@@ -675,7 +689,7 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
     </div>
   );
   return (
-    <div className="plana preflight-workspace" data-preflight-workspace>
+    <div ref={workspaceRef} className="plana preflight-workspace" data-preflight-workspace>
       <div className="pf-heading">
         <h2 className="wb-page-title">执行排产</h2>
         {actions && <div className="pf-tools">{actions}</div>}
@@ -813,7 +827,7 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
                 <BatchSplitPanel
                   refs={value.batch_refs}
                   day={value.start_date}
-                  disabled={inputDisabled || !value.ready_check}
+                  disabled={externalDisabled || !value.ready_check}
                   onActivityChange={onSplitActivity}
                   guardOwner={splitGuardOwner}
                   onCommitted={commitSplit}
@@ -849,7 +863,7 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
                 </div>
               ))}
             </div>
-            <ErrorBox error={error} />
+            <ErrorBox ref={errorFeedbackRef} error={error} />
             {unread && !busy && error && (
               <div className="pf-tools">
                 <Button icon="refresh-cw" className="btn primary" onClick={rereadPreferences}>

@@ -59,10 +59,6 @@ func TestOccupancyAdmissionBoundaries(t *testing.T) {
 		{"机台主体下标等于机台数", func(f *occTestFrame) { f.req.OccSubjects[0].ResourceIdx = 2 }, "invalid_occ_subject@0"},
 		{"机台主体下标为末位", func(f *occTestFrame) { f.req.OccSubjects[0].ResourceIdx = 1 }, "ok"},
 		{"人员主体下标等于人员数", func(f *occTestFrame) { f.req.OccSubjects[1].ResourceIdx = 1 }, "invalid_occ_subject@1"},
-		{"只要并发段而不要段", func(f *occTestFrame) { f.req.OccSubjects[0].SegmentsMultiOnly = true }, "invalid_occ_subject@0"},
-		{"只要并发段且要段", func(f *occTestFrame) {
-			f.req.OccSubjects[0].SegmentsMultiOnly, f.req.OccSubjects[0].NeedSegments = true, true
-		}, "ok"},
 		{"主体重复", func(f *occTestFrame) { f.req.OccSubjects[1] = f.req.OccSubjects[0] }, "invalid_occ_subject@1"},
 		{"人员排在机台前", func(f *occTestFrame) {
 			f.req.OccSubjects[0], f.req.OccSubjects[1] = f.req.OccSubjects[1], f.req.OccSubjects[0]

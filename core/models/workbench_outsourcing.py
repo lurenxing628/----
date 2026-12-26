@@ -22,8 +22,6 @@ STATE_LABELS = {
 #: 还没有到货时可以直接填写的确认状态，按界面列出的顺序；部分回厂与已回厂只由累计到货件数推出。
 RECORDABLE_STATES = (OutsourcingConfirmedState.IN_TRANSIT.value, OutsourcingConfirmedState.AWAITING_CONFIRMATION.value)
 MAX_MEMBERS = 200
-# 全库计数上限：未登记的外协工序、外协登记各自的条数。看板的外协缺口和观察读的就是这两份，看板 MAX_ROWS 与它同值。
-MAX_ROWS = 20000
 MAX_BYTES = 8 * 1024 * 1024
 # Stored BatchOperations columns of receipt evidence: member identity, then the revision fingerprint.
 MEMBER_KEYS = ("op_code", "batch_id", "piece_id", "seq", "op_type_id", "op_type_name", "source", "supplier_id")

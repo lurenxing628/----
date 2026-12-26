@@ -14,6 +14,7 @@ from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.plan.queries import WorkbenchPlanQueryService
 from core.services.workbench.run.preflight import PreflightService
 from core.shared.local_datetime import datetime_to_us
+from core.shared.refs import new_ref
 from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository, plan_time_span
 from tests.workbench.wb_run_support import (
     CANDIDATE_ADOPT_INTENT,
@@ -52,10 +53,10 @@ def _setup(case, hours, *, downtime=None):
     if downtime:
         machine, until = downtime
         conn.execute(
-            "INSERT INTO MachineDowntimes(machine_id,scope_type,scope_value,start_time,end_time,"
-            "start_us,end_us,reason_code,status) VALUES (?,'machine',?,?,?,?,?,'maintenance','active')",
+            "INSERT INTO MachineDowntimes(downtime_ref,machine_id,start_time,end_time,"
+            "start_us,end_us,reason_code,status) VALUES (?,?,?,?,?,?,'maintenance','active')",
             (
-                machine,
+                new_ref(),
                 machine,
                 START.isoformat(" "),
                 until.isoformat(" "),

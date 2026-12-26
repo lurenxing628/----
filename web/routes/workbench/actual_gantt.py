@@ -1,6 +1,6 @@
 """The shell owner calls register_actual_gantt_routes(bp); no write endpoints."""
 
-from io import BytesIO
+from contextlib import suppress
 from typing import Any, Callable, Mapping, Optional
 
 from flask import current_app, g, send_file
@@ -175,23 +175,28 @@ def actual_gantt_export():
             data = reader.export_workspace(gantt_scope, scope)
     if view.late in ("finishLate", "unclosed"):
         data = bind_item_deviations(data, snapshot["as_of"])
-    content, rows, operations = actual_gantt_csv(
+    stream, rows, operations = actual_gantt_csv(
         data,
         snapshot,
         view,
         byte_limit=MAX_ACTUAL_RESPONSE_BYTES,
     )
-    response = send_file(
-        BytesIO(content),
-        mimetype="text/csv;charset=utf-8",
-        as_attachment=True,
-        download_name="现场实际甘特-" + snapshot["as_of"].replace(":", "") + ".csv",
-        max_age=0,
-    )
-    response.headers["X-Workbench-Snapshot-Ref"] = snapshot["snapshot_ref"]
-    response.headers["X-Workbench-Row-Count"] = str(rows)
-    response.headers["X-Workbench-Operation-Count"] = str(operations)
-    return response
+    try:
+        response = send_file(
+            stream,
+            mimetype="text/csv;charset=utf-8",
+            as_attachment=True,
+            download_name="现场实际甘特-" + snapshot["as_of"].replace(":", "") + ".csv",
+            max_age=0,
+        )
+        response.headers["X-Workbench-Snapshot-Ref"] = snapshot["snapshot_ref"]
+        response.headers["X-Workbench-Row-Count"] = str(rows)
+        response.headers["X-Workbench-Operation-Count"] = str(operations)
+        return response
+    except BaseException:
+        with suppress(OSError):
+            stream.close()
+        raise
 
 
 def register_actual_gantt_routes(bp):

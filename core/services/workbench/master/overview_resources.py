@@ -22,11 +22,6 @@ CATALOGS = (
     ("material", "Materials", "material_id"),
     ("supplier", "Suppliers", "supplier_id"),
 )
-#: 有停用原因的两类资料各自的档案表与编号列。
-_PROFILES = {
-    "operator": ("WorkbenchOperatorProfiles", "operator_id"),
-    "supplier": ("WorkbenchSupplierProfiles", "supplier_id"),
-}
 #: 暂时用不了、需要有人跟进的对外状态；停用的资料不算待办。
 _PAUSED = {
     "maintain": ("machine.maintain", "设备处于停机", "设备状态为停机，但没有登记停机结束日期。"),
@@ -72,12 +67,12 @@ def _status(graph: MasterOverviewGraph, entity, row, domain):
     status = row["status"]
     graph.field(entity, "状态", table_status_label(kind, status))
     if kind in SPECIAL_INACTIVE_REASONS:
-        profile_table, key = _PROFILES[kind]
-        # 供应商档案沿用外协诊断这次已建好的索引，不再按同一张表另建一份。
-        profiles = (
-            graph.facts.template_source_facts.profiles if kind == "supplier" else graph.facts.index(profile_table, key)
+        profile = (
+            row
+            if kind == "supplier"
+            else graph.facts.index("WorkbenchOperatorProfiles", "operator_id").get(row["operator_id"])
         )
-        state = reasoned_resource_state(kind, status, profiles.get(row[key]))
+        state = reasoned_resource_state(kind, status, profile)
         status = state["status"]
         if state["inactive_reason"] is not None:
             graph.field(entity, "停用原因", RESOURCE_STATUS_LABELS[status])

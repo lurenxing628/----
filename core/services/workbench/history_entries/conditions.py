@@ -1369,17 +1369,16 @@ def _run_options(projection: _Projection, packet):
 
 def _experiments(source, packet):
     projection = _Projection(source)
-    projection.declare("algorithm", "algorithm", "tables.ScheduleConfig", source.available)
+    projection.declare("algorithm", "algorithm", "schedule_config", source.available)
     if not source.available:
         return projection
-    projection.declare("algorithm", "archived_settings", "tables.ScheduleConfig", True)
+    projection.declare("algorithm", "archived_settings", "schedule_config", True)
     projection.declare("algorithm", "run_options", None, True)
     projection.declare("algorithm", "candidate_artifact", None, True)
     cfg = source.schedule_config
     for key in _CONFIG_KEYS:
-        if key in cfg:
-            value, path = cfg[key]
-            projection.add("algorithm", "archived_settings", "排产算法设置", key, value, path, "archived_settings")
+        value, path = cfg[key]
+        projection.add("algorithm", "archived_settings", "排产算法设置", key, value, path, "archived_settings")
     _run_options(projection, packet)
     # A trial and a run without a saved result have no chosen candidate.
     artifact = source.artifact
@@ -1561,14 +1560,14 @@ def extract_entry_condition_digests(packet: Union[RunPacket, TrialPacket], windo
     """A history entry's objective and two condition digests: its window-independent conditions, and its own default
     window's conditions (``_window_conditions``, what ``prepare_history_condition_side`` adds for that window). The
     writer holds no changeover scan, and a comparison reads every outside positive segment either side's scan consults:
-    while one protects nothing, that window's digest is unknown, its conditions are not projected (no calendar frame)
-    and its comparison projects in full."""
+    while the window-independent digest is unknown or an outside segment protects nothing, that window's digest cannot
+    decide a comparison, its conditions are not projected (no calendar frame) and its comparison projects in full."""
     source = ConditionSource(packet)
     baseline = _DigestProjection(source)
     resources, known = _project_production_conditions(baseline)
     static = projection_condition_digest(baseline)
     del baseline
-    if window_dependent_outside(source, _resource_refs(resources)):
+    if static is None or window_dependent_outside(source, _resource_refs(resources)):
         return saved_objective(packet), static, None
     window_projection = _DigestProjection(source)
     _project_window_conditions(window_projection, resources, known, window, frozenset())

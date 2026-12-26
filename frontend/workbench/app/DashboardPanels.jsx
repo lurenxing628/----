@@ -1,13 +1,13 @@
-import React from './shared/runtime/react.js';
-import C from './DashboardContract.js';
-import T from './WorkbenchTerms.js';
-import { Button, Issues, MetricValue, Pager as BasePager, EmptyState, Modal, ErrorBox } from './ResourceControls.jsx';
-import WorkbenchFormat from './WorkbenchFormat.js';
-import DashboardEvidence from './DashboardEvidence.jsx';
 import ArrangementExecutor from './ArrangementExecutor.js';
-import WorkbenchDetailPanel from './WorkbenchDetailPanel.jsx';
-import { DelayDiagnosisPanel } from './WorkbenchDelayDiagnosis.jsx';
+import C from './DashboardContract.js';
+import DashboardEvidence from './DashboardEvidence.jsx';
+import { Pager as BasePager, Button, EmptyState, ErrorBox, Issues, MetricValue, Modal } from './ResourceControls.jsx';
 import { object } from './shared/contract/kit.js';
+import React from './shared/runtime/react.js';
+import { DelayDiagnosisPanel } from './WorkbenchDelayDiagnosis.jsx';
+import WorkbenchDetailPanel from './WorkbenchDetailPanel.jsx';
+import WorkbenchFormat from './WorkbenchFormat.js';
+import T from './WorkbenchTerms.js';
 
 // 跳转标签与侧栏视图标题保持同名（web/routes/workbench/navigation_metadata.py VIEW_TITLES）；外协收发在侧栏「现场」组里。
 const navigationLabels = {
@@ -23,10 +23,7 @@ const navigationLabels = {
 
 function navigationTarget(n) {
   C.check(
-    object(n) &&
-      Object.prototype.hasOwnProperty.call(navigationLabels, n.view) &&
-      object(n.context) &&
-      typeof n.enabled === 'boolean',
+    object(n) && Object.hasOwn(navigationLabels, n.view) && object(n.context) && typeof n.enabled === 'boolean',
     '这条记录的跳转目标无效，请刷新后重试。',
   );
   C.check(
@@ -474,7 +471,129 @@ function renderGapReasonGroups(items, label, operations) {
   ));
 }
 
-function Gaps({ categories, selected, analysis }) {
+function usePagedDetail({ path, params, initialItems, initialPage, resetKey, onStale }) {
+  const [state, setState] = React.useState({
+    key: resetKey,
+    items: null,
+    page: null,
+    loading: false,
+    error: null,
+  });
+  const controllerRef = React.useRef(null);
+  const seqRef = React.useRef(0);
+  const onStaleRef = React.useRef(onStale);
+  onStaleRef.current = onStale;
+
+  React.useEffect(() => {
+    seqRef.current += 1;
+    if (controllerRef.current) {
+      controllerRef.current.abort();
+      controllerRef.current = null;
+    }
+    setState((prev) =>
+      prev.key === resetKey ? prev : { key: resetKey, items: null, page: null, loading: false, error: null },
+    );
+    return () => {
+      seqRef.current += 1;
+      if (controllerRef.current) {
+        controllerRef.current.abort();
+        controllerRef.current = null;
+      }
+    };
+  }, [resetKey]);
+
+  const active = state.key === resetKey ? state : null;
+  const currentPage = active && active.page ? active.page : initialPage;
+  const snapshotRef = initialPage.snapshot_ref;
+
+  async function load(nextPage, nextSize) {
+    seqRef.current += 1;
+    const seq = seqRef.current;
+    if (controllerRef.current) controllerRef.current.abort();
+    const controller = new AbortController();
+    controllerRef.current = controller;
+    setState((prev) => ({
+      key: resetKey,
+      items: prev.key === resetKey ? prev.items : null,
+      page: prev.key === resetKey ? prev.page : null,
+      loading: true,
+      error: null,
+    }));
+    try {
+      const res = await C.read(
+        path,
+        {
+          ...params,
+          page: nextPage,
+          size: nextSize,
+          snapshot_ref: snapshotRef,
+        },
+        controller.signal,
+      );
+      if (seq !== seqRef.current || controller.signal.aborted) return;
+      setState({
+        key: resetKey,
+        items: res.data.items,
+        page: res.data.page,
+        loading: false,
+        error: null,
+      });
+    } catch (err) {
+      if (seq !== seqRef.current || controller.signal.aborted) return;
+      if (err && err.code === 'snapshot_stale') {
+        setState((prev) => (prev.key === resetKey ? { ...prev, loading: false, error: null } : prev));
+        onStaleRef.current();
+        return;
+      }
+      setState((prev) => ({
+        key: resetKey,
+        items: prev.key === resetKey ? prev.items : null,
+        page: prev.key === resetKey ? prev.page : null,
+        loading: false,
+        error: err,
+      }));
+    }
+  }
+
+  return {
+    items: active && active.items ? active.items : initialItems,
+    page: currentPage,
+    canPage: initialPage.pages > 1,
+    loading: active ? active.loading : false,
+    error: active ? active.error : null,
+    onPage: (nextPage) => load(nextPage, currentPage.size),
+    onSize: (nextSize) => load(1, nextSize),
+  };
+}
+
+function PagedGapList({ category, kind, label, operations, initialItems, initialPage, resetKey, busy, onStale }) {
+  const params = React.useMemo(() => (kind ? { category, kind } : { category }), [category, kind]);
+  const paged = usePagedDetail({
+    path: '/api/workbench/v1/dashboard/gaps',
+    params,
+    initialItems,
+    initialPage,
+    resetKey,
+    onStale,
+  });
+  return (
+    <>
+      <ErrorBox error={paged.error} />
+      {renderGapReasonGroups(paged.items, label, operations)}
+      {paged.canPage && (
+        <Pager
+          page={paged.page}
+          busy={busy || paged.loading}
+          onPage={paged.onPage}
+          onSize={paged.onSize}
+          label={label + '缺口'}
+        />
+      )}
+    </>
+  );
+}
+
+function Gaps({ categories, selected, analysis, busy, onStale }) {
   const rows = Object.entries(categories).filter(([key]) => selected === 'all' || key === selected),
     seen = new Set(),
     issues = [];
@@ -521,9 +640,9 @@ function Gaps({ categories, selected, analysis }) {
         </details>
       )}
       {rows.map(([key, summary]) => {
-        if (!summary.evaluation_gaps.length) return null;
         if (key === 'external') {
           const gapGroups = summary.evaluation_gap_groups;
+          if (!gapGroups.length) return null;
           const heading = gapGroups.map((group) => group.label + ' ' + group.count + ' ' + group.unit).join(' · ');
           return (
             <details key={key} className="dy-evidence dy-gap-evidence">
@@ -535,22 +654,40 @@ function Gaps({ categories, selected, analysis }) {
                   <h4>
                     {group.label} · {group.count} {group.unit}
                   </h4>
-                  {renderGapReasonGroups(
-                    summary.evaluation_gaps.filter((gap) => gap.kind === group.kind),
-                    group.label,
-                    group.kind === 'completed_unregistered',
-                  )}
+                  <PagedGapList
+                    category="external"
+                    kind={group.kind}
+                    label={group.label}
+                    operations={group.kind === 'completed_unregistered'}
+                    initialItems={summary.evaluation_gaps.filter((gap) => gap.kind === group.kind)}
+                    initialPage={group.page}
+                    resetKey={summary}
+                    busy={busy}
+                    onStale={onStale}
+                  />
                 </section>
               ))}
             </details>
           );
         }
+        const gapPage = summary.evaluation_gap_page;
+        if (!gapPage.total) return null;
         return (
           <details key={key} className="dy-evidence dy-gap-evidence">
             <summary>
-              {C.categories[key]}暂无法评估 · {summary.evaluation_gaps.length} 项
+              {C.categories[key]}暂无法评估 · {gapPage.total} 项
             </summary>
-            {renderGapReasonGroups(summary.evaluation_gaps, C.categories[key], false)}
+            <PagedGapList
+              category={key}
+              kind={null}
+              label={C.categories[key]}
+              operations={false}
+              initialItems={summary.evaluation_gaps}
+              initialPage={gapPage}
+              resetKey={summary}
+              busy={busy}
+              onStale={onStale}
+            />
           </details>
         );
       })}
@@ -747,8 +884,19 @@ function dueOperationLabel(row) {
     .join(' · ');
 }
 
-function ExternalRegistration({ summary, busy, navigate }) {
-  const dueItems = summary ? summary.unregistered_due_items : [];
+const EMPTY_DUE_PAGE = { number: 1, size: 20, total: 0, pages: 1 };
+const EMPTY_PARAMS = {};
+
+function ExternalRegistration({ summary, busy, navigate, onStale }) {
+  const totalCount = summary ? summary.unregistered_due_count : 0;
+  const due = usePagedDetail({
+    path: '/api/workbench/v1/dashboard/external/unregistered-due',
+    params: EMPTY_PARAMS,
+    initialItems: summary ? summary.unregistered_due_items : [],
+    initialPage: summary ? summary.unregistered_due_page : EMPTY_DUE_PAGE,
+    resetKey: summary,
+    onStale,
+  });
   return (
     <section aria-label="外协汇总">
       {summary && (
@@ -783,13 +931,14 @@ function ExternalRegistration({ summary, busy, navigate }) {
       >
         去{navigationLabels.outsourcing}
       </Button>
-      {dueItems.length > 0 && (
+      {totalCount > 0 && (
         <div className="dy-external-due" data-external-due-group>
-          <h4>到期未见发出登记 · {dueItems.length} 道</h4>
+          <h4>到期未见发出登记 · {totalCount} 道</h4>
           <p className="dy-muted">
             以下外协工序在当前正式计划中已到计划开工时间，但尚未登记外协发出；请前往外协收发新增登记。
           </p>
-          <div className="wb-table-frame dy-scroll" data-sticky-head data-sticky-actions>
+          <ErrorBox error={due.error} />
+          <div className="wb-table-frame dy-scroll" data-sticky-head data-sticky-actions aria-busy={due.loading}>
             <table className="wb-table">
               <caption className="wb-sr-only">到期未见发出登记外协工序</caption>
               <thead>
@@ -806,7 +955,7 @@ function ExternalRegistration({ summary, busy, navigate }) {
                 </tr>
               </thead>
               <tbody>
-                {dueItems.map((row) => {
+                {due.items.map((row) => {
                   const operationLabel = dueOperationLabel(row);
                   return (
                     <tr key={row.operation_ref} data-unregistered-due={row.operation_ref}>
@@ -827,7 +976,7 @@ function ExternalRegistration({ summary, busy, navigate }) {
                           className="mini"
                           icon="arrow-right"
                           aria-label={'去新增登记 ' + row.batch_code + ' ' + operationLabel}
-                          disabled={busy}
+                          disabled={busy || due.loading}
                           onClick={() =>
                             navigate({
                               view: 'outsourcing',
@@ -845,6 +994,15 @@ function ExternalRegistration({ summary, busy, navigate }) {
               </tbody>
             </table>
           </div>
+          {due.canPage && (
+            <Pager
+              page={due.page}
+              busy={busy || due.loading}
+              onPage={due.onPage}
+              onSize={due.onSize}
+              label="到期未见发出登记"
+            />
+          )}
         </div>
       )}
     </section>

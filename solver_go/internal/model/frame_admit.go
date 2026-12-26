@@ -76,9 +76,6 @@ func AdmitFrame(req *wire.SolveRequest) (Frame, wire.AdmissionRejection, bool) {
 	if rejection, ok := f.buildCandidates(); !ok {
 		return Frame{}, rejection, false
 	}
-	if f.req.AutoAssign {
-		f.buildHardResourcePool()
-	}
 	f.buildGraph()
 	f.buildSeeds()
 	f.buildOutsideOwners()

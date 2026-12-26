@@ -5,7 +5,7 @@ import { text, time, hoursText, Table, Grid } from './ReportTable.jsx';
 import ReportAPI from './ReportAPI.js';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import WorkbenchTerms from './WorkbenchTerms.js';
-import WorkbenchFormat from './WorkbenchFormat.js';
+import WorkbenchFormat, { currentReportValue } from './WorkbenchFormat.js';
 import WorkbenchDetailPanel from './WorkbenchDetailPanel.jsx';
 import WorkbenchPageContext from './WorkbenchPageContext.jsx';
 import { EmptyState } from './ResourceControls.jsx';
@@ -24,56 +24,75 @@ const revisionColumns = [
 ];
 
 function Evidence({ record }) {
+  const history = record.correction_history;
+  const { first, latest, correctionCount } = WorkbenchFormat.reportHistorySummary(history);
+  const hoursApplicable = record.processing_hours_applicable;
   return (
     <details className="rw-limitations rw-record-evidence">
       <summary>
         {record.record_kind_label} · {record.report_no} · {time(record.event_time, '未知')}
       </summary>
       <p>
-        登记时间：{time(record.recorded_at)}；报工来源：{WorkbenchTerms.report_sources[record.source]}；记录人：
-        {text(record.local_operator)}；经办人：{text(record.declared_operator)}
+        登记时间：{time(first.recorded_at)}；报工来源：{WorkbenchTerms.report_sources[record.source]}；首次记录人：
+        {text(first.local_operator)}；首次经办人：{currentReportValue(first.declared_operator)}
+        {correctionCount > 0 &&
+          '；最近修改时间：' +
+            time(latest.recorded_at) +
+            '；最近记录人：' +
+            text(latest.local_operator) +
+            '；最近经办人：' +
+            currentReportValue(latest.declared_operator)}
       </p>
-      <h4>逐次报工更正记录（{record.correction_history.length} 次）</h4>
-      {record.correction_history.map((revision) => (
-        <details key={revision.revision_ref}>
-          <summary>
-            {WorkbenchTerms.report_actions[revision.action]} · {time(revision.recorded_at)}
-          </summary>
-          <p>
-            原因：{revision.reason || '无'}；记录人：{text(revision.local_operator)}；经办人：
-            {text(revision.declared_operator)}
-          </p>
-          <Grid
-            caption="报工更正前后的值"
-            label="报工更正前后的值"
-            rowKey={(row) => row.field}
-            columns={revisionColumns}
-            rows={fields.map(([key, label]) => ({
-              field: key,
-              label,
-              before:
-                revision.before === null
-                  ? '新增，无原值'
-                  : WorkbenchFormat.reportRevisionValue(key, revision.before[key], {
-                      hoursApplicable: record.processing_hours_applicable,
-                    }),
-              after: WorkbenchFormat.reportRevisionValue(key, revision.after[key], {
-                hoursApplicable: record.processing_hours_applicable,
-              }),
-            }))}
-          />
-          <WorkbenchReference
-            entries={{
-              版本编号: revision.revision_ref,
-              结果编号: revision.receipt_ref,
-              原设备编号: revision.before && revision.before.actual_machine_ref,
-              新设备编号: revision.after.actual_machine_ref,
-              原人员编号: revision.before && revision.before.actual_operator_ref,
-              新人员编号: revision.after.actual_operator_ref,
-            }}
-          />
-        </details>
-      ))}
+      <h4>逐次报工更正记录（补齐及更正 {correctionCount} 次）</h4>
+      {history.map((revision, index) => {
+        const cover = WorkbenchFormat.reportTemporaryCoverTransition(history, index, {
+          applicable: hoursApplicable,
+        });
+        return (
+          <details key={revision.revision_ref}>
+            <summary>
+              {WorkbenchTerms.report_actions[revision.action]} · {time(revision.recorded_at)}
+            </summary>
+            <p>
+              原因：{revision.reason || '无'}；记录人：{text(revision.local_operator)}；经办人：
+              {currentReportValue(revision.declared_operator)}
+            </p>
+            <Grid
+              caption="报工更正前后的值"
+              label="报工更正前后的值"
+              rowKey={(row) => row.field}
+              columns={revisionColumns}
+              rows={[
+                ...fields.map(([key, label]) => ({
+                  field: key,
+                  label,
+                  before:
+                    revision.before === null
+                      ? '新增，无原值'
+                      : WorkbenchFormat.reportRevisionValue(key, revision.before[key], { hoursApplicable }),
+                  after: WorkbenchFormat.reportRevisionValue(key, revision.after[key], { hoursApplicable }),
+                })),
+                {
+                  field: 'temporary_cover',
+                  label: '临时顶班',
+                  before: cover.before,
+                  after: cover.after,
+                },
+              ]}
+            />
+            <WorkbenchReference
+              entries={{
+                版本编号: revision.revision_ref,
+                结果编号: revision.receipt_ref,
+                原设备编号: revision.before && revision.before.actual_machine_ref,
+                新设备编号: revision.after.actual_machine_ref,
+                原人员编号: revision.before && revision.before.actual_operator_ref,
+                新人员编号: revision.after.actual_operator_ref,
+              }}
+            />
+          </details>
+        );
+      })}
     </details>
   );
 }

@@ -11,6 +11,7 @@ from core.shared.local_datetime import LocalWindow, datetime_to_us
 from .base_repo import BaseRepository
 from .schedule_version_archive_repo import ACTIVE_CHASSIS_BATCH_IDS_SQL
 from .sqlite_rows import batch_execution_summary_sql
+from .workbench_execution_repo import in_use_schedule_row_sql
 
 HISTORY_HEADER_COLUMNS = (
     "version, plan_ref, schedule_time, adopted_at, "
@@ -41,7 +42,7 @@ def official_adoption_entry(
     source_kind: str,
     ref_value: str,
 ) -> Optional[Dict[str, Any]]:
-    """Official adoption entry joined to ScheduleHistory and WorkbenchCommandReceipts via plan_version/receipt_ref.
+    """Official adoption entry joined to ScheduleHistory via plan_version; committed_at_utc is read from times_json.
 
     Frozen-baseline checks in candidate and trial adoption together with monotonic official version advancement
     guarantee at most 1 row per candidate_ref / scenario_ref on the official timeline. ``source_kind`` is emitted
@@ -49,11 +50,10 @@ def official_adoption_entry(
     """
     ref_column, history_columns_sql = _ADOPTION_ENTRY_SPEC[source_kind]
     row = conn.execute(
-        f"SELECT e.receipt_ref, e.request_key, r.committed_at_utc, "
+        f"SELECT e.receipt_ref, e.request_key, json_extract(e.times_json, '$.committed_at_utc') AS committed_at_utc, "
         f"{history_columns_sql} "
         f"FROM WorkbenchHistoryEntries e "
         f"JOIN ScheduleHistory h ON h.version = e.plan_version "
-        f"JOIN WorkbenchCommandReceipts r ON r.receipt_ref = e.receipt_ref "
         f"WHERE e.timeline = 'official' AND e.source_kind = '{source_kind}' AND e.{ref_column} = ? "
         f"LIMIT 1",
         (ref_value,),
@@ -86,7 +86,7 @@ def schedule_row_columns(plan_alias: str) -> str:
         f"{p}.operator_id, {p}.operator_ref, {p}.operator_label, "
         f"{p}.supplier_id, {p}.supplier_ref, {p}.supplier_label, "
         "s.retention_reason, s.basis_kind, "
-        "s.entry_report_ref, s.exit_report_ref, s.pause_ref, s.first_actual_start_us, "
+        "s.entry_report_ref, s.exit_report_ref, s.pause_ref, s.continuation_report_ref, s.first_actual_start_us, "
         "s.created_at"
     )
 
@@ -567,9 +567,9 @@ class SchedulePlanQueryRepository(BaseRepository):
         end: datetime,
         limit: int,
     ) -> List[Dict[str, Any]]:
-        """当前版本 ``basis_kind = 'planned'`` 的计划行里排在 ``machine_ids``（调用方已去重的设备编号集合）上、
+        """当前版本 ``basis_kind = 'planned'`` 的在用计划行里排在 ``machine_ids``（调用方已去重的设备编号集合）上、
         与半开时间窗 ``[start, end)`` 两端严格交叠的正时长行：只读 Schedule 自己的设备与起止微秒，不连人员、批次与批次工序。
-        零时长点事件不占设备时长，在 SQL 里就排除，不读出也不计入 ``limit``；最多返回 ``limit + 1`` 行供调用方判超限。"""
+        零时长点事件与已退出在用的行在 SQL 里即排除，不读出也不计入 ``limit``；最多返回 ``limit + 1`` 行供调用方判超限。"""
         start_us, end_us = datetime_to_us(start), datetime_to_us(end)
         return self.fetchall(
             "SELECT s.machine_id, s.start_us, s.end_us "
@@ -577,45 +577,102 @@ class SchedulePlanQueryRepository(BaseRepository):
             "CROSS JOIN Schedule s ON s.version = ? AND s.machine_id = m.value "
             "AND " + planned_machine_span_predicate("s.") + " "
             "AND s.end_us > ? AND s.start_us < ? "
+            "AND " + in_use_schedule_row_sql("s") + " "
             "LIMIT ?",
             (json.dumps(list(machine_ids)), version, start_us, end_us, limit + 1),
         )
 
-    def list_overdue_base_rows(
+    def list_utilization_operation_rows(
         self,
         *,
         version: int,
+        start: datetime,
+        end: datetime,
+        limit: int,
     ) -> List[Dict[str, Any]]:
-        """当前正式计划 ``version`` 的超期底稿：当下每个填了交期的批次，各带整数微秒完工时刻 ``finish_us`` 与它的依据
-        ``finish_basis``。
-        凡按台账整批有效完工（无论是否仍排在该版本内或已结案退出）均优先取最晚实际完工，依据是 ``"actual"``；否则批次
-        仍在该版本的在用底盘里（``ACTIVE_CHASSIS_BATCH_IDS_SQL``），且当下全部工序都按工序永久编号在该版本排齐时，取最晚结束时刻即计划
-        完工（零工时点事件开工即完工，照样计入），依据是 ``"planned"``；其余（未排程、已撤出，或仅部分工序已排、仍有
-        待料/未排工序）两者都是 None，过交期后按未排程超期单列。"""
+        """当前版本在用自制工序里，非执行种子正时长计划区间与半开窗 ``[start, end)`` 相交或存在冻结历史段与窗口
+        正交的排程行（按 ``operation_ref`` 去重，外协、点事件与已退出在用的行在 SQL 层即排除，不计入 ``limit``）；
+        最多返回 ``limit + 1`` 行供调用方按工序数判超限。"""
+        normalized = int(version)
+        start_us, end_us = datetime_to_us(start), datetime_to_us(end)
+        in_use = in_use_schedule_row_sql("s")
+        return self.fetchall(
+            "WITH matched_ops(operation_ref) AS ("
+            "SELECT s.operation_ref FROM Schedule s "
+            "WHERE s.version = ? AND s.source = 'internal' "
+            "AND s.basis_kind <> 'execution_seed' AND s.is_point_event = 0 "
+            "AND s.start_us < ? AND s.end_us > ? "
+            f"AND {in_use} "
+            "UNION "
+            "SELECT f.operation_ref FROM ScheduleFrozenSegments f "
+            "JOIN Schedule s ON s.version = f.version AND s.operation_ref = f.operation_ref "
+            "WHERE f.version = ? AND f.end_us > ? AND f.start_us < ? "
+            f"AND s.source = 'internal' AND {in_use}"
+            ") "
+            "SELECT s.operation_ref, s.source, s.retention_reason, "
+            "s.start_us, s.end_us, "
+            "s.machine_id, s.machine_ref, s.machine_label, "
+            "s.operator_id, s.operator_ref, s.operator_label "
+            "FROM matched_ops mo "
+            "CROSS JOIN Schedule s ON s.version = ? AND s.operation_ref = mo.operation_ref "
+            "ORDER BY s.start_us ASC, s.id ASC "
+            "LIMIT ?",
+            (normalized, end_us, start_us, normalized, start_us, end_us, normalized, limit + 1),
+        )
+
+    def _list_live_batch_delivery_facts(
+        self,
+        *,
+        version: int,
+        where_sql: str,
+        where_params: Sequence[Any],
+        order_by: str,
+    ) -> List[Dict[str, Any]]:
+        """共享的逐批实时交付事实读取原语（超期报表与值班台交期风险同源）。
+
+        每条返回活表当前批次头（含永久 ``batch_ref`` 与当前 ``due_date``）、在用底盘标志、当下活表工序数与
+        当前正式版已排工序数、版本待料工序数、部分最晚计划结束微秒，以及整批完工时刻 ``finish_us`` 与依据
+        ``finish_basis``（整批有效实绩完工优先于在用底盘全部活工序排齐的计划完工）。"""
+        ver = int(version)
         sql = f"""
             WITH planned AS (
               SELECT
+                r_batch.ref AS batch_ref,
                 b.batch_id AS batch_id,
                 b.part_no AS part_no,
                 b.part_name AS part_name,
                 b.quantity AS quantity,
+                b.priority AS priority,
                 CAST(b.due_date AS TEXT) AS due_date,
                 CASE
                   WHEN b.batch_id IN ({ACTIVE_CHASSIS_BATCH_IDS_SQL}) THEN 1
                   ELSE 0
                 END AS in_active_chassis,
+                COUNT(bo.id) AS operation_count,
+                COUNT(s.id) AS scheduled_operation_count,
+                MAX(s.end_us) AS partial_finish_us,
+                (
+                  SELECT COUNT(*)
+                  FROM ScheduleDeferredOperations d
+                  WHERE d.version = ? AND d.batch_ref = r_batch.ref
+                ) AS deferred_operation_count,
                 CASE
                   WHEN COUNT(bo.id) > 0 AND COUNT(s.id) = COUNT(bo.id)
                   THEN MAX(s.end_us)
                 END AS raw_max_end_us
               FROM Batches b
+              JOIN WorkbenchEntityRefs r_batch
+                ON r_batch.kind = 'batch' AND r_batch.active = 1 AND r_batch.entity_key = b.batch_id
               LEFT JOIN BatchOperations bo ON bo.batch_id = b.batch_id
               LEFT JOIN WorkbenchPlanSourceRefs r ON r.active = 1 AND r.source_key = CAST(bo.id AS TEXT)
               LEFT JOIN Schedule s ON s.version = ? AND s.operation_ref = r.ref
-              WHERE b.due_date IS NOT NULL AND TRIM(CAST(b.due_date AS TEXT)) <> ''
+              WHERE {where_sql}
               GROUP BY b.batch_id
             )
-            SELECT p.batch_id, p.part_no, p.part_name, p.quantity, p.due_date, p.in_active_chassis,
+            SELECT p.batch_ref, p.batch_id, p.part_no, p.part_name, p.quantity, p.priority, p.due_date,
+                   p.in_active_chassis, p.operation_count, p.scheduled_operation_count,
+                   p.deferred_operation_count,
+                   CASE WHEN p.in_active_chassis = 1 THEN p.partial_finish_us END AS partial_finish_us,
                    CASE WHEN p.in_active_chassis = 1 THEN p.raw_max_end_us END AS max_end_us,
                    CASE WHEN ex.op_cnt = ex.done_cnt
                         THEN ex.last_actual_end END AS actual_end
@@ -623,9 +680,9 @@ class SchedulePlanQueryRepository(BaseRepository):
             LEFT JOIN ({
             batch_execution_summary_sql("o.batch_id IN (SELECT batch_id FROM planned)")
         }) ex ON ex.batch_id = p.batch_id
-            ORDER BY p.due_date ASC, p.batch_id ASC
+            ORDER BY {order_by}
         """
-        rows = self.fetchall(sql, (int(version), int(version)))
+        rows = self.fetchall(sql, (ver, ver, ver, *where_params))
         for row in rows:
             row["in_active_chassis"] = bool(row["in_active_chassis"])
             max_end_us, actual_end = row.pop("max_end_us"), row.pop("actual_end")
@@ -636,3 +693,46 @@ class SchedulePlanQueryRepository(BaseRepository):
             else:
                 row["finish_us"], row["finish_basis"] = None, None
         return rows
+
+    def list_overdue_base_rows(
+        self,
+        *,
+        version: int,
+    ) -> List[Dict[str, Any]]:
+        """当前正式计划 ``version`` 的超期底稿：全部填了交期的活批次（含已结案实绩与范围外未排程超期）。"""
+        return self._list_live_batch_delivery_facts(
+            version=version,
+            where_sql="b.due_date IS NOT NULL",
+            where_params=(),
+            order_by="p.due_date ASC, p.batch_id ASC",
+        )
+
+    def list_active_chassis_delivery_facts(
+        self,
+        *,
+        version: int,
+    ) -> List[Dict[str, Any]]:
+        """当前正式计划 ``version`` 在用底盘批次的逐批实时交付事实（含未填交期与整批待料，不含已删/已撤出批次）。"""
+        ver = int(version)
+        return self._list_live_batch_delivery_facts(
+            version=ver,
+            where_sql=f"b.batch_id IN ({ACTIVE_CHASSIS_BATCH_IDS_SQL})",
+            where_params=(ver,),
+            order_by="p.batch_id ASC",
+        )
+
+    def get_active_chassis_delivery_fact(
+        self,
+        *,
+        version: int,
+        batch_ref: str,
+    ) -> Optional[Dict[str, Any]]:
+        """单批在用底盘实时交付事实（批次已删除、已撤出或不在当前正式计划在用底盘时返回 None）。"""
+        ver = int(version)
+        rows = self._list_live_batch_delivery_facts(
+            version=ver,
+            where_sql=f"r_batch.ref = ? AND b.batch_id IN ({ACTIVE_CHASSIS_BATCH_IDS_SQL})",
+            where_params=(batch_ref, ver),
+            order_by="p.batch_id ASC",
+        )
+        return rows[0] if rows else None

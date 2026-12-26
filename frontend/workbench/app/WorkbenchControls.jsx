@@ -1,9 +1,9 @@
+import { EmptyState, focusableItems, Pager } from './ResourceControls.jsx';
 import React, { createPortal, flushSync } from './shared/runtime/react.js';
 import B from './WorkbenchControlBridge.js';
+import WorkbenchDatePicker from './WorkbenchDatePicker.jsx';
 import WorkbenchDatePickerModel from './WorkbenchDatePickerModel.js';
 import WorkbenchSelectMenu from './WorkbenchSelectMenu.jsx';
-import WorkbenchDatePicker from './WorkbenchDatePicker.jsx';
-import { EmptyState, Pager } from './ResourceControls.jsx';
 
 function usePrintLayout() {
   const [printing, setPrinting] = React.useState(() => window.matchMedia('print').matches);
@@ -39,14 +39,17 @@ function WorkbenchControls() {
   const [opened, setOpened] = React.useState(null),
     current = React.useRef(null),
     popup = React.useRef(null),
-    menu = React.useRef(null);
+    menu = React.useRef(null),
+    openSeq = React.useRef(0),
+    focusedOpenId = React.useRef(0);
   const [position, setPosition] = React.useState({ left: 0, top: 0, visibility: 'hidden' });
   const id = React.useId().replace(/:/g, '') + '-control-options';
-  function close(focus) {
+  function close(focus, { sync = false } = {}) {
     const owner = current.current && current.current.owner;
     current.current = null;
     menu.current = null;
-    setOpened(null);
+    if (sync) flushSync(() => setOpened(null));
+    else setOpened(null);
     if (focus && owner && B.available(owner)) owner.focus({ preventScroll: true });
   }
   function open(owner) {
@@ -58,7 +61,13 @@ function WorkbenchControls() {
     }
     close(false);
     owner.focus({ preventScroll: true });
-    const value = { owner, type, value: owner.value, portal: owner.closest('[role="dialog"]') || document.body };
+    const value = {
+      id: ++openSeq.current,
+      owner,
+      type,
+      value: owner.value,
+      portal: owner.closest('[role="dialog"]') || document.body,
+    };
     current.current = value;
     setPosition({ left: 0, top: 0, visibility: 'hidden' });
     setOpened(value);
@@ -99,11 +108,15 @@ function WorkbenchControls() {
           close(true);
           return;
         }
+        if (
+          value.type === 'select' &&
+          event.key === 'Tab' &&
+          (event.target === value.owner || (popup.current && popup.current.contains(event.target)))
+        ) {
+          close(true, { sync: true });
+          return;
+        }
         if (value.type === 'select' && event.target === value.owner) {
-          if (event.key === 'Tab') {
-            close(false);
-            return;
-          }
           if (menu.current) {
             menu.current(event);
             event.stopImmediatePropagation();
@@ -111,12 +124,14 @@ function WorkbenchControls() {
           return;
         }
         if (event.key === 'Tab' && popup.current && popup.current.contains(event.target)) {
-          const fields = Array.from(
-            popup.current.querySelectorAll('button:not(:disabled),input:not(:disabled),[tabindex="0"]'),
-          ).filter((node) => node.getClientRects().length);
+          const fields = focusableItems(popup.current);
+          if (!fields.length) return;
           const first = fields[0],
             last = fields[fields.length - 1];
-          if ((event.shiftKey && event.target === first) || (!event.shiftKey && event.target === last)) {
+          if (
+            (event.shiftKey && (event.target === first || !fields.includes(event.target))) ||
+            (!event.shiftKey && (event.target === last || !fields.includes(event.target)))
+          ) {
             event.preventDefault();
             (event.shiftKey ? last : first).focus();
           }
@@ -228,12 +243,6 @@ function WorkbenchControls() {
     }
     window.addEventListener('resize', viewportChanged);
     document.addEventListener('scroll', viewportChanged, true);
-    if (opened.type !== 'select' && popup.current) {
-      const first =
-        popup.current.querySelector('[data-picker-initial]') ||
-        popup.current.querySelector('input:not(:disabled),button:not(:disabled)');
-      (first || popup.current).focus({ preventScroll: true });
-    }
     return () => {
       observer.disconnect();
       size.disconnect();
@@ -245,6 +254,18 @@ function WorkbenchControls() {
       });
     };
   }, [opened, id]);
+  React.useLayoutEffect(() => {
+    if (!opened || opened.type === 'select' || position.visibility !== 'visible' || !popup.current) return;
+    if (focusedOpenId.current === opened.id) return;
+    focusedOpenId.current = opened.id;
+    const initial = popup.current.querySelector('[data-picker-initial]');
+    const items = focusableItems(popup.current);
+    const target =
+      (initial && !initial.matches(':disabled') && initial.getClientRects().length ? initial : null) ||
+      items[0] ||
+      popup.current;
+    target.focus({ preventScroll: true });
+  }, [opened, position.visibility]);
   if (!opened) return null;
   const owner = opened.owner;
   function commit(value) {
@@ -286,9 +307,10 @@ function WorkbenchControls() {
       tabIndex={-1}
     >
       {opened.type === 'select' ? (
-        <WorkbenchSelectMenu owner={owner} id={id} menuRef={menu} onCommit={commit} />
+        <WorkbenchSelectMenu key={opened.id} owner={owner} id={id} menuRef={menu} onCommit={commit} />
       ) : (
         <WorkbenchDatePicker
+          key={opened.id}
           type={opened.type}
           value={opened.value}
           valueAttribute={owner.getAttribute('value')}

@@ -16,7 +16,8 @@ _TABLES = {**RESOURCE_KEYS, "supplier": ("Suppliers", "supplier_id")}
 
 def _public_status(kind):
     """The shared public-status rule over this scope's ``source`` and ``profile`` aliases."""
-    return public_status_sql(kind, "source.status", "profile.inactive_reason")
+    reason = "source.inactive_reason" if kind == "supplier" else "profile.inactive_reason"
+    return public_status_sql(kind, "source.status", reason)
 
 
 class WorkbenchResourceQueryRepository(BaseRepository):
@@ -61,13 +62,13 @@ class WorkbenchResourceQueryRepository(BaseRepository):
     def _scope(self, query, keys: Optional[Sequence[str]] = None):
         table, key = _TABLES[query.kind]
         source = f" FROM {table} AS source"
-        if query.kind in ("operator", "supplier"):
-            profile = "WorkbenchOperatorProfiles" if query.kind == "operator" else "WorkbenchSupplierProfiles"
-            source += f" LEFT JOIN {profile} AS profile ON profile.{key}=source.{key}"
+        if query.kind == "operator":
+            source += f" LEFT JOIN WorkbenchOperatorProfiles AS profile ON profile.{key}=source.{key}"
         conditions, params = [], []
         if query.query:
-            conditions.append(f"(instr(lower(source.{key}),lower(?)) > 0 OR instr(lower(source.name),lower(?)) > 0)")
-            params.extend([query.query] * 2)
+            needle = query.query.casefold()
+            conditions.append(f"(instr(aps_casefold(source.{key}), ?) > 0 OR instr(aps_casefold(source.name), ?) > 0)")
+            params.extend((needle, needle))
         if query.status is not None:
             conditions.append(_public_status(query.kind) + "=?")
             params.append(query.status)

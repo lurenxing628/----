@@ -169,23 +169,18 @@ class WorkbenchSupplierService:
             fields["name"] = payload["label"]
         related = {}
         if action == "create":
-            # 新建没有已存状态：状态缺省为启用，停用原因与外协工种都是从无到有。
+            # 新建没有已存状态：状态缺省为启用，停用原因随主表同句落库，外协工种从无到有。
             status, reason = self._stored_status(fields.pop("status", "active"))
             fields["status"] = status
-            if reason is not None:
-                related["reason"] = reason, False
+            fields["inactive_reason"] = reason
             if selected_op_types:
                 related["op_types"] = set(), selected_op_types
             return ResourceChange(action, code, identity, fields, related)
         supplier = checked["supplier"]
-        profile = supplier["profile"]
         if "status" in fields:
             status, reason = self._stored_status(fields.pop("status"))
             fields["status"] = status
-            stored_reason = profile["inactive_reason"] if profile else None
-            effective_reason = stored_reason if status == supplier["status"] else None
-            if reason != effective_reason:
-                related["reason"] = reason, profile is not None
+            fields["inactive_reason"] = reason
         if selected_op_types is not None:
             existing = {item["identity"]["entity_key"] for item in supplier["op_types"]}
             if existing != selected_op_types:
@@ -204,7 +199,7 @@ class WorkbenchSupplierService:
     @staticmethod
     def _affects_process_workflow(change: ResourceChange) -> bool:
         return change.action == "update" and (
-            "status" in change.fields or "reason" in change.related or "op_types" in change.related
+            "status" in change.fields or "inactive_reason" in change.fields or "op_types" in change.related
         )
 
     def apply_prepared_many(self, changes: Sequence[ResourceChange], *, now: datetime) -> List[WorkbenchCommandOutcome]:
@@ -225,9 +220,6 @@ class WorkbenchSupplierService:
                 self._suppliers.update(code, change.fields)
             if "op_types" in change.related:
                 self._query.replace_op_types(code, *change.related["op_types"])
-            if "reason" in change.related:
-                reason, exists = change.related["reason"]
-                self._query.write_reason(code, reason, exists=exists)
             if self._affects_process_workflow(change):
                 affected_suppliers.append(code)
         if affected_suppliers:

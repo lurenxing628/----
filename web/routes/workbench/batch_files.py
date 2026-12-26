@@ -24,7 +24,7 @@ from web.public_token_registry import resolve_public_token
 from .api_responses import api_endpoint
 from .batch_context import BODY, PREVIEW_SCOPE, STALE, admit_preview, load_preview, retry_message, save_preview
 from .read_context import bind_read_snapshot, current_snapshot_time, fact_value, resolve_read_snapshot, unbound_snapshot
-from .request_json import command_body, read_json_body, rejecter, single_value_arguments
+from .request_json import command_body, read_json_body, read_upload_file, rejecter, single_value_arguments
 from .resource_action_context import ROW_NOT_IMPORTED, file_response, issues_query_ref
 from .write_context import preview_write_context
 
@@ -81,7 +81,7 @@ def batch_import_preview():
             raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
 
     verify_snapshot(reader.facts.current_fingerprint())
-    content = upload.stream.read(MAX_BYTES + 1)
+    content = read_upload_file("批次文件超过 10 MB 上限，请缩小或拆分文件后重新点「开始预检」。", limit=MAX_BYTES)
     mode = request.form["mode"]
     parsed = WorkbenchBatchFileService.read(content, mode)
     if mode in ("append", "overwrite"):

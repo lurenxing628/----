@@ -215,7 +215,6 @@ class PlanOccupancy:
         selected,
         occupancy: VersionOccupancy,
         sources: Optional[Mapping[str, Any]],
-        include_segments: bool,
     ):
         rows, window = selected.rows, selected.window
         start_us = window.bounds_us[0]
@@ -269,9 +268,7 @@ class PlanOccupancy:
         }
         self.cells = {}
         for kind, key in sorted(operations):
-            subject = self.queries.subject(
-                source, kind, key, segments=True, multi_only=not include_segments, conflict_segments=True
-            )
+            subject = self.queries.subject(source, kind, key, conflict_segments=True)
             self.cells[kind, key] = subject, self.queries.window(subject, *window.bounds_us, whole=True)
         self.constraints.submit()
         self.queries.submit()
@@ -291,7 +288,6 @@ class PlanOccupancy:
             **self.occupancy.labels,
         }
         public = []
-        segments_complete = True
         for (kind, key), (subject, query) in self.cells.items():
             facts = result.subject(subject)
             row = self._resource(
@@ -304,7 +300,6 @@ class PlanOccupancy:
                 labels[kind, key],
             )
             public.append(row)
-            segments_complete = segments_complete and not facts.segments_truncated
         # 班表因范围、组合或记录超限读不出时，整份占用先说明这条具体原因，再列各安排的约束问题。
         reason = calendar_facts["reason"]
         issues = ([issue(reason)] if reason is not None else []) + RowConstraints.issues(response)
@@ -323,7 +318,6 @@ class PlanOccupancy:
             "basis": "selected_plan_only",
             "resources": public,
             "issues": issues,
-            "segments_complete": segments_complete,
         }
 
     def _resource(self, kind, key, cell, facts, calendar, resources, label):
@@ -386,9 +380,5 @@ class PlanOccupancy:
             conflict_basis="work_calendar_reservation_overlap",
             issues=issues,
             conflict_segments=conflict_segments,
-            segments=[
-                {"start": us_to_iso(seg.start_us), "end": us_to_iso(seg.end_us), "concurrent_operations": seg.layers}
-                for seg in facts.segments
-            ],
         )
         return row

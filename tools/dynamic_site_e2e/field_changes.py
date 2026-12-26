@@ -5,17 +5,18 @@ every run: tasks that ended before that instant can be reported, the straddled o
 
 from collections import defaultdict
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
-from web.bootstrap.sample_constraint_checks import require
-from web.bootstrap.sample_http import BASE, SampleClient
+from web.sample_suite.sample_constraint_checks import require
+from web.sample_suite.sample_http import BASE, SampleClient
 
 from .facts import FieldChanges, FieldFact
 from .report import Summary
-from .scheduling import entity_rows
-from .site import FactoryClock, request_key
+from .site import FactoryClock
 from .site_targets import (
-    downtime_target,
+    ShiftCalendar,
+    SiteIndex,
     first_internal_rows,
     other_machine_target,
     paused_target,
@@ -34,6 +35,15 @@ def _second(value: str, *, up: bool) -> datetime:
     return moment.replace(microsecond=0) + timedelta(seconds=1 if up else 0)
 
 
+def _decimal_hours(start: datetime, end: datetime, *, require_hundredths: bool) -> Decimal:
+    """Valid positive hours <= actual duration, expressed in hundredths; when ``require_hundredths`` is set, pick a
+    non-tenths two-decimal value (e.g. 2.00h -> 1.99, 1.20h -> 1.19) to exercise decimal precision end-to-end."""
+    max_centis = int((end - start).total_seconds()) // 36
+    require(max_centis > 0, f"报工时长不足 0.01 小时：{start}~{end}")
+    centis = max_centis - 1 if require_hundredths and max_centis % 10 == 0 else max_centis
+    return Decimal(centis) / Decimal(100)
+
+
 def _field_task(client: SampleClient, task_ref: str) -> Dict[str, Any]:
     return client.post(BASE + "/execution/tasks/" + task_ref, {})["data"]["task"]
 
@@ -47,21 +57,30 @@ def _report(
     end: datetime,
     quantity: int,
     machine_ref: str,
-) -> FieldFact:
-    """Submit one production report on v1 task ``row`` and read back its execution state."""
+    *,
+    require_hundredths: bool = False,
+) -> Tuple[FieldFact, Dict[str, Any]]:
+    """Submit one production report on v1 task ``row``, capture its ``report_ref``, and read back its task detail."""
     task = _field_task(client, row["task_ref"])
     operator_ref = task["planned_operator_ref"]
+    effective_hours = _decimal_hours(start, end, require_hundredths=require_hundredths)
     value = {
         "actual_start": start.isoformat(),
         "actual_end": end.isoformat(),
         "completed_quantity": quantity,
-        "effective_processing_hours": (end - start).total_seconds() / 3600,
+        "effective_processing_hours": float(effective_hours),
         "actual_machine_ref": machine_ref,
         "actual_operator_ref": operator_ref,
         "remark": "[动态现场闭环] " + label,
     }
-    client.command(BASE + "/execution/tasks/" + row["task_ref"] + "/reports", task["execution"]["write_context"], value)
-    execution = _field_task(client, row["task_ref"])["execution"]
+    receipt = client.command(
+        BASE + "/execution/tasks/" + row["task_ref"] + "/reports", task["execution"]["write_context"], value
+    )
+    report_rows = receipt["data"]["rows"]
+    require(len(report_rows) == 1 and bool(report_rows[0]["report_ref"]), f"{label} 报工回执缺少 report_ref：{receipt}")
+    report_ref = report_rows[0]["report_ref"]
+    after = _field_task(client, row["task_ref"])
+    execution = after["execution"]
     state = "complete" if quantity == task["quantity"] else "partial"
     require(
         execution["execution_state"] == state
@@ -72,24 +91,35 @@ def _report(
             {key: execution[key] for key in ("execution_state", "known_completed_quantity", "remaining_quantity")},
         ),
     )
-    return FieldFact(
-        kind,
-        label,
-        row["task_ref"],
-        row["operation_ref"],
-        row["batch_id"],
-        start,
-        end,
-        quantity,
-        machine_ref,
-        operator_ref,
+    return (
+        FieldFact(
+            kind=kind,
+            label=label,
+            task_ref=row["task_ref"],
+            operation_ref=row["operation_ref"],
+            batch_id=row["batch_id"],
+            report_ref=report_ref,
+            actual_start=start,
+            actual_end=end,
+            quantity=quantity,
+            effective_hours=effective_hours,
+            machine_ref=machine_ref,
+            operator_ref=operator_ref,
+        ),
+        after,
     )
 
 
-def _progress(client: SampleClient, operation_ref: str, action: str, value: Dict[str, str]) -> Dict[str, Any]:
+def _progress(client: SampleClient, task: Mapping[str, Any], action: str, value: Dict[str, Any]) -> Dict[str, Any]:
+    execution = task["execution"]
+    basis = {
+        "task_ref": task["task_ref"],
+        "execution_state": execution["execution_state"],
+        "previous_estimated_finish_at": execution["finish_estimate"],
+    }
     receipt = client.post(
-        BASE + "/execution/operations/" + operation_ref + "/" + action,
-        {"request_key": request_key(client), "input": dict(value, declared_operator=DECLARED)},
+        BASE + "/execution/operations/" + task["operation_ref"] + "/" + action,
+        {"request_key": client.request_key(), "input": {**basis, **value, "declared_operator": DECLARED}},
     )
     require(receipt["result"] == "committed", f"现场进度 {action} 没有提交：{receipt}")
     return receipt["data"]
@@ -104,93 +134,104 @@ def batches(rows: Sequence[Row]) -> Dict[str, List[Row]]:
 
 def _report_changes(
     client: SampleClient,
+    site_index: SiteIndex,
+    calendar: ShiftCalendar,
     first: Sequence[Row],
     rows: Sequence[Row],
     now: datetime,
     wip: Row,
     op_types: Mapping[str, str],
-) -> Tuple[List[FieldFact], datetime, datetime, datetime]:
+) -> Tuple[List[FieldFact], datetime, str, datetime, datetime]:
     used = {wip["batch_id"]}
-    paused, resume_at = paused_target(client, first, rows, batches(rows), now, [wip["batch_id"]])
+    paused, resume_at = paused_target(calendar, site_index, first, rows, batches(rows), now, [wip["batch_id"]])
     used.add(paused["batch_id"])
     past = [row for row in first if row["batch_id"] not in used and datetime.fromisoformat(row["end"]) <= now]
     complete = past[0]
     used.add(complete["batch_id"])
     other, other_machine = other_machine_target(
-        client, [row for row in past if row["batch_id"] not in used], rows, op_types, entity_rows(client, "machine")
+        site_index, [row for row in past if row["batch_id"] not in used], rows, op_types
     )
-    facts = [
-        _report(
-            client,
-            "complete",
-            "①完工报工",
-            complete,
-            _second(complete["start"], up=True),
-            _second(complete["end"], up=False),
-            complete["quantity"],
-            complete["machine_ref"],
-        )
-    ]
+    complete_fact, _ = _report(
+        client,
+        "complete",
+        "①完工报工",
+        complete,
+        _second(complete["start"], up=True),
+        _second(complete["end"], up=False),
+        complete["quantity"],
+        complete["machine_ref"],
+        require_hundredths=True,
+    )
     start = _second(wip["start"], up=True)
-    facts.append(
-        _report(client, "continuation", "②在制续占", wip, start, now, wip["quantity"] // 2, wip["machine_ref"])
+    wip_fact, wip_task = _report(
+        client, "continuation", "②在制续占", wip, start, now, wip["quantity"] // 2, wip["machine_ref"]
     )
     estimate = _second(wip["end"], up=False)
-    _progress(client, wip["operation_ref"], "finish-estimate", {"estimated_finish_at": estimate.isoformat()})
+    _progress(client, wip_task, "finish-estimate", {"estimated_finish_at": estimate.isoformat()})
     start, end = _second(paused["start"], up=True), _second(paused["end"], up=False)
-    facts.append(
-        _report(
-            client,
-            "paused",
-            "③暂停余段",
-            paused,
-            start,
-            (start + (end - start) / 2).replace(microsecond=0),
-            paused["quantity"] // 2,
-            paused["machine_ref"],
-        )
+    paused_fact, paused_task = _report(
+        client,
+        "paused",
+        "③暂停余段",
+        paused,
+        start,
+        (start + (end - start) / 2).replace(microsecond=0),
+        paused["quantity"] // 2,
+        paused["machine_ref"],
     )
-    paused_at = datetime.fromisoformat(
-        _progress(client, paused["operation_ref"], "pause", {"reason": "现场暂停让机，余件稍后重排"})["paused_at"]
+    pause_data = _progress(client, paused_task, "pause", {"reason": "现场暂停让机，余件稍后重排"})
+    pause_ref = pause_data["pause_ref"]
+    paused_at = datetime.fromisoformat(pause_data["paused_at"])
+    other_fact, _ = _report(
+        client,
+        "other_machine",
+        "④改用他机报工",
+        other,
+        _second(other["start"], up=True),
+        _second(other["end"], up=False),
+        other["quantity"],
+        other_machine,
+        require_hundredths=True,
     )
-    facts.append(
-        _report(
-            client,
-            "other_machine",
-            "④改用他机报工",
-            other,
-            _second(other["start"], up=True),
-            _second(other["end"], up=False),
-            other["quantity"],
-            other_machine,
-        )
-    )
-    return facts, estimate, paused_at, resume_at
+    facts = [complete_fact, wip_fact, paused_fact, other_fact]
+    return facts, estimate, pause_ref, paused_at, resume_at
 
 
-def _create_downtime(client: SampleClient, target: Dict[str, Any]) -> Dict[str, Any]:
-    """The new downtime with the permanent ref its creation receipt returns."""
+def create_downtime(
+    client: SampleClient,
+    target: Mapping[str, Any],
+    *,
+    reason_detail: str,
+) -> Dict[str, Any]:
+    """Create one breakdown downtime and attach the permanent ``downtime_ref`` its creation receipt returns."""
     path = BASE + "/entities/machine/" + target["machine_ref"] + "/downtimes"
     context = client.get(path)["write_context"]
     fields = {
         "start_time": target["start"].isoformat(),
         "end_time": target["end"].isoformat(),
         "reason_code": "breakdown",
-        "reason_detail": "[动态现场闭环] 班内突发故障停机",
+        "reason_detail": reason_detail,
     }
     receipt = client.command(path + "/create", context, fields)
     return dict(target, downtime_ref=receipt["data"]["downtime_ref"])
 
 
-def _create_urgent(client: SampleClient, start: date, now: datetime, part_batch_ref: str) -> Dict[str, Any]:
+def _create_urgent(
+    client: SampleClient,
+    start: date,
+    now: datetime,
+    part_batch_ref: str,
+    part_code: str,
+) -> Dict[str, Any]:
     """A critical batch of an existing ready part; creation generates its operations from the part route."""
     part_ref = client.get(BASE + "/entities/batch/" + part_batch_ref)["relationships"]["part_ref"]
     route = [op for op in client.get(BASE + "/entities/part/" + part_ref)["operations"] if op["status"] == "active"]
     code = f"JJ{start:%y%m%d}-01"
+    due_date = (now.date() + timedelta(days=7)).isoformat()
     context = client.get(BASE + "/entities/batch")["create_context"]
     fields = {
         "quantity": 2,
-        "due_date": (now.date() + timedelta(days=7)).isoformat(),
+        "due_date": due_date,
         "priority": "critical",
         "ready_status": "yes",
         "ready_date": now.date().isoformat(),
@@ -202,6 +243,7 @@ def _create_urgent(client: SampleClient, start: date, now: datetime, part_batch_
     batch_ref = created["entity_ref"]
     detail = client.get(BASE + "/entities/batch/" + batch_ref)
     operations = [op["ref"] for op in detail["operations"]]
+    op_refs_by_seq = {op["sequence"]: op["ref"] for op in detail["operations"]}
     require(
         created["operation_count"] == len(operations) == len(route) > 0,
         "急件建批没有按零件工艺生成全部工序：{} / {} / {}".format(
@@ -211,11 +253,25 @@ def _create_urgent(client: SampleClient, start: date, now: datetime, part_batch_
     remembered = client.get(BASE + "/scheduling/preferences")
     value = dict(remembered["input"], batch_refs=sorted(remembered["input"]["batch_refs"] + [batch_ref]))
     client.command(BASE + "/scheduling/preferences", remembered["write_context"], value)
-    return {"batch_ref": batch_ref, "business_code": code, "operation_refs": operations, "part_ref": part_ref}
+    return {
+        "batch_ref": batch_ref,
+        "business_code": code,
+        "part_code": part_code,
+        "quantity": 2,
+        "due_date": due_date,
+        "operation_refs": operations,
+        "operation_refs_by_seq": op_refs_by_seq,
+    }
 
 
 def apply_field_changes(
-    client: SampleClient, summary: Summary, clock: FactoryClock, start: date, v1: Dict[str, Any]
+    client: SampleClient,
+    summary: Summary,
+    clock: FactoryClock,
+    start: date,
+    v1: Dict[str, Any],
+    site_index: SiteIndex,
+    calendar: ShiftCalendar,
 ) -> FieldChanges:
     """``start`` is the schedule window's first day as built, which the targets and the urgent batch code count from."""
     rows = v1["document"]["data"]["tasks"]
@@ -226,12 +282,15 @@ def apply_field_changes(
         first = first_internal_rows(rows)
         wip, now = straddled_target(first, start)
         clock.advance_to(now)
-        reports, estimate, paused_at, resume_at = _report_changes(client, first, rows, now, wip, op_types)
+        reports, estimate, pause_ref, paused_at, resume_at = _report_changes(
+            client, site_index, calendar, first, rows, now, wip, op_types
+        )
         facts.append(f"现场时刻 {now:%m-%d %H:%M}")
-        facts.append("完工1 在制续占1 暂停1 改机1")
-    with summary.step("C", "⑤设备停机 + ⑥急件建批纳入偏好") as facts:
-        downtime = _create_downtime(client, downtime_target(client, rows, now, reports))
-        urgent = _create_urgent(client, start, now, batch_refs[wip["batch_id"]])
-        facts.append("停机 {:%m-%d %H:%M}~{:%H:%M}".format(downtime["start"], downtime["end"]))
-        facts.append("批次 93→94 急件工序{}".format(len(urgent["operation_refs"])))
-    return FieldChanges(reports, estimate, paused_at, resume_at, downtime, urgent)
+        facts.append(f"完工{reports[0].effective_hours}h 在制续占1 暂停1 改机{reports[3].effective_hours}h")
+    with summary.step("C", "⑤急件建批纳入偏好") as facts:
+        wip_batch_code = wip["batch_id"]
+        urgent = _create_urgent(
+            client, start, now, batch_refs[wip_batch_code], site_index.batch_part_code[wip_batch_code]
+        )
+        facts.append("批次 93→94 急件{} 工序{}".format(urgent["business_code"], len(urgent["operation_refs"])))
+    return FieldChanges(reports, estimate, pause_ref, paused_at, resume_at, urgent)

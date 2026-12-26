@@ -71,7 +71,9 @@ class WorkbenchResourceService:
             shift_update, desired_skills = self._resolve_operator_relations(
                 payload["relationships"], old_shift, preparation
             )
-            self._finish_operator(raw, fields, checked, shift_update, desired_skills, related)
+            self._finish_operator(
+                raw, fields, checked, shift_update, desired_skills, preparation, related, for_import=False
+            )
         changes = fields if action == "create" else {key: value for key, value in fields.items() if raw[key] != value}
         return ResourceChange(action, code, identity, changes, related)
 
@@ -90,7 +92,9 @@ class WorkbenchResourceService:
             self._finish_machine(code, old_group, group_update, desired_caps, preparation, related_changes)
         else:
             shift_update, desired_skills = self._import_operator_relations(related)
-            self._finish_operator(raw, fields, checked, shift_update, desired_skills, related_changes)
+            self._finish_operator(
+                raw, fields, checked, shift_update, desired_skills, preparation, related_changes, for_import=True
+            )
         changes = fields if action == "create" else {key: value for key, value in fields.items() if raw[key] != value}
         return ResourceChange(action, code, identity, changes, related_changes)
 
@@ -218,7 +222,7 @@ class WorkbenchResourceService:
         return shift_update, desired
 
     @staticmethod
-    def _finish_operator(raw, fields, checked, shift_update, desired_skills, related):
+    def _finish_operator(raw, fields, checked, shift_update, desired_skills, preparation, related, *, for_import: bool):
         original = checked["profile"] if checked is not None else None
         default = {"shift_profile_id": None, "skills_declared": 0, "inactive_reason": None}
         profile = {key: original[key] for key in default} if original else dict(default)
@@ -232,6 +236,15 @@ class WorkbenchResourceService:
         has_shift, shift_id = shift_update
         if has_shift:
             profile["shift_profile_id"] = shift_id
+        final_status = fields.get("status", raw.get("status"))
+        final_shift_id = profile["shift_profile_id"]
+        if final_status == "active" and final_shift_id is not None:
+            shift_row = preparation.facts.raw_record("shift_profile", final_shift_id)
+            if shift_row["status"] != "active":
+                message = "当前绑定的班次已停用，人员不能置为在岗。请先更换为启用的班次，或清除班次绑定。"
+                if for_import:
+                    raise ResourceColumnRejected(message, column_field="shift_profile_code")
+                raise WorkbenchCommandRejected("constraint_conflict", message)
         if desired_skills is not None:
             existing = {row["op_type_id"] for row in checked["skills"]} if checked is not None else set()
             if existing != desired_skills:

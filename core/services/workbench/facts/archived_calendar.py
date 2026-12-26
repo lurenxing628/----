@@ -188,7 +188,6 @@ class ArchivedCalendarHandle:
                     if day.known and detailed:
                         fields.update(
                             downtime_scope_hours=us_to_hours(day.downtime_scope_us),
-                            downtime_available_hours=us_to_hours(day.downtime_available_us),
                             downtime_windows=[
                                 {"start": us_to_datetime(low), "end": us_to_datetime(high)}
                                 for low, high in day.downtimes

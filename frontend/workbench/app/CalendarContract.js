@@ -1,14 +1,14 @@
 import C from './resource-contract.js';
-import WorkbenchFormat from './WorkbenchFormat.js';
 import {
   failure,
   parseDecimalText,
-  sameNumText,
-  sameTrimText,
-  samePeriods,
   reconcileDraft,
   reconcileNotice,
+  sameNumText,
+  samePeriods,
+  sameTrimText,
 } from './shared/contract/kit.js';
+import WorkbenchFormat from './WorkbenchFormat.js';
 
 // 定型对象：transport 校验过的信封——数据在 .data，数据版本在 .meta.snapshot_ref，提示在 .warnings，其余元信息在 .meta。
 const path = '/api/workbench/v1/calendar';
@@ -39,6 +39,11 @@ function periodsText(periods) {
 // （calendar_files/files.py 的 zero_hour_workday_note）相同，后半句的操作提示针对表单控件：只补时段、两项许可都不允许仍排不了产。
 const zeroHoursNote =
   '这一天是工作日，但可排工时是 0，排产时一道工序也排不进来。要设为工作日请填写工作时间，并把要排的类别设为允许；要休息请改选休息日。';
+function isZeroSchedulableWorkday(draft) {
+  return (
+    draft.type === 'work' && (draft.periods.length === 0 || (draft.allowNormal === 'no' && draft.allowUrgent === 'no'))
+  );
+}
 // 一天草稿里的上班安排（工作时段与两项许可），全局与个人日历的草稿共用这一份。
 // 上班 / 休息来回切换只换 type，这份安排原样保留，含用户明确清空的空时段和手动改的许可。
 // 原本休息、自己没存工作时段的一天，先放默认工作时段，普通件和急件都可以，第一次改上班就用它；
@@ -165,6 +170,7 @@ const APSCalendarContract = {
   periodHours,
   periodsText,
   zeroHoursNote,
+  isZeroSchedulableWorkday,
   workPart,
   draft,
   sameWorkdaySchedule,
@@ -180,6 +186,7 @@ export {
   periodHours,
   periodsText,
   zeroHoursNote,
+  isZeroSchedulableWorkday,
   workPart,
   draft,
   sameWorkdaySchedule,

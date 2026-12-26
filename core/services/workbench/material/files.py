@@ -36,7 +36,7 @@ from core.models.workbench_material_file import (
     MaterialPreview,
     preview_row,
 )
-from core.models.workbench_resource_action import action_column_field, reject_action_row
+from core.models.workbench_resource_action import action_column_field, reject_action_row, reject_duplicate_rows
 from core.models.workbench_resource_file_source import PreparedImportSource
 from core.models.workbench_resource_input import admit_decoded_business_code
 from core.services.workbench import messages
@@ -93,12 +93,7 @@ class WorkbenchMaterialFileService:
             if row["business_code"] is not None:
                 duplicates.setdefault(row["business_code"], []).append(row)
         for repeated in duplicates.values():
-            if len(repeated) > 1:
-                numbers = ", ".join(str(row["row"]) for row in repeated)
-                for row in repeated:
-                    reject_action_row(
-                        row, "同一编号在文件中重复，涉及行：" + numbers, field="business_code", code="duplicate_entry"
-                    )
+            reject_duplicate_rows(repeated, field="business_code", subject="同一编号")
         return MaterialPreview.build("material.import", request, rows, notices, source=prepared), planned
 
     def _import_row(self, source, captured):

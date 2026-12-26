@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
-
-from ._helpers import RowLike
+from typing import Any, Mapping, Optional
 
 
 @dataclass
@@ -15,7 +13,7 @@ class SystemJobState:
     updated_at: Optional[str] = None
 
     @classmethod
-    def from_row(cls, row: RowLike) -> SystemJobState:
+    def from_row(cls, row: Mapping[str, Any]) -> SystemJobState:
         return cls(
             id=row["id"],
             job_key=str(row["job_key"]),

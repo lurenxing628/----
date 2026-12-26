@@ -1,5 +1,7 @@
-"""The probe's three stages in order: A static build and check, B first adoption v1, C field changes, trial v2,
-re-scheduling v3 and the four-way reconciliation; every step goes through the public HTTP contracts."""
+"""The probe's full lifecycle in order:
+A static build & preflight -> B first adoption v1 -> C field changes & urgent -> C1 trial v2 ->
+C2-pre colliding Downtime #1 -> C2 replan v3 (1->0) -> C3 Gantt/capacity/history/18-sheet exports ->
+C4 outsourcing/reports/calibration + Downtime #2 + batch withdrawal (1->0) -> read-only SQLite ledger."""
 
 from datetime import date, datetime
 from datetime import time as day_time
@@ -7,17 +9,19 @@ from pathlib import Path
 from typing import Any, Dict, Mapping
 
 from tools.wufenchang_demo.builder import build_database
-from web.bootstrap.sample_constraint_checks import check_candidate, require
-from web.bootstrap.sample_http import BASE, SampleClient
+from web.sample_suite.sample_constraint_checks import check_candidate, require
+from web.sample_suite.sample_http import BASE, SampleClient
 
 from .field_changes import apply_field_changes
-from .invariants import plan_invariants
+from .invariants import check_batch_scope_and_quantities, check_candidate_external_groups, plan_invariants
 from .ledger import reconcile_ledger
+from .post_adoption import run_post_adoption_closure
 from .readouts import reconcile_readouts
-from .replan import replan_with_chassis
+from .replan import register_colliding_downtime, replan_with_chassis
 from .report import Summary
 from .scheduling import adopt_candidate, formal_plan, preflight, recommended, solve
 from .site import FactoryClock, served_site
+from .site_targets import ShiftCalendar, SiteIndex
 from .trial_flow import adopt_trial
 
 EXPECTED_COUNTS = {"Parts": 31, "Batches": 93, "BatchOperations": 858}
@@ -74,7 +78,9 @@ def first_adoption(
     seed: Dict[str, Any],
     checked: Dict[str, Any],
     operator_capacities: Mapping[str, int],
+    site_index: SiteIndex,
 ) -> Dict[str, Any]:
+    merged_groups = site_index.merged_external_groups()
     with summary.step("B", "首版排产运行 CMD_SOLVE") as facts:
         run = solve(client, checked["input_ref"])
         chosen = recommended(client, run["run_ref"])
@@ -86,14 +92,20 @@ def first_adoption(
     with summary.step("B", "推荐候选独立核对 + 采用发布 v1") as facts:
         candidate = chosen["workspace"]["data"]
         checks = check_candidate(candidate, seed, checked)
+        merged_members = check_candidate_external_groups(candidate["tasks"], merged_groups)
         plan = adopt_candidate(client, chosen["candidate_ref"], "动态现场闭环：首版正式采用")
         require(plan["version"] == 1, f"首版采用的正式版本不是 v1：{plan}")
         document = formal_plan(client, plan["plan_ref"], candidate["tasks"])
-        verdict = plan_invariants(document["data"]["tasks"], operator_capacities=operator_capacities)
-        facts.append("v1 工序{}".format(document["data"]["task_count"]))
+        tasks = document["data"]["tasks"]
+        pieces = check_batch_scope_and_quantities(tasks, site_index.operation_refs(), site_index.batch_quantities())
+        verdict = plan_invariants(tasks, operator_capacities=operator_capacities, merged_external_groups=merged_groups)
+        facts.append("v1 工序{} 批次93({}件)".format(document["data"]["task_count"], pieces))
         facts.append(
-            "设备/人员超容0（人员并发峰值{}）前后道倒挂0（{}对）合并外协同窗{}组".format(
-                checks["peak_operator_concurrency"], checks["precedence_checks"], checks["merged_external_cycles"]
+            "超容0（并发峰值{}）前后道{}对 合并外协{}组({}道)".format(
+                checks["peak_operator_concurrency"],
+                checks["precedence_checks"],
+                checks["merged_external_cycles"],
+                merged_members,
             )
         )
         facts.append("分段复核{}段".format(verdict["segments"]))
@@ -101,19 +113,36 @@ def first_adoption(
 
 
 def run_probe(work_dir: Path, start: date, summary: Summary) -> None:
-    """Run stages A, B and C against a database built in ``work_dir``; any failed step or invariant raises. The build
-    moves a weekend ``start`` to the next Monday; the window it wrote is the one start date every later stage uses."""
+    """Run stages A, B, C, C1, C2, C3, C4 and read-only ledger against a database built in ``work_dir``."""
     database = work_dir / "db" / "aps.db"
     built = build_stage(summary, database, start, work_dir)
     seed = built["seed"]
+    site_index = SiteIndex(seed)
     operator_capacities = _operator_capacities(seed)
     effective_start = date.fromisoformat(seed["schedule_window"]["start_date"])
     clock = FactoryClock(datetime.combine(effective_start, FIRST_RUN_TIME))
     with served_site(database, work_dir, clock) as client:
+        calendar = ShiftCalendar(client)
         checked = check_stage(client, summary)
-        v1 = first_adoption(client, summary, seed, checked, operator_capacities)
-        changes = apply_field_changes(client, summary, clock, effective_start, v1)
-        v2 = adopt_trial(client, summary, v1, changes, operator_capacities)
-        v3 = replan_with_chassis(client, summary, v2, changes, FAST_TIER, operator_capacities)
-        reconcile_readouts(client, summary, [v1, v2, v3], database)
-    reconcile_ledger(summary, database, built["counts"], seed["blueprint"], [v1, v2, v3], changes)
+        v1 = first_adoption(client, summary, seed, checked, operator_capacities, site_index)
+        changes = apply_field_changes(client, summary, clock, effective_start, v1, site_index, calendar)
+        v2 = adopt_trial(client, summary, v1, changes, operator_capacities, site_index, calendar)
+        downtime_1 = register_colliding_downtime(client, summary, v1, v2, changes, clock(), site_index, calendar)
+        v3 = replan_with_chassis(client, summary, v2, changes, downtime_1, FAST_TIER, operator_capacities, site_index)
+        v3_merged_groups = site_index.merged_external_groups(changes.urgent)
+        readout = reconcile_readouts(client, summary, [v1, v2, v3], v3_merged_groups, site_index, changes)
+        closure = run_post_adoption_closure(
+            client, summary, clock, site_index, calendar, v3, changes, downtime_1, FAST_TIER
+        )
+    reconcile_ledger(
+        summary,
+        database,
+        built["counts"],
+        seed,
+        [v1, v2, v3],
+        changes,
+        [downtime_1, closure["withdrawal"]["downtime_2"]],
+        v3_merged_groups,
+        readout,
+        closure,
+    )

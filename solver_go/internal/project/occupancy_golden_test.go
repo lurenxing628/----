@@ -36,7 +36,7 @@ func occCellText(c wire.OccCellRow) string {
 func occGoldenFrame(cross bool) *occTestFrame {
 	f := newOccTestFrame(wire.BitPlanOccupancy, []wire.CalResourceState{wire.CalResourceActive}, nil)
 	f.req.OccSources = []wire.OccSourceInputRow{{WindowIdx: f.window(occAt(0, 0), occAt(1, 0)), CrossWindow: cross}}
-	f.req.OccSubjects = []wire.OccSubjectInputRow{{NeedSegments: true, SegmentsMultiOnly: true, NeedConflictSegments: true}}
+	f.req.OccSubjects = []wire.OccSubjectInputRow{{NeedSegments: true, NeedConflictSegments: true}}
 	f.req.OccQueries = []wire.OccQueryInputRow{{LowUs: occAt(0, 0), HighUs: occAt(1, 0), Whole: true}}
 	return f
 }
@@ -71,8 +71,11 @@ func TestOccupancyGoldenPlannedOverlap(t *testing.T) {
 	resp := f.mustRun(t)
 	occCheckText(t, "整窗单元格", occCellText(resp.OccCells[0]),
 		"span=210 summed=270 cap=480 occ=180 load=240 span_excess=60 cover=60 avail_excess=60 cavailover=60 known=210 tasks=2 ops=2")
-	occCheckText(t, "扫描段", fmt.Sprint(resp.OccSegments, resp.OccSubjectFacts[0].SegmentsTruncated),
-		fmt.Sprint([]wire.OccSegmentRow{{StartUs: occAt(0, 600), EndUs: occAt(0, 660), Layers: 2}}, true))
+	occCheckText(t, "扫描段", fmt.Sprint(resp.OccSegments), fmt.Sprint([]wire.OccSegmentRow{
+		{StartUs: occAt(0, 540), EndUs: occAt(0, 600), Layers: 1},
+		{StartUs: occAt(0, 600), EndUs: occAt(0, 660), Layers: 2},
+		{StartUs: occAt(0, 660), EndUs: occAt(0, 750), Layers: 1},
+	}))
 	occCheckText(t, "冲突段", fmt.Sprint(resp.OccConflictSegments, resp.OccConflictSegmentOps),
 		fmt.Sprint([]wire.OccConflictSegmentRow{{StartUs: occAt(0, 600), EndUs: occAt(0, 660), Layers: 2, OpCount: 2}},
 			[]wire.OccOpRow{{OpIdx: 0}, {OpIdx: 1}}))

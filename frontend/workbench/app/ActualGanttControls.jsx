@@ -1,6 +1,7 @@
 import React from './shared/runtime/react.js';
 import { Button, Icon, TimelineZoom } from './ResourceControls.jsx';
 import M from './ActualGanttModel.js';
+import PlanGanttModel from './PlanGanttModel.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 
@@ -29,7 +30,7 @@ function Toolbar({
     reported: summary.complete + summary.reported,
     unreported: summary.pending,
   };
-  const step = M.tickStep(model, width);
+  const step = PlanGanttModel.tickStep(model.start, model.end, width);
   return (
     <div className="gb-toolbar fg-toolbar">
       <div className="fg-toolbar-main">

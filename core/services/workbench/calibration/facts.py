@@ -1,29 +1,33 @@
 """One caller-owned SQLite snapshot and shared collection/point calibration facts.
 
-The query repository returns bounded rows only; schema readiness, missing identities
-and size limits are ruled on here before anything is projected. The read transaction holds only these stored rows;
-samples are evaluated from them after it is released.
+The query repository streams bounded chunks of narrow state rows without a 20000-row cliff;
+listing folds candidates chunk-by-chunk into at most 20 eligible samples per template, and detail
+loads active ledger facts only for the visible sample pages while wide correction histories load on demand.
 """
 
 from datetime import datetime
-from typing import Any, ContextManager, Dict, NamedTuple, Optional, Tuple
+from typing import Any, ContextManager, Dict, List, NamedTuple, Optional, Tuple
 
 from core.models.workbench_calibration import (
     MAX_TEMPLATES,
     CalibrationTemplate,
 )
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.models.workbench_load_limits import MAX_WINDOW_OPERATIONS
+from core.models.workbench_execution_input import processing_hours_apply
+from core.services.execution import projection as execution_projection
 from core.services.execution.ledger_reader import ExecutionLedgerReadScope, project_loaded_fact_map
 from core.services.workbench.execution.ledger import ExecutionLedgerService
 from core.services.workbench.facts.source_revisions import CALIBRATION_SOURCE_KEYS, read_source_revisions
+from core.shared.pagination import page_count
 from data.repositories.workbench_calibration_query_repo import WorkbenchCalibrationQueryRepository
 
+from .method import CalibrationIssue, CalibrationSuggestion, SampleAccumulator
+from .samples import review_state_sample
 from .template_lineage_calibration import (
     CalibrationEvaluation,
-    SingleTemplateCalibration,
-    project_single_template_calibration,
-    project_state_calibration,
+    CalibrationStateAccumulator,
+    build_single_template_suggestion,
+    project_template_samples,
 )
 
 
@@ -76,43 +80,97 @@ def read_single_template_row(
     return to_calibration_template(row)
 
 
-def _check_instance_rows(rows):
-    if len(rows) > MAX_WINDOW_OPERATIONS:
-        raise WorkbenchCommandRejected(
-            "query_too_large", f"待核对执行工序超过{MAX_WINDOW_OPERATIONS}道，请缩小零件范围。", 413
-        )
-    return rows
-
-
-def read_candidate_instances(repo, part_numbers, template_refs):
-    """Same-part records are audit candidates only, NOT template sample matches."""
-    return _check_instance_rows(repo.candidate_instance_rows(part_numbers, template_refs, MAX_WINDOW_OPERATIONS))
-
-
-def read_template_candidate_instances(repo, part_no: str, template_ref: str):
-    """Point lookup of candidate instances for one template and same-part unbound rows."""
-    return _check_instance_rows(repo.template_candidate_instance_rows(part_no, template_ref, MAX_WINDOW_OPERATIONS))
-
-
 class CalibrationRows(NamedTuple):
-    """One listing's stored templates and candidate instances, read in one read transaction;
-    ``evaluate_calibration`` turns them into samples and suggestions after it is released."""
+    """One listing's streamed candidate state, read in one read transaction;
+    ``evaluate_calibration`` finalizes suggestions after the transaction is released."""
 
-    templates: list
-    instances: list
-
-
-def evaluate_calibration(rows: CalibrationRows, *, as_of: datetime) -> CalibrationEvaluation:
-    """Every template's compact suggestion record, evaluated from rows already read; needs no connection."""
-    return project_state_calibration(rows.templates, rows.instances, as_of=as_of)
+    accumulated: CalibrationStateAccumulator
 
 
-class LoadedTemplate(NamedTuple):
-    """Stored facts of one template, read in a snapshot and projected only after it is released."""
+def evaluate_calibration(rows: CalibrationRows) -> CalibrationEvaluation:
+    """Every template's compact suggestion record, finalized from facts already read; needs no connection."""
+    return rows.accumulated.finalize()
+
+
+class DetailSamplePageRequest(NamedTuple):
+    excluded_page: int = 1
+    excluded_size: int = 10
+    unbound_page: int = 1
+    unbound_size: int = 10
+    locate_sample_ref: Optional[str] = None
+
+
+DEFAULT_DETAIL_SAMPLE_PAGING = DetailSamplePageRequest()
+
+
+class LoadedTemplateDetail(NamedTuple):
+    """Stored facts of one template's suggestion summary and visible sample pages, projected after the snapshot."""
 
     template: CalibrationTemplate
-    instances: list
-    ledger: dict
+    suggestion: CalibrationSuggestion
+    source_constraints: Tuple[CalibrationIssue, ...]
+    selected_refs: Tuple[str, ...]
+    excluded_page_refs: Tuple[str, ...]
+    unbound_page_refs: Tuple[str, ...]
+    visible_rows: List[Dict[str, Any]]
+    ledger: Optional[Dict[str, Any]]
+    sample_pages: Dict[str, Any]
+
+
+def _resolve_sample_paging(
+    selected_refs: Tuple[str, ...],
+    excluded_refs: List[str],
+    unbound_refs: List[str],
+    paging: DetailSamplePageRequest,
+) -> Tuple[Tuple[str, ...], Tuple[str, ...], Dict[str, Any]]:
+    excluded_total = len(excluded_refs)
+    unbound_total = len(unbound_refs)
+    excluded_pages = page_count(excluded_total, paging.excluded_size)
+    unbound_pages = page_count(unbound_total, paging.unbound_size)
+    excluded_page = min(paging.excluded_page, excluded_pages)
+    unbound_page = min(paging.unbound_page, unbound_pages)
+    located: Optional[Dict[str, Any]] = None
+    target = paging.locate_sample_ref
+    if target is not None:
+        if target in selected_refs:
+            located = {"sample_ref": target, "group": "selected", "page": 1}
+        else:
+            try:
+                idx = excluded_refs.index(target)
+            except ValueError:
+                try:
+                    idx = unbound_refs.index(target)
+                except ValueError:
+                    located = None
+                else:
+                    unbound_page = idx // paging.unbound_size + 1
+                    located = {"sample_ref": target, "group": "unbound", "page": unbound_page}
+            else:
+                excluded_page = idx // paging.excluded_size + 1
+                located = {"sample_ref": target, "group": "excluded", "page": excluded_page}
+
+    ex_start = (excluded_page - 1) * paging.excluded_size
+    un_start = (unbound_page - 1) * paging.unbound_size
+    excluded_page_refs = tuple(excluded_refs[ex_start : ex_start + paging.excluded_size])
+    unbound_page_refs = tuple(unbound_refs[un_start : un_start + paging.unbound_size])
+    sample_pages = {
+        "selected": {"total": len(selected_refs)},
+        "excluded": {
+            "number": excluded_page,
+            "size": paging.excluded_size,
+            "total": excluded_total,
+            "pages": excluded_pages,
+        },
+        "unbound": {
+            "number": unbound_page,
+            "size": paging.unbound_size,
+            "total": unbound_total,
+            "pages": unbound_pages,
+        },
+        "checked_sample_ref": target,
+        "located": located,
+    }
+    return excluded_page_refs, unbound_page_refs, sample_pages
 
 
 class CalibrationFacts:
@@ -141,31 +199,124 @@ class CalibrationFacts:
             raise WorkbenchCommandRejected("entity_not_found", "所选零件已失效，请重新选择。", 404)
         return part_identity
 
-    def read(self, query) -> CalibrationRows:
-        """The listing's stored rows only, inside the caller's read snapshot; evaluating up to the whole window's
-        samples waits for the read to end. Callers take ``source_content`` in the same snapshot to bind or issue
-        the read ticket."""
+    def read(self, query, *, as_of: datetime) -> CalibrationRows:
+        """Stream all candidate narrow rows in bounded chunks inside the caller's read snapshot, folding
+        each chunk into a bounded ``CalibrationStateAccumulator`` (at most 20 eligible samples per template)."""
         part_identity = self._resolve_part_identity(query)
         templates = read_templates(self.repo, query, part_identity=part_identity)
-        instances = read_candidate_instances(
-            self.repo,
-            list(dict.fromkeys(row.part_no for row in templates)),
-            [row.operation_ref for row in templates],
+        part_numbers = list(dict.fromkeys(row.part_no for row in templates))
+        template_refs = [row.operation_ref for row in templates]
+        accumulator = CalibrationStateAccumulator(templates, as_of=as_of)
+        for chunk in self.repo.iter_candidate_instance_chunks(part_numbers, template_refs):
+            accumulator.add_chunk(chunk)
+        return CalibrationRows(accumulator)
+
+    def load_detail_template(
+        self,
+        ledger_scope: ExecutionLedgerReadScope,
+        template: CalibrationTemplate,
+        *,
+        as_of: datetime,
+        paging: DetailSamplePageRequest = DEFAULT_DETAIL_SAMPLE_PAGING,
+    ) -> LoadedTemplateDetail:
+        """Stream all candidates of one template for exact summary, then load active ledger only for visible pages."""
+        by_ref = {template.operation_ref: template}
+        linked_acc = SampleAccumulator()
+        unbound_acc = SampleAccumulator()
+        linked_refs: List[str] = []
+        unbound_refs: List[str] = []
+        for chunk in self.repo.iter_template_candidate_chunks(
+            template.part_no, template.operation_ref, order_by="bo_id"
+        ):
+            for row in chunk:
+                outcome, lineage, _ = review_state_sample(
+                    row,
+                    by_ref=by_ref,
+                    as_of=as_of,
+                    has_effective_pause=bool(row["has_effective_pause"]),
+                )
+                ref = row["operation_ref"]
+                if lineage is not None:
+                    linked_acc.add(outcome)
+                    linked_refs.append(ref)
+                else:
+                    unbound_acc.add(outcome)
+                    unbound_refs.append(ref)
+
+        linked_summary = linked_acc.summarize()
+        unbound_summary = unbound_acc.summarize() if unbound_acc.candidate_count else None
+        suggestion, source_constraints = build_single_template_suggestion(template, linked_summary, unbound_summary)
+        selected_refs = suggestion.sample_refs
+        selected_set = frozenset(selected_refs)
+        excluded_refs = [ref for ref in linked_refs if ref not in selected_set]
+        excluded_page_refs, unbound_page_refs, sample_pages = _resolve_sample_paging(
+            selected_refs, excluded_refs, unbound_refs, paging
         )
-        return CalibrationRows(templates, instances)
+        visible_refs = list(selected_refs) + list(excluded_page_refs) + list(unbound_page_refs)
+        if visible_refs:
+            visible_rows = self.repo.template_candidate_rows_by_refs(
+                template.part_no, template.operation_ref, visible_refs
+            )
+            self.ledger.seed_operations(ledger_scope, visible_rows)
+            ledger: Optional[Dict[str, Any]] = self.ledger.load(ledger_scope, visible_refs, include_history=False)
+        else:
+            visible_rows = []
+            ledger = None
+        return LoadedTemplateDetail(
+            template=template,
+            suggestion=suggestion,
+            source_constraints=source_constraints,
+            selected_refs=selected_refs,
+            excluded_page_refs=excluded_page_refs,
+            unbound_page_refs=unbound_page_refs,
+            visible_rows=visible_rows,
+            ledger=ledger,
+            sample_pages=sample_pages,
+        )
 
-    def load_single_template(self, ledger_scope: ExecutionLedgerReadScope, template: CalibrationTemplate):
-        """One template's candidate instances and their stored ledger facts, read inside ``ledger_scope``."""
-        instances = read_template_candidate_instances(self.repo, template.part_no, template.operation_ref)
-        self.ledger.seed_operations(ledger_scope, instances)
-        ledger = self.ledger.load(ledger_scope, [row["operation_ref"] for row in instances])
-        return LoadedTemplate(template, instances, ledger)
+    def load_sample_reports(
+        self,
+        ledger_scope: ExecutionLedgerReadScope,
+        template: CalibrationTemplate,
+        sample_ref: str,
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """On-demand full report and correction history load for a single candidate sample."""
+        rows = self.repo.template_candidate_rows_by_refs(template.part_no, template.operation_ref, [sample_ref])
+        if not rows:
+            raise WorkbenchCommandRejected("entity_not_found", "所选完工记录已不在当前模板范围中，请刷新后重试。", 404)
+        self.ledger.seed_operations(ledger_scope, rows)
+        ledger = self.ledger.load(ledger_scope, [sample_ref], include_history=True)
+        return rows[0], ledger
 
 
-def project_single_template(
-    loaded: LoadedTemplate, *, as_of: datetime
-) -> Tuple[SingleTemplateCalibration, Dict[str, Any]]:
-    """The template's suggestion record, samples and report histories, projected from facts already read; needs no connection."""
+def project_detail_samples(
+    loaded: LoadedTemplateDetail, *, as_of: datetime
+) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
+    """Project only the visible page samples and selected sample_revisions after the read transaction ends."""
+    if not loaded.visible_rows or loaded.ledger is None:
+        return {}, []
     projections = project_loaded_fact_map(loaded.ledger).by_ref
-    result = project_single_template_calibration(loaded.template, loaded.instances, projections, as_of=as_of)
-    return result, loaded.ledger["reports"]
+    return project_template_samples(
+        loaded.template,
+        loaded.visible_rows,
+        projections,
+        selected_refs=loaded.selected_refs,
+        as_of=as_of,
+    )
+
+
+def project_sample_reports(row: Dict[str, Any], ledger: Dict[str, Any]) -> Dict[str, Any]:
+    """Project one sample's effective reports with full correction history outside any transaction."""
+    ref = row["operation_ref"]
+    projection = project_loaded_fact_map(ledger).by_ref[ref]
+    histories = ledger["reports"].get(ref, {})
+    hours_applicable = processing_hours_apply(row["source"])
+    reports = [
+        {
+            **report.to_dict(),
+            "processing_hours_applicable": hours_applicable,
+            "correction_history": execution_projection.validated_correction_history(histories[report.report_ref]),
+        }
+        for report in projection.reports
+    ]
+    return {"sample_ref": ref, "reports": reports}

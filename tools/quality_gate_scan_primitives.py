@@ -285,16 +285,19 @@ def _collect_control_flow(body: Sequence[ast.stmt]) -> List[str]:
     return flow
 
 
+_BROAD_EXCEPTION_NAMES = frozenset({"Exception", "BaseException"})
+
+
 def _is_exception_handler(handler: ast.excepthandler) -> bool:
     if not isinstance(handler, ast.ExceptHandler):
         return False
     if handler.type is None:
-        return False
+        return True
     if isinstance(handler.type, ast.Name):
-        return str(handler.type.id) == "Exception"
+        return str(handler.type.id) in _BROAD_EXCEPTION_NAMES
     if isinstance(handler.type, ast.Tuple):
         for item in handler.type.elts:
-            if isinstance(item, ast.Name) and str(item.id) == "Exception":
+            if isinstance(item, ast.Name) and str(item.id) in _BROAD_EXCEPTION_NAMES:
                 return True
     return False
 
@@ -426,8 +429,9 @@ def classify_silent_fallback(
 def scan_silent_fallback_entries(rel_path: str, *, context: ScanContext) -> List[Dict[str, Any]]:
     """单文件静默回退条目（含台账 id），按 (symbol, except_ordinal) 有序。
 
-    except_ordinal 对每个 except Exception 处理器递增，之后才跳过两类非回退处理器：顶层最后一条
-    语句是 raise 的（清理或转换后重抛），以及非遗留 silent_swallow；台账永久 id 依赖这一编号。
+    except_ordinal 对每个宽异常处理器（``except Exception``、``except BaseException``、含二者的元组
+    ``except (...)`` 以及裸 ``except:``）递增，之后才跳过两类非回退处理器：顶层最后一条语句是 ``raise``
+    的（清理或转换后重抛），以及非遗留 ``silent_swallow``；台账永久 id 依赖这一编号。
     """
     source = context.read_text(rel_path)
     try:

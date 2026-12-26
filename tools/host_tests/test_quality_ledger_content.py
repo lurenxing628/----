@@ -134,14 +134,16 @@ def test_explicit_baseline_preserves_legacy_identity_and_risk(tmp_path, monkeypa
     root = str(tmp_path)
 
     ledger_tools.validate_ledger_for_refresh(original)
-    assert ledger_tools.sort_ledger(original)["silent_fallback"]["entries"] == original["silent_fallback"]["entries"]
+    sorted_entry = ledger_tools.sort_ledger(original)["silent_fallback"]["entries"][0]
+    assert "handler_fingerprint" not in sorted_entry and "handler_context_hash" not in sorted_entry
     refreshed = operations.refresh_scan_startup_baseline(root, copy.deepcopy(original))
     assert len(contexts) == 1
     entry = refreshed["silent_fallback"]["entries"][0]
     previous = original["silent_fallback"]["entries"][0]
     assert entry["handler_signature"] == current["handler_signature"]
     assert entry["handler_context"] == current["handler_context"]
-    for field in ("id", "handler_fingerprint", "handler_context_hash", "owner", "status", "notes", "exit_condition"):
+    assert "handler_fingerprint" not in entry and "handler_context_hash" not in entry
+    for field in ("id", "owner", "status", "notes", "exit_condition"):
         assert entry[field] == previous[field]
     assert refreshed["accepted_risks"] == original["accepted_risks"]
     _write(tmp_path, PATH, "def sample():\n    work()\n")
@@ -667,6 +669,78 @@ def test_startup_baseline_refresh_matches_oversize_entry_by_path(tmp_path, monke
     assert [
         (entry["id"], entry["owner"], entry["status"], entry["notes"], entry["current_value"]) for entry in refreshed
     ] == [("oversize:legacy-permanent", "legacy-owner", "blocked", "已登记的人工复核结论", 501)]
+
+
+_STARTUP_FREEZE_LINE = re.compile(
+    r"\[STARTUP-(?:OVERSIZE|COMPLEXITY)\] [^｜]+｜事实：[^｜]+｜源头修法：[^｜]+｜禁止修法：[^｜]+"
+)
+
+
+def test_startup_freeze_bidirectional_diff_for_oversize_and_complexity(tmp_path, monkeypatch):
+    """启动冻结域（web/bootstrap/*.py）出现未登记超长或高复杂度时处方报错；已登记、退出阈值或非启动域不命中。"""
+    oversize_path = "web/bootstrap/entrypoint.py"
+    complex_path = "web/bootstrap/paths.py"
+    non_startup_path = "/".join(("core", "services", "non_startup_large.py"))
+    _stub_startup_samples(monkeypatch, 0)
+    root = str(tmp_path)
+
+    # 正例 1：启动域未登记超长文件（501 > 500）
+    _write(tmp_path, oversize_path, "x = 1\n" * 501)
+    with pytest.raises(QualityGateError) as oversize_err:
+        operations.validate_ledger_against_current_scan(root, ledger_tools.default_ledger())
+    oversize_lines = str(oversize_err.value).splitlines()
+    assert len(oversize_lines) == 1 and _STARTUP_FREEZE_LINE.fullmatch(oversize_lines[0])
+    assert (
+        "[STARTUP-OVERSIZE]" in oversize_lines[0] and oversize_path in oversize_lines[0] and "501" in oversize_lines[0]
+    )
+
+    # 负例 1a：已登记超长文件通过
+    registered_oversize = ledger_tools.default_ledger()
+    registered_oversize["oversize_allowlist"] = [build_oversize_entry(oversize_path, 501)]
+    assert operations.validate_ledger_against_current_scan(root, registered_oversize) == {"samples": {"count": 0}}
+
+    # 负例 1b：缩减到 500 行退出阈值后，空台账通过
+    _write(tmp_path, oversize_path, "x = 1\n" * 500)
+    assert operations.validate_ledger_against_current_scan(root, ledger_tools.default_ledger()) == {
+        "samples": {"count": 0}
+    }
+
+    # 正例 2：启动域未登记高复杂度函数（CC = 16 > 15）
+    _write(tmp_path, complex_path, "def dispatch(x):\n" + _branchy_body("    ", "x", 15))
+    with pytest.raises(QualityGateError) as complex_err:
+        operations.validate_ledger_against_current_scan(root, ledger_tools.default_ledger())
+    complex_lines = str(complex_err.value).splitlines()
+    assert len(complex_lines) == 1 and _STARTUP_FREEZE_LINE.fullmatch(complex_lines[0])
+    assert (
+        "[STARTUP-COMPLEXITY]" in complex_lines[0]
+        and f"{complex_path}::dispatch" in complex_lines[0]
+        and "16" in complex_lines[0]
+    )
+
+    # 正例 3：同时存在未登记超长与未登记高复杂度时一次全部报出
+    _write(tmp_path, oversize_path, "x = 1\n" * 501)
+    with pytest.raises(QualityGateError) as both_err:
+        operations.validate_ledger_against_current_scan(root, ledger_tools.default_ledger())
+    both_lines = str(both_err.value).splitlines()
+    assert len(both_lines) == 2 and all(_STARTUP_FREEZE_LINE.fullmatch(line) for line in both_lines)
+    assert both_lines[0].startswith("[STARTUP-OVERSIZE]") and both_lines[1].startswith("[STARTUP-COMPLEXITY]")
+
+    # 负例 2a：超长已缩减且高复杂度已登记时通过
+    _write(tmp_path, oversize_path, "x = 1\n" * 500)
+    registered_complexity = ledger_tools.default_ledger()
+    registered_complexity["complexity_allowlist"] = [build_complexity_entry(complex_path, "dispatch", 16)]
+    assert operations.validate_ledger_against_current_scan(root, registered_complexity) == {"samples": {"count": 0}}
+
+    # 负例 2b：复杂度回落到 15（<= 阈值），同时非启动域超长且高复杂度也不触发启动冻结域拦截
+    _write(tmp_path, complex_path, "def dispatch(x):\n" + _branchy_body("    ", "x", 14))
+    _write(
+        tmp_path,
+        non_startup_path,
+        "def large_non_startup(x):\n" + _branchy_body("    ", "x", 16) + ("y = 1\n" * 500),
+    )
+    assert operations.validate_ledger_against_current_scan(root, ledger_tools.default_ledger()) == {
+        "samples": {"count": 0}
+    }
 
 
 @pytest.mark.parametrize("complexity", [1, 15, 16, None], ids=["exit-1", "exit-15", "keep-16", "symbol-missing"])

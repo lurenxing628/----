@@ -44,8 +44,7 @@ def objects():
             adopted_at TEXT NOT NULL, generated_at TEXT NOT NULL,
             method_version TEXT NOT NULL,
             sample_count INTEGER NOT NULL CHECK(typeof(sample_count)='integer' AND sample_count BETWEEN 5 AND 20),
-            evidence_json TEXT NOT NULL, template_before TEXT NOT NULL, template_after TEXT NOT NULL,
-            FOREIGN KEY(request_key) REFERENCES WorkbenchCommandReceipts(request_key) DEFERRABLE INITIALLY DEFERRED
+            evidence_json TEXT NOT NULL, template_before TEXT NOT NULL, template_after TEXT NOT NULL
         )""",
         "idx_wb_calibration_adoption_template": "CREATE INDEX idx_wb_calibration_adoption_template "
         "ON WorkbenchCalibrationAdoptions(template_operation_ref)",

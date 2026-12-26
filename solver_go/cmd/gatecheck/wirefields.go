@@ -4,13 +4,35 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
-	"regexp"
 	"slices"
 	"strings"
 )
 
-// wireResourceField 匹配 wire 结构体上承载机台、人员、资质与停机的字段名。
-var wireResourceField = regexp.MustCompile(`(?i)(machine|operator|skill|auth|qual|downtime)`)
+// collectWireResourceFields 按本平台的 *types.Var.Origin() 建立受 T1 监管的 wire 请求方向资源字段身份集合，
+// 字段清单由 wiregen 显式生成在 wireResourceFieldSpecs 中，不再依赖字段名正则。
+func (ps *pass) collectWireResourceFields() {
+	for _, p := range ps.prog.pkgs {
+		if p.rel != "internal/wire" {
+			continue
+		}
+		scope := p.types.Scope()
+		for _, name := range scope.Names() {
+			tn, ok := scope.Lookup(name).(*types.TypeName)
+			if !ok || tn.IsAlias() {
+				continue
+			}
+			st, ok := tn.Type().Underlying().(*types.Struct)
+			if !ok {
+				continue
+			}
+			for field := range st.Fields() {
+				if wireResourceFieldSpecs[tn.Name()+"."+field.Name()] {
+					ps.wireResourceFields[field.Origin()] = true
+				}
+			}
+		}
+	}
+}
 
 // checkWireResourceFields 要求未在分层表登记 wireResources 的 internal 包不碰 wire 结构体的资源字段（T1）：
 // 选择（读写都算，含经指针与嵌入提升：字段选择、方法调用、方法值、方法表达式与约束方法在实例下的选择，途经的任一字段是资源字段
@@ -71,7 +93,7 @@ func (ps *pass) checkWireResourceUnit(u *unit, envs []*env) {
 			switch n := n.(type) {
 			case *ast.SelectorExpr:
 				if _, ok := info.Selections[n]; ok && !selected[n] {
-					if field, ok := firstWireResource(e.fieldPath(n)); ok {
+					if field, ok := ps.firstWireResource(e.fieldPath(n)); ok {
 						selected[n] = true
 						ps.reportWireResourceField(u.pkg, n.Sel.Pos(), field)
 					}
@@ -83,7 +105,7 @@ func (ps *pass) checkWireResourceUnit(u *unit, envs []*env) {
 						continue
 					}
 					for i, elt := range n.Elts {
-						if field, ok := firstWireResource(e.elementPath(st, i, elt, e.subst())); ok && !written[elt] {
+						if field, ok := ps.firstWireResource(e.elementPath(st, i, elt, e.subst())); ok && !written[elt] {
 							written[elt] = true
 							ps.reportWireResourceField(u.pkg, elt.Pos(), field)
 						}
@@ -93,7 +115,7 @@ func (ps *pass) checkWireResourceUnit(u *unit, envs []*env) {
 			return true
 		})
 		e.conversions(func(c conversion) {
-			crossed := crossings(c.src.typ, c.dst.typ, e)
+			crossed := ps.crossings(c.src.typ, c.dst.typ, e)
 			if len(crossed) == 0 {
 				return
 			}
@@ -114,65 +136,30 @@ func (ps *pass) checkWireResourceUnit(u *unit, envs []*env) {
 }
 
 // firstWireResource 是字段路径上第一个 wire 资源字段。
-func firstWireResource(path []*types.Var) (*types.Var, bool) {
-	i := slices.IndexFunc(path, isWireResourceField)
+func (ps *pass) firstWireResource(path []*types.Var) (*types.Var, bool) {
+	i := slices.IndexFunc(path, ps.isWireResourceField)
 	if i < 0 {
 		return nil, false
 	}
 	return path[i], true
 }
 
-// touchesWireShape：t 的结构里出现含 wire 资源字段的具名类型，或 t 自己写出的匿名 struct 声明了与资源字段同名的字段。
-// 具名类型只看它含不含 wire 声明的资源字段，本包镜像的同名字段不算。
-func touchesWireShape(t types.Type) bool {
-	switch t := types.Unalias(t).(type) {
-	case *types.Named:
-		return typeContains(t, isWireResourceStruct, valueParts)
-	case *types.Struct:
-		for i := 0; i < t.NumFields(); i++ {
-			if wireResourceField.MatchString(t.Field(i).Name()) || touchesWireShape(t.Field(i).Type()) {
-				return true
-			}
-		}
-	case *types.Pointer:
-		return touchesWireShape(t.Elem())
-	case *types.Slice:
-		return touchesWireShape(t.Elem())
-	case *types.Array:
-		return touchesWireShape(t.Elem())
-	case *types.Map:
-		return touchesWireShape(t.Key()) || touchesWireShape(t.Elem())
-	case *types.Chan:
-		return touchesWireShape(t.Elem())
-	case *types.Signature:
-		return touchesWireShape(t.Params()) || touchesWireShape(t.Results())
-	case *types.Tuple:
-		for i := 0; i < t.Len(); i++ {
-			if touchesWireShape(t.At(i).Type()) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func isWireResourceStruct(t types.Type) bool {
+func (ps *pass) isWireResourceStruct(t types.Type) bool {
 	st, ok := t.(*types.Struct)
 	if !ok {
 		return false
 	}
 	for field := range st.Fields() {
-		if isWireResourceField(field) {
+		if ps.isWireResourceField(field) {
 			return true
 		}
 	}
 	return false
 }
 
-// isWireResourceField 判断字段是否是 internal/wire 声明的资源字段；泛型实例的字段按它的原始声明判断。
-func isWireResourceField(field *types.Var) bool {
-	orig := field.Origin()
-	return orig.Pkg().Path() == modulePath+"/internal/wire" && wireResourceField.MatchString(orig.Name())
+// isWireResourceField 判断字段是否是 internal/wire 声明的受控资源字段；泛型实例的字段按本平台原始声明判断。
+func (ps *pass) isWireResourceField(field *types.Var) bool {
+	return ps.wireResourceFields[field.Origin()]
 }
 
 func (ps *pass) reportWireResourceField(p *pkg, pos token.Pos, field *types.Var) {
@@ -183,10 +170,10 @@ func (ps *pass) reportWireResourceField(p *pkg, pos token.Pos, field *types.Var)
 }
 
 // crossings 是一次合法转换按 pairFields 配对的字段里，一端是 wire 资源字段、另一端是非 wire 结构体字段的字段名。
-func crossings(src, dst types.Type, e *env) []string {
+func (ps *pass) crossings(src, dst types.Type, e *env) []string {
 	var crossed []string
 	pairFields(src, dst, e, func(p fieldPair) {
-		if isWireResourceField(p.from) != isWireResourceField(p.to) && !slices.Contains(crossed, p.from.Name()) {
+		if ps.isWireResourceField(p.from) != ps.isWireResourceField(p.to) && !slices.Contains(crossed, p.from.Name()) {
 			crossed = append(crossed, p.from.Name())
 		}
 	})

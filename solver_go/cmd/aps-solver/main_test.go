@@ -837,7 +837,7 @@ func preflightOps(req *wire.PreflightRequest, preds ...[]uint32) {
 // 齐套越窗的必出前道、只有暂停后道的待排前道，各张输出表都至少一行，产能概览也算。
 func evaluatePreflightRequest() wire.PreflightRequest {
 	req := preflightBase(wire.PreflightModeEvaluate)
-	req.AutoAssign, req.ResourceAdmission, req.EvaluateCapacity, req.WindowEndExclUs = true, true, true, hm(24, 0)
+	req.AutoAssign, req.EvaluateCapacity, req.WindowEndExclUs = true, true, hm(24, 0)
 	preflightOps(&req, nil, []uint32{0}, nil, nil, nil, []uint32{2, 1, 3, 4}, nil, nil, nil, nil, []uint32{9})
 	// auto 是没有预设设备人员的待派自制行，preset 是预设机台 0、人员 0 的待排自制行；暂停的工序按可变分类，余段占槽 1h，自身放行
 	// 按暂停余段的放行时刻、不早于首开（第 0、9 行 07:00 首开、10:00 放行，第 1、10 行 08:00 首开即放行）。

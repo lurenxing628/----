@@ -21,7 +21,6 @@ class AdmittedPreflightInput:
     disposition_semantics: Mapping[str, Any]
     #: 检查时阻断项的身份签名：(阻断代码, 工序永久编号, 批次永久编号)，后两项按阻断项可缺。
     blocker_codes: FrozenSet[Tuple[str, Optional[str], Optional[str]]]
-    config_error_code: Optional[str]
     baseline_version: Optional[int]
     chassis_batch_refs: Tuple[str, ...]
     #: 检查时的排产工作范围（``work_freshness.work_scope_text``）：指纹变了、工作范围没变才可免重检续用。

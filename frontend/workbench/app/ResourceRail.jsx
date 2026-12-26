@@ -3,10 +3,8 @@ import C from './resource-contract.js';
 import { Button, Icon, MetricValue } from './ResourceControls.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
-import { errorText } from './WorkbenchReferences.jsx';
+import { errorText } from './WorkbenchErrorCopy.js';
 
-// 假期默认效率不是 known 时查这张表，后端只产出这两种（calendar_summary.py 的 _holiday_efficiency）。
-const labels = { not_configured: '未填写', unavailable: '暂无数据' };
 const weekdays = ['一', '二', '三', '四', '五', '六', '日'];
 const amount = (value) => WorkbenchFormat.number(value, { digits: 1 });
 const integer = (value) => WorkbenchFormat.number(value, { digits: 0 });
@@ -235,12 +233,7 @@ function ResourceRail({ node, counts, onNode, onNavigate, disabled }) {
     ...new Set(
       [
         readError,
-        ...(data
-          ? [
-              ...items.process.issues.map((issue) => C.nodes.process.label + '：' + issue.message),
-              ...calendar.holiday_default_efficiency.issues.map((issue) => '假期默认效率：' + issue.message),
-            ]
-          : []),
+        ...(data ? items.process.issues.map((issue) => C.nodes.process.label + '：' + issue.message) : []),
       ].filter(Boolean),
     ),
   ];
@@ -426,11 +419,8 @@ function ResourceRail({ node, counts, onNode, onNavigate, disabled }) {
                         <p>工厂日期 {calendar.factory_today} · 按班次起始日统计</p>
                         <p>折算标准工时按许可时段乘以效率计算。普通件和急件可共用同一时段，两项不能相加。</p>
                         <p>
-                          假期录入默认效率：
-                          {calendar.holiday_default_efficiency.status === 'known'
-                            ? WorkbenchFormat.efficiency(calendar.holiday_default_efficiency.value)
-                            : labels[calendar.holiday_default_efficiency.status]}
-                          。{calendar.holiday_default_efficiency.basis}
+                          假期录入默认效率：{WorkbenchFormat.efficiency(calendar.holiday_default_efficiency.value)}。
+                          {calendar.holiday_default_efficiency.basis}
                         </p>
                       </div>
                     )}

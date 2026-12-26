@@ -1,11 +1,12 @@
-import React from './shared/runtime/react.js';
-import C from './resource-contract.js';
-import { useQuery } from './shared/session/query.js';
+import { attrSelector, timelineZoomStep } from './GanttPresentation.js';
 import APSResourceAPI from './resource-api.js';
+import C from './resource-contract.js';
+import React from './shared/runtime/react.js';
+import { useQuery } from './shared/session/query.js';
 import { WorkbenchIcon as Icon, TransferIcon } from './shared/ui/icons.jsx';
-import { WorkbenchError } from './WorkbenchReferences.jsx';
-import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
+import WorkbenchGuards from './WorkbenchGuards.js';
+import { WorkbenchError } from './WorkbenchReferences.jsx';
 
 function Search({ className = '', ...props }) {
   const generated = React.useId(),
@@ -106,13 +107,13 @@ function CommandAction({ pending, busy = false, locked = false, replayReason = '
   );
 }
 // excludePaths 是页面上已经就地标红的输入框路径：这些项的文案不在总错误框里重复。
-function ErrorBox({ error, excludePaths = [] }) {
+const ErrorBox = React.forwardRef(function ErrorBox({ error, excludePaths = [] }, ref) {
   if (!error) return null;
   const all = C.fieldErrors(error),
     fields = all.filter((row) => !excludePaths.includes(row.path));
   const hideMessage = all.some((row) => excludePaths.includes(row.path) && row.message === error.message);
-  return <WorkbenchError error={error} fields={fields} hideMessage={hideMessage} />;
-}
+  return <WorkbenchError ref={ref} error={error} fields={fields} hideMessage={hideMessage} />;
+});
 // 带标签的输入框按 path 认领字段错误（resource-contract.fieldMessages）；没有 path 的字段不认领。
 function Field({ label, path, error, required, full, hint, children }) {
   const generated = React.useId(),
@@ -163,6 +164,7 @@ function FieldCell({ path, error, children }) {
     <>
       {React.cloneElement(child, {
         id,
+        'data-field-path': child.props['data-field-path'] || path,
         'aria-invalid': true,
         'aria-describedby': [child.props['aria-describedby'], id + '-error'].filter(Boolean).join(' '),
       })}
@@ -172,19 +174,315 @@ function FieldCell({ path, error, children }) {
     </>
   );
 }
-function focusFirstInvalid(form) {
-  if (!form) return false;
-  const element = Array.from(form.querySelectorAll('[aria-invalid="true"]')).find((node) => {
-    if (node.disabled || node.closest('[hidden],[inert],[aria-hidden="true"]')) return false;
-    for (let parent = node.parentElement; parent && form.contains(parent); parent = parent.parentElement) {
-      if (parent.tagName === 'DETAILS') parent.open = true;
+const REVEAL_MARGIN = 16;
+const revealedErrors = new WeakSet();
+const modalChangeListeners = new Set();
+
+function openAncestorDetails(node, boundary) {
+  for (let parent = node && node.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+    if (parent.tagName === 'DETAILS' && !parent.open) parent.open = true;
+    if (boundary && parent === boundary) break;
+  }
+}
+function isScrollableY(node) {
+  if (!node || node.nodeType !== 1) return false;
+  const style = getComputedStyle(node);
+  if (!/(auto|scroll|overlay)/.test(style.overflowY)) return false;
+  return node.scrollHeight > node.clientHeight + 1;
+}
+function visibleBounds(nodes) {
+  let top = Infinity,
+    bottom = -Infinity;
+  for (const node of nodes) {
+    if (!node || !node.isConnected) continue;
+    const rect = node.getBoundingClientRect();
+    if (rect.width <= 0 && rect.height <= 0) continue;
+    if (rect.top < top) top = rect.top;
+    if (rect.bottom > bottom) bottom = rect.bottom;
+  }
+  return top < bottom ? { top, bottom } : null;
+}
+function stickyHeaderBottom(start, target, viewTop, viewBottom) {
+  const table = start.closest('table');
+  if (!table || !target.contains(table) || start.closest('thead')) return null;
+  for (let parent = table.parentElement; parent && parent !== target; parent = parent.parentElement) {
+    const style = getComputedStyle(parent);
+    if (/(auto|scroll|overlay|hidden)/.test(style.overflowY) || /(auto|scroll|overlay|hidden)/.test(style.overflowX)) {
+      return null;
     }
-    return node.getClientRects().length && !['hidden', 'collapse'].includes(getComputedStyle(node).visibility);
-  });
-  if (!element) return false;
-  element.scrollIntoView({ block: 'center', inline: 'nearest' });
-  element.focus({ preventScroll: true });
+  }
+  let bottom = -Infinity;
+  for (const child of table.children) {
+    if (child.tagName !== 'THEAD') continue;
+    const candidates = [child];
+    for (const row of child.rows) {
+      for (const cell of row.cells) {
+        if (cell.tagName === 'TH') candidates.push(cell);
+      }
+    }
+    for (const node of candidates) {
+      const style = getComputedStyle(node);
+      if (style.position !== 'sticky' || style.top === 'auto') continue;
+      const box = node.getBoundingClientRect();
+      if (box.width <= 0 || box.height <= 0 || box.bottom <= viewTop || box.top >= viewBottom) continue;
+      const topOffset = parseFloat(style.top);
+      const effectiveBottom =
+        Number.isFinite(topOffset) && box.top > viewTop + topOffset + 1 ? viewTop + topOffset + box.height : box.bottom;
+      if (effectiveBottom > bottom) bottom = effectiveBottom;
+    }
+  }
+  return bottom > viewTop ? bottom : null;
+}
+function scrollNodesIntoSafeView(nodes, stopModalRoot) {
+  const rect = visibleBounds(nodes);
+  if (!rect) return false;
+  const start = nodes.find((node) => node && node.isConnected);
+  if (!start) return false;
+  const rootScroller = document.scrollingElement || document.documentElement;
+  for (let container = start.parentElement; container; container = container.parentElement) {
+    const isRoot = container === rootScroller || container === document.documentElement || container === document.body;
+    if (stopModalRoot && isRoot) break;
+    const target = isRoot ? rootScroller : container;
+    const rootHeight = isRoot ? rootScroller.clientHeight || innerHeight : 0;
+    const scrollable = isRoot ? rootScroller.scrollHeight > rootHeight + 1 : isScrollableY(container);
+    if (scrollable) {
+      const style = getComputedStyle(target);
+      const padTop = Math.max(REVEAL_MARGIN, parseFloat(style.scrollPaddingTop) || 0);
+      const padBottom = Math.max(REVEAL_MARGIN, parseFloat(style.scrollPaddingBottom) || 0);
+      const viewTop = isRoot ? 0 : target.getBoundingClientRect().top + target.clientTop;
+      const viewBottom = isRoot ? rootHeight : viewTop + target.clientHeight;
+      const stickyBottom = stickyHeaderBottom(start, target, viewTop, viewBottom);
+      const safeTop = Math.max(viewTop + padTop, stickyBottom === null ? -Infinity : stickyBottom + REVEAL_MARGIN);
+      const safeBottom = viewBottom - padBottom;
+      const span = rect.bottom - rect.top;
+      let delta = 0;
+      if (span >= safeBottom - safeTop) delta = rect.top - safeTop;
+      else if (rect.bottom > safeBottom) delta = rect.bottom - safeBottom;
+      else if (rect.top < safeTop) delta = rect.top - safeTop;
+      if (Math.abs(delta) > 0.05) {
+        const step = delta < 0 ? Math.floor(delta) : Math.ceil(delta);
+        const before = target.scrollTop;
+        target.scrollTop = before + step;
+        const moved = target.scrollTop - before;
+        rect.top -= moved;
+        rect.bottom -= moved;
+      }
+    }
+    if (stopModalRoot && container === stopModalRoot) break;
+    if (isRoot) break;
+  }
   return true;
+}
+function invalidControlUsable(node) {
+  return (
+    node &&
+    node.isConnected &&
+    !node.matches(':disabled') &&
+    !node.closest('[hidden],[inert],[aria-hidden="true"],.wb-pager,.wb-control-popup')
+  );
+}
+function isFocusableControl(node) {
+  return invalidControlUsable(node) && node.matches(FOCUSABLE_SELECTOR) && node.tabIndex >= 0 && isFocusVisible(node);
+}
+function resolveFocusableFromNode(node) {
+  if (!node || !node.isConnected || node.closest('[hidden],[inert],[aria-hidden="true"],.wb-pager,.wb-control-popup')) {
+    return null;
+  }
+  if (node.getAttribute('role') === 'group') {
+    return focusableItems(node).find(invalidControlUsable) || null;
+  }
+  return isFocusableControl(node) ? node : null;
+}
+function collectFieldDescriptions(sources, container) {
+  const found = new Set();
+  for (const source of sources) {
+    if (!source || !source.getAttribute) continue;
+    const ids = (source.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean);
+    for (const id of ids) {
+      const note = document.getElementById(id);
+      if (note && note.classList.contains('wb-field-error') && !note.closest('[hidden],[inert],[aria-hidden="true"]')) {
+        found.add(note);
+      }
+    }
+  }
+  if (!found.size && container) {
+    for (const note of container.querySelectorAll('.wb-field-error')) {
+      if (!note.closest('[hidden],[inert],[aria-hidden="true"]')) {
+        found.add(note);
+        break;
+      }
+    }
+  }
+  return Array.from(found);
+}
+function pickFieldTarget(holder, scope) {
+  openAncestorDetails(holder, scope);
+  const invalidNodes =
+    holder.getAttribute('aria-invalid') === 'true'
+      ? [holder]
+      : Array.from(holder.querySelectorAll('[aria-invalid="true"]'));
+  for (const node of invalidNodes) {
+    const control = resolveFocusableFromNode(node);
+    if (control) {
+      return { control, nodes: [control, ...collectFieldDescriptions([control, node, holder], holder)] };
+    }
+  }
+  const fallbackControl = focusableItems(holder).find(invalidControlUsable) || null;
+  if (fallbackControl) {
+    return {
+      control: fallbackControl,
+      nodes: [fallbackControl, ...collectFieldDescriptions([fallbackControl, ...invalidNodes, holder], holder)],
+    };
+  }
+  const notes = collectFieldDescriptions([...invalidNodes, holder], holder);
+  return visibleBounds(notes) ? { control: null, nodes: notes } : null;
+}
+function findFieldTarget(scope, rows, allowInvalidFallback) {
+  if (!scope || !scope.isConnected) return null;
+  let noteFallback = null;
+  for (const row of rows) {
+    const candidates = row.path.includes('.') ? [row.path] : [row.path, 'relationships.' + row.path];
+    for (const candidate of candidates) {
+      const holders = scope.querySelectorAll(attrSelector('data-field-path', candidate));
+      for (const holder of holders) {
+        if (holder.closest('[hidden],[inert],[aria-hidden="true"],.wb-pager,.wb-control-popup')) continue;
+        const hit = pickFieldTarget(holder, scope);
+        if (!hit) continue;
+        if (hit.control) return hit;
+        if (!noteFallback) noteFallback = hit;
+      }
+    }
+  }
+  if (!rows.length && !allowInvalidFallback) return noteFallback;
+  for (const node of scope.querySelectorAll('[aria-invalid="true"]')) {
+    if (node.closest('[hidden],[inert],[aria-hidden="true"],.wb-pager,.wb-control-popup')) continue;
+    openAncestorDetails(node, scope);
+    const holder = node.closest('[data-field-path],.wb-field,td');
+    const control = resolveFocusableFromNode(node);
+    if (control) {
+      return { control, nodes: [control, ...collectFieldDescriptions([control, node, holder], holder)] };
+    }
+    if (!noteFallback) {
+      const notes = collectFieldDescriptions([node, holder], holder);
+      if (visibleBounds(notes)) noteFallback = { control: null, nodes: notes };
+    }
+  }
+  return noteFallback;
+}
+const FEEDBACK_SELECTOR = '.wb-error,[role="alert"],.wb-server-message[data-kind="error"]';
+function hasFeedbackText(node) {
+  for (let child = node.firstChild; child; child = child.nextSibling) {
+    if (child.nodeType === 3 && child.nodeValue.trim()) return true;
+    if (
+      child.nodeType === 1 &&
+      !child.matches('.wb-ref,[hidden],[aria-hidden="true"],[role="status"]') &&
+      hasFeedbackText(child)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+function resolveFeedbackNodes(feedback, scope) {
+  if (feedback && feedback.isConnected && !feedback.closest('[hidden],[inert],[aria-hidden="true"]')) {
+    if (feedback.matches('.wb-ref')) return null;
+    openAncestorDetails(feedback, scope || null);
+    if (feedback.matches(FEEDBACK_SELECTOR)) return visibleBounds([feedback]) ? [feedback] : null;
+    const inner = Array.from(feedback.querySelectorAll(FEEDBACK_SELECTOR)).find(
+      (node) => !node.closest('[hidden],[inert],[aria-hidden="true"]') && visibleBounds([node]),
+    );
+    if (inner) return [inner];
+    if (hasFeedbackText(feedback) && visibleBounds([feedback])) return [feedback];
+    return null;
+  }
+  if (!feedback && scope && scope.isConnected && !scope.closest('[hidden],[inert],[aria-hidden="true"]')) {
+    const ownModal = scope.closest('[role="dialog"]');
+    const banner = Array.from(scope.querySelectorAll('.wb-error')).find(
+      (node) =>
+        node.closest('[role="dialog"]') === ownModal &&
+        !node.closest('[hidden],[inert],[aria-hidden="true"]') &&
+        visibleBounds([node]),
+    );
+    if (banner) {
+      openAncestorDetails(banner, scope);
+      return [banner];
+    }
+  }
+  return null;
+}
+// 本地提交校验失败的一次性触发信号：每次点击提交失败调用 trigger() 生成唯一对象身份，打字改草稿不重触发。
+function useRevealSignal() {
+  const [signal, setSignal] = React.useState(null);
+  const trigger = React.useCallback((problem = null) => {
+    const fields = C.fieldErrors(problem);
+    setSignal(fields.length ? { fields, __localReveal: true } : { __localReveal: true });
+  }, []);
+  const clear = React.useCallback(() => setSignal(null), []);
+  return React.useMemo(() => ({ signal, trigger, clear }), [signal, trigger, clear]);
+}
+// 共享表单错误一次性揭示：按原始失败事件身份（command.error / preview.error / useRevealSignal().signal）消费一次。
+// 严禁传入渲染期 rewordFailure 新建的包装对象；背景与顶层 Modal 同挂同一错误时仅顶层可交互宿主消费。
+function useFormErrorReveal({ error, scopeRef, feedbackRef, active = true }) {
+  const list = (Array.isArray(error) ? error : [error]).filter((item) => item && typeof item === 'object');
+  let targetError = null;
+  for (let index = list.length - 1; index >= 0; index -= 1) {
+    if (!revealedErrors.has(list[index])) {
+      targetError = list[index];
+      break;
+    }
+  }
+  React.useEffect(() => {
+    if (!active || !targetError || revealedErrors.has(targetError)) return;
+    let listening = false;
+    function attempt() {
+      if (revealedErrors.has(targetError)) return 'done';
+      const scope = scopeRef && scopeRef.current;
+      const feedback = feedbackRef && feedbackRef.current;
+      const host = (feedback && feedback.isConnected ? feedback : null) || (scope && scope.isConnected ? scope : null);
+      if (!host || host.closest('[hidden],[inert],[aria-hidden="true"]')) return 'wait';
+      const modal = topModal();
+      if (modal && !modal.root.contains(host)) return 'defer';
+      const stopModalRoot = modal ? modal.root : null;
+      const rows = C.fieldErrors(targetError);
+      const fieldHit = findFieldTarget(scope, rows, Boolean(targetError.__localReveal));
+      if (fieldHit) {
+        if (fieldHit.control) {
+          scrollNodesIntoSafeView(fieldHit.nodes, stopModalRoot);
+          fieldHit.control.focus({ preventScroll: true });
+          if (document.activeElement === fieldHit.control) {
+            revealedErrors.add(targetError);
+            return 'done';
+          }
+          return 'wait';
+        }
+        if (scrollNodesIntoSafeView(fieldHit.nodes, stopModalRoot)) {
+          revealedErrors.add(targetError);
+          return 'done';
+        }
+      }
+      const feedbackNodes = resolveFeedbackNodes(feedback, scope);
+      if (feedbackNodes && scrollNodesIntoSafeView(feedbackNodes, stopModalRoot)) {
+        revealedErrors.add(targetError);
+        return 'done';
+      }
+      return 'wait';
+    }
+    const status = attempt();
+    if (status === 'done') return;
+    const onModalChange = () => {
+      if (attempt() === 'done') {
+        modalChangeListeners.delete(onModalChange);
+        listening = false;
+      }
+    };
+    if (status === 'defer') {
+      modalChangeListeners.add(onModalChange);
+      listening = true;
+    }
+    return () => {
+      if (listening) modalChangeListeners.delete(onModalChange);
+    };
+  }, [active, targetError, scopeRef, feedbackRef]);
 }
 function Issues({ issues = [] }) {
   // The same message from several records reads once, with the record count; the records themselves are untouched.
@@ -341,6 +639,9 @@ function syncModalFocus() {
         (node) => modalFocusable(node) && !modalStack.some((entry) => entry.root.contains(node)),
       );
       if (previous) previous.focus();
+    }
+    if (modalChangeListeners.size) {
+      Array.from(modalChangeListeners).forEach((listener) => listener());
     }
   });
 }
@@ -931,7 +1232,7 @@ function MetricValue({ pending = false, error = null, kind = 'value', children }
   return <>{children}</>;
 }
 function EmptyState({ kind = 'empty', title, hint, action, error }) {
-  if (!Object.prototype.hasOwnProperty.call(titles, kind)) throw new TypeError('empty_state_kind_unknown: ' + kind);
+  if (!Object.hasOwn(titles, kind)) throw new TypeError('empty_state_kind_unknown: ' + kind);
   if ((kind === 'filtered' || kind === 'error') && !action) throw new TypeError('empty_state_requires_action: ' + kind);
   // A bare <button> action inside a form must not submit it; the shared Button already defaults to type="button".
   const actions = React.Children.map(action, (child) =>
@@ -1117,23 +1418,6 @@ function Pager({
 }
 // 时间轴缩放：计划甘特、候选甘特、值班台分析时间轴共用同一组按钮、叫法和快捷键（+ 或 = 放大，- 缩小，F 显示完整范围）。
 // 上限由各时间轴按自己的绘制方式（DOM 或 canvas）和时间跨度申报，这里只负责一致地呈现和夹紧。
-function timelineZoomStep(zoom, direction, max) {
-  return Math.max(1, Math.min(max, direction > 0 ? zoom * 2 : zoom / 2));
-}
-function timelineZoomKey(event) {
-  if (
-    event.defaultPrevented ||
-    event.ctrlKey ||
-    event.metaKey ||
-    event.altKey ||
-    event.target.closest('input,textarea,select,[role=dialog]')
-  )
-    return null;
-  if (event.key === '+' || event.key === '=') return 'in';
-  if (event.key === '-') return 'out';
-  if (event.key === 'f' || event.key === 'F') return 'fit';
-  return null;
-}
 function TimelineZoom({ zoom, max, scope = '', onZoom, onFit, disabled, className = 'btn', fitClassName }) {
   const axis = scope + '时间轴',
     range = scope + '时间范围';
@@ -1183,13 +1467,12 @@ const ResourceControls = {
   Choice,
   Field,
   FieldCell,
-  focusFirstInvalid,
+  useFormErrorReveal,
+  useRevealSignal,
   MetricValue,
   EmptyState,
   Pager,
   TimelineZoom,
-  timelineZoomKey,
-  timelineZoomStep,
   focusOrigin,
   restoreCandidate,
 };
@@ -1211,13 +1494,12 @@ export {
   Choice,
   Field,
   FieldCell,
-  focusFirstInvalid,
+  useFormErrorReveal,
+  useRevealSignal,
   MetricValue,
   EmptyState,
   Pager,
   TimelineZoom,
-  timelineZoomKey,
-  timelineZoomStep,
   focusOrigin,
   restoreCandidate,
 };

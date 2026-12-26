@@ -2,7 +2,7 @@
 ``CMD_SOLVE`` frame (``CalendarContextEncoder``), and the captured calendar tables those frames are built from.
 
 The encoder and the downtime rows (``directory_downtimes``, ``horizon_downtimes``) are the single place a calendar's raw
-rows become wire fields: dates become epoch days (a stored date that names no day applies to none), rows outside the
+rows become wire fields: dates become epoch days, rows outside the
 frame's horizon (a ``CMD_PREFLIGHT`` frame sends its directory machines' downtimes whole) and resources outside its
 directory are left out,
 stored periods are decoded once per text (``PeriodFactsCache``; a corrupt one is a 500), and a shift binding that
@@ -222,15 +222,8 @@ def horizon_downtimes(
 
 
 def _dated(rows: Sequence[Mapping[str, Any]]) -> List[Tuple[int, Mapping[str, Any]]]:
-    """Calendar day rows with the epoch day each one's stored ``date`` text names. Live reads and saved archives both
-    hand the column as stored; ``stored_day`` reads it by the stored-day rule the data overview reports 日历日期无效 by,
-    and a row whose date names no day applies to no day, as in the scheduling engine."""
-    dated = []
-    for row in rows:
-        day = stored_day(row["date"])
-        if day is not None:
-            dated.append((epoch_day(day), row))
-    return dated
+    """Calendar day rows with the epoch day each stored ISO ``date`` names."""
+    return [(epoch_day(date.fromisoformat(row["date"])), row) for row in rows]
 
 
 def _shift_anchor(profile: Mapping[str, Any], days: Mapping[int, Mapping[str, Any]]) -> Optional[date]:

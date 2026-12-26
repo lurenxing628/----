@@ -31,13 +31,8 @@ def _related(identities, ref, kind):
 
 
 def supplier_index(references):
-    """Each supplier row of ``references`` by id, with the ``inactive_reason`` of its profile, ``None`` for a supplier
-    without one; source confirmations and default segments judge a supplier by it."""
-    reasons = {row["supplier_id"]: row["inactive_reason"] for row in references["WorkbenchSupplierProfiles"]}
-    return {
-        row["supplier_id"]: dict(row, inactive_reason=reasons.get(row["supplier_id"]))
-        for row in references["Suppliers"]
-    }
+    """Each supplier row of ``references`` by id; source confirmations and default segments judge a supplier by it."""
+    return {row["supplier_id"]: row for row in references["Suppliers"]}
 
 
 def source_catalog(references):
@@ -57,7 +52,7 @@ def require_supplier(operation, supplier_key, type_key, catalog):
     supplier = suppliers[supplier_key]
     prefix = "工序 {} 的供应商 {}".format(operation["seq"], supplier["name"])
     path = "operations." + operation["ref"] + ".supplier_ref"
-    if supplier["status"] != "active" or supplier["inactive_reason"] is not None:
+    if supplier["status"] != "active":
         raise WorkbenchCommandRejected("supplier_unavailable", prefix + "未启用，请重新选择。", 422, fields=(path,))
     if type_key is None or not supports_source(types[type_key]["category"], "external"):
         raise WorkbenchCommandRejected(
@@ -95,15 +90,16 @@ def prepare_source(payload, operations, identities, *, catalog):
 
 def source_op_updates(changes, operations):
     """Build each changed operation's field-update dict once for persistence."""
-    old_types = {op["id"]: op["op_type_id"] for op in operations}
+    old_by_id = {op["id"]: op for op in operations}
     updates = {}
     for source, type_key, supplier, key in changes:
+        old = old_by_id[key]
         fields = {
             "source": source,
             "op_type_id": type_key,
             "supplier_id": supplier,
         }
-        if old_types[key] != type_key:
+        if old["op_type_id"] != type_key or old["source"] != source:
             fields.update(setup_us=None, unit_us=None, ext_us=None)
         updates[key] = fields
     return updates
@@ -126,7 +122,7 @@ def source_group_changes(changes, operations, groups, *, include_issues: bool):
         if not members:
             continue
         values = [incoming.get(row["id"], (row["source"], row["op_type_id"], row["supplier_id"])) for row in members]
-        if any(row[0] != "external" for row in values):
+        if any(value[0] != "external" or value[1] != row["op_type_id"] for row, value in zip(members, values)):
             affected.append(group)
             if include_issues:
                 affected_issues[group["group_id"]] = external_group_issues(group, members)

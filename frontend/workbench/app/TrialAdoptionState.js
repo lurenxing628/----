@@ -366,6 +366,8 @@ function useSession({ data, disabled, onAdopted, beforeOpen, onReloadDraft, onSy
     try {
       values = saveAndAdopt ? A.saveAndAdoptInput(draft) : RunAdoptionAPI.input(draft);
     } catch (e) {
+      previewSession.clearError();
+      setReloadError(null);
       setCmdFailure({ ...NO_FAILURE, error: e });
       return;
     }
@@ -374,7 +376,11 @@ function useSession({ data, disabled, onAdopted, beforeOpen, onReloadDraft, onSy
   }
   async function replay() {
     if (lock.current || refreshLock.isRefreshing() || !intentKey.isUnconfirmed()) return;
-    return dispatchAdopt(intentKey.frozen());
+    return intentKey.runReplay(dispatchAdopt, (e, entry) => {
+      setReloadError(null);
+      previewSession.clearError();
+      if (mounted.current) setCmdFailure(commandFailure(e, entry.writeToken, false));
+    });
   }
   async function close(detail) {
     if (lock.current || refreshLock.isRefreshing()) return;

@@ -15,15 +15,9 @@ from werkzeug.serving import ThreadedWSGIServer
 
 from core.infrastructure.database import ensure_schema_on_connection, get_connection
 from core.infrastructure.logging import AppLogger, safe_log
-from core.infrastructure.maintenance_lock import MaintenanceWindowError, is_maintenance_window_active
+from core.infrastructure.maintenance_lock import has_active_maintenance_lock
 from core.infrastructure.runtime_paths import resolve_runtime_paths
-from web.api_responses import (
-    failure as workbench_api_failure,
-)
-from web.api_responses import (
-    log_maintenance_detection_failure,
-    maintenance_detection_failure,
-)
+from web.api_responses import failure as workbench_api_failure
 from web.error_boundary import (
     render_error_template,
     wants_json_error_response,
@@ -48,7 +42,6 @@ from .launcher_shutdown import (
     run_exit_backup,
 )
 from .paths import runtime_base_dir
-from .schedule_config import bootstrap_schedule_config
 from .security import apply_session_cookie_hardening, ensure_secret_key, register_security_headers
 from .startup_config import resolve_config_class
 from .static_versioning import install_versioned_url_for
@@ -218,19 +211,7 @@ def _maintenance_gate_response():
 
 
 def check_request_maintenance_gate(app: Flask, *, force_active: bool = False) -> Optional[Response]:
-    if force_active:
-        return app.make_response(_maintenance_gate_response())
-    try:
-        maintenance_active = bool(is_maintenance_window_active(app.config["DATABASE_PATH"], logger=app.logger))
-    except MaintenanceWindowError as exc:
-        if request.path.startswith("/api/workbench/v1/"):
-            return maintenance_detection_failure(app.logger, exc)
-        log_maintenance_detection_failure(app.logger, exc)
-        message = "系统状态检测失败，请稍后重试。"
-        if wants_json_error_response():
-            return app.make_response(({"success": False, "error": {"code": "500", "message": message}}, 500))
-        return app.make_response((render_error_template(title="系统状态检测失败", message=message), 500))
-    if maintenance_active:
+    if force_active or has_active_maintenance_lock(app.config["DATABASE_PATH"]):
         return app.make_response(_maintenance_gate_response())
     return None
 
@@ -452,7 +433,6 @@ def create_app_core(*, startup_context: Optional[StartupContext] = None) -> Flas
             cfg_log_dir=app.config["LOG_DIR"],
             logger_level="info",
         )
-        bootstrap_schedule_config(startup_conn, app.logger)
     finally:
         startup_conn.close()
 

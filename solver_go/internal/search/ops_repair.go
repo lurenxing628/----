@@ -74,14 +74,13 @@ func withPin(base decode.Decision, pin decode.Pin) decode.Decision {
 	return d
 }
 
-// machineSeg 是机台视图里的一条正长自制占用段：anchored 时 batch 是它能作换型锚点的批次（本卡有待排工序的批次）；result 时 res 是
-// 它所在的本趟排出结果行（固定安排、范围外占用与纯换型背景不是）。
+// machineSeg 是机台视图里的一条正长自制占用段：batch 为本卡工序批次下标 + 1（0 表示范围外占用或纯换型背景，是否可作换型锚点由其在
+// 可移动批次序里的位置决定）；result 时 res 是它所在的本趟排出结果行。
 type machineSeg struct {
 	startUs, endUs int64
 	opID           int64
 	hasType        bool
 	workType       uint32
-	anchored       bool
 	batch          uint32
 	billable       bool // 进入本段的换型计入父解目标
 	result         bool
@@ -110,7 +109,7 @@ func (o *ops) machineView(cur *attempt) machineView {
 		row := &req.SolveOps[op]
 		return machineSeg{
 			startUs: startUs, endUs: endUs, opID: row.OpID, hasType: row.HasWorkType, workType: row.WorkTypeIdx,
-			billable: true, anchored: len(o.card.PendingOps(row.BatchIdx)) > 0, batch: row.BatchIdx,
+			billable: true, batch: row.BatchIdx + 1,
 		}
 	}
 	for _, r := range cur.out.Results {
@@ -284,18 +283,19 @@ func adjacentSwapProposals(order []uint32, facts []batchFact, base decode.Decisi
 	return out
 }
 
-// clusterChangeoverMoves 在机台时间线上找同工种被异工种隔开的 A-B-A 段对，把靠后的同工种锚点批次拉到前一批次之后（上限
-// changeoverClusterLimit）。
+// clusterChangeoverMoves 在机台时间线上找同工种被异工种隔开的 A-B-A 段对，把靠后的同工种可移动锚点批次拉到前一批次之后（上限
+// changeoverClusterLimit）。place 按 batch（批次下标 + 1）存其在 order 里的 1-based 位置，0 表示非可移动锚点。
 func (o *ops) clusterChangeoverMoves(v *machineView, order []uint32, base decode.Decision) []proposal {
-	place := make([]int, len(o.card.Request().SolveBatches))
+	place := make([]int, len(o.card.Request().SolveBatches)+1)
 	for i, b := range order {
-		place[b] = i
+		place[b+1] = i + 1
 	}
 	var out []proposal
 	for _, segs := range v.segs {
 		for i := 0; i < len(segs) && len(out) < changeoverClusterLimit; i++ {
 			a := &segs[i]
-			if !a.hasType || !a.anchored {
+			pa := place[a.batch]
+			if !a.hasType || pa == 0 {
 				continue
 			}
 			sawDiff := false
@@ -308,11 +308,10 @@ func (o *ops) clusterChangeoverMoves(v *machineView, order []uint32, base decode
 					sawDiff = true
 					continue
 				}
-				if sawDiff && b.anchored && b.batch != a.batch {
-					pa, pb := place[a.batch], place[b.batch]
+				if pb := place[b.batch]; sawDiff && pb != 0 && b.batch != a.batch {
 					if pb > pa+1 {
 						d := base
-						d.BatchOrder = moved(order, pb, pa+1)
+						d.BatchOrder = moved(order, pb-1, pa)
 						out = append(out, proposal{dec: d})
 					}
 					break
@@ -421,13 +420,11 @@ func (o *ops) changeoverResourceMoves(cur *attempt, view *machineView) []proposa
 		for j := 1; j < len(segs); j++ {
 			x, y := &segs[j-1], &segs[j]
 			if y.billable && x.hasType && y.hasType && x.workType != y.workType {
-				if y.result && len(o.pairs[y.res.OpIdx]) > 0 {
-					_, p := o.card.ResultResources(y.res)
-					targets = append(targets, chgTarget{op: y.res.OpIdx, busy: view.busy[m], curM: model.ResourceID(m), curP: p, workType: y.workType})
-				}
-				if x.result && len(o.pairs[x.res.OpIdx]) > 0 {
-					_, p := o.card.ResultResources(x.res)
-					targets = append(targets, chgTarget{op: x.res.OpIdx, busy: view.busy[m], curM: model.ResourceID(m), curP: p, workType: x.workType})
+				for _, s := range [2]*machineSeg{y, x} {
+					if s.result && len(o.pairs[s.res.OpIdx]) > 0 {
+						_, p := o.card.ResultResources(s.res)
+						targets = append(targets, chgTarget{op: s.res.OpIdx, busy: view.busy[m], curM: model.ResourceID(m), curP: p, workType: s.workType})
+					}
 				}
 			}
 		}
@@ -516,9 +513,6 @@ func (o *ops) tardyResourceMoves(dir wire.SolveObjective, cur *attempt) []propos
 			}
 		}
 	}
-	if len(out) >= baseLimit {
-		return out
-	}
 	req := o.card.Request()
 	type target struct {
 		op             uint32
@@ -544,7 +538,10 @@ func (o *ops) tardyResourceMoves(dir wire.SolveObjective, cur *attempt) []propos
 		}
 		return cmp.Or(cmp.Compare(b.primary, a.primary), cmp.Compare(b.endUs, a.endUs), cmp.Compare(a.op, b.op))
 	})
-	for _, t := range targets[:min(baseLimit-len(out), len(targets))] {
+	for _, t := range targets {
+		if len(out) >= baseLimit {
+			break
+		}
 		m, w := o.card.ResultResources(cur.out.Results[c.resultAt[t.op]-1])
 		offer(pickResourceAlt(o.pairs[t.op], m, w))
 	}
@@ -753,7 +750,15 @@ func (c *criticalChain) trace(card *model.CardEnv, dir wire.SolveObjective, out 
 				preds = card.DispatchPreds(int(op))
 			} else {
 				rows := card.PendingOps(req.SolveOps[op].BatchIdx)
-				if i := slices.Index(rows, op); i > 0 {
+				var i int
+				if row := &req.SolveOps[op]; row.HasExtGroup && card.IsMovableExtGroup(row.ExtGroupIdx) {
+					i = slices.IndexFunc(rows, func(r uint32) bool {
+						return req.SolveOps[r].HasExtGroup && req.SolveOps[r].ExtGroupIdx == row.ExtGroupIdx
+					})
+				} else {
+					i = slices.Index(rows, op)
+				}
+				if i > 0 {
 					preds = rows[i-1 : i]
 				}
 			}

@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import uuid
+from typing import Optional, Tuple
 
 from flask import Blueprint, current_app, g, get_flashed_messages, redirect, render_template, request, url_for
 
 from core.services.workbench import messages
+from core.shared.refs import is_ref
 from web.api_responses import encode_json_bytes, failure_payload, json_response, query_success
 
 from .assets import WorkbenchAssetsUnavailable, read_asset_manifest
-from .navigation_boot import WorkbenchNavigationInvalid, read_navigation
 from .navigation_metadata import NAVIGATION_RULES, VIEW_ALIASES, VIEW_TITLES, navigation_groups
 from .read_context import current_snapshot_time, unbound_snapshot
 
 bp = Blueprint("workbench", __name__)
+# 恢复维护页里「查看这条结果」「导出维护诊断」用的查询条件；维护结束、软件重启后这些链接会落到普通入口。
+_MAINTENANCE_QUERY_KEYS = frozenset(("reference", "kind", "download"))
+_ALLOWED_QUERY_KEYS = frozenset(("view", "plan_ref"))
 
 
 def normalize_read_failure(response):
@@ -28,13 +32,18 @@ def normalize_read_failure(response):
     if isinstance(payload, dict) and payload.get("ok") is False:
         return response
     request_ref = uuid.uuid4().hex
-    unavailable = response.status_code == 503
+    if response.status_code == 503:
+        code = "service_unavailable"
+        message = "系统暂时不能用，可能正在维护，这次操作没有执行。请稍后重试。"
+    else:
+        code = "request_failed"
+        message = messages.FAILURE
     current_app.logger.warning("工作台请求被中止 status=%s request_ref=%s", response.status_code, request_ref)
     response.set_data(
         encode_json_bytes(
             failure_payload(
-                "service_unavailable" if unavailable else "request_failed",
-                "系统暂时不能用，可能正在维护，这次操作没有执行。请稍后重试。" if unavailable else messages.FAILURE,
+                code,
+                message,
                 response.status_code,
                 request_ref=request_ref,
             )
@@ -60,13 +69,31 @@ def _unavailable(message: str, status: int):
     return response
 
 
+def _initial_plan_ref(view: str, args) -> Tuple[Optional[str], Optional[str]]:
+    keys = set(args)
+    if keys & _MAINTENANCE_QUERY_KEYS and not (keys - _MAINTENANCE_QUERY_KEYS - {"view"}):
+        return None, "维护已结束，这个入口只在维护期间有效。请从侧栏进入「系统管理」查看维护记录。"
+    if keys - _ALLOWED_QUERY_KEYS:
+        return None, "页面地址里有不支持的条件，请从侧栏重新进入。"
+    for key in keys:
+        if len(args.getlist(key)) != 1:
+            return None, "页面地址里的条件有重复项或格式不对，请从侧栏重新进入。"
+    if "view" in args and args["view"] != view:
+        return None, "页面地址里的定位信息不属于当前页面，请从侧栏重新进入。"
+    if "plan_ref" not in args:
+        return None, None
+    plan_ref = args["plan_ref"]
+    if view != "gantt" or not is_ref(plan_ref):
+        return None, "页面地址里的定位信息无效，请从侧栏重新进入。"
+    return plan_ref, None
+
+
 def _host(view: str):
     if view not in VIEW_TITLES:
         return _unavailable("这个页面不存在，页面没有打开。请点「打开工作台」从侧栏进入。", 404)
-    try:
-        navigation = read_navigation(view, request.args)
-    except WorkbenchNavigationInvalid as exc:
-        return _unavailable(str(exc), 400)
+    initial_plan_ref, error = _initial_plan_ref(view, request.args)
+    if error is not None:
+        return _unavailable(error, 400)
     try:
         manifest = read_asset_manifest(current_app.static_folder)
     except WorkbenchAssetsUnavailable as exc:
@@ -75,7 +102,7 @@ def _host(view: str):
     config = {
         "schema_version": 1,
         "view": view,
-        "navigation": navigation,
+        "initial_plan_ref": initial_plan_ref,
         "messages": [
             {"category": str(category), "message": str(message)}
             for category, message in get_flashed_messages(with_categories=True)

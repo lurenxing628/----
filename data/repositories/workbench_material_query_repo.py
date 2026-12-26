@@ -35,12 +35,13 @@ class WorkbenchMaterialQueryRepository(BaseRepository):
             conditions.append("m.status = ?")
             params.append(query.status)
         if query.query:
+            needle = query.query.casefold()
             conditions.append(
-                "(instr(lower(m.material_id), lower(?)) > 0 "
-                "OR instr(lower(m.name), lower(?)) > 0 "
-                "OR instr(lower(m.spec), lower(?)) > 0)"
+                "(instr(aps_casefold(m.material_id), ?) > 0 "
+                "OR instr(aps_casefold(m.name), ?) > 0 "
+                "OR instr(aps_casefold(m.spec), ?) > 0)"
             )
-            params.extend([query.query] * 3)
+            params.extend((needle, needle, needle))
         if keys is not None:
             conditions.append("m.material_id IN (SELECT value FROM json_each(?))")
             params.append(json.dumps(keys))

@@ -1,14 +1,14 @@
-import React from './shared/runtime/react.js';
 import K from './CalendarContract.js';
-import APSResourceAPI from './resource-api.js';
-import { useGuardedRun } from './shared/session/preview-session.js';
-import { Button, CommandAction, ErrorBox, Modal, focusFirstInvalid } from './ResourceControls.jsx';
-import { Fields, Policy, fieldPaths } from './CalendarFields.jsx';
-import { SavedResult } from './shared/ui/SavedResult.jsx';
+import { Fields, fieldPaths, Policy } from './CalendarFields.jsx';
+import { Button, CommandAction, ErrorBox, Modal, useFormErrorReveal } from './ResourceControls.jsx';
 import { Feedback } from './ResourceForms.jsx';
+import APSResourceAPI from './resource-api.js';
+import { failure } from './shared/contract/kit.js';
+import React from './shared/runtime/react.js';
+import { useGuardedRun } from './shared/session/preview-session.js';
+import { SavedResult } from './shared/ui/SavedResult.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
-import { failure } from './shared/contract/kit.js';
 
 // 单日日历：整月读取的写入依据归宿主 ResourceCalendar（basis）。本窗重读整月成功即发布给宿主，草稿仍建在开窗时那一行（base）上；
 // 宿主现值里这一天换成了新的一行就显示核对，等用户采用。重读失败记在宿主，关窗重开仍锁住新提交，重放未决命令不受这些限制。
@@ -20,6 +20,8 @@ function CalendarDayDialog({ day, basis, command, onClose, settlement }) {
     [clearing, setClearing] = React.useState(false),
     [readError, setReadError] = React.useState(null);
   const formRef = React.useRef(null),
+    errorRef = React.useRef(null),
+    feedbackRef = React.useRef(null),
     formId = React.useId();
   const done = command.phase === 'done';
   const guardOwner = WorkbenchGuards.useDirtyGuard({
@@ -41,9 +43,8 @@ function CalendarDayDialog({ day, basis, command, onClose, settlement }) {
     if (command.unconfirmed) command.abandon();
     onClose();
   }
-  React.useEffect(() => {
-    if (error || command.error) focusFirstInvalid(formRef.current);
-  }, [error, command.error]);
+  useFormErrorReveal({ error, scopeRef: formRef, feedbackRef: errorRef });
+  useFormErrorReveal({ error: command.error, scopeRef: formRef, feedbackRef });
   // 宿主现值（换身份重读期间为空）里的这一天；不是 base 那一行就要先核对。
   const month = basis.current;
   const latest = month && month.data.days.find((row) => row.date === base.date);
@@ -178,8 +179,14 @@ function CalendarDayDialog({ day, basis, command, onClose, settlement }) {
             }
           />
         )}
-        <ErrorBox error={error} excludePaths={clearing ? [] : fieldPaths(value)} />
-        <Feedback command={command} excludePaths={clearing || error ? [] : fieldPaths(value)} settlement={settlement} />
+        <ErrorBox ref={errorRef} error={error} excludePaths={clearing ? [] : fieldPaths(value)} />
+        <div ref={feedbackRef}>
+          <Feedback
+            command={command}
+            excludePaths={clearing || error ? [] : fieldPaths(value)}
+            settlement={settlement}
+          />
+        </div>
         <ErrorBox error={readError} />
         {showRefresh && (
           <Button icon="refresh-cw" busy={reading} disabled={command.busy} onClick={reloadContext}>

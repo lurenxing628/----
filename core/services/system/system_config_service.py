@@ -62,7 +62,7 @@ class SystemConfigService:
     系统管理配置服务（SystemConfig）。
 
     说明：
-    - 这里的配置用于 /system 页面（自动备份/自动清理等），不与 ScheduleConfig 混用。
+    - 这里的配置用于 /system 页面（自动备份/自动清理等）。
     - 默认值以“保守”为原则：自动任务默认关闭。
     """
 

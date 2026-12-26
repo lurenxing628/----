@@ -1,11 +1,11 @@
-import React from './shared/runtime/react.js';
 import M from './DashboardTimelineModel.js';
 import V from './GanttPresentation.js';
 import GanttPresentationUI from './GanttPresentationUI.jsx';
-import { TimelineZoom, timelineZoomKey, timelineZoomStep, EmptyState } from './ResourceControls.jsx';
 import PointGantt from './PointGantt.jsx';
 import PointGanttModel from './PointGanttModel.js';
+import { EmptyState, TimelineZoom } from './ResourceControls.jsx';
 import SegmentLaneModel from './SegmentLaneModel.js';
+import React from './shared/runtime/react.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 
@@ -185,7 +185,7 @@ function Timeline({ data, mode = 'delivery', selectedBatch, unlocated, disabled,
   // 键盘逐条切换后焦点跟到新选中的条上：定位滚动后它重新渲染出来时聚焦。
   React.useLayoutEffect(() => {
     if (!focusKey.current) return;
-    const node = board.current.querySelector('[data-analysis-bar="' + focusKey.current + '"]');
+    const node = board.current.querySelector(V.attrSelector('data-analysis-bar', focusKey.current));
     if (node) {
       focusKey.current = null;
       node.focus({ preventScroll: true });
@@ -289,11 +289,7 @@ function Timeline({ data, mode = 'delivery', selectedBatch, unlocated, disabled,
     }
   }
   function zoomKeys(event) {
-    const action = timelineZoomKey(event);
-    if (!action) return;
-    event.preventDefault();
-    if (action === 'fit') fit();
-    else zoomTo(timelineZoomStep(zoom, action === 'in' ? 1 : -1, ZOOM_MAX));
+    V.handleBoardHotkeys(event, { zoom, maxZoom: ZOOM_MAX, onZoom: zoomTo, onFit: fit });
   }
   const focused = picker.byRef.get(focusTask);
   const hasActualDelivery = data.deliveries.some(WorkbenchTerms.is_actual_delivery);

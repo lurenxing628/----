@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"os"
 	"path/filepath"
@@ -223,6 +224,57 @@ func TestCheckPERejectsEachNonWin7HeaderField(t *testing.T) {
 			}
 			if len(ds) != 1 || ds[0].rule != "ABI" || !strings.Contains(ds[0].fact, tc.fact) {
 				t.Fatalf("改坏 %s 后应恰好报一条 ABI「%s」，得到 %v", tc.name, tc.fact, ds)
+			}
+		})
+	}
+	// 同次编译的 Win7 PE 产物原地等长改写导入表，双轨验证 Win8+ API 与非白名单 DLL 均能精确命中 1 条 ABI。
+	importCases := []struct {
+		name string
+		from string
+		to   string
+		fact string
+	}{
+		{"Win8+ API WaitOnAddress", "SwitchToThread", "WaitOnAddress\x00", "导入 Win8+ 系统函数 WaitOnAddress"},
+		{"非白名单 DLL dxgi.dll", "kernel32.dll", "dxgi.dll\x00\x00\x00\x00", "导入 Win7 系统 DLL 白名单之外的库 dxgi.dll"},
+	}
+	for _, tc := range importCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if len(tc.from) != len(tc.to) {
+				t.Fatalf("等长改写长度不符：%d != %d", len(tc.from), len(tc.to))
+			}
+			data := append([]byte(nil), original...)
+			lower := make([]byte, len(data))
+			for i, b := range data {
+				if b >= 'A' && b <= 'Z' {
+					b += 'a' - 'A'
+				}
+				lower[i] = b
+			}
+			needle := []byte(strings.ToLower(tc.from))
+			replaced := 0
+			for off := 0; ; {
+				idx := bytes.Index(lower[off:], needle)
+				if idx < 0 {
+					break
+				}
+				pos := off + idx
+				copy(data[pos:pos+len(tc.to)], tc.to)
+				replaced++
+				off = pos + len(tc.to)
+			}
+			if replaced == 0 {
+				t.Fatalf("原始 Win7 PE 产物里找不到导入表串 %q", tc.from)
+			}
+			path := filepath.Join(t.TempDir(), "patched-import.exe")
+			if err := os.WriteFile(path, data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			ds, _, err := checkPE(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(ds) != 1 || ds[0].rule != "ABI" || !strings.Contains(ds[0].fact, tc.fact) {
+				t.Fatalf("改写 %s 后应恰好报一条 ABI「%s」，得到 %v", tc.name, tc.fact, ds)
 			}
 		})
 	}

@@ -1,35 +1,35 @@
+import ActualGanttWorkspace from '../ActualGanttWorkspace.jsx';
+import BatchWorkspace from '../BatchWorkspace.jsx';
+import CalibrationWorkspace from '../CalibrationWorkspace.jsx';
+import WorkbenchDashboardWorkspace from '../DashboardWorkspace.jsx';
+import FieldWorkspace from '../FieldWorkspace.jsx';
+import MasterOverviewWorkspace from '../MasterOverviewWorkspace.jsx';
+import OutsourcingWorkspace from '../OutsourcingWorkspace.jsx';
+import ReportWorkspace from '../ReportWorkspace.jsx';
+import ResourceControls from '../ResourceControls.jsx';
+import ResourceLive from '../ResourceLive.jsx';
+import { PlanCenterWorkspace, RunWorkspace } from '../SchedulingWorkspace.jsx';
+import SystemLive from '../SystemLive.jsx';
+import { failure, object } from '../shared/contract/kit.js';
 import React, { createRoot, hasVendorRuntime } from '../shared/runtime/react.js';
 import APSWorkbenchTheme from '../shared/runtime/theme.js';
+import { hasPendingReads } from '../shared/session/query.js';
 import { Ico } from '../shared/ui/icons.jsx';
-import WorkbenchNavigation from '../WorkbenchNavigation.js';
-import WorkbenchScrollShadows from '../WorkbenchScrollShadows.js';
-import ResourceControls from '../ResourceControls.jsx';
-import WorkbenchCaption from '../WorkbenchCaption.jsx';
-import WorkbenchGuards from '../WorkbenchGuards.js';
+import TrialAdoptionAction from '../TrialAdoptionAction.jsx';
 import TrialContract from '../TrialContract.js';
+import WorkbenchTrialWorkspace from '../TrialWorkspace.jsx';
+import WorkbenchBoundary from '../WorkbenchBoundary.jsx';
+import WorkbenchCaption from '../WorkbenchCaption.jsx';
 import WorkbenchControlStyles from '../WorkbenchControlStyles.jsx';
 import WorkbenchControls from '../WorkbenchControls.jsx';
-import WorkbenchNumberControls from '../WorkbenchNumberControls.jsx';
 import WorkbenchGuardHost from '../WorkbenchGuardHost.jsx';
+import WorkbenchGuards from '../WorkbenchGuards.js';
+import WorkbenchNavigation from '../WorkbenchNavigation.js';
+import WorkbenchNumberControls from '../WorkbenchNumberControls.jsx';
 import WorkbenchPageContext from '../WorkbenchPageContext.jsx';
-import WorkbenchBoundary from '../WorkbenchBoundary.jsx';
-import WorkbenchDashboardWorkspace from '../DashboardWorkspace.jsx';
-import SystemLive from '../SystemLive.jsx';
-import ResourceLive from '../ResourceLive.jsx';
-import BatchWorkspace from '../BatchWorkspace.jsx';
-import { PlanCenterWorkspace, RunWorkspace } from '../SchedulingWorkspace.jsx';
-import ReportWorkspace from '../ReportWorkspace.jsx';
-import CalibrationWorkspace from '../CalibrationWorkspace.jsx';
-import MasterOverviewWorkspace from '../MasterOverviewWorkspace.jsx';
-import FieldWorkspace from '../FieldWorkspace.jsx';
-import ActualGanttWorkspace from '../ActualGanttWorkspace.jsx';
-import OutsourcingWorkspace from '../OutsourcingWorkspace.jsx';
-import WorkbenchTrialWorkspace from '../TrialWorkspace.jsx';
-import TrialAdoptionAction from '../TrialAdoptionAction.jsx';
-import WorkbenchTerms from '../WorkbenchTerms.js';
 import { WorkbenchError } from '../WorkbenchReferences.jsx';
-import { hasPendingReads } from '../shared/session/query.js';
-import { failure, object } from '../shared/contract/kit.js';
+import WorkbenchScrollShadows from '../WorkbenchScrollShadows.js';
+import WorkbenchTerms from '../WorkbenchTerms.js';
 
 const root =
   typeof document !== 'undefined' && typeof document.getElementById === 'function'
@@ -273,35 +273,40 @@ function App() {
   // 页面身份：带 uid 的条目用完整条目身份（文档实例 boot_id + uid，F5 后新文档的 uid 从头编号也不会撞上旧条目），最初进入的条目用历史 key。
   function pageTokenOf(entry) {
     const id = WorkbenchNavigation.owner(entry);
-    return (
-      (id !== undefined ? 'u:' + id : 'k:' + entry.key) +
-      ':' +
-      entry.view +
-      (entry.entry_nav ? ':' + entry.entry_nav : '')
-    );
-  }
-  function hasDeepLinkLocate(entry) {
-    if (entry.error || entry.resumed || !entry.entry_nav) return false;
-    // 按页面实际读取的变体判断：正式计划甘特认工序或批次焦点，候选甘特与候选交付风险认具体候选里的安排行或工序。
-    const ctx = entry.context,
-      kind = WorkbenchNavigation.variant(boot, entry.view, ctx);
-    if (entry.view === 'gantt' && kind === 'plan') return Boolean(ctx.selected_task_ref || ctx.selected_batch_ref);
-    if ((entry.view === 'gantt' || entry.view === 'delay') && kind === 'candidate') {
-      return Boolean(ctx.candidate_ref && (ctx.selected_row_ref || ctx.operation_ref));
-    }
-    return false;
+    return (id !== undefined ? 'u:' + id : 'k:' + entry.key) + ':' + entry.view;
   }
   const [page, setPage] = React.useState(() => currentPage());
   const [restoredPage, setRestoredPage] = React.useState(null);
-  const [locateBoardFor, setLocateBoardFor] = React.useState(() =>
-    hasDeepLinkLocate(page) ? pageTokenOf(page) : null,
-  );
+  const [locateBoardFor, setLocateBoardFor] = React.useState(null);
   const [messages, setMessages] = React.useState(boot.messages);
   const [navigationError, setNavigationError] = React.useState(null);
   const activePage = React.useRef(page),
     restoring = React.useRef(true),
     historyGuard = React.useRef(null),
-    scrollMemory = React.useRef(null);
+    scrollMemory = React.useRef(null),
+    slotLockCount = React.useRef(0),
+    slotLockRelease = React.useRef(null);
+  const syncSlotLock = React.useCallback(() => {
+    const guard = historyGuard.current;
+    if (slotLockCount.current > 0) {
+      if (guard && !slotLockRelease.current) slotLockRelease.current = guard.lockCurrentSlot();
+    } else if (slotLockRelease.current) {
+      const release = slotLockRelease.current;
+      slotLockRelease.current = null;
+      release();
+    }
+  }, []);
+  const lockCurrentSlot = React.useCallback(() => {
+    let released = false;
+    slotLockCount.current += 1;
+    syncSlotLock();
+    return () => {
+      if (released) return;
+      released = true;
+      slotLockCount.current -= 1;
+      syncSlotLock();
+    };
+  }, [syncSlotLock]);
   // History cannot replace the entry that the browser just left. Keep the newest page snapshot by history key so an
   // immediate Back/Forward inside the 200 ms throttle window can apply it when that exact entry becomes current again.
   // 每份快照 { context?, publish?, scroll?, unlock? }：publish 为真表示页面主读已落定、允许这份快照进侧栏记忆；unlock 是用户在
@@ -390,25 +395,33 @@ function App() {
       setLocateBoardFor(null);
       setPage(next);
     };
-    if (!activePage.current.error)
-      historyGuard.current = WorkbenchNavigation.guardHistory(boot, {
+    if (!activePage.current.error) {
+      const guard = WorkbenchNavigation.guardHistory(boot, {
         hasDirty: () => WorkbenchGuards.hasDirty(),
         confirmLeave: () => WorkbenchGuards.confirmLeave(),
+        cancelLeave: () => {
+          const prompt = WorkbenchGuards.getPrompt();
+          if (prompt) WorkbenchGuards.resolvePrompt(prompt.id, false);
+        },
         onRestore: restore,
         onError: setNavigationError,
       });
+      historyGuard.current = guard;
+      syncSlotLock();
+    }
     window.addEventListener('pagehide', memory.flush);
     document.addEventListener('scroll', scroll, true);
     return () => {
       memory.cancel();
       scrollMemory.current = null;
       history.scrollRestoration = previous;
+      slotLockRelease.current = null;
       if (historyGuard.current) historyGuard.current.dispose();
       historyGuard.current = null;
       window.removeEventListener('pagehide', memory.flush);
       document.removeEventListener('scroll', scroll, true);
     };
-  }, []);
+  }, [syncSlotLock]);
   React.useEffect(() => {
     restoring.current = true;
     if (page.error) {
@@ -446,11 +459,17 @@ function App() {
     try {
       if (page.error) {
         await WorkbenchGuards.leaveExternal(() => {
-          if (activePage.current === origin) location.assign(href(target));
+          if (activePage.current === origin && !(historyGuard.current && historyGuard.current.busy()))
+            location.assign(href(target));
         });
         return;
       }
-      if (!(await WorkbenchGuards.confirmLeave()) || activePage.current !== origin) return;
+      if (
+        !(await WorkbenchGuards.confirmLeave()) ||
+        activePage.current !== origin ||
+        (historyGuard.current && historyGuard.current.busy())
+      )
+        return;
       // 离开前把当前页记一次；节流中的那次写入只会重复它。
       if (scrollMemory.current) scrollMemory.current.cancel();
       persist(page, pageSnapshots.current.get(page.key) || {});
@@ -609,7 +628,13 @@ function App() {
                   initialContext={context}
                 />
               ) : view === 'system' ? (
-                <SystemLive boot={boot} theme={preference.theme} initialContext={context} onNavigate={navigate} />
+                <SystemLive
+                  boot={boot}
+                  theme={preference.theme}
+                  initialContext={context}
+                  onNavigate={navigate}
+                  lockCurrentSlot={lockCurrentSlot}
+                />
               ) : view === 'process' ? (
                 <ResourceLive key={view + ':' + page.key} onNavigate={navigate} initialContext={context} />
               ) : view === 'batches' ? (

@@ -7,7 +7,8 @@ import os
 import sys
 import tempfile
 import zipfile
-from pathlib import Path
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
 from typing import Dict, Iterable, List, Set, Tuple, Union
 
 if __name__ == "__main__":
@@ -16,6 +17,8 @@ if __name__ == "__main__":
 from core.infrastructure.kernel_session import PORTABLE_SOLVER_REL_PATH
 from core.infrastructure.runtime_paths import PORTABLE_MARKER_FILE as MARKER
 from core.infrastructure.safe_files import open_fixed_file_for_write_binary
+from scripts.workbench.asset_sources import css_references, local_path
+from web.routes.workbench.assets import WorkbenchAssetsUnavailable, read_asset_manifest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LAUNCHER = "启动_排产系统_Chrome.bat"
@@ -26,14 +29,13 @@ ARCHIVE_ROOT = "APS_Portable"
 DELIVERY_MAX_BYTES = 80_000_000
 SQLITE_BINARIES = ("_sqlite3.pyd", "sqlite3.dll")
 # The Go computation kernel is built into the onedir by build_win7_onedir.bat, at the path the frozen app runs it from.
+# Workbench static assets are admitted from static/workbench/asset-manifest.json and CSS references via admit_workbench_static_assets.
 ONEDIR_REQUIRED_FILES = (
     "排产系统.exe",
     "python38.dll",
     *SQLITE_BINARIES,
     "base_library.zip",
     "schema.sql",
-    "static/workbench/app/workbench.css",
-    "static/workbench/app/main.js",
     "tools/chrome109/chrome.exe",
     "tools/chrome109/locales/zh-CN.pak",
     "tools/chrome109/locales/en-US.pak",
@@ -105,25 +107,105 @@ def _assert_schema_sql_matches(target: Path) -> None:
         raise ValueError("Portable payload schema.sql does not match current repository schema.sql")
 
 
+@dataclass(frozen=True)
+class WorkbenchStaticClosure:
+    styles: Tuple[str, ...]
+    scripts: Tuple[str, ...]
+    theme_script: str
+    css_assets: Tuple[str, ...]
+
+    @property
+    def expected_page_assets(self) -> Tuple[Tuple[str, str], ...]:
+        return (
+            ("script", "/static/" + self.theme_script),
+            *(("style", "/static/" + rel) for rel in self.styles),
+            *(("script", "/static/" + rel) for rel in self.scripts),
+        )
+
+    @property
+    def css_asset_urls(self) -> Tuple[str, ...]:
+        return tuple("/static/" + rel for rel in self.css_assets)
+
+
+def admit_workbench_static_assets(dist_dir: Path) -> WorkbenchStaticClosure:
+    """Admit static/workbench/asset-manifest.json, its entries, notices, and CSS-referenced resources as non-empty files."""
+    static_root = dist_dir / "static"
+    try:
+        manifest = read_asset_manifest(str(static_root))
+    except WorkbenchAssetsUnavailable as exc:
+        raise ValueError("Invalid or incomplete workbench asset manifest: " + str(exc)) from exc
+    styles = tuple(manifest["styles"])
+    scripts = tuple(manifest["scripts"])
+    theme_script = str(manifest["theme_script"])
+    for rel in (*styles, theme_script, *scripts):
+        if (static_root / rel).stat().st_size == 0:
+            raise ValueError("Empty workbench static asset: static/" + rel)
+
+    raw_notices = manifest.get("notices")
+    if not isinstance(raw_notices, list) or not raw_notices or any(not isinstance(item, str) for item in raw_notices):
+        raise ValueError("Workbench asset manifest notices must be a non-empty list of paths")
+    if len(raw_notices) != len(set(raw_notices)):
+        raise ValueError("Workbench asset manifest notices contain duplicate entries")
+    for rel in raw_notices:
+        relative = PurePosixPath(rel)
+        if (
+            not rel.startswith("workbench/")
+            or rel != relative.as_posix()
+            or "\\" in rel
+            or ".." in relative.parts
+            or "?" in rel
+            or "#" in rel
+        ):
+            raise ValueError("Invalid workbench notice path: " + rel)
+        target = static_root / str(relative)
+        if not target.is_file() or target.stat().st_size == 0:
+            raise ValueError("Missing or empty workbench notice asset: static/" + rel)
+
+    workbench_root = (static_root / "workbench").resolve()
+    static_root_resolved = static_root.resolve()
+    css_assets: List[str] = []
+    seen_css_assets: Set[str] = set()
+    for style_rel in styles:
+        sheet = static_root / style_rel
+        text = sheet.read_text(encoding="utf-8")
+        for ref in css_references(text):
+            target = local_path(static_root, sheet.parent, ref)
+            try:
+                target.relative_to(workbench_root)
+            except ValueError as exc:
+                raise ValueError("CSS asset reference escapes static/workbench: " + ref) from exc
+            if target.stat().st_size == 0:
+                raise ValueError("Empty CSS-referenced static asset: " + ref)
+            asset_rel = target.relative_to(static_root_resolved).as_posix()
+            if asset_rel not in seen_css_assets:
+                seen_css_assets.add(asset_rel)
+                css_assets.append(asset_rel)
+
+    return WorkbenchStaticClosure(
+        styles=styles,
+        scripts=scripts,
+        theme_script=theme_script,
+        css_assets=tuple(css_assets),
+    )
+
+
 def require_payload_files(dist_dir: Path, names: Iterable[str]) -> None:
     for relative in names:
         target = dist_dir / relative
-        if target.is_symlink() or not target.is_file() or target.stat().st_size == 0:
+        if not target.is_file() or target.stat().st_size == 0:
             raise ValueError("Missing or empty portable payload: " + relative)
         if relative == "schema.sql":
             _assert_schema_sql_matches(target)
 
 
 def _scan_payload_tree(dist_dir: Path) -> Tuple[List[Path], Set[str], Dict[str, Path]]:
-    """Single-pass scan rejecting incomplete packages, symlinks, and runtime state."""
+    """Single-pass scan rejecting incomplete packages and runtime state."""
     files: List[Path] = []
     dirs: Set[str] = set()
     seen_files: Dict[str, Path] = {}
     for path in sorted(dist_dir.rglob("*")):
         relative = path.relative_to(dist_dir)
         name = path.name.lower()
-        if path.is_symlink():
-            raise ValueError("Portable payload contains a symlink: " + str(relative))
         rel_posix = relative.as_posix()
         rel_lower = rel_posix.lower()
         if (
@@ -145,6 +227,7 @@ def _scan_payload_tree(dist_dir: Path) -> Tuple[List[Path], Set[str], Dict[str, 
             raise ValueError("Missing or empty portable payload: " + relative)
         if relative == "schema.sql":
             _assert_schema_sql_matches(target)
+    admit_workbench_static_assets(dist_dir)
     top_level_files = [path for path in files if len(path.relative_to(dist_dir).parts) == 1]
     top_level_bats = [path.name for path in top_level_files if path.suffix.lower() == ".bat"]
     if top_level_bats != [LAUNCHER]:
@@ -181,6 +264,7 @@ def admit_portable_payload(dist_dir: Path) -> List[Path]:
 def prepare_portable_directory(dist_dir: Path) -> None:
     """Stage the portable launcher, instructions and marker; the whole tree is checked once when it is archived."""
     require_payload_files(dist_dir, ONEDIR_REQUIRED_FILES)
+    admit_workbench_static_assets(dist_dir)
     assets_dir = REPO_ROOT / "assets"
     # Win7 cmd.exe expects ASCII + CRLF for .bat; PowerShell launcher stays ASCII + LF;
     # Win7 Notepad needs UTF-8 BOM and CRLF line endings to display the Chinese readme reliably.

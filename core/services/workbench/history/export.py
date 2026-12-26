@@ -9,7 +9,7 @@ from core.models.enums import (
     SOURCE_TYPE_LABELS,
 )
 from core.models.objective import OBJECTIVE_SPECS
-from core.models.workbench_action_values import FileDownload
+from core.models.workbench_action_values import SpooledFileDownload
 from core.models.workbench_terms import (
     DISPATCH_MODE_LABELS,
     DISPATCH_RULE_LABELS,
@@ -22,15 +22,16 @@ from core.models.workbench_terms import (
 )
 from core.services.common.excel_instruction_sheet import close_write_only_sheets
 from core.services.common.excel_templates import configure_export_sheet
-from core.services.workbench.facts.bounded_export_stream import save_workbook_bytes
+from core.services.workbench.facts.bounded_export_stream import save_workbook_stream
 from core.services.workbench.facts.execution_projection import EXECUTION_STATE_TEXT
 from core.services.workbench.facts.export_cells import boolean_text, local_time_text
 from core.services.workbench.facts.file_writer import check_capacity
 from core.services.workbench.facts.process_file_xml import preserve_carriage_returns
+from core.services.workbench.facts.table_cells import percent_number
 from core.shared.strict_json import canonical_json
 
 from ..run.decision_export import append_sheet_row as append_excel_row
-from ..run.decision_export import csv_bytes as csv_content
+from ..run.decision_export import csv_stream
 
 FILENAME = "排产历史走势"
 HISTORY_EXPORT_VERSION = 2
@@ -363,7 +364,7 @@ def _pair_common(data):
 
 
 def _display_number(value, unit):
-    return value * 100 if value is not None and unit == "%" else value
+    return percent_number(value) if value is not None and unit == "%" else value
 
 
 def _entry_cell(entry, path):
@@ -707,13 +708,15 @@ def write_history_export(data, snapshot, fmt, section):
         tables[SECTION_TITLES[name]] = headers, counted(rows)
     if fmt == "csv":
         headers, rows = next(iter(tables.values()))
-        content = csv_content(headers, rows)
+        stream = csv_stream(headers, rows)
     else:
         tables["指标计算方式"] = DEFINITION_HEADERS, definition_rows(data)
         tables["比较范围"] = SCOPE_HEADERS, scope_rows(data, snapshot, sections)
         tables["数据缺项"] = ISSUE_HEADERS, issue_rows(data, sections)
-        content = _xlsx(tables)
-    return FileDownload(FILENAME + "." + fmt, CSV_CONTENT_TYPE if fmt == "csv" else XLSX_CONTENT_TYPE, content, count)
+        stream = _xlsx(tables)
+    return SpooledFileDownload(
+        FILENAME + "." + fmt, CSV_CONTENT_TYPE if fmt == "csv" else XLSX_CONTENT_TYPE, stream, count
+    )
 
 
 def _native_value(value):
@@ -735,7 +738,7 @@ def _xlsx(tables):
                 check_capacity(number, "xlsx")
                 append_excel_row(sheet, row, headers=headers, row_number=number + 1)
             preserve_carriage_returns(sheet)
-        return save_workbook_bytes(workbook)
+        return save_workbook_stream(workbook)
     finally:
         close_write_only_sheets(workbook.worksheets)
         workbook.close()

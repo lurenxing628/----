@@ -1,16 +1,28 @@
-import React from './shared/runtime/react.js';
+import CalibrationAdoptionAction from './CalibrationAdoptionAction.jsx';
 import CalibrationAPI from './CalibrationAPI.js';
 import CalibrationControls from './CalibrationControls.jsx';
-import WorkbenchPageContext from './WorkbenchPageContext.jsx';
-import WorkbenchTerms from './WorkbenchTerms.js';
-import WorkbenchFormat from './WorkbenchFormat.js';
-import CalibrationAdoptionAction from './CalibrationAdoptionAction.jsx';
-import { EmptyState } from './ResourceControls.jsx';
 import CalibrationDetail from './CalibrationDetail.jsx';
 import { ProcessDetailView } from './ProcessDetail.jsx';
+import { EmptyState } from './ResourceControls.jsx';
+import React from './shared/runtime/react.js';
 import WorkbenchCaption from './WorkbenchCaption.jsx';
+import WorkbenchFormat from './WorkbenchFormat.js';
+import WorkbenchPageContext from './WorkbenchPageContext.jsx';
+import WorkbenchTerms from './WorkbenchTerms.js';
 
 const isStale = (err) => Boolean(err && (err.code === 'snapshot_stale' || err.code === 'calibration_source_changed'));
+const defaultSamplePaging = { excluded_page: 1, excluded_size: 10, unbound_page: 1, unbound_size: 10 };
+
+function samplePagingFromDetail(detailResponse) {
+  const pages = detailResponse && detailResponse.data && detailResponse.data.sample_pages;
+  if (!pages) return defaultSamplePaging;
+  return {
+    excluded_page: pages.excluded.number,
+    excluded_size: pages.excluded.size,
+    unbound_page: pages.unbound.number,
+    unbound_size: pages.unbound.size,
+  };
+}
 
 function Workspace({ initialContext, initialInput, onNavigate }) {
   const A = CalibrationAPI,
@@ -21,7 +33,8 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
   const [queryDraft, setQueryDraft] = React.useState(initialInput.query);
   const [widths, setWidths] = React.useState(initialContext.table_widths || {});
   const [selected, setSelected] = React.useState(initialContext.selected || null),
-    [sampleRef, setSample] = React.useState(initialContext.sample_ref || null);
+    [sampleRef, setSample] = React.useState(initialContext.sample_ref || null),
+    [samplePaging, setSamplePaging] = React.useState(defaultSamplePaging);
   const [format, setFormat] = React.useState('csv');
   const [notice, setNotice] = React.useState(''),
     [error, setError] = React.useState(null),
@@ -39,10 +52,14 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
     listGenRef = React.useRef(0),
     detailGenRef = React.useRef(0);
   const selectedRef = React.useRef(selected),
+    sampleRefRef = React.useRef(sampleRef),
+    samplePagingRef = React.useRef(samplePaging),
     inputRef = React.useRef(input),
     listResultRef = React.useRef(null),
     staleRef = React.useRef(false);
   selectedRef.current = selected;
+  sampleRefRef.current = sampleRef;
+  samplePagingRef.current = samplePaging;
   inputRef.current = input;
   listResultRef.current = listState.result;
   staleRef.current = stale;
@@ -94,7 +111,7 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
     }
     setDownloading(false);
   }
-  async function loadDetail(templateRef, listResponse, expectedInput) {
+  async function loadDetail(templateRef, listResponse, expectedInput, paging) {
     abortDetailRead();
     const detailGen = detailGenRef.current;
     const nextBound = {
@@ -104,9 +121,9 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
     };
     const detailController = new AbortController();
     detailAbortRef.current = detailController;
-    setDetailState({ loading: true, result: null, error: null });
+    setDetailState((old) => ({ loading: true, result: old.result, error: null }));
     try {
-      const nextDetail = await A.detail(templateRef, nextBound, detailController.signal);
+      const nextDetail = await A.detail(templateRef, nextBound, detailController.signal, paging);
       if (
         !mountedRef.current ||
         detailGenRef.current !== detailGen ||
@@ -116,6 +133,9 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
       )
         return;
       detailAbortRef.current = null;
+      const syncedPaging = samplePagingFromDetail(nextDetail);
+      samplePagingRef.current = syncedPaging;
+      setSamplePaging(syncedPaging);
       setDetailState({ loading: false, result: nextDetail, error: null });
     } catch (detailErr) {
       if (!mountedRef.current || detailGenRef.current !== detailGen || detailController.signal.aborted) return;
@@ -169,23 +189,53 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
       return;
     }
     if (staleRef.current) return;
-    await loadDetail(targetSelected, nextList, nextInput);
+    await loadDetail(targetSelected, nextList, nextInput, {
+      ...samplePagingRef.current,
+      sample_ref: sampleRefRef.current,
+    });
   }
   function selectTemplate(value) {
     if (value === selectedRef.current) {
+      sampleRefRef.current = null;
       setSample(null);
       return;
     }
     selectedRef.current = value;
+    sampleRefRef.current = null;
+    samplePagingRef.current = defaultSamplePaging;
     setSelected(value);
     setSample(null);
+    setSamplePaging(defaultSamplePaging);
     const currentList = listResultRef.current;
     if (!value || !currentList || staleRef.current) {
       abortDetailRead();
       setDetailState({ loading: false, result: null, error: null });
       return;
     }
-    void loadDetail(value, currentList, inputRef.current);
+    setDetailState({ loading: true, result: null, error: null });
+    void loadDetail(value, currentList, inputRef.current, { ...defaultSamplePaging, sample_ref: null });
+  }
+  function pageSamples(kind, patch) {
+    const currentSelected = selectedRef.current;
+    const currentList = listResultRef.current;
+    if (!currentSelected || !currentList || staleRef.current) return;
+    const nextPaging = { ...samplePagingRef.current };
+    if (kind === 'excluded') {
+      if (patch.size !== undefined) nextPaging.excluded_size = patch.size;
+      if (patch.page !== undefined) nextPaging.excluded_page = patch.page;
+    } else if (kind === 'unbound') {
+      if (patch.size !== undefined) nextPaging.unbound_size = patch.size;
+      if (patch.page !== undefined) nextPaging.unbound_page = patch.page;
+    } else {
+      return;
+    }
+    samplePagingRef.current = nextPaging;
+    setSamplePaging(nextPaging);
+    void loadDetail(currentSelected, currentList, inputRef.current, { ...nextPaging, sample_ref: null });
+  }
+  function markStale() {
+    staleRef.current = true;
+    setStale(true);
   }
   async function stageRefresh(signal) {
     const capturedInput = inputRef.current;
@@ -227,8 +277,14 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
       staleRef.current = false;
       setInput(committedInput);
       setListState({ loading: false, result: nextList, error: null });
-      if (nextDetail === null) selectTemplate(null);
-      else setDetailState({ loading: false, result: nextDetail, error: null });
+      if (nextDetail === null) {
+        selectTemplate(null);
+      } else {
+        const syncedPaging = samplePagingFromDetail(nextDetail);
+        samplePagingRef.current = syncedPaging;
+        setSamplePaging(syncedPaging);
+        setDetailState({ loading: false, result: nextDetail, error: null });
+      }
       setError(null);
       setNotice('');
       setStale(false);
@@ -239,7 +295,10 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
     const nextBound = { ...committedInput, snapshot_ref: nextList.meta.snapshot_ref };
     let nextDetail;
     try {
-      nextDetail = await A.detail(targetSelected, nextBound, signal);
+      nextDetail = await A.detail(targetSelected, nextBound, signal, {
+        ...samplePagingRef.current,
+        sample_ref: sampleRefRef.current,
+      });
     } catch (detailErr) {
       if (isCurrentStage() && isStale(detailErr)) {
         staleRef.current = true;
@@ -294,6 +353,7 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
   }
   function pickSample(value) {
     unlockSidebar();
+    sampleRefRef.current = value;
     setSample(value);
   }
   function resizeColumn(key, value) {
@@ -521,8 +581,11 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
             error={detailState.error}
             stale={stale}
             selected={selected}
+            bound={bound}
             sampleRef={sampleRef}
             onSample={pickSample}
+            onSamplePage={pageSamples}
+            onStale={markStale}
             onClose={() => pickTemplate(null)}
             onRefresh={reload}
           />

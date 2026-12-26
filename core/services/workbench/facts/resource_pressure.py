@@ -23,12 +23,15 @@ def pressure_signal_us(
     return True if ratio_known and occupied_us * threshold_den >= cap_us * threshold_num else None if unknown else False
 
 
-def pressure_from_index(index, resource, calendar):
-    """Adapt one resource's whole-window fold to the daily-pressure read protocol."""
-    window = index.window(resource, calendar)
-    state = {"complete": "available", "partial": "partial", "unavailable": "unavailable"}[window["state"]]
+def public_pressure_state(state: str) -> str:
+    """将资源窗口原始状态（``complete/partial/unavailable``）转为公开展示状态（``available/partial/unavailable``）。"""
+    return {"complete": "available", "partial": "partial", "unavailable": "unavailable"}[state]
+
+
+def pressure_from_window(window):
+    """Adapt one already-folded resource window row to the daily-pressure read protocol."""
     return {
-        "state": state,
+        "state": public_pressure_state(window["state"]),
         "peak_utilization": window["peak_utilization"],
         "reason": window["issues"][0]["code"] if window["issues"] else None,
         "zero_capacity_days": window["zero_capacity_days"],

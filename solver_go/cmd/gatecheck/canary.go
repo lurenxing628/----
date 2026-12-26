@@ -14,13 +14,14 @@ type canaryFile struct {
 	source string
 }
 
-// canaryFiles 是四组注入：① internal/wire 里一个没人调用的函数、同文件里只写不读的字段（由 cmd/aps-solver 的 init
-// 调用探针函数，使写入发生在可达代码中），以及供下游探针使用的枚举、含资源字段与不含资源字段的结构体；② cmd/aps-solver 的 init；
-// ③ internal/project 里的 float64 变量声明；④ 未登记 wireResources 的新 internal 包里未穷举与穷举的 wire 枚举 switch、
-// 未穷举的函数内局部枚举 switch、对 wire 资源字段与非资源字段的读取，以及把含与不含资源字段的 wire 结构体转换为本包镜像结构。
+// canaryFiles 是自包含最小金丝雀模块的四个源文件：① internal/wire 里一个没人调用的函数、同文件里只写不读的字段（由 cmd/aps-solver 的 init
+// 调用探针函数，使写入发生在可达代码中），以及供下游探针使用的枚举与真实协议结构（OccSubjectInputRow 含受控资源字段 ResourceIdx 与非资源字段 SourceIdx，
+// WindowInputRow 不含资源字段）；② cmd/aps-solver 的真实 main 与 init；③ internal/project 里的 float64 变量声明；④ 未登记 wireResources 的
+// internal 包里未穷举与穷举的 wire 枚举 switch、未穷举的函数内局部枚举 switch、对 wire 资源字段与非资源字段的读取，以及把含与不含资源字段的
+// 真实 wire 结构体转换为本包镜像结构。
 var canaryFiles = []canaryFile{
 	{dir: "internal/wire", source: canaryWireSource},
-	{dir: "cmd/aps-solver", source: "package main\n\nimport \"aps/solver_go/internal/wire\"\n\nfunc init() { wire.GatecheckCanaryProbe() }\n"},
+	{dir: "cmd/aps-solver", source: "package main\n\nimport \"aps/solver_go/internal/wire\"\n\nfunc init() { wire.GatecheckCanaryProbe() }\n\nfunc main() {}\n"},
 	{dir: "internal/project", source: "package project\n\nvar _ float64 = 1.0\n"},
 	{dir: "internal/gatecheckcanary", source: canaryDownstreamSource},
 }
@@ -46,9 +47,9 @@ var canaryProbes = []canaryExpectation{
 	{name: "穷举枚举常量的 switch 不报 T5", dir: "internal/gatecheckcanary", rule: "T5", line: 14, want: false},
 	{name: "下游读取 wire 资源字段触发 T1", dir: "internal/gatecheckcanary", rule: "T1", line: 23, want: true},
 	{name: "下游读取 wire 非资源字段不报 T1", dir: "internal/gatecheckcanary", rule: "T1", line: 25, want: false},
-	{name: "含资源字段的 wire 结构体转成本包镜像触发 T1", dir: "internal/gatecheckcanary", rule: "T1", line: 32, want: true},
-	{name: "不含资源字段的 wire 结构体转成本包镜像不报 T1", dir: "internal/gatecheckcanary", rule: "T1", line: 39, want: false},
-	{name: "漏掉局部枚举常量的 switch 触发 T5", dir: "internal/gatecheckcanary", rule: "T5", line: 47, want: true},
+	{name: "含资源字段的 wire 结构体转成本包镜像触发 T1", dir: "internal/gatecheckcanary", rule: "T1", line: 33, want: true},
+	{name: "不含资源字段的 wire 结构体转成本包镜像不报 T1", dir: "internal/gatecheckcanary", rule: "T1", line: 40, want: false},
+	{name: "漏掉局部枚举常量的 switch 触发 T5", dir: "internal/gatecheckcanary", rule: "T5", line: 48, want: true},
 }
 
 const canaryWireSource = `package wire
@@ -73,14 +74,15 @@ const (
 	GatecheckCanaryKindB GatecheckCanaryKind = 1
 )
 
-type GatecheckCanaryResource struct {
-	MachineIdx uint32
-	StartUs    int64
+type OccSubjectInputRow struct {
+	SourceIdx   uint32
+	IsOperator  bool
+	ResourceIdx uint32
 }
 
-type GatecheckCanarySpan struct {
-	StartUs int64
-	EndUs   int64
+type WindowInputRow struct {
+	StartUs   int64
+	EndExclUs int64
 }
 `
 
@@ -106,23 +108,24 @@ func exhaustiveSwitch(all wire.GatecheckCanaryKind) int64 {
 	return 3
 }
 
-func machineOf(r wire.GatecheckCanaryResource) uint32 { return r.MachineIdx }
+func resourceOf(r wire.OccSubjectInputRow) uint32 { return r.ResourceIdx }
 
-func startOf(r wire.GatecheckCanaryResource) int64 { return r.StartUs }
+func sourceOf(r wire.OccSubjectInputRow) uint32 { return r.SourceIdx }
 
-type mirrorResource struct {
-	MachineIdx uint32
-	StartUs    int64
+type mirrorSubject struct {
+	SourceIdx   uint32
+	IsOperator  bool
+	ResourceIdx uint32
 }
 
-func mirrorOf(r wire.GatecheckCanaryResource) mirrorResource { return mirrorResource(r) }
+func mirrorOf(r wire.OccSubjectInputRow) mirrorSubject { return mirrorSubject(r) }
 
-type mirrorSpan struct {
-	StartUs int64
-	EndUs   int64
+type mirrorWindow struct {
+	StartUs   int64
+	EndExclUs int64
 }
 
-func spanOf(s wire.GatecheckCanarySpan) mirrorSpan { return mirrorSpan(s) }
+func windowOf(w wire.WindowInputRow) mirrorWindow { return mirrorWindow(w) }
 
 func localSwitch(n int64) int64 {
 	type phase uint8
@@ -138,8 +141,8 @@ func localSwitch(n int64) int64 {
 }
 `
 
-// runCanary 在临时副本里注入金丝雀并跑同一套静态规则；任一组漏报或误报都让门禁失败。副本根按 physicalPath 解析后作为模块根。
-func runCanary(dir, goBin, goVersion string) ([]diag, error) {
+// runCanaryFiles 用自包含最小金丝雀模块跑同一套静态规则（不再复制整棵 solver_go）；类型检查失败、缺少 main 可达根或任一组漏报/误报都让门禁失败。
+func runCanaryFiles(files []canaryFile, goBin, goVersion string) ([]diag, error) {
 	tmp, err := os.MkdirTemp("", "gatecheck-canary-")
 	if err != nil {
 		return nil, err
@@ -149,10 +152,11 @@ func runCanary(dir, goBin, goVersion string) ([]diag, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := copyModule(dir, root); err != nil {
+	goMod := fmt.Sprintf("module %s\n\ngo %s\n", modulePath, strings.TrimPrefix(goVersion, "go"))
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte(goMod), 0o644); err != nil {
 		return nil, err
 	}
-	for _, f := range canaryFiles {
+	for _, f := range files {
 		if err := os.MkdirAll(filepath.Join(root, f.dir), 0o755); err != nil {
 			return nil, err
 		}
@@ -163,6 +167,16 @@ func runCanary(dir, goBin, goVersion string) ([]diag, error) {
 	static, err := analyzeStatic(root, goBin, goVersion)
 	if err != nil {
 		return nil, err
+	}
+	if !static.typed {
+		return []diag{place{file: "cmd/gatecheck/canary.go", line: 1, col: 1}.diag("CANARY",
+			"最小金丝雀模块类型检查失败，无法证明静态规则在正常编译下成立",
+			"修正金丝雀夹具源码使其在宿主与 windows/amd64 上均通过类型检查", "禁止在类型错误下继续核对金丝雀")}, nil
+	}
+	if !static.facts.hasMain {
+		return []diag{place{file: "cmd/gatecheck/canary.go", line: 1, col: 1}.diag("CANARY",
+			"最小金丝雀模块缺少 cmd/aps-solver 的 func main 可达根",
+			"在金丝雀 cmd/aps-solver 夹具保留真实 func main 与 init 根", "禁止省略 main 让可达性检查空跑")}, nil
 	}
 	return canaryMismatches(static.diags), nil
 }
@@ -191,7 +205,7 @@ func canaryMismatches(static []diag) []diag {
 	return out
 }
 
-// copyModule 把模块源码复制到 dst（跳过点号目录），供金丝雀与变异在副本上改写。
+// copyModule 把模块源码复制到 dst（跳过点号目录），供变异检查在副本上改写。
 func copyModule(src, dst string) error {
 	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {

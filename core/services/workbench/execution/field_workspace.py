@@ -338,21 +338,29 @@ class FieldWorkspaceService:
         *,
         template: bool,
         row_limit: int,
+        new_rows_per_operation: int,
     ) -> Dict[str, Any]:
-        """报工导出与分次报工模板的有界读取：先无排序聚合核对精确导出行数上限，超限零拉行当场拒绝。分次报工模板只含
-        在用任务；普通报工导出与页面同一范围（回看历史版本时是那一版的归档）。"""
+        """报工导出与分次报工模板的有界读取：先无排序聚合核对精确导出行数上限，超限零拉行当场拒绝。分次报工模板只允许
+        当前正式计划下载（历史版返回 409），为每道未完工工序带出待补齐原单与 ``new_rows_per_operation`` 条预留新行；
+        普通报工导出与页面同一范围（回看历史版本时是那一版的归档）。"""
         if read.plan_ref is None:
             return {"scope": read.scope.filters, "template": template, "tasks": []}
         scope, bounds, range_us = read.scope.filters, read.scope.finish_bounds_us, read.scope.range_bounds_us
         entry, archived = self._selected_plan(ws_scope, read.plan_ref)
         version = entry.version
         if template:
-            task_count, template_row_sum = self.queries.export_template_counts(
+            if archived:
+                raise WorkbenchCommandRejected(
+                    "plan_not_writable",
+                    "历史正式计划不能新下载报工模板，请切回当前正式计划再下载；历史版本仍可导出已有报工，旧计划下载的有效模板也可直接导回。",
+                    409,
+                )
+            task_count, missing_report_count = self.queries.export_template_counts(
                 version, scope, finish_bounds_us=bounds, range_bounds_us=range_us
             )
             if task_count == 0:
                 return {"scope": scope, "template": True, "tasks": []}
-            if template_row_sum > row_limit:
+            if task_count * new_rows_per_operation + missing_report_count > row_limit:
                 _reject_export_row_limit()
             incomplete_rows = self.queries.field_file_task_rows(
                 version, scope, finish_bounds_us=bounds, range_bounds_us=range_us, archived=False, incomplete_only=True
@@ -369,11 +377,10 @@ class FieldWorkspaceService:
                 "tasks": [
                     {
                         **self._file_task_base(row),
-                        "template_reports": (
-                            [active_report_dto(item) for item in incomplete_by_op[row["operation_ref"]]]
-                            if row["operation_ref"] in incomplete_by_op
-                            else [None]
-                        ),
+                        "template_reports": [
+                            active_report_dto(item) for item in incomplete_by_op.get(row["operation_ref"], ())
+                        ]
+                        + [None] * new_rows_per_operation,
                     }
                     for row in incomplete_rows
                 ],
@@ -402,7 +409,6 @@ class FieldWorkspaceService:
             refs = {
                 ref
                 for task in tasks
-                if task["template_reports"]
                 for ref in (task["planned_machine_ref"], task["planned_operator_ref"])
                 if ref is not None
             }

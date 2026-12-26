@@ -6,7 +6,14 @@ from flask import current_app, g, request
 
 from core.models.content import content_text
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.models.workbench_dashboard import MAX_BYTES, DashboardQuery
+from core.models.workbench_dashboard import (
+    MAX_BYTES,
+    DashboardExternalDueQuery,
+    DashboardGapsQuery,
+    DashboardQuery,
+    is_dashboard_item_ref,
+    page,
+)
 from core.services.workbench import messages
 from core.services.workbench.dashboard.chassis import (
     BASE_SOURCE_KEYS,
@@ -19,6 +26,7 @@ from core.services.workbench.dashboard.chassis import (
     capture_plan_chassis_facts,
 )
 from core.services.workbench.dashboard.commands import WorkbenchDashboardCommandService
+from core.services.workbench.dashboard.external import read_completed_unregistered_gaps_page
 from core.services.workbench.dashboard.facts import DashboardFacts
 from core.services.workbench.dashboard.policy import read_history
 from core.services.workbench.dashboard.service import WorkbenchDashboardService
@@ -30,6 +38,7 @@ from web.api_responses import (
     encode_json_bytes,
     json_response,
     query_envelope_tail,
+    query_success_issued_bytes,
 )
 from web.read_cache import CachedValue, OfficialVersionDeliveryCache, PrivateRequestAbort, get_read_cache
 from web.runtime_host import wall_clock
@@ -58,7 +67,7 @@ def _arguments(detail, history):
         value = request.args.get(key, default)
         numbers[key] = page_integer(value)
     check_item_ref = request.args.get("check_item_ref")
-    if check_item_ref is not None and not is_ref(check_item_ref):
+    if check_item_ref is not None and not is_dashboard_item_ref(check_item_ref):
         raise WorkbenchCommandRejected("invalid_input", "值班台核对条目编号无效。", 400)
     check_batch_ref = request.args.get("check_batch_ref")
     if check_batch_ref is not None and not is_ref(check_batch_ref):
@@ -214,25 +223,18 @@ def _read_paired_board_fallback(
     return chassis, board
 
 
-def _read_list():
-    # Step 0a: pure in-memory admission (zero DB, zero lane registration).
-    query, token, _, check_item_ref, check_batch_ref = _arguments(False, False)
-    as_of, binding = read_snapshot_time(token)
-    scope = query.scope()
-    if binding is not None and binding.scope != content_text(scope):
-        raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
-
-    # Step 0b: register lane generation BEFORE opening SQLite so lock backoff cannot invert sequence order.
-    lane = request.headers.get("X-Workbench-Read-Lane")
-    lane_seq = PLAN_READ_SLOTS.register_lane(lane) if lane else None
-
-    # Step 0c: demand-open request DB after lane registration, then check revisions.
-    current_app.extensions["aps.ensure_request_db"]()
+def _resolve_dashboard_board(
+    reader: WorkbenchDashboardService,
+    as_of,
+    binding,
+    *,
+    lane=None,
+    lane_seq=None,
+) -> Tuple[DashboardPlanChassis, DashboardBoard]:
     probe_revs = read_source_revisions(g.db, DASHBOARD_SOURCE_KEYS)
     if binding is not None and binding.revisions != probe_revs:
         raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
 
-    reader = WorkbenchDashboardService(g.db, context_factory=_provisional_write_context)
     as_of_text = as_of.isoformat(timespec="seconds")
     cache = get_read_cache(current_app)
 
@@ -246,7 +248,7 @@ def _read_list():
     if binding is not None and {key: probe_revs[key] for key in BASE_SOURCE_KEYS} != chassis.base_revisions:
         raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
 
-    # Step 2: decoupled board keyed by (full 40 source revisions, as_of_text) with request-local chassis pairing.
+    # Step 2: decoupled board keyed by (full source revisions, as_of_text) with request-local chassis pairing.
     board = None
     step_probe_revs: Mapping[str, int] = probe_revs
     for attempt in range(2):
@@ -294,6 +296,56 @@ def _read_list():
 
     if board is None:
         chassis, board = _read_paired_board_fallback(reader, as_of=as_of, binding=binding, lane=lane, lane_seq=lane_seq)
+    return chassis, board
+
+
+def _paginatable_group_pages(categories: Mapping[str, Any]) -> List[Tuple[Dict[str, Any], Dict[str, Any]]]:
+    groups: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+    for cat_name, summary in categories.items():
+        if cat_name == "candidate":
+            continue
+        if cat_name == "external":
+            due_page = summary["unregistered_due_page"]
+            if due_page["pages"] > 1:
+                groups.append((due_page, DashboardExternalDueQuery().scope()))
+            for group in summary["evaluation_gap_groups"]:
+                group_page = group["page"]
+                if group_page["pages"] > 1:
+                    groups.append((group_page, DashboardGapsQuery("external", kind=group["kind"]).scope()))
+            continue
+        gap_page = summary["evaluation_gap_page"]
+        if gap_page["pages"] > 1:
+            groups.append((gap_page, DashboardGapsQuery(cat_name).scope()))
+    return groups
+
+
+def _admit_paged_detail_snapshot(query):
+    token = request.args.get("snapshot_ref")
+    if query.number > 1 and not token:
+        raise WorkbenchCommandRejected("snapshot_required", messages.STALE, 400)
+    as_of, binding = read_snapshot_time(token)
+    scope = query.scope()
+    if binding is not None and binding.scope != content_text(scope):
+        raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
+    return token, as_of, binding, scope
+
+
+def _read_list():
+    # Step 0a: pure in-memory admission (zero DB, zero lane registration).
+    query, token, _, check_item_ref, check_batch_ref = _arguments(False, False)
+    as_of, binding = read_snapshot_time(token)
+    scope = query.scope()
+    if binding is not None and binding.scope != content_text(scope):
+        raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
+
+    # Step 0b: register lane generation BEFORE opening SQLite so lock backoff cannot invert sequence order.
+    lane = request.headers.get("X-Workbench-Read-Lane")
+    lane_seq = PLAN_READ_SLOTS.register_lane(lane) if lane else None
+
+    # Step 0c: demand-open request DB after lane registration, then resolve chassis and board.
+    current_app.extensions["aps.ensure_request_db"]()
+    reader = WorkbenchDashboardService(g.db, context_factory=_provisional_write_context)
+    chassis, board = _resolve_dashboard_board(reader, as_of, binding, lane=lane, lane_seq=lane_seq)
     revisions = board.revisions
 
     result, page_items = reader.prepare_workspace(board, query, chassis=chassis, check_item_ref=check_item_ref)
@@ -305,6 +357,11 @@ def _read_list():
     result["analysis"] = board.analysis
     result["analysis_error"] = board.analysis_error
     as_of_text = board.as_of_text
+    group_pages = _paginatable_group_pages(result["categories"])
+    if group_pages:
+        placeholder = provisional_snapshot_ref()
+        for page_meta, _group_scope in group_pages:
+            page_meta["snapshot_ref"] = placeholder
     prefix_bytes, suffix_bytes = _encode_dashboard_slices(result, "items")
     provisional_items_bytes = encode_json_bytes(result["items"])
     if binding is not None:
@@ -321,6 +378,16 @@ def _read_list():
         total = len(b'{"data":') + len(prefix_bytes) + len(provisional_items_bytes) + len(suffix_bytes) + outer_tail_len
     if total > MAX_BYTES:
         raise WorkbenchCommandRejected("query_too_large", "这次要读的数据超过上限，请缩小范围后重试。", 413)
+    if group_pages:
+        for page_meta, group_scope in group_pages:
+            page_meta["snapshot_ref"] = bind_revision_snapshot(
+                group_scope,
+                None,
+                as_of=as_of_text,
+                binding=None,
+                revisions=revisions,
+            )["snapshot_ref"]
+        prefix_bytes, suffix_bytes = _encode_dashboard_slices(result, "items")
     issued_items = [
         {
             **pub,
@@ -387,6 +454,95 @@ def _read_item(item_ref, *, history=False):
 
 
 @api_endpoint
+def dashboard_external_due():
+    single_value_arguments(
+        ("page", "size", "snapshot_ref"),
+        message="外协到期未登记分页参数无效，请刷新页面后重新选择。",
+    )
+    query = DashboardExternalDueQuery(
+        number=page_integer(request.args.get("page", "1")),
+        size=page_integer(request.args.get("size", "20")),
+    )
+    token, as_of, binding, scope = _admit_paged_detail_snapshot(query)
+    reader = WorkbenchDashboardService(g.db)
+    _chassis, board = _resolve_dashboard_board(reader, as_of, binding)
+    items, paging = page(board.external_due_items, query.number, query.size, [])
+    resolved_as_of = board.as_of_text
+    data = {
+        "items": list(items),
+        "page": {key: paging[key] for key in ("number", "size", "total", "pages")},
+        "as_of": resolved_as_of,
+        "scope": scope,
+    }
+    snapshot = (
+        bind_revision_snapshot(scope, token, as_of=resolved_as_of, binding=binding, revisions=board.revisions)
+        if binding is not None
+        else None
+    )
+    return query_success_issued_bytes(
+        encode_json_bytes(data),
+        snapshot=snapshot,
+        as_of_text=resolved_as_of,
+        issue_snapshot=lambda: bind_revision_snapshot(
+            scope, None, as_of=resolved_as_of, binding=None, revisions=board.revisions
+        ),
+        byte_limit=MAX_BYTES,
+    )
+
+
+@api_endpoint
+def dashboard_gaps():
+    single_value_arguments(
+        ("category", "kind", "page", "size", "snapshot_ref"),
+        message="值班台缺口分页参数无效，请刷新页面后重新选择。",
+    )
+    query = DashboardGapsQuery(
+        category=request.args.get("category", ""),
+        kind=request.args.get("kind"),
+        number=page_integer(request.args.get("page", "1")),
+        size=page_integer(request.args.get("size", "20")),
+    )
+    token, as_of, binding, scope = _admit_paged_detail_snapshot(query)
+    reader = WorkbenchDashboardService(g.db)
+    if query.category == "external" and query.kind == "completed_unregistered":
+        with PLAN_READ_SLOTS.slot():
+            with reader.read_snapshot():
+                revisions = DashboardFacts.precheck_binding(g.db, scope, binding)
+                items, paging = read_completed_unregistered_gaps_page(g.db, query.number, query.size)
+        resolved_as_of = as_of.isoformat(timespec="seconds")
+    else:
+        _chassis, board = _resolve_dashboard_board(reader, as_of, binding)
+        gap_key = "external:receipt_source_gap" if query.category == "external" else query.category
+        sliced, raw_page = page(board.category_gaps[gap_key], query.number, query.size, [])
+        items = list(sliced)
+        paging = {key: raw_page[key] for key in ("number", "size", "total", "pages")}
+        revisions = board.revisions
+        resolved_as_of = board.as_of_text
+    data = {
+        "category": query.category,
+        "kind": query.kind,
+        "items": items,
+        "page": paging,
+        "as_of": resolved_as_of,
+        "scope": scope,
+    }
+    snapshot = (
+        bind_revision_snapshot(scope, token, as_of=resolved_as_of, binding=binding, revisions=revisions)
+        if binding is not None
+        else None
+    )
+    return query_success_issued_bytes(
+        encode_json_bytes(data),
+        snapshot=snapshot,
+        as_of_text=resolved_as_of,
+        issue_snapshot=lambda: bind_revision_snapshot(
+            scope, None, as_of=resolved_as_of, binding=None, revisions=revisions
+        ),
+        byte_limit=MAX_BYTES,
+    )
+
+
+@api_endpoint
 def dashboard_list():
     return _read_list()
 
@@ -439,6 +595,8 @@ def register_dashboard_routes(bp):
     root = "/api/workbench/v1/dashboard"
     for path, function, method in (
         ("", dashboard_list, "GET"),
+        ("/external/unregistered-due", dashboard_external_due, "GET"),
+        ("/gaps", dashboard_gaps, "GET"),
         ("/items/<item_ref>", dashboard_detail, "GET"),
         ("/analysis", dashboard_analysis, "GET"),
         ("/candidates/<candidate_ref>/comparison", dashboard_candidate_comparison, "GET"),

@@ -1,14 +1,20 @@
 """Read-only file/event union; maintenance events never carry file capabilities."""
 
+import hashlib
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple
+
 from core.models.content import StoredJsonCorrupt, read_stored_json
+from core.models.workbench_system import SystemQuery, record_matches_query
 from core.services.system.maintenance.telemetry import (
     classify_maintenance_result,
     extract_maintenance_result_values,
     parse_job_time,
 )
-from core.services.workbench.facts.system_reads import backup_records
-from core.services.workbench.facts.system_redaction import public_system_text
+from core.services.workbench.facts.system_journal import MaintenanceReadiness, SystemMaintenanceJournal
+from core.services.workbench.facts.system_reads import backup_records, truncate_text
 from core.services.workbench.messages import stored_utc_text
+from core.shared.pagination import page_count
 from core.shared.strict_json import canonical_json
 from data.repositories.system_job_state_repo import SystemJobStateRepository
 from data.repositories.workbench_system_maintenance_repo import WorkbenchSystemMaintenanceRepository
@@ -131,7 +137,7 @@ def _cleanup_body(action, label, state, detail, *, error_message=None, latest_on
 
 
 def _event(kind, source, identity, time, status, summary, body_text, *, note: str = ""):
-    body = public_system_text(body_text, 32768)
+    body = truncate_text(body_text, 32768)
     row = {
         "key": canonical_json([source, str(identity)]),
         "record_kind": kind + "_event",
@@ -155,39 +161,48 @@ _JOURNAL_ACTIONS = {
 }
 
 
-def _backup_notes_by_filename(records):
-    """Map backup filename -> note from external maintenance journal create records."""
-    notes = {}
-    for record in sorted(records, key=lambda item: (item["updated_at"], item["job_ref"])):
-        if record["action"] != "create":
-            continue
-        target = record["target"]
-        if target is not None and record["note"]:
-            notes[target["filename"]] = record["note"]
-    return notes
-
-
-def _journal_records(journal, records):
-    """``records`` passed the journal's read admission; ``updated_at`` is the second-precision local ISO time the
+def _journal_record(journal: SystemMaintenanceJournal, record: Dict[str, Any]) -> Dict[str, Any]:
+    """``record`` passed the journal's read admission; ``updated_at`` is the second-precision local ISO time the
     journal wrote, the same form as the other events' ``time``."""
-    rows = []
-    for record in records:
-        kind, prefix = _JOURNAL_ACTIONS[record["action"]]
-        event = journal.public(record)
-        filename = event["filename"] or "文件名未读取"
-        rows.append(
-            _event(
-                kind,
-                "external_maintenance_journal",
-                event["job_ref"],
-                event["updated_at"],
-                event["state"],
-                prefix + filename,
-                _journal_body(event),
-                note=event["note"],
-            )
-        )
-    return rows
+    kind, prefix = _JOURNAL_ACTIONS[record["action"]]
+    event = journal.public(record)
+    filename = event["filename"] or "文件名未读取"
+    return _event(
+        kind,
+        "external_maintenance_journal",
+        event["job_ref"],
+        event["updated_at"],
+        event["state"],
+        prefix + filename,
+        _journal_body(event),
+        note=event["note"],
+    )
+
+
+@dataclass(frozen=True)
+class _IndexedMaintenanceRow:
+    time: str
+    key: str
+    digest: bytes
+    kind: str
+    payload: Any
+
+
+@dataclass(frozen=True)
+class MaintenancePageResult:
+    """One full-filtered maintenance scan: readiness, full-set snapshot digest, materialized page & optional selection."""
+
+    readiness: MaintenanceReadiness
+    rows: List[Dict[str, Any]]
+    sources: List[Dict[str, Any]]
+    total: int
+    pages: int
+    facts: Tuple[str, bytes]
+    selected_backup: Optional[Dict[str, Any]] = None
+
+
+def _row_digest(row: Dict[str, Any]) -> bytes:
+    return hashlib.blake2b(canonical_json(row).encode("utf-8"), digest_size=16).digest()
 
 
 def _readable_detail(raw):
@@ -209,7 +224,7 @@ def _readable_detail(raw):
 
 def _detail(value):
     detail = _readable_detail(value)
-    return {"unparsed_detail": public_system_text(str(value or ""), 8192)} if detail is None else detail
+    return {"unparsed_detail": truncate_text(value, 8192)} if detail is None else detail
 
 
 def _cleanup_audits(conn):
@@ -269,25 +284,108 @@ def _latest_cleanup(conn, audited_actions):
     return rows, issues
 
 
-def maintenance_records(conn, backup_dir, journal, *, journal_records, record_kind: str = ""):
-    """Caller owns the database read snapshot. Journal validation failures propagate."""
-    rows = []
-    sources = []
-    if record_kind != "maintenance_event":
+def query_maintenance_records(
+    conn,
+    backup_dir: str,
+    journal: SystemMaintenanceJournal,
+    query: SystemQuery,
+    *,
+    selected_filename: Optional[str] = None,
+    materialize_page: bool = True,
+    require_ready: bool = False,
+) -> MaintenancePageResult:
+    """Single-pass maintenance scan: admits every journal file, builds a lightweight sorted index over all filtered
+    matches for full-set snapshot verification, and materializes only the requested page (plus optional backup file)."""
+    record_kind = query["record_kind"]
+    include_files = record_kind != "maintenance_event"
+    include_events = record_kind != "backup_file"
+    normalized_text = query["query"].strip().lower()
+
+    files: List[Dict[str, Any]] = []
+    sources: List[Dict[str, Any]] = []
+    existing_names = set()
+    latest_notes: Dict[str, Tuple[str, str, str]] = {}
+    if include_files:
         files, file_issues = backup_records(backup_dir)
-        notes_by_filename = _backup_notes_by_filename(journal_records)
-        rows.extend(
-            {**row, "record_kind": "backup_file", "note": notes_by_filename.get(row["filename"], "")} for row in files
-        )
         sources.extend(file_issues)
+        existing_names = {row["filename"] for row in files}
+
+    entries: List[_IndexedMaintenanceRow] = []
+
+    def on_record(record: Dict[str, Any]) -> None:
+        if include_files and record["action"] == "create":
+            target = record["target"]
+            if target is not None and record["note"]:
+                filename = target["filename"]
+                if filename in existing_names:
+                    stamp = (record["updated_at"], record["job_ref"])
+                    prev = latest_notes.get(filename)
+                    if prev is None or stamp > (prev[0], prev[1]):
+                        latest_notes[filename] = (record["updated_at"], record["job_ref"], record["note"])
+        if include_events:
+            row = _journal_record(journal, record)
+            if record_matches_query(row, query, normalized_text=normalized_text):
+                entries.append(
+                    _IndexedMaintenanceRow(
+                        time=row["time"] or "",
+                        key=row["key"],
+                        digest=_row_digest(row),
+                        kind="journal",
+                        payload=record["job_ref"],
+                    )
+                )
+
+    readiness = journal.scan(on_record=on_record)
+    if require_ready:
+        readiness.assert_ready()
+
+    selected_backup: Optional[Dict[str, Any]] = None
+    if include_files:
+        for file_row in files:
+            name = file_row["filename"]
+            note_entry = latest_notes.get(name)
+            row = {**file_row, "record_kind": "backup_file", "note": "" if note_entry is None else note_entry[2]}
+            if record_matches_query(row, query, normalized_text=normalized_text):
+                entries.append(
+                    _IndexedMaintenanceRow(
+                        time=row["time"] or "",
+                        key=row["key"],
+                        digest=_row_digest(row),
+                        kind="inline",
+                        payload=row,
+                    )
+                )
+                if selected_filename is not None and name == selected_filename:
+                    selected_backup = row
+
     truncated = False
-    if record_kind != "backup_file":
-        rows.extend(_journal_records(journal, journal_records))
+    if include_events:
         audits, present, truncated = _cleanup_audits(conn)
         latest, latest_issues = _latest_cleanup(conn, present)
-        rows.extend(audits)
-        rows.extend(latest)
+        for row in audits:
+            if record_matches_query(row, query, normalized_text=normalized_text):
+                entries.append(
+                    _IndexedMaintenanceRow(
+                        time=row["time"] or "",
+                        key=row["key"],
+                        digest=_row_digest(row),
+                        kind="inline",
+                        payload=row,
+                    )
+                )
+        for row in latest:
+            if record_matches_query(row, query, normalized_text=normalized_text):
+                entries.append(
+                    _IndexedMaintenanceRow(
+                        time=row["time"] or "",
+                        key=row["key"],
+                        digest=_row_digest(row),
+                        kind="inline",
+                        payload=row,
+                    )
+                )
         sources.extend(latest_issues)
+
     sources.append(
         {
             "code": "maintenance_sources",
@@ -298,7 +396,39 @@ def maintenance_records(conn, backup_dir, journal, *, journal_records, record_ki
         sources.append(
             {"code": "cleanup_audit_window_truncated", "message": "清理记录超过本次能读的条数，这里不是完整历史。"}
         )
-    return rows, sources
+
+    entries.sort(key=lambda item: (item.time, item.key), reverse=True)
+
+    hasher = hashlib.blake2b(digest_size=16)
+    hasher.update(b"maintenance-v1\0")
+    hasher.update(str(len(entries)).encode("ascii") + b"\0")
+    for entry in entries:
+        hasher.update(entry.digest)
+    hasher.update(b"\0")
+    hasher.update(canonical_json(sources).encode("utf-8"))
+    facts = ("canonical", hasher.digest())
+
+    total = len(entries)
+    size = query["page_size"]
+    page = query["page"]
+    pages = page_count(total, size)
+    page_rows: List[Dict[str, Any]] = []
+    if materialize_page and page <= pages:
+        for entry in entries[(page - 1) * size : page * size]:
+            if entry.kind == "inline":
+                page_rows.append(entry.payload)
+            else:
+                page_rows.append(_journal_record(journal, journal.read_job(entry.payload)))
+
+    return MaintenancePageResult(
+        readiness=readiness,
+        rows=page_rows,
+        sources=sources,
+        total=total,
+        pages=pages,
+        facts=facts,
+        selected_backup=selected_backup,
+    )
 
 
 def _job_detail(job, label):

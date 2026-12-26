@@ -1,7 +1,7 @@
 """Linear snapshot indexing and whole-file validation for sparse hours edits.
 
-Hours judge only the closure's template rows and their persisted confirmations: no reference catalog, supplier or
-external-group diagnosis is read."""
+Hours judge the closure's template rows, their persisted confirmations, and the current effective names of their bound
+op types: no full reference catalog, supplier or external-group diagnosis is read."""
 
 from collections import defaultdict
 
@@ -23,8 +23,9 @@ from .template_facts import ProcessRawFacts, part_workflows
 
 
 class HoursFilePreview:
-    def __init__(self, raw: ProcessRawFacts, target_ref):
+    def __init__(self, raw: ProcessRawFacts, target_ref, *, op_type_names):
         self.workflow, self.target_ref = part_workflows(raw), target_ref
+        self.op_type_names = op_type_names
         self.parts = {row["part_no"]: row for row in raw.parts}
         self.groups = {row["group_id"]: row for row in raw.groups}
         # PartOperations is unique on (part_no, seq).
@@ -87,8 +88,10 @@ class HoursFilePreview:
             part_ref, operation = self.resolve(code, sequence)
             group = self.group(operation)
             stored = stored_hours(operation, group)
-            row.update(entity_ref=part_ref, before=flat_hours(operation, group, stored))
-            assertions(values, operation, group)
+            row.update(
+                entity_ref=part_ref, before=flat_hours(operation, group, stored, op_type_names=self.op_type_names)
+            )
+            assertions(values, row["before"])
             updates = hours_values(values, operation, group)
             # 归属确认过期只挡真正改工时的行；原样导回的行判不变。
             if any(updates[key] != stored[key] for key in updates):

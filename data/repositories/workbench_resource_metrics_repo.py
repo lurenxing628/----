@@ -14,7 +14,6 @@ class WorkbenchResourceMetricsRepository(BaseRepository):
             "machine_group": ("WorkbenchMachineGroups", "group_id"),
             "shift_profile": ("WorkbenchShiftProfiles", "profile_id"),
             "operator_profiles": ("WorkbenchOperatorProfiles", "operator_id"),
-            "supplier_profiles": ("WorkbenchSupplierProfiles", "supplier_id"),
             "groups": ("WorkbenchMachineGroupMembers", "machine_id"),
             "policies": ("WorkbenchOpTypePolicies", "op_type_id"),
             "skills": ("OperatorSkill", "operator_id,op_type_id"),

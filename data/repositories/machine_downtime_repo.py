@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import Any, Dict, List, cast
 
 from core.shared.local_datetime import datetime_to_us, format_local_datetime, us_to_datetime
+from core.shared.refs import new_ref
 
 from .base_repo import BaseRepository
 
@@ -32,31 +33,26 @@ class MachineDowntimeRepository(BaseRepository):
         )
 
     def create(self, payload: Dict[str, Any]) -> str:
-        cur = self.execute(
-            """
-            INSERT INTO MachineDowntimes
-            (machine_id, scope_type, scope_value, start_time, end_time, start_us, end_us, reason_code, reason_detail, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                payload["machine_id"],
-                payload["scope_type"],
-                payload["scope_value"],
-                _display(payload["start_us"]),
-                _display(payload["end_us"]),
-                payload["start_us"],
-                payload["end_us"],
-                payload["reason_code"],
-                payload["reason_detail"],
-                payload["status"],
-            ),
-        )
-        created_id = cast(int, cur.lastrowid)
         return cast(
             str,
             self.fetchvalue(
-                "SELECT ref FROM WorkbenchDashboardDowntimeRefs WHERE source_id = ? AND active = 1",
-                (created_id,),
+                """
+                INSERT INTO MachineDowntimes
+                (downtime_ref, machine_id, start_time, end_time, start_us, end_us, reason_code, reason_detail, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                RETURNING downtime_ref
+                """,
+                (
+                    new_ref(),
+                    payload["machine_id"],
+                    _display(payload["start_us"]),
+                    _display(payload["end_us"]),
+                    payload["start_us"],
+                    payload["end_us"],
+                    payload["reason_code"],
+                    payload["reason_detail"],
+                    payload["status"],
+                ),
             ),
         )
 
@@ -65,7 +61,7 @@ class MachineDowntimeRepository(BaseRepository):
             """
             UPDATE MachineDowntimes
             SET start_time = ?, end_time = ?, start_us = ?, end_us = ?, reason_code = ?, reason_detail = ?,
-                updated_at = CURRENT_TIMESTAMP
+                revision = revision + 1, updated_at = CURRENT_TIMESTAMP
             WHERE id = ?
             """,
             (
@@ -81,6 +77,6 @@ class MachineDowntimeRepository(BaseRepository):
 
     def cancel(self, downtime_id: int) -> None:
         self.execute(
-            "UPDATE MachineDowntimes SET status='cancelled', updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            "UPDATE MachineDowntimes SET status='cancelled', revision=revision+1, updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (downtime_id,),
         )

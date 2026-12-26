@@ -1,11 +1,7 @@
 """Complete filtered suggestions, with shared spreadsheet injection escaping."""
 
-import csv
-import io
-
 from core.models.report_export import ReportExport
 from core.models.workbench_calibration import EXPORT_TOO_LARGE_MESSAGE, MAX_EXPORT_BYTES
-from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_terms import (
     CALIBRATION_COLUMN_LABELS,
     CALIBRATION_DEVIATION_FILTER_LABELS,
@@ -17,6 +13,7 @@ from core.models.workbench_terms import (
 from core.services.common.excel_templates import configure_export_sheet
 from core.services.report.exporters.xlsx import append_write_only_row, close_workbook
 from core.services.workbench.calibration.table import MISSING_LABELS, SOURCE_LABELS, filter_value_label
+from core.services.workbench.facts.bounded_export_stream import save_workbook_stream, spooled_csv_stream
 from core.services.workbench.facts.export_cells import csv_cell, detail_text, local_time_text, messages_text
 from core.services.workbench.facts.export_names import export_stamp
 from core.services.workbench.facts.process_file_xml import preserve_carriage_returns
@@ -114,24 +111,7 @@ def scope_text(query_scope, rows):
     return detail_text([items])
 
 
-def _export_values(rows, as_of_text, scope):
-    values = [_row_values(row, as_of_text, scope) for row in rows]
-    if sum(len(str(value).encode("utf-8")) for row in values for value in row) > MAX_EXPORT_BYTES:
-        raise WorkbenchCommandRejected("export_too_large", EXPORT_TOO_LARGE_MESSAGE, 413)
-    return values
-
-
-def _csv(values, headers, output):
-    text = io.StringIO(newline="")
-    writer = csv.writer(text)
-    writer.writerow(headers)
-    for row in values:
-        writer.writerow([csv_cell(value) for value in row])
-    output.write(text.getvalue().encode("utf-8-sig"))
-    return "text/csv;charset=utf-8"
-
-
-def _xlsx(values, headers, output, metadata_rows):
+def _xlsx_stream(row_iter, headers, metadata_rows):
     import openpyxl
 
     workbook = openpyxl.Workbook(write_only=True)
@@ -140,29 +120,40 @@ def _xlsx(values, headers, output, metadata_rows):
         sheet = workbook.create_sheet("校准建议")
         configure_export_sheet(sheet)
         append_write_only_row(sheet, headers, is_header=True)
-        for row in values:
+        for row in row_iter:
             append_write_only_row(sheet, row)
         metadata = workbook.create_sheet("范围与计算方式")
         for row in metadata_rows:
             append_write_only_row(metadata, row)
         for ws in workbook.worksheets:
             preserve_carriage_returns(ws)
-        workbook.save(output)
+        stream = save_workbook_stream(
+            workbook,
+            max_bytes=MAX_EXPORT_BYTES,
+            error_code="export_too_large",
+            error_message=EXPORT_TOO_LARGE_MESSAGE,
+        )
         saved = True
+        return stream
     finally:
         close_workbook(workbook, saved=saved)
-    return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
 def export_calibration(query_scope, source_constraints, rows, snapshot, format_name):
     """``rows`` are the non-empty filtered ``CalibrationSuggestion`` records admitted by ``export_suggestions``."""
     scope = scope_text(query_scope, rows)
     as_of_text = local_time_text(snapshot["as_of"])
-    values = _export_values(rows, as_of_text, scope)
+    row_iter = (_row_values(row, as_of_text, scope) for row in rows)
     headers = list(HEADERS)
-    output = io.BytesIO()
     if format_name == "csv":
-        mime = _csv(values, headers, output)
+        output = spooled_csv_stream(
+            headers,
+            ([csv_cell(value) for value in row] for row in row_iter),
+            max_bytes=MAX_EXPORT_BYTES,
+            error_code="export_too_large",
+            error_message=EXPORT_TOO_LARGE_MESSAGE,
+        )
+        mime = "text/csv;charset=utf-8"
     else:
         metadata_rows = (
             ("数据来源", "生产库"),
@@ -171,9 +162,7 @@ def export_calibration(query_scope, source_constraints, rows, snapshot, format_n
             ("来源限制", messages_text([item["message"] for item in source_constraints])),
             ("采用与修改", "请在工时校准页面预检并采用；模板定额以后还可以修改，已有批次和历史计划保留原值。"),
         )
-        mime = _xlsx(values, headers, output, metadata_rows)
-    if output.tell() > MAX_EXPORT_BYTES:
-        raise WorkbenchCommandRejected("export_too_large", EXPORT_TOO_LARGE_MESSAGE, 413)
-    output.seek(0)
+        output = _xlsx_stream(row_iter, headers, metadata_rows)
+        mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     filename = "工时校准明细-" + export_stamp(snapshot["as_of"]) + "." + format_name
     return ReportExport(filename, mime, output, estimated_rows=len(rows))

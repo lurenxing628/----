@@ -45,7 +45,7 @@ from .draft_check import (
 from .effort import SlotWorkCache, WorkRejection, original_duration
 from .evaluate import Adjustment, EditedRow, EditPlan, OriginalInterval, SlotWork, slot_work
 from .execution_anchors import ExecutionAnchors, PausedRemainder, resolve_execution_anchors
-from .materials import ParsedBatchReadyDate, adoption_input, parse_trial_batch_ready_dates, trial_readiness_end
+from .materials import adoption_input, parse_trial_batch_ready_dates, trial_readiness_end
 from .piece_scope import TrialPieceWork, evaluate_trial_piece_scope
 from .protection import (
     TrialProtection,
@@ -84,7 +84,7 @@ class TrialEvaluation:
     live_work: TrialLiveWork
     run_input: AdmittedRunInput
     held: RetainedArrangements
-    batch_ready_dates: Mapping[str, ParsedBatchReadyDate]
+    batch_ready_dates: Mapping[str, Optional[datetime]]
     readiness_end_for: Callable[[str], str]
     dispositions: Mapping[int, ExecutionFact]
     paused_remainders: Mapping[str, PausedRemainder]
@@ -127,7 +127,6 @@ class TrialValidator:
         live,
         *,
         resolved_anchors: Optional[ExecutionAnchors] = None,
-        batch_ready_dates: Optional[Mapping[str, ParsedBatchReadyDate]] = None,
         predecessors_by_op_id: Optional[Mapping[int, Sequence[str]]] = None,
     ):
         self.admission, self.rows, self.live = admission, rows, live
@@ -138,9 +137,7 @@ class TrialValidator:
         self.resolved: ExecutionAnchors = (
             resolve_execution_anchors(rows, live) if resolved_anchors is None else resolved_anchors
         )
-        self.batch_ready_dates: Mapping[str, ParsedBatchReadyDate] = (
-            parse_trial_batch_ready_dates(rows) if batch_ready_dates is None else batch_ready_dates
-        )
+        self.batch_ready_dates: Mapping[str, Optional[datetime]] = parse_trial_batch_ready_dates(rows)
         self._predecessors_by_op_id = predecessors_by_op_id
         # 现场与来源工作的对照：身份、完工锚、当前侧交付与采用核对都读这一份，改行后复核（evaluate_adjusted）照样复用。
         self.live_work = TrialLiveWork(self.origin, rows, live)
@@ -199,7 +196,7 @@ class TrialValidator:
 
     def _frozen_arrangements(self, hold):
         """(retained, frozen seeds by op id, pinned seeds by op id, protection)."""
-        held = prepare_frozen_arrangements(self.row_identities.active_rows, self.live, hold=hold)
+        held = prepare_frozen_arrangements(self.row_identities.active_rows, self.live, self.live_work, hold=hold)
         frozen = {seed["op_id"]: seed for seed in held.freeze.seed_results}
         pinned = {seed["op_id"]: seed for seed in held.pinned_seed_results}
         return (
@@ -260,17 +257,22 @@ class TrialValidator:
         }
         active_rows = self.row_identities.active_rows
         active_refs = self.row_identities.active_refs
-        kept_held = kept_hold_arrangements(
-            hold.held, hold.frozen, active_rows, self.origin.participating_refs, intervals
+        kept_held, matched_frozen = kept_hold_arrangements(
+            hold.held,
+            hold.frozen,
+            active_rows,
+            self.origin,
+            intervals,
+            get_predecessors=lambda: self.source_predecessors,
+            group_keys=self.source_group_keys,
         )
-        kept_frozen = kept_held.freeze.frozen_op_ids
         row_protections: Dict[str, Any] = {}
         base_issues = list(self.admission["base_issues"])
         for row in self.row_identities.checked_rows:
             row_ref = row["row_ref"]
             blocked = row_blocks[row_ref]
             protections = self._row_protection(
-                row, blocked, hold, intervals.rows[row["operation_ref"]].current.span, kept_frozen
+                row, blocked, hold, intervals.rows[row["operation_ref"]].current.span, matched_frozen
             )
             row_protections[row_ref] = protections
             if blocked is not None and blocked["code"] == IDENTITY_CHANGED:
@@ -342,7 +344,7 @@ class TrialValidator:
             unarranged_materials=unarranged_materials,
         )
 
-    def _row_protection(self, row, protected, hold, span, kept_frozen):
+    def _row_protection(self, row, protected, hold, span, matched_frozen):
         """Protection issues and hold-window override warning of one row, from its protection ``protected`` and its
         admitted current interval ``span``.
 
@@ -387,7 +389,7 @@ class TrialValidator:
             row,
             window=hold.held.freeze.hold_window,
             has_seed=op_id in hold.frozen,
-            kept=op_id in kept_frozen,
+            kept=op_id in matched_frozen,
             span=span,
         )
         if warning is not None:

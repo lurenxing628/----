@@ -5,12 +5,21 @@ from datetime import datetime, timedelta
 from typing import Callable, Dict, Optional, Tuple, TypeVar
 
 from core.infrastructure.logging import safe_log
+from core.models.content import StoredJsonCorrupt, read_stored_json
 from core.models.enums import YesNo
 from core.models.system_job_state import SystemJobState
 from core.models.workbench_system import CONFIG_FIELDS
 from core.services.system.maintenance.backup_task import run_auto_backup
-from core.services.system.maintenance.cleanup_task import run_auto_backup_cleanup, run_auto_log_cleanup
-from core.services.system.maintenance.telemetry import parse_job_time
+from core.services.system.maintenance.cleanup_task import (
+    run_auto_backup_cleanup,
+    run_auto_log_cleanup,
+    run_auto_receipt_cleanup,
+)
+from core.services.system.maintenance.telemetry import (
+    classify_maintenance_result,
+    extract_maintenance_result_values,
+    parse_job_time,
+)
 from data.repositories.system_config_repo import SystemConfigRepository
 from data.repositories.system_job_state_repo import SystemJobStateRepository
 
@@ -32,12 +41,23 @@ class _MaintenancePlan:
     backup_cleanup_cfg: Optional[AutoBackupCleanupConfig]
     backup_cleanup_cfg_error: Optional[str]
     backup_cleanup_due: bool
+    backup_cleanup_blocked_by_last_backup: bool
     due_log_cleanup_cfg: Optional[AutoLogCleanupConfig]
     log_cleanup_cfg_error: Optional[str]
+    receipt_cleanup_due: bool
+
+    @property
+    def backup_cleanup_runnable(self) -> bool:
+        return self.backup_cleanup_due and (self.backup_due or not self.backup_cleanup_blocked_by_last_backup)
 
     @property
     def any_due(self) -> bool:
-        return self.backup_due or self.backup_cleanup_due or self.due_log_cleanup_cfg is not None
+        return (
+            self.backup_due
+            or self.backup_cleanup_runnable
+            or self.due_log_cleanup_cfg is not None
+            or self.receipt_cleanup_due
+        )
 
 
 class SystemMaintenanceService:
@@ -61,10 +81,15 @@ class SystemMaintenanceService:
     MAX_BACKUP_DELETE_PER_RUN = 200
     MAX_LOG_DELETE_PER_RUN = 2000
     MIN_KEEP_LOGS = 50  # 至少保留最近 N 条日志，避免过度清理
+    RECEIPT_CLEANUP_INTERVAL_MINUTES = 60
+    RECEIPT_KEEP_DAYS = 7
+    MIN_KEEP_RECEIPTS = 5000
+    MAX_RECEIPT_DELETE_PER_RUN = 1000
 
     JOB_AUTO_BACKUP = "auto_backup"
     JOB_AUTO_BACKUP_CLEANUP = "auto_backup_cleanup"
     JOB_AUTO_LOG_CLEANUP = "auto_log_cleanup"
+    JOB_AUTO_RECEIPT_CLEANUP = "auto_receipt_cleanup"
 
     @classmethod
     def run_if_due(
@@ -122,26 +147,25 @@ class SystemMaintenanceService:
         active_log_cleanup_cfg, log_cleanup_cfg_error = cls._parse_config(
             lambda: SystemConfigService.parse_auto_log_cleanup(stored_config)
         )
-        job_states: Dict[str, SystemJobState] = (
-            {item.job_key: item for item in job_repo.list_all()}
-            if (
-                active_backup_cfg is not None
-                or active_backup_cleanup_cfg is not None
-                or active_log_cleanup_cfg is not None
-            )
-            else {}
-        )
+        job_states: Dict[str, SystemJobState] = {item.job_key: item for item in job_repo.list_all()}
+        backup_state = job_states.get(cls.JOB_AUTO_BACKUP)
         backup_due = active_backup_cfg is not None and cls._is_due(
-            job_states.get(cls.JOB_AUTO_BACKUP), now, active_backup_cfg.interval_minutes
+            backup_state, now, active_backup_cfg.interval_minutes
         )
         backup_cleanup_due = active_backup_cleanup_cfg is not None and cls._is_due(
             job_states.get(cls.JOB_AUTO_BACKUP_CLEANUP), now, active_backup_cleanup_cfg.interval_minutes
+        )
+        backup_cleanup_blocked_by_last_backup = active_backup_cfg is not None and not cls._last_auto_backup_succeeded(
+            backup_state
         )
         due_log_cleanup_cfg = (
             active_log_cleanup_cfg
             if active_log_cleanup_cfg is not None
             and cls._is_due(job_states.get(cls.JOB_AUTO_LOG_CLEANUP), now, active_log_cleanup_cfg.interval_minutes)
             else None
+        )
+        receipt_cleanup_due = cls._is_due(
+            job_states.get(cls.JOB_AUTO_RECEIPT_CLEANUP), now, cls.RECEIPT_CLEANUP_INTERVAL_MINUTES
         )
         return _MaintenancePlan(
             now=now,
@@ -150,9 +174,22 @@ class SystemMaintenanceService:
             backup_cleanup_cfg=enabled_backup_cleanup_cfg,
             backup_cleanup_cfg_error=backup_cleanup_cfg_error,
             backup_cleanup_due=backup_cleanup_due,
+            backup_cleanup_blocked_by_last_backup=backup_cleanup_blocked_by_last_backup,
             due_log_cleanup_cfg=due_log_cleanup_cfg,
             log_cleanup_cfg_error=log_cleanup_cfg_error,
+            receipt_cleanup_due=receipt_cleanup_due,
         )
+
+    @classmethod
+    def _last_auto_backup_succeeded(cls, st: Optional[SystemJobState]) -> bool:
+        if st is None or not st.last_run_detail:
+            return False
+        try:
+            detail = read_stored_json(st.last_run_detail, dict)
+            extract_maintenance_result_values(detail)
+        except (StoredJsonCorrupt, ValueError):
+            return False
+        return classify_maintenance_result(detail, cls.JOB_AUTO_BACKUP) in ("completed", "partial")
 
     @staticmethod
     def _parse_config(parser: Callable[[], _ConfigT]) -> Tuple[Optional[_ConfigT], Optional[str]]:
@@ -202,7 +239,8 @@ class SystemMaintenanceService:
         cls._log_config_errors(plan, logger)
 
         # 1) 自动备份
-        auto_backup_failed_this_round = plan.backup_cfg_error is not None
+        failed_this_round = plan.backup_cfg_error is not None
+        backup_blocked = failed_this_round or (not plan.backup_due and plan.backup_cleanup_blocked_by_last_backup)
         if plan.backup_due:
             ok = run_auto_backup(
                 conn,
@@ -215,13 +253,14 @@ class SystemMaintenanceService:
                 op_logger=op_logger,
             )
             # 到期但备份失败时，保留现有好备份，阻止本轮清理。
-            auto_backup_failed_this_round = not ok
+            failed_this_round = not ok
+            backup_blocked = not ok
 
         # 2) 自动清理备份（保留策略）
         if plan.backup_cleanup_cfg is not None:
-            if auto_backup_failed_this_round:
+            if failed_this_round:
                 cls._log_backup_cleanup_paused(logger)
-            elif plan.backup_cleanup_due:
+            elif not backup_blocked and plan.backup_cleanup_due:
                 run_auto_backup_cleanup(
                     conn,
                     job_repo=job_repo,
@@ -244,6 +283,20 @@ class SystemMaintenanceService:
                 min_keep_logs=cls.MIN_KEEP_LOGS,
                 max_log_delete_per_run=cls.MAX_LOG_DELETE_PER_RUN,
                 job_key=cls.JOB_AUTO_LOG_CLEANUP,
+                logger=logger,
+                op_logger=op_logger,
+            )
+
+        # 4) 自动清理过期命令回执（独立于默认关闭的操作日志清理，保留 >= 7 天与最近 N 条保底）
+        if plan.receipt_cleanup_due:
+            run_auto_receipt_cleanup(
+                conn,
+                job_repo=job_repo,
+                now=plan.now,
+                keep_days=cls.RECEIPT_KEEP_DAYS,
+                min_keep_receipts=cls.MIN_KEEP_RECEIPTS,
+                max_receipt_delete_per_run=cls.MAX_RECEIPT_DELETE_PER_RUN,
+                job_key=cls.JOB_AUTO_RECEIPT_CLEANUP,
                 logger=logger,
                 op_logger=op_logger,
             )

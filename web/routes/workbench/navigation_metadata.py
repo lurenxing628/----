@@ -1,8 +1,8 @@
 """Workbench navigation metadata: view titles, sidebar groups and the controlled navigation declaration.
 
 Route identities survive sidebar consolidation (``VIEW_ALIASES``). ``NAVIGATION_RULES`` is pure data sent to the
-browser in the boot config; ``navigation_boot.read_navigation`` (explicit ``?nav=``) and ``WorkbenchNavigation``
-(``history.state`` and the tab's sidebar memory) each interpret it once, so both admission points read the same rules.
+browser in the boot config and interpreted by ``WorkbenchNavigation`` for ``history.state``, in-app navigation and
+the tab's sidebar memory.
 """
 
 VIEW_TITLES = {
@@ -44,9 +44,7 @@ def navigation_groups():
     ]
 
 
-# 受控导航声明。每个页面两种入口：
-# - url：顶层 ?nav= 能不能带非空定位。可定位的键和取值由 navigation_boot 的地址解析器逐页核对（可定位范围表）；
-#   为 False 的页面只接受空定位。
+# 受控导航声明。
 # - restore：当前历史条目（F5、前进后退、页内返回）、侧栏记忆和 return_to.context 共用的可恢复状态表，按变体登记，见 _state。
 #   return_to 是返回信封 {view, context?}：context 按目标页的 restore 规则递归准入；不带 context
 #   表示回去恢复目标页自己记住的状态。取值的领域检查归各页读取方，这里只登记键和键之间的关系。
@@ -57,7 +55,7 @@ _RETURN = "return_to"
 
 
 def _state(fields, *, sidebar, name=None, when=None, required=(), requires=None, excludes=None, sidebar_requires=None):
-    """One restorable state variant, always with every key so both interpreters index it directly.
+    """One restorable state variant, always with every key so ``WorkbenchNavigation`` indexes it directly.
 
     ``when`` picks the variant: ``{"has": keys}`` holds when any key is present, ``{"is": {key: value}}`` when each
     key equals the value (a list value means one of); ``None`` is the fallback. ``fields`` are the allowed keys,
@@ -229,10 +227,9 @@ _CALIB = ("scope", "table", "selected", "sample_ref", "table_widths")
 _SYSTEM = ("tab", "page_size", "records")
 
 NAVIGATION_RULES = {
-    "dashboard": {"url": False, "restore": [_state(_DASHBOARD, sidebar=_DASHBOARD)]},
+    "dashboard": {"restore": [_state(_DASHBOARD, sidebar=_DASHBOARD)]},
     # 资料页侧栏回到所看的类别和浏览位置（read_view）；单条资料定位、工艺阶段与模板定位、日历里打开的那一天都是跨页定位。
     "process": {
-        "url": True,
         "restore": [
             _state(
                 ("source", "kind", "month", "date", _RETURN),
@@ -270,7 +267,6 @@ NAVIGATION_RULES = {
         ],
     },
     "basedata": {
-        "url": False,
         "restore": [
             _state(
                 ("domain", "entity_ref", "read_view"),
@@ -283,7 +279,6 @@ NAVIGATION_RULES = {
     # create_part_ref：从工艺就绪的零件直接新增批次，批次页读到列表新增依据后用它预填新增窗一次；不与打开批次、恢复查看同时出现。
     # 侧栏只回到批次页自己发布的浏览位置（read_view）；打开批次、缺口焦点与批次集合、建单意图都是跨页带来的 entry。
     "batches": {
-        "url": True,
         "restore": [
             _state(
                 ("entity_ref", "batch_ref", "focus", "batchIds", "read_view", "create_part_ref", _RETURN),
@@ -298,7 +293,6 @@ NAVIGATION_RULES = {
     # 排产检查侧栏回到页面自己的排产输入草稿；从批次带来的排产范围和单批定位是 entry。当次搜索深度（search_depth_tier）
     # 也是 entry：改期重排与明确的返回链带回这次草稿的档位，侧栏回来与全新进入只按长期偏好和运行配置的默认档位。
     "run": {
-        "url": True,
         "restore": [
             _state(
                 _CANDIDATE_FIELDS,
@@ -337,13 +331,12 @@ NAVIGATION_RULES = {
             ),
         ],
     },
-    "analysis": {"url": True, "restore": _PLAN_CENTER},
-    "gantt": {"url": True, "restore": _PLAN_CENTER},
-    "delay": {"url": True, "restore": _PLAN_CENTER},
+    "analysis": {"restore": _PLAN_CENTER},
+    "gantt": {"restore": _PLAN_CENTER},
+    "delay": {"restore": _PLAN_CENTER},
     # 现场记录的 plan_ref 只在同时带 plan_pinned（只能是 true：用户在页内主动固定了这一版）时算 pin 进侧栏记忆；跨页钻取带来的
     # plan_ref、任务、工序、报工定位和返回链都是 entry，点侧栏回到跟随最新正式计划。
     "field": {
-        "url": False,
         "restore": [
             _state(
                 ("plan_ref", "plan_pinned", "scope", "table", "task_ref", "operation_ref", "report_ref", _RETURN),
@@ -356,7 +349,6 @@ NAVIGATION_RULES = {
     # 现场实际甘特没有页内固定版本的操作：所看的计划版本、所选工序与报工都是跨页带来或在这一版里点选的 entry，
     # 侧栏回到查看范围与查看状态。
     "fieldgantt": {
-        "url": False,
         "restore": [
             _state(
                 ("plan_ref", "task_ref", "operation_ref", "report_ref", "scope", "actual_view", _RETURN),
@@ -367,7 +359,6 @@ NAVIGATION_RULES = {
     # 外协收发：带 outsourcing_ref 定位到那条登记，带成对 batch_ref + operation_ref 预选未登记工序打开新增登记，不带时打开登记列表；从值班台条目进入时带 return_to 回到原条目。
     # 这些都是跨页带来的 entry，侧栏总是回到登记列表。
     "outsourcing": {
-        "url": False,
         "restore": [
             _state(
                 ("outsourcing_ref", "batch_ref", "operation_ref", _RETURN),
@@ -377,13 +368,12 @@ NAVIGATION_RULES = {
             )
         ],
     },
-    "review": {"url": True, "restore": _REPORT},
-    "reports": {"url": True, "restore": _REPORT},
-    "calib": {"url": False, "restore": [_state(_CALIB, sidebar=_CALIB)]},
-    "system": {"url": False, "restore": [_state(_SYSTEM, sidebar=_SYSTEM)]},
+    "review": {"restore": _REPORT},
+    "reports": {"restore": _REPORT},
+    "calib": {"restore": [_state(_CALIB, sidebar=_CALIB)]},
+    "system": {"restore": [_state(_SYSTEM, sidebar=_SYSTEM)]},
     # 试调侧栏回到所看的草稿、方案或新建来源；从计划甘特带来的原任务定位和返回链是 entry。
     "trial": {
-        "url": True,
         "restore": [
             _state(
                 ("kind", "draft_ref", "scenario_ref", "base", "scope", "task_origin", _RETURN),

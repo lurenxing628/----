@@ -59,9 +59,9 @@ def _ledger_fixture(tmp_path):
         conn.close()
 
 
-def _make_review_client(conn):
+def _make_review_client(conn, *, clock=datetime.now):
     app = Flask("plan-vs-actual-review")
-    install_wall_clock(app, datetime.now)
+    install_wall_clock(app, clock)
     app.config.update(TESTING=True, SECRET_KEY="plan-vs-actual-review-test")
     bp = Blueprint("plan_vs_actual_review", __name__)
     register_report_routes(bp)
@@ -74,8 +74,7 @@ def _make_review_client(conn):
     return app.test_client()
 
 
-@pytest.mark.parametrize("write_only", [False, True])
-def test_report_date_limit_and_execution_review_xlsx_canonical_labels(write_only: bool) -> None:
+def test_report_date_limit_and_execution_review_xlsx_canonical_labels() -> None:
     with pytest.raises(ValidationError, match="日期范围不能超过 62 天"):
         ensure_report_date_range_within_limit(date(2026, 1, 1), date(2026, 4, 15))
 
@@ -94,8 +93,11 @@ def test_report_date_limit_and_execution_review_xlsx_canonical_labels(write_only
         "planned_resource_export_label": "旧计划资源",
         "actual_resource_export_label": "旧实际资源",
     }
-    output = export_execution_review_xlsx([row], summary_rows=[["计划编号", "P1"]], write_only=write_only)
-    wb = openpyxl.load_workbook(BytesIO(output.read()), data_only=True)
+    output = export_execution_review_xlsx([row], summary_rows=[["计划编号", "P1"]])
+    try:
+        wb = openpyxl.load_workbook(BytesIO(output.read()), data_only=True)
+    finally:
+        output.close()
     try:
         ws = wb["计划和现场实际"]
         assert [cell.value for cell in ws[1]] == EXPECTED_HEADERS
@@ -115,18 +117,35 @@ def test_report_date_limit_and_execution_review_xlsx_canonical_labels(write_only
 def test_analytics_cohort_pagination_snapshot_binding_and_correction_history(ledger_case) -> None:
     case = ledger_case
     others = [case.op(f"R-{idx}", seq=idx) for idx in range(2, 12)]
+    case.conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('O2','Cover Operator')")
+    case.conn.execute("INSERT INTO WorkbenchOperatorProfiles(operator_id,skills_declared) VALUES ('O2',1)")
+    case.conn.execute("INSERT INTO OperatorSkill(operator_id,op_type_id) VALUES ('O2','T1')")
     case.plan(2, [case.op_id] + others, end="2026-09-10 00:00:00")
     update_schedule_rows(case.conn, 2, where="op_id = ?", params=(case.op_id,), end_time="2026-09-09T23:59:59.123456")
     case.conn.commit()
 
-    created = case.command("create", case.task(2, others[0]), case.values(5, remark="initial", report_no="000123"))[
-        "data"
-    ]["rows"][0]
+    created = case.command(
+        "create",
+        case.task(2, others[0]),
+        case.values(
+            5,
+            actual_operator_ref=case.ref("operator", "O2"),
+            temporary_cover=True,
+            remark="000123",
+            declared_operator="",
+        ),
+    )["data"]["rows"][0]
     first_report = case.report_projection(created["report_ref"])
     case.command(
         "correct",
         first_report.report_ref,
-        {"original_revision_ref": first_report.revision_ref, "reason": "复核数量", "completed_quantity": 6},
+        {
+            "original_revision_ref": first_report.revision_ref,
+            "reason": "复核数量并改回授权人员",
+            "completed_quantity": 6,
+            "actual_operator_ref": case.ref("operator", "O1"),
+            "declared_operator": "复核经办人",
+        },
     )
 
     client, url = _make_review_client(case.conn), "/api/workbench/v1/analytics"
@@ -158,24 +177,48 @@ def test_analytics_cohort_pagination_snapshot_binding_and_correction_history(led
     )
     assert outside.status_code == 404 and outside.get_json()["error"]["code"] == "entity_not_found"
 
-    # 更正历史在 records 列表、详情与 CSV 导出保持一致
+    # 更正历史在 records 列表、详情与 CSV/XLSX 导出保持一致，顶层记录人/经办人保留首次登记归属（空串导出为“未填写”）
     records_list = client.get(url, query_string={"topic": "records"})
     assert records_list.status_code == 200
     rec_row = records_list.get_json()["data"]["rows"][0]
     assert (rec_row["revision_count"], rec_row["completed_quantity"]) == (2, 6)
+    assert (rec_row["local_operator"], rec_row["declared_operator"]) == ("local-os-user", "")
 
+    rec_snap = records_list.get_json()["meta"]["snapshot_ref"]
     rec_export = client.get(
         f"{url}/export",
-        query_string={
-            "topic": "records",
-            "format": "csv",
-            "snapshot_ref": records_list.get_json()["meta"]["snapshot_ref"],
-        },
+        query_string={"topic": "records", "format": "csv", "snapshot_ref": rec_snap},
     )
     assert rec_export.status_code == 200
     csv_rows = list(csv.DictReader(StringIO(rec_export.data.decode("utf-8-sig"))))
-    assert len(csv_rows) == 1 and csv_rows[0]["报工单号"] == "'000123"
-    assert "复核数量" in csv_rows[0]["完整更正记录"] and "5 → 6" in csv_rows[0]["完整更正记录"]
+    assert len(csv_rows) == 1
+    assert csv_rows[0]["备注"] == "'000123"
+    assert (csv_rows[0]["记录人"], csv_rows[0]["经办人"]) == ("local-os-user", "未填写")
+    for expected_piece in (
+        "复核数量并改回授权人员",
+        "5 → 6",
+        "经办人：未填写",
+        "复核经办人",
+        "临时顶班：是",
+        "临时顶班：是 → 否",
+    ):
+        assert expected_piece in csv_rows[0]["完整更正记录"]
+
+    rec_xlsx = client.get(
+        f"{url}/export",
+        query_string={"topic": "records", "format": "xlsx", "snapshot_ref": rec_snap},
+    )
+    assert rec_xlsx.status_code == 200
+    rwb = openpyxl.load_workbook(BytesIO(rec_xlsx.data), read_only=True, data_only=True)
+    try:
+        rrows = [list(r) for r in rwb["范围全部结果"].iter_rows(values_only=True)]
+    finally:
+        rwb.close()
+    rh = rrows[0]
+    xrow = dict(zip(rh, rrows[1]))
+    assert (xrow["记录人"], xrow["经办人"]) == ("local-os-user", "未填写")
+    for expected_piece in ("经办人：未填写", "复核经办人", "临时顶班：是", "临时顶班：是 → 否"):
+        assert expected_piece in xrow["完整更正记录"]
     assert case.conn.total_changes == before_changes
 
     # 范围漂移或底层数据变更使旧快照失效（409 snapshot_stale）
@@ -183,8 +226,7 @@ def test_analytics_cohort_pagination_snapshot_binding_and_correction_history(led
         url, query_string={"page": 2, "size": 10, "batch_ref": case.ref("batch", "B1"), "snapshot_ref": token}
     )
     assert drift.status_code == 409 and drift.get_json()["error"]["code"] == "snapshot_stale"
-    update_schedule_rows(case.conn, 2, where="op_id = ?", params=(case.op_id,), end_time="2026-09-09T23:59:59.234567")
-    case.conn.commit()
+    case.plan(3, [case.op_id] + others, end="2026-09-10 00:00:00")
     stale = client.get(
         f"{url}/export",
         query_string={**dates, "format": "csv", "snapshot_ref": dated.get_json()["meta"]["snapshot_ref"]},
@@ -300,3 +342,118 @@ def test_external_frozen_supplier_unassigned_literal_none_and_padded_name_bounda
     assert exported["OP-EXT-S / 电镀"] == ("外协供应商：电镀一厂", "不适用")
     assert exported["OP-EXT-N / 电镀"] == ("未指定外协供应商", "不适用")
     assert "OP-PAD /  A " in exported
+
+
+def test_raw_microsecond_deviation_thresholds_and_export_labels(ledger_case) -> None:
+    """M01：4 完工样本（600.00s/600.24s/600.72s/601.20s）+ 1 未结锁原始微秒判定、中位数 10.01/P90 10.02、排序与导出行序。"""
+    from core.services.workbench.dashboard.execution import evaluate_actual_operation
+    from core.services.workbench.execution.actual_gantt import ActualGanttService, bind_axis_time
+    from core.services.workbench.execution.actual_gantt_scope import ActualGanttScope
+    from core.services.workbench.execution.ledger import ExecutionLedgerService
+    from core.shared.local_datetime import datetime_to_us
+
+    case = ledger_case
+    case.conn.execute(
+        "INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B2','P1',10),('B3','P1',10),('B4','P1',10),('B5','P1',10)"
+    )
+    specs = [
+        (case.op_id, "2026-09-09T09:59:59.760000", 10, "2026-09-09T08:00:30", "2026-09-09T10:10:00"),
+        (case.op("OP-600", batch="B2", seq=1), "2026-09-09T10:00:00", 10, START, "2026-09-09T10:10:00"),
+        (case.op("OP-672", batch="B4", seq=1), "2026-09-09T09:59:59.280000", 10, START, "2026-09-09T10:10:00"),
+        (case.op("OP-612", batch="B5", seq=1), "2026-09-09T09:59:58.800000", 10, START, "2026-09-09T10:10:00"),
+        (case.op("OP-OPEN", batch="B3", seq=1), "2026-09-09T09:59:59.760000", 5, START, None),
+    ]
+    plan_ref = publish_official_plan(
+        case.conn,
+        2,
+        [
+            {"op_id": oid, "machine_id": "M1", "operator_id": "O1", "start_time": START, "end_time": end_iso}
+            for oid, end_iso, _, _, _ in specs
+        ],
+    )
+    case.conn.commit()
+    for oid, _, qty, a_start, a_end in specs:
+        case.command("create", case.task(2, oid), case.values(qty, actual_start=a_start, actual_end=a_end))
+
+    as_of = datetime(2026, 9, 9, 10, 10, 0)
+    client = _make_review_client(case.conn, clock=lambda: as_of)
+    expected_order = ["OP-600 / Turning", "OP1 / Turning", "OP-672 / Turning", "OP-612 / Turning", "OP-OPEN / Turning"]
+    sort_params = {"sort": "finish_deviation_minutes", "direction": "asc"}
+
+    analytics = client.get("/api/workbench/v1/analytics", query_string=sort_params).get_json()["data"]
+    rows = analytics["rows"]
+    assert [r["operation_label"] for r in rows] == expected_order
+    assert (rows[0]["finish_deviation_minutes"], rows[0]["finish_late"]) == (10.0, False)
+    assert (rows[1]["finish_deviation_minutes"], rows[1]["finish_late"]) == (10.0, True)
+    summary = analytics["summary"]
+    assert (
+        summary["finish_sample"],
+        summary["finish_late"],
+        summary["due_on_time"],
+        summary["late_open"],
+        summary["median_finish_minutes"],
+        summary["p90_finish_minutes"],
+    ) == (4, 3, 1, 1, 10.01, 10.02)
+    finish_buckets = {item["label"]: item["count"] for item in analytics["charts"]["finish"]}
+    assert (finish_buckets["按时（偏差不超过 10 分钟）"], finish_buckets["晚完工超过 10 分钟"]) == (1, 3)
+    aging_buckets = {item["label"]: item["count"] for item in analytics["charts"]["aging"]}
+    assert aging_buckets["超过 10 分钟到 1 小时"] == 1
+
+    # 正式执行复盘导出：完整升序行序（未结末位）+ 30s 开工偏差“晚开工 0.5 分钟”
+    official = client.get("/api/workbench/v1/reports/official-review", query_string=sort_params)
+    reviewed = client.get(
+        "/api/workbench/v1/reports/official-review/export",
+        query_string={**sort_params, "snapshot_ref": official.get_json()["meta"]["snapshot_ref"]},
+    )
+    assert reviewed.status_code == 200
+    wb = openpyxl.load_workbook(BytesIO(reviewed.data), data_only=True)
+    try:
+        ws = wb["计划和现场实际"]
+        headers = [cell.value for cell in ws[1]]
+        idx_op, idx_sd, idx_ed = headers.index("工序"), headers.index("开工偏差"), headers.index("完工偏差")
+        data_rows = list(ws.iter_rows(min_row=2, values_only=True))
+    finally:
+        wb.close()
+    assert [r[idx_op] for r in data_rows] == expected_order
+    labels = {r[idx_op]: (r[idx_sd], r[idx_ed]) for r in data_rows}
+    assert labels["OP1 / Turning"] == ("晚开工 0.5 分钟", "晚完成 10 分钟")
+    assert labels["OP-600 / Turning"] == ("按计划开工", "晚完成 10 分钟")
+
+    # 实际甘特与值班台同用原始微秒判定（4 样本均值 10.01 != 10.00，未结 600.24s -> late_open=True）
+    svc = ActualGanttService(case.conn)
+    with svc.read_snapshot() as gantt_scope:
+        ws_data = svc.workspace(gantt_scope, ActualGanttScope(plan_ref=plan_ref), include_gantt_graph=False)
+    bind_axis_time(ws_data, as_of.isoformat())
+    by_code = {item["task"]["operation_ref"]: item["deviation"] for item in ws_data["items"]}
+    refs = dict(case.conn.execute("SELECT op_id, operation_ref FROM Schedule WHERE version=2").fetchall())
+    op1_ref, op600_ref, op_open_ref = refs[specs[0][0]], refs[specs[1][0]], refs[specs[4][0]]
+    assert by_code[op1_ref]["finish_late"] is True and by_code[op600_ref]["finish_late"] is False
+    assert by_code[op_open_ref]["late_open"] is True
+    assert ws_data["execution_summary"]["known_finish_count"] == 4
+    assert ws_data["execution_summary"]["average_finish_deviation_minutes"] == 10.01
+
+    ledger = ExecutionLedgerService(case.conn)
+    with ledger.read_snapshot() as lscope:
+        exec_facts = ledger.load(lscope, [op1_ref, op600_ref], include_history=False)
+    start_us = datetime_to_us(datetime.fromisoformat(START))
+    a1 = evaluate_actual_operation(
+        exec_facts,
+        as_of,
+        operation_ref=op1_ref,
+        source="internal",
+        start_us=start_us,
+        end_us=datetime_to_us(datetime.fromisoformat(specs[0][1])),
+        basis_unit_us=0,
+        basis_quantity=10,
+    )
+    a2 = evaluate_actual_operation(
+        exec_facts,
+        as_of,
+        operation_ref=op600_ref,
+        source="internal",
+        start_us=start_us,
+        end_us=datetime_to_us(datetime.fromisoformat(specs[1][1])),
+        basis_unit_us=0,
+        basis_quantity=10,
+    )
+    assert "finish_late" in a1.risk_codes and "finish_late" not in a2.risk_codes

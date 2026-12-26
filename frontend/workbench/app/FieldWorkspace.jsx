@@ -1,20 +1,20 @@
+import api from './FieldAPI.js';
+import { Button, CommandAction, ErrorBox, Feedback } from './FieldControls.jsx';
+import FieldDetail from './FieldDetail.jsx';
+import FieldDraftModel from './FieldDraftModel.js';
+import FieldFiles from './FieldFiles.jsx';
+import FieldFilters from './FieldFilters.jsx';
+import FieldTable from './FieldTable.jsx';
+import { Pager, useFormErrorReveal } from './ResourceControls.jsx';
 import React from './shared/runtime/react.js';
 import S from './shared/session/command-session.js';
 import { useQuery } from './shared/session/query.js';
 import { subjectGuardDirty } from './shared/session/subject-lifecycle.js';
-import { Button, CommandAction, ErrorBox, Feedback } from './FieldControls.jsx';
-import api from './FieldAPI.js';
+import WorkbenchCaption from './WorkbenchCaption.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchHandlerMemory from './WorkbenchHandlerMemory.js';
-import WorkbenchTerms from './WorkbenchTerms.js';
-import WorkbenchCaption from './WorkbenchCaption.jsx';
 import WorkbenchPageContext from './WorkbenchPageContext.jsx';
-import FieldDraftModel from './FieldDraftModel.js';
-import FieldFilters from './FieldFilters.jsx';
-import FieldTable from './FieldTable.jsx';
-import { Pager } from './ResourceControls.jsx';
-import FieldDetail from './FieldDetail.jsx';
-import FieldFiles from './FieldFiles.jsx';
+import WorkbenchTerms from './WorkbenchTerms.js';
 
 function firstEnabledButton(nodes) {
   for (const btn of nodes) {
@@ -109,6 +109,9 @@ function FieldWorkspace({ onNavigate, initialContext }) {
   const scopeRef = React.useRef(scope);
   scopeRef.current = scope;
   const workspaceRef = React.useRef(null);
+  const commandFeedbackRef = React.useRef(null);
+  const progressPendingRef = React.useRef(null);
+  const progressReplayRejectedRef = React.useRef(null);
   const focusReturnTaskRef = React.useRef(null);
   const seenListResultRef = React.useRef(null);
   const lastSettledRef = React.useRef(null);
@@ -182,6 +185,7 @@ function FieldWorkspace({ onNavigate, initialContext }) {
   }, []);
   const progressLocked = progressBusy || progressIntent.unconfirmed;
   const progressPending = progressIntent.unconfirmed ? progressIntent.frozen() : null;
+  const progressPendingExpired = progressIntent.replayExpired();
   const progressDraftDirty = Boolean(
     progressDraft &&
       !progressLocked &&
@@ -218,7 +222,9 @@ function FieldWorkspace({ onNavigate, initialContext }) {
   const progressGuardOwner = WorkbenchGuards.useDirtyGuard({
     dirty: progressLocked || progressDraftDirty,
     message: progressLocked
-      ? '上次现场进度提交结果尚未确认，离开前请先重试并核对结果或放弃本次重试。'
+      ? progressPendingExpired
+        ? '上次现场进度提交尚未确认且已超过 24 小时，离开前请先刷新核对或放弃本次未确认操作。'
+        : '上次现场进度提交结果尚未确认，离开前请先重试并核对结果或放弃本次重试。'
       : '当前现场进度填写有未保存内容，离开或切换会丢弃这些输入。',
   });
   const dirtyStateRef = React.useRef({
@@ -813,7 +819,10 @@ function FieldWorkspace({ onNavigate, initialContext }) {
   }
   async function replayProgress() {
     if (progressRunningRef.current || progressReplayDisabled || !progressIntent.isUnconfirmed()) return;
-    await executeProgress(progressIntent.frozen(), { replay: true });
+    await progressIntent.runReplay(
+      (entry) => executeProgress(entry, { replay: true }),
+      (problem) => setProgressPendingError(problem),
+    );
   }
   function abandonProgress() {
     if (progressRunningRef.current || progressBusy || !progressIntent.isUnconfirmed()) return;
@@ -842,6 +851,25 @@ function FieldWorkspace({ onNavigate, initialContext }) {
     registerHost: registerProgressHost,
     memory,
   };
+  const workspaceOwnsCommandFeedback = (!editor || editorInactive) && !files;
+  useFormErrorReveal({
+    error: command.error,
+    scopeRef: commandFeedbackRef,
+    feedbackRef: commandFeedbackRef,
+    active: workspaceOwnsCommandFeedback,
+  });
+  useFormErrorReveal({
+    error: progressPendingError,
+    scopeRef: progressPendingRef,
+    feedbackRef: progressPendingRef,
+    active: Boolean(progressPending),
+  });
+  useFormErrorReveal({
+    error: progressReplayRejected ? progressReplayRejected.error : null,
+    scopeRef: progressReplayRejectedRef,
+    feedbackRef: progressReplayRejectedRef,
+    active: !progressPending && Boolean(progressReplayRejected),
+  });
   return (
     <section ref={workspaceRef} className="plana field-workspace" data-field-workspace aria-label="现场记录">
       <div className="field-toolbar">
@@ -899,9 +927,9 @@ function FieldWorkspace({ onNavigate, initialContext }) {
           报工文件
         </Button>
       </div>
-      {(!editor || editorInactive) && !files && (
+      {workspaceOwnsCommandFeedback && (
         <>
-          <Feedback command={command} />
+          <Feedback ref={commandFeedbackRef} command={command} />
           {command.unconfirmed && (
             <div className="field-note" role="status">
               <CommandAction
@@ -915,25 +943,43 @@ function FieldWorkspace({ onNavigate, initialContext }) {
         </>
       )}
       {progressPending && (
-        <div className="field-note" role="status" data-field-progress-pending>
-          <span>上次「{progressPending.meta.label}」提交结果尚未确认，请点「重试并核对结果」。</span>
+        <div ref={progressPendingRef} className="field-note" role="status" data-field-progress-pending>
+          <span>
+            {progressPendingExpired
+              ? '上次「' +
+                progressPending.meta.label +
+                '」已超过 24 小时，不能直接重发，请先刷新页面核对最新结果或放弃本次未确认操作。'
+              : '上次「' + progressPending.meta.label + '」提交结果尚未确认，请点「重试并核对结果」。'}
+          </span>
           <ErrorBox error={progressPendingError} />
-          <Button
-            icon="refresh-cw"
-            className="btn primary"
-            data-field-action="progress-replay"
-            disabled={progressReplayDisabled}
-            onClick={replayProgress}
-          >
-            重试并核对结果
-          </Button>
+          {progressPendingExpired ? (
+            <Button
+              icon="refresh-cw"
+              className="btn primary"
+              data-field-action="progress-refresh"
+              disabled={progressReplayDisabled}
+              onClick={() => reloadScope({ keepPage: true })}
+            >
+              刷新核对最新结果
+            </Button>
+          ) : (
+            <Button
+              icon="refresh-cw"
+              className="btn primary"
+              data-field-action="progress-replay"
+              disabled={progressReplayDisabled}
+              onClick={replayProgress}
+            >
+              重试并核对结果
+            </Button>
+          )}
           <Button icon="x" data-field-action="progress-abandon" disabled={progressBusy} onClick={abandonProgress}>
-            放弃本次重试
+            {progressPendingExpired ? '放弃本次未确认操作' : '放弃本次重试'}
           </Button>
         </div>
       )}
       {!progressPending && progressReplayRejected && (
-        <div className="field-note" role="status" data-field-progress-replay-rejected>
+        <div ref={progressReplayRejectedRef} className="field-note" role="status" data-field-progress-replay-rejected>
           <span>上次「{progressReplayRejected.label}」已被拒绝，未写入。</span>
           <ErrorBox error={progressReplayRejected.error} />
         </div>
@@ -1052,6 +1098,7 @@ function FieldWorkspace({ onNavigate, initialContext }) {
         <FieldFiles
           scope={effectiveScope}
           snapshot={snapshot}
+          isHistoricalPlan={isHistoricalPlan}
           onRefreshSnapshot={refreshSnapshot}
           command={command}
           reload={reloadAfterImport}

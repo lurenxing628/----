@@ -1,9 +1,12 @@
-import React from '../runtime/react.js';
+import { useFormErrorReveal } from '../../ResourceControls.jsx';
 import WorkbenchGuards from '../../WorkbenchGuards.js';
-import { useWriteExpiry } from './write-basis.js';
 import { failure } from '../contract/kit.js';
+import React from '../runtime/react.js';
+import { useWriteExpiry } from './write-basis.js';
 
 const SINGLE_FILE_MESSAGE = '一次只能上传一个文件。';
+const REPLAY_EXPIRED_LEAVE_MESSAGE =
+  '上次操作尚未收到结果，且距离提交已超过 24 小时，不能直接重发；离开将放弃本次未确认操作，请先刷新页面核对最新结果。';
 
 function detectUploadFormat(file, formats) {
   if (/\.csv$/i.test(file.name) && formats.includes('csv')) return 'csv';
@@ -28,19 +31,38 @@ function useImportFlow({
   guardId,
   guardMessage,
   unconfirmedMessage,
+  extraErrors = [],
   onCommitted,
   onClose,
   onCleanup,
 }) {
   const [templateFormat, setTemplateFormat] = React.useState(formats[0]);
   const notified = React.useRef(null);
+  const scopeRef = React.useRef(null);
+  const previewFeedbackRef = React.useRef(null);
+  const commandFeedbackRef = React.useRef(null);
   const done = command.phase === 'done';
   const { expired, checkExpired } = useWriteExpiry(expiresAt);
-  const message = command.unconfirmed ? unconfirmedMessage : guardMessage;
+  const replayExpired = Boolean(command.error && command.error.code === 'replay_window_expired');
+  const message = command.unconfirmed
+    ? replayExpired
+      ? REPLAY_EXPIRED_LEAVE_MESSAGE
+      : unconfirmedMessage
+    : guardMessage;
   const guardOwner = WorkbenchGuards.useDirtyGuard({
     owner: guardId,
     dirty: !done && (dirty || command.busy || Boolean(command.unconfirmed)),
     message,
+  });
+  useFormErrorReveal({
+    error: [preview.error, ...extraErrors],
+    scopeRef,
+    feedbackRef: previewFeedbackRef,
+  });
+  useFormErrorReveal({
+    error: command.error,
+    scopeRef,
+    feedbackRef: commandFeedbackRef,
   });
 
   React.useEffect(() => {
@@ -85,9 +107,13 @@ function useImportFlow({
     acceptFiles,
     expired,
     checkExpired,
+    replayExpired,
     done,
     guardOwner,
     requestClose,
+    scopeRef,
+    previewFeedbackRef,
+    commandFeedbackRef,
   };
 }
 

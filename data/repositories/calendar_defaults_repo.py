@@ -5,7 +5,9 @@ from .base_repo import BaseRepository
 
 class CalendarDefaultsRepository(BaseRepository):
     def get(self):
-        return self.fetchone("SELECT * FROM WorkbenchCalendarDefaults WHERE singleton=1")
+        return self.fetchone(
+            "SELECT singleton, revision, periods_json FROM WorkbenchCalendarDefaults WHERE singleton=1"
+        )
 
     def set_periods(self, periods_json):
         self.execute(

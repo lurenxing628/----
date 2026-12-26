@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// constArgs 是一个 internal 函数在全部生产调用点上的实参字面量；任一处把它当值引用（或经方法表达式调用）就不评估。
+// constArgs 是一个 internal 函数在全部生产调用点上的编译期常量实参；任一处把它当值引用（或经方法表达式调用）就不评估。
 type constArgs struct {
 	params  []place
 	names   []string
@@ -15,7 +15,7 @@ type constArgs struct {
 	escapes bool
 }
 
-// collectConstArgFacts 记下 internal 函数每个调用点上各固定形参的字面量（非字面量记空串），跨平台合并后再判定。每个单元在它的
+// collectConstArgFacts 记下 internal 函数每个调用点上各固定形参的编译期常量（非常量记空串），跨平台合并后再判定。每个单元在它的
 // 每个层 1 实例（没有实例的泛型声明按约束投影）下按语法先序逐个核对引用函数的标识符，被引用的函数取调用解析（resolve）的结论：
 // 是一次调用的被调（callOf）就登记调用点，当值引用或经方法表达式调用就不评估。解析不出具体方法的抽象方法引用让本模块同名的方法
 // 都不评估；层 2 里经接口值执行的方法（pass.dynamic）也不评估——它们的实参不止来自这些调用点。
@@ -64,12 +64,12 @@ func (ps *pass) collectConstArgFacts() {
 					ca.escapes = true
 					return true
 				}
-				literals := make([]string, len(ca.params))
+				consts := make([]string, len(ca.params))
 				ops := e.args(call)
-				for i := range literals {
-					literals[i] = literalKey(info, ops[i].x) // 多返回值实参展开出的结果不是字面量
+				for i := range consts {
+					consts[i] = constKey(info, ops[i].x) // 多返回值实参展开出的结果不是编译期常量
 				}
-				ca.sites[ps.prog.place(call.Pos()).String()] = literals
+				ca.sites[ps.prog.place(call.Pos()).String()] = consts
 				return true
 			})
 		}
@@ -87,15 +87,10 @@ func (ps *pass) isMethodExpr(info *types.Info, id *ast.Ident) bool {
 	return ok && s.Kind() == types.MethodExpr
 }
 
-// literalKey 是基本字面量或预声明 true/false 的规范写法；其余表达式返回空串。
-func literalKey(info *types.Info, e ast.Expr) string {
-	switch e := ast.Unparen(e).(type) {
-	case *ast.BasicLit:
-		return e.Kind.String() + ":" + info.Types[e].Value.ExactString()
-	case *ast.Ident:
-		if c, ok := info.Uses[e].(*types.Const); ok && c.Parent() == types.Universe && (c.Name() == "true" || c.Name() == "false") {
-			return "bool:" + c.Name()
-		}
+// constKey 是编译期常量表达式（基础字面量、具名常量、枚举常量与常量折叠表达式）的规范写法；非常量返回空串。
+func constKey(info *types.Info, e ast.Expr) string {
+	if c := info.Types[e].Value; c != nil {
+		return c.Kind().String() + ":" + c.ExactString()
 	}
 	return ""
 }
@@ -108,18 +103,18 @@ func (ca *constArgs) diags() []diag {
 	for i, at := range ca.params {
 		first := ""
 		same := true
-		for _, literals := range ca.sites {
-			lit := literals[i]
-			if lit == "" || (first != "" && lit != first) {
+		for _, vals := range ca.sites {
+			val := vals[i]
+			if val == "" || (first != "" && val != first) {
 				same = false
 				break
 			}
-			first = lit
+			first = val
 		}
 		if same {
 			value := first[strings.Index(first, ":")+1:]
 			out = append(out, at.diag("T4",
-				"函数 "+ca.display+" 的形参 "+ca.names[i]+" 在全部生产调用点都传同一字面量 "+value,
+				"函数 "+ca.display+" 的形参 "+ca.names[i]+" 在全部生产调用点都传同一编译期常量 "+value,
 				"删除该形参，在函数体内直接使用这个值，并删掉它控制的死分支",
 				"禁止保留恒定开关参数，也禁止改成默认参数结构或包级变量继续分叉"))
 		}

@@ -6,7 +6,8 @@ import (
 	"aps/solver_go/internal/wire"
 )
 
-// groupBlock 是合并外协组已占的组块：组里第一个排出（或作为固定安排注入）的成员定下起止，其余成员共用。
+// groupBlock 是含固定安排（硬底种子或保留底盘）的合并外协组的固定组块：在 injectTiming 注入，其余待排成员共用。
+// 可移动合并外协组（无固定成员）不写 d.groups，直接由组统一放行下界、组外前驱实际完工、组周期与组硬闭截止定窗。
 type groupBlock struct {
 	set            bool
 	startUs, endUs int64
@@ -97,6 +98,7 @@ func (d *decoder) reset(c *model.CardEnv, dec *Decision) {
 	clear(d.busyUs)
 	clear(d.groups)
 	clear(d.done)
+	clear(d.nextIdx)
 	clear(d.memoOf)
 	d.freeSlots = d.freeSlots[:0]
 	for i := range d.activeOps {

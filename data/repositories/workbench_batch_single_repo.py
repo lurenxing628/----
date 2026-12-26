@@ -146,15 +146,6 @@ class WorkbenchSingleBatchRepository(BatchFactReads):
             "Materials": self._fetch_union_by_rowid(
                 "Materials", (), [("material_id IN (SELECT value FROM json_each(?))", material_ids)]
             ),
-            "WorkbenchSupplierProfiles": (
-                self._fetch_union_by_rowid(
-                    "WorkbenchSupplierProfiles",
-                    (),
-                    [("supplier_id IN (SELECT value FROM json_each(?))", supplier_ids)],
-                )
-                if include_template
-                else []
-            ),
             "WorkbenchEntityRefs": entity_refs,
         }
         if include_split_codes:

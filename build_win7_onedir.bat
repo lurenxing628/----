@@ -38,36 +38,7 @@ if not %errorlevel%==0 (
   endlocal & exit /b 2
 )
 
-rem 3) Clean old artifacts
-if exist build rmdir /s /q build >nul 2>&1
-if exist build (
-  echo [build] Failed to remove the build directory.
-  popd >nul 2>&1
-  endlocal & exit /b 3
-)
-if exist dist rmdir /s /q dist >nul 2>&1
-if exist dist (
-  echo [build] Failed to remove the dist directory.
-  popd >nul 2>&1
-  endlocal & exit /b 4
-)
-
-rem 4) Build
-echo [build] Run PyInstaller (onedir)...
-"%APS_BUILD_PYTHON%" -m PyInstaller --noconfirm --clean --onedir --windowed ^
-  --add-data "templates;templates" ^
-  --add-data "static;static" ^
-  --add-data "templates_excel;templates_excel" ^
-  --add-data "schema.sql;." ^
-  --name "排产系统" ^
-  app.py
-set "RC=%ERRORLEVEL%"
-if not "%RC%"=="0" goto :report
-"%APS_BUILD_PYTHON%" scripts\portable_release.py check-sqlite "dist\排产系统"
-if not "%ERRORLEVEL%"=="0" set "RC=9"
-if not "%RC%"=="0" goto :report
-
-rem 5) Build the Go computation kernel next to the app exe with the Win7-compatible Go 1.27 toolchain
+rem 3) Resolve, verify and pre-build the Win7 Go 1.27 computation kernel before deleting build/dist
 set "APS_GO=%APS_GO_WIN7_BIN%"
 if not defined APS_GO for %%G in (go.exe) do set "APS_GO=%%~$PATH:G"
 if not defined APS_GO (
@@ -86,14 +57,52 @@ if errorlevel 1 (
   goto :report
 )
 echo [build] go: "%APS_GO%"
+set "APS_SOLVER_STAGE=%TEMP%\aps-solver-stage-%RANDOM%-%RANDOM%.exe"
+if exist "%APS_SOLVER_STAGE%" del /f /q "%APS_SOLVER_STAGE%" >nul 2>&1
 set "GOOS=windows"
 set "GOARCH=amd64"
 set "GOAMD64=v1"
 set "CGO_ENABLED=0"
-"%APS_GO%" -C solver_go build -o "%CD%\dist\排产系统\tools\solver\aps-solver.exe" ./cmd/aps-solver
+"%APS_GO%" -C solver_go build -o "%APS_SOLVER_STAGE%" ./cmd/aps-solver
+if not "%ERRORLEVEL%"=="0" (
+  set "RC=11"
+  goto :report
+)
+
+rem 4) Clean old artifacts
+if exist build rmdir /s /q build >nul 2>&1
+if exist build (
+  echo [build] Failed to remove the build directory.
+  set "RC=3"
+  goto :report
+)
+if exist dist rmdir /s /q dist >nul 2>&1
+if exist dist (
+  echo [build] Failed to remove the dist directory.
+  set "RC=4"
+  goto :report
+)
+
+rem 5) Build PyInstaller bundle and place the pre-built Go computation kernel
+echo [build] Run PyInstaller (onedir)...
+"%APS_BUILD_PYTHON%" -m PyInstaller --noconfirm --clean --onedir --windowed ^
+  --add-data "templates;templates" ^
+  --add-data "static;static" ^
+  --add-data "templates_excel;templates_excel" ^
+  --add-data "schema.sql;." ^
+  --name "排产系统" ^
+  app.py
+set "RC=%ERRORLEVEL%"
+if not "%RC%"=="0" goto :report
+"%APS_BUILD_PYTHON%" scripts\portable_release.py check-sqlite "dist\排产系统"
+if not "%ERRORLEVEL%"=="0" set "RC=9"
+if not "%RC%"=="0" goto :report
+if not exist "%CD%\dist\排产系统\tools\solver" mkdir "%CD%\dist\排产系统\tools\solver"
+copy /y "%APS_SOLVER_STAGE%" "%CD%\dist\排产系统\tools\solver\aps-solver.exe" >nul
 if not "%ERRORLEVEL%"=="0" set "RC=11"
 
 :report
+if defined APS_SOLVER_STAGE if exist "%APS_SOLVER_STAGE%" del /f /q "%APS_SOLVER_STAGE%" >nul 2>&1
 echo.
 if %RC%==0 (
   echo [build] PASS. dist folder created.

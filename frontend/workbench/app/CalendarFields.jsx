@@ -34,8 +34,8 @@ function Segment({ label, value, options, onChange, disabled }) {
 // restNote：选休息日时这次保存会怎样，由弹窗按自己的保存规则给出（单日看这一天原来登记的类型，范围一律清除时段）。
 function Fields({ value, onChange, disabled, error, noteEnabled = true, restNote }) {
   const work = value.type === 'work';
-  // 分段时段全部移除：能保存，但排产按 0 工时排不进任何工序，先在表单里说清楚。
-  const zeroHours = work && !value.periods.length;
+  // 工作日却没有工作时段或两类许可都不允许：能保存，但排产按 0 工时排不进任何工序，先在表单里说清楚。
+  const zeroHours = APSCalendarContract.isZeroSchedulableWorkday(value);
   // 上班 / 休息切换只换 type，草稿里的上班安排原样保留（见 CalendarContract.workPart）；休息时整块不显示，切回工作日再出现。
   const change = (key, next) => onChange({ ...value, [key]: next });
   const id = React.useId();

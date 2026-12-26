@@ -8,7 +8,6 @@ from contextlib import closing
 from pathlib import Path
 
 import app as app_mod
-from core.models.operation_log_public_projection import public_operation_log_detail_text
 from tests._support.excel_templates import point_env_at_shared
 from web.bootstrap import factory as factory_mod
 
@@ -56,13 +55,15 @@ def test_system_health_and_shutdown_routes(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(
         factory_mod, "get_connection", lambda *a, **k: (_ for _ in ()).throw(AssertionError("不应触库"))
     )
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: (_ for _ in ()).throw(AssertionError("不应直连 SQLite")))
 
     with app.test_client() as client:
         health = client.get("/system/health")
         assert health.status_code == 200 and "application/json" in str(health.headers.get("Content-Type") or "")
         payload = json.loads(health.get_data(as_text=True))
-        assert (payload["app"], payload["status"], int(payload["contract_version"])) == ("aps", "ok", 1)
-        assert str(payload["timestamp"]).strip()
+        assert payload["app"] == "aps" and payload["status"] == "ok"
+        assert type(payload["contract_version"]) is int and payload["contract_version"] == 1
+        assert isinstance(payload["timestamp"], str) and payload["timestamp"].strip()
 
         def _post(token: str, addr: str):
             return client.post(
@@ -71,8 +72,10 @@ def test_system_health_and_shutdown_routes(tmp_path, monkeypatch) -> None:
                 environ_overrides={"REMOTE_ADDR": addr},
             )
 
-        assert _post("aps-shutdown-route-token", "10.0.0.8").status_code == 403
-        assert _post("wrong-token", "127.0.0.1").status_code == 403
+        remote_denied = _post("aps-shutdown-route-token", "10.0.0.8")
+        assert remote_denied.status_code == 403 and remote_denied.get_json() == {"app": "aps", "status": "forbidden"}
+        token_denied = _post("wrong-token", "127.0.0.1")
+        assert token_denied.status_code == 403 and token_denied.get_json() == {"app": "aps", "status": "forbidden"}
         ok = _post("aps-shutdown-route-token", "127.0.0.1")
         assert ok.status_code == 202 and ok.get_json()["status"] == "shutting_down"
         shutdown_state[0] = False
@@ -81,7 +84,7 @@ def test_system_health_and_shutdown_routes(tmp_path, monkeypatch) -> None:
         assert calls == [True, False]
 
 
-def test_runtime_logs_routes_are_readonly_whitelisted_and_filter_entries(app_client, repo_root) -> None:
+def test_runtime_logs_routes_are_readonly_whitelisted_and_filter_entries(app_client) -> None:
     rules = [
         r
         for r in app_client.application.url_map.iter_rules()
@@ -91,7 +94,6 @@ def test_runtime_logs_routes_are_readonly_whitelisted_and_filter_entries(app_cli
     assert app_client.get("/system/runtime-logs").status_code == 404
     assert app_client.post("/system/runtime-logs").status_code == 404
     assert app_client.post(_LOGS_API).status_code == 405
-    assert not (Path(repo_root) / "templates" / "system" / "runtime_logs.html").exists()
 
     bad = app_client.get(_LOGS_API, query_string={"file": "../etc/passwd"})
     assert (
@@ -125,13 +127,11 @@ def test_runtime_logs_routes_are_readonly_whitelisted_and_filter_entries(app_cli
         launcher.unlink()
     assert _source(_read_logs(app_client, file="launcher.log"), "launcher.log")["state"] == "missing"
 
-    assert public_operation_log_detail_text('{" a": 1, "a": 2}') == '{" a":1,"a":2}'
-    assert public_operation_log_detail_text('{"a": NaN}') == '{"a": NaN}'
     with closing(sqlite3.connect(app_client.application.config["DATABASE_PATH"])) as conn, conn:
         conn.execute(
             "INSERT INTO OperationLogs(log_level,module,action,detail) VALUES ('INFO','system','logs_cleanup',?)",
-            ('{"deleted_count": 1, "deleted_count": 2}',),
+            ('{"deleted_count": 2, "kept_days": 30}',),
         )
     op_data = _read_logs(app_client, file="OperationLogs")
     assert _source(op_data, "OperationLogs")["state"] == "available"
-    assert '{"deleted_count": 1, "deleted_count": 2}' in "\n".join(row["body"] for row in op_data["rows"])
+    assert '"deleted_count":2' in "\n".join(row["body"] for row in op_data["rows"])

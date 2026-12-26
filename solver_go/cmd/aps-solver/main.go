@@ -32,8 +32,8 @@ type request struct {
 }
 
 // main 按到达顺序逐帧处理：停机帧结束主循环（此前的请求都已回完），其余命令逐条列出各自的收发。帧头准入
-// （wire.ParseRequestHeader）只放行已登记的命令号，这个 switch 逐个列出全部已登记命令、不设 default；新增命令时帧头准入与这里
-// 一起改（cmd/aps-solver 不在 gatecheck T5 的穷举监管内，由 main_test 的各命令往返测试核对每条命令都有自己的收发）。
+// （wire.ParseRequestHeader）只放行已登记的命令号，这个 switch 逐个列出全部已登记命令、不设 default，由 gatecheck T5
+// 监管全部 CommandID 枚举常量穷举，并由 main_test 的各命令往返测试核对每条命令都有自己的收发。
 func main() {
 	requests := make(chan request)
 	go readFrames(bufio.NewReader(os.Stdin), requests)

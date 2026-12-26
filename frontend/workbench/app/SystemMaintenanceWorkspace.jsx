@@ -1,23 +1,26 @@
-import React from './shared/runtime/react.js';
-import A from './SystemMaintenanceAPI.js';
-import C from './SystemMaintenanceControls.jsx';
-import SystemRestoreStatus from './SystemRestoreStatus.js';
-import SystemRestorePanel from './SystemRestorePanel.jsx';
-import SystemMaintenanceRecords from './SystemMaintenanceRecords.jsx';
-import SystemMaintenanceConfig from './SystemMaintenanceConfig.jsx';
-import { WorkbenchError, errorText } from './WorkbenchReferences.jsx';
-import WorkbenchGuards from './WorkbenchGuards.js';
 import { stale } from './resource-contract.js';
+import A from './SystemMaintenanceAPI.js';
+import SystemMaintenanceConfig from './SystemMaintenanceConfig.jsx';
+import C from './SystemMaintenanceControls.jsx';
+import SystemMaintenanceRecords from './SystemMaintenanceRecords.jsx';
+import SystemRestorePanel from './SystemRestorePanel.jsx';
+import SystemRestoreStatus from './SystemRestoreStatus.js';
+import { failure } from './shared/contract/kit.js';
+import React from './shared/runtime/react.js';
 import { useIntentKey, useRefreshLock } from './shared/session/command-session.js';
 import { useBasisLedger } from './shared/session/write-basis.js';
+import { errorText } from './WorkbenchErrorCopy.js';
+import WorkbenchGuards from './WorkbenchGuards.js';
+import { WorkbenchError } from './WorkbenchReferences.jsx';
 
 const HOST_FAILED = '维护状态查询失败，请点「重新查询」。';
 
 // 文件维护操作的完整内存会话保存在模块级状态中（不落 localStorage/sessionStorage）：
 // - 发送前即生成合法 32 位十六进制 job_ref 并写入 inFlight 广播，组件在途卸载重挂载仍保持 busy=true、阻止并发重发；
 // - 未知结果或卸载后迟到超时直接转入 unconfirmed，并按该精确 job_ref 调用 lookupJob 核对结果；
-// - 只有当按该 job_ref 查回真实落盘终态（terminal === true）后，才允许用户点击「已核对维护记录」清锁；
-//   not_recorded 或未结束均保持 pending 与未决守卫。
+// - 查回真实落盘终态（terminal === true）后允许用户点击「已核对维护记录」清锁；
+// - 查回 not_recorded 且宿主 state === 'ready' 时保留结果未知提示，允许点击「刷新状态并结束本次等待」，
+//   显式 await 重读宿主状态与备份清单且确认宿主就绪可用后才清锁；未结束或宿主停机仍保持未决守卫。
 function generateJobRef() {
   const bytes = new Uint8Array(16);
   window.crypto.getRandomValues(bytes);
@@ -44,7 +47,7 @@ function publishFileSession(patch) {
   fileSession = Object.freeze({ ...fileSession, ...patch });
   for (const listener of fileSessionListeners) listener(fileSession);
 }
-async function verifyUnconfirmedFile() {
+async function runVerifyUnconfirmedFile() {
   const pending = fileSession.unconfirmed;
   if (!pending) return null;
   const seq = ++verifySeq;
@@ -78,12 +81,17 @@ async function verifyUnconfirmedFile() {
   }
 }
 
-function mergeHost(current, incoming) {
+function mergeHost(current, incoming, { preserveAvailability = false } = {}) {
+  let next = incoming;
   // 宿主已停机且已获知非空 job_ref 时，不允许后续查询的空 job_ref 把已知归属冲掉。
-  if (current && current.job_ref && incoming.job_ref === null && incoming.state !== 'ready') {
-    return { ...incoming, job_ref: current.job_ref };
+  if (current && current.job_ref && next.job_ref === null && next.state !== 'ready') {
+    next = { ...next, job_ref: current.job_ref };
   }
-  return incoming;
+  // /jobs/{jobRef} 返回静态宿主状态（operations_available 恒为 false），不得覆盖已确认的动态可操作性。
+  if (preserveAvailability && current && current.state === 'ready' && next.state === 'ready') {
+    next = { ...next, operations_available: current.operations_available };
+  }
+  return next;
 }
 
 function useCommand(onChanged, revision) {
@@ -93,12 +101,14 @@ function useCommand(onChanged, revision) {
   const [busy, setBusy] = React.useState(false);
   const [host, setHost] = React.useState(null);
   const [hostError, setHostError] = React.useState(null);
-  const [hostBusy, setHostBusy] = React.useState(true);
+  const [hostReadMode, setHostReadMode] = React.useState('inspect');
+  const [releaseError, setReleaseError] = React.useState(null);
   const [session, setSession] = React.useState(() => fileSession);
   const configKey = useIntentKey('system');
   // 写入依据登记表：配置保存、备份新增/删除/恢复送出的票被明确判过期即登记。只有之后重新读到的配置或备份清单才恢复写入资格，「确认结果」只清本次反馈。
   const ledger = useBasisLedger();
   const hostSequence = React.useRef(0),
+    hostReadModeRef = React.useRef('inspect'),
     running = React.useRef(false),
     mounted = React.useRef(true),
     changed = React.useRef(null),
@@ -114,25 +124,77 @@ function useCommand(onChanged, revision) {
     };
   }, []);
 
-  function applyHost(incoming) {
-    const next = mergeHost(hostRef.current, incoming);
+  function setReadMode(mode) {
+    hostReadModeRef.current = mode;
+    if (mounted.current) setHostReadMode(mode);
+  }
+
+  function cancelHostRead() {
+    hostSequence.current += 1;
+    setReadMode('idle');
+  }
+
+  function applyHost(incoming, options) {
+    const next = mergeHost(hostRef.current, incoming, options);
     hostRef.current = next;
     setHost(next);
     return next;
   }
 
-  async function inspectHost() {
+  function clearUnconfirmedSession() {
+    verifySeq++;
+    publishFileSession({ unconfirmed: null, verify: EMPTY_VERIFY, outcome: null });
+    if (mounted.current) {
+      setReleaseError(null);
+      if (!configKey.isUnconfirmed()) {
+        setIntent(null);
+        setResult(null);
+        setError(null);
+      }
+    }
+  }
+
+  async function readHost(releaseTarget = null) {
     const sequence = ++hostSequence.current;
-    if (mounted.current) setHostBusy(true);
+    const isCurrent = () => mounted.current && sequence === hostSequence.current;
+    setReadMode(releaseTarget ? 'release' : 'inspect');
+    if (mounted.current) setReleaseError(null);
     try {
       const value = await A.host();
-      if (!mounted.current || sequence !== hostSequence.current) return value;
-      applyHost(value);
+      if (!isCurrent()) return releaseTarget ? false : value;
+      const latestHost = applyHost(value);
       setHostError(null);
+      if (releaseTarget) {
+        const sameTarget = () =>
+          fileSession.unconfirmed &&
+          fileSession.unconfirmed.jobRef === releaseTarget.jobRef &&
+          fileSession.verify.seq === releaseTarget.verifySeq &&
+          fileSession.verify.status === 'pending' &&
+          fileSession.verify.answer &&
+          fileSession.verify.answer.kind === 'not_recorded';
+        if (!sameTarget()) return false;
+        if (latestHost.state !== 'ready' || !latestHost.operations_available) {
+          setReleaseError(
+            failure(
+              latestHost.state !== 'ready'
+                ? '最新状态显示维护已开始或待重启，暂不能结束等待，请先查看维护状态。'
+                : '当前维护操作暂不可用，请稍后重试或继续按维护编号核对。',
+            ),
+          );
+          return false;
+        }
+        await A.read('backups', { page: 1, page_size: 10 });
+        if (!isCurrent() || !sameTarget()) return false;
+        if (!hostRef.current || hostRef.current.state !== 'ready' || !hostRef.current.operations_available)
+          return false;
+        clearUnconfirmedSession();
+        changed.current();
+        return true;
+      }
       if (value.job_ref) {
         const job = await A.lookupJob(value.job_ref);
-        if (mounted.current && sequence === hostSequence.current) {
-          if (job.host) applyHost(job.host);
+        if (isCurrent()) {
+          if (job.host) applyHost(job.host, { preserveAvailability: true });
           setResult(job);
           if (job.kind === 'file_operation') {
             setError((current) => (current && !current.status ? null : current));
@@ -153,16 +215,23 @@ function useCommand(onChanged, revision) {
       }
       return value;
     } catch (problem) {
-      if (mounted.current && sequence === hostSequence.current) setHostError(problem);
-      return null;
+      if (isCurrent()) {
+        if (releaseTarget) setReleaseError(problem);
+        else setHostError(problem);
+      }
+      return releaseTarget ? false : null;
     } finally {
-      if (mounted.current && sequence === hostSequence.current) setHostBusy(false);
+      if (isCurrent()) setReadMode('idle');
     }
   }
 
+  function inspectHost() {
+    return readHost(null);
+  }
+
   function syncLookup(job) {
-    hostSequence.current++;
-    const nextHost = job && job.host ? applyHost(job.host) : hostRef.current;
+    cancelHostRead();
+    const nextHost = job && job.host ? applyHost(job.host, { preserveAvailability: true }) : hostRef.current;
     if (job && job.kind === 'file_operation') {
       const opRef = job.operation.job_ref;
       const hostJobRef = nextHost && nextHost.job_ref;
@@ -179,6 +248,8 @@ function useCommand(onChanged, revision) {
     mounted.current = true;
     return () => {
       mounted.current = false;
+      hostSequence.current += 1;
+      hostReadModeRef.current = 'idle';
     };
   }, []);
 
@@ -196,7 +267,7 @@ function useCommand(onChanged, revision) {
 
   async function dispatchConfig(entry, retry) {
     running.current = true;
-    hostSequence.current++;
+    cancelHostRead();
     if (fileSession.outcome) publishFileSession({ outcome: null });
     setBusy(true);
     setIntent({ action: 'config', summary: A.actions.config });
@@ -250,7 +321,7 @@ function useCommand(onChanged, revision) {
     }
     const token = target;
     running.current = true;
-    hostSequence.current++;
+    cancelHostRead();
     const summary = A.actions[action];
     const filename = selected && selected.filename ? selected.filename : null;
     const note = action === 'create' && input && input.note ? input.note : '';
@@ -299,7 +370,7 @@ function useCommand(onChanged, revision) {
           verify: EMPTY_VERIFY,
           outcome,
         });
-        verifyUnconfirmedFile();
+        runVerifyUnconfirmedFile();
       } else {
         publishFileSession({ inFlight: null, outcome });
       }
@@ -331,21 +402,33 @@ function useCommand(onChanged, revision) {
       maintenanceRequired
     )
       return undefined;
-    return dispatchConfig(configKey.frozen(), true);
+    return configKey.runReplay(
+      (entry) => dispatchConfig(entry, true),
+      (problem) => {
+        if (mounted.current) {
+          setIntent({ action: 'config', summary: A.actions.config });
+          setResult(null);
+          setError(problem);
+        }
+        return undefined;
+      },
+    );
   }
 
+  const hostBusy = hostReadMode === 'inspect';
   const fileBusy = Boolean(session.inFlight);
   const effectiveBusy = busy || fileBusy;
   const unconfirmedFile = session.unconfirmed;
   const fileOutcome = session.outcome;
   const unconfirmedVerifying = Boolean(unconfirmedFile && session.verify.status === 'loading');
-  const unconfirmedVerified = Boolean(unconfirmedFile && session.verify.status === 'verified');
   const unconfirmedVerifyError = unconfirmedFile ? session.verify.error : null;
   const unconfirmedAnswer = unconfirmedFile ? session.verify.answer : null;
+  const unconfirmedReleasing = Boolean(unconfirmedFile && hostReadMode === 'release');
+  const unconfirmedReleaseError = unconfirmedFile ? releaseError : null;
   React.useEffect(() => {
     const verify = session.verify;
     const answer = session.unconfirmed ? verify.answer : null;
-    const nextHost = answer && answer.host ? applyHost(answer.host) : hostRef.current;
+    const nextHost = answer && answer.host ? applyHost(answer.host, { preserveAvailability: true }) : hostRef.current;
     if (!session.unconfirmed || verify.status !== 'verified' || handledVerifySeq >= verify.seq) return;
     handledVerifySeq = verify.seq;
     if (nextHost && nextHost.state !== 'ready') {
@@ -426,22 +509,37 @@ function useCommand(onChanged, revision) {
     setResult((current) => (current && current.kind === 'file_operation' ? null : current));
   }
 
+  const showReleaseNotRecorded = Boolean(
+    unconfirmedFile &&
+      session.verify.status === 'pending' &&
+      unconfirmedAnswer &&
+      unconfirmedAnswer.kind === 'not_recorded' &&
+      unconfirmedAnswer.host.state === 'ready',
+  );
+  const canVerifyUnconfirmed = Boolean(unconfirmedFile && !unconfirmedVerifying && !unconfirmedReleasing);
+  const canAcknowledgeUnconfirmed = Boolean(
+    !suspended && !effectiveBusy && unconfirmedFile && session.verify.status === 'verified' && !unconfirmedReleasing,
+  );
+  const canReleaseNotRecorded = Boolean(
+    !suspended && !effectiveBusy && showReleaseNotRecorded && !unconfirmedReleasing,
+  );
+
+  function verifyUnconfirmedFile() {
+    if (!fileSession.unconfirmed || fileSession.verify.status === 'loading' || hostReadModeRef.current === 'release')
+      return Promise.resolve(null);
+    if (mounted.current) setReleaseError(null);
+    return runVerifyUnconfirmedFile();
+  }
+
   function acknowledgeUnconfirmedFile() {
-    if (
-      suspended ||
-      running.current ||
-      fileSession.inFlight ||
-      !fileSession.unconfirmed ||
-      fileSession.verify.status !== 'verified'
-    )
-      return;
-    verifySeq++;
-    publishFileSession({ unconfirmed: null, verify: EMPTY_VERIFY, outcome: null });
-    if (!configKey.isUnconfirmed()) {
-      setIntent(null);
-      setResult(null);
-      setError(null);
-    }
+    if (!canAcknowledgeUnconfirmed || hostReadModeRef.current === 'release') return;
+    clearUnconfirmedSession();
+  }
+
+  function releaseNotRecordedUnconfirmed() {
+    if (!canReleaseNotRecorded || hostReadModeRef.current === 'release') return Promise.resolve(false);
+    const pending = fileSession.unconfirmed;
+    return readHost({ jobRef: pending.jobRef, verifySeq: fileSession.verify.seq });
   }
 
   function abandonConfig() {
@@ -492,10 +590,16 @@ function useCommand(onChanged, revision) {
     },
     unconfirmedFile,
     unconfirmedVerifying,
-    unconfirmedVerified,
     unconfirmedVerifyError,
     unconfirmedAnswer,
+    unconfirmedReleasing,
+    unconfirmedReleaseError,
+    showReleaseNotRecorded,
+    canVerifyUnconfirmed,
+    canAcknowledgeUnconfirmed,
+    canReleaseNotRecorded,
     verifyUnconfirmedFile,
+    releaseNotRecordedUnconfirmed,
     clearConfigRejection,
     clearOutcome,
     replayConfig,
@@ -519,9 +623,13 @@ function SystemMaintenanceWorkspace({
   recordContexts,
   onRecordContext,
   onNavigate,
+  lockCurrentSlot,
   children,
 }) {
   const command = useCommand(onChanged, revision);
+  React.useLayoutEffect(() => {
+    if (command.maintenanceRequired) return lockCurrentSlot();
+  }, [command.maintenanceRequired, lockCurrentSlot]);
   // 备份新增、删除、恢复等文件维护操作在途或结果待确认时注册离开守卫（配置保存由 SystemMaintenanceConfig 独占守护）。
   const fileOpBusy = Boolean(
     command.fileBusy || (command.busy && command.intent && command.intent.action !== 'config'),

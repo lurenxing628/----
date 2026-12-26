@@ -1,29 +1,23 @@
-import React from './shared/runtime/react.js';
-import M from './RunCandidateModel.js';
-import B from './RunBaselineModel.js';
-import BC from './RunBaselineControls.jsx';
-import ResourceControls, {
-  Button,
-  EmptyState,
-  TimelineZoom,
-  timelineZoomKey,
-  timelineZoomStep,
-} from './ResourceControls.jsx';
-import PointGantt from './PointGantt.jsx';
+import ArrangementExecutor from './ArrangementExecutor.js';
+import GanttGraph from './GanttGraph.js';
+import GanttGraphLayer from './GanttGraphLayer.jsx';
 import GanttPresentation from './GanttPresentation.js';
-import PointGanttModel from './PointGanttModel.js';
-import SegmentLaneModel from './SegmentLaneModel.js';
+import GanttPresentationUI from './GanttPresentationUI.jsx';
 import GanttViewport from './GanttViewport.js';
+import { PlanSegmentUI } from './PlanGantt.jsx';
+import PointContract from './PointContract.js';
+import PointGantt from './PointGantt.jsx';
+import PointGanttModel from './PointGanttModel.js';
+import ResourceControls, { Button, EmptyState, TimelineZoom } from './ResourceControls.jsx';
+import BC from './RunBaselineControls.jsx';
+import B from './RunBaselineModel.js';
+import M from './RunCandidateModel.js';
+import SegmentLaneModel from './SegmentLaneModel.js';
+import { SEARCH_MAX_LENGTH } from './shared/contract/kit.js';
+import React from './shared/runtime/react.js';
+import WorkbenchControls from './WorkbenchControls.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
-import WorkbenchControls from './WorkbenchControls.jsx';
-import PointContract from './PointContract.js';
-import ArrangementExecutor from './ArrangementExecutor.js';
-import GanttPresentationUI from './GanttPresentationUI.jsx';
-import GanttGraph from './GanttGraph.js';
-import { PlanSegmentUI } from './PlanGantt.jsx';
-import GanttGraphLayer from './GanttGraphLayer.jsx';
-import { SEARCH_MAX_LENGTH } from './shared/contract/kit.js';
 
 const ZOOM_MAX = 128;
 function chartTitle(active, task, segIndex) {
@@ -714,28 +708,17 @@ function RunCandidateGantt({
   }
   // 零工时点与画布泳道共用方向键与 Home/End 移动键盘焦点与游标（不自动改变选中或展开抽屉）。
   function stepRow(event, row, index) {
-    const next = GanttPresentation.stepIndex(event.key, index, row.items.length);
-    if (next !== undefined) {
-      event.preventDefault();
-      setHover(null);
-      moveFocusTo(row, row.items[next]);
-      return;
-    }
-    if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
-      const rowIndex = model.rows.indexOf(row);
-      const nextRow = GanttPresentation.adjacentRow(
-        model.rows,
-        rowIndex,
-        event.key === 'ArrowDown' ? 1 : -1,
-        (r) => !r.collapsedGroup && r.items.length > 0,
-      );
-      if (!nextRow) return;
-      event.preventDefault();
-      const currentItem = row.items[Math.max(0, index)];
-      const center = currentItem ? (currentItem.start + currentItem.end) / 2 : model.start;
-      setHover(null);
-      moveFocusTo(nextRow, GanttPresentation.nearestByTime(nextRow.items, center));
-    }
+    const target = GanttPresentation.stepGridKey(event.key, {
+      rows: model.rows,
+      row,
+      index,
+      isNavigable: (r) => !r.collapsedGroup && r.items.length > 0,
+      fallbackTime: model.start,
+    });
+    if (!target) return;
+    event.preventDefault();
+    setHover(null);
+    moveFocusTo(target.row, target.item);
   }
   const prevSelectedRef = React.useRef(selected);
   const activeCursor =
@@ -1025,27 +1008,14 @@ function RunCandidateGantt({
     }
   }
   function zoomKeys(event) {
-    if (
-      event.defaultPrevented ||
-      event.ctrlKey ||
-      event.metaKey ||
-      event.altKey ||
-      event.target.closest('input,textarea,select,[role=dialog]')
-    )
-      return;
-    if (event.key === '/') {
-      event.preventDefault();
-      search.current.focus();
-    }
-    if (event.key.toLowerCase() === 'l') {
-      event.preventDefault();
-      locate();
-    }
-    const action = timelineZoomKey(event);
-    if (!action) return;
-    event.preventDefault();
-    if (action === 'fit') fit();
-    else changeZoom(timelineZoomStep(zoom, action === 'in' ? 1 : -1, ZOOM_MAX));
+    GanttPresentation.handleBoardHotkeys(event, {
+      zoom,
+      maxZoom: ZOOM_MAX,
+      onZoom: changeZoom,
+      onFit: fit,
+      onSearch: () => search.current.focus(),
+      onLocate: locate,
+    });
   }
   const renderLeft = printing ? 0 : scroll.left,
     renderViewport = printing ? width : viewport;
@@ -1105,8 +1075,8 @@ function RunCandidateGantt({
     const shown = visible.find((entry) => entry.row.key === target.rowKey);
     if (!shown) return;
     const selector = shown.row.point
-      ? '[data-candidate-point-bar="' + target.barKey + '"]'
-      : '[data-candidate-lane-key="' + target.rowKey + '"]';
+      ? GanttPresentation.attrSelector('data-candidate-point-bar', target.barKey)
+      : GanttPresentation.attrSelector('data-candidate-lane-key', target.rowKey);
     const node = owner.current.querySelector(selector);
     if (node) {
       focusTarget.current = null;

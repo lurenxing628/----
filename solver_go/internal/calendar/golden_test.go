@@ -93,9 +93,9 @@ G day 12-11 working workday 440m eff=10000 normal+urgent set=0 windows=[12-11 08
 G day 12-12 rest weekend 0m eff=10000 none set=- windows=[]
 G day 12-13 rest weekend 0m eff=10000 none set=- windows=[]
 G day 12-14 working workday 440m eff=10000 normal+urgent set=0 windows=[12-14 08:30..12-14 11:50, 12-14 13:30..12-14 17:30]
-G 12-12 12-12 00:00..12-13 00:00 known avail=0/0 normal=0/0 urgent=0/0 downtime=0/0
-G 12-13 12-13 00:00..12-14 00:00 known avail=0/0 normal=0/0 urgent=0/0 downtime=0/0
-G 12-14 12-14 00:00..12-15 00:00 known avail=7h20m/7h20m normal=7h20m/7h20m urgent=7h20m/7h20m downtime=0/0
+G 12-12 12-12 00:00..12-13 00:00 known avail=0/0 normal=0/0 urgent=0/0 downtime=0
+G 12-13 12-13 00:00..12-14 00:00 known avail=0/0 normal=0/0 urgent=0/0 downtime=0
+G 12-14 12-14 00:00..12-15 00:00 known avail=7h20m/7h20m normal=7h20m/7h20m urgent=7h20m/7h20m downtime=0
 G   12-14 08:30..12-14 11:50 pd=12-14 eff=10000 normal+urgent domain_default
 G   12-14 13:30..12-14 17:30 pd=12-14 eff=10000 normal+urgent domain_default
 G cover [12-12 00:00..12-15 00:00]
@@ -119,9 +119,9 @@ G owned 12-14 = 7h20m`,
 			want: `
 G day 1969-12-27 rest weekend 0m eff=10000 none set=- windows=[]
 G day 1969-12-31 working workday 440m eff=10000 normal+urgent set=0 windows=[1969-12-31 08:30..1969-12-31 11:50, 1969-12-31 13:30..1969-12-31 17:30]
-G 1969-12-31 1969-12-31 17:00..1970-01-01 00:00 known avail=30m/30m normal=30m/30m urgent=30m/30m downtime=0/0
+G 1969-12-31 1969-12-31 17:00..1970-01-01 00:00 known avail=30m/30m normal=30m/30m urgent=30m/30m downtime=0
 G   1969-12-31 17:00..1969-12-31 17:30 pd=1969-12-31 eff=10000 normal+urgent domain_default
-G 1970-01-01 1970-01-01 00:00..1970-01-01 09:00 known avail=30m/30m normal=30m/30m urgent=30m/30m downtime=0/0
+G 1970-01-01 1970-01-01 00:00..1970-01-01 09:00 known avail=30m/30m normal=30m/30m urgent=30m/30m downtime=0
 G   1970-01-01 08:30..1970-01-01 09:00 pd=1970-01-01 eff=10000 normal+urgent domain_default
 G cover [1969-12-31 17:00..1970-01-01 09:00]`,
 		},

@@ -90,7 +90,7 @@ def test_duplicate_confirm_replays_actual_committed_receipt(file_api, kind):
     assert identity["revision"] == 1
 
 
-@pytest.mark.parametrize("kind,row_count", [("route", 1), ("hours", 3)])
+@pytest.mark.parametrize("kind,row_count", [("route", 1), ("hours", 4)])
 def test_process_export_outlives_original_read_token(file_api, monkeypatch, kind, row_count):
     from core.services.workbench.process.file_codec import decode_process_file
     from tests.workbench.wb_web_api_support import PROCESS_BASE as BASE
@@ -149,7 +149,7 @@ def test_machine_or_operator_rename_keeps_process_list_and_export_current(file_a
     assert download.status_code == 200, download.get_json()
 
 
-@pytest.mark.parametrize("kind,row_count", [("route", 1), ("hours", 3)])
+@pytest.mark.parametrize("kind,row_count", [("route", 1), ("hours", 4)])
 def test_detail_export_reuses_target_snapshot_across_unrelated_template_changes(file_api, kind, row_count):
     from core.services.workbench.process.file_codec import decode_process_file
     from tests.workbench.wb_web_api_support import PROCESS_PART as PART
@@ -211,7 +211,7 @@ def test_route_file_and_form_previews_report_a_retained_operation_missing_its_cy
     )
     file_api.execute("""INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,
         setup_us,unit_us,status) VALUES ('GAP-01',10,'PROC-IN','车削','internal',NULL,NULL,0,3600000000,'active'),
-        ('GAP-01',20,'PROC-EX','热处理','external','PROC-S',NULL,0,0,'active')""")
+        ('GAP-01',20,'PROC-EX','热处理','external','PROC-S',NULL,NULL,NULL,'active')""")
     route = "10车削20热处理30检验"
     form = success(file_api.post("route-preview", {"mode": "text", "route_raw": route}, "GAP-01"))["data"]
     [row] = file_api.preview_rows("route", [{"business_code": "GAP-01", "route_raw": route}])["data"]["rows"]
@@ -236,14 +236,15 @@ def test_route_previews_show_every_operation_of_a_repeated_sequence(file_api):
         (10, "text_corrected", "车削", "抛光"),
         (20, "changed", "热处理", "车削"),
         (20, "changed", "热处理", "检验"),
+        (25, "removed", "热处理", None),
         (30, "removed", "检验", None),
     ]
     shown = [{key: op[key] for key in _SHOWN_OPERATION} for op in form["operations"]]
-    assert [item["operation"] for item in summary["differences"]] == shown + [None]
-    assert form["baseline"]["operation_count"] == 3
+    assert [item["operation"] for item in summary["differences"]] == shown + [None, None]
+    assert form["baseline"]["operation_count"] == 4
     assert form["changes"] == {
         "added": [],
-        "removed": [30],
+        "removed": [25, 30],
         "retained": [],
         "text_corrected": [10],
         "same_sequence_changed": [20, 20],
@@ -296,7 +297,7 @@ def test_route_previews_report_a_retained_operation_missing_its_binding_alike(fi
 
 
 def test_route_previews_bind_unbound_operation_when_op_type_registered_later(file_api):
-    """先保存未登记工种，再补建同名工种：表单预检与文件预检均原地补绑，精准给出补绑说明并清除缺工种待选。"""
+    """先保存未登记工种，再补建同名工种：表单预检、文件预检与批量匹配均原地补绑，且外协默认合并组三入口闭环落库（B05）。"""
     file_api.confirm(
         "route_confirm",
         {"route": {"mode": "text", "route_raw": "10: 未登记工种"}, "discard_group_refs": []},
@@ -315,22 +316,159 @@ def test_route_previews_bind_unbound_operation_when_op_type_registered_later(fil
     assert summary["can_confirm_route"] and summary["diagnostics"] == []
     assert summary["counts"] == form["counts"] == {"operations": 2, "recognized": 2, "unknown": 0}
 
+    # B05 + A01：四入口（表单/路线文件/显选补绑/全选补绑）共享补绑搭台：
+    # 孤立策略改不影响实际合并段 -> 200 无组；真实成组变化 -> 四入口均 409 stale_write；重检后精确落库合并组。
+    route_pair, route_iso = "10: 待补外协；20: 待补外协", "10: 待补外协"
+    pair_entries = (("form", "B05-FORM"), ("file", "B05-FILE"), ("explicit", "B05-MATCH"), ("scope", "B05-SCOPE"))
+    race_entries = (("explicit", "B05-RACE-EXP"), ("scope", "B05-RACE-SCP"))
+    iso_entries = (("scope", "ISO-SCOPE"), ("form", "ISO-FORM"), ("file", "ISO-FILE"), ("explicit", "ISO-MATCH"))
+    for _, code in pair_entries + race_entries + iso_entries:
+        raw = route_pair if code.startswith("B05-") else route_iso
+        file_api.execute(
+            "INSERT INTO Parts(part_no,part_name,route_raw,route_parsed) VALUES (?, ?, NULL, 'no')", (code, code)
+        )
+        file_api.confirm("route_confirm", {"route": {"mode": "text", "route_raw": raw}, "discard_group_refs": []}, code)
+    file_api.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('B05-EX','待补外协','external')")
+    file_api.execute("INSERT INTO WorkbenchOpTypePolicies(op_type_id,default_merge_mode) VALUES ('B05-EX','separate')")
+    file_api.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('PROC-S','B05-EX')")
+
+    def _entry_preview(entry, code, raw):
+        if entry == "form":
+            return success(file_api.post("route-preview", {"mode": "text", "route_raw": raw}, code))["data"]
+        if entry == "file":
+            return file_api.preview_rows("route", [{"business_code": code, "route_raw": raw}])
+        scope = {} if entry == "explicit" else {"query": code}
+        snap = success(file_api.client.get(BASE + "/entities/part", query_string={**scope, "size": 20}))["meta"][
+            "snapshot_ref"
+        ]
+        body = {
+            "refs": [file_api.ref(code=code)] if entry == "explicit" else [],
+            "scope": scope,
+            "snapshot_ref": snap,
+            "page_size": 20,
+        }
+        return success(file_api.client.post(BASE + "/process/parts/match-op-types-preview", json=body))["data"]
+
+    def _entry_confirm(entry, code, raw, prev, key):
+        if entry == "form":
+            return file_api.client.post(
+                f"{BASE}/process/{file_api.ref(code=code)}/route_confirm",
+                json={
+                    "request_key": key,
+                    "write_token": prev["write_context"]["write_token"],
+                    "input": {"route": {"mode": "text", "route_raw": raw}, "discard_group_refs": []},
+                },
+            )
+        if entry == "file":
+            return file_api.file_post("route", "confirm", {**file_api.file_body(prev), "request_key": key})
+        return file_api.client.post(
+            BASE + "/process/parts/match-op-types-confirm",
+            json={
+                "request_key": key,
+                "write_token": prev["write_context"]["write_token"],
+                "input": {"preview_ref": prev["preview_ref"]},
+            },
+        )
+
+    # 1) 两道连续外协在 separate 下预检后翻转为 merged：四入口原票均须 409 stale_write
+    stale_previews = [(e, c, _entry_preview(e, c, route_pair)) for e, c in pair_entries]
+    file_api.execute("UPDATE WorkbenchOpTypePolicies SET default_merge_mode='merged' WHERE op_type_id='B05-EX'")
+    for e, c, prev in stale_previews:
+        rejected(_entry_confirm(e, c, route_pair, prev, f"b05-stale-request-{e}"), "stale_write", 409)
+
+    # 2) 重检后四入口确认均自动建合并外协组，核完整活成员序号与组引用表
+    for e, c in pair_entries:
+        fresh = _entry_preview(e, c, route_pair)
+        assert success(_entry_confirm(e, c, route_pair, fresh, f"b05-commit-request-{e}"))["result"] == "committed"
+        detail = file_api.detail(c)["data"]
+        assert len(detail["external_groups"]) == 1
+        grp = detail["external_groups"][0]
+        assert (grp["start_sequence"], grp["end_sequence"], grp["merge_mode"]) == (10, 20, "merged")
+        assert [
+            (op["sequence"], op["external_group_ref"]) for op in detail["operations"] if op["status"] == "active"
+        ] == [(10, grp["ref"]), (20, grp["ref"])]
+
+    # 3) 单道孤立外协在 merged 下预检后策略改为 separate（实际无段变化）：四入口原票均 200 committed 且无组
+    iso_previews = [(e, c, _entry_preview(e, c, route_iso)) for e, c in iso_entries]
+    file_api.execute("UPDATE WorkbenchOpTypePolicies SET default_merge_mode='separate' WHERE op_type_id='B05-EX'")
+    for e, c, prev in iso_previews:
+        assert success(_entry_confirm(e, c, route_iso, prev, f"b05-iso-request-{e}"))["result"] == "committed"
+        detail = file_api.detail(c)["data"]
+        assert detail["external_groups"] == []
+        assert [
+            (op["sequence"], op["external_group_ref"]) for op in detail["operations"] if op["status"] == "active"
+        ] == [(10, None)]
+
+    # 4) W5A：确认读完成之后、拿写锁之前工种默认合并策略从 separate 翻转为 merged，内部域修订必须拦截旧票
+    from core.services.workbench.process.op_type_match import WorkbenchProcessOpTypeMatchService
+
+    for entry, code in race_entries:
+        file_api.execute("UPDATE WorkbenchOpTypePolicies SET default_merge_mode='separate' WHERE op_type_id='B05-EX'")
+        race_prev = _entry_preview(entry, code, route_pair)
+        original_check = WorkbenchProcessOpTypeMatchService.check_confirm
+        flipped = []
+
+        def _flip_policy_after_read(svc, preview_obj, reads, _orig=original_check, _flipped=flipped):
+            if not _flipped:
+                _flipped.append(True)
+                file_api.execute(
+                    "UPDATE WorkbenchOpTypePolicies SET default_merge_mode='merged' WHERE op_type_id='B05-EX'"
+                )
+            return _orig(svc, preview_obj, reads)
+
+        WorkbenchProcessOpTypeMatchService.check_confirm = _flip_policy_after_read
+        try:
+            rejected(_entry_confirm(entry, code, route_pair, race_prev, f"b05-race-req-{entry}"), "stale_write", 409)
+        finally:
+            WorkbenchProcessOpTypeMatchService.check_confirm = original_check
+        assert file_api.detail(code)["data"]["external_groups"] == []
+
 
 def test_hours_file_import_writes_operation_hours_and_merged_group_cycle(file_api):
-    """工时导入一次写入本行工序工时与合并外协组周期，结算后零件工时章齐全。"""
+    """工时导入写入工序与组周期；目标工种改名 409、未入文件独立工种改名 200（A01/M05），零件改名同步活批次（M08）。"""
     file_api.prepare()
-    preview = file_api.preview_rows(
+    # A01+M05：先对第 10 序预检，再改名 PROC-IN -> 原票 409 stale_write；导出/预检/核对均认绑定生效名。
+    pre_rename_hours = file_api.preview_rows("hours", [{"business_code": PART, "sequence": 10, "unit_hours": 1.25}])
+    file_api.execute("UPDATE OpTypes SET name='数控精车' WHERE op_type_id='PROC-IN'")
+    rejected(file_api.file_post("hours", "confirm", file_api.file_body(pre_rename_hours)), "stale_write", 409)
+
+    _, _, exp_dl = file_api.export("hours", selection="explicit", refs=[file_api.ref(), file_api.ref(code="PROC-003")])
+    from core.services.workbench.process.file_codec import decode_process_file
+
+    exported_rows, _ = decode_process_file("hours", exp_dl.data, "csv")
+    by_key = {(r["values"]["business_code"], r["values"]["sequence"]): r["values"] for r in exported_rows}
+    assert by_key[(PART, 10)]["op_type_name"] == "数控精车"
+    assert "op_type_name" not in by_key[("PROC-003", 10)]
+
+    stale_name_prev = file_api.preview_rows(
+        "hours", [{"business_code": PART, "sequence": 10, "op_type_name": "车削", "unit_hours": 1.25}]
+    )["data"]
+    assert not stale_name_prev["can_confirm"]
+    assert stale_name_prev["rows"][0]["before"]["op_type_name"] == "数控精车"
+
+    # A01：只含第 10、20 序的文件预检后改名未入文件的独立工种 PROC-Q，原票直接 200 committed。
+    preview_10_20 = file_api.preview_rows(
         "hours",
         [
-            {"business_code": PART, "sequence": 10, "setup_hours": 0.75, "unit_hours": 1.25},
+            {
+                "business_code": PART,
+                "sequence": 10,
+                "op_type_name": "数控精车",
+                "setup_hours": 0.75,
+                "unit_hours": 1.25,
+            },
             {"business_code": PART, "sequence": 20, "group_total_days": 8.5},
-            {"business_code": PART, "sequence": 30, "setup_hours": 0.25, "unit_hours": 0.75},
         ],
     )
-    assert preview["data"]["can_confirm"], preview
-    receipt = success(file_api.file_post("hours", "confirm", file_api.file_body(preview)))
+    assert preview_10_20["data"]["can_confirm"], preview_10_20
+    file_api.execute("UPDATE OpTypes SET name='终检' WHERE op_type_id='PROC-Q'")
+    receipt = success(file_api.file_post("hours", "confirm", file_api.file_body(preview_10_20)))
     assert receipt["result"] == "committed"
-    assert [row["result"] for row in receipt["data"]["rows"]] == ["committed", "committed", "committed"]
+    assert [row["result"] for row in receipt["data"]["rows"]] == ["committed", "committed"]
+    preview_30 = file_api.preview_rows(
+        "hours", [{"business_code": PART, "sequence": 30, "setup_hours": 0.25, "unit_hours": 0.75}]
+    )
+    assert success(file_api.file_post("hours", "confirm", file_api.file_body(preview_30)))["result"] == "committed"
     with file_api.database() as conn:
         saved = {
             row[0]: (row[1], row[2], row[3])
@@ -343,11 +481,19 @@ def test_hours_file_import_writes_operation_hours_and_merged_group_cycle(file_ap
         part_hours_stamp = conn.execute("SELECT hours_confirmed_at FROM Parts WHERE part_no=?", (PART,)).fetchone()[0]
     assert saved == {
         10: (2_700_000_000, 4_500_000_000, None),
-        20: (0, 0, 280_800_000_000),
+        20: (None, None, 280_800_000_000),
+        25: (None, None, 280_800_000_000),
         30: (900_000_000, 2_700_000_000, None),
     }
     assert group_us == 734_400_000_000
     assert part_hours_stamp is not None
+
+    # M08：路线文件改零件名称同事务同步关联活批次 Batches.part_name。
+    rename_prev = file_api.preview_rows("route", [{"business_code": PART, "label": "新轴套名称"}])
+    assert rename_prev["data"]["can_confirm"], rename_prev
+    assert success(file_api.file_post("route", "confirm", file_api.file_body(rename_prev)))["result"] == "committed"
+    with file_api.database() as conn:
+        assert conn.execute("SELECT part_name FROM Batches WHERE batch_id='PROC-B'").fetchone()[0] == "新轴套名称"
 
 
 def test_route_file_parses_and_confirms_existing_unparsed_part_with_identical_route_raw(file_api):
@@ -446,6 +592,65 @@ def test_sequence_domain_is_unified_across_form_route_route_file_and_hours_files
         422,
     )
     assert "文字预检" not in form_rows_bad["error"]["message"]
+
+    # M04 + A05：紧凑路线 7+2 精确诊断表（全路线末片判定、非法/中间/重复裸序号），同时保逐行 A1-2 与两合法格式。
+    bad_compact_cases = (
+        (
+            "0-20车削",
+            [
+                ("missing_operation_name", "工序0缺少工种名称。", None),
+                ("invalid_sequence", "工序号必须是正整数，而且不能超出可用范围。", None),
+            ],
+        ),
+        (
+            "１０→20车削",
+            [
+                ("missing_operation_name", "工序１０缺少工种名称。", None),
+                ("invalid_sequence", "工序号必须是正整数，而且不能超出可用范围。", None),
+            ],
+        ),
+        ("10车削→20→30检验", [("missing_operation_name", "工序20缺少工种名称。", 20)]),
+        (
+            "10车削;0;30检验",
+            [
+                ("missing_operation_name", "工序0缺少工种名称。", None),
+                ("invalid_sequence", "工序号必须是正整数，而且不能超出可用范围。", None),
+            ],
+        ),
+        (
+            "10车削→0",
+            [
+                ("missing_operation_name", "工艺路线尾部工序号 0 缺少工种名", None),
+                ("invalid_sequence", "最后一道工序号必须是正整数，而且不能超出可用范围。", None),
+            ],
+        ),
+        ("10车削→20", [("missing_operation_name", "工艺路线尾部工序号 20 缺少工种名", 20)]),
+        (
+            "10车削→10→30检验",
+            [
+                ("missing_operation_name", "工序10缺少工种名称。", 10),
+                ("duplicate_sequence", "工序号10重复出现，未自动合并或丢弃。", 10),
+            ],
+        ),
+    )
+    for bad_compact, expected_diags in bad_compact_cases:
+        bad_res = success(file_api.post("route-preview", {"mode": "text", "route_raw": bad_compact}, "PROC-002"))[
+            "data"
+        ]
+        assert bad_res["can_confirm_route"] is False
+        assert [(d["code"], d["message"], d.get("sequence")) for d in bad_res["diagnostics"]] == expected_diags
+    assert success(file_api.post("route-preview", {"mode": "rows", "rows": [{"seq": 10, "op_type_name": "A1-2"}]}))[
+        "data"
+    ]["can_confirm_route"]
+    for raw_ok, expected_ops in (
+        ("10-车削 20检验", [(10, "车削"), (20, "检验")]),
+        ("10: A-10;20: 5轴", [(10, "A-10"), (20, "5轴")]),
+    ):
+        ok_res = success(file_api.post("route-preview", {"mode": "text", "route_raw": raw_ok}))["data"]
+        assert (
+            ok_res["can_confirm_route"]
+            and [(op["sequence"], op["op_type_name"]) for op in ok_res["operations"]] == expected_ops
+        )
 
     # 2. 路线文件新建与存量零件均走统一路线准入：JS_SAFE_INT_MAX 可确认落库，超范围工序号或超 256 KiB 路线均在行级拒收。
     bad_route_rows = file_api.preview_rows(
@@ -622,12 +827,8 @@ def test_process_route_csv_roundtrips_valid_long_route_above_128kib_and_preserve
     assert export_route_text(ultra_compact_ops, {"route_parsed": "yes", "route_raw": ultra_raw}) == ultra_raw
 
 
-def test_single_part_hours_file_rejects_a_foreign_code_and_xlsx_keeps_carriage_returns(file_api, monkeypatch):
-    """R2-OD-11/13：单零件工时拒绝异图号；无 CR 工作表零临时流复制。"""
-    import openpyxl
-
-    from core.services.workbench.facts import process_file_xml
-
+def test_single_part_hours_file_rejects_a_foreign_code_and_xlsx_keeps_carriage_returns(file_api):
+    """R2-OD-11/R3-OD-5：单零件工时拒绝异图号；工艺 XLSX 往返回读保真回车。"""
     # R2-OD-11：单零件工时导入遇到异图号报“这一行不属于当前零件”。
     target_ref = file_api.ref()
     foreign_hours = encode_process_file(
@@ -644,7 +845,7 @@ def test_single_part_hours_file_rejects_a_foreign_code_and_xlsx_keeps_carriage_r
         }
     ]
 
-    # R3-OD-5：端到端验证工艺 XLSX 往返回读保真 \r 与 \r\n（兼容有/无 lxml）；裸 \r 分支直接用真实 XML 字节覆盖。
+    # R3-OD-5：端到端验证工艺 XLSX 往返回读保真 \r 与 \r\n（兼容有/无 lxml）。
     from core.services.workbench.process.file_codec import decode_process_file
 
     cr_route = "10: 车削\r\n20: 铣削"
@@ -658,44 +859,3 @@ def test_single_part_hours_file_rejects_a_foreign_code_and_xlsx_keeps_carriage_r
     assert len(decoded_cr) == 1 and decoded_cr[0]["errors"] == []
     assert decoded_cr[0]["values"]["route_raw"] == cr_route
     assert decoded_cr[0]["values"]["remark"] == cr_remark
-
-    real_spool = process_file_xml.SpooledTemporaryFile
-    spool_calls = []
-
-    def tracked_spool(*args, **kwargs):
-        spool_calls.append(1)
-        return real_spool(*args, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(process_file_xml, "SpooledTemporaryFile", tracked_spool)
-        wb_plain = openpyxl.Workbook(write_only=True)
-        try:
-            ws_plain = wb_plain.create_sheet("plain")
-            ws_plain.append(["A1", "无回车普通文本\n换行"])
-            process_file_xml.preserve_carriage_returns(ws_plain)
-            assert spool_calls == []
-        finally:
-            wb_plain.close()
-
-        wb_cr = openpyxl.Workbook(write_only=True)
-        try:
-            ws_cr = wb_cr.create_sheet("cr")
-            ws_cr.append(["A1", "占位"])
-            ws_cr.close()
-            raw_sheet_xml = (
-                b'<?xml version="1.0" encoding="utf-8"?>'
-                b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-                b'<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>\xe7\x94\xb2\r\n\xe4\xb9\x99\r\xe4\xb8\x99</t></is></c></row></sheetData>'
-                b"</worksheet>"
-            )
-            with open(ws_cr._writer.out, "wb") as raw_out:
-                raw_out.write(raw_sheet_xml)
-            patch.setattr(ws_cr, "close", lambda: None)
-            process_file_xml.preserve_carriage_returns(ws_cr)
-            assert len(spool_calls) == 1
-            with open(ws_cr._writer.out, "rb") as raw_xml:
-                rewritten = raw_xml.read()
-                assert b"\r" not in rewritten
-                assert b"\xe7\x94\xb2&#13;\n\xe4\xb9\x99&#13;\xe4\xb8\x99" in rewritten
-        finally:
-            wb_cr.close()

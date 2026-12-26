@@ -9,12 +9,10 @@ import pytest
 
 from core.errors import AppError, ErrorCode
 from core.infrastructure import database
-from core.infrastructure.efficiency_indexes_schema import ADDED
 from core.infrastructure.migration_state import CURRENT_SCHEMA_VERSION
 from core.infrastructure.schema_registry import schema_contract_issues
 from core.infrastructure.schema_structure import SchemaStructure
 from core.models.content import content_text
-from core.models.workbench_command import WorkbenchCommandOutcome
 from core.models.workbench_run_history import RunHistoryScope
 from core.services.workbench.facts.archived_capture import ArchivedFactsCapture
 from core.services.workbench.facts.production_capture import (
@@ -23,11 +21,12 @@ from core.services.workbench.facts.production_capture import (
     validate_production_archive,
 )
 from data.repositories.batch_operation_repo import BatchOperationRepository
-from data.repositories.workbench_command_repo import WorkbenchCommandRepository
 from data.repositories.workbench_process_query_repo import WorkbenchProcessQueryRepository
 from data.repositories.workbench_run_query_repo import WorkbenchRunHistoryQueryRepository
+from data.repositories.workbench_run_repo import WorkbenchRunRepository
 from tests._support.production_facts_dump import production_facts
 from tests._support.sqlite_connection import ensure_schema
+from tests.workbench.wb_ledger_support import outsourcing_case as _outsourcing_case  # noqa: F401
 
 
 @pytest.fixture
@@ -52,14 +51,6 @@ def _run(
 ):
     """Use real journal tables and triggers; timestamps deliberately retain their original precision."""
     ref, request_key = f"{number:048x}", f"efficiency-run-{number:04d}"
-    WorkbenchCommandRepository(conn).insert(
-        request_key=request_key,
-        receipt_ref=f"{number:032x}",
-        action="scheduling.run",
-        context_ref="input-" + ref,
-        input_json=content_text({"input_ref": "input-" + ref}, json_input=True),
-        outcome=WorkbenchCommandOutcome("committed", {"run_ref": ref}),
-    )
     conn.execute(
         """INSERT INTO WorkbenchRunJobs(
             run_ref, request_key, input_ref, normalized_input_json,
@@ -97,54 +88,85 @@ def _run(
 
 @pytest.mark.parametrize("field", ("accepted_at", "started_at", "finished_at"))
 @pytest.mark.parametrize("order", ("asc", "desc"))
-def test_history_uses_expression_index_with_mixed_precision_nulls_and_page_ties(indexed_db, field, order):
+def test_history_uses_single_layer_sort_indexes_without_temp_btree(indexed_db, field, order):
     _path, conn = indexed_db
     values = (
-        (1, "2026-10-17T08:00:00.1"),
+        (1, "2026-10-17T08:00:00.100000"),
         (9, "2026-10-17T08:00:00.100000"),
-        (3, "2026-10-17T08:00:00.10"),
-        (8, "2026-10-17T08:00:00"),
+        (3, "2026-10-17T08:00:00.090000"),
+        (8, "2026-10-17T08:00:00.000000"),
         (4, "2026-10-17T08:00:00.000000"),
-        (6, "2026-10-17T08:00:00.09"),
-        (2, "2026-10-17T08:00:01"),
+        (6, "2026-10-18T08:00:00.090000"),
+        (2, "2026-10-18T08:00:01.000000"),
         (7, None),
         (5, None),
     )
     recorded = []
     for number, time in values:
-        accepted = time if time is not None else "2026-10-17T08:00:02"
+        accepted = time if time is not None else "2026-10-17T08:00:02.000000"
         ref = _run(conn, number, accepted, time=time)
-        recorded.append((ref, accepted if field == "accepted_at" else time))
+        state = "complete" if time is not None else "queued"
+        recorded.append((ref, state, accepted, accepted if field == "accepted_at" else time))
     conn.commit()
-    present = sorted(
-        (
-            (ref, datetime.strptime(time, "%Y-%m-%dT%H:%M:%S.%f" if "." in time else "%Y-%m-%dT%H:%M:%S"))
-            for ref, time in recorded
-            if time is not None
-        ),
-        key=lambda row: (row[1], row[0]),
-        reverse=order == "desc",
-    )
-    absent = sorted((ref for ref, time in recorded if time is None), reverse=order == "desc")
-    expected = [ref for ref, _time in present] + absent
 
-    statements = []
-    conn.set_trace_callback(statements.append)
-    repo, actual = WorkbenchRunHistoryQueryRepository(conn), []
+    repo = WorkbenchRunHistoryQueryRepository(conn)
+    for state_filter in ("all", "complete"):
+        for date_filter in (False, True):
+            filtered = [
+                (ref, sort_val)
+                for ref, state, accepted, sort_val in recorded
+                if (state_filter == "all" or state == state_filter)
+                and (not date_filter or ("2026-10-17T00:00:00.000000" <= accepted <= "2026-10-17T23:59:59.999999"))
+            ]
+            present = sorted(
+                ((ref, datetime.strptime(val, "%Y-%m-%dT%H:%M:%S.%f")) for ref, val in filtered if val is not None),
+                key=lambda row: (row[1], row[0]),
+                reverse=order == "desc",
+            )
+            absent = sorted((ref for ref, val in filtered if val is None), reverse=order == "desc")
+            expected = [ref for ref, _time in present] + absent
+
+            statements = []
+            conn.set_trace_callback(statements.append)
+            actual = []
+            try:
+                scope_kwargs = {
+                    "state": state_filter,
+                    "sort": field,
+                    "order": order,
+                    "size": 3,
+                    **({"accepted_from": "2026-10-17", "accepted_to": "2026-10-17"} if date_filter else {}),
+                }
+                for page in range(1, 4):
+                    rows = repo.list_jobs(RunHistoryScope(page=page, **scope_kwargs))
+                    actual.extend(row["run_ref"] for row in rows)
+            finally:
+                conn.set_trace_callback(None)
+            assert actual == expected
+
+            query = next(sql for sql in statements if "FROM WorkbenchRunJobs j" in sql and "LEFT JOIN" in sql)
+            plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + query)]
+            expected_index = (
+                "idx_wb_run_state" if field == "accepted_at" and state_filter != "all" else "idx_wb_run_" + field[:-3]
+            )
+            assert any(expected_index in detail for detail in plan), (state_filter, date_filter, plan)
+            assert not any("TEMP B-TREE" in detail for detail in plan), (state_filter, date_filter, plan)
+
+    WorkbenchRunRepository(conn).claim(f"{5:048x}", f"{105:048x}", "2026-10-17T08:00:03.000000")
+    conn.commit()
+    active_sqls = []
+    conn.set_trace_callback(active_sqls.append)
     try:
-        for page in range(1, 4):
-            rows = repo.list_jobs(RunHistoryScope(sort=field, order=order, page=page, size=3))
-            actual.extend(row["run_ref"] for row in rows)
+        active = repo.active_jobs()
     finally:
         conn.set_trace_callback(None)
-    assert actual == expected
-
-    query = next(sql for sql in statements if "FROM (SELECT j.run_ref" in sql)
-    plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + query)]
-    expected_index = "idx_wb_run_" + field[:-3] + "_sort"
-    subquery = next(index for index, detail in enumerate(plan) if "SCAN SUBQUERY" in detail or "SCAN j" == detail)
-    assert any(expected_index in detail for detail in plan[:subquery]), plan
-    assert not any("TEMP B-TREE" in detail for detail in plan[:subquery]), plan
+    assert [(row["run_ref"], row["state"]) for row in active] == [
+        (f"{7:048x}", "queued"),
+        (f"{5:048x}", "running"),
+    ]
+    active_plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + active_sqls[0])]
+    assert any("idx_wb_run_state" in detail for detail in active_plan), active_plan
+    assert not any("TEMP B-TREE" in detail for detail in active_plan), active_plan
 
 
 def _operations(conn):
@@ -196,7 +218,7 @@ def test_declared_efficiency_indexes_contract_and_archive_projection(indexed_db)
     ref = _run(
         conn,
         1,
-        "2026-10-17T08:00:00",
+        "2026-10-17T08:00:00.000000",
         time="2026-10-17T08:01:00.100000",
         revisions_json=revisions_text,
         conditions_archive_json=scoped_text,
@@ -214,7 +236,14 @@ def test_declared_efficiency_indexes_contract_and_archive_projection(indexed_db)
     structure = SchemaStructure(conn)
     assert schema_contract_issues(structure) == []
     indexes = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
-    assert set(ADDED) <= indexes
+    assert {
+        "idx_material_stage_operation",
+        "idx_wb_run_accepted",
+        "idx_wb_run_state",
+        "idx_wb_run_started",
+        "idx_wb_run_finished",
+        "idx_wb_command_receipts_committed",
+    } <= indexes
     assert "idx_wb_lineage_operation_id_text" not in indexes
     assert {"idx_part_operations_ext_group", "idx_part_operations_part_status"} <= indexes
     assert {"idx_batches_part_no", "idx_external_groups_supplier", "idx_batch_quantity_splits_source"} <= indexes
@@ -236,15 +265,19 @@ def test_declared_efficiency_indexes_contract_and_archive_projection(indexed_db)
         "idx_wb_exec_reports_active_operator",
     } <= indexes
     assert {
+        "idx_wb_run_accepted_sort",
+        "idx_wb_run_started_sort",
+        "idx_wb_run_finished_sort",
+        "idx_external_groups_part",
+        "idx_schedule_op",
+        "idx_wb_execution_revisions_request",
         "idx_wb_command_action_context_time",
         "idx_wb_history_run_ref",
-        "idx_wb_run_started",
-        "idx_wb_run_finished",
     }.isdisjoint(indexes)
 
     # MIN7：正式采用外键反查（候选/试调）分别命中新部分索引，不扫描整条 official 时间线。
+    from data.repositories.schedule_plan_query_repo import official_adoption_entry
     from data.repositories.workbench_run_candidate_repo import WorkbenchRunCandidateRepository
-    from data.repositories.workbench_trial_adoption_history import TrialAdoptionHistoryRepository
 
     cand_sqls, trial_sqls = [], []
     conn.set_trace_callback(cand_sqls.append)
@@ -257,7 +290,7 @@ def test_declared_efficiency_indexes_contract_and_archive_projection(indexed_db)
 
     conn.set_trace_callback(trial_sqls.append)
     try:
-        TrialAdoptionHistoryRepository(conn).adoption_entry("2" * 48)
+        official_adoption_entry(conn, source_kind="trial_adoption", ref_value="2" * 48)
     finally:
         conn.set_trace_callback(None)
     trial_plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + trial_sqls[0])]
@@ -318,7 +351,13 @@ def test_scoped_process_operations_use_ext_group_index(indexed_db):
 
     groups_sql = next(sql for sql in statements if "FROM ExternalGroups eg" in sql)
     groups_plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + groups_sql)]
-    assert any("idx_external_groups_part" in detail for detail in groups_plan), groups_plan
+    assert any(
+        "SEARCH" in detail and "sqlite_autoindex_ExternalGroups_" in detail and "(part_no=?)" in detail
+        for detail in groups_plan
+    ), groups_plan
+    assert not any(
+        detail.startswith("SCAN ExternalGroups") or detail.startswith("SCAN eg ") for detail in groups_plan
+    ), groups_plan
 
     ext_plan = [
         row[3] for row in conn.execute("EXPLAIN QUERY PLAN SELECT id FROM PartOperations WHERE ext_group_id = 'G1'")
@@ -327,27 +366,57 @@ def test_scoped_process_operations_use_ext_group_index(indexed_db):
     assert not any(detail.startswith("SCAN PartOperations") for detail in ext_plan), ext_plan
 
 
-@pytest.mark.parametrize(
-    ("status", "index"),
-    [
-        ("awaiting", "idx_wb_outsourcing_receipts_awaiting"),
-        ("overdue", "idx_wb_outsourcing_receipts_awaiting"),
-        ("returned", "idx_wb_outsourcing_receipts_returned"),
-    ],
-)
-def test_outsourcing_return_pages_count_through_the_partial_confirmed_state_index(indexed_db, status, index):
+def test_outsourcing_return_pages_count_through_the_partial_confirmed_state_index(outsourcing_case):
     """外协分页按确认状态判定是否已整单回厂：待回与逾期命中“还没整单回厂”部分索引，已回厂命中“整单回厂”部分索引。"""
     from data.repositories.workbench_outsourcing_repo import WorkbenchOutsourcingRepository
 
-    _path, conn = indexed_db
-    statements = []
-    conn.set_trace_callback(statements.append)
-    try:
-        assert WorkbenchOutsourcingRepository(conn).receipt_page(
-            batch_ref=None, status=status, as_of_text="2026-09-10T12:00:00", number=1, size=10
-        ) == ([], 0)
-    finally:
-        conn.set_trace_callback(None)
-    count_sql = next(sql for sql in statements if "COUNT(*)" in sql)
-    plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + count_sql)]
-    assert any(index in detail for detail in plan), plan
+    case = outsourcing_case
+    batch_ref = case.entity_ref("batch", "XB1")
+    supplier_ref = case.entity_ref("supplier", "XS1")
+
+    def _register(op_code: str, planned: str) -> str:
+        payload = case.payload(
+            target={
+                "kind": "single",
+                "batch_ref": batch_ref,
+                "supplier_ref": supplier_ref,
+                "operation_refs": [case.operation_ref(op_code)],
+            },
+            planned=planned,
+        )
+        return case.confirm(case.preview(payload))["data"]["outsourcing_ref"]
+
+    overdue_ref = _register("XO1", "2026-09-09T12:00:00")
+    pending_ref = _register("XO2", "2026-09-12T12:00:00")
+    returned_ref = _register("XO3", "2026-09-09T12:00:00")
+    case.confirm(
+        case.preview(
+            {
+                "outsourcing_ref": returned_ref,
+                "arrival_quantity": 10,
+                "arrival_at": "2026-09-09T15:00:00",
+                "sync_production_report": False,
+                "declared_operator": "收货员",
+            }
+        )
+    )
+
+    repo = WorkbenchOutsourcingRepository(case.conn)
+    for status, index, expected_refs in (
+        ("awaiting", "idx_wb_outsourcing_receipts_awaiting", {overdue_ref, pending_ref}),
+        ("overdue", "idx_wb_outsourcing_receipts_awaiting", {overdue_ref}),
+        ("returned", "idx_wb_outsourcing_receipts_returned", {returned_ref}),
+    ):
+        statements = []
+        case.conn.set_trace_callback(statements.append)
+        try:
+            items, total = repo.receipt_page(
+                batch_ref=None, status=status, as_of_text="2026-09-10T12:00:00", number=1, size=10
+            )
+        finally:
+            case.conn.set_trace_callback(None)
+        assert total == len(expected_refs)
+        assert {header["outsourcing_ref"] for header, _latest in items} == expected_refs
+        count_sql = next(sql for sql in statements if "COUNT(*)" in sql)
+        plan = [row[3] for row in case.conn.execute("EXPLAIN QUERY PLAN " + count_sql)]
+        assert any(index in detail for detail in plan), plan

@@ -26,8 +26,8 @@ from .resource_action_context import (
     import_issues_response,
     issue_preview,
     json_body,
-    prune_import_preview,
     read_endpoint,
+    retained_import_preview,
     scope_input,
 )
 from .resource_file_exports import resource_export, resource_export_preview, resource_template
@@ -90,11 +90,13 @@ def resource_import_preview(kind):
 
 
 @read_endpoint
-def resource_import_prune(kind):
+def resource_import_retained(kind):
     action_kind(kind)
     as_of = current_snapshot_time()
     service = WorkbenchResourceFileService(g.db, kind, current_app.logger)
-    return _import_response(kind, prune_import_preview(PREVIEW_SCOPE, kind + ".import", service.preview_source), as_of)
+    return _import_response(
+        kind, retained_import_preview(PREVIEW_SCOPE, kind + ".import", service.preview_source), as_of
+    )
 
 
 @read_endpoint
@@ -139,7 +141,7 @@ def register_resource_action_routes(bp):
     base = "/api/workbench/v1"
     bp.add_url_rule(base + "/entities/<kind>/bulk-preview", view_func=resource_bulk_preview, methods=["POST"])
     bp.add_url_rule(base + "/imports/<kind>/preview", view_func=resource_import_preview, methods=["POST"])
-    bp.add_url_rule(base + "/imports/<kind>/preview-prune", view_func=resource_import_prune, methods=["POST"])
+    bp.add_url_rule(base + "/imports/<kind>/preview-retained", view_func=resource_import_retained, methods=["POST"])
     bp.add_url_rule(base + "/imports/<kind>/import-errors", view_func=resource_import_issues, methods=["GET"])
     for path, action in (("/entities/<kind>/bulk-confirm", "bulk_delete"), ("/imports/<kind>/confirm", "import")):
         bp.add_url_rule(

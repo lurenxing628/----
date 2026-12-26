@@ -82,7 +82,15 @@ function useCommands(onReceipt, currentTargetKey) {
 
   async function replay() {
     if (running.current || refreshLock.isRefreshing() || !intentKey.isUnconfirmed()) return false;
-    return dispatch(intentKey.frozen());
+    return intentKey.runReplay(dispatch, (err, entry) => {
+      if (live.current) {
+        const { intent, originKey } = entry.payload;
+        if (intent.action === 'create' || activeKey.current === originKey) {
+          setFailure(commandFailure(err, entry.writeToken, false));
+        }
+      }
+      return false;
+    });
   }
 
   const unconfirmed = intentKey.unconfirmed;
@@ -94,6 +102,7 @@ function useCommands(onReceipt, currentTargetKey) {
     ledger,
     unconfirmed,
     isUnconfirmed: intentKey.isUnconfirmed,
+    replayExpired: intentKey.replayExpired,
     frozen: intentKey.frozen,
     runRefresh: refreshLock.runRefresh,
     execute,

@@ -208,6 +208,13 @@ class ProcessFactScope:
                 self.raw = self.closure_facts(self.targets)
         return self.raw
 
+    def hours_op_type_names(self, facts: ProcessRawFacts) -> Dict[str, str]:
+        """Batch-read current effective op-type names for active bound operations in ``facts``."""
+        op_type_ids = {
+            row["op_type_id"] for row in facts.operations if row["status"] == "active" and row["op_type_id"] is not None
+        }
+        return self.repo.op_type_names_by_ids(op_type_ids)
+
     def closure_facts(self, codes) -> ProcessRawFacts:
         """The template rows of the closure of the part ``codes``, read now under this snapshot with bounded queries:
         a whole-catalog scope reads just the parts a selection names this way."""

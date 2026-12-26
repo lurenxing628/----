@@ -55,7 +55,7 @@ func admitOccupancy(req *wire.ProjectRequest) (occInput, wire.AdmissionRejection
 		if s.IsOperator {
 			count = req.OperatorCount
 		}
-		if int(s.SourceIdx) >= len(in.sources) || s.ResourceIdx >= count || (s.SegmentsMultiOnly && !s.NeedSegments) ||
+		if int(s.SourceIdx) >= len(in.sources) || s.ResourceIdx >= count ||
 			(i > 0 && compareSubject(in.subjects[i-1], s) >= 0) {
 			return occInput{}, wire.AdmissionRejection{Code: wire.RejectInvalidOccSubject, SubjectIdx: uint32(i)}, false
 		}
@@ -142,7 +142,7 @@ func runOccupancy(in occInput, cal calendar.Calendar, projections *frameProjecti
 		fact := wire.OccSubjectRow{}
 		if subject.NeedSegments {
 			before := len(resp.OccSegments)
-			fact.SegmentsTruncated = m.appendSegments(subject.SegmentsMultiOnly, resp)
+			m.appendSegments(resp)
 			fact.SegmentCount = uint32(len(resp.OccSegments) - before)
 		}
 		if subject.NeedConflictSegments {

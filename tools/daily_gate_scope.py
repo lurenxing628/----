@@ -172,7 +172,6 @@ _WORKBENCH_SUBDOMAIN_RULES: Tuple[_SubdomainRule, ...] = (
             "core/services/workbench/history/**/*.py",
             "core/services/workbench/history_entries/**/*.py",
             "core/services/workbench/calibration/**/*.py",
-            "core/services/workbench/decision_file_export.py",
             "web/routes/workbench/run_*.py",
             "web/routes/workbench/plan_reads.py",
             "web/routes/workbench/decision_history.py",

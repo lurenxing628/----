@@ -7,7 +7,6 @@ import sqlite3
 import sys
 import threading
 import time
-from collections import Counter
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -49,7 +48,6 @@ from core.services.workbench.run.preflight_facts import LivePreflightFacts
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from core.shared.local_datetime import us_to_iso
 from data.repositories import schedule_repo
-from tests._support.runtime_config_defaults import default_snapshot_values
 from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests._support.sqlite_connection import open_test_connection
 from tests.workbench.wb_catalog_support import (
@@ -135,8 +133,6 @@ def _seed_standard_run_db(conn, *, machine_name="Lathe", operator_name="Operator
     conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('O1',?)", (operator_name,))
     conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O1','M1')")
     conn.execute("INSERT INTO Parts(part_no,part_name) VALUES ('P1',?)", (part_name,))
-    for k, v in default_snapshot_values().items():
-        conn.execute("INSERT OR REPLACE INTO ScheduleConfig(config_key,config_value) VALUES (?,?)", (k, str(v)))
 
 
 class RunCase(LedgerCase):
@@ -206,11 +202,6 @@ class RunCase(LedgerCase):
             loaded = materialize_closure(facts, closeout)
         return run_execution_projections(run_input.dates.start, project_loaded_fact_map(loaded), facts=facts)
 
-    def config(self, **values):
-        for k, v in values.items():
-            self.conn.execute("UPDATE ScheduleConfig SET config_value=? WHERE config_key=?", (str(v), k))
-        self.conn.commit()
-
 
 def run_job_service(conn, enabled=True, *, clock=lambda: RUN_NOW):
     return WorkbenchRunService(
@@ -249,7 +240,7 @@ def run_case(schema_conn):
     case = RunCase(schema_conn)
     case.batch("B1")
     case.op_id = case.operation()
-    case.config(algo_mode="greedy", search_depth_tier="deep", freeze_window_enabled="no")
+    schema_conn.commit()
     yield case
 
 
@@ -270,7 +261,7 @@ def _make_disk_job_case(
     case.path = path
     case.batch("B1")
     case.op_id = case.operation()
-    case.config(algo_mode="greedy", search_depth_tier="deep", freeze_window_enabled="no")
+    conn.commit()
     case.app = make_isolated_app(app_name, WORKBENCH_SYSTEM_JOURNAL_DIR=system_journal_directory(str(path)))
     case.app.extensions["aps.ensure_request_db"] = lambda: g.db
     return case, conn
@@ -391,8 +382,8 @@ def compute_two_objectives(case, *extra_codes):
     for code, kind, due in (("B2", "T2", "2026-09-09"), ("B3", "T1", "2026-09-10"), ("B4", "T2", "2026-09-10")):
         case.batch(code, quantity=1, due_date=due)
         case.operation(code, unit_us=3 * HOUR_US, op_type_id=kind, op_type_name=kind)
-    case.config(algo_mode="improve", search_depth_tier="fast")
-    run_ref, refs = compute(case, case.settings("B1", "B2", "B3", "B4", *extra_codes))
+    case.conn.commit()
+    run_ref, refs = compute(case, case.settings("B1", "B2", "B3", "B4", *extra_codes, search_depth_tier="fast"))
     assert len(refs) == 2
     return run_ref, refs
 
@@ -443,27 +434,6 @@ def candidate_adopt_preview(case, ref, *, clock=None):
     return data["write_context"]["write_token"]
 
 
-def _appended_source_rows(before, after, table):
-    prev = {r[0]: r for r in before[table]}
-    curr = {r[0]: r for r in after[table]}
-    assert len(prev) == len(before[table]) and len(curr) == len(after[table]), table
-    assert all(curr.get(k) == r for k, r in prev.items()), table
-    assert len({r[1] for r in after[table]}) == len(after[table]), table
-    return [r for k, r in curr.items() if k not in prev]
-
-
-def assert_dashboard_task_appends(before, after):
-    tasks = _appended_source_rows(before, after, "Schedule")
-    items = _appended_source_rows(before, after, "WorkbenchDashboardItems")
-    expected = Counter(
-        (("str", cat), ("NoneType", None), r[3], ("NoneType", None)) for r in tasks for cat in ("actual", "downtime")
-    )
-    assert Counter(tuple(r[2:]) for r in items) == expected
-    for r in items:
-        k, v = r[1]
-        assert k == "str" and isinstance(v, str) and len(v) == 48 and set(v) <= set("0123456789abcdef")
-
-
 def assert_retained(before, after):
     append_only = {
         "Schedule",
@@ -473,7 +443,6 @@ def assert_retained(before, after):
         "ScheduleFrozenSegments",
         "ScheduleVersionRelations",
         "ScheduleCriticalChain",
-        "ScheduleVersionSeq",
         "OperationLogs",
         "WorkbenchCommandReceipts",
         "WorkbenchHistoryEntries",
@@ -481,9 +450,7 @@ def assert_retained(before, after):
     }
     assert set(before) == set(after)
     for name, rows in before.items():
-        if name == "WorkbenchDashboardItems":
-            assert_dashboard_task_appends(before, after)
-        elif name in append_only:
+        if name in append_only:
             curr = {r[0]: r for r in after[name]}
             assert all(curr.get(r[0]) == r for r in rows), name
         elif name not in {"sqlite_sequence", "WorkbenchSourceRevisions"}:
@@ -606,7 +573,6 @@ def paused_compute(monkeypatch):
 def preflight_seed(conn, count=1):
     seed_resources(conn, relations=True)
     conn.execute("UPDATE Machines SET status='active'")
-    conn.execute("UPDATE Suppliers SET status='active'")
     for i in range(count):
         code = f"PF-{i:04d}"
         insert_row(conn, "Batches", dict(batch_id=code, part_no="P1", quantity=3, ready_status="yes"))

@@ -1,4 +1,4 @@
-"""Report download payload and size-based export decision."""
+"""Report download payload."""
 
 from __future__ import annotations
 
@@ -11,10 +11,4 @@ class ReportExport:
     filename: str
     content_type: str
     data: BinaryIO
-    estimated_rows: int
-
-
-@dataclass(frozen=True)
-class ReportExportDecision:
-    mode: str
     estimated_rows: int

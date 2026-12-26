@@ -40,17 +40,29 @@ def prepare_analysis_section_narrow(
     )
 
 
-def _load_material_page(conn, page_batches: Sequence[Mapping[str, Any]], as_of) -> Dict[str, Any]:
-    if not page_batches:
-        return {"BatchMaterials": [], "day_arrival_totals": {}, "Materials": []}
+def _load_material_page(
+    conn,
+    *,
+    plan_version: Optional[int],
+    pending_total: int,
+    size: int,
+    offset: int,
+    as_of,
+) -> Dict[str, Any]:
+    if offset >= pending_total:
+        return {"pending_batches": [], "BatchMaterials": [], "day_arrival_totals": {}, "Materials": []}
     day = as_of.date().isoformat()
     repo = DashboardSourceRepository(conn)
     with query_only(conn):
+        page_batches = repo.page_pending_batches(plan_version, limit=size, offset=offset)
+        if not page_batches:
+            return {"pending_batches": [], "BatchMaterials": [], "day_arrival_totals": {}, "Materials": []}
         req_rows = repo.rows_in("BatchMaterials", "batch_id", [row["batch_id"] for row in page_batches])
         reviewed_ids = [row["id"] for row in req_rows if row_reviewed(row)]
         day_arrival_totals = repo.reviewed_arrival_totals(reviewed_ids, day)
         mat_rows = repo.rows_in("Materials", "material_id", [row["material_id"] for row in req_rows])
     return {
+        "pending_batches": page_batches,
         "BatchMaterials": req_rows,
         "day_arrival_totals": day_arrival_totals,
         "Materials": mat_rows,
@@ -91,10 +103,15 @@ def load_analysis_section_narrow(
     """Read only the requested page's narrow facts for material / downtime / actual / resource_days under a caller snapshot."""
     low, high = (query.number - 1) * query.size, query.number * query.size
     if query.section == "material":
-        pending_batches = (
-            source.pending_batches if isinstance(source, DashboardPlanChassis) else source.pending_batches()
+        plan_version = source.plan["version"] if source.plan is not None else None
+        return _load_material_page(
+            conn,
+            plan_version=plan_version,
+            pending_total=source.pending_batch_count,
+            size=query.size,
+            offset=low,
+            as_of=as_of,
         )
-        return _load_material_page(conn, pending_batches[low:high], as_of)
     if query.section == "downtime":
         return _load_downtime_page(
             conn,

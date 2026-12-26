@@ -7,19 +7,21 @@ import { useWriteBasis } from './shared/session/write-basis.js';
 import { usePublishedPreview } from './shared/session/preview-session.js';
 import { useWriteSettlement } from './shared/session/write-settlement.js';
 import { isEntityNotFound, useSubjectLifecycle } from './shared/session/subject-lifecycle.js';
-import { Button, Modal, ErrorBox, Icon, Pager, Field } from './ResourceControls.jsx';
+import { Button, Modal, ErrorBox, Icon, Pager, Field, useFormErrorReveal } from './ResourceControls.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchPageContext from './WorkbenchPageContext.jsx';
 import WorkbenchNavigation from './WorkbenchNavigation.js';
 import BatchDetail from './BatchDetail.jsx';
 import BatchTable from './BatchTable.jsx';
 import BatchForms from './BatchForms.jsx';
+import { readSplitQuantity } from './BatchPreviewBodies.jsx';
 import BatchOperationEditor from './BatchOperationEditor.jsx';
 import BatchMaterialEditor from './BatchMaterialEditor.jsx';
 import BatchFiles from './BatchFiles.jsx';
 import BatchWithdrawDialog from './BatchWithdrawDialog.jsx';
 import { SavedNotice, savedNotice } from './ResourceForms.jsx';
 import { failure, object, ref48 } from './shared/contract/kit.js';
+import { findBadNativeInputs } from './shared/dom/native-input-validity.js';
 
 const defaults = { query: '', page: 1, size: 20, sort: 'business_code', direction: 'asc', column_filters: {} };
 const emptyBulk = { priority: '', due_date: '', remark: '' };
@@ -191,12 +193,32 @@ function BatchWorkspace({ initialContext, onNav }) {
     [pinning, setPinning] = React.useState(false);
   const pinKey = S.useIntentKey('batch-pin'),
     pinRunning = React.useRef(false);
+  const pendingPin = pinKey.unconfirmed ? pinKey.frozen() : null;
+  const pendingPinExpired = pinKey.replayExpired();
   const busy = previewSession.loading || selecting || pinning;
   WorkbenchGuards.useDirtyGuard({
     dirty: pinning || pinKey.unconfirmed,
-    message: '上次批次钉死操作尚未收到结果，离开前请先点「重试并核对结果」或放弃本次重试。',
+    message: pendingPinExpired
+      ? '上次批次钉死操作尚未确认且已超过 24 小时，离开前请先刷新核对或放弃本次未确认操作。'
+      : '上次批次钉死操作尚未收到结果，离开前请先点「重试并核对结果」或放弃本次重试。',
   });
   const [bulk, setBulk] = React.useState(emptyBulk);
+  const pageRef = React.useRef(null),
+    pageErrorRef = React.useRef(null),
+    bulkFormRef = React.useRef(null),
+    bulkErrorRef = React.useRef(null);
+  useFormErrorReveal({
+    error,
+    scopeRef: bulkFormRef,
+    feedbackRef: bulkErrorRef,
+    active: Boolean(dialog && dialog.type === 'bulk'),
+  });
+  useFormErrorReveal({
+    error,
+    scopeRef: pageRef,
+    feedbackRef: pageErrorRef,
+    active: !dialog,
+  });
   // 工序更新草稿（syncDraft）与最近一次已提交并收到响应的输入（submittedSync）统一由宿主持有：
   // 仅在当前预检请求的 onCommit 发布回包并剪枝失效键，未剪枝时保留原引用以保证 syncDraft === submittedSync。
   const [syncDraft, setSyncDraft] = React.useState(EMPTY_SYNC_DRAFT);
@@ -445,6 +467,17 @@ function BatchWorkspace({ initialContext, onNav }) {
       setDialog({ type: 'preview', kind: action, preview: value, ticket }),
     );
   }
+  function previewSplit(text) {
+    if (command.busy || busy) return;
+    const read = readSplitQuantity(text);
+    if (read.invalid !== null) {
+      setError(read.invalid);
+      return;
+    }
+    return startPreview('split', { quantity: read.quantity }, (value, ticket) =>
+      setDialog({ type: 'preview', kind: 'split', preview: value, ticket }),
+    );
+  }
   // 撤出窗按打开批次的详情写票提交。这张票已被判过期（或详情读取失败）时，先走详情票的同一条重读（refreshDetail：重读并把整份详情
   // 发布给详情写入依据）再开窗，窗里就是新版本与新的撤出资格；票还能用就直接开窗。重读以 null 交接，不算发布预检。
   function openWithdraw() {
@@ -572,7 +605,7 @@ function BatchWorkspace({ initialContext, onNav }) {
   }
   async function replayPin() {
     if (pinRunning.current || pinning || !pinKey.isUnconfirmed()) return;
-    await executePin(pinKey.frozen());
+    await pinKey.runReplay(executePin, (problem) => setError(problem));
   }
   function abandonPin() {
     if (pinRunning.current || pinning) return;
@@ -582,22 +615,44 @@ function BatchWorkspace({ initialContext, onNav }) {
     if (live.current.opened !== null) detail.reload();
   }
   const visibleNotice = notice && noticeApplies(notice, opened) ? notice : null;
-  const pendingPin = pinKey.unconfirmed ? pinKey.frozen() : null;
   const columnFilterCount = Object.keys(scope.column_filters).length;
   return (
-    <div className="plana batch-workspace" data-batch-workspace>
-      <ErrorBox error={initial.error || error} />
+    <div className="plana batch-workspace" data-batch-workspace ref={pageRef}>
+      <ErrorBox ref={pageErrorRef} error={initial.error || error} />
       {pendingPin && !pinning && (
         <div className="field-note" role="status" data-batch-pin-pending>
           <span>
-            上次「{pendingPin.meta.code} {pendingPin.meta.pinned ? '钉死' : '解除钉死'}
-            」操作尚未收到结果，请点「重试并核对结果」（不会重复执行）。
+            {pendingPinExpired
+              ? '上次「' +
+                pendingPin.meta.code +
+                ' ' +
+                (pendingPin.meta.pinned ? '钉死' : '解除钉死') +
+                '」已超过 24 小时，不能直接重发，请先刷新页面核对最新结果或放弃本次未确认操作。'
+              : '上次「' +
+                pendingPin.meta.code +
+                ' ' +
+                (pendingPin.meta.pinned ? '钉死' : '解除钉死') +
+                '」操作尚未收到结果，请点「重试并核对结果」（不会重复执行）。'}
           </span>
-          <Button icon="refresh-cw" className="btn primary" data-batch-pin-replay onClick={replayPin}>
-            重试并核对结果
-          </Button>
+          {pendingPinExpired ? (
+            <Button
+              icon="refresh-cw"
+              className="btn primary"
+              data-batch-pin-refresh
+              onClick={() => {
+                rereadList();
+                if (live.current.opened !== null) detail.reload();
+              }}
+            >
+              刷新核对最新结果
+            </Button>
+          ) : (
+            <Button icon="refresh-cw" className="btn primary" data-batch-pin-replay onClick={replayPin}>
+              重试并核对结果
+            </Button>
+          )}
           <Button icon="x" data-batch-pin-abandon onClick={abandonPin}>
-            放弃本次重试
+            {pendingPinExpired ? '放弃本次未确认操作' : '放弃本次重试'}
           </Button>
         </div>
       )}
@@ -853,7 +908,7 @@ function BatchWorkspace({ initialContext, onNav }) {
           submittedSync={submittedSync}
           subjectRetired={batch.retired}
           command={command}
-          onRepreview={(input) => (dialog.kind === 'sync' ? previewSync(input) : preview(dialog.kind, input))}
+          onRepreview={(input) => (dialog.kind === 'sync' ? previewSync(input) : previewSplit(input))}
           onEdit={editSplit}
           onClose={close}
           settlement={settlement}
@@ -935,25 +990,33 @@ function BatchWorkspace({ initialContext, onNav }) {
               <Button
                 icon="check"
                 disabled={busy}
-                onClick={() =>
+                onClick={() => {
+                  const badInput = findBadNativeInputs(bulkFormRef.current);
+                  if (badInput) {
+                    setError(badInput);
+                    return;
+                  }
                   preview('bulk', {
                     action: 'update',
                     refs: selected,
                     patch: Object.fromEntries(Object.entries(bulk).filter(([, value]) => value !== '')),
-                  })
-                }
+                  });
+                }}
               >
                 预览变更
               </Button>
             </>
           }
         >
-          <div className="modal-b form batch-fields">
+          <div className="modal-b form batch-fields" ref={bulkFormRef}>
             <Field label="批量优先级">
               <select
                 value={bulk.priority}
                 disabled={busy}
-                onChange={(event) => setBulk({ ...bulk, priority: event.target.value })}
+                onChange={(event) => {
+                  setBulk({ ...bulk, priority: event.target.value });
+                  setError(null);
+                }}
               >
                 <option value="">不修改</option>
                 {B.priority.map(([key, label]) => (
@@ -963,22 +1026,28 @@ function BatchWorkspace({ initialContext, onNav }) {
                 ))}
               </select>
             </Field>
-            <Field label="批量交期">
+            <Field label="批量交期" path="due_date" error={error}>
               <input
                 type="date"
                 value={bulk.due_date}
                 disabled={busy}
-                onChange={(event) => setBulk({ ...bulk, due_date: event.target.value })}
+                onChange={(event) => {
+                  setBulk({ ...bulk, due_date: event.target.value });
+                  setError(null);
+                }}
               />
             </Field>
             <Field label="批量备注">
               <input
                 value={bulk.remark}
                 disabled={busy}
-                onChange={(event) => setBulk({ ...bulk, remark: event.target.value })}
+                onChange={(event) => {
+                  setBulk({ ...bulk, remark: event.target.value });
+                  setError(null);
+                }}
               />
             </Field>
-            <ErrorBox error={error} />
+            <ErrorBox ref={bulkErrorRef} error={error} excludePaths={['due_date']} />
           </div>
         </Modal>
       )}

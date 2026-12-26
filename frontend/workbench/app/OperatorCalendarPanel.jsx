@@ -1,36 +1,36 @@
-import React from './shared/runtime/react.js';
-import C from './resource-contract.js';
-import { sameWorkdaySchedule, zeroHoursNote } from './CalendarContract.js';
+import { isZeroSchedulableWorkday, sameWorkdaySchedule, zeroHoursNote } from './CalendarContract.js';
 import O from './OperatorCalendarContract.js';
-import { useQuery } from './shared/session/query.js';
-import { usePublishedPreview } from './shared/session/preview-session.js';
-import { useSubjectLifecycle, isEntityNotFound } from './shared/session/subject-lifecycle.js';
-import { useWriteBasis } from './shared/session/write-basis.js';
-import { useWriteSettlement } from './shared/session/write-settlement.js';
-import { SavedResult } from './shared/ui/SavedResult.jsx';
-import APSResourceAPI from './resource-api.js';
 import {
   Button,
   CommandAction,
+  EmptyState,
   ErrorBox,
+  Field,
   Issues,
   Modal,
-  Field,
-  EmptyState,
   Pager,
-  focusFirstInvalid,
+  useFormErrorReveal,
 } from './ResourceControls.jsx';
-import WorkPeriodFields from './WorkPeriodFields.jsx';
-import WorkbenchGuards from './WorkbenchGuards.js';
-import WorkbenchTerms from './WorkbenchTerms.js';
+import APSResourceAPI from './resource-api.js';
+import C from './resource-contract.js';
 import {
   failure,
   monthRange,
-  thisMonth,
-  sameTrimText,
   reconcileDraft,
   reconcileNotice,
+  sameTrimText,
+  thisMonth,
 } from './shared/contract/kit.js';
+import React from './shared/runtime/react.js';
+import { usePublishedPreview } from './shared/session/preview-session.js';
+import { useQuery } from './shared/session/query.js';
+import { isEntityNotFound, useSubjectLifecycle } from './shared/session/subject-lifecycle.js';
+import { useWriteBasis } from './shared/session/write-basis.js';
+import { useWriteSettlement } from './shared/session/write-settlement.js';
+import { SavedResult } from './shared/ui/SavedResult.jsx';
+import WorkbenchGuards from './WorkbenchGuards.js';
+import WorkbenchTerms from './WorkbenchTerms.js';
+import WorkPeriodFields from './WorkPeriodFields.jsx';
 
 function sameOperatorDraft(a, b) {
   if (a === b) return true;
@@ -67,8 +67,8 @@ const dayFieldPaths = (draft) =>
 // 休息时工作时段、效率、两项许可都不显示（休息不保存效率），切回上班再出现。
 function DayFields({ label, draft, setDraft, disabled, error, noteDisabled = false }) {
   const rest = draft.type === 'rest';
-  // 上班但工作时段全部移除：能保存，但排产按 0 工时不排这个人，与全局日历同一句提醒。
-  const zeroHours = !rest && !draft.periods.length;
+  // 上班但没有工作时段或两类许可都不允许：能保存，但排产按 0 工时不排这个人，与全局日历同一句提醒。
+  const zeroHours = isZeroSchedulableWorkday(draft);
   return (
     <>
       <Segment
@@ -395,7 +395,7 @@ function RangeEditor({
     </div>
   );
 }
-// reloadList：宿主重读人员列表的入口；这里按每次确收的回执重读本月和宿主列表（写后读结算），窗口不关，读到后显示“已刷新”。
+// reloadList：宿主重读人员列表的入口；这里按每次确收的回执重读本月和宿主列表（写后读结算），读到后复位命令解锁继续维护并保留轻量已结算提示。
 function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback, externalRevision = 0 }) {
   const api = APSResourceAPI.forNamespace('resources');
   const ref = entity.ref;
@@ -412,10 +412,13 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
   });
   const [page, setPage] = React.useState(1);
   const [error, setError] = React.useState(null),
-    [clearing, setClearing] = React.useState(false);
+    [clearing, setClearing] = React.useState(false),
+    [settledNotice, setSettledNotice] = React.useState(null);
   const lastResult = React.useRef(null),
     lastSubmitScopeRef = React.useRef('month'),
-    bodyRef = React.useRef(null);
+    bodyRef = React.useRef(null),
+    localErrorRef = React.useRef(null),
+    feedbackRef = React.useRef(null);
   const guardId = 'operator-calendar-' + React.useId();
   // 范围设置与清除凭范围预检签的确认票；单日保存、清除凭月票。同一命令会话里，只有确认送出的正是这份范围预检的票被拒才撤下它；
   // 重检被服务端明确否决（含人员 404、带字段的 422）也撤下（规则见 preview-session.js）。
@@ -438,7 +441,32 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
   );
   const settlement = useWriteSettlement(completedReceipt, {
     read: () => Promise.all([request.reloadAndWait(), reloadList()]),
-    onSettled() {},
+    onSettled([monthResult]) {
+      const freshMonth = monthResult.data;
+      const action = command.intent.action;
+      const receipt = command.result;
+      const refreshedDay = selected ? freshMonth.days.find((day) => day.date === selected) : null;
+      if (action === 'calendar_range') {
+        rangePreviewSession.clear();
+        resetRange(month, freshMonth);
+      } else {
+        setClearing(false);
+      }
+      if (refreshedDay) {
+        setEditBase(refreshedDay);
+        setDraft({ ...O.draftOf(refreshedDay), date: refreshedDay.date });
+      }
+      const message =
+        receipt.result === 'unchanged'
+          ? '内容没有变化，已确认。已刷新，显示最新' + WorkbenchTerms.personal_calendar + '。'
+          : (action === 'calendar_delete' ? '已清除单独设置。' : '已保存。') +
+            '已刷新，显示最新' +
+            WorkbenchTerms.personal_calendar +
+            '。';
+      setSettledNotice({ message, warnings: receipt.warnings });
+      setError(null);
+      command.reset();
+    },
   });
   // 个人日历每次开窗自己读月，写入依据持有者留在窗内：单日保存与清除凭当前月读的月票，月票被判过期后要读到新的月读才恢复。
   const basis = useWriteBasis(command.ledger, request.result);
@@ -520,6 +548,7 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
     if (!(await confirmDraftTransition())) return;
     if (command.unconfirmed) command.abandon();
     else if (!command.reset()) return;
+    setSettledNotice(null);
     setError(null);
     setMode('day');
     setClearing(false);
@@ -532,6 +561,7 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
     rangePreviewSession.clear();
     if (command.unconfirmed) command.abandon();
     else if (!command.reset()) return;
+    setSettledNotice(null);
     setError(null);
     setClearing(false);
     setSelected(null);
@@ -541,6 +571,7 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
     resetRange(next, null);
   }
   function updateDraft(next) {
+    setSettledNotice(null);
     setDraft(next);
     setError(null);
     command.clearRejection();
@@ -550,6 +581,7 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
     setRangeEdit({ form, base: form });
   }
   function updateRange(form) {
+    setSettledNotice(null);
     setRangeEdit((value) => ({ ...value, form }));
     rangePreviewSession.clear();
     setError(null);
@@ -565,6 +597,7 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
     // a discarded draft's identity as well as its fields so returning from range mode cannot register it dirty again.
     // Entering range mode starts a fresh range form on this month; its setting waits for this month's successful read.
     if (mode === 'day') resetRange(month, data);
+    setSettledNotice(null);
     setMode((value) => (value === 'range' ? 'day' : 'range'));
     if (abandonDraft) {
       setSelected(null);
@@ -578,12 +611,14 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
   const missingMonth = !data ? '请先读取这个月的个人日历。' : '';
   function replayCommand() {
     if (disabled || !command.unconfirmed) return;
+    setSettledNotice(null);
     setError(null);
     rangePreviewSession.clearError();
     return command.replay();
   }
   function save() {
     if (command.unconfirmed || disabled || lifecycle.inactive || !data || !current || staleDraft || monthStale) return;
+    setSettledNotice(null);
     try {
       const fields = O.input(draft, editBase || current);
       setError(null);
@@ -607,6 +642,7 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
       monthStale
     )
       return;
+    setSettledNotice(null);
     setError(null);
     rangePreviewSession.clearError();
     lastSubmitScopeRef.current = 'month';
@@ -614,6 +650,7 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
   }
   async function previewRange() {
     if (disabled || lifecycle.inactive || rangeSettingReason) return;
+    setSettledNotice(null);
     let input;
     try {
       input = O.rangeInput(rangeEdit.form);
@@ -638,6 +675,7 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
   // 确认送的是预检回显的这次范围操作，凭这份预检签的票；写锁内按同一份操作重算逐日结果并核对。
   function confirmRange() {
     if (command.unconfirmed || disabled || lifecycle.inactive || !preview || !preview.data.counts.changed) return;
+    setSettledNotice(null);
     setError(null);
     rangePreviewSession.clearError();
     lastSubmitScopeRef.current = 'range';
@@ -653,6 +691,7 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
     } else {
       command.clearRejection();
     }
+    setSettledNotice(null);
     const previous = baseDraft || O.draftOf(baseSource),
       fresh = currentDraft;
     if (clearing) {
@@ -732,10 +771,8 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
       : '';
   const localError = error || rangePreviewSession.error;
   const shownError = localError || command.error;
-  // 本机与服务端 422 的字段错误同一条路：聚焦第一处标红的输入，草稿原样留着继续改。
-  React.useEffect(() => {
-    if (shownError) focusFirstInvalid(bodyRef.current);
-  }, [shownError]);
+  useFormErrorReveal({ error: [error, rangePreviewSession.error], scopeRef: bodyRef, feedbackRef: localErrorRef });
+  useFormErrorReveal({ error: command.error, scopeRef: bodyRef, feedbackRef });
   const activePaths =
     mode === 'range'
       ? ['start_date', 'end_date'].concat(
@@ -793,7 +830,10 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
               aria-label="刷新本月"
               busy={request.loading}
               disabled={editLocked}
-              onClick={request.reload}
+              onClick={() => {
+                setSettledNotice(null);
+                request.reload();
+              }}
             />
             <span className="tb-spacer" style={{ flex: 1 }} />
             <Button
@@ -873,6 +913,7 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
               clearReason={clearReason}
               clearing={clearing && (current.explicit || done)}
               onClearing={(value) => {
+                setSettledNotice(null);
                 setClearing(value);
                 setError(null);
                 command.clearRejection();
@@ -901,8 +942,10 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
               busy={busy}
             />
           )}
-          <ErrorBox error={localError} excludePaths={activePaths} />
-          <Feedback command={command} excludePaths={localError ? [] : activePaths} settlement={settlement} />
+          <ErrorBox ref={localErrorRef} error={localError} excludePaths={activePaths} />
+          <div ref={feedbackRef}>
+            <Feedback command={command} excludePaths={localError ? [] : activePaths} settlement={settlement} />
+          </div>
           {!done && !childOwnsReplay && command.unconfirmed && (
             <div className="wb-actions" style={{ marginTop: 12 }}>
               <CommandAction
@@ -924,7 +967,12 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
               </Button>
             </div>
           )}
-          {done && settlement.done && <p role="status">已刷新，显示最新{WorkbenchTerms.personal_calendar}。</p>}
+          {settledNotice && (
+            <>
+              <p role="status">{settledNotice.message}</p>
+              <Issues issues={settledNotice.warnings} />
+            </>
+          )}
           {done && <SavedResult settlement={settlement} subject={WorkbenchTerms.personal_calendar} />}
         </div>
       </Modal>

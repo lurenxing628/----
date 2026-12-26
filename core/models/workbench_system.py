@@ -289,23 +289,25 @@ def query_input(value: Dict[str, str], kind) -> SystemQuery:
     )
 
 
+def record_matches_query(row, query, *, normalized_text: str) -> bool:
+    if any(query[key] and query[key] != row.get(key) for key in ("type", "status", "level", "file")):
+        return False
+    day = (row.get("time") or "")[:10]
+    if (query["start"] and (not day or day < query["start"])) or (query["end"] and (not day or day > query["end"])):
+        return False
+    return (
+        not normalized_text
+        or normalized_text
+        in " ".join(
+            str(row.get(key) or "") for key in ("summary", "body", "filename", "note", "time", "file", "event_ref")
+        ).lower()
+    )
+
+
 def filter_records(rows, query):
     text = query["query"].strip().lower()
-
-    def matches(row):
-        if any(query[key] and query[key] != row.get(key) for key in ("type", "status", "level", "file")):
-            return False
-        day = (row.get("time") or "")[:10]
-        if (query["start"] and (not day or day < query["start"])) or (query["end"] and (not day or day > query["end"])):
-            return False
-        return (
-            not text
-            or text
-            in " ".join(
-                str(row.get(key) or "") for key in ("summary", "body", "filename", "note", "time", "file", "event_ref")
-            ).lower()
-        )
-
     return sorted(
-        (row for row in rows if matches(row)), key=lambda row: (row.get("time") or "", row["key"]), reverse=True
+        (row for row in rows if record_matches_query(row, query, normalized_text=text)),
+        key=lambda row: row.get("time") or "",
+        reverse=True,
     )

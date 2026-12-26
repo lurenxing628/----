@@ -292,7 +292,7 @@ function useOneStepExport() {
         issues: [],
       });
     } catch (problem) {
-      if (!isAlive() || problem.name === 'AbortError') return;
+      if (!isAlive()) return;
       current.current = null;
       setBusy(false);
       setError(problem);
@@ -338,7 +338,7 @@ function useIssueSheet({ onStale }) {
       current.current = null;
       setState({ busy: false, name: file.filename, error: null });
     } catch (problem) {
-      if (current.current !== controller || problem.name === 'AbortError') return;
+      if (current.current !== controller) return;
       current.current = null;
       setState({ busy: false, name: null, error: problem });
       if (problem.status === 409) {

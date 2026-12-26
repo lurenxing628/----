@@ -13,9 +13,16 @@ from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.execution.ledger_reader import ExecutionLedgerReadScope
 from core.shared.pagination import page_count
 
-from .facts import CalibrationFacts, project_single_template, read_single_template_row
+from .facts import (
+    DEFAULT_DETAIL_SAMPLE_PAGING,
+    CalibrationFacts,
+    DetailSamplePageRequest,
+    project_detail_samples,
+    project_sample_reports,
+    read_single_template_row,
+)
 from .method import CalibrationSuggestion, calibration_method_spec, public_sample
-from .samples import ensure_sample_reports
+from .samples import active_sample_reports, template_snapshot_text
 from .table import filter_rows
 from .template_lineage_calibration import CalibrationEvaluation
 
@@ -130,30 +137,35 @@ def export_suggestions(evaluation: CalibrationEvaluation, query: CalibrationQuer
 
 
 def suggestion_detail(detail, query: CalibrationQuery, *, as_of: datetime) -> Dict[str, Any]:
-    """One suggestion and its samples projected from ``detail``, report DTOs and correction histories included."""
-    cal, report_histories = project_single_template(detail["loaded"], as_of=as_of)
-    if not filtered_suggestions((cal.suggestion,), query):
+    """One suggestion and its bounded visible sample pages (active reports only; correction histories load on demand)."""
+    loaded = detail["loaded"]
+    if not filtered_suggestions((loaded.suggestion,), query):
         raise WorkbenchCommandRejected("entity_not_found", _NOT_IN_FILTER_MESSAGE, 404)
-    samples = [
-        public_sample(ensure_sample_reports(sample, report_histories=report_histories))
-        for sample in cal.linked_samples + cal.unbound_samples
-    ]
+    samples_by_ref, sample_revisions = project_detail_samples(loaded, as_of=as_of)
+    ordered_refs = list(loaded.selected_refs) + list(loaded.excluded_page_refs) + list(loaded.unbound_page_refs)
+    samples = [public_sample(active_sample_reports(samples_by_ref[ref])) for ref in ordered_refs]
     return {
         "scope": query.scope(),
         "method_version": METHOD_VERSION,
         "method": calibration_method_spec(),
-        "source_constraints": [item.to_dict() for item in cal.source_constraints],
+        "source_constraints": [item.to_dict() for item in loaded.source_constraints],
         "exports": {
             "formats": ["csv", "xlsx"],
         },
-        "suggestion": cal.suggestion.to_export_dict(
-            template_snapshot=cal.template_snapshot,
-            sample_revisions=cal.sample_revisions,
+        "suggestion": loaded.suggestion.to_export_dict(
+            template_snapshot=template_snapshot_text(loaded.template.operation_ref, loaded.template.revision),
+            sample_revisions=sample_revisions,
             snapshot=detail["snapshot"],
             generated_at=as_of.isoformat(timespec="seconds"),
         ),
         "samples": samples,
+        "sample_pages": loaded.sample_pages,
     }
+
+
+def sample_reports_detail(loaded_reports: Dict[str, Any]) -> Dict[str, Any]:
+    """Project one sample's effective reports and full correction histories outside any read transaction."""
+    return project_sample_reports(loaded_reports["row"], loaded_reports["ledger"])
 
 
 class WorkbenchCalibrationService(CalibrationFacts):
@@ -164,11 +176,34 @@ class WorkbenchCalibrationService(CalibrationFacts):
         suggestion_ref: str,
         *,
         bind_snapshot,
+        sample_paging: DetailSamplePageRequest = DEFAULT_DETAIL_SAMPLE_PAGING,
     ):
-        """The stored facts of one suggestion; ``suggestion_ref`` is already a validated public ref."""
+        """The stored facts of one suggestion's summary and visible sample pages; ``suggestion_ref`` is already validated."""
+        snapshot = self._bind(bind_snapshot)
+        as_of = datetime.fromisoformat(snapshot["as_of"])
+        part_identity = self._resolve_part_identity(query)
+        template = read_single_template_row(self.repo, suggestion_ref, query, part_identity=part_identity)
+        if template is None:
+            raise WorkbenchCommandRejected("entity_not_found", _NOT_IN_FILTER_MESSAGE, 404)
+        return {
+            "loaded": self.load_detail_template(ledger_scope, template, as_of=as_of, paging=sample_paging),
+            "snapshot": snapshot,
+        }
+
+    def read_sample_reports(
+        self,
+        ledger_scope: ExecutionLedgerReadScope,
+        query,
+        suggestion_ref: str,
+        sample_ref: str,
+        *,
+        bind_snapshot,
+    ):
+        """On-demand full report history load for one sample belonging to ``suggestion_ref`` under the same snapshot."""
         snapshot = self._bind(bind_snapshot)
         part_identity = self._resolve_part_identity(query)
         template = read_single_template_row(self.repo, suggestion_ref, query, part_identity=part_identity)
         if template is None:
             raise WorkbenchCommandRejected("entity_not_found", _NOT_IN_FILTER_MESSAGE, 404)
-        return {"loaded": self.load_single_template(ledger_scope, template), "snapshot": snapshot}
+        row, ledger = self.load_sample_reports(ledger_scope, template, sample_ref)
+        return {"row": row, "ledger": ledger, "snapshot": snapshot}

@@ -1,4 +1,4 @@
-"""SQLite 连接级守卫与元数据探针：query_only 开关、data_version。
+"""SQLite 连接级守卫：query_only 开关。
 
 服务层不再自己拼 PRAGMA；这里只做执行与最小规范化，不做业务裁决。
 """
@@ -27,8 +27,3 @@ def query_only(conn: sqlite3.Connection) -> Iterator[None]:
     finally:
         _QUERY_ONLY.reset(token)
         conn.execute("PRAGMA query_only=OFF")
-
-
-def data_version(conn: sqlite3.Connection) -> int:
-    """PRAGMA data_version，不吞 sqlite3.Error。"""
-    return conn.execute("PRAGMA data_version").fetchone()[0]

@@ -1,7 +1,7 @@
 """Complete production evidence, with no trial/command bookkeeping feedback loop."""
 
 from datetime import datetime
-from typing import Any, Dict, FrozenSet, Mapping, NamedTuple, Sequence, Tuple
+from typing import Any, ContextManager, Dict, FrozenSet, Mapping, NamedTuple, Sequence, Tuple
 
 from core.services.execution.ledger_reader import AdmittedExecutionProjections, project_loaded_fact_map
 from core.services.workbench.facts.calendar_inputs import CAPTURE_CALENDAR_TABLES
@@ -136,10 +136,17 @@ def materialize_trial_checks(capture: ProductionFactsCapture, rows: Sequence[Map
         capture.materialize(_TRIAL_CALENDAR_TABLES)
 
 
-def new_draft_capture(conn) -> ProductionFactsCapture:
-    """This read transaction's capture for a new draft's base (creation and refresh), under the trial source revisions
-    read here once (``trial_source_state``): the run archive the draft stores records them."""
-    return ProductionFactsCapture.under_revisions(conn, trial_source_state(conn))
+def open_new_draft_facts(conn) -> ContextManager[LivePreflightFacts]:
+    """This read transaction's managed live read for a new draft's base (creation and refresh), under the trial source
+    revisions read here once (``trial_source_state``): the production capture keeps pure ``PREFLIGHT_SOURCE_KEYS`` for
+    its run archive while the domain revision stamp covers ``TRIAL_DRAFT_READ_SOURCE_KEYS``."""
+    source_state = trial_source_state(conn)
+    return LivePreflightFacts.open(
+        conn,
+        capture=ProductionFactsCapture.under_revisions(conn, source_state),
+        stamp_keys=TRIAL_DRAFT_READ_SOURCE_KEYS,
+        stamp_revisions=source_state,
+    )
 
 
 def saved_capture(conn, admission, source_state: Dict[str, int]) -> ProductionFactsCapture:

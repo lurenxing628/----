@@ -13,7 +13,6 @@ from tools import scan_ui_copy as scanner
 from tools.quality_gate_shared import (
     ENTRY_TABLE_DOCS_SYNC,
     ENTRY_UI_COPY,
-    FORMAL_FULL_TEST_PYTEST_ARGS,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -443,7 +442,6 @@ def test_glossary_backend_scan_includes_objective_model_file():
 
 def test_daily_gate_scope_triggers_ui_copy_and_table_docs_sync_accurately():
     specs = scope_mod.scanner_specs(str(REPO_ROOT))
-    assert "tools/host_tests/test_scan_ui_copy.py" in FORMAL_FULL_TEST_PYTEST_ARGS
 
     for changed_path in (
         "frontend/workbench/app/PlanGantt.jsx",

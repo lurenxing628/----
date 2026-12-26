@@ -305,10 +305,10 @@ func renderProjection(t *testing.T, p Projection) string {
 	for _, d := range p.Days {
 		head := fmt.Sprintf("%s %s..%s", dateText(d.Day), clock(d.StartUs), clock(d.EndUs))
 		if d.Known {
-			lines = append(lines, fmt.Sprintf("%s known %s downtime=%s/%s", head, renderCapacity(d.Capacity),
-				duration(d.DowntimeScopeUs), duration(d.DowntimeAvailableUs)))
+			lines = append(lines, fmt.Sprintf("%s known %s downtime=%s", head, renderCapacity(d.Capacity),
+				duration(d.DowntimeScopeUs)))
 		} else {
-			if d.Capacity != (Capacity{}) || d.DowntimeScopeUs != 0 || d.DowntimeAvailableUs != 0 {
+			if d.Capacity != (Capacity{}) || d.DowntimeScopeUs != 0 {
 				t.Fatalf("未知日带了整日量：%+v", d)
 			}
 			lines = append(lines, head+" unknown")

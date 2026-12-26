@@ -1,180 +1,83 @@
-import React from './shared/runtime/react.js';
-import U from './TrialControls.jsx';
-import { TimelineZoom, timelineZoomKey, timelineZoomStep } from './ResourceControls.jsx';
-import WorkbenchControls from './WorkbenchControls.jsx';
-import { instant as wall } from './PointGanttModel.js';
-import PointContract from './PointContract.js';
-import SegmentLaneModel from './SegmentLaneModel.js';
-import GanttViewport from './GanttViewport.js';
-import C from './TrialContract.js';
-import GanttPresentationUI from './GanttPresentationUI.jsx';
-import GanttPresentation from './GanttPresentation.js';
-import PointGantt from './PointGantt.jsx';
-import { SEARCH_MAX_LENGTH } from './shared/contract/kit.js';
 import ArrangementExecutor from './ArrangementExecutor.js';
+import GanttPresentation from './GanttPresentation.js';
+import GanttPresentationUI from './GanttPresentationUI.jsx';
+import GanttViewport from './GanttViewport.js';
+import PointGantt from './PointGantt.jsx';
+import { TimelineZoom } from './ResourceControls.jsx';
+import SegmentLaneModel from './SegmentLaneModel.js';
+import { SEARCH_MAX_LENGTH } from './shared/contract/kit.js';
+import React from './shared/runtime/react.js';
+import C from './TrialContract.js';
+import U from './TrialControls.jsx';
+import TrialGanttModel, {
+  entryLaneGroup,
+  matchesQuery,
+  matching,
+  PAGE_SIZE,
+  resourceDirectory,
+  scopeFilter,
+  sideData,
+  trialSideKey,
+} from './TrialGanttModel.js';
+import WorkbenchControls from './WorkbenchControls.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
-import PlanGanttModel from './PlanGanttModel.js';
 
 // Axis numbers encode factory-local wall-clock fields; UTC extraction must not shift them to the browser timezone.
 const ZOOM_MAX = 128;
-const PAGE_SIZE = 30;
+const NAV_KEYS = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End']);
 const pieceLabel = (t) => (t.piece_id === null ? '共同工序' : '分件 ' + t.piece_id);
 const taskLabel = (t) => t.batch_id + ' · ' + t.sequence + ' ' + t.process_label + ' · ' + pieceLabel(t);
-// 悬浮提示里“这一侧由谁执行”一行：外协写这一侧冻结的外协供应商（原侧 task.original.supplier_label、当前侧 task.supplier_label），
-// 自制写这一侧自己记下的设备 / 人员名称。纸面没有悬浮提示，条面文字又随条宽省略，打印时工序标签按行角色写出这一行：
-// 带当前侧条的行写当前侧执行主体，带原安排条的行另起一行写原侧执行主体。
-const executorLine = (t, original) => {
-  const side = original ? t.original : t;
-  return ArrangementExecutor.summary(
-    t.source,
-    side.supplier_label,
-    C.sideResource(side, 'machine') + ' / ' + C.sideResource(side, 'operator'),
-  );
-};
-// 共享资源目录（泳道、搜索、资源占用与调整记录共用，按读取结果身份缓存）：
-// 先纳入当前或保存时资源目录，再用任务两侧补齐目录外或缺名资源的冻结真名，出口由 C.resourceLabel 延迟生成占位。
-const resourceDirectoryCache = new WeakMap();
-function resourceDirectory(data) {
-  let directory = resourceDirectoryCache.get(data);
-  if (!directory) {
-    const names = new Map();
-    for (const k of ['machines', 'operators']) {
-      for (const r of data.resources[k]) {
-        names.set(r.ref, { code: r.business_code, label: r.label });
-      }
-    }
-    for (const t of data.tasks) {
-      for (const side of [t, t.original]) {
-        for (const kind of ['machine', 'operator']) {
-          const ref = side[kind + '_ref'];
-          if (ref === null) continue;
-          const existing = names.get(ref);
-          const label = side[kind + '_label'];
-          if (!existing || (existing.label === null && label !== null)) {
-            names.set(ref, { code: side[kind + '_code'], label });
-          }
-        }
-      }
-    }
-    const name = (ref, code = null) => {
-      const resource = names.get(ref);
-      return resource ? C.resourceLabel(ref, resource.code, resource.label) : C.resourceLabel(ref, code, null);
-    };
-    const search = (ref, code, label) =>
-      ref === null ? name(ref) : name(ref) + ' ' + PlanGanttModel.resourceSearchText(code, label);
-    directory = { name, search };
-    resourceDirectoryCache.set(data, directory);
-  }
-  return directory;
-}
-const resourceNames = (data) => resourceDirectory(data).name;
-const isZeroActualAnchor = (t) =>
-  !PointContract.isPoint(t) &&
-  Boolean(t.execution_anchor && t.execution_anchor.basis === 'completed_actuals') &&
-  t.start === t.end;
 const issueTone = (issues) =>
   !issues.length ? '' : issues.some((item) => item.severity !== 'warning') ? 'blocker' : 'warning';
-const trialBarIdentityKey = (taskRef, side) => taskRef + ':' + side;
-const sideData = (task, side) => (side === 'original' ? task.original : task);
-function trialLaneGroup(t, side, mode) {
-  const isZero = PointContract.isPoint(side) || (side === t && isZeroActualAnchor(t));
-  return SegmentLaneModel.laneGroup(mode, {
-    batchId: t.batch_ref,
-    resourceRef: mode === 'batch' ? null : side[mode + '_ref'],
-    external: t.source === 'external',
-    zero: isZero,
-  });
+// 零时长实绩锚按几何照旧画成可点菱形；成员已退出（冻结）或报工依据已变更（锚失效）的只是原试调安排，标题、悬浮提示与打印说明都不说成按实绩固定。
+function zeroActualNote(t) {
+  const frozen = C.frozenReason(t);
+  return C.hasValidExecutionAnchor(t)
+    ? '零工时工序已报工完工 · 按实绩固定 · 不占设备人员'
+    : frozen
+      ? '原试调安排 · ' + frozen.message
+      : '原试调安排 · 报工依据已变更';
 }
-// 甘特与结果页「资源占用」共用的可绘资源泳道集合：按任务数组身份缓存，收集当前/原侧真实设备、人员泳道编号。
-const drawableResourceLanesCache = new WeakMap();
-function drawableResourceLanes(tasks) {
-  let cached = drawableResourceLanesCache.get(tasks);
-  if (!cached) {
-    const lanes = { machine: new Set(), operator: new Set() };
-    for (const t of tasks) {
-      for (const kind of ['machine', 'operator']) {
-        const cur = trialLaneGroup(t, t, kind);
-        if (SegmentLaneModel.isRealResourceGroup(cur)) lanes[kind].add(cur);
-        const orig = trialLaneGroup(t, t.original, kind);
-        if (SegmentLaneModel.isRealResourceGroup(orig)) lanes[kind].add(orig);
-      }
-    }
-    cached = lanes;
-    drawableResourceLanesCache.set(tasks, cached);
-  }
-  return cached;
+// 悬浮提示与打印标签里“这一条由谁执行”一行：外协写这一侧冻结的外协供应商（原侧 task.original.supplier_label、
+// 当前侧 task.supplier_label），自制分段条优先按段自己的资源编号解析（与整道资源同槽时沿用该侧冻结槽名）。
+function entryResource(entry, kind, name) {
+  const side = sideData(entry.task, entry.side);
+  const ref = entry[kind + '_ref'];
+  if (entry.seg === null || ref === side[kind + '_ref']) return C.sideResource(side, kind);
+  return name(ref);
 }
-function trialGroupLabel(mode, group, sampleTask, name) {
-  if (mode === 'batch') return sampleTask.batch_id + ' · ' + sampleTask.part_name;
-  const kindLabel = mode === 'machine' ? '设备' : '人员';
-  if (group === 'external') return ArrangementExecutor.terms.supplier;
-  if (group === 'zero') return '零工时工序（不占' + kindLabel + '）';
-  if (group === 'unbound') return '未指定' + kindLabel;
-  return name(group);
-}
-// 「原显示范围」只表达来源实际生效的结构筛选：成对起止（半开窗）、批次（显式 [] 表示零匹配）、资源，各自判断再取交集，不要求命中同一段。
-// 只有 query（只用来初始化搜索框）或只有 resource_type（只是分组偏好）时没有结构筛选，返回 null：不筛行、不显示开关、不揭示。
-// 时间窗按整道工序的选定安排（点、零时长实绩锚各按发生时刻）或任一有效占用段判断；设备、人员只看实际占用段（occupancy）用的资源，
-// 与候选页按正时长实占筛资源同一口径：不占设备人员的零工时点不算命中，报工更正后的资源按更正后的段判断。
-// 命中即选中整道任务，甘特条、泳道与拖动仍按整道工序；筛行和「显示并定位选中工序」共用这一个判断。
-function scopeFilter(scope) {
-  const low = scope.range_start,
-    high = scope.range_end,
-    resource = scope.resource_ref;
-  const windowed = low !== undefined,
-    batches = scope.batch_refs === undefined ? null : new Set(scope.batch_refs);
-  if (!windowed && !batches && resource === undefined) return null;
-  const field = scope.resource_type + '_ref';
-  const inWindow = (task) =>
-    (isZeroActualAnchor(task) ? task.start >= low && task.start < high : PointContract.overlaps(task, low, high)) ||
-    task.occupancy.some((segment) => PointContract.overlaps(segment, low, high));
-  const onResource = (task) =>
-    scope.resource_type === 'batch'
-      ? task.batch_ref === resource
-      : task.occupancy.some((segment) => segment[field] === resource);
-  return (task) =>
-    (!windowed || inWindow(task)) &&
-    (!batches || batches.has(task.batch_ref)) &&
-    (resource === undefined || onResource(task));
-}
-const compareText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
-// 任务对象只读、刷新读回新对象，资源搜索词函数随资源表一起换新（resourceDirectory）：同一任务配同一份资源表、同一对照开关时搜索文本只拼一次。
-// 对照原安排（baseline）开着时，搜索同时覆盖原侧冻结的执行主体（原外协供应商、原设备 / 人员），按旧供应商名也能搜到；关着时只搜当前侧。
-const searchCache = new WeakMap();
-function matchesQuery(task, needle, search, baseline) {
-  if (!needle) return true;
-  let cached = searchCache.get(task);
-  if (!cached || cached.search !== search || cached.baseline !== baseline) {
-    const words = (side) =>
-      ArrangementExecutor.searchWords(task.source, {
-        supplier: side.supplier_label,
-        machine: search(side.machine_ref, side.machine_code, side.machine_label),
-        operator: search(side.operator_ref, side.operator_code, side.operator_label),
-      });
-    cached = {
-      search,
-      baseline,
-      text: [
-        task.batch_id,
-        task.part_no,
-        task.part_name,
-        task.process_label,
-        task.piece_id,
-        ...words(task),
-        ...(baseline ? words(task.original) : []),
-      ]
-        .join(' ')
-        .toLowerCase(),
-    };
-    searchCache.set(task, cached);
-  }
-  return cached.text.includes(needle);
-}
-function matching(data, filter, query, changed, search, baseline) {
-  const needle = query.trim().toLowerCase();
-  return data.tasks.filter(
-    (t) => (!changed || t.changed) && (!filter || filter(t)) && matchesQuery(t, needle, search, baseline),
+function entryExecutorLine(entry, name) {
+  const side = sideData(entry.task, entry.side);
+  return ArrangementExecutor.summary(
+    entry.task.source,
+    side.supplier_label,
+    entryResource(entry, 'machine', name) + ' / ' + entryResource(entry, 'operator', name),
   );
+}
+function segmentPrefix(entry) {
+  if (!entry.seg) return '';
+  const side = sideData(entry.task, entry.side);
+  if (
+    entry.segCount > 1 ||
+    entry.start !== side.start ||
+    entry.end !== side.end ||
+    entry.machine_ref !== side.machine_ref ||
+    entry.operator_ref !== side.operator_ref
+  ) {
+    return SegmentLaneModel.segmentOrdinal(entry.segIndex, entry.segCount, entry.seg);
+  }
+  return '';
+}
+function printSideSummary(entries, name) {
+  return entries
+    .map((entry) => {
+      if (entry.kind === 'point') return '零工时工序 · 0 小时 · 不占设备人员';
+      if (entry.kind === 'zero_actual') return zeroActualNote(entry.task);
+      const prefix = segmentPrefix(entry);
+      const exec = entryExecutorLine(entry, name);
+      return prefix ? prefix + exec : exec;
+    })
+    .join('；');
 }
 function Gantt({
   data,
@@ -209,12 +112,12 @@ function Gantt({
   const [localFocus, setLocalFocus] = React.useState(null);
   const [chart, setChart] = React.useState({ width: 1000, viewport: 1000, left: 0 });
   const [hover, setHover] = React.useState(null);
-  const { name, search } = resourceDirectory(data);
+  const { name, search, searchRef } = resourceDirectory(data);
   const sourceFilter = React.useMemo(() => scopeFilter(data.scope), [data.scope]),
     filter = limit ? sourceFilter : null;
   const filtered = React.useMemo(
-    () => matching(data, filter, query, changed, search, baseline),
-    [data, filter, query, changed, search, baseline],
+    () => matching(data, filter, query, changed, search, searchRef, baseline),
+    [data, filter, query, changed, search, searchRef, baseline],
   );
   const board = React.useRef(null),
     axisHost = React.useRef(null),
@@ -226,107 +129,23 @@ function Gantt({
     localFocusSeqRef = React.useRef(0),
     consumedFocusSeqRef = React.useRef(0),
     relaxedFocusSeqRef = React.useRef('');
-  const { groupList, allRows, groupIds } = React.useMemo(() => {
-    const byGroup = new Map();
-    const push = (group, row) => {
-      let bucket = byGroup.get(group);
-      if (!bucket) byGroup.set(group, (bucket = []));
-      bucket.push(row);
-    };
-    filtered.forEach((t) => {
-      const currentGroup = trialLaneGroup(t, t, view);
-      if (!baseline) {
-        push(currentGroup, { t, group: currentGroup, ghost: false, showOriginal: false });
-        return;
-      }
-      const origGroup = trialLaneGroup(t, t.original, view);
-      const sameLane = view === 'batch' || origGroup === currentGroup;
-      push(currentGroup, { t, group: currentGroup, ghost: false, showOriginal: sameLane });
-      if (!sameLane) {
-        push(origGroup, { t, group: origGroup, ghost: true, showOriginal: true });
-      }
-    });
-    let orderedEntries;
-    if (view === 'batch') {
-      orderedEntries = Array.from(byGroup.entries());
-    } else {
-      const realEntries = [];
-      const specialEntries = [];
-      for (const entry of byGroup.entries()) {
-        if (SegmentLaneModel.isRealResourceGroup(entry[0])) realEntries.push(entry);
-        else specialEntries.push(entry);
-      }
-      realEntries.sort((a, b) => compareText(name(a[0]), name(b[0])) || compareText(a[0], b[0]));
-      orderedEntries = SegmentLaneModel.orderLaneGroups(realEntries.concat(specialEntries), view, (entry) => entry[0]);
-    }
-    const groupList = [];
-    const allRows = [];
-    const rowStart = (row) => (row.ghost ? row.t.original.start : row.t.start);
-    for (const [group, entries] of orderedEntries) {
-      entries.sort((a, b) => compareText(rowStart(a), rowStart(b)) || compareText(a.t.task_ref, b.t.task_ref));
-      groupList.push({
-        id: group,
-        label: trialGroupLabel(view, group, entries[0].t, name),
-        rows: entries,
-        count: entries.length,
-      });
-      for (const entry of entries) allRows.push(entry);
-    }
-    return { groupList, allRows, groupIds: groupList.map((g) => g.id) };
-  }, [filtered, view, baseline, name]);
-  const displayItems = React.useMemo(() => {
-    const items = [];
-    const canCollapseExternal = !printing && SegmentLaneModel.shouldDefaultCollapseExternal(view, groupIds);
-    for (const group of groupList) {
-      const isCollapsed = SegmentLaneModel.isGroupCollapsed(group.id, { mode: view, groupIds, collapsed, printing });
-      if (isCollapsed) {
-        items.push({ kind: 'collapsed', group: group.id, label: group.label, count: group.count });
-      } else {
-        for (const r of group.rows) {
-          items.push({
-            kind: 'row',
-            ...r,
-            groupLabel: group.label,
-            collapsibleGroup: canCollapseExternal && group.id === 'external',
-          });
-        }
-      }
-    }
-    return items;
-  }, [groupList, groupIds, view, collapsed, printing]);
+  // 两侧全部安排与有效占用段按任务列表一次解析，时间轴边界取两侧并集，与结果页共用可绘资源集合。
+  const prepared = React.useMemo(() => TrialGanttModel.prepareTasks(data.tasks), [data.tasks]);
+  const { bounds, barsByTaskSide, placement } = prepared;
+  const { groupList, allRows, groupIds } = React.useMemo(
+    () => TrialGanttModel.buildGroups({ tasks: filtered, prepared, mode: view, baseline, name }),
+    [filtered, prepared, view, baseline, name],
+  );
+  const displayItems = React.useMemo(
+    () => TrialGanttModel.buildDisplayItems({ groupList, groupIds, mode: view, collapsed, printing }),
+    [groupList, groupIds, view, collapsed, printing],
+  );
   const pages = printing ? 1 : Math.max(1, Math.ceil(displayItems.length / PAGE_SIZE));
   const current = printing ? 1 : Math.min(page, pages);
   React.useEffect(() => {
     if (!printing && page > pages) setPage(pages);
   }, [printing, page, pages]);
   const visible = printing ? displayItems : displayItems.slice((current - 1) * PAGE_SIZE, current * PAGE_SIZE);
-  // Each current and original arrangement is parsed once per task list; pixel widths still follow the measured chart width.
-  const { bounds, placement } = React.useMemo(() => {
-    let low = Infinity,
-      high = -Infinity;
-    const spans = data.tasks
-      .flatMap((t) => [t, t.original])
-      .map((value) => {
-        const start = wall(value.start),
-          end = wall(value.end);
-        low = Math.min(low, start);
-        high = Math.max(high, end);
-        return { value, start, end };
-      });
-    const pad = Math.max(60000, (high - low) * 0.025),
-      bounds = { start: low - pad, end: high + pad },
-      range = bounds.end - bounds.start;
-    const placement = new Map(
-      spans.map(({ value, start, end }) => {
-        const leftShare = (start - bounds.start) / range;
-        const share = (end - start) / range;
-        const style = { left: leftShare * 100 + '%', width: share * 100 + '%' };
-        if (end > start) style.minWidth = SegmentLaneModel.MIN_BAR_PAINT_PX + 'px';
-        return [value, { start, end, leftShare, share, style }];
-      }),
-    );
-    return { bounds, placement };
-  }, [data.tasks]);
   const boundsRef = React.useRef(bounds);
   boundsRef.current = bounds;
   const axisWidth = printing ? GanttPresentation.PRINT_WIDTH : chart.width;
@@ -431,36 +250,23 @@ function Gantt({
     '\n' +
     U.timeLabel((original ? t.original : t).start) +
     '\n零工时工序 · 0 小时 · 不占设备人员';
-  // 零时长实绩锚按几何照旧画成可点菱形；成员已退出（冻结）或报工依据已变更（锚失效）的只是原试调安排，标题、悬浮提示与读屏标签都不说成按实绩固定。
-  const zeroActualTitle = (t) => {
-    const frozen = C.frozenReason(t);
-    return (
-      taskLabel(t) +
-      '\n' +
-      U.timeLabel(t.start) +
-      '\n' +
-      (C.hasValidExecutionAnchor(t)
-        ? '零工时工序已报工完工 · 按实绩固定 · 不占设备人员'
-        : frozen
-          ? '原试调安排 · ' + frozen.message
-          : '原试调安排 · 报工依据已变更')
-    );
-  };
-  function pointMarker(t, original, ghost) {
-    const value = original ? t.original : t,
+  const zeroActualTitle = (t) => taskLabel(t) + '\n' + U.timeLabel(t.start) + '\n' + zeroActualNote(t);
+  function pointMarker(entry) {
+    const t = entry.task,
+      original = entry.isOriginal,
       title = pointTitle(t, original),
       sev = issueTone(t.issues);
-    const side = original ? 'original' : 'current';
-    const barKey = t.task_ref + ':' + ghost + ':' + side;
+    const side = entry.side;
     return (
       <PointGantt.Marker
-        task={original ? { ...t, start: value.start, end: value.end } : t}
+        key={entry.key}
+        task={original ? { ...t, start: entry.start, end: entry.end } : t}
         data-task-ref={original ? undefined : t.task_ref}
         data-baseline-ref={original ? t.task_ref : undefined}
         data-trial-side={side}
-        data-trial-bar-key={barKey}
+        data-trial-bar-key={entry.key}
         title={title}
-        x={placement.get(value).style.left}
+        x={placement.get(entry.key).style.left}
         top={original ? 46 : 15}
         tone={
           original
@@ -475,7 +281,7 @@ function Gantt({
         }
         selected={selected === t.task_ref && selectedSide === side}
         onFocus={() => {
-          focusedBarRef.current = barKey;
+          focusedBarRef.current = entry.key;
         }}
         onSelect={() => {
           setHover(null);
@@ -485,24 +291,25 @@ function Gantt({
       />
     );
   }
-  function zeroActualMarker(t, ghost) {
-    const title = zeroActualTitle(t),
+  function zeroActualMarker(entry) {
+    const t = entry.task,
+      title = zeroActualTitle(t),
       sev = issueTone(t.issues);
-    const barKey = t.task_ref + ':' + ghost + ':current';
     return (
       <PointGantt.Marker
+        key={entry.key}
         task={t}
         data-task-ref={t.task_ref}
         data-actual-zero-anchor="true"
         data-trial-side="current"
-        data-trial-bar-key={barKey}
+        data-trial-bar-key={entry.key}
         title={title}
-        x={placement.get(t).style.left}
+        x={placement.get(entry.key).style.left}
         top={15}
         tone={sev === 'blocker' ? 'critical' : sev === 'warning' ? 'warning' : 'success'}
         selected={selected === t.task_ref && selectedSide === 'current'}
         onFocus={() => {
-          focusedBarRef.current = barKey;
+          focusedBarRef.current = entry.key;
         }}
         onSelect={() => {
           setHover(null);
@@ -515,22 +322,26 @@ function Gantt({
   const allBarIds = React.useMemo(() => {
     const ids = Object.create(null);
     for (const row of allRows) {
-      if (!row.ghost) ids[trialBarIdentityKey(row.t.task_ref, 'current')] = true;
-      if (row.showOriginal) ids[trialBarIdentityKey(row.t.task_ref, 'original')] = true;
+      if (row.currentBars.length > 0) ids[trialSideKey(row.t.task_ref, 'current')] = true;
+      if (row.originalBars.length > 0) ids[trialSideKey(row.t.task_ref, 'original')] = true;
     }
     return ids;
   }, [allRows]);
-  const rowIndexByBar = React.useMemo(() => {
-    const map = new Map();
+  const sideLocationByKey = React.useMemo(() => {
+    const bySide = new Map();
+    const record = (sideKey, displayRowIndex, entry) => {
+      const existing = bySide.get(sideKey);
+      if (!existing || entry.startMs < existing.entry.startMs) bySide.set(sideKey, { displayRowIndex, entry });
+    };
     displayItems.forEach((item, index) => {
       if (item.kind !== 'row') return;
-      if (!item.ghost) map.set(trialBarIdentityKey(item.t.task_ref, 'current'), index);
-      if (item.showOriginal) map.set(trialBarIdentityKey(item.t.task_ref, 'original'), index);
+      for (const entry of item.currentBars) record(trialSideKey(item.t.task_ref, 'current'), index, entry);
+      for (const entry of item.originalBars) record(trialSideKey(item.t.task_ref, 'original'), index, entry);
     });
-    return map;
+    return bySide;
   }, [displayItems]);
   const taskByRef = C.taskIndexes(data.tasks).byRef;
-  const selectedBarId = selected ? trialBarIdentityKey(selected, selectedSide) : null;
+  const selectedBarId = selected ? trialSideKey(selected, selectedSide) : null;
   const hiddenSelectedTask = React.useMemo(
     () => (selected && !allBarIds[selectedBarId] ? taskByRef.get(selected) || null : null),
     [allBarIds, taskByRef, selected, selectedBarId],
@@ -538,16 +349,14 @@ function Gantt({
   function resolveTrialBar(taskRef, side) {
     const task = taskByRef.get(taskRef);
     if (!task) return null;
-    const value = sideData(task, side);
-    const barId = trialBarIdentityKey(taskRef, side);
-    const displayRowIndex = rowIndexByBar.has(barId) ? rowIndexByBar.get(barId) : -1;
-    const item = displayRowIndex >= 0 ? displayItems[displayRowIndex] : null;
+    const loc = sideLocationByKey.get(trialSideKey(taskRef, side));
+    if (!loc) return { task, displayRowIndex: -1 };
     return {
       task,
-      displayRowIndex,
-      page: displayRowIndex >= 0 ? 1 + Math.floor(displayRowIndex / PAGE_SIZE) : -1,
-      barKey: item ? taskRef + ':' + item.ghost + ':' + side : null,
-      place: placement.get(value),
+      displayRowIndex: loc.displayRowIndex,
+      page: 1 + Math.floor(loc.displayRowIndex / PAGE_SIZE),
+      barKey: loc.entry.key,
+      place: placement.get(loc.entry.key),
     };
   }
   function boardElementMetrics(node, el) {
@@ -575,7 +384,7 @@ function Gantt({
   function scrollToResolvedBar(resolved, revealPage) {
     const m = readMetrics();
     if (!m) return;
-    if (m.width > 0 && m.viewport > 0) {
+    if (m.width > 0 && m.viewport > 0 && resolved.place) {
       m.node.scrollLeft = GanttViewport.scrollLeftForInterval({
         itemStart: resolved.place.start,
         itemEnd: resolved.place.end,
@@ -585,7 +394,7 @@ function Gantt({
         end: bounds.end,
       });
     }
-    const barEl = m.node.querySelector('[data-trial-bar-key="' + resolved.barKey + '"]');
+    const barEl = m.node.querySelector(GanttPresentation.attrSelector('data-trial-bar-key', resolved.barKey));
     const rowEl = barEl && barEl.closest('.tt-gantt-row');
     scrollBoardToElement(m.node, rowEl);
     if (revealPage && !printing) GanttViewport.revealBoardInPage(m.node);
@@ -597,7 +406,10 @@ function Gantt({
     const patch = {};
     if (side === 'original' && !baseline) patch.baseline = true;
     if (changed && !task.changed) patch.only_changed = false;
-    if (query.trim() && !matchesQuery(task, query.trim().toLowerCase(), search, baseline || side === 'original'))
+    if (
+      query.trim() &&
+      !matchesQuery(task, query.trim().toLowerCase(), search, searchRef, baseline || side === 'original')
+    )
       patch.query = '';
     if (Object.keys(patch).length) {
       preferences.change(patch);
@@ -607,8 +419,9 @@ function Gantt({
       setLimit(false);
       changedAny = true;
     }
-    const targetGroup = trialLaneGroup(task, sideData(task, side), view);
-    if (view !== 'batch' && targetGroup === 'external' && collapsed.external !== false) {
+    const entries = barsByTaskSide.get(trialSideKey(task.task_ref, side));
+    const inExternal = entries.some((entry) => entryLaneGroup(entry, view) === 'external');
+    if (view !== 'batch' && inExternal && collapsed.external !== false) {
       setCollapsed((prev) => (prev.external === false ? prev : { ...prev, external: false }));
       changedAny = true;
     }
@@ -669,8 +482,15 @@ function Gantt({
     const index = displayItems.findIndex((item) => item.group === req.groupId);
     if (index < 0) {
       if (relaxedFocusSeqRef.current !== reqToken) {
-        const belongsCurrent = (t) => trialLaneGroup(t, t, view) === req.groupId;
-        const belongsOriginal = (t) => view !== 'batch' && trialLaneGroup(t, t.original, view) === req.groupId;
+        const belongsCurrent = (t) =>
+          barsByTaskSide
+            .get(trialSideKey(t.task_ref, 'current'))
+            .some((entry) => entryLaneGroup(entry, view) === req.groupId);
+        const belongsOriginal = (t) =>
+          view !== 'batch' &&
+          barsByTaskSide
+            .get(trialSideKey(t.task_ref, 'original'))
+            .some((entry) => entryLaneGroup(entry, view) === req.groupId);
         const groupTasks = data.tasks.filter((t) => belongsCurrent(t) || belongsOriginal(t));
         if (groupTasks.length > 0) {
           let survivors = groupTasks;
@@ -692,7 +512,9 @@ function Gantt({
           const needBaseline = !baseline && !survivors.some(belongsCurrent);
           const needle = query.trim().toLowerCase();
           if (needle) {
-            const inQuery = survivors.filter((t) => matchesQuery(t, needle, search, baseline || needBaseline));
+            const inQuery = survivors.filter((t) =>
+              matchesQuery(t, needle, search, searchRef, baseline || needBaseline),
+            );
             if (inQuery.length > 0) survivors = inQuery;
             else patch.query = '';
           }
@@ -719,7 +541,7 @@ function Gantt({
     finish();
     const node = board.current;
     if (node) {
-      const el = node.querySelector('[data-trial-group="' + req.groupId + '"]');
+      const el = node.querySelector(GanttPresentation.attrSelector('data-trial-group', req.groupId));
       if (el) {
         scrollBoardToElement(node, el);
         if (!printing) GanttViewport.revealBoardInPage(node);
@@ -740,7 +562,8 @@ function Gantt({
     sourceFilter,
     groupIds,
     collapsed,
-    rowIndexByBar,
+    sideLocationByKey,
+    barsByTaskSide,
     taskByRef,
     placement,
     bounds,
@@ -751,13 +574,15 @@ function Gantt({
     localFocusSeqRef.current += 1;
     setLocalFocus({ kind: 'bar', targetKey, taskRef, side, revealPage: true, seq: localFocusSeqRef.current });
   }
-  function onTrackClick(event, r, isPoint, origIsPoint) {
+  function onTrackClick(event, r) {
     if (event.target !== event.currentTarget) return;
     const rect = event.currentTarget.getBoundingClientRect ? event.currentTarget.getBoundingClientRect() : null;
     if (!rect || !(chart.width > 0)) return;
     const x = event.clientX - rect.left;
     const y = event.clientY - rect.top;
-    const hitPlace = (place, top, height) => {
+    const hitEntry = (entry, top, height) => {
+      if (entry.kind !== 'bar') return false;
+      const place = placement.get(entry.key);
       if (!place || !(place.end > place.start)) return false;
       const box = SegmentLaneModel.barHitBox(place.leftShare * chart.width, place.share * chart.width, chart.width, {
         minHit: 16,
@@ -766,25 +591,23 @@ function Gantt({
       });
       return SegmentLaneModel.containsPoint2D(box, x, y);
     };
-    if (
-      !r.ghost &&
-      !isPoint &&
-      !isZeroActualAnchor(r.t) &&
-      hitPlace(placement.get(r.t), GanttPresentation.barBody.current.y, GanttPresentation.barBody.current.height)
-    ) {
-      onInspect(r.t.task_ref, { side: 'current' });
-      return;
+    for (const entry of r.currentBars) {
+      if (hitEntry(entry, GanttPresentation.barBody.current.y, GanttPresentation.barBody.current.height)) {
+        onInspect(r.t.task_ref, { side: 'current' });
+        return;
+      }
     }
-    if (
-      r.showOriginal &&
-      !origIsPoint &&
-      hitPlace(
-        placement.get(r.t.original),
-        GanttPresentation.barBody.trialBaseline.hitTop,
-        GanttPresentation.barBody.trialBaseline.hitHeight,
-      )
-    ) {
-      onInspect(r.t.task_ref, { side: 'original' });
+    for (const entry of r.originalBars) {
+      if (
+        hitEntry(
+          entry,
+          GanttPresentation.barBody.trialBaseline.hitTop,
+          GanttPresentation.barBody.trialBaseline.hitHeight,
+        )
+      ) {
+        onInspect(r.t.task_ref, { side: 'original' });
+        return;
+      }
     }
   }
   function navBarRows() {
@@ -792,18 +615,14 @@ function Gantt({
     for (const item of visible) {
       if (item.kind !== 'row') continue;
       const bars = [];
-      if (!item.ghost)
-        bars.push({
-          key: item.t.task_ref + ':' + item.ghost + ':current',
-          side: 'current',
-          place: placement.get(item.t),
-        });
-      if (item.showOriginal)
-        bars.push({
-          key: item.t.task_ref + ':' + item.ghost + ':original',
-          side: 'original',
-          place: placement.get(item.t.original),
-        });
+      for (const entry of item.currentBars) {
+        const place = placement.get(entry.key);
+        bars.push({ key: entry.key, side: 'current', start: place.start, end: place.end, place });
+      }
+      for (const entry of item.originalBars) {
+        const place = placement.get(entry.key);
+        bars.push({ key: entry.key, side: 'original', start: place.start, end: place.end, place });
+      }
       if (bars.length) rows.push(bars);
     }
     return rows;
@@ -827,7 +646,7 @@ function Gantt({
         });
       }
     }
-    const buttonEl = node.querySelector('[data-trial-bar-key="' + entry.key + '"]');
+    const buttonEl = node.querySelector(GanttPresentation.attrSelector('data-trial-bar-key', entry.key));
     if (buttonEl) {
       const rowEl = buttonEl.closest('.tt-gantt-row');
       scrollBoardToElement(node, rowEl, { onlyIfHidden: true });
@@ -836,27 +655,8 @@ function Gantt({
     measure();
   }
   function onBoardKeyDown(event) {
-    const zoomAction = timelineZoomKey(event);
-    if (zoomAction) {
-      event.preventDefault();
-      if (zoomAction === 'in') changeZoom(timelineZoomStep(zoom, 1, ZOOM_MAX));
-      else if (zoomAction === 'out') changeZoom(timelineZoomStep(zoom, -1, ZOOM_MAX));
-      else fitZoom();
-      return;
-    }
-    if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
-    if (event.target && event.target.closest && event.target.closest('input,textarea,select,[role=dialog]')) return;
-    if ((event.key === 'l' || event.key === 'L') && selected) {
-      event.preventDefault();
-      locateTask(selected, selectedSide);
-      return;
-    }
-    if (event.key === '/') {
-      event.preventDefault();
-      if (searchInput.current) searchInput.current.focus();
-      return;
-    }
-    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
+    if (NAV_KEYS.has(event.key)) {
+      if (GanttPresentation.isBoardHotkeyIgnored(event)) return;
       const rows = navBarRows();
       const flat = rows.flat();
       if (!flat.length) return;
@@ -874,12 +674,14 @@ function Gantt({
         target = flat[nextIdx];
       } else {
         let rowIdx = -1,
-          currentSide = 'current';
+          currentSide = 'current',
+          currentCenter = bounds.start;
         for (let i = 0; i < rows.length; i++) {
           const hit = rows[i].find((b) => b.key === currentKey);
           if (hit) {
             rowIdx = i;
             currentSide = hit.side;
+            currentCenter = (hit.place.start + hit.place.end) / 2;
             break;
           }
         }
@@ -892,17 +694,31 @@ function Gantt({
               ? 0
               : rowIdx - 1;
         const nextBars = rows[nextRowIdx];
-        target = nextBars.find((b) => b.side === currentSide) || nextBars[0];
+        const sameSide = nextBars.filter((b) => b.side === currentSide);
+        target = GanttPresentation.nearestByTime(sameSide.length ? sameSide : nextBars, currentCenter);
       }
       focusTrialBar(target);
+      return;
     }
+    GanttPresentation.handleBoardHotkeys(event, {
+      zoom,
+      maxZoom: ZOOM_MAX,
+      onZoom: changeZoom,
+      onFit: fitZoom,
+      onSearch: () => searchInput.current && searchInput.current.focus(),
+      onLocate: selected ? () => locateTask(selected, selectedSide) : null,
+    });
   }
-  function bar(t, ghost) {
-    const label = taskLabel(t),
-      place = placement.get(t),
+  function bar(entry) {
+    const t = entry.task,
+      label = taskLabel(t),
+      place = placement.get(entry.key),
       width = place.share * chart.width,
       sev = issueTone(t.issues);
-    const barKey = t.task_ref + ':' + ghost + ':current';
+    const barKey = entry.key;
+    const prefix = segmentPrefix(entry);
+    const rangeText = WorkbenchFormat.rangeParts(entry.start, entry.end).text;
+    const execLine = entryExecutorLine(entry, name);
     const lines = GanttPresentation.taskLines(
       {
         sequence: t.sequence,
@@ -912,7 +728,7 @@ function Gantt({
         resource: ArrangementExecutor.summary(
           t.source,
           t.supplier_label,
-          GanttPresentation.laneResource(view, (kind) => C.sideResource(t, kind)),
+          GanttPresentation.laneResource(view, (kind) => entryResource(entry, kind, name)),
         ),
       },
       view,
@@ -920,6 +736,7 @@ function Gantt({
     );
     return (
       <button
+        key={barKey}
         type="button"
         className={
           'tt-bar' +
@@ -929,19 +746,21 @@ function Gantt({
         data-task-ref={t.task_ref}
         data-trial-side="current"
         data-trial-bar-key={barKey}
+        data-trial-seg-index={entry.segIndex !== null ? entry.segIndex : undefined}
+        data-trial-seg-role={entry.seg ? entry.seg.role : undefined}
         data-issue-tone={sev || undefined}
-        aria-label={'安排时段 ' + label}
+        aria-label={'安排时段 ' + label + (prefix ? '，' + prefix + rangeText : '')}
         aria-pressed={selected === t.task_ref && selectedSide === 'current'}
         title={
           label +
+          (prefix ? '\n' + prefix + rangeText : '') +
           '\n工序数量 ' +
           U.number(t.quantity) +
           ' · 批次数量 ' +
           U.number(t.batch_quantity) +
           '\n' +
-          executorLine(t, false) +
-          '\n' +
-          WorkbenchFormat.rangeParts(t.start, t.end).text
+          execLine +
+          (prefix ? '' : '\n' + rangeText)
         }
         style={place.style}
         onFocus={() => {
@@ -955,6 +774,33 @@ function Gantt({
           {t.locked && <i className="tt-lock-mark" aria-hidden="true" />}
         </span>
       </button>
+    );
+  }
+  function baselineBar(entry) {
+    const t = entry.task,
+      label = taskLabel(t),
+      originalRange = WorkbenchFormat.rangeParts(entry.start, entry.end),
+      prefix = segmentPrefix(entry),
+      execLine = entryExecutorLine(entry, name);
+    return (
+      <button
+        key={entry.key}
+        type="button"
+        className="tt-baseline"
+        data-baseline-ref={t.task_ref}
+        data-trial-side="original"
+        data-trial-bar-key={entry.key}
+        data-trial-seg-index={entry.segIndex !== null ? entry.segIndex : undefined}
+        data-trial-seg-role={entry.seg ? entry.seg.role : undefined}
+        aria-pressed={selected === t.task_ref && selectedSide === 'original'}
+        style={placement.get(entry.key).style}
+        onFocus={() => {
+          focusedBarRef.current = entry.key;
+        }}
+        onClick={() => onInspect(t.task_ref, { side: 'original' })}
+        aria-label={'原安排 ' + label + '，' + prefix + originalRange.text}
+        title={'原安排 ' + label + '\n' + execLine + '\n' + prefix + originalRange.text}
+      />
     );
   }
   return (
@@ -1077,14 +923,13 @@ function Gantt({
               );
             }
             const r = item,
-              isPoint = PointContract.isPoint(r.t),
-              origIsPoint = PointContract.isPoint(r.t.original),
               label = taskLabel(r.t);
             const showHeader = i === 0 || visible[i - 1].group !== r.group || visible[i - 1].kind === 'collapsed';
-            const baseBarKey = r.t.task_ref + ':' + r.ghost + ':original';
-            const rowSelected = selected === r.t.task_ref && (selectedSide === 'original' ? r.showOriginal : !r.ghost);
+            const rowSelected =
+              selected === r.t.task_ref &&
+              (selectedSide === 'original' ? r.originalBars.length > 0 : r.currentBars.length > 0);
             return (
-              <React.Fragment key={r.t.task_ref + ':' + r.ghost}>
+              <React.Fragment key={r.rowKey}>
                 {showHeader && (
                   <div className="tt-group" data-trial-group={r.group}>
                     <div className="tt-group-head">
@@ -1121,46 +966,33 @@ function Gantt({
                     </strong>
                     <small>
                       {r.t.batch_id} · {pieceLabel(r.t)}
-                      {r.ghost ? (view === 'operator' ? ' · 原人员' : ' · 原设备') : ''}
+                      {r.ghost
+                        ? view === 'batch'
+                          ? ' · 原安排'
+                          : view === 'operator'
+                            ? ' · 原人员'
+                            : ' · 原设备'
+                        : ''}
                     </small>
-                    {printing && !r.ghost && <small data-trial-print-current>{executorLine(r.t, false)}</small>}
-                    {printing && r.showOriginal && (
-                      <small data-trial-print-original>原安排：{executorLine(r.t, true)}</small>
+                    {printing && r.currentBars.length > 0 && (
+                      <small data-trial-print-current>{printSideSummary(r.currentBars, name)}</small>
+                    )}
+                    {printing && r.originalBars.length > 0 && (
+                      <small data-trial-print-original>原安排：{printSideSummary(r.originalBars, name)}</small>
                     )}
                   </button>
-                  <div className="tt-track" onClick={(event) => onTrackClick(event, r, isPoint, origIsPoint)}>
+                  <div className="tt-track" onClick={(event) => onTrackClick(event, r)}>
                     {axis.ticks.map((tick) => (
                       <i key={tick.at} className="tt-gridline" style={{ left: (tick.x / axisWidth) * 100 + '%' }} />
                     ))}
-                    {!r.ghost &&
-                      (isPoint
-                        ? pointMarker(r.t, false, r.ghost)
-                        : isZeroActualAnchor(r.t)
-                          ? zeroActualMarker(r.t, r.ghost)
-                          : bar(r.t, r.ghost))}
-                    {r.showOriginal &&
-                      (origIsPoint
-                        ? pointMarker(r.t, true, r.ghost)
-                        : (() => {
-                            const originalRange = WorkbenchFormat.rangeParts(r.t.original.start, r.t.original.end);
-                            return (
-                              <button
-                                type="button"
-                                className="tt-baseline"
-                                data-baseline-ref={r.t.task_ref}
-                                data-trial-side="original"
-                                data-trial-bar-key={baseBarKey}
-                                aria-pressed={selected === r.t.task_ref && selectedSide === 'original'}
-                                style={placement.get(r.t.original).style}
-                                onFocus={() => {
-                                  focusedBarRef.current = baseBarKey;
-                                }}
-                                onClick={() => onInspect(r.t.task_ref, { side: 'original' })}
-                                aria-label={'原安排 ' + label + '，' + originalRange.text}
-                                title={'原安排 ' + label + '\n' + executorLine(r.t, true) + '\n' + originalRange.text}
-                              />
-                            );
-                          })())}
+                    {r.currentBars.map((entry) =>
+                      entry.kind === 'point'
+                        ? pointMarker(entry)
+                        : entry.kind === 'zero_actual'
+                          ? zeroActualMarker(entry)
+                          : bar(entry),
+                    )}
+                    {r.originalBars.map((entry) => (entry.kind === 'point' ? pointMarker(entry) : baselineBar(entry)))}
                   </div>
                 </div>
               </React.Fragment>
@@ -1223,7 +1055,5 @@ function Gantt({
   );
 }
 const TrialGantt = Gantt;
-TrialGantt.resourceNames = resourceNames;
-TrialGantt.drawableResourceLanes = drawableResourceLanes;
 export { TrialGantt };
 export default TrialGantt;

@@ -21,18 +21,27 @@ from data.repositories.workbench_batch_membership_repo import WorkbenchBatchMemb
 
 from .ledger import ExecutionLedgerService
 
+_IN_PROGRESS_STATES = ("started", "partial")
+_OPTIMISTIC_BASELINE_KEYS = ("task_ref", "execution_state", "previous_estimated_finish_at")
+
 
 @dataclass(frozen=True)
 class AdmittedFinishEstimateInput:
     """已准入并定型的预计完工命令输入。"""
 
     operation_ref: str
+    task_ref: str
+    execution_state: str
+    previous_estimated_finish_at: Optional[str]
     estimated_finish_at: str
     estimated_finish_dt: datetime
     declared_operator: str
 
-    def canonical_input(self) -> Dict[str, str]:
+    def canonical_input(self) -> Dict[str, Optional[str]]:
         return {
+            "task_ref": self.task_ref,
+            "execution_state": self.execution_state,
+            "previous_estimated_finish_at": self.previous_estimated_finish_at,
             "estimated_finish_at": self.estimated_finish_at,
             "declared_operator": self.declared_operator,
         }
@@ -43,11 +52,17 @@ class AdmittedPauseInput:
     """已准入并定型的登记暂停命令输入。"""
 
     operation_ref: str
+    task_ref: str
+    execution_state: str
+    previous_estimated_finish_at: Optional[str]
     reason: str
     declared_operator: str
 
-    def canonical_input(self) -> Dict[str, str]:
+    def canonical_input(self) -> Dict[str, Optional[str]]:
         return {
+            "task_ref": self.task_ref,
+            "execution_state": self.execution_state,
+            "previous_estimated_finish_at": self.previous_estimated_finish_at,
             "reason": self.reason,
             "declared_operator": self.declared_operator,
         }
@@ -59,22 +74,48 @@ def _filled_text(value: object, *, field: str, label: str, limit: int) -> str:
     return value.strip()
 
 
+def _normalize_optimistic_baseline(payload: Mapping[str, Any]) -> Tuple[str, str, Optional[str]]:
+    task_ref = public_ref(payload["task_ref"])
+    execution_state = payload["execution_state"]
+    if type(execution_state) is not str or execution_state not in _IN_PROGRESS_STATES:
+        reject("工序当前报工状态无效，请刷新页面后重试。", fields=("execution_state",))
+    raw_previous = payload["previous_estimated_finish_at"]
+    previous_at = (
+        None
+        if raw_previous is None
+        else factory_time(raw_previous, "previous_estimated_finish_at", label="原预计完工时间").isoformat(
+            timespec="seconds"
+        )
+    )
+    return task_ref, execution_state, previous_at
+
+
 def normalize_finish_estimate_input(operation_ref: object, payload: Mapping[str, Any]) -> AdmittedFinishEstimateInput:
     op_ref = public_ref(operation_ref)
-    if not keys_conform(payload, ("estimated_finish_at", "declared_operator")):
+    if not keys_conform(payload, (*_OPTIMISTIC_BASELINE_KEYS, "estimated_finish_at", "declared_operator")):
         reject(SHAPE_REJECTED, status=400)
+    task_ref, execution_state, previous_at = _normalize_optimistic_baseline(payload)
     est_dt = factory_time(payload["estimated_finish_at"], "estimated_finish_at", label="预计完工时间")
     declared = _filled_text(payload["declared_operator"], field="declared_operator", label="经办人", limit=200)
-    return AdmittedFinishEstimateInput(op_ref, est_dt.isoformat(timespec="seconds"), est_dt, declared)
+    return AdmittedFinishEstimateInput(
+        op_ref,
+        task_ref,
+        execution_state,
+        previous_at,
+        est_dt.isoformat(timespec="seconds"),
+        est_dt,
+        declared,
+    )
 
 
 def normalize_pause_input(operation_ref: object, payload: Mapping[str, Any]) -> AdmittedPauseInput:
     op_ref = public_ref(operation_ref)
-    if not keys_conform(payload, ("reason", "declared_operator")):
+    if not keys_conform(payload, (*_OPTIMISTIC_BASELINE_KEYS, "reason", "declared_operator")):
         reject(SHAPE_REJECTED, status=400)
+    task_ref, execution_state, previous_at = _normalize_optimistic_baseline(payload)
     reason = _filled_text(payload["reason"], field="reason", label="暂停原因", limit=2000)
     declared = _filled_text(payload["declared_operator"], field="declared_operator", label="经办人", limit=200)
-    return AdmittedPauseInput(op_ref, reason, declared)
+    return AdmittedPauseInput(op_ref, task_ref, execution_state, previous_at, reason, declared)
 
 
 def normalize_pause_cancel_input(operation_ref: object, payload: Mapping[str, Any]) -> Tuple[str, str]:
@@ -145,6 +186,25 @@ class WorkbenchExecutionProgressService:
             reject(f"这道工序已经报完工，不能{verb}。", "constraint_conflict", 409)
         return operation, projection, facts
 
+    @staticmethod
+    def _check_optimistic_baseline(
+        projection: ExecutionProjection,
+        facts: Mapping[str, Any],
+        *,
+        task_ref: str,
+        execution_state: str,
+        previous_estimated_finish_at: Optional[str],
+    ) -> Optional[Dict[str, str]]:
+        if projection.current_task_ref != task_ref:
+            reject("当前正式计划已更新，请刷新页面核对后再操作。", "stale_write", 409)
+        if projection.execution_state != execution_state:
+            reject("这道工序的报工状态已变化，请刷新页面核对后再操作。", "stale_write", 409)
+        existing_estimate = facts["finish_estimates"].get(projection.operation_ref)
+        existing_at = None if existing_estimate is None else existing_estimate["estimated_finish_at"]
+        if existing_at != previous_estimated_finish_at:
+            reject("这道工序的预计完工时间已被更新，请刷新页面核对后再操作。", "stale_write", 409)
+        return existing_estimate
+
     def set_finish_estimate(
         self, operation_ref: str, payload: Mapping[str, Any], *, request_key: str
     ) -> Dict[str, Any]:
@@ -154,6 +214,13 @@ class WorkbenchExecutionProgressService:
             _operation, projection, facts = self._load_in_progress_internal_operation(
                 admitted.operation_ref, verb="登记预计完工"
             )
+            existing_estimate = self._check_optimistic_baseline(
+                projection,
+                facts,
+                task_ref=admitted.task_ref,
+                execution_state=admitted.execution_state,
+                previous_estimated_finish_at=admitted.previous_estimated_finish_at,
+            )
             if projection.open_pause is not None:
                 reject("这道工序当前处于暂停状态，请先取消暂停或复工报工后再填预计完工。", "constraint_conflict", 409)
             latest_actual = _latest_actual_time(projection)
@@ -162,7 +229,6 @@ class WorkbenchExecutionProgressService:
             now = self._now()
             if admitted.estimated_finish_dt <= now:
                 reject("预计完工时刻必须晚于当前时间。", fields=("estimated_finish_at",))
-            existing_estimate = facts["finish_estimates"].get(admitted.operation_ref)
             existing_at = None if existing_estimate is None else existing_estimate["estimated_finish_at"]
             existing_updated_at = None if existing_estimate is None else existing_estimate["updated_at"]
             return existing_at, existing_updated_at, now
@@ -210,13 +276,27 @@ class WorkbenchExecutionProgressService:
         admitted = normalize_pause_input(operation_ref, payload)
 
         def guard(_ticket):
-            operation, projection, _facts = self._load_in_progress_internal_operation(
+            operation, projection, facts = self._load_in_progress_internal_operation(
                 admitted.operation_ref, verb="登记暂停"
+            )
+            self._check_optimistic_baseline(
+                projection,
+                facts,
+                task_ref=admitted.task_ref,
+                execution_state=admitted.execution_state,
+                previous_estimated_finish_at=admitted.previous_estimated_finish_at,
             )
             if self.repo.batch_pinned(operation["batch_id"]):
                 reject("这批已钉死，请先解除钉死再登记暂停。", "constraint_conflict", 409)
             if projection.open_pause is not None:
                 reject("这道工序已经处于暂停状态，不需要重复登记。", "constraint_conflict", 409)
+            if projection.remaining_quantity == 0:
+                reject(
+                    "这道工序已完成全部计划件数（剩余数量为 0），不能登记暂停让机；"
+                    "请补齐完工时间或有效工时完成报工，或先更正完成数量。",
+                    "constraint_conflict",
+                    409,
+                )
             return self._now(), projection.finish_estimate is not None
 
         def mutate(checked):

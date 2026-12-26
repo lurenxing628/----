@@ -1,11 +1,11 @@
-import React, { createPortal } from './shared/runtime/react.js';
-import { Button, CommandAction, Modal, ErrorBox, Field } from './ResourceControls.jsx';
 import APSBatchAPI from './BatchAPI.js';
-import { SplitPlan, readSplitQuantity, SPLIT_BLANK } from './BatchPreviewBodies.jsx';
-import { useWriteExpiry } from './shared/session/write-basis.js';
+import { readSplitQuantity, SPLIT_BLANK, SplitPlan } from './BatchPreviewBodies.jsx';
+import { Button, CommandAction, ErrorBox, Field, Modal, useFormErrorReveal } from './ResourceControls.jsx';
+import ResourceForms from './ResourceForms.jsx';
+import React, { createPortal } from './shared/runtime/react.js';
 import APSResourceSession from './shared/session/command-session.js';
 import { usePublishedPreview } from './shared/session/preview-session.js';
-import ResourceForms from './ResourceForms.jsx';
+import { useWriteExpiry } from './shared/session/write-basis.js';
 import WorkbenchGuards from './WorkbenchGuards.js';
 
 // 拆分预检依据批次、排产开始日和本次数量：先从批次详情取读快照，再签拆分确认票，两步都成功才发布新预检；
@@ -16,6 +16,12 @@ function BatchSplitPanel({ refs, day, onCommitted, disabled, onActivityChange, g
   const command = APSResourceSession.useCommand(APSBatchAPI);
   const [quantity, setQuantity] = React.useState(''),
     seen = React.useRef(null);
+  const panelRef = React.useRef(null),
+    panelErrorRef = React.useRef(null),
+    panelFeedbackRef = React.useRef(null),
+    modalBodyRef = React.useRef(null),
+    modalErrorRef = React.useRef(null),
+    modalFeedbackRef = React.useRef(null);
   const subject = JSON.stringify([refs, day, quantity]);
   const previewSession = usePublishedPreview({
     intent: command,
@@ -26,6 +32,16 @@ function BatchSplitPanel({ refs, day, onCommitted, disabled, onActivityChange, g
   const preview = previewSession.value,
     busy = previewSession.loading,
     error = previewSession.error;
+  const modalLocked = command.busy || command.refreshing || busy;
+  useFormErrorReveal({ error, scopeRef: panelRef, feedbackRef: panelErrorRef, active: !preview && !modalLocked });
+  useFormErrorReveal({ error: command.error, scopeRef: panelRef, feedbackRef: panelFeedbackRef, active: !preview });
+  useFormErrorReveal({ error, scopeRef: modalBodyRef, feedbackRef: modalErrorRef, active: Boolean(preview) });
+  useFormErrorReveal({
+    error: command.error,
+    scopeRef: modalBodyRef,
+    feedbackRef: modalFeedbackRef,
+    active: Boolean(preview),
+  });
   WorkbenchGuards.useDirtyGuard({
     owner: guardOwner,
     dirty: command.phase !== 'done' && (!!quantity.trim() || command.busy || command.unconfirmed),
@@ -88,7 +104,6 @@ function BatchSplitPanel({ refs, day, onCommitted, disabled, onActivityChange, g
       ).data;
     });
   }
-  const modalLocked = command.busy || command.refreshing || busy;
   const editLocked = disabled || modalLocked || command.unconfirmed;
   const { expired, checkExpired } = useWriteExpiry(preview ? preview.write_context.expires_at : null);
   const confirmBlocked = disabled || modalLocked || expired;
@@ -100,7 +115,7 @@ function BatchSplitPanel({ refs, day, onCommitted, disabled, onActivityChange, g
     });
   }
   return (
-    <section id="pf-material-split" className="pf-split-panel" aria-label="检查物料可开工数量">
+    <section id="pf-material-split" ref={panelRef} className="pf-split-panel" aria-label="检查物料可开工数量">
       <h3>检查物料可开工数量</h3>
       {/* 拆分预检的数量错误报 quantity，标在数量框上；as_of_date 取自排产开始日，这里没有输入框，留在错误框里。 */}
       <div className="toolbar">
@@ -132,8 +147,10 @@ function BatchSplitPanel({ refs, day, onCommitted, disabled, onActivityChange, g
         按排产开始日期 {day} 前的到料计算；{SPLIT_BLANK}。
       </p>
       {refs.length !== 1 && <p>请先选择一个要拆分的批次。</p>}
-      <ErrorBox error={error} excludePaths={['quantity']} />
-      <ResourceForms.Feedback command={command} />
+      <ErrorBox ref={panelErrorRef} error={error} excludePaths={['quantity']} />
+      <div ref={panelFeedbackRef}>
+        <ResourceForms.Feedback command={command} />
+      </div>
       {preview &&
         createPortal(
           <div className="plana">
@@ -168,14 +185,16 @@ function BatchSplitPanel({ refs, day, onCommitted, disabled, onActivityChange, g
                 </>
               }
             >
-              <div className="modal-b">
+              <div className="modal-b scroll" ref={modalBodyRef}>
                 <SplitPlan preview={preview} />
                 {expired && !command.unconfirmed && (
                   <p role="status">当前预检已过期，请点「重新预检可开工数量」重新核对。</p>
                 )}
                 <p>确认拆批后仍需检查并开始计算。</p>
-                <ErrorBox error={error} excludePaths={['quantity']} />
-                <ResourceForms.Feedback command={command} />
+                <ErrorBox ref={modalErrorRef} error={error} excludePaths={['quantity']} />
+                <div ref={modalFeedbackRef}>
+                  <ResourceForms.Feedback command={command} />
+                </div>
               </div>
             </Modal>
           </div>,

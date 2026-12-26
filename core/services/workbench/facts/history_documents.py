@@ -45,25 +45,28 @@ FrozenExecutionSegment = Tuple[datetime, datetime, str, str, str]
 @dataclass(frozen=True)
 class FrozenNodeExecution:
     """正式版本一条排程行发布时冻结的执行依据：完工种子的首尾报工编号（``entry_report_ref`` /
-    ``exit_report_ref``）、暂停余段的暂停事件编号（``pause_ref``）、未完工已报工本厂工序的首开时刻（``first_actual_start``，
+    ``exit_report_ref``）、暂停余段的暂停事件编号（``pause_ref``）、在制续占的开放尾单编号
+    （``continuation_report_ref``）、未完工已报工本厂工序的首开时刻（``first_actual_start``，
     ISO 文本，含零时长点报工）与本厂历史报工实占段（``segments``，保序）。"""
 
     entry_report_ref: Optional[str] = None
     exit_report_ref: Optional[str] = None
     pause_ref: Optional[str] = None
+    continuation_report_ref: Optional[str] = None
     first_actual_start: Optional[str] = None
     segments: Tuple[FrozenExecutionSegment, ...] = ()
 
 
 def frozen_schedule_scalars(exec_fact: Any, *, source: str, basis_kind: str) -> Dict[str, Any]:
-    """一道工序按其执行事实 ``exec_fact``（没有为 None）写入 ``Schedule`` 表的四个冻结执行标量列：
-    执行种子冻结首尾报工编号，暂停余段冻结暂停事件编号，非执行种子的本厂已报工工序冻结首开微秒——首开与历史段分开
-    冻结，零时长点报工开了工却不占历史段，首开不能从历史段反推。"""
+    """一道工序按其执行事实 ``exec_fact``（没有为 None）写入 ``Schedule`` 表的五个冻结执行标量列：
+    执行种子冻结首尾报工编号，暂停余段冻结暂停事件编号，在制续占冻结开放尾单编号，非执行种子的本厂已报工工序
+    冻结首开微秒——首开与历史段分开冻结，零时长点报工开了工却不占历史段，首开不能从历史段反推。"""
     if exec_fact is None:
         return {
             "entry_report_ref": None,
             "exit_report_ref": None,
             "pause_ref": None,
+            "continuation_report_ref": None,
             "first_actual_start_us": None,
         }
     seed = basis_kind == ScheduleBasisKind.EXECUTION_SEED.value
@@ -71,6 +74,9 @@ def frozen_schedule_scalars(exec_fact: Any, *, source: str, basis_kind: str) -> 
         "entry_report_ref": exec_fact.entry_report_ref if seed else None,
         "exit_report_ref": exec_fact.exit_report_ref if seed else None,
         "pause_ref": exec_fact.open_pause_ref if exec_fact.disposition_kind == "paused" else None,
+        "continuation_report_ref": (
+            exec_fact.continuation_report_ref if exec_fact.disposition_kind == "continuation" else None
+        ),
         "first_actual_start_us": (
             datetime_to_us(exec_fact.first_actual_start)
             if source == SourceType.INTERNAL.value and not seed and exec_fact.first_actual_start is not None
@@ -83,12 +89,13 @@ def frozen_node_execution_from_row(
     row: Mapping[str, Any],
     segments: Sequence[FrozenSegment],
 ) -> FrozenNodeExecution:
-    """从正式版 ``Schedule`` 行的四个冻结执行标量列与 ``ScheduleFrozenSegments`` 还原 ``FrozenNodeExecution``。"""
+    """从正式版 ``Schedule`` 行的五个冻结执行标量列与 ``ScheduleFrozenSegments`` 还原 ``FrozenNodeExecution``。"""
     first_us = row["first_actual_start_us"]
     return FrozenNodeExecution(
         entry_report_ref=row["entry_report_ref"],
         exit_report_ref=row["exit_report_ref"],
         pause_ref=row["pause_ref"],
+        continuation_report_ref=row["continuation_report_ref"],
         first_actual_start=None if first_us is None else us_to_datetime(first_us).isoformat(),
         segments=tuple((seg.start, seg.end, seg.machine_ref, seg.operator_ref, seg.report_ref) for seg in segments),
     )
@@ -110,6 +117,7 @@ def project_frozen_node_execution(
         entry_report_ref=scalars["entry_report_ref"],
         exit_report_ref=scalars["exit_report_ref"],
         pause_ref=scalars["pause_ref"],
+        continuation_report_ref=scalars["continuation_report_ref"],
         first_actual_start=None if first_us is None else us_to_datetime(first_us).isoformat(),
         segments=tuple(
             (seg_start, seg_end, entity_refs["machine", machine_id], entity_refs["operator", operator_id], report_ref)

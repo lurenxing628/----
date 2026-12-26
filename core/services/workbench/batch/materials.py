@@ -134,14 +134,19 @@ class WorkbenchBatchMaterialService:
             raise WorkbenchCommandRejected(
                 "constraint_conflict", "同一物料在同一道用料工序只能保留一条需求，请合并后再保存。"
             )
-        ready = reduce_material_readiness(final.values(), facts["material_day"])
         changed = bool(payload["removed_keys"])
         for key in payload["removed_keys"]:
             self.repo.delete(cast(int, old[key]["id"]))
         touched = {item["row_key"] for item in payload["rows"]}
+        if final:
+            ready = reduce_material_readiness(final.values(), facts["material_day"])
+            if any(key not in touched and key in old and row_review_required(old[key]) for key in final):
+                ready = ReadyStatus.NO.value
+        elif old:
+            ready = ReadyStatus.NO.value
+        else:
+            ready = batch["ready_status"]
         changed = self._save_requirements(batch, old, final, touched) or changed
-        if any(key not in touched and key in old and row_review_required(old[key]) for key in final):
-            ready = "no"
         if ready != batch["ready_status"]:
             self.batches.update(batch["batch_id"], {"ready_status": ready})
             changed = True
@@ -158,11 +163,13 @@ class WorkbenchBatchMaterialService:
     def _save_requirements(self, batch, old, final, touched):
         changed = False
         for key, row in final.items():
+            if key in old and key not in touched:
+                continue
             previous = old.get(key)
-            changed = self._save_row(batch, row, previous, reviewed=(key not in old or key in touched)) or changed
+            changed = self._save_row(batch, row, previous) or changed
         return changed
 
-    def _save_row(self, batch, row, previous, *, reviewed):
+    def _save_row(self, batch, row, previous):
         fields = {name: row[name] for name in ("required_qty", "available_qty", "ready_status")}
         batch_qty = batch["quantity"]
         if row["id"] is None:
@@ -179,15 +186,15 @@ class WorkbenchBatchMaterialService:
                 self.stages.replace_arrivals(row["id"], row["arrivals"])
             return True
         changed = False
-        needs_review_write = reviewed and (
+        needs_review_write = (
             previous["reviewed_batch_quantity"] != batch_qty or previous["quantity_review_required"] != 0
         )
         if any(previous[name] != value for name, value in fields.items()):
             self.repo.update_qty(
                 row["id"],
                 **fields,
-                reviewed_batch_quantity=batch_qty if reviewed else previous["reviewed_batch_quantity"],
-                quantity_review_required=0 if reviewed else previous["quantity_review_required"],
+                reviewed_batch_quantity=batch_qty,
+                quantity_review_required=0,
             )
             changed = True
         elif needs_review_write:

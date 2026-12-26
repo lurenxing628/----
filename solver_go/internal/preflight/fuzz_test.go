@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"aps/solver_go/internal/calendar"
+	"aps/solver_go/internal/model"
 	"aps/solver_go/internal/wire"
 )
 
@@ -62,25 +63,31 @@ type preflightFuzzHits [hitKinds]int
 // 范围内、区间为正、所指的行合乎各自口径，重叠冲突的归责段与对照段是帧里同一资源上的真实段、严格正长相交；产能概览只在宿主要求
 // 时出，无需求时供给为 0、产能不缺、没有瓶颈，够用恰是不缺、可证且没有固定后道冲突，推荐止日只在有缺口时出且晚于排产止日。
 func FuzzPreflightInvariants(f *testing.F) {
+	for _, s := range preflightFuzzSeeds {
+		f.Add(s[0], s[1])
+	}
+	f.Fuzz(func(t *testing.T, s1, s2 uint64) { checkPreflightFuzz(t, s1, s2) })
+}
+
+// TestPreflightFuzzSeedsCover 独立核对 FuzzPreflightInvariants 固定种子集合覆盖全部预期分支，避免在 fuzz worker 初始化阶段重复执行。
+func TestPreflightFuzzSeedsCover(t *testing.T) {
 	var total preflightFuzzHits
 	for _, s := range preflightFuzzSeeds {
-		hits := checkPreflightFuzz(f, s[0], s[1])
+		hits := checkPreflightFuzz(t, s[0], s[1])
 		for k := range total {
 			total[k] += hits[k]
 		}
-		f.Add(s[0], s[1])
 	}
 	for k, n := range total {
 		if n == 0 {
-			f.Fatalf("种子语料没有命中%s", preflightHitNames[k])
+			t.Fatalf("种子语料没有命中%s", preflightHitNames[k])
 		}
 	}
 	named := make([]string, hitKinds)
 	for k, n := range total {
 		named[k] = fmt.Sprintf("%s=%d", preflightHitNames[k], n)
 	}
-	f.Logf("种子语料命中 %s", strings.Join(named, " "))
-	f.Fuzz(func(t *testing.T, s1, s2 uint64) { checkPreflightFuzz(t, s1, s2) })
+	t.Logf("种子语料命中 %s", strings.Join(named, " "))
 }
 
 func checkPreflightFuzz(t testing.TB, s1, s2 uint64) preflightFuzzHits {
@@ -190,7 +197,6 @@ func randomPreflight(rng *rand.Rand) *world {
 		w.req.PfFrozenSegs = nil
 	}
 	if rng.IntN(3) != 0 || g.focusOp >= 0 {
-		w.req.ResourceAdmission = true
 		mc, oc := w.req.MachineCount, w.req.OperatorCount
 		if g.focusOp >= 0 {
 			w.unproven(nil, nil)
@@ -472,6 +478,10 @@ func (g *preflightGen) propagate() {
 // checkPreflight 核一帧并把命中的分支记进 hits；每帧都断言核到了至少一条自制保留种子行的保留标记。
 func checkPreflight(t testing.TB, req wire.PreflightRequest, hits *preflightFuzzHits) {
 	t.Helper()
+	env, rejection, ok := model.AdmitPreflight(req)
+	if !ok {
+		t.Fatalf("合法预检帧被 model 拒绝：%+v\n%+v", rejection, req)
+	}
 	resp, rejection, ok := Run(req)
 	if !ok {
 		t.Fatalf("合法预检帧被拒：%+v\n%+v", rejection, req)
@@ -571,7 +581,7 @@ func checkPreflight(t testing.TB, req wire.PreflightRequest, hits *preflightFuzz
 			fail("宿主分类为跳过的行 %d 上的种子 %d 没有问题", s.OpIdx, i)
 		}
 	}
-	checkPreflightTables(fail, req, resp, ledgerOf, inCycle, hits)
+	checkPreflightTables(fail, &env, req, resp, ledgerOf, inCycle, hits)
 	checkPreflightCapacity(fail, req, resp, hits)
 }
 
@@ -589,7 +599,7 @@ func (s scanSpan) on(resource uint32) bool { return s.machine == resource || s.o
 // 行；已开工倒置的行确已开工、首开早于前道完工；后道首开挡住的行与暂停提示的行都是终态待排、不带保留标记，从下界（不早于自身
 // 放行）开工赶不上后道首开。
 func checkPreflightTables(
-	fail func(string, ...any), req wire.PreflightRequest, resp wire.PreflightResponse, ledgerOf []int, inCycle []bool,
+	fail func(string, ...any), env *model.PreflightEnv, req wire.PreflightRequest, resp wire.PreflightResponse, ledgerOf []int, inCycle []bool,
 	hits *preflightFuzzHits,
 ) {
 	n, mc := uint32(len(req.PfOps)), req.MachineCount
@@ -762,18 +772,27 @@ func checkPreflightTables(
 		}
 		hits[hitOrderViolation]++
 	}
-	// cannotBeat：行 row 从 lowerUs 开工赶不上 succUs——外协按周期，自制正工时要严格早于首开，零工时可以同刻。
+	// cannotBeat：行 row 从 lowerUs 起按真实日历与工时（外协按周期）赶不上 succUs，且确为截止越界而非视界无班段。
+	maxDay := calendar.SearchEndDay(req.WindowStartUs)
 	cannotBeat := func(row uint32, lowerUs, succUs int64) bool {
 		c := req.PfChain[row]
-		switch {
-		case lowerUs < c.ReleaseUs:
+		if lowerUs < c.ReleaseUs {
 			return false
-		case c.External:
-			return lowerUs+c.ExtCycleUs > succUs
-		case c.SlotWorkUs > 0:
-			return lowerUs >= succUs
 		}
-		return lowerUs > succUs
+		if c.External {
+			return lowerUs+c.ExtCycleUs > succUs
+		}
+		deadline := false
+		for _, operator := range env.Pool(env.ChainCombo(int(row), c.IssueBits)).Candidates {
+			_, _, st := env.ForwardBounded(operator, c.Urgent, lowerUs, c.SlotWorkUs, maxDay, true, succUs)
+			if st == calendar.ForwardOK {
+				return false
+			}
+			if st == calendar.ForwardDeadlineExceeded {
+				deadline = true
+			}
+		}
+		return deadline
 	}
 	pendingRow := func(row uint32) bool {
 		st := resp.RowStates[row]

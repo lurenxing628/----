@@ -262,7 +262,7 @@ class WorkbenchRunService:
         }
 
         def admit_ticket():
-            # 查过永久回执之后、核写票与现场重查之前，检查票先纯内存准入：过期即 409 snapshot_stale。
+            # 查过已提交回执之后、核写票与现场重查之前，检查票先纯内存准入：过期即 409 snapshot_stale。
             admitted_input = self.input_admitter(input_ref)
             ticket = self.context_admitter(write_token, input_ref, "scheduling.run")
             if not self.integration_enabled:
@@ -283,12 +283,11 @@ class WorkbenchRunService:
                 )
             return self._prepare_admission(admission, input_ref, request_key, now), loaded.facts.stamp
 
-        def confirm_in_lock(admitted, facts_changed):
-            # 库自第一阶段读事实起未变时，那时核过的 _require_unused_input 仍成立；
-            # 若库已变（含并发请求先用掉同一 input_ref），层 ② 永久禁令必须先于层 ③ 核票拒绝 input_already_used。
+        def confirm_in_lock(admitted):
+            # 最终写锁下、回执重放之后始终点查目标 input_ref 的永久消费事实：即使生产预检来源修订未变且先前使用该
+            # 检查票的任务已完成，不同键复用同一检查票仍须先于核票与来源校验拒绝 input_already_used。
             _admitted_input, ticket = admitted
-            if facts_changed:
-                self._require_unused_input(input_ref)
+            self._require_unused_input(input_ref)
             # 锁内重新准入检查票：等锁期间到期即 409 snapshot_stale。
             self.input_admitter(input_ref)
             ticket.confirm_live()

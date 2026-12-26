@@ -28,22 +28,13 @@ _WS_RE = re.compile(r"\s+")
 _CHECK_RE = re.compile(r"\bCHECK\s*\(", re.IGNORECASE)
 
 
-def test_identical_schema_text_is_normalized_once_but_changed_ddl_is_not_reused(monkeypatch):
+def test_canonical_sql_strips_line_comments_and_preserves_quoted_defaults():
     from core.infrastructure import workbench_metadata_schema as schema
 
-    original, calls = schema._strip_line_comments, []
-    schema.canonical_sql.cache_clear()
-
-    def strip(sql):
-        calls.append(sql)
-        return original(sql)
-
-    monkeypatch.setattr(schema, "_strip_line_comments", strip)
     first = "CREATE TABLE sample (value TEXT DEFAULT '--keep') -- ignore\n;"
     changed = first.replace("'--keep'", "'--changed'")
-    assert schema.canonical_sql(first) == schema.canonical_sql(first)
-    assert schema.canonical_sql(changed) != schema.canonical_sql(first)
-    assert calls == [first, changed]
+    assert schema.canonical_sql(first) == "CREATE TABLE sample(value TEXT DEFAULT '--keep')"
+    assert schema.canonical_sql(changed) == "CREATE TABLE sample(value TEXT DEFAULT '--changed')"
 
 
 def _normalize_sql(sql: Any) -> str:
@@ -221,7 +212,9 @@ def test_fresh_schema_matches_ddl_baseline_and_generated_schema_text(tmp_path: P
     )
 
 
-@pytest.mark.parametrize("outdated_version", [4, 43, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55])
+@pytest.mark.parametrize(
+    "outdated_version", sorted({4, 43, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, CURRENT_SCHEMA_VERSION - 1})
+)
 def test_outdated_schema_version_is_rejected_without_silent_migration(tmp_path: Path, outdated_version: int) -> None:
     db_path = build_fresh_database(tmp_path / f"v{outdated_version}")
     conn = get_connection(str(db_path))
@@ -390,12 +383,15 @@ def test_history_entry_adoption_check_rejects_pending_and_accepts_direct_receipt
 ) -> None:
     import json
 
+    from data.repositories.schedule_plan_query_repo import official_adoption_entry
     from tests.workbench.wb_catalog_support import ensure_history_head
 
     db_path = build_fresh_database(tmp_path)
     conn = get_connection(str(db_path))
     request_key = "adopt-req-" + source_kind
     receipt_ref = "a" * 32
+    source_ref = "f" * 48
+    ref_column = "candidate_ref" if source_kind == "candidate_adoption" else "scenario_ref"
     adopted_at = "2026-10-18T17:30:00"
     committed_at = "2026-10-18T09:30:00Z"
     times_json = json.dumps({"adopted_at": adopted_at, "committed_at_utc": committed_at})
@@ -433,13 +429,22 @@ def test_history_entry_adoption_check_rejects_pending_and_accepts_direct_receipt
                 ("adoption:" + receipt_ref, source_kind, adopted_at, plan_ref, receipt_ref, request_key, times_json),
             )
         conn.execute(
-            """
+            f"""
             INSERT INTO WorkbenchHistoryEntries(
                 entry_ref, timeline, source_kind, state, occurred_at, occurred_day, occurred_us,
-                plan_ref, plan_version, receipt_ref, request_key, selection_json, times_json, objective_json
-            ) VALUES (?, 'official', ?, 'committed', ?, '2026-10-18', 100, ?, 1, ?, ?, '{}', ?, '{}')
+                {ref_column}, plan_ref, plan_version, receipt_ref, request_key, selection_json, times_json, objective_json
+            ) VALUES (?, 'official', ?, 'committed', ?, '2026-10-18', 100, ?, ?, 1, ?, ?, '{{}}', ?, '{{}}')
             """,
-            ("adoption:" + receipt_ref, source_kind, adopted_at, plan_ref, receipt_ref, request_key, times_json),
+            (
+                "adoption:" + receipt_ref,
+                source_kind,
+                adopted_at,
+                source_ref,
+                plan_ref,
+                receipt_ref,
+                request_key,
+                times_json,
+            ),
         )
         conn.commit()
         row = dict(
@@ -449,6 +454,7 @@ def test_history_entry_adoption_check_rejects_pending_and_accepts_direct_receipt
                 (request_key,),
             ).fetchone()
         )
+        adopted_entry = official_adoption_entry(conn, source_kind=source_kind, ref_value=source_ref)
     finally:
         conn.close()
 
@@ -462,6 +468,12 @@ def test_history_entry_adoption_check_rejects_pending_and_accepts_direct_receipt
         "adopted_at": adopted_at,
         "committed_at_utc": committed_at,
     }
+    assert adopted_entry is not None
+    assert (adopted_entry["receipt_ref"], adopted_entry["committed_at_utc"], adopted_entry["version"]) == (
+        receipt_ref,
+        committed_at,
+        1,
+    )
 
 
 def test_schedule_rows_reference_the_version_batch_head(tmp_path: Path) -> None:
@@ -491,18 +503,21 @@ def test_run_catalog_machines_are_permanent(tmp_path: Path) -> None:
     run_ref = "b" * 48
     request_key = "req-catalog-machines-0001"
     try:
-        conn.execute(
-            """INSERT INTO WorkbenchCommandReceipts(
-                request_key, receipt_ref, action, context_ref, outcome_json, input_json, committed_at_utc
-            ) VALUES (?, ?, 'scheduling.run', 'in-catalog-machines', '{"result":"committed"}', '{}', '2026-10-18T08:00:00Z')""",
-            (request_key, "c" * 32),
-        )
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+            conn.execute(
+                """INSERT INTO WorkbenchRunJobs(
+                    run_ref, request_key, input_ref, normalized_input_json,
+                    revisions_json, conditions_archive_json, execution_json, dispositions_json,
+                    accepted_at, state
+                ) VALUES (?, ?, 'in-catalog-machines', '{}', '{}', '{}', '[]', '{}', '2026-10-18T08:00:00', 'queued')""",
+                (run_ref, request_key),
+            )
         conn.execute(
             """INSERT INTO WorkbenchRunJobs(
                 run_ref, request_key, input_ref, normalized_input_json,
                 revisions_json, conditions_archive_json, execution_json, dispositions_json,
                 accepted_at, state
-            ) VALUES (?, ?, 'in-catalog-machines', '{}', '{}', '{}', '[]', '{}', '2026-10-18T08:00:00', 'queued')""",
+            ) VALUES (?, ?, 'in-catalog-machines', '{}', '{}', '{}', '[]', '{}', '2026-10-18T08:00:00.000000', 'queued')""",
             (run_ref, request_key),
         )
         conn.execute(
@@ -558,11 +573,11 @@ def test_v48_execution_report_identity_trigger_and_unified_dashboard_external_it
         ).fetchone()[0]
         conn.execute(
             """INSERT INTO WorkbenchProductionReports(
-                report_ref, report_no, report_no_generated, operation_ref, recorded_against_task_ref,
+                report_ref, report_no, operation_ref, recorded_against_task_ref,
                 recorded_against_plan_ref, source, recorded_at,
                 current_revision_ref, revision_count, voided, completed_quantity, remark,
                 current_local_operator, current_declared_operator
-            ) VALUES (?, 'RPT-0001', 0, ?, ?, ?, 'manual', '2026-10-18T09:00:00', ?, 1, 0, 5, 'initial', 'op1', 'op1')""",
+            ) VALUES (?, 'RPT-0001', ?, ?, ?, 'manual', '2026-10-18T09:00:00', ?, 1, 0, 5, 'initial', 'op1', 'op1')""",
             (report_ref, op_ref, task_ref, plan_ref, "5" * 48),
         )
         assert (
@@ -581,22 +596,12 @@ def test_v48_execution_report_identity_trigger_and_unified_dashboard_external_it
         )
 
         # 永久身份列不可变，且禁止删除
-        assert (
-            conn.execute(
-                "SELECT report_no_generated FROM WorkbenchProductionReports WHERE report_ref=?", (report_ref,)
-            ).fetchone()[0]
-            == 0
-        )
         with pytest.raises(sqlite3.IntegrityError, match="execution report identity is immutable"):
             conn.execute("UPDATE WorkbenchProductionReports SET report_no='RPT-0002' WHERE report_ref=?", (report_ref,))
-        with pytest.raises(sqlite3.IntegrityError, match="execution report identity is immutable"):
-            conn.execute(
-                "UPDATE WorkbenchProductionReports SET report_no_generated=1 WHERE report_ref=?", (report_ref,)
-            )
         with pytest.raises(sqlite3.IntegrityError, match="execution ledger is append-only"):
             conn.execute("DELETE FROM WorkbenchProductionReports WHERE report_ref=?", (report_ref,))
 
-        # 外协登记（17 列内联最新事实）自动在统一 WorkbenchDashboardItems 生成 category='external' 条目
+        # 外协登记（17 列内联最新事实）不预插看板表，按需处置时使用确定性 external-<48hex> 身份写入 WorkbenchDashboardStates
         conn.execute(
             """INSERT INTO WorkbenchOutsourcingReceipts(
                 outsourcing_ref, target_kind, batch_ref, supplier_ref, origin_json, identity_json, created_at,
@@ -609,15 +614,22 @@ def test_v48_execution_report_identity_trigger_and_unified_dashboard_external_it
             )""",
             (outsourcing_ref, batch_ref, supplier_ref, "6" * 48),
         )
-        ext_item = conn.execute(
-            "SELECT category, batch_ref, task_ref, outsourcing_ref FROM WorkbenchDashboardItems WHERE outsourcing_ref=?",
-            (outsourcing_ref,),
-        ).fetchone()
-        assert tuple(ext_item) == ("external", None, None, outsourcing_ref)
+        ext_item_ref = f"external-{outsourcing_ref}"
+        conn.execute(
+            "INSERT INTO WorkbenchDashboardStates("
+            "item_ref, category, batch_ref, task_ref, outsourcing_ref, revision, handling_json, origin_json, updated_at"
+            ") VALUES (?, 'external', NULL, NULL, ?, 1, '{}', '{}', '2026-10-18T09:00:00')",
+            (ext_item_ref, outsourcing_ref),
+        )
+        assert conn.execute(
+            "SELECT category, batch_ref, task_ref, outsourcing_ref FROM WorkbenchDashboardStates WHERE item_ref=?",
+            (ext_item_ref,),
+        ).fetchone()[:] == ("external", None, None, outsourcing_ref)
         dashboard_history_cols = {
             row[1] for row in conn.execute("PRAGMA table_info(WorkbenchDashboardHistory)").fetchall()
         }
         assert "source_facts_json" not in dashboard_history_cols
+        assert "receipt_ref" in dashboard_history_cols
         outsourcing_facts_cols = {
             row[1] for row in conn.execute("PRAGMA table_info(WorkbenchOutsourcingFacts)").fetchall()
         }
@@ -632,10 +644,15 @@ def test_v48_execution_report_identity_trigger_and_unified_dashboard_external_it
             "instance_modified",
         ]
         user_tables = set(_user_tables(conn))
-        assert "OperationExecutionStates" in user_tables
+        assert {"OperationExecutionStates", "WorkbenchOperatorProfiles"} <= user_tables
         assert not (
             user_tables
             & {
+                "ScheduleConfig",
+                "ScheduleVersionSeq",
+                "WorkbenchDashboardItems",
+                "WorkbenchDashboardDowntimeRefs",
+                "WorkbenchSupplierProfiles",
                 "WorkbenchDashboardExternalItems",
                 "WorkbenchDashboardExternalStates",
                 "WorkbenchDashboardExternalHistory",

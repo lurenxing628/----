@@ -193,7 +193,7 @@ def _catalog(collection):
         **numbers,
     )
     token = request.args.get("snapshot_ref")
-    service = WorkbenchTrialCatalogService(g.db)
+    service = WorkbenchTrialCatalogService(g.db, context_factory=issue_write_context)
     if token is not None:
         binding = resolve_read_snapshot(token)
         data, snapshot = service.catalog(

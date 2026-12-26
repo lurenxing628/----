@@ -1,6 +1,5 @@
 import React from './shared/runtime/react.js';
 import B from './BatchContract.js';
-import { Button, Field } from './ResourceControls.jsx';
 import { display, rawDateEntries } from './BatchControls.jsx';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
@@ -142,36 +141,6 @@ function readSplitQuantity(text) {
     ? { quantity, invalid: failure(INVALID_QUANTITY, { fields: [{ path: 'quantity', message: INVALID_QUANTITY }] }) }
     : { quantity, invalid: null };
 }
-// 详情拆批的数量：有物料需求时可留空，没有物料需求必须填，由后端判定。数量是确认窗的草稿（value / onChange 由确认窗持有），
-// 改数量由宿主撤下旧预检（onEdit）。
-function SplitQuantity({ value, onChange, disabled, loading, error, onPreview, onEdit }) {
-  const [invalid, setInvalid] = React.useState(null);
-  function inspect() {
-    if (disabled) return;
-    const read = readSplitQuantity(value);
-    setInvalid(read.invalid);
-    if (read.invalid === null) onPreview({ quantity: read.quantity });
-  }
-  return (
-    <div className="toolbar">
-      <Field label="拆出数量" path="quantity" error={invalid || error} hint={SPLIT_BLANK + '。'}>
-        <input
-          inputMode="numeric"
-          value={value}
-          disabled={disabled}
-          onChange={(event) => {
-            onChange(event.target.value);
-            setInvalid(null);
-            onEdit();
-          }}
-        />
-      </Field>
-      <Button icon="refresh-cw" busy={loading} disabled={disabled} onClick={inspect}>
-        预检可开工数量
-      </Button>
-    </div>
-  );
-}
 // 拆批预检的数量、编号与物料分配：运行页的拆批面板与批次详情的拆批窗共用。
 function SplitPlan({ preview }) {
   return (
@@ -284,4 +253,4 @@ function UnsplitPlan({ preview }) {
   );
 }
 
-export { BulkRows, GenerationRows, SplitQuantity, SplitPlan, UnsplitPlan, readSplitQuantity, SPLIT_BLANK };
+export { BulkRows, GenerationRows, SplitPlan, UnsplitPlan, readSplitQuantity, SPLIT_BLANK };

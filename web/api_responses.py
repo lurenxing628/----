@@ -86,26 +86,6 @@ def failure(code, message, status, *, fields=None, request_ref=None):
     )
 
 
-def log_maintenance_detection_failure(logger: Any, exc: BaseException) -> str:
-    request_ref = uuid.uuid4().hex
-    logger.error(
-        "系统状态检测失败，已中止请求 request_ref=%s：%s",
-        request_ref,
-        exc.__cause__ if exc.__cause__ is not None else exc,
-    )
-    return request_ref
-
-
-def maintenance_detection_failure(logger: Any, exc: BaseException) -> Response:
-    request_ref = log_maintenance_detection_failure(logger, exc)
-    return failure(
-        "request_failed",
-        "系统状态检测失败，这次操作没有执行。请稍后重试；仍不行请联系维护人员，并告知下方编号。",
-        500,
-        request_ref=request_ref,
-    )
-
-
 def _query_meta(snapshot):
     return {
         "request_ref": uuid.uuid4().hex,

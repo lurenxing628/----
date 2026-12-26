@@ -147,6 +147,7 @@ function RunAdoptionAction({
     try {
       values = A.input(draft);
     } catch (e) {
+      previewSession.clearError();
       setFailure({ ...NO_FAILURE, error: e });
       return;
     }
@@ -155,7 +156,10 @@ function RunAdoptionAction({
   }
   async function replay() {
     if (externalLocked || lock.current || refreshLock.isRefreshing() || !intentKey.isUnconfirmed()) return;
-    return dispatchAdopt(intentKey.frozen());
+    return intentKey.runReplay(dispatchAdopt, (e, entry) => {
+      previewSession.clearError();
+      if (alive.current) setFailure(commandFailure(e, entry.writeToken, false));
+    });
   }
   async function close(detail) {
     if (lock.current || refreshLock.isRefreshing()) return;

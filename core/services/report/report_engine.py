@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 from fractions import Fraction
-from typing import Any, BinaryIO, Callable, ClassVar, Dict, List, Optional, Tuple
+from typing import Any, ClassVar, Dict, List, Optional, Tuple
 
 from core.infrastructure.kernel_session import default_kernel_session
 from core.infrastructure.wire_codec import (
@@ -23,7 +23,6 @@ from core.infrastructure.wire_codec import (
     TaskInputRow,
 )
 from core.models.duration import rounded_hours
-from core.models.report_export import ReportExport, ReportExportDecision
 from core.models.schedule_plan_resolution import SchedulePlanResolution
 from core.models.workbench_capacity_issues import issue
 from core.models.workbench_command import WorkbenchCommandRejected
@@ -36,12 +35,15 @@ from core.services.workbench.facts.calendar_facts import (
     calendar_read_span,
 )
 from core.services.workbench.facts.calendar_inputs import facts_calendar_encoder
+from core.services.workbench.facts.history_documents import group_frozen_segments
 from core.services.workbench.facts.project_frame import ProjectFrame
 from core.services.workbench.facts.resource_intervals import OccupancyQueries
+from core.services.workbench.plan.occupancy import build_version_occupancy
 from core.shared.local_datetime import LocalWindow, datetime_to_us
 from data.repositories.machine_downtime_repo import MachineDowntimeRepository
 from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository
-from data.repositories.schedule_planned_basis_repo import SchedulePlannedBasisRepository
+from data.repositories.schedule_version_archive_repo import ScheduleVersionArchiveRepository
+from data.repositories.workbench_identity_repo import WorkbenchIdentityRepository
 
 # 整窗占用率的计算方式版本：班表内有效占用 ÷ 机位可用容量，导出与页面一并标注。
 METRIC_VERSION = "available_occupancy_v2"
@@ -57,14 +59,14 @@ class ReportEngine:
     """Calculate current reports; workbench owns plan selection and exports."""
 
     XLSX_CONTENT_TYPE: ClassVar[str] = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-    EXPORT_DIRECT_MAX_ROWS: ClassVar[int] = 2000
-    EXPORT_STREAM_MAX_ROWS: ClassVar[int] = 20000
+    EXPORT_MAX_ROWS: ClassVar[int] = 20000
 
     def __init__(self, conn, logger=None):
         self.conn = conn
         self.machine_downtime_repo = MachineDowntimeRepository(conn, logger=logger)
         self.plan_query_repo = SchedulePlanQueryRepository(conn, logger=logger)
-        self.planned_basis_repo = SchedulePlannedBasisRepository(conn, logger=logger)
+        self.archive_repo = ScheduleVersionArchiveRepository(conn, logger=logger)
+        self.identity_repo = WorkbenchIdentityRepository(conn, logger=logger)
 
     @staticmethod
     def _bound_window_rows(rows):
@@ -76,47 +78,61 @@ class ReportEngine:
             )
         return rows
 
-    @classmethod
-    def build_export_decision(cls, estimated_rows: int) -> ReportExportDecision:
-        if estimated_rows <= cls.EXPORT_DIRECT_MAX_ROWS:
-            return ReportExportDecision(mode="direct", estimated_rows=estimated_rows)
-        if estimated_rows <= cls.EXPORT_STREAM_MAX_ROWS:
-            return ReportExportDecision(mode="stream", estimated_rows=estimated_rows)
-        return ReportExportDecision(mode="reject_need_async", estimated_rows=estimated_rows)
-
-    def _build_xlsx_export(
-        self,
-        *,
-        filename: str,
-        decision: ReportExportDecision,
-        build_direct: Callable[[], BinaryIO],
-        build_stream: Callable[[], BinaryIO],
-    ) -> ReportExport:
-        data = build_stream() if decision.mode == "stream" else build_direct()
-        return ReportExport(
-            filename=filename,
-            content_type=self.XLSX_CONTENT_TYPE,
-            data=data,
-            estimated_rows=decision.estimated_rows,
-        )
-
     def utilization_facts(self, resolution: SchedulePlanResolution, start: date, end: date) -> Dict[str, Any]:
-        """读事务内：按计划基准只读统计窗口里占时长的本厂正时长正式计划工序原始行（外协与点事件在 SQL 层即排除，
-        不计入上限），再按它们占用的设备、人员读日历上下文要用的原始行（统计窗前一日起到窗末日；超出读取上限时只记
-        上限原因、不读）；投影与占用计算留给读事务外的 ``utilization_report``。"""
+        """读事务内：按本版在用自制工序读取统计窗口里占时长的正时长计划余段与冻结历史实占段（按工序数计上限，
+        外协、点事件与已退出在用的行在 SQL 层即排除），复用 ``plan/occupancy.py`` 完成永久资源身份映射与
+        ``arrangement_segments`` 分段展开，再按所涉活跃设备、人员读取日历上下文原始行；投影与占用计算留给读事务外的
+        ``utilization_report``。"""
         start_dt, end_dt_excl = _report_window(start, end)
+        win_start_us, win_end_us = datetime_to_us(start_dt), datetime_to_us(end_dt_excl)
         schedule_rows = self._bound_window_rows(
-            self.planned_basis_repo.list_detail_rows_between(
+            self.plan_query_repo.list_utilization_operation_rows(
                 version=resolution.version,
                 start=start_dt,
                 end=end_dt_excl,
                 limit=MAX_WINDOW_OPERATIONS,
             )
         )
-        resource_ids = {
-            kind: sorted({row[kind + "_id"] for row in schedule_rows if row[kind + "_id"] is not None})
-            for kind in _KINDS
-        }
+        op_refs = [row["operation_ref"] for row in schedule_rows]
+        frozen_by_op = (
+            group_frozen_segments(self.archive_repo.list_frozen_segments(resolution.version, operation_refs=op_refs))
+            if op_refs
+            else {}
+        )
+        occupancy = build_version_occupancy(frozen_by_op, schedule_rows, self.identity_repo.map_by_refs)
+        segments: List[Dict[str, Any]] = []
+        resource_sets: Dict[str, set] = {kind: set() for kind in _KINDS}
+        for row in schedule_rows:
+            op_ref = row["operation_ref"]
+            for seg in occupancy.row_segments(row):
+                seg_start_us, seg_end_us = datetime_to_us(seg.start), datetime_to_us(seg.end)
+                if seg_start_us >= win_end_us or seg_end_us <= win_start_us:
+                    continue
+                is_actual = seg.role == "actual"
+                if is_actual:
+                    machine_key = occupancy.resource_key("machine", seg.machine["ref"])
+                    operator_key = occupancy.resource_key("operator", seg.operator["ref"])
+                    machine_label, operator_label = seg.machine["label"], seg.operator["label"]
+                else:
+                    machine_key, operator_key = row["machine_id"], row["operator_id"]
+                    machine_label, operator_label = row["machine_label"], row["operator_label"]
+                if machine_key is not None:
+                    resource_sets["machine"].add(machine_key)
+                if operator_key is not None:
+                    resource_sets["operator"].add(operator_key)
+                segments.append(
+                    {
+                        "operation_ref": op_ref,
+                        "start_us": seg_start_us,
+                        "end_us": seg_end_us,
+                        "machine_key": machine_key,
+                        "machine_label": machine_label,
+                        "operator_key": operator_key,
+                        "operator_label": operator_label,
+                        "actual": is_actual,
+                    }
+                )
+        resource_ids = {kind: sorted(resource_sets[kind]) for kind in _KINDS}
         calendar_rows, calendar_limit = None, None
         if resource_ids["machine"] or resource_ids["operator"]:
             span = calendar_read_span(LocalWindow(start_dt, end_dt_excl, end_inclusive=False))
@@ -125,15 +141,27 @@ class ReportEngine:
                 reader = CalendarFacts(self.conn)
                 try:
                     reader.calendar(
-                        span.first_policy_date.isoformat(), span.last_policy_date.isoformat(), resource_ids["operator"]
+                        span.first_policy_date.isoformat(),
+                        span.last_policy_date.isoformat(),
+                        resource_ids["operator"],
                     )
-                    reader.resource_states(resource_ids["machine"], resource_ids["operator"], start_dt, end_dt_excl)
+                    reader.resource_states(
+                        resource_ids["machine"],
+                        resource_ids["operator"],
+                        start_dt,
+                        end_dt_excl,
+                    )
                     calendar_rows = reader.rows
                 except ProjectionLimit as exc:
                     calendar_limit = str(exc)
+        resolved_identities = {
+            kind: {key: ident.ref for key, ident in occupancy.identities[kind].items() if key in resource_sets[kind]}
+            for kind in _KINDS
+        }
         return {
-            "schedule_rows": schedule_rows,
+            "segments": segments,
             "resource_ids": resource_ids,
+            "resolved_identities": resolved_identities,
             "calendar_rows": calendar_rows,
             "calendar_limit": calendar_limit,
             "start_dt": start_dt,
@@ -178,18 +206,19 @@ class ReportEngine:
         }
 
 
-def _resource_groups(schedule_rows) -> Dict[Tuple[str, str], Dict[str, Any]]:
-    """每个被占用的设备、人员：计划任务数与名称（取最后一行的）。"""
+def _resource_groups(segments) -> Dict[Tuple[str, str], Dict[str, Any]]:
+    """每个被占用的设备、人员：窗口内不同工序数（按 ``operation_ref`` 去重）与名称。"""
     groups: Dict[Tuple[str, str], Dict[str, Any]] = {}
-    for row in schedule_rows:
+    for seg in segments:
+        op_ref = seg["operation_ref"]
         for kind in _KINDS:
-            key = row[kind + "_id"]
+            key = seg[kind + "_key"]
             if key is None:
                 continue
-            group = groups.setdefault((kind, key), {"task_count": 0, "label": None})
-            group["task_count"] += 1
-            group["label"] = row[kind + "_name"]
-    return groups
+            group = groups.setdefault((kind, key), {"op_refs": set(), "label": None})
+            group["op_refs"].add(op_ref)
+            group["label"] = seg[kind + "_label"]
+    return {res: {"task_count": len(info["op_refs"]), "label": info["label"]} for res, info in groups.items()}
 
 
 #: 一个资源的整窗占用格（容量未知时为 None）与日历问题。
@@ -198,7 +227,8 @@ _Measured = Tuple[Optional[OccCellRow], List[Dict[str, Any]]]
 
 def _project_utilization(facts, groups) -> Dict[Tuple[str, str], _Measured]:
     """每个资源的整窗占用格（容量未知时为 None）连同日历问题。整份报表一帧：
-    日历日位给出各资源在统计窗上的逐日已知判定，计划占用位在同一投影上算整窗容量与占用；资源记录缺失或日历未读时不查。"""
+    日历日位给出各资源在统计窗上的逐日已知判定，占用位在同一投影上按工序编号归并多段算整窗容量与占用；
+    资源记录缺失或日历未读时不查。"""
     rows, limit = facts["calendar_rows"], facts["calendar_limit"]
     result: Dict[Tuple[str, str], _Measured] = {}
     if rows is None:
@@ -217,11 +247,11 @@ def _project_utilization(facts, groups) -> Dict[Tuple[str, str], _Measured]:
     occupancy = OccupancyQueries(frame)
     bounds = datetime_to_us(facts["start_dt"]), datetime_to_us(facts["end_dt_excl"])
     source = occupancy.source(*bounds, cross_window=False)
-    op_index: Dict[Any, int] = {}
-    for row in facts["schedule_rows"]:
-        op = op_index.setdefault(row["op_id"], len(op_index))
-        arrangement = frame.arrangement(row["start_us"], row["end_us"], op, row["machine_id"], row["operator_id"])
-        occupancy.row(source, arrangement, actual=False)
+    op_index: Dict[str, int] = {}
+    for seg in facts["segments"]:
+        op = op_index.setdefault(seg["operation_ref"], len(op_index))
+        arrangement = frame.arrangement(seg["start_us"], seg["end_us"], op, seg["machine_key"], seg["operator_key"])
+        occupancy.row(source, arrangement, actual=seg["actual"])
     day_handles = [days.projection(kind, key, *bounds) for kind, key in queried]
     occ_handles = [occupancy.window(occupancy.subject(source, kind, key), *bounds, whole=True) for kind, key in queried]
     days.submit(need_pieces=False, need_owned=False)
@@ -240,10 +270,10 @@ def _project_utilization(facts, groups) -> Dict[Tuple[str, str], _Measured]:
 
 
 def utilization_report(facts: Dict[str, Any]) -> Dict[str, Any]:
-    """读事务外：按资源汇总统计窗口里的计划工序，一次内核调用投影各资源的日历并算班表内占用，再换算成整窗占用率。
-    同类资源按班表内占用的整数微秒从大到小排，容量算不出来的排最后，同值按编号。"""
-    groups = _resource_groups(facts["schedule_rows"])
-    measured = _project_utilization(facts, groups) if groups else {}
+    """读事务外：按资源汇总统计窗口里的真实分段占用（冻结实占 + 计划余段），一次内核调用投影各资源的日历并算班表内占用，
+    再换算成整窗占用率。同类资源按班表内占用的整数微秒从大到小排，容量算不出来的排最后，同值按编号。"""
+    groups = _resource_groups(facts["segments"])
+    measured = _project_utilization(facts, groups)
     result: Dict[str, List[Dict[str, Any]]] = {kind: [] for kind in _KINDS}
 
     def occupied_order(resource):

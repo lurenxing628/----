@@ -8,6 +8,9 @@ const INVALID = '试调数据不完整或不一致，请刷新后重试。';
 function read(path, q, signal) {
   return T.read(ROOT + path, q, { signal, timeout: 60000 });
 }
+function scenarioAdoption(scenarioRef, signal) {
+  return read('/trial/scenarios/' + encodeURIComponent(scenarioRef) + '/adoption', undefined, signal);
+}
 // 新增试调的预检与提交共用原来源与显示范围（必传，没有范围时是 {}）；提交时可附可选草稿名称（不进预检写票快照）。
 const createInput = (base, scope, name = '') => {
   const trimmed = typeof name === 'string' ? name.trim() : '';
@@ -36,6 +39,6 @@ async function command(intent, token, requestKey) {
     INVALID,
   );
 }
-const TrialAPI = { read, createInput, preview, refreshPreview, command };
-export { TrialAPI, read, createInput, preview, refreshPreview, command };
+const TrialAPI = { read, scenarioAdoption, createInput, preview, refreshPreview, command };
+export { TrialAPI, read, scenarioAdoption, createInput, preview, refreshPreview, command };
 export default TrialAPI;

@@ -10,8 +10,9 @@ import shutil
 import subprocess
 import tempfile
 import zipfile
+import zlib
 from pathlib import Path
-from typing import List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 from scripts.portable_release import (
     ARCHIVE_ROOT,
@@ -104,7 +105,7 @@ def _resolve_sevenzip_extractor(staged_tools_dir: Path) -> str:
     return extractor
 
 
-_FILE_COMPARE_CHUNK_SIZE = 65536
+_CRC_CHUNK_SIZE = 65536
 _SEVENZIP_WARNING_MARKERS = (
     "warnings:",
     "archives with warnings:",
@@ -118,17 +119,14 @@ _SEVENZIP_SUMMARY_WARNING_MARKERS = (
 )
 
 
-def _files_equal(left: Path, right: Path) -> bool:
-    if left.stat().st_size != right.stat().st_size:
-        return False
-    with left.open("rb") as left_stream, right.open("rb") as right_stream:
+def _file_crc32(path: Path) -> int:
+    crc = 0
+    with path.open("rb") as stream:
         while True:
-            left_chunk = left_stream.read(_FILE_COMPARE_CHUNK_SIZE)
-            right_chunk = right_stream.read(_FILE_COMPARE_CHUNK_SIZE)
-            if left_chunk != right_chunk:
-                return False
-            if not left_chunk:
-                return True
+            chunk = stream.read(_CRC_CHUNK_SIZE)
+            if not chunk:
+                return crc & 0xFFFFFFFF
+            crc = zlib.crc32(chunk, crc)
 
 
 def _assert_no_sevenzip_warnings(lines: List[str], action: str) -> None:
@@ -138,9 +136,11 @@ def _assert_no_sevenzip_warnings(lines: List[str], action: str) -> None:
             raise ValueError(f"Portable volumes reported archive warnings during {action}: {raw_line.strip()}")
 
 
-def _verify_volumes_header(extractor: str, volumes: List[Path], expected_total_size: int) -> None:
+def _parse_archive_listing(
+    extractor: str, volumes: List[Path], expected_total_size: int
+) -> Tuple[Dict[str, Tuple[int, int]], Set[str]]:
     result = subprocess.run(
-        [extractor, "l", "-slt", str(volumes[0])],
+        [extractor, "l", "-slt", "-sccUTF-8", str(volumes[0])],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
@@ -153,7 +153,77 @@ def _verify_volumes_header(extractor: str, volumes: List[Path], expected_total_s
     split_total_size: Optional[int] = None
     archive_physical_size: Optional[int] = None
     current_type = ""
-    for raw_line in output.splitlines():
+    actual_files: Dict[str, Tuple[int, int]] = {}
+    actual_dirs: Set[str] = set()
+    entry_path = ""
+    entry_size = ""
+    entry_attrs = ""
+    entry_folder = ""
+    entry_crc = ""
+
+    def _flush_entry() -> None:
+        nonlocal entry_path, entry_size, entry_attrs, entry_folder, entry_crc
+        if not entry_path:
+            return
+        raw_path = entry_path
+        norm = raw_path.replace("\\", "/")
+        win_attrs = entry_attrs.split(" ", 1)[0] if entry_attrs else ""
+        is_dir = (entry_folder == "+") or ("D" in win_attrs)
+        check_path = norm.rstrip("/") if is_dir else norm
+        if (
+            not check_path
+            or check_path.startswith("/")
+            or ":" in check_path
+            or any(seg in ("", ".", "..") for seg in check_path.split("/"))
+        ):
+            raise ValueError("Portable volumes contain an unsafe archive path: " + raw_path)
+        if is_dir:
+            if check_path == ARCHIVE_ROOT:
+                pass
+            elif check_path.startswith(ARCHIVE_ROOT + "/"):
+                rel_dir = check_path[len(ARCHIVE_ROOT) + 1 :]
+                if rel_dir in actual_dirs:
+                    raise ValueError("Portable volumes contain a duplicate directory entry: " + raw_path)
+                actual_dirs.add(rel_dir)
+            else:
+                raise ValueError("Portable volumes must contain a single APS_Portable root directory: " + raw_path)
+        else:
+            if not norm.startswith(ARCHIVE_ROOT + "/"):
+                raise ValueError("Portable volumes must contain a single APS_Portable root directory: " + raw_path)
+            rel_file = norm[len(ARCHIVE_ROOT) + 1 :]
+            if rel_file in actual_files:
+                raise ValueError("Portable volumes contain a duplicate file entry: " + raw_path)
+            try:
+                size = int(entry_size)
+            except ValueError as exc:
+                raise ValueError("Portable volumes contain an invalid file size: " + raw_path) from exc
+            if size < 0:
+                raise ValueError("Portable volumes contain a negative file size: " + raw_path)
+            crc_text = entry_crc.strip()
+            if size == 0:
+                if crc_text:
+                    try:
+                        crc_val = int(crc_text, 16)
+                    except ValueError as exc:
+                        raise ValueError("Portable volumes contain an invalid CRC: " + raw_path) from exc
+                    if crc_val != 0:
+                        raise ValueError("Portable volumes contain a non-zero CRC for an empty file: " + raw_path)
+                crc_int = 0
+            else:
+                if not crc_text:
+                    raise ValueError("Portable volumes missing native CRC for non-empty file: " + raw_path)
+                try:
+                    crc_int = int(crc_text, 16)
+                except ValueError as exc:
+                    raise ValueError("Portable volumes contain an invalid CRC: " + raw_path) from exc
+            actual_files[rel_file] = (size, crc_int)
+        entry_path = ""
+        entry_size = ""
+        entry_attrs = ""
+        entry_folder = ""
+        entry_crc = ""
+
+    for raw_line in output.splitlines() + [""]:
         line = raw_line.strip()
         if not in_entries:
             if line == "----------":
@@ -171,11 +241,27 @@ def _verify_volumes_header(extractor: str, volumes: List[Path], expected_total_s
                 split_total_size = int(line.split("=", 1)[1].strip())
             elif current_type == "7z" and line.startswith("Physical Size = "):
                 archive_physical_size = int(line.split("=", 1)[1].strip())
-        elif not line.startswith("Path = ") and line.lower().startswith(_SEVENZIP_SUMMARY_WARNING_MARKERS):
+            continue
+        if not raw_line.startswith("Path = ") and line.lower().startswith(_SEVENZIP_SUMMARY_WARNING_MARKERS):
             raise ValueError(f"Portable volumes reported archive warnings during listing: {line}")
+        if raw_line == "":
+            _flush_entry()
+            continue
+        if raw_line.startswith("Path = "):
+            entry_path = raw_line[7:]
+        elif raw_line.startswith("Size = "):
+            entry_size = raw_line[7:].strip()
+        elif raw_line.startswith("Attributes = "):
+            entry_attrs = raw_line[13:].strip()
+        elif raw_line.startswith("Folder = "):
+            entry_folder = raw_line[9:].strip()
+        elif raw_line.startswith("CRC = "):
+            entry_crc = raw_line[6:].strip()
+
     _assert_no_sevenzip_warnings(header_lines, "listing")
     if (
-        split_volumes != len(volumes)
+        not in_entries
+        or split_volumes != len(volumes)
         or split_total_size != expected_total_size
         or archive_physical_size != expected_total_size
     ):
@@ -184,6 +270,7 @@ def _verify_volumes_header(extractor: str, volumes: List[Path], expected_total_s
             f"files={len(volumes)} header_volumes={split_volumes} "
             f"files_bytes={expected_total_size} split_bytes={split_total_size} archive_bytes={archive_physical_size}"
         )
+    return actual_files, actual_dirs
 
 
 def _verify_volumes_match_payload(
@@ -193,48 +280,28 @@ def _verify_volumes_match_payload(
     payload: Path,
     admitted_files: List[Path],
     admitted_dirs: Set[str],
-    temporary: Path,
 ) -> None:
-    _verify_volumes_header(extractor, volumes, expected_volume_bytes)
-    verified_dir = temporary / "verified_volumes"
-    verified_dir.mkdir()
-    result = subprocess.run(
-        [extractor, "x", str(volumes[0]), "-o" + str(verified_dir), "-y", "-bsp0"],
+    actual_files, actual_dirs = _parse_archive_listing(extractor, volumes, expected_volume_bytes)
+    expected_map = {path.relative_to(payload).as_posix(): path for path in admitted_files}
+    if actual_dirs != admitted_dirs or set(actual_files) != set(expected_map):
+        raise ValueError("portable volumes do not match admitted payload")
+    for relative, expected_path in expected_map.items():
+        actual_size, actual_crc = actual_files[relative]
+        expected_size = expected_path.stat().st_size
+        if actual_size != expected_size:
+            raise ValueError("portable volumes do not match admitted payload: " + relative)
+        if expected_size > 0 and actual_crc != _file_crc32(expected_path):
+            raise ValueError("portable volumes CRC mismatch with admitted payload: " + relative)
+    test_result = subprocess.run(
+        [extractor, "t", str(volumes[0]), "-bsp0"],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
-    output = result.stdout.decode("utf-8", "replace")
-    if result.returncode != 0:
-        detail = output.strip()
-        raise ValueError("Failed to extract portable volumes for verification: " + (detail or str(result.returncode)))
-    _assert_no_sevenzip_warnings(output.splitlines(), "extraction")
-    top_entries = list(verified_dir.iterdir())
-    verified_root = verified_dir / ARCHIVE_ROOT
-    if (
-        len(top_entries) != 1
-        or top_entries[0].name != ARCHIVE_ROOT
-        or verified_root.is_symlink()
-        or not verified_root.is_dir()
-    ):
-        raise ValueError("Portable volumes must extract a single APS_Portable directory")
-    expected_map = {path.relative_to(payload).as_posix(): path for path in admitted_files}
-    actual_map = {}
-    actual_dirs = set()
-    for path in verified_root.rglob("*"):
-        if path.is_symlink():
-            raise ValueError("Portable volumes contain a symlink: " + path.relative_to(verified_root).as_posix())
-        rel = path.relative_to(verified_root).as_posix()
-        if path.is_dir():
-            actual_dirs.add(rel)
-        elif path.is_file():
-            actual_map[rel] = path
-        else:
-            raise ValueError("Portable volumes contain an unsupported entry: " + rel)
-    if actual_dirs != admitted_dirs or set(actual_map) != set(expected_map):
-        raise ValueError("portable volumes do not match admitted payload")
-    for relative, expected_path in expected_map.items():
-        if not _files_equal(actual_map[relative], expected_path):
-            raise ValueError("portable volumes do not match admitted payload")
+    test_output = test_result.stdout.decode("utf-8", "replace")
+    if test_result.returncode != 0:
+        detail = test_output.strip()
+        raise ValueError("Portable volumes failed integrity check: " + (detail or str(test_result.returncode)))
+    _assert_no_sevenzip_warnings(test_output.splitlines(), "integrity check")
 
 
 def main() -> None:
@@ -285,9 +352,7 @@ def main() -> None:
             shutil.copyfile(str(args.sevenzip / name), str(staged_tools / Path(name).name))
         extractor = _resolve_sevenzip_extractor(staged_tools)
         expected_volume_bytes = sum(item["Bytes"] for item in volume_records)
-        _verify_volumes_match_payload(
-            extractor, volumes, expected_volume_bytes, payload, files, admitted_dirs, temporary
-        )
+        _verify_volumes_match_payload(extractor, volumes, expected_volume_bytes, payload, files, admitted_dirs)
         (bootstrap / "payload").mkdir()
         prepared.mkdir()
         csv_file(bootstrap / "files.csv", file_records)

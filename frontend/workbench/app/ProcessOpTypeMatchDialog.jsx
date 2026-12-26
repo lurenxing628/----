@@ -1,14 +1,14 @@
-import React from './shared/runtime/react.js';
 import A from './ProcessActionContract.js';
-import P from './ProcessContract.js';
 import APSProcessAPI from './ProcessAPI.js';
-import { useSnapshotTicket } from './shared/session/query.js';
+import P from './ProcessContract.js';
+import { Button, CommandAction, ErrorBox, Issues, Modal, useFormErrorReveal } from './ResourceControls.jsx';
+import { Feedback } from './ResourceForms.jsx';
+import React from './shared/runtime/react.js';
 import { usePublishedPreview } from './shared/session/preview-session.js';
+import { useSnapshotTicket } from './shared/session/query.js';
 import { useWriteExpiry } from './shared/session/write-basis.js';
-import { Button, CommandAction, Modal, ErrorBox, Issues } from './ResourceControls.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchGuards from './WorkbenchGuards.js';
-import { Feedback } from './ResourceForms.jsx';
 
 const RESULT_LABELS = { update: '自动匹配', unchanged: '暂未登记', rejected: '不能提交' };
 const RESULT_TONES = { update: 'ok', unchanged: 'warn', rejected: 'danger' };
@@ -159,6 +159,9 @@ function ProcessOpTypeMatchDialog({ request, command, onClose, onCommitted }) {
   const [error, setError] = React.useState(null);
   const notified = React.useRef(null);
   const autoRan = React.useRef(false);
+  const bodyRef = React.useRef(null),
+    topErrorRef = React.useRef(null),
+    commandFeedbackRef = React.useRef(null);
   const guardId = 'process-match-op-types-' + React.useId();
 
   const preview = usePublishedPreview({
@@ -171,6 +174,8 @@ function ProcessOpTypeMatchDialog({ request, command, onClose, onCommitted }) {
     APSProcessAPI.refreshPartSnapshot(request, signal),
   );
 
+  useFormErrorReveal({ error: [error, preview.error], scopeRef: bodyRef, feedbackRef: topErrorRef });
+  useFormErrorReveal({ error: command.error, scopeRef: bodyRef, feedbackRef: commandFeedbackRef });
   const done = command.phase === 'done';
   const saved = done ? command.result.data : null;
   const result = preview.value,
@@ -298,17 +303,21 @@ function ProcessOpTypeMatchDialog({ request, command, onClose, onCommitted }) {
           </>
         }
       >
-        <div className="modal-b scroll rm-body">
+        <div className="modal-b scroll rm-body" ref={bodyRef}>
           <p>
             {scopeHint}
             只对待补工种的工序补齐已登记同名工种、归属及默认外协信息；已选工种的工序和已填工时保持不变，路线顺序也不变。
           </p>
           {preview.loading && <p role="status">正在检查可匹配的已登记工种…</p>}
-          <ErrorBox error={error} />
-          <ErrorBox error={preview.error} />
+          <div ref={topErrorRef}>
+            <ErrorBox error={error} />
+            <ErrorBox error={preview.error} />
+          </div>
           <Issues issues={(result && result.warnings) || []} />
           {data && <MatchPreview key={data.preview_ref} data={data} />}
-          <Feedback command={command} />
+          <div ref={commandFeedbackRef}>
+            <Feedback command={command} />
+          </div>
           {done && (
             <p role="status">
               已匹配 {saved.updated_part_count} 个零件、{saved.updated_operation_count}{' '}

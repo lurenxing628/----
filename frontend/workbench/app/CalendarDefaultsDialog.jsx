@@ -1,15 +1,15 @@
-import React from './shared/runtime/react.js';
 import { periodsText } from './CalendarContract.js';
-import { useQuery } from './shared/session/query.js';
-import { useGuardedRun } from './shared/session/preview-session.js';
-import { useWriteBasis } from './shared/session/write-basis.js';
+import { Button, CommandAction, ErrorBox, Modal, useFormErrorReveal } from './ResourceControls.jsx';
+import { Feedback } from './ResourceForms.jsx';
 import APSResourceAPI from './resource-api.js';
-import { Button, CommandAction, ErrorBox, Modal, focusFirstInvalid } from './ResourceControls.jsx';
+import { samePeriods } from './shared/contract/kit.js';
+import React from './shared/runtime/react.js';
+import { useGuardedRun } from './shared/session/preview-session.js';
+import { useQuery } from './shared/session/query.js';
+import { useWriteBasis } from './shared/session/write-basis.js';
+import { SavedResult } from './shared/ui/SavedResult.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkPeriodFields from './WorkPeriodFields.jsx';
-import { Feedback } from './ResourceForms.jsx';
-import { SavedResult } from './shared/ui/SavedResult.jsx';
-import { samePeriods } from './shared/contract/kit.js';
 
 // 默认工作时间每次开窗自己读，写入依据持有者留在窗内：latest 是本窗最近一次读取（重读进行中或失败时为空），
 // base 是草稿所依据的那次读取。重读到的新读取不覆盖草稿，派生成待核对，由用户选择保留草稿还是采用最新设置。
@@ -22,6 +22,7 @@ function CalendarDefaultsDialog({ command, onClose, settlement }) {
   const [base, setBase] = React.useState(null),
     [periods, setPeriods] = React.useState(null);
   const formRef = React.useRef(null),
+    feedbackRef = React.useRef(null),
     formId = React.useId(),
     done = command.phase === 'done',
     disabled = command.busy || done || request.loading,
@@ -31,9 +32,7 @@ function CalendarDefaultsDialog({ command, onClose, settlement }) {
     setBase(latest);
     setPeriods(latest.data.periods);
   }, [base, latest]);
-  React.useEffect(() => {
-    if (command.error) focusFirstInvalid(formRef.current);
-  }, [command.error]);
+  useFormErrorReveal({ error: command.error, scopeRef: formRef, feedbackRef });
   const review = base && latest && latest !== base ? latest : null;
   const localChanged = Boolean(base && periods && !samePeriods(periods, base.data.periods));
   const remoteChanged = Boolean(review && !samePeriods(review.data.periods, base.data.periods));
@@ -143,7 +142,9 @@ function CalendarDefaultsDialog({ command, onClose, settlement }) {
         )}
         {request.loading && <p role="status">正在读取默认工作时间…</p>}
         <ErrorBox error={request.error} />
-        <Feedback command={command} excludePaths={periods ? ['periods'] : []} settlement={settlement} />
+        <div ref={feedbackRef}>
+          <Feedback command={command} excludePaths={periods ? ['periods'] : []} settlement={settlement} />
+        </div>
         {!done && (request.error || stale || command.phase === 'rejected') && (
           <div className="wb-actions">
             {stale && (

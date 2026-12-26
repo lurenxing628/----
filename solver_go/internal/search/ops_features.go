@@ -152,14 +152,11 @@ func (o *ops) graphFeatures() graphFeatures {
 		featFamily:             rankOf(n, func(a, b int) int { return slices.Compare(family[a][:], family[b][:]) }),
 		featGraphBonus:         rankOf(n, compareInt64s(hybrid)),
 	}
+	rems := [basisCount][]int64{basisSuccessor: remS, basisBatch: remB}
 	for v := range basisCount {
 		d := due[v]
 		r := shared
-		rem := remS
-		if basis(v) == basisBatch {
-			rem = remB
-		}
-		r[featRemaining] = rankOf(n, compareInt64s(rem))
+		r[featRemaining] = rankOf(n, compareInt64s(rems[v]))
 		r[featDueBudget] = rankOf(n, func(a, b int) int { return cmp.Compare(d[a].budget, d[b].budget) })
 		r[featSlack] = rankOf(n, func(a, b int) int { return cmp.Compare(d[a].slack, d[b].slack) })
 		r[featDuePressure] = rankOf(n, func(a, b int) int { return compareFrac(d[a].pressure, d[b].pressure) })
@@ -393,18 +390,19 @@ func saturatedSpans(xs []span, cap int) []span {
 	return out
 }
 
-// unionSpans 是两张按起点升序的阻塞表的并集：双指针按起点归并，再沿覆盖前沿（已输出段的终点）切成互不相交的正长段（被前面覆盖掉的
+// unionSpans 是两张阻塞表的并集：合并后按起点升序，再沿覆盖前沿（已输出段的终点）切成互不相交的正长段（被前面覆盖掉的
 // 部分切掉，整段被覆盖的不输出）。输出按起点严格递增，终点也严格递增。
 func unionSpans(a, b []span) []span {
-	out := make([]span, 0, len(a)+len(b))
-	i, j := 0, 0
-	for range len(a) + len(b) {
-		var x span
-		if j == len(b) || i < len(a) && a[i].lo == min(a[i].lo, b[j].lo) {
-			x, i = a[i], i+1
-		} else {
-			x, j = b[j], j+1
-		}
+	if len(a) == 0 {
+		return b
+	}
+	if len(b) == 0 {
+		return a
+	}
+	all := slices.Concat(a, b)
+	slices.SortFunc(all, func(x, y span) int { return cmp.Compare(x.lo, y.lo) })
+	out := all[:0]
+	for _, x := range all {
 		if k := len(out); k > 0 {
 			x.lo = max(x.lo, out[k-1].hi)
 		}

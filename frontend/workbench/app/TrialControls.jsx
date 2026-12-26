@@ -1,12 +1,12 @@
-import React from './shared/runtime/react.js';
-import { Button, Modal } from './ResourceControls.jsx';
-import WorkbenchFormat from './WorkbenchFormat.js';
-import WorkbenchTerms from './WorkbenchTerms.js';
-import { WorkbenchError } from './WorkbenchReferences.jsx';
-import WorkbenchControls from './WorkbenchControls.jsx';
-import TrialExport from './TrialExport.js';
-import C from './TrialContract.js';
+import { Button, Modal, useFormErrorReveal } from './ResourceControls.jsx';
 import APSWorkbenchTransport from './shared/network/transport.js';
+import React from './shared/runtime/react.js';
+import C from './TrialContract.js';
+import TrialExport from './TrialExport.js';
+import WorkbenchControls from './WorkbenchControls.jsx';
+import WorkbenchFormat from './WorkbenchFormat.js';
+import { WorkbenchError } from './WorkbenchReferences.jsx';
+import WorkbenchTerms from './WorkbenchTerms.js';
 
 const timeLabel = (v) => (v ? WorkbenchFormat.compactDateTime(v) : '未记录');
 const number = (v) =>
@@ -17,9 +17,9 @@ const number = (v) =>
       : String(v);
 const percent = (v) => (v === null || v === undefined ? '暂无数据' : WorkbenchFormat.percent(v, 2));
 const hours = (v) => (v === null || v === undefined ? '暂无数据' : WorkbenchFormat.hours(v, { digits: 2, trim: true }));
-function ErrorBox({ error }) {
-  return error ? <WorkbenchError error={error} fields={error.fields} /> : null;
-}
+const ErrorBox = React.forwardRef(function ErrorBox({ error }, ref) {
+  return error ? <WorkbenchError ref={ref} error={error} fields={error.fields} /> : null;
+});
 function Pager({ page, onPage, busy, label }) {
   return (
     <WorkbenchControls.Pager
@@ -350,6 +350,9 @@ function Download({ data }) {
   const [error, setError] = React.useState(null),
     [open, setOpen] = React.useState(false),
     [notice, setNotice] = React.useState('');
+  const bodyRef = React.useRef(null),
+    feedbackRef = React.useRef(null);
+  useFormErrorReveal({ error, scopeRef: bodyRef, feedbackRef, active: open });
   const waiting = data ? '' : '试调内容还没有重新读到，读到后才能导出。';
   function save(section) {
     try {
@@ -406,7 +409,7 @@ function Download({ data }) {
             </>
           }
         >
-          <div className="modal-b trial-modal-body">
+          <div ref={bodyRef} className="modal-b trial-modal-body">
             <p>导出当前读取的完整试调方案。空白表示该项无数据；提前量为负数表示延后。</p>
             <p>方案对比 CSV：逐批次的交付对比，无数据时留空。</p>
             <p>准备需求 CSV：逐工序原需求与执行目标、准备和加工标准工时。工种切换 CSV：完整汇总与前后工序事件。</p>
@@ -416,7 +419,7 @@ function Download({ data }) {
                 {waiting}
               </p>
             )}
-            <ErrorBox error={error} />
+            <ErrorBox ref={feedbackRef} error={error} />
           </div>
         </Modal>
       )}

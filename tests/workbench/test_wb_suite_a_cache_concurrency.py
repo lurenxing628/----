@@ -223,9 +223,18 @@ def test_dashboard_rebuilds_after_other_modules_evict_its_snapshots(app_client, 
     install_wall_clock(app_client.application, lambda: datetime(2026, 9, 12, 12))
     cache = get_read_cache(app_client.application)
     monkeypatch.setattr(cache, "_max_snapshot_slots", 2)
+    observed_keys = []
+    orig_get_or_compute = cache.get_or_compute
+
+    def record_keys(probe_key, *args, **kwargs):
+        observed_keys.append(probe_key)
+        return orig_get_or_compute(probe_key, *args, **kwargs)
+
     path = "/api/workbench/v1/dashboard"
-    first = app_client.get(path, buffered=True).get_json()
-    initial = set(cache._snapshots)
+    with monkeypatch.context() as patch:
+        patch.setattr(cache, "get_or_compute", record_keys)
+        first = app_client.get(path, buffered=True).get_json()
+    initial = {key for key in observed_keys if cache.get_cached(key) is not None}
     assert initial
 
     for module in ("analytics", "calibration"):
@@ -235,6 +244,7 @@ def test_dashboard_rebuilds_after_other_modules_evict_its_snapshots(app_client, 
     replay = app_client.get(path, query_string={"snapshot_ref": first["meta"]["snapshot_ref"]}, buffered=True)
     assert replay.status_code == 200
     assert replay.get_json()["data"] == first["data"]
+    assert all(cache.get_cached(key) is not None for key in initial)
 
 
 def test_shutdown_clears_cache_and_blocks_inflight_backfill(app_client, ledger_case, monkeypatch):
@@ -245,7 +255,13 @@ def test_shutdown_clears_cache_and_blocks_inflight_backfill(app_client, ledger_c
     path = f"/api/workbench/v1/plans/{ledger_case.plan_ref(1)}/workspace"
     loaded = threading.Event()
     resume = threading.Event()
+    observed_keys = []
+    orig_get_or_compute = cache.get_or_compute
     workspace = WorkbenchPlanQueryService.workspace
+
+    def record_keys(probe_key, *args, **kwargs):
+        observed_keys.append(probe_key)
+        return orig_get_or_compute(probe_key, *args, **kwargs)
 
     def pause_after_load(*args, **kwargs):
         result = workspace(*args, **kwargs)
@@ -253,6 +269,7 @@ def test_shutdown_clears_cache_and_blocks_inflight_backfill(app_client, ledger_c
         assert resume.wait(5)
         return result
 
+    monkeypatch.setattr(cache, "get_or_compute", record_keys)
     monkeypatch.setattr(WorkbenchPlanQueryService, "workspace", pause_after_load)
 
     def drain():
@@ -267,4 +284,6 @@ def test_shutdown_clears_cache_and_blocks_inflight_backfill(app_client, ledger_c
     status, drained = _run_daemon_threads([lambda: app.test_client().get(path, buffered=True).status_code, drain])
     assert status == 200
     assert drained is False
-    assert not cache._entries
+    assert observed_keys and all(cache.get_cached(key) is None for key in observed_keys)
+    assert cache.put_encoded_bytes("after-shutdown", b"blocked") is False
+    assert cache.get_cached("after-shutdown") is None

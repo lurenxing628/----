@@ -1,16 +1,26 @@
-import React, { createPortal } from './shared/runtime/react.js';
-import C from './resource-contract.js';
-import P from './ProcessContract.js';
 import APSProcessAPI from './ProcessAPI.js';
+import P from './ProcessContract.js';
+import ProcessOpTypeCreate from './ProcessOpTypeCreate.jsx';
+import E from './ProcessStageEditor.jsx';
+import {
+  Button,
+  CommandAction,
+  ErrorBox,
+  FieldCell,
+  Icon,
+  Issues,
+  Modal,
+  useFormErrorReveal,
+  useRevealSignal,
+} from './ResourceControls.jsx';
+import { Pager as ResourceTablePager } from './ResourceTables.jsx';
 import APSResourceAPI from './resource-api.js';
-import { useQuery } from './shared/session/query.js';
+import C from './resource-contract.js';
+import { failure, reconcileNotice } from './shared/contract/kit.js';
+import React, { createPortal } from './shared/runtime/react.js';
 import { rejectSent } from './shared/session/command-session.js';
 import { usePublishedPreview } from './shared/session/preview-session.js';
-import E from './ProcessStageEditor.jsx';
-import { Button, CommandAction, FieldCell, Modal, ErrorBox, Issues, Icon } from './ResourceControls.jsx';
-import { Pager as ResourceTablePager } from './ResourceTables.jsx';
-import ProcessOpTypeCreate from './ProcessOpTypeCreate.jsx';
-import { failure, reconcileNotice } from './shared/contract/kit.js';
+import { useQuery } from './shared/session/query.js';
 
 // 草稿记下工种类别，换归属时据此判断已选工种是否还相容。
 function buildFromActive(activeRows) {
@@ -79,13 +89,16 @@ function reconcile(draft, _before, after, original) {
   return { draft: next, baseline: freshMap, notice: reconcileNotice({ conflicts }) };
 }
 // 这次保存后仍保留的合并外协段（键为段编号）：与后端 stage_apply.source_group_changes 同一判据——段内有效成员只要有一道
-// 在草稿里不是外协，这一段就解除。只有合并段要整段同一家承接；逐序段的成员本来就各选各的供应商。
+// 在草稿里不是外协或改绑了其他工种，这一段就解除。只有合并段要整段同一家承接；逐序段的成员本来就各选各的供应商。
 function keptGroups(active, groups, draft) {
   const kept = new Map();
   groups.forEach((group) => {
     if (group.merge_mode !== 'merged') return;
     const members = active.filter((row) => row.external_group_ref === group.ref);
-    if (members.length && members.every((row) => draft[row.ref].source === 'external'))
+    if (
+      members.length &&
+      members.every((row) => draft[row.ref].source === 'external' && draft[row.ref].op_type_ref === row.op_type_ref)
+    )
       kept.set(group.ref, { group, members });
   });
   return kept;
@@ -151,21 +164,22 @@ function draftPending(row, choice) {
 const rowKeys = ['source', 'op_type_ref', 'supplier_ref'];
 const pendingKeys = {
   op_type_required: 'op_type_ref',
-  source_choice_required: 'source',
   supplier_choice_required: 'supplier_ref',
   no_supplier_available: 'supplier_ref',
 };
 function input(active, draft, pendings) {
   const blocked = active.find((row) => pendings.get(row.ref) !== null);
-  if (blocked)
+  if (blocked) {
+    const key = draft[blocked.ref].source === null ? 'source' : pendingKeys[pendings.get(blocked.ref).code];
     throw failure('工序 ' + blocked.sequence + ' 请补齐归属、工种和外协供应商。', {
       fields: [
         {
-          path: 'operations.' + blocked.ref + '.' + pendingKeys[pendings.get(blocked.ref).code],
+          path: 'operations.' + blocked.ref + '.' + key,
           message: '工序 ' + blocked.sequence + ' 资料未填完整。',
         },
       ],
     });
+  }
   if (!active.length) throw failure('尚无有效工序，不能保存归属。');
   return {
     operations: active.map((row) => {
@@ -354,6 +368,10 @@ function ProcessSourceEditor({
   const [picker, setPicker] = React.useState(null),
     [create, setCreate] = React.useState(null);
   const [discarded, setDiscarded] = React.useState([]);
+  const sectionRef = React.useRef(null),
+    stageErrorRef = React.useRef(null),
+    locateRef = React.useRef(null),
+    locate = useRevealSignal();
   // 保存送出的是这份预检签出的写票；确认被拒或重检被服务端明确拒绝即撤下（规则见 preview-session.js）。
   const previewSession = usePublishedPreview({
     intent: command,
@@ -441,16 +459,14 @@ function ProcessSourceEditor({
           next[item.ref] = { ...next[item.ref], supplier_ref: row.ref, supplier_label: row.label };
         });
       else {
-        // 外协工序换了工种，和它这次一起选商的各序（保留的合并段是整段）原供应商不再适用。
-        if (picker.source === 'external' && current[picker.ref].op_type_ref !== row.ref)
-          choices.get(picker.ref).members.forEach((item) => {
-            next[item.ref] = { ...next[item.ref], supplier_ref: null, supplier_label: null };
-          });
+        // 外协工序改绑了工种：原外协组会解除，只清本工序原供应商，不动同组未改工种的其他成员。
+        const changedOpType = picker.source === 'external' && current[picker.ref].op_type_ref !== row.ref;
         next[picker.ref] = {
           ...next[picker.ref],
           op_type_ref: row.ref,
           op_type_label: row.label,
           op_type_category: row.fields.category,
+          ...(changedOpType ? { supplier_ref: null, supplier_label: null } : {}),
         };
       }
       return next;
@@ -552,15 +568,32 @@ function ProcessSourceEditor({
   const pendingItems = P.pendingCountItems(P.pendingCounts(Array.from(pendings.values())));
   // 本页检查的错误优先；否则是这道工艺上次提交被拒的错误。
   const shownError = model.error || command.error;
+  const errorTarget = E.errorPage(shownError, entity.operations, paging.page.size, rowKeys);
+  const editorActive = isActive && !picker && !create;
+  useFormErrorReveal({ error: model.error, scopeRef: sectionRef, feedbackRef: stageErrorRef, active: editorActive });
+  useFormErrorReveal({
+    error: command.error,
+    scopeRef: sectionRef,
+    feedbackRef: locateRef,
+    active: editorActive && C.fieldErrors(command.error).length > 0,
+  });
+  useFormErrorReveal({ error: locate.signal, scopeRef: sectionRef, feedbackRef: stageErrorRef, active: editorActive });
   return (
-    <section data-process-source-editor>
+    <section data-process-source-editor ref={sectionRef}>
       {pendingItems.length > 0 && (
         <div className="match-note is-block" role="status" data-process-pending-choices>
           还有工序留空待选：{pendingItems.map((item) => item.text).join('、')}。请逐行补选后保存。
         </div>
       )}
-      {active.some((row) => draft[row.ref] && row.op_type_ref !== draft[row.ref].op_type_ref) && (
-        <p role="status">更换实际工种后，将清除原换型工时、单件工时和本序外协周期，请重新填写并保存。</p>
+      {active.some(
+        (row) =>
+          draft[row.ref] &&
+          (row.op_type_ref !== draft[row.ref].op_type_ref ||
+            (row.source !== null && row.source !== draft[row.ref].source)),
+      ) && (
+        <p role="status">
+          更换实际工种或切换自制/外协归属后，将清除原换型工时、单件工时和本序外协周期，请重新填写并保存。
+        </p>
       )}
       <div className="toolbar">
         <E.Search paging={paging} disabled={blocked} />
@@ -648,21 +681,21 @@ function ProcessSourceEditor({
                     )}
                   </td>
                   <td>
-                    <FieldCell path={at('op_type_ref')} error={shownError}>
-                      <span>{current.op_type_label || '未选工种'}</span>
-                    </FieldCell>
+                    <span>{current.op_type_label || '未选工种'}</span>
                     {P.pendingAt(pending, 'op_type') && (
                       <div>
                         <E.Pending pending={pending} sourceFirst={current.source === null} />
                       </div>
                     )}
                     <div>
-                      <Button
-                        icon="search"
-                        aria-label={'选择工序 ' + row.sequence + ' 工种'}
-                        disabled={editBlocked || !current.source}
-                        onClick={() => openPicker(row, 'op_type')}
-                      />
+                      <FieldCell path={at('op_type_ref')} error={shownError}>
+                        <Button
+                          icon="search"
+                          aria-label={'选择工序 ' + row.sequence + ' 工种'}
+                          disabled={editBlocked || !current.source}
+                          onClick={() => openPicker(row, 'op_type')}
+                        />
+                      </FieldCell>
                     </div>
                   </td>
                   <td>
@@ -694,22 +727,22 @@ function ProcessSourceEditor({
                       '不适用'
                     ) : (
                       <>
-                        <FieldCell path={at('supplier_ref')} error={shownError}>
-                          <span data-process-supplier-wait={supplierWait ? true : undefined}>
-                            {supplierPending ? (
-                              <E.Pending pending={pending} />
-                            ) : (
-                              supplierWait || current.supplier_label || '未选供应商'
-                            )}
-                          </span>
-                        </FieldCell>
+                        <span data-process-supplier-wait={supplierWait ? true : undefined}>
+                          {supplierPending ? (
+                            <E.Pending pending={pending} />
+                          ) : (
+                            supplierWait || current.supplier_label || '未选供应商'
+                          )}
+                        </span>
                         <div>
-                          <Button
-                            icon="search"
-                            aria-label={'选择工序 ' + row.sequence + ' 供应商'}
-                            disabled={editBlocked || current.source !== 'external'}
-                            onClick={() => openPicker(row, 'supplier')}
-                          />
+                          <FieldCell path={at('supplier_ref')} error={shownError}>
+                            <Button
+                              icon="search"
+                              aria-label={'选择工序 ' + row.sequence + ' 供应商'}
+                              disabled={editBlocked || current.source !== 'external'}
+                              onClick={() => openPicker(row, 'supplier')}
+                            />
+                          </FieldCell>
                           {current.supplier_ref && (
                             <Button
                               icon="x"
@@ -764,7 +797,10 @@ function ProcessSourceEditor({
         model={feedbackModel}
         disabled={blocked || checking}
         paging={paging}
-        page={E.errorPage(shownError, entity.operations, paging.page.size, rowKeys)}
+        target={errorTarget}
+        locate={locate}
+        errorRef={stageErrorRef}
+        locateRef={locateRef}
       />
       <div className="pd-foot sticky">
         <span className="muted">保存全部 {active.length} 道有效工序（含其他页及筛选隐藏工序）。</span>

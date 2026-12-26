@@ -8,7 +8,6 @@ from core.models.enums import (
     ADOPTION_SOURCE_KIND_VALUES,
     BATCH_PRIORITY_VALUES,
     CALENDAR_DAY_TYPE_STORED_VALUES,
-    DOWNTIME_SCOPE_TYPE_VALUES,
     MACHINE_DOWNTIME_REASON_VALUES,
     MACHINE_DOWNTIME_STATUS_VALUES,
     MACHINE_STATUS_VALUES,
@@ -24,12 +23,15 @@ from core.models.enums import (
     SCHEDULE_QUANTITY_BASIS_VALUES,
     SKILL_LEVEL_VALUES,
     SOURCE_TYPE_VALUES,
+    SUPPLIER_INACTIVE_REASON_VALUES,
     SUPPLIER_STATUS_VALUES,
     YESNO_VALUES,
     business_code_check,
+    calendar_date_check,
     count_check,
     efficiency_bp_check,
     enum_check,
+    enum_predicate,
     external_cycle_us_check,
     flag_check,
     integer_range_check,
@@ -37,10 +39,12 @@ from core.models.enums import (
     nonblank_text_check,
     nonnegative_amount_check,
     nullable_business_code_check,
+    nullable_calendar_date_check,
     nullable_demand_us_check,
     nullable_enum_check,
     nullable_external_cycle_us_check,
     nullable_nonblank_text_check,
+    nullable_nonnegative_amount_check,
     nullable_time_us_check,
     positive_amount_check,
     positive_count_check,
@@ -56,7 +60,7 @@ _CORE_OBJECTS: Dict[str, str] = {
     remark          TEXT,
     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at      DATETIME DEFAULT CURRENT_TIMESTAMP
-, team_id TEXT)""",
+)""",
     "OpTypes": f"""CREATE TABLE OpTypes (
     op_type_id      TEXT PRIMARY KEY NOT NULL {business_code_check("op_type_id")},
     name            TEXT NOT NULL UNIQUE,
@@ -71,13 +75,12 @@ _CORE_OBJECTS: Dict[str, str] = {
     status          TEXT NOT NULL DEFAULT 'active' {enum_check("status", MACHINE_STATUS_VALUES)},
     remark          TEXT,
     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
-    updated_at      DATETIME DEFAULT CURRENT_TIMESTAMP, team_id TEXT
+    updated_at      DATETIME DEFAULT CURRENT_TIMESTAMP
 )""",
     "MachineDowntimes": f"""CREATE TABLE MachineDowntimes (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    downtime_ref    TEXT NOT NULL UNIQUE CHECK(length(downtime_ref) = 48 AND downtime_ref NOT GLOB '*[^0-9a-f]*'),
     machine_id      TEXT NOT NULL,
-    scope_type      TEXT NOT NULL DEFAULT 'machine' {enum_check("scope_type", DOWNTIME_SCOPE_TYPE_VALUES)},  -- 当前实现会展开为“按设备逐条写入”
-    scope_value     TEXT,                        -- scope 的取值：machine_id / category / '*'（可空）
     start_time      DATETIME NOT NULL,           -- 展示文本；起止的唯一事实是 start_us/end_us
     end_time        DATETIME NOT NULL,
     start_us        INTEGER NOT NULL {time_us_check("start_us")},
@@ -85,6 +88,7 @@ _CORE_OBJECTS: Dict[str, str] = {
     reason_code     TEXT NOT NULL {enum_check("reason_code", MACHINE_DOWNTIME_REASON_VALUES)},
     reason_detail   TEXT,                       -- 原因备注
     status          TEXT NOT NULL DEFAULT 'active' {enum_check("status", MACHINE_DOWNTIME_STATUS_VALUES)},
+    revision        INTEGER NOT NULL DEFAULT 1 CHECK(typeof(revision) = 'integer' AND revision >= 1),
     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
     CHECK (start_us < end_us),
@@ -120,8 +124,13 @@ _CORE_OBJECTS: Dict[str, str] = {
     name            TEXT NOT NULL,
     default_ext_us  INTEGER NOT NULL DEFAULT 86400000000 {external_cycle_us_check("default_ext_us")},
     status          TEXT NOT NULL DEFAULT 'active' {enum_check("status", SUPPLIER_STATUS_VALUES)},
+    inactive_reason TEXT,
     remark          TEXT,
-    created_at      DATETIME DEFAULT CURRENT_TIMESTAMP
+    created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
+    CHECK (
+        (status = 'active' AND inactive_reason IS NULL)
+        OR (status = 'inactive' AND inactive_reason IS NOT NULL AND {enum_predicate("inactive_reason", SUPPLIER_INACTIVE_REASON_VALUES)})
+    )
 )""",
     "Parts": f"""CREATE TABLE Parts (
     part_no             TEXT PRIMARY KEY NOT NULL {business_code_check("part_no")},
@@ -154,6 +163,7 @@ _CORE_OBJECTS: Dict[str, str] = {
     hours_confirmed_at  TEXT CHECK (hours_confirmed_at IS NULL OR (typeof(hours_confirmed_at) = 'text' AND length(hours_confirmed_at) > 0)),
     created_at          DATETIME DEFAULT CURRENT_TIMESTAMP,
     CHECK (hours_confirmed_at IS NULL OR source_confirmed_at IS NOT NULL),
+    CHECK (source IS NULL OR (source = 'internal' AND ext_us IS NULL) OR (source = 'external' AND setup_us IS NULL AND unit_us IS NULL)),
     FOREIGN KEY (part_no) REFERENCES Parts(part_no) ON DELETE CASCADE,
     FOREIGN KEY (op_type_id) REFERENCES OpTypes(op_type_id),
     FOREIGN KEY (supplier_id) REFERENCES Suppliers(supplier_id),
@@ -177,7 +187,6 @@ _CORE_OBJECTS: Dict[str, str] = {
     UNIQUE (part_no, group_id)
 )""",
     "idx_part_operations_source": "CREATE INDEX idx_part_operations_source ON PartOperations(source)",
-    "idx_external_groups_part": "CREATE INDEX idx_external_groups_part ON ExternalGroups(part_no)",
     "idx_external_groups_supplier": "CREATE INDEX idx_external_groups_supplier ON ExternalGroups(supplier_id)",
     "idx_machines_status": "CREATE INDEX idx_machines_status ON Machines(status)",
     "Batches": f"""CREATE TABLE Batches (
@@ -185,10 +194,10 @@ _CORE_OBJECTS: Dict[str, str] = {
     part_no         TEXT NOT NULL,
     part_name       TEXT,
     quantity        INTEGER NOT NULL {positive_count_check("quantity")},
-    due_date        DATE,
+    due_date        DATE {nullable_calendar_date_check("due_date")},
     priority        TEXT NOT NULL DEFAULT 'normal' {enum_check("priority", BATCH_PRIORITY_VALUES)},
     ready_status    TEXT NOT NULL DEFAULT 'yes' {enum_check("ready_status", READY_STATUS_VALUES)},
-    ready_date      DATE,                       -- 齐套日期（可选）：最早可开工日期（YYYY-MM-DD）
+    ready_date      DATE {nullable_calendar_date_check("ready_date")},                       -- 齐套日期（可选）：最早可开工日期（YYYY-MM-DD）
     remark          TEXT,
     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -213,12 +222,13 @@ _CORE_OBJECTS: Dict[str, str] = {
     ext_us          INTEGER {nullable_external_cycle_us_check("ext_us")},
     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (batch_id) REFERENCES Batches(batch_id) ON DELETE CASCADE,
+    FOREIGN KEY (op_type_id) REFERENCES OpTypes(op_type_id),
     FOREIGN KEY (machine_id) REFERENCES Machines(machine_id),
     FOREIGN KEY (operator_id) REFERENCES Operators(operator_id),
     FOREIGN KEY (supplier_id) REFERENCES Suppliers(supplier_id)
 )""",
     "ScheduleHistory": f"""CREATE TABLE ScheduleHistory (
-    version                      INTEGER PRIMARY KEY,
+    version                      INTEGER PRIMARY KEY AUTOINCREMENT,
     plan_ref                     TEXT NOT NULL UNIQUE CHECK(length(plan_ref) = 48 AND plan_ref NOT GLOB '*[^0-9a-f]*'),
     schedule_time                DATETIME DEFAULT CURRENT_TIMESTAMP,
     adopted_at                   TEXT NOT NULL,
@@ -288,6 +298,7 @@ _CORE_OBJECTS: Dict[str, str] = {
     entry_report_ref   TEXT CHECK(entry_report_ref IS NULL OR (length(entry_report_ref) = 48 AND entry_report_ref NOT GLOB '*[^0-9a-f]*')),
     exit_report_ref    TEXT CHECK(exit_report_ref IS NULL OR (length(exit_report_ref) = 48 AND exit_report_ref NOT GLOB '*[^0-9a-f]*')),
     pause_ref          TEXT CHECK(pause_ref IS NULL OR (length(pause_ref) = 48 AND pause_ref NOT GLOB '*[^0-9a-f]*')),
+    continuation_report_ref TEXT CHECK(continuation_report_ref IS NULL OR (length(continuation_report_ref) = 48 AND continuation_report_ref NOT GLOB '*[^0-9a-f]*')),
     first_actual_start_us INTEGER {nullable_time_us_check("first_actual_start_us")},
     created_at         DATETIME DEFAULT CURRENT_TIMESTAMP,
     CHECK (start_us <= end_us),
@@ -296,6 +307,7 @@ _CORE_OBJECTS: Dict[str, str] = {
     CHECK ((basis_kind = 'execution_seed') = (exit_report_ref IS NOT NULL)),
     CHECK (basis_kind != 'execution_seed' OR first_actual_start_us IS NULL),
     CHECK (pause_ref IS NULL OR (source = 'internal' AND basis_kind = 'planned' AND retention_reason != 'wip_continuation')),
+    CHECK (continuation_report_ref IS NULL OR (source = 'internal' AND basis_kind = 'planned' AND retention_reason = 'wip_continuation')),
     CHECK (is_point_event = (start_us = end_us)),
     CHECK ((source = 'internal' AND setup_us IS NOT NULL AND unit_us IS NOT NULL) OR source = 'external'),
     FOREIGN KEY (version, batch_id) REFERENCES ScheduleVersionBatches(version, batch_id),
@@ -303,11 +315,8 @@ _CORE_OBJECTS: Dict[str, str] = {
     FOREIGN KEY (machine_id) REFERENCES Machines(machine_id),
     FOREIGN KEY (operator_id) REFERENCES Operators(operator_id)
 )""",
-    "ScheduleVersionSeq": """CREATE TABLE ScheduleVersionSeq (
-    version         INTEGER PRIMARY KEY AUTOINCREMENT
-)""",
     "WorkCalendar": f"""CREATE TABLE WorkCalendar (
-    date            DATE NOT NULL PRIMARY KEY,
+    date            DATE NOT NULL PRIMARY KEY {calendar_date_check("date")},
     day_type        TEXT NOT NULL {enum_check("day_type", CALENDAR_DAY_TYPE_STORED_VALUES)},
     efficiency_bp   INTEGER NOT NULL {efficiency_bp_check("efficiency_bp")},
     allow_normal    TEXT NOT NULL {enum_check("allow_normal", YESNO_VALUES)},
@@ -317,7 +326,7 @@ _CORE_OBJECTS: Dict[str, str] = {
 )""",
     "OperatorCalendar": f"""CREATE TABLE OperatorCalendar (
     operator_id     TEXT NOT NULL,
-    date            DATE NOT NULL,
+    date            DATE NOT NULL {calendar_date_check("date")},
     day_type        TEXT NOT NULL {enum_check("day_type", CALENDAR_DAY_TYPE_STORED_VALUES)},
     efficiency_bp   INTEGER NOT NULL {efficiency_bp_check("efficiency_bp")},
     allow_normal    TEXT NOT NULL {enum_check("allow_normal", YESNO_VALUES)},
@@ -328,13 +337,6 @@ _CORE_OBJECTS: Dict[str, str] = {
     FOREIGN KEY (operator_id) REFERENCES Operators(operator_id)
 )""",
     "idx_operator_calendar_date": "CREATE INDEX idx_operator_calendar_date ON OperatorCalendar(date)",
-    "ScheduleConfig": """CREATE TABLE ScheduleConfig (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    config_key      TEXT NOT NULL UNIQUE,
-    config_value    TEXT NOT NULL,
-    description     TEXT,
-    updated_at      DATETIME DEFAULT CURRENT_TIMESTAMP
-)""",
     "SystemConfig": """CREATE TABLE SystemConfig (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     config_key      TEXT NOT NULL UNIQUE,
@@ -361,7 +363,6 @@ _CORE_OBJECTS: Dict[str, str] = {
         "WHERE piece_id IS NOT NULL"
     ),
     "idx_batches_plan_code": "CREATE INDEX idx_batches_plan_code ON Batches(plan_code) WHERE plan_code IS NOT NULL",
-    "idx_schedule_op": "CREATE INDEX idx_schedule_op ON Schedule(op_id)",
     "idx_schedule_machine": "CREATE INDEX idx_schedule_machine ON Schedule(machine_id)",
     "idx_schedule_operator": "CREATE INDEX idx_schedule_operator ON Schedule(operator_id)",
     "OperationLogs": """CREATE TABLE OperationLogs (
@@ -384,7 +385,7 @@ _CORE_OBJECTS: Dict[str, str] = {
     name            TEXT NOT NULL,
     spec            TEXT,
     unit            TEXT,
-    stock_qty       REAL DEFAULT 0,
+    stock_qty       REAL DEFAULT 0 {nullable_nonnegative_amount_check("stock_qty")},
     status          TEXT NOT NULL DEFAULT 'active' {enum_check("status", MATERIAL_STATUS_VALUES)},
     remark          TEXT,
     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP

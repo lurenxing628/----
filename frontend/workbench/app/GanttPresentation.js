@@ -1,6 +1,6 @@
-import React from './shared/runtime/react.js';
 import PlanGanttModel from './PlanGanttModel.js';
 import SegmentLaneModel from './SegmentLaneModel.js';
+import React from './shared/runtime/react.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 
 const DAY = 86400000,
@@ -607,6 +607,48 @@ function overlapText(count, preview) {
     .filter(Boolean)
     .join('\n');
 }
+function attrSelector(attr, value) {
+  return '[' + attr + '="' + CSS.escape(String(value)) + '"]';
+}
+// 时间轴缩放步进与板级快捷键守卫（纯 JS 单一事实源，供各甘特视图与 Node ESM 合同测试共用）：
+function timelineZoomStep(zoom, direction, max) {
+  return Math.max(1, Math.min(max, direction > 0 ? zoom * 2 : zoom / 2));
+}
+function isBoardHotkeyIgnored(event) {
+  if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return true;
+  const target = event.target;
+  return Boolean(target && target.closest && target.closest('input,textarea,select,[role=dialog]'));
+}
+// 统一分发板级快捷键（+/-/F 缩放、/ 聚焦搜索、L 定位选中）：只对当前视图提供的动作执行 preventDefault()，返回是否已消费。
+function handleBoardHotkeys(event, { zoom, maxZoom, onZoom, onFit, onSearch = null, onLocate = null }) {
+  if (isBoardHotkeyIgnored(event)) return false;
+  if (event.key === '+' || event.key === '=') {
+    event.preventDefault();
+    onZoom(timelineZoomStep(zoom, 1, maxZoom));
+    return true;
+  }
+  if (event.key === '-') {
+    event.preventDefault();
+    onZoom(timelineZoomStep(zoom, -1, maxZoom));
+    return true;
+  }
+  if (event.key === 'f' || event.key === 'F') {
+    event.preventDefault();
+    onFit();
+    return true;
+  }
+  if (event.key === '/' && onSearch) {
+    event.preventDefault();
+    onSearch();
+    return true;
+  }
+  if ((event.key === 'l' || event.key === 'L') && onLocate) {
+    event.preventDefault();
+    onLocate();
+    return true;
+  }
+  return false;
+}
 // 行内逐条切换的键盘步进（四张甘特与值班台共用）：ArrowLeft / ArrowRight 前后一条，Home / End 首末一条，
 // 停在两端；index 是当前一条在行内的下标（还没有游标时为 -1），count 是行内条数。其他按键为 undefined。
 function stepIndex(key, index, count) {
@@ -633,8 +675,26 @@ function nearestByTime(items, centerTime) {
   }
   return best;
 }
+// 二维甘特键盘步进（行内 ArrowLeft/ArrowRight/Home/End + 跨行 ArrowUp/ArrowDown 按中心时刻就近落点）：
+// 返回 { row, item } 或 null；真实滚动、游标、聚焦与密集行切换由各视图各自承接。
+function stepGridKey(key, { rows, row, index, itemsOf = (r) => r.items, isNavigable, fallbackTime }) {
+  const items = itemsOf(row);
+  const next = stepIndex(key, index, items.length);
+  if (next !== undefined) return items.length ? { row, item: items[next] } : null;
+  if (key !== 'ArrowUp' && key !== 'ArrowDown') return null;
+  const rowIndex = rows.indexOf(row);
+  const nextRow = adjacentRow(rows, rowIndex, key === 'ArrowDown' ? 1 : -1, isNavigable);
+  if (!nextRow) return null;
+  const currentItem = items[Math.max(0, index)];
+  const center = currentItem ? (currentItem.start + currentItem.end) / 2 : fallbackTime;
+  return { row: nextRow, item: nearestByTime(itemsOf(nextRow), center) };
+}
 const GanttPresentation = {
   PRINT_WIDTH,
+  attrSelector,
+  timelineZoomStep,
+  isBoardHotkeyIgnored,
+  handleBoardHotkeys,
   axis,
   laneResource,
   taskLines,
@@ -652,11 +712,16 @@ const GanttPresentation = {
   stepIndex,
   adjacentRow,
   nearestByTime,
+  stepGridKey,
   useCanvasPaint,
 };
 export {
   GanttPresentation,
   PRINT_WIDTH,
+  attrSelector,
+  timelineZoomStep,
+  isBoardHotkeyIgnored,
+  handleBoardHotkeys,
   axis,
   laneResource,
   taskLines,
@@ -674,6 +739,7 @@ export {
   stepIndex,
   adjacentRow,
   nearestByTime,
+  stepGridKey,
   useCanvasPaint,
 };
 export default GanttPresentation;

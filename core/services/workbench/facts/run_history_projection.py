@@ -1,12 +1,13 @@
 """Verify directory claims and expose only admission-time public summaries and failure reasons."""
 
 import re
-from typing import Any, Dict, Optional, Union, cast
+from typing import Dict, Optional, Union
 
-from core.errors import AppError, ErrorCode
+from core.errors import AppError
 from core.models.enums import RunState
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_preflight import AdmittedRunInput, check_stored_input
+from core.models.workbench_run_adoption import adoption_business_rejection
 from core.models.workbench_run_compute import CandidateRunInputError
 from core.models.workbench_run_history import inconsistent, local_datetime
 
@@ -14,8 +15,8 @@ from .candidate_values import corrupt
 
 COMPUTATION_FAILED = "本次候选计算失败。请联系维护人员，再重新做排产检查。"
 _HOLD_FAILURES = {
-    "execution_completed_downstream_before_actual_finish": "要原样保留的安排排在同批已完工前道的实际完工之前，这次排产没有完成。"
-    "请重新做排产检查，按检查结果把不重排时段改短或不设，或到现场记录核对前道的实际完工时间。",
+    "execution_completed_downstream_before_actual_finish": "后续工序的开工早于同批已完工前道的实际完工时间，这次排产没有完成。"
+    "请重新做排产检查，按检查结果调整不重排时段或到现场记录核对前后道报工时间。",
     "execution_continuation_downstream_before_eta": "后续工序的开工早于同批在加工前道的预计完工时间，这次排产没有完成。"
     "请重新做排产检查，到现场记录核对前道预计完工时间或报工后再排产。",
 }
@@ -23,18 +24,19 @@ _CHINESE = re.compile(r"[\u4e00-\u9fff]")
 
 
 def business_failure(exc: Union[CandidateRunInputError, AppError]) -> Optional[Dict[str, str]]:
-    """确定性业务拒绝给用户看的失败说明 ``{"code", "message"}``；排产冲突以外的 ``AppError`` 不是业务拒绝，返回 None。
+    """确定性业务拒绝给用户看的失败说明 ``{"code", "message"}``；不属于业务拒绝的 ``AppError`` 返回 None。
 
-    排产输入拒绝按它的原因码；排产冲突的原因在 ``details["reason"]``（每个抛出点都带）：要原样保留的原安排与现场报工
-    对不上的几种换成工作台的说法，其余照它的中文原话（没有中文原话时是计算失败的通用说明）。"""
+    排产输入拒绝按它的原因码；业务拒绝（排产冲突、校验或业务规则拒绝）的原因在 ``details["reason"]``（无原因码时记为
+    ``candidate_input_invalid``）：两种现场执行冲突换成工作台的说法并保留原原因码，其余照它的中文原话（没有中文原话时
+    是计算失败的通用说明）。"""
     if isinstance(exc, CandidateRunInputError):
         return {"code": exc.reason, "message": _failure_message(str(exc))}
-    if exc.code != ErrorCode.SCHEDULE_CONFLICT:
+    if not adoption_business_rejection(exc):
         return None
-    reason = cast(Dict[str, Any], exc.details)["reason"]
+    reason = (exc.details or {}).get("reason")
     if reason in _HOLD_FAILURES:
-        return {"code": "candidate_input_invalid", "message": _HOLD_FAILURES[reason]}
-    return {"code": reason, "message": _failure_message(exc.message)}
+        return {"code": reason, "message": _HOLD_FAILURES[reason]}
+    return {"code": reason or "candidate_input_invalid", "message": _failure_message(exc.message)}
 
 
 def _failure_message(message):

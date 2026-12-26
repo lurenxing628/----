@@ -80,7 +80,7 @@ def _related(value):
 
 def project_resource(kind, identity, state, *, availability=None):
     raw = state["supplier"] if kind == "supplier" else state["record"]
-    profile = raw["profile"] if kind == "supplier" else state.get("profile")
+    profile = raw if kind == "supplier" else state.get("profile")
     entity = {
         "ref": identity.ref,
         "business_code": identity.entity_key,

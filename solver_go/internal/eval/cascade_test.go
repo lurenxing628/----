@@ -136,9 +136,9 @@ func TestCascadeStopsAtLaterSuccessor(t *testing.T) {
 	requireCascade(t, dragFrame(internalAdj(hm(9, 0), 2*hourUs), 0, touching, chainOps...), nil)
 }
 
-// TestCascadeProtectedAndBlockedRows：已开工的受保护行（宿主已拒绝）按结算出的拓扑开工即首开判推挤，被推到时阻断；拓扑开工恰在
-// 下界上不算被推。已暂停、允许重排余段的行不受保护，只比当前开工。行单元的阻断按行被拒报出，不按工序已开工报。中途阻断时已套用
-// 的顺延一并作废。
+// TestCascadeProtectedAndBlockedRows：已开工的有行成员无论受保护还是暂停余段（即使当前排期比推挤下界更晚），推挤下界严格越过
+// 实际首开一律原子阻断（恰在首开合法）：宿主已拒绝的受保护行按行被拒报出，可重排的暂停余段按行已实际开工报出。中途阻断时已套用的
+// 顺延一并作废。
 func TestCascadeProtectedAndBlockedRows(t *testing.T) {
 	drag := internalAdj(hm(12, 0), 2*hourUs)
 	// startedB 把 B 换成 15:00-17:00 上一条首开 firstActual 的行：结算出的拓扑开工就是首开。
@@ -156,9 +156,14 @@ func TestCascadeProtectedAndBlockedRows(t *testing.T) {
 	}
 	requireBlocked(t, protected(hm(10, 0)), wire.CascadeBlockRowRejected, 1)
 	requireCascade(t, protected(hm(14, 0)), nil)
-	paused, pausedOps := startedB(hm(10, 0))
-	paused[1].HasPause, paused[1].PauseReleaseUs = true, hm(13, 0)
-	requireCascade(t, dragFrame(drag, 0, paused, pausedOps...), nil)
+
+	pausedOver, pausedOverOps := startedB(hm(10, 0))
+	pausedOver[1].HasPause, pausedOver[1].PauseReleaseUs = true, hm(13, 0)
+	requireBlocked(t, dragFrame(drag, 0, pausedOver, pausedOverOps...), wire.CascadeBlockRowStarted, 1)
+
+	pausedExact, pausedExactOps := startedB(hm(14, 0))
+	pausedExact[1].HasPause, pausedExact[1].PauseReleaseUs = true, hm(14, 0)
+	requireCascade(t, dragFrame(drag, 0, pausedExact, pausedExactOps...), nil)
 
 	rejectedTail := chain()
 	rejectedTail[2] = refused(rejectedTail[2])
@@ -172,16 +177,18 @@ func TestCascadeCalendarUnproven(t *testing.T) {
 	requireBlocked(t, req, wire.CascadeBlockCalendarUnproven, 1)
 }
 
-// TestCascadePauseRelease：暂停余段（09:00 首开，结算出的拓扑开工就是首开）的顺延开工不早于可重排时刻；可重排时刻早于目标开工时
-// 照目标开工。
+// TestCascadePauseRelease：建稿排在 10:00 的暂停余段在 14:00 实际开工并暂停：推挤下界严格早于 14:00 或恰在 14:00（未越首开）时按
+// 可重排时刻顺延（晚于目标时取可重排时刻，等于目标时照目标开工）；推挤下界越过 14:00 1µs 即按行已实际开工阻断。
 func TestCascadePauseRelease(t *testing.T) {
 	drag := internalAdj(hm(12, 0), 2*hourUs)
 	rows := chain()[:2]
-	rows[1].SettledStartUs, rows[1].HasPause, rows[1].PauseReleaseUs = hm(9, 0), true, hm(15, 0)
-	ops := []cop{chainOps[0], chainOps[1].startedAt(hm(9, 0))}
+	rows[1].SettledStartUs, rows[1].HasPause, rows[1].PauseReleaseUs = hm(14, 0), true, hm(15, 0)
+	ops := []cop{chainOps[0], chainOps[1].startedAt(hm(14, 0))}
 	requireCascade(t, dragFrame(drag, 0, rows, ops...), []wire.EvalCascadeAppliedRow{moved(1, hm(15, 0), hm(17, 0))})
-	rows[1].PauseReleaseUs = hm(13, 0)
+	requireCascade(t, dragFrame(internalAdj(hm(11, 0), 2*hourUs), 0, rows, ops...), []wire.EvalCascadeAppliedRow{moved(1, hm(15, 0), hm(17, 0))})
+	rows[1].PauseReleaseUs = hm(14, 0)
 	requireCascade(t, dragFrame(drag, 0, rows, ops...), []wire.EvalCascadeAppliedRow{moved(1, hm(14, 0), hm(16, 0))})
+	requireBlocked(t, dragFrame(internalAdj(hm(12, 0)+1, 2*hourUs), 0, rows, ops...), wire.CascadeBlockRowStarted, 1)
 }
 
 // TestCascadeUnarrangedNodes：无槽工序已实际开工而推挤越过实际开工时阻断（恰在实际开工上不阻断、照常透传）；有范围外完工的无槽

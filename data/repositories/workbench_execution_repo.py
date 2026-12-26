@@ -27,7 +27,8 @@ def in_use_schedule_row_sql(alias: str) -> str:
 # 给定工序在 plan_ref 这一版里仍在用的任务行（一版每道工序至多一行，``UNIQUE(version, operation_ref)``）；参数 (plan_ref, 工序编号 JSON)。
 _IN_USE_TASK_ROWS_SQL = """SELECT s.task_ref, h.plan_ref, s.operation_ref,
     s.op_id, s.version, s.id AS schedule_id, s.start_time, s.end_time, s.start_us, s.end_us,
-    s.machine_id, s.operator_id, s.retention_reason
+    s.machine_id, s.machine_ref, s.operator_id, s.operator_ref,
+    s.first_actual_start_us, s.pause_ref, s.continuation_report_ref, s.retention_reason
     FROM Schedule s
     JOIN ScheduleHistory h ON h.version=s.version
     WHERE h.plan_ref=? AND s.operation_ref IN (SELECT value FROM json_each(?)) AND """ + in_use_schedule_row_sql("s")
@@ -64,7 +65,7 @@ _CLOSED_OUT_OPERATIONS_SQL = (
 ACTUAL_RESOURCE_COLUMNS = {"machine": "actual_machine_ref", "operator": "actual_operator_ref"}
 
 _ACTIVE_REPORT_COLUMNS = (
-    "report_ref, report_no, report_no_generated, operation_ref, recorded_against_task_ref,"
+    "report_ref, report_no, operation_ref, recorded_against_task_ref,"
     " recorded_against_plan_ref, source, recorded_at,"
     " current_revision_ref, revision_count,"
     " actual_start, actual_end, completed_quantity, effective_processing_hours,"
@@ -155,13 +156,14 @@ class WorkbenchExecutionRepository(BaseRepository):
         report's current ones.
         """
         rows = self.fetchall(
-            """SELECT p.*, v.revision_ref, v.sequence, v.previous_revision_ref,
+            """SELECT p.report_ref, p.report_no, p.operation_ref, p.recorded_against_task_ref,
+                p.recorded_against_plan_ref, p.source, p.recorded_at,
+                v.revision_ref, v.sequence, v.previous_revision_ref,
                 v.action, v.values_json, v.reason, v.local_operator, v.declared_operator,
                 v.temporary_cover AS revision_temporary_cover,
-                v.recorded_at AS revision_at, v.request_key, c.receipt_ref
+                v.recorded_at AS revision_at, v.request_key, v.receipt_ref
                 FROM WorkbenchProductionReports p
                 JOIN WorkbenchProductionReportRevisions v ON v.report_ref=p.report_ref
-                CROSS JOIN WorkbenchCommandReceipts c ON c.request_key=v.request_key
                 WHERE p.operation_ref IN (SELECT value FROM json_each(?)) LIMIT ?""",
             (json.dumps(list(refs)), limit + 1),
         )
@@ -179,9 +181,8 @@ class WorkbenchExecutionRepository(BaseRepository):
     def report_voids(self, refs, limit):
         """Void facts keyed by report_ref; (result, count) with the same cap semantics as reports."""
         rows = self.fetchall(
-            """SELECT v.*, c.receipt_ref FROM WorkbenchProductionReportVoids v
+            """SELECT v.* FROM WorkbenchProductionReportVoids v
                 JOIN WorkbenchProductionReports p ON p.report_ref=v.report_ref
-                CROSS JOIN WorkbenchCommandReceipts c ON c.request_key=v.request_key
                 WHERE p.operation_ref IN (SELECT value FROM json_each(?)) LIMIT ?""",
             (json.dumps(list(refs)), limit + 1),
         )

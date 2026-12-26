@@ -23,7 +23,6 @@ $ErrorActionPreference = "Stop"
 # Console/native-process encoding is separate from the .ps1 source encoding.
 chcp 65001 | Out-Null
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-[Console]::InputEncoding = $utf8NoBom
 [Console]::OutputEncoding = $utf8NoBom
 $OutputEncoding = $utf8NoBom
 $env:PYTHONIOENCODING = "utf-8"
@@ -47,20 +46,6 @@ function Invoke-CmdBat([string]$bat) {
     if ($LASTEXITCODE -ne 0) {
         throw "$bat failed (exit=$LASTEXITCODE)"
     }
-}
-
-function Get-FreePort([int[]]$candidates) {
-    foreach ($p in $candidates) {
-        $l = New-Object System.Net.Sockets.TcpListener([Net.IPAddress]::Loopback, $p)
-        try {
-            $l.Start()
-            $l.Stop()
-            return $p
-        } catch {
-            try { $l.Stop() } catch {}
-        }
-    }
-    return $null
 }
 
 function Remove-PathWithRetry([string]$path) {
@@ -100,201 +85,6 @@ function Resolve-PythonExe([string]$repoRoot) {
     return $venvPython
 }
 
-function Wait-HttpReady([string]$url, [int]$timeoutSeconds) {
-    $deadline = (Get-Date).AddSeconds([Math]::Max($timeoutSeconds, 1))
-    while ((Get-Date) -lt $deadline) {
-        try {
-            $req = [System.Net.HttpWebRequest]::Create($url)
-            $req.Proxy = $null
-            $req.Timeout = 1000
-            $req.ReadWriteTimeout = 1000
-            $resp = $req.GetResponse()
-            $resp.Close()
-            return $true
-        } catch {
-            Start-Sleep -Milliseconds 300
-        }
-    }
-
-    return $false
-}
-
-function Get-ChromeIdsByMarker([string]$marker) {
-    $markerLower = $marker.ToLowerInvariant()
-    $items = $null
-    $prefix = "--user-data-dir="
-
-    if (Get-Command Get-CimInstance -ErrorAction SilentlyContinue) {
-        try {
-            $items = @(Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" -ErrorAction Stop)
-        } catch {
-            $items = $null
-        }
-    }
-
-    if ($null -eq $items) {
-        if (-not (Get-Command Get-WmiObject -ErrorAction SilentlyContinue)) {
-            throw "Process enumeration unavailable for chrome smoke."
-        }
-
-        try {
-            $items = @(Get-WmiObject Win32_Process -Filter "Name='chrome.exe'" -ErrorAction Stop)
-        } catch {
-            throw "Chrome process enumeration failed: $($_.Exception.Message)"
-        }
-    }
-
-    $targetIds = New-Object System.Collections.Generic.List[int]
-    foreach ($item in @($items)) {
-        $cmdLine = [string]$item.CommandLine
-        $matchedProfile = $false
-        foreach ($arg in @(Split-CommandLineArgs $cmdLine)) {
-            $argLower = $arg.ToLowerInvariant()
-            if ($argLower.StartsWith($prefix) -and $argLower.Substring($prefix.Length) -eq $markerLower) {
-                $matchedProfile = $true
-            }
-        }
-        if ($matchedProfile) {
-            $targetIds.Add($item.ProcessId)
-        }
-    }
-
-    return $targetIds.ToArray()
-}
-
-function Split-CommandLineArgs([string]$cmdLine) {
-    $tokens = @()
-    if ($null -eq $cmdLine -or $cmdLine.Trim().Length -eq 0) {
-        return $tokens
-    }
-
-    $buf = New-Object System.Text.StringBuilder
-    $inQuotes = $false
-    for ($i = 0; $i -lt $cmdLine.Length; $i++) {
-        $ch = $cmdLine[$i]
-        if ($ch -eq [char]34) {
-            $slashCount = 0
-            $j = $i - 1
-            while ($j -ge 0 -and $cmdLine[$j] -eq [char]92) {
-                $slashCount++
-                $j--
-            }
-            if (($slashCount % 2) -eq 0) {
-                $inQuotes = -not $inQuotes
-                continue
-            }
-        }
-        if (-not $inQuotes -and [char]::IsWhiteSpace($ch)) {
-            if ($buf.Length -gt 0) {
-                $tokens += $buf.ToString()
-                $null = $buf.Remove(0, $buf.Length)
-            }
-            continue
-        }
-        [void]$buf.Append($ch)
-    }
-
-    if ($buf.Length -gt 0) {
-        $tokens += $buf.ToString()
-    }
-    return $tokens
-}
-
-function Stop-ProcessTreeByIds([int[]]$targetIds) {
-    foreach ($targetId in @($targetIds)) {
-        try {
-            & taskkill /PID $targetId /F /T | Out-Null
-            if ($LASTEXITCODE -ne 0) {
-                [Console]::Error.WriteLine("[package_win7] WARN: taskkill failed for process id=$targetId (exit=$LASTEXITCODE)")
-            }
-        } catch {
-            [Console]::Error.WriteLine("[package_win7] WARN: taskkill threw for process id=$targetId ($($_.Exception.Message))")
-        }
-    }
-}
-
-function Invoke-ChromeRuntimeSmoke([string]$chromeExe) {
-    Test-PathOrThrow $chromeExe "Missing Chrome executable for smoke: $chromeExe"
-
-    # Exercise non-ASCII paths and spaces in every real Windows browser smoke.
-    $unicodeProbe = -join ([char[]](25490, 20135))
-    $smokeRoot = Join-Path $env:TEMP ("aps chrome smoke " + $unicodeProbe + " " + [guid]::NewGuid().ToString("N"))
-    $siteDir = Join-Path $smokeRoot "site"
-    $profileDir = Join-Path $smokeRoot "profile"
-    $serverProc = $null
-    $marker = ""
-    $port = Get-FreePort @(51380..51420)
-    if (-not $port) {
-        throw "No free port available for chrome smoke."
-    }
-
-    $url = "http://127.0.0.1:$port/"
-    try {
-        New-Item -ItemType Directory -Path $siteDir -Force | Out-Null
-        New-Item -ItemType Directory -Path $profileDir -Force | Out-Null
-        Set-Content -LiteralPath (Join-Path $siteDir "index.html") -Value "<html><body>aps chrome smoke</body></html>" -Encoding ASCII
-
-        $marker = (Resolve-Path -LiteralPath $profileDir).Path
-        $serverArgs = '-m http.server {0} --bind 127.0.0.1 --directory "{1}"' -f $port, $siteDir
-        $serverProc = Start-Process -FilePath $pythonExe -ArgumentList $serverArgs -WorkingDirectory $siteDir -PassThru -WindowStyle Hidden
-        if (-not (Wait-HttpReady $url 15)) {
-            throw "Local smoke HTTP server did not become ready."
-        }
-
-        # Start-Process joins arrays with spaces; quote path arguments explicitly.
-        $chromeArgs = '--user-data-dir="{0}" --app="{1}" --no-first-run --disable-default-apps --no-default-browser-check --disable-background-networking' -f $marker, $url
-        $null = Start-Process -FilePath $chromeExe -ArgumentList $chromeArgs -WorkingDirectory (Split-Path $chromeExe -Parent) -PassThru
-
-        $deadline = (Get-Date).AddSeconds(15)
-        $matchedChromeIds = @()
-        while ((Get-Date) -lt $deadline) {
-            $matchedChromeIds = @(Get-ChromeIdsByMarker $marker)
-            if ($matchedChromeIds.Count -gt 0) {
-                break
-            }
-
-            Start-Sleep -Milliseconds 500
-        }
-
-        if ($matchedChromeIds.Count -eq 0) {
-            throw "Chrome smoke did not create a running chrome.exe process."
-        }
-
-        Start-Sleep -Seconds 2
-        $stillRunning = @(Get-ChromeIdsByMarker $marker)
-        if ($stillRunning.Count -eq 0) {
-            throw "Chrome smoke chrome.exe did not stay alive."
-        }
-
-        Write-Host ("BROWSER SMOKE OK: " + $chromeExe)
-    } finally {
-        if ($marker) {
-            try {
-                $cleanupChromeIds = @(Get-ChromeIdsByMarker $marker)
-                if ($cleanupChromeIds.Count -gt 0) {
-                    Stop-ProcessTreeByIds $cleanupChromeIds
-                }
-            } catch {
-                [Console]::Error.WriteLine("[package_win7] WARN: Chrome smoke cleanup failed: " + $_.Exception.Message)
-            }
-        }
-
-        try {
-            if ($serverProc -and -not $serverProc.HasExited) {
-                Stop-Process -Id $serverProc.Id -Force -ErrorAction Stop
-            }
-        } catch {
-            [Console]::Error.WriteLine("[package_win7] WARN: Smoke HTTP server cleanup failed: " + $_.Exception.Message)
-        }
-
-        try {
-            Remove-PathWithRetry $smokeRoot
-        } catch {
-            [Console]::Error.WriteLine("[package_win7] WARN: Smoke temp directory cleanup failed: " + $_.Exception.Message)
-        }
-    }
-}
-
 function Initialize-OfflineChrome109([string]$chromeExe) {
     if (Test-Path -LiteralPath $chromeExe -PathType Leaf) {
         return
@@ -309,31 +99,33 @@ function Initialize-OfflineChrome109([string]$chromeExe) {
     }
 
     $tmp = "tools\\_tmp_chrome109"
-    Remove-PathWithRetry $tmp
-    New-Item -ItemType Directory -Path $tmp | Out-Null
-
-    Expand-Archive -LiteralPath $zip.FullName -DestinationPath $tmp -Force
-
-    $found = Get-ChildItem -LiteralPath $tmp -Recurse -Filter "chrome.exe" -File -ErrorAction SilentlyContinue |
-        Select-Object -First 1
-
-    if (-not $found) {
-        throw "chrome.exe not found inside zip: $($zip.FullName)"
-    }
-
-    $srcDir = $found.Directory.FullName
-    $dstDir = Split-Path $chromeExe -Parent
-    Remove-PathWithRetry $dstDir
-    Copy-Item -LiteralPath $srcDir -Destination $dstDir -Recurse -Force
-
-    if (-not (Test-Path -LiteralPath $chromeExe -PathType Leaf)) {
-        throw "Failed to prepare offline Chrome109 at: $chromeExe"
-    }
-
     try {
         Remove-PathWithRetry $tmp
-    } catch {
-        [Console]::Error.WriteLine("[package_win7] WARN: Chrome staging directory cleanup failed: " + $_.Exception.Message)
+        New-Item -ItemType Directory -Path $tmp | Out-Null
+
+        Expand-Archive -LiteralPath $zip.FullName -DestinationPath $tmp -Force
+
+        $found = Get-ChildItem -LiteralPath $tmp -Recurse -Filter "chrome.exe" -File -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+
+        if (-not $found) {
+            throw "chrome.exe not found inside zip: $($zip.FullName)"
+        }
+
+        $srcDir = $found.Directory.FullName
+        $dstDir = Split-Path $chromeExe -Parent
+        Remove-PathWithRetry $dstDir
+        Copy-Item -LiteralPath $srcDir -Destination $dstDir -Recurse -Force
+
+        if (-not (Test-Path -LiteralPath $chromeExe -PathType Leaf)) {
+            throw "Failed to prepare offline Chrome109 at: $chromeExe"
+        }
+    } finally {
+        try {
+            Remove-PathWithRetry $tmp
+        } catch {
+            [Console]::Error.WriteLine("[package_win7] WARN: Chrome staging directory cleanup failed: " + $_.Exception.Message)
+        }
     }
 }
 
@@ -367,7 +159,6 @@ function New-ChromeRuntimePayload([string]$sourceDir, [string]$payloadDir) {
     ) + $removedHelpers
 
     # Robocopy reports successful copies as 1-7. Interpret its native exit code here.
-    $PSNativeCommandUseErrorActionPreference = $false
     & robocopy @robocopyArgs | Out-Null
     if ($LASTEXITCODE -lt 0 -or $LASTEXITCODE -gt 7) {
         throw "robocopy chrome runtime payload failed (exit=$LASTEXITCODE)."
@@ -402,8 +193,7 @@ function Invoke-PortablePackageBuild {
     if ($LASTEXITCODE -ne 0) { throw "Portable payload preparation failed." }
 
     Test-DistExeStartup $distDir
-    Invoke-ChromeRuntimeSmoke (Join-Path $browserDir "chrome.exe")
-    # validate_dist_exe cleans its own probe. The archive rejects any subsequent user data.
+    # validate_dist_exe verifies the same APS instance with bundled Chrome 109 and cleans its own probe.
     $output = "dist\APS_Portable_Win7_x64.zip"
     & $pythonExe scripts/portable_release.py archive "$distDir" "$output"
     if ($LASTEXITCODE -ne 0) { throw "Portable archive validation failed." }

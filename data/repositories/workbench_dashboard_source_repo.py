@@ -5,7 +5,7 @@ import json
 from decimal import Decimal
 from typing import Any, Dict, FrozenSet, Iterator, List, Optional, Sequence, Tuple
 
-from core.models.workbench_dashboard import MAX_FACT_ROWS, MAX_ROWS, bounded
+from core.models.workbench_dashboard import MAX_FACT_ROWS, bounded
 from core.shared.stored_dates import accumulate_arrival_day
 from core.shared.strict_json import canonical_json
 
@@ -13,17 +13,12 @@ from .schedule_version_archive_repo import ACTIVE_CHASSIS_BATCH_IDS_SQL
 from .sqlite_rows import raw_table_select_sql
 from .workbench_execution_repo import in_use_schedule_row_sql
 
-TABLES = {"SchemaVersion", "BatchMaterialArrivals", "BatchMaterials", "Machines"}
+TABLES = {"SchemaVersion", "BatchMaterials", "Machines"}
 # Fixed identifier expansion: caller-supplied names only select an entry, never reach SQL text.
 _TABLE_SELECTS = {name: raw_table_select_sql(name) for name in TABLES}
-_FULL_TABLE_SELECTS = {
-    name: _TABLE_SELECTS[name] + " ORDER BY rowid LIMIT ?"
-    for name in ("SchemaVersion", "BatchMaterials", "BatchMaterialArrivals")
-}
-_TABLE_COUNTS = {name: f'SELECT COUNT(*) FROM "{name}"' for name in ("BatchMaterials", "BatchMaterialArrivals")}
+_FULL_TABLE_SELECTS = {"SchemaVersion": _TABLE_SELECTS["SchemaVersion"] + " ORDER BY rowid LIMIT ?"}
 _WHERE_COLUMNS = {col: '"' + col + '"' for col in ("batch_id", "machine_id")}
-_BATCHES_WITH_REFS_SQL = (
-    "SELECT b.*, r.ref, r.revision "
+_PENDING_BATCHES_BASE_SQL = (
     'FROM "Batches" b '
     'CROSS JOIN "WorkbenchEntityRefs" r '
     "ON r.kind = 'batch' AND r.active = 1 AND r.entity_key = b.batch_id"
@@ -49,6 +44,13 @@ _REPORTED_BATCHES_SQL = (
     ' CROSS JOIN "WorkbenchPlanSourceRefs" psr ON psr.ref = oes.operation_ref AND +psr.active=1'
     ' JOIN "BatchOperations" o ON o.id = CAST(psr.source_key AS INTEGER) WHERE oes.active_report_count > 0'
 )
+_PENDING_BATCHES_VERSION_WHERE_SQL = (
+    " WHERE b.batch_id NOT IN ("
+    + ACTIVE_CHASSIS_BATCH_IDS_SQL
+    + ") AND b.batch_id NOT IN ("
+    + _REPORTED_BATCHES_SQL
+    + ")"
+)
 _ACTIVE_REPORTED_OPERATION_REFS_SQL = 'SELECT DISTINCT operation_ref FROM "WorkbenchProductionReports" WHERE voided = 0'
 _REVIEWED_ARRIVALS_SQL = (
     "SELECT a.requirement_id, a.arrival_date, a.quantity "
@@ -61,10 +63,9 @@ _BATCH_ARRIVALS_SQL = (
     'CROSS JOIN "BatchMaterialArrivals" a ON a.requirement_id = j.value'
 )
 _WINDOW_DOWNTIMES_SQL = (
-    "SELECT d.*, r.ref, r.revision "
+    "SELECT d.*, d.downtime_ref AS ref "
     "FROM json_each(?) j "
     'CROSS JOIN "MachineDowntimes" d ON d.machine_id = j.value '
-    'CROSS JOIN "WorkbenchDashboardDowntimeRefs" r ON r.source_id = d.id AND r.active = 1 '
     "WHERE d.status = 'active' AND d.start_us < ? AND d.end_us > ? "
     "LIMIT ?"
 )
@@ -79,20 +80,18 @@ _PAGE_ACTIVE_DOWNTIMES_SQL = (
     'CROSS JOIN "MachineDowntimes" d ON d.machine_id = j.value '
     "WHERE d.status = 'active' ORDER BY d.id ASC LIMIT ? OFFSET ?"
     ") "
-    "SELECT d.*, r.ref, r.revision "
+    "SELECT d.*, d.downtime_ref AS ref "
     "FROM paged_ids p "
-    'CROSS JOIN "MachineDowntimes" d ON d.id = p.id '
-    'CROSS JOIN "WorkbenchDashboardDowntimeRefs" r ON r.source_id = d.id AND r.active = 1'
+    'CROSS JOIN "MachineDowntimes" d ON d.id = p.id'
 )
 # 正式计划 V 里已退出在用的任务行（工序身份已失效或所在批次已在 V 登记撤出，``in_use_schedule_row_sql`` 的反面）。参数 (V,)。
 _EXITED_TASKS_SQL = (
     "SELECT s.task_ref FROM Schedule s WHERE s.version = ? AND NOT (" + in_use_schedule_row_sql("s") + ")"
 )
 _MACHINE_DOWNTIME_REVISIONS_SQL = (
-    "SELECT d.machine_id, d.id, d.status, d.start_us, d.end_us, r.ref, r.revision "
+    "SELECT d.machine_id, d.id, d.status, d.start_us, d.end_us, d.downtime_ref AS ref, d.revision "
     "FROM json_each(?) j "
-    'CROSS JOIN "MachineDowntimes" d ON d.machine_id = j.value '
-    'CROSS JOIN "WorkbenchDashboardDowntimeRefs" r ON r.source_id = d.id AND r.active = 1'
+    'CROSS JOIN "MachineDowntimes" d ON d.machine_id = j.value'
 )
 
 
@@ -111,18 +110,59 @@ class DashboardSourceRepository:
     def __init__(self, conn):
         self.conn = conn
 
-    def count_rows(self, name):
-        return self.conn.execute(_TABLE_COUNTS[name]).fetchone()[0]
-
     def table(self, name):
-        if name == "Batches":
-            return bounded(
-                rows(
-                    self.conn, _BATCHES_WITH_REFS_SQL + " ORDER BY b.rowid LIMIT ?", (MAX_ROWS + 1,), limit=MAX_ROWS + 1
-                ),
-                MAX_ROWS,
-            )
         return rows(self.conn, _FULL_TABLE_SELECTS[name], (MAX_FACT_ROWS + 1,))
+
+    def count_pending_batches(self, version: Optional[int]) -> int:
+        """待排批次总数：无正式计划时为全部有效批次，有正式计划时扣除在用底盘批次与已有有效报工批次。"""
+        if version is None:
+            return int(self.conn.execute("SELECT COUNT(*) " + _PENDING_BATCHES_BASE_SQL).fetchone()[0])
+        return int(
+            self.conn.execute(
+                "SELECT COUNT(*) " + _PENDING_BATCHES_BASE_SQL + _PENDING_BATCHES_VERSION_WHERE_SQL,
+                (version,),
+            ).fetchone()[0]
+        )
+
+    def page_pending_batches(
+        self,
+        version: Optional[int],
+        *,
+        limit: int,
+        offset: int,
+    ) -> List[Dict[str, Any]]:
+        """按 b.rowid 升序分页读取待排批次（带 ref/revision）；limit=-1 时返回全部。"""
+        sql = "SELECT b.*, r.ref, r.revision " + _PENDING_BATCHES_BASE_SQL
+        params: Tuple[Any, ...]
+        if version is None:
+            sql += " ORDER BY b.rowid ASC LIMIT ? OFFSET ?"
+            params = (limit, offset)
+        else:
+            sql += _PENDING_BATCHES_VERSION_WHERE_SQL + " ORDER BY b.rowid ASC LIMIT ? OFFSET ?"
+            params = (version, limit, offset)
+        cursor = self.conn.execute(sql, params)
+        names = [column[0] for column in cursor.description]
+        return [dict(zip(names, raw)) for raw in cursor]
+
+    def iter_active_batch_chunks(self, *, chunk_size: int = 100) -> Iterator[List[Dict[str, Any]]]:
+        """按 b.rowid 游标分块流式遍历全部有效活跃批次（带 ref/revision），无全库行数上限。"""
+        last_rowid = 0
+        sql = (
+            "SELECT b.rowid AS _batch_rowid, b.*, r.ref, r.revision "
+            + _PENDING_BATCHES_BASE_SQL
+            + " WHERE b.rowid > ? ORDER BY b.rowid ASC LIMIT ?"
+        )
+        while True:
+            cursor = self.conn.execute(sql, (last_rowid, chunk_size))
+            names = [column[0] for column in cursor.description]
+            chunk: List[Dict[str, Any]] = []
+            for raw in cursor:
+                row = dict(zip(names, raw))
+                last_rowid = row.pop("_batch_rowid")
+                chunk.append(row)
+            if not chunk:
+                break
+            yield chunk
 
     def active_batch_by_ref(self, batch_ref):
         """Single joined lookup of an active batch row with its (ref, revision); None when absent or retired."""
@@ -202,17 +242,9 @@ class DashboardSourceRepository:
             )
         return {machine_id: hasher.hexdigest() for machine_id, hasher in hashers.items()}
 
-    def reported_active_batch_ids(self):
-        """已有有效报工的批次（当前正式计划在用底盘的批次由调用方另读 ``active_chassis_batch_ids`` 合并）。"""
-        return frozenset(row[0] for row in self.conn.execute(_REPORTED_BATCHES_SQL))
-
     def active_reported_operation_refs(self) -> FrozenSet[str]:
         """当前存在未撤销报工（``voided = 0``）的工序永久编号集合（走 ``idx_wb_exec_reports_active_op`` 部分覆盖索引）。"""
         return frozenset(row[0] for row in self.conn.execute(_ACTIVE_REPORTED_OPERATION_REFS_SQL))
-
-    def active_chassis_batch_ids(self, version: int) -> FrozenSet[str]:
-        """当前正式计划 ``version`` 在用底盘批次的当前批次号（含已排程与整批待料批次，不含已删除与登记撤出的批次）。"""
-        return frozenset(row[0] for row in self.conn.execute(ACTIVE_CHASSIS_BATCH_IDS_SQL, (version,)))
 
     def exited_tasks(self, version: int, *, task_ref: Optional[str] = None) -> FrozenSet[str]:
         """正式计划 ``version`` 里已退出在用的任务编号集合（给了 ``task_ref`` 就只点查这一条）。

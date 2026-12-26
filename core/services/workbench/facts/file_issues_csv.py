@@ -5,14 +5,12 @@
 给的定位列（例如报工冲突关联的工序、分件、版本）。
 """
 
-import codecs
-import csv
 from dataclasses import dataclass
-from io import StringIO
 from typing import Any, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from core.models.workbench_action_values import FileDownload
 
+from .bounded_export_stream import spooled_csv_bytes_with_count
 from .export_cells import csv_cell
 
 STANDARD_COLUMNS = ("Excel 行号", "编号", "处理结果", "问题说明")
@@ -44,14 +42,8 @@ def _lines(issue: ImportIssue, blank: Sequence[None]) -> Iterator[List[str]]:
 def import_issues_csv(stem: str, issues: Iterable[ImportIssue], *, locators: Sequence[str]) -> FileDownload:
     """把问题项写成“{stem}导入问题.csv”。``locators`` 是定位列的列名，没有定位列的表传空元组。"""
     blank = (None,) * len(locators)
-    text = StringIO()
-    writer = csv.writer(text, lineterminator="\r\n")
-    writer.writerow(STANDARD_COLUMNS + tuple(locators))
-    count = 0
-    for issue in issues:
-        for line in _lines(issue, blank):
-            writer.writerow(line)
-            count += 1
-    return FileDownload(
-        stem + "导入问题.csv", "text/csv; charset=utf-8", codecs.BOM_UTF8 + text.getvalue().encode("utf-8"), count
+    content, count = spooled_csv_bytes_with_count(
+        STANDARD_COLUMNS + tuple(locators),
+        (line for issue in issues for line in _lines(issue, blank)),
     )
+    return FileDownload(stem + "导入问题.csv", "text/csv; charset=utf-8", content, count)

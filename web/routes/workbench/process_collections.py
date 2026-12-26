@@ -8,8 +8,9 @@ from core.models.workbench_process_actions import normalize_process_part_create
 from core.models.workbench_process_op_type_match import MATCH_OP_TYPES_ACTION, MATCH_OP_TYPES_OPERATION
 from core.models.workbench_process_supplier_reassign import REASSIGN_ACTION, REASSIGN_OPERATION
 from core.models.workbench_process_table_query import process_scope_request
-from core.services.workbench.command_prefetch import write_stamp
+from core.services.workbench.command_prefetch import revision_stamp
 from core.services.workbench.commands import WorkbenchCommandService
+from core.services.workbench.facts.source_revisions import PROCESS_OP_TYPE_MATCH_CONFIRM_SOURCE_KEYS
 from core.services.workbench.process.op_type_match import WorkbenchProcessOpTypeMatchService
 from core.services.workbench.process.part_actions import WorkbenchProcessPartActionService
 from core.services.workbench.process.queries import WorkbenchProcessQueryService
@@ -192,7 +193,7 @@ def process_match_op_types_confirm():
     def prefetch(ticket):
         with TransactionManager(g.db).transaction():
             reads = service.read_confirm(ticket.value)
-            stamp = write_stamp(g.db)
+            stamp = revision_stamp(g.db, PROCESS_OP_TYPE_MATCH_CONFIRM_SOURCE_KEYS)
         return service.check_confirm(ticket.value, reads), stamp
 
     result = WorkbenchCommandService(g.db, current_app.logger).execute_prefetched(
@@ -202,7 +203,7 @@ def process_match_op_types_confirm():
         normalized_input=body["input"],
         admit_ticket=lambda: admit_preview(ref, MATCH_OP_TYPES_OPERATION, body["write_token"]),
         prefetch=prefetch,
-        confirm_in_lock=lambda ticket, _facts_changed: ticket.confirm_live(),
+        confirm_in_lock=lambda ticket: ticket.confirm_live(),
         mutate=lambda checked: service.apply_confirm(*checked, now=wall_clock(current_app)()),
     )
     return json_response(result)

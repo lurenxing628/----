@@ -24,7 +24,6 @@ MASTER_OVERVIEW_TABLES = (
     "OperatorMachine",
     "WorkbenchOperatorProfiles",
     "WorkbenchSupplierOpTypes",
-    "WorkbenchSupplierProfiles",
     "WorkbenchMachineGroupMembers",
     "WorkbenchMachineGroups",
     "WorkbenchShiftProfiles",

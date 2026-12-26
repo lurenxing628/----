@@ -14,26 +14,27 @@ from datetime import datetime
 from io import BytesIO
 from typing import Dict
 
-from flask import current_app, g, request, send_file
+from flask import current_app, g, send_file
 
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.models.workbench_field_report_file import ROW_LIMIT
+from core.models.workbench_field_report_file import BYTE_LIMIT, ROW_LIMIT
 from core.models.workbench_field_report_source import PreparedFieldReportSource
 from core.services.workbench import messages
 from core.services.workbench.command_prefetch import run_with_stamp_retry
 from core.services.workbench.execution.field_file_cohort import FieldFileCohortService
 from core.services.workbench.execution.field_report_files import ISSUE_LOCATORS, FieldReportFileService, report_issues
-from core.services.workbench.execution.field_report_files_codec import BYTE_LIMIT, MIME, decode_reports
+from core.services.workbench.execution.field_report_files_codec import MIME, decode_reports
 from core.services.workbench.execution.field_workspace import FieldWorkspaceService
 from core.services.workbench.execution.field_workspace_scope import normalize_scope
 from core.services.workbench.execution.production_report import WorkbenchProductionReportService
 from core.services.workbench.facts.file_issues_csv import import_issues_csv
 from core.shared.key_sets import keys_conform
+from core.shared.strict_parse import parse_bounded_positive_int
 from web.api_responses import json_response, query_success
 from web.routes.workbench.api_responses import api_endpoint
 from web.routes.workbench.read_budget import PLAN_READ_SLOTS
 from web.routes.workbench.read_context import current_snapshot_time, fact_value, rebind_read_snapshot, unbound_snapshot
-from web.routes.workbench.request_json import read_upload_form, single_value_arguments
+from web.routes.workbench.request_json import read_upload_file, read_upload_form, single_value_arguments
 from web.routes.workbench.resource_action_context import (
     admit_retained_context,
     file_response,
@@ -60,9 +61,7 @@ def _import_state(reader, ws_scope):
 def _classify_and_targets(files, cohorts, ws_scope, source):
     """读快照内共用的单次源行预分类与目标任务读取。"""
     classified = files.classify_source(source)
-    targets = cohorts.targets(
-        ws_scope.ledger_scope, task_refs=classified.task_refs, blank_number_task_refs=classified.blank_number_task_refs
-    )
+    targets = cohorts.targets(ws_scope.ledger_scope, task_refs=classified.task_refs)
     return classified, targets
 
 
@@ -70,7 +69,7 @@ def _classify_and_targets(files, cohorts, ws_scope, source):
 def field_file_preview():
     shape = "请先选择一个文件，再点「开始预检」。"
     read_upload_form(set(), transport=shape, shape=shape)
-    content = request.files["file"].read(BYTE_LIMIT + 1)
+    content = read_upload_file("报工文件超过 8 MB 上限，请缩小或拆分文件后重新点「开始预检」。", limit=BYTE_LIMIT)
     # 文件先在读事务外解析，再在读快照内单次预分类、只读本文件实际待核对的目标任务与核对要读的事实，读快照结束后再核对。
     parsed_times: Dict[str, datetime] = {}
     decoded = decode_reports(content, parsed_times=parsed_times)
@@ -164,12 +163,29 @@ def download(template):
     token = args.get("snapshot_ref")
     if not token:
         raise WorkbenchCommandRejected("snapshot_required", messages.STALE, 400)
+    scope_args = dict(args)
+    new_rows_per_operation = 1
+    if template:
+        parsed_new_rows = parse_bounded_positive_int(
+            scope_args.pop("new_rows_per_operation", 1),
+            max_value=20,
+            allow_str=False,
+        )
+        if parsed_new_rows is None:
+            raise WorkbenchCommandRejected("invalid_input", "每道未完工工序预留新行数须为 1 到 20 的整数。", 400)
+        new_rows_per_operation = parsed_new_rows
     reader = FieldWorkspaceService(g.db)
     with PLAN_READ_SLOTS.slot():
         with reader.read_snapshot() as ws_scope:
-            read_state = reader.prepare_read(ws_scope, normalize_scope(args))
+            read_state = reader.prepare_read(ws_scope, normalize_scope(scope_args))
             snapshot = rebind_read_snapshot({"kind": "field", **read_state.scope.filters}, read_state.state, token)
-            cohort = reader.export_cohort(ws_scope, read_state, template=template, row_limit=ROW_LIMIT)
+            cohort = reader.export_cohort(
+                ws_scope,
+                read_state,
+                template=template,
+                row_limit=ROW_LIMIT,
+                new_rows_per_operation=new_rows_per_operation,
+            )
             resource_codes = reader.file_resource_codes(ws_scope, cohort) if cohort["tasks"] else {}
     # 读事务和读额度都已释放：XLSX 只用已读出的现场范围生成。
     content, count = FieldReportFileService.download(cohort, template, resource_codes=resource_codes)

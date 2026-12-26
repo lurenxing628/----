@@ -14,7 +14,6 @@ const amount = (value) => (value == null ? '未知' : WorkbenchFormat.number(val
 const hoursText = (value) => (value == null ? '未知' : WorkbenchFormat.hours(value, { exact: true }));
 const minutes = (value) =>
   value == null ? '未知' : WorkbenchFormat.number(value, { digits: 2, trim: true }) + ' 分钟';
-const signedMinutes = (value) => (value > 0 ? '+' : '') + minutes(value);
 const hoursColumns = new Set(['effective_processing_hours', 'known_effective_processing_hours']);
 const numericColumns = new Set([
   'operations',
@@ -251,7 +250,9 @@ function Table({
               '尚不可比较'
             )
           ) : (
-            <span className={row.finish_late ? 'rw-danger' : ''}>{signedMinutes(row.finish_deviation_minutes)}</span>
+            <span className={row.finish_late ? 'rw-danger' : ''}>
+              {WorkbenchFormat.signedMinutes(row.finish_deviation_minutes)}
+            </span>
           ),
       },
       {

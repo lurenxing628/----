@@ -4,7 +4,7 @@ are checked in ``production_report_resources``."""
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
-from typing import AbstractSet, Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import AbstractSet, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from core.models.enums import RetentionReason
 from core.models.workbench_command import WorkbenchCommandRejected
@@ -38,13 +38,12 @@ REPORT_VOIDED_MESSAGE = "这条报工已经撤销，不能再补齐、更正或�
 
 @dataclass(frozen=True)
 class AdmittedReportTarget:
-    """单条表单与批量文件共用的已准入报工目标（动作、是否结案维护、是否文件导入、目标报工单永久引用与按单号预查头行）。"""
+    """单条表单与批量文件共用的已准入报工目标（动作、是否结案维护、是否文件导入、目标报工单永久引用）。"""
 
     action: str
     closed_out: bool
     from_file: bool
     report_ref: Optional[str]
-    existing_by_number: Optional[Mapping[str, Any]]
 
 
 def _reject_if_report_voided(voided: object) -> None:
@@ -52,9 +51,9 @@ def _reject_if_report_voided(voided: object) -> None:
         reject(REPORT_VOIDED_MESSAGE, "report_voided", 409)
 
 
-def excel_supplement_target(existing: Optional[Mapping[str, Any]], operation_ref: str) -> Optional[str]:
+def excel_supplement_target(existing: Mapping[str, Any], operation_ref: str) -> Optional[str]:
     """Excel 按已有同工序单号导入视为补齐该报工单；若该报工单已撤销则当场拒绝，命中活跃单返回其 report_ref。"""
-    if existing is not None and existing["operation_ref"] == operation_ref:
+    if existing["operation_ref"] == operation_ref:
         _reject_if_report_voided(existing["voided"])
         return existing["report_ref"]
     return None
@@ -94,7 +93,6 @@ def admit_report_target(
     item: Mapping[str, Any],
     operation_ref: str,
     facts: Mapping[str, Any],
-    by_number: Mapping[str, Any],
     closed_out: AbstractSet[str],
     *,
     supplement_target: Optional[str],
@@ -103,21 +101,12 @@ def admit_report_target(
     """统一解析真实动作（create | supplement | correct）并前置执行 404、结案禁令与已撤销禁令。"""
     _require_operation_active(facts, operation_ref)
     if supplement_target is not None:
-        existing = None
         effective_action = "supplement"
         report_ref: Optional[str] = supplement_target
     elif item["action"] == "create":
-        report_no = item["payload"].get("report_no")
-        existing = by_number.get(report_no) if report_no else None
-        matched_ref = excel_supplement_target(existing, operation_ref) if item["payload"]["source"] == "excel" else None
-        if matched_ref is not None:
-            effective_action = "supplement"
-            report_ref = matched_ref
-        else:
-            effective_action = "create"
-            report_ref = None
+        effective_action = "create"
+        report_ref = None
     else:
-        existing = None
         effective_action = item["action"]
         report_ref = item["ref"]
         _reject_if_report_voided(report_ref in facts["voids"])
@@ -129,7 +118,6 @@ def admit_report_target(
         closed_out=is_closed_out,
         from_file=from_file,
         report_ref=report_ref,
-        existing_by_number=existing,
     )
 
 
@@ -353,13 +341,9 @@ def project_adopted_rows(
         for report_ref, history in base.items()
         if report_ref not in voids and report_ref != voided_ref and history[-1]["recorded_against_plan_ref"] != plan_ref
     }
-    copied: Set[str] = set()
     for row in rows:
         report_ref = row["report_ref"]
-        if report_ref not in copied:
-            histories[report_ref] = list(histories[report_ref])
-            copied.add(report_ref)
-        histories[report_ref].append(row)
+        histories[report_ref] = [*histories[report_ref], row]
     return project_loaded_operation(dict(before, reports={op_ref: histories}), op_ref)
 
 
@@ -424,14 +408,22 @@ def _upstream_conflicts(after, upstream):
     ]
 
 
-def _actual_resources_changed(before, after):
-    return retained_resource_refs(before) != retained_resource_refs(after) or _report_segments_changed(before, after)
+def _report_resources_by_ref(projection: ExecutionProjection) -> Dict[str, Tuple[Optional[str], Optional[str]]]:
+    return {
+        report.report_ref: (report.actual_machine_ref, report.actual_operator_ref)
+        for report in projection.reports
+        if report.actual_machine_ref is not None or report.actual_operator_ref is not None
+    }
+
+
+def _actual_resources_changed(before: ExecutionProjection, after: ExecutionProjection) -> bool:
+    return _report_resources_by_ref(before) != _report_resources_by_ref(after)
 
 
 def _adopted_before_view(
     before: ExecutionProjection,
     revised: ExecutionProjection,
-    load_frozen_segments: FrozenSegmentsLoader,
+    load_frozen_segments: Optional[FrozenSegmentsLoader] = None,
 ) -> ExecutionProjection:
     """将补填了终点的跨版开放原单按当前正式版冻结段对齐，仅用于采用依据的时段与资源比对。"""
     revised_by_ref = {report.report_ref: report for report in revised.reports}
@@ -445,6 +437,7 @@ def _adopted_before_view(
     ]
     if not closed_open:
         return before
+    assert load_frozen_segments is not None
     frozen_by_ref = {seg.report_ref: seg for seg in load_frozen_segments(before.operation_ref)}
     aligned_ends: Dict[str, str] = {}
     for report, rev in closed_open:
@@ -474,16 +467,58 @@ def _adopted_before_view(
     )
 
 
+def _wip_continuation_conflicts(
+    before: ExecutionProjection,
+    revised: ExecutionProjection,
+    task: Mapping[str, Any],
+) -> List[Dict[str, Any]]:
+    """在制续占工序的跨版原单逐单保护：版前原单不可撤销且保各自原单开工与人机不变；
+    仅采用时冻结的续占开放尾单（``task["continuation_report_ref"]``）允许自由补齐与多次更正完工时刻、
+    数量、有效工时与备注，其余版前原单保终点与数量不变。"""
+    op_ref = before.operation_ref
+    revised_by_ref = {report.report_ref: report for report in revised.reports}
+    tail_ref = task["continuation_report_ref"]
+    codes: List[str] = []
+
+    def add(code: str) -> None:
+        if code not in codes:
+            codes.append(code)
+
+    for old in before.reports:
+        rev = revised_by_ref.get(old.report_ref)
+        if rev is None:
+            add("adopted_execution_basis_changed")
+            if old.actual_start is not None:
+                add("adopted_actual_period_changed")
+            if old.actual_machine_ref is not None or old.actual_operator_ref is not None:
+                add("adopted_actual_resource_changed")
+            continue
+        if (rev.actual_machine_ref, rev.actual_operator_ref) != (old.actual_machine_ref, old.actual_operator_ref):
+            add("adopted_actual_resource_changed")
+        if rev.actual_start != old.actual_start:
+            add("adopted_execution_basis_changed")
+            add("adopted_actual_period_changed")
+        is_tail = old.report_ref == tail_ref
+        if not is_tail:
+            if rev.completed_quantity != old.completed_quantity:
+                add("adopted_execution_basis_changed")
+            if rev.actual_end != old.actual_end:
+                add("adopted_actual_period_changed")
+    return [{"code": code, "operation_ref": op_ref} for code in codes]
+
+
 def adopted_conflicts(
     before: ExecutionProjection,
     revised: ExecutionProjection,
     source: str,
     *,
-    execution_seed: bool,
-    load_frozen_segments: Optional[FrozenSegmentsLoader],
+    task: Mapping[str, Any],
+    load_frozen_segments: Optional[FrozenSegmentsLoader] = None,
 ) -> List[Dict[str, Any]]:
     """当前正式计划采用了版前报工时，跨版既有报工修订或撤销后改变的采用依据；
-    与当前正式版冻结段完全一致的本厂开放单补齐视为未偏离。"""
+    在制续占按原单逐单保护，其余本厂工序与当前正式版冻结段完全一致的开放单补齐视为未偏离。"""
+    if source == "internal" and task["retention_reason"] == RetentionReason.WIP_CONTINUATION.value:
+        return _wip_continuation_conflicts(before, revised, task)
     conflicts = []
     if (
         before.known_completed_quantity != revised.known_completed_quantity
@@ -491,13 +526,13 @@ def adopted_conflicts(
         or before.first_actual_start != revised.first_actual_start
     ):
         conflicts.append({"code": "adopted_execution_basis_changed", "operation_ref": before.operation_ref})
-    if (before.execution_state == "complete" or execution_seed) and revised.execution_state != "complete":
+    execution_seed = task["retention_reason"] == RetentionReason.REPORT_PROTECTED.value
+    if execution_seed and revised.execution_state != "complete":
         conflicts.append({"code": "adopted_completion_required", "operation_ref": before.operation_ref})
     if source == "external":
         if actual_period(before) != actual_period(revised):
             conflicts.append({"code": "adopted_actual_period_changed", "operation_ref": before.operation_ref})
         return conflicts
-    assert load_frozen_segments is not None
     before_basis = _adopted_before_view(before, revised, load_frozen_segments)
     if actual_period_basis(before_basis) != actual_period_basis(revised):
         conflicts.append({"code": "adopted_actual_period_changed", "operation_ref": before.operation_ref})
@@ -513,7 +548,7 @@ def execution_conflicts(
     *,
     dependencies,
     adopted: Optional[Tuple[ExecutionProjection, ExecutionProjection]],
-    load_frozen_segments: Optional[FrozenSegmentsLoader],
+    load_frozen_segments: Optional[FrozenSegmentsLoader] = None,
     projections_at: Optional[ProjectionsLoader] = None,
 ):
     """Check actual neighbours; cross-version revisions also retain adopted-plan basis protection."""
@@ -530,7 +565,7 @@ def execution_conflicts(
             adopted_before,
             adopted_after,
             operation["source"],
-            execution_seed=task["retention_reason"] == RetentionReason.REPORT_PROTECTED.value,
+            task=task,
             load_frozen_segments=load_frozen_segments,
         )
     return conflicts

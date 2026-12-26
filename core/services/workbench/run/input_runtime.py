@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import AbstractSet, Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
+from typing import AbstractSet, Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
 
 from core.models.workbench_execution import ExecutionProjection
 
@@ -50,21 +50,26 @@ def retained_from_plan_rows(
     start_dt: datetime,
     hold_window: Optional[Tuple[datetime, datetime]],
 ) -> RetainedArrangements:
-    """从给定的钉死行映射与不重排时段行映射物化保留安排：先扣减已结案与已报工（由执行处置接管）成员，
-    再认钉死批次优先、其余未钉死批次按不重排时段筛选前缀。``hold_window`` 为 ``None``（不设时段）或
-    ``window_rows_by_op_id`` 为 ``None``（无可用基准版本）时窗口为 ``NOT_HELD``。"""
+    """从给定的钉死行映射与不重排时段行映射物化保留安排：钉死批次优先（仅未结案且未报工成员），
+    其余未钉死未结案批次在完整工序图上保留已报工汇合点的拓扑传导求冻结前缀，再仅对未报工成员生成冻结锚点与种子。
+    ``hold_window`` 为 ``None``（不设时段）或 ``window_rows_by_op_id`` 为 ``None``（无可用基准版本）时窗口为 ``NOT_HELD``。"""
     if not pinned_batch_ids and (hold_window is None or window_rows_by_op_id is None):
         return RetainedArrangements(freeze=NOT_HELD)
-    # 调用方交来的都是同一捕获里的活工序，永久身份直接按主键索引；一趟划分为钉死与未钉死分区。
+    # 调用方交来的都是同一捕获里的活工序，永久身份直接按主键索引；一趟划分为钉死未报工、未钉死完整工序与可冻结集合。
     pinned_ops: List[Any] = []
     unpinned_ops: List[Any] = []
+    freezable_op_ids: Set[int] = set()
     for op in operations:
-        if op.id in closed_out_op_ids or execution_projections[operation_refs[op.id]].reports:
+        if op.id in closed_out_op_ids:
             continue
+        reported = bool(execution_projections[operation_refs[op.id]].reports)
         if op.batch_id in pinned_batch_ids:
-            pinned_ops.append(op)
+            if not reported:
+                pinned_ops.append(op)
         else:
             unpinned_ops.append(op)
+            if not reported:
+                freezable_op_ids.add(op.id)
     if pinned_ops:
         pinned_op_ids, pinned_seeds = build_pinned_batch_seeds(pinned_ops, plan_rows=pin_rows_by_op_id)
     else:
@@ -74,7 +79,8 @@ def retained_from_plan_rows(
     else:
         freeze = build_freeze_window_seed(
             start_dt=start_dt,
-            reschedulable_operations=unpinned_ops,
+            operations=unpinned_ops,
+            freezable_op_ids=freezable_op_ids,
             plan_rows=window_rows_by_op_id,
             hold_window=hold_window,
         )

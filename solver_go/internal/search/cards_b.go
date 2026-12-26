@@ -251,8 +251,9 @@ func (s *solver) competingFills(fills []uint32, target, used []bool) []uint32 {
 	req := s.frame.Request()
 	var pool []uint32
 	for _, k := range fills {
+		fl := &req.SolveFills[k]
 		m, p := s.frame.FillResources(int(k))
-		if target[req.SolveOps[req.SolveFills[k].OpIdx].BatchIdx] || m != model.NoResource && (used[m] || used[p]) {
+		if target[req.SolveOps[fl.OpIdx].BatchIdx] || m != model.NoResource && fl.StartUs < fl.EndUs && (used[m] || used[p]) {
 			pool = append(pool, k)
 		}
 	}
@@ -272,8 +273,8 @@ func (s *solver) competingStarts(pool []uint32) []int64 {
 	return starts
 }
 
-// rushResources 是急单自制工序可能占用的设备与人员（按 ResourceID 标记）：硬底卡上急单批次的待排自制工序（去掉预隔离）与硬底自制
-// 工序，各按 CardEnv.MarkHardRushResources 标记。
+// rushResources 是急单自制工序可能占用的设备与人员（按 ResourceID 标记）：硬底卡上急单批次的正工时待排自制工序（去掉预隔离）
+// 遍历其有效候选配对（Candidates），急单固定安排按种子序号遍历其真实正长占用（CardSeedOccupancies）。
 func (s *solver) rushResources(r *chassisRun, target []bool) []bool {
 	req := s.frame.Request()
 	hard := &r.cards[0]
@@ -283,14 +284,21 @@ func (s *solver) rushResources(r *chassisRun, target []bool) []bool {
 			continue
 		}
 		for _, op := range hard.PendingOps(uint32(b)) {
-			if !req.SolveOps[op].External {
-				hard.MarkHardRushResources(int(op), used)
+			if row := &req.SolveOps[op]; !row.External && row.WorkUs > 0 {
+				for _, mc := range hard.Candidates(int(op)) {
+					used[mc.Machine] = true
+					for _, ro := range mc.Operators {
+						used[ro.Operator] = true
+					}
+				}
 			}
 		}
 	}
-	for _, seed := range hard.Seeds() {
-		if op := &req.SolveOps[seed.OpIdx]; !op.External && target[op.BatchIdx] {
-			hard.MarkHardRushResources(int(seed.OpIdx), used)
+	for i, seed := range hard.Seeds() {
+		if target[req.SolveOps[seed.OpIdx].BatchIdx] {
+			for _, occ := range hard.CardSeedOccupancies(i) {
+				used[occ.Machine], used[occ.Operator] = true, true
+			}
 		}
 	}
 	return used

@@ -90,8 +90,9 @@ def process_file_export_preview(kind):
         # 读票的范围在开读事务前已与请求核对过，这里只核事实。
         snapshot = rebind_bound_facts(fact_value(fact_scope.state_fingerprint()), token, read_binding)
         parts, facts = select_export_parts(fact_scope, body["selection"], refs, effective)
+        op_type_names = fact_scope.hours_op_type_names(facts) if kind == "hours" else None
     # 读事务已结束：逐格试算导出只用读快照里的工艺资料。
-    count = count_process_export_rows(kind, parts, facts, body["format"])
+    count = count_process_export_rows(kind, parts, facts, body["format"], op_type_names=op_type_names)
     scope = {} if target_ref is not None else wire_process_scope(effective)
     document = {
         "kind": kind,
@@ -136,8 +137,11 @@ def process_file_export(kind):
         # 读票的范围随预检一起保存，这里只核事实。
         snapshot = rebind_bound_facts(fact_value(fact_scope.state_fingerprint()), saved["snapshot_ref"], read_binding)
         parts, facts = select_export_parts(fact_scope, saved["selection"], saved["refs"], saved["request"])
+        op_type_names = fact_scope.hours_op_type_names(facts) if kind == "hours" else None
     # 读事务已结束：文件只用读快照里的工艺资料生成，编码再久也不挡别人提交写入。
-    download = encode_process_file(kind, process_export_rows(kind, parts, facts), saved["format"])
+    download = encode_process_file(
+        kind, process_export_rows(kind, parts, facts, op_type_names=op_type_names), saved["format"]
+    )
     response = file_response(download)
     response.headers["X-Workbench-Snapshot-Ref"] = snapshot["snapshot_ref"]
     response.headers["X-Workbench-As-Of"] = snapshot["as_of"]

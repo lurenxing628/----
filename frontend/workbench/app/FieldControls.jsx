@@ -1,6 +1,6 @@
-import React from './shared/runtime/react.js';
-import { Button, CommandAction, ErrorBox, Modal, Issues } from './ResourceControls.jsx';
 import FieldContract from './FieldContract.js';
+import { Button, CommandAction, ErrorBox, Issues, Modal } from './ResourceControls.jsx';
+import React from './shared/runtime/react.js';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 
 function State({ value }) {
@@ -44,15 +44,15 @@ function Conflicts({ rows = [] }) {
 }
 // 一笔现场命令的在途与失败反馈（纯提示）：错误与冲突明细。未决重放由各入口操作区的 CommandAction 独占。
 // 确收后由宿主收口（内嵌报工、撤销由 FieldWorkspace 收起编辑器并重读，文件导入由 FieldFiles 的写后读结算关窗）。
-function Feedback({ command, excludePaths = [] }) {
+const Feedback = React.forwardRef(function Feedback({ command, excludePaths = [] }, ref) {
   return (
-    <div aria-live="polite">
+    <div ref={ref} aria-live="polite">
       <ErrorBox error={command.error} excludePaths={excludePaths} />
       <Conflicts rows={command.error ? command.error.conflicts : undefined} />
       {command.busy && <div className="field-note">正在保存，请稍候…</div>}
     </div>
   );
-}
+});
 const FieldControls = { Button, CommandAction, ErrorBox, Modal, Issues, State, Feedback, Conflicts };
 export { FieldControls, Button, CommandAction, ErrorBox, Modal, Issues, State, Feedback, Conflicts };
 export default FieldControls;

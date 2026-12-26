@@ -15,7 +15,9 @@ from .pause_settlement import apply_pause_settlement
 from .production_report_prepare import PreparedReportBatch
 
 
-def commit_prepared_reports(conn, prepared: PreparedReportBatch, *, request_key: str, now: datetime) -> Dict[str, Any]:
+def commit_prepared_reports(
+    conn, prepared: PreparedReportBatch, *, request_key: str, receipt_ref: str, now: datetime
+) -> Dict[str, Any]:
     """Write ``prepared`` at commit time ``now`` and return the reports' part of the receipt.
 
     The batch's machine authorizations go first: the batch found none of the pairs authorized in this same write
@@ -38,7 +40,7 @@ def commit_prepared_reports(conn, prepared: PreparedReportBatch, *, request_key:
         for row in prepared.appended:
             if row["report_ref"] in allocated:
                 row["report_no"] = allocated[row["report_ref"]]
-        repo.append_many(prepared.appended, request_key=request_key)
+        repo.append_many(prepared.appended, request_key=request_key, receipt_ref=receipt_ref)
         apply_pause_settlement(conn, prepared.pause_settlement, now=now)
         for row in prepared.rows:
             if row["report_ref"] in allocated:

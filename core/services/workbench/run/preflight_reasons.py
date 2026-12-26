@@ -3,13 +3,12 @@ admission over outside occupancies. ``preflight.evaluate_preflight`` reads them 
 admission is judged in the preflight's one kernel frame and written back here."""
 
 from datetime import datetime
-from typing import AbstractSet, Any, Dict, FrozenSet, List, Mapping, NamedTuple, Sequence, Tuple, cast
+from typing import AbstractSet, Any, Dict, FrozenSet, List, Mapping, NamedTuple, Optional, Sequence, Tuple, cast
 
 from core.infrastructure import wire_codec
 from core.infrastructure.wire_codec import PfChainRow, PreflightResponse
 from core.models.resource_occupancy import ResourceOccupancy
 from core.models.workbench_preflight import issue
-from core.models.workbench_run_compute import CandidateRunInputError
 from core.services.execution.projection import projection_resource_refs
 from core.services.scheduler.execution.execution_ledger_guard import (
     cached_ledger_fact_changes,
@@ -108,14 +107,11 @@ def active_seed_reasons(
 
 
 class OutsideExecution(NamedTuple):
-    """所选范围外的已完工实际占用（``cached_outside_execution``）：``admitted`` 为 False 时范围外报工核对不了，
-    ``reasons`` 是它的阻断，这次不做资源准入，占用与未证集合都为空。"""
+    """所选范围外的已完工实际占用与起止未证资源集合（``cached_outside_execution``）。"""
 
-    reasons: List[Dict[str, Any]]
     occupancies: Tuple[ResourceOccupancy, ...]
     unproven_machines: FrozenSet[str]
     unproven_operators: FrozenSet[str]
-    admitted: bool
 
 
 def outside_execution(
@@ -131,13 +127,10 @@ def outside_execution(
         for changes in ledger_changes_by_op.values()
         if changes["ledger_execution_state"] == "complete"
     }
-    try:
-        occupancies, unproven_machines, unproven_operators = cached_outside_execution(
-            facts, facts.execution.by_ref, seeded_refs, since
-        )
-    except CandidateRunInputError as exc:
-        return OutsideExecution(list(exc.issues), (), frozenset(), frozenset(), False)
-    return OutsideExecution([], occupancies, unproven_machines, unproven_operators, True)
+    occupancies, unproven_machines, unproven_operators = cached_outside_execution(
+        facts, facts.execution.by_ref, seeded_refs, since
+    )
+    return OutsideExecution(occupancies, unproven_machines, unproven_operators)
 
 
 def _admission_blocker(kind: int, op_types: Mapping[str, Any], op_type_id: str) -> Tuple[str, str, Dict[str, Any]]:
@@ -240,7 +233,7 @@ def evaluate_rows(
     ledger_changes_by_op,
     outside: OutsideExecution,
     groups,
-    ready_dates_by_batch,
+    ready_dates_by_batch: Mapping[str, Optional[str]],
     seed_facts_by_op: Mapping[int, SeedCheckFacts],
     seed_op_ids: AbstractSet[int],
     evaluate_capacity: bool,
@@ -307,7 +300,6 @@ def evaluate_rows(
         settings=settings,
         start=dates.start,
         ready_dates_by_batch=ready_dates_by_batch,
-        capacity=evaluate_capacity,
         ledger_changes_by_op=ledger_changes_by_op,
         cycles=cycles,
         seed_op_ids=seed_op_ids,
@@ -318,11 +310,9 @@ def evaluate_rows(
     response = frame.run(
         facts,
         checks,
-        qualified=any(row["source"] == "internal" for row in rows),
         window_start_us=window_start_us,
         window_end_excl_us=datetime_to_us(dates.end_exclusive) if evaluate_capacity else 0,
         auto_assign=settings["missing_resource_policy"] == "auto_assign",
-        resource_admission=outside.admitted,
         evaluate_capacity=evaluate_capacity,
         **op_fields(pf_ops),
         pf_chain=chain,

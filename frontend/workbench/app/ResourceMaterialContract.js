@@ -15,10 +15,10 @@ function create(kind = 'material', label = '物料') {
     created_at: '创建时间',
   };
   const results = { new: '新增', update: '更新', unchanged: '不变', delete: '删除', rejected: '拒绝' };
-  // errors 是这份导入预检的问题清单（GET ?preview_ref=），prune 是剔除报错行后按保留源重新预检（POST { preview_ref }）。
+  // errors 是这份导入预检的问题清单（GET ?preview_ref=），retained 是对保留源执行原样重检或剔错重检（POST { preview_ref, action }）。
   const paths = {
     import: 'imports/' + kind + '/preview',
-    prune: 'imports/' + kind + '/preview-prune',
+    retained: 'imports/' + kind + '/preview-retained',
     errors: 'imports/' + kind + '/import-errors',
     bulk: 'entities/' + kind + '/bulk-preview',
     export: 'exports/' + kind + '/preview',

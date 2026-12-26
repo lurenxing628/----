@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 from pathlib import Path
 from typing import List
@@ -179,22 +178,15 @@ def test_workbench_favicons_are_empty_and_need_no_static_files():
 
 
 def test_workbench_entry_has_few_requests_and_all_bundled_css_targets_exist():
-    from urllib.parse import unquote, urlsplit
-
-    from scripts.workbench.asset_sources import css_references
+    from scripts.portable_release import admit_workbench_static_assets
 
     static = REPO_ROOT / "static"
-    manifest = json.loads((static / "workbench/asset-manifest.json").read_text(encoding="utf-8"))
-    assert len(manifest["scripts"]) <= 4 and len(manifest["styles"]) <= 2
-    for relative in manifest["scripts"] + manifest["styles"] + [manifest["theme_script"]] + manifest["notices"]:
-        assert (static / relative).is_file(), relative
-    for relative in manifest["styles"]:
-        sheet = static / relative
-        text = sheet.read_text(encoding="utf-8")
+    closure = admit_workbench_static_assets(REPO_ROOT)
+    assert len(closure.scripts) <= 4 and len(closure.styles) <= 2
+    assert "workbench/app/main.js" in closure.scripts
+    for relative in closure.styles:
+        text = (static / relative).read_text(encoding="utf-8")
         assert not re.search(r"@import\s", re.sub(r"/\*.*?\*/", "", text, flags=re.S))
-        for ref in css_references(text):
-            target = (sheet.parent / unquote(urlsplit(ref).path)).resolve()
-            assert static.resolve() in target.parents and target.is_file(), ref
 
 
 def test_style_bundle_preserves_cascade_and_rebases_nested_imports():

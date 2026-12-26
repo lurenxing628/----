@@ -289,6 +289,10 @@ function signedDelta(value, { digits = 2, trim = false, compact = false } = {}) 
   return (value > 0 ? '+' : '-') + part.text;
 }
 
+function signedMinutes(value) {
+  return value == null ? unknown : signedDelta(value, { trim: true }) + ' 分钟';
+}
+
 // 当前报工的一项（现场当前与已撤销报工、撤销确认、报表报工记录、校准当前报工、实际甘特色块共用）：用户没填
 // （库里的空值、空串，或没有资源名称）写“未填写”，其余交 formatKnown；零与原文保真，单位由 formatKnown 在有值时拼。
 function currentReportValue(value, formatKnown = String) {
@@ -299,12 +303,29 @@ function currentReportValue(value, formatKnown = String) {
 // 数量、有效工时写原精度、不带单位，没有值写“未知”，其余一项（备注）原样，空串也原样。
 const REVISION_TIMES = new Set(['actual_start', 'actual_end']);
 const REVISION_NUMBERS = new Set(['completed_quantity', 'effective_processing_hours']);
+const yesNo = (value) => (value ? '是' : '否');
 function reportRevisionValue(key, value, { hoursApplicable }) {
   if (key === 'effective_processing_hours' && hoursApplicable === false) return notApplicable;
   if (value === null) return unknown;
   if (REVISION_TIMES.has(key)) return dateTime(value, { seconds: true });
   if (REVISION_NUMBERS.has(key)) return number(value, { exact: true });
   return value;
+}
+
+function reportHistorySummary(history) {
+  return {
+    first: history[0],
+    latest: history[history.length - 1],
+    correctionCount: history.length - 1,
+  };
+}
+
+function reportTemporaryCoverTransition(history, index, { applicable }) {
+  if (applicable === false) return { before: notApplicable, after: notApplicable, text: notApplicable, changed: false };
+  const after = yesNo(history[index].temporary_cover);
+  if (index === 0) return { before: '新增，无原值', after, text: after, changed: false };
+  const before = yesNo(history[index - 1].temporary_cover);
+  return { before, after, text: before + ' → ' + after, changed: before !== after };
 }
 
 // 已是中文的消息列表写成一格，与导出 core/services/workbench/facts/export_cells.py::messages_text 同字：
@@ -343,8 +364,11 @@ const WorkbenchFormat = Object.freeze({
   magnitude,
   directionalDelta,
   signedDelta,
+  signedMinutes,
   currentReportValue,
   reportRevisionValue,
+  reportHistorySummary,
+  reportTemporaryCoverTransition,
   issueText,
   resourceLabel,
 });
@@ -367,8 +391,11 @@ export {
   magnitude,
   directionalDelta,
   signedDelta,
+  signedMinutes,
   currentReportValue,
   reportRevisionValue,
+  reportHistorySummary,
+  reportTemporaryCoverTransition,
   issueText,
   resourceLabel,
   WorkbenchFormat,

@@ -4,10 +4,15 @@ refusal exit code and the summary table. Nothing here builds a database or start
 from __future__ import annotations
 
 import os
+import sqlite3
 import tempfile
+from contextlib import closing
+from typing import Dict
 
 import pytest
 
+from tools.dynamic_site_e2e.invariants import MergedGroupKey, plan_invariants
+from tools.dynamic_site_e2e.ledger import open_readonly_db
 from tools.dynamic_site_e2e.report import (
     HEADER,
     Summary,
@@ -132,3 +137,51 @@ def test_summary_records_finished_steps_and_keeps_the_failing_one_current():
         with summary.step("C2", "二次排产"):
             raise RuntimeError("boom")
     assert len(summary.rows) == 1 and summary.current == ("C2", "二次排产")
+
+
+def test_open_readonly_db_handles_hash_in_directory_path(tmp_path):
+    db_path = tmp_path / "db#test" / "aps.db"
+    db_path.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(str(db_path))) as conn:
+        conn.execute("CREATE TABLE ProbeCheck(id INTEGER PRIMARY KEY, label TEXT NOT NULL)")
+        conn.execute("INSERT INTO ProbeCheck(id, label) VALUES (1, 'ok')")
+        conn.commit()
+    with closing(open_readonly_db(db_path)) as conn:
+        assert conn.execute("SELECT id, label FROM ProbeCheck").fetchall() == [(1, "ok")]
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute("INSERT INTO ProbeCheck(id, label) VALUES (2, 'blocked')")
+
+
+def test_plan_invariants_requires_explicit_merged_external_group_for_shared_window():
+    def _ext(seq, op_ref, start, end):
+        return {
+            "task_ref": f"t-{seq}",
+            "operation_ref": op_ref,
+            "batch_id": "B1",
+            "piece_id": None,
+            "sequence": seq,
+            "source": "external",
+            "machine_ref": None,
+            "operator_ref": None,
+            "start": start,
+            "end": end,
+            "occupied_segments": [],
+        }
+
+    same_window = [
+        _ext(10, "op-10", "2026-09-10T08:00:00", "2026-09-12T08:00:00"),
+        _ext(20, "op-20", "2026-09-10T08:00:00", "2026-09-12T08:00:00"),
+    ]
+    with pytest.raises(RuntimeError, match="同批前后道倒挂"):
+        plan_invariants(same_window, operator_capacities={})
+
+    groups: Dict[MergedGroupKey, str] = {("B1", None, "op-10"): "B1::G0", ("B1", None, "op-20"): "B1::G0"}
+    verdict = plan_invariants(same_window, operator_capacities={}, merged_external_groups=groups)
+    assert verdict["precedence_pairs"] == 1
+
+    mismatched_window = [
+        _ext(10, "op-10", "2026-09-10T08:00:00", "2026-09-12T08:00:00"),
+        _ext(20, "op-20", "2026-09-12T08:00:00", "2026-09-14T08:00:00"),
+    ]
+    with pytest.raises(RuntimeError, match="同一合并外协组成员起止不一致"):
+        plan_invariants(mismatched_window, operator_capacities={}, merged_external_groups=groups)

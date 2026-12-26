@@ -9,7 +9,6 @@ from core.models.batch_operation import BatchOperation
 from core.models.enums import SourceType
 from core.models.workbench_preflight import issue
 from core.models.workbench_run_compute import CandidateRunInputError, fail
-from core.shared.stored_dates import stored_date
 
 from .candidate_projection import AdmittedDispositions, admit_disposition_rows
 from .preflight_dependencies import link_chain, link_predecessors
@@ -17,32 +16,8 @@ from .preflight_dependencies import link_chain, link_predecessors
 _SCHEDULED = ("eligible", "auto_assign_required")
 
 
-def batch_ready_date(row) -> Tuple[Optional[str], bool]:
-    """解析一次批次齐套日期：返回 ``(存储日期原文, is_invalid)``，区分未填 ``(None, False)`` 与坏值 ``(None, True)``。"""
-    raw = row["ready_date"]
-    if raw is None:
-        return None, False
-    day = stored_date(raw)
-    return day, day is None
-
-
-def batch_model(row, *, ready_date_invalid: bool):
-    """``row`` is a stored batch: its primary/foreign keys and quantity are held by the Batches table constraints.
-    ``ready_date_invalid`` is its ready date's verdict (``batch_ready_date``), judged once by the caller."""
-    if row["due_date"] is not None and stored_date(row["due_date"]) is None:
-        fail(
-            "invalid_batch_date",
-            "有批次的交期或齐套日期填得不对，这次排产没有开始。请到批次管理按 2026-09-13 这样改好。",
-            batch_id=row["batch_id"],
-            field="due_date",
-        )
-    if ready_date_invalid:
-        fail(
-            "invalid_batch_date",
-            "有批次的交期或齐套日期填得不对，这次排产没有开始。请到批次管理按 2026-09-13 这样改好。",
-            batch_id=row["batch_id"],
-            field="ready_date",
-        )
+def batch_model(row):
+    """``row`` is a stored batch: its primary/foreign keys, quantity and dates are held by the Batches table constraints."""
     return Batch(**{item.name: row[item.name] for item in fields(Batch)})
 
 
@@ -371,7 +346,7 @@ def mutable_classification(checks, op, settings, ready_reasons, *, ready_day: Op
     晚齐套/晚到料跳过仍完整保留预设资源缺口，避免掩盖静态设备/人员缺口；分阶段待料采用语义由
     ``material_deferred_reasons`` 按资源策略隔离，不被预设自动派工缺口误污染。"""
     reasons = list(ready_reasons)
-    if not reasons and settings["ready_check"] and ready_day is not None and ready_day > settings["end_date"]:
+    if settings["ready_check"] and ready_day is not None and ready_day > settings["end_date"]:
         reasons.append(
             issue(
                 "ready_after_window",

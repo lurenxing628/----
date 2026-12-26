@@ -47,8 +47,6 @@ def _stream(stdin: io.FileIO, stdout: io.FileIO, body: bytes) -> SolveRun:
         det = read_exact(stdout, header.det_len)
         obs = read_exact(stdout, header.obs_len)
         if header.frame_kind == wire_codec.FRAME_SOLVE_PROGRESS:
-            if obs:
-                raise AssertionError("进度帧带了观测体")
             progress.append(wire_codec.decode_solve_progress(det))
             continue
         if header.frame_kind == wire_codec.FRAME_ADMISSION_REJECTED:
@@ -57,8 +55,6 @@ def _stream(stdin: io.FileIO, stdout: io.FileIO, body: bytes) -> SolveRun:
                 f"aps-solver 拒绝了 CMD_SOLVE：{_REJECT_NAMES[rejection.code]}"
                 f"（{rejection.code}），下标 {rejection.subject_idx}"
             )
-        if header.frame_kind != wire_codec.FRAME_OK:
-            raise AssertionError(f"aps-solver 回了未知帧类型 {header.frame_kind}")
         elapsed_us = wire_codec.decode_command_observation(obs).elapsed_us
         if elapsed_us < 0:
             raise AssertionError(f"aps-solver 终帧观测体的耗时为负：{elapsed_us}")

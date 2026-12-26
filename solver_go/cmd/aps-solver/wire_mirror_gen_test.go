@@ -41,7 +41,7 @@ func mirrorParseResponseHeader(b []byte) (mirrorResponseHeader, bool) {
 }
 
 func mirrorEncodePreflightRequest(m wire.PreflightRequest) []byte {
-	b := make([]byte, 0, 40+4+len(m.CalPeriodSets)*calPeriodSetRowSize+4+len(m.CalPeriods)*calPeriodRowSize+4+len(m.CalGlobalDays)*calGlobalDayRowSize+4+len(m.CalPersonalDays)*calPersonalDayRowSize+4+len(m.CalShiftProfiles)*calShiftProfileRowSize+4+len(m.CalShiftDays)*calShiftDayRowSize+4+len(m.CalMachines)*calMachineRowSize+4+len(m.CalOperators)*calOperatorRowSize+4+len(m.Downtimes)*downtimeInputRowSize+4+len(m.QualMachineTypes)*rcMachineTypeInputRowSize+4+len(m.QualAuthorizations)*rcAuthorizationInputRowSize+4+len(m.QualOperators)*rcOperatorInputRowSize+4+len(m.QualSkills)*rcSkillInputRowSize+4+len(m.PfOps)*pfOpRowSize+4+len(m.PfPreds)*pfIndexRowSize+4+len(m.PfChain)*pfChainRowSize+4+len(m.PfLedger)*pfLedgerRowSize+4+len(m.PfFrozenSegs)*pfFrozenSegRowSize+4+len(m.PfCycles)*pfCycleRowSize+4+len(m.PfSeeds)*pfSeedRowSize+4+len(m.PfOutside)*pfOutsideRowSize+4+len(m.PfUnprovenMachines)*pfUnprovenMachineRowSize+4+len(m.PfUnprovenOperators)*pfUnprovenOperatorRowSize+4+len(m.PfFixed)*pfFixedRowSize)
+	b := make([]byte, 0, 39+4+len(m.CalPeriodSets)*calPeriodSetRowSize+4+len(m.CalPeriods)*calPeriodRowSize+4+len(m.CalGlobalDays)*calGlobalDayRowSize+4+len(m.CalPersonalDays)*calPersonalDayRowSize+4+len(m.CalShiftProfiles)*calShiftProfileRowSize+4+len(m.CalShiftDays)*calShiftDayRowSize+4+len(m.CalMachines)*calMachineRowSize+4+len(m.CalOperators)*calOperatorRowSize+4+len(m.Downtimes)*downtimeInputRowSize+4+len(m.QualMachineTypes)*rcMachineTypeInputRowSize+4+len(m.QualAuthorizations)*rcAuthorizationInputRowSize+4+len(m.QualOperators)*rcOperatorInputRowSize+4+len(m.QualSkills)*rcSkillInputRowSize+4+len(m.PfOps)*pfOpRowSize+4+len(m.PfPreds)*pfIndexRowSize+4+len(m.PfChain)*pfChainRowSize+4+len(m.PfLedger)*pfLedgerRowSize+4+len(m.PfFrozenSegs)*pfFrozenSegRowSize+4+len(m.PfCycles)*pfCycleRowSize+4+len(m.PfSeeds)*pfSeedRowSize+4+len(m.PfOutside)*pfOutsideRowSize+4+len(m.PfUnprovenMachines)*pfUnprovenMachineRowSize+4+len(m.PfUnprovenOperators)*pfUnprovenOperatorRowSize+4+len(m.PfFixed)*pfFixedRowSize)
 	b = append(b, byte(m.Mode))
 	b = binary.LittleEndian.AppendUint32(b, m.MachineCount)
 	b = binary.LittleEndian.AppendUint32(b, m.OperatorCount)
@@ -51,7 +51,6 @@ func mirrorEncodePreflightRequest(m wire.PreflightRequest) []byte {
 	b = binary.LittleEndian.AppendUint64(b, uint64(m.WindowStartUs))
 	b = binary.LittleEndian.AppendUint64(b, uint64(m.WindowEndExclUs))
 	b = mirrorAppendBool(b, m.AutoAssign)
-	b = mirrorAppendBool(b, m.ResourceAdmission)
 	b = mirrorAppendBool(b, m.EvaluateCapacity)
 	b = binary.LittleEndian.AppendUint32(b, uint32(len(m.CalPeriodSets)))
 	for _, row := range m.CalPeriodSets {
@@ -1391,7 +1390,7 @@ func mirrorDecodeEvalResponse(b []byte) (wire.EvalResponse, bool) {
 	if b[2] > 1 {
 		return m, false
 	}
-	if b[3] > byte(wire.CascadeBlockUnarrangedStarted) {
+	if b[3] > byte(wire.CascadeBlockRowStarted) {
 		return m, false
 	}
 	m.OccLimitExceeded = b[0] == 1
@@ -1717,7 +1716,6 @@ func mirrorEncodeProjectRequest(m wire.ProjectRequest) []byte {
 		b = mirrorAppendBool(b, row.IsOperator)
 		b = binary.LittleEndian.AppendUint32(b, row.ResourceIdx)
 		b = mirrorAppendBool(b, row.NeedSegments)
-		b = mirrorAppendBool(b, row.SegmentsMultiOnly)
 		b = mirrorAppendBool(b, row.NeedConflictSegments)
 		b = mirrorAppendBool(b, row.NeedDayCells)
 	}
@@ -2019,7 +2017,6 @@ func mirrorDecodeProjectResponse(b []byte) (wire.ProjectResponse, bool) {
 			UrgentAvailableUs:     int64(binary.LittleEndian.Uint64(row[41:])),
 			UrgentEffectiveScaled: int64(binary.LittleEndian.Uint64(row[49:])),
 			DowntimeScopeUs:       int64(binary.LittleEndian.Uint64(row[57:])),
-			DowntimeAvailableUs:   int64(binary.LittleEndian.Uint64(row[65:])),
 		}
 	}
 	b = b[n*calDayNaturalDayRowSize:]
@@ -2086,14 +2083,10 @@ func mirrorDecodeProjectResponse(b []byte) (wire.ProjectResponse, bool) {
 	m.OccSubjectFacts = make([]wire.OccSubjectRow, n)
 	for i := range m.OccSubjectFacts {
 		row := b[i*occSubjectRowSize:]
-		if row[8] > 1 {
-			return m, false
-		}
 		m.OccSubjectFacts[i] = wire.OccSubjectRow{
 			DayCellCount:         binary.LittleEndian.Uint32(row[0:]),
 			SegmentCount:         binary.LittleEndian.Uint32(row[4:]),
-			SegmentsTruncated:    row[8] == 1,
-			ConflictSegmentCount: binary.LittleEndian.Uint32(row[9:]),
+			ConflictSegmentCount: binary.LittleEndian.Uint32(row[8:]),
 		}
 	}
 	b = b[n*occSubjectRowSize:]
@@ -2731,7 +2724,7 @@ const (
 	rcMachineInputRowSize         = 1
 	occSourceInputRowSize         = 5
 	occRowInputRowSize            = 17
-	occSubjectInputRowSize        = 13
+	occSubjectInputRowSize        = 12
 	occQueryInputRowSize          = 23
 	chgSourceRowSize              = 4
 	chgArrangementRowSize         = 35
@@ -2757,10 +2750,10 @@ const (
 	calDayPolicyRowSize           = 15
 	calDaySpanRowSize             = 16
 	calDayOwnedRowSize            = 8
-	calDayNaturalDayRowSize       = 73
+	calDayNaturalDayRowSize       = 65
 	calDayPieceRowSize            = 25
 	rcIssueCountRowSize           = 5
-	occSubjectRowSize             = 13
+	occSubjectRowSize             = 12
 	occQueryRowSize               = 4
 	occBucketRowSize              = 21
 	occCellRowSize                = 137

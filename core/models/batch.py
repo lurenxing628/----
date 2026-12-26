@@ -4,8 +4,6 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, Optional, Tuple
 
-from core.shared.stored_dates import stored_day
-
 from .enums import BatchPriority, DueState, ReadyStatus
 
 RUSH_BATCH_PRIORITIES = frozenset((BatchPriority.URGENT.value, BatchPriority.CRITICAL.value))
@@ -46,12 +44,11 @@ class Batch:
         }
 
 
-def parse_stored_due_date(raw: Any) -> DueDateRecord:
-    """A stored due date's raw text, under the same strict rule as scheduling admission (``stored_day``)."""
-    day = stored_day(raw)
-    if day is None:
-        missing = raw is None or raw == ""
-        return None, None, DueState.INVALID.value, "due_date_missing" if missing else "due_date_invalid"
+def parse_stored_due_date(raw: Optional[str]) -> DueDateRecord:
+    """Parse a stored batch due date (``NULL`` or valid ``YYYY-MM-DD`` enforced by ``Batches`` CHECK)."""
+    if raw is None:
+        return None, None, DueState.INVALID.value, "due_date_missing"
+    day = date.fromisoformat(raw)
     if day == date.max:
         return raw, None, DueState.UNSPECIFIED.value, None
     return raw, datetime(day.year, day.month, day.day, 0, 0, 0) + timedelta(days=1), DueState.SPECIFIED.value, None

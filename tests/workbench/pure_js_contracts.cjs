@@ -202,6 +202,19 @@ async function runFormatAndPickerContracts() {
   assert.equal(picker.validate({ type: 'factory-local' }, '2026-02-29T08:00:00').valid, false);
   const nativeUnits = picker.precision({ type: 'datetime-local', value: '2026-09-12T08:03:09.123' });
   assert.equal(picker.timeValue(picker.readTime('2026-09-12T08:03:09.123', nativeUnits), nativeUnits), '08:03:09.123');
+  // Picker model contracts: valueAttribute precision, min seed, month rollover clamping, and min/max selectable bounds
+  assert.equal(picker.precision({ type: 'time', value: '', valueAttribute: '08:00:30' }).seconds, true);
+  assert.equal(picker.precision({ type: 'time', value: '', valueAttribute: '' }).seconds, false);
+  assert.equal(picker.seed({ value: '', min: '2026-10-15T08:00' }), '2026-10-15');
+  assert.equal(picker.seed({ value: '', min: '2026-11' }), '2026-11-01');
+  assert.equal(picker.moveMonth('2026-01-31', 1), '2026-02-28');
+  assert.equal(picker.moveMonth('2024-01-31', 1), '2024-02-29');
+  const boundedFactory = { type: 'factory-local', min: '2026-10-12T08:00:00', max: '2026-10-14T18:00:00' };
+  assert.equal(picker.daySelectable(boundedFactory, '2026-10-11'), false);
+  assert.equal(picker.daySelectable(boundedFactory, '2026-10-12'), true);
+  assert.equal(picker.daySelectable(boundedFactory, '2026-10-15'), false);
+  assert.equal(picker.monthSelectable(boundedFactory, '2026-10'), true);
+  assert.equal(picker.monthSelectable(boundedFactory, '2026-11'), false);
 
   // Strict invalid date / datetime / instant rejection
   for (const bad of ['2026-02-29', '1900-02-29', '2026-04-31', '2026-00-01', '2026-13-01', '2026-01-00', '0000-01-01', '2026-9-12', '2026/09/12', ' 2026-09-12', '2026-09-12 ', 0, false, {}, []]) {
@@ -226,6 +239,13 @@ async function runFormatAndPickerContracts() {
   assert.equal(F.number(12.5, { digits: 3, trim: true }), '12.5');
   assert.equal(F.number(2, { digits: 3, trim: true }), '2');
   assert.equal(F.number(-0, { exact: true }), '0');
+  assert.deepEqual([null, 0, 0.4, -0.4, 0.5].map(F.signedMinutes), [
+    '未知',
+    '0 分钟',
+    '+0.4 分钟',
+    '-0.4 分钟',
+    '+0.5 分钟',
+  ]);
   assert.equal(F.integerText('0'), '0');
   assert.equal(F.integerText('9007199254740993'), '9,007,199,254,740,993');
   assert.equal(F.integerText('123456789012345678901234567890'), '123,456,789,012,345,678,901,234,567,890');
@@ -253,6 +273,49 @@ async function runFormatAndPickerContracts() {
   assert.equal(F.reportRevisionValue('effective_processing_hours', null, { hoursApplicable: true }), '未知');
   assert.equal(F.reportRevisionValue('effective_processing_hours', null, { hoursApplicable: false }), '不适用');
   assert.equal(F.reportRevisionValue('completed_quantity', null, { hoursApplicable: false }), '未知');
+  assert.equal(F.currentReportValue(''), '未填写');
+  assert.equal(F.currentReportValue(null), '未填写');
+  assert.equal(F.currentReportValue('张三'), '张三');
+  const singleHistory = [{ revision_ref: ref(1), temporary_cover: false }];
+  const multiHistory = [
+    { revision_ref: ref(1), temporary_cover: true },
+    { revision_ref: ref(2), temporary_cover: false },
+    { revision_ref: ref(3), temporary_cover: false },
+  ];
+  assert.deepEqual(F.reportHistorySummary(singleHistory), {
+    first: singleHistory[0],
+    latest: singleHistory[0],
+    correctionCount: 0,
+  });
+  assert.deepEqual(F.reportHistorySummary(multiHistory), {
+    first: multiHistory[0],
+    latest: multiHistory[2],
+    correctionCount: 2,
+  });
+  assert.deepEqual(F.reportTemporaryCoverTransition(singleHistory, 0, { applicable: false }), {
+    before: '不适用',
+    after: '不适用',
+    text: '不适用',
+    changed: false,
+  });
+  assert.deepEqual(F.reportTemporaryCoverTransition(multiHistory, 0, { applicable: true }), {
+    before: '新增，无原值',
+    after: '是',
+    text: '是',
+    changed: false,
+  });
+  assert.deepEqual(F.reportTemporaryCoverTransition(multiHistory, 1, { applicable: true }), {
+    before: '是',
+    after: '否',
+    text: '是 → 否',
+    changed: true,
+  });
+  assert.deepEqual(F.reportTemporaryCoverTransition(multiHistory, 2, { applicable: true }), {
+    before: '否',
+    after: '否',
+    text: '否 → 否',
+    changed: false,
+  });
   for (const bad of ['12', false, NaN, Infinity, -Infinity, {}, []]) invalid(() => F.number(bad));
   for (const bad of [-1, 21, 1.5, '2', null]) {
     invalid(() => F.number(1, { digits: bad }));
@@ -357,11 +420,18 @@ async function runTermsExecutorPreflightAndRouteDraftContracts() {
     [['外协商甲'], ['M1', 'O1']]
   );
 
-  // PreflightContract rejects removed material_strategy='split'
-  const validDraft = { ...Preflight.initialState(undefined).draft, batch_refs: ['a'.repeat(48)], start_date: '2026-10-08', end_date: '2026-10-14', material_strategy: 'stage' };
+  // PreflightContract rejects removed material_strategy='split' and emits structured hold_window field errors
+  const validDraft = { ...Preflight.initialState(undefined).value, batch_refs: ['a'.repeat(48)], start_date: '2026-10-08', end_date: '2026-10-14', material_strategy: 'stage' };
+  const admittedValid = Preflight.admitDraft(validDraft);
+  assert.equal(admittedValid.error, null);
+  assert.deepEqual(admittedValid.input, validDraft);
+  assert.deepEqual(Preflight.initialState(validDraft).value, validDraft);
   const removedSplit = Object.freeze({ ...validDraft, material_strategy: 'split' });
   assert.throws(() => Preflight.initialState(removedSplit), /请核对已选批次/);
   assert.match(Preflight.admitDraft(removedSplit).error.message, /请核对已选批次/);
+  const halfHold = Preflight.admitDraft({ ...validDraft, hold_window: { start: '2026-10-09T08:00', end: '' } });
+  assert.equal(halfHold.input, null);
+  assert.deepEqual(halfHold.error.fields, [{ path: 'hold_window', message: halfHold.holdProblem }]);
 
   // PreflightContract unified task buckets & status labels align with backend counts
   {
@@ -451,6 +521,70 @@ async function runTermsExecutorPreflightAndRouteDraftContracts() {
     );
   }
 
+  // WorkbenchErrorCopy preserves Chinese business codes while folding raw technical text & field entries
+  {
+    const { errorText, errorPresentation } = await loadModule('WorkbenchErrorCopy.js');
+    for (const kept of [
+      '批次 BATCH_01 不存在',
+      '批次 batch_01 已结案',
+      '设备 CNC_01 已停用',
+      '零件 PART.01 未维护',
+      '零件 part.01 未维护',
+      '规格 100/A 不匹配',
+    ]) {
+      assert.equal(errorText(Kit.failure(kept)), kept);
+    }
+    for (const blocked of [
+      'invalid_input',
+      'file_too_large',
+      'batch.not_found',
+      'BATCH_01',
+      '失败 0123456789abcdef0123456789abcdef',
+      '请求异常 TypeError 发生',
+      '接口返回 HTTP 500',
+      '失败 {"code": "bad"}',
+    ]) {
+      assert.equal(errorText(Kit.failure(blocked)), '操作未完成，请核对后重试。');
+    }
+    const nativeErr = new TypeError('批次 BATCH_01 失败');
+    assert.equal(errorText(nativeErr), '操作未完成，请核对后重试。');
+    assert.deepEqual(errorPresentation(nativeErr), {
+      messages: ['操作未完成，请核对后重试。'],
+      entries: { 原始错误信息: '批次 BATCH_01 失败', 错误类型: 'TypeError' },
+    });
+    assert.deepEqual(
+      errorPresentation(
+        Kit.failure('批次 BATCH_01 不存在', { code: 'not_found', status: 404, requestRef: 'req-1' }),
+        {
+          fields: [
+            { message: '批次 BATCH_01 不存在' },
+            { message: '零件 part.01 未维护' },
+            { message: 'invalid_input' },
+          ],
+        },
+      ),
+      {
+        messages: ['批次 BATCH_01 不存在', '零件 part.01 未维护'],
+        entries: {
+          错误编号: 'not_found',
+          状态码: 404,
+          结果编号: 'req-1',
+          '填写项说明 3': 'invalid_input',
+        },
+      },
+    );
+    assert.deepEqual(
+      errorPresentation(Kit.failure('invalid_input', { code: 'invalid_input' }), {
+        hideMessage: true,
+        fields: [{ message: 'HTTP 500' }],
+      }),
+      {
+        messages: ['操作未完成，请核对后重试。'],
+        entries: { 原始错误信息: 'invalid_input', 错误编号: 'invalid_input', '填写项说明 1': 'HTTP 500' },
+      },
+    );
+  }
+
   // ProcessRouteDraft & kit Python-3.8 whitespace boundary checks
   assert.equal(Draft.serialize([{ seq: '10', op_type_name: '\u0085车削\u0085' }]), '10: "\u0085车削\u0085"');
   assert.equal(Draft.serialize([{ seq: '\u0085', op_type_name: '\u0085' }]), '');
@@ -471,6 +605,7 @@ async function runGanttAlgorithmContracts() {
   const PointGanttModel = await loadModule('PointGanttModel.js');
   const PointContract = await loadModule('PointContract.js');
   const ActualGanttModel = await loadModule('ActualGanttModel.js');
+  const TrialGanttModel = await loadModule('TrialGanttModel.js');
 
   // Point diamond paint preserves outer selection highlight
   {
@@ -503,7 +638,7 @@ async function runGanttAlgorithmContracts() {
     critical_task_refs: [7, 1, 2, 3, 4, 6].map(ref),
     critical_edges: [edge(7, 1, 'machine'), ...[[1, 2], [2, 3], [3, 4], [4, 6]].map(p => edge(...p))],
   };
-  const candidateTasks = tasks.map(t => ({ ...t, row_ref: t.task_ref }));
+  const candidateTasks = tasks.map(({ task_ref: row_ref, ...rest }) => ({ ...rest, row_ref }));
 
   // Large graph scale + missing predecessor accounting + tie breaking
   const largeGraph = {
@@ -572,7 +707,7 @@ async function runGanttAlgorithmContracts() {
 
   // Plan & Candidate layout + indexed paths (zero full-map re-scans) + filtering + baseline isolation
   const occupancy = {
-    resource_ref: ref(200), kind: 'machine', has_overlap: false, conflict_segments: [], segments: [],
+    resource_ref: ref(200), kind: 'machine', has_overlap: false, conflict_segments: [],
     task_refs: tasks.filter(t => t.machine_ref === ref(200)).map(t => t.task_ref),
     utilization: 0.75, available_occupied_hours: 3, available_hours: 4,
   };
@@ -670,7 +805,7 @@ async function runGanttAlgorithmContracts() {
     const resObj = v => ({ ref: v, label: names[v] });
     const seg = (s, e, m, o) => ({ start: at(s), end: at(e), machine: resObj(m), operator: resObj(o) });
     const op = (id, s, e, m, segs = []) => ({
-      ...candidateData.tasks[0], task_ref: ref(id), row_ref: ref(id), operation_ref: ref(id + 20),
+      ...candidateData.tasks[0], row_ref: ref(id), operation_ref: ref(id + 20),
       start: at(s), end: at(e), machine_ref: m, machine: resObj(m),
       occupied_machine_refs: segs.length ? [...new Set(segs.map(x => x.machine.ref))] : [m], occupied_segments: segs,
     });
@@ -679,7 +814,7 @@ async function runGanttAlgorithmContracts() {
     assert.deepEqual(SegmentLaneModel.bars(RunCandidateModel.prepare(segSplit).items[1], 'machine', null).map(b => [b.segIndex, b.entry, b.exit]), [[0, true, false], [1, false, true]]);
     const makeChain = (ids, cEdges) => G.selection(G.create({
       state: 'available', reason: null, scope: 'full_candidate',
-      nodes: segSplit.tasks.map(t => ({ ...t, predecessor_operation_refs: [] })),
+      nodes: segSplit.tasks.map(({ row_ref, ...t }) => ({ ...t, task_ref: row_ref, predecessor_operation_refs: [] })),
       critical_task_refs: ids.map(ref), critical_edges: cEdges,
     }), { enabled: true });
     const m2Chain = makeChain([31, 32, 33], [
@@ -703,8 +838,9 @@ async function runGanttAlgorithmContracts() {
     assert.equal(drawnSeg(m2Chain, segSplit, 'batch').paths.length, 2);
 
     // Whole-bar fallback omits unexpanded segment-tagged critical edges on machine lane, keeps them on batch lane
+    const toPlanTask = ({ row_ref, ...t }) => ({ ...t, task_ref: row_ref });
     const fallbackData = {
-      ...data, tasks: [beforeOp, { ...midOp, occupied_segments: [] }, afterOp],
+      ...data, tasks: [beforeOp, { ...midOp, occupied_segments: [] }, afterOp].map(toPlanTask),
       resources: [{ ref: M1, label: 'M1' }, { ref: M2, label: 'M2' }],
       plan_span: { start: at(6), end: at(14) }, time_scope: { range_start: at(6), range_end: at(14) },
       projections: { ...data.projections, occupancy: { resources: [] }, baseline: { state: 'unavailable', items: [] } },
@@ -774,8 +910,48 @@ async function runGanttAlgorithmContracts() {
     assert.equal(G.paths(linked, model, width, { left: 0, top: 176, width, height: 88 }, { locationIndex: G.locationIndex(pts) }).paths.length, 0);
 
     // Post-report planned critical anchor stays on frozen plan bar while related follows live report
-    const postRows = [mkRow(51, 0, M1, [planBar(8, 11), reportBar('r1', 8, 10, M1, O1)]), mkRow(52, 88, M1, [planBar(11, 13)]), mkRow(51, 176, M2, [reportBar('r2', 10, 12, M2, O2)]), mkRow(53, 264, M1, [planBar(13, 15)])];
-    const postModel = { mode: 'machine', start: instant(at(8)), end: instant(at(16)), rows: postRows, taskIndex: new Map([[ref(51), anchors(51, 'r1', 'r2')], [ref(52), anchors(52, 'plan', 'plan')], [ref(53), anchors(53, 'plan', 'plan')]]), laneLocations: laneLocs(postRows), height: 352 };
+    const postPrepared = ActualGanttModel.prepare(
+      {
+        axis_span: { start: at(8), end: at(16) },
+        resources: [
+          { ref: M1, business_code: 'M1', label: 'M1' },
+          { ref: M2, business_code: 'M2', label: 'M2' },
+          { ref: O1, business_code: 'O1', label: 'O1' },
+          { ref: O2, business_code: 'O2', label: 'O2' },
+        ],
+        items: [
+          {
+            task: { task_ref: ref(51), batch_id: 'B1', sequence: 10, process_label: 'A', piece_id: null, source: 'internal', start: at(8), end: at(11), machine_ref: M1, operator_ref: O1, supplier_label: null },
+            execution: {
+              execution_state: 'complete',
+              remaining_quantity: 0,
+              reports: [
+                { report_ref: 'r2', report_no: 'R2', actual_start: at(10), actual_end: at(12), actual_machine_ref: M2, actual_operator_ref: O2, effective_processing_hours_exact: '2' },
+                { report_ref: 'r1', report_no: 'R1', actual_start: at(8), actual_end: at(10), actual_machine_ref: M1, actual_operator_ref: O1, effective_processing_hours_exact: '2' },
+              ],
+              data_gaps: [],
+            },
+            deviation: { complete: true, finish_late: true, unclosed: false },
+          },
+          {
+            task: { task_ref: ref(52), batch_id: 'B1', sequence: 20, process_label: 'B', piece_id: null, source: 'internal', start: at(11), end: at(13), machine_ref: M1, operator_ref: O1, supplier_label: null },
+            execution: { execution_state: 'unreported', remaining_quantity: 0, reports: [], data_gaps: [] },
+            deviation: { complete: false, finish_late: false, unclosed: false },
+          },
+          {
+            task: { task_ref: ref(53), batch_id: 'B1', sequence: 30, process_label: 'C', piece_id: null, source: 'internal', start: at(13), end: at(15), machine_ref: M1, operator_ref: O1, supplier_label: null },
+            execution: { execution_state: 'unreported', remaining_quantity: 0, reports: [], data_gaps: [] },
+            deviation: { complete: false, finish_late: false, unclosed: false },
+          },
+        ],
+      },
+      at(16),
+    );
+    assert.deepEqual(postPrepared.taskIndex.get(ref(51)).anchors, { entry: 'r1', exit: 'r2' });
+    const postModel = ActualGanttModel.layoutPrepared(
+      ActualGanttModel.selectPrepared(ActualGanttModel.groupPrepared(postPrepared, 'machine'), { query: '', late: 'all', feedback: 'all', onlySelected: false, selected: null }),
+      new Set(),
+    );
     const postGraph = G.create({
       state: 'available', reason: null, scope: 'full_plan',
       nodes: [
@@ -812,31 +988,56 @@ async function runGanttAlgorithmContracts() {
     assert.equal(G.paths(G.selection(wipGraph, { enabled: true }), wipModel, width, { left: 0, top: 0, width, height: wipModel.height }, { locationIndex: G.locationIndex(wipPts) }).paths.length, 2);
   }
 
-  // Connector routing monotonicity, vertical equal-time handoffs, reversed timing, and viewport edge clipping
+  // Connector routing monotonicity, vertical equal-time handoffs, reversed timing, narrow cross-row gaps, and print bbox
   {
-    const connector = ({ gap, fromTop = 0, toTop = 56, candidate = false, point = false }) => {
-      const end = 200, next = end + gap, h = 56;
-      const src = { task_ref: ref(801), row_ref: ref(801) }, dst = { task_ref: ref(802), row_ref: ref(802) };
-      const sItem = { task: src, start: point ? end : 100, end, entry: true, exit: true };
+    const connector = ({ gap, fromTop = 0, toTop = 56, fromEnd = 200, candidate = false, point = false }) => {
+      const end = fromEnd, next = end + gap, h = 56;
+      const fromRef = ref(801), toRef = ref(802);
+      const idKey = candidate ? 'row_ref' : 'task_ref';
+      const src = { [idKey]: fromRef }, dst = { [idKey]: toRef };
+      const sItem = { task: src, start: point ? end : Math.max(0, end - 100), end, entry: true, exit: true };
       const dItem = { task: dst, start: next, end: next + 100, entry: true, exit: true };
       const rows = fromTop === toTop ? [{ top: fromTop, height: h, items: [sItem, dItem] }] : [{ top: fromTop, height: h, point, items: [sItem] }, { top: toTop, height: h, items: [dItem] }];
       const model = { start: 0, end: 500, rows, height: Math.max(fromTop, toTop) + h };
-      const set = new Set([src.task_ref, dst.task_ref]);
-      const adj = new Map([[src.task_ref, [{ edge: { from_task_ref: src.task_ref, to_task_ref: dst.task_ref }, order: 0 }]]]);
-      return G.paths({ adjacency: adj, critical: set, related: set }, model, 500, { left: 0, top: 0, width: 500, height: model.height }, { locationIndex: G.locationIndex(G.locations(model, { candidate })) }).paths[0].d;
+      const set = new Set([fromRef, toRef]);
+      const adj = new Map([[fromRef, [{ edge: { from_task_ref: fromRef, to_task_ref: toRef }, order: 0 }]]]);
+      return G.paths({ adjacency: adj, critical: set, related: set }, model, 500, { left: 0, top: 0, width: 500, height: model.height }, { locationIndex: G.locationIndex(G.locations(model, { candidate })) }).paths[0];
     };
+    const verticalSteps = d => Array.from(routePath(d).matchAll(/ V(-?[\d.]+)/g), m => Number(m[1]));
     for (const isCandidate of [false, true]) {
       for (const gap of [0, 0.25, 8, 30]) {
         for (const [fromTop, toTop] of [[0, 0], [0, 56], [56, 0]]) {
-          const d = connector({ gap, fromTop, toTop, candidate: isCandidate });
-          const xs = horizontalSteps(d);
+          const path = connector({ gap, fromTop, toTop, candidate: isCandidate });
+          const xs = horizontalSteps(path.d);
           assert(xs.every((v, i) => i === 0 || v >= xs[i - 1]));
-          if (fromTop === toTop) assert(!routePath(d).includes(' V'));
-          else if (gap === 0) assert(!routePath(d).includes(' H'));
+          if (fromTop === toTop) assert(!routePath(path.d).includes(' V'));
+          else if (gap === 0) assert(!routePath(path.d).includes(' H'));
         }
       }
-      assert(horizontalSteps(connector({ gap: -30, toTop: 56, candidate: isCandidate })).some((v, i, a) => i > 0 && v < a[i - 1]));
-      assert.equal(routePath(connector({ gap: 0, toTop: 56, candidate: isCandidate, point: true })), 'M200,34 V63');
+      // Cross-row ultra-narrow horizontal gap enters vertically via midY corridor with full vertical wings; wide gap enters horizontally
+      const narrowDown = connector({ gap: 0.25, fromTop: 0, toTop: 56, candidate: isCandidate });
+      assert.equal(routePath(narrowDown.d), 'M200,47 V55 H200.25 V63');
+      assert(narrowDown.d.endsWith(' M197.75,59 L200.25,63 L202.75,59'));
+      const narrowUp = connector({ gap: 0.25, fromTop: 56, toTop: 0, candidate: isCandidate });
+      assert.equal(routePath(narrowUp.d), 'M200,63 V55 H200.25 V47');
+      assert(narrowUp.d.endsWith(' M197.75,51 L200.25,47 L202.75,51'));
+      assert.equal(routePath(connector({ gap: 30, fromTop: 0, toTop: 56, candidate: isCandidate }).d), 'M200,47 H215 V63 H230');
+
+      // Reversed edge (gap < 0) picks upward detour corridor when target row is above, and print bbox always encloses the detour
+      const revDown = connector({ gap: -30, fromTop: 0, toTop: 56, candidate: isCandidate });
+      assert(horizontalSteps(revDown.d).some((v, i, a) => i > 0 && v < a[i - 1]));
+      const revUp = connector({ gap: -30, fromTop: 56, toTop: 0, candidate: isCandidate });
+      const revUpDetourY = verticalSteps(revUp.d)[0];
+      assert(revUpDetourY < 83 && revUpDetourY === 59);
+      assert(revUp.top <= 27 - 2.5 - 1 && revUp.bottom >= 83 + 1);
+      const revSame = connector({ gap: -30, fromTop: 0, toTop: 0, candidate: isCandidate });
+      assert.equal(verticalSteps(revSame.d)[0], 53);
+      assert(revSame.bottom >= 54);
+      // Left-edge reversed edge (b < 4) enters target vertically with non-degenerate vertical cap
+      const revLeftEdge = connector({ gap: -40, fromEnd: 40, fromTop: 56, toTop: 0, candidate: isCandidate });
+      assert.equal(routePath(revLeftEdge.d), 'M40,83 H46 V59 H0 V47');
+      assert(revLeftEdge.d.endsWith(' M-2.5,51 L0,47 L2.5,51'));
+      assert.equal(routePath(connector({ gap: 0, toTop: 56, candidate: isCandidate, point: true }).d), 'M200,34 V63');
     }
 
     // Exact bar edge viewport clipping
@@ -879,6 +1080,9 @@ async function runGanttAlgorithmContracts() {
     const twoDayStart = Date.parse('2026-09-07T00:00:00Z');
     assert.equal(PlanGanttModel.tickStep(twoDayStart, twoDayStart + 10 * dayMs, 10 * 80), 2 * dayMs);
     assert.equal(PlanGanttModel.tickStep(twoDayStart, twoDayStart + 20 * dayMs, 20 * 56), 7 * dayMs);
+    const halfOpenRows = [{ top: 0, height: 40 }, { top: 40, height: 40 }, { top: 80, height: 40 }];
+    assert.deepEqual(PlanGanttModel.visibleRows(halfOpenRows, 40, 80).map(r => r.top), [40]);
+    assert.deepEqual(PlanGanttModel.visibleRows(halfOpenRows, 0, 40).map(r => r.top), [0]);
     const twoDayAxis = GanttPresentation.axis({ start: twoDayStart, end: twoDayStart + 10 * dayMs, width: 10 * 80 });
     const twoDayLabels = twoDayAxis.ticks.filter(t => t.showLabel);
     assert(twoDayLabels.length > 0 && twoDayLabels.every(t => /^\d{2}:\d{2}$/.test(t.label)));
@@ -892,6 +1096,354 @@ async function runGanttAlgorithmContracts() {
     assert.deepEqual(['machine', 'operator', 'batch'].map(m => GanttPresentation.laneResource(m, k => laneNames[k])), ['张三', 'M1', 'M1 / 张三']);
     assert.equal(PointContract.isPoint(tasks[2]), true);
     assert.equal(PointContract.isPoint(tasks[0]), false);
+
+    // TrialGanttModel production contracts: A09 point+occupancy coexistence & A10 per-side lane packing + pagination
+    {
+      const M1 = ref(401), M2 = ref(402), O1 = ref(411), O2 = ref(412), B1 = ref(421);
+      const resources = {
+        machines: [{ ref: M1, business_code: 'M1', label: '一号车床' }, { ref: M2, business_code: 'M2', label: '二号车床' }],
+        operators: [{ ref: O1, business_code: 'O1', label: '张工' }, { ref: O2, business_code: 'O2', label: '李工' }],
+      };
+      const mkSide = (start, end, m, o, occupancy = [], extra = {}) => ({
+        start, end, machine_ref: m, machine_code: m === M1 ? 'M1' : 'M2', machine_label: m === M1 ? '一号车床' : '二号车床',
+        operator_ref: o, operator_code: o === O1 ? 'O1' : 'O2', operator_label: o === O1 ? '张工' : '李工',
+        supplier_label: null, occupancy, ...extra,
+      });
+      const pointSpec = { event_kind: 'point', duration_seconds: 0, occupies_resources: false };
+      const pointWithActual = {
+        task_ref: ref(501), batch_ref: B1, batch_id: 'B1', part_name: '壳体', sequence: 10, process_label: '检验',
+        piece_id: null, source: 'internal', changed: true, execution_anchor: null,
+        ...mkSide('2026-10-12T08:00:00', '2026-10-12T08:00:00', M1, O1, [
+          { start: '2026-10-12T08:00:00', end: '2026-10-12T08:30:00', machine_ref: M2, operator_ref: O2, role: 'actual' },
+        ], pointSpec),
+        original: mkSide('2026-10-12T08:00:00', '2026-10-12T08:00:00', M1, O1, [], pointSpec),
+      };
+      const pointData = { resources, tasks: [pointWithActual] };
+      const pointName = TrialGanttModel.resourceNames(pointData);
+      const pointPrepared = TrialGanttModel.prepareTasks(pointData.tasks);
+      const curPointBars = pointPrepared.barsByTaskSide.get(TrialGanttModel.trialSideKey(ref(501), 'current'));
+      const origPointBars = pointPrepared.barsByTaskSide.get(TrialGanttModel.trialSideKey(ref(501), 'original'));
+      assert.deepEqual(curPointBars.map(b => [b.kind, b.segIndex, b.segCount, b.machine_ref]), [['point', null, 0, M1], ['bar', 0, 1, M2]]);
+      assert.deepEqual(origPointBars.map(b => [b.kind, b.segIndex, b.isOriginal]), [['point', null, true]]);
+      assert.equal(new Set([...curPointBars, ...origPointBars].map(b => b.key)).size, 3);
+      const drawable = TrialGanttModel.drawableResourceLanes(pointData.tasks);
+      assert.deepEqual(refs(drawable.machine), [M1, M2].sort());
+      assert.deepEqual(refs(drawable.operator), [O1, O2].sort());
+      const batchPointGroups = TrialGanttModel.buildGroups({ tasks: pointData.tasks, prepared: pointPrepared, mode: 'batch', baseline: true, name: pointName });
+      assert.equal(batchPointGroups.allRows.length, 2);
+      assert.deepEqual(batchPointGroups.allRows.map(r => r.currentBars.map(b => b.kind)), [['point'], ['bar']]);
+      assert.deepEqual(batchPointGroups.allRows.map(r => r.originalBars.length), [1, 0]);
+
+      // A10: overlapping same-side segments split into 2 tracks, touching segments share 1 track, baseline toggle & 30-task/31-row/2-page boundary
+      const overlapTask = (id, secondStart, secondEnd, origOcc) => ({
+        task_ref: ref(id), batch_ref: B1, batch_id: 'B1', part_name: '壳体', sequence: id, process_label: '车削',
+        piece_id: null, source: 'internal', changed: true, execution_anchor: null,
+        ...mkSide('2026-10-12T08:00:00', secondEnd, M1, O1, [
+          { start: '2026-10-12T08:00:00', end: '2026-10-12T10:30:00', machine_ref: M1, operator_ref: O1, role: 'actual' },
+          { start: secondStart, end: secondEnd, machine_ref: M1, operator_ref: O1, role: 'planned' },
+        ]),
+        original: mkSide('2026-10-12T09:00:00', '2026-10-12T11:00:00', M1, O1, origOcc),
+      });
+      const overlapping = overlapTask(601, '2026-10-12T08:00:00', '2026-10-12T11:00:00', [
+        { start: '2026-10-12T09:00:00', end: '2026-10-12T11:00:00', machine_ref: M1, operator_ref: O1, role: 'planned' },
+      ]);
+      const ovData = { resources, tasks: [overlapping] };
+      const ovName = TrialGanttModel.resourceNames(ovData);
+      const ovPrepared = TrialGanttModel.prepareTasks(ovData.tasks);
+      const ovWithBase = TrialGanttModel.buildGroups({ tasks: ovData.tasks, prepared: ovPrepared, mode: 'machine', baseline: true, name: ovName });
+      assert.equal(ovWithBase.allRows.length, 2);
+      assert.equal(new Set(ovWithBase.allRows.map(r => r.rowKey)).size, 2);
+      assert.deepEqual(ovWithBase.allRows.map(r => [r.currentBars.length, r.originalBars.length, r.ghost]), [[1, 1, false], [1, 0, false]]);
+      const ovNoBase = TrialGanttModel.buildGroups({ tasks: ovData.tasks, prepared: ovPrepared, mode: 'machine', baseline: false, name: ovName });
+      assert.equal(ovNoBase.allRows.length, 2);
+      assert.deepEqual(ovNoBase.allRows.map(r => [r.currentBars.length, r.originalBars.length]), [[1, 0], [1, 0]]);
+
+      const origDouble = {
+        ...overlapTask(602, '2026-10-12T10:30:00', '2026-10-12T11:00:00', [
+          { start: '2026-10-12T08:00:00', end: '2026-10-12T10:30:00', machine_ref: M1, operator_ref: O1, role: 'actual' },
+          { start: '2026-10-12T08:00:00', end: '2026-10-12T11:00:00', machine_ref: M1, operator_ref: O1, role: 'planned' },
+        ]),
+      };
+      const touchPrep = TrialGanttModel.prepareTasks([origDouble]);
+      const touchWithBase = TrialGanttModel.buildGroups({ tasks: [origDouble], prepared: touchPrep, mode: 'batch', baseline: true, name: ovName });
+      assert.equal(touchWithBase.allRows.length, 2);
+      assert.deepEqual(touchWithBase.allRows.map(r => [r.currentBars.length, r.originalBars.length, r.ghost]), [[2, 1, false], [0, 1, true]]);
+      const touchNoBase = TrialGanttModel.buildGroups({ tasks: [origDouble], prepared: touchPrep, mode: 'batch', baseline: false, name: ovName });
+      assert.equal(touchNoBase.allRows.length, 1);
+      assert.equal(touchNoBase.allRows[0].currentBars.length, 2);
+
+      const pageTasks = [
+        overlapping,
+        ...Array.from({ length: 29 }, (_, idx) => ({
+          task_ref: ref(700 + idx), batch_ref: B1, batch_id: 'B1', part_name: '壳体', sequence: 100 + idx, process_label: '铣削',
+          piece_id: null, source: 'internal', changed: false, execution_anchor: null,
+          ...mkSide('2026-10-12T12:00:00', '2026-10-12T13:00:00', M1, O1, [
+            { start: '2026-10-12T12:00:00', end: '2026-10-12T13:00:00', machine_ref: M1, operator_ref: O1, role: 'planned' },
+          ]),
+          original: mkSide('2026-10-12T12:00:00', '2026-10-12T13:00:00', M1, O1, [
+            { start: '2026-10-12T12:00:00', end: '2026-10-12T13:00:00', machine_ref: M1, operator_ref: O1, role: 'planned' },
+          ]),
+        })),
+      ];
+      const pagePrepared = TrialGanttModel.prepareTasks(pageTasks);
+      const pageGrouped = TrialGanttModel.buildGroups({ tasks: pageTasks, prepared: pagePrepared, mode: 'machine', baseline: false, name: ovName });
+      const pageDisplay = TrialGanttModel.buildDisplayItems({ ...pageGrouped, mode: 'machine', collapsed: {}, printing: false });
+      assert.equal(pageTasks.length, 30);
+      assert.equal(pageDisplay.length, 31);
+      assert.equal(Math.ceil(pageDisplay.length / TrialGanttModel.PAGE_SIZE), 2);
+    }
+    const segActual = { role: 'actual', start: at(8), end: at(10) };
+    const segPlanned = { role: 'planned', start: at(11), end: at(13) };
+    assert.deepEqual(
+      [SegmentLaneModel.isActual(segActual), SegmentLaneModel.isPlanned(segActual), SegmentLaneModel.roleLabel(segActual), SegmentLaneModel.segmentOrdinal(0, 2, segActual)],
+      [true, false, '报工段', '第 1 / 2 段（报工）：'],
+    );
+    assert.deepEqual(
+      [SegmentLaneModel.isActual(segPlanned), SegmentLaneModel.isPlanned(segPlanned), SegmentLaneModel.roleLabel(segPlanned), SegmentLaneModel.segmentOrdinal(1, 2, segPlanned)],
+      [false, true, '续排段', '第 2 / 2 段（续排）：'],
+    );
+    assert.deepEqual(
+      SegmentLaneModel.orderLaneGroups([{ id: 'unbound' }, { id: 'external' }, { id: ref(200) }, { id: 'zero' }, { id: ref(202) }], 'machine').map(g => g.id),
+      [ref(200), ref(202), 'external', 'zero', 'unbound'],
+    );
+    assert.equal(SegmentLaneModel.shouldDefaultCollapseExternal('machine', [ref(200), 'external']), true);
+    assert.equal(SegmentLaneModel.shouldDefaultCollapseExternal('machine', ['external']), false);
+    assert.equal(SegmentLaneModel.shouldDefaultCollapseExternal('batch', [ref(200), 'external']), false);
+
+    // Board hotkeys & 2D grid keyboard navigation contracts
+    const mkKeyEvent = (key, extra = {}) => {
+      let prevented = false;
+      return {
+        key, defaultPrevented: false, ctrlKey: false, metaKey: false, altKey: false,
+        target: { closest: () => null },
+        preventDefault() { prevented = true; },
+        get prevented() { return prevented; },
+        ...extra,
+      };
+    };
+    const actions = [];
+    const opts = { zoom: 4, maxZoom: 8, onZoom: z => actions.push(['zoom', z]), onFit: () => actions.push(['fit']), onSearch: null, onLocate: () => actions.push(['locate']) };
+    const evPlus = mkKeyEvent('+');
+    assert.equal(GanttPresentation.handleBoardHotkeys(evPlus, opts), true);
+    assert.equal(evPlus.prevented, true);
+    const evSlashUnbound = mkKeyEvent('/');
+    assert.equal(GanttPresentation.handleBoardHotkeys(evSlashUnbound, opts), false);
+    assert.equal(evSlashUnbound.prevented, false);
+    const evInput = mkKeyEvent('l', { target: { closest: () => ({}) } });
+    assert.equal(GanttPresentation.handleBoardHotkeys(evInput, opts), false);
+    const evLocate = mkKeyEvent('L');
+    assert.equal(GanttPresentation.handleBoardHotkeys(evLocate, opts), true);
+    assert.deepEqual(actions, [['zoom', 8], ['locate']]);
+    const gridRows = [
+      { id: 'r1', nav: true, items: [{ id: 'a1', start: 0, end: 10 }, { id: 'a2', start: 20, end: 30 }] },
+      { id: 'hdr', nav: false, items: [] },
+      { id: 'r2', nav: true, items: [{ id: 'b1', start: 2, end: 8 }, { id: 'b2', start: 22, end: 28 }] },
+    ];
+    assert.equal(GanttPresentation.stepGridKey('ArrowDown', { rows: gridRows, row: gridRows[0], index: 1, isNavigable: r => r.nav, fallbackTime: 0 }).item.id, 'b2');
+    assert.equal(GanttPresentation.stepGridKey('ArrowLeft', { rows: gridRows, row: gridRows[0], index: 1, isNavigable: r => r.nav, fallbackTime: 0 }).item.id, 'a1');
+    assert.equal(GanttPresentation.stepGridKey('ArrowUp', { rows: gridRows, row: gridRows[0], index: 0, isNavigable: r => r.nav, fallbackTime: 0 }), null);
+  }
+}
+
+async function runDashboardAndReplayContracts() {
+  const Kit = await loadModule('shared/contract/kit.js');
+  const DashboardContract = await loadModule('DashboardContract.js');
+  const DashboardSession = await loadModule('DashboardSession.js');
+  const CommandSession = await loadModule('shared/session/command-session.js');
+  const { errorText } = await loadModule('WorkbenchErrorCopy.js');
+
+  const hex48 = ref(0x1a2b3c);
+  for (const kind of ['delivery', 'material', 'actual', 'downtime', 'external']) {
+    const itemRef = `${kind}-${hex48}`;
+    assert.equal(DashboardContract.isDashboardItemRef(itemRef), true);
+    assert.equal(DashboardSession.context({ item_ref: itemRef }).selected, itemRef);
+    assert.equal(Kit.ref48(itemRef), false);
+  }
+  assert.equal(Kit.ref48(hex48), true);
+  for (const bad of [
+    hex48,
+    `candidate-${hex48}`,
+    `delivery-${'A'.repeat(48)}`,
+    `delivery-${'a'.repeat(47)}`,
+    `delivery-${'a'.repeat(49)}`,
+    null,
+    123,
+  ]) {
+    assert.equal(DashboardContract.isDashboardItemRef(bad), false);
+  }
+  assert.throws(() => DashboardSession.context({ item_ref: hex48 }), (err) => Kit.isFailure(err));
+  await assert.rejects(() => DashboardContract.detail(hex48, {}, undefined, null), (err) => Kit.isFailure(err));
+  await assert.rejects(() => DashboardContract.list({}, null, hex48), (err) => Kit.isFailure(err));
+  await assert.rejects(
+    () => DashboardContract.list({}, null, `delivery-${hex48}`, null, `delivery-${ref(2)}`),
+    (err) => Kit.isFailure(err),
+  );
+
+  for (const removed of ['REPLAY_WINDOW_MS', 'REPLAY_EXPIRED_MESSAGE', 'isReplayExpired', 'replayExpiredFailure']) {
+    assert.equal(removed in CommandSession, false);
+  }
+
+  const ReactRuntime = (await loadModule('shared/runtime/react.js')).default;
+  const savedReact = {
+    useRef: ReactRuntime.useRef,
+    useState: ReactRuntime.useState,
+    useEffect: ReactRuntime.useEffect,
+    useMemo: ReactRuntime.useMemo,
+    useCallback: ReactRuntime.useCallback,
+  };
+  const savedDateNow = Date.now;
+  const savedWindowCrypto = globalThis.window && globalThis.window.crypto;
+  let nowMs = 1_700_000_000_000;
+
+  const sameDeps = (prev, next) =>
+    Array.isArray(prev) && Array.isArray(next) && prev.length === next.length && prev.every((v, i) => Object.is(v, next[i]));
+
+  function mountHook(renderHook) {
+    const slots = [];
+    const cleanups = new Map();
+    let cursor = 0;
+    let latest;
+    const pendingEffects = [];
+
+    ReactRuntime.useRef = initial => {
+      const idx = cursor++;
+      if (!(idx in slots)) slots[idx] = { current: initial };
+      return slots[idx];
+    };
+    ReactRuntime.useState = initial => {
+      const idx = cursor++;
+      if (!(idx in slots)) slots[idx] = typeof initial === 'function' ? initial() : initial;
+      const setState = next => {
+        const value = typeof next === 'function' ? next(slots[idx]) : next;
+        if (!Object.is(slots[idx], value)) {
+          slots[idx] = value;
+          render();
+        }
+      };
+      return [slots[idx], setState];
+    };
+    ReactRuntime.useMemo = (factory, deps) => {
+      const idx = cursor++;
+      const prev = slots[idx];
+      if (!prev || !sameDeps(prev.deps, deps)) {
+        slots[idx] = { value: factory(), deps };
+      }
+      return slots[idx].value;
+    };
+    ReactRuntime.useCallback = (fn, deps) => ReactRuntime.useMemo(() => fn, deps);
+    ReactRuntime.useEffect = (effect, deps) => {
+      const idx = cursor++;
+      const prev = slots[idx];
+      if (!prev || !sameDeps(prev.deps, deps)) {
+        slots[idx] = { deps };
+        pendingEffects.push([idx, effect]);
+      }
+    };
+
+    function render() {
+      cursor = 0;
+      latest = renderHook();
+      while (pendingEffects.length) {
+        const [idx, effect] = pendingEffects.shift();
+        const prevCleanup = cleanups.get(idx);
+        if (typeof prevCleanup === 'function') prevCleanup();
+        cleanups.set(idx, effect());
+      }
+    }
+
+    render();
+    return {
+      current: () => latest,
+      unmount() {
+        for (const cleanup of cleanups.values()) {
+          if (typeof cleanup === 'function') cleanup();
+        }
+        cleanups.clear();
+      },
+    };
+  }
+
+  let mountedHook = null;
+  try {
+    Date.now = () => nowMs;
+    if (globalThis.window) globalThis.window.crypto = globalThis.crypto;
+    mountedHook = mountHook(() => CommandSession.useIntentKey('import'));
+
+    const sent = [];
+    const send = entry => {
+      sent.push(entry);
+      return entry.requestKey;
+    };
+
+    const first = mountedHook.current().acquire('tok-1', { preview_ref: ref(1) }, { mode: 'import' });
+    assert.equal(first.requestKey.startsWith('import-'), true);
+    assert.equal(first.writeToken, 'tok-1');
+    assert.equal(first.createdAt, nowMs);
+    assert.equal(Object.isFrozen(first), true);
+    send(first);
+    assert.equal(sent.length, 1);
+
+    // Unknown outcome keeps frozen intent, same key on re-acquire, and blocks ordinary clear()
+    mountedHook.current().settle(Kit.failure('连接中断'));
+    assert.equal(mountedHook.current().unconfirmed, true);
+    assert.equal(mountedHook.current().isUnconfirmed(), true);
+    assert.equal(mountedHook.current().frozen(), first);
+    assert.equal(mountedHook.current().acquire('tok-2', { preview_ref: ref(2) }), first);
+    assert.equal(mountedHook.current().clear(), false);
+    assert.equal(mountedHook.current().unconfirmed, true);
+
+    // Exact 24h boundary still replays with the same requestKey
+    nowMs = first.createdAt + 86_400_000;
+    assert.equal(mountedHook.current().replayExpired(), false);
+    let expiredCalls = 0;
+    const replayedKey = mountedHook.current().runReplay(send, () => {
+      expiredCalls += 1;
+    });
+    assert.equal(replayedKey, first.requestKey);
+    assert.equal(sent.length, 2);
+    assert.equal(sent[1], first);
+    assert.equal(expiredCalls, 0);
+
+    // Past 24h boundary blocks send (count stays at 2), delivers replay_window_expired, preserves unconfirmed
+    nowMs = first.createdAt + 86_400_001;
+    assert.equal(mountedHook.current().replayExpired(), true);
+    let caughtExpired = null;
+    mountedHook.current().runReplay(send, (err, entry) => {
+      caughtExpired = { err, entry };
+    });
+    assert.equal(sent.length, 2);
+    assert.ok(caughtExpired !== null);
+    assert.equal(caughtExpired.entry, first);
+    assert.equal(Kit.isFailure(caughtExpired.err), true);
+    assert.equal(caughtExpired.err.confirmedUncommitted, false);
+    assert.equal(caughtExpired.err.code, 'replay_window_expired');
+    assert.equal(errorText(caughtExpired.err).includes('24 小时'), true);
+
+    await assert.rejects(
+      () => mountedHook.current().runReplay(send),
+      err => Kit.isFailure(err) && err.code === 'replay_window_expired' && err.confirmedUncommitted === false,
+    );
+    assert.equal(sent.length, 2);
+    assert.equal(mountedHook.current().unconfirmed, true);
+    assert.equal(mountedHook.current().clear(), false);
+
+    // Explicit abandon clears unconfirmed and allows a fresh key; confirmed rejection settles cleanly
+    mountedHook.current().abandon();
+    assert.equal(mountedHook.current().unconfirmed, false);
+    assert.equal(mountedHook.current().isUnconfirmed(), false);
+    assert.equal(mountedHook.current().frozen(), null);
+    assert.equal(mountedHook.current().replayExpired(), false);
+
+    const second = mountedHook.current().acquire('tok-3', { preview_ref: ref(3) });
+    assert.notEqual(second.requestKey, first.requestKey);
+    mountedHook.current().settle(Kit.failure('明确拒收', { confirmedUncommitted: true }));
+    assert.equal(mountedHook.current().unconfirmed, false);
+    assert.equal(mountedHook.current().frozen(), null);
+  } finally {
+    if (mountedHook) mountedHook.unmount();
+    Date.now = savedDateNow;
+    if (globalThis.window) globalThis.window.crypto = savedWindowCrypto;
+    Object.assign(ReactRuntime, savedReact);
   }
 }
 
@@ -901,6 +1453,7 @@ async function runGanttAlgorithmContracts() {
   await runGuardsContracts();
   await runTermsExecutorPreflightAndRouteDraftContracts();
   await runGanttAlgorithmContracts();
+  await runDashboardAndReplayContracts();
   const elapsedMs = Number(process.hrtime.bigint() - started) / 1e6;
   process.stdout.write(`pure_js_contracts passed in ${elapsedMs.toFixed(1)} ms\n`);
 })().catch(err => {

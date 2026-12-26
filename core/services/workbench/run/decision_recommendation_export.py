@@ -225,7 +225,12 @@ def recommendation_export_records(source, data):
     groups = source.completion.groups(data["candidates"])
     by_candidate = {ref: index + 1 for index, group in enumerate(groups) for ref in group["candidate_refs"]}
     fixed = data["recommendation"]["candidate_ref"]
-    common = set(source.completion.common_refs(fixed)) if fixed else set()
+    reference_comp = source.computation_key("reference")
+    reference_common = (
+        set(source.completion.common_refs(fixed))
+        if fixed is not None and source.computation_key(fixed) != reference_comp
+        else set()
+    )
     contexts = [(row["candidate_ref"], row["label"], "candidate") for row in data["candidates"]]
     if source.comparison_mode == "admission_official":
         contexts.append(("reference", source.baseline["label"], "admission_official"))
@@ -233,6 +238,11 @@ def recommendation_export_records(source, data):
     completion, remaining = [], []
     for key, label, kind, scope in scopes:
         available = scope["source_available"]
+        row_common = (
+            reference_common
+            if source.computation_key(key) == reference_comp
+            else set(source.completion.common_refs(key))
+        )
         identity = {
             "安排组号": by_candidate.get(key),
             "安排来源类型": BASELINE_KIND_LABELS[kind],
@@ -246,7 +256,7 @@ def recommendation_export_records(source, data):
                 {
                     **identity,
                     "批次号": row["batch_id"],
-                    "双方工序都已排齐": boolean_text(ref in common and complete),
+                    "双方工序都已排齐": boolean_text(ref in row_common and complete),
                     "批次工序安排状态": category,
                     "交付状态": batch_risk_label(row, available),
                     "交期状态": DUE_STATE_LABELS[row["due_state"]],

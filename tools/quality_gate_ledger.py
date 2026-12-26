@@ -261,11 +261,6 @@ def _validate_silent_fallback_entries(silent_entries: List[Any], all_main_ids: S
             canonical_content(entry["handler_signature"])
         except (TypeError, ValueError) as exc:
             raise QualityGateError(f"silent_fallback.entries[{index}].handler_signature 必须是规范 JSON 对象") from exc
-        for historical_field in ("handler_fingerprint", "handler_context_hash"):
-            if historical_field in entry:
-                _require_string(entry.get(historical_field), f"silent_fallback.entries[{index}].{historical_field}")
-        if "handler_context_hash" in entry and not str(entry["handler_context_hash"]).startswith("sha1:"):
-            raise QualityGateError(f"silent_fallback.entries[{index}].handler_context_hash 历史字段必须以 sha1: 开头")
         except_ordinal = _require_int(entry.get("except_ordinal"), f"silent_fallback.entries[{index}].except_ordinal")
         _require_int(entry.get("line_start"), f"silent_fallback.entries[{index}].line_start")
         _require_int(entry.get("line_end"), f"silent_fallback.entries[{index}].line_end")
@@ -439,7 +434,7 @@ def _ordered_silent_entries(entries: List[Dict[str, Any]]) -> List[Dict[str, Any
     ordered = []
     for entry in sorted(entries, key=entry_sort_key):
         data = _ordered_common_fields(entry)
-        for field_name in ("handler_signature", "handler_context", "handler_fingerprint", "handler_context_hash"):
+        for field_name in ("handler_signature", "handler_context"):
             if field_name in entry:
                 data[field_name] = entry[field_name]
         data["except_ordinal"] = entry["except_ordinal"]

@@ -5,7 +5,7 @@ import C from './TrialContract.js';
 import T from './WorkbenchTerms.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import RunOperationEffort from './RunOperationEffort.jsx';
-import TrialGantt from './TrialGantt.jsx';
+import TrialGanttModel from './TrialGanttModel.js';
 import TrialAdoptionHistory from './TrialAdoptionHistory.jsx';
 import { ImpactSummaryStrip, ImpactBadges } from './WorkbenchPlanImpact.jsx';
 import {
@@ -464,7 +464,7 @@ function Results({ data, preferences, adoptions, onSelect, onFocusGantt, onNavig
   const scenarioRef = data.scenario_ref || null;
   const [tierFilter, setTierFilter] = React.useState('all'),
     c = data.comparison;
-  const name = TrialGantt.resourceNames(data);
+  const name = TrialGanttModel.resourceNames(data);
   const tab = preferences.value.result_tab;
   const isHistory = tab === 'history';
   const drawableBatches = React.useMemo(
@@ -693,7 +693,7 @@ function Results({ data, preferences, adoptions, onSelect, onFocusGantt, onNavig
             const common = data.capacity.resource_common;
             const kinds = ['machine', 'operator'];
             const gapKinds = kinds.filter((kind) => common[kind].issues.length > 0);
-            const drawableLanes = TrialGantt.drawableResourceLanes(data.tasks);
+            const drawableLanes = TrialGanttModel.drawableResourceLanes(data.tasks);
             return (
               <>
                 <details>

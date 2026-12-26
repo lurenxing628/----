@@ -34,6 +34,7 @@ class ExecutionFact:
     slot_quantity: Optional[int] = None
     first_actual_start: Optional[datetime] = None
     open_pause_ref: Optional[str] = None
+    continuation_report_ref: Optional[str] = None
 
     @property
     def execution_resource_segments(self) -> Tuple[Tuple[datetime, datetime, str, str], ...]:

@@ -10,7 +10,7 @@ import (
 // terms 是其中真能实例化的项——不含类型参数的项按交集与方法集筛过（~u 项的 u 代表全部底层为 u 的类型，方法可以由具名类型补上，
 // 只看类型集元素），含类型参数的项（如 interface{ *T; Reset() } 的 *T）要等关联的类型参数代入后随整组实参一起核对；~ 标记相同、
 // 类型 sameType 的重复项（interface{ ~int64; ~int64 | ~string } 的两个 ~int64）代入出同一个环境，只留第一个。wire 表示约束
-// 书写的类型项触及 wire 资源字段形状（touchesWireShape），T1 的 Fail-Closed 核对直接读它。
+// 书写的类型项含有真实 wire 资源字段（typeContains + isWireResourceStruct），T1 的 Fail-Closed 核对直接读它。
 type termSet struct {
 	typed bool
 	terms []*types.Term
@@ -26,7 +26,7 @@ func (ps *pass) termsOf(tp *types.TypeParam) termSet {
 	s := termSet{typed: len(all) > 0}
 	var elements *types.Interface
 	for _, term := range all {
-		s.wire = s.wire || touchesWireShape(term.Type())
+		s.wire = s.wire || typeContains(term.Type(), ps.isWireResourceStruct, valueParts)
 		if slices.ContainsFunc(s.terms, func(t *types.Term) bool { return t.Tilde() == term.Tilde() && sameType(t.Type(), term.Type()) }) {
 			continue
 		}

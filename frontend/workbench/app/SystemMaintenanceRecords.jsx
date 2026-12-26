@@ -6,7 +6,7 @@ import { SMIcon } from './shared/ui/icons.jsx';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
-import { EmptyState, Pager } from './ResourceControls.jsx';
+import { EmptyState, Pager, useFormErrorReveal } from './ResourceControls.jsx';
 import { failure } from './shared/contract/kit.js';
 import { useQuery } from './shared/session/query.js';
 import { readPagedPage } from './shared/session/paged-read.js';
@@ -332,6 +332,9 @@ function SystemMaintenanceRecords({
     [confirm, setConfirm] = React.useState(null);
   const [filterError, setFilterError] = React.useState(null),
     [transfer, setTransfer] = React.useState(null);
+  const sectionRef = React.useRef(null),
+    filterErrorRef = React.useRef(null),
+    transferErrorRef = React.useRef(null);
   const transferSeq = React.useRef(0),
     transferController = React.useRef(null),
     alive = React.useRef(true);
@@ -459,6 +462,8 @@ function SystemMaintenanceRecords({
   const notice = ownedTransfer ? ownedTransfer.notice : '';
   const transferError = ownedTransfer ? ownedTransfer.error : null;
   const transferStale = Boolean(transferError && transferError.code === 'snapshot_stale');
+  useFormErrorReveal({ error: filterError, scopeRef: sectionRef, feedbackRef: filterErrorRef, active });
+  useFormErrorReveal({ error: transferError, scopeRef: sectionRef, feedbackRef: transferErrorRef, active });
   async function runTransfer(backupRef, action) {
     if (transferStale) return;
     abortTransfer();
@@ -567,7 +572,11 @@ function SystemMaintenanceRecords({
   const ask = (action, row) => setConfirm({ action, row });
   const hasFilter = Object.values(filters).some(Boolean);
   return (
-    <section className="sm-section" aria-label={kind === 'logs' ? '运行日志与操作记录' : '备份与维护记录'}>
+    <section
+      ref={sectionRef}
+      className="sm-section"
+      aria-label={kind === 'logs' ? '运行日志与操作记录' : '备份与维护记录'}
+    >
       <div className="sm-section-head">
         <h3>{kind === 'logs' ? '运行日志与操作记录' : '备份与维护记录'}</h3>
         <C.Button icon="refresh-cw" aria-label="刷新清单" busy={request.loading} onClick={refreshList} />
@@ -628,8 +637,8 @@ function SystemMaintenanceRecords({
           )}
         </div>
       </div>
-      <C.ErrorBox error={request.error || filterError} />
-      <C.ErrorBox error={transferError} />
+      <C.ErrorBox ref={filterErrorRef} error={request.error || filterError} />
+      <C.ErrorBox ref={transferErrorRef} error={transferError} />
       {notice && (
         <p className="sm-notice" role="status">
           {notice}

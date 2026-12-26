@@ -257,12 +257,12 @@ body.aps-workbench button.btn.link:is(:disabled, [aria-disabled="true"]) {
   color: var(--ui-info-muted);
   text-decoration: none;
 }
-body.aps-workbench :is(button.btn.danger, button.mini.danger):hover:not(:disabled) {
+body.aps-workbench :is(button.btn.danger, button.mini.danger):hover:not(:disabled):not([aria-disabled="true"]) {
   color: var(--ui-danger-text);
   border-color: var(--ui-danger-border);
   background: var(--ui-danger-bg);
 }
-body.aps-workbench :is(button.btn.danger, button.mini.danger):active:not(:disabled) {
+body.aps-workbench :is(button.btn.danger, button.mini.danger):active:not(:disabled):not([aria-disabled="true"]) {
   border-color: var(--ui-danger-text);
 }
 body.aps-workbench
@@ -288,13 +288,6 @@ body.aps-workbench
   opacity: 1;
   filter: none;
   cursor: default;
-}
-body.aps-workbench
-  :is(button.wb-primary, button.btn.primary, button.hb-r-next)[aria-disabled="true"]:hover:not(:disabled) {
-  background: var(--ui-info-text);
-  border-color: var(--ui-border);
-  color: var(--ui-info-muted);
-  box-shadow: inset 0 0 0 2px var(--ui-card-bg);
 }
 body.aps-workbench .wb-action .wb-transfer-icon {
   width: 16px;

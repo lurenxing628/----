@@ -36,6 +36,7 @@ from core.services.workbench.facts.source_revisions import DASHBOARD_SOURCE_KEYS
 from core.services.workbench.outsourcing.commands import WorkbenchOutsourcingCommandService
 from core.services.workbench.outsourcing.service import WorkbenchOutsourcingService
 from core.shared.local_datetime import datetime_to_us
+from core.shared.refs import new_ref
 from data.repositories.workbench_template_lineage_repo import WorkbenchTemplateLineageRepository
 from tests._support.schema_template import clone_schema_db
 from tests._support.sqlite_connection import open_test_connection
@@ -174,8 +175,8 @@ def completed(case, hours, *, prefix="COPY", version=2):
 def calibration(case):
     svc = WorkbenchCalibrationService(case.conn)
     with svc.read_snapshot():
-        rows = svc.read(CalibrationQuery())
-    return evaluate_calibration(rows, as_of=NOW)
+        rows = svc.read(CalibrationQuery(), as_of=NOW)
+    return evaluate_calibration(rows)
 
 
 def calibration_service(conn, **kwargs):
@@ -520,8 +521,8 @@ def dashboard_case(tmp_path):
         "INSERT INTO BatchMaterials(batch_id,material_id,required_qty,available_qty,ready_status) VALUES ('DB1','DMAT',10,2,'no')"
     )
     conn.execute(
-        "INSERT INTO MachineDowntimes(machine_id,start_time,end_time,start_us,end_us,reason_code,reason_detail) VALUES ('DM1','2026-09-09 09:00:00','2026-09-09 11:00:00',?,?,'maintenance','Maintenance')",
-        (datetime_to_us(datetime(2026, 9, 9, 9)), datetime_to_us(datetime(2026, 9, 9, 11))),
+        "INSERT INTO MachineDowntimes(downtime_ref,machine_id,start_time,end_time,start_us,end_us,reason_code,reason_detail) VALUES (?,'DM1','2026-09-09 09:00:00','2026-09-09 11:00:00',?,?,'maintenance','Maintenance')",
+        (new_ref(), datetime_to_us(datetime(2026, 9, 9, 9)), datetime_to_us(datetime(2026, 9, 9, 11))),
     )
     conn.commit()
     with case.app.app_context():

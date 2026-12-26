@@ -1,19 +1,23 @@
 """Keep the existing official-review sheet contract, now labelled from the ledger."""
 
 from core.services.report.plan_labels import NOT_APPLICABLE_LABEL
-from core.services.workbench.facts.execution_values import minutes
+from core.services.workbench.facts.execution_values import delta_us, rounded_minutes
 from core.services.workbench.facts.export_cells import local_time_text
 
 
 def deviation(planned, actual, action):
-    """偏差按“晚<动作> N 分钟 / 提前<动作> N 分钟”写，和交期超期分开说。"""
-    value = minutes(planned, actual)
-    if value is None:
+    """偏差按原始微秒差判方向、仅在展示出口按两位小数分钟格式化，和交期超期分开说。"""
+    diff = delta_us(planned, actual)
+    if diff is None:
         return "尚不可比较"
-    rounded = round(value)
-    if rounded == 0:
+    if diff == 0:
         return "按计划" + action
-    return ("晚" if rounded > 0 else "提前") + action + " " + str(abs(rounded)) + " 分钟"
+    prefix = ("晚" if diff > 0 else "提前") + action
+    value = rounded_minutes(abs(diff))
+    if value == 0:
+        return prefix + "不足 0.01 分钟"
+    text = f"{value:.2f}".rstrip("0").rstrip(".")
+    return prefix + " " + text + " 分钟"
 
 
 def _actual_resource_label(operation):

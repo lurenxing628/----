@@ -23,8 +23,7 @@ def workbench_trial_objects():
             revision INTEGER NOT NULL CHECK(typeof(revision)='integer' AND revision>=1),
             status TEXT NOT NULL {status},
             validation_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-            local_operator TEXT NOT NULL, request_key TEXT NOT NULL UNIQUE,
-            FOREIGN KEY(request_key) REFERENCES WorkbenchCommandReceipts(request_key) DEFERRABLE INITIALLY DEFERRED
+            local_operator TEXT NOT NULL, request_key TEXT NOT NULL UNIQUE
         )""".format(
             _REF.format("draft_ref"),
             _REF.format("base_ref"),
@@ -46,15 +45,13 @@ def workbench_trial_objects():
             validation_json TEXT NOT NULL, recorded_at TEXT NOT NULL, local_operator TEXT NOT NULL,
             request_key TEXT NOT NULL UNIQUE, UNIQUE(draft_ref,revision),
             FOREIGN KEY(draft_ref) REFERENCES WorkbenchTrialDrafts(draft_ref),
-            FOREIGN KEY(task_ref) REFERENCES WorkbenchTrialRows(task_ref),
-            FOREIGN KEY(request_key) REFERENCES WorkbenchCommandReceipts(request_key) DEFERRABLE INITIALLY DEFERRED
+            FOREIGN KEY(task_ref) REFERENCES WorkbenchTrialRows(task_ref)
         )""".format(_REF.format("change_ref")),
         "WorkbenchTrialScenarios": """CREATE TABLE WorkbenchTrialScenarios (
             scenario_ref {} PRIMARY KEY, draft_ref TEXT NOT NULL, name TEXT NOT NULL,
             revision INTEGER NOT NULL, snapshot_json TEXT NOT NULL, resources_json TEXT NOT NULL,
             saved_at TEXT NOT NULL, local_operator TEXT NOT NULL, request_key TEXT NOT NULL UNIQUE,
-            FOREIGN KEY(draft_ref) REFERENCES WorkbenchTrialDrafts(draft_ref),
-            FOREIGN KEY(request_key) REFERENCES WorkbenchCommandReceipts(request_key) DEFERRABLE INITIALLY DEFERRED
+            FOREIGN KEY(draft_ref) REFERENCES WorkbenchTrialDrafts(draft_ref)
         )""".format(_REF.format("scenario_ref")),
         "WorkbenchTrialScenarioRows": """CREATE TABLE WorkbenchTrialScenarioRows (
             row_ref {} PRIMARY KEY, task_ref {} UNIQUE, scenario_ref TEXT NOT NULL,

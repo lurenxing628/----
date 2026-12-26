@@ -7,7 +7,7 @@ from typing import AbstractSet, Any, Dict, List, Mapping, NamedTuple, Optional, 
 from core.models.workbench_trial import issue
 from core.services.execution.projection import actual_period, execution_report_timeline
 from core.services.scheduler.execution.execution_fact_provider import ExecutionFact
-from core.services.scheduler.execution.execution_ledger_guard import protection_blocker_message, wip_blocker_code
+from core.services.scheduler.execution.execution_ledger_guard import wip_blocker
 from core.services.workbench.facts.plan_closeout import (
     MERGED_CYCLE_SPLIT_CODE,
     MergedExternalCycleSplit,
@@ -71,10 +71,17 @@ class ExecutionAnchors(NamedTuple):
     paused_remainders: Dict[int, PausedRemainder]
 
 
-def _selected_has_actuals(live):
-    """Anchors only matter when a selected operation already reported actual production."""
-    execution = live["execution"]
-    return any(execution[op_ref]["execution_state"] != "unreported" for op_ref in live["origin"].operation_refs)
+def _closure_has_actuals(live, batch_ids: Sequence[str]) -> bool:
+    """Anchors and guardrail diagnostics matter when any operation in the closeout closure of ``batch_ids`` has
+    reported actual production (reading ``preflight_facts.execution.by_ref``, which covers the full closeout closure
+    including operations added after draft creation)."""
+    facts = live["preflight_facts"]
+    op_refs = facts.operation_refs
+    by_ref = facts.execution.by_ref
+    closeout = live["closeout_by_batch"]
+    return any(
+        by_ref[op_refs[op_id]].execution_state != "unreported" for batch_id in batch_ids for op_id in closeout[batch_id]
+    )
 
 
 def _seed_anchor(seed, refs):
@@ -165,9 +172,9 @@ def _operation_problems(
         in_open = op_id in open_blocked
         if not in_open and fact.ledger_operation_ref not in work_refs:
             continue
-        code = wip_blocker_code(fact.execution_protection_reasons)
-        if code is not None:
-            base_message = protection_blocker_message(fact.ledger_execution_state, fact.execution_protection_reasons)
+        blocker = wip_blocker(fact.execution_protection_reasons)
+        if blocker is not None:
+            code, base_message = blocker
         elif in_open:
             code, base_message = "execution_anchor_unproven", _LEDGER_UNPROVEN
         else:
@@ -191,7 +198,7 @@ def _split_problems(splits_by_batch, rows_by_batch):
     """试调批次的合并外协周期分裂：每组一条，带批次，组内第一道落在试调行里的工序给出 ``task_ref``。"""
     problems: List[Dict[str, Any]] = []
     for batch_id in sorted(splits_by_batch):
-        batch_rows = rows_by_batch[batch_id]
+        batch_rows = rows_by_batch.get(batch_id, {})
         for split in splits_by_batch[batch_id]:
             first_task_ref = next(
                 (batch_rows[op_id]["task_ref"] for op_id, *_ in split.members if op_id in batch_rows),
@@ -257,7 +264,7 @@ def _open_anchors(
     固定；守卫拦下的工序交出受阻工序主键，由 ``_operation_problems`` 统一生成一次诊断，不连带同批的健康工序。守卫范围
     是这些批次的全部现有工序（``live["closeout_by_batch"]``），试调来源之后补进同批的工序也在其中。"""
     facts = live["preflight_facts"]
-    rows = [row for batch_id in batch_ids for row in rows_by_batch[batch_id].values()]
+    rows = [row for batch_id in batch_ids for row in rows_by_batch.get(batch_id, {}).values()]
     operations = [stored_batch_operation(row["original"]["operation"]) for row in rows]
     guarded_op_ids = {op_id for batch_id in batch_ids for op_id in live["closeout_by_batch"][batch_id]}
     triage = inspect_execution_guardrails_from_projections(
@@ -355,10 +362,10 @@ def resolve_execution_anchors(rows, live) -> ExecutionAnchors:
         if split.batch_id in anchored:
             splits_by_batch[split.batch_id].append(split)
     # 每批的试调行按工序主键保序归桶：解析执行锚与两类诊断（分裂、没能固定）都查这一份。
-    rows_by_batch: Dict[str, Dict[int, Dict[str, Any]]] = defaultdict(dict)
+    rows_by_batch: Dict[str, Dict[int, Dict[str, Any]]] = {}
     for row in rows:
         operation = row["original"]["operation"]
-        rows_by_batch[operation["batch_id"]][operation["id"]] = row
+        rows_by_batch.setdefault(operation["batch_id"], {})[operation["id"]] = row
     problems = _split_problems(splits_by_batch, rows_by_batch)
     result: Anchors = {}
     cycles: Cycles = {}
@@ -366,13 +373,18 @@ def resolve_execution_anchors(rows, live) -> ExecutionAnchors:
     open_blocked_ids: Tuple[int, ...] = ()
     dispositions: Dict[int, ExecutionFact] = {}
     chassis_facts: Optional[Dict[int, ExecutionFact]] = None
-    if _selected_has_actuals(live):
-        # 只有参与本次试调或已整批结案的试调批次（仍是来源同一永久身份的批次）解析执行锚；已删除、撤出的批次的行只读，不进这里。
-        closed_batch_ids: List[str] = []
-        open_batch_ids: List[str] = []
-        for batch_id in sorted(live["closeout_by_batch"]):
-            if batch_id in anchored and batch_id not in splits_by_batch and batch_id in rows_by_batch:
-                (closed_batch_ids if batch_id in closed_out else open_batch_ids).append(batch_id)
+    # 只有参与本次试调或已整批结案的试调批次（仍是来源同一永久身份的批次）解析执行锚；已删除、撤出的批次的行只读，不进这里。
+    # 未结案的参与批次允许没有试调行（整批无槽或建稿后同批新增工序），仍须按完整结案闭包产出执行锚诊断。
+    closed_batch_ids: List[str] = []
+    open_batch_ids: List[str] = []
+    for batch_id in sorted(live["closeout_by_batch"]):
+        if batch_id in anchored and batch_id not in splits_by_batch:
+            if batch_id in closed_out:
+                if batch_id in rows_by_batch:
+                    closed_batch_ids.append(batch_id)
+            else:
+                open_batch_ids.append(batch_id)
+    if _closure_has_actuals(live, closed_batch_ids + open_batch_ids):
         if closed_batch_ids:
             anchors, part_cycles, closed_unproven = _closed_out_anchors(closed_batch_ids, rows_by_batch, live)
             result.update(anchors)

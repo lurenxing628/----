@@ -25,7 +25,7 @@ from .execution_guardrails import build_execution_guardrails_from_projections
 from .jobs_facts import internal_reservation_starts, occupancy_since
 from .reported_execution import require_protection_window
 
-UNPROVEN_RESOURCE_MESSAGE = "同一设备或人员在排产起日之后有起止时间不完整的历史报工，无法证明资源何时可用。"
+UNPROVEN_RESOURCE_MESSAGE = "同一设备或人员在本次核对起点之后有起止相同的已完工报工，无法证明资源何时可用。"
 
 
 @dataclass(frozen=True)
@@ -40,7 +40,7 @@ class ExecutionGuardState:
     #: 求解器预先占住、但不推进批次进度也不出排程行的历史实占：范围外已完工实际 + 暂停让机工序的历史段；不装载占用时
     #: （``include_outside_occupancies=False``，试调采用已按试调核对过占用）为空。
     historical_occupancies: Tuple[ResourceOccupancy, ...]
-    #: 范围外已完工非点事件在排产起日之后存在起止时间不成区间的报工，无法证明何时可用的设备与人员编号。
+    #: 执行种子之外（含范围外与本次整批结案）的已完工非点事件在 ``since`` 之后存在起止同刻的报工，无法证明何时可用的设备与人员编号。
     unproven_machine_ids: FrozenSet[str]
     unproven_operator_ids: FrozenSet[str]
 
@@ -123,15 +123,15 @@ def scan_outside_execution(
     seeded_refs: AbstractSet[str],
     since: datetime,
 ) -> Tuple[Tuple[ResourceOccupancy, ...], FrozenSet[str], FrozenSet[str]]:
-    """本次执行种子之外、在 ``since`` 之后还占着本厂设备人员的已完工实际。
+    """本次执行种子之外（含范围外与本次选择后整批结案的成员）、在 ``since``（可能早于排产起日）之后还占着本厂设备人员的已完工实际。
 
     调用方已将整批结案范围与 ``reported_since(since)`` 一次性装入 ``projections``，这里直接从内存筛选；范围外报工的
     工序不在在线捕获的活跃闭包里，它的工序行按编号从台账快照读（归档计算时已全量归档，不触发补读）。
     规则对预检、受理、求解与采用同源统一：
     - 真零工时点事件（``is_point_work`` 且 ``begin == end`` 且 ``effective_processing_hours == 0``）占 0 时段、不污染资源；
     - ``begin < end`` 产出确定的 ``ResourceOccupancy``；
-    - 非点事件却 ``end <= begin`` 仅将该报工所用设备与人员记入 ``(unproven_machines, unproven_operators)``，不拦无关资源；
-    - 报工设备或人员编号缺失时整次阻断（``execution_resource_unknown``）；外协报工不占本厂资源。
+    - 非点事件却 ``begin == end`` 仅将该报工所用设备与人员记入 ``(unproven_machines, unproven_operators)``，不拦无关资源；
+    - 外协报工不占本厂资源；内制已完工报工引用的设备与人员已由报工准入和资源删除防线保证存在。
     """
     since_iso = since.isoformat()
     finished = {
@@ -143,9 +143,7 @@ def scan_outside_execution(
     }
     operations = _operations_by_ref(facts, list(finished))
     matched = [
-        (ref, operations[ref], projection)
-        for ref, projection in finished.items()
-        if operations[ref]["source"] != "external"
+        (operations[ref], projection) for ref, projection in finished.items() if operations[ref]["source"] != "external"
     ]
     if not matched:
         return (), frozenset(), frozenset()
@@ -154,26 +152,16 @@ def scan_outside_execution(
     occupied: List[ResourceOccupancy] = []
     unproven_machines: Set[str] = set()
     unproven_operators: Set[str] = set()
-    for ref, op, projection in matched:
+    for op, projection in matched:
         point = is_point_work(op["source"], op["setup_us"], op["unit_us"], projection.target_quantity)
-        # 台账完工的报工必填项齐全，起止都在。
+        # 台账完工的内制报工必填项齐全，起止与设备人员身份均已由准入保证存在。
         for begin, end, report in cast(
             Tuple[Tuple[datetime, datetime, ProductionReport], ...], report_segments(projection)
         ):
             if end <= since or (point and begin == end and report.effective_processing_hours == 0):
                 continue
-            machine = resources.get(("machine", report.actual_machine_ref))
-            operator = resources.get(("operator", report.actual_operator_ref))
-            if machine is None or operator is None:
-                fail(
-                    "execution_resource_unknown",
-                    "范围外工序在排产起日之后的报工没有可用的设备人员编号，占用情况无法判断，这次排产没有开始。"
-                    "请到现场记录核对这条报工的实际设备和人员。",
-                    operation_ref=ref,
-                    operation_code=op["op_code"],
-                    batch_id=op["batch_id"],
-                    batch_ref=facts.refs.get(("batch", op["batch_id"])),
-                )
+            machine = resources[("machine", cast(str, report.actual_machine_ref))]
+            operator = resources[("operator", cast(str, report.actual_operator_ref))]
             if begin == end:
                 unproven_machines.add(machine)
                 unproven_operators.add(operator)

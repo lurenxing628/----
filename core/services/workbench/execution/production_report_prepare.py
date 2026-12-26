@@ -8,7 +8,7 @@ whose few reads that depend on the check itself (frozen segments, pinned batches
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
-from typing import AbstractSet, Any, Dict, FrozenSet, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, FrozenSet, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_execution import ExecutionProjection
@@ -24,7 +24,8 @@ from core.models.workbench_execution_input import (
     validate_actual_values,
 )
 from core.services.execution.ledger_reader import project_loaded_fact_map, project_loaded_operation
-from core.services.workbench.command_prefetch import write_stamp
+from core.services.workbench.command_prefetch import DomainRevisionStamp, revision_stamp
+from core.services.workbench.facts.source_revisions import EXECUTION_SOURCE_KEYS
 from core.shared.refs import new_ref
 
 from .pause_settlement import EMPTY_PAUSE_SETTLEMENT, PauseSettlement, settle_batch_pauses
@@ -48,7 +49,7 @@ from .production_report_validation import (
 )
 
 
-def normalize_items(items: Any, *, parsed_times: Dict[str, datetime]) -> List[Dict[str, Any]]:
+def normalize_items(items: Any, *, parsed_times: Dict[str, datetime], from_file: bool = False) -> List[Dict[str, Any]]:
     if not isinstance(items, list) or not 1 <= len(items) <= 5000:
         reject("一次报工要填 1 到 5000 行。请调整行数后重新提交。", status=400)
     result = []
@@ -60,7 +61,9 @@ def normalize_items(items: Any, *, parsed_times: Dict[str, datetime]) -> List[Di
                 {
                     "action": item["action"],
                     "ref": public_ref(item["ref"]),
-                    "payload": normalize_report_input(item["action"], item["payload"], parsed_times=parsed_times),
+                    "payload": normalize_report_input(
+                        item["action"], item["payload"], parsed_times=parsed_times, from_file=from_file
+                    ),
                 }
             )
         except WorkbenchCommandRejected as exc:
@@ -124,8 +127,6 @@ def _revision_reason(item: Mapping[str, Any], action: str, *, from_file: bool) -
     """实际形成已有报工修订时的原因：更正与表单手写原因原样保留；补齐未填（或仅空白）时按真实入口生成缺省说明。"""
     if from_file:
         return "Excel 导入补齐原报工"
-    if item["action"] == "create":
-        return "表单补齐原报工"
     reason = item["payload"]["reason"]
     if action == "supplement" and not reason.strip():
         return "表单补齐原报工"
@@ -152,11 +153,6 @@ _CLOSED_OUT_LOCKED_MESSAGES: Dict[Tuple[bool, bool], str] = {
 _NEW_REPORT_DEFAULTS: Dict[str, Any] = {key: ("" if key == "remark" else None) for key in REPORT_FIELDS}
 
 
-def new_report_key(payload: Mapping[str, Any]) -> Tuple[Any, ...]:
-    """新报工各项的值，按 ``REPORT_FIELDS`` 的顺序；没填的项见 ``_NEW_REPORT_DEFAULTS``。"""
-    return tuple(payload.get(key, _NEW_REPORT_DEFAULTS[key]) for key in REPORT_FIELDS)
-
-
 def new_report_values(payload: Mapping[str, Any]) -> Dict[str, Any]:
     """新报工各项的值，按字段名取；没填的项见 ``_NEW_REPORT_DEFAULTS``。"""
     return {key: payload.get(key, _NEW_REPORT_DEFAULTS[key]) for key in REPORT_FIELDS}
@@ -172,7 +168,6 @@ def _new_row(
     actor,
     stamp,
     row_number,
-    generated_report_nos: AbstractSet[str],
 ) -> Dict[str, Any]:
     payload = item["payload"]
     allocate_number = "report_no" not in payload
@@ -180,8 +175,6 @@ def _new_row(
     return {
         "report_ref": new_ref(),
         "report_no": report_no,
-        "voided": 0,
-        "report_no_generated": report_no in generated_report_nos,
         "allocate_number": allocate_number,
         "operation_ref": operation_ref,
         "recorded_against_task_ref": task["task_ref"],
@@ -255,11 +248,11 @@ def _report_resources(conn, items, operation_refs, target_report_refs, before, c
 class ReportBatchReads(NamedTuple):
     """What checking a batch reads besides its ``before`` facts, read inside the ledger read snapshot: the resources
     its rows name with their operators' skills and authorizations, its batches' routes with the ledger facts of
-    every operation on them, and the write stamp of that snapshot."""
+    every operation on them, and the domain revision stamp of that snapshot."""
 
     resources: ReportResourceValidator
     dependencies: ReportDependencies
-    stamp: Tuple[int, int]
+    stamp: DomainRevisionStamp
 
 
 def read_report_batch(
@@ -277,7 +270,7 @@ def read_report_batch(
     resources.read_operator_facts()
     dependencies = ReportDependencies(ledger_scope, {})
     dependencies.read_routes(list(before["operations"].values()))
-    return ReportBatchReads(resources, dependencies, write_stamp(ledger_scope.conn))
+    return ReportBatchReads(resources, dependencies, revision_stamp(ledger_scope.conn, EXECUTION_SOURCE_KEYS))
 
 
 class _BatchRows:
@@ -289,23 +282,19 @@ class _BatchRows:
         before_projections: Dict[str, ExecutionProjection],
         closed_out: FrozenSet[str],
         resources: ReportResourceValidator,
-        by_number: Dict[str, Any],
         *,
         actor: str,
         parsed_times: Dict[str, datetime],
         now: datetime,
-        generated_report_nos: AbstractSet[str],
         collect_preview_deltas: bool,
     ):
         self.before, self.before_projections, self.closed_out = before, before_projections, closed_out
-        self.resources, self.by_number, self.actor, self.parsed_times = resources, by_number, actor, parsed_times
-        self.generated_report_nos = generated_report_nos
+        self.resources, self.actor, self.parsed_times = resources, actor, parsed_times
         # 整批共用准备时的时钟：逐行按它核对实际时间、给新修订先盖时刻（提交时 ``materialize`` 按提交时刻重盖）。
         self.now, self.stamp = now, now.isoformat(timespec="seconds")
         self.reports: Dict[str, Dict[str, List[Dict[str, Any]]]] = dict(before["reports"])
         self.facts = dict(before, reports=self.reports)
         self._copied_groups: Set[str] = set()
-        self._copied_chains: Set[str] = set()
         self.rows: List[Dict[str, Any]] = []
         self.appended: List[Dict[str, Any]] = []
         self.steps: List[BatchStep] = []
@@ -321,13 +310,6 @@ class _BatchRows:
                 reject("这条报工记录已经被人改过。请刷新后重新核对再更正。", "stale_write", 409)
             old: Optional[Dict[str, Any]] = history[-1]
         else:
-            existing = target.existing_by_number
-            if existing is not None:
-                if existing["operation_ref"] != operation_ref:
-                    reject(
-                        "这个报工单号已经属于另一道工序，不能改到当前工序。请换一个单号。", "constraint_conflict", 409
-                    )
-                reject("这个报工单号已经有了。请改用「补齐」或「更正」。", "constraint_conflict", 409)
             old = None
         task = (
             None
@@ -364,9 +346,7 @@ class _BatchRows:
                 actor=self.actor,
                 stamp=self.stamp,
                 row_number=index,
-                generated_report_nos=self.generated_report_nos,
             )
-            self.by_number[row["report_no"]] = row
         elif values == old["values"] and cover == old["temporary_cover"]:
             self.rows.append(_result(index, item, old, "unchanged", action=action))
             return
@@ -431,19 +411,19 @@ class _BatchRows:
             if locked:
                 message = _CLOSED_OUT_LOCKED_MESSAGES[(from_file, processing_hours_apply(operation["source"]))]
                 reject(message, "closed_out_field_locked", 409, fields=locked)
-        return _merge(action, old["values"], payload, from_file=from_file)
+        values = _merge(action, old["values"], payload, from_file=from_file)
+        if not any(values[key] is not None for key in REQUIRED_FIELDS):
+            reject("更正后的报工不能清除全部实际数据，请至少保留一项或改用「撤销」。")
+        return values
 
     def _record(self, row):
-        """把修订接到这条报工的链尾；工序报工组与报工链第一次被追加时各复制一次。"""
+        """把修订接到这条报工的链尾；工序报工组第一次被追加时复制一次，每条报工链构造新列表不改批前共享链。"""
         operation_ref, report_ref = row["operation_ref"], row["report_ref"]
         if operation_ref not in self._copied_groups:
             self.reports[operation_ref] = dict(self.reports.get(operation_ref, {}))
             self._copied_groups.add(operation_ref)
         group = self.reports[operation_ref]
-        if report_ref not in self._copied_chains:
-            group[report_ref] = list(group.get(report_ref, ()))
-            self._copied_chains.add(report_ref)
-        group[report_ref].append(row)
+        group[report_ref] = [*group.get(report_ref, ()), row]
 
     def operation_state(self, after: ExecutionProjection, op_steps: List[BatchStep]) -> OperationState:
         op_ref = after.operation_ref
@@ -542,32 +522,17 @@ def _open_batch(
     closed_out: FrozenSet[str],
     parsed_times: Dict[str, datetime],
     now: datetime,
-    preloaded_by_number: Dict[str, Any],
-    generated_report_nos: AbstractSet[str],
-    preloaded_before_projections: Optional[Mapping[str, ExecutionProjection]] = None,
     collect_preview_deltas: bool = False,
 ) -> _BatchRows:
-    if preloaded_before_projections:
-        before_projections = {
-            ref: (
-                preloaded_before_projections[ref]
-                if ref in preloaded_before_projections
-                else project_loaded_operation(before, ref)
-            )
-            for ref in before["operations"]
-        }
-    else:
-        before_projections = project_loaded_fact_map(before).by_ref
+    before_projections = project_loaded_fact_map(before).by_ref
     return _BatchRows(
         before,
         before_projections,
         closed_out,
         resources,
-        preloaded_by_number,
         actor=actor,
         parsed_times=parsed_times,
         now=now,
-        generated_report_nos=generated_report_nos,
         collect_preview_deltas=collect_preview_deltas,
     )
 
@@ -617,8 +582,6 @@ def prepare_admitted_report(
         closed_out=closed_out,
         parsed_times=parsed_times,
         now=now,
-        preloaded_by_number={},
-        generated_report_nos=frozenset(),
     )
     try:
         batch.add(item, operation_ref, 1, target)
@@ -639,14 +602,11 @@ def prepare_report_batch(
     closed_out: FrozenSet[str],
     parsed_times: Dict[str, datetime],
     now: datetime,
-    preloaded_by_number: Dict[str, Any],
     supplement_targets: Sequence[Optional[str]],
-    generated_report_nos: AbstractSet[str],
     from_file: bool,
     resources: ReportResourceValidator,
     dependencies: Optional[ReportDependencies],
     read_later: DeferredRead,
-    before_projections: Optional[Mapping[str, ExecutionProjection]] = None,
     collect_preview_deltas: bool = False,
 ) -> PreparedReportBatch:
     """Admit every normalized row in order at ``now``, simulate its revision and check the whole batch; raises the
@@ -662,9 +622,6 @@ def prepare_report_batch(
         closed_out=closed_out,
         parsed_times=parsed_times,
         now=now,
-        preloaded_by_number=preloaded_by_number,
-        generated_report_nos=generated_report_nos,
-        preloaded_before_projections=before_projections,
         collect_preview_deltas=collect_preview_deltas,
     )
     for index, (item, operation_ref, supplement_target) in enumerate(zip(items, operation_refs, supplement_targets), 1):
@@ -673,7 +630,6 @@ def prepare_report_batch(
                 item,
                 operation_ref,
                 batch.facts,
-                batch.by_number,
                 closed_out,
                 supplement_target=supplement_target,
                 from_file=from_file,

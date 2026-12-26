@@ -153,32 +153,24 @@ class ReportPage:
             reject("页码超出当前范围，请重新选择有效页码。")
         return pages
 
-    def _sort_rows(self, rows, key_getter: Optional[Callable[[Any, str], Any]] = None):
+    def _sort_rows(self, rows, *, key_getter: Optional[Callable[[Any, str], Any]] = None):
         # 每一行都带着全部可排序列；缺值（None）排在最后。
         field = self.sort
         known = []
         unknown = []
-        if key_getter is None:
-            for row in rows:
-                value = row[field]
-                if value is None:
-                    unknown.append(row)
-                else:
-                    known.append((value, row))
-        else:
-            for row in rows:
-                value = key_getter(row, field)
-                if value is None:
-                    unknown.append(row)
-                else:
-                    known.append((value, row))
+        for row in rows:
+            value = row[field] if key_getter is None else key_getter(row, field)
+            if value is None:
+                unknown.append(row)
+            else:
+                known.append((value, row))
         known.sort(key=lambda pair: pair[0], reverse=self.direction == "desc")
         return [row for _, row in known] + unknown
 
-    def order(self, rows):
+    def order(self, rows, *, key_getter: Optional[Callable[[Any, str], Any]] = None):
         """校验页码有效并返回全量排序行，供导出直接消费，不切可见页、不组装分页信封。"""
         self._validate_pages(len(rows))
-        return self._sort_rows(rows)
+        return self._sort_rows(rows, key_getter=key_getter)
 
     def apply(self, rows, *, key_getter: Optional[Callable[[Any, str], Any]] = None):
         pages = self._validate_pages(len(rows))

@@ -8,14 +8,13 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
-from typing import AbstractSet, Any, Callable, ContextManager, Dict, FrozenSet, List, Mapping, Optional, Sequence
+from typing import Any, Callable, ContextManager, Dict, FrozenSet, List, Mapping, Optional, Sequence
 
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
-from core.models.workbench_execution import ExecutionProjection
 from core.models.workbench_execution_input import reject
 from core.services.execution.ledger_reader import ExecutionLedgerReadScope
 from core.services.workbench.command_prefetch import read_at_stamp
-from core.services.workbench.commands import WorkbenchCommandService
+from core.services.workbench.commands import WorkbenchCommandService, current_command_receipt_ref
 from core.services.workbench.facts.execution_projection import ExecutionContextFactory
 
 from .ledger import ExecutionLedgerService
@@ -47,11 +46,8 @@ class ReadReportFileBatch:
     before: Dict[str, Any]
     closed_out: FrozenSet[str]
     reads: ReportBatchReads
-    preloaded_by_number: Dict[str, Any]
     supplement_targets: Sequence[Optional[str]]
-    generated_report_nos: AbstractSet[str]
     parsed_times: Dict[str, datetime]
-    before_projections: Mapping[str, ExecutionProjection]
     evaluated_at: datetime
 
 
@@ -80,19 +76,16 @@ class WorkbenchProductionReportService:
     def read_file_batch(
         self,
         ledger_scope: ExecutionLedgerReadScope,
-        items,
+        items: List[Dict[str, Any]],
         *,
         task_operation_refs: Mapping[str, str],
-        preloaded_by_number: Dict[str, Any],
         supplement_targets: Sequence[Optional[str]],
-        generated_report_nos: AbstractSet[str],
         parsed_times: Dict[str, datetime],
-        before_projections: Mapping[str, ExecutionProjection],
     ) -> ReadReportFileBatch:
         """Inside ``ledger_scope``'s read snapshot: normalize report-file ``items`` (whose refs are tasks of
         ``task_operation_refs``) and read their operations' facts, which of them closed out, and everything checking
         them reads (``read_report_batch``); the clock is read there too, once the snapshot is pinned."""
-        normalized = normalize_items(items, parsed_times=parsed_times)
+        normalized = normalize_items(items, parsed_times=parsed_times, from_file=True)
         operation_refs = [task_operation_refs[item["ref"]] for item in normalized]
         before = self.ledger.load(ledger_scope, list(dict.fromkeys(operation_refs)))
         evaluated_at = self.clock()
@@ -112,11 +105,8 @@ class WorkbenchProductionReportService:
             before,
             closed_out,
             reads,
-            preloaded_by_number,
             supplement_targets,
-            generated_report_nos,
             parsed_times,
-            before_projections,
             evaluated_at,
         )
 
@@ -134,14 +124,11 @@ class WorkbenchProductionReportService:
             closed_out=read.closed_out,
             parsed_times=read.parsed_times,
             now=read.evaluated_at,
-            preloaded_by_number=read.preloaded_by_number,
             supplement_targets=read.supplement_targets,
-            generated_report_nos=read.generated_report_nos,
             from_file=True,
             resources=read.reads.resources,
             dependencies=read.reads.dependencies,
             read_later=partial(read_at_stamp, read.ledger_scope.conn, read.reads.stamp),
-            before_projections=read.before_projections,
             collect_preview_deltas=collect_preview_deltas,
         )
 
@@ -174,9 +161,7 @@ class WorkbenchProductionReportService:
             closed_out=self.ledger.closed_out_operation_refs(ledger_scope, before),
             parsed_times=parsed_times,
             now=now,
-            preloaded_by_number={},
             supplement_targets=[None] * len(items),
-            generated_report_nos=frozenset(),
             from_file=False,
             resources=ReportResourceValidator(self.conn),
             dependencies=dependencies,
@@ -208,12 +193,10 @@ class WorkbenchProductionReportService:
                     )
                 before_facts = self.ledger.load(ledger_scope, [operation_ref])
                 closed_out = self.ledger.closed_out_operation_refs(ledger_scope, before_facts)
-                report_no = item["payload"].get("report_no") if action == "create" else None
-                by_number = self.ledger.repo.report_headers({report_no}) if report_no else {}
-                # ① 404 与 ② 不可逆永久禁令（结案批次禁止新增、已撤销报工禁止补齐/更正/原单号导入）先于事实核票；
-                # 重号与随正式计划换版变化的安排检查留在核票之后的 _BatchRows.add，保住旧票复提先返 409 stale_write。
+                # ① 404 与 ② 不可逆永久禁令（结案批次禁止新增、已撤销报工禁止补齐/更正）先于事实核票；
+                # 随正式计划换版变化的安排检查留在核票之后的 _BatchRows.add，保住旧票复提先返 409 stale_write。
                 target = admit_report_target(
-                    item, operation_ref, before_facts, by_number, closed_out, supplement_target=None, from_file=False
+                    item, operation_ref, before_facts, closed_out, supplement_target=None, from_file=False
                 )
                 ticket.confirm(self.ledger.fact_snapshot(before_facts, operation_ref))
                 return prepare_admitted_report(
@@ -280,14 +263,20 @@ class WorkbenchProductionReportService:
             normalized_input=intent,
             admit_ticket=admit_preview,
             prefetch=prefetch,
-            confirm_in_lock=lambda ticket, _facts_changed: ticket.confirm_live(),
+            confirm_in_lock=lambda ticket: ticket.confirm_live(),
             mutate=self._mutate(request_key),
         )
 
     def _mutate(self, request_key):
         def mutate(prepared: PreparedReportBatch):
             # 全部行都与已存报工相同（如导出原表重传）时不分配单号、不写报工，也不归约执行状态。
-            result = commit_prepared_reports(self.conn, prepared, request_key=request_key, now=self.clock())
+            result = commit_prepared_reports(
+                self.conn,
+                prepared,
+                request_key=request_key,
+                receipt_ref=current_command_receipt_ref(),
+                now=self.clock(),
+            )
             return WorkbenchCommandOutcome("committed" if prepared.appended else "unchanged", result)
 
         return mutate

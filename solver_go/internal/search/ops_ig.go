@@ -170,7 +170,7 @@ func (o *ops) riskyOps(seq []int, facts []batchFact) []int {
 // tardyPick 一半优先从风险工序里取，不足的名额和另一半从剩余工序里随机取。
 func (p *parentView) tardyPick(r *rng, d int) []int {
 	take := p.picks[:min((d+1)/2, len(p.picks))]
-	rest := make([]int, 0, len(p.order)-len(take))
+	rest := make([]int, 0, len(p.order))
 	for _, k := range p.order {
 		if !slices.Contains(take, k) {
 			rest = append(rest, k)

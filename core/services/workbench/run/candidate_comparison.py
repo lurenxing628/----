@@ -6,6 +6,7 @@ from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
 from core.models.workbench_run_analysis import operation_change
 from core.models.workbench_run_baseline import RunBaselineComparison, baseline_reason
 from core.models.workbench_run_candidate import reject
+from core.services.workbench.facts.archived_calendar import ArchivedCalendar, archived_calendar_tables
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.common_completed_delivery import (
     common_completed_delivery_over,
@@ -13,15 +14,17 @@ from core.services.workbench.facts.common_completed_delivery import (
     empty_common_completed_delivery,
 )
 from core.services.workbench.facts.decision_metrics import metric_value, unavailable_operation_change_metrics
-from core.services.workbench.facts.decision_read_models import task_bounds
+from core.services.workbench.facts.decision_read_models import ALL_RESOURCE_METRIC_KEYS, task_bounds
 from core.services.workbench.facts.delivery_projection import delivery_summaries
 from core.services.workbench.facts.plan_impacts import projected_machine_change_count
+from core.services.workbench.facts.resource_pressure import DEFAULT_PRESSURE_THRESHOLD, public_pressure_state
+from core.services.workbench.facts.resource_projection import RESOURCE_METRIC_VERSION
 from core.shared.local_datetime import LocalWindow
 
 from .candidate_baseline import COMPARISON_TIME_POLICY, candidate_interval, pair_in_time
-from .candidate_metrics import resource_comparison
 from .candidate_tradeoffs import candidate_tradeoffs
 from .decision_impact import impact_public_hours
+from .decision_resource_engine import KINDS, ResourceWindowInput, ResourceWindowMetrics
 from .decision_source import AdmittedDecisionQuery, DecisionSource
 
 
@@ -316,9 +319,12 @@ def read_comparison(source, scope, refs: Sequence[str]) -> ComparisonReads:
         else []
     )
     op_label_refs = {row["operation_ref"] for row in changed_rows}
+    occupancy_batch_refs = None if scope.batch_ref is None else refs
     for key in ("reference", source.selected_ref):
         if source.arrangement_available(key):
-            op_label_refs.update(row["operation_ref"] for row in source.resource_occupancy(key, batch_refs=refs)[0])
+            op_label_refs.update(
+                row["operation_ref"] for row in source.resource_occupancy(key, batch_refs=occupancy_batch_refs)[0]
+            )
     operation_labels = source.operation_labels(op_label_refs)
     catalog = source.resource_catalog
     resource_refs = {row["ref"] for row in catalog} | set(source.occupied_machines)
@@ -339,6 +345,82 @@ def read_comparison(source, scope, refs: Sequence[str]) -> ComparisonReads:
     )
 
 
+def _resource_engine(
+    source: DecisionSource, scope, refs: Sequence[str], reads: ComparisonReads
+) -> ResourceWindowMetrics:
+    """全批直接复用 ``source.resources``（命中预计算汇总与统一缓存键）；单批独立建窗并按目标批次过滤双侧。"""
+    if scope.batch_ref is None:
+        return source.resources
+    start, end = source.window_bounds
+    return ResourceWindowMetrics(
+        ResourceWindowInput(
+            start,
+            end,
+            lambda: ArchivedCalendar(
+                archived_calendar_tables(reads.calendar_archive), source_ref=source.run["run_ref"]
+            ),
+            reads.resource_catalog,
+            source.arrangement_available("reference"),
+            side_tasks=lambda key: source.resource_occupancy(key, batch_refs=refs)[0],
+            task_intervals=lambda key: source.resource_occupancy(key, batch_refs=refs)[1],
+            actual_occupancy_refs=lambda key: source.resource_occupancy(key, batch_refs=refs)[2],
+            computation_key=source.computation_key,
+            budget=source.occupancy_budget,
+        )
+    )
+
+
+def _resource_comparison(source: DecisionSource, scope, refs: Sequence[str], reads: ComparisonReads):
+    start, end = source.window_bounds
+    selected_ref = source.selected_ref
+    catalog = reads.resource_catalog
+    engine = _resource_engine(source, scope, refs, reads)
+    engine.prepare_windows(("reference", selected_ref), catalog, DEFAULT_PRESSURE_THRESHOLD)
+    before_windows = {resource["ref"]: engine.window_row("reference", resource["ref"]) for resource in catalog}
+    after_windows = {resource["ref"]: engine.window_row(selected_ref, resource["ref"]) for resource in catalog}
+    resources = []
+    for resource in catalog:
+        ref = resource["ref"]
+        before_row, after_row = before_windows[ref], after_windows[ref]
+        previous, current = before_row["peak_utilization"], after_row["peak_utilization"]
+        resources.append(
+            {
+                "resource_ref": ref,
+                "kind": resource["kind"],
+                "business_code": reads.resource_business_codes.get(ref),
+                "label": resource["label"],
+                "before": {
+                    "state": public_pressure_state(before_row["state"]),
+                    "peak_utilization": previous,
+                },
+                "after": {
+                    "state": public_pressure_state(after_row["state"]),
+                    "peak_utilization": current,
+                },
+                "delta": None if previous is None or current is None else current - previous,
+            }
+        )
+    resource_common = {
+        "metric_version": RESOURCE_METRIC_VERSION,
+        "source": "archived_resource_calendar",
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "time_basis": "factory_local",
+        "cohort_basis": "all_saved_candidates_and_admission_official",
+        "before": {kind: engine.summary("reference", kind) for kind in KINDS},
+        "after": {kind: engine.summary(selected_ref, kind) for kind in KINDS},
+        "cohort": source.resource_cohort["resources"],
+        "batch_refs": refs,
+        "resource_view": source.resource_view,
+        "run_ref": source.run["run_ref"],
+    }
+    resource_metrics = (
+        engine.metrics("reference", keys=ALL_RESOURCE_METRIC_KEYS),
+        engine.metrics(selected_ref, keys=ALL_RESOURCE_METRIC_KEYS),
+    )
+    return resources, resource_common, resource_metrics, (before_windows, after_windows)
+
+
 def _projection(source, scope, refs, reads: ComparisonReads):
     before_delivery, after_delivery = reads.before_delivery, reads.after_delivery
     batches, before_by_ref, after_by_ref, comparable_by_ref = delivery_rows(
@@ -346,31 +428,9 @@ def _projection(source, scope, refs, reads: ComparisonReads):
     )
     rows = reads.comparison_rows
     generation, baseline = comparison_metadata(source, rows, scope)
-    start, end = source.window_bounds
     old_changeovers, new_changeovers = (_changeovers(source, key, refs) for key in ("reference", source.selected_ref))
     old_cost, new_cost = _changeover_cost(old_changeovers), _changeover_cost(new_changeovers)
-    before_occ, before_occ_intervals, before_actual_refs = source.resource_occupancy("reference", batch_refs=refs)
-    after_occ, after_occ_intervals, after_actual_refs = source.resource_occupancy(source.selected_ref, batch_refs=refs)
-    resources, resource_common, resource_metrics, resource_windows = resource_comparison(
-        before_occ,
-        after_occ,
-        start,
-        end,
-        baseline["available"],
-        reads.resource_catalog,
-        calendar_archive=reads.calendar_archive,
-        task_intervals=after_occ_intervals,
-        reference_task_intervals=before_occ_intervals,
-        actual_occupancy_refs=after_actual_refs,
-        reference_actual_occupancy_refs=before_actual_refs,
-        resource_business_codes=reads.resource_business_codes,
-    )
-    resource_common.update(
-        cohort=source.resource_cohort["resources"],
-        batch_refs=refs,
-        resource_view=source.resource_view,
-        run_ref=source.run["run_ref"],
-    )
+    resources, resource_common, resource_metrics, resource_windows = _resource_comparison(source, scope, refs, reads)
     machine_changes, machine_change_metrics, machine_change_evidence = _machine_changes(
         source,
         reads.changed_rows,

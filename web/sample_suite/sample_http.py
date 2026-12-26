@@ -4,10 +4,11 @@ import json
 import time
 import uuid
 from pathlib import Path
+from typing import Dict, Tuple
 from urllib.error import HTTPError
 from urllib.request import Request
 
-from .launcher_network import urlopen_local
+from web.local_http import urlopen_local
 
 BASE = "/api/workbench/v1"
 
@@ -23,6 +24,27 @@ class SampleClient:
         self.base_url, self.timeout = base_url.rstrip("/"), timeout
         self.request_prefix = request_prefix
         self.request_count = 0
+
+    def request_key(self) -> str:
+        return self.request_prefix + uuid.uuid4().hex
+
+    def download(self, path: str) -> Tuple[bytes, Dict[str, str]]:
+        request = Request(self.base_url + path, method="GET")
+        self.request_count += 1
+        try:
+            response = urlopen_local(request, timeout=self.timeout)
+        except HTTPError as exc:
+            with exc:
+                raw = exc.read().decode("utf-8")
+                body = json.loads(raw) if exc.headers.get_content_type() == "application/json" else raw
+            raise SampleAPIError(path, exc.code, body) from exc
+        with response:
+            content = response.read()
+            headers = {key.lower(): value for key, value in response.headers.items()}
+            actual = response.getcode()
+        if actual != 200:
+            raise SampleAPIError(path, actual, content)
+        return content, headers
 
     def document(self, path, value=None, status=200):
         data = None if value is None else json.dumps(value, ensure_ascii=False).encode("utf-8")
@@ -52,7 +74,7 @@ class SampleClient:
         return self.post(
             path,
             {
-                "request_key": self.request_prefix + uuid.uuid4().hex,
+                "request_key": self.request_key(),
                 "write_token": context["write_token"],
                 "input": value,
             },

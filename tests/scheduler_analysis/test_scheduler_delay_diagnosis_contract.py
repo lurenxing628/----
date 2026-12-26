@@ -24,29 +24,6 @@ def _connect(tmp_path):
     return get_connection(str(db_path))
 
 
-def _table_names(conn):
-    rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
-    return {str(row["name"]) for row in rows}
-
-
-def _snapshot(conn):
-    tables = [
-        "Schedule",
-        "ScheduleHistory",
-        "ScheduleVersionSeq",
-        "Materials",
-        "Batches",
-        "BatchMaterials",
-        "MachineDowntimes",
-    ]
-    existing = _table_names(conn)
-    return {
-        table: [dict(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()]
-        for table in tables
-        if table in existing
-    }
-
-
 def _seed_base(conn) -> None:
     conn.executescript(
         """
@@ -58,9 +35,6 @@ def _seed_base(conn) -> None:
 
         INSERT INTO Parts(part_no, part_name)
         VALUES ('P001', '零件一'), ('P002', '零件二'), ('P003', '零件三');
-
-        INSERT INTO Materials(material_id, name, spec, unit)
-        VALUES ('MAT1', '主料', 'A', 'kg'), ('MAT2', '辅料', 'B', 'kg');
 
         INSERT INTO Batches(batch_id, part_no, part_name, quantity, due_date, priority, ready_status)
         VALUES
@@ -74,17 +48,6 @@ def _seed_base(conn) -> None:
           (20, 'OP-S-20', 'B_SCHEDULED', 'piece-a', 20, '钻孔', 'internal', 3600000000, 0),
           (30, 'OP-U-10', 'B_UNSCHEDULED', 'piece-b', 10, '铣削', 'internal', 3600000000, 0),
           (40, 'OP-OK-10', 'B_OK', 'piece-c', 10, '磨削', 'internal', 3600000000, 0);
-
-        INSERT INTO ScheduleVersionSeq(version) VALUES (11);
-
-        INSERT INTO BatchMaterials(batch_id, material_id, required_qty, available_qty, ready_status)
-        VALUES
-          ('B_SCHEDULED', 'MAT1', 10, 0, 'no'),
-          ('B_SCHEDULED', 'MAT2', 5, 1, 'partial');
-
-        INSERT INTO MachineDowntimes(machine_id, start_time, end_time, start_us, end_us, reason_code, status)
-        VALUES ('M1', '2026-05-04 10:30:00', '2026-05-04 12:00:00', 1777890600000000, 1777896000000000,
-                'maintenance', 'active');
         """
     )
     ensure_history_head(
@@ -134,7 +97,7 @@ def _seed_db(tmp_path):
 def test_overdue_official_source_remains_strict(tmp_path):
     conn = _seed_db(tmp_path)
     try:
-        before = _snapshot(conn)
+        conn.execute("PRAGMA query_only = ON")
         repo = SchedulePlanQueryRepository(conn)
         resolution = SchedulePlanQueryService(repo).resolve_existing_plan(repo.get_history_row(VERSION))
         rows = repo.list_overdue_base_rows(version=resolution.version)
@@ -143,7 +106,6 @@ def test_overdue_official_source_remains_strict(tmp_path):
             datetime_to_us(datetime(2026, 5, 4, 11, 0)),
             "planned",
         )
-        assert _snapshot(conn) == before
     finally:
         conn.close()
 
@@ -202,16 +164,17 @@ def test_overdue_allow_points_recognizes_zero_duration_point_event_batches(tmp_p
         resolution = SchedulePlanQueryService(repo).resolve_existing_plan(repo.get_history_row(VERSION))
         rows = repo.list_overdue_base_rows(version=resolution.version)
         by_batch = {row["batch_id"]: row for row in rows}
+        assert len(rows) == 5 and len(by_batch) == 5
         assert by_batch["B_PURE_POINT"]["finish_us"] == datetime_to_us(datetime(2026, 5, 4, 12, 0))
         assert by_batch["B_TAIL_POINT"]["finish_us"] == datetime_to_us(datetime(2026, 5, 4, 15, 30))
 
         items = [entry for entry, _b, _d in project_overdue_entries(rows, as_of=datetime.fromisoformat(AS_OF_TIME))]
-        by_label = {}
-        for item in items:
-            by_label.setdefault(item["bucket_label"], set()).add(item["batch_id"])
-        assert by_label == {
-            "预计超期": {"B_SCHEDULED", "B_PURE_POINT", "B_TAIL_POINT"},
-            "未排程超期": {"B_UNSCHEDULED"},
+        assert len(items) == 4
+        assert {item["batch_id"]: (item["bucket_label"], item["delay_hours"]) for item in items} == {
+            "B_PURE_POINT": ("预计超期", 12),
+            "B_SCHEDULED": ("预计超期", 11),
+            "B_TAIL_POINT": ("预计超期", 15.5),
+            "B_UNSCHEDULED": ("未排程超期", 36),
         }
     finally:
         conn.close()

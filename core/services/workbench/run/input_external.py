@@ -4,7 +4,6 @@ identities and actual periods."""
 from datetime import datetime
 from typing import AbstractSet, Any, Dict, List, Mapping, Optional, Sequence, Tuple, cast
 
-from core.errors import ValidationError
 from core.models.batch_operation import BatchOperation
 from core.models.enums import MergeMode
 from core.models.workbench_run_compute import fail
@@ -31,14 +30,6 @@ def merged_group_identity(
     return batch_id, cast(str, group_id), piece_id
 
 
-def _actual_group_conflict(op_id):
-    return ValidationError(
-        "同一个合并外协组的实际记录和保持安排起止不一致，系统已停止排产。",
-        field="seed_results",
-        details={"reason": "execution_merged_group_split", "op_id": op_id},
-    )
-
-
 def merged_actual_group_intervals(group_identities, execution_seed_results):
     """Index exact cycles only from seeds proven by the execution guard."""
     intervals = {}
@@ -56,31 +47,23 @@ def with_merged_actual_group_seeds(
     *,
     reschedulable_ops: Sequence[BatchOperation],
     groups: Mapping[int, GroupIdentity],
-    actual_op_ids,
     actual_group_intervals,
 ) -> List[Dict[str, Any]]:
-    """Fix unreported cycle members without inventing reports for those operations.
+    """Derive missing unreported members of merged external groups from proven actual cycles.
 
-    ``seed_results`` is the seed list ``prepare_seed_preparation`` built for this run; the derived members are appended
-    to it and the same list is returned. Existing locked/frozen members must already agree, in either sequence order.
+    ``seed_results`` is the seed list ``prepare_seed_preparation`` built for this run; only unreported members not
+    already in ``seed_results`` are appended, and the same list is returned. Any interval conflict among seeded
+    members is adjudicated uniformly by ``seed_preparation._validate_seed_topology``.
     ``groups`` is the selected operations' merged external group identities (``execution_groups``); an operation
     without one is not in a merged group.
     """
     intervals = actual_group_intervals
     if not intervals:
         return seed_results
-    by_id = {seed["op_id"]: seed for seed in seed_results}
-    for op_id, seed in by_id.items():
-        identity = groups.get(op_id)
-        if (
-            op_id not in actual_op_ids
-            and identity in intervals
-            and (seed["start_time"], seed["end_time"]) != intervals[identity]
-        ):
-            raise _actual_group_conflict(op_id)
+    seeded_op_ids = {seed["op_id"] for seed in seed_results}
     for op in reschedulable_ops:
         identity = groups.get(op.id)
-        if identity not in intervals or op.id in by_id:
+        if identity not in intervals or op.id in seeded_op_ids:
             continue
         start, end = intervals[identity]
         seed_results.append(

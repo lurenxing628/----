@@ -32,7 +32,6 @@ from core.services.workbench.trial.facts import trial_source_state
 from core.services.workbench.trial.scenario_view import scenario_view as project_scenario
 from core.services.workbench.trial.service import WorkbenchTrialService
 from data.repositories.workbench_identity_repo import WorkbenchIdentityRepository
-from tests._support.runtime_config_defaults import default_snapshot_values
 from tests._support.schema_template import clone_schema_db
 from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests._support.sqlite_connection import open_test_connection
@@ -135,13 +134,11 @@ def _open_trial_case(directory):
         conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES (?,'T1')", ("M" + str(i),))
         conn.execute("INSERT INTO Operators(operator_id,name) VALUES (?,?)", ("O" + str(i), "Operator " + str(i)))
         conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES (?,?)", ("O" + str(i), "M" + str(i)))
-    for k, v in default_snapshot_values().items():
-        conn.execute("INSERT OR REPLACE INTO ScheduleConfig(config_key,config_value) VALUES (?,?)", (k, str(v)))
     case = JobCase(conn)
     case.path = path
     case.batch("B1")
     case.op_id = case.operation(setup_us=0, unit_us=HOUR_US)
-    case.config(algo_mode="greedy", search_depth_tier="deep", freeze_window_enabled="no")
+    conn.commit()
     case.app = make_isolated_app(
         "trial-tests", DATABASE_PATH=str(path), WORKBENCH_SYSTEM_JOURNAL_DIR=system_journal_directory(str(path))
     )

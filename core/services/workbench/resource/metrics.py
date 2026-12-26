@@ -21,7 +21,7 @@ RESOURCE_KEYS = {
     "shift_profile": "profile_id",
 }
 _INTERNAL = {"op_type", "machine_capabilities", "machine", "operator", "operator_profiles", "skills", "authorizations"}
-_EXTERNAL = {"op_type", "supplier", "supplier_profiles", "capabilities", "policies"}
+_EXTERNAL = {"op_type", "supplier", "capabilities", "policies"}
 READ_FACTS = {
     "machine": {"machine", "machine_capabilities", "op_type", "groups", "machine_group"},
     "operator": {
@@ -84,12 +84,13 @@ class WorkbenchResourceMetricsService:
 
     def kind_statuses(self, kind):
         if kind not in self.statuses:
-            if kind in ("operator", "supplier"):
-                self.load_facts([kind + "_profiles"])
-                key = kind + "_id"
-                self.profiles[kind] = {row[key]: row for row in self.facts[kind + "_profiles"]}
+            if kind == "operator":
+                self.load_facts(["operator_profiles"])
+                self.profiles[kind] = {row["operator_id"]: row for row in self.facts["operator_profiles"]}
             self.statuses[kind] = {
-                code: public_resource_status(kind, row["status"], self.profiles.get(kind, {}).get(code))
+                code: public_resource_status(
+                    kind, row["status"], row if kind == "supplier" else self.profiles.get(kind, {}).get(code)
+                )
                 for code, row in self.kind_records(kind).items()
             }
         return self.statuses[kind]

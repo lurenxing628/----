@@ -99,16 +99,20 @@ def test_excel_row_overlapping_an_earlier_row_is_rejected_on_its_own_row(field_a
     task_ref = case.task(1, case.op_id)
     reading = api.read()
     template = api.client.post(
-        BASE + "/files/template", json={**reading["data"]["scope"], "snapshot_ref": reading["meta"]["snapshot_ref"]}
+        BASE + "/files/template",
+        json={**reading["data"]["scope"], "snapshot_ref": reading["meta"]["snapshot_ref"], "new_rows_per_operation": 3},
     )
     assert template.status_code == 200
-    [tpl_row] = [
+    tpl_rows = [
         row["values"] for row in decode_reports(template.data, parsed_times={}) if row["values"]["task_ref"] == task_ref
     ]
+    assert len(tpl_rows) == 3
+    first_report_no = tpl_rows[0]["report_no"]
+    assert all(str(r["report_no"]).startswith("BG-T-") for r in tpl_rows)
+    assert len({r["report_no"] for r in tpl_rows}) == 3
     rows = [
         dict(
             tpl_row,
-            report_no=number,
             completed_quantity=1,
             actual_start=start,
             actual_end=end,
@@ -117,10 +121,13 @@ def test_excel_row_overlapping_an_earlier_row_is_rejected_on_its_own_row(field_a
             planned_machine_label="M1",
             planned_operator_label="O1",
         )
-        for number, start, end in (
-            ("BG-OVERLAP-1", "2026-09-09 08:00:00", "2026-09-09 09:00:00"),
-            ("BG-OVERLAP-2", "2026-09-09 10:00:00", "2026-09-09 11:00:00"),
-            ("BG-OVERLAP-3", "2026-09-09 08:30:00", "2026-09-09 09:30:00"),
+        for tpl_row, (start, end) in zip(
+            tpl_rows,
+            (
+                ("2026-09-09 08:00:00", "2026-09-09 09:00:00"),
+                ("2026-09-09 10:00:00", "2026-09-09 11:00:00"),
+                ("2026-09-09 08:30:00", "2026-09-09 09:30:00"),
+            ),
         )
     ]
     preview = success(api.upload(encode_reports(rows, summaries=(), metadata=())))["data"]
@@ -128,5 +135,5 @@ def test_excel_row_overlapping_an_earlier_row_is_rejected_on_its_own_row(field_a
     assert [(row["row"], row["result"]) for row in preview["rows"]][-1] == (4, "rejected")
     (error,) = preview["rows"][-1]["errors"]
     assert error["code"] == "constraint_conflict"
-    assert "报工单 BG-OVERLAP-1（2026-09-09 08:00:00 至 2026-09-09 09:00:00）重叠了" in error["message"]
+    assert f"报工单 {first_report_no}（2026-09-09 08:00:00 至 2026-09-09 09:00:00）重叠了" in error["message"]
     assert not any(row["errors"] for row in preview["rows"][:-1])

@@ -1,10 +1,10 @@
-import React, { createPortal } from './shared/runtime/react.js';
-import M from './ResourceTableFilterModel.js';
-import { Button, ErrorBox } from './ResourceControls.jsx';
-import { useQuery } from './shared/session/query.js';
-import APSResourceAPI from './resource-api.js';
-import APSProcessAPI from './ProcessAPI.js';
 import CalibrationAPI from './CalibrationAPI.js';
+import APSProcessAPI from './ProcessAPI.js';
+import { Button, ErrorBox, focusableItems } from './ResourceControls.jsx';
+import M from './ResourceTableFilterModel.js';
+import APSResourceAPI from './resource-api.js';
+import React, { createPortal } from './shared/runtime/react.js';
+import { useQuery } from './shared/session/query.js';
 
 // 列筛选取值的唯一数据源入口：按表格所属的领域选——零件工艺表、校准明细表，其余是基础资料列表。
 function facetSource(kind) {
@@ -27,7 +27,8 @@ function ResourceTableFilter({
   pageSize = 100,
 }) {
   const panel = React.useRef(null),
-    search = React.useRef(null);
+    search = React.useRef(null),
+    lastFocus = React.useRef(null);
   const close = React.useRef(onClose);
   close.current = onClose;
   const [draftQuery, setDraftQuery] = React.useState('');
@@ -135,12 +136,14 @@ function ResourceTableFilter({
       }
       if (event.key !== 'Tab' || !panel.current.contains(event.target)) return;
       event.stopPropagation();
-      const items = Array.from(
-        panel.current.querySelectorAll('button:not(:disabled),input:not(:disabled),[tabindex="0"]'),
-      ).filter((item) => item.getClientRects().length);
+      const items = focusableItems(panel.current);
+      if (!items.length) return;
       const first = items[0],
         last = items[items.length - 1];
-      if ((event.shiftKey && event.target === first) || (!event.shiftKey && event.target === last)) {
+      if (
+        (event.shiftKey && (event.target === first || !items.includes(event.target))) ||
+        (!event.shiftKey && (event.target === last || !items.includes(event.target)))
+      ) {
         event.preventDefault();
         (event.shiftKey ? last : first).focus();
       }
@@ -149,7 +152,6 @@ function ResourceTableFilter({
       if (!panel.current.contains(event.target) && event.target !== owner) close.current(false);
     }
     place();
-    search.current.focus({ preventScroll: true });
     // Follow list reflow without letting browser scroll anchoring move the open menu's context.
     const observer = new ResizeObserver(place);
     anchors.forEach(({ node }) => observer.observe(node));
@@ -168,6 +170,20 @@ function ResourceTableFilter({
       document.removeEventListener('focusin', focus);
     };
   }, [owner]);
+  React.useLayoutEffect(() => {
+    if (position.visibility !== 'visible' || !search.current) return;
+    search.current.focus({ preventScroll: true });
+  }, [position.visibility]);
+  React.useLayoutEffect(() => {
+    if (position.visibility !== 'visible' || !panel.current || !panel.current.isConnected) return;
+    const previous = lastFocus.current;
+    if (!previous) return;
+    const lost = !previous.isConnected || previous.disabled || !panel.current.contains(previous);
+    const dropped =
+      !document.activeElement || document.activeElement === document.body || document.activeElement === previous;
+    if (!lost || !dropped) return;
+    if (search.current) search.current.focus({ preventScroll: true });
+  }, [position.visibility, loading, keyLoading, data]);
   function readFirst() {
     setRequest({ query: draftQuery, page: 1, size: pageSize });
     setVersion((value) => value + 1);
@@ -199,6 +215,9 @@ function ResourceTableFilter({
       aria-modal="true"
       aria-labelledby={id}
       style={{ position: 'fixed', zIndex: 'var(--wb-z-popup)', ...position }}
+      onFocusCapture={(event) => {
+        lastFocus.current = event.target;
+      }}
     >
       <div className="wb-popup-header wb-filter-pop-head">
         <strong id={id}>筛选 · {column.title}</strong>

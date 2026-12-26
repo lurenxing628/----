@@ -189,15 +189,6 @@ class ResourceTaskIndex:
         base_horizon = (low_us // DAY_US - 1, max(high_us - 1, low_us) // DAY_US)
         self.extension: Optional[Tuple[int, int]] = horizon_extension(self.bounds, planned) if cross_window else None
         self._horizon: Tuple[int, int] = base_horizon if self.extension is None else self.extension
-        self._horizon_truncated: bool = (
-            self.extension is not None
-            and not isinstance(calendar, UnreadCalendar)
-            and any(
-                (start_us < low_us and start_us // DAY_US - 1 < self.extension[0])
-                or (end_us > high_us and (end_us - 1) // DAY_US > self.extension[1])
-                for start_us, end_us in planned
-            )
-        )
         self.measured: Dict[Tuple[str, str], Measured] = defaultdict(Measured)
         self.budget = OccupancyBudget() if budget is None else budget
         self.budget.register(self)
@@ -697,16 +688,10 @@ def prepare_batch_measures(
     frames; a frame holds at most ``MAX_OCCUPANCY_FRAME_CELLS`` cells and day cells."""
     for budget, reads in rooms.values():
         budget.make_room(reads)
-    groups: Dict[Tuple[int, bool, int, int], List[Tuple[ResourceTaskIndex, Mapping[str, Any], Need]]] = defaultdict(
-        list
-    )
-    calendars: Dict[Tuple[int, bool, int, int], FrameCalendar] = {}
+    groups: Dict[int, List[Tuple[ResourceTaskIndex, Mapping[str, Any], Need]]] = defaultdict(list)
+    calendars: Dict[int, FrameCalendar] = {}
     for index, resource, needs in wanted.values():
-        group_key = (
-            (id(index.calendar), True, index._horizon[0], index._horizon[1])
-            if index._horizon_truncated
-            else (id(index.calendar), False, 0, 0)
-        )
+        group_key = id(index.calendar)
         for need in index.missing(resource, needs):
             groups[group_key].append((index, resource, need))
             calendars[group_key] = index.calendar

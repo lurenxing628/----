@@ -152,76 +152,73 @@ func TestRushCompetition(t *testing.T) {
 	}
 }
 
-// TestRushCompetitionCrossWorkTypeSeed 核急单硬底自制种子的争用资源取硬底证明前的资源池口径，以及由它决定的争用开工时刻与切点
-// 保留集。
-// 四台机台：0 与 3 做工种 0、1 做工种 0 与 2、2 只做工种 2；授权 (机台, 人员) 为 (0,0) (0,1) (1,1) (1,3) (2,2) (2,3) (3,0) (3,3)。
-// 普通批次 1 的五道工种 0 工序都不预设、都是底盘候选，是全部待排自制工序：资源池只有工种 0 的键（机台 0、1、3），它们把这三台机台上
-// 的授权全部消费，机台 2 上的 (2,2)、(2,3) 没被消费。急单批次 0 只有一道硬底自制种子（工序 0），按它的工种与预设分几种：
-//   - 同工种两侧都不预设（对照）：并入工种 0 键下的全部机台与其上被消费的人员，每条候选都争用；
-//   - 跨工种（工种 2 不在资源池的键里）两侧都不预设：不并入任何资源；
-//   - 跨工种只预设机台 1：并入机台 1 上被消费的人员 1、3（消费它们的是工种 0 的待排工序）；
-//   - 跨工种只预设人员 3：并入他被消费的授权机台 1、3（机台 3 不做工种 2 也算，不在键下不受限），不并入没被消费的机台 2。
-//
-// 底盘候选（距 09-09 00:00 的小时）：0 机台 0/人员 0 @9、1 机台 0/人员 1 @10、2 机台 3/人员 0 @11、3 机台 1/人员 1 @12、
-// 4 机台 3/人员 3 @13；批次 1 串行，切点释放开工不早于切点的候选及其后道。
-func TestRushCompetitionCrossWorkTypeSeed(t *testing.T) {
+// TestRushCompetitionSinglePool 核删掉 hardResourcePool 后的单池急单争用口径（B3）：
+//   - 零合格人员的机台（m1 做工种 0/1，其上唯一授权人员 o1 只会工种 1）不进入工种 0 急单的候选，不误标为争用；
+//   - 急单硬底种子按真实分段占用 CardSeedOccupancies 标记（含多分段 Completed 的各段真实机人，不读工种池），零长点待排/点种子不标资源；
+//   - 其他批次按资源争用命中时排除零长点底盘候选，急单自身点底盘候选仍保留命中。
+func TestRushCompetitionSinglePool(t *testing.T) {
 	h := func(x int64) int64 { return dayBase + x*hourUs }
-	cases := []struct {
-		name         string
-		work         uint32
-		presetM      bool
-		presetO      bool
-		seedM, seedO uint32
-		used         []string
-		starts       []int64
-		cuts         [][]uint32
-	}{
-		{"同工种两侧都不预设", 0, false, false, 3, 3, []string{"m0", "m1", "m3", "o0", "o1", "o3"},
-			[]int64{h(13), h(12), h(11), h(10), h(9)}, [][]uint32{{0, 1, 2, 3, 4}, {0, 1, 2, 3}, {0, 1, 2}, {0, 1}, {0}, nil, nil}},
-		{"跨工种两侧都不预设", 2, false, false, 2, 2, nil, nil, [][]uint32{{0, 1, 2, 3, 4}, nil}},
-		{"跨工种只预设机台", 2, true, false, 1, 1, []string{"m1", "o1", "o3"}, []int64{h(13), h(12), h(10)},
-			[][]uint32{{0, 1, 2, 3, 4}, {0, 1, 2, 3}, {0, 1, 2}, {0}, nil}},
-		{"跨工种只预设人员", 2, false, true, 2, 3, []string{"m1", "m3", "o3"}, []int64{h(13), h(12), h(11)},
-			[][]uint32{{0, 1, 2, 3, 4}, {0, 1, 2, 3}, {0, 1, 2}, {0, 1}, nil}},
-	}
-	for _, c := range cases {
+	t.Run("zeroQualifiedMachineExcluded", func(t *testing.T) {
 		req := chassisRequest([]chassisBatch{
-			{wire.SolvePriorityCritical, 3, false, []chassisOp{{c.work, 2}}},
-			{wire.SolvePriorityNormal, 3, true, opsOf(5)},
-		}, chassisFill(1, 0, 0, 9, 10), chassisFill(2, 0, 1, 10, 11), chassisFill(3, 3, 0, 11, 12), chassisFill(4, 1, 1, 12, 13),
-			chassisFill(5, 3, 3, 13, 14))
-		withResources(&req, [][]uint32{{0}, {0, 2}, {2}, {0}}, 4,
-			[][2]uint32{{0, 0}, {0, 1}, {1, 1}, {1, 3}, {2, 2}, {2, 3}, {3, 0}, {3, 3}})
-		seed := &req.SolveOps[0]
-		seed.Role = wire.SolveOpHardSeed
-		if c.presetM {
-			seed.HasMachine, seed.MachineIdx = true, c.seedM
-		}
-		if c.presetO {
-			seed.HasOperator, seed.OperatorIdx = true, c.seedO
-		}
-		req.SolveSeeds = []wire.SolveSeedRow{{
-			OpIdx: 0, Kind: wire.SolveSeedPinned, HasMachine: true, MachineIdx: c.seedM, HasOperator: true, OperatorIdx: c.seedO,
-			StartUs: h(8), EndUs: h(10),
-		}}
+			{wire.SolvePriorityCritical, 3, false, []chassisOp{{0, 1}}},
+			{wire.SolvePriorityNormal, 3, true, []chassisOp{{1, 1}}},
+		}, chassisFill(1, 1, 1, 8, 9))
+		withResources(&req, [][]uint32{{0}, {0, 1}}, 2, [][2]uint32{{0, 0}, {1, 1}})
+		req.QualOperators[1].SkillsDeclared = true
+		req.QualSkills = []wire.RcSkillInputRow{{OperatorIdx: 1, WorkTypeIdx: 1}}
 		s, r := chassisSolver(t, req)
+		res := s.rushResources(&r, r.del.isRush)
 		var used []string
-		resources := s.rushResources(&r, r.del.isRush)
-		for id, u := range resources {
+		for id, u := range res {
+			if u {
+				used = append(used, [...]string{"m0", "m1", "o0", "o1"}[id])
+			}
+		}
+		if want := []string{"m0", "o0"}; !slices.Equal(used, want) {
+			t.Fatalf("急单争用资源 = %v，期望 %v（不应误标零合格人员机台 m1）", used, want)
+		}
+		if pool := s.competingFills([]uint32{0}, r.del.isRush, res); len(pool) != 0 {
+			t.Fatalf("使用 m1/o1 的底盘候选不应被误入争用池：%v", pool)
+		}
+	})
+
+	t.Run("seedOccupanciesAndZeroPointFilter", func(t *testing.T) {
+		req := chassisRequest([]chassisBatch{
+			{wire.SolvePriorityCritical, 3, true, []chassisOp{{0, 0}, {0, 0}}},
+			{wire.SolvePriorityNormal, 3, true, []chassisOp{{0, 0}, {0, 1}}},
+		},
+			chassisFill(1, 3, 3, 8, 8),   // 0：急单自身零长点底盘候选（仍应命中）
+			chassisFill(2, 0, 0, 9, 9),   // 1：他批零长点底盘候选，落在争用资源 m0/o0 上（应排除）
+			chassisFill(3, 1, 2, 10, 11), // 2：他批正长底盘候选，命中分段实占 m1/o2
+		)
+		withResources(&req, [][]uint32{{0}, {0}, {0}, {0}}, 4, [][2]uint32{{0, 0}, {1, 2}, {2, 1}, {3, 3}})
+		// 急单工序 0 是两段 Completed 实绩（[6,7) m0/o0 + [7,8) m1/o2），工序 1 是零工时待排点工序。
+		op0 := &req.SolveOps[0]
+		op0.Role = wire.SolveOpHardSeed
+		op0.HasFirstStart, op0.FirstStartUs = true, h(6)
+		req.SolveSeeds = []wire.SolveSeedRow{{
+			OpIdx: 0, Kind: wire.SolveSeedCompleted, HasMachine: true, MachineIdx: 0, HasOperator: true, OperatorIdx: 0,
+			StartUs: h(6), EndUs: h(8), SegCount: 2,
+		}}
+		req.SolveSeedSegs = []wire.SolveSeedSegRow{
+			{MachineIdx: 0, OperatorIdx: 0, StartUs: h(6), EndUs: h(7)},
+			{MachineIdx: 1, OperatorIdx: 2, StartUs: h(7), EndUs: h(8)},
+		}
+		s, r := chassisSolver(t, req)
+		res := s.rushResources(&r, r.del.isRush)
+		var used []string
+		for id, u := range res {
 			if u {
 				used = append(used, resourceName(id))
 			}
 		}
-		fills := []uint32{0, 1, 2, 3, 4}
-		starts := s.competingStarts(s.competingFills(fills, r.del.isRush, resources))
-		var cuts [][]uint32
-		for _, k := range cutIndices(len(starts)+2, maxCutpoints) {
-			cuts = append(cuts, s.cutFills(fills, fills, starts, k))
+		if want := []string{"m0", "m1", "o0", "o2"}; !slices.Equal(used, want) {
+			t.Fatalf("急单争用资源 = %v，期望 %v（仅按真实分段占用，不标零工时待排与工种池外资源）", used, want)
 		}
-		if !slices.Equal(used, c.used) || !slices.Equal(starts, c.starts) || !slices.EqualFunc(cuts, c.cuts, slices.Equal) {
-			t.Errorf("%s：争用资源 %v、争用开工 %v、切点保留 %v，期望 %v、%v、%v", c.name, used, starts, cuts, c.used, c.starts, c.cuts)
+		if pool := s.competingFills([]uint32{0, 1, 2}, r.del.isRush, res); !slices.Equal(pool, []uint32{0, 2}) {
+			t.Fatalf("争用底盘候选 = %v，期望 [0 2]（保留急单自身点候选，排除他批点候选）", pool)
 		}
-	}
+	})
 }
 
 // resourceName 是四机四人样例里 ResourceID 的可读名（机台在前、人员在后）。

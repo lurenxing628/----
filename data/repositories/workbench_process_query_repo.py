@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any, Collection, Dict, List, Sequence, Tuple
 
-from core.models.workbench_process_query import PROCESS_STAGES
+from core.models.workbench_process_table_query import PROCESS_STAGES
 
 from .base_repo import BaseRepository
 
@@ -33,7 +33,6 @@ _SHARED_IDENTITY_SELECT = "SELECT ref,kind,entity_key,revision,active FROM Workb
 # The reference catalogs only outsourced work reads: who can take which op type, and how its segments merge.
 _OUTSOURCING_CATALOGS = (
     "Suppliers",
-    "WorkbenchSupplierProfiles",
     "WorkbenchSupplierOpTypes",
     "WorkbenchOpTypePolicies",
 )
@@ -245,12 +244,23 @@ class WorkbenchProcessQueryRepository(BaseRepository):
             self.fetchall(_SHARED_IDENTITY_SELECT + "kind='supplier' ORDER BY ref"),
         )
 
+    def op_type_names_by_ids(self, op_type_ids: Collection[str]) -> Dict[str, str]:
+        """Batch-read current effective op-type names for bound ``op_type_ids`` inside the caller's read snapshot."""
+        if not op_type_ids:
+            return {}
+        return {
+            row["op_type_id"]: row["name"]
+            for row in self.fetchall(
+                'SELECT op_type_id, name FROM "OpTypes" WHERE op_type_id IN (SELECT value FROM json_each(?))',
+                (json.dumps(list(op_type_ids)),),
+            )
+        }
+
     def catalog_rows_by_ids(
         self, op_type_ids: Collection[str], supplier_ids: Collection[str]
     ) -> Dict[str, List[Dict[str, Any]]]:
-        """The OpTypes rows of these op types and the Suppliers, WorkbenchSupplierProfiles and WorkbenchSupplierOpTypes
-        rows of these suppliers, by table; an absent code adds no row, and an empty collection reads none of its
-        tables."""
+        """The OpTypes rows of these op types and the Suppliers and WorkbenchSupplierOpTypes rows of these suppliers,
+        by table; an absent code adds no row, and an empty collection reads none of its tables."""
         types_json = json.dumps(list(op_type_ids))
         suppliers_json = json.dumps(list(supplier_ids))
         references: Dict[str, List[Dict[str, Any]]] = {
@@ -263,7 +273,7 @@ class WorkbenchProcessQueryRepository(BaseRepository):
                 else []
             )
         }
-        for table in ("Suppliers", "WorkbenchSupplierProfiles", "WorkbenchSupplierOpTypes"):
+        for table in ("Suppliers", "WorkbenchSupplierOpTypes"):
             references[table] = (
                 self.fetchall(
                     f'SELECT * FROM "{table}" WHERE supplier_id IN (SELECT value FROM json_each(?))',

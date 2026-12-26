@@ -7,10 +7,12 @@ from typing import Any, Callable, Dict, Mapping, Optional, Tuple, Union
 
 from flask import current_app, g, request
 
+from core.models.report_export import ReportExport
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_report import ReportPage
 from core.models.workbench_report_catalog import ReportCatalogScope
 from core.services.report.exporters.xlsx import export_execution_review_xlsx
+from core.services.report.report_engine import ReportEngine
 from core.services.workbench import messages
 from core.services.workbench.facts.source_revisions import REPORT_SOURCE_KEYS, read_source_revisions
 from core.services.workbench.report.catalog import (
@@ -31,7 +33,6 @@ from web.api_responses import encode_json_bytes, query_success_issued_bytes
 from web.read_cache import (
     CachedValue,
     OfficialVersionDeliveryCache,
-    PrivateRequestAbort,
     get_read_cache,
 )
 
@@ -52,7 +53,7 @@ class ReportAnalyticsFactsSnapshot:
     resources: Mapping[str, Any]
     resource_directory: Mapping[str, Any]
     choices: Mapping[str, Any]
-    export_decision: Any
+    export_row_count: Optional[int]
     fingerprint: str
     revisions: Mapping[str, int]
 
@@ -65,7 +66,7 @@ class ReportAnalyticsFactsSnapshot:
             "resources": self.resources,
             "resource_directory": self.resource_directory,
             "choices": self.choices,
-            "export_decision": self.export_decision,
+            "export_row_count": self.export_row_count,
             "fingerprint": self.fingerprint,
             "revisions": self.revisions,
         }
@@ -79,7 +80,6 @@ class OverdueCatalogFactsSnapshot:
     plan: Mapping[str, Any]
     fingerprint: Mapping[str, Any]
     raw: Any
-    identities: Mapping[str, Any]
     official_by_batch_ref: Mapping[str, Any]
 
     def with_scope(self, scope: ReportCatalogScope) -> Dict[str, Any]:
@@ -88,7 +88,6 @@ class OverdueCatalogFactsSnapshot:
             "plan": self.plan,
             "fingerprint": self.fingerprint,
             "raw": self.raw,
-            "identities": self.identities,
             "official_by_batch_ref": self.official_by_batch_ref,
         }
 
@@ -178,7 +177,7 @@ def cached_report_facts(
             resources=raw["resources"],
             resource_directory=raw["resource_directory"],
             choices=raw["choices"],
-            export_decision=raw["export_decision"],
+            export_row_count=raw["export_row_count"],
             fingerprint=raw["fingerprint"],
             revisions=raw["revisions"],
         )
@@ -231,13 +230,6 @@ def _cached_catalog_facts(
         return ("report_catalog", kind, actual_rev_tuple, scope.plan_ref, window_key)
 
     def load(snapshot, publish_binding: Callable[[Tuple[ReportCatalogScope, Dict[str, Any]]], None]):
-        def _precheck(partial_scope: Dict[str, Any], fingerprint: Dict[str, Any]) -> None:
-            if token is not None:
-                try:
-                    snap.precheck(partial_scope, fingerprint)
-                except WorkbenchCommandRejected as exc:
-                    raise PrivateRequestAbort(exc) from None
-
         def _bind(bound_scope: ReportCatalogScope, fingerprint: Dict[str, Any]) -> None:
             publish_binding((bound_scope, fingerprint))
 
@@ -246,7 +238,6 @@ def _cached_catalog_facts(
             snapshot.plan_context,
             scope,
             bind_snapshot=_bind,
-            precheck_snapshot=_precheck,
             revisions=snapshot.revisions,
             delivery_cache=OfficialVersionDeliveryCache(cache),
         )
@@ -259,7 +250,6 @@ def _cached_catalog_facts(
                 plan=raw["plan"],
                 fingerprint=raw["fingerprint"],
                 raw=raw["raw"],
-                identities=raw["identities"],
                 official_by_batch_ref=raw["official_by_batch_ref"],
             )
         return ResourceCatalogFactsSnapshot(
@@ -311,21 +301,19 @@ def _official(export):
             issue_snapshot=snap.issue,
             byte_limit=None,
         )
-    data, ordered, decision = report_export_cohort(facts, snap.as_of, topic, page, include_summary=False)
-    if decision is None:
+    data, ordered, row_count = report_export_cohort(facts, snap.as_of, topic, page, include_summary=False)
+    if not ordered:
         raise WorkbenchCommandRejected(
             "empty_export", "当前范围里没有可导出的正式工序，请放宽筛选范围后重新点「导出 XLSX」。", 422
         )
     snapshot = snap.export_snapshot()
     selected = project_export_rows(ordered, facts["rows"])
     # 读事务和读额度都已释放：XLSX 只用已读出的结果生成，不再占着读锁。
-    file = reader.engine._build_xlsx_export(
+    file = ReportExport(
         filename="正式执行复盘.xlsx",
-        decision=decision,
-        build_direct=lambda: export_execution_review_xlsx(selected, summary_rows=metadata(data, snapshot)),
-        build_stream=lambda: export_execution_review_xlsx(
-            selected, summary_rows=metadata(data, snapshot), write_only=True
-        ),
+        content_type=ReportEngine.XLSX_CONTENT_TYPE,
+        data=export_execution_review_xlsx(selected, summary_rows=metadata(data, snapshot)),
+        estimated_rows=row_count,
     )
     return download_response(file, snapshot)
 
@@ -382,15 +370,13 @@ def _catalog(kind, export=False):
     reader = WorkbenchReportFacts(g.db, current_app.logger)
     facts = _cached_catalog_facts(reader, scope, snap)
     if export:
-        data, ordered, selected, decision = catalog_export_cohort(
-            facts, page, as_of=snap.as_of, include_sources=format_name == "xlsx"
-        )
+        data, ordered, row_count = catalog_export_cohort(facts, page, as_of=snap.as_of)
         snapshot = snap.export_snapshot()
         # 读事务和读额度都已释放：文件只用已读出的结果生成。
         file = (
-            export_catalog_xlsx(reader, data, ordered, selected, snapshot, decision)
+            export_catalog_xlsx(data, ordered, snapshot, row_count)
             if format_name == "xlsx"
-            else export_table(reader.engine, data, ordered, snapshot, format_name, decision)
+            else export_table(data, ordered, snapshot, format_name, row_count)
         )
         return download_response(file, snapshot)
     data = catalog_workspace(facts, page, as_of=snap.as_of)

@@ -13,7 +13,7 @@ from .system_reads import admit_collection_request, collection
 @system_endpoint
 def system_log_export(format_name):
     admitted = admit_collection_request("logs", require_snapshot=True)
-    rows, sources, _query, snapshot = collection("logs", admitted=admitted)
+    rows, sources, _query, snapshot = collection(admitted=admitted)
     if format_name == "csv":
         data, mime, name, ascii_name = (
             logs_csv(rows),

@@ -21,7 +21,7 @@ from __future__ import annotations
 from bisect import bisect_left
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, FrozenSet, Iterable, List, Optional, Tuple, cast
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple, cast
 
 from core.models.duration import us_to_days, us_to_hours
 from core.models.workbench_process_route import ProcessRoutePreviewInput, route_diagnostic
@@ -63,12 +63,11 @@ class RoutePlan:
     which cannot be confirmed, thus shows every operation it names. ``steps`` are the operation rows the plan writes as
     ``(sequence, action, values)``: ``insert`` and ``replace`` write the choices in ``values``, ``restore`` revives or
     renames a stored row keeping its choices, ``remove`` deletes one, ``bind_unbound`` fills in the four op-type/source
-    fields of an unbound active row without touching external groups. ``affected_groups`` are the groups the plan
-    discards, none when it cannot be confirmed, and ``default_segments`` the merged segments it then creates.
-    ``outsourcing_reads`` maps sequence to ``op_type_id`` for each operation whose plan read the outsourcing catalog
-    (``insert``, ``replace``, or ``bind_unbound`` resolved as outsourced), so ``route_references`` binds those
-    supplier catalog rows; ``policy_reads`` holds only the ``op_type_id``s of ``insert``/``replace`` outsourced
-    candidates that actually feed ``default_segments``, so ``bind_unbound`` never binds ``WorkbenchOpTypePolicies``."""
+    fields of an unbound active row without touching existing external groups. ``affected_groups`` are the groups the
+    plan discards, none when it cannot be confirmed, and ``default_segments`` the merged segments it then creates
+    (covering outsourced ``insert``, ``replace``, and ``bind_unbound`` operations). ``outsourcing_reads`` maps sequence
+    to ``op_type_id`` for each operation whose plan read the outsourcing catalog (``insert``, ``replace``, or
+    ``bind_unbound`` resolved as outsourced), so ``route_references`` binds those supplier catalog rows."""
 
     facts: ProcessRouteFacts = field(compare=False, repr=False)
     preview: Row
@@ -78,7 +77,6 @@ class RoutePlan:
     differences: Tuple[Difference, ...]
     steps: Tuple[Step, ...]
     outsourcing_reads: Dict[int, Any]
-    policy_reads: FrozenSet[Any]
     affected_groups: Tuple[Row, ...]
     default_segments: Tuple[Tuple[Tuple[int, ...], str, Any], ...]
     structural_changed: bool
@@ -160,21 +158,18 @@ def plan_route(
     for seq, action, values in steps:
         if action == "bind_unbound":
             binds_unbound = True
-            if values["source"] == "external":
-                outsourcing_reads[seq] = values["op_type_id"]
         else:
             structural_changed = True
-            if action in ("insert", "replace") and values["source"] == "external":
-                op_type_id = values["op_type_id"]
-                segment_candidates[seq] = (op_type_id, values["supplier_id"])
-                outsourcing_reads[seq] = op_type_id
+        if action in ("insert", "replace", "bind_unbound") and values["source"] == "external":
+            op_type_id = values["op_type_id"]
+            segment_candidates[seq] = (op_type_id, values["supplier_id"])
+            outsourcing_reads[seq] = op_type_id
     segments = (
         default_segments(sequences, segment_candidates, catalog_reader=lambda: facts.default_catalog)
         if confirmable
         else ()
     )
     _explain_segments(routed, segments)
-    policy_reads = frozenset(op_type_id for op_type_id, _supplier_id in segment_candidates.values())
     return RoutePlan(
         facts,
         preview,
@@ -184,7 +179,6 @@ def plan_route(
         _differences(decisions),
         tuple(steps),
         outsourcing_reads,
-        policy_reads,
         tuple(discarded),
         segments,
         structural_changed=structural_changed,
@@ -448,6 +442,7 @@ def apply_route_plan(conn, part_no, plan: RoutePlan, *, part_fields: Row) -> boo
                     "ext_us": values["ext_us"],
                 },
             )
+            ids[seq] = stored["id"]
         elif action == "restore":
             repo.restore_with_op_type_name(stored["id"], values["op_type_name"])
         elif action == "rename_text":
@@ -511,15 +506,14 @@ def route_references(facts: ProcessRouteFacts, plans: Iterable[RoutePlan]) -> Ro
     Every op type a planned operation names binds in full. Every outsourced operation whose supplier suggestion read
     the outsourcing catalog (``insert``, ``replace``, or ``bind_unbound`` resolved as outsourced) binds its capable
     suppliers' capabilities, active capable suppliers' rows and profiles, and inactive capable suppliers' status (plus
-    name when displayed). Only operations that actually enter ``default_segments`` (``policy_reads``, i.e. ``insert``
-    or ``replace`` outsourced candidates) bind ``WorkbenchOpTypePolicies``. Any other supplier a plan displays, on a
-    retained operation or a discarded group, binds only its name. Plans of internal work alone, displaying no
-    supplier, read no outsourcing catalog, so none binds."""
-    op_types, outsourced, policies, displayed = set(), set(), set(), set()
+    name when displayed); default-segment policy changes that alter actual planned segments are caught when re-planning
+    compares the previewed plan/basis, without binding raw ``WorkbenchOpTypePolicies`` rows. Any other supplier a plan
+    displays, on a retained operation or a discarded group, binds only its name. Plans of internal work alone,
+    displaying no supplier, read no outsourcing catalog, so none binds."""
+    op_types, outsourced, displayed = set(), set(), set()
     for plan in plans:
         outsourcing_reads = plan.outsourcing_reads
         outsourced.update(outsourcing_reads.values())
-        policies.update(plan.policy_reads)
         displayed.update(group["supplier_id"] for group in plan.affected_groups if group["supplier_id"] is not None)
         for row in plan.preview["operations"]:
             if row["op_type_ref"] is not None:
@@ -528,9 +522,7 @@ def route_references(facts: ProcessRouteFacts, plans: Iterable[RoutePlan]) -> Ro
                 displayed.add(facts.outsourcing.supplier_keys[row["supplier_ref"]])
     bound = {
         "OpTypes": _bound_rows(facts.op_types, "op_type_id", op_types),
-        "WorkbenchOpTypePolicies": [],
         "Suppliers": [],
-        "WorkbenchSupplierProfiles": [],
         "WorkbenchSupplierOpTypes": [],
     }
     identities = [{"ref": facts.op_type_refs[key], "kind": "op_type", "entity_key": key} for key in op_types]
@@ -564,11 +556,7 @@ def route_references(facts: ProcessRouteFacts, plans: Iterable[RoutePlan]) -> Ro
                 bound_suppliers.append({"supplier_id": supplier_id, "name": row["name"]})
         bound.update(
             {
-                "WorkbenchOpTypePolicies": _bound_rows(references["WorkbenchOpTypePolicies"], "op_type_id", policies),
                 "Suppliers": bound_suppliers,
-                "WorkbenchSupplierProfiles": _bound_rows(
-                    references["WorkbenchSupplierProfiles"], "supplier_id", active_capable
-                ),
                 "WorkbenchSupplierOpTypes": capabilities,
             }
         )

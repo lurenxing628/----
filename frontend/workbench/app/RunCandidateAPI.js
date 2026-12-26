@@ -1,5 +1,5 @@
+import { checker, localTime, object, ref48, token32 } from './shared/contract/kit.js';
 import T from './shared/network/transport.js';
-import { object, ref48, token32, localTime, checker } from './shared/contract/kit.js';
 
 const BASE = '/api/workbench/v1/scheduling';
 const count = (v) => Number.isSafeInteger(v) && v >= 0;
@@ -45,6 +45,22 @@ function workspaceScope(candidateRef, query) {
   if (q.range_start !== undefined || q.range_end !== undefined) checkRange(q);
   return q;
 }
+function extraDeliveryCount(data) {
+  const items = data.delivery_risks.items;
+  if (!items.length) return 0;
+  const covered = new Set();
+  for (const row of data.tasks) covered.add(row.batch_ref);
+  for (const row of data.unplanned_operations) covered.add(row.batch_ref);
+  let extra = 0;
+  for (const item of items) {
+    if (!covered.has(item.batch_ref)) extra += 1;
+  }
+  return extra;
+}
+function expectedRowCount(data, fmt) {
+  const base = data.task_count + data.unplanned_operation_count;
+  return Math.max(1, fmt === 'csv' ? base + extraDeliveryCount(data) : base);
+}
 // 文件名非空与后缀由传输层按 Content-Type 断言；这里只核对本领域业务头与当前读取范围。
 function download(value, result) {
   const d = result.data;
@@ -52,7 +68,7 @@ function download(value, result) {
     value.candidate_ref === d.candidate.candidate_ref &&
       value.snapshot_ref === result.meta.snapshot_ref &&
       value.task_count === d.task_count &&
-      value.row_count === Math.max(1, d.task_count + d.unplanned_operation_count),
+      value.row_count === expectedRowCount(d, value.format),
     '下载结果与当前完整范围不一致，没有保存文件。',
   );
   return value;
@@ -100,6 +116,7 @@ async function exportFile(candidateRef, query, snapshotRef, fmt, signal) {
   return {
     blob: file.blob,
     filename: file.filename,
+    format: fmt,
     candidate_ref: file.header('X-Workbench-Candidate-Ref'),
     snapshot_ref: file.header('X-Workbench-Snapshot-Ref'),
     task_count: headerCount('X-Workbench-Task-Count'),
@@ -118,6 +135,7 @@ const RunCandidateAPI = {
   checkRange,
   catalogScope,
   workspaceScope,
+  extraDeliveryCount,
   download,
 };
 export {
@@ -133,6 +151,7 @@ export {
   checkRange,
   catalogScope,
   workspaceScope,
+  extraDeliveryCount,
   download,
 };
 export default RunCandidateAPI;

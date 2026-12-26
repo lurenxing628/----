@@ -67,7 +67,7 @@ def _pending_successor_blocker_copy(
             "请到现场记录补齐前道实际报工、更正或撤销误登记的后道报工，或把排产开始日期调早、调整保留设置。"
         )
     return (
-        f"这道工序最早只能从 {lower_text} 开始，但{succ_desc}，前道无法在后道开工前完工{seed_clause}。"
+        f"这道工序从 {lower_text} 起按可用班次和工时推算，无法在后道开工前完工；{succ_desc}{seed_clause}。"
         "请到现场记录补齐前道实际报工、更正或撤销误登记的后道报工，或把排产开始日期调早、调整保留设置。"
     )
 
@@ -92,7 +92,7 @@ def _pending_paused_warning_copy(
             "本次若继续排产，将跳过该暂停工序链，仅为其余健康批次生成部分结果。"
         )
     return (
-        f"批次 {batch_id} 第 {seq} 道（{label}）最早只能从 {lower_text} 开始，"
+        f"批次 {batch_id} 第 {seq} 道（{label}）从 {lower_text} 起按可用班次和工时推算，"
         f"无法在同批已暂停后道第 {succ_seq} 道（{succ_label}）的实际开工时间 {succ_start_text} 之前完工；"
         "本次若继续排产，将跳过该暂停工序链，仅为其余健康批次生成部分结果。"
     )

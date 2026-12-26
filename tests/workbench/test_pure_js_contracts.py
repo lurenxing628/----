@@ -4,7 +4,7 @@ import json
 from datetime import datetime
 from pathlib import Path
 
-from core.models import workbench_outsourcing, workbench_terms
+from core.models import workbench_terms
 from core.models.enums import PYTHON38_ISSPACE_CODEPOINTS, RETENTION_REASON_VALUES
 from core.models.objective import OBJECTIVE_SPECS
 from core.models.process_route_text import parse_explicit_route, serialize_route_rows
@@ -117,34 +117,8 @@ def test_cross_language_objectives_execution_states_and_executors_match():
     assert report["planned_resource_texts"] == expected_labels
 
 
-def test_cross_language_backend_export_terms_match_frontend_js_tables():
-    direct_term_attrs = {
-        "EFFORT_QUANTITY_BASIS_LABELS": "effort_quantity_bases",
-        "SETUP_STATE_LABELS": "setup_states",
-        "EFFORT_ROLE_LABELS": "effort_roles",
-        "PREPARATION_ALLOCATION_LABELS": "preparation_allocations",
-        "EFFORT_BASIS_LABELS": "effort_basis_labels",
-        "CHANGEOVER_SIDE_LABELS": "changeover_sides",
-        "RESOURCE_VIEW_LABELS": "resource_views",
-        "DELIVERY_COMPLETION_STATE_LABELS": "delivery_completion_states",
-        "DUE_STATE_LABELS": "due_states",
-        "DUE_ISSUE_LABELS": "due_issues",
-        "CANDIDATE_STATUS_LABELS": "candidate_statuses",
-        "REPORT_ACTION_LABELS": "report_actions",
-        "REPORT_SOURCE_LABELS": "report_sources",
-        "RESOURCE_STATE_LABELS": "resource_states",
-        "DELIVERY_RISK_LABELS": "delivery_risks",
-        "EFFORT_STATE_LABELS": "effort_states",
-        "METRIC_SCOPE_LABELS": "metric_scopes",
-        "DECISION_ARRANGEMENT_STATE_LABELS": "arrangement_states",
-        "RECOMMENDATION_STATE_LABELS": "delta_states",
-        "DECISION_DIRECTION_LABELS": "delta_directions",
-        "RETENTION_REASON_LABELS": "retention_reasons",
-        "PLAN_IMPACT_COLOR_TIER_LABELS": "plan_impact_color_tiers",
-        "PLAN_IMPACT_ATTRIBUTION_LABELS": "plan_impact_attributions",
-        "PLAN_IMPACT_REASON_LABELS": "plan_impact_reasons",
-        "STRATEGY_ROLE_LABELS": "strategy_roles",
-    }
+def test_cross_language_frontend_term_lookup_behaviors_match_backend():
+    """纯字典镜像已由 tools.generate_workbench_terms_js --check 锁死；这里专测前端查值与分流格式化行为。"""
     lookup_keys = {
         "DELIVERY_ISSUE_LABELS": list(workbench_terms.DELIVERY_ISSUE_LABELS),
         "SEARCH_STAGE_LABELS": list(workbench_terms.SEARCH_STAGE_LABELS),
@@ -161,15 +135,9 @@ def test_cross_language_backend_export_terms_match_frontend_js_tables():
     report = _eval_esm_json(
         f"""
         const T = (await load('WorkbenchTerms.js')).default;
-        const O = await load('OutsourcingContract.js');
         const RC = await load('resource-contract.js');
-        const AG = await load('ActualGanttModel.js');
-        const Cal = await load('CalibrationAPI.js');
-        const directAttrs = {json.dumps(direct_term_attrs)};
         const keys = {json.dumps(lookup_keys)};
         const out = {{}};
-        for (const [pyName, jsProp] of Object.entries(directAttrs)) out[pyName] = T[jsProp];
-        out.BASELINE_KIND_LABELS = {{ candidate: T.candidate, admission_official: T.baseline_plan }};
         out.DELIVERY_ISSUE_LABELS = Object.fromEntries(keys.DELIVERY_ISSUE_LABELS.map(k => [k, T.delivery_issue(k)]));
         out.SEARCH_STAGE_LABELS = Object.fromEntries(keys.SEARCH_STAGE_LABELS.map(k => [k, T.search_stage(k)]));
         out.SEARCH_DEPTH_TIER_LABELS = Object.fromEntries(keys.SEARCH_DEPTH_TIER_LABELS.map(k => [k, T.condition_value('search_depth_tier', k)]));
@@ -180,24 +148,17 @@ def test_cross_language_backend_export_terms_match_frontend_js_tables():
         out.ACTUAL_DELIVERY_COMPLETION_LABELS = Object.fromEntries(keys.ACTUAL_DELIVERY_COMPLETION_LABELS.map(k => [k, T.delivery_completion_label({{ delivery_source: k }})]));
         out.ACTUAL_DELIVERY_RISK_LABELS = Object.fromEntries(keys.ACTUAL_DELIVERY_RISK_LABELS.map(k => [k, T.delivery_risk_label(k, 'completed_actual')]));
         out.INACTIVE_REASON_LABELS = Object.fromEntries(keys.INACTIVE_REASON_LABELS.map(k => [k, RC.fieldValue('operator', 'inactive_reason', k)]));
-        out.ACTUAL_GANTT_LATE_FILTER_LABELS = AG.lateLabels;
-        out.ACTUAL_GANTT_FEEDBACK_FILTER_LABELS = AG.feedbackLabels;
-        out.CALIBRATION_SORT_LABELS = Cal.sorts;
-        out.OUTSOURCING_STATE_LABELS = O.states;
-        out.OUTSOURCING_RECORDABLE_STATES = O.recordableStates;
+        out.atc_param = T.condition_value('dispatch_rule', 'atc:k=2.5');
+        out.algo_improve = T.condition_value('algo_mode', 'improve');
         console.log(JSON.stringify(out));
         """
     )
 
-    assert len(report) >= 39
+    assert report.pop("atc_param") == workbench_terms.DISPATCH_RULE_LABELS["atc"] + "（交期视野 2.5）"
+    assert report.pop("algo_improve") == "精细计算"
+    assert set(report) == set(lookup_keys)
     for py_name, actual in report.items():
-        if py_name == "OUTSOURCING_STATE_LABELS":
-            assert actual == workbench_outsourcing.STATE_LABELS
-        elif py_name == "OUTSOURCING_RECORDABLE_STATES":
-            assert tuple(actual) == workbench_outsourcing.RECORDABLE_STATES
-        else:
-            expected = getattr(workbench_terms, py_name)
-            assert (tuple(actual) if isinstance(expected, tuple) else actual) == expected, py_name
+        assert actual == getattr(workbench_terms, py_name), py_name
 
 
 def test_cross_language_report_api_sorts_match_backend_columns():

@@ -65,7 +65,7 @@ func evaluateFrame() wire.PreflightRequest {
 	preflightOps(&req)
 	req.PfOps = append(req.PfOps, wire.PfOpRow{OpID: 70, Seq: 1, RefRank: 6, OrderRank: 6})
 	req.WindowEndExclUs = at(monday+3, 0)
-	req.AutoAssign, req.ResourceAdmission, req.EvaluateCapacity = true, true, true
+	req.AutoAssign, req.EvaluateCapacity = true, true
 	req.Downtimes = []wire.DowntimeInputRow{
 		{MachineIdx: 0, StartUs: at(monday, 10), EndUs: at(monday, 11), RowID: 1},
 		{MachineIdx: catalogM - 1, StartUs: at(monday, 12), EndUs: at(monday, 13), RowID: 2},
@@ -181,7 +181,7 @@ func TestAdmitPreflightAcceptsEveryModeFrame(t *testing.T) {
 	}
 }
 
-// 模式外的表塞进一行、或模式外的标量非零，都按模式越界拒绝：执行处置、历史段、范围外占用、周期、种子、停机、资源准入与产能概览
+// 模式外的表塞进一行、或模式外的标量非零，都按模式越界拒绝：执行处置、历史段、范围外占用、周期、种子、停机与产能概览
 // 只属 Evaluate，固定窗只属 DiagnoseSkipped；排产止日只在要算产能概览时非零。
 func TestAdmitPreflightRejectsTablesOutsideMode(t *testing.T) {
 	cases := []struct {
@@ -195,7 +195,6 @@ func TestAdmitPreflightRejectsTablesOutsideMode(t *testing.T) {
 		{"DiagnoseSkipped 带处置", diagnoseFrame, func(r *wire.PreflightRequest) { r.PfLedger = []wire.PfLedgerRow{{}} }},
 		{"DiagnoseSkipped 带历史段", diagnoseFrame, func(r *wire.PreflightRequest) { r.PfFrozenSegs = []wire.PfFrozenSegRow{{}} }},
 		{"DiagnoseSkipped 带范围外占用", diagnoseFrame, func(r *wire.PreflightRequest) { r.PfOutside = []wire.PfOutsideRow{{}} }},
-		{"DiagnoseSkipped 要资源准入", diagnoseFrame, func(r *wire.PreflightRequest) { r.ResourceAdmission = true }},
 		{"DiagnoseSkipped 要产能", diagnoseFrame, func(r *wire.PreflightRequest) { r.EvaluateCapacity = true }},
 		{"DiagnoseSkipped 带排产止日", diagnoseFrame, func(r *wire.PreflightRequest) { r.WindowEndExclUs = 1 }},
 		{"Evaluate 不算产能却带排产止日", evaluateFrame, func(r *wire.PreflightRequest) { r.EvaluateCapacity = false }},

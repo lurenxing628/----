@@ -1,7 +1,7 @@
-import React from './shared/runtime/react.js';
-import M from './WorkbenchDatePickerModel.js';
 import ResourceControls from './ResourceControls.jsx';
 import { dateKey, monthDays, moveDay, today } from './shared/contract/kit.js';
+import React from './shared/runtime/react.js';
+import M from './WorkbenchDatePickerModel.js';
 
 const weekdays = ['一', '二', '三', '四', '五', '六', '日'];
 
@@ -17,19 +17,27 @@ function NavButton({ name, icon, ...props }) {
 function NumberField({ label, value, maximum, width = 2, onChange, initial }) {
   const { Icon } = ResourceControls;
   const id = React.useId();
+  const inputRef = React.useRef(null);
   const invalid = value !== '' && Number(value) > maximum;
   function change(next) {
     if (new RegExp('^\\d{0,' + width + '}$').test(next)) onChange(next);
   }
-  function increment(delta) {
+  function increment(delta, buttonNode = null) {
     const next = value === '' ? (delta > 0 ? 0 : maximum) : Number(value) + delta;
-    if (next >= 0 && next <= maximum) onChange(M.pad(next, width));
+    if (next >= 0 && next <= maximum) {
+      const willDisable = delta > 0 ? next >= maximum : next <= 0;
+      if (willDisable && buttonNode && document.activeElement === buttonNode && inputRef.current) {
+        inputRef.current.focus({ preventScroll: true });
+      }
+      onChange(M.pad(next, width));
+    }
   }
   return (
     <div className="wb-picker-field">
       <label htmlFor={id}>{label}</label>
       <div className="wb-picker-input">
         <input
+          ref={inputRef}
           id={id}
           className="wb-number-input"
           type="text"
@@ -62,7 +70,7 @@ function NumberField({ label, value, maximum, width = 2, onChange, initial }) {
               title={(delta > 0 ? '增加' : '减少') + label}
               disabled={value !== '' && (delta > 0 ? Number(value) >= maximum : Number(value) <= 0)}
               onMouseDown={(event) => event.preventDefault()}
-              onClick={() => increment(delta)}
+              onClick={(event) => increment(delta, event.currentTarget)}
             >
               <span className={'wb-picker-chevron' + (delta > 0 ? ' is-flipped' : '')}>
                 <Icon name="chevron-down" />
@@ -125,13 +133,13 @@ function DateGrid({ view, cursor, selected, props, root, onBrowse, onChoose }) {
       End: 6 - M.weekday(day),
     };
     let next;
-    if (Object.prototype.hasOwnProperty.call(offsets, event.key)) next = moveDay(day, offsets[event.key]);
+    if (Object.hasOwn(offsets, event.key)) next = moveDay(day, offsets[event.key]);
     else if (['PageUp', 'PageDown'].includes(event.key))
       next = M.moveMonth(day, (event.key === 'PageUp' ? -1 : 1) * (event.shiftKey ? 12 : 1));
     else if (['Enter', ' '].includes(event.key)) {
       event.preventDefault();
       event.stopPropagation();
-      onChoose(day);
+      onChoose(day, true);
       return;
     } else return;
     event.preventDefault();
@@ -179,7 +187,7 @@ function DateGrid({ view, cursor, selected, props, root, onBrowse, onChoose }) {
                 }}
                 onKeyDown={(event) => keydown(event, day)}
                 onClick={() => {
-                  if (allowed) onChoose(day);
+                  if (allowed) onChoose(day, true);
                 }}
               >
                 {Number(day.slice(8))}
@@ -212,7 +220,7 @@ function MonthGrid({ view, cursor, selected, props, root, onBrowse, onChoose, br
         PageUp: -12,
         PageDown: 12,
       };
-    if (Object.prototype.hasOwnProperty.call(offsets, event.key)) {
+    if (Object.hasOwn(offsets, event.key)) {
       const boundary =
         (event.key === 'PageUp' && key.startsWith('0001-')) || (event.key === 'PageDown' && key.startsWith('9999-'));
       event.preventDefault();
@@ -265,12 +273,14 @@ function MonthGrid({ view, cursor, selected, props, root, onBrowse, onChoose, br
   );
 }
 
-function DatePickerBody(props) {
+function WorkbenchDatePicker(props) {
   const { Icon } = ResourceControls;
   const { type, value: rawValue = '', onCommit, onClose, label } = props;
   const value = type === 'factory-local' ? rawValue.trim().replace(' ', 'T') : rawValue;
   const [initial] = React.useState(() => M.seed(props)),
     units = M.precision(props),
+    pickerRef = React.useRef(null),
+    lastFocused = React.useRef(null),
     root = React.useRef(null),
     focus = React.useRef(false);
   const [view, setView] = React.useState(initial),
@@ -296,8 +306,29 @@ function DatePickerBody(props) {
     if (!focus.current || !root.current) return;
     focus.current = false;
     const cell = root.current.querySelector('[data-date="' + (showMonths ? cursor.slice(0, 7) : cursor) + '"]');
-    if (cell) cell.focus();
+    if (cell) {
+      lastFocused.current = cell;
+      cell.focus({ preventScroll: true });
+    }
   }, [cursor, view, showMonths]);
+  React.useLayoutEffect(() => {
+    const container = pickerRef.current;
+    const previous = lastFocused.current;
+    if (!container || !container.isConnected || !previous) return;
+    const lost = !previous.isConnected || previous.disabled || !container.contains(previous);
+    const dropped =
+      !document.activeElement || document.activeElement === document.body || document.activeElement === previous;
+    if (!lost || !dropped) return;
+    const cell =
+      root.current && root.current.querySelector('[data-date="' + (showMonths ? cursor.slice(0, 7) : cursor) + '"]');
+    const target =
+      (cell && !cell.disabled && cell.getClientRects().length ? cell : null) ||
+      ResourceControls.focusableItems(container)[0];
+    if (target) {
+      lastFocused.current = target;
+      target.focus({ preventScroll: true });
+    }
+  }, [view, cursor, showMonths, time, yearError]);
   function browse(next, shouldFocus, keepView) {
     focus.current = shouldFocus;
     setCursor(next);
@@ -309,7 +340,7 @@ function DatePickerBody(props) {
   }
   const yearApplied =
     !hasDate || (/^\d{1,4}$/.test(year) && Number(year) >= 1 && M.pad(Number(year), 4) === view.slice(0, 4));
-  function choose(next) {
+  function choose(next, fromGrid = false) {
     if (!yearApplied) {
       applyYear();
       return;
@@ -320,7 +351,7 @@ function DatePickerBody(props) {
     setEdited(true);
     setSelected(next);
     if (type !== 'month') setPickerView('days');
-    if (dateTime) browse(next, false);
+    if (dateTime) browse(next, fromGrid);
     else onCommit(validated.value);
   }
   function chooseMonth(key) {
@@ -393,9 +424,13 @@ function DatePickerBody(props) {
     }[type];
   return (
     <div
+      ref={pickerRef}
       className="wb-date-picker"
       data-picker-type={type}
       data-picker-view={pickerView}
+      onFocusCapture={(event) => {
+        lastFocused.current = event.target;
+      }}
       onKeyDown={(event) => {
         if (event.key === 'Enter' && event.target.tagName === 'INPUT' && event.target.closest('.wb-picker-fields')) {
           event.preventDefault();
@@ -526,15 +561,6 @@ function DatePickerBody(props) {
         )}
       </div>
     </div>
-  );
-}
-
-function WorkbenchDatePicker(props) {
-  return (
-    <DatePickerBody
-      key={JSON.stringify([props.type, props.value, props.valueAttribute, props.min, props.max, props.step])}
-      {...props}
-    />
   );
 }
 

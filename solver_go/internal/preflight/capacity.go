@@ -230,13 +230,11 @@ func (s *supply) met() bool {
 	return !slices.ContainsFunc(s.buckets, func(b supplyBucket) bool { return b.active && b.cum.Less(b.need) })
 }
 
-// capacity 是有界名义产能概览：固定完工与固定后道取第 4 步的结论（有固定完工的是固定行），没有固定放行。需求只计健康可扩窗链
-// 的自制占槽工时；有需求时供给按日历逐日累计到排产止日，缺产能时再逐日延伸找推荐止日；没有需求时供给记 0、产能不缺、没有瓶颈，
-// 只看串行与齐套。
-func (f *frame) capacity(env *model.PreflightEnv, states []rowState, fixed fixedEnds, resp *wire.PreflightResponse) {
-	res := f.runChain(env, chainInput{states: states, fixedFinish: fixed.finish, fixedSucc: fixed.successor}, false)
+// capacity 是有界名义产能概览：直接消费整帧单次链路推进结果 res。需求只计健康可扩窗链的自制占槽工时；有需求时供给按日历
+// 逐日累计到排产止日，缺产能时再逐日延伸找推荐止日；没有需求时供给记 0、产能不缺、没有瓶颈，只看串行与齐套。
+func (f *frame) capacity(env *model.PreflightEnv, res chainResult, resp *wire.PreflightResponse) {
 	startDay, endDay := calendar.DayOf(f.startUs), calendar.DayOf(f.endExclUs)-1
-	maxDay := startDay + probeDays - 1
+	maxDay := calendar.SearchEndDay(f.startUs)
 	var latest day
 	var global demand
 	var types []typeDemand

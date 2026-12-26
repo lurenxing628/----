@@ -2,30 +2,16 @@
 
 from core.models.content import read_stored_json
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.models.workbench_dashboard import MAX_ROWS, bounded
 from core.shared.pagination import page_count
 
 
-def mapped_anchors(loaded, refs):
-    """loaded 是读快照里按候选来源读出的映射；这次真正评估到的来源必须每条都有映射。"""
-    result = {ref: loaded[ref] for ref in refs if ref in loaded}
-    if set(result) != set(refs):
-        raise WorkbenchCommandRejected("identity_missing", "值班台条目关联缺失，请联系维护人员核对。")
-    return result
-
-
 def read_stored(repo):
-    """Decode every stored handling state."""
-    result, identities, count = {}, {}, 0
-    for row in repo.stored_rows(MAX_ROWS):
-        count += 1
-        bounded(range(count), MAX_ROWS)
-        identity = row.pop("_identity")
+    """Decode every stored handling state's lightweight fields (full origin_json is loaded per page on demand)."""
+    result = {}
+    for row in repo.stored_rows():
         row["handling"] = read_stored_json(row.pop("handling_json"), dict)
-        row["origin"] = read_stored_json(row.pop("origin_json"), dict)
         result[row["item_ref"]] = row
-        identities[row["item_ref"]] = identity
-    return result, identities
+    return result
 
 
 def read_history(repo, item_ref, number, size, *, total):

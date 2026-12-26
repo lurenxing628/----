@@ -41,7 +41,6 @@ from core.services.workbench.facts.run_input_rows import (
     SchedulingPreset,
     admitted_classification,
     batch_model,
-    batch_ready_date,
     classify_rows,
     operation_model,
     preflight_classification,
@@ -176,7 +175,6 @@ def prepare_business_input(
     admitted_dispositions: Any = _CLASSIFY_CURRENT,
     include_outside_occupancies: bool = True,
     admitted_official_scope: Optional[OfficialScopeResult] = None,
-    ready_date_invalid_by_batch: Optional[Mapping[str, bool]] = None,
     readiness_end_for: Optional[Callable[[str], str]] = None,
 ) -> PreparedBusinessInput:
     """Read-only business preparation. Caller supplies selected + last-official execution scope.
@@ -186,27 +184,20 @@ def prepare_business_input(
     and hold window are read from it, never parsed again. ``selection`` is its selected batches, their operations and
     piece scope in ``facts``' snapshot: the same request's preflight hands over its own (``PreparedPreflight.selection``),
     other callers take ``select_scope``. ``preflight`` is the same request's preflight for ``run_input`` (run
-    admission): its task rows and batch ready-date verdicts are reused, with its official scope.
+    admission): its task rows are reused, with its official scope.
     ``admitted_official_scope`` is the official scope its caller already judged for this input (candidate adoption on
     the execution projections its freshness proof admitted, trial adoption at its source run's start); without either,
     closeout is judged here at this input's own start date.
     ``baseline_version`` is the newest official version its caller already read (the preflight's point query, an
     adoption's live official plan, a computing run's archive: ``official_version``), None when none was adopted.
-    ``ready_date_invalid_by_batch`` lets a caller that already judged its batches' ready dates (trial adoption) reuse
-    that verdict, by batch id, without parsing them again.
     ``readiness_end_for`` is a trial adoption's day each operation's readiness is judged by, by operation ref
     (``trial.materials.trial_readiness_end``); a run without it classifies by its own settings.
     ``include_outside_occupancies`` skips loading historical occupancies (outside actuals, paused history segments and
     unproven resources) when trial adoption already validated occupancies through ``TrialValidator.evaluate``.
     """
     settings, dates = run_input.settings, run_input.dates
-    if preflight is None:
-        preflight_rows, ready_date_invalid = None, ready_date_invalid_by_batch
-    else:
-        preflight_rows, ready_date_invalid = preflight.evaluation_rows, preflight.ready_date_invalid_by_batch
-    batches, operations, base_config, cfg = _prepare_scope_and_config(
-        facts, settings, selection, config_snapshot, ready_date_invalid_by_batch=ready_date_invalid
-    )
+    preflight_rows = None if preflight is None else preflight.evaluation_rows
+    batches, operations, base_config, cfg = _prepare_scope_and_config(facts, settings, selection, config_snapshot)
     prev_version = baseline_version or 0
     projections = execution_projections.by_ref
     chassis = facts.active_chassis_scope(prev_version)
@@ -252,29 +243,27 @@ def prepare_business_input(
         else frozenset()
     )
     allow_all_seeded = bool(chassis.batch_ids) and readiness_end_for is None
-    guard, cycles, ext_groups, dispositions, scope, guarded_ids, external_contexts, seeds = (
-        _prepare_execution_and_seeds(
-            facts=facts,
-            settings=settings,
-            hold_spec=run_input.hold_spec,
-            selection=selection,
-            batches=batches,
-            operations=operations,
-            execution_projections=execution_projections,
-            prev_version=prev_version,
-            active_official=active_official,
-            closed_out_op_ids=closed_out_op_ids,
-            pinned_batch_ids=pinned_batch_ids,
-            allow_all_seeded=allow_all_seeded,
-            start=dates.start,
-            evaluated_at=evaluated_at,
-            include_outside_occupancies=include_outside_occupancies,
-            base_config=base_config,
-            held=held,
-            preflight_rows=preflight_rows,
-            admitted_dispositions=admitted_dispositions,
-            readiness_end_for=readiness_end_for,
-        )
+    guard, cycles, topology, dispositions, scope, guarded_ids, external_contexts, seeds = _prepare_execution_and_seeds(
+        facts=facts,
+        settings=settings,
+        hold_spec=run_input.hold_spec,
+        selection=selection,
+        batches=batches,
+        operations=operations,
+        execution_projections=execution_projections,
+        prev_version=prev_version,
+        active_official=active_official,
+        closed_out_op_ids=closed_out_op_ids,
+        pinned_batch_ids=pinned_batch_ids,
+        allow_all_seeded=allow_all_seeded,
+        start=dates.start,
+        evaluated_at=evaluated_at,
+        include_outside_occupancies=include_outside_occupancies,
+        base_config=base_config,
+        held=held,
+        preflight_rows=preflight_rows,
+        admitted_dispositions=admitted_dispositions,
+        readiness_end_for=readiness_end_for,
     )
     mutable, presets, missing_internal_resources = scope
     return PreparedBusinessInput(
@@ -293,7 +282,7 @@ def prepare_business_input(
         seeds=seeds,
         piece_scope=selection.piece_scope,
         dispositions=dispositions,
-        topology=build_retention_topology(dispositions, groups=ext_groups),
+        topology=topology,
         baseline_version=prev_version,
         closed_out_batch_ids=closed_out,
         closed_out_op_ids=closed_out_op_ids,
@@ -310,20 +299,8 @@ def _prepare_scope_and_config(
     settings: Mapping[str, Any],
     selection: SelectedScope,
     config_snapshot: Optional[ScheduleConfigSnapshot],
-    *,
-    ready_date_invalid_by_batch: Optional[Mapping[str, bool]],
 ):
-    batches = {
-        row["batch_id"]: batch_model(
-            row,
-            ready_date_invalid=(
-                batch_ready_date(row)[1]
-                if ready_date_invalid_by_batch is None
-                else ready_date_invalid_by_batch[row["batch_id"]]
-            ),
-        )
-        for row in selection.raw_batches
-    }
+    batches = {row["batch_id"]: batch_model(row) for row in selection.raw_batches}
     operations = [operation_model(row) for row in selection.operations]
     base_config = facts.configuration() if config_snapshot is None else config_snapshot
     cfg = candidate_config(settings, snapshot=base_config)
@@ -355,7 +332,7 @@ def _prepare_execution_and_seeds(
 ) -> Tuple[
     ExecutionGuardState,
     Mapping[int, Dict[str, Any]],
-    Mapping[int, Any],
+    RetentionTopology,
     List[Dict[str, Any]],
     Tuple[List[BatchOperation], Dict[int, SchedulingPreset], Dict[int, Tuple[str, ...]]],
     Set[int],
@@ -428,6 +405,7 @@ def _prepare_execution_and_seeds(
         presets[op.id] = SchedulingPreset(op.machine_id, op.operator_id)
     reschedulable = mutable + guarded
     external_contexts = verified_external_contexts(facts.checks(), batches, reschedulable)
+    topology = build_retention_topology(dispositions, groups=ext_groups)
     seeds = prepare_seed_preparation(
         operations=operations,
         reschedulable_ops=reschedulable,
@@ -437,10 +415,10 @@ def _prepare_execution_and_seeds(
         execution_seeds=execution_seeds,
         execution_facts=execution_guard.execution_facts,
         actual_group_intervals=actual_group_intervals,
-        piece_scope=piece_scope,
+        topology=topology,
         retained=retained,
     )
-    return execution_guard, cycles, ext_groups, dispositions, scope, guarded_ids, external_contexts, seeds
+    return execution_guard, cycles, topology, dispositions, scope, guarded_ids, external_contexts, seeds
 
 
 def _resolve_dispositions(

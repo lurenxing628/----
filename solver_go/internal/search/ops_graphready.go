@@ -96,10 +96,16 @@ var (
 // hybridWeights 是 graph_due_hybrid 的图加分权重 ×2（critical_path 1、successor_count 0.5、downstream_work_hours 0.5）。
 var hybridWeights = [4]int64{2, 1, 1, 0}
 
+// v2Formula 是 v2 排序公式及其扰动档声明（显式标明 micro，不靠在数组里的下标位置约定）。
+type v2Formula struct {
+	terms []term
+	micro bool
+}
+
 // v2Ordering 是 v2 的十个排序公式。
-var v2Ordering = [...][]term{
-	formulaMicro, formulaEdd, formulaSpt, formulaMinSlack, formulaCr, formulaAtcLike, formulaSaveability, formulaSacrifice,
-	formulaHybrid, formulaGated,
+var v2Ordering = [...]v2Formula{
+	{terms: formulaMicro, micro: true}, {terms: formulaEdd}, {terms: formulaSpt}, {terms: formulaMinSlack}, {terms: formulaCr},
+	{terms: formulaAtcLike}, {terms: formulaSaveability}, {terms: formulaSacrifice}, {terms: formulaHybrid}, {terms: formulaGated},
 }
 
 // profileSpecs 是全局档案表，下标即协议的 ProfileIdx：
@@ -118,8 +124,8 @@ var profileSpecs = func() []profileSpec {
 		{v1: true, w: [4]int64{1, 4, 4, 1}}, {v1: true, w: [4]int64{1, 2, 4, 4}}, {v1: true},
 	}
 	for _, b := range [...]basis{basisBatch, basisSuccessor} {
-		for k, f := range v2Ordering {
-			out = append(out, profileSpec{terms: f, basis: b, micro: k == 0})
+		for _, f := range v2Ordering {
+			out = append(out, profileSpec{terms: f.terms, basis: b, micro: f.micro})
 		}
 	}
 	for _, f := range [...][]term{formulaWeightSpt, formulaWeightAtc, formulaTypeGroup, formulaTypeAntiGr} {

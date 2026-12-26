@@ -6,14 +6,15 @@ from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_process_file import file_columns
 from core.services.workbench.facts.table_cells import text_cell
 
+from .file_hours_values import effective_op_type_name
 from .file_writer import encode_export_row
 
 
-def count_process_export_rows(kind, parts, facts, file_format):
+def count_process_export_rows(kind, parts, facts, file_format, *, op_type_names):
     """Preflight the same cell encoding as download, without building a workbook."""
     columns = file_columns(kind)
     count = 0
-    for count, row in enumerate(process_export_rows(kind, parts, facts), 1):
+    for count, row in enumerate(process_export_rows(kind, parts, facts, op_type_names=op_type_names), 1):
         encode_export_row(columns, row, count + 1, file_format)
     return count
 
@@ -49,7 +50,7 @@ def select_export_parts(scope, selection, refs, request):
     return [parts[ref] for ref in refs], facts
 
 
-def process_export_rows(kind, parts, facts):
+def process_export_rows(kind, parts, facts, *, op_type_names):
     grouped = {}
     for row in facts.operations:
         if row["status"] == "active":
@@ -69,7 +70,7 @@ def process_export_rows(kind, parts, facts):
     for part in parts:
         written_groups = set()
         for row in sorted(grouped.get(part["part_no"], []), key=lambda row: row["seq"]):
-            exported = _hours_export_row(part["part_no"], row, groups)
+            exported = _hours_export_row(part["part_no"], row, groups, op_type_names)
             if row["ext_group_id"] in written_groups:
                 del exported["group_total_days"]
             elif exported["group_total_days"] is not None:
@@ -82,13 +83,13 @@ def _shown(convert, us):
     return None if us is None else convert(us)
 
 
-def _hours_export_row(part_no, row, groups):
+def _hours_export_row(part_no, row, groups, op_type_names):
     """One operation's hours row, in hours and days like the import reads them back."""
     internal = row["source"] == "internal"
     exported = {
         "business_code": part_no,
         "sequence": row["seq"],
-        "op_type_name": row["op_type_name"],
+        "op_type_name": effective_op_type_name(row, op_type_names),
         "source": row["source"],
         "setup_hours": _shown(us_to_hours, row["setup_us"]) if internal else None,
         "unit_hours": _shown(us_to_hours, row["unit_us"]) if internal else None,

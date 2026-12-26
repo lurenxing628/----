@@ -21,7 +21,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
-from typing import Any, Dict, List, Tuple
+from typing import Callable, TypeVar
 
 from flask import g, has_request_context
 
@@ -36,7 +36,7 @@ from core.models.workbench_system import TERMINAL_STATES, MaintenanceAdmissionRe
 from core.services.scheduler.schedule_lock import RUN_SCHEDULE_LOCK
 from core.services.workbench.facts.system_journal import (
     JOURNAL_UNREADABLE_READ,
-    MaintenanceReadiness,
+    JournalReadError,
     SystemMaintenanceJournal,
 )
 from core.services.workbench.system.files import (
@@ -60,7 +60,9 @@ from .workbench_request_lifecycle import (
 from .workbench_request_lifecycle_state import current_frame
 from .workbench_run_runtime import WorkbenchRunRuntime
 from .workbench_run_runtime_lock import RunRuntimeLockProof, RunRuntimeOwnershipError
-from .workbench_system_restore_status import RestoreStatusTransport, install_restore_status_transport
+from .workbench_system_restore_status import install_restore_status_transport
+
+_T = TypeVar("_T")
 
 
 class WorkbenchSystemRestoreHost(SystemRestoreHost):
@@ -123,7 +125,7 @@ class WorkbenchSystemRestoreHost(SystemRestoreHost):
                 status = self._static_status_locked()
                 raw = journal.read_job_bytes(job_ref)
             row = journal.parse_job_bytes(job_ref, raw)
-        except (OSError, RuntimeError):
+        except JournalReadError:
             self.stop_unconfirmed()
             raise
         return status, row, journal
@@ -146,10 +148,9 @@ class WorkbenchSystemRestoreHost(SystemRestoreHost):
             return False
         return not has_active_maintenance_lock(self.db_path)
 
-    def capture_maintenance_records(self) -> Tuple[List[Dict[str, Any]], MaintenanceReadiness]:
-        """Historical UI reads are explicit; unreadable/pending evidence closes its owner.
-
-        Returns the listed records and their readiness; an unfinished record has already been rejected."""
+    def capture_maintenance_records(self, read: Callable[[SystemMaintenanceJournal], _T]) -> _T:
+        """Run a complete maintenance-journal read inside the host capture slot; unread/pending evidence closes its
+        owner. Callers must consume any scan inside ``read`` before the slot releases."""
         self.verify()
         with self._journal_gate:
             with self._lock:
@@ -162,14 +163,11 @@ class WorkbenchSystemRestoreHost(SystemRestoreHost):
             self._active_captures += 1
         try:
             journal = SystemMaintenanceJournal(self.journal_dir, self.db_path)
-            records = journal.collection()
-            readiness = journal.readiness_of(records)
-            readiness.assert_ready()
-        except WorkbenchCommandRejected as exc:
-            if exc.code != "maintenance_record_capacity":
-                self._stop_unconfirmed(job_ref=None)
+            return read(journal)
+        except MaintenanceAdmissionRejected:
+            self._stop_unconfirmed(job_ref=None)
             raise
-        except (OSError, RuntimeError) as exc:
+        except JournalReadError as exc:
             self._stop_unconfirmed(job_ref=None)
             raise WorkbenchCommandRejected("maintenance_unconfirmed", JOURNAL_UNREADABLE_READ, 503) from exc
         finally:
@@ -177,7 +175,6 @@ class WorkbenchSystemRestoreHost(SystemRestoreHost):
                 self._active_captures -= 1
                 if self._active_captures == 0:
                     self._journal_gate.notify_all()
-        return records, readiness
 
     def stop_unconfirmed(self) -> None:
         """A runtime route could not read the maintenance journal: close admission as unconfirmed evidence does in
@@ -201,7 +198,7 @@ class WorkbenchSystemRestoreHost(SystemRestoreHost):
                     raise WorkbenchCommandRejected(
                         "maintenance_active", "本软件已停止维护，请先查询原操作结果并重启。", 503
                     )
-            with maintenance_window(self.db_path, logger=self.app.logger, action="automatic_maintenance"):
+            with maintenance_window(self.db_path):
                 try:
                     SystemMaintenanceJournal(self.journal_dir, self.db_path).admission()
                 except WorkbenchCommandRejected:
@@ -386,6 +383,7 @@ class WorkbenchSystemRestoreHost(SystemRestoreHost):
             with self._lock:
                 replace_record()
                 self._state, self._job_ref = "draining", updated["job_ref"]
+                self.runtime.close_claim_admission()
 
         with self._write_journal_gate():
             try:
@@ -492,45 +490,3 @@ def install_workbench_system_restore_host(app, *, runtime):
     install_restore_status_transport(app, controller)
     app.extensions[RESTORE_HOST_EXTENSION] = controller
     return controller
-
-
-def _cold_recovery_status(job_ref):
-    return {
-        "state": "recovery_required",
-        "restart_required": True,
-        "automatic_resume": False,
-        "operations_available": False,
-        "result_source": "external_maintenance_journal",
-        "references": "unconfirmed_do_not_use",
-        "job_ref": job_ref,
-    }
-
-
-def make_workbench_system_restore_recovery_app(database_path, journal_dir, logger, *, job_ref):
-    """Optional pre-factory WSGI host for pending/corrupt records; no DB access.
-
-    The launcher calls this instead of normal factory/worker initialization when
-    the startup journal check raises. It retains its original launcher lock.
-    Never remove a record or resume ordinary operation from this application.
-    """
-
-    def journal_factory():
-        return SystemMaintenanceJournal(journal_dir, database_path)
-
-    fixed_status = _cold_recovery_status(job_ref)
-
-    def status():
-        return fixed_status
-
-    def observe_job(reference):
-        journal = journal_factory()
-        return fixed_status, journal.lookup_job(reference), journal
-
-    return RestoreStatusTransport(
-        None,
-        journal_factory,
-        status,
-        status,
-        observe_job,
-        logger,
-    )

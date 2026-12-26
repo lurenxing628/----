@@ -23,11 +23,19 @@ func (c Calendar) ValidSubject(kind wire.CalSubjectKind, idx uint32) bool {
 	return false
 }
 
+// Horizon 返回日历可查询自然日 FirstDay+1..LastDay 对应的微秒半开区间 [lo, hi)；日历未读或没有可查自然日时 lo >= hi。
+func (c Calendar) Horizon() (lo, hi int64) {
+	if c.unread {
+		return 0, 0
+	}
+	return dayStart(c.firstDay + 1), dayStart(c.lastDay + 1)
+}
+
 // Covers 判断窗口 [startUs, endExclUs)（调用方已保证 startUs <= endExclUs）落在可查询自然日 FirstDay+1..LastDay 内；
 // 点窗口不能落在视界末日之后的零点。
 func (c Calendar) Covers(startUs, endExclUs int64) bool {
-	limit := dayStart(c.lastDay + 1)
-	return dayStart(c.firstDay+1) <= startUs && startUs < limit && endExclUs <= limit
+	lo, hi := c.Horizon()
+	return lo <= startUs && startUs < hi && endExclUs <= hi
 }
 
 // State 是主体的资源状态；全局主体恒在场。
@@ -140,7 +148,7 @@ func (p Projection) KnownMeets(lo, hi int64) bool {
 
 // Project 把窗口 [startUs, endExclUs)（已经 Covers 核对，或日历未读）切成自然日逐日投影。主体不在场（日历未读或资源缺失）时
 // 全部日未知、没有班段与覆盖。在场时班段裁到当日，机台再扣停机并集，停用资源保留停机、班段为空；已知日整段并入可证覆盖，
-// Invalid 日只并入前一日跨入的尾段（门控之前）；六项容量只在已知日给出，DowntimeAvailableUs 是停机扣掉的可用量。
+// Invalid 日只并入前一日跨入的尾段（门控之前）；六项容量只在已知日给出。
 // 班段与停机各在窗口起点二分一次定位游标，此后随自然日单调推进（跨午夜的段留给次日）；点窗口的零长日恒已知、没有班段与停机，
 // 不展开主体的桶。
 func (c Calendar) Project(s Subject, startUs, endExclUs int64) Projection {
@@ -167,11 +175,8 @@ func (c Calendar) Project(s Subject, startUs, endExclUs int64) Projection {
 			base, pi = clipDay(pieces, pi, lo, hi)
 			dts, di = clipDay(downtimes, di, lo, hi)
 			remaining := base
-			var kept Capacity
 			if len(dts) != 0 {
 				remaining = subtract(base, dts)
-				kept = capacityOf(remaining)
-				nd.DowntimeAvailableUs = capacityOf(base).AvailableUs - kept.AvailableUs
 			}
 			nd.Known = lo == hi || !b.invalidAt(day-c.firstDay)
 			if nd.Known {
@@ -188,10 +193,7 @@ func (c Calendar) Project(s Subject, startUs, endExclUs int64) Projection {
 				nd.PieceCount = uint32(len(remaining))
 				p.Pieces = append(p.Pieces, remaining...)
 				if nd.Known {
-					if len(dts) == 0 {
-						kept = capacityOf(base)
-					}
-					nd.Capacity = kept
+					nd.Capacity = capacityOf(remaining)
 				}
 			}
 		}

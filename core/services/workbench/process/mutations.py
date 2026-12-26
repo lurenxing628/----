@@ -68,11 +68,9 @@ class PreparedProcessChange:
 
 
 def _newly_outsourced(old, source, type_key):
-    """A source change that makes an ungrouped operation outsourced afresh, so the default segments apply to it."""
-    return (
-        source == "external"
-        and old["ext_group_id"] is None
-        and (old["source"] != "external" or old["op_type_id"] != type_key or old["supplier_id"] is None)
+    """A source change that makes an operation outsourced afresh, so the default segments apply to it."""
+    return source == "external" and (
+        old["source"] != "external" or old["op_type_id"] != type_key or old["supplier_id"] is None
     )
 
 

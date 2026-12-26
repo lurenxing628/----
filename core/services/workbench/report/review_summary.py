@@ -5,9 +5,16 @@ from __future__ import annotations
 import math
 from collections import Counter
 from datetime import datetime
-from statistics import median
+from fractions import Fraction
+from typing import Sequence
 
 from core.models.hours import public_hours, sum_hours
+from core.services.workbench.facts.execution_values import (
+    DAY_US,
+    HOUR_US,
+    LATE_TOLERANCE_US,
+    rounded_minutes,
+)
 
 
 def hour_fields(records):
@@ -20,11 +27,21 @@ def hour_fields(records):
     }
 
 
-def _completion_summary(operations):
-    due = [row for row in operations if row["due"]]
-    complete = [row for row in due if row["complete"]]
+def _exact_median_us(sorted_values: Sequence[int]) -> Fraction:
+    n = len(sorted_values)
+    mid = n // 2
+    if n % 2 == 1:
+        return Fraction(sorted_values[mid], 1)
+    return Fraction(sorted_values[mid - 1] + sorted_values[mid], 2)
+
+
+def _completion_summary(entries):
+    due = [entry for entry in entries if entry.operation["due"]]
+    complete = [entry for entry in due if entry.operation["complete"]]
     on_time = [
-        row for row in complete if row["finish_deviation_minutes"] is not None and row["finish_deviation_minutes"] <= 10
+        entry
+        for entry in complete
+        if entry.finish_deviation_us is not None and entry.finish_deviation_us <= LATE_TOLERANCE_US
     ]
     return {
         "due": len(due),
@@ -35,13 +52,13 @@ def _completion_summary(operations):
     }
 
 
-def _deviation_summary(operations):
-    deviations = sorted(
-        row["finish_deviation_minutes"] for row in operations if row["finish_deviation_minutes"] is not None
-    )
+def _deviation_summary(entries):
+    deviations = sorted(entry.finish_deviation_us for entry in entries if entry.finish_deviation_us is not None)
     return {
-        "median_finish_minutes": median(deviations) if deviations else None,
-        "p90_finish_minutes": deviations[max(0, math.ceil(len(deviations) * 0.9) - 1)] if deviations else None,
+        "median_finish_minutes": rounded_minutes(_exact_median_us(deviations)) if deviations else None,
+        "p90_finish_minutes": (
+            rounded_minutes(deviations[math.ceil(len(deviations) * 0.9) - 1]) if deviations else None
+        ),
         "finish_sample": len(deviations),
         "tolerance_minutes": 10,
     }
@@ -58,39 +75,41 @@ INSIGHT_FIELDS = (
 )
 
 
-def _operation_hours(operations, reports):
-    hour_operations = {row["operation_ref"] for row in operations if row["processing_hours_applicable"]}
+def _operation_hours(entries, reports):
+    hour_operations = {
+        entry.operation["operation_ref"] for entry in entries if entry.operation["processing_hours_applicable"]
+    }
     return {
-        "processing_hours_applicable": None if not operations else bool(hour_operations),
+        "processing_hours_applicable": None if not entries else bool(hour_operations),
         **hour_fields(report for report in reports if report.operation_ref in hour_operations),
     }
 
 
-def summary(operations, reports):
-    """``reports`` 是这些工序的全部有效报工（紧凑报工记录序列）：逐次报工数按它数，
-    工时合计（未知工时、已知小计）只按其中适用有效工时的工序报工算（外协不计有效工时，``processing_hours_apply``）。
-    资源分组行排除外协、可见页只是一段，都不能代替它。"""
+def summary(entries, reports):
+    """``entries`` 是筛中的 ``ScopedOperation`` 序列，``reports`` 是这些工序的全部有效报工（紧凑报工记录序列）：
+    逐次报工数按它数，工时合计（未知工时、已知小计）只按其中适用有效工时的工序报工算（外协不计有效工时，
+    ``processing_hours_apply``）；到期按时率、中位数与 P90 全部基于原始微秒差计算后再舍入。"""
     return {
-        "operations": len(operations),
+        "operations": len(entries),
         "production_reports": len(reports),
-        **_completion_summary(operations),
-        **_deviation_summary(operations),
-        "unclosed_due": sum(row["unclosed"] for row in operations),
-        "late_open": sum(row["late_open"] for row in operations),
-        "finish_late": sum(row["finish_late"] for row in operations),
-        "unreported": sum(row["execution_state"] == "unreported" for row in operations),
-        "reported_operations": sum(row["production_report_count"] > 0 for row in operations),
-        **_operation_hours(operations, reports),
+        **_completion_summary(entries),
+        **_deviation_summary(entries),
+        "unclosed_due": sum(entry.operation["unclosed"] for entry in entries),
+        "late_open": sum(entry.operation["late_open"] for entry in entries),
+        "finish_late": sum(entry.operation["finish_late"] for entry in entries),
+        "unreported": sum(entry.operation["execution_state"] == "unreported" for entry in entries),
+        "reported_operations": sum(entry.operation["production_report_count"] > 0 for entry in entries),
+        **_operation_hours(entries, reports),
     }
 
 
-def insights(operations, reports):
+def insights(entries, reports):
     """图表「记录要点」卡片的整道工序 cohort 摘要（与趋势/偏差图及点击钻取工序明细同源）。"""
     return {
-        "finish_late": sum(row["finish_late"] for row in operations),
-        "unclosed_due": sum(row["unclosed"] for row in operations),
+        "finish_late": sum(entry.operation["finish_late"] for entry in entries),
+        "unclosed_due": sum(entry.operation["unclosed"] for entry in entries),
         "production_reports": len(reports),
-        **_operation_hours(operations, reports),
+        **_operation_hours(entries, reports),
     }
 
 
@@ -99,10 +118,12 @@ def insights_from_summary(summary_data):
     return {field: summary_data[field] for field in INSIGHT_FIELDS}
 
 
-def _trend(operations, as_of: datetime):
+def _trend(entries, as_of: datetime):
     cutoff_day = as_of.date().isoformat()
-    planned = Counter(row["planned_end"][:10] for row in operations if row["planned_end"])
-    actual = Counter(row["confirmed_finish"][:10] for row in operations if row["confirmed_finish"])
+    planned = Counter(entry.operation["planned_end"][:10] for entry in entries if entry.operation["planned_end"])
+    actual = Counter(
+        entry.operation["confirmed_finish"][:10] for entry in entries if entry.operation["confirmed_finish"]
+    )
     planned_count, actual_count, result = 0, 0, []
     for day in sorted(set(planned) | set(actual)):
         planned_count += planned[day]
@@ -111,24 +132,28 @@ def _trend(operations, as_of: datetime):
     return result
 
 
-def charts(operations, as_of: datetime, chart_insights):
-    completed = [row for row in operations if row["finish_deviation_minutes"] is not None]
+def charts(entries, as_of: datetime, chart_insights):
+    completed = [entry.finish_deviation_us for entry in entries if entry.finish_deviation_us is not None]
     finish = [
-        {"label": label, "count": sum(test(row["finish_deviation_minutes"]) for row in completed)}
+        {"label": label, "count": sum(test(value) for value in completed)}
         for label, test in (
-            ("提前超过 10 分钟", lambda value: value < -10),
-            ("按时（偏差不超过 10 分钟）", lambda value: -10 <= value <= 10),
-            ("晚完工超过 10 分钟", lambda value: value > 10),
+            ("提前超过 10 分钟", lambda value: value < -LATE_TOLERANCE_US),
+            ("按时（偏差不超过 10 分钟）", lambda value: -LATE_TOLERANCE_US <= value <= LATE_TOLERANCE_US),
+            ("晚完工超过 10 分钟", lambda value: value > LATE_TOLERANCE_US),
         )
     ]
-    unclosed_elapsed = [row["elapsed_since_planned_minutes"] for row in operations if row["unclosed"]]
+    unclosed_elapsed = [
+        entry.elapsed_since_planned_us
+        for entry in entries
+        if entry.operation["unclosed"] and entry.elapsed_since_planned_us is not None
+    ]
     aging = [
         {"label": label, "count": sum(test(elapsed) for elapsed in unclosed_elapsed)}
         for label, test in (
-            ("到期 10 分钟内", lambda value: value <= 10),
-            ("超过 10 分钟到 1 小时", lambda value: 10 < value <= 60),
-            ("超过 1 小时到 1 天", lambda value: 60 < value <= 1440),
-            ("超过 1 天", lambda value: value > 1440),
+            ("到期 10 分钟内", lambda value: value <= LATE_TOLERANCE_US),
+            ("超过 10 分钟到 1 小时", lambda value: LATE_TOLERANCE_US < value <= HOUR_US),
+            ("超过 1 小时到 1 天", lambda value: HOUR_US < value <= DAY_US),
+            ("超过 1 天", lambda value: value > DAY_US),
         )
     ]
-    return {"finish": finish, "aging": aging, "trend": _trend(operations, as_of), "insights": chart_insights}
+    return {"finish": finish, "aging": aging, "trend": _trend(entries, as_of), "insights": chart_insights}

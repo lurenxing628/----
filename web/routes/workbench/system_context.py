@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from functools import wraps
 from types import MappingProxyType
-from typing import Any, Callable, Dict, Literal, Mapping, TypeVar
+from typing import Any, Callable, Mapping, TypeVar
 from uuid import uuid4
 
 from flask import current_app, request
@@ -15,11 +15,11 @@ from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_system import MaintenanceAdmissionRejected
 from core.services.workbench import messages
 from core.services.workbench.facts.system_journal import (
-    JOURNAL_UNREADABLE_ADMISSION,
     JOURNAL_UNREADABLE_READ,
+    JournalReadError,
     SystemMaintenanceJournal,
 )
-from web.api_responses import failure, maintenance_detection_failure, query_success
+from web.api_responses import failure, query_success
 from web.public_token_registry import issue_public_token, resolve_public_token
 from web.runtime_host import MAINTENANCE_ADMISSION_HEADER, MAINTENANCE_ADMISSION_REJECTED, restore_host
 
@@ -27,10 +27,6 @@ from .api_responses import rejection_failure
 from .read_context import fact_value, unbound_snapshot
 
 SCOPE = "workbench-system-maintenance-v1"
-_JOURNAL_UNREADABLE: Dict[str, str] = {
-    "read": JOURNAL_UNREADABLE_READ,  # lists, downloads and the token scope
-    "admission": JOURNAL_UNREADABLE_ADMISSION,  # new maintenance
-}
 _Read = TypeVar("_Read")
 
 
@@ -44,11 +40,8 @@ def system_endpoint(function):
             if isinstance(exc, MaintenanceAdmissionRejected):
                 response.headers[MAINTENANCE_ADMISSION_HEADER] = MAINTENANCE_ADMISSION_REJECTED
         except MaintenanceWindowError as exc:
-            if exc.code == "lock_state_unavailable":
-                response = maintenance_detection_failure(current_app.logger, exc)
-            else:
-                response = failure(exc.code, exc.message, 503)
-                response.headers[MAINTENANCE_ADMISSION_HEADER] = MAINTENANCE_ADMISSION_REJECTED
+            response = failure(exc.code, exc.message, 503)
+            response.headers[MAINTENANCE_ADMISSION_HEADER] = MAINTENANCE_ADMISSION_REJECTED
         except HTTPException as exc:
             response = failure(
                 "invalid_input", "提交的内容格式不正确，还没有保存。请刷新页面后重新填写。", exc.code or 400
@@ -119,21 +112,26 @@ def journal():
     )
 
 
-def read_journal(read: Callable[[], _Read], *, purpose: Literal["read", "admission"]) -> _Read:
+def read_journal(read: Callable[[], _Read]) -> _Read:
     """Runtime maintenance-record reads of the system maintenance routes (``web/routes/workbench/system_*.py``);
     their job refs were admitted before the read.
 
-    A record that cannot be opened (``OSError``) or is damaged (``RuntimeError``) is unconfirmed evidence: the restore
-    host stops as ``capture_maintenance_records`` stops it, and the 503 rejection, logged with its cause by the response
-    boundary, answers as ``purpose`` says (see ``_JOURNAL_UNREADABLE``).
+    Only ``JournalReadError`` (unreadable/damaged maintenance journal) or ``MaintenanceAdmissionRejected``
+    (unconfirmed/unfinished maintenance from an admission boundary) stops the restore host, matching
+    ``capture_maintenance_records``. Other storage/file/projection errors propagate to the regular error boundary.
     """
     try:
         return read()
-    except (OSError, RuntimeError) as exc:
+    except MaintenanceAdmissionRejected:
         host = restore_host(current_app)
         if host is not None:
             host.stop_unconfirmed()
-        raise WorkbenchCommandRejected("maintenance_unconfirmed", _JOURNAL_UNREADABLE[purpose], 503) from exc
+        raise
+    except JournalReadError as exc:
+        host = restore_host(current_app)
+        if host is not None:
+            host.stop_unconfirmed()
+        raise WorkbenchCommandRejected("maintenance_unconfirmed", JOURNAL_UNREADABLE_READ, 503) from exc
 
 
 def query_payload(data, as_of):

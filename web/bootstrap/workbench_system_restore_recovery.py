@@ -17,6 +17,7 @@ from web.runtime_host import (
 
 from .workbench_request_lifecycle import lookup_workbench_request_lifecycle
 from .workbench_run_runtime_lock import verify_runtime_lock_ownership
+from .workbench_system_restore_status import RestoreStatusTransport
 
 if TYPE_CHECKING:
     from .workbench_system_restore import WorkbenchSystemRestoreHost
@@ -71,14 +72,54 @@ def check_system_restore_startup(database_path: str, logger: Any) -> StartupRest
     return StartupRestoreCheck(database_path, directory, False, None)
 
 
+def _cold_recovery_status(job_ref):
+    return {
+        "state": "recovery_required",
+        "restart_required": True,
+        "automatic_resume": False,
+        "operations_available": False,
+        "result_source": "external_maintenance_journal",
+        "references": "unconfirmed_do_not_use",
+        "job_ref": job_ref,
+    }
+
+
+def make_workbench_system_restore_recovery_app(database_path, journal_dir, logger, *, job_ref):
+    """Optional pre-factory WSGI host for pending/corrupt records; no DB access.
+
+    The launcher calls this instead of normal factory/worker initialization when
+    the startup journal check raises. It retains its original launcher lock.
+    Never remove a record or resume ordinary operation from this application.
+    """
+
+    def journal_factory():
+        return SystemMaintenanceJournal(journal_dir, database_path)
+
+    fixed_status = _cold_recovery_status(job_ref)
+
+    def status():
+        return fixed_status
+
+    def observe_job(reference):
+        journal = journal_factory()
+        return fixed_status, journal.lookup_job(reference), journal
+
+    return RestoreStatusTransport(
+        None,
+        journal_factory,
+        status,
+        status,
+        observe_job,
+        logger,
+    )
+
+
 def make_cold_system_restore_recovery_host(
     config: Dict[str, Any],
     logger: Any,
     *,
     check: StartupRestoreCheck,
 ) -> ColdSystemRestoreRecoveryApp:
-    from .workbench_system_restore import make_workbench_system_restore_recovery_app
-
     host_config = {
         **config,
         "WORKBENCH_SYSTEM_JOURNAL_DIR": check.journal_dir,
@@ -105,8 +146,6 @@ def prepare_system_restore_startup(app, *, startup_check: StartupRestoreCheck) -
 
 
 def configure_system_restore_recovery(app, *, job_ref):
-    from .workbench_system_restore import make_workbench_system_restore_recovery_app
-
     app.config.update(
         WORKBENCH_RUN_JOBS_ENABLED=False,
         WORKBENCH_CANDIDATE_ADOPTION_ENABLED=False,

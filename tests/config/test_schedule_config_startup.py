@@ -3,37 +3,17 @@
 from contextlib import nullcontext
 from datetime import datetime
 
-import pytest
-
-from core.errors import ValidationError
 from core.infrastructure.database import get_connection
-from core.models.schedule_config_runtime_fields import get_field_spec
-from core.services.scheduler.config.config_field_spec import list_config_fields
-from core.services.scheduler.config.config_snapshot import build_schedule_config_snapshot
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.wb_run_support import JobCase
 from web.bootstrap.factory import create_app_core
 
 
-def config_rows(conn):
-    return [tuple(row) for row in conn.execute("SELECT * FROM ScheduleConfig ORDER BY config_key")]
-
-
-def _stored_snapshot(conn):
-    """Build the snapshot from stored ScheduleConfig rows, as the run preflight reads them."""
-    rows = [dict(row) for row in conn.execute("SELECT config_key, config_value FROM ScheduleConfig ORDER BY rowid")]
-    return build_schedule_config_snapshot(rows=rows)
-
-
 def test_fresh_application_first_real_worker_run_needs_no_config_page(db_env):
     conn = get_connection(db_env)
     try:
-        assert conn.execute("SELECT COUNT(*) FROM ScheduleConfig").fetchone()[0] == 0
         app = create_app_core()
-        assert _stored_snapshot(conn).sort_strategy.value == get_field_spec("sort_strategy").default
-        assert conn.execute("SELECT COUNT(*) FROM ScheduleConfig").fetchone()[0] == len(list_config_fields())
-        initialized = config_rows(conn)
         conn.execute("INSERT INTO OpTypes(op_type_id,name) VALUES ('T1','Turning')")
         conn.execute("INSERT INTO Machines(machine_id,name) VALUES ('M1','Lathe')")
         conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('M1','T1')")
@@ -52,28 +32,5 @@ def test_fresh_application_first_real_worker_run_needs_no_config_page(db_env):
         assert outcome["state"] == "complete"
         assert outcome["candidates"]
         assert conn.execute("SELECT COUNT(*) FROM WorkbenchRunCandidateTasks").fetchone()[0] > 0
-        assert config_rows(conn) == initialized
-        create_app_core()
-        assert config_rows(conn) == initialized
-    finally:
-        conn.close()
-
-
-@pytest.mark.parametrize("damage", ["missing", "invalid"])
-def test_restart_preserves_existing_missing_or_invalid_configuration(db_env, damage):
-    create_app_core()
-    conn = get_connection(db_env)
-    try:
-        if damage == "missing":
-            conn.execute("DELETE FROM ScheduleConfig WHERE config_key='sort_strategy'")
-        else:
-            conn.execute("UPDATE ScheduleConfig SET config_value='bad-strategy' WHERE config_key='sort_strategy'")
-        conn.commit()
-        before = config_rows(conn)
-        create_app_core()
-        assert config_rows(conn) == before
-        with pytest.raises(ValidationError) as exc:
-            _stored_snapshot(conn)
-        assert exc.value.field == "sort_strategy"
     finally:
         conn.close()

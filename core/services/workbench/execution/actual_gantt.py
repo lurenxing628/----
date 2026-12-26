@@ -3,8 +3,8 @@
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from math import fsum
-from typing import Dict, Iterator
+from fractions import Fraction
+from typing import Dict, Iterator, List
 
 from core.models.hours import exact_hours_text
 from core.models.workbench_command import WorkbenchCommandRejected
@@ -14,7 +14,7 @@ from core.services.execution.ledger_reader import (
     ReportEventLimit,
     project_archived_operation,
 )
-from core.services.workbench.facts.execution_values import execution_deviation
+from core.services.workbench.facts.execution_values import execution_deviation_with_raw, rounded_minutes
 from core.services.workbench.plan.projection import (
     project_plan,
     project_tasks,
@@ -26,6 +26,7 @@ from core.services.workbench.plan.queries import (
     read_official_gantt_graph_inputs,
 )
 from core.services.workbench.plan.read_context import PlanReadContext
+from core.shared.local_datetime import datetime_to_us
 from data.repositories.schedule_planned_basis_repo import SchedulePlannedBasisRepository
 
 from .ledger import ExecutionLedgerService, resource_collections
@@ -35,9 +36,23 @@ from .ledger import ExecutionLedgerService, resource_collections
 MAX_ACTUAL_RESPONSE_BYTES = 256 * 1024 * 1024
 
 
-def _bind_deviations(data, clock_dt):
+def _bind_deviations(data, clock_dt: datetime) -> List[int]:
+    as_of_us, as_of_iso = datetime_to_us(clock_dt), clock_dt.isoformat()
+    finish_us_values: List[int] = []
     for item in data["items"]:
-        item["deviation"] = execution_deviation(item["task"]["end"], item["execution"], clock_dt)
+        execution = item["execution"]
+        state = execution["execution_state"]
+        deviation, finish_us, _elapsed_us = execution_deviation_with_raw(
+            datetime_to_us(datetime.fromisoformat(item["task"]["end"])),
+            datetime_to_us(datetime.fromisoformat(execution["confirmed_finish"])) if state == "complete" else None,
+            state,
+            as_of_us,
+            as_of_iso,
+        )
+        item["deviation"] = deviation
+        if finish_us is not None:
+            finish_us_values.append(finish_us)
+    return finish_us_values
 
 
 def bind_item_deviations(data, as_of):
@@ -49,30 +64,27 @@ def bind_item_deviations(data, as_of):
 def bind_axis_time(data, as_of):
     """The visible clock is derived from the pinned as_of, not the browser clock."""
     clock_dt = datetime.fromisoformat(as_of)
-    _bind_deviations(data, clock_dt)
+    finish_us_values = _bind_deviations(data, clock_dt)
     clock = clock_dt.replace(minute=0, second=0, microsecond=0)
     start = clock.isoformat(timespec="seconds")
     end = (clock + timedelta(hours=1)).isoformat(timespec="seconds")
     data["axis_span"] = {"start": min(data["axis_span"]["start"], start), "end": max(data["axis_span"]["end"], end)}
-    data["execution_summary"] = _execution_summary(data)
+    data["execution_summary"] = _execution_summary(data, finish_us_values)
     return data
 
 
-def _execution_summary(data):
+def _execution_summary(data, finish_us_values: List[int]):
     items = data["items"]
     complete = sum(item["deviation"]["complete"] for item in items)
     pending = sum(item["execution"]["execution_state"] == "unreported" for item in items)
-    values = [
-        item["deviation"]["finish_deviation_minutes"]
-        for item in items
-        if item["deviation"]["finish_deviation_minutes"] is not None
-    ]
     return {
         "complete": complete,
         "reported": len(items) - complete - pending,
         "pending": pending,
-        "average_finish_deviation_minutes": round(fsum(values) / len(values), 2) if values else None,
-        "known_finish_count": len(values),
+        "average_finish_deviation_minutes": (
+            rounded_minutes(Fraction(sum(finish_us_values), len(finish_us_values))) if finish_us_values else None
+        ),
+        "known_finish_count": len(finish_us_values),
         "scope": "full_response_cohort",
     }
 
@@ -267,13 +279,15 @@ class ActualGanttService:
         entry, span = context.selected(scope.plan_ref)
         version = entry.version
         # V 里重排沿用实际的任务（执行种子、组实际推导）按原计划安排读：计划条起止、计划资源、时间窗与计划完工日
-        # 筛选、排序和完工偏差都按这道工序在 V 及以前最新一条计划行，任务身份仍是 V 的。
+        # 筛选、排序和完工偏差都按这道工序在 V 及以前最新一条计划行，任务身份仍是 V 的；
+        # 当前正式计划仅展示仍在用的行（历史版本回看保留当时归档全貌）。
         rows = self.planned_basis.list_rows(
             version,
             window=scope.window,
             finish_bounds_us=scope.finish_bounds_us,
             batch_ids=scope.batch_ids,
             task_ref=scope.task_ref,
+            in_use_only=entry.is_current_official,
         )
         ledger_scope = gantt_scope.ledger_scope
         row_refs = [row["operation_ref"] for row in rows]

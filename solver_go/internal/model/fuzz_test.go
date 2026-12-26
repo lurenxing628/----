@@ -149,19 +149,27 @@ func checkCandidateFrame(t testing.TB, seed uint64) int {
 	return multiCapDiff
 }
 
+// modelCandidateFuzzSeeds 合计覆盖预设与不预设组合、停用与未证资源、技能声明、证明排除人员与预隔离，以及 K=1 与 K>1 静态独占掩码差异（含 offMachine 精确配对与 firstOperator 两条路径）。
+var modelCandidateFuzzSeeds = []uint64{5, 60, 31, 7, 63, 14}
+
 // FuzzAdmitFrameCandidates：任意种子扰动出的合法求解帧都过准入；硬底卡上每道未预隔离的待排自制工序至少有一条候选，候选恰是从原始资源表独立
 // 枚举、再扣掉本卡证明排除人员的结果（enumerateCandidates，含授权秩），且需求掩码在全部 (设备, 人员) 上与逐对枚举（按人员容量静态独占语义）一致。
 func FuzzAdmitFrameCandidates(f *testing.F) {
-	// 种子 5、60、31、7、63、14 合计覆盖预设与不预设组合、停用与未证资源、技能声明、证明排除人员与预隔离，以及 K=1 与 K>1 静态独占掩码差异（含 offMachine 精确配对与 firstOperator 两条路径）。
-	multiCapDiff := 0
-	for _, seed := range []uint64{5, 60, 31, 7, 63, 14} {
-		multiCapDiff += checkCandidateFrame(f, seed)
+	for _, seed := range modelCandidateFuzzSeeds {
 		f.Add(seed)
-	}
-	if multiCapDiff == 0 {
-		f.Fatalf("固定语料未命中 K=1 vs K>1 静态独占掩码差异")
 	}
 	f.Fuzz(func(t *testing.T, seed uint64) {
 		checkCandidateFrame(t, seed)
 	})
+}
+
+// TestModelCandidateFuzzSeedsCover 独立核对 FuzzAdmitFrameCandidates 固定种子语料命中 K=1 vs K>1 静态独占掩码差异。
+func TestModelCandidateFuzzSeedsCover(t *testing.T) {
+	multiCapDiff := 0
+	for _, seed := range modelCandidateFuzzSeeds {
+		multiCapDiff += checkCandidateFrame(t, seed)
+	}
+	if multiCapDiff == 0 {
+		t.Fatalf("固定语料未命中 K=1 vs K>1 静态独占掩码差异")
+	}
 }

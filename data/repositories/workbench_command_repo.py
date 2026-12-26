@@ -53,3 +53,30 @@ class WorkbenchCommandRepository(BaseRepository):
         ):
             _corrupt_receipt()
         return {"ok": True, **data, "receipt_ref": row["receipt_ref"], "replayed": True}
+
+    def delete_expired_receipts(self, *, cutoff_utc: str, keep_recent: int, limit: int) -> int:
+        """限量删除早于 ``cutoff_utc``（UTC ``T...Z`` 文本）的过期命令回执，按提交顺序保底保留最新
+        ``keep_recent`` 条（须 >= 1），并排除 ``WorkbenchRunJobs`` 处于 ``queued`` / ``running`` 活跃态的请求键。"""
+        return self.execute(
+            """DELETE FROM WorkbenchCommandReceipts
+            WHERE request_key IN (
+                SELECT r.request_key
+                FROM WorkbenchCommandReceipts r
+                WHERE r.committed_at_utc < ?
+                  AND (r.committed_at_utc, r.request_key) < (
+                      SELECT committed_at_utc, request_key
+                      FROM WorkbenchCommandReceipts
+                      ORDER BY committed_at_utc DESC, request_key DESC
+                      LIMIT 1 OFFSET ?
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM WorkbenchRunJobs j
+                      WHERE j.request_key = r.request_key
+                        AND j.state IN ('queued', 'running')
+                  )
+                ORDER BY r.committed_at_utc, r.request_key
+                LIMIT ?
+            )""",
+            (cutoff_utc, keep_recent - 1, limit),
+        ).rowcount

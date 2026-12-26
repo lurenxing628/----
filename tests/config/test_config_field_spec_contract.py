@@ -1,147 +1,147 @@
-"""配置快照读取与缺失配置拒绝。"""
+"""静态排产默认配置、14 项交付规格与归档配置准入契约。"""
 
 from __future__ import annotations
 
 import logging
+import sqlite3
+from contextlib import closing
 from dataclasses import asdict
 
 import pytest
 
 from core.errors import ValidationError
-from core.infrastructure.database import get_connection
 from core.models.calendar_periods import admit_periods
-from core.services.scheduler.config.config_field_spec import list_config_fields
-from core.services.scheduler.config.config_snapshot import build_schedule_config_snapshot
+from core.models.schedule_config_runtime_snapshot import (
+    HOLIDAY_DEFAULT_EFFICIENCY_BP,
+    HOLIDAY_EFFICIENCY_KEY,
+    build_schedule_config_snapshot,
+    default_schedule_config_archive,
+    default_schedule_config_snapshot,
+    is_valid_archived_schedule_config,
+)
 from core.services.workbench.resource.calendar_admin import CalendarAdmin
-from data.repositories.config_repo import ConfigRepository
-from tests._support.calendar_normalization import work_calendar_normalization_context
-from tests._support.paths import REPO_ROOT
-from tests._support.sqlite_connection import ensure_schema
-from tests._support.wufenchang_business import SKIP_WITHOUT_WUFENCHANG_DEMO
-from web.bootstrap.schedule_config import bootstrap_schedule_config
 
-SCHEMA_PATH = REPO_ROOT / "schema.sql"
 _LOGGER = logging.getLogger(__name__)
 
 
-def _stored_snapshot(conn):
-    """Build the snapshot from stored ScheduleConfig rows, as the run preflight reads them."""
-    rows = [dict(row) for row in conn.execute("SELECT config_key, config_value FROM ScheduleConfig ORDER BY rowid")]
-    return build_schedule_config_snapshot(rows=rows)
+def test_static_defaults_and_field_specs_contract() -> None:
+    archive = default_schedule_config_archive()
+    archive_keys = set(archive)
+    assert len(archive_keys) == 14
+    # 工序图只登记分析方式：普通链与分件准入边在构造上无环，没有环处置开关；精细计算的图派工权重是固定网格，不从配置读。
+    assert {key for key in archive_keys if key.startswith("graph_")} == {"graph_analysis_mode"}
 
-
-@pytest.fixture()
-def config_store(tmp_path):
-    test_db = tmp_path / "aps_config_field_spec.db"
-    ensure_schema(str(test_db), logging.getLogger(__name__), schema_path=str(SCHEMA_PATH))
-    conn = get_connection(str(test_db))
-    try:
-        bootstrap_schedule_config(conn, logger=_LOGGER)
-        yield conn, ConfigRepository(conn), test_db
-    finally:
-        conn.close()
-
-
-def test_config_snapshot_matches_registered_fields_and_defaults(config_store) -> None:
-    conn, repo, _database = config_store
-    snap = _stored_snapshot(conn)
+    snap = default_schedule_config_snapshot()
     assert snap.graph_analysis_mode == "on"
     assert snap.search_depth_tier == "standard"
-    assert repo.get_value("objective") == "min_overdue"
-    page_keys = {spec.key for spec in list_config_fields()}
-    assert len(page_keys) == 14
-    # 工序图只登记分析方式：普通链与分件准入边在构造上无环，没有环处置开关；精细计算的图派工权重是固定网格，不从配置读。
-    assert {key for key in page_keys if key.startswith("graph_")} == {"graph_analysis_mode"}
-    # The two admitted fields scheduling never reads stay out of the run snapshot.
-    assert set(asdict(snap)) == page_keys - {"ready_weight", "holiday_default_efficiency_bp"}
+    assert snap.objective == "min_overdue"
+    assert snap.auto_assign_enabled is False
+    assert snap.freeze_window_enabled is False
+    assert snap.freeze_window_days == 0
+    # 排产求解器不直接读取的两项（ready_weight、假期默认效率）留在 14 项静态交付规格与归档中，不进 12 字段运行快照。
+    assert set(asdict(snap)) == archive_keys - {"ready_weight", HOLIDAY_EFFICIENCY_KEY}
+
+    assert "ready_weight" in archive and archive["ready_weight"] == "0.1"
+    assert archive[HOLIDAY_EFFICIENCY_KEY] == str(HOLIDAY_DEFAULT_EFFICIENCY_BP) == "8000"
+    assert all(type(value) is str for value in archive.values())
+    assert build_schedule_config_snapshot(archive) == snap
+
+    # 归档默认字典每次返回独立副本，外部改写不污染静态基线。
+    archive["objective"] = "min_changeover"
+    assert default_schedule_config_archive()["objective"] == "min_overdue"
 
 
-def test_bootstrap_preserves_saved_configuration_across_restart(config_store) -> None:
-    conn, repo, _database = config_store
-    repo.set_batch([("search_depth_tier", "deep", None)])
-    conn.commit()
-    rows_before = [tuple(row) for row in conn.execute("SELECT * FROM ScheduleConfig ORDER BY config_key")]
-    bootstrap_schedule_config(conn, logger=_LOGGER)
-    assert _stored_snapshot(conn).search_depth_tier == "deep"
-    assert [tuple(row) for row in conn.execute("SELECT * FROM ScheduleConfig ORDER BY config_key")] == rows_before
-
-
-def test_build_schedule_config_snapshot_rejects_missing_repo_fields() -> None:
-    with pytest.raises(ValidationError) as exc_info:
-        build_schedule_config_snapshot(rows=[])
-
-    assert exc_info.value.field == "sort_strategy"
-
-
-def test_calendar_reads_only_its_holiday_efficiency(config_store) -> None:
-    conn, repo, _database = config_store
-    repo.set_batch(
-        [
-            ("sort_strategy", "damaged-unrelated-setting", None),
-            ("holiday_default_efficiency_bp", "6500", None),
-        ]
+def test_archived_schedule_config_admission_accepts_valid_boundaries() -> None:
+    base = default_schedule_config_archive()
+    assert is_valid_archived_schedule_config(base) is True
+    assert (
+        is_valid_archived_schedule_config(
+            {
+                **base,
+                "search_depth_tier": "deep",
+                "priority_weight": "0.25",
+                "due_weight": "0.5",
+                "ready_weight": "0.25",
+                HOLIDAY_EFFICIENCY_KEY: "1",
+            }
+        )
+        is True
     )
-    conn.commit()
-    admin = CalendarAdmin(conn, _LOGGER)
-    calendar = admin.build_work_calendar_from_payload(
-        {
-            "date": "2026-10-01",
-            "day_type": "holiday",
-            "periods_json": admit_periods([{"start": "08:00", "end": "16:00", "day_offset": 0}]).periods_json,
-        },
-        context=work_calendar_normalization_context(conn),
-    )
-    admin.repo.upsert_many([calendar])
-    conn.commit()
-    assert calendar.efficiency_bp == 6500
-    assert repo.get_value("sort_strategy") == "damaged-unrelated-setting"
+    assert is_valid_archived_schedule_config({**base, HOLIDAY_EFFICIENCY_KEY: "20000"}) is True
 
 
-@pytest.mark.parametrize("raw_value", [None, "NaN", "0"])
-def test_calendar_rejects_missing_or_invalid_holiday_efficiency(config_store, raw_value) -> None:
-    conn, repo, _database = config_store
-    if raw_value is None:
-        conn.execute("DELETE FROM ScheduleConfig WHERE config_key = 'holiday_default_efficiency_bp'")
-    else:
-        repo.set_batch([("holiday_default_efficiency_bp", raw_value, None)])
-    conn.commit()
-    admin = CalendarAdmin(conn, _LOGGER)
-    with pytest.raises(ValidationError) as rejected:
-        admin.build_work_calendar_from_payload(
+@pytest.mark.parametrize(
+    "mutator",
+    [
+        lambda _base: None,
+        lambda _base: [],
+        lambda base: {k: v for k, v in base.items() if k != "ready_weight"},
+        lambda base: {k: v for k, v in base.items() if k != "sort_strategy"},
+        lambda base: {**base, "extra_key": "1"},
+        lambda base: {**base, HOLIDAY_EFFICIENCY_KEY: HOLIDAY_DEFAULT_EFFICIENCY_BP},
+        lambda base: {**base, "objective": "invalid-objective"},
+        lambda base: {**base, "priority_weight": "0.6", "due_weight": "0.5", "ready_weight": "0.1"},
+        lambda base: {**base, HOLIDAY_EFFICIENCY_KEY: "0"},
+        lambda base: {**base, HOLIDAY_EFFICIENCY_KEY: "20001"},
+        lambda base: {**base, HOLIDAY_EFFICIENCY_KEY: "NaN"},
+    ],
+    ids=[
+        "none",
+        "list",
+        "missing_ready_weight",
+        "missing_sort_strategy",
+        "extra_key",
+        "non_str_value",
+        "invalid_objective",
+        "weights_sum_not_one",
+        "holiday_bp_zero",
+        "holiday_bp_over_max",
+        "holiday_bp_nan",
+    ],
+)
+def test_archived_schedule_config_admission_rejects_invalid_payloads(mutator) -> None:
+    payload = mutator(default_schedule_config_archive())
+    assert is_valid_archived_schedule_config(payload) is False
+
+
+def test_build_schedule_config_snapshot_validates_missing_weights_and_holiday_efficiency() -> None:
+    with pytest.raises(ValidationError) as missing_exc:
+        build_schedule_config_snapshot({})
+    assert missing_exc.value.field == "sort_strategy"
+
+    base = default_schedule_config_archive()
+    assert build_schedule_config_snapshot({**base, HOLIDAY_EFFICIENCY_KEY: 1}).objective == "min_overdue"
+    assert build_schedule_config_snapshot({**base, HOLIDAY_EFFICIENCY_KEY: 20000}).objective == "min_overdue"
+
+    for bad_bp in (0, 20001, "NaN", ""):
+        with pytest.raises(ValidationError) as bp_exc:
+            build_schedule_config_snapshot({**base, HOLIDAY_EFFICIENCY_KEY: bad_bp})
+        assert bp_exc.value.field == HOLIDAY_EFFICIENCY_KEY
+
+    with pytest.raises(ValidationError) as weight_sum_exc:
+        build_schedule_config_snapshot({**base, "priority_weight": "0.5", "due_weight": "0.5", "ready_weight": "0.2"})
+    assert weight_sum_exc.value.field == "权重"
+
+
+def test_calendar_admin_uses_static_holiday_default_efficiency() -> None:
+    default_periods = admit_periods([{"start": "08:00", "end": "16:00", "day_offset": 0}])
+    with closing(sqlite3.connect(":memory:")) as conn:
+        admin = CalendarAdmin(conn, _LOGGER)
+        holiday = admin.build_work_calendar_from_payload(
             {
                 "date": "2026-10-01",
                 "day_type": "holiday",
-                "periods_json": admit_periods([{"start": "08:00", "end": "16:00", "day_offset": 0}]).periods_json,
+                "periods_json": default_periods.periods_json,
             },
-            context=work_calendar_normalization_context(conn),
+            default_periods=default_periods,
         )
-    assert rejected.value.field == "holiday_default_efficiency_bp"
-    assert conn.execute("SELECT COUNT(*) FROM WorkCalendar").fetchone()[0] == 0
-
-
-@SKIP_WITHOUT_WUFENCHANG_DEMO
-def test_demo_configuration_uses_registered_fields_and_one_batch_write(config_store, monkeypatch) -> None:
-    from tools.wufenchang_demo.blueprint import demo_blueprint
-    from tools.wufenchang_demo.builder import _configure
-
-    conn, repo, database = config_store
-    values = demo_blueprint()["config_patch"]
-    writes = []
-    original_set_batch = ConfigRepository.set_batch
-
-    def record_batch_write(target, updates):
-        writes.append(list(updates))
-        original_set_batch(target, writes[-1])
-
-    monkeypatch.setattr(ConfigRepository, "set_batch", record_batch_write)
-    _configure(database, values)
-    assert len(writes) == 1 and {key for key, _value, _description in writes[0]} == set(values)
-    snapshot = _stored_snapshot(conn)
-    assert snapshot.search_depth_tier == values["search_depth_tier"]
-    assert snapshot.algo_mode == values["algo_mode"]
-
-    before = [tuple(row) for row in conn.execute("SELECT * FROM ScheduleConfig ORDER BY config_key")]
-    with pytest.raises(ValidationError):
-        _configure(database, {"search_depth_tier": "deep", "objective": "invalid-objective"})
-    assert len(writes) == 1
-    assert [tuple(row) for row in conn.execute("SELECT * FROM ScheduleConfig ORDER BY config_key")] == before
+        workday = admin.build_work_calendar_from_payload(
+            {
+                "date": "2026-10-02",
+                "day_type": "workday",
+            },
+            default_periods=default_periods,
+        )
+    assert holiday.efficiency_bp == HOLIDAY_DEFAULT_EFFICIENCY_BP == 8000
+    assert workday.efficiency_bp == 10000
+    assert workday.periods_json == default_periods.periods_json

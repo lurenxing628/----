@@ -70,71 +70,6 @@ func (f *Frame) buildMachineIndex() {
 	})
 }
 
-// buildHardResourcePool 在全部 Pending 自制工序上建硬底证明前的消费级资源池：P 非空时工种键取 P 的工种，否则取在用已证设备的全部
-// 工种；相关设备是键下的设备。buildCandidates 已核过 P 的每道工序有工种，预设设备在用、可用时刻已证且能做该工种（于是它就在相关设
-// 备里），预设人员在用且可用时刻已证。P 中工序按预设消费授权：两侧都不预设消费该工种全部设备上的授权，只预设设备消费该设备上的，
-// 只预设人员消费他在该工种设备上的，双预设只消费这一对；消费授权还要人员在用、可用时刻已证且授权算数（authorizationApplies）。只
-// 在 AutoAssign 下、buildCandidates 成功之后调用。
-func (f *Frame) buildHardResourcePool() {
-	ops := f.req.SolveOps
-	pool := hardResourcePool{
-		machinesByType:     map[uint32][]ResourceID{},
-		operatorsByMachine: make([][]uint32, f.machineCount),
-		machinesByOperator: make([][]ResourceID, f.operatorCount),
-	}
-	consumers := false
-	for i := range ops {
-		if pendingInternal(&ops[i]) {
-			consumers = true
-			pool.machinesByType[ops[i].WorkTypeIdx] = nil
-		}
-	}
-	typeCount := make([]int, f.machineCount)
-	relevant := make([]bool, f.machineCount)
-	for _, r := range f.machineTypes {
-		typeCount[r.MachineIdx]++
-		machines, keyed := pool.machinesByType[r.WorkTypeIdx]
-		if f.usableMachine(r.MachineIdx) && (keyed || !consumers) {
-			pool.machinesByType[r.WorkTypeIdx] = append(machines, ResourceID(r.MachineIdx))
-			relevant[r.MachineIdx] = true
-		}
-	}
-	for m, rel := range relevant {
-		pool.filterSkills = pool.filterSkills || rel && typeCount[m] > 1
-	}
-	open := make([]bool, f.machineCount) // 全部授权都被消费的设备
-	pairs := map[[2]uint32]bool{}        // 逐对被消费的（设备，人员）
-	for i := range ops {
-		op := &ops[i]
-		if !pendingInternal(op) {
-			continue
-		}
-		switch {
-		case op.HasMachine && op.HasOperator:
-			pairs[[2]uint32{op.MachineIdx, op.OperatorIdx}] = true
-		case op.HasMachine:
-			open[op.MachineIdx] = true
-		case op.HasOperator:
-			for _, m := range pool.machinesByType[op.WorkTypeIdx] {
-				pairs[[2]uint32{uint32(m), op.OperatorIdx}] = true
-			}
-		default:
-			for _, m := range pool.machinesByType[op.WorkTypeIdx] {
-				open[m] = true
-			}
-		}
-	}
-	for _, a := range f.req.SolveAuthorizations {
-		m, o := a.MachineIdx, a.OperatorIdx
-		if (open[m] || pairs[[2]uint32{m, o}]) && f.operatorState(o) == wire.CalResourceActive &&
-			!f.Unproven(f.operatorID(o)) && f.authorizationApplies(o, m) {
-			pool.operatorsByMachine[m] = append(pool.operatorsByMachine[m], o)
-			pool.machinesByOperator[o] = append(pool.machinesByOperator[o], ResourceID(m))
-		}
-	}
-	f.hardPool = pool
-}
-
 // operatorCandidates 是预设人员的工序的候选：只看该人员的授权行（目录授权表按（人员，设备）严格升序，他的行连续且按设备升序），
 // 预设设备时只看那一行；每行一台设备、一名人员。预设人员可用时刻不明时没有候选。
 func (f *Frame) operatorCandidates(op *wire.SolveOpRow) []MachineCandidate {
@@ -212,24 +147,6 @@ func (f *Frame) rankedOperators(m, workType uint32) []RankedOperator {
 		}
 	}
 	return operators
-}
-
-// authorizationApplies 是人员 o 对设备 m 的授权算数：未声明技能一律算，已声明的要能做这台设备的某个工种（资源池只收这样的授权）。
-func (f *Frame) authorizationApplies(o, m uint32) bool {
-	if !f.qualOperators[o].SkillsDeclared {
-		return true
-	}
-	rows := f.machineTypes
-	lo := sort.Search(len(rows), func(k int) bool { return rows[k].MachineIdx >= m })
-	for _, r := range rows[lo:] {
-		if r.MachineIdx != m {
-			break
-		}
-		if f.qualifies(o, true, r.WorkTypeIdx) {
-			return true
-		}
-	}
-	return false
 }
 
 // pairCover 是一道待排自制工序全部候选配对的覆盖描述：first* 是首条候选配对，offMachine 是设备

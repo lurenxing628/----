@@ -1,30 +1,30 @@
-import React from './shared/runtime/react.js';
-import M from './ActualGanttModel.js';
+import ActualGanttAPI from './ActualGanttAPI.js';
 import C from './ActualGanttContract.js';
+import { Chain, Range, Toolbar } from './ActualGanttControls.jsx';
+import M from './ActualGanttModel.js';
+import ActualGanttRows from './ActualGanttRows.jsx';
 import W from './ActualGanttWindow.js';
-import ResourceControls, { Button, ErrorBox, Modal } from './ResourceControls.jsx';
-import { Toolbar, Range, Chain } from './ActualGanttControls.jsx';
+import GanttGraph from './GanttGraph.js';
+import GanttGraphLayer from './GanttGraphLayer.jsx';
+import GanttPresentation from './GanttPresentation.js';
+import GanttPresentationUI from './GanttPresentationUI.jsx';
+import GanttRouteList from './GanttRouteList.jsx';
+import GanttViewport from './GanttViewport.js';
 import APSPlanAPI from './PlanAPI.js';
 import PlanSelectionModel from './PlanSelectionModel.js';
-import ActualGanttAPI from './ActualGanttAPI.js';
-import WorkbenchTerms from './WorkbenchTerms.js';
-import WorkbenchCaption from './WorkbenchCaption.jsx';
-import GanttGraph from './GanttGraph.js';
+import { Button, ErrorBox, Modal } from './ResourceControls.jsx';
 import SegmentLaneModel from './SegmentLaneModel.js';
-import WorkbenchPageContext from './WorkbenchPageContext.jsx';
-import GanttPresentation from './GanttPresentation.js';
-import GanttViewport from './GanttViewport.js';
+import { failure, ref48 } from './shared/contract/kit.js';
 import APSWorkbenchTransport from './shared/network/transport.js';
+import React from './shared/runtime/react.js';
+import { useAsyncAction } from './shared/session/async-action.js';
+import { useQuery } from './shared/session/query.js';
+import { useDetailStack } from './shared/ui/detail-stack.js';
+import WorkbenchCaption from './WorkbenchCaption.jsx';
 import WorkbenchControls from './WorkbenchControls.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
-import GanttGraphLayer from './GanttGraphLayer.jsx';
-import GanttPresentationUI from './GanttPresentationUI.jsx';
-import ActualGanttRows from './ActualGanttRows.jsx';
-import GanttRouteList from './GanttRouteList.jsx';
-import { failure, ref48 } from './shared/contract/kit.js';
-import { useQuery } from './shared/session/query.js';
-import { useAsyncAction } from './shared/session/async-action.js';
-import { useDetailStack } from './shared/ui/detail-stack.js';
+import WorkbenchPageContext from './WorkbenchPageContext.jsx';
+import WorkbenchTerms from './WorkbenchTerms.js';
 
 function savedView(value) {
   if (value === undefined) return null;
@@ -42,9 +42,9 @@ function savedView(value) {
   const late = v.late === 'forecastLate' ? 'all' : v.late;
   const feedback = v.feedback === undefined ? 'all' : v.feedback;
   if (
-    !Object.prototype.hasOwnProperty.call(M.views, v.mode) ||
-    !Object.prototype.hasOwnProperty.call(M.lateLabels, late) ||
-    !Object.prototype.hasOwnProperty.call(M.feedbackLabels, feedback) ||
+    !Object.hasOwn(M.views, v.mode) ||
+    !Object.hasOwn(M.lateLabels, late) ||
+    !Object.hasOwn(M.feedbackLabels, feedback) ||
     typeof v.query !== 'string' ||
     v.query.length > 200 ||
     !['onlySelected', 'details', 'chain'].every((key) => typeof v[key] === 'boolean') ||
@@ -618,8 +618,8 @@ function Content({ onNavigate, initialContext }) {
     if (!row) return;
     const isDenseRow = dense || row.marks.length > 50;
     const selector = isDenseRow
-      ? '[data-actual-canvas-row="' + target.rowKey + '"]'
-      : '[data-actual-focus-key="' + target.rowKey + '::' + target.markKey + '"]';
+      ? GanttPresentation.attrSelector('data-actual-canvas-row', target.rowKey)
+      : GanttPresentation.attrSelector('data-actual-focus-key', target.rowKey + '::' + target.markKey);
     const node = board.current.querySelector(selector);
     if (node) {
       focusTargetRef.current = null;
@@ -659,30 +659,19 @@ function Content({ onNavigate, initialContext }) {
   }
   function stepMark(event, row, markIndex) {
     if (!model) return;
-    const next = GanttPresentation.stepIndex(event.key, markIndex, row.marks.length);
-    if (next !== undefined) {
-      event.preventDefault();
-      event.stopPropagation();
-      setHover(null);
-      moveFocusTo(row, row.marks[next]);
-      return;
-    }
-    if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
-      const rowIndex = model.rows.indexOf(row);
-      const nextRow = GanttPresentation.adjacentRow(
-        model.rows,
-        rowIndex,
-        event.key === 'ArrowDown' ? 1 : -1,
-        (r) => r.kind === 'actual' && r.marks.length > 0,
-      );
-      if (!nextRow) return;
-      event.preventDefault();
-      event.stopPropagation();
-      const currentMark = row.marks[Math.max(0, markIndex)];
-      const center = currentMark ? (currentMark.start + currentMark.end) / 2 : model.start;
-      setHover(null);
-      moveFocusTo(nextRow, GanttPresentation.nearestByTime(nextRow.marks, center));
-    }
+    const target = GanttPresentation.stepGridKey(event.key, {
+      rows: model.rows,
+      row,
+      index: markIndex,
+      itemsOf: (r) => r.marks,
+      isNavigable: (r) => r.kind === 'actual' && r.marks.length > 0,
+      fallbackTime: model.start,
+    });
+    if (!target) return;
+    event.preventDefault();
+    event.stopPropagation();
+    setHover(null);
+    moveFocusTo(target.row, target.item);
   }
   function zoomTo(next) {
     if (model) {
@@ -709,24 +698,13 @@ function Content({ onNavigate, initialContext }) {
   }
   const canLocateSelected = Boolean(result && view.selected && taskIndex.has(view.selected));
   function zoomKeys(event) {
-    if (
-      !event.defaultPrevented &&
-      !event.ctrlKey &&
-      !event.metaKey &&
-      !event.altKey &&
-      !(event.target && event.target.closest && event.target.closest('input,textarea,select,[role=dialog]')) &&
-      (event.key === 'l' || event.key === 'L') &&
-      canLocateSelected
-    ) {
-      event.preventDefault();
-      locate();
-      return;
-    }
-    const action = ResourceControls.timelineZoomKey(event);
-    if (!action) return;
-    event.preventDefault();
-    if (action === 'fit') fitView();
-    else zoomTo(ResourceControls.timelineZoomStep(zoom, action === 'in' ? 1 : -1, 1024));
+    GanttPresentation.handleBoardHotkeys(event, {
+      zoom,
+      maxZoom: 1024,
+      onZoom: zoomTo,
+      onFit: fitView,
+      onLocate: canLocateSelected ? locate : null,
+    });
   }
   function pan(left) {
     if (board.current) {
@@ -1237,9 +1215,7 @@ function Content({ onNavigate, initialContext }) {
                   ? stats.complete
                     ? '完工时间待核对'
                     : '尚无已完工工序'
-                  : (stats.average > 0 ? '+' : '') +
-                    WorkbenchFormat.number(Math.round(stats.average) + 0, { digits: 0 }) +
-                    ' 分钟'}
+                  : WorkbenchFormat.signedMinutes(stats.average)}
               </dd>
             </div>
           </dl>

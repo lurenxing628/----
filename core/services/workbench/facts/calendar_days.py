@@ -1,7 +1,7 @@
 """日历日位（``BIT_CALENDAR_DAYS``）的宿主侧：在一帧里登记策略查询与投影查询，帧跑完后按查询顺序一次切出逐日结果。
 
 策略查询给出主体在若干策略日上的日期键配置（日类型、效率、许可、时段集下标、按配置分钟截断的班次窗），要时再附归属工时；
-投影查询给出主体在一个窗口上逐自然日的投影（6 项容量、停机两项，要明细时还有本日班段与停机）。内核不回传日期与起止，
+投影查询给出主体在一个窗口上逐自然日的投影（6 项容量与停机覆盖时长，要明细时还有本日班段与停机）。内核不回传日期与起止，
 自然日由窗口按零点切分推出；时长一律是整数微秒，有效量是微秒 × 效率万分比，跨资源、跨日合计都在这里用任意精度整数做，
 公开出口才换成小时。
 """
@@ -135,7 +135,6 @@ class NaturalDay(NamedTuple):
     downtime_count: int
     capacity: Capacity
     downtime_scope_us: int
-    downtime_available_us: int
     pieces: Tuple[Piece, ...]
     downtimes: Tuple[Tuple[int, int], ...]
 
@@ -156,10 +155,9 @@ class WindowProjection(NamedTuple):
         """已知日的容量合计。"""
         return capacity_sum([day.capacity for day in self.days if day.known])
 
-    def downtime_totals(self) -> Tuple[int, int]:
-        """已知日停机两项的合计：停机覆盖时长、停机扣掉的可用时长。"""
-        known = [day for day in self.days if day.known]
-        return sum(day.downtime_scope_us for day in known), sum(day.downtime_available_us for day in known)
+    def downtime_scope_total(self) -> int:
+        """已知日停机覆盖时长的合计。"""
+        return sum(day.downtime_scope_us for day in self.days if day.known)
 
     def merged_pieces(self) -> List[Piece]:
         """全部自然日的已证班段（含未知日上前一日跨入的尾段），跨零点拆开的同策略日相接段拼回一段。"""
@@ -331,7 +329,6 @@ class CalendarDayQueries:
                             item.urgent_effective_scaled,
                         ),
                         item.downtime_scope_us,
-                        item.downtime_available_us,
                         day_pieces,
                         day_downtimes,
                     )

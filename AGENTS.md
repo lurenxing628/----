@@ -45,7 +45,7 @@
 | Go 准入隔离、零反射、枚举穷举、无洗地注释、变异全杀、Win7 PE ABI | `python -m tools.run_solver_go_gate`（`cmd/wiregen` + `cmd/gatecheck` `T1～T5, L1～L3, C1～C3, -mutate, PE<=6.1`） |
 | Go 全核心包准入合法域随机撞击与硬不变量 | `python -m tools.run_solver_go_fuzz`（`solver_go/internal/*` 9 包 15 目标原生 `Fuzz*` 种子回归与 `--fuzztime` 撞击） |
 | 禁开脱词表/屏蔽指令、测试空跑、反射/写字典等 12 类过度防御 | `python -m tools.scan_over_defense --fail-on-new`（`OD-C1/C2`、`OD-TV1`、`OD-REFLECT`、`OD-JSFETCH` 等 12 规则处方式报错） |
-| 读缓存禁手填字节/裸可变容器/运行时反射扫对象图，活跃 CSS 禁悬空变量与违规 `!important` | `python -m tools.scan_read_cache_boundary --fail-on-new`（`CACHE-01/02`）、`python -m tools.scan_css_discipline --fail-on-new`（`CSS-VAR-01`、`CSS-IMP-01`） |
+| 读缓存禁手填字节/裸可变容器/运行时反射扫对象图，活跃 CSS 禁悬空变量与违规 `!important` | `python -m tools.scan_read_cache_boundary`（`CACHE-01/02`）、`python -m tools.scan_css_discipline --fail-on-new`（`CSS-VAR-01`、`CSS-IMP-01`） |
 | 超长、高复杂度、静默吞错治理与台账零漂移 | `python -m tools.quality_gate_scan --strict`、`python scripts/sync_debt_ledger.py check`（`[SF-DRIFT]` 处方式报错） |
 | 服务层零裸 SQL / 仓储层零业务裁决 | `python -m tools.scan_sql_boundary --rule all --fail-on-new` |
 | 禁跨模块导入私有符号或 `__all__` 导出私有符号 | `python -m tools.scan_private_imports --fail-on-new` |

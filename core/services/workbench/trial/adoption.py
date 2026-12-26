@@ -26,7 +26,11 @@ from core.services.workbench import messages
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
 from core.services.workbench.facts.trial_origin import TrialOrigin
 from core.services.workbench.facts.trial_policy import admitted_draft_scalars, load_draft
-from core.services.workbench.facts.trial_scenario_archive import rename_issue_task_refs, scenario_issue_refs
+from core.services.workbench.facts.trial_scenario_archive import (
+    load_scenario_scalar_header,
+    rename_issue_task_refs,
+    scenario_issue_refs,
+)
 from core.services.workbench.history_entries.writer import prepare_trial_adoption_digests, record_adoption_entry
 from core.services.workbench.plan.official_persistence import (
     PreparedOfficialPlan,
@@ -36,6 +40,7 @@ from core.services.workbench.plan.official_persistence import (
 from core.services.workbench.run.adoption_host import AdoptionCommandHost
 from core.services.workbench.run.preflight_facts import LivePreflightFacts
 from core.shared.refs import new_ref
+from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository, official_adoption_entry
 from data.repositories.workbench_preflight_facts_repo import WorkbenchActiveScopeRepository
 from data.repositories.workbench_trial_repo import WorkbenchTrialRepository
 
@@ -52,7 +57,7 @@ from .adoption_validation import (
     validate_trial_adoption,
     validate_trial_adoption_preview,
 )
-from .facts import materialize_trial_checks, project_live, read_live_context
+from .facts import TRIAL_DRAFT_READ_SOURCE_KEYS, materialize_trial_checks, project_live, read_live_context
 from .impacts import impact_color_summary
 from .scenario_build import (
     BuiltScenario,
@@ -64,6 +69,38 @@ from .scenario_build import (
     scenario_write,
     write_scenario,
 )
+
+
+def read_trial_scenario_adoption(conn, scenario_ref: str) -> Dict[str, Any]:
+    """Read the single official adoption entry (if any) for one saved scenario in one read snapshot."""
+    reference(scenario_ref)
+    with candidate_read_snapshot(conn):
+        _, header = load_scenario_scalar_header(conn, scenario_ref)
+        entry = official_adoption_entry(conn, source_kind="trial_adoption", ref_value=scenario_ref)
+        if entry is None:
+            return {"adoption": None}
+        latest_version = SchedulePlanQueryRepository(conn).latest_version()
+    version = entry["version"]
+    return {
+        "adoption": {
+            "receipt_ref": entry["receipt_ref"],
+            "request_key": entry["request_key"],
+            "scenario_ref": header["scenario_ref"],
+            "draft_ref": header["draft_ref"],
+            "saved_by": header["local_operator"],
+            "save_request_key": header["request_key"],
+            "committed_at_utc": entry["committed_at_utc"],
+            "committed_plan": {
+                "plan_ref": entry["plan_ref"],
+                "version": version,
+                "row_count": entry["op_count"],
+            },
+            "current_state": "current" if version == latest_version else "historical",
+            "adoption": {
+                key: entry[key] for key in ("reason", "declared_operator", "application_operator", "adopted_at")
+            },
+        }
+    }
 
 
 @dataclass(frozen=True)
@@ -256,7 +293,7 @@ def _load_draft_save_and_adopt(
         if confirm_snapshot is not None:
             confirm_snapshot(snapshot)
         latest_head = WorkbenchActiveScopeRepository(conn).latest_official_head()
-        with LivePreflightFacts.open(conn) as facts:
+        with LivePreflightFacts.open(conn, stamp_keys=TRIAL_DRAFT_READ_SOURCE_KEYS) as facts:
             early_adoption_gate(facts, admitted, latest_head)
             archives = repo.draft_archives(draft_ref)
             head, rows, source = load_draft(repo, {**header, **archives}, names=True)

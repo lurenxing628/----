@@ -471,13 +471,17 @@ function Content({ start, entryContext, onNavigate }) {
               </Button>
             )}
             {list.loading && !displayData && <EmptyState kind="loading" title="正在读取风险、资源与候选方案列表" />}
-            {external && <P.ExternalRegistration summary={currentSummary} busy={listBusy} navigate={navigate} />}
+            {external && (
+              <P.ExternalRegistration summary={currentSummary} busy={listBusy} navigate={navigate} onStale={reload} />
+            )}
             {displayData && (
               <>
                 <P.Gaps
                   categories={displayData.categories}
                   selected={q.category}
                   analysis={showingAnalysis ? analysisData : null}
+                  busy={listBusy}
+                  onStale={reload}
                 />
                 {external && <P.ExternalHandlingState summary={currentSummary} />}
               </>

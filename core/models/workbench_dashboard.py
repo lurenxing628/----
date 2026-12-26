@@ -8,13 +8,19 @@ from core.models.workbench_command import WorkbenchCommandRejected
 from core.shared.pagination import page_count
 from core.shared.refs import is_ref
 
-# 全库计数上限：齐套视图的批次、外协登记对应的值班台条目、已存的处置记录、外协评估缺口与观察。外协那几项来自
-# 外协模块按 workbench_outsourcing.MAX_ROWS 读出的全库数，两处同值。
-MAX_ROWS = 20000
 MAX_FACT_ROWS = 50000
 MAX_BYTES = 8 * 1024 * 1024
+DASHBOARD_DETAIL_PAGE_SIZE = 20
+EXTERNAL_GAP_KINDS = ("completed_unregistered", "receipt_source_gap")
 # 库里登记处置条目的五类，加上只读的候选方案风险类。
 CATEGORIES = DASHBOARD_ITEM_CATEGORY_VALUES + ("candidate",)
+DASHBOARD_ITEM_ANCHOR_COLUMNS = {
+    "delivery": "batch_ref",
+    "material": "batch_ref",
+    "actual": "task_ref",
+    "downtime": "task_ref",
+    "external": "outsourcing_ref",
+}
 STATUSES = ("new", "following", "awaiting_verification", "closed")
 STATUS_LABELS = dict(zip(STATUSES, ("待分析", "跟进中", "待验证", "已关闭")))
 HANDLING_FIELDS = (
@@ -35,11 +41,40 @@ def reference(value):
     return value
 
 
+def is_dashboard_item_ref(value: object) -> bool:
+    if type(value) is not str:
+        return False
+    category, sep, anchor_ref = value.partition("-")
+    return bool(sep) and category in DASHBOARD_ITEM_ANCHOR_COLUMNS and is_ref(anchor_ref)
+
+
+def dashboard_item_ref(category: str, anchor_ref: str) -> str:
+    return category + "-" + anchor_ref
+
+
+def dashboard_item_identity(category: str, anchor_ref: str) -> Dict[str, Optional[str]]:
+    return {
+        "item_ref": dashboard_item_ref(category, anchor_ref),
+        "category": category,
+        "batch_ref": anchor_ref if category in ("delivery", "material") else None,
+        "task_ref": anchor_ref if category in ("actual", "downtime") else None,
+        "outsourcing_ref": anchor_ref if category == "external" else None,
+    }
+
+
+def parse_dashboard_item_ref(value: object) -> Dict[str, Optional[str]]:
+    if not is_dashboard_item_ref(value):
+        raise WorkbenchCommandRejected("entity_not_found", "这条记录已失效，请刷新后重新选择。", 404)
+    assert isinstance(value, str)
+    category, _, anchor_ref = value.partition("-")
+    return dashboard_item_identity(category, anchor_ref)
+
+
 def reject_query_too_large() -> NoReturn:
     raise WorkbenchCommandRejected("query_too_large", "值班台数据量超过单次读取上限，请缩小筛选范围后重试。", 413)
 
 
-def bounded(value, limit=MAX_ROWS):
+def bounded(value, limit=MAX_FACT_ROWS):
     if len(value) > limit:
         reject_query_too_large()
     return value
@@ -126,6 +161,63 @@ class DashboardAnalysisQuery:
             "size": self.size,
             "resource_ref": self.resource_ref,
         }
+
+
+@dataclass(frozen=True)
+class DashboardExternalDueQuery:
+    number: int = 1
+    size: int = DASHBOARD_DETAIL_PAGE_SIZE
+
+    def __post_init__(self):
+        if (
+            type(self.number) is not int
+            or not 1 <= self.number <= 100000
+            or type(self.size) is not int
+            or not 1 <= self.size <= 100
+        ):
+            raise WorkbenchCommandRejected("invalid_input", "外协到期未登记分页参数无效。", 400)
+
+    def scope(self):
+        return {"kind": "dashboard-external-due"}
+
+
+@dataclass(frozen=True)
+class DashboardGapsQuery:
+    category: str
+    kind: Optional[str] = None
+    number: int = 1
+    size: int = DASHBOARD_DETAIL_PAGE_SIZE
+
+    def __post_init__(self):
+        if (
+            self.category not in DASHBOARD_ITEM_CATEGORY_VALUES
+            or type(self.number) is not int
+            or not 1 <= self.number <= 100000
+            or type(self.size) is not int
+            or not 1 <= self.size <= 100
+        ):
+            raise WorkbenchCommandRejected("invalid_input", "值班台缺口分页参数无效。", 400)
+        if self.category == "external":
+            if self.kind not in EXTERNAL_GAP_KINDS:
+                raise WorkbenchCommandRejected("invalid_input", "外协缺口分组参数无效。", 400)
+        elif self.kind is not None:
+            raise WorkbenchCommandRejected("invalid_input", "只有外协缺口支持指定分组。", 400)
+
+    def scope(self):
+        return {
+            "kind": "dashboard-gaps",
+            "category": self.category,
+            "gap_kind": self.kind,
+        }
+
+
+def detail_page_meta(number: int, size: int, total: int) -> Dict[str, int]:
+    return {
+        "number": number,
+        "size": size,
+        "total": total,
+        "pages": page_count(total, size),
+    }
 
 
 def page(items, number, size, sort):

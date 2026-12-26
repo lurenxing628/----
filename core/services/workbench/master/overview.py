@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import csv
-import io
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Tuple
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_master_overview import DOMAINS, STATUS, MasterOverviewScope
+from core.services.workbench.facts.bounded_export_stream import spooled_csv_bytes
 from core.services.workbench.facts.export_cells import csv_cell
 from core.shared.pagination import page_count
 from core.shared.refs import is_ref
@@ -197,12 +197,12 @@ class MasterOverviewReadScope:
                 ("summary", "检查结果"),
             )
         )
-        output = io.StringIO(newline="")
-        writer = csv.writer(output, lineterminator="\r\n", quoting=csv.QUOTE_ALL)
-        writer.writerow([label for _, label in columns])
-        for row in rows:
-            writer.writerow([csv_cell(row[key] if key in _COUNT_COLUMNS else cell(row, key)) for key, _ in columns])
-        return ("\ufeff" + output.getvalue()).encode("utf-8"), len(rows)
+        content = spooled_csv_bytes(
+            [label for _, label in columns],
+            ([csv_cell(row[key] if key in _COUNT_COLUMNS else cell(row, key)) for key, _ in columns] for row in rows),
+            quoting=csv.QUOTE_ALL,
+        )
+        return content, len(rows)
 
 
 class MasterOverviewService:

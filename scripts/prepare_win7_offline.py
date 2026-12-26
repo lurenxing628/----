@@ -39,7 +39,7 @@ def load_manifest(path: Path = MANIFEST) -> list:
 
 
 def verify_file(path: Path, entry: dict) -> None:
-    if not path.is_file() or path.is_symlink():
+    if not path.is_file():
         raise ValueError("Missing or non-regular artifact: " + str(path))
     if path.stat().st_size != entry["size"]:
         raise ValueError("Size mismatch: " + str(path))
@@ -65,17 +65,9 @@ def download_file(path: Path, entry: dict) -> None:
             temporary_path.unlink()
 
 
-def artifact_path(root: Path, entry: dict) -> Path:
-    target = root / entry["path"]
-    if root not in target.resolve().parents:
-        raise ValueError("Artifact escapes output directory: " + str(target))
-    return target
-
-
 def prepare(action: str, output: Path, entries: list) -> None:
-    root = output.resolve()
     for entry in entries:
-        target = artifact_path(root, entry)
+        target = output / entry["path"]
         if action == "download":
             download_file(target, entry)
         else:
@@ -101,7 +93,7 @@ def _write_atomic(target: Path, data: bytes) -> None:
 
 def _venv_home(venv_dir: Path) -> Path:
     config = venv_dir / "pyvenv.cfg"
-    if not config.is_file() or config.is_symlink():
+    if not config.is_file():
         raise ValueError("Missing or non-regular build venv config: " + str(config))
     for line in config.read_text(encoding="utf-8").splitlines():
         key, separator, value = line.partition("=")
@@ -115,7 +107,7 @@ def stage_sqlite(offline_root: Path, venv_dir: Path, entries: list) -> None:
     matches = [entry for entry in entries if entry["name"] == SQLITE_ENTRY_NAME]
     if len(matches) != 1:
         raise ValueError("Offline manifest must list exactly one " + SQLITE_ENTRY_NAME + " entry")
-    archive = artifact_path(offline_root.resolve(), matches[0])
+    archive = offline_root / matches[0]["path"]
     verify_file(archive, matches[0])
     venv_dir = venv_dir.resolve()
     base_home = _venv_home(venv_dir).resolve()

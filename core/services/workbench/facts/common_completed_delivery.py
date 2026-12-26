@@ -31,8 +31,8 @@ def common_completed_refs(
 
 def _cohort_reason(refs, old_summary, new_summary):
     """共同排齐集合自身决定的差值原因；None 时照 ``metric_delta`` 原样（缺值、交付依据不同等）。空集合没有可对照的
-    批次；两侧都未填交期是不适用。排产受理拒收非空的非法交期文本（``run_input_rows``），集合里交期无效的批次只会是
-    交期已清空，原因码 ``common_due_invalid``。"""
+    批次；两侧都未指定交期是不适用。``Batches.due_date`` 约束保证落库交期只能是规范日期或 NULL，集合里交期无效的
+    批次只会是未填交期，原因码 ``common_due_invalid``。"""
     if not refs:
         return {"code": "common_completed_set_empty", "message": "没有两份安排都已排齐工序的批次。"}
     if old_summary["state"] == new_summary["state"] == "not_applicable":
@@ -53,7 +53,7 @@ def common_completed_delivery_from_summaries(
 ) -> Dict[str, Any]:
     """共同排齐集合 ``refs`` 上的交付结果，一次定型交出：集合本身、两条交付差值 ``metric_deltas`` 与公开摘要
     ``common_delivery``（批次明细与推荐比较共用）。空集合没有可对照的批次，两侧汇总定型为“缺少资料”（不是本范围
-    未指定交期），``metric_delta`` 随之给出缺值差值；两侧都未填交期时它给出不适用差值。差值只换上集合自身的原因
+    未指定交期），``metric_delta`` 随之给出缺值差值；两侧都未指定交期时它给出不适用差值。差值只换上集合自身的原因
     （``_cohort_reason``），状态、数值与方向照 ``metric_delta`` 原样。"""
     if not refs:
         old_summary = {**old_summary, "state": "unavailable"}

@@ -2,8 +2,6 @@
 
 from core.shared.strict_json import clone_json
 
-from .policy import mapped_anchors
-
 
 def _source(header):
     return {
@@ -73,21 +71,3 @@ def project_external_item(item_ref, outsourcing_ref, entry, saved):
         return None
     scoped = None if gap_row is not None else entry["registered"].scoped_source()
     return dict(_observation(outsourcing_ref, entry, gap_row, scoped), item_ref=item_ref)
-
-
-def external_identities(repo, receipts, stored_by_anchor):
-    """Resolve full 5-column identities for list-eligible external receipts.
-
-    Stored items reuse their already-loaded 5-column identity from ``stored_by_anchor``; only unhandled
-    receipts currently awaiting return are batch-queried from ``WorkbenchDashboardItems``."""
-    identities = {}
-    missing_refs = []
-    for ref, entry in receipts.items():
-        saved_ident = stored_by_anchor.get(("external", ref))
-        if saved_ident is not None:
-            identities[ref] = saved_ident
-        elif entry["source_gap"] is None and entry["receipt"]["awaiting_return"]:
-            missing_refs.append(ref)
-    if missing_refs:
-        identities.update(mapped_anchors(repo.mappings("external", missing_refs), missing_refs))
-    return identities

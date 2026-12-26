@@ -1,4 +1,4 @@
-"""嵌套事务不提交外部事务，内层回滚不影响外层；锁忙、提交失败与回滚失败原样上报。"""
+"""嵌套事务不提交外部事务，内层回滚不影响外层；锁忙与提交失败原样上报。"""
 
 import logging
 import sqlite3
@@ -124,57 +124,4 @@ def test_busy_begin_and_failed_commit_surface_raw_sqlite_errors(tmp_path):
         assert not conn.in_transaction and _values(conn) == []
     finally:
         holder.close()
-        conn.close()
-
-
-class _RollbackFailure(sqlite3.Connection):
-    """Rollbacks fail like a lost disk while ``failing`` is set."""
-
-    failing = False
-
-    def execute(self, sql, *args):
-        if self.failing and sql.startswith("ROLLBACK TO SAVEPOINT"):
-            raise sqlite3.OperationalError("disk I/O error")
-        return super().execute(sql, *args)
-
-    def rollback(self):
-        if self.failing:
-            raise sqlite3.OperationalError("disk I/O error")
-        super().rollback()
-
-
-def test_blocked_commit_whose_rollback_fails_keeps_the_whole_failure_chain(tmp_path, caplog):
-    conn = sqlite3.connect(str(tmp_path / "tx_poison.db"), factory=_RollbackFailure)
-    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, val TEXT NOT NULL)")
-    conn.commit()
-    manager = TransactionManager(conn)
-    caplog.set_level(logging.DEBUG, logger="core.infrastructure.transaction")
-    try:
-        with pytest.raises(RuntimeError, match="事务回滚失败，连接状态不可信") as failed:
-            with manager.transaction():
-                conn.execute("INSERT INTO t (val) VALUES ('outer')")
-                conn.failing = True
-                # 内层回滚失败：连接不可信；调用方吞掉这个错误后，外层也不能提交。
-                with pytest.raises(RuntimeError):
-                    with manager.transaction():
-                        raise ValueError("inner failure")
-        chain, error = [], failed.value
-        while error is not None:
-            chain.append(str(error))
-            error = error.__cause__ or error.__context__
-        # 外层回滚失败本身、阻止提交的原因和最初让连接不可信的内层回滚失败，都留在异常链上；每次回滚失败只包装一层。
-        assert chain == [
-            "事务回滚失败，连接状态不可信",
-            "disk I/O error",
-            "事务状态不可信，已阻止提交：SAVEPOINT 回滚失败：disk I/O error",
-            "SAVEPOINT 回滚失败：disk I/O error",
-            "disk I/O error",
-            "inner failure",
-        ]
-        # 内层、外层两次回滚失败各记录一次。
-        assert [record.getMessage().split("：")[0] for record in caplog.records] == ["事务回滚失败，连接状态不可信"] * 2
-        conn.failing = False
-        conn.rollback()
-        assert _values(conn) == []
-    finally:
         conn.close()

@@ -12,20 +12,12 @@ from .quality_gate_shared import (
 )
 
 
-def build_default_note(source: str, fallback_kind: Optional[str] = None) -> str:
-    if source == "migrated_from_architecture_fitness_counter":
-        return "从 tests/gate_meta/test_architecture_fitness.py 的旧内联事实迁移"
-    if source == "baseline_scan" and fallback_kind:
-        return "启动链基线冻结，后续治理批次再处理"
-    return ""
-
-
-def _default_entry_manual_fields(source: str, fallback_kind: Optional[str] = None) -> Dict[str, Any]:
+def _default_entry_manual_fields(*, notes: str = "") -> Dict[str, Any]:
     return {
         "status": "open",
         "owner": "SP03",
         "batch": "SP03",
-        "notes": build_default_note(source, fallback_kind=fallback_kind),
+        "notes": notes,
         "last_verified_at": now_shanghai_iso(),
     }
 
@@ -66,7 +58,7 @@ def build_oversize_entry(path: str, current_value: int, existing: Optional[Dict[
         "limit": FILE_SIZE_LIMIT,
         "exit_condition": f"文件行数降到 {FILE_SIZE_LIMIT} 行及以下后移出白名单",
     }
-    base.update(_default_entry_manual_fields(source="migrated_from_architecture_fitness_counter"))
+    base.update(_default_entry_manual_fields())
     merged = _merge_manual_fields(existing, base)
     _maybe_refresh_last_verified(existing, merged, ["current_value", "limit"])
     return merged
@@ -83,7 +75,7 @@ def build_complexity_entry(
         "threshold": COMPLEXITY_THRESHOLD,
         "exit_condition": f"复杂度回落到 {COMPLEXITY_THRESHOLD} 及以下后移出白名单",
     }
-    base.update(_default_entry_manual_fields(source="migrated_from_architecture_fitness_counter"))
+    base.update(_default_entry_manual_fields())
     merged = _merge_manual_fields(existing, base)
     _maybe_refresh_last_verified(existing, merged, ["current_value", "threshold"])
     return merged
@@ -104,11 +96,8 @@ def build_silent_entry(entry: Dict[str, Any], source: str, existing: Optional[Di
         "handler_signature": entry["handler_signature"],
         "handler_context": entry["handler_context"],
     }
-    if existing is not None:
-        for field_name in ("handler_fingerprint", "handler_context_hash"):
-            if field_name in existing:
-                base[field_name] = existing[field_name]
-    base.update(_default_entry_manual_fields(source=source, fallback_kind=fallback_kind))
+    default_notes = "启动链基线冻结，后续治理批次再处理" if source == "baseline_scan" and fallback_kind else ""
+    base.update(_default_entry_manual_fields(notes=default_notes))
     merged = _merge_manual_fields(existing, base)
     if existing is not None:
         for field_name in ("realigned_from", "realigned_at", "realignment_reason"):
@@ -129,7 +118,6 @@ def remove_entries_by_predicate(
 
 
 __all__ = [
-    "build_default_note",
     "build_complexity_entry",
     "build_oversize_entry",
     "build_silent_entry",

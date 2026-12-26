@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Mapping, Optional
 
-from ._helpers import RowLike
+from core.models.content import StoredJsonCorrupt, read_stored_json
 
 
 @dataclass
@@ -21,7 +22,7 @@ class OperationLog:
     error_message: Optional[str] = None
 
     @classmethod
-    def from_row(cls, row: RowLike) -> OperationLog:
+    def from_row(cls, row: Mapping[str, Any]) -> OperationLog:
         log_level = str(row["log_level"] or "").strip()
         if not log_level:
             raise ValueError("OperationLogs.log_level cannot be empty")
@@ -38,3 +39,15 @@ class OperationLog:
             error_code=row["error_code"],
             error_message=row["error_message"],
         )
+
+
+def public_operation_log_detail_text(detail: Any) -> str:
+    """Display text of one stored OperationLogs.detail: NULL, or ``canonical_json`` of an object (logging.py)."""
+    if detail is None:
+        return "-"
+    # 日志页遇到坏详情也要能打开：存的不是严格 JSON 对象（含重复键、非有限数字）时照原文显示。
+    try:
+        value = read_stored_json(detail, dict)
+    except StoredJsonCorrupt:
+        return str(detail).strip() or "-"
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))

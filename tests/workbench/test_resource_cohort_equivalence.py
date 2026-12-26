@@ -16,7 +16,6 @@ from core.services.workbench.facts.decision_read_models import (
     resource_catalog,
 )
 from core.services.workbench.facts.decision_side_tables import precompute_default_resource_cohorts
-from core.services.workbench.facts.project_frame import ProjectFrame
 from core.services.workbench.facts.resource_calendar import CalendarDay, ResourceCalendar
 from core.services.workbench.facts.resource_frames import UnreadCalendar
 from core.services.workbench.facts.resource_pressure import (
@@ -563,22 +562,15 @@ def test_cross_side_merging_and_same_side_view_dedup_match_solo_byte_for_byte(mo
         archived, context_resources, start, end, off_pack, [c1_pack, c2_pack]
     )
 
-    frames = []
-    built_indexes = []
-    original_run = ProjectFrame.run
-    original_init = ResourceTaskIndex.__init__
+    measured = []
+    orig_measure_frame = resource_projection.measure_frame
 
-    def counted_run(frame):
-        frames.append(frame)
-        return original_run(frame)
-
-    def counted_init(self, *args, **kwargs):
-        built_indexes.append(self)
-        return original_init(self, *args, **kwargs)
+    def observe_measure(calendar, items):
+        measured.extend((id(idx), res["kind"], res["ref"], need) for idx, res, need in items)
+        orig_measure_frame(calendar, items)
 
     with monkeypatch.context() as scoped:
-        scoped.setattr(ProjectFrame, "run", counted_run)
-        scoped.setattr(ResourceTaskIndex, "__init__", counted_init)
+        scoped.setattr(resource_projection, "measure_frame", observe_measure)
         got_off, got_cands = precompute_default_resource_cohorts(
             archived, context_resources, start, end, off_pack, [c1_pack, c2_pack]
         )
@@ -586,14 +578,15 @@ def test_cross_side_merging_and_same_side_view_dedup_match_solo_byte_for_byte(mo
     # Exact byte equivalence with independent solo baseline.
     assert canonical_json(got_off) == canonical_json(expected_off)
     assert canonical_json(got_cands) == canonical_json(expected_cands)
-    # Index reuse: official(1) + c1(1) + c2(2) = 4 indexes (down from 6 without same-side view dedup).
-    assert len(built_indexes) == 4
-    # Frame merging: 1 calendar project + 1 merged occupancy frame = 2 total ProjectFrame calls (down from 1 + 6 = 7).
-    assert len(frames) == 2
+    # Same-side identical views deduplicate measurements: no duplicate (index, resource, need),
+    # and M1/O1 are measured on 4 distinct task-sets (official 1 + c1 1 + c2 selected/full 2) instead of 6.
+    assert measured and len(measured) == len(set(measured))
+    measured_pairs = {(idx_id, kind, ref) for idx_id, kind, ref, _need in measured}
+    for resource in (MACHINE, OPERATOR):
+        assert sum(1 for _i, kind, ref in measured_pairs if (kind, ref) == (resource["kind"], resource["ref"])) == 4
 
     # Also verify streaming budget compliance under a tight budget limit (must still match byte-for-byte).
     resident_peaks = []
-    orig_measure_frame = resource_projection.measure_frame
 
     def track_budget(calendar, items):
         orig_measure_frame(calendar, items)
@@ -616,20 +609,25 @@ def test_cross_side_merging_and_same_side_view_dedup_match_solo_byte_for_byte(mo
 def test_prepare_batch_measures_isolates_truncated_and_overflowing_horizons():
     """Constraint #7: short cross-holiday operations near legal horizon limits never flip ``zero_capacity_reservation``
     when one index's horizon was truncated, and split frames when two windows' union exceeds 3661 policy days."""
-    archived = _multi_resource_calendar()
+    archived = _multi_resource_calendar(
+        machine_days={"2026-09-08": [("08:00", "09:00")]},
+        operator_days_by_id={OPERATOR2["saved_id"]: {"2026-09-08": []}},
+    )
     base = datetime(2026, 9, 9)
 
-    # Case A: near-limit legal 3659-day window (1 policy day of headroom) with two short cross-holiday planned tasks:
-    # M1 crosses 1 day left (18h overnight), M2 crosses 2 days left across a holiday (42h) -> horizon_extension refuses
-    # to widen first, so solo M1 is zero_capacity_reservation=None.
-    # index_b has a normal 7-day window with the same 18h overnight task on M1 -> extension widens by 1 day, so solo M1
-    # is zero_capacity_reservation=True. Their merged horizon would be exactly 3661 days (legal!), so only truncation
-    # isolation prevents index_a's M1 from flipping None -> True.
+    # Case A: near-limit legal 3659-day window (1 policy day of left headroom: 2026-09-08 is inside horizon, 2026-09-07
+    # is outside) with two short boundary-crossing planned tasks:
+    # - M1 (09-08 18:00..09-09 12:00) stays inside horizon and misses the 08:00-09:00 shift -> provably True;
+    # - M2 (09-07 08:00..09-09 02:00) extends past horizon on the left, but the queryable 2026-09-08 shift overlaps it
+    #   -> provably False (catches old occupancy_model skipping the truncated wing);
+    # - O2 on the same span has no shift on 2026-09-08 and extends past horizon -> genuinely unknown (None).
     long_start = base.isoformat()
     long_end = (base + timedelta(days=3659)).isoformat()
     short_start = base.isoformat()
     short_end = (base + timedelta(days=7)).isoformat()
     days_long_m1 = resource_calendar(archived, MACHINE, long_start, long_end)
+    days_long_m2 = resource_calendar(archived, MACHINE2, long_start, long_end)
+    days_long_o2 = resource_calendar(archived, OPERATOR2, long_start, long_end)
     days_short_m1 = resource_calendar(archived, MACHINE, short_start, short_end)
 
     rows_a = [
@@ -640,27 +638,36 @@ def test_prepare_batch_measures_isolates_truncated_and_overflowing_horizons():
             (base - timedelta(days=2) + timedelta(hours=8)).isoformat(),
             (base + timedelta(hours=2)).isoformat(),
             machine=MACHINE2,
+            operator=OPERATOR2,
         ),
     ]
     rows_b = [
         task("b-m1", "op:bm1", (base - timedelta(hours=6)).isoformat(), (base + timedelta(hours=12)).isoformat()),
     ]
     solo_a = measure(rows_a, long_start, long_end, archived, cross_window=True).window(MACHINE, days_long_m1)
+    solo_a2 = measure(rows_a, long_start, long_end, archived, cross_window=True).window(MACHINE2, days_long_m2)
+    solo_o2 = measure(rows_a, long_start, long_end, archived, cross_window=True).window(OPERATOR2, days_long_o2)
     solo_b = measure(rows_b, short_start, short_end, archived, cross_window=True).window(MACHINE, days_short_m1)
-    assert solo_a["zero_capacity_reservation"] is None
+    assert solo_a["zero_capacity_reservation"] is True
+    assert solo_a2["zero_capacity_reservation"] is False
+    assert solo_o2["zero_capacity_reservation"] is None
     assert solo_b["zero_capacity_reservation"] is True
 
     shared_budget = OccupancyBudget()
     idx_a = measure(rows_a, long_start, long_end, archived, cross_window=True, budget=shared_budget)
     idx_b = measure(rows_b, short_start, short_end, archived, cross_window=True, budget=shared_budget)
-    merged_a, merged_b = resource_streaming.measure_streamed(
+    merged_a, merged_a2, merged_o2, merged_b = resource_streaming.measure_streamed(
         [
             (idx_a, MACHINE, idx_a.window_needs(days_long_m1), days_long_m1),
+            (idx_a, MACHINE2, idx_a.window_needs(days_long_m2), days_long_m2),
+            (idx_a, OPERATOR2, idx_a.window_needs(days_long_o2), days_long_o2),
             (idx_b, MACHINE, idx_b.window_needs(days_short_m1), days_short_m1),
         ],
         ResourceTaskIndex.window,
     )
     assert merged_a == solo_a
+    assert merged_a2 == solo_a2
+    assert merged_o2 == solo_o2
     assert merged_b == solo_b
 
     # Case B: two normal 7-day windows separated across the calendar with short 18h/9h boundary-crossing operations

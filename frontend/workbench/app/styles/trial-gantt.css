@@ -299,6 +299,7 @@
   box-shadow: inset 0 0 0 1px var(--ui-choice-icon);
 }
 .trial-workspace :is(.tt-bar, .tt-baseline):focus-visible {
+  z-index: 1;
   outline: 2px solid var(--ui-text);
   outline-offset: 1px;
 }

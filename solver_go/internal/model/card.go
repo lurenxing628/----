@@ -35,17 +35,27 @@ type CardEnv struct {
 	cands  [][]MachineCandidate // 按工序行：本卡待排自制工序的候选（预设或松弛后的空预设，扣掉本卡证明的排除人员）
 	covers []pairCover          // AutoAssign 时按工序行：cands 的覆盖描述
 
-	expLo, exp    []uint32 // 批次 b 的解码目标是 exp[expLo[b]:expLo[b+1]]，按 (Seq, OpIdx) 升序
-	pendLo, pend  []uint32 // 批次 b 的待排（解码目标去掉预隔离）是 pend[pendLo[b]:pendLo[b+1]]
-	movable       []uint32 // 本卡有待排工序的批次（可移动批次），批次下标升序
-	avgProcUs     int64
-	latestFinish  []finishLimit // 按工序行，仅有待排工序受固定后道约束时建立
-	softDueFinish []finishLimit // 按工序行，仅有待排工序有有限批次交期时建立（仅作派工评分参考）
+	expLo, exp     []uint32 // 批次 b 的解码目标是 exp[expLo[b]:expLo[b+1]]，按 (Seq, OpIdx) 升序
+	pendLo, pend   []uint32 // 批次 b 的待排（解码目标去掉预隔离）是 pend[pendLo[b]:pendLo[b+1]]
+	movable        []uint32 // 本卡有待排工序的批次（可移动批次），批次下标升序
+	avgProcUs      int64
+	latestFinish   []finishLimit   // 按工序行，仅有待排工序受固定后道约束时建立
+	softDueFinish  []finishLimit   // 按工序行，仅有待排工序有有限批次交期时建立（仅作派工评分参考）
+	extGroupBounds []extGroupBound // 按合并外协组下标：未预隔离且无固定成员的可移动组统一放行下界与硬闭截止（不污染 f.hard）
 
 	chainLo []uint32      // AutoAssign 时建：批次 b 的需求链是 chains[chainLo[b]:chainLo[b+1]]
 	chains  []DemandChain // AutoAssign 时建：按（批次，首成员 (Seq, OpIdx)）升序
 
 	dispatchPreds, dispatchSuccs [][]uint32 // GraphMode 时建：工艺图就绪派工图（按工序行，OpIdx 升序）
+}
+
+// extGroupBound 是本卡一个可移动合并外协组（无固定成员且未预隔离）的统一硬约束：组开工下界取所有成员自身放行之大者，
+// 组硬闭截止取所有已知成员 FinishBy 之小者。
+type extGroupBound struct {
+	movable     bool
+	releaseUs   int64
+	hasFinishBy bool
+	finishByUs  int64
 }
 
 // Card 派生一张卡：种子 = 硬底种子 + 保留底盘；本卡待排 = Pending − 保留底盘；固定端点（硬底卡直接用准入时建好的硬底端点）；按有效
@@ -125,59 +135,6 @@ func (c *CardEnv) OpResources(i int) (machine, operator ResourceID) {
 // 排除人员，没有剩余人员的设备不进候选。双固定工序恰有一台一人。外协、种子与预隔离工序不读。
 func (c *CardEnv) Candidates(i int) []MachineCandidate { return c.cands[i] }
 
-// MarkHardRushResources 在 used（按 ResourceID）上标记硬底卡自制行 i（急单的待排自制工序或硬底自制种子）可能占用的资源，在硬底证
-// 明前的资源池上查：有效预设总算；自动派工且不是双预设时再并入资源池给的候选设备——只预设人员时是他的消费授权设备，只预设设备时是
-// 该设备本身，都不预设时是该工种的设备，资源池有该工种键时限在键下的设备里——设备上的合格剩余人员（消费授权人员，filterSkills 时还
-// 要有该工种资格，去掉本卡证明给 i 的排除人员）也并入；本卡证明给 i 排除了人员时，没有合格剩余人员的设备不算。只预设人员的工序证
-// 明不给排除人员（候选人员恰是该人员）。
-func (c *CardEnv) MarkHardRushResources(i int, used []bool) {
-	m, o := c.OpResources(i)
-	if m != NoResource {
-		used[m] = true
-	}
-	if o != NoResource {
-		used[o] = true
-	}
-	if !c.req.AutoAssign || m != NoResource && o != NoResource {
-		return
-	}
-	op := &c.req.SolveOps[i]
-	hp := &c.hardPool
-	allowed, inPool := hp.machinesByType[op.WorkTypeIdx]
-	inPool = inPool && op.HasWorkType
-	if o != NoResource {
-		for _, mach := range hp.machinesByOperator[uint32(o)-c.machineCount] {
-			if _, ok := slices.BinarySearch(allowed, mach); ok || !inPool {
-				used[mach] = true
-			}
-		}
-		return
-	}
-	var raw []ResourceID
-	if m == NoResource {
-		if inPool {
-			raw = allowed
-		}
-	} else if _, ok := slices.BinarySearch(allowed, m); ok || !inPool {
-		raw = []ResourceID{m}
-	}
-	excluded := c.proof.exhausted[i]
-	for _, mach := range raw {
-		hasOp := false
-		for _, oIdx := range hp.operatorsByMachine[mach] {
-			operator := c.operatorID(oIdx)
-			_, gone := slices.BinarySearch(excluded, operator)
-			if gone || hp.filterSkills && !c.qualifies(oIdx, op.HasWorkType, op.WorkTypeIdx) {
-				continue
-			}
-			used[operator], hasOp = true, true
-		}
-		if len(excluded) == 0 || hasOp {
-			used[mach] = true
-		}
-	}
-}
-
 // AddDemandMask 把挡住 op 全部候选的资源记上链首位 bit（只供 AutoAssign 下本卡待排自制工序调用）。
 // 挡住首对至少要占它的一侧，其余候选若共用另一侧，则仅两者组成的精确配对能全部挡住；采用静态独占语义，
 // 仅当该侧人员容量为 1 时才登记人员单侧与涉人精确配对掩码。exact 回调允许重复或与单侧掩码重叠，由调用方按位或吸收。
@@ -209,11 +166,27 @@ func (c *CardEnv) DemandChains(batch uint32) []DemandChain {
 // AvgProcUs 是本卡待排自制工序必需工时的向上取整平均数；没有待排自制工序或工时全为 0 时为一小时。
 func (c *CardEnv) AvgProcUs() int64 { return c.avgProcUs }
 
-// ReleaseUs 是本卡待排工序 i 的放行下界。
-func (c *CardEnv) ReleaseUs(i int) int64 { return c.windows.releaseUs(&c.Frame, i) }
+// IsMovableExtGroup 是合并外协组 g 在本卡无固定成员且存在未预隔离待排成员（成员共享组开工下界、组周期与组硬闭截止）。
+func (c *CardEnv) IsMovableExtGroup(g uint32) bool {
+	return int(g) < len(c.extGroupBounds) && c.extGroupBounds[g].movable
+}
 
-// FinishBy 是本卡待排工序 i 的可达固定后道闭截止。
-func (c *CardEnv) FinishBy(i int) (int64, bool) { return c.windows.finishBy(i) }
+// ReleaseUs 是本卡待排工序 i 的放行下界（可移动合并外协组成员统一取组内所有成员自身放行之大者）。
+func (c *CardEnv) ReleaseUs(i int) int64 {
+	if op := &c.req.SolveOps[i]; op.HasExtGroup && !c.IsSeed(i) && c.IsMovableExtGroup(op.ExtGroupIdx) {
+		return c.extGroupBounds[op.ExtGroupIdx].releaseUs
+	}
+	return c.windows.releaseUs(&c.Frame, i)
+}
+
+// FinishBy 是本卡待排工序 i 的可达固定后道闭截止（可移动合并外协组成员统一取组内所有已知成员闭截止之小者）。
+func (c *CardEnv) FinishBy(i int) (int64, bool) {
+	if op := &c.req.SolveOps[i]; op.HasExtGroup && !c.IsSeed(i) && c.IsMovableExtGroup(op.ExtGroupIdx) {
+		g := &c.extGroupBounds[op.ExtGroupIdx]
+		return g.finishByUs, g.hasFinishBy
+	}
+	return c.windows.finishBy(i)
+}
 
 // LatestFinish 是派工参考的最迟完工，已从固定后道截止中扣除中间工序所需时间。
 func (c *CardEnv) LatestFinish(i int) (int64, bool) {

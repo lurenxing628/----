@@ -7,7 +7,7 @@ import GanttRouteList from './GanttRouteList.jsx';
 import PointContract from './PointContract.js';
 import WorkbenchControls from './WorkbenchControls.jsx';
 import { PlanSegmentUI } from './PlanGantt.jsx';
-import { errorText } from './WorkbenchReferences.jsx';
+import { errorText } from './WorkbenchErrorCopy.js';
 import ArrangementExecutor from './ArrangementExecutor.js';
 import {
   DelayDiagnosisSummary,

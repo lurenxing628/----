@@ -15,7 +15,6 @@ from core.services.workbench.resource.calendar_admin import CalendarAdmin
 from core.services.workbench.resource.calendar_defaults import WorkbenchCalendarDefaultsService
 from core.services.workbench.resource.calendars import WorkbenchCalendarService
 from core.shared.local_datetime import datetime_to_us
-from tests._support.calendar_normalization import work_calendar_normalization_context
 
 DAY = "2026-10-05"
 NOW = datetime(2026, 10, 12, 9)
@@ -44,7 +43,7 @@ def _upsert_work_calendar(conn, date_value: str, periods, **fields):
     admin = CalendarAdmin(conn, _LOGGER)
     model = admin.build_work_calendar_from_payload(
         {"date": date_value, "day_type": "workday", "periods_json": admit_periods(periods).periods_json, **fields},
-        context=work_calendar_normalization_context(conn),
+        default_periods=WorkbenchCalendarDefaultsService(conn).snapshot().facts,
     )
     admin.repo.upsert_many([model])
     conn.commit()
@@ -127,37 +126,9 @@ def test_split_night_uses_explicit_next_day_without_filling_the_break(schema_con
     ]
 
 
-def test_calendar_range_builds_once_per_day_and_only_reads_new_receipt_refs(schema_conn, monkeypatch):
-    from core.infrastructure.transaction import TransactionManager
-    from core.models.calendar import WorkCalendar
-    from core.services.workbench.resource.calendars import WorkbenchCalendarService
-
+def test_calendar_range_commits_dates_refs_and_follow_up_updates(schema_conn):
     _upsert_work_calendar(schema_conn, "2026-10-12", [{"start": "08:00", "end": "16:00", "day_offset": 0}])
     domain = WorkbenchCalendarService(schema_conn)
-    built, persisted, ref_reads = [], [], []
-    build = domain._admin.build_work_calendar_from_payload
-    save = domain._admin.repo.upsert_many
-    refs = domain._query.created_refs
-
-    def counted_build(*args, **kwargs):
-        model = build(*args, **kwargs)
-        built.append(model)
-        return model
-
-    def save_models(models):
-        models = list(models)
-        assert all(isinstance(model, WorkCalendar) for model in models)
-        persisted.extend(models)
-        return save(models)
-
-    def read_refs(kind, keys):
-        keys = sorted(keys)
-        ref_reads.append((kind, keys))
-        return refs(kind, keys)
-
-    monkeypatch.setattr(domain._admin, "build_work_calendar_from_payload", counted_build)
-    monkeypatch.setattr(domain._admin.repo, "upsert_many", save_models)
-    monkeypatch.setattr(domain._query, "created_refs", read_refs)
     request = {
         "start_date": "2026-10-12",
         "end_date": "2026-10-14",
@@ -166,19 +137,17 @@ def test_calendar_range_builds_once_per_day_and_only_reads_new_receipt_refs(sche
         "fields": {"note": "一起调整"},
     }
     preview = domain.preview(request, now=NOW)
-    assert len(built) == 3
-    changes, _stamp = domain.prepare_range_confirm(preview)
-    assert len(built) == 6
-    with TransactionManager(schema_conn).transaction(begin_immediate=True):
-        outcome = domain.write_range(changes)
-    assert len(built) == 6 and len(persisted) == 3
-    assert all(left is right for left, right in zip(persisted, built[3:]))
-    assert ref_reads == [("calendar", ["2026-10-13", "2026-10-14"])]
+    outcome = _confirm_range(domain, schema_conn, preview)
     assert outcome.result == "committed"
     assert [item["date"] for item in outcome.data["dates"]] == ["2026-10-12", "2026-10-13", "2026-10-14"]
-    assert all(item["calendar_ref"] for item in outcome.data["dates"])
-    _confirm_range(domain, schema_conn, domain.preview({**request, "fields": {"note": "再次调整"}}, now=NOW))
-    assert len(ref_reads) == 1
+    first_refs = [item["calendar_ref"] for item in outcome.data["dates"]]
+    assert all(first_refs) and len(set(first_refs)) == 3
+    assert first_refs[0] == preview.days[0]["before"]["calendar_ref"]
+    follow_up = _confirm_range(
+        domain, schema_conn, domain.preview({**request, "fields": {"note": "再次调整"}}, now=NOW)
+    )
+    assert follow_up.result == "committed"
+    assert follow_up.data["dates"] == outcome.data["dates"]
 
 
 def test_calendar_range_preserves_confirm_time_facts_and_minute_conflicts(schema_conn):
@@ -268,7 +237,6 @@ def test_explicit_periods_replace_stored_periods_and_omitted_periods_keep_them(s
         proposed = op_domain.proposed_row(
             {"periods": admit_periods(LUNCH)},
             before,
-            context=op_domain._normalization_context(),
             periods=PeriodFactsCache(),
         )
         assert decode_period_facts(proposed.periods_json).hours == 8

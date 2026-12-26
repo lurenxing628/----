@@ -285,31 +285,26 @@ func occSweep(entries []occSweepEntry, lo, hi int64, cap uint8) []occConflictSpa
 	return out
 }
 
-// appendSegments 输出 c 的扫描段（层数大于 0 的段）；只要并发段时丢弃单层段，返回是否丢弃过。
-func (m *occModel) appendSegments(multiOnly bool, resp *wire.ProjectResponse) bool {
-	truncated := false
+// appendSegments 输出 c 的扫描段（层数大于 0 的段）。
+func (m *occModel) appendSegments(resp *wire.ProjectResponse) {
 	for _, r := range m.runs {
-		switch {
-		case r.layers == 0:
-		case multiOnly && r.layers == 1:
-			truncated = true
-		default:
-			resp.OccSegments = append(resp.OccSegments, wire.OccSegmentRow{StartUs: r.lo, EndUs: r.hi, Layers: r.layers})
+		if r.layers == 0 {
+			continue
 		}
+		resp.OccSegments = append(resp.OccSegments, wire.OccSegmentRow{StartUs: r.lo, EndUs: r.hi, Layers: r.layers})
 	}
-	return truncated
 }
 
 // appendConflictSegments 输出超容（q > 0）且落在许可班段内的块，每块在严格落在块内的工序并集端点处再切分；
-// 子段的层数取所在块的真实冲突层数（q + cap），工序取并集与子段相交的工序（工序秩升序）。
+// 子段的层数与工序数均取并集与子段相交的活跃工序数（工序秩升序）。
 func (m *occModel) appendConflictSegments(resp *wire.ProjectResponse) {
-	var blocks []occRun
+	var blocks []calendar.Span
 	for _, r := range m.excess {
 		if r.layers == 0 {
 			continue
 		}
 		for _, a := range m.allowedIn(r.lo, r.hi) {
-			blocks = append(blocks, occRun{lo: max(r.lo, a.StartUs), hi: min(r.hi, a.EndUs), layers: r.layers + uint32(m.cap)})
+			blocks = append(blocks, calendar.Span{StartUs: max(r.lo, a.StartUs), EndUs: min(r.hi, a.EndUs)})
 		}
 	}
 	byStart := slices.Clone(m.opPieces)
@@ -323,7 +318,7 @@ func (m *occModel) appendConflictSegments(resp *wire.ProjectResponse) {
 	var active []occOpPiece
 	next := 0
 	for _, b := range blocks {
-		cuts := append(append([]int64{b.lo}, points[countAtMost(points, b.lo):countBelow(points, b.hi)]...), b.hi)
+		cuts := append(append([]int64{b.StartUs}, points[countAtMost(points, b.StartUs):countBelow(points, b.EndUs)]...), b.EndUs)
 		for c := 0; c+1 < len(cuts); c++ {
 			x := cuts[c]
 			for ; next < len(byStart) && byStart[next].lo <= x; next++ {
@@ -335,8 +330,9 @@ func (m *occModel) appendConflictSegments(resp *wire.ProjectResponse) {
 				ops[i] = p.op
 			}
 			slices.Sort(ops)
+			n := uint32(len(ops))
 			resp.OccConflictSegments = append(resp.OccConflictSegments, wire.OccConflictSegmentRow{
-				StartUs: x, EndUs: cuts[c+1], Layers: b.layers, OpCount: uint32(len(ops)),
+				StartUs: x, EndUs: cuts[c+1], Layers: n, OpCount: n,
 			})
 			for _, op := range ops {
 				resp.OccConflictSegmentOps = append(resp.OccConflictSegmentOps, wire.OccOpRow{OpIdx: op})

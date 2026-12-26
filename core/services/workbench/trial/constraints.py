@@ -10,9 +10,8 @@ from typing import AbstractSet, Any, Dict, Iterable, Mapping, Optional, Tuple, U
 from core.models.enums import RetentionReason
 from core.models.schedule_arrangement import SchedulePointEvidence, is_point_work
 from core.models.workbench_trial import reject, same_arrangement
-from core.services.scheduler.execution.execution_ledger_guard import PAUSED_REMAINING_UNKNOWN_CODE
 from core.services.workbench.facts.candidate_facts import OccupiedSegmentTuple
-from core.services.workbench.facts.plan_closeout import MERGED_CYCLE_SPLIT_CODE, is_valid_completed_execution
+from core.services.workbench.facts.plan_closeout import is_valid_completed_execution
 from core.services.workbench.facts.trial_source_candidate import CandidateTrialSource
 from core.services.workbench.facts.zero_duration import PointEventError, completed_point_evidence, point_work_quantity
 from core.services.workbench.run.fixed_topology import topology_bounds
@@ -46,12 +45,6 @@ _ORIGINAL_ROLES = {
     "execution_seed": COMPLETED_ACTUAL,
     "group_actual_derived": MERGED_EXTERNAL_ACTUAL,
 }
-_ARCHIVED_PAUSED_BLOCKER_CODES = frozenset(
-    (
-        PAUSED_REMAINING_UNKNOWN_CODE,
-        "execution_anchor_unproven",
-    )
-)
 
 
 def point_witness(span, arrangement, *, original) -> Optional[SchedulePointEvidence]:
@@ -545,40 +538,6 @@ def _archived_merged_cycles(saved: Mapping[str, Any]) -> Dict[str, Tuple[datetim
     return {ref: admitted_times(cycle) for ref, cycle in saved["merged_cycles"].items()}
 
 
-def _archived_admitted_paused_refs(
-    rows,
-    saved: Mapping[str, Any],
-    execution: Mapping[str, Dict[str, Any]],
-    active_refs: AbstractSet[str],
-) -> AbstractSet[str]:
-    """Active internal paused rows whose save-time ledger guard admitted a ``paused`` disposition: each active
-    internal row in ``started``/``partial`` state with ``open_pause`` set, carrying neither a task-level execution
-    or pause blocker nor a batch-level merged external cycle split in ``saved["validation"]["issues"]``."""
-    candidates = [
-        row
-        for row in rows
-        if row["operation_ref"] in active_refs
-        and row["original"]["operation"]["source"] == "internal"
-        and execution[row["operation_ref"]]["execution_state"] in ("started", "partial")
-        and execution[row["operation_ref"]]["open_pause"] is not None
-    ]
-    if not candidates:
-        return frozenset()
-    blocked_tasks = set()
-    split_batches = set()
-    for item in saved["validation"]["issues"]:
-        code = item["code"]
-        if code in _ARCHIVED_PAUSED_BLOCKER_CODES and "task_ref" in item:
-            blocked_tasks.add(item["task_ref"])
-        elif code == MERGED_CYCLE_SPLIT_CODE:
-            split_batches.add(item["batch_id"])
-    return frozenset(
-        row["operation_ref"]
-        for row in candidates
-        if row["task_ref"] not in blocked_tasks and row["original"]["batch"]["batch_id"] not in split_batches
-    )
-
-
 def build_archived_trial_intervals(
     rows,
     origin,
@@ -590,9 +549,8 @@ def build_archived_trial_intervals(
     """Every row of a saved scenario (``saved``, its admitted metadata) settled over its saved execution snapshot
     (``settle_archived_rows``), the rows its save found effective (``active_refs``) on their current arrangement,
     merged external cycles (``_archived_merged_cycles``), continuation tails (``_archived_continuation_tails``) and
-    admitted paused remainders (``_archived_admitted_paused_refs``)."""
+    admitted paused remainders (``saved["admitted_paused_refs"]``)."""
     tails = _archived_continuation_tails(saved)
-    paused_refs = _archived_admitted_paused_refs(rows, saved, execution, active_refs)
     return trial_intervals(
         settle_archived_rows(
             rows,
@@ -601,6 +559,6 @@ def build_archived_trial_intervals(
             active_refs=active_refs,
             merged_cycles=_archived_merged_cycles(saved),
             continuation_tails=tails,
-            admitted_paused_refs=paused_refs,
+            admitted_paused_refs=frozenset(saved["admitted_paused_refs"]),
         )
     )

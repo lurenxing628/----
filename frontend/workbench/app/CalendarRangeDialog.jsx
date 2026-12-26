@@ -1,25 +1,25 @@
-import React from './shared/runtime/react.js';
 import K from './CalendarContract.js';
-import APSResourceAPI from './resource-api.js';
-import { usePublishedPreview } from './shared/session/preview-session.js';
+import { Fields, fieldPaths, Policy, Segment } from './CalendarFields.jsx';
 import {
   Button,
   CommandAction,
+  EmptyState,
   ErrorBox,
+  Field,
   Issues,
   Modal,
-  Field,
-  focusFirstInvalid,
   Pager,
-  EmptyState,
+  useFormErrorReveal,
 } from './ResourceControls.jsx';
-import { Fields, Segment, Policy, fieldPaths } from './CalendarFields.jsx';
-import { SavedResult } from './shared/ui/SavedResult.jsx';
 import { Feedback } from './ResourceForms.jsx';
+import APSResourceAPI from './resource-api.js';
+import { dateRange, monthRange } from './shared/contract/kit.js';
+import React from './shared/runtime/react.js';
+import { usePublishedPreview } from './shared/session/preview-session.js';
+import { SavedResult } from './shared/ui/SavedResult.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
-import { monthRange, dateRange } from './shared/contract/kit.js';
 
 function RangePreview({ result, page, setPage, onBack, disabled }) {
   const data = result.data,
@@ -101,6 +101,8 @@ function CalendarRangeDialog({ month, defaultPeriods, command, onClose, settleme
     [page, setPage] = React.useState(1);
   const dialogIdentity = React.useRef({}),
     formRef = React.useRef(null),
+    previewErrorRef = React.useRef(null),
+    commandFeedbackRef = React.useRef(null),
     formId = React.useId();
   const guardId = 'calendar-range-' + formId;
   const leaseRef = React.useRef(null),
@@ -190,9 +192,8 @@ function CalendarRangeDialog({ month, defaultPeriods, command, onClose, settleme
     if (command.unconfirmed) command.abandon();
     onClose();
   }
-  React.useEffect(() => {
-    if (shownError || command.error) focusFirstInvalid(formRef.current);
-  }, [shownError, command.error]);
+  useFormErrorReveal({ error: [error, previewSession.error], scopeRef: formRef, feedbackRef: previewErrorRef });
+  useFormErrorReveal({ error: command.error, scopeRef: formRef, feedbackRef: commandFeedbackRef });
   React.useEffect(() => {
     if (done) leaseRef.current = null;
   }, [done]);
@@ -421,17 +422,20 @@ function CalendarRangeDialog({ month, defaultPeriods, command, onClose, settleme
           {loading && <p role="status">正在读取全部命中日期并计算变更前后配置…</p>}
           {result && <RangePreview result={result} page={page} setPage={setPage} onBack={back} disabled={disabled} />}
           <ErrorBox
+            ref={previewErrorRef}
             error={shownError}
             excludePaths={
               result ? [] : ['start_date', 'end_date'].concat(range.operation === 'upsert' ? fieldPaths(value) : [])
             }
           />
           <Issues issues={result ? result.warnings : undefined} />
-          <Feedback
-            command={command}
-            excludePaths={result || shownError ? [] : range.operation === 'upsert' ? fieldPaths(value) : []}
-            settlement={settlement}
-          />
+          <div ref={commandFeedbackRef}>
+            <Feedback
+              command={command}
+              excludePaths={result || shownError ? [] : range.operation === 'upsert' ? fieldPaths(value) : []}
+              settlement={settlement}
+            />
+          </div>
           {done && <SavedResult settlement={settlement} subject="工作日历" />}
         </form>
       </Modal>

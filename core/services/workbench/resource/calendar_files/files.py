@@ -44,10 +44,12 @@ from core.models.workbench_command import (
 from core.models.workbench_resource_action import (
     action_row,
     reject_action_row,
+    reject_duplicate_rows,
 )
 from core.models.workbench_resource_file_source import PreparedImportSource
 from core.models.workbench_table_descriptor import WHITESPACE_ONLY_CELL_MESSAGE
-from core.services.workbench.command_prefetch import write_stamp
+from core.services.workbench.command_prefetch import DomainRevisionStamp, revision_stamp
+from core.services.workbench.facts.source_revisions import CALENDAR_WRITE_SOURCE_KEYS
 from core.shared.stored_dates import stored_day
 
 from ..calendar_reading import is_working_row
@@ -245,15 +247,7 @@ def prepare_static_calendar_rows(
         staged.append((row, ref_fields, parsed_day, clock_minutes, parsed))
 
     for repeated in seen.values():
-        if len(repeated) > 1:
-            numbers = ", ".join(str(item["row"]) for item in repeated)
-            for item in repeated:
-                reject_action_row(
-                    item,
-                    duplicate_subject + "在文件里出现了多次，这些行都没有导入：第 " + numbers + " 行。请只保留一行。",
-                    field="date",
-                    code="duplicate_entry",
-                )
+        reject_duplicate_rows(repeated, field="date", subject=duplicate_subject)
 
     prepared: List[PreparedCalendarRow] = []
     ui_map = UI_FIELDS[kind]
@@ -307,11 +301,11 @@ class WorkbenchCalendarFileService:
             reading = self._read(prepared.parsed()[0])
         return self._preview_import(prepared, reading)[0]
 
-    def prepare_confirm(self, preview) -> Tuple[PreparedImportConfirm, Any]:
-        """确认的第一、二阶段：短读事务读回文件涉及日期的事实并取写入标记，读事务外按保留源重算预检、与原预检整批核对。"""
+    def prepare_confirm(self, preview) -> Tuple[PreparedImportConfirm, DomainRevisionStamp]:
+        """确认的第一、二阶段：短读事务读回文件涉及日期的事实并取域修订标记，读事务外按保留源重算预检、与原预检整批核对。"""
         with self.tx.transaction():
             reading = self._read(preview.source.parsed()[0])
-            stamp = write_stamp(self.conn)
+            stamp = revision_stamp(self.conn, CALENDAR_WRITE_SOURCE_KEYS)
         current, calendars = self._preview_import(preview.source, reading)
         body = preview.check_current(current)
         writes = [calendars[row["row"]] for row in body["rows"] if row["result"] != "unchanged"]

@@ -216,7 +216,7 @@ class BackupManager:
         tmp_path = backup_path + ".tmp"
 
         try:
-            with maintenance_window(self.db_path, logger=self.logger, action="backup"):
+            with maintenance_window(self.db_path):
                 try:
                     remove_fixed_file(tmp_path)
                     fd = create_fixed_file_exclusive(tmp_path)
@@ -242,7 +242,7 @@ class BackupManager:
                         os.replace(tmp_path, backup_path)
                     except OSError as exc:
                         try:
-                            os.lstat(backup_path)
+                            os.stat(backup_path)
                         except FileNotFoundError:
                             raise BackupPrePublishError(
                                 f"发布备份文件失败且未生成正式文件（{backup_name}）：{exc}"

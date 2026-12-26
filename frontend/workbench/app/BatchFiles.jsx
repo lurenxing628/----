@@ -1,17 +1,17 @@
-import React from './shared/runtime/react.js';
-import B from './BatchContract.js';
 import APSBatchAPI from './BatchAPI.js';
-import T from './WorkbenchTerms.js';
-import { Button, CommandAction, Modal, ErrorBox, Issues, Icon, Field } from './ResourceControls.jsx';
-import APSWorkbenchTransport from './shared/network/transport.js';
+import B from './BatchContract.js';
 import { display, rawDateEntry } from './BatchControls.jsx';
-import { useImportFlow } from './shared/session/useImportFlow.js';
-import { ImportTemplateRow, ImportFilePicker } from './shared/ui/ImportDialogShell.jsx';
-import WorkbenchFormat from './WorkbenchFormat.js';
+import { Button, CommandAction, ErrorBox, Field, Icon, Issues, Modal } from './ResourceControls.jsx';
 import { Feedback } from './ResourceForms.jsx';
-import { usePublishedPreview, useOneStepExport, useIssueSheet } from './shared/session/preview-session.js';
+import APSWorkbenchTransport from './shared/network/transport.js';
+import React from './shared/runtime/react.js';
 import { useAsyncAction } from './shared/session/async-action.js';
+import { useIssueSheet, useOneStepExport, usePublishedPreview } from './shared/session/preview-session.js';
+import { useImportFlow } from './shared/session/useImportFlow.js';
+import { ImportFilePicker, ImportTemplateRow } from './shared/ui/ImportDialogShell.jsx';
+import WorkbenchFormat from './WorkbenchFormat.js';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
+import T from './WorkbenchTerms.js';
 
 // 类型、魔数与带正确后缀的文件名都已由 transport.download 校验（BatchAPI 只收 XLSX），这里直接按后端文件名存盘。
 const save = (download) => {
@@ -158,6 +158,7 @@ function BatchFiles({ mode: operation, scope, selected, ticket, command, onClose
     guardMessage: '批次导入还没有完成，离开会放弃已选文件、预检结果或未确认的提交。',
     unconfirmedMessage:
       '上次批次导入操作尚未收到结果，可能已生效；离开将无法核对本次结果，请先点「重试并核对结果」或刷新列表核对。',
+    extraErrors: [error, template.error, exporter.error, sheet.error],
     onCommitted: importing ? onCommitted : undefined,
     onClose,
     onCleanup: () => {
@@ -166,7 +167,7 @@ function BatchFiles({ mode: operation, scope, selected, ticket, command, onClose
       template.cancel();
     },
   });
-  const { expired, checkExpired, guardOwner } = flow;
+  const { expired, checkExpired, replayExpired, guardOwner } = flow;
   function invalidate() {
     command.clearRejection({ includeStale: true });
     previewSession.clear();
@@ -324,24 +325,26 @@ function BatchFiles({ mode: operation, scope, selected, ticket, command, onClose
                   >
                     {hasRecheck ? '重新预检' : '开始预检'}
                   </Button>
-                  <CommandAction
-                    pending={command.unconfirmed}
-                    busy={command.busy}
-                    locked={locked}
-                    onReplay={replayImport}
-                  >
-                    {preview && (
-                      <Button
-                        transfer="import"
-                        className={'btn ' + (replacing ? 'danger' : 'primary')}
-                        disabled={importBlocked}
-                        reason={importReason}
-                        onClick={confirmImport}
-                      >
-                        确认导入
-                      </Button>
-                    )}
-                  </CommandAction>
+                  {!replayExpired && (
+                    <CommandAction
+                      pending={command.unconfirmed}
+                      busy={command.busy}
+                      locked={locked}
+                      onReplay={replayImport}
+                    >
+                      {preview && (
+                        <Button
+                          transfer="import"
+                          className={'btn ' + (replacing ? 'danger' : 'primary')}
+                          disabled={importBlocked}
+                          reason={importReason}
+                          onClick={confirmImport}
+                        >
+                          确认导入
+                        </Button>
+                      )}
+                    </CommandAction>
+                  )}
                 </>
               )
             ) : (
@@ -356,8 +359,8 @@ function BatchFiles({ mode: operation, scope, selected, ticket, command, onClose
           </>
         }
       >
-        <div className="modal-b form">
-          <ErrorBox error={shownError} />
+        <div className="modal-b form" ref={flow.scopeRef}>
+          <ErrorBox ref={flow.previewFeedbackRef} error={shownError} />
           {template.notice && <p role="status">{template.notice}</p>}
           {importing ? (
             <>
@@ -399,7 +402,8 @@ function BatchFiles({ mode: operation, scope, selected, ticket, command, onClose
                 />
               )}
               <p className="iohint">
-                批次号留空时按“计划号-图号”生成，只填了空格不算留空；零件工艺齐全的新批次导入时自动生成工序，工艺未齐的补齐后在批次列表点「批量生成工序」。更新时空白单元格保留原值。状态和当前有效齐套只供核对，不导入。
+                批次号留空时按“计划号-图号”生成；全部可填写列只填空格会报错（不算留空）。零件工艺齐全的新批次导入时自动生成工序，工艺未齐的补齐后在批次列表点「批量生成工序」。更新时真正留空的单元格保留原值；交期、齐套日期、备注三列填“清除”可清除（字面就是“清除”时写
+                \清除）。状态和当前有效齐套只供核对，不导入。
               </p>
               {preview && (
                 <>
@@ -501,7 +505,9 @@ function BatchFiles({ mode: operation, scope, selected, ticket, command, onClose
               </label>
             </div>
           )}
-          <Feedback command={command} />
+          <div ref={flow.commandFeedbackRef}>
+            <Feedback command={command} />
+          </div>
           {done && importing && command.result && <p role="status">{batchImportSummary(command.result)}</p>}
         </div>
       </Modal>

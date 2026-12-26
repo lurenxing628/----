@@ -17,14 +17,9 @@ import CalendarRangeDialog from './CalendarRangeDialog.jsx';
 import { SavedNotice, savedNotice } from './ResourceForms.jsx';
 import { failure, thisMonth } from './shared/contract/kit.js';
 
-// 假期默认效率不是 known 时查这张表，后端只产出这两种（calendar_summary.py 的 _holiday_efficiency）。
-const statusLabels = { not_configured: '未填写', unavailable: '暂无数据' };
-// 默认规则只写班表汇总里真实读到的值：标准工时恒有读数，假期默认效率没填写或读不懂时如实说明，不把 8 小时、周末休息这类假设写死在图例里。
 function DefaultRules({ value }) {
-  const holiday = value.holiday_default_efficiency;
   const standardText = WorkbenchFormat.hoursMinutes(value.standard_hours.value);
-  const holidayText =
-    holiday.status === 'known' ? WorkbenchFormat.efficiency(holiday.value) : statusLabels[holiday.status];
+  const holidayText = WorkbenchFormat.efficiency(value.holiday_default_efficiency.value);
   return (
     <>
       <p>

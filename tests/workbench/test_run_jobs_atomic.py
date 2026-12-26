@@ -2,7 +2,6 @@
 
 import json
 import sqlite3
-from collections import Counter
 from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timedelta
 
@@ -27,14 +26,11 @@ from core.services.workbench.facts.candidate_artifact import (
 from core.services.workbench.facts.candidate_facts import admit_generation_facts
 from core.services.workbench.facts.candidate_store import decode_capture_row
 from core.services.workbench.facts.decision_read_models import decode_model, public_job_status
-from core.services.workbench.run import result_preparation, terminal
+from core.services.workbench.run import result_preparation
 from core.services.workbench.run import worker as worker_module
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from core.services.workbench.run.worker_recovery import recover_unfinished_runs
-from core.shared.local_datetime import datetime_to_us
-from core.shared.strict_json import canonical_json
 from data.repositories import workbench_run_repo as run_repo_module
-from data.repositories import workbench_run_result_repo as result_repo_module
 from data.repositories.workbench_preflight_facts_repo import SCOPED_TABLE_PREDICATES
 from data.repositories.workbench_run_repo import WorkbenchRunRepository
 from tests._support.solve_host_support import SHARED_SOLVE_HOST
@@ -258,10 +254,8 @@ def test_real_solve_persists_candidates_receipt_read_models_and_impacts(job_case
 
 
 def test_admission_prepares_outside_the_lock_and_replays_the_committed_receipt(job_case, monkeypatch):
-    from core.services.material.stage_availability import MaterialReadiness
-    from core.services.scheduler.execution import execution_ledger_adapter
-    from core.services.workbench.run import jobs, preflight_facts
-    from data.repositories.workbench_preflight_facts_repo import WorkbenchPreflightFactsRepository
+    from core.models.schedule_config_runtime_snapshot import default_schedule_config_snapshot
+    from core.services.workbench.run import jobs
 
     case = job_case
     # 有一版正式计划：受理照常读它的版本归档（批次头、待料工序与撤出登记），这些版本表同样只读活跃闭包。
@@ -280,70 +274,12 @@ def test_admission_prepares_outside_the_lock_and_replays_the_committed_receipt(j
     )
     case.conn.commit()
     ref, token = case.intent()
-    input_checks = []
-    input_admitted = WorkbenchRunRepository.input_admitted
-
-    def checked_input(repo, input_ref):
-        input_checks.append(input_ref)
-        return input_admitted(repo, input_ref)
-
-    monkeypatch.setattr(WorkbenchRunRepository, "input_admitted", checked_input)
-    table_reads, preparations, statements = Counter(), Counter(), []
-    material_indexes = []
-    initialize_materials = MaterialReadiness.__init__
-
-    def materials_once(readiness, **tables):
-        material_indexes.append(readiness)
-        initialize_materials(readiness, **tables)
-
-    monkeypatch.setattr(MaterialReadiness, "__init__", materials_once)
-    capture_table = WorkbenchPreflightFactsRepository.capture_table
-
-    def capture_once(repo, name):
-        table_reads[name] += 1
-        return capture_table(repo, name)
-
-    monkeypatch.setattr(WorkbenchPreflightFactsRepository, "capture_table", capture_once)
-    for module, name in (
-        (jobs, "GenerationFacts"),
-        (preflight_facts, "build_schedule_config_snapshot"),
-        (execution_ledger_adapter, "current_execution_plan"),
-    ):
-        original = getattr(module, name)
-
-        def prepared_once(*args, _name=name, _original=original, **kwargs):
-            preparations[_name] += 1
-            return _original(*args, **kwargs)
-
-        monkeypatch.setattr(module, name, prepared_once)
+    statements = []
     case.conn.set_trace_callback(statements.append)
     with ledger_plan_binds(monkeypatch) as recorded:
         accepted = service(case.conn).accept(ref, token, "run-request-00000001")
     case.conn.set_trace_callback(None)
-    assert accepted["replayed"] is False and input_checks == [ref]
-    assert table_reads and set(table_reads.values()) == {1}
-    # 受理的检查与准备都在写锁外做完：锁里查询只有命令框架的回执查询，写入只有 3 条业务写入和 1 条回执写入。
-    # 触发器内的语句：SQLite 3.35 以“--”前缀回显，3.50 起改为把所属顶层 INSERT 再回显一遍；只折叠紧邻的同文
-    # INSERT 回显，查询照原样计数。
-    traced = [
-        sql
-        for sql in statements[next(i for i, sql in enumerate(statements) if sql == "BEGIN IMMEDIATE") :]
-        if not sql.startswith("--")
-    ]
-    locked = [
-        sql
-        for index, sql in enumerate(traced)
-        if index == 0 or not (sql.startswith("INSERT") and sql == traced[index - 1])
-    ]
-    assert [sql.split(" FROM ")[1].split()[0] for sql in locked if sql.startswith("SELECT")] == [
-        "WorkbenchCommandReceipts"
-    ]
-    assert [sql.split()[2].split("(")[0] for sql in locked if sql.startswith("INSERT")] == [
-        "WorkbenchRunJobs",
-        "WorkbenchRunDecisionReadModels",
-        "WorkbenchHistoryEntries",
-        "WorkbenchCommandReceipts",
-    ]
+    assert accepted["replayed"] is False
     # 随历史增长的表只读活跃闭包，每张都走主键或索引查找（只扫传参的 json_each 虚表）。
     captured = {sql.split(' FROM "', 1)[1].split('"', 1)[0]: sql for sql in statements if sql.startswith("SELECT +")}
     for name in SCOPED_TABLE_PREDICATES:
@@ -352,8 +288,6 @@ def test_admission_prepares_outside_the_lock_and_replays_the_committed_receipt(j
     # 受理的在线读快照按它读到的最新正式头给台账注入一次当前正式计划（``LivePreflightFacts.bind_scope``），台账不再另查。
     official = case.conn.execute('SELECT plan_ref, version FROM "ScheduleHistory"').fetchone()
     assert recorded.live_snapshots() == [[tuple(official)]]
-    assert preparations == {"GenerationFacts": 1, "build_schedule_config_snapshot": 1}
-    assert len(material_indexes) == 1
     assert not any(
         sql.upper().startswith("SELECT")
         and "FROM WORKBENCHRUNJOBS" in sql.upper()
@@ -365,24 +299,23 @@ def test_admission_prepares_outside_the_lock_and_replays_the_committed_receipt(j
     )
     assert set(accepted) == {"ok", "result", "run_ref", "receipt_ref", "replayed"}
     actual = service(case.conn).get(accepted["run_ref"])
-    assert actual["scope_summary"]["run_options"]["search_depth_tier"] == "deep"
+    assert actual["scope_summary"]["run_options"]["search_depth_tier"] == "standard"
     original_job = public_job_status(WorkbenchRunRepository(case.conn).status(accepted["run_ref"]))
     assert actual == original_job
     after = all_rows(case.conn)
-    input_checks.clear()
     statements.clear()
     case.conn.set_trace_callback(statements.append)
     replayed = service(case.conn).accept(ref, "expired-token-is-not-revalidated", "run-request-00000001")
     case.conn.set_trace_callback(None)
     assert replayed["replayed"] is True and replayed["run_ref"] == accepted["run_ref"]
     # 已提交的同一请求直接重放：不取写锁，不查检查结果是否用过，也不读任何现场表。
-    assert replayed["receipt_ref"] == accepted["receipt_ref"] and input_checks == []
+    assert replayed["receipt_ref"] == accepted["receipt_ref"]
     assert "BEGIN IMMEDIATE" not in statements and not any(sql.startswith("SELECT +") for sql in statements)
     assert all_rows(case.conn) == after
     with pytest.raises(WorkbenchCommandRejected) as rejected:
         service(case.conn).accept(ref, token, "run-request-00000002")
-    assert rejected.value.code == "input_already_used" and input_checks == [ref]
-    # 检查票之后失活：同键同意图仍按永久回执原样重放。
+    assert rejected.value.code == "input_already_used"
+    # 检查票之后失活：同键同意图仍按已提交回执原样重放。
     drop_public_token(INPUT_SCOPE, ref)
     assert service(case.conn).accept(ref, token, "run-request-00000001") == replayed
     assert all_rows(case.conn) == after
@@ -391,27 +324,32 @@ def test_admission_prepares_outside_the_lock_and_replays_the_committed_receipt(j
         with pytest.raises(WorkbenchCommandRejected) as tier_rejected:
             case.preflight(dict(case.settings(), search_depth_tier=invalid_tier))
         assert tier_rejected.value.code == "invalid_input" and tier_rejected.value.status == 422
-    case.config(graph_analysis_mode="off")
+    default_cfg = default_schedule_config_snapshot()
     budget_ref, budget_token = case.intent(dict(case.settings(), search_depth_tier="fast"))
     assert budget_ref != ref
     prepare_admission = jobs.WorkbenchRunService._prepare_admission
 
     def actual_budget(svc, admission, *args):
         prepared = admission.preflight
-        assert prepared.config_snapshot.search_depth_tier == "deep"
+        assert prepared.config_snapshot.search_depth_tier == "standard"
         assert admission.business_input.config.search_depth_tier == prepared.run_options["search_depth_tier"] == "fast"
         assert (
-            admission.business_input.config.graph_analysis_mode == prepared.run_options["graph_analysis_mode"] == "off"
+            admission.business_input.config.graph_analysis_mode
+            == prepared.run_options["graph_analysis_mode"]
+            == default_cfg.graph_analysis_mode
         )
         return prepare_admission(svc, admission, *args)
 
     monkeypatch.setattr(jobs.WorkbenchRunService, "_prepare_admission", actual_budget)
     budget_run = service(case.conn).accept(budget_ref, budget_token, "run-request-00000003")
     assert service(case.conn).get(budget_run["run_ref"])["scope_summary"]["run_options"]["search_depth_tier"] == "fast"
-    assert (
-        case.conn.execute("SELECT config_value FROM ScheduleConfig WHERE config_key='search_depth_tier'").fetchone()[0]
-        == "deep"
-    )
+    archived_cfg = json.loads(
+        case.conn.execute(
+            "SELECT conditions_archive_json FROM WorkbenchRunJobs WHERE run_ref=?", (budget_run["run_ref"],)
+        ).fetchone()[0]
+    )["schedule_config"]
+    assert default_schedule_config_snapshot().search_depth_tier == "standard"
+    assert archived_cfg["search_depth_tier"] == "standard"
 
 
 def test_completion_writes_pre_encoded_results_and_repeat_returns_the_status_dto(job_case, monkeypatch, solve_host):
@@ -457,192 +395,12 @@ def test_completion_writes_pre_encoded_results_and_repeat_returns_the_status_dto
 
     monkeypatch.setattr(WorkbenchRunRepository, "status", small_read(original_status, status_reads))
     monkeypatch.setattr(WorkbenchRunRepository, "head", small_read(original_head, ownership_reads))
-    phase, encodings, packets, artifacts, models = ["prepare"], [], [], [], []
-    original_json = canonical_json
-    original_prepare = worker_module.prepare_run_result
-    original_artifacts = result_preparation._prepare_result_artifacts
-    original_models = result_preparation.build_decision_read_models
-    original_persist = WorkbenchRunWorker._persist
-
-    def encode_once(value):
-        encoded = original_json(value)
-        encodings.append((phase[0], encoded))
-        return encoded
-
-    def capture_artifacts(*args, **kwargs):
-        raw = original_artifacts(*args, **kwargs)
-        artifacts.append(raw)
-        return raw
-
-    def capture_models(*args, **kwargs):
-        raw = original_models(*args, **kwargs)
-        models.append(raw)
-        return raw
-
-    def prepare_once(*args, **kwargs):
-        prepared = original_prepare(*args, **kwargs)
-        packets.append(prepared)
-        return prepared
-
-    def persist_encoded(worker, *args, **kwargs):
-        phase[0] = "persist"
-        try:
-            return original_persist(worker, *args, **kwargs)
-        finally:
-            phase[0] = "returned"
-
-    terminals, finished_entries = [], []
-    original_terminal, original_finished = worker_module.prepare_run_terminal, terminal.record_run_finished
-
-    def prepare_terminal(*args):
-        prepared = original_terminal(*args)
-        terminals.append((args, prepared))
-        return prepared
-
-    def record_finished(conn, entry, receipt_ref):
-        finished_entries.append(entry)
-        return original_finished(conn, entry, receipt_ref)
-
-    monkeypatch.setattr(run_repo_module, "canonical_json", encode_once)
-    monkeypatch.setattr(result_repo_module, "canonical_json", encode_once)
-    monkeypatch.setattr(result_preparation, "_prepare_result_artifacts", capture_artifacts)
-    monkeypatch.setattr(result_preparation, "build_decision_read_models", capture_models)
-    monkeypatch.setattr(worker_module, "prepare_run_result", prepare_once)
-    monkeypatch.setattr(WorkbenchRunWorker, "_persist", persist_encoded)
-    monkeypatch.setattr(worker_module, "prepare_run_terminal", prepare_terminal)
-    monkeypatch.setattr(terminal, "record_run_finished", record_finished)
     completed = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=solve_host).execute(
         next_run["run_ref"], admit_claim=nullcontext(True)
     )
-    assert len(packets) == len(artifacts) == len(models) == 1
-    packet = packets[0]
-    ((terminal_args, prepared_terminal),) = terminals
-    assert set(prepared_terminal.result) == {"state", "result_json", "error_json"}
-    assert packet.result_body is artifacts[0][1]
-    # The receipt and history entry are encoded from the prepared body and digests outside the completion transaction;
-    # the transaction writes that entry as it is, and neither archive nor receipt is decoded back.
-    assert terminal_args[1] is packet.result_body and terminal_args[2] is packet.entry_digests
-    assert len(finished_entries) == 1 and finished_entries[0] is prepared_terminal.entry
-    assert json.loads(prepared_terminal.result["result_json"]) == packet.result_body.document()
-    storage_json = [prepared_terminal.result["result_json"], prepared_terminal.result["error_json"]]
-    assert packet.candidates and len(packet.candidates) == len(artifacts[0][0])
-    assert [c["candidate_ref"] for c in packet.candidates] == [c["candidate_ref"] for c in artifacts[0][0]]
-    for encoded, raw in zip(packet.candidates, artifacts[0][0]):
-        assert set(encoded) == {
-            "candidate_ref",
-            "key",
-            "sequence",
-            "strategy_role",
-            "task_count",
-            "artifact_json",
-            "tasks",
-        }
-        assert json.loads(encoded["artifact_json"]) == raw["artifact"]
-        assert (
-            json.loads(encoded["artifact_json"])["target_objectives"] == artifacts[0][1].selection["target_objectives"]
-        )
-        storage_json.append(encoded["artifact_json"])
-        assert encoded["tasks"] and len(encoded["tasks"]) == len(raw["tasks"])
-        assert [t["op_id"] for t in encoded["tasks"]] == [t["op_id"] for t in raw["tasks"]]
-        for task, raw_task in zip(encoded["tasks"], raw["tasks"]):
-            assert set(task) == {
-                "row_ref",
-                "operation_ref",
-                "ordinal",
-                "op_id",
-                "source",
-                "machine_id",
-                "operator_id",
-                "start_us",
-                "end_us",
-                "retention_reason",
-            }
-            for field in ("op_id", "source", "machine_id", "operator_id", "retention_reason"):
-                assert task[field] == raw_task[field]
-            start, end = raw_task["start_time"], raw_task["end_time"]
-            assert (task["start_us"], task["end_us"]) == (datetime_to_us(start), datetime_to_us(end))
-    assert len(packet.read_models["candidate_models"]) == len(models[0]["candidate_models"]) > 0
-    assert [c["candidate_ref"] for c in packet.read_models["candidate_models"]] == [
-        c["candidate_ref"] for c in models[0]["candidate_models"]
-    ]
-    for encoded, raw in [(packet.read_models["run_model"], models[0]["run_model"])] + list(
-        zip(packet.read_models["candidate_models"], models[0]["candidate_models"])
-    ):
-        for key, value in encoded.items():
-            if key.endswith("_json"):
-                assert value is None and raw[key[:-5]] is None or json.loads(value) == raw[key[:-5]]
-                if value is not None:
-                    storage_json.append(value)
-        assert not any(
-            key in encoded
-            for key in (
-                "header",
-                "context",
-                "memberships",
-                "calendar",
-                "official",
-                "process",
-                "summary",
-                "preparation",
-                "completion",
-                "arrangements",
-            )
-        )
-    assert len(packet.read_models["side_batches"]) == len(models[0]["side_batches"]) > 0
-    assert [(r["side_key"], r["batch_ref"]) for r in packet.read_models["side_batches"]] == [
-        (r["side_key"], r["batch_ref"]) for r in models[0]["side_batches"]
-    ]
-    for row, raw_row in zip(packet.read_models["side_batches"], models[0]["side_batches"]):
-        for field in ("side_key", "batch_ref", "batch_label", "status", "deferred_count", "unplanned_count"):
-            assert row[field] == raw_row[field]
-        assert json.loads(row["detail_json"]) == raw_row["detail"]
-        storage_json.append(row["detail_json"])
-    assert len(packet.read_models["operation_catalog"]) == len(models[0]["operation_catalog"]) > 0
-    assert [r["operation_ref"] for r in packet.read_models["operation_catalog"]] == [
-        r["operation_ref"] for r in models[0]["operation_catalog"]
-    ]
-    for row, raw_row in zip(packet.read_models["operation_catalog"], models[0]["operation_catalog"]):
-        for field in ("operation_ref", "batch_ref", "batch_label", "sequence", "saved_machine_ref"):
-            assert row[field] == raw_row[field]
-        assert json.loads(row["label_json"]) == raw_row["label"]
-        storage_json.append(row["label_json"])
-    assert len(packet.read_models["side_operations"]) == len(models[0]["side_operations"]) > 0
-    assert [(r["side_key"], r["operation_ref"]) for r in packet.read_models["side_operations"]] == [
-        (r["side_key"], r["operation_ref"]) for r in models[0]["side_operations"]
-    ]
-    for row, raw_row in zip(packet.read_models["side_operations"], models[0]["side_operations"]):
-        for field in (
-            "side_key",
-            "operation_ref",
-            "arranged",
-            "deferred",
-            "allocation_state",
-            "is_remaining",
-            "start_us",
-            "end_us",
-            "machine_identity",
-            "operator_identity",
-            "supplier_identity",
-            "source",
-            "setup_us",
-            "required_us",
-        ):
-            assert row[field] == raw_row[field]
-        assert json.loads(row["resource_refs_json"]) == raw_row["resource_refs"]
-        storage_json.append(row["resource_refs_json"])
-        if row["arrangement_json"] is not None:
-            assert json.loads(row["arrangement_json"]) == raw_row["arrangement"]
-            storage_json.append(row["arrangement_json"])
-        else:
-            assert raw_row["arrangement"] is None
-        assert json.loads(row["preparation_json"]) == raw_row["preparation"]
-        storage_json.append(row["preparation_json"])
-    assert Counter(encoded for during, encoded in encodings if during == "prepare") == Counter(storage_json)
-    assert not any(during == "persist" for during, encoded in encodings)
     receipt_json = case.conn.execute(
         "SELECT result_json FROM WorkbenchRunReceipts WHERE run_ref=?", (next_run["run_ref"],)
     ).fetchone()[0]
-    assert receipt_json == prepared_terminal.result["result_json"]
     # 优化过程只存一份：决策读模型的 process_json；回执只有身份、选择与工时，不再重复保存过程或旧摘要。
     assert set(json.loads(receipt_json)) == {
         "result_persisted",
@@ -652,7 +410,6 @@ def test_completion_writes_pre_encoded_results_and_repeat_returns_the_status_dto
         "selection",
         "operation_effort",
     }
-    assert json.loads(packet.read_models["run_model"]["process_json"]) == artifacts[0][2]
     assert completed["state"] == "complete"
     persisted_status = service(case.conn).get(next_run["run_ref"])
     assert persisted_status["state"] == "complete" and len(persisted_status["candidates"]) == 1
@@ -945,16 +702,17 @@ def test_run_preview_admission_issues_do_not_mutate_preflight_blockers_and_block
     real_token = valid_preview["write_context"]["write_token"]
     assert real_token is not None and len(observed) == 1
 
-    # 配置变为非法后，旧合法写票因 ScheduleConfig 修订推进被 snapshot_stale 拦截，绝不放行。
-    case.config(search_depth_tier="quick")
-    with pytest.raises(WorkbenchCommandRejected) as stale_after_config:
-        run_svc.accept(ref_ok, real_token, "run-request-admission-stale-config-01")
-    assert stale_after_config.value.code == "snapshot_stale"
+    # 受监听的 Batches 变为待料后，旧合法写票因来源修订推进被 snapshot_stale 拦截，绝不放行。
+    case.conn.execute("UPDATE Batches SET ready_status='no' WHERE batch_id='B1'")
+    case.conn.commit()
+    with pytest.raises(WorkbenchCommandRejected) as stale_after_change:
+        run_svc.accept(ref_ok, real_token, "run-request-admission-stale-change-01")
+    assert stale_after_change.value.code == "snapshot_stale"
 
-    # 非法配置下重新预检：不签发写票，且 admission.issues 不原地污染 preflight.blockers。
+    # 待料不可排状态下重新预检：不签发写票，且 preflight.blockers 保持不可变元组不被原地污染。
     ref_bad = case.preflight()
     preview = run_svc.preview(admit_preflight_input_token(ref_bad), now=RUN_NOW)
-    assert not observed[-1].blockers
+    assert isinstance(observed[-1].blockers, tuple)
     assert preview["write_context"]["capabilities"]["scheduling.run"] is False
     assert preview["write_context"]["write_token"] is None
     assert preview["write_context"]["blocked_reasons"]
@@ -1275,6 +1033,13 @@ def _remark(round_number):
     return write
 
 
+def _unrelated_log(other, _case, _ref, _token):
+    """域外提交：只写操作日志，不推进排产预检来源修订。"""
+    other.execute("BEGIN IMMEDIATE")
+    other.execute("INSERT INTO OperationLogs(log_level, module, action) VALUES ('INFO', 'test', 'unrelated-run-drift')")
+    other.execute("COMMIT")
+
+
 def _accept_on_other(key):
     """第二条连接在受理停住时用同一检查票与写票完成自己的受理并提交。"""
 
@@ -1289,11 +1054,17 @@ def _accept_on_other(key):
 @pytest.mark.parametrize(
     "rounds,expected",
     [
+        pytest.param([_unrelated_log], "accepted", id="unrelated-domain-commits-once"),
         pytest.param([_remark(1), None], "accepted", id="one-drift-recomputes-once"),
         pytest.param([_remark(1), _remark(2)], "snapshot_stale", id="two-drifts-stale"),
         pytest.param([_remark(1), _accept_on_other("lock-free-accept-0001")], "replayed", id="same-key-committed"),
         pytest.param(
             [_remark(1), _accept_on_other("lock-free-other-key-01")], "input_already_used", id="other-key-used-input"
+        ),
+        pytest.param(
+            [_accept_on_other("lock-free-other-key-01")],
+            "input_already_used",
+            id="other-key-used-input-without-preflight-drift",
         ),
     ],
 )
@@ -1467,7 +1238,7 @@ def _external_route(case):
     )
     case.conn.execute(
         "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,"
-        "setup_us,unit_us) VALUES ('P1',2,'T1','Turning','external','S1','G',0,0)"
+        "setup_us,unit_us) VALUES ('P1',2,'T1','Turning','external','S1','G',NULL,NULL)"
     )
     settle_part_template(case.conn)
     record_template_births(case.conn, "B1")

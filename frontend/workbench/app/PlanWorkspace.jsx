@@ -1,26 +1,26 @@
-import React from './shared/runtime/react.js';
-import P from './PlanContract.js';
-import { useQuery } from './shared/session/query.js';
-import { useResultSlice } from './shared/session/result-slice.js';
-import { Button, ErrorBox, Issues } from './ResourceControls.jsx';
-import { Catalog, useCatalog } from './PlanCatalogUI.jsx';
-import M from './PlanGanttModel.js';
-import SegmentLaneModel from './SegmentLaneModel.js';
-import F from './WorkbenchFormat.js';
-import PlanDetailsUI, { TaskDetail, ProjectionTables, Conflicts } from './PlanDetailsUI.jsx';
-import APSPlanAPI from './PlanAPI.js';
 import GanttGraph from './GanttGraph.js';
-import WorkbenchPageContext from './WorkbenchPageContext.jsx';
-import WorkbenchDatePickerModel from './WorkbenchDatePickerModel.js';
-import WorkbenchCaption from './WorkbenchCaption.jsx';
-import WorkbenchTerms from './WorkbenchTerms.js';
+import GanttPresentationUI from './GanttPresentationUI.jsx';
+import APSPlanAPI from './PlanAPI.js';
+import { Catalog, useCatalog } from './PlanCatalogUI.jsx';
+import P from './PlanContract.js';
+import PlanDetailsUI, { Conflicts, ProjectionTables, TaskDetail } from './PlanDetailsUI.jsx';
 import PlanExportUI from './PlanExportUI.jsx';
 import PlanGantt, { PlanGanttSource } from './PlanGantt.jsx';
-import GanttPresentationUI from './GanttPresentationUI.jsx';
-import { WorkbenchReference } from './WorkbenchReferences.jsx';
-import WorkbenchControls from './WorkbenchControls.jsx';
+import M from './PlanGanttModel.js';
+import { Button, ErrorBox, Issues } from './ResourceControls.jsx';
+import SegmentLaneModel from './SegmentLaneModel.js';
 import { failure } from './shared/contract/kit.js';
+import React from './shared/runtime/react.js';
+import { useQuery } from './shared/session/query.js';
+import { useResultSlice } from './shared/session/result-slice.js';
 import { useDetailStack } from './shared/ui/detail-stack.js';
+import WorkbenchCaption from './WorkbenchCaption.jsx';
+import WorkbenchControls from './WorkbenchControls.jsx';
+import WorkbenchDatePickerModel from './WorkbenchDatePickerModel.js';
+import F from './WorkbenchFormat.js';
+import WorkbenchPageContext from './WorkbenchPageContext.jsx';
+import { WorkbenchReference } from './WorkbenchReferences.jsx';
+import WorkbenchTerms from './WorkbenchTerms.js';
 
 // The three plan-centre tabs share the heading and task detail; the body differs: analysis = projection tables,
 // gantt = the gantt board, delay = projection tables plus resource overlap. Selecting a batch or a related task on a
@@ -41,6 +41,7 @@ function WorkspaceSession({
   view,
   planRef,
   hasExplicitPlan,
+  followLatest,
   pinned,
   onFollowLatest,
   initialContext,
@@ -355,7 +356,7 @@ function WorkspaceSession({
     setSelected(null);
     setRelatedTarget(null);
     if (!hasExplicitPlan) catalog.refresh();
-    read.reload();
+    if (planRef) read.reload();
   }
   // 取消读取放弃这次读取，连同它要定位的相关工序。
   function cancelRead() {
@@ -388,20 +389,25 @@ function WorkspaceSession({
   // 入口焦点按 entryLocate），null 表示只选中。
   function selectBatch(batchRef, { updateQuery, locate }) {
     const risk = displayData.projections.delivery_risks.items.find((row) => row.batch_ref === batchRef);
-    const task = risk && displayData.tasks.find((row) => row.batch_id === risk.batch_id);
-    const fact = task && taskFacts.taskIndex.get(task.task_ref);
-    if (updateQuery) setQuery(risk.batch_id);
-    if (fact) {
-      if (locate && !updateQuery && query.trim() && !M.matchesQuery(fact, query)) setQuery('');
-      if (!(locate && locate.crossPageLocate) && pageLocate.locateBoard) pageLocate.consumeLocateBoard();
-      initialFocus.current = null;
-      setRelatedTarget(null);
-      setSelected({ task: fact.task, before: false, result: displayResult, segIndex: null, ...locate });
-      setRangeError(null);
+    if (!risk) {
+      selectTask(null, false, false);
+      setRangeError(failure('这份计划里找不到该批次。'));
       return;
     }
-    selectTask(null, false, false);
-    setRangeError(failure(risk ? '该批次在这份计划里没有已排工序。' : '这份计划里找不到该批次。'));
+    if (updateQuery) setQuery(risk.batch_id);
+    const task = displayData.tasks.find((row) => row.batch_id === risk.batch_id);
+    const fact = task && taskFacts.taskIndex.get(task.task_ref);
+    if (!fact) {
+      selectTask(null, false, false);
+      setRangeError(failure('该批次在这份计划里没有已排工序。'));
+      return;
+    }
+    if (locate && !updateQuery && query.trim() && !M.matchesQuery(fact, query)) setQuery('');
+    if (!(locate && locate.crossPageLocate) && pageLocate.locateBoard) pageLocate.consumeLocateBoard();
+    initialFocus.current = null;
+    setRelatedTarget(null);
+    setSelected({ task: fact.task, before: false, result: displayResult, segIndex: null, ...locate });
+    setRangeError(null);
   }
   // 负荷或班表行跳到甘特：负荷投影与班表投影的资源集合一致，统一从已准备的资源占用里取该资源在读取范围内的第一道安排
   // （负荷投影已按实占段拆到各段资源上），并带上这道安排落在该资源上、读取范围内的那一段（SegmentLaneModel.resourceSegment，
@@ -614,8 +620,8 @@ function WorkspaceSession({
                 icon="refresh-cw"
                 className="btn plan-icon"
                 aria-label="刷新所选计划"
-                disabled={!planRef}
-                busy={read.loading}
+                disabled={!planRef && !followLatest}
+                busy={read.loading || (!planRef && catalog.read.loading)}
                 onClick={refresh}
               />
               {read.loading && (
@@ -951,6 +957,7 @@ function WorkspacePage(props) {
       key={(hasExplicitPlan ? 'explicit:' : 'follow:') + (effectivePlanRef || 'empty')}
       planRef={effectivePlanRef}
       hasExplicitPlan={hasExplicitPlan}
+      followLatest={autoSelect}
       pinned={pinned}
       onFollowLatest={followCurrent}
       initialContext={context}

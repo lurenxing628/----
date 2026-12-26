@@ -74,6 +74,17 @@ def _scope_labels(facts, operations):
 RecordHydrator = Callable[[AbstractSet[str]], Mapping[str, ProductionReport]]
 
 
+def _operation_sort_getter(cohort: Sequence[ScopedOperation], page) -> Optional[Callable[[Dict[str, Any], str], Any]]:
+    if page.sort != "finish_deviation_minutes":
+        return None
+    raw_finish_by_op = {entry.operation["operation_ref"]: entry.finish_deviation_us for entry in cohort}
+
+    def getter(row: Dict[str, Any], _field: str) -> Any:
+        return raw_finish_by_op[row["operation_ref"]]
+
+    return getter
+
+
 def _record_sort_value(item: Tuple[ScopedOperation, ReportAnalyticsRecord, int], field: str) -> Any:
     entry, report, _ = item
     if field == "event_time":
@@ -142,19 +153,19 @@ def report_workspace(
                 ]
             else:
                 visible = []
-            summary_data = summary(operations, cohort_reports(cohort))
+            summary_data = summary(cohort, cohort_reports(cohort))
             chart_insights = insights_from_summary(summary_data)
         elif active_resource_projection is not None:
             visible, pagination = page.apply(active_resource_projection.rows)
-            summary_data = summary(active_resource_projection.operations, active_resource_projection.reports)
-            chart_insights = insights(operations, cohort_reports(cohort))
+            summary_data = summary(active_resource_projection.entries, active_resource_projection.reports)
+            chart_insights = insights(cohort, cohort_reports(cohort))
         else:
-            visible, pagination = page.apply(operations)
-            summary_data = summary(operations, cohort_reports(cohort))
+            visible, pagination = page.apply(operations, key_getter=_operation_sort_getter(cohort, page))
+            summary_data = summary(cohort, cohort_reports(cohort))
             chart_insights = insights_from_summary(summary_data)
     else:
-        visible, pagination = page.apply(operations)
-        summary_data = summary(operations, cohort_reports(cohort))
+        visible, pagination = page.apply(operations, key_getter=_operation_sort_getter(cohort, page))
+        summary_data = summary(cohort, cohort_reports(cohort))
     result = {
         "plan": dict(facts["plan"]),
         "scope": facts["scope"].scope(),
@@ -171,7 +182,7 @@ def report_workspace(
     }
     if include_analytics:
         choices = facts["choices"]
-        result["charts"] = charts(operations, as_of, chart_insights)
+        result["charts"] = charts(cohort, as_of, chart_insights)
         result["resources"] = resources
         result["choices"] = {
             kind: [
@@ -191,8 +202,10 @@ def report_export_cohort(facts, as_of: datetime, topic: str, page, *, include_su
     operations = _operations(facts, cohort, topic)
     records = None
     resource_projection = None
+    key_getter = None
     if spec.row_source == "operations":
         rows = operations
+        key_getter = _operation_sort_getter(cohort, page)
     elif spec.row_source == "records":
         records = cohort_records(cohort, facts["resource_directory"])
         rows = records
@@ -211,9 +224,9 @@ def report_export_cohort(facts, as_of: datetime, topic: str, page, *, include_su
             _RESOURCE_KIND_BY_SOURCE[spec.row_source],
             focus=facts["scope"].focus,
         )
-    prechecked = facts["export_decision"]
-    decision = prechecked if prechecked is not None else (ensure_export_size(len(rows)) if rows else None)
-    ordered = page.order(rows)
+    prechecked = facts["export_row_count"]
+    row_count = prechecked if prechecked is not None else ensure_export_size(len(rows))
+    ordered = page.order(rows, key_getter=key_getter)
     export_meta = {
         "plan": dict(facts["plan"]),
         "scope": facts["scope"].scope(),
@@ -231,12 +244,12 @@ def report_export_cohort(facts, as_of: datetime, topic: str, page, *, include_su
     if include_summary:
         # 资源工时专题消费同源资源轴覆盖的自制工序与入选桶报工；其余专题取筛选工序的有效报工。
         if resource_projection is not None:
-            summary_operations, summary_reports = resource_projection.operations, resource_projection.reports
+            summary_entries, summary_reports = resource_projection.entries, resource_projection.reports
         else:
-            summary_operations = operations
+            summary_entries = cohort
             summary_reports = cohort_reports(cohort)
-        export_meta["summary"] = summary(summary_operations, summary_reports)
-    return export_meta, ordered, decision
+        export_meta["summary"] = summary(summary_entries, summary_reports)
+    return export_meta, ordered, row_count
 
 
 def report_detail(facts, as_of: datetime):

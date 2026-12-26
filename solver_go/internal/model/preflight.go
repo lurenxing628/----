@@ -123,12 +123,12 @@ func newPoolIndex(cat *catalog) poolIndex {
 	return idx
 }
 
-// preflightTablesFitMode：执行处置、历史段、范围外占用、周期、种子、停机、资源准入与产能概览只属 Evaluate，固定窗只属
+// preflightTablesFitMode：执行处置、历史段、范围外占用、周期、种子、停机与产能概览只属 Evaluate，固定窗只属
 // DiagnoseSkipped；排产止日只属要算产能概览的帧。
 func preflightTablesFitMode(req *wire.PreflightRequest) bool {
 	diagnose := req.Mode == wire.PreflightModeDiagnoseSkipped
 	evaluateOnlyEmpty := len(req.PfLedger) == 0 && len(req.PfFrozenSegs) == 0 && len(req.PfOutside) == 0 &&
-		!req.ResourceAdmission && !req.EvaluateCapacity && len(req.PfCycles) == 0 && len(req.PfSeeds) == 0 &&
+		!req.EvaluateCapacity && len(req.PfCycles) == 0 && len(req.PfSeeds) == 0 &&
 		len(req.Downtimes) == 0
 	return (!diagnose || evaluateOnlyEmpty) && (diagnose || len(req.PfFixed) == 0) &&
 		(req.EvaluateCapacity || req.WindowEndExclUs == 0)

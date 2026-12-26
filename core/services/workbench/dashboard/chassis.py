@@ -8,13 +8,21 @@ from typing import Any, Dict, FrozenSet, List, Mapping, NamedTuple, Optional, Se
 from core.infrastructure.connection_guards import query_only
 from core.models.enums import DueState
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.models.workbench_dashboard import CATEGORIES, DashboardAnalysisQuery, bounded
+from core.models.workbench_dashboard import (
+    CATEGORIES,
+    DASHBOARD_DETAIL_PAGE_SIZE,
+    DASHBOARD_ITEM_ANCHOR_COLUMNS,
+    DashboardAnalysisQuery,
+    dashboard_item_ref,
+    detail_page_meta,
+)
 from core.services.workbench.execution.ledger import ExecutionLedgerService
 from core.services.workbench.facts.resource_frames import UnreadCalendar
 from core.services.workbench.facts.resource_pressure import pressure_summary
 from core.services.workbench.facts.source_revisions import dashboard_analysis_source_keys
 from core.services.workbench.plan.delivery import OfficialDeliveryCache
 from core.shared.local_datetime import datetime_to_us
+from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository
 from data.repositories.workbench_dashboard_repo import WorkbenchDashboardRepository
 from data.repositories.workbench_dashboard_source_repo import DashboardSourceRepository
 
@@ -31,29 +39,20 @@ from .compact_rows import (
     task_external_row,
 )
 from .downtime import is_downtime_assessed, scan_downtime_hits, stored_time
-from .execution import ActualRiskAssessment, evaluate_actual_operation
+from .execution import evaluate_actual_operation
 from .external import load_external_from_plan
-from .external_handling import external_identities, handling_counts
+from .external_handling import handling_counts
 from .facts import DashboardFacts, DashboardMaterialFacts, capture_dashboard_material, material_category_summary
-from .policy import mapped_anchors, read_stored
-from .projection import MaterialBatchFact, category, delivery_category_summary
+from .policy import read_stored
+from .projection import (
+    LiveDeliveryEvaluation,
+    category,
+    evaluate_live_delivery_batch,
+    live_delivery_category_summary,
+)
 
 BASE_SOURCE_KEYS: Tuple[str, ...] = dashboard_analysis_source_keys("overview")
 _CHASSIS_EPOCH = datetime(1970, 1, 1, 0, 0, 0)
-_ANCHOR_COLUMN_BY_CATEGORY = {
-    "delivery": "batch_ref",
-    "material": "batch_ref",
-    "actual": "task_ref",
-    "downtime": "task_ref",
-    "external": "outsourcing_ref",
-}
-
-
-def stored_by_anchor_map(identities: Mapping[str, Dict[str, Any]]) -> Dict[Tuple[str, str], Dict[str, Any]]:
-    return {
-        (ident["category"], ident[_ANCHOR_COLUMN_BY_CATEGORY[ident["category"]]]): ident
-        for ident in identities.values()
-    }
 
 
 @dataclass(frozen=True)
@@ -70,10 +69,9 @@ class DashboardPlanChassis:
     plan_issues: Tuple[Dict[str, Any], ...]
     tasks: Tuple[DashboardTask, ...]
     planned_tasks: Tuple[DashboardTask, ...]
-    version_batches: Dict[str, Dict[str, Any]]
     tasks_by_batch: Dict[str, Tuple[DashboardTask, ...]]
     delivery_items: List[Dict[str, Any]]
-    delivery_summary: Optional[Dict[str, Any]]
+    official_delivery_by_batch_ref: Dict[str, Dict[str, Any]]
     analysis_batch_refs: Dict[str, str]
     plan_batch_refs: FrozenSet[str]
     first_machine_task_index_by_batch_ref: Dict[str, int]
@@ -85,8 +83,7 @@ class DashboardPlanChassis:
     downtime_overlap_indices: Tuple[int, ...]
     downtime_total: int
     analysis_machines: Dict[str, Tuple[str, str]]
-    batches: List[Dict[str, Any]]
-    pending_batches: List[Dict[str, Any]]
+    pending_batch_count: int
     time_scope: Optional[Dict[str, Any]]
     pressure_issues: List[Dict[str, Any]]
     resources: List[Dict[str, Any]]
@@ -115,8 +112,7 @@ def capture_plan_chassis_facts(
 
 def build_plan_chassis(facts: DashboardFacts, base_revisions: Dict[str, int]) -> DashboardPlanChassis:
     """Materialize delivery, pressure resources and downtime hits outside SQLite into a compact frozen chassis."""
-    batches = facts.raw["Batches"]
-    pending_batches = facts.pending_batches()
+    pending_batch_count = facts.pending_batch_count
     if facts.plan_state != "loaded":
         return DashboardPlanChassis(
             base_revisions=dict(base_revisions),
@@ -126,10 +122,9 @@ def build_plan_chassis(facts: DashboardFacts, base_revisions: Dict[str, int]) ->
             plan_issues=tuple(facts.plan_issues),
             tasks=(),
             planned_tasks=(),
-            version_batches={},
             tasks_by_batch={},
             delivery_items=[],
-            delivery_summary=None,
+            official_delivery_by_batch_ref={},
             analysis_batch_refs={},
             plan_batch_refs=frozenset(),
             first_machine_task_index_by_batch_ref={},
@@ -141,8 +136,7 @@ def build_plan_chassis(facts: DashboardFacts, base_revisions: Dict[str, int]) ->
             downtime_overlap_indices=(),
             downtime_total=0,
             analysis_machines={},
-            batches=batches,
-            pending_batches=pending_batches,
+            pending_batch_count=pending_batch_count,
             time_scope=None,
             pressure_issues=[],
             resources=[],
@@ -201,10 +195,9 @@ def build_plan_chassis(facts: DashboardFacts, base_revisions: Dict[str, int]) ->
         plan_issues=tuple(facts.plan_issues),
         tasks=compact_tasks,
         planned_tasks=compact_planned,
-        version_batches=facts.raw["version_batches"],
         tasks_by_batch=tasks_by_batch,
         delivery_items=delivery_items,
-        delivery_summary=plan_delivery.summary,
+        official_delivery_by_batch_ref={row["batch_ref"]: row for row in delivery_items},
         analysis_batch_refs=analysis_batch_refs,
         plan_batch_refs=frozenset(analysis_batch_refs.values()),
         first_machine_task_index_by_batch_ref=first_machine_task,
@@ -216,8 +209,7 @@ def build_plan_chassis(facts: DashboardFacts, base_revisions: Dict[str, int]) ->
         downtime_overlap_indices=overlap_indices,
         downtime_total=facts.downtime_total,
         analysis_machines=facts.analysis_machines,
-        batches=batches,
-        pending_batches=pending_batches,
+        pending_batch_count=pending_batch_count,
         time_scope=scope,
         pressure_issues=facts.pressure["issues"],
         resources=resources,
@@ -234,12 +226,10 @@ class BoardCaptureInputs(NamedTuple):
     """Pure SQL-capture inputs decoupled from ``DashboardPlanChassis`` for cached and fallback paths."""
 
     plan_state: str
+    plan_version: Optional[int]
     planned_eval_tasks: Sequence[Tuple[str, str, int]]
-    batches: List[Dict[str, Any]]
     analysis_batch_refs: Dict[str, str]
     external_planned_rows: List[Dict[str, Any]]
-    delivery_anchor_refs: Sequence[str]
-    downtime_anchor_refs: Sequence[str]
 
 
 @dataclass(frozen=True)
@@ -251,14 +241,13 @@ class DashboardBoardCapture:
     as_of_text: str
     candidates: Dict[str, Any]
     stored: Dict[str, Dict[str, Any]]
-    identities: Dict[str, Dict[str, Any]]
-    stored_by_anchor: Dict[Tuple[str, str], Dict[str, Any]]
+    live_delivery: Tuple[LiveDeliveryEvaluation, ...]
     execution_facts: Optional[Dict[str, Any]]
     material: DashboardMaterialFacts
     external_summary: Dict[str, Any]
     external_receipts: Dict[str, Dict[str, Any]]
-    external_identities: Dict[str, Dict[str, Any]]
-    extra_mappings: Dict[str, Dict[str, Dict[str, Any]]]
+    external_source_gaps: Tuple[Dict[str, Any], ...]
+    external_due_items: Tuple[Dict[str, Any], ...]
 
 
 @dataclass(frozen=True)
@@ -270,6 +259,8 @@ class DashboardBoard:
     as_of: datetime
     as_of_text: str
     categories: Dict[str, Dict[str, Any]]
+    category_gaps: Dict[str, Tuple[Dict[str, Any], ...]]
+    external_due_items: Tuple[Dict[str, Any], ...]
     candidate_catalog: Dict[str, Any]
     entries: Tuple[DashboardListEntry, ...]
     analysis: Optional[Dict[str, Any]]
@@ -287,58 +278,43 @@ def _capture_dashboard_board(
     dashboard_repo = WorkbenchDashboardRepository(conn)
     source_repo = DashboardSourceRepository(conn)
     with query_only(conn):
-        stored, identities = read_stored(dashboard_repo)
-        stored_by_anchor = stored_by_anchor_map(identities)
+        stored = read_stored(dashboard_repo)
         candidates = candidate_catalog(conn)
 
         now_us = datetime_to_us(as_of)
         execution_facts: Optional[Dict[str, Any]] = None
-        missing_actual: List[str] = []
         if inputs.plan_state == "loaded" and inputs.planned_eval_tasks:
             reported_ops = source_repo.active_reported_operation_refs()
             target_op_refs: List[str] = []
             for op_ref, task_ref, start_us in inputs.planned_eval_tasks:
-                in_stored = ("actual", task_ref) in stored_by_anchor
+                in_stored = dashboard_item_ref("actual", task_ref) in stored
                 needs_eval = start_us <= now_us or op_ref in reported_ops
                 if needs_eval or in_stored:
                     target_op_refs.append(op_ref)
-                    if needs_eval and not in_stored:
-                        missing_actual.append(task_ref)
             if target_op_refs:
                 ledger = ExecutionLedgerService(conn, current_plan_provider=None)
                 with ledger.read_snapshot() as scope:
                     execution_facts = ledger.load(scope, target_op_refs, include_history=False)
 
-        handled_material_refs = {ident["batch_ref"] for ident in identities.values() if ident["category"] == "material"}
-        material = capture_dashboard_material(
-            source_repo, inputs.batches, handled_material_refs, as_of.date().isoformat()
-        )
+        handled_material_refs = {row["batch_ref"] for row in stored.values() if row["category"] == "material"}
+        material = capture_dashboard_material(source_repo, handled_material_refs, as_of.date().isoformat())
 
-        external_summary, external_receipts = load_external_from_plan(
+        handled_external_refs = {row["outsourcing_ref"] for row in stored.values() if row["category"] == "external"}
+        external_summary, external_receipts, external_source_gaps, external_due_items = load_external_from_plan(
             conn,
             as_of,
             plan_state=inputs.plan_state,
             analysis_batch_refs=inputs.analysis_batch_refs,
             planned_task_rows=inputs.external_planned_rows,
+            handled_external_refs=handled_external_refs,
         )
-        ext_identities = external_identities(dashboard_repo, external_receipts, stored_by_anchor)
 
-        missing_delivery = [ref for ref in inputs.delivery_anchor_refs if ("delivery", ref) not in stored_by_anchor]
-        missing_downtime = [ref for ref in inputs.downtime_anchor_refs if ("downtime", ref) not in stored_by_anchor]
-        missing_material = [
-            fact.batch_ref
-            for fact in material.facts
-            if fact.risk_active is True and ("material", fact.batch_ref) not in stored_by_anchor
-        ]
-        extra_mappings = {
-            cat_name: dashboard_repo.mappings(cat_name, refs)
-            for cat_name, refs in (
-                ("delivery", missing_delivery),
-                ("downtime", missing_downtime),
-                ("actual", missing_actual),
-                ("material", missing_material),
+        live_delivery: Tuple[LiveDeliveryEvaluation, ...] = ()
+        if inputs.plan_state == "loaded" and inputs.plan_version is not None:
+            raw_live_delivery = SchedulePlanQueryRepository(conn).list_active_chassis_delivery_facts(
+                version=inputs.plan_version
             )
-        }
+            live_delivery = tuple(evaluate_live_delivery_batch(fact, as_of=as_of) for fact in raw_live_delivery)
 
     return DashboardBoardCapture(
         revisions=dict(revisions),
@@ -346,14 +322,13 @@ def _capture_dashboard_board(
         as_of_text=as_of.isoformat(timespec="seconds"),
         candidates=candidates,
         stored=stored,
-        identities=identities,
-        stored_by_anchor=stored_by_anchor,
+        live_delivery=live_delivery,
         execution_facts=execution_facts,
         material=material,
         external_summary=external_summary,
         external_receipts=external_receipts,
-        external_identities=ext_identities,
-        extra_mappings=extra_mappings,
+        external_source_gaps=external_source_gaps,
+        external_due_items=external_due_items,
     )
 
 
@@ -364,19 +339,12 @@ def capture_dashboard_board(
     revisions: Dict[str, int],
 ) -> DashboardBoardCapture:
     """Read board-specific facts inside Step 2's SQLite read snapshot against a matched ``chassis``."""
-    downtime_refs = (
-        [chassis.downtime_hits.tasks[idx].task_ref for idx in chassis.downtime_overlap_indices]
-        if chassis.downtime_hits is not None
-        else ()
-    )
     inputs = BoardCaptureInputs(
         plan_state=chassis.plan_state,
+        plan_version=chassis.plan["version"] if chassis.plan is not None else None,
         planned_eval_tasks=[(task.operation_ref, task.task_ref, task.start_us) for task in chassis.planned_tasks],
-        batches=chassis.batches,
         analysis_batch_refs=chassis.analysis_batch_refs,
         external_planned_rows=[task_external_row(task) for task in chassis.planned_tasks if task.source == "external"],
-        delivery_anchor_refs=[row["batch_ref"] for row in chassis.delivery_items if row["is_overdue"] is True],
-        downtime_anchor_refs=downtime_refs,
     )
     return _capture_dashboard_board(conn, inputs, as_of, revisions)
 
@@ -391,6 +359,7 @@ def capture_dashboard_board_from_facts(
     loaded = facts.plan_state == "loaded"
     inputs = BoardCaptureInputs(
         plan_state=facts.plan_state,
+        plan_version=facts.plan["version"] if loaded and facts.plan is not None else None,
         planned_eval_tasks=(
             [
                 (task["operation_ref"], task["task_ref"], raw["start_us"])
@@ -399,15 +368,8 @@ def capture_dashboard_board_from_facts(
             if loaded
             else ()
         ),
-        batches=facts.raw["Batches"],
         analysis_batch_refs=facts.raw["analysis_batch_refs"] if loaded else {},
         external_planned_rows=[raw for raw in facts.planned_task_rows if raw["source"] == "external"] if loaded else [],
-        delivery_anchor_refs=facts.delivery_batch_refs,
-        downtime_anchor_refs=(
-            [raw["task_ref"] for raw in facts.task_rows if is_downtime_assessed(raw, facts.exited_tasks)]
-            if loaded
-            else ()
-        ),
     )
     return _capture_dashboard_board(conn, inputs, as_of, revisions)
 
@@ -419,13 +381,16 @@ def _finalize_category_summary(
     known_risk_count: int,
     gaps: List[Dict[str, Any]],
     handled_rows: List[Dict[str, Any]],
+    category_gaps: Dict[str, Tuple[Dict[str, Any], ...]],
 ) -> Dict[str, Any]:
     out = dict(summary)
     out["known_risk_count"] = known_risk_count
     known = name != "candidate" and out["state"] in ("loaded", "no_data") and not out["unknown_count"]
     out["risk_count"] = known_risk_count if known else None
-    out["evaluation_gaps"] = gaps
+    out["evaluation_gaps"] = gaps[:DASHBOARD_DETAIL_PAGE_SIZE]
+    out["evaluation_gap_page"] = detail_page_meta(1, DASHBOARD_DETAIL_PAGE_SIZE, len(gaps))
     out.update(handling_counts(handled_rows))
+    category_gaps[name] = tuple(gaps)
     return out
 
 
@@ -435,49 +400,39 @@ def _collect_delivery(
     entries: List[DashboardListEntry],
     seen_stored: Set[str],
     handled_rows: List[Dict[str, Any]],
+    category_gaps: Dict[str, Tuple[Dict[str, Any], ...]],
 ) -> Dict[str, Any]:
     known, gaps = 0, []
-    unhandled: List[Tuple[int, str, str]] = []
-    for idx, row in enumerate(chassis.delivery_items):
-        active = row["is_overdue"]
-        unspecified = row["due_state"] == DueState.UNSPECIFIED.value
-        subject = row["batch_id"] + " · " + (row["part_label"] or "名称未填写")
+    for ev in capture.live_delivery:
+        active = ev.active
+        unspecified = ev.evaluation["due_state"] == DueState.UNSPECIFIED.value
         if active is True:
             known += 1
         elif active is None and not unspecified:
             gaps.append(
                 {
-                    "source_ref": row["batch_ref"],
-                    "subject": subject,
+                    "source_ref": ev.batch_ref,
+                    "subject": ev.subject,
                     "code": "delivery_unknown",
                     "message": "交期或排产数据不够，还判断不了。",
                 }
             )
-        saved_ident = capture.stored_by_anchor.get(("delivery", row["batch_ref"]))
-        if saved_ident is not None:
-            ref = saved_ident["item_ref"]
+        ref = dashboard_item_ref("delivery", ev.batch_ref)
+        saved = capture.stored.get(ref)
+        if saved is not None:
             seen_stored.add(ref)
-            saved = capture.stored[ref]
             entries.append(
-                DashboardListEntry(ref, "delivery", subject, saved["handling"], saved, row["batch_ref"], "current", idx)
+                DashboardListEntry(ref, "delivery", ev.subject, saved["handling"], saved, ev.batch_ref, "current", ev)
             )
         elif active is True:
-            unhandled.append((idx, row["batch_ref"], subject))
-    if unhandled:
-        extra = mapped_anchors(capture.extra_mappings["delivery"], [ref for _, ref, _ in unhandled])
-        for idx, batch_ref, subject in unhandled:
-            ident = extra[batch_ref]
-            entries.append(
-                DashboardListEntry(ident["item_ref"], "delivery", subject, None, None, batch_ref, "current", idx)
-            )
+            entries.append(DashboardListEntry(ref, "delivery", ev.subject, None, None, ev.batch_ref, "current", ev))
     return _finalize_category_summary(
         "delivery",
-        delivery_category_summary(
-            chassis.plan_state, chassis.plan_issues, chassis.delivery_items, chassis.delivery_summary
-        ),
+        live_delivery_category_summary(chassis.plan_state, chassis.plan_issues, capture.live_delivery),
         known_risk_count=known,
         gaps=gaps,
         handled_rows=handled_rows,
+        category_gaps=category_gaps,
     )
 
 
@@ -487,10 +442,10 @@ def _collect_actual(
     entries: List[DashboardListEntry],
     seen_stored: Set[str],
     handled_rows: List[Dict[str, Any]],
+    category_gaps: Dict[str, Tuple[Dict[str, Any], ...]],
 ) -> Dict[str, Any]:
     known = unknown = 0
     gaps: List[Dict[str, Any]] = []
-    unhandled: List[Tuple[int, str, str, ActualRiskAssessment]] = []
     now_us = datetime_to_us(capture.as_of)
     execution_facts = capture.execution_facts
     active_reports = execution_facts["active_reports"] if execution_facts is not None else {}
@@ -498,8 +453,9 @@ def _collect_actual(
     if chassis.plan_state == "loaded" and execution_facts is not None:
         for idx, task in enumerate(chassis.planned_tasks):
             op_ref = task.operation_ref
-            saved_ident = capture.stored_by_anchor.get(("actual", task.task_ref))
-            if not active_reports.get(op_ref) and saved_ident is None and task.start_us > now_us:
+            ref = dashboard_item_ref("actual", task.task_ref)
+            saved = capture.stored.get(ref)
+            if not active_reports.get(op_ref) and saved is None and task.start_us > now_us:
                 continue
             assessment = evaluate_actual_operation(
                 execution_facts,
@@ -520,32 +476,30 @@ def _collect_actual(
             gap = assessment.evaluation_gap(task.task_ref, subject)
             if gap is not None:
                 gaps.append(gap)
-            if saved_ident is not None:
-                ref = saved_ident["item_ref"]
+            if saved is not None:
                 seen_stored.add(ref)
-                saved = capture.stored[ref]
                 entries.append(
                     DashboardListEntry(
                         ref, "actual", subject, saved["handling"], saved, task.task_ref, "current", (idx, assessment)
                     )
                 )
             elif active is True:
-                unhandled.append((idx, task.task_ref, subject, assessment))
-    if unhandled:
-        extra = mapped_anchors(capture.extra_mappings["actual"], [task_ref for _, task_ref, _, _ in unhandled])
-        for idx, task_ref, subject, assessment in unhandled:
-            ident = extra[task_ref]
-            entries.append(
-                DashboardListEntry(
-                    ident["item_ref"], "actual", subject, None, None, task_ref, "current", (idx, assessment)
+                entries.append(
+                    DashboardListEntry(ref, "actual", subject, None, None, task.task_ref, "current", (idx, assessment))
                 )
-            )
     base = (
         category(chassis.plan_state, issues=list(chassis.plan_issues))
         if chassis.plan_state != "loaded"
         else category("loaded" if assessed_total else "no_data", assessed=assessed_total - unknown, unknown=unknown)
     )
-    return _finalize_category_summary("actual", base, known_risk_count=known, gaps=gaps, handled_rows=handled_rows)
+    return _finalize_category_summary(
+        "actual",
+        base,
+        known_risk_count=known,
+        gaps=gaps,
+        handled_rows=handled_rows,
+        category_gaps=category_gaps,
+    )
 
 
 def _collect_downtime(
@@ -554,10 +508,10 @@ def _collect_downtime(
     entries: List[DashboardListEntry],
     seen_stored: Set[str],
     handled_rows: List[Dict[str, Any]],
+    category_gaps: Dict[str, Tuple[Dict[str, Any], ...]],
 ) -> Dict[str, Any]:
     known = unknown = assessed_total = 0
     gaps: List[Dict[str, Any]] = []
-    unhandled: List[Tuple[int, str, str]] = []
     if chassis.plan_state == "loaded" and chassis.downtime_hits is not None:
         hits = chassis.downtime_hits
         assessed_total = len(hits.tasks)
@@ -577,11 +531,10 @@ def _collect_downtime(
                         "message": "停机记录或设备资料填得不对，还判断不了。",
                     }
                 )
-            saved_ident = capture.stored_by_anchor.get(("downtime", task.task_ref))
-            if saved_ident is not None:
-                ref = saved_ident["item_ref"]
+            ref = dashboard_item_ref("downtime", task.task_ref)
+            saved = capture.stored.get(ref)
+            if saved is not None:
                 seen_stored.add(ref)
-                saved = capture.stored[ref]
                 subject = task.batch_id + " · " + task.process_label
                 entries.append(
                     DashboardListEntry(
@@ -589,20 +542,21 @@ def _collect_downtime(
                     )
                 )
             elif has_overlap:
-                unhandled.append((idx, task.task_ref, task.batch_id + " · " + task.process_label))
-    if unhandled:
-        extra = mapped_anchors(capture.extra_mappings["downtime"], [task_ref for _, task_ref, _ in unhandled])
-        for idx, task_ref, subject in unhandled:
-            ident = extra[task_ref]
-            entries.append(
-                DashboardListEntry(ident["item_ref"], "downtime", subject, None, None, task_ref, "current", idx)
-            )
+                subject = task.batch_id + " · " + task.process_label
+                entries.append(DashboardListEntry(ref, "downtime", subject, None, None, task.task_ref, "current", idx))
     base = (
         category(chassis.plan_state, issues=list(chassis.plan_issues))
         if chassis.plan_state != "loaded"
         else category("loaded" if assessed_total else "no_data", assessed=assessed_total - unknown, unknown=unknown)
     )
-    return _finalize_category_summary("downtime", base, known_risk_count=known, gaps=gaps, handled_rows=handled_rows)
+    return _finalize_category_summary(
+        "downtime",
+        base,
+        known_risk_count=known,
+        gaps=gaps,
+        handled_rows=handled_rows,
+        category_gaps=category_gaps,
+    )
 
 
 def _collect_material(
@@ -610,9 +564,9 @@ def _collect_material(
     entries: List[DashboardListEntry],
     seen_stored: Set[str],
     handled_rows: List[Dict[str, Any]],
+    category_gaps: Dict[str, Tuple[Dict[str, Any], ...]],
 ) -> Dict[str, Any]:
     known, gaps = 0, []
-    unhandled: List[MaterialBatchFact] = []
     for fact in capture.material.facts:
         active = fact.risk_active
         if active is None:
@@ -626,26 +580,18 @@ def _collect_material(
             )
         elif active is True:
             known += 1
-        saved_ident = capture.stored_by_anchor.get(("material", fact.batch_ref))
-        if saved_ident is not None:
-            ref = saved_ident["item_ref"]
+        ref = dashboard_item_ref("material", fact.batch_ref)
+        saved = capture.stored.get(ref)
+        if saved is not None:
             seen_stored.add(ref)
-            saved = capture.stored[ref]
             entries.append(
                 DashboardListEntry(
                     ref, "material", fact.subject, saved["handling"], saved, fact.batch_ref, "current", fact
                 )
             )
         elif active is True:
-            unhandled.append(fact)
-    if unhandled:
-        extra = mapped_anchors(capture.extra_mappings["material"], [fact.batch_ref for fact in unhandled])
-        for fact in unhandled:
-            ident = extra[fact.batch_ref]
             entries.append(
-                DashboardListEntry(
-                    ident["item_ref"], "material", fact.subject, None, None, fact.batch_ref, "current", fact
-                )
+                DashboardListEntry(ref, "material", fact.subject, None, None, fact.batch_ref, "current", fact)
             )
     return _finalize_category_summary(
         "material",
@@ -653,6 +599,7 @@ def _collect_material(
         known_risk_count=known,
         gaps=gaps,
         handled_rows=handled_rows,
+        category_gaps=category_gaps,
     )
 
 
@@ -663,10 +610,8 @@ def _collect_external(
 ) -> Dict[str, Any]:
     external_entries: List[DashboardListEntry] = []
     for outsourcing_ref, receipt_entry in capture.external_receipts.items():
-        mapped = capture.external_identities.get(outsourcing_ref)
-        if mapped is None:
-            continue
-        saved = capture.stored.get(mapped["item_ref"])
+        ref = dashboard_item_ref("external", outsourcing_ref)
+        saved = capture.stored.get(ref)
         gap_row = receipt_entry["source_gap"]
         header = receipt_entry["header"]
         label = header["origin"]["batch"]["business_code"]
@@ -676,7 +621,7 @@ def _collect_external(
         source_state = "not_currently_evaluated" if gap_row is not None else "current"
         external_entries.append(
             DashboardListEntry(
-                mapped["item_ref"],
+                ref,
                 "external",
                 subject,
                 handling,
@@ -686,7 +631,6 @@ def _collect_external(
                 outsourcing_ref,
             )
         )
-    bounded(external_entries)
     entries.extend(external_entries)
     return {**capture.external_summary, **handling_counts(handled_rows)}
 
@@ -704,21 +648,31 @@ def build_dashboard_board(
     entries: List[DashboardListEntry] = []
     seen_stored: Set[str] = set()
     categories: Dict[str, Dict[str, Any]] = {}
-    categories["delivery"] = _collect_delivery(chassis, capture, entries, seen_stored, handled_by_category["delivery"])
-    categories["actual"] = _collect_actual(chassis, capture, entries, seen_stored, handled_by_category["actual"])
-    categories["downtime"] = _collect_downtime(chassis, capture, entries, seen_stored, handled_by_category["downtime"])
-    categories["material"] = _collect_material(capture, entries, seen_stored, handled_by_category["material"])
+    category_gaps: Dict[str, Tuple[Dict[str, Any], ...]] = {
+        "external:receipt_source_gap": capture.external_source_gaps,
+    }
+    categories["delivery"] = _collect_delivery(
+        chassis, capture, entries, seen_stored, handled_by_category["delivery"], category_gaps
+    )
+    categories["actual"] = _collect_actual(
+        chassis, capture, entries, seen_stored, handled_by_category["actual"], category_gaps
+    )
+    categories["downtime"] = _collect_downtime(
+        chassis, capture, entries, seen_stored, handled_by_category["downtime"], category_gaps
+    )
+    categories["material"] = _collect_material(
+        capture, entries, seen_stored, handled_by_category["material"], category_gaps
+    )
 
     for ref, saved in capture.stored.items():
         if ref in seen_stored or saved["category"] == "external":
             continue
-        ident = capture.identities[ref]
-        anchor = ident[_ANCHOR_COLUMN_BY_CATEGORY[saved["category"]]]
+        anchor = saved[DASHBOARD_ITEM_ANCHOR_COLUMNS[saved["category"]]]
         entries.append(
             DashboardListEntry(
                 ref,
                 saved["category"],
-                saved["origin"]["subject"],
+                saved["origin_subject"],
                 saved["handling"],
                 saved,
                 anchor,
@@ -740,6 +694,7 @@ def build_dashboard_board(
         known_risk_count=0,
         gaps=[],
         handled_rows=handled_by_category["candidate"],
+        category_gaps=category_gaps,
     )
 
     analysis: Optional[Dict[str, Any]] = None
@@ -759,6 +714,8 @@ def build_dashboard_board(
         as_of=capture.as_of,
         as_of_text=capture.as_of_text,
         categories={name: categories[name] for name in CATEGORIES},
+        category_gaps=category_gaps,
+        external_due_items=capture.external_due_items,
         candidate_catalog=capture.candidates,
         entries=tuple(entries),
         analysis=analysis,

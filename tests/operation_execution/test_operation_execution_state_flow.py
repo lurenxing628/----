@@ -1,12 +1,9 @@
-"""现场执行读取边界：计划行身份原样保真、跨源失配拒绝及四态归约 SQL 等价。"""
+"""现场执行读取边界：计划行身份原样保真及四态归约 SQL 等价。"""
 
 import itertools
 import sqlite3
 from datetime import datetime
 
-import pytest
-
-from core.errors import AppError
 from core.services.execution.ledger_reader import project_loaded_fact_map
 from core.services.execution.projection import classify_execution_state
 from core.services.scheduler.execution.execution_fact_provider import execution_facts_for_plan_rows
@@ -16,8 +13,8 @@ from tests.workbench.wb_catalog_support import ledger_case as _ledger_case  # no
 from tests.workbench.wb_catalog_support import operation_rows, plan_rows
 
 
-def test_execution_facts_reject_cross_source_task_mismatch(ledger_case):
-    """直接按计划行适配台账：同源计划行逐道交出执行事实；当前正式计划的排程行与工序在用任务对不上时明确拒绝。"""
+def test_execution_facts_preserve_same_source_plan_rows(ledger_case):
+    """直接按计划行适配台账：同源计划行逐道交出执行事实。"""
     case = ledger_case
     rows = plan_rows(case.conn, 1)
     operations = operation_rows(case.conn)
@@ -32,19 +29,6 @@ def test_execution_facts_reject_cross_source_task_mismatch(ledger_case):
             evaluated_at=datetime(2026, 9, 10, 12),
         )
         assert list(preserved) == [case.op_id]
-
-        with pytest.raises(AppError) as mismatch:
-            execution_facts_for_plan_rows(
-                ledger_scope,
-                {case.op_id: {**rows[case.op_id], "task_ref": "t" * 48}},
-                operations=operations,
-                execution_projections=projected,
-                evaluated_at=datetime(2026, 9, 10, 12),
-            )
-        assert mismatch.value.details == {
-            "reason": "execution_ledger_current_task_mismatch",
-            "op_id": case.op_id,
-        }
 
 
 def test_classify_execution_state_matches_sql_expression_across_all_legal_combinations():

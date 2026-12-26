@@ -4,10 +4,10 @@ import APSBatchAPI from './BatchAPI.js';
 import { useQuery } from './shared/session/query.js';
 import { useGuardedRun } from './shared/session/preview-session.js';
 import { subjectGuardDirty } from './shared/session/subject-lifecycle.js';
-import { Button, CommandAction, Modal, ErrorBox, Issues, focusFirstInvalid } from './ResourceControls.jsx';
+import { Button, CommandAction, Field, Modal, ErrorBox, Issues, useFormErrorReveal } from './ResourceControls.jsx';
 import { BaseFields, display, rawDateEntry } from './BatchControls.jsx';
 import { SyncPreview } from './BatchSyncPreview.jsx';
-import { BulkRows, GenerationRows, SplitQuantity, SplitPlan, UnsplitPlan } from './BatchPreviewBodies.jsx';
+import { BulkRows, GenerationRows, SplitPlan, UnsplitPlan, SPLIT_BLANK } from './BatchPreviewBodies.jsx';
 import { useWriteExpiry } from './shared/session/write-basis.js';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import { Feedback } from './ResourceForms.jsx';
@@ -16,6 +16,7 @@ import WorkbenchTerms from './WorkbenchTerms.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import { failure, reconcileDraft, reconcileNotice } from './shared/contract/kit.js';
+import { findBadNativeInputs } from './shared/dom/native-input-validity.js';
 
 // basis 是本弹窗依据的写入依据持有者：新增用列表读取的持有者（取 create_context），编辑用打开批次的详情持有者。
 // 草稿建在开窗时的现值 base 上；刷新成功就把读到的资料发布给持有者，现值与 base 不是同一份时显示核对、等用户采用。
@@ -32,7 +33,9 @@ function BaseEditor({ creating, partRef = '', basis, onReadFailure, subjectRetir
   const form = React.useId(),
     guardId = React.useId(),
     action = entity ? 'update' : 'create';
-  const formElement = React.useRef(null);
+  const formElement = React.useRef(null),
+    errorRef = React.useRef(null),
+    feedbackRef = React.useRef(null);
   const paths = ['business_code', 'plan_code', 'part_ref', ...B.fields.map((key) => 'fields.' + key)];
   const admitted = React.useMemo(() => B.admitDraft(value, entity), [value, entity]);
   const currentError = error || command.error;
@@ -59,9 +62,8 @@ function BaseEditor({ creating, partRef = '', basis, onReadFailure, subjectRetir
     dirty: subjectGuardDirty(subjectRetired, formDirty, { done, busy: command.busy, unconfirmed: command.unconfirmed }),
     message: '批次资料尚未保存或存在待核对提交，离开会丢失本次填写。',
   });
-  React.useEffect(() => {
-    if (currentError) focusFirstInvalid(formElement.current);
-  }, [currentError]);
+  useFormErrorReveal({ error, scopeRef: formElement, feedbackRef: errorRef });
+  useFormErrorReveal({ error: command.error, scopeRef: formElement, feedbackRef });
   async function close(detail) {
     if (command.busy || command.refreshing || reread.loading || settlement.loading) return;
     if (
@@ -152,6 +154,11 @@ function BaseEditor({ creating, partRef = '', basis, onReadFailure, subjectRetir
   async function submit(event) {
     event.preventDefault();
     if (command.unconfirmed || submitBlocked) return;
+    const badInput = findBadNativeInputs(formElement.current);
+    if (badInput) {
+      setError(badInput);
+      return;
+    }
     if (admitted.errors.length) {
       setError(failure('请核对标红的项。', { fields: admitted.errors }));
       return;
@@ -218,9 +225,11 @@ function BaseEditor({ creating, partRef = '', basis, onReadFailure, subjectRetir
           choices={choices.result && choices.result.data}
           error={currentError}
         />
-        <ErrorBox error={error} excludePaths={paths} />
+        <ErrorBox ref={errorRef} error={error} excludePaths={paths} />
         <ErrorBox error={choices.error} />
-        <Feedback command={command} excludePaths={error ? [] : paths} settlement={settlement} />
+        <div ref={feedbackRef}>
+          <Feedback command={command} excludePaths={error ? [] : paths} settlement={settlement} />
+        </div>
         {done && <SavedResult settlement={settlement} />}
         {showRefresh && (
           <Button icon="refresh-cw" disabled={locked || subjectRetired} onClick={reload}>
@@ -292,6 +301,11 @@ function Preview({
 }) {
   const [acknowledged, setAcknowledged] = React.useState(false),
     [splitText, setSplitText] = React.useState('');
+  const bodyRef = React.useRef(null),
+    errorRef = React.useRef(null),
+    feedbackRef = React.useRef(null);
+  useFormErrorReveal({ error, scopeRef: bodyRef, feedbackRef: errorRef });
+  useFormErrorReveal({ error: command.error, scopeRef: bodyRef, feedbackRef });
   const sync = action === 'sync_confirm';
   const syncStale = sync && syncDraft !== submittedSync;
   const writable = preview !== null && preview.can_confirm;
@@ -415,21 +429,35 @@ function Preview({
         </>
       }
     >
-      <div className="modal-b">
+      <div className="modal-b" ref={bodyRef}>
         {action === 'split_confirm' && (
-          <SplitQuantity
-            value={splitText}
-            onChange={setSplitText}
-            disabled={editLocked}
-            loading={loading}
-            error={error}
-            onPreview={onRepreview}
-            onEdit={onEdit}
-          />
+          <div className="toolbar">
+            <Field label="拆出数量" path="quantity" error={error} hint={SPLIT_BLANK + '。'}>
+              <input
+                inputMode="numeric"
+                value={splitText}
+                disabled={editLocked}
+                onChange={(event) => {
+                  setSplitText(event.target.value);
+                  onEdit();
+                }}
+              />
+            </Field>
+            <Button
+              icon="refresh-cw"
+              busy={loading}
+              disabled={editLocked}
+              onClick={() => {
+                if (!editLocked) onRepreview(splitText);
+              }}
+            >
+              预检可开工数量
+            </Button>
+          </div>
         )}
         {body}
         {preview !== null && <Issues issues={preview.warnings} />}
-        <ErrorBox error={error} excludePaths={['quantity']} />
+        <ErrorBox ref={errorRef} error={error} excludePaths={['quantity']} />
         {sync && syncInteractive && (!confirmable || syncStale || expired) && (
           <div className="toolbar">
             <Button
@@ -455,7 +483,9 @@ function Preview({
             {'已核对全部明细，确认删除这 ' + WorkbenchFormat.number(preview.rows.length, { digits: 0 }) + ' 个批次。'}
           </label>
         )}
-        <Feedback command={command} action={bulk} settlement={settlement} />
+        <div ref={feedbackRef}>
+          <Feedback command={command} action={bulk} settlement={settlement} />
+        </div>
         {done && <SavedResult settlement={settlement} />}
       </div>
     </Modal>

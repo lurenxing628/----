@@ -26,6 +26,7 @@ from tools.quality_gate_shared import (
     ENTRY_SOLVER_GO_GATE,
     ENTRY_TABLE_DOCS_SYNC,
     ENTRY_UI_COPY,
+    ENTRY_WORKBENCH_TERMS_SYNC,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -177,16 +178,34 @@ def test_solver_go_gate_daily_and_full_step_plans():
     daily_steps = go_gate.build_steps("/usr/bin/go", mode="daily", include_gatecheck_tests=False)
     assert [label for label, _cmd in daily_steps] == ["wiregen --check", "gatecheck", "go test -short"]
     assert "-mutate" not in daily_steps[1][1]
-    assert "./cmd/gatecheck" not in daily_steps[2][1]
-    assert "./internal/..." in daily_steps[2][1]
+    assert daily_steps[2][1] == [
+        "/usr/bin/go",
+        "test",
+        "-json",
+        "-count=1",
+        "-short",
+        "./cmd/aps-solver",
+        "./cmd/wiregen",
+        "./internal/...",
+    ]
 
     daily_with_gc = go_gate.build_steps("/usr/bin/go", mode="daily", include_gatecheck_tests=True)
-    assert "./cmd/gatecheck" in daily_with_gc[2][1]
+    assert [label for label, _cmd in daily_with_gc] == ["wiregen --check", "gatecheck", "go test -short"]
+    assert daily_with_gc[2][1] == [*daily_steps[2][1], "./cmd/gatecheck"]
 
     full_steps = go_gate.build_steps("/usr/bin/go", mode="full")
     assert [label for label, _cmd in full_steps] == ["wiregen --check", "gatecheck -mutate", "go test"]
     assert "-mutate" in full_steps[1][1]
-    assert "./..." in full_steps[2][1]
+    assert full_steps[2][1] == ["/usr/bin/go", "test", "-json", "-count=1", "./..."]
+
+    # 改了 tools/run_solver_go_fuzz.py 时也必须触发 solver_go_gate
+    specs = scope_mod.scanner_specs(str(REPO_ROOT))
+    fuzz_scope = scope_mod.plan_daily_gate_scope(
+        str(REPO_ROOT),
+        scope_mod.ChangedPathSet(["tools/run_solver_go_fuzz.py"], True, "fuzz_gate"),
+        specs,
+    )
+    assert fuzz_scope.solver_go_gate is True
 
 
 def test_daily_gate_selects_the_suites_that_exercise_each_route():
@@ -215,6 +234,7 @@ def test_full_quality_gate_preserves_all_checks_and_merged_import_cycles():
         ENTRY_UI_COPY,
         ENTRY_CSS_DISCIPLINE,
         ENTRY_TABLE_DOCS_SYNC,
+        ENTRY_WORKBENCH_TERMS_SYNC,
         ENTRY_DEAD_CODE_ISLANDS,
         ENTRY_SOLVER_GO_GATE,
         ENTRY_PYRIGHT_GATE_FULL,
@@ -249,6 +269,52 @@ def test_check_full_test_debt_detects_xfail_and_builds_xdist_command():
         "XFAIL tests/test_a.py::test_x"
     ]
     assert full_debt.detect_xfail_violations("9 passed, 1 xpassed in 0.50s\n") == ["1 xpassed"]
+
+
+def test_quality_rule_files_follow_production_role_and_broad_except_primitives(tmp_path):
+    from tools import path_roles
+    from tools import quality_gate_scan_primitives as primitives
+    from tools.quality_gate_shared import FORMAL_FULL_TEST_PYTEST_ARGS, collect_quality_rule_files
+
+    assert "tools/host_tests" in FORMAL_FULL_TEST_PYTEST_ARGS
+    prod_files = path_roles.iter_role_files(str(REPO_ROOT), (path_roles.PRODUCTION,), (".py",))
+    assert collect_quality_rule_files(str(REPO_ROOT)) == prod_files
+    assert "app.py" in prod_files and "web/read_cache.py" in prod_files
+
+    sample = "web/bootstrap/entrypoint.py"
+    sample_path = tmp_path / sample
+    sample_path.parent.mkdir(parents=True, exist_ok=True)
+    sample_path.write_text(
+        "\n".join(
+            [
+                "def handler_mix():",
+                "    try:",
+                "        step_reraise()",
+                "    except BaseException:",
+                "        record()",
+                "        raise",
+                "    try:",
+                "        step_base()",
+                "    except BaseException:",
+                "        logger.warning('base')",
+                "    try:",
+                "        step_tuple()",
+                "    except (ValueError, BaseException):",
+                "        logger.warning('tuple')",
+                "    try:",
+                "        step_bare()",
+                "    except:",
+                "        logger.warning('bare')",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    entries = primitives.scan_silent_fallback_entries(sample, context=primitives.ScanContext(str(tmp_path)))
+    assert [(e["except_ordinal"], e["fallback_kind"]) for e in entries] == [
+        (2, "observable_degrade"),
+        (3, "observable_degrade"),
+        (4, "observable_degrade"),
+    ]
 
 
 def test_cli_entrypoints_smoke_help_and_commit_msg(tmp_path):

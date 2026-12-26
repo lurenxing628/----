@@ -150,7 +150,6 @@ class OccupancyConflictSegment(NamedTuple):
 
 class OccupancySubject(NamedTuple):
     segments: Tuple[OccupancySegment, ...]
-    segments_truncated: bool
     conflict_segments: Tuple[OccupancyConflictSegment, ...]
     day_cells: Tuple[OccDayCellRow, ...]
 
@@ -184,28 +183,21 @@ class OccupancyQueries:
         key: str,
         *,
         segments: bool = False,
-        multi_only: bool = False,
         conflict_segments: bool = False,
         day_cells: bool = False,
     ) -> int:
-        """One resource on one source; registering it again adds what the new call asks for (its segments stay
-        multi-operation only while every caller asking for segments wants only those)."""
+        """One resource on one source; registering it again adds what the new call asks for."""
         operator = kind == "operator"
         index = (self.frame.operators if operator else self.frame.machines)[key]
         handle = self._subjects.setdefault((source, operator, index), len(self._subject_rows))
         if handle == len(self._subject_rows):
             self._subject_rows.append(
-                OccSubjectInputRow(
-                    source, operator, index, segments, multi_only and segments, conflict_segments, day_cells
-                )
+                OccSubjectInputRow(source, operator, index, segments, conflict_segments, day_cells)
             )
             return handle
         row = self._subject_rows[handle]
         self._subject_rows[handle] = row._replace(
             need_segments=row.need_segments or segments,
-            segments_multi_only=(row.segments_multi_only or not row.need_segments)
-            and (multi_only or not segments)
-            and (row.need_segments or segments),
             need_conflict_segments=row.need_conflict_segments or conflict_segments,
             need_day_cells=row.need_day_cells or day_cells,
         )
@@ -254,7 +246,7 @@ class OccupancyQueries:
                 )
                 for row in reader.take("occ_conflict_segments", facts.conflict_segment_count)
             )
-            subjects[handle] = OccupancySubject(segments, facts.segments_truncated, conflicts, ())
+            subjects[handle] = OccupancySubject(segments, conflicts, ())
         for rank, handle in enumerate(self._order):
             subjects[handle] = subjects[handle]._replace(
                 day_cells=tuple(reader.take("occ_day_cells", facts_by_position[rank].day_cell_count))

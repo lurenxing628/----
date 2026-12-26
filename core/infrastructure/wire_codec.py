@@ -9,7 +9,7 @@ from __future__ import annotations
 import struct
 from typing import Any, Iterable, Iterator, List, NamedTuple, Sequence, Tuple
 
-WIRE_SCHEMA_HASH = 0x1bcefa1fa9c7dd89
+WIRE_SCHEMA_HASH = 0x87bc9fc3c07da84a
 REQUEST_HEADER_SIZE = 20
 RESPONSE_HEADER_SIZE = 24
 MAX_WIRE_BODY_BYTES = 67108864
@@ -291,6 +291,7 @@ ADJUST_POINT_CALENDAR_CONFLICT = 2
 CASCADE_BLOCK_ROW_REJECTED = 0
 CASCADE_BLOCK_CALENDAR_UNPROVEN = 1
 CASCADE_BLOCK_UNARRANGED_STARTED = 2
+CASCADE_BLOCK_ROW_STARTED = 3
 
 PREFLIGHT_MODE_EVALUATE = 1
 PREFLIGHT_MODE_DIAGNOSE_SKIPPED = 2
@@ -509,7 +510,7 @@ PROC_POINT_FINAL = 8
 _REQUEST_HEADER = struct.Struct("<QBBHII")
 _RESPONSE_HEADER = struct.Struct("<QBBHIII")
 _LIST_COUNT = struct.Struct("<I")
-_PREFLIGHT_REQUEST_HEAD_0 = struct.Struct("<BIIiiIqq???")
+_PREFLIGHT_REQUEST_HEAD_0 = struct.Struct("<BIIiiIqq??")
 _PREFLIGHT_RESPONSE_HEAD_0 = struct.Struct("<?QQQq?i?I?i?i??????")
 _SOLVE_REQUEST_HEAD_0 = struct.Struct("<BBBBBB??HHIIiiIqq")
 _SOLVE_RESPONSE_HEAD_0 = struct.Struct("<?IIIIB?I")
@@ -616,7 +617,7 @@ _RC_WORK_TYPE_INPUT_ROW = struct.Struct("<?")
 _RC_MACHINE_INPUT_ROW = struct.Struct("<?")
 _OCC_SOURCE_INPUT_ROW = struct.Struct("<I?")
 _OCC_ROW_INPUT_ROW = struct.Struct("<II?II")
-_OCC_SUBJECT_INPUT_ROW = struct.Struct("<I?I????")
+_OCC_SUBJECT_INPUT_ROW = struct.Struct("<I?I???")
 _OCC_QUERY_INPUT_ROW = struct.Struct("<IBqq??")
 _CHG_SOURCE_ROW = struct.Struct("<I")
 _CHG_ARRANGEMENT_ROW = struct.Struct("<qqII?I?IB")
@@ -642,10 +643,10 @@ _GANTT_CRITICAL_EDGE_ROW = struct.Struct("<IIB?I?I")
 _CAL_DAY_POLICY_ROW = struct.Struct("<BBH???II")
 _CAL_DAY_SPAN_ROW = struct.Struct("<qq")
 _CAL_DAY_OWNED_ROW = struct.Struct("<q")
-_CAL_DAY_NATURAL_DAY_ROW = struct.Struct("<?IIqqqqqqqq")
+_CAL_DAY_NATURAL_DAY_ROW = struct.Struct("<?IIqqqqqqq")
 _CAL_DAY_PIECE_ROW = struct.Struct("<qqiH??B")
 _RC_ISSUE_COUNT_ROW = struct.Struct("<BI")
-_OCC_SUBJECT_ROW = struct.Struct("<II?I")
+_OCC_SUBJECT_ROW = struct.Struct("<III")
 _OCC_QUERY_ROW = struct.Struct("<I")
 _OCC_BUCKET_ROW = struct.Struct("<qqiB")
 _OCC_CELL_ROW = struct.Struct("<qqqqqqqqqqqqqqqII?II")
@@ -1458,7 +1459,6 @@ class OccSubjectInputRow(NamedTuple):
     is_operator: bool
     resource_idx: int
     need_segments: bool
-    segments_multi_only: bool
     need_conflict_segments: bool
     need_day_cells: bool
 
@@ -1643,7 +1643,6 @@ class CalDayNaturalDayRow(NamedTuple):
     urgent_available_us: int
     urgent_effective_scaled: int
     downtime_scope_us: int
-    downtime_available_us: int
 
 
 class CalDayPieceRow(NamedTuple):
@@ -1664,7 +1663,6 @@ class RcIssueCountRow(NamedTuple):
 class OccSubjectRow(NamedTuple):
     day_cell_count: int
     segment_count: int
-    segments_truncated: bool
     conflict_segment_count: int
 
 
@@ -1902,7 +1900,6 @@ class PreflightRequest(NamedTuple):
     window_start_us: int = 0
     window_end_excl_us: int = 0
     auto_assign: bool = False
-    resource_admission: bool = False
     evaluate_capacity: bool = False
     cal_period_sets: Sequence[CalPeriodSetRow] = ()
     cal_periods: Sequence[CalPeriodRow] = ()
@@ -2255,11 +2252,19 @@ def decode_response_header(buf: bytes) -> ResponseHeader:
     schema_hash, frame_kind, command_id, reserved, request_seq, det_len, obs_len = _RESPONSE_HEADER.unpack(buf)
     if schema_hash != WIRE_SCHEMA_HASH or reserved != 0:
         raise WireFormatError("内核响应帧头与协议表不符")
+    if frame_kind in (FRAME_OK, FRAME_ADMISSION_REJECTED):
+        if obs_len != _COMMAND_OBSERVATION_HEAD_0.size:
+            raise WireFormatError("内核响应帧头与协议表不符")
+    elif frame_kind == FRAME_SOLVE_PROGRESS:
+        if obs_len != 0:
+            raise WireFormatError("内核响应帧头与协议表不符")
+    else:
+        raise WireFormatError("内核响应帧头与协议表不符")
     return ResponseHeader(frame_kind, command_id, request_seq, det_len, obs_len)
 
 
 def encode_preflight_request(message: PreflightRequest) -> bytes:
-    parts = [_PREFLIGHT_REQUEST_HEAD_0.pack(message.mode, message.machine_count, message.operator_count, message.cal_first_day, message.cal_last_day, message.cal_default_period_set, message.window_start_us, message.window_end_excl_us, message.auto_assign, message.resource_admission, message.evaluate_capacity)]
+    parts = [_PREFLIGHT_REQUEST_HEAD_0.pack(message.mode, message.machine_count, message.operator_count, message.cal_first_day, message.cal_last_day, message.cal_default_period_set, message.window_start_us, message.window_end_excl_us, message.auto_assign, message.evaluate_capacity)]
     parts.append(_LIST_COUNT.pack(len(message.cal_period_sets)))
     parts.extend(_CAL_PERIOD_SET_ROW.pack(*row) for row in message.cal_period_sets)
     parts.append(_LIST_COUNT.pack(len(message.cal_periods)))
@@ -2510,7 +2515,7 @@ def encode_eval_request(message: EvalRequest) -> bytes:
 def decode_eval_response(buf: bytes) -> EvalResponse:
     reader = _Reader(buf)
     occ_limit_exceeded, adopt_overlap, cascade_blocked, cascade_block_kind, cascade_block_idx = reader.fixed(_EVAL_RESPONSE_HEAD_0)
-    _check_enum((cascade_block_kind,), CASCADE_BLOCK_ROW_REJECTED, CASCADE_BLOCK_UNARRANGED_STARTED)
+    _check_enum((cascade_block_kind,), CASCADE_BLOCK_ROW_REJECTED, CASCADE_BLOCK_ROW_STARTED)
     qual_violations = [EvalQualViolationRow._make(values) for values in reader.rows(_EVAL_QUAL_VIOLATION_ROW)]
     _check_enum((row.code for row in qual_violations), VIOLATION_MACHINE_MISSING, VIOLATION_EXECUTION_RESOURCE_UNKNOWN)
     dur_verdicts = [EvalDurVerdictRow._make(values) for values in reader.rows(_EVAL_DUR_VERDICT_ROW)]

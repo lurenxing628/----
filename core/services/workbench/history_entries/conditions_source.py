@@ -222,6 +222,7 @@ class ConditionSource:
         # for a trial based on a run candidate).
         self._environment_capture: FactsCaptureBase
         self._original_capture: FactsCaptureBase
+        self._archived_schedule_config: Mapping[str, str] = {}
         self._source_cache = {}
         if isinstance(packet, RunPacket):
             self._run(packet)
@@ -245,6 +246,7 @@ class ConditionSource:
         self.entity_refs = self.original_entity_refs = facts.entity_refs
         self.operation_refs_by_id = facts.operation_refs
         self._environment_capture = self._original_capture = facts.archived_capture
+        self._archived_schedule_config = facts.archived_capture.archive["schedule_config"]
         self._work_indexes(
             facts.tables["BatchOperations"],
             facts.tables["Batches"],
@@ -277,6 +279,7 @@ class ConditionSource:
         admission = packet.head["admission"]
         self.execution, self.baseline = admission["execution"], admission["baseline"]
         self._environment_capture = packet.origin.capture
+        self._archived_schedule_config = admission["facts"].archive["schedule_config"]
         self.entity_refs = packet.origin.admission_entity_refs
         self.operation_refs_by_id = packet.origin.admission_refs_by_op_id
         for index, row in enumerate(self.trial_rows):
@@ -374,12 +377,9 @@ class ConditionSource:
         return ArchivedCalendar({name: self.table(name) for name in CALENDAR_TABLES}, source_ref=self.ref)
 
     @cached_property
-    def schedule_config(self) -> Dict[str, Tuple[Any, str]]:
-        """Saved ``ScheduleConfig`` rows indexed once by ``config_key`` to ``(config_value, table_path)``."""
-        return {
-            row["config_key"]: (row["config_value"], f"tables.ScheduleConfig[{index}].config_value")
-            for index, row in enumerate(self.table("ScheduleConfig"))
-        }
+    def schedule_config(self) -> Dict[str, Tuple[str, str]]:
+        """Frozen ``schedule_config`` entries indexed once by key to ``(value, archive_path)``."""
+        return {key: (value, f"schedule_config.{key}") for key, value in self._archived_schedule_config.items()}
 
     @cached_property
     def batch_pinned(self) -> Dict[str, Tuple[bool, str]]:

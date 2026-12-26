@@ -67,28 +67,50 @@ def delivery_files(payload: Path) -> List[PayloadFile]:
     return result
 
 
-def archive_groups(files: Sequence[PayloadFile], temporary: Path, maximum_bytes: int) -> List[List[PayloadFile]]:
-    """Measure real per-file ZIPs, then pack their conservative sizes largest first."""
-    measured = []
-    probe = temporary / "entry.zip"
-    for entry in files:
+def _split_index_by_raw_size(group: Sequence[PayloadFile]) -> int:
+    sizes = [source.stat().st_size for source, _ in group]
+    total = sum(sizes)
+    if total <= 0:
+        return len(group) // 2
+    half = total / 2
+    running = 0
+    for index, size in enumerate(sizes):
+        running += size
+        if running >= half:
+            return 1 if index == 0 else index
+    return len(group) // 2
+
+
+def _write_bounded_archives(
+    entries: Sequence[PayloadFile],
+    prepared: Path,
+    delivery_name: str,
+    maximum_bytes: int,
+) -> List[Path]:
+    """Write final ZIPs by group directly, splitting a group only when its real compressed size hits the limit."""
+    pending: List[List[PayloadFile]] = [sorted(entries, key=lambda entry: entry[1])]
+    archives: List[Path] = []
+    while pending:
+        group = pending.pop(0)
+        zip_name = delivery_zip_names(delivery_name, len(archives) + 1)[-1]
+        path = prepared / zip_name
         try:
-            size = write_archive(probe, [entry], maximum_bytes)
+            write_archive(path, group, maximum_bytes)
         except (ValueError, zipfile.LargeZipFile) as exc:
-            raise ValueError("A single file could not be packaged: " + entry[1] + ": " + str(exc)) from exc
-        measured.append((size, entry))
-    groups: List[List[PayloadFile]] = []
-    sizes: List[int] = []
-    for size, entry in sorted(measured, key=lambda item: item[0], reverse=True):
-        for index, used in enumerate(sizes):
-            if used + size < maximum_bytes:
-                groups[index].append(entry)
-                sizes[index] += size
-                break
-        else:
-            groups.append([entry])
-            sizes.append(size)
-    return groups
+            if path.exists():
+                path.unlink()
+            if len(group) == 1:
+                raise ValueError("A single file could not be packaged: " + group[0][1] + ": " + str(exc)) from exc
+            split_at = _split_index_by_raw_size(group)
+            pending.insert(0, group[split_at:])
+            pending.insert(0, group[:split_at])
+            continue
+        with zipfile.ZipFile(str(path)) as built:
+            failed = built.testzip()
+        if failed is not None:
+            raise ValueError("ZIP integrity check failed: " + zip_name + ": " + failed)
+        archives.append(path)
+    return archives
 
 
 def write_ready_portable_delivery(
@@ -128,16 +150,7 @@ def write_ready_portable_delivery(
             (snapshot_db, ARCHIVE_ROOT + "/user-data/db/aps.db"),
             (instructions, ARCHIVE_ROOT + "/README.txt"),
         ]
-        groups = archive_groups(entries, temporary, maximum_bytes)
-        archives = []
-        for zip_name, group in zip(delivery_zip_names(delivery_name, len(groups)), groups):
-            path = prepared / zip_name
-            write_archive(path, sorted(group, key=lambda entry: entry[1]), maximum_bytes)
-            with zipfile.ZipFile(str(path)) as archive:
-                failed = archive.testzip()
-            if failed is not None:
-                raise ValueError("ZIP integrity check failed: " + zip_name + ": " + failed)
-            archives.append(path)
+        archives = _write_bounded_archives(entries, prepared, delivery_name, maximum_bytes)
         # Publish the completed set together; a failed compression or check leaves no partial delivery.
         prepared.rename(output)
     return [output / path.name for path in archives]

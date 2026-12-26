@@ -29,7 +29,6 @@ from core.models.content import StoredJsonCorrupt, read_stored_json
 from core.models.schedule_plan_resolution import SchedulePlanResolution
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_load_limits import MAX_WINDOW_OPERATIONS
-from core.models.workbench_plan_reference import WorkbenchPlanReferenceError
 from core.models.workbench_plan_scope import PlanReadScope
 from core.services.workbench.facts.gantt_graph import project_official_gantt_graph
 from core.services.workbench.facts.history_documents import (
@@ -41,7 +40,10 @@ from core.shared.pagination import page_count
 from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository
 from data.repositories.schedule_version_archive_repo import ScheduleVersionArchiveRepository
 from data.repositories.workbench_identity_repo import WorkbenchIdentityRepository
-from data.repositories.workbench_plan_identity_repo import WorkbenchPlanIdentityRepository
+from data.repositories.workbench_plan_identity_repo import (
+    WorkbenchPlanIdentityRepository,
+    WorkbenchPlanReferenceError,
+)
 
 from .baseline import (
     PlanBaselinePageLoad,

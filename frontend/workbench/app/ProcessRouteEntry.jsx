@@ -1,18 +1,18 @@
-import React from './shared/runtime/react.js';
-import P from './ProcessContract.js';
 import APSProcessAPI from './ProcessAPI.js';
+import P from './ProcessContract.js';
+import D from './ProcessRouteDraft.js';
+import E from './ProcessStageEditor.jsx';
+import { Button, CommandAction, ErrorBox, Issues, Modal, useFormErrorReveal } from './ResourceControls.jsx';
+import { Feedback } from './ResourceForms.jsx';
 import APSResourceAPI from './resource-api.js';
-import { useQuery } from './shared/session/query.js';
+import { failure, isBlankPySpace } from './shared/contract/kit.js';
+import React from './shared/runtime/react.js';
 import { rejectSent } from './shared/session/command-session.js';
 import { usePublishedPreview } from './shared/session/preview-session.js';
-import E from './ProcessStageEditor.jsx';
-import D from './ProcessRouteDraft.js';
-import { Button, CommandAction, Modal, ErrorBox, Issues } from './ResourceControls.jsx';
+import { useQuery } from './shared/session/query.js';
+import { SavedResult } from './shared/ui/SavedResult.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
-import { Feedback } from './ResourceForms.jsx';
-import { SavedResult } from './shared/ui/SavedResult.jsx';
-import { failure, isBlankPySpace } from './shared/contract/kit.js';
 
 // The op_type page caps at 200 rows (core/models/workbench_resource_query.py), so a single read is the whole candidate list it can offer.
 const OP_TYPE_PAGE_SIZE = 200;
@@ -216,6 +216,11 @@ function ProcessRouteEntry({
   // the server route preflight remains the only authority on what is recognized.
   const id = React.useId(),
     opTypeListId = id + '-op-types';
+  const bodyRef = React.useRef(null),
+    previewErrorRef = React.useRef(null),
+    commandFeedbackRef = React.useRef(null);
+  useFormErrorReveal({ error: [localError, preview.error], scopeRef: bodyRef, feedbackRef: previewErrorRef, active });
+  useFormErrorReveal({ error: command.error, scopeRef: bodyRef, feedbackRef: commandFeedbackRef, active });
   const opTypes = useQuery(
     (signal) =>
       APSResourceAPI.forNamespace('resources').list('op_type', { query: '', page: 1, size: OP_TYPE_PAGE_SIZE }, signal),
@@ -605,7 +610,7 @@ function ProcessRouteEntry({
           </>
         }
       >
-        <div className="modal-b scroll">
+        <div className="modal-b scroll" ref={bodyRef}>
           <div className="seg re-mode" role="group" aria-label="路线录入模式" style={{ marginBottom: 16 }}>
             {[
               ['text', '整条录入'],
@@ -747,7 +752,7 @@ function ProcessRouteEntry({
             </>
           )}
           {busy && !settlement.loading && <p role="status">{reloadingPart ? '正在刷新详情…' : '正在预检路线…'}</p>}
-          <ErrorBox error={shownError} />
+          <ErrorBox ref={previewErrorRef} error={shownError} />
           {mode === 'rows' && <ErrorBox error={opTypes.error} />}
           {refreshed && <p role="status">已刷新详情，录入内容保留；请核对后重新预检。</p>}
           {shownError && !stale && !loadFailed && !retired && (
@@ -812,7 +817,9 @@ function ProcessRouteEntry({
               disabled={editLocked || busy}
             />
           )}
-          <Feedback command={command} settlement={settlement} />
+          <div ref={commandFeedbackRef}>
+            <Feedback command={command} settlement={settlement} />
+          </div>
           {done && <SavedResult settlement={settlement} subject="工艺详情" disabled={closeLocked} />}
         </div>
       </Modal>

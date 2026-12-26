@@ -42,19 +42,25 @@ def _material_groups(own, source, stage_targets: Mapping[int, Optional[int]]) ->
 
 
 def _merged(group, readiness, parent_quantity, card_quantity) -> Dict[str, Any]:
-    """一组归并后的需求：需求量与初始到料量按十进制相加，子行的逐日到料原样追加在父行之后。只有父子两条都按各自批次当前
-    数量核对过（表约束让核对数量非空与待复核互斥），合并行才按归回后的数量算已核对；只有一方的行都要重新核对。"""
+    """一组归并后的需求：需求量与初始到料量按十进制相加；子批无退回到料时原样保留父批到料记录，有退回到料时将父子
+    各笔按 (日期, 十进制数量) 升序排列（与 normalize_arrivals 同序，同日多笔分行保留不折叠合并）。只有父子两条都按各自
+    批次当前数量核对过（表约束让核对数量非空与待复核互斥），合并行才按归回后的数量算已核对；只有一方的行都要重新核对。"""
     parent, child = group["parent"], group["child"]
     rows = [row for row in (parent, child) if row is not None]
     operation = group["operation"]
+    arrivals_returned = child is not None and bool(readiness.arrivals[child["id"]])
+    arrivals = [item for row in rows for item in readiness.arrivals[row["id"]]]
+    arrival_entries = [entry for row in rows for entry in readiness.arrival_entries(row)]
+    if arrivals_returned:
+        arrivals.sort(key=lambda item: (item["arrival_date"], Decimal(str(item["quantity"]))))
     return {
         **group,
         "operation_id": None if operation is None else operation["id"],
         "required_qty": sum((readiness.amount(row, "required_qty") for row in rows), Decimal(0)),
         "available_qty": sum((readiness.amount(row, "available_qty") for row in rows), Decimal(0)),
-        "arrivals": [item for row in rows for item in readiness.arrivals[row["id"]]],
-        "arrivals_returned": child is not None and bool(readiness.arrivals[child["id"]]),
-        "arrival_entries": [entry for row in rows for entry in readiness.arrival_entries(row)],
+        "arrivals": arrivals,
+        "arrivals_returned": arrivals_returned,
+        "arrival_entries": arrival_entries,
         "reviewed": parent is not None
         and child is not None
         and parent["reviewed_batch_quantity"] == parent_quantity

@@ -42,6 +42,9 @@ const labels = {
   evidence_reference_text: '凭据说明',
 };
 const count = (v) => Number.isSafeInteger(v) && v >= 0;
+// 值班台条目确定性编号：类别前缀 + 48 位小写十六进制锚点；批次/资源/计划仍走通用 ref48。
+const DASHBOARD_ITEM_REF_RE = /^(delivery|material|actual|downtime|external)-[0-9a-f]{48}$/;
+const isDashboardItemRef = (value) => typeof value === 'string' && DASHBOARD_ITEM_REF_RE.test(value);
 
 const INVALID = '值班台读到的数据不完整，请刷新后重试。';
 const check = checker(INVALID);
@@ -98,7 +101,7 @@ function read(path, query, signal, lane) {
 }
 
 async function list(q, signal, checkItemRef = null, lane = LANE, checkBatchRef = null) {
-  if (checkItemRef !== null) check(ref48(checkItemRef));
+  if (checkItemRef !== null) check(isDashboardItemRef(checkItemRef));
   if (checkBatchRef !== null) check(ref48(checkBatchRef));
   const args = {
     ...q,
@@ -113,7 +116,7 @@ async function list(q, signal, checkItemRef = null, lane = LANE, checkBatchRef =
 }
 
 async function detail(selected, q, historyPage, signal) {
-  check(ref48(selected));
+  check(isDashboardItemRef(selected));
   const args = historyPage === undefined ? q : { ...q, history_page: historyPage };
   return read(BASE + '/items/' + selected + (historyPage === undefined ? '' : '/history'), args, signal);
 }
@@ -140,6 +143,7 @@ const DashboardContract = {
   states,
   fields,
   labels,
+  isDashboardItemRef,
   equal,
   check,
   scope,
@@ -156,6 +160,7 @@ export {
   states,
   fields,
   labels,
+  isDashboardItemRef,
   equal,
   check,
   scope,

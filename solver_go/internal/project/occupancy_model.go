@@ -272,7 +272,7 @@ func (m *occModel) allowedIn(lo, hi int64) []calendar.Span {
 
 // zeroCapacity 判定零容量计划预约（信号 B），返回裁到窗口后的确认集与未知集。完整区间与窗口内班段有交集的计划行不算；
 // 其余行在（来源允许跨窗时外扩后的）班段与可证覆盖上重判：仍无班段交集时，可证覆盖包住整段为确认，否则为未知。
-// 外扩只看这些行伸出窗口的两侧，伸出日历视界的一侧不外扩。
+// 外扩只看这些行伸出窗口的两侧与日历可查视界的交集。
 func (m *occModel) zeroCapacity(cal calendar.Calendar, s calendar.Subject, cross bool) ([]calendar.Span, []calendar.Span) {
 	window := spanSegments(m.allowed)
 	var candidates []calendar.Span
@@ -308,13 +308,15 @@ func (m *occModel) zeroCapacity(cal calendar.Calendar, s calendar.Subject, cross
 	return occUnion(confirmed), occUnion(unknown)
 }
 
-// extend 把窗口两侧 [leftMin, ws)、[we, rightMax) 在日历视界内的投影按时间先后接到窗口的班段与可证覆盖两端
-// （不伸出的一侧是零长投影），三段各自有序，拼接后仍有序。
+// extend 把窗口两侧 [leftMin, ws)、[we, rightMax) 与日历可查视界的交集按时间先后接到窗口的班段与可证覆盖两端
+// （仅投影正长交集），三段各自有序，拼接后仍有序。
 func (m *occModel) extend(cal calendar.Calendar, s calendar.Subject, leftMin, rightMax int64) (segments, segments) {
+	hLo, hHi := cal.Horizon()
 	var sides [2]calendar.Projection
 	for i, side := range [2]calendar.Span{{StartUs: leftMin, EndUs: m.ws}, {StartUs: m.we, EndUs: rightMax}} {
-		if cal.Covers(side.StartUs, side.EndUs) {
-			sides[i] = cal.Project(s, side.StartUs, side.EndUs)
+		lo, hi := max(side.StartUs, hLo), min(side.EndUs, hHi)
+		if lo < hi {
+			sides[i] = cal.Project(s, lo, hi)
 		}
 	}
 	allowed := slices.Concat(allowedSpans(sides[0]), m.allowed, allowedSpans(sides[1]))

@@ -10,6 +10,7 @@ from core.models.workbench_execution import OperationOpenPause
 from core.models.workbench_execution_input import closed_write_context, normalize_report_void_input, reject
 from core.services.execution.ledger_reader import ExecutionLedgerReadScope, project_loaded_operation
 from core.services.execution.projection import actual_period, history_view
+from core.services.workbench.commands import current_command_receipt_ref
 from core.services.workbench.facts.execution_projection import ExecutionContextFactory
 from core.shared.refs import new_ref
 from data.repositories.workbench_execution_report_repo import WorkbenchExecutionReportRepository
@@ -29,11 +30,9 @@ from .production_report_validation import (
     execution_conflict_details,
     execution_conflicts,
     execution_facts_changed,
-    frozen_segments_loader,
     merged_cycle_parted,
     periods_conflict,
     project_adopted_rows,
-    read_now,
     require_current_plan_task,
     require_target_admissible,
     validate_projection_change,
@@ -70,7 +69,6 @@ def _downstream_impacts(
         after,
         dependencies=dependencies,
         adopted=adopted,
-        load_frozen_segments=frozen_segments_loader(ledger_scope.conn, facts["plan"]["version"], read_now),
     )
     frozen_cycle = adopted_merged_cycle(facts, dependencies, facts["operations"][op_ref], closed_out=closed_out)
     if (
@@ -173,9 +171,11 @@ class WorkbenchReportVoidService:
             {
                 "after_open_pause": _pause_snapshot(op_settlement.after_open_pause),
                 "after_finish_estimate": op_settlement.after_finish_estimate,
+                "after_has_effective_pause": op_settlement.after_has_effective_pause,
                 "close_pause_ref": op_settlement.close_pause_ref,
                 "close_kind": op_settlement.close_kind,
                 "reopen_pause_ref": op_settlement.reopen_pause_ref,
+                "cancel_all_pauses": op_settlement.cancel_all_pauses,
                 "clear_finish_estimate": op_settlement.clear_finish_estimate,
             }
         )
@@ -287,7 +287,10 @@ class WorkbenchReportVoidService:
             if not prepared["unchanged"]:
                 op_ref = prepared["before"].operation_ref
                 WorkbenchExecutionReportRepository(self.conn).append_void(
-                    fact, operation_ref=op_ref, request_key=request_key
+                    fact,
+                    operation_ref=op_ref,
+                    request_key=request_key,
+                    receipt_ref=current_command_receipt_ref(),
                 )
                 apply_pause_settlement(self.conn, prepared["settlement"], now=self.clock())
             return WorkbenchCommandOutcome(

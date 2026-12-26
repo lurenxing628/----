@@ -24,11 +24,16 @@ LOG_FILE_CHOICES = ("aps_error.log", "aps.log", "launcher.log")
 TAIL_BLOCK_SIZE = 64 * 1024  # 尾读块步进
 MAX_ENTRY_BYTES = 256 * 1024  # 单条目内存硬上限：超长条目转「弃中段巡锚」，保头尾各半
 ENTRY_HUNT_BUDGET_BYTES = 4 * 1024 * 1024  # 巡锚 IO 预算：超预算仍无锚点时只留尾半，作为无锚点条目并停止向前切分
-_ANCHOR_SPAN_WINDOW = 24  # 锚点字节模式长 21，跨块检测窗口取 24
+_ANCHOR_SPAN_WINDOW = 28  # Python 锚点 21 字节，PowerShell 锚点 [YYYY-MM-DD HH:MM:SS.fff]  26 字节，跨块窗口取 28
 
-# 锚点匹配在 bytes 层——formatter 时间戳行首格式（logging.py 三 handler 同一 datefmt）
-ENTRY_ANCHOR_RE = re.compile(rb"(?m)^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[")
+# 锚点匹配在 bytes 层：覆盖 Python logging（YYYY-MM-DD HH:MM:SS [）与 PowerShell 启动器（[YYYY-MM-DD HH:MM:SS.fff] ）
+ENTRY_ANCHOR_RE = re.compile(
+    rb"(?m)^(?:\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[|\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}\] )"
+)
 _HEAD_LEVEL_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[([A-Z]+)\]")
+_PS_HEAD_RE = re.compile(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}\] ")
+_PS_LEVEL_RE = re.compile(r"\[(CRITICAL|ERROR|WARNING|WARN|INFO|DEBUG)\]")
+_PS_FAILED_RE = re.compile(r"\b[a-z0-9_]+_failed=")
 
 # 环境概况识别三类：*.log + 轮转分卷（仅数字后缀，拒 x.log.bak）+ 显式列名的启动失败证据
 ROTATED_LOG_RE = re.compile(r"^.+\.log\.[0-9]+$")
@@ -188,7 +193,7 @@ def _build_entry(region: Tuple, *, device: int, inode: int) -> LogEntryWithOrigi
     entry_origin: LogOrigin = {"device": device, "inode": inode, "offset": region[-1]}
     kind = region[0]
     if kind == "unanchored":
-        body = _skip_partial_utf8_start(region[1]).decode("utf-8", errors="replace")
+        body = _skip_partial_utf8_start(region[1]).decode("utf-8", errors="replace").replace("\r", "")
         return {"head": NO_ANCHOR_HEAD, "body": body.strip("\n"), "level": "UNKNOWN", "_origin": entry_origin}
     if kind == "truncated":
         head_text = _trim_partial_utf8_end(region[1]).decode("utf-8", errors="replace")
@@ -196,8 +201,20 @@ def _build_entry(region: Tuple, *, device: int, inode: int) -> LogEntryWithOrigi
         text = head_text + "\n" + TRUNCATION_MARKER + "\n" + tail_text
     else:
         text = region[1].decode("utf-8", errors="replace")
-    text = text.rstrip("\n")
+    text = text.replace("\r", "").rstrip("\n")
     head, _, body = text.partition("\n")
+    return {"head": head, "body": body, "level": _level_from_head(head), "_origin": entry_origin}
+
+
+def _level_from_head(head: str) -> str:
     match = _HEAD_LEVEL_RE.match(head)
-    level = match.group(1) if match else "UNKNOWN"
-    return {"head": head, "body": body, "level": level, "_origin": entry_origin}
+    if match:
+        return match.group(1)
+    if _PS_HEAD_RE.match(head):
+        if _PS_FAILED_RE.search(head):
+            return "ERROR"
+        ps_level = _PS_LEVEL_RE.search(head)
+        if ps_level:
+            return "WARNING" if ps_level.group(1) == "WARN" else ps_level.group(1)
+        return "INFO"
+    return "UNKNOWN"

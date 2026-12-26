@@ -21,6 +21,7 @@ from core.models.workbench_relation_file import (
 from core.models.workbench_resource_action import (
     action_row,
     reject_action_row,
+    reject_duplicate_rows,
     resource_refs,
 )
 from core.models.workbench_resource_file_source import PreparedImportSource
@@ -157,17 +158,7 @@ class WorkbenchRelationFileService:
                 pair = (values["operator_code"], values["machine_code"])
                 seen.setdefault(pair, []).append(row)
         for repeated in seen.values():
-            if len(repeated) > 1:
-                numbers = ", ".join(str(item["row"]) for item in repeated)
-                for item in repeated:
-                    reject_action_row(
-                        item,
-                        "文件里有重复的工号和设备编号组合，这些行都没有导入：第 "
-                        + numbers
-                        + " 行。请去掉重复项后重新上传。",
-                        field="machine_code",
-                        code="duplicate_entry",
-                    )
+            reject_duplicate_rows(repeated, field="machine_code", subject="同一工号和设备编号组合")
 
     def _resolve_entities(self, row, preparation) -> Tuple[Optional[str], Optional[str]]:
         """按这一行认出的编号在系统里找两端的人员与设备，返回找到的（工号, 设备编号），没认出或找不到的一端为 None；

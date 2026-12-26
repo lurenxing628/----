@@ -249,6 +249,7 @@ def file_response(download):
 ROW_NOT_IMPORTED = "这一行没有导入"
 _ISSUES_QUERY = "下载条件不完整或有多余项，问题清单没有下载。请重新预检后再点「下载问题清单」。"
 _ISSUES_EXPIRED = "预检结果已过期，问题清单没有下载。"
+_REFRESH_EXPIRED = "预检结果已过期，数据没有改动。请点「更换文件」重新选择文件后预检。"
 _PRUNE_EXPIRED = "预检结果已过期，报错行没有剔除，数据没有改动。请点「更换文件」重新选择文件后预检。"
 _PRUNE_EMPTY = "去掉报错的行以后没有可保留的有效行，数据没有改动。请改好文件后点「更换文件」重新选择。"
 
@@ -314,17 +315,23 @@ def import_issues_response(namespace, operation, table_id):
     return file_response(import_issues_csv(descriptor["file_stem"], issues, locators=locators))
 
 
-def prune_import_preview(namespace, operation, rerun):
-    """``POST …/preview-prune {preview_ref}``：8 张独立主数据表共用的剔错重检，返回 ``rerun`` 重跑出的新预检。
+def retained_import_preview(namespace, operation, rerun):
+    """``POST …/preview-retained {preview_ref, action}``：8 张独立主数据表共用的保留源动作入口。
 
-    取这份还在有效期内的导入预检（过期 409），去掉全部带报错的原行（行号保留文件里的原值），用剩下的行按同一份
-    保留源完整重跑这张表的预检：同码整组冲突、整文件的日期跨度、供应商至少一家可用都按新来源与库里现状重核。
-    没有报错行时就是按保留源原样重跑——剔过之后的「重新预检」走这里，不再上传原文件。剩 0 行拒绝（422）。"""
-    preview = _retained_import(
-        namespace, operation, opaque_ref(json_body({"preview_ref"})["preview_ref"], STALE_REF_MESSAGE), _PRUNE_EXPIRED
-    )
+    ``action`` 仅接受 ``"refresh"`` 或 ``"prune"``：
+    - ``"refresh"``：按当前保留源原样重跑预检（绝不自动剔除新出现的报错行）；
+    - ``"prune"``：仅按服务端该票记录的错误行调用 ``without_rows`` 后重跑预检，剩 0 行拒绝（422）。"""
+    body = json_body({"preview_ref", "action"})
+    action = body["action"]
+    if action not in ("refresh", "prune"):
+        rejecter(BODY.incomplete)()
+    ref = opaque_ref(body["preview_ref"], STALE_REF_MESSAGE)
+    expired = _REFRESH_EXPIRED if action == "refresh" else _PRUNE_EXPIRED
+    preview = _retained_import(namespace, operation, ref, expired)
     # 保留的导入预检都带着读文件时交出的保留源。
     source = cast(PreparedImportSource, preview.source)
+    if action == "refresh":
+        return rerun(source)
     kept = source.without_rows({row["row"] for row in preview.as_dict()["rows"] if row["errors"]})
     if not kept.parsed()[0]:
         raise WorkbenchCommandRejected("invalid_input", _PRUNE_EMPTY, 422)

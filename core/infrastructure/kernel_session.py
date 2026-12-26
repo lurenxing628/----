@@ -4,7 +4,7 @@
 一问一答：宿主写一帧请求（``wire_codec`` 的 20 字节帧头 + 体），读回一帧响应（24 字节帧头 + 结果体 + 观测体）。
 两把锁分工固定：
 
-- ``_call_lock`` 串行化管道字节收发，只在收发完整帧的原始字节期间持有；请求编码与响应解码都在锁外。
+- ``_call_lock`` 串行化管道字节收发与命令响应解码（含解码失败时立即废弃当前代子进程，阻断同代复用竞态）；请求编码在锁外。
 - ``_state_lock`` 是不跨阻塞调用的微锁，只护会话状态（当前子进程、代数、请求序号、在途标记、已关闭）与
   ``kill()``；持有它时不拉起进程、不读写管道、不无界等待。
 
@@ -12,7 +12,7 @@
 读写上的调用线程，由它回收进程。管道出错、帧头坏、序号或命令不符、超时、关闭打断都直接废弃这一代进程（半帧管道
 绝不复用），下一次调用再拉起新进程。会话不做任何“内核失败改用 Python 计算”的退路：失败照实抛给调用方。
 
-跨进程调用只许发生在一切 SQLite 事务之外：``call`` 进门先查当前线程的事务深度。"""
+跨进程调用只许发生在一切 SQLite 事务之外：会话发帧前先查当前线程的事务深度。"""
 
 from __future__ import annotations
 
@@ -28,13 +28,14 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
-from typing import BinaryIO, Dict, NamedTuple, Optional, Tuple, cast
+from typing import BinaryIO, Callable, Dict, NamedTuple, Optional, Tuple, TypeVar, cast
 
 from core.infrastructure import wire_codec
 from core.infrastructure.runtime_paths import resolve_runtime_paths
 from core.infrastructure.transaction import has_active_transaction_on_current_thread
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 # 便携包里内核相对运行根目录的位置；打包与发布校验都按它找内核。
 PORTABLE_SOLVER_REL_PATH = "tools/solver/aps-solver.exe"
@@ -201,8 +202,13 @@ def stderr_log_path(name_template: str) -> str:
 
 def remove_empty_stderr_log(path: str) -> None:
     """内核没写过 stderr 的空日志不留在日志目录；写过的照留。只在拉起过内核、这份日志已无人持有时调用。"""
-    if os.path.getsize(path) == 0:
-        os.remove(path)
+    try:
+        if os.path.getsize(path) == 0:
+            os.remove(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        logger.warning("清理空的内核 stderr 日志失败（%s）：%s", path, exc)
 
 
 class KernelFrame(NamedTuple):
@@ -287,6 +293,10 @@ def _exchange(child: KernelPipes, command_id: int, seq: int, body: bytes) -> Ker
             f"aps-solver 的响应与在途请求对不上：序号 {header.request_seq}/{seq}，"
             f"命令 {header.command_id}/{command_id}，帧类型 {header.frame_kind}"
         )
+    if header.det_len + header.obs_len > wire_codec.MAX_WIRE_BODY_BYTES:
+        raise KernelProtocolError(
+            f"aps-solver 的响应体总长度超限：{header.det_len + header.obs_len} > {wire_codec.MAX_WIRE_BODY_BYTES}"
+        )
     det = read_exact(child.stdout, header.det_len)
     obs = read_exact(child.stdout, header.obs_len)
     return KernelFrame(header.frame_kind, det, obs)
@@ -312,33 +322,38 @@ class KernelSession:
         self._closed = False
 
     def project(self, request: wire_codec.ProjectRequest) -> wire_codec.ProjectResponse:
-        """``project`` 命令：锁外编码请求、一次帧往返、锁外解码；准入拒绝抛 ``KernelAdmissionError``。"""
-        det = self._command(wire_codec.CMD_PROJECT, "project", wire_codec.encode_project_request(request))
-        return wire_codec.decode_project_response(det)
+        """``project`` 命令：锁外编码请求、锁内帧往返与解码；准入拒绝抛 ``KernelAdmissionError``。"""
+        return self._command(
+            wire_codec.CMD_PROJECT,
+            "project",
+            wire_codec.encode_project_request(request),
+            wire_codec.decode_project_response,
+        )
 
     def evaluate(self, request: wire_codec.EvalRequest) -> wire_codec.EvalResponse:
         """``evaluate`` 命令：试调改行顺延、净调重放与草稿/候选核对，与 ``project`` 同一种帧往返。"""
-        det = self._command(wire_codec.CMD_EVALUATE, "evaluate", wire_codec.encode_eval_request(request))
-        return wire_codec.decode_eval_response(det)
+        return self._command(
+            wire_codec.CMD_EVALUATE,
+            "evaluate",
+            wire_codec.encode_eval_request(request),
+            wire_codec.decode_eval_response,
+        )
 
     def preflight(self, request: wire_codec.PreflightRequest) -> wire_codec.PreflightResponse:
         """``preflight`` 命令：排产检查、保留种子复核与跳过工序扩窗诊断，与 ``project`` 同一种帧往返。"""
-        det = self._command(wire_codec.CMD_PREFLIGHT, "preflight", wire_codec.encode_preflight_request(request))
-        return wire_codec.decode_preflight_response(det)
+        return self._command(
+            wire_codec.CMD_PREFLIGHT,
+            "preflight",
+            wire_codec.encode_preflight_request(request),
+            wire_codec.decode_preflight_response,
+        )
 
-    def _command(self, command_id: int, name: str, body: bytes) -> bytes:
-        """一条命令的帧往返：记下内核用时，准入拒绝抛 ``KernelAdmissionError``，成功交回确定性结果体。"""
-        frame = self.call(command_id, body)
-        logger.debug("aps-solver %s 用时 %d 微秒", name, wire_codec.decode_command_observation(frame.obs).elapsed_us)
-        if frame.frame_kind == wire_codec.FRAME_ADMISSION_REJECTED:
-            rejection = wire_codec.decode_admission_rejection(frame.det)
-            raise KernelAdmissionError(rejection.code, rejection.subject_idx)
-        return frame.det
-
-    def call(self, command_id: int, body: bytes) -> KernelFrame:
-        """发一帧请求并收回完整响应帧的原始字节。"""
+    def _command(self, command_id: int, name: str, body: bytes, decoder: Callable[[bytes], _T]) -> _T:
+        """一条命令的帧往返与锁内解码：合法准入拒绝复用进程，解码格式错在释锁前废弃当前代进程。"""
         if has_active_transaction_on_current_thread():
             raise RuntimeError("aps-solver 调用不能发生在 SQLite 事务内：请先退出读快照或写事务，再在事务外调用内核。")
+        if len(body) > wire_codec.MAX_WIRE_BODY_BYTES:
+            raise KernelProtocolError(f"aps-solver 请求体长度超限：{len(body)} > {wire_codec.MAX_WIRE_BODY_BYTES}")
         with self._call_lock:
             child, seq = self._begin_call()
             expired = threading.Event()
@@ -359,7 +374,16 @@ class KernelSession:
             if interruption is not None:
                 self._discard(child, _reason(interruption))
                 raise interruption
-        return frame
+            try:
+                elapsed_us = wire_codec.decode_command_observation(frame.obs).elapsed_us
+                logger.debug("aps-solver %s 用时 %d 微秒", name, elapsed_us)
+                if frame.frame_kind == wire_codec.FRAME_ADMISSION_REJECTED:
+                    rejection = wire_codec.decode_admission_rejection(frame.det)
+                    raise KernelAdmissionError(rejection.code, rejection.subject_idx)
+                return decoder(frame.det)
+            except wire_codec.WireFormatError as exc:
+                self._discard(child, _reason(exc))
+                raise KernelProtocolError(f"aps-solver 响应体解码失败：{exc}") from exc
 
     def close(self) -> None:
         """关闭会话：在途请求被强杀打断；空闲进程收到 ``CMD_SHUTDOWN`` 后限时退出，逾时强杀。拉起过内核而日志仍为空时删掉

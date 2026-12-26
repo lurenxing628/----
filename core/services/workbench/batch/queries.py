@@ -162,13 +162,19 @@ def _sort_candidates(candidates: List[Dict[str, Any]], query: Mapping[str, Any])
     candidates.sort(key=lambda row: row["batch_id"])
     if sort_field == "business_code" and query["direction"] == "asc":
         return
-
-    def order(row):
-        value = _candidate_cell(row, sort_field)
-        return value is None, _business_order(sort_field, value)
-
-    # Stable sort on top of batch_id ASC preserves batch_id ASC ties in either direction.
-    candidates.sort(key=order, reverse=query["direction"] == "desc")
+    known = []
+    unknown = []
+    for row in candidates:
+        if _candidate_cell(row, sort_field) is None:
+            unknown.append(row)
+        else:
+            known.append(row)
+    # Stable sort on top of batch_id ASC keeps NULLS LAST and preserves batch_id ASC ties in either direction.
+    known.sort(
+        key=lambda row: _business_order(sort_field, _candidate_cell(row, sort_field)),
+        reverse=query["direction"] == "desc",
+    )
+    candidates[:] = known + unknown
 
 
 def _selection_limit_exceeded() -> WorkbenchCommandRejected:
@@ -354,10 +360,7 @@ class WorkbenchBatchQueryService:
             raise WorkbenchCommandRejected(
                 "invalid_input", "这一列的可选值超过 5000 项，没有全部列出。请在搜索框里先输入关键字缩小范围。", 422
             )
-        if field in _BUSINESS_RANKS:
-            values.sort(key=lambda value: (value is None, _business_order(field, value)))
-        else:
-            values.sort(key=lambda value: (value is None, str(value)))
+        values.sort(key=lambda value: (value is None, _business_order(field, value)))
         return {"field": field, "values": values, "count": len(values)}
 
     def _read_filtered_refs(

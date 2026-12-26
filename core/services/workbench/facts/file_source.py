@@ -127,21 +127,27 @@ def _csv_rows(content, error, messages):
         raise error(messages.csv_format, reader.line_num if reader is not None else 1) from exc
 
 
-def _data_sheet_part(archive, workbook_part) -> Optional[str]:
-    """导入读的那张表的部件名：workbook.xml 里第一张 <sheet> 经工作簿关系文件指到的部件；一张表都没有时是 None。"""
+def _first_worksheet(archive, workbook_part) -> Optional[Tuple[str, str]]:
+    """导入读的那张表：按 workbook.xml 顺序结合 .rels 关系类型选第一张 /worksheet（跳过 /chartsheet 等），
+    一次交出 ``(sheet_name, xml_part_path)``；没有工作表时是 None。"""
     folder, name = posixpath.split(workbook_part)
-    sheet = ElementTree.fromstring(archive.read(workbook_part)).find(_MAIN_NS + "sheets/" + _MAIN_NS + "sheet")
-    if sheet is None:
+    sheets = ElementTree.fromstring(archive.read(workbook_part)).findall(_MAIN_NS + "sheets/" + _MAIN_NS + "sheet")
+    if not sheets:
         return None
     relations = ElementTree.fromstring(archive.read(posixpath.join(folder, "_rels", name + ".rels")))
-    target = {rel.attrib["Id"]: rel.attrib["Target"] for rel in relations.iter(_PACKAGE_REL)}[
-        sheet.attrib[_SHEET_REL_ID]
-    ]
-    return posixpath.normpath(target[1:] if target.startswith("/") else posixpath.join(folder, target))
+    rel_by_id = {rel.attrib["Id"]: rel for rel in relations.iter(_PACKAGE_REL)}
+    for sheet in sheets:
+        rel = rel_by_id.get(sheet.attrib[_SHEET_REL_ID])
+        if rel is None or not rel.attrib.get("Type", "").endswith("/worksheet"):
+            continue
+        target = rel.attrib["Target"]
+        part = posixpath.normpath(target[1:] if target.startswith("/") else posixpath.join(folder, target))
+        return sheet.attrib["name"], part
+    return None
 
 
-def _check_xlsx_package(content, error) -> Set[Tuple[int, int]]:
-    """包结构检查；返回导入的那张表里没保存计算结果的公式格坐标 {(行号, 从 0 起的列序)}。"""
+def _check_xlsx_package(content, error) -> Tuple[Optional[str], Set[Tuple[int, int]]]:
+    """包结构检查；返回导入的第一张工作表名称与其中没保存计算结果的公式格坐标 {(行号, 从 0 起的列序)}。"""
     with ZipFile(BytesIO(content)) as archive:
         entries = archive.infolist()
         if len({item.filename for item in entries}) != len(entries):
@@ -164,17 +170,23 @@ def _check_xlsx_package(content, error) -> Set[Tuple[int, int]]:
             raise error(
                 "这个文件不是标准 XLSX 工作簿，只改扩展名或带宏的模板都不行。请用 Excel 另存为 xlsx 后重新上传。"
             )
-        data_part = _data_sheet_part(archive, workbooks[0].attrib["PartName"].lstrip("/"))
+        first_sheet = _first_worksheet(archive, workbooks[0].attrib["PartName"].lstrip("/"))
+        sheet_name, data_part = first_sheet if first_sheet is not None else (None, None)
         uncached: Set[Tuple[int, int]] = set()
+        scanned_data_part = False
         for item in types:
             if item.attrib.get("ContentType", "").endswith("spreadsheetml.worksheet+xml"):
-                part = item.attrib["PartName"].lstrip("/")
+                part = posixpath.normpath(item.attrib["PartName"].lstrip("/"))
                 with archive.open(part) as stream:
                     if part == data_part:
                         uncached = uncached_formula_cells(stream, error=error)
+                        scanned_data_part = True
                     else:
                         check_sheet_order(stream, error=error)
-        return uncached
+        if data_part is not None and not scanned_data_part:
+            with archive.open(data_part) as stream:
+                uncached = uncached_formula_cells(stream, error=error)
+        return sheet_name, uncached
 
 
 def _read_raw_cell(cell: Any) -> Tuple[bool, Any, Any]:
@@ -192,13 +204,15 @@ def _xlsx_rows(content, state, error, messages):
     wb: Any = None
     try:
         try:
-            uncached = _check_xlsx_package(content, error)
-            wb = open_readonly_xlsx_workbook(content)
-            if not wb.worksheets:
+            sheet_name, uncached = _check_xlsx_package(content, error)
+            if sheet_name is None:
                 raise error(messages.xlsx_empty)
-            # Templates include an instruction sheet; import only their data sheet.
+            wb = open_readonly_xlsx_workbook(content)
+            if not wb.worksheets or sheet_name not in wb.sheetnames:
+                raise error(messages.xlsx_empty)
+            # Templates include an instruction sheet; import only their first worksheet.
             state["sheets"] = len(wb.worksheets)
-            ws = wb.worksheets[0]
+            ws = wb[sheet_name]
             ws.reset_dimensions()
             epoch = wb.epoch
             row_iter = ws.iter_rows()

@@ -5,7 +5,7 @@ All paths start /api/workbench/v1. Previews are read-only QuerySuccess values:
     {action:'delete', refs:[EntityRef], scope:{query?,status?,sort?,direction?},
      snapshot_ref:<list meta.snapshot_ref>, page_size?:20}
   POST imports/material/preview: multipart file, format=csv|xlsx, mode=upsert.
-  POST imports/material/preview-prune {preview_ref}: rerun the retained source without its rejected rows.
+  POST imports/material/preview-retained {preview_ref, action}: refresh or prune the retained source.
   GET imports/material/import-errors?preview_ref=: the preview's problem list as CSV.
   POST entities/material/bulk-confirm or imports/material/confirm:
     {request_key, write_token:<preview write_context.write_token>, input:{preview_ref}}
@@ -45,7 +45,7 @@ from .material_actions_context import (
 from .material_actions_export import material_export, material_export_preview, material_template
 from .read_context import current_snapshot_time, rebind_read_snapshot, unbound_snapshot
 from .request_json import preview_confirm_body, read_upload_file, read_upload_form
-from .resource_action_context import import_issues_response, prune_import_preview
+from .resource_action_context import import_issues_response, retained_import_preview
 from .write_context import admit_action_preview
 
 
@@ -97,10 +97,10 @@ def material_import_preview():
 
 
 @read_endpoint
-def material_import_prune():
+def material_import_retained():
     as_of = current_snapshot_time()
     service = WorkbenchMaterialFileService(g.db, current_app.logger)
-    return _import_response(prune_import_preview(PREVIEW_SCOPE, "material.import", service.preview_source), as_of)
+    return _import_response(retained_import_preview(PREVIEW_SCOPE, "material.import", service.preview_source), as_of)
 
 
 @read_endpoint
@@ -141,7 +141,7 @@ def register_material_action_routes(bp):
     base = "/api/workbench/v1"
     bp.add_url_rule(base + "/entities/material/bulk-preview", view_func=material_bulk_preview, methods=["POST"])
     bp.add_url_rule(base + "/imports/material/preview", view_func=material_import_preview, methods=["POST"])
-    bp.add_url_rule(base + "/imports/material/preview-prune", view_func=material_import_prune, methods=["POST"])
+    bp.add_url_rule(base + "/imports/material/preview-retained", view_func=material_import_retained, methods=["POST"])
     bp.add_url_rule(base + "/imports/material/import-errors", view_func=material_import_issues, methods=["GET"])
     for path, action in (
         ("/entities/material/bulk-confirm", "material.bulk_delete"),

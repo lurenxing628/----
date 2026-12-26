@@ -9,12 +9,16 @@ import pytest
 
 from core.models.duration import DAY_US, HOUR_US
 from core.services.process.workflow_settlement import settle_part_workflows
-from core.services.process.workflow_state import confirmation_stamp
 from data.repositories.part_operation_repo import PartOperationRepository
 
 _FACTORY = timezone(timedelta(hours=8))
 T1, T2, T3, T4 = (datetime(2026, 12, 3, 8 + hour, 30, tzinfo=_FACTORY) for hour in range(4))
-S1, S2, S3, S4 = (confirmation_stamp(moment) for moment in (T1, T2, T3, T4))
+S1, S2, S3, S4 = (
+    "2026-12-03T00:30:00.000000Z",
+    "2026-12-03T01:30:00.000000Z",
+    "2026-12-03T02:30:00.000000Z",
+    "2026-12-03T03:30:00.000000Z",
+)
 _OP_TYPE_NAMES = {"T-TURN": "车削", "T-HEAT": "热处理", "T-PAINT": "喷涂"}
 
 
@@ -157,25 +161,19 @@ def test_merged_segment_members_take_their_hours_from_the_segment_while_a_lone_o
     assert _by_seq(conn, "P2") == {10: (S1, S1), 20: (S1, None)}
 
 
-_RESTART_SUPPLIER = ["UPDATE Suppliers SET status='active' WHERE supplier_id='S-HEAT'"]
+_RESTART_SUPPLIER = ["UPDATE Suppliers SET status='active', inactive_reason=NULL WHERE supplier_id='S-HEAT'"]
 
 
 @pytest.mark.parametrize(
     ("withdraw", "restore"),
     [
         pytest.param(
-            [
-                "UPDATE Suppliers SET status='inactive' WHERE supplier_id='S-HEAT'",
-                "INSERT INTO WorkbenchSupplierProfiles(supplier_id, inactive_reason) VALUES ('S-HEAT', 'disabled')",
-            ],
+            ["UPDATE Suppliers SET status='inactive', inactive_reason='disabled' WHERE supplier_id='S-HEAT'"],
             _RESTART_SUPPLIER,
             id="停用后重新启用",
         ),
         pytest.param(
-            [
-                "UPDATE Suppliers SET status='inactive' WHERE supplier_id='S-HEAT'",
-                "INSERT INTO WorkbenchSupplierProfiles(supplier_id, inactive_reason) VALUES ('S-HEAT', 'pending_review')",
-            ],
+            ["UPDATE Suppliers SET status='inactive', inactive_reason='pending_review' WHERE supplier_id='S-HEAT'"],
             _RESTART_SUPPLIER,
             id="待复核后重新启用",
         ),

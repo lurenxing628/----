@@ -1,7 +1,7 @@
 import React from './shared/runtime/react.js';
 import C from './DashboardContract.js';
 import P from './DashboardPanels.jsx';
-import { Button, CommandAction, Modal, ErrorBox } from './ResourceControls.jsx';
+import { Button, CommandAction, Modal, ErrorBox, useFormErrorReveal } from './ResourceControls.jsx';
 import { SavedResult } from './shared/ui/SavedResult.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
@@ -10,6 +10,7 @@ import { failure, sameSecondText, sameTrimText, reconcileDraft, reconcileNotice 
 import { isEntityNotFound, useSubjectLifecycle } from './shared/session/subject-lifecycle.js';
 import { useGuardedRun } from './shared/session/preview-session.js';
 import { fieldErrors, fieldMessages } from './resource-contract.js';
+import { findBadNativeInputs } from './shared/dom/native-input-validity.js';
 
 const HANDLING_FORM_FIELDS = [
   'reason',
@@ -129,6 +130,9 @@ function Handling({ basis, scope, command, onClose, settlement }) {
   const [baseDraft, setBaseDraft] = React.useState(() => draftFor(item));
   const [draft, setDraft] = React.useState(baseDraft);
   const [error, setError] = React.useState(null);
+  const bodyRef = React.useRef(null),
+    formRef = React.useRef(null),
+    errorRef = React.useRef(null);
   const lifecycle = useSubjectLifecycle(item.item_ref);
   const guardId = React.useId();
   const reread = useGuardedRun({ intent: command, guardOwner: guardId, getSubject: () => item.item_ref });
@@ -242,6 +246,11 @@ function Handling({ basis, scope, command, onClose, settlement }) {
   }
   async function submit() {
     if (command.unconfirmed || locked || review || revoked || lifecycle.inactive) return;
+    const badInput = findBadNativeInputs(formRef.current);
+    if (badInput) {
+      setError(badInput);
+      return;
+    }
     try {
       const input = inputFor(draft, item);
       setError(null);
@@ -251,6 +260,7 @@ function Handling({ basis, scope, command, onClose, settlement }) {
     }
   }
   const activeError = error || command.error;
+  useFormErrorReveal({ error: [error, command.error], scopeRef: bodyRef, feedbackRef: errorRef });
   const activeFieldErrors = fieldErrors(activeError);
   const fieldMessage = (key) => fieldMessages(activeFieldErrors, key).join(' ');
   const activeRule = saved ? null : transitionRule(item, draft.target_status);
@@ -302,8 +312,8 @@ function Handling({ basis, scope, command, onClose, settlement }) {
         </>
       }
     >
-      <div className="dy-dialog-body">
-        <ErrorBox error={activeError} excludePaths={HANDLING_FORM_FIELDS} />
+      <div className="dy-dialog-body" ref={bodyRef}>
+        <ErrorBox ref={errorRef} error={activeError} excludePaths={HANDLING_FORM_FIELDS} />
         {review && (
           <div className="dy-note" role="status">
             已读到最新条目（当前状态：{C.statuses[review.handling.status]}），可核对并保留已填内容。
@@ -346,7 +356,9 @@ function Handling({ basis, scope, command, onClose, settlement }) {
               </>
             ) : (
               <form
+                ref={formRef}
                 className="dy-form"
+                noValidate
                 onSubmit={(e) => {
                   e.preventDefault();
                   submit();

@@ -6,8 +6,9 @@ from typing import Any, Dict
 
 from core.errors import ValidationError
 from core.models.enums import BATCH_STATUS_LABELS, READY_STATUS_LABELS
-from core.models.workbench_batch_file import COLUMNS
+from core.models.workbench_batch_file import CLEARABLE_FIELDS, COLUMNS
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
+from core.services.workbench.facts.file_writer import encode_clear_or_text
 
 from .file_codec import read_batch_file, write_batch_file
 from .file_preview import BatchImportPreview, admit_import_rows, file_batch_code, file_values
@@ -157,7 +158,12 @@ class WorkbenchBatchFileService:
             # 有效齐套算不出时是 None，导出留空。
             effective_ready = entity["display_ready_status"]
             rows.append(
-                [data[key] for key in COLUMNS]
+                [
+                    encode_clear_or_text(data[key], clearable=key in CLEARABLE_FIELDS)
+                    if data[key] is None or type(data[key]) is str
+                    else data[key]
+                    for key in COLUMNS
+                ]
                 + [
                     BATCH_STATUS_LABELS[entity["status"]],
                     None if effective_ready is None else READY_STATUS_LABELS[effective_ready],

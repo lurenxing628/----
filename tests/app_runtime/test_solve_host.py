@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -103,13 +104,13 @@ def test_solve_streams_monotonic_progress_and_delivers_the_final_frame(log_dir, 
                 seen.append(progress)
             time.sleep(0.002)
 
-    poller = threading.Thread(target=poll)
-    poller.start()
-    try:
-        response, elapsed_us = host.run("run-a", HEAVY)
-    finally:
-        stop.set()
-        poller.join()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        poller = pool.submit(poll)
+        try:
+            response, elapsed_us = host.run("run-a", HEAVY)
+        finally:
+            stop.set()
+            poller.result()
     assert len(seen) >= 2, seen
     totals = {p["total_budget_decodes"] for p in seen}
     assert totals == {1168}
@@ -442,3 +443,50 @@ def test_solver_exits_71_when_the_parent_closes_stdin_inside_a_frame(solver_exe)
     completed = subprocess.run([solver_exe], input=request, stdout=subprocess.PIPE, timeout=30)
     assert completed.stdout == b"", "帧头或请求体被截断时内核不向 stdout 写任何字节"
     assert completed.returncode == 71
+
+
+@pytest.mark.parametrize(
+    ("frame_kind", "obs_len"),
+    [
+        (wire.FRAME_OK, 0),
+        (wire.FRAME_ADMISSION_REJECTED, 0),
+        (wire.FRAME_SOLVE_PROGRESS, 8),
+        (99, 0),
+    ],
+)
+def test_decode_response_header_rejects_mismatched_observation_length(frame_kind, obs_len):
+    bad_header = struct.pack("<QBBHIII", wire.WIRE_SCHEMA_HASH, frame_kind, wire.CMD_SOLVE, 0, 1, 0, obs_len)
+    with pytest.raises(wire.WireFormatError):
+        wire.decode_response_header(bad_header)
+
+
+def test_solve_host_enforces_64mib_request_and_response_frame_limits(log_dir, launched, monkeypatch):
+    import io
+
+    host = SolveHost()
+    try:
+        monkeypatch.setattr(wire, "encode_solve_request", lambda _req: b"x" * (wire.MAX_WIRE_BODY_BYTES + 1))
+        with pytest.raises(KernelProtocolError, match="超限"):
+            host.run("run-oversize-req", LIGHT)
+        assert launched == []
+
+        bad_header = struct.pack(
+            "<QBBHIII",
+            wire.WIRE_SCHEMA_HASH,
+            wire.FRAME_OK,
+            wire.CMD_SOLVE,
+            0,
+            1,
+            wire.MAX_WIRE_BODY_BYTES,
+            8,
+        )
+        fake_pipes = kernel_session.KernelPipes(
+            popen=None,  # type: ignore[arg-type]
+            stdin=io.BytesIO(),  # type: ignore[arg-type]
+            stdout=io.BytesIO(bad_header),  # type: ignore[arg-type]
+            stderr_log=io.BytesIO(),
+        )
+        with pytest.raises(KernelProtocolError, match="超限"):
+            host._stream("run-oversize-resp", fake_pipes, b"")
+    finally:
+        host.close()

@@ -1,19 +1,19 @@
 """External file-operation records survive database replacement; reads never replay work."""
 
+import heapq
 import logging
 import os
 import threading
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, Iterable, List, NoReturn, Optional, Sequence
+from typing import Any, Callable, Dict, List, NoReturn, Optional, Tuple
 
 from core.infrastructure.safe_files import (
     create_fixed_file_exclusive,
     open_fixed_file_for_read_binary,
     remove_fixed_file,
 )
-from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_system import (
     BACKUP_NOTE_MAX_LENGTH,
     JOB_STATES,
@@ -30,7 +30,7 @@ _RESTORE_TERMINALS = {
     "rolled_back": ("restore_failed_rolled_back",),
     "failed": ("busy", "before_restore_backup_failed"),
 }
-_JOURNAL_LIMIT = 2000
+_RECENT_HISTORY_LIMIT = 20
 _RECORD_MAX_BYTES = 256 * 1024
 _LOGGER = logging.getLogger(__name__)
 # Win7/Windows refuses os.replace while another thread holds the target .json open for reading; keep only the
@@ -41,6 +41,10 @@ _JOURNAL_IO_LOCK = threading.Lock()
 
 class JournalPrePublishError(OSError):
     """维护记录在发布替换前因 I/O 失败中止，磁盘目标文件未改动。"""
+
+
+class JournalReadError(RuntimeError):
+    """维护记录目录无法打开/遍历、记录文件读取失败，或记录内容/身份/终态损坏。"""
 
 
 def _wrap_pre_publish_error(exc: OSError) -> JournalPrePublishError:
@@ -72,18 +76,15 @@ def _record_content(row):
         or not isinstance(row.get("updated_at"), str)
         or not row["updated_at"]
         or not isinstance(row.get("audit_persisted"), bool)
+        or type(row.get("note")) is not str
+        or "\x00" in row["note"]
+        or len(row["note"]) > BACKUP_NOTE_MAX_LENGTH
         or any(name not in row or not _recorded_file(row[name]) for name in ("target", "protection"))
         or not isinstance(row.get("source_verification"), dict)
         or not _recorded_verification(row["action"], row["source_verification"])
         or ("database_origin" in row and not _recorded_origin(row["database_origin"]))
     ):
-        raise RuntimeError("维护记录不完整或不属于当前数据库，须人工核查。")
-    # 历史 v2 维护记录不含 note 键，在读边界统一归一为 ""；存在时须满足字符串、无空字节与长度上限。
-    raw_note = row.get("note", "")
-    if type(raw_note) is not str or "\x00" in raw_note or len(raw_note) > BACKUP_NOTE_MAX_LENGTH:
-        raise RuntimeError("维护记录不完整或不属于当前数据库，须人工核查。")
-    if "note" not in row:
-        row["note"] = ""
+        raise JournalReadError("维护记录不完整或不属于当前数据库，须人工核对。")
     return row
 
 
@@ -97,7 +98,7 @@ MAINTENANCE_UNFINISHED = "上一次维护还没有确认结果，这次没有执
 
 
 def _unreadable_record() -> NoReturn:
-    raise RuntimeError("维护记录不是严格的 UTF-8 JSON，须人工核查。")
+    raise JournalReadError("维护记录不是严格的 UTF-8 JSON，须人工核对。")
 
 
 def _recorded_file(value):
@@ -232,9 +233,9 @@ def operation_source_facts(
 class MaintenanceReadiness:
     """What one complete pass over the admitted maintenance records says about new maintenance.
 
-    ``database_scope`` is the journal's original database scope, the same one ``database_scope_of`` names;
-    ``unfinished`` is the first record without a final result; ``matched_job`` carries the record matching
-    an optional ``job_ref`` observed during the same pass.
+    ``database_scope`` is the journal's original database scope (saved by the first record in filename order);
+    ``unfinished`` is the first record in filename order without a final result; ``matched_job`` carries the record
+    matching an optional ``job_ref`` observed during the same pass.
     """
 
     database_scope: str
@@ -256,18 +257,18 @@ class SystemMaintenanceJournal:
         """``job_ref`` is admitted: a query boundary, a validated record or ``begin``'s new reference."""
         return os.path.join(self.directory, job_ref + ".json")
 
-    def _parse_bytes(self, path, content: bytes):
+    def _parse_bytes(self, path, content: bytes) -> Dict[str, Any]:
         if len(content) > _RECORD_MAX_BYTES:
-            raise RuntimeError("维护记录超过允许大小，须人工核查。")
+            raise JournalReadError("维护记录超过允许大小，须人工核对。")
         row = _record_content(load_strict_json(content, on_malformed=_unreadable_record))
         if os.path.abspath(path) != os.path.abspath(self._path(row["job_ref"])):
-            raise RuntimeError("维护请求记录与文件身份不符，须人工核查。")
+            raise JournalReadError("维护操作记录与文件身份不符，须人工核对。")
         if (
             row["action"] == "restore"
             and row["state"] in TERMINAL_STATES
             and row["code"] not in _RESTORE_TERMINALS[row["state"]]
         ):
-            raise RuntimeError("恢复记录没有可确认的终态，须人工核查。")
+            raise JournalReadError("上次操作记录没有可确认的最终结果，须人工核对。")
         return row
 
     def _read_bytes(self, path) -> bytes:
@@ -275,8 +276,16 @@ class SystemMaintenanceJournal:
             with open_fixed_file_for_read_binary(path) as stream:
                 return stream.read(_RECORD_MAX_BYTES + 1)
 
-    def _read(self, path):
-        return self._parse_bytes(path, self._read_bytes(path))
+    def _read_existing(self, path) -> Dict[str, Any]:
+        try:
+            content = self._read_bytes(path)
+        except OSError as exc:
+            raise JournalReadError("维护记录文件读取失败，须人工核对。") from exc
+        return self._parse_bytes(path, content)
+
+    def read_job(self, job_ref: str) -> Dict[str, Any]:
+        """Read one known maintenance record inside the same capture slot; missing or unreadable is JournalReadError."""
+        return self._read_existing(self._path(job_ref))
 
     def read_job_bytes(self, job_ref) -> Optional[bytes]:
         """Short I/O-lock read of one job file's raw bytes; returns None when the file does not exist."""
@@ -284,6 +293,8 @@ class SystemMaintenanceJournal:
             return self._read_bytes(self._path(job_ref))
         except FileNotFoundError:
             return None
+        except OSError as exc:
+            raise JournalReadError("维护记录文件读取失败，须人工核对。") from exc
 
     def parse_job_bytes(self, job_ref, content: Optional[bytes]):
         """Validate and admit raw bytes read by ``read_job_bytes`` outside any lock."""
@@ -294,72 +305,80 @@ class SystemMaintenanceJournal:
     def lookup_job(self, job_ref):
         return self.parse_job_bytes(job_ref, self.read_job_bytes(job_ref))
 
-    def _json_paths(self):
-        with _JOURNAL_IO_LOCK:
-            try:
-                with os.scandir(self.directory) as entries:
-                    json_entries = [entry for entry in entries if entry.name.endswith(".json")]
-            except FileNotFoundError:
-                return []
-            return [entry.path for entry in sorted(json_entries, key=lambda entry: entry.name)]
+    def scan(
+        self,
+        *,
+        job_ref: Optional[str] = None,
+        on_record: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> MaintenanceReadiness:
+        """Single-pass per-record admission scan (O(1) extra memory unless ``on_record`` retains data).
 
-    def collection(self):
-        """The listed records; a journal over the list's capacity is not listed."""
-        records, _overflow_paths = self.capture_bounded()
-        if records is None:
-            raise WorkbenchCommandRejected(
-                "maintenance_record_capacity",
-                "维护记录条数超过一次能读的上限，这次没有列出。请让维护人员清理维护目录后再看。",
-                413,
-            )
-        return records
-
-    def capture_bounded(self):
-        """Enumerate the journal directory once.
-
-        Returns ``(records, None)`` when within ``_JOURNAL_LIMIT``, or ``(None, paths)`` when over capacity so callers
-        can reuse the single directory enumeration without a second ``os.scandir``.
+        Never holds ``_JOURNAL_IO_LOCK`` across ``_read_existing`` (each file acquires the short lock only for its raw
+        bytes), keeps ``on_record`` outside journal I/O exception wrapping, and never stops early after finding an
+        unfinished record so later damage is always detected.
         """
-        paths = self._json_paths()
-        if len(paths) > _JOURNAL_LIMIT:
-            return None, paths
-        return [self._read(path) for path in paths], None
+        try:
+            entries = os.scandir(self.directory)
+        except FileNotFoundError:
+            return MaintenanceReadiness(self._path_scope, None, None)
+        except OSError as exc:
+            raise JournalReadError("维护记录文件夹无法打开，须人工核对。") from exc
+        first_name: Optional[str] = None
+        first_scope: Optional[str] = None
+        unfinished_name: Optional[str] = None
+        unfinished: Optional[Dict[str, Any]] = None
+        matched: Optional[Dict[str, Any]] = None
+        with entries:
+            iterator = iter(entries)
+            while True:
+                try:
+                    entry = next(iterator)
+                except StopIteration:
+                    break
+                except OSError as exc:
+                    raise JournalReadError("维护记录文件夹遍历失败，须人工核对。") from exc
+                name = entry.name
+                if not name.endswith(".json"):
+                    continue
+                row = self._read_existing(entry.path)
+                if first_name is None or name < first_name:
+                    first_name = name
+                    first_scope = row["database_scope"]
+                if row["state"] not in TERMINAL_STATES and (unfinished_name is None or name < unfinished_name):
+                    unfinished_name = name
+                    unfinished = row
+                if job_ref is not None and row["job_ref"] == job_ref:
+                    matched = row
+                if on_record is not None:
+                    on_record(row)
+        return MaintenanceReadiness(self._path_scope if first_scope is None else first_scope, unfinished, matched)
+
+    def capture_recent(
+        self, *, limit: int = _RECENT_HISTORY_LIMIT
+    ) -> Tuple[List[Dict[str, Any]], MaintenanceReadiness]:
+        """Single-pass full admission keeping only the ``limit`` most recent records plus ``MaintenanceReadiness``."""
+        heap: List[Tuple[str, str, Dict[str, Any]]] = []
+
+        def keep_recent(row: Dict[str, Any]) -> None:
+            entry = (row["updated_at"], row["job_ref"], row)
+            if len(heap) < limit:
+                heapq.heappush(heap, entry)
+            elif entry[:2] > heap[0][:2]:
+                heapq.heapreplace(heap, entry)
+
+        readiness = self.scan(on_record=keep_recent)
+        recent = [row for _, _, row in sorted(heap, key=lambda item: (item[0], item[1]), reverse=True)]
+        return recent, readiness
 
     def readiness(self, *, job_ref: Optional[str] = None) -> MaintenanceReadiness:
-        """Every record in one directory pass, keeping only the readiness; the list's capacity does not apply."""
-        return self.readiness_in_paths(self._json_paths(), job_ref=job_ref)
-
-    def readiness_in_paths(self, paths, *, job_ref: Optional[str] = None) -> MaintenanceReadiness:
-        """Read every path of one directory enumeration, holding no record list."""
-        return self.readiness_of(map(self._read, paths), job_ref=job_ref)
-
-    def readiness_of(self, records: Iterable[Dict[str, Any]], *, job_ref: Optional[str] = None) -> MaintenanceReadiness:
-        """Consume every admitted record, also after the first unfinished one: a later unreadable record is damage
-        (``maintenance_unconfirmed``), never readiness."""
-        first = unfinished = matched = None
-        for row in records:
-            if first is None:
-                first = row
-            if unfinished is None and row["state"] not in TERMINAL_STATES:
-                unfinished = row
-            if job_ref is not None and row["job_ref"] == job_ref:
-                matched = row
-        return MaintenanceReadiness(self._saved_scope(first), unfinished, matched)
-
-    def database_scope_of(self, records: Sequence[Dict[str, Any]]) -> str:
-        """The original database scope of ``records``, one complete name-ordered list already read."""
-        return self._saved_scope(records[0] if records else None)
-
-    def _saved_scope(self, first: Optional[Dict[str, Any]]) -> str:
-        """The scope saved by the first record in name order survives a moved database; only an empty history
-        (no first record) derives it from the current path."""
-        return self._path_scope if first is None else first["database_scope"]
+        """Every record in one directory pass, keeping only the readiness."""
+        return self.scan(job_ref=job_ref)
 
     def admit_readiness(self, *, job_ref: Optional[str] = None) -> MaintenanceReadiness:
         """Capture readiness (and optional matching job_ref) in one pass before guards; caller owns the window."""
         try:
             readiness = self.readiness(job_ref=job_ref)
-        except (OSError, RuntimeError) as exc:
+        except JournalReadError as exc:
             raise MaintenanceAdmissionRejected("maintenance_unconfirmed", JOURNAL_UNREADABLE_ADMISSION) from exc
         readiness.assert_ready()
         return readiness
@@ -430,7 +449,7 @@ class SystemMaintenanceJournal:
                 except OSError as exc:
                     if is_initial:
                         try:
-                            os.lstat(path)
+                            os.stat(path)
                         except FileNotFoundError:
                             raise _wrap_pre_publish_error(exc) from exc
                         except OSError:

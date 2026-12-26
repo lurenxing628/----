@@ -18,7 +18,7 @@ import (
 // occOracleCases 是随机帧必须命中的情形，对照前由 newCoverage 预登记为 0，对照结束时每项都须非零。
 var occOracleCases = []string{
 	"多道实绩工序且有计划", "多道实绩工序且无计划", "零容量确认", "零容量未知", "跨窗外扩", "外扩越出视界", "不跨窗的伸出行",
-	"班段冲突", "预约冲突", "冲突段", "扫描段截断", "休息占位", "未知占位", "同工序空隙", "实绩班外", "实绩未知日",
+	"班段冲突", "预约冲突", "冲突段", "扫描段", "休息占位", "未知占位", "同工序空隙", "实绩班外", "实绩未知日",
 	"点窗口", "停用主体", "缺失主体", "日历未读", "日历未读带静态人员目录", "日历未读缺失人员",
 	"多人机位合法并行", "多人机位超容冲突", "缺失人员有并发但不报冲突",
 	"未知日的许可尾段", "未知日的休息尾段", "未知日的未证余段", "点片段占位",
@@ -166,7 +166,7 @@ func (o *occOracleSubject) buckets(lo, hi int64, hits *coverage) []wire.OccBucke
 	return out
 }
 
-func (o *occOracleSubject) segments(multiOnly bool, want *wire.ProjectResponse, hits *coverage) (uint32, bool) {
+func (o *occOracleSubject) segments(want *wire.ProjectResponse, hits *coverage) uint32 {
 	var runs []wire.OccSegmentRow
 	for i, c := range o.layers {
 		t := o.ws + int64(i)*occTestMinute
@@ -179,22 +179,14 @@ func (o *occOracleSubject) segments(multiOnly bool, want *wire.ProjectResponse, 
 		}
 		runs = append(runs, wire.OccSegmentRow{StartUs: t, EndUs: t + occTestMinute, Layers: uint32(c)})
 	}
-	count, truncated := uint32(0), false
 	for _, r := range runs {
-		if multiOnly && r.Layers == 1 {
-			truncated = true
-			continue
-		}
 		want.OccSegments = append(want.OccSegments, r)
-		count++
+		hits.add("扫描段", true)
 	}
-	if truncated {
-		hits.add("扫描段截断", true)
-	}
-	return count, truncated
+	return uint32(len(runs))
 }
 
-// conflictSegments 逐分钟取 q > 0 且许可的分钟；超容层数变化、许可变化或落在工序并集端点上时另起一段，层数为 q + cap。
+// conflictSegments 逐分钟取 q > 0 且许可的分钟；超容层数变化、许可变化或落在工序并集端点上时另起一段，层数与工序数均为并发活跃工序数。
 func (o *occOracleSubject) conflictSegments(want *wire.ProjectResponse, hits *coverage) uint32 {
 	count := uint32(0)
 	open := false
@@ -207,8 +199,9 @@ func (o *occOracleSubject) conflictSegments(want *wire.ProjectResponse, hits *co
 		}
 		cut := !open || o.excess[i-1] != q || o.endpoint(t)
 		if cut {
+			n := uint32(len(o.opsAt[i]))
 			want.OccConflictSegments = append(want.OccConflictSegments, wire.OccConflictSegmentRow{
-				StartUs: t, EndUs: t + occTestMinute, Layers: uint32(q) + uint32(o.cap), OpCount: uint32(len(o.opsAt[i])),
+				StartUs: t, EndUs: t + occTestMinute, Layers: n, OpCount: n,
 			})
 			for _, op := range o.opsAt[i] {
 				want.OccConflictSegmentOps = append(want.OccConflictSegmentOps, wire.OccOpRow{OpIdx: op})
@@ -260,7 +253,7 @@ func occOracle(f *occTestFrame, hits *coverage) wire.ProjectResponse {
 		o := &subjects[s]
 		var fact wire.OccSubjectRow
 		if subject.NeedSegments {
-			fact.SegmentCount, fact.SegmentsTruncated = o.segments(subject.SegmentsMultiOnly, &want, hits)
+			fact.SegmentCount = o.segments(&want, hits)
 		}
 		if subject.NeedConflictSegments {
 			fact.ConflictSegmentCount = o.conflictSegments(&want, hits)

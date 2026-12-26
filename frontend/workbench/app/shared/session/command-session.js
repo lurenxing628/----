@@ -1,8 +1,21 @@
 import React from '../runtime/react.js';
 import C from '../../resource-contract.js';
+import { failure } from '../contract/kit.js';
 import T from '../network/transport.js';
 import { useBasisLedger } from './write-basis.js';
 import { isEntityNotFound } from './subject-lifecycle.js';
+
+const REPLAY_WINDOW_MS = 24 * 60 * 60 * 1000;
+const REPLAY_EXPIRED_MESSAGE =
+  '距离上次提交已超过 24 小时，不能直接重发上次操作，请先刷新页面核对最新结果或放弃本次未确认操作。';
+
+function isReplayExpired(entry, now = Date.now()) {
+  return Boolean(entry && now - entry.createdAt > REPLAY_WINDOW_MS);
+}
+
+function replayExpiredFailure() {
+  return failure(REPLAY_EXPIRED_MESSAGE, { code: 'replay_window_expired' });
+}
 
 // 一笔命令失败反馈的唯一形状 { error, rejection }。发送、成功、显式重置时为空（NO_FAILURE）；失败时由 commandFailure 构造：
 // error 是这次的错误；该域判定这次明确终拒作废了实发票（invalidates 为真）才另带拒绝事件 rejection = { writeToken, error }，
@@ -66,7 +79,7 @@ function useRefreshLock(runningRef) {
 
 // 同一确认意图在内存中绑定唯一 request_key、写票与冻结载荷：
 // - 结果未知（超时/断连/invalid_response/500/503/回执契约不符，即 !error.confirmedUncommitted）时保留原键与冻结载荷并标记 unconfirmed，
-//   允许直接按冻结参数重放找回回执；普通 clear() 绝不误清 unconfirmed；
+//   在 24 小时期限内经 runReplay 按冻结参数重放找回回执；超期后拦截发送、保留核对信息与未决保护，普通 clear() 绝不误清 unconfirmed；
 // - 明确未提交拒绝（confirmedUncommitted: true）或确认成功时结束原键并清 unconfirmed；
 // - 只有在 confirmLeave / 显式放弃弹窗确认后调用 abandon() 才清除未决意图。
 function useIntentKey(prefix) {
@@ -88,11 +101,30 @@ function useIntentKey(prefix) {
       isUnconfirmed() {
         return unconfirmedRef.current;
       },
+      replayExpired(now = Date.now()) {
+        return Boolean(unconfirmedRef.current && isReplayExpired(pending.current, now));
+      },
       acquire(writeToken, payload, meta = null) {
         if (pending.current && unconfirmedRef.current) return pending.current;
-        const entry = Object.freeze({ requestKey: T.requestKey(prefix), writeToken, payload, meta });
+        const entry = Object.freeze({
+          requestKey: T.requestKey(prefix),
+          writeToken,
+          payload,
+          meta,
+          createdAt: Date.now(),
+        });
         pending.current = entry;
         return entry;
+      },
+      runReplay(send, onExpired) {
+        if (!unconfirmedRef.current || !pending.current) return undefined;
+        const entry = pending.current;
+        if (isReplayExpired(entry)) {
+          const error = replayExpiredFailure();
+          if (onExpired) return onExpired(error, entry);
+          return Promise.reject(error);
+        }
+        return send(entry);
       },
       settle(error) {
         const unknown = Boolean(pending.current && error && !error.confirmedUncommitted);
@@ -144,10 +176,15 @@ function useCommand(api) {
     if (mounted.current) setState(next);
   }
 
+  function intentOf(entry) {
+    const { kind, action, ref, input, listCategory } = entry.payload;
+    return { kind, action, ref, request_key: entry.requestKey, input, category: listCategory };
+  }
+
   async function runEntry(entry) {
     running.current = true;
-    const { kind, action, ref, input, listCategory } = entry.payload;
-    const intent = { kind, action, ref, request_key: entry.requestKey, input, category: listCategory };
+    const { kind, action, ref, input } = entry.payload;
+    const intent = intentOf(entry);
     update({ phase: 'sending', intent, result: null, meta: entry.meta, ...NO_FAILURE });
     try {
       const result = await api.command(kind, action, ref, {
@@ -187,7 +224,15 @@ function useCommand(api) {
 
   async function replay() {
     if (running.current || refreshLock.isRefreshing() || !intentKey.isUnconfirmed()) return;
-    await runEntry(intentKey.frozen());
+    await intentKey.runReplay(runEntry, (error, entry) => {
+      update({
+        phase: 'rejected',
+        intent: intentOf(entry),
+        result: null,
+        meta: entry.meta,
+        ...commandFailure(error, entry.writeToken, false),
+      });
+    });
   }
 
   function reset() {
@@ -221,6 +266,7 @@ function useCommand(api) {
     revoked,
     unconfirmed: intentKey.unconfirmed,
     isUnconfirmed: intentKey.isUnconfirmed,
+    replayExpired: intentKey.replayExpired,
     frozen: intentKey.frozen,
     ledger,
     runRefresh: refreshLock.runRefresh,

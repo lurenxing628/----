@@ -20,6 +20,17 @@ RUN_TABLES = (
     "WorkbenchRunCandidateTasks",
 )
 _REF = "TEXT NOT NULL CHECK(length({0})=48 AND {0} NOT GLOB '*[^0-9a-f]*')"
+_ISO_US_GLOB = (
+    "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]"
+)
+
+
+def _iso_us_predicate(col: str) -> str:
+    return (
+        f"typeof({col})='text' AND length({col})=26 AND {col} GLOB '{_ISO_US_GLOB}'"
+        f" AND {col}>='0001-01-01T00:00:00.000000'"
+        f" AND strftime('%Y-%m-%dT%H:%M:%S', substr({col},1,19), '+0 seconds') IS substr({col},1,19)"
+    )
 
 
 def workbench_run_objects():
@@ -29,17 +40,22 @@ def workbench_run_objects():
             input_ref TEXT NOT NULL, normalized_input_json TEXT NOT NULL,
             revisions_json TEXT NOT NULL, conditions_archive_json TEXT NOT NULL,
             execution_json TEXT NOT NULL, dispositions_json TEXT NOT NULL,
-            accepted_at TEXT NOT NULL,
+            accepted_at TEXT NOT NULL CHECK({accepted_at}),
             state TEXT NOT NULL {state},
-            executor_ref TEXT, started_at TEXT, finished_at TEXT, error_json TEXT,
+            executor_ref TEXT,
+            started_at TEXT CHECK(started_at IS NULL OR ({started_at})),
+            finished_at TEXT CHECK(finished_at IS NULL OR ({finished_at})),
+            error_json TEXT,
             CHECK((state='{queued}' AND executor_ref IS NULL
                    AND started_at IS NULL AND finished_at IS NULL)
                OR (state='{running}' AND executor_ref IS NOT NULL
                    AND started_at IS NOT NULL AND finished_at IS NULL)
-               OR ({terminal} AND finished_at IS NOT NULL)),
-            FOREIGN KEY(request_key) REFERENCES WorkbenchCommandReceipts(request_key) DEFERRABLE INITIALLY DEFERRED
+               OR ({terminal} AND finished_at IS NOT NULL))
         )""".format(
             _REF.format("run_ref"),
+            accepted_at=_iso_us_predicate("accepted_at"),
+            started_at=_iso_us_predicate("started_at"),
+            finished_at=_iso_us_predicate("finished_at"),
             state=enum_check("state", RUN_STATE_VALUES),
             queued=RunState.QUEUED.value,
             running=RunState.RUNNING.value,
@@ -87,6 +103,8 @@ def workbench_run_objects():
             retention_reason=enum_check("retention_reason", RETENTION_REASON_VALUES),
         ),
         "idx_wb_run_state": "CREATE INDEX idx_wb_run_state ON WorkbenchRunJobs(state,accepted_at,run_ref)",
+        "idx_wb_run_started": "CREATE INDEX idx_wb_run_started ON WorkbenchRunJobs(started_at,run_ref)",
+        "idx_wb_run_finished": "CREATE INDEX idx_wb_run_finished ON WorkbenchRunJobs(finished_at,run_ref)",
     }
     for table in RUN_TABLES:
         stem = table[len("Workbench") :].lower()

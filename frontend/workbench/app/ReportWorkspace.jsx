@@ -567,7 +567,8 @@ function GuardedWorkspace({ initialContext, ...props }) {
   let initialScope, initialState, initialResourceView, initialDetailView;
   try {
     initialScope = ReportAPI.scope(initialContext.scope);
-    const topic = props.mode === 'review' || initialContext.topic === undefined ? 'delivery' : initialContext.topic;
+    const topic =
+      props.mode === 'review' || initialContext.topic === undefined ? ReportAPI.defaultTopic : initialContext.topic;
     if (!ReportAPI.topics.includes(topic)) throw failure('原报表专题无效，请重新选择。');
     initialState = ReportAPI.table(initialContext.table, topic);
     if (initialContext.selected !== undefined && initialContext.selected !== null && !ref48(initialContext.selected))

@@ -2,14 +2,14 @@
 
 import json
 import time
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List
 
 from core.models.enums import RUN_RESULT_STATE_VALUES, RUN_TERMINAL_STATES
-from web.bootstrap.sample_constraint_checks import require
-from web.bootstrap.sample_formal_read import read_formal
-from web.bootstrap.sample_http import BASE, SampleClient
+from web.sample_suite.sample_constraint_checks import require
+from web.sample_suite.sample_formal_read import read_formal
+from web.sample_suite.sample_http import BASE, SampleClient
 
-from .site import request_key
+from .invariants import normalized_occupancy, normalized_role_occupancy
 
 _RUN_DEADLINE_SECONDS = 1800
 _POLL_SECONDS = 0.5
@@ -52,7 +52,7 @@ def solve(client: SampleClient, input_ref: str) -> Dict[str, Any]:
     )
     accepted = client.post(
         BASE + "/scheduling/runs",
-        {"input_ref": input_ref, "write_token": context["write_token"], "request_key": request_key(client)},
+        {"input_ref": input_ref, "write_token": context["write_token"], "request_key": client.request_key()},
         status=202,
     )
     path = BASE + "/scheduling/runs/" + accepted["run_ref"]
@@ -102,13 +102,15 @@ def adopt_candidate(client: SampleClient, candidate_ref: str, reason: str) -> Di
     return receipt["data"]["official_plan"]
 
 
-def _intervals(rows: List[Dict[str, Any]]) -> Dict[str, Tuple[str, str]]:
-    return {row["operation_ref"]: (row["start"], row["end"]) for row in rows}
+def _signatures(rows: List[Dict[str, Any]], *, with_role: bool) -> Dict[str, Any]:
+    if with_role:
+        return {row["operation_ref"]: (row["start"], row["end"], normalized_role_occupancy(row)) for row in rows}
+    return {row["operation_ref"]: (row["start"], row["end"], normalized_occupancy(row)) for row in rows}
 
 
 def formal_plan(client: SampleClient, plan_ref: str, expected: List[Dict[str, Any]]) -> Dict[str, Any]:
     """The complete workspace document of formal plan ``plan_ref``: the current official plan, holding exactly the
-    adopted rows ``expected`` with the same interval for every operation."""
+    adopted rows ``expected`` with the same interval and normalized occupied segments for every unique operation."""
     document = read_formal(client, plan_ref, expected)
     data = document["data"]
     tasks = data["tasks"]
@@ -118,22 +120,14 @@ def formal_plan(client: SampleClient, plan_ref: str, expected: List[Dict[str, An
         and data["tasks_complete"] is True,
         "正式计划 {} 不是完整的当前正式计划：{}".format(plan_ref, data["plan"]),
     )
+    with_role = bool(expected) and "occupancy" not in expected[0]
+    expected_sigs = _signatures(expected, with_role=with_role)
+    actual_sigs = _signatures(tasks, with_role=with_role)
     require(
-        len(expected) == len(tasks) == data["task_count"] and _intervals(tasks) == _intervals(expected),
-        "正式计划 {} 的工序或起止与采用的方案不一致：{} / {} / {}".format(
-            plan_ref, len(expected), len(tasks), data["task_count"]
+        len(expected) == len(tasks) == data["task_count"] == len(expected_sigs) == len(actual_sigs)
+        and actual_sigs == expected_sigs,
+        "正式计划 {} 的工序、起止或实占段与采用的方案不一致：{} / {} / {} (唯一 {}/{})".format(
+            plan_ref, len(expected), len(tasks), data["task_count"], len(expected_sigs), len(actual_sigs)
         ),
     )
     return document
-
-
-def entity_rows(client: SampleClient, kind: str) -> List[Dict[str, Any]]:
-    """Every ``kind`` resource row of the resource list, read page by page."""
-    rows: List[Dict[str, Any]] = []
-    page, pages = 1, 1
-    while page <= pages:
-        data = client.get(BASE + "/entities/" + kind + "?page=" + str(page))
-        rows.extend(data["entities"])
-        pages = data["page"]["pages"]
-        page += 1
-    return rows

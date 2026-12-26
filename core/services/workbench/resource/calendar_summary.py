@@ -1,35 +1,31 @@
 """Factory-local global shifts, never a resource-specific scheduling preflight.
 
-读快照里只做有界读取（``read_resource_calendar``）：本周至次周一的全局日历行、默认时段与假期默认效率的存储原值；
+读快照里只做有界读取（``read_resource_calendar``）：本周至次周一的全局日历行与默认时段；
 逐日策略与归属工时在读事务外由日历日位一次给出（``resource_calendar_summary``），周合计用整数精确相加。
 """
 
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Sequence, Tuple
 
-from core.errors import ValidationError
 from core.models.calendar_periods import PeriodFactsCache
 from core.models.duration import DAY_US, bp_to_ratio, us_to_hours
-from core.services.scheduler.config.config_field_spec import coerce_config_field
+from core.models.schedule_config_runtime_snapshot import HOLIDAY_DEFAULT_EFFICIENCY_BP
 from core.services.workbench.facts.calendar_days import public_span, scaled_hours
 from core.shared.local_datetime import us_to_iso
 from data.repositories.workbench_resource_summary_repo import WorkbenchResourceSummaryRepository
 
-from .calendar_admin import HOLIDAY_EFFICIENCY_KEY, read_holiday_efficiency_value
 from .calendar_defaults import CalendarDefaultsSnapshot, WorkbenchCalendarDefaultsService
 from .calendar_reading import DAY_TYPES, GlobalDay, global_days, owned_effective_scaled
 
 
 @dataclass(frozen=True)
 class ResourceCalendarReading:
-    """资源周汇总在读快照里读出的原始事实：请求的读取时刻、本周至次周一的全局日历行（按日期）、默认时段，
-    以及假期默认效率的存储原值。"""
+    """资源周汇总在读快照里读出的原始事实：请求的读取时刻、本周至次周一的全局日历行（按日期）与默认时段。"""
 
     as_of: datetime
     rows: Dict[str, Dict[str, Any]]
     defaults: CalendarDefaultsSnapshot
-    holiday_efficiency_value: Optional[str]
 
 
 def _week(as_of: datetime) -> Tuple[date, date]:
@@ -45,29 +41,7 @@ def read_resource_calendar(conn, logger=None, *, as_of: datetime) -> ResourceCal
     rows = WorkbenchResourceSummaryRepository(conn, logger=logger).calendar_rows(
         first.isoformat(), (last + timedelta(days=1)).isoformat()
     )
-    return ResourceCalendarReading(
-        as_of, rows, WorkbenchCalendarDefaultsService(conn).snapshot(), read_holiday_efficiency_value(conn, logger)
-    )
-
-
-def _holiday_efficiency(raw_value: Optional[str]) -> Dict[str, Any]:
-    """假期默认效率的公开口径是比值（``bp_to_ratio``）；没配置与读不懂分别报状态，不拿默认值充数。"""
-    result = {
-        "status": "not_configured",
-        "value": None,
-        "source": "ScheduleConfig." + HOLIDAY_EFFICIENCY_KEY,
-        "basis": "假期未填写效率时使用此值。",
-        "issues": [],
-    }
-    if raw_value is None:
-        return result
-    try:
-        efficiency_bp = coerce_config_field(HOLIDAY_EFFICIENCY_KEY, raw_value)
-    except ValidationError as exc:
-        result.update(status="unavailable", issues=[{"code": "calendar_config_unavailable", "message": str(exc)}])
-    else:
-        result.update(status="known", value=bp_to_ratio(efficiency_bp))
-    return result
+    return ResourceCalendarReading(as_of, rows, WorkbenchCalendarDefaultsService(conn).snapshot())
 
 
 def _effective(entry: GlobalDay, owned_us: int) -> Dict[str, Any]:
@@ -163,7 +137,10 @@ def resource_calendar_summary(reading: ResourceCalendarReading) -> Dict[str, Any
             "message": "未单独设置的工作日按默认工作时段计算。",
         },
         "default_periods": default_facts.period_dicts(),
-        "holiday_default_efficiency": _holiday_efficiency(reading.holiday_efficiency_value),
+        "holiday_default_efficiency": {
+            "value": bp_to_ratio(HOLIDAY_DEFAULT_EFFICIENCY_BP),
+            "basis": "假期未填写效率时使用此值。",
+        },
         "days": days,
         "stats": _week_stats(days, entries, owned),
     }

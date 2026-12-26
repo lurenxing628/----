@@ -1,9 +1,9 @@
-import React from './shared/runtime/react.js';
+import { Button as BaseButton, CommandAction, Modal, useFormErrorReveal } from './ResourceControls.jsx';
 import A from './SystemMaintenanceAPI.js';
-import { Button as BaseButton, CommandAction, Modal } from './ResourceControls.jsx';
+import React from './shared/runtime/react.js';
 import { SMIcon } from './shared/ui/icons.jsx';
-import { WorkbenchError, WorkbenchReference } from './WorkbenchReferences.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
+import { WorkbenchError, WorkbenchReference } from './WorkbenchReferences.jsx';
 
 function Button({ children, icon, className = 'btn', ...props }) {
   const label = typeof children === 'string' ? children : props['aria-label'];
@@ -21,9 +21,9 @@ function Button({ children, icon, className = 'btn', ...props }) {
     </BaseButton>
   );
 }
-function ErrorBox({ error, fallback }) {
-  return error ? <WorkbenchError error={error} fallback={fallback} /> : null;
-}
+const ErrorBox = React.forwardRef(function ErrorBox({ error, fallback }, ref) {
+  return error ? <WorkbenchError ref={ref} error={error} fallback={fallback} /> : null;
+});
 function Confirm({ action, row, reason, onClose, onConfirm }) {
   const [checked, setChecked] = React.useState(false),
     [typed, setTyped] = React.useState(''),
@@ -103,15 +103,28 @@ function Confirm({ action, row, reason, onClose, onConfirm }) {
 }
 function Outcome({ command, showConfigReplay }) {
   const { intent, result, error, busy, unconfirmedFile } = command;
+  const sectionRef = React.useRef(null),
+    errorRef = React.useRef(null),
+    verifyErrorRef = React.useRef(null);
+  const configOwnsError = !showConfigReplay && intent && intent.action === 'config';
+  useFormErrorReveal({
+    error,
+    scopeRef: sectionRef,
+    feedbackRef: errorRef,
+    active: !configOwnsError,
+  });
+  useFormErrorReveal({
+    error: [command.unconfirmedVerifyError, command.unconfirmedReleaseError],
+    scopeRef: sectionRef,
+    feedbackRef: verifyErrorRef,
+    active: Boolean(unconfirmedFile && !busy && !command.suspended),
+  });
   if (!intent && !result && !error && !unconfirmedFile) return null;
   const op = result && result.kind === 'file_operation' && result.operation;
   const verifyAnswer = unconfirmedFile ? command.unconfirmedAnswer : null;
   const verifiedOp = verifyAnswer && verifyAnswer.kind === 'file_operation' ? verifyAnswer.operation : null;
-  const canAcknowledgeUnconfirmed = Boolean(
-    unconfirmedFile && command.unconfirmedVerified && !command.unconfirmedVerifying && !command.unconfirmedVerifyError,
-  );
   return (
-    <section className="sm-section sm-maintenance-outcome" aria-label="上次维护操作的结果">
+    <section ref={sectionRef} className="sm-section sm-maintenance-outcome" aria-label="上次维护操作的结果">
       <div className="sm-section-head">
         <h3>{intent ? intent.summary : unconfirmedFile ? unconfirmedFile.summary : '维护操作结果'}</h3>
         <div className="sm-actions">
@@ -122,7 +135,7 @@ function Outcome({ command, showConfigReplay }) {
           )}
         </div>
       </div>
-      <ErrorBox error={error} />
+      <ErrorBox ref={errorRef} error={error} />
       {showConfigReplay && command.configUnconfirmed && !command.maintenanceRequired && (
         <div className="sm-actions">
           <CommandAction
@@ -144,7 +157,8 @@ function Outcome({ command, showConfigReplay }) {
           <WorkbenchReference label="待核对维护编号" value={unconfirmedFile.jobRef} />
           {unconfirmedFile.note && <p className="sm-meta">备份备注：{unconfirmedFile.note}</p>}
           {command.unconfirmedVerifying && <p role="status">正在按维护编号查询本次结果…</p>}
-          <ErrorBox error={command.unconfirmedVerifyError} />
+          {command.unconfirmedReleasing && <p role="status">正在刷新维护状态与备份清单…</p>}
+          <ErrorBox ref={verifyErrorRef} error={command.unconfirmedVerifyError || command.unconfirmedReleaseError} />
           {!command.unconfirmedVerifying &&
             !command.unconfirmedVerifyError &&
             (verifiedOp ? (
@@ -169,17 +183,33 @@ function Outcome({ command, showConfigReplay }) {
               </p>
             ) : null)}
           <div className="sm-actions">
-            <Button icon="refresh-cw" busy={command.unconfirmedVerifying} onClick={command.verifyUnconfirmedFile}>
+            <Button
+              icon="refresh-cw"
+              busy={command.unconfirmedVerifying}
+              disabled={!command.canVerifyUnconfirmed}
+              onClick={command.verifyUnconfirmedFile}
+            >
               再次核对结果
             </Button>
-            <Button
-              icon="check"
-              disabled={!canAcknowledgeUnconfirmed}
-              reason={canAcknowledgeUnconfirmed ? '' : '请先按维护编号查询到明确结果后再确认。'}
-              onClick={command.acknowledgeUnconfirmedFile}
-            >
-              已核对维护记录
-            </Button>
+            {command.showReleaseNotRecorded ? (
+              <Button
+                icon="refresh-cw"
+                busy={command.unconfirmedReleasing}
+                disabled={!command.canReleaseNotRecorded}
+                onClick={command.releaseNotRecordedUnconfirmed}
+              >
+                刷新状态并结束本次等待
+              </Button>
+            ) : (
+              <Button
+                icon="check"
+                disabled={!command.canAcknowledgeUnconfirmed}
+                reason={command.canAcknowledgeUnconfirmed ? '' : '请先按维护编号查询到明确结果后再确认。'}
+                onClick={command.acknowledgeUnconfirmedFile}
+              >
+                已核对维护记录
+              </Button>
+            )}
           </div>
         </div>
       )}

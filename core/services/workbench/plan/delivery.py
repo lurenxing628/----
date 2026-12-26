@@ -318,7 +318,6 @@ def _admit(
     heads: Collection[Mapping[str, Any]],
     rows: Sequence[Mapping[str, Any]],
     *,
-    include_diagnosis: bool = True,
     store_version: Optional[Tuple[int, str, Callable[[int, bytes], None]]] = None,
 ) -> PlanDeliveryAdmission:
     """``heads`` are batch heads of ``version`` in batch order, ``rows`` the version's full plan rows of these batches
@@ -347,7 +346,7 @@ def _admit(
             )
         )
     batch_tuple = tuple(batches)
-    evidence = _load_official_delay_evidence(context, version, batch_tuple) if include_diagnosis else None
+    evidence = _load_official_delay_evidence(context, version, batch_tuple)
     return PlanDeliveryAdmission(
         batch_tuple,
         frozenset().union(*deferred.values()),
@@ -361,15 +360,13 @@ def _admit_batches(
     context: PlanReadContext,
     version: int,
     heads: Sequence[Mapping[str, Any]],
-    *,
-    include_diagnosis: bool = True,
 ) -> PlanDeliveryAdmission:
     """``heads`` are some batch heads of ``version`` in batch order, admitted over the version's full plan rows of them
     by its ``(version, batch_id)`` index, nothing else of the version."""
     rows = WorkbenchPlanDeliveryRepository(context.conn, logger=context.logger).list_batch_rows(
         version, [head["batch_id"] for head in heads]
     )
-    return _admit(context, version, heads, rows, include_diagnosis=include_diagnosis)
+    return _admit(context, version, heads, rows)
 
 
 def admit_plan_delivery(
@@ -420,15 +417,13 @@ def admit_plan_delivery_batch(
     context: PlanReadContext,
     version: int,
     batch_ref: str,
-    *,
-    include_diagnosis: bool = True,
 ) -> Optional[PlanDeliveryAdmission]:
     """One batch of ``version`` by its permanent ref, or None when the version neither arranges nor defers it: its head
     by primary key, then the same per-batch reads as a time range."""
     head = context.archive.get_batch(version, batch_ref)
     if head is None:
         return None
-    return _admit_batches(context, version, [head], include_diagnosis=include_diagnosis)
+    return _admit_batches(context, version, [head])
 
 
 def plan_delivery_view(scope: PlanReadScope, delivery: PlanDelivery) -> Dict[str, Any]:

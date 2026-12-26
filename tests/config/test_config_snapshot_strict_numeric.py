@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from core.models.schedule_config_runtime_snapshot import (
+    build_schedule_config_snapshot,
+    default_schedule_config_archive,
+)
 from core.services.common.excel_validators import get_batch_row_validate_and_normalize
-from core.services.scheduler.config.config_snapshot import build_schedule_config_snapshot
 from core.shared.strict_parse import JS_SAFE_INT_MAX, parse_required_int
-from tests._support.runtime_config_defaults import default_snapshot_values
 
 
 def _expect_validation(label, func, field, message_contains=None, forbidden_message_text=None):
@@ -24,30 +26,39 @@ def _expect_validation(label, func, field, message_contains=None, forbidden_mess
 
 
 def test_config_snapshot_strict_numeric() -> None:
-    defaults = default_snapshot_values()
-
-    def _build(values):
-        rows = [{"config_key": key, "config_value": value} for key, value in values.items()]
-        return build_schedule_config_snapshot(rows=rows)
+    defaults = default_schedule_config_archive()
 
     _expect_validation(
         "strict.priority_weight",
-        lambda: _build({**defaults, "priority_weight": "abc"}),
+        lambda: build_schedule_config_snapshot({**defaults, "priority_weight": "abc"}),
         "priority_weight",
         message_contains="优先级权重",
         forbidden_message_text="priority_weight",
     )
     # A single out-of-range weight belongs to its config key; the message keeps the page label.
     _expect_validation(
-        "strict.priority_weight.over_percent",
-        lambda: _build({**defaults, "priority_weight": "150"}),
+        "strict.priority_weight.over_one",
+        lambda: build_schedule_config_snapshot({**defaults, "priority_weight": "150"}),
         "priority_weight",
         message_contains="优先级权重",
         forbidden_message_text="priority_weight",
     )
     _expect_validation(
+        "strict.weights.sum_not_one",
+        lambda: build_schedule_config_snapshot(
+            {**defaults, "priority_weight": "0.5", "due_weight": "0.5", "ready_weight": "0.5"}
+        ),
+        "权重",
+        message_contains="总和应为 1",
+    )
+    _expect_validation(
+        "strict.yes_no.reject_loose",
+        lambda: build_schedule_config_snapshot({**defaults, "auto_assign_enabled": "on"}),
+        "auto_assign_enabled",
+    )
+    _expect_validation(
         "strict.dispatch_mode.blank",
-        lambda: _build({**defaults, "dispatch_mode": "   "}),
+        lambda: build_schedule_config_snapshot({**defaults, "dispatch_mode": "   "}),
         "dispatch_mode",
     )
 

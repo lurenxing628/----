@@ -176,10 +176,12 @@ func main() {
 }
 `,
 	}},
-	{"指针字段（被读取）、僵尸字段（只写）、赋给 _ 不算读取、静默 default、恒定字面量实参", map[string]string{
+	{"指针字段（被读取）、僵尸字段（只写）、赋给 _ 不算读取、静默 default、恒定编译期常量实参", map[string]string{
 		"internal/project/state.go": `package project
 
 import "aps/solver_go/internal/wire"
+
+const negOne int64 = -1
 
 type cursor struct {
 	next *cursor // want T4
@@ -197,7 +199,7 @@ func Step(m wire.Mode, n int64) int64 {
 	}
 	switch m { // want T5
 	case wire.ModeA:
-		return Scale(c.pos, 3)
+		return Scale(c.pos, negOne, wire.ModeA, wire.ModeA)
 	default: // want T4
 		return 0
 	}
@@ -206,8 +208,13 @@ func Step(m wire.Mode, n int64) int64 {
 func Scale(
 	x int64,
 	factor int64, // want T4
+	sameMode wire.Mode, // want T4
+	varyMode wire.Mode,
 ) int64 {
-	return x * factor
+	if sameMode == varyMode {
+		return x * factor
+	}
+	return -x * factor
 }
 
 func Reject(m wire.Mode) bool {
@@ -236,7 +243,7 @@ func main() {
 	}
 	req := wire.Decode(b)
 	total, ok := project.Total(req)
-	if !ok || project.Step(req.Mode, total) != project.Scale(total, 3) || !project.Reject(req.Mode) {
+	if !ok || project.Step(req.Mode, total) != project.Scale(total, -1, wire.ModeA, wire.ModeB) || !project.Reject(req.Mode) {
 		os.Exit(1)
 	}
 }
@@ -389,15 +396,15 @@ func TestEntry(t *testing.T) { t.Log("entry") }
 func FuzzEntry(f *testing.F) { f.Add(int64(1)) }
 `,
 	}},
-	{"枚举 switch 按值穷举声明包常量、case 只许常量、default 不豁免、只约束 internal", enumSwitchPatch},
+	{"枚举 switch 按值穷举声明包常量、case 只许常量、default 不豁免、覆盖 cmd/aps-solver 与受控无标签 switch", enumSwitchPatch},
 	{"函数内局部枚举同样穷举；开放索引只按包级类型身份豁免", localEnumPatch},
 	{"wire 资源字段只许登记 wireResources 的 internal 包直接读写", wireResourcePatch},
 	{"wire 资源字段经镜像结构、指针与匿名 struct 转换承接也报；透传 wire 类型与不含资源字段的结构放行", wireConversionPatch},
 	{"wire 资源字段经类型参数的镜像转换与字面量承接也报（含未调用的泛型）；同一类型参数、交集排除与不含资源字段的放行", wireGenericPatch},
 	{"提升泛型方法、方法表达式、指针别名接收者与空白名泛型方法：嵌入字段经调用读取，丢给 _ 的方法值与实例化不算读取", genericMethodPatch},
 	{"泛型返回接口时按实例分派：经嵌入提升的方法可达、嵌入字段算读取，接口外的方法不可达", genericDispatchPatch},
-	{"泛型转调与约束核心类型的下标、解引用按实例还原 wire 资源字段；同布局本包与 wire 匿名 struct 先传本包不串线", genericWireFlowPatch("keep(local) + keep(l.Row) + pass(local) + pass(l.Row)")},
-	{"同布局本包与 wire 匿名 struct 先传 wire 不串线", genericWireFlowPatch("keep(l.Row) + keep(local) + pass(l.Row) + pass(local)")},
+	{"泛型转调与约束核心类型的下标、解引用按实例还原 wire 资源字段；同布局本包与 wire 结构体先传本包不串线", genericWireFlowPatch("keep(local) + keep(row) + pass(local) + pass(row)")},
+	{"同布局本包与 wire 结构体先传 wire 不串线", genericWireFlowPatch("keep(row) + keep(local) + pass(row) + pass(local)")},
 	{"泛型实例把含内部类型的值转接口报 T2，[]int 实例不报", genericConversionPatch},
 	{"泛型实例的指针字段（含经别名链实例化）报 T4、切片字段不报；实例化为函数的字段未调用报 T3、调用了不报", genericInstanceFieldPatch},
 	{"纯约束接口与简写约束里写的 struct 字段不登记 T2、T3、T4", constraintShapePatch},
@@ -421,7 +428,8 @@ func Hidden() {} // want T3
 }
 
 // enumSwitchPatch：同值别名按值覆盖，其他包声明的同类型常量不计入，非常量 case 不算覆盖，非静默 default 也要穷举；
-// 具名字符串与结构体标签不是整数枚举，cmd/aps-solver 不受约束。
+// 具名字符串与结构体标签不是整数枚举，cmd/aps-solver 同样受 T5 穷举监管；受控无标签 switch 仅在全部非 default 分支均为
+// 同一标识符或字段选择链与枚举常量的 ==（含括号/||）比较时核穷举，多主体或混合条件整条跳过。
 var enumSwitchPatch = map[string]string{
 	"internal/project/phase.go": `package project
 
@@ -487,6 +495,28 @@ func Classify(m wire.Mode, n int64) int64 {
 	case m: // want T5
 		s += 7
 	}
+	switch { // want T5
+	case (p == phaseIdle) || (phaseHalt == p):
+		s += 10
+	}
+	switch {
+	case (m == wire.ModeA) || (wire.ModeB == m):
+		s += 11
+	}
+	// 混合业务条件或多主体比较整条跳过，不报 T5。
+	switch {
+	case m == wire.ModeA && n > 0:
+		s += 12
+	case m == wire.ModeB:
+		s += 13
+	}
+	other := wire.ModeB
+	switch {
+	case m == wire.ModeA:
+		s += 14
+	case other == wire.ModeA:
+		s += 15
+	}
 	return s
 }
 `,
@@ -507,7 +537,7 @@ func main() {
 	}
 	req := wire.Decode(b)
 	total, ok := project.Total(req)
-	switch req.Mode {
+	switch req.Mode { // want T5
 	case wire.ModeA:
 		total += project.Classify(req.Mode, total)
 	}
@@ -625,53 +655,63 @@ func main() {
 `,
 }
 
-// wireConversionPatch：internal/eval 把 wire 结构体与本包同布局镜像结构双向显式转换、经指针转换、整帧镜像
-// （资源字段藏在切片与数组元素的匿名 struct 里）、隐式赋给匿名 struct 变量、传给匿名 struct 形参、作为匿名 struct 返回值，
-// 以及切片转数组与数组指针、map 值、通道元素、函数结果里的匿名 struct 承接都报；把 wire 类型原样交给 internal/model 与
-// 转换不含资源字段的 wire 结构体放行。
+// wireConversionPatch：internal/eval 把含受控资源字段的真实协议结构（TaskInputRow、SolveUnprovenRow、ProjectRequest）
+// 与本包同布局镜像结构双向显式转换、经指针转换、容器镜像转换、隐式赋给匿名 struct 变量、传给匿名 struct 形参、作为匿名 struct
+// 返回值，以及切片转数组与数组指针承接都报；把 wire 类型原样交给 internal/model 与转换不含资源字段的 WindowInputRow 放行。
 var wireConversionPatch = map[string]string{
 	"internal/wire/slot.go": `package wire
 
-type Slot struct {
-	StartUs    int64
+type TaskInputRow struct {
+	HasMachine bool
 	MachineIdx uint32
+	StartUs    int64
+	EndUs      int64
 }
 
-type Span struct {
-	StartUs int64
-	EndUs   int64
+type SolveUnprovenRow struct {
+	IsOperator  bool
+	ResourceIdx uint32
 }
 
-type Frame struct {
-	Slots []Slot
-	Spans []Span
-	Pins  []struct{ OperatorIdx uint32 }
-	Lanes [2]struct{ MachineIdx uint32 }
+type WindowInputRow struct {
+	StartUs   int64
+	EndExclUs int64
 }
 
-type Taps struct {
-	ByPin map[int64]struct{ OperatorIdx uint32 }
-	Feed  chan struct{ MachineIdx uint32 }
+type DowntimeInputRow struct {
+	MachineIdx uint32
+	StartUs    int64
+	EndUs      int64
+	RowID      int64
 }
 
-func FirstPin(f Frame) struct{ OperatorIdx uint32 } {
-	return f.Pins[0]
+type ProjectRequest struct {
+	Tasks     []TaskInputRow
+	Windows   []WindowInputRow
+	Downtimes []DowntimeInputRow
 }
 `,
 	"internal/model/model.go": `package model
 
 import "aps/solver_go/internal/wire"
 
-// Resources 累计槽位、人员钉与机台道的资源号。
-func Resources(f wire.Frame) int64 {
+// Resources 累计任务行的机台号、停机与未证资源号。
+func Resources(f wire.ProjectRequest, u []wire.SolveUnprovenRow) int64 {
 	var n int64
-	for _, s := range f.Slots {
-		n += int64(s.MachineIdx)
+	for _, s := range f.Tasks {
+		if s.HasMachine {
+			n += int64(s.MachineIdx)
+		}
 	}
-	for _, p := range f.Pins {
-		n += int64(p.OperatorIdx)
+	for _, d := range f.Downtimes {
+		n += int64(d.MachineIdx) + d.StartUs + d.EndUs + d.RowID
 	}
-	return n + int64(f.Lanes[0].MachineIdx)
+	for _, r := range u {
+		if r.IsOperator {
+			n += int64(r.ResourceIdx)
+		}
+	}
+	return n
 }
 `,
 	"internal/eval/eval.go": `package eval
@@ -681,65 +721,88 @@ import (
 	"aps/solver_go/internal/wire"
 )
 
-type mirror struct {
-	StartUs    int64
+type mirrorTask struct {
+	HasMachine bool
 	MachineIdx uint32
+	StartUs    int64
+	EndUs      int64
 }
 
-type span struct {
-	StartUs int64
-	EndUs   int64
+type mirrorWindow struct {
+	StartUs   int64
+	EndExclUs int64
 }
 
-type frame struct {
-	Slots []wire.Slot
-	Spans []wire.Span
-	Pins  []struct{ OperatorIdx uint32 }
-	Lanes [2]struct{ MachineIdx uint32 }
+type mirrorProject struct {
+	Tasks     []wire.TaskInputRow
+	Windows   []wire.WindowInputRow
+	Downtimes []wire.DowntimeInputRow
 }
 
-// Run 汇总帧里的槽位。
-func Run(f wire.Frame, t wire.Taps) int64 {
-	total := model.Resources(f) + tap(f, t)
-	fr := frame(f) // want T1
-	total += int64(len(fr.Slots)+len(fr.Spans)) + int64(fr.Pins[0].OperatorIdx) + int64(fr.Lanes[0].MachineIdx)
-	m := mirror(f.Slots[0]) // want T1
-	back := wire.Slot(m) // want T1
-	p := (*mirror)(&f.Slots[0]) // want T1
-	s := span(f.Spans[0])
+// Run 汇总帧里的任务与窗口。
+func Run(f wire.ProjectRequest, u []wire.SolveUnprovenRow) int64 {
+	total := model.Resources(f, u) + tap(u)
+	fr := mirrorProject(f) // want T1
+	total += int64(len(fr.Tasks) + len(fr.Windows) + len(fr.Downtimes))
+	m := mirrorTask(f.Tasks[0]) // want T1
+	back := wire.TaskInputRow(m) // want T1
+	p := (*mirrorTask)(&f.Tasks[0]) // want T1
+	w := mirrorWindow(f.Windows[0])
 	var anon struct {
-		StartUs    int64
+		HasMachine bool
 		MachineIdx uint32
+		StartUs    int64
+		EndUs      int64
 	}
-	anon = f.Slots[0] // want T1
-	total += m.StartUs + int64(m.MachineIdx) + back.StartUs + p.StartUs + int64(p.MachineIdx)
-	total += s.EndUs - s.StartUs + f.Spans[0].EndUs - f.Spans[0].StartUs
-	total += anon.StartUs + int64(anon.MachineIdx) + sum(f.Slots[0]) // want T1
-	r := relay(f.Slots[0])
-	return total + r.StartUs + int64(r.MachineIdx)
+	anon = f.Tasks[0] // want T1
+	if m.HasMachine && p.HasMachine && anon.HasMachine {
+		total++
+	}
+	total += m.StartUs + m.EndUs + int64(m.MachineIdx) + back.StartUs + p.StartUs + p.EndUs + int64(p.MachineIdx)
+	total += w.EndExclUs - w.StartUs + f.Windows[0].EndExclUs - f.Windows[0].StartUs
+	total += anon.StartUs + anon.EndUs + int64(anon.MachineIdx) + sum(f.Tasks[0]) // want T1
+	r := relay(f.Tasks[0])
+	if r.HasMachine {
+		total++
+	}
+	return total + r.StartUs + r.EndUs + int64(r.MachineIdx)
 }
 
 func sum(s struct {
-	StartUs    int64
+	HasMachine bool
 	MachineIdx uint32
+	StartUs    int64
+	EndUs      int64
 }) int64 {
-	return s.StartUs + int64(s.MachineIdx)
+	if s.HasMachine {
+		return s.StartUs + s.EndUs + int64(s.MachineIdx)
+	}
+	return s.StartUs
 }
 
-func relay(s wire.Slot) struct {
-	StartUs    int64
+func relay(s wire.TaskInputRow) struct {
+	HasMachine bool
 	MachineIdx uint32
+	StartUs    int64
+	EndUs      int64
 } {
 	return s // want T1
 }
 
-func tap(f wire.Frame, t wire.Taps) int64 {
-	arr := [1]struct{ OperatorIdx uint32 }(f.Pins) // want T1
-	ptr := (*[1]struct{ OperatorIdx uint32 })(f.Pins) // want T1
-	var byPin map[int64]struct{ OperatorIdx uint32 } = t.ByPin // want T1
-	var feed chan struct{ MachineIdx uint32 } = t.Feed // want T1
-	var first func(wire.Frame) struct{ OperatorIdx uint32 } = wire.FirstPin // want T1
-	return int64(arr[0].OperatorIdx + ptr[0].OperatorIdx + byPin[0].OperatorIdx + (<-feed).MachineIdx + first(f).OperatorIdx)
+func tap(u []wire.SolveUnprovenRow) int64 {
+	type localUnproven struct {
+		IsOperator  bool
+		ResourceIdx uint32
+	}
+	arr := [1]wire.SolveUnprovenRow(u)
+	ptr := (*[1]wire.SolveUnprovenRow)(u)
+	var copyRow localUnproven = localUnproven(arr[0]) // want T1
+	copyPtr := (*localUnproven)(&ptr[0]) // want T1
+	var n int64
+	if copyRow.IsOperator && copyPtr.IsOperator {
+		n++
+	}
+	return n + int64(copyRow.ResourceIdx+copyPtr.ResourceIdx)
 }
 `,
 	"cmd/aps-solver/main.go": `package main
@@ -759,53 +822,49 @@ func main() {
 		os.Exit(71)
 	}
 	total, ok := project.Total(wire.Decode(b))
-	f := wire.Frame{Slots: []wire.Slot{{StartUs: total}}, Spans: []wire.Span{{StartUs: total, EndUs: total}}}
-	var t wire.Taps
-	taps := t.ByPin[0].OperatorIdx + (<-t.Feed).MachineIdx + wire.FirstPin(f).OperatorIdx
-	if !ok || eval.Run(f, t) < int64(taps) {
+	f := wire.ProjectRequest{
+		Tasks:   []wire.TaskInputRow{{HasMachine: true, MachineIdx: 1, StartUs: total, EndUs: total}},
+		Windows: []wire.WindowInputRow{{StartUs: total, EndExclUs: total}},
+	}
+	u := []wire.SolveUnprovenRow{{IsOperator: true, ResourceIdx: 1}}
+	if !ok || eval.Run(f, u) < 0 {
 		os.Exit(1)
 	}
 }
 `,
 }
 
-// wireGenericPatch：internal/eval 经类型参数把 wire 结构体与本包镜像互转（双向、经指针类型参数、隐式赋给匿名 struct、
-// ~struct 约束与简写约束匹配到 wire 具名类型、带方法的约束由本包镜像或派生自 wire 并附加方法的 D 满足、泛型类型的方法与
-// Go 1.27 泛型方法）、以类型参数字面量写 wire 资源字段（含省略写法 []*T{{...}} 与 map[int]*T{0: {...}}、Go 1.27 经嵌入提升的键）、
-// 经 ~func（含可变参数与多返回值实参）、~chan、~map、泛型 yield 的迭代函数承接 wire 匿名 struct，都报；未调用的泛型声明同样报，
-// 跨类型参数关联的约束经结构合一绑定到 wire 类型（dep）也报。同一类型参数自赋值、
-// 交集把 wire 项排除、转换不含资源字段的 wire 结构体、关联约束经 types.Instantiate 校验后排除 wire 绑定（neg 的类型集、neg2 的
-// 方法集、clash 的跨字段矛盾）放行；约束没有类型项的辅助类型参数（any、comparable、只有方法）从 int 与具名类型里补齐实参；
-// 只有真实实例才带来的 wire 匿名 struct 实参（pinOf(h.Pin)）照报；类型参数约束里写的 struct 字段不登记 T4，泛型 struct 自身的僵尸字段照报。约束触及资源字段
-// 形状、模块里却没有类型实参能通过校验的泛型声明报 T1 处方式诊断，不触及的放行。多返回值在同一位置承接的不同结果分别成条，
-// 同一对两端类型的多次承接合并成一条、字段名去重。
+// wireGenericPatch：internal/eval 经类型参数把真实协议结构（TaskInputRow、SolveUnprovenRow、RcMachineTypeInputRow、
+// EvalDowntimeQueryRow）与本包镜像互转（双向、经指针类型参数、隐式赋给匿名 struct、~struct 约束与简写约束、带方法的约束、
+// 泛型类型的方法与 Go 1.27 泛型方法）、以类型参数字面量写 wire 资源字段（含省略写法 []*T{{...}} 与 map[int]*T{0: {...}}、
+// 经嵌入提升的键）、泛型 yield 的迭代函数承接，以及未调用泛型与跨参数关联约束（dep）都报；同一类型参数自赋值、交集排除、
+// 不含资源字段的 WindowInputRow、关联约束经校验排除 wire 绑定（neg/neg2/clash）放行；多返回值同一位置按两端类型合并/拆分。
 var wireGenericPatch = map[string]string{
 	"internal/wire/slot.go": `package wire
 
-type Slot struct {
-	StartUs    int64
+type TaskInputRow struct {
+	HasMachine bool
 	MachineIdx uint32
+	StartUs    int64
+	EndUs      int64
 }
 
-type Span struct {
-	StartUs int64
-	EndUs   int64
+type WindowInputRow struct {
+	StartUs   int64
+	EndExclUs int64
 }
 
-type Holder struct {
-	Pin struct{ OperatorIdx uint32 }
+type SolveUnprovenRow struct {
+	IsOperator  bool
+	ResourceIdx uint32
 }
 
-func (h Holder) Pins() (struct{ OperatorIdx uint32 }, struct{ OperatorIdx uint32 }) {
-	return h.Pin, h.Pin
-}
-
-type Pair struct {
+type RcMachineTypeInputRow struct {
 	MachineIdx  uint32
 	WorkTypeIdx uint32
 }
 
-type Window struct {
+type EvalDowntimeQueryRow struct {
 	MachineIdx uint32
 	StartUs    int64
 	EndUs      int64
@@ -815,23 +874,19 @@ type Window struct {
 
 import "aps/solver_go/internal/wire"
 
-type mirror struct {
-	StartUs    int64
+type mirrorTask struct {
+	HasMachine bool
 	MachineIdx uint32
+	StartUs    int64
+	EndUs      int64
 }
 
-func (m mirror) Key() int64 { return m.StartUs }
+func (m mirrorTask) Key() int64 { return m.StartUs }
 
-type span struct {
-	StartUs int64
-	EndUs   int64
+type mirrorWindow struct {
+	StartUs   int64
+	EndExclUs int64
 }
-
-type holder struct {
-	Pin struct{ OperatorIdx uint32 }
-}
-
-type pin struct{ OperatorIdx uint32 }
 
 type pair[I any] struct {
 	MachineIdx  I
@@ -848,188 +903,174 @@ type idx uint32
 
 func (i idx) Key() int64 { return int64(i) }
 
-type D wire.Slot
+type D wire.TaskInputRow
 
 func (d D) Key() int64 { return d.StartUs }
 
-type slotShape interface {
+type taskShape interface {
 	~struct {
-		StartUs    int64
+		HasMachine bool
 		MachineIdx uint32
+		StartUs    int64
+		EndUs      int64
 	}
 }
 
 type keyedShape interface {
-	slotShape
+	taskShape
 	Key() int64
 }
 
-type resettable interface {
-	slotShape
-	Reset()
-}
-
-type spanResettable interface {
-	~struct {
-		StartUs int64
-		EndUs   int64
-	}
-	Reset()
-}
-
 type onlyMirror interface {
-	wire.Slot | mirror
-	mirror | span
+	wire.TaskInputRow | mirrorTask
+	mirrorTask | mirrorWindow
 }
 
 type Box[T any] struct {
-	wire.Slot
+	wire.TaskInputRow
 	Extra T
 	spare T // want T4
 }
 
-type keeper[T slotShape] struct {
+type keeper[T taskShape] struct {
 	v T
 }
 
-type stash[T resettable] struct { // want T1
-	v T // want T4
-}
-
-// Run 汇总槽位、时段与人员钉。
-func Run(s wire.Slot, sp wire.Span, h wire.Holder, n uint32) int64 {
+// Run 汇总任务、窗口与未证资源。
+func Run(s wire.TaskInputRow, sp wire.WindowInputRow, n uint32) int64 {
 	m := toMirror(s)
-	back := fromMirror[wire.Slot](m)
-	total := m.StartUs + int64(m.MachineIdx) + int64(len([]wire.Slot{back}))
-	total += build[mirror](n).StartUs + buildAt[mirror](n).StartUs + viaTilde(s).StartUs + viaKeyed(m).StartUs
-	total += viaPointer(&s).StartUs + anon(s).StartUs + int64(anon(m).MachineIdx) + same(s).StartUs + narrowed(m).StartUs
+	back := fromMirror[wire.TaskInputRow](m)
+	var total int64
+	if m.HasMachine {
+		total++
+	}
+	total += m.StartUs + m.EndUs + int64(m.MachineIdx) + int64(len([]wire.TaskInputRow{back}))
+	total += build[mirrorTask](n).StartUs + buildAt[mirrorTask](n).StartUs + viaTilde(s).StartUs + viaKeyed(m).StartUs
+	anS, anM := anon(s), anon(m)
+	if anS.HasMachine {
+		total++
+	}
+	total += viaPointer(&s).StartUs + anS.StartUs + anS.EndUs + int64(anM.MachineIdx) + same(s).StartUs + narrowed(m).StartUs
 	sp2 := spanOf(sp)
-	var seed holder
-	seed.Pin.OperatorIdx = n
-	hd := fill[holder](seed)
 	var a struct {
-		StartUs    int64
+		HasMachine bool
 		MachineIdx uint32
+		StartUs    int64
+		EndUs      int64
 	}
 	var b struct {
-		Pin struct{ OperatorIdx uint32 }
+		IsOperator  bool
+		ResourceIdx uint32
 	}
 	var c struct {
-		StartUs    int64
+		HasMachine bool
 		MachineIdx uint32
+		StartUs    int64
+		EndUs      int64
 	}
 	a, b, c = parts(s) // want T1
-	total += a.StartUs + int64(a.MachineIdx) + int64(b.Pin.OperatorIdx) + c.StartUs + int64(c.MachineIdx)
-	total += sp2.EndUs - sp2.StartUs + int64(hd.Pin.OperatorIdx)
-	total += calls(func(p pin) int64 { return int64(p.OperatorIdx) }, func(ps ...pin) int64 { return int64(len(ps)) }, h)
-	ch := make(chan pin, 1)
-	sendPin(ch, h)
-	total += int64((<-ch).OperatorIdx) + countPin(map[pin]int64{}, h) + ptrs[mirror](n)
-	total += lastOf(func(yield func(wire.Slot) bool) { yield(s) }) + boxed(n) + viaShort(s).StartUs + viaDerived(D(s)).StartUs
-	total += keeper[mirror]{v: m}.mirrored().StartUs + keeper[mirror]{v: m}.as(s).StartUs + pinOf(h.Pin)
+	if a.HasMachine && b.IsOperator && c.HasMachine {
+		total++
+	}
+	total += a.StartUs + a.EndUs + int64(a.MachineIdx) + int64(b.ResourceIdx) + c.StartUs + c.EndUs + int64(c.MachineIdx)
+	total += sp2.EndExclUs - sp2.StartUs + ptrs[mirrorTask](n)
+	total += lastOf(func(yield func(wire.TaskInputRow) bool) { yield(s) }) + boxed(n) + viaShort(s).StartUs + viaDerived(D(s)).StartUs
+	total += keeper[mirrorTask]{v: m}.mirrored().StartUs + keeper[mirrorTask]{v: m}.as(s).StartUs
 	pr := pair[uint32]{MachineIdx: n, WorkTypeIdx: n}
 	wd := window[int64]{MachineIdx: 1, StartUs: 2, EndUs: 3}
 	return total + int64(pr.MachineIdx+pr.WorkTypeIdx) + wd.MachineIdx + wd.StartUs + wd.EndUs + idx(n).Key()
 }
 
-func toMirror[T wire.Slot | mirror](v T) mirror {
-	return mirror(v) // want T1
+func toMirror[T wire.TaskInputRow | mirrorTask](v T) mirrorTask {
+	return mirrorTask(v) // want T1
 }
 
-func fromMirror[T wire.Slot | mirror](m mirror) T {
+func fromMirror[T wire.TaskInputRow | mirrorTask](m mirrorTask) T {
 	return T(m) // want T1
 }
 
-func build[T mirror | wire.Slot](n uint32) T {
+func build[T mirrorTask | wire.TaskInputRow](n uint32) T {
 	return T{MachineIdx: n} // want T1
 }
 
-func buildAt[T mirror | wire.Slot](n uint32) T {
-	return T{0, n} // want T1
+func buildAt[T mirrorTask | wire.TaskInputRow](n uint32) T {
+	return T{false, n, 0, 0} // want T1
 }
 
-func viaTilde[T slotShape](v T) mirror {
-	return mirror(v) // want T1
+func viaTilde[T taskShape](v T) mirrorTask {
+	return mirrorTask(v) // want T1
 }
 
-func viaKeyed[T keyedShape](v T) wire.Slot {
-	return wire.Slot(v) // want T1
+func viaKeyed[T keyedShape](v T) wire.TaskInputRow {
+	return wire.TaskInputRow(v) // want T1
 }
 
-func viaDerived[T keyedShape](v T) mirror {
-	return mirror(v) // want T1
+func viaDerived[T keyedShape](v T) mirrorTask {
+	return mirrorTask(v) // want T1
 }
 
 func viaShort[T ~struct {
-	StartUs    int64
+	HasMachine bool
 	MachineIdx uint32
-}](v T) mirror {
-	return mirror(v) // want T1
+	StartUs    int64
+	EndUs      int64
+}](v T) mirrorTask {
+	return mirrorTask(v) // want T1
 }
 
-func viaPointer[P *wire.Slot | *mirror](p P) *mirror {
-	return (*mirror)(p) // want T1
+func viaPointer[P *wire.TaskInputRow | *mirrorTask](p P) *mirrorTask {
+	return (*mirrorTask)(p) // want T1
 }
 
-func anon[T wire.Slot | mirror](v T) struct {
-	StartUs    int64
+func anon[T wire.TaskInputRow | mirrorTask](v T) struct {
+	HasMachine bool
 	MachineIdx uint32
+	StartUs    int64
+	EndUs      int64
 } {
 	return v // want T1
 }
 
-func fill[T wire.Holder | holder](h holder) T {
-	return T{Pin: h.Pin} // want T1
+func unused[T wire.TaskInputRow | mirrorTask](v T) mirrorTask { // want T3
+	return mirrorTask(v) // want T1
 }
 
-func unused[T wire.Slot | mirror](v T) mirror { // want T3
-	return mirror(v) // want T1
-}
-
-func same[T wire.Slot | mirror](v T) T {
+func same[T wire.TaskInputRow | mirrorTask](v T) T {
 	var w T = v
 	return w
 }
 
-func narrowed[T onlyMirror](v T) mirror {
-	return mirror(v)
+func narrowed[T onlyMirror](v T) mirrorTask {
+	return mirrorTask(v)
 }
 
-func spanOf[T wire.Span | span](v T) span {
-	return span(v)
+func spanOf[T wire.WindowInputRow | mirrorWindow](v T) mirrorWindow {
+	return mirrorWindow(v)
 }
 
-func parts(s wire.Slot) (wire.Slot, wire.Holder, wire.Slot) {
-	return s, wire.Holder{}, s
+func parts(s wire.TaskInputRow) (wire.TaskInputRow, wire.SolveUnprovenRow, wire.TaskInputRow) {
+	return s, wire.SolveUnprovenRow{}, s
 }
 
-func calls[F ~func(pin) int64, G ~func(...pin) int64](f F, g G, h wire.Holder) int64 {
-	n := f(h.Pin) // want T1
-	return n + g(h.Pins()) // want T1
-}
-
-func sendPin[C ~chan pin](c C, h wire.Holder) {
-	c <- h.Pin // want T1
-}
-
-func countPin[M ~map[pin]int64](m M, h wire.Holder) int64 {
-	return m[h.Pin] // want T1
-}
-
-func ptrs[T wire.Slot | mirror](n uint32) int64 {
+func ptrs[T wire.TaskInputRow | mirrorTask](n uint32) int64 {
 	list := []*T{{MachineIdx: n}} // want T1
 	byKey := map[int]*T{0: {MachineIdx: n}} // want T1
 	return int64(len(list) + len(byKey))
 }
 
-func lastOf[Y ~func(wire.Slot) bool](seq func(Y)) int64 {
+func lastOf[Y ~func(wire.TaskInputRow) bool](seq func(Y)) int64 {
 	var last struct {
-		StartUs    int64
+		HasMachine bool
 		MachineIdx uint32
+		StartUs    int64
+		EndUs      int64
 	}
 	for last = range seq { // want T1
 	}
-	return last.StartUs + int64(last.MachineIdx)
+	if last.HasMachine {
+		return last.StartUs + last.EndUs + int64(last.MachineIdx)
+	}
+	return last.StartUs
 }
 
 func boxed(n uint32) int64 {
@@ -1037,12 +1078,12 @@ func boxed(n uint32) int64 {
 	return b.StartUs + b.Extra
 }
 
-func (k keeper[T]) mirrored() mirror {
-	return mirror(k.v) // want T1
+func (k keeper[T]) mirrored() mirrorTask {
+	return mirrorTask(k.v) // want T1
 }
 
-func (k keeper[T]) as[U slotShape](u U) mirror {
-	return mirror(u) // want T1
+func (k keeper[T]) as[U taskShape](u U) mirrorTask {
+	return mirrorTask(u) // want T1
 }
 
 func dep[I ~uint32, T ~struct { // want T3
@@ -1077,20 +1118,8 @@ func clash[I ~uint32 | ~int64, T ~struct { // want T3
 	return window[I](v)
 }
 
-func keyedBy[K interface{ Key() int64 }, C comparable, T slotShape](k K, c C, v T) mirror { // want T3
-	return mirror(v) // want T1
-}
-
-func pinOf[E ~struct{ OperatorIdx uint32 }](e E) int64 {
-	return int64(pin(e).OperatorIdx) // want T1
-}
-
-func viaAbstract[T resettable](v T) int64 { // want T1 T3
-	return mirror(v).StartUs
-}
-
-func spanAbstract[T spanResettable](v T) int64 { // want T3
-	return span(v).EndUs
+func keyedBy[K interface{ Key() int64 }, C comparable, T taskShape](k K, c C, v T) mirrorTask { // want T3
+	return mirrorTask(v) // want T1
 }
 `,
 	"cmd/aps-solver/main.go": `package main
@@ -1110,39 +1139,74 @@ func main() {
 		os.Exit(71)
 	}
 	total, ok := project.Total(wire.Decode(b))
-	s := wire.Slot{StartUs: total, MachineIdx: uint32(total)}
-	sp := wire.Span{StartUs: total, EndUs: total}
-	var h wire.Holder
-	h.Pin.OperatorIdx = uint32(total)
-	p1, p2 := h.Pins()
-	pr := wire.Pair{MachineIdx: 1, WorkTypeIdx: 2}
-	wd := wire.Window{MachineIdx: 1, StartUs: 2, EndUs: 3}
-	sum := s.StartUs + int64(s.MachineIdx) + sp.EndUs - sp.StartUs + int64(h.Pin.OperatorIdx+p1.OperatorIdx+p2.OperatorIdx)
+	s := wire.TaskInputRow{HasMachine: true, MachineIdx: uint32(total), StartUs: total, EndUs: total}
+	sp := wire.WindowInputRow{StartUs: total, EndExclUs: total}
+	u := wire.SolveUnprovenRow{IsOperator: true, ResourceIdx: 1}
+	pr := wire.RcMachineTypeInputRow{MachineIdx: 1, WorkTypeIdx: 2}
+	wd := wire.EvalDowntimeQueryRow{MachineIdx: 1, StartUs: 2, EndUs: 3}
+	var sum int64
+	if s.HasMachine && u.IsOperator {
+		sum++
+	}
+	sum += s.StartUs + s.EndUs + int64(s.MachineIdx+u.ResourceIdx) + sp.EndExclUs - sp.StartUs
 	sum += int64(pr.MachineIdx+pr.WorkTypeIdx+wd.MachineIdx) + wd.StartUs + wd.EndUs
-	if !ok || eval.Run(s, sp, h, uint32(total)) < sum {
+	if !ok || eval.Run(s, sp, uint32(total)) < sum {
 		os.Exit(1)
 	}
 }
 `,
 }
 
-// wireResourcePatch：未登记 wireResources 的 internal/eval 经指针、嵌入提升、写入、带键与按位置的复合字面量碰 wire 资源字段
-// 都报；本包同名字段与 wire 非资源字段放行；登记了的 internal/project 与非 internal 的 cmd/aps-solver 不受约束。
+// wireResourcePatch：未登记 wireResources 的 internal/eval 经指针、嵌入提升、写入、带键与按位置的复合字面量碰真实协议的
+// 受控资源字段都报；明确放行字段（OccSubjectInputRow.SourceIdx、PfScanConflictRow.ResourceIdx、PreflightRequest.EvaluateCapacity、
+// EvalRequest.OccResourceUnknown、SolveOpRow.WorkTypeIdx）与本包同名字段放行；登记了的 internal/project 与 cmd/aps-solver 不受约束。
 var wireResourcePatch = map[string]string{
 	"internal/wire/slot.go": `package wire
 
-type Slot struct {
+type GanttSegmentInputRow struct {
 	StartUs     int64
+	EndUs       int64
+	HasMachine  bool
 	MachineIdx  uint32
 	HasOperator bool
+	OperatorIdx uint32
 }
 
-type Frame struct {
-	QualQueries      []Slot
-	Downtimes        []Slot
-	RcAuthorizations []Slot
-	SkillsDeclared   bool
-	Slots            []Slot
+type OccSubjectInputRow struct {
+	SourceIdx   uint32
+	IsOperator  bool
+	ResourceIdx uint32
+}
+
+type CalOperatorRow struct {
+	State uint8
+}
+
+type RcOperatorInputRow struct {
+	SkillsDeclared bool
+}
+
+type PfScanConflictRow struct {
+	ResourceIdx uint32
+}
+
+type PreflightRequest struct {
+	EvaluateCapacity bool
+}
+
+type SolveOpRow struct {
+	WorkTypeIdx uint32
+}
+
+type EvalRequest struct {
+	OccResourceUnknown bool
+	QualQueries        []GanttSegmentInputRow
+	Downtimes          []GanttSegmentInputRow
+}
+
+type ProjectRequest struct {
+	RcAuthorizations []GanttSegmentInputRow
+	GanttSegments    []GanttSegmentInputRow
 }
 `,
 	"internal/eval/eval.go": `package eval
@@ -1154,26 +1218,43 @@ type local struct {
 }
 
 type wrapped struct {
-	wire.Slot
+	wire.GanttSegmentInputRow
 }
 
-// Run 汇总帧里的槽位。
-func Run(f *wire.Frame, n int64) int64 {
-	total := n + int64(len(f.QualQueries)) // want T1
-	total += int64(len(f.Downtimes)) // want T1
-	total += int64(len(f.RcAuthorizations)) // want T1
-	if f.SkillsDeclared { // want T1
+// Run 汇总受控字段与放行字段。
+func Run(
+	e *wire.EvalRequest,
+	p *wire.ProjectRequest,
+	op wire.RcOperatorInputRow,
+	sub wire.OccSubjectInputRow,
+	cal wire.CalOperatorRow,
+	conf wire.PfScanConflictRow,
+	pf wire.PreflightRequest,
+	sop wire.SolveOpRow,
+	n int64,
+) int64 {
+	total := n + int64(len(e.QualQueries)) // want T1
+	total += int64(len(e.Downtimes)) // want T1
+	total += int64(len(p.RcAuthorizations)) // want T1
+	if op.SkillsDeclared { // want T1
 		total++
 	}
-	for i := range f.Slots {
-		s := &f.Slots[i]
-		total += s.StartUs + int64(s.MachineIdx) // want T1
+	total += int64(sub.ResourceIdx) // want T1
+	total += int64(cal.State) // want T1
+	// 放行字段：SourceIdx、响应冲突 ResourceIdx、控制开关与普通工序 WorkTypeIdx。
+	total += int64(sub.SourceIdx + conf.ResourceIdx + sop.WorkTypeIdx)
+	if pf.EvaluateCapacity || e.OccResourceUnknown {
+		total++
+	}
+	for i := range p.GanttSegments {
+		s := &p.GanttSegments[i]
+		total += s.StartUs + s.EndUs + int64(s.MachineIdx) // want T1
 		s.HasOperator = total > 0 // want T1
 	}
-	w := wrapped{Slot: f.Slots[0]}
+	w := wrapped{GanttSegmentInputRow: p.GanttSegments[0]}
 	l := local{MachineIdx: uint32(total)}
-	keyed := wire.Slot{StartUs: total, MachineIdx: l.MachineIdx} // want T1
-	positional := wire.Slot{total, l.MachineIdx, false} // want T1
+	keyed := wire.GanttSegmentInputRow{StartUs: total, MachineIdx: l.MachineIdx} // want T1
+	positional := wire.GanttSegmentInputRow{total, total, false, l.MachineIdx, false, 0} // want T1
 	return total + int64(w.MachineIdx) + keyed.StartUs + positional.StartUs // want T1
 }
 `,
@@ -1181,15 +1262,15 @@ func Run(f *wire.Frame, n int64) int64 {
 
 import "aps/solver_go/internal/wire"
 
-// Machines 累计配了人员的槽位机台号。
-func Machines(f wire.Frame) int64 {
+// Machines 累计配了人员的甘特段机台号。
+func Machines(e wire.EvalRequest, p wire.ProjectRequest) int64 {
 	var n int64
-	for _, s := range f.Slots {
-		if s.HasOperator {
-			n += int64(s.MachineIdx)
+	for _, s := range p.GanttSegments {
+		if s.HasMachine && s.HasOperator {
+			n += int64(s.MachineIdx + s.OperatorIdx)
 		}
 	}
-	return n + int64(len(f.QualQueries))
+	return n + int64(len(e.QualQueries))
 }
 `,
 	"cmd/aps-solver/main.go": `package main
@@ -1209,8 +1290,15 @@ func main() {
 		os.Exit(71)
 	}
 	total, ok := project.Total(wire.Decode(b))
-	f := wire.Frame{Slots: []wire.Slot{{MachineIdx: uint32(total), StartUs: total}}}
-	if !ok || eval.Run(&f, total)+project.Machines(f) < int64(f.Slots[0].MachineIdx) {
+	e := wire.EvalRequest{}
+	p := wire.ProjectRequest{GanttSegments: []wire.GanttSegmentInputRow{{HasMachine: true, MachineIdx: uint32(total), StartUs: total, EndUs: total}}}
+	op := wire.RcOperatorInputRow{}
+	sub := wire.OccSubjectInputRow{SourceIdx: 1, IsOperator: true, ResourceIdx: 2}
+	cal := wire.CalOperatorRow{State: 1}
+	conf := wire.PfScanConflictRow{ResourceIdx: 3}
+	pf := wire.PreflightRequest{EvaluateCapacity: true}
+	sop := wire.SolveOpRow{WorkTypeIdx: 4}
+	if !ok || eval.Run(&e, &p, op, sub, cal, conf, pf, sop, total)+project.Machines(e, p) < int64(p.GanttSegments[0].MachineIdx) || !sub.IsOperator {
 		os.Exit(1)
 	}
 }
@@ -1347,41 +1435,50 @@ func main() {
 `,
 }
 
-// genericWireFlowPatch：scan[T] 转调 wrap(s)、约束核心类型 ~[]struct{ MachineIdx uint32 } 的下标读写与 ~*struct{...} 的解引用，
-// 在 wire 匿名 struct 实例下还原成 wire 资源字段报 T1；keep 在 wire 实例下把它转成本包匿名 struct 报 T1。calls 按给定先后把同布局的
-// 本包与 wire 匿名 struct 传给同一个泛型函数：调用处的形参按各自实参还原，不串线误报。
+// genericWireFlowPatch：scan[T] 转调 wrap(s)、约束核心类型 ~[]wire.SolveUnprovenRow 的下标读写与 ~*wire.SolveUnprovenRow 的解引用，
+// 在 wire 实例下还原成 wire 资源字段报 T1；keep 在 wire 实例下把它转成本包匿名 struct 报 T1。calls 按给定先后把同布局的
+// 本包匿名 struct 与 wire.SolveUnprovenRow 传给同一个泛型函数：调用处的形参按各自实参还原，不串线误报。
 func genericWireFlowPatch(calls string) map[string]string {
 	return map[string]string{
 		"internal/wire/lane.go": `package wire
 
-type Lanes struct {
-	Rows []struct{ MachineIdx uint32 }
-	Row  struct{ MachineIdx uint32 }
+type SolveUnprovenRow struct {
+	IsOperator  bool
+	ResourceIdx uint32
 }
 `,
 		"internal/eval/eval.go": `package eval
 
 import "aps/solver_go/internal/wire"
 
-func wrap[S ~[]struct{ MachineIdx uint32 }](s S) int64 {
-	return int64(s[0].MachineIdx) // want T1
+func wrap[S ~[]wire.SolveUnprovenRow](s S) int64 {
+	return int64(s[0].ResourceIdx) // want T1
 }
 
-func scan[T ~[]struct{ MachineIdx uint32 }](s T) int64 {
+func scan[T ~[]wire.SolveUnprovenRow](s T) int64 {
 	return wrap(s)
 }
 
-func write[S ~[]struct{ MachineIdx uint32 }](s S) {
-	s[0].MachineIdx = 1 // want T1
+func write[S ~[]wire.SolveUnprovenRow](s S) {
+	s[0].ResourceIdx = 1 // want T1
 }
 
-func deref[P ~*struct{ MachineIdx uint32 }](p P) int64 {
-	return int64((*p).MachineIdx) // want T1
+func deref[P ~*wire.SolveUnprovenRow](p P) int64 {
+	return int64((*p).ResourceIdx) // want T1
 }
 
-func keep[T ~struct{ MachineIdx uint32 }](v T) int64 {
-	x := struct{ MachineIdx uint32 }(v) // want T1
-	return int64(x.MachineIdx)
+func keep[T ~struct {
+	IsOperator  bool
+	ResourceIdx uint32
+}](v T) int64 {
+	x := struct {
+		IsOperator  bool
+		ResourceIdx uint32
+	}(v) // want T1
+	if x.IsOperator {
+		return int64(x.ResourceIdx) + 1
+	}
+	return int64(x.ResourceIdx)
 }
 
 func pass[T any](v T) int64 {
@@ -1391,15 +1488,21 @@ func pass[T any](v T) int64 {
 }
 
 // Run 汇总。
-func Run(l wire.Lanes) int64 {
-	var local struct{ MachineIdx uint32 }
-	local.MachineIdx = uint32(scan(l.Rows) + deref(&l.Rows[0]))
-	write(l.Rows)
+func Run(rows []wire.SolveUnprovenRow, row wire.SolveUnprovenRow) int64 {
+	var local struct {
+		IsOperator  bool
+		ResourceIdx uint32
+	}
+	local.ResourceIdx = uint32(scan(rows) + deref(&rows[0]))
+	write(rows)
 	n := ` + calls + `
-	return n + int64(local.MachineIdx)
+	if local.IsOperator {
+		n++
+	}
+	return n + int64(local.ResourceIdx)
 }
 `,
-		"cmd/aps-solver/main.go": mainCalling("eval.Run(wire.Lanes{})"),
+		"cmd/aps-solver/main.go": mainCalling("eval.Run([]wire.SolveUnprovenRow{{IsOperator: true, ResourceIdx: 1}}, wire.SolveUnprovenRow{IsOperator: true, ResourceIdx: 1})"),
 	}
 }
 
@@ -1579,6 +1682,7 @@ func TestEnumAndWireFieldReportsNameWhatToFix(t *testing.T) {
 	}{
 		{enumSwitchPatch, "T5", []string{
 			"对具名整数枚举 project.phase 的 switch 没有覆盖常量 project.phaseHalt、project.phaseRun、project.phaseStop",
+			"对具名整数枚举 project.phase 的 switch 没有覆盖常量 project.phaseRun",
 			"对具名整数枚举 wire.Mode 的 switch 没有覆盖常量 wire.ModeB",
 			"对具名整数枚举 wire.Mode 的 switch 用非常量表达式作 case",
 		}},
@@ -1593,38 +1697,35 @@ func TestEnumAndWireFieldReportsNameWhatToFix(t *testing.T) {
 			"internal/eval 直接读写 wire 资源字段 Downtimes",
 			"internal/eval 直接读写 wire 资源字段 RcAuthorizations",
 			"internal/eval 直接读写 wire 资源字段 SkillsDeclared",
+			"internal/eval 直接读写 wire 资源字段 ResourceIdx",
+			"internal/eval 直接读写 wire 资源字段 State",
+			"internal/eval 直接读写 wire 资源字段 HasMachine",
 			"internal/eval 直接读写 wire 资源字段 MachineIdx",
 			"internal/eval 直接读写 wire 资源字段 HasOperator",
+			"internal/eval 直接读写 wire 资源字段 OperatorIdx",
 		}},
 		{wireConversionPatch, "T1", []string{
-			"internal/eval 把 wire.Slot 转换为 eval.mirror，让 wire 资源字段 MachineIdx 与非 wire 结构体字段互相承接",
-			"internal/eval 把 eval.mirror 转换为 wire.Slot，让 wire 资源字段 MachineIdx 与非 wire 结构体字段互相承接",
-			"internal/eval 把 *wire.Slot 转换为 *eval.mirror，让 wire 资源字段 MachineIdx 与非 wire 结构体字段互相承接",
-			"internal/eval 把 wire.Slot 转换为 struct{StartUs int64; MachineIdx uint32}，让 wire 资源字段 MachineIdx 与非 wire 结构体字段互相承接",
-			"internal/eval 把 wire.Frame 转换为 eval.frame，让 wire 资源字段 OperatorIdx、MachineIdx 与非 wire 结构体字段互相承接",
-			"internal/eval 把 []struct{OperatorIdx uint32} 转换为 [1]struct{OperatorIdx uint32}，让 wire 资源字段 OperatorIdx 与非 wire 结构体字段互相承接",
-			"internal/eval 把 []struct{OperatorIdx uint32} 转换为 *[1]struct{OperatorIdx uint32}，让 wire 资源字段 OperatorIdx 与非 wire 结构体字段互相承接",
-			"internal/eval 把 map[int64]struct{OperatorIdx uint32} 转换为 map[int64]struct{OperatorIdx uint32}，让 wire 资源字段 OperatorIdx 与非 wire 结构体字段互相承接",
-			"internal/eval 把 chan struct{MachineIdx uint32} 转换为 chan struct{MachineIdx uint32}，让 wire 资源字段 MachineIdx 与非 wire 结构体字段互相承接",
-			"internal/eval 把 func(f wire.Frame) struct{OperatorIdx uint32} 转换为 func(wire.Frame) struct{OperatorIdx uint32}，让 wire 资源字段 OperatorIdx 与非 wire 结构体字段互相承接",
+			"internal/eval 把 wire.TaskInputRow 转换为 eval.mirrorTask，让 wire 资源字段 HasMachine、MachineIdx 与非 wire 结构体字段互相承接",
+			"internal/eval 把 eval.mirrorTask 转换为 wire.TaskInputRow，让 wire 资源字段 HasMachine、MachineIdx 与非 wire 结构体字段互相承接",
+			"internal/eval 把 *wire.TaskInputRow 转换为 *eval.mirrorTask，让 wire 资源字段 HasMachine、MachineIdx 与非 wire 结构体字段互相承接",
+			"internal/eval 把 wire.TaskInputRow 转换为 struct{HasMachine bool; MachineIdx uint32; StartUs int64; EndUs int64}，让 wire 资源字段 HasMachine、MachineIdx 与非 wire 结构体字段互相承接",
+			"internal/eval 把 wire.ProjectRequest 转换为 eval.mirrorProject，让 wire 资源字段 Downtimes 与非 wire 结构体字段互相承接",
+			"internal/eval 把 wire.SolveUnprovenRow 转换为 eval.localUnproven，让 wire 资源字段 IsOperator、ResourceIdx 与非 wire 结构体字段互相承接",
+			"internal/eval 把 *wire.SolveUnprovenRow 转换为 *eval.localUnproven，让 wire 资源字段 IsOperator、ResourceIdx 与非 wire 结构体字段互相承接",
 		}},
 		{wireGenericPatch, "T1", []string{
-			// a, b, c = parts(s)：第 1、3 个结果合并成一条，第 2 个结果单独成条，OperatorIdx 不串到 wire.Slot 名下。
-			"internal/eval 把 wire.Slot 转换为 struct{StartUs int64; MachineIdx uint32}，让 wire 资源字段 MachineIdx 与非 wire 结构体字段互相承接",
-			"internal/eval 把 wire.Holder 转换为 struct{Pin struct{OperatorIdx uint32}}，让 wire 资源字段 OperatorIdx 与非 wire 结构体字段互相承接",
-			"internal/eval 把 T 转换为 eval.mirror，让 wire 资源字段 MachineIdx 与非 wire 结构体字段互相承接",
-			"internal/eval 把 eval.mirror 转换为 T，让 wire 资源字段 MachineIdx 与非 wire 结构体字段互相承接",
-			"internal/eval 把 T 转换为 wire.Slot，让 wire 资源字段 MachineIdx 与非 wire 结构体字段互相承接",
-			"internal/eval 把 P 转换为 *eval.mirror，让 wire 资源字段 MachineIdx 与非 wire 结构体字段互相承接",
-			"internal/eval 把 T 转换为 struct{StartUs int64; MachineIdx uint32}，让 wire 资源字段 MachineIdx 与非 wire 结构体字段互相承接",
-			"internal/eval 把 struct{OperatorIdx uint32} 转换为 struct{OperatorIdx uint32}，让 wire 资源字段 OperatorIdx 与非 wire 结构体字段互相承接",
-			"internal/eval 把 struct{OperatorIdx uint32} 转换为 eval.pin，让 wire 资源字段 OperatorIdx 与非 wire 结构体字段互相承接",
-			"internal/eval 把 U 转换为 eval.mirror，让 wire 资源字段 MachineIdx 与非 wire 结构体字段互相承接",
-			"internal/eval 把 T 转换为 eval.pair[I]，让 wire 资源字段 MachineIdx 与非 wire 结构体字段互相承接",
-			"internal/eval 把 E 转换为 eval.pin，让 wire 资源字段 OperatorIdx 与非 wire 结构体字段互相承接",
+			// a, b, c = parts(s)：第 1、3 个结果合并成一条，第 2 个结果单独成条，ResourceIdx 不串到 wire.TaskInputRow 名下。
+			"internal/eval 把 wire.TaskInputRow 转换为 struct{HasMachine bool; MachineIdx uint32; StartUs int64; EndUs int64}，让 wire 资源字段 HasMachine、MachineIdx 与非 wire 结构体字段互相承接",
+			"internal/eval 把 wire.SolveUnprovenRow 转换为 struct{IsOperator bool; ResourceIdx uint32}，让 wire 资源字段 IsOperator、ResourceIdx 与非 wire 结构体字段互相承接",
+			"internal/eval 把 T 转换为 eval.mirrorTask，让 wire 资源字段 HasMachine、MachineIdx 与非 wire 结构体字段互相承接",
+			"internal/eval 把 eval.mirrorTask 转换为 T，让 wire 资源字段 HasMachine、MachineIdx 与非 wire 结构体字段互相承接",
+			"internal/eval 把 T 转换为 wire.TaskInputRow，让 wire 资源字段 HasMachine、MachineIdx 与非 wire 结构体字段互相承接",
+			"internal/eval 把 P 转换为 *eval.mirrorTask，让 wire 资源字段 HasMachine、MachineIdx 与非 wire 结构体字段互相承接",
+			"internal/eval 把 T 转换为 struct{HasMachine bool; MachineIdx uint32; StartUs int64; EndUs int64}，让 wire 资源字段 HasMachine、MachineIdx 与非 wire 结构体字段互相承接",
+			"internal/eval 把 U 转换为 eval.mirrorTask，让 wire 资源字段 HasMachine、MachineIdx 与非 wire 结构体字段互相承接",
+			"internal/eval 把 T 转换为 eval.pair[I]，让 wire 资源字段 MachineIdx、WorkTypeIdx 与非 wire 结构体字段互相承接",
+			"internal/eval 直接读写 wire 资源字段 HasMachine",
 			"internal/eval 直接读写 wire 资源字段 MachineIdx",
-			"internal/eval 的泛型声明 viaAbstract 用类型参数约束包裹 wire 资源字段形状，模块里却没有任何类型实参能通过它的约束校验，无法静态判定它会不会承接 wire 资源字段",
-			"internal/eval 的泛型声明 stash 用类型参数约束包裹 wire 资源字段形状，模块里却没有任何类型实参能通过它的约束校验，无法静态判定它会不会承接 wire 资源字段",
 		}},
 	} {
 		ds, _ := staticDiags(t, writeModule(t, cleanFixture, tc.patch))
@@ -1801,10 +1902,10 @@ var canaryRequired = []struct {
 	{"T4", "internal/wire", false, declaresReturnedField("Read")},
 	{"T5", "internal/gatecheckcanary", true, switchesOn("wire.GatecheckCanaryKind")},
 	{"T5", "internal/gatecheckcanary", false, switchesOn("wire.GatecheckCanaryKind")},
-	{"T1", "internal/gatecheckcanary", true, selectsWireField("MachineIdx")},
-	{"T1", "internal/gatecheckcanary", false, selectsWireField("StartUs")},
-	{"T1", "internal/gatecheckcanary", true, converts("wire.GatecheckCanaryResource", "gatecheckcanary.mirrorResource")},
-	{"T1", "internal/gatecheckcanary", false, converts("wire.GatecheckCanarySpan", "gatecheckcanary.mirrorSpan")},
+	{"T1", "internal/gatecheckcanary", true, selectsWireField("ResourceIdx")},
+	{"T1", "internal/gatecheckcanary", false, selectsWireField("SourceIdx")},
+	{"T1", "internal/gatecheckcanary", true, converts("wire.OccSubjectInputRow", "gatecheckcanary.mirrorSubject")},
+	{"T1", "internal/gatecheckcanary", false, converts("wire.WindowInputRow", "gatecheckcanary.mirrorWindow")},
 	{"T5", "internal/gatecheckcanary", true, switchesOn("gatecheckcanary.phase")},
 }
 
@@ -1897,18 +1998,18 @@ func anchoredAt(fset *token.FileSet, p *pkg, f *ast.File, line int, anchor canar
 }
 
 func TestCanaryPassesOnCleanFixture(t *testing.T) {
-	ds, err := runCanary(writeModule(t, cleanFixture, nil), goBinary(t), "go1.27")
+	ds, err := runCanaryFiles(canaryFiles, goBinary(t), "go1.27")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(ds) != 0 {
-		t.Fatalf("金丝雀在干净夹具上应全部符合期望：\n%v", ds)
+		t.Fatalf("最小金丝雀应全部符合期望：\n%v", ds)
 	}
 	injected := map[string]string{}
 	for _, f := range canaryFiles {
 		injected[f.dir+"/"+canaryFileName] = f.source
 	}
-	prog, err := loadProgram(writeModule(t, cleanFixture, injected), goBinary(t), "go1.27", hostTarget)
+	prog, err := loadProgram(writeModule(t, nil, injected), goBinary(t), "go1.27", hostTarget)
 	if err != nil {
 		t.Fatal(err)
 	}

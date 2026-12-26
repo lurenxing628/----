@@ -1,12 +1,11 @@
 """Archived history and complete native downloads through one read contract."""
 
-from io import BytesIO
+from contextlib import suppress
 
 from flask import g, send_file
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_decision_history import QUERY_FIELDS
-from core.services.workbench.decision_file_export import write_decision_xlsx
 from web.api_responses import query_success
 
 from .api_responses import api_endpoint
@@ -59,22 +58,23 @@ def decision_history_export():
             export_format=fmt,
             bind_snapshot=snapshot_binder(token),
         )
-    download = (
-        write_decision_xlsx(write_history_export, data, snapshot, section)
-        if fmt == "xlsx"
-        else write_history_export(data, snapshot, fmt, section)
-    )
-    response = send_file(
-        BytesIO(download.content),
-        mimetype=download.mime_type,
-        as_attachment=True,
-        download_name=download.filename,
-        max_age=0,
-    )
-    response.headers["X-Workbench-Snapshot-Ref"] = snapshot["snapshot_ref"]
-    response.headers["X-Workbench-Export-Version"] = str(HISTORY_EXPORT_VERSION)
-    response.headers["X-Workbench-Row-Count"] = str(download.row_count)
-    return response
+    download = write_history_export(data, snapshot, fmt, section)
+    try:
+        response = send_file(
+            download.stream,
+            mimetype=download.mime_type,
+            as_attachment=True,
+            download_name=download.filename,
+            max_age=0,
+        )
+        response.headers["X-Workbench-Snapshot-Ref"] = snapshot["snapshot_ref"]
+        response.headers["X-Workbench-Export-Version"] = str(HISTORY_EXPORT_VERSION)
+        response.headers["X-Workbench-Row-Count"] = str(download.row_count)
+        return response
+    except BaseException:
+        with suppress(OSError):
+            download.stream.close()
+        raise
 
 
 def register_decision_history_routes(bp):

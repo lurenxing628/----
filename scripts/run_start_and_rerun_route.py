@@ -9,7 +9,6 @@ import sys
 import time
 import urllib.error
 import urllib.parse
-import uuid
 import webbrowser
 from contextlib import closing
 from datetime import date, timedelta
@@ -46,17 +45,16 @@ from web.bootstrap.launcher_endpoint_result import (  # noqa: E402
 )
 from web.bootstrap.launcher_health import probe_runtime_health_result  # noqa: E402
 from web.bootstrap.launcher_lock_result import LOCK_STATUS_MISSING, read_runtime_lock_result_from_path  # noqa: E402
-from web.bootstrap.launcher_network import urlopen_local  # noqa: E402
 from web.bootstrap.launcher_paths import resolve_runtime_state_paths, runtime_lock_path  # noqa: E402
 from web.bootstrap.launcher_runtime_lock import is_runtime_lock_active, runtime_lock_mutation_guard  # noqa: E402
-from web.bootstrap.sample_http import BASE, SampleClient, SampleProgress  # noqa: E402
-from web.bootstrap.sample_injection import SampleInjector  # noqa: E402
+from web.local_http import urlopen_local  # noqa: E402
+from web.sample_suite.sample_http import BASE, SampleClient, SampleProgress  # noqa: E402
+from web.sample_suite.sample_injection import SampleInjector  # noqa: E402
 
 _SYSTEM_METADATA_TABLES = frozenset(
     {
         "sqlite_sequence",
         "SchemaVersion",
-        "ScheduleConfig",
         "OperationLogs",
         "SystemJobState",
         "WorkbenchSourceRevisions",
@@ -483,7 +481,7 @@ def _seed_and_schedule(base_url: str, wait_seconds: int) -> Dict[str, Any]:
         {
             "input_ref": preflight["input_ref"],
             "write_token": preview["write_context"]["write_token"],
-            "request_key": "route-demo-" + uuid.uuid4().hex,
+            "request_key": client.request_key(),
         },
         status=202,
     )
@@ -560,12 +558,7 @@ def _read_existing_plan(base_url: str, expected_version: Optional[int] = None) -
         or (len(tasks) != task_count if tasks_complete else not (0 < len(tasks) < task_count))
     ):
         raise RuntimeError("工作台甘特接口返回的任务列表与计划任务总数不一致。")
-    navigation = {"version": 1, "view": "gantt", "context": {"plan_ref": plan_ref}}
-    url = (
-        base_url
-        + "/workbench?"
-        + urllib.parse.urlencode({"view": "gantt", "nav": json.dumps(navigation, separators=(",", ":"))})
-    )
+    url = base_url + "/workbench?" + urllib.parse.urlencode({"view": "gantt", "plan_ref": plan_ref})
     return {"version": version, "plan_ref": plan_ref, "task_count": task_count, "url": url}
 
 

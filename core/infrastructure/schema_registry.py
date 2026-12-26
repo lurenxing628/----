@@ -12,7 +12,6 @@ from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 from .batch_external_context_schema import objects as batch_external_context_objects
 from .calendar_periods_schema import objects as calendar_periods_objects
 from .core_schema import core_objects
-from .efficiency_indexes_schema import objects as efficiency_index_objects
 from .machine_capabilities_schema import objects as machine_capabilities_objects
 from .material_stages_schema import objects as material_stages_objects
 from .schedule_version_archive_schema import schedule_version_archive_objects
@@ -111,7 +110,6 @@ _MODULES: Tuple[SchemaModule, ...] = (
     _ddl_module(material_stages_objects, "missing_material_stages:", "invalid_material_stages:"),
     SchemaModule(source_revisions_objects, source_revisions_contract_issues, source_revisions_initialization_sql),
     _ddl_module(single_pass_index_objects, "bad_index: ", "bad_index: "),
-    _ddl_module(efficiency_index_objects, "bad_index: ", "bad_index: "),
 )
 
 DDL_SOURCES: Tuple[Callable[[], Dict[str, str]], ...] = tuple(module.objects for module in _MODULES)

@@ -14,7 +14,6 @@ def _source_diagnostics(facts, rows, op_types):
         facts["ExternalGroups"],
         facts["Suppliers"],
         facts["WorkbenchSupplierOpTypes"],
-        facts["WorkbenchSupplierProfiles"],
     )
     for row in rows:
         kind = None if row["op_type_id"] is None else op_types[row["op_type_id"]]

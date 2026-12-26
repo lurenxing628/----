@@ -67,7 +67,7 @@ def test_exit_backup_persists_valid_db_and_skips_when_disabled_or_in_maintenance
     hold_started, hold_release = threading.Event(), threading.Event()
 
     def _hold() -> None:
-        with maintenance_window(db_path, logger=logging.getLogger(__name__), action="test_exit_guard"):
+        with maintenance_window(db_path):
             hold_started.set()
             assert hold_release.wait(5)
 
@@ -91,10 +91,8 @@ def test_exit_backup_persists_valid_db_and_skips_when_disabled_or_in_maintenance
     assert _list_exit_backups(backup_dir) == created
 
 
-@pytest.mark.parametrize("bad_value", [b"yes", "yse"])
-def test_corrupt_backup_config_never_overwrites_or_prunes_existing_backups(
-    db_path, tmp_path, caplog, bad_value
-) -> None:
+def test_corrupt_backup_config_never_overwrites_or_prunes_existing_backups(db_path, tmp_path, caplog) -> None:
+    bad_value = "yse"
     backup_dir = tmp_path / "backups"
     backup_dir.mkdir()
     existing_files = []
@@ -134,19 +132,89 @@ def test_corrupt_backup_config_never_overwrites_or_prunes_existing_backups(
     assert "reason=auto_backup_failed_this_round" in caplog.text
 
 
-def test_unreadable_maintenance_lock_fails_closed_without_deleting_lock(tmp_path, monkeypatch) -> None:
-    db_file = tmp_path / "aps.db"
-    lock_path = tmp_path / "aps.db.maintenance.lock"
-    lock_path.write_text(f"pid={os.getpid()} action=backup ts=2026-10-01T00:00:00", encoding="utf-8")
-    monkeypatch.setattr(
-        maintenance_lock,
-        "read_fixed_bytes",
-        lambda _p: (_ for _ in ()).throw(PermissionError("denied")),
-    )
-    with pytest.raises(maintenance_lock.MaintenanceWindowError) as exc:
-        maintenance_lock.is_maintenance_window_active(str(db_file), logger=logging.getLogger(__name__))
-    assert exc.value.code == "lock_state_unavailable"
-    assert lock_path.exists()
+def test_in_process_maintenance_lock_reentrant_nonblocking_read_and_exit_notify(tmp_path) -> None:
+    db_file = str(tmp_path / "aps.db")
+    # 残留磁盘 .maintenance.lock 文件不再导致重启 503。
+    leftover = tmp_path / "aps.db.maintenance.lock"
+    leftover.write_text(f"pid={os.getpid()} action=backup ts=2026-10-01T00:00:00", encoding="utf-8")
+    assert maintenance_lock.has_active_maintenance_lock(db_file) is False
+    assert maintenance_lock.has_active_maintenance_mutex(db_file) is False
+
+    notified = []
+    unregister = maintenance_lock.register_maintenance_exit_listener(db_file, lambda: notified.append("exit"))
+    entered, release = threading.Event(), threading.Event()
+    other_results = {}
+
+    def _holder() -> None:
+        with maintenance_lock.maintenance_window(db_file):
+            # 同线程同库合法重入（恢复保护副本调用 BackupManager.backup）
+            with maintenance_lock.maintenance_window(db_file):
+                assert maintenance_lock.has_active_maintenance_lock(db_file) is True
+                assert maintenance_lock.has_active_maintenance_mutex(db_file) is True
+                entered.set()
+                assert release.wait(5)
+            # 内层退出尚未释放外层维护窗，不提前发退出通知
+            assert notified == []
+
+    holder = threading.Thread(target=_holder, daemon=True)
+    holder.start()
+    try:
+        assert entered.wait(3)
+        # 维护执行期间，异线程状态读取绝不阻塞，且异线程尝试抢占/预留立拒。
+        assert maintenance_lock.has_active_maintenance_lock(db_file) is True
+        assert maintenance_lock.has_active_maintenance_mutex(db_file) is True
+        with maintenance_lock.reserve_maintenance_mutex(db_file) as reserved:
+            other_results["reserved"] = reserved
+        with pytest.raises(maintenance_lock.MaintenanceWindowError) as exc:
+            with maintenance_lock.maintenance_window(db_file):
+                pass
+        other_results["code"] = exc.value.code
+    finally:
+        release.set()
+        holder.join(timeout=3)
+
+    assert other_results == {"reserved": False, "code": "busy"}
+    assert notified == ["exit"]
+    assert maintenance_lock.has_active_maintenance_lock(db_file) is False
+    assert maintenance_lock.has_active_maintenance_mutex(db_file) is False
+
+    # 外层预留 + 内层维护窗（如设置保存）：内层维护窗退出绝不提前通知，仅最外层预留释放时通知一次。
+    notified.clear()
+    inner_exited, release_outer = threading.Event(), threading.Event()
+
+    def _nested_reserve_holder() -> None:
+        with maintenance_lock.reserve_maintenance_mutex(db_file) as reserved:
+            assert reserved is True
+            assert maintenance_lock.has_active_maintenance_lock(db_file) is False
+            assert maintenance_lock.has_active_maintenance_mutex(db_file) is True
+            with maintenance_lock.maintenance_window(db_file):
+                assert maintenance_lock.has_active_maintenance_lock(db_file) is True
+                assert maintenance_lock.has_active_maintenance_mutex(db_file) is True
+            # 内层维护窗已退但外层预留仍持有：HTTP 门禁放行、互斥仍占、零提前通知。
+            assert maintenance_lock.has_active_maintenance_lock(db_file) is False
+            assert maintenance_lock.has_active_maintenance_mutex(db_file) is True
+            assert notified == []
+            inner_exited.set()
+            assert release_outer.wait(5)
+
+    nested_holder = threading.Thread(target=_nested_reserve_holder, daemon=True)
+    nested_holder.start()
+    try:
+        assert inner_exited.wait(3)
+        assert maintenance_lock.has_active_maintenance_lock(db_file) is False
+        assert maintenance_lock.has_active_maintenance_mutex(db_file) is True
+        assert notified == []
+        with maintenance_lock.reserve_maintenance_mutex(db_file) as other_reserved:
+            assert other_reserved is False
+    finally:
+        release_outer.set()
+        nested_holder.join(timeout=3)
+        unregister()
+
+    assert notified == ["exit"]
+    assert maintenance_lock.has_active_maintenance_mutex(db_file) is False
+    with maintenance_lock.reserve_maintenance_mutex(db_file) as acquired_after:
+        assert acquired_after is True
 
 
 def test_backup_and_log_cleanup_retention_policies_and_window_reread(

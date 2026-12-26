@@ -229,13 +229,19 @@ class WorkbenchRunCandidateBaselineQueryService:
             for ref in target_refs
         ]
 
-        def key(row):
-            if scope.sort == "sequence":
-                return operation_sequence_order(row)
-            side = row["candidate"] or row["baseline_segment"]
-            return side is None, side[scope.sort] if side is not None else "", row["operation_ref"]
-
-        rows = sorted(rows, key=key, reverse=scope.order == "desc")
+        desc = scope.order == "desc"
+        if scope.sort == "sequence":
+            rows = sorted(rows, key=operation_sequence_order, reverse=desc)
+        else:
+            timed, untimed = [], []
+            for row in rows:
+                side = row["candidate"] or row["baseline_segment"]
+                if side is None:
+                    untimed.append(row)
+                else:
+                    timed.append((side[scope.sort], row["operation_ref"], row))
+            timed.sort(key=lambda item: (item[0], item[1]), reverse=desc)
+            rows = [item[2] for item in timed] + untimed
         return self._dto(
             source.run,
             saved_candidate_catalog(self.store, source.candidate),

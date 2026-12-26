@@ -35,8 +35,7 @@ def execution_progress_objects() -> Dict[str, str]:
             closed_kind TEXT {nullable_enum_check("closed_kind", EXECUTION_PAUSE_CLOSED_KIND_VALUES)},
             request_key TEXT NOT NULL UNIQUE,
             CHECK((closed_kind IS NULL) = (closed_at IS NULL)),
-            FOREIGN KEY(operation_ref) REFERENCES WorkbenchPlanSourceRefs(ref),
-            FOREIGN KEY(request_key) REFERENCES WorkbenchCommandReceipts(request_key) DEFERRABLE INITIALLY DEFERRED
+            FOREIGN KEY(operation_ref) REFERENCES WorkbenchPlanSourceRefs(ref)
         )""",
         "idx_op_exec_pauses_open": (
             "CREATE UNIQUE INDEX idx_op_exec_pauses_open ON OperationExecutionPauses(operation_ref) "
@@ -58,7 +57,6 @@ def execution_progress_objects() -> Dict[str, str]:
             local_operator TEXT NOT NULL {nonblank_text_check("local_operator")},
             declared_operator TEXT NOT NULL {nonblank_text_check("declared_operator")},
             request_key TEXT NOT NULL UNIQUE,
-            FOREIGN KEY(operation_ref) REFERENCES WorkbenchPlanSourceRefs(ref),
-            FOREIGN KEY(request_key) REFERENCES WorkbenchCommandReceipts(request_key) DEFERRABLE INITIALLY DEFERRED
+            FOREIGN KEY(operation_ref) REFERENCES WorkbenchPlanSourceRefs(ref)
         )""",
     }

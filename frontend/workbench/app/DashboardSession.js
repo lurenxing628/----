@@ -2,7 +2,7 @@ import React from './shared/runtime/react.js';
 import C from './DashboardContract.js';
 import { useIntentKey, isRevokingError, useRefreshLock } from './shared/session/command-session.js';
 import { useBasisLedger } from './shared/session/write-basis.js';
-import { ref48, failure } from './shared/contract/kit.js';
+import { failure } from './shared/contract/kit.js';
 
 // ledger 是值班台条目读取的写入依据登记表：所发写票被明确撤销类拒绝（isRevokingError）就登记这张实际送出的票；
 // 哪次条目读取还能发起新提交由 DashboardWorkspace 的持有者按它判断。
@@ -61,7 +61,9 @@ function useCommand() {
 
   async function replay() {
     if (running.current || refreshLock.isRefreshing() || saved || !intentKey.isUnconfirmed()) return;
-    return dispatch(intentKey.frozen());
+    return intentKey.runReplay(dispatch, (e) => {
+      if (mounted.current) setError(e);
+    });
   }
 
   function finish() {
@@ -92,6 +94,7 @@ function useCommand() {
     ledger,
     unconfirmed,
     isUnconfirmed: intentKey.isUnconfirmed,
+    replayExpired: intentKey.replayExpired,
     frozen: intentKey.frozen,
     runRefresh: refreshLock.runRefresh,
     submit,
@@ -112,7 +115,7 @@ function context(value) {
     historyPage = value.history_page === undefined ? 1 : value.history_page;
   C.check(
     Object.prototype.hasOwnProperty.call(tabs, tab) &&
-      (selected === null || ref48(selected)) &&
+      (selected === null || C.isDashboardItemRef(selected)) &&
       Number.isSafeInteger(historyPage) &&
       historyPage > 0,
   );

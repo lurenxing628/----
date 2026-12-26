@@ -10,9 +10,16 @@ import (
 // 艺图（含待料、跳过的行，可穿过非算法工序）正反各传一遍，交出每行可达异组固定前道的最晚完工与可达异组固定后继的最早首开。两槽传
 // 播用 fixedtopo.go 的 Reachable。
 
-// boundResult 是一张卡的固定端点结论，rows 按工序行。
+// boundResult 是一张卡的固定端点结论，rows 与 seedStarts 均按工序行。
 type boundResult struct {
-	rows []boundRow
+	rows       []boundRow
+	seedStarts []seedEndpoint // 仅固定行（rows[i].seeded）有效：该行的有效首开与依据，与 starts/basis 同源
+}
+
+// seedEndpoint 是一行本卡固定安排的有效首开与依据。
+type seedEndpoint struct {
+	startUs int64
+	basis   wire.FixedBasis
 }
 
 // boundRow 是一行在本卡固定安排下的固定端点。seeded/seedEndUs 是本行是否本卡固定安排及其完工；hasPred/predEndUs 是可达异组固定前
@@ -103,8 +110,12 @@ func (f *Frame) boundWindows(fills []uint32) boundResult {
 	}
 	preds := Reachable(f.topo, f.preds, finishes, LaterFinish)
 	succs := Reachable(f.revTopo, f.succs, starts, boundEarlierSucc)
+	seedStarts := make([]seedEndpoint, n)
 	for i := range rows {
 		g, r := f.Group(i), &rows[i]
+		if r.seeded {
+			seedStarts[i] = seedEndpoint{startUs: starts[i].E.At, basis: basis[i]}
+		}
 		pred, ok := preds[i].Other(g)
 		r.hasPred, r.predEndUs = ok, pred.At
 		r.succ = -1
@@ -112,7 +123,7 @@ func (f *Frame) boundWindows(fills []uint32) boundResult {
 			r.succ, r.succStartUs, r.succBasis = int32(succ.Row), succ.At, basis[succ.Row]
 		}
 	}
-	return boundResult{rows: rows}
+	return boundResult{rows: rows, seedStarts: seedStarts}
 }
 
 // violatesOrder 是一条底盘原安排 [startUs, endUs) 落在工序行 row 上时越过本卡固定端点的前后顺序（A 卡 S4 在准入时建的硬底端点上

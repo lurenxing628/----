@@ -11,7 +11,6 @@ from core.models.enums import (
     SHIFT_CYCLE_DAYS_MAX,
     SHIFT_DAY_OFFSET_MAX,
     SHIFT_PROFILE_STATUS_VALUES,
-    SUPPLIER_INACTIVE_REASON_VALUES,
     business_code_check,
     enum_check,
     flag_check,
@@ -60,10 +59,6 @@ _TABLES = {
         supplier_id TEXT NOT NULL REFERENCES Suppliers(supplier_id) ON DELETE CASCADE,
         op_type_id TEXT NOT NULL REFERENCES OpTypes(op_type_id),
         PRIMARY KEY(supplier_id, op_type_id)
-    )""",
-    "WorkbenchSupplierProfiles": f"""CREATE TABLE WorkbenchSupplierProfiles (
-        supplier_id TEXT PRIMARY KEY NOT NULL REFERENCES Suppliers(supplier_id) ON DELETE CASCADE,
-        inactive_reason TEXT {nullable_enum_check("inactive_reason", SUPPLIER_INACTIVE_REASON_VALUES)}
     )""",
     "WorkbenchOpTypePolicies": f"""CREATE TABLE WorkbenchOpTypePolicies (
         op_type_id TEXT PRIMARY KEY NOT NULL REFERENCES OpTypes(op_type_id) ON DELETE CASCADE,
@@ -121,19 +116,15 @@ def resource_objects() -> Dict[str, str]:
         "WorkbenchShiftPatternDays": (("shift_profile", "profile_id"),),
         "WorkbenchOperatorProfiles": (("operator", "operator_id"),),
         "WorkbenchSupplierOpTypes": (("supplier", "supplier_id"), ("op_type", "op_type_id")),
-        "WorkbenchSupplierProfiles": (("supplier", "supplier_id"),),
         "WorkbenchOpTypePolicies": (("op_type", "op_type_id"),),
         "OperatorSkill": (("operator", "operator_id"), ("op_type", "op_type_id")),
         "OperatorMachine": (("operator", "operator_id"), ("machine", "machine_id")),
     }.items():
         objects.update(_relationship_triggers(table, owners))
     objects.update(_shift_member_triggers())
-    for kind, table, key, profile in (
-        ("operator", "Operators", "operator_id", "WorkbenchOperatorProfiles"),
-        ("supplier", "Suppliers", "supplier_id", "WorkbenchSupplierProfiles"),
-    ):
-        name = "wb_resource_" + kind + "_status_reason"
-        objects[name] = f"""CREATE TRIGGER {name} AFTER UPDATE OF status ON {table} BEGIN
-            UPDATE {profile} SET inactive_reason = NULL WHERE {key} = NEW.{key} AND inactive_reason IS NOT NULL;
+    objects[
+        "wb_resource_operator_status_reason"
+    ] = """CREATE TRIGGER wb_resource_operator_status_reason AFTER UPDATE OF status ON Operators BEGIN
+            UPDATE WorkbenchOperatorProfiles SET inactive_reason = NULL WHERE operator_id = NEW.operator_id AND inactive_reason IS NOT NULL;
         END"""
     return objects

@@ -1,12 +1,12 @@
-import React from './shared/runtime/react.js';
-import C from './resource-contract.js';
 import P from './ProcessContract.js';
-import { useGuardedRun } from './shared/session/preview-session.js';
-import E from './ProcessStageEditor.jsx';
-import { Button, CommandAction, FieldCell, Issues } from './ResourceControls.jsx';
 import ProcessFileButtons from './ProcessControls.jsx';
 import ProcessGroupEditor from './ProcessGroupEditor.jsx';
-import { failure, parseDecimalText, sameNumText, sameRefSet, reconcileNotice } from './shared/contract/kit.js';
+import E from './ProcessStageEditor.jsx';
+import { Button, CommandAction, FieldCell, Issues, useFormErrorReveal, useRevealSignal } from './ResourceControls.jsx';
+import C from './resource-contract.js';
+import { failure, parseDecimalText, reconcileNotice, sameNumText, sameRefSet } from './shared/contract/kit.js';
+import React from './shared/runtime/react.js';
+import { useGuardedRun } from './shared/session/preview-session.js';
 
 const numericText = (value) => (value === null ? '' : String(value));
 // 工时页负责的工序项：三列数值格。
@@ -196,6 +196,10 @@ function ProcessHoursEditor({
   reloadingPart,
 }) {
   const id = React.useId();
+  const sectionRef = React.useRef(null),
+    stageErrorRef = React.useRef(null),
+    locateRef = React.useRef(null),
+    locate = useRevealSignal();
   const model = E.useDraft({
     basis,
     command,
@@ -298,6 +302,16 @@ function ProcessHoursEditor({
     historyRows = paging.rows.filter((row) => row.status !== 'active');
   // 本页检查的错误优先；否则是这道工艺上次提交被拒的错误（工时保存的路径不会和归属、外协段的路径重名）。
   const shownError = model.error || command.error;
+  const errorTarget = E.errorPage(shownError, entity.operations, paging.page.size, cellKeys);
+  const editorActive = isActive && !groupsOpen;
+  useFormErrorReveal({ error: model.error, scopeRef: sectionRef, feedbackRef: stageErrorRef, active: editorActive });
+  useFormErrorReveal({
+    error: command.error,
+    scopeRef: sectionRef,
+    feedbackRef: locateRef,
+    active: editorActive && C.fieldErrors(command.error).length > 0,
+  });
+  useFormErrorReveal({ error: locate.signal, scopeRef: sectionRef, feedbackRef: stageErrorRef, active: editorActive });
   function operation(row) {
     return (
       <>
@@ -334,7 +348,7 @@ function ProcessHoursEditor({
     );
   }
   return (
-    <section data-process-hours-editor>
+    <section data-process-hours-editor ref={sectionRef}>
       <div className="toolbar">
         <E.Search paging={paging} disabled={blocked} />
         <span>共 {active.length} 道有效工序</span>
@@ -484,6 +498,7 @@ function ProcessHoursEditor({
             onTotal={changeGroup}
             title="外协组合并周期"
             error={shownError}
+            active={editorActive}
           />
         )}
       </section>
@@ -525,7 +540,10 @@ function ProcessHoursEditor({
         model={feedbackModel}
         disabled={blocked}
         paging={paging}
-        page={E.errorPage(shownError, entity.operations, paging.page.size, cellKeys)}
+        target={errorTarget}
+        locate={locate}
+        errorRef={stageErrorRef}
+        locateRef={locateRef}
       />
       <div className="pd-foot sticky">
         <span className="muted">保存全部 {active.length} 道有效工序（含其他页及筛选隐藏工序）。</span>

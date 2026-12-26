@@ -218,14 +218,14 @@ class WorkbenchBatchListRepository(BatchFactReads):
             sort_expr = _SORT_EXPRESSIONS[query_filter["sort"]].replace("bd.", "cb.")
             page_rows = self.fetchall(
                 f"{candidate_cte} SELECT cb.batch_ref FROM candidate_batches cb "
-                f"ORDER BY ({sort_expr} IS NULL) {direction}, {sort_expr} {direction}, cb.batch_id ASC LIMIT ? OFFSET ?",
+                f"ORDER BY ({sort_expr} IS NULL) ASC, {sort_expr} {direction}, cb.batch_id ASC LIMIT ? OFFSET ?",
                 tuple(params) + (query_filter["size"], offset),
             )
         else:
             sort_expr = _SORT_EXPRESSIONS[query_filter["sort"]]
             page_rows = self.fetchall(
                 f"{cte_sql} SELECT bd.batch_ref FROM batch_derived bd{derived_where} "
-                f"ORDER BY ({sort_expr} IS NULL) {direction}, {sort_expr} {direction}, bd.batch_id ASC LIMIT ? OFFSET ?",
+                f"ORDER BY ({sort_expr} IS NULL) ASC, {sort_expr} {direction}, bd.batch_id ASC LIMIT ? OFFSET ?",
                 tuple(params) + (query_filter["size"], offset),
             )
         return {**stats, "page_refs": [row["batch_ref"] for row in page_rows]}
@@ -250,7 +250,7 @@ class WorkbenchBatchListRepository(BatchFactReads):
             sort_expr = _SORT_EXPRESSIONS[query_filter["sort"]].replace("bd.", "cb.")
             rows = self.fetchall(
                 f"{candidate_cte} SELECT cb.batch_ref FROM candidate_batches cb "
-                f"ORDER BY ({sort_expr} IS NULL) {direction}, {sort_expr} {direction}, cb.batch_id ASC",
+                f"ORDER BY ({sort_expr} IS NULL) ASC, {sort_expr} {direction}, cb.batch_id ASC",
                 tuple(params),
             )
         else:
@@ -258,7 +258,7 @@ class WorkbenchBatchListRepository(BatchFactReads):
             sort_expr = _SORT_EXPRESSIONS[query_filter["sort"]]
             rows = self.fetchall(
                 f"{cte_sql} SELECT bd.batch_ref FROM batch_derived bd{derived_where} "
-                f"ORDER BY ({sort_expr} IS NULL) {direction}, {sort_expr} {direction}, bd.batch_id ASC",
+                f"ORDER BY ({sort_expr} IS NULL) ASC, {sort_expr} {direction}, bd.batch_id ASC",
                 tuple(params),
             )
         return total, [item["batch_ref"] for item in rows]

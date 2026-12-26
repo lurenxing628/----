@@ -1,7 +1,7 @@
-import React from './shared/runtime/react.js';
-import M from './ResourceTableFilterModel.js';
 import { Button, Icon } from './ResourceControls.jsx';
 import ResourceTableFilter from './ResourceTableFilter.jsx';
+import M from './ResourceTableFilterModel.js';
+import React from './shared/runtime/react.js';
 
 function useResize({ columnKey, kind, scopeKey, width, disabled, onResize }, holder) {
   const drag = React.useRef(null),
@@ -150,10 +150,15 @@ function ResourceTableHeader({
   function close(restore) {
     const owner = opened && opened.owner;
     setOpened(null);
-    if (restore && owner)
-      requestAnimationFrame(() => {
-        if (owner.isConnected && !owner.disabled) owner.focus({ preventScroll: true });
-      });
+    if (
+      restore &&
+      owner &&
+      owner.isConnected &&
+      !owner.disabled &&
+      !owner.closest('[hidden],[inert],[aria-hidden="true"]')
+    ) {
+      owner.focus({ preventScroll: true });
+    }
   }
   React.useEffect(() => {
     setOpened(null);
@@ -230,7 +235,6 @@ function ResourceTableHeader({
       />
       {current && (
         <ResourceTableFilter
-          key={identity}
           {...{ column, kind, baseScope, scopeKey, preparedRule, matchingCount, onFilter, pageSize }}
           owner={opened.owner}
           onClose={close}

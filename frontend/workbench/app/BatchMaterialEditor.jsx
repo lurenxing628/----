@@ -1,15 +1,25 @@
-import React from './shared/runtime/react.js';
-import B from './BatchContract.js';
 import APSBatchAPI from './BatchAPI.js';
-import { useQuery } from './shared/session/query.js';
-import { useGuardedRun } from './shared/session/preview-session.js';
-import { isEntityNotFound, subjectGuardDirty } from './shared/session/subject-lifecycle.js';
-import { Button, CommandAction, Modal, ErrorBox, Field, FieldCell, Pager, Issues } from './ResourceControls.jsx';
-import WorkbenchGuards from './WorkbenchGuards.js';
+import B from './BatchContract.js';
+import {
+  Button,
+  CommandAction,
+  ErrorBox,
+  Field,
+  FieldCell,
+  Issues,
+  Modal,
+  Pager,
+  useFormErrorReveal,
+} from './ResourceControls.jsx';
 import { Feedback } from './ResourceForms.jsx';
+import { failure, parseDecimalText, sameMultiset, sameNumText, sameTrimText } from './shared/contract/kit.js';
+import React from './shared/runtime/react.js';
+import { useGuardedRun } from './shared/session/preview-session.js';
+import { useQuery } from './shared/session/query.js';
+import { isEntityNotFound, subjectGuardDirty } from './shared/session/subject-lifecycle.js';
 import { SavedResult } from './shared/ui/SavedResult.jsx';
+import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
-import { failure, parseDecimalText, sameNumText, sameTrimText, sameMultiset } from './shared/contract/kit.js';
 
 // 需求量与已有到料按批次详情同一种写法（B.amount）放进输入框。
 const toRows = (entity) =>
@@ -72,6 +82,9 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
     [selected, setSelected] = React.useState('');
   const form = React.useId(),
     guardId = React.useId(),
+    formRef = React.useRef(null),
+    errorRef = React.useRef(null),
+    feedbackRef = React.useRef(null),
     done = command.phase === 'done';
   const reread = useGuardedRun({ intent: command, guardOwner: guardId, getSubject: () => entity.ref });
   const latest = !done && basis.current !== null && basis.current !== base ? basis.current : null;
@@ -102,6 +115,8 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
   );
   // 本地检查的错误优先；否则是上次保存被拒的错误。改动任何一格都会把两者一起清掉，标红不会指错行。
   const shownError = error || command.error;
+  useFormErrorReveal({ error, scopeRef: formRef, feedbackRef: errorRef });
+  useFormErrorReveal({ error: command.error, scopeRef: formRef, feedbackRef });
   const owner = WorkbenchGuards.useDirtyGuard({
     owner: guardId,
     dirty: subjectGuardDirty(subjectRetired, changed, { done, busy: command.busy, unconfirmed: command.unconfirmed }),
@@ -305,7 +320,7 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
         if (!local || !prev) return fresh;
         const name = fresh.business_code || fresh.label || '未知物料';
         const unitChanged = !sameTrimText(fresh.unit, prev.unit);
-        if (Boolean(fresh.review_required) && !Boolean(prev.review_required)) {
+        if (Boolean(fresh.review_required) && !prev.review_required) {
           conflicts.push(name + ' 批次数量变动触发待复核，请重新核对需求量');
         }
         const mergeScalar = (field, label) => {
@@ -446,7 +461,7 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
         </>
       }
     >
-      <form id={form} className="modal-b form" onSubmit={save}>
+      <form id={form} ref={formRef} className="modal-b form" onSubmit={save}>
         <p className="muted">
           当前批次数量：<strong>{entity.fields.quantity == null ? '未填写' : entity.fields.quantity}</strong>
           {entity.fields.quantity == null ? '' : ' 件'}
@@ -632,7 +647,13 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
             </tbody>
           </table>
         </div>
-        {!rows.length && <p>当前没有物料需求。保存后保持未齐套；没有用料要求的批次可在基础信息中明确确认齐套。</p>}
+        {!rows.length && (
+          <p>
+            {removed.length > 0
+              ? '已移除全部物料需求，保存后齐套状态将重置为未齐套；没有用料要求的批次可在基础信息中明确确认齐套。'
+              : '当前没有物料需求。没有用料要求的批次可在基础信息中直接确认齐套，空列表保存不会覆盖原手工齐套标记。'}
+          </p>
+        )}
         {removed.length > 0 && (
           <p role="status">
             本次将移除 {removed.length} 条已有需求，请核对后保存。
@@ -645,8 +666,10 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
             )}
           </p>
         )}
-        <ErrorBox error={error || choices.error} />
-        <Feedback command={command} settlement={settlement} />
+        <ErrorBox ref={errorRef} error={error || choices.error} />
+        <div ref={feedbackRef}>
+          <Feedback command={command} settlement={settlement} />
+        </div>
         {done && <SavedResult settlement={settlement} />}
         {showRefresh && (
           <Button onClick={reload} disabled={locked || subjectRetired}>

@@ -7,10 +7,14 @@ import (
 	"aps/solver_go/internal/wire"
 )
 
-// fixedEnds 是固定前后道交给产能概览的端点：各行自身的固定完工，与可达异组固定后道的最早首开。
+// fixedEnds 是固定前后道交给链路推进与截止归因的端点：各行自身的固定完工、可达异组固定前道的最晚完工、可达异组固定后道
+// 的最早首开，以及每行的固定端点与必出种子祖先。
 type fixedEnds struct {
 	finish    []instant
-	successor []instant
+	release   []instant
+	successor []model.MaybeEndpoint
+	ends      []fixedEnd
+	ancestors []seedRef
 }
 
 // fixedEnd 是一行的固定端点：首开时刻与依据、可缺的完工时刻与依据、是否已实际开工。
@@ -46,17 +50,19 @@ func seedBases(source wire.PfSeedSource) (wire.FixedBasis, wire.PfFinishBasis) {
 	return wire.FixedBasisHoldWindow, wire.PfFinishHoldWindow
 }
 
-// precedence 是固定前后道（以资源准入后的终态为准）：必出种子前道被跳过、已开工
-// 行早于可达异组固定前道完工（并给该行加“其他”问题位）、待排前道赶不上可达异组固定后道首开。wantEnds 时（要算产能概览）交出
-// 各行的固定端点，否则交出零值。
-func (f *frame) precedence(states []rowState, resp *wire.PreflightResponse, wantEnds bool) fixedEnds {
+// precedence 是固定前后道（以资源准入后的终态为准）：产出必出种子前道被跳过与已开工行早于可达异组固定前道完工（并给该行
+// 加“其他”问题位），并始终交出各行的固定完工、异组固定放行、异组固定后继首开与身份供链路推进与截止归因复用。
+func (f *frame) precedence(states []rowState, resp *wire.PreflightResponse) fixedEnds {
 	n := len(states)
 	ancestors := f.mandatoryAncestors(states)
 	ends := make([]fixedEnd, n)
 	starts, finishes := make([]model.MaybeEndpoint, n), make([]model.MaybeEndpoint, n)
-	var fixed fixedEnds
-	if wantEnds {
-		fixed = fixedEnds{finish: make([]instant, n), successor: make([]instant, n)}
+	fixed := fixedEnds{
+		finish:    make([]instant, n),
+		release:   make([]instant, n),
+		successor: make([]model.MaybeEndpoint, n),
+		ends:      ends,
+		ancestors: ancestors,
 	}
 	for row := range ends {
 		e := f.fixedEnd(row, states[row])
@@ -65,14 +71,12 @@ func (f *frame) precedence(states []rowState, resp *wire.PreflightResponse, want
 		}
 		ends[row] = e
 		op := f.ops[row]
-		pt := model.Endpoint{At: e.startUs, Seq: op.Seq, Rank: op.RefRank, Row: row, Group: f.group(row)}
+		pt := model.Endpoint{At: e.startUs, Seq: op.Seq, OpID: op.OpID, Row: row, Group: f.group(row)}
 		starts[row] = model.MaybeEndpoint{OK: true, E: pt}
 		if e.hasFinish {
 			pt.At = e.finishUs
 			finishes[row] = model.MaybeEndpoint{OK: true, E: pt}
-			if wantEnds {
-				fixed.finish[row] = instant{set: true, us: e.finishUs}
-			}
+			fixed.finish[row] = instant{set: true, us: e.finishUs}
 		}
 	}
 	reachFinish := model.Reachable(f.order, f.preds, finishes, model.LaterFinish)
@@ -87,6 +91,9 @@ func (f *frame) precedence(states []rowState, resp *wire.PreflightResponse, want
 	for _, row := range f.order {
 		e := ends[row]
 		pred, ok := reachFinish[row].Other(f.group(row))
+		if ok {
+			fixed.release[row] = instant{set: true, us: pred.At}
+		}
 		if e.started && ok && pred.At > e.startUs {
 			resp.OrderViolations = append(resp.OrderViolations, wire.PfOrderViolationRow{
 				RowIdx: uint32(row), StartUs: e.startUs, StartBasis: e.startBasis, PredRowIdx: uint32(pred.Row),
@@ -97,28 +104,36 @@ func (f *frame) precedence(states []rowState, resp *wire.PreflightResponse, want
 	}
 	reachStart := model.Reachable(f.reverse, f.succs, starts, model.EarlierStart)
 	for _, row := range f.order {
-		succ, ok := reachStart[row].Other(f.group(row))
-		if !ok {
-			continue
+		if succ, ok := reachStart[row].Other(f.group(row)); ok {
+			fixed.successor[row] = model.MaybeEndpoint{OK: true, E: succ}
 		}
-		if wantEnds {
-			fixed.successor[row] = instant{set: true, us: succ.At}
+	}
+	return fixed
+}
+
+// reportDeadlineFailures 将链路推进中实际越过固定后道截止的待排首犯行归类：存在未跳过必出种子祖先时进 WindowBlocks，
+// 否则若后道为已暂停则进 PausedWarnings；无班段不可证与下游级联隔离均不在 deadlines 内。
+func (f *frame) reportDeadlineFailures(
+	states []rowState,
+	fixed fixedEnds,
+	deadlines []deadlineFailure,
+	resp *wire.PreflightResponse,
+) {
+	for _, row := range f.order {
+		d := deadlines[row]
+		if !d.failed {
+			continue
 		}
 		st := states[row]
 		if st.held || st.status != wire.PfEligible && st.status != wire.PfAutoAssignRequired {
 			continue
 		}
-		lower := f.chain[row].ReleaseUs
-		if pred, ok := reachFinish[row].Other(f.group(row)); ok {
-			lower = max(lower, pred.At)
-		}
-		if f.beatsSuccessor(row, lower, succ.At) {
-			continue
-		}
-		basis := ends[succ.Row].startBasis
-		if a := ancestors[row]; a.ok && !a.skipped {
+		succRow := d.succRow
+		succAt := fixed.ends[succRow].startUs
+		basis := fixed.ends[succRow].startBasis
+		if a := fixed.ancestors[row]; a.ok && !a.skipped {
 			block := wire.PfWindowBlockRow{
-				RowIdx: uint32(row), LowerUs: lower, SuccRowIdx: uint32(succ.Row), SuccStartUs: succ.At, SuccBasis: basis,
+				RowIdx: uint32(row), LowerUs: d.lowerUs, SuccRowIdx: uint32(succRow), SuccStartUs: succAt, SuccBasis: basis,
 			}
 			if basis == wire.FixedBasisPaused {
 				block.SeedRowIdx, block.SeedBasis = uint32(a.row), a.basis
@@ -126,23 +141,10 @@ func (f *frame) precedence(states []rowState, resp *wire.PreflightResponse, want
 			resp.WindowBlocks = append(resp.WindowBlocks, block)
 		} else if basis == wire.FixedBasisPaused {
 			resp.PausedWarnings = append(resp.PausedWarnings, wire.PfPausedWarningRow{
-				RowIdx: uint32(row), LowerUs: lower, SuccRowIdx: uint32(succ.Row), SuccStartUs: succ.At,
+				RowIdx: uint32(row), LowerUs: d.lowerUs, SuccRowIdx: uint32(succRow), SuccStartUs: succAt,
 			})
 		}
 	}
-	return fixed
-}
-
-// beatsSuccessor 报告待排行从 lowerUs 起能在后道首开 succUs 前完工：外协按周期；自制正工时要严格早于首开，零工时可以同刻。
-func (f *frame) beatsSuccessor(row int, lowerUs, succUs int64) bool {
-	c := f.chain[row]
-	switch {
-	case c.External:
-		return lowerUs+c.ExtCycleUs <= succUs
-	case c.SlotWorkUs > 0:
-		return lowerUs < succUs
-	}
-	return lowerUs <= succUs
 }
 
 // mandatoryAncestors 按拓扑逆序把必出种子传给全部前道，每行留最小者。受保护必出行的依据是合并外协组实际周期或实际执行；保留种子

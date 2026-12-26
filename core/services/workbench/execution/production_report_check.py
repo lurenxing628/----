@@ -10,9 +10,8 @@
 from bisect import bisect_right
 from datetime import datetime
 from functools import partial
-from typing import Any, Dict, FrozenSet, Iterator, List, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, FrozenSet, Iterator, List, NamedTuple, Optional, Sequence, Tuple
 
-from core.models.enums import RetentionReason
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_execution import ExecutionProjection
 from core.models.workbench_execution_input import required_report_fields
@@ -90,13 +89,9 @@ def project_rows(before: Dict[str, Any], op_ref: str, rows: Sequence[Dict[str, A
     """``op_ref``'s authoritative projection over its pre-batch reports plus ``rows`` appended in order."""
     base = before["reports"].get(op_ref, {})
     histories = dict(base)
-    copied: Set[str] = set()
     for row in rows:
         report_ref = row["report_ref"]
-        if report_ref not in copied:
-            histories[report_ref] = list(base[report_ref]) if report_ref in base else []
-            copied.add(report_ref)
-        histories[report_ref].append(row)
+        histories[report_ref] = [*base[report_ref], row] if report_ref in base else [row]
     return project_loaded_operation(dict(before, reports={op_ref: histories}), op_ref)
 
 
@@ -160,14 +155,9 @@ class _Timeline:
         self.start_keys, self.starts = [0], [tally.min_start]
         self.end_keys, self.ends = [0], [tally.max_end]
         self.over = self.settled = _NEVER
-        current: Dict[str, Dict[str, Any]] = {}
         for step in fact_steps:
-            previous = current.get(step.report_ref)
-            if previous is None and step.report_ref in history:
-                previous = history[step.report_ref][-1]["values"]
-            if previous is not None:
-                tally.count(previous, -1)
-            current[step.report_ref] = step.row["values"]
+            if step.report_ref in history:
+                tally.count(history[step.report_ref][-1]["values"], -1)
             tally.count(step.row["values"], 1)
             tally.extend(step.row["values"])
             self._mark(step.index, tally, target)
@@ -357,7 +347,7 @@ class ReportBatchCheck:
             self.states[op].adopted_before,
             revised,
             self.before["operations"][op]["source"],
-            execution_seed=task["retention_reason"] == RetentionReason.REPORT_PROTECTED.value,
+            task=task,
             load_frozen_segments=self._load_frozen_segments,
         )
 

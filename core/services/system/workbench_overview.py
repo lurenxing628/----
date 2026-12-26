@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import sqlite3
-import stat
 from datetime import datetime
 from typing import Any, Dict
 
@@ -96,11 +95,6 @@ def _inventory(path: str, kind: str) -> Dict[str, Any]:
     if not path:
         return result
     try:
-        directory = os.lstat(path)
-        if stat.S_ISLNK(directory.st_mode):
-            raise OSError("Metadata directory must not be a symbolic link")
-        if not stat.S_ISDIR(directory.st_mode):
-            raise NotADirectoryError("Metadata path is not a directory")
         names = [name for name in os.listdir(path) if _matches_file(name, kind)]
     except FileNotFoundError as exc:
         result.update(status="missing", error=_error(exc))

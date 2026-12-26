@@ -2,6 +2,47 @@
 import WorkbenchFormat from './WorkbenchFormat.js';
 import { depthTiers, objectiveLabel } from './RunGenerationContract.js';
 import { isDate } from './shared/contract/kit.js';
+import {
+  ACTUAL_DELIVERY_COMPLETION_LABELS,
+  ACTUAL_DELIVERY_RISK_LABELS,
+  BASELINE_KIND_LABELS,
+  CANDIDATE_STATUS_LABELS,
+  CHANGEOVER_SIDE_LABELS,
+  COMPARISON_BASELINE_LABEL,
+  DATA_QUALITY_TEXT,
+  DECISION_ARRANGEMENT_STATE_LABELS,
+  DECISION_DIRECTION_LABELS,
+  DELIVERY_COMPLETION_STATE_LABELS,
+  DELIVERY_ISSUE_LABELS,
+  DELIVERY_RISK_LABELS,
+  DISPATCH_MODE_LABELS,
+  DISPATCH_RULE_LABELS,
+  DUE_ISSUE_LABELS,
+  DUE_STATE_LABELS,
+  EFFORT_BASIS_LABELS,
+  EFFORT_QUANTITY_BASIS_LABELS,
+  EFFORT_ROLE_LABELS,
+  EFFORT_STATE_LABELS,
+  EXECUTION_STATE_TEXT,
+  METRIC_SCOPE_LABELS,
+  NOT_APPLICABLE_LABEL,
+  PLAN_IMPACT_ATTRIBUTION_LABELS,
+  PLAN_IMPACT_COLOR_TIER_LABELS,
+  PLAN_IMPACT_REASON_LABELS,
+  PREPARATION_ALLOCATION_LABELS,
+  PROCESS_FLAG_LABELS,
+  RECOMMENDATION_STATE_LABELS,
+  REPORT_ACTION_LABELS,
+  REPORT_SOURCE_LABELS,
+  RESOURCE_STATE_LABELS,
+  RESOURCE_VIEW_LABELS,
+  RETENTION_REASON_LABELS,
+  SEARCH_STAGE_LABELS,
+  SETUP_STATE_LABELS,
+  SORT_STRATEGY_LABELS,
+  STRATEGY_ROLE_LABELS,
+  UNSPECIFIED_SUPPLIER_LABEL,
+} from './shared/generated/workbench-terms.generated.js';
 
 const sentence = (text) => (/[。！？；]$/.test(text) ? text : text + '。');
 const countText = (value) => WorkbenchFormat.number(value, { digits: 0 });
@@ -27,13 +68,8 @@ function completionSummary(scope) {
   return items.join('；');
 }
 
-// 比较一侧没有对应安排时的说法：批次影响、工序安排、值班台与候选分析的“无对比方案”同一个词；与后端 DECISION_ARRANGEMENT_STATE_LABELS 同字。
-const arrangementStates = Object.freeze({
-  deferred: '待料未排',
-  closed_out: '已结案退出',
-  missing: '未安排',
-  unavailable: '无对比方案',
-});
+// 比较一侧没有对应安排时的说法：批次影响、工序安排、值班台与候选分析的“无对比方案”同一个词；同源生成自后端 DECISION_ARRANGEMENT_STATE_LABELS。
+const arrangementStates = DECISION_ARRANGEMENT_STATE_LABELS;
 // 逐批差值格（超期变化、批次末端变化）：候选分析、值班台与方案对比批次详情同一优先级。没有对比基准写“无对比方案”；
 // 两侧完工依据不同（后端批次行 delivery_comparable 为 false）写这一句；有差值按各页格式写数；缺值时交期已清除
 // （dueMissing，只用于超期）写“未记录交期”，其余写各页自己的待确认词。未指定交期的写法由各页先判。
@@ -59,70 +95,24 @@ const operationSources = Object.freeze({ internal: '自制', external: '外协' 
 const resourceStatuses = Object.freeze({ active: '启用', inactive: '停用', maintain: '停机' });
 const mergeModes = Object.freeze({ separate: '分别设置', merged: '合并设置' });
 const primaryMachine = Object.freeze({ no: '否', yes: '是' });
-// 报工执行状态：现场记录、实际甘特、报表、校准、排产候选、试调和值班台共用；与后端导出的“排产时报工状态”一致。
-const executionStates = Object.freeze({
-  unreported: '待报工',
-  started: '已开工',
-  partial: '部分完成',
-  complete: '已完工',
-});
-const effortQuantityBases = Object.freeze({ piece: '分件工序数量', batch: '批次目标数量', unknown: '数量待确认' });
-// 一条安排的保留原因（候选任务与正式计划行的 retention_reason，取值由表结构 CHECK 约束）：候选甘特、工序详情与方案对比共用；
-// 与后端 workbench_terms.RETENTION_REASON_LABELS 同字。none 是按本次排产重新安排，不画保留标记。
-const retentionReasons = Object.freeze({
-  none: '无',
-  report_protected: '已有报工，保留原安排',
-  group_derived: '随合并外协组保留',
-  wip_continuation: '在加工继续占机',
-  hold_window: '不重排时段保留',
-  batch_pinned: '批次已锁定',
-  baseline_fill: '沿用原计划',
-});
-// 变更影响颜色档、差值归因、影响原因与策略卡角色：方案决策、值班台与试调共用；与后端 workbench_terms 同字。
-const planImpactColorTiers = Object.freeze({
-  red: '新增超期',
-  orange: '超期加剧',
-  yellow: '顺延或换设备',
-  green: '无变化或提前',
-  neutral: '不可比或待排齐',
-});
-const planImpactAttributions = Object.freeze({ site_deviation: '现场偏差', plan_difference: '方案差' });
-const planImpactReasons = Object.freeze({ original_infeasible: '原安排已不成立' });
-const strategyRoles = Object.freeze({
-  insert_only: 'A 原计划不动·见缝插针',
-  rush_minimal_shift: 'B 急单按期·最小顺延（推荐）',
-  global_reoptimize: 'C 全厂重新统筹',
-});
-
-const deliveryIssues = Object.freeze({
-  no_admission_baseline: '排产时没有正式计划可供对比',
-  saved_plan_incomplete: '保存的工序安排记录不完整',
-  operations_unscheduled: '尚有工序未安排',
-  material_deferred: '工序因缺料暂未安排',
-  due_date_missing: '交期未记录',
-  due_date_invalid: '交期无效',
-  part_label_missing: '图号或零件名称未填写',
-  trial_constraints_blocked: '试调安排有约束冲突',
-});
+// 报工执行状态、工时数量依据、保留原因与变更影响词表同源生成自后端。
+const executionStates = EXECUTION_STATE_TEXT;
+const effortQuantityBases = EFFORT_QUANTITY_BASIS_LABELS;
+const retentionReasons = RETENTION_REASON_LABELS;
+const planImpactColorTiers = PLAN_IMPACT_COLOR_TIER_LABELS;
+const planImpactAttributions = PLAN_IMPACT_ATTRIBUTION_LABELS;
+const planImpactReasons = PLAN_IMPACT_REASON_LABELS;
+const strategyRoles = STRATEGY_ROLE_LABELS;
+const deliveryIssues = DELIVERY_ISSUE_LABELS;
 
 const yesNo = Object.freeze({ yes: '是', no: '否' });
-// 保存条件的受控取值按字段登记业务词表：排产配置（生成策略、派工方式、派工规则与计算模式的取值域同后端 core/models/workbench_terms.py 的
-// SORT_STRATEGY_LABELS、DISPATCH_MODE_LABELS、DISPATCH_RULE_LABELS 与 ALGO_MODE_LABELS）、排产输入、批次、工序、物料外协、资源与报工。
+// 保存条件的受控取值按字段登记业务词表；algo_mode.improve 页面保留简短叫法“精细计算”，不与后端完整描述强合。
 // status 只保存在供应商、设备、人员资料行上，共用启停状态词表。
 // 没登记的字段是数字、日期、编号或自由文本（图号、分件编号等），照原值显示；历史条件详情、候选来源记录、计算过程共用。
 const conditionValues = Object.freeze({
-  sort_strategy: Object.freeze({
-    priority_first: '优先级优先',
-    due_date_first: '交期优先',
-    weighted: '综合优先级和交期',
-    fifo: '先进先出',
-  }),
-  dispatch_mode: Object.freeze({ batch_order: '按批次顺序排', sgs: '智能派工' }),
-  dispatch_rule: Object.freeze({
-    slack: '时间余量少的先做',
-    cr: '交期更紧、剩余时间更吃紧的先做',
-    atc: '综合判断更紧急的先做',
-  }),
+  sort_strategy: SORT_STRATEGY_LABELS,
+  dispatch_mode: DISPATCH_MODE_LABELS,
+  dispatch_rule: DISPATCH_RULE_LABELS,
   algo_mode: Object.freeze({ greedy: '快速计算', improve: '精细计算' }),
   graph_analysis_mode: Object.freeze({ off: '关闭', report: '不参与排产', on: '参与排产' }),
   search_depth_tier: depthTiers,
@@ -151,24 +141,14 @@ function dispatchRule(token) {
 // 保存的条件值：登记过的字段显示中文，词表外的码显示“未识别”，不显示原文。
 function conditionValue(field, value) {
   if (value === null || value === undefined || value === '') return '未记录';
-  if (field === 'due_date') return value === '9999-12-31' ? '未指定交期' : String(value);
+  if (field === 'due_date') return value === '9999-12-31' ? DUE_STATE_LABELS.unspecified : String(value);
   if (field === 'dispatch_rule') return dispatchRule(value);
   if (objectiveFields.includes(field)) return objectiveLabel(value);
   if (!Object.prototype.hasOwnProperty.call(conditionValues, field)) return String(value);
   return conditionValues[field][value] || '未识别';
 }
-// 求解阶段：求解内核的 9 个阶段码（后端 core/infrastructure/solve_host.py 的 SOLVE_STAGE_CODES），运行进度、候选来源与计算过程共用。
-const searchStages = Object.freeze({
-  construct: '生成初始方案',
-  insert_only: '只插入新批次',
-  cutpoints: '按急单交期分批试排',
-  relax: '放宽资源限制重排',
-  profiles: '按规则生成方案',
-  graph_ready: '按工序关联顺序排入',
-  repair: '局部微调方案',
-  vns: '多方式交叉调整',
-  iterated_greedy: '继续优化工序顺序',
-});
+// 求解阶段：求解内核的 9 个阶段码，运行进度、候选来源与计算过程共用。
+const searchStages = SEARCH_STAGE_LABELS;
 // 排产记录状态（后端 RunState）：值班台、执行排产、排产记录、方案对比、历史与试调来源列表共用。
 // 键序就是排产记录状态筛选的选项顺序；WorkbenchHistoryEntries.state 与 WorkbenchRuns.state 均已由表结构 CHECK 约束。
 const runStatuses = Object.freeze({
@@ -182,7 +162,7 @@ const runStatuses = Object.freeze({
 // 候选方案状态（后端 facts/candidate_projection.py 按排齐程度派生 completed/partial）：候选目录、值班台、执行排产页头与
 // 试调来源列表共用；词表外的码显示“其他状态”，不显示原文：候选目录读的是保存的 summary.catalog.status，
 // 读取只核身份和安排数、不准入状态取值（run/decision_source.py 的 _load_candidate_models、saved_candidate_catalog）。
-const candidateStatuses = Object.freeze({ completed: '计算完成', partial: '工序未排齐' });
+const candidateStatuses = CANDIDATE_STATUS_LABELS;
 // 试调草稿状态：草稿表的 status 有枚举 CHECK（仅 editing / discarded）；已保存方案的状态走 trial_scenario_status。
 const trialDraftStatuses = Object.freeze({ editing: '可继续试调', discarded: '已放弃' });
 const trialScenarioStatus = '已保存';
@@ -191,20 +171,10 @@ const trialScenarioStatus = '已保存';
 const trialConstraintStatuses = Object.freeze({ valid: '通过', warning: '有提示', blocked: '有冲突，不能采用' });
 // 试调工序安排的变更类型（tasks[].change_kind）：唯一写者是后端 trial/arrangements.py 的 TrialOperationChange.change_kind。
 const trialChangeKinds = Object.freeze({ trial_edit: '试调改动', execution_change: '实绩变化', unchanged: '未变' });
-// 过程点标记：求解内核的 4 个标志位（后端 core/services/workbench/run/solve_outcome.py 的 _POINT_FLAGS），计算过程与导出共用。
-const processFlags = Object.freeze({
-  first_valid: '首次有效结果',
-  first_complete: '本次计算范围首次排齐',
-  strict_improvement: '评分改善',
-  final: '最终记录',
-});
+// 过程点标记：求解内核的 4 个标志位，计算过程与导出共用。
+const processFlags = PROCESS_FLAG_LABELS;
 
-const deltaStates = Object.freeze({
-  comparable: '可比较',
-  different_coverage: '比较范围不同',
-  unavailable: '资料待确认',
-  not_applicable: '本范围不适用',
-});
+const deltaStates = RECOMMENDATION_STATE_LABELS;
 // 非工时 different_coverage 差值文案：固定保留状态主词“比较范围不同”，有具体原因时拼接原因原文；方案对比与候选分析共用。
 function differentCoverageText(reason) {
   return deltaStates.different_coverage + (reason && reason.message ? ' · ' + reason.message : '');
@@ -217,29 +187,17 @@ function partialCommonBatchNote(item, totalBatchCount) {
   return '';
 }
 
-const deliveryRisks = Object.freeze({
-  overdue: '预计超期',
-  on_time: '预计按期',
-  unknown: '交付待确认',
-  not_applicable: '未指定交期',
-});
-const actualDeliveryRisks = Object.freeze({ overdue: '实际超期', on_time: '实际按期' });
-const deliveryCompletionStates = Object.freeze({
-  complete: '工序已排齐',
-  deferred: '因缺料暂未安排',
-  incomplete: '工序未排齐',
-  unknown: '工序安排待确认',
-});
+const deliveryRisks = DELIVERY_RISK_LABELS;
+const actualDeliveryRisks = ACTUAL_DELIVERY_RISK_LABELS;
+const deliveryCompletionStates = DELIVERY_COMPLETION_STATE_LABELS;
 const isActualDeliverySource = (source) => source === 'closed_out_actual' || source === 'completed_actual';
 const isActualDelivery = (row) => isActualDeliverySource(row.delivery_source);
 const hasActualDelivery = (summary) =>
   Boolean(summary && (summary.closed_out_batch_count > 0 || summary.completed_actual_batch_count > 0));
 const deliveryCompletionLabel = (row) =>
-  row.delivery_source === 'closed_out_actual'
-    ? '已结案退出'
-    : row.delivery_source === 'completed_actual'
-      ? '已完工固定'
-      : deliveryCompletionStates[row.completion_state];
+  Object.prototype.hasOwnProperty.call(ACTUAL_DELIVERY_COMPLETION_LABELS, row.delivery_source)
+    ? ACTUAL_DELIVERY_COMPLETION_LABELS[row.delivery_source]
+    : deliveryCompletionStates[row.completion_state];
 const deliveryRiskLabel = (risk, source) =>
   isActualDeliverySource(source) && Object.prototype.hasOwnProperty.call(actualDeliveryRisks, risk)
     ? actualDeliveryRisks[risk]
@@ -254,7 +212,7 @@ const WorkbenchTerms = Object.freeze({
   overdue_label: (hasActual) => (hasActual ? '超期批次（含实绩）' : '预计超期批次'),
   finish_label: (hasActual) => (hasActual ? '完工时间' : '预计完工'),
   utilization: '利用率',
-  candidate: '候选方案',
+  candidate: BASELINE_KIND_LABELS.candidate,
   official_plan: '正式计划',
   trial: '试调',
   resource_kinds: Object.freeze({ machine: '设备', operator: '人员' }),
@@ -263,7 +221,7 @@ const WorkbenchTerms = Object.freeze({
   // 人员技能等级与主操设备：可操作设备、人员资料文件与关联资料文件共用。
   skill_levels: Object.freeze({ beginner: '初级', normal: '普通', expert: '熟练' }),
   primary_machine: primaryMachine,
-  resource_views: Object.freeze({ selected_batches: '本次选中批次', full_candidate: '整份候选方案' }),
+  resource_views: RESOURCE_VIEW_LABELS,
   resource_metric_labels: Object.freeze({
     available_hours: '可排总时长',
     occupied_hours: '班表内已占时间',
@@ -279,39 +237,13 @@ const WorkbenchTerms = Object.freeze({
     balance_cv: '负荷不均度',
     unknown_days: '班表待确认天数',
   }),
-  resource_states: Object.freeze({
-    complete: '资料齐全',
-    partial: '部分资料缺失',
-    unavailable: '资料待确认',
-    not_applicable: '不适用',
-  }),
-  // 工时资料状态（准备需求的完整性、工时与归档标准状态）：外协写“外协按周期”，在加工延续写“在加工按预计完工延续（本次不另计标准工时）”；与后端 workbench_terms.EFFORT_STATE_LABELS 同字。
-  effort_states: Object.freeze({
-    complete: '完整',
-    partial: '部分',
-    unavailable: '缺少资料',
-    not_applicable: '外协按周期',
-    retained_continuation: '在加工按预计完工延续（本次不另计标准工时）',
-  }),
-  // 指标统计范围（指标定义与差值的 scope）：方案对比、值班台候选取舍、推荐说明与历史走势共用；与后端 workbench_terms.METRIC_SCOPE_LABELS 同字。
-  metric_scopes: Object.freeze({
-    full_admission: '本次选中的全部批次和工序',
-    selected_batch: '当前查看批次的工序',
-    full_candidate: '本次排产涉及的全部已排工序（自最早开工至最晚完工）',
-    completed_batches_only: '工序已排齐的批次',
-    saved_algorithm_batches: '计算时比较的批次',
-    candidate_search: '本次候选搜索',
-    saved_schedule_resources: '计算时保存的时间范围和资源',
-    fixed_resource_window: '当前时间范围和设备、人员',
-    fixed_changeover_window: '后一段实占开始时间在当前范围内的设备工种切换',
-    common_completed_batches: '两份安排都已排齐工序的批次',
-  }),
-  // 差值状态与变化方向（指标差值的 state、direction）：推荐说明、方案对比与准备需求的差值依据共用；与后端 RECOMMENDATION_STATE_LABELS、
-  // DECISION_DIRECTION_LABELS 同字。
+  resource_states: RESOURCE_STATE_LABELS,
+  effort_states: EFFORT_STATE_LABELS,
+  metric_scopes: METRIC_SCOPE_LABELS,
   delta_states: deltaStates,
   different_coverage_text: differentCoverageText,
   partial_common_batch_note: partialCommonBatchNote,
-  delta_directions: Object.freeze({ better: '改善', worse: '增加代价', equal: '持平', neutral: '变化' }),
+  delta_directions: DECISION_DIRECTION_LABELS,
   arrangement_states: arrangementStates,
   batch_delta_text: batchDeltaText,
   // 试调原来源的名称：正式计划带版本（正式采用方案 · v3），排产候选写候选名称；身份由后端 plan/projection.py 与 trial/base.py 交付。
@@ -336,38 +268,13 @@ const WorkbenchTerms = Object.freeze({
     requirement_role: '本次安排方式',
     external_cycle_days: '外协周期（天）',
   }),
-  effort_basis_labels: Object.freeze({
-    runtime_requirement_v1: '排产时保存的工时需求',
-    archived_operation_standard: '保存的工序标准',
-  }),
-  setup_states: Object.freeze({
-    pending: '尚需准备',
-    retained_in_execution: '沿用开工时的准备',
-    already_completed: '准备已完成',
-    external: '外协按周期',
-    unknown: '准备记录缺失',
-  }),
-  effort_roles: Object.freeze({
-    new_schedule: '本次需安排',
-    retained: '保留原安排',
-    execution: '已开工工序',
-    completed: '已报完工工序',
-    not_scheduled: '本次未安排',
-    unknown: '安排方式待确认',
-  }),
-  preparation_allocations: Object.freeze({
-    new_schedule: '本次新排',
-    unplanned: '其他未安排',
-    deferred: '缺料未安排',
-    retained: '保留原安排',
-    execution: '已开工工序',
-    completed: '已报完工工序',
-    external: '外协按周期',
-    unknown: '安排方式待确认',
-  }),
+  effort_basis_labels: EFFORT_BASIS_LABELS,
+  setup_states: SETUP_STATE_LABELS,
+  effort_roles: EFFORT_ROLE_LABELS,
+  preparation_allocations: PREPARATION_ALLOCATION_LABELS,
   effort_quantity_bases: effortQuantityBases,
-  comparison_baseline: '对比基准',
-  changeover_sides: Object.freeze({ selected: '所选方案', reference: '对比基准' }),
+  comparison_baseline: COMPARISON_BASELINE_LABEL,
+  changeover_sides: CHANGEOVER_SIDE_LABELS,
   trial_draft: '试调草稿',
   trial_scenario: '试调方案',
   hours_unit: '小时',
@@ -383,7 +290,7 @@ const WorkbenchTerms = Object.freeze({
   overdue: '超期',
   current_official: '当前正式',
   historical_official: '历史正式',
-  baseline_plan: '排产时的正式计划',
+  baseline_plan: BASELINE_KIND_LABELS.admission_official,
   initial_plan: '初始计划',
   batch_priorities: batchPriorities,
   batch_statuses: batchStatuses,
@@ -426,8 +333,8 @@ const WorkbenchTerms = Object.freeze({
   // 与后端 core/services/report/plan_labels.py 的 NOT_APPLICABLE_LABEL、UNSPECIFIED_SUPPLIER_LABEL 同字（实际甘特导出的执行主体三格同用这两个常量）。
   arrangement_executors: Object.freeze({
     supplier: '外协供应商',
-    unassigned_supplier: '未指定外协供应商',
-    not_applicable: '不适用',
+    unassigned_supplier: UNSPECIFIED_SUPPLIER_LABEL,
+    not_applicable: NOT_APPLICABLE_LABEL,
   }),
   missing_resource_policies: missingResourcePolicies,
   completed_policies: completedPolicies,
@@ -481,7 +388,7 @@ const WorkbenchTerms = Object.freeze({
     other: '其他',
   }),
   // 报工记录的数据完整性：与后端报表、实际甘特导出的叫法一致。complete 在这里是“完整”，不是执行状态的“已完工”。
-  data_quality: Object.freeze({ complete: '完整', incomplete: '不完整', invalid: '需复核' }),
+  data_quality: DATA_QUALITY_TEXT,
   // 交付判断：计划详情、执行排产、值班台、试调共用；与正式计划导出一致。
   delivery_risks: deliveryRisks,
   is_actual_delivery: isActualDelivery,
@@ -503,13 +410,14 @@ const WorkbenchTerms = Object.freeze({
   delivery_completion_states: deliveryCompletionStates,
   missing_arrangements: missingArrangements,
   completion_summary: completionSummary,
-  due_states: Object.freeze({ specified: '明确交期', unspecified: '未指定交期', invalid: '交期无效' }),
-  due_issues: Object.freeze({ due_date_missing: '交期缺失', due_date_invalid: '交期无效' }),
+  due_states: DUE_STATE_LABELS,
+  due_issues: DUE_ISSUE_LABELS,
   due_date: (value, state, issue) => {
-    if (state === 'unspecified' || value === '9999-12-31') return '未指定交期';
-    if (state === 'invalid') return issue === 'due_date_missing' ? '交期缺失' : '交期无效';
+    if (state === 'unspecified' || value === '9999-12-31') return DUE_STATE_LABELS.unspecified;
+    if (state === 'invalid')
+      return issue === 'due_date_missing' ? DUE_ISSUE_LABELS.due_date_missing : DUE_ISSUE_LABELS.due_date_invalid;
     if (value === null || value === undefined || value === '') return '未知';
-    return isDate(value) ? value : '交期无效';
+    return isDate(value) ? value : DUE_ISSUE_LABELS.due_date_invalid;
   },
   ready_date: (value) =>
     value === null || value === undefined || value === '' ? '未知' : isDate(value) ? value : '齐套日期无效',
@@ -534,9 +442,9 @@ const WorkbenchTerms = Object.freeze({
   download_started: (name) => '已交给浏览器下载：' + name,
   data_as_of: (time) => '本次刷新 ' + time,
   // 逐次报工的动作名：现场、报表、校准三个工作区共用，不再各写一份。
-  report_actions: Object.freeze({ create: '新增', supplement: '补齐', correct: '更正' }),
+  report_actions: REPORT_ACTION_LABELS,
   // 报工来源：报工详情、报工记录导出与现场报工文件同一套叫法。
-  report_sources: Object.freeze({ manual: '手工填写', excel: 'Excel 导入' }),
+  report_sources: REPORT_SOURCE_LABELS,
   actions: Object.freeze({
     add: '新增',
     save: '保存',

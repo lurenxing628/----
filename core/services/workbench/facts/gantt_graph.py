@@ -19,7 +19,7 @@ from core.infrastructure.wire_codec import (
 from core.models.workbench_piece_adoption import PieceAdoptionBlocked
 from core.shared.local_datetime import datetime_to_us, us_to_datetime
 
-from .arrangement_segments import arrangement_segments, frozen_history_segments
+from .arrangement_segments import arrangement_segments
 from .calendar_inputs import static_operator_row
 from .history_documents import frozen_segment_to_dict
 from .piece_scope import build_piece_operation_work
@@ -312,52 +312,4 @@ def candidate_gantt_graph(tasks, facts, resource_keys, *, task_intervals):
         nodes.append(_graph_node(task, operation["batch_id"], operation["piece_id"], resource_segments))
     return build_gantt_graph(
         nodes, relations, scope=scope, task_intervals=task_intervals, operators=facts.tables["Operators"]
-    )
-
-
-def _resource_ref(resource):
-    return None if resource is None else resource["ref"]
-
-
-def official_gantt_graph(tasks, facts, *, task_intervals):
-    """The admission's official plan as a graph over its arranged tasks (``read_decision_baseline``), all read from the
-    baseline version's own archive: each task's batch and piece as published, its frozen history segments
-    (``ScheduleFrozenSegments``) and the frozen process relations from ``ScheduleVersionRelations``
-    (``GenerationFacts.baseline_archive.relations``), computing the critical chain (matching ``ScheduleCriticalChain``), so
-    an operation deleted or replaced since still joins its chain. Internal tasks expand through
-    ``arrangement_segments`` by permanent ref."""
-    frozen_by_op = facts.baseline["frozen_segments"]
-    nodes = []
-    for task in tasks:
-        start_dt, end_dt = task_intervals[task["row_ref"]]
-        if task["source"] == "internal":
-            expanded = arrangement_segments(
-                source=task["source"],
-                retention_reason=task["retention_reason"],
-                interval=(start_dt, end_dt),
-                machine=task["machine"],
-                operator=task["operator"],
-                history=frozen_history_segments(frozen_by_op.get(task["operation_ref"])),
-            )
-            resource_segments = tuple(
-                (seg.start, seg.end, _resource_ref(seg.machine), _resource_ref(seg.operator)) for seg in expanded
-            )
-        else:
-            resource_segments = (
-                ()
-                if start_dt == end_dt
-                else ((start_dt, end_dt, _resource_ref(task["machine"]), _resource_ref(task["operator"])),)
-            )
-        nodes.append(_graph_node(task, task["batch_label"], task["piece_id"], resource_segments))
-    operators_by_ref = {
-        ref: facts.tables["Operators"][key]
-        for (kind, key), ref in facts.entity_refs.items()
-        if kind == "operator" and key in facts.tables["Operators"]
-    }
-    return build_gantt_graph(
-        nodes,
-        facts.baseline_archive.relations,
-        scope="admission_official",
-        task_intervals=task_intervals,
-        operators=operators_by_ref,
     )

@@ -46,7 +46,6 @@ _FIELD_LABELS: Dict[str, str] = {
     "schedule_version": "排程版本",
     "severity": "严重程度",
     "source_table": "计划来源",
-    "scope_type": "范围类型",
     "start_date": "开始日期",
     "start_dt": "开始时间",
     "suggest_reschedule": "是否建议重新排程",

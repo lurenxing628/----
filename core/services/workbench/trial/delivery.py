@@ -137,14 +137,6 @@ def _delivery_side(
     return result
 
 
-def _stops_delivery(item) -> bool:
-    """Whether a validation issue stops its batches' delivery."""
-    # 原批次交期无效不算阻断交付的约束问题；可开工日期无效照常阻断所在批次（问题恒带 field）。
-    return item["severity"] == "blocker" and not (
-        item["code"] == "trial_base_date_invalid" and item["field"] == "due_date"
-    )
-
-
 def _blocked_delivery_batches(checked, rows, whole_actual) -> Tuple[Set[Optional[str]], Set[Optional[str]]]:
     """The batches the blockers stop delivering (``None`` for every batch) and the subset stopped by
     ``precedence_violation``; rows are indexed only when one names a task.
@@ -155,7 +147,7 @@ def _blocked_delivery_batches(checked, rows, whole_actual) -> Tuple[Set[Optional
     otherwise): its delivery is history, not the anchored arrangement. Every other blocker still stops it."""
     if checked["constraints_status"] != "blocked":
         return set(), set()
-    blockers = [item for item in checked["issues"] if _stops_delivery(item)]
+    blockers = [item for item in checked["issues"] if item["severity"] == "blocker"]
     keys = ("task_ref", "related_task_ref")
     batch_of = (
         {row["task_ref"]: row["original"]["batch"]["batch_id"] for row in rows}

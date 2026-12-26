@@ -8,27 +8,28 @@ import (
 	"aps/solver_go/internal/wire"
 )
 
-// chainInput 是链路推进内核的一次输入：各行状态与问题位、固定完工（有固定完工的是固定行，不参与排）、固定放行（产能概览没有，
-// 为空）与固定后道上界。
+// chainInput 是链路推进内核的一次输入：各行状态与问题位、固定完工（有固定完工的是固定行，不参与排）、固定放行与固定后道上界。
+// 两种模式都提供等长的固定放行与固定后道切片。
 type chainInput struct {
 	states       []rowState
 	fixedFinish  []instant
 	fixedRelease []instant
-	fixedSucc    []instant
+	fixedSucc    []model.MaybeEndpoint
 }
 
-// release 是行 row 的固定放行。
-func (in chainInput) release(row int) instant {
-	if len(in.fixedRelease) == 0 {
-		return instant{}
-	}
-	return in.fixedRelease[row]
+// deadlineFailure 是一行实际越过固定后道截止时的首犯记录（不含下游级联隔离，DiagnoseSkipped 不填）。
+type deadlineFailure struct {
+	failed  bool
+	lowerUs int64
+	succRow int
 }
 
 // chainResult 是链路推进的结论：可排自制行的配对查询、按发现先后的硬因（只在 DiagnoseSkipped 收集）、有无固定后道冲突与无班段
-// 不可证；产能概览另有健康行、最长外协链、外协与全部健康行的最晚完工日（DiagnoseSkipped 不算，healthy 为 nil）。
+// 不可证；Evaluate 另有每行首犯截止失败（DiagnoseSkipped 不算，deadlines 为 nil）；开启产能概览时另记健康行、最长外协链、
+// 外协与全部健康行的最晚完工日（关闭概览或 DiagnoseSkipped 时不累计，healthy 为 nil）。
 type chainResult struct {
 	healthy      []bool
+	deadlines    []deadlineFailure
 	combo        []model.Combo
 	hard         []wire.PfHardReasonRow
 	conflict     bool
@@ -38,22 +39,23 @@ type chainResult struct {
 	serialMinEnd day
 }
 
-// kernel 是 Evaluate 产能概览与 DiagnoseSkipped 共用的链路推进：第一遍沿超节点（全部工序行按处置行序参与收缩，model.Supernodes）
+// kernel 是 Evaluate 链路推进与 DiagnoseSkipped 共用的推进内核：第一遍沿超节点（全部工序行按处置行序参与收缩，model.Supernodes）
 // 拓扑定静态可排，第二遍传播最早完工下界并按日历与固定后道上界推进；冲突与不可证只隔离在受影响的链上。帧与环境按值持有（切片头
-// 与配对池、日历的惰性缓存同原件共用）。extChain 是各行经外部前道的最长外协链，只给产能概览（DiagnoseSkipped 为 nil）。
+// 与配对池、日历的惰性缓存同原件共用）。extChain 是各行经外部前道的最长外协链，仅在 withCapacity 时分配与累计。
 type kernel struct {
-	f          frame
-	env        model.PreflightEnv
-	in         chainInput
-	diagnose   bool
-	maxDay     int32
-	allowed    uint8
-	planned    []bool
-	conflict   []bool
-	unprovable []bool
-	earliest   []instant
-	extChain   []int64
-	res        chainResult
+	f            frame
+	env          model.PreflightEnv
+	in           chainInput
+	diagnose     bool
+	withCapacity bool
+	maxDay       int32
+	allowed      uint8
+	planned      []bool
+	conflict     []bool
+	unprovable   []bool
+	earliest     []instant
+	extChain     []int64
+	res          chainResult
 }
 
 const (
@@ -62,8 +64,9 @@ const (
 		wire.PfIssueMachineAuthorizationMissing
 )
 
-// runChain 推进一帧链路；diagnose 时（DiagnoseSkipped）按发现先后收集硬因，不算只给产能概览的健康行、外协链与最晚完工日。
-func (f *frame) runChain(env *model.PreflightEnv, in chainInput, diagnose bool) chainResult {
+// runChain 推进一帧链路；diagnose 时（DiagnoseSkipped）按发现先后收集硬因；withCapacity 为真时才累计仅供产能概览消费的健康行、
+// 外协链与最晚完工日。
+func (f *frame) runChain(env *model.PreflightEnv, in chainInput, diagnose, withCapacity bool) chainResult {
 	n := len(f.ops)
 	rows := make([]model.SupernodeRow, n)
 	for row, c := range f.chain {
@@ -73,11 +76,14 @@ func (f *frame) runChain(env *model.PreflightEnv, in chainInput, diagnose bool) 
 		rows[row] = model.SupernodeRow{Row: row, Rank: f.ops[row].RefRank, Merge: g}
 	}
 	k := kernel{
-		f: *f, env: *env, in: in, diagnose: diagnose, maxDay: calendar.DayOf(f.startUs) + probeDays - 1,
+		f: *f, env: *env, in: in, diagnose: diagnose, withCapacity: withCapacity, maxDay: calendar.SearchEndDay(f.startUs),
 		allowed: windowBits, planned: make([]bool, n), conflict: make([]bool, n), unprovable: make([]bool, n), earliest: make([]instant, n),
 		res: chainResult{combo: make([]model.Combo, n)},
 	}
 	if !diagnose {
+		k.res.deadlines = make([]deadlineFailure, n)
+	}
+	if withCapacity {
 		k.extChain, k.res.healthy = make([]int64, n), make([]bool, n)
 	}
 	if f.autoAssign {
@@ -198,18 +204,21 @@ func (k *kernel) advanceGroup(nd model.Supernode) {
 		return
 	}
 	lower := k.f.chain[nd.Members[0]].ReleaseUs
-	var finishBy instant
+	var finishBy model.MaybeEndpoint
 	for _, m := range nd.Members {
 		lower = max(lower, k.f.chain[m].ReleaseUs)
-		if r := k.in.release(m); r.set {
+		if r := k.in.fixedRelease[m]; r.set {
 			lower = max(lower, r.us)
 		}
-		finishBy = finishBy.earlier(k.in.fixedSucc[m])
+		if s := k.in.fixedSucc[m]; s.OK && (!finishBy.OK || model.EarlierStart(s.E, finishBy.E)) {
+			finishBy = s
+		}
 	}
-	finish := k.fromPreds(lower, nd.Outside) + k.f.chain[nd.Members[0]].ExtCycleUs
-	if finishBy.set && finish > finishBy.us {
+	lower = k.fromPreds(lower, nd.Outside)
+	finish := lower + k.f.chain[nd.Members[0]].ExtCycleUs
+	if finishBy.OK && finish > finishBy.E.At {
 		for _, m := range nd.Members {
-			k.fail(m)
+			k.fail(m, lower, finishBy.E.Row)
 		}
 		return
 	}
@@ -220,7 +229,7 @@ func (k *kernel) advanceGroup(nd model.Supernode) {
 func (k *kernel) advanceOp(row int, outside []int) {
 	if fixed := k.in.fixedFinish[row]; fixed.set {
 		k.earliest[row] = fixed
-		if !k.diagnose {
+		if k.withCapacity {
 			k.extChain[row] = k.predExt(outside)
 		}
 		return
@@ -230,15 +239,15 @@ func (k *kernel) advanceOp(row int, outside []int) {
 	}
 	c := k.f.chain[row]
 	lower := c.ReleaseUs
-	if r := k.in.release(row); r.set {
+	if r := k.in.fixedRelease[row]; r.set {
 		lower = max(lower, r.us)
 	}
 	lower = k.fromPreds(lower, outside)
 	finishBy := k.in.fixedSucc[row]
 	if c.External {
 		finish := lower + c.ExtCycleUs
-		if finishBy.set && finish > finishBy.us {
-			k.fail(row)
+		if finishBy.OK && finish > finishBy.E.At {
+			k.fail(row, lower, finishBy.E.Row)
 			return
 		}
 		k.settle([]int{row}, outside, finish)
@@ -249,7 +258,7 @@ func (k *kernel) advanceOp(row int, outside []int) {
 	case calendar.ForwardOK:
 		k.settle([]int{row}, outside, end)
 	case calendar.ForwardDeadlineExceeded:
-		k.fail(row)
+		k.fail(row, lower, finishBy.E.Row)
 	case calendar.ForwardCalendarExhausted:
 		k.unprovable[row], k.res.unprovable = true, true
 		k.hard(row, wire.PfHardCalendarNoWorkingTime)
@@ -258,12 +267,12 @@ func (k *kernel) advanceOp(row int, outside []int) {
 
 // earliestInternal 是自制行在候选人员里的最早完工：任一候选在视界与上界内推完即取最小完工；都推不完而有候选越过上界是固定后道
 // 冲突；否则视界内无足够班段。
-func (k *kernel) earliestInternal(row int, lowerUs int64, finishBy instant) (int64, calendar.ForwardStatus) {
+func (k *kernel) earliestInternal(row int, lowerUs int64, finishBy model.MaybeEndpoint) (int64, calendar.ForwardStatus) {
 	c := k.f.chain[row]
 	status := calendar.ForwardCalendarExhausted
 	var best int64
 	for _, operator := range k.env.Pool(k.res.combo[row]).Candidates {
-		_, end, st := k.env.ForwardBounded(operator, c.Urgent, lowerUs, c.SlotWorkUs, k.maxDay, finishBy.set, finishBy.us)
+		_, end, st := k.env.ForwardBounded(operator, c.Urgent, lowerUs, c.SlotWorkUs, k.maxDay, finishBy.OK, finishBy.E.At)
 		switch st {
 		case calendar.ForwardOK:
 			if status != calendar.ForwardOK {
@@ -280,10 +289,14 @@ func (k *kernel) earliestInternal(row int, lowerUs int64, finishBy instant) (int
 	return best, status
 }
 
-// fail 把一行归入固定后道冲突并记硬因。
-func (k *kernel) fail(row int) {
+// fail 把一行归入固定后道冲突并记硬因（DiagnoseSkipped）或首犯截止失败（Evaluate）。
+func (k *kernel) fail(row int, lowerUs int64, succRow int) {
 	k.conflict[row], k.res.conflict = true, true
-	k.hard(row, wire.PfHardFixedSuccessorDeadline)
+	if k.diagnose {
+		k.hard(row, wire.PfHardFixedSuccessorDeadline)
+		return
+	}
+	k.res.deadlines[row] = deadlineFailure{failed: true, lowerUs: lowerUs, succRow: succRow}
 }
 
 // settle 定型一个健康节点（单道工序或合并外协组，外协与否、周期与工时看首个成员）：成员最早完工 finishUs 供后道取下界。产能概览
@@ -293,7 +306,7 @@ func (k *kernel) settle(members, outside []int, finishUs int64) {
 	for _, m := range members {
 		k.earliest[m] = instant{set: true, us: finishUs}
 	}
-	if k.diagnose {
+	if !k.withCapacity {
 		return
 	}
 	c := k.f.chain[members[0]]
@@ -318,14 +331,14 @@ func (f *frame) diagnose(env *model.PreflightEnv) []wire.PfHardReasonRow {
 	n := len(f.ops)
 	in := chainInput{
 		states: make([]rowState, n), fixedFinish: make([]instant, n), fixedRelease: make([]instant, n),
-		fixedSucc: make([]instant, n),
+		fixedSucc: make([]model.MaybeEndpoint, n),
 	}
 	for row, c := range f.chain {
 		x := f.fixed[row]
 		in.states[row] = rowState{status: c.Status, bits: c.IssueBits}
 		in.fixedFinish[row] = instant{set: x.Seeded, us: x.SeedEndUs}
 		in.fixedRelease[row] = instant{set: x.HasRelease, us: x.ReleaseUs}
-		in.fixedSucc[row] = instant{set: x.HasFinishBy, us: x.FinishByUs}
+		in.fixedSucc[row] = model.MaybeEndpoint{OK: x.HasFinishBy, E: model.Endpoint{At: x.FinishByUs}}
 	}
-	return f.runChain(env, in, true).hard
+	return f.runChain(env, in, true, false).hard
 }

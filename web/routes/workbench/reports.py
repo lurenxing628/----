@@ -77,13 +77,13 @@ def _read(export=False, operation_ref=None):
                     operation_ref=None,
                 )
             # 读事务已释放：下面只在内存里投影已读出的结果，仍占着读额度。
-            data, rows, decision = report_export_cohort(
+            data, rows, row_count = report_export_cohort(
                 project_report_facts(read), snap.as_of, topic, page, include_summary=format_name == "xlsx"
             )
             data["columns"] = public_columns(topic)
         snapshot = snap.export_snapshot()
-        # 读事务和读额度都已释放：文件只用已读出的结果生成；CSV 在发送时边编码边输出，不挡别人提交写入。
-        return download_response(export_table(reader.engine, data, rows, snapshot, format_name, decision), snapshot)
+        # 读事务和读额度都已释放：文件只用已读出的结果生成，不挡别人提交写入。
+        return download_response(export_table(data, rows, snapshot, format_name, row_count), snapshot)
     else:
         for _ in range(3):
             facts = cached_report_facts(reader, scope, snap, include_choices=True)

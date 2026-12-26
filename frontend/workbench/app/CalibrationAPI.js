@@ -1,6 +1,7 @@
-import APSWorkbenchTransport from './shared/network/transport.js';
 import ResourceTableFilterModel from './ResourceTableFilterModel.js';
-import { object, ref48, failure } from './shared/contract/kit.js';
+import { failure, object, ref48 } from './shared/contract/kit.js';
+import { CALIBRATION_SORT_LABELS as sorts } from './shared/generated/workbench-terms.generated.js';
+import APSWorkbenchTransport from './shared/network/transport.js';
 
 const base = '/api/workbench/v1/calibration';
 const defaults = {
@@ -14,15 +15,6 @@ const defaults = {
   sort: 'part_no',
   direction: 'asc',
   column_filters: {},
-};
-const sorts = {
-  part_no: '图号',
-  operation_label: '工序名称',
-  old_unit_hours: '原单件定额',
-  suggested_unit_hours: '建议单件定额',
-  sample_count: '可用记录数',
-  absolute_deviation_percent: '绝对偏差',
-  status: '状态',
 };
 
 function input(value = {}) {
@@ -86,10 +78,44 @@ async function readView(value, signal, checkSuggestionRef) {
   return APSWorkbenchTransport.read(base, encode(wanted), { signal });
 }
 
-async function detail(value, query, signal) {
+function samplePagingParams(paging = {}) {
+  if (!object(paging)) throw failure('完工记录分页条件无效。');
+  const allowed = ['excluded_page', 'excluded_size', 'unbound_page', 'unbound_size', 'sample_ref'];
+  if (Object.keys(paging).some((key) => !allowed.includes(key))) throw failure('完工记录分页条件不受支持。');
+  const result = {};
+  for (const key of ['excluded_page', 'unbound_page']) {
+    if (paging[key] === undefined) continue;
+    if (!Number.isInteger(paging[key]) || paging[key] < 1 || paging[key] > 1000000) throw failure('完工记录页码无效。');
+    result[key] = paging[key];
+  }
+  for (const key of ['excluded_size', 'unbound_size']) {
+    if (paging[key] === undefined) continue;
+    if (!Number.isInteger(paging[key]) || paging[key] < 1 || paging[key] > 100) throw failure('完工记录每页条数无效。');
+    result[key] = paging[key];
+  }
+  if (paging.sample_ref !== undefined && paging.sample_ref !== null) {
+    if (!ref48(paging.sample_ref)) throw failure('已选完工记录编号无效。');
+    result.sample_ref = paging.sample_ref;
+  }
+  return result;
+}
+
+async function detail(value, query, signal, paging = {}) {
   const wanted = input(query);
   if (!ref48(value) || !wanted.snapshot_ref) throw failure('所选记录或数据版本缺失。');
-  return APSWorkbenchTransport.read(base + '/' + value, encode(wanted), { signal });
+  return APSWorkbenchTransport.read(
+    base + '/' + value,
+    { ...encode(wanted), ...samplePagingParams(paging) },
+    { signal },
+  );
+}
+
+async function sampleReports(value, sampleRef, query, signal) {
+  const wanted = input(query);
+  if (!ref48(value) || !ref48(sampleRef) || !wanted.snapshot_ref) throw failure('所选完工记录或数据版本缺失。');
+  return APSWorkbenchTransport.read(base + '/' + value + '/samples/' + sampleRef + '/reports', encode(wanted), {
+    signal,
+  });
 }
 
 // 建议行里被模板采用绑定的事实：CalibrationAdoptionAPI.binding 直接按这组键提取绑定字段。
@@ -175,6 +201,7 @@ const facetSelection = (kind, request, signal) => facet(kind, request, signal, t
 const CalibrationAPI = {
   readView,
   detail,
+  sampleReports,
   download,
   input,
   initial,
@@ -190,6 +217,7 @@ export {
   CalibrationAPI,
   readView,
   detail,
+  sampleReports,
   download,
   input,
   initial,

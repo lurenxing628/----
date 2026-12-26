@@ -1,12 +1,20 @@
-import React from './shared/runtime/react.js';
-import C from './resource-contract.js';
 import P from './ProcessContract.js';
-import { Button, ErrorBox, FieldCell, Issues, Search as ControlSearch } from './ResourceControls.jsx';
-import WorkbenchFormat from './WorkbenchFormat.js';
+import {
+  Button,
+  Search as ControlSearch,
+  ErrorBox,
+  FieldCell,
+  Issues,
+  useFormErrorReveal,
+  useRevealSignal,
+} from './ResourceControls.jsx';
 import { Pager as ResourceTablePager } from './ResourceTables.jsx';
+import C from './resource-contract.js';
+import { failure, ref48 } from './shared/contract/kit.js';
+import React from './shared/runtime/react.js';
+import WorkbenchFormat from './WorkbenchFormat.js';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import WorkbenchTerms from './WorkbenchTerms.js';
-import { failure, ref48 } from './shared/contract/kit.js';
 
 const active = (entity) => entity.operations.filter((row) => row.status === 'active');
 function groupMembers(entity, groupRef) {
@@ -178,12 +186,16 @@ function Groups({
   empty = '尚无外协组记录。',
   focusRef = null,
   error = null,
+  active = true,
 }) {
   const selected = new Set(discarded),
     changed = new Set(affected);
   const paging = usePage(rows, focusRef),
-    root = React.useRef(null);
+    root = React.useRef(null),
+    locate = useRevealSignal();
+  const groupTarget = onTotal && error ? errorPage(error, rows, paging.page.size, ['total_days'], 'groups') : null;
   useFocus(root, focusRef, paging.page.number);
+  useFormErrorReveal({ error: locate.signal, scopeRef: root, active });
   return (
     <section ref={root}>
       <h3>{title}</h3>
@@ -276,6 +288,7 @@ function Groups({
             </table>
           </div>
           <Pager paging={paging} disabled={disabled} />
+          {groupTarget && <LocateError paging={paging} target={groupTarget} locate={locate} disabled={disabled} />}
         </>
       )}
     </section>
@@ -494,29 +507,47 @@ function useDraft({
   };
 }
 const snapshotOf = (read) => read.meta.snapshot_ref;
-// 出错工序所在的页：字段路径 operations.<工序编号>.<项> 只认本页负责的项（keys），按工序在未筛选列表里的位置和当前每页条数换算，
-// 取第一道出错的工序。归属、工时页共用同一份命令，别页的被拒不会在这里定位。
-function errorPage(error, operations, size, keys) {
-  const paths = new Set(C.fieldErrors(error).map((row) => row.path));
-  const index = operations.findIndex((row) => keys.some((key) => paths.has('operations.' + row.ref + '.' + key)));
-  return index < 0 ? null : Math.floor(index / size) + 1;
+// 出错记录所在的页与首个字段：字段路径 <prefix>.<记录编号>.<项> 只认本作用域负责的项（keys），按记录在未筛选真实分页列表里的位置
+// 和当前每页条数换算，返回 { page, field }（field 保留原始 { path, message }）。归属、工时页共用同一份命令，别页的被拒不会在这里定位。
+function errorPage(error, rows, size, keys, prefix = 'operations') {
+  const byPath = new Map();
+  for (const field of C.fieldErrors(error)) {
+    if (!byPath.has(field.path)) byPath.set(field.path, field);
+  }
+  if (!byPath.size) return null;
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index];
+    for (const key of keys) {
+      const field = byPath.get(prefix + '.' + row.ref + '.' + key);
+      if (field) return { page: Math.floor(index / size) + 1, field };
+    }
+  }
+  return null;
 }
-// 总错误框只显示本页检查的错误，命令错误由详情页统一显示；分页的工序表另传 paging 与 errorPage 算出的 page。
-function Feedback({ model, disabled, paging, page }) {
+function LocateError({ paging, target, locate, disabled }) {
+  return (
+    <Button
+      icon="arrow-right"
+      disabled={disabled}
+      onClick={() => {
+        paging.setQuery('');
+        paging.setNumber(target.page);
+        locate.trigger({ fields: [target.field] });
+      }}
+    >
+      定位到第 {target.page} 页
+    </Button>
+  );
+}
+// 总错误框只显示本页检查的错误，命令错误由详情页统一显示；分页表另传 paging、errorPage 算出的 target 与一次性定位信号 locate。
+function Feedback({ model, disabled, paging, target, locate, errorRef, locateRef }) {
   return (
     <>
-      <ErrorBox error={model.error} />
-      {page && (
-        <Button
-          icon="arrow-right"
-          disabled={disabled}
-          onClick={() => {
-            paging.setQuery('');
-            paging.setNumber(page);
-          }}
-        >
-          定位到第 {page} 页
-        </Button>
+      <ErrorBox ref={errorRef} error={model.error} />
+      {target && (
+        <span ref={locateRef}>
+          <LocateError paging={paging} target={target} locate={locate} disabled={disabled} />
+        </span>
       )}
       {(model.needsRefresh || model.busy) && !model.retired && (
         <Button icon="refresh-cw" busy={model.busy} disabled={disabled} onClick={model.reload}>

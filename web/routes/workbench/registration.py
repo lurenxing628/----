@@ -36,7 +36,6 @@ from .scheduling_jobs import register_scheduling_job_routes
 from .system_routes import register_system_maintenance_routes
 from .trial import register_trial_routes
 from .trial_adoption import register_trial_adoption_routes
-from .trial_adoption_history import register_trial_adoption_history_routes
 
 register_material_routes(bp)
 register_resource_routes(bp)
@@ -73,6 +72,5 @@ register_master_overview_routes(bp)
 register_system_maintenance_routes(bp)
 register_trial_routes(bp)
 register_trial_adoption_routes(bp)
-register_trial_adoption_history_routes(bp)
 
 __all__ = ["bp"]

@@ -1,13 +1,10 @@
 """同次比较目录、数值和差值直接写入离线总览。"""
 
-import codecs
-import csv
-from tempfile import SpooledTemporaryFile
 from types import MappingProxyType
 from typing import Any, Dict, Optional, Sequence, Tuple
 
 from core.models.enums import BATCH_PRIORITY_LABELS, SOURCE_TYPE_LABELS
-from core.models.workbench_action_values import FileDownload
+from core.models.workbench_action_values import SpooledFileDownload
 from core.models.workbench_run_baseline import occupied_resources
 from core.models.workbench_run_candidate import reject
 from core.models.workbench_terms import (
@@ -35,7 +32,11 @@ from core.services.common.excel_templates import (
     mark_xlsx_text_cell,
     validate_xlsx_cell,
 )
-from core.services.workbench.facts.bounded_export_stream import save_workbook_bytes
+from core.services.workbench.facts.bounded_export_stream import (
+    save_workbook_stream,
+    spooled_csv_stream,
+    spooled_csv_stream_with_count,
+)
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.decision_metrics import metric_definitions
 from core.services.workbench.facts.execution_projection import EXECUTION_STATE_TEXT
@@ -845,42 +846,44 @@ def _export_context(source):
 def write_run_decision_export(data, snapshot, fmt, section="overview"):
     if fmt == "csv" and section in ("recommendation", "process"):
         csv_table = recommendation_csv(data, snapshot) if section == "recommendation" else process_csv(data, snapshot)
-        return FileDownload("排产方案对比.csv", "text/csv; charset=utf-8", csv_bytes(*csv_table), len(csv_table[1]))
+        return SpooledFileDownload(
+            "排产方案对比.csv", "text/csv; charset=utf-8", csv_stream(*csv_table), len(csv_table[1])
+        )
     tables = {}
     resource_codes = data["export_resource_codes"]
     if section in ("overview", "all"):
-        tables["方案总览"] = (HEADERS, list(overview_rows(data)))
+        tables["方案总览"] = (HEADERS, overview_rows(data))
     if section in ("batches", "all"):
         tables[DETAIL_TITLES["batches"]] = (
             BATCH_HEADERS,
-            list(batch_rows(data["export_batches"], baseline_available=data["baseline"]["state"] == "available")),
+            batch_rows(data["export_batches"], baseline_available=data["baseline"]["state"] == "available"),
         )
     if section in ("operations", "all"):
         tables[DETAIL_TITLES["operations"]] = (
             OPERATION_HEADERS,
-            list(operation_rows(data["export_operations"], resource_codes=resource_codes)),
+            operation_rows(data["export_operations"], resource_codes=resource_codes),
         )
     if section in ("resources", "all"):
-        tables[DETAIL_TITLES["resources"]] = (RESOURCE_HEADERS, list(resource_rows(data["export_resources"])))
+        tables[DETAIL_TITLES["resources"]] = (RESOURCE_HEADERS, resource_rows(data["export_resources"]))
     if section == "resource-days" or section == "all" and "export_resource_days" in data:
         period_document = data["export_resource_days"]
         tables[PERIOD_TITLES[period_document["filters"]["grain"]]] = (
             RESOURCE_DAY_HEADERS,
-            list(resource_day_rows(period_document)),
+            resource_day_rows(period_document),
         )
         if fmt == "xlsx":
-            tables["资源冲突"] = (RESOURCE_CONFLICT_HEADERS, list(resource_conflict_rows(data["export_resource_days"])))
+            tables["资源冲突"] = (RESOURCE_CONFLICT_HEADERS, resource_conflict_rows(data["export_resource_days"]))
     if fmt == "xlsx" and section in ("resources", "resource-days", "all"):
         tables["覆盖工序"] = (COVERAGE_OPERATION_HEADERS, data["export_coverage_operations"])
     if section in ("preparation", "all"):
         tables[DETAIL_TITLES["preparation"]] = (
             PREPARATION_HEADERS,
-            list(preparation_rows(data["export_preparation"], resource_codes=resource_codes)),
+            preparation_rows(data["export_preparation"], resource_codes=resource_codes),
         )
     if section in ("changeovers", "all"):
         tables[DETAIL_TITLES["changeovers"]] = (
             CHANGEOVER_HEADERS,
-            list(changeover_rows(data["export_changeovers"], resource_codes=resource_codes)),
+            changeover_rows(data["export_changeovers"], resource_codes=resource_codes),
         )
     if section in ("recommendation", "all"):
         tables.update(recommendation_export_tables(data, snapshot))
@@ -892,28 +895,24 @@ def write_run_decision_export(data, snapshot, fmt, section="overview"):
             identities = data["export_identities"]
             prefix = [data["baseline"]["label"], identities["selected_label"], identities["recommended_label"]]
             headers = _SINGLE_DETAIL_CSV_IDENTITY_HEADERS + headers
-            rows = [prefix + row for row in rows]
-        content = csv_bytes(headers, rows)
+            rows = (prefix + row for row in rows)
+        stream, count = spooled_csv_stream_with_count(headers, _csv_values(rows))
     else:
-        content = _xlsx(data, snapshot, tables)
+        stream, count = _xlsx(data, snapshot, tables)
     mime = (
         "text/csv; charset=utf-8"
         if fmt == "csv"
         else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     )
-    return FileDownload("排产方案对比." + fmt, mime, content, sum(len(rows) for _, rows in tables.values()))
+    return SpooledFileDownload("排产方案对比." + fmt, mime, stream, count)
 
 
-def csv_bytes(headers, rows):
-    with SpooledTemporaryFile(max_size=4 * 1024 * 1024, mode="w+b") as buffer:
-        text = codecs.getwriter("utf-8-sig")(buffer)
-        writer = csv.writer(text, lineterminator="\r\n")
-        writer.writerow(headers)
-        for row in rows:
-            writer.writerow([csv_cell(value) for value in row])
-        text.flush()
-        buffer.seek(0)
-        return buffer.read()
+def _csv_values(rows):
+    return ([csv_cell(value) for value in row] for row in rows)
+
+
+def csv_stream(headers, rows):
+    return spooled_csv_stream(headers, _csv_values(rows))
 
 
 def append_sheet_row(
@@ -946,6 +945,7 @@ def _xlsx(data, snapshot, tables):
     import openpyxl
 
     wb = openpyxl.Workbook(write_only=True)
+    count = 0
     try:
         for title, (headers, rows) in tables.items():
             sheet = wb.create_sheet(title)
@@ -953,6 +953,7 @@ def _xlsx(data, snapshot, tables):
             append_sheet_row(sheet, headers)
             for row in rows:
                 append_sheet_row(sheet, row)
+                count += 1
         sheet = wb.create_sheet("指标计算方式")
         append_sheet_row(sheet, DEFINITION_HEADERS)
         for row in definition_rows(data):
@@ -962,7 +963,7 @@ def _xlsx(data, snapshot, tables):
             append_sheet_row(sheet, row)
         for ws in wb.worksheets:
             preserve_carriage_returns(ws)
-        return save_workbook_bytes(wb)
+        return save_workbook_stream(wb), count
     finally:
         close_write_only_sheets(wb.worksheets)
         wb.close()

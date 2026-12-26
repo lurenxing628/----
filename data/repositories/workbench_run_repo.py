@@ -61,8 +61,7 @@ _OFFICIAL_IF_RESOURCE_SQL = (
     "FROM WorkbenchRunDecisionReadModels WHERE run_ref=?"
 )
 _SIDE_BATCH_INSERT_SQL = (
-    "INSERT INTO WorkbenchRunSideBatches(run_ref,side_key,batch_ref,batch_label,"
-    "status,deferred_count,unplanned_count,detail_json) VALUES (?,?,?,?,?,?,?,?)"
+    "INSERT INTO WorkbenchRunSideBatches(run_ref,side_key,batch_ref,batch_label,detail_json) VALUES (?,?,?,?,?)"
 )
 _OP_CATALOG_INSERT_SQL = (
     "INSERT INTO WorkbenchRunOperationCatalog(run_ref,operation_ref,batch_ref,batch_label,sequence,"
@@ -177,9 +176,6 @@ def encode_decision_read_models(read_models):
             "side_key": row["side_key"],
             "batch_ref": row["batch_ref"],
             "batch_label": row["batch_label"],
-            "status": row["status"],
-            "deferred_count": row["deferred_count"],
-            "unplanned_count": row["unplanned_count"],
             "detail_json": canonical_json(row["detail"]),
         }
         for row in read_models["side_batches"]
@@ -586,9 +582,6 @@ class WorkbenchRunRepository:
                         r["side_key"],
                         r["batch_ref"],
                         r["batch_label"],
-                        r["status"],
-                        r["deferred_count"],
-                        r["unplanned_count"],
                         r["detail_json"],
                     )
                     for r in side_batches

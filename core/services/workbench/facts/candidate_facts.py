@@ -13,7 +13,7 @@ from core.services.execution.projection import execution_report_timeline
 
 from .archived_capture import ArchivedFactsCapture
 from .arrangement_segments import HistorySegment
-from .candidate_values import corrupt, gap, is_blob_metadata, number
+from .candidate_values import corrupt, gap, number
 from .history_documents import HistoryDocuments
 from .plan_closeout import is_valid_completed_execution
 from .preflight_checks import ExternalContextVerdicts
@@ -421,7 +421,7 @@ class GenerationFacts:
         due: DueDateRecord,
     ):
         """``op`` carries the operation's ``seq``, ``piece_id``, ``op_type_name`` and ``source`` and ``batch`` its batch's
-        ``batch_id`` and ``due_date``, which ``due`` holds parsed; ``supplier`` is the operation's own (``None`` naming
+        ``batch_id`` (its parsed due date is in ``due``); ``supplier`` is the operation's own (``None`` naming
         none), arranged or not; ``gaps`` already holds the execution's own."""
         return {
             "operation_ref": ref,
@@ -435,7 +435,7 @@ class GenerationFacts:
             "piece_id": op["piece_id"],
             "quantity": quantity,
             "batch_quantity": batch_quantity,
-            **_stored_date(due, batch["due_date"], gaps),
+            **_stored_date(due, gaps),
             "execution_at_generation": execution,
             "data_gaps": gaps,
             **process_type,
@@ -471,15 +471,9 @@ class GenerationFacts:
         return {"process_type_ref": ref, "process_type_label": label}
 
 
-def _stored_date(due: DueDateRecord, value, gaps):
-    """A batch head's parsed due date (``due``, from its stored ``value``) as labels carry it, with its gap."""
+def _stored_date(due: DueDateRecord, gaps):
+    """A batch head's parsed due date (``due``) as labels carry it, with its gap when unrecorded."""
     due_date, _deadline, due_state, due_issue = due
     if due_issue is not None:
-        if due_issue == "due_date_missing":
-            code = "not_recorded"
-        elif is_blob_metadata(value):
-            code = "blob_metadata"
-        else:
-            code = "invalid_stored_value"
-        gaps.append(gap("due_date", code))
+        gaps.append(gap("due_date", "not_recorded"))
     return {"due_date": due_date, "due_state": due_state, "due_issue": due_issue}

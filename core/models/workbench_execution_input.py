@@ -4,7 +4,7 @@ import re
 from datetime import datetime
 from typing import Dict, NoReturn, Optional, Sequence
 
-from core.models.enums import REPORT_REVISION_ACTION_VALUES, REPORT_SOURCE_VALUES, ReportSource
+from core.models.enums import REPORT_REVISION_ACTION_VALUES, ReportSource
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.shared.key_sets import keys_conform
 from core.shared.refs import is_ref
@@ -103,14 +103,13 @@ def _validate_field(key, value, *, parsed_times: Optional[Dict[str, datetime]] =
         reject("报工里的文字填写不对或太长。", fields=(key,))
 
 
-def _validate_create(result):
-    result.setdefault("source", ReportSource.MANUAL.value)
-    if result["source"] not in REPORT_SOURCE_VALUES:
-        reject("报工来源只能是手工或 Excel。", fields=("source",))
-    if "report_no" in result and (
-        not result["report_no"].strip() or result["report_no"] != result["report_no"].strip()
-    ):
-        reject("报工单号不能为空或包含首尾空格。", fields=("report_no",))
+def _validate_create(result, *, from_file: bool):
+    if from_file:
+        if not result["report_no"].strip() or result["report_no"] != result["report_no"].strip():
+            reject("报工单号不能为空或包含首尾空格。", fields=("report_no",))
+        result["source"] = ReportSource.EXCEL.value
+    else:
+        result["source"] = ReportSource.MANUAL.value
 
 
 def require_actual_data(payload):
@@ -135,14 +134,30 @@ def _validate_revision(action, result):
         reject("没有填写要补齐或更正的内容。")
 
 
-def normalize_report_input(action, payload, *, parsed_times: Optional[Dict[str, datetime]] = None):
+def normalize_report_input(
+    action,
+    payload,
+    *,
+    parsed_times: Optional[Dict[str, datetime]] = None,
+    from_file: bool = False,
+):
     """``temporary_cover`` 缺省时新报工为否、补齐与更正沿用原记录（``production_report_prepare`` 定这一条修订的取值），
-    所以准入不补它；``grant_machine_permission`` 缺省为否。两个选择只由现场报工表单发出，Excel 导入的行不带。"""
+    所以准入不补它；``grant_machine_permission`` 缺省为否。两个选择只由现场报工表单发出，Excel 导入的行不带。
+    公开表单与外协同步（``from_file=False``）禁止自传 ``source`` 或 ``report_no``；仅内部文件导入（``from_file=True``）
+    要求携带预配号或既有单号 ``report_no`` 并由服务端固定写入 ``source="excel"``。"""
     if action not in REPORT_REVISION_ACTION_VALUES or type(payload) is not dict:
         reject("报工动作或输入结构无效。", status=400)
-    extra = {"declared_operator", *REPORT_CHOICE_FIELDS}
-    extra |= {"source", "report_no"} if action == "create" else {"original_revision_ref", "reason"}
-    if not keys_conform(payload, (), set(REPORT_FIELDS) | extra):
+    if action == "create":
+        if from_file:
+            required = ("report_no",)
+            allowed = set(REPORT_FIELDS) | {"report_no"}
+        else:
+            required = ()
+            allowed = set(REPORT_FIELDS) | {"declared_operator", *REPORT_CHOICE_FIELDS}
+    else:
+        required = ()
+        allowed = set(REPORT_FIELDS) | {"declared_operator", *REPORT_CHOICE_FIELDS, "original_revision_ref", "reason"}
+    if not keys_conform(payload, required, allowed):
         reject("报工内容含有不支持的项，请刷新页面后重试。", status=400)
     result = dict(payload)
     for key, value in result.items():
@@ -151,7 +166,7 @@ def normalize_report_input(action, payload, *, parsed_times: Optional[Dict[str, 
     if result["grant_machine_permission"] and result.get("temporary_cover", False):
         reject("「仅本次临时顶班」和「永久加入授权」只能选一个。", fields=REPORT_CHOICE_FIELDS)
     if action == "create":
-        _validate_create(result)
+        _validate_create(result, from_file=from_file)
     else:
         _validate_revision(action, result)
     result.setdefault("declared_operator", "")
@@ -171,6 +186,8 @@ def normalize_report_void_input(report_ref, payload):
         result[key] = value.strip()
     if not result["reason"]:
         reject("请填写撤销原因，原报工和更正记录会保留。", fields=("reason",))
+    if not result["declared_operator"]:
+        reject("请填写经办人。", fields=("declared_operator",))
     return result
 
 

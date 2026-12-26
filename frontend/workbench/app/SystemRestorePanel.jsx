@@ -1,9 +1,10 @@
-import React, { createPortal } from './shared/runtime/react.js';
+import { useFormErrorReveal } from './ResourceControls.jsx';
+import SystemMaintenanceAPI from './SystemMaintenanceAPI.js';
 import C from './SystemMaintenanceControls.jsx';
 import R from './SystemRestoreStatus.js';
-import SystemMaintenanceAPI from './SystemMaintenanceAPI.js';
-import { WorkbenchReference } from './WorkbenchReferences.jsx';
+import React, { createPortal } from './shared/runtime/react.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
+import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import WorkbenchTerms from './WorkbenchTerms.js';
 
 function pickActiveRecord(candidates, hostJob) {
@@ -34,7 +35,10 @@ function SystemRestorePanel({ command, theme, onSetTheme }) {
     [busy, setBusy] = React.useState(false),
     [notice, setNotice] = React.useState('');
   const screen = React.useRef(null),
-    controller = React.useRef(null);
+    controller = React.useRef(null),
+    problemRef = React.useRef(null),
+    activeErrorRef = React.useRef(null),
+    downloadErrorRef = React.useRef(null);
   React.useEffect(() => {
     if (!reference && currentJobRef) setReference(currentJobRef);
   }, [currentJobRef]);
@@ -42,18 +46,10 @@ function SystemRestorePanel({ command, theme, onSetTheme }) {
     const root = document.getElementById('root'),
       previous = root && root.inert,
       focus = document.activeElement;
-    const savedURL = location.href,
-      savedState = history.state;
-    const stay = (event) => {
-      event.stopImmediatePropagation();
-      history.replaceState(savedState, '', savedURL);
-    };
     if (root) root.inert = true;
     if (screen.current) screen.current.focus();
-    window.addEventListener('popstate', stay, true);
     return () => {
       if (root) root.inert = previous;
-      window.removeEventListener('popstate', stay, true);
       if (controller.current) controller.current.abort();
       if (focus && focus.isConnected) focus.focus();
     };
@@ -66,35 +62,37 @@ function SystemRestorePanel({ command, theme, onSetTheme }) {
   const description = R.describe(host, op, activeOp, inFlightRestore),
     waiting = busy || command.busy || command.hostBusy;
   const problem = error || command.hostError || command.error;
+  useFormErrorReveal({ error: [error, command.hostError, command.error], scopeRef: screen, feedbackRef: problemRef });
+  useFormErrorReveal({ error: activeError, scopeRef: screen, feedbackRef: activeErrorRef });
+  useFormErrorReveal({ error: downloadError, scopeRef: screen, feedbackRef: downloadErrorRef });
   const diagnosticReference = queried ? queriedReference : currentJobRef;
-  const diagnosticQueryError = queried ? error : command.hostError;
+  const diagnosticQueryError = queried ? null : command.hostError;
   async function lookup(event) {
     event.preventDefault();
     if (waiting) return;
     const trimmed = reference.trim();
-    if (activeRecord) setActiveResult(activeRecord);
     setBusy(true);
     setError(null);
-    setActiveError(null);
     setDownloadError(null);
     setNotice('');
-    setQueried(true);
-    setQueriedReference(trimmed);
-    setQueriedResult(null);
-    controller.current = new AbortController();
+    const nextController = new AbortController();
+    controller.current = nextController;
     try {
-      const value = await SystemMaintenanceAPI.lookupJob(trimmed, controller.current.signal);
+      const value = await SystemMaintenanceAPI.lookupJob(trimmed, nextController.signal);
+      if (activeRecord) setActiveResult(activeRecord);
+      setQueried(true);
+      setQueriedReference(trimmed);
       setQueriedResult(value);
+      setActiveError(null);
       command.syncLookup(value);
-      const effectiveHost = value.host || host;
-      const activeJobRef = effectiveHost && effectiveHost.state !== 'ready' ? effectiveHost.job_ref || hostJob : '';
+      const activeJobRef = value.host.state !== 'ready' ? value.host.job_ref || hostJob : '';
       if (
         activeJobRef &&
         activeJobRef !== trimmed &&
         !(activeOp && activeOp.job_ref === activeJobRef && activeOp.terminal)
       ) {
         try {
-          const activeValue = await SystemMaintenanceAPI.lookupJob(activeJobRef, controller.current.signal);
+          const activeValue = await SystemMaintenanceAPI.lookupJob(activeJobRef, nextController.signal);
           if (activeValue.kind === 'file_operation') setActiveResult(activeValue);
           else setActiveResult(null);
           command.syncLookup(activeValue);
@@ -109,7 +107,7 @@ function SystemRestorePanel({ command, theme, onSetTheme }) {
       if (lookupProblem.name === 'AbortError') return;
       setError(lookupProblem);
     } finally {
-      setBusy(false);
+      if (!nextController.signal.aborted && controller.current === nextController) setBusy(false);
     }
   }
   const fileLabel =
@@ -170,9 +168,9 @@ function SystemRestorePanel({ command, theme, onSetTheme }) {
             {description.state}
           </h2>
           <p className="sm-notice">{description.guidance}</p>
-          <C.ErrorBox error={problem} />
+          <C.ErrorBox ref={problemRef} error={problem} />
           {activeError && (
-            <div className="sm-notice sm-tone-warning" role="alert" data-restore-active-error>
+            <div ref={activeErrorRef} className="sm-notice sm-tone-warning" role="alert" data-restore-active-error>
               <p>
                 所查历史维护记录已读取，但当前活动维护单{hostJob ? '（' + hostJob + '）' : ''}
                 读取失败；当前系统维护结果仍待确认，请点「重新查询状态」继续核对。
@@ -183,7 +181,7 @@ function SystemRestorePanel({ command, theme, onSetTheme }) {
           {waiting && <p role="status">正在查询维护状态…</p>}
           {notice && <p role="status">{notice}</p>}
           {downloadError && (
-            <div data-restore-download-error>
+            <div ref={downloadErrorRef} data-restore-download-error>
               <C.ErrorBox error={downloadError} fallback="维护诊断导出失败，请重试。" />
             </div>
           )}
@@ -274,7 +272,7 @@ function SystemRestorePanel({ command, theme, onSetTheme }) {
                   onChange={(event) => setReference(event.target.value)}
                 />
               </label>
-              <C.Button icon="search" type="submit" busy={waiting} disabled={!reference.trim()}>
+              <C.Button icon="search" type="submit" busy={waiting}>
                 查询维护结果
               </C.Button>
             </div>

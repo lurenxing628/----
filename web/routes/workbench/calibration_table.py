@@ -108,13 +108,13 @@ def _compute_calibration_chassis(
         revs = content["revisions"]
         content_fp = fact_value(content)
         publish_binding(content_fp)
-        return revs, content_fp, service.read(query)
+        return revs, content_fp, service.read(query, as_of=as_of)
 
     def project(
         loaded: Tuple[Dict[str, int], Tuple[str, bytes], CalibrationRows],
     ) -> CalibrationEvaluatedChassis:
         revs, content_fp, rows = loaded
-        evaluation = evaluate_calibration(rows, as_of=as_of)
+        evaluation = evaluate_calibration(rows)
         return CalibrationEvaluatedChassis(revisions=revs, content_fp=content_fp, evaluation=evaluation)
 
     def encode(chassis: CalibrationEvaluatedChassis) -> CachedValue[CalibrationEvaluatedChassis]:

@@ -71,10 +71,9 @@ def _active_identity(
 
 
 def _supplier_references(catalog: Mapping[str, List[Dict[str, Any]]]) -> Dict[str, Any]:
-    """改派判定读到的两家供应商的行、停用原因与承接工种，按主键排好，供工艺事实范围的指纹绑定。"""
+    """改派判定读到的两家供应商的行与承接工种，按主键排好，供工艺事实范围的指纹绑定。"""
     return {
         "Suppliers": sorted(catalog["Suppliers"], key=lambda row: row["supplier_id"]),
-        "WorkbenchSupplierProfiles": sorted(catalog["WorkbenchSupplierProfiles"], key=lambda row: row["supplier_id"]),
         "WorkbenchSupplierOpTypes": sorted(
             catalog["WorkbenchSupplierOpTypes"], key=lambda row: (row["supplier_id"], row["op_type_id"])
         ),
@@ -261,10 +260,8 @@ class WorkbenchProcessSupplierReassignService:
             state = scope.state_fingerprint(shared_dictionaries=_supplier_references(catalog))
 
         suppliers_by_id = {row["supplier_id"]: row for row in catalog["Suppliers"]}
-        profiles_by_id = {row["supplier_id"]: row for row in catalog["WorkbenchSupplierProfiles"]}
         to_supplier = suppliers_by_id[to_id]
-        to_profile = profiles_by_id.get(to_id)
-        if to_supplier["status"] != "active" or (to_profile is not None and to_profile["inactive_reason"] is not None):
+        if to_supplier["status"] != "active":
             raise WorkbenchCommandRejected(
                 "constraint_conflict",
                 "新供应商当前不可用，不能改派给它。请改选其他可用供应商。",

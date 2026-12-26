@@ -31,18 +31,18 @@ _RECEIPT_READ_COLUMNS = (
 # EXISTS 检索绝不因 JOIN 产生重复行）；COUNT(*) 与分页 SELECT 共用同一 WHERE 谓词。
 _RECEIPT_SEARCH_PREDICATE = (
     "("
-    "instr(lower(COALESCE(json_extract(WorkbenchOutsourcingReceipts.origin_json, '$.batch.business_code'), '')), lower(?))>0 OR "
-    "instr(lower(COALESCE(json_extract(WorkbenchOutsourcingReceipts.origin_json, '$.batch.label'), '')), lower(?))>0 OR "
-    "instr(lower(COALESCE(json_extract(WorkbenchOutsourcingReceipts.origin_json, '$.part.business_code'), '')), lower(?))>0 OR "
-    "instr(lower(COALESCE(json_extract(WorkbenchOutsourcingReceipts.origin_json, '$.part.label'), '')), lower(?))>0 OR "
-    "instr(lower(COALESCE(json_extract(WorkbenchOutsourcingReceipts.origin_json, '$.supplier.business_code'), '')), lower(?))>0 OR "
-    "instr(lower(COALESCE(json_extract(WorkbenchOutsourcingReceipts.origin_json, '$.supplier.label'), '')), lower(?))>0 OR "
-    "instr(lower(WorkbenchOutsourcingReceipts.declared_operator), lower(?))>0 OR "
+    "instr(aps_casefold(COALESCE(json_extract(WorkbenchOutsourcingReceipts.origin_json, '$.batch.business_code'), '')), ?)>0 OR "
+    "instr(aps_casefold(COALESCE(json_extract(WorkbenchOutsourcingReceipts.origin_json, '$.batch.label'), '')), ?)>0 OR "
+    "instr(aps_casefold(COALESCE(json_extract(WorkbenchOutsourcingReceipts.origin_json, '$.part.business_code'), '')), ?)>0 OR "
+    "instr(aps_casefold(COALESCE(json_extract(WorkbenchOutsourcingReceipts.origin_json, '$.part.label'), '')), ?)>0 OR "
+    "instr(aps_casefold(COALESCE(json_extract(WorkbenchOutsourcingReceipts.origin_json, '$.supplier.business_code'), '')), ?)>0 OR "
+    "instr(aps_casefold(COALESCE(json_extract(WorkbenchOutsourcingReceipts.origin_json, '$.supplier.label'), '')), ?)>0 OR "
+    "instr(aps_casefold(WorkbenchOutsourcingReceipts.declared_operator), ?)>0 OR "
     "EXISTS ("
     "SELECT 1 FROM json_each(WorkbenchOutsourcingReceipts.origin_json, '$.operations') op "
-    "WHERE instr(lower(COALESCE(json_extract(op.value, '$.business_code'), '')), lower(?))>0 "
-    "OR instr(lower(COALESCE(json_extract(op.value, '$.label'), '')), lower(?))>0 "
-    "OR instr(lower(COALESCE(json_extract(op.value, '$.piece'), '')), lower(?))>0"
+    "WHERE instr(aps_casefold(COALESCE(json_extract(op.value, '$.business_code'), '')), ?)>0 "
+    "OR instr(aps_casefold(COALESCE(json_extract(op.value, '$.label'), '')), ?)>0 "
+    "OR instr(aps_casefold(COALESCE(json_extract(op.value, '$.piece'), '')), ?)>0"
     ")"
     ")"
 )
@@ -120,22 +120,36 @@ class WorkbenchOutsourcingRepository:
             }
         return captured
 
-    def all_receipt_facts(self, limit: int):
-        """Read up to limit + 1 receipt rows; return (count_or_overflow, decoded_map)."""
-        rows = self.conn.execute(
-            "SELECT " + _RECEIPT_READ_COLUMNS + " FROM WorkbenchOutsourcingReceipts ORDER BY outsourcing_ref LIMIT ?",
-            (limit + 1,),
-        ).fetchall()
-        if len(rows) > limit or not rows:
-            return len(rows), {}
-        members = self._members([row["outsourcing_ref"] for row in rows])
-        return len(rows), {
-            row["outsourcing_ref"]: {
-                "header": self._header(row, members[row["outsourcing_ref"]]),
-                "latest": self._latest(row),
-            }
-            for row in rows
-        }
+    def iter_receipt_chunks(self, *, chunk_size: int = 500):
+        """Stream all receipt rows with members in primary-key order without a global row cap."""
+        last_ref: Optional[str] = None
+        while True:
+            if last_ref is None:
+                rows = self.conn.execute(
+                    "SELECT "
+                    + _RECEIPT_READ_COLUMNS
+                    + " FROM WorkbenchOutsourcingReceipts ORDER BY outsourcing_ref LIMIT ?",
+                    (chunk_size,),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT "
+                    + _RECEIPT_READ_COLUMNS
+                    + " FROM WorkbenchOutsourcingReceipts WHERE outsourcing_ref > ? ORDER BY outsourcing_ref LIMIT ?",
+                    (last_ref, chunk_size),
+                ).fetchall()
+            if not rows:
+                break
+            last_ref = rows[-1]["outsourcing_ref"]
+            members = self._members([row["outsourcing_ref"] for row in rows])
+            yield [
+                (
+                    row["outsourcing_ref"],
+                    self._header(row, members[row["outsourcing_ref"]]),
+                    self._latest(row),
+                )
+                for row in rows
+            ]
 
     def receipt_page(
         self,
@@ -163,7 +177,7 @@ class WorkbenchOutsourcingRepository:
             clauses.append(RETURNED_PREDICATE)
         if query:
             clauses.append(_RECEIPT_SEARCH_PREDICATE)
-            params.extend([query] * _RECEIPT_SEARCH_PARAM_COUNT)
+            params.extend([query.casefold()] * _RECEIPT_SEARCH_PARAM_COUNT)
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         total = self.conn.execute(
             "SELECT COUNT(*) FROM WorkbenchOutsourcingReceipts" + where,
@@ -205,10 +219,20 @@ class WorkbenchOutsourcingRepository:
         return [dict(row) for row in rows], page_meta(number, size, total)
 
     def earliest_arrival_at(self, ref: str) -> Optional[str]:
-        """Earliest physical arrival timestamp recorded on this receipt, or None if no arrival row exists."""
+        """Earliest arrival timestamp after the latest zero-quantity state on this receipt, or None."""
         return self.conn.execute(
-            "SELECT MIN(arrival_at) FROM WorkbenchOutsourcingFacts WHERE outsourcing_ref=? AND arrival_at IS NOT NULL",
-            (ref,),
+            """SELECT MIN(COALESCE(json_extract(before_json, '$.last_arrival_at'), arrival_at))
+               FROM WorkbenchOutsourcingFacts
+               WHERE outsourcing_ref = ?
+                 AND arrival_at IS NOT NULL
+                 AND sequence > COALESCE(
+                     (SELECT MAX(sequence)
+                      FROM WorkbenchOutsourcingFacts
+                      WHERE outsourcing_ref = ?
+                        AND confirmed_state IN ('in_transit', 'awaiting_confirmation')),
+                     0
+                 )""",
+            (ref, ref),
         ).fetchone()[0]
 
     def reported_quantities(self, operation_refs: List[str]) -> Dict[str, int]:

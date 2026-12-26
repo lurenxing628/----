@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import re
 from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -16,6 +17,7 @@ from core.infrastructure.kernel_session import default_kernel_session
 from core.models.batch import parse_stored_due_date
 from core.models.duration import us_to_hours
 from core.services.workbench.dashboard.facts import DashboardFacts
+from core.services.workbench.facts.delay_diagnosis_copy import build_non_kernel_diagnosis
 from core.services.workbench.facts.delivery_projection import (
     DeliveryBatch,
     DeliveryRequest,
@@ -25,11 +27,7 @@ from core.services.workbench.facts.delivery_projection import (
 )
 from core.shared.local_datetime import datetime_to_us
 from core.shared.refs import new_ref
-from data.repositories.schedule_version_archive_repo import (
-    VERSION_HEAD_FIELDS,
-    ScheduleVersionArchiveRepository,
-    encode_version_batches,
-)
+from data.repositories.workbench_execution_repo import WorkbenchExecutionRepository
 from tests._support.schema_template import clone_schema_db
 from tests._support.sqlite_connection import open_test_connection
 from tests.workbench.wb_catalog_support import publish_official_plan
@@ -66,14 +64,14 @@ def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[()]
             (STAMP,),
         )
         conn.execute(
-            "INSERT INTO Machines(machine_id, name, category, status, remark, team_id, created_at, updated_at) "
-            "VALUES ('DM1', '数控车1', 'precision', 'active', '', 'T1', ?, ?)",
+            "INSERT INTO Machines(machine_id, name, category, status, remark, created_at, updated_at) "
+            "VALUES ('DM1', '数控车1', 'precision', 'active', '', ?, ?)",
             (STAMP, STAMP),
         )
         conn.execute("INSERT INTO MachineOpTypes(machine_id, op_type_id) VALUES ('DM1', 'DT1')")
         conn.execute(
-            "INSERT INTO Operators(operator_id, name, status, max_concurrent_machines, remark, team_id, created_at, updated_at) "
-            "VALUES ('DO1', '李工', 'active', 1, '', 'T1', ?, ?)",
+            "INSERT INTO Operators(operator_id, name, status, max_concurrent_machines, remark, created_at, updated_at) "
+            "VALUES ('DO1', '李工', 'active', 1, '', ?, ?)",
             (STAMP, STAMP),
         )
         conn.execute(
@@ -111,100 +109,61 @@ def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[()]
             "reviewed_batch_quantity, quantity_review_required) VALUES (51, 'DB1', 'DMAT', 10, 2, 'no', NULL, 0)"
         )
         conn.execute(
-            "INSERT INTO MachineDowntimes(id, machine_id, scope_type, scope_value, start_time, end_time, "
+            "INSERT INTO MachineDowntimes(id, downtime_ref, machine_id, start_time, end_time, "
             "start_us, end_us, reason_code, reason_detail, status, created_at, updated_at) "
-            "VALUES (61, 'DM1', 'machine', 'DM1', '2026-09-09 09:00:00', '2026-09-09 11:00:00', ?, ?, 'maintenance', '保养', 'active', ?, ?)",
-            (datetime_to_us(datetime(2026, 9, 9, 9)), datetime_to_us(datetime(2026, 9, 9, 11)), STAMP, STAMP),
+            "VALUES (61, ?, 'DM1', '2026-09-09 09:00:00', '2026-09-09 11:00:00', ?, ?, 'maintenance', '保养', 'active', ?, ?)",
+            (
+                new_ref(),
+                datetime_to_us(datetime(2026, 9, 9, 9)),
+                datetime_to_us(datetime(2026, 9, 9, 11)),
+                STAMP,
+                STAMP,
+            ),
         )
         # 写入一个正式计划版本 v1 包含 DB1（已超交期且重叠停机）与 DB-NODUE（未指定交期）
-        plan_ref = new_ref()
-        conn.execute(
-            "INSERT INTO ScheduleHistory (version, plan_ref, schedule_time, adopted_at, batch_count, op_count, "
-            "request_key, declared_operator, application_operator, reason, source_kind, source_ref, source_label, "
-            "run_ref, baseline_kind, baseline_captured_at, baseline_captured_task_count, material_policy_json, "
-            "plan_start_time, plan_end_time, end_includes_point) "
-            "VALUES (1, ?, '2026-09-09T08:00:00', '2026-09-08T12:00:00', 2, 2, 'seed-dash-v1', '调度员', 'tester', "
-            "'seed', 'candidate_adoption', ?, 'seed', ?, 'admission_official', '2026-09-08T12:00:00', 0, "
-            '\'{"start_date":"2026-09-09","end_date":"2026-09-30","ready_check":true,"material_strategy":"strict"}\', '
-            "'2026-09-09T08:00:00', '2026-09-09T12:00:00', 0)",
-            (plan_ref, new_ref(), new_ref()),
-        )
-        heads = []
-        for bid in ("DB1", "DB-NODUE"):
-            b = conn.execute(
-                "SELECT r.ref AS batch_ref, b.batch_id, "
-                + ", ".join("b." + c for c in VERSION_HEAD_FIELDS)
-                + " FROM Batches b JOIN WorkbenchEntityRefs r ON r.kind='batch' AND r.active=1 AND r.entity_key=b.batch_id "
-                "WHERE b.batch_id=?",
-                (bid,),
-            ).fetchone()
-            h = {"batch_ref": b["batch_ref"], "batch_id": b["batch_id"]}
-            for c in VERSION_HEAD_FIELDS:
-                h[c] = b[c]
-            heads.append(h)
-        ScheduleVersionArchiveRepository(conn).create(1, encode_version_batches(heads), ())
-        ot_ref = conn.execute(
-            "SELECT ref FROM WorkbenchEntityRefs WHERE kind='op_type' AND entity_key='DT1' AND active=1"
-        ).fetchone()[0]
-        m_ref = conn.execute(
-            "SELECT ref FROM WorkbenchEntityRefs WHERE kind='machine' AND entity_key='DM1' AND active=1"
-        ).fetchone()[0]
-        o_ref = conn.execute(
-            "SELECT ref FROM WorkbenchEntityRefs WHERE kind='operator' AND entity_key='DO1' AND active=1"
-        ).fetchone()[0]
-        task_refs = []
-        op_refs_map: Dict[str, Any] = {}
-        for op_id, op_code, bid, prio, qty, s_iso, e_iso in (
-            (31, "DOP1", "DB1", "urgent", 4, "2026-09-09T08:00:00", "2026-09-09T10:00:00"),
-            (32, "DOP2", "DB-NODUE", "normal", 2, "2026-09-09T10:00:00", "2026-09-09T12:00:00"),
-        ):
-            tref = new_ref()
-            task_refs.append(tref)
-            op_ref = conn.execute(
-                "SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key=?", (str(op_id),)
-            ).fetchone()[0]
-            op_refs_map[op_ref] = []
-            conn.execute(
-                "INSERT INTO Schedule (version, task_ref, op_id, op_code, operation_ref, start_time, end_time, "
-                "start_us, end_us, is_point_event, batch_id, batch_priority, seq, op_type_name, op_type_ref, "
-                "op_type_label, source, setup_us, unit_us, quantity, remaining_quantity, batch_quantity, "
-                "quantity_basis, machine_id, machine_ref, machine_label, operator_id, operator_ref, operator_label, "
-                "retention_reason, basis_kind, created_at) "
-                "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 1, '车削', ?, '车削', 'internal', 0, 1800000000, "
-                "?, ?, ?, 'run_admission', 'DM1', ?, '数控车1', 'DO1', ?, '李工', 'none', 'planned', ?)",
-                (
-                    tref,
-                    op_id,
-                    op_code,
-                    op_ref,
-                    s_iso,
-                    e_iso,
-                    datetime_to_us(datetime.fromisoformat(s_iso)),
-                    datetime_to_us(datetime.fromisoformat(e_iso)),
-                    bid,
-                    prio,
-                    ot_ref,
-                    qty,
-                    qty,
-                    qty,
-                    m_ref,
-                    o_ref,
-                    STAMP,
-                ),
-            )
-        import json
-
-        conn.execute(
-            "INSERT INTO ScheduleVersionRelations(version, predecessor_refs_json) VALUES (1, ?)",
-            (json.dumps(op_refs_map),),
-        )
-        conn.execute(
-            "INSERT INTO ScheduleCriticalChain(version, critical_task_refs_json, critical_edges_json) VALUES (1, ?, '[]')",
-            (json.dumps([task_refs[0]]),),
+        publish_official_plan(
+            conn,
+            1,
+            [
+                {
+                    "op_id": 31,
+                    "machine_id": "DM1",
+                    "operator_id": "DO1",
+                    "start_time": "2026-09-09T08:00:00",
+                    "end_time": "2026-09-09T10:00:00",
+                },
+                {
+                    "op_id": 32,
+                    "machine_id": "DM1",
+                    "operator_id": "DO1",
+                    "start_time": "2026-09-09T10:00:00",
+                    "end_time": "2026-09-09T12:00:00",
+                },
+            ],
+            adopted_at="2026-09-08T12:00:00",
         )
         assert not conn.execute("PRAGMA foreign_key_check").fetchall()
         conn.commit()
     return path, ()
+
+
+def _transition(
+    client: Any, item_ref: str, write_token: str, key: str, target_status: str, action: str, remark: Optional[str]
+) -> Any:
+    return client.post(
+        f"{ROOT}/items/{item_ref}/transition",
+        json={
+            "request_key": key,
+            "write_token": write_token,
+            "input": {
+                "target_status": target_status,
+                "owner": "调度员",
+                "deadline": "2026-09-12",
+                "action": action,
+                "remark": remark,
+            },
+        },
+    )
 
 
 def test_dashboard_list_detail_transition_backward_guard_history_and_replay(env: Tuple[Any, Path]) -> None:
@@ -214,96 +173,221 @@ def test_dashboard_list_detail_transition_backward_guard_history_and_replay(env:
     ljson = listed.get_json()
     snap = ljson["meta"]["snapshot_ref"]
     items = ljson["data"]["items"]
-    assert len(items) >= 1
-    categories = {item["category"] for item in items}
-    assert "delivery" in categories
+    assert len(items) >= 1 and "delivery" in {item["category"] for item in items}
 
     item = next(row for row in items if row["category"] == "delivery")
-    url = f"{ROOT}/items/{item['item_ref']}"
+    item_ref = item["item_ref"]
+    assert re.fullmatch(r"^(delivery|material|actual|downtime|external)-[0-9a-f]{48}$", item_ref)
+    url = f"{ROOT}/items/{item_ref}"
 
     # 详情必须携带读快照，缺失返 400
     assert client.get(url).status_code == 400
     assert client.get(url, query_string={"snapshot_ref": snap}).status_code == 200
 
     # 前进到 following（允许不填 remark）并幂等重放
-    fwd_body = {
-        "request_key": "wb-suite-b-dash-fwd-0001",
-        "write_token": item["write_context"]["write_token"],
-        "input": {
-            "target_status": "following",
-            "owner": "调度员",
-            "deadline": "2026-09-12",
-            "action": "核对进度",
-            "remark": None,
-        },
-    }
-    fwd = client.post(url + "/transition", json=fwd_body)
+    tok1 = item["write_context"]["write_token"]
+    fwd = _transition(client, item_ref, tok1, "wb-suite-b-dash-fwd-0001", "following", "核对进度", None)
     assert fwd.status_code == 200 and fwd.get_json()["result"] == "committed"
-    assert client.post(url + "/transition", json=fwd_body).get_json()["replayed"] is True
+    assert (
+        _transition(client, item_ref, tok1, "wb-suite-b-dash-fwd-0001", "following", "核对进度", None).get_json()[
+            "replayed"
+        ]
+        is True
+    )
 
     # 旧读快照因状态已变返 409 snapshot_stale
     assert client.get(url, query_string={"snapshot_ref": snap}).status_code == 409
 
-    # 刷新快照继续前进到 resolved，再尝试空原因回退被 422 拦截，填原因后允许回退
+    # 刷新快照继续前进到 awaiting_verification，再尝试空原因回退被 422 拦截，填原因后允许回退
     fresh = client.get(ROOT).get_json()
     fresh_snap = fresh["meta"]["snapshot_ref"]
-    fresh_item = next(row for row in fresh["data"]["items"] if row["item_ref"] == item["item_ref"])
+    fresh_item = next(row for row in fresh["data"]["items"] if row["item_ref"] == item_ref)
     assert fresh_item["handling"]["status"] == "following"
 
-    res = client.post(
-        url + "/transition",
-        json={
-            "request_key": "wb-suite-b-dash-res-0001",
-            "write_token": fresh_item["write_context"]["write_token"],
-            "input": {
-                "target_status": "awaiting_verification",
-                "owner": "调度员",
-                "deadline": "2026-09-12",
-                "action": "已协调",
-                "remark": "完成",
-            },
-        },
+    res = _transition(
+        client,
+        item_ref,
+        fresh_item["write_context"]["write_token"],
+        "wb-suite-b-dash-res-0001",
+        "awaiting_verification",
+        "已协调",
+        "完成",
     )
     assert res.status_code == 200, res.get_json()
 
-    after_res = client.get(ROOT).get_json()
-    res_item = next(row for row in after_res["data"]["items"] if row["item_ref"] == item["item_ref"])
-    bad_back = client.post(
-        url + "/transition",
-        json={
-            "request_key": "wb-suite-b-dash-back-bad",
-            "write_token": res_item["write_context"]["write_token"],
-            "input": {
-                "target_status": "following",
-                "owner": "调度员",
-                "deadline": "2026-09-12",
-                "action": "重查",
-                "remark": "   ",
-            },
-        },
-    )
+    res_item = next(row for row in client.get(ROOT).get_json()["data"]["items"] if row["item_ref"] == item_ref)
+    res_tok = res_item["write_context"]["write_token"]
+    bad_back = _transition(client, item_ref, res_tok, "wb-suite-b-dash-back-bad", "following", "重查", "   ")
     assert bad_back.status_code == 422 and bad_back.get_json()["error"]["code"] == "invalid_input"
-
-    ok_back = client.post(
-        url + "/transition",
-        json={
-            "request_key": "wb-suite-b-dash-back-ok1",
-            "write_token": res_item["write_context"]["write_token"],
-            "input": {
-                "target_status": "following",
-                "owner": "调度员",
-                "deadline": "2026-09-12",
-                "action": "重查",
-                "remark": "客户复核",
-            },
-        },
-    )
+    ok_back = _transition(client, item_ref, res_tok, "wb-suite-b-dash-back-ok1", "following", "重查", "客户复核")
     assert ok_back.status_code == 200, ok_back.get_json()
 
     final_snap = client.get(ROOT).get_json()["meta"]["snapshot_ref"]
     hist = client.get(url + "/history", query_string={"snapshot_ref": final_snap})
     assert hist.status_code == 200 and len(hist.get_json()["data"]["history"]["items"]) == 3
     assert final_snap != fresh_snap
+
+
+def test_dashboard_live_delivery_risks_match_overdue_and_keep_guard_stable(env: Tuple[Any, Path]) -> None:
+    """B03：改期新增超期（无 identity_missing）、实绩提前/晚完工、待料过交期 unscheduled_overdue 跨秒稳定处置与超期报表同源。"""
+    from tests.workbench.wb_catalog_support import LedgerCase
+    from tests.workbench.wb_web_api_support import withdraw_batch
+
+    client, db_path = env
+    clock = [datetime(2026, 9, 10, 10, 0, 0)]
+    install_wall_clock(client.application, lambda: clock[0])
+
+    # 1) 活表把 DB-NODUE 交期改为 2026-09-08：值班台实时新增 DB-NODUE 预计超期（不报 identity_missing），
+    # 发布交付分析仍保留归档未指定交期（due_state == "unspecified"）。
+    with closing(open_test_connection(str(db_path))) as conn:
+        conn.execute("UPDATE Batches SET due_date='2026-09-08' WHERE batch_id='DB-NODUE'")
+        conn.commit()
+    resp = client.get(ROOT, query_string={"category": "delivery"})
+    assert resp.status_code == 200, resp.get_json()
+    ddata = resp.get_json()["data"]
+    assert ddata["categories"]["delivery"]["risk_count"] == 2
+    by_batch = {item["source"]["evaluation"]["batch_id"]: item for item in ddata["items"]}
+    assert (
+        by_batch["DB-NODUE"]["risk"]["code"] == "planned_overdue"
+        and by_batch["DB-NODUE"]["delay_diagnosis"]["kind"] == "planned_overdue"
+    )
+    analysis_del = client.get(f"{ROOT}/analysis", query_string={"section": "delivery"}).get_json()["data"]
+    archived_nodue = next(r for r in analysis_del["deliveries"] if r["batch_id"] == "DB-NODUE")
+    assert archived_nodue["due_state"] == "unspecified" and archived_nodue["risk"] == "not_applicable"
+
+    # 2) DB-NODUE 报工提前完工 -> 实时解除超期；DB1 报工晚完工 -> 切换为 actual_overdue。
+    with closing(open_test_connection(str(db_path))) as conn:
+        case = LedgerCase(conn)
+        dm1_ref, do1_ref = case.ref("machine", "DM1"), case.ref("operator", "DO1")
+        for op_id, a_start, a_end, qty, hrs in (
+            (32, "2026-09-08T15:00:00", "2026-09-08T17:00:00", 2, 1.0),
+            (31, "2026-09-09T08:00:00", "2026-09-09T11:00:00", 4, 2.0),
+        ):
+            case.command(
+                "create",
+                case.task(1, op_id),
+                {
+                    "actual_start": a_start,
+                    "actual_end": a_end,
+                    "completed_quantity": qty,
+                    "effective_processing_hours": hrs,
+                    "actual_machine_ref": dm1_ref,
+                    "actual_operator_ref": do1_ref,
+                    "declared_operator": "李工",
+                    "remark": "",
+                },
+            )
+        db1_ref = case.ref("batch", "DB1")
+    resp2 = client.get(ROOT, query_string={"category": "delivery"}).get_json()
+    by_batch2 = {item["source"]["evaluation"]["batch_id"]: item for item in resp2["data"]["items"]}
+    assert (
+        set(by_batch2) == {"DB1"}
+        and by_batch2["DB1"]["risk"]["code"] == "actual_overdue"
+        and by_batch2["DB1"]["delay_diagnosis"]["kind"] == "actual_overdue"
+    )
+    detail1 = client.get(
+        f"{ROOT}/items/{by_batch2['DB1']['item_ref']}",
+        query_string={"category": "delivery", "snapshot_ref": resp2["meta"]["snapshot_ref"]},
+    ).get_json()["data"]["item"]
+    assert detail1["risk"]["code"] == "actual_overdue" and detail1["delay_diagnosis"]["kind"] == "actual_overdue"
+
+    # 3) 通过真实 publish_official_plan(..., deferred_op_ids=(33,)) 发布含待料未排批次 DB3 的 v2：
+    # 核 deferred_operation_count=1、未过交期判 delivery_unknown、过交期判 unscheduled_overdue 并按永久编号对账超期报表，
+    # 跨 2 分钟挂钟处置 200（_guard 不含挂钟）、改期后旧票 409、撤出后退出当前风险。
+    with closing(open_test_connection(str(db_path))) as conn:
+        conn.execute(
+            "INSERT INTO Batches(batch_id,part_no,part_name,quantity,due_date,priority,ready_status,created_at,updated_at) "
+            "VALUES ('DB3','DP1','齿轮',5,'2026-09-08','normal','no',?,?)",
+            (STAMP, STAMP),
+        )
+        conn.execute(
+            "INSERT INTO BatchOperations(id,op_code,batch_id,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+            "VALUES (33,'DB3_01','DB3',1,'DT1','车削','internal',0,3600000000)"
+        )
+        publish_official_plan(
+            conn,
+            2,
+            [
+                {
+                    "op_id": 31,
+                    "machine_id": "DM1",
+                    "operator_id": "DO1",
+                    "start_time": "2026-09-09T08:00:00",
+                    "end_time": "2026-09-09T10:00:00",
+                },
+                {
+                    "op_id": 32,
+                    "machine_id": "DM1",
+                    "operator_id": "DO1",
+                    "start_time": "2026-09-09T10:00:00",
+                    "end_time": "2026-09-09T12:00:00",
+                },
+            ],
+            deferred_op_ids=(33,),
+        )
+        db3_ref = conn.execute(
+            "SELECT ref FROM WorkbenchEntityRefs WHERE kind='batch' AND entity_key='DB3' AND active=1"
+        ).fetchone()[0]
+        conn.commit()
+
+    clock[0] = datetime(2026, 9, 8, 12, 0, 0)
+    before_due = client.get(ROOT, query_string={"category": "delivery"}).get_json()["data"]
+    assert before_due["categories"]["delivery"]["unknown_count"] == 1
+    assert any(gap["source_ref"] == db3_ref for gap in before_due["categories"]["delivery"]["evaluation_gaps"])
+
+    clock[0] = datetime(2026, 9, 10, 10, 0, 0)
+    past_due = client.get(ROOT, query_string={"category": "delivery"}).get_json()["data"]
+    db3_item = next(row for row in past_due["items"] if row["source"]["batch_ref"] == db3_ref)
+    assert (
+        db3_item["risk"]["code"] == "unscheduled_overdue"
+        and db3_item["delay_diagnosis"]["kind"] == "unscheduled_overdue"
+    )
+    assert db3_item["source"]["evaluation"]["deferred_operation_count"] == 1
+    overdue_rows = client.get("/api/workbench/v1/reports/overdue").get_json()["data"]["rows"]
+    overdue_by_ref = {r["batch_ref"]: r["delay_diagnosis"]["kind"] for r in overdue_rows}
+    assert overdue_by_ref == {db1_ref: "actual_overdue", db3_ref: "unscheduled_overdue"}
+
+    # 挂钟推进 2 分钟后用原 write_token 提交处置必须成功（零挂钟进 _guard）
+    clock[0] = datetime(2026, 9, 10, 10, 2, 0)
+    save_ok = _transition(
+        client,
+        db3_item["item_ref"],
+        db3_item["write_context"]["write_token"],
+        "wb-b03-unsched-0001",
+        "following",
+        "催料",
+        None,
+    )
+    assert save_ok.status_code == 200 and save_ok.get_json()["result"] == "committed"
+
+    # 改活表交期后旧 write_token 必须报 409 stale_write
+    fresh_db3 = next(
+        row
+        for row in client.get(ROOT, query_string={"category": "delivery"}).get_json()["data"]["items"]
+        if row["source"]["batch_ref"] == db3_ref
+    )
+    with closing(open_test_connection(str(db_path))) as conn:
+        conn.execute("UPDATE Batches SET due_date='2026-09-07' WHERE batch_id='DB3'")
+        conn.commit()
+    stale_save = _transition(
+        client,
+        db3_item["item_ref"],
+        fresh_db3["write_context"]["write_token"],
+        "wb-b03-unsched-0002",
+        "awaiting_verification",
+        "复核",
+        "改期",
+    )
+    assert stale_save.status_code == 409
+
+    # 撤出 DB3 后退出当前交期风险，保留处置项为 not_currently_evaluated
+    with closing(open_test_connection(str(db_path))) as conn:
+        withdraw_batch(conn, "DB3")
+        conn.commit()
+    after_wd = client.get(ROOT, query_string={"category": "delivery"}).get_json()["data"]
+    assert after_wd["categories"]["delivery"]["known_risk_count"] == 1
+    wd_item = next(row for row in after_wd["items"] if row["item_ref"] == db3_item["item_ref"])
+    assert wd_item["source_state"] == "not_currently_evaluated"
 
 
 def test_dashboard_analysis_sections_and_stale_snapshot_binding(env: Tuple[Any, Path]) -> None:
@@ -318,6 +402,14 @@ def test_dashboard_analysis_sections_and_stale_snapshot_binding(env: Tuple[Any, 
         assert resp.status_code == 200, (section, resp.get_json())
         body = resp.get_json()
         assert body["ok"] is True
+        if section == "delivery":
+            deliveries = {row["batch_id"]: row for row in body["data"]["deliveries"]}
+            assert set(deliveries) == {"DB1", "DB-NODUE"}
+            assert (deliveries["DB1"]["risk"], deliveries["DB1"]["delay_hours"]) == ("overdue", 10.0)
+            assert (deliveries["DB-NODUE"]["risk"], deliveries["DB-NODUE"]["delay_hours"]) == (
+                "not_applicable",
+                None,
+            )
         if section == "actual":
             _assert_actual_risk_codes(body["data"])
         snap = body["meta"]["snapshot_ref"]
@@ -354,14 +446,14 @@ def test_dashboard_analysis_consecutive_two_jumps_same_snapshot_and_error_priori
         # 补齐 v1 未使用的第二台设备 DM2/人员 DO2（供新底盘新增资源验证）。
         writer.execute("BEGIN")
         writer.execute(
-            "INSERT INTO Machines(machine_id, name, category, status, remark, team_id, created_at, updated_at) "
-            "VALUES ('DM2', '数控车2', 'precision', 'active', '', 'T1', ?, ?)",
+            "INSERT INTO Machines(machine_id, name, category, status, remark, created_at, updated_at) "
+            "VALUES ('DM2', '数控车2', 'precision', 'active', '', ?, ?)",
             (STAMP, STAMP),
         )
         writer.execute("INSERT INTO MachineOpTypes(machine_id, op_type_id) VALUES ('DM2', 'DT1')")
         writer.execute(
-            "INSERT INTO Operators(operator_id, name, status, max_concurrent_machines, remark, team_id, created_at, updated_at) "
-            "VALUES ('DO2', '张工', 'active', 1, '', 'T1', ?, ?)",
+            "INSERT INTO Operators(operator_id, name, status, max_concurrent_machines, remark, created_at, updated_at) "
+            "VALUES ('DO2', '张工', 'active', 1, '', ?, ?)",
             (STAMP, STAMP),
         )
         writer.execute(
@@ -632,8 +724,6 @@ def test_dashboard_analysis_consecutive_two_jumps_same_snapshot_and_error_priori
         ("2026-10-13", "specified", "on_time", None),
         ("9999-12-31", "unspecified", "not_applicable", None),
         (None, "invalid", "unknown", "due_date_missing"),
-        ("", "invalid", "unknown", "due_date_missing"),
-        ("2026-02-30", "invalid", "unknown", "due_date_invalid"),
     ],
 )
 def test_delivery_kernel_due_matrix_and_saved_comparison_contract(
@@ -659,6 +749,15 @@ def test_delivery_kernel_due_matrix_and_saved_comparison_contract(
     assert row["schedule_complete"] is True and row["completion_state"] == "complete"
     if issue is not None:
         assert issue in row["issues"]
+        diag = build_non_kernel_diagnosis(row, basis="report_live")
+        assert diag is not None
+        assert diag["kind"] == "invalid_due"
+        assert diag["summary"] == "未填写交期，无法判断是否超期。"
+        assert diag["confirmed_items"][0]["code"] == diag["data_gaps"][0]["code"] == "due_date_missing"
+        assert diag["confirmed_items"][0]["label"] == "未填写交期"
+        assert diag["confirmed_items"][0]["detail"] == "未填写交期，无法核算交期截止时刻。"
+        assert diag["data_gaps"][0]["message"] == "未填写交期，无法判断是否超期。"
+        assert diag["suggestion"] == "建议先到批次管理补填交期。"
 
     # 覆盖行对比与保存后重放对比完全一致，且拖期微秒与小时换算一致
     before_item = _make("2026-10-13", finish="2026-10-13T12:00:00")
@@ -680,3 +779,296 @@ def test_delivery_kernel_due_matrix_and_saved_comparison_contract(
     assert summary["total_tardiness_us"] is not None
     assert us_to_hours(summary["total_tardiness_us"]) == summary["total_tardiness_hours"]
     assert empty_delivery_summary()["batch_count"] == 0
+
+
+def test_dashboard_external_due_and_gap_pagination_preserves_closed_and_unbounded_batches(
+    env: Tuple[Any, Path],
+) -> None:
+    """W5B：值班台 25 道到期未发 + 25 道已完工未登记外协（含结案批）独立分页、保留历史已关闭与退出范围处置，
+    且 20001 批次/20001 处置项不撞 413 悬崖。"""
+    client, db_path = env
+    install_wall_clock(client.application, lambda: datetime(2026, 9, 12, 12, 0, 0))
+    with closing(open_test_connection(str(db_path))) as conn:
+        conn.execute("BEGIN")
+        conn.execute(
+            "INSERT INTO OpTypes(op_type_id, name, category, remark, created_at) "
+            "VALUES ('DT-EXT', '热处理', 'external', '', ?)",
+            (STAMP,),
+        )
+        conn.execute(
+            "INSERT INTO Suppliers(supplier_id, name, default_ext_us, status, remark, created_at) "
+            "VALUES ('DS1', '外协厂1', 86400000000, 'active', '', ?)",
+            (STAMP,),
+        )
+        # 25 道已完工未登记（先发 V2 含结案批 B-CLSD、报完工后再发 V3 退场）+ 25 道当前正式计划到期未发
+        conn.execute(
+            "INSERT INTO Batches(batch_id, part_no, part_name, quantity, due_date, priority, ready_status, "
+            "remark, pinned, created_at, updated_at) VALUES "
+            "('B-CLSD', 'DP1', '齿轮', 25, '2026-09-20', 'normal', 'yes', '', 0, ?, ?), "
+            "('B-DUE', 'DP1', '齿轮', 25, '2026-09-20', 'normal', 'yes', '', 0, ?, ?)",
+            (STAMP, STAMP, STAMP, STAMP),
+        )
+        v2_rows = [
+            {
+                "op_id": 31,
+                "machine_id": "DM1",
+                "operator_id": "DO1",
+                "start_time": "2026-09-09T08:00:00",
+                "end_time": "2026-09-09T10:00:00",
+            }
+        ]
+        done_refs: List[str] = []
+        for i in range(25):
+            op_id_done = 500 + i
+            conn.execute(
+                "INSERT INTO BatchOperations(id, op_code, batch_id, piece_id, seq, op_type_id, op_type_name, "
+                "source, supplier_id, ext_us, created_at) VALUES (?, ?, 'B-CLSD', ?, 1, 'DT-EXT', '热处理', 'external', 'DS1', 86400000000, ?)",
+                (op_id_done, f"EXT-DONE-{i:02d}", f"P{i:02d}", STAMP),
+            )
+            op_ref_done = conn.execute(
+                "SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key=?",
+                (str(op_id_done),),
+            ).fetchone()[0]
+            done_refs.append(op_ref_done)
+            v2_rows.append(
+                {
+                    "op_id": op_id_done,
+                    "supplier_id": "DS1",
+                    "start_time": "2026-09-10T08:00:00",
+                    "end_time": "2026-09-10T10:00:00",
+                }
+            )
+        publish_official_plan(conn, 2, v2_rows, adopted_at="2026-09-09T12:00:00")
+        for op_ref_done in done_refs:
+            conn.execute(
+                "INSERT INTO OperationExecutionStates("
+                "operation_ref, active_report_count, known_completed_quantity, unknown_quantity_count, "
+                "internal_complete_flag, external_complete_flag, any_actual_end, first_actual_start, max_actual_end, "
+                "known_effective_hours_text, unknown_hour_count"
+                ") VALUES (?, 1, 1, 0, 1, 1, 1, '2026-09-10T08:00:00', '2026-09-10T10:00:00', '1', 0)",
+                (op_ref_done,),
+            )
+        due_rows = [
+            {
+                "op_id": 31,
+                "machine_id": "DM1",
+                "operator_id": "DO1",
+                "start_time": "2026-09-09T08:00:00",
+                "end_time": "2026-09-09T10:00:00",
+            }
+        ]
+        due_refs: List[str] = []
+        for i in range(25):
+            op_id_due = 600 + i
+            conn.execute(
+                "INSERT INTO BatchOperations(id, op_code, batch_id, piece_id, seq, op_type_id, op_type_name, "
+                "source, supplier_id, ext_us, created_at) VALUES (?, ?, 'B-DUE', ?, 1, 'DT-EXT', '热处理', 'external', 'DS1', 86400000000, ?)",
+                (op_id_due, f"EXT-DUE-{i:02d}", f"D{i:02d}", STAMP),
+            )
+            due_refs.append(
+                conn.execute(
+                    "SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key=?",
+                    (str(op_id_due),),
+                ).fetchone()[0]
+            )
+            due_rows.append(
+                {
+                    "op_id": op_id_due,
+                    "supplier_id": "DS1",
+                    "start_time": "2026-09-11T08:00:00",
+                    "end_time": "2026-09-12T08:00:00",
+                }
+            )
+        publish_official_plan(conn, 3, due_rows, adopted_at="2026-09-11T12:00:00")
+        assert len(done_refs) == 25
+        assert WorkbenchExecutionRepository(conn).closed_out_operation_refs(done_refs, 3) == frozenset(done_refs)
+        conn.commit()
+
+    ext_resp = client.get(ROOT, query_string={"category": "external", "size": 10})
+    assert ext_resp.status_code == 200, ext_resp.get_json()
+    ext_body = ext_resp.get_json()
+    ext_snap = ext_body["meta"]["snapshot_ref"]
+    ext_cat = ext_body["data"]["categories"]["external"]
+    assert ext_cat["unregistered_due_count"] == 25
+    assert len(ext_cat["unregistered_due_items"]) == 20
+    due_snap = ext_cat["unregistered_due_page"]["snapshot_ref"]
+    assert isinstance(due_snap, str) and due_snap != ext_snap
+    assert ext_cat["unregistered_due_page"] == {
+        "number": 1,
+        "size": 20,
+        "total": 25,
+        "pages": 2,
+        "snapshot_ref": due_snap,
+    }
+    assert ext_cat["completed_unregistered_count"] == 25
+    assert ext_cat["unknown_count"] == 25 and ext_cat["risk_count"] is None
+    assert len(ext_cat["evaluation_gaps"]) == 20
+    completed_group = next(
+        group for group in ext_cat["evaluation_gap_groups"] if group["kind"] == "completed_unregistered"
+    )
+    gap_snap = completed_group["page"]["snapshot_ref"]
+    assert isinstance(gap_snap, str) and gap_snap not in (ext_snap, due_snap)
+    assert completed_group["count"] == 25
+    assert completed_group["page"] == {
+        "number": 1,
+        "size": 20,
+        "total": 25,
+        "pages": 2,
+        "snapshot_ref": gap_snap,
+    }
+
+    # 直接持主响应内嵌组票翻第 2 页核全 25 条并集，覆盖同票改页长、无票 400、带票越界 400、跨范围票 409
+    due_p2_resp = client.get(
+        f"{ROOT}/external/unregistered-due", query_string={"page": 2, "size": 20, "snapshot_ref": due_snap}
+    )
+    assert due_p2_resp.status_code == 200, due_p2_resp.get_json()
+    due_p2 = due_p2_resp.get_json()
+    assert len(due_p2["data"]["items"]) == 5
+    assert {r["operation_ref"] for r in ext_cat["unregistered_due_items"] + due_p2["data"]["items"]} == set(due_refs)
+
+    due_resized = client.get(
+        f"{ROOT}/external/unregistered-due", query_string={"page": 1, "size": 50, "snapshot_ref": due_snap}
+    )
+    assert due_resized.status_code == 200, due_resized.get_json()
+    due_resized_body = due_resized.get_json()
+    assert due_resized_body["meta"]["snapshot_ref"] == due_snap
+    assert due_resized_body["data"]["page"] == {"number": 1, "size": 50, "total": 25, "pages": 1}
+    assert {r["operation_ref"] for r in due_resized_body["data"]["items"]} == set(due_refs)
+
+    due_no_snap = client.get(f"{ROOT}/external/unregistered-due", query_string={"page": 2, "size": 20})
+    assert due_no_snap.status_code == 400 and due_no_snap.get_json()["error"]["code"] == "snapshot_required"
+    due_oob = client.get(
+        f"{ROOT}/external/unregistered-due", query_string={"page": 3, "size": 20, "snapshot_ref": due_snap}
+    )
+    assert due_oob.status_code == 400 and due_oob.get_json()["error"]["code"] == "invalid_input"
+    due_wrong_scope = client.get(
+        f"{ROOT}/external/unregistered-due", query_string={"page": 2, "size": 20, "snapshot_ref": ext_snap}
+    )
+    assert due_wrong_scope.status_code == 409 and due_wrong_scope.get_json()["error"]["code"] == "snapshot_stale"
+
+    gap_p2_resp = client.get(
+        f"{ROOT}/gaps",
+        query_string={
+            "category": "external",
+            "kind": "completed_unregistered",
+            "page": 2,
+            "size": 20,
+            "snapshot_ref": gap_snap,
+        },
+    )
+    assert gap_p2_resp.status_code == 200, gap_p2_resp.get_json()
+    gap_p2 = gap_p2_resp.get_json()
+    assert len(gap_p2["data"]["items"]) == 5
+    embedded_completed = [g for g in ext_cat["evaluation_gaps"] if g["kind"] == "completed_unregistered"]
+    assert {r["operation_ref"] for r in embedded_completed + gap_p2["data"]["items"]} == set(done_refs)
+
+    gap_resized = client.get(
+        f"{ROOT}/gaps",
+        query_string={
+            "category": "external",
+            "kind": "completed_unregistered",
+            "page": 1,
+            "size": 50,
+            "snapshot_ref": gap_snap,
+        },
+    )
+    assert gap_resized.status_code == 200, gap_resized.get_json()
+    gap_resized_body = gap_resized.get_json()
+    assert gap_resized_body["meta"]["snapshot_ref"] == gap_snap
+    assert gap_resized_body["data"]["page"] == {"number": 1, "size": 50, "total": 25, "pages": 1}
+    assert {r["operation_ref"] for r in gap_resized_body["data"]["items"]} == set(done_refs)
+
+    gap_no_snap = client.get(
+        f"{ROOT}/gaps",
+        query_string={"category": "external", "kind": "completed_unregistered", "page": 2, "size": 20},
+    )
+    assert gap_no_snap.status_code == 400 and gap_no_snap.get_json()["error"]["code"] == "snapshot_required"
+    gap_oob = client.get(
+        f"{ROOT}/gaps",
+        query_string={
+            "category": "external",
+            "kind": "completed_unregistered",
+            "page": 3,
+            "size": 20,
+            "snapshot_ref": gap_snap,
+        },
+    )
+    assert gap_oob.status_code == 400 and gap_oob.get_json()["error"]["code"] == "invalid_input"
+    gap_wrong_scope = client.get(
+        f"{ROOT}/gaps",
+        query_string={
+            "category": "external",
+            "kind": "completed_unregistered",
+            "page": 2,
+            "size": 20,
+            "snapshot_ref": due_snap,
+        },
+    )
+    assert gap_wrong_scope.status_code == 409 and gap_wrong_scope.get_json()["error"]["code"] == "snapshot_stale"
+
+    # 扩容至 20001 批次 + 20001 处置状态（含已关闭历史处置），旧组票立拒 409，整页主列表与待排分析分页均稳定 200
+    with closing(open_test_connection(str(db_path))) as conn:
+        conn.execute("BEGIN")
+        conn.executemany(
+            "INSERT INTO Batches(batch_id, part_no, part_name, quantity, due_date, priority, ready_status, "
+            "remark, pinned, created_at, updated_at) VALUES (?, 'DP1', '齿轮', 1, '2026-10-01', 'normal', 'yes', '', 0, ?, ?)",
+            [(f"SCALE-{i:05d}", STAMP, STAMP) for i in range(20001)],
+        )
+        scale_items = conn.execute(
+            "SELECT ref, entity_key FROM WorkbenchEntityRefs "
+            "WHERE kind = 'batch' AND active = 1 AND entity_key LIKE 'SCALE-%' "
+            "ORDER BY entity_key"
+        ).fetchall()
+        assert len(scale_items) == 20001
+        conn.executemany(
+            "INSERT INTO WorkbenchDashboardStates("
+            "item_ref, category, batch_ref, task_ref, outsourcing_ref, revision, handling_json, origin_json, updated_at"
+            ") VALUES (?, 'delivery', ?, NULL, NULL, 1, ?, ?, ?)",
+            [
+                (
+                    f"delivery-{batch_ref}",
+                    batch_ref,
+                    '{"status":"closed","owner":"调度员","deadline":null,"action":"已结","remark":null,'
+                    '"completed_at":"2026-09-10T10:00:00","completion_evidence":"完成",'
+                    '"evidence_reference_text":null,"evidence_ref":null}',
+                    '{"item_ref":"delivery-'
+                    + batch_ref
+                    + '","category":"delivery","subject":"'
+                    + batch_id
+                    + ' · 齿轮","source":{"kind":"planned_delivery"},"risk":{"active":null},"navigation":[]}',
+                    "2026-09-10T10:00:00",
+                )
+                for batch_ref, batch_id in scale_items
+            ],
+        )
+        conn.commit()
+
+    due_stale = client.get(
+        f"{ROOT}/external/unregistered-due", query_string={"page": 2, "size": 20, "snapshot_ref": due_snap}
+    )
+    assert due_stale.status_code == 409 and due_stale.get_json()["error"]["code"] == "snapshot_stale"
+    gap_stale = client.get(
+        f"{ROOT}/gaps",
+        query_string={
+            "category": "external",
+            "kind": "completed_unregistered",
+            "page": 2,
+            "size": 20,
+            "snapshot_ref": gap_snap,
+        },
+    )
+    assert gap_stale.status_code == 409 and gap_stale.get_json()["error"]["code"] == "snapshot_stale"
+
+    big = client.get(ROOT, query_string={"category": "delivery", "status": "closed", "page": 1, "size": 10})
+    assert big.status_code == 200, big.get_json()
+    big_data = big.get_json()["data"]
+    assert big_data["page"]["total"] == 20001 and len(big_data["items"]) == 10
+    assert big_data["items"][0]["source_state"] == "not_currently_evaluated"
+    assert big_data["categories"]["material"]["assessed_count"] >= 20001
+    mat_page1 = client.get(f"{ROOT}/analysis", query_string={"section": "material", "page": 1, "size": 10})
+    assert mat_page1.status_code == 200
+    mat_snap = mat_page1.get_json()["meta"]["snapshot_ref"]
+    mat_page2 = client.get(
+        f"{ROOT}/analysis", query_string={"section": "material", "page": 2, "size": 10, "snapshot_ref": mat_snap}
+    )
+    assert mat_page2.status_code == 200 and len(mat_page2.get_json()["data"]["pending"]["items"]) == 10

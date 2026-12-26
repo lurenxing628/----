@@ -28,10 +28,11 @@ from core.models.workbench_calendar import (
     require_periods_when_rest_turns_work,
 )
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
-from core.services.workbench.command_prefetch import write_stamp
+from core.services.workbench.command_prefetch import DomainRevisionStamp, revision_stamp
+from core.services.workbench.facts.source_revisions import CALENDAR_WRITE_SOURCE_KEYS
 from data.repositories.workbench_calendar_query_repo import WorkbenchCalendarQueryRepository
 
-from .calendar_admin import CalendarAdmin, WorkCalendarNormalizationContext, read_holiday_efficiency_value
+from .calendar_admin import CalendarAdmin
 from .calendar_defaults import CalendarDefaultsSnapshot, WorkbenchCalendarDefaultsService
 from .calendar_reading import GlobalDay, effective_day, global_days, month_stats, work_row_template
 
@@ -115,26 +116,23 @@ def builds_from_default(fields: Dict[str, Any], row: Optional[Dict[str, Any]]) -
 
 @dataclass(frozen=True)
 class CalendarDayFacts:
-    """读事务外据 ``CalendarReading`` 定型的日历事实：逐日存储状态、默认时段、这次读取共用的时段缓存、要用的日子的
-    全局策略日（按 ISO 日期，同一次日历日查询）与新建行要用的归一化上下文。"""
+    """读事务外据 ``CalendarReading`` 定型的日历事实：逐日存储状态、默认时段、这次读取共用的时段缓存与要用的日子的
+    全局策略日（按 ISO 日期，同一次日历日查询）。"""
 
     states: Dict[str, Dict[str, Any]]
     defaults: CalendarDefaultsSnapshot
     periods: PeriodFactsCache
     days: Dict[str, GlobalDay]
-    context: WorkCalendarNormalizationContext
 
 
 @dataclass(frozen=True)
 class CalendarReading:
-    """一段日期（``first`` 起 ``count`` 天）在同一个读事务里读出的原始事实：``range_states`` 的逐日状态、默认时段与
-    假期默认效率存储原值。"""
+    """一段日期（``first`` 起 ``count`` 天）在同一个读事务里读出的原始事实：``range_states`` 的逐日状态与默认时段。"""
 
     first: date
     count: int
     states: Dict[str, Dict[str, Any]]
     defaults: CalendarDefaultsSnapshot
-    holiday_efficiency_value: Optional[str]
 
     @property
     def dates(self) -> List[str]:
@@ -142,13 +140,11 @@ class CalendarReading:
         return _day_keys(self.first, self.count)
 
     def facts(self, policy_dates: Collection[str]) -> CalendarDayFacts:
-        """读事务外一次取回 ``policy_dates`` 的全局策略日并备好归一化上下文（默认时段用读取时已解码的那份）；之后的投影、
-        预览与准备写入都不再查库。页面与范围预览要读取范围的每一天，日历文件只要按领域默认新建的日子
-        （``builds_from_default``），一天都不要就不调内核。"""
+        """读事务外一次取回 ``policy_dates`` 的全局策略日；之后的投影、预览与准备写入都不再查库。
+        页面与范围预览要读取范围的每一天，日历文件只要按领域默认新建的日子（``builds_from_default``），一天都不要就不调内核。"""
         periods = PeriodFactsCache()
         days = _policy_days(self.defaults, _stored_rows(self.states), policy_dates, periods=periods)
-        context = WorkCalendarNormalizationContext(self.holiday_efficiency_value, self.defaults.facts)
-        return CalendarDayFacts(self.states, self.defaults, periods, days, context)
+        return CalendarDayFacts(self.states, self.defaults, periods, days)
 
 
 @dataclass(frozen=True)
@@ -180,22 +176,17 @@ class WorkbenchCalendarService:
         return self._query.calendar_row_count(start_date, end_date)
 
     def readonly_rows(self, start_date: str, end_date: str) -> List[Dict[str, Any]]:
-        """只读导出下载：直接读取范围内 WorkCalendar 原始行并核对日期原文，不读永久编号与退役历史。"""
-        rows = self._query.calendar_rows(start_date, end_date)
-        for row in rows:
-            _date_key(row["date"])
-        return rows
+        """只读导出下载：直接读取范围内 WorkCalendar 原始行，不读永久编号与退役历史。"""
+        return self._query.calendar_rows(start_date, end_date)
 
     def range_states(self, start_date: str, end_date: str) -> Dict[str, Dict[str, Any]]:
         """Merge raw rows with lifetime refs per date; caller owns one transaction for both reads.
 
         Tombstones detect absent -> created -> deleted ABA. An absent date has row=None
-        and identity=None; a GET never invents a ref. A stored date that is not a real
+        and identity=None; a GET never invents a ref. An identity date key that is not a real
         local date, or a row whose active refs are not exactly one, is a data conflict.
         """
-        rows: Dict[str, Dict[str, Any]] = {}
-        for row in self._query.calendar_rows(start_date, end_date):
-            rows[_date_key(row["date"])] = row
+        rows = {row["date"]: row for row in self._query.calendar_rows(start_date, end_date)}
         histories: Dict[str, List[Dict[str, Any]]] = {}
         for identity in self._query.identity_rows(start_date, end_date):
             histories.setdefault(_date_key(identity["entity_key"]), []).append(identity)
@@ -216,14 +207,13 @@ class WorkbenchCalendarService:
             (date.fromisoformat(end_date) - first).days + 1,
             self.range_states(start_date, end_date),
             WorkbenchCalendarDefaultsService(self.conn).snapshot(),
-            read_holiday_efficiency_value(self.conn, self.logger),
         )
 
-    def read_facts(self, start_date: str, end_date: str) -> Tuple[CalendarDayFacts, Any]:
-        """写命令第一阶段：一个短读事务读出这段日期的事实并取写入标记，退出即释放读锁；事实在读事务外构造。"""
+    def read_facts(self, start_date: str, end_date: str) -> Tuple[CalendarDayFacts, DomainRevisionStamp]:
+        """写命令第一阶段：一个短读事务读出这段日期的事实并取域修订标记，退出即释放读锁；事实在读事务外构造。"""
         with self._tx.transaction():
             reading = self.read_range(start_date, end_date)
-            stamp = write_stamp(self.conn)
+            stamp = revision_stamp(self.conn, CALENDAR_WRITE_SOURCE_KEYS)
         return reading.facts(reading.dates), stamp
 
     @staticmethod
@@ -370,7 +360,7 @@ class WorkbenchCalendarService:
             payload["periods_json"] = admitted_facts.periods_json
             period_facts = admitted_facts
         payload.update(patch)
-        proposed = self._admin.build_work_calendar_from_payload(payload, context=facts.context)
+        proposed = self._admin.build_work_calendar_from_payload(payload, default_periods=facts.defaults.facts)
         return proposed, proposed.to_dict(), period_facts
 
     def proposed_row(
@@ -483,7 +473,7 @@ class WorkbenchCalendarService:
             days=planned["days"],
         )
 
-    def prepare_range_confirm(self, preview: CalendarRangePreview) -> Tuple[PreparedDays, Any]:
+    def prepare_range_confirm(self, preview: CalendarRangePreview) -> Tuple[PreparedDays, DomainRevisionStamp]:
         """范围确认的第一、二阶段：短读事务读出这段日期的事实与写入标记，读事务外按同一保存规则重算、逐日核对预览，
         并定型写入与逐日回执。
 

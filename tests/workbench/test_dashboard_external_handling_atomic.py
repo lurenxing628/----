@@ -50,13 +50,21 @@ def test_competing_writes_reject_stale_loser_and_replay_winner_receipt(external_
     assert sum(row == "stale_write" for row in results) == 1
 
 
-@pytest.mark.parametrize("drifts", [1, 2], ids=["unrelated-commit-retries", "drift-twice-stale"])
+@pytest.mark.parametrize(
+    "mode,drifts",
+    [
+        pytest.param("unrelated", 1, id="unrelated-log-commits-once"),
+        pytest.param("domain", 1, id="domain-material-commit-retries"),
+        pytest.param("domain", 2, id="domain-drift-twice-stale"),
+    ],
+)
 def test_handling_projects_outside_any_transaction_while_another_writer_commits(
-    external_handling_case, monkeypatch, drifts
+    external_handling_case, monkeypatch, mode, drifts
 ):
     """三段式看板处置：读事务外投影目标条目时本线程没有 SQLite 事务、本连接不发一条 SQL，生产默认 DELETE 回滚日志模式下
-    另一条连接（busy_timeout=200ms）能立刻 BEGIN IMMEDIATE → INSERT → COMMIT。那次提交推进了写入标记：漂移一轮时锁外
-    重读重算后照常写入处置；连续两轮漂移返回 snapshot_stale，处置状态、历史与命令回执一行都不写。"""
+    另一条连接（busy_timeout=200ms）能立刻 BEGIN IMMEDIATE → INSERT → COMMIT。域外操作日志不推进看板修订，一轮直接提交；
+    Materials 仍属看板域，推进看板修订：漂移一轮时锁外重读重算后照常写入处置，连续两轮漂移返回 snapshot_stale，
+    处置状态、历史与命令回执一行都不写。"""
     import sqlite3
     from contextlib import closing
 
@@ -77,10 +85,15 @@ def test_handling_projects_outside_any_transaction_while_another_writer_commits(
                     other.execute("PRAGMA busy_timeout = 200")
                     window["journal_mode"] = other.execute("PRAGMA journal_mode").fetchone()[0]
                     other.execute("BEGIN IMMEDIATE")
-                    other.execute(
-                        "INSERT INTO Materials(material_id,name) VALUES (?,?)",
-                        ("LOCK-FREE-" + str(len(windows)), "并发写者"),
-                    )
+                    if mode == "unrelated":
+                        other.execute(
+                            "INSERT INTO OperationLogs(log_level, module, action) VALUES ('INFO', 'test', 'unrelated')"
+                        )
+                    else:
+                        other.execute(
+                            "INSERT INTO Materials(material_id,name) VALUES (?,?)",
+                            ("LOCK-FREE-" + str(len(windows)), "并发写者"),
+                        )
                     other.execute("COMMIT")
             return project(reader, *args, **kwargs)
         finally:
@@ -88,7 +101,7 @@ def test_handling_projects_outside_any_transaction_while_another_writer_commits(
             windows.append(window)
 
     monkeypatch.setattr(WorkbenchDashboardService, "project_command_item", project_outside_transactions)
-    key = "external-handling-lock-free-0" + str(drifts)
+    key = f"external-handling-lock-free-{mode}-{drifts}"
     if drifts == 1:
         assert case.command(item, follow(), key=key)["result"] == "committed"
     else:
@@ -96,12 +109,15 @@ def test_handling_projects_outside_any_transaction_while_another_writer_commits(
             case.command(item, follow(), key=key)
         assert (rejected.value.code, rejected.value.status) == ("snapshot_stale", 409)
 
-    assert [(window["in_transaction"], window["sql"]) for window in windows] == [(False, [])] * 2
+    expected_rounds = 1 if mode == "unrelated" else 2
+    assert [(window["in_transaction"], window["sql"]) for window in windows] == [(False, [])] * expected_rounds
     assert [window["journal_mode"] for window in windows[:drifts]] == ["delete"] * drifts
     assert not case.conn.in_transaction
-    assert (
-        case.conn.execute("SELECT COUNT(*) FROM Materials WHERE material_id LIKE 'LOCK-FREE-%'").fetchone()[0] == drifts
-    )
+    if mode == "domain":
+        assert (
+            case.conn.execute("SELECT COUNT(*) FROM Materials WHERE material_id LIKE 'LOCK-FREE-%'").fetchone()[0]
+            == drifts
+        )
     if drifts == 1:
         assert len(case.history(item["item_ref"])) == 1
     else:

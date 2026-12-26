@@ -974,6 +974,7 @@ body.aps-workbench .batch-workspace table.wb-table thead th.batch-col-resizable 
   flex: 1 1 auto;
   min-height: 0;
   overflow: auto;
+  scroll-padding-bottom: 16px;
 }
 .batch-workspace .batch-value-list {
   max-height: 42vh;
@@ -1847,7 +1848,9 @@ body.aps-workbench .wb-filter-pop-foot {
   width: min(1120px, 100%);
 }
 .plana.rm-actions .modal-b.scroll {
+  min-height: 0;
   max-height: min(70vh, 760px);
+  scroll-padding-bottom: 16px;
 }
 .rm-actions .rm-body {
   color: var(--ui-text);
@@ -2077,6 +2080,7 @@ body.aps-workbench .wb-resource-relation:hover:not(:disabled) {
   flex: 1 1 auto;
   min-height: 0;
   overflow: auto;
+  scroll-padding-bottom: 16px;
 }
 .wb-machine-permissions .toolbar {
   align-items: center;

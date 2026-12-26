@@ -57,21 +57,18 @@ def system_config_save():
 
     @contextmanager
     def window():
-        with maintenance_window(
-            current_app.config["DATABASE_PATH"], logger=current_app.logger, action="workbench_config"
-        ):
-            yield read_journal(journal().readiness, purpose="admission")
+        with maintenance_window(current_app.config["DATABASE_PATH"]):
+            yield read_journal(journal().admission)
 
-    with reserve_maintenance_mutex() as reserved:
+    with reserve_maintenance_mutex(current_app.config["DATABASE_PATH"]) as reserved:
         blocked = current_app.extensions["aps.check_maintenance_gate"](force_active=not reserved)
         if blocked is not None:
             return blocked
         conn = current_app.extensions["aps.ensure_request_db"]()
         service = SystemConfigWorkspace(conn, current_app.logger, current_app.config["BACKUP_KEEP_DAYS"])
 
-        def guard(readiness, ticket):
-            readiness.assert_ready()
-            return service.check(confirm_system_context(ticket, database=readiness.database_scope))
+        def guard(database_scope, ticket):
+            return service.check(confirm_system_context(ticket, database=database_scope))
 
         result = service.save_admitted(
             request_key=body["request_key"],
@@ -100,7 +97,7 @@ def _audit_file(**values):
 
 
 def _admit_backup_file_tickets(write_token, backup_ref):
-    """锁前 Step-0 纯内存预准入：过期/错动作/不匹配令牌直接 409 stale_write，绝不抢占 .maintenance.lock 误伤并发请求 503。"""
+    """锁前 Step-0 纯内存预准入：过期/错动作/不匹配令牌直接 409 stale_write，绝不抢占维护窗误伤并发请求 503。"""
     write_ticket = admit_system_token("file", write_token)
     if write_ticket.payload["value"] != backup_ref:
         raise WorkbenchCommandRejected(

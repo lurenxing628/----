@@ -33,6 +33,13 @@ func TestRunAdmission(t *testing.T) {
 	if resp := run(t, w); !resp.CapSufficient {
 		t.Fatalf("一日窗口的空需求应充足：%+v", overview(resp))
 	}
+	// 3660 日统一日期预算的排他上界（末日次日零点）应放行，再多一天拒绝。
+	w.req.WindowEndExclUs = midnight(monday + probeDays)
+	if resp := run(t, w); !resp.CapSufficient {
+		t.Fatalf("最大合法窗口（3660 自然日）应放行且充足：%+v", overview(resp))
+	}
+	w.req.WindowEndExclUs = midnight(monday + probeDays + 1)
+	expectRejected(t, w, wire.AdmissionRejection{Code: wire.RejectInvalidWindow})
 }
 
 // TestWideArithmetic：num.U128 之积 mul128 对照 32 位分段的独立参照；压力比较精确到交叉相乘（积越过 2^128 仍精确），供给为 0

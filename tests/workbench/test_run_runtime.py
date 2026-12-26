@@ -1,8 +1,12 @@
 """The host dispatches a real HTTP run and persists explicit worker failures."""
 
 import json
+import os
+import subprocess
+import sys
 import threading
 from contextlib import closing
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -381,3 +385,280 @@ def test_idle_maintenance_rearms_when_deferred_by_queue_or_transient_lock(owned_
     monkeypatch.setattr(SystemMaintenanceService, "run_if_due", staticmethod(run_using_window))
     runtime._run_idle_maintenance()
     assert runtime._maintenance_requested_at is not None and runtime._maintenance_requested_at > expired_at
+
+
+def test_maintenance_window_defers_claim_and_exit_wakes_worker(owned_case, monkeypatch):
+    """外预留+内维护窗活跃期间不认领排队任务、不自旋查队；仅最外层预留释放后唤醒并完成排产。"""
+    from core.infrastructure.maintenance_lock import maintenance_window, reserve_maintenance_mutex
+
+    case = owned_case
+    runtime = install(case)
+    scans = []
+    initial_scanned = threading.Event()
+    orig_next_queued = runtime._next_queued_run
+
+    def tracked_next_queued():
+        result = orig_next_queued()
+        scans.append(result)
+        initial_scanned.set()
+        return result
+
+    untimed_waits = []
+    entered_untimed_wait = threading.Event()
+    orig_wait = runtime._condition.wait
+
+    def tracked_wait(timeout=None):
+        if timeout is None:
+            untimed_waits.append(None)
+            entered_untimed_wait.set()
+        return orig_wait(timeout=timeout)
+
+    monkeypatch.setattr(runtime, "_next_queued_run", tracked_next_queued)
+    monkeypatch.setattr(runtime._condition, "wait", tracked_wait)
+    try:
+        # 触发一次空队列扫描，确保 worker 已稳定进入无超时条件休眠。
+        runtime.wake()
+        assert initial_scanned.wait(timeout=5)
+        assert entered_untimed_wait.wait(timeout=5)
+
+        ref = case.accept("maint-defer-claim-0001")["run_ref"]
+        scans.clear()
+        entered_untimed_wait.clear()
+
+        with reserve_maintenance_mutex(runtime.db_path) as reserved:
+            assert reserved is True
+            with maintenance_window(runtime.db_path):
+                runtime.wake()
+                assert entered_untimed_wait.wait(timeout=5)
+            # 内层维护窗已退但外层预留仍持有：绝不提前唤醒，也绝不自旋查队。
+            waits_after_inner = len(untimed_waits)
+            entered_untimed_wait.clear()
+            assert not entered_untimed_wait.wait(0.15)
+            assert len(untimed_waits) == waits_after_inner
+            assert scans == []
+            # 外层预留期间再次 wake 也只回无超时条件休眠，零查队。
+            runtime.wake()
+            assert entered_untimed_wait.wait(timeout=5)
+            assert scans == []
+            assert (
+                case.conn.execute("SELECT state FROM WorkbenchRunJobs WHERE run_ref=?", (ref,)).fetchone()[0]
+                == "queued"
+            )
+            assert runtime.ready is True
+
+        assert wait_runtime_idle(runtime, 20)
+        assert (
+            case.conn.execute("SELECT state FROM WorkbenchRunJobs WHERE run_ref=?", (ref,)).fetchone()[0] == "complete"
+        )
+        assert runtime.ready is True
+    finally:
+        assert runtime.shutdown(timeout=15)
+
+
+_A01_SETTLEMENT_FAILURE_SUBPROCESS = """
+import json, os, sys
+from pathlib import Path
+
+db_path, backup_dir, runtime_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+os.makedirs(os.path.dirname(db_path), exist_ok=True)
+os.makedirs(backup_dir, exist_ok=True)
+os.makedirs(runtime_dir, exist_ok=True)
+
+from core.services.workbench.run.worker import WorkbenchRunWorker
+from data.repositories.system_config_repo import SystemConfigRepository
+from tests.workbench.wb_run_support import _make_disk_job_case
+from web.bootstrap import factory as factory_mod
+from web.bootstrap.launcher_paths import current_runtime_owner
+from web.bootstrap.launcher_processes import current_process_executable
+from web.bootstrap.launcher_runtime_lock import acquire_runtime_lock
+from web.bootstrap.workbench_run_runtime import (
+    install_workbench_run_runtime,
+    stop_workbench_runs_for_database,
+)
+
+case, conn = _make_disk_job_case(Path(db_path), app_name="a01_settlement_sub")
+with conn:
+    SystemConfigRepository(conn).set("auto_backup_enabled", "yes")
+
+case.app.config.update(
+    DATABASE_PATH=db_path,
+    BACKUP_DIR=backup_dir,
+    BACKUP_KEEP_DAYS=7,
+    DEBUG=False,
+)
+factory_mod._register_exit_backup(case.app)
+lock_payload = acquire_runtime_lock(
+    runtime_dir,
+    owner=current_runtime_owner(),
+    exe_path=current_process_executable(),
+    db_path=db_path,
+)
+orig_persist = WorkbenchRunWorker._persist
+
+
+def readonly_before_persist(self, prepared, terminal):
+    os.chmod(db_path, 0o400)
+    os.chmod(os.path.dirname(db_path), 0o500)
+    return orig_persist(self, prepared, terminal)
+
+
+WorkbenchRunWorker._persist = readonly_before_persist
+runtime = install_workbench_run_runtime(case.app, runtime_lock=lock_payload)
+assert runtime.ready, runtime.status
+with case.app.app_context():
+    ref = case.accept("a01-settlement-failure-001")["run_ref"]
+conn.close()
+runtime.wake()
+assert runtime._thread is not None
+runtime._thread.join(timeout=30)
+assert not runtime._thread.is_alive()
+
+first_shutdown = runtime.shutdown(wait=True, timeout=5)
+second_shutdown = runtime.shutdown(wait=True, timeout=5)
+stop_for_db = stop_workbench_runs_for_database(db_path)
+print(
+    json.dumps(
+        {
+            "run_ref": ref,
+            "first_shutdown": first_shutdown,
+            "second_shutdown": second_shutdown,
+            "stop_for_db": stop_for_db,
+        }
+    ),
+    flush=True,
+)
+"""
+
+
+def test_settlement_failure_blocks_repeated_shutdown_and_real_atexit_backup(tmp_path):
+    """已交付求解但落库与对账均失败时保留注册表凭据：重复停机、按库停机与真实 atexit 退出备份一致拒绝。"""
+    sub_root = tmp_path / "a01_sub"
+    db_dir = sub_root / "db"
+    db_path = db_dir / "aps.db"
+    backup_dir = sub_root / "backups"
+    runtime_dir = sub_root / "launcher"
+    log_dir = sub_root / "logs"
+
+    env = dict(os.environ)
+    env["APS_LOG_DIR"] = str(log_dir)
+    repo_root = str(Path(__file__).resolve().parents[2])
+    try:
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                _A01_SETTLEMENT_FAILURE_SUBPROCESS,
+                str(db_path),
+                str(backup_dir),
+                str(runtime_dir),
+            ],
+            cwd=repo_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert completed.returncode == 0, completed.stderr
+        payload = json.loads(completed.stdout.strip().splitlines()[-1])
+        assert payload["first_shutdown"] is False
+        assert payload["second_shutdown"] is False
+        assert payload["stop_for_db"] is False
+        # 真实 atexit 退出备份不得把未结算的脏 running 库落盘。
+        assert sorted(p.name for p in backup_dir.glob("aps_backup_*_exit.db")) == []
+    finally:
+        if db_dir.exists():
+            os.chmod(str(db_dir), 0o700)
+        if db_path.exists():
+            os.chmod(str(db_path), 0o600)
+
+    with closing(get_connection(str(db_path))) as conn:
+        state = conn.execute("SELECT state FROM WorkbenchRunJobs WHERE run_ref=?", (payload["run_ref"],)).fetchone()[0]
+        receipts = conn.execute(
+            "SELECT COUNT(*) FROM WorkbenchRunReceipts WHERE run_ref=?", (payload["run_ref"],)
+        ).fetchone()[0]
+    assert state == "running" and receipts == 0
+
+
+def test_delivered_solve_retries_persist_on_transient_sqlite_lock_without_recomputing(owned_case, monkeypatch):
+    """求解交付后 _persist 遇真实 SQLite 锁忙：不重算 Go，仅复用已准备结果重试短写事务落成完成态。"""
+    case = owned_case
+    ref = case.accept("persist-lock-retry-0001")["run_ref"]
+    runtime = run_runtime.WorkbenchRunRuntime(case.app)
+    runtime.proof = RunRuntimeLockProof(runtime.db_path, case.lock_payload)
+    compute_calls = []
+    real_compute = WorkbenchRunWorker._compute
+    real_persist = WorkbenchRunWorker._persist
+
+    with closing(open_test_connection(case.path)) as blocker:
+
+        def counted_compute(self, row, capture, facts):
+            compute_calls.append(row["run_ref"])
+            return real_compute(self, row, capture, facts)
+
+        def locked_once_persist(self, prepared, terminal):
+            blocker.execute("BEGIN EXCLUSIVE")
+            threading.Timer(0.12, blocker.rollback).start()
+            return real_persist(self, prepared, terminal)
+
+        monkeypatch.setattr(run_runtime, "get_connection", _quick_busy_connection)
+        monkeypatch.setattr(WorkbenchRunWorker, "_compute", counted_compute)
+        monkeypatch.setattr(WorkbenchRunWorker, "_persist", locked_once_persist)
+        runtime._execute(ref)
+
+    assert compute_calls == [ref]
+    assert case.conn.execute("SELECT state FROM WorkbenchRunJobs WHERE run_ref=?", (ref,)).fetchone()[0] == "complete"
+    assert not runtime._stop.is_set()
+
+
+def test_due_maintenance_waits_for_last_request_ticket_release_without_spinning(owned_case, monkeypatch):
+    """到期自动维护遇活跃请求票不自旋，最后一张请求票释放时精确唤醒并执行一次维护。"""
+    import time
+
+    from core.services.system.system_maintenance_service import SystemMaintenanceService
+    from web.bootstrap.workbench_request_lifecycle import install_workbench_request_lifecycle
+
+    case = owned_case
+    case.app.config["BACKUP_DIR"] = str(case.path.parent)
+    case.app.config["BACKUP_KEEP_DAYS"] = 7
+    gate = install_workbench_request_lifecycle(case.app)
+    runtime = install(case)
+    ran = threading.Event()
+    wait_timeouts = []
+    entered_untimed_wait = threading.Event()
+    orig_wait = runtime._condition.wait
+
+    def tracked_wait(timeout=None):
+        wait_timeouts.append(timeout)
+        if timeout is None:
+            entered_untimed_wait.set()
+        return orig_wait(timeout=timeout)
+
+    def fake_run_if_due(*_args, **_kwargs):
+        ran.set()
+
+    monkeypatch.setattr(runtime._condition, "wait", tracked_wait)
+    monkeypatch.setattr(SystemMaintenanceService, "run_if_due", staticmethod(fake_run_if_due))
+    monkeypatch.setattr(run_runtime, "restore_host", lambda _app: object())
+    ticket = gate.admit(case.app)
+    assert ticket is not None
+    try:
+        # 先确认 worker 处于无超时空闲等待，再注入到期维护时间。
+        runtime.wake()
+        assert entered_untimed_wait.wait(timeout=5)
+        entered_untimed_wait.clear()
+        with runtime._condition:
+            runtime._maintenance_requested_at = time.monotonic() - SystemMaintenanceService.CHECK_THROTTLE_SECONDS - 1
+            runtime._condition.notify()
+        # 到期维护遇到活跃请求票后立即进入无超时条件等待，绝不自旋。
+        assert entered_untimed_wait.wait(timeout=5)
+        waits_while_held = len(wait_timeouts)
+        assert wait_timeouts[-1] is None
+        assert not ran.wait(0.15)
+        assert len(wait_timeouts) == waits_while_held
+        gate.release(ticket)
+        assert ran.wait(5.0)
+    finally:
+        if not ticket.finished:
+            gate.release(ticket)
+        assert runtime.shutdown(timeout=15)
+        assert gate.shutdown(timeout=15)

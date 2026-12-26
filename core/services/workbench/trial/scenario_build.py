@@ -23,7 +23,13 @@ from data.repositories.workbench_trial_repo import WorkbenchTrialRepository
 from .arrangements import TrialLabels
 from .delivery import delivery_sides
 from .effort import operation_effort_ledger
-from .facts import materialize_trial_checks, read_live_context, saved_capture, stored_trial_scope
+from .facts import (
+    TRIAL_DRAFT_READ_SOURCE_KEYS,
+    materialize_trial_checks,
+    read_live_context,
+    saved_capture,
+    stored_trial_scope,
+)
 from .impacts import build_trial_impacts, encode_trial_impacts, trial_batch_summaries
 from .preparation import effective_closed_out_unarranged_refs
 from .projection import (
@@ -90,7 +96,12 @@ def load_live_draft(
     full_header = {**header, **repo.draft_archives(draft_ref)}
     head, rows, source = load_draft(repo, full_header, names=names)
     origin = TrialOrigin.saved(head["admission"], rows, source)
-    with LivePreflightFacts.open(conn, capture=saved_capture(conn, head["admission"], source_state)) as facts:
+    with LivePreflightFacts.open(
+        conn,
+        capture=saved_capture(conn, head["admission"], source_state),
+        stamp_keys=TRIAL_DRAFT_READ_SOURCE_KEYS,
+        stamp_revisions=source_state,
+    ) as facts:
         facts.bind_scope(stored_trial_scope(conn, origin, latest))
         read = read_live_context(facts, origin, baseline=latest, evaluated_at=evaluated_at)
         materialize_trial_checks(facts.capture, rows)
@@ -240,9 +251,9 @@ def _scenario_archive_fields(
     saved_at: str,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Split public saved-scenario fields from internal archive-only evidence: the freeze policy, the effective
-    unarranged members' execution, and the merged external cycle each effective row and the effective continuation tail
-    each row was settled on, by permanent operation ref (empty without one), which its reopening and decision history
-    settle the rows on again (``constraints.build_archived_trial_intervals``)."""
+    unarranged members' execution, the merged external cycle each effective row and the effective continuation tail
+    each row was settled on, and the admitted paused remainders, by permanent operation ref (empty without one), which
+    its reopening and decision history settle the rows on again (``constraints.build_archived_trial_intervals``)."""
     origin = live["origin"]
     refs = origin.refs_by_op_id
     public_fields = {
@@ -255,6 +266,7 @@ def _scenario_archive_fields(
     }
     archive_only_fields = {
         "freeze_policy": archive_freeze_policy(evaluation.held),
+        "admitted_paused_refs": sorted(evaluation.paused_remainders),
         "unplanned_execution": {
             ref: live["execution"][ref] for ref in origin.unarranged if ref in evaluation.effective_refs
         },

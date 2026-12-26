@@ -6,7 +6,7 @@ package wire
 import "encoding/binary"
 
 // SchemaHash 是协议表的 FNV-1a 64 位指纹，请求帧头与响应帧头都以它开头。
-const SchemaHash uint64 = 0x1bcefa1fa9c7dd89
+const SchemaHash uint64 = 0x87bc9fc3c07da84a
 
 const (
 	RequestHeaderSize  = 20
@@ -450,6 +450,7 @@ const (
 	CascadeBlockRowRejected       CascadeBlock = 0
 	CascadeBlockCalendarUnproven  CascadeBlock = 1
 	CascadeBlockUnarrangedStarted CascadeBlock = 2
+	CascadeBlockRowStarted        CascadeBlock = 3
 )
 
 type PreflightMode uint8
@@ -936,7 +937,7 @@ const (
 	rcMachineInputRowSize         = 1
 	occSourceInputRowSize         = 5
 	occRowInputRowSize            = 17
-	occSubjectInputRowSize        = 13
+	occSubjectInputRowSize        = 12
 	occQueryInputRowSize          = 23
 	chgSourceRowSize              = 4
 	chgArrangementRowSize         = 35
@@ -962,10 +963,10 @@ const (
 	calDayPolicyRowSize           = 15
 	calDaySpanRowSize             = 16
 	calDayOwnedRowSize            = 8
-	calDayNaturalDayRowSize       = 73
+	calDayNaturalDayRowSize       = 65
 	calDayPieceRowSize            = 25
 	rcIssueCountRowSize           = 5
-	occSubjectRowSize             = 13
+	occSubjectRowSize             = 12
 	occQueryRowSize               = 4
 	occBucketRowSize              = 21
 	occCellRowSize                = 137
@@ -1766,7 +1767,6 @@ type OccSubjectInputRow struct {
 	IsOperator           bool
 	ResourceIdx          uint32
 	NeedSegments         bool
-	SegmentsMultiOnly    bool
 	NeedConflictSegments bool
 	NeedDayCells         bool
 }
@@ -1951,7 +1951,6 @@ type CalDayNaturalDayRow struct {
 	UrgentAvailableUs     int64
 	UrgentEffectiveScaled int64
 	DowntimeScopeUs       int64
-	DowntimeAvailableUs   int64
 }
 
 type CalDayPieceRow struct {
@@ -1972,7 +1971,6 @@ type RcIssueCountRow struct {
 type OccSubjectRow struct {
 	DayCellCount         uint32
 	SegmentCount         uint32
-	SegmentsTruncated    bool
 	ConflictSegmentCount uint32
 }
 
@@ -2210,7 +2208,6 @@ type PreflightRequest struct {
 	WindowStartUs       int64
 	WindowEndExclUs     int64
 	AutoAssign          bool
-	ResourceAdmission   bool
 	EvaluateCapacity    bool
 	CalPeriodSets       []CalPeriodSetRow
 	CalPeriods          []CalPeriodRow
@@ -2558,16 +2555,13 @@ func DecodePreflightRequest(b []byte) (PreflightRequest, bool) {
 	var m PreflightRequest
 	var n int
 	var ok bool
-	if len(b) < 40 {
+	if len(b) < 39 {
 		return m, false
 	}
 	if b[37] > 1 {
 		return m, false
 	}
 	if b[38] > 1 {
-		return m, false
-	}
-	if b[39] > 1 {
 		return m, false
 	}
 	if b[0] < byte(PreflightModeEvaluate) || b[0] > byte(PreflightModeDiagnoseSkipped) {
@@ -2582,9 +2576,8 @@ func DecodePreflightRequest(b []byte) (PreflightRequest, bool) {
 	m.WindowStartUs = int64(binary.LittleEndian.Uint64(b[21:]))
 	m.WindowEndExclUs = int64(binary.LittleEndian.Uint64(b[29:]))
 	m.AutoAssign = b[37] == 1
-	m.ResourceAdmission = b[38] == 1
-	m.EvaluateCapacity = b[39] == 1
-	b = b[40:]
+	m.EvaluateCapacity = b[38] == 1
+	b = b[39:]
 	n, b, ok = listRows(b, calPeriodSetRowSize)
 	if !ok {
 		return m, false
@@ -5013,17 +5006,13 @@ func DecodeProjectRequest(b []byte) (ProjectRequest, bool) {
 		if row[11] > 1 {
 			return m, false
 		}
-		if row[12] > 1 {
-			return m, false
-		}
 		m.OccSubjects[i] = OccSubjectInputRow{
 			SourceIdx:            binary.LittleEndian.Uint32(row[0:]),
 			IsOperator:           row[4] == 1,
 			ResourceIdx:          binary.LittleEndian.Uint32(row[5:]),
 			NeedSegments:         row[9] == 1,
-			SegmentsMultiOnly:    row[10] == 1,
-			NeedConflictSegments: row[11] == 1,
-			NeedDayCells:         row[12] == 1,
+			NeedConflictSegments: row[10] == 1,
+			NeedDayCells:         row[11] == 1,
 		}
 	}
 	b = b[n*occSubjectInputRowSize:]
@@ -5438,7 +5427,6 @@ func EncodeProjectResponse(m ProjectResponse) []byte {
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.UrgentAvailableUs))
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.UrgentEffectiveScaled))
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.DowntimeScopeUs))
-		b = binary.LittleEndian.AppendUint64(b, uint64(row.DowntimeAvailableUs))
 	}
 	b = binary.LittleEndian.AppendUint32(b, uint32(len(m.CalDayPieces)))
 	for _, row := range m.CalDayPieces {
@@ -5464,7 +5452,6 @@ func EncodeProjectResponse(m ProjectResponse) []byte {
 	for _, row := range m.OccSubjectFacts {
 		b = binary.LittleEndian.AppendUint32(b, row.DayCellCount)
 		b = binary.LittleEndian.AppendUint32(b, row.SegmentCount)
-		b = appendBool(b, row.SegmentsTruncated)
 		b = binary.LittleEndian.AppendUint32(b, row.ConflictSegmentCount)
 	}
 	b = binary.LittleEndian.AppendUint32(b, uint32(len(m.OccQueryFacts)))

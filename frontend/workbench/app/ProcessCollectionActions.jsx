@@ -1,14 +1,14 @@
-import React from './shared/runtime/react.js';
 import A from './ProcessActionContract.js';
+import ProcessActionPreview from './ProcessActionPreview.jsx';
 import APSProcessAPI from './ProcessAPI.js';
-import { useSnapshotTicket } from './shared/session/query.js';
+import { Button, CommandAction, ErrorBox, Issues, Modal, useFormErrorReveal } from './ResourceControls.jsx';
+import { Feedback } from './ResourceForms.jsx';
+import React from './shared/runtime/react.js';
 import { useGuardedRun, usePublishedPreview } from './shared/session/preview-session.js';
+import { useSnapshotTicket } from './shared/session/query.js';
 import { useWriteExpiry } from './shared/session/write-basis.js';
-import { Button, CommandAction, Modal, ErrorBox, Issues } from './ResourceControls.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
-import ProcessActionPreview from './ProcessActionPreview.jsx';
-import { Feedback } from './ResourceForms.jsx';
 
 // basis 是新增零件依据的持有者（ProcessWorkspace 的列表读取），base 是新增草稿依据的那次列表读取（开窗时取现值）。
 // 新增窗刷新成功即向 basis 发布，现值与 base 不同就是待核对；批量删除只用自己的预检，不碰 basis。
@@ -20,6 +20,9 @@ function ProcessCollectionActions({ request, command, basis, onClose, onCommitte
     [opening, setOpening] = React.useState(false);
   const notified = React.useRef(null),
     controller = React.useRef(null),
+    bodyRef = React.useRef(null),
+    topErrorRef = React.useRef(null),
+    commandFeedbackRef = React.useRef(null),
     formId = React.useId();
   const guardId = 'process-collection-' + React.useId();
   const create = request.mode === 'create';
@@ -36,6 +39,8 @@ function ProcessCollectionActions({ request, command, basis, onClose, onCommitte
   );
   const done = command.phase === 'done';
   const saved = done ? command.result.data : null;
+  useFormErrorReveal({ error: [error, preview.error], scopeRef: bodyRef, feedbackRef: topErrorRef });
+  useFormErrorReveal({ error: command.error, scopeRef: bodyRef, feedbackRef: commandFeedbackRef });
   const result = preview.value,
     data = result && result.data;
   // “已核对全部明细”只属于勾选时的那份预检：预检撤下或换新，勾选随之失效。
@@ -220,7 +225,7 @@ function ProcessCollectionActions({ request, command, basis, onClose, onCommitte
           </>
         }
       >
-        <div className="modal-b scroll rm-body">
+        <div className="modal-b scroll rm-body" ref={bodyRef}>
           {create && !done && (
             <form id={formId} className="fgrid" onSubmit={confirm}>
               {[
@@ -282,8 +287,10 @@ function ProcessCollectionActions({ request, command, basis, onClose, onCommitte
             </p>
           )}
           {preview.loading && <p role="status">正在检查删除范围…</p>}
-          <ErrorBox error={error} />
-          <ErrorBox error={preview.error} />
+          <div ref={topErrorRef}>
+            <ErrorBox error={error} />
+            <ErrorBox error={preview.error} />
+          </div>
           <Issues issues={(result && result.warnings) || []} />
           {/* 整批不能提交（can_confirm 为假）时只列各行事实与原因，不引导勾选。 */}
           {data && (
@@ -302,7 +309,9 @@ function ProcessCollectionActions({ request, command, basis, onClose, onCommitte
               )}
             </>
           )}
-          <Feedback command={command} />
+          <div ref={commandFeedbackRef}>
+            <Feedback command={command} />
+          </div>
           {done && (
             <p role="status">
               {create

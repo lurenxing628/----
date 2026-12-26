@@ -256,7 +256,10 @@ func countProjection(m refModel, s Subject, w Span, p Projection, h *hits) {
 	if w.EndUs > w.StartUs && w.EndUs == dayStart(DayOf(w.EndUs)) && DayOf(w.EndUs-1) > DayOf(w.StartUs) {
 		h[hitWindowEndsAtMidnight]++
 	}
+	dts := p.Downtimes
 	for _, d := range p.Days {
+		dayDts := dts[:d.DowntimeCount]
+		dts = dts[d.DowntimeCount:]
 		if d.StartUs == d.EndUs {
 			h[hitZeroLengthDay]++
 		}
@@ -269,11 +272,24 @@ func countProjection(m refModel, s Subject, w Span, p Projection, h *hits) {
 		if d.Known && d.StartUs < d.EndUs && state == wire.CalResourceInactive {
 			h[hitInactiveKnown]++
 		}
-		if d.DowntimeAvailableUs > 0 {
-			h[hitDowntimeCutsWork]++
-		}
-		if d.DowntimeScopeUs > d.DowntimeAvailableUs {
-			h[hitDowntimeOutsideWork]++
+		if d.DowntimeScopeUs > 0 {
+			cutsWork, outsideWork := false, false
+			for _, dt := range dayDts {
+				cuts := m.cuts(s, dt.StartUs, dt.EndUs)
+				for i := 0; i+1 < len(cuts); i++ {
+					if owner, _, owned := m.owner(s, cuts[i]); owned && (owner.normal || owner.urgent) {
+						cutsWork = true
+					} else {
+						outsideWork = true
+					}
+				}
+			}
+			if cutsWork {
+				h[hitDowntimeCutsWork]++
+			}
+			if outsideWork {
+				h[hitDowntimeOutsideWork]++
+			}
 		}
 	}
 	for _, q := range p.Pieces {

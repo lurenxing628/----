@@ -90,7 +90,7 @@ def _project_loaded(facts, ref, work):
         plan_identity=facts["plan"],
         open_pause=open_pause,
         finish_estimate=None if finish_estimate_row is None else finish_estimate_row["estimated_finish_at"],
-        has_effective_pause=ref in facts["effective_paused"],
+        has_effective_pause=latest_pause is not None,
     )
 
 
@@ -154,7 +154,6 @@ _MERGED_FACTS = (
     "comparison_tasks",
     "latest_pauses",
     "finish_estimates",
-    "effective_paused",
 )
 
 
@@ -225,7 +224,6 @@ class ExecutionLedgerReadScope:
             "progress_loaded": set(),
             "latest_pauses": {},
             "finish_estimates": {},
-            "effective_paused": set(),
         }
     )
 
@@ -441,13 +439,11 @@ class ExecutionLedgerReader:
             progress = self.progress_repo.execution_progress(missing_progress)
             stored["latest_pauses"].update(progress.latest_pauses)
             stored["finish_estimates"].update(progress.finish_estimates)
-            stored["effective_paused"].update(progress.effective_paused)
             stored["progress_loaded"].update(missing_progress)
         latest_pauses = {ref: stored["latest_pauses"][ref] for ref in operations if ref in stored["latest_pauses"]}
         finish_estimates = {
             ref: stored["finish_estimates"][ref] for ref in operations if ref in stored["finish_estimates"]
         }
-        effective_paused = {ref for ref in operations if ref in stored["effective_paused"]}
         if not include_history:
             missing_active = [
                 ref for ref in operations if ref not in stored["active_loaded"] and ref not in stored["loaded"]
@@ -487,7 +483,6 @@ class ExecutionLedgerReader:
                 "comparison_tasks": comparison_tasks,
                 "latest_pauses": latest_pauses,
                 "finish_estimates": finish_estimates,
-                "effective_paused": effective_paused,
                 "plan": plan,
             }
         missing = {ref: row for ref, row in operations.items() if ref not in stored["loaded"]}
@@ -520,6 +515,5 @@ class ExecutionLedgerReader:
             "comparison_tasks": comparison_tasks,
             "latest_pauses": latest_pauses,
             "finish_estimates": finish_estimates,
-            "effective_paused": effective_paused,
             "plan": plan,
         }

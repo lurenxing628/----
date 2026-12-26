@@ -34,10 +34,9 @@ WRITABLE = {
 }
 READONLY = {
     "op_type": ("created_at",),
-    "machine": ("category", "team_code", "machine_authorizations", "created_at", "updated_at"),
+    "machine": ("category", "machine_authorizations", "created_at", "updated_at"),
     "operator": (
         "inactive_reason",
-        "team_code",
         "skills_declared",
         "skill_details",
         "machine_authorizations",
@@ -60,7 +59,6 @@ LABELS = {
     "default_days": "默认周期",
     "op_type_codes": "外协工种编号",
     "inactive_reason": "停用原因（只读）",
-    "team_code": "原班组编号（只读）",
     "skills_declared": "技能已声明（只读）",
     "skill_details": "原技能明细（只读）",
     "machine_authorizations": "原设备授权（只读）",
@@ -144,7 +142,6 @@ _VALUE_HINTS = {
 _READONLY_HINTS = {
     "category": "导出时带出的设备类别，导入时不看这一列",
     "inactive_reason": "导出时带出的停用原因，导入时不看这一列",
-    "team_code": "导出时带出的原班组编号，导入时不看这一列",
     "skills_declared": "导出时带出的技能登记标记，导入时不看这一列",
     "skill_details": "导出时带出的原技能明细，导入时不看这一列",
     "machine_authorizations": "导出时带出的原设备权限，导入时不看这一列；设备权限要到人员或设备详情里改",

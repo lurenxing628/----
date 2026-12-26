@@ -10,7 +10,8 @@ optional reason arrive with the confirmation.
 
 import getpass
 from datetime import datetime
-from typing import Callable, ContextManager
+from functools import partial
+from typing import Callable, ContextManager, Optional
 
 from core.infrastructure.transaction import TransactionManager
 from core.models.content import content_text
@@ -18,8 +19,9 @@ from core.models.workbench_calibration_adoption import ADOPT_ACTION, adoption_in
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
 from core.models.workbench_execution_input import public_ref
 from core.services.workbench import messages
-from core.services.workbench.command_prefetch import write_stamp
+from core.services.workbench.command_prefetch import composite_stamp
 from core.services.workbench.commands import WorkbenchCommandService
+from core.services.workbench.facts.source_revisions import CALIBRATION_SOURCE_KEYS
 from data.repositories.workbench_calibration_adoption_repo import WorkbenchCalibrationAdoptionRepository
 
 from .adoption_evidence import build_evidence, read_evidence_facts
@@ -106,7 +108,13 @@ class WorkbenchCalibrationAdoptionService:
             with self.admission():
                 with TransactionManager(self.conn).transaction():
                     facts = read_evidence_facts(self.conn, self.repo, template_operation_ref, self.clock)
-                    stamp = write_stamp(self.conn)
+                    latest_ref = None if facts.latest_adoption is None else facts.latest_adoption["adoption_ref"]
+                    stamp = composite_stamp(
+                        self.conn,
+                        CALIBRATION_SOURCE_KEYS,
+                        extra_value=latest_ref,
+                        read_extra=partial(_latest_adoption_ref, template_operation_ref),
+                    )
                 evidence = build_evidence(facts)
                 ticket.confirm(_binding(evidence))
             evidence.require_adoptable()
@@ -141,9 +149,14 @@ class WorkbenchCalibrationAdoptionService:
             **command,
             admit_ticket=admit_ticket,
             prefetch=prefetch,
-            confirm_in_lock=lambda ticket, _facts_changed: ticket.confirm_live(),
+            confirm_in_lock=lambda ticket: ticket.confirm_live(),
             mutate=mutate,
         )
+
+
+def _latest_adoption_ref(template_operation_ref: str, conn) -> Optional[str]:
+    row = WorkbenchCalibrationAdoptionRepository(conn).latest_adoption(template_operation_ref)
+    return None if row is None else row["adoption_ref"]
 
 
 def _binding(evidence):

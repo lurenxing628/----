@@ -3,17 +3,14 @@
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import islice
-from operator import attrgetter
-from typing import Any, Dict, FrozenSet, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Tuple, TypeVar
+from typing import Any, Dict, FrozenSet, Iterable, Iterator, List, NamedTuple, Optional, Tuple, TypeVar
 
 from core.models.hours import stored_hours
 from core.models.workbench_execution import ExecutionProjection, OperationOpenPause, ProductionReport
-from core.models.workbench_execution_input import REPORT_FIELDS, reject
+from core.models.workbench_execution_input import reject
 
 from .quality import classify_quality, operation_target
 from .totals import quantity_consistency, report_totals
-
-_REPORT_CONTENT_READER = attrgetter(*REPORT_FIELDS)
 
 
 def projection_resource_refs(projection: ExecutionProjection) -> FrozenSet[str]:
@@ -355,6 +352,7 @@ def validated_correction_history(history):
 
 
 def _validated_report_dto(history):
+    first = history[0]
     latest = history[-1]
     return ProductionReport(
         **{
@@ -369,10 +367,10 @@ def _validated_report_dto(history):
                 "recorded_at",
                 "revision_ref",
                 "temporary_cover",
-                "local_operator",
-                "declared_operator",
             )
         },
+        local_operator=first["local_operator"],
+        declared_operator=first["declared_operator"],
         **latest["values"],
         revision_count=len(history),
     )
@@ -401,31 +399,6 @@ def active_report_dto(row) -> ProductionReport:
         declared_operator=row["current_declared_operator"],
         revision_count=row["revision_count"],
     )
-
-
-def report_content_key(report: ProductionReport) -> Tuple[Any, ...]:
-    """一条已投影报工的 7 项业务内容元组，按 ``REPORT_FIELDS`` 顺序复用已解析的 ``effective_processing_hours``。"""
-    return _REPORT_CONTENT_READER(report)
-
-
-def generated_report_content_index(
-    facts: Mapping[str, Any], operation_ref: str
-) -> Tuple[Dict[Tuple[Any, ...], List[str]], Dict[str, Dict[str, Any]]]:
-    """一道工序当前有效报工中、由空单号通道生成的单号内容索引与表头引用（复用已投影报工，不再二次解析工时）。"""
-    by_content: Dict[Tuple[Any, ...], List[str]] = {}
-    headers: Dict[str, Dict[str, Any]] = {}
-    active_rows = facts["active_reports"].get(operation_ref, ())
-    reports = facts["projections"][operation_ref].reports
-    for row, report in zip(active_rows, reports):
-        if row["report_no_generated"]:
-            report_no = report.report_no
-            by_content.setdefault(report_content_key(report), []).append(report_no)
-            headers[report_no] = {
-                "report_ref": report.report_ref,
-                "operation_ref": report.operation_ref,
-                "voided": 0,
-            }
-    return by_content, headers
 
 
 def report_dto(history):

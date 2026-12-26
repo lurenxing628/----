@@ -521,7 +521,7 @@ class WorkbenchFieldQueryRepository(BaseRepository):
         finish_bounds_us: Optional[Tuple[int, int]],
         range_bounds_us: Optional[Tuple[int, int]],
     ) -> Tuple[int, int]:
-        """无排序精确统计分次报工模板（只含在用任务）的未完工任务数与模板总行数。"""
+        """无排序精确统计分次报工模板（只含在用任务）的未完工任务数与待补齐原单数。"""
         cte_sql, outer_where, params = self._export_scope_sql(
             version,
             scope,
@@ -537,7 +537,7 @@ class WorkbenchFieldQueryRepository(BaseRepository):
                 COUNT(*) AS task_cnt,
                 COALESCE(SUM(
                     CASE
-                        WHEN rep_cnt = 0 OR records_complete = 1 THEN 1
+                        WHEN rep_cnt = 0 OR records_complete = 1 THEN 0
                         ELSE (
                             SELECT COUNT(*)
                             FROM WorkbenchProductionReports r
@@ -546,13 +546,13 @@ class WorkbenchFieldQueryRepository(BaseRepository):
                               AND ({_TASK_MISSING_REPORT_FIELDS_SQL})
                         )
                     END
-                ), 0) AS template_row_sum
+                ), 0) AS missing_report_cnt
             FROM evaluated_tasks
             {outer_where}
             """,
             params,
         )[0]
-        return row["task_cnt"], row["template_row_sum"]
+        return row["task_cnt"], row["missing_report_cnt"]
 
     def incomplete_template_reports(self, targets: Sequence[Tuple[str, int]]) -> Dict[str, List[Dict[str, Any]]]:
         """按 idx_wb_exec_reports_active_op 精确读回待补齐有效报工，按 (recorded_at, report_no) 升序分组。"""

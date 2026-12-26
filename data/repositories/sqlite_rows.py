@@ -24,7 +24,6 @@ RAW_SELECTABLE_TABLES: Tuple[str, ...] = (
     "SchemaVersion",
     "Suppliers",
     "WorkCalendar",
-    "WorkbenchDashboardDowntimeRefs",
     "WorkbenchEntityRefs",
     "WorkbenchMachineGroupMembers",
     "WorkbenchMachineGroups",
@@ -32,7 +31,6 @@ RAW_SELECTABLE_TABLES: Tuple[str, ...] = (
     "WorkbenchOperatorProfiles",
     "WorkbenchShiftProfiles",
     "WorkbenchSupplierOpTypes",
-    "WorkbenchSupplierProfiles",
 )
 
 

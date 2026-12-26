@@ -320,16 +320,3 @@ def task_delivery_row(task: DashboardTask) -> Dict[str, Any]:
         "start_us": task.start_us,
         "end_us": task.end_us,
     }
-
-
-def entry_identity(entry: DashboardListEntry) -> Dict[str, Any]:
-    """Reconstruct the full 5-column ``WorkbenchDashboardItems`` identity dict from a compact list entry."""
-    cat = entry.category
-    anchor = entry.anchor_ref
-    return {
-        "item_ref": entry.item_ref,
-        "category": cat,
-        "batch_ref": anchor if cat in ("delivery", "material") else None,
-        "task_ref": anchor if cat in ("actual", "downtime") else None,
-        "outsourcing_ref": anchor if cat == "external" else None,
-    }

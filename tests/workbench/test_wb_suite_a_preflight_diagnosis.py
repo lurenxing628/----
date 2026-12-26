@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import csv
 import io
-import json
 import logging
 import re
 import shutil
+import sqlite3
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Mapping, Optional
@@ -15,10 +15,8 @@ from typing import Any, Mapping, Optional
 import pytest
 from flask import Blueprint, Flask, g
 from openpyxl import load_workbook
-from werkzeug.datastructures import MultiDict
 
 from core.infrastructure.transaction import TransactionManager
-from core.models.batch import parse_stored_due_date
 from core.models.duration import HOUR_US
 from core.models.workbench_batch_material import normalize_material_changes
 from core.models.workbench_plan_scope import PlanReadScope
@@ -43,20 +41,19 @@ from core.services.workbench.run.decision_queries import load_decision_details, 
 from core.services.workbench.run.decision_source import admit_decision_query
 from core.services.workbench.run.preflight import PreflightService
 from core.services.workbench.run.preflight_result import project_preflight_public_data
-from tests._support.runtime_config_defaults import default_snapshot_values
+from core.shared.refs import new_ref
 from tests._support.sqlite_connection import ensure_schema
+from tests._support.workbench_web_contract import boot_payload
 from tests.workbench.wb_run_support import CANDIDATE_ADOPT_INTENT as INTENT
-from tests.workbench.wb_run_support import RUN_NOW, JobCase, compute, read_view
+from tests.workbench.wb_run_support import JobCase, compute, read_view
 from tests.workbench.wb_run_support import candidate_adopt_service as adoption_service
 from tests.workbench.wb_run_support import candidate_connect as connect
 from tests.workbench.wb_run_support import pf as pf  # noqa: F401
 from tests.workbench.wb_run_support import preflight_checked as checked
 from tests.workbench.wb_run_support import preflight_payload as pf_payload
-from tests.workbench.wb_run_support import run_job_service as run_service
 from web.public_token_registry import resolve_public_token
-from web.routes.workbench.navigation_boot import read_navigation
 from web.routes.workbench.navigation_metadata import NAVIGATION_RULES
-from web.routes.workbench.preflight import INPUT_SCOPE, admit_preflight_input_token
+from web.routes.workbench.preflight import INPUT_SCOPE
 from web.routes.workbench.reports import register_report_routes
 from web.runtime_host import install_wall_clock
 
@@ -93,14 +90,9 @@ def _diag_template_db(tmp_path_factory):
         conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('O1','Original operator')")
         conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O1','M1')")
         conn.execute("INSERT INTO Parts(part_no,part_name) VALUES ('P1','Original part')")
-        for key, value in default_snapshot_values().items():
-            conn.execute(
-                "INSERT OR REPLACE INTO ScheduleConfig(config_key,config_value) VALUES (?,?)", (key, str(value))
-            )
         case: Any = JobCase(conn)
         case.batch("B1")
         case.operation()
-        case.config(algo_mode="greedy", search_depth_tier="deep", freeze_window_enabled="no")
         conn.commit()
     finally:
         conn.close()
@@ -124,6 +116,30 @@ def diag_case(_diag_template_db, tmp_path):
     conn.close()
 
 
+def _matches_restore_when(when: Optional[Mapping[str, Any]], context: Mapping[str, Any]) -> bool:
+    if when is None:
+        return True
+    if "has" in when:
+        return any(key in context for key in when["has"])
+    return all(
+        context.get(key) in expected if isinstance(expected, list) else context.get(key) == expected
+        for key, expected in when["is"].items()
+    )
+
+
+def _assert_restore_context(view: str, context: Mapping[str, Any]) -> None:
+    assert view in NAVIGATION_RULES and isinstance(context, Mapping)
+    variant = next(row for row in NAVIGATION_RULES[view]["restore"] if _matches_restore_when(row["when"], context))
+    keys = set(context)
+    assert keys <= set(variant["fields"]) and set(variant["required"]) <= keys
+    for key, others in variant["requires"].items():
+        if key in keys:
+            assert set(others) <= keys
+    for key, others in variant["excludes"].items():
+        if key in keys:
+            assert not (keys & set(others))
+
+
 def _assert_public_diagnosis(diag: Optional[Mapping[str, Any]], *, expected_kind: str, expected_basis: str) -> None:
     assert isinstance(diag, Mapping), diag
     assert set(diag.keys()) == _REQUIRED_DIAG_KEYS
@@ -134,21 +150,11 @@ def _assert_public_diagnosis(diag: Optional[Mapping[str, Any]], *, expected_kind
         visible.extend((item["label"], item["detail"]))
     for text in visible:
         assert not _HEX48_RE.search(text), text
-    for target in diag["check_targets"]:
+    check_targets = diag["check_targets"]
+    assert check_targets
+    for target in check_targets:
         assert target["enabled"] is True and target["reason"] is None
-        rule = NAVIGATION_RULES[target["view"]]
-        if rule["url"]:
-            raw = json.dumps({"version": 1, "view": target["view"], "context": target["context"]}, ensure_ascii=False)
-            admitted = read_navigation(target["view"], MultiDict([("nav", raw)]))
-            assert admitted is not None and admitted["view"] == target["view"]
-        else:
-            env = {
-                "version": 1,
-                "view": "batches",
-                "context": {"return_to": {"view": target["view"], "context": target["context"]}},
-            }
-            admitted = read_navigation("batches", MultiDict([("nav", json.dumps(env, ensure_ascii=False))]))
-            assert admitted is not None and admitted["context"]["return_to"]["view"] == target["view"]
+        _assert_restore_context(target["view"], target["context"])
 
 
 def _attach_unarrived_steel(case, batch_id: str, op_id: int) -> None:
@@ -203,15 +209,11 @@ def test_preflight_read_only_strategy_normalization_and_fingerprint(pf):
 
 def test_preflight_rejects_unpadded_due_date_and_tracks_held_arrangements(diag_case):
     case = diag_case
-    # 1. 不补零交期在排产准入与交付解析同一口径拒收
-    case.conn.execute("UPDATE Batches SET due_date='2026-9-9' WHERE batch_id='B1'")
-    case.conn.commit()
-    preview = run_service(case.conn).preview(admit_preflight_input_token(case.preflight()), now=RUN_NOW)
-    assert [row["code"] for row in preview["write_context"]["blocked_reasons"]] == ["invalid_batch_date"]
-    assert parse_stored_due_date("2026-9-9")[2:] == ("invalid", "due_date_invalid")
+    # 1. 不补零交期在数据库 CHECK 边界直接拒收
+    with pytest.raises(sqlite3.IntegrityError):
+        case.conn.execute("UPDATE Batches SET due_date='2026-9-9' WHERE batch_id='B1'")
 
-    # 2. 修正交期并发布正式计划 V1 后，后续排产预检识别在用底盘保留安排
-    case.conn.execute("UPDATE Batches SET due_date='2026-09-25' WHERE batch_id='B1'")
+    # 2. 发布正式计划 V1 并钉住 B1 后，单查 B2 预检应把 B1 纳入保留并集（batch_pinned），B2 为正常待排
     case.batch("B2", due_date="2026-09-25")
     case.operation("B2", unit_us=HOUR_US)
     case.conn.commit()
@@ -219,6 +221,8 @@ def test_preflight_rejects_unpadded_due_date_and_tracks_held_arrangements(diag_c
     adopter = adoption_service(case.conn)
     p = adopter.preview(refs[0])
     adopter.adopt(refs[0], p["write_context"]["write_token"], "suite-held-v1-adopt-01", INTENT)
+    case.conn.execute("UPDATE Batches SET pinned=1 WHERE batch_id='B1'")
+    case.conn.commit()
 
     pf_b2 = project_preflight_public_data(
         PreflightService(case.conn).evaluate_input(
@@ -227,7 +231,12 @@ def test_preflight_rejects_unpadded_due_date_and_tracks_held_arrangements(diag_c
             evaluated_at=datetime(2026, 9, 9, 7, 30),
         )
     )
-    assert isinstance(pf_b2["tasks"], list) and len(pf_b2["tasks"]) >= 1
+    tasks_by_batch = {row["batch_id"]: row for row in pf_b2["tasks"]}
+    assert set(tasks_by_batch) == {"B1", "B2"}
+    assert tasks_by_batch["B1"]["held"] is not None
+    assert tasks_by_batch["B1"]["held"]["basis"] == "batch_pinned"
+    assert tasks_by_batch["B2"]["held"] is None
+    assert tasks_by_batch["B2"]["status"] == "eligible"
 
 
 def test_delay_diagnosis_carriers_exports_and_deferred_snapshot_isolation(diag_case):
@@ -266,7 +275,10 @@ def test_delay_diagnosis_carriers_exports_and_deferred_snapshot_isolation(diag_c
 
     snap = {"snapshot_ref": "s" * 32, "as_of": "2026-09-09T08:00:00"}
     cand_csv = write_run_candidate_export(cand_ws, snap, "csv")
-    cand_reader_csv = csv.DictReader(io.StringIO(cand_csv.content.decode("utf-8-sig")))
+    with cand_csv.stream as stream:
+        cand_csv_bytes = stream.read()
+    assert cand_csv.stream.closed
+    cand_reader_csv = csv.DictReader(io.StringIO(cand_csv_bytes.decode("utf-8-sig")))
     assert tuple(cand_reader_csv.fieldnames or ())[-4:] == DELAY_DIAGNOSIS_EXPORT_HEADERS
     cand_rows = list(cand_reader_csv)
     assert len(cand_rows) >= 2
@@ -281,7 +293,10 @@ def test_delay_diagnosis_carriers_exports_and_deferred_snapshot_isolation(diag_c
     assert b1_cand_rows[0]["人员名称"] == "O1 · Original operator"
 
     cand_xlsx = write_run_candidate_export(cand_ws, snap, "xlsx")
-    wb = load_workbook(io.BytesIO(cand_xlsx.content), read_only=True, data_only=True)
+    with cand_xlsx.stream as stream:
+        cand_xlsx_bytes = stream.read()
+    assert cand_xlsx.stream.closed
+    wb = load_workbook(io.BytesIO(cand_xlsx_bytes), read_only=True, data_only=True)
     try:
         assert "批次超期核对" in wb.sheetnames
         diag_sheet_rows = list(wb["批次超期核对"].iter_rows(values_only=True))
@@ -331,7 +346,10 @@ def test_delay_diagnosis_carriers_exports_and_deferred_snapshot_isolation(diag_c
     assert plan_by_ref[b3_ref]["completion_state"] == "deferred"
 
     plan_csv = write_plan_export(plan_ws, snap, "csv")
-    plan_reader_csv = csv.DictReader(io.StringIO(plan_csv.content.decode("utf-8-sig")))
+    with plan_csv.stream as stream:
+        plan_csv_bytes = stream.read()
+    assert plan_csv.stream.closed
+    plan_reader_csv = csv.DictReader(io.StringIO(plan_csv_bytes.decode("utf-8-sig")))
     assert tuple(plan_reader_csv.fieldnames or ()) == plan_export_headers(plan_ws, include_diagnosis=True)
     plan_rows = list(plan_reader_csv)
     b1_plan_rows = [row for row in plan_rows if row["批次编号"] == "B1"]
@@ -373,3 +391,33 @@ def test_delay_diagnosis_carriers_exports_and_deferred_snapshot_isolation(diag_c
     plan_ws_after = plan_load_after.project()
     after_by_ref = {row["batch_ref"]: row for row in plan_ws_after["projections"]["delivery_risks"]["items"]}
     assert after_by_ref[b3_ref]["completion_state"] == "deferred"
+
+
+def test_workbench_host_initial_plan_ref_and_query_boundaries(app_client) -> None:
+    plan_ref = new_ref()
+    boot = boot_payload(app_client.get(f"/workbench?view=gantt&plan_ref={plan_ref}"))
+    assert boot["view"] == "gantt"
+    assert boot["initial_plan_ref"] == plan_ref
+    assert "navigation" not in boot
+
+    plain = boot_payload(app_client.get("/workbench?view=gantt"))
+    assert plain["initial_plan_ref"] is None
+
+    for bad_url in (
+        f"/workbench?view=analysis&plan_ref={plan_ref}",
+        "/workbench?view=gantt&plan_ref=not-a-valid-ref",
+        "/workbench?view=gantt&plan_ref=",
+        f"/workbench?view=gantt&plan_ref={plan_ref}&plan_ref={plan_ref}",
+        "/workbench?view=gantt&view=dashboard",
+        "/workbench/trial?view=gantt",
+        '/workbench?view=gantt&nav={"version":1,"view":"gantt","context":{}}',
+    ):
+        resp = app_client.get(bad_url)
+        assert resp.status_code == 400, (bad_url, resp.status_code)
+
+    assert app_client.get("/workbench?view=no_such_view").status_code == 404
+
+    for maint_url in ("/workbench?reference=deadbeef", "/workbench?download=diagnostic"):
+        maint = app_client.get(maint_url)
+        assert maint.status_code == 400
+        assert "维护已结束" in maint.get_data(as_text=True)

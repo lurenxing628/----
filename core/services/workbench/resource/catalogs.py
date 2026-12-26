@@ -45,6 +45,17 @@ class WorkbenchResourceCatalogService:
         raw = checked["record"] if checked is not None else {}
         old_pattern = checked.get("pattern", []) if checked is not None else []
         desired = {**raw, **fields}
+        if (
+            self.kind == "shift_profile"
+            and action == "update"
+            and raw["status"] == "active"
+            and desired["status"] != "active"
+            and preparation.facts.repo.has_active_shift_operators(code)
+        ):
+            raise WorkbenchCommandRejected(
+                "constraint_conflict",
+                "还有在岗人员正在使用这个班次，不能停用。请先在人员资料中为在岗人员更换班次或解除班次绑定后再停用。",
+            )
         if self.kind == "shift_profile" and (
             pattern is None
             and action == "create"

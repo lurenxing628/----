@@ -6,23 +6,66 @@ import (
 	"testing"
 )
 
-// TestRunCanaryReportsMissWhenProbeBecomesReachable：夹具的 wire.Decode（从 main 可达）调用只由金丝雀注入文件声明的
-// gatecheckCanaryUnreachable，注入后的副本照常通过类型检查，那个函数却成了可达函数，“未调用函数触发 T3”必然漏报：runCanary
+// TestRunCanaryReportsMissWhenProbeBecomesReachable：最小金丝雀的 GatecheckCanaryProbe（从 init 可达）调用
+// gatecheckCanaryUnreachable 后，副本照常通过类型检查，那个函数却成了可达函数，“未调用函数触发 T3”必然漏报：runCanaryFiles
 // 恰好返回一条 CANARY，写明该探针与漏报。
 func TestRunCanaryReportsMissWhenProbeBecomesReachable(t *testing.T) {
-	const body = "func Decode(b []byte) Request {\n"
-	src := cleanFixture["internal/wire/wire.go"]
-	if !strings.Contains(src, body) {
-		t.Fatalf("干净夹具的 internal/wire 里找不到 %q", body)
+	const anchor = "return r.Read\n"
+	files := append([]canaryFile(nil), canaryFiles...)
+	replaced := false
+	for i := range files {
+		if files[i].dir == "internal/wire" {
+			if !strings.Contains(files[i].source, anchor) {
+				t.Fatalf("金丝雀 internal/wire 源码里找不到 %q", anchor)
+			}
+			files[i].source = strings.Replace(files[i].source, anchor, "return r.Read + gatecheckCanaryUnreachable()\n", 1)
+			replaced = true
+		}
 	}
-	patch := map[string]string{"internal/wire/wire.go": strings.Replace(src, body, body+"\t_ = gatecheckCanaryUnreachable()\n", 1)}
-	ds, err := runCanary(writeModule(t, cleanFixture, patch), goBinary(t), "go1.27")
+	if !replaced {
+		t.Fatal("canaryFiles 缺少 internal/wire")
+	}
+	ds, err := runCanaryFiles(files, goBinary(t), "go1.27")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(ds) != 1 || ds[0].rule != "CANARY" || !strings.Contains(ds[0].fact, "“未调用函数触发 T3”漏报") {
-		t.Fatalf("探针函数被 main 可达代码调用后应恰好报一条 CANARY「未调用函数触发 T3」漏报，得到 %v", ds)
+		t.Fatalf("探针函数被 init 可达代码调用后应恰好报一条 CANARY「未调用函数触发 T3」漏报，得到 %v", ds)
 	}
+}
+
+// TestRunCanaryRejectsTypeErrorAndMissingMain：最小金丝雀类型检查失败或缺少 main 可达根时直接判失败，不得放过。
+func TestRunCanaryRejectsTypeErrorAndMissingMain(t *testing.T) {
+	t.Run("类型检查失败", func(t *testing.T) {
+		files := append([]canaryFile(nil), canaryFiles...)
+		for i := range files {
+			if files[i].dir == "internal/project" {
+				files[i].source = "package project\n\nvar _ float64 = \"bad\"\n"
+			}
+		}
+		ds, err := runCanaryFiles(files, goBinary(t), "go1.27")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(ds) != 1 || ds[0].rule != "CANARY" || !strings.Contains(ds[0].fact, "类型检查失败") {
+			t.Fatalf("金丝雀类型检查失败应直接报 CANARY，得到 %v", ds)
+		}
+	})
+	t.Run("缺少 main 根", func(t *testing.T) {
+		files := append([]canaryFile(nil), canaryFiles...)
+		for i := range files {
+			if files[i].dir == "cmd/aps-solver" {
+				files[i].source = "package main\n\nimport \"aps/solver_go/internal/wire\"\n\nfunc init() { wire.GatecheckCanaryProbe() }\n"
+			}
+		}
+		ds, err := runCanaryFiles(files, goBinary(t), "go1.27")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(ds) != 1 || ds[0].rule != "CANARY" || !strings.Contains(ds[0].fact, "缺少 cmd/aps-solver 的 func main") {
+			t.Fatalf("金丝雀缺少 main 可达根应直接报 CANARY，得到 %v", ds)
+		}
+	})
 }
 
 // TestCanaryMismatchesReportEachMissAndFalseAlarm：静态诊断恰好命中全部期望报出的探针时核对出口不报；逐个翻转一个探针（期望报出的

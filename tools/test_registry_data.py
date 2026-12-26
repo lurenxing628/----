@@ -77,7 +77,6 @@ _DOMAIN_TESTS = (
     "tests/migration_db/test_single_pass_v43.py",
     "tests/migration_db/test_transaction_savepoint_nested.py",
     "tests/models_domain/test_process_workflow_settlement.py",
-    "tests/models_domain/test_query_services.py",
     "tests/operation_execution/test_operation_execution_state_flow.py",
     "tests/unit/test_duration_admission.py",
 )
@@ -92,6 +91,8 @@ _FILE_PROTOCOL_TESTS = ("tests/workbench/test_workbench_file_clear_protocol.py",
 
 _UI_COPY_TESTS = ("tools/host_tests/test_scan_ui_copy.py",)
 
+_QUALITY_LEDGER_TESTS = ("tools/host_tests/test_quality_ledger_content.py",)
+
 QUALITY_GATE_REQUIRED_TESTS = (
     *_SCHEDULER_TESTS,
     *_WORKBENCH_TESTS,
@@ -101,6 +102,7 @@ QUALITY_GATE_REQUIRED_TESTS = (
     *_CALENDAR_TESTS,
     *_FILE_PROTOCOL_TESTS,
     *_UI_COPY_TESTS,
+    *_QUALITY_LEDGER_TESTS,
 )
 
 #: 五分厂样板库的建库数据：workbench 组的 CMD_SOLVE 黄金快照与 data_io 组的配置契约都按它建库。
@@ -196,6 +198,7 @@ REQUIRED_REGRESSION_GROUPS: Tuple[RegistryGroup, ...] = (
             "web/read_cache.py",
             "web/runtime_host.py",
             "web/routes/workbench/**/*.py",
+            "web/sample_suite/**/*.py",
             "frontend/workbench/**/*",
             "templates/workbench/**/*.html",
             "static/workbench/**/*",
@@ -230,7 +233,6 @@ REQUIRED_REGRESSION_GROUPS: Tuple[RegistryGroup, ...] = (
             "tests/web_pages/**/*.py",
             "app.py",
             "web/**/*.py",
-            "desktop/**/*.py",
             "assets/**/*",
             "packaging/win7/**/*",
             "build_win7*.bat",
@@ -263,13 +265,12 @@ REQUIRED_REGRESSION_GROUPS: Tuple[RegistryGroup, ...] = (
             "tests/config/**/*.py",
             "tests/excel_data_io/**/*.py",
             "tests/sample/**/*.py",
-            "core/models/schedule_config_runtime_*.py",
-            "core/services/scheduler/config/**/*.py",
+            "core/models/schedule_config_runtime_snapshot.py",
             "core/services/process/**/*.py",
             "core/services/personnel/**/*.py",
-            "web/bootstrap/schedule_config.py",
             "data/**/*.py",
             "web/routes/**/*.py",
+            "web/sample_suite/**/*.py",
             _WUFENCHANG_DEMO_DATA,
         ),
         tool_file_scopes=("tools/wufenchang_demo/**/*.py",),
@@ -342,6 +343,17 @@ REQUIRED_REGRESSION_GROUPS: Tuple[RegistryGroup, ...] = (
             "tools/scan_ui_copy.py",
             "tools/over_defense_comments.py",
             "tools/generate_table_docs.py",
+        ),
+    ),
+    _group(
+        "quality_ledger",
+        "Debt ledger sync, startup freeze validation, and silent-fallback scanning",
+        _QUALITY_LEDGER_TESTS,
+        (),
+        tool_file_scopes=(
+            "tools/quality_gate_*.py",
+            "tools/architecture_scan_cache.py",
+            "scripts/sync_debt_ledger.py",
         ),
     ),
 )

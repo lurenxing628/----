@@ -5,7 +5,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from core.errors import BusinessError, ValidationError
 from core.models.enums import BATCH_PRIORITY_LABELS, READY_STATUS_LABELS
-from core.models.workbench_batch import FIELDS, entry_code, is_blank, resolve_batch_code, text
+from core.models.workbench_batch import FIELDS, entry_code, resolve_batch_code, text
 from core.models.workbench_batch_file import HEADER_FIELDS, HEADERS
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.common.excel_validators import get_batch_row_validate_and_normalize
@@ -19,8 +19,6 @@ from .template_generation import require_template_demand, templates_by_part
 # 原样回导时逐格比对的列：六个维护字段；批次号、计划号和图号另有规则。
 _COMPARED = tuple(header for header in HEADERS if HEADER_FIELDS[header] in FIELDS)
 _REMEDY = "请修正后重新导入。"
-_BLANK_PART_FOR_CODE = "图号只填了空格。批次号留空时按“计划号-图号”生成，请填写图号。"
-_BLANK_PART_FOR_NEW = "图号只填了空格。新增批次必须填写图号。"
 
 
 def file_field_values(fields):
@@ -44,15 +42,13 @@ def file_values(entity):
 def file_batch_code(values) -> Optional[str]:
     """文件一行的批号，读文件时算一次，点查、去重、预检与确认都用它：批次号格有字就是原文（已有批次按原值精确匹配，
     新增行在预检里过建批的编号准入）；批次号格真空、计划号格有字时，计划号先过同一道准入，再与图号拼成“计划号-图号”；
-    图号格真空时生成不了，为 ``None``。计划号不过准入、图号格只填了空格时抛 ``ValidationError``。"""
-    code, plan_code, part_no = values["批次号"], values.get("计划号"), values.get("图号")
+    图号格真空时生成不了，为 ``None``。计划号不过准入时抛 ``ValidationError``。"""
+    code, plan_code, part_no = values.get("批次号"), values.get("计划号"), values.get("图号")
     if code is not None or plan_code is None:
         return code
     plan_code = entry_code(plan_code, "plan_code", _REMEDY)
     if part_no is None:
         return None
-    if is_blank(part_no):
-        raise ValidationError(_BLANK_PART_FOR_CODE, field="part_no")
     return resolve_batch_code(None, plan_code, part_no)
 
 
@@ -67,12 +63,9 @@ def _identity_mismatch(code, label, stored, given):
 
 
 def _kept_identity_error(mode, code, values, batch) -> Optional[str]:
-    """已有批次（覆盖或只新增）的图号与计划号：真空格子沿用库里的值、不核对；只填了空格时点名说留空才是沿用；填了就按
-    原文核对：只新增时不一致就不导入，覆盖时图号由单元格校验报错，计划号建好后不能改。"""
+    """已有批次（覆盖或只新增）的图号与计划号：真空格子沿用库里的值、不核对；填了就按原文核对：只新增时不一致就不导入，
+    覆盖时图号由单元格校验报错，计划号建好后不能改。"""
     part_no, plan_code = values.get("图号"), values.get("计划号")
-    for label, given in (("图号", part_no), ("计划号", plan_code)):
-        if given is not None and is_blank(given):
-            return f"{label}只填了空格。维护已有批次时{label}留空就沿用原{label}。"
     if mode == "append" and part_no is not None and part_no != batch["part_no"]:
         return _identity_mismatch(code, "图号", batch["part_no"], part_no)
     if plan_code is None or plan_code == batch["plan_code"]:
@@ -83,12 +76,12 @@ def _kept_identity_error(mode, code, values, batch) -> Optional[str]:
 
 
 def _kept(original, fields):
-    """文件里和导出写法一模一样的格子（类型也要相同，免得 True 和 1 算成一样）。"""
+    """文件里明确填写且和导出值一模一样的格子（含可清空列显式“清除”对应原值 None；类型也要相同，免得 True 和 1 算成一样）。"""
     exported = file_field_values(fields)
     return {
         key
         for key in _COMPARED
-        if original.get(key) not in (None, "")
+        if key in original
         and type(original[key]) is type(exported[HEADER_FIELDS[key]])
         and original[key] == exported[HEADER_FIELDS[key]]
     }
@@ -107,8 +100,6 @@ def _cell_error(mode, source, batch, kept, validator) -> Optional[str]:
             source["数量"] = batch["quantity"]
     elif source["图号"] is None:
         return "新增批次必须填写图号。"
-    elif is_blank(source["图号"]):
-        return _BLANK_PART_FOR_NEW
     if type(source["数量"]) is bool:
         return "数量要填数字，不能填「是/否」。"
     for key in kept:
@@ -184,7 +175,7 @@ def admit_import_rows(
             continue
         batch = existing.get(code)
         create = batch is None or mode == "replace"
-        if create and values["批次号"] is not None:
+        if create and "批次号" in values:
             try:
                 entry_code(code, "business_code", _REMEDY)
                 entry_code(plan_code, "plan_code", _REMEDY)
@@ -221,7 +212,7 @@ def admit_import_rows(
         fields = {
             HEADER_FIELDS[key]: value
             for key, value in source.items()
-            if HEADER_FIELDS[key] in FIELDS and (create or values.get(key) not in (None, "") and key not in kept)
+            if HEADER_FIELDS[key] in FIELDS and (create or (key in values and key not in kept))
         }
         if "remark" in fields:
             try:

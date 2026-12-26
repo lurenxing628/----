@@ -12,10 +12,12 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, Iterable, NoReturn, Sequence
 
-from core.models.workbench_plan_reference import WorkbenchPlanReferenceError
-
 from .base_repo import BaseRepository
 from .schedule_plan_query_repo import HISTORY_HEADER_COLUMNS
+
+
+class WorkbenchPlanReferenceError(ValueError):
+    """The plan ref names no ``ScheduleHistory`` row; its message is the one a plan read shows for it."""
 
 
 def fail_plan_reference() -> NoReturn:

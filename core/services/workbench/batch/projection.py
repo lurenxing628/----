@@ -33,16 +33,11 @@ def issue(message, code="data_gap"):
     return {"code": code, "message": message}
 
 
-def stored_or_raw_date(value):
-    """已存日期的展示文本：空值返回 None，其余（合法日期或非法原值）原样转文本。"""
-    return None if value is None else str(value)
-
-
 def date_text(value, issues, label):
-    """``stored_or_raw_date`` 的展示文本；非空且不是合法 ``YYYY-MM-DD`` 时另记一条原值不合法。"""
+    """未挂物理日期约束字段的展示文本；非空且不是合法 ``YYYY-MM-DD`` 时另记一条原值不合法。"""
     if value is not None and stored_day(value) is None:
         issues.append(issue(label + "原值不合法，请核对。"))
-    return stored_or_raw_date(value)
+    return None if value is None else str(value)
 
 
 def active_entity_refs(facts):
@@ -59,11 +54,8 @@ def entity_ref(refs, kind, key):
 
 
 def stored_batch_fields(row):
-    """批次六项字段的展示/导出值：两项日期按 ``stored_or_raw_date`` 原样转文本，非法原值同样保真。"""
-    fields = {key: row[key] for key in FIELDS}
-    for key in ("due_date", "ready_date"):
-        fields[key] = stored_or_raw_date(row[key])
-    return fields
+    """批次六项字段的展示/导出值：交期与齐套日期已由表约束定型为合法 ``YYYY-MM-DD`` 文本或 None。"""
+    return {key: row[key] for key in FIELDS}
 
 
 def batch_choices(facts, links):
@@ -229,13 +221,6 @@ class BatchOperationInspector:
         return group, operation_durations(row["setup_us"], row["unit_us"], ext_us), issues
 
 
-def _batch_fields(row, issues):
-    fields = {key: row[key] for key in FIELDS}
-    for key in ("due_date", "ready_date"):
-        fields[key] = date_text(row[key], issues, "交期" if key == "due_date" else "齐套日期")
-    return fields
-
-
 class _MaterialProjectionBase:
     """共享一份事实快照下的物料齐套索引构造，供批次投影与批次清单导出共用。"""
 
@@ -254,7 +239,7 @@ class BatchExportProjection(_MaterialProjectionBase):
 
     def export_entity(self, row):
         """批次清单导出的一行：``file_values`` 读的批次号、计划号、图号与六项字段，加三态进度与有效齐套。
-        与列表摘要共用同一 ``stored_or_raw_date`` 日期格式与有效齐套状态；导出不写零件名、工序缺项与关联计数，这里就不读不判。"""
+        与列表摘要共用同一 ``stored_batch_fields`` 与有效齐套状态；导出不写零件名、工序缺项与关联计数，这里就不读不判。"""
         fields = stored_batch_fields(row)
         display_ready = self.material_availability.batch_status(row, self.material_day)
         return {
@@ -281,13 +266,11 @@ class BatchProjection(_MaterialProjectionBase):
 
     def batch_header(self, row, *, readiness=None):
         part = self.parts[row["part_no"]]
-        issues = []
-        fields = _batch_fields(row, issues)
+        fields = stored_batch_fields(row)
         display_ready, material_issues = (
             self.material_availability.readiness_state(row, self.material_day) if readiness is None else readiness
         )
-        issues.extend(material_issues)
-        return part, fields, display_ready, issues
+        return part, fields, display_ready, list(material_issues)
 
     def _ledger(self, row):
         ref = self.facts["operation_refs"][row["id"]]
@@ -533,5 +516,5 @@ class BatchProjection(_MaterialProjectionBase):
             "requirements": rows,
             "count": len(rows),
             "display_status": availability.readiness_diagnostics(batch, self.material_day)["status"],
-            "display_date": stored_or_raw_date(batch["ready_date"]),
+            "display_date": batch["ready_date"],
         }

@@ -227,6 +227,15 @@ def same_baseline_version(left: Mapping[str, Any], right: Mapping[str, Any]) -> 
     return (left["plan_ref"], left["version"]) == (right["plan_ref"], right["version"])
 
 
+def draft_head_snapshot(header: Mapping[str, Any]) -> Dict[str, Any]:
+    """Three-scalar draft head snapshot shared by catalog discard tickets and detail staged-write head checks."""
+    return {
+        "draft_ref": header["draft_ref"],
+        "revision": header["revision"],
+        "status": header["status"],
+    }
+
+
 def draft_write_snapshot(
     header: Mapping[str, Any],
     *,
@@ -235,9 +244,7 @@ def draft_write_snapshot(
 ) -> Dict[str, Any]:
     """Five-scalar write-context snapshot shared by ordinary draft writes, refresh head check, and save-and-adopt."""
     return {
-        "draft_ref": header["draft_ref"],
-        "revision": header["revision"],
-        "status": header["status"],
+        **draft_head_snapshot(header),
         "baseline_ref": baseline_ref,
         "baseline_version": baseline_version,
     }

@@ -12,6 +12,7 @@ import pytest
 from core.models.duration import HOUR_US
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_dashboard import DashboardAnalysisQuery
+from core.services.workbench.dashboard.analysis import load_analysis_section_narrow
 from core.services.workbench.dashboard.analysis_projection import project_dashboard_analysis_from_chassis
 from core.services.workbench.dashboard.chassis import BASE_SOURCE_KEYS, build_plan_chassis, capture_plan_chassis_facts
 from core.services.workbench.dashboard.service import WorkbenchDashboardService
@@ -21,9 +22,6 @@ from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.decision_baseline import read_decision_baseline
 from core.services.workbench.facts.production_capture import ProductionFactsCapture
 from core.services.workbench.facts.source_revisions import read_source_revisions
-from core.services.workbench.run.decision import load_run_decision
-from core.services.workbench.run.decision_source import admit_decision_query
-from core.services.workbench.run.decision_workspace import load_reference_workspace
 from core.services.workbench.run.preflight import PreflightService
 from core.services.workbench.run.preflight_result import project_preflight_public_data
 from core.services.workbench.run.worker import WorkbenchRunWorker
@@ -33,7 +31,7 @@ from tests.workbench.wb_catalog_support import NOW, LedgerCase, current_database
 from tests.workbench.wb_ledger_support import FIELD_BASE, FieldAPI
 from tests.workbench.wb_ledger_support import make_plan_read_api as make_api
 from tests.workbench.wb_run_support import CANDIDATE_ADOPT_INTENT as INTENT
-from tests.workbench.wb_run_support import SCHEDULING_BASE, candidate_api, compute, read_view
+from tests.workbench.wb_run_support import SCHEDULING_BASE, candidate_api, compute
 from tests.workbench.wb_run_support import candidate_adopt_service as candidate_adoption_service
 from tests.workbench.wb_run_support import candidate_case as _candidate_case  # noqa: F401
 from tests.workbench.wb_trial_support import read_draft, trial_adoption_service, trial_service, written_scenario
@@ -44,7 +42,6 @@ from tests.workbench.wb_web_api_support import delete_batch, withdraw_batch
 
 DAY = "2026-09-09"
 _SNAPSHOT_COLUMNS = ("读取时间",)
-_NOOP_BIND = lambda scope, state: state  # noqa: E731
 
 
 def _publish_v1(case):
@@ -226,13 +223,20 @@ def test_dashboard_and_field_isolate_v1_archive_from_active_chassis(tmp_path):
 
         # 值班台回看 V1 保留旧 B1 归档头；待排池按在用底盘看到新 B1
         reader = WorkbenchDashboardService(case.conn)
+        material_query = DashboardAnalysisQuery("material")
         with reader.read_snapshot():
             base_revs = read_source_revisions(case.conn, BASE_SOURCE_KEYS)
             facts = capture_plan_chassis_facts(case.conn)
+            pending_narrow = load_analysis_section_narrow(
+                case.conn, facts, query=material_query, as_of=NOW, narrow_plan=None
+            )
         chassis = build_plan_chassis(facts, base_revs)
         delivery_heads = {r["batch_id"]: (r["batch_ref"], r["part_label"], r["due_date"]) for r in facts.delivery_items}
         assert delivery_heads["B1"] == (case.v1_refs["B1"], "一号件", "2026-09-20")
-        assert [row["ref"] for row in facts.pending_batches()] == [new_b1_ref]
+        material = project_dashboard_analysis_from_chassis(
+            chassis, query=material_query, as_of=NOW, narrow=pending_narrow
+        )
+        assert [row["batch_ref"] for row in material["pending"]["items"]] == [new_b1_ref]
         timeline = project_dashboard_analysis_from_chassis(
             chassis, query=DashboardAnalysisQuery("timeline", size=100), as_of=NOW
         )
@@ -309,28 +313,100 @@ def test_decision_official_side_reads_v1_archive_after_b1_rebuilt_and_redated(ca
     tasks = {row["operation_ref"]: row for row in baseline["tasks"]}
     assert (tasks[b1_op_ref]["batch_ref"], tasks[b1_op_ref]["due_date"]) == (b1_ref, "2026-09-20")
 
-    response = candidate_api(case).get(f"{SCHEDULING_BASE}/candidates/{cand_ref}/baseline")
+    api = candidate_api(case)
+    response = api.get(f"{SCHEDULING_BASE}/candidates/{cand_ref}/baseline")
     assert response.status_code == 200, response.get_json()
     comparison = response.get_json()["data"]
     by_op = {row["operation_ref"]: row for row in comparison["comparisons"]}
     assert by_op[b1_op_ref]["status"] == "baseline_only"
     assert by_op[b1_op_ref]["batch_ref"] == b1_ref
 
-    full_q = admit_decision_query(
-        selected_candidate_ref=cand_ref, comparison_mode="admission_official", resource_view="full_candidate"
+    ref_ws_resp = api.get(
+        f"{SCHEDULING_BASE}/runs/{run_ref}/decision/reference-workspace",
+        query_string={
+            "selected_candidate_ref": cand_ref,
+            "comparison_mode": "admission_official",
+            "resource_view": "full_candidate",
+        },
     )
-    workspace, _ = read_view(
-        load_reference_workspace, case.conn, run_ref, bind_snapshot=_NOOP_BIND, admitted_query=full_q
+    assert ref_ws_resp.status_code == 200, ref_ws_resp.get_json()
+    assert set(ref_ws_resp.get_json()["data"]["workspace_scope"]["batch_refs"]) == {b1_ref, b2_ref}
+    decision_resp = api.get(
+        f"{SCHEDULING_BASE}/runs/{run_ref}/decision",
+        query_string={"selected_candidate_ref": cand_ref, "comparison_mode": "admission_official"},
     )
-    assert set(workspace["workspace_scope"]["batch_refs"]) == {b1_ref, b2_ref}
-    decision, _ = read_view(
-        load_run_decision,
-        case.conn,
-        run_ref,
-        bind_snapshot=_NOOP_BIND,
-        admitted_query=admit_decision_query(selected_candidate_ref=cand_ref, comparison_mode="admission_official"),
+    assert decision_resp.status_code == 200, decision_resp.get_json()
+    assert decision_resp.get_json()["data"]["baseline"]["coverage"]["delivery"]["batch_count"] == 1
+
+
+def test_decision_reference_workspace_reads_frozen_critical_chain_after_operator_capacity_change(candidate_case):
+    """B04：正式版发布后人员同时看机上限变更，方案对比正式基准（full_candidate 与 selected_batches）仍读冻结 ScheduleCriticalChain。"""
+    import json
+
+    case = candidate_case
+    case.conn.execute("INSERT INTO Machines(machine_id,name) VALUES ('M2','Lathe 2')")
+    case.conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('M2','T1')")
+    case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O1','M2')")
+    case.batch("B2", due_date="2026-09-21")
+    case.operation("B2", machine_id="M2", operator_id="O1")
+    case.conn.commit()
+
+    v1 = _adopt_ref(
+        case,
+        "frozen-cc-v1",
+        _run_candidate(case, "frozen-cc-v1", "B1", "B2").candidate["candidate_ref"],
     )
-    assert decision["baseline"]["coverage"]["delivery"]["batch_count"] == 1
+    raw_refs, raw_edges = case.conn.execute(
+        "SELECT critical_task_refs_json, critical_edges_json FROM ScheduleCriticalChain WHERE version=?",
+        (v1["version"],),
+    ).fetchone()
+    frozen_refs = json.loads(raw_refs)
+    frozen_edges = json.loads(raw_edges)
+    assert any(edge["edge_type"] == "operator" for edge in frozen_edges)
+
+    # 发布后放宽人员 O1 并发上限为 2，并撤出 B1 使新运行仅纳入 B2：
+    # full_candidate 保留整条冻结关键链（含 operator 边），selected_batches 仅保留 B2 节点并过滤跨界原边。
+    case.conn.execute("UPDATE Operators SET max_concurrent_machines=2 WHERE operator_id='O1'")
+    case.conn.commit()
+    withdraw_batch(case.conn, "B1")
+    case.conn.commit()
+
+    source = _run_candidate(case, "frozen-cc-b2", "B2")
+    run_ref, cand_ref = source.run["run_ref"], source.candidate["candidate_ref"]
+
+    api = candidate_api(case)
+    full_resp = api.get(
+        f"{SCHEDULING_BASE}/runs/{run_ref}/decision/reference-workspace",
+        query_string={
+            "selected_candidate_ref": cand_ref,
+            "comparison_mode": "admission_official",
+            "resource_view": "full_candidate",
+        },
+    )
+    assert full_resp.status_code == 200, full_resp.get_json()
+    full_graph = full_resp.get_json()["data"]["gantt_graph"]
+    assert full_graph["scope"] == "admission_official"
+    assert full_graph["critical_task_refs"] == frozen_refs
+    assert full_graph["critical_edges"] == frozen_edges
+
+    sel_resp = api.get(
+        f"{SCHEDULING_BASE}/runs/{run_ref}/decision/reference-workspace",
+        query_string={
+            "selected_candidate_ref": cand_ref,
+            "comparison_mode": "admission_official",
+            "resource_view": "selected_batches",
+        },
+    )
+    assert sel_resp.status_code == 200, sel_resp.get_json()
+    sel_graph = sel_resp.get_json()["data"]["gantt_graph"]
+    b2_task_ref = case.conn.execute(
+        "SELECT task_ref FROM Schedule WHERE version=? AND batch_id='B2'", (v1["version"],)
+    ).fetchone()[0]
+    assert b2_task_ref in frozen_refs
+    assert sel_graph["scope"] == "admission_official"
+    assert [node["task_ref"] for node in sel_graph["nodes"]] == [b2_task_ref]
+    assert sel_graph["critical_task_refs"] == [b2_task_ref]
+    assert sel_graph["critical_edges"] == []
 
 
 # ---- 4. 试调视角 ----

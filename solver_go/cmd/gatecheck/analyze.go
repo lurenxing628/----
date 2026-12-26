@@ -126,10 +126,11 @@ type pass struct {
 	readsFrom  map[string][]string
 	funcLinks  []fieldPair
 
-	pending []*instance
-	reached map[*instance]bool
-	dynamic map[*types.Func]bool // 层 2 里经接口值执行的方法（装箱或断言到接口时登记）
-	hypo    *hypothesisTypes
+	pending            []*instance
+	reached            map[*instance]bool
+	dynamic            map[*types.Func]bool // 层 2 里经接口值执行的方法（装箱或断言到接口时登记）
+	hypo               *hypothesisTypes
+	wireResourceFields map[*types.Var]bool
 }
 
 func newPass(prog *program, f *facts) *pass {
@@ -139,7 +140,8 @@ func newPass(prog *program, f *facts) *pass {
 		callOf: map[*ast.Ident]*ast.CallExpr{}, selOf: map[*ast.Ident]*ast.SelectorExpr{}, terms: map[*types.TypeParam]termSet{},
 		locals: map[*unit][]localInstance{}, readFields: map[string]bool{}, readsFrom: map[string][]string{},
 		typeDecls: map[*types.TypeName]typeDecl{}, indices: map[*ast.Ident][]ast.Expr{},
-		bounds: map[*types.TypeParam]paramBound{}, sites: map[*ast.Ident]inferSite{}}
+		bounds: map[*types.TypeParam]paramBound{}, sites: map[*ast.Ident]inferSite{},
+		wireResourceFields: map[*types.Var]bool{}}
 }
 
 // report 记下一条报错；同一单元在多个实例或投影下得出的同一条（位置与事实都相同）只记一次。
@@ -152,6 +154,7 @@ func (ps *pass) report(d diag) {
 
 func (ps *pass) run() {
 	ps.buildIndex()
+	ps.collectWireResourceFields()
 	ps.computeReachability()
 	ps.checkImports()
 	ps.checkBannedCalls()

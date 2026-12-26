@@ -1,12 +1,12 @@
-import React from './shared/runtime/react.js';
 import B from './BatchContract.js';
-import { Button, CommandAction, Modal, Field, focusFirstInvalid } from './ResourceControls.jsx';
+import { Button, CommandAction, Field, Modal, useFormErrorReveal } from './ResourceControls.jsx';
+import { Feedback } from './ResourceForms.jsx';
+import React from './shared/runtime/react.js';
+import { subjectGuardDirty } from './shared/session/subject-lifecycle.js';
+import { SavedResult } from './shared/ui/SavedResult.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchHandlerMemory from './WorkbenchHandlerMemory.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
-import { subjectGuardDirty } from './shared/session/subject-lifecycle.js';
-import { Feedback } from './ResourceForms.jsx';
-import { SavedResult } from './shared/ui/SavedResult.jsx';
 
 // 从当前正式计划撤出一个批次：在当前正式版上登记撤出，不改历史版本。basis 是打开批次的详情持有者，按开窗时的详情写票提交，
 // 窗里显示这份详情的当前计划与撤出资格（batch.withdraw）。写票被判过期后关窗重开，宿主先重读详情再开窗（BatchWorkspace.openWithdraw），
@@ -23,6 +23,7 @@ function BatchWithdrawDialog({ basis, subjectRetired, command, onClose, settleme
     seen = React.useRef(null),
     form = React.useId();
   const formElement = React.useRef(null),
+    feedbackRef = React.useRef(null),
     done = command.phase === 'done',
     locked = command.busy || command.refreshing || done;
   const editLocked = locked || command.unconfirmed;
@@ -32,9 +33,7 @@ function BatchWithdrawDialog({ basis, subjectRetired, command, onClose, settleme
     dirty: subjectGuardDirty(subjectRetired, entered, { done, busy: command.busy, unconfirmed: command.unconfirmed }),
     message: '撤出登记尚未完成，离开会放弃本次填写。',
   });
-  React.useEffect(() => {
-    if (command.error) focusFirstInvalid(formElement.current);
-  }, [command.error]);
+  useFormErrorReveal({ error: command.error, scopeRef: formElement, feedbackRef });
   React.useEffect(() => {
     if (!done || seen.current === command.result.receipt_ref) return;
     seen.current = command.result.receipt_ref;
@@ -112,7 +111,9 @@ function BatchWithdrawDialog({ basis, subjectRetired, command, onClose, settleme
             <textarea value={value.reason} disabled={editLocked} onChange={set('reason')} />
           </Field>
         </div>
-        <Feedback command={command} excludePaths={['declared_operator', 'reason']} settlement={settlement} />
+        <div ref={feedbackRef}>
+          <Feedback command={command} excludePaths={['declared_operator', 'reason']} settlement={settlement} />
+        </div>
         {done && <SavedResult settlement={settlement} />}
       </form>
     </Modal>

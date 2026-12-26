@@ -12,6 +12,8 @@ from typing import (
     Tuple,
 )
 
+from web.local_http import urlopen_local
+
 from .launcher_chrome import (
     StopChromeResult,
     log_chrome_stop_failure,
@@ -34,7 +36,6 @@ from .launcher_lock_result import (
     LOCK_STATUS_VALID,
     read_runtime_lock_result_from_state_dir,
 )
-from .launcher_network import urlopen_local
 from .launcher_observability import (
     launcher_log_warning,
 )

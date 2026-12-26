@@ -4,10 +4,11 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Union
 
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.models.workbench_process_query import PROCESS_STAGES, PROCESS_TABLE_COLUMNS
 from core.models.workbench_resource_table_query import normalize_table_column_filters
 from core.shared.key_sets import keys_conform
 
+PROCESS_TABLE_COLUMNS = ("business_code", "label", "operation_count", "stage")
+PROCESS_STAGES = ("route", "source", "hours", "ready")
 MAX_PROCESS_SORT_KEYS = len(PROCESS_TABLE_COLUMNS)
 _SCOPE_FIELDS = {"query", "stage", "sort", "direction", "column_filters"}
 # The list and facet routes decode their JSON arguments strictly and share this duplicate-key text.

@@ -1,8 +1,8 @@
 """Register permanent candidate GETs explicitly; no global initialization here."""
 
 import re
+from contextlib import suppress
 from dataclasses import dataclass
-from io import BytesIO
 from typing import Any, Dict, Optional, Tuple
 
 from flask import current_app, g, request, send_file
@@ -207,18 +207,23 @@ def run_candidate_export(candidate_ref):
         scope, bind_snapshot=snapshot_binder(token)
     )
     download = write_run_candidate_export(data, snapshot, fmt)
-    response = send_file(
-        BytesIO(download.content),
-        mimetype=download.mime_type,
-        as_attachment=True,
-        download_name=download.filename,
-        max_age=0,
-    )
-    response.headers["X-Workbench-Row-Count"] = str(download.row_count)
-    response.headers["X-Workbench-Task-Count"] = str(data["task_count"])
-    response.headers["X-Workbench-Candidate-Ref"] = candidate_ref
-    response.headers["X-Workbench-Snapshot-Ref"] = snapshot["snapshot_ref"]
-    return response
+    try:
+        response = send_file(
+            download.stream,
+            mimetype=download.mime_type,
+            as_attachment=True,
+            download_name=download.filename,
+            max_age=0,
+        )
+        response.headers["X-Workbench-Row-Count"] = str(download.row_count)
+        response.headers["X-Workbench-Task-Count"] = str(data["task_count"])
+        response.headers["X-Workbench-Candidate-Ref"] = candidate_ref
+        response.headers["X-Workbench-Snapshot-Ref"] = snapshot["snapshot_ref"]
+        return response
+    except BaseException:
+        with suppress(OSError):
+            download.stream.close()
+        raise
 
 
 def _analysis_response(candidate_ref, reader):

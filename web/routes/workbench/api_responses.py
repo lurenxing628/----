@@ -9,7 +9,7 @@ import uuid
 from functools import wraps
 
 from flask import current_app, request
-from werkzeug.exceptions import HTTPException
+from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 
 from core.errors import AppError, BusinessError, ValidationError, app_error_http_status
 from core.models.workbench_command import WorkbenchCommandRejected
@@ -61,6 +61,8 @@ def api_endpoint(function):
             return rejection_failure(exc)
         except AppError as exc:
             return domain_failure(exc)
+        except RequestEntityTooLarge:
+            return failure("file_too_large", "上传的文件太大，请缩小或拆分文件后重试。", 413)
         except HTTPException as exc:
             return failure(
                 "invalid_input", "提交的内容不完整或有多余项，还没有保存。请刷新页面后重新填写。", exc.code or 400

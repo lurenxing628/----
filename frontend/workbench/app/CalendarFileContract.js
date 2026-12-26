@@ -54,7 +54,7 @@ function create(kind) {
     referenceColumn: false,
     paths: {
       import: 'calendar-files/' + kind + '/preview',
-      prune: 'calendar-files/' + kind + '/preview-prune',
+      retained: 'calendar-files/' + kind + '/preview-retained',
       errors: 'calendar-files/' + kind + '/import-errors',
       export: 'calendar-files/' + kind + '/export-preview',
       download: 'calendar-files/' + kind + '/export',

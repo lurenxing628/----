@@ -10,9 +10,9 @@ from core.models.workbench_execution_input import processing_hours_apply
 from core.services.execution.quality import classify_quality
 from core.services.report.plan_labels import operation_label, planned_review_labels
 from core.services.workbench.facts.execution_projection import EXECUTION_STATE_TEXT
-from core.services.workbench.facts.execution_values import execution_deviation
+from core.services.workbench.facts.execution_values import execution_deviation_with_raw
 from core.services.workbench.facts.export_cells import messages_text
-from core.shared.local_datetime import us_to_datetime, us_to_iso
+from core.shared.local_datetime import datetime_to_us, us_to_iso
 
 from .compact_facts import ReportFactRecord, ReportGap, ReportPlanRow, ReportProjection
 from .review_export_labels import export_labels
@@ -30,13 +30,15 @@ class ScopedCompleteness(NamedTuple):
 
 
 class ScopedOperation(NamedTuple):
-    """一道筛中工序的整道投影、分离后的缺口索引与当前实际资源钻取下生效的报工子集。"""
+    """一道筛中工序的整道投影、分离后的缺口索引、原始微秒偏差与当前实际资源钻取下生效的报工子集。"""
 
     operation: Dict[str, Any]
     projection: ReportProjection
     reports: Sequence[ReportFactRecord]
     operation_gaps: Tuple[ReportGap, ...]
     report_gaps: Dict[str, List[ReportGap]]
+    finish_deviation_us: Optional[int]
+    elapsed_since_planned_us: Optional[int]
 
 
 def resource(facts, kind, key):
@@ -101,7 +103,8 @@ def _build_operation(
     op_label,
     machine,
     operator,
-    as_of,
+    as_of_us: int,
+    as_of_iso: str,
     *,
     reports: Sequence[ReportFactRecord],
     completeness: ScopedCompleteness,
@@ -110,16 +113,17 @@ def _build_operation(
     跳转身份（工序仍在当前正式计划里就是当前计划的任务，批次整批结案退出后是它最后排入的那份计划的任务）。
     整道完工状态、累计合格数与剩余量沿用整道投影；报工计数、``records_complete``、``data_quality``、``data_gaps``
     与 ``data_gaps_text`` 一次性按当前生效报工集 ``reports`` 交付。"""
-    planned_end_dt = us_to_datetime(row.end_us)
+    status = projection.execution_state
+    deviation, finish_us, elapsed_us = execution_deviation_with_raw(
+        row.end_us,
+        projection.confirmed_finish_us,
+        status,
+        as_of_us,
+        as_of_iso,
+    )
     actual_start = None if projection.first_actual_start_us is None else us_to_iso(projection.first_actual_start_us)
     confirmed_finish = None if projection.confirmed_finish_us is None else us_to_iso(projection.confirmed_finish_us)
-    status = projection.execution_state
-    deviation = execution_deviation(
-        planned_end_dt,
-        {"execution_state": status, "confirmed_finish": confirmed_finish},
-        as_of,
-    )
-    return {
+    operation = {
         "operation_ref": projection.operation_ref,
         "task_ref": row.task_ref,
         "task_plan_ref": row.task_plan_ref,
@@ -167,6 +171,7 @@ def _build_operation(
         "data_gaps_text": completeness.data_gaps_text,
         "production_report_count": len(reports),
     }
+    return operation, finish_us, elapsed_us
 
 
 def _resource_selected(
@@ -194,7 +199,8 @@ def _scope_operation(
     row: ReportPlanRow,
     projection: ReportProjection,
     facts,
-    as_of,
+    as_of_us: int,
+    as_of_iso: str,
     *,
     needle,
 ) -> Optional[ScopedOperation]:
@@ -228,20 +234,21 @@ def _scope_operation(
         return None
     operation_gaps, report_gaps = _partition_gaps(projection)
     completeness = scoped_completeness(operation_gaps, report_gaps, matched)
-    operation = _build_operation(
+    operation, finish_us, elapsed_us = _build_operation(
         row,
         projection,
         batch,
         op_label,
         machine,
         operator,
-        as_of,
+        as_of_us,
+        as_of_iso,
         reports=matched,
         completeness=completeness,
     )
     if not focus_matches(scope.focus, operation, completeness.data_quality):
         return None
-    return ScopedOperation(operation, projection, matched, operation_gaps, report_gaps)
+    return ScopedOperation(operation, projection, matched, operation_gaps, report_gaps, finish_us, elapsed_us)
 
 
 def display_operation(
@@ -287,9 +294,10 @@ def project_cohort(facts, as_of: datetime) -> List[ScopedOperation]:
     """筛选命中的工序，各带自己的整道台账投影、分离缺口索引与当前钻取生效的报工子集。工序行的工时合计与实际资源、
     逐次报工展示行都由调用方按专题要用的列另行装配。"""
     needle = facts["scope"].query.strip().casefold()
+    as_of_us, as_of_iso = datetime_to_us(as_of), as_of.isoformat()
     cohort = []
     for row, projection in zip(facts["rows"], facts["projections"]):
-        entry = _scope_operation(facts["scope"], row, projection, facts, as_of, needle=needle)
+        entry = _scope_operation(facts["scope"], row, projection, facts, as_of_us, as_of_iso, needle=needle)
         if entry is not None:
             cohort.append(entry)
     return cohort
@@ -310,10 +318,10 @@ def cohort_records(cohort, directory):
 
 
 class ResourceProjection(NamedTuple):
-    """一个实际资源轴（设备或人员）分桶后的明细行、覆盖的自制工序集（去重保序）与全部入选桶报工。"""
+    """一个实际资源轴（设备或人员）分桶后的明细行、覆盖的自制工序条目集（去重保序）与全部入选桶报工。"""
 
     rows: List[Dict[str, Any]]
-    operations: List[Dict[str, Any]]
+    entries: List[ScopedOperation]
     reports: List[ReportFactRecord]
 
 
@@ -332,7 +340,7 @@ def _iter_resource_buckets(cohort: Sequence[ScopedOperation], kind: str, *, focu
         for key, bucket_reports in by_key.items():
             completeness = scoped_completeness(entry.operation_gaps, entry.report_gaps, bucket_reports)
             if focus_matches(focus, operation, completeness.data_quality):
-                yield operation, key, bucket_reports
+                yield entry, key, bucket_reports
 
 
 def _accumulate_resource_bucket(buckets, directory, kind: str, key, operation, bucket_reports):
@@ -371,26 +379,26 @@ def project_resource_rows(
 ) -> List[Dict[str, Any]]:
     """仅需资源桶明细行（柱图副轴与资源 CSV 导出）时调用，不构造多余的工序/报工汇总集合。"""
     buckets: Dict[Optional[str], Dict[str, Any]] = {}
-    for operation, key, bucket_reports in _iter_resource_buckets(cohort, kind, focus=focus):
-        _accumulate_resource_bucket(buckets, directory, kind, key, operation, bucket_reports)
+    for entry, key, bucket_reports in _iter_resource_buckets(cohort, kind, focus=focus):
+        _accumulate_resource_bucket(buckets, directory, kind, key, entry.operation, bucket_reports)
     return _finalize_resource_rows(buckets)
 
 
 def project_resource_topic(
     cohort: Sequence[ScopedOperation], directory, kind: str, *, focus: str
 ) -> ResourceProjection:
-    """资源专题当前轴与 XLSX 导出调用：一次交出桶行与同源覆盖的自制工序集、入选桶报工集，
+    """资源专题当前轴与 XLSX 导出调用：一次交出桶行与同源覆盖的自制工序条目集、入选桶报工集，
     确保柱图、资源专题页头/表格与 XLSX 摘要和明细逐项相等。"""
     buckets: Dict[Optional[str], Dict[str, Any]] = {}
-    included_operations: Dict[str, Dict[str, Any]] = {}
+    included_entries: Dict[str, ScopedOperation] = {}
     included_reports: List[ReportFactRecord] = []
-    for operation, key, bucket_reports in _iter_resource_buckets(cohort, kind, focus=focus):
-        _accumulate_resource_bucket(buckets, directory, kind, key, operation, bucket_reports)
-        included_operations.setdefault(operation["operation_ref"], operation)
+    for entry, key, bucket_reports in _iter_resource_buckets(cohort, kind, focus=focus):
+        _accumulate_resource_bucket(buckets, directory, kind, key, entry.operation, bucket_reports)
+        included_entries.setdefault(entry.operation["operation_ref"], entry)
         included_reports.extend(bucket_reports)
     return ResourceProjection(
         rows=_finalize_resource_rows(buckets),
-        operations=list(included_operations.values()),
+        entries=list(included_entries.values()),
         reports=included_reports,
     )
 
@@ -398,10 +406,8 @@ def project_resource_topic(
 def project_export_rows(operations, plan_rows: Sequence[ReportPlanRow]):
     """正式执行复盘 XLSX 的整行标签：只给导出命中的工序，按它们的计划行现算。"""
     by_operation = {row.operation_ref: row for row in plan_rows}
-    return [
-        export_labels(planned_review_labels(by_operation[operation["operation_ref"]]), operation)
-        for operation in operations
-    ]
+    for operation in operations:
+        yield export_labels(planned_review_labels(by_operation[operation["operation_ref"]]), operation)
 
 
 def project_detail(facts, as_of: datetime):
@@ -410,7 +416,8 @@ def project_detail(facts, as_of: datetime):
     if facts["rows"]:
         (row,) = facts["rows"]
         (projection,) = facts["projections"]
-        entry = _scope_operation(facts["scope"], row, projection, facts, as_of, needle=needle)
+        as_of_us, as_of_iso = datetime_to_us(as_of), as_of.isoformat()
+        entry = _scope_operation(facts["scope"], row, projection, facts, as_of_us, as_of_iso, needle=needle)
         if entry is not None:
             directory = facts["resource_directory"]
             display_operation(entry.operation, entry.reports, directory, all_reports=projection.reports)

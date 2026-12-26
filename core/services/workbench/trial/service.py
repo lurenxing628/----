@@ -21,13 +21,13 @@ from core.models.workbench_trial import (
     change_input,
     create_input,
     discard_input,
+    draft_head_snapshot,
     draft_write_snapshot,
     reference,
     refresh_input,
     reject,
     save_input,
 )
-from core.models.workbench_trial_codec import dump
 from core.services.workbench import messages
 from core.services.workbench.command_prefetch import run_with_stamp_retry
 from core.services.workbench.commands import WorkbenchCommandService
@@ -39,7 +39,6 @@ from core.services.workbench.facts.trial_policy import (
     stored_admission,
 )
 from core.services.workbench.facts.trial_scenario_archive import bind_verified_scenario
-from core.services.workbench.run.preflight_facts import LivePreflightFacts
 from core.shared.refs import new_ref
 from data.repositories.workbench_preflight_facts_repo import WorkbenchActiveScopeRepository
 from data.repositories.workbench_trial_repo import (
@@ -53,7 +52,7 @@ from data.repositories.workbench_trial_repo import (
 
 from .arrangements import trial_resource_codes
 from .evaluate import plan_edit
-from .facts import materialize_trial_checks, new_draft_capture, project_live, trial_source_state
+from .facts import materialize_trial_checks, open_new_draft_facts, project_live, trial_source_state
 from .impacts import load_trial_impacts
 from .projection import draft_projection
 from .rebase import (
@@ -95,9 +94,9 @@ def _change_receipt(head, revision, cascaded_successor_count):
     }
 
 
-def _confirm_live(ticket, _facts_changed):
+def _confirm_live(ticket):
     """Under the write lock a draft write only re-checks its ticket is live: the facts it prepared from are the ones
-    its read transaction read while the write stamp is unchanged."""
+    its read transaction read while the domain revision stamp is unchanged."""
     ticket.confirm_live()
 
 
@@ -135,6 +134,7 @@ class LoadedDraft(NamedTuple):
 class WorkbenchTrialService:
     def __init__(self, conn, *, context_factory, context_admitter, clock: Callable[[], datetime], actor_provider=None):
         self.conn = conn
+        self.commands = WorkbenchCommandService(conn)
         self.repo = WorkbenchTrialRepository(conn)
         self.active_scope = WorkbenchActiveScopeRepository(conn)
         self.context_factory, self.context_admitter = context_factory, context_admitter
@@ -143,7 +143,7 @@ class WorkbenchTrialService:
     def _execute(self, action, ref, intent, token, key, *, prefetch, mutate):
         """One draft write: ``prefetch(ticket)`` returns ``(prepared, write stamp)`` with no transaction open and
         ``mutate(prepared)`` only writes under the write lock."""
-        return WorkbenchCommandService(self.conn).execute_prefetched(
+        return self.commands.execute_prefetched(
             request_key=key,
             action=action,
             context_ref=ref,
@@ -180,7 +180,7 @@ class WorkbenchTrialService:
         def check_once():
             with candidate_read_snapshot(self.conn):
                 latest = self.active_scope.latest_official_head()
-                with LivePreflightFacts.open(self.conn, capture=new_draft_capture(self.conn)) as facts:
+                with open_new_draft_facts(self.conn) as facts:
                     base = load_create_base(facts, intent, latest=latest, evaluated_at=self.clock())
                     materialize_trial_checks(facts.capture, base.rows)
             draft = prepare_draft(base)
@@ -212,7 +212,7 @@ class WorkbenchTrialService:
                 # 预检之后正式计划换了版本，旧票在重建底稿之前就过时。
                 latest = self.active_scope.latest_official_head()
                 ticket.confirm_head(_create_head(latest))
-                with LivePreflightFacts.open(self.conn, capture=new_draft_capture(self.conn)) as facts:
+                with open_new_draft_facts(self.conn) as facts:
                     base = load_create_base(facts, intent, latest=latest, evaluated_at=self.clock())
                     targets = _archive_targets(base)
                     materialize_trial_checks(facts.capture, base.rows)
@@ -234,7 +234,7 @@ class WorkbenchTrialService:
         def check_once():
             with candidate_read_snapshot(self.conn):
                 header, latest = admit_refresh_scalars(self.repo, self.active_scope, draft_ref)
-                with LivePreflightFacts.open(self.conn, capture=new_draft_capture(self.conn)) as facts:
+                with open_new_draft_facts(self.conn) as facts:
                     base = load_refresh_base(facts, self.repo, header, latest, evaluated_at=self.clock())
                     materialize_trial_checks(facts.capture, base.rows)
             draft = prepare_draft(base)
@@ -275,7 +275,7 @@ class WorkbenchTrialService:
                 ticket.confirm_head(
                     draft_write_snapshot(header, baseline_ref=latest["plan_ref"], baseline_version=latest["version"])
                 )
-                with LivePreflightFacts.open(self.conn, capture=new_draft_capture(self.conn)) as facts:
+                with open_new_draft_facts(self.conn) as facts:
                     base = load_refresh_base(facts, self.repo, header, latest, evaluated_at=self.clock())
                     targets = _archive_targets(base)
                     materialize_trial_checks(facts.capture, base.rows)
@@ -439,18 +439,35 @@ class WorkbenchTrialService:
         return self._edit(SAVE, draft_ref, intent, write_token, request_key, prepare, mutate, names=True)
 
     def discard(self, draft_ref, value, write_token, request_key):
+        reference(draft_ref)
         intent = discard_input(value)
 
-        def prepare(head, rows, live):
-            checked = TrialValidator(head["admission"], rows, live).evaluate().validation
-            return head, checked, dump(checked), live["evaluated_at"].isoformat(timespec="seconds")
+        def guard(ticket):
+            ticket.confirm_live()
+            header = self.require_draft_header(draft_ref)
+            if header["status"] != "editing":
+                raise WorkbenchCommandRejected("stale_write", messages.STALE)
+            ticket.confirm_head(draft_head_snapshot(header))
+            return self.clock().isoformat(timespec="seconds")
 
-        def mutate(prepared):
-            head, checked, checked_json, now = prepared
-            self.repo.transition(head, "discarded", checked_json, now)
+        def mutate(now):
+            revision = self.repo.discard(draft_ref, now)
             return WorkbenchCommandOutcome(
                 "committed",
-                {"draft_ref": draft_ref, "status": "discarded", "validation": checked, "history_retained": True},
+                {
+                    "draft_ref": draft_ref,
+                    "status": "discarded",
+                    "revision": revision,
+                    "history_retained": True,
+                },
             )
 
-        return self._edit(DISCARD, draft_ref, intent, write_token, request_key, prepare, mutate)
+        return self.commands.execute(
+            request_key=request_key,
+            action=DISCARD,
+            context_ref=draft_ref,
+            normalized_input=intent,
+            admit_ticket=lambda: self.context_admitter(write_token, draft_ref, DISCARD),
+            guard=guard,
+            mutate=mutate,
+        )

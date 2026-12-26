@@ -216,6 +216,7 @@ function useSession({ selected, detail, loading, stale, onStageRefresh }) {
     try {
       values = RunAdoptionAPI.input(draft);
     } catch (e) {
+      previewSession.clearError();
       setFailure({ ...NO_FAILURE, error: e });
       return;
     }
@@ -224,7 +225,10 @@ function useSession({ selected, detail, loading, stale, onStageRefresh }) {
   }
   async function replay() {
     if (lock.current || refreshLock.isRefreshing() || previewSession.loading || !intentKey.isUnconfirmed()) return;
-    return dispatchAdopt(intentKey.frozen());
+    return intentKey.runReplay(dispatchAdopt, (e, entry) => {
+      previewSession.clearError();
+      if (mounted.current) setFailure(commandFailure(e, entry.writeToken, false));
+    });
   }
   // 开窗即自动预检：预检不收填写，不必等原因和经办人。
   function openDialog() {

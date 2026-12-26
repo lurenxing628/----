@@ -25,8 +25,7 @@ def project_official_plan(plan_ref: str, version: int, *, is_current_official: b
 
 
 def project_plan(entry, plan_ref):
-    """``entry.version`` is a ScheduleHistory key: an INTEGER PRIMARY KEY that only ScheduleVersionSeq
-    (AUTOINCREMENT) allocates, so it is a positive int."""
+    """``entry.version`` is a ScheduleHistory key (INTEGER PRIMARY KEY AUTOINCREMENT), so it is a positive int."""
     return project_official_plan(
         plan_ref,
         entry.version,

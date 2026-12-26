@@ -5,7 +5,6 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple
 
-from core.errors import ValidationError
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_load_limits import MAX_SOLVE_OPERATIONS, MAX_WINDOW_BATCHES, too_many_batches
 from core.models.workbench_piece_adoption import PieceAdoptionBlocked
@@ -25,7 +24,6 @@ from core.services.workbench.facts.plan_closeout import (
 from core.services.workbench.facts.preflight_dependencies import exclude_predecessors, link_chain
 from core.services.workbench.facts.production_capture import scope_at_version
 from core.services.workbench.facts.run_input_rows import (
-    batch_ready_date,
     continuation_preserved_issue,
     mutable_classification,
 )
@@ -71,7 +69,7 @@ class PreparedPreflight:
     run_input: AdmittedRunInput
     capture: Any
     preflight_facts: LivePreflightFacts
-    config_snapshot: Optional["ScheduleConfigSnapshot"]
+    config_snapshot: "ScheduleConfigSnapshot"
     #: 这次排产受理的执行范围（``jobs_facts.run_execution_projections``）：整批结案闭包与范围外报工，按工序编号索引。
     execution_projections: AdmittedExecutionProjections
     evaluation_rows: tuple
@@ -81,8 +79,6 @@ class PreparedPreflight:
     #: 这次检查筛出的所选批次、它们的工序与整份分件前后关系，受理的业务准备直接用这一份。检查因分件关系或批次
     #: 缺工艺已带阻断时不进入受理，这时不交出分件前后关系（``piece_scope`` 为 None）。
     selection: SelectedScope
-    #: 本次预检按批次判出的齐套日期是否坏值（``batch_ready_date``），同次受理构造 Batch 模型时直接复用这一结论。
-    ready_date_invalid_by_batch: Mapping[str, bool]
     #: 本次预检与同次受理共用的墙钟时刻，用于判断在制工序预计完工是否过期。
     evaluated_at: datetime
     held_arrangements: RetainedArrangements
@@ -96,9 +92,8 @@ class PreparedPreflight:
     hold_window_spec: Tuple[Any, str]
     no_route_batches: Tuple[Dict[str, Any], ...]
     unready_batches: Tuple[Dict[str, Any], ...]
+    run_options: Dict[str, Any]
     capacity_overview: Optional[Dict[str, Any]] = None
-    config_error: Optional[ValidationError] = None
-    run_options: Any = None
 
 
 def task_row(operation_ref, batch, op, projection):
@@ -142,7 +137,6 @@ def classify(
     ledger_changes: Optional[Mapping[str, Any]],
     material_day: Optional[str],
     ready_day: Optional[str],
-    ready_date_invalid: bool,
     seeded: bool,
 ) -> Tuple[str, List[Dict[str, Any]], Optional[SeedCheckFacts]]:
     """一道工序的 (状态, 问题, 种子资料事实)：本序是保留种子（``seeded``）时，种子资料事实是分类当场按工序现在资料核出的
@@ -178,8 +172,6 @@ def classify(
         if seeded
         else None
     )
-    if ready_date_invalid:
-        gaps.append(issue("ready_date_invalid", "批次的齐套日期格式不对。请到批次管理改正。"))
     if gaps:
         return "blocked", gaps + checks.resources(op), seed_facts
     status, reasons = mutable_classification(checks, op, settings, ready_reasons, ready_day=ready_day)
@@ -316,15 +308,10 @@ def evaluate_preflight(loaded: LoadedPreflight, *, material_day: str, evaluated_
     closure = project_loaded_fact_map(loaded.closure)
     facts.bind_execution(closure)
     settings, dates = run_input.settings, run_input.dates
-    config, config_error = None, None
-    try:
-        config = facts.configuration()
-    except ValidationError as exc:
-        config_error = exc
-    options = run_options(settings, config) if config is not None else None
-    if options is not None:
-        settings = {**settings, "search_depth_tier": options["search_depth_tier"]}
-        run_input = replace(run_input, settings=settings)
+    config = facts.configuration()
+    options = run_options(settings, config)
+    settings = {**settings, "search_depth_tier": options["search_depth_tier"]}
+    run_input = replace(run_input, settings=settings)
     batches, operations = loaded.batches, loaded.operations
     selected_ids = {row["batch_id"] for row in batches}
     version = loaded.baseline_version or 0
@@ -363,11 +350,7 @@ def evaluate_preflight(loaded: LoadedPreflight, *, material_day: str, evaluated_
         split_groups=frozenset(split.group_identity for split in scope.split_merged_cycles),
     )
     checks = facts.checks()
-    hold = (
-        (None, "default")
-        if config_error is not None
-        else hold_window(run_input.hold_spec, start=dates.start, snapshot=config)
-    )
+    hold = hold_window(run_input.hold_spec, start=dates.start, snapshot=config)
     closed_out_op_ids = frozenset(op["id"] for op in operations if op["batch_id"] in closed_selected)
     pinned_batch_ids = frozenset(
         batch["batch_id"] for batch in batches if batch["pinned"] and batch["batch_id"] in chassis.batch_ids
@@ -393,7 +376,7 @@ def evaluate_preflight(loaded: LoadedPreflight, *, material_day: str, evaluated_
     ]
     rows, no_route, unready, stage_reasons, dependency_reasons, piece_works = ([], [], [], [], [], [])
     piece_selection = any(op["piece_id"] is not None for op in operations)
-    ready_dates: Dict[str, Tuple[Optional[str], bool]] = {}
+    ready_dates: Dict[str, Optional[str]] = {}
     seed_facts_by_op: Dict[int, SeedCheckFacts] = {}
     for batch in batches:
         ops = grouped[batch["batch_id"]]
@@ -401,8 +384,8 @@ def evaluate_preflight(loaded: LoadedPreflight, *, material_day: str, evaluated_
             no_route.append(batch)
         stage_issues = checks.stage_problems(batch["batch_id"])
         stage_blocked = settings["ready_check"] and bool(stage_issues)
-        ready_day, ready_date_invalid = batch_ready_date(batch)
-        ready_dates[batch["batch_id"]] = (ready_day, ready_date_invalid)
+        ready_day = batch["ready_date"]
+        ready_dates[batch["batch_id"]] = ready_day
         if checks.readiness(batch, material_day) or stage_issues:
             unready.append(batch)
         if stage_blocked:
@@ -441,7 +424,6 @@ def evaluate_preflight(loaded: LoadedPreflight, *, material_day: str, evaluated_
                 ledger_changes=changes,
                 material_day=release_day,
                 ready_day=ready_day,
-                ready_date_invalid=ready_date_invalid,
                 seeded=op["id"] in seed_op_ids,
             )
             if seed_facts is not None:
@@ -504,7 +486,7 @@ def evaluate_preflight(loaded: LoadedPreflight, *, material_day: str, evaluated_
     )
     response = verdict.response
     held = verdict.seeds.issues(response.seed_issues, ops=verdict.ops, facts=facts)
-    outside_reasons = outside.reasons + resource_admission_reasons(rows, verdict.ops, response, checks)
+    outside_reasons = resource_admission_reasons(rows, verdict.ops, response, checks)
     held_by_op = verdict.held_seeds_by_op()
     marks = held_marks(held_by_op)
     held_overlap_reasons = held_execution_overlap_reasons(
@@ -557,7 +539,6 @@ def evaluate_preflight(loaded: LoadedPreflight, *, material_day: str, evaluated_
         baseline_version=loaded.baseline_version,
         official_scope=scope,
         selection=selection,
-        ready_date_invalid_by_batch={batch_id: invalid for batch_id, (_, invalid) in ready_dates.items()},
         evaluated_at=evaluated_at,
         held_arrangements=held_obj,
         blockers=blockers,
@@ -569,6 +550,5 @@ def evaluate_preflight(loaded: LoadedPreflight, *, material_day: str, evaluated_
         no_route_batches=tuple(no_route),
         unready_batches=tuple(unready),
         capacity_overview=capacity_overview,
-        config_error=config_error,
         run_options=options,
     )

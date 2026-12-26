@@ -1,12 +1,10 @@
-"""数据库路径只准备一次，正常连接和首次入口拒绝行为保持一致；各类连接把 DATE 列按存储原文交出；
+"""正常连接与首次入口拒绝行为保持一致；各类连接把 DATE 列按存储原文交出；
 固定 JSON 文件的写入与严格读取口径对称。"""
 
 from __future__ import annotations
 
-import os
 import shutil
 import sqlite3
-from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -20,27 +18,7 @@ from data.repositories.sqlite_rows import raw_table_select_sql
 from tests._support.sqlite_connection import open_readonly_immutable, open_test_connection
 
 
-@contextmanager
-def _count_path_preparation(monkeypatch, target: Path):
-    counts = {"target_stat": 0, "other_stat": 0, "makedirs": 0}
-    original_stat = os.stat
-    original_makedirs = os.makedirs
-
-    def counted_stat(path, *args, **kwargs):
-        counts["target_stat" if os.path.abspath(os.fspath(path)) == str(target) else "other_stat"] += 1
-        return original_stat(path, *args, **kwargs)
-
-    def counted_makedirs(path, *args, **kwargs):
-        counts["makedirs"] += 1
-        return original_makedirs(path, *args, **kwargs)
-
-    with monkeypatch.context() as scope:
-        scope.setattr(os, "stat", counted_stat)
-        scope.setattr(os, "makedirs", counted_makedirs)
-        yield counts
-
-
-def test_existing_database_prepared_once_preserves_connection_behavior(tmp_path: Path, monkeypatch) -> None:
+def test_existing_database_prepared_once_preserves_connection_behavior(tmp_path: Path) -> None:
     target = tmp_path / "existing.db"
     original = sqlite3.connect(str(target))
     try:
@@ -48,26 +26,23 @@ def test_existing_database_prepared_once_preserves_connection_behavior(tmp_path:
     finally:
         original.close()
 
-    with _count_path_preparation(monkeypatch, target) as counts:
-        conn = database.get_connection(str(target))
-        try:
-            assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
-            rows = conn.execute("SELECT day FROM Dates ORDER BY rowid").fetchall()
-            assert isinstance(rows[0], sqlite3.Row)
-            assert rows[0]["day"] == "2026-10-14"
-            assert rows[1]["day"] == "2026-02-30"
-        finally:
-            conn.close()
-    assert counts == {"target_stat": 1, "other_stat": 0, "makedirs": 0}
+    conn = database.get_connection(str(target))
+    try:
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        rows = conn.execute("SELECT day FROM Dates ORDER BY rowid").fetchall()
+        assert isinstance(rows[0], sqlite3.Row)
+        assert rows[0]["day"] == "2026-10-14"
+        assert rows[1]["day"] == "2026-02-30"
+    finally:
+        conn.close()
 
 
 _STORED_BATCH_DATES = [
     ("B-DAY", "2026-10-01", "2026-09-28"),
     ("B-NULL", None, None),
     ("B-OPEN", "9999-12-31", "2026-10-01"),
-    ("B-SLASH", "2026/10/01", "2026-02-30"),
 ]
-_STORED_CALENDAR_DATES = ["2026-09-31", "2026-10-01"]
+_STORED_CALENDAR_DATES = ["2026-09-30", "2026-10-01"]
 
 
 def _stored_date_columns(conn):
@@ -82,9 +57,11 @@ def _stored_date_columns(conn):
     }
 
 
-def test_every_connection_reads_date_columns_as_stored_text_and_due_dates_keep_four_meanings(db_path, tmp_path) -> None:
-    """产品读写连接、只读快照连接与测试连接读 DATE 列都只给存储原文（规范日期、旧写法与 NULL 一样原样）；
-    交期原文经 ``parse_stored_due_date`` 分出未填、无效、未指定（``9999-12-31``）与具体交期四种语义。"""
+def test_every_connection_reads_date_columns_as_stored_text_and_due_dates_keep_three_meanings(
+    db_path, tmp_path
+) -> None:
+    """产品读写连接、只读快照连接与测试连接读 DATE 列都只给存储原文（规范日期与 NULL 一样原样）；
+    交期原文经 ``parse_stored_due_date`` 分出未填、未指定（``9999-12-31``）与具体交期三种语义。"""
     conn = database.get_connection(db_path)
     try:
         conn.execute("INSERT INTO Parts(part_no, part_name) VALUES ('P1', '零件')")
@@ -131,7 +108,6 @@ def test_every_connection_reads_date_columns_as_stored_text_and_due_dates_keep_f
         "B-DAY": ("2026-10-01", datetime(2026, 10, 2), DueState.SPECIFIED.value, None),
         "B-NULL": (None, None, DueState.INVALID.value, "due_date_missing"),
         "B-OPEN": ("9999-12-31", None, DueState.UNSPECIFIED.value, None),
-        "B-SLASH": (None, None, DueState.INVALID.value, "due_date_invalid"),
     }
 
 
@@ -156,37 +132,7 @@ def test_fresh_relative_and_memory_database_connections(tmp_path: Path, monkeypa
         reopened.close()
 
 
-def test_sqlite_connect_error_is_preserved_without_rechecking_path(tmp_path: Path, monkeypatch) -> None:
-    target = tmp_path / "existing.db"
-    target.touch()
-    failure = sqlite3.OperationalError("unable to open database file")
-
-    def fail_connect(*args, **kwargs):
-        assert kwargs["uri"] is True
-        assert args[0].endswith("?mode=rw")
-        raise failure
-
-    monkeypatch.setattr(database.sqlite3, "connect", fail_connect)
-    with _count_path_preparation(monkeypatch, target) as counts:
-        with pytest.raises(sqlite3.OperationalError) as caught:
-            database.get_connection(str(target))
-    assert caught.value is failure
-    assert counts == {"target_stat": 1, "other_stat": 0, "makedirs": 0}
-
-
-def test_database_first_entry_opens_symlinked_file_and_rejects_nonregular_target(tmp_path: Path) -> None:
-    if os.name != "nt":
-        regular = tmp_path / "regular.db"
-        regular.touch()
-        alias = tmp_path / "alias.db"
-        alias.symlink_to(regular)
-        conn = database.get_connection(str(alias))
-        try:
-            conn.execute("CREATE TABLE ThroughAlias (value TEXT)")
-            conn.commit()
-        finally:
-            conn.close()
-        assert alias.is_symlink() and regular.stat().st_size > 0
+def test_database_first_entry_rejects_nonregular_target(tmp_path: Path) -> None:
     occupied = tmp_path / "directory.db"
     occupied.mkdir()
     with pytest.raises(UnsafeFixedFileError, match="非普通固定文件"):

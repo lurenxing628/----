@@ -25,7 +25,6 @@ from .base import prepare_base
 from .constraints import original_interval
 from .evaluate import Adjustment, EditedRow, replay_adjustments
 from .execution_anchors import ExecutionAnchors
-from .materials import ParsedBatchReadyDate
 from .protection import trial_operation_label
 from .validation import TrialEvaluation, TrialValidator
 
@@ -45,14 +44,13 @@ class _Replay(NamedTuple):
 @dataclass(frozen=True)
 class LoadedBase:
     """A new draft's base as its managed live read (Phase 1) read it: the admission, rows and live context
-    ``prepare_base`` built, the execution anchors, ready dates and source predecessors it resolved on the way, the net
-    edits to replay and the draft's name. Its check and replay (``prepare_draft``) read nothing more."""
+    ``prepare_base`` built, the execution anchors and source predecessors it resolved on the way, the net edits to
+    replay and the draft's name. Its check and replay (``prepare_draft``) read nothing more."""
 
     admission: Dict[str, Any]
     rows: List[Dict[str, Any]]
     live: Dict[str, Any]
     resolved_anchors: ExecutionAnchors
-    batch_ready_dates: Mapping[str, ParsedBatchReadyDate]
     source_predecessors: Mapping[int, Sequence[str]]
     replay: Optional[_Replay]
     name: str
@@ -236,7 +234,6 @@ def prepare_draft(base: LoadedBase) -> PreparedDraft:
         base.rows,
         base.live,
         resolved_anchors=base.resolved_anchors,
-        batch_ready_dates=base.batch_ready_dates,
         predecessors_by_op_id=base.source_predecessors,
     )
     if base.replay is None:

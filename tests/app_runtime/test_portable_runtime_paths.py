@@ -42,10 +42,9 @@ def portable_dir(tmp_path, monkeypatch):
     return root
 
 
-@pytest.mark.parametrize("domain", ["工厂域"])
-def test_portable_factory_and_lock_use_local_paths_under_any_account(portable_dir, monkeypatch, domain):
+def test_portable_factory_and_lock_use_local_paths_under_any_account(portable_dir, monkeypatch):
     monkeypatch.setenv("USERNAME", "操作员")
-    monkeypatch.setenv("USERDOMAIN", domain)
+    monkeypatch.setenv("USERDOMAIN", "工厂域")
     app = Flask("portable-path-contract")
     app.config.update(factory._runtime_path_config(base_dir=str(portable_dir)))
     data = portable_dir / "user-data"
@@ -58,6 +57,9 @@ def test_portable_factory_and_lock_use_local_paths_under_any_account(portable_di
     assert app.config["EXCEL_TEMPLATE_DIR"] == str(data / "templates_excel")
     assert launcher_paths.default_chrome_profile_dir(str(portable_dir)) == str(data / "chrome109_profile")
     assert launcher_paths.runtime_log_mirror_dir(str(portable_dir), app.config["LOG_DIR"]) == ""
+    state_dir = launcher_paths.resolve_runtime_state_dir(str(portable_dir), app.config["LOG_DIR"])
+    assert launcher_paths.runtime_lock_path(state_dir) == str(data / "logs" / "aps_runtime.lock")
+    assert launcher_paths.db_scope_lock_path(app.config["DATABASE_PATH"]) == str(data / "db" / "aps.db.lock")
     assert not (portable_dir.parent / "old installation").exists()
 
 
@@ -111,12 +113,16 @@ def test_moving_portable_directory_preserves_data_and_resolves_new_paths(portabl
     moved_journal = api.journal()
     assert moved_journal.readiness().database_scope == scope
     assert {path.name: path.read_bytes() for path in api.journal_dir.glob("*.json")} == saved_history
-    job_ref = created.get_json()["data"]["operation"]["job_ref"]
-    assert moved_journal.lookup_job(job_ref)["state"] == "succeeded"
+    before_ref = created.get_json()["data"]["operation"]["job_ref"]
     after_move = api.file_action("create")
     assert after_move.status_code == 200, after_move.get_json()
-    assert after_move.get_json()["data"]["operation"]["state"] == "succeeded"
-    assert all(record["database_scope"] == scope for record in api.journal().collection())
+    after_ref = after_move.get_json()["data"]["operation"]["job_ref"]
+    seen = {}
+    readiness = moved_journal.scan(on_record=lambda row: seen.__setitem__(row["job_ref"], row))
+    assert readiness.database_scope == scope
+    assert readiness.unfinished is None
+    assert set(seen) == {before_ref, after_ref}
+    assert all(row["state"] == "succeeded" and row["database_scope"] == scope for row in seen.values())
     assert portable_dir.exists() is (relocation == "upgrade")
 
 
@@ -185,3 +191,83 @@ def test_idle_portable_stop_returns_zero_and_preserves_diagnostic_files(portable
     assert launcher_log.read_text(encoding="utf-8") == "[INFO] previous launch diagnostic\n"
     assert launch_error.is_file()
     assert launch_error.read_text(encoding="utf-8") == "previous launch failed\n"
+
+
+def test_launcher_log_dual_anchor_ps_failure_level_and_same_second_stable_order(tmp_path):
+    """真实 CRLF + 总长 5*65536+1 跨巡锚块边界的 PS 失败条目：核对级别、截断、精确偏移、无 \\r 残留与同秒倒排。"""
+    import csv
+    import io
+
+    from core.models.workbench_system import filter_records, query_input
+    from core.services.system.runtime_log_reader import (
+        NO_ANCHOR_HEAD,
+        TAIL_BLOCK_SIZE,
+        TRUNCATION_MARKER,
+        read_log_entries_tail,
+    )
+    from core.services.workbench.facts.system_reads import _runtime_rows
+    from core.services.workbench.system.exports import logs_csv
+
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    launcher_log = log_dir / "launcher.log"
+
+    head_lines = [
+        "[2026-12-26 14:20:10.010] elapsed_ms=10 app_start_required=1",
+        "2026-12-26 14:20:10 [INFO] APS: schema_begin pid=100",
+        "2026-12-26 14:20:10 [WARNING] APS: slow startup",
+        "[2026-12-26 14:20:10.900] elapsed_ms=900 launcher_complete",
+    ]
+    oversize_head = "[2026-12-26 14:20:10.999] elapsed_ms=999 app_spawn_failed=access denied"
+    oversize_prefix = (oversize_head + "\r\n").encode()
+    oversize_tail = b"ps-tail-end\r\n"
+    oversize_target_len = 5 * TAIL_BLOCK_SIZE + 1
+    filler_len = oversize_target_len - len(oversize_prefix) - len(oversize_tail)
+    filler_unit = b"detail-line-0123456789abcdef\r\n"
+    full_units, rem = divmod(filler_len, len(filler_unit))
+    if rem >= 2:
+        rem_bytes = (b"x" * (rem - 2)) + b"\r\n"
+    elif rem == 1:
+        full_units -= 1
+        rem_bytes = b"x" * (len(filler_unit) - 1) + b"\r\n"
+    else:
+        rem_bytes = b""
+    oversize_entry = oversize_prefix + (filler_unit * full_units) + rem_bytes + oversize_tail
+    assert len(oversize_entry) == oversize_target_len
+
+    raw_entries = [*(f"{line}\r\n".encode() for line in head_lines), oversize_entry]
+    expected_offsets = []
+    cursor = 0
+    for chunk in raw_entries:
+        expected_offsets.append(cursor)
+        cursor += len(chunk)
+    launcher_log.write_bytes(b"".join(raw_entries))
+
+    entries = read_log_entries_tail(str(launcher_log), max_entries=10)
+    assert [e["level"] for e in entries] == ["ERROR", "INFO", "WARNING", "INFO", "INFO"]
+    assert [e["_origin"]["offset"] for e in entries] == list(reversed(expected_offsets))
+    assert entries[0]["head"] == oversize_head
+    assert TRUNCATION_MARKER in entries[0]["body"]
+    assert entries[0]["body"].endswith("ps-tail-end")
+    assert all("\r" not in e["head"] and "\r" not in e["body"] for e in entries)
+
+    rows, state = _runtime_rows(str(log_dir), "launcher.log")
+    assert state["state"] == "available" and state["boundary_unknown"] is False
+    assert rows[0]["content_truncated"] is True
+    assert all(row["time"] == "2026-12-26T14:20:10" for row in rows)
+    filtered = filter_records(rows, query_input({}, "logs"))
+    assert [row["summary"] for row in filtered] == [oversize_head, *reversed(head_lines)]
+    assert all(not any(k.startswith("_") for k in row) for row in filtered)
+
+    csv_text = logs_csv(filtered).decode("utf-8-sig")
+    parsed_csv = list(csv.reader(io.StringIO(csv_text, newline="")))
+    assert len(parsed_csv) == 1 + len(filtered)
+    assert all("\r" not in cell for row in parsed_csv for cell in row)
+
+    # 无锚点 CRLF 路径同样剥离 \r，不残留尾部回车。
+    unanchored_log = log_dir / "unanchored.log"
+    unanchored_log.write_bytes(b"plain line 1\r\nplain line 2\r\n")
+    unanchored = read_log_entries_tail(str(unanchored_log), max_entries=5)
+    assert len(unanchored) == 1
+    assert unanchored[0]["head"] == NO_ANCHOR_HEAD
+    assert unanchored[0]["body"] == "plain line 1\nplain line 2"

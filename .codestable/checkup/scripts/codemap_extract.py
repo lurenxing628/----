@@ -33,9 +33,9 @@ OUT_DIR = os.environ.get("CHECKUP_OUT") or os.path.join(HERE, "..", "latest", "c
 OUT_DIR = os.path.abspath(OUT_DIR)
 
 # 纳入分析的一方源码根（排除 tests/ —— 它单独由门禁专题处理；排除 vendor/backups/evidence）
-FIRST_PARTY_ROOTS = ("core", "web", "data", "tools", "scripts", "desktop")
+FIRST_PARTY_ROOTS = ("core", "web", "data", "tools", "scripts")
 # 纯第一方包前缀（用于判定 import 是否一方依赖）
-FIRST_PARTY_PKGS = ("core", "web", "data", "tools", "scripts", "desktop", "config")
+FIRST_PARTY_PKGS = ("core", "web", "data", "tools", "scripts", "config")
 
 EXCLUDE_DIR_PARTS = {".git", "__pycache__", ".venv", "venv", "node_modules", "vendor",
                      "backups", "evidence", ".ruff_cache", ".pytest_cache", "dist", "build"}
@@ -65,8 +65,6 @@ def _layer_of(rel_path: str) -> str:
         return "web.routes.domains"
     if p.startswith("web/routes/"):
         return "web.routes"
-    if p.startswith("web/viewmodels/"):
-        return "web.viewmodels"
     if p.startswith("web/bootstrap/"):
         return "web.bootstrap"
     if p.startswith("web/"):
@@ -284,9 +282,6 @@ def main() -> None:
         # 红线 2：models 不得依赖 services / data / web
         if fl == "core.models" and (tl.startswith("core.services") or tl.startswith("data") or tl.startswith("web")):
             layering_violations.append({"rule": "models->upper", **e})
-        # 红线 3：viewmodels 不得依赖 data / core.services / web.routes
-        if fl == "web.viewmodels" and (tl.startswith("data") or tl.startswith("core.services") or tl.startswith("web.routes")):
-            layering_violations.append({"rule": "viewmodels->forbidden", **e})
         # 红线 4：routes 不得直接依赖 data.repositories
         if fl in ("web.routes", "web.routes.domains") and tl.startswith("data.repositories"):
             layering_violations.append({"rule": "routes->repositories", **e})
@@ -328,7 +323,7 @@ def main() -> None:
         base = os.path.basename(rel)
         if base == "__init__.py" or mi["layer"] in ("scripts", "tools"):
             continue
-        if base in ("app.py", "app_new_ui.py", "config.py") or rel.startswith("desktop/"):
+        if base in ("app.py", "app_new_ui.py", "config.py"):
             continue
         orphan_candidates.append({"module": mn, "rel": rel, "layer": mi["layer"], "lines": mi["lines"]})
 

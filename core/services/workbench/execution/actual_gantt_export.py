@@ -1,10 +1,6 @@
 """Whole-cohort CSV, including each report and explicit unknown semantics."""
 
-import csv
-from io import StringIO
-
 from core.models.resource_identity import resource_display_label
-from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_resource_file import DISPLAY_NAMES
 from core.models.workbench_terms import (
     ACTUAL_GANTT_FEEDBACK_FILTER_LABELS,
@@ -13,6 +9,7 @@ from core.models.workbench_terms import (
     PLAN_QUANTITY_BASIS_LABELS,
 )
 from core.services.report.plan_labels import NOT_APPLICABLE_LABEL, UNSPECIFIED_SUPPLIER_LABEL
+from core.services.workbench.facts.bounded_export_stream import spooled_csv_stream_with_count
 from core.services.workbench.facts.execution_projection import (
     DATA_QUALITY_TEXT,
     EXECUTION_STATE_TEXT,
@@ -144,81 +141,78 @@ def _actual_executor(task, report, names):
 
 def actual_gantt_csv(data, snapshot, view: AdmittedActualGanttView, *, byte_limit=MAX_ACTUAL_RESPONSE_BYTES):
     selected = view_items(data, view)
-    stream = StringIO(newline="")
-    writer = csv.writer(stream)
-    buf = bytearray(b"\xef\xbb\xbf")
-
-    def write_row(cells):
-        stream.seek(0)
-        stream.truncate(0)
-        writer.writerow(cells)
-        encoded = stream.getvalue().encode("utf-8")
-        if len(buf) + len(encoded) > byte_limit:
-            raise WorkbenchCommandRejected(
-                "query_too_large",
-                f"现场甘特 CSV 超过 {byte_limit // (1024 * 1024)} MB，请缩小范围后重新导出。",
-                413,
-            )
-        buf.extend(encoded)
-
-    write_row(HEADERS)
+    error_message = f"现场甘特 CSV 超过 {byte_limit // (1024 * 1024)} MB，请缩小范围后重新导出。"
     if not selected:
         # 没有匹配的工序只写表头；资源范围里没有工序时，所选资源也不在本次资源目录里，下面的「查询范围」组不出来。
-        return bytes(buf), 0, 0
+        stream, _ = spooled_csv_stream_with_count(
+            HEADERS,
+            (),
+            max_bytes=byte_limit,
+            error_code="query_too_large",
+            error_message=error_message,
+        )
+        return stream, 0, 0
     names = {row["ref"]: resource_display_label(row["business_code"], row["label"]) for row in data["resources"]}
-    count = 0
     as_of, scope_text, view_text = (
         local_time_text(snapshot["as_of"]),
         _scope_text(data["plan"], data["scope"], names, selected),
         _view_text(view, selected),
     )
-    for item in selected:
-        t, e = item["task"], item["execution"]
-        event_kind = t.get("event_kind")
-        prefix = [
-            t["batch_id"],
-            str(t["sequence"]) + " " + t["process_label"],
-            local_time_text(t["start"]),
-            local_time_text(t["end"]),
-            *_planned_executor(t, names),
-            e["target_quantity"],
-            EXECUTION_STATE_TEXT[e["execution_state"]],
-            e["known_completed_quantity"],
-            e["unknown_record_count"],
-            local_time_text(e["confirmed_finish"]),
-            DATA_QUALITY_TEXT[e["data_quality"]],
-        ]
-        # 普通工序没有计划事件类型与占用标记，这两格空着。
-        suffix = [
-            e["remaining_quantity"],
-            _gaps_text(e),
-            as_of,
-            scope_text,
-            view_text,
-            None if event_kind is None else PLAN_EVENT_KIND_LABELS[event_kind],
-            t.get("duration_seconds"),
-            boolean_text(t.get("occupies_resources")),
-            t["piece_id"],
-            t["quantity"],
-            t["batch_quantity"],
-            PLAN_QUANTITY_BASIS_LABELS[t["quantity_basis"]],
-        ]
-        reports = e["reports"]
-        if not reports:
-            write_row([csv_cell(value) for value in prefix + _EMPTY_REPORT_DETAILS + suffix])
-            count += 1
-            continue
-        for report in reports:
-            details = [
-                report["report_no"],
-                local_time_text(report["actual_start"]),
-                local_time_text(report["actual_end"]),
-                report["completed_quantity"],
-                report["effective_processing_hours"],
-                *_actual_executor(t, report, names),
-                report["remark"],
-                local_time_text(report["recorded_at"]),
+
+    def _rows():
+        for item in selected:
+            t, e = item["task"], item["execution"]
+            event_kind = t.get("event_kind")
+            prefix = [
+                t["batch_id"],
+                str(t["sequence"]) + " " + t["process_label"],
+                local_time_text(t["start"]),
+                local_time_text(t["end"]),
+                *_planned_executor(t, names),
+                e["target_quantity"],
+                EXECUTION_STATE_TEXT[e["execution_state"]],
+                e["known_completed_quantity"],
+                e["unknown_record_count"],
+                local_time_text(e["confirmed_finish"]),
+                DATA_QUALITY_TEXT[e["data_quality"]],
             ]
-            write_row([csv_cell(value) for value in prefix + details + suffix])
-            count += 1
-    return bytes(buf), count, len(selected)
+            # 普通工序没有计划事件类型与占用标记，这两格空着。
+            suffix = [
+                e["remaining_quantity"],
+                _gaps_text(e),
+                as_of,
+                scope_text,
+                view_text,
+                None if event_kind is None else PLAN_EVENT_KIND_LABELS[event_kind],
+                t.get("duration_seconds"),
+                boolean_text(t.get("occupies_resources")),
+                t["piece_id"],
+                t["quantity"],
+                t["batch_quantity"],
+                PLAN_QUANTITY_BASIS_LABELS[t["quantity_basis"]],
+            ]
+            reports = e["reports"]
+            if not reports:
+                yield [csv_cell(value) for value in prefix + _EMPTY_REPORT_DETAILS + suffix]
+                continue
+            for report in reports:
+                details = [
+                    report["report_no"],
+                    local_time_text(report["actual_start"]),
+                    local_time_text(report["actual_end"]),
+                    report["completed_quantity"],
+                    report["effective_processing_hours"],
+                    *_actual_executor(t, report, names),
+                    report["remark"],
+                    local_time_text(report["recorded_at"]),
+                ]
+                yield [csv_cell(value) for value in prefix + details + suffix]
+
+    stream, count = spooled_csv_stream_with_count(
+        HEADERS,
+        _rows(),
+        max_bytes=byte_limit,
+        error_code="query_too_large",
+        error_message=error_message,
+    )
+    return stream, count, len(selected)

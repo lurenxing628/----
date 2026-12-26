@@ -9,17 +9,13 @@ import {
   checker,
   commandReceipt,
 } from './shared/contract/kit.js';
+import {
+  OUTSOURCING_RECORDABLE_STATES as recordableStates,
+  OUTSOURCING_STATE_LABELS as states,
+} from './shared/generated/workbench-terms.generated.js';
 
 // 定型对象：transport 校验过的信封——数据在 .data，数据版本在 .meta.snapshot_ref，提示在 .warnings，其余元信息在 .meta。
 const BASE = '/api/workbench/v1/outsourcing';
-const states = {
-  in_transit: '在途',
-  partially_returned: '部分回厂',
-  returned: '已回厂',
-  awaiting_confirmation: '待确认',
-};
-// 还没有到货时能直接选的确认状态；部分回厂与已回厂由累计到货件数推出，不在表单里直接选。
-const recordableStates = ['in_transit', 'awaiting_confirmation'];
 // 一条登记最新记录的物流事实（core/services/workbench/outsourcing/projection.py::values），按显示顺序。
 const fields = ['sent', 'planned', 'confirmedState', 'returned_quantity', 'last_arrival_at', 'returned'];
 const labels = {

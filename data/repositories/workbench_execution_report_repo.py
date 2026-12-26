@@ -14,30 +14,14 @@ class WorkbenchExecutionReportRepository:
     def allocate_numbers(self, count):
         if count <= 0:
             return []
-        number = self.conn.execute(
+        start = self.conn.execute(
             "SELECT next_report_no FROM WorkbenchExecutionLedgerClock WHERE singleton=1"
         ).fetchone()[0]
-        allocated = []
-        while len(allocated) < count:
-            remaining = count - len(allocated)
-            step = max(remaining, 64)
-            candidates = [(number + offset, f"BG-{number + offset:08d}") for offset in range(step)]
-            codes = [code for _, code in candidates]
-            rows = self.conn.execute(
-                "SELECT report_no FROM WorkbenchProductionReports WHERE report_no IN (SELECT value FROM json_each(?))",
-                (json.dumps(codes),),
-            ).fetchall()
-            taken = {row[0] for row in rows}
-            for cand_num, cand_code in candidates:
-                if cand_code not in taken:
-                    allocated.append(cand_code)
-                    if len(allocated) == count:
-                        number = cand_num + 1
-                        break
-            else:
-                number += step
-        self.conn.execute("UPDATE WorkbenchExecutionLedgerClock SET next_report_no=? WHERE singleton=1", (number,))
-        return allocated
+        self.conn.execute(
+            "UPDATE WorkbenchExecutionLedgerClock SET next_report_no=? WHERE singleton=1",
+            (start + count,),
+        )
+        return [f"BG-{number:08d}" for number in range(start, start + count)]
 
     def _sync_operation_states(self, operation_refs):
         """Reduce each operation's active reports into its one OperationExecutionStates row: one read, one batched upsert."""
@@ -70,7 +54,7 @@ class WorkbenchExecutionReportRepository:
             [_operation_state(ref, rows) for ref, rows in grouped.items()],
         )
 
-    def append_void(self, fact, *, operation_ref, request_key):
+    def append_void(self, fact, *, operation_ref, request_key, receipt_ref):
         if not self.conn.in_transaction:
             raise RuntimeError("Report void persistence requires the outer command transaction.")
         fields = (
@@ -85,10 +69,10 @@ class WorkbenchExecutionReportRepository:
         self.conn.execute(
             "INSERT INTO WorkbenchProductionReportVoids ("
             + ",".join(fields)
-            + ",request_key) VALUES ("
+            + ",request_key,receipt_ref) VALUES ("
             + ",".join("?" for _ in fields)
-            + ",?)",
-            [fact[key] for key in fields] + [request_key],
+            + ",?,?)",
+            [fact[key] for key in fields] + [request_key, receipt_ref],
         )
         self.conn.execute(
             "UPDATE WorkbenchProductionReports SET voided = 1 WHERE report_ref = ?",
@@ -96,15 +80,15 @@ class WorkbenchExecutionReportRepository:
         )
         self._sync_operation_states((operation_ref,))
 
-    def append_many(self, rows, *, request_key):
+    def append_many(self, rows, *, request_key, receipt_ref):
         """Write each prepared revision in order, then reduce every touched operation's state once."""
         if not self.conn.in_transaction:
             raise RuntimeError("Report persistence requires the outer command transaction.")
         for row in rows:
-            self._write_revision(row, request_key)
+            self._write_revision(row, request_key, receipt_ref)
         self._sync_operation_states(row["operation_ref"] for row in rows)
 
-    def _write_revision(self, row, request_key):
+    def _write_revision(self, row, request_key, receipt_ref):
         """Write one revision: its report values go to ``values_json``; its temporary-cover flag has a column of its own
         on the revision and, for the current revision, on the report row that effective-report reads use."""
         values = row["values"]
@@ -123,26 +107,26 @@ class WorkbenchExecutionReportRepository:
             row["declared_operator"],
             row["revision_at"],
             request_key,
+            receipt_ref,
             cover,
         )
         revision_sql = """INSERT INTO WorkbenchProductionReportRevisions
             (revision_ref, report_ref, sequence, previous_revision_ref, action, values_json, reason,
-             local_operator, declared_operator, recorded_at, request_key, temporary_cover)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
+             local_operator, declared_operator, recorded_at, request_key, receipt_ref, temporary_cover)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
         if row["sequence"] == 1:
             self.conn.execute(
                 """INSERT INTO WorkbenchProductionReports (
-                       report_ref, report_no, report_no_generated, operation_ref, recorded_against_task_ref,
+                       report_ref, report_no, operation_ref, recorded_against_task_ref,
                        recorded_against_plan_ref, source, recorded_at,
                        current_revision_ref, revision_count, voided,
                        actual_start, actual_end, completed_quantity, effective_processing_hours,
                        actual_machine_ref, actual_operator_ref, remark,
                        current_local_operator, current_declared_operator, temporary_cover
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     row["report_ref"],
                     row["report_no"],
-                    int(row["report_no_generated"]),
                     row["operation_ref"],
                     row["recorded_against_task_ref"],
                     row["recorded_against_plan_ref"],
@@ -175,8 +159,6 @@ class WorkbenchExecutionReportRepository:
                        actual_machine_ref = ?,
                        actual_operator_ref = ?,
                        remark = ?,
-                       current_local_operator = ?,
-                       current_declared_operator = ?,
                        temporary_cover = ?
                    WHERE report_ref = ?""",
                 (
@@ -189,8 +171,6 @@ class WorkbenchExecutionReportRepository:
                     values["actual_machine_ref"],
                     values["actual_operator_ref"],
                     values["remark"],
-                    row["local_operator"],
-                    row["declared_operator"],
                     cover,
                     row["report_ref"],
                 ),

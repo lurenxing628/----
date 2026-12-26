@@ -1,11 +1,11 @@
+import { amount, text, unitHours } from './CalibrationControls.jsx';
+import { Button, CommandAction, ErrorBox, Field, Modal, useFormErrorReveal } from './ResourceControls.jsx';
+import RunAdoptionAPI from './RunAdoptionAPI.js';
 import React from './shared/runtime/react.js';
-import { Button, CommandAction, Modal, ErrorBox, Field } from './ResourceControls.jsx';
-import { text, amount, unitHours } from './CalibrationControls.jsx';
+import { SavedResult } from './shared/ui/SavedResult.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import WorkbenchTerms from './WorkbenchTerms.js';
-import RunAdoptionAPI from './RunAdoptionAPI.js';
-import { SavedResult } from './shared/ui/SavedResult.jsx';
 
 const time = (value) => (value ? WorkbenchFormat.dateTime(value, { seconds: true }) : '未知');
 const scope =
@@ -48,7 +48,9 @@ function Facts({ row }) {
 
 function Samples({ preview, detail }) {
   const rows = preview.samples;
-  const excluded = detail ? detail.samples.filter((row) => !row.selected) : null;
+  const excludedTotal = preview.suggestion.excluded_count;
+  const exclusionReasons = preview.suggestion.exclusion_reasons;
+  const excludedPageRows = detail ? detail.samples.filter((row) => !row.selected) : [];
   return (
     <section className="cad-samples" aria-label="采用预检的完工记录">
       <h4>本次采用的可用完工记录（{rows.length} 条）</h4>
@@ -89,15 +91,29 @@ function Samples({ preview, detail }) {
           ))}
         </tbody>
       </table>
-      {detail && (
+      {(detail || excludedTotal > 0) && (
         <details className="cad-records">
-          <summary>排除与未关联的记录（{excluded.length} 条）</summary>
-          {excluded.map((row) => (
+          <summary>排除与未关联的记录（{excludedTotal} 条）</summary>
+          {exclusionReasons.length > 0 && (
+            <ul>
+              {exclusionReasons.map((item, index) => (
+                <li key={item.code + ':' + index}>
+                  {item.message}（{item.count} 条记录）
+                </li>
+              ))}
+            </ul>
+          )}
+          {excludedPageRows.map((row) => (
             <div key={row.sample_ref}>
               {row.batch_code} · {row.template_operation_ref === null ? '未关联' : '已排除'}：
               {row.exclusion_reasons.map((item) => item.message).join('；')}
             </div>
           ))}
+          {excludedTotal > excludedPageRows.length && (
+            <p className="ca-muted">
+              当前列出详情当页 {excludedPageRows.length} 条，全部 {excludedTotal} 条可在校准详情中分页核对。
+            </p>
+          )}
         </details>
       )}
     </section>
@@ -159,6 +175,9 @@ function Dialog({ session: s, detail, loading, stale }) {
   // 预检、确认与填写只看会话给出的同一份资格（openReason）；未确收时确认按钮改走同键重放，不受它限制。
   const blocked = Boolean(s.openReason);
   const editLocked = s.busy || Boolean(s.unconfirmed) || blocked;
+  const bodyRef = React.useRef(null);
+  const feedbackRef = React.useRef(null);
+  useFormErrorReveal({ error: s.error, scopeRef: bodyRef, feedbackRef });
   return (
     <Modal
       title={result ? '模板采用结果' : '预检并采用模板定额'}
@@ -195,8 +214,8 @@ function Dialog({ session: s, detail, loading, stale }) {
         </>
       }
     >
-      <div className="modal-body cad-body">
-        <ErrorBox error={s.error} excludePaths={RunAdoptionAPI.INPUT_FIELDS} />
+      <div ref={bodyRef} className="modal-body cad-body">
+        <ErrorBox ref={feedbackRef} error={s.error} excludePaths={RunAdoptionAPI.INPUT_FIELDS} />
         {stale && !result && <p className="cad-notice">{WorkbenchTerms.outcomes.stale}</p>}
         {!stale && inactive && !result && (
           <p className="cad-notice" role="status">

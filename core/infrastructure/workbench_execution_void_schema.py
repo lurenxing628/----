@@ -15,9 +15,9 @@ def execution_void_objects():
         + """,
             declared_operator TEXT NOT NULL, recorded_at TEXT NOT NULL,
             request_key TEXT NOT NULL UNIQUE,
+            receipt_ref TEXT NOT NULL CHECK(length(receipt_ref)=32 AND receipt_ref NOT GLOB '*[^0-9a-f]*'),
             FOREIGN KEY(report_ref) REFERENCES WorkbenchProductionReports(report_ref),
-            FOREIGN KEY(original_revision_ref) REFERENCES WorkbenchProductionReportRevisions(revision_ref),
-            FOREIGN KEY(request_key) REFERENCES WorkbenchCommandReceipts(request_key) DEFERRABLE INITIALLY DEFERRED
+            FOREIGN KEY(original_revision_ref) REFERENCES WorkbenchProductionReportRevisions(revision_ref)
         )""",
         "wb_execution_voids_current_revision": """CREATE TRIGGER wb_execution_voids_current_revision BEFORE INSERT ON WorkbenchProductionReportVoids
             WHEN NOT EXISTS (SELECT 1 FROM WorkbenchProductionReportRevisions r

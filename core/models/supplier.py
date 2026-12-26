@@ -11,3 +11,4 @@ class Supplier:
     default_ext_us: int
     status: str
     remark: Optional[str] = None
+    inactive_reason: Optional[str] = None

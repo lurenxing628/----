@@ -55,7 +55,7 @@
       <p class="muted">当前显示的是历史维护记录。</p>
       {% elif operation and not host.job_ref %}
       <p class="muted">请核对这条记录是否对应本次维护。</p>{% endif %}
-      <div class="actions"><form action="/workbench" method="get"><input type="hidden" name="reference" value="{{ reference }}"><button type="submit" name="download" value="diagnostic">导出维护诊断</button></form><a href="/workbench?view=dashboard">重新检查启动状态</a></div>
+      <div class="actions"><form action="/workbench" method="get">{% if reference %}<input type="hidden" name="reference" value="{{ reference }}">{% endif %}<button type="submit" name="download" value="diagnostic">导出维护诊断</button></form><a href="/workbench?view=dashboard">重新检查启动状态</a></div>
     </section>
     <section aria-label="按编号查询"><h2>查询维护结果</h2><form action="/workbench" method="get">
       <div class="query"><label class="field"><span>维护记录编号</span><input id="reference" type="text" name="reference" value="{{ reference }}" maxlength="128" autocomplete="off" spellcheck="false"></label><button type="submit">查询维护结果</button></div>
