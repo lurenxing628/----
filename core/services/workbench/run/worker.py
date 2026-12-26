@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Any, Callable, ContextManager, Dict, NamedTuple, TypeVar, Union, cast
 
 from core.errors import AppError
+from core.infrastructure.database import is_sqlite_lock
 from core.infrastructure.kernel_session import KernelClosedError
 from core.infrastructure.solve_host import SolveHost
 from core.infrastructure.transaction import TransactionManager
@@ -39,7 +40,7 @@ from .terminal import (
     record_run_terminal,
     record_terminal_without_results,
 )
-from .worker_claim import claim_run, is_sqlite_lock
+from .worker_claim import claim_run
 from .worker_recovery import INTERRUPTED_RECEIPT
 
 _LOGGER = logging.getLogger(__name__)

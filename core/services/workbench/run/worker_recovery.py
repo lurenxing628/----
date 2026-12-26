@@ -9,6 +9,7 @@ import time
 from datetime import datetime
 from typing import Callable, TypeVar
 
+from core.infrastructure.database import is_sqlite_lock
 from core.infrastructure.transaction import TransactionManager
 from core.models.workbench_run_receipt import FailedReceipt
 from core.services.scheduler.schedule_lock import RUN_SCHEDULE_LOCK
@@ -18,7 +19,6 @@ from core.services.workbench.facts.run_input_readonly import candidate_read_snap
 from data.repositories.workbench_run_repo import WorkbenchRunRepository
 
 from .terminal import prepare_terminal_without_results, record_terminal_without_results
-from .worker_claim import is_sqlite_lock
 
 # 定向对账（``run_ref`` 已知）等排产锁的上限：worker 刚在写结果时失败放锁，只等可能抢到锁的在途采用请求那一小段。
 _TARGETED_LOCK_TIMEOUT_SECONDS = 5.0

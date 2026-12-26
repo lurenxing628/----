@@ -448,6 +448,11 @@ def test_auto_backup_failure_pauses_cleanup_state_matrix(db_path, tmp_path, monk
     def _track_window():
         window_entries.append(current_time[0])
         yield
+        if len(window_entries) == 1:
+            with closing(get_connection(db_path)) as check_conn:
+                assert SystemMaintenanceService.JOB_AUTO_RECEIPT_CLEANUP not in {
+                    item.job_key for item in SystemJobStateRepository(check_conn).list_all()
+                }
 
     # 1) 首次到期备份失败 → 当轮跳过备份清理、记 1 条暂停告警、不推进清理作业时间；操作日志清理照常独立运行。
     monkeypatch.setattr(
@@ -468,6 +473,12 @@ def test_auto_backup_failure_pauses_cleanup_state_matrix(db_path, tmp_path, monk
         job_map = {item.job_key: item for item in SystemJobStateRepository(conn).list_all()}
         assert SystemMaintenanceService.JOB_AUTO_BACKUP_CLEANUP not in job_map
         assert SystemMaintenanceService.JOB_AUTO_LOG_CLEANUP in job_map
+        assert SystemMaintenanceService.JOB_AUTO_RECEIPT_CLEANUP in job_map
+        receipt_job = job_map[SystemMaintenanceService.JOB_AUTO_RECEIPT_CLEANUP]
+        assert receipt_job.last_run_detail is not None
+        receipt_detail = json.loads(receipt_job.last_run_detail)
+        assert receipt_detail["status"] == "skipped" and receipt_detail["deleted_count"] == 0
+        assert "error" not in receipt_detail
         assert conn.execute("SELECT COUNT(*) FROM OperationLogs").fetchone()[0] < 65
         assert len(window_entries) == 1
         pause_warnings_after_round1 = caplog.text.count("reason=auto_backup_failed_this_round")

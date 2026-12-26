@@ -12,7 +12,7 @@ import time
 from contextlib import closing, contextmanager
 from typing import Literal, Optional
 
-from core.infrastructure.database import get_connection
+from core.infrastructure.database import get_connection, is_sqlite_lock
 from core.infrastructure.maintenance_lock import (
     MaintenanceWindowError,
     has_active_maintenance_mutex,
@@ -24,7 +24,7 @@ from core.models.enums import RUN_TERMINAL_STATES, RunState
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.scheduler.schedule_lock import RUN_SCHEDULE_LOCK
 from core.services.system.system_maintenance_service import SystemMaintenanceService
-from core.services.workbench.run.worker_claim import RunClaimBusy, is_sqlite_lock
+from core.services.workbench.run.worker_claim import RunClaimBusy
 from core.services.workbench.run.worker_recovery import recover_unfinished_runs
 from data.repositories.workbench_run_repo import WorkbenchRunRepository
 from web.runtime_host import (
@@ -320,7 +320,7 @@ class WorkbenchRunRuntime(RunWake):
                 return
             self._verify()
             owner = restore_host(self.app)
-            if owner is None:
+            if owner is None or owner.static_status()["state"] != "ready":
                 return
             with closing(get_connection(self.db_path)) as conn:
                 SystemMaintenanceService.run_if_due(

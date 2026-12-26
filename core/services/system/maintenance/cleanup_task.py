@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import time
 from datetime import datetime, timedelta
 from typing import Any, Dict, Tuple
 
+from core.errors import AppError
 from core.infrastructure.backup import MIN_KEEP_BACKUPS, backup_file_io_lock
+from core.infrastructure.database import is_sqlite_lock
 from core.infrastructure.logging import safe_log
 from core.infrastructure.safe_files import UnsafeFixedFileError, remove_fixed_file, stat_regular_file
 from core.infrastructure.transaction import TransactionManager
@@ -20,6 +23,13 @@ from .telemetry import (
     write_job_state,
     write_oplog,
 )
+
+
+def reraise_if_sqlite_lock(exc: Exception) -> None:
+    """若异常或其 AppError 根因是短暂 SQLite 锁忙，抛出原始 OperationalError 交运行线程延后重试。"""
+    raw = exc.__cause__ if isinstance(exc, AppError) else exc
+    if isinstance(raw, sqlite3.OperationalError) and is_sqlite_lock(raw):
+        raise raw from None
 
 
 def _survey_backup_files(backup_dir: str) -> Tuple[list, Dict[str, Any]]:
@@ -330,24 +340,31 @@ def run_auto_receipt_cleanup(
 ) -> bool:
     t0 = time.time()
     try:
-        with TransactionManager(conn).transaction():
+        with TransactionManager(conn).transaction(begin_immediate=True):
             deleted, meta = cleanup_command_receipts_with_limit(
                 conn,
                 keep_days=keep_days,
                 min_keep_receipts=min_keep_receipts,
                 max_delete=max_receipt_delete_per_run,
             )
-        time_cost_ms = int((time.time() - t0) * 1000)
-        status = "completed" if deleted > 0 else "skipped"
-        detail = {
-            "mode": "auto",
-            "keep_days": keep_days,
-            "deleted_count": deleted,
-            "status": status,
-            "time_cost_ms": time_cost_ms,
-            **meta,
-        }
+            time_cost_ms = int((time.time() - t0) * 1000)
+            status = "completed" if deleted > 0 else "skipped"
+            job_repo.set_last_run(
+                job_key,
+                last_run_time=format_job_time(now),
+                last_run_detail=canonical_json(
+                    {"deleted_count": deleted, "status": status, "time_cost_ms": time_cost_ms, **meta}
+                ),
+            )
         if deleted > 0:
+            detail = {
+                "mode": "auto",
+                "keep_days": keep_days,
+                "deleted_count": deleted,
+                "status": status,
+                "time_cost_ms": time_cost_ms,
+                **meta,
+            }
             write_oplog(
                 conn,
                 op_logger=op_logger,
@@ -359,18 +376,9 @@ def run_auto_receipt_cleanup(
                 target_id=None,
                 detail=detail,
             )
-        write_job_state(
-            conn,
-            job_repo=job_repo,
-            job_key=job_key,
-            last_run_time=now,
-            last_run_detail=canonical_json(
-                {"deleted_count": deleted, "status": status, "time_cost_ms": time_cost_ms, **meta}
-            ),
-            logger=logger,
-        )
         return True
     except Exception as e:
+        reraise_if_sqlite_lock(e)
         safe_log(logger, "error", f"自动清理命令回执失败：{e}")
         time_cost_ms = int((time.time() - t0) * 1000)
         write_oplog(

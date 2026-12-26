@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Callable, Dict, Optional, Tuple, TypeVar
 
+from core.errors import AppError
 from core.infrastructure.logging import safe_log
 from core.models.content import StoredJsonCorrupt, read_stored_json
 from core.models.enums import YesNo
@@ -11,6 +12,7 @@ from core.models.system_job_state import SystemJobState
 from core.models.workbench_system import CONFIG_FIELDS
 from core.services.system.maintenance.backup_task import run_auto_backup
 from core.services.system.maintenance.cleanup_task import (
+    reraise_if_sqlite_lock,
     run_auto_backup_cleanup,
     run_auto_log_cleanup,
     run_auto_receipt_cleanup,
@@ -51,13 +53,8 @@ class _MaintenancePlan:
         return self.backup_cleanup_due and (self.backup_due or not self.backup_cleanup_blocked_by_last_backup)
 
     @property
-    def any_due(self) -> bool:
-        return (
-            self.backup_due
-            or self.backup_cleanup_runnable
-            or self.due_log_cleanup_cfg is not None
-            or self.receipt_cleanup_due
-        )
+    def exclusive_due(self) -> bool:
+        return self.backup_due or self.backup_cleanup_runnable or self.due_log_cleanup_cfg is not None
 
 
 class SystemMaintenanceService:
@@ -71,7 +68,7 @@ class SystemMaintenanceService:
 
     约束：
     - 不另启维护线程，复用宿主已有的运行线程（运行线程持有单调时钟节流）
-    - 锁外只做轻量到期初筛，真正执行前必须在排他维护窗内重读配置与作业状态做权威判定
+    - 受配置控制的排他维护项在排他维护窗内重读配置与作业状态后执行；无开关的命令回执清理在排他窗外以单事务执行
     """
 
     # 运行线程的单调时钟节流间隔：避免静态资源/频繁刷新导致重复检查
@@ -104,22 +101,36 @@ class SystemMaintenanceService:
         admission_window,
     ) -> None:
         job_repo = SystemJobStateRepository(conn, logger=logger)
-        pre_plan = cls._plan(conn, job_repo=job_repo, backup_keep_days_default=backup_keep_days_default, logger=logger)
-        if not pre_plan.any_due:
-            cls._log_config_errors(pre_plan, logger)
-            if pre_plan.backup_cfg_error is not None and pre_plan.backup_cleanup_cfg is not None:
+        plan = cls._plan(conn, job_repo=job_repo, backup_keep_days_default=backup_keep_days_default, logger=logger)
+        if plan.exclusive_due:
+            with admission_window():
+                # 维护窗内权威重读：确保配置保存返回 200 后，紧随进入维护窗的后台任务 100% 看到最新开关与策略。
+                plan = cls._plan(
+                    conn, job_repo=job_repo, backup_keep_days_default=backup_keep_days_default, logger=logger
+                )
+                cls._execute_plan(
+                    conn,
+                    plan=plan,
+                    job_repo=job_repo,
+                    db_path=db_path,
+                    backup_dir=backup_dir,
+                    logger=logger,
+                    op_logger=op_logger,
+                )
+        else:
+            cls._log_config_errors(plan, logger)
+            if plan.backup_cfg_error is not None and plan.backup_cleanup_cfg is not None:
                 cls._log_backup_cleanup_paused(logger)
-            return
 
-        with admission_window():
-            # 维护窗内权威重读：确保配置保存返回 200 后，紧随进入维护窗的后台任务 100% 看到最新开关与策略。
-            plan = cls._plan(conn, job_repo=job_repo, backup_keep_days_default=backup_keep_days_default, logger=logger)
-            cls._execute_plan(
+        if plan.receipt_cleanup_due:
+            run_auto_receipt_cleanup(
                 conn,
-                plan=plan,
                 job_repo=job_repo,
-                db_path=db_path,
-                backup_dir=backup_dir,
+                now=plan.now,
+                keep_days=cls.RECEIPT_KEEP_DAYS,
+                min_keep_receipts=cls.MIN_KEEP_RECEIPTS,
+                max_receipt_delete_per_run=cls.MAX_RECEIPT_DELETE_PER_RUN,
+                job_key=cls.JOB_AUTO_RECEIPT_CLEANUP,
                 logger=logger,
                 op_logger=op_logger,
             )
@@ -133,7 +144,12 @@ class SystemMaintenanceService:
         backup_keep_days_default: int,
         logger,
     ) -> _MaintenancePlan:
-        stored_config = SystemConfigRepository(conn, logger=logger).read_values(CONFIG_FIELDS)
+        try:
+            stored_config = SystemConfigRepository(conn, logger=logger).read_values(CONFIG_FIELDS)
+            job_rows = job_repo.list_all()
+        except AppError as exc:
+            reraise_if_sqlite_lock(exc)
+            raise
         now = datetime.now()
         active_backup_cfg, backup_cfg_error = cls._parse_config(
             lambda: SystemConfigService.parse_auto_backup(stored_config)
@@ -147,7 +163,7 @@ class SystemMaintenanceService:
         active_log_cleanup_cfg, log_cleanup_cfg_error = cls._parse_config(
             lambda: SystemConfigService.parse_auto_log_cleanup(stored_config)
         )
-        job_states: Dict[str, SystemJobState] = {item.job_key: item for item in job_repo.list_all()}
+        job_states: Dict[str, SystemJobState] = {item.job_key: item for item in job_rows}
         backup_state = job_states.get(cls.JOB_AUTO_BACKUP)
         backup_due = active_backup_cfg is not None and cls._is_due(
             backup_state, now, active_backup_cfg.interval_minutes
@@ -283,20 +299,6 @@ class SystemMaintenanceService:
                 min_keep_logs=cls.MIN_KEEP_LOGS,
                 max_log_delete_per_run=cls.MAX_LOG_DELETE_PER_RUN,
                 job_key=cls.JOB_AUTO_LOG_CLEANUP,
-                logger=logger,
-                op_logger=op_logger,
-            )
-
-        # 4) 自动清理过期命令回执（独立于默认关闭的操作日志清理，保留 >= 7 天与最近 N 条保底）
-        if plan.receipt_cleanup_due:
-            run_auto_receipt_cleanup(
-                conn,
-                job_repo=job_repo,
-                now=plan.now,
-                keep_days=cls.RECEIPT_KEEP_DAYS,
-                min_keep_receipts=cls.MIN_KEEP_RECEIPTS,
-                max_receipt_delete_per_run=cls.MAX_RECEIPT_DELETE_PER_RUN,
-                job_key=cls.JOB_AUTO_RECEIPT_CLEANUP,
                 logger=logger,
                 op_logger=op_logger,
             )

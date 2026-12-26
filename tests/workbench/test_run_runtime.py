@@ -330,7 +330,7 @@ def test_queue_lookup_transient_sqlite_lock_retries_without_stopping_worker(owne
     assert runtime.ready is False and runtime.status["closed"] is True
 
 
-def test_idle_maintenance_rearms_when_deferred_by_queue_or_transient_lock(owned_case, monkeypatch):
+def test_idle_maintenance_rearms_when_deferred_by_queue_or_transient_lock(owned_case, monkeypatch, caplog):
     """自动维护因排产队列非空、维护窗被占用或短暂锁忙延后时保留/重设节流计时，不丢失通知也不炸停 worker。"""
     import time
     from contextlib import contextmanager
@@ -363,20 +363,60 @@ def test_idle_maintenance_rearms_when_deferred_by_queue_or_transient_lock(owned_
     runtime._run_idle_maintenance()
     assert runtime._maintenance_requested_at is not None and runtime._maintenance_requested_at > expired_at
 
-    # 手动维护抢占维护窗抛 MaintenanceWindowError 时同样通过 request_maintenance_check 重排节流计时。
+    # 宿主进入 draining 非 ready 态时直接跳过维护，零写库。
     case.app.config["BACKUP_DIR"] = str(case.path.parent)
     case.app.config["BACKUP_KEEP_DAYS"] = 7
-    expired_at = time.monotonic() - SystemMaintenanceService.CHECK_THROTTLE_SECONDS - 1
-    runtime._maintenance_requested_at = expired_at
     monkeypatch.setattr(runtime, "_next_queued_run", lambda: None)
+    runtime._maintenance_requested_at = time.monotonic() - SystemMaintenanceService.CHECK_THROTTLE_SECONDS - 1
+    monkeypatch.setattr(run_runtime, "restore_host", lambda _app: Mock(static_status=lambda: {"state": "draining"}))
+    runtime._run_idle_maintenance()
+    assert case.conn.execute("SELECT COUNT(*) FROM SystemJobState").fetchone()[0] == 0
 
     @contextmanager
     def busy_window():
         raise MaintenanceWindowError("busy", "数据库正在维护/恢复中，请稍后重试。")
         yield
 
-    fake_owner = Mock(automatic_maintenance=busy_window)
+    fake_owner = Mock(automatic_maintenance=busy_window, static_status=lambda: {"state": "ready"})
     monkeypatch.setattr(run_runtime, "restore_host", lambda _app: fake_owner)
+
+    # _next_queued_run 为空后，另一连接持排他锁阻塞 _plan 读库：验证 AppError 锁忙根因解包并重排节流计时。
+    expired_at = time.monotonic() - SystemMaintenanceService.CHECK_THROTTLE_SECONDS - 1
+    runtime._maintenance_requested_at = expired_at
+    with caplog.at_level("ERROR"), closing(open_test_connection(case.path)) as other, monkeypatch.context() as patch:
+        patch.setattr(run_runtime, "get_connection", _quick_busy_connection)
+        other.execute("BEGIN EXCLUSIVE")
+        runtime._run_idle_maintenance()
+    assert runtime._maintenance_requested_at is not None and runtime._maintenance_requested_at > expired_at
+    assert "Automatic maintenance failed" not in caplog.text
+
+    # 另一连接持 BEGIN IMMEDIATE 写锁时，auto_receipt_cleanup 短写事务锁忙：不写失败日志与作业状态，重排节流计时。
+    expired_at = time.monotonic() - SystemMaintenanceService.CHECK_THROTTLE_SECONDS - 1
+    runtime._maintenance_requested_at = expired_at
+    caplog.clear()
+    with caplog.at_level("ERROR"), closing(open_test_connection(case.path)) as other, monkeypatch.context() as patch:
+        patch.setattr(run_runtime, "get_connection", _quick_busy_connection)
+        other.execute("BEGIN IMMEDIATE")
+        runtime._run_idle_maintenance()
+    assert runtime._maintenance_requested_at is not None and runtime._maintenance_requested_at > expired_at
+    assert "自动清理命令回执失败" not in caplog.text
+    assert (
+        case.conn.execute(
+            "SELECT COUNT(*) FROM SystemJobState WHERE job_key=?",
+            (SystemMaintenanceService.JOB_AUTO_RECEIPT_CLEANUP,),
+        ).fetchone()[0]
+        == 0
+    )
+    assert (
+        case.conn.execute(
+            "SELECT COUNT(*) FROM OperationLogs WHERE error_code='auto_receipt_cleanup_failed'"
+        ).fetchone()[0]
+        == 0
+    )
+
+    # 手动维护抢占维护窗抛 MaintenanceWindowError 时同样通过 request_maintenance_check 重排节流计时。
+    expired_at = time.monotonic() - SystemMaintenanceService.CHECK_THROTTLE_SECONDS - 1
+    runtime._maintenance_requested_at = expired_at
 
     def run_using_window(_conn, **kwargs):
         with kwargs["admission_window"]():
@@ -633,12 +673,25 @@ def test_due_maintenance_waits_for_last_request_ticket_release_without_spinning(
             entered_untimed_wait.set()
         return orig_wait(timeout=timeout)
 
-    def fake_run_if_due(*_args, **_kwargs):
-        ran.set()
+    real_run_if_due = SystemMaintenanceService.run_if_due
+
+    def tracked_run_if_due(*args, **kwargs):
+        try:
+            real_run_if_due(*args, **kwargs)
+        finally:
+            ran.set()
+
+    def forbidden_automatic_maintenance():
+        raise AssertionError("default receipt cleanup must not enter automatic_maintenance")
+
+    fake_owner = Mock(
+        static_status=lambda: {"state": "ready"},
+        automatic_maintenance=forbidden_automatic_maintenance,
+    )
 
     monkeypatch.setattr(runtime._condition, "wait", tracked_wait)
-    monkeypatch.setattr(SystemMaintenanceService, "run_if_due", staticmethod(fake_run_if_due))
-    monkeypatch.setattr(run_runtime, "restore_host", lambda _app: object())
+    monkeypatch.setattr(SystemMaintenanceService, "run_if_due", staticmethod(tracked_run_if_due))
+    monkeypatch.setattr(run_runtime, "restore_host", lambda _app: fake_owner)
     ticket = gate.admit(case.app)
     assert ticket is not None
     try:
@@ -657,6 +710,14 @@ def test_due_maintenance_waits_for_last_request_ticket_release_without_spinning(
         assert len(wait_timeouts) == waits_while_held
         gate.release(ticket)
         assert ran.wait(5.0)
+        receipt_row = case.conn.execute(
+            "SELECT last_run_detail FROM SystemJobState WHERE job_key=?",
+            (SystemMaintenanceService.JOB_AUTO_RECEIPT_CLEANUP,),
+        ).fetchone()
+        assert receipt_row is not None and receipt_row[0] is not None
+        receipt_detail = json.loads(receipt_row[0])
+        assert receipt_detail["status"] == "skipped" and receipt_detail["deleted_count"] == 0
+        assert "error" not in receipt_detail
     finally:
         if not ticket.finished:
             gate.release(ticket)

@@ -3,6 +3,7 @@
 import sqlite3
 from typing import Any, Dict, Optional
 
+from core.infrastructure.database import is_sqlite_lock
 from core.infrastructure.transaction import TransactionManager
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_run_job import PROCESS_EXECUTOR_REF
@@ -15,11 +16,6 @@ class RunClaimBusy(RuntimeError):
     The caller retries only after a fresh connection reads the run still queued; any other unfinished state
     goes to reconciliation.
     """
-
-
-def is_sqlite_lock(exc: sqlite3.OperationalError) -> bool:
-    # Python 3.8 exposes no SQLite error code; SQLITE_BUSY / SQLITE_LOCKED carry exactly these messages.
-    return str(exc) in ("database is locked", "database table is locked")
 
 
 def claim_run(conn, run_ref, now) -> Optional[Dict[str, Any]]:

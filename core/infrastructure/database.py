@@ -20,6 +20,7 @@ from .schema_probe import user_table_count
 __all__ = [
     "get_connection",
     "ensure_schema_on_connection",
+    "is_sqlite_lock",
 ]
 
 
@@ -89,3 +90,8 @@ def ensure_schema_on_connection(
         # 失败尽最大努力回滚，避免半初始化状态
         _rollback_failed_schema_initialization(conn, init_exc, logger)
         raise
+
+
+def is_sqlite_lock(exc: sqlite3.OperationalError) -> bool:
+    # Python 3.8 exposes no SQLite error code; SQLITE_BUSY / SQLITE_LOCKED carry exactly these messages.
+    return str(exc) in ("database is locked", "database table is locked")

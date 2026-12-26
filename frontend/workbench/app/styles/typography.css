@@ -1,17 +1,14 @@
 @font-face {
-  font-family: "Microsoft YaHei";
-  src:
-    local("Microsoft YaHei"),
-    local("微软雅黑"),
-    url("../assets/MicrosoftYaHei-Regular.ttf") format("truetype");
+  font-family: "APS YaHei Fallback";
+  src: url("../assets/MicrosoftYaHei-Regular.ttf") format("truetype");
   font-weight: 400;
   font-style: normal;
   font-display: swap;
 }
 :root {
   --font-family:
-    "Segoe UI", "Microsoft YaHei", "Microsoft YaHei UI", system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC",
-    "Hiragino Sans GB", "Noto Sans CJK SC", "Noto Sans SC", Arial, sans-serif;
+    "Segoe UI", "Microsoft YaHei", "APS YaHei Fallback", "Microsoft YaHei UI", system-ui, -apple-system,
+    BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Noto Sans SC", Arial, sans-serif;
   --font-size-1: 12px;
   --font-size-2: 13px;
   --font-size-3: 14px;
