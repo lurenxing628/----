@@ -871,7 +871,6 @@ body.aps-workbench .master-overview table.mo-table :is(th, td).wb-col-actions {
   color: var(--ui-info-muted);
   overflow-wrap: anywhere;
 }
-.master-overview button:focus-visible,
 .master-overview input:focus-visible,
 .master-overview select:focus-visible,
 .master-overview .mo-detail:focus-visible {

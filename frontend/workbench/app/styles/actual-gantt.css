@@ -732,9 +732,6 @@ body.aps-workbench .fg-toolbar .fg-search {
 .fg-live .fg-chain-node[aria-current="step"] > svg {
   color: var(--ui-choice-icon);
 }
-.fg-live .fg-chain-node:focus-visible {
-  outline-offset: 1px;
-}
 @media print {
   body.aps-workbench .fg-live .wb-gantt-detail-layout {
     display: block;

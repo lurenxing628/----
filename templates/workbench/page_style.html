@@ -53,6 +53,7 @@ h3 { font-size:15px; margin:20px 0 10px; } h4 { font-size:14px; margin:16px 0 8p
   main:has(.manual-source) .actions {margin:0 0 0 auto;gap:8px}
   main:has(.manual-source) .actions a,main:has(.manual-source) > header a {display:inline-flex;align-items:center;min-height:32px;padding:4px 12px;color:var(--text);background:var(--surface);border:1px solid var(--line);border-radius:4px;text-decoration:none}
   main:has(.manual-source) .actions a:hover,main:has(.manual-source) > header a:hover {color:var(--accent);border-color:currentColor}
+  main:has(.manual-source) :is(.actions, header) a:focus-visible {outline:2px solid var(--accent);outline-offset:-2px}
   .manual-source {line-height:1.75;background:var(--surface);padding:12px 20px;border:1px solid var(--line);min-width:0}
   .manual-source > :first-child {margin-top:0}
   .manual-source h2,.manual-source h3 {font-weight:600;line-height:24px}

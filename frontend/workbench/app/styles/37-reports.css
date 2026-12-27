@@ -229,7 +229,6 @@ body.aps-workbench .rw-workbench .rw-warning {
   font-size: var(--font-size-1);
   color: var(--ui-info-muted);
 }
-.rw-workbench button:focus-visible,
 .rw-workbench input:focus-visible,
 .rw-workbench select:focus-visible,
 .rw-workbench summary:focus-visible,
@@ -346,7 +345,6 @@ body.aps-workbench .rw-workbench .rw-warning {
   font-size: var(--font-size-1);
   line-height: 1.65;
 }
-:where(.er-workbench) button:focus-visible,
 :where(.er-workbench) select:focus-visible,
 :where(.er-workbench) summary:focus-visible {
   outline: 2px solid var(--ui-info-text);

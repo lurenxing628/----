@@ -191,10 +191,6 @@
   border-radius: var(--wb-radius-control);
   background: var(--ui-card-bg);
 }
-.preflight-workspace .pf-segment input:focus-visible + span {
-  outline: 2px solid var(--ui-primary);
-  outline-offset: 2px;
-}
 .preflight-workspace .pf-segment input:disabled:not(:checked) + span {
   color: var(--ui-info-muted);
   background: var(--ui-surface-muted);
@@ -2310,10 +2306,6 @@ body.aps-workbench .rd-workspace .rd-recommendation :is(.rd-supports, .rd-recomm
   line-height: 18px;
   color: var(--ui-info-muted);
   overflow-wrap: anywhere;
-}
-.preflight-workspace .pf-material-choice:focus-within {
-  outline: 2px solid var(--ui-primary);
-  outline-offset: 2px;
 }
 .preflight-workspace .pf-material-rules:disabled .pf-material-choice:not(:has(input:checked)) {
   cursor: default;

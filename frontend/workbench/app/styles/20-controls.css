@@ -15,17 +15,7 @@ body.aps-workbench {
   --wb-control-focus: var(--ui-primary);
   --wb-control-edge-hover: var(--ui-info-muted);
 }
-body.aps-workbench
-  :is(
-    .plan-gantt,
-    .fg-live,
-    .rc-gantt,
-    .tt-gantt,
-    .dy-timeline,
-    .wb-gantt-detail-panel,
-    .wb-point,
-    .gantt-route-select
-  ) {
+body.aps-workbench :is(.plan-gantt, .fg-live, .rc-gantt, .tt-gantt, .dy-timeline, .wb-gantt-detail-panel, .wb-point) {
   --wb-control-focus: var(--ui-text);
 }
 body.aps-workbench :is(button, input, select, textarea, summary) {
@@ -53,8 +43,18 @@ body.aps-workbench :is(button, input, select, textarea, summary, [role="button"]
   outline-offset: 2px;
   box-shadow: none;
 }
-body.aps-workbench :is(.sm-work-row, .cal-cell, [role="tab"]):focus-visible {
+body.aps-workbench
+  :is(button, a.hdr-pill, a.wb-action, .nav-item, input[type="button"], input[type="submit"], input[type="reset"]):not(
+    :where(.plan-bar, .wb-point, .fg-mark, .tt-bar, .tt-baseline, .dy-analysis-bar, .field-timeline-bar)
+  ):focus-visible,
+body.aps-workbench .pf-segment input:focus-visible + span,
+body.aps-workbench
+  :is(.rm-upload, .pf-material-choice, .fchip, .iorow, [data-candidate-choice]):has(> input:focus-visible) {
+  outline: 2px solid var(--ui-choice-icon);
   outline-offset: -2px;
+}
+body.aps-workbench :is(.pf-material-choice, .fchip, .iorow, [data-candidate-choice]) > input:focus-visible {
+  outline: none;
 }
 body.aps-workbench
   :is(
@@ -187,6 +187,9 @@ body.aps-workbench button.modal-x {
   background: transparent;
   border-color: transparent;
   color: var(--ui-info-muted);
+}
+body.aps-workbench :is(button.wb-primary, button.btn.primary, button.hb-r-next):focus-visible {
+  outline-color: var(--wb-primary-button-focus);
 }
 body.aps-workbench :is(button.wb-primary, button.btn.primary, button.hb-r-next) {
   background: var(--wb-primary-button-bg);
@@ -658,10 +661,6 @@ body.aps-workbench .wb-number-step:hover:not(:disabled) {
 body.aps-workbench .wb-number-step:active:not(:disabled) {
   background: var(--ui-surface-muted);
   color: var(--ui-info-text);
-}
-body.aps-workbench .wb-number-step:focus-visible {
-  outline-width: 1px;
-  outline-offset: -1px;
 }
 body.aps-workbench .wb-number-step:disabled {
   background: var(--ui-surface-muted);
@@ -1156,13 +1155,6 @@ body.aps-workbench .wb-date-picker[data-picker-type="month"] .wb-picker-day {
   min-height: 40px;
   height: 40px;
   max-height: 40px;
-}
-body.aps-workbench :is(.wb-picker-day, .wb-picker-nav, .wb-popup-option):focus-visible {
-  outline-width: 1px;
-  outline-offset: -1px;
-}
-body.aps-workbench :is(.wb-picker-day, .wb-popup-option):focus-visible {
-  border-color: var(--wb-control-focus);
 }
 body.aps-workbench .wb-picker-actions {
   display: flex;

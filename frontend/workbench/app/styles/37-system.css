@@ -339,10 +339,6 @@
 .sm-work-row:active {
   background: var(--ui-info-bg);
 }
-.sm-workbench .sm-work-row:focus-visible {
-  outline: 2px solid var(--ui-info-text);
-  outline-offset: -2px;
-}
 .sm-work-icon {
   display: flex;
   align-items: center;
@@ -609,7 +605,6 @@ body.aps-workbench .sm-workbench .sm-search-input input[type="search"] {
   padding-top: 16px;
   border-top: 1px solid var(--ui-border);
 }
-.sm-workbench button:focus-visible,
 .sm-workbench input:focus-visible,
 .sm-workbench select:focus-visible,
 .sm-workbench summary:focus-visible,

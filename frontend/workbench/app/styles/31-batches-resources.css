@@ -1870,10 +1870,6 @@ body.aps-workbench .wb-filter-pop-foot {
   width: 100%;
   cursor: pointer;
 }
-.rm-actions .rm-upload:focus-within {
-  outline: 2px solid var(--ui-primary);
-  outline-offset: 2px;
-}
 .rm-actions .rm-upload[aria-disabled="true"] {
   cursor: default;
   background: var(--ui-surface-muted);

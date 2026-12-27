@@ -49,6 +49,7 @@
   --wb-scroll-shadow: var(--ui-scroll-shadow);
   --wb-tab-selected: var(--ui-primary);
   --wb-primary-button-bg: var(--ui-info-text);
+  --wb-primary-button-focus: #93c5fd;
   --wb-primary-button-text: var(--ui-card-bg);
   --wb-primary-button-hover-bg: var(--ui-info-text);
   --wb-scroll-shadow-right: -10px 0 12px -8px var(--wb-scroll-shadow);
@@ -63,6 +64,7 @@ html[data-theme="dark"] {
   --wb-secondary-copy: var(--ui-muted);
   --wb-tab-selected: var(--ui-primary-hover);
   --wb-primary-button-bg: var(--ui-primary-hover);
+  --wb-primary-button-focus: #1e40af;
   --wb-primary-button-text: var(--ui-bg);
   --wb-primary-button-hover-bg: var(--ui-primary-hover);
   --wb-modal-backdrop-dim: brightness(0.5);

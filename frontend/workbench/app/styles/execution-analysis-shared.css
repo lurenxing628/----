@@ -319,10 +319,8 @@ button.aw-bar-row:hover {
 .aw-bar-track [data-tone="danger"] {
   background: var(--ui-danger-text);
 }
-.aw-scope button:focus-visible,
 .aw-scope input:focus-visible,
 .aw-scope select:focus-visible,
-.aw-chart button:focus-visible,
 .aw-data summary:focus-visible {
   outline: 2px solid var(--ui-info-text);
   outline-offset: 2px;
