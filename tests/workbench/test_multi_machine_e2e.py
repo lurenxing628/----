@@ -23,12 +23,16 @@ from tests.workbench.wb_run_support import (
     candidate_adopt_preview,
     candidate_adopt_service,
     candidate_api,
+    candidate_connect,
     compute,
+    make_isolated_app,
+    mount_route_client,
 )
 from tests.workbench.wb_run_support import (
     job_case as job_case,
 )
 from tools.dynamic_site_e2e.invariants import plan_invariants
+from web.routes.workbench.dashboard import register_dashboard_routes
 
 DAY = datetime(2026, 9, 10)
 START = DAY.replace(hour=8)
@@ -136,6 +140,16 @@ def test_k2_parallel_schedule_adopt_report_and_invariants(job_case):
     assert verdict["segments"] == 2 and verdict["peak_operator_concurrency"] == 2
     with pytest.raises(RuntimeError, match="并发占用超出容量 1"):
         plan_invariants(tasks, operator_capacities={operator: 1})
+
+    client = mount_route_client(
+        make_isolated_app(__name__), "dashboard", register_dashboard_routes, lambda: candidate_connect(case.path)
+    )
+    response = client.get(
+        "/api/workbench/v1/dashboard/analysis", query_string={"section": "resource_days", "resource_ref": operator}
+    )
+    assert response.status_code == 200, response.get_json()
+    (day,) = response.get_json()["data"]["resources"][0]["days"]
+    assert (day["operation_count"], day["available_hours"], day["occupied_hours"], day["overlap_hours"]) == (2, 8, 8, 0)
 
     history = SchedulePlanQueryRepository(case.conn).get_history_row(1)
     resolution = SchedulePlanResolution(version=1, is_current_official=True, time_span=plan_time_span(history))

@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Tuple
 import openpyxl
 import pytest
 
+from core.services.workbench.dashboard import analysis
 from core.shared.local_datetime import datetime_to_us
 from core.shared.refs import new_ref
 from data.repositories.schedule_version_archive_repo import (
@@ -412,6 +413,7 @@ def test_actual_gantt_workspace_and_export_with_real_reports(env: Tuple[Any, Pat
 
 def test_utilization_frozen_segments_downtime_and_actual_gantt_in_use_isolation(
     env: Tuple[Any, Path, str, str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """B01+B02+actual_gantt：默认窗走 selected_window_days、冻结实占+计划余段同工序去重、停机与当前实际甘特排除已撤出批次。"""
     from tests.workbench.wb_catalog_support import publish_official_plan
@@ -538,6 +540,32 @@ def test_utilization_frozen_segments_downtime_and_actual_gantt_in_use_isolation(
         conn.commit()
         withdraw_batch(conn, "PB2")
         conn.commit()
+
+    # 逐日明细保留历史换机、换人的实占。PM2/PO2 的实占与计划同属一道任务，每页只读它一次。
+    scanned = []
+    prepare = analysis.prepare_resource_days_narrow
+
+    def track_tasks(tasks, **kwargs):
+        scanned.append([task.batch_id for task in tasks])
+        return prepare(tasks, **kwargs)
+
+    monkeypatch.setattr(analysis, "prepare_resource_days_narrow", track_tasks)
+    for key, outside, batches in (
+        (("machine", "PM1"), 0.5, ["PB1", "PB2"]),
+        (("operator", "PO1"), 0.5, ["PB1", "PB2"]),
+        (("machine", "PM2"), 0.0, ["PB1"]),
+        (("operator", "PO2"), 0.0, ["PB1"]),
+    ):
+        query = {"section": "resource_days", "resource_ref": res_refs[key], "size": 1}
+        for number, expected in enumerate((("2026-09-09", 1.0, outside), ("2026-09-10", 2.0, 0.0)), 1):
+            scanned.clear()
+            response = client.get(f"{API}/dashboard/analysis", query_string=dict(query, page=number))
+            assert response.status_code == 200, response.get_json()
+            body = response.get_json()
+            query["snapshot_ref"] = body["meta"]["snapshot_ref"]
+            (day,) = body["data"]["resources"][0]["days"]
+            assert (day["date"], day["occupied_hours"], day["outside_calendar_hours"]) == expected
+            assert scanned == [batches]
 
     # v3 成为当前正式版后，回看历史版 v2（p2）须完整包含 PB1 与 PB2（不误套当前版在用过滤）。
     ag_v2_hist = client.post(f"{API}/actual-gantt", json={"plan_ref": p2})

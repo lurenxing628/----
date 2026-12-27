@@ -17,7 +17,7 @@ def prepare_analysis_section_narrow(
     *,
     query,
 ) -> Optional[ResourceDaysNarrowPlan]:
-    """Prepare request-local narrow-read plan outside the read slot (single scan over ``chassis.tasks``)."""
+    """Prepare one resource's page from its indexed tasks outside the read slot."""
     if query.section != "resource_days":
         return None
     low, high = (query.number - 1) * query.size, query.number * query.size
@@ -27,7 +27,7 @@ def prepare_analysis_section_narrow(
     assert chassis.calendar_window is not None and chassis.item_plan_ref is not None
     win_start, win_end = chassis.calendar_window
     return prepare_resource_days_narrow(
-        chassis.tasks,
+        chassis.tasks_by_resource[resource["resource_ref"]],
         kind=resource["kind"],
         resource_ref=resource["resource_ref"],
         label=resource["label"],

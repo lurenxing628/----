@@ -70,6 +70,7 @@ class DashboardPlanChassis:
     tasks: Tuple[DashboardTask, ...]
     planned_tasks: Tuple[DashboardTask, ...]
     tasks_by_batch: Dict[str, Tuple[DashboardTask, ...]]
+    tasks_by_resource: Dict[str, Tuple[DashboardTask, ...]]
     delivery_items: List[Dict[str, Any]]
     official_delivery_by_batch_ref: Dict[str, Dict[str, Any]]
     analysis_batch_refs: Dict[str, str]
@@ -110,6 +111,34 @@ def capture_plan_chassis_facts(
     return DashboardFacts(conn, _CHASSIS_EPOCH, delivery_cache=delivery_cache).load()
 
 
+def _index_tasks(
+    tasks: Tuple[DashboardTask, ...], analysis_batch_refs: Mapping[str, str]
+) -> Tuple[Dict[str, Tuple[DashboardTask, ...]], Dict[str, Tuple[DashboardTask, ...]], Dict[str, int]]:
+    first_machine_task: Dict[str, int] = {}
+    batch_tasks: Dict[str, List[DashboardTask]] = defaultdict(list)
+    resource_tasks: Dict[str, List[DashboardTask]] = defaultdict(list)
+    for index, task in enumerate(tasks):
+        batch_tasks[task.batch_id].append(task)
+        if task.source != "internal":
+            continue
+        if task.machine_ref:
+            batch_ref = analysis_batch_refs[task.batch_id]
+            first_machine_task.setdefault(batch_ref, index)
+        # 有分段时已含计划余段。同一资源的多段实占只挂一次任务，逐日读取时再展开。
+        for assignment in task.occupied_segments or (task,):
+            for ref in (assignment.machine_ref, assignment.operator_ref):
+                if ref is None:
+                    continue
+                bucket = resource_tasks[ref]
+                if not bucket or bucket[-1] is not task:
+                    bucket.append(task)
+    return (
+        {batch_id: tuple(rows) for batch_id, rows in batch_tasks.items()},
+        {ref: tuple(rows) for ref, rows in resource_tasks.items()},
+        first_machine_task,
+    )
+
+
 def build_plan_chassis(facts: DashboardFacts, base_revisions: Dict[str, int]) -> DashboardPlanChassis:
     """Materialize delivery, pressure resources and downtime hits outside SQLite into a compact frozen chassis."""
     pending_batch_count = facts.pending_batch_count
@@ -123,6 +152,7 @@ def build_plan_chassis(facts: DashboardFacts, base_revisions: Dict[str, int]) ->
             tasks=(),
             planned_tasks=(),
             tasks_by_batch={},
+            tasks_by_resource={},
             delivery_items=[],
             official_delivery_by_batch_ref={},
             analysis_batch_refs={},
@@ -176,14 +206,7 @@ def build_plan_chassis(facts: DashboardFacts, base_revisions: Dict[str, int]) ->
     )
 
     analysis_batch_refs = facts.raw["analysis_batch_refs"]
-    first_machine_task: Dict[str, int] = {}
-    batch_tasks: Dict[str, List[DashboardTask]] = defaultdict(list)
-    for index, task in enumerate(compact_tasks):
-        batch_tasks[task.batch_id].append(task)
-        if task.source == "internal" and task.machine_ref:
-            batch_ref = analysis_batch_refs[task.batch_id]
-            first_machine_task.setdefault(batch_ref, index)
-    tasks_by_batch = {batch_id: tuple(rows) for batch_id, rows in batch_tasks.items()}
+    tasks_by_batch, tasks_by_resource, first_machine_task = _index_tasks(compact_tasks, analysis_batch_refs)
 
     machine_downtimes = facts.raw["MachineDowntimes"]
     downtime_recorded_at = {row["id"]: stored_time(row["created_at"]) for row in machine_downtimes}
@@ -196,6 +219,7 @@ def build_plan_chassis(facts: DashboardFacts, base_revisions: Dict[str, int]) ->
         tasks=compact_tasks,
         planned_tasks=compact_planned,
         tasks_by_batch=tasks_by_batch,
+        tasks_by_resource=tasks_by_resource,
         delivery_items=delivery_items,
         official_delivery_by_batch_ref={row["batch_ref"]: row for row in delivery_items},
         analysis_batch_refs=analysis_batch_refs,
