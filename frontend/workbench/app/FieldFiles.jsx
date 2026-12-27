@@ -188,11 +188,6 @@ function FieldFiles({ scope, snapshot, isHistoricalPlan, onRefreshSnapshot, comm
     });
   }
   const recheck = Boolean(preview || previewSession.error || command.phase === 'rejected' || sheet.error);
-  const previewButton = (
-    <Button icon={recheck ? 'refresh-cw' : 'search'} disabled={locked || !file} onClick={() => run('preview')}>
-      {recheck ? '重新预检' : '开始预检'}
-    </Button>
-  );
   const expiredReason = expired ? '预检结果已过期，请重新预检。' : '';
   const commandStatus = command.busy ? '正在导入报工…' : command.unconfirmed ? '上次导入结果待核对' : '';
   const previewState = !preview
@@ -236,7 +231,16 @@ function FieldFiles({ scope, snapshot, isHistoricalPlan, onRefreshSnapshot, comm
             <Button onClick={close} disabled={closeLocked}>
               {done ? '关闭' : '取消'}
             </Button>
-            {!preview && !done && previewButton}
+            {!done && (
+              <Button
+                icon={recheck ? 'refresh-cw' : 'list-checks'}
+                busy={previewSession.loading}
+                disabled={locked || !file}
+                onClick={() => run('preview')}
+              >
+                {recheck ? '重新预检' : '开始预检'}
+              </Button>
+            )}
             {!done && !replayExpired && (
               <CommandAction pending={command.unconfirmed} busy={command.busy} locked={locked} onReplay={replayImport}>
                 {preview && (
@@ -244,7 +248,9 @@ function FieldFiles({ scope, snapshot, isHistoricalPlan, onRefreshSnapshot, comm
                     transfer="import"
                     className="btn primary"
                     disabled={!confirmable}
+                    busy={command.busy}
                     reason={previewState.reason}
+                    reasonDisplay="tooltip"
                     onClick={confirm}
                   >
                     确认导入
@@ -263,42 +269,44 @@ function FieldFiles({ scope, snapshot, isHistoricalPlan, onRefreshSnapshot, comm
             <div>
               <div className="tmpl-t">分次报工模板（.xlsx）</div>
               <div className="tmpl-s">
-                列出待补已有报工并按每道未完工工序预留新报工行；末尾附只读计划设备/人员参考列，空白新行实际资源列留空
+                模板列出待补报工，并为每道未完工工序预留新行。末尾的计划设备和人员列只读，新行的实际资源列留空。
+              </div>
+              <div className="field-progress-actions">
+                <label className="wb-pager-size">
+                  <span>每道未完工工序预留新行数</span>
+                  <select
+                    aria-label="每道未完工工序预留新行数"
+                    value={newRowsPerOperation}
+                    disabled={locked || isHistoricalPlan}
+                    onChange={(event) => setNewRowsPerOperation(Number(event.target.value))}
+                  >
+                    {NEW_ROW_OPTIONS.map((count) => (
+                      <option key={count} value={count}>
+                        {count} 行
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <Button
+                  transfer="template"
+                  disabled={locked}
+                  reason={isHistoricalPlan ? HISTORICAL_TEMPLATE_REASON : ''}
+                  onClick={() => run('template')}
+                >
+                  下载模板
+                </Button>
+              </div>
+              <div className="tmpl-s">
+                保留预填的任务编号、工序范围、单件编号和工序永久编号。每行使用各自的预配报工单号，不能清除或复制。
+                导入按工序永久编号记到当前正式计划，不受页面筛选影响。
               </div>
             </div>
-            <Button className="mini" transfer="export" disabled={locked} onClick={() => run('export')}>
+          </div>
+          <div className="field-file-export">
+            <span>按当前筛选范围导出报工记录</span>
+            <Button transfer="export" disabled={locked} onClick={() => run('export')}>
               导出当前范围
             </Button>
-          </div>
-          <div className="field-progress-actions">
-            <label className="wb-pager-size">
-              <span>每道未完工工序预留新行数</span>
-              <select
-                aria-label="每道未完工工序预留新行数"
-                value={newRowsPerOperation}
-                disabled={locked || isHistoricalPlan}
-                onChange={(event) => setNewRowsPerOperation(Number(event.target.value))}
-              >
-                {NEW_ROW_OPTIONS.map((count) => (
-                  <option key={count} value={count}>
-                    {count} 行
-                  </option>
-                ))}
-              </select>
-            </label>
-            <Button
-              className="mini"
-              transfer="template"
-              disabled={locked}
-              reason={isHistoricalPlan ? HISTORICAL_TEMPLATE_REASON : ''}
-              onClick={() => run('template')}
-            >
-              下载模板
-            </Button>
-          </div>
-          <div className="field-note">
-            XLSX ·
-            任务编号、工序范围、单件编号、工序永久编号已预填，不可修改；待导入行的报工单号必须原样保留、不可清除或复制，同一工序多行请使用各自独立的预配单号；导入按工序永久编号记到当前正式计划，不受页面筛选影响
           </div>
           {!done && (
             <ImportFilePicker
@@ -312,7 +320,7 @@ function FieldFiles({ scope, snapshot, isHistoricalPlan, onRefreshSnapshot, comm
               onFiles={chooseFile}
             />
           )}
-          {activeBusy && <p role="status">正在核对文件和现场记录…</p>}
+          {activeBusy && <p role="status">{transfer.busy ? '正在准备下载文件…' : '正在核对文件和现场记录…'}</p>}
           {/* 整批不能导入时不显示只对将要写入才有意义的“变更、重复”核对计数。 */}
           {preview && (
             <>
@@ -378,12 +386,12 @@ function FieldFiles({ scope, snapshot, isHistoricalPlan, onRefreshSnapshot, comm
                   busy={sheet.busy}
                   disabled={locked || expired}
                   reason={expiredReason}
+                  reasonDisplay="tooltip"
                   onClick={downloadErrors}
                 >
                   下载问题清单
                 </Button>
               )}
-              {!done && previewButton}
             </>
           )}
           {done && <SavedResult settlement={settlement} subject="现场记录" />}

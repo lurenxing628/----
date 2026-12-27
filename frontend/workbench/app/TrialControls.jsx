@@ -344,8 +344,13 @@ function Overlaps({ rows, onSelect, arrangements }) {
     />
   );
 }
-// 一个「导出」按钮打开弹窗，弹窗里列出全部可下载格式；和计划、候选、现场实际甘特的导出走法一致。
-// data 只收当前读取结果：刷新挂起或失败时是 null，导出按钮和已打开弹窗里的下载按钮都不可点，读到新结果后导出新内容。
+const downloads = [
+  [TrialExport.csv, '方案对比', '逐批次对比交付情况。', 'CSV'],
+  [TrialExport.preparation, '准备需求', '逐工序列出原需求、执行目标及准备和加工标准工时。', 'CSV'],
+  [TrialExport.changeovers, '工种切换', '汇总工种切换情况，列出前后工序事件。', 'CSV'],
+  [TrialExport.raw, '原始数据', '包含任务、资源、班表、报工和调整记录。', 'JSON'],
+];
+
 function Download({ data }) {
   const [error, setError] = React.useState(null),
     [open, setOpen] = React.useState(false),
@@ -354,9 +359,9 @@ function Download({ data }) {
     feedbackRef = React.useRef(null);
   useFormErrorReveal({ error, scopeRef: bodyRef, feedbackRef, active: open });
   const waiting = data ? '' : '试调内容还没有重新读到，读到后才能导出。';
-  function save(section) {
+  function save(generate) {
     try {
-      const output = TrialExport[section](data);
+      const output = generate(data);
       APSWorkbenchTransport.saveBlob(output.filename, new Blob([output.text], { type: output.mime }));
       setError(null);
       setNotice(WorkbenchTerms.download_started(output.filename));
@@ -389,31 +394,28 @@ function Download({ data }) {
       {open && (
         <Modal
           title="导出试调方案"
-          icon="download"
+          icon="file-output"
           onClose={() => setOpen(false)}
-          footer={
-            <>
-              <Button onClick={() => setOpen(false)}>取消</Button>
-              <Button transfer="export" className="btn primary" disabled={!data} onClick={() => save('csv')}>
-                下载 CSV（方案对比）
-              </Button>
-              <Button transfer="export" disabled={!data} onClick={() => save('preparation')}>
-                下载 CSV（准备需求）
-              </Button>
-              <Button transfer="export" disabled={!data} onClick={() => save('changeovers')}>
-                下载 CSV（工种切换）
-              </Button>
-              <Button transfer="export" disabled={!data} onClick={() => save('raw')}>
-                下载 JSON（原始数据）
-              </Button>
-            </>
-          }
+          footer={<Button onClick={() => setOpen(false)}>关闭</Button>}
         >
           <div ref={bodyRef} className="modal-b trial-modal-body">
             <p>导出当前读取的完整试调方案。空白表示该项无数据；提前量为负数表示延后。</p>
-            <p>方案对比 CSV：逐批次的交付对比，无数据时留空。</p>
-            <p>准备需求 CSV：逐工序原需求与执行目标、准备和加工标准工时。工种切换 CSV：完整汇总与前后工序事件。</p>
-            <p>原始数据 JSON：包含任务、资源、班表、报工和调整记录。</p>
+            {downloads.map(([generate, label, description, format]) => (
+              <div className="tt-download" key={label}>
+                <div>
+                  <strong>{label}</strong>
+                  <div className="tt-muted">{description}</div>
+                </div>
+                <Button
+                  transfer="export"
+                  aria-label={'下载 ' + format + '（' + label + '）'}
+                  disabled={!data}
+                  onClick={() => save(generate)}
+                >
+                  下载 {format}
+                </Button>
+              </div>
+            ))}
             {waiting && (
               <p role="status" className="tt-muted">
                 {waiting}

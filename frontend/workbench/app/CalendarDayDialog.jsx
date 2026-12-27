@@ -142,8 +142,9 @@ function CalendarDayDialog({ day, basis, command, onClose, settlement }) {
                 type="submit"
                 form={formId}
                 className="btn primary"
-                icon={clearing ? 'minus' : 'check'}
-                busy={disabled}
+                icon={clearing ? 'minus' : 'save'}
+                busy={command.busy}
+                disabled={disabled}
                 reason={reason}
                 reasonDisplay={command.stale || rejected ? 'tooltip' : 'inline'}
               >

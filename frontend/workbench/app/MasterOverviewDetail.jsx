@@ -45,7 +45,6 @@ function MasterOverviewDetail({
                 · 已填 {entity.filled_fields} / {entity.checked_fields} 个检查项
               </p>
               <Button
-                className="btn mo-icon"
                 icon="arrow-right"
                 aria-label="前往维护当前资料"
                 reason={entity.target.unavailable_reason}
@@ -103,7 +102,7 @@ function MasterOverviewDetail({
                           <p className="mo-muted">{item.relation}</p>
                           <button
                             type="button"
-                            className="mo-link"
+                            className="lnk"
                             onClick={() =>
                               item.domain === 'batch'
                                 ? onMaintain(item.target)
@@ -121,9 +120,8 @@ function MasterOverviewDetail({
                           <strong>{item.title}</strong>
                           <p>{item.evidence}</p>
                           <Button
-                            className="mo-link"
+                            className="lnk"
                             icon="arrow-right"
-                            reasonDisplay="inline"
                             reason={item.target.unavailable_reason}
                             onClick={() => onMaintain(item.target)}
                           >

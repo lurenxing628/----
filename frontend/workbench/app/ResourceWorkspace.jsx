@@ -3,7 +3,7 @@ import C from './resource-contract.js';
 import APSResourceAPI, { useCounts } from './resource-api.js';
 import S from './shared/session/command-session.js';
 import { useQuery } from './shared/session/query.js';
-import { Button, Icon, ErrorBox, Issues } from './ResourceControls.jsx';
+import { Button, Search, ErrorBox, Issues } from './ResourceControls.jsx';
 import Forms from './ResourceForms.jsx';
 import Tables from './ResourceTables.jsx';
 import ResourceTableFilterModel from './ResourceTableFilterModel.js';
@@ -209,20 +209,14 @@ function Toolbar({
         onFilter({ query: search });
       }}
     >
-      <label className="search">
-        <span className="ic">
-          <Icon name="search" />
-        </span>
-        <input
-          type="search"
-          aria-label="搜索编号或名称"
-          placeholder={'搜索' + config.label + '编号、名称…'}
-          value={search}
-          disabled={disabled}
-          onChange={(event) => setSearch(event.target.value)}
-        />
-      </label>
-      <Button type="submit" icon="search" disabled={disabled} aria-busy={loading}>
+      <Search
+        aria-label="搜索编号或名称"
+        placeholder={'搜索' + config.label + '编号、名称…'}
+        value={search}
+        disabled={disabled}
+        onChange={(event) => setSearch(event.target.value)}
+      />
+      <Button type="submit" icon="search" disabled={disabled}>
         搜索
       </Button>
       {C.statuses[config.kind] && (
@@ -243,13 +237,12 @@ function Toolbar({
           </select>
         </label>
       )}
-      <Button icon="refresh-cw" aria-label="刷新列表" onClick={onRefresh} disabled={disabled} busy={loading} />
+      <Button icon="refresh-cw" aria-label="刷新列表" onClick={onRefresh} disabled={disabled || loading} />
       {selected.length > 0 && (
         <Button icon="x" aria-label="清除所有选择" onClick={onClearSelection} disabled={disabled}>
           清除选择
         </Button>
       )}
-      <span className="tb-spacer" />
       <div className="wb-actions">
         {catalogs.map((item) => (
           <Button
@@ -284,9 +277,10 @@ function Toolbar({
         ))}
         <Button
           icon="plus"
-          className="btn primary wb-action wb-primary"
-          reason={createReason}
-          disabled={disabled}
+          className="btn primary"
+          reason={!loading && createReason}
+          reasonDisplay="tooltip"
+          disabled={disabled || loading}
           onClick={onCreate}
         >
           新增{config.label}
@@ -601,6 +595,7 @@ function ResourceWorkspace({
             {node !== 'calendar' && (
               <div className="chead wb-page-heading">
                 <h2>{config.label}</h2>
+                {list.loading && shown && shown.entities.length > 0 && <span role="status">正在读取列表…</span>}
               </div>
             )}
             <ErrorBox error={externalError} />

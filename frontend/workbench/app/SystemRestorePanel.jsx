@@ -1,10 +1,9 @@
-import { useFormErrorReveal } from './ResourceControls.jsx';
+import { Button, useFormErrorReveal } from './ResourceControls.jsx';
 import SystemMaintenanceAPI from './SystemMaintenanceAPI.js';
-import C from './SystemMaintenanceControls.jsx';
 import R from './SystemRestoreStatus.js';
 import React, { createPortal } from './shared/runtime/react.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
-import { WorkbenchReference } from './WorkbenchReferences.jsx';
+import { WorkbenchError, WorkbenchReference } from './WorkbenchReferences.jsx';
 import WorkbenchTerms from './WorkbenchTerms.js';
 
 function pickActiveRecord(candidates, hostJob) {
@@ -168,21 +167,21 @@ function SystemRestorePanel({ command, theme, onSetTheme }) {
             {description.state}
           </h2>
           <p className="sm-notice">{description.guidance}</p>
-          <C.ErrorBox ref={problemRef} error={problem} />
+          <WorkbenchError ref={problemRef} error={problem} />
           {activeError && (
             <div ref={activeErrorRef} className="sm-notice sm-tone-warning" role="alert" data-restore-active-error>
               <p>
                 所查历史维护记录已读取，但当前活动维护单{hostJob ? '（' + hostJob + '）' : ''}
                 读取失败；当前系统维护结果仍待确认，请点「重新查询状态」继续核对。
               </p>
-              <C.ErrorBox error={activeError} />
+              <WorkbenchError error={activeError} />
             </div>
           )}
           {waiting && <p role="status">正在查询维护状态…</p>}
           {notice && <p role="status">{notice}</p>}
           {downloadError && (
             <div ref={downloadErrorRef} data-restore-download-error>
-              <C.ErrorBox error={downloadError} fallback="维护诊断导出失败，请重试。" />
+              <WorkbenchError error={downloadError} fallback="维护诊断导出失败，请重试。" />
             </div>
           )}
           {op && <p>{op.message}</p>}
@@ -215,9 +214,9 @@ function SystemRestorePanel({ command, theme, onSetTheme }) {
             </>
           )}
           <div className="sm-actions">
-            <C.Button
+            <Button
               icon="refresh-cw"
-              busy={waiting}
+              disabled={waiting}
               onClick={() => {
                 setQueried(false);
                 setQueriedReference('');
@@ -231,8 +230,8 @@ function SystemRestorePanel({ command, theme, onSetTheme }) {
               }}
             >
               重新查询状态
-            </C.Button>
-            <C.Button
+            </Button>
+            <Button
               transfer="export"
               onClick={() => {
                 try {
@@ -253,7 +252,7 @@ function SystemRestorePanel({ command, theme, onSetTheme }) {
               }}
             >
               导出维护诊断
-            </C.Button>
+            </Button>
             <a href="/workbench?view=dashboard">重新检查启动状态</a>
           </div>
         </section>
@@ -272,9 +271,9 @@ function SystemRestorePanel({ command, theme, onSetTheme }) {
                   onChange={(event) => setReference(event.target.value)}
                 />
               </label>
-              <C.Button icon="search" type="submit" busy={waiting}>
+              <Button icon="search" type="submit" disabled={waiting}>
                 查询维护结果
-              </C.Button>
+              </Button>
             </div>
           </form>
         </section>

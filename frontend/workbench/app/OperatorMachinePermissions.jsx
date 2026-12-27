@@ -332,28 +332,16 @@ function OperatorMachinePermissions({ basis, command, onClose, settlement, Feedb
             </Button>
             {!done && (
               <CommandAction pending={command.unconfirmed} busy={command.busy} locked={disabled} onReplay={replay}>
-                {preview && !lifecycle.inactive ? (
-                  <Button
-                    icon="check"
-                    className="btn primary"
-                    reason={reason}
-                    busy={disabled}
-                    onClick={confirmPermissions}
-                  >
-                    确认保存设备关联
-                  </Button>
-                ) : (
-                  <Button
-                    icon="check"
-                    className="btn primary"
-                    reason={reason}
-                    busy={disabled}
-                    disabled={lifecycle.inactive}
-                    onClick={inspect}
-                  >
-                    预检变更
-                  </Button>
-                )}
+                <Button
+                  icon={preview ? 'save' : 'list-checks'}
+                  className="btn primary"
+                  reason={busy ? undefined : reason}
+                  busy={preview ? command.busy : previewSession.loading}
+                  disabled={disabled || lifecycle.inactive}
+                  onClick={preview ? confirmPermissions : inspect}
+                >
+                  {preview ? '确认保存设备关联' : '预检变更'}
+                </Button>
               </CommandAction>
             )}
           </>
@@ -479,7 +467,7 @@ function OperatorMachinePermissions({ basis, command, onClose, settlement, Feedb
             <Feedback command={command} settlement={settlement} />
           </div>
           {!done && (basis.loadFailed || shownError || command.error || stale) && (
-            <Button icon="refresh-cw" disabled={disabled || lifecycle.retired} onClick={reload}>
+            <Button icon="refresh-cw" busy={reread.loading} disabled={disabled || lifecycle.retired} onClick={reload}>
               {WorkbenchTerms.refresh_latest}
             </Button>
           )}
@@ -784,28 +772,16 @@ function MachineOperatorPermissions({ entity, command, onClose, settlement, Feed
             </Button>
             {!done && (
               <CommandAction pending={command.unconfirmed} busy={command.busy} locked={disabled} onReplay={replay}>
-                {preview && !lifecycle.inactive ? (
-                  <Button
-                    icon="check"
-                    className="btn primary"
-                    reason={reason}
-                    busy={disabled}
-                    onClick={confirmPermissions}
-                  >
-                    确认保存人员关联
-                  </Button>
-                ) : (
-                  <Button
-                    icon="check"
-                    className="btn primary"
-                    reason={reason}
-                    busy={disabled}
-                    disabled={lifecycle.inactive}
-                    onClick={inspect}
-                  >
-                    预检变更
-                  </Button>
-                )}
+                <Button
+                  icon={preview ? 'save' : 'list-checks'}
+                  className="btn primary"
+                  reason={busy ? undefined : reason}
+                  busy={preview ? command.busy : previewSession.loading}
+                  disabled={disabled || lifecycle.inactive}
+                  onClick={preview ? confirmPermissions : inspect}
+                >
+                  {preview ? '确认保存人员关联' : '预检变更'}
+                </Button>
               </CommandAction>
             )}
           </>
@@ -882,7 +858,7 @@ function MachineOperatorPermissions({ entity, command, onClose, settlement, Feed
             <Feedback command={command} settlement={settlement} />
           </div>
           {!done && (basis.loadFailed || shownError || command.error || stale) && (
-            <Button icon="refresh-cw" disabled={disabled || lifecycle.retired} onClick={reload}>
+            <Button icon="refresh-cw" busy={reread.loading} disabled={disabled || lifecycle.retired} onClick={reload}>
               {WorkbenchTerms.refresh_latest}
             </Button>
           )}

@@ -286,7 +286,7 @@ function Handling({ basis, scope, command, onClose, settlement }) {
       onClose={close}
       footer={
         <>
-          <Button reasonDisplay="inline" onClick={() => close()} disabled={closeLocked}>
+          <Button onClick={() => close()} disabled={closeLocked}>
             关闭
           </Button>
           {!saved && (
@@ -300,8 +300,8 @@ function Handling({ basis, scope, command, onClose, settlement }) {
                 reasonDisplay={activeError && activeError.message === disabledReason ? 'tooltip' : 'inline'}
                 icon="check"
                 className="btn primary"
-                busy={locked}
-                disabled={lifecycle.inactive || basis.loadFailed}
+                busy={command.busy}
+                disabled={locked || lifecycle.inactive || basis.loadFailed}
                 reason={disabledReason}
                 onClick={submit}
               >

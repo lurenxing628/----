@@ -289,6 +289,7 @@ function ProcessOpTypeMatchDialog({ request, command, onClose, onCommitted }) {
               >
                 {data && (
                   <Button
+                    busy={command.busy}
                     icon="check"
                     className="btn primary"
                     disabled={locked || preview.loading}

@@ -273,6 +273,8 @@ function MachineDowntimePanel({ entity, onClose, onCommitted }) {
               }}
             >
               <Button
+                busy={command.busy}
+                icon="check"
                 form={form}
                 type="submit"
                 className="btn primary"

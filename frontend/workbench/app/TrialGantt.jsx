@@ -3,7 +3,7 @@ import GanttPresentation from './GanttPresentation.js';
 import GanttPresentationUI from './GanttPresentationUI.jsx';
 import GanttViewport from './GanttViewport.js';
 import PointGantt from './PointGantt.jsx';
-import { TimelineZoom } from './ResourceControls.jsx';
+import { Search, TimelineZoom } from './ResourceControls.jsx';
 import SegmentLaneModel from './SegmentLaneModel.js';
 import { SEARCH_MAX_LENGTH } from './shared/contract/kit.js';
 import React from './shared/runtime/react.js';
@@ -89,6 +89,7 @@ function Gantt({
   focusRequest = null,
   onConsumeFocus,
   detailsOpen,
+  detailsToggle,
   onToggleDetails,
   expanded = false,
   onToggleExpanded,
@@ -838,18 +839,17 @@ function Gantt({
             原显示范围
           </label>
         )}
-        <input
+        <Search
           ref={searchInput}
-          type="search"
           aria-label="搜索试调工序"
-          placeholder="批次 / 工序 / 资源 / 外协供应商"
+          placeholder="批次、工序、资源或外协供应商"
           maxLength={SEARCH_MAX_LENGTH}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
         <TimelineZoom zoom={zoom} max={ZOOM_MAX} scope="试调" onZoom={changeZoom} onFit={fitZoom} />
         <U.Button
-          icon="search"
+          icon="locate"
           aria-label="定位选中工序"
           title="定位选中工序 (L)"
           disabled={!selected}
@@ -867,18 +867,19 @@ function Gantt({
           {expanded ? '收起' : '展开'}
         </U.Button>
         <U.Button
+          ref={detailsToggle}
           icon={detailsOpen ? 'panel-right-close' : 'panel-right-open'}
           aria-expanded={detailsOpen}
-          aria-controls="trial-gantt-detail"
+          aria-controls={detailsOpen ? 'trial-gantt-detail' : undefined}
           onClick={onToggleDetails}
         >
-          {detailsOpen ? '收起详情' : '详情'}
+          详情
         </U.Button>
       </div>
       {hiddenSelectedTask && (
         <div className="tt-notice" role="status">
           <span>选中工序在当前筛选范围外。</span>
-          <U.Button icon="eye" onClick={() => locateTask(selected, selectedSide)}>
+          <U.Button icon="locate" onClick={() => locateTask(selected, selectedSide)}>
             显示并定位选中工序
           </U.Button>
         </div>
@@ -912,7 +913,8 @@ function Gantt({
                       {item.label} · {item.count} 道工序
                     </span>
                     <U.Button
-                      icon="chevron-down"
+                      icon="chevron-right"
+                      aria-expanded={false}
                       className="btn mini"
                       onClick={() => setCollapsed((prev) => ({ ...prev, [item.group]: false }))}
                     >
@@ -936,7 +938,8 @@ function Gantt({
                       <span>{r.groupLabel}</span>
                       {r.collapsibleGroup && (
                         <U.Button
-                          icon="chevron-up"
+                          icon="chevron-down"
+                          aria-expanded={true}
                           className="btn mini"
                           onClick={() => setCollapsed((prev) => ({ ...prev, [r.group]: true }))}
                         >
@@ -1024,6 +1027,10 @@ function Gantt({
           <span>
             <i className="locked" />
             已锁定
+          </span>
+          <span>
+            <i className="wb-gantt-point-swatch" aria-hidden="true" />
+            零工时工序
           </span>
         </div>
         <span className="tt-muted">

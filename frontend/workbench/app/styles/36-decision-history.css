@@ -17,11 +17,6 @@
 .dh-topic-tabs {
   margin-bottom: var(--space-3);
 }
-body.aps-workbench .run-history-workspace .dh-topic-tabs button.btn[role="tab"][aria-selected="true"] {
-  background: var(--ui-info-bg);
-  color: var(--wb-tab-selected);
-  border-color: var(--wb-tab-selected);
-}
 .dh-filters {
   display: grid;
   grid-template-columns: 1.05fr 1.2fr 1.2fr 1fr auto;
@@ -620,7 +615,7 @@ body.aps-workbench .run-history-workspace .dh-topic-tabs button.btn[role="tab"][
     min-width: 0;
     flex-wrap: wrap;
   }
-  .dh-topic-tabs > .wb-button-host {
+  .dh-topic-tabs > button {
     flex: 0 0 auto;
   }
   .dh-topic-tabs button {

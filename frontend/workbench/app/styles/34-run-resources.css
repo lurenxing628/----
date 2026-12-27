@@ -140,9 +140,6 @@
   gap: var(--space-1);
   font-size: var(--font-size-1);
 }
-.rd-workspace .rres-heatmap-table {
-  table-layout: fixed;
-}
 .rd-workspace .rres-heatmap-table td {
   vertical-align: middle;
 }
@@ -328,24 +325,25 @@ body.aps-workbench .rd-workspace .rres-heatmap-frame {
   max-height: 60vh;
 }
 .rd-workspace .rres-heatmap-table {
-  --wb-table-min: calc(150px + var(--rres-day-columns) * 90px + 130px);
+  table-layout: fixed;
+  --rres-name-width: 240px;
+  --wb-table-min: calc(var(--rres-name-width) + var(--rres-day-columns) * 90px + 128px);
   --wb-table-cell-py: 6px;
 }
 .rd-workspace .rres-heatmap-table th.wb-col-key {
-  width: 150px;
+  width: var(--rres-name-width);
+  vertical-align: middle;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
-.rd-workspace .rres-heatmap-table th:not(.wb-col-key) {
-  width: auto;
+body.aps-workbench .rres-heatmap-table button[data-resource-entry] {
+  justify-content: flex-start;
+  text-align: left;
 }
 body.aps-workbench .rd-workspace .rres-heatmap-table .rres-total-column,
 body.aps-workbench .rd-workspace .rres-heatmap-table .rres-resource-total {
   width: 128px;
   white-space: normal;
-}
-.rd-workspace .rres-heatmap-table th.wb-col-key {
-  vertical-align: middle;
-  white-space: normal;
-  overflow-wrap: anywhere;
 }
 .rd-workspace .rres-heatmap-table th small {
   display: block;

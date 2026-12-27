@@ -37,8 +37,7 @@
   padding: 0;
 }
 .preflight-workspace .pf-scope,
-.preflight-workspace .pf-review,
-.preflight-workspace > .run-job-panel {
+.preflight-workspace .pf-review {
   background: var(--ui-card-bg);
   border-top: 1px solid var(--wb-rule);
 }
@@ -113,15 +112,8 @@
   margin: 0;
   padding: var(--space-2) 0;
 }
-.preflight-workspace .pf-body > section + section {
-  display: flex;
-  flex-direction: column;
-}
-.preflight-workspace .pf-check > .wb-button-host > button {
-  min-width: 76px;
-}
-.preflight-workspace .pf-body .pf-footer {
-  margin-top: auto;
+.preflight-workspace .pf-heading h3 {
+  margin: 0;
 }
 .preflight-workspace .pf-body p[role="status"] {
   margin: var(--space-1) 0;
@@ -163,11 +155,6 @@
   font-size: var(--font-size-1);
   line-height: 1.6;
   color: var(--ui-info-muted);
-}
-.preflight-workspace .pf-check > span {
-  justify-self: end;
-  max-width: 110px;
-  white-space: normal;
 }
 .preflight-workspace .pf-segment {
   display: grid;
@@ -357,28 +344,8 @@
 :is(.preflight-workspace, .run-job-panel) .pf-reason-item + .pf-reason-item {
   margin-top: var(--space-1);
 }
-:is(.preflight-workspace, .run-job-panel) .pf-reason-item .wb-button-host {
+:is(.preflight-workspace, .run-job-panel) .pf-reason-item button {
   margin-left: var(--space-2);
-}
-.preflight-workspace .pf-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-3);
-  padding: var(--space-3) 0 0;
-  border-top: 1px solid var(--ui-border);
-  flex-wrap: wrap;
-}
-.preflight-workspace .pf-footer .pf-tools {
-  padding: 0;
-  margin-left: auto;
-}
-.preflight-workspace > .plana.run-job-panel {
-  padding: var(--space-3) 0;
-}
-.preflight-workspace > .run-job-panel > .rj-heading,
-.preflight-workspace > .run-job-panel > .rj-heading > .rj-tools {
-  padding: 0;
 }
 .preflight-workspace button {
   max-width: 100%;
@@ -842,8 +809,7 @@
   border-bottom: 1px solid var(--ui-border);
   padding: 6px 0;
 }
-.run-candidate-workspace .rc-heading,
-.run-candidate-workspace .rc-tools {
+.run-candidate-workspace :is(.rc-heading, .rc-tools, .rc-nav, .rc-actions) {
   display: flex;
   align-items: center;
   gap: var(--space-2);
@@ -1003,8 +969,11 @@
 }
 .run-candidate-workspace .rc-tabs {
   display: flex;
-  gap: 3px;
+  gap: var(--space-2);
   flex-wrap: wrap;
+}
+.run-candidate-workspace .rc-tabs[role="tablist"] {
+  margin: var(--space-2) 0;
 }
 .run-candidate-workspace .rc-empty {
   padding: var(--space-5) 0;
@@ -1084,7 +1053,7 @@
   min-width: 0;
 }
 .rc-gantt .rc-scroll {
-  max-height: max(240px, calc(100vh - 448px));
+  max-height: var(--wb-gantt-board-max-height);
   min-height: 120px;
   overflow: auto;
   position: relative;
@@ -1103,8 +1072,10 @@
   position: sticky;
   left: 0;
   width: 156px;
-  height: 55px;
-  padding: 7px var(--space-2);
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding-inline: var(--space-2);
   background: var(--ui-surface-muted);
   border-right: 1px solid var(--ui-border);
   z-index: var(--wb-z-gantt-frozen);
@@ -1113,41 +1084,32 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.rc-gantt :is([data-gantt-row-kind="original"], .rc-lane-collapsed) .rc-lane-label {
+  flex-direction: row;
+  justify-content: flex-start;
+  align-items: center;
+}
+.rc-gantt .rc-lane-label > .rc-lane-kind {
+  flex: none;
+  max-width: 70%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .rc-gantt .rc-lane-label strong {
   font-weight: 500;
-  display: block;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .rc-gantt .rc-lane-label small {
-  display: block;
   white-space: nowrap;
-  color: var(--ui-info-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .rc-gantt .rc-bar-space {
   position: absolute;
   left: 156px;
   top: 0;
   height: 56px;
-}
-.rc-gantt .plan-search {
-  position: relative;
-  display: block;
-  flex: 1;
-  min-width: 140px;
-  max-width: 280px;
-}
-.rc-gantt .plan-search .ic {
-  position: absolute;
-  left: 10px;
-  top: 50%;
-  transform: translateY(-50%);
-  pointer-events: none;
-  display: flex;
-}
-.run-candidate-workspace .rc-gantt .plan-search input {
-  width: 100%;
-  padding-left: 32px;
 }
 .rc-gantt > .rc-heading {
   padding: 5px 10px;
@@ -1419,10 +1381,18 @@
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  flex: 1;
   min-width: 0;
   color: var(--ui-info-muted);
   font-size: var(--font-size-2);
+}
+.pf-stepper li:not(:last-child) {
+  flex: 1;
+}
+.pf-stepper li:not(:last-child)::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--ui-border);
 }
 .pf-stepper li > span {
   display: inline-flex;
@@ -1541,18 +1511,9 @@
 .run-history-workspace .rh-table {
   --wb-table-max-height: calc(100vh - 450px);
 }
-.run-candidate-workspace .rc-nav,
 .run-candidate-workspace .rc-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  flex-wrap: wrap;
-  min-width: 0;
-}
-.run-candidate-workspace .rc-nav:not(:empty) + .rc-actions {
-  margin-left: var(--space-5);
-  padding-left: var(--space-4);
-  border-left: 1px solid var(--ui-border);
+  padding-left: var(--space-2);
+  border-left: 1px solid var(--wb-rule);
 }
 .run-candidate-workspace.rd-workspace {
   padding-bottom: var(--space-4);
@@ -1565,9 +1526,6 @@ body.aps-workbench :is(.run-candidate-workspace, .run-history-workspace) .schedu
 }
 .scheduling-page-tools > :is(.rc-tools, .rh-tools) {
   max-width: 100%;
-}
-.rd-workspace .rd-return-tools:empty {
-  display: none;
 }
 .rd-workspace .rd-official-baseline {
   color: var(--ui-text);
@@ -1665,13 +1623,10 @@ body.aps-workbench :is(.run-candidate-workspace, .run-history-workspace) .schedu
   gap: var(--space-1);
   vertical-align: baseline;
 }
-.rd-workspace .rd-supports .btn {
-  min-height: 24px;
-}
 body.aps-workbench .rd-workspace .rd-recommendation :is(.rd-supports, .rd-recommend-heading) button.btn {
-  --wb-control-height: 24px;
+  --wb-control-height: var(--wb-control-mini-height);
   gap: var(--space-1);
-  padding: 0 3px;
+  padding: var(--space-1);
 }
 .rd-workspace .rd-tradeoff .rd-supports {
   flex-shrink: 0;
@@ -2165,8 +2120,7 @@ body.aps-workbench .rd-workspace .rd-recommendation :is(.rd-supports, .rd-recomm
 .rd-workspace .rd-preparation-expanded {
   background: var(--ui-surface-muted);
 }
-.rd-workspace .rd-preparation-table td.wb-col-actions > .wb-button-host {
-  display: block;
+.rd-workspace .rd-preparation-table td.wb-col-actions > button {
   margin: var(--space-1) 0;
 }
 .rd-workspace .rd-preparation-more {
@@ -2758,17 +2712,6 @@ body.aps-workbench .rd-workspace .rd-recommendation :is(.rd-supports, .rd-recomm
   .rd-workspace .rd-chain-timeline {
     min-height: 24px;
   }
-  .rd-workspace .rd-result-tabs {
-    display: flex;
-    flex-wrap: wrap;
-    min-width: 0;
-    max-width: 100%;
-  }
-  .rd-workspace .rd-result-tabs > .wb-button-host,
-  .rd-workspace .rd-result-tabs button {
-    flex: 0 0 auto;
-    white-space: nowrap;
-  }
   .rd-workspace .rd-difference-summary {
     grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
   }
@@ -2807,31 +2750,30 @@ body.aps-workbench .rd-workspace .rd-recommendation :is(.rd-supports, .rd-recomm
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
-@media screen {
-  .preflight-workspace > .run-job-panel {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    align-items: center;
-  }
-  .preflight-workspace > .run-job-panel > * {
-    grid-column: 1 / -1;
-    min-width: 0;
-  }
-  .preflight-workspace > .run-job-panel > .rj-actions {
-    padding: 0;
-    border: 0;
-  }
-  .preflight-workspace > .run-job-panel > .rj-actions > .rj-tools {
-    justify-content: flex-end;
-  }
+.preflight-workspace [data-run-job-panel] {
+  padding: var(--space-2) 0;
+  border-block: 1px solid var(--wb-rule);
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  column-gap: var(--space-2);
 }
-@media screen and (min-width: 900px) {
-  .preflight-workspace > .run-job-panel > .rj-heading:has(+ .rj-actions:last-child) {
-    grid-column: 1;
-  }
-  .preflight-workspace > .run-job-panel > .rj-heading + .rj-actions:last-child {
-    grid-column: 2;
-  }
+.preflight-workspace [data-run-job-panel] > * {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+.preflight-workspace [data-run-job-panel] > .rj-heading {
+  grid-column: 1;
+  padding: 0;
+}
+.preflight-workspace [data-run-job-panel] > .rj-actions {
+  grid-column: 2;
+  padding: 0;
+  border: 0;
+  text-align: right;
+}
+.preflight-workspace [data-run-job-panel] > .rj-actions > .rj-tools {
+  justify-content: flex-end;
 }
 .run-job-panel.rj-status-workspace > .rj-record {
   margin-top: 0;

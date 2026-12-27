@@ -103,10 +103,6 @@
 .rd-workspace .rd-strategy-conflicts {
   padding-left: 18px;
 }
-.rd-workspace .rd-candidate-card > .wb-button-host {
-  display: flex;
-  min-width: 0;
-}
 .rd-workspace .rd-candidate-card[data-selected="true"] {
   background: var(--ui-choice-bg);
   border-color: var(--ui-choice-border);
@@ -318,14 +314,6 @@
   grid-column: 1 / -1;
   grid-row: 4;
 }
-.rd-workspace .rd-result-tabs {
-  gap: var(--space-1);
-  flex-wrap: wrap;
-}
-.rd-workspace .rd-result-nav {
-  margin: var(--space-3) 0;
-  gap: var(--space-2);
-}
 .rd-workspace .rd-preparation-tabs {
   margin: var(--space-3) 0;
 }
@@ -426,7 +414,7 @@
 .rd-workspace .rd-header-tools {
   margin-left: auto;
 }
-.rd-workspace :is(.rd-scope-tools, .rd-reference-choice, .rd-adoption-status) {
+.rd-workspace :is(.rd-reference-choice, .rd-adoption-status) {
   padding-left: 10px;
   border-left: 1px solid var(--wb-rule);
 }

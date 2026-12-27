@@ -1,6 +1,6 @@
 import React from './shared/runtime/react.js';
 import M from './ActualGanttModel.js';
-import GanttPresentation from './GanttPresentation.js';
+import GanttPresentation, { fitText } from './GanttPresentation.js';
 import PointGanttModel from './PointGanttModel.js';
 import ActualGanttWindow from './ActualGanttWindow.js';
 
@@ -81,6 +81,16 @@ function DenseRow({
           if (critical && mark.kind === 'plan' && chosen) {
             ctx.fillStyle = colors.gold;
             ctx.fillRect(paintX, mark.y - 2, paintW, 2);
+          }
+          const label = M.markLabel(mark, row.item, box, paintLeftOffset, w);
+          if (label) {
+            ctx.font = colors.font;
+            ctx.fillStyle = tone.ink;
+            ctx.textBaseline = 'middle';
+            const top = mark.y + (mark.height - label.lines.length * 16) / 2;
+            label.lines.forEach((line, index) => {
+              ctx.fillText(fitText(ctx, line, label.width - 12), paintX + label.offset + 6, top + index * 16 + 8);
+            });
           }
         }
         if (!printing && focused && mark.key === active.key) {

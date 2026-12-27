@@ -366,48 +366,43 @@ function Content({ start, entryContext, onNavigate }) {
     >
       <h2 className="wb-page-title">值班台</h2>
       <header className="dy-page-toolbar">
+        {displayData && (
+          <details className="dy-page-evidence">
+            <summary>页面详情</summary>
+            <div className="dy-page-evidence-body">
+              <dl className="dy-page-facts">
+                <div>
+                  <dt>资料来源</dt>
+                  <dd>正式计划、报工记录、资源班表、齐套记录、外协登记</dd>
+                </div>
+                {displayData.categories.delivery.due_evaluation_count !== undefined && (
+                  <div>
+                    <dt>交期统计</dt>
+                    <dd>
+                      {WorkbenchTerms.delivery_coverage({
+                        ...displayData.categories.delivery,
+                        known_due_count: displayData.categories.delivery.assessed_count,
+                        unknown_due_count: displayData.categories.delivery.unknown_count,
+                      })}
+                    </dd>
+                  </div>
+                )}
+              </dl>
+            </div>
+          </details>
+        )}
         <div className="dy-tools">
-          <Button
-            icon="refresh-cw"
-            aria-label="刷新值班台"
-            busy={list.loading}
-            disabled={command.busy}
-            onClick={reload}
-          >
+          <span className="dy-page-updated" role="status">
+            {displayData &&
+              (list.loading
+                ? '正在读取值班台…'
+                : '更新于 ' + WorkbenchFormat.dateTime(displayData.as_of, { seconds: true }))}
+          </span>
+          <Button icon="refresh-cw" aria-label="刷新值班台" disabled={list.loading || command.busy} onClick={reload}>
             刷新
           </Button>
         </div>
-        {displayData && (
-          <span className="dy-page-updated">
-            更新于 {WorkbenchFormat.dateTime(displayData.as_of, { seconds: true })}
-          </span>
-        )}
       </header>
-      <details className="dy-page-evidence">
-        <summary>页面详情</summary>
-        {displayData && (
-          <div className="dy-page-evidence-body">
-            <dl className="dy-page-facts">
-              <div>
-                <dt>资料来源</dt>
-                <dd>正式计划、报工记录、资源班表、齐套记录、外协登记</dd>
-              </div>
-              {displayData.categories.delivery.due_evaluation_count !== undefined && (
-                <div>
-                  <dt>交期统计</dt>
-                  <dd>
-                    {WorkbenchTerms.delivery_coverage({
-                      ...displayData.categories.delivery,
-                      known_due_count: displayData.categories.delivery.assessed_count,
-                      unknown_due_count: displayData.categories.delivery.unknown_count,
-                    })}
-                  </dd>
-                </div>
-              )}
-            </dl>
-          </div>
-        )}
-      </details>
 
       {notice && (
         <div className="dy-note success" role="status" data-saved-notice>

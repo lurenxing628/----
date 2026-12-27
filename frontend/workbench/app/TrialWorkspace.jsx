@@ -100,21 +100,21 @@ function Finish({ data, kind, commands, writeState, guardOwner, onClose, onReche
   return (
     <U.Modal
       title={save ? '保存试调方案' : '确认放弃草稿'}
-      icon={save ? 'check' : 'x'}
+      icon={save ? 'save' : 'trash-2'}
       locked={commands.busy}
       guardOwner={guardOwner}
       onClose={close}
       footer={
         <>
-          <U.Button icon="x" disabled={commands.busy} onClick={close}>
+          <U.Button disabled={commands.busy} onClick={close}>
             取消
           </U.Button>
           <U.Button icon="refresh-cw" disabled={commands.busy || Boolean(commands.refreshing)} onClick={recheck}>
             刷新草稿
           </U.Button>
           <U.Button
-            className="btn primary"
-            icon={commands.unconfirmed ? 'refresh-cw' : save ? 'check' : 'x'}
+            className={save || commands.unconfirmed ? 'btn primary' : 'btn danger'}
+            icon={commands.unconfirmed ? 'refresh-cw' : save ? 'save' : 'trash-2'}
             busy={commands.busy}
             reason={closedReason || (lapse ? finishLapseReasons[lapse] : '')}
             disabled={confirmDisabled}
@@ -230,7 +230,8 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
     [adoptions, noteAdoption] = React.useReducer((n) => n + 1, 0);
   const [ganttFocus, setGanttFocus] = React.useState(null),
     focusSeqRef = React.useRef(0);
-  const inspectFocus = React.useRef(null);
+  const inspectFocus = React.useRef(null),
+    detailsToggle = React.useRef(null);
   // 甘特 + 工序详情两栏的并排预算由布局容器实测（data-detail-stacked），窄到放不下详情时详情排到甘特下方。
   const trialMain = React.useRef(null);
   useDetailStack(trialMain, '.wb-gantt-detail-layout');
@@ -428,11 +429,11 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
     requestBarFocus(ref, side, capturedTargetKey, { revealPage: true });
     return true;
   }
-  async function toggleDetails() {
-    if (commands.busy) return false;
+  function toggleDetails() {
+    if (commands.busy) return;
+    if (detailsOpen) detailsToggle.current.focus();
     setDetailRevealOnMount(true);
-    setDetailsOpen((prev) => !prev);
-    return true;
+    setDetailsOpen(!detailsOpen);
   }
   function focusGantt({ mode, groupId }) {
     if (!targetKey) return;
@@ -667,7 +668,7 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
         </U.Button>
         <U.Button
           icon="plus"
-          className="btn primary"
+          className={data && data.status === 'editing' ? 'btn tt-create' : 'btn primary tt-create'}
           disabled={commands.busy}
           onClick={async () => {
             if (await guard()) {
@@ -683,8 +684,7 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
           <U.Button
             icon="refresh-cw"
             aria-label="刷新当前试调"
-            busy={read.loading}
-            disabled={commands.busy}
+            disabled={commands.busy || read.loading}
             onClick={reload}
           >
             刷新
@@ -811,12 +811,12 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
         />
       )}
       <U.ErrorBox error={read.error} />
-      {key && (read.loading || read.error) && (
+      {data && (read.loading || read.error) && (
         <p className="tt-muted" role="status">
           {read.loading ? '正在刷新，暂时不能提交。' : '下面是上次读到的内容，刷新成功后可继续提交。'}
         </p>
       )}
-      {!data && (
+      {!data && !read.error && (
         <div className="tt-empty" role="status">
           {read.loading ? '正在读取试调…' : '尚未打开试调草稿或试调方案'}
         </div>
@@ -843,6 +843,7 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
                     focusRequest={ganttFocus}
                     onConsumeFocus={consumeGanttFocus}
                     detailsOpen={detailsOpen}
+                    detailsToggle={detailsToggle}
                     onToggleDetails={toggleDetails}
                     expanded={expanded}
                     onToggleExpanded={toggle}
@@ -893,7 +894,8 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
               {!data.scenario_ref && (
                 <>
                   <U.Button
-                    icon="x"
+                    icon="trash-2"
+                    className="btn danger"
                     disabled={data.status !== 'editing' || actions.blocked}
                     onClick={async () => {
                       if (await guard()) setModal('discard');
@@ -923,7 +925,7 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
                     </U.Button>
                   )}
                   <U.Button
-                    icon="check"
+                    icon="save"
                     className="btn primary"
                     disabled={data.status !== 'editing' || actions.blocked}
                     onClick={async () => {

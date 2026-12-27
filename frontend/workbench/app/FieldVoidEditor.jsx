@@ -259,7 +259,7 @@ function FieldVoidEditor({ record, command, retained, guardOwner, refreshing, on
             刷新最新报工
           </Button>
         )}
-        <Button type="submit" icon="search" busy={reading} disabled={editLocked}>
+        <Button type="submit" icon="list-checks" busy={reading} disabled={editLocked}>
           {changed ? '按最新报工重新查看撤销影响' : '查看撤销影响'}
         </Button>
         <CommandAction
@@ -269,7 +269,7 @@ function FieldVoidEditor({ record, command, retained, guardOwner, refreshing, on
           onReplay={command.replay}
         >
           {preview && (
-            <Button icon="rotate-ccw" className="btn danger" disabled={!confirmable} onClick={save}>
+            <Button icon="rotate-ccw" className="btn danger" busy={command.busy} disabled={!confirmable} onClick={save}>
               确认撤销这次报工
             </Button>
           )}

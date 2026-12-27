@@ -197,12 +197,12 @@ function BaseEditor({ creating, partRef = '', basis, onReadFailure, subjectRetir
               }}
             >
               <Button
+                busy={command.busy}
                 type="submit"
                 form={form}
                 icon="check"
                 className="btn primary"
                 disabled={submitBlocked}
-                reasonDisplay="inline"
                 reason={submitReason}
               >
                 {entity ? '保存基础信息' : '确认新增'}
@@ -416,6 +416,7 @@ function Preview({
               onReplay={command.replay}
             >
               <Button
+                busy={command.busy}
                 icon={deleting ? 'trash-2' : 'check'}
                 className={'btn ' + (deleting ? 'danger' : 'primary')}
                 disabled={confirmBlocked}

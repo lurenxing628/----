@@ -267,13 +267,14 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
             }
             reason={reason}
             reasonDisplay="tooltip"
-            busy={effectiveBusy}
+            busy={effectiveBusy && !confirming && !unavailable}
+            disabled={effectiveBusy}
             onClick={inspect}
           >
             核对并开始排产
           </U.Button>
           {unavailable && !acceptedRunRef && (
-            <U.Button icon="refresh-cw" busy={effectiveBusy} onClick={inspect}>
+            <U.Button icon="refresh-cw" busy={effectiveBusy && !confirming} disabled={effectiveBusy} onClick={inspect}>
               重新核对排产条件
             </U.Button>
           )}

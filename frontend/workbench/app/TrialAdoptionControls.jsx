@@ -192,15 +192,20 @@ function Dialog({
                   {continueLabel}
                 </Button>
               )}
-              <Button icon="refresh-cw" busy={s.busy} disabled={s.disabled && !s.needsParentReload} onClick={s.inspect}>
+              <Button
+                icon="refresh-cw"
+                busy={s.inspecting}
+                disabled={s.busy || (s.disabled && !s.needsParentReload)}
+                onClick={s.inspect}
+              >
                 重新预检
               </Button>
               <Button
                 icon={s.unconfirmed ? 'refresh-cw' : 'check'}
                 className="btn primary"
-                busy={s.busy}
+                busy={s.submitting || s.replaying}
                 reason={s.unconfirmed ? '' : expired ? '当前预检已过期，请重新预检后再确认采用' : ''}
-                disabled={s.unconfirmed ? s.busy : !canConfirm}
+                disabled={s.busy || (!s.unconfirmed && !canConfirm)}
                 onClick={s.unconfirmed ? s.replay : s.submit}
               >
                 {s.unconfirmed ? '重试并核对结果' : isSaveAndAdopt ? '确认保存并采用' : '确认正式采用'}

@@ -440,7 +440,8 @@ function ProcessGroupEditor({
               {retired ? '关闭' : '返回工时'}
             </Button>
             <Button
-              icon="search"
+              icon="list-checks"
+              busy={checking && !model.busy}
               disabled={blocked || retired || checking}
               reason={reason}
               reasonDisplay="tooltip"
@@ -454,7 +455,14 @@ function ProcessGroupEditor({
               locked={blocked || checking}
               onReplay={command.replay}
             >
-              <Button className="btn primary" icon="check" disabled={!confirmable} reason={reason} onClick={save}>
+              <Button
+                busy={command.busy}
+                className="btn primary"
+                icon="save"
+                disabled={!confirmable}
+                reason={reason}
+                onClick={save}
+              >
                 保存外协组
               </Button>
             </CommandAction>
@@ -495,12 +503,14 @@ function ProcessGroupEditor({
                     <td>{row.supplier_label || '未选'}</td>
                     <td>{row.merge_mode === 'merged' ? E.value(row.total_days) + ' 天（整组）' : '逐序设置'}</td>
                     <td>
-                      <Button disabled={editLocked} onClick={() => start(row)}>
-                        {editedRefs.has(row.ref) ? '继续编辑' : '修改范围 / 供应商'}
-                      </Button>
-                      <Button disabled={editLocked} onClick={() => detach(row)}>
-                        {removedRefs.has(row.ref) ? '撤销解除' : '解除此组'}
-                      </Button>
+                      <div className="rowact">
+                        <Button className="mini" disabled={editLocked} onClick={() => start(row)}>
+                          {editedRefs.has(row.ref) ? '继续编辑' : '修改范围 / 供应商'}
+                        </Button>
+                        <Button className="mini" disabled={editLocked} onClick={() => detach(row)}>
+                          {removedRefs.has(row.ref) ? '撤销解除' : '解除此组'}
+                        </Button>
+                      </div>
                       {removedRefs.has(row.ref) && <span role="status">保存时解除</span>}
                     </td>
                   </tr>

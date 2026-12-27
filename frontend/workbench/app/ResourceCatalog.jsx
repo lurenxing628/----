@@ -431,6 +431,7 @@ function ResourceCatalog({ kind, onClose, onCommitted }) {
                   }}
                 >
                   <Button
+                    busy={command.busy}
                     type="submit"
                     form={formId}
                     className={'btn ' + (editor.action === 'delete' ? 'danger' : 'primary')}

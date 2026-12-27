@@ -7,7 +7,7 @@ import {
   CommandAction,
   ErrorBox,
   FieldCell,
-  Icon,
+  Search,
   Issues,
   Modal,
   useFormErrorReveal,
@@ -245,16 +245,12 @@ function ProcessSourcePicker({ target, onSelect, onClose, disabled }) {
             setScope({ query: search, page: 1, size: 50 });
           }}
         >
-          <label className="search">
-            <Icon name="search" />
-            <input
-              type="search"
-              aria-label={'搜索' + title}
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              disabled={disabled}
-            />
-          </label>
+          <Search
+            aria-label={'搜索' + title}
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+            disabled={disabled}
+          />
           <Button type="submit" icon="search" disabled={disabled}>
             搜索
           </Button>
@@ -811,10 +807,10 @@ function ProcessSourceEditor({
           onReplay={command.replay}
         >
           <Button
-            icon="check"
+            icon="save"
             className="btn primary"
-            busy={checking}
-            disabled={blocked || retired}
+            busy={editorActive && ((checking && !model.busy) || command.busy)}
+            disabled={blocked || retired || checking}
             reason={saveReason}
             onClick={save}
           >

@@ -78,8 +78,8 @@ function Table({ data, selected, onSelect, onMaintain, onFilter, onClear, onRetr
                 <div className="mo-column">
                   <span>{title}</span>
                   <Button
-                    className="btn mo-icon wb-column-filter"
-                    icon="search"
+                    className="btn wb-column-filter"
+                    icon="filter"
                     aria-label={'筛选列 ' + title}
                     title={'筛选列 ' + title}
                     aria-pressed={!!data.scope.column_filters[key]}
@@ -106,7 +106,7 @@ function Table({ data, selected, onSelect, onMaintain, onFilter, onClear, onRetr
                   {key === 'business_code' ? (
                     <button
                       type="button"
-                      className="mo-link"
+                      className="lnk"
                       aria-label={'查看 ' + item.business_code + (item.title ? ' ' + item.title : '')}
                       onClick={(event) => onSelect(item, event.currentTarget)}
                       disabled={loading}
@@ -124,10 +124,8 @@ function Table({ data, selected, onSelect, onMaintain, onFilter, onClear, onRetr
               ))}
               <td className="wb-col-actions">
                 <Button
-                  className="btn mo-icon"
                   icon="arrow-right"
                   aria-label={'维护 ' + item.business_code}
-                  reasonDisplay="inline"
                   reason={item.target.unavailable_reason}
                   disabled={loading}
                   onClick={() => onMaintain(item.target)}

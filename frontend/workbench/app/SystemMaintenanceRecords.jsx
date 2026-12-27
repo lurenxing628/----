@@ -1,12 +1,12 @@
 import React from './shared/runtime/react.js';
 import A from './SystemMaintenanceAPI.js';
-import C from './SystemMaintenanceControls.jsx';
+import { Confirm } from './SystemMaintenanceControls.jsx';
 import SystemRestoreStatus from './SystemRestoreStatus.js';
 import { SMIcon } from './shared/ui/icons.jsx';
-import { WorkbenchReference } from './WorkbenchReferences.jsx';
+import { WorkbenchError, WorkbenchReference } from './WorkbenchReferences.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
-import { EmptyState, Pager, useFormErrorReveal } from './ResourceControls.jsx';
+import { Button, EmptyState, Pager, useFormErrorReveal } from './ResourceControls.jsx';
 import { failure } from './shared/contract/kit.js';
 import { useQuery } from './shared/session/query.js';
 import { readPagedPage } from './shared/session/paged-read.js';
@@ -144,10 +144,10 @@ function Filters({ kind, value, onChange, onSubmit, onReset, loading }) {
         </label>
       ))}
       <div className="sm-actions sm-filter-actions">
-        <C.Button icon="x" aria-label="清除筛选" onClick={onReset} />
-        <C.Button icon="search" type="submit" busy={loading}>
+        <Button icon="x" aria-label="清除筛选" onClick={onReset} />
+        <Button icon="search" type="submit" disabled={loading}>
           查询
-        </C.Button>
+        </Button>
       </div>
     </form>
   );
@@ -162,9 +162,9 @@ function Sources({ data, kind, onNavigate }) {
     ));
   const labels = { available: '可读取', empty: '这段范围内暂无记录', missing: '来源不存在', error: '来源读取失败' };
   const jump = (view, label) => (
-    <C.Button icon="chevron-right" onClick={() => onNavigate(view, {})}>
+    <Button icon="chevron-right" onClick={() => onNavigate(view, {})}>
       {label}
-    </C.Button>
+    </Button>
   );
   return (
     <div className="sm-log-sources" aria-label="日志读取范围">
@@ -239,7 +239,7 @@ function Detail({
     >
       <div className="sm-section-head">
         <h3 className="sm-detail-title">{kind === 'logs' ? '日志详情' : file ? row.filename : row.summary}</h3>
-        <C.Button icon="x" aria-label="关闭详情" onClick={onClose} />
+        <Button icon="x" aria-label="关闭详情" onClick={onClose} />
       </div>
       <div className="sm-detail-meta">
         <time>{row.time ? WorkbenchFormat.dateTime(row.time) : '时间未识别'}</time>
@@ -278,30 +278,31 @@ function Detail({
             </p>
           )}
           <div className="sm-actions">
-            <C.Button
+            <Button
               transfer="export"
               disabled={!!reason || downloadDisabled}
               busy={downloadBusy}
               onClick={() => onDownload(row)}
             >
               下载备份
-            </C.Button>
-            <C.Button
+            </Button>
+            <Button
               icon="rotate-ccw"
               reason={restoreReason}
               reasonDisplay={display(restoreReason)}
               onClick={() => onAction('restore', row)}
             >
               恢复备份
-            </C.Button>
-            <C.Button
+            </Button>
+            <Button
               icon="trash-2"
+              className="btn danger"
               reason={deleteReason}
               reasonDisplay={display(deleteReason)}
               onClick={() => onAction('delete', row)}
             >
               删除备份
-            </C.Button>
+            </Button>
           </div>
         </>
       )}
@@ -560,14 +561,12 @@ function SystemMaintenanceRecords({
     const nextStatus = spec.statuses.includes(draft.status) ? draft.status : '';
     apply({ ...draft, record_kind: nextKind, type: nextType, status: nextStatus });
   }
-  const writeReason = command.locked
-    ? command.lockedReason
-    : request.loading || !data
-      ? '请先读取有效的备份清单。'
-      : '';
+  const writeReason = command.lockedReason || (!data ? '请先读取有效的备份清单。' : '');
   const sharedReason = kind === 'backups' ? writeReason || (data && data.capabilities.blocked_reason) || '' : '';
   const tokenOf = (row) => (row ? row.write_context.write_token : data.create_context.write_token);
   const staleReason = (row) => (basis.usable(tokenOf(row)) ? '' : '这份备份清单已过期，请先点「刷新清单」后再操作。');
+  const createReason =
+    kind === 'backups' && !request.loading ? sharedReason || staleReason(null) || A.blocked(data, 'create') : '';
   // 恢复、删除只由备份文件详情发起（Detail 只给 backup_file 渲染这两个按钮）。
   const ask = (action, row) => setConfirm({ action, row });
   const hasFilter = Object.values(filters).some(Boolean);
@@ -579,74 +578,78 @@ function SystemMaintenanceRecords({
     >
       <div className="sm-section-head">
         <h3>{kind === 'logs' ? '运行日志与操作记录' : '备份与维护记录'}</h3>
-        <C.Button icon="refresh-cw" aria-label="刷新清单" busy={request.loading} onClick={refreshList} />
+        <div className="sm-actions">
+          <Button icon="refresh-cw" disabled={request.loading} onClick={refreshList}>
+            刷新清单
+          </Button>
+          {kind === 'backups' ? (
+            <Button
+              icon="plus"
+              className="btn primary"
+              disabled={request.loading}
+              reason={createReason}
+              reasonDisplay="tooltip"
+              onClick={() => ask('create', null)}
+            >
+              新增备份
+            </Button>
+          ) : (
+            <>
+              <Button
+                transfer="export"
+                disabled={!data || transferStale || downloadBusy}
+                onClick={() => download('csv')}
+              >
+                导出这段日志 CSV
+              </Button>
+              <Button
+                transfer="export"
+                disabled={!data || transferStale || downloadBusy}
+                onClick={() => download('zip')}
+              >
+                导出诊断包
+              </Button>
+            </>
+          )}
+        </div>
       </div>
       {kind === 'backups' && (
         <div className="sm-view-switch" role="group" aria-label="记录视角">
           {recordKindOptions.map(([value, label]) => (
-            <C.Button
+            <Button
               key={value || 'all'}
-              className={'btn' + (filters.record_kind === value ? ' primary' : '')}
               aria-pressed={filters.record_kind === value}
               data-wb-print-value={filters.record_kind === value ? '' : undefined}
               onClick={() => switchRecordKind(value)}
             >
               {label}
-            </C.Button>
+            </Button>
           ))}
         </div>
       )}
-      <div className="sm-toolbar">
-        <Filters
-          kind={kind}
-          value={draft}
-          onChange={setDraft}
-          onSubmit={() => apply(draft)}
-          loading={request.loading}
-          onReset={() => apply(emptyFilters)}
-        />
-        <div className="sm-actions sm-record-actions">
-          {kind === 'backups' ? (
-            <C.Button
-              icon="plus"
-              reason={sharedReason || staleReason(null) || A.blocked(data, 'create')}
-              reasonDisplay={sharedReason ? 'tooltip' : 'inline'}
-              onClick={() => ask('create', null)}
-            >
-              新增备份
-            </C.Button>
-          ) : (
-            <>
-              <C.Button
-                transfer="export"
-                disabled={!data || transferStale}
-                busy={downloadBusy}
-                onClick={() => download('csv')}
-              >
-                导出这段日志 CSV
-              </C.Button>
-              <C.Button
-                transfer="export"
-                disabled={!data || transferStale}
-                busy={downloadBusy}
-                onClick={() => download('zip')}
-              >
-                导出诊断包
-              </C.Button>
-            </>
-          )}
-        </div>
-      </div>
-      <C.ErrorBox ref={filterErrorRef} error={request.error || filterError} />
-      <C.ErrorBox ref={transferErrorRef} error={transferError} />
+      <Filters
+        kind={kind}
+        value={draft}
+        onChange={setDraft}
+        onSubmit={() => apply(draft)}
+        loading={request.loading}
+        onReset={() => apply(emptyFilters)}
+      />
+      <WorkbenchError ref={filterErrorRef} error={request.error || filterError} />
+      <WorkbenchError ref={transferErrorRef} error={transferError} />
       {notice && (
         <p className="sm-notice" role="status">
           {notice}
         </p>
       )}
-      {kind === 'backups' && sharedReason && (
+      {kind === 'logs' && downloadBusy && (
         <p className="sm-note" role="status">
-          {sharedReason}
+          正在导出日志文件…
+        </p>
+      )}
+      {createReason && (
+        <p className="sm-note" role="status">
+          {sharedReason || '无法新增备份：' + createReason}
         </p>
       )}
       {request.loading && (
@@ -726,7 +729,7 @@ function SystemMaintenanceRecords({
                         </td>
                       )}
                       <td className="wb-col-actions">
-                        <C.Button
+                        <Button
                           icon="chevron-right"
                           className="mini"
                           aria-label={'查看详情 ' + row.summary}
@@ -752,7 +755,7 @@ function SystemMaintenanceRecords({
                   ? '只看已读取的那段日志；来源缺失和读取失败另行列出。'
                   : '只看已读取的备份文件、恢复事件和清理记录。'
               }
-              action={hasFilter ? <C.Button onClick={() => apply(emptyFilters)}>清除筛选</C.Button> : undefined}
+              action={hasFilter ? <Button onClick={() => apply(emptyFilters)}>清除筛选</Button> : undefined}
             />
           )}
         </>
@@ -787,7 +790,7 @@ function SystemMaintenanceRecords({
         />
       )}
       {confirm && (
-        <C.Confirm
+        <Confirm
           {...confirm}
           reason={writeReason || A.blocked(data, confirm.action)}
           onClose={() => setConfirm(null)}

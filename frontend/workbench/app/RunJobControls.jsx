@@ -274,8 +274,14 @@ function Confirmation({
               重新核对
             </Button>
           )}
-          <CommandAction pending={unconfirmed} busy={busy} onReplay={onReplay}>
-            <Button icon="play" className="btn primary" busy={busy} disabled={!preview} onClick={onConfirm}>
+          <CommandAction pending={unconfirmed} busy={submitting} locked={busy} onReplay={onReplay}>
+            <Button
+              icon="play"
+              className="btn primary"
+              busy={submitting}
+              disabled={busy || !preview}
+              onClick={onConfirm}
+            >
               确认开始排产
             </Button>
           </CommandAction>

@@ -187,7 +187,6 @@ function resourceSequenceLabel(entries, kind) {
   return entries.map((entry) => entry.label).join(' → ');
 }
 // onField 带所选工序去现场：当前正式计划的本版安排去报工，历史版本和原安排只是查看记录；能不能报工仍由现场详情的写票决定。
-// isStacked 是计划布局容器的并排预算读取器（PlanWorkspace 在 .plan-main 上接 useDetailStack）：甘特详情抽屉开窗时，只有详情被堆到主区下方才自动滚入视口。
 function TaskDetail({
   data,
   prepared,
@@ -196,7 +195,8 @@ function TaskDetail({
   onSelect,
   onRelated,
   onCollapse,
-  revealOnMount = true,
+  compact,
+  revealOnMount,
   isStacked,
   renderTrial,
   onField,
@@ -261,13 +261,15 @@ function TaskDetail({
     (comparison ? comparison[selected.before ? 'beforeTime' : 'afterTime'] : prepared.taskIndex.get(task.task_ref));
   // 资源总负荷列这道工序在读取范围内实际占用的资源（负荷投影按实占段拆分，跨机工序列各段设备），不按安排行首段资源。
   const resources = task && prepared.taskResources.get(task.task_ref);
-  const compact = !!onCollapse,
-    panel = React.useRef(null),
+  const panel = React.useRef(null),
     bodyRef = React.useRef(null);
   const selectionKey = task ? task.task_ref + ':' + (selected.before ? 'before' : 'current') : '';
   React.useEffect(() => {
-    if (compact && revealOnMount && isStacked()) panel.current.scrollIntoView({ block: 'nearest' });
-  }, [compact, revealOnMount]);
+    if (revealOnMount && isStacked()) {
+      panel.current.focus({ preventScroll: true });
+      panel.current.scrollIntoView({ block: 'nearest' });
+    }
+  }, [revealOnMount]);
   // 只在页内从一道已选工序换到另一道时把详情滚回顶部；从未选中到第一次选中（F5、前进后退、页内返回恢复的焦点）不动，
   // 详情的滚动位置归壳层恢复。
   const shownSelection = React.useRef('');
@@ -275,7 +277,7 @@ function TaskDetail({
     const previous = shownSelection.current;
     if (!selectionKey) return;
     shownSelection.current = selectionKey;
-    if (previous && previous !== selectionKey) (compact ? bodyRef.current : panel.current).scrollTop = 0;
+    if (previous && previous !== selectionKey) bodyRef.current.scrollTop = 0;
   }, [selectionKey]);
   const taskRange = task && (task.start || task.end) ? F.rangeParts(task.start, task.end) : null;
   const beforeRange =
@@ -298,28 +300,25 @@ function TaskDetail({
   return (
     <aside
       ref={panel}
-      className={'plan-inspector' + (compact ? ' wb-gantt-detail-panel' : '')}
-      id={compact ? 'plan-gantt-detail' : undefined}
+      className="plan-inspector wb-gantt-detail-panel"
+      id="plan-task-detail"
+      tabIndex={-1}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape' && !event.defaultPrevented && event.currentTarget.contains(event.target)) {
+          event.stopPropagation();
+          onCollapse();
+        }
+      }}
       aria-label="工序详情"
       data-plan-inspector
       data-plan-inspector-empty={!task || undefined}
-      data-wb-scroll-key={compact ? undefined : 'plan-inspector'}
     >
-      {compact && (
-        <header className="wb-gantt-detail-header">
-          <h2>工序详情</h2>
-          <Button icon="panel-right-close" onClick={onCollapse}>
-            收起详情
-          </Button>
-        </header>
-      )}
-      <div
-        ref={bodyRef}
-        className={compact ? 'wb-gantt-detail-body' : undefined}
-        data-wb-scroll-key={compact ? 'plan-inspector' : undefined}
-      >
+      <header className="wb-gantt-detail-header">
+        <h2>工序详情</h2>
+        <Button icon="x" aria-label="收起工序详情" onClick={onCollapse} />
+      </header>
+      <div ref={bodyRef} className="wb-gantt-detail-body" data-wb-scroll-key="plan-inspector">
         <section>
-          {!compact && <h2>工序详情</h2>}
           {!task ? (
             <div className="plan-empty">选择批次或甘特中的工序，查看安排详情。</div>
           ) : (
@@ -729,6 +728,8 @@ function Conflicts({ data, prepared }) {
 function ProjectionTables({
   data,
   prepared,
+  selectedBatch,
+  inspectorToggle,
   onBatch,
   onResource,
   onDiagnosisTarget,
@@ -755,19 +756,22 @@ function ProjectionTables({
   const windowsComplete = projections.calendar.windows_complete !== false;
   return (
     <section className="plan-projections" aria-label="计划分析">
-      <PlanSegmentUI
-        value={tab}
-        options={[
-          ['risk', '交付风险'],
-          ['load', '资源负荷'],
-          ['calendar', '资源班表'],
-        ]}
-        label="计划分析视图"
-        onChange={(value) => {
-          onTab(value);
-          onPage(0);
-        }}
-      />
+      <div className="plan-projection-tools">
+        <PlanSegmentUI
+          value={tab}
+          options={[
+            ['risk', '交付风险'],
+            ['load', '资源负荷'],
+            ['calendar', '资源班表'],
+          ]}
+          label="计划分析视图"
+          onChange={(value) => {
+            onTab(value);
+            onPage(0);
+          }}
+        />
+        {inspectorToggle}
+      </div>
       {projection.state !== 'available' && (
         <div className="plan-note">
           {projection.state === 'not_applicable'
@@ -854,7 +858,7 @@ function ProjectionTables({
                   const actual = T.is_actual_delivery(row);
                   const delay = row.delay_hours > 0 ? F.hoursWithTitle(row.delay_hours) : null;
                   return (
-                    <tr key={row.batch_ref}>
+                    <tr key={row.batch_ref} aria-current={selectedBatch === row.batch_id || undefined}>
                       <td className="wb-col-key">
                         <Button className="linkbtn" disabled={!onBatch} onClick={() => onBatch(row.batch_ref)}>
                           {row.batch_id}

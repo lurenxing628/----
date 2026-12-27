@@ -176,7 +176,7 @@ function Batches({ data, onBatch, onLast, busy, onDiagnosisTarget }) {
                     <Button
                       key={task.row_ref}
                       data-wb-print-value
-                      icon="search"
+                      icon="locate"
                       className="mini"
                       disabled={busy}
                       aria-label={

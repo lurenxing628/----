@@ -3,7 +3,6 @@ import C from './resource-contract.js';
 import {
   Button,
   CommandAction,
-  Icon,
   ErrorBox,
   Issues,
   Status,
@@ -95,9 +94,7 @@ function SavedNotice({ notice, onClose }) {
       <div className="wb-server-message" data-kind="success" role="status">
         <span className="wb-server-badge">成功</span>
         <p>{notice.message}</p>
-        <button type="button" aria-label="关闭保存提示" title="关闭保存提示" onClick={onClose}>
-          <Icon name="x" />
-        </button>
+        <Button icon="x" aria-label="关闭保存提示" onClick={onClose} />
       </div>
       <Issues issues={notice.issues} />
     </section>
@@ -267,6 +264,7 @@ function ResourceForms({
   const opCategory = draft.fields.category;
   const adjustingStock = stockOnly && kind === 'material' && action === 'update';
   const disabled = command.busy || done || catalogBusy || contextBusy,
+    closeLocked = command.busy || catalogBusy || contextBusy || settlement.loading,
     editLocked = disabled || Boolean(command.unconfirmed) || lifecycle.inactive;
   // 成功读到的列表和详情必带写入上下文和写票；能否发起新保存只看持有者：最近一次刷新失败、或这张票已被明确判过期都要先刷新。
   const tokenUnavailable = !basis.usable(writeContext.write_token);
@@ -324,7 +322,7 @@ function ResourceForms({
             ...C.relations[kind].flatMap((field) => [field.key, 'relationships.' + field.key]),
           ];
   async function close(detail) {
-    if (command.busy || catalogBusy || contextBusy || settlement.loading) return;
+    if (closeLocked) return;
     if (
       !(detail && detail.guardConfirmed === true && detail.guardOwner === guardOwner) &&
       !(await WorkbenchGuards.confirmLeave({ owner: guardOwner }))
@@ -468,15 +466,11 @@ function ResourceForms({
       icon={action === 'delete' ? 'trash-2' : icons[kind]}
       onClose={close}
       guardOwner={guardOwner}
-      locked={command.busy || catalogBusy || contextBusy || settlement.loading}
+      locked={closeLocked}
       suspended={catalogBusy}
       footer={
         <>
-          <Button
-            onClick={close}
-            reason={command.busy ? '正在提交，请稍候。' : contextBusy ? '正在读取最新资料。' : ''}
-            disabled={catalogBusy || settlement.loading}
-          >
+          <Button onClick={close} disabled={closeLocked}>
             {done || lifecycle.inactive ? '关闭' : '取消'}
           </Button>
           {!done && (
@@ -495,8 +489,8 @@ function ResourceForms({
                 icon={action === 'delete' ? 'trash-2' : 'check'}
                 className={action === 'delete' ? 'btn danger' : 'btn primary'}
                 reason={reason}
-                busy={disabled}
-                disabled={lifecycle.inactive}
+                busy={command.busy}
+                disabled={editLocked}
               >
                 {action === 'delete' ? '确认删除' : '保存'}
               </Button>
@@ -593,7 +587,6 @@ function ResourceForms({
                   error={currentError}
                   onChange={(value) => change('relationships', field.key, value)}
                   onCatalog={catalog}
-                  catalogBusy={catalogBusy}
                 />
                 {kind === 'operator' &&
                   field.key === 'skill_refs' &&
@@ -694,6 +687,16 @@ function Detail({
       onClose={onClose}
       footer={
         <>
+          {entity && (
+            <Button
+              icon="trash-2"
+              className="btn danger wb-resource-delete"
+              reason={C.blocked(entity.write_context, kind, 'delete')}
+              onClick={onDelete}
+            >
+              删除
+            </Button>
+          )}
           {onBack && (
             <Button icon="chevron-left" onClick={onBack}>
               返回上一条详情
@@ -702,16 +705,8 @@ function Detail({
           <Button onClick={onClose}>关闭</Button>
           {entity && (
             <>
-              <Button
-                icon="trash-2"
-                className="btn danger"
-                reason={C.blocked(entity.write_context, kind, 'delete')}
-                onClick={onDelete}
-              >
-                删除
-              </Button>
               {kind === 'material' && (
-                <Button icon="square-pen" onClick={onAdjustStock}>
+                <Button icon="box" onClick={onAdjustStock}>
                   调整库存
                 </Button>
               )}

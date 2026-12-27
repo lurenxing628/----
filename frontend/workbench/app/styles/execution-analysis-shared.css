@@ -171,31 +171,23 @@
 }
 .aw-chart-body {
   display: grid;
-  grid-template-columns: 56px minmax(0, 1fr);
-  gap: 8px;
-  height: 200px;
-  margin: 6px 6px 0 0;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: var(--space-3);
+  margin: 20px var(--space-2) 0 0;
 }
 .aw-y-axis {
-  position: relative;
+  display: grid;
+  grid-template-rows: 0 1fr 0;
+  align-items: center;
+  text-align: right;
   font-size: var(--font-size-1);
   color: var(--ui-info-muted);
   font-variant-numeric: tabular-nums;
 }
-.aw-y-axis > span {
-  white-space: nowrap;
-  position: absolute;
-  right: 0;
-  transform: translateY(-50%);
-}
-.aw-plot {
-  position: relative;
-  min-width: 0;
-}
 .aw-plot-svg {
   display: block;
   width: 100%;
-  height: 200px;
+  height: 180px;
   overflow: visible;
 }
 .aw-gridline {
@@ -215,10 +207,10 @@
   stroke-dasharray: 5 4;
 }
 .aw-x-axis {
+  grid-column: 2;
   display: flex;
   justify-content: space-between;
   gap: 8px;
-  margin: 10px 0 0 64px;
   color: var(--ui-info-muted);
   font-size: var(--font-size-1);
   font-variant-numeric: tabular-nums;
@@ -227,9 +219,8 @@
   text-align: center;
   min-width: 0;
 }
-.aw-x-axis small {
-  display: block;
-  font-size: var(--font-size-1);
+.aw-x-axis span:only-child {
+  margin-inline: auto;
 }
 .aw-data {
   margin-top: 12px;

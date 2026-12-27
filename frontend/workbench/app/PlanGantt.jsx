@@ -8,7 +8,7 @@ import M from './PlanGanttModel.js';
 import PointContract from './PointContract.js';
 import PointGantt from './PointGantt.jsx';
 import PointGanttModel from './PointGanttModel.js';
-import { Button, ErrorBox, Icon, Issues, TimelineZoom } from './ResourceControls.jsx';
+import { Button, ErrorBox, Issues, Search, TimelineZoom } from './ResourceControls.jsx';
 import SegmentLaneModel from './SegmentLaneModel.js';
 import { SEARCH_MAX_LENGTH } from './shared/contract/kit.js';
 import React from './shared/runtime/react.js';
@@ -52,6 +52,21 @@ function Segment({ value, options, onChange, label, disabled = false }) {
         </Button>
       ))}
     </div>
+  );
+}
+function GroupLabel({ row, setCollapsed }) {
+  if (!row.collapsedGroup && !row.collapsibleGroup) return row.label;
+  const expanded = !row.collapsedGroup;
+  return (
+    <Button
+      className="linkbtn wb-gantt-group-toggle"
+      icon={expanded ? 'chevron-down' : 'chevron-right'}
+      aria-label={(expanded ? '折叠 ' : '展开 ') + row.label}
+      aria-expanded={expanded}
+      onClick={() => setCollapsed((prev) => ({ ...prev, [row.id]: expanded }))}
+    >
+      {row.label}
+    </Button>
   );
 }
 // 打印明细一道工序一行、一个图中编号；跨资源多段实占的工序在合并段单元格内按段成对写出段号、起止与设备人员，
@@ -1175,31 +1190,26 @@ function PlanGantt({
             只看有变化的工序
           </label>
         )}
-        <label className="search plan-search">
-          <span className="ic">
-            <Icon name="search" />
-          </span>
-          <input
-            ref={search}
-            type="search"
-            aria-label="搜索批次、工序、设备、人员、外协供应商"
-            placeholder="批次、工序、资源、外协供应商"
-            maxLength={SEARCH_MAX_LENGTH}
-            value={query}
-            onChange={(event) => onQuery(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter') {
-                event.preventDefault();
-                move(event.shiftKey ? -1 : 1);
-              }
-              if (event.key === 'Escape') onQuery('');
-            }}
-          />
-        </label>
+        <Search
+          className="plan-search"
+          ref={search}
+          aria-label="搜索批次、工序、设备、人员、外协供应商"
+          placeholder="批次、工序、资源、外协"
+          maxLength={SEARCH_MAX_LENGTH}
+          value={query}
+          onChange={(event) => onQuery(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') {
+              event.preventDefault();
+              move(event.shiftKey ? -1 : 1);
+            }
+            if (event.key === 'Escape') onQuery('');
+          }}
+        />
         <div className="plan-actions">
           <TimelineZoom zoom={zoom} max={ZOOM_MAX} onZoom={changeZoom} onFit={fit} className="btn plan-icon" />
           <Button
-            icon="search"
+            icon="locate"
             className="btn plan-icon"
             aria-label="定位选中工序"
             title="定位选中工序 (L)"
@@ -1323,14 +1333,7 @@ function PlanGantt({
                     style={{ top: row.top + 52, height: row.height, width: labelWidth + width }}
                   >
                     <div className="plan-resource">
-                      <Button
-                        className="linkbtn plan-group-toggle"
-                        icon="chevron-right"
-                        aria-expanded={false}
-                        onClick={() => setCollapsed((prev) => ({ ...prev, [row.id]: false }))}
-                      >
-                        {row.label}
-                      </Button>
+                      <GroupLabel row={row} setCollapsed={setCollapsed} />
                     </div>
                     <div
                       className="plan-track plan-collapsed-summary"
@@ -1404,36 +1407,17 @@ function PlanGantt({
                   >
                     {row.before ? (
                       <small className="plan-resource-meta">
-                        {row.collapsibleGroup ? (
+                        {row.groupFirst && (
                           <>
-                            <Button
-                              className="linkbtn plan-group-toggle"
-                              icon="chevron-down"
-                              aria-label={'折叠 ' + row.label}
-                              aria-expanded={true}
-                              onClick={() => setCollapsed((prev) => ({ ...prev, [row.id]: true }))}
-                            >
-                              {row.label}
-                            </Button>
-                            {' · ' + meta}
+                            <GroupLabel row={row} setCollapsed={setCollapsed} /> ·{' '}
                           </>
-                        ) : (
-                          (row.groupFirst ? row.label + ' · ' : '') + meta
                         )}
+                        {meta}
                       </small>
                     ) : (
                       <>
                         <strong>
-                          {row.collapsibleGroup && (
-                            <Button
-                              className="mini plan-group-toggle"
-                              icon="chevron-down"
-                              aria-label={'折叠 ' + row.label}
-                              aria-expanded={true}
-                              onClick={() => setCollapsed((prev) => ({ ...prev, [row.id]: true }))}
-                            />
-                          )}
-                          {row.label}
+                          <GroupLabel row={row} setCollapsed={setCollapsed} />
                           {!row.point && row.trackCount > 1 && (
                             <em className="wb-gantt-subrow-badge">
                               {row.subrow}/{row.trackCount}
@@ -1614,7 +1598,7 @@ function PlanGantt({
             </span>
           )}
           <span className="plan-legend">
-            <i className="plan-swatch point" />
+            <i className="wb-gantt-point-swatch" aria-hidden="true" />
             零工时工序
           </span>
           <span className="plan-legend" title={'本次刷新时间 ' + F.compactDateTime(asOf)}>
@@ -1674,5 +1658,5 @@ function PlanGantt({
 }
 const PlanGanttSource = Source;
 const PlanSegmentUI = Segment;
-export { PlanGantt, PlanGanttSource, PlanSegmentUI };
+export { GroupLabel, PlanGantt, PlanGanttSource, PlanSegmentUI };
 export default PlanGantt;

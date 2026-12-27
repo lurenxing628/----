@@ -11,7 +11,7 @@ body.aps-workbench .wb-gantt-detail-layout[data-details-open="true"] {
 .wb-gantt-detail-layout .wb-gantt-main-column {
   min-width: 0;
 }
-body.aps-workbench .wb-gantt-detail-layout .wb-gantt-detail-panel {
+body.aps-workbench :is(.wb-gantt-detail-layout, .plan-main) .wb-gantt-detail-panel {
   position: sticky;
   top: 16px;
   display: flex;
@@ -183,7 +183,7 @@ body.aps-workbench .wb-gantt-detail-panel.rc-detail dl {
 body.aps-workbench .wb-gantt-detail-layout[data-details-open="true"][data-detail-stacked="true"] {
   grid-template-columns: minmax(0, 1fr);
 }
-body.aps-workbench .wb-gantt-detail-layout[data-detail-stacked="true"] .wb-gantt-detail-panel {
+body.aps-workbench :is(.wb-gantt-detail-layout, .plan-main)[data-detail-stacked="true"] .wb-gantt-detail-panel {
   position: static;
   max-height: min(55vh, 420px);
 }

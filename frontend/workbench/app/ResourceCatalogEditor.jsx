@@ -108,9 +108,7 @@ function Pattern({ value, defaultPeriods, onChange, disabled, error, onValidatio
                   轮换日
                 </th>
                 <th scope="col">工作 / 休息</th>
-                <th scope="col">开始</th>
-                <th scope="col">结束</th>
-                <th scope="col">跨夜</th>
+                <th scope="col">工作时段</th>
               </tr>
             </thead>
             <tbody>
@@ -133,7 +131,7 @@ function Pattern({ value, defaultPeriods, onChange, disabled, error, onValidatio
                       </select>
                     </FieldCell>
                   </td>
-                  <td colSpan={3}>
+                  <td>
                     <WorkPeriodFields
                       label={'第 ' + (index + 1) + ' 天工作时段'}
                       value={row.periods}

@@ -277,7 +277,7 @@ function FieldEditor({ task, record, action, basis, command, retained, refreshin
         save(draft);
       }}
     >
-      <div className="field-editor-heading">
+      <div className="field-editor-heading wb-action-row">
         <h3>
           {title}
           {record ? ' · ' + record.report_no : ''}
@@ -286,7 +286,6 @@ function FieldEditor({ task, record, action, basis, command, retained, refreshin
           <Button
             disabled={editLocked}
             reason={!hasPrevious ? '同任务同工序暂无可复制的有效报工。' : ''}
-            reasonDisplay="inline"
             onClick={copy}
           >
             复制上一条
@@ -310,7 +309,7 @@ function FieldEditor({ task, record, action, basis, command, retained, refreshin
       />
       <ErrorBox ref={localFeedbackRef} error={error} excludePaths={mapped} />
       <Feedback ref={commandFeedbackRef} command={command} excludePaths={mapped} />
-      <div className="field-footer">
+      <div className="field-footer wb-action-row">
         <Button onClick={onClose} disabled={command.busy}>
           取消
         </Button>
@@ -335,16 +334,23 @@ function FieldEditor({ task, record, action, basis, command, retained, refreshin
         >
           <>
             {fresh && (
-              <Button disabled={editLocked} reason={reason} reasonDisplay="tooltip" onClick={() => save(draft, true)}>
+              <Button
+                icon="arrow-right"
+                busy={command.busy && submittedNext.current}
+                disabled={editLocked}
+                reason={reason}
+                reasonDisplay="tooltip"
+                onClick={() => save(draft, true)}
+              >
                 保存并继续
               </Button>
             )}
             <Button
               type="submit"
-              icon="check"
+              icon="save"
               className="btn primary"
               disabled={disabled}
-              busy={command.busy}
+              busy={command.busy && !submittedNext.current}
               reason={reason}
             >
               {action === 'correct' ? '保存更正' : '保存报工'}

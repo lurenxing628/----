@@ -584,27 +584,22 @@ function Results({ data, preferences, adoptions, onSelect, onFocusGantt, onNavig
                       ],
                       [
                         '批次 / 零件',
-                        (r) =>
-                          r.after && drawableBatches.has(r.batch_ref) ? (
-                            <>
+                        (r) => (
+                          <>
+                            {r.after && drawableBatches.has(r.batch_ref) ? (
                               <U.Button
-                                className="btn wb-code-btn"
+                                className="btn link wb-code-btn"
                                 data-wb-print-value
-                                icon="arrow-right"
                                 onClick={() => onFocusGantt({ mode: 'batch', groupId: r.batch_ref })}
                               >
                                 {r.batch_id}
                               </U.Button>
-                              <br />
-                              {r.part_label || r.part_name}
-                            </>
-                          ) : (
-                            <>
-                              {r.batch_id}
-                              <br />
-                              {r.part_label || r.part_name}
-                            </>
-                          ),
+                            ) : (
+                              r.batch_id
+                            )}
+                            <div className="tt-muted">{r.part_label || r.part_name}</div>
+                          </>
+                        ),
                         'code',
                       ],
                       ['批次数量', (r) => U.number(r.quantity), 'qty'],

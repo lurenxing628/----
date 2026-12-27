@@ -14,7 +14,6 @@ import { failure, object } from '../shared/contract/kit.js';
 import React, { createRoot, hasVendorRuntime } from '../shared/runtime/react.js';
 import APSWorkbenchTheme from '../shared/runtime/theme.js';
 import { hasPendingReads } from '../shared/session/query.js';
-import { Ico } from '../shared/ui/icons.jsx';
 import TrialAdoptionAction from '../TrialAdoptionAction.jsx';
 import TrialContract from '../TrialContract.js';
 import WorkbenchTrialWorkspace from '../TrialWorkspace.jsx';
@@ -47,18 +46,18 @@ function OutsourcingView({ initialContext, onNavigate }) {
   const back = initialContext.return_to;
   return (
     <div className="plana outsourcing-view" data-outsourcing-view>
-      {back && (
-        <div className="toolbar">
-          <ResourceControls.Button icon="arrow-left" onClick={() => onNavigate(back.view, back.context)}>
-            {back.view === 'dashboard' ? '返回值班台' : '返回' + boot.titles[back.view]}
-          </ResourceControls.Button>
-        </div>
-      )}
       <OutsourcingWorkspace
         outsourcingRef={initialContext.outsourcing_ref}
         batchRef={initialContext.batch_ref}
         operationRef={initialContext.operation_ref}
         returnTo={back}
+        backAction={
+          back && (
+            <ResourceControls.Button icon="arrow-left" onClick={() => onNavigate(back.view, back.context)}>
+              {back.view === 'dashboard' ? '返回值班台' : '返回' + boot.titles[back.view]}
+            </ResourceControls.Button>
+          )
+        }
       />
     </div>
   );
@@ -181,7 +180,8 @@ function WorkbenchShell({
               className="hdr-pill"
               onClick={() => APSWorkbenchTheme.set(theme === 'dark' ? 'light' : 'dark')}
             >
-              <span aria-hidden="true">{theme === 'dark' ? '☀' : '☾'}</span>切换{theme === 'dark' ? '浅色' : '深色'}
+              <ResourceControls.Icon name={theme === 'dark' ? 'sun' : 'moon'} />
+              切换{theme === 'dark' ? '浅色' : '深色'}
             </button>
           </div>
         </header>
@@ -199,9 +199,7 @@ function WorkbenchShell({
                     {{ error: '失败', danger: '失败', warning: '注意', success: '成功' }[value.category] || '提示'}
                   </span>
                   <p>{value.message}</p>
-                  <button type="button" aria-label="关闭消息" title="关闭消息" onClick={() => dismissMessage(index)}>
-                    <Ico name="x" />
-                  </button>
+                  <ResourceControls.Button icon="x" aria-label="关闭消息" onClick={() => dismissMessage(index)} />
                 </div>
               ))}
             </section>

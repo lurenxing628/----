@@ -228,6 +228,7 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
               >
                 {data && (
                   <Button
+                    busy={command.busy}
                     transfer="import"
                     className="btn primary"
                     disabled={controlsDisabled}

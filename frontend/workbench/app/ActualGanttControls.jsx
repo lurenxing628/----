@@ -1,5 +1,5 @@
 import React from './shared/runtime/react.js';
-import { Button, Icon, TimelineZoom } from './ResourceControls.jsx';
+import { Button, Search, TimelineZoom } from './ResourceControls.jsx';
 import M from './ActualGanttModel.js';
 import PlanGanttModel from './PlanGanttModel.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
@@ -16,11 +16,11 @@ function Toolbar({
   onFit,
   onLocate,
   canLocateSelected,
+  detailsOpen,
   focusTarget,
   onFocusRecent,
   onExport,
   exportReady,
-  busy,
 }) {
   const allCollapsed = model.groups.length > 0 && model.groups.every((g) => g.collapsed);
   const summary = data.execution_summary;
@@ -52,17 +52,14 @@ function Toolbar({
             </button>
           ))}
         </div>
-        <label className="fg-search">
-          <Icon name="search" />
-          <input
-            type="search"
-            aria-label="搜索现场甘特"
-            placeholder="批次 / 工序 / 设备 / 人员 / 外协供应商"
-            maxLength={200}
-            value={view.query}
-            onChange={(e) => patch({ query: e.target.value })}
-          />
-        </label>
+        <Search
+          className="fg-search"
+          aria-label="搜索现场甘特"
+          placeholder="批次、工序、设备、人员、外协供应商"
+          maxLength={200}
+          value={view.query}
+          onChange={(e) => patch({ query: e.target.value })}
+        />
         <span className="fg-muted" data-actual-count>
           {model.groups.length} 组 · {model.items.length} / {data.task_count} 道工序
         </span>
@@ -90,7 +87,7 @@ function Toolbar({
             ))}
           </select>
         </label>
-        <Button transfer="export" busy={busy} disabled={!exportReady || !model.items.length} onClick={onExport}>
+        <Button transfer="export" disabled={!exportReady || !model.items.length} onClick={onExport}>
           导出
         </Button>
       </div>
@@ -103,6 +100,10 @@ function Toolbar({
           <span className="fg-lg">
             <i className="fg-sw-act" />
             实际报工
+          </span>
+          <span className="fg-lg" title="零工时工序或单个报工时刻">
+            <i className="wb-gantt-point-swatch" aria-hidden="true" />
+            时点
           </span>
         </div>
         <div className="fg-toolbar-chart-actions">
@@ -127,12 +128,14 @@ function Toolbar({
             只看选中
           </label>
           <Button
-            icon={view.details ? 'panel-right-close' : 'panel-right-open'}
-            aria-expanded={view.details}
-            aria-controls="actual-gantt-detail"
-            onClick={() => patch({ details: !view.details })}
+            icon={detailsOpen ? 'panel-right-close' : 'panel-right-open'}
+            aria-expanded={detailsOpen}
+            aria-controls={detailsOpen ? 'actual-gantt-detail' : undefined}
+            title={!detailsOpen && !canLocateSelected ? '选择工序后查看详情' : undefined}
+            disabled={!detailsOpen && !canLocateSelected}
+            onClick={() => patch({ details: !detailsOpen })}
           >
-            {view.details ? '收起详情' : '详情'}
+            详情
           </Button>
           <TimelineZoom zoom={zoom} max={1024} onZoom={onZoom} onFit={onFit} className="fg-icon-button" />
           <span className="fg-muted" aria-label="时间轴刻度" data-tick-step={step}>
@@ -150,7 +153,7 @@ function Toolbar({
           )}
           <Button
             className="fg-icon-button"
-            icon="search"
+            icon="locate"
             aria-label="定位选中工序"
             disabled={!canLocateSelected}
             onClick={onLocate}
@@ -239,7 +242,7 @@ function Chain({ index, model, selected, report, criticalVisible, disabled = fal
                 <Button
                   key={role || 'single'}
                   className="fg-chain-node"
-                  icon="search"
+                  icon="locate"
                   disabled={disabled}
                   data-chain-node={ref}
                   data-chain-segment={segIndex !== null ? segIndex : undefined}
@@ -359,7 +362,7 @@ function Range({ scope, resources, onApply, busy }) {
           }}
         >
           {resources === null ? (
-            <option value={draft.resource_ref || ''}>{draft.resource_ref ? '已选资源（加载中）' : '资源加载中'}</option>
+            <option value={draft.resource_ref || ''}>{draft.resource_ref ? '已选资源' : '未读取资源'}</option>
           ) : (
             <>
               <option value="">全部计划或实际资源</option>
@@ -423,7 +426,7 @@ function Range({ scope, resources, onApply, busy }) {
           </Button>
         </details>
       )}
-      <Button type="submit" icon="search" busy={busy}>
+      <Button type="submit" icon="search" disabled={busy}>
         应用范围
       </Button>
       <Button

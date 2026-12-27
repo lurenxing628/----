@@ -390,9 +390,8 @@ function Batches({ data, selected, disabled, onSelect }) {
                 <td>
                   <Button
                     data-wb-print-value
-                    reasonDisplay="inline"
                     className="mini"
-                    icon="search"
+                    icon="locate"
                     aria-pressed={selected === row.batch_ref}
                     disabled={disabled}
                     onClick={() => onSelect(selected === row.batch_ref ? null : row.batch_ref)}
@@ -450,7 +449,7 @@ function Summary({ data, onClose }) {
       icon="chart-gantt"
       onClose={onClose}
       footer={
-        <Button reasonDisplay="inline" icon="arrow-left" onClick={onClose}>
+        <Button icon="arrow-left" onClick={onClose}>
           返回比较
         </Button>
       }

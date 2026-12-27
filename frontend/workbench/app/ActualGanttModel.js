@@ -3,7 +3,7 @@ import GanttGraph from './GanttGraph.js';
 import SegmentLaneModel from './SegmentLaneModel.js';
 // 报工状态只有 FieldContract 那一份词表，本页不再另起一套叫法。
 import FieldContract, { states } from './FieldContract.js';
-import WorkbenchFormat from './WorkbenchFormat.js';
+import WorkbenchFormat, { currentReportValue } from './WorkbenchFormat.js';
 import PointContract from './PointContract.js';
 import PointGanttModel, { instant } from './PointGanttModel.js';
 import Hours from './shared/hours.js';
@@ -636,6 +636,20 @@ function describe(item, labels, report) {
     '备注：' + (report.remark || '未填写'),
   ]);
 }
+function markLabel(mark, item, { paintLeft, paintWidth }, left, viewport) {
+  if (mark.kind !== 'actual') return null;
+  const start = Math.max(paintLeft, left);
+  const width = Math.min(paintLeft + paintWidth, left + viewport) - start;
+  if (width < 55) return null;
+  const { report } = mark;
+  const lines = [report.report_no];
+  if (width >= 150)
+    lines.push(
+      currentReportValue(report.completed_quantity, (value) => number(value) + ' 件') +
+        (processingHoursApply(item) ? ' · ' + currentReportValue(report.effective_processing_hours, hours) : ''),
+    );
+  return { offset: start - paintLeft, width, lines };
+}
 function markTitle(mark, item, labels, critical = false) {
   let byItem = markTitles.get(labels);
   if (!byItem) markTitles.set(labels, (byItem = new WeakMap()));
@@ -679,7 +693,6 @@ const ActualGanttModel = {
   lateLabels,
   feedbackLabels,
   isExternal,
-  processingHoursApply,
   laneId,
   taskLaneId,
   finishDeviation,
@@ -698,6 +711,7 @@ const ActualGanttModel = {
   graphLocations,
   tickLabel,
   describe,
+  markLabel,
   markTitle,
   metrics,
 };
@@ -714,7 +728,6 @@ export {
   lateLabels,
   feedbackLabels,
   isExternal,
-  processingHoursApply,
   laneId,
   taskLaneId,
   finishDeviation,
@@ -733,6 +746,7 @@ export {
   graphLocations,
   tickLabel,
   describe,
+  markLabel,
   markTitle,
   metrics,
 };

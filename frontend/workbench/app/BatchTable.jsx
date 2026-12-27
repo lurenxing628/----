@@ -7,7 +7,7 @@ import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchScrollShadows from './WorkbenchScrollShadows.js';
 
 // “齐套状态”列（单元格与列筛选值）显示的是有效齐套，其余列按字段原值显示。
-const FIXED_WIDTHS = { selection: 30, actions: 242 };
+const FIXED_WIDTHS = { selection: 30, actions: 250 };
 const cellLabel = (key, value) => (key === 'ready_status' ? B.readyLabel(value) : B.label(key, value));
 function ColumnFilter({ scope, field, onApply, onClose }) {
   const id = React.useId();
@@ -229,7 +229,7 @@ function BatchTable({
                           <span className="batch-sort-label">{name}</span>
                         </Button>
                         <Button
-                          className={'linkbtn wb-column-filter' + (hasFilter ? ' is-active' : '')}
+                          className="linkbtn wb-column-filter"
                           icon="filter"
                           aria-label={'筛选' + name}
                           aria-pressed={hasFilter}
@@ -355,11 +355,12 @@ function BatchTable({
                 })}
                 <td className="wb-col-actions">
                   <div className="batch-head">
-                    <Button icon="square-pen" onClick={() => onOpen(row.ref)} disabled={disabled}>
+                    <Button className="mini" icon="chevron-right" onClick={() => onOpen(row.ref)} disabled={disabled}>
                       查看/编辑
                     </Button>
                     {onPin && (
                       <Button
+                        className="mini"
                         icon="lock"
                         data-batch-pin-action={row.ref}
                         aria-label={(row.pinned ? '解除钉死批次 ' : '钉死批次 ') + row.business_code}
@@ -373,7 +374,7 @@ function BatchTable({
                     )}
                     <Button
                       icon="trash-2"
-                      className="btn danger"
+                      className="mini danger"
                       aria-label={'删除批次 ' + row.business_code}
                       onClick={() => onDelete(row)}
                       disabled={disabled}

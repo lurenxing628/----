@@ -18,9 +18,8 @@ function Batch({ row, selected, disabled, onSelect }) {
   return (
     <Button
       data-wb-print-value
-      reasonDisplay="inline"
       className="mini"
-      icon="search"
+      icon="locate"
       data-analysis-select-batch={row.batch_ref}
       aria-pressed={selected === row.batch_ref}
       disabled={disabled}
@@ -38,7 +37,7 @@ function Delivery({ data, selected, disabled, onSelect, onCompare }) {
       <section aria-label="影响批次">
         <div className="dy-heading">
           <h3>影响批次</h3>
-          <Button reasonDisplay="inline" icon="git-compare-arrows" disabled={disabled} onClick={onCompare}>
+          <Button icon="git-compare-arrows" disabled={disabled} onClick={onCompare}>
             对比候选方案
           </Button>
         </div>
@@ -282,7 +281,6 @@ function Actual({ data, disabled, navigate }) {
                   </td>
                   <td>
                     <Button
-                      reasonDisplay="inline"
                       icon="square-pen"
                       disabled={disabled}
                       onClick={() => navigate({ view: 'field', context, enabled: true })}
@@ -290,7 +288,6 @@ function Actual({ data, disabled, navigate }) {
                       现场记录
                     </Button>
                     <Button
-                      reasonDisplay="inline"
                       icon="chart-gantt"
                       disabled={disabled}
                       onClick={() => navigate({ view: 'fieldgantt', context, enabled: true })}
@@ -449,14 +446,7 @@ function Section({
     >
       <div className="dy-heading">
         <h3>{label}</h3>
-        <Button
-          reasonDisplay="inline"
-          icon="refresh-cw"
-          aria-label={'刷新' + label}
-          busy={loading}
-          disabled={disabled}
-          onClick={reload}
-        >
+        <Button icon="refresh-cw" aria-label={'刷新' + label} disabled={disabled || loading} onClick={reload}>
           刷新
         </Button>
       </div>
@@ -603,7 +593,6 @@ function Pressure({ analysis, shownIssues, snapshotRef, disabled, navigate }) {
         <h3>正式计划资源压力</h3>
         {analysis.plan && (
           <Button
-            reasonDisplay="inline"
             icon="arrow-right"
             disabled={disabled}
             onClick={() => navigate({ view: 'gantt', context: { plan_ref: analysis.plan.plan_ref }, enabled: true })}

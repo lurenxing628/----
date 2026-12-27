@@ -152,7 +152,9 @@ function CalendarRangeDialog({ month, defaultPeriods, command, onClose, settleme
     loading = previewSession.loading;
   const shownError = error || previewSession.error;
   const done = command.phase === 'done',
-    disabled = command.busy || command.refreshing || done || loading,
+    readingOrWriting = command.busy || command.refreshing || loading,
+    closeLocked = readingOrWriting || settlement.loading,
+    disabled = readingOrWriting || done,
     editLocked = disabled || command.unconfirmed;
   busyRef.current = Boolean(command.busy);
   unconfirmedRef.current = Boolean(command.unconfirmed);
@@ -180,7 +182,7 @@ function CalendarRangeDialog({ month, defaultPeriods, command, onClose, settleme
     message: '批量日历维护有尚未保存的范围设置或待核对提交。',
   });
   async function close(detail) {
-    if (command.busy || command.refreshing || loading || settlement.loading) return;
+    if (closeLocked) return;
     if (
       !(detail && detail.guardConfirmed === true && detail.guardOwner === guardOwner) &&
       !(await WorkbenchGuards.confirmLeave({ owner: guardOwner }))
@@ -295,10 +297,10 @@ function CalendarRangeDialog({ month, defaultPeriods, command, onClose, settleme
         icon="calendar-days"
         onClose={close}
         guardOwner={guardOwner}
-        locked={command.busy || loading || settlement.loading}
+        locked={closeLocked}
         footer={
           <>
-            <Button disabled={command.busy || loading || settlement.loading} onClick={close}>
+            <Button disabled={closeLocked} onClick={close}>
               {done ? '关闭' : '取消'}
             </Button>
             {!done && result && (
@@ -314,11 +316,25 @@ function CalendarRangeDialog({ month, defaultPeriods, command, onClose, settleme
             {!done && (
               <CommandAction pending={command.unconfirmed} busy={command.busy} locked={disabled} onReplay={replayRange}>
                 {result ? (
-                  <Button icon="check" className="btn primary" busy={disabled} reason={reason} onClick={confirmRange}>
+                  <Button
+                    icon="check"
+                    className="btn primary"
+                    busy={command.busy}
+                    disabled={disabled}
+                    reason={reason}
+                    onClick={confirmRange}
+                  >
                     确认全部 {result.data.counts.selected} 天
                   </Button>
                 ) : (
-                  <Button type="submit" form={formId} icon="list-checks" className="btn primary" busy={disabled}>
+                  <Button
+                    type="submit"
+                    form={formId}
+                    icon="list-checks"
+                    className="btn primary"
+                    busy={loading}
+                    disabled={disabled}
+                  >
                     {command.revoked ? '重新预检' : '预检变更'}
                   </Button>
                 )}

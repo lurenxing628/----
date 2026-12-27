@@ -8,7 +8,6 @@ import PointContract from './PointContract.js';
 import ActualGanttCanvas from './ActualGanttCanvas.jsx';
 import GanttGraphLayer from './GanttGraphLayer.jsx';
 import Hours from './shared/hours.js';
-import { currentReportValue } from './WorkbenchFormat.js';
 
 function emptyReports(row, mode) {
   const execution = row.item.execution;
@@ -36,6 +35,8 @@ function Bar({
   visibleMarks,
   model,
   width,
+  left,
+  viewport,
   printing,
   selected,
   active,
@@ -147,6 +148,7 @@ function Bar({
       }
     : { left: box.hitLeft, width: box.hitWidth, top: mark.y, height: mark.height };
   const faceStyle = printing ? { left: 0, width: '100%' } : { left: box.faceLeft, width: box.paintWidth };
+  const label = M.markLabel(mark, row.item, box, left, viewport);
   return (
     <button
       type="button"
@@ -171,19 +173,12 @@ function Bar({
       onKeyDown={keyDown}
     >
       <span className="fg-mark-face" style={faceStyle}>
-        {size >= 55 && mark.kind !== 'plan' && (
-          <>
-            <span>{mark.report.report_no}</span>
-            {size >= 150 && (
-              <span>
-                {currentReportValue(mark.report.completed_quantity, (value) => M.number(value) + ' 件') +
-                  (M.processingHoursApply(row.item)
-                    ? ' · ' + currentReportValue(mark.report.effective_processing_hours, M.hours)
-                    : '')}
-              </span>
-            )}
-          </>
-        )}
+        {label &&
+          label.lines.map((line, index) => (
+            <span key={index} style={printing ? undefined : { marginLeft: label.offset, width: label.width }}>
+              {line}
+            </span>
+          ))}
       </span>
     </button>
   );
@@ -297,6 +292,8 @@ function Rows({
               visibleMarks,
               model,
               width,
+              left,
+              viewport,
               printing,
               active,
               onSelect,

@@ -73,7 +73,7 @@ function DraftScenarios({ id, draftRef, draftName, disabled, onOpen, openReason,
           {draftName} 的已存方案
         </h3>
         <div className="tt-tools">
-          <U.Button icon="refresh-cw" aria-label="刷新本草稿方案列表" busy={read.loading} onClick={reset} />
+          <U.Button icon="refresh-cw" aria-label="刷新本草稿方案列表" disabled={read.loading} onClick={reset} />
           <U.Button icon="x" aria-label={'收起 ' + draftName + ' 的已存方案'} onClick={onClose}>
             收起
           </U.Button>
@@ -203,23 +203,24 @@ function CatalogDiscardModal({ target, liveRow, commands, basis, listLoading, on
   return (
     <U.Modal
       title="确认放弃草稿"
-      icon="x"
+      icon="trash-2"
       locked={commands.busy}
       guardOwner={guardOwner}
       onClose={close}
       footer={
         <>
-          <U.Button icon="x" disabled={commands.busy} onClick={close}>
+          <U.Button disabled={commands.busy} onClick={close}>
             取消
           </U.Button>
           <U.Button icon="refresh-cw" disabled={commands.busy || listLoading} onClick={onRefreshList}>
             刷新列表
           </U.Button>
           <U.Button
-            className="btn primary"
-            icon={commands.unconfirmed ? 'refresh-cw' : 'x'}
+            className={commands.unconfirmed ? 'btn primary' : 'btn danger'}
+            icon={commands.unconfirmed ? 'refresh-cw' : 'trash-2'}
             busy={commands.busy}
             reason={unavailableReason || (lapse ? catalogDiscardLapseReasons[lapse] : '')}
+            reasonDisplay={unavailableReason ? 'tooltip' : 'inline'}
             disabled={confirmDisabled}
             onClick={submit}
           >
@@ -437,8 +438,7 @@ function Directory({ revision, onOpen, openReason, filterBase, fixedBase, disabl
           <U.Button
             icon="refresh-cw"
             aria-label="刷新试调列表"
-            disabled={discardCommands.busy}
-            busy={read.loading}
+            disabled={discardCommands.busy || read.loading}
             onClick={() => {
               setDiscardNotice('');
               reset();
@@ -542,7 +542,8 @@ function Directory({ revision, onOpen, openReason, filterBase, fixedBase, disabl
                         </U.Button>
                         {isDrafts && r.status === 'editing' && (
                           <U.Button
-                            icon="x"
+                            icon="trash-2"
+                            className="btn danger"
                             data-trial-discard={draftRef}
                             disabled={actionsDisabled || read.loading || !canDiscard}
                             onClick={() => openDiscard(liveRow)}
@@ -653,8 +654,7 @@ function SourceCatalog({ onSelect, selected, disabled = false }) {
           <U.Button
             icon="refresh-cw"
             aria-label="刷新来源列表"
-            disabled={disabled}
-            busy={read.loading}
+            disabled={disabled || read.loading}
             onClick={() => {
               setQ({});
               refresh();
@@ -864,7 +864,7 @@ function Create({ initialBase, initialLabel = '', initialScope, commands, onClos
       locked={commands.busy}
       footer={
         <>
-          <U.Button icon="x" disabled={commands.busy} onClick={close}>
+          <U.Button disabled={commands.busy} onClick={close}>
             取消
           </U.Button>
           {onExisting && (
@@ -1019,7 +1019,7 @@ function Refresh({ data, commands, onClose }) {
       locked={commands.busy}
       footer={
         <>
-          <U.Button icon="x" disabled={commands.busy} onClick={close}>
+          <U.Button disabled={commands.busy} onClick={close}>
             取消
           </U.Button>
           <U.Button icon="refresh-cw" disabled={actionBusy} onClick={recheck}>

@@ -582,9 +582,8 @@ function ProcessRouteEntry({
               {done || retired ? '关闭' : '取消'}
             </Button>
             <Button
-              icon="search"
-              busy={busy}
-              disabled={blocked || retired || !!review || loadFailed || stale}
+              icon="list-checks"
+              disabled={busy || blocked || retired || !!review || loadFailed || stale}
               reason={preflightReason}
               reasonDisplay="tooltip"
               onClick={preflight}
@@ -598,7 +597,8 @@ function ProcessRouteEntry({
               onReplay={replayRoute}
             >
               <Button
-                icon="check"
+                busy={active && command.busy}
+                icon="save"
                 className="btn primary"
                 disabled={blocked || busy || retired}
                 reason={saveReason}

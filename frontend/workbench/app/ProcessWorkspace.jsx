@@ -9,7 +9,7 @@ import APSProcessAPI from './ProcessAPI.js';
 import { useQuery } from './shared/session/query.js';
 import { useWriteBasis } from './shared/session/write-basis.js';
 import { useWriteSettlement } from './shared/session/write-settlement.js';
-import { Button, Icon, Issues, EmptyState } from './ResourceControls.jsx';
+import { Button, Search, Issues, EmptyState } from './ResourceControls.jsx';
 import FileButtons from './ProcessControls.jsx';
 import { scopeKeys as readScopeKeys } from './ProcessReadView.js';
 import ResourceTableHeader from './ResourceTableHeader.jsx';
@@ -23,7 +23,7 @@ import ProcessSupplierReassignDialog from './ProcessSupplierReassignDialog.jsx';
 import ProcessDetail from './ProcessDetail.jsx';
 import { SavedNotice } from './ResourceForms.jsx';
 
-const PROCESS_FIXED_WIDTHS = { selection: 44, actions: 190 };
+const PROCESS_FIXED_WIDTHS = { selection: 44, actions: 216 };
 
 function Pipeline({ entity }) {
   const w = entity.workflow;
@@ -244,10 +244,10 @@ function ProcessTable({
                   )}
                 </td>
                 <td className="wb-col-actions">
-                  <div className="wb-actions" style={{ flexWrap: 'wrap' }}>
+                  <div className="wb-actions">
                     <Button
-                      className="linkbtn"
-                      icon="arrow-right"
+                      className="mini"
+                      icon="chevron-right"
                       disabled={disabled || loading}
                       aria-label={'浏览步骤 ' + row.business_code}
                       onClick={() => onOpen(row.ref)}
@@ -259,7 +259,7 @@ function ProcessTable({
                       }
                     </Button>
                     <Button
-                      className="mini"
+                      className="mini danger"
                       icon="trash-2"
                       disabled={disabled || loading}
                       aria-label={'删除 ' + row.business_code}
@@ -469,27 +469,20 @@ function ProcessWorkspace({ onCommitted, onNavigate, admittedContext, rememberEn
             if (!blocked) filter({ query: search });
           }}
         >
-          <label className="search">
-            <span className="ic">
-              <Icon name="search" />
-            </span>
-            <input
-              type="search"
-              aria-label="搜索图号、名称、路线"
-              placeholder="搜索图号、名称、路线…"
-              value={search}
-              disabled={blocked}
-              onChange={(event) => setSearch(event.target.value)}
-            />
-          </label>
+          <Search
+            aria-label="搜索图号、名称、路线"
+            placeholder="图号、名称、路线"
+            value={search}
+            disabled={blocked}
+            onChange={(event) => setSearch(event.target.value)}
+          />
           <Button type="submit" icon="search" disabled={blocked}>
             搜索
           </Button>
           <Button
             icon="refresh-cw"
             aria-label="刷新工艺列表"
-            disabled={blocked}
-            busy={list.loading}
+            disabled={blocked || list.loading}
             onClick={refreshFirstPage}
           />
           <span className="tb-spacer" />
@@ -502,7 +495,7 @@ function ProcessWorkspace({ onCommitted, onNavigate, admittedContext, rememberEn
               icon="plus"
               className="btn primary"
               disabled={blocked || list.loading}
-              reason={A.createReason(createContext)}
+              reason={list.loading ? undefined : A.createReason(createContext)}
               onClick={() => action('create')}
             >
               新增零件

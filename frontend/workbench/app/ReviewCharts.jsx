@@ -13,16 +13,15 @@ function insightHours(value) {
 }
 
 // disabled：报表读取进行中或还没有当前结果；按资源筛选和资源工时翻页要接着当前结果，这时不放开。
-function ResourceHours({ data, onSelect, view, onChange, loading, disabled }) {
+function ResourceHours({ data, onSelect, view, onChange, disabled }) {
   const { kind, page } = view;
-  const hasResult = Boolean(data);
-  const rows = data ? data.resources[kind === 'machine' ? 'machines' : 'people'] : [],
+  const rows = data.resources[kind === 'machine' ? 'machines' : 'people'],
     pages = Math.max(1, Math.ceil(rows.length / 6));
   const current = Math.min(page, pages),
     maximum = Math.max(1, ...rows.map((row) => row.known_effective_processing_hours || 0));
   const visible = rows.slice((current - 1) * 6, current * 6);
   const field = kind === 'machine' ? 'actual_machine_ref' : 'actual_operator_ref';
-  const activeActualRef = data ? data.scope[field] : null;
+  const activeActualRef = data.scope[field];
   const selectedRow = visible.find((row) => resourceKey(row) === activeActualRef);
   const toggle = (row) => {
     onSelect({ [field]: row === selectedRow ? null : resourceKey(row) });
@@ -96,30 +95,29 @@ function ResourceHours({ data, onSelect, view, onChange, loading, disabled }) {
             </div>
           );
         })}
-        {!rows.length && (loading || hasResult) && (
-          <EmptyState
-            kind={loading ? 'loading' : 'empty'}
-            title={loading ? '正在加载...' : '当前范围没有资源工时记录'}
-          />
-        )}
+        {!rows.length && <EmptyState title="当前范围没有资源工时记录" />}
       </div>
-      <Pager
-        page={data ? current : page}
-        pages={data ? pages : undefined}
-        total={data ? rows.length : undefined}
-        size={6}
-        unit="组"
-        label="资源工时"
-        disabled={disabled}
-        onPage={(number) => onChange({ kind, page: number })}
-      />
-      <p className="er-method">点击资源可按该资源筛选明细，再次点击取消。</p>
-      {!loading && hasResult && (
-        <Table
-          selectedRow={selectedRow}
-          data={{ topic: kind === 'machine' ? 'machines' : 'people', rows: visible, columns: resourceColumns() }}
-          title={kind === 'machine' ? '当前筛选范围的设备工时' : '当前筛选范围的人员工时'}
+      {pages > 1 && (
+        <Pager
+          page={current}
+          pages={pages}
+          total={rows.length}
+          size={6}
+          unit="组"
+          label="资源工时"
+          disabled={disabled}
+          onPage={(number) => onChange({ kind, page: number })}
         />
+      )}
+      {rows.length > 0 && (
+        <>
+          <p className="er-method">点击资源可按该资源筛选明细，再次点击取消。</p>
+          <Table
+            selectedRow={selectedRow}
+            data={{ topic: kind === 'machine' ? 'machines' : 'people', rows: visible, columns: resourceColumns() }}
+            title={kind === 'machine' ? '当前筛选范围的设备工时' : '当前筛选范围的人员工时'}
+          />
+        </>
       )}
     </section>
   );
@@ -128,7 +126,7 @@ function ResourceHours({ data, onSelect, view, onChange, loading, disabled }) {
 // expanded：执行复盘页把图表当主体，直接展开，不再折叠；报表中心仍是可折叠的辅助区。
 // data 是展示用的报表结果（读取期间是上一次读回的）；disabled 时钻取明细、按资源筛选与资源工时翻页都不放开。
 // onChange 只报用户点开或收起：open 由渲染设定（恢复展开）时也会触发 toggle 事件，与 open 相同的不报。
-function Charts({
+export default function ReviewCharts({
   data,
   open,
   onChange,
@@ -136,8 +134,7 @@ function Charts({
   onActualResource,
   resourceView,
   onResourceView,
-  expanded = false,
-  loading,
+  expanded,
   disabled,
 }) {
   const toggle = (event) => {
@@ -149,82 +146,62 @@ function Charts({
         <summary>{title}</summary>
       </details>
     );
-  const hasResult = Boolean(data);
-  const insights = data ? data.charts.insights : null;
-  const points = data
-    ? data.charts.trend.map((row) => ({
-        time: new Date(row.date + 'T00:00:00').getTime(),
-        label: row.date,
-        planned: row.planned,
-        actual: row.actual,
-      }))
-    : [];
-  let hasDistributionData = false;
-  const items = (rows, tone) =>
-    rows.map((row) => {
-      if (row.count > 0) hasDistributionData = true;
-      return { ...row, id: row.label, tone };
-    });
-  const finish = data ? items(data.charts.finish, 'info') : [];
-  const aging = data ? items(data.charts.aging, 'warning') : [];
-  const bothDistributionsEmpty = hasResult && !loading && !hasDistributionData;
+  const { insights, trend, finish, aging } = data.charts;
+  const points = trend.map((row) => ({
+    time: Date.parse(row.date),
+    label: row.date,
+    planned: row.planned,
+    actual: row.actual,
+  }));
+  const bothDistributionsEmpty = !finish.some((row) => row.count) && !aging.some((row) => row.count);
   const body = (
     <>
       <div className="er-overview-grid">
         <section className="er-section er-trend">
           <h3>计划与实际累计完工</h3>
-          <TrendChart points={points} label="范围内工序累计完工" loading={loading} hasResult={hasResult} />
+          <TrendChart points={points} label="范围内工序累计完工" />
         </section>
         <section className="er-section er-insights">
           <h3>记录要点</h3>
-          {insights && (
-            <>
-              <p>
-                已完工但超期 {insights.finish_late} 道；到期未完工 {insights.unclosed_due} 道。
-              </p>
-              <p>逐次报工 {insights.production_reports} 条。</p>
-              {!noFeedback(insights) && (
-                <p>
-                  {insights.processing_hours_applicable === false ? (
-                    '外协工序不计有效加工工时。'
-                  ) : insights.unknown_hour_events > 0 ? (
-                    <>
-                      已记录有效加工工时 {insightHours(insights.known_effective_processing_hours)}（另有{' '}
-                      {insights.unknown_hour_events} 条工时未填）。
-                    </>
-                  ) : (
-                    <>有效加工工时 {insightHours(insights.effective_processing_hours)}。</>
-                  )}
-                </p>
+
+          <p>
+            已完工但超期 {insights.finish_late} 道；到期未完工 {insights.unclosed_due} 道。
+          </p>
+          <p>逐次报工 {insights.production_reports} 条。</p>
+          {!noFeedback(insights) && (
+            <p>
+              {insights.processing_hours_applicable === false ? (
+                '外协工序不计有效加工工时。'
+              ) : insights.unknown_hour_events > 0 ? (
+                <>
+                  已记录有效加工工时 {insightHours(insights.known_effective_processing_hours)}（另有{' '}
+                  {insights.unknown_hour_events} 条工时未填）。
+                </>
+              ) : (
+                <>有效加工工时 {insightHours(insights.effective_processing_hours)}。</>
               )}
-              <div className="rw-actions">
-                {[
-                  ['finish_late', '超期完工明细'],
-                  ['unclosed', '到期未完工明细'],
-                  [data.scope.focus, '工序明细'],
-                ].map(([focus, label]) => (
-                  <Button
-                    key={label}
-                    icon="arrow-right"
-                    disabled={disabled}
-                    onClick={() => onDrill('delivery', { focus })}
-                  >
-                    {label}
-                  </Button>
-                ))}
-              </div>
-            </>
+            </p>
           )}
+          <div className="rw-actions">
+            {[
+              ['finish_late', '超期完工明细'],
+              ['unclosed', '到期未完工明细'],
+              [data.scope.focus, '工序明细'],
+            ].map(([focus, label]) => (
+              <Button key={label} icon="arrow-right" disabled={disabled} onClick={() => onDrill('delivery', { focus })}>
+                {label}
+              </Button>
+            ))}
+          </div>
         </section>
       </div>
       <div className="er-distribution-grid">
-        <DistributionChart items={finish} label="已完工时间偏差" loading={loading} hasResult={hasResult} />
-        <DistributionChart items={aging} label="到期未完工已过时长" loading={loading} hasResult={hasResult} />
+        <DistributionChart items={finish} tone="info" label="已完工时间偏差" />
+        <DistributionChart items={aging} tone="warning" label="到期未完工已过时长" />
       </div>
       <p className="er-method">按当前完工记录汇总每日累计完工数；到期未完工时长从计划完工时间起计算。</p>
       <ResourceHours
         data={data}
-        loading={loading}
         disabled={disabled}
         onSelect={onActualResource}
         view={resourceView}
@@ -251,8 +228,3 @@ function Charts({
     </details>
   );
 }
-
-const ReviewCharts = Charts;
-
-export { ReviewCharts, Charts, ResourceHours };
-export default ReviewCharts;

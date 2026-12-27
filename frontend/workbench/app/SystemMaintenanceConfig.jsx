@@ -1,11 +1,12 @@
-import { Modal, useFormErrorReveal, useRevealSignal } from './ResourceControls.jsx';
+import { Button, CommandAction, Modal, useFormErrorReveal, useRevealSignal } from './ResourceControls.jsx';
 import { fieldErrors, fieldMessages, stale } from './resource-contract.js';
 import A from './SystemMaintenanceAPI.js';
-import C from './SystemMaintenanceControls.jsx';
+import { Preferences } from './SystemMaintenanceControls.jsx';
 import { failure, reconcileDraft, reconcileNotice, sameFieldValue } from './shared/contract/kit.js';
 import React from './shared/runtime/react.js';
 import { useGuardedRun } from './shared/session/preview-session.js';
 import { useQuery } from './shared/session/query.js';
+import { WorkbenchError } from './WorkbenchReferences.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 
 const fieldKind = (field) => (field.switch ? 'exact' : 'number');
@@ -137,7 +138,7 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
               ? '请先刷新读取维护配置'
               : '';
   const readReason = readStatus && changed && !needsMerge ? '有未保存修改；' + readStatus : readStatus;
-  const reason = command.locked ? command.lockedReason : readReason;
+  const reason = command.lockedReason || readReason;
   const canSave = !reason && !command.configUnconfirmed;
   const editLocked = !canSave;
   const configActionBusy = () => command.isConfigBusy() || command.busy || configRefreshing;
@@ -196,41 +197,40 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
   });
   return (
     <div className="sm-configuration sm-configuration-full">
-      <C.Preferences {...preferences} />
+      <Preferences {...preferences} />
       <section className="sm-section sm-maintenance-config">
         <div className="sm-section-head">
           <h3>本机自动维护配置</h3>
-          <C.Button
+          <Button
             icon="refresh-cw"
-            aria-label="刷新配置"
-            busy={refreshing}
-            disabled={command.busy || configRefreshing}
+            disabled={command.busy || refreshing}
             onClick={() => refreshConfig({ discardDraft: !changed })}
-          />
+          >
+            刷新配置
+          </Button>
         </div>
-        <C.ErrorBox error={request.error} />
+        <WorkbenchError error={request.error} />
         {mergeError && (
           <div ref={mergeFeedbackRef}>
-            <C.ErrorBox error={mergeError} />
+            <WorkbenchError error={mergeError} />
           </div>
         )}
-        {refreshing && (
+        {refreshing && !draft && (
           <p className="sm-note" role="status">
-            正在读取维护配置…
+            {readReason}
           </p>
         )}
         {baseRejected && ready && (
           <div ref={configNoticeRef} className="sm-notice" role="status">
             当前维护配置数据已过期，请刷新最新配置以保留您的修改并核对差异。
             <div className="sm-actions">
-              <C.Button
+              <Button
                 icon="refresh-cw"
-                busy={refreshing}
-                disabled={command.busy || configRefreshing}
+                disabled={command.busy || refreshing}
                 onClick={() => refreshConfig({ discardDraft: false })}
               >
                 刷新最新配置（保留草稿）
-              </C.Button>
+              </Button>
             </div>
           </div>
         )}
@@ -240,14 +240,13 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
               ? '上次配置保存结果尚未确认；请先点下方「重试并核对结果」。如需改读最新配置核对差异，可刷新并保留当前草稿，或在下方放弃草稿并刷新。'
               : '上次配置保存结果尚未确认；请先点下方「重试并核对结果」，也可改读最新配置核对结果。'}
             <div className="sm-actions">
-              <C.Button
+              <Button
                 icon="refresh-cw"
-                busy={refreshing}
-                disabled={command.busy || configRefreshing}
+                disabled={command.busy || refreshing}
                 onClick={() => refreshConfig({ discardDraft: !changed })}
               >
                 {changed ? '刷新最新配置（保留草稿）' : '刷新最新配置'}
-              </C.Button>
+              </Button>
             </div>
           </div>
         )}
@@ -268,12 +267,12 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
               ))}
             </details>
             <div className="sm-actions">
-              <C.Button icon="check" disabled={command.busy || configRefreshing} onClick={acceptIncoming}>
+              <Button icon="check" disabled={command.busy || configRefreshing} onClick={acceptIncoming}>
                 采用最新配置并合并草稿
-              </C.Button>
-              <C.Button icon="rotate-ccw" disabled={command.busy || configRefreshing} onClick={requestDiscard}>
+              </Button>
+              <Button icon="rotate-ccw" disabled={command.busy || configRefreshing} onClick={requestDiscard}>
                 放弃草稿并刷新
-              </C.Button>
+              </Button>
             </div>
           </div>
         )}
@@ -371,7 +370,7 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
               ))}
             </div>
             <div className="sm-form-footer">
-              <span className="sm-meta">
+              <span className="sm-meta" role="status">
                 {readReason ||
                   (changed
                     ? '有未保存修改'
@@ -381,7 +380,7 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
               </span>
               <div className="sm-actions">
                 {!needsMerge && (
-                  <C.Button
+                  <Button
                     icon="rotate-ccw"
                     disabled={
                       command.configUnconfirmed ? command.busy || configRefreshing || !changed : !canSave || !changed
@@ -389,19 +388,28 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
                     onClick={requestDiscard}
                   >
                     放弃草稿并刷新
-                  </C.Button>
+                  </Button>
                 )}
-                <C.CommandAction
+                <CommandAction
                   pending={command.configUnconfirmed}
-                  busy={command.busy}
+                  busy={configBusy}
                   locked={command.configReplayLocked || configRefreshing}
                   replayReason={command.configReplayReason}
+                  reasonDisplay="tooltip"
                   onReplay={command.replayConfig}
                 >
-                  <C.Button icon="check" type="submit" className="btn primary" disabled={!canSave} reason={reason}>
+                  <Button
+                    icon="check"
+                    type="submit"
+                    className="btn primary"
+                    busy={configBusy}
+                    disabled={!canSave}
+                    reason={reason}
+                    reasonDisplay="tooltip"
+                  >
                     保存维护配置
-                  </C.Button>
-                </C.CommandAction>
+                  </Button>
+                </CommandAction>
               </div>
             </div>
             {validated && !validation.valid && (
@@ -427,10 +435,10 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
           onClose={() => setReplace(false)}
           footer={
             <>
-              <C.Button disabled={command.busy || configRefreshing} onClick={() => setReplace(false)}>
+              <Button disabled={command.busy || configRefreshing} onClick={() => setReplace(false)}>
                 保留草稿
-              </C.Button>
-              <C.Button
+              </Button>
+              <Button
                 icon="refresh-cw"
                 disabled={command.busy || configRefreshing}
                 onClick={() => {
@@ -439,7 +447,7 @@ function SystemMaintenanceConfig({ revision, command, active, tab, ...preference
                 }}
               >
                 放弃并刷新
-              </C.Button>
+              </Button>
             </>
           }
         >

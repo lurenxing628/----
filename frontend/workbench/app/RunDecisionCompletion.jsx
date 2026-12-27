@@ -81,7 +81,7 @@ function Issues({ row, definitions }) {
 function Support({ data, work, drill, batchRef, label, onSupport }) {
   return hasRemaining(work) && drill ? (
     <Button
-      icon="search"
+      icon="chevron-right"
       className="btn link"
       aria-label={label}
       disabled={!onSupport}

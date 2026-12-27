@@ -187,7 +187,7 @@ function WorkbenchControls() {
       }
       const rect = owner.getBoundingClientRect(),
         panel = popup.current;
-      const width = Math.min(innerWidth - 16, opened.type === 'select' ? Math.max(rect.width, 180) : 320);
+      const width = Math.min(innerWidth - 16, opened.type === 'select' ? Math.max(rect.width, 180) : 336);
       const natural = Math.min(panel ? panel.scrollHeight : 320, opened.type === 'select' ? 320 : 520);
       const below = innerHeight - rect.bottom - 12,
         above = rect.top - 12;

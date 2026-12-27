@@ -453,7 +453,15 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
                 command.replay();
               }}
             >
-              <Button form={form} type="submit" className="btn primary" disabled={saveBlocked} reason={saveBlockReason}>
+              <Button
+                busy={command.busy}
+                icon="check"
+                form={form}
+                type="submit"
+                className="btn primary"
+                disabled={saveBlocked}
+                reason={saveBlockReason}
+              >
                 核对并保存需求
               </Button>
             </CommandAction>

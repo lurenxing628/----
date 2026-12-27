@@ -95,11 +95,6 @@ html[data-theme="dark"] .plana {
     box-shadow 0.15s,
     transform 0.12s;
 }
-.plana .btn svg {
-  width: 16px;
-  height: 16px;
-  flex: none;
-}
 .plana .statline {
   align-items: center;
   flex-wrap: wrap;

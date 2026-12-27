@@ -557,8 +557,9 @@ function ProcessHoursEditor({
           }}
         >
           <Button
+            busy={editorActive && command.busy}
             className="btn primary"
-            icon="check"
+            icon="save"
             disabled={blocked || retired}
             reason={stageReason}
             onClick={save}

@@ -65,8 +65,7 @@ function Export({ result, scope, query, onRefresh }) {
       <div className="rc-tools">
         <Button
           transfer="export"
-          busy={exported.busy}
-          disabled={!d}
+          disabled={!d || exported.busy}
           onClick={() => {
             setFormat('csv');
             if (!stale) exported.clear();
@@ -80,7 +79,7 @@ function Export({ result, scope, query, onRefresh }) {
       {format && (
         <ResourceControls.Modal
           title="导出候选方案"
-          icon="download"
+          icon="file-output"
           onClose={cancel}
           footer={
             <>
@@ -145,6 +144,11 @@ function Export({ result, scope, query, onRefresh }) {
     </div>
   );
 }
+const taskTabs = [
+  ['tasks', '任务安排', 'chart-gantt'],
+  ['unplanned', '未安排明细', 'circle-alert'],
+];
+const candidateTabs = [...taskTabs, ['delivery', '交付风险', 'circle-alert'], ['history', '采用记录', 'history']];
 function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial, navigation, runHistoryReturn }) {
   const M = RunCandidateModel,
     F = WorkbenchFormat,
@@ -194,12 +198,9 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
         : null;
     return { rowRef, segment, operationRef, revealPage: pageLocate.locateBoard, crossPage: pageLocate.locateBoard };
   });
-  const [tab, setTab] = React.useState(
-      (view === 'delay' ? ['tasks', 'unplanned'] : ['tasks', 'unplanned', 'delivery', 'history']).includes(
-        initialContext.candidate_tab,
-      )
-        ? initialContext.candidate_tab
-        : 'tasks',
+  const detailTabs = view === 'delay' || isReference ? taskTabs : candidateTabs;
+  const [tab, setTab] = React.useState(() =>
+      detailTabs.some(([key]) => key === initialContext.candidate_tab) ? initialContext.candidate_tab : 'tasks',
     ),
     [revision, refresh] = React.useReducer((v) => v + 1, 0);
   const [analysisPaused, setAnalysisPaused] = React.useState(false),
@@ -584,8 +585,7 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
   }
   function collapseDetails() {
     setDetailsOpen(false);
-    const button = detailsToggle.current && detailsToggle.current.querySelector('button');
-    if (button) button.focus();
+    detailsToggle.current.focus();
   }
   function lastOperation(task, nextFocus, segIndex = null) {
     const targetSeg = Number.isInteger(segIndex) && segIndex >= 0 ? segIndex : null;
@@ -730,7 +730,6 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
             {(comparison || initialContext.reference_candidate_ref || initialContext.comparison_mode) && (
               <Button
                 icon="chevron-left"
-                className="btn link"
                 onClick={() =>
                   comparison
                     ? onNavigate(comparison.view, comparison.context)
@@ -748,7 +747,6 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
             )}
             <Button
               icon="chevron-left"
-              className="btn link"
               onClick={() => onNavigate(runHistoryReturn.view, runHistoryReturn.context, runHistoryReturn.options)}
             >
               返回排产记录
@@ -769,8 +767,7 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
             <Button
               icon="refresh-cw"
               aria-label={rangeSide.refresh}
-              disabled={invalid || (!runRef && !candidateRef)}
-              busy={read.loading || directory.loading}
+              disabled={invalid || (!runRef && !candidateRef) || read.loading || directory.loading}
               onClick={reload}
             />
           </div>
@@ -992,19 +989,18 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
                         onToggleExpanded={toggle}
                         toolbarActions={
                           view === 'gantt' && (
-                            <span ref={detailsToggle}>
-                              <Button
-                                icon={detailsOpen ? 'panel-right-close' : 'panel-right-open'}
-                                aria-expanded={detailsOpen}
-                                aria-controls="candidate-gantt-detail"
-                                onClick={() => {
-                                  if (!detailsOpen) setDetailRevealOnMount(true);
-                                  setDetailsOpen(!detailsOpen);
-                                }}
-                              >
-                                {detailsOpen ? '收起详情' : '详情'}
-                              </Button>
-                            </span>
+                            <Button
+                              ref={detailsToggle}
+                              icon={detailsOpen ? 'panel-right-close' : 'panel-right-open'}
+                              aria-expanded={detailsOpen}
+                              aria-controls={detailsOpen ? 'candidate-gantt-detail' : undefined}
+                              onClick={() => {
+                                if (!detailsOpen) setDetailRevealOnMount(true);
+                                setDetailsOpen(!detailsOpen);
+                              }}
+                            >
+                              详情
+                            </Button>
                           )
                         }
                       />
@@ -1033,57 +1029,14 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
             );
           })()}
           <section aria-label={rangeSide.subject + '明细'}>
-            <div className="rc-heading">
-              <div
-                role="tablist"
-                className="rc-tabs"
-                aria-label={rangeSide.subject + '明细类别'}
-                onKeyDown={(event) => {
-                  if (event.altKey || event.ctrlKey || event.metaKey) return;
-                  const tabs = Array.from(event.currentTarget.querySelectorAll('[role="tab"]')),
-                    index = tabs.indexOf(document.activeElement);
-                  const target =
-                    event.key === 'Home'
-                      ? 0
-                      : event.key === 'End'
-                        ? tabs.length - 1
-                        : event.key === 'ArrowRight'
-                          ? (index + 1) % tabs.length
-                          : event.key === 'ArrowLeft'
-                            ? (index + tabs.length - 1) % tabs.length
-                            : -1;
-                  if (target >= 0) {
-                    event.preventDefault();
-                    tabs[target].focus();
-                    tabs[target].click();
-                  }
-                }}
-              >
-                {['tasks', 'unplanned', ...(view === 'delay' || isReference ? [] : ['delivery', 'history'])].map(
-                  (t) => (
-                    <Button
-                      key={t}
-                      role="tab"
-                      id={'rc-detail-tab-' + t}
-                      aria-controls="rc-detail-panel"
-                      tabIndex={tab === t ? 0 : -1}
-                      icon={t === 'tasks' ? 'chart-gantt' : t === 'history' ? 'history' : 'circle-alert'}
-                      aria-selected={tab === t}
-                      data-wb-print-value={tab === t ? '' : undefined}
-                      onClick={() => chooseTab(t)}
-                    >
-                      {t === 'tasks'
-                        ? '任务安排'
-                        : t === 'delivery'
-                          ? '交付风险'
-                          : t === 'history'
-                            ? '采用记录'
-                            : '未安排明细'}
-                    </Button>
-                  ),
-                )}
-              </div>
-            </div>
+            <C.DetailTabs
+              label={rangeSide.subject + '明细类别'}
+              prefix="rc-detail-tab-"
+              panel="rc-detail-panel"
+              active={tab}
+              choices={detailTabs}
+              onChange={chooseTab}
+            />
             <div role="tabpanel" id="rc-detail-panel" aria-labelledby={'rc-detail-tab-' + tab}>
               {tab === 'history' ? (
                 <>

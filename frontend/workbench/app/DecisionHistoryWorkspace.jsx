@@ -117,7 +117,7 @@ function Filters({ query, busy, onApply }) {
           </select>
         </label>
         <div className="dh-actions">
-          <C.Button type="submit" icon="search" busy={busy}>
+          <C.Button type="submit" icon="search" disabled={busy}>
             查询
           </C.Button>
           <C.Button
@@ -292,7 +292,7 @@ function MetricControls({ query, definitions, metricKey, page, busy, onMetric, o
                 </label>
               </>
             )}
-            <C.Button type="submit" busy={busy}>
+            <C.Button type="submit" disabled={busy}>
               应用时间
             </C.Button>
           </div>
@@ -480,7 +480,7 @@ function Export({ result, query, busy: reading, onRefresh }) {
   return (
     <>
       <C.Button
-        icon="download"
+        transfer="export"
         disabled={reading || exported.busy}
         onClick={() => {
           setFormat('xlsx');
@@ -494,7 +494,7 @@ function Export({ result, query, busy: reading, onRefresh }) {
       {format && (
         <C.Modal
           title="导出历史走势"
-          icon="download"
+          icon="file-output"
           onClose={cancel}
           footer={
             <>
@@ -743,7 +743,8 @@ function Session({ start, pageContext, navigation, onNavigate, renderTopics }) {
               onRefresh={reload}
             />
           )}
-          <C.Button icon="refresh-cw" busy={read.loading} aria-label="刷新历史走势" onClick={reload} />
+          <C.Button icon="refresh-cw" disabled={read.loading} aria-label="刷新历史走势" onClick={reload} />
+          {read.loading && displayData && <span role="status">正在更新历史走势…</span>}
           {read.loading && <C.Button onClick={() => setPaused(true)}>取消读取</C.Button>}
         </div>
       </header>

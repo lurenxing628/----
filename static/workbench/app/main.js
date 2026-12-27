@@ -284,10 +284,10 @@
     return dateKey(now.getFullYear(), now.getMonth() + 1, now.getDate()) + "T" + pad3(now.getHours()) + ":" + pad3(now.getMinutes()) + ":" + pad3(now.getSeconds());
   }
   var failures = /* @__PURE__ */ new WeakSet();
-  function failure(message, { code = null, fields: fields13 = [], conflicts = [], status: status2 = null, requestRef = null, confirmedUncommitted = false } = {}) {
+  function failure(message, { code = null, fields: fields11 = [], conflicts = [], status: status2 = null, requestRef = null, confirmedUncommitted = false } = {}) {
     const error = Object.assign(new Error(message), {
       code,
-      fields: fields13,
+      fields: fields11,
       conflicts,
       status: status2,
       requestRef,
@@ -1123,7 +1123,7 @@
     for (const entry of entries2) if (entry.end >= entries2[exit].end) exit = entry.segIndex;
     return { entries: entries2, exit };
   }
-  function laneFact(side, fields13) {
+  function laneFact(side, fields11) {
     const start = instant2(side.start), end = instant2(side.end), segments2 = parse2(side.occupied_segments);
     let low = start, high = end;
     if (segments2)
@@ -1131,7 +1131,7 @@
         low = Math.min(low, entry.start);
         high = Math.max(high, entry.end);
       }
-    return Object.assign(fields13, { start, end, segments: segments2, span: { start: low, end: high } });
+    return Object.assign(fields11, { start, end, segments: segments2, span: { start: low, end: high } });
   }
   var inWindow = (value6, range) => range === null || value6.start < range.end && (value6.end > range.start || value6.start === range.start);
   var onFocus = (seg, focus) => !focus || !!seg[focus.kind] && seg[focus.kind].ref === focus.ref;
@@ -3462,7 +3462,7 @@
     return own3(values, key3) ? values[key3][value6] : String(value6);
   }
   function draft(kind2, current2, category = "") {
-    const fields13 = current2 ? current2.fields : {};
+    const fields11 = current2 ? current2.fields : {};
     const result = {
       business_code: current2 ? current2.business_code : "",
       label: current2 ? current2.label : "",
@@ -3470,13 +3470,13 @@
       relationships: {}
     };
     textFields[kind2].forEach((key3) => {
-      result.fields[key3] = fields13[key3] == null ? "" : fields13[key3];
+      result.fields[key3] = fields11[key3] == null ? "" : fields11[key3];
     });
     if (kind2 === "op_type" && !current2) result.fields.category = category;
     if (statuses[kind2]) result.fields.status = current2 ? current2.status : "";
     const numField = numericFields[kind2];
     if (numField)
-      result.fields[numField.key] = current2 ? fields13[numField.key] == null ? "" : String(fields13[numField.key]) : numField.createDefault;
+      result.fields[numField.key] = current2 ? fields11[numField.key] == null ? "" : String(fields11[numField.key]) : numField.createDefault;
     relations[kind2].forEach((item) => {
       const value6 = current2 ? current2.relationships[item.key] : null;
       result.relationships[item.key] = value6 === null ? item.multiple ? [] : "" : value6;
@@ -3600,7 +3600,7 @@
   function input(kind2, value6, original2, category) {
     if (!own3(textFields, kind2)) throw failure("不支持这类资料的表单。");
     const base5 = draft(kind2, original2, category), create7 = !original2, errors = [];
-    const result = {}, fields13 = {}, relationships = {};
+    const result = {}, fields11 = {}, relationships = {};
     function bad(path3, msg) {
       errors.push({ path: path3, message: msg });
     }
@@ -3628,18 +3628,18 @@
         }
         const n = numField.parse(v);
         if (n === null) bad("fields." + key3, numField.invalid);
-        else fields13[key3] = n;
+        else fields11[key3] = n;
       } else if (key3 === "status") {
         if (v === "") bad("fields.status", "请明确选择状态。");
-        else fields13.status = v;
+        else fields11.status = v;
       } else if (key3 === "category") {
         if (v === "") bad("fields.category", "请明确选择自制或外协。");
-        else fields13.category = v;
+        else fields11.category = v;
       } else if (key3 === "default_merge_mode") {
-        fields13[key3] = v === "" ? null : v;
+        fields11[key3] = v === "" ? null : v;
       } else {
         const normalized = v.trim();
-        if (!create7 || normalized) fields13[key3] = normalized === "" ? null : normalized;
+        if (!create7 || normalized) fields11[key3] = normalized === "" ? null : normalized;
       }
     });
     relations[kind2].forEach((item) => {
@@ -3650,7 +3650,7 @@
         relationships[item.key] = v;
       } else if (!create7 || v) relationships[item.key] = v === "" ? null : v;
     });
-    if (Object.keys(fields13).length) result.fields = fields13;
+    if (Object.keys(fields11).length) result.fields = fields11;
     if (kind2 !== "material" && Object.keys(relationships).length) result.relationships = relationships;
     if (errors.length) throw failure("请核对标红的项。", { fields: errors });
     return result;
@@ -3855,6 +3855,18 @@
       ["circle", { cx: "12", cy: "12", r: "10" }],
       ["path", { d: "M12 6v6h4" }]
     ],
+    moon: [["path", { d: "M20.8 14.2A9 9 0 0 1 9.8 3.2a9 9 0 1 0 11 11Z" }]],
+    sun: [
+      ["circle", { cx: "12", cy: "12", r: "4" }],
+      ["path", { d: "M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5" }]
+    ],
+    save: [["path", { d: "M5 3h12l4 4v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM7 3v6h9V3M7 21v-8h10v8" }]],
+    locate: [
+      ["circle", { cx: "12", cy: "12", r: "8" }],
+      ["circle", { cx: "12", cy: "12", r: "2" }],
+      ["path", { d: "M12 2v4m0 12v4M2 12h4m12 0h4" }]
+    ],
+    loader: [["path", { d: "M21 12a9 9 0 1 1-9-9" }]],
     search: [
       ["path", { d: "m21 21-4.34-4.34" }],
       ["circle", { cx: "11", cy: "11", r: "8" }]
@@ -4154,34 +4166,7 @@
       renderIconNodes(nodes2)
     );
   }
-  var transferIcons = Object.freeze(
-    Object.assign(/* @__PURE__ */ Object.create(null), {
-      import: "file-input",
-      export: "file-output",
-      template: "file-down"
-    })
-  );
-  function TransferIcon({ kind: kind2 }) {
-    const name = transferIcons[kind2];
-    const nodes2 = getIconNodes(name);
-    return /* @__PURE__ */ react_default.createElement(
-      "svg",
-      {
-        className: "lucide wb-transfer-icon",
-        "data-wb-icon": name,
-        viewBox: "0 0 24 24",
-        width: 16,
-        height: 16,
-        fill: "none",
-        stroke: "currentColor",
-        strokeWidth: 2,
-        strokeLinecap: "round",
-        strokeLinejoin: "round",
-        "aria-hidden": true
-      },
-      renderIconNodes(nodes2)
-    );
-  }
+  var transferIcons = { import: "file-input", export: "file-output", template: "file-down" };
 
   // frontend/workbench/app/WorkbenchGuards.js
   var entries = /* @__PURE__ */ new Map();
@@ -4344,7 +4329,7 @@
     return userCopy(error) ? error.message : fallback;
   }
   var ERROR_ENTRY_LABELS = { code: "错误编号", status: "状态码", requestRef: "结果编号" };
-  function errorPresentation(error, { fallback = GENERIC, fields: fields13 = [], hideMessage = false } = {}) {
+  function errorPresentation(error, { fallback = GENERIC, fields: fields11 = [], hideMessage = false } = {}) {
     const message = error.message;
     const entries2 = {}, messages = [];
     if (present(message) && !userCopy(error)) entries2["原始错误信息"] = message;
@@ -4353,7 +4338,7 @@
       if (present(error[key3])) entries2[label3] = error[key3];
     });
     if (error.name && error.name !== "Error") entries2["错误类型"] = error.name;
-    fields13.forEach((field, index) => {
+    fields11.forEach((field, index) => {
       const detail5 = field.message;
       if (!detail5) return;
       if (technical(detail5)) {
@@ -4373,65 +4358,56 @@
     if (!rows2.length) return null;
     return /* @__PURE__ */ react_default.createElement("details", { ref, className: "wb-ref" }, /* @__PURE__ */ react_default.createElement("summary", null, label3), /* @__PURE__ */ react_default.createElement("dl", null, rows2.map(([name, item], index) => /* @__PURE__ */ react_default.createElement("div", { key: index }, /* @__PURE__ */ react_default.createElement("dt", null, name), /* @__PURE__ */ react_default.createElement("dd", null, /* @__PURE__ */ react_default.createElement("code", null, text3(item)))))));
   });
-  var WorkbenchError = react_default.forwardRef(function WorkbenchError2({ error, fallback, fields: fields13 = [], hideMessage = false }, ref) {
+  var WorkbenchError = react_default.forwardRef(function WorkbenchError2({ error, fallback, fields: fields11 = [], hideMessage = false }, ref) {
     if (!error) return null;
-    const { messages, entries: entries2 } = errorPresentation(error, { fallback, fields: fields13, hideMessage });
+    const { messages, entries: entries2 } = errorPresentation(error, { fallback, fields: fields11, hideMessage });
     if (!messages.length) return /* @__PURE__ */ react_default.createElement(WorkbenchReference, { ref, entries: entries2, label: "查看技术详情" });
     return /* @__PURE__ */ react_default.createElement("div", { ref, className: "wb-error", role: "alert" }, messages.map((message, index) => /* @__PURE__ */ react_default.createElement("div", { key: index }, message)), /* @__PURE__ */ react_default.createElement(WorkbenchReference, { entries: entries2 }));
   });
 
   // frontend/workbench/app/ResourceControls.jsx
-  function Search({ className = "", ...props }) {
+  var Search = react_default.forwardRef(function Search2({ className = "", ...props }, ref) {
     const generated = react_default.useId(), id = props.id || generated;
-    return /* @__PURE__ */ react_default.createElement("label", { htmlFor: id, className: "search wb-search " + className }, /* @__PURE__ */ react_default.createElement(WorkbenchIcon, { name: "search" }), /* @__PURE__ */ react_default.createElement("input", { ...props, id, type: "search" }));
-  }
+    return /* @__PURE__ */ react_default.createElement("label", { htmlFor: id, className: "search wb-search " + className }, /* @__PURE__ */ react_default.createElement(WorkbenchIcon, { name: "search" }), /* @__PURE__ */ react_default.createElement("input", { ...props, ref, id, type: "search" }));
+  });
   var launcher = null;
-  function Button({
-    icon,
-    transfer,
-    children,
-    reason: reason3,
-    reasonDisplay = "inline",
-    busy,
-    className = "btn",
-    onClick,
-    ...props
-  }) {
-    if (reasonDisplay !== "inline" && reasonDisplay !== "tooltip")
-      throw new TypeError("Unknown reasonDisplay: " + reasonDisplay);
-    const reasonId = react_default.useId(), inlineReason = reason3 && reasonDisplay === "inline", hiddenReason = reason3 && reasonDisplay === "tooltip";
-    const blocked5 = !!hiddenReason && !busy && !props.disabled;
+  var Button = react_default.forwardRef(function Button2({ icon, transfer, children, reason: reason3, reasonDisplay = "inline", busy, className = "btn", onClick, ...props }, ref) {
+    const reasonId = react_default.useId(), inlineReason = reason3 && reasonDisplay === "inline", disabled = busy || props.disabled || Boolean(inlineReason), blocked5 = reason3 && !disabled;
+    const iconName = transfer ? transferIcons[transfer] : icon;
     const title6 = reason3 || props.title || (typeof children === "string" ? children : props["aria-label"]);
-    if (className.split(/\s+/).includes("primary"))
-      className = Array.from(new Set(className.split(/\s+/).concat(["wb-action", "wb-primary"]))).join(" ");
+    const classes = new Set(className.split(/\s+/));
+    if (classes.has("primary")) classes.add("wb-action").add("wb-primary");
+    if (transfer) classes.add("wb-action");
+    if (iconName && children == null) classes.add("wb-icon-only");
     function activate(event) {
-      launcher = event.currentTarget;
       if (blocked5) {
         event.preventDefault();
         return;
       }
+      launcher = event.currentTarget;
       if (onClick) onClick(event);
     }
-    return /* @__PURE__ */ react_default.createElement("span", { title: title6, className: inlineReason ? "wb-button-reason" : "wb-button-host" }, /* @__PURE__ */ react_default.createElement(
+    const button = /* @__PURE__ */ react_default.createElement(
       "button",
       {
         ...props,
+        ref,
         type: props.type || "button",
-        className: className + (transfer ? " wb-action wb-transfer" : ""),
-        "data-wb-transfer": transfer,
-        "data-wb-disabled-reason": reason3 || void 0,
-        disabled: busy || props.disabled || !!reason3 && !blocked5,
+        className: Array.from(classes).join(" "),
+        disabled,
         "aria-disabled": blocked5 || void 0,
         onClick: activate,
         title: title6,
-        "aria-label": props["aria-label"] || (reason3 && !inlineReason && typeof children === "string" ? children + "：" + reason3 : void 0),
         "aria-busy": busy || void 0,
-        "aria-describedby": [props["aria-describedby"], (inlineReason || hiddenReason) && reasonId].filter(Boolean).join(" ") || void 0
+        "aria-describedby": [props["aria-describedby"], reason3 && reasonId].filter(Boolean).join(" ") || void 0
       },
-      transfer ? /* @__PURE__ */ react_default.createElement(TransferIcon, { kind: transfer }) : icon && /* @__PURE__ */ react_default.createElement(WorkbenchIcon, { name: icon }),
-      children
-    ), inlineReason && /* @__PURE__ */ react_default.createElement("span", { id: reasonId, className: "wb-reason", role: "status" }, reason3), hiddenReason && /* @__PURE__ */ react_default.createElement("span", { id: reasonId, className: "wb-visually-hidden" }, reason3));
-  }
+      iconName && /* @__PURE__ */ react_default.createElement(WorkbenchIcon, { name: busy ? "loader" : iconName }),
+      children,
+      reason3 && !inlineReason && /* @__PURE__ */ react_default.createElement("span", { id: reasonId, hidden: true }, reason3)
+    );
+    if (!inlineReason) return button;
+    return /* @__PURE__ */ react_default.createElement("span", { className: "wb-button-reason" }, button, /* @__PURE__ */ react_default.createElement("span", { id: reasonId, className: "wb-reason", role: "status" }, reason3));
+  });
   function CommandAction({ pending: pending2, busy = false, locked = false, replayReason = "", onReplay, children, ...props }) {
     if (!pending2) return children;
     return /* @__PURE__ */ react_default.createElement(
@@ -4451,9 +4427,9 @@
   }
   var ErrorBox = react_default.forwardRef(function ErrorBox2({ error, excludePaths = [] }, ref) {
     if (!error) return null;
-    const all = resource_contract_default.fieldErrors(error), fields13 = all.filter((row) => !excludePaths.includes(row.path));
+    const all = resource_contract_default.fieldErrors(error), fields11 = all.filter((row) => !excludePaths.includes(row.path));
     const hideMessage = all.some((row) => excludePaths.includes(row.path) && row.message === error.message);
-    return /* @__PURE__ */ react_default.createElement(WorkbenchError, { ref, error, fields: fields13, hideMessage });
+    return /* @__PURE__ */ react_default.createElement(WorkbenchError, { ref, error, fields: fields11, hideMessage });
   });
   function Field({ label: label3, path: path3, error, required, full, hint, children }) {
     const generated = react_default.useId(), child = react_default.Children.only(children), id = child.props.id || generated;
@@ -4699,8 +4675,8 @@
   function useRevealSignal() {
     const [signal, setSignal] = react_default.useState(null);
     const trigger = react_default.useCallback((problem = null) => {
-      const fields13 = resource_contract_default.fieldErrors(problem);
-      setSignal(fields13.length ? { fields: fields13, __localReveal: true } : { __localReveal: true });
+      const fields11 = resource_contract_default.fieldErrors(problem);
+      setSignal(fields11.length ? { fields: fields11, __localReveal: true } : { __localReveal: true });
     }, []);
     const clear = react_default.useCallback(() => setSignal(null), []);
     return react_default.useMemo(() => ({ signal, trigger, clear }), [signal, trigger, clear]);
@@ -4988,7 +4964,7 @@
           ref,
           tabIndex: -1
         },
-        /* @__PURE__ */ react_default.createElement("div", { className: "modal-head" }, /* @__PURE__ */ react_default.createElement("span", { className: "modal-ico" }, /* @__PURE__ */ react_default.createElement(WorkbenchIcon, { name: icon })), /* @__PURE__ */ react_default.createElement("div", { className: "wb-modal-title" }, /* @__PURE__ */ react_default.createElement("div", { className: "modal-h2", id: labelId || id }, title6)), /* @__PURE__ */ react_default.createElement("span", { className: "wb-modal-close" }, /* @__PURE__ */ react_default.createElement(
+        /* @__PURE__ */ react_default.createElement("div", { className: "modal-head" }, /* @__PURE__ */ react_default.createElement("span", { className: "modal-ico" }, /* @__PURE__ */ react_default.createElement(WorkbenchIcon, { name: icon })), /* @__PURE__ */ react_default.createElement("div", { className: "wb-modal-title" }, /* @__PURE__ */ react_default.createElement("div", { className: "modal-h2", id: labelId || id }, title6)), /* @__PURE__ */ react_default.createElement(
           Button,
           {
             className: "modal-x",
@@ -4997,9 +4973,11 @@
             onClick: () => {
               if (canClose()) entry.current.close();
             },
+            disabled: locked,
+            reasonDisplay: "tooltip",
             reason: locked ? "正在处理中，请稍候。" : ""
           }
-        ))),
+        )),
         children,
         /* @__PURE__ */ react_default.createElement("div", { className: "modal-f wb-actions wb-modal-footer" }, footer)
       )
@@ -5053,18 +5031,7 @@
     return result || current2;
   }
   var CHOICE_SEARCH_DEBOUNCE_MS = 250;
-  function Choice({
-    field,
-    value: value6,
-    original: original2,
-    selectedMeta,
-    refreshedMeta,
-    onChange,
-    disabled,
-    onCatalog,
-    catalogBusy,
-    error
-  }) {
+  function Choice({ field, value: value6, original: original2, selectedMeta, refreshedMeta, onChange, disabled, onCatalog, error }) {
     const [search, setSearch] = react_default.useState("");
     const [composing, setComposing] = react_default.useState(false);
     const [applied, setApplied] = react_default.useState({ query: "", page: 1, snapshot: void 0 });
@@ -5347,17 +5314,7 @@
       /* @__PURE__ */ react_default.createElement(ErrorBox, { error: request.error }),
       request.error && /* @__PURE__ */ react_default.createElement(Button, { disabled, onClick: commitLatestFirstPage }, "刷新选项"),
       response && /* @__PURE__ */ react_default.createElement(Pager, { page: response.data.page, unit: "项", label: field.label, disabled: pagingDisabled, onPage: changePage }),
-      field.catalog && /* @__PURE__ */ react_default.createElement(
-        Button,
-        {
-          icon: "plus",
-          busy: catalogBusy,
-          disabled,
-          onClick: () => onCatalog(field, applyCatalogChanges)
-        },
-        "维护",
-        field.label
-      )
+      field.catalog && /* @__PURE__ */ react_default.createElement(Button, { icon: "plus", disabled, onClick: () => onCatalog(field, applyCatalogChanges) }, "维护", field.label)
     );
   }
   var titles = { empty: "暂无记录", filtered: "当前筛选没有匹配项", loading: "正在读取…", error: "读取未完成" };
@@ -6486,6 +6443,19 @@
       "备注：" + (report.remark || "未填写")
     ]);
   }
+  function markLabel(mark, item, { paintLeft, paintWidth }, left, viewport) {
+    if (mark.kind !== "actual") return null;
+    const start = Math.max(paintLeft, left);
+    const width = Math.min(paintLeft + paintWidth, left + viewport) - start;
+    if (width < 55) return null;
+    const { report } = mark;
+    const lines = [report.report_no];
+    if (width >= 150)
+      lines.push(
+        currentReportValue(report.completed_quantity, (value6) => number3(value6) + " 件") + (processingHoursApply(item) ? " · " + currentReportValue(report.effective_processing_hours, hours3) : "")
+      );
+    return { offset: start - paintLeft, width, lines };
+  }
   function markTitle(mark, item, labels9, critical = false) {
     let byItem = markTitles.get(labels9);
     if (!byItem) markTitles.set(labels9, byItem = /* @__PURE__ */ new WeakMap());
@@ -6520,7 +6490,6 @@
     lateLabels: ACTUAL_GANTT_LATE_FILTER_LABELS,
     feedbackLabels: ACTUAL_GANTT_FEEDBACK_FILTER_LABELS,
     isExternal: isExternal2,
-    processingHoursApply,
     laneId,
     taskLaneId,
     finishDeviation,
@@ -6539,6 +6508,7 @@
     graphLocations,
     tickLabel,
     describe,
+    markLabel,
     markTitle,
     metrics
   };
@@ -6556,11 +6526,11 @@
     onFit,
     onLocate,
     canLocateSelected,
+    detailsOpen,
     focusTarget,
     onFocusRecent,
     onExport,
-    exportReady,
-    busy
+    exportReady
   }) {
     const allCollapsed = model.groups.length > 0 && model.groups.every((g) => g.collapsed);
     const summary2 = data.execution_summary;
@@ -6584,17 +6554,17 @@
         })
       },
       label3
-    ))), /* @__PURE__ */ react_default.createElement("label", { className: "fg-search" }, /* @__PURE__ */ react_default.createElement(WorkbenchIcon, { name: "search" }), /* @__PURE__ */ react_default.createElement(
-      "input",
+    ))), /* @__PURE__ */ react_default.createElement(
+      Search,
       {
-        type: "search",
+        className: "fg-search",
         "aria-label": "搜索现场甘特",
-        placeholder: "批次 / 工序 / 设备 / 人员 / 外协供应商",
+        placeholder: "批次、工序、设备、人员、外协供应商",
         maxLength: 200,
         value: view2.query,
         onChange: (e) => patch({ query: e.target.value })
       }
-    )), /* @__PURE__ */ react_default.createElement("span", { className: "fg-muted", "data-actual-count": true }, model.groups.length, " 组 · ", model.items.length, " / ", data.task_count, " 道工序"), /* @__PURE__ */ react_default.createElement("label", { className: "fg-late-filter" }, WorkbenchTerms_default.overdue, /* @__PURE__ */ react_default.createElement(
+    ), /* @__PURE__ */ react_default.createElement("span", { className: "fg-muted", "data-actual-count": true }, model.groups.length, " 组 · ", model.items.length, " / ", data.task_count, " 道工序"), /* @__PURE__ */ react_default.createElement("label", { className: "fg-late-filter" }, WorkbenchTerms_default.overdue, /* @__PURE__ */ react_default.createElement(
       "select",
       {
         "aria-label": WorkbenchTerms_default.overdue + "筛选",
@@ -6602,7 +6572,7 @@
         onChange: (e) => patch({ late: e.target.value })
       },
       Object.entries(ActualGanttModel_default.lateLabels).map(([key3, label3]) => /* @__PURE__ */ react_default.createElement("option", { key: key3, value: key3 }, label3, " (", counts[key3], ")"))
-    )), /* @__PURE__ */ react_default.createElement("label", { className: "fg-feedback-filter" }, "报工状态", /* @__PURE__ */ react_default.createElement("select", { "aria-label": "报工状态筛选", value: view2.feedback, onChange: (e) => patch({ feedback: e.target.value }) }, Object.entries(ActualGanttModel_default.feedbackLabels).map(([key3, label3]) => /* @__PURE__ */ react_default.createElement("option", { key: key3, value: key3 }, label3, " (", feedbackCounts[key3], ")")))), /* @__PURE__ */ react_default.createElement(Button, { transfer: "export", busy, disabled: !exportReady || !model.items.length, onClick: onExport }, "导出")), /* @__PURE__ */ react_default.createElement("div", { className: "fg-toolbar-chart" }, /* @__PURE__ */ react_default.createElement("div", { className: "fg-legend" }, /* @__PURE__ */ react_default.createElement("span", { className: "fg-lg" }, /* @__PURE__ */ react_default.createElement("i", { className: "fg-sw-plan" }), "原计划"), /* @__PURE__ */ react_default.createElement("span", { className: "fg-lg" }, /* @__PURE__ */ react_default.createElement("i", { className: "fg-sw-act" }), "实际报工")), /* @__PURE__ */ react_default.createElement("div", { className: "fg-toolbar-chart-actions" }, /* @__PURE__ */ react_default.createElement(
+    )), /* @__PURE__ */ react_default.createElement("label", { className: "fg-feedback-filter" }, "报工状态", /* @__PURE__ */ react_default.createElement("select", { "aria-label": "报工状态筛选", value: view2.feedback, onChange: (e) => patch({ feedback: e.target.value }) }, Object.entries(ActualGanttModel_default.feedbackLabels).map(([key3, label3]) => /* @__PURE__ */ react_default.createElement("option", { key: key3, value: key3 }, label3, " (", feedbackCounts[key3], ")")))), /* @__PURE__ */ react_default.createElement(Button, { transfer: "export", disabled: !exportReady || !model.items.length, onClick: onExport }, "导出")), /* @__PURE__ */ react_default.createElement("div", { className: "fg-toolbar-chart" }, /* @__PURE__ */ react_default.createElement("div", { className: "fg-legend" }, /* @__PURE__ */ react_default.createElement("span", { className: "fg-lg" }, /* @__PURE__ */ react_default.createElement("i", { className: "fg-sw-plan" }), "原计划"), /* @__PURE__ */ react_default.createElement("span", { className: "fg-lg" }, /* @__PURE__ */ react_default.createElement("i", { className: "fg-sw-act" }), "实际报工"), /* @__PURE__ */ react_default.createElement("span", { className: "fg-lg", title: "零工时工序或单个报工时刻" }, /* @__PURE__ */ react_default.createElement("i", { className: "wb-gantt-point-swatch", "aria-hidden": "true" }), "时点")), /* @__PURE__ */ react_default.createElement("div", { className: "fg-toolbar-chart-actions" }, /* @__PURE__ */ react_default.createElement(
       Button,
       {
         className: "fg-icon-button",
@@ -6624,12 +6594,14 @@
     ), "只看选中"), /* @__PURE__ */ react_default.createElement(
       Button,
       {
-        icon: view2.details ? "panel-right-close" : "panel-right-open",
-        "aria-expanded": view2.details,
-        "aria-controls": "actual-gantt-detail",
-        onClick: () => patch({ details: !view2.details })
+        icon: detailsOpen ? "panel-right-close" : "panel-right-open",
+        "aria-expanded": detailsOpen,
+        "aria-controls": detailsOpen ? "actual-gantt-detail" : void 0,
+        title: !detailsOpen && !canLocateSelected ? "选择工序后查看详情" : void 0,
+        disabled: !detailsOpen && !canLocateSelected,
+        onClick: () => patch({ details: !detailsOpen })
       },
-      view2.details ? "收起详情" : "详情"
+      "详情"
     ), /* @__PURE__ */ react_default.createElement(TimelineZoom, { zoom, max: 1024, onZoom, onFit, className: "fg-icon-button" }), /* @__PURE__ */ react_default.createElement("span", { className: "fg-muted", "aria-label": "时间轴刻度", "data-tick-step": step2 }, "刻度 ", ActualGanttModel_default.tickLabel(step2)), onFocusRecent && /* @__PURE__ */ react_default.createElement(
       Button,
       {
@@ -6644,7 +6616,7 @@
       Button,
       {
         className: "fg-icon-button",
-        icon: "search",
+        icon: "locate",
         "aria-label": "定位选中工序",
         disabled: !canLocateSelected,
         onClick: onLocate
@@ -6703,7 +6675,7 @@
             {
               key: role || "single",
               className: "fg-chain-node",
-              icon: "search",
+              icon: "locate",
               disabled,
               "data-chain-node": ref,
               "data-chain-segment": segIndex !== null ? segIndex : void 0,
@@ -6786,7 +6758,7 @@
             patch({ resource_ref: e.target.value, resource_type: row ? row.kind : "" });
           }
         },
-        resources === null ? /* @__PURE__ */ react_default.createElement("option", { value: draft6.resource_ref || "" }, draft6.resource_ref ? "已选资源（加载中）" : "资源加载中") : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("option", { value: "" }, "全部计划或实际资源"), draft6.resource_ref && !selectable.some((r) => r.ref === draft6.resource_ref) && /* @__PURE__ */ react_default.createElement("option", { value: draft6.resource_ref }, "已选资源（当前范围无记录）"), selectable.map((r) => /* @__PURE__ */ react_default.createElement("option", { key: r.ref, value: r.ref }, ActualGanttModel_default.views[r.kind], " · ", WorkbenchFormat_default.resourceLabel(r.business_code, r.label))))
+        resources === null ? /* @__PURE__ */ react_default.createElement("option", { value: draft6.resource_ref || "" }, draft6.resource_ref ? "已选资源" : "未读取资源") : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("option", { value: "" }, "全部计划或实际资源"), draft6.resource_ref && !selectable.some((r) => r.ref === draft6.resource_ref) && /* @__PURE__ */ react_default.createElement("option", { value: draft6.resource_ref }, "已选资源（当前范围无记录）"), selectable.map((r) => /* @__PURE__ */ react_default.createElement("option", { key: r.ref, value: r.ref }, ActualGanttModel_default.views[r.kind], " · ", WorkbenchFormat_default.resourceLabel(r.business_code, r.label))))
       )),
       /* @__PURE__ */ react_default.createElement("label", null, "批次", /* @__PURE__ */ react_default.createElement(
         "input",
@@ -6824,7 +6796,7 @@
         },
         "清除批次"
       )),
-      /* @__PURE__ */ react_default.createElement(Button, { type: "submit", icon: "search", busy }, "应用范围"),
+      /* @__PURE__ */ react_default.createElement(Button, { type: "submit", icon: "search", disabled: busy }, "应用范围"),
       /* @__PURE__ */ react_default.createElement(
         Button,
         {
@@ -7102,6 +7074,16 @@
               ctx.fillStyle = colors.gold;
               ctx.fillRect(paintX, mark.y - 2, paintW, 2);
             }
+            const label4 = ActualGanttModel_default.markLabel(mark, row.item, box, paintLeftOffset, w);
+            if (label4) {
+              ctx.font = colors.font;
+              ctx.fillStyle = tone2.ink;
+              ctx.textBaseline = "middle";
+              const top = mark.y + (mark.height - label4.lines.length * 16) / 2;
+              label4.lines.forEach((line, index) => {
+                ctx.fillText(fitText(ctx, line, label4.width - 12), paintX + label4.offset + 6, top + index * 16 + 8);
+              });
+            }
           }
           if (!printing && focused && mark.key === active3.key) {
             focusBox = point ? [box.x - 9, mark.y + 3, 18, 18] : [box.hitLeft, mark.y, box.hitWidth, mark.height];
@@ -7299,6 +7281,8 @@
     visibleMarks: visibleMarks2,
     model,
     width,
+    left,
+    viewport,
     printing,
     selected,
     active: active3,
@@ -7407,6 +7391,7 @@
       height: mark.height
     } : { left: box.hitLeft, width: box.hitWidth, top: mark.y, height: mark.height };
     const faceStyle = printing ? { left: 0, width: "100%" } : { left: box.faceLeft, width: box.paintWidth };
+    const label3 = ActualGanttModel_default.markLabel(mark, row.item, box, left, viewport);
     return /* @__PURE__ */ react_default.createElement(
       "button",
       {
@@ -7431,7 +7416,7 @@
         onBlur: () => onHover(null),
         onKeyDown: keyDown
       },
-      /* @__PURE__ */ react_default.createElement("span", { className: "fg-mark-face", style: faceStyle }, size >= 55 && mark.kind !== "plan" && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("span", null, mark.report.report_no), size >= 150 && /* @__PURE__ */ react_default.createElement("span", null, currentReportValue(mark.report.completed_quantity, (value6) => ActualGanttModel_default.number(value6) + " 件") + (ActualGanttModel_default.processingHoursApply(row.item) ? " · " + currentReportValue(mark.report.effective_processing_hours, ActualGanttModel_default.hours) : ""))))
+      /* @__PURE__ */ react_default.createElement("span", { className: "fg-mark-face", style: faceStyle }, label3 && label3.lines.map((line, index) => /* @__PURE__ */ react_default.createElement("span", { key: index, style: printing ? void 0 : { marginLeft: label3.offset, width: label3.width } }, line)))
     );
   }
   function Rows({
@@ -7512,6 +7497,8 @@
             visibleMarks: visibleMarks2,
             model,
             width,
+            left,
+            viewport,
             printing,
             active: active3,
             onSelect,
@@ -8395,7 +8382,7 @@
     )))));
   }
   function TimeFields({ time: time4, units, onChange, initial: initial5 }) {
-    const fields13 = [
+    const fields11 = [
       ["hour", "时", 23],
       ["minute", "分", 59]
     ].concat(
@@ -8408,10 +8395,10 @@
         className: "wb-picker-fields",
         role: "group",
         "aria-label": "时间（24小时制）",
-        "data-columns": fields13.length,
+        "data-columns": fields11.length,
         "data-fraction-digits": units.fraction ? units.digits : void 0
       },
-      fields13.map(([key3, label3, maximum]) => /* @__PURE__ */ react_default.createElement(
+      fields11.map(([key3, label3, maximum]) => /* @__PURE__ */ react_default.createElement(
         NumberField,
         {
           key: key3,
@@ -9021,10 +9008,10 @@
             return;
           }
           if (event.key === "Tab" && popup.current && popup.current.contains(event.target)) {
-            const fields13 = focusableItems(popup.current);
-            if (!fields13.length) return;
-            const first = fields13[0], last = fields13[fields13.length - 1];
-            if (event.shiftKey && (event.target === first || !fields13.includes(event.target)) || !event.shiftKey && (event.target === last || !fields13.includes(event.target))) {
+            const fields11 = focusableItems(popup.current);
+            if (!fields11.length) return;
+            const first = fields11[0], last = fields11[fields11.length - 1];
+            if (event.shiftKey && (event.target === first || !fields11.includes(event.target)) || !event.shiftKey && (event.target === last || !fields11.includes(event.target))) {
               event.preventDefault();
               (event.shiftKey ? last : first).focus();
             }
@@ -9067,7 +9054,7 @@
           return;
         }
         const rect = owner3.getBoundingClientRect(), panel = popup.current;
-        const width = Math.min(innerWidth - 16, opened.type === "select" ? Math.max(rect.width, 180) : 320);
+        const width = Math.min(innerWidth - 16, opened.type === "select" ? Math.max(rect.width, 180) : 336);
         const natural = Math.min(panel ? panel.scrollHeight : 320, opened.type === "select" ? 320 : 520);
         const below = innerHeight - rect.bottom - 12, above = rect.top - 12;
         const down = below >= natural || below >= above;
@@ -9390,10 +9377,6 @@
       userEdit();
       patch(change);
     };
-    react_default.useEffect(() => {
-      if (view2.details && !pageLocate.locateBoard && detailsPanel.current && isDetailStacked())
-        detailsPanel.current.scrollIntoView({ block: "nearest" });
-    }, [view2.details]);
     const selectionKey = view2.selected ? view2.selected + ":" + (view2.report || "") : "";
     const shownSelection = react_default.useRef("");
     react_default.useEffect(() => {
@@ -9415,7 +9398,7 @@
         if (!scope13.plan_ref) {
           const catalog5 = await PlanAPI_default.catalog({ collection: "history", size: 1 }, signal);
           const current2 = PlanSelectionModel_default.defaultPlan(catalog5.data.plans);
-          if (!current2) throw failure("没有可读取的当前正式计划，请先选择计划。");
+          if (!current2) throw failure("没有可读取的当前正式计划，请先选择计划。", { code: "no_official_plan" });
           request = { ...scope13, plan_ref: current2.plan_ref };
         }
         const response = await ActualGanttAPI_default.load(request, signal);
@@ -9490,6 +9473,12 @@
     modelRef.current = model;
     const stats = react_default.useMemo(() => data ? ActualGanttModel_default.metrics(data) : null, [data]);
     const taskIndex = prepared && prepared.taskIndex;
+    const selectedFact = taskIndex && taskIndex.get(view2.selected), selected = selectedFact && selectedFact.item;
+    const detailsOpen = Boolean(view2.details && selected);
+    react_default.useEffect(() => {
+      if (detailsOpen && pageLocate.scrollRestored && !pageLocate.locateBoard && isDetailStacked())
+        detailsPanel.current.scrollIntoView({ block: "nearest" });
+    }, [detailsOpen]);
     const focusTarget = react_default.useMemo(
       () => result && model ? ActualGanttWindow_default.recentFocus(model) : { available: false, label: "定位最近报工" },
       [result, model]
@@ -9778,7 +9767,7 @@
       if (!focusTarget || !focusTarget.available) return;
       applyFocusTarget(focusTarget);
     }
-    const canLocateSelected = Boolean(result && view2.selected && taskIndex.has(view2.selected));
+    const canLocateSelected = Boolean(result && selected);
     function zoomKeys(event) {
       GanttPresentation_default.handleBoardHotkeys(event, {
         zoom,
@@ -9921,19 +9910,18 @@
         ...openDetails ? { details: true } : {}
       });
     }
-    const selectedFact = taskIndex && taskIndex.get(view2.selected), selected = selectedFact && selectedFact.item;
     const report = selectedFact && view2.report ? selectedFact.reportIndex.get(view2.report)?.report || null : null;
     const selectedLines = react_default.useMemo(
-      () => view2.details && selected && model ? ActualGanttModel_default.describe(selected, model.labels, report).map((line, i) => /* @__PURE__ */ react_default.createElement("p", { key: i }, line)) : null,
-      [view2.details, selected, model && model.labels, report]
+      () => detailsOpen ? ActualGanttModel_default.describe(selected, model.labels, report).map((line, i) => /* @__PURE__ */ react_default.createElement("p", { key: i }, line)) : null,
+      [detailsOpen, selected, model && model.labels, report]
     );
     const reportOptions = react_default.useMemo(
-      () => view2.details && selected ? selected.execution.reports.map((r) => /* @__PURE__ */ react_default.createElement("option", { key: r.report_ref, value: r.report_ref }, r.report_no)) : null,
-      [view2.details, selected && selected.execution.reports]
+      () => detailsOpen ? selected.execution.reports.map((r) => /* @__PURE__ */ react_default.createElement("option", { key: r.report_ref, value: r.report_ref }, r.report_no)) : null,
+      [detailsOpen, selected && selected.execution.reports]
     );
     const gapReportButtons = react_default.useMemo(
-      () => view2.details && selectedFact ? selectedFact.gapReports.map((row) => /* @__PURE__ */ react_default.createElement(Button, { key: row.report_ref, icon: "search", onClick: () => patch({ report: row.report_ref }) }, "查看待补报工 ", row.report_no)) : null,
-      [view2.details, selectedFact && selectedFact.gapReports]
+      () => detailsOpen ? selectedFact.gapReports.map((row) => /* @__PURE__ */ react_default.createElement(Button, { key: row.report_ref, icon: "chevron-right", onClick: () => patch({ report: row.report_ref }) }, "查看待补报工 ", row.report_no)) : null,
+      [detailsOpen, selectedFact && selectedFact.gapReports]
     );
     function pickOption2(row, mark) {
       const t = row.item.task;
@@ -10107,7 +10095,7 @@
     const plan = data && data.plan;
     const isHistoricalPlan = Boolean(plan && plan.is_current_official === false);
     const viewsEntryPlan = Boolean(scope13.plan_ref);
-    return /* @__PURE__ */ react_default.createElement("div", { className: "plana fg-page fg-live", "data-actual-gantt": true, "data-printing": printing || void 0 }, /* @__PURE__ */ react_default.createElement("div", { className: "fg-heading" }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("h2", { className: "wb-page-title" }, "现场实际甘特"), /* @__PURE__ */ react_default.createElement("div", { className: "fg-heading-meta" }, /* @__PURE__ */ react_default.createElement("span", { className: "fg-muted wb-page-context" }, result ? (Number.isSafeInteger(data.plan.version) ? "正式计划第 " + data.plan.version + " 版" : data.plan.display_name) + " · " + WorkbenchTerms_default.data_as_of(ActualGanttModel_default.time(result.meta.as_of)) : loading ? "正在读取计划与现场记录" : "计划与现场记录"), isHistoricalPlan && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, " ", /* @__PURE__ */ react_default.createElement("span", { className: "fg-muted", "data-actual-plan-status": "historical" }, "历史版本" + (Number.isSafeInteger(plan.version) ? " 第 " + plan.version + " 版" : "")))), /* @__PURE__ */ react_default.createElement("small", { className: "fg-muted" }, "计划条按原计划安排对照报工，工序路线与关键链对应当前所选正式计划的保存排程时刻。")), /* @__PURE__ */ react_default.createElement("div", { className: "wb-actions" }, (viewsEntryPlan || isHistoricalPlan) && /* @__PURE__ */ react_default.createElement(
+    return /* @__PURE__ */ react_default.createElement("div", { className: "plana fg-page fg-live", "data-actual-gantt": true, "data-printing": printing || void 0 }, /* @__PURE__ */ react_default.createElement("div", { className: "fg-heading" }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("h2", { className: "wb-page-title" }, "现场实际甘特"), /* @__PURE__ */ react_default.createElement("div", { className: "fg-heading-meta" }, /* @__PURE__ */ react_default.createElement("span", { className: "fg-muted wb-page-context", role: "status" }, result ? (Number.isSafeInteger(data.plan.version) ? "正式计划第 " + data.plan.version + " 版" : data.plan.display_name) + " · " + WorkbenchTerms_default.data_as_of(ActualGanttModel_default.time(result.meta.as_of)) : loading ? "正在读取计划与现场记录" : "计划与现场记录"), isHistoricalPlan && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, " ", /* @__PURE__ */ react_default.createElement("span", { className: "fg-muted", "data-actual-plan-status": "historical" }, "历史版本" + (Number.isSafeInteger(plan.version) ? " 第 " + plan.version + " 版" : "")))), /* @__PURE__ */ react_default.createElement("small", { className: "fg-muted" }, "计划条按原计划安排对照报工，工序路线与关键链对应当前所选正式计划的保存排程时刻。")), /* @__PURE__ */ react_default.createElement("div", { className: "wb-actions" }, (viewsEntryPlan || isHistoricalPlan) && /* @__PURE__ */ react_default.createElement(
       Button,
       {
         icon: "rotate-ccw",
@@ -10116,7 +10104,7 @@
         onClick: returnToCurrentOfficial
       },
       "跟随最新正式计划"
-    ), /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", "aria-label": "刷新实际甘特", busy: loading, onClick: () => reload() }), /* @__PURE__ */ react_default.createElement(Button, { icon: "chart-gantt", onClick: openPlan }, "计划甘特"), /* @__PURE__ */ react_default.createElement(Button, { icon: "arrow-right", onClick: openField }, "现场记录"), initialContext.return_to && /* @__PURE__ */ react_default.createElement(
+    ), data && /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", "aria-label": "刷新实际甘特", disabled: loading, onClick: () => reload() }), /* @__PURE__ */ react_default.createElement(Button, { icon: "chart-gantt", onClick: openPlan }, "计划甘特"), /* @__PURE__ */ react_default.createElement(Button, { icon: "arrow-right", onClick: openField }, "现场记录"), initialContext.return_to && /* @__PURE__ */ react_default.createElement(
       Button,
       {
         icon: "chevron-left",
@@ -10135,17 +10123,10 @@
         }
       },
       "确认打开计划甘特"
-    ), /* @__PURE__ */ react_default.createElement(Button, { icon: "x", onClick: () => setNavigationNotice(null) }, "取消"))), !seed2.issue && /* @__PURE__ */ react_default.createElement(Range, { scope: scope13, resources: data ? data.resources : null, onApply: apply, busy: loading }), !data && /* @__PURE__ */ react_default.createElement(
-      WorkbenchControls_default.EmptyState,
-      {
-        kind: loading ? "loading" : error ? "error" : "empty",
-        title: loading ? "正在读取计划与现场记录…" : error ? "现场实际甘特未读取成功" : "暂无现场实际甘特数据",
-        action: error && !loading ? /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", onClick: () => reload() }, "刷新") : void 0
-      }
-    ), !data && !loading && /* @__PURE__ */ react_default.createElement(Button, { icon: "chart-gantt", onClick: () => onNavigate("analysis", {}) }, "选择计划"), data && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("dl", { className: "fg-metrics", "aria-label": "当前范围概况" }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "整道已完工"), /* @__PURE__ */ react_default.createElement("dd", null, stats.complete)), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "已报工 · 未整道完工"), /* @__PURE__ */ react_default.createElement("dd", null, stats.reported)), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "待报工"), /* @__PURE__ */ react_default.createElement("dd", null, stats.pending)), /* @__PURE__ */ react_default.createElement("div", { title: "仅统计有确认完工时间的已完工工序" }, /* @__PURE__ */ react_default.createElement("dt", null, "平均整道完工偏差"), /* @__PURE__ */ react_default.createElement("dd", null, stats.average === null ? stats.complete ? "完工时间待核对" : "尚无已完工工序" : WorkbenchFormat_default.signedMinutes(stats.average)))), exported.notice && /* @__PURE__ */ react_default.createElement("p", { className: "fg-note", role: "status" }, exported.notice), /* @__PURE__ */ react_default.createElement("div", { ref: detailLayout, className: "wb-gantt-detail-layout", "data-details-open": view2.details }, /* @__PURE__ */ react_default.createElement("div", { className: "wb-gantt-main-column" }, /* @__PURE__ */ react_default.createElement("section", { className: "gb-workspace fg-workspace", "aria-label": "现场实际甘特工作区", onKeyDown: zoomKeys }, /* @__PURE__ */ react_default.createElement(
+    ), /* @__PURE__ */ react_default.createElement(Button, { icon: "x", onClick: () => setNavigationNotice(null) }, "取消"))), !seed2.issue && read16.error?.code !== "no_official_plan" && /* @__PURE__ */ react_default.createElement(Range, { scope: scope13, resources: data ? data.resources : null, onApply: apply, busy: loading }), !data && !loading && /* @__PURE__ */ react_default.createElement("div", { className: "wb-empty-action" }, /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", "aria-label": "刷新实际甘特", onClick: () => reload() }, "刷新"), /* @__PURE__ */ react_default.createElement(Button, { icon: "chart-gantt", className: "btn primary", onClick: () => onNavigate("analysis", {}) }, "选择计划")), data && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("dl", { className: "fg-metrics", "aria-label": "当前范围概况" }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "整道已完工"), /* @__PURE__ */ react_default.createElement("dd", null, stats.complete)), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "已报工 · 未整道完工"), /* @__PURE__ */ react_default.createElement("dd", null, stats.reported)), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "待报工"), /* @__PURE__ */ react_default.createElement("dd", null, stats.pending)), /* @__PURE__ */ react_default.createElement("div", { title: "仅统计有确认完工时间的已完工工序" }, /* @__PURE__ */ react_default.createElement("dt", null, "平均整道完工偏差"), /* @__PURE__ */ react_default.createElement("dd", null, stats.average === null ? stats.complete ? "完工时间待核对" : "尚无已完工工序" : WorkbenchFormat_default.signedMinutes(stats.average)))), exported.notice && /* @__PURE__ */ react_default.createElement("p", { className: "fg-note", role: "status" }, exported.notice), /* @__PURE__ */ react_default.createElement("div", { ref: detailLayout, className: "wb-gantt-detail-layout", "data-details-open": detailsOpen }, /* @__PURE__ */ react_default.createElement("div", { className: "wb-gantt-main-column" }, /* @__PURE__ */ react_default.createElement("section", { className: "gb-workspace fg-workspace", "aria-label": "现场实际甘特工作区", onKeyDown: zoomKeys }, /* @__PURE__ */ react_default.createElement(
       Toolbar,
       {
-        ...{ view: view2, model, data, zoom, width, focusTarget, canLocateSelected },
+        ...{ view: view2, model, data, zoom, width, focusTarget, canLocateSelected, detailsOpen },
         patch: edit,
         onZoom: zoomTo,
         onFit: fitView,
@@ -10155,8 +10136,7 @@
           if (!exportStale) exported.clear();
           setExporting(true);
         },
-        exportReady: !!result,
-        busy: exported.busy
+        exportReady: !!result && !exported.busy
       }
     ), /* @__PURE__ */ react_default.createElement(
       GanttGraphLayer_default.Controls,
@@ -10257,7 +10237,7 @@
         onChange: (e) => pan(Number(e.target.value)),
         disabled: zoom === 1
       }
-    ), /* @__PURE__ */ react_default.createElement("span", null, ActualGanttModel_default.time(ActualGanttModel_default.wire(model.end)))))), view2.details && /* @__PURE__ */ react_default.createElement(
+    ), /* @__PURE__ */ react_default.createElement("span", null, ActualGanttModel_default.time(ActualGanttModel_default.wire(model.end)))))), detailsOpen && /* @__PURE__ */ react_default.createElement(
       "aside",
       {
         ref: detailsPanel,
@@ -10266,7 +10246,7 @@
         "aria-label": "工序详情"
       },
       /* @__PURE__ */ react_default.createElement("header", { className: "wb-gantt-detail-header" }, /* @__PURE__ */ react_default.createElement("h3", null, "工序详情"), /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "aria-label": "收起工序详情", onClick: collapseDetails })),
-      /* @__PURE__ */ react_default.createElement("div", { ref: detailBody, className: "wb-gantt-detail-body", "data-wb-scroll-key": "actual-gantt-detail" }, selected ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("details", { className: "wb-gantt-detail-section", open: true }, /* @__PURE__ */ react_default.createElement("summary", null, "执行与完工偏差"), /* @__PURE__ */ react_default.createElement("div", { className: "wb-gantt-detail-section-body fg-detail-facts" }, selectedLines, /* @__PURE__ */ react_default.createElement("label", { className: "fg-report-selector" }, "逐次报工", " ", /* @__PURE__ */ react_default.createElement(
+      /* @__PURE__ */ react_default.createElement("div", { ref: detailBody, className: "wb-gantt-detail-body", "data-wb-scroll-key": "actual-gantt-detail" }, /* @__PURE__ */ react_default.createElement("details", { className: "wb-gantt-detail-section", open: true }, /* @__PURE__ */ react_default.createElement("summary", null, "执行与完工偏差"), /* @__PURE__ */ react_default.createElement("div", { className: "wb-gantt-detail-section-body fg-detail-facts" }, selectedLines, /* @__PURE__ */ react_default.createElement("label", { className: "fg-report-selector" }, "逐次报工", " ", /* @__PURE__ */ react_default.createElement(
         "select",
         {
           "aria-label": "选择报工详情",
@@ -10275,26 +10255,17 @@
         },
         /* @__PURE__ */ react_default.createElement("option", { value: "" }, "整道工序"),
         reportOptions
-      )), /* @__PURE__ */ react_default.createElement(
-        Button,
-        {
-          icon: "search",
-          disabled: !result || !report || !report.actual_start,
-          onClick: () => locate3()
-        },
-        "定位本次报工"
-      ), gapReportButtons, report && /* @__PURE__ */ react_default.createElement("p", null, "登记：", ActualGanttModel_default.time(report.recorded_at), " · 历史版本 ", report.revision_count, " 条"), /* @__PURE__ */ react_default.createElement(Button, { icon: "arrow-right", onClick: openField }, "到现场记录核对或补齐"))), /* @__PURE__ */ react_default.createElement("details", { className: "wb-gantt-detail-section", open: true }, /* @__PURE__ */ react_default.createElement("summary", null, "完整工艺路线"), /* @__PURE__ */ react_default.createElement("div", { className: "wb-gantt-detail-section-body" }, /* @__PURE__ */ react_default.createElement(
+      )), report && /* @__PURE__ */ react_default.createElement("p", null, "登记：", ActualGanttModel_default.time(report.recorded_at), " · 历史版本 ", report.revision_count, " 条"), /* @__PURE__ */ react_default.createElement("div", { className: "fg-report-actions" }, /* @__PURE__ */ react_default.createElement(Button, { icon: "locate", disabled: !result || !report?.actual_start, onClick: () => locate3() }, "定位本次报工"), gapReportButtons, /* @__PURE__ */ react_default.createElement(Button, { icon: "arrow-right", onClick: openField }, "到现场记录核对或补齐")))), /* @__PURE__ */ react_default.createElement(
         GanttRouteList_default,
         {
           index: graph,
           targetRef: selected.task.task_ref,
           loadedRefs: model.taskIndex,
           disabled: !result,
-          onSelect: (ref) => {
-            locate3(ref);
-          }
+          onSelect: locate3,
+          collapsible: true
         }
-      ))), data.gantt_graph.state === "available" && data.gantt_graph.critical_task_refs.length > 0 && /* @__PURE__ */ react_default.createElement(
+      ), data.gantt_graph.state === "available" && data.gantt_graph.critical_task_refs.length > 0 && /* @__PURE__ */ react_default.createElement(
         "details",
         {
           className: "wb-gantt-detail-section",
@@ -10314,7 +10285,7 @@
             onLocate: (ref, segIndex) => locate3(ref, segIndex, { critical: true })
           }
         ))
-      )) : /* @__PURE__ */ react_default.createElement("p", { className: "fg-muted" }, "点击工序查看详情与完整工艺路线。"))
+      ))
     ))), hover && model && /* @__PURE__ */ react_default.createElement(
       "div",
       {
@@ -10340,7 +10311,7 @@
       Modal,
       {
         title: "导出现场实际甘特",
-        icon: "download",
+        icon: "file-output",
         onClose: closeExport,
         footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { onClick: closeExport }, exported.busy ? "取消导出" : "取消"), exportStale && /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", onClick: () => reload({ keepExport: true }) }, "刷新后重新核对"), /* @__PURE__ */ react_default.createElement(
           Button,
@@ -10398,9 +10369,9 @@
   var ready = Object.entries(WorkbenchTerms_default.ready_statuses);
   var statuses2 = Object.entries(WorkbenchTerms_default.batch_statuses);
   var columns = [
-    { key: "business_code", label: "批次号", defaultWidth: 88, minWidth: 80, maxWidth: 600 },
+    { key: "business_code", label: "批次号", defaultWidth: 120, minWidth: 80, maxWidth: 600 },
     { key: "plan_code", label: "计划号", defaultWidth: 80, minWidth: 80, maxWidth: 600 },
-    { key: "part_no", label: "图号", defaultWidth: 72, minWidth: 66, maxWidth: 600 },
+    { key: "part_no", label: "图号", defaultWidth: 110, minWidth: 66, maxWidth: 600 },
     { key: "quantity", label: "数量", defaultWidth: 68, minWidth: 66, maxWidth: 600 },
     { key: "due_date", label: "交期", defaultWidth: 100, minWidth: 100, maxWidth: 600 },
     { key: "progress", label: "工序进度", defaultWidth: 104, minWidth: 100, maxWidth: 600 },
@@ -11909,9 +11880,9 @@
       return null;
     return { [key3 === "due_date" ? "原交期" : "原齐套日期"]: raw2 };
   }
-  function rawDateEntries(fields13) {
-    const due = rawDateEntry("due_date", fields13.due_date);
-    const ready2 = rawDateEntry("ready_date", fields13.ready_date);
+  function rawDateEntries(fields11) {
+    const due = rawDateEntry("due_date", fields11.due_date);
+    const ready2 = rawDateEntry("ready_date", fields11.ready_date);
     return due || ready2 ? { ...due, ...ready2 } : null;
   }
   function display2(key3, value6) {
@@ -12220,7 +12191,7 @@
   var WorkbenchScrollShadows_default = WorkbenchScrollShadows;
 
   // frontend/workbench/app/BatchTable.jsx
-  var FIXED_WIDTHS = { selection: 30, actions: 242 };
+  var FIXED_WIDTHS = { selection: 30, actions: 250 };
   var cellLabel = (key3, value6) => key3 === "ready_status" ? BatchContract_default.readyLabel(value6) : BatchContract_default.label(key3, value6);
   function ColumnFilter({ scope: scope13, field, onApply, onClose }) {
     const id = react_default.useId();
@@ -12355,7 +12326,7 @@
           ), /* @__PURE__ */ react_default.createElement(
             Button,
             {
-              className: "linkbtn wb-column-filter" + (hasFilter ? " is-active" : ""),
+              className: "linkbtn wb-column-filter",
               icon: "filter",
               "aria-label": "筛选" + name,
               "aria-pressed": hasFilter,
@@ -12428,9 +12399,10 @@
           },
           cellLabel(key3, val)
         ));
-      }), /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-actions" }, /* @__PURE__ */ react_default.createElement("div", { className: "batch-head" }, /* @__PURE__ */ react_default.createElement(Button, { icon: "square-pen", onClick: () => onOpen(row.ref), disabled }, "查看/编辑"), onPin && /* @__PURE__ */ react_default.createElement(
+      }), /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-actions" }, /* @__PURE__ */ react_default.createElement("div", { className: "batch-head" }, /* @__PURE__ */ react_default.createElement(Button, { className: "mini", icon: "chevron-right", onClick: () => onOpen(row.ref), disabled }, "查看/编辑"), onPin && /* @__PURE__ */ react_default.createElement(
         Button,
         {
+          className: "mini",
           icon: "lock",
           "data-batch-pin-action": row.ref,
           "aria-label": (row.pinned ? "解除钉死批次 " : "钉死批次 ") + row.business_code,
@@ -12444,7 +12416,7 @@
         Button,
         {
           icon: "trash-2",
-          className: "btn danger",
+          className: "mini danger",
           "aria-label": "删除批次 " + row.business_code,
           onClick: () => onDelete(row),
           disabled,
@@ -12609,18 +12581,17 @@
         }
       },
       /* @__PURE__ */ react_default.createElement("h4", null, title6, data && /* @__PURE__ */ react_default.createElement("span", { className: "muted" }, " ", data.page.total)),
-      /* @__PURE__ */ react_default.createElement("div", { className: "search" }, /* @__PURE__ */ react_default.createElement("span", { className: "ic" }, /* @__PURE__ */ react_default.createElement(WorkbenchIcon, { name: "search" })), /* @__PURE__ */ react_default.createElement(
-        "input",
+      /* @__PURE__ */ react_default.createElement(
+        Search,
         {
-          type: "search",
           "aria-label": "搜索" + title6,
           value: search,
           placeholder: "编号、名称",
           onChange: (event) => setSearch(event.target.value)
         }
-      )),
-      /* @__PURE__ */ react_default.createElement(Button, { icon: "search", type: "submit", "aria-label": "查询" + title6, busy: read16.loading }),
-      /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", "aria-label": "刷新" + title6, busy: read16.loading, onClick: refresh2 })
+      ),
+      /* @__PURE__ */ react_default.createElement(Button, { icon: "search", type: "submit", "aria-label": "查询" + title6, disabled: read16.loading }),
+      /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", "aria-label": "刷新" + title6, disabled: read16.loading, onClick: refresh2 })
     ), read16.loading && /* @__PURE__ */ react_default.createElement(EmptyState, { kind: "loading", title: "正在读取" + title6 + "…" }), read16.error && /* @__PURE__ */ react_default.createElement(
       EmptyState,
       {
@@ -12672,7 +12643,7 @@
   };
   function findBadNativeInputs(container) {
     if (!container) return null;
-    const fields13 = [];
+    const fields11 = [];
     let unmatchedMessage = "";
     for (const input12 of container.querySelectorAll(NATIVE_INPUT_SELECTOR)) {
       if (input12.disabled || input12.readOnly || input12.closest(".wb-pager")) continue;
@@ -12680,12 +12651,12 @@
       const message = TYPE_LABELS[input12.type] + "未填写完整，请补全或清除后再保存。";
       const holder = input12.closest("[data-field-path]");
       const path3 = holder ? holder.getAttribute("data-field-path") : "";
-      if (path3) fields13.push({ path: path3, message });
+      if (path3) fields11.push({ path: path3, message });
       else if (!unmatchedMessage) unmatchedMessage = message;
     }
-    if (!fields13.length && !unmatchedMessage) return null;
-    const topMessage = unmatchedMessage ? fields13.length ? "部分输入未填写完整，请补全或清除后再保存。" : unmatchedMessage : fields13.length === 1 ? fields13[0].message : "请核对标红的项。";
-    return failure(topMessage, { fields: fields13 });
+    if (!fields11.length && !unmatchedMessage) return null;
+    const topMessage = unmatchedMessage ? fields11.length ? "部分输入未填写完整，请补全或清除后再保存。" : unmatchedMessage : fields11.length === 1 ? fields11[0].message : "请核对标红的项。";
+    return failure(topMessage, { fields: fields11 });
   }
 
   // frontend/workbench/app/shared/ui/SavedResult.jsx
@@ -12724,7 +12695,7 @@
     return { message: doneText(kind2, operation, result), issues: result.warnings.concat(issues) };
   }
   function SavedNotice({ notice, onClose }) {
-    return /* @__PURE__ */ react_default.createElement("section", { className: "wb-server-messages", "aria-label": "保存结果", "data-saved-notice": true }, /* @__PURE__ */ react_default.createElement("div", { className: "wb-server-message", "data-kind": "success", role: "status" }, /* @__PURE__ */ react_default.createElement("span", { className: "wb-server-badge" }, "成功"), /* @__PURE__ */ react_default.createElement("p", null, notice.message), /* @__PURE__ */ react_default.createElement("button", { type: "button", "aria-label": "关闭保存提示", title: "关闭保存提示", onClick: onClose }, /* @__PURE__ */ react_default.createElement(WorkbenchIcon, { name: "x" }))), /* @__PURE__ */ react_default.createElement(Issues, { issues: notice.issues }));
+    return /* @__PURE__ */ react_default.createElement("section", { className: "wb-server-messages", "aria-label": "保存结果", "data-saved-notice": true }, /* @__PURE__ */ react_default.createElement("div", { className: "wb-server-message", "data-kind": "success", role: "status" }, /* @__PURE__ */ react_default.createElement("span", { className: "wb-server-badge" }, "成功"), /* @__PURE__ */ react_default.createElement("p", null, notice.message), /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "aria-label": "关闭保存提示", onClick: onClose })), /* @__PURE__ */ react_default.createElement(Issues, { issues: notice.issues }));
   }
   function MachinePermissionFacts({ entity: entity2 }) {
     if (!entity2)
@@ -12805,7 +12776,7 @@
     const formId = react_default.useId();
     const opCategory = draft6.fields.category;
     const adjustingStock = stockOnly && kind2 === "material" && action === "update";
-    const disabled = command6.busy || done || catalogBusy || contextBusy, editLocked = disabled || Boolean(command6.unconfirmed) || lifecycle.inactive;
+    const disabled = command6.busy || done || catalogBusy || contextBusy, closeLocked = command6.busy || catalogBusy || contextBusy || settlement.loading, editLocked = disabled || Boolean(command6.unconfirmed) || lifecycle.inactive;
     const tokenUnavailable = !basis.usable(writeContext.write_token);
     const showRefresh = !done && !command6.busy && !lifecycle.retired && (contextBusy || contextFailed || Boolean(contextError) || tokenUnavailable || command6.stale || Boolean(command6.error && !resource_contract_default.fieldErrors(command6.error).length));
     const reason3 = lifecycle.retired ? "当前资料已删除或不存在，请关闭弹窗。" : contextBusy || contextFailed ? "最新资料尚未刷新成功，请再次刷新或取消关闭。" : tokenUnavailable ? "当前资料已变化，请先点「刷新最新资料」核对后再保存。" : action === "delete" ? resource_contract_default.blocked(writeContext, kind2, "delete") : "";
@@ -12836,7 +12807,7 @@
       ...resource_contract_default.relations[kind2].flatMap((field) => [field.key, "relationships." + field.key])
     ];
     async function close(detail5) {
-      if (command6.busy || catalogBusy || contextBusy || settlement.loading) return;
+      if (closeLocked) return;
       if (!(detail5 && detail5.guardConfirmed === true && detail5.guardOwner === guardOwner) && !await WorkbenchGuards_default.confirmLeave({ owner: guardOwner }))
         return;
       if (command6.unconfirmed) command6.abandon();
@@ -12960,17 +12931,9 @@
         icon: action === "delete" ? "trash-2" : icons[kind2],
         onClose: close,
         guardOwner,
-        locked: command6.busy || catalogBusy || contextBusy || settlement.loading,
+        locked: closeLocked,
         suspended: catalogBusy,
-        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(
-          Button,
-          {
-            onClick: close,
-            reason: command6.busy ? "正在提交，请稍候。" : contextBusy ? "正在读取最新资料。" : "",
-            disabled: catalogBusy || settlement.loading
-          },
-          done || lifecycle.inactive ? "关闭" : "取消"
-        ), !done && /* @__PURE__ */ react_default.createElement(
+        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { onClick: close, disabled: closeLocked }, done || lifecycle.inactive ? "关闭" : "取消"), !done && /* @__PURE__ */ react_default.createElement(
           CommandAction,
           {
             pending: command6.unconfirmed,
@@ -12989,8 +12952,8 @@
               icon: action === "delete" ? "trash-2" : "check",
               className: action === "delete" ? "btn danger" : "btn primary",
               reason: reason3,
-              busy: disabled,
-              disabled: lifecycle.inactive
+              busy: command6.busy,
+              disabled: editLocked
             },
             action === "delete" ? "确认删除" : "保存"
           )
@@ -13042,8 +13005,7 @@
           disabled: editLocked,
           error: currentError,
           onChange: (value6) => change("relationships", field.key, value6),
-          onCatalog: catalog5,
-          catalogBusy
+          onCatalog: catalog5
         }
       ), kind2 === "operator" && field.key === "skill_refs" && !baseline3.skillsDeclared && !draft6.relationships.skill_refs.length && /* @__PURE__ */ react_default.createElement(
         SkillDeclaration,
@@ -13098,16 +13060,16 @@
         title: resource_contract_default.resourceName(kind2, entity2 && entity2.fields.category) + "详情",
         icon: icons[kind2],
         onClose,
-        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, onBack && /* @__PURE__ */ react_default.createElement(Button, { icon: "chevron-left", onClick: onBack }, "返回上一条详情"), /* @__PURE__ */ react_default.createElement(Button, { onClick: onClose }, "关闭"), entity2 && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(
+        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, entity2 && /* @__PURE__ */ react_default.createElement(
           Button,
           {
             icon: "trash-2",
-            className: "btn danger",
+            className: "btn danger wb-resource-delete",
             reason: resource_contract_default.blocked(entity2.write_context, kind2, "delete"),
             onClick: onDelete
           },
           "删除"
-        ), kind2 === "material" && /* @__PURE__ */ react_default.createElement(Button, { icon: "square-pen", onClick: onAdjustStock }, "调整库存"), /* @__PURE__ */ react_default.createElement(Button, { icon: "square-pen", className: "btn primary", onClick: onEdit }, "编辑")))
+        ), onBack && /* @__PURE__ */ react_default.createElement(Button, { icon: "chevron-left", onClick: onBack }, "返回上一条详情"), /* @__PURE__ */ react_default.createElement(Button, { onClick: onClose }, "关闭"), entity2 && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, kind2 === "material" && /* @__PURE__ */ react_default.createElement(Button, { icon: "box", onClick: onAdjustStock }, "调整库存"), /* @__PURE__ */ react_default.createElement(Button, { icon: "square-pen", className: "btn primary", onClick: onEdit }, "编辑")))
       },
       /* @__PURE__ */ react_default.createElement("div", { className: "modal-b scroll wb-resource-detail" }, busy && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, "正在读取详情…"), /* @__PURE__ */ react_default.createElement(ErrorBox, { error }), error && /* @__PURE__ */ react_default.createElement(Button, { onClick: onRetry }, "刷新"), entity2 && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "wb-resource-identity" }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("div", { className: "wb-resource-code" }, entity2.business_code), /* @__PURE__ */ react_default.createElement("h3", null, entity2.label)), kind2 !== "op_type" && /* @__PURE__ */ react_default.createElement(Status, { kind: kind2, entity: entity2 })), /* @__PURE__ */ react_default.createElement(CurrentFields, { kind: kind2, entity: entity2, includeRemark: false }), (kind2 === "op_type" || resource_contract_default.relations[kind2].length > 0) && /* @__PURE__ */ react_default.createElement("div", { className: "wb-resource-links fgrid" }, kind2 === "op_type" && /* @__PURE__ */ react_default.createElement("div", { className: "field" }, /* @__PURE__ */ react_default.createElement("span", { className: "wb-field-label" }, "排产方式"), /* @__PURE__ */ react_default.createElement("span", null, entity2.fields.category === "internal" ? "工时（换型＋单件）" : entity2.fields.category === "external" ? "周期（天）" : "按每道工序选择自制工时或外协周期")), resource_contract_default.relations[kind2].map((field) => /* @__PURE__ */ react_default.createElement("div", { className: "field", key: field.key }, /* @__PURE__ */ react_default.createElement("span", { className: "wb-field-label" }, field.label), /* @__PURE__ */ react_default.createElement(
         Relation,
@@ -13272,12 +13234,12 @@
           /* @__PURE__ */ react_default.createElement(
             Button,
             {
+              busy: command6.busy,
               type: "submit",
               form,
               icon: "check",
               className: "btn primary",
               disabled: submitBlocked,
-              reasonDisplay: "inline",
               reason: submitReason
             },
             entity2 ? "保存基础信息" : "确认新增"
@@ -13403,6 +13365,7 @@
           /* @__PURE__ */ react_default.createElement(
             Button,
             {
+              busy: command6.busy,
               icon: deleting ? "trash-2" : "check",
               className: "btn " + (deleting ? "danger" : "primary"),
               disabled: confirmBlocked,
@@ -13615,7 +13578,7 @@
       event.preventDefault();
       if (command6.unconfirmed || saveBlocked) return;
       try {
-        const fields13 = {};
+        const fields11 = {};
         for (const key3 of keys2) {
           if (sameField3(key3, draft6[key3], original2[key3])) continue;
           let value6 = draft6[key3].trim() === "" ? null : draft6[key3];
@@ -13627,13 +13590,13 @@
               });
             value6 = parsed;
           }
-          fields13[key3] = value6;
+          fields11[key3] = value6;
         }
-        if (!Object.keys(fields13).length) throw failure("没有需要保存的变更。");
+        if (!Object.keys(fields11).length) throw failure("没有需要保存的变更。");
         setError(null);
         await command6.submit("batch", "operation_update", entity2.ref, entity2.write_context, {
           operation_ref: operation.ref,
-          fields: fields13
+          fields: fields11
         });
       } catch (error2) {
         setError(error2);
@@ -13666,9 +13629,10 @@
           /* @__PURE__ */ react_default.createElement(
             Button,
             {
+              busy: command6.busy,
               form,
               type: "submit",
-              icon: "check",
+              icon: "save",
               className: "btn primary",
               disabled: saveBlocked,
               reason: submitReason
@@ -14037,7 +14001,19 @@
               command6.replay();
             }
           },
-          /* @__PURE__ */ react_default.createElement(Button, { form, type: "submit", className: "btn primary", disabled: saveBlocked, reason: saveBlockReason }, "核对并保存需求")
+          /* @__PURE__ */ react_default.createElement(
+            Button,
+            {
+              busy: command6.busy,
+              icon: "check",
+              form,
+              type: "submit",
+              className: "btn primary",
+              disabled: saveBlocked,
+              reason: saveBlockReason
+            },
+            "核对并保存需求"
+          )
         ))
       },
       /* @__PURE__ */ react_default.createElement("form", { id: form, ref: formRef, className: "modal-b form", onSubmit: save2 }, /* @__PURE__ */ react_default.createElement("p", { className: "muted" }, "当前批次数量：", /* @__PURE__ */ react_default.createElement("strong", null, entity2.fields.quantity == null ? "未填写" : entity2.fields.quantity), entity2.fields.quantity == null ? "" : " 件"), /* @__PURE__ */ react_default.createElement("p", null, "当前已到料与下方分批到料分别累计，请勿重复登记。选择使用工序后，前面的工序可按本次排产选项先开工；未选工序的物料必须在开工前齐套。"), /* @__PURE__ */ react_default.createElement("div", { className: "toolbar" }, /* @__PURE__ */ react_default.createElement(
@@ -14551,6 +14527,7 @@
           {
             icon: hasRecheck ? "refresh-cw" : void 0,
             transfer: hasRecheck ? void 0 : "import",
+            busy: previewSession.loading,
             disabled: editLocked || !file,
             onClick: () => work("preview")
           },
@@ -14568,6 +14545,7 @@
             {
               transfer: "import",
               className: "btn " + (replacing ? "danger" : "primary"),
+              busy: command6.busy,
               disabled: importBlocked,
               reason: importReason,
               onClick: confirmImport
@@ -14578,6 +14556,8 @@
           Button,
           {
             transfer: "export",
+            className: "btn primary",
+            busy: exporter.busy,
             disabled: locked || selection4 === "selected" && !selected.length,
             onClick: () => work("export")
           },
@@ -14747,12 +14727,12 @@
         footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { onClick: close, disabled: command6.busy || command6.refreshing || settlement.loading }, done ? "关闭" : "取消"), !done && /* @__PURE__ */ react_default.createElement(CommandAction, { pending: command6.unconfirmed, busy: command6.busy, locked, onReplay: command6.replay }, /* @__PURE__ */ react_default.createElement(
           Button,
           {
+            busy: command6.busy,
             type: "submit",
             form,
             icon: "check",
             className: "btn danger",
             disabled: blocked5,
-            reasonDisplay: "inline",
             reason: reason3
           },
           "确认撤出"
@@ -15286,80 +15266,57 @@
         onSync: () => previewSync(EMPTY_SYNC_DRAFT),
         onOpenBatch: openBatch
       }
-    ) : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(
-      "div",
+    ) : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "batch-list-controls" }, /* @__PURE__ */ react_default.createElement(
+      "form",
       {
-        className: "batch-list-controls",
-        "data-filtered": Boolean(scope13.status || scope13.ready_status || columnFilterCount || scope13.focus || scope13.batch_ids) || void 0
+        className: "toolbar",
+        onSubmit: (event) => {
+          event.preventDefault();
+          if (!blocked5) filter2({ query: query3 });
+        }
       },
+      /* @__PURE__ */ react_default.createElement("h2", { className: "wb-page-title" }, "批次列表"),
       /* @__PURE__ */ react_default.createElement(
-        "form",
+        Search,
         {
-          className: "toolbar",
-          onSubmit: (event) => {
-            event.preventDefault();
-            if (!blocked5) filter2({ query: query3 });
-          }
-        },
-        /* @__PURE__ */ react_default.createElement("h2", { className: "wb-page-title" }, "批次列表"),
-        /* @__PURE__ */ react_default.createElement("label", { className: "search" }, /* @__PURE__ */ react_default.createElement(WorkbenchIcon, { name: "search" }), /* @__PURE__ */ react_default.createElement(
-          "input",
-          {
-            type: "search",
-            "aria-label": "搜索批次号、计划号、图号、零件名",
-            placeholder: "搜索批次号、计划号、图号、零件名…",
-            value: query3,
-            disabled: blocked5,
-            onChange: (event) => setQuery(event.target.value)
-          }
-        )),
-        /* @__PURE__ */ react_default.createElement(Button, { type: "submit", icon: "search", disabled: blocked5 }, "搜索"),
-        /* @__PURE__ */ react_default.createElement(Button, { icon: "filter", disabled: blocked5, onClick: () => setDialog({ type: "filters" }) }, "筛选"),
-        /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", "aria-label": "刷新批次列表", disabled: blocked5, onClick: refreshFirstPage }),
-        /* @__PURE__ */ react_default.createElement("span", { className: "tb-spacer" }),
-        /* @__PURE__ */ react_default.createElement("div", { className: "batch-list-actions" }, /* @__PURE__ */ react_default.createElement(
-          Button,
-          {
-            transfer: "import",
-            disabled: blocked5 || !snapshot,
-            onClick: () => setDialog({ type: "files", mode: "import", scope: scope13 })
-          },
-          "批量导入"
-        ), /* @__PURE__ */ react_default.createElement(
-          Button,
-          {
-            transfer: "export",
-            disabled: blocked5 || !snapshot,
-            onClick: () => setDialog({ type: "files", mode: "export", scope: scope13 })
-          },
-          "批量导出"
-        ), /* @__PURE__ */ react_default.createElement(
-          Button,
-          {
-            icon: "plus",
-            className: "btn primary",
-            disabled: blocked5 || !data,
-            onClick: () => openEditor(true)
-          },
-          "新增批次"
-        ))
+          "aria-label": "搜索批次号、计划号、图号、零件名",
+          placeholder: "批次号、计划号、图号、零件名",
+          value: query3,
+          disabled: blocked5,
+          onChange: (event) => setQuery(event.target.value)
+        }
       ),
-      /* @__PURE__ */ react_default.createElement("div", { className: "toolbar" }, [
-        ["status", BatchContract_default.statuses],
-        ["ready_status", BatchContract_default.ready]
-      ].map(
-        ([key3]) => scope13[key3] && /* @__PURE__ */ react_default.createElement(
-          Button,
-          {
-            key: key3,
-            icon: "x",
-            "data-wb-print-value": true,
-            disabled: blocked5,
-            onClick: () => filter2({ [key3]: void 0 })
-          },
-          BatchContract_default.label(key3, scope13[key3])
-        )
-      ), columnFilterCount > 0 && /* @__PURE__ */ react_default.createElement("span", null, "列筛选 ", columnFilterCount, " 项"), (scope13.focus || scope13.batch_ids) && /* @__PURE__ */ react_default.createElement("span", null, "已定位", scope13.focus === "gaps" ? "工序缺项" : scope13.focus === "unready" ? "未齐套" : "指定批次"), /* @__PURE__ */ react_default.createElement(Button, { icon: "x", disabled: blocked5, onClick: clearFilters }, "清除全部筛选"), onNav && /* @__PURE__ */ react_default.createElement(
+      /* @__PURE__ */ react_default.createElement(Button, { type: "submit", icon: "search", disabled: blocked5 }, "搜索"),
+      /* @__PURE__ */ react_default.createElement(Button, { icon: "filter", disabled: blocked5, onClick: () => setDialog({ type: "filters" }) }, "筛选"),
+      /* @__PURE__ */ react_default.createElement(Button, { icon: "x", disabled: blocked5, onClick: clearFilters }, "清除全部筛选"),
+      /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", "aria-label": "刷新批次列表", disabled: blocked5, onClick: refreshFirstPage }),
+      /* @__PURE__ */ react_default.createElement("div", { className: "batch-list-actions" }, /* @__PURE__ */ react_default.createElement(
+        Button,
+        {
+          transfer: "import",
+          disabled: blocked5 || !snapshot,
+          onClick: () => setDialog({ type: "files", mode: "import", scope: scope13 })
+        },
+        "批量导入"
+      ), /* @__PURE__ */ react_default.createElement(
+        Button,
+        {
+          transfer: "export",
+          disabled: blocked5 || !snapshot,
+          onClick: () => setDialog({ type: "files", mode: "export", scope: scope13 })
+        },
+        "批量导出"
+      ), /* @__PURE__ */ react_default.createElement(
+        Button,
+        {
+          icon: "plus",
+          className: "btn primary",
+          disabled: blocked5 || !data,
+          onClick: () => openEditor(true)
+        },
+        "新增批次"
+      )),
+      onNav && /* @__PURE__ */ react_default.createElement(
         Button,
         {
           icon: returnTarget ? "arrow-left" : "arrow-right",
@@ -15370,8 +15327,20 @@
           )
         },
         !returnTarget ? "下一步 · 去排产" : returnTarget.view === "dashboard" ? "返回值班台" : "返回排产"
-      ))
-    ), /* @__PURE__ */ react_default.createElement(
+      )
+    ), (scope13.status || scope13.ready_status || columnFilterCount > 0 || scope13.focus || scope13.batch_ids) && /* @__PURE__ */ react_default.createElement("div", { className: "toolbar" }, ["status", "ready_status"].map(
+      (key3) => scope13[key3] && /* @__PURE__ */ react_default.createElement(
+        Button,
+        {
+          key: key3,
+          icon: "x",
+          "data-wb-print-value": true,
+          disabled: blocked5,
+          onClick: () => filter2({ [key3]: void 0 })
+        },
+        BatchContract_default.label(key3, scope13[key3])
+      )
+    ), columnFilterCount > 0 && /* @__PURE__ */ react_default.createElement("span", null, "列筛选 ", columnFilterCount, " 项"), (scope13.focus || scope13.batch_ids) && /* @__PURE__ */ react_default.createElement("span", null, "已定位", scope13.focus === "gaps" ? "工序缺项" : scope13.focus === "unready" ? "未齐套" : "指定批次"))), /* @__PURE__ */ react_default.createElement(
       BatchTable_default,
       {
         rows: data ? data.entities : [],
@@ -15850,7 +15819,7 @@
     key: key3,
     title: title6,
     numeric: key3 === "operation_count",
-    width: [140, 150, 90, 350][index]
+    width: [140, 150, 110, 350][index]
   }));
   var groupIndex = (groups3) => new Map(groups3.map((row) => [row.ref, row]));
   function groupCycle(row, groups3) {
@@ -15862,19 +15831,19 @@
     let body;
     if (mode === "text") body = { mode, route_raw: routeRaw };
     else {
-      const fields13 = [];
+      const fields11 = [];
       const input12 = rows2.map((row, index) => {
         const raw2 = trimPySpace(row.seq), digits = raw2.replace(/^0+/, "") || "0";
         let seq = null;
         if (!/^\d+$/.test(raw2) || digits === "0" || digits.length > 16 || digits.length === 16 && digits > "9007199254740991")
-          fields13.push({
+          fields11.push({
             path: "rows." + index + ".seq",
             message: "第 " + (index + 1) + " 行工序号必须是正整数，而且不能超出可用范围。"
           });
         else seq = Number(digits);
         return { seq, op_type_name: row.op_type_name };
       });
-      if (fields13.length) throw failure("请核对逐行输入。", { fields: fields13 });
+      if (fields11.length) throw failure("请核对逐行输入。", { fields: fields11 });
       body = { mode: "rows", rows: input12 };
     }
     if (snapshot) body.snapshot_ref = snapshot;
@@ -16483,85 +16452,61 @@
       setOpened(null);
     }, [identity3, disabled]);
     const current2 = opened && opened.identity === identity3 && !disabled;
-    return /* @__PURE__ */ react_default.createElement(
-      "span",
+    return /* @__PURE__ */ react_default.createElement("span", { ref: holder, className: "wb-resource-th", "data-numeric": column.numeric || void 0 }, /* @__PURE__ */ react_default.createElement(
+      Button,
       {
-        ref: holder,
-        className: "wb-resource-th",
-        "data-column-key": column.key,
-        "data-sort-direction": sorted ? direction : void 0,
-        style: {
-          display: "flex",
-          alignItems: "center",
-          gap: 3,
-          minWidth: 0,
-          width: "100%",
-          position: "relative",
-          paddingRight: 5,
-          boxSizing: "border-box"
+        className: "wb-th-sort",
+        disabled,
+        title: sortTitle + "：" + (next === "asc" ? "升序" : next === "desc" ? "降序" : "恢复默认顺序"),
+        "aria-label": sortTitle + "排序",
+        onClick: (event) => {
+          event.stopPropagation();
+          onSort(column.key, next);
         }
       },
-      /* @__PURE__ */ react_default.createElement("span", { className: "wb-th-sort-shell" }, /* @__PURE__ */ react_default.createElement(
-        Button,
-        {
-          className: "wb-th-sort",
-          disabled,
-          title: sortTitle + "：" + (next === "asc" ? "升序" : next === "desc" ? "降序" : "恢复默认顺序"),
-          "aria-label": sortTitle + "排序",
-          style: { justifyContent: column.numeric ? "flex-end" : "flex-start" },
-          onClick: (event) => {
-            event.stopPropagation();
-            onSort(column.key, next);
-          }
-        },
-        /* @__PURE__ */ react_default.createElement("span", { className: "wb-th-title" }, column.title),
-        sorted && /* @__PURE__ */ react_default.createElement("span", { className: "wb-th-sort-glyph", "aria-hidden": "true" }, /* @__PURE__ */ react_default.createElement("span", { style: direction === "asc" ? { transform: "rotate(180deg)" } : void 0 }, /* @__PURE__ */ react_default.createElement(WorkbenchIcon, { name: "chevron-down" })))
-      )),
-      /* @__PURE__ */ react_default.createElement(
-        Button,
-        {
-          className: "wb-th-filter",
-          icon: "search",
-          disabled,
-          "aria-label": "筛选" + column.title,
-          "aria-haspopup": "dialog",
-          "aria-expanded": !!current2,
-          "aria-pressed": filtered,
-          title: "筛选" + column.title + (filtered ? "（已筛选）" : ""),
-          onClick: (event) => {
-            event.stopPropagation();
-            if (current2) close(true);
-            else setOpened({ owner: event.currentTarget, identity: identity3 });
-          }
+      /* @__PURE__ */ react_default.createElement("span", { className: "wb-th-title" }, column.title)
+    ), /* @__PURE__ */ react_default.createElement(
+      Button,
+      {
+        className: "wb-th-filter",
+        icon: "filter",
+        disabled,
+        "aria-label": "筛选" + column.title,
+        "aria-haspopup": "dialog",
+        "aria-expanded": !!current2,
+        "aria-pressed": filtered,
+        title: "筛选" + column.title + (filtered ? "（已筛选）" : ""),
+        onClick: (event) => {
+          event.stopPropagation();
+          if (current2) close(true);
+          else setOpened({ owner: event.currentTarget, identity: identity3 });
         }
-      ),
-      /* @__PURE__ */ react_default.createElement(
-        "span",
-        {
-          role: "separator",
-          "aria-orientation": "vertical",
-          "aria-label": "调整" + column.title + "列宽",
-          "aria-valuemin": 56,
-          "aria-valuenow": resize.currentWidth,
-          "aria-valuetext": resize.currentWidth + " 像素",
-          "aria-disabled": disabled,
-          tabIndex: disabled ? -1 : 0,
-          className: "wb-th-resize",
-          "data-dragging": resize.moving || void 0,
-          onPointerDown: resize.start,
-          onKeyDown: resize.keyboard,
-          onClick: (event) => event.stopPropagation()
-        }
-      ),
-      current2 && /* @__PURE__ */ react_default.createElement(
-        ResourceTableFilter_default,
-        {
-          ...{ column, kind: kind2, baseScope: baseScope2, scopeKey, preparedRule, matchingCount, onFilter, pageSize },
-          owner: opened.owner,
-          onClose: close
-        }
-      )
-    );
+      }
+    ), /* @__PURE__ */ react_default.createElement(
+      "span",
+      {
+        role: "separator",
+        "aria-orientation": "vertical",
+        "aria-label": "调整" + column.title + "列宽",
+        "aria-valuemin": 56,
+        "aria-valuenow": resize.currentWidth,
+        "aria-valuetext": resize.currentWidth + " 像素",
+        "aria-disabled": disabled,
+        tabIndex: disabled ? -1 : 0,
+        className: "wb-th-resize",
+        "data-dragging": resize.moving || void 0,
+        onPointerDown: resize.start,
+        onKeyDown: resize.keyboard,
+        onClick: (event) => event.stopPropagation()
+      }
+    ), current2 && /* @__PURE__ */ react_default.createElement(
+      ResourceTableFilter_default,
+      {
+        ...{ column, kind: kind2, baseScope: baseScope2, scopeKey, preparedRule, matchingCount, onFilter, pageSize },
+        owner: opened.owner,
+        onClose: close
+      }
+    ));
   }
   var ResourceTableHeader_default = ResourceTableHeader;
 
@@ -16598,7 +16543,7 @@
           onChange: (event) => onQueryDraftChange(event.target.value)
         }
       )),
-      /* @__PURE__ */ react_default.createElement(Button, { icon: "search", type: "submit", "aria-label": "搜索", className: "primary", disabled }),
+      /* @__PURE__ */ react_default.createElement(Button, { icon: "search", type: "submit", "aria-label": "搜索", disabled }),
       /* @__PURE__ */ react_default.createElement("label", null, "工序来源", /* @__PURE__ */ react_default.createElement(
         "select",
         {
@@ -16653,27 +16598,13 @@
       }
     );
   }
-  function Table({
-    rows: rows2,
-    hasResult,
-    selected,
-    onSelect,
-    onPart,
-    disabled,
-    scope: scope13,
-    onSort,
-    onFilter,
-    widths,
-    onResize,
-    total,
-    loading = false
-  }) {
+  function Table({ rows: rows2, selected, onSelect, onPart, disabled, scope: scope13, onSort, onFilter, widths, onResize, total }) {
     const columns5 = [
       ["part_no", "图号 / 零件", 190],
       ["operation_label", "工序 / 来源", 160],
-      ["old_unit_hours", "原定额（小时/件）", 145],
-      ["suggested_unit_hours", "建议（小时/件）", 130],
-      ["sample_count", "可用记录数", 110],
+      ["old_unit_hours", "原定额（小时/件）", 152],
+      ["suggested_unit_hours", "建议（小时/件）", 152],
+      ["sample_count", "可用记录数", 124],
       ["absolute_deviation_percent", "偏差", 90, CalibrationAPI_default.sorts.absolute_deviation_percent],
       ["status", "状态", 95]
     ];
@@ -16738,7 +16669,7 @@
         ), /* @__PURE__ */ react_default.createElement("small", null, row.part_name)), /* @__PURE__ */ react_default.createElement("td", null, row.sequence, " · ", row.operation_label, /* @__PURE__ */ react_default.createElement("small", null, source(row.source))), /* @__PURE__ */ react_default.createElement("td", { className: "ca-number" }, amount2(row.old_unit_hours, "未填写")), /* @__PURE__ */ react_default.createElement("td", { className: "ca-number" }, amount2(row.suggested_unit_hours, "暂无建议")), /* @__PURE__ */ react_default.createElement("td", { className: "ca-number" }, row.sample_count, row.missing_sample_count > 0 && /* @__PURE__ */ react_default.createElement("small", null, "还差 ", row.missing_sample_count, " 条")), /* @__PURE__ */ react_default.createElement("td", { className: "ca-number " + (row.over_20_percent ? "ca-deviation-over" : "ca-deviation-within") }, percent2(row.deviation_percent)), /* @__PURE__ */ react_default.createElement("td", null, statusText(row.status)), /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-actions" }, /* @__PURE__ */ react_default.createElement(
           Button,
           {
-            icon: "arrow-right",
+            icon: "chevron-right",
             className: "mini",
             "aria-label": "查看 " + row.part_no + " " + row.sequence + " " + row.operation_label,
             disabled,
@@ -16746,14 +16677,7 @@
           }
         )))))
       ),
-      !rows2.length && (loading || hasResult) && /* @__PURE__ */ react_default.createElement(
-        EmptyState,
-        {
-          kind: loading ? "loading" : "empty",
-          title: loading ? "正在加载..." : "当前筛选没有记录",
-          hint: loading ? void 0 : "调整图号、工序来源或建议状态后重新查询。"
-        }
-      )
+      total === 0 && /* @__PURE__ */ react_default.createElement(EmptyState, { title: "当前筛选没有记录", hint: "调整图号、工序来源或建议状态后重新查询。" })
     );
   }
   var CalibrationControls = {
@@ -16784,8 +16708,8 @@
     return { values: reason3 ? { reason: reason3, declared_operator } : { declared_operator }, fields: [] };
   }
   function input4(v) {
-    const { values, fields: fields13 } = admitInput(v);
-    if (fields13.length) throw failure(fields13[0].message, { fields: fields13 });
+    const { values, fields: fields11 } = admitInput(v);
+    if (fields11.length) throw failure(fields11[0].message, { fields: fields11 });
     return values;
   }
   var reasonText = (values) => values.reason === void 0 ? "未填写，系统已自动记录采用说明" : values.reason;
@@ -16860,7 +16784,7 @@
     )));
   }
   function Notice({ value: value6, leftScope, onDismiss }) {
-    return /* @__PURE__ */ react_default.createElement("p", { className: "cad-success", role: "status" }, doneText2(value6.data), leftScope && " 这道模板工序已不在当前筛选结果里，详情已收起。", /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "aria-label": "关闭采用提示", onClick: onDismiss }));
+    return /* @__PURE__ */ react_default.createElement("p", { className: "cad-confirmation", role: "status" }, doneText2(value6.data), leftScope && " 这道模板工序已不在当前筛选结果里，详情已收起。", /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "aria-label": "关闭采用提示", onClick: onDismiss }));
   }
   function Dialog({ session: s, detail: detail5, loading, stale: stale2 }) {
     const { preview: preview8, result } = s;
@@ -16880,19 +16804,19 @@
         locked: s.busy,
         guardOwner: s.guardOwner,
         onClose: s.close,
-        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { disabled: s.busy, onClick: () => s.close() }, "关闭"), !result && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", disabled: s.busy || isLoading, onClick: s.refresh }, "刷新所选模板"), /* @__PURE__ */ react_default.createElement(Button, { icon: "search", busy: s.busy, disabled: blocked5, onClick: s.inspect }, "检查是否可采用"), /* @__PURE__ */ react_default.createElement(CommandAction, { pending: s.unconfirmed, busy: s.busy, onReplay: s.replay }, /* @__PURE__ */ react_default.createElement(
+        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { disabled: s.busy, onClick: () => s.close() }, "关闭"), !result && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", disabled: s.busy || isLoading, onClick: s.refresh }, "刷新所选模板"), /* @__PURE__ */ react_default.createElement(Button, { icon: "search", disabled: s.busy || blocked5, onClick: s.inspect }, "检查是否可采用"), /* @__PURE__ */ react_default.createElement(CommandAction, { pending: s.unconfirmed, busy: s.submitting, locked: s.busy, onReplay: s.replay }, /* @__PURE__ */ react_default.createElement(
           Button,
           {
             icon: "check",
             className: "btn primary",
-            busy: s.busy,
-            disabled: blocked5 || !preview8 || !preview8.validation.can_adopt,
+            busy: s.submitting,
+            disabled: s.busy || blocked5 || !preview8 || !preview8.validation.can_adopt,
             onClick: s.submit
           },
           "确认采用"
         ))))
       },
-      /* @__PURE__ */ react_default.createElement("div", { ref: bodyRef, className: "modal-body cad-body" }, /* @__PURE__ */ react_default.createElement(ErrorBox, { ref: feedbackRef, error: s.error, excludePaths: RunAdoptionAPI_default.INPUT_FIELDS }), stale2 && !result && /* @__PURE__ */ react_default.createElement("p", { className: "cad-notice" }, WorkbenchTerms_default.outcomes.stale), !stale2 && inactive && !result && /* @__PURE__ */ react_default.createElement("p", { className: "cad-notice", role: "status" }, "当前所选工序模板不在筛选范围或已停用，已暂停编辑；可点「刷新所选模板」重新核对，或直接关闭。"), !result && /* @__PURE__ */ react_default.createElement("p", { className: "ca-muted" }, scope2), !result && row && /* @__PURE__ */ react_default.createElement(Facts, { row }), result ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Receipt, { value: result }), /* @__PURE__ */ react_default.createElement(SavedResult, { settlement: s.settlement, subject: "校准列表和所选模板" })) : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "cad-fields" }, /* @__PURE__ */ react_default.createElement(Field, { label: "采用原因（选填）", path: "reason", error: s.error }, /* @__PURE__ */ react_default.createElement(
+      /* @__PURE__ */ react_default.createElement("div", { ref: bodyRef, className: "modal-body cad-body" }, !result && s.busy && !s.submitting && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, "正在核对模板定额与完工记录…"), /* @__PURE__ */ react_default.createElement(ErrorBox, { ref: feedbackRef, error: s.error, excludePaths: RunAdoptionAPI_default.INPUT_FIELDS }), stale2 && !result && /* @__PURE__ */ react_default.createElement("p", { className: "cad-notice" }, WorkbenchTerms_default.outcomes.stale), !stale2 && inactive && !result && /* @__PURE__ */ react_default.createElement("p", { className: "cad-notice", role: "status" }, "当前所选工序模板不在筛选范围或已停用，已暂停编辑；可点「刷新所选模板」重新核对，或直接关闭。"), !result && /* @__PURE__ */ react_default.createElement("p", { className: "ca-muted" }, scope2), !result && row && /* @__PURE__ */ react_default.createElement(Facts, { row }), result ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Receipt, { value: result }), /* @__PURE__ */ react_default.createElement(SavedResult, { settlement: s.settlement, subject: "校准列表和所选模板" })) : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "cad-fields" }, /* @__PURE__ */ react_default.createElement(Field, { label: "采用原因（选填）", path: "reason", error: s.error }, /* @__PURE__ */ react_default.createElement(
         "textarea",
         {
           "aria-label": "采用原因",
@@ -16918,8 +16842,6 @@
       )))
     );
   }
-  var CalibrationAdoptionControls = { Button, Dialog, Notice };
-  var CalibrationAdoptionControls_default = CalibrationAdoptionControls;
 
   // frontend/workbench/app/CalibrationAdoptionAPI.js
   var BASE2 = "/api/workbench/v1/calibration/";
@@ -17175,6 +17097,7 @@
       open,
       preview: preview8,
       busy: effectiveBusy,
+      submitting: busy,
       unconfirmed,
       error: shownError,
       inactive: lifecycle.inactive,
@@ -17190,28 +17113,42 @@
       close
     };
   }
-  var CalibrationAdoptionState = { useSession };
-  var CalibrationAdoptionState_default = CalibrationAdoptionState;
 
-  // frontend/workbench/app/CalibrationAdoptionAction.jsx
-  function CalibrationAdoptionAction({ selected, detail: detail5, loading, stale: stale2, onStageRefresh }) {
-    const U = CalibrationAdoptionControls_default;
-    const s = CalibrationAdoptionState_default.useSession({ selected, detail: detail5, loading, stale: stale2, onStageRefresh });
-    const label3 = "预检采用";
-    return /* @__PURE__ */ react_default.createElement("div", { className: "plana calibration-adoption", "data-calibration-adoption": "true" }, /* @__PURE__ */ react_default.createElement(
-      U.Button,
-      {
-        icon: "check",
-        "aria-label": label3,
-        reasonDisplay: "tooltip",
-        reason: s.openReason,
-        onClick: s.openDialog,
-        "aria-expanded": s.open
-      },
-      label3
-    ), s.notice && /* @__PURE__ */ react_default.createElement(U.Notice, { value: s.notice.receipt, leftScope: s.notice.leftScope, onDismiss: s.dismissNotice }), s.open && /* @__PURE__ */ react_default.createElement(U.Dialog, { session: s, detail: detail5, loading, stale: stale2 }));
+  // frontend/workbench/app/ReportEvidence.jsx
+  var noFeedback = (summary2) => !!summary2 && summary2.production_reports === 0;
+  function actualValue(value6, empty3, missing = "未知") {
+    if (value6 === null || value6 === void 0)
+      return empty3 ? /* @__PURE__ */ react_default.createElement("span", { className: "rw-no-feedback-value", "aria-label": "暂无现场数据" }, "—") : missing;
+    return String(value6);
   }
-  var CalibrationAdoptionAction_default = CalibrationAdoptionAction;
+  function NoFeedback({ summary: summary2 }) {
+    return noFeedback(summary2) ? /* @__PURE__ */ react_default.createElement("p", { className: "rw-no-feedback", role: "status" }, "当前范围暂无报工记录。") : null;
+  }
+  var reportFields = [
+    ["actual_start", "实际开工"],
+    ["actual_end", "本次完工"],
+    ["completed_quantity", "本次完成数量"],
+    ["effective_processing_hours", "有效工时（小时）"],
+    ["remark", "备注"]
+  ];
+  function ReportHistory({ history: history2, hoursApplicable }) {
+    return /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, history2.map((revision, index) => {
+      const cover = WorkbenchFormat_default.reportTemporaryCoverTransition(history2, index, { applicable: hoursApplicable });
+      return /* @__PURE__ */ react_default.createElement("details", { key: revision.revision_ref, className: "rw-revision" }, /* @__PURE__ */ react_default.createElement("summary", null, WorkbenchTerms_default.report_actions[revision.action], " ·", " ", WorkbenchFormat_default.dateTime(revision.recorded_at, { seconds: true })), /* @__PURE__ */ react_default.createElement("p", null, "更正原因：", revision.reason || "无", "；记录人：", revision.local_operator, "；经办人：", currentReportValue(revision.declared_operator)), /* @__PURE__ */ react_default.createElement("dl", { "aria-label": "报工更正前后的值" }, reportFields.map(([key3, label3]) => /* @__PURE__ */ react_default.createElement("div", { key: key3 }, /* @__PURE__ */ react_default.createElement("dt", null, label3), /* @__PURE__ */ react_default.createElement("dd", null, "更正前：", revision.before === null ? "新增，无原值" : WorkbenchFormat_default.reportRevisionValue(key3, revision.before[key3], { hoursApplicable })), /* @__PURE__ */ react_default.createElement("dd", null, "更正后：", WorkbenchFormat_default.reportRevisionValue(key3, revision.after[key3], { hoursApplicable })))), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "临时顶班"), /* @__PURE__ */ react_default.createElement("dd", null, "更正前：", cover.before), /* @__PURE__ */ react_default.createElement("dd", null, "更正后：", cover.after))), /* @__PURE__ */ react_default.createElement(
+        WorkbenchReference,
+        {
+          entries: {
+            版本编号: revision.revision_ref,
+            结果编号: revision.receipt_ref,
+            原设备编号: revision.before && revision.before.actual_machine_ref,
+            新设备编号: revision.after.actual_machine_ref,
+            原人员编号: revision.before && revision.before.actual_operator_ref,
+            新人员编号: revision.after.actual_operator_ref
+          }
+        }
+      ));
+    }));
+  }
 
   // frontend/workbench/app/WorkbenchDetailPanel.jsx
   function WorkbenchDetailPanel({
@@ -17277,13 +17214,6 @@
 
   // frontend/workbench/app/CalibrationDetail.jsx
   var isStale = (err) => Boolean(err && (err.code === "snapshot_stale" || err.code === "calibration_source_changed"));
-  var fields3 = [
-    ["actual_start", "实际开工"],
-    ["actual_end", "本次完工"],
-    ["completed_quantity", "完成数量"],
-    ["effective_processing_hours", "有效工时（小时）"],
-    ["remark", "备注"]
-  ];
   function Refs({ rows: rows2 }) {
     const visible2 = [], refs2 = {};
     for (const row of rows2) {
@@ -17319,7 +17249,7 @@
     ), /* @__PURE__ */ react_default.createElement(
       Refs,
       {
-        rows: fields3.map(([key3, label3]) => [
+        rows: reportFields.map(([key3, label3]) => [
           label3,
           key3 === "effective_processing_hours" && hoursApplicable === false ? "不适用" : currentReportValue(
             report[key3],
@@ -17335,33 +17265,7 @@
           人员编号: report.actual_operator_ref
         }
       }
-    ), /* @__PURE__ */ react_default.createElement("h4", null, "逐次报工更正记录（补齐及更正 ", correctionCount, " 次）"), history2.map((revision, index) => {
-      const cover = WorkbenchFormat_default.reportTemporaryCoverTransition(history2, index, {
-        applicable: hoursApplicable
-      });
-      return /* @__PURE__ */ react_default.createElement("details", { key: revision.revision_ref }, /* @__PURE__ */ react_default.createElement("summary", null, WorkbenchTerms_default.report_actions[revision.action], " · ", WorkbenchFormat_default.dateTime(revision.recorded_at)), /* @__PURE__ */ react_default.createElement(
-        Refs,
-        {
-          rows: [
-            ["更正原因", revision.reason || "无"],
-            ["记录人", revision.local_operator],
-            ["经办人", currentReportValue(revision.declared_operator)],
-            ["版本编号", revision.revision_ref],
-            ["结果编号", revision.receipt_ref]
-          ]
-        }
-      ), /* @__PURE__ */ react_default.createElement("div", { className: "ca-table-scroll wb-table-frame" }, /* @__PURE__ */ react_default.createElement("table", { className: "ca-table", "aria-label": "更正前后值" }, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-visually-hidden" }, "逐次报工更正前后的值"), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "项目"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "更正前"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "更正后"))), /* @__PURE__ */ react_default.createElement("tbody", null, fields3.map(([key3, label3]) => /* @__PURE__ */ react_default.createElement("tr", { key: key3 }, /* @__PURE__ */ react_default.createElement("th", { scope: "row" }, label3), /* @__PURE__ */ react_default.createElement("td", null, revision.before === null ? "新增，无原值" : WorkbenchFormat_default.reportRevisionValue(key3, revision.before[key3], { hoursApplicable })), /* @__PURE__ */ react_default.createElement("td", null, WorkbenchFormat_default.reportRevisionValue(key3, revision.after[key3], { hoursApplicable })))), /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "row" }, "临时顶班"), /* @__PURE__ */ react_default.createElement("td", null, cover.before), /* @__PURE__ */ react_default.createElement("td", null, cover.after))))), /* @__PURE__ */ react_default.createElement(
-        WorkbenchReference,
-        {
-          entries: {
-            原设备编号: revision.before && revision.before.actual_machine_ref,
-            新设备编号: revision.after.actual_machine_ref,
-            原人员编号: revision.before && revision.before.actual_operator_ref,
-            新人员编号: revision.after.actual_operator_ref
-          }
-        }
-      ));
-    }));
+    ), /* @__PURE__ */ react_default.createElement("h4", null, "逐次报工更正记录（补齐及更正 ", correctionCount, " 次）"), /* @__PURE__ */ react_default.createElement(ReportHistory, { history: history2, hoursApplicable }));
   }
   function Sample({ sample, opened, onOpen, templateRef, bound, stale: stale2, onStale }) {
     const state = sample.selected ? "可用记录" : sample.template_operation_ref === null ? "未关联模板" : "已关联但剔除";
@@ -17452,7 +17356,7 @@
       pages: Math.max(1, Math.ceil((totalCount || 0) / paging.size))
     };
     const showPager = totalCount !== null && (totalCount > 10 || isServerPaged && (serverPage.pages > 1 || serverPage.size !== 10));
-    return /* @__PURE__ */ react_default.createElement("section", { className: "ca-sample-group", "aria-label": label3, "data-sample-group": kind2 }, /* @__PURE__ */ react_default.createElement("h4", null, label3, totalCount !== null ? "（" + totalCount + "）" : ""), !visibleSamples.length && (busy || hasData) && /* @__PURE__ */ react_default.createElement(EmptyState, { kind: busy ? "loading" : "empty", title: busy ? "正在加载..." : "暂无记录" }), visibleSamples.map((sample) => /* @__PURE__ */ react_default.createElement(
+    return /* @__PURE__ */ react_default.createElement("section", { className: "ca-sample-group", "aria-label": label3, "data-sample-group": kind2 }, /* @__PURE__ */ react_default.createElement("h4", null, label3, totalCount !== null ? "（" + totalCount + "）" : ""), hasData && !busy && !visibleSamples.length && /* @__PURE__ */ react_default.createElement(EmptyState, { title: "暂无记录" }), visibleSamples.map((sample) => /* @__PURE__ */ react_default.createElement(
       Sample,
       {
         key: sample.sample_ref,
@@ -17598,7 +17502,7 @@
   var ProcessControls_default = ProcessFileButtons;
 
   // frontend/workbench/app/ProcessActionContract.js
-  var fields4 = {
+  var fields3 = {
     business_code: "图号",
     label: "零件名称",
     route_raw: "原始路线",
@@ -17665,7 +17569,7 @@
     return !result.data.can_confirm ? "预检含有不能提交的行，本次全部不提交。" : "";
   }
   var APSProcessActions = {
-    fields: fields4,
+    fields: fields3,
     scope: scope3,
     facetScope: facetScope2,
     selection: selection2,
@@ -17740,9 +17644,9 @@
     if (typeof value6 === "boolean") return value6 ? "是" : "否";
     return String(value6);
   }
-  function Facts2({ value: value6, fields: fields13, empty: empty3 }) {
+  function Facts2({ value: value6, fields: fields11, empty: empty3 }) {
     if (value6 === null) return /* @__PURE__ */ react_default.createElement("span", { className: "muted" }, empty3);
-    return /* @__PURE__ */ react_default.createElement("dl", { className: "rm-facts" }, Object.keys(value6).map((key3) => /* @__PURE__ */ react_default.createElement(react_default.Fragment, { key: key3 }, /* @__PURE__ */ react_default.createElement("dt", null, fields13[key3]), /* @__PURE__ */ react_default.createElement("dd", { style: { whiteSpace: "pre-wrap" } }, text5(key3, value6[key3])))));
+    return /* @__PURE__ */ react_default.createElement("dl", { className: "rm-facts" }, Object.keys(value6).map((key3) => /* @__PURE__ */ react_default.createElement(react_default.Fragment, { key: key3 }, /* @__PURE__ */ react_default.createElement("dt", null, fields11[key3]), /* @__PURE__ */ react_default.createElement("dd", { style: { whiteSpace: "pre-wrap" } }, text5(key3, value6[key3])))));
   }
   var actionLabels = { create: "新增", update: "修改", delete: "删除" };
   function emptyAfter(row) {
@@ -17753,12 +17657,12 @@
   function NotWritten({ row }) {
     return row.result === "rejected" && row.after !== null ? /* @__PURE__ */ react_default.createElement("div", { className: "muted" }, "文件中的修改未写入") : null;
   }
-  function errorColumn(fields13, error) {
-    return Object.prototype.hasOwnProperty.call(fields13, error.field) ? fields13[error.field] : null;
+  function errorColumn(fields11, error) {
+    return Object.prototype.hasOwnProperty.call(fields11, error.field) ? fields11[error.field] : null;
   }
   function ProcessActionPreview({
     data,
-    fields: fields13 = ProcessActionContract_default.fields,
+    fields: fields11 = ProcessActionContract_default.fields,
     unknownPart = "原零件已不存在",
     usage = (row) => row.reference_count === null ? "—" : row.reference_count + " 处",
     renderDetails
@@ -17778,8 +17682,8 @@
       },
       /* @__PURE__ */ react_default.createElement("option", { value: "all" }, "全部 ", data.rows.length, " 行"),
       /* @__PURE__ */ react_default.createElement("option", { value: "rejected" }, "不能提交 ", data.summary.rejected, " 行")
-    ))), /* @__PURE__ */ react_default.createElement("div", { className: "rm-table-wrap" }, /* @__PURE__ */ react_default.createElement("table", { className: "rm-table", "aria-label": "零件操作预检" }, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-visually-hidden" }, "零件操作预检"), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col", style: { width: "8%" } }, "行号"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", style: { width: "18%" } }, "零件 / 结果"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", style: { width: "32%" } }, "原记录"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", style: { width: "32%" } }, "修改后"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", style: { width: "10%" } }, "被使用"))), /* @__PURE__ */ react_default.createElement("tbody", null, rows2.slice((current2 - 1) * 50, current2 * 50).map((row) => /* @__PURE__ */ react_default.createElement(react_default.Fragment, { key: row.row }, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("td", null, row.row), /* @__PURE__ */ react_default.createElement("td", null, row.business_code === null ? unknownPart : row.business_code, /* @__PURE__ */ react_default.createElement("div", null, labels9[row.result])), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(Facts2, { value: row.before, fields: fields13, empty: "未取得原记录" })), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(NotWritten, { row }), /* @__PURE__ */ react_default.createElement(Facts2, { value: row.after, fields: fields13, empty: emptyAfter(row) })), /* @__PURE__ */ react_default.createElement("td", null, usage(row))), row.errors.length > 0 && /* @__PURE__ */ react_default.createElement("tr", { className: "rm-row-note" }, /* @__PURE__ */ react_default.createElement("td", { colSpan: 5 }, row.errors.map((error, index) => {
-      const column = errorColumn(fields13, error);
+    ))), /* @__PURE__ */ react_default.createElement("div", { className: "rm-table-wrap" }, /* @__PURE__ */ react_default.createElement("table", { className: "rm-table", "aria-label": "零件操作预检" }, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-visually-hidden" }, "零件操作预检"), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col", style: { width: "8%" } }, "行号"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", style: { width: "18%" } }, "零件 / 结果"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", style: { width: "32%" } }, "原记录"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", style: { width: "32%" } }, "修改后"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", style: { width: "10%" } }, "被使用"))), /* @__PURE__ */ react_default.createElement("tbody", null, rows2.slice((current2 - 1) * 50, current2 * 50).map((row) => /* @__PURE__ */ react_default.createElement(react_default.Fragment, { key: row.row }, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("td", null, row.row), /* @__PURE__ */ react_default.createElement("td", null, row.business_code === null ? unknownPart : row.business_code, /* @__PURE__ */ react_default.createElement("div", null, labels9[row.result])), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(Facts2, { value: row.before, fields: fields11, empty: "未取得原记录" })), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(NotWritten, { row }), /* @__PURE__ */ react_default.createElement(Facts2, { value: row.after, fields: fields11, empty: emptyAfter(row) })), /* @__PURE__ */ react_default.createElement("td", null, usage(row))), row.errors.length > 0 && /* @__PURE__ */ react_default.createElement("tr", { className: "rm-row-note" }, /* @__PURE__ */ react_default.createElement("td", { colSpan: 5 }, row.errors.map((error, index) => {
+      const column = errorColumn(fields11, error);
       return /* @__PURE__ */ react_default.createElement("div", { className: "rm-danger", key: index }, "第 ", row.row, " 行", column === null ? "" : " · " + column, "：", error.message);
     }))), renderDetails && row.route_summary && /* @__PURE__ */ react_default.createElement("tr", { className: "rm-row-note" }, /* @__PURE__ */ react_default.createElement("td", { colSpan: 5 }, renderDetails(row))))), !rows2.length && /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("td", { colSpan: 5 }, "没有对应明细。"))))), /* @__PURE__ */ react_default.createElement("div", { className: "rm-pagination" }, /* @__PURE__ */ react_default.createElement("span", null, "共 ", rows2.length, " 行 · 第 ", current2, " / ", pages, " 页"), /* @__PURE__ */ react_default.createElement("span", null, "每页 50 行"), /* @__PURE__ */ react_default.createElement(
       Button,
@@ -18052,7 +17956,16 @@
             },
             col.render(entity2),
             col.key === "label" && issueCount > 0 && /* @__PURE__ */ react_default.createElement("span", { className: "muted", style: { display: "block", fontSize: 12 } }, "待核对 ", issueCount, " 项")
-          )), /* @__PURE__ */ react_default.createElement("td", { className: "actcol wb-col-actions" }, /* @__PURE__ */ react_default.createElement("div", { className: "rowact" }, /* @__PURE__ */ react_default.createElement(Button, { className: "mini", icon: "search", disabled, onClick: () => onOpen(entity2.ref) }, kind2 === "op_type" ? entity2.fields.category === "internal" ? "查看绑定" : entity2.fields.category === "external" ? "查看供应商" : "查看/编辑" : "查看/编辑"), /* @__PURE__ */ react_default.createElement(
+          )), /* @__PURE__ */ react_default.createElement("td", { className: "actcol wb-col-actions" }, /* @__PURE__ */ react_default.createElement("div", { className: "rowact" }, /* @__PURE__ */ react_default.createElement(
+            Button,
+            {
+              className: "mini",
+              icon: "chevron-right",
+              disabled,
+              onClick: () => onOpen(entity2.ref)
+            },
+            kind2 === "op_type" ? entity2.fields.category === "internal" ? "查看绑定" : entity2.fields.category === "external" ? "查看供应商" : "查看/编辑" : "查看/编辑"
+          ), /* @__PURE__ */ react_default.createElement(
             Button,
             {
               className: "mini danger",
@@ -18185,7 +18098,7 @@
   function Pager3({ paging, disabled }) {
     return paging.page.total > 50 || paging.page.pages > 1 ? /* @__PURE__ */ react_default.createElement(Pager2, { page: paging.page, disabled, onPage: paging.setNumber, onSize: paging.setSize }) : null;
   }
-  function Search2({ paging, disabled }) {
+  function Search3({ paging, disabled }) {
     return /* @__PURE__ */ react_default.createElement(
       Search,
       {
@@ -18487,7 +18400,7 @@
     HistoryRow,
     usePage,
     Pager: Pager3,
-    Search: Search2,
+    Search: Search3,
     Groups,
     Review,
     useDraft,
@@ -18502,12 +18415,12 @@
   var ProcessStageEditor_default = ProcessStageEditor;
 
   // frontend/workbench/app/ProcessFilePreview.jsx
-  function HoursFacts({ value: value6, fields: fields13, changes: changes2 }) {
+  function HoursFacts({ value: value6, fields: fields11, changes: changes2 }) {
     if (value6 === null) return /* @__PURE__ */ react_default.createElement("span", { className: "muted" }, "未取得记录");
-    const keys2 = Object.keys(fields13).filter(
+    const keys2 = Object.keys(fields11).filter(
       (key3) => Object.prototype.hasOwnProperty.call(value6, key3) && !["business_code", "sequence"].includes(key3)
     );
-    return /* @__PURE__ */ react_default.createElement("dl", { className: "rm-facts" }, keys2.filter((key3) => value6[key3] !== null || Object.prototype.hasOwnProperty.call(changes2, key3)).map((key3) => /* @__PURE__ */ react_default.createElement(react_default.Fragment, { key: key3 }, /* @__PURE__ */ react_default.createElement("dt", null, fields13[key3]), /* @__PURE__ */ react_default.createElement("dd", { className: Object.prototype.hasOwnProperty.call(changes2, key3) ? "rm-changed" : void 0 }, value6[key3] === null ? "未填写" : key3 === "source" ? ProcessContract_default.sourceLabel(value6[key3]) : String(value6[key3])))));
+    return /* @__PURE__ */ react_default.createElement("dl", { className: "rm-facts" }, keys2.filter((key3) => value6[key3] !== null || Object.prototype.hasOwnProperty.call(changes2, key3)).map((key3) => /* @__PURE__ */ react_default.createElement(react_default.Fragment, { key: key3 }, /* @__PURE__ */ react_default.createElement("dt", null, fields11[key3]), /* @__PURE__ */ react_default.createElement("dd", { className: Object.prototype.hasOwnProperty.call(changes2, key3) ? "rm-changed" : void 0 }, value6[key3] === null ? "未填写" : key3 === "source" ? ProcessContract_default.sourceLabel(value6[key3]) : String(value6[key3])))));
   }
   function HoursRows({ data, receipt: receipt2 = false }) {
     const [filter2, setFilter] = react_default.useState("all"), [page, setPage] = react_default.useState(1), [search, setSearch] = react_default.useState("");
@@ -18519,7 +18432,7 @@
       (row) => (filter2 === "all" || status2(row) === filter2) && (!needle || (String(row.business_code || "") + " " + String(row.sequence || "")).toLowerCase().includes(needle))
     );
     const pages = Math.max(1, Math.ceil(rows2.length / 20)), current2 = Math.min(page, pages);
-    const fields13 = !receipt2 && Object.fromEntries(data.columns.map((row) => [row.key, row.label]));
+    const fields11 = !receipt2 && Object.fromEntries(data.columns.map((row) => [row.key, row.label]));
     return /* @__PURE__ */ react_default.createElement("section", { className: "rm-preview", "aria-label": receipt2 ? "工时导入结果" : "工时导入预检" }, /* @__PURE__ */ react_default.createElement("div", { className: "rm-summary", role: "status" }, /* @__PURE__ */ react_default.createElement("span", null, receipt2 ? "已导入" : data.can_confirm ? "可导入" : "待处理更新", " ", /* @__PURE__ */ react_default.createElement("b", null, counts.changed), " 行"), /* @__PURE__ */ react_default.createElement("span", null, "原值相同 ", /* @__PURE__ */ react_default.createElement("b", null, counts.unchanged), " 行"), counts.rejected > 0 && /* @__PURE__ */ react_default.createElement("span", { className: "rm-danger" }, "不能提交 ", /* @__PURE__ */ react_default.createElement("b", null, counts.rejected), " 行")), /* @__PURE__ */ react_default.createElement("p", { role: "status" }, receipt2 ? counts.changed ? "仅已导入行发生修改，其余行未修改。" : "本次没有导入任何工时，业务数据未变化。" : !data.can_confirm ? "本批存在不能提交的行，当前不能导入任何工时。" : "确认后只写入可导入行。"), /* @__PURE__ */ react_default.createElement("div", { className: "rm-preview-toolbar" }, /* @__PURE__ */ react_default.createElement("h3", null, receipt2 ? "逐行导入结果" : "逐行核对"), /* @__PURE__ */ react_default.createElement("label", null, "查找", " ", /* @__PURE__ */ react_default.createElement(
       "input",
       {
@@ -18546,9 +18459,9 @@
       /* @__PURE__ */ react_default.createElement("option", { value: "unchanged" }, "原值相同 ", counts.unchanged, " 行"),
       !receipt2 && /* @__PURE__ */ react_default.createElement("option", { value: "rejected" }, "不能提交 ", counts.rejected, " 行")
     ))), /* @__PURE__ */ react_default.createElement("div", { className: "rm-table-wrap", tabIndex: "0", role: "region", "aria-label": "完整工时明细" }, /* @__PURE__ */ react_default.createElement("table", { className: "rm-table", "aria-label": receipt2 ? "工时导入结果明细" : "工时导入预检明细" }, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-visually-hidden" }, receipt2 ? "工时导入结果明细" : "工时导入预检明细"), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col", style: { width: "8%" } }, "行号"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", style: { width: receipt2 ? "28%" : "24%" } }, "零件 / 工序"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", style: { width: receipt2 ? "64%" : "24%" } }, "处理结果"), !receipt2 && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("th", { scope: "col", style: { width: "22%" } }, "原记录"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", style: { width: "22%" } }, "导入后")))), /* @__PURE__ */ react_default.createElement("tbody", null, rows2.slice((current2 - 1) * 20, current2 * 20).map((row) => /* @__PURE__ */ react_default.createElement("tr", { key: row.row, "data-quota-row": row.row, "data-quota-result": status2(row) }, /* @__PURE__ */ react_default.createElement("td", null, row.row), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement("strong", null, row.business_code === null ? "图号未识别" : row.business_code), /* @__PURE__ */ react_default.createElement("div", null, "工序 ", row.sequence === null ? "未识别" : row.sequence)), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement("div", null, labels9[status2(row)]), !receipt2 && row.errors.map((error, index) => {
-      const column = errorColumn(fields13, error);
+      const column = errorColumn(fields11, error);
       return /* @__PURE__ */ react_default.createElement("div", { className: "rm-danger", key: index }, column === null ? "" : column + "：", error.message);
-    })), !receipt2 && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(HoursFacts, { value: row.before, fields: fields13, changes: row.changes })), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(NotWritten, { row }), /* @__PURE__ */ react_default.createElement(HoursFacts, { value: row.after, fields: fields13, changes: row.changes }))))), !rows2.length && /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("td", { colSpan: receipt2 ? 3 : 5 }, "没有匹配的工时记录。"))))), /* @__PURE__ */ react_default.createElement("div", { className: "rm-pagination" }, /* @__PURE__ */ react_default.createElement("span", null, "共 ", rows2.length, " 行 · 第 ", current2, " / ", pages, " 页"), /* @__PURE__ */ react_default.createElement("span", null, "每页 20 行"), /* @__PURE__ */ react_default.createElement(
+    })), !receipt2 && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(HoursFacts, { value: row.before, fields: fields11, changes: row.changes })), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(NotWritten, { row }), /* @__PURE__ */ react_default.createElement(HoursFacts, { value: row.after, fields: fields11, changes: row.changes }))))), !rows2.length && /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("td", { colSpan: receipt2 ? 3 : 5 }, "没有匹配的工时记录。"))))), /* @__PURE__ */ react_default.createElement("div", { className: "rm-pagination" }, /* @__PURE__ */ react_default.createElement("span", null, "共 ", rows2.length, " 行 · 第 ", current2, " / ", pages, " 页"), /* @__PURE__ */ react_default.createElement("span", null, "每页 20 行"), /* @__PURE__ */ react_default.createElement(
       Button,
       {
         icon: "chevron-left",
@@ -18672,12 +18585,12 @@
   }
   function ProcessFilePreview({ data, groups: groups3, onGroups, disabled }) {
     if (data.kind === "hours") return /* @__PURE__ */ react_default.createElement(HoursRows, { data });
-    const fields13 = Object.fromEntries(data.columns.map((row) => [row.key, row.label]));
+    const fields11 = Object.fromEntries(data.columns.map((row) => [row.key, row.label]));
     return /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(
       ProcessActionPreview_default,
       {
         data,
-        fields: fields13,
+        fields: fields11,
         unknownPart: "图号未识别",
         usage: batchUsage,
         renderDetails: (row) => /* @__PURE__ */ react_default.createElement(RouteSummary, { value: row.route_summary, defaultOpen: shouldExpandRoute(row, data.rows.length) })
@@ -18699,7 +18612,7 @@
 
   // frontend/workbench/app/ResourceMaterialContract.js
   function create3(kind2 = "material", label3 = "物料") {
-    const fields13 = {
+    const fields11 = {
       business_code: "物料编号",
       label: "名称",
       spec: "规格",
@@ -18773,7 +18686,7 @@
     return {
       kind: kind2,
       label: label3,
-      fields: fields13,
+      fields: fields11,
       results: results2,
       paths: paths2,
       category,
@@ -18968,6 +18881,7 @@
           data && /* @__PURE__ */ react_default.createElement(
             Button,
             {
+              busy: command6.busy,
               transfer: "import",
               className: "btn primary",
               disabled: controlsDisabled,
@@ -19273,16 +19187,15 @@
             setScope({ query: search, page: 1, size: 50 });
           }
         },
-        /* @__PURE__ */ react_default.createElement("label", { className: "search" }, /* @__PURE__ */ react_default.createElement(WorkbenchIcon, { name: "search" }), /* @__PURE__ */ react_default.createElement(
-          "input",
+        /* @__PURE__ */ react_default.createElement(
+          Search,
           {
-            type: "search",
             "aria-label": "搜索" + title6,
             value: search,
             onChange: (event) => setSearch(event.target.value),
             disabled
           }
-        )),
+        ),
         /* @__PURE__ */ react_default.createElement(Button, { type: "submit", icon: "search", disabled }, "搜索")
       ), /* @__PURE__ */ react_default.createElement(ErrorBox, { error: read16.error }), read16.error && /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", onClick: () => setScope({ query: search, page: 1, size: 50 }) }, "刷新选项"), read16.loading && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, "正在读取选项…"), data && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Issues, { issues: read16.result.warnings }), /* @__PURE__ */ react_default.createElement("div", { className: "wb-table-frame" }, /* @__PURE__ */ react_default.createElement(
         "table",
@@ -19651,10 +19564,10 @@
       /* @__PURE__ */ react_default.createElement(
         Button,
         {
-          icon: "check",
+          icon: "save",
           className: "btn primary",
-          busy: checking,
-          disabled: blocked5 || retired,
+          busy: editorActive && (checking && !model.busy || command6.busy),
+          disabled: blocked5 || retired || checking,
           reason: saveReason,
           onClick: save2
         },
@@ -20020,7 +19933,8 @@
           footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { disabled: blocked5 || checking, onClick: close }, retired ? "关闭" : "返回工时"), /* @__PURE__ */ react_default.createElement(
             Button,
             {
-              icon: "search",
+              icon: "list-checks",
+              busy: checking && !model.busy,
               disabled: blocked5 || retired || checking,
               reason: reason3,
               reasonDisplay: "tooltip",
@@ -20035,10 +19949,21 @@
               locked: blocked5 || checking,
               onReplay: command6.replay
             },
-            /* @__PURE__ */ react_default.createElement(Button, { className: "btn primary", icon: "check", disabled: !confirmable, reason: reason3, onClick: save2 }, "保存外协组")
+            /* @__PURE__ */ react_default.createElement(
+              Button,
+              {
+                busy: command6.busy,
+                className: "btn primary",
+                icon: "save",
+                disabled: !confirmable,
+                reason: reason3,
+                onClick: save2
+              },
+              "保存外协组"
+            )
           ))
         },
-        /* @__PURE__ */ react_default.createElement("div", { className: "modal-b scroll", ref: bodyRef }, /* @__PURE__ */ react_default.createElement("p", null, "一组表示一次送出、一次回厂。请选择路线中至少 2 道连续且属于同一家供应商的外协工序；两次送出请分别建组。合并周期只计算一次，保存后系统会自动更新工时资料状态。"), /* @__PURE__ */ react_default.createElement("p", { className: "muted" }, "拆分时先缩小原组的工序范围，再新增另一组；解除后各工序恢复原逐序周期，原来未填写的请补齐。未编辑的组及历史记录保留。"), /* @__PURE__ */ react_default.createElement("div", { className: "toolbar" }, /* @__PURE__ */ react_default.createElement("h3", null, "已有外协组"), /* @__PURE__ */ react_default.createElement("span", { className: "tb-spacer" }), /* @__PURE__ */ react_default.createElement(Button, { icon: "plus", disabled: editLocked, onClick: () => start(null) }, "新增外协组")), /* @__PURE__ */ react_default.createElement("div", { className: "wb-table-frame" }, /* @__PURE__ */ react_default.createElement("table", { className: "tbl wb-table", "aria-label": "已有外协组" }, /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "工序范围"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "供应商"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "周期"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "本次操作"))), /* @__PURE__ */ react_default.createElement("tbody", null, entity2.external_groups.map((row) => /* @__PURE__ */ react_default.createElement("tr", { key: row.ref, "data-selected": current2?.ref === row.ref }, /* @__PURE__ */ react_default.createElement("td", null, row.start_sequence, " 至 ", row.end_sequence), /* @__PURE__ */ react_default.createElement("td", null, row.supplier_label || "未选"), /* @__PURE__ */ react_default.createElement("td", null, row.merge_mode === "merged" ? ProcessStageEditor_default.value(row.total_days) + " 天（整组）" : "逐序设置"), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(Button, { disabled: editLocked, onClick: () => start(row) }, editedRefs.has(row.ref) ? "继续编辑" : "修改范围 / 供应商"), /* @__PURE__ */ react_default.createElement(Button, { disabled: editLocked, onClick: () => detach(row) }, removedRefs2.has(row.ref) ? "撤销解除" : "解除此组"), removedRefs2.has(row.ref) && /* @__PURE__ */ react_default.createElement("span", { role: "status" }, "保存时解除")))), !entity2.external_groups.length && /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("td", { colSpan: 4 }, "尚无外协组，可选择工序新增。"))))), !!draft6.groups.length && /* @__PURE__ */ react_default.createElement("section", null, /* @__PURE__ */ react_default.createElement("h3", null, "本次新增 / 修改"), draft6.groups.map((row, index) => {
+        /* @__PURE__ */ react_default.createElement("div", { className: "modal-b scroll", ref: bodyRef }, /* @__PURE__ */ react_default.createElement("p", null, "一组表示一次送出、一次回厂。请选择路线中至少 2 道连续且属于同一家供应商的外协工序；两次送出请分别建组。合并周期只计算一次，保存后系统会自动更新工时资料状态。"), /* @__PURE__ */ react_default.createElement("p", { className: "muted" }, "拆分时先缩小原组的工序范围，再新增另一组；解除后各工序恢复原逐序周期，原来未填写的请补齐。未编辑的组及历史记录保留。"), /* @__PURE__ */ react_default.createElement("div", { className: "toolbar" }, /* @__PURE__ */ react_default.createElement("h3", null, "已有外协组"), /* @__PURE__ */ react_default.createElement("span", { className: "tb-spacer" }), /* @__PURE__ */ react_default.createElement(Button, { icon: "plus", disabled: editLocked, onClick: () => start(null) }, "新增外协组")), /* @__PURE__ */ react_default.createElement("div", { className: "wb-table-frame" }, /* @__PURE__ */ react_default.createElement("table", { className: "tbl wb-table", "aria-label": "已有外协组" }, /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "工序范围"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "供应商"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "周期"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "本次操作"))), /* @__PURE__ */ react_default.createElement("tbody", null, entity2.external_groups.map((row) => /* @__PURE__ */ react_default.createElement("tr", { key: row.ref, "data-selected": current2?.ref === row.ref }, /* @__PURE__ */ react_default.createElement("td", null, row.start_sequence, " 至 ", row.end_sequence), /* @__PURE__ */ react_default.createElement("td", null, row.supplier_label || "未选"), /* @__PURE__ */ react_default.createElement("td", null, row.merge_mode === "merged" ? ProcessStageEditor_default.value(row.total_days) + " 天（整组）" : "逐序设置"), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement("div", { className: "rowact" }, /* @__PURE__ */ react_default.createElement(Button, { className: "mini", disabled: editLocked, onClick: () => start(row) }, editedRefs.has(row.ref) ? "继续编辑" : "修改范围 / 供应商"), /* @__PURE__ */ react_default.createElement(Button, { className: "mini", disabled: editLocked, onClick: () => detach(row) }, removedRefs2.has(row.ref) ? "撤销解除" : "解除此组")), removedRefs2.has(row.ref) && /* @__PURE__ */ react_default.createElement("span", { role: "status" }, "保存时解除")))), !entity2.external_groups.length && /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("td", { colSpan: 4 }, "尚无外协组，可选择工序新增。"))))), !!draft6.groups.length && /* @__PURE__ */ react_default.createElement("section", null, /* @__PURE__ */ react_default.createElement("h3", null, "本次新增 / 修改"), draft6.groups.map((row, index) => {
           const ownedField = row.key === editing ? null : groupErrorFields(row, index)[0] || null;
           return /* @__PURE__ */ react_default.createElement("div", { className: "toolbar", key: row.key }, /* @__PURE__ */ react_default.createElement("span", null, row.ref ? "修改" : "新增", "外协组 · 工序", " ", membersByKey.get(row.key).map((op) => op.sequence).join("、") || "待选择", " ", "· ", row.supplier_label || "待选供应商", " · ", row.total_days || "待填", " 天"), /* @__PURE__ */ react_default.createElement(FieldCell, { path: ownedField ? ownedField.path : "", error: ownedField ? shownError : null }, /* @__PURE__ */ react_default.createElement(
             Button,
@@ -20474,8 +20399,9 @@
       /* @__PURE__ */ react_default.createElement(
         Button,
         {
+          busy: editorActive && command6.busy,
           className: "btn primary",
-          icon: "check",
+          icon: "save",
           disabled: blocked5 || retired,
           reason: stageReason,
           onClick: save2
@@ -20922,9 +20848,8 @@
         footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { onClick: close, disabled: closeLocked }, done || retired ? "关闭" : "取消"), /* @__PURE__ */ react_default.createElement(
           Button,
           {
-            icon: "search",
-            busy,
-            disabled: blocked5 || retired || !!review || loadFailed || stale2,
+            icon: "list-checks",
+            disabled: busy || blocked5 || retired || !!review || loadFailed || stale2,
             reason: preflightReason,
             reasonDisplay: "tooltip",
             onClick: preflight
@@ -20941,7 +20866,8 @@
           /* @__PURE__ */ react_default.createElement(
             Button,
             {
-              icon: "check",
+              busy: active3 && command6.busy,
+              icon: "save",
               className: "btn primary",
               disabled: blocked5 || busy || retired,
               reason: saveReason,
@@ -21727,7 +21653,7 @@
   }
   function Workspace({ initialContext, initialInput, onNavigate }) {
     const A = CalibrationAPI_default, C = CalibrationControls_default;
-    const { Button: Button5, ErrorBox: ErrorBox10 } = C;
+    const { Button: Button3, ErrorBox: ErrorBox8 } = C;
     const [part2, setPart] = react_default.useState(null);
     const [input12, setInput] = react_default.useState(initialInput);
     const [queryDraft, setQueryDraft] = react_default.useState(initialInput.query);
@@ -22049,6 +21975,9 @@
       }
     }
     const disabled = listState.loading || downloading || stale2;
+    const detail5 = detailState.result && detailState.result.data;
+    const loading = listState.loading || detailState.loading;
+    const adoption = useSession({ selected, detail: detail5, loading, stale: stale2, onStageRefresh: stageRefresh });
     const shownError = listState.error || error, staleOnly = !!(stale2 && shownError && shownError.message === WorkbenchTerms_default.outcomes.stale);
     return /* @__PURE__ */ react_default.createElement(
       "section",
@@ -22060,25 +21989,26 @@
         "data-stale": stale2
       },
       /* @__PURE__ */ react_default.createElement("header", { className: "ca-heading" }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("h2", { className: "wb-page-title" }, "工时定额校准"), /* @__PURE__ */ react_default.createElement("p", { className: "ca-muted wb-page-context" }, "模板定额与实际加工记录", result ? " · " + WorkbenchTerms_default.data_as_of(WorkbenchFormat_default.dateTime(result.meta.as_of)) : "")), /* @__PURE__ */ react_default.createElement("div", { className: "ca-actions" }, /* @__PURE__ */ react_default.createElement(
-        Button5,
+        Button3,
         {
           icon: "refresh-cw",
           "aria-label": "刷新校准数据",
-          busy: listState.loading,
-          disabled: downloading,
+          disabled: listState.loading || downloading,
           onClick: reload
         }
       ), /* @__PURE__ */ react_default.createElement(
-        CalibrationAdoptionAction_default,
+        Button3,
         {
-          selected,
-          detail: detailState.result && detailState.result.data,
-          loading: listState.loading || detailState.loading,
-          stale: stale2,
-          onStageRefresh: stageRefresh
-        }
+          icon: "check",
+          className: "btn primary",
+          reasonDisplay: "tooltip",
+          reason: adoption.openReason,
+          onClick: adoption.openDialog,
+          "aria-expanded": adoption.open
+        },
+        "预检采用"
       ), /* @__PURE__ */ react_default.createElement(
-        Button5,
+        Button3,
         {
           icon: "arrow-right",
           disabled: !data || disabled,
@@ -22086,6 +22016,15 @@
         },
         "执行复盘"
       ))),
+      adoption.notice && /* @__PURE__ */ react_default.createElement(
+        Notice,
+        {
+          value: adoption.notice.receipt,
+          leftScope: adoption.notice.leftScope,
+          onDismiss: adoption.dismissNotice
+        }
+      ),
+      adoption.open && /* @__PURE__ */ react_default.createElement("div", { className: "plana calibration-adoption", "data-calibration-adoption": "true" }, /* @__PURE__ */ react_default.createElement(Dialog, { session: adoption, detail: detail5, loading, stale: stale2 })),
       /* @__PURE__ */ react_default.createElement("div", { className: "ca-overview" }, /* @__PURE__ */ react_default.createElement(
         C.Filters,
         {
@@ -22100,7 +22039,7 @@
           onChange: change,
           disabled
         }
-      ), input12.part_ref && /* @__PURE__ */ react_default.createElement("p", { className: "ca-muted" }, "已限定零件来源", " ", /* @__PURE__ */ react_default.createElement(Button5, { icon: "x", "aria-label": "清除零件限定", disabled, onClick: () => change({ part_ref: null }) })), data && /* @__PURE__ */ react_default.createElement("div", { className: "ca-metrics", role: "group", "aria-label": "校准概览" }, [
+      ), input12.part_ref && /* @__PURE__ */ react_default.createElement("p", { className: "ca-muted" }, "已限定零件来源", " ", /* @__PURE__ */ react_default.createElement(Button3, { icon: "x", "aria-label": "清除零件限定", disabled, onClick: () => change({ part_ref: null }) })), data && /* @__PURE__ */ react_default.createElement("div", { className: "ca-metrics", role: "group", "aria-label": "校准概览" }, [
         {
           key: "total",
           label: "模板工序",
@@ -22145,10 +22084,9 @@
         /* @__PURE__ */ react_default.createElement("span", null, card.label),
         /* @__PURE__ */ react_default.createElement("strong", null, data.summary[card.key])
       )))),
-      /* @__PURE__ */ react_default.createElement(ErrorBox10, { error: staleOnly ? null : shownError }),
+      /* @__PURE__ */ react_default.createElement(ErrorBox8, { error: staleOnly ? null : shownError }),
       stale2 && /* @__PURE__ */ react_default.createElement("p", { className: "ca-note", role: "alert" }, WorkbenchTerms_default.outcomes.stale),
-      (stale2 || listState.error) && /* @__PURE__ */ react_default.createElement(Button5, { icon: "refresh-cw", disabled: downloading, onClick: reload }, "刷新"),
-      listState.loading && /* @__PURE__ */ react_default.createElement(EmptyState, { kind: "loading", title: "正在读取校准记录" }),
+      (stale2 || listState.error) && /* @__PURE__ */ react_default.createElement(Button3, { icon: "refresh-cw", disabled: downloading, onClick: reload }, "刷新"),
       notice && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, notice),
       /* @__PURE__ */ react_default.createElement("div", { className: selected ? "wb-detail-layout" : "" }, /* @__PURE__ */ react_default.createElement("div", { className: "ca-list-pane" }, data && data.source_constraints.map((item) => /* @__PURE__ */ react_default.createElement("p", { className: "ca-note", key: item.code }, item.message)), /* @__PURE__ */ react_default.createElement("div", { className: "ca-tools" }, /* @__PURE__ */ react_default.createElement("h3", null, "校准明细", data ? "（" + data.page.total + " 项）" : ""), /* @__PURE__ */ react_default.createElement("div", { className: "ca-actions ca-actions-end" }, /* @__PURE__ */ react_default.createElement("label", null, "格式", /* @__PURE__ */ react_default.createElement(
         "select",
@@ -22161,7 +22099,7 @@
         /* @__PURE__ */ react_default.createElement("option", { value: "csv" }, "CSV"),
         /* @__PURE__ */ react_default.createElement("option", { value: "xlsx" }, "XLSX")
       )), /* @__PURE__ */ react_default.createElement(
-        Button5,
+        Button3,
         {
           transfer: "export",
           busy: downloading,
@@ -22171,12 +22109,10 @@
           onClick: download7
         },
         "导出全部筛选"
-      ))), /* @__PURE__ */ react_default.createElement(
+      ))), listState.loading && /* @__PURE__ */ react_default.createElement(EmptyState, { kind: "loading", title: "正在读取校准记录" }), /* @__PURE__ */ react_default.createElement(
         C.Table,
         {
           rows: data ? data.items : [],
-          hasResult: Boolean(data),
-          loading: listState.loading && !data,
           selected,
           disabled,
           onPart: setPart,
@@ -22204,7 +22140,7 @@
         CalibrationDetail_default,
         {
           result: detailState.result,
-          busy: detailState.loading || listState.loading,
+          busy: loading,
           error: detailState.error,
           stale: stale2,
           selected,
@@ -22261,7 +22197,7 @@
     unavailable: "暂无数据",
     not_applicable: "未指定交期"
   };
-  var fields5 = [
+  var fields4 = [
     "owner",
     "deadline",
     "action",
@@ -22355,7 +22291,7 @@
     categories,
     statuses: statuses3,
     states: states2,
-    fields: fields5,
+    fields: fields4,
     labels,
     isDashboardItemRef,
     equal,
@@ -22472,7 +22408,7 @@
 
   // frontend/workbench/app/OutsourcingContract.js
   var BASE4 = "/api/workbench/v1/outsourcing";
-  var fields6 = ["sent", "planned", "confirmedState", "returned_quantity", "last_arrival_at", "returned"];
+  var fields5 = ["sent", "planned", "confirmedState", "returned_quantity", "last_arrival_at", "returned"];
   var labels2 = {
     sent: "实际发出",
     planned: "计划回厂",
@@ -22624,7 +22560,7 @@
   var OutsourcingContract = {
     states: OUTSOURCING_STATE_LABELS,
     recordableStates: OUTSOURCING_RECORDABLE_STATES,
-    fields: fields6,
+    fields: fields5,
     labels: labels2,
     check: check4,
     stamp,
@@ -22816,16 +22752,7 @@
           onMode(k);
         }
       }
-    ), label3))), /* @__PURE__ */ react_default.createElement("div", { className: "os-tools" }, q.batch_ref && /* @__PURE__ */ react_default.createElement(Button, { className: "mini", disabled, onClick: () => change({ batch_ref: void 0 }) }, "查看全部批次"), /* @__PURE__ */ react_default.createElement(
-      Button,
-      {
-        icon: "refresh-cw",
-        "aria-label": "刷新可登记工序",
-        busy: read16.loading,
-        disabled,
-        onClick: reset
-      }
-    ))), /* @__PURE__ */ react_default.createElement("label", { className: "os-search" }, "查找工序", /* @__PURE__ */ react_default.createElement(
+    ), label3))), /* @__PURE__ */ react_default.createElement("div", { className: "os-tools" }, /* @__PURE__ */ react_default.createElement("b", null, "已选 ", selected.length, " 道"), q.batch_ref && /* @__PURE__ */ react_default.createElement(Button, { className: "mini", disabled, onClick: () => change({ batch_ref: void 0 }) }, "查看全部批次"), /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", "aria-label": "刷新可登记工序", disabled: disabled || read16.loading, onClick: reset }))), /* @__PURE__ */ react_default.createElement("label", { className: "os-search" }, "查找工序", /* @__PURE__ */ react_default.createElement(
       "input",
       {
         type: "search",
@@ -22906,7 +22833,7 @@
         onPage: (page) => change({ page }, true),
         onSize: (size) => change({ size })
       }
-    )), (shownData || selected.length > 0) && /* @__PURE__ */ react_default.createElement("div", { className: "os-selected", "aria-label": "已选择成员" }, /* @__PURE__ */ react_default.createElement("b", null, "已选 ", selected.length, " 道"), selected.map((r) => {
+    )), selected.length > 0 && /* @__PURE__ */ react_default.createElement("div", { className: "os-selected", "aria-label": "已选择成员" }, selected.map((r) => {
       const problem = selectedRowIssue(r, firstSelected, mode);
       return /* @__PURE__ */ react_default.createElement("span", { key: r.operation_ref }, "第 ", r.sequence, " 序 · ", r.label, " · ", r.piece === null ? "整批" : "分件 " + r.piece, " · ", r.business_code, problem ? "（" + problem + "）" : "", /* @__PURE__ */ react_default.createElement(
         Button,
@@ -23244,13 +23171,13 @@
         d.input
       );
     }
-    const footer = saved ? /* @__PURE__ */ react_default.createElement(Button, { disabled: closeLocked, onClick: close }, "关闭") : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { disabled: locked, onClick: close }, "取消"), preview8 && /* @__PURE__ */ react_default.createElement(Button, { icon: "square-pen", disabled: locked, onClick: backToEdit }, "返回修改"), /* @__PURE__ */ react_default.createElement(CommandAction, { pending: command6.unconfirmed, busy: command6.busy, locked, onReplay: command6.replay }, preview8 ? /* @__PURE__ */ react_default.createElement(Button, { className: "btn primary", icon: "check", busy: locked, onClick: confirmSave }, "确认保存外协登记") : /* @__PURE__ */ react_default.createElement(
+    const footer = saved ? /* @__PURE__ */ react_default.createElement(Button, { disabled: closeLocked, onClick: close }, "关闭") : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { disabled: locked, onClick: close }, "取消"), preview8 && /* @__PURE__ */ react_default.createElement(Button, { icon: "square-pen", disabled: locked, onClick: backToEdit }, "返回修改"), /* @__PURE__ */ react_default.createElement(CommandAction, { pending: command6.unconfirmed, busy: command6.busy, locked, onReplay: command6.replay }, preview8 ? /* @__PURE__ */ react_default.createElement(Button, { className: "btn primary", icon: "check", busy: command6.busy, disabled: reading, onClick: confirmSave }, "确认保存外协登记") : /* @__PURE__ */ react_default.createElement(
       Button,
       {
         className: "btn primary",
-        icon: "search",
-        busy: locked,
-        disabled: pickerUnavailable,
+        icon: "list-checks",
+        busy: reading,
+        disabled: command6.busy || pickerUnavailable,
         reason: pickerUnavailable ? pickerState.loading ? "正在刷新可登记工序，请稍候再预检。" : "可登记工序列表读取失败，请先刷新列表后再预检。" : "",
         onClick: review
       },
@@ -23551,17 +23478,17 @@
       const fact = formatScalar(value6, field, context4);
       return /* @__PURE__ */ react_default.createElement("span", { title: fact.title }, fact.text);
     }
-    const refs2 = {}, fields13 = [];
+    const refs2 = {}, fields11 = [];
     const hasCompletionState = own6(value6, "completion_state");
     const hasEffectiveHours = own6(value6, "effective_processing_hours");
     Object.entries(value6).forEach(([key3, item]) => {
       if (key3 === "schedule_complete" && hasCompletionState) return;
       if ((key3 === "known_effective_processing_hours" || key3 === "unknown_hour_reports") && hasEffectiveHours) return;
-      if (own6(labels3, key3) && !referenceField(key3, item)) fields13.push([key3, item]);
+      if (own6(labels3, key3) && !referenceField(key3, item)) fields11.push([key3, item]);
       else if (own6(labels3, key3)) refs2[fieldLabel(key3, value6)] = technical2(item);
       else if (own6(referenceLabels, key3)) refs2[referenceLabels[key3]] = technical2(item);
     });
-    return /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, title6 && /* @__PURE__ */ react_default.createElement("h4", null, title6), /* @__PURE__ */ react_default.createElement("dl", { className: "dy-source-facts" }, fields13.map(([key3, item]) => {
+    return /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, title6 && /* @__PURE__ */ react_default.createElement("h4", null, title6), /* @__PURE__ */ react_default.createElement("dl", { className: "dy-source-facts" }, fields11.map(([key3, item]) => {
       const fact = item && typeof item === "object" ? null : formatScalar(item, key3, value6);
       return /* @__PURE__ */ react_default.createElement("div", { key: key3 }, /* @__PURE__ */ react_default.createElement("dt", null, fieldLabel(key3, value6)), /* @__PURE__ */ react_default.createElement("dd", null, fact === null ? /* @__PURE__ */ react_default.createElement(Structure, { value: item, field: key3, context: value6 }) : /* @__PURE__ */ react_default.createElement("span", { title: fact.title }, fact.text)));
     })), Object.keys(refs2).length > 0 && /* @__PURE__ */ react_default.createElement(WorkbenchReference, { entries: refs2 }));
@@ -23782,7 +23709,7 @@
         onClick: () => onCategory(k)
       },
       /* @__PURE__ */ react_default.createElement("b", null, label3),
-      /* @__PURE__ */ react_default.createElement("small", null, k === "all" ? "" : k === "candidate" ? data ? DashboardContract_default.states[data.candidate_catalog.state] : "未读取" : /* @__PURE__ */ react_default.createElement(CategoryState, { summary: data && data.categories[k] }))
+      k !== "all" && /* @__PURE__ */ react_default.createElement("small", null, k === "candidate" ? data ? DashboardContract_default.states[data.candidate_catalog.state] : "未读取" : /* @__PURE__ */ react_default.createElement(CategoryState, { summary: data && data.categories[k] }))
     )));
   }
   function Filters2({ query: query3, busy, onChange }) {
@@ -23817,18 +23744,16 @@
       /* @__PURE__ */ react_default.createElement(
         Button,
         {
-          reasonDisplay: "inline",
           icon: "chevron-down",
           className: "btn dy-sort-" + query3.direction,
           "aria-label": query3.direction === "asc" ? "改为降序" : "改为升序",
           onClick: () => onChange({ direction: query3.direction === "asc" ? "desc" : "asc" })
         }
       ),
-      /* @__PURE__ */ react_default.createElement(Button, { reasonDisplay: "inline", type: "submit", icon: "search", "aria-label": "执行条目搜索", busy }),
+      /* @__PURE__ */ react_default.createElement(Button, { type: "submit", icon: "search", "aria-label": "执行条目搜索", disabled: busy }),
       /* @__PURE__ */ react_default.createElement(
         Button,
         {
-          reasonDisplay: "inline",
           icon: "x",
           "aria-label": "清除条目筛选",
           onClick: () => {
@@ -23862,7 +23787,7 @@
         {
           kind: filtered ? "filtered" : "empty",
           title: data.page.total === 0 ? "当前筛选没有条目。" : "当前页没有条目。",
-          action: filtered ? /* @__PURE__ */ react_default.createElement(Button, { reasonDisplay: "inline", icon: "x", onClick: onClear }, "清除筛选并查看处置清单") : null
+          action: filtered ? /* @__PURE__ */ react_default.createElement(Button, { icon: "x", onClick: onClear }, "清除筛选并查看处置清单") : null
         }
       );
     return /* @__PURE__ */ react_default.createElement("div", { className: "wb-table-frame dy-scroll", "data-sticky-head": true, "data-sticky-actions": true, "aria-busy": busy }, /* @__PURE__ */ react_default.createElement("table", { className: "wb-table dy-table" }, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-sr-only" }, "值班台风险与处置清单"), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col", className: "wb-col-key" }, "涉及记录 / 类别"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "风险说明"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "处置状态"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "责任人 / 期限"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", className: "wb-col-actions" }, "操作"))), /* @__PURE__ */ react_default.createElement("tbody", null, data.items.map((row) => /* @__PURE__ */ react_default.createElement(
@@ -23880,9 +23805,8 @@
       /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-actions" }, /* @__PURE__ */ react_default.createElement(
         Button,
         {
-          reasonDisplay: "inline",
           className: "mini",
-          icon: "search",
+          icon: "chevron-right",
           "aria-label": "查看 " + row.subject + " " + DashboardContract_default.categories[row.category],
           disabled: busy,
           onClick: () => onSelect(row.item_ref)
@@ -24096,13 +24020,13 @@
       ), /* @__PURE__ */ react_default.createElement(Evidence2, { source: item.source }), /* @__PURE__ */ react_default.createElement("div", { className: "dy-tools" }, /* @__PURE__ */ react_default.createElement(
         Button,
         {
-          reasonDisplay: "inline",
+          className: "btn primary",
           icon: item.handling.status === "closed" ? "refresh-cw" : "square-pen",
           disabled: busy,
           onClick: onHandle
         },
         item.handling.status === "closed" ? "重新打开处置" : "登记处置"
-      ), /* @__PURE__ */ react_default.createElement(Button, { reasonDisplay: "inline", icon: "history", disabled: busy, onClick: onHistory }, "查看处置历史"), item.navigation.map((n, i) => /* @__PURE__ */ react_default.createElement(Button, { reasonDisplay: "inline", key: i, icon: "arrow-right", disabled: busy, onClick: () => navigate2(n, item) }, navigationLabels[n.view]))))
+      ), /* @__PURE__ */ react_default.createElement(Button, { icon: "history", disabled: busy, onClick: onHistory }, "查看处置历史"), item.navigation.map((n, i) => /* @__PURE__ */ react_default.createElement(Button, { key: i, icon: "arrow-right", disabled: busy, onClick: () => navigate2(n, item) }, navigationLabels[n.view]))))
     );
   }
   function NavigationConfirmation({ entry, error, onClose, onConfirm }) {
@@ -24113,7 +24037,7 @@
         title: "这条记录暂时打不开",
         icon: "circle-alert",
         onClose,
-        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { reasonDisplay: "inline", icon: "x", onClick: onClose }, "取消"), /* @__PURE__ */ react_default.createElement(Button, { reasonDisplay: "inline", icon: "arrow-right", onClick: onConfirm }, "打开", label3, "概览"))
+        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { icon: "x", onClick: onClose }, "取消"), /* @__PURE__ */ react_default.createElement(Button, { className: "btn primary", icon: "arrow-right", onClick: onConfirm }, "打开", label3, "概览"))
       },
       /* @__PURE__ */ react_default.createElement("div", { className: "modal-b scroll dy-wrap" }, /* @__PURE__ */ react_default.createElement("h3", null, item.subject, " · ", DashboardContract_default.categories[item.category]), /* @__PURE__ */ react_default.createElement("p", { role: "status" }, navigation2.reason), item.source_state !== "current" && /* @__PURE__ */ react_default.createElement("div", { className: "dy-context" }, "该记录已不在当前正式计划或当前范围内。"), /* @__PURE__ */ react_default.createElement(Evidence2, { source: item.source }), /* @__PURE__ */ react_default.createElement(ErrorBox, { error }))
     );
@@ -24123,25 +24047,14 @@
     return /* @__PURE__ */ react_default.createElement("section", { "aria-label": "候选方案列表" }, /* @__PURE__ */ react_default.createElement("div", { className: "dy-heading" }, /* @__PURE__ */ react_default.createElement("h3", null, "候选方案列表"), /* @__PURE__ */ react_default.createElement("div", { className: "dy-tools" }, /* @__PURE__ */ react_default.createElement(
       Button,
       {
-        reasonDisplay: "inline",
         icon: "history",
         disabled: busy,
         onClick: () => navigate2({ view: "analysis", context: { source: "run_history" }, enabled: true })
       },
       "排产记录"
-    ), /* @__PURE__ */ react_default.createElement(
+    ), /* @__PURE__ */ react_default.createElement(Button, { icon: "play", disabled: busy, onClick: () => navigate2({ view: "run", context: {}, enabled: true }) }, navigationLabels.run))), /* @__PURE__ */ react_default.createElement(Issues, { issues: c.issues }), c.state === "unavailable" ? /* @__PURE__ */ react_default.createElement(EmptyState, { kind: "empty", title: "候选方案列表暂时无法读取。", hint: "请点页面顶部的「刷新」按钮重试。" }) : !c.runs.length ? /* @__PURE__ */ react_default.createElement(EmptyState, { kind: "empty", title: "还没有排产记录。" }) : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "wb-table-frame dy-scroll", "data-sticky-head": true }, /* @__PURE__ */ react_default.createElement("table", { className: "wb-table" }, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-sr-only" }, "候选方案排产记录"), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "排产提交时间"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "计算状态"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "候选数量"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "范围"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "操作"))), /* @__PURE__ */ react_default.createElement("tbody", null, c.runs.map((r) => /* @__PURE__ */ react_default.createElement("tr", { key: r.run_ref, "data-run-ref": r.run_ref }, /* @__PURE__ */ react_default.createElement("td", null, WorkbenchFormat_default.dateTime(r.accepted_at)), /* @__PURE__ */ react_default.createElement("td", null, WorkbenchTerms_default.run_status(r.state)), /* @__PURE__ */ react_default.createElement("td", null, r.candidate_count), /* @__PURE__ */ react_default.createElement("td", null, r.scope_summary ? value3(r.scope_summary.batch_count) + " 个批次" : "范围未知"), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(
       Button,
       {
-        reasonDisplay: "inline",
-        icon: "play",
-        disabled: busy,
-        onClick: () => navigate2({ view: "run", context: {}, enabled: true })
-      },
-      navigationLabels.run
-    ))), /* @__PURE__ */ react_default.createElement(Issues, { issues: c.issues }), c.state === "unavailable" ? /* @__PURE__ */ react_default.createElement(EmptyState, { kind: "empty", title: "候选方案列表暂时无法读取。", hint: "请点页面顶部的「刷新」按钮重试。" }) : !c.runs.length ? /* @__PURE__ */ react_default.createElement(EmptyState, { kind: "empty", title: "还没有排产记录。" }) : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "wb-table-frame dy-scroll", "data-sticky-head": true }, /* @__PURE__ */ react_default.createElement("table", { className: "wb-table" }, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-sr-only" }, "候选方案排产记录"), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "排产提交时间"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "计算状态"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "候选数量"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "范围"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "操作"))), /* @__PURE__ */ react_default.createElement("tbody", null, c.runs.map((r) => /* @__PURE__ */ react_default.createElement("tr", { key: r.run_ref, "data-run-ref": r.run_ref }, /* @__PURE__ */ react_default.createElement("td", null, WorkbenchFormat_default.dateTime(r.accepted_at)), /* @__PURE__ */ react_default.createElement("td", null, WorkbenchTerms_default.run_status(r.state)), /* @__PURE__ */ react_default.createElement("td", null, r.candidate_count), /* @__PURE__ */ react_default.createElement("td", null, r.scope_summary ? value3(r.scope_summary.batch_count) + " 个批次" : "范围未知"), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(
-      Button,
-      {
-        reasonDisplay: "inline",
         icon: "arrow-right",
         disabled: busy,
         onClick: () => navigate2({ view: "analysis", context: { run_ref: r.run_ref }, enabled: true })
@@ -24174,7 +24087,6 @@
     ].map(([k, label3]) => /* @__PURE__ */ react_default.createElement("div", { key: k }, /* @__PURE__ */ react_default.createElement("dt", null, label3), /* @__PURE__ */ react_default.createElement("dd", { "data-external-count": k }, summary2[k])))), /* @__PURE__ */ react_default.createElement("div", { className: "dy-context" }, "已确认风险 ", summary2.known_risk_count, " 项", summary2.unregistered_due_count > 0 ? " · 到期未登记 " + summary2.unregistered_due_count + " 道" : "", summary2.risk_count === null ? " · 总风险未知" : "")), /* @__PURE__ */ react_default.createElement(
       Button,
       {
-        reasonDisplay: "inline",
         icon: "arrow-right",
         disabled: busy,
         onClick: () => navigate2({ view: "outsourcing", context: {}, enabled: true })
@@ -24186,7 +24098,6 @@
       return /* @__PURE__ */ react_default.createElement("tr", { key: row.operation_ref, "data-unregistered-due": row.operation_ref }, /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-key" }, /* @__PURE__ */ react_default.createElement("b", null, row.batch_code), /* @__PURE__ */ react_default.createElement("div", { className: "dy-muted" }, operationLabel2)), /* @__PURE__ */ react_default.createElement("td", null, ArrangementExecutor_default.supplierName(row.supplier_label)), /* @__PURE__ */ react_default.createElement("td", null, WorkbenchFormat_default.dateTime(row.planned_start, { seconds: true })), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement("span", { className: "dy-badge " + (row.overdue_end ? "danger" : "warning") }, row.overdue_end ? "已过计划完工" : "已到计划开工")), /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-actions" }, /* @__PURE__ */ react_default.createElement(
         Button,
         {
-          reasonDisplay: "inline",
           className: "mini",
           icon: "arrow-right",
           "aria-label": "去新增登记 " + row.batch_code + " " + operationLabel2,
@@ -24823,9 +24734,8 @@
         Button,
         {
           "data-wb-print-value": true,
-          reasonDisplay: "inline",
           className: "mini",
-          icon: "search",
+          icon: "locate",
           "aria-pressed": selected === row.batch_ref,
           disabled,
           onClick: () => onSelect(selected === row.batch_ref ? null : row.batch_ref)
@@ -24867,7 +24777,7 @@
         title: "候选方案摘要",
         icon: "chart-gantt",
         onClose,
-        footer: /* @__PURE__ */ react_default.createElement(Button, { reasonDisplay: "inline", icon: "arrow-left", onClick: onClose }, "返回比较")
+        footer: /* @__PURE__ */ react_default.createElement(Button, { icon: "arrow-left", onClick: onClose }, "返回比较")
       },
       /* @__PURE__ */ react_default.createElement("div", { className: "modal-b form dy-candidate-summary" }, /* @__PURE__ */ react_default.createElement("h3", null, data.candidate.label), /* @__PURE__ */ react_default.createElement("dl", { className: "dy-facts" }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, WorkbenchTerms_default.baseline_plan), /* @__PURE__ */ react_default.createElement("dd", null, data.baseline.baseline_ref ? "已读到排产时的正式计划" : "排产时没有正式计划")), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, WorkbenchTerms_default.overdue_label(WorkbenchTerms_default.has_actual_delivery(data.summary.after))), /* @__PURE__ */ react_default.createElement("dd", null, /* @__PURE__ */ react_default.createElement(DeliveryValue, { summary: data.summary.after, metric: "overdue_count" }))), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, WorkbenchTerms_default.total_tardiness_hours, "（小时）"), /* @__PURE__ */ react_default.createElement("dd", null, /* @__PURE__ */ react_default.createElement(DeliveryValue, { summary: data.summary.after, metric: "total_tardiness_hours" }))), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "同范围", WorkbenchTerms_default.changeover_count), /* @__PURE__ */ react_default.createElement("dd", null, number5(data.summary.after.changeovers.value))), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "换设备工序"), /* @__PURE__ */ react_default.createElement("dd", null, number5(data.machine_changes.count), " · 已核对 ", data.machine_changes.known_count, " 道 · 未知", " ", data.machine_changes.unknown_count))), /* @__PURE__ */ react_default.createElement("p", { className: "dy-context" }, WorkbenchTerms_default.delivery_coverage(data.summary.after)), /* @__PURE__ */ react_default.createElement(Tradeoffs, { data }), /* @__PURE__ */ react_default.createElement("details", { className: "wb-ref" }, /* @__PURE__ */ react_default.createElement("summary", null, "换设备工序明细"), data.machine_changes.operations.length > 0 ? data.machine_changes.operations.map((op) => /* @__PURE__ */ react_default.createElement("p", { key: op.operation_ref }, formatMachineChangeOperation(op))) : /* @__PURE__ */ react_default.createElement("p", null, "没有已确认换设备的工序。")))
     );
@@ -24883,9 +24793,8 @@
       Button,
       {
         "data-wb-print-value": true,
-        reasonDisplay: "inline",
         className: "mini",
-        icon: "search",
+        icon: "locate",
         "data-analysis-select-batch": row.batch_ref,
         "aria-pressed": selected === row.batch_ref,
         disabled,
@@ -24896,7 +24805,7 @@
   }
   function Delivery({ data, selected, disabled, onSelect, onCompare }) {
     const hasActual = data.deliveries.some(WorkbenchTerms_default.is_actual_delivery);
-    return /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("section", { "aria-label": "影响批次" }, /* @__PURE__ */ react_default.createElement("div", { className: "dy-heading" }, /* @__PURE__ */ react_default.createElement("h3", null, "影响批次"), /* @__PURE__ */ react_default.createElement(Button, { reasonDisplay: "inline", icon: "git-compare-arrows", disabled, onClick: onCompare }, "对比候选方案")), /* @__PURE__ */ react_default.createElement("div", { className: "wb-table-frame dy-scroll", "data-sticky-head": true }, /* @__PURE__ */ react_default.createElement("table", { className: "wb-table dy-analysis-table" }, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-sr-only" }, "影响批次交付"), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "批次 / 零件"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "交期"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "工序安排 / ", WorkbenchTerms_default.finish_label(hasActual)), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "交付判断"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "优先级"))), /* @__PURE__ */ react_default.createElement("tbody", null, data.deliveries.map((row) => {
+    return /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("section", { "aria-label": "影响批次" }, /* @__PURE__ */ react_default.createElement("div", { className: "dy-heading" }, /* @__PURE__ */ react_default.createElement("h3", null, "影响批次"), /* @__PURE__ */ react_default.createElement(Button, { icon: "git-compare-arrows", disabled, onClick: onCompare }, "对比候选方案")), /* @__PURE__ */ react_default.createElement("div", { className: "wb-table-frame dy-scroll", "data-sticky-head": true }, /* @__PURE__ */ react_default.createElement("table", { className: "wb-table dy-analysis-table" }, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-sr-only" }, "影响批次交付"), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "批次 / 零件"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "交期"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "工序安排 / ", WorkbenchTerms_default.finish_label(hasActual)), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "交付判断"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "优先级"))), /* @__PURE__ */ react_default.createElement("tbody", null, data.deliveries.map((row) => {
       const actual = WorkbenchTerms_default.is_actual_delivery(row);
       return /* @__PURE__ */ react_default.createElement(
         "tr",
@@ -24948,7 +24857,6 @@
       return /* @__PURE__ */ react_default.createElement("tr", { key: source4.task_ref }, /* @__PURE__ */ react_default.createElement("td", null, task.batch_id + " · " + task.process_label), /* @__PURE__ */ react_default.createElement("td", null, hoursNotEvaluated ? "不适用" : number5(hours7.quota_processing_hours) + " 小时"), /* @__PURE__ */ react_default.createElement("td", null, effectiveHoursText(hours7)), /* @__PURE__ */ react_default.createElement("td", null, hoursNotEvaluated ? "不适用" : hours7.overrun === true ? "已确认超耗" : hours7.overrun === false ? "未超耗" : "暂无数据"), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(
         Button,
         {
-          reasonDisplay: "inline",
           icon: "square-pen",
           disabled,
           onClick: () => navigate2({ view: "field", context: context4, enabled: true })
@@ -24957,7 +24865,6 @@
       ), /* @__PURE__ */ react_default.createElement(
         Button,
         {
-          reasonDisplay: "inline",
           icon: "chart-gantt",
           disabled,
           onClick: () => navigate2({ view: "fieldgantt", context: context4, enabled: true })
@@ -25068,18 +24975,7 @@
         "data-analysis-section-ready": !!data && !loading && !read16.error,
         "aria-busy": loading
       },
-      /* @__PURE__ */ react_default.createElement("div", { className: "dy-heading" }, /* @__PURE__ */ react_default.createElement("h3", null, label3), /* @__PURE__ */ react_default.createElement(
-        Button,
-        {
-          reasonDisplay: "inline",
-          icon: "refresh-cw",
-          "aria-label": "刷新" + label3,
-          busy: loading,
-          disabled,
-          onClick: reload
-        },
-        "刷新"
-      )),
+      /* @__PURE__ */ react_default.createElement("div", { className: "dy-heading" }, /* @__PURE__ */ react_default.createElement("h3", null, label3), /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", "aria-label": "刷新" + label3, disabled: disabled || loading, onClick: reload }, "刷新")),
       /* @__PURE__ */ react_default.createElement(ErrorBox, { error: read16.error }),
       /* @__PURE__ */ react_default.createElement(Issues, { issues: sectionIssues }),
       loading && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, "正在读取", label3, "。"),
@@ -25135,7 +25031,6 @@
     return /* @__PURE__ */ react_default.createElement("section", { "aria-label": "资源压力" }, /* @__PURE__ */ react_default.createElement("div", { className: "dy-heading" }, /* @__PURE__ */ react_default.createElement("h3", null, "正式计划资源压力"), analysis2.plan && /* @__PURE__ */ react_default.createElement(
       Button,
       {
-        reasonDisplay: "inline",
         icon: "arrow-right",
         disabled,
         onClick: () => navigate2({ view: "gantt", context: { plan_ref: analysis2.plan.plan_ref }, enabled: true })
@@ -25478,7 +25373,6 @@
         Button,
         {
           "data-wb-print-value": true,
-          reasonDisplay: "inline",
           icon: "calendar-days",
           "aria-expanded": rangeOpen,
           "aria-controls": "dashboard-comparison-range",
@@ -25490,7 +25384,7 @@
           }
         },
         choiceRange ? choiceRange.text : "时间范围"
-      ), /* @__PURE__ */ react_default.createElement(Button, { reasonDisplay: "inline", icon: "refresh-cw", "aria-label": "刷新候选方案比较", onClick: refresh2 }))),
+      ), /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", "aria-label": "刷新候选方案比较", onClick: refresh2 }))),
       /* @__PURE__ */ react_default.createElement("label", { className: "dy-run-picker" }, "排产记录", /* @__PURE__ */ react_default.createElement(
         "select",
         {
@@ -25506,7 +25400,7 @@
       /* @__PURE__ */ react_default.createElement(Issues, { issues: catalog5.issues }),
       /* @__PURE__ */ react_default.createElement(ErrorBox, { error: list4.error }),
       /* @__PURE__ */ react_default.createElement(ErrorBox, { error: rangeError || comparison.error }),
-      issueBatchRef && /* @__PURE__ */ react_default.createElement("div", { className: "dy-context" }, "仅比较原问题批次", shown && shown.batches.find((row) => row.batch_ref === issueBatchRef) ? "：" + shown.batches.find((row) => row.batch_ref === issueBatchRef).batch_id : "", "。", /* @__PURE__ */ react_default.createElement(Button, { reasonDisplay: "inline", className: "mini", icon: "x", onClick: () => onSelectBatch(null) }, "清除批次筛选")),
+      issueBatchRef && /* @__PURE__ */ react_default.createElement("div", { className: "dy-context" }, "仅比较原问题批次", shown && shown.batches.find((row) => row.batch_ref === issueBatchRef) ? "：" + shown.batches.find((row) => row.batch_ref === issueBatchRef).batch_id : "", "。", /* @__PURE__ */ react_default.createElement(Button, { className: "mini", icon: "x", onClick: () => onSelectBatch(null) }, "清除批次筛选")),
       list4.loading && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, "正在读取这次排产已保存的候选方案列表。"),
       options2 && /* @__PURE__ */ react_default.createElement("fieldset", { className: "dy-candidate-options" }, /* @__PURE__ */ react_default.createElement("legend", null, "候选方案"), options2.map((row) => /* @__PURE__ */ react_default.createElement(
         "label",
@@ -25550,7 +25444,7 @@
           value: range.end,
           onChange: (event) => setRange({ ...range, end: event.target.value })
         }
-      )), /* @__PURE__ */ react_default.createElement(Button, { reasonDisplay: "inline", icon: "check", type: "submit" }, "应用范围")),
+      )), /* @__PURE__ */ react_default.createElement(Button, { icon: "check", type: "submit" }, "应用范围")),
       comparison.loading && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, "正在对比所选方案与排产时的正式计划…"),
       shown && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(DashboardCandidatePanels_default.Metrics, { data: shown }), /* @__PURE__ */ react_default.createElement(
         DashboardCandidatePanels_default.Batches,
@@ -25560,16 +25454,7 @@
           disabled: comparisonBusy,
           onSelect: onSelectBatch
         }
-      ), /* @__PURE__ */ react_default.createElement("div", { className: "dy-tools" }, /* @__PURE__ */ react_default.createElement(
-        Button,
-        {
-          reasonDisplay: "inline",
-          icon: "chart-gantt",
-          disabled: comparisonBusy,
-          onClick: () => setSummaryOf(result)
-        },
-        "查看方案摘要"
-      )), /* @__PURE__ */ react_default.createElement("details", { className: "dy-evidence" }, /* @__PURE__ */ react_default.createElement("summary", null, "排产时的范围与规则"), /* @__PURE__ */ react_default.createElement("dl", { className: "dy-facts" }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "比较批次"), /* @__PURE__ */ react_default.createElement("dd", null, shown.batch_refs.length, " 批；预计完工按全部工序安排计算")), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "齐套检查"), /* @__PURE__ */ react_default.createElement("dd", null, shown.generation.input.ready_check ? "开启" : "关闭")), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "物料齐套规则"), /* @__PURE__ */ react_default.createElement("dd", null, WorkbenchTerms_default.material_strategy(
+      ), /* @__PURE__ */ react_default.createElement("div", { className: "dy-tools" }, /* @__PURE__ */ react_default.createElement(Button, { icon: "chart-gantt", disabled: comparisonBusy, onClick: () => setSummaryOf(result) }, "查看方案摘要")), /* @__PURE__ */ react_default.createElement("details", { className: "dy-evidence" }, /* @__PURE__ */ react_default.createElement("summary", null, "排产时的范围与规则"), /* @__PURE__ */ react_default.createElement("dl", { className: "dy-facts" }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "比较批次"), /* @__PURE__ */ react_default.createElement("dd", null, shown.batch_refs.length, " 批；预计完工按全部工序安排计算")), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "齐套检查"), /* @__PURE__ */ react_default.createElement("dd", null, shown.generation.input.ready_check ? "开启" : "关闭")), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "物料齐套规则"), /* @__PURE__ */ react_default.createElement("dd", null, WorkbenchTerms_default.material_strategy(
         shown.generation.input.material_strategy,
         shown.generation.input.ready_check
       ))), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "缺设备人员时的规则"), /* @__PURE__ */ react_default.createElement("dd", null, WorkbenchTerms_default.missing_resource_policies[shown.generation.input.missing_resource_policy])), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "不重排时段"), /* @__PURE__ */ react_default.createElement("dd", null, WorkbenchTerms_default.hold_window(shown.generation.input.hold_window))), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "已开工工序的规则"), /* @__PURE__ */ react_default.createElement("dd", null, "保留已报工进度和已锁定工序")))), summaryOf === result && /* @__PURE__ */ react_default.createElement(DashboardCandidatePanels_default.Summary, { data, onClose: () => setSummaryOf(null) }))
@@ -25597,7 +25482,6 @@
     )), item && /* @__PURE__ */ react_default.createElement(
       Button,
       {
-        reasonDisplay: "inline",
         icon: item.handling.status === "closed" ? "refresh-cw" : "square-pen",
         disabled: locked,
         onClick: onHandle
@@ -25606,9 +25490,9 @@
     )), item && /* @__PURE__ */ react_default.createElement("div", { className: "dy-tools" }, /* @__PURE__ */ react_default.createElement("span", { className: "dy-muted" }, "当前："), /* @__PURE__ */ react_default.createElement(DashboardPanels_default.Risk, { risk: item.risk }), /* @__PURE__ */ react_default.createElement(DashboardPanels_default.Status, { handling: item.handling })), /* @__PURE__ */ react_default.createElement(ErrorBox, { error: read16.error }), read16.loading && !history2 && /* @__PURE__ */ react_default.createElement(EmptyState, { kind: "loading", title: "正在读取这条记录的处置历史" }), !selected && /* @__PURE__ */ react_default.createElement(EmptyState, { kind: "empty", title: "还没有选择条目。" }), history2 && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, !history2.items.length && /* @__PURE__ */ react_default.createElement(EmptyState, { kind: "empty", title: "该条目尚无处置历史。" }), history2.items.map((entry) => /* @__PURE__ */ react_default.createElement("article", { className: "dy-history", key: entry.history_ref, "data-history-sequence": entry.sequence }, /* @__PURE__ */ react_default.createElement("div", { className: "dy-heading" }, /* @__PURE__ */ react_default.createElement("b", null, "第 ", entry.sequence, " 次 · ", DashboardContract_default.statuses[entry.before.status], " → ", DashboardContract_default.statuses[entry.after.status], entry.action === "reopen" ? " · 重新打开" : ""), /* @__PURE__ */ react_default.createElement("time", null, WorkbenchFormat_default.dateTime(entry.recorded_at))), /* @__PURE__ */ react_default.createElement("p", null, (entry.action === "reopen" ? "重开原因：" : "原因说明：") + DashboardPanels_default.value(entry.reason)), /* @__PURE__ */ react_default.createElement("div", { className: "dy-muted" }, "记录人 ", entry.local_operator), /* @__PURE__ */ react_default.createElement(WorkbenchReference, { entries: { 结果编号: entry.receipt_ref } }), /* @__PURE__ */ react_default.createElement("details", { className: "dy-evidence" }, /* @__PURE__ */ react_default.createElement("summary", null, "变更前后及完成凭据"), /* @__PURE__ */ react_default.createElement("div", { className: "wb-table-frame dy-scroll", "data-sticky-head": true }, /* @__PURE__ */ react_default.createElement("table", { className: "wb-table" }, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-sr-only" }, "处置项变更记录"), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "项"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "变更前"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "变更后"))), /* @__PURE__ */ react_default.createElement("tbody", null, ["status", ...DashboardContract_default.fields].map((k) => /* @__PURE__ */ react_default.createElement("tr", { key: k }, /* @__PURE__ */ react_default.createElement("td", null, DashboardContract_default.labels[k]), /* @__PURE__ */ react_default.createElement("td", null, k === "status" ? DashboardContract_default.statuses[entry.before[k]] : DashboardPanels_default.value(entry.before[k])), /* @__PURE__ */ react_default.createElement("td", null, k === "status" ? DashboardContract_default.statuses[entry.after[k]] : DashboardPanels_default.value(entry.after[k])))))))), /* @__PURE__ */ react_default.createElement(
       Button,
       {
-        reasonDisplay: "inline",
         className: "mini",
-        icon: "search",
+        icon: source4 === entry.history_ref ? "chevron-down" : "chevron-right",
+        "aria-expanded": source4 === entry.history_ref,
         "aria-label": "查看第 " + entry.sequence + " 次原始依据",
         onClick: () => setSource(source4 === entry.history_ref ? "" : entry.history_ref)
       },
@@ -25649,9 +25533,9 @@
     if (item.handling.status === "closed") return { backward: false, required_fields: rules2.reopen.required_fields };
     return rules2.transitions[targetStatus];
   }
-  function fieldValidationError(fields13) {
-    const err = failure(fields13.length === 1 ? fields13[0].message : "请补齐标有 * 的必填项后再提交。");
-    err.fields = fields13;
+  function fieldValidationError(fields11) {
+    const err = failure(fields11.length === 1 ? fields11[0].message : "请补齐标有 * 的必填项后再提交。");
+    err.fields = fields11;
     return err;
   }
   function inputFor(draft6, item) {
@@ -25829,14 +25713,14 @@
         locked: closeLocked,
         guardOwner,
         onClose: close,
-        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { reasonDisplay: "inline", onClick: () => close(), disabled: closeLocked }, "关闭"), !saved && /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", busy: reading, disabled: command6.busy, onClick: reloadItem }, "刷新最新条目"), !saved && /* @__PURE__ */ react_default.createElement(CommandAction, { pending: command6.unconfirmed, busy: command6.busy, locked, onReplay: replay }, /* @__PURE__ */ react_default.createElement(
+        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { onClick: () => close(), disabled: closeLocked }, "关闭"), !saved && /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", busy: reading, disabled: command6.busy, onClick: reloadItem }, "刷新最新条目"), !saved && /* @__PURE__ */ react_default.createElement(CommandAction, { pending: command6.unconfirmed, busy: command6.busy, locked, onReplay: replay }, /* @__PURE__ */ react_default.createElement(
           Button,
           {
             reasonDisplay: activeError && activeError.message === disabledReason ? "tooltip" : "inline",
             icon: "check",
             className: "btn primary",
-            busy: locked,
-            disabled: lifecycle.inactive || basis.loadFailed,
+            busy: command6.busy,
+            disabled: locked || lifecycle.inactive || basis.loadFailed,
             reason: disabledReason,
             onClick: submit
           },
@@ -26204,22 +26088,11 @@
         "aria-busy": list4.loading
       },
       /* @__PURE__ */ react_default.createElement("h2", { className: "wb-page-title" }, "值班台"),
-      /* @__PURE__ */ react_default.createElement("header", { className: "dy-page-toolbar" }, /* @__PURE__ */ react_default.createElement("div", { className: "dy-tools" }, /* @__PURE__ */ react_default.createElement(
-        Button,
-        {
-          icon: "refresh-cw",
-          "aria-label": "刷新值班台",
-          busy: list4.loading,
-          disabled: command6.busy,
-          onClick: reload
-        },
-        "刷新"
-      )), displayData && /* @__PURE__ */ react_default.createElement("span", { className: "dy-page-updated" }, "更新于 ", WorkbenchFormat_default.dateTime(displayData.as_of, { seconds: true }))),
-      /* @__PURE__ */ react_default.createElement("details", { className: "dy-page-evidence" }, /* @__PURE__ */ react_default.createElement("summary", null, "页面详情"), displayData && /* @__PURE__ */ react_default.createElement("div", { className: "dy-page-evidence-body" }, /* @__PURE__ */ react_default.createElement("dl", { className: "dy-page-facts" }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "资料来源"), /* @__PURE__ */ react_default.createElement("dd", null, "正式计划、报工记录、资源班表、齐套记录、外协登记")), displayData.categories.delivery.due_evaluation_count !== void 0 && /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "交期统计"), /* @__PURE__ */ react_default.createElement("dd", null, WorkbenchTerms_default.delivery_coverage({
+      /* @__PURE__ */ react_default.createElement("header", { className: "dy-page-toolbar" }, displayData && /* @__PURE__ */ react_default.createElement("details", { className: "dy-page-evidence" }, /* @__PURE__ */ react_default.createElement("summary", null, "页面详情"), /* @__PURE__ */ react_default.createElement("div", { className: "dy-page-evidence-body" }, /* @__PURE__ */ react_default.createElement("dl", { className: "dy-page-facts" }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "资料来源"), /* @__PURE__ */ react_default.createElement("dd", null, "正式计划、报工记录、资源班表、齐套记录、外协登记")), displayData.categories.delivery.due_evaluation_count !== void 0 && /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "交期统计"), /* @__PURE__ */ react_default.createElement("dd", null, WorkbenchTerms_default.delivery_coverage({
         ...displayData.categories.delivery,
         known_due_count: displayData.categories.delivery.assessed_count,
         unknown_due_count: displayData.categories.delivery.unknown_count
-      })))))),
+      })))))), /* @__PURE__ */ react_default.createElement("div", { className: "dy-tools" }, /* @__PURE__ */ react_default.createElement("span", { className: "dy-page-updated", role: "status" }, displayData && (list4.loading ? "正在读取值班台…" : "更新于 " + WorkbenchFormat_default.dateTime(displayData.as_of, { seconds: true }))), /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", "aria-label": "刷新值班台", disabled: list4.loading || command6.busy, onClick: reload }, "刷新"))),
       notice && /* @__PURE__ */ react_default.createElement("div", { className: "dy-note success", role: "status", "data-saved-notice": true }, notice, /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "aria-label": "关闭处置结果提示", onClick: () => setNotice(null) })),
       /* @__PURE__ */ react_default.createElement(
         DashboardPanels_default.Overview,
@@ -26618,7 +26491,7 @@
         change(key3, ref, { ref, business_code: businessCode, label: label3, status: null, fields: {} });
       });
     }
-    return /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "field-entry-grid", "data-field-columns": external ? 2 : 3 }, /* @__PURE__ */ react_default.createElement("section", null, /* @__PURE__ */ react_default.createElement("h4", null, "产出数量"), /* @__PURE__ */ react_default.createElement(Field3, { label: "本次完成数量", path: "completed_quantity", error }, /* @__PURE__ */ react_default.createElement(
+    return /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "field-entry-grid", "data-field-columns": external ? 2 : 3 }, /* @__PURE__ */ react_default.createElement("section", null, /* @__PURE__ */ react_default.createElement("h4", null, "产出数量"), /* @__PURE__ */ react_default.createElement(Field3, { label: "本次完成数量（件）", path: "completed_quantity", error }, /* @__PURE__ */ react_default.createElement(
       "input",
       {
         ref: first,
@@ -26630,7 +26503,7 @@
         disabled: quantityReadonly,
         onChange: (event) => change("completed_quantity", event.target.value)
       }
-    )), /* @__PURE__ */ react_default.createElement("div", { className: "field-quantity-tools" }, /* @__PURE__ */ react_default.createElement("span", null, "件"), /* @__PURE__ */ react_default.createElement(Button, { disabled: quantityReadonly, onClick: () => change("completed_quantity", "0") }, "填 0"), action === "create" && /* @__PURE__ */ react_default.createElement(
+    )), /* @__PURE__ */ react_default.createElement("div", { className: "field-quantity-tools" }, /* @__PURE__ */ react_default.createElement(Button, { disabled: quantityReadonly, onClick: () => change("completed_quantity", "0") }, "填 0"), action === "create" && /* @__PURE__ */ react_default.createElement(
       Button,
       {
         disabled: quantityReadonly || task.execution.remaining_quantity === null,
@@ -26951,12 +26824,11 @@
           save2(draft6);
         }
       },
-      /* @__PURE__ */ react_default.createElement("div", { className: "field-editor-heading" }, /* @__PURE__ */ react_default.createElement("h3", null, title6, record ? " · " + record.report_no : ""), fresh && /* @__PURE__ */ react_default.createElement(
+      /* @__PURE__ */ react_default.createElement("div", { className: "field-editor-heading wb-action-row" }, /* @__PURE__ */ react_default.createElement("h3", null, title6, record ? " · " + record.report_no : ""), fresh && /* @__PURE__ */ react_default.createElement(
         Button,
         {
           disabled: editLocked,
           reason: !hasPrevious ? "同任务同工序暂无可复制的有效报工。" : "",
-          reasonDisplay: "inline",
           onClick: copy
         },
         "复制上一条"
@@ -26981,7 +26853,7 @@
       ),
       /* @__PURE__ */ react_default.createElement(ErrorBox, { ref: localFeedbackRef, error, excludePaths: mapped }),
       /* @__PURE__ */ react_default.createElement(Feedback3, { ref: commandFeedbackRef, command: command6, excludePaths: mapped }),
-      /* @__PURE__ */ react_default.createElement("div", { className: "field-footer" }, /* @__PURE__ */ react_default.createElement(Button, { onClick: onClose, disabled: command6.busy }, "取消"), basisStale && /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", disabled: command6.busy || command6.unconfirmed, onClick: onRefresh }, "刷新数据"), canAcceptLatest && /* @__PURE__ */ react_default.createElement(Button, { icon: "check", disabled: command6.busy || command6.unconfirmed, onClick: acceptLatestRecord }, sameRecordUpdated ? "采用最新记录继续编辑" : "采用最新任务资料继续编辑"), /* @__PURE__ */ react_default.createElement(
+      /* @__PURE__ */ react_default.createElement("div", { className: "field-footer wb-action-row" }, /* @__PURE__ */ react_default.createElement(Button, { onClick: onClose, disabled: command6.busy }, "取消"), basisStale && /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", disabled: command6.busy || command6.unconfirmed, onClick: onRefresh }, "刷新数据"), canAcceptLatest && /* @__PURE__ */ react_default.createElement(Button, { icon: "check", disabled: command6.busy || command6.unconfirmed, onClick: acceptLatestRecord }, sameRecordUpdated ? "采用最新记录继续编辑" : "采用最新任务资料继续编辑"), /* @__PURE__ */ react_default.createElement(
         CommandAction,
         {
           pending: command6.unconfirmed,
@@ -26992,14 +26864,25 @@
             command6.replay();
           }
         },
-        /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, fresh && /* @__PURE__ */ react_default.createElement(Button, { disabled: editLocked, reason: reason3, reasonDisplay: "tooltip", onClick: () => save2(draft6, true) }, "保存并继续"), /* @__PURE__ */ react_default.createElement(
+        /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, fresh && /* @__PURE__ */ react_default.createElement(
+          Button,
+          {
+            icon: "arrow-right",
+            busy: command6.busy && submittedNext.current,
+            disabled: editLocked,
+            reason: reason3,
+            reasonDisplay: "tooltip",
+            onClick: () => save2(draft6, true)
+          },
+          "保存并继续"
+        ), /* @__PURE__ */ react_default.createElement(
           Button,
           {
             type: "submit",
-            icon: "check",
+            icon: "save",
             className: "btn primary",
             disabled,
-            busy: command6.busy,
+            busy: command6.busy && !submittedNext.current,
             reason: reason3
           },
           action === "correct" ? "保存更正" : "保存报工"
@@ -27100,11 +26983,11 @@
       command6.clearRejection();
     }
     function validateDraft() {
-      const fields13 = [];
-      if (!draft6.reason.trim()) fields13.push({ path: "reason", message: "请填写撤销原因。" });
-      if (!draft6.declared_operator.trim()) fields13.push({ path: "declared_operator", message: "请填写经办人。" });
-      if (fields13.length) {
-        setLocalError(failure(fields13[0].message, { fields: fields13 }));
+      const fields11 = [];
+      if (!draft6.reason.trim()) fields11.push({ path: "reason", message: "请填写撤销原因。" });
+      if (!draft6.declared_operator.trim()) fields11.push({ path: "declared_operator", message: "请填写经办人。" });
+      if (fields11.length) {
+        setLocalError(failure(fields11[0].message, { fields: fields11 }));
         return false;
       }
       setLocalError(null);
@@ -27205,7 +27088,7 @@
           }
         },
         "刷新最新报工"
-      ), /* @__PURE__ */ react_default.createElement(Button, { type: "submit", icon: "search", busy: reading, disabled: editLocked }, changed ? "按最新报工重新查看撤销影响" : "查看撤销影响"), /* @__PURE__ */ react_default.createElement(
+      ), /* @__PURE__ */ react_default.createElement(Button, { type: "submit", icon: "list-checks", busy: reading, disabled: editLocked }, changed ? "按最新报工重新查看撤销影响" : "查看撤销影响"), /* @__PURE__ */ react_default.createElement(
         CommandAction,
         {
           pending: command6.unconfirmed,
@@ -27213,7 +27096,7 @@
           locked: command6.phase === "done" || reading || refreshing || Boolean(command6.refreshing),
           onReplay: command6.replay
         },
-        preview8 && /* @__PURE__ */ react_default.createElement(Button, { icon: "rotate-ccw", className: "btn danger", disabled: !confirmable, onClick: save2 }, "确认撤销这次报工")
+        preview8 && /* @__PURE__ */ react_default.createElement(Button, { icon: "rotate-ccw", className: "btn danger", busy: command6.busy, disabled: !confirmable, onClick: save2 }, "确认撤销这次报工")
       ))
     );
   }
@@ -27373,6 +27256,11 @@
   }
   var planRelationLabels = { current: "按本计划录入", earlier: "按旧计划录入", later: "按后续计划录入" };
   var actualResource = (task, code, label3) => code || label3 ? currentReportValue(WorkbenchFormat_default.resourceLabel(code, label3)) : ArrangementExecutor_default.slot(task.source, currentReportValue(null));
+  var reportEdits = [
+    ["supplement", FieldContract_default.reportActions.supplement],
+    ["correct", FieldContract_default.reportActions.correct],
+    ["report_void", "撤销"]
+  ];
   var ETA_FIELD_PATHS = ["estimated_finish_at", "declared_operator"];
   var PAUSE_FIELD_PATHS = ["reason", "declared_operator"];
   function ProgressPanel({ task, p, progress, disabled }) {
@@ -27522,7 +27410,7 @@
       task.batch_pinned ? "这批已钉死，请先解除钉死" : "",
       p.remaining_quantity === 0 ? "已完成全部计划件数，请补齐完工报工或核对数量" : ""
     ].filter(Boolean).join("；");
-    return /* @__PURE__ */ react_default.createElement("div", { className: "field-progress", "data-field-progress": true }, /* @__PURE__ */ react_default.createElement("div", { className: "field-progress-actions" }, /* @__PURE__ */ react_default.createElement(
+    return /* @__PURE__ */ react_default.createElement("div", { className: "field-progress", "data-field-progress": true }, /* @__PURE__ */ react_default.createElement("div", { className: "field-progress-actions wb-action-row" }, /* @__PURE__ */ react_default.createElement(
       Button,
       {
         icon: "clock-3",
@@ -27572,7 +27460,7 @@
         disabled: locked,
         onChange: (event) => changeField("operator", event.target.value, "finish_estimate")
       }
-    )), /* @__PURE__ */ react_default.createElement(ErrorBox, { ref: formFeedbackRef, error: etaError, excludePaths: ETA_FIELD_PATHS }), /* @__PURE__ */ react_default.createElement(Button, { icon: "check", type: "submit", className: "btn primary", disabled: locked, busy: progress.busy }, "保存预计完工"), /* @__PURE__ */ react_default.createElement(Button, { icon: "x", disabled: progress.locked, onClick: () => cancelDraft("finish_estimate") }, "取消")), mode === "pause" && /* @__PURE__ */ react_default.createElement("form", { ref: formRef, className: "field-progress-form", "data-field-pause-form": true, noValidate: true, onSubmit: submitPause }, /* @__PURE__ */ react_default.createElement(Field, { label: "暂停原因", path: "reason", error: pauseError, required: true }, /* @__PURE__ */ react_default.createElement(
+    )), /* @__PURE__ */ react_default.createElement(ErrorBox, { ref: formFeedbackRef, error: etaError, excludePaths: ETA_FIELD_PATHS }), /* @__PURE__ */ react_default.createElement("div", { className: "wb-actions" }, /* @__PURE__ */ react_default.createElement(Button, { disabled: progress.locked, onClick: () => cancelDraft("finish_estimate") }, "取消"), /* @__PURE__ */ react_default.createElement(Button, { icon: "save", type: "submit", className: "btn primary", disabled: locked, busy: progress.busy }, "保存预计完工"))), mode === "pause" && /* @__PURE__ */ react_default.createElement("form", { ref: formRef, className: "field-progress-form", "data-field-pause-form": true, noValidate: true, onSubmit: submitPause }, /* @__PURE__ */ react_default.createElement(Field, { label: "暂停原因", path: "reason", error: pauseError, required: true }, /* @__PURE__ */ react_default.createElement(
       "input",
       {
         type: "text",
@@ -27591,7 +27479,7 @@
         disabled: locked,
         onChange: (event) => changeField("operator", event.target.value, "register_pause")
       }
-    )), /* @__PURE__ */ react_default.createElement(ErrorBox, { ref: formFeedbackRef, error: pauseError, excludePaths: PAUSE_FIELD_PATHS }), /* @__PURE__ */ react_default.createElement(Button, { icon: "check", type: "submit", className: "btn primary", disabled: locked, busy: progress.busy }, "确认登记暂停"), /* @__PURE__ */ react_default.createElement(Button, { icon: "x", disabled: progress.locked, onClick: () => cancelDraft("register_pause") }, "取消")));
+    )), /* @__PURE__ */ react_default.createElement(ErrorBox, { ref: formFeedbackRef, error: pauseError, excludePaths: PAUSE_FIELD_PATHS }), /* @__PURE__ */ react_default.createElement("div", { className: "wb-actions" }, /* @__PURE__ */ react_default.createElement(Button, { disabled: progress.locked, onClick: () => cancelDraft("register_pause") }, "取消"), /* @__PURE__ */ react_default.createElement(Button, { icon: "check", type: "submit", className: "btn primary", disabled: locked, busy: progress.busy }, "确认登记暂停"))));
   }
   function FieldDetail({
     taskRef,
@@ -27674,7 +27562,7 @@
         "aria-label": task ? "逐次报工 " + task.batch_id : "逐次报工",
         "aria-busy": reading
       },
-      statusBox || /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "field-detail-heading" }, /* @__PURE__ */ react_default.createElement("h3", { className: "field-detail-title" }, task.batch_id, " · ", task.operation_label, " · ", FieldContract_default.pieceLabel(task)), /* @__PURE__ */ react_default.createElement(State, { value: p.execution_state }), /* @__PURE__ */ react_default.createElement("div", { className: "field-detail-actions" }, /* @__PURE__ */ react_default.createElement(Button, { icon: "clock-3", "aria-expanded": timeline, onClick: () => setTimeline((value6) => !value6) }, "作业时间线"), /* @__PURE__ */ react_default.createElement(
+      statusBox || /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "field-detail-heading" }, /* @__PURE__ */ react_default.createElement("h3", { className: "field-detail-title" }, task.batch_id, " · ", task.operation_label, " · ", FieldContract_default.pieceLabel(task)), /* @__PURE__ */ react_default.createElement(State, { value: p.execution_state }), /* @__PURE__ */ react_default.createElement("div", { className: "wb-actions wb-action-row" }, /* @__PURE__ */ react_default.createElement(Button, { icon: "clock-3", "aria-expanded": timeline, onClick: () => setTimeline((value6) => !value6) }, "作业时间线"), /* @__PURE__ */ react_default.createElement(
         Button,
         {
           icon: "plus",
@@ -27727,52 +27615,36 @@
           "实际设备 / 人员",
           "备注",
           "操作"
-        ].map((name, index) => /* @__PURE__ */ react_default.createElement("th", { key: name, scope: "col", className: index === 7 ? "wb-col-actions" : void 0 }, name)))), /* @__PURE__ */ react_default.createElement("tbody", null, p.reports.map((record) => /* @__PURE__ */ react_default.createElement(react_default.Fragment, { key: record.report_ref }, /* @__PURE__ */ react_default.createElement("tr", { "data-selected": report === record || historyRef === record.report_ref }, /* @__PURE__ */ react_default.createElement("td", null, record.report_no, /* @__PURE__ */ react_default.createElement("small", null, planRelationLabels[record.recorded_plan_relation]), /* @__PURE__ */ react_default.createElement(
+        ].map((name, index) => /* @__PURE__ */ react_default.createElement("th", { key: name, scope: "col", className: index === 7 ? "wb-col-actions" : void 0 }, name)))), /* @__PURE__ */ react_default.createElement("tbody", null, p.reports.map((record) => /* @__PURE__ */ react_default.createElement(react_default.Fragment, { key: record.report_ref }, /* @__PURE__ */ react_default.createElement("tr", { "data-selected": report === record || historyRef === record.report_ref }, /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(
           Button,
           {
-            icon: "history",
+            className: "btn link",
+            "data-wb-print-value": true,
+            title: "录入信息 " + record.report_no,
             "aria-label": "录入信息 " + record.report_no,
             "aria-expanded": historyRef === record.report_ref,
             onClick: () => setHistoryRef(historyRef === record.report_ref ? null : record.report_ref)
-          }
-        )), /* @__PURE__ */ react_default.createElement("td", null, currentReportValue(record.completed_quantity)), /* @__PURE__ */ react_default.createElement("td", null, currentReportValue(record.actual_start, FieldContract_default.date)), /* @__PURE__ */ react_default.createElement("td", null, currentReportValue(record.actual_end, FieldContract_default.date)), /* @__PURE__ */ react_default.createElement(
+          },
+          record.report_no
+        ), /* @__PURE__ */ react_default.createElement("small", null, planRelationLabels[record.recorded_plan_relation])), /* @__PURE__ */ react_default.createElement("td", null, currentReportValue(record.completed_quantity)), /* @__PURE__ */ react_default.createElement("td", null, currentReportValue(record.actual_start, FieldContract_default.date)), /* @__PURE__ */ react_default.createElement("td", null, currentReportValue(record.actual_end, FieldContract_default.date)), /* @__PURE__ */ react_default.createElement(
           "td",
           {
             title: record.processing_hours_applicable !== false && record.effective_processing_hours != null ? String(record.effective_processing_hours) + " 小时" : void 0
           },
           record.processing_hours_applicable === false ? "不适用" : currentReportValue(record.effective_processing_hours, FieldContract_default.hours)
-        ), /* @__PURE__ */ react_default.createElement("td", null, actualResource(task, record.actual_machine_business_code, record.actual_machine_label), /* @__PURE__ */ react_default.createElement("small", null, actualResource(task, record.actual_operator_business_code, record.actual_operator_label)), record.temporary_cover && /* @__PURE__ */ react_default.createElement("small", { "data-field-temporary-cover": true }, "临时顶班")), /* @__PURE__ */ react_default.createElement("td", null, currentReportValue(record.remark)), /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-actions" }, /* @__PURE__ */ react_default.createElement("div", { className: "field-report-actions" }, /* @__PURE__ */ react_default.createElement(
+        ), /* @__PURE__ */ react_default.createElement("td", null, actualResource(task, record.actual_machine_business_code, record.actual_machine_label), /* @__PURE__ */ react_default.createElement("small", null, actualResource(task, record.actual_operator_business_code, record.actual_operator_label)), record.temporary_cover && /* @__PURE__ */ react_default.createElement("small", { "data-field-temporary-cover": true }, "临时顶班")), /* @__PURE__ */ react_default.createElement("td", null, currentReportValue(record.remark)), /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-actions" }, /* @__PURE__ */ react_default.createElement("div", { className: "field-report-actions" }, reportEdits.map(([action, label3]) => /* @__PURE__ */ react_default.createElement(
           Button,
           {
-            icon: "plus",
-            "aria-label": "补齐 " + record.report_no,
+            key: action,
+            className: action === "report_void" ? "mini danger" : "mini",
+            "aria-label": label3 + " " + record.report_no,
             reasonDisplay: "tooltip",
-            reason: FieldContract_default.blocked(record.write_context, "supplement"),
+            reason: FieldContract_default.blocked(record.write_context, action),
             disabled: command6.busy || !!editor || taskOutOfScope || progressLocked || reading,
-            onClick: () => onEdit({ taskRef, reportRef: record.report_ref, action: "supplement" })
-          }
-        ), /* @__PURE__ */ react_default.createElement(
-          Button,
-          {
-            icon: "square-pen",
-            "aria-label": "更正 " + record.report_no,
-            reasonDisplay: "tooltip",
-            reason: FieldContract_default.blocked(record.write_context, "correct"),
-            disabled: command6.busy || !!editor || taskOutOfScope || progressLocked || reading,
-            onClick: () => onEdit({ taskRef, reportRef: record.report_ref, action: "correct" })
-          }
-        ), /* @__PURE__ */ react_default.createElement(
-          Button,
-          {
-            icon: "rotate-ccw",
-            "aria-label": "撤销 " + record.report_no,
-            reasonDisplay: "tooltip",
-            reason: FieldContract_default.blocked(record.write_context, "report_void"),
-            disabled: command6.busy || !!editor || taskOutOfScope || progressLocked || reading,
-            onClick: () => onEdit({ taskRef, reportRef: record.report_ref, action: "report_void" })
+            onClick: () => onEdit({ taskRef, reportRef: record.report_ref, action })
           },
-          "撤销"
-        )))), historyRef === record.report_ref && /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("td", { colSpan: "8" }, /* @__PURE__ */ react_default.createElement(History2, { record }))))), !p.reports.length && /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("td", { colSpan: "8" }, /* @__PURE__ */ react_default.createElement(EmptyState, { title: "暂无逐次报工", hint: "可新增本次报工。" })))))
+          label3
+        ))))), historyRef === record.report_ref && /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("td", { colSpan: "8" }, /* @__PURE__ */ react_default.createElement(History2, { record }))))), !p.reports.length && /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("td", { colSpan: "8" }, /* @__PURE__ */ react_default.createElement(EmptyState, { title: "暂无逐次报工", hint: "可新增本次报工。" })))))
       ), taskOutOfScope && editor && /* @__PURE__ */ react_default.createElement("div", { className: "field-note" }, /* @__PURE__ */ react_default.createElement("p", { role: "alert" }, "当前正在编辑的任务已不在当前筛选范围内，暂存编辑无法继续。"), /* @__PURE__ */ react_default.createElement(Button, { onClick: onCloseEditor, disabled: command6.busy }, "取消暂存编辑")), !taskOutOfScope && isReportRetired && /* @__PURE__ */ react_default.createElement("div", { className: "field-note" }, /* @__PURE__ */ react_default.createElement("p", { role: "alert" }, "原记录已失效，暂存编辑无法保存。请刷新后重选。"), /* @__PURE__ */ react_default.createElement(Button, { onClick: onCloseEditor, disabled: command6.busy }, "取消暂存编辑"))),
       keepVoidEditor && /* @__PURE__ */ react_default.createElement(
         FieldVoidEditor_default,
@@ -27966,7 +27838,6 @@
       });
     }
     const recheck = Boolean(preview8 || previewSession.error || command6.phase === "rejected" || sheet.error);
-    const previewButton = /* @__PURE__ */ react_default.createElement(Button, { icon: recheck ? "refresh-cw" : "search", disabled: locked || !file, onClick: () => run("preview") }, recheck ? "重新预检" : "开始预检");
     const expiredReason = expired ? "预检结果已过期，请重新预检。" : "";
     const commandStatus = command6.busy ? "正在导入报工…" : command6.unconfirmed ? "上次导入结果待核对" : "";
     const previewState = !preview8 ? null : expired ? { subtitle: "预检已过期，请重新预检", status: expiredReason, reason: expiredReason } : preview8.can_confirm ? { subtitle: "预检通过，尚未写入报工", status: "预检通过，尚未写入报工。", reason: "" } : preview8.summary.rejected > 0 ? {
@@ -27987,19 +27858,30 @@
         guardOwner,
         locked: closeLocked,
         onClose: close,
-        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { onClick: close, disabled: closeLocked }, done ? "关闭" : "取消"), !preview8 && !done && previewButton, !done && !replayExpired && /* @__PURE__ */ react_default.createElement(CommandAction, { pending: command6.unconfirmed, busy: command6.busy, locked, onReplay: replayImport }, preview8 && /* @__PURE__ */ react_default.createElement(
+        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { onClick: close, disabled: closeLocked }, done ? "关闭" : "取消"), !done && /* @__PURE__ */ react_default.createElement(
+          Button,
+          {
+            icon: recheck ? "refresh-cw" : "list-checks",
+            busy: previewSession.loading,
+            disabled: locked || !file,
+            onClick: () => run("preview")
+          },
+          recheck ? "重新预检" : "开始预检"
+        ), !done && !replayExpired && /* @__PURE__ */ react_default.createElement(CommandAction, { pending: command6.unconfirmed, busy: command6.busy, locked, onReplay: replayImport }, preview8 && /* @__PURE__ */ react_default.createElement(
           Button,
           {
             transfer: "import",
             className: "btn primary",
             disabled: !confirmable,
+            busy: command6.busy,
             reason: previewState.reason,
+            reasonDisplay: "tooltip",
             onClick: confirm
           },
           "确认导入"
         )))
       },
-      /* @__PURE__ */ react_default.createElement("div", { ref: scopeRef, className: "modal-b scroll rm-body" }, /* @__PURE__ */ react_default.createElement("div", { className: "tmpl-row" }, /* @__PURE__ */ react_default.createElement("span", { className: "tmpl-ico" }, /* @__PURE__ */ react_default.createElement(WorkbenchIcon, { name: "file-input" })), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("div", { className: "tmpl-t" }, "分次报工模板（.xlsx）"), /* @__PURE__ */ react_default.createElement("div", { className: "tmpl-s" }, "列出待补已有报工并按每道未完工工序预留新报工行；末尾附只读计划设备/人员参考列，空白新行实际资源列留空")), /* @__PURE__ */ react_default.createElement(Button, { className: "mini", transfer: "export", disabled: locked, onClick: () => run("export") }, "导出当前范围")), /* @__PURE__ */ react_default.createElement("div", { className: "field-progress-actions" }, /* @__PURE__ */ react_default.createElement("label", { className: "wb-pager-size" }, /* @__PURE__ */ react_default.createElement("span", null, "每道未完工工序预留新行数"), /* @__PURE__ */ react_default.createElement(
+      /* @__PURE__ */ react_default.createElement("div", { ref: scopeRef, className: "modal-b scroll rm-body" }, /* @__PURE__ */ react_default.createElement("div", { className: "tmpl-row" }, /* @__PURE__ */ react_default.createElement("span", { className: "tmpl-ico" }, /* @__PURE__ */ react_default.createElement(WorkbenchIcon, { name: "file-input" })), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("div", { className: "tmpl-t" }, "分次报工模板（.xlsx）"), /* @__PURE__ */ react_default.createElement("div", { className: "tmpl-s" }, "模板列出待补报工，并为每道未完工工序预留新行。末尾的计划设备和人员列只读，新行的实际资源列留空。"), /* @__PURE__ */ react_default.createElement("div", { className: "field-progress-actions" }, /* @__PURE__ */ react_default.createElement("label", { className: "wb-pager-size" }, /* @__PURE__ */ react_default.createElement("span", null, "每道未完工工序预留新行数"), /* @__PURE__ */ react_default.createElement(
         "select",
         {
           "aria-label": "每道未完工工序预留新行数",
@@ -28011,14 +27893,13 @@
       )), /* @__PURE__ */ react_default.createElement(
         Button,
         {
-          className: "mini",
           transfer: "template",
           disabled: locked,
           reason: isHistoricalPlan ? HISTORICAL_TEMPLATE_REASON : "",
           onClick: () => run("template")
         },
         "下载模板"
-      )), /* @__PURE__ */ react_default.createElement("div", { className: "field-note" }, "XLSX · 任务编号、工序范围、单件编号、工序永久编号已预填，不可修改；待导入行的报工单号必须原样保留、不可清除或复制，同一工序多行请使用各自独立的预配单号；导入按工序永久编号记到当前正式计划，不受页面筛选影响"), !done && /* @__PURE__ */ react_default.createElement(
+      )), /* @__PURE__ */ react_default.createElement("div", { className: "tmpl-s" }, "保留预填的任务编号、工序范围、单件编号和工序永久编号。每行使用各自的预配报工单号，不能清除或复制。 导入按工序永久编号记到当前正式计划，不受页面筛选影响。"))), /* @__PURE__ */ react_default.createElement("div", { className: "field-file-export" }, /* @__PURE__ */ react_default.createElement("span", null, "按当前筛选范围导出报工记录"), /* @__PURE__ */ react_default.createElement(Button, { transfer: "export", disabled: locked, onClick: () => run("export") }, "导出当前范围")), !done && /* @__PURE__ */ react_default.createElement(
         ImportFilePicker,
         {
           fileName: file && file.name,
@@ -28030,7 +27911,7 @@
           disabled: editLocked,
           onFiles: chooseFile
         }
-      ), activeBusy && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, "正在核对文件和现场记录…"), preview8 && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "field-files-summary" }, (preview8.can_confirm ? [
+      ), activeBusy && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, transfer.busy ? "正在准备下载文件…" : "正在核对文件和现场记录…"), preview8 && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "field-files-summary" }, (preview8.can_confirm ? [
         ["total", "行数"],
         ["changed", "变更"],
         ["unchanged", "重复"],
@@ -28056,10 +27937,11 @@
           busy: sheet.busy,
           disabled: locked || expired,
           reason: expiredReason,
+          reasonDisplay: "tooltip",
           onClick: downloadErrors
         },
         "下载问题清单"
-      ), !done && previewButton), done && /* @__PURE__ */ react_default.createElement(SavedResult, { settlement, subject: "现场记录" }), /* @__PURE__ */ react_default.createElement(ErrorBox, { ref: previewFeedbackRef, error: error || transfer.error || previewSession.error || sheet.error }), /* @__PURE__ */ react_default.createElement(Feedback3, { ref: commandFeedbackRef, command: command6 }))
+      )), done && /* @__PURE__ */ react_default.createElement(SavedResult, { settlement, subject: "现场记录" }), /* @__PURE__ */ react_default.createElement(ErrorBox, { ref: previewFeedbackRef, error: error || transfer.error || previewSession.error || sheet.error }), /* @__PURE__ */ react_default.createElement(Feedback3, { ref: commandFeedbackRef, command: command6 }))
     ));
   }
   var FieldFiles_default = FieldFiles;
@@ -28196,6 +28078,7 @@
       )))), /* @__PURE__ */ react_default.createElement("tbody", null, tasks.map((task) => {
         const expanded = opened === task.task_ref;
         const rowDisabled = disabled && !(canCollapseOpened && expanded);
+        const planned = WorkbenchFormat_default.rangeParts(task.planned_start, task.planned_end);
         return /* @__PURE__ */ react_default.createElement("tr", { key: task.task_ref, "data-field-task": task.task_ref, "data-selected": expanded || void 0 }, /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-key" }, /* @__PURE__ */ react_default.createElement(
           "button",
           {
@@ -28214,16 +28097,19 @@
             task.planned_operator_business_code,
             task.planned_operator_label
           )))
-        )), /* @__PURE__ */ react_default.createElement("td", null, FieldContract_default.date(task.planned_start), /* @__PURE__ */ react_default.createElement("small", null, FieldContract_default.date(task.planned_end))), /* @__PURE__ */ react_default.createElement("td", { "data-field-quantity": true }, FieldContract_default.display(task.execution.known_completed_quantity), " / ", FieldContract_default.quantity(task.quantity), /* @__PURE__ */ react_default.createElement("small", null, "批次 ", FieldContract_default.quantity(task.batch_quantity), " 件"), /* @__PURE__ */ react_default.createElement("small", null, task.execution.unknown_record_count ? task.execution.unknown_record_count + " 条数量待补" : "")), /* @__PURE__ */ react_default.createElement("td", null, FieldContract_default.display(task.execution.remaining_quantity)), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(State, { value: task.execution.execution_state }), /* @__PURE__ */ react_default.createElement("small", null, task.execution.data_quality === "invalid" ? "需复核" : task.execution.data_quality === "complete" ? "" : "资料待补"), task.execution.open_pause && /* @__PURE__ */ react_default.createElement("small", { "data-field-open-pause": true }, "暂停中"), !task.execution.open_pause && task.execution.finish_estimate && /* @__PURE__ */ react_default.createElement("small", { "data-field-finish-estimate": true }, "预计完工 ", FieldContract_default.date(task.execution.finish_estimate))), /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-actions" }, /* @__PURE__ */ react_default.createElement(
+        )), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement("span", { title: planned.startExact }, planned.startText), /* @__PURE__ */ react_default.createElement("small", { title: planned.endExact }, planned.endText)), /* @__PURE__ */ react_default.createElement("td", { "data-field-quantity": true }, FieldContract_default.display(task.execution.known_completed_quantity), " / ", FieldContract_default.quantity(task.quantity), /* @__PURE__ */ react_default.createElement("small", null, "批次 ", FieldContract_default.quantity(task.batch_quantity), " 件"), task.execution.unknown_record_count > 0 && /* @__PURE__ */ react_default.createElement("small", null, task.execution.unknown_record_count, " 条数量待补")), /* @__PURE__ */ react_default.createElement("td", null, FieldContract_default.display(task.execution.remaining_quantity)), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(State, { value: task.execution.execution_state }), task.execution.data_quality !== "complete" && /* @__PURE__ */ react_default.createElement("small", null, task.execution.data_quality === "invalid" ? "需复核" : "资料待补"), task.execution.open_pause && /* @__PURE__ */ react_default.createElement("small", { "data-field-open-pause": true }, "暂停中"), !task.execution.open_pause && task.execution.finish_estimate && /* @__PURE__ */ react_default.createElement("small", { "data-field-finish-estimate": true }, "预计完工 ", FieldContract_default.date(task.execution.finish_estimate))), /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-actions" }, /* @__PURE__ */ react_default.createElement(
           Button,
           {
+            "data-wb-print-value": true,
             icon: expanded ? "chevron-up" : "chevron-down",
             "aria-expanded": expanded,
             "aria-label": (expanded ? "收起报工 " : "查看报工 ") + task.batch_id + " " + task.operation_label + " · " + FieldContract_default.pieceLabel(task),
             disabled: rowDisabled,
             onClick: () => onOpen(task.task_ref)
-          }
-        ), " ", /* @__PURE__ */ react_default.createElement("span", null, task.execution.reports.length, " 次")));
+          },
+          task.execution.reports.length,
+          " 次"
+        )));
       }), !tasks.length && /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("td", { colSpan: "7" }, /* @__PURE__ */ react_default.createElement(
         EmptyState,
         {
@@ -28926,7 +28812,7 @@
     const statusMessage = statusText2(feedback, readState2);
     const savedGrants = feedback && (feedback.kind === "reportSaved" || feedback.kind === "fileImported") ? feedback.grants : null;
     const progress = {
-      busy: progressBusy,
+      busy: progressBusy && !progressPending,
       locked: progressLocked,
       draft: progressDraft,
       rejectionFor(action) {
@@ -28959,7 +28845,7 @@
       feedbackRef: progressReplayRejectedRef,
       active: !progressPending && Boolean(progressReplayRejected)
     });
-    return /* @__PURE__ */ react_default.createElement("section", { ref: workspaceRef, className: "plana field-workspace", "data-field-workspace": true, "aria-label": "现场记录" }, /* @__PURE__ */ react_default.createElement("div", { className: "field-toolbar" }, /* @__PURE__ */ react_default.createElement("h2", { className: "wb-page-title" }, "现场记录"), /* @__PURE__ */ react_default.createElement("span", { className: "field-note wb-page-context" }, shownData ? plan ? plan.display_name : "暂无正式计划" : read16.loading ? "正在读取计划" : "计划未读取"), isHistoricalPlan && /* @__PURE__ */ react_default.createElement("span", { className: "field-note", "data-field-plan-status": "historical" }, "历史版本" + (Number.isSafeInteger(plan.version) ? " 第 " + plan.version + " 版" : "")), !isHistoricalPlan && pinned && /* @__PURE__ */ react_default.createElement("span", { className: "field-note", "data-field-plan-status": "pinned" }, "固定版本" + (plan && Number.isSafeInteger(plan.version) ? " 第 " + plan.version + " 版" : "")), /* @__PURE__ */ react_default.createElement("span", { className: "field-space" }), (pinned || isHistoricalPlan) && /* @__PURE__ */ react_default.createElement(
+    return /* @__PURE__ */ react_default.createElement("section", { ref: workspaceRef, className: "plana field-workspace", "data-field-workspace": true, "aria-label": "现场记录" }, /* @__PURE__ */ react_default.createElement("div", { className: "field-toolbar" }, /* @__PURE__ */ react_default.createElement("h2", { className: "wb-page-title" }, "现场记录"), /* @__PURE__ */ react_default.createElement("span", { className: "field-note wb-page-context" }, shownData ? plan ? plan.display_name : "暂无正式计划" : read16.loading ? "正在读取计划" : "计划未读取"), isHistoricalPlan && /* @__PURE__ */ react_default.createElement("span", { className: "field-note", "data-field-plan-status": "historical" }, "历史版本" + (Number.isSafeInteger(plan.version) ? " 第 " + plan.version + " 版" : "")), !isHistoricalPlan && pinned && /* @__PURE__ */ react_default.createElement("span", { className: "field-note", "data-field-plan-status": "pinned" }, "固定版本" + (plan && Number.isSafeInteger(plan.version) ? " 第 " + plan.version + " 版" : "")), /* @__PURE__ */ react_default.createElement("div", { className: "wb-actions" }, (pinned || isHistoricalPlan) && /* @__PURE__ */ react_default.createElement(
       Button,
       {
         icon: "rotate-ccw",
@@ -28996,7 +28882,7 @@
         })
       },
       "报工文件"
-    )), workspaceOwnsCommandFeedback && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Feedback3, { ref: commandFeedbackRef, command: command6 }), command6.unconfirmed && /* @__PURE__ */ react_default.createElement("div", { className: "field-note", role: "status" }, /* @__PURE__ */ react_default.createElement(
+    ))), workspaceOwnsCommandFeedback && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Feedback3, { ref: commandFeedbackRef, command: command6 }), command6.unconfirmed && /* @__PURE__ */ react_default.createElement("div", { className: "field-note", role: "status" }, /* @__PURE__ */ react_default.createElement(
       CommandAction,
       {
         pending: command6.unconfirmed,
@@ -29020,11 +28906,21 @@
         icon: "refresh-cw",
         className: "btn primary",
         "data-field-action": "progress-replay",
+        busy: progressBusy,
         disabled: progressReplayDisabled,
         onClick: replayProgress
       },
       "重试并核对结果"
-    ), /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "data-field-action": "progress-abandon", disabled: progressBusy, onClick: abandonProgress }, progressPendingExpired ? "放弃本次未确认操作" : "放弃本次重试")), !progressPending && progressReplayRejected && /* @__PURE__ */ react_default.createElement("div", { ref: progressReplayRejectedRef, className: "field-note", role: "status", "data-field-progress-replay-rejected": true }, /* @__PURE__ */ react_default.createElement("span", null, "上次「", progressReplayRejected.label, "」已被拒绝，未写入。"), /* @__PURE__ */ react_default.createElement(ErrorBox, { error: progressReplayRejected.error })), statusMessage && /* @__PURE__ */ react_default.createElement("p", { className: "field-note field-save-status", role: "status" }, statusMessage), savedGrants && savedGrants.length > 0 && /* @__PURE__ */ react_default.createElement("p", { className: "field-note", role: "status" }, "这次保存同时永久加入了设备授权：" + savedGrants.map((item) => item.operator_id + " 可操作 " + item.machine_id).join("；") + "。"), /* @__PURE__ */ react_default.createElement(
+    ), /* @__PURE__ */ react_default.createElement(
+      Button,
+      {
+        className: "btn danger",
+        "data-field-action": "progress-abandon",
+        disabled: progressBusy,
+        onClick: abandonProgress
+      },
+      progressPendingExpired ? "放弃本次未确认操作" : "放弃本次重试"
+    )), !progressPending && progressReplayRejected && /* @__PURE__ */ react_default.createElement("div", { ref: progressReplayRejectedRef, className: "field-note", role: "status", "data-field-progress-replay-rejected": true }, /* @__PURE__ */ react_default.createElement("span", null, "上次「", progressReplayRejected.label, "」已被拒绝，未写入。"), /* @__PURE__ */ react_default.createElement(ErrorBox, { error: progressReplayRejected.error })), statusMessage && /* @__PURE__ */ react_default.createElement("p", { className: "field-note field-save-status", role: "status" }, statusMessage), savedGrants && savedGrants.length > 0 && /* @__PURE__ */ react_default.createElement("p", { className: "field-note", role: "status" }, "这次保存同时永久加入了设备授权：" + savedGrants.map((item) => item.operator_id + " 可操作 " + item.machine_id).join("；") + "。"), /* @__PURE__ */ react_default.createElement(
       FieldFilters_default,
       {
         scope: viewScope,
@@ -29269,8 +29165,8 @@
       /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, columns5.map(([key3, title6]) => /* @__PURE__ */ react_default.createElement("th", { scope: "col", key: key3, "data-column": key3, className: key3 === "business_code" ? "wb-col-key" : "" }, /* @__PURE__ */ react_default.createElement("div", { className: "mo-column" }, /* @__PURE__ */ react_default.createElement("span", null, title6), /* @__PURE__ */ react_default.createElement(
         Button,
         {
-          className: "btn mo-icon wb-column-filter",
-          icon: "search",
+          className: "btn wb-column-filter",
+          icon: "filter",
           "aria-label": "筛选列 " + title6,
           title: "筛选列 " + title6,
           "aria-pressed": !!data.scope.column_filters[key3],
@@ -29289,7 +29185,7 @@
           "button",
           {
             type: "button",
-            className: "mo-link",
+            className: "lnk",
             "aria-label": "查看 " + item.business_code + (item.title ? " " + item.title : ""),
             onClick: (event) => onSelect(item, event.currentTarget),
             disabled: loading
@@ -29299,10 +29195,8 @@
         /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-actions" }, /* @__PURE__ */ react_default.createElement(
           Button,
           {
-            className: "btn mo-icon",
             icon: "arrow-right",
             "aria-label": "维护 " + item.business_code,
-            reasonDisplay: "inline",
             reason: item.target.unavailable_reason,
             disabled: loading,
             onClick: () => onMaintain(item.target)
@@ -29390,7 +29284,6 @@
       /* @__PURE__ */ react_default.createElement("div", { className: "mo-detail" }, /* @__PURE__ */ react_default.createElement(ErrorBox, { error }), loading && /* @__PURE__ */ react_default.createElement(EmptyState, { kind: "loading", title: "正在读取资料详情…" }), entity2 ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "mo-detail-head" }, /* @__PURE__ */ react_default.createElement("p", { className: "mo-muted" }, MasterOverviewContract_default.cell(entity2, "domain"), " ·", " ", /* @__PURE__ */ react_default.createElement("span", { className: "mo-status", "data-status": entity2.status }, MasterOverviewContract_default.statuses[entity2.status]), " ", "· 已填 ", entity2.filled_fields, " / ", entity2.checked_fields, " 个检查项"), /* @__PURE__ */ react_default.createElement(
         Button,
         {
-          className: "btn mo-icon",
           icon: "arrow-right",
           "aria-label": "前往维护当前资料",
           reason: entity2.target.unavailable_reason,
@@ -29418,7 +29311,7 @@
           "button",
           {
             type: "button",
-            className: "mo-link",
+            className: "lnk",
             onClick: () => item.domain === "batch" ? onMaintain(item.target) : onLocate({ domain: item.domain, entity_ref: item.ref }),
             disabled: item.domain !== "batch" && !onLocate
           },
@@ -29426,9 +29319,8 @@
         )) : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("strong", null, item.title), /* @__PURE__ */ react_default.createElement("p", null, item.evidence), /* @__PURE__ */ react_default.createElement(
           Button,
           {
-            className: "mo-link",
+            className: "lnk",
             icon: "arrow-right",
-            reasonDisplay: "inline",
             reason: item.target.unavailable_reason,
             onClick: () => onMaintain(item.target)
           },
@@ -29701,21 +29593,12 @@
     const maintainTarget = maintainContext(scope13.domain, selected, data);
     const maintainReason = maintainTarget ? "" : pending2 ? "正在读取工种分类，请稍候。" : "工种列表读取失败，请先刷新资料后再进入维护。";
     const empty3 = { scope: scope13, rows: [] };
-    return /* @__PURE__ */ react_default.createElement("section", { className: "plana master-overview", "aria-label": "资料总览" }, /* @__PURE__ */ react_default.createElement("header", { className: "mo-heading" }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("h2", { className: "wb-page-title" }, "资料总览"), /* @__PURE__ */ react_default.createElement("p", { className: "wb-page-context" }, latest ? "基础资料 · " + WorkbenchTerms_default.data_as_of(WorkbenchFormat_default.dateTime(latest.list.meta.as_of)) : "基础资料", /* @__PURE__ */ react_default.createElement("span", { role: "status" }, pending2 ? latest ? " · 正在更新统计" : " · 正在读取资料" : readError ? " · 读取失败" : ""))), /* @__PURE__ */ react_default.createElement("div", { className: "mo-actions" }, /* @__PURE__ */ react_default.createElement(
+    return /* @__PURE__ */ react_default.createElement("section", { className: "plana master-overview", "aria-label": "资料总览" }, /* @__PURE__ */ react_default.createElement("header", { className: "mo-heading" }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("h2", { className: "wb-page-title" }, "资料总览"), /* @__PURE__ */ react_default.createElement("p", { className: "wb-page-context" }, latest ? "基础资料 · " + WorkbenchTerms_default.data_as_of(WorkbenchFormat_default.dateTime(latest.list.meta.as_of)) : "基础资料", /* @__PURE__ */ react_default.createElement("span", { role: "status" }, pending2 ? latest ? " · 正在更新统计" : " · 正在读取资料" : readError ? " · 读取失败" : ""))), /* @__PURE__ */ react_default.createElement("div", { className: "mo-actions" }, /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", "aria-label": "刷新资料", onClick: refresh2 }), /* @__PURE__ */ react_default.createElement(
       Button,
       {
-        reasonDisplay: "inline",
-        className: "btn mo-icon",
-        icon: "refresh-cw",
-        "aria-label": "刷新资料",
-        onClick: refresh2
-      }
-    ), /* @__PURE__ */ react_default.createElement(
-      Button,
-      {
-        reasonDisplay: "inline",
         transfer: "export",
-        disabled: !read16.result || exported.busy,
+        disabled: !read16.result,
+        busy: exported.busy,
         reason: exportStale ? "资料数据已更新，请先点「刷新资料」后再导出。" : "",
         onClick: exportRows
       },
@@ -29723,7 +29606,6 @@
     ), /* @__PURE__ */ react_default.createElement(
       Button,
       {
-        reasonDisplay: "inline",
         className: "btn primary",
         reason: maintainReason,
         onClick: async () => {
@@ -29794,16 +29676,7 @@
           onChange: (event) => setSearch(event.target.value)
         }
       )),
-      /* @__PURE__ */ react_default.createElement(
-        Button,
-        {
-          reasonDisplay: "inline",
-          type: "submit",
-          icon: "search",
-          className: "btn mo-icon",
-          "aria-label": "执行基础资料搜索"
-        }
-      ),
+      /* @__PURE__ */ react_default.createElement(Button, { type: "submit", icon: "search", "aria-label": "执行基础资料搜索" }),
       /* @__PURE__ */ react_default.createElement("label", null, "排序", /* @__PURE__ */ react_default.createElement(
         "select",
         {
@@ -29822,23 +29695,13 @@
       /* @__PURE__ */ react_default.createElement(
         Button,
         {
-          reasonDisplay: "inline",
           icon: "chevron-down",
-          className: "btn mo-icon" + (scope13.direction === "asc" ? " mo-sort-asc" : ""),
+          className: "btn" + (scope13.direction === "asc" ? " mo-sort-asc" : ""),
           "aria-label": scope13.direction === "asc" ? "切换为降序" : "切换为升序",
           onClick: () => filter2({ direction: scope13.direction === "asc" ? "desc" : "asc" })
         }
       ),
-      /* @__PURE__ */ react_default.createElement(
-        Button,
-        {
-          reasonDisplay: "inline",
-          className: "btn mo-icon",
-          icon: "x",
-          "aria-label": "清除基础资料筛选",
-          onClick: clearFilters
-        }
-      )
+      /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "aria-label": "清除基础资料筛选", onClick: clearFilters })
     ), column && /* @__PURE__ */ react_default.createElement(
       "form",
       {
@@ -29861,8 +29724,8 @@
           onChange: (event) => setColumnText(event.target.value)
         }
       )),
-      /* @__PURE__ */ react_default.createElement(Button, { reasonDisplay: "inline", type: "submit", icon: "search" }, "应用列筛选"),
-      /* @__PURE__ */ react_default.createElement(Button, { reasonDisplay: "inline", icon: "x", "aria-label": "关闭列筛选", onClick: () => setColumn(null) })
+      /* @__PURE__ */ react_default.createElement(Button, { type: "submit", icon: "search" }, "应用列筛选"),
+      /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "aria-label": "关闭列筛选", onClick: () => setColumn(null) })
     ), Object.keys(scope13.column_filters).length > 0 && /* @__PURE__ */ react_default.createElement("p", { className: "mo-muted" }, "已启用 ", Object.keys(scope13.column_filters).length, " 项列筛选")), /* @__PURE__ */ react_default.createElement("div", { className: selected ? "mo-workspace wb-detail-layout" : "mo-workspace" }, /* @__PURE__ */ react_default.createElement("div", { className: "mo-list", ref: listRef, tabIndex: -1 }, /* @__PURE__ */ react_default.createElement(
       Table2,
       {
@@ -29934,7 +29797,7 @@
       if (paging) next.snapshot_ref = result.meta.snapshot_ref;
       setView({ revision, query: next });
     }
-    return /* @__PURE__ */ react_default.createElement("section", { className: "os-detail", "aria-label": "外协登记与历史" }, /* @__PURE__ */ react_default.createElement("div", { className: "os-heading" }, /* @__PURE__ */ react_default.createElement("h4", null, "登记详情与核实历史"), /* @__PURE__ */ react_default.createElement("div", { className: "os-tools" }, /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", "aria-label": "刷新登记历史", busy: read16.loading, onClick: reload }), /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "aria-label": "收起外协详情", onClick: onClose }))), /* @__PURE__ */ react_default.createElement(ErrorBox, { error: read16.error }), read16.loading && !shown && /* @__PURE__ */ react_default.createElement(EmptyState, { kind: "loading", title: "正在读取这条登记和它的历史" }), item && /* @__PURE__ */ react_default.createElement("div", { "data-outsourcing-detail": item.outsourcing_ref, "aria-busy": read16.loading }, /* @__PURE__ */ react_default.createElement(OutsourcingControls_default.Target, { target: item.target, reported: item.reported_quantities }), /* @__PURE__ */ react_default.createElement(Issues, { issues: item.issues }), /* @__PURE__ */ react_default.createElement(OutsourcingControls_default.Facts, { facts: item, total: item.target_quantity }), /* @__PURE__ */ react_default.createElement("div", { className: "os-heading" }, /* @__PURE__ */ react_default.createElement("span", { className: "os-muted" }, WorkbenchTerms_default.data_as_of(OutsourcingControls_default.when(shown.meta.as_of))), /* @__PURE__ */ react_default.createElement(
+    return /* @__PURE__ */ react_default.createElement("section", { className: "os-detail", "aria-label": "外协登记与历史" }, /* @__PURE__ */ react_default.createElement("div", { className: "os-heading" }, /* @__PURE__ */ react_default.createElement("h4", null, "登记详情与核实历史"), /* @__PURE__ */ react_default.createElement("div", { className: "os-tools" }, /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", "aria-label": "刷新登记历史", disabled: read16.loading, onClick: reload }), /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "aria-label": "收起外协详情", onClick: onClose }))), /* @__PURE__ */ react_default.createElement(ErrorBox, { error: read16.error }), read16.loading && !shown && /* @__PURE__ */ react_default.createElement(EmptyState, { kind: "loading", title: "正在读取这条登记和它的历史" }), item && /* @__PURE__ */ react_default.createElement("div", { "data-outsourcing-detail": item.outsourcing_ref, "aria-busy": read16.loading }, /* @__PURE__ */ react_default.createElement(OutsourcingControls_default.Target, { target: item.target, reported: item.reported_quantities }), /* @__PURE__ */ react_default.createElement(Issues, { issues: item.issues }), /* @__PURE__ */ react_default.createElement(OutsourcingControls_default.Facts, { facts: item, total: item.target_quantity }), /* @__PURE__ */ react_default.createElement("div", { className: "os-heading" }, /* @__PURE__ */ react_default.createElement("span", { className: "os-muted", role: "status" }, read16.loading ? "正在刷新登记历史…" : WorkbenchTerms_default.data_as_of(OutsourcingControls_default.when(shown.meta.as_of))), /* @__PURE__ */ react_default.createElement(
       Button,
       {
         icon: "square-pen",
@@ -29954,7 +29817,7 @@
       }
     )));
   }
-  function Content3({ outsourcingRef, batchRef, operationRef, returnTo }) {
+  function Content3({ outsourcingRef, batchRef, operationRef, returnTo, backAction }) {
     const command6 = useCommand(OutsourcingContract_default);
     const memory = WorkbenchHandlerMemory_default.useFormMemory();
     const [q, setQuery] = react_default.useState(() => ({ page: 1, size: 10, status: "all" }));
@@ -30030,7 +29893,7 @@
       setNotice(null);
       setDialog({ item, initialTarget: null });
     }
-    return /* @__PURE__ */ react_default.createElement("section", { className: "outsourcing-live", "aria-label": "外协登记", "data-outsourcing-workspace": true, "data-ready": !!data }, /* @__PURE__ */ react_default.createElement("div", { className: "os-heading" }, /* @__PURE__ */ react_default.createElement("h3", null, "外协发出与回厂登记"), /* @__PURE__ */ react_default.createElement("div", { className: "os-tools" }, /* @__PURE__ */ react_default.createElement("label", { className: "os-search" }, "查找登记", /* @__PURE__ */ react_default.createElement(
+    return /* @__PURE__ */ react_default.createElement("section", { className: "outsourcing-live", "aria-label": "外协登记", "data-outsourcing-workspace": true, "data-ready": !!data }, /* @__PURE__ */ react_default.createElement("div", { className: "os-heading" }, backAction, /* @__PURE__ */ react_default.createElement("h3", null, "外协发出与回厂登记"), /* @__PURE__ */ react_default.createElement("div", { className: "os-tools" }, /* @__PURE__ */ react_default.createElement("label", { className: "os-search" }, "查找登记", /* @__PURE__ */ react_default.createElement(
       "input",
       {
         type: "search",
@@ -30058,8 +29921,7 @@
       {
         icon: "refresh-cw",
         "aria-label": "刷新外协登记",
-        busy: read16.loading,
-        disabled: command6.busy,
+        disabled: command6.busy || read16.loading,
         onClick: reload
       }
     ), /* @__PURE__ */ react_default.createElement(Button, { className: "btn primary", icon: "plus", disabled: blocked5, onClick: () => edit(null) }, "新增外协登记"))), notice && /* @__PURE__ */ react_default.createElement(SavedNotice, { notice, onClose: () => setNotice(null) }), /* @__PURE__ */ react_default.createElement(ErrorBox, { error: read16.error }), read16.loading && !shown && /* @__PURE__ */ react_default.createElement(EmptyState, { kind: "loading", title: "正在读取外协登记" }), data && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "os-muted", role: "status" }, read16.loading ? "正在刷新外协登记…" : WorkbenchTerms_default.data_as_of(OutsourcingControls_default.when(shown.meta.as_of))), /* @__PURE__ */ react_default.createElement(
@@ -30095,7 +29957,7 @@
             Button,
             {
               className: "mini",
-              icon: "search",
+              icon: "chevron-right",
               "aria-label": "查看外协登记 " + codes,
               disabled: listBusy,
               onClick: () => open(r.outsourcing_ref)
@@ -30151,12 +30013,10 @@
       }
     ));
   }
-  function OutsourcingWorkspace({ outsourcingRef, batchRef, operationRef, returnTo }) {
+  function OutsourcingWorkspace({ outsourcingRef, batchRef, operationRef, returnTo, backAction }) {
     const hasCreateTarget = batchRef !== void 0 || operationRef !== void 0;
-    if (outsourcingRef !== void 0 && !ref48(outsourcingRef))
-      return /* @__PURE__ */ react_default.createElement(ErrorBox, { error: failure("本页数据已过期，请刷新后重试。") });
-    if (hasCreateTarget && (!ref48(batchRef) || !ref48(operationRef) || outsourcingRef !== void 0)) {
-      return /* @__PURE__ */ react_default.createElement(ErrorBox, { error: failure("本页数据已过期，请刷新后重试。") });
+    if (outsourcingRef !== void 0 && !ref48(outsourcingRef) || hasCreateTarget && (!ref48(batchRef) || !ref48(operationRef) || outsourcingRef !== void 0)) {
+      return /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, backAction, /* @__PURE__ */ react_default.createElement(ErrorBox, { error: failure("本页数据已过期，请刷新后重试。") }));
     }
     return /* @__PURE__ */ react_default.createElement(
       Content3,
@@ -30165,7 +30025,8 @@
         outsourcingRef,
         batchRef,
         operationRef,
-        returnTo
+        returnTo,
+        backAction
       }
     );
   }
@@ -30256,10 +30117,7 @@
   var ReportAPI_default = ReportAPI;
 
   // frontend/workbench/app/ReportControls.jsx
-  function Button2({ className = "", ...props }) {
-    return /* @__PURE__ */ react_default.createElement(Button, { ...props, className: "wb-action " + className });
-  }
-  var names2 = () => ({
+  var names2 = {
     batch_label: "批次",
     planned_end: "计划完工",
     finish_deviation_minutes: "完工偏差（分钟）",
@@ -30270,7 +30128,7 @@
     production_reports: "逐次报工数",
     production_report_count: "逐次报工数",
     data_quality: "完整性"
-  });
+  };
   var scopeNames = {
     plan_finish_date_from: "计划完工起日",
     plan_finish_date_to: "计划完工止日",
@@ -30413,8 +30271,8 @@
           value: draft6.query || "",
           onChange: (event) => set2({ query: event.target.value })
         }
-      )), /* @__PURE__ */ react_default.createElement("div", { className: "aw-scope-tools" }, /* @__PURE__ */ react_default.createElement(Button2, { icon: "search", type: "submit", busy, "aria-label": "查询范围", className: "primary" }), /* @__PURE__ */ react_default.createElement(
-        Button2,
+      )), /* @__PURE__ */ react_default.createElement("div", { className: "aw-scope-tools" }, /* @__PURE__ */ react_default.createElement(Button, { icon: "search", type: "submit", disabled: busy, "aria-label": "查询范围", className: "btn primary" }), /* @__PURE__ */ react_default.createElement(
+        Button,
         {
           icon: more ? "chevron-up" : "chevron-down",
           "aria-label": "更多筛选",
@@ -30423,7 +30281,7 @@
         },
         "更多筛选"
       ), /* @__PURE__ */ react_default.createElement(
-        Button2,
+        Button,
         {
           icon: "x",
           "aria-label": "清除筛选",
@@ -30513,7 +30371,6 @@
     );
   }
   function Sort({ topic, state, onChange, disabled = false }) {
-    const labels9 = names2();
     return /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("label", null, "排序", /* @__PURE__ */ react_default.createElement(
       "select",
       {
@@ -30522,7 +30379,7 @@
         disabled,
         onChange: (event) => onChange({ sort: event.target.value, page: 1 })
       },
-      ReportAPI_default.sorts[topic].map((key3) => /* @__PURE__ */ react_default.createElement("option", { value: key3, key: key3 }, labels9[key3]))
+      ReportAPI_default.sorts[topic].map((key3) => /* @__PURE__ */ react_default.createElement("option", { value: key3, key: key3 }, names2[key3]))
     )), /* @__PURE__ */ react_default.createElement("label", null, "顺序", /* @__PURE__ */ react_default.createElement(
       "select",
       {
@@ -30584,17 +30441,6 @@
     );
   }
 
-  // frontend/workbench/app/ReportEvidence.jsx
-  var noFeedback = (summary2) => !!summary2 && summary2.production_reports === 0;
-  function actualValue(value6, empty3, missing = "未知") {
-    if (value6 === null || value6 === void 0)
-      return empty3 ? /* @__PURE__ */ react_default.createElement("span", { className: "rw-no-feedback-value", "aria-label": "暂无现场数据" }, "—") : missing;
-    return String(value6);
-  }
-  function NoFeedback({ summary: summary2 }) {
-    return noFeedback(summary2) ? /* @__PURE__ */ react_default.createElement("p", { className: "rw-no-feedback", role: "status" }, "当前范围暂无报工记录。") : null;
-  }
-
   // frontend/workbench/app/ReportTable.jsx
   var text6 = (value6) => value6 == null ? "未知" : String(value6);
   var time3 = (value6, missing = "未确认") => value6 ? WorkbenchFormat_default.dateTime(value6) : missing;
@@ -30614,7 +30460,7 @@
   var reportRowKey = (row, index) => (row.operation_ref || row.resource_ref || row.batch_ref || "row") + ":" + (row.projection_index == null ? index : row.projection_index);
   var ACTION_WIDTH = "calc(var(--wb-control-height) + 2 * var(--wb-table-cell-px))";
   var minWidth = (column) => column.action ? ACTION_WIDTH : "var(--wb-col-" + column.min + "-min)";
-  function Grid({ columns: columns5, rows: rows2, rowKey, selectedRow, caption, label: label3, primary = false, busy = false }) {
+  function Grid({ columns: columns5, rows: rows2, selectedRow, caption, label: label3, primary, busy }) {
     const [widths, setWidths] = react_default.useState(null);
     const table2 = react_default.useRef(null), stopDrag = react_default.useRef(null);
     react_default.useEffect(
@@ -30686,7 +30532,7 @@
           /* @__PURE__ */ react_default.createElement("span", { className: "aps-th-label" }, column.title),
           !column.action && /* @__PURE__ */ react_default.createElement("span", { className: "aps-th-resize", onMouseDown: (event) => startResize(event, column) })
         )))),
-        /* @__PURE__ */ react_default.createElement("tbody", null, rows2.map((row, rowIndex) => /* @__PURE__ */ react_default.createElement("tr", { key: rowKey(row, rowIndex), "data-selected": row === selectedRow || void 0 }, columns5.map((column, index) => /* @__PURE__ */ react_default.createElement("td", { key: column.key, className: fixed(column, index), style: align(column) }, column.render ? column.render(row) : row[column.key])))))
+        /* @__PURE__ */ react_default.createElement("tbody", null, rows2.map((row, rowIndex) => /* @__PURE__ */ react_default.createElement("tr", { key: reportRowKey(row, rowIndex), "data-selected": row === selectedRow || void 0 }, columns5.map((column, index) => /* @__PURE__ */ react_default.createElement("td", { key: column.key, className: fixed(column, index), style: align(column) }, column.render ? column.render(row) : row[column.key])))))
       )
     );
   }
@@ -30723,7 +30569,6 @@
     title: title6,
     selectedRow,
     onDetail,
-    onLocate,
     busy = false,
     primary = false,
     empty: emptyState = defaultEmpty
@@ -30734,10 +30579,9 @@
     const actualAmount = (value6) => value6 == null ? actual(value6) : amount3(value6);
     let columns5;
     const detail5 = (row) => /* @__PURE__ */ react_default.createElement(
-      Button2,
+      Button,
       {
-        className: "rw-icon-button",
-        icon: "search",
+        icon: "chevron-right",
         "aria-label": "查看工序 " + row.operation_label,
         "aria-expanded": row === selectedRow,
         disabled: busy || !row.operation_ref,
@@ -30885,22 +30729,6 @@
         },
         align: numericColumns.has(column.key) ? "right" : void 0
       }));
-    if (data.topic === "records" && typeof onLocate === "function")
-      columns5.push({
-        key: "locate",
-        title: "定位",
-        action: true,
-        render: (row) => /* @__PURE__ */ react_default.createElement(
-          Button2,
-          {
-            className: "rw-icon-button",
-            icon: "chart-gantt",
-            "aria-label": "定位实际甘特 " + row.report_no,
-            disabled: busy,
-            onClick: () => onLocate(row)
-          }
-        )
-      });
     const visible2 = columns5.filter((column) => column.key !== "action" || typeof onDetail === "function");
     return data.rows.length ? /* @__PURE__ */ react_default.createElement(
       Grid,
@@ -30911,7 +30739,6 @@
         primary,
         busy,
         rows: data.rows,
-        rowKey: reportRowKey,
         selectedRow
       }
     ) : /* @__PURE__ */ react_default.createElement(EmptyState, { kind: "empty", title: emptyState.title, hint: emptyState.hint });
@@ -30947,40 +30774,30 @@
   // frontend/workbench/app/ReviewChartViews.jsx
   var tick2 = (value6) => WorkbenchFormat_default.number(value6, { digits: 1, trim: true });
   var UNIT = "道";
-  function DistributionChart({ items, label: label3, loading, hasResult }) {
-    const id = react_default.useId(), maximum = Math.max(1, ...items.map((row) => row.count || 0));
-    const hasData = items.some((row) => row.count > 0);
-    return /* @__PURE__ */ react_default.createElement("figure", { className: "aw-chart aw-distribution", "aria-labelledby": id }, /* @__PURE__ */ react_default.createElement("figcaption", { className: "aw-caption", id }, label3), hasData ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("ul", { className: "aw-bars" }, items.map((row) => /* @__PURE__ */ react_default.createElement("li", { key: row.id }, /* @__PURE__ */ react_default.createElement("div", { className: "aw-bar-row" }, /* @__PURE__ */ react_default.createElement("span", { className: "aw-bar-label" }, row.label), /* @__PURE__ */ react_default.createElement("span", { className: "aw-bar-track", "aria-hidden": "true" }, /* @__PURE__ */ react_default.createElement("i", { "data-tone": row.tone, style: { width: row.count / maximum * 100 + "%" } })), /* @__PURE__ */ react_default.createElement("strong", null, row.count, " ", UNIT))))), /* @__PURE__ */ react_default.createElement("div", { className: "aw-bar-row aw-scale", "aria-hidden": "true" }, /* @__PURE__ */ react_default.createElement("span", null), /* @__PURE__ */ react_default.createElement("span", { className: "aw-scale-ticks" }, [0, maximum / 2, maximum].map((value6, index) => /* @__PURE__ */ react_default.createElement("span", { key: value6 }, tick2(value6), index === 2 ? " " + UNIT : ""))), /* @__PURE__ */ react_default.createElement("strong", { className: "aw-scale-gutter" }, maximum, " ", UNIT))) : (loading || hasResult) && /* @__PURE__ */ react_default.createElement(EmptyState, { kind: loading ? "loading" : "empty", title: loading ? "正在加载..." : "当前范围暂无数据" }));
+  function DistributionChart({ items, label: label3, tone: tone2 }) {
+    const id = react_default.useId(), maximum = Math.max(...items.map((row) => row.count));
+    return /* @__PURE__ */ react_default.createElement("figure", { className: "aw-chart aw-distribution", "aria-labelledby": id }, /* @__PURE__ */ react_default.createElement("figcaption", { className: "aw-caption", id }, label3), maximum > 0 ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("ul", { className: "aw-bars" }, items.map((row) => /* @__PURE__ */ react_default.createElement("li", { key: row.label }, /* @__PURE__ */ react_default.createElement("div", { className: "aw-bar-row" }, /* @__PURE__ */ react_default.createElement("span", { className: "aw-bar-label" }, row.label), /* @__PURE__ */ react_default.createElement("span", { className: "aw-bar-track", "aria-hidden": "true" }, /* @__PURE__ */ react_default.createElement("i", { "data-tone": tone2, style: { width: row.count / maximum * 100 + "%" } })), /* @__PURE__ */ react_default.createElement("strong", null, row.count, " ", UNIT))))), /* @__PURE__ */ react_default.createElement("div", { className: "aw-bar-row aw-scale", "aria-hidden": "true" }, /* @__PURE__ */ react_default.createElement("span", null), /* @__PURE__ */ react_default.createElement("span", { className: "aw-scale-ticks" }, [0, maximum / 2, maximum].map((value6, index) => /* @__PURE__ */ react_default.createElement("span", { key: value6 }, tick2(value6), index === 2 ? " " + UNIT : ""))), /* @__PURE__ */ react_default.createElement("strong", { className: "aw-scale-gutter" }, maximum, " ", UNIT))) : /* @__PURE__ */ react_default.createElement(EmptyState, { title: "当前范围暂无数据" }));
   }
-  function TrendChart({ points, label: label3, loading, hasResult }) {
+  function TrendChart({ points, label: label3 }) {
     const id = react_default.useId();
     const max = points.length ? Math.max(1, ...points.flatMap((row) => [row.planned, row.actual || 0])) : 1;
-    const start = points.length ? points[0].time : 0, span = points.length ? points[points.length - 1].time - start || 1 : 1;
-    const x = (row) => 10 + (row.time - start) / span * 580, y = (value6) => 190 - value6 / max * 180;
+    const start = points.length ? points[0].time : 0, span = points.length ? points[points.length - 1].time - start : 0;
+    const x = (row) => span ? (row.time - start) / span * 100 : 50, y = (value6) => 100 - value6 / max * 100;
+    const ticks4 = [max, max / 2, 0];
     const series = [
       ["planned", "计划累计完工"],
       ["actual", "实际累计完工"]
     ];
-    return /* @__PURE__ */ react_default.createElement("figure", { className: "aw-chart aw-trend", "aria-labelledby": id }, /* @__PURE__ */ react_default.createElement("figcaption", { id, className: "aw-caption" }, label3), points.length ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "aw-legend" }, series.map(([key3, title6]) => /* @__PURE__ */ react_default.createElement("span", { key: key3 }, /* @__PURE__ */ react_default.createElement("i", { className: "aw-swatch aw-" + key3 }), title6))), /* @__PURE__ */ react_default.createElement("div", { className: "aw-chart-body" }, /* @__PURE__ */ react_default.createElement("div", { className: "aw-y-axis" }, /* @__PURE__ */ react_default.createElement("span", { style: { top: 0 } }, tick2(max), " ", UNIT), /* @__PURE__ */ react_default.createElement("span", { style: { top: "50%" } }, tick2(max / 2)), /* @__PURE__ */ react_default.createElement("span", { style: { bottom: 0 } }, tick2(0))), /* @__PURE__ */ react_default.createElement("div", { className: "aw-plot" }, /* @__PURE__ */ react_default.createElement(
-      "svg",
-      {
-        className: "aw-plot-svg",
-        viewBox: "0 0 600 200",
-        preserveAspectRatio: "none",
-        role: "img",
-        "aria-label": label3
-      },
-      [0, max / 2, max].map((value6) => /* @__PURE__ */ react_default.createElement("line", { key: value6, className: "aw-gridline", x1: 0, x2: 600, y1: y(value6), y2: y(value6) })),
-      series.map(([key3, title6]) => {
-        const known3 = points.filter((row) => row[key3] !== null), path3 = [];
-        const circles = known3.map((row, index) => {
-          const cx = x(row), cy = y(row[key3]);
-          path3.push((index ? "L" : "M") + cx + " " + cy);
-          return /* @__PURE__ */ react_default.createElement("circle", { key: row.time, cx, cy, r: 3, vectorEffect: "non-scaling-stroke" }, /* @__PURE__ */ react_default.createElement("title", null, row.label, " · ", title6, " ", row[key3], " ", UNIT));
-        });
-        return /* @__PURE__ */ react_default.createElement("g", { key: key3, className: "aw-series aw-" + key3 }, /* @__PURE__ */ react_default.createElement("path", { d: path3.join(" "), fill: "none", vectorEffect: "non-scaling-stroke" }), circles);
-      })
-    ))), /* @__PURE__ */ react_default.createElement("div", { className: "aw-x-axis" }, /* @__PURE__ */ react_default.createElement("span", null, points[0].label), /* @__PURE__ */ react_default.createElement("span", null, points[points.length - 1].label))) : (loading || hasResult) && /* @__PURE__ */ react_default.createElement(EmptyState, { kind: loading ? "loading" : "empty", title: loading ? "正在加载..." : "当前范围无可比较趋势" }), hasResult && /* @__PURE__ */ react_default.createElement("details", { className: "aw-data" }, /* @__PURE__ */ react_default.createElement("summary", null, "图表数据"), /* @__PURE__ */ react_default.createElement("div", { className: "aw-data-scroll wb-table-frame", tabIndex: 0, role: "region", "aria-label": "累计完工趋势数据" }, /* @__PURE__ */ react_default.createElement("table", null, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-visually-hidden" }, label3), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "日期"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "计划累计完工（道）"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "实际累计完工（道）"))), /* @__PURE__ */ react_default.createElement("tbody", null, points.map((row) => /* @__PURE__ */ react_default.createElement("tr", { key: row.time }, /* @__PURE__ */ react_default.createElement("th", { scope: "row" }, WorkbenchFormat_default.date(row.label)), /* @__PURE__ */ react_default.createElement("td", null, row.planned), /* @__PURE__ */ react_default.createElement("td", null, row.actual == null ? "未知" : row.actual))))))));
+    return /* @__PURE__ */ react_default.createElement("figure", { className: "aw-chart aw-trend", "aria-labelledby": id }, /* @__PURE__ */ react_default.createElement("figcaption", { id, className: "aw-caption" }, label3), points.length ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "aw-legend" }, series.map(([key3, title6]) => /* @__PURE__ */ react_default.createElement("span", { key: key3 }, /* @__PURE__ */ react_default.createElement("i", { className: "aw-swatch aw-" + key3 }), title6))), /* @__PURE__ */ react_default.createElement("div", { className: "aw-chart-body" }, /* @__PURE__ */ react_default.createElement("div", { className: "aw-y-axis" }, ticks4.map((value6, index) => /* @__PURE__ */ react_default.createElement("span", { key: value6 }, tick2(value6), index === 0 ? " " + UNIT : ""))), /* @__PURE__ */ react_default.createElement("svg", { className: "aw-plot-svg", role: "img", "aria-label": label3 }, ticks4.map((value6) => /* @__PURE__ */ react_default.createElement("line", { key: value6, className: "aw-gridline", x1: "0%", x2: "100%", y1: y(value6) + "%", y2: y(value6) + "%" })), series.map(([key3, title6]) => {
+      const path3 = [];
+      const circles = points.map((row) => {
+        if (row[key3] === null) return null;
+        const cx = x(row), cy = y(row[key3]);
+        path3.push((path3.length ? "L" : "M") + cx + " " + cy);
+        return /* @__PURE__ */ react_default.createElement("circle", { key: row.time, cx: cx + "%", cy: cy + "%", r: 3 }, /* @__PURE__ */ react_default.createElement("title", null, row.label, " · ", title6, " ", row[key3], " ", UNIT));
+      });
+      return /* @__PURE__ */ react_default.createElement("g", { key: key3, className: "aw-series aw-" + key3 }, /* @__PURE__ */ react_default.createElement("svg", { viewBox: "0 0 100 100", preserveAspectRatio: "none" }, /* @__PURE__ */ react_default.createElement("path", { d: path3.join(" "), fill: "none", vectorEffect: "non-scaling-stroke" })), circles);
+    })), /* @__PURE__ */ react_default.createElement("div", { className: "aw-x-axis" }, /* @__PURE__ */ react_default.createElement("span", null, points[0].label), points.length > 1 && /* @__PURE__ */ react_default.createElement("span", null, points[points.length - 1].label))), /* @__PURE__ */ react_default.createElement("details", { className: "aw-data" }, /* @__PURE__ */ react_default.createElement("summary", null, "图表数据"), /* @__PURE__ */ react_default.createElement("div", { className: "aw-data-scroll wb-table-frame", tabIndex: 0, role: "region", "aria-label": "累计完工趋势数据" }, /* @__PURE__ */ react_default.createElement("table", null, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-visually-hidden" }, label3), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "日期"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "计划累计完工（道）"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "实际累计完工（道）"))), /* @__PURE__ */ react_default.createElement("tbody", null, points.map((row) => /* @__PURE__ */ react_default.createElement("tr", { key: row.time }, /* @__PURE__ */ react_default.createElement("th", { scope: "row" }, WorkbenchFormat_default.date(row.label)), /* @__PURE__ */ react_default.createElement("td", null, row.planned), /* @__PURE__ */ react_default.createElement("td", null, row.actual == null ? "未知" : row.actual)))))))) : /* @__PURE__ */ react_default.createElement(EmptyState, { title: "当前范围无可比较趋势" }));
   }
   var resourceColumns = () => [
     ["resource_label", "实际资源"],
@@ -30998,14 +30815,13 @@
     const hours7 = WorkbenchFormat_default.hoursWithTitle(value6);
     return /* @__PURE__ */ react_default.createElement("span", { title: hours7.title }, hours7.text);
   }
-  function ResourceHours({ data, onSelect, view: view2, onChange, loading, disabled }) {
+  function ResourceHours({ data, onSelect, view: view2, onChange, disabled }) {
     const { kind: kind2, page } = view2;
-    const hasResult = Boolean(data);
-    const rows2 = data ? data.resources[kind2 === "machine" ? "machines" : "people"] : [], pages = Math.max(1, Math.ceil(rows2.length / 6));
+    const rows2 = data.resources[kind2 === "machine" ? "machines" : "people"], pages = Math.max(1, Math.ceil(rows2.length / 6));
     const current2 = Math.min(page, pages), maximum = Math.max(1, ...rows2.map((row) => row.known_effective_processing_hours || 0));
     const visible2 = rows2.slice((current2 - 1) * 6, current2 * 6);
     const field = kind2 === "machine" ? "actual_machine_ref" : "actual_operator_ref";
-    const activeActualRef = data ? data.scope[field] : null;
+    const activeActualRef = data.scope[field];
     const selectedRow = visible2.find((row) => resourceKey(row) === activeActualRef);
     const toggle2 = (row) => {
       onSelect({ [field]: row === selectedRow ? null : resourceKey(row) });
@@ -31067,34 +30883,28 @@
         ),
         /* @__PURE__ */ react_default.createElement("span", { className: "er-resource-value", title: hours7.title }, incomplete ? "已记录 " + hours7.text + "（另有 " + row.unknown_hour_events + " 条工时未填）" : hours7.text)
       );
-    }), !rows2.length && (loading || hasResult) && /* @__PURE__ */ react_default.createElement(
-      EmptyState,
-      {
-        kind: loading ? "loading" : "empty",
-        title: loading ? "正在加载..." : "当前范围没有资源工时记录"
-      }
-    )), /* @__PURE__ */ react_default.createElement(
+    }), !rows2.length && /* @__PURE__ */ react_default.createElement(EmptyState, { title: "当前范围没有资源工时记录" })), pages > 1 && /* @__PURE__ */ react_default.createElement(
       Pager,
       {
-        page: data ? current2 : page,
-        pages: data ? pages : void 0,
-        total: data ? rows2.length : void 0,
+        page: current2,
+        pages,
+        total: rows2.length,
         size: 6,
         unit: "组",
         label: "资源工时",
         disabled,
         onPage: (number12) => onChange({ kind: kind2, page: number12 })
       }
-    ), /* @__PURE__ */ react_default.createElement("p", { className: "er-method" }, "点击资源可按该资源筛选明细，再次点击取消。"), !loading && hasResult && /* @__PURE__ */ react_default.createElement(
+    ), rows2.length > 0 && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("p", { className: "er-method" }, "点击资源可按该资源筛选明细，再次点击取消。"), /* @__PURE__ */ react_default.createElement(
       Table3,
       {
         selectedRow,
         data: { topic: kind2 === "machine" ? "machines" : "people", rows: visible2, columns: resourceColumns() },
         title: kind2 === "machine" ? "当前筛选范围的设备工时" : "当前筛选范围的人员工时"
       }
-    ));
+    )));
   }
-  function Charts({
+  function ReviewCharts({
     data,
     open,
     onChange,
@@ -31102,8 +30912,7 @@
     onActualResource,
     resourceView,
     onResourceView,
-    expanded = false,
-    loading,
+    expanded,
     disabled
   }) {
     const toggle2 = (event) => {
@@ -31111,40 +30920,22 @@
     };
     if (!expanded && !open)
       return /* @__PURE__ */ react_default.createElement("details", { className: "er-chart-disclosure", open, onToggle: toggle2 }, /* @__PURE__ */ react_default.createElement("summary", null, title3));
-    const hasResult = Boolean(data);
-    const insights = data ? data.charts.insights : null;
-    const points = data ? data.charts.trend.map((row) => ({
-      time: (/* @__PURE__ */ new Date(row.date + "T00:00:00")).getTime(),
+    const { insights, trend, finish, aging } = data.charts;
+    const points = trend.map((row) => ({
+      time: Date.parse(row.date),
       label: row.date,
       planned: row.planned,
       actual: row.actual
-    })) : [];
-    let hasDistributionData = false;
-    const items = (rows2, tone2) => rows2.map((row) => {
-      if (row.count > 0) hasDistributionData = true;
-      return { ...row, id: row.label, tone: tone2 };
-    });
-    const finish = data ? items(data.charts.finish, "info") : [];
-    const aging = data ? items(data.charts.aging, "warning") : [];
-    const bothDistributionsEmpty = hasResult && !loading && !hasDistributionData;
-    const body = /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "er-overview-grid" }, /* @__PURE__ */ react_default.createElement("section", { className: "er-section er-trend" }, /* @__PURE__ */ react_default.createElement("h3", null, "计划与实际累计完工"), /* @__PURE__ */ react_default.createElement(TrendChart, { points, label: "范围内工序累计完工", loading, hasResult })), /* @__PURE__ */ react_default.createElement("section", { className: "er-section er-insights" }, /* @__PURE__ */ react_default.createElement("h3", null, "记录要点"), insights && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("p", null, "已完工但超期 ", insights.finish_late, " 道；到期未完工 ", insights.unclosed_due, " 道。"), /* @__PURE__ */ react_default.createElement("p", null, "逐次报工 ", insights.production_reports, " 条。"), !noFeedback(insights) && /* @__PURE__ */ react_default.createElement("p", null, insights.processing_hours_applicable === false ? "外协工序不计有效加工工时。" : insights.unknown_hour_events > 0 ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, "已记录有效加工工时 ", insightHours(insights.known_effective_processing_hours), "（另有", " ", insights.unknown_hour_events, " 条工时未填）。") : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, "有效加工工时 ", insightHours(insights.effective_processing_hours), "。")), /* @__PURE__ */ react_default.createElement("div", { className: "rw-actions" }, [
+    }));
+    const bothDistributionsEmpty = !finish.some((row) => row.count) && !aging.some((row) => row.count);
+    const body = /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "er-overview-grid" }, /* @__PURE__ */ react_default.createElement("section", { className: "er-section er-trend" }, /* @__PURE__ */ react_default.createElement("h3", null, "计划与实际累计完工"), /* @__PURE__ */ react_default.createElement(TrendChart, { points, label: "范围内工序累计完工" })), /* @__PURE__ */ react_default.createElement("section", { className: "er-section er-insights" }, /* @__PURE__ */ react_default.createElement("h3", null, "记录要点"), /* @__PURE__ */ react_default.createElement("p", null, "已完工但超期 ", insights.finish_late, " 道；到期未完工 ", insights.unclosed_due, " 道。"), /* @__PURE__ */ react_default.createElement("p", null, "逐次报工 ", insights.production_reports, " 条。"), !noFeedback(insights) && /* @__PURE__ */ react_default.createElement("p", null, insights.processing_hours_applicable === false ? "外协工序不计有效加工工时。" : insights.unknown_hour_events > 0 ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, "已记录有效加工工时 ", insightHours(insights.known_effective_processing_hours), "（另有", " ", insights.unknown_hour_events, " 条工时未填）。") : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, "有效加工工时 ", insightHours(insights.effective_processing_hours), "。")), /* @__PURE__ */ react_default.createElement("div", { className: "rw-actions" }, [
       ["finish_late", "超期完工明细"],
       ["unclosed", "到期未完工明细"],
       [data.scope.focus, "工序明细"]
-    ].map(([focus, label3]) => /* @__PURE__ */ react_default.createElement(
-      Button,
-      {
-        key: label3,
-        icon: "arrow-right",
-        disabled,
-        onClick: () => onDrill("delivery", { focus })
-      },
-      label3
-    )))))), /* @__PURE__ */ react_default.createElement("div", { className: "er-distribution-grid" }, /* @__PURE__ */ react_default.createElement(DistributionChart, { items: finish, label: "已完工时间偏差", loading, hasResult }), /* @__PURE__ */ react_default.createElement(DistributionChart, { items: aging, label: "到期未完工已过时长", loading, hasResult })), /* @__PURE__ */ react_default.createElement("p", { className: "er-method" }, "按当前完工记录汇总每日累计完工数；到期未完工时长从计划完工时间起计算。"), /* @__PURE__ */ react_default.createElement(
+    ].map(([focus, label3]) => /* @__PURE__ */ react_default.createElement(Button, { key: label3, icon: "arrow-right", disabled, onClick: () => onDrill("delivery", { focus }) }, label3))))), /* @__PURE__ */ react_default.createElement("div", { className: "er-distribution-grid" }, /* @__PURE__ */ react_default.createElement(DistributionChart, { items: finish, tone: "info", label: "已完工时间偏差" }), /* @__PURE__ */ react_default.createElement(DistributionChart, { items: aging, tone: "warning", label: "到期未完工已过时长" })), /* @__PURE__ */ react_default.createElement("p", { className: "er-method" }, "按当前完工记录汇总每日累计完工数；到期未完工时长从计划完工时间起计算。"), /* @__PURE__ */ react_default.createElement(
       ResourceHours,
       {
         data,
-        loading,
         disabled,
         onSelect: onActualResource,
         view: resourceView,
@@ -31165,68 +30956,16 @@
       );
     return /* @__PURE__ */ react_default.createElement("details", { className: "er-chart-disclosure", open, onToggle: toggle2 }, /* @__PURE__ */ react_default.createElement("summary", null, title3), body);
   }
-  var ReviewCharts = Charts;
-  var ReviewCharts_default = ReviewCharts;
 
   // frontend/workbench/app/ReportDetail.jsx
-  var fields7 = [
-    ["actual_start", "实际开工"],
-    ["actual_end", "本次完工"],
-    ["completed_quantity", "本次完成数量"],
-    ["effective_processing_hours", "有效工时（小时）"],
-    ["remark", "备注"]
-  ];
-  var revisionColumns = [
-    { key: "label", title: "项目", min: "name" },
-    { key: "before", title: "更正前", min: "name" },
-    { key: "after", title: "更正后", min: "name" }
-  ];
-  function Evidence3({ record }) {
+  function Record({ record, disabled, onLocate }) {
     const history2 = record.correction_history;
     const { first, latest, correctionCount } = WorkbenchFormat_default.reportHistorySummary(history2);
     const hoursApplicable = record.processing_hours_applicable;
-    return /* @__PURE__ */ react_default.createElement("details", { className: "rw-limitations rw-record-evidence" }, /* @__PURE__ */ react_default.createElement("summary", null, record.record_kind_label, " · ", record.report_no, " · ", time3(record.event_time, "未知")), /* @__PURE__ */ react_default.createElement("p", null, "登记时间：", time3(first.recorded_at), "；报工来源：", WorkbenchTerms_default.report_sources[record.source], "；首次记录人：", text6(first.local_operator), "；首次经办人：", currentReportValue(first.declared_operator), correctionCount > 0 && "；最近修改时间：" + time3(latest.recorded_at) + "；最近记录人：" + text6(latest.local_operator) + "；最近经办人：" + currentReportValue(latest.declared_operator)), /* @__PURE__ */ react_default.createElement("h4", null, "逐次报工更正记录（补齐及更正 ", correctionCount, " 次）"), history2.map((revision, index) => {
-      const cover = WorkbenchFormat_default.reportTemporaryCoverTransition(history2, index, {
-        applicable: hoursApplicable
-      });
-      return /* @__PURE__ */ react_default.createElement("details", { key: revision.revision_ref }, /* @__PURE__ */ react_default.createElement("summary", null, WorkbenchTerms_default.report_actions[revision.action], " · ", time3(revision.recorded_at)), /* @__PURE__ */ react_default.createElement("p", null, "原因：", revision.reason || "无", "；记录人：", text6(revision.local_operator), "；经办人：", currentReportValue(revision.declared_operator)), /* @__PURE__ */ react_default.createElement(
-        Grid,
-        {
-          caption: "报工更正前后的值",
-          label: "报工更正前后的值",
-          rowKey: (row) => row.field,
-          columns: revisionColumns,
-          rows: [
-            ...fields7.map(([key3, label3]) => ({
-              field: key3,
-              label: label3,
-              before: revision.before === null ? "新增，无原值" : WorkbenchFormat_default.reportRevisionValue(key3, revision.before[key3], { hoursApplicable }),
-              after: WorkbenchFormat_default.reportRevisionValue(key3, revision.after[key3], { hoursApplicable })
-            })),
-            {
-              field: "temporary_cover",
-              label: "临时顶班",
-              before: cover.before,
-              after: cover.after
-            }
-          ]
-        }
-      ), /* @__PURE__ */ react_default.createElement(
-        WorkbenchReference,
-        {
-          entries: {
-            版本编号: revision.revision_ref,
-            结果编号: revision.receipt_ref,
-            原设备编号: revision.before && revision.before.actual_machine_ref,
-            新设备编号: revision.after.actual_machine_ref,
-            原人员编号: revision.before && revision.before.actual_operator_ref,
-            新人员编号: revision.after.actual_operator_ref
-          }
-        }
-      ));
-    }));
+    const range = WorkbenchFormat_default.rangeParts(record.actual_start, record.actual_end);
+    return /* @__PURE__ */ react_default.createElement("article", { className: "rw-record" }, /* @__PURE__ */ react_default.createElement("header", null, /* @__PURE__ */ react_default.createElement("strong", null, record.record_kind_label, " · ", record.report_no), /* @__PURE__ */ react_default.createElement(Button, { icon: "locate", "aria-label": "定位实际甘特 " + record.report_no, disabled, onClick: onLocate }, "定位")), /* @__PURE__ */ react_default.createElement("div", { title: range.title }, currentReportValue(record.actual_start, () => range.startText), " 至", " ", currentReportValue(record.actual_end, () => range.endText)), /* @__PURE__ */ react_default.createElement("div", null, "本次完成 ", currentReportValue(record.completed_quantity), " · 有效工时", " ", hoursApplicable === false ? "不适用" : currentReportValue(record.effective_processing_hours, hoursText)), /* @__PURE__ */ react_default.createElement("div", null, "设备：", record.machine_label), /* @__PURE__ */ react_default.createElement("div", null, "人员：", record.operator_label), /* @__PURE__ */ react_default.createElement("div", { className: "rw-record-remark" }, "备注：", /* @__PURE__ */ react_default.createElement(CellText, { value: currentReportValue(record.remark), label: "备注" })), /* @__PURE__ */ react_default.createElement("details", { className: "rw-limitations rw-record-evidence" }, /* @__PURE__ */ react_default.createElement("summary", null, "登记记录（补齐及更正 ", correctionCount, " 次）"), /* @__PURE__ */ react_default.createElement("p", null, "登记时间：", time3(first.recorded_at), "；报工来源：", WorkbenchTerms_default.report_sources[record.source], "；首次记录人：", text6(first.local_operator), "；首次经办人：", currentReportValue(first.declared_operator), correctionCount > 0 && "；最近修改时间：" + time3(latest.recorded_at) + "；最近记录人：" + text6(latest.local_operator) + "；最近经办人：" + currentReportValue(latest.declared_operator)), /* @__PURE__ */ react_default.createElement(ReportHistory, { history: history2, hoursApplicable })));
   }
-  function Detail4({ operationRef, input: input12, busy, onClose, onOpenOperation, view: view2, onView }) {
+  function ReportDetail({ operationRef, input: input12, busy, onClose, onOpenOperation, view: view2, onView }) {
     const { unlockSidebar } = WorkbenchPageContext_default.usePageLocate();
     const request = useQuery(
       (signal) => ReportAPI_default.detail(operationRef, input12, signal),
@@ -31236,7 +30975,7 @@
     const detail5 = request.shown && request.shown.data.detail;
     const { page, size } = view2;
     const row = detail5 && detail5.operation, disabled = busy || !request.result;
-    const actions3 = /* @__PURE__ */ react_default.createElement("div", { className: "rw-actions" }, /* @__PURE__ */ react_default.createElement(Button2, { icon: "arrow-right", disabled, onClick: () => onOpenOperation(operationRef, row, "field") }, "查看现场记录"), /* @__PURE__ */ react_default.createElement(Button2, { icon: "chart-gantt", disabled, onClick: () => onOpenOperation(operationRef, row, "fieldgantt") }, "查看现场实际甘特"));
+    const actions3 = /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { icon: "arrow-right", disabled, onClick: () => onOpenOperation(operationRef, row, "field") }, "查看现场记录"), /* @__PURE__ */ react_default.createElement(Button, { icon: "chart-gantt", disabled, onClick: () => onOpenOperation(operationRef, row, "fieldgantt") }, "查看现场实际甘特"));
     const pages = detail5 ? Math.max(1, Math.ceil(detail5.records.length / size)) : 1, currentPage = Math.min(page, pages);
     react_default.useEffect(() => {
       if (detail5 && currentPage !== page) onView({ page: currentPage, size });
@@ -31257,16 +30996,15 @@
       },
       /* @__PURE__ */ react_default.createElement(ErrorBox, { error: request.error }),
       request.loading && /* @__PURE__ */ react_default.createElement(EmptyState, { kind: "loading", title: "正在读取工序记录" }),
-      row && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("dl", { className: "rw-detail-facts" }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "整道完成"), /* @__PURE__ */ react_default.createElement("dd", null, row.execution_label)), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "已确认完工时间"), /* @__PURE__ */ react_default.createElement("dd", null, time3(row.confirmed_finish))), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "已知累计数量"), /* @__PURE__ */ react_default.createElement("dd", null, text6(row.known_completed_quantity), "；数量未知 ", row.unknown_record_count, " 条")), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "有效工时"), /* @__PURE__ */ react_default.createElement("dd", null, row.processing_hours_applicable === false ? "不适用" : row.unknown_hour_events > 0 ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, hoursText(row.effective_processing_hours), "（已知小计", " ", hoursText(row.known_effective_processing_hours), "，待补 ", row.unknown_hour_events, " 条）") : hoursText(row.effective_processing_hours)))), /* @__PURE__ */ react_default.createElement("p", null, "逐次报工 ", row.production_report_count, " 条。剩余数量：", text6(row.remaining_quantity), "。", row.operation_hours_context && " 当前仅展示所选实际资源报工（整道共 " + row.operation_hours_context.report_count + " 条，整道工时 " + (row.operation_hours_context.unknown_hour_events > 0 ? "已知小计 " + hoursText(row.operation_hours_context.known_effective_processing_hours) + "，待补 " + row.operation_hours_context.unknown_hour_events + " 条" : hoursText(row.operation_hours_context.effective_processing_hours)) + "）。"), row.data_gaps.length > 0 && /* @__PURE__ */ react_default.createElement("p", null, row.data_gaps.join(" ")), /* @__PURE__ */ react_default.createElement(
-        Table3,
+      row && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("dl", { className: "rw-detail-facts" }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "整道完成"), /* @__PURE__ */ react_default.createElement("dd", null, row.execution_label)), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "已确认完工时间"), /* @__PURE__ */ react_default.createElement("dd", null, time3(row.confirmed_finish))), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "已知累计数量"), /* @__PURE__ */ react_default.createElement("dd", null, text6(row.known_completed_quantity), "；数量未知 ", row.unknown_record_count, " 条")), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "有效工时"), /* @__PURE__ */ react_default.createElement("dd", null, row.processing_hours_applicable === false ? "不适用" : row.unknown_hour_events > 0 ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, hoursText(row.effective_processing_hours), "（已知小计", " ", hoursText(row.known_effective_processing_hours), "，待补 ", row.unknown_hour_events, " 条）") : hoursText(row.effective_processing_hours)))), /* @__PURE__ */ react_default.createElement("p", null, "逐次报工 ", row.production_report_count, " 条。剩余数量：", text6(row.remaining_quantity), "。", row.operation_hours_context && " 当前仅展示所选实际资源报工（整道共 " + row.operation_hours_context.report_count + " 条，整道工时 " + (row.operation_hours_context.unknown_hour_events > 0 ? "已知小计 " + hoursText(row.operation_hours_context.known_effective_processing_hours) + "，待补 " + row.operation_hours_context.unknown_hour_events + " 条" : hoursText(row.operation_hours_context.effective_processing_hours)) + "）。"), row.data_gaps.length > 0 && /* @__PURE__ */ react_default.createElement("p", null, row.data_gaps.join(" ")), !records.length && /* @__PURE__ */ react_default.createElement(EmptyState, { title: "这道工序暂无报工记录" }), records.map((record) => /* @__PURE__ */ react_default.createElement(
+        Record,
         {
-          data: { topic: "records", rows: records },
-          title: "逐次报工记录",
-          busy: disabled,
-          empty: { title: "这道工序暂无报工记录", hint: "" },
-          onLocate: (record) => onOpenOperation(operationRef, row, "fieldgantt", record.report_ref)
+          key: record.report_ref,
+          record,
+          disabled,
+          onLocate: () => onOpenOperation(operationRef, row, "fieldgantt", record.report_ref)
         }
-      ), records.map((record) => /* @__PURE__ */ react_default.createElement(Evidence3, { key: record.record_kind + ":" + record.projection_index, record })), /* @__PURE__ */ react_default.createElement("div", { className: "rw-detail-pager" }, /* @__PURE__ */ react_default.createElement(
+      )), detail5.records.length > 10 && /* @__PURE__ */ react_default.createElement("div", { className: "rw-detail-pager" }, /* @__PURE__ */ react_default.createElement(
         Page2,
         {
           page: { number: currentPage, size, total: detail5.records.length, pages },
@@ -31279,8 +31017,6 @@
       )))
     );
   }
-  var ReportDetail = Detail4;
-  var ReportDetail_default = ReportDetail;
 
   // frontend/workbench/app/ReportCatalog.jsx
   var options = [
@@ -31321,7 +31057,8 @@
       setDraft({});
       setTable({ anchor: snapshot, page: 1, size: 10 });
     }
-    function submitFilter() {
+    function submitFilter(event) {
+      event.preventDefault();
       setFilter({ ...draft6 });
       setTable({ ...view2, page: 1, snapshot_ref: void 0 });
     }
@@ -31345,7 +31082,7 @@
       title: "当前范围没有结果",
       hint: review ? "当前正式计划里没有符合范围的工序。" : "调整统计日期或搜索条件后重新查询。"
     };
-    return /* @__PURE__ */ react_default.createElement("section", { "aria-label": "其他报表列表" }, /* @__PURE__ */ react_default.createElement("div", { className: "rw-table-heading" }, /* @__PURE__ */ react_default.createElement("div", { className: "rw-filters rw-filters-start" }, /* @__PURE__ */ react_default.createElement("label", null, "报表", /* @__PURE__ */ react_default.createElement(
+    return /* @__PURE__ */ react_default.createElement("section", { "aria-label": "其他报表列表" }, /* @__PURE__ */ react_default.createElement("div", { className: "rw-table-heading" }, /* @__PURE__ */ react_default.createElement("form", { className: "rw-filters rw-filters-start", onSubmit: submitFilter }, /* @__PURE__ */ react_default.createElement("label", null, "报表", /* @__PURE__ */ react_default.createElement(
       "select",
       {
         "aria-label": "其他报表",
@@ -31370,18 +31107,15 @@
         value: draft6.window_date_to || "",
         onChange: (event) => setDraft((old) => ({ ...old, window_date_to: event.target.value }))
       }
-    )), /* @__PURE__ */ react_default.createElement(Button2, { icon: "search", "aria-label": "读取报表范围", disabled: queryLocked, onClick: submitFilter })), !review && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("label", null, "搜索", /* @__PURE__ */ react_default.createElement(
+    ))), !review && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("label", null, "搜索", /* @__PURE__ */ react_default.createElement(
       "input",
       {
         type: "search",
         "aria-label": "搜索报表",
         value: draft6.query || "",
-        onChange: (event) => setDraft((old) => ({ ...old, query: event.target.value })),
-        onKeyDown: (event) => {
-          if (event.key === "Enter" && !queryLocked) submitFilter();
-        }
+        onChange: (event) => setDraft((old) => ({ ...old, query: event.target.value }))
       }
-    )), /* @__PURE__ */ react_default.createElement(Button2, { icon: "search", "aria-label": "搜索报表结果", disabled: queryLocked, onClick: submitFilter }), /* @__PURE__ */ react_default.createElement("label", null, "排序", /* @__PURE__ */ react_default.createElement(
+    )), /* @__PURE__ */ react_default.createElement(Button, { icon: "search", type: "submit", disabled: queryLocked }, "查询"), /* @__PURE__ */ react_default.createElement("label", null, "排序", /* @__PURE__ */ react_default.createElement(
       "select",
       {
         "aria-label": "报表排序列",
@@ -31400,17 +31134,8 @@
       },
       /* @__PURE__ */ react_default.createElement("option", { value: "asc" }, "升序"),
       /* @__PURE__ */ react_default.createElement("option", { value: "desc" }, "降序")
-    ))), !review && /* @__PURE__ */ react_default.createElement(
-      Button2,
-      {
-        icon: "refresh-cw",
-        "aria-label": "刷新其他报表",
-        busy: request.loading,
-        disabled: queryLocked,
-        onClick: reload
-      }
-    ), /* @__PURE__ */ react_default.createElement(
-      Button2,
+    ))), !review && /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", "aria-label": "刷新其他报表", disabled: queryLocked, onClick: reload }), /* @__PURE__ */ react_default.createElement(
+      Button,
       {
         transfer: "export",
         busy: exported.busy,
@@ -31419,7 +31144,7 @@
         onClick: download7
       },
       "导出 XLSX"
-    ))), /* @__PURE__ */ react_default.createElement(ErrorBox, { error: request.error || exported.error }), !review && (request.error || exported.error) && /* @__PURE__ */ react_default.createElement(Button2, { icon: "refresh-cw", disabled: queryLocked, onClick: reload }, "刷新报表"), exported.notice && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, exported.notice), request.loading && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, "正在读取报表…"), shown && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("p", null, shown.data.data_gaps.join(" "), shown.data.scope.window_date_from ? " 统计范围：" + shown.data.scope.window_date_from + " 至 " + shown.data.scope.window_date_to : ""), /* @__PURE__ */ react_default.createElement(Table3, { data: shown.data, title: "当前筛选范围的" + optionLabels[kind2], busy: actionLocked, empty: empty3 }), kind2 === "overdue" && (() => {
+    ))), /* @__PURE__ */ react_default.createElement(ErrorBox, { error: request.error || exported.error }), !review && (request.error || exported.error) && /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", disabled: queryLocked, onClick: reload }, "刷新报表"), exported.notice && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, exported.notice), request.loading && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, "正在读取报表…"), shown && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("p", null, shown.data.data_gaps.join(" "), shown.data.scope.window_date_from ? " 统计范围：" + shown.data.scope.window_date_from + " 至 " + shown.data.scope.window_date_to : ""), /* @__PURE__ */ react_default.createElement(Table3, { data: shown.data, title: "当前筛选范围的" + optionLabels[kind2], busy: actionLocked, empty: empty3 }), kind2 === "overdue" && (() => {
       const diagnosed = shown.data.rows.filter((row) => row.delay_diagnosis);
       if (!diagnosed.length) return null;
       return /* @__PURE__ */ react_default.createElement("details", { className: "wb-delay-diag-catalog" }, /* @__PURE__ */ react_default.createElement("summary", null, DELAY_DIAGNOSIS_SECTION_LABELS.title + "明细（本页 " + diagnosed.length + " 批）"), /* @__PURE__ */ react_default.createElement("div", { className: "wb-delay-diag-catalog-list" }, diagnosed.map((row) => /* @__PURE__ */ react_default.createElement("div", { key: row.batch_ref, className: "wb-delay-diag-catalog-item" }, /* @__PURE__ */ react_default.createElement("h4", null, row.batch_label, row.part_name ? " · " + row.part_name : ""), /* @__PURE__ */ react_default.createElement(
@@ -31430,14 +31155,7 @@
           onNavigateTarget: onNavigate
         }
       )))));
-    })()), /* @__PURE__ */ react_default.createElement(
-      Page2,
-      {
-        page: shown ? shown.data.page : { number: view2.page, size: view2.size },
-        onChange: turn,
-        busy: actionLocked
-      }
-    ));
+    })()), shown && /* @__PURE__ */ react_default.createElement(Page2, { page: shown.data.page, onChange: turn, busy: actionLocked }));
   }
   var ReportCatalog_default = Catalog;
 
@@ -31662,6 +31380,20 @@
         target5.locate_board ? { locateBoard: true } : void 0
       );
     }
+    const charts = view2 && /* @__PURE__ */ react_default.createElement(
+      ReviewCharts,
+      {
+        data: view2,
+        expanded: review,
+        disabled: locked,
+        open: chartsOpen,
+        onChange: toggleCharts,
+        resourceView,
+        onResourceView: changeResourceView,
+        onDrill: drill,
+        onActualResource: drillActualResource
+      }
+    );
     return /* @__PURE__ */ react_default.createElement(
       "section",
       {
@@ -31670,7 +31402,7 @@
         "data-source": "production",
         "data-ready": !!data
       },
-      /* @__PURE__ */ react_default.createElement("header", { className: "rw-header" }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("h2", { className: "wb-page-title" }, title6), /* @__PURE__ */ react_default.createElement("p", { className: "wb-page-context" }, view2 ? (Number.isSafeInteger(view2.plan.version) ? "正式计划第 " + view2.plan.version + " 版" : view2.plan.display_name) + " · 当前正式计划与报工记录" : "当前正式计划", shown && /* @__PURE__ */ react_default.createElement("span", { className: "rw-asof" }, WorkbenchTerms_default.data_as_of(WorkbenchFormat_default.dateTime(shown.meta.as_of))))), /* @__PURE__ */ react_default.createElement("div", { className: "rw-actions" }, initialContext.return_to && initialContext.return_to.view === "calib" && /* @__PURE__ */ react_default.createElement(Button2, { icon: "arrow-left", onClick: () => go("calib") }, "返回工时校准"), initialContext.return_to && ["reports", "review"].includes(initialContext.return_to.view) && /* @__PURE__ */ react_default.createElement(Button2, { icon: "arrow-left", onClick: () => go(initialContext.return_to.view) }, "返回来源"), /* @__PURE__ */ react_default.createElement(Button2, { icon: "refresh-cw", "aria-label": "刷新报表", busy: request.loading, onClick: reload }))),
+      /* @__PURE__ */ react_default.createElement("header", { className: "rw-header" }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("h2", { className: "wb-page-title" }, title6), /* @__PURE__ */ react_default.createElement("p", { className: "wb-page-context" }, view2 ? (Number.isSafeInteger(view2.plan.version) ? "正式计划第 " + view2.plan.version + " 版" : view2.plan.display_name) + " · 当前正式计划与报工记录" : "当前正式计划", shown && /* @__PURE__ */ react_default.createElement("span", { className: "rw-asof" }, WorkbenchTerms_default.data_as_of(WorkbenchFormat_default.dateTime(shown.meta.as_of))))), /* @__PURE__ */ react_default.createElement("div", { className: "rw-actions" }, initialContext.return_to && initialContext.return_to.view === "calib" && /* @__PURE__ */ react_default.createElement(Button, { icon: "arrow-left", onClick: () => go("calib") }, "返回工时校准"), initialContext.return_to && ["reports", "review"].includes(initialContext.return_to.view) && /* @__PURE__ */ react_default.createElement(Button, { icon: "arrow-left", onClick: () => go(initialContext.return_to.view) }, "返回来源"), request.loading && view2 && /* @__PURE__ */ react_default.createElement("span", { role: "status" }, "正在读取当前范围…"), /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", "aria-label": "刷新报表", disabled: request.loading, onClick: reload }))),
       /* @__PURE__ */ react_default.createElement("div", { className: "rw-query wb-surface" }, /* @__PURE__ */ react_default.createElement("div", { className: "wb-view-tabs", role: "tablist", "aria-label": "统计分析视图" }, [
         ["reports", "报表中心"],
         ["review", "执行复盘"]
@@ -31703,27 +31435,14 @@
         },
         label3
       ))), /* @__PURE__ */ react_default.createElement(Scope, { value: scope13, onChange: changeScope, choices: lastChoices, busy: request.loading })),
-      /* @__PURE__ */ react_default.createElement("div", { id: "analytics-view-panel", role: "tabpanel", "aria-labelledby": "analytics-view-" + mode }, review && /* @__PURE__ */ react_default.createElement(
-        ReviewCharts_default,
-        {
-          data: view2,
-          loading: request.loading && !view2,
-          disabled: locked,
-          expanded: true,
-          resourceView,
-          onResourceView: changeResourceView,
-          onDrill: drill,
-          onActualResource: drillActualResource
-        }
-      ), /* @__PURE__ */ react_default.createElement("div", { className: "rw-results wb-surface" }, !review && /* @__PURE__ */ react_default.createElement(Tabs2, { topic: state.topic, onChange: changeTopic, disabled: locked }), /* @__PURE__ */ react_default.createElement(ErrorBox, { error: request.error || exported.error }), (request.error || exportStale) && /* @__PURE__ */ react_default.createElement(Button2, { icon: "refresh-cw", onClick: reload }, "刷新报表数据"), exported.notice && /* @__PURE__ */ react_default.createElement("p", { className: "rw-notice", role: "status" }, exported.notice), request.loading && !shown && /* @__PURE__ */ react_default.createElement(EmptyState, { kind: "loading", title: "正在读取当前范围" }), /* @__PURE__ */ react_default.createElement(
+      /* @__PURE__ */ react_default.createElement("div", { id: "analytics-view-panel", role: "tabpanel", "aria-labelledby": "analytics-view-" + mode }, review && charts, /* @__PURE__ */ react_default.createElement("div", { className: "rw-results wb-surface" }, !review && /* @__PURE__ */ react_default.createElement(Tabs2, { topic: state.topic, onChange: changeTopic, disabled: locked }), /* @__PURE__ */ react_default.createElement(ErrorBox, { error: request.error || exported.error }), (request.error || exportStale) && /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", onClick: reload }, "刷新报表数据"), exported.notice && /* @__PURE__ */ react_default.createElement("p", { className: "rw-notice", role: "status" }, exported.notice), request.loading && !shown && /* @__PURE__ */ react_default.createElement(EmptyState, { kind: "loading", title: "正在读取当前范围" }), /* @__PURE__ */ react_default.createElement(
         "div",
         {
           id: "report-topic-panel",
           role: review ? void 0 : "tabpanel",
           "aria-labelledby": review ? void 0 : "report-tab-" + state.topic
         },
-        view2 && /* @__PURE__ */ react_default.createElement("div", { className: "rw-summary" }, /* @__PURE__ */ react_default.createElement(Metrics2, { summary: view2.summary, topic: view2.topic }), /* @__PURE__ */ react_default.createElement(NoFeedback, { summary: view2.summary })),
-        /* @__PURE__ */ react_default.createElement("div", { className: "rw-table-heading wb-surface-row wb-surface-divider" }, /* @__PURE__ */ react_default.createElement("div", { className: "rw-table-title" }, /* @__PURE__ */ react_default.createElement("h3", null, state.topic === "records" ? "逐次报工记录" : ["machines", "people"].includes(state.topic) ? "实际资源记录" : "范围内工序"), view2 && /* @__PURE__ */ react_default.createElement("span", null, view2.page.total, " 项")), /* @__PURE__ */ react_default.createElement("div", { className: "rw-filters" }, /* @__PURE__ */ react_default.createElement(Sort, { topic: state.topic, state, onChange: changePage, disabled: locked }), !review ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("label", null, "格式", /* @__PURE__ */ react_default.createElement(
+        view2 && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "rw-summary" }, /* @__PURE__ */ react_default.createElement(Metrics2, { summary: view2.summary, topic: view2.topic }), /* @__PURE__ */ react_default.createElement(NoFeedback, { summary: view2.summary })), /* @__PURE__ */ react_default.createElement("div", { className: "rw-table-heading wb-surface-row wb-surface-divider" }, /* @__PURE__ */ react_default.createElement("div", { className: "rw-table-title" }, /* @__PURE__ */ react_default.createElement("h3", null, state.topic === "records" ? "逐次报工记录" : ["machines", "people"].includes(state.topic) ? "实际资源记录" : "范围内工序"), /* @__PURE__ */ react_default.createElement("span", null, view2.page.total, " 项")), /* @__PURE__ */ react_default.createElement("div", { className: "rw-filters" }, /* @__PURE__ */ react_default.createElement(Sort, { topic: state.topic, state, onChange: changePage, disabled: locked }), !review && /* @__PURE__ */ react_default.createElement("label", null, "格式", /* @__PURE__ */ react_default.createElement(
           "select",
           {
             "aria-label": "导出格式",
@@ -31736,29 +31455,17 @@
           /* @__PURE__ */ react_default.createElement("option", { value: "csv" }, "CSV"),
           /* @__PURE__ */ react_default.createElement("option", { value: "xlsx" }, "XLSX")
         )), /* @__PURE__ */ react_default.createElement(
-          Button2,
+          Button,
           {
             transfer: "export",
             busy: exported.busy,
             disabled: locked || exportStale,
-            reasonDisplay: "inline",
+            reasonDisplay: "tooltip",
             reason: exportStale ? "当前报表数据已更新，请先刷新报表数据后再导出。" : data && !data.page.total ? "当前范围没有可导出的结果。" : "",
-            onClick: () => download7(format)
+            onClick: () => download7(review ? "xlsx" : format)
           },
-          "导出范围"
-        )) : /* @__PURE__ */ react_default.createElement(
-          Button2,
-          {
-            transfer: "export",
-            busy: exported.busy,
-            disabled: locked || exportStale,
-            reasonDisplay: "inline",
-            reason: exportStale ? "当前报表数据已更新，请先刷新报表数据后再导出。" : data && !data.page.total ? "当前范围没有可导出的结果。" : "",
-            onClick: () => download7("xlsx")
-          },
-          "导出 XLSX"
-        ))),
-        /* @__PURE__ */ react_default.createElement("div", { className: "rw-result-content" + (selected && shown ? " wb-detail-layout" : "") }, /* @__PURE__ */ react_default.createElement("div", { className: "rw-list-pane" }, view2 && /* @__PURE__ */ react_default.createElement(
+          review ? "导出 XLSX" : "导出范围"
+        ))), /* @__PURE__ */ react_default.createElement("div", { className: "rw-result-content" + (selected ? " wb-detail-layout" : "") }, /* @__PURE__ */ react_default.createElement("div", { className: "rw-list-pane" }, /* @__PURE__ */ react_default.createElement(
           Table3,
           {
             data: view2,
@@ -31768,15 +31475,8 @@
             busy: locked,
             primary: true
           }
-        ), /* @__PURE__ */ react_default.createElement(
-          Page2,
-          {
-            page: view2 ? view2.page : { number: state.page, size: state.size },
-            onChange: changePage,
-            busy: locked
-          }
-        )), selected && shown && /* @__PURE__ */ react_default.createElement(
-          ReportDetail_default,
+        ), /* @__PURE__ */ react_default.createElement(Page2, { page: view2.page, onChange: changePage, busy: locked })), selected && /* @__PURE__ */ react_default.createElement(
+          ReportDetail,
           {
             operationRef: selected,
             input: {
@@ -31790,21 +31490,8 @@
             onView: setDetailView,
             onOpenOperation: navigateOperation
           }
-        ))
-      )), !review && /* @__PURE__ */ react_default.createElement(
-        ReviewCharts_default,
-        {
-          data: view2,
-          loading: request.loading && !view2,
-          disabled: locked,
-          open: chartsOpen,
-          onChange: toggleCharts,
-          resourceView,
-          onResourceView: changeResourceView,
-          onDrill: drill,
-          onActualResource: drillActualResource
-        }
-      ), /* @__PURE__ */ react_default.createElement("div", { className: "rw-support" }, /* @__PURE__ */ react_default.createElement("details", { className: "rw-limitations" }, /* @__PURE__ */ react_default.createElement("summary", null, "统计说明与待补资料"), view2 ? /* @__PURE__ */ react_default.createElement("ul", null, view2.data_gaps.map((text7) => /* @__PURE__ */ react_default.createElement("li", { key: text7 }, text7))) : /* @__PURE__ */ react_default.createElement("p", { className: "rw-muted" }, request.loading ? "正在读取统计说明与待补资料。" : "报表读取失败，统计说明与待补资料暂无法显示。")), /* @__PURE__ */ react_default.createElement("details", { className: "rw-catalog", open: catalog5, onToggle: toggleCatalog }, /* @__PURE__ */ react_default.createElement("summary", null, "其他报表"), catalog5 && (catalogBasis ? /* @__PURE__ */ react_default.createElement(
+        )))
+      )), !review && charts, /* @__PURE__ */ react_default.createElement("div", { className: "rw-support" }, /* @__PURE__ */ react_default.createElement("details", { className: "rw-limitations" }, /* @__PURE__ */ react_default.createElement("summary", null, "统计说明与待补资料"), view2 ? /* @__PURE__ */ react_default.createElement("ul", null, view2.data_gaps.map((text7) => /* @__PURE__ */ react_default.createElement("li", { key: text7 }, text7))) : /* @__PURE__ */ react_default.createElement("p", { className: "rw-muted" }, request.loading ? "正在读取统计说明与待补资料。" : "报表读取失败，统计说明与待补资料暂无法显示。")), /* @__PURE__ */ react_default.createElement("details", { className: "rw-catalog", open: catalog5, onToggle: toggleCatalog }, /* @__PURE__ */ react_default.createElement("summary", null, "其他报表"), catalog5 && (catalogBasis ? /* @__PURE__ */ react_default.createElement(
         ReportCatalog_default,
         {
           scope: ReportAPI_default.requestScope(catalogBasis.data.scope),
@@ -32214,7 +31901,7 @@
   var levels = Object.entries(WorkbenchTerms_default.skill_levels);
   var primaries = Object.entries(WorkbenchTerms_default.primary_machine);
   var display5 = (key3, value6) => (key3 === "skill_level" ? levels : primaries).find(([item]) => item === value6)[1];
-  var fields8 = (rows2) => rows2.map(({ machine_ref, skill_level, is_primary }) => ({ machine_ref, skill_level, is_primary }));
+  var fields6 = (rows2) => rows2.map(({ machine_ref, skill_level, is_primary }) => ({ machine_ref, skill_level, is_primary }));
   var permissionDraft = (rows2) => ({ rows: rows2, selected: new Set(rows2.map((row) => row.machine_ref)) });
   function samePermissionRows(a, b) {
     if (a.length !== b.length) return false;
@@ -32418,7 +32105,7 @@
           setError(null);
           return api3.machinePermissionsPreview(
             current2.ref,
-            { machine_permissions: fields8(rows2), write_token: token },
+            { machine_permissions: fields6(rows2), write_token: token },
             signal
           );
         },
@@ -32454,27 +32141,17 @@
         onClose: close,
         guardOwner: owner2,
         locked: command6.busy || busy || settlement.loading,
-        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { onClick: close, disabled: command6.busy || busy || settlement.loading }, done || lifecycle.inactive ? "关闭" : "取消"), !done && /* @__PURE__ */ react_default.createElement(CommandAction, { pending: command6.unconfirmed, busy: command6.busy, locked: disabled, onReplay: replay }, preview8 && !lifecycle.inactive ? /* @__PURE__ */ react_default.createElement(
+        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { onClick: close, disabled: command6.busy || busy || settlement.loading }, done || lifecycle.inactive ? "关闭" : "取消"), !done && /* @__PURE__ */ react_default.createElement(CommandAction, { pending: command6.unconfirmed, busy: command6.busy, locked: disabled, onReplay: replay }, /* @__PURE__ */ react_default.createElement(
           Button,
           {
-            icon: "check",
+            icon: preview8 ? "save" : "list-checks",
             className: "btn primary",
-            reason: reason3,
-            busy: disabled,
-            onClick: confirmPermissions
+            reason: busy ? void 0 : reason3,
+            busy: preview8 ? command6.busy : previewSession.loading,
+            disabled: disabled || lifecycle.inactive,
+            onClick: preview8 ? confirmPermissions : inspect
           },
-          "确认保存设备关联"
-        ) : /* @__PURE__ */ react_default.createElement(
-          Button,
-          {
-            icon: "check",
-            className: "btn primary",
-            reason: reason3,
-            busy: disabled,
-            disabled: lifecycle.inactive,
-            onClick: inspect
-          },
-          "预检变更"
+          preview8 ? "确认保存设备关联" : "预检变更"
         )))
       },
       /* @__PURE__ */ react_default.createElement("div", { className: "modal-b scroll wb-machine-permissions", ref: bodyRef }, /* @__PURE__ */ react_default.createElement("p", null, "可操作设备决定这个人能分配到哪些设备。下面按工种列出全部设备，勾选就是可以操作，一台设备能做几个工种就在几个组里出现。工种技能在人员资料中单独维护；标成主操的设备会优先安排这个人，一个人可以有多台主操设备。"), !done && /* @__PURE__ */ react_default.createElement("div", { className: "toolbar" }, /* @__PURE__ */ react_default.createElement("label", { className: "search" }, /* @__PURE__ */ react_default.createElement("span", { className: "ic" }, /* @__PURE__ */ react_default.createElement(WorkbenchIcon, { name: "search" })), /* @__PURE__ */ react_default.createElement(
@@ -32515,7 +32192,7 @@
           disabled: editLocked,
           onChange: (value6) => edit(row.machine_ref, "is_primary", value6)
         }
-      )), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(Button, { disabled: editLocked, onClick: () => toggle2([row], false) }, "解除关联")))))), !rows2.length && /* @__PURE__ */ react_default.createElement("p", { className: "muted" }, "尚未设置可操作设备。")), preview8 && !done && /* @__PURE__ */ react_default.createElement("section", { className: "wb-permission-preview", "aria-label": "设备关联变更预检" }, /* @__PURE__ */ react_default.createElement("h3", null, "本次变更"), changed.length ? /* @__PURE__ */ react_default.createElement("ul", null, changed.map((row) => /* @__PURE__ */ react_default.createElement("li", { key: row.entity_ref }, /* @__PURE__ */ react_default.createElement("strong", null, { new: "新增关联", delete: "解除关联", update: "修改关联" }[row.result]), "：", row.business_code, " · ", row.label, row.result === "update" && Object.entries(row.changes).map(([key3, pair]) => /* @__PURE__ */ react_default.createElement("span", { key: key3 }, "；", key3 === "skill_level" ? "技能等级" : "主操设备", "：", display5(key3, pair.before), " →", " ", display5(key3, pair.after)))))) : /* @__PURE__ */ react_default.createElement("p", null, "设备关联没有变化。"), /* @__PURE__ */ react_default.createElement("p", { className: "muted" }, "保存后，新的资源分配按这份设备关联判断；已保存的计划和报工记录保留。")), /* @__PURE__ */ react_default.createElement(ErrorBox, { ref: previewErrorRef, error: shownError }), /* @__PURE__ */ react_default.createElement("div", { ref: commandFeedbackRef }, /* @__PURE__ */ react_default.createElement(Feedback5, { command: command6, settlement })), !done && (basis.loadFailed || shownError || command6.error || stale2) && /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", disabled: disabled || lifecycle.retired, onClick: reload }, WorkbenchTerms_default.refresh_latest), review && !done && !lifecycle.retired && /* @__PURE__ */ react_default.createElement("div", { role: "status" }, /* @__PURE__ */ react_default.createElement("p", null, "已读到最新设备关联（共 ", review.relationships.machine_permissions.length, " ", "台），采用后会合并你的修改，并保留其他页面已解除的授权。"), /* @__PURE__ */ react_default.createElement(Button, { icon: "check", disabled: disabled || lifecycle.inactive, onClick: acceptReview }, "采用最新资料并保留编辑")), done && /* @__PURE__ */ react_default.createElement(SavedResult, { settlement, subject: "人员资料" }))
+      )), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(Button, { disabled: editLocked, onClick: () => toggle2([row], false) }, "解除关联")))))), !rows2.length && /* @__PURE__ */ react_default.createElement("p", { className: "muted" }, "尚未设置可操作设备。")), preview8 && !done && /* @__PURE__ */ react_default.createElement("section", { className: "wb-permission-preview", "aria-label": "设备关联变更预检" }, /* @__PURE__ */ react_default.createElement("h3", null, "本次变更"), changed.length ? /* @__PURE__ */ react_default.createElement("ul", null, changed.map((row) => /* @__PURE__ */ react_default.createElement("li", { key: row.entity_ref }, /* @__PURE__ */ react_default.createElement("strong", null, { new: "新增关联", delete: "解除关联", update: "修改关联" }[row.result]), "：", row.business_code, " · ", row.label, row.result === "update" && Object.entries(row.changes).map(([key3, pair]) => /* @__PURE__ */ react_default.createElement("span", { key: key3 }, "；", key3 === "skill_level" ? "技能等级" : "主操设备", "：", display5(key3, pair.before), " →", " ", display5(key3, pair.after)))))) : /* @__PURE__ */ react_default.createElement("p", null, "设备关联没有变化。"), /* @__PURE__ */ react_default.createElement("p", { className: "muted" }, "保存后，新的资源分配按这份设备关联判断；已保存的计划和报工记录保留。")), /* @__PURE__ */ react_default.createElement(ErrorBox, { ref: previewErrorRef, error: shownError }), /* @__PURE__ */ react_default.createElement("div", { ref: commandFeedbackRef }, /* @__PURE__ */ react_default.createElement(Feedback5, { command: command6, settlement })), !done && (basis.loadFailed || shownError || command6.error || stale2) && /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", busy: reread.loading, disabled: disabled || lifecycle.retired, onClick: reload }, WorkbenchTerms_default.refresh_latest), review && !done && !lifecycle.retired && /* @__PURE__ */ react_default.createElement("div", { role: "status" }, /* @__PURE__ */ react_default.createElement("p", null, "已读到最新设备关联（共 ", review.relationships.machine_permissions.length, " ", "台），采用后会合并你的修改，并保留其他页面已解除的授权。"), /* @__PURE__ */ react_default.createElement(Button, { icon: "check", disabled: disabled || lifecycle.inactive, onClick: acceptReview }, "采用最新资料并保留编辑")), done && /* @__PURE__ */ react_default.createElement(SavedResult, { settlement, subject: "人员资料" }))
     ));
   }
   var authorizedRefs = (operators) => new Set(operators.filter((row) => row.authorization !== null).map((row) => row.operator_ref));
@@ -32743,27 +32420,17 @@
         onClose: close,
         guardOwner: owner2,
         locked: command6.busy || busy || settlement.loading,
-        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { onClick: close, disabled: command6.busy || busy || settlement.loading }, done || lifecycle.inactive ? "关闭" : "取消"), !done && /* @__PURE__ */ react_default.createElement(CommandAction, { pending: command6.unconfirmed, busy: command6.busy, locked: disabled, onReplay: replay }, preview8 && !lifecycle.inactive ? /* @__PURE__ */ react_default.createElement(
+        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { onClick: close, disabled: command6.busy || busy || settlement.loading }, done || lifecycle.inactive ? "关闭" : "取消"), !done && /* @__PURE__ */ react_default.createElement(CommandAction, { pending: command6.unconfirmed, busy: command6.busy, locked: disabled, onReplay: replay }, /* @__PURE__ */ react_default.createElement(
           Button,
           {
-            icon: "check",
+            icon: preview8 ? "save" : "list-checks",
             className: "btn primary",
-            reason: reason3,
-            busy: disabled,
-            onClick: confirmPermissions
+            reason: busy ? void 0 : reason3,
+            busy: preview8 ? command6.busy : previewSession.loading,
+            disabled: disabled || lifecycle.inactive,
+            onClick: preview8 ? confirmPermissions : inspect
           },
-          "确认保存人员关联"
-        ) : /* @__PURE__ */ react_default.createElement(
-          Button,
-          {
-            icon: "check",
-            className: "btn primary",
-            reason: reason3,
-            busy: disabled,
-            disabled: lifecycle.inactive,
-            onClick: inspect
-          },
-          "预检变更"
+          preview8 ? "确认保存人员关联" : "预检变更"
         )))
       },
       /* @__PURE__ */ react_default.createElement("div", { className: "modal-b scroll wb-machine-permissions", ref: bodyRef }, /* @__PURE__ */ react_default.createElement("p", null, "勾选可操作这台设备的人员。已有授权人员（含请假、停用或技能不匹配）保留原有技能等级与主操标记；新勾选的人员按普通、非主操新增；取消勾选即解除授权。"), !done && /* @__PURE__ */ react_default.createElement("div", { className: "toolbar" }, /* @__PURE__ */ react_default.createElement("label", { className: "search" }, /* @__PURE__ */ react_default.createElement("span", { className: "ic" }, /* @__PURE__ */ react_default.createElement(WorkbenchIcon, { name: "search" })), /* @__PURE__ */ react_default.createElement(
@@ -32796,7 +32463,7 @@
           disabled: editLocked,
           onToggle: toggle2
         }
-      ), !operators.length && /* @__PURE__ */ react_default.createElement("p", { className: "muted" }, "当前没有已授权人员，也没有符合本设备工种的在岗候选人员。"), operators.length > 0 && !anyShown && /* @__PURE__ */ react_default.createElement("p", { className: "muted" }, "没有符合筛选条件的人员。")), preview8 && !done && /* @__PURE__ */ react_default.createElement("section", { className: "wb-permission-preview", "aria-label": "人员关联变更预检" }, /* @__PURE__ */ react_default.createElement("h3", null, "本次变更"), changed.length ? /* @__PURE__ */ react_default.createElement("ul", null, changed.map((row) => /* @__PURE__ */ react_default.createElement("li", { key: row.entity_ref }, /* @__PURE__ */ react_default.createElement("strong", null, { new: "新增关联", delete: "解除关联" }[row.result]), "：", row.business_code, " ·", " ", row.label, row.result === "new" && /* @__PURE__ */ react_default.createElement("span", { className: "muted" }, "（按普通、非主操新增）")))) : /* @__PURE__ */ react_default.createElement("p", null, "人员关联没有变化。"), /* @__PURE__ */ react_default.createElement("p", { className: "muted" }, "保存后，新的资源分配按这份人员关联判断；已保存的计划和报工记录保留。")), /* @__PURE__ */ react_default.createElement(ErrorBox, { ref: previewErrorRef, error: shownError }), /* @__PURE__ */ react_default.createElement("div", { ref: commandFeedbackRef }, /* @__PURE__ */ react_default.createElement(Feedback5, { command: command6, settlement })), !done && (basis.loadFailed || shownError || command6.error || stale2) && /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", disabled: disabled || lifecycle.retired, onClick: reload }, WorkbenchTerms_default.refresh_latest), review && !done && !lifecycle.retired && /* @__PURE__ */ react_default.createElement("div", { role: "status" }, /* @__PURE__ */ react_default.createElement("p", null, "已读到最新人员关联（共 ", authorizedRefs(review.data.operators).size, " ", "人已授权），采用后会合并你的修改，并保留其他页面已解除的授权。"), /* @__PURE__ */ react_default.createElement(Button, { icon: "check", disabled: disabled || lifecycle.inactive, onClick: acceptReview }, "采用最新资料并保留编辑")), done && /* @__PURE__ */ react_default.createElement(SavedResult, { settlement, subject: "设备资料" }))
+      ), !operators.length && /* @__PURE__ */ react_default.createElement("p", { className: "muted" }, "当前没有已授权人员，也没有符合本设备工种的在岗候选人员。"), operators.length > 0 && !anyShown && /* @__PURE__ */ react_default.createElement("p", { className: "muted" }, "没有符合筛选条件的人员。")), preview8 && !done && /* @__PURE__ */ react_default.createElement("section", { className: "wb-permission-preview", "aria-label": "人员关联变更预检" }, /* @__PURE__ */ react_default.createElement("h3", null, "本次变更"), changed.length ? /* @__PURE__ */ react_default.createElement("ul", null, changed.map((row) => /* @__PURE__ */ react_default.createElement("li", { key: row.entity_ref }, /* @__PURE__ */ react_default.createElement("strong", null, { new: "新增关联", delete: "解除关联" }[row.result]), "：", row.business_code, " ·", " ", row.label, row.result === "new" && /* @__PURE__ */ react_default.createElement("span", { className: "muted" }, "（按普通、非主操新增）")))) : /* @__PURE__ */ react_default.createElement("p", null, "人员关联没有变化。"), /* @__PURE__ */ react_default.createElement("p", { className: "muted" }, "保存后，新的资源分配按这份人员关联判断；已保存的计划和报工记录保留。")), /* @__PURE__ */ react_default.createElement(ErrorBox, { ref: previewErrorRef, error: shownError }), /* @__PURE__ */ react_default.createElement("div", { ref: commandFeedbackRef }, /* @__PURE__ */ react_default.createElement(Feedback5, { command: command6, settlement })), !done && (basis.loadFailed || shownError || command6.error || stale2) && /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", busy: reread.loading, disabled: disabled || lifecycle.retired, onClick: reload }, WorkbenchTerms_default.refresh_latest), review && !done && !lifecycle.retired && /* @__PURE__ */ react_default.createElement("div", { role: "status" }, /* @__PURE__ */ react_default.createElement("p", null, "已读到最新人员关联（共 ", authorizedRefs(review.data.operators).size, " ", "人已授权），采用后会合并你的修改，并保留其他页面已解除的授权。"), /* @__PURE__ */ react_default.createElement(Button, { icon: "check", disabled: disabled || lifecycle.inactive, onClick: acceptReview }, "采用最新资料并保留编辑")), done && /* @__PURE__ */ react_default.createElement(SavedResult, { settlement, subject: "设备资料" }))
     ));
   }
   OperatorMachinePermissions.Machine = MachineOperatorPermissions;
@@ -33022,6 +32689,8 @@
           /* @__PURE__ */ react_default.createElement(
             Button,
             {
+              busy: command6.busy,
+              icon: "check",
               form,
               type: "submit",
               className: "btn primary",
@@ -33088,12 +32757,12 @@
   function draft4(value6) {
     if (Array.isArray(value6))
       return { type: "work", periods: value6, eff: "100", allowNormal: "yes", allowUrgent: "yes", note: "" };
-    const fields13 = value6.fields;
+    const fields11 = value6.fields;
     return {
-      type: fields13.type,
-      ...workPart(fields13.type === "rest", fields13.periods, fields13.allowNormal, fields13.allowUrgent, value6.default_periods),
-      eff: String(fields13.eff),
-      note: fields13.note ?? ""
+      type: fields11.type,
+      ...workPart(fields11.type === "rest", fields11.periods, fields11.allowNormal, fields11.allowUrgent, value6.default_periods),
+      eff: String(fields11.eff),
+      note: fields11.note ?? ""
     };
   }
   function effNumber(value6) {
@@ -33213,20 +32882,20 @@
     };
   }
   function input10(draft6, original2) {
-    const fields13 = { type: draft6.type, allowNormal: draft6.allowNormal, allowUrgent: draft6.allowUrgent };
+    const fields11 = { type: draft6.type, allowNormal: draft6.allowNormal, allowUrgent: draft6.allowUrgent };
     if (draft6.type === "rest") {
-      fields13.allowNormal = "no";
-      fields13.allowUrgent = "no";
+      fields11.allowNormal = "no";
+      fields11.allowUrgent = "no";
     } else {
       const efficiency2 = Number(draft6.eff.trim());
       if (!draft6.eff.trim() || !Number.isFinite(efficiency2))
         throw failure("请填写有效的效率。", { fields: [{ path: "fields.eff", message: "请输入有效数字。" }] });
-      if (!original2.explicit || draft6.eff !== effText(original2.efficiency)) fields13.eff = efficiency2;
+      if (!original2.explicit || draft6.eff !== effText(original2.efficiency)) fields11.eff = efficiency2;
     }
-    fields13.periods = draft6.type === "rest" ? [] : draft6.periods;
+    fields11.periods = draft6.type === "rest" ? [] : draft6.periods;
     const note2 = draft6.note.trim();
-    fields13.note = note2 === "" ? null : note2;
-    return fields13;
+    fields11.note = note2 === "" ? null : note2;
+    return fields11;
   }
   var defaultText = "按默认安排";
   var schedulable = (value6) => value6.periods.length > 0 && (value6.allow_normal === "yes" || value6.allow_urgent === "yes");
@@ -33238,9 +32907,9 @@
   function rangeInput({ range, draft: draft6, replaceNote }) {
     const request = { ...dateRange(range), scope: range.scope, operation: range.operation };
     if (range.operation === "delete") return request;
-    const fields13 = input10(draft6, { explicit: false });
-    if (!replaceNote) delete fields13.note;
-    return { ...request, fields: fields13 };
+    const fields11 = input10(draft6, { explicit: false });
+    if (!replaceNote) delete fields11.note;
+    return { ...request, fields: fields11 };
   }
   var results = Object.freeze({
     new: "新增单独设置",
@@ -33271,7 +32940,7 @@
     return overnight ? "次日结束" : "当天结束";
   }
   function WorkPeriodFields({ value: value6, onChange, disabled, label: label3 = "工作时段", path: path3, error }) {
-    const { Button: Button5, Field: Field3 } = ResourceControls_default;
+    const { Button: Button3, Field: Field3 } = ResourceControls_default;
     const errorId = react_default.useId() + "-error";
     const change = (index, key3, next) => onChange(value6.map((row, i) => i === index ? { ...row, [key3]: next } : row));
     const messages = resource_contract_default.fieldMessages(resource_contract_default.fieldErrors(error), path3);
@@ -33314,9 +32983,9 @@
           ...marks,
           onChange: (event) => change(index, "end", event.target.value)
         }
-      )), /* @__PURE__ */ react_default.createElement("div", { className: "field" }, /* @__PURE__ */ react_default.createElement("span", { className: "muted" }, endDayLabel(row)), /* @__PURE__ */ react_default.createElement(Button5, { disabled, onClick: () => onChange(value6.filter((_, i) => i !== index)) }, "移除第 ", index + 1, " 段")))),
+      )), /* @__PURE__ */ react_default.createElement("div", { className: "field" }, /* @__PURE__ */ react_default.createElement("span", { className: "muted" }, endDayLabel(row)), /* @__PURE__ */ react_default.createElement(Button3, { disabled, onClick: () => onChange(value6.filter((_, i) => i !== index)) }, "移除第 ", index + 1, " 段")))),
       /* @__PURE__ */ react_default.createElement("div", { className: "wb-actions" }, /* @__PURE__ */ react_default.createElement(
-        Button5,
+        Button3,
         {
           disabled,
           ...value6.length ? {} : marks,
@@ -33439,8 +33108,30 @@
     onClearing
   }) {
     if (clearing)
-      return /* @__PURE__ */ react_default.createElement("div", { className: "iopane on" }, /* @__PURE__ */ react_default.createElement("div", { className: "chead" }, /* @__PURE__ */ react_default.createElement("h3", { style: { margin: 0 } }, day.date, " · 清除单独设置")), /* @__PURE__ */ react_default.createElement("p", null, "将清除 ", /* @__PURE__ */ react_default.createElement("b", null, day.date), " 的单独设置，这一天恢复按班次轮换或全局工作日历排产。"), /* @__PURE__ */ react_default.createElement("div", { className: "wb-actions", style: { marginTop: 12 } }, /* @__PURE__ */ react_default.createElement(Button, { disabled, onClick: () => onClearing(false) }, "返回编辑"), /* @__PURE__ */ react_default.createElement(CommandAction, { pending: unconfirmed, busy: commandBusy, locked: actionDisabled, onReplay }, /* @__PURE__ */ react_default.createElement(Button, { icon: "trash-2", className: "btn danger", disabled, reason: clearReason, onClick: onClear }, "确认清除，恢复默认"))));
-    return /* @__PURE__ */ react_default.createElement("div", { className: "iopane on" }, /* @__PURE__ */ react_default.createElement("div", { className: "chead" }, /* @__PURE__ */ react_default.createElement("h3", { style: { margin: 0 } }, day.date, " · ", day.explicit ? "已单独设置" : "未单独设置")), /* @__PURE__ */ react_default.createElement(DayFields, { label: "这一天", draft: draft6, setDraft, disabled, error }), /* @__PURE__ */ react_default.createElement("div", { className: "wb-actions", style: { marginTop: 12 } }, /* @__PURE__ */ react_default.createElement(CommandAction, { pending: unconfirmed, busy: commandBusy, locked: actionDisabled, onReplay }, /* @__PURE__ */ react_default.createElement(Button, { icon: "check", className: "btn primary", disabled, reason: saveReason, onClick: onSave }, "保存这一天")), day.explicit && /* @__PURE__ */ react_default.createElement(
+      return /* @__PURE__ */ react_default.createElement("div", { className: "iopane on" }, /* @__PURE__ */ react_default.createElement("div", { className: "chead" }, /* @__PURE__ */ react_default.createElement("h3", { style: { margin: 0 } }, day.date, " · 清除单独设置")), /* @__PURE__ */ react_default.createElement("p", null, "将清除 ", /* @__PURE__ */ react_default.createElement("b", null, day.date), " 的单独设置，这一天恢复按班次轮换或全局工作日历排产。"), /* @__PURE__ */ react_default.createElement("div", { className: "wb-actions", style: { marginTop: 12 } }, /* @__PURE__ */ react_default.createElement(Button, { disabled, onClick: () => onClearing(false) }, "返回编辑"), /* @__PURE__ */ react_default.createElement(CommandAction, { pending: unconfirmed, busy: commandBusy, locked: actionDisabled, onReplay }, /* @__PURE__ */ react_default.createElement(
+        Button,
+        {
+          busy: commandBusy,
+          icon: "trash-2",
+          className: "btn danger",
+          disabled,
+          reason: clearReason,
+          onClick: onClear
+        },
+        "确认清除，恢复默认"
+      ))));
+    return /* @__PURE__ */ react_default.createElement("div", { className: "iopane on" }, /* @__PURE__ */ react_default.createElement("div", { className: "chead" }, /* @__PURE__ */ react_default.createElement("h3", { style: { margin: 0 } }, day.date, " · ", day.explicit ? "已单独设置" : "未单独设置")), /* @__PURE__ */ react_default.createElement(DayFields, { label: "这一天", draft: draft6, setDraft, disabled, error }), /* @__PURE__ */ react_default.createElement("div", { className: "wb-actions", style: { marginTop: 12 } }, /* @__PURE__ */ react_default.createElement(CommandAction, { pending: unconfirmed, busy: commandBusy, locked: actionDisabled, onReplay }, /* @__PURE__ */ react_default.createElement(
+      Button,
+      {
+        busy: commandBusy,
+        icon: "save",
+        className: "btn primary",
+        disabled,
+        reason: saveReason,
+        onClick: onSave
+      },
+      "保存这一天"
+    )), day.explicit && /* @__PURE__ */ react_default.createElement(
       Button,
       {
         icon: "minus",
@@ -33563,6 +33254,7 @@
     ), "同时替换备注（留空即清除；不勾选时每天保留原来的备注）")), /* @__PURE__ */ react_default.createElement("div", { className: "wb-actions", style: { marginTop: 12 } }, /* @__PURE__ */ react_default.createElement(Button, { icon: "list-checks", disabled: previewDisabled, reason: previewReason, busy, onClick: onPreview }, upsert ? "预检变更" : "预检清除"), /* @__PURE__ */ react_default.createElement(CommandAction, { pending: unconfirmed, busy: commandBusy, locked: actionDisabled, onReplay }, data && /* @__PURE__ */ react_default.createElement(
       Button,
       {
+        busy: commandBusy,
         icon: data.range.operation === "upsert" ? "check" : "trash-2",
         className: data.range.operation === "upsert" ? "btn primary" : "btn danger",
         disabled,
@@ -33752,11 +33444,11 @@
       if (command6.unconfirmed || disabled || lifecycle.inactive || !data || !current2 || staleDraft || monthStale) return;
       setSettledNotice(null);
       try {
-        const fields13 = OperatorCalendarContract_default.input(draft6, editBase || current2);
+        const fields11 = OperatorCalendarContract_default.input(draft6, editBase || current2);
         setError(null);
         rangePreviewSession.clearError();
         lastSubmitScopeRef.current = "month";
-        command6.submit("operator", "calendar_upsert", ref, data.write_context, { date: current2.date, fields: fields13 });
+        command6.submit("operator", "calendar_upsert", ref, data.write_context, { date: current2.date, fields: fields11 });
       } catch (problem) {
         setError(problem);
       }
@@ -33999,13 +33691,13 @@
   // frontend/workbench/app/ResourceWorkspace.jsx
   var readScopeKeys = ["query", "status", "page", "size", "sort", "direction", "category", "column_filters"];
   function readColumns(config) {
-    const fields13 = config.kind === "op_type" ? config.category === "internal" ? ["available_machines", "available_operators", "remark"] : ["default_merge_mode", "remark"] : {
+    const fields11 = config.kind === "op_type" ? config.category === "internal" ? ["available_machines", "available_operators", "remark"] : ["default_merge_mode", "remark"] : {
       material: ["spec", "stock_qty"],
       machine: ["op_type_ref", "group_ref"],
       operator: ["skill_refs", "shift_profile_ref", "max_concurrent_machines"],
       supplier: ["op_type_refs", "default_days"]
     }[config.kind];
-    return ["business_code", "label", ...fields13, ...config.kind === "op_type" ? [] : ["status"]];
+    return ["business_code", "label", ...fields11, ...config.kind === "op_type" ? [] : ["status"]];
   }
   function resourceReadView(view2, node) {
     if (!object(view2) || Object.keys(view2).some((key3) => !["scope", "selected_refs", "sort_active", "detail"].includes(key3)))
@@ -34125,18 +33817,17 @@
           onFilter({ query: search });
         }
       },
-      /* @__PURE__ */ react_default.createElement("label", { className: "search" }, /* @__PURE__ */ react_default.createElement("span", { className: "ic" }, /* @__PURE__ */ react_default.createElement(WorkbenchIcon, { name: "search" })), /* @__PURE__ */ react_default.createElement(
-        "input",
+      /* @__PURE__ */ react_default.createElement(
+        Search,
         {
-          type: "search",
           "aria-label": "搜索编号或名称",
           placeholder: "搜索" + config.label + "编号、名称…",
           value: search,
           disabled,
           onChange: (event) => setSearch(event.target.value)
         }
-      )),
-      /* @__PURE__ */ react_default.createElement(Button, { type: "submit", icon: "search", disabled, "aria-busy": loading }, "搜索"),
+      ),
+      /* @__PURE__ */ react_default.createElement(Button, { type: "submit", icon: "search", disabled }, "搜索"),
       resource_contract_default.statuses[config.kind] && /* @__PURE__ */ react_default.createElement("label", { className: "field" }, /* @__PURE__ */ react_default.createElement(
         "select",
         {
@@ -34149,9 +33840,8 @@
         /* @__PURE__ */ react_default.createElement("option", { value: "" }, "全部状态"),
         resource_contract_default.statuses[config.kind].map(([value6, label3]) => /* @__PURE__ */ react_default.createElement("option", { key: value6, value: value6 }, label3))
       )),
-      /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", "aria-label": "刷新列表", onClick: onRefresh, disabled, busy: loading }),
+      /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", "aria-label": "刷新列表", onClick: onRefresh, disabled: disabled || loading }),
       selected.length > 0 && /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "aria-label": "清除所有选择", onClick: onClearSelection, disabled }, "清除选择"),
-      /* @__PURE__ */ react_default.createElement("span", { className: "tb-spacer" }),
       /* @__PURE__ */ react_default.createElement("div", { className: "wb-actions" }, catalogs.map((item) => /* @__PURE__ */ react_default.createElement(
         Button,
         {
@@ -34178,9 +33868,10 @@
         Button,
         {
           icon: "plus",
-          className: "btn primary wb-action wb-primary",
-          reason: createReason2,
-          disabled,
+          className: "btn primary",
+          reason: !loading && createReason2,
+          reasonDisplay: "tooltip",
+          disabled: disabled || loading,
           onClick: onCreate
         },
         "新增",
@@ -34418,7 +34109,7 @@
     const editorEntity = detailBasis.current && detailBasis.current.data;
     const editorReady = dialog && (dialog.action === "create" || editorEntity);
     const entityRefs = react_default.useMemo(() => shown ? new Set(shown.entities.map((row) => row.ref)) : null, [shown]);
-    return /* @__PURE__ */ react_default.createElement("div", { className: "plana resource-workspace", "data-resource-workspace": "true" }, /* @__PURE__ */ react_default.createElement(ResourceRail_default, { node, counts, onNode: navigate2, onNavigate, disabled: blocked5 || !!dialog }), /* @__PURE__ */ react_default.createElement("section", { className: "content" }, !config ? /* @__PURE__ */ react_default.createElement(ErrorBox, { error: failure("未知的基础资料入口，请在上方产能链里选一项。") }) : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, node !== "calendar" && /* @__PURE__ */ react_default.createElement("div", { className: "chead wb-page-heading" }, /* @__PURE__ */ react_default.createElement("h2", null, config.label)), /* @__PURE__ */ react_default.createElement(ErrorBox, { error: externalError }), notice && /* @__PURE__ */ react_default.createElement(ResourceForms_default.SavedNotice, { notice, onClose: () => setNotice(null) }), node === "process" ? renderPart({ onRefresh: refresh2, rememberEnabled, returnTo, admittedContext: entryLocation }) : node === "calendar" ? renderCalendar({
+    return /* @__PURE__ */ react_default.createElement("div", { className: "plana resource-workspace", "data-resource-workspace": "true" }, /* @__PURE__ */ react_default.createElement(ResourceRail_default, { node, counts, onNode: navigate2, onNavigate, disabled: blocked5 || !!dialog }), /* @__PURE__ */ react_default.createElement("section", { className: "content" }, !config ? /* @__PURE__ */ react_default.createElement(ErrorBox, { error: failure("未知的基础资料入口，请在上方产能链里选一项。") }) : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, node !== "calendar" && /* @__PURE__ */ react_default.createElement("div", { className: "chead wb-page-heading" }, /* @__PURE__ */ react_default.createElement("h2", null, config.label), list4.loading && shown && shown.entities.length > 0 && /* @__PURE__ */ react_default.createElement("span", { role: "status" }, "正在读取列表…")), /* @__PURE__ */ react_default.createElement(ErrorBox, { error: externalError }), notice && /* @__PURE__ */ react_default.createElement(ResourceForms_default.SavedNotice, { notice, onClose: () => setNotice(null) }), node === "process" ? renderPart({ onRefresh: refresh2, rememberEnabled, returnTo, admittedContext: entryLocation }) : node === "calendar" ? renderCalendar({
       onNotice: setNotice,
       summaryState: counts.summary,
       rememberEnabled,
@@ -34702,6 +34393,7 @@
           (create7 || data) && /* @__PURE__ */ react_default.createElement(
             Button,
             {
+              busy: command6.busy,
               icon: create7 ? "plus" : "trash-2",
               className: "btn " + (create7 ? "primary" : "danger"),
               disabled: locked || preview8.loading,
@@ -34909,6 +34601,7 @@
           data && /* @__PURE__ */ react_default.createElement(
             Button,
             {
+              busy: command6.busy,
               icon: "check",
               className: "btn primary",
               disabled: locked || preview8.loading,
@@ -35109,6 +34802,7 @@
           data && /* @__PURE__ */ react_default.createElement(
             Button,
             {
+              busy: command6.busy,
               icon: "truck",
               className: "btn primary",
               disabled: locked || preview8.loading,
@@ -35151,7 +34845,7 @@
   var ProcessSupplierReassignDialog_default = ProcessSupplierReassignDialog;
 
   // frontend/workbench/app/ProcessWorkspace.jsx
-  var PROCESS_FIXED_WIDTHS = { selection: 44, actions: 190 };
+  var PROCESS_FIXED_WIDTHS = { selection: 44, actions: 216 };
   function Pipeline({ entity: entity2 }) {
     const w = entity2.workflow;
     return /* @__PURE__ */ react_default.createElement("div", { className: "pipe", "aria-label": "工艺三阶段" }, ["route", "source", "hours"].map((key3, index) => /* @__PURE__ */ react_default.createElement(react_default.Fragment, { key: key3 }, index > 0 && /* @__PURE__ */ react_default.createElement("span", { className: "pp-arr" }), /* @__PURE__ */ react_default.createElement(
@@ -35337,11 +35031,11 @@
             },
             pending2.map((item) => /* @__PURE__ */ react_default.createElement("span", { key: item.code, className: "pill " + item.tone, "data-process-pending": item.code }, /* @__PURE__ */ react_default.createElement("span", { className: "dot" }), item.text))
           )),
-          /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-actions" }, /* @__PURE__ */ react_default.createElement("div", { className: "wb-actions", style: { flexWrap: "wrap" } }, /* @__PURE__ */ react_default.createElement(
+          /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-actions" }, /* @__PURE__ */ react_default.createElement("div", { className: "wb-actions" }, /* @__PURE__ */ react_default.createElement(
             Button,
             {
-              className: "linkbtn",
-              icon: "arrow-right",
+              className: "mini",
+              icon: "chevron-right",
               disabled: disabled || loading,
               "aria-label": "浏览步骤 " + row.business_code,
               onClick: () => onOpen(row.ref)
@@ -35350,7 +35044,7 @@
           ), /* @__PURE__ */ react_default.createElement(
             Button,
             {
-              className: "mini",
+              className: "mini danger",
               icon: "trash-2",
               disabled: disabled || loading,
               "aria-label": "删除 " + row.business_code,
@@ -35511,25 +35205,23 @@
           if (!blocked5) filter2({ query: search });
         }
       },
-      /* @__PURE__ */ react_default.createElement("label", { className: "search" }, /* @__PURE__ */ react_default.createElement("span", { className: "ic" }, /* @__PURE__ */ react_default.createElement(WorkbenchIcon, { name: "search" })), /* @__PURE__ */ react_default.createElement(
-        "input",
+      /* @__PURE__ */ react_default.createElement(
+        Search,
         {
-          type: "search",
           "aria-label": "搜索图号、名称、路线",
-          placeholder: "搜索图号、名称、路线…",
+          placeholder: "图号、名称、路线",
           value: search,
           disabled: blocked5,
           onChange: (event) => setSearch(event.target.value)
         }
-      )),
+      ),
       /* @__PURE__ */ react_default.createElement(Button, { type: "submit", icon: "search", disabled: blocked5 }, "搜索"),
       /* @__PURE__ */ react_default.createElement(
         Button,
         {
           icon: "refresh-cw",
           "aria-label": "刷新工艺列表",
-          disabled: blocked5,
-          busy: list4.loading,
+          disabled: blocked5 || list4.loading,
           onClick: refreshFirstPage
         }
       ),
@@ -35546,7 +35238,7 @@
           icon: "plus",
           className: "btn primary",
           disabled: blocked5 || list4.loading,
-          reason: ProcessActionContract_default.createReason(createContext),
+          reason: list4.loading ? void 0 : ProcessActionContract_default.createReason(createContext),
           onClick: () => action("create")
         },
         "新增零件"
@@ -35742,9 +35434,9 @@
     )));
   }
   function Policy({ value: value6 }) {
-    const fields13 = value6.fields, effective = value6.effective;
+    const fields11 = value6.fields, effective = value6.effective;
     const allow = (flag2) => flag2 === "yes" ? "允许" : "不允许";
-    return /* @__PURE__ */ react_default.createElement("div", { style: { overflowWrap: "anywhere", lineHeight: 1.65 } }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("b", null, value6.explicit ? "单独设置" : "默认规则"), " · ", effective.is_working ? "可排产" : "不排产", " · 可排工时", " ", WorkbenchFormat_default.hoursMinutes(effective.is_working ? effective.hours : 0)), /* @__PURE__ */ react_default.createElement("div", { className: "muted" }, value6.explicit ? "登记的安排" : "默认安排", "：", fields13.type === "work" ? "工作日" : "休息日", " ·", " ", CalendarContract_default.periodsText(fields13.periods), " · 效率 ", fields13.eff, "% · 普通件", allow(fields13.allowNormal), " · 急件", allow(fields13.allowUrgent)), /* @__PURE__ */ react_default.createElement("div", { className: "muted" }, "备注：", fields13.note || "未填写"));
+    return /* @__PURE__ */ react_default.createElement("div", { style: { overflowWrap: "anywhere", lineHeight: 1.65 } }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("b", null, value6.explicit ? "单独设置" : "默认规则"), " · ", effective.is_working ? "可排产" : "不排产", " · 可排工时", " ", WorkbenchFormat_default.hoursMinutes(effective.is_working ? effective.hours : 0)), /* @__PURE__ */ react_default.createElement("div", { className: "muted" }, value6.explicit ? "登记的安排" : "默认安排", "：", fields11.type === "work" ? "工作日" : "休息日", " ·", " ", CalendarContract_default.periodsText(fields11.periods), " · 效率 ", fields11.eff, "% · 普通件", allow(fields11.allowNormal), " · 急件", allow(fields11.allowUrgent)), /* @__PURE__ */ react_default.createElement("div", { className: "muted" }, "备注：", fields11.note || "未填写"));
   }
 
   // frontend/workbench/app/CalendarDefaultsDialog.jsx
@@ -35829,6 +35521,8 @@
               type: "submit",
               form: formId,
               className: "btn primary",
+              icon: "save",
+              busy: command6.busy,
               disabled: disabled || !!review,
               reason: reason3
             },
@@ -35948,8 +35642,9 @@
               type: "submit",
               form: formId,
               className: "btn primary",
-              icon: clearing ? "minus" : "check",
-              busy: disabled,
+              icon: clearing ? "minus" : "save",
+              busy: command6.busy,
+              disabled,
               reason: reason3,
               reasonDisplay: command6.stale || rejected ? "tooltip" : "inline"
             },
@@ -36050,7 +35745,7 @@
     });
     const result = previewSession.value, loading = previewSession.loading;
     const shownError = error || previewSession.error;
-    const done = command6.phase === "done", disabled = command6.busy || command6.refreshing || done || loading, editLocked = disabled || command6.unconfirmed;
+    const done = command6.phase === "done", readingOrWriting = command6.busy || command6.refreshing || loading, closeLocked = readingOrWriting || settlement.loading, disabled = readingOrWriting || done, editLocked = disabled || command6.unconfirmed;
     busyRef.current = Boolean(command6.busy);
     unconfirmedRef.current = Boolean(command6.unconfirmed);
     react_default.useEffect(() => {
@@ -36069,7 +35764,7 @@
       message: "批量日历维护有尚未保存的范围设置或待核对提交。"
     });
     async function close(detail5) {
-      if (command6.busy || command6.refreshing || loading || settlement.loading) return;
+      if (closeLocked) return;
       if (!(detail5 && detail5.guardConfirmed === true && detail5.guardOwner === guardOwner) && !await WorkbenchGuards_default.confirmLeave({ owner: guardOwner }))
         return;
       mounted.current = false;
@@ -36094,11 +35789,11 @@
     async function preview8(event) {
       if (event) event.preventDefault();
       if (disabled) return;
-      let fields13;
+      let fields11;
       try {
         dateRange(range);
-        fields13 = range.operation === "delete" ? {} : CalendarContract_default.input(value6);
-        if (!replaceNote) delete fields13.note;
+        fields11 = range.operation === "delete" ? {} : CalendarContract_default.input(value6);
+        if (!replaceNote) delete fields11.note;
       } catch (problem) {
         setError(problem);
         return;
@@ -36110,7 +35805,7 @@
           const previousPreviewRef = leaseRef.current;
           sentPreviewRef = previousPreviewRef;
           const body = {
-            input: { ...range, fields: fields13 },
+            input: { ...range, fields: fields11 },
             ...previousPreviewRef ? { replace_preview_ref: previousPreviewRef } : {}
           };
           return resource_api_default.forNamespace("calendar").preview(CalendarContract_default.path + "/range/preview", body);
@@ -36173,8 +35868,32 @@
         icon: "calendar-days",
         onClose: close,
         guardOwner,
-        locked: command6.busy || loading || settlement.loading,
-        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { disabled: command6.busy || loading || settlement.loading, onClick: close }, done ? "关闭" : "取消"), !done && result && /* @__PURE__ */ react_default.createElement(Button, { disabled, onClick: back }, "返回修改范围"), !done && result && /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", disabled, busy: loading, onClick: preview8 }, "重新预检"), !done && /* @__PURE__ */ react_default.createElement(CommandAction, { pending: command6.unconfirmed, busy: command6.busy, locked: disabled, onReplay: replayRange }, result ? /* @__PURE__ */ react_default.createElement(Button, { icon: "check", className: "btn primary", busy: disabled, reason: reason3, onClick: confirmRange }, "确认全部 ", result.data.counts.selected, " 天") : /* @__PURE__ */ react_default.createElement(Button, { type: "submit", form: formId, icon: "list-checks", className: "btn primary", busy: disabled }, command6.revoked ? "重新预检" : "预检变更")))
+        locked: closeLocked,
+        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { disabled: closeLocked, onClick: close }, done ? "关闭" : "取消"), !done && result && /* @__PURE__ */ react_default.createElement(Button, { disabled, onClick: back }, "返回修改范围"), !done && result && /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", disabled, busy: loading, onClick: preview8 }, "重新预检"), !done && /* @__PURE__ */ react_default.createElement(CommandAction, { pending: command6.unconfirmed, busy: command6.busy, locked: disabled, onReplay: replayRange }, result ? /* @__PURE__ */ react_default.createElement(
+          Button,
+          {
+            icon: "check",
+            className: "btn primary",
+            busy: command6.busy,
+            disabled,
+            reason: reason3,
+            onClick: confirmRange
+          },
+          "确认全部 ",
+          result.data.counts.selected,
+          " 天"
+        ) : /* @__PURE__ */ react_default.createElement(
+          Button,
+          {
+            type: "submit",
+            form: formId,
+            icon: "list-checks",
+            className: "btn primary",
+            busy: loading,
+            disabled
+          },
+          command6.revoked ? "重新预检" : "预检变更"
+        )))
       },
       /* @__PURE__ */ react_default.createElement(
         "form",
@@ -36493,15 +36212,15 @@
   // frontend/workbench/app/ResourceCatalogModel.js
   var names3 = { machine_group: "设备组", shift_profile: "班次档" };
   function draft5(entity2) {
-    const fields13 = entity2 ? entity2.fields : {};
+    const fields11 = entity2 ? entity2.fields : {};
     return {
       business_code: entity2 ? entity2.business_code : "",
       label: entity2 ? entity2.label : "",
       status: entity2 ? entity2.status : "",
-      remark: fields13.remark == null ? "" : fields13.remark,
-      anchor_date: fields13.anchor_date || "",
-      cycle_days: fields13.cycle_days == null ? "" : String(fields13.cycle_days),
-      pattern: Array.isArray(fields13.pattern) ? fields13.pattern : []
+      remark: fields11.remark == null ? "" : fields11.remark,
+      anchor_date: fields11.anchor_date || "",
+      cycle_days: fields11.cycle_days == null ? "" : String(fields11.cycle_days),
+      pattern: Array.isArray(fields11.pattern) ? fields11.pattern : []
     };
   }
   function cycle(value6) {
@@ -36559,7 +36278,7 @@
   }
   function input11(kind2, value6, original2) {
     if (!names3[kind2]) throw failure("不支持这类基础资料。");
-    const creating = !original2, baseFields = original2 ? original2.fields : {}, result = {}, fields13 = {}, errors = [];
+    const creating = !original2, baseFields = original2 ? original2.fields : {}, result = {}, fields11 = {}, errors = [];
     const bad = (path3, message) => errors.push({ path: path3, message });
     if (creating) {
       result.business_code = value6.business_code;
@@ -36572,10 +36291,10 @@
     }
     if (creating || value6.status !== original2.status) {
       if (!["active", "inactive"].includes(value6.status)) bad("fields.status", "请明确选择启用或停用。");
-      else fields13.status = value6.status;
+      else fields11.status = value6.status;
     }
     const remark = value6.remark.trim(), baseRemark = baseFields.remark == null ? "" : baseFields.remark;
-    if (creating ? remark : !sameTrimText(value6.remark, baseRemark)) fields13.remark = remark || null;
+    if (creating ? remark : !sameTrimText(value6.remark, baseRemark)) fields11.remark = remark || null;
     const baseAnchor = baseFields.anchor_date || "", baseCycle = baseFields.cycle_days == null ? "" : String(baseFields.cycle_days);
     if (kind2 === "shift_profile" && (creating || value6.anchor_date !== baseAnchor || !sameNumText(value6.cycle_days, baseCycle) || !samePattern(value6.pattern, baseFields.pattern))) {
       const length = /^[0-9]+$/.test(String(value6.cycle_days).trim()) ? Number(String(value6.cycle_days).trim()) : null;
@@ -36583,12 +36302,12 @@
       if (!isDate(value6.anchor_date)) bad("fields.anchor_date", "请填写有效的周期起始日期。");
       if (length !== value6.pattern.length) bad("fields.pattern", "轮换天数与逐日规则不一致，请先确认调整。");
       errors.push(...patternErrors(value6.pattern));
-      fields13.anchor_date = value6.anchor_date;
-      fields13.cycle_days = length;
-      fields13.pattern = value6.pattern;
+      fields11.anchor_date = value6.anchor_date;
+      fields11.cycle_days = length;
+      fields11.pattern = value6.pattern;
     }
     if (errors.length) throw failure("请核对标红的项。", { fields: errors });
-    if (Object.keys(fields13).length) result.fields = fields13;
+    if (Object.keys(fields11).length) result.fields = fields11;
     return result;
   }
   function memberCount(kind2, entity2) {
@@ -36664,7 +36383,7 @@
       "确认移除末尾 ",
       value6.pattern.length - trim,
       " 天"
-    ))), !value6.pattern.length ? /* @__PURE__ */ react_default.createElement(EmptyState, { kind: "empty", title: "尚未登记逐日规则", hint: "填写轮换天数后，生成并核对每一天的工作安排。" }) : /* @__PURE__ */ react_default.createElement("div", { className: "wb-table-frame rc-pattern-scroll", "data-sticky-head": true }, /* @__PURE__ */ react_default.createElement("table", { className: "tbl wb-table rc-pattern-table" }, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-visually-hidden" }, "班次档逐日轮换规则"), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col", className: "wb-col-key" }, "轮换日"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "工作 / 休息"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "开始"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "结束"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "跨夜"))), /* @__PURE__ */ react_default.createElement("tbody", null, value6.pattern.map((row, index) => /* @__PURE__ */ react_default.createElement("tr", { key: index }, /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-key" }, "第 ", index + 1, " 天"), /* @__PURE__ */ react_default.createElement("td", { className: "field" }, /* @__PURE__ */ react_default.createElement(FieldCell, { path: dayPath(index), error }, /* @__PURE__ */ react_default.createElement(
+    ))), !value6.pattern.length ? /* @__PURE__ */ react_default.createElement(EmptyState, { kind: "empty", title: "尚未登记逐日规则", hint: "填写轮换天数后，生成并核对每一天的工作安排。" }) : /* @__PURE__ */ react_default.createElement("div", { className: "wb-table-frame rc-pattern-scroll", "data-sticky-head": true }, /* @__PURE__ */ react_default.createElement("table", { className: "tbl wb-table rc-pattern-table" }, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-visually-hidden" }, "班次档逐日轮换规则"), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col", className: "wb-col-key" }, "轮换日"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "工作 / 休息"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "工作时段"))), /* @__PURE__ */ react_default.createElement("tbody", null, value6.pattern.map((row, index) => /* @__PURE__ */ react_default.createElement("tr", { key: index }, /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-key" }, "第 ", index + 1, " 天"), /* @__PURE__ */ react_default.createElement("td", { className: "field" }, /* @__PURE__ */ react_default.createElement(FieldCell, { path: dayPath(index), error }, /* @__PURE__ */ react_default.createElement(
       "select",
       {
         "aria-label": "第 " + (index + 1) + " 天工作安排",
@@ -36675,7 +36394,7 @@
       /* @__PURE__ */ react_default.createElement("option", { value: "", disabled: true }, "请选择"),
       /* @__PURE__ */ react_default.createElement("option", { value: "work" }, "工作"),
       /* @__PURE__ */ react_default.createElement("option", { value: "rest" }, "休息")
-    ))), /* @__PURE__ */ react_default.createElement("td", { colSpan: 3 }, /* @__PURE__ */ react_default.createElement(
+    ))), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(
       WorkPeriodFields_default,
       {
         label: "第 " + (index + 1) + " 天工作时段",
@@ -37040,6 +36759,7 @@
           /* @__PURE__ */ react_default.createElement(
             Button,
             {
+              busy: command6.busy,
               type: "submit",
               form: formId,
               className: "btn " + (editor.action === "delete" ? "danger" : "primary"),
@@ -37082,20 +36802,20 @@
     if (key3 === "status") return resource_contract_default.fieldValue("material", key3, item);
     return String(item);
   }
-  function Facts6({ facts, empty: empty3, changes: changes2, fields: fields13, contract }) {
+  function Facts6({ facts, empty: empty3, changes: changes2, fields: fields11, contract }) {
     if (facts === null) return /* @__PURE__ */ react_default.createElement("span", { className: "muted" }, empty3);
-    return /* @__PURE__ */ react_default.createElement("dl", { className: "rm-facts" }, Object.keys(facts).map((key3) => /* @__PURE__ */ react_default.createElement(react_default.Fragment, { key: key3 }, /* @__PURE__ */ react_default.createElement("dt", null, fields13[key3] || "数据"), /* @__PURE__ */ react_default.createElement("dd", { className: Object.prototype.hasOwnProperty.call(changes2, key3) ? "rm-changed" : "" }, value5(key3, facts[key3], contract)))));
+    return /* @__PURE__ */ react_default.createElement("dl", { className: "rm-facts" }, Object.keys(facts).map((key3) => /* @__PURE__ */ react_default.createElement(react_default.Fragment, { key: key3 }, /* @__PURE__ */ react_default.createElement("dt", null, fields11[key3] || "数据"), /* @__PURE__ */ react_default.createElement("dd", { className: Object.prototype.hasOwnProperty.call(changes2, key3) ? "rm-changed" : "" }, value5(key3, facts[key3], contract)))));
   }
   var REQUESTED = { create: "新增", update: "更新", delete: "删除", upsert: "新增或更新" };
-  function afterEmpty(row, fields13) {
+  function afterEmpty(row, fields11) {
     if (row.result === "rejected") {
       if (row.action) return "要" + REQUESTED[row.action] + "，未通过检查，不会写入";
-      return fields13.action ? "动作未识别，未通过检查，不会写入" : "未形成可提交内容";
+      return fields11.action ? "动作未识别，未通过检查，不会写入" : "未形成可提交内容";
     }
     return row.result === "delete" ? "删除后不再存在" : "未形成可提交内容";
   }
   function ResourceMaterialPreview({ data, mode, contract = ResourceMaterialContract_default, label: label3 = "物料" }) {
-    const fields13 = data.columns ? Object.fromEntries(data.columns.map((item) => [item.key, item.label])) : contract.fields;
+    const fields11 = data.columns ? Object.fromEntries(data.columns.map((item) => [item.key, item.label])) : contract.fields;
     const [filter2, setFilter] = react_default.useState("all"), [page, setPage] = react_default.useState(1), [size, setSize] = react_default.useState(20);
     react_default.useEffect(() => {
       setFilter("all");
@@ -37109,7 +36829,7 @@
     const summaryKeys = mode === "bulk" ? ["delete", "rejected"] : Object.keys(contract.results).filter(
       (key3) => key3 !== "delete" || contract.supportsDelete || data.summary.delete > 0
     );
-    return /* @__PURE__ */ react_default.createElement("section", { className: "rm-preview", "aria-label": label3 + "预检明细" }, /* @__PURE__ */ react_default.createElement("div", { className: "rm-summary", role: "status" }, summaryKeys.map((key3) => /* @__PURE__ */ react_default.createElement("span", { key: key3 }, contract.results[key3], " ", /* @__PURE__ */ react_default.createElement("b", { className: key3 === "rejected" && data.summary[key3] ? "rm-danger" : "" }, data.summary[key3])))), mode === "import" && referenceFields.length > 0 && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, "文件里的只读列：", referenceFields.map((key3) => fields13[key3]).join("、"), "。 只读列的值不会写入资料，每行导入后的结果请核对下方逐行预检。", referenceFields.includes("machine_authorizations") && "设备权限需在人员或设备详情设置。"), /* @__PURE__ */ react_default.createElement("div", { className: "rm-preview-toolbar" }, /* @__PURE__ */ react_default.createElement("h3", null, "逐行预检"), /* @__PURE__ */ react_default.createElement("label", null, "显示", " ", /* @__PURE__ */ react_default.createElement(
+    return /* @__PURE__ */ react_default.createElement("section", { className: "rm-preview", "aria-label": label3 + "预检明细" }, /* @__PURE__ */ react_default.createElement("div", { className: "rm-summary", role: "status" }, summaryKeys.map((key3) => /* @__PURE__ */ react_default.createElement("span", { key: key3 }, contract.results[key3], " ", /* @__PURE__ */ react_default.createElement("b", { className: key3 === "rejected" && data.summary[key3] ? "rm-danger" : "" }, data.summary[key3])))), mode === "import" && referenceFields.length > 0 && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, "文件里的只读列：", referenceFields.map((key3) => fields11[key3]).join("、"), "。 只读列的值不会写入资料，每行导入后的结果请核对下方逐行预检。", referenceFields.includes("machine_authorizations") && "设备权限需在人员或设备详情设置。"), /* @__PURE__ */ react_default.createElement("div", { className: "rm-preview-toolbar" }, /* @__PURE__ */ react_default.createElement("h3", null, "逐行预检"), /* @__PURE__ */ react_default.createElement("label", null, "显示", " ", /* @__PURE__ */ react_default.createElement(
       "select",
       {
         "aria-label": "预检明细筛选",
@@ -37137,19 +36857,19 @@
           facts: row.before,
           empty: row.result === "new" ? "尚不存在" : "未取得原记录",
           changes: row.changes,
-          fields: fields13,
+          fields: fields11,
           contract
         }
       )), /* @__PURE__ */ react_default.createElement("td", null, row.result === "rejected" && row.after !== null && /* @__PURE__ */ react_default.createElement("div", { className: "rm-danger" }, "文件中的修改未写入"), /* @__PURE__ */ react_default.createElement(
         Facts6,
         {
           facts: row.after,
-          empty: afterEmpty(row, fields13),
+          empty: afterEmpty(row, fields11),
           changes: row.changes,
-          fields: fields13,
+          fields: fields11,
           contract
         }
-      )), contract.referenceColumn && /* @__PURE__ */ react_default.createElement("td", null, row.reference_count === null ? "—" : row.reference_count + " 项")), (row.errors.length > 0 || row.notes.length > 0) && /* @__PURE__ */ react_default.createElement("tr", { className: "rm-row-note" }, /* @__PURE__ */ react_default.createElement("td", null), /* @__PURE__ */ react_default.createElement("td", { colSpan: columnCount - 1 }, row.errors.map((error, index) => /* @__PURE__ */ react_default.createElement("div", { className: "rm-danger", key: index }, "第 ", row.row, " 行 · ", fields13[error.field] || "数据", "：", error.message)), row.notes.map((note2, index) => /* @__PURE__ */ react_default.createElement("div", { key: "note-" + index }, note2)))))), !rows2.length && /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("td", { colSpan: columnCount }, /* @__PURE__ */ react_default.createElement(
+      )), contract.referenceColumn && /* @__PURE__ */ react_default.createElement("td", null, row.reference_count === null ? "—" : row.reference_count + " 项")), (row.errors.length > 0 || row.notes.length > 0) && /* @__PURE__ */ react_default.createElement("tr", { className: "rm-row-note" }, /* @__PURE__ */ react_default.createElement("td", null), /* @__PURE__ */ react_default.createElement("td", { colSpan: columnCount - 1 }, row.errors.map((error, index) => /* @__PURE__ */ react_default.createElement("div", { className: "rm-danger", key: index }, "第 ", row.row, " 行 · ", fields11[error.field] || "数据", "：", error.message)), row.notes.map((note2, index) => /* @__PURE__ */ react_default.createElement("div", { key: "note-" + index }, note2)))))), !rows2.length && /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("td", { colSpan: columnCount }, /* @__PURE__ */ react_default.createElement(
         EmptyState,
         {
           kind: filter2 === "all" ? "empty" : "filtered",
@@ -38105,7 +37825,7 @@
 
   // frontend/workbench/app/PreflightContract.js
   var own7 = (value6, key3) => Object.prototype.hasOwnProperty.call(value6, key3);
-  var fields9 = [
+  var fields7 = [
     "batch_refs",
     "start_date",
     "end_date",
@@ -38151,14 +37871,14 @@
     const bounds2 = object(prepared) ? holdBounds(prepared.start_date, prepared.end_date) : null;
     const hasHold = Boolean(object(prepared) && own7(prepared, "hold_window"));
     const hold = hasHold ? checkHold(prepared.hold_window, bounds2, normalizeHold) : { value: void 0, problem: "" };
-    const optional = ["hold_window", "search_depth_tier"].filter((key3) => object(prepared) && own7(prepared, key3)), keys2 = fields9.concat(optional);
+    const optional = ["hold_window", "search_depth_tier"].filter((key3) => object(prepared) && own7(prepared, key3)), keys2 = fields7.concat(optional);
     const scopeInvalid = !object(prepared) || Object.keys(prepared).length !== keys2.length || !keys2.every((key3) => own7(prepared, key3)) || !refs(prepared.batch_refs) || !bounds2 || !["strict", "stage"].includes(prepared.material_strategy) || prepared.material_strategy === "stage" && !prepared.ready_check || typeof prepared.ready_check !== "boolean" || !["auto_assign", "exclude"].includes(prepared.missing_resource_policy) || prepared.completed_policy !== "preserve_actuals" || own7(prepared, "search_depth_tier") && !RunGenerationContract_default.searchDepthTier(prepared.search_depth_tier);
     if (scopeInvalid || hold.problem) {
       const error = scopeInvalid ? failure(SCOPE_MESSAGE) : failure(hold.problem, { fields: [{ path: "hold_window", message: hold.problem }] });
       return { input: null, bounds: bounds2, error, holdProblem: hold.problem };
     }
     const normalized = Object.fromEntries(
-      fields9.map((key3) => [key3, key3 === "batch_refs" ? prepared[key3].slice().sort() : prepared[key3]])
+      fields7.map((key3) => [key3, key3 === "batch_refs" ? prepared[key3].slice().sort() : prepared[key3]])
     );
     if (hasHold) normalized.hold_window = hold.value;
     if (own7(prepared, "search_depth_tier")) normalized.search_depth_tier = prepared.search_depth_tier;
@@ -38202,7 +37922,7 @@
       return { value: value7, bounds: holdBounds(value7.start_date, value7.end_date) };
     }
     const value6 = defaults4(defaultWindow);
-    fields9.concat(["hold_window", "search_depth_tier"]).forEach((key3) => {
+    fields7.concat(["hold_window", "search_depth_tier"]).forEach((key3) => {
       if (own7(context4, key3)) value6[key3] = context4[key3];
     });
     if (context4.scope !== void 0) {
@@ -38330,9 +38050,9 @@
     function local(value6) {
       if (typeof value6 !== "string" || !value6) return null;
       const normalized = WorkbenchDatePickerModel_default.factoryTime(value6), [main, paddedFraction = ""] = normalized.split(".");
-      const fields13 = main.split(/[-T:]/).map(Number);
+      const fields11 = main.split(/[-T:]/).map(Number);
       return {
-        whole: Date.UTC(fields13[0], fields13[1] - 1, fields13[2], fields13[3], fields13[4], fields13[5]),
+        whole: Date.UTC(fields11[0], fields11[1] - 1, fields11[2], fields11[3], fields11[4], fields11[5]),
         fraction: Number(paddedFraction) / 1e6,
         precision: (value6.split(".")[1] || "").length
       };
@@ -38812,7 +38532,17 @@
         onClose,
         guardOwner,
         locked: submitting,
-        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { onClick: () => onClose(), disabled: submitting }, "取消"), (!preview8 || unconfirmed) && !busy && /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", onClick: onRetry }, "重新核对"), /* @__PURE__ */ react_default.createElement(CommandAction, { pending: unconfirmed, busy, onReplay }, /* @__PURE__ */ react_default.createElement(Button, { icon: "play", className: "btn primary", busy, disabled: !preview8, onClick: onConfirm }, "确认开始排产")))
+        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { onClick: () => onClose(), disabled: submitting }, "取消"), (!preview8 || unconfirmed) && !busy && /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", onClick: onRetry }, "重新核对"), /* @__PURE__ */ react_default.createElement(CommandAction, { pending: unconfirmed, busy: submitting, locked: busy, onReplay }, /* @__PURE__ */ react_default.createElement(
+          Button,
+          {
+            icon: "play",
+            className: "btn primary",
+            busy: submitting,
+            disabled: busy || !preview8,
+            onClick: onConfirm
+          },
+          "确认开始排产"
+        )))
       },
       /* @__PURE__ */ react_default.createElement("div", { ref: bodyRef, className: "modal-body run-job-panel rj-confirm" }, /* @__PURE__ */ react_default.createElement(Scope2, { preview: preflight, effective, operationCount }), /* @__PURE__ */ react_default.createElement(
         DepthTier,
@@ -38846,13 +38576,13 @@
       ))
     );
   }
-  function Record({ run, retryPaused, checking, verified, actions: actions3, navigation: navigation2, onNavigate }) {
+  function Record2({ run, retryPaused, checking, verified, actions: actions3, navigation: navigation2, onNavigate }) {
     const queryLabel = checking ? "正在读取排产记录" : "暂未读到这次排产记录";
     const terminal2 = RunJobAPI_default.terminal(run);
     const runRange = run && (run.started_at || run.finished_at) ? WorkbenchFormat_default.rangeParts(run.started_at, run.finished_at) : null;
     return /* @__PURE__ */ react_default.createElement("section", { "aria-label": "本次排产记录", className: "rj-record" }, /* @__PURE__ */ react_default.createElement("div", { className: "rj-heading rj-business-heading" }, /* @__PURE__ */ react_default.createElement("h2", null, "本次排产"), run ? /* @__PURE__ */ react_default.createElement(Status3, { run }) : /* @__PURE__ */ react_default.createElement("span", { role: "status", "data-query-state": checking ? "querying" : "idle" }, queryLabel), /* @__PURE__ */ react_default.createElement("div", { className: "rj-business-actions" }, navigation2, actions3)), run && !verified && /* @__PURE__ */ react_default.createElement("p", { className: "rj-muted" }, "下面是上次读到的结果，这次刷新还没完成。"), run && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(BusinessScope, { value: run.scope_summary }), /* @__PURE__ */ react_default.createElement(Progress, { run }), run.error && /* @__PURE__ */ react_default.createElement("div", { className: "rj-notice", role: "alert" }, run.error.message), /* @__PURE__ */ react_default.createElement("div", { className: "rj-tools" }, terminal2 && /* @__PURE__ */ react_default.createElement(Button, { icon: "arrow-left", onClick: () => onNavigate("run", {}) }, "返回排产检查")), /* @__PURE__ */ react_default.createElement("details", { className: "rj-record-details" }, /* @__PURE__ */ react_default.createElement("summary", null, "排产记录详情"), /* @__PURE__ */ react_default.createElement("dl", { className: "rj-scope" }, run.accepted_at && /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "提交时间"), /* @__PURE__ */ react_default.createElement("dd", null, WorkbenchFormat_default.dateTime(run.accepted_at, { seconds: true }))), run.started_at && /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "开始处理"), /* @__PURE__ */ react_default.createElement("dd", null, /* @__PURE__ */ react_default.createElement("time", { title: runRange.startExact }, runRange.startText))), run.finished_at && /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "结束时间"), /* @__PURE__ */ react_default.createElement("dd", null, /* @__PURE__ */ react_default.createElement("time", { title: runRange.endExact }, runRange.endText))), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "保存的目标"), /* @__PURE__ */ react_default.createElement("dd", null, run.scope_summary.objective_label))), /* @__PURE__ */ react_default.createElement(BatchNames, { rows: run.scope_summary.batches }))), retryPaused && /* @__PURE__ */ react_default.createElement("p", { className: "rj-muted rj-query-summary", role: "status" }, /* @__PURE__ */ react_default.createElement("span", null, "已暂停自动查询。请点「刷新本次排产」再次核对。")));
   }
-  var RunJobControls = { Button, Confirmation: Confirmation2, Scope: Scope2, Record };
+  var RunJobControls = { Button, Confirmation: Confirmation2, Scope: Scope2, Record: Record2 };
   var RunJobControls_default = RunJobControls;
 
   // frontend/workbench/app/RunHistoryAPI.js
@@ -38952,14 +38682,14 @@
   }
   function quantityLabel2(task, key3 = "quantity") {
     if (task[key3] !== null) return number6(task[key3]);
-    const fields13 = key3 === "quantity" ? [
+    const fields11 = key3 === "quantity" ? [
       "quantity",
       "execution_at_generation.target_quantity",
       "execution_at_generation.target_basis",
       "execution_at_generation",
       "piece_id"
     ] : ["batch_quantity", "batch"];
-    const problem = fields13.map((field) => task.data_gaps.find((item) => item.field === field)).find(Boolean);
+    const problem = fields11.map((field) => task.data_gaps.find((item) => item.field === field)).find(Boolean);
     return problem ? problem.message : key3 === "quantity" ? "生成时工序目标量缺少依据。" : "归档整批量缺少依据。";
   }
   var pieceLabel5 = (t) => t.piece_id === null ? t.data_gaps.some((g) => g.field === "piece_id") ? "分件未记录" : "共同工序" : "分件 " + t.piece_id;
@@ -39474,7 +39204,7 @@
       );
     })), !s && /* @__PURE__ */ react_default.createElement("div", null, "原安排没有该工序安排。"));
   }
-  function Detail5({ row, chosen, workspace: workspace4 }) {
+  function Detail4({ row, chosen, workspace: workspace4 }) {
     const c = row.candidate, cRange = c ? WorkbenchFormat_default.rangeParts(c.start, c.end) : null, delta2 = row.delta, execution = row.execution_at_generation;
     const deltaHours = (value6) => WorkbenchFormat_default.signedDelta(value6, { digits: 3, trim: true });
     return /* @__PURE__ */ react_default.createElement("div", { className: "rb-detail", role: "region", "aria-label": "原安排工序对照" }, /* @__PURE__ */ react_default.createElement("strong", null, row.batch_label, " · ", RunCandidateModel_default.number(row.sequence), " ", row.process_label, " · ", RunBaselineModel_default.statusLabels[row.status]), /* @__PURE__ */ react_default.createElement(WorkbenchReference, { entries: { 工序编号: row.operation_ref } }), c ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { title: cRange.title }, "新安排：", cRange.text, " · ", RunBaselineModel_default.sourceLabel(c), " · 设备 ", RunCandidateModel_default.resourceLabel(c, "machine"), " · 人员", " ", RunCandidateModel_default.resourceLabel(c, "operator"), " · ", ArrangementExecutor_default.terms.supplier, " ", RunCandidateModel_default.resourceLabel(c, "supplier")), /* @__PURE__ */ react_default.createElement(WorkbenchReference, { entries: { 新安排编号: c.row_ref } }), !workspace4.tasks.some((t) => t.row_ref === c.row_ref) && /* @__PURE__ */ react_default.createElement("div", null, "该新安排在所选时间范围外。")) : /* @__PURE__ */ react_default.createElement("div", null, "此候选方案未安排该工序。"), /* @__PURE__ */ react_default.createElement(Segment4, { row, chosen }), row.comparison_available && /* @__PURE__ */ react_default.createElement("div", null, "安排变动（新安排减原安排）：开始 ", deltaHours(delta2.start_hours), " 小时 · 结束 ", deltaHours(delta2.end_hours), " ", "小时 · 起止时长 ", deltaHours(delta2.elapsed_hours), " 小时", /* @__PURE__ */ react_default.createElement("small", null, "设备变化：", RunBaselineModel_default.resourceChange(row, "machine"), " · 人员变化：", RunBaselineModel_default.resourceChange(row, "operator"), " ·", " ", ArrangementExecutor_default.terms.supplier, "变化：", RunBaselineModel_default.resourceChange(row, "supplier"))), /* @__PURE__ */ react_default.createElement("div", null, "生成时报工：", execution ? RunCandidateModel_default.executionField(row, "execution_state") : "排产时的报工记录缺失"), execution && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", null, ["target_quantity", "known_completed_quantity", "remaining_quantity"].map((key3) => /* @__PURE__ */ react_default.createElement("div", { key: key3 }, RunCandidateModel_default.executionLabels[key3], "：", RunCandidateModel_default.executionField(row, key3)))), execution.unknown_record_count > 0 && /* @__PURE__ */ react_default.createElement("div", null, "缺少完成数量的报工记录：", execution.unknown_record_count, " 条"), /* @__PURE__ */ react_default.createElement("div", null, "生成时报工数据质量：", RunCandidateModel_default.executionField(row, "data_quality"))), row.reasons.filter((reason3) => reason3.code !== "execution_affected").concat(row.data_gaps.filter((gap2) => !gap2.field.startsWith("execution_at_generation"))).map((r, i) => /* @__PURE__ */ react_default.createElement("div", { key: i }, r.message)));
@@ -39528,7 +39258,7 @@
           /* @__PURE__ */ react_default.createElement(
             Button,
             {
-              icon: "search",
+              icon: "locate",
               className: "mini",
               disabled,
               "aria-label": "原安排对照 " + r.batch_label + " " + RunCandidateModel_default.number(r.sequence) + " " + r.process_label,
@@ -39564,7 +39294,7 @@
           disabled,
           printing
         }
-      ), chosen && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "rc-tools" }, /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "aria-label": "关闭原安排工序对照", onClick: () => onChoose(null) })), /* @__PURE__ */ react_default.createElement(Detail5, { row: chosen.comparison, chosen, workspace: workspace4 })))
+      ), chosen && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "rc-tools" }, /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "aria-label": "关闭原安排工序对照", onClick: () => onChoose(null) })), /* @__PURE__ */ react_default.createElement(Detail4, { row: chosen.comparison, chosen, workspace: workspace4 })))
     ))));
   }
   var RunBaselineControls = { useBaseline, Toggle, Source, Panel };
@@ -39632,7 +39362,7 @@
       {
         key: task.row_ref,
         "data-wb-print-value": true,
-        icon: "search",
+        icon: "locate",
         className: "mini",
         disabled: busy,
         "aria-label": "定位末端工序 " + row.batch_id + " " + task.sequence + (task.piece_id ? " " + task.piece_id : ""),
@@ -39744,13 +39474,13 @@
       return /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, actual.length > 0 && /* @__PURE__ */ react_default.createElement("small", null, "实际设备 ", actual.map(resourceName2).join("、")), planned.length > 0 && /* @__PURE__ */ react_default.createElement("small", null, "计划段设备 ", planned.map(resourceName2).join("、")));
     })(), value6.source === "external" && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("span", null, WorkbenchTerms_default.operation_effort_labels.external_cycle_days, " ", amount5(value6.external_cycle_days)), /* @__PURE__ */ react_default.createElement("small", null, value6.external_group_label || "外协组 未记录", " ·", " ", WorkbenchTerms_default.merge_modes[value6.external_merge_mode] || "合并规则未记录")), /* @__PURE__ */ react_default.createElement(Source2, { value: value6, showHours: missing || nonStandard }), showStandard && /* @__PURE__ */ react_default.createElement(Standard, { value: value6.standard }), /* @__PURE__ */ react_default.createElement(Reasons2, { rows: value6.data_gaps }));
   }
-  function Detail6({ value: value6, compact }) {
+  function Detail5({ value: value6, compact }) {
     const Tag = compact ? "details" : "section", Heading = compact ? "summary" : "h4";
     return /* @__PURE__ */ react_default.createElement(Tag, { className: compact ? "wb-gantt-detail-section" : "rd-effort-detail" }, /* @__PURE__ */ react_default.createElement(Heading, null, "准备与加工需求"), /* @__PURE__ */ react_default.createElement("div", { className: compact ? "wb-gantt-detail-section-body" : void 0 }, /* @__PURE__ */ react_default.createElement(Effort, { value: value6 })));
   }
   var RunOperationEffort = {
     Effort,
-    Detail: Detail6,
+    Detail: Detail5,
     Standard,
     hours: hours5,
     hoursPair,
@@ -39764,6 +39494,49 @@
   // frontend/workbench/app/RunCandidateControls.jsx
   function ErrorBox3({ error }) {
     return /* @__PURE__ */ react_default.createElement(WorkbenchError, { error, fallback: "候选方案读取失败，请刷新后重试。" });
+  }
+  function DetailTabs({ label: label3, choices, active: active3, prefix: prefix2, panel, onChange }) {
+    function move(event, index) {
+      if (event.altKey || event.ctrlKey || event.metaKey) return;
+      const count8 = choices.length;
+      let next;
+      switch (event.key) {
+        case "Home":
+          next = 0;
+          break;
+        case "End":
+          next = count8 - 1;
+          break;
+        case "ArrowLeft":
+          next = (index + count8 - 1) % count8;
+          break;
+        case "ArrowRight":
+          next = (index + 1) % count8;
+          break;
+        default:
+          return;
+      }
+      event.preventDefault();
+      const key3 = choices[next][0];
+      event.currentTarget.ownerDocument.getElementById(prefix2 + key3).focus();
+      onChange(key3);
+    }
+    return /* @__PURE__ */ react_default.createElement("div", { className: "rc-tabs", role: "tablist", "aria-label": label3 }, choices.map(([key3, title6, icon], index) => /* @__PURE__ */ react_default.createElement(
+      Button,
+      {
+        key: key3,
+        id: prefix2 + key3,
+        icon,
+        role: "tab",
+        "aria-controls": panel,
+        "aria-selected": active3 === key3,
+        tabIndex: active3 === key3 ? 0 : -1,
+        "data-wb-print-value": active3 === key3 ? "" : void 0,
+        onClick: () => onChange(key3),
+        onKeyDown: (event) => move(event, index)
+      },
+      title6
+    )));
   }
   function Metric2({ metric }) {
     return metric.value === null ? /* @__PURE__ */ react_default.createElement("details", { className: "rc-metric rc-muted" }, /* @__PURE__ */ react_default.createElement("summary", { title: metric.reason.message }, "未知"), /* @__PURE__ */ react_default.createElement("small", null, metric.reason.message)) : /* @__PURE__ */ react_default.createElement("span", null, RunCandidateModel_default.number(metric.value));
@@ -39846,7 +39619,7 @@
       /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-actions" }, /* @__PURE__ */ react_default.createElement(
         Button,
         {
-          icon: "search",
+          icon: "chevron-right",
           className: "mini",
           "aria-label": "查看候选 " + c.label,
           disabled: busy,
@@ -39872,7 +39645,7 @@
   function DetailFacts({ rows: rows2 }) {
     return /* @__PURE__ */ react_default.createElement("dl", null, rows2.map(([key3, value6]) => /* @__PURE__ */ react_default.createElement("div", { key: key3 }, /* @__PURE__ */ react_default.createElement("dt", null, key3), /* @__PURE__ */ react_default.createElement("dd", null, value6 == null ? "未记录" : value6))));
   }
-  function Detail7({
+  function Detail6({
     data,
     prepared,
     task,
@@ -39988,7 +39761,7 @@
         id: compact ? "candidate-gantt-detail" : void 0,
         "aria-label": data.reference ? "正式归档工序详情" : "候选工序详情"
       },
-      /* @__PURE__ */ react_default.createElement("header", { className: compact ? "wb-gantt-detail-header" : "rc-heading" }, /* @__PURE__ */ react_default.createElement("h3", null, baseRow ? "原安排详情（只读）" : "工序详情"), compact ? /* @__PURE__ */ react_default.createElement(Button, { icon: "panel-right-close", onClick: onCollapse }, "收起详情") : (task || baseRow) && /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "aria-label": "关闭工序详情", onClick: onClose })),
+      /* @__PURE__ */ react_default.createElement("header", { className: compact ? "wb-gantt-detail-header" : "rc-heading" }, /* @__PURE__ */ react_default.createElement("h3", null, baseRow ? "原安排详情（只读）" : "工序详情"), compact ? /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "aria-label": "收起工序详情", onClick: onCollapse }) : (task || baseRow) && /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "aria-label": "关闭工序详情", onClick: onClose })),
       /* @__PURE__ */ react_default.createElement(
         "div",
         {
@@ -40052,7 +39825,7 @@
         {
           key: task.row_ref,
           "data-wb-print-value": true,
-          icon: "search",
+          icon: "locate",
           className: "mini",
           disabled: busy,
           onClick: () => onLast(task),
@@ -40074,13 +39847,14 @@
   }
   var RunCandidateControls = {
     ErrorBox: ErrorBox3,
+    DetailTabs,
     Metric: Metric2,
     ScoringScope,
     GenerationMetadata,
     Status: Status4,
     Catalog: Catalog2,
     Generation,
-    Detail: Detail7,
+    Detail: Detail6,
     Delivery: Delivery2
   };
   var RunCandidateControls_default = RunCandidateControls;
@@ -40345,6 +40119,21 @@
         },
         text7
       ))
+    );
+  }
+  function GroupLabel({ row, setCollapsed }) {
+    if (!row.collapsedGroup && !row.collapsibleGroup) return row.label;
+    const expanded = !row.collapsedGroup;
+    return /* @__PURE__ */ react_default.createElement(
+      Button,
+      {
+        className: "linkbtn wb-gantt-group-toggle",
+        icon: expanded ? "chevron-down" : "chevron-right",
+        "aria-label": (expanded ? "折叠 " : "展开 ") + row.label,
+        "aria-expanded": expanded,
+        onClick: () => setCollapsed((prev) => ({ ...prev, [row.id]: expanded }))
+      },
+      row.label
     );
   }
   function PrintTasks({ items }) {
@@ -41204,13 +40993,13 @@
           checked: displayChangedOnly,
           onChange: (event) => setChangedOnly(event.target.checked)
         }
-      ), "只看有变化的工序"), /* @__PURE__ */ react_default.createElement("label", { className: "search plan-search" }, /* @__PURE__ */ react_default.createElement("span", { className: "ic" }, /* @__PURE__ */ react_default.createElement(WorkbenchIcon, { name: "search" })), /* @__PURE__ */ react_default.createElement(
-        "input",
+      ), "只看有变化的工序"), /* @__PURE__ */ react_default.createElement(
+        Search,
         {
+          className: "plan-search",
           ref: search,
-          type: "search",
           "aria-label": "搜索批次、工序、设备、人员、外协供应商",
-          placeholder: "批次、工序、资源、外协供应商",
+          placeholder: "批次、工序、资源、外协",
           maxLength: SEARCH_MAX_LENGTH,
           value: query3,
           onChange: (event) => onQuery(event.target.value),
@@ -41222,10 +41011,10 @@
             if (event.key === "Escape") onQuery("");
           }
         }
-      )), /* @__PURE__ */ react_default.createElement("div", { className: "plan-actions" }, /* @__PURE__ */ react_default.createElement(TimelineZoom, { zoom, max: ZOOM_MAX2, onZoom: changeZoom, onFit: fit, className: "btn plan-icon" }), /* @__PURE__ */ react_default.createElement(
+      ), /* @__PURE__ */ react_default.createElement("div", { className: "plan-actions" }, /* @__PURE__ */ react_default.createElement(TimelineZoom, { zoom, max: ZOOM_MAX2, onZoom: changeZoom, onFit: fit, className: "btn plan-icon" }), /* @__PURE__ */ react_default.createElement(
         Button,
         {
-          icon: "search",
+          icon: "locate",
           className: "btn plan-icon",
           "aria-label": "定位选中工序",
           title: "定位选中工序 (L)",
@@ -41318,16 +41107,7 @@
                 "data-gantt-group": row.id,
                 style: { top: row.top + 52, height: row.height, width: labelWidth + width }
               },
-              /* @__PURE__ */ react_default.createElement("div", { className: "plan-resource" }, /* @__PURE__ */ react_default.createElement(
-                Button,
-                {
-                  className: "linkbtn plan-group-toggle",
-                  icon: "chevron-right",
-                  "aria-expanded": false,
-                  onClick: () => setCollapsed((prev) => ({ ...prev, [row.id]: false }))
-                },
-                row.label
-              )),
+              /* @__PURE__ */ react_default.createElement("div", { className: "plan-resource" }, /* @__PURE__ */ react_default.createElement(GroupLabel, { row, setCollapsed })),
               /* @__PURE__ */ react_default.createElement(
                 "div",
                 {
@@ -41386,26 +41166,7 @@
                   !row.before && !row.point && row.trackCount > 1 ? "同一组有同时进行的工序，已分行显示" : null
                 ].filter(Boolean).join(" · ")
               },
-              row.before ? /* @__PURE__ */ react_default.createElement("small", { className: "plan-resource-meta" }, row.collapsibleGroup ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(
-                Button,
-                {
-                  className: "linkbtn plan-group-toggle",
-                  icon: "chevron-down",
-                  "aria-label": "折叠 " + row.label,
-                  "aria-expanded": true,
-                  onClick: () => setCollapsed((prev) => ({ ...prev, [row.id]: true }))
-                },
-                row.label
-              ), " · " + meta) : (row.groupFirst ? row.label + " · " : "") + meta) : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("strong", null, row.collapsibleGroup && /* @__PURE__ */ react_default.createElement(
-                Button,
-                {
-                  className: "mini plan-group-toggle",
-                  icon: "chevron-down",
-                  "aria-label": "折叠 " + row.label,
-                  "aria-expanded": true,
-                  onClick: () => setCollapsed((prev) => ({ ...prev, [row.id]: true }))
-                }
-              ), row.label, !row.point && row.trackCount > 1 && /* @__PURE__ */ react_default.createElement("em", { className: "wb-gantt-subrow-badge" }, row.subrow, "/", row.trackCount)), /* @__PURE__ */ react_default.createElement("small", { className: "plan-resource-meta", title: meta }, occupancy && !row.point ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, row.code && /* @__PURE__ */ react_default.createElement("span", { className: "plan-resource-code" }, row.code), /* @__PURE__ */ react_default.createElement("span", null, row.groupTaskCount, " 道")) : meta), occupancy && /* @__PURE__ */ react_default.createElement("small", { className: "plan-resource-summary", "aria-label": summary2 }, /* @__PURE__ */ react_default.createElement("span", null, labelWidth >= 170 && "已占 ", hours7, " 小时"), percent4 && /* @__PURE__ */ react_default.createElement("b", null, labelWidth >= 170 && "班内 ", percent4)))
+              row.before ? /* @__PURE__ */ react_default.createElement("small", { className: "plan-resource-meta" }, row.groupFirst && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(GroupLabel, { row, setCollapsed }), " ·", " "), meta) : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("strong", null, /* @__PURE__ */ react_default.createElement(GroupLabel, { row, setCollapsed }), !row.point && row.trackCount > 1 && /* @__PURE__ */ react_default.createElement("em", { className: "wb-gantt-subrow-badge" }, row.subrow, "/", row.trackCount)), /* @__PURE__ */ react_default.createElement("small", { className: "plan-resource-meta", title: meta }, occupancy && !row.point ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, row.code && /* @__PURE__ */ react_default.createElement("span", { className: "plan-resource-code" }, row.code), /* @__PURE__ */ react_default.createElement("span", null, row.groupTaskCount, " 道")) : meta), occupancy && /* @__PURE__ */ react_default.createElement("small", { className: "plan-resource-summary", "aria-label": summary2 }, /* @__PURE__ */ react_default.createElement("span", null, labelWidth >= 170 && "已占 ", hours7, " 小时"), percent4 && /* @__PURE__ */ react_default.createElement("b", null, labelWidth >= 170 && "班内 ", percent4)))
             ),
             /* @__PURE__ */ react_default.createElement(
               "div",
@@ -41508,7 +41269,7 @@
             ) : void 0
           }
         )))
-      ), /* @__PURE__ */ react_default.createElement("div", { className: "plan-footer" }, (query3.trim() || effectiveChangedOnly) && /* @__PURE__ */ react_default.createElement("span", { "data-plan-search-count": true }, "匹配 ", model.tasks.length, " / ", data.task_count, " 道工序"), /* @__PURE__ */ react_default.createElement("span", { className: "plan-legend" }, /* @__PURE__ */ react_default.createElement("i", { className: "plan-swatch" }), "计划安排"), /* @__PURE__ */ react_default.createElement("span", { className: "plan-legend" }, /* @__PURE__ */ react_default.createElement("svg", { className: "wb-gantt-status-dot", viewBox: "0 0 6 6", width: 6, height: 6, "aria-hidden": "true" }, /* @__PURE__ */ react_default.createElement("circle", { cx: 3, cy: 3, r: 2.5 })), WorkbenchTerms_default.has_actual_delivery(data.projections.delivery_risks.summary) ? "按期（含实绩）" : "预计按期"), /* @__PURE__ */ react_default.createElement("span", { className: "plan-legend" }, /* @__PURE__ */ react_default.createElement("i", { className: "plan-swatch critical" }), WorkbenchTerms_default.has_actual_delivery(data.projections.delivery_risks.summary) ? "超期（含实绩）" : "预计超期"), /* @__PURE__ */ react_default.createElement("span", { className: "plan-legend" }, /* @__PURE__ */ react_default.createElement("i", { className: "plan-swatch conflict" }), "资源冲突"), effectiveBaseline && /* @__PURE__ */ react_default.createElement("span", { className: "plan-legend" }, /* @__PURE__ */ react_default.createElement("i", { className: "plan-swatch before" }), "原安排"), /* @__PURE__ */ react_default.createElement("span", { className: "plan-legend" }, /* @__PURE__ */ react_default.createElement("i", { className: "plan-swatch point" }), "零工时工序"), /* @__PURE__ */ react_default.createElement("span", { className: "plan-legend", title: "本次刷新时间 " + WorkbenchFormat_default.compactDateTime(asOf) }, /* @__PURE__ */ react_default.createElement("i", { className: "plan-swatch as-of" }), "本次刷新时间"), /* @__PURE__ */ react_default.createElement("span", { className: "plan-actions" }, /* @__PURE__ */ react_default.createElement(
+      ), /* @__PURE__ */ react_default.createElement("div", { className: "plan-footer" }, (query3.trim() || effectiveChangedOnly) && /* @__PURE__ */ react_default.createElement("span", { "data-plan-search-count": true }, "匹配 ", model.tasks.length, " / ", data.task_count, " 道工序"), /* @__PURE__ */ react_default.createElement("span", { className: "plan-legend" }, /* @__PURE__ */ react_default.createElement("i", { className: "plan-swatch" }), "计划安排"), /* @__PURE__ */ react_default.createElement("span", { className: "plan-legend" }, /* @__PURE__ */ react_default.createElement("svg", { className: "wb-gantt-status-dot", viewBox: "0 0 6 6", width: 6, height: 6, "aria-hidden": "true" }, /* @__PURE__ */ react_default.createElement("circle", { cx: 3, cy: 3, r: 2.5 })), WorkbenchTerms_default.has_actual_delivery(data.projections.delivery_risks.summary) ? "按期（含实绩）" : "预计按期"), /* @__PURE__ */ react_default.createElement("span", { className: "plan-legend" }, /* @__PURE__ */ react_default.createElement("i", { className: "plan-swatch critical" }), WorkbenchTerms_default.has_actual_delivery(data.projections.delivery_risks.summary) ? "超期（含实绩）" : "预计超期"), /* @__PURE__ */ react_default.createElement("span", { className: "plan-legend" }, /* @__PURE__ */ react_default.createElement("i", { className: "plan-swatch conflict" }), "资源冲突"), effectiveBaseline && /* @__PURE__ */ react_default.createElement("span", { className: "plan-legend" }, /* @__PURE__ */ react_default.createElement("i", { className: "plan-swatch before" }), "原安排"), /* @__PURE__ */ react_default.createElement("span", { className: "plan-legend" }, /* @__PURE__ */ react_default.createElement("i", { className: "wb-gantt-point-swatch", "aria-hidden": "true" }), "零工时工序"), /* @__PURE__ */ react_default.createElement("span", { className: "plan-legend", title: "本次刷新时间 " + WorkbenchFormat_default.compactDateTime(asOf) }, /* @__PURE__ */ react_default.createElement("i", { className: "plan-swatch as-of" }), "本次刷新时间"), /* @__PURE__ */ react_default.createElement("span", { className: "plan-actions" }, /* @__PURE__ */ react_default.createElement(
         Button,
         {
           className: "btn plan-icon",
@@ -41844,7 +41605,7 @@
     return /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Cell, { role: "cell", title: t.batch_label + "\n" + t.part_label }, t.batch_label, /* @__PURE__ */ react_default.createElement("small", null, t.part_label)), /* @__PURE__ */ react_default.createElement(Cell, { role: "cell", title: RunCandidateModel_default.number(t.sequence) + " " + t.process_label + "\n" + RunCandidateModel_default.pieceLabel(t) }, RunCandidateModel_default.pieceLabel(t), /* @__PURE__ */ react_default.createElement("small", null, RunCandidateModel_default.number(t.sequence), " ", t.process_label)), /* @__PURE__ */ react_default.createElement(Cell, { role: "cell", title: planned ? RunCandidateModel_default.title(t) : t.reason.message }, planned ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, range.startText, /* @__PURE__ */ react_default.createElement("small", null, PointContract_default.isPoint(t) ? "零工时工序 · 不占设备人员" : range.endText)) : t.reason.message), /* @__PURE__ */ react_default.createElement(Cell, { role: "cell", title: resourceSummary ? resourceSummary.title : "" }, resourceSummary ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, resourceSummary.primary, /* @__PURE__ */ react_default.createElement("small", null, resourceSummary.secondary)) : t.execution_at_generation ? RunCandidateModel_default.executionValue(t.execution_at_generation.execution_state) : "未记录"), !print && /* @__PURE__ */ react_default.createElement(Cell, { role: "cell" }, /* @__PURE__ */ react_default.createElement(
       Button,
       {
-        icon: "search",
+        icon: "chevron-right",
         className: "mini",
         disabled: busy,
         "aria-label": "工序详情 " + t.batch_label + " " + RunCandidateModel_default.number(t.sequence) + " " + t.process_label + " " + RunCandidateModel_default.pieceLabel(t),
@@ -42424,13 +42185,13 @@
           onChangedOnlyChange(event.target.checked);
         }
       }
-    ), "只看有变化的工序")), /* @__PURE__ */ react_default.createElement("label", { className: "search plan-search" }, /* @__PURE__ */ react_default.createElement("span", { className: "ic" }, /* @__PURE__ */ react_default.createElement(ResourceControls_default.Icon, { name: "search" })), /* @__PURE__ */ react_default.createElement(
-      "input",
+    ), "只看有变化的工序")), /* @__PURE__ */ react_default.createElement(
+      Search,
       {
+        className: "plan-search",
         ref: search,
-        type: "search",
         "aria-label": "搜索" + subject + "工序",
-        placeholder: "批次、工序、资源、外协供应商",
+        placeholder: "批次、工序、资源、外协",
         maxLength: SEARCH_MAX_LENGTH,
         value: query3,
         onChange: (event) => onQuery(event.target.value),
@@ -42442,10 +42203,10 @@
           if (event.key === "Escape") onQuery("");
         }
       }
-    )), /* @__PURE__ */ react_default.createElement("div", { className: "rc-tools" }, /* @__PURE__ */ react_default.createElement(TimelineZoom, { zoom, max: ZOOM_MAX3, scope: subject, onZoom: changeZoom, onFit: fit }), /* @__PURE__ */ react_default.createElement(
+    ), /* @__PURE__ */ react_default.createElement("div", { className: "rc-tools" }, /* @__PURE__ */ react_default.createElement(TimelineZoom, { zoom, max: ZOOM_MAX3, scope: subject, onZoom: changeZoom, onFit: fit }), /* @__PURE__ */ react_default.createElement(
       Button,
       {
-        icon: "search",
+        icon: "locate",
         "aria-label": "定位选中" + subject + "任务",
         title: "定位选中任务 (L)",
         disabled: !canLocate,
@@ -42511,16 +42272,7 @@
             "data-gantt-group": row.id,
             style: { top: row.top, height: row.height }
           },
-          /* @__PURE__ */ react_default.createElement("div", { className: "rc-lane-label", style: { height: row.height - 1, paddingTop: 6 } }, /* @__PURE__ */ react_default.createElement(
-            Button,
-            {
-              className: "linkbtn rc-group-toggle",
-              icon: "chevron-right",
-              "aria-expanded": false,
-              onClick: () => setCollapsed((prev) => ({ ...prev, [row.id]: false }))
-            },
-            row.label
-          )),
+          /* @__PURE__ */ react_default.createElement("div", { className: "rc-lane-label", style: { height: row.height - 1 } }, /* @__PURE__ */ react_default.createElement(GroupLabel, { row, setCollapsed })),
           /* @__PURE__ */ react_default.createElement(
             "div",
             {
@@ -42545,19 +42297,10 @@
             "div",
             {
               className: "rc-lane-label",
-              style: { height: row.height - 1, paddingTop: row.baseline ? 5 : 7 },
+              style: { height: row.height - 1 },
               title: row.label + " · " + RunCandidateModel_default.laneLabel(row, data.reference)
             },
-            /* @__PURE__ */ react_default.createElement("strong", null, row.collapsibleGroup && /* @__PURE__ */ react_default.createElement(
-              Button,
-              {
-                className: "mini rc-group-toggle",
-                icon: "chevron-down",
-                "aria-label": "折叠 " + row.label,
-                "aria-expanded": true,
-                onClick: () => setCollapsed((prev) => ({ ...prev, [row.id]: true }))
-              }
-            ), row.label),
+            /* @__PURE__ */ react_default.createElement("strong", null, /* @__PURE__ */ react_default.createElement(GroupLabel, { row, setCollapsed })),
             row.baseline ? /* @__PURE__ */ react_default.createElement("span", { className: "rc-lane-kind" }, " · ", RunCandidateModel_default.laneLabel(row, data.reference)) : /* @__PURE__ */ react_default.createElement("small", null, /* @__PURE__ */ react_default.createElement("span", { className: "rc-lane-kind" }, RunCandidateModel_default.laneLabel(row, data.reference)), " · ", row.taskCount, " 道")
           ),
           /* @__PURE__ */ react_default.createElement("div", { className: "rc-bar-space", style: { width, height: row.height, overflow: "hidden" } }, react_default.createElement(row.point ? PointLane : Lane, {
@@ -42610,7 +42353,7 @@
         value: Math.min(scroll.left, Math.max(0, width - viewport)),
         onChange: (e) => pan(Number(e.target.value))
       }
-    ), /* @__PURE__ */ react_default.createElement("div", { className: "rc-legend rc-muted" }, /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", null), "安排"), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "rc-risk" }), hasActualDelivery2 ? "超期（含实绩）" : "预计超期"), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "rc-on-time" }), hasActualDelivery2 ? "按期（含实绩）" : "预计按期"), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "rc-fixed" }), "保留原安排"), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "rc-external" }), "外协工序"), /* @__PURE__ */ react_default.createElement("span", null, "◇ 零工时工序独立行，不占资源"), /* @__PURE__ */ react_default.createElement("span", { className: "rc-tools" }, /* @__PURE__ */ react_default.createElement(
+    ), /* @__PURE__ */ react_default.createElement("div", { className: "rc-legend rc-muted" }, /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", null), "安排"), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "rc-risk" }), hasActualDelivery2 ? "超期（含实绩）" : "预计超期"), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "rc-on-time" }), hasActualDelivery2 ? "按期（含实绩）" : "预计按期"), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "rc-fixed" }), "保留原安排"), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "rc-external" }), "外协工序"), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "wb-gantt-point-swatch", "aria-hidden": "true" }), "零工时工序独立行，不占资源"), /* @__PURE__ */ react_default.createElement("span", { className: "rc-tools" }, /* @__PURE__ */ react_default.createElement(
       Button,
       {
         icon: "chevron-left",
@@ -43007,9 +42750,8 @@
     return /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(
       Button,
       {
-        icon: "download",
-        busy: exported.busy,
-        disabled: !result,
+        transfer: "export",
+        disabled: !result || exported.busy,
         onClick: () => {
           setFormat("xlsx");
           setSection(initialSection);
@@ -43021,7 +42763,7 @@
       Modal,
       {
         title: "导出" + labels9[initialSection],
-        icon: "download",
+        icon: "file-output",
         onClose: cancel,
         footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { onClick: cancel }, exported.busy ? "取消导出" : "取消"), stale2 && /* @__PURE__ */ react_default.createElement(
           Button,
@@ -43179,7 +42921,7 @@
         Button,
         {
           key: index,
-          icon: "search",
+          icon: "chevron-right",
           className: "btn link",
           "aria-label": label3,
           title: target5.label || label3,
@@ -43331,7 +43073,7 @@
       /* @__PURE__ */ react_default.createElement("div", { className: "rd-recommend-main" }, /* @__PURE__ */ react_default.createElement("div", { className: "rd-recommend-heading" }, /* @__PURE__ */ react_default.createElement("h3", null, selected ? "本次建议：" + selected.label : "本次排产暂无推荐方案"), selected && /* @__PURE__ */ react_default.createElement(
         Button,
         {
-          icon: "search",
+          icon: "chevron-right",
           className: "btn link",
           "aria-label": "查看推荐方案：" + selected.label,
           disabled: actionsLocked,
@@ -44081,7 +43823,7 @@
     return hasRemaining(work) && drill ? /* @__PURE__ */ react_default.createElement(
       Button,
       {
-        icon: "search",
+        icon: "chevron-right",
         className: "btn link",
         "aria-label": label3,
         disabled: !onSupport,
@@ -44693,14 +44435,14 @@
     ), showBefore && /* @__PURE__ */ react_default.createElement(Flags, { value: before, kind: kind2, definitions, side: "before", sideLabel: "对比基准" }));
   }
   function Summary4({ data, definitions }) {
-    const fields13 = ["available_hours", "occupied_hours", "utilization_ratio"];
+    const fields11 = ["available_hours", "occupied_hours", "utilization_ratio"];
     const kind2 = data.filters.resource_kind, unit = metricDefinition("used_resource_count", kind2, definitions).unit;
-    return /* @__PURE__ */ react_default.createElement("div", { className: "rres-summary" }, /* @__PURE__ */ react_default.createElement("div", { className: "wb-table-frame", "data-sticky-head": true }, /* @__PURE__ */ react_default.createElement("table", { className: "wb-table rres-summary-table", "aria-label": "资源使用汇总" }, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-visually-hidden" }, "本次涉及资源在所选时间范围内的汇总"), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "方案 / 涉及资源"), fields13.map((field) => /* @__PURE__ */ react_default.createElement("th", { scope: "col", key: field }, WorkbenchTerms_default.resource_metric_labels[field], field.endsWith("_hours") && /* @__PURE__ */ react_default.createElement("small", null, "小时"))), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "需关注的资源"))), /* @__PURE__ */ react_default.createElement("tbody", null, [
+    return /* @__PURE__ */ react_default.createElement("div", { className: "rres-summary" }, /* @__PURE__ */ react_default.createElement("div", { className: "wb-table-frame", "data-sticky-head": true }, /* @__PURE__ */ react_default.createElement("table", { className: "wb-table rres-summary-table", "aria-label": "资源使用汇总" }, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-visually-hidden" }, "本次涉及资源在所选时间范围内的汇总"), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "方案 / 涉及资源"), fields11.map((field) => /* @__PURE__ */ react_default.createElement("th", { scope: "col", key: field }, WorkbenchTerms_default.resource_metric_labels[field], field.endsWith("_hours") && /* @__PURE__ */ react_default.createElement("small", null, "小时"))), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "需关注的资源"))), /* @__PURE__ */ react_default.createElement("tbody", null, [
       ["before", "对比基准"],
       ["after", "所选方案"]
     ].map(([side, label3]) => {
       const value6 = data.summary[side], absent = side === "before" && data.baseline.state !== "available";
-      return /* @__PURE__ */ react_default.createElement("tr", { key: side }, /* @__PURE__ */ react_default.createElement("th", { scope: "row" }, label3, /* @__PURE__ */ react_default.createElement("small", null, absent ? "无对比方案" : "已安排 " + scalar(value6.used_resource_count) + " / 涉及 " + scalar(value6.resource_count) + " " + unit)), fields13.map((field) => /* @__PURE__ */ react_default.createElement("td", { key: field }, absent && field !== "available_hours" ? "无对比方案" : /* @__PURE__ */ react_default.createElement(Metric4, { value: value6, field }), side === "after" && /* @__PURE__ */ react_default.createElement("small", null, differenceText(data.summary, field)))), /* @__PURE__ */ react_default.createElement("td", null, [
+      return /* @__PURE__ */ react_default.createElement("tr", { key: side }, /* @__PURE__ */ react_default.createElement("th", { scope: "row" }, label3, /* @__PURE__ */ react_default.createElement("small", null, absent ? "无对比方案" : "已安排 " + scalar(value6.used_resource_count) + " / 涉及 " + scalar(value6.resource_count) + " " + unit)), fields11.map((field) => /* @__PURE__ */ react_default.createElement("td", { key: field }, absent && field !== "available_hours" ? "无对比方案" : /* @__PURE__ */ react_default.createElement(Metric4, { value: value6, field }), side === "after" && /* @__PURE__ */ react_default.createElement("small", null, differenceText(data.summary, field)))), /* @__PURE__ */ react_default.createElement("td", null, [
         "high_pressure_count",
         "off_shift_actual_work_count",
         "zero_capacity_reservation_count",
@@ -44713,13 +44455,13 @@
     })))));
   }
   function Calculation({ data }) {
-    const fields13 = ["summed_load_hours", "demand_ratio", "balance_cv"];
-    return /* @__PURE__ */ react_default.createElement("details", { className: "rres-basis" }, /* @__PURE__ */ react_default.createElement("summary", null, "详细占用统计与计算说明"), /* @__PURE__ */ react_default.createElement("div", { className: "wb-table-frame", "data-sticky-head": true }, /* @__PURE__ */ react_default.createElement("table", { className: "wb-table" }, /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "方案"), fields13.map((field) => /* @__PURE__ */ react_default.createElement("th", { scope: "col", key: field }, WorkbenchTerms_default.resource_metric_labels[field], field.endsWith("_hours") && /* @__PURE__ */ react_default.createElement("small", null, "小时"))), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "班表资料"))), /* @__PURE__ */ react_default.createElement("tbody", null, [
+    const fields11 = ["summed_load_hours", "demand_ratio", "balance_cv"];
+    return /* @__PURE__ */ react_default.createElement("details", { className: "rres-basis" }, /* @__PURE__ */ react_default.createElement("summary", null, "详细占用统计与计算说明"), /* @__PURE__ */ react_default.createElement("div", { className: "wb-table-frame", "data-sticky-head": true }, /* @__PURE__ */ react_default.createElement("table", { className: "wb-table" }, /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "方案"), fields11.map((field) => /* @__PURE__ */ react_default.createElement("th", { scope: "col", key: field }, WorkbenchTerms_default.resource_metric_labels[field], field.endsWith("_hours") && /* @__PURE__ */ react_default.createElement("small", null, "小时"))), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "班表资料"))), /* @__PURE__ */ react_default.createElement("tbody", null, [
       ["before", "对比基准"],
       ["after", "所选方案"]
     ].map(([side, label3]) => {
       const value6 = data.summary[side], absent = side === "before" && data.baseline.state !== "available";
-      return /* @__PURE__ */ react_default.createElement("tr", { key: side }, /* @__PURE__ */ react_default.createElement("th", { scope: "row" }, label3), fields13.map((field) => /* @__PURE__ */ react_default.createElement("td", { key: field }, absent ? "无对比方案" : /* @__PURE__ */ react_default.createElement(Metric4, { value: value6, field }), side === "after" && /* @__PURE__ */ react_default.createElement("small", null, differenceText(data.summary, field)))), /* @__PURE__ */ react_default.createElement("td", null, "已保存 ", scalar(value6.known_capacity_count), " · 待确认 ", scalar(value6.unknown_capacity_count), " 个"));
+      return /* @__PURE__ */ react_default.createElement("tr", { key: side }, /* @__PURE__ */ react_default.createElement("th", { scope: "row" }, label3), fields11.map((field) => /* @__PURE__ */ react_default.createElement("td", { key: field }, absent ? "无对比方案" : /* @__PURE__ */ react_default.createElement(Metric4, { value: value6, field }), side === "after" && /* @__PURE__ */ react_default.createElement("small", null, differenceText(data.summary, field)))), /* @__PURE__ */ react_default.createElement("td", null, "已保存 ", scalar(value6.known_capacity_count), " · 待确认 ", scalar(value6.unknown_capacity_count), " 个"));
     })))), /* @__PURE__ */ react_default.createElement("p", null, "可排总时长按保存的班表计算（人员按同时看机上限折算机位总时长）。班表内已占时间只统计工作时段内的占用，超出上限的计划安排另计冲突；工序总工时按各道工序累加。两项分别除以可排总时长得到班表内占用比例与工序合计占用比例。"), /* @__PURE__ */ react_default.createElement("p", null, "本明细的高负荷关注线为 ≥", WorkbenchFormat_default.percent(data.filters.pressure_threshold), "；负荷不均度数值越小，代表各设备或人员的忙闲越均匀。"), /* @__PURE__ */ react_default.createElement("p", null, "非工作时段时长单列在详情中（含跨夜保留安排与已保存的班外现场报工），不计入班表内占用。热力图分页只改变当前显示时段。"));
   }
   function Coverage2({ data }) {
@@ -44749,8 +44491,8 @@
     return WorkbenchFormat_default.resourceLabel(data.resource_business_codes[ref], label3);
   }
   function ResourceTable({ data, definitions, onFocus: onFocus2, onDrill }) {
-    const fields13 = ["available_hours", "occupied_hours", "utilization_ratio"], extraFields = ["summed_load_hours", "demand_ratio", "outside_calendar_hours", "overlap_hours"];
-    return /* @__PURE__ */ react_default.createElement("div", { className: "rc-table wb-table-frame rres-table-frame", "data-sticky-head": true, "data-sticky-actions": true }, /* @__PURE__ */ react_default.createElement("table", { className: "wb-table rres-resource-table", "aria-label": "逐项资源影响" }, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-visually-hidden" }, "所选方案、对比基准及差值，范围沿用上方时间选择"), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col", className: "wb-col-key" }, WorkbenchTerms_default.resource_kinds[data.filters.resource_kind], " / 逐日明细"), fields13.map((field) => /* @__PURE__ */ react_default.createElement("th", { scope: "col", key: field }, WorkbenchTerms_default.resource_metric_labels[field], field.endsWith("_hours") && /* @__PURE__ */ react_default.createElement("small", null, "小时"))), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "详细占用统计"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "单日最高占用比例 / 异常"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", className: "wb-col-actions" }, "定位甘特"))), /* @__PURE__ */ react_default.createElement("tbody", null, data.items.map((row) => /* @__PURE__ */ react_default.createElement("tr", { key: row.resource_ref, "data-decision-resource": row.resource_ref }, /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-key" }, /* @__PURE__ */ react_default.createElement("strong", null, resourceText3(data, row.resource_ref, row.label)), /* @__PURE__ */ react_default.createElement(Button, { icon: "calendar-days", className: "mini", disabled: !onFocus2, onClick: () => onFocus2(row) }, "查看逐日")), fields13.map((field) => /* @__PURE__ */ react_default.createElement("td", { key: field }, /* @__PURE__ */ react_default.createElement(Pair, { row, field, absent: data.baseline.state !== "available" }))), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement("details", { className: "rres-day-facts" }, /* @__PURE__ */ react_default.createElement("summary", null, "查看统计"), extraFields.map((field) => /* @__PURE__ */ react_default.createElement("div", { key: field }, /* @__PURE__ */ react_default.createElement("strong", null, WorkbenchTerms_default.resource_metric_labels[field], field.endsWith("_hours") && " · 小时"), /* @__PURE__ */ react_default.createElement(Pair, { row, field, absent: data.baseline.state !== "available" }))))), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(Pair, { row, field: "peak_utilization", absent: data.baseline.state !== "available" }), /* @__PURE__ */ react_default.createElement(
+    const fields11 = ["available_hours", "occupied_hours", "utilization_ratio"], extraFields = ["summed_load_hours", "demand_ratio", "outside_calendar_hours", "overlap_hours"];
+    return /* @__PURE__ */ react_default.createElement("div", { className: "rc-table wb-table-frame rres-table-frame", "data-sticky-head": true, "data-sticky-actions": true }, /* @__PURE__ */ react_default.createElement("table", { className: "wb-table rres-resource-table", "aria-label": "逐项资源影响" }, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-visually-hidden" }, "所选方案、对比基准及差值，范围沿用上方时间选择"), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col", className: "wb-col-key" }, WorkbenchTerms_default.resource_kinds[data.filters.resource_kind], " / 逐日明细"), fields11.map((field) => /* @__PURE__ */ react_default.createElement("th", { scope: "col", key: field }, WorkbenchTerms_default.resource_metric_labels[field], field.endsWith("_hours") && /* @__PURE__ */ react_default.createElement("small", null, "小时"))), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "详细占用统计"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "单日最高占用比例 / 异常"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", className: "wb-col-actions" }, "定位甘特"))), /* @__PURE__ */ react_default.createElement("tbody", null, data.items.map((row) => /* @__PURE__ */ react_default.createElement("tr", { key: row.resource_ref, "data-decision-resource": row.resource_ref }, /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-key" }, /* @__PURE__ */ react_default.createElement("strong", null, resourceText3(data, row.resource_ref, row.label)), /* @__PURE__ */ react_default.createElement(Button, { icon: "calendar-days", className: "mini", disabled: !onFocus2, onClick: () => onFocus2(row) }, "查看逐日")), fields11.map((field) => /* @__PURE__ */ react_default.createElement("td", { key: field }, /* @__PURE__ */ react_default.createElement(Pair, { row, field, absent: data.baseline.state !== "available" }))), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement("details", { className: "rres-day-facts" }, /* @__PURE__ */ react_default.createElement("summary", null, "查看统计"), extraFields.map((field) => /* @__PURE__ */ react_default.createElement("div", { key: field }, /* @__PURE__ */ react_default.createElement("strong", null, WorkbenchTerms_default.resource_metric_labels[field], field.endsWith("_hours") && " · 小时"), /* @__PURE__ */ react_default.createElement(Pair, { row, field, absent: data.baseline.state !== "available" }))))), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(Pair, { row, field: "peak_utilization", absent: data.baseline.state !== "available" }), /* @__PURE__ */ react_default.createElement(
       SideFlags,
       {
         before: row.before,
@@ -44795,7 +44537,7 @@
     }), /* @__PURE__ */ react_default.createElement(Reasons2, { rows: value6.issues }));
   }
   function Days({ result, live, query: query3, definitions, onQuery, onRefresh, onClose, onDrill }) {
-    const data = result.data, fields13 = ["available_hours", "occupied_hours", "utilization_ratio"], extraFields = ["summed_load_hours", "demand_ratio", "outside_calendar_hours", "overlap_hours"];
+    const data = result.data, fields11 = ["available_hours", "occupied_hours", "utilization_ratio"], extraFields = ["summed_load_hours", "demand_ratio", "outside_calendar_hours", "overlap_hours"];
     return /* @__PURE__ */ react_default.createElement("section", { className: "rres-days", "aria-label": "资源逐日数值明细" }, /* @__PURE__ */ react_default.createElement("div", { className: "rc-heading" }, /* @__PURE__ */ react_default.createElement("h3", null, WorkbenchTerms_default.resource_kinds[data.resource.kind], " · ", resourceText3(data, data.resource.ref, data.resource.label), " · 逐日数值明细"), /* @__PURE__ */ react_default.createElement("div", { className: "rc-tools" }, /* @__PURE__ */ react_default.createElement(
       Export,
       {
@@ -44805,7 +44547,7 @@
         filterQuery: { ...query3, ...data.filters },
         onRefresh
       }
-    ), /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "aria-label": "关闭资源逐日明细", onClick: onClose }))), /* @__PURE__ */ react_default.createElement("div", { className: "rc-table wb-table-frame rres-table-frame", "data-sticky-head": true, "data-sticky-actions": true }, /* @__PURE__ */ react_default.createElement("table", { className: "wb-table rres-days-table", "aria-label": "单资源逐日占用与重叠" }, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-visually-hidden" }, "逐日数值明细、保存的工序安排与重叠定位"), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col", className: "wb-col-key" }, "日期"), fields13.map((field) => /* @__PURE__ */ react_default.createElement("th", { key: field, scope: "col" }, WorkbenchTerms_default.resource_metric_labels[field], field.endsWith("_hours") && /* @__PURE__ */ react_default.createElement("small", null, "小时"))), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "详细占用统计"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "安排明细 / 异常"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", className: "wb-col-actions" }, "定位"))), /* @__PURE__ */ react_default.createElement("tbody", null, data.items.map((day) => {
+    ), /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "aria-label": "关闭资源逐日明细", onClick: onClose }))), /* @__PURE__ */ react_default.createElement("div", { className: "rc-table wb-table-frame rres-table-frame", "data-sticky-head": true, "data-sticky-actions": true }, /* @__PURE__ */ react_default.createElement("table", { className: "wb-table rres-days-table", "aria-label": "单资源逐日占用与重叠" }, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-visually-hidden" }, "逐日数值明细、保存的工序安排与重叠定位"), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col", className: "wb-col-key" }, "日期"), fields11.map((field) => /* @__PURE__ */ react_default.createElement("th", { key: field, scope: "col" }, WorkbenchTerms_default.resource_metric_labels[field], field.endsWith("_hours") && /* @__PURE__ */ react_default.createElement("small", null, "小时"))), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "详细占用统计"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "安排明细 / 异常"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", className: "wb-col-actions" }, "定位"))), /* @__PURE__ */ react_default.createElement("tbody", null, data.items.map((day) => {
       return /* @__PURE__ */ react_default.createElement(
         "tr",
         {
@@ -44814,7 +44556,7 @@
           "data-selected": query3.focus_date === day.date || void 0
         },
         /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-key" }, /* @__PURE__ */ react_default.createElement("strong", null, WorkbenchFormat_default.date(day.date))),
-        fields13.map((field) => /* @__PURE__ */ react_default.createElement("td", { key: field }, /* @__PURE__ */ react_default.createElement(Pair, { row: day, field, absent: data.baseline.state !== "available" }))),
+        fields11.map((field) => /* @__PURE__ */ react_default.createElement("td", { key: field }, /* @__PURE__ */ react_default.createElement(Pair, { row: day, field, absent: data.baseline.state !== "available" }))),
         /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement("details", { className: "rres-day-facts" }, /* @__PURE__ */ react_default.createElement("summary", null, "查看统计"), extraFields.map((field) => /* @__PURE__ */ react_default.createElement("div", { key: field }, /* @__PURE__ */ react_default.createElement("strong", null, WorkbenchTerms_default.resource_metric_labels[field], field.endsWith("_hours") && " · 小时"), /* @__PURE__ */ react_default.createElement(Pair, { row: day, field, absent: data.baseline.state !== "available" }))))),
         /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(
           SideFlags,
@@ -45443,7 +45185,7 @@
         revealToken: activeReveal,
         onRevealed: consumeReveal
       }
-    ), data && /* @__PURE__ */ react_default.createElement("details", { className: "rres-statistics" }, /* @__PURE__ */ react_default.createElement("summary", null, "数据来源"), /* @__PURE__ */ react_default.createElement("div", { className: "rres-full-table" }, /* @__PURE__ */ react_default.createElement("h3", null, "统计范围详细对照 · ", data.page.total, " 个资源"), /* @__PURE__ */ react_default.createElement(Summary4, { data, definitions: overview.metric_definitions }), data.items.length ? /* @__PURE__ */ react_default.createElement(
+    ), data && /* @__PURE__ */ react_default.createElement("details", { className: "rres-statistics" }, /* @__PURE__ */ react_default.createElement("summary", null, "资源统计明细与计算依据"), /* @__PURE__ */ react_default.createElement("div", { className: "rres-full-table" }, /* @__PURE__ */ react_default.createElement("h3", null, "统计范围详细对照 · ", data.page.total, " 个资源"), /* @__PURE__ */ react_default.createElement(Summary4, { data, definitions: overview.metric_definitions }), data.items.length ? /* @__PURE__ */ react_default.createElement(
       ResourceTable,
       {
         data,
@@ -46905,7 +46647,7 @@
           enabled: enabled && chainReady
         }
       )),
-      /* @__PURE__ */ react_default.createElement("details", { className: "rd-delivery-source" }, /* @__PURE__ */ react_default.createElement("summary", null, "数据来源"), data && /* @__PURE__ */ react_default.createElement(Summary6, { data }))
+      /* @__PURE__ */ react_default.createElement("details", { className: "rd-delivery-source" }, /* @__PURE__ */ react_default.createElement("summary", null, "批次交付对比与计算范围"), data && /* @__PURE__ */ react_default.createElement(Summary6, { data }))
     );
   }
   var RunDecisionDetails = {
@@ -46952,12 +46694,11 @@
     ["differences", "方案差异"],
     ["resources", "资源占用"],
     ["process", "计算过程"],
-    ["preparation", "准备与切换"]
-  ];
-  var secondaryTabs = [
+    ["preparation", "准备与切换"],
     ["metrics", "全部指标"],
     ["completion", "工序安排"]
   ];
+  var comparisonPanels = [...comparisonTabs.map(([key3]) => key3), "changeovers"];
   var tabAliases = { batches: "delivery", operations: "differences" };
   var panelTab = (panel) => panel === "changeovers" ? "preparation" : panel;
   function CandidateBasis({ candidate, definitions, onCompletion, onProcess, disabled }) {
@@ -47300,11 +47041,12 @@
     const initialDetails = initialContext.detail_queries === void 0 ? {} : initialContext.detail_queries;
     const [tab, updateTab] = react_default.useState(() => {
       const requested = tabAliases[initialContext.comparison_tab] || initialContext.comparison_tab;
-      return [...comparisonTabs, ...secondaryTabs, ["changeovers"]].some((row) => row[0] === requested) ? requested : "delivery";
+      return comparisonPanels.includes(requested) ? requested : "delivery";
     });
     const [visitedPanels, setVisitedPanels] = react_default.useState(() => [tab]);
     function chooseTab(value6) {
       if (value6 !== tab) unlockSidebar();
+      if (value6 === "metrics") setFullPaused(false);
       updateTab(value6);
       setVisitedPanels((current2) => current2.includes(value6) ? current2 : [...current2, value6]);
     }
@@ -47834,23 +47576,24 @@
       () => ({ entries: activePinEntries, errors: activePinErrors }),
       [activePinEntries, activePinErrors]
     );
+    const loading = lookup.loading || read16.loading;
+    const refreshDisabled = !runRef && !canLookup || loading || pinBusy;
     react_default.useLayoutEffect(() => {
       const owner2 = focusOwner.current;
       if (owner2 && !owner2.isConnected)
         owner2.ownerDocument.getElementById(data ? "rd-tab-" + primaryTab : "rd-refresh").focus({ preventScroll: true });
     }, [panelIdentity, stale2, subjectSwitching]);
     react_default.useLayoutEffect(() => {
-      if (lookup.loading || read16.loading) return;
+      if (loading) return;
       const owner2 = focusOwner.current;
       if (owner2 && owner2.isConnected && !owner2.disabled && owner2.ownerDocument.activeElement === owner2.ownerDocument.body) {
         owner2.focus({ preventScroll: true });
       }
-    }, [lookup.loading, read16.loading]);
-    return /* @__PURE__ */ react_default.createElement("div", { className: "plana run-candidate-workspace rd-workspace", ref: workspaceRef, "data-run-decision-workspace": true }, /* @__PURE__ */ react_default.createElement("div", { className: "rc-heading rd-heading scheduling-page-tools" }, /* @__PURE__ */ react_default.createElement("div", { className: "rd-page-heading" }, /* @__PURE__ */ react_default.createElement("h2", { className: "rd-page-title" }, headerTitle), (runStatus || data && data.run.state) && /* @__PURE__ */ react_default.createElement("span", { className: "rd-run-state" }, WorkbenchTerms_default.run_status(runStatus || data.run.state)), runTiming && /* @__PURE__ */ react_default.createElement("span", { className: "rd-run-state" }, "处理用时 ", RunPresentation_default.elapsed(runTiming))), /* @__PURE__ */ react_default.createElement("div", { className: "rc-tools rd-header-tools" }, navigation2, /* @__PURE__ */ react_default.createElement("div", { className: "rc-tools rd-return-tools" }, /* @__PURE__ */ react_default.createElement(
+    }, [loading]);
+    return /* @__PURE__ */ react_default.createElement("div", { className: "plana run-candidate-workspace rd-workspace", ref: workspaceRef, "data-run-decision-workspace": true }, /* @__PURE__ */ react_default.createElement("div", { className: "rc-heading rd-heading scheduling-page-tools" }, /* @__PURE__ */ react_default.createElement("div", { className: "rd-page-heading" }, /* @__PURE__ */ react_default.createElement("h2", { className: "rd-page-title" }, headerTitle), (runStatus || data && data.run.state) && /* @__PURE__ */ react_default.createElement("span", { className: "rd-run-state" }, WorkbenchTerms_default.run_status(runStatus || data.run.state)), runTiming && /* @__PURE__ */ react_default.createElement("span", { className: "rd-run-state" }, "处理用时 ", RunPresentation_default.elapsed(runTiming))), /* @__PURE__ */ react_default.createElement("div", { className: "rc-tools rd-header-tools" }, navigation2, /* @__PURE__ */ react_default.createElement("div", { className: "rc-nav" }, /* @__PURE__ */ react_default.createElement(
       Button,
       {
         icon: "chevron-left",
-        className: "btn link",
         disabled: pinLocked,
         onClick: () => onNavigate(runHistoryReturn.view, runHistoryReturn.context, runHistoryReturn.options)
       },
@@ -47859,12 +47602,11 @@
       Button,
       {
         icon: "chevron-left",
-        className: "btn link",
         disabled: pinLocked,
         onClick: () => onNavigate(comparison.view, comparison.context)
       },
       "返回原比较"
-    )), /* @__PURE__ */ react_default.createElement("div", { className: "rc-tools rd-scope-tools" }, data && /* @__PURE__ */ react_default.createElement(
+    )), /* @__PURE__ */ react_default.createElement("div", { className: "rc-actions" }, data && /* @__PURE__ */ react_default.createElement(
       Export,
       {
         key: read16.result ? read16.result.meta.snapshot_ref : "unavailable",
@@ -47879,11 +47621,10 @@
         icon: "refresh-cw",
         id: "rd-refresh",
         "aria-label": "刷新方案对比",
-        disabled: !runRef && !canLookup || pinLocked,
-        busy: lookup.loading || read16.loading,
+        disabled: refreshDisabled || pinKey.unconfirmed,
         onClick: reload
       }
-    )))), /* @__PURE__ */ react_default.createElement(RunCandidateControls_default.ErrorBox, { error: lookup.error || read16.error }), (read16.loading || lookup.loading) && /* @__PURE__ */ react_default.createElement("p", { className: "rc-muted", role: "status" }, "正在读取本次全部候选及推荐依据。"), !runRef && !initialContext.candidate_ref && /* @__PURE__ */ react_default.createElement("p", { className: "rc-empty" }, "请从排产记录打开需要比较的候选方案。"), /* @__PURE__ */ react_default.createElement(RunCandidateControls_default.ErrorBox, { error: pinError }), pinKey.unconfirmed && (() => {
+    )))), /* @__PURE__ */ react_default.createElement(RunCandidateControls_default.ErrorBox, { error: lookup.error || read16.error }), loading && /* @__PURE__ */ react_default.createElement("p", { className: "rc-muted", role: "status" }, "正在读取本次全部候选及推荐依据。"), !runRef && !initialContext.candidate_ref && /* @__PURE__ */ react_default.createElement("p", { className: "rc-empty" }, "请从排产记录打开需要比较的候选方案。"), /* @__PURE__ */ react_default.createElement(RunCandidateControls_default.ErrorBox, { error: pinError }), pinKey.unconfirmed && (() => {
       const pending2 = pinKey.frozen();
       const label3 = pending2.meta.replanAfter ? "钉死并重新排产" : pending2.payload.pinned ? "钉死" : "解除钉死";
       return /* @__PURE__ */ react_default.createElement("div", { className: "rc-notice", role: "status", "data-decision-pin-pending": true }, /* @__PURE__ */ react_default.createElement("span", null, pinExpired ? "上次「" + pending2.meta.batchId + " " + label3 + "」已超过 24 小时，不能直接重发，请先刷新页面核对最新结果或放弃本次未确认操作。" : "上次「" + pending2.meta.batchId + " " + label3 + "」尚未收到结果，请点「重试并核对结果」（不会重复执行）。"), pinExpired ? /* @__PURE__ */ react_default.createElement(
@@ -47892,8 +47633,7 @@
           icon: "refresh-cw",
           className: "btn primary",
           "data-decision-pin-refresh": true,
-          disabled: !runRef && !canLookup || pinBusy,
-          busy: lookup.loading || read16.loading,
+          disabled: refreshDisabled,
           onClick: reload
         },
         "刷新核对最新结果"
@@ -48002,54 +47742,17 @@
       onAdopted: handleAdopted,
       externalLocked: pinLocked,
       onLockChange: handleAdoptionLock
-    })))), data && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("section", { className: "rd-candidate-section", "aria-label": "方案对比结果" }, /* @__PURE__ */ react_default.createElement("div", { className: "rc-heading rd-result-nav" }, /* @__PURE__ */ react_default.createElement(
-      "div",
+    })))), data && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("section", { className: "rd-candidate-section", "aria-label": "方案对比结果" }, /* @__PURE__ */ react_default.createElement(
+      RunCandidateControls_default.DetailTabs,
       {
-        className: "rc-tabs rd-result-tabs",
-        role: "tablist",
-        "aria-label": "方案对比明细",
-        onKeyDown: (event) => {
-          const index = Math.max(
-            0,
-            comparisonTabs.findIndex((row) => row[0] === primaryTab)
-          ), next = event.key === "ArrowRight" ? (index + 1) % comparisonTabs.length : event.key === "ArrowLeft" ? (index + comparisonTabs.length - 1) % comparisonTabs.length : event.key === "Home" ? 0 : event.key === "End" ? comparisonTabs.length - 1 : null;
-          if (next !== null) {
-            event.preventDefault();
-            chooseTab(comparisonTabs[next][0]);
-            event.currentTarget.querySelector("#rd-tab-" + comparisonTabs[next][0]).focus();
-          }
-        }
-      },
-      comparisonTabs.map(([value6, label3]) => /* @__PURE__ */ react_default.createElement(
-        Button,
-        {
-          key: value6,
-          role: "tab",
-          id: "rd-tab-" + value6,
-          "aria-selected": primaryTab === value6,
-          "data-wb-print-value": primaryTab === value6 ? "" : void 0,
-          "aria-controls": "rd-result-panel",
-          tabIndex: primaryTab === value6 ? 0 : -1,
-          onClick: () => chooseTab(value6 === "preparation" && primaryTab === "preparation" ? tab : value6)
-        },
-        label3
-      ))
-    ), /* @__PURE__ */ react_default.createElement("div", { className: "rc-tools rd-secondary-views", role: "group", "aria-label": "更多结果" }, secondaryTabs.map(([value6, label3]) => /* @__PURE__ */ react_default.createElement(
-      Button,
-      {
-        key: value6,
-        className: "btn link",
-        id: "rd-tab-" + value6,
-        "aria-pressed": tab === value6,
-        "data-wb-print-value": tab === value6 ? "" : void 0,
-        "aria-controls": "rd-result-panel",
-        onClick: () => {
-          chooseTab(value6);
-          if (value6 === "metrics") setFullPaused(false);
-        }
-      },
-      label3
-    )))), /* @__PURE__ */ react_default.createElement("div", { id: "rd-result-panel", role: "tabpanel", "aria-labelledby": "rd-tab-" + primaryTab }, primaryTab === "preparation" && /* @__PURE__ */ react_default.createElement("div", { className: "rc-tabs rd-preparation-tabs", role: "group", "aria-label": "准备与切换内容" }, [
+        label: "方案对比明细",
+        prefix: "rd-tab-",
+        panel: "rd-result-panel",
+        choices: comparisonTabs,
+        active: primaryTab,
+        onChange: (value6) => chooseTab(value6 === primaryTab ? tab : value6)
+      }
+    ), /* @__PURE__ */ react_default.createElement("div", { id: "rd-result-panel", role: "tabpanel", "aria-labelledby": "rd-tab-" + primaryTab }, primaryTab === "preparation" && /* @__PURE__ */ react_default.createElement("div", { className: "rc-tabs rd-preparation-tabs", role: "group", "aria-label": "准备与切换内容" }, [
       ["preparation", "准备需求"],
       ["changeovers", "工种切换"]
     ].map(([value6, label3]) => /* @__PURE__ */ react_default.createElement(
@@ -48061,7 +47764,7 @@
         onClick: () => chooseTab(value6)
       },
       label3
-    ))), tab === "differences" && (subjectSwitching ? /* @__PURE__ */ react_default.createElement("p", { className: "rc-muted", role: "status", "data-difference-loading": true }, "正在读取对照…") : !sameCandidate && /* @__PURE__ */ react_default.createElement(DifferenceSummary, { data, busy: stale2 })), [...comparisonTabs, ...secondaryTabs, ["changeovers"]].filter(([panel]) => visitedPanels.includes(panel)).map(([panel]) => /* @__PURE__ */ react_default.createElement("div", { key: panel + ":" + panelIdentity, hidden: tab !== panel, "data-decision-panel": panel }, panel === "metrics" ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(
+    ))), tab === "differences" && (subjectSwitching ? /* @__PURE__ */ react_default.createElement("p", { className: "rc-muted", role: "status", "data-difference-loading": true }, "正在读取对照…") : !sameCandidate && /* @__PURE__ */ react_default.createElement(DifferenceSummary, { data, busy: stale2 })), comparisonPanels.filter((panel) => visitedPanels.includes(panel)).map((panel) => /* @__PURE__ */ react_default.createElement("div", { key: panel + ":" + panelIdentity, hidden: tab !== panel, "data-decision-panel": panel }, panel === "metrics" ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(
       FullReadStatus,
       {
         read: fullRead,
@@ -48251,8 +47954,7 @@
       Button,
       {
         transfer: "export",
-        busy: exported.busy,
-        disabled: !d,
+        disabled: !d || exported.busy,
         onClick: () => {
           setFormat("csv");
           if (!stale2) exported.clear();
@@ -48263,7 +47965,7 @@
       ResourceControls_default.Modal,
       {
         title: "导出候选方案",
-        icon: "download",
+        icon: "file-output",
         onClose: cancel,
         footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { onClick: cancel }, exported.busy ? "取消导出" : "取消"), stale2 && /* @__PURE__ */ react_default.createElement(
           Button,
@@ -48305,6 +48007,11 @@
       ), text7))), /* @__PURE__ */ react_default.createElement("p", null, /* @__PURE__ */ react_default.createElement("strong", null, d.candidate.label)), /* @__PURE__ */ react_default.createElement("p", null, "导出当前读取范围全部安排与未安排记录：安排 ", d.task_count, " 道，未安排 ", d.unplanned_operation_count, " 道", extraDelivery > 0 ? "，另含无工序批次交付 " + extraDelivery + " 批（CSV 追加批次交付行，XLSX 见批次超期核对表）" : "", "。搜索不改变导出范围。"), /* @__PURE__ */ react_default.createElement(RunCandidateControls_default.ErrorBox, { error: exported.error }))
     ));
   }
+  var taskTabs = [
+    ["tasks", "任务安排", "chart-gantt"],
+    ["unplanned", "未安排明细", "circle-alert"]
+  ];
+  var candidateTabs = [...taskTabs, ["delivery", "交付风险", "circle-alert"], ["history", "采用记录", "history"]];
   function Session({ view: view2, initialContext, onNavigate, renderAdoption, renderTrial, navigation: navigation2, runHistoryReturn }) {
     const M = RunCandidateModel_default, F = WorkbenchFormat_default, Analysis = RunCandidateAnalysis_default;
     const pageLocate = WorkbenchPageContext_default.usePageLocate();
@@ -48336,10 +48043,9 @@
       const segment = rowRef && Number.isSafeInteger(initialContext.selected_segment_index) && initialContext.selected_segment_index >= 0 ? initialContext.selected_segment_index : null;
       return { rowRef, segment, operationRef, revealPage: pageLocate.locateBoard, crossPage: pageLocate.locateBoard };
     });
+    const detailTabs = view2 === "delay" || isReference ? taskTabs : candidateTabs;
     const [tab, setTab] = react_default.useState(
-      (view2 === "delay" ? ["tasks", "unplanned"] : ["tasks", "unplanned", "delivery", "history"]).includes(
-        initialContext.candidate_tab
-      ) ? initialContext.candidate_tab : "tasks"
+      () => detailTabs.some(([key3]) => key3 === initialContext.candidate_tab) ? initialContext.candidate_tab : "tasks"
     ), [revision, refresh2] = react_default.useReducer((v) => v + 1, 0);
     const [analysisPaused, setAnalysisPaused] = react_default.useState(false), [historyPaused, setHistoryPaused] = react_default.useState(false);
     const [detailsOpen, setDetailsOpen] = react_default.useState(
@@ -48652,8 +48358,7 @@
     }
     function collapseDetails() {
       setDetailsOpen(false);
-      const button = detailsToggle.current && detailsToggle.current.querySelector("button");
-      if (button) button.focus();
+      detailsToggle.current.focus();
     }
     function lastOperation(task, nextFocus, segIndex = null) {
       const targetSeg = Number.isInteger(segIndex) && segIndex >= 0 ? segIndex : null;
@@ -48774,7 +48479,6 @@
       Button,
       {
         icon: "chevron-left",
-        className: "btn link",
         onClick: () => comparison ? onNavigate(comparison.view, comparison.context) : onNavigate("analysis", {
           run_ref: runRef,
           candidate_ref: candidateRef,
@@ -48788,7 +48492,6 @@
       Button,
       {
         icon: "chevron-left",
-        className: "btn link",
         onClick: () => onNavigate(runHistoryReturn.view, runHistoryReturn.context, runHistoryReturn.options)
       },
       "返回排产记录"
@@ -48801,8 +48504,7 @@
       {
         icon: "refresh-cw",
         "aria-label": rangeSide.refresh,
-        disabled: invalid2 || !runRef && !candidateRef,
-        busy: read16.loading || directory.loading,
+        disabled: invalid2 || !runRef && !candidateRef || read16.loading || directory.loading,
         onClick: reload
       }
     )))), invalid2 && /* @__PURE__ */ react_default.createElement(RunCandidateControls_default.ErrorBox, { error: failure("记录编号无效，请从排产记录重新打开。") }), !runRef && !candidateRef && /* @__PURE__ */ react_default.createElement("div", { className: "rc-empty", role: "status" }, "请从排产记录里打开候选方案。"), runRef && !isReference && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(RunCandidateControls_default.ErrorBox, { error: directory.error }), /* @__PURE__ */ react_default.createElement(
@@ -48914,19 +48616,20 @@
               subject: rangeSide.subject,
               expanded,
               onToggleExpanded: toggle2,
-              toolbarActions: view2 === "gantt" && /* @__PURE__ */ react_default.createElement("span", { ref: detailsToggle }, /* @__PURE__ */ react_default.createElement(
+              toolbarActions: view2 === "gantt" && /* @__PURE__ */ react_default.createElement(
                 Button,
                 {
+                  ref: detailsToggle,
                   icon: detailsOpen ? "panel-right-close" : "panel-right-open",
                   "aria-expanded": detailsOpen,
-                  "aria-controls": "candidate-gantt-detail",
+                  "aria-controls": detailsOpen ? "candidate-gantt-detail" : void 0,
                   onClick: () => {
                     if (!detailsOpen) setDetailRevealOnMount(true);
                     setDetailsOpen(!detailsOpen);
                   }
                 },
-                detailsOpen ? "收起详情" : "详情"
-              ))
+                "详情"
+              )
             }
           )), detailVisible && /* @__PURE__ */ react_default.createElement(
             RunCandidateControls_default.Detail,
@@ -48949,41 +48652,17 @@
           ))
         }
       );
-    })(), /* @__PURE__ */ react_default.createElement("section", { "aria-label": rangeSide.subject + "明细" }, /* @__PURE__ */ react_default.createElement("div", { className: "rc-heading" }, /* @__PURE__ */ react_default.createElement(
-      "div",
+    })(), /* @__PURE__ */ react_default.createElement("section", { "aria-label": rangeSide.subject + "明细" }, /* @__PURE__ */ react_default.createElement(
+      RunCandidateControls_default.DetailTabs,
       {
-        role: "tablist",
-        className: "rc-tabs",
-        "aria-label": rangeSide.subject + "明细类别",
-        onKeyDown: (event) => {
-          if (event.altKey || event.ctrlKey || event.metaKey) return;
-          const tabs3 = Array.from(event.currentTarget.querySelectorAll('[role="tab"]')), index = tabs3.indexOf(document.activeElement);
-          const target5 = event.key === "Home" ? 0 : event.key === "End" ? tabs3.length - 1 : event.key === "ArrowRight" ? (index + 1) % tabs3.length : event.key === "ArrowLeft" ? (index + tabs3.length - 1) % tabs3.length : -1;
-          if (target5 >= 0) {
-            event.preventDefault();
-            tabs3[target5].focus();
-            tabs3[target5].click();
-          }
-        }
-      },
-      ["tasks", "unplanned", ...view2 === "delay" || isReference ? [] : ["delivery", "history"]].map(
-        (t) => /* @__PURE__ */ react_default.createElement(
-          Button,
-          {
-            key: t,
-            role: "tab",
-            id: "rc-detail-tab-" + t,
-            "aria-controls": "rc-detail-panel",
-            tabIndex: tab === t ? 0 : -1,
-            icon: t === "tasks" ? "chart-gantt" : t === "history" ? "history" : "circle-alert",
-            "aria-selected": tab === t,
-            "data-wb-print-value": tab === t ? "" : void 0,
-            onClick: () => chooseTab(t)
-          },
-          t === "tasks" ? "任务安排" : t === "delivery" ? "交付风险" : t === "history" ? "采用记录" : "未安排明细"
-        )
-      )
-    )), /* @__PURE__ */ react_default.createElement("div", { role: "tabpanel", id: "rc-detail-panel", "aria-labelledby": "rc-detail-tab-" + tab }, tab === "history" ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(RunCandidateControls_default.ErrorBox, { error: historyError }), historyRead.shown && /* @__PURE__ */ react_default.createElement(
+        label: rangeSide.subject + "明细类别",
+        prefix: "rc-detail-tab-",
+        panel: "rc-detail-panel",
+        active: tab,
+        choices: detailTabs,
+        onChange: chooseTab
+      }
+    ), /* @__PURE__ */ react_default.createElement("div", { role: "tabpanel", id: "rc-detail-panel", "aria-labelledby": "rc-detail-tab-" + tab }, tab === "history" ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(RunCandidateControls_default.ErrorBox, { error: historyError }), historyRead.shown && /* @__PURE__ */ react_default.createElement(
       Analysis.History,
       {
         data: historyRead.shown.data,
@@ -49092,6 +48771,7 @@
     candidateDisplay,
     draft: draft6,
     busy,
+    submitting,
     unconfirmed,
     externalLocked = false,
     error,
@@ -49118,17 +48798,35 @@
         locked: busy,
         guardOwner,
         onClose,
-        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { disabled: busy, onClick: () => onClose() }, result ? "完成" : "取消"), result ? /* @__PURE__ */ react_default.createElement(Button, { icon: "arrow-right", className: "btn primary", onClick: () => onNavigate("analysis", {}) }, "进入正式计划") : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", busy, disabled: !canStart || externalLocked, onClick: onPreview }, "重新预检"), /* @__PURE__ */ react_default.createElement(CommandAction, { pending: unconfirmed, busy, locked: externalLocked, onReplay }, /* @__PURE__ */ react_default.createElement(
+        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { disabled: busy, onClick: () => onClose() }, result ? "完成" : "取消"), result ? /* @__PURE__ */ react_default.createElement(Button, { icon: "arrow-right", className: "btn primary", onClick: () => onNavigate("analysis", {}) }, "进入正式计划") : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(
           Button,
           {
-            icon: "check",
-            className: "btn primary",
-            busy,
-            disabled: externalLocked || !canConfirm,
-            onClick: onConfirm
+            icon: "refresh-cw",
+            busy: busy && !submitting,
+            disabled: submitting || !canStart || externalLocked,
+            onClick: onPreview
           },
-          "确认正式采用"
-        ))))
+          "重新预检"
+        ), /* @__PURE__ */ react_default.createElement(
+          CommandAction,
+          {
+            pending: unconfirmed,
+            busy: submitting,
+            locked: busy || externalLocked,
+            onReplay
+          },
+          /* @__PURE__ */ react_default.createElement(
+            Button,
+            {
+              icon: "check",
+              className: "btn primary",
+              busy: submitting,
+              disabled: busy || externalLocked || !canConfirm,
+              onClick: onConfirm
+            },
+            "确认正式采用"
+          )
+        )))
       },
       /* @__PURE__ */ react_default.createElement("div", { ref: bodyRef, className: "modal-body ra-body" }, /* @__PURE__ */ react_default.createElement(ErrorBox, { ref: feedbackRef, error, excludePaths: RunAdoptionAPI_default.INPUT_FIELDS }), result && /* @__PURE__ */ react_default.createElement("div", { className: "ra-result", role: "status" }, "已确认：本次生成第 ", result.data.official_plan.version, " 版正式计划，共 ", result.data.row_count, " 道工序。"), value6.baseline ? /* @__PURE__ */ react_default.createElement(Scope4, { value: value6, candidateDisplay }) : candidateDisplay && /* @__PURE__ */ react_default.createElement("div", { className: "ra-target" }, /* @__PURE__ */ react_default.createElement("strong", null, "目标方案：", candidateDisplay.label), candidateDisplay.batch_count !== void 0 && candidateDisplay.operation_count !== void 0 && /* @__PURE__ */ react_default.createElement("p", null, "本次排产 ", candidateDisplay.batch_count, " 批 / ", candidateDisplay.operation_count, " 道工序")), preview8 && !valid3 && /* @__PURE__ */ react_default.createElement(IssueRows, { rows: preview8.validation.issues }), !preview8 && error && error.conflicts && error.conflicts.length > 0 && /* @__PURE__ */ react_default.createElement(IssueRows, { rows: error.conflicts }), !result && /* @__PURE__ */ react_default.createElement(Fields2, { draft: draft6, onChange, busy: editLocked, error }), result && /* @__PURE__ */ react_default.createElement("dl", { className: "ra-scope" }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "采用原因"), /* @__PURE__ */ react_default.createElement("dd", null, RunAdoptionAPI_default.reasonText(committedInput))), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, WorkbenchTerms_default.handler), /* @__PURE__ */ react_default.createElement("dd", null, committedInput.declared_operator))), /* @__PURE__ */ react_default.createElement(Records3, { value: value6, result }))
     );
@@ -49317,6 +49015,7 @@
         preview: preview8,
         draft: draft6,
         busy: effectiveBusy,
+        submitting: busy,
         unconfirmed,
         externalLocked,
         candidateDisplay: targetDisplay,
@@ -49623,7 +49322,16 @@
         locked: modalLocked,
         onReplay: command6.replay
       },
-      /* @__PURE__ */ react_default.createElement(Button, { busy, disabled: disabled || modalLocked || refs2.length !== 1, onClick: inspect }, "预检可开工数量")
+      /* @__PURE__ */ react_default.createElement(
+        Button,
+        {
+          icon: "list-checks",
+          busy: busy && !preview8,
+          disabled: disabled || modalLocked || refs2.length !== 1,
+          onClick: inspect
+        },
+        "预检可开工数量"
+      )
     )), /* @__PURE__ */ react_default.createElement("p", null, "按排产开始日期 ", day, " 前的到料计算；", SPLIT_BLANK, "。"), refs2.length !== 1 && /* @__PURE__ */ react_default.createElement("p", null, "请先选择一个要拆分的批次。"), /* @__PURE__ */ react_default.createElement(ErrorBox, { ref: panelErrorRef, error, excludePaths: ["quantity"] }), /* @__PURE__ */ react_default.createElement("div", { ref: panelFeedbackRef }, /* @__PURE__ */ react_default.createElement(ResourceForms_default.Feedback, { command: command6 })), preview8 && createPortal(
       /* @__PURE__ */ react_default.createElement("div", { className: "plana" }, /* @__PURE__ */ react_default.createElement(
         Modal,
@@ -49632,7 +49340,16 @@
           icon: "box",
           locked: modalLocked,
           onClose: closePreview,
-          footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { disabled: modalLocked, onClick: closePreview }, "取消"), /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", disabled: disabled || modalLocked || refs2.length !== 1, onClick: inspect }, "重新预检可开工数量"), /* @__PURE__ */ react_default.createElement(
+          footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { disabled: modalLocked, onClick: closePreview }, "取消"), /* @__PURE__ */ react_default.createElement(
+            Button,
+            {
+              icon: "refresh-cw",
+              busy,
+              disabled: disabled || modalLocked || refs2.length !== 1,
+              onClick: inspect
+            },
+            "重新预检可开工数量"
+          ), /* @__PURE__ */ react_default.createElement(
             CommandAction,
             {
               pending: command6.unconfirmed,
@@ -49643,8 +49360,11 @@
             /* @__PURE__ */ react_default.createElement(
               Button,
               {
+                busy: command6.busy,
+                icon: "check",
                 className: "btn primary",
                 disabled: confirmBlocked,
+                reasonDisplay: "tooltip",
                 reason: expired ? "当前预检已过期，请点「重新预检可开工数量」重新核对。" : "",
                 onClick: confirmSplit
               },
@@ -50442,17 +50162,6 @@
         null
       ]
     ];
-    const checkFooter = /* @__PURE__ */ react_default.createElement("div", { className: "pf-footer" }, /* @__PURE__ */ react_default.createElement("div", { className: "pf-tools" }, /* @__PURE__ */ react_default.createElement(CommandAction, { pending: prefKey.unconfirmed, busy, locked: splitBusy, onReplay: replayPref }, /* @__PURE__ */ react_default.createElement(
-      Button,
-      {
-        icon: "search",
-        className: currentStep === 2 ? "btn primary" : "btn",
-        busy,
-        disabled: unread || !!initial5.error || splitBusy,
-        onClick: check13
-      },
-      data ? "重新检查" : "开始排产检查"
-    )), prefKey.unconfirmed && !busy && /* @__PURE__ */ react_default.createElement(Button, { icon: "x", disabled: splitBusy, onClick: abandonPref }, "放弃上次未确认保存并修改参数")));
     return /* @__PURE__ */ react_default.createElement("div", { ref: workspaceRef, className: "plana preflight-workspace", "data-preflight-workspace": true }, /* @__PURE__ */ react_default.createElement("div", { className: "pf-heading" }, /* @__PURE__ */ react_default.createElement("h2", { className: "wb-page-title" }, "执行排产"), actions3 && /* @__PURE__ */ react_default.createElement("div", { className: "pf-tools" }, actions3)), /* @__PURE__ */ react_default.createElement("section", { className: "pf-scope", "aria-label": "排产范围" }, /* @__PURE__ */ react_default.createElement("ol", { className: "pf-stepper", "aria-label": "执行排产步骤" }, ["选批次和日期", "检查", "计算"].map((label3, index) => /* @__PURE__ */ react_default.createElement(
       "li",
       {
@@ -50564,7 +50273,16 @@
           }
         )
       }
-    ), /* @__PURE__ */ react_default.createElement("section", { "aria-labelledby": "pf-check-title" }, /* @__PURE__ */ react_default.createElement("h3", { id: "pf-check-title" }, "排产检查"), /* @__PURE__ */ react_default.createElement("div", { className: "pf-rows" }, checks.map(([title6, description, kind2, action]) => /* @__PURE__ */ react_default.createElement("div", { className: "pf-check", key: title6 }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("strong", null, title6), /* @__PURE__ */ react_default.createElement("p", null, description)), kind2 && /* @__PURE__ */ react_default.createElement(
+    ), /* @__PURE__ */ react_default.createElement("section", { "aria-labelledby": "pf-check-title" }, /* @__PURE__ */ react_default.createElement("div", { className: "pf-heading" }, /* @__PURE__ */ react_default.createElement("h3", { id: "pf-check-title" }, "排产检查"), /* @__PURE__ */ react_default.createElement("div", { className: "pf-tools" }, /* @__PURE__ */ react_default.createElement(CommandAction, { pending: prefKey.unconfirmed, busy, locked: splitBusy, onReplay: replayPref }, /* @__PURE__ */ react_default.createElement(
+      Button,
+      {
+        icon: "list-checks",
+        className: currentStep === 2 ? "btn primary" : "btn",
+        disabled: unread || !!initial5.error || splitBusy || busy,
+        onClick: check13
+      },
+      data ? "重新检查" : "开始排产检查"
+    )), prefKey.unconfirmed && !busy && /* @__PURE__ */ react_default.createElement(Button, { icon: "x", disabled: splitBusy, onClick: abandonPref }, "放弃上次未确认保存并修改参数"))), renderRunPanel(data, { onRecheck: recheckForRun, confirmationOwner: result && result.confirmationOwner }), /* @__PURE__ */ react_default.createElement("div", { className: "pf-rows" }, checks.map(([title6, description, kind2, action]) => /* @__PURE__ */ react_default.createElement("div", { className: "pf-check", key: title6 }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("strong", null, title6), /* @__PURE__ */ react_default.createElement("p", null, description)), kind2 && /* @__PURE__ */ react_default.createElement(
       Button,
       {
         disabled: !data || busy || !(kind2 === "resources" ? counts.missing_resource_tasks : kind2 === "unready" ? counts.unready_batches : gapTasks.length + counts.no_route_batches),
@@ -50578,7 +50296,7 @@
         disabled: inputDisabled,
         onAdoptEndDate: adoptRecommendedEndDate
       }
-    )), !data && checkFooter)), data && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(HoldSummary, { key: "hold-" + data.input_ref, data }), /* @__PURE__ */ react_default.createElement(Details2, { key: "details-" + data.input_ref, data }), !!data.no_route_batches.length && /* @__PURE__ */ react_default.createElement(NoRoutes, { key: "no-routes-" + data.input_ref, rows: data.no_route_batches }), /* @__PURE__ */ react_default.createElement(
+    )))), data && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(HoldSummary, { key: "hold-" + data.input_ref, data }), /* @__PURE__ */ react_default.createElement(Details2, { key: "details-" + data.input_ref, data }), !!data.no_route_batches.length && /* @__PURE__ */ react_default.createElement(NoRoutes, { key: "no-routes-" + data.input_ref, rows: data.no_route_batches }), /* @__PURE__ */ react_default.createElement(
       Reasons,
       {
         key: "reasons-" + data.input_ref,
@@ -50586,7 +50304,7 @@
         onOpenField: (target5) => onNavigate("field", { operation_ref: target5.operation_ref, return_to: runReturnTo }),
         onOpenMaintenance: (target5) => onNavigate(target5.view, { source: target5.source, kind: target5.kind, return_to: runReturnTo })
       }
-    )), data && checkFooter), renderRunPanel(data, { onRecheck: recheckForRun, confirmationOwner: result && result.confirmationOwner }));
+    ))));
   }
   var PreflightWorkspace_default = PreflightWorkspace;
 
@@ -50789,11 +50507,12 @@
         className: inputRef && effectiveRefs && effectiveRefs.length && !hasBlockers && !acceptedRunRef && !inputUsed ? "btn primary" : "btn",
         reason: reason3,
         reasonDisplay: "tooltip",
-        busy: effectiveBusy,
+        busy: effectiveBusy && !confirming && !unavailable,
+        disabled: effectiveBusy,
         onClick: inspect
       },
       "核对并开始排产"
-    ), unavailable && !acceptedRunRef && /* @__PURE__ */ react_default.createElement(RunJobControls_default.Button, { icon: "refresh-cw", busy: effectiveBusy, onClick: inspect }, "重新核对排产条件")), reason3 && /* @__PURE__ */ react_default.createElement("p", { className: "rj-muted rj-action-reason" }, reason3)), acceptedRunRef && /* @__PURE__ */ react_default.createElement("div", { className: "rj-notice", role: "status" }, /* @__PURE__ */ react_default.createElement("p", null, "本次排产已提交，正在后台计算。"), /* @__PURE__ */ react_default.createElement(
+    ), unavailable && !acceptedRunRef && /* @__PURE__ */ react_default.createElement(RunJobControls_default.Button, { icon: "refresh-cw", busy: effectiveBusy && !confirming, disabled: effectiveBusy, onClick: inspect }, "重新核对排产条件")), reason3 && /* @__PURE__ */ react_default.createElement("p", { className: "rj-muted rj-action-reason" }, reason3)), acceptedRunRef && /* @__PURE__ */ react_default.createElement("div", { className: "rj-notice", role: "status" }, /* @__PURE__ */ react_default.createElement("p", null, "本次排产已提交，正在后台计算。"), /* @__PURE__ */ react_default.createElement(
       RunJobControls_default.Button,
       {
         icon: "arrow-right",
@@ -50843,9 +50562,6 @@
   var PlanNavigation_default = APSPlanNavigation;
 
   // frontend/workbench/app/RunHistoryControls.jsx
-  function Button3(props) {
-    return /* @__PURE__ */ react_default.createElement(ResourceControls_default.Button, { ...props, className: "btn wb-action" });
-  }
   var timeLabel3 = (v) => WorkbenchFormat_default.dateTime(v);
   var number9 = (v) => WorkbenchFormat_default.number(v, { digits: 0 });
   function ErrorBox4({ error }) {
@@ -50926,8 +50642,8 @@
       },
       /* @__PURE__ */ react_default.createElement("option", { value: "desc" }, "从新到旧"),
       /* @__PURE__ */ react_default.createElement("option", { value: "asc" }, "从旧到新")
-    )), /* @__PURE__ */ react_default.createElement("div", { className: "rh-tools" }, /* @__PURE__ */ react_default.createElement(Button3, { type: "submit", icon: "search", "aria-label": "查询排产记录", busy }, "查询"), /* @__PURE__ */ react_default.createElement(
-      Button3,
+    )), /* @__PURE__ */ react_default.createElement("div", { className: "rh-tools" }, /* @__PURE__ */ react_default.createElement(Button, { type: "submit", icon: "search", "aria-label": "查询排产记录", disabled: busy }, "查询"), /* @__PURE__ */ react_default.createElement(
+      Button,
       {
         icon: "x",
         "aria-label": "清除筛选",
@@ -50969,9 +50685,9 @@
       /* @__PURE__ */ react_default.createElement("table", { className: "wb-table", "aria-label": "排产记录" }, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-visually-hidden" }, "排产记录"), /* @__PURE__ */ react_default.createElement("colgroup", null, ["submitted", "state", "scope", "times", "candidates", "actions"].map((key3) => /* @__PURE__ */ react_default.createElement("col", { key: key3, className: "rh-col-" + key3 }))), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col", className: "wb-col-key" }, "提交时间"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "排产状态"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "排产范围"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "开始 / 结束时间"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", className: "rh-num" }, "候选数"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", className: "wb-col-actions" }, "操作"))), /* @__PURE__ */ react_default.createElement("tbody", null, runs.map((run) => {
         const runRange = run.started_at !== null || run.finished_at !== null ? WorkbenchFormat_default.rangeParts(run.started_at, run.finished_at) : null;
         return /* @__PURE__ */ react_default.createElement("tr", { key: run.run_ref, "data-run-ref": run.run_ref, "data-run-state": run.state }, /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-key" }, /* @__PURE__ */ react_default.createElement("time", null, timeLabel3(run.accepted_at)), /* @__PURE__ */ react_default.createElement(WorkbenchReference, { value: run.run_ref, label: "记录编号" })), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(Status5, { run })), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(ScopeSummary, { value: run.scope_summary })), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement("time", { title: run.started_at !== null ? runRange.startExact : void 0 }, run.started_at === null ? "尚未开始" : runRange.startText), /* @__PURE__ */ react_default.createElement("small", { title: run.finished_at !== null ? runRange.endExact : void 0 }, run.finished_at === null ? "尚未结束" : runRange.endText)), /* @__PURE__ */ react_default.createElement("td", { className: "rh-num" + (run.counts_final && run.candidate_count > 0 ? " rh-accent" : "") }, number9(run.candidate_count), !run.counts_final && /* @__PURE__ */ react_default.createElement("small", null, "非最终")), /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-actions" }, /* @__PURE__ */ react_default.createElement(
-          Button3,
+          Button,
           {
-            icon: "arrow-right",
+            icon: "chevron-right",
             "aria-label": "查看 " + timeLabel3(run.accepted_at) + " 提交的排产记录",
             disabled: busy,
             onClick: () => onOpen(run)
@@ -50995,7 +50711,7 @@
       }
     ));
   }
-  var RunHistoryControls = { Button: Button3, ErrorBox: ErrorBox4, Filters: Filters3, Table: Table5, Pager: Pager7 };
+  var RunHistoryControls = { Button, ErrorBox: ErrorBox4, Filters: Filters3, Table: Table5, Pager: Pager7 };
   var RunHistoryControls_default = RunHistoryControls;
 
   // frontend/workbench/app/DecisionHistoryChart.jsx
@@ -51541,15 +51257,15 @@
     return /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, error.code === "snapshot_stale" && /* @__PURE__ */ react_default.createElement("strong", null, "历史记录已更新。"), /* @__PURE__ */ react_default.createElement(WorkbenchError, { error, fallback: "历史记录读取失败，请重试。" }));
   }
   function Filters4({ query: query3, busy, onApply }) {
-    const fields13 = (value6) => ({
+    const fields11 = (value6) => ({
       date_from: value6.date_from,
       date_to: value6.date_to,
       state: value6.state,
       order: value6.order
     });
-    const [draft6, setDraft] = react_default.useState(() => fields13(query3)), [error, setError] = react_default.useState(null);
+    const [draft6, setDraft] = react_default.useState(() => fields11(query3)), [error, setError] = react_default.useState(null);
     react_default.useEffect(() => {
-      setDraft(fields13(query3));
+      setDraft(fields11(query3));
       setError(null);
     }, [query3]);
     function set2(patch) {
@@ -51620,7 +51336,7 @@
         onChange: (event) => set2({ state: event.target.value })
       },
       DecisionHistoryAPI_default.states.map((state) => /* @__PURE__ */ react_default.createElement("option", { key: state, value: state }, DecisionHistoryAPI_default.stateLabel(state)))
-    )), /* @__PURE__ */ react_default.createElement("div", { className: "dh-actions" }, /* @__PURE__ */ react_default.createElement(ResourceControls_default.Button, { type: "submit", icon: "search", busy }, "查询"), /* @__PURE__ */ react_default.createElement(
+    )), /* @__PURE__ */ react_default.createElement("div", { className: "dh-actions" }, /* @__PURE__ */ react_default.createElement(ResourceControls_default.Button, { type: "submit", icon: "search", disabled: busy }, "查询"), /* @__PURE__ */ react_default.createElement(
       ResourceControls_default.Button,
       {
         icon: "x",
@@ -51641,14 +51357,14 @@
     ))))), /* @__PURE__ */ react_default.createElement(ErrorBox5, { error }));
   }
   function MetricControls({ query: query3, definitions, metricKey, page, busy, onMetric, onQuery }) {
-    const fields13 = (value6) => ({
+    const fields11 = (value6) => ({
       range_start: value6.range_start,
       range_end: value6.range_end,
       resource_window_days: value6.resource_window_days
     });
-    const [draft6, setDraft] = react_default.useState(() => fields13(query3)), [error, setError] = react_default.useState(null);
+    const [draft6, setDraft] = react_default.useState(() => fields11(query3)), [error, setError] = react_default.useState(null);
     react_default.useEffect(() => {
-      setDraft(fields13(query3));
+      setDraft(fields11(query3));
       setError(null);
     }, [query3]);
     const needsWindow = definitions.some((value6) => query3.metric_keys.includes(value6.key) && DecisionHistoryAPI_default.windowMetric(value6));
@@ -51738,7 +51454,7 @@
         disabled: busy,
         onChange: (event) => setDraft((old) => ({ ...old, range_end: event.target.value }))
       }
-    ))), /* @__PURE__ */ react_default.createElement(ResourceControls_default.Button, { type: "submit", busy }, "应用时间")), /* @__PURE__ */ react_default.createElement(ErrorBox5, { error })));
+    ))), /* @__PURE__ */ react_default.createElement(ResourceControls_default.Button, { type: "submit", disabled: busy }, "应用时间")), /* @__PURE__ */ react_default.createElement(ErrorBox5, { error })));
   }
   function Table6({ data, metricKey, selectedEntryRef, onSelect, onReference, busy }) {
     const frame = react_default.useRef(null), definitions = data.filters.metric_keys.map((key3) => data.metric_definitions.find((row) => row.key === key3));
@@ -51850,7 +51566,7 @@
     return /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(
       ResourceControls_default.Button,
       {
-        icon: "download",
+        transfer: "export",
         disabled: reading || exported.busy,
         onClick: () => {
           setFormat("xlsx");
@@ -51863,7 +51579,7 @@
       ResourceControls_default.Modal,
       {
         title: "导出历史走势",
-        icon: "download",
+        icon: "file-output",
         onClose: cancel,
         footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(ResourceControls_default.Button, { onClick: cancel }, exported.busy ? "取消导出" : "取消"), stale2 && /* @__PURE__ */ react_default.createElement(
           ResourceControls_default.Button,
@@ -52056,7 +51772,7 @@
           busy: locked,
           onRefresh: reload
         }
-      ), /* @__PURE__ */ react_default.createElement(ResourceControls_default.Button, { icon: "refresh-cw", busy: read16.loading, "aria-label": "刷新历史走势", onClick: reload }), read16.loading && /* @__PURE__ */ react_default.createElement(ResourceControls_default.Button, { onClick: () => setPaused(true) }, "取消读取"))),
+      ), /* @__PURE__ */ react_default.createElement(ResourceControls_default.Button, { icon: "refresh-cw", disabled: read16.loading, "aria-label": "刷新历史走势", onClick: reload }), read16.loading && displayData && /* @__PURE__ */ react_default.createElement("span", { role: "status" }, "正在更新历史走势…"), read16.loading && /* @__PURE__ */ react_default.createElement(ResourceControls_default.Button, { onClick: () => setPaused(true) }, "取消读取"))),
       renderTopics(settled.current),
       /* @__PURE__ */ react_default.createElement("div", { id: "dh-history-content", role: "tabpanel", "aria-labelledby": "dh-topic-decision_history" }, /* @__PURE__ */ react_default.createElement(Filters4, { query: query3, busy: read16.loading, onApply: apply }), /* @__PURE__ */ react_default.createElement(ErrorBox5, { error: read16.error }), read16.error && /* @__PURE__ */ react_default.createElement(ResourceControls_default.Button, { icon: "refresh-cw", onClick: reload }, "刷新当前条件"), paused && /* @__PURE__ */ react_default.createElement("div", { className: "dh-notice", role: "status" }, "读取已取消。", /* @__PURE__ */ react_default.createElement(ResourceControls_default.Button, { onClick: reload }, "继续读取")), displayData && displayResult.warnings.map((warning, index) => /* @__PURE__ */ react_default.createElement("div", { key: index, className: "dh-notice", role: "status" }, warning.message)), /* @__PURE__ */ react_default.createElement(
         MetricControls,
@@ -52230,7 +51946,7 @@
     function open(run) {
       onNavigate("analysis", { run_ref: run.run_ref, return_to: { view: "analysis", context: settled.current } });
     }
-    return /* @__PURE__ */ react_default.createElement("div", { className: "plana run-history-workspace", "data-run-history-workspace": true, "aria-busy": read16.loading }, /* @__PURE__ */ react_default.createElement("h2", { className: "wb-page-title" }, "排产记录"), /* @__PURE__ */ react_default.createElement("header", { className: "rh-heading scheduling-page-tools" }, navigation2, /* @__PURE__ */ react_default.createElement("div", { className: "rh-tools" }, /* @__PURE__ */ react_default.createElement(RunHistoryControls_default.Button, { icon: "chevron-left", "aria-label": "返回正式计划", onClick: () => onNavigate("analysis", {}) }, "返回正式计划"), /* @__PURE__ */ react_default.createElement(RunHistoryControls_default.Button, { icon: "refresh-cw", "aria-label": "刷新排产记录", busy: read16.loading, onClick: reload }))), /* @__PURE__ */ react_default.createElement(
+    return /* @__PURE__ */ react_default.createElement("div", { className: "plana run-history-workspace", "data-run-history-workspace": true, "aria-busy": read16.loading }, /* @__PURE__ */ react_default.createElement("h2", { className: "wb-page-title" }, "排产记录"), /* @__PURE__ */ react_default.createElement("header", { className: "rh-heading scheduling-page-tools" }, navigation2, /* @__PURE__ */ react_default.createElement("div", { className: "rh-tools" }, /* @__PURE__ */ react_default.createElement(RunHistoryControls_default.Button, { icon: "chevron-left", "aria-label": "返回正式计划", onClick: () => onNavigate("analysis", {}) }, "返回正式计划"), /* @__PURE__ */ react_default.createElement(RunHistoryControls_default.Button, { icon: "refresh-cw", "aria-label": "刷新排产记录", disabled: read16.loading, onClick: reload }))), /* @__PURE__ */ react_default.createElement(
       TopicTabs,
       {
         value: "run_catalog",
@@ -52535,7 +52251,8 @@
     onSelect,
     onRelated,
     onCollapse,
-    revealOnMount = true,
+    compact,
+    revealOnMount,
     isStacked,
     renderTrial,
     onField,
@@ -52591,17 +52308,20 @@
     const risk2 = task && prepared.deliveryRisks.get(task.batch_id);
     const taskFact2 = task && (comparison ? comparison[selected.before ? "beforeTime" : "afterTime"] : prepared.taskIndex.get(task.task_ref));
     const resources = task && prepared.taskResources.get(task.task_ref);
-    const compact = !!onCollapse, panel = react_default.useRef(null), bodyRef = react_default.useRef(null);
+    const panel = react_default.useRef(null), bodyRef = react_default.useRef(null);
     const selectionKey = task ? task.task_ref + ":" + (selected.before ? "before" : "current") : "";
     react_default.useEffect(() => {
-      if (compact && revealOnMount && isStacked()) panel.current.scrollIntoView({ block: "nearest" });
-    }, [compact, revealOnMount]);
+      if (revealOnMount && isStacked()) {
+        panel.current.focus({ preventScroll: true });
+        panel.current.scrollIntoView({ block: "nearest" });
+      }
+    }, [revealOnMount]);
     const shownSelection = react_default.useRef("");
     react_default.useEffect(() => {
       const previous2 = shownSelection.current;
       if (!selectionKey) return;
       shownSelection.current = selectionKey;
-      if (previous2 && previous2 !== selectionKey) (compact ? bodyRef.current : panel.current).scrollTop = 0;
+      if (previous2 && previous2 !== selectionKey) bodyRef.current.scrollTop = 0;
     }, [selectionKey]);
     const taskRange = task && (task.start || task.end) ? WorkbenchFormat_default.rangeParts(task.start, task.end) : null;
     const beforeRange = comparison && comparison.before && (comparison.before.start || comparison.before.end) ? WorkbenchFormat_default.rangeParts(comparison.before.start, comparison.before.end) : null;
@@ -52614,213 +52334,210 @@
       "aside",
       {
         ref: panel,
-        className: "plan-inspector" + (compact ? " wb-gantt-detail-panel" : ""),
-        id: compact ? "plan-gantt-detail" : void 0,
+        className: "plan-inspector wb-gantt-detail-panel",
+        id: "plan-task-detail",
+        tabIndex: -1,
+        onKeyDown: (event) => {
+          if (event.key === "Escape" && !event.defaultPrevented && event.currentTarget.contains(event.target)) {
+            event.stopPropagation();
+            onCollapse();
+          }
+        },
         "aria-label": "工序详情",
         "data-plan-inspector": true,
-        "data-plan-inspector-empty": !task || void 0,
-        "data-wb-scroll-key": compact ? void 0 : "plan-inspector"
+        "data-plan-inspector-empty": !task || void 0
       },
-      compact && /* @__PURE__ */ react_default.createElement("header", { className: "wb-gantt-detail-header" }, /* @__PURE__ */ react_default.createElement("h2", null, "工序详情"), /* @__PURE__ */ react_default.createElement(Button, { icon: "panel-right-close", onClick: onCollapse }, "收起详情")),
-      /* @__PURE__ */ react_default.createElement(
-        "div",
+      /* @__PURE__ */ react_default.createElement("header", { className: "wb-gantt-detail-header" }, /* @__PURE__ */ react_default.createElement("h2", null, "工序详情"), /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "aria-label": "收起工序详情", onClick: onCollapse })),
+      /* @__PURE__ */ react_default.createElement("div", { ref: bodyRef, className: "wb-gantt-detail-body", "data-wb-scroll-key": "plan-inspector" }, /* @__PURE__ */ react_default.createElement("section", null, !task ? /* @__PURE__ */ react_default.createElement("div", { className: "plan-empty" }, "选择批次或甘特中的工序，查看安排详情。") : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "plan-muted plan-inspector-kind" }, selected.before ? "原安排" : "当前所选计划安排"), /* @__PURE__ */ react_default.createElement("h3", { className: "plan-inspector-title" }, task.batch_id, " · ", task.sequence), /* @__PURE__ */ react_default.createElement("p", { className: "plan-wrap" }, task.process_label), /* @__PURE__ */ react_default.createElement(
+        Facts7,
         {
-          ref: bodyRef,
-          className: compact ? "wb-gantt-detail-body" : void 0,
-          "data-wb-scroll-key": compact ? "plan-inspector" : void 0
-        },
-        /* @__PURE__ */ react_default.createElement("section", null, !compact && /* @__PURE__ */ react_default.createElement("h2", null, "工序详情"), !task ? /* @__PURE__ */ react_default.createElement("div", { className: "plan-empty" }, "选择批次或甘特中的工序，查看安排详情。") : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "plan-muted plan-inspector-kind" }, selected.before ? "原安排" : "当前所选计划安排"), /* @__PURE__ */ react_default.createElement("h3", { className: "plan-inspector-title" }, task.batch_id, " · ", task.sequence), /* @__PURE__ */ react_default.createElement("p", { className: "plan-wrap" }, task.process_label), /* @__PURE__ */ react_default.createElement(
-          Facts7,
-          {
-            items: [
-              ["分件", /* @__PURE__ */ react_default.createElement("span", { className: "plan-wrap" }, PlanGanttModel_default.pieceLabel(task))],
-              ...task.retention_reason && task.retention_reason !== "none" ? [["保留原因", WorkbenchTerms_default.retention_reasons[task.retention_reason]]] : [],
-              ...isPausedRemainder ? [
-                ["全单目标件数", PlanGanttModel_default.quantityLabel(task.quantity)],
-                [
-                  "本次剩余加工件数",
-                  PlanGanttModel_default.quantityLabel(task.slot_quantity != null ? task.slot_quantity : task.remaining_quantity)
-                ],
-                [
-                  "本次标准工时",
-                  task.required_standard_hours != null ? WorkbenchFormat_default.hours(task.required_standard_hours, 2) : "未记录"
-                ]
-              ] : [["本工序目标量", PlanGanttModel_default.quantityLabel(task.quantity)]],
-              ...!compact ? [
-                ["计划来源整批量", PlanGanttModel_default.quantityLabel(task.batch_quantity)],
-                ["数量依据", task.quantity_basis === "run_admission" ? "来自排产候选方案" : "来自试调草稿"]
-              ] : [],
-              ...PointContract_default.isPoint(task) ? [
-                ["安排类型", "零工时工序"],
-                ["本工序占用", "0 小时 · 不占设备人员"]
-              ] : [],
+          items: [
+            ["分件", /* @__PURE__ */ react_default.createElement("span", { className: "plan-wrap" }, PlanGanttModel_default.pieceLabel(task))],
+            ...task.retention_reason && task.retention_reason !== "none" ? [["保留原因", WorkbenchTerms_default.retention_reasons[task.retention_reason]]] : [],
+            ...isPausedRemainder ? [
+              ["全单目标件数", PlanGanttModel_default.quantityLabel(task.quantity)],
               [
-                "预计开始",
-                /* @__PURE__ */ react_default.createElement(
-                  TimeValue,
-                  {
-                    value: task.start,
-                    text: taskRange && taskRange.startText,
-                    title: taskRange && taskRange.startExact
-                  }
-                )
+                "本次剩余加工件数",
+                PlanGanttModel_default.quantityLabel(task.slot_quantity != null ? task.slot_quantity : task.remaining_quantity)
               ],
               [
-                isContinuation ? "预计完工" : "预计结束",
-                /* @__PURE__ */ react_default.createElement(
-                  TimeValue,
-                  {
-                    value: task.end,
-                    text: taskRange && taskRange.endText,
-                    title: taskRange && taskRange.endExact
-                  }
-                )
-              ],
-              ["安排时长", WorkbenchFormat_default.hours((taskFact2.end - taskFact2.start) / 36e5, 2)],
-              // 设备、人员与外协供应商读这道安排自己冻结的名称（与甘特条同一取名 M.barLabel 与 ArrangementExecutor）：同一台设备的保留安排记建稿名、新槽记保存名，
-              // 原安排与当前安排各写各的；外协工序严格按冻结 source 显示设备/人员「不适用」并列外协供应商，不靠资源为空反猜。
-              ["设备", PlanGanttModel_default.barLabel({ task }, "machine")],
-              ["人员", PlanGanttModel_default.barLabel({ task }, "operator")],
-              ...ArrangementExecutor_default.isExternal(task.source) ? [[ArrangementExecutor_default.terms.supplier, ArrangementExecutor_default.supplierName(task.supplier_label)]] : []
-            ]
-          }
-        ), /* @__PURE__ */ react_default.createElement("div", { className: "plan-actions" }, renderTrial({
-          planRef: data.plan.plan_ref,
-          scope: scope13,
-          query: query3,
-          taskOrigin: {
-            plan_ref: data.plan.plan_ref,
-            operation_ref: task.operation_ref,
-            task_ref: task.task_ref
-          },
-          disabled: disabled || selected.before || task.plan_ref !== data.plan.plan_ref,
-          label: "调整此工序"
-        }), /* @__PURE__ */ react_default.createElement(Button, { icon: "clipboard", disabled, onClick: () => onField(task) }, data.plan.is_current_official && !selected.before ? "去现场报工" : "查看现场记录")))),
-        task && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(
-          Route,
-          {
-            prepared,
-            graph,
-            graphSlice,
-            selected,
-            onRelated,
-            disabled,
-            collapsible: compact
-          }
-        ), compact && /* @__PURE__ */ react_default.createElement(DetailSection, { title: "计划来源", collapsible: true }, /* @__PURE__ */ react_default.createElement(
-          Facts7,
-          {
-            items: [
+                "本次标准工时",
+                task.required_standard_hours != null ? WorkbenchFormat_default.hours(task.required_standard_hours, 2) : "未记录"
+              ]
+            ] : [["本工序目标量", PlanGanttModel_default.quantityLabel(task.quantity)]],
+            ...!compact ? [
               ["计划来源整批量", PlanGanttModel_default.quantityLabel(task.batch_quantity)],
               ["数量依据", task.quantity_basis === "run_admission" ? "来自排产候选方案" : "来自试调草稿"]
+            ] : [],
+            ...PointContract_default.isPoint(task) ? [
+              ["安排类型", "零工时工序"],
+              ["本工序占用", "0 小时 · 不占设备人员"]
+            ] : [],
+            [
+              "预计开始",
+              /* @__PURE__ */ react_default.createElement(
+                TimeValue,
+                {
+                  value: task.start,
+                  text: taskRange && taskRange.startText,
+                  title: taskRange && taskRange.startExact
+                }
+              )
+            ],
+            [
+              isContinuation ? "预计完工" : "预计结束",
+              /* @__PURE__ */ react_default.createElement(
+                TimeValue,
+                {
+                  value: task.end,
+                  text: taskRange && taskRange.endText,
+                  title: taskRange && taskRange.endExact
+                }
+              )
+            ],
+            ["安排时长", WorkbenchFormat_default.hours((taskFact2.end - taskFact2.start) / 36e5, 2)],
+            // 设备、人员与外协供应商读这道安排自己冻结的名称（与甘特条同一取名 M.barLabel 与 ArrangementExecutor）：同一台设备的保留安排记建稿名、新槽记保存名，
+            // 原安排与当前安排各写各的；外协工序严格按冻结 source 显示设备/人员「不适用」并列外协供应商，不靠资源为空反猜。
+            ["设备", PlanGanttModel_default.barLabel({ task }, "machine")],
+            ["人员", PlanGanttModel_default.barLabel({ task }, "operator")],
+            ...ArrangementExecutor_default.isExternal(task.source) ? [[ArrangementExecutor_default.terms.supplier, ArrangementExecutor_default.supplierName(task.supplier_label)]] : []
+          ]
+        }
+      ), /* @__PURE__ */ react_default.createElement("div", { className: "plan-actions" }, renderTrial({
+        planRef: data.plan.plan_ref,
+        scope: scope13,
+        query: query3,
+        taskOrigin: {
+          plan_ref: data.plan.plan_ref,
+          operation_ref: task.operation_ref,
+          task_ref: task.task_ref
+        },
+        disabled: disabled || selected.before || task.plan_ref !== data.plan.plan_ref,
+        label: "调整此工序"
+      }), /* @__PURE__ */ react_default.createElement(Button, { icon: "clipboard", disabled, onClick: () => onField(task) }, data.plan.is_current_official && !selected.before ? "去现场报工" : "查看现场记录")))), task && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(
+        Route,
+        {
+          prepared,
+          graph,
+          graphSlice,
+          selected,
+          onRelated,
+          disabled,
+          collapsible: compact
+        }
+      ), compact && /* @__PURE__ */ react_default.createElement(DetailSection, { title: "计划来源", collapsible: true }, /* @__PURE__ */ react_default.createElement(
+        Facts7,
+        {
+          items: [
+            ["计划来源整批量", PlanGanttModel_default.quantityLabel(task.batch_quantity)],
+            ["数量依据", task.quantity_basis === "run_admission" ? "来自排产候选方案" : "来自试调草稿"]
+          ]
+        }
+      )), baseline3.state === "available" && /* @__PURE__ */ react_default.createElement(DetailSection, { title: "原安排对照", collapsible: compact }, !prepared.baselineLoaded ? baselineSlice.error ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, errorText(baselineSlice.error, "原安排对照读取失败。")), /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", onClick: baselineSlice.request }, "重试原安排对照")) : /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, baselineSlice.loading ? "正在读取原安排对照…" : "未找到对应对照记录") : comparison ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(
+        Facts7,
+        {
+          items: [
+            ["变化", comparisonChanges[comparison.change]],
+            ...changes2,
+            [
+              "原开始",
+              comparison.before ? /* @__PURE__ */ react_default.createElement(
+                TimeValue,
+                {
+                  value: comparison.before.start,
+                  text: beforeRange && beforeRange.startText,
+                  title: beforeRange && beforeRange.startExact
+                }
+              ) : "未记录"
+            ],
+            [
+              "原结束",
+              comparison.before ? /* @__PURE__ */ react_default.createElement(
+                TimeValue,
+                {
+                  value: comparison.before.end,
+                  text: beforeRange && beforeRange.endText,
+                  title: beforeRange && beforeRange.endExact
+                }
+              ) : "未记录"
+            ],
+            [
+              "当前开始",
+              comparison.after ? /* @__PURE__ */ react_default.createElement(
+                TimeValue,
+                {
+                  value: comparison.after.start,
+                  text: afterRange && afterRange.startText,
+                  title: afterRange && afterRange.startExact
+                }
+              ) : "未记录"
+            ],
+            [
+              "当前结束",
+              comparison.after ? /* @__PURE__ */ react_default.createElement(
+                TimeValue,
+                {
+                  value: comparison.after.end,
+                  text: afterRange && afterRange.endText,
+                  title: afterRange && afterRange.endExact
+                }
+              ) : "未记录"
             ]
-          }
-        )), baseline3.state === "available" && /* @__PURE__ */ react_default.createElement(DetailSection, { title: "原安排对照", collapsible: compact }, !prepared.baselineLoaded ? baselineSlice.error ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, errorText(baselineSlice.error, "原安排对照读取失败。")), /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", onClick: baselineSlice.request }, "重试原安排对照")) : /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, baselineSlice.loading ? "正在读取原安排对照…" : "未找到对应对照记录") : comparison ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(
+          ]
+        }
+      ), !comparison.before_in_scope && comparison.before && /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, "原安排在所选时间范围外，仍显示完整起止时间。"), !comparison.after_in_scope && comparison.after && /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, "当前安排已移出所选时间范围，仍显示完整起止时间。"), comparison.before && !selected.before && /* @__PURE__ */ react_default.createElement(Button, { icon: "arrow-right", onClick: () => onSelect(comparison.before, true, true) }, "查看原安排"), comparison.after && selected.before && /* @__PURE__ */ react_default.createElement(Button, { icon: "arrow-right", onClick: () => onSelect(comparison.after, false, true) }, "查看当前安排")) : /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, "未找到对应对照记录")), /* @__PURE__ */ react_default.createElement(DetailSection, { title: "交付风险", collapsible: compact }, selected.before ? /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, "暂无原安排的交付风险数据。") : risk2 ? (() => {
+        const actual = WorkbenchTerms_default.is_actual_delivery(risk2);
+        const delay = risk2.due_state === "unspecified" || risk2.delay_hours === null ? null : WorkbenchFormat_default.hoursWithTitle(risk2.delay_hours);
+        return /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(
           Facts7,
           {
             items: [
-              ["变化", comparisonChanges[comparison.change]],
-              ...changes2,
               [
-                "原开始",
-                comparison.before ? /* @__PURE__ */ react_default.createElement(
-                  TimeValue,
-                  {
-                    value: comparison.before.start,
-                    text: beforeRange && beforeRange.startText,
-                    title: beforeRange && beforeRange.startExact
-                  }
-                ) : "未记录"
+                "判定",
+                /* @__PURE__ */ react_default.createElement("span", { className: risk2.risk === "overdue" ? "plan-danger" : "" }, WorkbenchTerms_default.delivery_risk_label(risk2.risk, risk2.delivery_source))
+              ],
+              ["交期", WorkbenchTerms_default.due_date(risk2.due_date, risk2.due_state, risk2.due_issue)],
+              [WorkbenchTerms_default.arrangement_labels.status, WorkbenchTerms_default.delivery_completion_label(risk2)],
+              [
+                actual ? "报工确认完工" : WorkbenchTerms_default.arrangement_labels.planned_finish,
+                /* @__PURE__ */ react_default.createElement(TimeValue, { value: risk2.planned_finish })
               ],
               [
-                "原结束",
-                comparison.before ? /* @__PURE__ */ react_default.createElement(
-                  TimeValue,
-                  {
-                    value: comparison.before.end,
-                    text: beforeRange && beforeRange.endText,
-                    title: beforeRange && beforeRange.endExact
-                  }
-                ) : "未记录"
+                WorkbenchTerms_default.delay_hours,
+                risk2.due_state === "unspecified" ? "不适用" : delay === null ? "交付待确认" : /* @__PURE__ */ react_default.createElement("span", { title: delay.title }, delay.text)
               ],
-              [
-                "当前开始",
-                comparison.after ? /* @__PURE__ */ react_default.createElement(
-                  TimeValue,
-                  {
-                    value: comparison.after.start,
-                    text: afterRange && afterRange.startText,
-                    title: afterRange && afterRange.startExact
-                  }
-                ) : "未记录"
-              ],
-              [
-                "当前结束",
-                comparison.after ? /* @__PURE__ */ react_default.createElement(
-                  TimeValue,
-                  {
-                    value: comparison.after.end,
-                    text: afterRange && afterRange.endText,
-                    title: afterRange && afterRange.endExact
-                  }
-                ) : "未记录"
-              ]
+              [WorkbenchTerms_default.arrangement_labels.other_unplanned, PlanGanttModel_default.count(risk2.ordinary_unscheduled_operation_count)],
+              [WorkbenchTerms_default.arrangement_labels.deferred, PlanGanttModel_default.count(risk2.deferred_operation_count)]
             ]
           }
-        ), !comparison.before_in_scope && comparison.before && /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, "原安排在所选时间范围外，仍显示完整起止时间。"), !comparison.after_in_scope && comparison.after && /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, "当前安排已移出所选时间范围，仍显示完整起止时间。"), comparison.before && !selected.before && /* @__PURE__ */ react_default.createElement(Button, { icon: "arrow-right", onClick: () => onSelect(comparison.before, true, true) }, "查看原安排"), comparison.after && selected.before && /* @__PURE__ */ react_default.createElement(Button, { icon: "arrow-right", onClick: () => onSelect(comparison.after, false, true) }, "查看当前安排")) : /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, "未找到对应对照记录")), /* @__PURE__ */ react_default.createElement(DetailSection, { title: "交付风险", collapsible: compact }, selected.before ? /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, "暂无原安排的交付风险数据。") : risk2 ? (() => {
-          const actual = WorkbenchTerms_default.is_actual_delivery(risk2);
-          const delay = risk2.due_state === "unspecified" || risk2.delay_hours === null ? null : WorkbenchFormat_default.hoursWithTitle(risk2.delay_hours);
-          return /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(
-            Facts7,
-            {
-              items: [
-                [
-                  "判定",
-                  /* @__PURE__ */ react_default.createElement("span", { className: risk2.risk === "overdue" ? "plan-danger" : "" }, WorkbenchTerms_default.delivery_risk_label(risk2.risk, risk2.delivery_source))
-                ],
-                ["交期", WorkbenchTerms_default.due_date(risk2.due_date, risk2.due_state, risk2.due_issue)],
-                [WorkbenchTerms_default.arrangement_labels.status, WorkbenchTerms_default.delivery_completion_label(risk2)],
-                [
-                  actual ? "报工确认完工" : WorkbenchTerms_default.arrangement_labels.planned_finish,
-                  /* @__PURE__ */ react_default.createElement(TimeValue, { value: risk2.planned_finish })
-                ],
-                [
-                  WorkbenchTerms_default.delay_hours,
-                  risk2.due_state === "unspecified" ? "不适用" : delay === null ? "交付待确认" : /* @__PURE__ */ react_default.createElement("span", { title: delay.title }, delay.text)
-                ],
-                [WorkbenchTerms_default.arrangement_labels.other_unplanned, PlanGanttModel_default.count(risk2.ordinary_unscheduled_operation_count)],
-                [WorkbenchTerms_default.arrangement_labels.deferred, PlanGanttModel_default.count(risk2.deferred_operation_count)]
-              ]
-            }
-          ), !actual && risk2.partial_planned_finish && /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, WorkbenchTerms_default.arrangement_labels.partial_finish, "：", /* @__PURE__ */ react_default.createElement(TimeValue, { value: risk2.partial_planned_finish })), risk2.issues.length > 0 && /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, issueText2(risk2.issues)), risk2.delay_diagnosis && /* @__PURE__ */ react_default.createElement(
-            DelayDiagnosisPanel,
-            {
-              diagnosis: risk2.delay_diagnosis,
-              onNavigateTarget: onDiagnosisTarget,
-              disabled: disabled || !onDiagnosisTarget
-            }
-          ));
-        })() : /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, "暂无数据")), /* @__PURE__ */ react_default.createElement(DetailSection, { title: "资源总负荷", collapsible: compact }, PointContract_default.isPoint(task) ? /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, "零工时工序，不占设备人员。") : selected.before ? /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, "暂无原安排的班表和资源占用数据。") : !resources ? /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, "暂无资源占用数据") : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, "以下汇总覆盖所选时间范围内该资源的全部安排。"), resources.map((row) => /* @__PURE__ */ react_default.createElement("div", { key: row.resource_ref }, /* @__PURE__ */ react_default.createElement("strong", null, row.label || labels9.get(row.resource_ref) || "资源名称未填写"), /* @__PURE__ */ react_default.createElement(
-          Facts7,
+        ), !actual && risk2.partial_planned_finish && /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, WorkbenchTerms_default.arrangement_labels.partial_finish, "：", /* @__PURE__ */ react_default.createElement(TimeValue, { value: risk2.partial_planned_finish })), risk2.issues.length > 0 && /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, issueText2(risk2.issues)), risk2.delay_diagnosis && /* @__PURE__ */ react_default.createElement(
+          DelayDiagnosisPanel,
           {
-            items: [
-              [
-                "班内已占",
-                row.available_occupied_hours === null ? "暂无数据" : WorkbenchFormat_default.hours(row.available_occupied_hours, 2)
-              ],
-              ["可排总时长", row.available_hours === null ? "暂无数据" : WorkbenchFormat_default.hours(row.available_hours, 2)],
-              [
-                "占用比例",
-                row.utilization === null ? issueText2(row.issues) : WorkbenchFormat_default.percent(row.utilization, 2)
-              ],
-              [
-                "班表内重叠",
-                row.available_overlap_hours === null ? "待确认" : /* @__PURE__ */ react_default.createElement("span", { className: row.has_overlap ? "plan-danger" : "" }, WorkbenchFormat_default.hours(row.available_overlap_hours, 2))
-              ]
-            ]
+            diagnosis: risk2.delay_diagnosis,
+            onNavigateTarget: onDiagnosisTarget,
+            disabled: disabled || !onDiagnosisTarget
           }
-        ), /* @__PURE__ */ react_default.createElement(OccupancyDetails, { row }), /* @__PURE__ */ react_default.createElement(Issues, { issues: row.issues }))))))
-      )
+        ));
+      })() : /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, "暂无数据")), /* @__PURE__ */ react_default.createElement(DetailSection, { title: "资源总负荷", collapsible: compact }, PointContract_default.isPoint(task) ? /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, "零工时工序，不占设备人员。") : selected.before ? /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, "暂无原安排的班表和资源占用数据。") : !resources ? /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, "暂无资源占用数据") : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, "以下汇总覆盖所选时间范围内该资源的全部安排。"), resources.map((row) => /* @__PURE__ */ react_default.createElement("div", { key: row.resource_ref }, /* @__PURE__ */ react_default.createElement("strong", null, row.label || labels9.get(row.resource_ref) || "资源名称未填写"), /* @__PURE__ */ react_default.createElement(
+        Facts7,
+        {
+          items: [
+            [
+              "班内已占",
+              row.available_occupied_hours === null ? "暂无数据" : WorkbenchFormat_default.hours(row.available_occupied_hours, 2)
+            ],
+            ["可排总时长", row.available_hours === null ? "暂无数据" : WorkbenchFormat_default.hours(row.available_hours, 2)],
+            [
+              "占用比例",
+              row.utilization === null ? issueText2(row.issues) : WorkbenchFormat_default.percent(row.utilization, 2)
+            ],
+            [
+              "班表内重叠",
+              row.available_overlap_hours === null ? "待确认" : /* @__PURE__ */ react_default.createElement("span", { className: row.has_overlap ? "plan-danger" : "" }, WorkbenchFormat_default.hours(row.available_overlap_hours, 2))
+            ]
+          ]
+        }
+      ), /* @__PURE__ */ react_default.createElement(OccupancyDetails, { row }), /* @__PURE__ */ react_default.createElement(Issues, { issues: row.issues })))))))
     );
   }
   function conflictRows(data) {
@@ -52876,6 +52593,8 @@
   function ProjectionTables({
     data,
     prepared,
+    selectedBatch,
+    inspectorToggle,
     onBatch,
     onResource,
     onDiagnosisTarget,
@@ -52891,7 +52610,7 @@
     const visible2 = rows2.slice(current2 * 20, current2 * 20 + 20);
     const projection = tab === "risk" ? projections.delivery_risks : tab === "load" ? projections.occupancy : projections.calendar;
     const windowsComplete = projections.calendar.windows_complete !== false;
-    return /* @__PURE__ */ react_default.createElement("section", { className: "plan-projections", "aria-label": "计划分析" }, /* @__PURE__ */ react_default.createElement(
+    return /* @__PURE__ */ react_default.createElement("section", { className: "plan-projections", "aria-label": "计划分析" }, /* @__PURE__ */ react_default.createElement("div", { className: "plan-projection-tools" }, /* @__PURE__ */ react_default.createElement(
       PlanSegmentUI,
       {
         value: tab,
@@ -52906,7 +52625,7 @@
           onPage(0);
         }
       }
-    ), projection.state !== "available" && /* @__PURE__ */ react_default.createElement("div", { className: "plan-note" }, projection.state === "not_applicable" ? "当前范围未指定有效交期。" : projection.state === "partial" ? "部分资料缺失，查看下方原因。" : "资料缺失，暂无法判断。"), tab === "calendar" && !windowsComplete && (capacitySlice.error || capacitySlice.loading) && /* @__PURE__ */ react_default.createElement(
+    ), inspectorToggle), projection.state !== "available" && /* @__PURE__ */ react_default.createElement("div", { className: "plan-note" }, projection.state === "not_applicable" ? "当前范围未指定有效交期。" : projection.state === "partial" ? "部分资料缺失，查看下方原因。" : "资料缺失，暂无法判断。"), tab === "calendar" && !windowsComplete && (capacitySlice.error || capacitySlice.loading) && /* @__PURE__ */ react_default.createElement(
       "div",
       {
         className: "wb-surface-body plan-read-state",
@@ -52935,7 +52654,7 @@
         (row) => tab === "risk" ? (() => {
           const actual = WorkbenchTerms_default.is_actual_delivery(row);
           const delay = row.delay_hours > 0 ? WorkbenchFormat_default.hoursWithTitle(row.delay_hours) : null;
-          return /* @__PURE__ */ react_default.createElement("tr", { key: row.batch_ref }, /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-key" }, /* @__PURE__ */ react_default.createElement(Button, { className: "linkbtn", disabled: !onBatch, onClick: () => onBatch(row.batch_ref) }, row.batch_id), /* @__PURE__ */ react_default.createElement("div", { className: "plan-muted" }, row.part_no || "图号未填写", " · ", row.part_label || "名称未填写")), /* @__PURE__ */ react_default.createElement("td", null, WorkbenchTerms_default.due_date(row.due_date, row.due_state, row.due_issue)), /* @__PURE__ */ react_default.createElement("td", null, WorkbenchTerms_default.delivery_completion_label(row), row.planned_finish && /* @__PURE__ */ react_default.createElement("div", null, actual && "报工确认完工：", /* @__PURE__ */ react_default.createElement(TimeValue, { value: row.planned_finish })), !actual && row.partial_planned_finish && /* @__PURE__ */ react_default.createElement("div", { className: "plan-muted" }, WorkbenchTerms_default.arrangement_labels.partial_finish, "：", /* @__PURE__ */ react_default.createElement(TimeValue, { value: row.partial_planned_finish }))), /* @__PURE__ */ react_default.createElement("td", { className: row.risk === "overdue" ? "plan-danger" : "" }, WorkbenchTerms_default.delivery_risk_label(row.risk, row.delivery_source), delay && /* @__PURE__ */ react_default.createElement("div", { title: delay.title }, delay.text)), /* @__PURE__ */ react_default.createElement("td", null, row.unscheduled_operation_count, " 道", row.ordinary_unscheduled_operation_count > 0 && /* @__PURE__ */ react_default.createElement("div", { className: "plan-muted" }, WorkbenchTerms_default.arrangement_labels.other_unplanned, " ", row.ordinary_unscheduled_operation_count, " 道"), row.deferred_operation_count > 0 && /* @__PURE__ */ react_default.createElement("div", { className: "plan-muted" }, WorkbenchTerms_default.arrangement_labels.deferred, " ", row.deferred_operation_count, " 道")), /* @__PURE__ */ react_default.createElement("td", null, issueText2(
+          return /* @__PURE__ */ react_default.createElement("tr", { key: row.batch_ref, "aria-current": selectedBatch === row.batch_id || void 0 }, /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-key" }, /* @__PURE__ */ react_default.createElement(Button, { className: "linkbtn", disabled: !onBatch, onClick: () => onBatch(row.batch_ref) }, row.batch_id), /* @__PURE__ */ react_default.createElement("div", { className: "plan-muted" }, row.part_no || "图号未填写", " · ", row.part_label || "名称未填写")), /* @__PURE__ */ react_default.createElement("td", null, WorkbenchTerms_default.due_date(row.due_date, row.due_state, row.due_issue)), /* @__PURE__ */ react_default.createElement("td", null, WorkbenchTerms_default.delivery_completion_label(row), row.planned_finish && /* @__PURE__ */ react_default.createElement("div", null, actual && "报工确认完工：", /* @__PURE__ */ react_default.createElement(TimeValue, { value: row.planned_finish })), !actual && row.partial_planned_finish && /* @__PURE__ */ react_default.createElement("div", { className: "plan-muted" }, WorkbenchTerms_default.arrangement_labels.partial_finish, "：", /* @__PURE__ */ react_default.createElement(TimeValue, { value: row.partial_planned_finish }))), /* @__PURE__ */ react_default.createElement("td", { className: row.risk === "overdue" ? "plan-danger" : "" }, WorkbenchTerms_default.delivery_risk_label(row.risk, row.delivery_source), delay && /* @__PURE__ */ react_default.createElement("div", { title: delay.title }, delay.text)), /* @__PURE__ */ react_default.createElement("td", null, row.unscheduled_operation_count, " 道", row.ordinary_unscheduled_operation_count > 0 && /* @__PURE__ */ react_default.createElement("div", { className: "plan-muted" }, WorkbenchTerms_default.arrangement_labels.other_unplanned, " ", row.ordinary_unscheduled_operation_count, " 道"), row.deferred_operation_count > 0 && /* @__PURE__ */ react_default.createElement("div", { className: "plan-muted" }, WorkbenchTerms_default.arrangement_labels.deferred, " ", row.deferred_operation_count, " 道")), /* @__PURE__ */ react_default.createElement("td", null, issueText2(
             row.issues.filter(
               (issue) => !["operations_unscheduled", "material_deferred"].includes(issue)
             )
@@ -53148,7 +52867,7 @@
       {
         transfer: "export",
         reason: reason3,
-        busy,
+        disabled: busy,
         onClick: () => {
           setFormat("csv");
           setNotice("");
@@ -53161,14 +52880,14 @@
       Modal,
       {
         title: "导出计划",
-        icon: "download",
+        icon: "file-output",
         onClose: cancel,
-        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { onClick: cancel }, busy ? "取消导出" : "取消"), (stale2 || incompleteMatch) && /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", busy, onClick: recheck }, "刷新计划"), /* @__PURE__ */ react_default.createElement(
+        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { onClick: cancel }, busy ? "取消导出" : "取消"), (stale2 || incompleteMatch) && /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", disabled: busy, onClick: recheck }, "刷新计划"), /* @__PURE__ */ react_default.createElement(
           Button,
           {
             transfer: "export",
             className: "btn primary",
-            busy,
+            busy: busy && !downloadBlocked,
             disabled: downloadBlocked,
             reason: downloadReason,
             onClick: download7
@@ -53274,7 +52993,9 @@
     const [detailsOpen, setDetailsOpen] = react_default.useState(
       initialContext.selected_task_ref !== void 0 || initialContext.selected_batch_ref !== void 0
     );
-    const [detailRevealOnMount, setDetailRevealOnMount] = react_default.useState(() => !pageLocate.locateBoard);
+    const [detailRevealOnMount, setDetailRevealOnMount] = react_default.useState(
+      () => view2 === "gantt" && !pageLocate.locateBoard
+    );
     const detailsToggle = react_default.useRef(null);
     const planMain = react_default.useRef(null), isDetailStacked = useDetailStack(planMain, ".plan-main");
     const initialFocus = react_default.useRef(
@@ -53346,16 +53067,18 @@
       [displayData]
     );
     const chosen = selected && selected.result === displayResult ? selected : null;
+    const canInspect = view2 === "gantt" || !!chosen;
+    const showDetails = canInspect && detailsOpen;
     const focusNeedsBaseline = Boolean(
       data && initialFocus.current && !initialFocus.current.batch && (initialFocus.current.side === "before" || !taskFacts.taskIndex.has(initialFocus.current.ref)) && data.projections.baseline.state === "available" && data.projections.baseline.item_count > 0
     );
     const snapshotScope2 = () => ({ ...scope13, snapshot_ref: result.meta.snapshot_ref });
     const baselineSlice = useResultSlice(read16, {
-      when: (requested) => data.projections.baseline.state === "available" && data.projections.baseline.items_complete === false && data.projections.baseline.item_count > 0 && (requested || chosen && (view2 !== "gantt" || detailsOpen) || focusNeedsBaseline),
+      when: (requested) => data.projections.baseline.state === "available" && data.projections.baseline.items_complete === false && data.projections.baseline.item_count > 0 && (requested || chosen && detailsOpen || focusNeedsBaseline),
       load: (signal) => PlanAPI_default.baseline(data.plan.plan_ref, snapshotScope2(), signal).then((response) => response.data.items)
     });
     const graphSlice = useResultSlice(read16, {
-      when: () => data.gantt_graph.state === "available" && data.gantt_graph.nodes_complete === false && (view2 === "gantt" || chosen && !chosen.before || relatedTarget),
+      when: () => data.gantt_graph.state === "available" && data.gantt_graph.nodes_complete === false && (view2 === "gantt" || detailsOpen && chosen && !chosen.before || relatedTarget),
       load: (signal) => PlanAPI_default.ganttGraph(data.plan.plan_ref, snapshotScope2(), signal).then(
         (response) => GanttGraph_default.create(response.data.gantt_graph)
       )
@@ -53483,10 +53206,7 @@
       setRelatedTarget(null);
       if (pageLocate.locateBoard) pageLocate.consumeLocateBoard();
       setSelected(task ? { task, before, result: displayResult, segIndex, ...locate3 ? { locate: true } : {} } : null);
-      if (task && openDetails) {
-        setDetailRevealOnMount(true);
-        setDetailsOpen(true);
-      }
+      if (task && openDetails) openInspector();
     }
     function selectBatch(batchRef, { updateQuery, locate: locate3 }) {
       const risk2 = displayData.projections.delivery_risks.items.find((row) => row.batch_ref === batchRef);
@@ -53508,6 +53228,7 @@
       initialFocus.current = null;
       setRelatedTarget(null);
       setSelected({ task: fact.task, before: false, result: displayResult, segIndex: null, ...locate3 });
+      if (updateQuery && view2 !== "gantt") openInspector();
       setRangeError(null);
     }
     function openResource(resource3) {
@@ -53586,10 +53307,13 @@
       const next = { ...ctx, return_to: { view: view2, context: drillReturnContext } };
       onNavigate(target5.view, next, target5.locate_board ? { locateBoard: true } : void 0);
     }
+    function openInspector() {
+      setDetailRevealOnMount(true);
+      setDetailsOpen(true);
+    }
     function collapseDetails() {
       setDetailsOpen(false);
-      const button = detailsToggle.current && detailsToggle.current.querySelector("button");
-      if (button) button.focus();
+      detailsToggle.current.focus();
     }
     function toggleRange() {
       if (!rangeOpen && data)
@@ -53669,6 +53393,40 @@
         version: WorkbenchTerms_default.plan_version(data.plan.version)
       } : null
     );
+    const inspectorToggle = canInspect && /* @__PURE__ */ react_default.createElement(
+      Button,
+      {
+        ref: detailsToggle,
+        icon: showDetails ? "panel-right-close" : "panel-right-open",
+        "aria-expanded": showDetails,
+        "aria-controls": showDetails ? "plan-task-detail" : void 0,
+        onClick: showDetails ? collapseDetails : openInspector
+      },
+      "详情"
+    );
+    const inspector = showDetails && /* @__PURE__ */ react_default.createElement(
+      TaskDetail,
+      {
+        data: effectiveData,
+        prepared: effectivePrepared,
+        graph: effectiveGraph,
+        selected: chosen,
+        onSelect: selectTask,
+        onRelated: selectRelated,
+        onCollapse: collapseDetails,
+        compact: view2 === "gantt",
+        revealOnMount: detailRevealOnMount,
+        isStacked: isDetailStacked,
+        renderTrial: trial,
+        onField: openField,
+        onDiagnosisTarget: live ? navigateDiagnosisTarget : null,
+        scope: scope13,
+        query: query3,
+        disabled: !ready2 || read16.loading || !!read16.error,
+        baselineSlice,
+        graphSlice
+      }
+    );
     return /* @__PURE__ */ react_default.createElement("div", { className: "plana plan-workspace", "data-plan-workspace": true }, /* @__PURE__ */ react_default.createElement("section", { className: "plan-scope wb-surface", "aria-label": "计划与范围" }, /* @__PURE__ */ react_default.createElement(
       Catalog3,
       {
@@ -53705,8 +53463,8 @@
             icon: "refresh-cw",
             className: "btn plan-icon",
             "aria-label": "刷新所选计划",
-            disabled: !planRef && !followLatest,
-            busy: read16.loading || !planRef && catalog5.read.loading,
+            disabled: !planRef && (!followLatest || catalog5.read.loading),
+            busy: read16.loading,
             onClick: refresh2
           }
         ), read16.loading && /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "aria-label": "取消计划读取", onClick: cancelRead }, "取消读取"))
@@ -53784,7 +53542,7 @@
       {
         frameRef: planMain,
         className: "plan-main wb-gantt-detail-layout",
-        "data-details-open": detailsOpen || void 0,
+        "data-details-open": showDetails || void 0,
         render: ({ expanded, toggle: toggle2 }) => /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "wb-gantt-main-column" }, /* @__PURE__ */ react_default.createElement(
           PlanGantt_default,
           {
@@ -53813,48 +53571,17 @@
             onConsumeCrossPageLocate: pageLocate.consumeLocateBoard,
             expanded,
             onToggleExpanded: toggle2,
-            toolbarActions: /* @__PURE__ */ react_default.createElement("span", { ref: detailsToggle }, /* @__PURE__ */ react_default.createElement(
-              Button,
-              {
-                icon: detailsOpen ? "panel-right-close" : "panel-right-open",
-                "aria-expanded": detailsOpen,
-                "aria-controls": "plan-gantt-detail",
-                onClick: () => {
-                  if (!detailsOpen) setDetailRevealOnMount(true);
-                  setDetailsOpen(!detailsOpen);
-                }
-              },
-              detailsOpen ? "收起详情" : "详情"
-            ))
+            toolbarActions: inspectorToggle
           }
-        )), detailsOpen && /* @__PURE__ */ react_default.createElement(
-          TaskDetail,
-          {
-            data: effectiveData,
-            prepared: effectivePrepared,
-            graph: effectiveGraph,
-            selected: chosen,
-            onSelect: selectTask,
-            onRelated: selectRelated,
-            onCollapse: collapseDetails,
-            revealOnMount: detailRevealOnMount,
-            isStacked: isDetailStacked,
-            renderTrial: trial,
-            onField: openField,
-            onDiagnosisTarget: live ? navigateDiagnosisTarget : null,
-            scope: scope13,
-            query: query3,
-            disabled: !ready2 || read16.loading || !!read16.error,
-            baselineSlice,
-            graphSlice
-          }
-        ))
+        )), inspector)
       }
-    ) : /* @__PURE__ */ react_default.createElement("div", { ref: planMain, className: "plan-main", "data-details-open": !!chosen || void 0 }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement(
+    ) : /* @__PURE__ */ react_default.createElement("div", { ref: planMain, className: "plan-main", "data-details-open": showDetails || void 0 }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement(
       ProjectionTables,
       {
         prepared: effectivePrepared,
         data: effectiveData,
+        selectedBatch: chosen && chosen.task.batch_id,
+        inspectorToggle,
         tab: projectionTab,
         onTab: (tab) => {
           userEdit();
@@ -53873,27 +53600,7 @@
         } : null,
         capacitySlice
       }
-    ), view2 === "delay" && /* @__PURE__ */ react_default.createElement(Conflicts2, { prepared: effectivePrepared, data: effectiveData })), !!chosen && /* @__PURE__ */ react_default.createElement(
-      TaskDetail,
-      {
-        data: effectiveData,
-        prepared: effectivePrepared,
-        graph: effectiveGraph,
-        selected: chosen,
-        onSelect: selectTask,
-        onRelated: selectRelated,
-        revealOnMount: detailRevealOnMount,
-        isStacked: isDetailStacked,
-        renderTrial: trial,
-        onField: openField,
-        onDiagnosisTarget: live ? navigateDiagnosisTarget : null,
-        scope: scope13,
-        query: query3,
-        disabled: !ready2 || read16.loading || !!read16.error,
-        baselineSlice,
-        graphSlice
-      }
-    ))));
+    ), view2 === "delay" && /* @__PURE__ */ react_default.createElement(Conflicts2, { prepared: effectivePrepared, data: effectiveData })), inspector)));
   }
   var planKeys = [
     "range_start",
@@ -54312,7 +54019,7 @@
   // frontend/workbench/app/SystemMaintenanceAPI.js
   var BASE8 = "/api/workbench/v1/system";
   var actions2 = { create: "新增备份", delete: "删除所选备份", restore: "恢复所选备份", config: "保存维护配置" };
-  var fields10 = [
+  var fields8 = [
     ["auto_backup_enabled", "自动备份", "backup"],
     ["auto_backup_interval_minutes", "备份检查间隔", "backup"],
     ["auto_backup_cleanup_enabled", "清理过期备份", "backup"],
@@ -54353,7 +54060,7 @@
   }
   function normalize(draft6) {
     const values = {}, errors = {};
-    fields10.forEach((field) => {
+    fields8.forEach((field) => {
       const raw2 = draft6[field.key];
       if (field.switch) values[field.key] = raw2;
       else {
@@ -54482,7 +54189,7 @@
     download: download6,
     downloadBackup,
     hasChanged,
-    fields: fields10,
+    fields: fields8,
     actions: actions2,
     blocked: blocked4,
     normalize,
@@ -54491,25 +54198,6 @@
   var SystemMaintenanceAPI_default = SystemMaintenanceAPI;
 
   // frontend/workbench/app/SystemMaintenanceControls.jsx
-  function Button4({ children, icon, className = "btn", ...props }) {
-    const label3 = typeof children === "string" ? children : props["aria-label"];
-    return /* @__PURE__ */ react_default.createElement(
-      Button,
-      {
-        ...props,
-        icon: icon === "rotate-ccw" ? void 0 : icon,
-        title: props.reason || props.title || label3,
-        "aria-label": props["aria-label"] || (props.reason && label3 ? label3 + "：" + props.reason : void 0),
-        reasonDisplay: props.reasonDisplay,
-        className: className + " sm-button" + (children ? "" : " sm-icon-button")
-      },
-      icon === "rotate-ccw" && /* @__PURE__ */ react_default.createElement(SMIcon, { name: "rotate-ccw" }),
-      children
-    );
-  }
-  var ErrorBox6 = react_default.forwardRef(function ErrorBox7({ error, fallback }, ref) {
-    return error ? /* @__PURE__ */ react_default.createElement(WorkbenchError, { ref, error, fallback }) : null;
-  });
   function Confirm({ action, row, reason: reason3, onClose, onConfirm }) {
     const [checked, setChecked] = react_default.useState(false), [typed, setTyped] = react_default.useState(""), [note2, setNote] = react_default.useState("");
     const destructive = action !== "create", trimmedNote = note2.trim();
@@ -54521,8 +54209,8 @@
         title: SystemMaintenanceAPI_default.actions[action],
         icon: action === "create" ? "plus" : action === "delete" ? "trash-2" : "history",
         onClose,
-        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button4, { onClick: onClose }, "取消"), /* @__PURE__ */ react_default.createElement(
-          Button4,
+        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { onClick: onClose }, "取消"), /* @__PURE__ */ react_default.createElement(
+          Button,
           {
             icon: action === "delete" ? "trash-2" : "check",
             className: "btn " + (action === "delete" ? "danger" : "primary"),
@@ -54566,7 +54254,7 @@
     const op = result && result.kind === "file_operation" && result.operation;
     const verifyAnswer = unconfirmedFile ? command6.unconfirmedAnswer : null;
     const verifiedOp = verifyAnswer && verifyAnswer.kind === "file_operation" ? verifyAnswer.operation : null;
-    return /* @__PURE__ */ react_default.createElement("section", { ref: sectionRef, className: "sm-section sm-maintenance-outcome", "aria-label": "上次维护操作的结果" }, /* @__PURE__ */ react_default.createElement("div", { className: "sm-section-head" }, /* @__PURE__ */ react_default.createElement("h3", null, intent ? intent.summary : unconfirmedFile ? unconfirmedFile.summary : "维护操作结果"), /* @__PURE__ */ react_default.createElement("div", { className: "sm-actions" }, (result || error) && !busy && !command6.suspended && !unconfirmedFile && !command6.configUnconfirmed && /* @__PURE__ */ react_default.createElement(Button4, { icon: "check", disabled: command6.configRefreshing, onClick: command6.acknowledgeOutcome }, "确认结果"))), /* @__PURE__ */ react_default.createElement(ErrorBox6, { ref: errorRef, error }), showConfigReplay && command6.configUnconfirmed && !command6.maintenanceRequired && /* @__PURE__ */ react_default.createElement("div", { className: "sm-actions" }, /* @__PURE__ */ react_default.createElement(
+    return /* @__PURE__ */ react_default.createElement("section", { ref: sectionRef, className: "sm-section sm-maintenance-outcome", "aria-label": "上次维护操作的结果" }, /* @__PURE__ */ react_default.createElement("div", { className: "sm-section-head" }, /* @__PURE__ */ react_default.createElement("h3", null, intent ? intent.summary : unconfirmedFile ? unconfirmedFile.summary : "维护操作结果"), /* @__PURE__ */ react_default.createElement("div", { className: "sm-actions" }, (result || error) && !busy && !command6.suspended && !unconfirmedFile && !command6.configUnconfirmed && /* @__PURE__ */ react_default.createElement(Button, { icon: "check", disabled: command6.configRefreshing, onClick: command6.acknowledgeOutcome }, "确认结果"))), /* @__PURE__ */ react_default.createElement(WorkbenchError, { ref: errorRef, error }), showConfigReplay && command6.configUnconfirmed && !command6.maintenanceRequired && /* @__PURE__ */ react_default.createElement("div", { className: "sm-actions" }, /* @__PURE__ */ react_default.createElement(
       CommandAction,
       {
         pending: command6.configUnconfirmed,
@@ -54575,8 +54263,14 @@
         replayReason: command6.configReplayReason,
         onReplay: command6.replayConfig
       }
-    )), busy && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, "正在执行维护操作，请稍候…"), unconfirmedFile && !busy && !command6.suspended && /* @__PURE__ */ react_default.createElement("div", { className: "sm-notice", "data-unconfirmed-file-verification": true }, /* @__PURE__ */ react_default.createElement("p", null, "上次「", unconfirmedFile.summary, "」", unconfirmedFile.filename ? "（" + unconfirmedFile.filename + "）" : "", "结果待确认，已按提交前生成的维护编号精确查询结果。"), /* @__PURE__ */ react_default.createElement(WorkbenchReference, { label: "待核对维护编号", value: unconfirmedFile.jobRef }), unconfirmedFile.note && /* @__PURE__ */ react_default.createElement("p", { className: "sm-meta" }, "备份备注：", unconfirmedFile.note), command6.unconfirmedVerifying && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, "正在按维护编号查询本次结果…"), command6.unconfirmedReleasing && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, "正在刷新维护状态与备份清单…"), /* @__PURE__ */ react_default.createElement(ErrorBox6, { ref: verifyErrorRef, error: command6.unconfirmedVerifyError || command6.unconfirmedReleaseError }), !command6.unconfirmedVerifying && !command6.unconfirmedVerifyError && (verifiedOp ? /* @__PURE__ */ react_default.createElement("div", { role: "status" }, /* @__PURE__ */ react_default.createElement("p", null, /* @__PURE__ */ react_default.createElement("strong", { className: verifiedOp.state === "succeeded" ? "sm-tone-success" : "sm-tone-warning" }, verifiedOp.state_label), " ", "· ", verifiedOp.message), /* @__PURE__ */ react_default.createElement("p", null, "更新时间：", WorkbenchFormat_default.dateTime(verifiedOp.updated_at), " · 操作记录：", verifiedOp.audit_persisted ? "已留存" : "未确认留存"), verifiedOp.filename && /* @__PURE__ */ react_default.createElement("p", null, "目标文件：", verifiedOp.filename), verifiedOp.note && /* @__PURE__ */ react_default.createElement("p", null, "备份备注：", verifiedOp.note), !verifiedOp.terminal && /* @__PURE__ */ react_default.createElement("p", { className: "sm-tone-warning" }, "该维护编号尚未结束，请稍后再次核对结果。")) : verifyAnswer && verifyAnswer.kind === "not_recorded" ? /* @__PURE__ */ react_default.createElement("p", { role: "status", className: "sm-tone-warning" }, verifyAnswer.message) : null), /* @__PURE__ */ react_default.createElement("div", { className: "sm-actions" }, /* @__PURE__ */ react_default.createElement(
-      Button4,
+    )), busy && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, "正在执行维护操作，请稍候…"), unconfirmedFile && !busy && !command6.suspended && /* @__PURE__ */ react_default.createElement("div", { className: "sm-notice", "data-unconfirmed-file-verification": true }, /* @__PURE__ */ react_default.createElement("p", null, "上次「", unconfirmedFile.summary, "」", unconfirmedFile.filename ? "（" + unconfirmedFile.filename + "）" : "", "结果待确认，已按提交前生成的维护编号精确查询结果。"), /* @__PURE__ */ react_default.createElement(WorkbenchReference, { label: "待核对维护编号", value: unconfirmedFile.jobRef }), unconfirmedFile.note && /* @__PURE__ */ react_default.createElement("p", { className: "sm-meta" }, "备份备注：", unconfirmedFile.note), command6.unconfirmedVerifying && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, "正在按维护编号查询本次结果…"), command6.unconfirmedReleasing && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, "正在刷新维护状态与备份清单…"), /* @__PURE__ */ react_default.createElement(
+      WorkbenchError,
+      {
+        ref: verifyErrorRef,
+        error: command6.unconfirmedVerifyError || command6.unconfirmedReleaseError
+      }
+    ), !command6.unconfirmedVerifying && !command6.unconfirmedVerifyError && (verifiedOp ? /* @__PURE__ */ react_default.createElement("div", { role: "status" }, /* @__PURE__ */ react_default.createElement("p", null, /* @__PURE__ */ react_default.createElement("strong", { className: verifiedOp.state === "succeeded" ? "sm-tone-success" : "sm-tone-warning" }, verifiedOp.state_label), " ", "· ", verifiedOp.message), /* @__PURE__ */ react_default.createElement("p", null, "更新时间：", WorkbenchFormat_default.dateTime(verifiedOp.updated_at), " · 操作记录：", verifiedOp.audit_persisted ? "已留存" : "未确认留存"), verifiedOp.filename && /* @__PURE__ */ react_default.createElement("p", null, "目标文件：", verifiedOp.filename), verifiedOp.note && /* @__PURE__ */ react_default.createElement("p", null, "备份备注：", verifiedOp.note), !verifiedOp.terminal && /* @__PURE__ */ react_default.createElement("p", { className: "sm-tone-warning" }, "该维护编号尚未结束，请稍后再次核对结果。")) : verifyAnswer && verifyAnswer.kind === "not_recorded" ? /* @__PURE__ */ react_default.createElement("p", { role: "status", className: "sm-tone-warning" }, verifyAnswer.message) : null), /* @__PURE__ */ react_default.createElement("div", { className: "sm-actions" }, /* @__PURE__ */ react_default.createElement(
+      Button,
       {
         icon: "refresh-cw",
         busy: command6.unconfirmedVerifying,
@@ -54585,7 +54279,7 @@
       },
       "再次核对结果"
     ), command6.showReleaseNotRecorded ? /* @__PURE__ */ react_default.createElement(
-      Button4,
+      Button,
       {
         icon: "refresh-cw",
         busy: command6.unconfirmedReleasing,
@@ -54594,7 +54288,7 @@
       },
       "刷新状态并结束本次等待"
     ) : /* @__PURE__ */ react_default.createElement(
-      Button4,
+      Button,
       {
         icon: "check",
         disabled: !command6.canAcknowledgeUnconfirmed,
@@ -54618,8 +54312,6 @@
       }
     ), label3))), /* @__PURE__ */ react_default.createElement("label", { className: "sm-inline-label" }, "每页条数", /* @__PURE__ */ react_default.createElement("select", { value: pageSize, onChange: (event) => onPageSize(Number(event.target.value)) }, [10, 25, 50].map((size) => /* @__PURE__ */ react_default.createElement("option", { key: size, value: size }, size, " 条"))))));
   }
-  var SystemMaintenanceControls = { Button: Button4, CommandAction, ErrorBox: ErrorBox6, Confirm, Outcome, Preferences };
-  var SystemMaintenanceControls_default = SystemMaintenanceControls;
 
   // frontend/workbench/app/SystemMaintenanceConfig.jsx
   var fieldKind = (field) => field.switch ? "exact" : "number";
@@ -54713,7 +54405,7 @@
     const ready2 = Boolean(incomingRead && baseRead && incomingRead === baseRead && !needsMerge);
     const readStatus = awaitingReread ? refreshing ? "配置已保存，正在读取最新配置…" : request.error ? "配置已保存，读取最新配置失败，请刷新" : "配置已保存，请刷新最新配置后再继续修改" : refreshing ? "正在读取维护配置…" : request.error ? "读取维护配置失败，请刷新" : needsMerge ? "已读取最新配置，请合并并核对草稿" : baseRejected ? "当前配置已过期，请刷新最新配置" : !ready2 ? "请先刷新读取维护配置" : "";
     const readReason = readStatus && changed && !needsMerge ? "有未保存修改；" + readStatus : readStatus;
-    const reason3 = command6.locked ? command6.lockedReason : readReason;
+    const reason3 = command6.lockedReason || readReason;
     const canSave = !reason3 && !command6.configUnconfirmed;
     const editLocked = !canSave;
     const configActionBusy = () => command6.isConfigBusy() || command6.busy || configRefreshing;
@@ -54769,34 +54461,31 @@
       feedbackRef: mergeFeedbackRef,
       active: active3
     });
-    return /* @__PURE__ */ react_default.createElement("div", { className: "sm-configuration sm-configuration-full" }, /* @__PURE__ */ react_default.createElement(SystemMaintenanceControls_default.Preferences, { ...preferences }), /* @__PURE__ */ react_default.createElement("section", { className: "sm-section sm-maintenance-config" }, /* @__PURE__ */ react_default.createElement("div", { className: "sm-section-head" }, /* @__PURE__ */ react_default.createElement("h3", null, "本机自动维护配置"), /* @__PURE__ */ react_default.createElement(
-      SystemMaintenanceControls_default.Button,
+    return /* @__PURE__ */ react_default.createElement("div", { className: "sm-configuration sm-configuration-full" }, /* @__PURE__ */ react_default.createElement(Preferences, { ...preferences }), /* @__PURE__ */ react_default.createElement("section", { className: "sm-section sm-maintenance-config" }, /* @__PURE__ */ react_default.createElement("div", { className: "sm-section-head" }, /* @__PURE__ */ react_default.createElement("h3", null, "本机自动维护配置"), /* @__PURE__ */ react_default.createElement(
+      Button,
       {
         icon: "refresh-cw",
-        "aria-label": "刷新配置",
-        busy: refreshing,
-        disabled: command6.busy || configRefreshing,
+        disabled: command6.busy || refreshing,
         onClick: () => refreshConfig({ discardDraft: !changed })
-      }
-    )), /* @__PURE__ */ react_default.createElement(SystemMaintenanceControls_default.ErrorBox, { error: request.error }), mergeError && /* @__PURE__ */ react_default.createElement("div", { ref: mergeFeedbackRef }, /* @__PURE__ */ react_default.createElement(SystemMaintenanceControls_default.ErrorBox, { error: mergeError })), refreshing && /* @__PURE__ */ react_default.createElement("p", { className: "sm-note", role: "status" }, "正在读取维护配置…"), baseRejected && ready2 && /* @__PURE__ */ react_default.createElement("div", { ref: configNoticeRef, className: "sm-notice", role: "status" }, "当前维护配置数据已过期，请刷新最新配置以保留您的修改并核对差异。", /* @__PURE__ */ react_default.createElement("div", { className: "sm-actions" }, /* @__PURE__ */ react_default.createElement(
-      SystemMaintenanceControls_default.Button,
+      },
+      "刷新配置"
+    )), /* @__PURE__ */ react_default.createElement(WorkbenchError, { error: request.error }), mergeError && /* @__PURE__ */ react_default.createElement("div", { ref: mergeFeedbackRef }, /* @__PURE__ */ react_default.createElement(WorkbenchError, { error: mergeError })), refreshing && !draft6 && /* @__PURE__ */ react_default.createElement("p", { className: "sm-note", role: "status" }, readReason), baseRejected && ready2 && /* @__PURE__ */ react_default.createElement("div", { ref: configNoticeRef, className: "sm-notice", role: "status" }, "当前维护配置数据已过期，请刷新最新配置以保留您的修改并核对差异。", /* @__PURE__ */ react_default.createElement("div", { className: "sm-actions" }, /* @__PURE__ */ react_default.createElement(
+      Button,
       {
         icon: "refresh-cw",
-        busy: refreshing,
-        disabled: command6.busy || configRefreshing,
+        disabled: command6.busy || refreshing,
         onClick: () => refreshConfig({ discardDraft: false })
       },
       "刷新最新配置（保留草稿）"
     ))), command6.configUnconfirmed && !baseRejected && !needsMerge && /* @__PURE__ */ react_default.createElement("div", { ref: configNoticeRef, className: "sm-notice", role: "status" }, changed ? "上次配置保存结果尚未确认；请先点下方「重试并核对结果」。如需改读最新配置核对差异，可刷新并保留当前草稿，或在下方放弃草稿并刷新。" : "上次配置保存结果尚未确认；请先点下方「重试并核对结果」，也可改读最新配置核对结果。", /* @__PURE__ */ react_default.createElement("div", { className: "sm-actions" }, /* @__PURE__ */ react_default.createElement(
-      SystemMaintenanceControls_default.Button,
+      Button,
       {
         icon: "refresh-cw",
-        busy: refreshing,
-        disabled: command6.busy || configRefreshing,
+        disabled: command6.busy || refreshing,
         onClick: () => refreshConfig({ discardDraft: !changed })
       },
       changed ? "刷新最新配置（保留草稿）" : "刷新最新配置"
-    ))), needsMerge && /* @__PURE__ */ react_default.createElement("div", { className: "sm-notice", role: "status" }, "已读到新的配置数据，你填的内容没有被覆盖。采用后将按项合并：未改项更新为最新配置，已改项保留，双方同时改动项按最新配置对齐并提示。", /* @__PURE__ */ react_default.createElement("details", null, /* @__PURE__ */ react_default.createElement("summary", null, "最新已存配置"), SystemMaintenanceAPI_default.fields.map((field) => /* @__PURE__ */ react_default.createElement("p", { key: field.key }, field.label, "：", field.switch ? incoming.values[field.key] === "yes" ? "已开启" : "已关闭" : String(incoming.values[field.key])))), /* @__PURE__ */ react_default.createElement("div", { className: "sm-actions" }, /* @__PURE__ */ react_default.createElement(SystemMaintenanceControls_default.Button, { icon: "check", disabled: command6.busy || configRefreshing, onClick: acceptIncoming }, "采用最新配置并合并草稿"), /* @__PURE__ */ react_default.createElement(SystemMaintenanceControls_default.Button, { icon: "rotate-ccw", disabled: command6.busy || configRefreshing, onClick: requestDiscard }, "放弃草稿并刷新"))), draft6 && baseConfig && /* @__PURE__ */ react_default.createElement(
+    ))), needsMerge && /* @__PURE__ */ react_default.createElement("div", { className: "sm-notice", role: "status" }, "已读到新的配置数据，你填的内容没有被覆盖。采用后将按项合并：未改项更新为最新配置，已改项保留，双方同时改动项按最新配置对齐并提示。", /* @__PURE__ */ react_default.createElement("details", null, /* @__PURE__ */ react_default.createElement("summary", null, "最新已存配置"), SystemMaintenanceAPI_default.fields.map((field) => /* @__PURE__ */ react_default.createElement("p", { key: field.key }, field.label, "：", field.switch ? incoming.values[field.key] === "yes" ? "已开启" : "已关闭" : String(incoming.values[field.key])))), /* @__PURE__ */ react_default.createElement("div", { className: "sm-actions" }, /* @__PURE__ */ react_default.createElement(Button, { icon: "check", disabled: command6.busy || configRefreshing, onClick: acceptIncoming }, "采用最新配置并合并草稿"), /* @__PURE__ */ react_default.createElement(Button, { icon: "rotate-ccw", disabled: command6.busy || configRefreshing, onClick: requestDiscard }, "放弃草稿并刷新"))), draft6 && baseConfig && /* @__PURE__ */ react_default.createElement(
       "form",
       {
         ref: formRef,
@@ -54857,8 +54546,8 @@
           helpText
         ), statusNote && /* @__PURE__ */ react_default.createElement("small", { className: "sm-meta" }, statusNote)));
       })))),
-      /* @__PURE__ */ react_default.createElement("div", { className: "sm-form-footer" }, /* @__PURE__ */ react_default.createElement("span", { className: "sm-meta" }, readReason || (changed ? "有未保存修改" : baseConfig.defaulted_fields.length ? "含默认项，还需核对后保存" : "当前值已读取")), /* @__PURE__ */ react_default.createElement("div", { className: "sm-actions" }, !needsMerge && /* @__PURE__ */ react_default.createElement(
-        SystemMaintenanceControls_default.Button,
+      /* @__PURE__ */ react_default.createElement("div", { className: "sm-form-footer" }, /* @__PURE__ */ react_default.createElement("span", { className: "sm-meta", role: "status" }, readReason || (changed ? "有未保存修改" : baseConfig.defaulted_fields.length ? "含默认项，还需核对后保存" : "当前值已读取")), /* @__PURE__ */ react_default.createElement("div", { className: "sm-actions" }, !needsMerge && /* @__PURE__ */ react_default.createElement(
+        Button,
         {
           icon: "rotate-ccw",
           disabled: command6.configUnconfirmed ? command6.busy || configRefreshing || !changed : !canSave || !changed,
@@ -54866,15 +54555,28 @@
         },
         "放弃草稿并刷新"
       ), /* @__PURE__ */ react_default.createElement(
-        SystemMaintenanceControls_default.CommandAction,
+        CommandAction,
         {
           pending: command6.configUnconfirmed,
-          busy: command6.busy,
+          busy: configBusy,
           locked: command6.configReplayLocked || configRefreshing,
           replayReason: command6.configReplayReason,
+          reasonDisplay: "tooltip",
           onReplay: command6.replayConfig
         },
-        /* @__PURE__ */ react_default.createElement(SystemMaintenanceControls_default.Button, { icon: "check", type: "submit", className: "btn primary", disabled: !canSave, reason: reason3 }, "保存维护配置")
+        /* @__PURE__ */ react_default.createElement(
+          Button,
+          {
+            icon: "check",
+            type: "submit",
+            className: "btn primary",
+            busy: configBusy,
+            disabled: !canSave,
+            reason: reason3,
+            reasonDisplay: "tooltip"
+          },
+          "保存维护配置"
+        )
       ))),
       validated && !validation.valid && /* @__PURE__ */ react_default.createElement("p", { ref: localErrorRef, className: "sm-error", role: "alert" }, "有几项填得不对，配置没有保存。请修正标红的项。")
     ), /* @__PURE__ */ react_default.createElement("details", { className: "sm-rules sm-config-help" }, /* @__PURE__ */ react_default.createElement("summary", null, "生效范围与自动维护规则"), /* @__PURE__ */ react_default.createElement("p", null, "软件正常运行时，打开工作台页面或操作数据会按间隔检查备份和清理；静态文件和健康检查不会触发维护。没有后台定时任务，不保证在指定时刻执行；正常退出时的备份另行执行，也受自动备份开关控制。"), /* @__PURE__ */ react_default.createElement("p", null, "日志清理只清操作记录，不清除运行文件日志。备份失败时会跳过本轮备份清理，保底规则不会删掉全部近期副本。"))), replace && /* @__PURE__ */ react_default.createElement(
@@ -54884,8 +54586,8 @@
         icon: "history",
         locked: command6.busy || configRefreshing,
         onClose: () => setReplace(false),
-        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(SystemMaintenanceControls_default.Button, { disabled: command6.busy || configRefreshing, onClick: () => setReplace(false) }, "保留草稿"), /* @__PURE__ */ react_default.createElement(
-          SystemMaintenanceControls_default.Button,
+        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { disabled: command6.busy || configRefreshing, onClick: () => setReplace(false) }, "保留草稿"), /* @__PURE__ */ react_default.createElement(
+          Button,
           {
             icon: "refresh-cw",
             disabled: command6.busy || configRefreshing,
@@ -55016,17 +54718,17 @@
           onChange: (event) => onChange({ ...value6, [key3]: event.target.value })
         }
       ))),
-      /* @__PURE__ */ react_default.createElement("div", { className: "sm-actions sm-filter-actions" }, /* @__PURE__ */ react_default.createElement(SystemMaintenanceControls_default.Button, { icon: "x", "aria-label": "清除筛选", onClick: onReset }), /* @__PURE__ */ react_default.createElement(SystemMaintenanceControls_default.Button, { icon: "search", type: "submit", busy: loading }, "查询"))
+      /* @__PURE__ */ react_default.createElement("div", { className: "sm-actions sm-filter-actions" }, /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "aria-label": "清除筛选", onClick: onReset }), /* @__PURE__ */ react_default.createElement(Button, { icon: "search", type: "submit", disabled: loading }, "查询"))
     );
   }
   function Sources2({ data, kind: kind2, onNavigate }) {
     if (kind2 === "backups")
       return data.sources.map((item, index) => /* @__PURE__ */ react_default.createElement("div", { key: index }, /* @__PURE__ */ react_default.createElement("p", { className: "sm-note" }, item.message), item.code && /* @__PURE__ */ react_default.createElement(WorkbenchReference, { label: "校验码", value: item.code })));
     const labels9 = { available: "可读取", empty: "这段范围内暂无记录", missing: "来源不存在", error: "来源读取失败" };
-    const jump = (view2, label3) => /* @__PURE__ */ react_default.createElement(SystemMaintenanceControls_default.Button, { icon: "chevron-right", onClick: () => onNavigate(view2, {}) }, label3);
+    const jump = (view2, label3) => /* @__PURE__ */ react_default.createElement(Button, { icon: "chevron-right", onClick: () => onNavigate(view2, {}) }, label3);
     return /* @__PURE__ */ react_default.createElement("div", { className: "sm-log-sources", "aria-label": "日志读取范围" }, /* @__PURE__ */ react_default.createElement("p", { className: "sm-note" }, "按条件筛选最近读取的日志。"), /* @__PURE__ */ react_default.createElement("div", { className: "sm-log-guidance" }, /* @__PURE__ */ react_default.createElement("p", { className: "sm-note" }, "操作记录主要留存系统维护、资料变更、排产设置与正式计划采用等操作历史；现场报工与外协收发各自保存独立的业务记录与更正历史，如需查阅请前往对应页面。"), /* @__PURE__ */ react_default.createElement("div", { className: "sm-actions sm-log-jumps" }, jump("field", "查看现场报工记录"), jump("outsourcing", "查看外协收发记录"))), /* @__PURE__ */ react_default.createElement("div", { className: "sm-source-list" }, data.sources.map((item) => /* @__PURE__ */ react_default.createElement("div", { key: item.source, className: "sm-source-item" }, /* @__PURE__ */ react_default.createElement("strong", null, sourceText(item.source)), /* @__PURE__ */ react_default.createElement("span", { className: ["error", "missing"].includes(item.state) ? "sm-tone-warning" : "sm-meta" }, " ", "· ", labels9[item.state]), /* @__PURE__ */ react_default.createElement("div", null, "最近 ", item.window, " 条 · ", item.count === null ? "数量未知" : "读取 " + item.count + " 条", item.truncated ? " · 已截断" : " · 没有截断"), item.boundary_unknown && /* @__PURE__ */ react_default.createElement("div", { className: "sm-tone-warning" }, "读到的起止位置没能完整确认"), item.message && /* @__PURE__ */ react_default.createElement("div", { className: "sm-tone-warning" }, item.message)))));
   }
-  function Detail8({
+  function Detail7({
     row,
     kind: kind2,
     data,
@@ -55063,7 +54765,7 @@
           if (event2.key === "Escape") onClose();
         }
       },
-      /* @__PURE__ */ react_default.createElement("div", { className: "sm-section-head" }, /* @__PURE__ */ react_default.createElement("h3", { className: "sm-detail-title" }, kind2 === "logs" ? "日志详情" : file ? row.filename : row.summary), /* @__PURE__ */ react_default.createElement(SystemMaintenanceControls_default.Button, { icon: "x", "aria-label": "关闭详情", onClick: onClose })),
+      /* @__PURE__ */ react_default.createElement("div", { className: "sm-section-head" }, /* @__PURE__ */ react_default.createElement("h3", { className: "sm-detail-title" }, kind2 === "logs" ? "日志详情" : file ? row.filename : row.summary), /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "aria-label": "关闭详情", onClick: onClose })),
       /* @__PURE__ */ react_default.createElement("div", { className: "sm-detail-meta" }, /* @__PURE__ */ react_default.createElement("time", null, row.time ? WorkbenchFormat_default.dateTime(row.time) : "时间未识别"), /* @__PURE__ */ react_default.createElement("span", null, types3[row.type]), /* @__PURE__ */ react_default.createElement("span", null, kind2 === "logs" ? sourceText(row.file) + " · " + levelText(row.level) + " · 已记录" : file ? row.size_bytes + " 字节" : states5[row.status])),
       event && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("p", { className: "sm-note" }, {
         external_maintenance_journal: "维护记录",
@@ -55075,7 +54777,7 @@
       row.body && /* @__PURE__ */ react_default.createElement("pre", { className: "sm-detail-body" }, row.body),
       row.content_truncated && /* @__PURE__ */ react_default.createElement("p", { className: "sm-tone-warning" }, "本条详情已截断，不是完整原始内容。"),
       file && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, rowStale && /* @__PURE__ */ react_default.createElement("p", { className: "sm-note", role: "status" }, rowStale), /* @__PURE__ */ react_default.createElement("div", { className: "sm-actions" }, /* @__PURE__ */ react_default.createElement(
-        SystemMaintenanceControls_default.Button,
+        Button,
         {
           transfer: "export",
           disabled: !!reason3 || downloadDisabled,
@@ -55084,7 +54786,7 @@
         },
         "下载备份"
       ), /* @__PURE__ */ react_default.createElement(
-        SystemMaintenanceControls_default.Button,
+        Button,
         {
           icon: "rotate-ccw",
           reason: restoreReason,
@@ -55093,9 +54795,10 @@
         },
         "恢复备份"
       ), /* @__PURE__ */ react_default.createElement(
-        SystemMaintenanceControls_default.Button,
+        Button,
         {
           icon: "trash-2",
+          className: "btn danger",
           reason: deleteReason,
           reasonDisplay: display6(deleteReason),
           onClick: () => onAction("delete", row)
@@ -55313,10 +55016,11 @@
       const nextStatus = spec.statuses.includes(draft6.status) ? draft6.status : "";
       apply({ ...draft6, record_kind: nextKind, type: nextType, status: nextStatus });
     }
-    const writeReason = command6.locked ? command6.lockedReason : request.loading || !data ? "请先读取有效的备份清单。" : "";
+    const writeReason = command6.lockedReason || (!data ? "请先读取有效的备份清单。" : "");
     const sharedReason = kind2 === "backups" ? writeReason || data && data.capabilities.blocked_reason || "" : "";
     const tokenOf = (row) => row ? row.write_context.write_token : data.create_context.write_token;
     const staleReason = (row) => basis.usable(tokenOf(row)) ? "" : "这份备份清单已过期，请先点「刷新清单」后再操作。";
+    const createReason2 = kind2 === "backups" && !request.loading ? sharedReason || staleReason(null) || SystemMaintenanceAPI_default.blocked(data, "create") : "";
     const ask = (action, row) => setConfirm({ action, row });
     const hasFilter = Object.values(filters2).some(Boolean);
     return /* @__PURE__ */ react_default.createElement(
@@ -55326,19 +55030,45 @@
         className: "sm-section",
         "aria-label": kind2 === "logs" ? "运行日志与操作记录" : "备份与维护记录"
       },
-      /* @__PURE__ */ react_default.createElement("div", { className: "sm-section-head" }, /* @__PURE__ */ react_default.createElement("h3", null, kind2 === "logs" ? "运行日志与操作记录" : "备份与维护记录"), /* @__PURE__ */ react_default.createElement(SystemMaintenanceControls_default.Button, { icon: "refresh-cw", "aria-label": "刷新清单", busy: request.loading, onClick: refreshList })),
+      /* @__PURE__ */ react_default.createElement("div", { className: "sm-section-head" }, /* @__PURE__ */ react_default.createElement("h3", null, kind2 === "logs" ? "运行日志与操作记录" : "备份与维护记录"), /* @__PURE__ */ react_default.createElement("div", { className: "sm-actions" }, /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", disabled: request.loading, onClick: refreshList }, "刷新清单"), kind2 === "backups" ? /* @__PURE__ */ react_default.createElement(
+        Button,
+        {
+          icon: "plus",
+          className: "btn primary",
+          disabled: request.loading,
+          reason: createReason2,
+          reasonDisplay: "tooltip",
+          onClick: () => ask("create", null)
+        },
+        "新增备份"
+      ) : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(
+        Button,
+        {
+          transfer: "export",
+          disabled: !data || transferStale || downloadBusy,
+          onClick: () => download7("csv")
+        },
+        "导出这段日志 CSV"
+      ), /* @__PURE__ */ react_default.createElement(
+        Button,
+        {
+          transfer: "export",
+          disabled: !data || transferStale || downloadBusy,
+          onClick: () => download7("zip")
+        },
+        "导出诊断包"
+      )))),
       kind2 === "backups" && /* @__PURE__ */ react_default.createElement("div", { className: "sm-view-switch", role: "group", "aria-label": "记录视角" }, recordKindOptions.map(([value6, label3]) => /* @__PURE__ */ react_default.createElement(
-        SystemMaintenanceControls_default.Button,
+        Button,
         {
           key: value6 || "all",
-          className: "btn" + (filters2.record_kind === value6 ? " primary" : ""),
           "aria-pressed": filters2.record_kind === value6,
           "data-wb-print-value": filters2.record_kind === value6 ? "" : void 0,
           onClick: () => switchRecordKind(value6)
         },
         label3
       ))),
-      /* @__PURE__ */ react_default.createElement("div", { className: "sm-toolbar" }, /* @__PURE__ */ react_default.createElement(
+      /* @__PURE__ */ react_default.createElement(
         Filters5,
         {
           kind: kind2,
@@ -55348,38 +55078,12 @@
           loading: request.loading,
           onReset: () => apply(emptyFilters)
         }
-      ), /* @__PURE__ */ react_default.createElement("div", { className: "sm-actions sm-record-actions" }, kind2 === "backups" ? /* @__PURE__ */ react_default.createElement(
-        SystemMaintenanceControls_default.Button,
-        {
-          icon: "plus",
-          reason: sharedReason || staleReason(null) || SystemMaintenanceAPI_default.blocked(data, "create"),
-          reasonDisplay: sharedReason ? "tooltip" : "inline",
-          onClick: () => ask("create", null)
-        },
-        "新增备份"
-      ) : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(
-        SystemMaintenanceControls_default.Button,
-        {
-          transfer: "export",
-          disabled: !data || transferStale,
-          busy: downloadBusy,
-          onClick: () => download7("csv")
-        },
-        "导出这段日志 CSV"
-      ), /* @__PURE__ */ react_default.createElement(
-        SystemMaintenanceControls_default.Button,
-        {
-          transfer: "export",
-          disabled: !data || transferStale,
-          busy: downloadBusy,
-          onClick: () => download7("zip")
-        },
-        "导出诊断包"
-      )))),
-      /* @__PURE__ */ react_default.createElement(SystemMaintenanceControls_default.ErrorBox, { ref: filterErrorRef, error: request.error || filterError }),
-      /* @__PURE__ */ react_default.createElement(SystemMaintenanceControls_default.ErrorBox, { ref: transferErrorRef, error: transferError }),
+      ),
+      /* @__PURE__ */ react_default.createElement(WorkbenchError, { ref: filterErrorRef, error: request.error || filterError }),
+      /* @__PURE__ */ react_default.createElement(WorkbenchError, { ref: transferErrorRef, error: transferError }),
       notice && /* @__PURE__ */ react_default.createElement("p", { className: "sm-notice", role: "status" }, notice),
-      kind2 === "backups" && sharedReason && /* @__PURE__ */ react_default.createElement("p", { className: "sm-note", role: "status" }, sharedReason),
+      kind2 === "logs" && downloadBusy && /* @__PURE__ */ react_default.createElement("p", { className: "sm-note", role: "status" }, "正在导出日志文件…"),
+      createReason2 && /* @__PURE__ */ react_default.createElement("p", { className: "sm-note", role: "status" }, sharedReason || "无法新增备份：" + createReason2),
       request.loading && /* @__PURE__ */ react_default.createElement("p", { className: "sm-note", role: "status" }, "正在读取", kind2 === "logs" ? "日志" : "备份清单", "…"),
       data && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Sources2, { data, kind: kind2, onNavigate }), /* @__PURE__ */ react_default.createElement("div", { className: "sm-meta" }, WorkbenchTerms_default.data_as_of(WorkbenchFormat_default.dateTime(payload.meta.as_of))), data.rows.length ? /* @__PURE__ */ react_default.createElement("div", { className: "wb-table-shell wb-table-frame", "data-sticky-head": "true", "data-sticky-actions": "true" }, /* @__PURE__ */ react_default.createElement("table", { className: "wb-table sm-table sm-record-table sm-" + kind2 + "-table" }, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-visually-hidden" }, kind2 === "logs" ? "已读取的运行日志与操作记录" : "备份文件及恢复、清理事件"), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col", className: "wb-col-key" }, "时间"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "类型"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "状态"), kind2 === "logs" && /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "级别"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, kind2 === "logs" ? "摘要 / 来源" : "文件"), kind2 === "backups" && /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "大小"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", className: "wb-col-actions" }, "详情"))), /* @__PURE__ */ react_default.createElement("tbody", null, data.rows.map((row) => /* @__PURE__ */ react_default.createElement(
         "tr",
@@ -55400,7 +55104,7 @@
         /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement("div", { className: "sm-summary" }, /* @__PURE__ */ react_default.createElement("strong", { className: "sm-summary-title" }, row.summary), kind2 === "logs" && /* @__PURE__ */ react_default.createElement("small", null, sourceText(row.file), row.content_truncated ? " · 详情已截断" : ""), kind2 === "backups" && row.note && /* @__PURE__ */ react_default.createElement("small", { className: "sm-backup-note" }, "备注：", row.note))),
         kind2 === "backups" && /* @__PURE__ */ react_default.createElement("td", { className: "sm-col-size" }, row.record_kind === "backup_file" ? WorkbenchFormat_default.number(row.size_bytes / 1024, { digits: 1 }) + " KB" : "事件记录"),
         /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-actions" }, /* @__PURE__ */ react_default.createElement(
-          SystemMaintenanceControls_default.Button,
+          Button,
           {
             icon: "chevron-right",
             className: "mini",
@@ -55419,7 +55123,7 @@
           kind: hasFilter ? "filtered" : "empty",
           title: "当前筛选下暂无记录",
           hint: kind2 === "logs" ? "只看已读取的那段日志；来源缺失和读取失败另行列出。" : "只看已读取的备份文件、恢复事件和清理记录。",
-          action: hasFilter ? /* @__PURE__ */ react_default.createElement(SystemMaintenanceControls_default.Button, { onClick: () => apply(emptyFilters) }, "清除筛选") : void 0
+          action: hasFilter ? /* @__PURE__ */ react_default.createElement(Button, { onClick: () => apply(emptyFilters) }, "清除筛选") : void 0
         }
       )),
       /* @__PURE__ */ react_default.createElement("div", { className: "sm-pager" }, /* @__PURE__ */ react_default.createElement(
@@ -55437,7 +55141,7 @@
         }
       )),
       selected && /* @__PURE__ */ react_default.createElement(
-        Detail8,
+        Detail7,
         {
           key: selected.key,
           row: selected,
@@ -55454,7 +55158,7 @@
         }
       ),
       confirm && /* @__PURE__ */ react_default.createElement(
-        SystemMaintenanceControls_default.Confirm,
+        Confirm,
         {
           ...confirm,
           reason: writeReason || SystemMaintenanceAPI_default.blocked(data, confirm.action),
@@ -55552,7 +55256,7 @@
     const fileLabel = op && op.action === "create" ? "新增备份文件" : op && op.action === "delete" ? "目标备份文件" : "选定备份";
     const protectionValue = op && op.action !== "restore" ? "不适用（仅恢复操作生成保护副本）" : op && op.protection_filename || "保护副本状态待确认";
     const hostStateText = inFlightRestore ? "正在提交恢复操作（提交前状态：" + (host3 ? SystemRestoreStatus_default.hostLabels[host3.state] : "尚未读到") + "）" : host3 ? SystemRestoreStatus_default.hostLabels[host3.state] : "正在查询维护状态";
-    const fields13 = [
+    const fields11 = [
       ["结果来源", "维护记录"],
       ["该次维护记录的数据库来源", description.origin],
       [
@@ -55583,11 +55287,11 @@
             className: op && op.state === "succeeded" && !description.uncertain ? "sm-tone-success" : "sm-tone-warning"
           },
           description.state
-        ), /* @__PURE__ */ react_default.createElement("p", { className: "sm-notice" }, description.guidance), /* @__PURE__ */ react_default.createElement(SystemMaintenanceControls_default.ErrorBox, { ref: problemRef, error: problem }), activeError && /* @__PURE__ */ react_default.createElement("div", { ref: activeErrorRef, className: "sm-notice sm-tone-warning", role: "alert", "data-restore-active-error": true }, /* @__PURE__ */ react_default.createElement("p", null, "所查历史维护记录已读取，但当前活动维护单", hostJob ? "（" + hostJob + "）" : "", "读取失败；当前系统维护结果仍待确认，请点「重新查询状态」继续核对。"), /* @__PURE__ */ react_default.createElement(SystemMaintenanceControls_default.ErrorBox, { error: activeError })), waiting && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, "正在查询维护状态…"), notice && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, notice), downloadError && /* @__PURE__ */ react_default.createElement("div", { ref: downloadErrorRef, "data-restore-download-error": true }, /* @__PURE__ */ react_default.createElement(SystemMaintenanceControls_default.ErrorBox, { error: downloadError, fallback: "维护诊断导出失败，请重试。" })), op && /* @__PURE__ */ react_default.createElement("p", null, op.message), result && result.kind === "not_recorded" && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, result.message), /* @__PURE__ */ react_default.createElement("dl", { className: "sm-restore-facts" }, fields13.map(([label3, value6]) => /* @__PURE__ */ react_default.createElement("div", { key: label3 }, /* @__PURE__ */ react_default.createElement("dt", null, label3), /* @__PURE__ */ react_default.createElement("dd", null, value6)))), currentJobRef ? /* @__PURE__ */ react_default.createElement(WorkbenchReference, { label: "当前维护记录编号", value: currentJobRef }) : /* @__PURE__ */ react_default.createElement("p", { className: "sm-meta" }, "没有读到维护记录编号，可以在下面输入。"), op && (host3 && host3.state === "ready" && !inFlightRestore ? /* @__PURE__ */ react_default.createElement("p", { className: "sm-note" }, "当前显示历史维护记录；系统当前运行正常。") : !host3 || host3.job_ref == null ? /* @__PURE__ */ react_default.createElement("p", { className: "sm-note" }, "当前归属待确认；软件仍处于维护停止状态。") : host3.job_ref !== op.job_ref && /* @__PURE__ */ react_default.createElement("p", { className: "sm-note" }, "当前显示历史维护记录；软件仍处于维护停止状态。")), op && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(WorkbenchReference, { label: "这条结果的维护记录编号", value: op.job_ref }), /* @__PURE__ */ react_default.createElement("p", { className: "sm-meta" }, "更新时间 ", WorkbenchFormat_default.dateTime(op.updated_at))), /* @__PURE__ */ react_default.createElement("div", { className: "sm-actions" }, /* @__PURE__ */ react_default.createElement(
-          SystemMaintenanceControls_default.Button,
+        ), /* @__PURE__ */ react_default.createElement("p", { className: "sm-notice" }, description.guidance), /* @__PURE__ */ react_default.createElement(WorkbenchError, { ref: problemRef, error: problem }), activeError && /* @__PURE__ */ react_default.createElement("div", { ref: activeErrorRef, className: "sm-notice sm-tone-warning", role: "alert", "data-restore-active-error": true }, /* @__PURE__ */ react_default.createElement("p", null, "所查历史维护记录已读取，但当前活动维护单", hostJob ? "（" + hostJob + "）" : "", "读取失败；当前系统维护结果仍待确认，请点「重新查询状态」继续核对。"), /* @__PURE__ */ react_default.createElement(WorkbenchError, { error: activeError })), waiting && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, "正在查询维护状态…"), notice && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, notice), downloadError && /* @__PURE__ */ react_default.createElement("div", { ref: downloadErrorRef, "data-restore-download-error": true }, /* @__PURE__ */ react_default.createElement(WorkbenchError, { error: downloadError, fallback: "维护诊断导出失败，请重试。" })), op && /* @__PURE__ */ react_default.createElement("p", null, op.message), result && result.kind === "not_recorded" && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, result.message), /* @__PURE__ */ react_default.createElement("dl", { className: "sm-restore-facts" }, fields11.map(([label3, value6]) => /* @__PURE__ */ react_default.createElement("div", { key: label3 }, /* @__PURE__ */ react_default.createElement("dt", null, label3), /* @__PURE__ */ react_default.createElement("dd", null, value6)))), currentJobRef ? /* @__PURE__ */ react_default.createElement(WorkbenchReference, { label: "当前维护记录编号", value: currentJobRef }) : /* @__PURE__ */ react_default.createElement("p", { className: "sm-meta" }, "没有读到维护记录编号，可以在下面输入。"), op && (host3 && host3.state === "ready" && !inFlightRestore ? /* @__PURE__ */ react_default.createElement("p", { className: "sm-note" }, "当前显示历史维护记录；系统当前运行正常。") : !host3 || host3.job_ref == null ? /* @__PURE__ */ react_default.createElement("p", { className: "sm-note" }, "当前归属待确认；软件仍处于维护停止状态。") : host3.job_ref !== op.job_ref && /* @__PURE__ */ react_default.createElement("p", { className: "sm-note" }, "当前显示历史维护记录；软件仍处于维护停止状态。")), op && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(WorkbenchReference, { label: "这条结果的维护记录编号", value: op.job_ref }), /* @__PURE__ */ react_default.createElement("p", { className: "sm-meta" }, "更新时间 ", WorkbenchFormat_default.dateTime(op.updated_at))), /* @__PURE__ */ react_default.createElement("div", { className: "sm-actions" }, /* @__PURE__ */ react_default.createElement(
+          Button,
           {
             icon: "refresh-cw",
-            busy: waiting,
+            disabled: waiting,
             onClick: () => {
               setQueried(false);
               setQueriedReference("");
@@ -55602,7 +55306,7 @@
           },
           "重新查询状态"
         ), /* @__PURE__ */ react_default.createElement(
-          SystemMaintenanceControls_default.Button,
+          Button,
           {
             transfer: "export",
             onClick: () => {
@@ -55634,7 +55338,7 @@
             spellCheck: false,
             onChange: (event) => setReference(event.target.value)
           }
-        )), /* @__PURE__ */ react_default.createElement(SystemMaintenanceControls_default.Button, { icon: "search", type: "submit", busy: waiting }, "查询维护结果")))), op && /* @__PURE__ */ react_default.createElement("details", { className: "sm-rules" }, /* @__PURE__ */ react_default.createElement("summary", null, "维护阶段与核对信息"), /* @__PURE__ */ react_default.createElement("p", null, "维护记录编号：", /* @__PURE__ */ react_default.createElement("code", null, op.job_ref), " · 结果代码：", /* @__PURE__ */ react_default.createElement("code", null, op.code)), op.history.map((step2, index) => /* @__PURE__ */ react_default.createElement("p", { key: index }, WorkbenchFormat_default.dateTime(step2.time), " · ", step2.label)), op.source_facts.map((fact) => /* @__PURE__ */ react_default.createElement("p", { key: fact.label }, fact.label, "：", fact.value)), /* @__PURE__ */ react_default.createElement("p", null, "内容与完整性状态来自对应维护任务。")))
+        )), /* @__PURE__ */ react_default.createElement(Button, { icon: "search", type: "submit", disabled: waiting }, "查询维护结果")))), op && /* @__PURE__ */ react_default.createElement("details", { className: "sm-rules" }, /* @__PURE__ */ react_default.createElement("summary", null, "维护阶段与核对信息"), /* @__PURE__ */ react_default.createElement("p", null, "维护记录编号：", /* @__PURE__ */ react_default.createElement("code", null, op.job_ref), " · 结果代码：", /* @__PURE__ */ react_default.createElement("code", null, op.code)), op.history.map((step2, index) => /* @__PURE__ */ react_default.createElement("p", { key: index }, WorkbenchFormat_default.dateTime(step2.time), " · ", step2.label)), op.source_facts.map((fact) => /* @__PURE__ */ react_default.createElement("p", { key: fact.label }, fact.label, "：", fact.value)), /* @__PURE__ */ react_default.createElement("p", null, "内容与完整性状态来自对应维护任务。")))
       ),
       document.body
     );
@@ -56154,7 +55858,7 @@
     }, [enabled, tab]);
     const configKeepVisible = !command6.maintenanceRequired && visited.config && command6.configUnconfirmed;
     const configActive = (enabled || configKeepVisible) && tab === "config";
-    return /* @__PURE__ */ react_default.createElement("div", { className: "sm-maintenance-workspace sm-maintenance-workspace-flush plana", "data-system-maintenance": "v1" }, command6.maintenanceRequired ? /* @__PURE__ */ react_default.createElement(SystemRestorePanel_default, { command: command6, theme, onSetTheme }) : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, command6.hostError && /* @__PURE__ */ react_default.createElement("section", { className: "sm-section sm-notice sm-tone-danger", role: "alert", "data-system-status-error": true }, /* @__PURE__ */ react_default.createElement("h3", null, "维护状态查询失败"), /* @__PURE__ */ react_default.createElement(WorkbenchError, { error: command6.hostError, fallback: HOST_FAILED }), /* @__PURE__ */ react_default.createElement("div", { className: "sm-actions" }, /* @__PURE__ */ react_default.createElement(SystemMaintenanceControls_default.Button, { icon: "refresh-cw", busy: command6.hostBusy, onClick: command6.inspectHost }, "重新查询"), /* @__PURE__ */ react_default.createElement("a", { href: "/workbench?view=dashboard" }, "返回工作台"))), !command6.hostError && command6.host && !command6.host.operations_available && /* @__PURE__ */ react_default.createElement("div", { className: "sm-actions" }, /* @__PURE__ */ react_default.createElement(SystemMaintenanceControls_default.Button, { icon: "refresh-cw", busy: command6.hostBusy, onClick: command6.inspectHost }, "重新查询维护状态")), /* @__PURE__ */ react_default.createElement(SystemMaintenanceControls_default.Outcome, { command: command6, showConfigReplay: !configActive })), !command6.maintenanceRequired && command6.hostBusy && /* @__PURE__ */ react_default.createElement("p", { className: "sm-note", role: "status" }, "正在查询维护状态…"), tab === "overview" && !suspended && children, ["backups", "logs"].map(
+    return /* @__PURE__ */ react_default.createElement("div", { className: "sm-maintenance-workspace sm-maintenance-workspace-flush plana", "data-system-maintenance": "v1" }, command6.maintenanceRequired ? /* @__PURE__ */ react_default.createElement(SystemRestorePanel_default, { command: command6, theme, onSetTheme }) : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, command6.hostError && /* @__PURE__ */ react_default.createElement("section", { className: "sm-section sm-notice sm-tone-danger", role: "alert", "data-system-status-error": true }, /* @__PURE__ */ react_default.createElement("h3", null, "维护状态查询失败"), /* @__PURE__ */ react_default.createElement(WorkbenchError, { error: command6.hostError, fallback: HOST_FAILED }), /* @__PURE__ */ react_default.createElement("div", { className: "sm-actions" }, /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", disabled: command6.hostBusy, onClick: command6.inspectHost }, "重新查询"), /* @__PURE__ */ react_default.createElement("a", { href: "/workbench?view=dashboard" }, "返回工作台"))), !command6.hostError && command6.host && !command6.host.operations_available && /* @__PURE__ */ react_default.createElement("div", { className: "sm-actions" }, /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", disabled: command6.hostBusy, onClick: command6.inspectHost }, "重新查询维护状态")), /* @__PURE__ */ react_default.createElement(Outcome, { command: command6, showConfigReplay: !configActive })), !command6.maintenanceRequired && command6.hostBusy && /* @__PURE__ */ react_default.createElement("p", { className: "sm-note", role: "status" }, "正在查询维护状态…"), tab === "overview" && !suspended && children, ["backups", "logs"].map(
       (kind2) => visited[kind2] || enabled && tab === kind2 ? /* @__PURE__ */ react_default.createElement("div", { key: kind2, hidden: !enabled || tab !== kind2 }, /* @__PURE__ */ react_default.createElement(
         SystemMaintenanceRecords_default,
         {
@@ -56317,7 +56021,7 @@
       error: "读取失败",
       not_read: "未读取"
     })[state] || "未知";
-    return /* @__PURE__ */ react_default.createElement("div", { className: "sm-workbench", "data-source": "current", "data-live": "true" }, /* @__PURE__ */ react_default.createElement("header", { className: "sm-header" }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("h2", { className: "wb-page-title" }, "系统管理"), /* @__PURE__ */ react_default.createElement("p", { className: "wb-page-context" }, "本机备份恢复、日志与自动维护")), /* @__PURE__ */ react_default.createElement("div", { className: "sm-actions" }, /* @__PURE__ */ react_default.createElement(Button4, { icon: "refresh-cw", "aria-label": "重新检查", disabled: loading || readSuspended, onClick: refresh2 }))), /* @__PURE__ */ react_default.createElement("div", { className: "sm-source-bar" }, /* @__PURE__ */ react_default.createElement("span", { className: "sm-source-note" }, payload ? WorkbenchTerms_default.data_as_of(WorkbenchFormat_default.dateTime(payload.meta.as_of)) : "尚未完成读取")), /* @__PURE__ */ react_default.createElement(MetricStrip, { columns: 2, className: "sm-metrics" }, /* @__PURE__ */ react_default.createElement(
+    return /* @__PURE__ */ react_default.createElement("div", { className: "sm-workbench", "data-source": "current", "data-live": "true" }, /* @__PURE__ */ react_default.createElement("header", { className: "sm-header" }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("h2", { className: "wb-page-title" }, "系统管理"), /* @__PURE__ */ react_default.createElement("p", { className: "wb-page-context" }, "本机备份恢复、日志与自动维护")), /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", disabled: loading || readSuspended, onClick: refresh2 }, "重新检查本机状态")), /* @__PURE__ */ react_default.createElement("div", { className: "sm-source-bar" }, /* @__PURE__ */ react_default.createElement("span", { className: "sm-source-note" }, payload ? WorkbenchTerms_default.data_as_of(WorkbenchFormat_default.dateTime(payload.meta.as_of)) : "尚未完成读取")), /* @__PURE__ */ react_default.createElement(MetricStrip, { columns: 2, className: "sm-metrics" }, /* @__PURE__ */ react_default.createElement(
       Metric,
       {
         label: "本机数据读取",
@@ -56333,11 +56037,11 @@
         helper: data && data.database.table_count != null ? data.database.table_count + " 张数据表" : "本机数据库",
         tone: data && data.database.state === "error" ? "danger" : void 0
       }
-    )), error && /* @__PURE__ */ react_default.createElement("div", { className: "sm-notice sm-tone-danger", role: "alert" }, /* @__PURE__ */ react_default.createElement(WorkbenchError, { error, fallback: READ_FAILED }), /* @__PURE__ */ react_default.createElement(Button4, { onClick: refresh2 }, "重试")), /* @__PURE__ */ react_default.createElement("div", { className: "sm-tabs", role: "tablist", "aria-label": "系统管理页签" }, tabs3.map(([key3, label3], index) => /* @__PURE__ */ react_default.createElement(
+    )), error && /* @__PURE__ */ react_default.createElement("div", { className: "sm-notice sm-tone-danger", role: "alert" }, /* @__PURE__ */ react_default.createElement(WorkbenchError, { error, fallback: READ_FAILED }), /* @__PURE__ */ react_default.createElement(Button, { onClick: refresh2 }, "重试")), /* @__PURE__ */ react_default.createElement("div", { className: "sm-tabs", role: "tablist", "aria-label": "系统管理页签" }, tabs3.map(([key3, label3], index) => /* @__PURE__ */ react_default.createElement(
       "button",
       {
         type: "button",
-        className: "sm-tab" + (tab === key3 ? " sm-active" : ""),
+        className: "sm-tab",
         key: key3,
         id: "sm-tab-" + key3,
         role: "tab",
@@ -56404,7 +56108,7 @@
         description: data.config.message
       }
     ] : [];
-    return /* @__PURE__ */ react_default.createElement("div", { className: "sm-overview-layout" }, /* @__PURE__ */ react_default.createElement("section", { className: "sm-section sm-maintenance" }, /* @__PURE__ */ react_default.createElement("div", { className: "sm-section-head" }, /* @__PURE__ */ react_default.createElement("h3", null, "本机维护事项"), /* @__PURE__ */ react_default.createElement("span", { className: "sm-meta" }, "备份、日志与维护规则")), !data && !loading && /* @__PURE__ */ react_default.createElement(SMUnavailable, { title: "本机状态未能读取" }, "请点「重新检查」读取本机状态。"), entries2.map((item) => /* @__PURE__ */ react_default.createElement(
+    return /* @__PURE__ */ react_default.createElement("div", { className: "sm-overview-layout" }, /* @__PURE__ */ react_default.createElement("section", { className: "sm-section sm-maintenance" }, /* @__PURE__ */ react_default.createElement("div", { className: "sm-section-head" }, /* @__PURE__ */ react_default.createElement("h3", null, "本机维护事项"), /* @__PURE__ */ react_default.createElement("span", { className: "sm-meta" }, "备份、日志与维护规则")), !data && !loading && /* @__PURE__ */ react_default.createElement(SMUnavailable, { title: "本机状态未能读取" }, "请点「重新检查本机状态」重试。"), entries2.map((item) => /* @__PURE__ */ react_default.createElement(
       "button",
       {
         key: item.tab,
@@ -56459,8 +56163,8 @@
   function saveAndAdoptInput(v) {
     const name = v.name.trim();
     const base5 = RunAdoptionAPI_default.admitInput(v);
-    const fields13 = name ? base5.fields : [{ path: "name", message: NAME_MISSING }, ...base5.fields];
-    if (fields13.length) throw failure(fields13[0].message, { fields: fields13 });
+    const fields11 = name ? base5.fields : [{ path: "name", message: NAME_MISSING }, ...base5.fields];
+    if (fields11.length) throw failure(fields11[0].message, { fields: fields11 });
     return { name, ...base5.values };
   }
   function previewResult2(v, original2) {
@@ -56533,7 +56237,7 @@
   var TrialAdoptionAPI_default = TrialAdoptionAPI;
 
   // frontend/workbench/app/TrialContract.js
-  var fields11 = (v, keys2) => object(v) && keys2.every((k) => Object.prototype.hasOwnProperty.call(v, k));
+  var fields9 = (v, keys2) => object(v) && keys2.every((k) => Object.prototype.hasOwnProperty.call(v, k));
   var INVALID10 = "试调数据不完整或不一致，请刷新后重试。";
   var check12 = checker(INVALID10);
   function base4(v) {
@@ -56574,7 +56278,7 @@
   }
   function origin2(value6) {
     check12(
-      fields11(value6, ["plan_ref", "operation_ref", "task_ref"]) && Object.keys(value6).length === 3 && ["plan_ref", "operation_ref", "task_ref"].every((key3) => ref48(value6[key3])),
+      fields9(value6, ["plan_ref", "operation_ref", "task_ref"]) && Object.keys(value6).length === 3 && ["plan_ref", "operation_ref", "task_ref"].every((key3) => ref48(value6[key3])),
       "原任务定位必须包含完整的原计划、工序和任务编号。"
     );
     return value6;
@@ -56938,7 +56642,7 @@
   var number11 = (v) => v === null || v === void 0 ? "暂无数据" : typeof v === "number" ? WorkbenchFormat_default.number(v, { digits: Number.isInteger(v) ? 0 : 2 }) : String(v);
   var percent3 = (v) => v === null || v === void 0 ? "暂无数据" : WorkbenchFormat_default.percent(v, 2);
   var hours6 = (v) => v === null || v === void 0 ? "暂无数据" : WorkbenchFormat_default.hours(v, { digits: 2, trim: true });
-  var ErrorBox8 = react_default.forwardRef(function ErrorBox9({ error }, ref) {
+  var ErrorBox6 = react_default.forwardRef(function ErrorBox7({ error }, ref) {
     return error ? /* @__PURE__ */ react_default.createElement(WorkbenchError, { ref, error, fields: error.fields }) : null;
   });
   function Pager8({ page, onPage, busy, label: label3 }) {
@@ -57146,14 +56850,20 @@
       }
     );
   }
+  var downloads = [
+    [TrialExport_default.csv, "方案对比", "逐批次对比交付情况。", "CSV"],
+    [TrialExport_default.preparation, "准备需求", "逐工序列出原需求、执行目标及准备和加工标准工时。", "CSV"],
+    [TrialExport_default.changeovers, "工种切换", "汇总工种切换情况，列出前后工序事件。", "CSV"],
+    [TrialExport_default.raw, "原始数据", "包含任务、资源、班表、报工和调整记录。", "JSON"]
+  ];
   function Download({ data }) {
     const [error, setError] = react_default.useState(null), [open, setOpen] = react_default.useState(false), [notice, setNotice] = react_default.useState("");
     const bodyRef = react_default.useRef(null), feedbackRef = react_default.useRef(null);
     useFormErrorReveal({ error, scopeRef: bodyRef, feedbackRef, active: open });
     const waiting = data ? "" : "试调内容还没有重新读到，读到后才能导出。";
-    function save2(section) {
+    function save2(generate) {
       try {
-        const output = TrialExport_default[section](data);
+        const output = generate(data);
         transport_default.saveBlob(output.filename, new Blob([output.text], { type: output.mime }));
         setError(null);
         setNotice(WorkbenchTerms_default.download_started(output.filename));
@@ -57179,17 +56889,27 @@
       Modal,
       {
         title: "导出试调方案",
-        icon: "download",
+        icon: "file-output",
         onClose: () => setOpen(false),
-        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { onClick: () => setOpen(false) }, "取消"), /* @__PURE__ */ react_default.createElement(Button, { transfer: "export", className: "btn primary", disabled: !data, onClick: () => save2("csv") }, "下载 CSV（方案对比）"), /* @__PURE__ */ react_default.createElement(Button, { transfer: "export", disabled: !data, onClick: () => save2("preparation") }, "下载 CSV（准备需求）"), /* @__PURE__ */ react_default.createElement(Button, { transfer: "export", disabled: !data, onClick: () => save2("changeovers") }, "下载 CSV（工种切换）"), /* @__PURE__ */ react_default.createElement(Button, { transfer: "export", disabled: !data, onClick: () => save2("raw") }, "下载 JSON（原始数据）"))
+        footer: /* @__PURE__ */ react_default.createElement(Button, { onClick: () => setOpen(false) }, "关闭")
       },
-      /* @__PURE__ */ react_default.createElement("div", { ref: bodyRef, className: "modal-b trial-modal-body" }, /* @__PURE__ */ react_default.createElement("p", null, "导出当前读取的完整试调方案。空白表示该项无数据；提前量为负数表示延后。"), /* @__PURE__ */ react_default.createElement("p", null, "方案对比 CSV：逐批次的交付对比，无数据时留空。"), /* @__PURE__ */ react_default.createElement("p", null, "准备需求 CSV：逐工序原需求与执行目标、准备和加工标准工时。工种切换 CSV：完整汇总与前后工序事件。"), /* @__PURE__ */ react_default.createElement("p", null, "原始数据 JSON：包含任务、资源、班表、报工和调整记录。"), waiting && /* @__PURE__ */ react_default.createElement("p", { role: "status", className: "tt-muted" }, waiting), /* @__PURE__ */ react_default.createElement(ErrorBox8, { ref: feedbackRef, error }))
+      /* @__PURE__ */ react_default.createElement("div", { ref: bodyRef, className: "modal-b trial-modal-body" }, /* @__PURE__ */ react_default.createElement("p", null, "导出当前读取的完整试调方案。空白表示该项无数据；提前量为负数表示延后。"), downloads.map(([generate, label3, description, format]) => /* @__PURE__ */ react_default.createElement("div", { className: "tt-download", key: label3 }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("strong", null, label3), /* @__PURE__ */ react_default.createElement("div", { className: "tt-muted" }, description)), /* @__PURE__ */ react_default.createElement(
+        Button,
+        {
+          transfer: "export",
+          "aria-label": "下载 " + format + "（" + label3 + "）",
+          disabled: !data,
+          onClick: () => save2(generate)
+        },
+        "下载 ",
+        format
+      ))), waiting && /* @__PURE__ */ react_default.createElement("p", { role: "status", className: "tt-muted" }, waiting), /* @__PURE__ */ react_default.createElement(ErrorBox6, { ref: feedbackRef, error }))
     ));
   }
   var TrialControls = {
     Button,
     Modal,
-    ErrorBox: ErrorBox8,
+    ErrorBox: ErrorBox6,
     Pager: Pager8,
     Tabs: Tabs3,
     Table: Table7,
@@ -57296,14 +57016,23 @@
             onClick: () => onNavigate("analysis", { follow_latest: true })
           },
           "进入正式计划"
-        )) : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, canContinue && /* @__PURE__ */ react_default.createElement(Button, { icon: continueIcon, disabled: s.busy, onClick: handleContinue }, continueLabel), /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", busy: s.busy, disabled: s.disabled && !s.needsParentReload, onClick: s.inspect }, "重新预检"), /* @__PURE__ */ react_default.createElement(
+        )) : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, canContinue && /* @__PURE__ */ react_default.createElement(Button, { icon: continueIcon, disabled: s.busy, onClick: handleContinue }, continueLabel), /* @__PURE__ */ react_default.createElement(
+          Button,
+          {
+            icon: "refresh-cw",
+            busy: s.inspecting,
+            disabled: s.busy || s.disabled && !s.needsParentReload,
+            onClick: s.inspect
+          },
+          "重新预检"
+        ), /* @__PURE__ */ react_default.createElement(
           Button,
           {
             icon: s.unconfirmed ? "refresh-cw" : "check",
             className: "btn primary",
-            busy: s.busy,
+            busy: s.submitting || s.replaying,
             reason: s.unconfirmed ? "" : expired ? "当前预检已过期，请重新预检后再确认采用" : "",
-            disabled: s.unconfirmed ? s.busy : !canConfirm,
+            disabled: s.busy || !s.unconfirmed && !canConfirm,
             onClick: s.unconfirmed ? s.replay : s.submit
           },
           s.unconfirmed ? "重试并核对结果" : isSaveAndAdopt ? "确认保存并采用" : "确认正式采用"
@@ -57687,8 +57416,16 @@
     if (!canStart && !s.open) return null;
     const draftBlockers = s.open && isSaveAndAdopt ? props.data.validation.issues.filter((item) => item.severity === "blocker") : null;
     const label3 = isSaveAndAdopt ? props.baselineStale ? "查看采用条件" : "保存并正式采用" : "正式采用";
-    const reason3 = props.disabled ? "正在读取，暂时不能采用。" : "";
-    return /* @__PURE__ */ react_default.createElement("span", { className: "plana trial-adoption-action", "data-trial-adoption-action": true }, canStart && /* @__PURE__ */ react_default.createElement(U.Button, { icon: "check", reason: reason3, busy: s.busy && !s.open, "aria-expanded": s.open, onClick: s.openDialog }, label3), s.open && /* @__PURE__ */ react_default.createElement(
+    return /* @__PURE__ */ react_default.createElement("span", { className: "plana trial-adoption-action", "data-trial-adoption-action": true }, canStart && /* @__PURE__ */ react_default.createElement(
+      U.Button,
+      {
+        icon: props.baselineStale ? "list-checks" : "check",
+        disabled: props.disabled,
+        "aria-expanded": s.open,
+        onClick: s.openDialog
+      },
+      label3
+    ), s.open && /* @__PURE__ */ react_default.createElement(
       U.Dialog,
       {
         session: s,
@@ -57871,7 +57608,7 @@
       setQuery({ page: 1, snapshot_ref: null });
       refresh2();
     }
-    return /* @__PURE__ */ react_default.createElement("section", { id, className: "tt-draft-scenarios", role: "region", "aria-labelledby": headingId }, /* @__PURE__ */ react_default.createElement("div", { className: "tt-heading" }, /* @__PURE__ */ react_default.createElement("h3", { id: headingId, ref: headingRef, tabIndex: -1 }, draftName, " 的已存方案"), /* @__PURE__ */ react_default.createElement("div", { className: "tt-tools" }, /* @__PURE__ */ react_default.createElement(TrialControls_default.Button, { icon: "refresh-cw", "aria-label": "刷新本草稿方案列表", busy: read16.loading, onClick: reset }), /* @__PURE__ */ react_default.createElement(TrialControls_default.Button, { icon: "x", "aria-label": "收起 " + draftName + " 的已存方案", onClick: onClose }, "收起"))), /* @__PURE__ */ react_default.createElement(TrialControls_default.ErrorBox, { error: read16.error }), read16.loading && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, "正在读取方案…"), shown && shown.items.length > 0 && /* @__PURE__ */ react_default.createElement("div", { className: "wb-table-frame", "data-sticky-head": true, "aria-busy": read16.loading }, /* @__PURE__ */ react_default.createElement("table", { className: "wb-table", "aria-label": "本草稿方案列表" }, /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col", style: TrialControls_default.columnMin("name") }, "方案名称"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", style: TrialControls_default.columnMin("status") }, "状态"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", style: TrialControls_default.columnMin("qty") }, "工序数"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", style: TrialControls_default.columnMin("time") }, "保存时间"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", style: TrialControls_default.columnMin("name") }, "记录人"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", className: "wb-col-actions", style: TrialControls_default.columnMin("actions") }, "操作"))), /* @__PURE__ */ react_default.createElement("tbody", null, shown.items.map((s) => /* @__PURE__ */ react_default.createElement("tr", { key: s.detail_target, "data-trial-ref": s.open_target.scenario_ref }, /* @__PURE__ */ react_default.createElement("td", null, s.display_name), /* @__PURE__ */ react_default.createElement("td", null, WorkbenchTerms_default.trial_scenario_status), /* @__PURE__ */ react_default.createElement("td", null, s.task_count), /* @__PURE__ */ react_default.createElement("td", null, TrialControls_default.timeLabel(s.updated_at)), /* @__PURE__ */ react_default.createElement("td", null, s.local_operator), /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-actions" }, /* @__PURE__ */ react_default.createElement(
+    return /* @__PURE__ */ react_default.createElement("section", { id, className: "tt-draft-scenarios", role: "region", "aria-labelledby": headingId }, /* @__PURE__ */ react_default.createElement("div", { className: "tt-heading" }, /* @__PURE__ */ react_default.createElement("h3", { id: headingId, ref: headingRef, tabIndex: -1 }, draftName, " 的已存方案"), /* @__PURE__ */ react_default.createElement("div", { className: "tt-tools" }, /* @__PURE__ */ react_default.createElement(TrialControls_default.Button, { icon: "refresh-cw", "aria-label": "刷新本草稿方案列表", disabled: read16.loading, onClick: reset }), /* @__PURE__ */ react_default.createElement(TrialControls_default.Button, { icon: "x", "aria-label": "收起 " + draftName + " 的已存方案", onClick: onClose }, "收起"))), /* @__PURE__ */ react_default.createElement(TrialControls_default.ErrorBox, { error: read16.error }), read16.loading && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, "正在读取方案…"), shown && shown.items.length > 0 && /* @__PURE__ */ react_default.createElement("div", { className: "wb-table-frame", "data-sticky-head": true, "aria-busy": read16.loading }, /* @__PURE__ */ react_default.createElement("table", { className: "wb-table", "aria-label": "本草稿方案列表" }, /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col", style: TrialControls_default.columnMin("name") }, "方案名称"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", style: TrialControls_default.columnMin("status") }, "状态"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", style: TrialControls_default.columnMin("qty") }, "工序数"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", style: TrialControls_default.columnMin("time") }, "保存时间"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", style: TrialControls_default.columnMin("name") }, "记录人"), /* @__PURE__ */ react_default.createElement("th", { scope: "col", className: "wb-col-actions", style: TrialControls_default.columnMin("actions") }, "操作"))), /* @__PURE__ */ react_default.createElement("tbody", null, shown.items.map((s) => /* @__PURE__ */ react_default.createElement("tr", { key: s.detail_target, "data-trial-ref": s.open_target.scenario_ref }, /* @__PURE__ */ react_default.createElement("td", null, s.display_name), /* @__PURE__ */ react_default.createElement("td", null, WorkbenchTerms_default.trial_scenario_status), /* @__PURE__ */ react_default.createElement("td", null, s.task_count), /* @__PURE__ */ react_default.createElement("td", null, TrialControls_default.timeLabel(s.updated_at)), /* @__PURE__ */ react_default.createElement("td", null, s.local_operator), /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-actions" }, /* @__PURE__ */ react_default.createElement(
       TrialControls_default.Button,
       {
         icon: "arrow-right",
@@ -57939,17 +57676,18 @@
       TrialControls_default.Modal,
       {
         title: "确认放弃草稿",
-        icon: "x",
+        icon: "trash-2",
         locked: commands.busy,
         guardOwner,
         onClose: close,
-        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(TrialControls_default.Button, { icon: "x", disabled: commands.busy, onClick: close }, "取消"), /* @__PURE__ */ react_default.createElement(TrialControls_default.Button, { icon: "refresh-cw", disabled: commands.busy || listLoading, onClick: onRefreshList }, "刷新列表"), /* @__PURE__ */ react_default.createElement(
+        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(TrialControls_default.Button, { disabled: commands.busy, onClick: close }, "取消"), /* @__PURE__ */ react_default.createElement(TrialControls_default.Button, { icon: "refresh-cw", disabled: commands.busy || listLoading, onClick: onRefreshList }, "刷新列表"), /* @__PURE__ */ react_default.createElement(
           TrialControls_default.Button,
           {
-            className: "btn primary",
-            icon: commands.unconfirmed ? "refresh-cw" : "x",
+            className: commands.unconfirmed ? "btn primary" : "btn danger",
+            icon: commands.unconfirmed ? "refresh-cw" : "trash-2",
             busy: commands.busy,
             reason: unavailableReason || (lapse ? catalogDiscardLapseReasons[lapse] : ""),
+            reasonDisplay: unavailableReason ? "tooltip" : "inline",
             disabled: confirmDisabled,
             onClick: submit
           },
@@ -58122,8 +57860,7 @@
       {
         icon: "refresh-cw",
         "aria-label": "刷新试调列表",
-        disabled: discardCommands.busy,
-        busy: read16.loading,
+        disabled: discardCommands.busy || read16.loading,
         onClick: () => {
           setDiscardNotice("");
           reset();
@@ -58176,7 +57913,8 @@
         ), isDrafts && r.status === "editing" && /* @__PURE__ */ react_default.createElement(
           TrialControls_default.Button,
           {
-            icon: "x",
+            icon: "trash-2",
+            className: "btn danger",
             "data-trial-discard": draftRef,
             disabled: actionsDisabled || read16.loading || !canDiscard,
             onClick: () => openDiscard(liveRow)
@@ -58263,8 +58001,7 @@
       {
         icon: "refresh-cw",
         "aria-label": "刷新来源列表",
-        disabled,
-        busy: read16.loading,
+        disabled: disabled || read16.loading,
         onClick: () => {
           setQ({});
           refresh2();
@@ -58415,7 +58152,7 @@
         onClose: close,
         guardOwner,
         locked: commands.busy,
-        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(TrialControls_default.Button, { icon: "x", disabled: commands.busy, onClick: close }, "取消"), onExisting && /* @__PURE__ */ react_default.createElement(TrialControls_default.Button, { icon: "folder-open", disabled: commands.busy, onClick: openExisting }, "打开已有草稿"), /* @__PURE__ */ react_default.createElement(TrialControls_default.Button, { icon: "refresh-cw", disabled: !base5 || actionBusy, onClick: recheckSource }, "核对来源"), /* @__PURE__ */ react_default.createElement(
+        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(TrialControls_default.Button, { disabled: commands.busy, onClick: close }, "取消"), onExisting && /* @__PURE__ */ react_default.createElement(TrialControls_default.Button, { icon: "folder-open", disabled: commands.busy, onClick: openExisting }, "打开已有草稿"), /* @__PURE__ */ react_default.createElement(TrialControls_default.Button, { icon: "refresh-cw", disabled: !base5 || actionBusy, onClick: recheckSource }, "核对来源"), /* @__PURE__ */ react_default.createElement(
           TrialControls_default.Button,
           {
             icon: commands.unconfirmed ? "refresh-cw" : "plus",
@@ -58503,7 +58240,7 @@
         onClose: close,
         guardOwner,
         locked: commands.busy,
-        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(TrialControls_default.Button, { icon: "x", disabled: commands.busy, onClick: close }, "取消"), /* @__PURE__ */ react_default.createElement(TrialControls_default.Button, { icon: "refresh-cw", disabled: actionBusy, onClick: recheck }, "重新核对现场"), /* @__PURE__ */ react_default.createElement(
+        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(TrialControls_default.Button, { disabled: commands.busy, onClick: close }, "取消"), /* @__PURE__ */ react_default.createElement(TrialControls_default.Button, { icon: "refresh-cw", disabled: actionBusy, onClick: recheck }, "重新核对现场"), /* @__PURE__ */ react_default.createElement(
           TrialControls_default.Button,
           {
             icon: commands.unconfirmed ? "refresh-cw" : "check",
@@ -58717,7 +58454,7 @@
       /* @__PURE__ */ react_default.createElement(
         TrialControls_default.Button,
         {
-          icon: "check",
+          icon: "save",
           className: "btn primary",
           type: "submit",
           busy: commands.busy,
@@ -58726,9 +58463,9 @@
         },
         "保存调整"
       )
-    ), /* @__PURE__ */ react_default.createElement(TrialControls_default.Button, { icon: "x", disabled: commands.busy, onClick: editSession.cancel }, "取消编辑"), /* @__PURE__ */ react_default.createElement(TrialControls_default.Button, { icon: "refresh-cw", disabled: commands.busy || Boolean(commands.refreshing), onClick: recheck }, "刷新草稿"))));
+    ), /* @__PURE__ */ react_default.createElement(TrialControls_default.Button, { disabled: commands.busy, onClick: editSession.cancel }, "取消编辑"), /* @__PURE__ */ react_default.createElement(TrialControls_default.Button, { icon: "refresh-cw", disabled: commands.busy || Boolean(commands.refreshing), onClick: recheck }, "刷新草稿"))));
   }
-  function Detail9({
+  function Detail8({
     data,
     selected,
     selectedSide = "current",
@@ -58774,7 +58511,7 @@
         "aria-label": "工序详情",
         "data-trial-inspect-side": selectedSide
       },
-      /* @__PURE__ */ react_default.createElement("header", { className: "wb-gantt-detail-header" }, /* @__PURE__ */ react_default.createElement("h3", { ref: heading, tabIndex: -1 }, "工序详情"), /* @__PURE__ */ react_default.createElement(TrialControls_default.Button, { icon: "panel-right-close", onClick: onCollapse }, "收起详情")),
+      /* @__PURE__ */ react_default.createElement("header", { className: "wb-gantt-detail-header" }, /* @__PURE__ */ react_default.createElement("h3", { ref: heading, tabIndex: -1 }, "工序详情"), /* @__PURE__ */ react_default.createElement(TrialControls_default.Button, { icon: "x", "aria-label": "收起工序详情", onClick: onCollapse })),
       /* @__PURE__ */ react_default.createElement("div", { ref: body, className: "wb-gantt-detail-body", "data-wb-scroll-key": "trial-gantt-detail" }, !task ? /* @__PURE__ */ react_default.createElement("div", { className: "tt-empty" }, "尚未选择工序") : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("h4", null, task.batch_id, " · ", task.process_label), /* @__PURE__ */ react_default.createElement("p", null, task.part_no, " · ", task.part_name), /* @__PURE__ */ react_default.createElement(Editor2, { key: task.task_ref, ...{ data, task, commands, editSession, onRecheck } }), frozen && /* @__PURE__ */ react_default.createElement("p", { className: "tt-notice", role: "status" }, frozen.message), task.edit_context.pause_constraint && /* @__PURE__ */ react_default.createElement("p", { className: "tt-notice", role: "status" }, pauseNoticeText(task.edit_context.pause_constraint)), TrialContract_default.hasValidExecutionAnchor(task) && /* @__PURE__ */ react_default.createElement("p", { className: "tt-notice" }, task.execution_anchor.message), /* @__PURE__ */ react_default.createElement("dl", { className: "tt-facts" }, [
         ["分件", task.piece_id || WorkbenchTerms_default.shared_operation],
         ["工序数量", TrialControls_default.number(task.quantity)],
@@ -58883,7 +58620,7 @@
       ))), /* @__PURE__ */ react_default.createElement(References, { task, currentRange, originalRange })))
     );
   }
-  var TrialDetails = Detail9;
+  var TrialDetails = Detail8;
   var TrialDetails_default = TrialDetails;
 
   // frontend/workbench/app/TrialEditSession.js
@@ -59503,6 +59240,7 @@
     focusRequest = null,
     onConsumeFocus,
     detailsOpen,
+    detailsToggle,
     onToggleDetails,
     expanded = false,
     onToggleExpanded
@@ -60149,12 +59887,11 @@
           }
         }
       ), /* @__PURE__ */ react_default.createElement("label", { className: "tt-check" }, /* @__PURE__ */ react_default.createElement("input", { type: "checkbox", checked: baseline3, onChange: (e) => setBaseline(e.target.checked) }), "对照原安排"), /* @__PURE__ */ react_default.createElement("label", { className: "tt-check" }, /* @__PURE__ */ react_default.createElement("input", { type: "checkbox", checked: changed, onChange: (e) => setChanged(e.target.checked) }), "仅变更"), sourceFilter && /* @__PURE__ */ react_default.createElement("label", { className: "tt-check" }, /* @__PURE__ */ react_default.createElement("input", { type: "checkbox", checked: limit, onChange: (e) => setLimit(e.target.checked) }), "原显示范围"), /* @__PURE__ */ react_default.createElement(
-        "input",
+        Search,
         {
           ref: searchInput,
-          type: "search",
           "aria-label": "搜索试调工序",
-          placeholder: "批次 / 工序 / 资源 / 外协供应商",
+          placeholder: "批次、工序、资源或外协供应商",
           maxLength: SEARCH_MAX_LENGTH,
           value: query3,
           onChange: (e) => setQuery(e.target.value)
@@ -60162,7 +59899,7 @@
       ), /* @__PURE__ */ react_default.createElement(TimelineZoom, { zoom, max: ZOOM_MAX4, scope: "试调", onZoom: changeZoom, onFit: fitZoom }), /* @__PURE__ */ react_default.createElement(
         TrialControls_default.Button,
         {
-          icon: "search",
+          icon: "locate",
           "aria-label": "定位选中工序",
           title: "定位选中工序 (L)",
           disabled: !selected,
@@ -60182,14 +59919,15 @@
       ), /* @__PURE__ */ react_default.createElement(
         TrialControls_default.Button,
         {
+          ref: detailsToggle,
           icon: detailsOpen ? "panel-right-close" : "panel-right-open",
           "aria-expanded": detailsOpen,
-          "aria-controls": "trial-gantt-detail",
+          "aria-controls": detailsOpen ? "trial-gantt-detail" : void 0,
           onClick: onToggleDetails
         },
-        detailsOpen ? "收起详情" : "详情"
+        "详情"
       )),
-      hiddenSelectedTask && /* @__PURE__ */ react_default.createElement("div", { className: "tt-notice", role: "status" }, /* @__PURE__ */ react_default.createElement("span", null, "选中工序在当前筛选范围外。"), /* @__PURE__ */ react_default.createElement(TrialControls_default.Button, { icon: "eye", onClick: () => locateTask(selected, selectedSide) }, "显示并定位选中工序")),
+      hiddenSelectedTask && /* @__PURE__ */ react_default.createElement("div", { className: "tt-notice", role: "status" }, /* @__PURE__ */ react_default.createElement("span", null, "选中工序在当前筛选范围外。"), /* @__PURE__ */ react_default.createElement(TrialControls_default.Button, { icon: "locate", onClick: () => locateTask(selected, selectedSide) }, "显示并定位选中工序")),
       /* @__PURE__ */ react_default.createElement(
         "div",
         {
@@ -60213,7 +59951,8 @@
               /* @__PURE__ */ react_default.createElement("div", { className: "tt-group-head" }, /* @__PURE__ */ react_default.createElement("span", null, item.label, " · ", item.count, " 道工序"), /* @__PURE__ */ react_default.createElement(
                 TrialControls_default.Button,
                 {
-                  icon: "chevron-down",
+                  icon: "chevron-right",
+                  "aria-expanded": false,
                   className: "btn mini",
                   onClick: () => setCollapsed((prev) => ({ ...prev, [item.group]: false }))
                 },
@@ -60227,7 +59966,8 @@
           return /* @__PURE__ */ react_default.createElement(react_default.Fragment, { key: r.rowKey }, showHeader && /* @__PURE__ */ react_default.createElement("div", { className: "tt-group", "data-trial-group": r.group }, /* @__PURE__ */ react_default.createElement("div", { className: "tt-group-head" }, /* @__PURE__ */ react_default.createElement("span", null, r.groupLabel), r.collapsibleGroup && /* @__PURE__ */ react_default.createElement(
             TrialControls_default.Button,
             {
-              icon: "chevron-up",
+              icon: "chevron-down",
+              "aria-expanded": true,
               className: "btn mini",
               onClick: () => setCollapsed((prev) => ({ ...prev, [r.group]: true }))
             },
@@ -60260,7 +60000,7 @@
           ));
         }), !visible2.length && /* @__PURE__ */ react_default.createElement("div", { className: "tt-empty" }, "当前显示范围没有匹配工序"))
       ),
-      /* @__PURE__ */ react_default.createElement("div", { className: "tt-heading" }, /* @__PURE__ */ react_default.createElement("div", { className: "tt-legend" }, /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", null), "试调安排"), baseline3 && /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "baseline" }), "原安排"), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "conflict" }), "约束问题"), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "warning" }), "调动了不重排时段"), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "locked" }), "已锁定")), /* @__PURE__ */ react_default.createElement("span", { className: "tt-muted" }, filtered.length === data.task_count ? "已安排 " + data.task_count + " 道工序" : "显示 " + filtered.length + " / " + data.task_count + " 道工序")),
+      /* @__PURE__ */ react_default.createElement("div", { className: "tt-heading" }, /* @__PURE__ */ react_default.createElement("div", { className: "tt-legend" }, /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", null), "试调安排"), baseline3 && /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "baseline" }), "原安排"), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "conflict" }), "约束问题"), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "warning" }), "调动了不重排时段"), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "locked" }), "已锁定"), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "wb-gantt-point-swatch", "aria-hidden": "true" }), "零工时工序")), /* @__PURE__ */ react_default.createElement("span", { className: "tt-muted" }, filtered.length === data.task_count ? "已安排 " + data.task_count + " 道工序" : "显示 " + filtered.length + " / " + data.task_count + " 道工序")),
       !printing && /* @__PURE__ */ react_default.createElement(
         TrialControls_default.Pager,
         {
@@ -60291,7 +60031,7 @@
     current: WorkbenchTerms_default.current_official,
     historical: WorkbenchTerms_default.historical_official
   };
-  function Evidence4({ item, data }) {
+  function Evidence3({ item, data }) {
     const fromScenario = Boolean(data.base.scenario_ref);
     const rootLabel = WorkbenchTerms_default.trial_source_label(data.base_identity);
     const rootRef = data.base_identity.kind === "official" ? data.base_identity.plan_ref : data.base_identity.candidate_ref;
@@ -60309,7 +60049,7 @@
         icon: "refresh-cw",
         "aria-label": "刷新采用记录",
         title: "刷新采用记录",
-        busy: read16.loading,
+        disabled: read16.loading,
         onClick: read16.reload
       },
       read16.error ? "重试" : "刷新"
@@ -60321,7 +60061,7 @@
         onClick: () => onNavigate("gantt", { plan_ref: item.committed_plan.plan_ref })
       },
       "查看正式计划"
-    )), /* @__PURE__ */ react_default.createElement("p", null, "经办人：", item.adoption.declared_operator), /* @__PURE__ */ react_default.createElement("p", null, "采用原因：", item.adoption.reason), /* @__PURE__ */ react_default.createElement("p", { className: "tah-meta" }, TrialControls_default.timeLabel(item.adoption.adopted_at), " · 当时的正式计划", " ", data.baseline.plan_ref ? "第 " + data.baseline.version + " 版" : "无"), /* @__PURE__ */ react_default.createElement(Evidence4, { item, data })))));
+    )), /* @__PURE__ */ react_default.createElement("p", null, "经办人：", item.adoption.declared_operator), /* @__PURE__ */ react_default.createElement("p", null, "采用原因：", item.adoption.reason), /* @__PURE__ */ react_default.createElement("p", { className: "tah-meta" }, TrialControls_default.timeLabel(item.adoption.adopted_at), " · 当时的正式计划", " ", data.baseline.plan_ref ? "第 " + data.baseline.version + " 版" : "无"), /* @__PURE__ */ react_default.createElement(Evidence3, { item, data })))));
   }
   var TrialAdoptionHistory = function TrialAdoptionHistory2({ data, adoptions: adoptions2, onNavigate }) {
     return data.scenario_ref ? /* @__PURE__ */ react_default.createElement(History4, { key: data.scenario_ref + ":" + adoptions2, data, onNavigate }) : /* @__PURE__ */ react_default.createElement("p", { className: "tt-empty" }, "当前是试调草稿，还没有已保存试调方案的采用记录。");
@@ -60674,16 +60414,15 @@
             ],
             [
               "批次 / 零件",
-              (r) => r.after && drawableBatches.has(r.batch_ref) ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(
+              (r) => /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, r.after && drawableBatches.has(r.batch_ref) ? /* @__PURE__ */ react_default.createElement(
                 TrialControls_default.Button,
                 {
-                  className: "btn wb-code-btn",
+                  className: "btn link wb-code-btn",
                   "data-wb-print-value": true,
-                  icon: "arrow-right",
                   onClick: () => onFocusGantt({ mode: "batch", groupId: r.batch_ref })
                 },
                 r.batch_id
-              ), /* @__PURE__ */ react_default.createElement("br", null), r.part_label || r.part_name) : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, r.batch_id, /* @__PURE__ */ react_default.createElement("br", null), r.part_label || r.part_name),
+              ) : r.batch_id, /* @__PURE__ */ react_default.createElement("div", { className: "tt-muted" }, r.part_label || r.part_name)),
               "code"
             ],
             ["批次数量", (r) => TrialControls_default.number(r.quantity), "qty"],
@@ -60888,7 +60627,7 @@
 
   // frontend/workbench/app/TrialViewState.js
   var PREFIX2 = "aps_workbench_trial_view_v1:";
-  var fields12 = ["mode", "baseline", "only_changed", "query", "result_tab"];
+  var fields10 = ["mode", "baseline", "only_changed", "query", "result_tab"];
   var tabs2 = ["delivery", "capacity", "preparation", "history", "adoptions", "issues", "tasks", "unplanned"];
   var memoryByKey = /* @__PURE__ */ new Map();
   var subscribers = /* @__PURE__ */ new Set();
@@ -60948,7 +60687,7 @@
   var identity2 = (data) => data.scenario_ref === void 0 ? { kind: "draft", ref: data.draft_ref } : { kind: "scenario", ref: data.scenario_ref };
   var key2 = (target5) => PREFIX2 + target5.kind + ":" + target5.ref;
   function validPreferences(value6) {
-    return exact(value6, fields12) && ["machine", "operator", "batch"].includes(value6.mode) && typeof value6.baseline === "boolean" && typeof value6.only_changed === "boolean" && isSearchText(value6.query) && tabs2.includes(value6.result_tab);
+    return exact(value6, fields10) && ["machine", "operator", "batch"].includes(value6.mode) && typeof value6.baseline === "boolean" && typeof value6.only_changed === "boolean" && isSearchText(value6.query) && tabs2.includes(value6.result_tab);
   }
   function defaults5(data) {
     const scope13 = data.scope;
@@ -61093,15 +60832,15 @@
       TrialControls_default.Modal,
       {
         title: save2 ? "保存试调方案" : "确认放弃草稿",
-        icon: save2 ? "check" : "x",
+        icon: save2 ? "save" : "trash-2",
         locked: commands.busy,
         guardOwner,
         onClose: close,
-        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(TrialControls_default.Button, { icon: "x", disabled: commands.busy, onClick: close }, "取消"), /* @__PURE__ */ react_default.createElement(TrialControls_default.Button, { icon: "refresh-cw", disabled: commands.busy || Boolean(commands.refreshing), onClick: recheck }, "刷新草稿"), /* @__PURE__ */ react_default.createElement(
+        footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(TrialControls_default.Button, { disabled: commands.busy, onClick: close }, "取消"), /* @__PURE__ */ react_default.createElement(TrialControls_default.Button, { icon: "refresh-cw", disabled: commands.busy || Boolean(commands.refreshing), onClick: recheck }, "刷新草稿"), /* @__PURE__ */ react_default.createElement(
           TrialControls_default.Button,
           {
-            className: "btn primary",
-            icon: commands.unconfirmed ? "refresh-cw" : save2 ? "check" : "x",
+            className: save2 || commands.unconfirmed ? "btn primary" : "btn danger",
+            icon: commands.unconfirmed ? "refresh-cw" : save2 ? "save" : "trash-2",
             busy: commands.busy,
             reason: closedReason || (lapse ? finishLapseReasons[lapse] : ""),
             disabled: confirmDisabled,
@@ -61178,7 +60917,7 @@
     const stored = react_default.useRef(null), [selected, setSelected] = react_default.useState(null), [selectedSide, setSelectedSide] = react_default.useState("current");
     const [detailsOpen, setDetailsOpen] = react_default.useState(false), [detailRevealOnMount, setDetailRevealOnMount] = react_default.useState(true), [adoptions2, noteAdoption] = react_default.useReducer((n) => n + 1, 0);
     const [ganttFocus, setGanttFocus] = react_default.useState(null), focusSeqRef = react_default.useRef(0);
-    const inspectFocus = react_default.useRef(null);
+    const inspectFocus = react_default.useRef(null), detailsToggle = react_default.useRef(null);
     const trialMain = react_default.useRef(null);
     useDetailStack(trialMain, ".wb-gantt-detail-layout");
     const [error, setError] = react_default.useState(null), [notice, setNotice] = react_default.useState(""), [lastSavedScenario, setLastSavedScenario] = react_default.useState(null);
@@ -61342,11 +61081,11 @@
       requestBarFocus(ref, side, capturedTargetKey, { revealPage: true });
       return true;
     }
-    async function toggleDetails() {
-      if (commands.busy) return false;
+    function toggleDetails() {
+      if (commands.busy) return;
+      if (detailsOpen) detailsToggle.current.focus();
       setDetailRevealOnMount(true);
-      setDetailsOpen((prev) => !prev);
-      return true;
+      setDetailsOpen(!detailsOpen);
     }
     function focusGantt({ mode, groupId }) {
       if (!targetKey) return;
@@ -61534,7 +61273,7 @@
         TrialControls_default.Button,
         {
           icon: "plus",
-          className: "btn primary",
+          className: data && data.status === "editing" ? "btn tt-create" : "btn primary tt-create",
           disabled: commands.busy,
           onClick: async () => {
             if (await guard()) {
@@ -61550,8 +61289,7 @@
         {
           icon: "refresh-cw",
           "aria-label": "刷新当前试调",
-          busy: read16.loading,
-          disabled: commands.busy,
+          disabled: commands.busy || read16.loading,
           onClick: reload
         },
         "刷新"
@@ -61616,8 +61354,8 @@
         }
       ),
       /* @__PURE__ */ react_default.createElement(TrialControls_default.ErrorBox, { error: read16.error }),
-      key3 && (read16.loading || read16.error) && /* @__PURE__ */ react_default.createElement("p", { className: "tt-muted", role: "status" }, read16.loading ? "正在刷新，暂时不能提交。" : "下面是上次读到的内容，刷新成功后可继续提交。"),
-      !data && /* @__PURE__ */ react_default.createElement("div", { className: "tt-empty", role: "status" }, read16.loading ? "正在读取试调…" : "尚未打开试调草稿或试调方案"),
+      data && (read16.loading || read16.error) && /* @__PURE__ */ react_default.createElement("p", { className: "tt-muted", role: "status" }, read16.loading ? "正在刷新，暂时不能提交。" : "下面是上次读到的内容，刷新成功后可继续提交。"),
+      !data && !read16.error && /* @__PURE__ */ react_default.createElement("div", { className: "tt-empty", role: "status" }, read16.loading ? "正在读取试调…" : "尚未打开试调草稿或试调方案"),
       data && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, data.derivation && /* @__PURE__ */ react_default.createElement(TrialCatalog_default.DerivationSummary, { derivation: data.derivation }), /* @__PURE__ */ react_default.createElement(TrialResults_default.Summary, { data }), /* @__PURE__ */ react_default.createElement(
         GanttPresentationUI_default.ExpandableFrame,
         {
@@ -61637,6 +61375,7 @@
               focusRequest: ganttFocus,
               onConsumeFocus: consumeGanttFocus,
               detailsOpen,
+              detailsToggle,
               onToggleDetails: toggleDetails,
               expanded,
               onToggleExpanded: toggle2
@@ -61671,7 +61410,8 @@
       ), /* @__PURE__ */ react_default.createElement("footer", { className: "tt-footer" }, (data.validation.constraints_status !== "valid" || baselineStale) && /* @__PURE__ */ react_default.createElement("div", { className: "tt-footer-status" }, data.validation.constraints_status !== "valid" && /* @__PURE__ */ react_default.createElement("strong", null, "约束检查：", WorkbenchTerms_default.trial_constraint_status(data.validation.constraints_status)), baselineStale && /* @__PURE__ */ react_default.createElement("span", { className: "tt-muted", role: "status" }, baselineFreshnessLabel)), /* @__PURE__ */ react_default.createElement("div", { className: "tt-tools" }, !data.scenario_ref && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(
         TrialControls_default.Button,
         {
-          icon: "x",
+          icon: "trash-2",
+          className: "btn danger",
           disabled: data.status !== "editing" || actions3.blocked,
           onClick: async () => {
             if (await guard()) setModal("discard");
@@ -61700,7 +61440,7 @@
       ), /* @__PURE__ */ react_default.createElement(
         TrialControls_default.Button,
         {
-          icon: "check",
+          icon: "save",
           className: "btn primary",
           disabled: data.status !== "editing" || actions3.blocked,
           onClick: async () => {
@@ -61915,7 +61655,7 @@
 
   // frontend/workbench/app/WorkbenchGuardHost.jsx
   function WorkbenchGuardHost() {
-    const { Modal: Modal2, Button: Button5 } = ResourceControls_default;
+    const { Modal: Modal2, Button: Button3 } = ResourceControls_default;
     const [prompt, setPrompt] = react_default.useState(WorkbenchGuards_default.getPrompt);
     react_default.useLayoutEffect(() => WorkbenchGuards_default.subscribe(setPrompt), []);
     if (!prompt) return null;
@@ -61927,7 +61667,7 @@
           title: "继续操作前确认",
           icon: "circle-alert",
           onClose: close,
-          footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button5, { onClick: close }, "留在当前页面"), /* @__PURE__ */ react_default.createElement(Button5, { className: "btn danger", onClick: () => WorkbenchGuards_default.resolvePrompt(prompt.id, true) }, "确认继续"))
+          footer: /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button3, { onClick: close }, "留在当前页面"), /* @__PURE__ */ react_default.createElement(Button3, { className: "btn danger", onClick: () => WorkbenchGuards_default.resolvePrompt(prompt.id, true) }, "确认继续"))
         },
         /* @__PURE__ */ react_default.createElement("div", { className: "modal-b" }, /* @__PURE__ */ react_default.createElement("ul", null, prompt.messages.map((message) => /* @__PURE__ */ react_default.createElement("li", { key: message }, message))), /* @__PURE__ */ react_default.createElement("p", null, "若离开当前页面或关闭弹窗，未保存的修改不会保留；若为原地刷新（保留草稿），已填草稿仍会保留供核对差异，仅放弃上次未确认操作的原重试入口。"))
       )),
@@ -62222,13 +61962,14 @@
   }
   function OutsourcingView({ initialContext, onNavigate }) {
     const back = initialContext.return_to;
-    return /* @__PURE__ */ react_default.createElement("div", { className: "plana outsourcing-view", "data-outsourcing-view": true }, back && /* @__PURE__ */ react_default.createElement("div", { className: "toolbar" }, /* @__PURE__ */ react_default.createElement(ResourceControls_default.Button, { icon: "arrow-left", onClick: () => onNavigate(back.view, back.context) }, back.view === "dashboard" ? "返回值班台" : "返回" + boot.titles[back.view])), /* @__PURE__ */ react_default.createElement(
+    return /* @__PURE__ */ react_default.createElement("div", { className: "plana outsourcing-view", "data-outsourcing-view": true }, /* @__PURE__ */ react_default.createElement(
       OutsourcingWorkspace_default,
       {
         outsourcingRef: initialContext.outsourcing_ref,
         batchRef: initialContext.batch_ref,
         operationRef: initialContext.operation_ref,
-        returnTo: back
+        returnTo: back,
+        backAction: back && /* @__PURE__ */ react_default.createElement(ResourceControls_default.Button, { icon: "arrow-left", onClick: () => onNavigate(back.view, back.context) }, back.view === "dashboard" ? "返回值班台" : "返回" + boot.titles[back.view])
       }
     ));
   }
@@ -62322,7 +62063,7 @@
         className: "hdr-pill",
         onClick: () => theme_default.set(theme === "dark" ? "light" : "dark")
       },
-      /* @__PURE__ */ react_default.createElement("span", { "aria-hidden": "true" }, theme === "dark" ? "☀" : "☾"),
+      /* @__PURE__ */ react_default.createElement(ResourceControls_default.Icon, { name: theme === "dark" ? "sun" : "moon" }),
       "切换",
       theme === "dark" ? "浅色" : "深色"
     ))), /* @__PURE__ */ react_default.createElement("main", { className: "page-content", ref: scroller, "data-wb-scroll-key": "page-content", tabIndex: -1 }, messages.length > 0 && /* @__PURE__ */ react_default.createElement("section", { className: "wb-server-messages", "aria-label": "操作结果" }, messages.map((value6, index) => /* @__PURE__ */ react_default.createElement(
@@ -62335,7 +62076,7 @@
       },
       /* @__PURE__ */ react_default.createElement("span", { className: "wb-server-badge" }, { error: "失败", danger: "失败", warning: "注意", success: "成功" }[value6.category] || "提示"),
       /* @__PURE__ */ react_default.createElement("p", null, value6.message),
-      /* @__PURE__ */ react_default.createElement("button", { type: "button", "aria-label": "关闭消息", title: "关闭消息", onClick: () => dismissMessage(index) }, /* @__PURE__ */ react_default.createElement(Ico, { name: "x" }))
+      /* @__PURE__ */ react_default.createElement(ResourceControls_default.Button, { icon: "x", "aria-label": "关闭消息", onClick: () => dismissMessage(index) })
     ))), /* @__PURE__ */ react_default.createElement(WorkbenchError, { error: navigationError, fallback: NAVIGATION_FALLBACK }), showPlanTabs && /* @__PURE__ */ react_default.createElement(
       "div",
       {

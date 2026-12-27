@@ -80,12 +80,12 @@ function BatchWithdrawDialog({ basis, subjectRetired, command, onClose, settleme
           {!done && (
             <CommandAction pending={command.unconfirmed} busy={command.busy} locked={locked} onReplay={command.replay}>
               <Button
+                busy={command.busy}
                 type="submit"
                 form={form}
                 icon="check"
                 className="btn danger"
                 disabled={blocked}
-                reasonDisplay="inline"
                 reason={reason}
               >
                 确认撤出

@@ -837,7 +837,7 @@ function FieldWorkspace({ onNavigate, initialContext }) {
   const savedGrants =
     feedback && (feedback.kind === 'reportSaved' || feedback.kind === 'fileImported') ? feedback.grants : null;
   const progress = {
-    busy: progressBusy,
+    busy: progressBusy && !progressPending,
     locked: progressLocked,
     draft: progressDraft,
     rejectionFor(action) {
@@ -887,45 +887,46 @@ function FieldWorkspace({ onNavigate, initialContext }) {
             {'固定版本' + (plan && Number.isSafeInteger(plan.version) ? ' 第 ' + plan.version + ' 版' : '')}
           </span>
         )}
-        <span className="field-space" />
-        {(pinned || isHistoricalPlan) && (
+        <div className="wb-actions">
+          {(pinned || isHistoricalPlan) && (
+            <Button
+              icon="rotate-ccw"
+              data-field-action="follow-latest"
+              disabled={refreshBlocked || read.loading}
+              onClick={returnToCurrentOfficial}
+            >
+              跟随最新正式计划
+            </Button>
+          )}
+          {returnTarget && (
+            <Button
+              icon="arrow-left"
+              disabled={blocked}
+              onClick={() => onNavigate(returnTarget.view, returnTarget.context)}
+            >
+              返回
+            </Button>
+          )}
           <Button
-            icon="rotate-ccw"
-            data-field-action="follow-latest"
+            icon="refresh-cw"
+            data-field-refresh=""
+            aria-label="刷新现场记录"
             disabled={refreshBlocked || read.loading}
-            onClick={returnToCurrentOfficial}
-          >
-            跟随最新正式计划
-          </Button>
-        )}
-        {returnTarget && (
+            onClick={refresh}
+          />
           <Button
-            icon="arrow-left"
-            disabled={blocked}
-            onClick={() => onNavigate(returnTarget.view, returnTarget.context)}
+            transfer="import"
+            disabled={blocked || !data}
+            onClick={() =>
+              runAfterProgressDraftGuard(() => {
+                clearWorkspaceProgressRejections();
+                setFiles(true);
+              })
+            }
           >
-            返回
+            报工文件
           </Button>
-        )}
-        <Button
-          icon="refresh-cw"
-          data-field-refresh=""
-          aria-label="刷新现场记录"
-          disabled={refreshBlocked || read.loading}
-          onClick={refresh}
-        />
-        <Button
-          transfer="import"
-          disabled={blocked || !data}
-          onClick={() =>
-            runAfterProgressDraftGuard(() => {
-              clearWorkspaceProgressRejections();
-              setFiles(true);
-            })
-          }
-        >
-          报工文件
-        </Button>
+        </div>
       </div>
       {workspaceOwnsCommandFeedback && (
         <>
@@ -967,13 +968,19 @@ function FieldWorkspace({ onNavigate, initialContext }) {
               icon="refresh-cw"
               className="btn primary"
               data-field-action="progress-replay"
+              busy={progressBusy}
               disabled={progressReplayDisabled}
               onClick={replayProgress}
             >
               重试并核对结果
             </Button>
           )}
-          <Button icon="x" data-field-action="progress-abandon" disabled={progressBusy} onClick={abandonProgress}>
+          <Button
+            className="btn danger"
+            data-field-action="progress-abandon"
+            disabled={progressBusy}
+            onClick={abandonProgress}
+          >
             {progressPendingExpired ? '放弃本次未确认操作' : '放弃本次重试'}
           </Button>
         </div>

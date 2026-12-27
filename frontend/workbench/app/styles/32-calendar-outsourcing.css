@@ -251,13 +251,19 @@
   width: 24%;
 }
 .outsourcing-live .os-table th:last-child {
-  width: 88px;
+  width: 104px;
 }
 .outsourcing-live .os-note {
   padding: 10px var(--space-3);
   margin: var(--space-2) 0;
   background: var(--ui-surface-muted);
   overflow-wrap: anywhere;
+}
+.outsourcing-live .os-note.warning {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
 }
 .outsourcing-live .os-note.warning,
 .outsourcing-live .os-state.warning {
@@ -273,6 +279,7 @@
   display: inline-block;
   color: var(--ui-info-text);
   background: var(--ui-primary-soft);
+  border: 1px solid currentColor;
   padding: 2px 6px;
   border-radius: var(--wb-radius-control);
 }
@@ -303,7 +310,7 @@
   flex: 1;
   min-width: 0;
 }
-.outsourcing-live .os-members > span {
+.outsourcing-live .os-members > span:not(:last-child) {
   padding-right: var(--space-3);
   border-right: 1px solid var(--ui-border);
 }
@@ -315,20 +322,25 @@
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
+  padding-left: var(--space-2);
+  border: 1px solid var(--ui-border);
+  border-radius: var(--wb-radius-control);
+  background: var(--ui-surface-muted);
 }
 .outsourcing-live .os-target {
   padding: 10px 0;
 }
 .outsourcing-live .os-facts {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(clamp(45%, 310px, 100%), 1fr));
   gap: var(--space-2) 22px;
   margin: var(--space-3) 0;
 }
 .outsourcing-live .os-facts > div {
   display: flex;
   justify-content: space-between;
-  gap: var(--space-3);
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-3);
   border-bottom: 1px solid var(--ui-border);
   padding-bottom: 7px;
   min-width: 0;
@@ -362,12 +374,6 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--space-3);
   margin-top: var(--space-4);
-}
-.outsourcing-live .os-form label {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-  min-width: 0;
 }
 .outsourcing-live .os-form .wide {
   grid-column: 1 / -1;
@@ -411,8 +417,7 @@
   outline-offset: 2px;
 }
 @media (max-width: 650px) {
-  .outsourcing-live .os-form,
-  .outsourcing-live .os-facts {
+  .outsourcing-live .os-form {
     grid-template-columns: minmax(0, 1fr);
   }
   .outsourcing-live .os-dialog-body {
@@ -521,14 +526,14 @@ body.aps-workbench .plana .cal-cell.we .d {
   --wb-table-max-height: 248px;
   --wb-table-min: 570px;
 }
-body.aps-workbench .outsourcing-live .wb-table-frame .wb-col-actions {
-  white-space: normal;
-}
 body.aps-workbench .outsourcing-live .wb-table-frame[data-sticky-actions] > table.wb-table .os-operation-key {
   left: 52px;
 }
 .outsourcing-live .os-form .field.full {
   grid-column: 1 / -1;
+}
+.outsourcing-live .os-form .field .fhint {
+  margin-top: 0;
 }
 .outsourcing-live .os-facts .wb-ref {
   max-width: 100%;
@@ -542,12 +547,13 @@ body.aps-workbench .outsourcing-live .wb-table-frame[data-sticky-actions] > tabl
   display: flex;
   align-items: center;
   gap: var(--space-2);
+  white-space: nowrap;
 }
 .outsourcing-live .os-tools .os-search {
   margin: 0;
 }
 .outsourcing-live .os-tools .os-search input {
-  width: 220px;
+  width: 310px;
 }
 .outsourcing-live .os-field-group {
   display: flex;
@@ -568,9 +574,6 @@ body.aps-workbench .outsourcing-live .wb-table-frame[data-sticky-actions] > tabl
   }
   .outsourcing-live .os-register-scroll {
     --wb-table-max-height: 48vh;
-  }
-  .outsourcing-live .os-facts > div {
-    flex-wrap: wrap;
   }
   .outsourcing-live dd {
     max-width: 100%;
@@ -629,14 +632,11 @@ body.aps-workbench .outsourcing-live .wb-table-frame[data-sticky-actions] > tabl
   margin: 0;
   flex: 1;
 }
-.resource-catalog .rc-pattern-table th {
-  width: 22%;
-}
 .resource-catalog .rc-pattern-table th:first-child {
   width: 12%;
 }
-.resource-catalog .rc-pattern-table th:last-child {
-  width: 18%;
+.resource-catalog .rc-pattern-table th:nth-child(2) {
+  width: 22%;
 }
 .resource-catalog .rc-pattern-table td.field {
   display: table-cell;
@@ -662,15 +662,10 @@ body.aps-workbench .outsourcing-live .wb-table-frame[data-sticky-actions] > tabl
   flex-wrap: nowrap;
   gap: var(--space-2);
 }
-.resource-catalog .rc-list .rowact > .wb-button-host {
+.resource-catalog .rc-list .rowact > button {
   flex: none;
 }
 .resource-catalog .rc-list .mini {
-  flex: none;
-}
-.resource-catalog .rc-list .mini svg {
-  width: 18px;
-  height: 18px;
   flex: none;
 }
 .resource-catalog .rc-pattern-table td {
@@ -711,7 +706,4 @@ body.aps-workbench .outsourcing-live .modal:has(.os-dialog-body) {
 .outsourcing-live .os-dialog-body .os-form {
   padding-top: var(--space-3);
   border-top: 1px solid var(--ui-border);
-}
-.outsourcing-live .os-dialog-body .os-field-tools {
-  margin-top: auto;
 }

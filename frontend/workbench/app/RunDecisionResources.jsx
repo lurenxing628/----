@@ -1603,7 +1603,7 @@ function Pane({ result, stale, query, onQuery, onView, onRange, onDrill, enabled
       )}
       {data && (
         <details className="rres-statistics">
-          <summary>数据来源</summary>
+          <summary>资源统计明细与计算依据</summary>
           <div className="rres-full-table">
             <h3>统计范围详细对照 · {data.page.total} 个资源</h3>
             <Summary data={data} definitions={overview.metric_definitions} />

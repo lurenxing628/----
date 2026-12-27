@@ -175,7 +175,14 @@ function DayEditor({
             返回编辑
           </Button>
           <CommandAction pending={unconfirmed} busy={commandBusy} locked={actionDisabled} onReplay={onReplay}>
-            <Button icon="trash-2" className="btn danger" disabled={disabled} reason={clearReason} onClick={onClear}>
+            <Button
+              busy={commandBusy}
+              icon="trash-2"
+              className="btn danger"
+              disabled={disabled}
+              reason={clearReason}
+              onClick={onClear}
+            >
               确认清除，恢复默认
             </Button>
           </CommandAction>
@@ -192,7 +199,14 @@ function DayEditor({
       <DayFields label="这一天" draft={draft} setDraft={setDraft} disabled={disabled} error={error} />
       <div className="wb-actions" style={{ marginTop: 12 }}>
         <CommandAction pending={unconfirmed} busy={commandBusy} locked={actionDisabled} onReplay={onReplay}>
-          <Button icon="check" className="btn primary" disabled={disabled} reason={saveReason} onClick={onSave}>
+          <Button
+            busy={commandBusy}
+            icon="save"
+            className="btn primary"
+            disabled={disabled}
+            reason={saveReason}
+            onClick={onSave}
+          >
             保存这一天
           </Button>
         </CommandAction>
@@ -380,6 +394,7 @@ function RangeEditor({
         <CommandAction pending={unconfirmed} busy={commandBusy} locked={actionDisabled} onReplay={onReplay}>
           {data && (
             <Button
+              busy={commandBusy}
               icon={data.range.operation === 'upsert' ? 'check' : 'trash-2'}
               className={data.range.operation === 'upsert' ? 'btn primary' : 'btn danger'}
               disabled={disabled}

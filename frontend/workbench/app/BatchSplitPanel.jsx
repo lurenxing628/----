@@ -138,7 +138,12 @@ function BatchSplitPanel({ refs, day, onCommitted, disabled, onActivityChange, g
           locked={modalLocked}
           onReplay={command.replay}
         >
-          <Button busy={busy} disabled={disabled || modalLocked || refs.length !== 1} onClick={inspect}>
+          <Button
+            icon="list-checks"
+            busy={busy && !preview}
+            disabled={disabled || modalLocked || refs.length !== 1}
+            onClick={inspect}
+          >
             预检可开工数量
           </Button>
         </CommandAction>
@@ -164,7 +169,12 @@ function BatchSplitPanel({ refs, day, onCommitted, disabled, onActivityChange, g
                   <Button disabled={modalLocked} onClick={closePreview}>
                     取消
                   </Button>
-                  <Button icon="refresh-cw" disabled={disabled || modalLocked || refs.length !== 1} onClick={inspect}>
+                  <Button
+                    icon="refresh-cw"
+                    busy={busy}
+                    disabled={disabled || modalLocked || refs.length !== 1}
+                    onClick={inspect}
+                  >
                     重新预检可开工数量
                   </Button>
                   <CommandAction
@@ -174,8 +184,11 @@ function BatchSplitPanel({ refs, day, onCommitted, disabled, onActivityChange, g
                     onReplay={command.replay}
                   >
                     <Button
+                      busy={command.busy}
+                      icon="check"
                       className="btn primary"
                       disabled={confirmBlocked}
+                      reasonDisplay="tooltip"
                       reason={expired ? '当前预检已过期，请点「重新预检可开工数量」重新核对。' : ''}
                       onClick={confirmSplit}
                     >

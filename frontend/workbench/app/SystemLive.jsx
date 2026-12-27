@@ -1,5 +1,5 @@
 import SystemMaintenanceAPI from './SystemMaintenanceAPI.js';
-import { Button } from './SystemMaintenanceControls.jsx';
+import { Button } from './ResourceControls.jsx';
 import SystemMaintenanceWorkspace from './SystemMaintenanceWorkspace.jsx';
 import APSWorkbenchTransport from './shared/network/transport.js';
 import React from './shared/runtime/react.js';
@@ -80,9 +80,9 @@ function SystemLive({ boot, theme, initialContext, onNavigate, lockCurrentSlot }
           <h2 className="wb-page-title">系统管理</h2>
           <p className="wb-page-context">本机备份恢复、日志与自动维护</p>
         </div>
-        <div className="sm-actions">
-          <Button icon="refresh-cw" aria-label="重新检查" disabled={loading || readSuspended} onClick={refresh} />
-        </div>
+        <Button icon="refresh-cw" disabled={loading || readSuspended} onClick={refresh}>
+          重新检查本机状态
+        </Button>
       </header>
       <div className="sm-source-bar">
         <span className="sm-source-note">
@@ -113,7 +113,7 @@ function SystemLive({ boot, theme, initialContext, onNavigate, lockCurrentSlot }
         {tabs.map(([key, label], index) => (
           <button
             type="button"
-            className={'sm-tab' + (tab === key ? ' sm-active' : '')}
+            className="sm-tab"
             key={key}
             id={'sm-tab-' + key}
             role="tab"
@@ -207,7 +207,7 @@ function SystemLiveOverview({ data, onTab, loading = false }) {
           <h3>本机维护事项</h3>
           <span className="sm-meta">备份、日志与维护规则</span>
         </div>
-        {!data && !loading && <SMUnavailable title="本机状态未能读取">请点「重新检查」读取本机状态。</SMUnavailable>}
+        {!data && !loading && <SMUnavailable title="本机状态未能读取">请点「重新检查本机状态」重试。</SMUnavailable>}
         {entries.map((item) => (
           <button
             key={item.tab}

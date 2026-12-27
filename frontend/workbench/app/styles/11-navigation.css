@@ -6,19 +6,8 @@
   color: var(--ui-muted);
   font-size: var(--font-size-1);
 }
-.operations-shell .header-controls {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-}
 .operations-shell .wb-help-link {
   text-decoration: none;
-  color: var(--ui-text);
-}
-.operations-shell .hdr-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
 }
 .wb-view-tabs {
   display: flex;
@@ -44,11 +33,6 @@
   border-bottom-color: var(--wb-tab-selected);
   font-weight: 600;
 }
-.wb-view-tabs > [role="tab"]:focus-visible,
-.operations-shell .hdr-pill:focus-visible {
-  outline: 2px solid var(--ui-primary);
-  outline-offset: 2px;
-}
 .wb-server-messages {
   display: grid;
   gap: var(--space-2);
@@ -56,7 +40,7 @@
 }
 .wb-server-message {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: var(--space-3);
   padding: 10px var(--space-3);
   border: 1px solid var(--ui-border);
@@ -86,28 +70,11 @@
   font-size: var(--font-size-1);
   font-weight: 600;
 }
-.wb-server-message button {
-  flex: 0 0 var(--wb-control-mini-height);
-  width: var(--wb-control-mini-height);
-  height: var(--wb-control-mini-height);
-  display: grid;
-  place-items: center;
-  padding: 0;
-  color: inherit;
-  background: transparent;
-  border: 0;
-  border-radius: var(--wb-radius-control);
-  cursor: pointer;
-}
-.wb-server-message button:focus-visible {
-  outline: 2px solid var(--ui-primary);
-  outline-offset: 2px;
-}
 @media (max-width: 600px) {
   .operations-shell .header-controls {
     gap: 6px;
   }
-  .operations-shell .hdr-pill {
-    padding: 0 8px;
+  body.aps-workbench .header-controls .hdr-pill {
+    padding-inline: var(--space-2);
   }
 }

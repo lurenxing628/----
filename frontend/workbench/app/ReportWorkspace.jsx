@@ -1,5 +1,5 @@
 import React from './shared/runtime/react.js';
-import { Scope, Tabs, Sort, Page, Button, ErrorBox } from './ReportControls.jsx';
+import { Scope, Tabs, Sort, Page } from './ReportControls.jsx';
 import { useQuery } from './shared/session/query.js';
 import { useAsyncAction } from './shared/session/async-action.js';
 import { readPagedPage } from './shared/session/paged-read.js';
@@ -13,7 +13,7 @@ import ReviewCharts from './ReviewCharts.jsx';
 import { NoFeedback } from './ReportEvidence.jsx';
 import ReportDetail from './ReportDetail.jsx';
 import ReportCatalog from './ReportCatalog.jsx';
-import { EmptyState } from './ResourceControls.jsx';
+import { Button, ErrorBox, EmptyState } from './ResourceControls.jsx';
 import { failure, object, ref48 } from './shared/contract/kit.js';
 
 let pendingViewFocus = null;
@@ -289,6 +289,19 @@ function Workspace({
       target.locate_board ? { locateBoard: true } : undefined,
     );
   }
+  const charts = view && (
+    <ReviewCharts
+      data={view}
+      expanded={review}
+      disabled={locked}
+      open={chartsOpen}
+      onChange={toggleCharts}
+      resourceView={resourceView}
+      onResourceView={changeResourceView}
+      onDrill={drill}
+      onActualResource={drillActualResource}
+    />
+  );
   return (
     <section
       className={review ? 'er-workbench rw-workbench' : 'rw-workbench'}
@@ -321,7 +334,8 @@ function Workspace({
               返回来源
             </Button>
           )}
-          <Button icon="refresh-cw" aria-label="刷新报表" busy={request.loading} onClick={reload} />
+          {request.loading && view && <span role="status">正在读取当前范围…</span>}
+          <Button icon="refresh-cw" aria-label="刷新报表" disabled={request.loading} onClick={reload} />
         </div>
       </header>
       <div className="rw-query wb-surface">
@@ -369,18 +383,7 @@ function Workspace({
         <Scope value={scope} onChange={changeScope} choices={lastChoices} busy={request.loading} />
       </div>
       <div id="analytics-view-panel" role="tabpanel" aria-labelledby={'analytics-view-' + mode}>
-        {review && (
-          <ReviewCharts
-            data={view}
-            loading={request.loading && !view}
-            disabled={locked}
-            expanded
-            resourceView={resourceView}
-            onResourceView={changeResourceView}
-            onDrill={drill}
-            onActualResource={drillActualResource}
-          />
-        )}
+        {review && charts}
         <div className="rw-results wb-surface">
           {!review && <Tabs topic={state.topic} onChange={changeTopic} disabled={locked} />}
           <ErrorBox error={request.error || exported.error} />
@@ -401,45 +404,45 @@ function Workspace({
             aria-labelledby={review ? undefined : 'report-tab-' + state.topic}
           >
             {view && (
-              <div className="rw-summary">
-                <Metrics summary={view.summary} topic={view.topic} />
-                <NoFeedback summary={view.summary} />
-              </div>
-            )}
-            <div className="rw-table-heading wb-surface-row wb-surface-divider">
-              <div className="rw-table-title">
-                <h3>
-                  {state.topic === 'records'
-                    ? '逐次报工记录'
-                    : ['machines', 'people'].includes(state.topic)
-                      ? '实际资源记录'
-                      : '范围内工序'}
-                </h3>
-                {view && <span>{view.page.total} 项</span>}
-              </div>
-              <div className="rw-filters">
-                <Sort topic={state.topic} state={state} onChange={changePage} disabled={locked} />
-                {!review ? (
-                  <>
-                    <label>
-                      格式
-                      <select
-                        aria-label="导出格式"
-                        value={format}
-                        disabled={locked || exported.busy}
-                        onChange={(event) => {
-                          if (!exported.busy) setFormat(event.target.value);
-                        }}
-                      >
-                        <option value="csv">CSV</option>
-                        <option value="xlsx">XLSX</option>
-                      </select>
-                    </label>
+              <>
+                <div className="rw-summary">
+                  <Metrics summary={view.summary} topic={view.topic} />
+                  <NoFeedback summary={view.summary} />
+                </div>
+                <div className="rw-table-heading wb-surface-row wb-surface-divider">
+                  <div className="rw-table-title">
+                    <h3>
+                      {state.topic === 'records'
+                        ? '逐次报工记录'
+                        : ['machines', 'people'].includes(state.topic)
+                          ? '实际资源记录'
+                          : '范围内工序'}
+                    </h3>
+                    <span>{view.page.total} 项</span>
+                  </div>
+                  <div className="rw-filters">
+                    <Sort topic={state.topic} state={state} onChange={changePage} disabled={locked} />
+                    {!review && (
+                      <label>
+                        格式
+                        <select
+                          aria-label="导出格式"
+                          value={format}
+                          disabled={locked || exported.busy}
+                          onChange={(event) => {
+                            if (!exported.busy) setFormat(event.target.value);
+                          }}
+                        >
+                          <option value="csv">CSV</option>
+                          <option value="xlsx">XLSX</option>
+                        </select>
+                      </label>
+                    )}
                     <Button
                       transfer="export"
                       busy={exported.busy}
                       disabled={locked || exportStale}
-                      reasonDisplay="inline"
+                      reasonDisplay="tooltip"
                       reason={
                         exportStale
                           ? '当前报表数据已更新，请先刷新报表数据后再导出。'
@@ -447,82 +450,47 @@ function Workspace({
                             ? '当前范围没有可导出的结果。'
                             : ''
                       }
-                      onClick={() => download(format)}
+                      onClick={() => download(review ? 'xlsx' : format)}
                     >
-                      导出范围
+                      {review ? '导出 XLSX' : '导出范围'}
                     </Button>
-                  </>
-                ) : (
-                  <Button
-                    transfer="export"
-                    busy={exported.busy}
-                    disabled={locked || exportStale}
-                    reasonDisplay="inline"
-                    reason={
-                      exportStale
-                        ? '当前报表数据已更新，请先刷新报表数据后再导出。'
-                        : data && !data.page.total
-                          ? '当前范围没有可导出的结果。'
-                          : ''
-                    }
-                    onClick={() => download('xlsx')}
-                  >
-                    导出 XLSX
-                  </Button>
-                )}
-              </div>
-            </div>
-            <div className={'rw-result-content' + (selected && shown ? ' wb-detail-layout' : '')}>
-              <div className="rw-list-pane">
-                {view && (
-                  <Table
-                    data={view}
-                    title={
-                      view.topic === 'records' ? '逐次报工记录' : '当前筛选范围的' + ReportAPI.topicLabels[view.topic]
-                    }
-                    selectedRow={selectedRow}
-                    onDetail={selectOperation}
-                    busy={locked}
-                    primary
-                  />
-                )}
-                <Page
-                  page={view ? view.page : { number: state.page, size: state.size }}
-                  onChange={changePage}
-                  busy={locked}
-                />
-              </div>
-              {selected && shown && (
-                <ReportDetail
-                  operationRef={selected}
-                  input={{
-                    ...ReportAPI.requestScope(view.scope),
-                    topic: view.topic,
-                    snapshot_ref: shown.meta.snapshot_ref,
-                  }}
-                  busy={locked}
-                  onClose={() => selectOperation(null)}
-                  view={detailView}
-                  onView={setDetailView}
-                  onOpenOperation={navigateOperation}
-                />
-              )}
-            </div>
+                  </div>
+                </div>
+                <div className={'rw-result-content' + (selected ? ' wb-detail-layout' : '')}>
+                  <div className="rw-list-pane">
+                    <Table
+                      data={view}
+                      title={
+                        view.topic === 'records' ? '逐次报工记录' : '当前筛选范围的' + ReportAPI.topicLabels[view.topic]
+                      }
+                      selectedRow={selectedRow}
+                      onDetail={selectOperation}
+                      busy={locked}
+                      primary
+                    />
+                    <Page page={view.page} onChange={changePage} busy={locked} />
+                  </div>
+                  {selected && (
+                    <ReportDetail
+                      operationRef={selected}
+                      input={{
+                        ...ReportAPI.requestScope(view.scope),
+                        topic: view.topic,
+                        snapshot_ref: shown.meta.snapshot_ref,
+                      }}
+                      busy={locked}
+                      onClose={() => selectOperation(null)}
+                      view={detailView}
+                      onView={setDetailView}
+                      onOpenOperation={navigateOperation}
+                    />
+                  )}
+                </div>
+              </>
+            )}
           </div>
         </div>
-        {!review && (
-          <ReviewCharts
-            data={view}
-            loading={request.loading && !view}
-            disabled={locked}
-            open={chartsOpen}
-            onChange={toggleCharts}
-            resourceView={resourceView}
-            onResourceView={changeResourceView}
-            onDrill={drill}
-            onActualResource={drillActualResource}
-          />
-        )}
+        {!review && charts}
         <div className="rw-support">
           <details className="rw-limitations">
             <summary>统计说明与待补资料</summary>

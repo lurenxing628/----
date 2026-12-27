@@ -184,27 +184,11 @@ a {
   margin-left: auto;
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: var(--space-2);
   flex: none;
 }
-.hdr-pill {
-  min-height: 32px;
-  padding: 0 14px;
-  border: 1px solid var(--ui-border);
-  border-radius: var(--wb-radius-control);
-  background: var(--ui-card-bg);
-  color: var(--ui-text);
-  font-size: var(--font-size-2);
-  font-family: inherit;
-  cursor: pointer;
+body.aps-workbench .header-controls .hdr-pill {
   white-space: nowrap;
-  transition:
-    background-color 0.15s,
-    border-color 0.15s;
-}
-.hdr-pill:hover {
-  background: var(--ui-surface-muted);
-  border-color: #cbd5e1;
 }
 .page-content {
   padding: 24px;
@@ -321,12 +305,6 @@ body.aps-workbench .top-title {
   font-weight: 600;
   line-height: 24px;
 }
-body.aps-workbench .top-header .header-controls {
-  display: flex;
-  gap: var(--space-2);
-  align-items: center;
-  flex: none;
-}
 body.aps-workbench .page-content {
   min-width: 0;
   padding: var(--space-3) var(--wb-content-padding);
@@ -358,10 +336,13 @@ body.aps-workbench .operations-shell .wb-current-plan {
   gap: 2px var(--space-2);
   font-size: var(--font-size-1);
   line-height: 18px;
-  max-height: 54px;
+  max-height: var(--wb-header-height);
 }
 body.aps-workbench .operations-shell .wb-current-plan strong {
-  font-size: var(--font-size-1);
+  color: var(--ui-muted);
+}
+.wb-current-plan strong::after {
+  content: " ·";
 }
 body.aps-workbench .operations-shell :is(.wb-current-name, .wb-current-range) {
   min-width: 0;
@@ -369,10 +350,6 @@ body.aps-workbench .operations-shell :is(.wb-current-name, .wb-current-range) {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-}
-body.aps-workbench .operations-shell .header-controls {
-  flex: 0 0 auto;
-  margin-left: auto;
 }
 body.aps-workbench .operations-shell .wb-render-failure {
   padding: var(--space-5) 0;
@@ -406,9 +383,6 @@ body.aps-workbench .wb-skip-link:is(:focus, :focus-visible) {
 }
 @media screen and (max-width: 1366px) {
   body.aps-workbench .top-header {
-    gap: var(--space-2);
-  }
-  body.aps-workbench .top-header .header-controls {
     gap: var(--space-2);
   }
 }

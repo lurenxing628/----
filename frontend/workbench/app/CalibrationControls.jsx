@@ -43,7 +43,7 @@ function Filters({ value, queryDraft, onQueryDraftChange, onSearch, onClear, onC
           onChange={(event) => onQueryDraftChange(event.target.value)}
         />
       </label>
-      <Button icon="search" type="submit" aria-label="搜索" className="primary" disabled={disabled} />
+      <Button icon="search" type="submit" aria-label="搜索" disabled={disabled} />
       <label>
         工序来源
         <select
@@ -106,29 +106,14 @@ function Page({ page, onChange, disabled, label = '' }) {
   );
 }
 
-function Table({
-  rows,
-  hasResult,
-  selected,
-  onSelect,
-  onPart,
-  disabled,
-  scope,
-  onSort,
-  onFilter,
-  widths,
-  onResize,
-  total,
-  loading = false,
-}) {
-  // 默认列宽合计 980px（含详情列 60px）。“可用记录数”还需留出列筛选按钮的位置。
+function Table({ rows, selected, onSelect, onPart, disabled, scope, onSort, onFilter, widths, onResize, total }) {
   // 偏差列格里写带正负的偏差，排序按绝对偏差：只给这一列传排序名，取同页排序下拉的叫法。
   const columns = [
     ['part_no', '图号 / 零件', 190],
     ['operation_label', '工序 / 来源', 160],
-    ['old_unit_hours', '原定额（小时/件）', 145],
-    ['suggested_unit_hours', '建议（小时/件）', 130],
-    ['sample_count', '可用记录数', 110],
+    ['old_unit_hours', '原定额（小时/件）', 152],
+    ['suggested_unit_hours', '建议（小时/件）', 152],
+    ['sample_count', '可用记录数', 124],
     ['absolute_deviation_percent', '偏差', 90, CalibrationAPI.sorts.absolute_deviation_percent],
     ['status', '状态', 95],
   ];
@@ -214,7 +199,7 @@ function Table({
               <td>{statusText(row.status)}</td>
               <td className="wb-col-actions">
                 <Button
-                  icon="arrow-right"
+                  icon="chevron-right"
                   className="mini"
                   aria-label={'查看 ' + row.part_no + ' ' + row.sequence + ' ' + row.operation_label}
                   disabled={disabled}
@@ -225,13 +210,7 @@ function Table({
           ))}
         </tbody>
       </table>
-      {!rows.length && (loading || hasResult) && (
-        <EmptyState
-          kind={loading ? 'loading' : 'empty'}
-          title={loading ? '正在加载...' : '当前筛选没有记录'}
-          hint={loading ? undefined : '调整图号、工序来源或建议状态后重新查询。'}
-        />
-      )}
+      {total === 0 && <EmptyState title="当前筛选没有记录" hint="调整图号、工序来源或建议状态后重新查询。" />}
     </div>
   );
 }

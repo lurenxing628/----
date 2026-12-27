@@ -39,7 +39,7 @@ function Records({ selected, revision, onEdit, onClose, blocked }) {
       <div className="os-heading">
         <h4>登记详情与核实历史</h4>
         <div className="os-tools">
-          <Button icon="refresh-cw" aria-label="刷新登记历史" busy={read.loading} onClick={reload} />
+          <Button icon="refresh-cw" aria-label="刷新登记历史" disabled={read.loading} onClick={reload} />
           <Button icon="x" aria-label="收起外协详情" onClick={onClose} />
         </div>
       </div>
@@ -51,7 +51,9 @@ function Records({ selected, revision, onEdit, onClose, blocked }) {
           <Issues issues={item.issues} />
           <P.Facts facts={item} total={item.target_quantity} />
           <div className="os-heading">
-            <span className="os-muted">{WorkbenchTerms.data_as_of(P.when(shown.meta.as_of))}</span>
+            <span className="os-muted" role="status">
+              {read.loading ? '正在刷新登记历史…' : WorkbenchTerms.data_as_of(P.when(shown.meta.as_of))}
+            </span>
             <Button
               icon="square-pen"
               disabled={blocked || reading}
@@ -87,7 +89,7 @@ function Records({ selected, revision, onEdit, onClose, blocked }) {
   );
 }
 
-function Content({ outsourcingRef, batchRef, operationRef, returnTo }) {
+function Content({ outsourcingRef, batchRef, operationRef, returnTo, backAction }) {
   const command = useCommand(C);
   // 经办人记忆归这个工作区：开窗时编辑窗读一次初值，确收后这里按回执写一次。
   const memory = WorkbenchHandlerMemory.useFormMemory();
@@ -181,6 +183,7 @@ function Content({ outsourcingRef, batchRef, operationRef, returnTo }) {
   return (
     <section className="outsourcing-live" aria-label="外协登记" data-outsourcing-workspace data-ready={!!data}>
       <div className="os-heading">
+        {backAction}
         <h3>外协发出与回厂登记</h3>
         <div className="os-tools">
           <label className="os-search">
@@ -221,8 +224,7 @@ function Content({ outsourcingRef, batchRef, operationRef, returnTo }) {
           <Button
             icon="refresh-cw"
             aria-label="刷新外协登记"
-            busy={read.loading}
-            disabled={command.busy}
+            disabled={command.busy || read.loading}
             onClick={reload}
           />
           <Button className="btn primary" icon="plus" disabled={blocked} onClick={() => edit(null)}>
@@ -314,7 +316,7 @@ function Content({ outsourcingRef, batchRef, operationRef, returnTo }) {
                       <td className="wb-col-actions">
                         <Button
                           className="mini"
-                          icon="search"
+                          icon="chevron-right"
                           aria-label={'查看外协登记 ' + codes}
                           disabled={listBusy}
                           onClick={() => open(r.outsourcing_ref)}
@@ -401,12 +403,18 @@ function Content({ outsourcingRef, batchRef, operationRef, returnTo }) {
   );
 }
 
-function OutsourcingWorkspace({ outsourcingRef, batchRef, operationRef, returnTo }) {
+function OutsourcingWorkspace({ outsourcingRef, batchRef, operationRef, returnTo, backAction }) {
   const hasCreateTarget = batchRef !== undefined || operationRef !== undefined;
-  if (outsourcingRef !== undefined && !ref48(outsourcingRef))
-    return <ErrorBox error={failure('本页数据已过期，请刷新后重试。')} />;
-  if (hasCreateTarget && (!ref48(batchRef) || !ref48(operationRef) || outsourcingRef !== undefined)) {
-    return <ErrorBox error={failure('本页数据已过期，请刷新后重试。')} />;
+  if (
+    (outsourcingRef !== undefined && !ref48(outsourcingRef)) ||
+    (hasCreateTarget && (!ref48(batchRef) || !ref48(operationRef) || outsourcingRef !== undefined))
+  ) {
+    return (
+      <>
+        {backAction}
+        <ErrorBox error={failure('本页数据已过期，请刷新后重试。')} />
+      </>
+    );
   }
   return (
     <Content
@@ -415,6 +423,7 @@ function OutsourcingWorkspace({ outsourcingRef, batchRef, operationRef, returnTo
       batchRef={batchRef}
       operationRef={operationRef}
       returnTo={returnTo}
+      backAction={backAction}
     />
   );
 }

@@ -64,7 +64,6 @@ body.aps-workbench
     button.cal-nav,
     button.hdr-pill,
     a.hdr-pill,
-    button.sm-button,
     button.modal-x,
     button.hb-r-next,
     button.fg-icon-button,
@@ -102,7 +101,6 @@ body.aps-workbench
     button.cal-nav,
     button.hdr-pill,
     a.hdr-pill,
-    button.sm-button,
     button.modal-x,
     button.hb-r-next,
     button.fg-icon-button,
@@ -122,7 +120,6 @@ body.aps-workbench
     button.cal-nav,
     button.hdr-pill,
     a.hdr-pill,
-    button.sm-button,
     button.modal-x,
     button.hb-r-next,
     button.fg-icon-button,
@@ -142,7 +139,6 @@ body.aps-workbench
     button.cal-nav,
     button.hdr-pill,
     a.hdr-pill,
-    button.sm-button,
     button.fg-icon-button
   )[aria-pressed="true"]:not(.wb-primary):not(.primary),
 body.aps-workbench
@@ -153,43 +149,44 @@ body.aps-workbench
     button.cal-nav,
     button.hdr-pill,
     a.hdr-pill,
-    button.sm-button,
     button.fg-icon-button
   )[aria-pressed="true"]:not(.wb-primary):not(.primary):is(:hover, :active):not(:disabled) {
   background: var(--ui-info-bg);
   border-color: var(--ui-primary);
   color: var(--wb-sev-notice-text);
 }
-body.aps-workbench
-  :is(
-    button.wb-action,
-    button.btn,
-    button.mini,
-    button.cal-nav,
-    button.hdr-pill,
-    a.hdr-pill,
-    button.sm-button,
-    button.modal-x,
-    button.hb-r-next,
-    button.fg-icon-button,
-    button.wb-picker-nav,
-    input[type="button"],
-    input[type="submit"],
-    input[type="reset"]
-  )
-  svg {
+body.aps-workbench button.btn[role="tab"][aria-selected="true"]:not(:disabled) {
+  background: var(--ui-info-bg);
+  border-color: var(--wb-tab-selected);
+  color: var(--wb-tab-selected);
+  box-shadow: inset 0 -2px var(--wb-tab-selected);
+}
+body.aps-workbench :is(button, a.hdr-pill) > svg[data-wb-icon] {
+  width: 16px;
+  height: 16px;
   flex: none;
+}
+body.aps-workbench button.mini > svg[data-wb-icon] {
+  width: 14px;
+  height: 14px;
+}
+body.aps-workbench button > [data-wb-icon="loader"] {
+  animation: wb-spin 0.85s linear infinite;
+}
+@keyframes wb-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 body.aps-workbench
   :is(
-    button.sm-icon-button,
+    button.btn.wb-icon-only,
+    button.wb-action.wb-icon-only,
     button.modal-x,
     button.cal-nav:not(.cal-today-btn),
     button.wb-picker-nav,
-    button.mo-icon,
     button.plan-icon,
-    button.fg-icon-button,
-    .rh-table button.btn
+    button.fg-icon-button
   ) {
   width: var(--wb-control-height);
   min-width: var(--wb-control-height);
@@ -206,6 +203,7 @@ body.aps-workbench .resource-catalog .rc-list button.mini {
 body.aps-workbench button.wb-code-btn {
   white-space: nowrap;
 }
+body.aps-workbench button.mini.wb-icon-only,
 body.aps-workbench .resource-catalog .rc-list button.rc-icon-button {
   width: var(--wb-control-mini-height);
   min-width: var(--wb-control-mini-height);
@@ -250,11 +248,11 @@ body.aps-workbench button.btn.link {
 body.aps-workbench button.btn.link:is(:hover, :active):not(:disabled):not([aria-disabled="true"]) {
   background: transparent;
   border-color: transparent;
-  color: var(--ui-primary);
+  color: var(--ui-primary-hover);
   text-decoration-color: currentColor;
 }
 body.aps-workbench button.btn.link:is(:disabled, [aria-disabled="true"]) {
-  color: var(--ui-info-muted);
+  color: var(--wb-secondary-copy);
   text-decoration: none;
 }
 body.aps-workbench :is(button.btn.danger, button.mini.danger):hover:not(:disabled):not([aria-disabled="true"]) {
@@ -273,7 +271,6 @@ body.aps-workbench
     button.cal-nav,
     button.hdr-pill,
     a.hdr-pill,
-    button.sm-button,
     button.modal-x,
     button.hb-r-next,
     button.fg-icon-button,
@@ -283,17 +280,17 @@ body.aps-workbench
     input[type="reset"]
   ):is(:disabled, [aria-disabled="true"]) {
   background: var(--ui-surface-muted);
-  color: var(--ui-info-muted);
+  color: var(--wb-secondary-copy);
   border-color: var(--ui-border);
   opacity: 1;
   filter: none;
   cursor: default;
 }
-body.aps-workbench .wb-action .wb-transfer-icon {
-  width: 16px;
-  height: 16px;
-  flex: none;
-  margin: 0;
+body.aps-workbench button[aria-busy="true"]:disabled {
+  cursor: progress;
+}
+body.aps-workbench :is(.modal-f, .sm-form-footer) button.wb-icon-only {
+  width: var(--wb-control-edit-height);
 }
 @media (max-width: 640px) {
   :where(body.aps-workbench) .wb-action {
@@ -327,7 +324,7 @@ body.aps-workbench :is(button.lnk, button.linkbtn):hover:not(:disabled) {
   text-underline-offset: 3px;
 }
 body.aps-workbench :is(button.lnk, button.linkbtn, th > button):disabled {
-  color: var(--ui-info-muted);
+  color: var(--wb-secondary-copy);
   text-decoration: none;
 }
 body.aps-workbench
@@ -381,14 +378,10 @@ body.aps-workbench
   height: var(--wb-field-height);
   min-height: var(--wb-field-height);
 }
-body.aps-workbench :is(.modal-f, .sm-form-footer) :is(button.btn, button.wb-action, button.sm-button) {
+body.aps-workbench :is(.modal-f, .sm-form-footer, .pd-foot) :is(button.btn, button.wb-action) {
   min-height: var(--wb-control-edit-height);
   padding-top: 7px;
   padding-bottom: 7px;
-}
-body.aps-workbench .plana :is(.modal-f, .pd-foot) :is(button.btn, button.wb-action) {
-  min-height: var(--wb-control-edit-height);
-  height: var(--wb-control-edit-height);
 }
 body.aps-workbench .search input {
   padding-left: 34px;
@@ -1285,8 +1278,7 @@ body.aps-workbench .wb-picker-field button.wb-picker-nav {
   flex: 1 1 0;
 }
 body.aps-workbench .wb-date-picker {
-  width: 336px;
-  max-width: 100%;
+  --wb-picker-step-width: 20px;
   min-width: 0;
 }
 body.aps-workbench .wb-picker-title {
@@ -1319,8 +1311,11 @@ body.aps-workbench .wb-picker-time-head.has-date {
 body.aps-workbench .wb-picker-input {
   position: relative;
 }
+body.aps-workbench .wb-picker-field input.wb-number-input {
+  padding-inline: var(--space-1) calc(var(--wb-picker-step-width) + var(--space-1));
+}
 body.aps-workbench .wb-picker-field .wb-number-stepper {
-  width: 20px;
+  width: var(--wb-picker-step-width);
 }
 body.aps-workbench .wb-date-picker .wb-picker-error {
   margin-top: var(--space-2);
@@ -1545,11 +1540,9 @@ body.aps-workbench .wb-select-tools .wb-select-typed {
       button.wb-action,
       button.mini,
       button.modal-x,
-      button.sm-button,
       button.hdr-pill,
       a.hdr-pill,
-      button.fg-icon-button,
-      button.rw-icon-button
+      button.fg-icon-button
     ):not([data-wb-print-value]) {
     display: none !important;
   }

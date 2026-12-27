@@ -117,7 +117,7 @@ function Session({ initialQuery, onNavigate, navigation, pageContext }) {
           <C.Button icon="chevron-left" aria-label="返回正式计划" onClick={() => onNavigate('analysis', {})}>
             返回正式计划
           </C.Button>
-          <C.Button icon="refresh-cw" aria-label="刷新排产记录" busy={read.loading} onClick={reload} />
+          <C.Button icon="refresh-cw" aria-label="刷新排产记录" disabled={read.loading} onClick={reload} />
         </div>
       </header>
       <TopicTabs

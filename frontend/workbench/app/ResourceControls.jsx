@@ -3,92 +3,79 @@ import APSResourceAPI from './resource-api.js';
 import C from './resource-contract.js';
 import React from './shared/runtime/react.js';
 import { useQuery } from './shared/session/query.js';
-import { WorkbenchIcon as Icon, TransferIcon } from './shared/ui/icons.jsx';
+import { WorkbenchIcon as Icon, transferIcons } from './shared/ui/icons.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import { WorkbenchError } from './WorkbenchReferences.jsx';
 
-function Search({ className = '', ...props }) {
+const Search = React.forwardRef(function Search({ className = '', ...props }, ref) {
   const generated = React.useId(),
     id = props.id || generated;
   return (
     <label htmlFor={id} className={'search wb-search ' + className}>
       <Icon name="search" />
-      <input {...props} id={id} type="search" />
+      <input {...props} ref={ref} id={id} type="search" />
     </label>
   );
-}
+});
 // The Button activated most recently. A busy commit may disable (and Chrome then blurs) a launcher before the dialog
 // it asked for opens, so Modal falls back to this element when focus has already dropped to <body>.
 let launcher = null;
-// reasonDisplay: 'inline' shows the reason next to the control; 'tooltip' keeps it in the title and a hidden description (table cells, toolbars).
-// A reason has one visible owner: use inline for a single action; use tooltip when a page/group already explains it.
-// A tooltip-only reason is reachable only through the button itself, so that button stays focusable (aria-disabled) and just ignores clicks.
-function Button({
-  icon,
-  transfer,
-  children,
-  reason,
-  reasonDisplay = 'inline',
-  busy,
-  className = 'btn',
-  onClick,
-  ...props
-}) {
-  if (reasonDisplay !== 'inline' && reasonDisplay !== 'tooltip')
-    throw new TypeError('Unknown reasonDisplay: ' + reasonDisplay);
+// 只有悬浮提示的禁用原因还需让键盘用户聚焦读取。
+const Button = React.forwardRef(function Button(
+  { icon, transfer, children, reason, reasonDisplay = 'inline', busy, className = 'btn', onClick, ...props },
+  ref,
+) {
   const reasonId = React.useId(),
     inlineReason = reason && reasonDisplay === 'inline',
-    hiddenReason = reason && reasonDisplay === 'tooltip';
-  const blocked = !!hiddenReason && !busy && !props.disabled;
+    disabled = busy || props.disabled || Boolean(inlineReason),
+    blocked = reason && !disabled;
+  const iconName = transfer ? transferIcons[transfer] : icon;
   const title = reason || props.title || (typeof children === 'string' ? children : props['aria-label']);
-  if (className.split(/\s+/).includes('primary'))
-    className = Array.from(new Set(className.split(/\s+/).concat(['wb-action', 'wb-primary']))).join(' ');
+  const classes = new Set(className.split(/\s+/));
+  if (classes.has('primary')) classes.add('wb-action').add('wb-primary');
+  if (transfer) classes.add('wb-action');
+  if (iconName && children == null) classes.add('wb-icon-only');
   function activate(event) {
-    launcher = event.currentTarget;
     if (blocked) {
       event.preventDefault();
       return;
     }
+    launcher = event.currentTarget;
     if (onClick) onClick(event);
   }
+  const button = (
+    <button
+      {...props}
+      ref={ref}
+      type={props.type || 'button'}
+      className={Array.from(classes).join(' ')}
+      disabled={disabled}
+      aria-disabled={blocked || undefined}
+      onClick={activate}
+      title={title}
+      aria-busy={busy || undefined}
+      aria-describedby={[props['aria-describedby'], reason && reasonId].filter(Boolean).join(' ') || undefined}
+    >
+      {iconName && <Icon name={busy ? 'loader' : iconName} />}
+      {children}
+      {reason && !inlineReason && (
+        <span id={reasonId} hidden>
+          {reason}
+        </span>
+      )}
+    </button>
+  );
+  if (!inlineReason) return button;
   return (
-    <span title={title} className={inlineReason ? 'wb-button-reason' : 'wb-button-host'}>
-      <button
-        {...props}
-        type={props.type || 'button'}
-        className={className + (transfer ? ' wb-action wb-transfer' : '')}
-        data-wb-transfer={transfer}
-        data-wb-disabled-reason={reason || undefined}
-        disabled={busy || props.disabled || (!!reason && !blocked)}
-        aria-disabled={blocked || undefined}
-        onClick={activate}
-        title={title}
-        aria-label={
-          props['aria-label'] ||
-          (reason && !inlineReason && typeof children === 'string' ? children + '：' + reason : undefined)
-        }
-        aria-busy={busy || undefined}
-        aria-describedby={
-          [props['aria-describedby'], (inlineReason || hiddenReason) && reasonId].filter(Boolean).join(' ') || undefined
-        }
-      >
-        {transfer ? <TransferIcon kind={transfer} /> : icon && <Icon name={icon} />}
-        {children}
-      </button>
-      {inlineReason && (
-        <span id={reasonId} className="wb-reason" role="status">
-          {reason}
-        </span>
-      )}
-      {hiddenReason && (
-        <span id={reasonId} className="wb-visually-hidden">
-          {reason}
-        </span>
-      )}
+    <span className="wb-button-reason">
+      {button}
+      <span id={reasonId} className="wb-reason" role="status">
+        {reason}
+      </span>
     </span>
   );
-}
+});
 function CommandAction({ pending, busy = false, locked = false, replayReason = '', onReplay, children, ...props }) {
   if (!pending) return children;
   return (
@@ -782,17 +769,17 @@ function Modal({ title, icon, children, footer, onClose, locked, labelId, suspen
                 {title}
               </div>
             </div>
-            <span className="wb-modal-close">
-              <Button
-                className="modal-x"
-                icon="x"
-                aria-label="关闭"
-                onClick={() => {
-                  if (canClose()) entry.current.close();
-                }}
-                reason={locked ? '正在处理中，请稍候。' : ''}
-              />
-            </span>
+            <Button
+              className="modal-x"
+              icon="x"
+              aria-label="关闭"
+              onClick={() => {
+                if (canClose()) entry.current.close();
+              }}
+              disabled={locked}
+              reasonDisplay="tooltip"
+              reason={locked ? '正在处理中，请稍候。' : ''}
+            />
           </div>
           {children}
           <div className="modal-f wb-actions wb-modal-footer">{footer}</div>
@@ -873,18 +860,7 @@ const CHOICE_SEARCH_DEBOUNCE_MS = 250;
 // 关系字段的候选项都是基础资料列表：资源表单与报工表单的实际设备、人员都从这里读。
 // known 只接纳真实读取/确收的权威资料（候选列表回包、目录内联保存、详情刷新后的 original / refreshedMeta）；
 // selectedMeta 与首挂 original 仅作未命中 known 时的页外展示回退，绝不覆盖同 ref 已读到的实时资料。
-function Choice({
-  field,
-  value,
-  original,
-  selectedMeta,
-  refreshedMeta,
-  onChange,
-  disabled,
-  onCatalog,
-  catalogBusy,
-  error,
-}) {
+function Choice({ field, value, original, selectedMeta, refreshedMeta, onChange, disabled, onCatalog, error }) {
   const [search, setSearch] = React.useState('');
   const [composing, setComposing] = React.useState(false);
   const [applied, setApplied] = React.useState({ query: '', page: 1, snapshot: undefined });
@@ -1211,12 +1187,7 @@ function Choice({
         <Pager page={response.data.page} unit="项" label={field.label} disabled={pagingDisabled} onPage={changePage} />
       )}
       {field.catalog && (
-        <Button
-          icon="plus"
-          busy={catalogBusy}
-          disabled={disabled}
-          onClick={() => onCatalog(field, applyCatalogChanges)}
-        >
+        <Button icon="plus" disabled={disabled} onClick={() => onCatalog(field, applyCatalogChanges)}>
           维护{field.label}
         </Button>
       )}

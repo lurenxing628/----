@@ -287,18 +287,13 @@ function TargetPicker({
           ))}
         </div>
         <div className="os-tools">
+          <b>已选 {selected.length} 道</b>
           {q.batch_ref && (
             <Button className="mini" disabled={disabled} onClick={() => change({ batch_ref: undefined })}>
               查看全部批次
             </Button>
           )}
-          <Button
-            icon="refresh-cw"
-            aria-label="刷新可登记工序"
-            busy={read.loading}
-            disabled={disabled}
-            onClick={reset}
-          />
+          <Button icon="refresh-cw" aria-label="刷新可登记工序" disabled={disabled || read.loading} onClick={reset} />
         </div>
       </div>
       <label className="os-search">
@@ -425,9 +420,8 @@ function TargetPicker({
           />
         </>
       )}
-      {(shownData || selected.length > 0) && (
+      {selected.length > 0 && (
         <div className="os-selected" aria-label="已选择成员">
-          <b>已选 {selected.length} 道</b>
           {selected.map((r) => {
             const problem = selectedRowIssue(r, firstSelected, mode);
             return (
@@ -883,15 +877,15 @@ function Editor({ item, initialTarget = null, command, memory, settlement, onClo
       )}
       <CommandAction pending={command.unconfirmed} busy={command.busy} locked={locked} onReplay={command.replay}>
         {preview ? (
-          <Button className="btn primary" icon="check" busy={locked} onClick={confirmSave}>
+          <Button className="btn primary" icon="check" busy={command.busy} disabled={reading} onClick={confirmSave}>
             确认保存外协登记
           </Button>
         ) : (
           <Button
             className="btn primary"
-            icon="search"
-            busy={locked}
-            disabled={pickerUnavailable}
+            icon="list-checks"
+            busy={reading}
+            disabled={command.busy || pickerUnavailable}
             reason={
               pickerUnavailable
                 ? pickerState.loading

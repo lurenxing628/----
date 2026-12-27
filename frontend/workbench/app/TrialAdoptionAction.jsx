@@ -2,8 +2,6 @@ import React from './shared/runtime/react.js';
 import TrialAdoptionControls from './TrialAdoptionControls.jsx';
 import TrialAdoptionState from './TrialAdoptionState.js';
 
-// ResourceControls -> TrialAdoptionAPI -> TrialAdoptionState -> TrialAdoptionControls -> this file.
-// Main hook: renderAdoption(props); onAdopted receives the verified command receipt, not current-plan evidence.
 function Session(props) {
   const U = TrialAdoptionControls;
   const s = TrialAdoptionState.useSession({
@@ -20,11 +18,15 @@ function Session(props) {
   const draftBlockers =
     s.open && isSaveAndAdopt ? props.data.validation.issues.filter((item) => item.severity === 'blocker') : null;
   const label = isSaveAndAdopt ? (props.baselineStale ? '查看采用条件' : '保存并正式采用') : '正式采用';
-  const reason = props.disabled ? '正在读取，暂时不能采用。' : '';
   return (
     <span className="plana trial-adoption-action" data-trial-adoption-action>
       {canStart && (
-        <U.Button icon="check" reason={reason} busy={s.busy && !s.open} aria-expanded={s.open} onClick={s.openDialog}>
+        <U.Button
+          icon={props.baselineStale ? 'list-checks' : 'check'}
+          disabled={props.disabled}
+          aria-expanded={s.open}
+          onClick={s.openDialog}
+        >
           {label}
         </U.Button>
       )}

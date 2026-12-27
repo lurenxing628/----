@@ -94,7 +94,7 @@ function History({ data, onNavigate }) {
           icon="refresh-cw"
           aria-label="刷新采用记录"
           title="刷新采用记录"
-          busy={read.loading}
+          disabled={read.loading}
           onClick={read.reload}
         >
           {read.error ? '重试' : '刷新'}

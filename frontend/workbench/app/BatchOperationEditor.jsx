@@ -271,9 +271,10 @@ function BatchOperationEditor({ operationRef, basis, onReadFailure, subjectRetir
               }}
             >
               <Button
+                busy={command.busy}
                 form={form}
                 type="submit"
-                icon="check"
+                icon="save"
                 className="btn primary"
                 disabled={saveBlocked}
                 reason={submitReason}

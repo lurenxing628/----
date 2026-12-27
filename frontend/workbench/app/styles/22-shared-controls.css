@@ -193,6 +193,20 @@ body.aps-workbench .wb-field > label,
 body.aps-workbench .wb-field > .wb-field-label {
   display: block;
 }
+body.aps-workbench .wb-field:has(> input[type="checkbox"]) {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  align-content: start;
+  gap: var(--space-1) var(--space-2);
+}
+body.aps-workbench .wb-field > input[type="checkbox"] {
+  grid-area: 1 / 1;
+}
+body.aps-workbench .wb-field:has(> input[type="checkbox"]) > :is(.fhint, .wb-field-error) {
+  grid-column: 1 / -1;
+  margin-top: 0;
+}
 body.aps-workbench .wb-field .fhint,
 body.aps-workbench .wb-field-error {
   display: block;
@@ -214,10 +228,12 @@ body.aps-workbench .wb-button-reason {
   min-width: 0;
   max-width: 100%;
 }
-body.aps-workbench .wb-button-host {
-  display: inline-flex;
-  align-items: center;
-  max-width: 100%;
+body.aps-workbench :is(.wb-modal-footer, .wb-action-row) > .wb-button-reason {
+  display: contents;
+}
+body.aps-workbench :is(.wb-modal-footer, .wb-action-row) > .wb-button-reason > .wb-reason {
+  order: -1;
+  flex-basis: 100%;
 }
 body.aps-workbench .wb-reason {
   min-width: 0;
@@ -527,9 +543,8 @@ body.aps-workbench .wb-modal-title {
   min-width: 0;
   overflow-wrap: anywhere;
 }
-body.aps-workbench .wb-modal-close {
-  flex: none;
-  margin-left: auto;
+body.aps-workbench .wb-resource-delete {
+  margin-right: auto;
 }
 body.aps-workbench .wb-modal-footer {
   flex-wrap: wrap;

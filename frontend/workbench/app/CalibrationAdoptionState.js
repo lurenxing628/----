@@ -271,6 +271,7 @@ function useSession({ selected, detail, loading, stale, onStageRefresh }) {
     open,
     preview,
     busy: effectiveBusy,
+    submitting: busy,
     unconfirmed,
     error: shownError,
     inactive: lifecycle.inactive,

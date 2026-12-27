@@ -237,10 +237,6 @@ function Content({ onNavigate, initialContext }) {
     userEdit();
     patch(change);
   };
-  React.useEffect(() => {
-    if (view.details && !pageLocate.locateBoard && detailsPanel.current && isDetailStacked())
-      detailsPanel.current.scrollIntoView({ block: 'nearest' });
-  }, [view.details]);
   // 只在页内从一道已选工序（或它的一次报工）换到另一项时把详情滚回顶部；从未选中到第一次选中（F5、前进后退、页内返回恢复的所选）不动，
   // 详情的滚动位置归壳层按 data-wb-scroll-key 恢复。与计划详情（PlanDetailsUI TaskDetail）同一口径；详情收起时没有正文可滚。
   const selectionKey = view.selected ? view.selected + ':' + (view.report || '') : '';
@@ -272,7 +268,7 @@ function Content({ onNavigate, initialContext }) {
       if (!scope.plan_ref) {
         const catalog = await APSPlanAPI.catalog({ collection: 'history', size: 1 }, signal);
         const current = PlanSelectionModel.defaultPlan(catalog.data.plans);
-        if (!current) throw failure('没有可读取的当前正式计划，请先选择计划。');
+        if (!current) throw failure('没有可读取的当前正式计划，请先选择计划。', { code: 'no_official_plan' });
         request = { ...scope, plan_ref: current.plan_ref };
       }
       const response = await ActualGanttAPI.load(request, signal);
@@ -356,6 +352,13 @@ function Content({ onNavigate, initialContext }) {
   modelRef.current = model;
   const stats = React.useMemo(() => (data ? M.metrics(data) : null), [data]);
   const taskIndex = prepared && prepared.taskIndex;
+  const selectedFact = taskIndex && taskIndex.get(view.selected),
+    selected = selectedFact && selectedFact.item;
+  const detailsOpen = Boolean(view.details && selected);
+  React.useEffect(() => {
+    if (detailsOpen && pageLocate.scrollRestored && !pageLocate.locateBoard && isDetailStacked())
+      detailsPanel.current.scrollIntoView({ block: 'nearest' });
+  }, [detailsOpen]);
   const focusTarget = React.useMemo(
     () => (result && model ? W.recentFocus(model) : { available: false, label: '定位最近报工' }),
     [result, model],
@@ -696,7 +699,7 @@ function Content({ onNavigate, initialContext }) {
     if (!focusTarget || !focusTarget.available) return;
     applyFocusTarget(focusTarget);
   }
-  const canLocateSelected = Boolean(result && view.selected && taskIndex.has(view.selected));
+  const canLocateSelected = Boolean(result && selected);
   function zoomKeys(event) {
     GanttPresentation.handleBoardHotkeys(event, {
       zoom,
@@ -853,37 +856,32 @@ function Content({ onNavigate, initialContext }) {
       ...(openDetails ? { details: true } : {}),
     });
   }
-  const selectedFact = taskIndex && taskIndex.get(view.selected),
-    selected = selectedFact && selectedFact.item;
   const report = selectedFact && view.report ? selectedFact.reportIndex.get(view.report)?.report || null : null;
   const selectedLines = React.useMemo(
-    () =>
-      view.details && selected && model
-        ? M.describe(selected, model.labels, report).map((line, i) => <p key={i}>{line}</p>)
-        : null,
-    [view.details, selected, model && model.labels, report],
+    () => (detailsOpen ? M.describe(selected, model.labels, report).map((line, i) => <p key={i}>{line}</p>) : null),
+    [detailsOpen, selected, model && model.labels, report],
   );
   const reportOptions = React.useMemo(
     () =>
-      view.details && selected
+      detailsOpen
         ? selected.execution.reports.map((r) => (
             <option key={r.report_ref} value={r.report_ref}>
               {r.report_no}
             </option>
           ))
         : null,
-    [view.details, selected && selected.execution.reports],
+    [detailsOpen, selected && selected.execution.reports],
   );
   const gapReportButtons = React.useMemo(
     () =>
-      view.details && selectedFact
+      detailsOpen
         ? selectedFact.gapReports.map((row) => (
-            <Button key={row.report_ref} icon="search" onClick={() => patch({ report: row.report_ref })}>
+            <Button key={row.report_ref} icon="chevron-right" onClick={() => patch({ report: row.report_ref })}>
               查看待补报工 {row.report_no}
             </Button>
           ))
         : null,
-    [view.details, selectedFact && selectedFact.gapReports],
+    [detailsOpen, selectedFact && selectedFact.gapReports],
   );
   function pickOption(row, mark) {
     const t = row.item.task;
@@ -1098,7 +1096,7 @@ function Content({ onNavigate, initialContext }) {
         <div>
           <h2 className="wb-page-title">现场实际甘特</h2>
           <div className="fg-heading-meta">
-            <span className="fg-muted wb-page-context">
+            <span className="fg-muted wb-page-context" role="status">
               {result
                 ? (Number.isSafeInteger(data.plan.version)
                     ? '正式计划第 ' + data.plan.version + ' 版'
@@ -1133,7 +1131,7 @@ function Content({ onNavigate, initialContext }) {
               跟随最新正式计划
             </Button>
           )}
-          <Button icon="refresh-cw" aria-label="刷新实际甘特" busy={loading} onClick={() => reload()} />
+          {data && <Button icon="refresh-cw" aria-label="刷新实际甘特" disabled={loading} onClick={() => reload()} />}
           <Button icon="chart-gantt" onClick={openPlan}>
             计划甘特
           </Button>
@@ -1174,24 +1172,18 @@ function Content({ onNavigate, initialContext }) {
           </span>
         </>
       )}
-      {!seed.issue && <Range scope={scope} resources={data ? data.resources : null} onApply={apply} busy={loading} />}
-      {!data && (
-        <WorkbenchControls.EmptyState
-          kind={loading ? 'loading' : error ? 'error' : 'empty'}
-          title={loading ? '正在读取计划与现场记录…' : error ? '现场实际甘特未读取成功' : '暂无现场实际甘特数据'}
-          action={
-            error && !loading ? (
-              <Button icon="refresh-cw" onClick={() => reload()}>
-                刷新
-              </Button>
-            ) : undefined
-          }
-        />
+      {!seed.issue && read.error?.code !== 'no_official_plan' && (
+        <Range scope={scope} resources={data ? data.resources : null} onApply={apply} busy={loading} />
       )}
       {!data && !loading && (
-        <Button icon="chart-gantt" onClick={() => onNavigate('analysis', {})}>
-          选择计划
-        </Button>
+        <div className="wb-empty-action">
+          <Button icon="refresh-cw" aria-label="刷新实际甘特" onClick={() => reload()}>
+            刷新
+          </Button>
+          <Button icon="chart-gantt" className="btn primary" onClick={() => onNavigate('analysis', {})}>
+            选择计划
+          </Button>
+        </div>
       )}
       {data && (
         <>
@@ -1224,11 +1216,11 @@ function Content({ onNavigate, initialContext }) {
               {exported.notice}
             </p>
           )}
-          <div ref={detailLayout} className="wb-gantt-detail-layout" data-details-open={view.details}>
+          <div ref={detailLayout} className="wb-gantt-detail-layout" data-details-open={detailsOpen}>
             <div className="wb-gantt-main-column">
               <section className="gb-workspace fg-workspace" aria-label="现场实际甘特工作区" onKeyDown={zoomKeys}>
                 <Toolbar
-                  {...{ view, model, data, zoom, width, focusTarget, canLocateSelected }}
+                  {...{ view, model, data, zoom, width, focusTarget, canLocateSelected, detailsOpen }}
                   patch={edit}
                   onZoom={zoomTo}
                   onFit={fitView}
@@ -1238,8 +1230,7 @@ function Content({ onNavigate, initialContext }) {
                     if (!exportStale) exported.clear();
                     setExporting(true);
                   }}
-                  exportReady={!!result}
-                  busy={exported.busy}
+                  exportReady={!!result && !exported.busy}
                 />
                 <GanttGraphLayer.Controls
                   graph={data.gantt_graph}
@@ -1362,7 +1353,7 @@ function Content({ onNavigate, initialContext }) {
                 </div>
               </section>
             </div>
-            {view.details && (
+            {detailsOpen && (
               <aside
                 ref={detailsPanel}
                 className="wb-gantt-detail-panel fg-detail-panel"
@@ -1374,80 +1365,66 @@ function Content({ onNavigate, initialContext }) {
                   <Button icon="x" aria-label="收起工序详情" onClick={collapseDetails} />
                 </header>
                 <div ref={detailBody} className="wb-gantt-detail-body" data-wb-scroll-key="actual-gantt-detail">
-                  {selected ? (
-                    <>
-                      <details className="wb-gantt-detail-section" open>
-                        <summary>执行与完工偏差</summary>
-                        <div className="wb-gantt-detail-section-body fg-detail-facts">
-                          {selectedLines}
-                          <label className="fg-report-selector">
-                            逐次报工{' '}
-                            <select
-                              aria-label="选择报工详情"
-                              value={view.report === null ? '' : view.report}
-                              onChange={(e) => patch({ report: e.target.value === '' ? null : e.target.value })}
-                            >
-                              <option value="">整道工序</option>
-                              {reportOptions}
-                            </select>
-                          </label>
-                          <Button
-                            icon="search"
-                            disabled={!result || !report || !report.actual_start}
-                            onClick={() => locate()}
-                          >
-                            定位本次报工
-                          </Button>
-                          {gapReportButtons}
-                          {report && (
-                            <p>
-                              登记：{M.time(report.recorded_at)} · 历史版本 {report.revision_count} 条
-                            </p>
-                          )}
-                          <Button icon="arrow-right" onClick={openField}>
-                            到现场记录核对或补齐
-                          </Button>
-                        </div>
-                      </details>
-                      <details className="wb-gantt-detail-section" open>
-                        <summary>完整工艺路线</summary>
+                  <details className="wb-gantt-detail-section" open>
+                    <summary>执行与完工偏差</summary>
+                    <div className="wb-gantt-detail-section-body fg-detail-facts">
+                      {selectedLines}
+                      <label className="fg-report-selector">
+                        逐次报工{' '}
+                        <select
+                          aria-label="选择报工详情"
+                          value={view.report === null ? '' : view.report}
+                          onChange={(e) => patch({ report: e.target.value === '' ? null : e.target.value })}
+                        >
+                          <option value="">整道工序</option>
+                          {reportOptions}
+                        </select>
+                      </label>
+                      {report && (
+                        <p>
+                          登记：{M.time(report.recorded_at)} · 历史版本 {report.revision_count} 条
+                        </p>
+                      )}
+                      <div className="fg-report-actions">
+                        <Button icon="locate" disabled={!result || !report?.actual_start} onClick={() => locate()}>
+                          定位本次报工
+                        </Button>
+                        {gapReportButtons}
+                        <Button icon="arrow-right" onClick={openField}>
+                          到现场记录核对或补齐
+                        </Button>
+                      </div>
+                    </div>
+                  </details>
+                  <GanttRouteList
+                    index={graph}
+                    targetRef={selected.task.task_ref}
+                    loadedRefs={model.taskIndex}
+                    disabled={!result}
+                    onSelect={locate}
+                    collapsible
+                  />
+                  {data.gantt_graph.state === 'available' && data.gantt_graph.critical_task_refs.length > 0 && (
+                    <details
+                      className="wb-gantt-detail-section"
+                      open={chainOpen}
+                      onToggle={(e) => setChainOpen(e.currentTarget.open)}
+                    >
+                      <summary>计划关键链</summary>
+                      {chainOpen && (
                         <div className="wb-gantt-detail-section-body">
-                          <GanttRouteList
+                          <Chain
                             index={graph}
-                            targetRef={selected.task.task_ref}
-                            loadedRefs={model.taskIndex}
+                            model={model}
+                            selected={view.selected}
+                            report={view.report}
+                            criticalVisible={geometry.criticalVisible}
                             disabled={!result}
-                            onSelect={(ref) => {
-                              locate(ref);
-                            }}
+                            onLocate={(ref, segIndex) => locate(ref, segIndex, { critical: true })}
                           />
                         </div>
-                      </details>
-                      {data.gantt_graph.state === 'available' && data.gantt_graph.critical_task_refs.length > 0 && (
-                        <details
-                          className="wb-gantt-detail-section"
-                          open={chainOpen}
-                          onToggle={(e) => setChainOpen(e.currentTarget.open)}
-                        >
-                          <summary>计划关键链</summary>
-                          {chainOpen && (
-                            <div className="wb-gantt-detail-section-body">
-                              <Chain
-                                index={graph}
-                                model={model}
-                                selected={view.selected}
-                                report={view.report}
-                                criticalVisible={geometry.criticalVisible}
-                                disabled={!result}
-                                onLocate={(ref, segIndex) => locate(ref, segIndex, { critical: true })}
-                              />
-                            </div>
-                          )}
-                        </details>
                       )}
-                    </>
-                  ) : (
-                    <p className="fg-muted">点击工序查看详情与完整工艺路线。</p>
+                    </details>
                   )}
                 </div>
               </aside>
@@ -1480,7 +1457,7 @@ function Content({ onNavigate, initialContext }) {
       {exporting && result && (
         <Modal
           title="导出现场实际甘特"
-          icon="download"
+          icon="file-output"
           onClose={closeExport}
           footer={
             <>

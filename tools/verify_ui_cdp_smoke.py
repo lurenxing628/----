@@ -866,11 +866,6 @@ _BOOT_PROBE_JS = """(() => {
 })()"""
 
 
-def _is_pager_busy_node(descriptor: str) -> bool:
-    parts = descriptor.split(".")
-    return len(parts) >= 2 and parts[0] == "nav" and "wb-pager" in parts[1:]
-
-
 def _check_populated_business_hits(view: str, hits: Mapping[str, int], failures: List[str]) -> None:
     if view in ("analysis", "delay"):
         if hits["planProjectionButtons"] <= 0:
@@ -968,6 +963,8 @@ def evaluate_page_result(
         if server_errors:
             failures.append(f"server_error_messages: {server_errors}")
 
+        if busy_nodes:
+            failures.append(f"busy_nodes: {busy_nodes}")
         if stage == STAGE_EMPTY and target.view in _ANALYTICS_EMPTY_VIEWS:
             if len(tracker.http_errors) != 1:
                 failures.append(f"expected_single_409_analytics: got={len(tracker.http_errors)}")
@@ -979,8 +976,6 @@ def evaluate_page_result(
                     failures.append(f"unexpected_analytics_error_code: {err.error_code!r}")
             if len(wb_errors) != 1 or "plan_unavailable" not in wb_errors[0]["codes"]:
                 failures.append(f"expected_plan_unavailable_wb_error: got={wb_errors}")
-            if len(busy_nodes) != 1 or not _is_pager_busy_node(busy_nodes[0]):
-                failures.append(f"expected_single_pager_busy: got={busy_nodes}")
         elif stage == STAGE_EMPTY and target.view == "fieldgantt":
             if tracker.http_errors:
                 failures.append(f"http_errors: {[f'{e.method} {e.status} {e.url}' for e in tracker.http_errors]}")
@@ -992,8 +987,6 @@ def evaluate_page_result(
                 failures.append("unexpected_actual_gantt_request_on_empty_db")
             if len(wb_errors) != 1 or _FIELDGANTT_MISSING_PLAN_TEXT not in wb_errors[0]["text"]:
                 failures.append(f"expected_missing_plan_wb_error: got={wb_errors}")
-            if busy_nodes:
-                failures.append(f"busy_nodes: {busy_nodes}")
             if data_hits["choosePlanButtons"] <= 0:
                 failures.append("missing_choose_plan_button")
         else:
@@ -1001,8 +994,6 @@ def evaluate_page_result(
                 failures.append(f"http_errors: {[f'{e.method} {e.status} {e.url}' for e in tracker.http_errors]}")
             if wb_errors:
                 failures.append(f"wb_errors: {wb_errors}")
-            if busy_nodes:
-                failures.append(f"busy_nodes: {busy_nodes}")
             if stage == STAGE_POPULATED:
                 _check_populated_business_hits(target.view, data_hits, failures)
 

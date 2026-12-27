@@ -72,7 +72,9 @@ function WorkspaceSession({
   const [detailsOpen, setDetailsOpen] = React.useState(
     initialContext.selected_task_ref !== undefined || initialContext.selected_batch_ref !== undefined,
   );
-  const [detailRevealOnMount, setDetailRevealOnMount] = React.useState(() => !pageLocate.locateBoard);
+  const [detailRevealOnMount, setDetailRevealOnMount] = React.useState(
+    () => view === 'gantt' && !pageLocate.locateBoard,
+  );
   const detailsToggle = React.useRef(null);
   // 甘特与表格两种视图共用 .plan-main 两栏布局：并排预算由容器实测（data-detail-stacked），详情自动滚入读同一份结果。
   const planMain = React.useRef(null),
@@ -178,6 +180,8 @@ function WorkspaceSession({
     [displayData],
   );
   const chosen = selected && selected.result === displayResult ? selected : null;
+  const canInspect = view === 'gantt' || !!chosen;
+  const showDetails = canInspect && detailsOpen;
   // 首屏对照不带明细：原安排一侧的焦点、或不在读取范围内的当前安排焦点（可能是移出读取范围的那道当前安排），要用完整对照明细恢复。
   const focusNeedsBaseline = Boolean(
     data &&
@@ -195,7 +199,7 @@ function WorkspaceSession({
       data.projections.baseline.state === 'available' &&
       data.projections.baseline.items_complete === false &&
       data.projections.baseline.item_count > 0 &&
-      (requested || (chosen && (view !== 'gantt' || detailsOpen)) || focusNeedsBaseline),
+      (requested || (chosen && detailsOpen) || focusNeedsBaseline),
     load: (signal) =>
       APSPlanAPI.baseline(data.plan.plan_ref, snapshotScope(), signal).then((response) => response.data.items),
   });
@@ -203,7 +207,7 @@ function WorkspaceSession({
     when: () =>
       data.gantt_graph.state === 'available' &&
       data.gantt_graph.nodes_complete === false &&
-      (view === 'gantt' || (chosen && !chosen.before) || relatedTarget),
+      (view === 'gantt' || (detailsOpen && chosen && !chosen.before) || relatedTarget),
     load: (signal) =>
       APSPlanAPI.ganttGraph(data.plan.plan_ref, snapshotScope(), signal).then((response) =>
         GanttGraph.create(response.data.gantt_graph),
@@ -378,10 +382,7 @@ function WorkspaceSession({
     setRelatedTarget(null);
     if (pageLocate.locateBoard) pageLocate.consumeLocateBoard();
     setSelected(task ? { task, before, result: displayResult, segIndex, ...(locate ? { locate: true } : {}) } : null);
-    if (task && openDetails) {
-      setDetailRevealOnMount(true);
-      setDetailsOpen(true);
-    }
+    if (task && openDetails) openInspector();
   }
   // 选中一个批次：风险表点击与页面恢复的批次焦点都按永久 batch_ref 在这份结果的交付风险里精确找批次，选中它的首道已排工序。
   // 没有已排工序（整批待料）或找不到批次时清掉原来的选中，详情、调整动作与页面记下的工序随之撤下，并写明原因；
@@ -407,6 +408,7 @@ function WorkspaceSession({
     initialFocus.current = null;
     setRelatedTarget(null);
     setSelected({ task: fact.task, before: false, result: displayResult, segIndex: null, ...locate });
+    if (updateQuery && view !== 'gantt') openInspector();
     setRangeError(null);
   }
   // 负荷或班表行跳到甘特：负荷投影与班表投影的资源集合一致，统一从已准备的资源占用里取该资源在读取范围内的第一道安排
@@ -493,10 +495,13 @@ function WorkspaceSession({
     const next = { ...ctx, return_to: { view, context: drillReturnContext } };
     onNavigate(target.view, next, target.locate_board ? { locateBoard: true } : undefined);
   }
+  function openInspector() {
+    setDetailRevealOnMount(true);
+    setDetailsOpen(true);
+  }
   function collapseDetails() {
     setDetailsOpen(false);
-    const button = detailsToggle.current && detailsToggle.current.querySelector('button');
-    if (button) button.focus();
+    detailsToggle.current.focus();
   }
   function toggleRange() {
     if (!rangeOpen && data)
@@ -585,6 +590,39 @@ function WorkspaceSession({
         }
       : null,
   );
+  const inspectorToggle = canInspect && (
+    <Button
+      ref={detailsToggle}
+      icon={showDetails ? 'panel-right-close' : 'panel-right-open'}
+      aria-expanded={showDetails}
+      aria-controls={showDetails ? 'plan-task-detail' : undefined}
+      onClick={showDetails ? collapseDetails : openInspector}
+    >
+      详情
+    </Button>
+  );
+  const inspector = showDetails && (
+    <TaskDetail
+      data={effectiveData}
+      prepared={effectivePrepared}
+      graph={effectiveGraph}
+      selected={chosen}
+      onSelect={selectTask}
+      onRelated={selectRelated}
+      onCollapse={collapseDetails}
+      compact={view === 'gantt'}
+      revealOnMount={detailRevealOnMount}
+      isStacked={isDetailStacked}
+      renderTrial={trial}
+      onField={openField}
+      onDiagnosisTarget={live ? navigateDiagnosisTarget : null}
+      scope={scope}
+      query={query}
+      disabled={!ready || read.loading || !!read.error}
+      baselineSlice={baselineSlice}
+      graphSlice={graphSlice}
+    />
+  );
   return (
     <div className="plana plan-workspace" data-plan-workspace>
       <section className="plan-scope wb-surface" aria-label="计划与范围">
@@ -620,8 +658,8 @@ function WorkspaceSession({
                 icon="refresh-cw"
                 className="btn plan-icon"
                 aria-label="刷新所选计划"
-                disabled={!planRef && !followLatest}
-                busy={read.loading || (!planRef && catalog.read.loading)}
+                disabled={!planRef && (!followLatest || catalog.read.loading)}
+                busy={read.loading}
                 onClick={refresh}
               />
               {read.loading && (
@@ -768,7 +806,7 @@ function WorkspaceSession({
           <GanttPresentationUI.ExpandableFrame
             frameRef={planMain}
             className="plan-main wb-gantt-detail-layout"
-            data-details-open={detailsOpen || undefined}
+            data-details-open={showDetails || undefined}
             render={({ expanded, toggle }) => (
               <>
                 <div className="wb-gantt-main-column">
@@ -798,53 +836,21 @@ function WorkspaceSession({
                     onConsumeCrossPageLocate={pageLocate.consumeLocateBoard}
                     expanded={expanded}
                     onToggleExpanded={toggle}
-                    toolbarActions={
-                      <span ref={detailsToggle}>
-                        <Button
-                          icon={detailsOpen ? 'panel-right-close' : 'panel-right-open'}
-                          aria-expanded={detailsOpen}
-                          aria-controls="plan-gantt-detail"
-                          onClick={() => {
-                            if (!detailsOpen) setDetailRevealOnMount(true);
-                            setDetailsOpen(!detailsOpen);
-                          }}
-                        >
-                          {detailsOpen ? '收起详情' : '详情'}
-                        </Button>
-                      </span>
-                    }
+                    toolbarActions={inspectorToggle}
                   />
                 </div>
-                {detailsOpen && (
-                  <TaskDetail
-                    data={effectiveData}
-                    prepared={effectivePrepared}
-                    graph={effectiveGraph}
-                    selected={chosen}
-                    onSelect={selectTask}
-                    onRelated={selectRelated}
-                    onCollapse={collapseDetails}
-                    revealOnMount={detailRevealOnMount}
-                    isStacked={isDetailStacked}
-                    renderTrial={trial}
-                    onField={openField}
-                    onDiagnosisTarget={live ? navigateDiagnosisTarget : null}
-                    scope={scope}
-                    query={query}
-                    disabled={!ready || read.loading || !!read.error}
-                    baselineSlice={baselineSlice}
-                    graphSlice={graphSlice}
-                  />
-                )}
+                {inspector}
               </>
             )}
           />
         ) : (
-          <div ref={planMain} className="plan-main" data-details-open={!!chosen || undefined}>
+          <div ref={planMain} className="plan-main" data-details-open={showDetails || undefined}>
             <div>
               <ProjectionTables
                 prepared={effectivePrepared}
                 data={effectiveData}
+                selectedBatch={chosen && chosen.task.batch_id}
+                inspectorToggle={inspectorToggle}
                 tab={projectionTab}
                 onTab={(tab) => {
                   userEdit();
@@ -869,26 +875,7 @@ function WorkspaceSession({
               />
               {view === 'delay' && <Conflicts prepared={effectivePrepared} data={effectiveData} />}
             </div>
-            {!!chosen && (
-              <TaskDetail
-                data={effectiveData}
-                prepared={effectivePrepared}
-                graph={effectiveGraph}
-                selected={chosen}
-                onSelect={selectTask}
-                onRelated={selectRelated}
-                revealOnMount={detailRevealOnMount}
-                isStacked={isDetailStacked}
-                renderTrial={trial}
-                onField={openField}
-                onDiagnosisTarget={live ? navigateDiagnosisTarget : null}
-                scope={scope}
-                query={query}
-                disabled={!ready || read.loading || !!read.error}
-                baselineSlice={baselineSlice}
-                graphSlice={graphSlice}
-              />
-            )}
+            {inspector}
           </div>
         ))}
     </div>

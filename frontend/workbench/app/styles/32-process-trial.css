@@ -465,9 +465,6 @@
   flex-wrap: wrap;
   height: auto;
 }
-.process-workspace .subtabs > span {
-  display: contents;
-}
 .process-workspace .lnk {
   border: 0;
   background: transparent;
@@ -553,9 +550,6 @@
   align-items: center;
   gap: var(--space-2);
 }
-.tt-tools input[type="search"] {
-  width: 186px;
-}
 .tt-muted {
   font-size: var(--font-size-1);
   color: var(--ui-info-muted);
@@ -569,8 +563,6 @@
   padding: 9px var(--space-3);
   margin: var(--space-2) 0;
   overflow-wrap: anywhere;
-}
-.tt-notice {
   background: var(--ui-info-bg);
   color: var(--ui-info-text);
   border-left: 3px solid var(--ui-info-border);
@@ -583,7 +575,7 @@
 }
 .tt-tabs {
   display: flex;
-  gap: 15px;
+  gap: 0 var(--space-4);
   border-bottom: 1px solid var(--ui-border);
   max-width: 100%;
   flex-wrap: wrap;
@@ -593,13 +585,14 @@
   border-bottom: 2px solid transparent;
   background: transparent;
   color: var(--ui-info-muted);
-  padding: 7px 0;
+  min-height: var(--wb-control-height);
+  padding: var(--space-1) 0;
   font: inherit;
   white-space: nowrap;
 }
 .tt-tabs button[aria-selected="true"] {
-  border-bottom-color: var(--ui-primary);
-  color: var(--ui-info-text);
+  border-bottom-color: var(--wb-tab-selected);
+  color: var(--wb-tab-selected);
   font-weight: 600;
 }
 .tt-directory,
@@ -667,6 +660,14 @@ body.aps-workbench .tt-gantt > .wb-pager {
   padding: var(--space-4) 20px;
   overflow: auto;
   max-height: calc(100vh - 220px);
+}
+.tt-download {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 124px;
+  gap: var(--space-4);
+  align-items: center;
+  border-top: 1px solid var(--ui-border);
+  padding-block: var(--space-3);
 }
 .tt-naming {
   display: flex;
@@ -837,6 +838,10 @@ body.aps-workbench .tt-editor input:not([type="checkbox"]) {
 .tt-results > [role="tabpanel"] {
   padding-top: var(--space-1);
 }
+body.aps-workbench .tt-results button.link.wb-code-btn {
+  padding-inline: 0;
+  border-inline: 0;
+}
 .tt-subtable {
   min-width: 370px;
   margin-top: var(--space-2);
@@ -854,12 +859,19 @@ body.aps-workbench .tt-editor input:not([type="checkbox"]) {
 }
 .tt-footer {
   display: flex;
-  justify-content: space-between;
   align-items: center;
   gap: var(--space-3);
   flex-wrap: wrap;
   padding: var(--space-3);
   margin-top: var(--space-3);
+}
+.tt-footer > .tt-tools {
+  flex: 1 0 auto;
+  max-width: 100%;
+  justify-content: flex-end;
+}
+.tt-footer > .tt-tools > .danger {
+  margin-right: auto;
 }
 .tt-footer-status {
   display: flex;
@@ -1079,10 +1091,6 @@ body.aps-workbench .tt-editor input:not([type="checkbox"]) {
   margin: 0;
   overflow-wrap: anywhere;
 }
-.trial-workspace .tt-tabs {
-  flex-wrap: wrap;
-  row-gap: 0;
-}
 .tt-severity-warning,
 .tt-severity-blocker {
   display: inline-flex;
@@ -1179,7 +1187,7 @@ body.aps-workbench .tt-editor input:not([type="checkbox"]) {
 .trial-workspace > header.tt-tools {
   padding-bottom: var(--space-2);
 }
-.trial-workspace > header.tt-tools > .wb-button-host:has(.wb-primary) {
+.trial-workspace > header.tt-tools > .tt-create {
   margin-left: auto;
 }
 .trial-workspace > .tt-directory,

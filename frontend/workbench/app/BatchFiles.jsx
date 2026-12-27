@@ -320,6 +320,7 @@ function BatchFiles({ mode: operation, scope, selected, ticket, command, onClose
                   <Button
                     icon={hasRecheck ? 'refresh-cw' : undefined}
                     transfer={hasRecheck ? undefined : 'import'}
+                    busy={previewSession.loading}
                     disabled={editLocked || !file}
                     onClick={() => work('preview')}
                   >
@@ -336,6 +337,7 @@ function BatchFiles({ mode: operation, scope, selected, ticket, command, onClose
                         <Button
                           transfer="import"
                           className={'btn ' + (replacing ? 'danger' : 'primary')}
+                          busy={command.busy}
                           disabled={importBlocked}
                           reason={importReason}
                           onClick={confirmImport}
@@ -350,6 +352,8 @@ function BatchFiles({ mode: operation, scope, selected, ticket, command, onClose
             ) : (
               <Button
                 transfer="export"
+                className="btn primary"
+                busy={exporter.busy}
                 disabled={locked || (selection === 'selected' && !selected.length)}
                 onClick={() => work('export')}
               >

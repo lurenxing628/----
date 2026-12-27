@@ -1,4 +1,4 @@
-import { Button, Icon } from './ResourceControls.jsx';
+import { Button } from './ResourceControls.jsx';
 import ResourceTableFilter from './ResourceTableFilter.jsx';
 import M from './ResourceTableFilterModel.js';
 import React from './shared/runtime/react.js';
@@ -165,47 +165,22 @@ function ResourceTableHeader({
   }, [identity, disabled]);
   const current = opened && opened.identity === identity && !disabled;
   return (
-    <span
-      ref={holder}
-      className="wb-resource-th"
-      data-column-key={column.key}
-      data-sort-direction={sorted ? direction : undefined}
-      style={{
-        display: 'flex',
-        alignItems: 'center',
-        gap: 3,
-        minWidth: 0,
-        width: '100%',
-        position: 'relative',
-        paddingRight: 5,
-        boxSizing: 'border-box',
-      }}
-    >
-      <span className="wb-th-sort-shell">
-        <Button
-          className="wb-th-sort"
-          disabled={disabled}
-          title={sortTitle + '：' + (next === 'asc' ? '升序' : next === 'desc' ? '降序' : '恢复默认顺序')}
-          aria-label={sortTitle + '排序'}
-          style={{ justifyContent: column.numeric ? 'flex-end' : 'flex-start' }}
-          onClick={(event) => {
-            event.stopPropagation();
-            onSort(column.key, next);
-          }}
-        >
-          <span className="wb-th-title">{column.title}</span>
-          {sorted && (
-            <span className="wb-th-sort-glyph" aria-hidden="true">
-              <span style={direction === 'asc' ? { transform: 'rotate(180deg)' } : undefined}>
-                <Icon name="chevron-down" />
-              </span>
-            </span>
-          )}
-        </Button>
-      </span>
+    <span ref={holder} className="wb-resource-th" data-numeric={column.numeric || undefined}>
+      <Button
+        className="wb-th-sort"
+        disabled={disabled}
+        title={sortTitle + '：' + (next === 'asc' ? '升序' : next === 'desc' ? '降序' : '恢复默认顺序')}
+        aria-label={sortTitle + '排序'}
+        onClick={(event) => {
+          event.stopPropagation();
+          onSort(column.key, next);
+        }}
+      >
+        <span className="wb-th-title">{column.title}</span>
+      </Button>
       <Button
         className="wb-th-filter"
-        icon="search"
+        icon="filter"
         disabled={disabled}
         aria-label={'筛选' + column.title}
         aria-haspopup="dialog"

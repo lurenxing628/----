@@ -2,7 +2,7 @@ import React from './shared/runtime/react.js';
 import C from './resource-contract.js';
 import { useQuery } from './shared/session/query.js';
 import APSResourceAPI from './resource-api.js';
-import { Button, Icon, Issues, Status, EmptyState, Pager } from './ResourceControls.jsx';
+import { Button, Icon, Search, Issues, Status, EmptyState, Pager } from './ResourceControls.jsx';
 
 const names = { machines: '关联设备', operators: '关联人员', suppliers: '关联供应商' };
 function Association({ entity, relation, onOpen }) {
@@ -33,20 +33,14 @@ function Association({ entity, relation, onOpen }) {
           {title}
           {data && <span className="muted"> {data.page.total}</span>}
         </h4>
-        <div className="search">
-          <span className="ic">
-            <Icon name="search" />
-          </span>
-          <input
-            type="search"
-            aria-label={'搜索' + title}
-            value={search}
-            placeholder="编号、名称"
-            onChange={(event) => setSearch(event.target.value)}
-          />
-        </div>
-        <Button icon="search" type="submit" aria-label={'查询' + title} busy={read.loading} />
-        <Button icon="refresh-cw" aria-label={'刷新' + title} busy={read.loading} onClick={refresh} />
+        <Search
+          aria-label={'搜索' + title}
+          value={search}
+          placeholder="编号、名称"
+          onChange={(event) => setSearch(event.target.value)}
+        />
+        <Button icon="search" type="submit" aria-label={'查询' + title} disabled={read.loading} />
+        <Button icon="refresh-cw" aria-label={'刷新' + title} disabled={read.loading} onClick={refresh} />
       </form>
       {read.loading && <EmptyState kind="loading" title={'正在读取' + title + '…'} />}
       {read.error && (

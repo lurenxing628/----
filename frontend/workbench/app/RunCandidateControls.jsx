@@ -19,6 +19,54 @@ import {
 function ErrorBox({ error }) {
   return <WorkbenchError error={error} fallback="候选方案读取失败，请刷新后重试。" />;
 }
+
+function DetailTabs({ label, choices, active, prefix, panel, onChange }) {
+  function move(event, index) {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    const count = choices.length;
+    let next;
+    switch (event.key) {
+      case 'Home':
+        next = 0;
+        break;
+      case 'End':
+        next = count - 1;
+        break;
+      case 'ArrowLeft':
+        next = (index + count - 1) % count;
+        break;
+      case 'ArrowRight':
+        next = (index + 1) % count;
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+    const key = choices[next][0];
+    event.currentTarget.ownerDocument.getElementById(prefix + key).focus();
+    onChange(key);
+  }
+  return (
+    <div className="rc-tabs" role="tablist" aria-label={label}>
+      {choices.map(([key, title, icon], index) => (
+        <Button
+          key={key}
+          id={prefix + key}
+          icon={icon}
+          role="tab"
+          aria-controls={panel}
+          aria-selected={active === key}
+          tabIndex={active === key ? 0 : -1}
+          data-wb-print-value={active === key ? '' : undefined}
+          onClick={() => onChange(key)}
+          onKeyDown={(event) => move(event, index)}
+        >
+          {title}
+        </Button>
+      ))}
+    </div>
+  );
+}
 // 只在候选目录的交付三项（超期数、拖期小时、完工跨度）上使用；这三项按 {value, reason} 校验，没有 not_applicable 状态。
 function Metric({ metric }) {
   return metric.value === null ? (
@@ -196,7 +244,7 @@ function Catalog({ result, selectedRef, busy, query, onQuery, onSelect }) {
                       ))}
                       <td className="wb-col-actions">
                         <Button
-                          icon="search"
+                          icon="chevron-right"
                           className="mini"
                           aria-label={'查看候选 ' + c.label}
                           disabled={busy}
@@ -498,9 +546,7 @@ function Detail({
       <header className={compact ? 'wb-gantt-detail-header' : 'rc-heading'}>
         <h3>{baseRow ? '原安排详情（只读）' : '工序详情'}</h3>
         {compact ? (
-          <Button icon="panel-right-close" onClick={onCollapse}>
-            收起详情
-          </Button>
+          <Button icon="x" aria-label="收起工序详情" onClick={onCollapse} />
         ) : (
           (task || baseRow) && <Button icon="x" aria-label="关闭工序详情" onClick={onClose} />
         )}
@@ -681,7 +727,7 @@ function Delivery({ data, onLast, busy, onDiagnosisTarget }) {
                         <Button
                           key={task.row_ref}
                           data-wb-print-value
-                          icon="search"
+                          icon="locate"
                           className="mini"
                           disabled={busy}
                           onClick={() => onLast(task)}
@@ -741,6 +787,7 @@ function Delivery({ data, onLast, busy, onDiagnosisTarget }) {
 }
 const RunCandidateControls = {
   ErrorBox,
+  DetailTabs,
   Metric,
   ScoringScope,
   GenerationMetadata,

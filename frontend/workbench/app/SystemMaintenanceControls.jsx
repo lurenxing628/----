@@ -1,29 +1,9 @@
-import { Button as BaseButton, CommandAction, Modal, useFormErrorReveal } from './ResourceControls.jsx';
+import { Button, CommandAction, Modal, useFormErrorReveal } from './ResourceControls.jsx';
 import A from './SystemMaintenanceAPI.js';
 import React from './shared/runtime/react.js';
-import { SMIcon } from './shared/ui/icons.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import { WorkbenchError, WorkbenchReference } from './WorkbenchReferences.jsx';
 
-function Button({ children, icon, className = 'btn', ...props }) {
-  const label = typeof children === 'string' ? children : props['aria-label'];
-  return (
-    <BaseButton
-      {...props}
-      icon={icon === 'rotate-ccw' ? undefined : icon}
-      title={props.reason || props.title || label}
-      aria-label={props['aria-label'] || (props.reason && label ? label + '：' + props.reason : undefined)}
-      reasonDisplay={props.reasonDisplay}
-      className={className + ' sm-button' + (children ? '' : ' sm-icon-button')}
-    >
-      {icon === 'rotate-ccw' && <SMIcon name="rotate-ccw" />}
-      {children}
-    </BaseButton>
-  );
-}
-const ErrorBox = React.forwardRef(function ErrorBox({ error, fallback }, ref) {
-  return error ? <WorkbenchError ref={ref} error={error} fallback={fallback} /> : null;
-});
 function Confirm({ action, row, reason, onClose, onConfirm }) {
   const [checked, setChecked] = React.useState(false),
     [typed, setTyped] = React.useState(''),
@@ -135,7 +115,7 @@ function Outcome({ command, showConfigReplay }) {
           )}
         </div>
       </div>
-      <ErrorBox ref={errorRef} error={error} />
+      <WorkbenchError ref={errorRef} error={error} />
       {showConfigReplay && command.configUnconfirmed && !command.maintenanceRequired && (
         <div className="sm-actions">
           <CommandAction
@@ -158,7 +138,10 @@ function Outcome({ command, showConfigReplay }) {
           {unconfirmedFile.note && <p className="sm-meta">备份备注：{unconfirmedFile.note}</p>}
           {command.unconfirmedVerifying && <p role="status">正在按维护编号查询本次结果…</p>}
           {command.unconfirmedReleasing && <p role="status">正在刷新维护状态与备份清单…</p>}
-          <ErrorBox ref={verifyErrorRef} error={command.unconfirmedVerifyError || command.unconfirmedReleaseError} />
+          <WorkbenchError
+            ref={verifyErrorRef}
+            error={command.unconfirmedVerifyError || command.unconfirmedReleaseError}
+          />
           {!command.unconfirmedVerifying &&
             !command.unconfirmedVerifyError &&
             (verifiedOp ? (
@@ -290,7 +273,4 @@ function Preferences({ theme, onSetTheme, pageSize, onPageSize }) {
     </section>
   );
 }
-const SystemMaintenanceControls = { Button, CommandAction, ErrorBox, Confirm, Outcome, Preferences };
-
-export { SystemMaintenanceControls, Button, CommandAction, ErrorBox, Confirm, Outcome, Preferences };
-export default SystemMaintenanceControls;
+export { Confirm, Outcome, Preferences };

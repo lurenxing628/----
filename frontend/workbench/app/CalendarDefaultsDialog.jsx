@@ -118,6 +118,8 @@ function CalendarDefaultsDialog({ command, onClose, settlement }) {
                 type="submit"
                 form={formId}
                 className="btn primary"
+                icon="save"
+                busy={command.busy}
                 disabled={disabled || !!review}
                 reason={reason}
               >

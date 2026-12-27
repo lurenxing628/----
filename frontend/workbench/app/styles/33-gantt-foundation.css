@@ -3,6 +3,7 @@
 .rc-gantt .rc-scroll,
 .trial-workspace .tt-board,
 .dashboard-live .dy-timeline-board {
+  --wb-gantt-board-max-height: max(55vh, 100vh - 440px);
   --wb-z-gantt-track: 0;
   --wb-z-gantt-mark: 3;
   --wb-z-gantt-chain: 2;
@@ -28,10 +29,19 @@
 .wb-point::after {
   content: "";
   position: absolute;
-  width: 9.9px;
-  height: 9.9px;
   left: 7.05px;
   top: 7.05px;
+}
+body.aps-workbench .wb-gantt-point-swatch {
+  display: inline-block;
+  flex: none;
+  margin-inline: 2px;
+  border-radius: 0;
+}
+.wb-point::after,
+body.aps-workbench .wb-gantt-point-swatch {
+  width: 9.9px;
+  height: 9.9px;
   transform: rotate(45deg);
   background: var(--wb-gantt-primary-fill);
   border: 1px solid var(--wb-gantt-primary-edge);
@@ -83,13 +93,11 @@
 }
 .wb-gantt-route-caption {
   order: 1;
-  flex: 0 0 100%;
+  flex: 1 1 240px;
   min-width: 0;
-  height: 22px;
-  line-height: 22px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  line-height: 18px;
+  text-align: right;
+  overflow-wrap: anywhere;
 }
 .wb-gantt-chain-swatch,
 .wb-gantt-route-swatch {
@@ -193,9 +201,6 @@
   padding-left: 7px;
   min-width: 0;
 }
-body.aps-workbench .gantt-route-node > .wb-button-host {
-  display: block;
-}
 .gantt-route-select[aria-current="step"] {
   --ui-card-bg: var(--ui-choice-bg);
   --ui-border: var(--ui-choice-border);
@@ -249,6 +254,11 @@ body.aps-workbench .gantt-route-predecessor {
     width: calc(100% - 156px) !important;
   }
 }
+body.aps-workbench :is(.plan-workspace, .rc-gantt) .plan-search {
+  flex: 1 1 200px;
+  min-width: 200px;
+  max-width: 280px;
+}
 :is(.plan-workspace, .rc-gantt) .plan-segment {
   display: inline-flex;
   flex-wrap: wrap;
@@ -272,9 +282,6 @@ body.aps-workbench .gantt-route-predecessor {
   background: var(--wb-gantt-primary-fill);
   border-color: var(--wb-gantt-primary-edge);
 }
-:is(.plan-workspace, .rc-gantt) .plan-segment > span {
-  display: contents;
-}
 body.aps-workbench .wb-control-popup.wb-gantt-pick {
   width: 320px;
   max-height: 240px;
@@ -284,16 +291,6 @@ body.aps-workbench .wb-gantt-pick .wb-popup-option small {
   color: var(--ui-info-muted);
   font-size: var(--font-size-1);
   font-weight: 400;
-}
-@media (min-width: 1120px) {
-  :is(.fg-live, .plan-workspace) .wb-gantt-graph-tools > .wb-gantt-route-caption {
-    flex: 1 1 320px;
-    justify-content: flex-end;
-    text-align: right;
-    white-space: normal;
-    height: auto;
-    line-height: 18px;
-  }
 }
 .plan-track > .plan-bar,
 .plan-track > .wb-point,
@@ -355,4 +352,18 @@ body.aps-workbench .wb-gantt-pick .wb-popup-option small {
   background: var(--ui-surface-muted);
   color: var(--ui-info-muted);
   font-size: var(--font-size-1);
+}
+.plan-lane-collapsed .plan-resource {
+  display: flex;
+  align-items: center;
+}
+body.aps-workbench button.wb-gantt-group-toggle {
+  padding: 0;
+  gap: var(--space-1);
+  line-height: 18px;
+  outline-offset: -2px;
+}
+body.aps-workbench button.wb-gantt-group-toggle > svg[data-wb-icon] {
+  width: 14px;
+  height: 14px;
 }

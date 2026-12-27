@@ -365,7 +365,6 @@ def test_empty_stage_exact_whitelists_and_drifts():
         dom = _clean_dom(
             target,
             wbErrors=[{"text": "当前没有正式计划，不能生成现场分析。", "codes": ["plan_unavailable", "409"]}],
-            busyNodes=["nav.wb-pager"],
         )
         ok, report = evaluate_page_result(stage=STAGE_EMPTY, target=target, dom=dom, tracker=tracker)
         assert ok is True, report["failures"]
@@ -384,7 +383,7 @@ def test_empty_stage_exact_whitelists_and_drifts():
     )
     assert ok_fg is True, report_fg["failures"]
 
-    # 反例：analytics 错误码漂移或缺失、额外 busy 节点、有计划态仍返 409
+    # 反例：analytics 错误码漂移或缺失、残留忙碌分页、有计划态仍返 409
     for bad_error_code in ("other_conflict", ""):
         bad_code = PageEventTracker(started_at=0.0)
         _http_exchange(bad_code, req_id="a1", path="/api/workbench/v1/analytics", status=409, error_code=bad_error_code)
@@ -392,7 +391,7 @@ def test_empty_stage_exact_whitelists_and_drifts():
             STAGE_EMPTY,
             "reports",
             "unexpected_analytics_error_code",
-            dom_patch={"wbErrors": [{"text": "冲突", "codes": ["plan_unavailable"]}], "busyNodes": ["nav.wb-pager"]},
+            dom_patch={"wbErrors": [{"text": "冲突", "codes": ["plan_unavailable"]}]},
             tracker=bad_code,
         )
 
@@ -403,10 +402,10 @@ def test_empty_stage_exact_whitelists_and_drifts():
     _assert_rejected(
         STAGE_EMPTY,
         "review",
-        "expected_single_pager_busy",
+        "busy_nodes",
         dom_patch={
             "wbErrors": [{"text": "无正式计划", "codes": ["plan_unavailable"]}],
-            "busyNodes": ["nav.wb-pager", "div.wb-skeleton"],
+            "busyNodes": ["nav.wb-pager"],
         },
         tracker=analytics_409,
     )
@@ -414,7 +413,7 @@ def test_empty_stage_exact_whitelists_and_drifts():
         STAGE_POPULATED,
         "reports",
         "http_errors",
-        dom_patch={"wbErrors": [{"text": "无正式计划", "codes": ["plan_unavailable"]}], "busyNodes": ["nav.wb-pager"]},
+        dom_patch={"wbErrors": [{"text": "无正式计划", "codes": ["plan_unavailable"]}]},
         tracker=analytics_409,
     )
 

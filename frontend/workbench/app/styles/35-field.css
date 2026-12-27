@@ -43,17 +43,11 @@
   padding: 14px 18px;
   border-bottom: 1px solid var(--border);
 }
-.field-workspace .field-space {
-  flex: 1;
-}
 .field-workspace label {
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
   min-width: 0;
-}
-.field-filters input[type="search"] {
-  width: 260px;
 }
 .field-filters label {
   font-size: var(--font-size-1);
@@ -68,10 +62,7 @@
 }
 .field-states {
   display: flex;
-  flex-basis: 100%;
   gap: var(--space-2);
-  border-top: 1px solid var(--wb-hairline);
-  padding-top: var(--space-2);
   flex-wrap: wrap;
 }
 .field-states button {
@@ -181,6 +172,12 @@
 .field-error {
   padding: var(--space-3) 18px;
 }
+.field-workspace :is(.field-error, .field-note, .field-closed-out > p):has(> button) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
 .field-editor {
   border-top: 1px solid var(--border);
   background: var(--surface-2);
@@ -233,15 +230,16 @@
   grid-column: 1 / -1;
   margin-top: 0;
 }
+.field-file-export,
 .field-files-summary {
   display: flex;
-  gap: 22px;
+  gap: var(--space-3);
   flex-wrap: wrap;
-  padding: var(--space-4) 0;
+  align-items: center;
+  padding-bottom: var(--space-3);
 }
-.field-workspace button:disabled {
-  cursor: default;
-  color: var(--ui-info-muted);
+.field-file-export {
+  justify-content: space-between;
 }
 .field-history {
   padding: var(--space-3) 18px;
@@ -356,11 +354,8 @@ body.aps-workbench .field-workspace .field-detail .field-table {
 .field-table col.field-report-col-resource {
   width: 12%;
 }
-.field-table col.field-report-col-remark {
-  width: 16%;
-}
 .field-table col.field-report-col-actions {
-  width: 176px;
+  width: 196px;
 }
 .field-workspace .field-detail-title {
   max-width: 100%;
@@ -434,9 +429,8 @@ body.aps-workbench .field-workspace .field-detail .field-table {
 .field-workspace .field-report-actions {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  justify-content: center;
   gap: var(--space-1);
-  max-width: 100%;
 }
 .field-workspace > .modal-bg {
   padding: var(--space-4);
@@ -468,25 +462,16 @@ body.aps-workbench .field-workspace .field-detail .field-table {
 }
 .field-workspace form.field-filters > label:first-child {
   flex: 1 1 236px;
+  max-width: 420px;
 }
 body.aps-workbench .field-workspace form.field-filters input[type="search"] {
   flex: 1;
   width: auto;
   min-width: 110px;
 }
-.field-workspace .field-table small:empty {
-  display: none;
-}
 .field-workspace .field-table small {
   margin-top: 2px;
   line-height: 16px;
-}
-.field-workspace .field-detail-actions {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--space-2);
-  margin-left: auto;
 }
 .field-workspace .field-detail-heading .field-note {
   flex: 1 0 100%;
@@ -501,8 +486,19 @@ body.aps-workbench .field-workspace form.field-filters input[type="search"] {
   padding-block: var(--space-2);
 }
 .field-workspace .field-progress-form {
-  align-items: end;
+  align-items: start;
   border-top: 1px solid var(--ui-border);
+}
+.field-workspace .field-progress-form .wb-field {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: center;
+}
+.field-workspace .field-progress-form .wb-field-error {
+  grid-column: 2;
+}
+body.aps-workbench .field-progress-form button.btn {
+  min-height: var(--wb-control-edit-height);
 }
 @media (min-width: 1090px) and (max-width: 1249px) {
   body.aps-workbench .field-workspace > .field-scroll > .field-table {

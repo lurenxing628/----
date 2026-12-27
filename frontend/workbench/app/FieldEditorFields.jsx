@@ -93,7 +93,7 @@ function FieldEditorFields({
       <div className="field-entry-grid" data-field-columns={external ? 2 : 3}>
         <section>
           <h4>产出数量</h4>
-          <Field label="本次完成数量" path="completed_quantity" error={error}>
+          <Field label="本次完成数量（件）" path="completed_quantity" error={error}>
             <input
               ref={first}
               type="number"
@@ -106,7 +106,6 @@ function FieldEditorFields({
             />
           </Field>
           <div className="field-quantity-tools">
-            <span>件</span>
             <Button disabled={quantityReadonly} onClick={() => change('completed_quantity', '0')}>
               填 0
             </Button>

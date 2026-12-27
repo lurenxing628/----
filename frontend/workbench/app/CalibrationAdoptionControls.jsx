@@ -159,7 +159,7 @@ function Receipt({ value }) {
 // 采用成功并按回执读回、落到页面后窗口已关，操作区留下这条可关闭的成功提示；模板已离开当前筛选（leftScope）时说明详情为何收起。
 function Notice({ value, leftScope, onDismiss }) {
   return (
-    <p className="cad-success" role="status">
+    <p className="cad-confirmation" role="status">
       {doneText(value.data)}
       {leftScope && ' 这道模板工序已不在当前筛选结果里，详情已收起。'}
       <Button icon="x" aria-label="关闭采用提示" onClick={onDismiss} />
@@ -195,15 +195,15 @@ function Dialog({ session: s, detail, loading, stale }) {
               <Button icon="refresh-cw" disabled={s.busy || isLoading} onClick={s.refresh}>
                 刷新所选模板
               </Button>
-              <Button icon="search" busy={s.busy} disabled={blocked} onClick={s.inspect}>
+              <Button icon="search" disabled={s.busy || blocked} onClick={s.inspect}>
                 检查是否可采用
               </Button>
-              <CommandAction pending={s.unconfirmed} busy={s.busy} onReplay={s.replay}>
+              <CommandAction pending={s.unconfirmed} busy={s.submitting} locked={s.busy} onReplay={s.replay}>
                 <Button
                   icon="check"
                   className="btn primary"
-                  busy={s.busy}
-                  disabled={blocked || !preview || !preview.validation.can_adopt}
+                  busy={s.submitting}
+                  disabled={s.busy || blocked || !preview || !preview.validation.can_adopt}
                   onClick={s.submit}
                 >
                   确认采用
@@ -215,6 +215,7 @@ function Dialog({ session: s, detail, loading, stale }) {
       }
     >
       <div ref={bodyRef} className="modal-body cad-body">
+        {!result && s.busy && !s.submitting && <p role="status">正在核对模板定额与完工记录…</p>}
         <ErrorBox ref={feedbackRef} error={s.error} excludePaths={RunAdoptionAPI.INPUT_FIELDS} />
         {stale && !result && <p className="cad-notice">{WorkbenchTerms.outcomes.stale}</p>}
         {!stale && inactive && !result && (
@@ -289,7 +290,4 @@ function Dialog({ session: s, detail, loading, stale }) {
   );
 }
 
-const CalibrationAdoptionControls = { Button, Dialog, Notice };
-
-export { CalibrationAdoptionControls, Button, Dialog, Notice };
-export default CalibrationAdoptionControls;
+export { Dialog, Notice };

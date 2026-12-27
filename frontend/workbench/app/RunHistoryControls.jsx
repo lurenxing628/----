@@ -1,14 +1,11 @@
 import React from './shared/runtime/react.js';
 import A from './RunHistoryAPI.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
-import ResourceControls, { Pager as SharedPager } from './ResourceControls.jsx';
+import { Button, Pager as SharedPager } from './ResourceControls.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import RunGenerationContract from './RunGenerationContract.js';
 import { WorkbenchReference, WorkbenchError } from './WorkbenchReferences.jsx';
 
-function Button(props) {
-  return <ResourceControls.Button {...props} className="btn wb-action" />;
-}
 const timeLabel = (v) => WorkbenchFormat.dateTime(v);
 const number = (v) => WorkbenchFormat.number(v, { digits: 0 });
 function ErrorBox({ error }) {
@@ -111,7 +108,7 @@ function Filters({ value, busy, onApply }) {
           </select>
         </label>
         <div className="rh-tools">
-          <Button type="submit" icon="search" aria-label="查询排产记录" busy={busy}>
+          <Button type="submit" icon="search" aria-label="查询排产记录" disabled={busy}>
             查询
           </Button>
           <Button
@@ -251,7 +248,7 @@ function Table({ runs, busy, onOpen }) {
                 </td>
                 <td className="wb-col-actions">
                   <Button
-                    icon="arrow-right"
+                    icon="chevron-right"
                     aria-label={'查看 ' + timeLabel(run.accepted_at) + ' 提交的排产记录'}
                     disabled={busy}
                     onClick={() => onOpen(run)}

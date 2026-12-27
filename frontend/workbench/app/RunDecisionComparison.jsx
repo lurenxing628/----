@@ -68,14 +68,12 @@ const comparisonTabs = [
   ['resources', '资源占用'],
   ['process', '计算过程'],
   ['preparation', '准备与切换'],
-];
-const secondaryTabs = [
   ['metrics', '全部指标'],
   ['completion', '工序安排'],
 ];
+const comparisonPanels = [...comparisonTabs.map(([key]) => key), 'changeovers'];
 // 后端甘特/明细定位用 batches、operations 命名页签，这里换成本页的交付与差异页签。
 const tabAliases = { batches: 'delivery', operations: 'differences' };
-// 明细面板所属的页签：工种切换在准备与切换页签下，其余面板各有同名页签（全部指标、工序安排是「更多结果」里的同名按钮）。
 const panelTab = (panel) => (panel === 'changeovers' ? 'preparation' : panel);
 function CandidateBasis({ candidate, definitions, onCompletion, onProcess, disabled }) {
   return (
@@ -720,14 +718,12 @@ function Workspace({
   const initialDetails = initialContext.detail_queries === undefined ? {} : initialContext.detail_queries;
   const [tab, updateTab] = React.useState(() => {
     const requested = tabAliases[initialContext.comparison_tab] || initialContext.comparison_tab;
-    return [...comparisonTabs, ...secondaryTabs, ['changeovers']].some((row) => row[0] === requested)
-      ? requested
-      : 'delivery';
+    return comparisonPanels.includes(requested) ? requested : 'delivery';
   });
   const [visitedPanels, setVisitedPanels] = React.useState(() => [tab]);
-  // 页签只由用户切换（页签按钮与方向键、「更多结果」、依据入口）：换了页签就解开回看或钻取进入时锁住的侧栏记忆。
   function chooseTab(value) {
     if (value !== tab) unlockSidebar();
+    if (value === 'metrics') setFullPaused(false);
     updateTab(value);
     setVisitedPanels((current) => (current.includes(value) ? current : [...current, value]));
   }
@@ -1404,9 +1400,9 @@ function Workspace({
     () => ({ entries: activePinEntries, errors: activePinErrors }),
     [activePinEntries, activePinErrors],
   );
-  // 面板身份变了，旧面板整块重建；方案差异在换比较主体的过渡期撤下旧面板，导出入口在过渡期按快照重建；读取失败时比较区随 data 整块卸载，时间窗按钮、候选卡片、比较基准、页签与面板一起摘掉。
-  // 焦点所在的元素若已随旧内容摘掉（摘掉元素不发 focusin，focusOwner 仍指着它），浏览器只会把焦点丢到页面开头：
-  // 比较区还在就交给当前明细页签，比较区卸载了就交给顶栏常驻的刷新按钮；焦点在留下的元素上或工作区外时不动。
+  const loading = lookup.loading || read.loading;
+  const refreshDisabled = (!runRef && !canLookup) || loading || pinBusy;
+  // 切换主体会卸载旧面板，仍在页面上的焦点保持原位。
   React.useLayoutEffect(() => {
     const owner = focusOwner.current;
     if (owner && !owner.isConnected)
@@ -1415,7 +1411,7 @@ function Workspace({
   // 键盘在刷新按钮、候选卡片等读取期间暂置 disabled 的控件上触发读取时，浏览器会把焦点暂落回 body；
   // 读取结束且该控件仍留在工作区并恢复可点时，把焦点归还给它。
   React.useLayoutEffect(() => {
-    if (lookup.loading || read.loading) return;
+    if (loading) return;
     const owner = focusOwner.current;
     if (
       owner &&
@@ -1425,7 +1421,7 @@ function Workspace({
     ) {
       owner.focus({ preventScroll: true });
     }
-  }, [lookup.loading, read.loading]);
+  }, [loading]);
   return (
     <div className="plana run-candidate-workspace rd-workspace" ref={workspaceRef} data-run-decision-workspace>
       <div className="rc-heading rd-heading scheduling-page-tools">
@@ -1438,10 +1434,9 @@ function Workspace({
         </div>
         <div className="rc-tools rd-header-tools">
           {navigation}
-          <div className="rc-tools rd-return-tools">
+          <div className="rc-nav">
             <Button
               icon="chevron-left"
-              className="btn link"
               disabled={pinLocked}
               onClick={() => onNavigate(runHistoryReturn.view, runHistoryReturn.context, runHistoryReturn.options)}
             >
@@ -1450,7 +1445,6 @@ function Workspace({
             {comparison && (
               <Button
                 icon="chevron-left"
-                className="btn link"
                 disabled={pinLocked}
                 onClick={() => onNavigate(comparison.view, comparison.context)}
               >
@@ -1458,7 +1452,7 @@ function Workspace({
               </Button>
             )}
           </div>
-          <div className="rc-tools rd-scope-tools">
+          <div className="rc-actions">
             {data && (
               <Export
                 key={read.result ? read.result.meta.snapshot_ref : 'unavailable'}
@@ -1472,15 +1466,14 @@ function Workspace({
               icon="refresh-cw"
               id="rd-refresh"
               aria-label="刷新方案对比"
-              disabled={(!runRef && !canLookup) || pinLocked}
-              busy={lookup.loading || read.loading}
+              disabled={refreshDisabled || pinKey.unconfirmed}
               onClick={reload}
             />
           </div>
         </div>
       </div>
       <C.ErrorBox error={lookup.error || read.error} />
-      {(read.loading || lookup.loading) && (
+      {loading && (
         <p className="rc-muted" role="status">
           正在读取本次全部候选及推荐依据。
         </p>
@@ -1511,8 +1504,7 @@ function Workspace({
                   icon="refresh-cw"
                   className="btn primary"
                   data-decision-pin-refresh
-                  disabled={(!runRef && !canLookup) || pinBusy}
-                  busy={lookup.loading || read.loading}
+                  disabled={refreshDisabled}
                   onClick={reload}
                 >
                   刷新核对最新结果
@@ -1733,67 +1725,14 @@ function Workspace({
       {data && (
         <>
           <section className="rd-candidate-section" aria-label="方案对比结果">
-            <div className="rc-heading rd-result-nav">
-              <div
-                className="rc-tabs rd-result-tabs"
-                role="tablist"
-                aria-label="方案对比明细"
-                onKeyDown={(event) => {
-                  const index = Math.max(
-                      0,
-                      comparisonTabs.findIndex((row) => row[0] === primaryTab),
-                    ),
-                    next =
-                      event.key === 'ArrowRight'
-                        ? (index + 1) % comparisonTabs.length
-                        : event.key === 'ArrowLeft'
-                          ? (index + comparisonTabs.length - 1) % comparisonTabs.length
-                          : event.key === 'Home'
-                            ? 0
-                            : event.key === 'End'
-                              ? comparisonTabs.length - 1
-                              : null;
-                  if (next !== null) {
-                    event.preventDefault();
-                    chooseTab(comparisonTabs[next][0]);
-                    event.currentTarget.querySelector('#rd-tab-' + comparisonTabs[next][0]).focus();
-                  }
-                }}
-              >
-                {comparisonTabs.map(([value, label]) => (
-                  <Button
-                    key={value}
-                    role="tab"
-                    id={'rd-tab-' + value}
-                    aria-selected={primaryTab === value}
-                    data-wb-print-value={primaryTab === value ? '' : undefined}
-                    aria-controls="rd-result-panel"
-                    tabIndex={primaryTab === value ? 0 : -1}
-                    onClick={() => chooseTab(value === 'preparation' && primaryTab === 'preparation' ? tab : value)}
-                  >
-                    {label}
-                  </Button>
-                ))}
-              </div>
-              <div className="rc-tools rd-secondary-views" role="group" aria-label="更多结果">
-                {secondaryTabs.map(([value, label]) => (
-                  <Button
-                    key={value}
-                    className="btn link"
-                    id={'rd-tab-' + value}
-                    aria-pressed={tab === value}
-                    data-wb-print-value={tab === value ? '' : undefined}
-                    aria-controls="rd-result-panel"
-                    onClick={() => {
-                      chooseTab(value);
-                      if (value === 'metrics') setFullPaused(false);
-                    }}
-                  >
-                    {label}
-                  </Button>
-                ))}
-              </div>
-            </div>
+            <C.DetailTabs
+              label="方案对比明细"
+              prefix="rd-tab-"
+              panel="rd-result-panel"
+              choices={comparisonTabs}
+              active={primaryTab}
+              onChange={(value) => chooseTab(value === primaryTab ? tab : value)}
+            />
             <div id="rd-result-panel" role="tabpanel" aria-labelledby={'rd-tab-' + primaryTab}>
               {primaryTab === 'preparation' && (
                 <div className="rc-tabs rd-preparation-tabs" role="group" aria-label="准备与切换内容">
@@ -1820,9 +1759,9 @@ function Workspace({
                 ) : (
                   !sameCandidate && <DifferenceSummary data={data} busy={stale} />
                 ))}
-              {[...comparisonTabs, ...secondaryTabs, ['changeovers']]
-                .filter(([panel]) => visitedPanels.includes(panel))
-                .map(([panel]) => (
+              {comparisonPanels
+                .filter((panel) => visitedPanels.includes(panel))
+                .map((panel) => (
                   <div key={panel + ':' + panelIdentity} hidden={tab !== panel} data-decision-panel={panel}>
                     {panel === 'metrics' ? (
                       <>

@@ -107,6 +107,7 @@ function Dialog({
   candidateDisplay,
   draft,
   busy,
+  submitting,
   unconfirmed,
   externalLocked = false,
   error,
@@ -143,15 +144,25 @@ function Dialog({
             </Button>
           ) : (
             <>
-              <Button icon="refresh-cw" busy={busy} disabled={!canStart || externalLocked} onClick={onPreview}>
+              <Button
+                icon="refresh-cw"
+                busy={busy && !submitting}
+                disabled={submitting || !canStart || externalLocked}
+                onClick={onPreview}
+              >
                 重新预检
               </Button>
-              <CommandAction pending={unconfirmed} busy={busy} locked={externalLocked} onReplay={onReplay}>
+              <CommandAction
+                pending={unconfirmed}
+                busy={submitting}
+                locked={busy || externalLocked}
+                onReplay={onReplay}
+              >
                 <Button
                   icon="check"
                   className="btn primary"
-                  busy={busy}
-                  disabled={externalLocked || !canConfirm}
+                  busy={submitting}
+                  disabled={busy || externalLocked || !canConfirm}
                   onClick={onConfirm}
                 >
                   确认正式采用

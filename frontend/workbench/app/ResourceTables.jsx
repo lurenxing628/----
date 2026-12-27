@@ -289,7 +289,12 @@ function ResourceTables({
                   ))}
                   <td className="actcol wb-col-actions">
                     <div className="rowact">
-                      <Button className="mini" icon="search" disabled={disabled} onClick={() => onOpen(entity.ref)}>
+                      <Button
+                        className="mini"
+                        icon="chevron-right"
+                        disabled={disabled}
+                        onClick={() => onOpen(entity.ref)}
+                      >
                         {kind === 'op_type'
                           ? entity.fields.category === 'internal'
                             ? '查看绑定'

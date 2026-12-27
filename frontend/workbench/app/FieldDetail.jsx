@@ -297,6 +297,11 @@ const actualResource = (task, code, label) =>
   code || label
     ? currentReportValue(WorkbenchFormat.resourceLabel(code, label))
     : ArrangementExecutor.slot(task.source, currentReportValue(null));
+const reportEdits = [
+  ['supplement', C.reportActions.supplement],
+  ['correct', C.reportActions.correct],
+  ['report_void', '撤销'],
+];
 const ETA_FIELD_PATHS = ['estimated_finish_at', 'declared_operator'];
 const PAUSE_FIELD_PATHS = ['reason', 'declared_operator'];
 function ProgressPanel({ task, p, progress, disabled }) {
@@ -457,7 +462,7 @@ function ProgressPanel({ task, p, progress, disabled }) {
     .join('；');
   return (
     <div className="field-progress" data-field-progress>
-      <div className="field-progress-actions">
+      <div className="field-progress-actions wb-action-row">
         <Button
           icon="clock-3"
           data-field-action="finish-estimate"
@@ -517,12 +522,14 @@ function ProgressPanel({ task, p, progress, disabled }) {
             />
           </Field>
           <ErrorBox ref={formFeedbackRef} error={etaError} excludePaths={ETA_FIELD_PATHS} />
-          <Button icon="check" type="submit" className="btn primary" disabled={locked} busy={progress.busy}>
-            保存预计完工
-          </Button>
-          <Button icon="x" disabled={progress.locked} onClick={() => cancelDraft('finish_estimate')}>
-            取消
-          </Button>
+          <div className="wb-actions">
+            <Button disabled={progress.locked} onClick={() => cancelDraft('finish_estimate')}>
+              取消
+            </Button>
+            <Button icon="save" type="submit" className="btn primary" disabled={locked} busy={progress.busy}>
+              保存预计完工
+            </Button>
+          </div>
         </form>
       )}
       {mode === 'pause' && (
@@ -547,12 +554,14 @@ function ProgressPanel({ task, p, progress, disabled }) {
             />
           </Field>
           <ErrorBox ref={formFeedbackRef} error={pauseError} excludePaths={PAUSE_FIELD_PATHS} />
-          <Button icon="check" type="submit" className="btn primary" disabled={locked} busy={progress.busy}>
-            确认登记暂停
-          </Button>
-          <Button icon="x" disabled={progress.locked} onClick={() => cancelDraft('register_pause')}>
-            取消
-          </Button>
+          <div className="wb-actions">
+            <Button disabled={progress.locked} onClick={() => cancelDraft('register_pause')}>
+              取消
+            </Button>
+            <Button icon="check" type="submit" className="btn primary" disabled={locked} busy={progress.busy}>
+              确认登记暂停
+            </Button>
+          </div>
         </form>
       )}
     </div>
@@ -676,7 +685,7 @@ function FieldDetail({
               {task.batch_id} · {task.operation_label} · {C.pieceLabel(task)}
             </h3>
             <State value={p.execution_state} />
-            <div className="field-detail-actions">
+            <div className="wb-actions wb-action-row">
               <Button icon="clock-3" aria-expanded={timeline} onClick={() => setTimeline((value) => !value)}>
                 作业时间线
               </Button>
@@ -785,14 +794,17 @@ function FieldDetail({
                   <React.Fragment key={record.report_ref}>
                     <tr data-selected={report === record || historyRef === record.report_ref}>
                       <td>
-                        {record.report_no}
-                        <small>{planRelationLabels[record.recorded_plan_relation]}</small>
                         <Button
-                          icon="history"
+                          className="btn link"
+                          data-wb-print-value
+                          title={'录入信息 ' + record.report_no}
                           aria-label={'录入信息 ' + record.report_no}
                           aria-expanded={historyRef === record.report_ref}
                           onClick={() => setHistoryRef(historyRef === record.report_ref ? null : record.report_ref)}
-                        />
+                        >
+                          {record.report_no}
+                        </Button>
+                        <small>{planRelationLabels[record.recorded_plan_relation]}</small>
                       </td>
                       <td>{currentReportValue(record.completed_quantity)}</td>
                       <td>{currentReportValue(record.actual_start, C.date)}</td>
@@ -818,32 +830,19 @@ function FieldDetail({
                       <td>{currentReportValue(record.remark)}</td>
                       <td className="wb-col-actions">
                         <div className="field-report-actions">
-                          <Button
-                            icon="plus"
-                            aria-label={'补齐 ' + record.report_no}
-                            reasonDisplay="tooltip"
-                            reason={C.blocked(record.write_context, 'supplement')}
-                            disabled={command.busy || !!editor || taskOutOfScope || progressLocked || reading}
-                            onClick={() => onEdit({ taskRef, reportRef: record.report_ref, action: 'supplement' })}
-                          />
-                          <Button
-                            icon="square-pen"
-                            aria-label={'更正 ' + record.report_no}
-                            reasonDisplay="tooltip"
-                            reason={C.blocked(record.write_context, 'correct')}
-                            disabled={command.busy || !!editor || taskOutOfScope || progressLocked || reading}
-                            onClick={() => onEdit({ taskRef, reportRef: record.report_ref, action: 'correct' })}
-                          />
-                          <Button
-                            icon="rotate-ccw"
-                            aria-label={'撤销 ' + record.report_no}
-                            reasonDisplay="tooltip"
-                            reason={C.blocked(record.write_context, 'report_void')}
-                            disabled={command.busy || !!editor || taskOutOfScope || progressLocked || reading}
-                            onClick={() => onEdit({ taskRef, reportRef: record.report_ref, action: 'report_void' })}
-                          >
-                            撤销
-                          </Button>
+                          {reportEdits.map(([action, label]) => (
+                            <Button
+                              key={action}
+                              className={action === 'report_void' ? 'mini danger' : 'mini'}
+                              aria-label={label + ' ' + record.report_no}
+                              reasonDisplay="tooltip"
+                              reason={C.blocked(record.write_context, action)}
+                              disabled={command.busy || !!editor || taskOutOfScope || progressLocked || reading}
+                              onClick={() => onEdit({ taskRef, reportRef: record.report_ref, action })}
+                            >
+                              {label}
+                            </Button>
+                          ))}
                         </div>
                       </td>
                     </tr>

@@ -1,7 +1,8 @@
+import { Button } from './ResourceControls.jsx';
 import { stale } from './resource-contract.js';
 import A from './SystemMaintenanceAPI.js';
 import SystemMaintenanceConfig from './SystemMaintenanceConfig.jsx';
-import C from './SystemMaintenanceControls.jsx';
+import { Outcome } from './SystemMaintenanceControls.jsx';
 import SystemMaintenanceRecords from './SystemMaintenanceRecords.jsx';
 import SystemRestorePanel from './SystemRestorePanel.jsx';
 import SystemRestoreStatus from './SystemRestoreStatus.js';
@@ -662,21 +663,21 @@ function SystemMaintenanceWorkspace({
               <h3>维护状态查询失败</h3>
               <WorkbenchError error={command.hostError} fallback={HOST_FAILED} />
               <div className="sm-actions">
-                <C.Button icon="refresh-cw" busy={command.hostBusy} onClick={command.inspectHost}>
+                <Button icon="refresh-cw" disabled={command.hostBusy} onClick={command.inspectHost}>
                   重新查询
-                </C.Button>
+                </Button>
                 <a href="/workbench?view=dashboard">返回工作台</a>
               </div>
             </section>
           )}
           {!command.hostError && command.host && !command.host.operations_available && (
             <div className="sm-actions">
-              <C.Button icon="refresh-cw" busy={command.hostBusy} onClick={command.inspectHost}>
+              <Button icon="refresh-cw" disabled={command.hostBusy} onClick={command.inspectHost}>
                 重新查询维护状态
-              </C.Button>
+              </Button>
             </div>
           )}
-          <C.Outcome command={command} showConfigReplay={!configActive} />
+          <Outcome command={command} showConfigReplay={!configActive} />
         </>
       )}
       {!command.maintenanceRequired && command.hostBusy && (

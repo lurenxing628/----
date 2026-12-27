@@ -1,99 +1,60 @@
+import { ReportHistory } from './ReportEvidence.jsx';
 import React from './shared/runtime/react.js';
-import { Button, ErrorBox, Page } from './ReportControls.jsx';
+import { Page } from './ReportControls.jsx';
 import { useQuery } from './shared/session/query.js';
-import { text, time, hoursText, Table, Grid } from './ReportTable.jsx';
+import { text, time, hoursText, CellText } from './ReportTable.jsx';
 import ReportAPI from './ReportAPI.js';
-import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import WorkbenchFormat, { currentReportValue } from './WorkbenchFormat.js';
 import WorkbenchDetailPanel from './WorkbenchDetailPanel.jsx';
 import WorkbenchPageContext from './WorkbenchPageContext.jsx';
-import { EmptyState } from './ResourceControls.jsx';
+import { Button, ErrorBox, EmptyState } from './ResourceControls.jsx';
 
-const fields = [
-  ['actual_start', '实际开工'],
-  ['actual_end', '本次完工'],
-  ['completed_quantity', '本次完成数量'],
-  ['effective_processing_hours', '有效工时（小时）'],
-  ['remark', '备注'],
-];
-const revisionColumns = [
-  { key: 'label', title: '项目', min: 'name' },
-  { key: 'before', title: '更正前', min: 'name' },
-  { key: 'after', title: '更正后', min: 'name' },
-];
-
-function Evidence({ record }) {
+function Record({ record, disabled, onLocate }) {
   const history = record.correction_history;
   const { first, latest, correctionCount } = WorkbenchFormat.reportHistorySummary(history);
   const hoursApplicable = record.processing_hours_applicable;
+  const range = WorkbenchFormat.rangeParts(record.actual_start, record.actual_end);
   return (
-    <details className="rw-limitations rw-record-evidence">
-      <summary>
-        {record.record_kind_label} · {record.report_no} · {time(record.event_time, '未知')}
-      </summary>
-      <p>
-        登记时间：{time(first.recorded_at)}；报工来源：{WorkbenchTerms.report_sources[record.source]}；首次记录人：
-        {text(first.local_operator)}；首次经办人：{currentReportValue(first.declared_operator)}
-        {correctionCount > 0 &&
-          '；最近修改时间：' +
-            time(latest.recorded_at) +
-            '；最近记录人：' +
-            text(latest.local_operator) +
-            '；最近经办人：' +
-            currentReportValue(latest.declared_operator)}
-      </p>
-      <h4>逐次报工更正记录（补齐及更正 {correctionCount} 次）</h4>
-      {history.map((revision, index) => {
-        const cover = WorkbenchFormat.reportTemporaryCoverTransition(history, index, {
-          applicable: hoursApplicable,
-        });
-        return (
-          <details key={revision.revision_ref}>
-            <summary>
-              {WorkbenchTerms.report_actions[revision.action]} · {time(revision.recorded_at)}
-            </summary>
-            <p>
-              原因：{revision.reason || '无'}；记录人：{text(revision.local_operator)}；经办人：
-              {currentReportValue(revision.declared_operator)}
-            </p>
-            <Grid
-              caption="报工更正前后的值"
-              label="报工更正前后的值"
-              rowKey={(row) => row.field}
-              columns={revisionColumns}
-              rows={[
-                ...fields.map(([key, label]) => ({
-                  field: key,
-                  label,
-                  before:
-                    revision.before === null
-                      ? '新增，无原值'
-                      : WorkbenchFormat.reportRevisionValue(key, revision.before[key], { hoursApplicable }),
-                  after: WorkbenchFormat.reportRevisionValue(key, revision.after[key], { hoursApplicable }),
-                })),
-                {
-                  field: 'temporary_cover',
-                  label: '临时顶班',
-                  before: cover.before,
-                  after: cover.after,
-                },
-              ]}
-            />
-            <WorkbenchReference
-              entries={{
-                版本编号: revision.revision_ref,
-                结果编号: revision.receipt_ref,
-                原设备编号: revision.before && revision.before.actual_machine_ref,
-                新设备编号: revision.after.actual_machine_ref,
-                原人员编号: revision.before && revision.before.actual_operator_ref,
-                新人员编号: revision.after.actual_operator_ref,
-              }}
-            />
-          </details>
-        );
-      })}
-    </details>
+    <article className="rw-record">
+      <header>
+        <strong>
+          {record.record_kind_label} · {record.report_no}
+        </strong>
+        <Button icon="locate" aria-label={'定位实际甘特 ' + record.report_no} disabled={disabled} onClick={onLocate}>
+          定位
+        </Button>
+      </header>
+      <div title={range.title}>
+        {currentReportValue(record.actual_start, () => range.startText)} 至{' '}
+        {currentReportValue(record.actual_end, () => range.endText)}
+      </div>
+      <div>
+        本次完成 {currentReportValue(record.completed_quantity)} · 有效工时{' '}
+        {hoursApplicable === false ? '不适用' : currentReportValue(record.effective_processing_hours, hoursText)}
+      </div>
+      <div>设备：{record.machine_label}</div>
+      <div>人员：{record.operator_label}</div>
+      <div className="rw-record-remark">
+        备注：
+        <CellText value={currentReportValue(record.remark)} label="备注" />
+      </div>
+      <details className="rw-limitations rw-record-evidence">
+        <summary>登记记录（补齐及更正 {correctionCount} 次）</summary>
+        <p>
+          登记时间：{time(first.recorded_at)}；报工来源：{WorkbenchTerms.report_sources[record.source]}；首次记录人：
+          {text(first.local_operator)}；首次经办人：{currentReportValue(first.declared_operator)}
+          {correctionCount > 0 &&
+            '；最近修改时间：' +
+              time(latest.recorded_at) +
+              '；最近记录人：' +
+              text(latest.local_operator) +
+              '；最近经办人：' +
+              currentReportValue(latest.declared_operator)}
+        </p>
+        <ReportHistory history={history} hoursApplicable={hoursApplicable} />
+      </details>
+    </article>
   );
 }
 
@@ -101,7 +62,7 @@ function Evidence({ record }) {
 // 父报表读回新票后按新票重读，同一道工序的上一次结果（keep）照常显示到新结果读回。
 // busy 是父报表的在途状态：父报表或本详情读取进行中、还没有当前结果时，详情翻页、定位与跳转一律锁住。
 // view 是记进页面状态的详情分页：用户翻页、改条数同步解开本条目的侧栏锁；记录变少时就地收回页码只改页面状态，不算用户操作。
-function Detail({ operationRef, input, busy, onClose, onOpenOperation, view, onView }) {
+export default function ReportDetail({ operationRef, input, busy, onClose, onOpenOperation, view, onView }) {
   const { unlockSidebar } = WorkbenchPageContext.usePageLocate();
   const request = useQuery(
     (signal) => ReportAPI.detail(operationRef, input, signal),
@@ -113,14 +74,14 @@ function Detail({ operationRef, input, busy, onClose, onOpenOperation, view, onV
   const row = detail && detail.operation,
     disabled = busy || !request.result;
   const actions = (
-    <div className="rw-actions">
+    <>
       <Button icon="arrow-right" disabled={disabled} onClick={() => onOpenOperation(operationRef, row, 'field')}>
         查看现场记录
       </Button>
       <Button icon="chart-gantt" disabled={disabled} onClick={() => onOpenOperation(operationRef, row, 'fieldgantt')}>
         查看现场实际甘特
       </Button>
-    </div>
+    </>
   );
   const pages = detail ? Math.max(1, Math.ceil(detail.records.length / size)) : 1,
     currentPage = Math.min(page, pages);
@@ -191,33 +152,29 @@ function Detail({ operationRef, input, busy, onClose, onOpenOperation, view, onV
                 '）。'}
           </p>
           {row.data_gaps.length > 0 && <p>{row.data_gaps.join(' ')}</p>}
-          <Table
-            data={{ topic: 'records', rows: records }}
-            title="逐次报工记录"
-            busy={disabled}
-            empty={{ title: '这道工序暂无报工记录', hint: '' }}
-            onLocate={(record) => onOpenOperation(operationRef, row, 'fieldgantt', record.report_ref)}
-          />
+          {!records.length && <EmptyState title="这道工序暂无报工记录" />}
           {records.map((record) => (
-            <Evidence key={record.record_kind + ':' + record.projection_index} record={record} />
-          ))}
-          <div className="rw-detail-pager">
-            <Page
-              page={{ number: currentPage, size, total: detail.records.length, pages }}
-              busy={disabled}
-              onChange={(patch) => {
-                unlockSidebar();
-                onView({ page: patch.page, size: patch.size || size });
-              }}
+            <Record
+              key={record.report_ref}
+              record={record}
+              disabled={disabled}
+              onLocate={() => onOpenOperation(operationRef, row, 'fieldgantt', record.report_ref)}
             />
-          </div>
+          ))}
+          {detail.records.length > 10 && (
+            <div className="rw-detail-pager">
+              <Page
+                page={{ number: currentPage, size, total: detail.records.length, pages }}
+                busy={disabled}
+                onChange={(patch) => {
+                  unlockSidebar();
+                  onView({ page: patch.page, size: patch.size || size });
+                }}
+              />
+            </div>
+          )}
         </>
       )}
     </WorkbenchDetailPanel>
   );
 }
-
-const ReportDetail = Detail;
-
-export { ReportDetail, Detail, Evidence };
-export default ReportDetail;

@@ -1593,7 +1593,7 @@ function Pane({
         </>
       )}
       <details className="rd-delivery-source">
-        <summary>数据来源</summary>
+        <summary>批次交付对比与计算范围</summary>
         {data && <Summary data={data} />}
       </details>
     </section>

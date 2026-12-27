@@ -204,6 +204,7 @@ function ProcessCollectionActions({ request, command, basis, onClose, onCommitte
               >
                 {(create || data) && (
                   <Button
+                    busy={command.busy}
                     icon={create ? 'plus' : 'trash-2'}
                     className={'btn ' + (create ? 'primary' : 'danger')}
                     disabled={locked || preview.loading}

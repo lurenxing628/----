@@ -35,7 +35,6 @@ function History({ read, item, selected, onPage, onSelect, rows, onHandle, busy 
         </label>
         {item && (
           <Button
-            reasonDisplay="inline"
             icon={item.handling.status === 'closed' ? 'refresh-cw' : 'square-pen'}
             disabled={locked}
             onClick={onHandle}
@@ -94,9 +93,9 @@ function History({ read, item, selected, onPage, onSelect, rows, onHandle, busy 
                 </div>
               </details>
               <Button
-                reasonDisplay="inline"
                 className="mini"
-                icon="search"
+                icon={source === entry.history_ref ? 'chevron-down' : 'chevron-right'}
+                aria-expanded={source === entry.history_ref}
                 aria-label={'查看第 ' + entry.sequence + ' 次原始依据'}
                 onClick={() => setSource(source === entry.history_ref ? '' : entry.history_ref)}
               >

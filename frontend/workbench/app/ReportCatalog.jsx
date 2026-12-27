@@ -1,5 +1,6 @@
 import React from './shared/runtime/react.js';
-import { Button, ErrorBox, Page } from './ReportControls.jsx';
+import { Page } from './ReportControls.jsx';
+import { Button, ErrorBox } from './ResourceControls.jsx';
 import { useQuery } from './shared/session/query.js';
 import { useAsyncAction } from './shared/session/async-action.js';
 import ReportAPI from './ReportAPI.js';
@@ -70,7 +71,8 @@ function Catalog({ scope, snapshot, parentBusy, onNavigate }) {
     setDraft({});
     setTable({ anchor: snapshot, page: 1, size: 10 });
   }
-  function submitFilter() {
+  function submitFilter(event) {
+    event.preventDefault();
     setFilter({ ...draft });
     setTable({ ...view, page: 1, snapshot_ref: undefined });
   }
@@ -99,7 +101,7 @@ function Catalog({ scope, snapshot, parentBusy, onNavigate }) {
   return (
     <section aria-label="其他报表列表">
       <div className="rw-table-heading">
-        <div className="rw-filters rw-filters-start">
+        <form className="rw-filters rw-filters-start" onSubmit={submitFilter}>
           <label>
             报表
             <select
@@ -135,7 +137,6 @@ function Catalog({ scope, snapshot, parentBusy, onNavigate }) {
                   onChange={(event) => setDraft((old) => ({ ...old, window_date_to: event.target.value }))}
                 />
               </label>
-              <Button icon="search" aria-label="读取报表范围" disabled={queryLocked} onClick={submitFilter} />
             </>
           )}
           {!review && (
@@ -147,12 +148,11 @@ function Catalog({ scope, snapshot, parentBusy, onNavigate }) {
                   aria-label="搜索报表"
                   value={draft.query || ''}
                   onChange={(event) => setDraft((old) => ({ ...old, query: event.target.value }))}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter' && !queryLocked) submitFilter();
-                  }}
                 />
               </label>
-              <Button icon="search" aria-label="搜索报表结果" disabled={queryLocked} onClick={submitFilter} />
+              <Button icon="search" type="submit" disabled={queryLocked}>
+                查询
+              </Button>
               <label>
                 排序
                 <select
@@ -182,15 +182,7 @@ function Catalog({ scope, snapshot, parentBusy, onNavigate }) {
               </label>
             </>
           )}
-          {!review && (
-            <Button
-              icon="refresh-cw"
-              aria-label="刷新其他报表"
-              busy={request.loading}
-              disabled={queryLocked}
-              onClick={reload}
-            />
-          )}
+          {!review && <Button icon="refresh-cw" aria-label="刷新其他报表" disabled={queryLocked} onClick={reload} />}
           <Button
             transfer="export"
             busy={exported.busy}
@@ -206,7 +198,7 @@ function Catalog({ scope, snapshot, parentBusy, onNavigate }) {
           >
             导出 XLSX
           </Button>
-        </div>
+        </form>
       </div>
       <ErrorBox error={request.error || exported.error} />
       {!review && (request.error || exported.error) && (
@@ -252,11 +244,7 @@ function Catalog({ scope, snapshot, parentBusy, onNavigate }) {
             })()}
         </>
       )}
-      <Page
-        page={shown ? shown.data.page : { number: view.page, size: view.size }}
-        onChange={turn}
-        busy={actionLocked}
-      />
+      {shown && <Page page={shown.data.page} onChange={turn} busy={actionLocked} />}
     </section>
   );
 }

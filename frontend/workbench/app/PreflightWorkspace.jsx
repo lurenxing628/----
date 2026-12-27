@@ -666,28 +666,6 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
       null,
     ],
   ];
-  const checkFooter = (
-    <div className="pf-footer">
-      <div className="pf-tools">
-        <CommandAction pending={prefKey.unconfirmed} busy={busy} locked={splitBusy} onReplay={replayPref}>
-          <Button
-            icon="search"
-            className={currentStep === 2 ? 'btn primary' : 'btn'}
-            busy={busy}
-            disabled={unread || !!initial.error || splitBusy}
-            onClick={check}
-          >
-            {data ? '重新检查' : '开始排产检查'}
-          </Button>
-        </CommandAction>
-        {prefKey.unconfirmed && !busy && (
-          <Button icon="x" disabled={splitBusy} onClick={abandonPref}>
-            放弃上次未确认保存并修改参数
-          </Button>
-        )}
-      </div>
-    </div>
-  );
   return (
     <div ref={workspaceRef} className="plana preflight-workspace" data-preflight-workspace>
       <div className="pf-heading">
@@ -836,7 +814,27 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
             }
           />
           <section aria-labelledby="pf-check-title">
-            <h3 id="pf-check-title">排产检查</h3>
+            <div className="pf-heading">
+              <h3 id="pf-check-title">排产检查</h3>
+              <div className="pf-tools">
+                <CommandAction pending={prefKey.unconfirmed} busy={busy} locked={splitBusy} onReplay={replayPref}>
+                  <Button
+                    icon="list-checks"
+                    className={currentStep === 2 ? 'btn primary' : 'btn'}
+                    disabled={unread || !!initial.error || splitBusy || busy}
+                    onClick={check}
+                  >
+                    {data ? '重新检查' : '开始排产检查'}
+                  </Button>
+                </CommandAction>
+                {prefKey.unconfirmed && !busy && (
+                  <Button icon="x" disabled={splitBusy} onClick={abandonPref}>
+                    放弃上次未确认保存并修改参数
+                  </Button>
+                )}
+              </div>
+            </div>
+            {renderRunPanel(data, { onRecheck: recheckForRun, confirmationOwner: result && result.confirmationOwner })}
             <div className="pf-rows">
               {checks.map(([title, description, kind, action]) => (
                 <div className="pf-check" key={title}>
@@ -890,7 +888,6 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
                 />
               </>
             )}
-            {!data && checkFooter}
           </section>
         </div>
         {data && (
@@ -912,9 +909,7 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
             />
           </>
         )}
-        {data && checkFooter}
       </section>
-      {renderRunPanel(data, { onRecheck: recheckForRun, confirmationOwner: result && result.confirmationOwner })}
     </div>
   );
 }

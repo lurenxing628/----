@@ -1,9 +1,8 @@
 import React from './shared/runtime/react.js';
-import { Button, Icon } from './ReportControls.jsx';
 import WorkbenchFormat, { currentReportValue } from './WorkbenchFormat.js';
 import { MetricStrip, Metric } from './shared/ui/Metric.jsx';
 import { noFeedback, actualValue } from './ReportEvidence.jsx';
-import { EmptyState } from './ResourceControls.jsx';
+import { Button, Icon, EmptyState } from './ResourceControls.jsx';
 
 const text = (value) => (value == null ? '未知' : String(value));
 // 实际时间缺失写「未确认」，计划时间缺失写「未排」；由调用处按列传缺值说明。
@@ -30,17 +29,14 @@ const reportRowKey = (row, index) =>
   ':' +
   (row.projection_index == null ? index : row.projection_index);
 
-// 报表的表格都画成标准单层表格框 .wb-table-frame > table.wb-table：框是唯一的滚动容器，表头靠 data-sticky-head 吸顶；
-// 有行动作列（action）时首列与动作列分别是 wb-col-key / wb-col-actions，框上挂 data-sticky-actions 固定这两列，放进详情抽屉后由抽屉规则退回普通列。
 // 列宽：数据列的 min 指向 00-tokens 的常用列最小可读宽（--wb-col-<min>-min），只放一个图标按钮的动作列取一个控件宽；
 // 表格最小宽 --wb-table-min 按列累加，框比它窄时整表横滚，框更宽时余量按列宽比例分给各列。
 // 拖数据列表头右缘改列宽：第一次拖动先把各列量成实际像素，之后整表按像素定宽，拖动的列不窄于它的最小可读宽。
 // busy：读取进行中或还没有当前结果，行动作由调用方禁用，表框标 aria-busy。
-// rowKey(row, index) 给出每行的 React 键：行数据原样交给列渲染，不为挂键另抄一份行。
 const ACTION_WIDTH = 'calc(var(--wb-control-height) + 2 * var(--wb-table-cell-px))';
 const minWidth = (column) => (column.action ? ACTION_WIDTH : 'var(--wb-col-' + column.min + '-min)');
 
-function Grid({ columns, rows, rowKey, selectedRow, caption, label, primary = false, busy = false }) {
+function Grid({ columns, rows, selectedRow, caption, label, primary, busy }) {
   const [widths, setWidths] = React.useState(null);
   const table = React.useRef(null),
     stopDrag = React.useRef(null);
@@ -124,7 +120,7 @@ function Grid({ columns, rows, rowKey, selectedRow, caption, label, primary = fa
         </thead>
         <tbody>
           {rows.map((row, rowIndex) => (
-            <tr key={rowKey(row, rowIndex)} data-selected={row === selectedRow || undefined}>
+            <tr key={reportRowKey(row, rowIndex)} data-selected={row === selectedRow || undefined}>
               {columns.map((column, index) => (
                 <td key={column.key} className={fixed(column, index)} style={align(column)}>
                   {column.render ? column.render(row) : row[column.key]}
@@ -191,7 +187,6 @@ function Table({
   title,
   selectedRow,
   onDetail,
-  onLocate,
   busy = false,
   primary = false,
   empty: emptyState = defaultEmpty,
@@ -203,8 +198,7 @@ function Table({
   let columns;
   const detail = (row) => (
     <Button
-      className="rw-icon-button"
-      icon="search"
+      icon="chevron-right"
       aria-label={'查看工序 ' + row.operation_label}
       aria-expanded={row === selectedRow}
       disabled={busy || !row.operation_ref}
@@ -379,21 +373,6 @@ function Table({
       },
       align: numericColumns.has(column.key) ? 'right' : undefined,
     }));
-  if (data.topic === 'records' && typeof onLocate === 'function')
-    columns.push({
-      key: 'locate',
-      title: '定位',
-      action: true,
-      render: (row) => (
-        <Button
-          className="rw-icon-button"
-          icon="chart-gantt"
-          aria-label={'定位实际甘特 ' + row.report_no}
-          disabled={busy}
-          onClick={() => onLocate(row)}
-        />
-      ),
-    });
   const visible = columns.filter((column) => column.key !== 'action' || typeof onDetail === 'function');
   // 主表滚动由壳层按 data-wb-scroll-key 记录与恢复（F5、前进后退、侧栏回到普通态）。
   return data.rows.length ? (
@@ -404,7 +383,6 @@ function Table({
       primary={primary}
       busy={busy}
       rows={data.rows}
-      rowKey={reportRowKey}
       selectedRow={selectedRow}
     />
   ) : (
@@ -469,7 +447,4 @@ function Metrics({ summary: s, topic }) {
   );
 }
 
-const ReportTable = { Table, Grid, Metrics, text, time, hoursText };
-
-export { ReportTable, Table, Grid, Metrics, text, time, hoursText };
-export default ReportTable;
+export { Table, Metrics, text, time, hoursText, CellText };

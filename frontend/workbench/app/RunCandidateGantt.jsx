@@ -4,11 +4,11 @@ import GanttGraphLayer from './GanttGraphLayer.jsx';
 import GanttPresentation from './GanttPresentation.js';
 import GanttPresentationUI from './GanttPresentationUI.jsx';
 import GanttViewport from './GanttViewport.js';
-import { PlanSegmentUI } from './PlanGantt.jsx';
+import { GroupLabel, PlanSegmentUI } from './PlanGantt.jsx';
 import PointContract from './PointContract.js';
 import PointGantt from './PointGantt.jsx';
 import PointGanttModel from './PointGanttModel.js';
-import ResourceControls, { Button, EmptyState, TimelineZoom } from './ResourceControls.jsx';
+import { Button, EmptyState, Search, TimelineZoom } from './ResourceControls.jsx';
 import BC from './RunBaselineControls.jsx';
 import B from './RunBaselineModel.js';
 import M from './RunCandidateModel.js';
@@ -385,7 +385,7 @@ function TaskCells({ task: t, planned, busy, onDetails, print }) {
       {!print && (
         <Cell role="cell">
           <Button
-            icon="search"
+            icon="chevron-right"
             className="mini"
             disabled={busy}
             aria-label={
@@ -1109,31 +1109,26 @@ function RunCandidateGantt({
             </label>
           </>
         )}
-        <label className="search plan-search">
-          <span className="ic">
-            <ResourceControls.Icon name="search" />
-          </span>
-          <input
-            ref={search}
-            type="search"
-            aria-label={'搜索' + subject + '工序'}
-            placeholder="批次、工序、资源、外协供应商"
-            maxLength={SEARCH_MAX_LENGTH}
-            value={query}
-            onChange={(event) => onQuery(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter') {
-                event.preventDefault();
-                if (!busy) move(event.shiftKey ? -1 : 1);
-              }
-              if (event.key === 'Escape') onQuery('');
-            }}
-          />
-        </label>
+        <Search
+          className="plan-search"
+          ref={search}
+          aria-label={'搜索' + subject + '工序'}
+          placeholder="批次、工序、资源、外协"
+          maxLength={SEARCH_MAX_LENGTH}
+          value={query}
+          onChange={(event) => onQuery(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') {
+              event.preventDefault();
+              if (!busy) move(event.shiftKey ? -1 : 1);
+            }
+            if (event.key === 'Escape') onQuery('');
+          }}
+        />
         <div className="rc-tools">
           <TimelineZoom zoom={zoom} max={ZOOM_MAX} scope={subject} onZoom={changeZoom} onFit={fit} />
           <Button
-            icon="search"
+            icon="locate"
             aria-label={'定位选中' + subject + '任务'}
             title="定位选中任务 (L)"
             disabled={!canLocate}
@@ -1204,15 +1199,8 @@ function RunCandidateGantt({
                 data-gantt-group={row.id}
                 style={{ top: row.top, height: row.height }}
               >
-                <div className="rc-lane-label" style={{ height: row.height - 1, paddingTop: 6 }}>
-                  <Button
-                    className="linkbtn rc-group-toggle"
-                    icon="chevron-right"
-                    aria-expanded={false}
-                    onClick={() => setCollapsed((prev) => ({ ...prev, [row.id]: false }))}
-                  >
-                    {row.label}
-                  </Button>
+                <div className="rc-lane-label" style={{ height: row.height - 1 }}>
+                  <GroupLabel row={row} setCollapsed={setCollapsed} />
                 </div>
                 <div
                   className="rc-bar-space rc-collapsed-summary"
@@ -1236,20 +1224,11 @@ function RunCandidateGantt({
               >
                 <div
                   className="rc-lane-label"
-                  style={{ height: row.height - 1, paddingTop: row.baseline ? 5 : 7 }}
+                  style={{ height: row.height - 1 }}
                   title={row.label + ' · ' + M.laneLabel(row, data.reference)}
                 >
                   <strong>
-                    {row.collapsibleGroup && (
-                      <Button
-                        className="mini rc-group-toggle"
-                        icon="chevron-down"
-                        aria-label={'折叠 ' + row.label}
-                        aria-expanded={true}
-                        onClick={() => setCollapsed((prev) => ({ ...prev, [row.id]: true }))}
-                      />
-                    )}
-                    {row.label}
+                    <GroupLabel row={row} setCollapsed={setCollapsed} />
                   </strong>
                   {row.baseline ? (
                     <span className="rc-lane-kind"> · {M.laneLabel(row, data.reference)}</span>
@@ -1342,7 +1321,10 @@ function RunCandidateGantt({
           <i className="rc-external" />
           外协工序
         </span>
-        <span>◇ 零工时工序独立行，不占资源</span>
+        <span>
+          <i className="wb-gantt-point-swatch" aria-hidden="true" />
+          零工时工序独立行，不占资源
+        </span>
         <span className="rc-tools">
           <Button
             icon="chevron-left"

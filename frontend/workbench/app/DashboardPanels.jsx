@@ -236,19 +236,19 @@ function Rail({ data, category, onCategory }) {
           onClick={() => onCategory(k)}
         >
           <b>{label}</b>
-          <small>
-            {k === 'all' ? (
-              ''
-            ) : k === 'candidate' ? (
-              data ? (
-                C.states[data.candidate_catalog.state]
+          {k !== 'all' && (
+            <small>
+              {k === 'candidate' ? (
+                data ? (
+                  C.states[data.candidate_catalog.state]
+                ) : (
+                  '未读取'
+                )
               ) : (
-                '未读取'
-              )
-            ) : (
-              <CategoryState summary={data && data.categories[k]} />
-            )}
-          </small>
+                <CategoryState summary={data && data.categories[k]} />
+              )}
+            </small>
+          )}
         </button>
       ))}
     </aside>
@@ -304,15 +304,13 @@ function Filters({ query, busy, onChange }) {
         </select>
       </label>
       <Button
-        reasonDisplay="inline"
         icon="chevron-down"
         className={'btn dy-sort-' + query.direction}
         aria-label={query.direction === 'asc' ? '改为降序' : '改为升序'}
         onClick={() => onChange({ direction: query.direction === 'asc' ? 'desc' : 'asc' })}
       />
-      <Button reasonDisplay="inline" type="submit" icon="search" aria-label="执行条目搜索" busy={busy} />
+      <Button type="submit" icon="search" aria-label="执行条目搜索" disabled={busy} />
       <Button
-        reasonDisplay="inline"
         icon="x"
         aria-label="清除条目筛选"
         onClick={() => {
@@ -352,7 +350,7 @@ function List({ data, selected, busy, onSelect, query, onClear }) {
         title={data.page.total === 0 ? '当前筛选没有条目。' : '当前页没有条目。'}
         action={
           filtered ? (
-            <Button reasonDisplay="inline" icon="x" onClick={onClear}>
+            <Button icon="x" onClick={onClear}>
               清除筛选并查看处置清单
             </Button>
           ) : null
@@ -405,9 +403,8 @@ function List({ data, selected, busy, onSelect, query, onClear }) {
               </td>
               <td className="wb-col-actions">
                 <Button
-                  reasonDisplay="inline"
                   className="mini"
-                  icon="search"
+                  icon="chevron-right"
                   aria-label={'查看 ' + row.subject + ' ' + C.categories[row.category]}
                   disabled={busy}
                   onClick={() => onSelect(row.item_ref)}
@@ -748,18 +745,18 @@ function Detail({ item, busy, onHandle, onHistory, navigate, onClose }) {
         <Evidence source={item.source} />
         <div className="dy-tools">
           <Button
-            reasonDisplay="inline"
+            className="btn primary"
             icon={item.handling.status === 'closed' ? 'refresh-cw' : 'square-pen'}
             disabled={busy}
             onClick={onHandle}
           >
             {item.handling.status === 'closed' ? '重新打开处置' : '登记处置'}
           </Button>
-          <Button reasonDisplay="inline" icon="history" disabled={busy} onClick={onHistory}>
+          <Button icon="history" disabled={busy} onClick={onHistory}>
             查看处置历史
           </Button>
           {item.navigation.map((n, i) => (
-            <Button reasonDisplay="inline" key={i} icon="arrow-right" disabled={busy} onClick={() => navigate(n, item)}>
+            <Button key={i} icon="arrow-right" disabled={busy} onClick={() => navigate(n, item)}>
               {navigationLabels[n.view]}
             </Button>
           ))}
@@ -778,10 +775,10 @@ function NavigationConfirmation({ entry, error, onClose, onConfirm }) {
       onClose={onClose}
       footer={
         <>
-          <Button reasonDisplay="inline" icon="x" onClick={onClose}>
+          <Button icon="x" onClick={onClose}>
             取消
           </Button>
-          <Button reasonDisplay="inline" icon="arrow-right" onClick={onConfirm}>
+          <Button className="btn primary" icon="arrow-right" onClick={onConfirm}>
             打开{label}概览
           </Button>
         </>
@@ -808,19 +805,13 @@ function Candidates({ data, busy, navigate }) {
         <h3>候选方案列表</h3>
         <div className="dy-tools">
           <Button
-            reasonDisplay="inline"
             icon="history"
             disabled={busy}
             onClick={() => navigate({ view: 'analysis', context: { source: 'run_history' }, enabled: true })}
           >
             排产记录
           </Button>
-          <Button
-            reasonDisplay="inline"
-            icon="play"
-            disabled={busy}
-            onClick={() => navigate({ view: 'run', context: {}, enabled: true })}
-          >
+          <Button icon="play" disabled={busy} onClick={() => navigate({ view: 'run', context: {}, enabled: true })}>
             {navigationLabels.run}
           </Button>
         </div>
@@ -853,7 +844,6 @@ function Candidates({ data, busy, navigate }) {
                     <td>{r.scope_summary ? value(r.scope_summary.batch_count) + ' 个批次' : '范围未知'}</td>
                     <td>
                       <Button
-                        reasonDisplay="inline"
                         icon="arrow-right"
                         disabled={busy}
                         onClick={() => navigate({ view: 'analysis', context: { run_ref: r.run_ref }, enabled: true })}
@@ -924,7 +914,6 @@ function ExternalRegistration({ summary, busy, navigate, onStale }) {
         </>
       )}
       <Button
-        reasonDisplay="inline"
         icon="arrow-right"
         disabled={busy}
         onClick={() => navigate({ view: 'outsourcing', context: {}, enabled: true })}
@@ -972,7 +961,6 @@ function ExternalRegistration({ summary, busy, navigate, onStale }) {
                       </td>
                       <td className="wb-col-actions">
                         <Button
-                          reasonDisplay="inline"
                           className="mini"
                           icon="arrow-right"
                           aria-label={'去新增登记 ' + row.batch_code + ' ' + operationLabel}

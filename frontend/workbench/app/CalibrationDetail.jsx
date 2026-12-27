@@ -1,6 +1,7 @@
 import CalibrationAPI from './CalibrationAPI.js';
 import { Button, ErrorBox, hours, Page, text, unitHours } from './CalibrationControls.jsx';
 import { EmptyState } from './ResourceControls.jsx';
+import { ReportHistory, reportFields } from './ReportEvidence.jsx';
 import React from './shared/runtime/react.js';
 import WorkbenchDetailPanel from './WorkbenchDetailPanel.jsx';
 import WorkbenchFormat, { currentReportValue } from './WorkbenchFormat.js';
@@ -8,14 +9,6 @@ import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import WorkbenchTerms from './WorkbenchTerms.js';
 
 const isStale = (err) => Boolean(err && (err.code === 'snapshot_stale' || err.code === 'calibration_source_changed'));
-
-const fields = [
-  ['actual_start', '实际开工'],
-  ['actual_end', '本次完工'],
-  ['completed_quantity', '完成数量'],
-  ['effective_processing_hours', '有效工时（小时）'],
-  ['remark', '备注'],
-];
 
 function Refs({ rows }) {
   // 编号、版本号一律进折叠的「编号」区，正文只留人看得懂的内容。
@@ -76,7 +69,7 @@ function Report({ report }) {
         ]}
       />
       <Refs
-        rows={fields.map(([key, label]) => [
+        rows={reportFields.map(([key, label]) => [
           label,
           key === 'effective_processing_hours' && hoursApplicable === false
             ? '不适用'
@@ -92,65 +85,7 @@ function Report({ report }) {
         }}
       />
       <h4>逐次报工更正记录（补齐及更正 {correctionCount} 次）</h4>
-      {history.map((revision, index) => {
-        const cover = WorkbenchFormat.reportTemporaryCoverTransition(history, index, {
-          applicable: hoursApplicable,
-        });
-        return (
-          <details key={revision.revision_ref}>
-            <summary>
-              {WorkbenchTerms.report_actions[revision.action]} · {WorkbenchFormat.dateTime(revision.recorded_at)}
-            </summary>
-            <Refs
-              rows={[
-                ['更正原因', revision.reason || '无'],
-                ['记录人', revision.local_operator],
-                ['经办人', currentReportValue(revision.declared_operator)],
-                ['版本编号', revision.revision_ref],
-                ['结果编号', revision.receipt_ref],
-              ]}
-            />
-            <div className="ca-table-scroll wb-table-frame">
-              <table className="ca-table" aria-label="更正前后值">
-                <caption className="wb-visually-hidden">逐次报工更正前后的值</caption>
-                <thead>
-                  <tr>
-                    <th scope="col">项目</th>
-                    <th scope="col">更正前</th>
-                    <th scope="col">更正后</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {fields.map(([key, label]) => (
-                    <tr key={key}>
-                      <th scope="row">{label}</th>
-                      <td>
-                        {revision.before === null
-                          ? '新增，无原值'
-                          : WorkbenchFormat.reportRevisionValue(key, revision.before[key], { hoursApplicable })}
-                      </td>
-                      <td>{WorkbenchFormat.reportRevisionValue(key, revision.after[key], { hoursApplicable })}</td>
-                    </tr>
-                  ))}
-                  <tr>
-                    <th scope="row">临时顶班</th>
-                    <td>{cover.before}</td>
-                    <td>{cover.after}</td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-            <WorkbenchReference
-              entries={{
-                原设备编号: revision.before && revision.before.actual_machine_ref,
-                新设备编号: revision.after.actual_machine_ref,
-                原人员编号: revision.before && revision.before.actual_operator_ref,
-                新人员编号: revision.after.actual_operator_ref,
-              }}
-            />
-          </details>
-        );
-      })}
+      <ReportHistory history={history} hoursApplicable={hoursApplicable} />
     </details>
   );
 }
@@ -299,9 +234,7 @@ function SampleGroup({
         {label}
         {totalCount !== null ? '（' + totalCount + '）' : ''}
       </h4>
-      {!visibleSamples.length && (busy || hasData) && (
-        <EmptyState kind={busy ? 'loading' : 'empty'} title={busy ? '正在加载...' : '暂无记录'} />
-      )}
+      {hasData && !busy && !visibleSamples.length && <EmptyState title="暂无记录" />}
       {visibleSamples.map((sample) => (
         <Sample
           key={sample.sample_ref}

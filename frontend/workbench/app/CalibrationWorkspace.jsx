@@ -1,4 +1,5 @@
-import CalibrationAdoptionAction from './CalibrationAdoptionAction.jsx';
+import { Dialog as AdoptionDialog, Notice as AdoptionNotice } from './CalibrationAdoptionControls.jsx';
+import { useSession as useAdoptionSession } from './CalibrationAdoptionState.js';
 import CalibrationAPI from './CalibrationAPI.js';
 import CalibrationControls from './CalibrationControls.jsx';
 import CalibrationDetail from './CalibrationDetail.jsx';
@@ -388,6 +389,9 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
     }
   }
   const disabled = listState.loading || downloading || stale;
+  const detail = detailState.result && detailState.result.data;
+  const loading = listState.loading || detailState.loading;
+  const adoption = useAdoptionSession({ selected, detail, loading, stale, onStageRefresh: stageRefresh });
   // 错误正文就是通用“数据已更新”句时，只保留下面带保留说明的过期提示，不重复报两遍；具体原因照常显示。
   const shownError = listState.error || error,
     staleOnly = !!(stale && shownError && shownError.message === WorkbenchTerms.outcomes.stale);
@@ -411,17 +415,19 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
           <Button
             icon="refresh-cw"
             aria-label="刷新校准数据"
-            busy={listState.loading}
-            disabled={downloading}
+            disabled={listState.loading || downloading}
             onClick={reload}
           />
-          <CalibrationAdoptionAction
-            selected={selected}
-            detail={detailState.result && detailState.result.data}
-            loading={listState.loading || detailState.loading}
-            stale={stale}
-            onStageRefresh={stageRefresh}
-          />
+          <Button
+            icon="check"
+            className="btn primary"
+            reasonDisplay="tooltip"
+            reason={adoption.openReason}
+            onClick={adoption.openDialog}
+            aria-expanded={adoption.open}
+          >
+            预检采用
+          </Button>
           <Button
             icon="arrow-right"
             disabled={!data || disabled}
@@ -431,6 +437,18 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
           </Button>
         </div>
       </header>
+      {adoption.notice && (
+        <AdoptionNotice
+          value={adoption.notice.receipt}
+          leftScope={adoption.notice.leftScope}
+          onDismiss={adoption.dismissNotice}
+        />
+      )}
+      {adoption.open && (
+        <div className="plana calibration-adoption" data-calibration-adoption="true">
+          <AdoptionDialog session={adoption} detail={detail} loading={loading} stale={stale} />
+        </div>
+      )}
       <div className="ca-overview">
         <C.Filters
           value={input}
@@ -511,7 +529,6 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
           刷新
         </Button>
       )}
-      {listState.loading && <EmptyState kind="loading" title="正在读取校准记录" />}
       {notice && <p role="status">{notice}</p>}
       <div className={selected ? 'wb-detail-layout' : ''}>
         <div className="ca-list-pane">
@@ -548,10 +565,9 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
               </Button>
             </div>
           </div>
+          {listState.loading && <EmptyState kind="loading" title="正在读取校准记录" />}
           <C.Table
             rows={data ? data.items : []}
-            hasResult={Boolean(data)}
-            loading={listState.loading && !data}
             selected={selected}
             disabled={disabled}
             onPart={setPart}
@@ -577,7 +593,7 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
         {selected && (
           <CalibrationDetail
             result={detailState.result}
-            busy={detailState.loading || listState.loading}
+            busy={loading}
             error={detailState.error}
             stale={stale}
             selected={selected}

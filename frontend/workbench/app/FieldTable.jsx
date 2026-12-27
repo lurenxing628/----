@@ -61,6 +61,7 @@ function FieldTable({
           {tasks.map((task) => {
             const expanded = opened === task.task_ref;
             const rowDisabled = disabled && !(canCollapseOpened && expanded);
+            const planned = WorkbenchFormat.rangeParts(task.planned_start, task.planned_end);
             return (
               <tr key={task.task_ref} data-field-task={task.task_ref} data-selected={expanded || undefined}>
                 <td className="wb-col-key">
@@ -95,26 +96,22 @@ function FieldTable({
                   )}
                 </td>
                 <td>
-                  {C.date(task.planned_start)}
-                  <small>{C.date(task.planned_end)}</small>
+                  <span title={planned.startExact}>{planned.startText}</span>
+                  <small title={planned.endExact}>{planned.endText}</small>
                 </td>
                 <td data-field-quantity>
                   {C.display(task.execution.known_completed_quantity)} / {C.quantity(task.quantity)}
                   <small>批次 {C.quantity(task.batch_quantity)} 件</small>
-                  <small>
-                    {task.execution.unknown_record_count ? task.execution.unknown_record_count + ' 条数量待补' : ''}
-                  </small>
+                  {task.execution.unknown_record_count > 0 && (
+                    <small>{task.execution.unknown_record_count} 条数量待补</small>
+                  )}
                 </td>
                 <td>{C.display(task.execution.remaining_quantity)}</td>
                 <td>
                   <State value={task.execution.execution_state} />
-                  <small>
-                    {task.execution.data_quality === 'invalid'
-                      ? '需复核'
-                      : task.execution.data_quality === 'complete'
-                        ? ''
-                        : '资料待补'}
-                  </small>
+                  {task.execution.data_quality !== 'complete' && (
+                    <small>{task.execution.data_quality === 'invalid' ? '需复核' : '资料待补'}</small>
+                  )}
                   {task.execution.open_pause && <small data-field-open-pause>暂停中</small>}
                   {!task.execution.open_pause && task.execution.finish_estimate && (
                     <small data-field-finish-estimate>预计完工 {C.date(task.execution.finish_estimate)}</small>
@@ -122,6 +119,7 @@ function FieldTable({
                 </td>
                 <td className="wb-col-actions">
                   <Button
+                    data-wb-print-value
                     icon={expanded ? 'chevron-up' : 'chevron-down'}
                     aria-expanded={expanded}
                     aria-label={
@@ -134,8 +132,9 @@ function FieldTable({
                     }
                     disabled={rowDisabled}
                     onClick={() => onOpen(task.task_ref)}
-                  />{' '}
-                  <span>{task.execution.reports.length} 次</span>
+                  >
+                    {task.execution.reports.length} 次
+                  </Button>
                 </td>
               </tr>
             );

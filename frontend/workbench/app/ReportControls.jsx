@@ -1,12 +1,8 @@
 import React from './shared/runtime/react.js';
-import { Icon, ErrorBox, Button as BaseButton, Pager } from './ResourceControls.jsx';
+import { Icon, Button, Pager } from './ResourceControls.jsx';
 import ReportAPI from './ReportAPI.js';
 
-function Button({ className = '', ...props }) {
-  return <BaseButton {...props} className={'wb-action ' + className} />;
-}
-
-const names = () => ({
+const names = {
   batch_label: '批次',
   planned_end: '计划完工',
   finish_deviation_minutes: '完工偏差（分钟）',
@@ -17,7 +13,7 @@ const names = () => ({
   production_reports: '逐次报工数',
   production_report_count: '逐次报工数',
   data_quality: '完整性',
-});
+};
 // 「清除某个筛选」按钮的可读名字，不用内部键名。
 const scopeNames = {
   plan_finish_date_from: '计划完工起日',
@@ -209,7 +205,7 @@ function Scope({ value, onChange, choices = {}, busy }) {
           />
         </label>
         <div className="aw-scope-tools">
-          <Button icon="search" type="submit" busy={busy} aria-label="查询范围" className="primary" />
+          <Button icon="search" type="submit" disabled={busy} aria-label="查询范围" className="btn primary" />
           <Button
             icon={more ? 'chevron-up' : 'chevron-down'}
             aria-label="更多筛选"
@@ -339,7 +335,6 @@ function Page({ page, onChange, busy }) {
 
 // disabled：同 Tabs，改排序要接着当前结果的数据版本票。
 function Sort({ topic, state, onChange, disabled = false }) {
-  const labels = names();
   return (
     <>
       <label>
@@ -352,7 +347,7 @@ function Sort({ topic, state, onChange, disabled = false }) {
         >
           {ReportAPI.sorts[topic].map((key) => (
             <option value={key} key={key}>
-              {labels[key]}
+              {names[key]}
             </option>
           ))}
         </select>
@@ -373,7 +368,4 @@ function Sort({ topic, state, onChange, disabled = false }) {
   );
 }
 
-const ReportControls = { Scope, Tabs, Page, Sort, Button, Icon, ErrorBox };
-
-export { ReportControls, Scope, Tabs, Page, Sort, Button, Icon, ErrorBox };
-export default ReportControls;
+export { Scope, Tabs, Page, Sort };

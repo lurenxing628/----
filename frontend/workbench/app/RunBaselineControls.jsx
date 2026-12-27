@@ -202,7 +202,7 @@ function ComparisonList({ rows, chosen, onChoose, disabled, printing }) {
               </span>
               <span title={executorText}>{executorText}</span>
               <Button
-                icon="search"
+                icon="locate"
                 className="mini"
                 disabled={disabled}
                 aria-label={'原安排对照 ' + r.batch_label + ' ' + M.number(r.sequence) + ' ' + r.process_label}

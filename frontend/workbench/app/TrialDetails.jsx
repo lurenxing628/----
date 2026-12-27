@@ -344,7 +344,7 @@ function Editor({ data, task, commands, editSession, onRecheck }) {
               onReplay={editSession.replay}
             >
               <U.Button
-                icon="check"
+                icon="save"
                 className="btn primary"
                 type="submit"
                 busy={commands.busy}
@@ -354,7 +354,7 @@ function Editor({ data, task, commands, editSession, onRecheck }) {
                 保存调整
               </U.Button>
             </ResourceControls.CommandAction>
-            <U.Button icon="x" disabled={commands.busy} onClick={editSession.cancel}>
+            <U.Button disabled={commands.busy} onClick={editSession.cancel}>
               取消编辑
             </U.Button>
             <U.Button icon="refresh-cw" disabled={commands.busy || Boolean(commands.refreshing)} onClick={recheck}>
@@ -423,9 +423,7 @@ function Detail({
         <h3 ref={heading} tabIndex={-1}>
           工序详情
         </h3>
-        <U.Button icon="panel-right-close" onClick={onCollapse}>
-          收起详情
-        </U.Button>
+        <U.Button icon="x" aria-label="收起工序详情" onClick={onCollapse} />
       </header>
       <div ref={body} className="wb-gantt-detail-body" data-wb-scroll-key="trial-gantt-detail">
         {!task ? (

@@ -205,6 +205,7 @@ function RunAdoptionAction({
           preview={preview}
           draft={draft}
           busy={effectiveBusy}
+          submitting={busy}
           unconfirmed={unconfirmed}
           externalLocked={externalLocked}
           candidateDisplay={targetDisplay}

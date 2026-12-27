@@ -64,9 +64,8 @@ function Export({ result, initialSection, filterQuery, onRefresh }) {
   return (
     <>
       <Button
-        icon="download"
-        busy={exported.busy}
-        disabled={!result}
+        transfer="export"
+        disabled={!result || exported.busy}
         onClick={() => {
           setFormat('xlsx');
           setSection(initialSection);
@@ -79,7 +78,7 @@ function Export({ result, initialSection, filterQuery, onRefresh }) {
       {format && (
         <Modal
           title={'导出' + labels[initialSection]}
-          icon="download"
+          icon="file-output"
           onClose={cancel}
           footer={
             <>

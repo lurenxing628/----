@@ -403,24 +403,17 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
           </p>
         </div>
         <div className="mo-actions">
+          <Button icon="refresh-cw" aria-label="刷新资料" onClick={refresh} />
           <Button
-            reasonDisplay="inline"
-            className="btn mo-icon"
-            icon="refresh-cw"
-            aria-label="刷新资料"
-            onClick={refresh}
-          />
-          <Button
-            reasonDisplay="inline"
             transfer="export"
-            disabled={!read.result || exported.busy}
+            disabled={!read.result}
+            busy={exported.busy}
             reason={exportStale ? '资料数据已更新，请先点「刷新资料」后再导出。' : ''}
             onClick={exportRows}
           >
             导出筛选结果
           </Button>
           <Button
-            reasonDisplay="inline"
             className="btn primary"
             reason={maintainReason}
             onClick={async () => {
@@ -504,13 +497,7 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
               onChange={(event) => setSearch(event.target.value)}
             />
           </label>
-          <Button
-            reasonDisplay="inline"
-            type="submit"
-            icon="search"
-            className="btn mo-icon"
-            aria-label="执行基础资料搜索"
-          />
+          <Button type="submit" icon="search" aria-label="执行基础资料搜索" />
           <label>
             排序
             <select
@@ -530,19 +517,12 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
             </select>
           </label>
           <Button
-            reasonDisplay="inline"
             icon="chevron-down"
-            className={'btn mo-icon' + (scope.direction === 'asc' ? ' mo-sort-asc' : '')}
+            className={'btn' + (scope.direction === 'asc' ? ' mo-sort-asc' : '')}
             aria-label={scope.direction === 'asc' ? '切换为降序' : '切换为升序'}
             onClick={() => filter({ direction: scope.direction === 'asc' ? 'desc' : 'asc' })}
           />
-          <Button
-            reasonDisplay="inline"
-            className="btn mo-icon"
-            icon="x"
-            aria-label="清除基础资料筛选"
-            onClick={clearFilters}
-          />
+          <Button icon="x" aria-label="清除基础资料筛选" onClick={clearFilters} />
         </form>
         {column && (
           <form
@@ -565,10 +545,10 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
                 onChange={(event) => setColumnText(event.target.value)}
               />
             </label>
-            <Button reasonDisplay="inline" type="submit" icon="search">
+            <Button type="submit" icon="search">
               应用列筛选
             </Button>
-            <Button reasonDisplay="inline" icon="x" aria-label="关闭列筛选" onClick={() => setColumn(null)} />
+            <Button icon="x" aria-label="关闭列筛选" onClick={() => setColumn(null)} />
           </form>
         )}
         {Object.keys(scope.column_filters).length > 0 && (

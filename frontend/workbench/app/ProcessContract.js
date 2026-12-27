@@ -20,7 +20,7 @@ const columns = sorts.map(([key, title], index) => ({
   key,
   title,
   numeric: key === 'operation_count',
-  width: [140, 150, 90, 350][index],
+  width: [140, 150, 110, 350][index],
 }));
 const groupIndex = (groups) => new Map(groups.map((row) => [row.ref, row]));
 function groupCycle(row, groups) {

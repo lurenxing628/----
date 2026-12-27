@@ -333,6 +333,7 @@ function ProcessSupplierReassignDialog({ request, command, onClose, onCommitted 
               >
                 {data && (
                   <Button
+                    busy={command.busy}
                     icon="truck"
                     className="btn primary"
                     disabled={locked || preview.loading}

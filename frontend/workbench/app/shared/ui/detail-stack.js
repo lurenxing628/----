@@ -1,10 +1,6 @@
 import React from '../runtime/react.js';
 
-// 主区与右侧详情两栏能否并排：容器内容宽 ≥ 主区最小可读宽 + 详情宽 + 两栏实际间距时并排，否则上下堆叠。
-// 每次实测都重读容器自身的计算样式：
-// - 内容宽 = 容器边框盒宽 − 左右边框 − 左右内边距（甘特展开浮层带边框与内边距，这部分不归两栏）；
-// - 两栏间距取容器实际的 column-gap（各布局可以改写，报表结果区是 0）；
-// - --wb-main-min / --wb-detail-w 只在 00-tokens.css 定义，JS 不另存常量；各布局容器都显式写了 gap。
+// 展开浮层也按容器内容宽度计算，各工作区可覆盖主区最小可读宽度。
 function stacked(container) {
   const style = getComputedStyle(container),
     px = (value) => parseFloat(value);

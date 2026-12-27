@@ -179,7 +179,7 @@ function PlanExportUI({ result, taskFacts, query, disabled }) {
       <Button
         transfer="export"
         reason={reason}
-        busy={busy}
+        disabled={busy}
         onClick={() => {
           setFormat('csv');
           setNotice('');
@@ -197,20 +197,20 @@ function PlanExportUI({ result, taskFacts, query, disabled }) {
       {format && current && (
         <Modal
           title="导出计划"
-          icon="download"
+          icon="file-output"
           onClose={cancel}
           footer={
             <>
               <Button onClick={cancel}>{busy ? '取消导出' : '取消'}</Button>
               {(stale || incompleteMatch) && (
-                <Button icon="refresh-cw" busy={busy} onClick={recheck}>
+                <Button icon="refresh-cw" disabled={busy} onClick={recheck}>
                   刷新计划
                 </Button>
               )}
               <Button
                 transfer="export"
                 className="btn primary"
-                busy={busy}
+                busy={busy && !downloadBlocked}
                 disabled={downloadBlocked}
                 reason={downloadReason}
                 onClick={download}

@@ -49,7 +49,7 @@ function Support({ targets, onSupport, compact = false }) {
         return (
           <Button
             key={index}
-            icon="search"
+            icon="chevron-right"
             className="btn link"
             aria-label={label}
             title={target.label || label}
@@ -429,7 +429,7 @@ function Panel({ data, stale, actionsLocked = false, onSelect, onSupport }) {
           <h3>{selected ? '本次建议：' + selected.label : '本次排产暂无推荐方案'}</h3>
           {selected && (
             <Button
-              icon="search"
+              icon="chevron-right"
               className="btn link"
               aria-label={'查看推荐方案：' + selected.label}
               disabled={actionsLocked}

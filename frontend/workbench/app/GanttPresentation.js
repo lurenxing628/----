@@ -717,6 +717,7 @@ const GanttPresentation = {
 };
 export {
   GanttPresentation,
+  fitText,
   PRINT_WIDTH,
   attrSelector,
   timelineZoomStep,

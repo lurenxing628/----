@@ -7,7 +7,7 @@ import { useWriteBasis } from './shared/session/write-basis.js';
 import { usePublishedPreview } from './shared/session/preview-session.js';
 import { useWriteSettlement } from './shared/session/write-settlement.js';
 import { isEntityNotFound, useSubjectLifecycle } from './shared/session/subject-lifecycle.js';
-import { Button, Modal, ErrorBox, Icon, Pager, Field, useFormErrorReveal } from './ResourceControls.jsx';
+import { Button, Modal, ErrorBox, Search, Pager, Field, useFormErrorReveal } from './ResourceControls.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchPageContext from './WorkbenchPageContext.jsx';
 import WorkbenchNavigation from './WorkbenchNavigation.js';
@@ -683,13 +683,7 @@ function BatchWorkspace({ initialContext, onNav }) {
         />
       ) : (
         <>
-          <div
-            className="batch-list-controls"
-            data-filtered={
-              Boolean(scope.status || scope.ready_status || columnFilterCount || scope.focus || scope.batch_ids) ||
-              undefined
-            }
-          >
+          <div className="batch-list-controls">
             <form
               className="toolbar"
               onSubmit={(event) => {
@@ -698,25 +692,23 @@ function BatchWorkspace({ initialContext, onNav }) {
               }}
             >
               <h2 className="wb-page-title">批次列表</h2>
-              <label className="search">
-                <Icon name="search" />
-                <input
-                  type="search"
-                  aria-label="搜索批次号、计划号、图号、零件名"
-                  placeholder="搜索批次号、计划号、图号、零件名…"
-                  value={query}
-                  disabled={blocked}
-                  onChange={(event) => setQuery(event.target.value)}
-                />
-              </label>
+              <Search
+                aria-label="搜索批次号、计划号、图号、零件名"
+                placeholder="批次号、计划号、图号、零件名"
+                value={query}
+                disabled={blocked}
+                onChange={(event) => setQuery(event.target.value)}
+              />
               <Button type="submit" icon="search" disabled={blocked}>
                 搜索
               </Button>
               <Button icon="filter" disabled={blocked} onClick={() => setDialog({ type: 'filters' })}>
                 筛选
               </Button>
+              <Button icon="x" disabled={blocked} onClick={clearFilters}>
+                清除全部筛选
+              </Button>
               <Button icon="refresh-cw" aria-label="刷新批次列表" disabled={blocked} onClick={refreshFirstPage} />
-              <span className="tb-spacer" />
               <div className="batch-list-actions">
                 <Button
                   transfer="import"
@@ -741,34 +733,6 @@ function BatchWorkspace({ initialContext, onNav }) {
                   新增批次
                 </Button>
               </div>
-            </form>
-            <div className="toolbar">
-              {[
-                ['status', B.statuses],
-                ['ready_status', B.ready],
-              ].map(
-                ([key]) =>
-                  scope[key] && (
-                    <Button
-                      key={key}
-                      icon="x"
-                      data-wb-print-value
-                      disabled={blocked}
-                      onClick={() => filter({ [key]: undefined })}
-                    >
-                      {B.label(key, scope[key])}
-                    </Button>
-                  ),
-              )}
-              {columnFilterCount > 0 && <span>列筛选 {columnFilterCount} 项</span>}
-              {(scope.focus || scope.batch_ids) && (
-                <span>
-                  已定位{scope.focus === 'gaps' ? '工序缺项' : scope.focus === 'unready' ? '未齐套' : '指定批次'}
-                </span>
-              )}
-              <Button icon="x" disabled={blocked} onClick={clearFilters}>
-                清除全部筛选
-              </Button>
               {onNav && (
                 <Button
                   icon={returnTarget ? 'arrow-left' : 'arrow-right'}
@@ -785,7 +749,31 @@ function BatchWorkspace({ initialContext, onNav }) {
                   {!returnTarget ? '下一步 · 去排产' : returnTarget.view === 'dashboard' ? '返回值班台' : '返回排产'}
                 </Button>
               )}
-            </div>
+            </form>
+            {(scope.status || scope.ready_status || columnFilterCount > 0 || scope.focus || scope.batch_ids) && (
+              <div className="toolbar">
+                {['status', 'ready_status'].map(
+                  (key) =>
+                    scope[key] && (
+                      <Button
+                        key={key}
+                        icon="x"
+                        data-wb-print-value
+                        disabled={blocked}
+                        onClick={() => filter({ [key]: undefined })}
+                      >
+                        {B.label(key, scope[key])}
+                      </Button>
+                    ),
+                )}
+                {columnFilterCount > 0 && <span>列筛选 {columnFilterCount} 项</span>}
+                {(scope.focus || scope.batch_ids) && (
+                  <span>
+                    已定位{scope.focus === 'gaps' ? '工序缺项' : scope.focus === 'unready' ? '未齐套' : '指定批次'}
+                  </span>
+                )}
+              </div>
+            )}
           </div>
           <BatchTable
             rows={data ? data.entities : []}

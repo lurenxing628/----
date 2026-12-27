@@ -135,7 +135,6 @@ function Candidates({ catalog, initialContext, onState, selectedBatch, onSelectB
           {choice.run_ref && (
             <Button
               data-wb-print-value
-              reasonDisplay="inline"
               icon="calendar-days"
               aria-expanded={rangeOpen}
               aria-controls="dashboard-comparison-range"
@@ -153,7 +152,7 @@ function Candidates({ catalog, initialContext, onState, selectedBatch, onSelectB
               {choiceRange ? choiceRange.text : '时间范围'}
             </Button>
           )}
-          <Button reasonDisplay="inline" icon="refresh-cw" aria-label="刷新候选方案比较" onClick={refresh} />
+          <Button icon="refresh-cw" aria-label="刷新候选方案比较" onClick={refresh} />
         </div>
       </div>
       <label className="dy-run-picker">
@@ -185,7 +184,7 @@ function Candidates({ catalog, initialContext, onState, selectedBatch, onSelectB
             ? '：' + shown.batches.find((row) => row.batch_ref === issueBatchRef).batch_id
             : ''}
           。
-          <Button reasonDisplay="inline" className="mini" icon="x" onClick={() => onSelectBatch(null)}>
+          <Button className="mini" icon="x" onClick={() => onSelectBatch(null)}>
             清除批次筛选
           </Button>
         </div>
@@ -245,7 +244,7 @@ function Candidates({ catalog, initialContext, onState, selectedBatch, onSelectB
               onChange={(event) => setRange({ ...range, end: event.target.value })}
             />
           </label>
-          <Button reasonDisplay="inline" icon="check" type="submit">
+          <Button icon="check" type="submit">
             应用范围
           </Button>
         </form>
@@ -261,12 +260,7 @@ function Candidates({ catalog, initialContext, onState, selectedBatch, onSelectB
             onSelect={onSelectBatch}
           />
           <div className="dy-tools">
-            <Button
-              reasonDisplay="inline"
-              icon="chart-gantt"
-              disabled={comparisonBusy}
-              onClick={() => setSummaryOf(result)}
-            >
+            <Button icon="chart-gantt" disabled={comparisonBusy} onClick={() => setSummaryOf(result)}>
               查看方案摘要
             </Button>
           </div>
