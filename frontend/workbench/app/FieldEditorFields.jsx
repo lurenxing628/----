@@ -34,6 +34,7 @@ function FieldEditorFields({
   first,
   change,
   error,
+  sharedErrorId,
 }) {
   const Field = ResourceControls.Field;
   const readonly = (key) => disabled || C.fieldReadonly(task, record, action, key);
@@ -43,6 +44,7 @@ function FieldEditorFields({
       value={draft[key]}
       disabled={readonly(key)}
       error={error}
+      sharedErrorId={sharedErrorId}
       selectedMeta={selectedResources[key] || null}
       refreshedMeta={(refreshedResources && refreshedResources[key]) || null}
       onChange={(value, meta) => change(key, value, meta)}
@@ -228,6 +230,11 @@ function FieldEditorFields({
               </div>
               {choices('actual_machine_ref', '实际设备', 'machine')}
               {choices('actual_operator_ref', '实际人员', 'operator')}
+              {sharedErrorId && (
+                <span id={sharedErrorId} className="field-resource-tools wb-field-error">
+                  {error.message}
+                </span>
+              )}
             </>
           )}
           {record && record.temporary_cover && (

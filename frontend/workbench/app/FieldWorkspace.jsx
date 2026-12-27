@@ -1009,7 +1009,7 @@ function FieldWorkspace({ onNavigate, initialContext }) {
         disabled={blocked || read.loading}
         summary={shownData && shownData.summary}
       />
-      <ErrorBox error={read.error} />
+      {!(files && session.phase === 'done') && <ErrorBox error={read.error} />}
       {editorOutOfScope && editor && !detailTaskRef && (
         <div className="field-note field-error" role="alert">
           <p>当前正在编辑的任务已不在当前筛选范围内，暂存编辑无法在当前列表继续。</p>
@@ -1081,7 +1081,7 @@ function FieldWorkspace({ onNavigate, initialContext }) {
           scope={shownData ? shownData.scope : effectiveScope}
           returnContext={pageContext}
           snapshot={read.shown && read.shown.meta.snapshot_ref}
-          parentError={read.error}
+          listFailed={!!read.error}
           command={command}
           editor={editor}
           retained={detailEntry ? detailEntry.retained : undefined}

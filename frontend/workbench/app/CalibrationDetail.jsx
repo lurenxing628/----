@@ -8,8 +8,6 @@ import WorkbenchFormat, { currentReportValue } from './WorkbenchFormat.js';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import WorkbenchTerms from './WorkbenchTerms.js';
 
-const isStale = (err) => Boolean(err && (err.code === 'snapshot_stale' || err.code === 'calibration_source_changed'));
-
 function Refs({ rows }) {
   // 编号、版本号一律进折叠的「编号」区，正文只留人看得懂的内容。
   const visible = [],
@@ -90,7 +88,7 @@ function Report({ report }) {
   );
 }
 
-function Sample({ sample, opened, onOpen, templateRef, bound, stale, onStale }) {
+function Sample({ sample, opened, onOpen, templateRef, bound, stale, routeReadError }) {
   const state = sample.selected ? '可用记录' : sample.template_operation_ref === null ? '未关联模板' : '已关联但剔除';
   const reportCount = sample.report_refs.length;
   const snapshotRef = bound && bound.snapshot_ref;
@@ -108,9 +106,8 @@ function Sample({ sample, opened, onOpen, templateRef, bound, stale, onStale }) 
         setReportsState({ key: requestKey, loading: false, reports: response.data.reports, error: null });
       })
       .catch((err) => {
-        if (controller.signal.aborted || err.name === 'AbortError') return;
-        setReportsState({ key: requestKey, loading: false, reports: null, error: err });
-        if (isStale(err) && onStale) onStale();
+        if (controller.signal.aborted) return;
+        setReportsState({ key: requestKey, loading: false, reports: null, error: routeReadError(err) });
       });
     return () => controller.abort();
   }, [opened, reportCount, requestKey, stale]);
@@ -192,7 +189,7 @@ function SampleGroup({
   templateRef,
   bound,
   stale,
-  onStale,
+  routeReadError,
   busy,
 }) {
   const [paging, setPaging] = React.useState({ page: 1, size: 10 });
@@ -244,7 +241,7 @@ function SampleGroup({
           templateRef={templateRef}
           bound={bound}
           stale={stale}
-          onStale={onStale}
+          routeReadError={routeReadError}
         />
       ))}
       {showPager && (
@@ -271,7 +268,7 @@ function Detail({
   sampleRef,
   onSample,
   onSamplePage,
-  onStale,
+  routeReadError,
   onClose,
   onRefresh,
   stale,
@@ -419,7 +416,7 @@ function Detail({
           templateRef={selected}
           bound={bound}
           stale={stale}
-          onStale={onStale}
+          routeReadError={routeReadError}
           busy={busy}
         />
       ))}

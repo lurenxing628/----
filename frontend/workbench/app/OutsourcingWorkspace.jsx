@@ -10,7 +10,7 @@ import WorkbenchTerms from './WorkbenchTerms.js';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import { ref48, failure } from './shared/contract/kit.js';
 import { useQuery } from './shared/session/query.js';
-import { useWriteSettlement } from './shared/session/write-settlement.js';
+import { pageReadError, useWriteSettlement } from './shared/session/write-settlement.js';
 
 // 登记详情与核实历史：同一条登记翻页、刷新与写后重读期间接着显示它上一次读回的历史（shown），「登记到货 / 更正」与翻页只认这次读取的结果，读回前禁用。
 // 历史查看状态锚在父页的刷新次数（revision）上，渲染时就地判定：父页刷新或写后重读就回到第 1 页、丢掉旧读票，每页条数照旧。
@@ -233,7 +233,7 @@ function Content({ outsourcingRef, batchRef, operationRef, returnTo, backAction 
         </div>
       </div>
       {notice && <SavedNotice notice={notice} onClose={() => setNotice(null)} />}
-      <ErrorBox error={read.error} />
+      <ErrorBox error={pageReadError(read.error, settlement.error)} />
       {read.loading && !shown && <EmptyState kind="loading" title="正在读取外协登记" />}
       {data && (
         <>

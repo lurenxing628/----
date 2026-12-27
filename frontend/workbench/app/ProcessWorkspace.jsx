@@ -8,7 +8,7 @@ import S from './shared/session/command-session.js';
 import APSProcessAPI from './ProcessAPI.js';
 import { useQuery } from './shared/session/query.js';
 import { useWriteBasis } from './shared/session/write-basis.js';
-import { useWriteSettlement } from './shared/session/write-settlement.js';
+import { pageReadError, useWriteSettlement } from './shared/session/write-settlement.js';
 import { Button, Search, Issues, EmptyState } from './ResourceControls.jsx';
 import FileButtons from './ProcessControls.jsx';
 import { scopeKeys as readScopeKeys } from './ProcessReadView.js';
@@ -42,9 +42,9 @@ function Pipeline({ entity }) {
     </div>
   );
 }
-function TableEmpty({ loading, error, filtered, onClear, onRetry }) {
+function TableEmpty({ loading, failed, error, filtered, onClear, onRetry }) {
   if (loading) return <EmptyState kind="loading" title="正在读取零件工艺" />;
-  if (error)
+  if (failed)
     return (
       <EmptyState
         kind="error"
@@ -79,6 +79,7 @@ function ProcessTable({
   onDelete,
   disabled,
   loading,
+  failed,
   error,
   scope,
   onSort,
@@ -277,6 +278,7 @@ function ProcessTable({
               <td colSpan={P.columns.length + 2}>
                 <TableEmpty
                   loading={loading}
+                  failed={failed}
                   error={error}
                   onClear={onClear}
                   onRetry={onRetry}
@@ -544,7 +546,8 @@ function ProcessWorkspace({ onCommitted, onNavigate, admittedContext, rememberEn
         onDelete={(refs) => action('bulk', refs)}
         disabled={blocked}
         loading={list.loading}
-        error={list.error}
+        failed={!!list.error}
+        error={pageReadError(list.error, fileSettlement.error)}
         scope={effectiveScope}
         onSort={sortBy}
         onFilter={columnFilter}

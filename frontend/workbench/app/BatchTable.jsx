@@ -128,6 +128,7 @@ function BatchTable({
   onFilter,
   onClear,
   onRetry,
+  failed,
   error,
   loading,
   disabled,
@@ -391,11 +392,11 @@ function BatchTable({
               <tr>
                 <td colSpan={B.columns.length + 2}>
                   <EmptyState
-                    kind={loading ? 'loading' : error ? 'error' : filtered ? 'filtered' : 'empty'}
+                    kind={loading ? 'loading' : failed ? 'error' : filtered ? 'filtered' : 'empty'}
                     error={error}
-                    title={loading ? '正在读取批次…' : error || filtered ? undefined : '暂无批次'}
+                    title={loading ? '正在读取批次…' : failed || filtered ? undefined : '暂无批次'}
                     action={
-                      error ? (
+                      failed ? (
                         <Button onClick={onRetry}>刷新</Button>
                       ) : filtered ? (
                         <Button onClick={onClear}>清除筛选</Button>

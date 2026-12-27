@@ -2,13 +2,11 @@ import APSProcessAPI from './ProcessAPI.js';
 import P from './ProcessContract.js';
 import { ProcessSourcePicker, supplierChoice } from './ProcessSourceEditor.jsx';
 import E from './ProcessStageEditor.jsx';
-import { Button, CommandAction, FieldCell, Modal, useFormErrorReveal, useRevealSignal } from './ResourceControls.jsx';
-import { Feedback } from './ResourceForms.jsx';
+import { Button, CommandAction, FieldCell, Modal, useRevealSignal } from './ResourceControls.jsx';
 import C from './resource-contract.js';
 import { failure, parseDecimalText, reconcileNotice, sameNumText, sameRefSet } from './shared/contract/kit.js';
 import React, { createPortal } from './shared/runtime/react.js';
 import { rejectSent } from './shared/session/command-session.js';
-import { usePublishedPreview } from './shared/session/preview-session.js';
 
 const build = () => ({ groups: [], discard_group_refs: [] });
 function sameGroupDraft(a, b) {
@@ -158,23 +156,14 @@ function ProcessGroupEditor({
   const serial = React.useRef(0),
     reviewRoot = React.useRef(null),
     bodyRef = React.useRef(null),
-    commandFeedbackRef = React.useRef(null),
-    stageErrorRef = React.useRef(null),
     locate = useRevealSignal();
-  // 确认保存送出的是这份预检签出的写票；确认被拒或重检被服务端明确拒绝即撤下（规则见 preview-session.js）。
-  const previewSession = usePublishedPreview({
-    intent: command,
-    guardOwner,
-    getSubject: () => entity.ref,
-    tokenOf: (value) => value.response.data.write_context.write_token,
-  });
+  const previewSession = E.useStagePreview(command, model.stageCommand, guardOwner, entity.ref);
   const checking = previewSession.loading;
   const preview = previewSession.value;
   const blocked = disabled || command.busy || command.refreshing || command.phase === 'done';
   const editLocked = blocked || retired || checking || Boolean(command.unconfirmed);
   const current = draft.groups.find((row) => row.key === editing);
-  // 本页预检的错误优先；否则是上次确认保存被拒的错误。
-  const shownError = model.error || command.error;
+  const { shownError } = model;
   const fieldErrors = C.fieldErrors(shownError);
   const isSupplierQualificationError =
     Boolean(shownError) &&
@@ -192,17 +181,28 @@ function ProcessGroupEditor({
     return fieldErrors.filter((field) => paths.has(field.path));
   }
   const currentIndex = current ? draft.groups.indexOf(current) : -1;
-  const currentErrors = current ? groupErrorFields(current, currentIndex) : [];
-  const currentErrorPaths = new Set(currentErrors.map((field) => field.path));
+  const rowErrors = draft.groups.map(groupErrorFields);
+  const currentErrors = current ? rowErrors[currentIndex] : [];
   const currentSupplierField = isSupplierQualificationError
     ? currentErrors.find((field) => field.path.endsWith('.supplier_ref')) || null
     : null;
+  const memberPaths = new Map();
+  if (currentErrors.length) {
+    const errors = new Set(currentErrors.map((field) => field.path));
+    for (const row of paging.rows) {
+      const prefix = 'operations.' + row.ref + '.';
+      const key = memberErrorKeys.find((key) => errors.has(prefix + key));
+      if (key) memberPaths.set(row.ref, prefix + key);
+    }
+  }
+  // 整组拒绝会标出全部成员；当前组的成员都被筛掉时，才由总框说明成员错误。
+  const paths = rowErrors.flatMap((fields, index) => {
+    if (index === currentIndex && !memberPaths.size && !currentSupplierField) return [totalPath(index)];
+    return fields.map((field) => field.path);
+  });
   const errorTarget = current
     ? E.errorPage({ fields: currentErrors }, operations, paging.page.size, memberErrorKeys)
     : null;
-  useFormErrorReveal({ error: model.error, scopeRef: bodyRef, feedbackRef: stageErrorRef, active: !picker });
-  useFormErrorReveal({ error: command.error, scopeRef: bodyRef, feedbackRef: commandFeedbackRef, active: !picker });
-  useFormErrorReveal({ error: locate.signal, scopeRef: bodyRef, feedbackRef: stageErrorRef, active: !picker });
   const validPreview =
     !retired &&
     !model.loadFailed &&
@@ -271,14 +271,13 @@ function ProcessGroupEditor({
   function edit(next) {
     previewSession.clear();
     model.edit(next);
-    command.clearRejection();
   }
   function patch(values) {
     edit((old) => ({ ...old, groups: old.groups.map((row) => (row.key === editing ? { ...row, ...values } : row)) }));
   }
   function openDraftGroup(row, index) {
     setEditing(row.key);
-    const targetField = groupErrorFields(row, index)[0];
+    const targetField = rowErrors[index][0];
     if (!targetField) return;
     const memberTarget = E.errorPage({ fields: [targetField] }, operations, paging.page.size, memberErrorKeys);
     if (memberTarget) {
@@ -375,13 +374,7 @@ function ProcessGroupEditor({
   }
   async function save() {
     if (command.unconfirmed || !confirmable) return;
-    await command.submit(
-      'process',
-      'groups_confirm',
-      entity.ref,
-      validPreview.response.data.write_context,
-      validPreview.body,
-    );
+    await model.submit(validPreview.response.data.write_context, validPreview.body);
   }
   async function reloadLatest() {
     if (blocked || retired || checking || model.busy) return;
@@ -395,7 +388,7 @@ function ProcessGroupEditor({
       {
         canCommit: () => staged.commit(),
         onCommit: () => {
-          if (model.commitReload(staged.fresh)) command.clearRejection({ includeStale: true });
+          model.commitReload(staged.fresh);
         },
         onError: (problem) => {
           model.setError(problem);
@@ -405,9 +398,8 @@ function ProcessGroupEditor({
   }
   function acceptLatest() {
     if (retired) return;
-    const advanced = model.accept();
+    model.accept();
     previewSession.clear();
-    if (advanced) command.clearRejection({ includeStale: true });
   }
   const feedbackModel = { ...model, reload: reloadLatest, accept: acceptLatest };
   const editedRefs = new Set(draft.groups.map((row) => row.ref).filter(Boolean)),
@@ -433,7 +425,7 @@ function ProcessGroupEditor({
         icon="chart-gantt"
         onClose={close}
         locked={blocked || checking}
-        suspended={!!picker}
+        suspended={!!picker || discard}
         footer={
           <>
             <Button disabled={blocked || checking} onClick={close}>
@@ -527,8 +519,8 @@ function ProcessGroupEditor({
             <section>
               <h3>本次新增 / 修改</h3>
               {draft.groups.map((row, index) => {
-                const ownedField = row.key === editing ? null : groupErrorFields(row, index)[0] || null;
-                // 正在编辑的组由下方对应可操作控件认领错误，其余组由本行「编辑」按钮认领，保证每条路径唯一归属。
+                // 同一次拒绝涉及整组多道工序时，收起的组只在「编辑」入口显示一次。
+                const ownedField = index === currentIndex ? null : rowErrors[index][0];
                 return (
                   <div className="toolbar" key={row.key}>
                     <span>
@@ -579,14 +571,7 @@ function ProcessGroupEditor({
                         !removedRefs.has(row.external_group_ref);
                       const checked = current.operation_refs.includes(row.ref);
                       const unavailable = row.source !== 'external' || elsewhere || !!occupied;
-                      const checkboxErrorPath = checked
-                        ? currentErrorPaths.has('operations.' + row.ref + '.external_group_ref')
-                          ? 'operations.' + row.ref + '.external_group_ref'
-                          : !isSupplierQualificationError &&
-                              currentErrorPaths.has('operations.' + row.ref + '.supplier_ref')
-                            ? 'operations.' + row.ref + '.supplier_ref'
-                            : null
-                        : null;
+                      const checkboxErrorPath = memberPaths.get(row.ref);
                       // 成员不连续、重叠或原供应商不一致报在成员勾选框（整组选商资格错误由下方「选择整组供应商」按钮认领）。
                       // 本地已勾选但已失效的工序保持可取消勾选，避免死锁。
                       return (
@@ -684,16 +669,15 @@ function ProcessGroupEditor({
               最新资料中有外协组或工序已失效。继续编辑后会移除失效组的草稿和失效工序选择，保留仍有效的组草稿。
             </p>
           )}
-          <div ref={commandFeedbackRef}>
-            <Feedback command={command} />
-          </div>
           <E.Feedback
             model={feedbackModel}
             disabled={blocked || checking}
             paging={paging}
             target={errorTarget}
             locate={locate}
-            errorRef={stageErrorRef}
+            scopeRef={bodyRef}
+            active={!picker && !discard}
+            paths={paths}
           />
           {validPreview && (
             <section role="status" ref={reviewRoot} tabIndex={-1}>
@@ -725,29 +709,24 @@ function ProcessGroupEditor({
               </div>
             </section>
           )}
-          {discard && ((!retired && model.dirty) || command.unconfirmed) && (
-            <section className="match-note is-block" role="alert">
-              <p>{command.unconfirmed ? '上次外协组保存尚未收到结果，离开前请先核对。' : '本次外协组修改尚未保存。'}</p>
-              <Button disabled={blocked} onClick={() => setDiscard(false)}>
-                继续编辑
-              </Button>
-              <Button
-                className="btn danger"
-                disabled={blocked}
-                onClick={() => {
-                  previewSession.cancel();
-                  if (command.unconfirmed) command.abandon();
-                  else if (!command.reset()) return;
-                  onDirty('groups', false);
-                  onClose();
-                }}
-              >
-                放弃修改并返回
-              </Button>
-            </section>
-          )}
         </div>
       </Modal>
+      {discard && (
+        <E.DiscardDialog
+          title="放弃本次修改并返回工时？"
+          confirmLabel="放弃修改并返回"
+          onCancel={() => setDiscard(false)}
+          onDiscard={() => {
+            if (command.unconfirmed) command.abandon();
+            else if (model.stageCommand && !command.reset()) return;
+            onClose();
+          }}
+        >
+          {command.unconfirmed
+            ? '上次外协组保存尚未收到结果，放弃后将无法核对本次结果。请先继续编辑并点「重试并核对结果」。'
+            : '本次外协组修改尚未保存。'}
+        </E.DiscardDialog>
+      )}
       {picker && (
         <ProcessSourcePicker
           target={picker}

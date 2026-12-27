@@ -148,7 +148,6 @@ function FieldEditor({ task, record, action, basis, command, retained, refreshin
           : basisStale
             ? '本页数据已过期，请点「刷新数据」后再保存。'
             : C.blocked(context, action);
-  const shownError = error || command.error;
   React.useEffect(() => {
     form.current.scrollIntoView({ block: 'start', inline: 'nearest' });
     const target = first.current.disabled
@@ -156,24 +155,21 @@ function FieldEditor({ task, record, action, basis, command, retained, refreshin
       : first.current;
     if (target) target.focus({ preventScroll: true });
   }, []);
-  // 人员缺这台设备授权、技能又对得上时服务端拒绝并请用户二选一；选完是改了载荷的新提交（换新操作编号），
-  // 「返回修改」只收起弹窗，标红的设备和人员留在表单上。
+  // 授权选择归弹窗，返回修改后由设备和人员共同指向一条说明。
   const [choiceDismissed, setChoiceDismissed] = React.useState(null);
-  const askCoverChoice =
-    command.phase === 'rejected' &&
-    command.error &&
-    command.error.code === C.coverChoiceCode &&
-    command.error !== choiceDismissed;
+  const choiceId = React.useId();
+  const returnedChoice = command.error && command.error === choiceDismissed;
+  const askCoverChoice = command.error?.code === C.coverChoiceCode && !returnedChoice;
+  const formCommandError = askCoverChoice ? null : command.error;
   ResourceControls.useFormErrorReveal({
     error,
     scopeRef: form,
     feedbackRef: localFeedbackRef,
   });
   ResourceControls.useFormErrorReveal({
-    error: command.error,
+    error: formCommandError,
     scopeRef: form,
     feedbackRef: commandFeedbackRef,
-    active: !askCoverChoice,
   });
   const submittedNext = React.useRef(false);
   function change(key, value, selectedMeta) {
@@ -305,10 +301,11 @@ function FieldEditor({ task, record, action, basis, command, retained, refreshin
           first,
           change,
         }}
-        error={shownError}
+        error={error || formCommandError}
+        sharedErrorId={returnedChoice ? choiceId : undefined}
       />
       <ErrorBox ref={localFeedbackRef} error={error} excludePaths={mapped} />
-      <Feedback ref={commandFeedbackRef} command={command} excludePaths={mapped} />
+      {!askCoverChoice && <Feedback ref={commandFeedbackRef} command={command} excludePaths={mapped} />}
       <div className="field-footer wb-action-row">
         <Button onClick={onClose} disabled={command.busy}>
           取消

@@ -9,13 +9,10 @@ import WorkbenchGuards from './WorkbenchGuards.js';
 import { WorkbenchError } from './WorkbenchReferences.jsx';
 
 function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
-  const [confirming, setConfirming] = React.useState(false);
   const [confirmationData, setConfirmationData] = React.useState(null);
   const [submitting, setSubmitting] = React.useState(false);
   const [failure, setFailure] = React.useState(NO_FAILURE);
   const [acceptedRun, setAcceptedRun] = React.useState(null);
-  // 预览答复这份检查结果已经开始过排产（409 input_already_used）时记下它：这张检查票不能再核对，只能重新排产检查换新票。
-  const [usedInput, setUsedInput] = React.useState(null);
   const runKey = useIntentKey('run');
   const alive = React.useRef(false),
     locked = React.useRef(false),
@@ -28,11 +25,10 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
   const inputRef = preflight ? preflight.input_ref : null;
   const hasBlockers = Boolean(preflight && preflight.blockers.length > 0);
   const acceptedRunRef = acceptedRun && acceptedRun.inputRef === inputRef ? acceptedRun.runRef : null;
-  const inputUsed = inputRef !== null && usedInput === inputRef;
   activeInput.current = inputRef;
   const unconfirmed = runKey.unconfirmed;
   const guardOwner = WorkbenchGuards.useDirtyGuard({
-    dirty: confirming && (submitting || unconfirmed),
+    dirty: Boolean(confirmationData) && (submitting || unconfirmed),
     message: submitting ? '正在提交排产，离开前请等待结果返回。' : '上次排产提交结果尚未确认，离开前请先核对排产记录。',
   });
   // 结束上一笔已确定的提交失败；结果未知（未决）时不清，原键与它的错误留给重放。
@@ -60,12 +56,13 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
   });
   const preview = previewSession.value;
   const error = previewSession.error || failure.error;
+  const inputUsed = previewSession.error?.code === 'input_already_used';
   const effectiveBusy = submitting || previewSession.loading || refreshLock.refreshing;
   useFormErrorReveal({
     error,
     scopeRef: panelRef,
     feedbackRef,
-    active: !(confirming && confirmationData),
+    active: !confirmationData,
   });
 
   function clearConfirmation() {
@@ -73,7 +70,6 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
     confirmationSession.current = null;
     runKey.clear();
     previewSession.clear();
-    setConfirming(false);
     setConfirmationData(null);
     setFailure(NO_FAILURE);
   }
@@ -110,8 +106,8 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
     clearConfirmation();
   }, [inputRef, preflightOwner]);
 
-  function applyPreviewValue(value) {
-    setConfirming(value.write_context.capabilities['scheduling.run']);
+  function applyPreviewValue(value, data) {
+    setConfirmationData(value.write_context.capabilities['scheduling.run'] ? data : null);
   }
   async function inspect() {
     if (
@@ -128,13 +124,8 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
     const owner = { preflight, rechecking: false };
     confirmationSession.current = owner;
     if (preview && preview.input_ref !== inputRef) previewSession.clear();
-    setConfirmationData(preflight);
-    setConfirming(false);
     await previewSession.run((signal) => A.preview(preflight.input_ref, signal), {
-      onCommit: applyPreviewValue,
-      onError: (problem) => {
-        if (problem.code === 'input_already_used') setUsedInput(preflight.input_ref);
-      },
+      onCommit: (value) => applyPreviewValue(value, preflight),
     });
   }
   // 选回已核对的搜索深度：撤下在途的重新检查，已发布的核对结果照旧可提交。
@@ -169,8 +160,7 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
         onCommit: (nextPreview) => {
           owner.preflight = checkedRecheck.data;
           owner.rechecking = false;
-          setConfirmationData(checkedRecheck.data);
-          applyPreviewValue(nextPreview);
+          applyPreviewValue(nextPreview, checkedRecheck.data);
         },
       },
     );
@@ -191,7 +181,7 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
       previewSession.clear();
       if (alive.current) {
         setSubmitting(false);
-        setConfirming(false);
+        setConfirmationData(null);
         setAcceptedRun({ inputRef: entry.payload, runRef: receipt.run_ref });
         WorkbenchGuards.clearOwner(guardOwner);
         onNavigate('run', { run_ref: receipt.run_ref });
@@ -246,9 +236,7 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
         ? preflight.blockers[0].message
         : acceptedRunRef
           ? '本次排产已提交，请查看排产进度或重新排产检查。'
-          : inputUsed
-            ? '这份检查结果已经开始过排产，请点「重新检查」后再开始下一次。'
-            : unavailable;
+          : unavailable;
   return (
     <section ref={panelRef} className="plana run-job-panel" data-run-job-panel="true" aria-label="候选排产">
       <div className="rj-heading">
@@ -265,16 +253,21 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
                 ? 'btn primary'
                 : 'btn'
             }
-            reason={reason}
+            reason={inputUsed ? error.message : reason}
             reasonDisplay="tooltip"
-            busy={effectiveBusy && !confirming && !unavailable}
+            busy={effectiveBusy && !confirmationData && !unavailable}
             disabled={effectiveBusy}
             onClick={inspect}
           >
             核对并开始排产
           </U.Button>
           {unavailable && !acceptedRunRef && (
-            <U.Button icon="refresh-cw" busy={effectiveBusy && !confirming} disabled={effectiveBusy} onClick={inspect}>
+            <U.Button
+              icon="refresh-cw"
+              busy={effectiveBusy && !confirmationData}
+              disabled={effectiveBusy}
+              onClick={inspect}
+            >
               重新核对排产条件
             </U.Button>
           )}
@@ -293,21 +286,7 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
           </U.Button>
         </div>
       )}
-      <WorkbenchError ref={feedbackRef} error={error} />
-      {matchedPreview && !confirming && (
-        <>
-          <U.Scope preview={matchedPreview} effective={effective} />
-          {previewReasons.length > 0 && (
-            <Reasons
-              key={'run-reasons-' + matchedPreview.input_ref}
-              rows={previewReasons}
-              data={preflight}
-              className="rj-notice"
-            />
-          )}
-        </>
-      )}
-      {confirming && confirmationData && (
+      {confirmationData ? (
         <U.Confirmation
           preview={preview}
           preflight={confirmationData}
@@ -326,6 +305,19 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
           onClose={closeConfirmation}
           onRetry={() => recheckTier(confirmationData.run_options.search_depth_tier, false)}
         />
+      ) : (
+        <>
+          <WorkbenchError ref={feedbackRef} error={error} />
+          {matchedPreview && <U.Scope preview={matchedPreview} effective={effective} />}
+          {previewReasons.length > 0 && (
+            <Reasons
+              key={'run-reasons-' + matchedPreview.input_ref}
+              rows={previewReasons}
+              data={preflight}
+              className="rj-notice"
+            />
+          )}
+        </>
       )}
     </section>
   );

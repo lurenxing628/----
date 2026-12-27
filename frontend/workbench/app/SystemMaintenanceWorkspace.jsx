@@ -569,7 +569,6 @@ function useCommand(onChanged, revision) {
     hostError,
     hostBusy,
     suspended,
-    readReason,
     maintenanceRequired,
     inspectHost,
     syncLookup,
@@ -643,8 +642,8 @@ function SystemMaintenanceWorkspace({
   });
   const suspended = command.suspended;
   React.useLayoutEffect(() => {
-    onReadSuspendedChange(suspended, command.readReason);
-  }, [suspended, command.readReason, onReadSuspendedChange]);
+    onReadSuspendedChange(suspended);
+  }, [suspended, onReadSuspendedChange]);
   const enabled = !suspended;
   const [visited, setVisited] = React.useState({});
   React.useEffect(() => {
@@ -659,7 +658,7 @@ function SystemMaintenanceWorkspace({
       ) : (
         <>
           {command.hostError && (
-            <section className="sm-section sm-notice sm-tone-danger" role="alert" data-system-status-error>
+            <section className="sm-section sm-notice sm-tone-danger" data-system-status-error>
               <h3>维护状态查询失败</h3>
               <WorkbenchError error={command.hostError} fallback={HOST_FAILED} />
               <div className="sm-actions">

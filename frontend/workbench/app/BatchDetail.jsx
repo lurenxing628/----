@@ -74,11 +74,13 @@ function lineageView(lineage, onOpenBatch, disabled) {
     </>
   );
 }
-// read 是宿主按 batchRef 的详情查询（读取中、失败与重读出口），result 是宿主写入依据的现值（弹窗刷新成功后就是弹窗发布的那份）。
+// result 是宿主写入依据的现值，弹窗刷新后采用新发布的详情。
 // 各按钮能不能点、为什么不能点都按详情发布的能力与阻断原因（B.reason），页面不按计数或计划状态自己重判。
 // onSchedule：只排这一个批次去排产，返回时回到这个批次、原列表筛选和本页来处。
 function BatchDetail({
-  read,
+  loading,
+  onRetry,
+  error,
   result,
   onBack,
   onEdit,
@@ -100,10 +102,10 @@ function BatchDetail({
         <Button icon="arrow-left" onClick={onBack} disabled={disabled}>
           返回列表
         </Button>
-        {read.loading && <p role="status">正在读取批次详情…</p>}
-        <ErrorBox error={read.error} />
-        {read.error && (
-          <Button icon="refresh-cw" onClick={read.reload}>
+        {loading && <p role="status">正在读取批次详情…</p>}
+        <ErrorBox error={error} />
+        {error && (
+          <Button icon="refresh-cw" onClick={onRetry}>
             刷新详情
           </Button>
         )}

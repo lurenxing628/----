@@ -135,11 +135,10 @@ const INVALID_QUANTITY = '请填写有效的数量。' + SPLIT_BLANK + '。';
 // 拆出数量的唯一解析：运行页拆批面板和详情拆批窗共用。留空得 null（按最多可拆数量预检），写错得数量框上的字段错误。
 function readSplitQuantity(text) {
   const value = text.trim();
-  if (value === '') return { quantity: null, invalid: null };
+  if (value === '') return null;
   const quantity = parseDecimalText(value);
-  return quantity === null
-    ? { quantity, invalid: failure(INVALID_QUANTITY, { fields: [{ path: 'quantity', message: INVALID_QUANTITY }] }) }
-    : { quantity, invalid: null };
+  if (quantity === null) throw failure(INVALID_QUANTITY, { fields: [{ path: 'quantity', message: INVALID_QUANTITY }] });
+  return quantity;
 }
 // 拆批预检的数量、编号与物料分配：运行页的拆批面板与批次详情的拆批窗共用。
 function SplitPlan({ preview }) {

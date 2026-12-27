@@ -15,7 +15,7 @@ function matchesDraftPreview(original, value) {
     : value.draft_ref === original.draft_ref && value.expected_revision === original.revision;
 }
 
-function useSession({ data, disabled, onAdopted, beforeOpen, onReloadDraft, onSyncParentDraft }) {
+function useSession({ data, open, setOpen, read, disabled, onAdopted, beforeOpen, onReloadDraft, onSyncParentDraft }) {
   // 经办人按“开窗初值 + 确收后写”：仅在实际开窗初始化草稿时读一次初值，服务端确收后才用这次提交的经办人写回。
   const saveAndAdopt = !data.scenario_ref;
   const draftClosed = saveAndAdopt && data.status !== 'editing';
@@ -28,7 +28,6 @@ function useSession({ data, disabled, onAdopted, beforeOpen, onReloadDraft, onSy
       ? { name: initialName, reason: '', declared_operator: memory.open() }
       : { reason: '', declared_operator: memory.open() };
   const [draft, setDraft] = React.useState(emptyDraft);
-  const [open, setOpen] = React.useState(false);
   const [committed, setCommitted] = React.useState(null);
   const result = committed ? committed.receipt : null;
   const committedInput = committed ? committed.input : null;
@@ -36,7 +35,6 @@ function useSession({ data, disabled, onAdopted, beforeOpen, onReloadDraft, onSy
   const [busy, setBusy] = React.useState(false),
     [cmdFailure, setCmdFailure] = React.useState(NO_FAILURE);
   const [needsParentReload, setNeedsParentReload] = React.useState(false);
-  const [reloadError, setReloadError] = React.useState(null);
   const intentKey = useIntentKey(saveAndAdopt ? 'trial-save-and-adopt' : 'trial-adoption');
   const unconfirmed = intentKey.unconfirmed;
   const mounted = React.useRef(true),
@@ -145,7 +143,7 @@ function useSession({ data, disabled, onAdopted, beforeOpen, onReloadDraft, onSy
   const clearPreview = previewSession.clear;
   const withdrawPreview = previewSession.withdraw;
   React.useEffect(() => {
-    if (reloadingParentRef.current) return;
+    if (reloadingParentRef.current || read.loading) return;
     const expected = selfReloadIdentityRef.current;
     if (expected !== null) {
       selfReloadIdentityRef.current = null;
@@ -157,7 +155,7 @@ function useSession({ data, disabled, onAdopted, beforeOpen, onReloadDraft, onSy
     }
     intentKey.clear();
     clearPreview();
-  }, [identity, disabled, draftClosed, saveAndAdopt, clearPreview, withdrawPreview]);
+  }, [identity, disabled, read.loading, draftClosed, saveAndAdopt, clearPreview, withdrawPreview]);
 
   async function openDialog() {
     if (open || opening.current || lock.current || refreshLock.isRefreshing() || disabled || draftClosed) return;
@@ -186,86 +184,34 @@ function useSession({ data, disabled, onAdopted, beforeOpen, onReloadDraft, onSy
   }
   function triggerParentSync(targetDraftRef, expectedData, requireFreshBaseline) {
     if (!mounted.current || reloadingParentRef.current) return;
-    const pending = syncParentDraftRef.current({ draftRef: targetDraftRef, expectedData, requireFreshBaseline });
-    if (!pending) return;
-    const startIdentity = liveRef.current.identity;
-    reloadingParentRef.current = true;
-    let freshData = null;
-    pending
-      .then(
-        (nextData) => {
-          freshData = nextData;
-        },
-        (err) => {
-          if (mounted.current && err && err.name !== 'AbortError' && liveRef.current.draftRef === targetDraftRef) {
-            setNeedsReload(true);
-          }
-        },
-      )
-      .finally(() => {
-        if (
-          freshData &&
-          freshData.draft_ref === targetDraftRef &&
-          mounted.current &&
-          liveRef.current.open &&
-          liveRef.current.draftRef === targetDraftRef
-        ) {
-          const freshIdentity = JSON.stringify(A.draftSource(freshData));
-          if (freshIdentity === startIdentity) {
-            const freshClosed = freshData.status !== 'editing';
-            const alreadySynced =
-              liveRef.current.identity === freshIdentity &&
-              (!liveRef.current.disabled || liveRef.current.draftClosed || freshClosed);
-            selfReloadIdentityRef.current = alreadySynced ? null : freshIdentity;
-          }
-        }
-        reloadingParentRef.current = false;
-      });
+    if (syncParentDraftRef.current({ draftRef: targetDraftRef, expectedData, requireFreshBaseline })) {
+      selfReloadIdentityRef.current = liveRef.current.identity;
+    }
   }
   async function inspect() {
     if (lock.current || refreshLock.isRefreshing()) return;
-    const shouldReloadParent = saveAndAdopt && (needsParentReloadRef.current || intentKey.isUnconfirmed());
+    const shouldReloadParent =
+      saveAndAdopt && (needsParentReloadRef.current || read.error || intentKey.isUnconfirmed());
     if (!shouldReloadParent && liveRef.current.disabled && !liveRef.current.draftClosed) return;
     const startDraftRef = liveRef.current.draftRef;
     let targetOriginal, startedData, expectedSelfIdentity, expectedSelfPreIdentity;
     await previewSession.run(
       async (signal) => {
-        if (!liveRef.current.open) setDraft(openDraft());
-        setOpen(true);
+        if (!liveRef.current.open) {
+          setDraft(openDraft());
+          setOpen(true);
+        }
         targetOriginal = latestOriginalRef.current;
         startedData = liveRef.current.data;
         expectedSelfIdentity = null;
         expectedSelfPreIdentity = null;
         if (shouldReloadParent) {
-          let freshData = null,
-            reloadErr = null;
           const preReloadIdentity = liveRef.current.identity;
+          let freshData;
           reloadingParentRef.current = true;
-          setReloadError(null);
           try {
             freshData = await reloadDraftRef.current();
-          } catch (err) {
-            reloadErr = err;
           } finally {
-            if (
-              freshData &&
-              freshData.draft_ref === startDraftRef &&
-              mounted.current &&
-              !signal.aborted &&
-              liveRef.current.open &&
-              liveRef.current.draftRef === startDraftRef
-            ) {
-              targetOriginal = A.draftSource(freshData);
-              startedData = freshData;
-              const freshIdentity = JSON.stringify(targetOriginal);
-              const freshClosed = freshData.status !== 'editing';
-              const alreadySynced =
-                liveRef.current.identity === freshIdentity &&
-                (!liveRef.current.disabled || liveRef.current.draftClosed || freshClosed);
-              selfReloadIdentityRef.current = alreadySynced ? null : freshIdentity;
-              expectedSelfIdentity = selfReloadIdentityRef.current;
-              expectedSelfPreIdentity = preReloadIdentity;
-            }
             reloadingParentRef.current = false;
           }
           if (
@@ -276,18 +222,21 @@ function useSession({ data, disabled, onAdopted, beforeOpen, onReloadDraft, onSy
           ) {
             return undefined;
           }
-          if (reloadErr || !freshData || freshData.draft_ref !== startDraftRef) {
+          if (!freshData || freshData.draft_ref !== startDraftRef) {
             setNeedsReload(true);
-            setReloadError(
-              reloadErr && reloadErr.name !== 'AbortError'
-                ? reloadErr
-                : makeFailure('草稿刷新未完成，请点击「重新预检」重试。'),
-            );
-            return undefined;
+            throw makeFailure('草稿刷新未完成，请点击「重新预检」重试。');
           }
+          targetOriginal = A.draftSource(freshData);
+          startedData = freshData;
+          const freshIdentity = JSON.stringify(targetOriginal);
+          const alreadySynced =
+            liveRef.current.identity === freshIdentity &&
+            (!liveRef.current.disabled || liveRef.current.draftClosed || freshData.status !== 'editing');
+          selfReloadIdentityRef.current = alreadySynced ? null : freshIdentity;
+          expectedSelfIdentity = selfReloadIdentityRef.current;
+          expectedSelfPreIdentity = preReloadIdentity;
           previewSession.withdraw((value) => !matchesDraftPreview(targetOriginal, value));
           setNeedsReload(false);
-          setReloadError(null);
         }
         return saveAndAdopt ? A.previewSaveAndAdopt(targetOriginal, signal) : A.preview(targetOriginal, signal);
       },
@@ -302,7 +251,6 @@ function useSession({ data, disabled, onAdopted, beforeOpen, onReloadDraft, onSy
         },
         onCommit: (nextValue) => {
           setNeedsReload(false);
-          setReloadError(null);
           if (
             saveAndAdopt &&
             nextValue.validation.can_adopt === false &&
@@ -325,7 +273,6 @@ function useSession({ data, disabled, onAdopted, beforeOpen, onReloadDraft, onSy
     lock.current = true;
     setBusy(true);
     setCmdFailure(NO_FAILURE);
-    setReloadError(null);
     previewSession.clearError();
     let receipt = null;
     try {
@@ -367,7 +314,6 @@ function useSession({ data, disabled, onAdopted, beforeOpen, onReloadDraft, onSy
       values = saveAndAdopt ? A.saveAndAdoptInput(draft) : RunAdoptionAPI.input(draft);
     } catch (e) {
       previewSession.clearError();
-      setReloadError(null);
       setCmdFailure({ ...NO_FAILURE, error: e });
       return;
     }
@@ -377,7 +323,6 @@ function useSession({ data, disabled, onAdopted, beforeOpen, onReloadDraft, onSy
   async function replay() {
     if (lock.current || refreshLock.isRefreshing() || !intentKey.isUnconfirmed()) return;
     return intentKey.runReplay(dispatchAdopt, (e, entry) => {
-      setReloadError(null);
       previewSession.clearError();
       if (mounted.current) setCmdFailure(commandFailure(e, entry.writeToken, false));
     });
@@ -391,7 +336,6 @@ function useSession({ data, disabled, onAdopted, beforeOpen, onReloadDraft, onSy
       return;
     selfReloadIdentityRef.current = null;
     setNeedsReload(false);
-    setReloadError(null);
     previewSession.clear();
     intentKey.abandon();
     setOpen(false);
@@ -403,7 +347,8 @@ function useSession({ data, disabled, onAdopted, beforeOpen, onReloadDraft, onSy
   return {
     saveAndAdopt,
     draftClosed,
-    needsParentReload,
+    needsParentReload: needsParentReload || (saveAndAdopt && !!read.error),
+    read,
     result,
     committedInput,
     committedPreview,
@@ -417,7 +362,7 @@ function useSession({ data, disabled, onAdopted, beforeOpen, onReloadDraft, onSy
     replaying,
     unconfirmed,
     editLocked,
-    error: reloadError || previewSession.error || cmdFailure.error,
+    error: previewSession.error && previewSession.error !== read.error ? previewSession.error : cmdFailure.error,
     original,
     disabled,
     guardOwner,
@@ -425,7 +370,6 @@ function useSession({ data, disabled, onAdopted, beforeOpen, onReloadDraft, onSy
       setDraft(value);
       clearRejection();
       previewSession.clearError();
-      setReloadError(null);
     },
     openDialog,
     inspect,

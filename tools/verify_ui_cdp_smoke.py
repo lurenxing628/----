@@ -9,7 +9,7 @@
     2. 同会话注入 (2, 12) 样板 → preflight → solve → recommended → adopt_candidate 发布正式计划，
        再创建 1 份试调草稿 + 1 笔真实外协发出登记。
     3. 阶段 2（有计划成功态）：再扫全部 17 个入口，全部严格 0 HTTP >=400、0 错误框、0 aria-busy，
-       并硬断言核心业务视图真实 DOM 非空命中。
+       并硬断言核心业务视图真实 DOM 非空命中。批次入口通过后，另测空修改的 422 仅在当前窗口展示一次。
 
 退出码：
     0  双阶段全部入口通过
@@ -1327,6 +1327,42 @@ def _parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+_BATCH_FEEDBACK_JS = """
+(async () => {
+  const page = document.querySelector('[data-batch-workspace]');
+  const rows = page.querySelectorAll('tbody input[type=checkbox]:enabled');
+  const frame = () => new Promise(requestAnimationFrame);
+  const click = (scope, label) => [...scope.querySelectorAll('button:enabled')]
+    .find(button => button.innerText.trim() === label).click();
+  rows[Math.floor(Math.random() * rows.length)].click();
+  await frame();
+  click(page, '批量修改');
+  await frame();
+  const dialog = page.querySelector('[role=dialog]');
+  click(dialog, '预览变更');
+  while (!dialog.querySelector('.wb-error')) await frame();
+  const errors = page.querySelectorAll('.wb-error');
+  const inside = [...errors].filter(node => dialog.contains(node) && node.innerText.trim()).length;
+  click(dialog, '取消');
+  await frame();
+  return {inside, total: errors.length, closed: !dialog.isConnected, remaining: page.querySelectorAll('.wb-error').length};
+})()
+"""
+
+
+def _check_batch_feedback(client: _CdpSession, deadline: Optional[float]) -> None:
+    client.events.clear()
+    result = client.eval_js(_BATCH_FEEDBACK_JS, timeout=_bounded_timeout(8.0, deadline, "批次错误归属"))
+    statuses = [
+        event["params"]["response"]["status"]
+        for event in client.events
+        if event["method"] == "Network.responseReceived"
+        and event["params"]["response"]["url"].endswith("/entities/batch/bulk-preview")
+    ]
+    if statuses != [422] or result != {"inside": 1, "total": 1, "closed": True, "remaining": 0}:
+        raise RuntimeError(f"空批量修改应只在窗口报错一次，关窗清除：HTTP {statuses}，界面 {result}")
+
+
 def _run_stage(
     client: _CdpSession,
     base_url: str,
@@ -1360,6 +1396,9 @@ def _run_stage(
         if not ok:
             stage_ok = False
             print(f"  detail: {json.dumps(report, ensure_ascii=False)}")
+        elif stage == STAGE_POPULATED and target.view == "batches":
+            _check_batch_feedback(client, deadline)
+            print("[ui-cdp-smoke] PASS 批次预检拒绝与关窗清理")
         if report["timed_out"] or (deadline is not None and time.monotonic() >= deadline):
             return False, True
     return stage_ok, False

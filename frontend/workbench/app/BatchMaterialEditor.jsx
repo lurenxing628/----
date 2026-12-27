@@ -115,6 +115,7 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
   );
   // 本地检查的错误优先；否则是上次保存被拒的错误。改动任何一格都会把两者一起清掉，标红不会指错行。
   const shownError = error || command.error;
+  const fieldPaths = [];
   useFormErrorReveal({ error, scopeRef: formRef, feedbackRef: errorRef });
   useFormErrorReveal({ error: command.error, scopeRef: formRef, feedbackRef });
   const owner = WorkbenchGuards.useDirtyGuard({
@@ -525,7 +526,11 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
             </thead>
             <tbody>
               {rows.map((row, index) => {
-                const at = (key) => 'rows.' + index + '.' + key;
+                const at = (key) => {
+                  const path = 'rows.' + index + '.' + key;
+                  fieldPaths.push(path);
+                  return path;
+                };
                 const baseRow = row.row_key === null ? null : baseByKey.get(row.row_key);
                 const arrivalLimit = Math.max(200, baseRow ? baseRow.arrivals.length : 0);
                 return (
@@ -674,9 +679,10 @@ function BatchMaterialEditor({ basis, onReadFailure, subjectRetired, command, on
             )}
           </p>
         )}
-        <ErrorBox ref={errorRef} error={error || choices.error} />
+        <ErrorBox ref={errorRef} error={error} excludePaths={fieldPaths} />
+        <ErrorBox error={choices.error} />
         <div ref={feedbackRef}>
-          <Feedback command={command} settlement={settlement} />
+          <Feedback command={command} settlement={settlement} excludePaths={error ? [] : fieldPaths} />
         </div>
         {done && <SavedResult settlement={settlement} />}
         {showRefresh && (

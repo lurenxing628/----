@@ -74,4 +74,9 @@ function useWriteSettlement(receiptKey, { read, onSettled }) {
   return { loading, done: current.phase === 'done', error: current.error, retry, dismiss };
 }
 
-export { useWriteSettlement };
+// 查询保留失败和重试入口。只有这次失败已交给窗口时，页面才让出正文。
+function pageReadError(error, windowError) {
+  return error === windowError ? null : error;
+}
+
+export { useWriteSettlement, pageReadError };

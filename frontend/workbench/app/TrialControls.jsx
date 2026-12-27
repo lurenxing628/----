@@ -20,6 +20,12 @@ const hours = (v) => (v === null || v === undefined ? '暂无数据' : Workbench
 const ErrorBox = React.forwardRef(function ErrorBox({ error }, ref) {
   return error ? <WorkbenchError ref={ref} error={error} fields={error.fields} /> : null;
 });
+function RefreshFeedback({ read, loadingText = '正在刷新，请稍候。' }) {
+  const ref = React.useRef(null);
+  useFormErrorReveal({ error: read.error, scopeRef: ref, feedbackRef: ref });
+  if (read.loading) return <p role="status">{loadingText}</p>;
+  return <ErrorBox ref={ref} error={read.error} />;
+}
 function Pager({ page, onPage, busy, label }) {
   return (
     <WorkbenchControls.Pager
@@ -432,6 +438,7 @@ const TrialControls = {
   Button,
   Modal,
   ErrorBox,
+  RefreshFeedback,
   Pager,
   Tabs,
   Table,
@@ -449,6 +456,7 @@ export {
   Button,
   Modal,
   ErrorBox,
+  RefreshFeedback,
   Pager,
   Tabs,
   Table,

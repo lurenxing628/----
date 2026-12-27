@@ -5,7 +5,7 @@ import APSResourceAPI from './resource-api.js';
 import S from './shared/session/command-session.js';
 import { useQuery } from './shared/session/query.js';
 import { useWriteBasis } from './shared/session/write-basis.js';
-import { useWriteSettlement } from './shared/session/write-settlement.js';
+import { pageReadError, useWriteSettlement } from './shared/session/write-settlement.js';
 import { Button, ErrorBox, Issues, Modal, EmptyState } from './ResourceControls.jsx';
 import { Policy } from './CalendarFields.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
@@ -30,7 +30,14 @@ function DefaultRules({ value }) {
   );
 }
 // summaryState 是宿主的资料汇总读取（含默认规则）；本页写入或导入日历后连同本月一起重读它（reloadAfterWrite）。
-function ResourceCalendar({ admittedContext, onOpenFile, rememberEnabled = true, returnTo, summaryState }) {
+function ResourceCalendar({
+  admittedContext,
+  onOpenFile,
+  rememberEnabled = true,
+  returnTo,
+  summaryState,
+  importError,
+}) {
   const [month, setMonth] = React.useState(() =>
     admittedContext
       ? { year: Number(admittedContext.month.slice(0, 4)), month: Number(admittedContext.month.slice(5, 7)) }
@@ -101,6 +108,7 @@ function ResourceCalendar({ admittedContext, onOpenFile, rememberEnabled = true,
       finish();
     },
   });
+  const windowError = settlement.error || importError;
   const blocked = command.busy || command.phase === 'done';
   function open(next) {
     if (!blocked) setDialog(next);
@@ -147,7 +155,7 @@ function ResourceCalendar({ admittedContext, onOpenFile, rememberEnabled = true,
         ))}
       </div>
       {notice && <SavedNotice notice={notice} onClose={() => setNotice(null)} />}
-      <ErrorBox error={request.error} />
+      <ErrorBox error={pageReadError(request.error, windowError)} />
       <Issues issues={result ? result.warnings : undefined} />
       <ErrorBox error={navigationError} />
       <div className="cal-wrap">
@@ -188,7 +196,10 @@ function ResourceCalendar({ admittedContext, onOpenFile, rememberEnabled = true,
               aria-label="刷新本月"
               busy={request.loading}
               disabled={blocked}
-              onClick={request.reload}
+              onClick={() => {
+                request.reload();
+                if (summary.error) summary.reload();
+              }}
             />
             <span className="tb-spacer" style={{ flex: 1 }} />
             <Button
@@ -294,7 +305,7 @@ function ResourceCalendar({ admittedContext, onOpenFile, rememberEnabled = true,
           ) : (
             <p>默认规则暂无数据</p>
           )}
-          <ErrorBox error={summary.error} />
+          <ErrorBox error={pageReadError(summary.error, windowError)} />
           <h3>规则来源</h3>
           <p>本页维护全局工作日历；{WorkbenchTerms.personal_calendar}和班次单独设置。</p>
           {view && <p>{WorkbenchTerms.data_as_of(WorkbenchFormat.dateTime(view.as_of))}</p>}

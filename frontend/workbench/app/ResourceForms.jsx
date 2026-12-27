@@ -215,8 +215,7 @@ function ResourceForms({
   category,
   action,
   basis,
-  basisLoading = false,
-  basisError = null,
+  basisRead,
   readLatest,
   command,
   onClose,
@@ -238,12 +237,13 @@ function ResourceForms({
     contextErrorRef = React.useRef(null);
   const [error, setError] = React.useState(null),
     [catalogBusy, setCatalogBusy] = React.useState(false);
-  const [contextError, setContextError] = React.useState(null);
+  const [localReadError, setLocalReadError] = React.useState(null);
   const guardId = 'resource-form-' + React.useId();
   const reread = useGuardedRun({ intent: command, guardOwner: guardId, getSubject: () => entity && entity.ref });
   const done = command.phase === 'done';
-  const contextBusy = reread.loading || (creating && !done && Boolean(basisLoading));
-  const contextFailed = basis.loadFailed || (creating && !done && Boolean(basisError));
+  const contextError = done ? null : basisRead ? basisRead.error : localReadError;
+  const contextBusy = reread.loading || Boolean(basisRead?.loading);
+  const contextFailed = basis.loadFailed || Boolean(contextError);
   // 持有者现值换成新读取就接纳；新增保存后父列表重读期间现值暂空，表单继续用原依据显示回执。
   React.useLayoutEffect(() => {
     const latest = basis.current;
@@ -255,7 +255,6 @@ function ResourceForms({
       setError(merged.notice ? failure(merged.notice) : null);
     } else {
       setError(null);
-      setContextError(null);
       if (!done && !command.unconfirmed) command.clearRejection({ includeStale: true });
     }
     setBase(latest);
@@ -274,7 +273,6 @@ function ResourceForms({
     !lifecycle.retired &&
     (contextBusy ||
       contextFailed ||
-      Boolean(contextError) ||
       tokenUnavailable ||
       command.stale ||
       Boolean(command.error && !C.fieldErrors(command.error).length));
@@ -298,7 +296,7 @@ function ResourceForms({
   useFormErrorReveal({ error, scopeRef: form, feedbackRef: errorRef, active: !catalogBusy });
   useFormErrorReveal({ error: command.error, scopeRef: form, feedbackRef, active: !catalogBusy });
   useFormErrorReveal({
-    error: [contextError, creating && !done ? basisError : null],
+    error: contextError,
     scopeRef: form,
     feedbackRef: contextErrorRef,
     active: !catalogBusy,
@@ -335,7 +333,7 @@ function ResourceForms({
   function readContext() {
     return reread.run(
       (signal) => {
-        setContextError(null);
+        setLocalReadError(null);
         return readLatest(signal);
       },
       {
@@ -346,7 +344,7 @@ function ResourceForms({
         onError: (problem) => {
           if (!creating && isEntityNotFound(problem)) lifecycle.retire();
           else basis.fail();
-          setContextError(problem);
+          if (!basisRead) setLocalReadError(problem);
         },
       },
     );
@@ -623,7 +621,7 @@ function ResourceForms({
         <div ref={feedbackRef}>
           <Feedback command={command} action={action} excludePaths={error ? [] : fieldPaths} settlement={settlement} />
         </div>
-        <ErrorBox ref={contextErrorRef} error={contextError || (creating && !done ? basisError : null)} />
+        <ErrorBox ref={contextErrorRef} error={contextError} />
         {showRefresh && (
           <Button
             icon="refresh-cw"

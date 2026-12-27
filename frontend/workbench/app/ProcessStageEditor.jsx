@@ -5,13 +5,16 @@ import {
   ErrorBox,
   FieldCell,
   Issues,
+  Modal,
   useFormErrorReveal,
   useRevealSignal,
 } from './ResourceControls.jsx';
+import { Feedback as CommandFeedback } from './ResourceForms.jsx';
 import { Pager as ResourceTablePager } from './ResourceTables.jsx';
 import C from './resource-contract.js';
 import { failure, ref48 } from './shared/contract/kit.js';
 import React from './shared/runtime/react.js';
+import { usePublishedPreview } from './shared/session/preview-session.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import WorkbenchTerms from './WorkbenchTerms.js';
@@ -174,8 +177,13 @@ function Search({ paging, disabled }) {
   );
 }
 // error 只在工时页传入：已有合并组的统一周期报 groups.<外协组编号>.total_days，标在这一组的输入框上。
-function Groups({
+function Groups({ rows, focusRef = null, ...props }) {
+  const paging = usePage(rows, focusRef);
+  return <GroupTable {...props} rows={rows} focusRef={focusRef} paging={paging} />;
+}
+function GroupTable({
   rows,
+  paging,
   affected = [],
   discarded = [],
   onDiscard,
@@ -190,8 +198,7 @@ function Groups({
 }) {
   const selected = new Set(discarded),
     changed = new Set(affected);
-  const paging = usePage(rows, focusRef),
-    root = React.useRef(null),
+  const root = React.useRef(null),
     locate = useRevealSignal();
   const groupTarget = onTotal && error ? errorPage(error, rows, paging.page.size, ['total_days'], 'groups') : null;
   useFocus(root, focusRef, paging.page.number);
@@ -446,8 +453,18 @@ function useDraft({
   const stale = !command.ledger.usable(base, token(base));
   const review = current !== base && current === record.checked ? current : null;
   const reviewStale = Boolean(review && !command.ledger.usable(review, token(review)));
+  const action = stage + '_confirm';
+  const stageCommand = command.action === action ? command : null;
+  // 可改正的字段错误随草稿保留。未决和过期拒绝由命令继续负责。
+  React.useLayoutEffect(() => {
+    if (C.fieldErrors(stageCommand?.error).length && stageCommand.clearRejection()) setError(stageCommand.error);
+  }, [stageCommand?.error]);
+  function submit(context, input) {
+    setError(null);
+    return command.submit('process', action, base.data.ref, context, input);
+  }
   const needsRefresh =
-    !retired && (Boolean(reloadingPart) || basis.loadFailed || (review ? reviewStale : stale || command.stale));
+    !retired && (Boolean(reloadingPart) || basis.loadFailed || (review ? reviewStale : stale || stageCommand?.stale));
   const preview = React.useMemo(
     () => (review ? reconcile(draft, base.data, review.data, baseline) : null),
     [review, draft, base.data, baseline, reconcile],
@@ -473,20 +490,17 @@ function useDraft({
   function edit(next) {
     setDraft(next);
     setError(null);
+    stageCommand?.clearRejection();
   }
-  // 本页主动刷新读到的资料与宿主发布的同一条规则：零冲突直接接纳，不再多点一次「已核对，继续编辑」。
-  // 返回真表示依据已换新，调用方据此清掉上次被拒的反馈（与 accept 同口径）。
   function commitReload(fresh) {
     setError(null);
-    return arrive(fresh) && advancedDetail(base, fresh);
+    if (arrive(fresh) && advancedDetail(base, fresh)) stageCommand?.clearRejection({ includeStale: true });
   }
-  // 采用最新资料；返回真表示依据已换新（或原依据的票已被判过期），调用方据此清掉上次过期拒绝的反馈。
   function accept() {
-    const advanced = advancedDetail(base, review) || stale;
+    if (advancedDetail(base, review) || stale) stageCommand?.clearRejection({ includeStale: true });
     setDraft(preview.draft);
     setRecord({ base: review, baseline: preview.baseline, checked: null });
     setError(preview.notice ? failure(preview.notice) : null);
-    return advanced;
   }
   return {
     base,
@@ -496,6 +510,9 @@ function useDraft({
     review,
     preview,
     error,
+    stageCommand,
+    submit,
+    shownError: error || stageCommand?.error,
     setError,
     loadFailed: basis.loadFailed,
     busy: reloadingPart,
@@ -505,6 +522,22 @@ function useDraft({
     commitReload,
     accept,
   };
+}
+// 共用提交锁和未决意图。预检只能撤票或清除本阶段的拒绝。
+function useStagePreview(command, stageCommand, guardOwner, subject) {
+  return usePublishedPreview({
+    intent: {
+      isUnconfirmed: command.isUnconfirmed,
+      frozen: command.frozen,
+      abandon: command.abandon,
+      runRefresh: command.runRefresh,
+      rejection: stageCommand ? stageCommand.rejection : null,
+      clearRejection: (options) => stageCommand?.clearRejection(options),
+    },
+    guardOwner,
+    getSubject: () => subject,
+    tokenOf: (value) => value.response.data.write_context.write_token,
+  });
 }
 const snapshotOf = (read) => read.meta.snapshot_ref;
 // 出错记录所在的页与首个字段：字段路径 <prefix>.<记录编号>.<项> 只认本作用域负责的项（keys），按记录在未筛选真实分页列表里的位置
@@ -539,16 +572,20 @@ function LocateError({ paging, target, locate, disabled }) {
     </Button>
   );
 }
-// 总错误框只显示本页检查的错误，命令错误由详情页统一显示；分页表另传 paging、errorPage 算出的 target 与一次性定位信号 locate。
-function Feedback({ model, disabled, paging, target, locate, errorRef, locateRef }) {
+// 同一阶段的本地校验、提交反馈与定位共用一份当前页字段路径。筛选或翻页后未显示的字段仍在总错误框里。
+function Feedback({ model, disabled, paging, target, locate, scopeRef, active, paths }) {
+  const feedbackRef = React.useRef(null);
+  const command = model.stageCommand;
+  useFormErrorReveal({ error: [command?.error, model.error, locate.signal], scopeRef, feedbackRef, active });
   return (
     <>
-      <ErrorBox ref={errorRef} error={model.error} />
-      {target && (
-        <span ref={locateRef}>
-          <LocateError paging={paging} target={target} locate={locate} disabled={disabled} />
-        </span>
-      )}
+      <div ref={feedbackRef}>
+        <ErrorBox error={model.error} excludePaths={paths} />
+        {command && command.phase !== 'done' && (
+          <CommandFeedback command={command} excludePaths={model.error ? [] : paths} />
+        )}
+      </div>
+      {target && <LocateError paging={paging} target={target} locate={locate} disabled={disabled} />}
       {(model.needsRefresh || model.busy) && !model.retired && (
         <Button icon="refresh-cw" busy={model.busy} disabled={disabled} onClick={model.reload}>
           {WorkbenchTerms.refresh_latest}
@@ -563,6 +600,25 @@ function Feedback({ model, disabled, paging, target, locate, errorRef, locateRef
         />
       )}
     </>
+  );
+}
+function DiscardDialog({ title, confirmLabel, onCancel, onDiscard, children }) {
+  return (
+    <Modal
+      title={title}
+      icon="square-pen"
+      onClose={onCancel}
+      footer={
+        <>
+          <Button onClick={onCancel}>继续编辑</Button>
+          <Button className="btn danger" onClick={onDiscard}>
+            {confirmLabel}
+          </Button>
+        </>
+      }
+    >
+      <div className="modal-b">{children}</div>
+    </Modal>
   );
 }
 function reason(model, stage) {
@@ -596,11 +652,14 @@ const ProcessStageEditor = {
   Pager,
   Search,
   Groups,
+  GroupTable,
   Review,
   useDraft,
+  useStagePreview,
   snapshotOf,
   errorPage,
   Feedback,
+  DiscardDialog,
   reason,
   location,
   locate,
@@ -620,11 +679,14 @@ export {
   Pager,
   Search,
   Groups,
+  GroupTable,
   Review,
   useDraft,
+  useStagePreview,
   snapshotOf,
   errorPage,
   Feedback,
+  DiscardDialog,
   reason,
   location,
   locate,

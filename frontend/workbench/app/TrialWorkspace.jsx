@@ -32,7 +32,7 @@ const finishLapseReasons = {
 // 保存/放弃窗只从编辑中的草稿进入，草稿读取必带写入上下文；能否按读到的写票再发由页面派生的写入依据 writeState 判断，与工序调整共用。
 // 保存方案后端只收 {name}：保存生成独立方案、草稿照旧可继续调整，填名即可提交，存在排程阻断或未安排工序时只如实说明它们一并保留；
 // 放弃草稿不可撤回，保留显式确认勾选并提交 {confirm:true}。
-function Finish({ data, kind, commands, writeState, guardOwner, onClose, onRecheck }) {
+function Finish({ data, kind, commands, read, writeState, guardOwner, onClose, onRecheck }) {
   const save = kind === 'save';
   const initialName = save ? data.name : '';
   const [name, setName] = React.useState(initialName),
@@ -168,6 +168,7 @@ function Finish({ data, kind, commands, writeState, guardOwner, onClose, onReche
             确认放弃当前草稿
           </label>
         )}
+        <U.RefreshFeedback read={read} />
         <U.ErrorBox ref={feedbackRef} error={commands.error} />
       </div>
     </U.Modal>
@@ -458,6 +459,7 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
       const nextOrigin = next.scenario_ref ? null : origin;
       commands.clearRejection();
       if (next.scenario_ref) setOrigin(null);
+      setModal(null);
       setTarget(canonical);
       stored.current = null;
       setSelected(null);
@@ -572,12 +574,22 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
       live.readResult.data !== expectedData ||
       (requireFreshBaseline && !live.readResult.data.baseline_freshness.current)
     ) {
-      return null;
+      return false;
     }
-    return read.reloadAndWait().then((next) => next.data);
+    read.reload();
+    return true;
   }
-  // An actually rendered dialog owns the command feedback; the page below does not repeat it.
   const finishing = !!data && ['save', 'discard'].includes(modal);
+  const adopting = !!data && modal === 'adopt';
+  const pageOwnsRead = !finishing && !adopting;
+  const adoption = {
+    data,
+    disabled: actions.blocked,
+    onNavigate,
+    open: adopting,
+    setOpen: (value) => setModal(value ? 'adopt' : null),
+    read,
+  };
   const dialog = modal === 'create' || (!!data && (modal === 'derive' || modal === 'refresh')) || finishing;
   const editorOwnsFeedback = editSession.active && detailsOpen;
   const localFeedbackRef = React.useRef(null),
@@ -810,15 +822,17 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
           onDiscarded={handleDirectoryDiscarded}
         />
       )}
-      <U.ErrorBox error={read.error} />
-      {data && (read.loading || read.error) && (
+      {pageOwnsRead && (
+        <U.RefreshFeedback read={read} loadingText={data ? '正在刷新，暂时不能提交。' : '正在读取试调…'} />
+      )}
+      {pageOwnsRead && data && read.error && (
         <p className="tt-muted" role="status">
-          {read.loading ? '正在刷新，暂时不能提交。' : '下面是上次读到的内容，刷新成功后可继续提交。'}
+          下面是上次读到的内容，刷新成功后可继续提交。
         </p>
       )}
-      {!data && !read.error && (
+      {!key && (
         <div className="tt-empty" role="status">
-          {read.loading ? '正在读取试调…' : '尚未打开试调草稿或试调方案'}
+          尚未打开试调草稿或试调方案
         </div>
       )}
       {data && (
@@ -935,10 +949,8 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
                     保存试调方案
                   </U.Button>
                   {renderAdoption({
-                    data,
+                    ...adoption,
                     baselineStale,
-                    onNavigate,
-                    disabled: actions.blocked,
                     beforeOpen: guard,
                     onReloadDraft: reloadDraftForAdoption,
                     onSyncParentDraft: syncParentDraftForAdoption,
@@ -972,9 +984,7 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
                   </U.Button>
                   {/* 确收采用后详情与目录照常重读；采用记录无票直读最新结果。 */}
                   {renderAdoption({
-                    data,
-                    onNavigate,
-                    disabled: actions.blocked,
+                    ...adoption,
                     onAdopted: () => {
                       noteAdoption();
                       refresh();
@@ -1035,6 +1045,7 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
         <Finish
           data={data}
           kind={modal}
+          read={read}
           commands={actions}
           writeState={writeState}
           guardOwner={guardOwner}

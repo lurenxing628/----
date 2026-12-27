@@ -8,7 +8,6 @@ import APSResourceAPI from './resource-api.js';
 import { failure, isBlankPySpace } from './shared/contract/kit.js';
 import React from './shared/runtime/react.js';
 import { rejectSent } from './shared/session/command-session.js';
-import { usePublishedPreview } from './shared/session/preview-session.js';
 import { useQuery } from './shared/session/query.js';
 import { SavedResult } from './shared/ui/SavedResult.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
@@ -184,13 +183,8 @@ function ProcessRouteEntry({
   React.useLayoutEffect(() => {
     onDirty('route', !retired && draftText !== baselineDraft.current);
   }, [draftText, context, retired, onDirty]);
-  // 确认保存送出的是路线预检签出的写票；确认被拒或重检被服务端明确拒绝即撤下（规则见 preview-session.js）。
-  const preview = usePublishedPreview({
-    intent: command,
-    guardOwner,
-    getSubject: () => (active ? entity.ref : null),
-    tokenOf: (value) => value.response.data.write_context.write_token,
-  });
+  const stageCommand = command.action === 'route_confirm' ? command : null;
+  const preview = E.useStagePreview(command, stageCommand, guardOwner, active ? entity.ref : null);
   const [localBusy, setLocalBusy] = React.useState(false);
   const [localError, setLocalError] = React.useState(null);
   const [parseResult, setParseResult] = React.useState(null);
@@ -205,7 +199,7 @@ function ProcessRouteEntry({
   const previewResult = (published && published.response) || parseResult;
   const shownError = localError || preview.error;
   const paging = E.usePage(rows),
-    done = command.phase === 'done';
+    done = stageCommand?.phase === 'done';
   const busy =
     preview.loading || localBusy || Boolean(reloadingPart) || settlement.loading || Boolean(command.refreshing);
   const closeLocked = command.busy || busy;
@@ -220,7 +214,12 @@ function ProcessRouteEntry({
     previewErrorRef = React.useRef(null),
     commandFeedbackRef = React.useRef(null);
   useFormErrorReveal({ error: [localError, preview.error], scopeRef: bodyRef, feedbackRef: previewErrorRef, active });
-  useFormErrorReveal({ error: command.error, scopeRef: bodyRef, feedbackRef: commandFeedbackRef, active });
+  useFormErrorReveal({
+    error: stageCommand?.error,
+    scopeRef: bodyRef,
+    feedbackRef: commandFeedbackRef,
+    active,
+  });
   const opTypes = useQuery(
     (signal) =>
       APSResourceAPI.forNamespace('resources').list('op_type', { query: '', page: 1, size: OP_TYPE_PAGE_SIZE }, signal),
@@ -385,7 +384,7 @@ function ProcessRouteEntry({
     setMergeChoices({});
     invalidate();
     onDirty('route', !retired && text !== baselineDraft.current);
-    if (advanced) command.clearRejection({ includeStale: true });
+    if (advanced) stageCommand?.clearRejection({ includeStale: true });
   }
   function acceptFresh(target = review) {
     const latest = D.fromEntity(target.data),
@@ -402,7 +401,7 @@ function ProcessRouteEntry({
     setMergeChoices({});
     invalidate();
     onDirty('route', false);
-    if (advanced) command.clearRejection({ includeStale: true });
+    if (advanced) stageCommand?.clearRejection({ includeStale: true });
   }
   function acceptNonRouteRefresh(target) {
     const advanced = E.advancedDetail(context, target) || stale;
@@ -410,7 +409,7 @@ function ProcessRouteEntry({
     setMergeReview(null);
     setMergeChoices({});
     invalidate();
-    if (advanced) command.clearRejection({ includeStale: true });
+    if (advanced) stageCommand?.clearRejection({ includeStale: true });
   }
   // 新读取与本地草稿零冲突的两种情形，接纳时不需要人工核对（「采用最新资料」与本窗主动刷新共用）：
   // 本地路线草稿没动过（含原本没有工序、草稿仍是空白）——直接换成最新路线（acceptFresh）；
@@ -524,7 +523,7 @@ function ProcessRouteEntry({
     (Boolean(reloadingPart) ||
       loadFailed ||
       Boolean(shownError) ||
-      (review ? !basis.usable(review.meta.snapshot_ref) : stale || command.stale));
+      (review ? !basis.usable(review.meta.snapshot_ref) : stale || stageCommand?.stale));
   const preflightReason =
     retiredReason ||
     (busy
@@ -818,7 +817,7 @@ function ProcessRouteEntry({
             />
           )}
           <div ref={commandFeedbackRef}>
-            <Feedback command={command} settlement={settlement} />
+            {active && stageCommand && <Feedback command={stageCommand} settlement={settlement} />}
           </div>
           {done && <SavedResult settlement={settlement} subject="工艺详情" disabled={closeLocked} />}
         </div>

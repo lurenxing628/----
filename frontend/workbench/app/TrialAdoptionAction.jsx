@@ -4,14 +4,7 @@ import TrialAdoptionState from './TrialAdoptionState.js';
 
 function Session(props) {
   const U = TrialAdoptionControls;
-  const s = TrialAdoptionState.useSession({
-    data: props.data,
-    disabled: props.disabled,
-    onAdopted: props.onAdopted,
-    beforeOpen: props.beforeOpen,
-    onReloadDraft: props.onReloadDraft,
-    onSyncParentDraft: props.onSyncParentDraft,
-  });
+  const s = TrialAdoptionState.useSession(props);
   const isSaveAndAdopt = !props.data.scenario_ref;
   const canStart = !isSaveAndAdopt || props.data.status === 'editing';
   if (!canStart && !s.open) return null;

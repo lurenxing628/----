@@ -568,9 +568,6 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
         };
       }
       return null;
-    } catch (problem) {
-      if (serial.current === id && !controller.signal.aborted) setError(problem);
-      throw problem;
     } finally {
       signal.removeEventListener('abort', cancel);
       if (serial.current === id) setBusy(false);
@@ -861,7 +858,7 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
                 </div>
               ))}
             </div>
-            <ErrorBox ref={errorFeedbackRef} error={error} />
+            <ErrorBox ref={errorFeedbackRef} error={error} excludePaths={['start_date', 'end_date', 'hold_window']} />
             {unread && !busy && error && (
               <div className="pf-tools">
                 <Button icon="refresh-cw" className="btn primary" onClick={rereadPreferences}>

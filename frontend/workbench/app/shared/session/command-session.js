@@ -200,6 +200,7 @@ function useCommand(api) {
       if (C.stale(error) && entry.writeToken) ledger.reject(entry.writeToken);
       update({
         phase: 'rejected',
+        action,
         intent: confirmed ? null : intent,
         result: null,
         meta: confirmed ? null : entry.meta,
@@ -260,6 +261,7 @@ function useCommand(api) {
   const revoked = state.rejection !== null;
   return {
     ...state,
+    action: state.intent ? state.intent.action : state.action,
     busy,
     refreshing: refreshLock.refreshing,
     stale: rejected && C.stale(state.error),

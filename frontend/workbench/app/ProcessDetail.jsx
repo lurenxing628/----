@@ -7,7 +7,7 @@ import ProcessHoursEditor from './ProcessHoursEditor.jsx';
 import ProcessRouteEntry from './ProcessRouteEntry.jsx';
 import ProcessSourceEditor from './ProcessSourceEditor.jsx';
 import E from './ProcessStageEditor.jsx';
-import { Button, CommandAction, ErrorBox, Issues, Modal, useFormErrorReveal } from './ResourceControls.jsx';
+import { Button, ErrorBox, Issues, Modal } from './ResourceControls.jsx';
 import { Feedback, SavedNotice } from './ResourceForms.jsx';
 import React from './shared/runtime/react.js';
 import S from './shared/session/command-session.js';
@@ -404,24 +404,23 @@ function DetailSession({
   const [dirty, setDirty] = React.useState({}),
     [discard, setDiscard] = React.useState(false),
     [saved, setSaved] = React.useState({ source: 0, hours: 0 });
-  // reread 是「刷新详情」这次手动重读的状态；receipt 是最近一次读回成功的保存回执（提交或文件导入），用于“已刷新”提示。
   const [reread, setReread] = React.useState({ loading: false, error: null }),
-    [receipt, setReceipt] = React.useState(null);
-  // fileReceipt：打开着的文件导入窗确收的回执，按它写后读结算，文件窗关掉就清空。
-  // fileNotice：路线导入完成提示，或这条零件一次点击导出存盘成功后文件窗交来的下载提示，显示在详情里，用户可关闭。
+    [notice, setNotice] = React.useState(null);
   const [fileAction, setFileAction] = React.useState(null),
-    [fileReceipt, setFileReceipt] = React.useState(null),
-    [fileNotice, setFileNotice] = React.useState(null);
+    [fileReceipt, setFileReceipt] = React.useState(null);
+  React.useEffect(() => {
+    if (command.phase !== 'idle') setNotice(null);
+  }, [command.phase]);
   const [reloadingPart, setReloadingPart] = React.useState(false);
   const partReadController = React.useRef(null),
     partReadSeq = React.useRef(0),
     root = React.useRef(null),
     fileFocus = React.useRef(null);
   const panelId = React.useId();
-  const onDirty = React.useCallback(
-    (key, value) => setDirty((old) => (old[key] === value ? old : { ...old, [key]: value })),
-    [],
-  );
+  const onDirty = React.useCallback((key, value) => {
+    if (value) setNotice(null);
+    setDirty((old) => (old[key] === value ? old : { ...old, [key]: value }));
+  }, []);
   const loadPart = (signal) => readPart(partRef, target, browsing, signal);
   const detail = useQuery(loadPart, [partRef], { enabled: !initialDetail });
   // 这道零件的权威详情读取：路线、归属、外协段的预检消费它的读快照票，工时直写消费它的写票；
@@ -508,50 +507,41 @@ function DetailSession({
     },
     [],
   );
-  const intent = command.intent;
-  const expectedStage =
-    intent &&
-    intent.kind === 'process' &&
-    ['route_confirm', 'source_confirm', 'hours_confirm', 'groups_confirm'].includes(intent.action)
-      ? intent.action.replace('_confirm', '')
-      : null;
+  const expectedStage = command.action?.replace('_confirm', '');
   // 阶段提交确收后的写后读结算：按回执重读这道零件，读到就发布新详情、按阶段收起草稿、把回执交给父页并复位命令；读不到留着给「刷新保存结果」。
   // 回执交给父页（父页据此重读零件列表与产能链计数）走结算的单次交付：读到时由 onSettled 交，读不到时关掉详情或录入窗前由 dismiss 补交，
   // 同一张回执只交一次。
+  const showSaved = () => setNotice({ message: '提交已确认，工艺详情已刷新。', issues: [] });
   const deliverSaved = () => onCommitted(command.result);
-  const saveSettlement = useWriteSettlement(
-    command.phase === 'done' && expectedStage ? command.result.receipt_ref : null,
-    {
-      read: () => {
-        onDirty(expectedStage, false);
-        return readSaved();
-      },
-      onSettled: (fresh) => {
-        basis.publish(fresh);
-        setStage(fresh.data.workflow.stage);
-        if (expectedStage === 'route') {
-          setEntry(false);
-          setEntryStarted(false);
-        } else if (expectedStage === 'source' || expectedStage === 'hours')
-          setSaved((old) => ({ ...old, [expectedStage]: old[expectedStage] + 1 }));
-        setReceipt(command.result);
-        deliverSaved();
-        command.reset();
-      },
+  const saveSettlement = useWriteSettlement(command.phase === 'done' ? command.result.receipt_ref : null, {
+    read: () => {
+      onDirty(expectedStage, false);
+      return readSaved();
     },
-  );
+    onSettled: (fresh) => {
+      basis.publish(fresh);
+      setStage(fresh.data.workflow.stage);
+      if (expectedStage === 'route') {
+        setEntry(false);
+        setEntryStarted(false);
+      } else if (expectedStage === 'source' || expectedStage === 'hours')
+        setSaved((old) => ({ ...old, [expectedStage]: old[expectedStage] + 1 }));
+      showSaved();
+      deliverSaved();
+      command.reset();
+    },
+  });
   // 路线、工时文件导入确收后的写后读结算（结算状态交给打开着的文件窗显示，重读进行中它锁住关闭）：读到就发布新详情、收起草稿并把回执交给父页，
   // 路线导入随即关窗并给导入提示，工时导入留窗看逐行回执；读不到时文件窗给「刷新保存结果」，手动关窗由 closeFile 补交回执与路线导入提示。
-  const routeImportNotice = () => setFileNotice(F.routeImportNotice(fileReceipt));
+  const routeImportNotice = () => setNotice(F.routeImportNotice(fileReceipt));
   const fileSettlement = useWriteSettlement(fileReceipt ? fileReceipt.receipt_ref : null, {
     read: readSaved,
     onSettled: (fresh) => {
       basis.publish(fresh);
       setStage(fresh.data.workflow.stage);
       resetDrafts();
-      setReceipt(fileReceipt);
       onCommitted(fileReceipt);
-      if (fileAction.kind !== 'route') return;
+      if (fileAction.kind !== 'route') return showSaved();
       routeImportNotice();
       setFileAction(null);
       setFileReceipt(null);
@@ -608,9 +598,8 @@ function DetailSession({
     resetDrafts();
     setDiscard(false);
     setReread({ loading: false, error: null });
-    setReceipt(null);
+    setNotice(null);
     setFileReceipt(null);
-    setFileNotice(null);
     setFileAction({ kind, mode, request: fileRequest() });
   }
   function changeStage(next) {
@@ -625,7 +614,7 @@ function DetailSession({
     if (reading || subject.retired) return;
     return command.runRefresh(async () => {
       setReread({ loading: true, error: null });
-      setReceipt(null);
+      setNotice(null);
       try {
         const fresh = await readLatest(browsing);
         basis.publish(fresh);
@@ -659,10 +648,6 @@ function DetailSession({
       throw error;
     }
   }
-  function fileCommitted(value) {
-    setFileReceipt(value);
-    setReceipt(null);
-  }
   function closeFile(done) {
     if (
       !fileSettlement.dismiss(() => {
@@ -673,7 +658,7 @@ function DetailSession({
       return;
     setFileAction(null);
     setFileReceipt(null);
-    if (done) setFileNotice(done);
+    if (done) setNotice(done);
   }
   function close() {
     if (locked) return;
@@ -685,10 +670,6 @@ function DetailSession({
     onClose();
   }
   const selected = stage || (entity && entity.workflow.stage);
-  const childOwnsReplay = Boolean(entity && (entry || (!browsing && (selected === 'source' || selected === 'hours'))));
-  const commandFeedbackRef = React.useRef(null);
-  const detailActive = !entry && !overlay && !discard && !fileAction;
-  useFormErrorReveal({ error: command.error, scopeRef: root, feedbackRef: commandFeedbackRef, active: detailActive });
   useBrowseFocus(root, browsing, entity, selected, target);
   return (
     <div className="plana process-detail" ref={root}>
@@ -700,28 +681,19 @@ function DetailSession({
             刷新详情
           </Button>
         )}
-        <div ref={commandFeedbackRef}>
-          <Feedback command={command} settlement={saveSettlement} />
-        </div>
-        {!childOwnsReplay && command.unconfirmed && (
-          <div className="toolbar">
-            <CommandAction
-              pending={command.unconfirmed}
-              busy={command.busy}
-              locked={locked}
-              onReplay={command.replay}
-            />
-          </div>
+        {notice && <SavedNotice notice={notice} onClose={() => setNotice(null)} />}
+        {command.phase === 'done' && !entry && (
+          <>
+            <Feedback command={command} settlement={saveSettlement} />
+            <SavedResult settlement={saveSettlement} subject="工艺详情" />
+          </>
         )}
-        {fileNotice && <SavedNotice notice={fileNotice} onClose={() => setFileNotice(null)} />}
-        {command.phase === 'done' && expectedStage && <SavedResult settlement={saveSettlement} subject="工艺详情" />}
         <ErrorBox error={reread.error} />
         {reread.error && !subject.retired && (
           <Button icon="refresh-cw" onClick={refreshDetail}>
             刷新详情
           </Button>
         )}
-        {receipt && command.phase === 'idle' && <p role="status">提交已确认，工艺详情已刷新。</p>}
         {entity && (
           <>
             <Issues issues={result.warnings} />
@@ -862,43 +834,31 @@ function DetailSession({
           {...fileAction}
           settlement={fileSettlement}
           onClose={closeFile}
-          onCommitted={fileCommitted}
+          onCommitted={setFileReceipt}
         />
       )}
       {discard && (
-        <Modal
+        <E.DiscardDialog
           title={discard.stage ? '放弃未确认提交并切换阶段？' : '放弃未保存的工艺草稿？'}
-          icon="square-pen"
-          onClose={() => setDiscard(false)}
-          footer={
-            <>
-              <Button onClick={() => setDiscard(false)}>继续编辑</Button>
-              <Button
-                className="btn danger"
-                onClick={() => {
-                  if (discard.kind) openFile(discard.kind, discard.mode, true);
-                  else if (discard.stage) {
-                    if (command.unconfirmed) command.abandon();
-                    setDiscard(false);
-                    setStage(discard.stage);
-                  } else {
-                    if (command.unconfirmed) command.abandon();
-                    else if (!saveSettlement.dismiss(deliverSaved) || !command.reset()) return;
-                    onClose();
-                  }
-                }}
-              >
-                {discard.kind ? '放弃草稿并打开文件' : discard.stage ? '放弃并切换阶段' : '放弃草稿并关闭'}
-              </Button>
-            </>
-          }
+          confirmLabel={discard.kind ? '放弃草稿并打开文件' : discard.stage ? '放弃并切换阶段' : '放弃草稿并关闭'}
+          onCancel={() => setDiscard(false)}
+          onDiscard={() => {
+            if (discard.kind) openFile(discard.kind, discard.mode, true);
+            else if (discard.stage) {
+              if (command.unconfirmed) command.abandon();
+              setDiscard(false);
+              setStage(discard.stage);
+            } else {
+              if (command.unconfirmed) command.abandon();
+              else if (!saveSettlement.dismiss(deliverSaved) || !command.reset()) return;
+              onClose();
+            }
+          }}
         >
-          <div className="modal-b">
-            {command.unconfirmed
-              ? '上次工艺提交尚未收到结果，离开将无法核对本次结果，请先点「重试并核对结果」。'
-              : '未保存的路线、归属和工时修改将被丢弃；已经保存成功的内容不受影响。'}
-          </div>
-        </Modal>
+          {command.unconfirmed
+            ? '上次工艺提交尚未收到结果，离开将无法核对本次结果，请先点「重试并核对结果」。'
+            : '未保存的路线、归属和工时修改将被丢弃；已经保存成功的内容不受影响。'}
+        </E.DiscardDialog>
       )}
     </div>
   );

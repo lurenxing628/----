@@ -576,7 +576,7 @@ function FieldDetail({
   scope,
   returnContext,
   snapshot,
-  parentError,
+  listFailed,
   command,
   editor,
   retained,
@@ -606,7 +606,7 @@ function FieldDetail({
   );
   // 这道工序的写入依据只来自本详情读取：任务与每条报工的写票都随这次读取供给编辑器，能否发起新写入只问 basis。
   const basis = useWriteBasis(command.ledger, request.result);
-  const waiting = (!snapshot && !parentError) || request.loading;
+  const waiting = (!snapshot && !listFailed) || request.loading;
   const current = basis.current && basis.current.data.task,
     reading = refreshing || !current;
   const task = request.shown && request.shown.data.task,
@@ -626,8 +626,8 @@ function FieldDetail({
   React.useEffect(() => {
     if (!nextDraft || waiting || refreshing) return;
     if (current) onContinueReady(current);
-    else if (request.error || parentError) onContinueReady(null);
-  }, [nextDraft, waiting, refreshing, current, request.error, parentError, onContinueReady]);
+    else if (request.error || listFailed) onContinueReady(null);
+  }, [nextDraft, waiting, refreshing, current, request.error, listFailed, onContinueReady]);
   React.useEffect(() => {
     if (!current || !detail.current || editor || nextDraft) return;
     // Only bring the detail into view when it is off screen; scrolling an already visible detail pushed the toolbar away.
@@ -637,7 +637,6 @@ function FieldDetail({
       detail.current.scrollIntoView({ block: 'start', inline: 'nearest' });
   }, [current, editor, nextDraft]);
   const keepVoidEditor = Boolean(editor && editor.action === 'report_void' && !taskOutOfScope && !isReportRetired);
-  const detailError = waiting || task ? null : request.error || parentError;
   const statusBox = task ? null : waiting ? (
     editor ? (
       <div className="field-note" role="status">
@@ -653,12 +652,10 @@ function FieldDetail({
     )
   ) : (
     <div className="field-error">
-      <ErrorBox error={detailError} />
+      <ErrorBox error={request.error} />
       <Button
         icon="refresh-cw"
-        onClick={() =>
-          !snapshot || (detailError && detailError.code === 'snapshot_stale') ? onRefresh() : request.reload()
-        }
+        onClick={() => (!snapshot || request.error?.code === 'snapshot_stale' ? onRefresh() : request.reload())}
         disabled={command.busy || progressLocked}
       >
         刷新详情

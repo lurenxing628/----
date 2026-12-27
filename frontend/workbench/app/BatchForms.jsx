@@ -286,9 +286,7 @@ function previewTitle(action, preview, single) {
 function Preview({
   action,
   preview,
-  confirmable,
-  loading,
-  error,
+  session,
   drafted,
   syncDraft,
   submittedSync,
@@ -299,6 +297,8 @@ function Preview({
   onClose,
   settlement,
 }) {
+  const { loading, error } = session;
+  const confirmable = session.value !== null && session.value === preview;
   const [acknowledged, setAcknowledged] = React.useState(false),
     [splitText, setSplitText] = React.useState('');
   const bodyRef = React.useRef(null),
@@ -365,6 +365,7 @@ function Preview({
   function confirm() {
     if (command.unconfirmed || confirmBlocked) return;
     if (checkExpired()) return;
+    session.clearError();
     command.submit(
       'batch',
       action,

@@ -2,7 +2,7 @@ import P from './ProcessContract.js';
 import ProcessFileButtons from './ProcessControls.jsx';
 import ProcessGroupEditor from './ProcessGroupEditor.jsx';
 import E from './ProcessStageEditor.jsx';
-import { Button, CommandAction, FieldCell, Issues, useFormErrorReveal, useRevealSignal } from './ResourceControls.jsx';
+import { Button, CommandAction, FieldCell, Issues, useRevealSignal } from './ResourceControls.jsx';
 import C from './resource-contract.js';
 import { failure, parseDecimalText, reconcileNotice, sameNumText, sameRefSet } from './shared/contract/kit.js';
 import React from './shared/runtime/react.js';
@@ -197,8 +197,6 @@ function ProcessHoursEditor({
 }) {
   const id = React.useId();
   const sectionRef = React.useRef(null),
-    stageErrorRef = React.useRef(null),
-    locateRef = React.useRef(null),
     locate = useRevealSignal();
   const model = E.useDraft({
     basis,
@@ -235,8 +233,8 @@ function ProcessHoursEditor({
   // A verified receipt already confirms the group write. Close its overlay even
   // if the following detail read fails, so the parent's recovery control is reachable.
   React.useEffect(() => {
-    if (command.phase === 'done' && command.intent && command.intent.action === 'groups_confirm') setGroupsOpen(false);
-  }, [command.phase, command.intent]);
+    if (command.phase === 'done' && command.action === 'groups_confirm') setGroupsOpen(false);
+  }, [command.phase, command.action]);
   React.useEffect(() => {
     onOverlay(groupsOpen);
     return () => onOverlay(false);
@@ -252,7 +250,7 @@ function ProcessHoursEditor({
       {
         canCommit: () => staged.commit(),
         onCommit: () => {
-          if (model.commitReload(staged.fresh)) command.clearRejection({ includeStale: true });
+          model.commitReload(staged.fresh);
         },
         onError: (problem) => {
           model.setError(problem);
@@ -262,26 +260,22 @@ function ProcessHoursEditor({
   }
   function acceptLatest() {
     if (retired) return;
-    if (model.accept()) command.clearRejection({ includeStale: true });
+    model.accept();
   }
-  // 改了输入就清掉被拒的提交，标红跟着消失；本页检查的错误由 model.edit 清。
   function change(ref, patch) {
     model.edit((current) => ({
       ...current,
       operations: { ...current.operations, [ref]: { ...current.operations[ref], ...patch } },
     }));
-    command.clearRejection();
   }
   function changeGroup(ref, total) {
     model.edit((current) => ({ ...current, groups: { ...current.groups, [ref]: total } }));
-    command.clearRejection();
   }
   async function save() {
     if (command.unconfirmed || blocked || retired || stageReason) return;
     try {
       const body = input(entity, draft);
-      model.setError(null);
-      await command.submit('process', 'hours_confirm', entity.ref, entity.write_context, body);
+      await model.submit(entity.write_context, body);
     } catch (error) {
       model.setError(error);
     }
@@ -300,18 +294,22 @@ function ProcessHoursEditor({
     external = pageActive.filter((row) => row.source === 'external'),
     undecided = pageActive.filter((row) => row.source === null),
     historyRows = paging.rows.filter((row) => row.status !== 'active');
-  // 本页检查的错误优先；否则是这道工艺上次提交被拒的错误（工时保存的路径不会和归属、外协段的路径重名）。
-  const shownError = model.error || command.error;
+  const { shownError } = model;
+  const groupPaging = E.usePage(merged);
+  const paths = shownError
+    ? [
+        ...internal.flatMap((row) => [
+          'operations.' + row.ref + '.setup_hours',
+          'operations.' + row.ref + '.unit_hours',
+        ]),
+        ...external
+          .filter((row) => row.external_days_source !== 'group')
+          .map((row) => 'operations.' + row.ref + '.external_days'),
+        ...groupPaging.rows.map((row) => 'groups.' + row.ref + '.total_days'),
+      ]
+    : [];
   const errorTarget = E.errorPage(shownError, entity.operations, paging.page.size, cellKeys);
   const editorActive = isActive && !groupsOpen;
-  useFormErrorReveal({ error: model.error, scopeRef: sectionRef, feedbackRef: stageErrorRef, active: editorActive });
-  useFormErrorReveal({
-    error: command.error,
-    scopeRef: sectionRef,
-    feedbackRef: locateRef,
-    active: editorActive && C.fieldErrors(command.error).length > 0,
-  });
-  useFormErrorReveal({ error: locate.signal, scopeRef: sectionRef, feedbackRef: stageErrorRef, active: editorActive });
   function operation(row) {
     return (
       <>
@@ -491,8 +489,9 @@ function ProcessHoursEditor({
           </table>
         </div>
         {!!merged.length && (
-          <E.Groups
+          <E.GroupTable
             rows={merged}
+            paging={groupPaging}
             totals={draft.groups}
             disabled={editBlocked}
             onTotal={changeGroup}
@@ -542,8 +541,9 @@ function ProcessHoursEditor({
         paging={paging}
         target={errorTarget}
         locate={locate}
-        errorRef={stageErrorRef}
-        locateRef={locateRef}
+        scopeRef={sectionRef}
+        active={editorActive}
+        paths={paths}
       />
       <div className="pd-foot sticky">
         <span className="muted">保存全部 {active.length} 道有效工序（含其他页及筛选隐藏工序）。</span>

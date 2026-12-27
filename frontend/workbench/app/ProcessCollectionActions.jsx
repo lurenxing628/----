@@ -187,6 +187,7 @@ function ProcessCollectionActions({ request, command, basis, onClose, onCommitte
         onClose={close}
         footer={
           <>
+            {done && !create && <p role="status">{'已确认删除 ' + saved.deleted_count + ' 个零件。'}</p>}
             <Button disabled={locked} onClick={() => close()}>
               {done ? '完成' : '取消'}
             </Button>
@@ -310,15 +311,15 @@ function ProcessCollectionActions({ request, command, basis, onClose, onCommitte
               )}
             </>
           )}
-          <div ref={commandFeedbackRef}>
-            <Feedback command={command} />
-          </div>
-          {done && (
-            <p role="status">
-              {create
-                ? '零件已登记，工艺资料待补齐。打开详情前会先刷新这条零件。'
-                : '已确认删除 ' + saved.deleted_count + ' 个零件。'}
-            </p>
+          {done ? (
+            <>
+              <Issues issues={command.result.warnings} />
+              {create && <p role="status">零件已登记，工艺资料待补齐。打开详情前会先刷新这条零件。</p>}
+            </>
+          ) : (
+            <div ref={commandFeedbackRef}>
+              <Feedback command={command} />
+            </div>
           )}
         </div>
       </Modal>

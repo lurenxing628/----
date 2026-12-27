@@ -550,6 +550,7 @@ function ResourceFileActionFlow({ mode, request, settlement, onClose, onCommitte
         : !command.unconfirmed && command.error && !canPreflight
           ? { ...command, error: rewordFailure(command.error, '本次确认未提交。') }
           : command;
+  const deleted = done && mode === 'bulk';
   return (
     <div className={'plana rm-actions' + (data ? ' rm-wide' : '')}>
       <Modal
@@ -560,6 +561,7 @@ function ResourceFileActionFlow({ mode, request, settlement, onClose, onCommitte
         locked={command.busy || settlement.loading}
         footer={
           <>
+            {deleted && <p role="status">{'已删除 ' + command.result.data.deleted_count + ' 条。'}</p>}
             <Button
               onClick={() => close()}
               disabled={settlement.loading}
@@ -794,12 +796,15 @@ function ResourceFileActionFlow({ mode, request, settlement, onClose, onCommitte
           {sheet.name && <p role="status">{WorkbenchTerms.download_started(sheet.name)}</p>}
           {template.busy && <p role="status">正在读取下载文件…</p>}
           {template.notice && <p role="status">{template.notice}</p>}
-          {!isExport && (
-            <div ref={flow.commandFeedbackRef}>
-              <Feedback command={feedbackCommand} settlement={importSettlement} />
-            </div>
+          {deleted ? (
+            <Issues issues={command.result.warnings} />
+          ) : (
+            !isExport && (
+              <div ref={flow.commandFeedbackRef}>
+                <Feedback command={feedbackCommand} settlement={importSettlement} />
+              </div>
+            )
           )}
-          {done && mode === 'bulk' && <p role="status">{'已删除 ' + command.result.data.deleted_count + ' 条。'}</p>}
           {done && importSettlement && <SavedResult settlement={importSettlement} subject="当前页面" />}
         </div>
       </Modal>

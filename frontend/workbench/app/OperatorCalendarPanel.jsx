@@ -410,7 +410,16 @@ function RangeEditor({
   );
 }
 // reloadList：宿主重读人员列表的入口；这里按每次确收的回执重读本月和宿主列表（写后读结算），读到后复位命令解锁继续维护并保留轻量已结算提示。
-function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback, externalRevision = 0 }) {
+function OperatorCalendarPanel({
+  entity,
+  command,
+  onClose,
+  reloadList,
+  listError,
+  summaryError,
+  Feedback,
+  externalRevision = 0,
+}) {
   const api = APSResourceAPI.forNamespace('resources');
   const ref = entity.ref;
   const lifecycle = useSubjectLifecycle(ref);
@@ -863,7 +872,7 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
               本月单独设置了 <b>{shown.stats.configured}</b> 天，其中工作日 {shown.stats.work_days} 天。
             </p>
           )}
-          <ErrorBox error={request.error} />
+          {!done && <ErrorBox error={request.error} />}
           <Issues issues={(result && result.warnings) || []} />
           {request.loading && !shown && (
             <EmptyState kind="loading" title={'正在读取' + WorkbenchTerms.personal_calendar + '…'} />
@@ -987,7 +996,23 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
               <Issues issues={settledNotice.warnings} />
             </>
           )}
-          {done && <SavedResult settlement={settlement} subject={WorkbenchTerms.personal_calendar} />}
+          {done && (
+            <SavedResult settlement={settlement} subject="个人日历和人员资料">
+              {[
+                [WorkbenchTerms.personal_calendar, request.error],
+                ['人员列表', listError],
+                ['资料汇总', summaryError],
+              ].map(
+                ([source, problem]) =>
+                  problem && (
+                    <div key={source}>
+                      <strong>{source}</strong>
+                      <ErrorBox error={problem} />
+                    </div>
+                  ),
+              )}
+            </SavedResult>
+          )}
         </div>
       </Modal>
     </div>

@@ -136,6 +136,7 @@ function FieldVoidEditor({ record, command, retained, guardOwner, refreshing, on
   // 确认只认当前已发布且可确认的预检；结果未知时由操作区 CommandAction 脱离预检按冻结原键重放。
   async function save() {
     if (!confirmable || !validateDraft()) return;
+    previewSession.clearError();
     await command.submit('execution', 'report_void', record.report_ref, preview.write_context, input());
   }
   const shownError = localError || error || command.error,

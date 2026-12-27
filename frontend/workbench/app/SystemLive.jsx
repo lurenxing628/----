@@ -35,9 +35,7 @@ function SystemLive({ boot, theme, initialContext, onNavigate, lockCurrentSlot }
       ),
     [],
   );
-  const [readState, setReadState] = React.useState({ suspended: true, reason: '正在查询维护状态。' });
-  const readSuspended = readState.suspended;
-  const onReadState = React.useCallback((suspended, reason) => setReadState({ suspended, reason }), []);
+  const [readSuspended, setReadSuspended] = React.useState(true);
   // 系统管理只读本机数据；维护操作结果没确认前暂停读取，不用别的数据顶替：暂停也算换了一次读取（readSuspended 进读取身份），
   // 暂停期间没有结果，恢复后重读。重新检查期间继续显示上一次结果；出错或暂停之后不再保留。
   const read = useQuery(
@@ -93,7 +91,7 @@ function SystemLive({ boot, theme, initialContext, onNavigate, lockCurrentSlot }
         <Metric
           label="本机数据读取"
           value={readSuspended ? '读取已暂停' : loading ? '读取中' : error ? '读取失败' : payload ? '已连接' : '未读取'}
-          helper={readSuspended ? readState.reason : '来自本机数据'}
+          helper={readSuspended ? undefined : '来自本机数据'}
           tone={error ? 'danger' : undefined}
         />
         <Metric
@@ -104,7 +102,7 @@ function SystemLive({ boot, theme, initialContext, onNavigate, lockCurrentSlot }
         />
       </MetricStrip>
       {error && (
-        <div className="sm-notice sm-tone-danger" role="alert">
+        <div className="sm-notice sm-tone-danger">
           <WorkbenchError error={error} fallback={READ_FAILED} />
           <Button onClick={refresh}>重试</Button>
         </div>
@@ -151,7 +149,7 @@ function SystemLive({ boot, theme, initialContext, onNavigate, lockCurrentSlot }
           onPageSize={changePageSize}
           revision={revision}
           onChanged={refresh}
-          onReadSuspendedChange={onReadState}
+          onReadSuspendedChange={setReadSuspended}
           recordContexts={recordContexts}
           onRecordContext={recordContext}
           onNavigate={onNavigate}

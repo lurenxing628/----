@@ -2,7 +2,7 @@ import React from './shared/runtime/react.js';
 import A from './RunCandidateAPI.js';
 import D from './RunDecisionAPI.js';
 import C from './RunCandidateControls.jsx';
-import { Button } from './ResourceControls.jsx';
+import { Button, ErrorBox } from './ResourceControls.jsx';
 import M from './RunCandidateModel.js';
 import { instant } from './PointGanttModel.js';
 import G from './RunGenerationContract.js';
@@ -57,11 +57,6 @@ const metricSources = {
   candidate_tasks: '保存的候选安排',
 };
 const countText = (value) => (value === null || value === undefined ? '资料未记录' : M.number(value));
-// RunDecisionAPI.scope 只保留非空的范围键；未设置范围时输入框显示为空。
-const rangeDraft = (value) => ({
-  start: value.range_start === undefined ? '' : value.range_start,
-  end: value.range_end === undefined ? '' : value.range_end,
-});
 const comparisonTabs = [
   ['delivery', '交期与未排'],
   ['differences', '方案差异'],
@@ -670,16 +665,16 @@ function Workspace({
       return value;
     });
   const [revision, refresh] = React.useReducer((value) => value + 1, 0),
-    [rangeOpen, setRangeOpen] = React.useState(false),
-    [range, setRange] = React.useState(() => rangeDraft(query));
-  const [rangeError, setRangeError] = React.useState(null),
+    [range, setRange] = React.useState(null),
     [historyOpen, setHistoryOpen] = React.useState(false);
   const [sourceOpen, setSourceOpen] = React.useState(false),
     [fullPaused, setFullPaused] = React.useState(false);
   const [pinBusy, setPinBusy] = React.useState(false),
-    [pinError, setPinError] = React.useState(null);
-  const [pinNotice, setPinNotice] = React.useState(null),
-    [pinRevision, bumpPinRevision] = React.useReducer((value) => value + 1, 0);
+    [pinResult, setPinResult] = React.useState(null);
+  const [pinRevision, bumpPinRevision] = React.useReducer((value) => value + 1, 0);
+  const revealPinResult = React.useCallback((node) => {
+    if (node) node.scrollIntoView({ block: 'center' });
+  }, []);
   const [pinCache, setPinCache] = React.useState(() => ({ gen: pinRevision, entries: new Map(), errors: new Set() }));
   const pinInFlightRef = React.useRef({ gen: pinRevision, refs: new Set(), controllers: new Set() });
   const [panePinRefs, setPanePinRefs] = React.useState(() => ({
@@ -935,8 +930,7 @@ function Workspace({
     if (intendedSelectedRef === nextRef) return;
     unlockSidebar();
     setQuery((value) => ({ ...value, selected_candidate_ref: nextRef }));
-    setRangeOpen(false);
-    setRangeError(null);
+    setRange(null);
     setHistoryOpen(false);
     resetDetailQueries();
   }
@@ -1182,8 +1176,7 @@ function Workspace({
     if (pinRunningRef.current) return;
     pinRunningRef.current = true;
     setPinBusy(true);
-    setPinError(null);
-    setPinNotice(null);
+    setPinResult(null);
     const { batchRef, pinned } = entry.payload;
     try {
       await APSBatchAPI.pin(batchRef, pinned, entry.requestKey);
@@ -1193,15 +1186,16 @@ function Workspace({
         onNavigate('run', {});
       } else {
         bumpPinRevision();
-        setPinNotice(
-          entry.meta.batchId + (pinned ? ' 已钉死，下次排产将保持原安排。' : ' 已解除钉死，下次排产可重新安排。'),
-        );
+        setPinResult({
+          message:
+            entry.meta.batchId + (pinned ? ' 已钉死，下次排产将保持原安排。' : ' 已解除钉死，下次排产可重新安排。'),
+        });
       }
     } catch (problem) {
       pinKey.settle(problem);
-      if (aliveRef.current) {
-        setPinError(problem);
-        if (problem.confirmedUncommitted) bumpPinRevision();
+      if (aliveRef.current && !pinKey.isUnconfirmed()) {
+        setPinResult({ error: problem });
+        bumpPinRevision();
       }
     } finally {
       pinRunningRef.current = false;
@@ -1245,12 +1239,11 @@ function Workspace({
   }
   async function replayPin() {
     if (pinRunningRef.current || pinBusy || !pinKey.isUnconfirmed()) return;
-    await pinKey.runReplay(executePin, (problem) => setPinError(problem));
+    await pinKey.runReplay(executePin, reload);
   }
   function abandonPin() {
     if (pinRunningRef.current || pinBusy) return;
     pinKey.abandon();
-    setPinError(null);
     bumpPinRevision();
   }
   // 时间窗由用户在页头或资源页签里应用：改了比较范围，解开侧栏锁。
@@ -1266,8 +1259,7 @@ function Workspace({
       if (next.range_end === undefined) delete next.range_end;
       return next;
     });
-    setRange(rangeDraft(nextRange));
-    setRangeError(null);
+    setRange(null);
     pendingClosedOutRef.current = null;
     setFullPaused(false);
     setDetailQueries((values) => {
@@ -1294,9 +1286,9 @@ function Workspace({
   }
   function applyRange(event, useDefault = false) {
     event.preventDefault();
+    let next = { range_start: undefined, range_end: undefined };
     try {
       const time = WorkbenchDatePickerModel.factoryTime;
-      let next = { range_start: undefined, range_end: undefined };
       if (!useDefault) {
         const range_start = time(range.start),
           range_end = time(range.end);
@@ -1308,13 +1300,13 @@ function Workspace({
           next = { range_start, range_end };
         }
       }
-      const entry = workspaceRef.current && workspaceRef.current.querySelector('[data-resource-range-entry]');
-      if (entry) entry.focus();
-      changeRange(next);
-      setRangeOpen(false);
-    } catch (problem) {
-      setRangeError(problem);
+    } catch (error) {
+      setRange({ ...range, error });
+      return;
     }
+    const entry = workspaceRef.current.querySelector('[data-resource-range-entry]');
+    if (entry) entry.focus();
+    changeRange(next);
   }
   const windowRange = data && WorkbenchFormat.rangeParts(data.scope.range_start, data.scope.range_end);
   const windowTitle = windowRange && '统计时间：' + windowRange.startExact + ' 至 ' + windowRange.endExact;
@@ -1478,13 +1470,12 @@ function Workspace({
         </p>
       )}
       {!runRef && !initialContext.candidate_ref && <p className="rc-empty">请从排产记录打开需要比较的候选方案。</p>}
-      <C.ErrorBox error={pinError} />
       {pinKey.unconfirmed &&
         (() => {
           const pending = pinKey.frozen();
           const label = pending.meta.replanAfter ? '钉死并重新排产' : pending.payload.pinned ? '钉死' : '解除钉死';
           return (
-            <div className="rc-notice" role="status" data-decision-pin-pending>
+            <div ref={revealPinResult} className="rc-notice" role="status" data-decision-pin-pending>
               <span>
                 {pinExpired
                   ? '上次「' +
@@ -1525,11 +1516,14 @@ function Workspace({
             </div>
           );
         })()}
-      {pinNotice && (
-        <p className="rc-notice" role="status" data-decision-pin-notice>
-          {pinNotice}
-        </p>
-      )}
+      {pinResult &&
+        (pinResult.error ? (
+          <ErrorBox ref={revealPinResult} error={pinResult.error} />
+        ) : (
+          <p ref={revealPinResult} className="rc-notice" role="status" data-decision-pin-notice>
+            {pinResult.message}
+          </p>
+        ))}
       {data && (
         <>
           <div className="rd-candidate-strip-heading">
@@ -1540,12 +1534,9 @@ function Workspace({
                 data-wb-print-value
                 aria-label={windowTitle}
                 title={windowTitle}
-                aria-expanded={rangeOpen}
+                aria-expanded={!!range}
                 disabled={pinLocked}
-                onClick={() => {
-                  if (!rangeOpen) setRange({ start: data.scope.range_start, end: data.scope.range_end });
-                  setRangeOpen(!rangeOpen);
-                }}
+                onClick={() => setRange(range ? null : { start: data.scope.range_start, end: data.scope.range_end })}
               >
                 <span className="rd-window-value">{windowRange.text}</span>
               </Button>
@@ -1556,7 +1547,7 @@ function Workspace({
               {data.scope.batch_count} 批 / {data.scope.operation_count} 道工序 · {data.candidates.length} 个候选
             </span>
           </div>
-          {rangeOpen && tab !== 'resources' && (
+          {range && tab !== 'resources' && (
             <form className="rc-range" onSubmit={applyRange}>
               <label>
                 开始
@@ -1566,7 +1557,7 @@ function Workspace({
                   aria-label="资源比较时间窗开始"
                   value={range.start}
                   disabled={pinLocked}
-                  onChange={(event) => setRange({ ...range, start: event.target.value })}
+                  onChange={(event) => setRange({ start: event.target.value, end: range.end })}
                 />
               </label>
               <label>
@@ -1577,7 +1568,7 @@ function Workspace({
                   aria-label="资源比较时间窗结束"
                   value={range.end}
                   disabled={pinLocked}
-                  onChange={(event) => setRange({ ...range, end: event.target.value })}
+                  onChange={(event) => setRange({ start: range.start, end: event.target.value })}
                 />
               </label>
               <Button icon="check" type="submit" disabled={pinLocked}>
@@ -1586,9 +1577,9 @@ function Workspace({
               <Button disabled={pinLocked} onClick={(event) => applyRange(event, true)}>
                 默认时间窗
               </Button>
+              <C.ErrorBox error={range.error} />
             </form>
           )}
-          <C.ErrorBox error={rangeError} />
           <Reasons rows={result.warnings} />
           {!data.catalog_complete && (
             <p className="rc-notice">排产正在运行，已保存 {data.candidates.length} 个候选。刷新查看新增候选。</p>

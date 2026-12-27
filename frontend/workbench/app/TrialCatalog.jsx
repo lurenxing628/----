@@ -149,7 +149,7 @@ const catalogDiscardLapseReasons = {
   expired: '当前列表已过期，请点击「刷新列表」后再提交',
 };
 
-function CatalogDiscardModal({ target, liveRow, commands, basis, listLoading, onClose, onRefreshList }) {
+function CatalogDiscardModal({ target, liveRow, commands, basis, read, onClose, onRefreshList }) {
   const guardId = React.useId();
   const [confirm, setConfirm] = React.useState(false);
   const bodyRef = React.useRef(null),
@@ -181,14 +181,10 @@ function CatalogDiscardModal({ target, liveRow, commands, basis, listLoading, on
     onClose();
   }
   const unavailableReason =
-    !commands.unconfirmed && !capable
-      ? listLoading
-        ? '正在刷新列表，请稍候'
-        : '该草稿已不可放弃或已不在当前列表中，请刷新列表后重试'
-      : '';
+    !commands.unconfirmed && read.result && !capable ? '该草稿已不可放弃或已不在当前列表中，请刷新列表后重试' : '';
   const confirmDisabled = commands.unconfirmed
-    ? commands.busy || listLoading
-    : !confirm || commands.busy || listLoading || !capable || lapse !== null;
+    ? commands.busy || read.loading
+    : !confirm || commands.busy || read.loading || !capable || lapse !== null;
   function submit() {
     if (commands.unconfirmed) return commands.replay();
     if (confirmDisabled || checkExpired()) return;
@@ -212,7 +208,7 @@ function CatalogDiscardModal({ target, liveRow, commands, basis, listLoading, on
           <U.Button disabled={commands.busy} onClick={close}>
             取消
           </U.Button>
-          <U.Button icon="refresh-cw" disabled={commands.busy || listLoading} onClick={onRefreshList}>
+          <U.Button icon="refresh-cw" disabled={commands.busy || read.loading} onClick={onRefreshList}>
             刷新列表
           </U.Button>
           <U.Button
@@ -243,11 +239,12 @@ function CatalogDiscardModal({ target, liveRow, commands, basis, listLoading, on
           <input
             type="checkbox"
             checked={confirm}
-            disabled={!capable || editLocked || listLoading || lapse !== null}
+            disabled={!capable || editLocked || lapse !== null}
             onChange={(e) => setConfirm(e.target.checked)}
           />
           确认放弃当前草稿
         </label>
+        <U.RefreshFeedback read={read} />
         <U.ErrorBox ref={feedbackRef} error={commands.error} />
       </div>
     </U.Modal>
@@ -451,8 +448,7 @@ function Directory({ revision, onOpen, openReason, filterBase, fixedBase, disabl
           {discardNotice}
         </p>
       )}
-      <U.ErrorBox error={read.error} />
-      {read.loading && <p role="status">正在读取列表…</p>}
+      {!discardTarget && <U.RefreshFeedback read={read} loadingText="正在读取列表…" />}
       <div className="wb-table-frame tt-directory-frame" data-sticky-head aria-busy={read.loading}>
         <table className="wb-table" aria-label="试调列表">
           <caption className="wb-visually-hidden">{'试调列表'}</caption>
@@ -585,7 +581,7 @@ function Directory({ revision, onOpen, openReason, filterBase, fixedBase, disabl
           liveRow={activeDiscardLiveRow}
           commands={discardCommands}
           basis={discardBasis}
-          listLoading={read.loading}
+          read={read}
           onClose={() => setDiscardTarget(null)}
           onRefreshList={() => {
             discardCommands.clearRejection();

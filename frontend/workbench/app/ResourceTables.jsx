@@ -120,6 +120,7 @@ function ResourceTables({
   disabled = false,
   headerDisabled = disabled,
   loading = false,
+  failed,
   error,
   onRetry,
   onClear,
@@ -321,10 +322,10 @@ function ResourceTables({
               <tr>
                 <td colSpan={cols.length + 2}>
                   <EmptyState
-                    kind={loading ? 'loading' : error ? 'error' : filtered ? 'filtered' : 'empty'}
+                    kind={loading ? 'loading' : failed ? 'error' : filtered ? 'filtered' : 'empty'}
                     error={error}
                     action={
-                      error ? (
+                      failed ? (
                         <Button onClick={onRetry}>刷新</Button>
                       ) : filtered ? (
                         <Button onClick={onClear}>清除筛选</Button>

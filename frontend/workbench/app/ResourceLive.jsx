@@ -127,6 +127,7 @@ function ResourceLive({ onNavigate, initialContext }) {
       <ErrorBox error={target.error} />
       <ResourceWorkspace
         host={host}
+        importError={settlement.error}
         onNavigate={onNavigate}
         externalRevision={revision}
         rememberEnabled={!auxiliary && !target.error}
@@ -146,6 +147,7 @@ function ResourceLive({ onNavigate, initialContext }) {
             rememberEnabled={rememberEnabled}
             returnTo={returnTo}
             summaryState={summaryState}
+            importError={settlement.error}
             onOpenFile={(mode, context) => host.openCalendarFile(mode, { refs: [], scope: {}, ...context, onNotice })}
           />
         )}

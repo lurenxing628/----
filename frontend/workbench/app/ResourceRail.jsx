@@ -206,7 +206,7 @@ function CalendarSummary({ value, error, loading, node, disabled, onNode }) {
     </button>
   );
 }
-function ResourceRail({ node, counts, onNode, onNavigate, disabled }) {
+function ResourceRail({ node, counts, summaryError, onNode, onNavigate, disabled }) {
   const summary = counts.summary,
     data = summary.result && summary.result.data,
     items = data ? data.readiness.items : null,
@@ -220,7 +220,7 @@ function ResourceRail({ node, counts, onNode, onNavigate, disabled }) {
     } catch (_) {}
     setCompact(next);
   }
-  const readError = summary.error && errorText(summary.error, READ_FALLBACK);
+  const readError = summaryError && errorText(summaryError, READ_FALLBACK);
   const countText = (key) => {
     const item = counts[key];
     return item.total !== null

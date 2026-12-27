@@ -61,9 +61,8 @@ function WorkspaceSession({
       if (initialContext[key] !== undefined) result[key] = initialContext[key];
     return result;
   });
-  const [range, setRange] = React.useState({ start: scope.range_start || '', end: scope.range_end || '' });
-  const [rangeOpen, setRangeOpen] = React.useState(false),
-    [rangeError, setRangeError] = React.useState(null),
+  const [range, setRange] = React.useState(null),
+    [locateError, setLocateError] = React.useState(null),
     [paused, setPaused] = React.useState(false);
   const [query, setQuery] = React.useState(initialContext.query === undefined ? '' : initialContext.query),
     [selected, setSelected] = React.useState(null);
@@ -149,7 +148,7 @@ function WorkspaceSession({
       });
     } else {
       if (!related && pageLocate.locateBoard) pageLocate.consumeLocateBoard();
-      setRangeError(
+      setLocateError(
         failure(
           related
             ? '此计划中未找到相关工序。'
@@ -355,7 +354,7 @@ function WorkspaceSession({
       initialFocus.current = null;
       if (pageLocate.locateBoard) pageLocate.consumeLocateBoard();
     }
-    setRangeError(null);
+    setLocateError(null);
     setPaused(false);
     setSelected(null);
     setRelatedTarget(null);
@@ -392,7 +391,7 @@ function WorkspaceSession({
     const risk = displayData.projections.delivery_risks.items.find((row) => row.batch_ref === batchRef);
     if (!risk) {
       selectTask(null, false, false);
-      setRangeError(failure('这份计划里找不到该批次。'));
+      setLocateError(failure('这份计划里找不到该批次。'));
       return;
     }
     if (updateQuery) setQuery(risk.batch_id);
@@ -400,7 +399,7 @@ function WorkspaceSession({
     const fact = task && taskFacts.taskIndex.get(task.task_ref);
     if (!fact) {
       selectTask(null, false, false);
-      setRangeError(failure('该批次在这份计划里没有已排工序。'));
+      setLocateError(failure('该批次在这份计划里没有已排工序。'));
       return;
     }
     if (locate && !updateQuery && query.trim() && !M.matchesQuery(fact, query)) setQuery('');
@@ -409,7 +408,7 @@ function WorkspaceSession({
     setRelatedTarget(null);
     setSelected({ task: fact.task, before: false, result: displayResult, segIndex: null, ...locate });
     if (updateQuery && view !== 'gantt') openInspector();
-    setRangeError(null);
+    setLocateError(null);
   }
   // 负荷或班表行跳到甘特：负荷投影与班表投影的资源集合一致，统一从已准备的资源占用里取该资源在读取范围内的第一道安排
   // （负荷投影已按实占段拆到各段资源上），并带上这道安排落在该资源上、读取范围内的那一段（SegmentLaneModel.resourceSegment，
@@ -458,7 +457,7 @@ function WorkspaceSession({
         })();
         if (resolved.visible) {
           userEdit();
-          setRangeError(null);
+          setLocateError(null);
           if (query.trim() && !M.matchesQuery(fact, query)) setQuery('');
           setRelatedTarget(null);
           initialFocus.current = null;
@@ -504,12 +503,14 @@ function WorkspaceSession({
     detailsToggle.current.focus();
   }
   function toggleRange() {
-    if (!rangeOpen && data)
-      setRange({
-        start: scope.range_start || data.time_scope.range_start,
-        end: scope.range_end || data.time_scope.range_end,
-      });
-    setRangeOpen(!rangeOpen);
+    setRange(
+      range
+        ? null
+        : {
+            start: scope.range_start || data?.time_scope.range_start || '',
+            end: scope.range_end || data?.time_scope.range_end || '',
+          },
+    );
   }
   // 只由用户操作调用：范围表单的应用范围、完整计划（related 为 null），以及工序衔接跳到读取范围外的相关工序（related 是要定位的那道工序）。
   // 换范围就换了定位意图：普通换范围放弃还没定位到的相关工序，免得新范围读完后复活旧跳转。
@@ -521,17 +522,16 @@ function WorkspaceSession({
     if (pageLocate.locateBoard) pageLocate.consumeLocateBoard();
     setRelatedTarget(related);
     setScope(next);
-    setRange({ start: next.range_start || '', end: next.range_end || '' });
+    setRange(null);
     if (changed) setProjectionPage(0);
-    setRangeOpen(false);
-    setRangeError(null);
+    setLocateError(null);
     setPaused(false);
     setSelected(null);
     read.reload();
   }
   function selectRelated(ref) {
     const fact = taskFacts.taskIndex.get(ref);
-    setRangeError(null);
+    setLocateError(null);
     if (fact) {
       initialFocus.current = null;
       setRelatedTarget(null);
@@ -556,20 +556,22 @@ function WorkspaceSession({
   function applyRange(event) {
     event.preventDefault();
     if (!planRef) return;
+    let next = scope;
     try {
       const time = WorkbenchDatePickerModel.factoryTime;
       const start = time(range.start),
         end = time(range.end);
+      if (!start && !end) return changeScope({}, null);
       const unchanged = data && start === time(data.time_scope.range_start) && end === time(data.time_scope.range_end);
-      let next = scope;
       if (!unchanged) {
         P.checkRange({ range_start: start, range_end: end });
         next = { ...scope, range_start: start, range_end: end };
       }
-      changeScope(next, null);
     } catch (error) {
-      setRangeError(error);
+      setRange({ ...range, error });
+      return;
     }
+    changeScope(next, null);
   }
   const risks = data && data.projections.delivery_risks.items;
   const ready = !!data;
@@ -640,7 +642,7 @@ function WorkspaceSession({
                 icon="calendar-days"
                 aria-label={data ? '编辑计划时间范围：' + scopeCaption : '编辑计划时间范围'}
                 title={scopeCaption}
-                aria-expanded={rangeOpen}
+                aria-expanded={!!range}
                 onClick={toggleRange}
                 disabled={!planRef}
               >
@@ -670,7 +672,7 @@ function WorkspaceSession({
             </>
           }
         />
-        {rangeOpen && (
+        {range && (
           <form className="plan-range wb-surface-body wb-surface-divider" onSubmit={applyRange}>
             <label className="field">
               <span>开始（包含）</span>
@@ -681,7 +683,7 @@ function WorkspaceSession({
                 spellCheck={false}
                 aria-label="读取开始时间"
                 value={range.start}
-                onChange={(event) => setRange({ ...range, start: event.target.value })}
+                onChange={(event) => setRange({ start: event.target.value, end: range.end })}
               />
             </label>
             <label className="field">
@@ -693,7 +695,7 @@ function WorkspaceSession({
                 spellCheck={false}
                 aria-label="读取结束时间"
                 value={range.end}
-                onChange={(event) => setRange({ ...range, end: event.target.value })}
+                onChange={(event) => setRange({ start: range.start, end: event.target.value })}
               />
             </label>
             <Button type="submit" icon="check" disabled={read.loading}>
@@ -703,6 +705,7 @@ function WorkspaceSession({
               完整计划
             </Button>
             <p className="plan-muted plan-range-help">留空起止时间可查看完整计划。</p>
+            <ErrorBox error={range.error} />
           </form>
         )}
         <details className="plan-record-details">
@@ -746,9 +749,9 @@ function WorkspaceSession({
             </div>
           )}
         </details>
-        {(rangeError || read.error || restoringFocus || (result && result.warnings.length > 0) || !data || paused) && (
+        {(locateError || read.error || restoringFocus || (result && result.warnings.length > 0) || !data || paused) && (
           <div className="wb-surface-body plan-read-state">
-            <ErrorBox error={rangeError} />
+            <ErrorBox error={locateError} />
             <ErrorBox error={read.error} />
             {restoringFocus && <ErrorBox error={baselineSlice.error} />}
             {restoringFocus && baselineSlice.loading && !baselineSlice.error && (

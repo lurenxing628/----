@@ -43,15 +43,17 @@ function MachineDowntimePanel({ entity, onClose, onCommitted }) {
   const lifecycle = useSubjectLifecycle(entity.ref);
   const basis = useWriteBasis(command.ledger, null);
   const [base, setBase] = React.useState(null),
-    [autoRead, setAutoRead] = React.useState({ loading: true, error: null });
+    [readState, setReadState] = React.useState({ loading: true, error: null });
   const [draft, setDraft] = React.useState(blank),
     [original, setOriginal] = React.useState(blank),
     [error, setError] = React.useState(null);
   const [confirmCancel, setConfirmCancel] = React.useState(false);
   const formRef = React.useRef(null),
+    readErrorRef = React.useRef(null),
     errorRef = React.useRef(null),
     feedbackRef = React.useRef(null);
   const ownerId = 'machine-downtime-' + React.useId();
+  useFormErrorReveal({ error: readState.error, feedbackRef: readErrorRef });
   useFormErrorReveal({ error, scopeRef: formRef, feedbackRef: errorRef });
   useFormErrorReveal({ error: command.error, scopeRef: formRef, feedbackRef });
   const reread = useGuardedRun({ intent: command, guardOwner: ownerId, getSubject: () => entity.ref });
@@ -71,21 +73,21 @@ function MachineDowntimePanel({ entity, onClose, onCommitted }) {
       controller = new AbortController();
     autoController.current = controller;
     setBase(null);
-    setAutoRead({ loading: true, error: null });
+    setReadState({ loading: true, error: null });
     api.downtimes(entity.ref, controller.signal).then(
       (latest) => {
         if (autoSeq.current !== seq) return;
         autoController.current = null;
         basis.publish(latest);
         setBase(latest);
-        setAutoRead({ loading: false, error: null });
+        setReadState({ loading: false, error: null });
       },
       (problem) => {
         if (autoSeq.current !== seq) return;
         autoController.current = null;
         if (isEntityNotFound(problem)) lifecycle.retire();
         else basis.fail();
-        setAutoRead({ loading: false, error: problem });
+        setReadState({ loading: false, error: problem });
       },
     );
   }
@@ -100,7 +102,7 @@ function MachineDowntimePanel({ entity, onClose, onCommitted }) {
     editLocked = locked || Boolean(command.unconfirmed) || lifecycle.inactive;
   // 待采用的最新记录是派生的：持有者现值不是草稿所依据的那次读取；有读取进行中或最近一次读取失败时不提供采用。
   const review =
-    !autoRead.loading && !reading && !basis.loadFailed && basis.current !== null && basis.current !== base
+    !readState.loading && !reading && !basis.loadFailed && basis.current !== null && basis.current !== base
       ? basis.current
       : null;
   // 离开提醒只看在途写、结果未决和改过的字段：重读停机记录是只读的，取消确认只是确认步骤（R13）；切换记录仍要先退出取消确认。
@@ -112,8 +114,14 @@ function MachineDowntimePanel({ entity, onClose, onCommitted }) {
     dirty: lifecycle.guardDirty(edited, { done, busy: command.busy, unconfirmed: command.unconfirmed }),
     message: '停机资料尚未保存或存在待核对提交，离开会丢失本次填写。',
   });
+  function readLatest(signal) {
+    cancelAutoRead();
+    setReadState({ loading: false, error: null });
+    setError(null);
+    return api.downtimes(entity.ref, signal);
+  }
   const settlement = useWriteSettlement(done ? command.result.receipt_ref : null, {
-    read: (signal) => api.downtimes(entity.ref, signal),
+    read: readLatest,
     onSettled: (latest) => {
       const empty = blank();
       basis.publish(latest);
@@ -122,7 +130,6 @@ function MachineDowntimePanel({ entity, onClose, onCommitted }) {
       setDraft(empty);
       setOriginal(empty);
       setConfirmCancel(false);
-      setError(null);
       onCommitted(command.result);
       command.reset();
     },
@@ -187,24 +194,16 @@ function MachineDowntimePanel({ entity, onClose, onCommitted }) {
   // 手动重读：有待核对提交时先确认离开，读取成功才放弃它；开始时让还没回来的开窗首读作废。
   async function reload() {
     if (locked || lifecycle.retired) return;
-    await reread.run(
-      (signal) => {
-        cancelAutoRead();
-        setAutoRead({ loading: false, error: null });
-        setError(null);
-        return api.downtimes(entity.ref, signal);
+    await reread.run(readLatest, {
+      onCommit: (latest) => basis.publish(latest),
+      onError: (problem) => {
+        if (isEntityNotFound(problem)) {
+          lifecycle.retire();
+          setConfirmCancel(false);
+        } else basis.fail();
+        setReadState({ loading: false, error: problem });
       },
-      {
-        onCommit: (latest) => basis.publish(latest),
-        onError: (problem) => {
-          if (isEntityNotFound(problem)) {
-            lifecycle.retire();
-            setConfirmCancel(false);
-          } else basis.fail();
-          setError(problem);
-        },
-      },
-    );
+    });
   }
   function acceptReview() {
     if (locked || lifecycle.inactive || !review) return;
@@ -290,8 +289,8 @@ function MachineDowntimePanel({ entity, onClose, onCommitted }) {
     >
       <form id={form} ref={formRef} className="modal-b form scroll" onSubmit={save}>
         <p>停机计划按起止时间限制排产。设备改为可用后，已有有效停机计划仍然生效；取消计划会保留原记录。</p>
-        <ErrorBox error={autoRead.error} />
-        {autoRead.loading && <p role="status">正在读取停机记录…</p>}
+        <ErrorBox ref={readErrorRef} error={readState.error} />
+        {readState.loading && <p role="status">正在读取停机记录…</p>}
         <div className="wb-table-frame">
           <table className="tbl wb-table" aria-label="设备停机计划">
             <thead>
@@ -367,7 +366,14 @@ function MachineDowntimePanel({ entity, onClose, onCommitted }) {
               </Field>
             </div>
             {selection && selection.status === 'active' && (
-              <Button disabled={editLocked} onClick={() => setConfirmCancel(!confirmCancel)}>
+              <Button
+                disabled={editLocked}
+                onClick={() => {
+                  setConfirmCancel(!confirmCancel);
+                  setError(null);
+                  command.clearRejection();
+                }}
+              >
                 {confirmCancel ? '返回编辑' : '取消这段停机'}
               </Button>
             )}

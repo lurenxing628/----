@@ -5,7 +5,7 @@ import APSBatchAPI from './BatchAPI.js';
 import { useQuery, useSnapshotTicket } from './shared/session/query.js';
 import { useWriteBasis } from './shared/session/write-basis.js';
 import { usePublishedPreview } from './shared/session/preview-session.js';
-import { useWriteSettlement } from './shared/session/write-settlement.js';
+import { pageReadError, useWriteSettlement } from './shared/session/write-settlement.js';
 import { isEntityNotFound, useSubjectLifecycle } from './shared/session/subject-lifecycle.js';
 import { Button, Modal, ErrorBox, Search, Pager, Field, useFormErrorReveal } from './ResourceControls.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
@@ -160,7 +160,6 @@ function readContext(context) {
     createPart: context.create_part_ref === undefined ? null : context.create_part_ref,
   };
 }
-const noticeApplies = (notice, opened) => !opened || !notice.batchRef || notice.batchRef === opened;
 function BatchWorkspace({ initialContext, onNav }) {
   const [initial] = React.useState(() => {
     try {
@@ -178,7 +177,7 @@ function BatchWorkspace({ initialContext, onNav }) {
   // 打开批次的主体生命周期，何时退役见 retireOpened。
   const batch = useSubjectLifecycle(opened);
   const [dialog, setDialog] = React.useState(null),
-    [error, setError] = React.useState(null);
+    [actionError, setActionError] = React.useState(null);
   const bulkGuardId = React.useId();
   // 批量修改、删除、复制、生成工序与工序更新、拆批、撤销拆批的预检都由这里发布，确认窗只展示这一份并按 confirmable 决定能否确认；
   // 确认被明确拒绝时预检会话按票撤下它，窗内不再自存一份资格。窗内能重新预检的只有工序更新（改选择）和拆批（改数量），也经这里发布。
@@ -203,18 +202,20 @@ function BatchWorkspace({ initialContext, onNav }) {
       : '上次批次钉死操作尚未收到结果，离开前请先点「重试并核对结果」或放弃本次重试。',
   });
   const [bulk, setBulk] = React.useState(emptyBulk);
+  const previewError = previewSession.error;
+  const pageError = initial.error || actionError || (!dialog ? previewError : null);
   const pageRef = React.useRef(null),
     pageErrorRef = React.useRef(null),
     bulkFormRef = React.useRef(null),
     bulkErrorRef = React.useRef(null);
   useFormErrorReveal({
-    error,
+    error: previewError,
     scopeRef: bulkFormRef,
     feedbackRef: bulkErrorRef,
     active: Boolean(dialog && dialog.type === 'bulk'),
   });
   useFormErrorReveal({
-    error,
+    error: pageError,
     scopeRef: pageRef,
     feedbackRef: pageErrorRef,
     active: !dialog,
@@ -223,11 +224,7 @@ function BatchWorkspace({ initialContext, onNav }) {
   // 仅在当前预检请求的 onCommit 发布回包并剪枝失效键，未剪枝时保留原引用以保证 syncDraft === submittedSync。
   const [syncDraft, setSyncDraft] = React.useState(EMPTY_SYNC_DRAFT);
   const [submittedSync, setSubmittedSync] = React.useState(EMPTY_SYNC_DRAFT);
-  // notice 是关窗或钉死后显示的保存提示，绑定主体范围（单批次绑 batchRef，列表级绑 null）。
   const [notice, setNotice] = React.useState(null);
-  React.useEffect(() => {
-    setNotice((current) => (current && !noticeApplies(current, opened) ? null : current));
-  }, [opened]);
   const mounted = React.useRef(true),
     savedTarget = React.useRef(null),
     live = React.useRef(null);
@@ -259,7 +256,7 @@ function BatchWorkspace({ initialContext, onNav }) {
     if (!savedTarget.current) rereadList();
     if (!live.current.dialog) {
       setOpened(null);
-      setError(problem);
+      setActionError(problem);
     }
   }
   // 重读打开批次的详情失败都交到这里（弹窗里刷新、详情上的预检前续详情票）：404 退役批次，其余失败记在详情写入依据上（编辑器据此锁住保存、提示再刷新）。
@@ -306,6 +303,7 @@ function BatchWorkspace({ initialContext, onNav }) {
   // 保存后回到第 1 页、退役批次、钉死后的重读与读取失败后的重试都不是用户改浏览位置，不解除。
   // 筛选、排序、每页条数都回到第 1 页：合并后的浏览位置与记住的位置逐项相同（同词重搜、已清空时再清空）就不是改了位置，不解锁。
   function filter(patch) {
+    beginAction();
     if (!WorkbenchNavigation.same(memoryScope({ ...scope, ...patch, page: 1 }), rememberedScope)) unlockSidebar();
     setScope((current) => ({ ...current, ...patch, page: 1, snapshot_ref: undefined }));
   }
@@ -315,14 +313,26 @@ function BatchWorkspace({ initialContext, onNav }) {
   }
   // 「刷新批次列表」回到第 1 页、换新读快照：原先不在第 1 页才改了记住的位置，才解锁；已在第 1 页时原地刷新保锁。
   function refreshFirstPage() {
+    beginAction();
     if (effectiveScope.page !== 1) unlockSidebar();
     setScope((current) => ({ ...current, page: 1, snapshot_ref: undefined }));
   }
   function select(refs) {
+    beginAction();
     unlockSidebar();
     setSelected(refs);
   }
+  function beginAction() {
+    setActionError(null);
+    previewSession.clearError();
+    setNotice(null);
+  }
+  function openDialog(next) {
+    beginAction();
+    setDialog(next);
+  }
   function openBatch(ref) {
+    beginAction();
     unlockSidebar();
     setOpened(ref);
   }
@@ -345,7 +355,7 @@ function BatchWorkspace({ initialContext, onNav }) {
     setBulk(emptyBulk);
     setSyncDraft(EMPTY_SYNC_DRAFT);
     setSubmittedSync(EMPTY_SYNC_DRAFT);
-    setError(null);
+    setActionError(null);
     if (live.current.retired) setOpened(null);
     if (pending && !pending.listRequested) setScope((current) => ({ ...current, page: 1, snapshot_ref: undefined }));
   }
@@ -356,8 +366,12 @@ function BatchWorkspace({ initialContext, onNav }) {
   // 手动关窗：重读进行中不许关；保存已确收、但重读失败或待刷新时关窗，补交这张回执的保存提示（每张回执只交一次）。
   function close() {
     if (command.busy) return;
-    if (!settlement.dismiss(() => setNotice(savedNoticeOf(savedTarget.current)))) return;
+    if (!settlement.dismiss(() => setNotice(savedTarget.current.notice))) return;
     finish();
+  }
+  function editBulk(key, value) {
+    setBulk({ ...bulk, [key]: value });
+    previewSession.clearError();
   }
   async function closeBulk() {
     if (!busy && (await WorkbenchGuards.confirmLeave({ owner: bulkGuard }))) close();
@@ -373,11 +387,6 @@ function BatchWorkspace({ initialContext, onNav }) {
     dropDeleted(receipt);
     setScope((current) => ({ ...current, page: 1, snapshot_ref: undefined }));
   }
-  // 保存提示挂在收尾目标上：目标批次已退役就不再指向它。
-  function savedNoticeOf(target) {
-    const noticeBatchRef = target.ref !== null && live.current.retired ? null : target.noticeBatchRef;
-    return { ...savedNotice(target.intent.kind, target.intent.action, target.receipt), batchRef: noticeBatchRef };
-  }
   // 保存窗确收后的收尾目标，每张回执只定一次（含撤销拆批切换至 parent_ref）；重试沿用同一目标。
   function savedTargetOf(receipt) {
     const deleted = dropDeleted(receipt);
@@ -387,10 +396,13 @@ function BatchWorkspace({ initialContext, onNav }) {
         : opened !== null && !deleted.has(opened) && !batch.retired
           ? opened
           : null;
-    const noticeBatchRef =
-      nextOpened !== null ? nextOpened : command.intent.action === 'create' ? receipt.data.entity_ref : null;
     if (nextOpened !== opened) setOpened(nextOpened);
-    return { ref: nextOpened, noticeBatchRef, listRequested: false, intent: command.intent, receipt };
+    return {
+      ref: nextOpened,
+      listRequested: false,
+      receipt,
+      notice: savedNotice(command.intent.kind, command.intent.action, receipt),
+    };
   }
   // 保存窗确收后的写后读结算（批次文件窗不经这里）：目标未退役时先读目标详情（主查询 404 由 useLayoutEffect 统一走 retireOpened，
   // 这里只放行继续刷列表，其余失败留窗等「刷新保存结果」），再发无旧票的第 1 页列表查询；都读到后关窗并显示保存提示。
@@ -423,7 +435,7 @@ function BatchWorkspace({ initialContext, onNav }) {
     {
       read: readSaved,
       onSettled: (target) => {
-        setNotice(savedNoticeOf(target));
+        setNotice(target.notice);
         finish();
       },
     },
@@ -447,18 +459,23 @@ function BatchWorkspace({ initialContext, onNav }) {
   // 弹窗都经 close 复位命令后才关闭，没有弹窗时命令必为空闲，开窗与预检开始都不再清命令；确认窗记下签票所用的那张读票，确认被判过期时给它记待续。
   // 确认窗记下预检动作（kind），按对应的确认动作展示正文；窗内重新预检成功就换上新的一份。
   function startPreview(action, input, onCommit) {
-    setError(null);
+    beginAction();
     const detailAction = DETAIL_PREVIEWS.includes(action),
       ticket = detailAction ? detailTicket : listTicket;
     return previewSession.run(
       async (signal, { isCurrent }) => {
+        const payload = action === 'split' ? { quantity: readSplitQuantity(input) } : input;
+        if (action === 'bulk' && input.action === 'update') {
+          const invalid = findBadNativeInputs(bulkFormRef.current);
+          if (invalid) throw invalid;
+        }
         const raw = await ticket.withFresh(
-          (snap) => APSBatchAPI.preview(action, detailAction ? opened : null, input, scope, snap, signal),
+          (snap) => APSBatchAPI.preview(action, detailAction ? opened : null, payload, scope, snap, signal),
           { isAlive: isCurrent, signal },
         );
         return raw ? raw.data : undefined;
       },
-      { onCommit: (value) => onCommit(value, ticket), onError: setError },
+      { onCommit: (value) => onCommit(value, ticket) },
     );
   }
   function preview(action, input) {
@@ -467,22 +484,11 @@ function BatchWorkspace({ initialContext, onNav }) {
       setDialog({ type: 'preview', kind: action, preview: value, ticket }),
     );
   }
-  function previewSplit(text) {
-    if (command.busy || busy) return;
-    const read = readSplitQuantity(text);
-    if (read.invalid !== null) {
-      setError(read.invalid);
-      return;
-    }
-    return startPreview('split', { quantity: read.quantity }, (value, ticket) =>
-      setDialog({ type: 'preview', kind: 'split', preview: value, ticket }),
-    );
-  }
   // 撤出窗按打开批次的详情写票提交。这张票已被判过期（或详情读取失败）时，先走详情票的同一条重读（refreshDetail：重读并把整份详情
   // 发布给详情写入依据）再开窗，窗里就是新版本与新的撤出资格；票还能用就直接开窗。重读以 null 交接，不算发布预检。
   function openWithdraw() {
     if (command.busy || busy) return;
-    setError(null);
+    beginAction();
     if (detailBasis.usable(detailBasis.current.data.write_context.write_token)) {
       setDialog({ type: 'withdraw' });
       return;
@@ -492,14 +498,13 @@ function BatchWorkspace({ initialContext, onNav }) {
         await refreshDetail(signal);
         return null;
       },
-      { onCommit: () => setDialog({ type: 'withdraw' }), onError: setError },
+      { onCommit: () => setDialog({ type: 'withdraw' }) },
     );
   }
   // 拆批窗先填数量再预检；改了数量就撤下旧预检和上一笔确认的拒绝，窗留着等重新预检。
   function editSplit() {
     previewSession.clear();
     command.clearRejection({ includeStale: true });
-    setError(null);
     setDialog((current) => ({ ...current, preview: null }));
   }
   // 工序更新首次打开、改选或同窗重新预检共用同一入口：先一次过忙态守卫，更新草稿并在同窗重检时立即撤下旧写票资格与上一笔确认拒绝，
@@ -521,12 +526,12 @@ function BatchWorkspace({ initialContext, onNav }) {
   async function selectFiltered() {
     if (blocked || !snapshot) return;
     setSelecting(true);
-    setError(null);
+    beginAction();
     try {
       const refs = (await APSBatchAPI.selection({ ...scope, snapshot_ref: snapshot })).data.refs;
       select((current) => Array.from(new Set(current.concat(refs))));
     } catch (error) {
-      setError(error);
+      setActionError(error);
     } finally {
       setSelecting(false);
     }
@@ -538,7 +543,7 @@ function BatchWorkspace({ initialContext, onNav }) {
   }
   // 没有返回入口时是从侧栏直接进来的，按钮是去下一步而不是返回。
   const returnTarget = initial.returnTarget;
-  const openEditor = (creating, partRef) => setDialog({ type: 'base', creating, partRef });
+  const openEditor = (creating, partRef) => openDialog({ type: 'base', creating, partRef });
   // 传入的预选零件是一次性建单意图：首次打开新增窗后立即从当前历史条目剥掉（consumeEntry），取消、F5 或返回本页都不会再弹；
   // 本页发布的快照也不含这个键。
   const pendingCreate = React.useRef(initial.createPart);
@@ -554,7 +559,7 @@ function BatchWorkspace({ initialContext, onNav }) {
     if (pinRunning.current) return;
     pinRunning.current = true;
     setPinning(true);
-    setError(null);
+    beginAction();
     const { ref, pinned } = entry.payload;
     try {
       await APSBatchAPI.pin(ref, pinned, entry.requestKey);
@@ -564,7 +569,7 @@ function BatchWorkspace({ initialContext, onNav }) {
       pinRunning.current = false;
       if (mounted.current) {
         if (live.current.opened === ref && isEntityNotFound(problem)) retireOpened(problem);
-        else setError(problem);
+        else if (!pinKey.isUnconfirmed()) setActionError(problem);
         setPinning(false);
       }
       return;
@@ -575,23 +580,15 @@ function BatchWorkspace({ initialContext, onNav }) {
     }
     const savedMessage =
       entry.meta.code + (pinned ? ' 已钉死，下次排产将保持原安排。' : ' 已解除钉死，下次排产可重新安排。');
-    try {
-      const nextScope = { ...live.current.scope, snapshot_ref: undefined };
-      setScope(nextScope);
-      await Promise.all([
-        list.reloadAndWait((signal) => APSBatchAPI.listPage(nextScope, signal)),
-        ...(live.current.opened !== null ? [detail.reloadAndWait()] : []),
-      ]);
-      if (mounted.current) setNotice({ batchRef: ref, message: savedMessage, issues: [] });
-    } catch (problem) {
-      if (mounted.current) {
-        setNotice({ batchRef: ref, message: savedMessage + '页面刷新失败，请点击刷新。', issues: [] });
-        setError(problem);
-      }
-    } finally {
-      pinRunning.current = false;
-      if (mounted.current) setPinning(false);
-    }
+    setNotice({ message: savedMessage, issues: [] });
+    const nextScope = { ...live.current.scope, snapshot_ref: undefined };
+    setScope(nextScope);
+    await Promise.allSettled([
+      list.reloadAndWait((signal) => APSBatchAPI.listPage(nextScope, signal)),
+      ...(live.current.opened !== null ? [detail.reloadAndWait()] : []),
+    ]);
+    pinRunning.current = false;
+    if (mounted.current) setPinning(false);
   }
   async function togglePin(target) {
     if (blocked || pinRunning.current || !target) return;
@@ -605,20 +602,21 @@ function BatchWorkspace({ initialContext, onNav }) {
   }
   async function replayPin() {
     if (pinRunning.current || pinning || !pinKey.isUnconfirmed()) return;
-    await pinKey.runReplay(executePin, (problem) => setError(problem));
+    await pinKey.runReplay(executePin, refreshPinResult);
   }
   function abandonPin() {
     if (pinRunning.current || pinning) return;
     pinKey.abandon();
-    setError(null);
+    refreshPinResult();
+  }
+  function refreshPinResult() {
     rereadList();
     if (live.current.opened !== null) detail.reload();
   }
-  const visibleNotice = notice && noticeApplies(notice, opened) ? notice : null;
   const columnFilterCount = Object.keys(scope.column_filters).length;
   return (
     <div className="plana batch-workspace" data-batch-workspace ref={pageRef}>
-      <ErrorBox ref={pageErrorRef} error={initial.error || error} />
+      <ErrorBox ref={pageErrorRef} error={pageError} />
       {pendingPin && !pinning && (
         <div className="field-note" role="status" data-batch-pin-pending>
           <span>
@@ -635,15 +633,7 @@ function BatchWorkspace({ initialContext, onNav }) {
                 '」操作尚未收到结果，请点「重试并核对结果」（不会重复执行）。'}
           </span>
           {pendingPinExpired ? (
-            <Button
-              icon="refresh-cw"
-              className="btn primary"
-              data-batch-pin-refresh
-              onClick={() => {
-                rereadList();
-                if (live.current.opened !== null) detail.reload();
-              }}
-            >
+            <Button icon="refresh-cw" className="btn primary" data-batch-pin-refresh onClick={refreshPinResult}>
               刷新核对最新结果
             </Button>
           ) : (
@@ -656,11 +646,13 @@ function BatchWorkspace({ initialContext, onNav }) {
           </Button>
         </div>
       )}
-      {visibleNotice && <SavedNotice notice={visibleNotice} onClose={() => setNotice(null)} />}
+      {notice && <SavedNotice notice={notice} onClose={() => setNotice(null)} />}
       {busy && <p role="status">正在核对批次资料…</p>}
       {opened ? (
         <BatchDetail
-          read={detail}
+          loading={detail.loading}
+          onRetry={detail.reload}
+          error={pageReadError(detail.error, settlement.error)}
           result={detailBasis.current}
           onBack={() => openBatch(null)}
           onEdit={() => openEditor(false)}
@@ -673,11 +665,11 @@ function BatchWorkspace({ initialContext, onNav }) {
               return_to: { view: 'batches', context: place },
             })
           }
-          onMaterials={() => setDialog({ type: 'materials' })}
+          onMaterials={() => openDialog({ type: 'materials' })}
           onWithdraw={openWithdraw}
-          onSplit={() => setDialog({ type: 'preview', kind: 'split', preview: null, ticket: detailTicket })}
+          onSplit={() => openDialog({ type: 'preview', kind: 'split', preview: null, ticket: detailTicket })}
           onUnsplit={() => preview('unsplit', {})}
-          onOperation={(operationRef) => setDialog({ type: 'operation', operationRef })}
+          onOperation={(operationRef) => openDialog({ type: 'operation', operationRef })}
           onSync={() => previewSync(EMPTY_SYNC_DRAFT)}
           onOpenBatch={openBatch}
         />
@@ -702,7 +694,7 @@ function BatchWorkspace({ initialContext, onNav }) {
               <Button type="submit" icon="search" disabled={blocked}>
                 搜索
               </Button>
-              <Button icon="filter" disabled={blocked} onClick={() => setDialog({ type: 'filters' })}>
+              <Button icon="filter" disabled={blocked} onClick={() => openDialog({ type: 'filters' })}>
                 筛选
               </Button>
               <Button icon="x" disabled={blocked} onClick={clearFilters}>
@@ -713,14 +705,14 @@ function BatchWorkspace({ initialContext, onNav }) {
                 <Button
                   transfer="import"
                   disabled={blocked || !snapshot}
-                  onClick={() => setDialog({ type: 'files', mode: 'import', scope })}
+                  onClick={() => openDialog({ type: 'files', mode: 'import', scope })}
                 >
                   批量导入
                 </Button>
                 <Button
                   transfer="export"
                   disabled={blocked || !snapshot}
-                  onClick={() => setDialog({ type: 'files', mode: 'export', scope })}
+                  onClick={() => openDialog({ type: 'files', mode: 'export', scope })}
                 >
                   批量导出
                 </Button>
@@ -784,10 +776,14 @@ function BatchWorkspace({ initialContext, onNav }) {
             onDelete={deletion}
             onPin={togglePin}
             onSort={sortBy}
-            onFilter={(field) => setDialog({ type: 'column', field, scope: { ...scope, snapshot_ref: snapshot } })}
+            onFilter={(field) => openDialog({ type: 'column', field, scope: { ...scope, snapshot_ref: snapshot } })}
             onClear={clearFilters}
-            onRetry={rereadList}
-            error={list.error}
+            onRetry={() => {
+              beginAction();
+              rereadList();
+            }}
+            failed={!!list.error}
+            error={pageReadError(list.error, settlement.error)}
             loading={list.loading}
             disabled={blocked || list.loading}
           />
@@ -802,6 +798,7 @@ function BatchWorkspace({ initialContext, onNav }) {
             busy={list.loading}
             onSize={(size) => filter({ size })}
             onPage={(page) => {
+              beginAction();
               if (page !== effectiveScope.page) unlockSidebar();
               setScope((current) => ({ ...current, page, snapshot_ref: snapshot }));
             }}
@@ -821,7 +818,7 @@ function BatchWorkspace({ initialContext, onNav }) {
               <Button
                 icon="square-pen"
                 disabled={blocked || !selected.length}
-                onClick={() => setDialog({ type: 'bulk' })}
+                onClick={() => openDialog({ type: 'bulk' })}
               >
                 批量修改
               </Button>
@@ -888,15 +885,13 @@ function BatchWorkspace({ initialContext, onNav }) {
         <BatchForms.Preview
           action={dialog.kind + '_confirm'}
           preview={dialog.preview}
-          confirmable={previewSession.value !== null && previewSession.value === dialog.preview}
-          loading={previewSession.loading}
-          error={error}
+          session={previewSession}
           drafted={bulkDrafted}
           syncDraft={syncDraft}
           submittedSync={submittedSync}
           subjectRetired={batch.retired}
           command={command}
-          onRepreview={(input) => (dialog.kind === 'sync' ? previewSync(input) : previewSplit(input))}
+          onRepreview={(input) => (dialog.kind === 'sync' ? previewSync(input) : preview('split', input))}
           onEdit={editSplit}
           onClose={close}
           settlement={settlement}
@@ -920,7 +915,7 @@ function BatchWorkspace({ initialContext, onNav }) {
           command={command}
           onClose={(done) => {
             finishClose();
-            if (done) setNotice({ ...done, batchRef: null });
+            if (done) setNotice(done);
           }}
           onCommitted={filesCommitted}
         />
@@ -979,11 +974,6 @@ function BatchWorkspace({ initialContext, onNav }) {
                 icon="check"
                 disabled={busy}
                 onClick={() => {
-                  const badInput = findBadNativeInputs(bulkFormRef.current);
-                  if (badInput) {
-                    setError(badInput);
-                    return;
-                  }
                   preview('bulk', {
                     action: 'update',
                     refs: selected,
@@ -1002,8 +992,7 @@ function BatchWorkspace({ initialContext, onNav }) {
                 value={bulk.priority}
                 disabled={busy}
                 onChange={(event) => {
-                  setBulk({ ...bulk, priority: event.target.value });
-                  setError(null);
+                  editBulk('priority', event.target.value);
                 }}
               >
                 <option value="">不修改</option>
@@ -1014,14 +1003,13 @@ function BatchWorkspace({ initialContext, onNav }) {
                 ))}
               </select>
             </Field>
-            <Field label="批量交期" path="due_date" error={error}>
+            <Field label="批量交期" path="due_date" error={previewError}>
               <input
                 type="date"
                 value={bulk.due_date}
                 disabled={busy}
                 onChange={(event) => {
-                  setBulk({ ...bulk, due_date: event.target.value });
-                  setError(null);
+                  editBulk('due_date', event.target.value);
                 }}
               />
             </Field>
@@ -1030,12 +1018,11 @@ function BatchWorkspace({ initialContext, onNav }) {
                 value={bulk.remark}
                 disabled={busy}
                 onChange={(event) => {
-                  setBulk({ ...bulk, remark: event.target.value });
-                  setError(null);
+                  editBulk('remark', event.target.value);
                 }}
               />
             </Field>
-            <ErrorBox ref={bulkErrorRef} error={error} excludePaths={['due_date']} />
+            <ErrorBox ref={bulkErrorRef} error={previewError} excludePaths={['due_date']} />
           </div>
         </Modal>
       )}

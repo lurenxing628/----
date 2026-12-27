@@ -356,7 +356,7 @@ function findFieldTarget(scope, rows, allowInvalidFallback) {
   }
   return noteFallback;
 }
-const FEEDBACK_SELECTOR = '.wb-error,[role="alert"],.wb-server-message[data-kind="error"]';
+const FEEDBACK_SELECTOR = '.wb-error,[role="alert"],.wb-server-message[data-kind="error"],[data-saved-result]';
 function hasFeedbackText(node) {
   for (let child = node.firstChild; child; child = child.nextSibling) {
     if (child.nodeType === 3 && child.nodeValue.trim()) return true;
@@ -423,6 +423,8 @@ function useFormErrorReveal({ error, scopeRef, feedbackRef, active = true }) {
     let listening = false;
     function attempt() {
       if (revealedErrors.has(targetError)) return 'done';
+      // 模态框替换按钮时，先恢复焦点再定位本次失败。
+      if (modalFocusQueued) return 'defer';
       const scope = scopeRef && scopeRef.current;
       const feedback = feedbackRef && feedbackRef.current;
       const host = (feedback && feedback.isConnected ? feedback : null) || (scope && scope.isConnected ? scope : null);
@@ -860,7 +862,18 @@ const CHOICE_SEARCH_DEBOUNCE_MS = 250;
 // 关系字段的候选项都是基础资料列表：资源表单与报工表单的实际设备、人员都从这里读。
 // known 只接纳真实读取/确收的权威资料（候选列表回包、目录内联保存、详情刷新后的 original / refreshedMeta）；
 // selectedMeta 与首挂 original 仅作未命中 known 时的页外展示回退，绝不覆盖同 ref 已读到的实时资料。
-function Choice({ field, value, original, selectedMeta, refreshedMeta, onChange, disabled, onCatalog, error }) {
+function Choice({
+  field,
+  value,
+  original,
+  selectedMeta,
+  refreshedMeta,
+  onChange,
+  disabled,
+  onCatalog,
+  error,
+  sharedErrorId,
+}) {
   const [search, setSearch] = React.useState('');
   const [composing, setComposing] = React.useState(false);
   const [applied, setApplied] = React.useState({ query: '', page: 1, snapshot: undefined });
@@ -913,7 +926,7 @@ function Choice({ field, value, original, selectedMeta, refreshedMeta, onChange,
       new Set(C.fieldMessages(rows, 'relationships.' + field.key).concat(C.fieldMessages(rows, field.key))),
     );
   const invalid = messages.length > 0,
-    describedBy = invalid ? id + '-error' : undefined;
+    describedBy = invalid ? sharedErrorId || id + '-error' : undefined;
   const request = useQuery(
     async (signal) => {
       const scope = { query: applied.query, page: applied.page, size: 50 };
@@ -1167,7 +1180,7 @@ function Choice({ field, value, original, selectedMeta, refreshedMeta, onChange,
           })}
         </select>
       )}
-      {invalid && (
+      {invalid && !sharedErrorId && (
         <span id={describedBy} className="wb-field-error">
           {messages.join(' ')}
         </span>

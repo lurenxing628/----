@@ -3,7 +3,7 @@ import RunAdoptionAPI from './RunAdoptionAPI.js';
 import React from './shared/runtime/react.js';
 import { SAVE_AND_ADOPT_FIELDS } from './TrialAdoptionAPI.js';
 import C from './TrialContract.js';
-import { Issues } from './TrialControls.jsx';
+import { Issues, RefreshFeedback } from './TrialControls.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import { ImpactSummaryStrip } from './WorkbenchPlanImpact.jsx';
 import WorkbenchTerms from './WorkbenchTerms.js';
@@ -218,11 +218,7 @@ function Dialog({
       <div ref={bodyRef} className="modal-body ta-body">
         {/* 方案名称、采用原因与经办人就地认领后端 422 的字段错误，总错误框不再重复这些项。 */}
         <ErrorBox ref={feedbackRef} error={s.error} excludePaths={excludePaths} />
-        {!s.result && s.disabled && !s.draftClosed && (
-          <div className="ta-notice" role="status">
-            正在读取，暂时不能采用。
-          </div>
-        )}
+        <RefreshFeedback read={s.read} />
         {s.result && (
           <div className="ta-result" role="status">
             {isSaveAndAdopt

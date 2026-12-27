@@ -17,11 +17,9 @@ function BatchSplitPanel({ refs, day, onCommitted, disabled, onActivityChange, g
   const [quantity, setQuantity] = React.useState(''),
     seen = React.useRef(null);
   const panelRef = React.useRef(null),
-    panelErrorRef = React.useRef(null),
-    panelFeedbackRef = React.useRef(null),
     modalBodyRef = React.useRef(null),
-    modalErrorRef = React.useRef(null),
-    modalFeedbackRef = React.useRef(null);
+    errorRef = React.useRef(null),
+    feedbackRef = React.useRef(null);
   const subject = JSON.stringify([refs, day, quantity]);
   const previewSession = usePublishedPreview({
     intent: command,
@@ -33,15 +31,9 @@ function BatchSplitPanel({ refs, day, onCommitted, disabled, onActivityChange, g
     busy = previewSession.loading,
     error = previewSession.error;
   const modalLocked = command.busy || command.refreshing || busy;
-  useFormErrorReveal({ error, scopeRef: panelRef, feedbackRef: panelErrorRef, active: !preview && !modalLocked });
-  useFormErrorReveal({ error: command.error, scopeRef: panelRef, feedbackRef: panelFeedbackRef, active: !preview });
-  useFormErrorReveal({ error, scopeRef: modalBodyRef, feedbackRef: modalErrorRef, active: Boolean(preview) });
-  useFormErrorReveal({
-    error: command.error,
-    scopeRef: modalBodyRef,
-    feedbackRef: modalFeedbackRef,
-    active: Boolean(preview),
-  });
+  const scopeRef = preview ? modalBodyRef : panelRef;
+  useFormErrorReveal({ error, scopeRef, feedbackRef: errorRef, active: !modalLocked });
+  useFormErrorReveal({ error: command.error, scopeRef, feedbackRef });
   WorkbenchGuards.useDirtyGuard({
     owner: guardOwner,
     dirty: command.phase !== 'done' && (!!quantity.trim() || command.busy || command.unconfirmed),
@@ -87,16 +79,15 @@ function BatchSplitPanel({ refs, day, onCommitted, disabled, onActivityChange, g
   }
   function inspect() {
     if (disabled || refs.length !== 1 || command.busy || command.refreshing || busy) return;
-    const ref = refs[0],
-      read = readSplitQuantity(quantity);
+    const ref = refs[0];
     return previewSession.run(async (signal) => {
-      if (read.invalid !== null) throw read.invalid;
+      const count = readSplitQuantity(quantity);
       const detail = await APSBatchAPI.detail(ref, signal);
       return (
         await APSBatchAPI.preview(
           'split',
           ref,
-          { as_of_date: day, quantity: read.quantity },
+          { as_of_date: day, quantity: count },
           null,
           detail.meta.snapshot_ref,
           signal,
@@ -110,16 +101,25 @@ function BatchSplitPanel({ refs, day, onCommitted, disabled, onActivityChange, g
   function confirmSplit() {
     if (command.unconfirmed || confirmBlocked) return;
     if (checkExpired()) return;
+    previewSession.clearError();
     command.submit('batch', 'split_confirm', preview.entity_ref, preview.write_context, {
       preview_ref: preview.preview_ref,
     });
   }
+  const feedback = (
+    <>
+      <ErrorBox ref={errorRef} error={error} excludePaths={preview ? [] : ['quantity']} />
+      <div ref={feedbackRef}>
+        <ResourceForms.Feedback command={command} />
+      </div>
+    </>
+  );
   return (
     <section id="pf-material-split" ref={panelRef} className="pf-split-panel" aria-label="检查物料可开工数量">
       <h3>检查物料可开工数量</h3>
       {/* 拆分预检的数量错误报 quantity，标在数量框上；as_of_date 取自排产开始日，这里没有输入框，留在错误框里。 */}
       <div className="toolbar">
-        <Field label="本次先做数量" path="quantity" error={error}>
+        <Field label="本次先做数量" path="quantity" error={preview ? null : error}>
           <input
             inputMode="numeric"
             aria-label="本次先做数量"
@@ -152,67 +152,61 @@ function BatchSplitPanel({ refs, day, onCommitted, disabled, onActivityChange, g
         按排产开始日期 {day} 前的到料计算；{SPLIT_BLANK}。
       </p>
       {refs.length !== 1 && <p>请先选择一个要拆分的批次。</p>}
-      <ErrorBox ref={panelErrorRef} error={error} excludePaths={['quantity']} />
-      <div ref={panelFeedbackRef}>
-        <ResourceForms.Feedback command={command} />
-      </div>
-      {preview &&
-        createPortal(
-          <div className="plana">
-            <Modal
-              title="确认拆成两批"
-              icon="box"
-              locked={modalLocked}
-              onClose={closePreview}
-              footer={
-                <>
-                  <Button disabled={modalLocked} onClick={closePreview}>
-                    取消
-                  </Button>
-                  <Button
-                    icon="refresh-cw"
-                    busy={busy}
-                    disabled={disabled || modalLocked || refs.length !== 1}
-                    onClick={inspect}
-                  >
-                    重新预检可开工数量
-                  </Button>
-                  <CommandAction
-                    pending={command.unconfirmed}
-                    busy={command.busy}
-                    locked={modalLocked}
-                    onReplay={command.replay}
-                  >
-                    <Button
-                      busy={command.busy}
-                      icon="check"
-                      className="btn primary"
-                      disabled={confirmBlocked}
-                      reasonDisplay="tooltip"
-                      reason={expired ? '当前预检已过期，请点「重新预检可开工数量」重新核对。' : ''}
-                      onClick={confirmSplit}
-                    >
-                      确认拆批并选择子批
+      {preview
+        ? createPortal(
+            <div className="plana">
+              <Modal
+                title="确认拆成两批"
+                icon="box"
+                locked={modalLocked}
+                onClose={closePreview}
+                footer={
+                  <>
+                    <Button disabled={modalLocked} onClick={closePreview}>
+                      取消
                     </Button>
-                  </CommandAction>
-                </>
-              }
-            >
-              <div className="modal-b scroll" ref={modalBodyRef}>
-                <SplitPlan preview={preview} />
-                {expired && !command.unconfirmed && (
-                  <p role="status">当前预检已过期，请点「重新预检可开工数量」重新核对。</p>
-                )}
-                <p>确认拆批后仍需检查并开始计算。</p>
-                <ErrorBox ref={modalErrorRef} error={error} excludePaths={['quantity']} />
-                <div ref={modalFeedbackRef}>
-                  <ResourceForms.Feedback command={command} />
+                    <Button
+                      icon="refresh-cw"
+                      busy={busy}
+                      disabled={disabled || modalLocked || refs.length !== 1}
+                      onClick={inspect}
+                    >
+                      重新预检可开工数量
+                    </Button>
+                    <CommandAction
+                      pending={command.unconfirmed}
+                      busy={command.busy}
+                      locked={modalLocked}
+                      onReplay={command.replay}
+                    >
+                      <Button
+                        busy={command.busy}
+                        icon="check"
+                        className="btn primary"
+                        disabled={confirmBlocked}
+                        reasonDisplay="tooltip"
+                        reason={expired ? '当前预检已过期，请点「重新预检可开工数量」重新核对。' : ''}
+                        onClick={confirmSplit}
+                      >
+                        确认拆批并选择子批
+                      </Button>
+                    </CommandAction>
+                  </>
+                }
+              >
+                <div className="modal-b scroll" ref={modalBodyRef}>
+                  <SplitPlan preview={preview} />
+                  {expired && !command.unconfirmed && (
+                    <p role="status">当前预检已过期，请点「重新预检可开工数量」重新核对。</p>
+                  )}
+                  <p>确认拆批后仍需检查并开始计算。</p>
+                  {feedback}
                 </div>
-              </div>
-            </Modal>
-          </div>,
-          document.body,
-        )}
+              </Modal>
+            </div>,
+            document.body,
+          )
+        : feedback}
     </section>
   );
 }

@@ -4,14 +4,13 @@ import CalibrationAPI from './CalibrationAPI.js';
 import CalibrationControls from './CalibrationControls.jsx';
 import CalibrationDetail from './CalibrationDetail.jsx';
 import { ProcessDetailView } from './ProcessDetail.jsx';
-import { EmptyState } from './ResourceControls.jsx';
+import { EmptyState, useFormErrorReveal } from './ResourceControls.jsx';
 import React from './shared/runtime/react.js';
 import WorkbenchCaption from './WorkbenchCaption.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchPageContext from './WorkbenchPageContext.jsx';
 import WorkbenchTerms from './WorkbenchTerms.js';
 
-const isStale = (err) => Boolean(err && (err.code === 'snapshot_stale' || err.code === 'calibration_source_changed'));
 const defaultSamplePaging = { excluded_page: 1, excluded_size: 10, unbound_page: 1, unbound_size: 10 };
 
 function samplePagingFromDetail(detailResponse) {
@@ -40,7 +39,8 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
   const [notice, setNotice] = React.useState(''),
     [error, setError] = React.useState(null),
     [downloading, setDownloading] = React.useState(false);
-  const [stale, setStale] = React.useState(false);
+  const [staleError, setStaleError] = React.useState(null);
+  const stale = staleError !== null;
   // 改变侧栏记忆键（筛选、排序、分页、所选建议与完工记录、列宽）的用户操作同步解开本条目的侧栏锁；
   // 读回后退选、采用后刷新等由读取结算触发的改动不解锁。
   const { unlockSidebar } = WorkbenchPageContext.usePageLocate();
@@ -63,7 +63,6 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
   samplePagingRef.current = samplePaging;
   inputRef.current = input;
   listResultRef.current = listState.result;
-  staleRef.current = stale;
   const result = listState.result,
     data = result && result.data;
   const currentPage = data ? data.page.number : input.page;
@@ -141,11 +140,7 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
     } catch (detailErr) {
       if (!mountedRef.current || detailGenRef.current !== detailGen || detailController.signal.aborted) return;
       detailAbortRef.current = null;
-      setDetailState({ loading: false, result: null, error: detailErr.name === 'AbortError' ? null : detailErr });
-      if (isStale(detailErr)) {
-        staleRef.current = true;
-        setStale(true);
-      }
+      setDetailState({ loading: false, result: null, error: routeReadError(detailErr) });
     }
   }
   async function loadWorkspace(nextInput, resetStale) {
@@ -157,7 +152,7 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
     listResultRef.current = null;
     if (resetStale) {
       staleRef.current = false;
-      setStale(false);
+      setStaleError(null);
     }
     setInput(nextInput);
     setListState({ loading: true, result: null, error: null });
@@ -169,11 +164,7 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
     } catch (listErr) {
       if (mountedRef.current && listGenRef.current === listGen && !controller.signal.aborted) {
         listAbortRef.current = null;
-        setListState({ loading: false, result: null, error: listErr.name === 'AbortError' ? null : listErr });
-        if (isStale(listErr)) {
-          staleRef.current = true;
-          setStale(true);
-        }
+        setListState({ loading: false, result: null, error: routeReadError(listErr) });
       }
       return;
     }
@@ -234,9 +225,13 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
     setSamplePaging(nextPaging);
     void loadDetail(currentSelected, currentList, inputRef.current, { ...nextPaging, sample_ref: null });
   }
-  function markStale() {
+  // 列表、详情、逐次报工与导出共用一份快照；过期由页面接管，其他失败留在发起处。
+  function routeReadError(problem) {
+    if (problem.name === 'AbortError') return null;
+    if (problem.code !== 'snapshot_stale') return problem;
     staleRef.current = true;
-    setStale(true);
+    setStaleError(problem);
+    return null;
   }
   async function stageRefresh(signal) {
     const capturedInput = inputRef.current;
@@ -256,16 +251,7 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
       !signal.aborted &&
       inputRef.current === capturedInput &&
       selectedRef.current === targetSelected;
-    let nextList;
-    try {
-      nextList = await A.readView(nextInput, signal, targetSelected);
-    } catch (listErr) {
-      if (isCurrentStage() && isStale(listErr)) {
-        staleRef.current = true;
-        setStale(true);
-      }
-      throw listErr;
-    }
+    const nextList = await A.readView(nextInput, signal, targetSelected);
     if (!isCurrentStage()) return undefined;
     const committedInput = { ...baseInput, page: nextList.data.page.number };
     // 落到页面：换上新列表；所选建议仍在当前筛选里就同时换上同票读到的新详情，已离开就退选、收起详情。
@@ -288,7 +274,7 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
       }
       setError(null);
       setNotice('');
-      setStale(false);
+      setStaleError(null);
       return true;
     };
     if (targetSelected === null || !nextList.data.checked_suggestion.in_scope)
@@ -301,10 +287,7 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
         sample_ref: sampleRefRef.current,
       });
     } catch (detailErr) {
-      if (isCurrentStage() && isStale(detailErr)) {
-        staleRef.current = true;
-        setStale(true);
-      }
+      if (isCurrentStage()) routeReadError(detailErr);
       throw detailErr;
     }
     if (!isCurrentStage()) return undefined;
@@ -374,13 +357,7 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
       if (!controller.signal.aborted && downloadAbort.current === controller)
         setNotice('已导出 ' + receipt.rows + ' 项。');
     } catch (error) {
-      if (!controller.signal.aborted && downloadAbort.current === controller && error.name !== 'AbortError') {
-        setError(error);
-        if (isStale(error)) {
-          staleRef.current = true;
-          setStale(true);
-        }
-      }
+      if (!controller.signal.aborted && downloadAbort.current === controller) setError(routeReadError(error));
     } finally {
       if (downloadAbort.current === controller) {
         downloadAbort.current = null;
@@ -392,9 +369,9 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
   const detail = detailState.result && detailState.result.data;
   const loading = listState.loading || detailState.loading;
   const adoption = useAdoptionSession({ selected, detail, loading, stale, onStageRefresh: stageRefresh });
-  // 错误正文就是通用“数据已更新”句时，只保留下面带保留说明的过期提示，不重复报两遍；具体原因照常显示。
-  const shownError = listState.error || error,
-    staleOnly = !!(stale && shownError && shownError.message === WorkbenchTerms.outcomes.stale);
+  const staleFeedback = React.useRef(null);
+  const pageStale = adoption.open ? null : staleError;
+  useFormErrorReveal({ error: pageStale, feedbackRef: staleFeedback });
   return (
     <section
       className="calib-workbench calibration-live"
@@ -518,12 +495,8 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
           </div>
         )}
       </div>
-      <ErrorBox error={staleOnly ? null : shownError} />
-      {stale && (
-        <p className="ca-note" role="alert">
-          {WorkbenchTerms.outcomes.stale}
-        </p>
-      )}
+      <ErrorBox error={listState.error || error} />
+      <ErrorBox ref={staleFeedback} error={pageStale} />
       {(stale || listState.error) && (
         <Button icon="refresh-cw" disabled={downloading} onClick={reload}>
           刷新
@@ -601,7 +574,7 @@ function Workspace({ initialContext, initialInput, onNavigate }) {
             sampleRef={sampleRef}
             onSample={pickSample}
             onSamplePage={pageSamples}
-            onStale={markStale}
+            routeReadError={routeReadError}
             onClose={() => pickTemplate(null)}
             onRefresh={reload}
           />

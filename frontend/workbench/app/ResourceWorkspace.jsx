@@ -15,7 +15,7 @@ import OperatorMachinePermissions from './OperatorMachinePermissions.jsx';
 import MachineDowntimePanel from './MachineDowntimePanel.jsx';
 import OperatorCalendarPanel from './OperatorCalendarPanel.jsx';
 import { useWriteBasis } from './shared/session/write-basis.js';
-import { useWriteSettlement } from './shared/session/write-settlement.js';
+import { pageReadError, useWriteSettlement } from './shared/session/write-settlement.js';
 import { failure, object, ref48, isDate, equal } from './shared/contract/kit.js';
 
 const readScopeKeys = ['query', 'status', 'page', 'size', 'sort', 'direction', 'category', 'column_filters'];
@@ -292,6 +292,7 @@ function Toolbar({
 // host：宿主（ResourceLive）给的维护向导入口，见 ResourceLive.hostEntries。
 function ResourceWorkspace({
   host,
+  importError,
   onNavigate,
   initialNode = 'material',
   admittedTarget,
@@ -466,6 +467,7 @@ function ResourceWorkspace({
   }
   function open(action, ref = null, related = null) {
     if (blocked) return;
+    setNotice(null);
     const viewed = action === 'view';
     if (viewed) unlockSidebar();
     setDialog({
@@ -563,8 +565,9 @@ function ResourceWorkspace({
         const removed = new Set(C.removedRefs(result));
         if (removed.size) setSelected((current) => current.filter((ref) => !removed.has(ref)));
         refresh();
+        return;
       }
-      setNotice(Forms.savedNotice(undefined, name === 'openBulk' ? 'delete' : 'import', result));
+      setNotice(Forms.savedNotice(undefined, 'import', result));
     };
     try {
       const { snapshot_ref, ...cleanScope } = effectiveScope;
@@ -582,11 +585,21 @@ function ResourceWorkspace({
     }
   }
   const editorEntity = detailBasis.current && detailBasis.current.data;
+  const windowError = settlement.error || importError;
+  const calendarSaved = dialog?.action === 'operator_calendar' && command.phase === 'done';
+  const listInForm = dialog?.action === 'create' && command.phase !== 'done';
   const editorReady = dialog && (dialog.action === 'create' || editorEntity);
   const entityRefs = React.useMemo(() => (shown ? new Set(shown.entities.map((row) => row.ref)) : null), [shown]);
   return (
     <div className="plana resource-workspace" data-resource-workspace="true">
-      <Rail node={node} counts={counts} onNode={navigate} onNavigate={onNavigate} disabled={blocked || !!dialog} />
+      <Rail
+        node={node}
+        counts={counts}
+        summaryError={node === 'calendar' || calendarSaved ? null : pageReadError(counts.summary.error, windowError)}
+        onNode={navigate}
+        onNavigate={onNavigate}
+        disabled={blocked || !!dialog}
+      />
       <section className="content">
         {!config ? (
           <ErrorBox error={failure('未知的基础资料入口，请在上方产能链里选一项。')} />
@@ -650,7 +663,8 @@ function ResourceWorkspace({
                   disabled={blocked || list.loading}
                   headerDisabled={blocked}
                   loading={list.loading}
-                  error={list.error}
+                  failed={!!list.error}
+                  error={listInForm || calendarSaved ? null : pageReadError(list.error, windowError)}
                   scope={effectiveScope}
                   matchingCount={data && data.page.total}
                   onRetry={refresh}
@@ -723,6 +737,8 @@ function ResourceWorkspace({
           command={command}
           onClose={close}
           reloadList={reloadList}
+          listError={list.error}
+          summaryError={counts.summary.error}
           externalRevision={externalRevision}
           Feedback={Forms.Feedback}
         />
@@ -739,8 +755,7 @@ function ResourceWorkspace({
             category={dialog.category}
             stockOnly={!!dialog.stockOnly}
             basis={dialog.ref ? detailBasis : listBasis}
-            basisLoading={!dialog.ref && list.loading}
-            basisError={!dialog.ref ? list.error : null}
+            basisRead={listInForm ? list : null}
             readLatest={readLatest}
             command={command}
             onClose={close}

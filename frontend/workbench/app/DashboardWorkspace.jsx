@@ -17,7 +17,7 @@ import { ref48 } from './shared/contract/kit.js';
 import { useQuery } from './shared/session/query.js';
 import { readPagedPage } from './shared/session/paged-read.js';
 import { useWriteBasis } from './shared/session/write-basis.js';
-import { useWriteSettlement } from './shared/session/write-settlement.js';
+import { pageReadError, useWriteSettlement } from './shared/session/write-settlement.js';
 
 function durableScope(query) {
   const result = { ...query };
@@ -232,6 +232,7 @@ function Content({ start, entryContext, onNavigate }) {
   function openHandling() {
     command.clearRejection();
     if (!item) return;
+    setNotice(null);
     setDialog({ itemRef: item.item_ref, scope: durableScope(q) });
   }
   function reload() {
@@ -459,7 +460,7 @@ function Content({ start, entryContext, onNavigate }) {
             ))}
           </div>
           <div className="dy-panel" role="tabpanel" id="dy-content" aria-labelledby={'dy-tab-' + activeTab}>
-            <ErrorBox error={list.error || navError} />
+            <ErrorBox error={pageReadError(list.error, settlement.error) || navError} />
             {list.error && (
               <Button icon="refresh-cw" onClick={reload}>
                 刷新当前筛选

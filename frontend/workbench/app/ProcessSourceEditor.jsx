@@ -10,7 +10,6 @@ import {
   Search,
   Issues,
   Modal,
-  useFormErrorReveal,
   useRevealSignal,
 } from './ResourceControls.jsx';
 import { Pager as ResourceTablePager } from './ResourceTables.jsx';
@@ -19,7 +18,6 @@ import C from './resource-contract.js';
 import { failure, reconcileNotice } from './shared/contract/kit.js';
 import React, { createPortal } from './shared/runtime/react.js';
 import { rejectSent } from './shared/session/command-session.js';
-import { usePublishedPreview } from './shared/session/preview-session.js';
 import { useQuery } from './shared/session/query.js';
 
 // 草稿记下工种类别，换归属时据此判断已选工种是否还相容。
@@ -365,16 +363,8 @@ function ProcessSourceEditor({
     [create, setCreate] = React.useState(null);
   const [discarded, setDiscarded] = React.useState([]);
   const sectionRef = React.useRef(null),
-    stageErrorRef = React.useRef(null),
-    locateRef = React.useRef(null),
     locate = useRevealSignal();
-  // 保存送出的是这份预检签出的写票；确认被拒或重检被服务端明确拒绝即撤下（规则见 preview-session.js）。
-  const previewSession = usePublishedPreview({
-    intent: command,
-    guardOwner,
-    getSubject: () => entity.ref,
-    tokenOf: (value) => value.response.data.write_context.write_token,
-  });
+  const previewSession = E.useStagePreview(command, model.stageCommand, guardOwner, entity.ref);
   const checking = previewSession.loading;
   const preflightResult = previewSession.value;
   const preview =
@@ -413,7 +403,7 @@ function ProcessSourceEditor({
       {
         canCommit: () => staged.commit(),
         onCommit: () => {
-          if (model.commitReload(staged.fresh)) command.clearRejection({ includeStale: true });
+          model.commitReload(staged.fresh);
           setDiscarded([]);
         },
         onError: (problem) => {
@@ -424,13 +414,11 @@ function ProcessSourceEditor({
   }
   function acceptLatest() {
     if (retired) return;
-    if (model.accept()) command.clearRejection({ includeStale: true });
+    model.accept();
   }
-  // 改了草稿：旧预检作废，被拒的提交和它的标红一起清掉。
   function edit(next) {
     invalidate();
     model.edit(next);
-    command.clearRejection();
   }
   function change(ref, patch) {
     edit((current) => ({ ...current, [ref]: { ...current[ref], ...patch } }));
@@ -518,13 +506,7 @@ function ProcessSourceEditor({
       !outcome.value.response.data.affected_groups.length &&
       !outcome.value.response.data.created_groups.length
     ) {
-      await command.submit(
-        'process',
-        'source_confirm',
-        entity.ref,
-        outcome.value.response.data.write_context,
-        outcome.value.body,
-      );
+      await model.submit(outcome.value.response.data.write_context, outcome.value.body);
     }
   }
   const affected = preview ? preview.response.data.affected_groups : [],
@@ -540,7 +522,7 @@ function ProcessSourceEditor({
       await preflight();
       return;
     }
-    await command.submit('process', 'source_confirm', entity.ref, preview.response.data.write_context, {
+    await model.submit(preview.response.data.write_context, {
       ...preview.body,
       discard_group_refs: discarded,
     });
@@ -562,18 +544,18 @@ function ProcessSourceEditor({
     [active, draft, choices],
   );
   const pendingItems = P.pendingCountItems(P.pendingCounts(Array.from(pendings.values())));
-  // 本页检查的错误优先；否则是这道工艺上次提交被拒的错误。
-  const shownError = model.error || command.error;
+  const { shownError } = model;
+  const paths = shownError
+    ? paging.rows
+        .filter((row) => row.status === 'active')
+        .flatMap((row) =>
+          rowKeys
+            .filter((key) => key !== 'supplier_ref' || draft[row.ref].source !== 'internal')
+            .map((key) => 'operations.' + row.ref + '.' + key),
+        )
+    : [];
   const errorTarget = E.errorPage(shownError, entity.operations, paging.page.size, rowKeys);
   const editorActive = isActive && !picker && !create;
-  useFormErrorReveal({ error: model.error, scopeRef: sectionRef, feedbackRef: stageErrorRef, active: editorActive });
-  useFormErrorReveal({
-    error: command.error,
-    scopeRef: sectionRef,
-    feedbackRef: locateRef,
-    active: editorActive && C.fieldErrors(command.error).length > 0,
-  });
-  useFormErrorReveal({ error: locate.signal, scopeRef: sectionRef, feedbackRef: stageErrorRef, active: editorActive });
   return (
     <section data-process-source-editor ref={sectionRef}>
       {pendingItems.length > 0 && (
@@ -795,8 +777,9 @@ function ProcessSourceEditor({
         paging={paging}
         target={errorTarget}
         locate={locate}
-        errorRef={stageErrorRef}
-        locateRef={locateRef}
+        scopeRef={sectionRef}
+        active={editorActive}
+        paths={paths}
       />
       <div className="pd-foot sticky">
         <span className="muted">保存全部 {active.length} 道有效工序（含其他页及筛选隐藏工序）。</span>
