@@ -169,10 +169,16 @@ class WorkbenchSystemRestoreRecoveryHost:
         return True
 
 
-def assert_exit_system_restore_ready(manager):
-    # manager is the RuntimeExitBackupManager built after prepare_system_restore_startup set the journal dir.
+def exit_backup_ready(manager) -> bool:
     app = manager.app
     host: Optional[WorkbenchSystemRestoreHost] = app.extensions.get(RESTORE_HOST_EXTENSION)
-    if app.extensions.get(RECOVERY) or (host is not None and host.static_status()["restart_required"]):
-        raise RuntimeError("Restore requires process restart; exit backup must not open the database")
+    if app.extensions.get(RECOVERY):
+        raise RuntimeError("系统处于恢复保护状态，不能打开数据库")
+    if host is not None:
+        state = host.static_status()["state"]
+        if state == "restart_required":
+            return False
+        if state != "ready":
+            raise RuntimeError("恢复状态尚未确认，不能打开数据库")
     assert_system_maintenance_ready(manager.db_path, app.config["WORKBENCH_SYSTEM_JOURNAL_DIR"])
+    return True

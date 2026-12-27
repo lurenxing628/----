@@ -96,18 +96,19 @@ class RuntimeExitBackupManager(BackupManager):
         self.app = app
 
 
-def drain_before_exit_backup(manager):
+def drain_before_exit_backup(manager) -> bool:
     from .workbench_request_lifecycle import lookup_workbench_request_lifecycle
     from .workbench_run_runtime import stop_workbench_runs_for_database
-    from .workbench_system_restore_recovery import assert_exit_system_restore_ready
+    from .workbench_system_restore_recovery import exit_backup_ready
 
-    assert_exit_system_restore_ready(manager)
+    if not exit_backup_ready(manager):
+        return False
     gate = lookup_workbench_request_lifecycle(manager.db_path)
     if gate is not None and gate.shutdown(wait=True) is not True:
         raise RuntimeError("HTTP responses or database connections have not safely finished")
     if stop_workbench_runs_for_database(manager.db_path) is not True:
         raise RuntimeError("Workbench background worker has not stopped")
-    assert_exit_system_restore_ready(manager)
+    return exit_backup_ready(manager)
 
 
 def read_exit_backup_enabled(manager, connect):
@@ -132,7 +133,9 @@ def read_exit_backup_enabled(manager, connect):
 
 def run_exit_backup(manager, is_enabled):
     try:
-        drain_before_exit_backup(manager)
+        if not drain_before_exit_backup(manager):
+            manager.logger.info("退出自动备份已跳过：恢复操作已结束，等待重启。")
+            return False
         enabled = is_enabled(manager)
     except Exception as exc:
         manager.logger.error("退出自动备份已跳过：维护状态或停止屏障未核实：" + str(exc))

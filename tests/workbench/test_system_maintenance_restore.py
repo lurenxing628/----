@@ -12,6 +12,7 @@ from core.infrastructure.backup import admit_backup
 from core.infrastructure.migration_state import CURRENT_SCHEMA_VERSION
 from core.services.workbench.facts.system_journal import assert_system_maintenance_ready
 from tests.workbench.wb_web_api_support import system_api as _system_api_fixture  # noqa: F401
+from web.bootstrap import factory
 from web.bootstrap.workbench_system_restore import WorkbenchSystemRestoreHost
 from web.runtime_host import restore_host
 
@@ -138,7 +139,7 @@ def test_corrupt_recovery_journal_blocks_maintenance_with_503(system_api):
     assert '<input type="hidden" name="reference"' not in blank_html
 
 
-def test_verified_restore_recovers_wal_database_and_requires_restart(system_api):
+def test_verified_restore_recovers_wal_database_and_requires_restart(system_api, caplog):
     with closing(system_api.connect()) as conn, conn:
         conn.execute("INSERT INTO SystemConfig(config_key,config_value) VALUES('marker','before')")
     with closing(system_api.connect()) as wal_holder:
@@ -209,6 +210,11 @@ def test_verified_restore_recovers_wal_database_and_requires_restart(system_api)
     looked_up = system_api.read("/jobs/" + result["job_ref"])["data"]["operation"]
     assert (looked_up["job_ref"], looked_up["state"]) == (result["job_ref"], "succeeded")
     assert_system_maintenance_ready(str(system_api.database), str(system_api.journal_dir))
+
+    caplog.clear()
+    with caplog.at_level("INFO", logger=system_api.app.logger.name):
+        assert factory._run_exit_backup() is False
+    assert [r.levelname for r in caplog.records if "退出自动备份" in r.getMessage()] == ["INFO"]
 
 
 def test_over_2000_journal_records_list_cross_page_download_and_recovery_view(system_api):
