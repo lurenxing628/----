@@ -616,15 +616,15 @@ function ProcessRouteEntry({
               ['text', '整条录入'],
               ['rows', '逐行表格'],
             ].map(([value, label]) => (
-              <Button
+              <button
+                type="button"
                 key={value}
                 aria-pressed={mode === value}
-                className={mode === value ? 'on' : ''}
                 disabled={editLocked || !!review || loadFailed || stale || busy}
                 onClick={() => switchMode(value)}
               >
                 {label}
-              </Button>
+              </button>
             ))}
           </div>
           <p className="muted">

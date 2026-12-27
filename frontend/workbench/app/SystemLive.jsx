@@ -109,7 +109,7 @@ function SystemLive({ boot, theme, initialContext, onNavigate, lockCurrentSlot }
           <Button onClick={refresh}>重试</Button>
         </div>
       )}
-      <div className="sm-tabs" role="tablist" aria-label="系统管理页签">
+      <div className="sm-tabs wb-tabs" role="tablist" aria-label="系统管理页签">
         {tabs.map(([key, label], index) => (
           <button
             type="button"

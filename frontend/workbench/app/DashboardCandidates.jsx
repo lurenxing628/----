@@ -194,11 +194,7 @@ function Candidates({ catalog, initialContext, onState, selectedBatch, onSelectB
         <fieldset className="dy-candidate-options">
           <legend>候选方案</legend>
           {options.map((row) => (
-            <label
-              key={row.candidate_ref}
-              data-candidate-choice={row.candidate_ref}
-              data-selected={choice.candidate_ref === row.candidate_ref}
-            >
+            <label key={row.candidate_ref} data-candidate-choice={row.candidate_ref}>
               <input
                 type="radio"
                 name="dashboard-candidate"

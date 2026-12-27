@@ -52,15 +52,12 @@ function Steps({ entity, stage, onStage, disabled, panelId, sharedPanel = false 
     if (target) target.focus();
   }
   return (
-    <div className="stepper" role="tablist" aria-label="零件工艺步骤">
+    <div className="stepper wb-tabs" role="tablist" aria-label="零件工艺步骤">
       {items.map(([key, title], index) => (
         <Button
           key={key}
           id={panelId ? panelId + '-tab-' + key : undefined}
-          className={
-            'stp ' +
-            (stage === key ? 'active' : key === 'ready' || entity.workflow[key].state === 'confirmed' ? 'done' : '')
-          }
+          className={key === 'ready' || entity.workflow[key].state === 'confirmed' ? 'stp done' : 'stp'}
           role="tab"
           aria-selected={stage === key}
           aria-controls={panelId ? panelId + (sharedPanel ? '-navigation' : '-' + key) : undefined}

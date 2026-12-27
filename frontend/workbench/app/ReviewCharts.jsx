@@ -38,7 +38,7 @@ function ResourceHours({ data, onSelect, view, onChange, disabled }) {
             <Button
               key={key}
               aria-pressed={kind === key}
-              className={'seg-btn' + (kind === key ? ' on' : '')}
+              className="seg-btn"
               onClick={() => onChange({ kind: key, page: 1 })}
             >
               {label}
@@ -58,12 +58,7 @@ function ResourceHours({ data, onSelect, view, onChange, disabled }) {
             ? '已记录 ' + hours.title + '（另有 ' + row.unknown_hour_events + ' 条工时未填）'
             : '有效工时 ' + hours.title;
           return (
-            <div
-              className="er-resource-row"
-              key={refKey}
-              data-resource-ref={refKey}
-              data-active={active ? 'true' : undefined}
-            >
+            <div className="er-resource-row" key={refKey} data-resource-ref={refKey}>
               <Button
                 className="lnk er-resource-name"
                 aria-pressed={active}

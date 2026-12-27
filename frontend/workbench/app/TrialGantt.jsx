@@ -1,3 +1,4 @@
+import { SegmentedButtons } from './shared/ui/SegmentedButtons.jsx';
 import ArrangementExecutor from './ArrangementExecutor.js';
 import GanttPresentation from './GanttPresentation.js';
 import GanttPresentationUI from './GanttPresentationUI.jsx';
@@ -812,7 +813,7 @@ function Gantt({
       onKeyDown={onBoardKeyDown}
     >
       <div className="tt-tools tt-gantt-tools">
-        <U.Tabs
+        <SegmentedButtons
           value={view}
           label="甘特分组"
           options={[
@@ -949,11 +950,7 @@ function Gantt({
                     </div>
                   </div>
                 )}
-                <div
-                  className={'tt-gantt-row' + (rowSelected ? ' selected' : '')}
-                  data-trial-task={r.t.task_ref}
-                  data-show-baseline={baseline || undefined}
-                >
+                <div className="tt-gantt-row" data-trial-task={r.t.task_ref} data-show-baseline={baseline || undefined}>
                   <button
                     type="button"
                     className="tt-task-label"

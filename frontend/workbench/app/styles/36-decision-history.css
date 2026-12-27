@@ -251,7 +251,7 @@
   cursor: pointer;
 }
 .dh-chart-entry[aria-pressed="true"] .dh-chart-label {
-  color: var(--ui-primary);
+  color: var(--ui-choice-text);
   font-weight: 600;
 }
 .dh-chart-point-space {
@@ -371,7 +371,8 @@
   overflow-wrap: anywhere;
 }
 .dh-chart-missing-entry[aria-pressed="true"] {
-  background: var(--ui-primary-soft);
+  background: var(--ui-choice-bg);
+  box-shadow: inset 2px 0 var(--ui-choice-icon);
 }
 .dh-chart-missing-entry small {
   display: block;

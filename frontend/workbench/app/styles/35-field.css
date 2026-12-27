@@ -66,7 +66,7 @@
   flex-wrap: wrap;
 }
 .field-states button {
-  border: 0;
+  border: 1px solid transparent;
   border-radius: var(--wb-radius-control);
   min-height: var(--wb-control-height);
   padding: 5px var(--space-3);
@@ -74,12 +74,6 @@
   background: transparent;
   color: var(--muted);
   cursor: pointer;
-}
-.field-states button[aria-pressed="true"] {
-  background: var(--ui-choice-bg);
-  color: var(--ui-choice-text);
-  box-shadow: inset 0 0 0 1px var(--ui-choice-border);
-  font-weight: 600;
 }
 .field-metrics {
   display: flex;

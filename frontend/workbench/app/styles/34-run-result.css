@@ -103,10 +103,6 @@
 .rd-workspace .rd-strategy-conflicts {
   padding-left: 18px;
 }
-.rd-workspace .rd-candidate-card[data-selected="true"] {
-  background: var(--ui-choice-bg);
-  border-color: var(--ui-choice-border);
-}
 .rd-workspace .rd-candidate-choice {
   display: flex;
   flex-direction: column;
@@ -125,7 +121,7 @@
   font: inherit;
   cursor: pointer;
 }
-.rd-workspace .rd-candidate-card:not([data-selected="true"]) .rd-candidate-choice:hover {
+.rd-workspace .rd-candidate-choice[aria-pressed="false"]:enabled:hover {
   background: var(--ui-surface-muted);
 }
 .rd-workspace .rd-candidate-choice:focus-visible {
@@ -418,7 +414,7 @@
   padding-left: 10px;
   border-left: 1px solid var(--wb-rule);
 }
-.rd-workspace .rd-candidate-card[data-selected="true"] .rd-candidate-choice-heading > strong {
+.rd-workspace .rd-candidate-choice[aria-pressed="true"] .rd-candidate-choice-heading > strong {
   color: var(--ui-choice-text);
 }
 .rd-workspace .rd-candidate-card-metrics > span + span {

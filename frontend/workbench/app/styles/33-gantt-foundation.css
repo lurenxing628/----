@@ -103,13 +103,12 @@ body.aps-workbench .wb-gantt-point-swatch {
 .wb-gantt-route-swatch {
   display: inline-block;
   width: 18px;
-  height: 8px;
   margin-right: 4px;
-  border: 1px solid var(--wb-gantt-gold);
+  border-top: 2px solid var(--wb-gantt-chain);
   vertical-align: middle;
 }
 .wb-gantt-route-swatch {
-  border-width: 1.5px;
+  border-top: 1px solid var(--wb-gantt-route);
 }
 .wb-gantt-graph-note {
   padding: 8px 10px;
@@ -124,15 +123,15 @@ body.aps-workbench .wb-gantt-point-swatch {
 }
 .wb-gantt-graph-lines path {
   fill: none;
-  stroke: var(--wb-gantt-gold);
-  stroke-width: 1.5;
-  stroke-opacity: 0.72;
+  stroke: var(--wb-gantt-chain);
+  stroke-width: 2;
   stroke-linejoin: round;
   stroke-linecap: round;
   vector-effect: non-scaling-stroke;
 }
 .wb-gantt-graph-lines path[data-gantt-edge-kind="related"] {
-  stroke-opacity: 0.95;
+  stroke: var(--wb-gantt-route);
+  stroke-width: 1.5;
 }
 .wb-gantt-axis {
   height: 52px;
@@ -201,10 +200,12 @@ body.aps-workbench .wb-gantt-point-swatch {
   padding-left: 7px;
   min-width: 0;
 }
-.gantt-route-select[aria-current="step"] {
-  --ui-card-bg: var(--ui-choice-bg);
-  --ui-border: var(--ui-choice-border);
-  --ui-text: var(--ui-choice-text);
+.gantt-route-node:has(> [aria-current="step"]) {
+  border-left-color: var(--wb-tab-selected);
+}
+body.aps-workbench .gantt-route-node .gantt-route-select[aria-current="step"] {
+  background: var(--ui-choice-bg);
+  color: var(--ui-choice-text);
 }
 body.aps-workbench .gantt-route-node .gantt-route-select {
   flex-direction: column;
@@ -239,13 +240,6 @@ body.aps-workbench .gantt-route-predecessor {
   white-space: normal;
   text-align: left;
 }
-.wb-point[data-gantt-critical]::after {
-  border: 2px solid var(--wb-gantt-gold);
-  box-shadow: 0 0 0 1px var(--wb-gantt-gold);
-}
-.wb-point[data-gantt-related]:not([data-gantt-critical]):not([aria-pressed="true"])::after {
-  border: 1.5px solid var(--wb-gantt-gold);
-}
 .wb-point[aria-pressed="true"]::after {
   border: 2px solid var(--ui-choice-icon);
 }
@@ -258,29 +252,6 @@ body.aps-workbench :is(.plan-workspace, .rc-gantt) .plan-search {
   flex: 1 1 200px;
   min-width: 200px;
   max-width: 280px;
-}
-:is(.plan-workspace, .rc-gantt) .plan-segment {
-  display: inline-flex;
-  flex-wrap: wrap;
-  border: 1px solid var(--ui-border);
-  border-radius: var(--wb-radius-control);
-  padding: 1px;
-  gap: 2px;
-}
-:is(.plan-workspace, .rc-gantt) .plan-segment button {
-  min-width: 52px;
-  height: var(--wb-control-mini-height);
-  padding: 2px 10px;
-  border: 1px solid transparent;
-  border-radius: var(--wb-radius-control);
-  background: transparent;
-  color: var(--ui-info-muted);
-  font: inherit;
-}
-:is(.plan-workspace, .rc-gantt) .plan-segment button[aria-pressed="true"] {
-  color: var(--wb-gantt-primary-ink);
-  background: var(--wb-gantt-primary-fill);
-  border-color: var(--wb-gantt-primary-edge);
 }
 body.aps-workbench .wb-control-popup.wb-gantt-pick {
   width: 320px;
@@ -301,10 +272,6 @@ body.aps-workbench .wb-gantt-pick .wb-popup-option small {
 }
 [data-gantt-muted] {
   opacity: 0.66;
-}
-.wb-gantt-chain-swatch {
-  border-top: 3px solid var(--wb-gantt-gold);
-  height: 10px;
 }
 :is(.plan-lane, .rc-lane)[data-gantt-row-kind="overlap"] {
   border-bottom-style: dashed;

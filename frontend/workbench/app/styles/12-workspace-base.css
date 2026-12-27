@@ -428,11 +428,6 @@ html[data-theme="dark"] .plana {
 .plana .fchip:hover {
   border-color: var(--kit-border-strong);
 }
-.plana .fchip.on {
-  background: var(--ui-primary-soft);
-  border-color: var(--ui-primary);
-  color: var(--ui-info-text);
-}
 .plana .tmpl-row {
   display: flex;
   align-items: center;
@@ -526,14 +521,9 @@ html[data-theme="dark"] .plana {
   border-color: var(--kit-border-strong);
   background: var(--ui-surface-muted);
 }
-.plana .iorow.on {
-  border-color: var(--ui-primary);
-  background: var(--ui-primary-soft);
-}
 .plana .iorow .iotitle {
   font-size: var(--font-size-3);
   font-weight: 600;
-  color: var(--ui-text);
 }
 .plana .iorow .iosub {
   font-size: var(--font-size-1);
@@ -560,11 +550,6 @@ html[data-theme="dark"] .plana {
 }
 .plana .seg button:hover {
   border-color: var(--kit-border-strong);
-}
-.plana .seg button.on {
-  border-color: var(--ui-primary);
-  background: var(--ui-primary-soft);
-  color: var(--ui-info-text);
 }
 .plana .seclabel {
   font-size: var(--font-size-1);

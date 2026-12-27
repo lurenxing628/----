@@ -1,5 +1,6 @@
 import React from './shared/runtime/react.js';
 import M from './ActualGanttModel.js';
+import { isMuted } from './GanttGraph.js';
 import GanttPresentation, { fitText } from './GanttPresentation.js';
 import PointGanttModel from './PointGanttModel.js';
 import ActualGanttWindow from './ActualGanttWindow.js';
@@ -32,13 +33,13 @@ function DenseRow({
       : marks.findIndex((mark) => markSelected(row, mark)),
   );
   const active = marks[activeIndex],
-    critical = graphActive.critical.has(row.item.task.task_ref);
+    taskRef = row.item.task.task_ref,
+    critical = graphActive.critical.has(taskRef);
   GanttPresentation.useCanvasPaint(
     ref,
     (ctx, w, h, colors) => {
       const paintTrackWidth = printing ? w : width;
       const paintLeftOffset = printing ? 0 : left;
-      const related = graphActive.related.has(row.item.task.task_ref);
       let focusBox;
       for (const mark of visibleMarks) {
         const chosen = markSelected(row, mark);
@@ -47,26 +48,17 @@ function DenseRow({
           paintW = box.paintWidth;
         if (!printing && (paintX > w + 12 || paintX + paintW < -12)) continue;
         ctx.save();
-        if (graphActive.target && !related && !critical) ctx.globalAlpha = 0.66;
+        if (isMuted(graphActive, taskRef, chosen)) ctx.globalAlpha = 0.66;
         const tone = mark.kind === 'plan' || mark.kind === 'plan-point' ? colors.plan : colors.primary;
         ctx.fillStyle = tone.fill;
-        ctx.strokeStyle = chosen ? colors.selected : critical || related ? colors.gold : tone.edge;
+        ctx.strokeStyle = chosen ? colors.selected : tone.edge;
         ctx.setLineDash([]);
         const point = mark.kind === 'point' || mark.kind === 'plan-point';
         if (point) {
-          PointGanttModel.paint(
-            ctx,
-            box.x,
-            mark.y + 12,
-            ctx.fillStyle,
-            ctx.strokeStyle,
-            chosen,
-            chosen || critical ? 2 : related ? 1.5 : 1,
-            critical ? colors.gold : null,
-          );
+          PointGanttModel.paint(ctx, box.x, mark.y + 12, ctx.fillStyle, ctx.strokeStyle, chosen);
         } else {
           ctx.fillRect(paintX, mark.y, paintW, mark.height);
-          ctx.lineWidth = Math.min(chosen ? 2 : related ? 1.5 : 1, paintW);
+          ctx.lineWidth = Math.min(chosen ? 2 : 1, paintW);
           ctx.setLineDash(mark.kind === 'plan' ? [3, 2] : []);
           ctx.strokeRect(
             paintX + ctx.lineWidth / 2,
@@ -74,14 +66,6 @@ function DenseRow({
             paintW - ctx.lineWidth,
             mark.height - ctx.lineWidth,
           );
-          if (critical && mark.kind === 'actual') {
-            ctx.fillStyle = colors.gold;
-            ctx.fillRect(paintX, mark.y, paintW, 3);
-          }
-          if (critical && mark.kind === 'plan' && chosen) {
-            ctx.fillStyle = colors.gold;
-            ctx.fillRect(paintX, mark.y - 2, paintW, 2);
-          }
           const label = M.markLabel(mark, row.item, box, paintLeftOffset, w);
           if (label) {
             ctx.font = colors.font;
@@ -157,7 +141,10 @@ function DenseRow({
         onFocus={(e) => {
           const visible = e.currentTarget.matches(':focus-visible');
           setFocused(visible);
-          if (visible) reveal(active);
+          if (visible) {
+            reveal(active);
+            onHover({ item: row.item });
+          }
         }}
         onBlur={() => {
           setFocused(false);

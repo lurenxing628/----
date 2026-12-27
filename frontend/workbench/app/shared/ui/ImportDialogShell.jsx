@@ -14,7 +14,6 @@ function ImportFormatToggle({ value, onChange, disabled }) {
             key={format}
             type="button"
             disabled={disabled}
-            className={value === format ? 'on' : ''}
             aria-pressed={value === format}
             onClick={() => onChange(format)}
           >

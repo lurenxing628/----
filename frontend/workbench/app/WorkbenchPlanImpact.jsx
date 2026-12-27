@@ -19,7 +19,7 @@ function ImpactSummaryStrip({ summary, activeTier, onSelectTier, ariaLabel, disa
       {onSelectTier && (
         <button
           type="button"
-          className={'wb-tier-chip' + (activeTier === 'all' ? ' active' : '')}
+          className="wb-tier-chip"
           aria-pressed={activeTier === 'all'}
           disabled={locked}
           onClick={() => onSelectTier('all')}
@@ -34,12 +34,13 @@ function ImpactSummaryStrip({ summary, activeTier, onSelectTier, ariaLabel, disa
           <button
             type="button"
             key={tier}
-            className={'rd-badge rd-tier-' + tier + ' wb-tier-chip' + (activeTier === tier ? ' active' : '')}
+            className="wb-tier-chip"
             data-color-tier={tier}
             aria-pressed={activeTier === tier}
             disabled={locked}
             onClick={() => onSelectTier(tier)}
           >
+            <i className={'rd-badge rd-tier-' + tier} aria-hidden="true" />
             {text}
           </button>
         ) : (

@@ -428,7 +428,7 @@ function Content({ start, entryContext, onNavigate }) {
             <h3>{C.categories[q.category]}</h3>
             {currentSummary && q.category !== 'candidate' && <P.CategoryState summary={currentSummary} />}
           </div>
-          <div className="dy-tabs" role="tablist" aria-label="问题详情视图">
+          <div className="dy-tabs wb-tabs" role="tablist" aria-label="问题详情视图">
             {Object.entries(activeTabs).map(([key, label], index) => (
               <button
                 type="button"

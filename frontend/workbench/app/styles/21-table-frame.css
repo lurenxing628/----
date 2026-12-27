@@ -189,7 +189,7 @@ body.aps-workbench
   > tbody
   > tr:is([aria-selected="true"], [aria-current="true"], [data-selected="true"], .selected, .is-selected)
   > :is(.wb-col-key, .wb-col-actions) {
-  background: var(--ui-info-bg);
+  background: var(--ui-choice-bg);
 }
 body.aps-workbench
   .wb-table-frame

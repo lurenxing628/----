@@ -74,7 +74,7 @@ function Details({ data }) {
           {C.DETAIL_STATUS_FILTERS.map(([key, label]) => (
             <Button
               key={key}
-              className={'mini' + (statusFilter === key ? ' primary' : '')}
+              className="mini"
               data-pf-detail-filter={key}
               aria-pressed={statusFilter === key}
               onClick={() => {

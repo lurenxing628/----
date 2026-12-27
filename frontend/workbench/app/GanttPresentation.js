@@ -107,7 +107,6 @@ function palette(node) {
     };
   return {
     ...colors,
-    gold: value('--wb-gantt-gold'),
     selected: value('--ui-choice-icon'),
     text: value('--ui-text'),
     font: value('--wb-gantt-font'),
@@ -454,8 +453,6 @@ function paintBar(
     onTime = false,
     retained = false,
     statusColor,
-    critical = false,
-    criticalColor = edge,
     muted = false,
   },
 ) {
@@ -489,14 +486,6 @@ function paintBar(
   ctx.setLineDash(dashed ? [4, 3] : []);
   rounded(ctx, x + ctx.lineWidth / 2, y + ctx.lineWidth / 2, width - ctx.lineWidth, height - ctx.lineWidth);
   ctx.stroke();
-  if (critical) {
-    ctx.save();
-    rounded(ctx, x, y, width, height);
-    ctx.clip();
-    ctx.fillStyle = criticalColor;
-    ctx.fillRect(x, y, width, 3);
-    ctx.restore();
-  }
   if (lines && lines.primary) {
     const textX = Math.max(0, x) + 4,
       room = Math.min(viewport, x + width) - textX - 4;
@@ -609,6 +598,36 @@ function overlapText(count, preview) {
 }
 function attrSelector(attr, value) {
   return '[' + attr + '="' + CSS.escape(String(value)) + '"]';
+}
+// 虚拟行卸载时浏览器可能不发 blur。方向键跨屏时先等目标挂载，再同步焦点。
+export function useBarFocus(board, visible, cursor, setCursor, setHover, selector) {
+  const pending = React.useRef(null);
+  function focusBar(rowKey, barKey, focused = true) {
+    if (focused) setHover(null);
+    setCursor({ rowKey, barKey, focused });
+  }
+  function moveBar(rowKey, barKey) {
+    pending.current = { rowKey, barKey };
+    focusBar(rowKey, barKey);
+  }
+  function blurBar() {
+    if (cursor?.focused) setCursor({ ...cursor, focused: false });
+  }
+  React.useLayoutEffect(() => {
+    const target = pending.current;
+    if (!target) {
+      if (!board.current?.contains(document.activeElement)) blurBar();
+      return;
+    }
+    const shown = visible.find((entry) => entry.row.key === target.rowKey);
+    if (!shown) return;
+    const node = board.current.querySelector(selector(shown, target));
+    if (node) {
+      pending.current = null;
+      node.focus({ preventScroll: true });
+    }
+  }, [cursor, visible]);
+  return { focusBar, moveBar, blurBar };
 }
 // 时间轴缩放步进与板级快捷键守卫（纯 JS 单一事实源，供各甘特视图与 Node ESM 合同测试共用）：
 function timelineZoomStep(zoom, direction, max) {

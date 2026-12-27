@@ -98,7 +98,7 @@ a {
   border-radius: var(--wb-radius-control);
   color: var(--sidebar-text);
   text-decoration: none;
-  font-weight: 500;
+  font-weight: 400;
   font-size: var(--font-size-3);
   cursor: pointer;
   transition:
@@ -121,16 +121,16 @@ a {
 .nav-item:hover .nav-ico {
   opacity: 1;
 }
-.nav-item.active {
+.nav-item[aria-current="page"] {
   background: var(--sidebar-active-bg);
   color: var(--sidebar-active-text);
   font-weight: 600;
 }
-.nav-item.active .nav-ico {
+.nav-item[aria-current="page"] .nav-ico {
   opacity: 1;
   color: var(--sidebar-active-accent);
 }
-.nav-item.active::before {
+.nav-item[aria-current="page"]::before {
   content: "";
   position: absolute;
   left: 3px;
@@ -218,9 +218,6 @@ body.aps-workbench .header-controls .hdr-pill {
   body.aps-workbench .operations-shell {
     --sidebar-width: clamp(184px, 14.5vw, 216px);
   }
-  body.aps-workbench .sidebar-nav .nav-item.active {
-    font-weight: 600;
-  }
   body.aps-workbench .nav-group + .nav-group {
     border-top: 1px solid var(--wb-hairline);
     padding-top: var(--space-1);
@@ -282,9 +279,8 @@ body.aps-workbench .sidebar-nav .nav-item {
   padding: 0 10px;
   font-size: var(--font-size-3);
   line-height: 20px;
-  font-weight: 400;
 }
-body.aps-workbench .nav-item:active {
+body.aps-workbench .nav-item:active:not([aria-current="page"]) {
   background: var(--ui-info-bg);
 }
 body.aps-workbench .main-content {

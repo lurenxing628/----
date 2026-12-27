@@ -16,7 +16,8 @@
   --wb-gantt-success-fill: #dceee8;
   --wb-gantt-success-edge: #527f70;
   --wb-gantt-success-ink: #245e4d;
-  --wb-gantt-gold: #9b7d32;
+  --wb-gantt-chain: #6366b5;
+  --wb-gantt-route: #64748b;
   --wb-gantt-muted: #53667e;
 }
 html[data-theme="dark"] {
@@ -36,6 +37,7 @@ html[data-theme="dark"] {
   --wb-gantt-success-fill: #243f37;
   --wb-gantt-success-edge: #77a795;
   --wb-gantt-success-ink: #c8e8dc;
-  --wb-gantt-gold: #d7ba76;
+  --wb-gantt-chain: #a5a6ec;
+  --wb-gantt-route: #94a3b8;
   --wb-gantt-muted: #adbbcd;
 }

@@ -1,3 +1,4 @@
+import { SegmentedButtons } from './shared/ui/SegmentedButtons.jsx';
 import React from './shared/runtime/react.js';
 import { Button, Search, TimelineZoom } from './ResourceControls.jsx';
 import M from './ActualGanttModel.js';
@@ -34,24 +35,17 @@ function Toolbar({
   return (
     <div className="gb-toolbar fg-toolbar">
       <div className="fg-toolbar-main">
-        <div className="seg" role="group" aria-label="甘特视图">
-          {Object.entries(M.views).map(([key, label]) => (
-            <button
-              type="button"
-              key={key}
-              className={'seg-btn' + (view.mode === key ? ' on' : '')}
-              aria-pressed={view.mode === key}
-              onClick={() =>
-                patch({
-                  mode: key,
-                  collapsed: view.collapsed.external === undefined ? {} : { external: view.collapsed.external },
-                })
-              }
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+        <SegmentedButtons
+          label="甘特视图"
+          value={view.mode}
+          options={Object.entries(M.views)}
+          onChange={(mode) =>
+            patch({
+              mode,
+              collapsed: view.collapsed.external === undefined ? {} : { external: view.collapsed.external },
+            })
+          }
+        />
         <Search
           className="fg-search"
           aria-label="搜索现场甘特"

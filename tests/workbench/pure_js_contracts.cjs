@@ -607,17 +607,6 @@ async function runGanttAlgorithmContracts() {
   const ActualGanttModel = await loadModule('ActualGanttModel.js');
   const TrialGanttModel = await loadModule('TrialGanttModel.js');
 
-  // Point diamond paint preserves outer selection highlight
-  {
-    const edges = [];
-    const ctx = {
-      save() {}, restore() {}, setLineDash() {}, beginPath() {}, moveTo() {}, lineTo() {}, closePath() {}, fill() {},
-      stroke() { edges.push([this.strokeStyle, this.lineWidth]); },
-    };
-    PointGanttModel.paint(ctx, 14, 14, 'white', 'blue', true, 2, 'gold');
-    assert.deepEqual(edges, [['gold', 4], ['blue', 2]]);
-  }
-
   // Build canonical graph with common start/end, two sibling pieces, and a zero-duration point op
   const specs = [
     [1, null, 8, 9, 'common-start'], [2, 'A', 9, 10, 'piece-a-before'], [3, 'A', 10, 10, 'piece-a-point'],
@@ -673,7 +662,7 @@ async function runGanttAlgorithmContracts() {
   const fullRoute = G.route(index, ref(3));
   const samePiece = G.selection(index, { targetRef: ref(4) });
   const sameBatchRoute = G.route(index, ref(1));
-  assert.strictEqual(samePiece.related, active.related);
+  assert.strictEqual(samePiece.highlighted, active.highlighted);
   assert.strictEqual(samePiece.adjacency, active.adjacency);
   assert.strictEqual(sameBatchRoute.groups, fullRoute.groups);
   assert.deepEqual(clone(fullRoute.groups.map(g => [g.pieceId, g.nodes.map(n => n.task_ref)])), [[null, [ref(1), ref(6)]], ['A', [ref(2), ref(3), ref(4)]], ['B', [ref(5)]]]);
@@ -684,13 +673,30 @@ async function runGanttAlgorithmContracts() {
   Object.assign(reversedSchedule.nodes.find(n => n.task_ref === ref(4)), { start: at(7), end: at(8) });
   assert.deepEqual(clone(G.route(G.create(reversedSchedule), ref(3)).groups.find(g => g.pieceId === 'A').nodes.map(n => n.task_ref)), [ref(2), ref(3), ref(4)]);
 
-  assert.deepEqual(refs(active.related), expected([1, 2, 3, 4, 6]));
+  assert.deepEqual(refs(active.highlighted), expected([1, 2, 3, 4, 6]));
   const activeEdges = edgesOf(active);
   assert.equal(activeEdges.length, 4);
   assert(activeEdges.every(e => e.kind === 'related'));
-  assert.equal(edgesOf(G.selection(index)).length, 0);
-  assert.deepEqual(refs(G.selection(index, { targetRef: ref(1) }).related), expected([1, 2, 3, 4, 5, 6]));
-  assert.deepEqual(refs(G.selection(index, { targetRef: ref(7) }).related), expected([7]));
+  assert.deepEqual(refs(G.selection(index, { targetRef: ref(1) }).highlighted), expected([1, 2, 3, 4, 5, 6]));
+  assert.deepEqual(refs(G.selection(index, { targetRef: ref(7) }).highlighted), expected([7]));
+
+  // Global chain takes precedence over a retained selection, then restores its piece.
+  const idle = G.selection(index);
+  assert.equal(edgesOf(idle).length, 0);
+  assert.equal(G.isMuted(idle, ref(5), false), false);
+  const chain = G.selection(index, { enabled: true, targetRef: ref(5) });
+  assert.equal(chain.target.task_ref, ref(5));
+  assert.deepEqual(edgesOf(chain), graph.critical_edges.map(edge => ({ ...edge, kind: 'critical' })));
+  assert.equal(G.isMuted(chain, ref(3), false), false);
+  assert.equal(G.isMuted(chain, ref(5), false), true);
+  assert.equal(G.isMuted(chain, ref(5), true), false);
+  const restored = G.selection(index, { targetRef: chain.target.task_ref });
+  assert.deepEqual(refs(restored.highlighted), expected([1, 5, 6]));
+  assert.equal(G.isMuted(restored, ref(7), false), true);
+  assert.deepEqual(refs(restored.critical), expected([7, 1, 2, 3, 4, 6]));
+  const emptyChain = G.selection(tieGraph, { enabled: true, targetRef: ref(92) });
+  assert.equal(G.isMuted(emptyChain, ref(93), false), false);
+  assert.equal(edgesOf(emptyChain).length, 0);
 
   // Overlapping process & resource edges collapse to one visible connection without mutating source
   const resourceGraph = {
@@ -899,15 +905,12 @@ async function runGanttAlgorithmContracts() {
     };
 
     // Enclosing report holds both endpoints; filtering out outer report omits edges cleanly
-    const rows = [mkRow(32, 0, M1, [reportBar('outer', 8, 12, M1)]), mkRow(31, 88, M2, [planBar(6, 7)]), mkRow(32, 176, M2, [reportBar('inner', 9, 10, M2)]), mkRow(33, 264, M2, [planBar(13, 14)])];
-    const model = { mode: 'machine', start: instant(at(6)), end: instant(at(14)), rows, taskIndex: new Map([[ref(31), anchors(31, 'plan', 'plan')], [ref(32), anchors(32, 'outer', 'outer')], [ref(33), anchors(33, 'plan', 'plan')]]), laneLocations: laneLocs(rows), height: 352 };
-    const chain = [[31, 32], [32, 33]].map(([from, to], order) => ({ edge: { from_task_ref: ref(from), to_task_ref: ref(to), edge_type: 'process', kind: 'related' }, order }));
-    const linked = { adjacency: new Map(chain.map(it => [it.edge.from_task_ref, [it]])), critical: new Set(), related: new Set([31, 32, 33].map(ref)), target: null };
-    const emptyGraph = G.create({ state: 'unavailable', reason: null, scope: 'full_plan', nodes: [], critical_task_refs: [], critical_edges: [] });
-    const pts = ActualGanttModel.graphLocations(model, emptyGraph);
-    assert.strictEqual(pts.get(ref(32)).in, pts.get(ref(32)).out);
-    assert.equal(G.paths(linked, model, width, { left: 0, top: 0, width, height: model.height }, { locationIndex: G.locationIndex(pts) }).paths.length, 2);
-    assert.equal(G.paths(linked, model, width, { left: 0, top: 176, width, height: 88 }, { locationIndex: G.locationIndex(pts) }).paths.length, 0);
+    const rows = [mkRow(5, 0, M1, [reportBar('outer', 8, 12, M1)]), mkRow(1, 88, M2, [planBar(6, 7)]), mkRow(5, 176, M2, [reportBar('inner', 9, 10, M2)]), mkRow(6, 264, M2, [planBar(13, 14)])];
+    const model = { mode: 'machine', start: instant(at(6)), end: instant(at(14)), rows, taskIndex: new Map([[ref(1), anchors(1, 'plan', 'plan')], [ref(5), anchors(5, 'outer', 'outer')], [ref(6), anchors(6, 'plan', 'plan')]]), laneLocations: laneLocs(rows), height: 352 };
+    const pts = ActualGanttModel.graphLocations(model, index);
+    assert.strictEqual(pts.get(ref(5)).in, pts.get(ref(5)).out);
+    assert.equal(G.paths(restored, model, width, { left: 0, top: 0, width, height: model.height }, { locationIndex: G.locationIndex(pts) }).paths.length, 2);
+    assert.equal(G.paths(restored, model, width, { left: 0, top: 176, width, height: 88 }, { locationIndex: G.locationIndex(pts) }).paths.length, 0);
 
     // Post-report planned critical anchor stays on frozen plan bar while related follows live report
     const postPrepared = ActualGanttModel.prepare(
@@ -992,16 +995,14 @@ async function runGanttAlgorithmContracts() {
   {
     const connector = ({ gap, fromTop = 0, toTop = 56, fromEnd = 200, candidate = false, point = false }) => {
       const end = fromEnd, next = end + gap, h = 56;
-      const fromRef = ref(801), toRef = ref(802);
+      const fromRef = ref(1), toRef = ref(5);
       const idKey = candidate ? 'row_ref' : 'task_ref';
       const src = { [idKey]: fromRef }, dst = { [idKey]: toRef };
       const sItem = { task: src, start: point ? end : Math.max(0, end - 100), end, entry: true, exit: true };
       const dItem = { task: dst, start: next, end: next + 100, entry: true, exit: true };
       const rows = fromTop === toTop ? [{ top: fromTop, height: h, items: [sItem, dItem] }] : [{ top: fromTop, height: h, point, items: [sItem] }, { top: toTop, height: h, items: [dItem] }];
       const model = { start: 0, end: 500, rows, height: Math.max(fromTop, toTop) + h };
-      const set = new Set([fromRef, toRef]);
-      const adj = new Map([[fromRef, [{ edge: { from_task_ref: fromRef, to_task_ref: toRef }, order: 0 }]]]);
-      return G.paths({ adjacency: adj, critical: set, related: set }, model, 500, { left: 0, top: 0, width: 500, height: model.height }, { locationIndex: G.locationIndex(G.locations(model, { candidate })) }).paths[0];
+      return G.paths(restored, model, 500, { left: 0, top: 0, width: 500, height: model.height }, { locationIndex: G.locationIndex(G.locations(model, { candidate })) }).paths[0];
     };
     const verticalSteps = d => Array.from(routePath(d).matchAll(/ V(-?[\d.]+)/g), m => Number(m[1]));
     for (const isCandidate of [false, true]) {
@@ -1041,10 +1042,9 @@ async function runGanttAlgorithmContracts() {
     }
 
     // Exact bar edge viewport clipping
-    const src = { task_ref: ref(951) }, dst = { task_ref: ref(952) }, set = new Set([src.task_ref, dst.task_ref]);
-    const act = { adjacency: new Map([[src.task_ref, [{ edge: { from_task_ref: src.task_ref, to_task_ref: dst.task_ref }, order: 0 }]]]), critical: set, related: set };
+    const src = { task_ref: ref(1) }, dst = { task_ref: ref(5) };
     const whole = (task, s, e) => ({ task, start: s, end: e, entry: true, exit: true });
-    const drawn = (rows, vp) => G.paths(act, { start: 0, end: 500, rows, height: Math.max(...rows.map(r => r.top + r.height)) }, 500, vp, { locationIndex: G.locationIndex(G.locations({ rows })) });
+    const drawn = (rows, vp) => G.paths(restored, { start: 0, end: 500, rows, height: Math.max(...rows.map(r => r.top + r.height)) }, 500, vp, { locationIndex: G.locationIndex(G.locations({ rows })) });
     const stacked = [{ top: 0, height: 56, items: [whole(src, 100, 200)] }, { top: 392, height: 56, items: [whole(dst, 200, 300)] }];
     assert.equal(drawn(stacked, { left: 0, width: 500, top: 0, height: 397 }).paths.length, 0);
     assert.equal(drawn(stacked, { left: 0, width: 500, top: 0, height: 400 }).paths.length, 1);

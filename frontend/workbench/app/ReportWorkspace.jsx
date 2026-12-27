@@ -339,7 +339,7 @@ function Workspace({
         </div>
       </header>
       <div className="rw-query wb-surface">
-        <div className="wb-view-tabs" role="tablist" aria-label="统计分析视图">
+        <div className="wb-view-tabs wb-tabs" role="tablist" aria-label="统计分析视图">
           {[
             ['reports', '报表中心'],
             ['review', '执行复盘'],

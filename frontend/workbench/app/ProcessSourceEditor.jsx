@@ -698,9 +698,9 @@ function ProcessSourceEditor({
                     <FieldCell path={at('source')} error={shownError}>
                       <span className="segm" role="group" aria-label={'工序 ' + row.sequence + ' 归属'}>
                         {['internal', 'external'].map((source) => (
-                          <Button
+                          <button
+                            type="button"
                             key={source}
-                            className={current.source === source ? 'on ' + (source === 'internal' ? 'int' : 'ext') : ''}
                             aria-pressed={current.source === source}
                             disabled={editBlocked}
                             onClick={() => {
@@ -708,7 +708,7 @@ function ProcessSourceEditor({
                             }}
                           >
                             {P.sourceLabel(source)}
-                          </Button>
+                          </button>
                         ))}
                       </span>
                     </FieldCell>

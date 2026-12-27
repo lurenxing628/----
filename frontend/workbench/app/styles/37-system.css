@@ -139,11 +139,9 @@
   margin-top: 2px;
 }
 .sm-tabs {
-  display: flex;
   gap: 24px;
   padding: 0 20px;
   background: var(--ui-card-bg);
-  border-bottom: 1px solid var(--ui-border);
   margin-bottom: 0;
   overflow-x: auto;
   max-width: 100%;
@@ -153,22 +151,9 @@
   align-items: center;
   gap: 7px;
   flex: none;
-  border: 0;
-  border-bottom: 2px solid transparent;
-  background: transparent;
-  color: var(--ui-info-muted);
   min-height: 36px;
   padding: var(--space-2) 2px;
   font: 500 var(--font-size-2) / 1.5 var(--font-family);
-  cursor: pointer;
-}
-.sm-tab:hover {
-  color: var(--ui-text);
-}
-.sm-tab[aria-selected="true"] {
-  border-bottom-color: var(--wb-tab-selected);
-  color: var(--wb-tab-selected);
-  font-weight: 600;
 }
 .sm-tab-panel,
 .sm-section {

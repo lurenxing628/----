@@ -36,7 +36,7 @@ function Pager({ page, onPage, busy, label }) {
 }
 function Tabs({ value, options, onChange, label, idPrefix, panelId, disabled = false }) {
   return (
-    <div role="tablist" aria-label={label} className="tt-tabs">
+    <div role="tablist" aria-label={label} className="tt-tabs wb-tabs">
       {options.map(([key, text]) => (
         <button
           type="button"

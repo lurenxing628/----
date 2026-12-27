@@ -72,7 +72,7 @@ function hit(items, x, y, model, width, left, centerY) {
     (item) => Math.abs((item.start - model.start) * scale - left - x) <= hitSize / 2,
   );
 }
-function paint(ctx, x, y, fill, edge, selected, lineWidth = selected ? 2 : 1, criticalColor = null) {
+function paint(ctx, x, y, fill, edge, selected) {
   ctx.save();
   ctx.setLineDash([]);
   ctx.beginPath();
@@ -81,16 +81,10 @@ function paint(ctx, x, y, fill, edge, selected, lineWidth = selected ? 2 : 1, cr
   ctx.lineTo(x, y + 7);
   ctx.lineTo(x - 7, y);
   ctx.closePath();
-  // 关键点选中时，金色外沿保留在蓝框之外，与 DOM 菱形一致。
-  if (criticalColor) {
-    ctx.strokeStyle = criticalColor;
-    ctx.lineWidth = lineWidth + 2;
-    ctx.stroke();
-  }
   ctx.fillStyle = fill;
   ctx.fill();
   ctx.strokeStyle = edge;
-  ctx.lineWidth = lineWidth;
+  ctx.lineWidth = selected ? 2 : 1;
   ctx.stroke();
   ctx.restore();
 }

@@ -1,10 +1,10 @@
+import { SegmentedButtons } from './shared/ui/SegmentedButtons.jsx';
 import React from './shared/runtime/react.js';
 import { Button, Modal, ErrorBox } from './ResourceControls.jsx';
 import M from './PlanGanttModel.js';
 import APSPlanAPI from './PlanAPI.js';
 import APSWorkbenchTransport from './shared/network/transport.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
-import { PlanSegmentUI } from './PlanGantt.jsx';
 
 // taskFacts 是宿主按当前结果 result 已准备好的任务事实（PlanGanttModel.prepareTasks），搜索匹配条数直接复用；只有补齐工序或数据过期
 // 重新核对拿到新结果对象（fresh）时才按新对象准备。
@@ -221,7 +221,7 @@ function PlanExportUI({ result, taskFacts, query, disabled }) {
           }
         >
           <div className="modal-b plan-export-summary">
-            <PlanSegmentUI
+            <SegmentedButtons
               value={format}
               options={[
                 ['csv', 'CSV'],

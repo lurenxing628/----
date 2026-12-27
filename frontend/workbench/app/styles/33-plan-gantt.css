@@ -455,21 +455,6 @@
   overflow: auto;
   max-height: 270px;
 }
-.plan-projections .plan-segment {
-  border: 0;
-  padding: var(--space-1) 0;
-  gap: var(--space-3);
-}
-.plan-projections .plan-segment button {
-  border-radius: 0;
-  padding: 5px 0;
-  min-width: 70px;
-  height: var(--wb-control-height);
-}
-.plan-projections .plan-segment button[aria-pressed="true"] {
-  background: transparent;
-  border-color: transparent transparent var(--ui-primary);
-}
 .plan-meter {
   display: block;
   width: 100%;
@@ -535,21 +520,9 @@
     min-width: 620px;
   }
 }
-.plan-workspace .plan-bar[data-gantt-critical] .plan-bar-face {
-  border-color: var(--wb-gantt-gold);
-  box-shadow: inset 0 3px 0 var(--wb-gantt-gold);
-}
-.plan-workspace .plan-bar[data-gantt-related]:not([data-gantt-critical]):not([aria-pressed="true"]) .plan-bar-face {
-  border-color: var(--wb-gantt-gold);
-  box-shadow: inset 0 0 0 0.5px var(--wb-gantt-gold);
-}
 .plan-workspace .plan-bar[aria-pressed="true"] .plan-bar-face {
-  box-shadow: inset 0 0 0 2px var(--ui-choice-icon);
-}
-.plan-workspace .plan-bar[data-gantt-critical][aria-pressed="true"] .plan-bar-face {
-  box-shadow:
-    inset 0 3px 0 var(--wb-gantt-gold),
-    inset 0 0 0 2px var(--ui-choice-icon);
+  outline: 2px solid var(--ui-choice-icon);
+  outline-offset: -2px;
 }
 body.aps-workbench .plan-view-tabs {
   margin-bottom: 0;

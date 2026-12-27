@@ -11,7 +11,7 @@ function Segment({ label, value, choices, onChange, disabled }) {
   return (
     <div className="pf-segment" role="radiogroup" aria-label={label}>
       {choices.map(([key, text, unavailable]) => (
-        <label key={String(key)} className={value === key ? 'selected' : ''}>
+        <label key={String(key)}>
           <input
             type="radio"
             name={id}
@@ -34,10 +34,7 @@ function MaterialRules({ value, onChange, disabled }) {
       <legend>物料齐套规则</legend>
       <div className="pf-material-choices">
         {['strict', 'stage'].map((strategy) => (
-          <label
-            key={strategy}
-            className={'pf-material-choice' + (value.material_strategy === strategy ? ' selected' : '')}
-          >
+          <label key={strategy} className="pf-material-choice">
             <input
               type="radio"
               name={id}

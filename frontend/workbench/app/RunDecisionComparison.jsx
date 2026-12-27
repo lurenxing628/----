@@ -247,7 +247,6 @@ function CandidateTable({ data, selectedRef, referenceRef, comparisonMode, onSel
             key={candidate.candidate_ref}
             data-decision-candidate={candidate.candidate_ref}
             data-strategy-role={candidate.strategy_role || undefined}
-            data-selected={candidate.candidate_ref === selectedRef || undefined}
           >
             <Button
               className="rd-candidate-choice"

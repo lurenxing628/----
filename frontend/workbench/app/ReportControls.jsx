@@ -284,7 +284,7 @@ function Tabs({ topic, onChange, disabled = false }) {
     onChange(key);
   };
   return (
-    <div className="rw-tabs" role="tablist" aria-label="报表专题">
+    <div className="rw-tabs wb-tabs" role="tablist" aria-label="报表专题">
       {items.map(({ key, label }, index) => (
         <button
           key={key}

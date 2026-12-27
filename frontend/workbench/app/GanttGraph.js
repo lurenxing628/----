@@ -56,30 +56,32 @@ function create(graph) {
     batchFacts,
     missingPredecessors,
     critical: new Set(graph.critical_task_refs),
-    global: edgeFacts(graph.critical_edges.map((edge) => ({ ...edge, kind: 'critical' }))),
-    empty: edgeFacts([]),
+    global: edgeIndex(graph.critical_edges.map((edge) => ({ ...edge, kind: 'critical' }))),
+    empty: new Map(),
     selected: null,
   };
 }
-function edgeFacts(edges) {
+function edgeIndex(edges) {
   const adjacency = new Map();
   edges.forEach((edge, order) => {
     if (!adjacency.has(edge.from_task_ref)) adjacency.set(edge.from_task_ref, []);
     adjacency.get(edge.from_task_ref).push({ edge, order });
   });
-  return { adjacency };
+  return adjacency;
 }
 function selection(index, { enabled = false, targetRef = null } = {}) {
-  const { graph } = index,
-    target = index.nodes.get(targetRef) || null;
-  if (!target)
+  const { graph, critical } = index,
+    ready = graph.state === 'available' && graph.nodes_complete !== false,
+    target = ready ? index.nodes.get(targetRef) || null : null;
+  if (ready && enabled)
     return {
-      graph,
+      mode: 'critical',
       target,
-      critical: index.critical,
-      related: index.emptyRelated || (index.emptyRelated = new Set()),
-      ...(enabled ? index.global : index.empty),
+      critical,
+      highlighted: critical.size ? critical : null,
+      adjacency: index.global,
     };
+  if (!target) return { mode: 'idle', target, critical, highlighted: null, adjacency: index.empty };
   let selected = index.selected;
   if (!selected || selected.batch !== target.batch_id || selected.piece !== target.piece_id) {
     const facts = index.batchFacts.get(target.batch_id),
@@ -100,11 +102,14 @@ function selection(index, { enabled = false, targetRef = null } = {}) {
       batch: target.batch_id,
       piece: target.piece_id,
       related,
-      ...edgeFacts(selectedEdges.map(({ edge }) => ({ ...edge, kind: 'related' }))),
+      adjacency: edgeIndex(selectedEdges.map(({ edge }) => ({ ...edge, kind: 'related' }))),
     };
     index.selected = selected;
   }
-  return { graph, target, critical: index.critical, related: selected.related, adjacency: selected.adjacency };
+  return { mode: 'related', target, critical, highlighted: selected.related, adjacency: selected.adjacency };
+}
+function isMuted(active, ref, chosen) {
+  return !chosen && active.highlighted !== null && !active.highlighted.has(ref);
 }
 function route(index, targetRef) {
   const target = index.nodes.get(targetRef);
@@ -202,8 +207,7 @@ function locationIndex(points) {
   return { locations: points, rows };
 }
 function paths(active, model, width, viewport, { locationIndex: prepared, withInset = false, actualBars = false }) {
-  if (viewport.width <= 0 || viewport.height <= 0)
-    return { paths: [], criticalVisible: 0, relatedVisible: 0, focused: !!active.target };
+  if (viewport.width <= 0 || viewport.height <= 0) return { paths: [], criticalVisible: 0, relatedVisible: 0 };
   const points = prepared.locations,
     visible = new Set(),
     visibleBoxes = new Set(),
@@ -253,7 +257,7 @@ function paths(active, model, width, viewport, { locationIndex: prepared, withIn
         if (!visible.has(ref)) {
           visible.add(ref);
           if (active.critical.has(ref)) criticalVisible++;
-          if (active.related.has(ref)) relatedVisible++;
+          if (active.mode === 'related' && active.highlighted.has(ref)) relatedVisible++;
         }
       }
     }
@@ -364,8 +368,8 @@ function paths(active, model, width, viewport, { locationIndex: prepared, withIn
     const bottom = Math.max(maxY, capMaxY) + 1;
     return { ...edge, d: d + cap, top, bottom };
   });
-  return { paths: drawn, criticalVisible, relatedVisible, focused: !!active.target };
+  return { paths: drawn, criticalVisible, relatedVisible };
 }
 const GanttGraph = { create, selection, route, anchorPoint, locations, locationIndex, paths };
-export { GanttGraph, create, selection, route, anchorPoint, locations, locationIndex, paths };
+export { GanttGraph, create, selection, isMuted, route, anchorPoint, locations, locationIndex, paths };
 export default GanttGraph;

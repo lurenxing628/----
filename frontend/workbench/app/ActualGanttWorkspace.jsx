@@ -178,8 +178,7 @@ function Content({ onNavigate, initialContext }) {
   const [hover, setHover] = React.useState(null),
     [pick, setPick] = React.useState(null),
     [exporting, setExporting] = React.useState(false);
-  const [chainTarget, setChainTarget] = React.useState(null),
-    [cursor, setCursor] = React.useState(null);
+  const [cursor, setCursor] = React.useState(null);
   const [locateNotice, setLocateNotice] = React.useState(''),
     [navigationNotice, setNavigationNotice] = React.useState(null);
   const [restore, setRestore] = React.useState(seed.persisted ? seed.persisted.position : null);
@@ -629,11 +628,19 @@ function Content({ onNavigate, initialContext }) {
       node.focus({ preventScroll: true });
     }
   }, [cursor, position, model, dense, printing]);
+  function pointMark(value) {
+    if (value) {
+      setHover(value);
+      return;
+    }
+    const row = board.current?.querySelector(':focus-visible')?.closest('[data-task-row]');
+    const focused = row && taskIndex.get(row.dataset.taskRow);
+    setHover(focused ? { item: focused.item } : null);
+  }
   React.useEffect(() => {
-    setHover(null);
-    setChainTarget(null);
+    pointMark(null);
     setPick(null);
-  }, [view, position.top, position.left]);
+  }, [view, position.top, position.left, taskIndex]);
   React.useEffect(() => {
     setCursor(null);
   }, [view.mode, view.query, view.late, view.feedback, view.onlySelected, data]);
@@ -673,7 +680,7 @@ function Content({ onNavigate, initialContext }) {
     if (!target) return;
     event.preventDefault();
     event.stopPropagation();
-    setHover(null);
+    setHover({ item: target.row.item });
     moveFocusTo(target.row, target.item);
   }
   function zoomTo(next) {
@@ -907,7 +914,7 @@ function Content({ onNavigate, initialContext }) {
     setPick({ x, y, trigger, options: marks.map((mark) => pickOption(row, mark)) });
   }
   const hoverTip = React.useMemo(() => {
-    if (!hover || !model) return '';
+    if (!hover || hover.x === undefined || !model) return '';
     if (hover.marks)
       return GanttPresentation.overlapText(
         hover.marks.length,
@@ -916,7 +923,7 @@ function Content({ onNavigate, initialContext }) {
     return hover.title || M.describe(hover.item, model.labels, hover.report).join('\n');
   }, [hover, model && model.labels]);
   const graph = prepared && prepared.graph;
-  const targetRef = (chainTarget && chainTarget[0]) || view.selected;
+  const targetRef = hover?.item.task.task_ref || view.selected;
   const active = React.useMemo(
     () => (graph ? GanttGraph.selection(graph, { enabled: view.chain, targetRef }) : null),
     [graph, view.chain, targetRef],
@@ -979,13 +986,8 @@ function Content({ onNavigate, initialContext }) {
   );
   function clearTarget() {
     setHover(null);
-    setChainTarget(null);
     patch({ selected: null, report: null, onlySelected: false });
   }
-  const hoverMark = (value) => {
-    setHover(value);
-    setChainTarget(value && value.item ? [value.item.task.task_ref] : null);
-  };
   const exportOptions = () => ({
     snapshot_ref: result.meta.snapshot_ref,
     format: 'csv',
@@ -1234,11 +1236,10 @@ function Content({ onNavigate, initialContext }) {
                 />
                 <GanttGraphLayer.Controls
                   graph={data.gantt_graph}
-                  enabled={view.chain}
                   onChange={(chain) => edit({ chain })}
                   active={active}
                   geometry={geometry}
-                  onClear={clearTarget}
+                  onClear={selected ? clearTarget : undefined}
                 />
                 {locateNotice && (
                   <p className="fg-note" role="status">
@@ -1300,9 +1301,8 @@ function Content({ onNavigate, initialContext }) {
                       height={position.height}
                       dense={dense}
                       onSelect={select}
-                      onHover={hoverMark}
+                      onHover={pointMark}
                       onOverlap={openOverlap}
-                      onChainTarget={setChainTarget}
                       onFocusMark={(rowKey, markKey) => setCursor({ rowKey, markKey })}
                       onStep={stepMark}
                       active={active}
@@ -1432,7 +1432,7 @@ function Content({ onNavigate, initialContext }) {
           </div>
         </>
       )}
-      {hover && model && (
+      {hoverTip && (
         <div
           className="fg-tip"
           role="tooltip"

@@ -1,65 +1,11 @@
 .subtabs {
-  display: flex;
-  gap: 4px;
-  margin-bottom: 16px;
-  border-bottom: 1px solid var(--ui-border);
+  flex-wrap: wrap;
+  gap: var(--space-1);
 }
 .subtab {
-  padding: 10px 14px;
-  border: 0;
-  background: transparent;
-  color: var(--ui-muted);
-  font-family: inherit;
-  font-size: var(--font-size-3);
-  font-weight: 600;
-  cursor: pointer;
-  border-bottom: 2px solid transparent;
-  margin-bottom: -1px;
-}
-.subtab:hover {
-  color: var(--ui-text);
-}
-.subtab.on {
-  color: var(--ui-primary);
-  border-bottom-color: var(--ui-primary);
-}
-.plana .subtabs {
-  display: inline-flex;
-  gap: 3px;
-  padding: 4px;
-  border-radius: var(--wb-radius-control);
-  background: var(--ui-surface-soft);
-  border: 1px solid var(--ui-border);
-  margin: 0 0 16px;
-}
-.plana .subtab {
-  height: 34px;
-  padding: 0 15px;
-  border: 0;
-  background: transparent;
-  font-family: inherit;
+  min-height: 36px;
+  padding: 6px var(--space-3);
   font-size: var(--font-size-2);
-  font-weight: 600;
-  color: var(--ui-muted);
-  cursor: pointer;
-  border-radius: var(--wb-radius-control);
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-}
-.plana .subtab:hover {
-  color: var(--ui-text);
-}
-.plana .subtab.on {
-  background: var(--ui-card-bg);
-  color: var(--ui-text);
-  box-shadow: inset 0 -2px var(--wb-tab-selected);
-}
-.plana .subtab.on .cnt {
-  color: var(--ui-primary);
-}
-.plana .cnt {
-  color: var(--ui-muted);
 }
 .plana .pipe {
   display: inline-flex;
@@ -109,13 +55,7 @@
   transform: translateY(-50%) rotate(45deg);
 }
 .plana .stepper {
-  display: flex;
   margin: 0 0 22px;
-  border: 0;
-  border-radius: var(--wb-radius-surface);
-  overflow: hidden;
-  background: var(--ui-card-bg);
-  box-shadow: none;
 }
 .plana .stp {
   flex: 1;
@@ -124,6 +64,8 @@
   gap: 12px;
   padding: 15px 18px;
   min-width: 0;
+  text-align: left;
+  white-space: normal;
 }
 .plana .stp-n {
   width: 30px;
@@ -159,29 +101,14 @@
   border-color: var(--ui-success-border);
   color: var(--ui-success-text);
 }
-.plana .stp.active {
-  background: var(--ui-primary-soft);
-}
-.plana .stp.active .stp-n {
-  background: var(--ui-primary);
-  border-color: var(--ui-primary);
-  color: var(--ui-text-inverse);
-}
-.plana .stp.active .stp-t {
-  color: var(--ui-info-text);
-}
 .plana .segm {
   display: inline-flex;
-  padding: 2px;
-  border-radius: var(--wb-radius-control);
-  background: var(--ui-surface-soft);
-  border: 1px solid var(--ui-border);
   gap: 2px;
 }
 .plana .segm button {
   height: 28px;
   padding: 0 13px;
-  border: 0;
+  border: 1px solid transparent;
   background: transparent;
   border-radius: var(--wb-radius-control);
   font-family: inherit;
@@ -192,25 +119,11 @@
   white-space: nowrap;
   transition: 0.12s;
 }
-.plana .segm button:hover {
-  color: var(--ui-text);
-}
-.plana .segm button.on.int {
-  background: var(--ui-primary);
-  color: var(--ui-text-inverse);
-}
-.plana .segm button.on.ext {
-  background: var(--ui-warning);
-  color: var(--ui-text-inverse);
-}
 .plana .modal-b.pd-modal-b {
   padding: 18px 20px;
   scroll-padding-bottom: 132px;
   color: var(--ui-text);
   max-height: min(80vh, 780px);
-}
-.plana .modal-b.pd-modal-b .stepper {
-  margin-top: 0;
 }
 .plana .modal-b.pd-modal-b .pd-foot.sticky {
   bottom: 0;
@@ -265,35 +178,13 @@
   flex: 1 1 320px;
 }
 .plana .seg.re-mode {
-  background: var(--ui-surface-soft);
-  border: 1px solid var(--ui-border);
-  border-radius: var(--wb-radius-control);
-  padding: 4px;
-  gap: 4px;
-}
-.seg.re-mode button {
-  flex: 1;
-  height: 36px;
-  border: 0;
+  gap: var(--space-1);
+  padding: 0;
   background: transparent;
-  border-radius: var(--wb-radius-control);
-  color: var(--ui-muted);
-  font-weight: 600;
-  transition:
-    background 0.12s,
-    color 0.12s;
 }
-.plana .seg.re-mode button:hover {
-  border-color: transparent;
-  color: var(--ui-text);
-  background: var(--ui-card-bg);
-}
-.plana .seg.re-mode button.on,
-.plana .seg.re-mode button.on:hover {
-  background: var(--ui-primary);
-  color: var(--ui-text-inverse);
-  border: 0;
-  box-shadow: none;
+.plana .seg.re-mode button {
+  border: 1px solid transparent;
+  background: transparent;
 }
 .process-detail .modal.lg {
   width: min(1120px, 100%);
@@ -314,26 +205,6 @@
   min-height: 0;
   max-height: none;
   overflow: auto;
-}
-.process-detail .stepper > span {
-  flex: 1;
-  min-width: 0;
-}
-.process-detail .stp {
-  border: 0;
-  border-radius: 0;
-  background: var(--ui-card-bg);
-  font: inherit;
-  text-align: left;
-  white-space: normal;
-  width: 100%;
-}
-.process-detail .seg > span,
-.process-detail .segm > span {
-  display: contents;
-}
-.process-detail .stepper > span + span {
-  border-left: 1px solid var(--ui-border);
 }
 .process-detail .wb-table td,
 .process-detail .stp-s {
@@ -366,10 +237,6 @@
 }
 .process-detail label > input[type="checkbox"] {
   margin-right: 6px;
-}
-.process-detail tr[aria-current="true"] {
-  outline: 2px solid var(--ui-primary);
-  outline-offset: -2px;
 }
 .process-detail .process-confirmation time {
   display: block;
@@ -461,30 +328,11 @@
   flex-wrap: wrap;
   gap: var(--space-1) 0;
 }
-.process-workspace .subtabs {
-  flex-wrap: wrap;
-  height: auto;
-}
 .process-workspace .lnk {
   border: 0;
   background: transparent;
   padding: 0;
   font: inherit;
-}
-.process-workspace .process-list-controls > .subtabs {
-  margin: 0;
-  border-bottom: 1px solid var(--wb-rule);
-}
-.plana.resource-workspace .process-list-controls .subtab {
-  border: 0;
-  border-radius: 0;
-  background: none;
-  min-height: 36px;
-  padding: 6px var(--space-3);
-  font-size: var(--font-size-2);
-}
-.plana.resource-workspace .process-list-controls .subtab:hover {
-  background: var(--ui-surface-muted);
 }
 .process-workspace .process-list-controls > .toolbar {
   margin: 0;
@@ -574,26 +422,15 @@
   max-width: 100%;
 }
 .tt-tabs {
-  display: flex;
   gap: 0 var(--space-4);
-  border-bottom: 1px solid var(--ui-border);
   max-width: 100%;
   flex-wrap: wrap;
 }
 .tt-tabs button {
-  border: 0;
-  border-bottom: 2px solid transparent;
-  background: transparent;
-  color: var(--ui-info-muted);
   min-height: var(--wb-control-height);
   padding: var(--space-1) 0;
   font: inherit;
   white-space: nowrap;
-}
-.tt-tabs button[aria-selected="true"] {
-  border-bottom-color: var(--wb-tab-selected);
-  color: var(--wb-tab-selected);
-  font-weight: 600;
 }
 .tt-directory,
 .tt-summary,

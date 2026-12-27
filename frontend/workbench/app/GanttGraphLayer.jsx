@@ -1,80 +1,49 @@
 import React from './shared/runtime/react.js';
 import ResourceControls from './ResourceControls.jsx';
 
-function Controls({
-  graph,
-  enabled,
-  onChange,
-  active,
-  geometry,
-  onClear,
-  disabled = false,
-  loading = false,
-  error = null,
-}) {
+function Controls({ graph, onChange, active, geometry, onClear }) {
   if (graph.state === 'unavailable')
     return (
       <div className="wb-gantt-graph-note" role="status">
         工序关联暂不可用：{graph.reason}
       </div>
     );
-  const incomplete = graph.nodes_complete === false;
-  const unseen = active.related.size - geometry.relatedVisible,
+  if (graph.nodes_complete === false) return null;
+  const chain = active.mode === 'critical',
+    related = active.mode === 'related',
+    unseen = related ? active.highlighted.size - geometry.relatedVisible : 0,
     criticalUnseen = active.critical.size - geometry.criticalVisible;
   return (
     <div className="wb-gantt-graph-tools">
-      <label title="关键工序始终用金色标记。开启后显示全部关键链；指向或选中工序时只显示该分件工艺。">
-        <input
-          type="checkbox"
-          checked={enabled && !incomplete}
-          disabled={disabled || incomplete}
-          onChange={(event) => onChange(event.target.checked)}
-        />
+      <label title="开启后显示全部关键链，关闭后可查看单个工序的前后关联。">
+        <input type="checkbox" checked={chain} onChange={(event) => onChange(event.target.checked)} />
         显示关键链连线
       </label>
       <span>
-        <i className="wb-gantt-chain-swatch" />
-        {incomplete ? (
-          error ? (
-            '关键链与工序关联读取失败'
-          ) : loading ? (
-            '关键链与工序关联加载中…'
-          ) : (
-            '关键链与工序关联未加载'
-          )
-        ) : (
-          <>
-            {active.critical.size} 道关键工序{criticalUnseen > 0 && '（画面外 ' + criticalUnseen + ' 道）'}
-          </>
-        )}
+        {chain && active.highlighted && <i className="wb-gantt-chain-swatch" />}
+        {active.critical.size} 道关键工序{criticalUnseen > 0 && '（画面外 ' + criticalUnseen + ' 道）'}
       </span>
-      <div className="wb-gantt-route-caption" data-gantt-route-count={active.target ? true : undefined}>
-        {incomplete ? (
-          error ? (
-            '工序关联读取失败，请重试加载。'
-          ) : loading ? (
-            '正在加载关键链与工序关联…'
-          ) : (
-            '关键链与工序关联未加载。'
-          )
-        ) : active.target ? (
+      <div className="wb-gantt-route-caption" data-gantt-route-count={related || undefined}>
+        {related ? (
           <>
             <i className="wb-gantt-route-swatch" />
             {active.target.batch_id} ·{' '}
             {active.target.piece_id === null ? '全部工艺分支' : '分件 ' + active.target.piece_id + ' 的完整工艺'}{' '}
-            {active.related.size} 道{unseen > 0 && '（画面外 ' + unseen + ' 道）'}
+            {active.highlighted.size} 道{unseen > 0 && '（画面外 ' + unseen + ' 道）'}
           </>
+        ) : chain ? (
+          '关闭关键链连线后可查看工序前后关联。'
         ) : (
           '指向工序查看前后关联，点击保留。'
         )}
       </div>
       <ResourceControls.Button
         className="btn mini"
-        style={{ visibility: active.target ? 'visible' : 'hidden' }}
-        disabled={disabled || incomplete || !active.target}
+        style={{ visibility: onClear ? 'visible' : 'hidden' }}
+        disabled={!onClear}
         onClick={onClear}
       >
-        清除工艺聚焦
+        清除选择
       </ResourceControls.Button>
     </div>
   );
@@ -106,7 +75,6 @@ function Lines({ geometry, paths, width, height, labelWidth, top = 0, rowTop = n
       aria-label="关键链与工序前后关联"
       data-gantt-graph-lines
       data-gantt-graph-slice={rowTop === null ? undefined : rowTop}
-      data-route-active={geometry.focused || undefined}
     >
       {drawn.map((edge) => (
         <path

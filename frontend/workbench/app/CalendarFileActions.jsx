@@ -12,7 +12,7 @@ function People({ value, onChange, refs, disabled }) {
         ['all', '全部人员', '所有人员在这段时间里单独设置过的日期'],
         ['selected', '已选人员', refs.length + ' 人，含非当前页和当前筛选外的勾选记录'],
       ].map(([key, title, detail]) => (
-        <label key={key} className={'iorow' + (value === key ? ' on' : '')}>
+        <label key={key} className="iorow">
           <input
             type="radio"
             name="operator-calendar-people"

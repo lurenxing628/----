@@ -48,7 +48,6 @@ function Segment({ label, value, options, disabled, onChange }) {
             key={key}
             type="button"
             disabled={disabled}
-            className={value === key ? 'on' : ''}
             aria-pressed={value === key}
             onClick={() => onChange(key)}
           >

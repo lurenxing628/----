@@ -1128,7 +1128,7 @@ function Choice({ field, value, original, selectedMeta, refreshedMeta, onChange,
               blocked = unavailable(item),
               optionId = id + '-opt-' + item.ref;
             return (
-              <label key={item.ref} htmlFor={optionId} className={'fchip wb-choice-option' + (isSelected ? ' on' : '')}>
+              <label key={item.ref} htmlFor={optionId} className="fchip wb-choice-option">
                 <input
                   id={optionId}
                   type="checkbox"

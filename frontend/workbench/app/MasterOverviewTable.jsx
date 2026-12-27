@@ -17,7 +17,7 @@ function Tabs({ values, value, onChange, label }) {
     event.currentTarget.parentElement.children[next].focus();
   }
   return (
-    <div className="mo-tabs" role="tablist" aria-label={label}>
+    <div className="mo-tabs wb-tabs" role="tablist" aria-label={label}>
       {values.map(([id, title, count], index) => (
         <button
           key={id}

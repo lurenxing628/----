@@ -1,3 +1,4 @@
+import { SegmentedButtons } from './shared/ui/SegmentedButtons.jsx';
 import React from './shared/runtime/react.js';
 import { Button, Issues } from './ResourceControls.jsx';
 import M from './PlanGanttModel.js';
@@ -6,7 +7,6 @@ import F from './WorkbenchFormat.js';
 import GanttRouteList from './GanttRouteList.jsx';
 import PointContract from './PointContract.js';
 import WorkbenchControls from './WorkbenchControls.jsx';
-import { PlanSegmentUI } from './PlanGantt.jsx';
 import { errorText } from './WorkbenchErrorCopy.js';
 import ArrangementExecutor from './ArrangementExecutor.js';
 import {
@@ -757,7 +757,7 @@ function ProjectionTables({
   return (
     <section className="plan-projections" aria-label="计划分析">
       <div className="plan-projection-tools">
-        <PlanSegmentUI
+        <SegmentedButtons
           value={tab}
           options={[
             ['risk', '交付风险'],

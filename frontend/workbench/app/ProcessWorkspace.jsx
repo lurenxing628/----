@@ -449,16 +449,16 @@ function ProcessWorkspace({ onCommitted, onNavigate, admittedContext, rememberEn
     <div className="process-workspace" data-process-workspace>
       {notice && <SavedNotice notice={notice} onClose={() => setNotice(null)} />}
       <div className="process-list-controls">
-        <div className="subtabs" role="group" aria-label="按工艺阶段筛选">
+        <div className="subtabs wb-tabs" role="group" aria-label="按工艺阶段筛选">
           {P.stages.map(([stage, label, key]) => (
             <Button
               key={key}
-              className={'subtab' + (activeStage === stage ? ' on' : '')}
+              className="subtab"
               aria-pressed={activeStage === stage}
               disabled={blocked}
               onClick={() => filter({ stage: stage === '' ? undefined : stage })}
             >
-              {label} <span className="cnt">{counts ? counts[key] : '…'}</span>
+              {label} {counts ? counts[key] : '…'}
             </Button>
           ))}
         </div>

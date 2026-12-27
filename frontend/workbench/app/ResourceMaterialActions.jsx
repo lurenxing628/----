@@ -90,7 +90,7 @@ function ExportOptions({ selection, setSelection, refs, disabled, kind, scopeLab
         ],
         ['selected', '已选' + scopeLabel, refs.length + ' 条，含非当前页和当前筛选外的勾选记录'],
       ].map(([key, title, detail]) => (
-        <label key={key} className={'iorow' + (selection === key ? ' on' : '')}>
+        <label key={key} className="iorow">
           <input
             type="radio"
             name={kind + '-export-scope'}

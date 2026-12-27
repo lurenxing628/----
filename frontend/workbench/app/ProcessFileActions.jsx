@@ -288,7 +288,7 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
                         ['explicit', '已选零件（含其他页已选）'],
                       ]
                   ).map(([value, title]) => (
-                    <label key={value} className={'iorow' + (selection === value ? ' on' : '')}>
+                    <label key={value} className="iorow">
                       <input
                         type="radio"
                         name="process-export-selection"

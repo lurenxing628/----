@@ -1,6 +1,7 @@
-import GanttGraph from './GanttGraph.js';
+import { SegmentedButtons } from './shared/ui/SegmentedButtons.jsx';
+import GanttGraph, { isMuted } from './GanttGraph.js';
 import GanttGraphLayer from './GanttGraphLayer.jsx';
-import V from './GanttPresentation.js';
+import V, { useBarFocus } from './GanttPresentation.js';
 import GanttPresentationUI from './GanttPresentationUI.jsx';
 import GanttViewport from './GanttViewport.js';
 import { DenseRow, Overview } from './PlanGanttCanvas.jsx';
@@ -19,41 +20,6 @@ import T from './WorkbenchTerms.js';
 const ZOOM_MAX = 1024;
 // 一行可见条超过这个数时改在画布上绘制（PlanGanttCanvas.DenseRow），否则逐条绘 DOM 按钮（Bar）。
 const DENSE_ROW = 70;
-function Segment({ value, options, onChange, label, disabled = false }) {
-  return (
-    <div
-      className="plan-segment"
-      role="group"
-      aria-label={label}
-      onKeyDown={(event) => {
-        if (disabled || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
-        event.preventDefault();
-        const index = options.findIndex(([id]) => id === value);
-        const next =
-          event.key === 'Home'
-            ? 0
-            : event.key === 'End'
-              ? options.length - 1
-              : (index + (event.key === 'ArrowLeft' ? -1 : 1) + options.length) % options.length;
-        onChange(options[next][0]);
-        event.currentTarget.querySelectorAll('button')[next].focus();
-      }}
-    >
-      {options.map(([id, text]) => (
-        <Button
-          key={id}
-          className="plan-segment-button"
-          disabled={disabled}
-          aria-pressed={value === id}
-          tabIndex={value === id ? 0 : -1}
-          onClick={() => onChange(id)}
-        >
-          {text}
-        </Button>
-      ))}
-    </div>
-  );
-}
 function GroupLabel({ row, setCollapsed }) {
   if (!row.collapsedGroup && !row.collapsibleGroup) return row.label;
   const expanded = !row.collapsedGroup;
@@ -160,20 +126,7 @@ function PrintTasks({ items }) {
 // 一条甘特条或零工时点。条按钮不接指针（样式 .plan-track > .plan-bar 的 pointer-events: none），悬停与点击由轨道按绘制几何统一命中；
 // 按钮保留读屏、聚焦与键盘激活（onClick），ArrowLeft / ArrowRight / Home / End 交给行内逐条切换（onStep）。零工时点照常自己接指针。
 // 条身的 top / height 取 GanttPresentation.barBody（现行安排 current、原安排叠层 planBaseline），与画布绘条和指针命中同一份。
-function Bar({
-  item,
-  model,
-  width,
-  selectedRef,
-  selectedBefore,
-  selectedSegment,
-  active,
-  deliveryRisks,
-  onSelect,
-  onHover,
-  onFocus,
-  onStep,
-}) {
+function Bar({ item, model, width, picked, active, deliveryRisks, onSelect, onHover, onFocus, onStep }) {
   const task = item.task,
     scale = width / (model.end - model.start),
     key = SegmentLaneModel.barKey(task.task_ref, item.segIndex, item.baseline);
@@ -196,12 +149,9 @@ function Bar({
     model.mode,
     size,
   );
-  const chosen =
-    selectedRef === task.task_ref &&
-    !!item.baseline === !!selectedBefore &&
-    SegmentLaneModel.barPicked(selectedSegment, item);
-  const critical = !item.baseline && active.critical.has(task.task_ref),
-    related = !item.baseline && active.related.has(task.task_ref);
+  const chosen = picked(item);
+  const muted = !item.baseline && isMuted(active, task.task_ref, chosen);
+  const critical = !item.baseline && active.critical.has(task.task_ref);
   const title = (item.baseline ? '原安排\n' : '') + M.taskTitle(task, item.segIndex, conflict, critical);
   if (PointContract.isPoint(task))
     return (
@@ -209,14 +159,12 @@ function Bar({
         task={task}
         data-plan-task={task.task_ref}
         data-before={item.baseline || undefined}
-        data-gantt-critical={critical || undefined}
-        data-gantt-related={related || undefined}
-        data-gantt-muted={(!item.baseline && active.target && !related && !critical) || undefined}
+        data-gantt-muted={muted || undefined}
         title={title}
         x={geom.rawX}
         top={item.baseline ? 1 : 15}
         data-plan-bar={key}
-        onFocus={() => onFocus(key)}
+        onFocus={(event) => onFocus(key, event.currentTarget.matches(':focus-visible'))}
         onKeyDown={(event) => onStep(event, item)}
         selected={chosen}
         tone={item.baseline ? 'before' : M.tone(deliveryRow)}
@@ -230,16 +178,14 @@ function Bar({
       data-plan-task={task.task_ref}
       data-before={item.baseline || undefined}
       data-plan-bar={key}
-      data-gantt-critical={critical || undefined}
-      data-gantt-related={related || undefined}
-      data-gantt-muted={(!item.baseline && active.target && !related && !critical) || undefined}
+      data-gantt-muted={muted || undefined}
       className={'plan-bar ' + (item.baseline ? 'before' : M.tone(deliveryRow)) + (conflict ? ' conflict' : '')}
       aria-label={title}
       aria-pressed={chosen}
       title={title}
       style={{ left: geom.x, width: geom.width, top: body.y, height: body.height }}
       onClick={() => onSelect(task, item.baseline, item.segIndex)}
-      onFocus={() => onFocus(key)}
+      onFocus={(event) => onFocus(key, event.currentTarget.matches(':focus-visible'))}
       onKeyDown={(event) => onStep(event, item)}
     >
       <span
@@ -259,7 +205,20 @@ function Bar({
     </button>
   );
 }
-function PrintLane({ row, layout, model, ticks, active, deliveryRisks, geometry, bandPaths, width, meta, summary }) {
+function PrintLane({
+  row,
+  layout,
+  model,
+  ticks,
+  active,
+  picked,
+  deliveryRisks,
+  geometry,
+  bandPaths,
+  width,
+  meta,
+  summary,
+}) {
   const renderGrid = (height) =>
     ticks.map((tick) => (
       <line key={tick.at} className="plan-print-gridline" x1={tick.x} y1={0} x2={tick.x} y2={height} />
@@ -338,9 +297,8 @@ function PrintLane({ row, layout, model, ticks, active, deliveryRisks, geometry,
                   baseline = mark.item.baseline;
                 const deliveryRow = baseline ? null : deliveryRisks.get(task.batch_id);
                 const tone = baseline ? 'before' : M.tone(deliveryRow);
-                const critical = !baseline && active.critical.has(task.task_ref),
-                  related = !baseline && active.related.has(task.task_ref);
-                const muted = !baseline && !!active.target && !related && !critical;
+                const chosen = picked(mark.item);
+                const muted = !baseline && isMuted(active, task.task_ref, chosen);
                 const key = SegmentLaneModel.barKey(task.task_ref, mark.item.segIndex, baseline);
                 if (mark.point) {
                   const pts =
@@ -366,8 +324,7 @@ function PrintLane({ row, layout, model, ticks, active, deliveryRisks, geometry,
                       data-before={baseline || undefined}
                       data-point-ref={task.task_ref}
                       data-point-at={task.start}
-                      data-gantt-critical={critical || undefined}
-                      data-gantt-related={related || undefined}
+                      data-selected={chosen || undefined}
                       data-gantt-muted={muted || undefined}
                     >
                       <polygon className={'plan-print-point ' + tone} points={pts} />
@@ -381,8 +338,7 @@ function PrintLane({ row, layout, model, ticks, active, deliveryRisks, geometry,
                     key={key}
                     data-plan-task={task.task_ref}
                     data-before={baseline || undefined}
-                    data-gantt-critical={critical || undefined}
-                    data-gantt-related={related || undefined}
+                    data-selected={chosen || undefined}
                     data-gantt-muted={muted || undefined}
                   >
                     <rect
@@ -393,9 +349,6 @@ function PrintLane({ row, layout, model, ticks, active, deliveryRisks, geometry,
                       height={mark.h}
                       rx={Math.min(3, mark.w / 2, mark.h / 2)}
                     />
-                    {critical && (
-                      <rect className="plan-print-critical-bar" x={mark.x} y={mark.y} width={mark.w} height={3} />
-                    )}
                     {mark.inline && (
                       <text
                         className={'plan-print-inline-label ' + tone}
@@ -540,7 +493,6 @@ function PlanGantt({
     pending = React.useRef(null),
     frame = React.useRef(null),
     overviewCache = React.useRef(null),
-    focusTarget = React.useRef(null),
     pointerAt = React.useRef(null);
   const printState = React.useRef(false),
     printPosition = React.useRef(null),
@@ -575,6 +527,14 @@ function PlanGantt({
     selectedRef = selected && selected.task.task_ref;
   // 选中是一道安排（selected.segIndex 为 null）或它的一段实占段；定位、高亮与“定位选中任务”都按这条的身份（SegmentLaneModel.barKey）。
   const selectedKey = selected && SegmentLaneModel.barKey(selectedRef, selected.segIndex, selected.before);
+  const picked = React.useCallback(
+    (item) =>
+      !!selected &&
+      item.task.task_ref === selectedRef &&
+      !!item.baseline === !!selected.before &&
+      SegmentLaneModel.barPicked(selected.segIndex, item),
+    [selectedRef, selected],
+  );
   const renderLeft = printing ? 0 : position.left,
     renderViewport = printing ? width : viewport;
   // 当前安排泳道用到的名称都在工作区资源目录里；读到原安排对照只给 facts.labels 补对照专有的名称、不改已有条目（prepareBaseline），
@@ -656,12 +616,13 @@ function PlanGantt({
     return { ...model, rows, height: top };
   }, [printing, model, width, printNumbers, labelWidth]);
   const hovered = hover && hover.items.length === 1 ? hover.items[0] : null;
+  const focused = cursor?.focused ? model.barLocations.get(cursor.barKey)?.item : null;
+  const pointed = hovered || focused;
   const targetRef =
-    hovered && !hovered.baseline ? hovered.task.task_ref : selected && !selected.before ? selectedRef : null;
+    pointed && !pointed.baseline ? pointed.task.task_ref : selected && !selected.before ? selectedRef : null;
   const active = React.useMemo(
-    () =>
-      GanttGraph.selection(graph, { enabled: chainEnabled && data.gantt_graph.nodes_complete !== false, targetRef }),
-    [graph, chainEnabled, data.gantt_graph.nodes_complete, targetRef],
+    () => GanttGraph.selection(graph, { enabled: chainEnabled, targetRef }),
+    [graph, chainEnabled, targetRef],
   );
   const graphLocations = React.useMemo(() => GanttGraph.locations(effectiveModel), [effectiveModel]);
   const locationIndex = React.useMemo(() => GanttGraph.locationIndex(graphLocations), [graphLocations]);
@@ -918,23 +879,17 @@ function PlanGantt({
       req.relaxing = false;
     }
   }, [model, width, viewport, printing]);
-  // 方向键移动键盘游标后焦点同步到真实 DOM 条按钮或密集行画布（不自动改变选中或展开抽屉）；
-  // 目标行或目标条在视口外时先滚入视口，重新渲染出 DOM 后立即 .focus()。
-  React.useLayoutEffect(() => {
-    const target = focusTarget.current;
-    if (!target || !board.current) return;
-    const shown = visible.find((entry) => entry.row.key === target.row);
-    if (!shown) return;
-    const node = board.current.querySelector(
-      shown.items.length > DENSE_ROW
-        ? V.attrSelector('data-plan-dense-row', target.row)
-        : V.attrSelector('data-plan-bar', target.bar),
-    );
-    if (node) {
-      focusTarget.current = null;
-      node.focus({ preventScroll: true });
-    }
-  }, [cursor, visible, position]);
+  const { focusBar, moveBar, blurBar } = useBarFocus(
+    board,
+    visible,
+    cursor,
+    setCursor,
+    setHover,
+    ({ items }, target) =>
+      items.length > DENSE_ROW
+        ? V.attrSelector('data-plan-dense-row', target.rowKey)
+        : V.attrSelector('data-plan-bar', target.barKey),
+  );
   // 入口焦点（selected.restored：F5、前进后退、页内返回或切换子签带回的所选工序）的画板视口归壳层恢复：等恢复完成，
   // 条目记下了画板位置（boardScrollSaved）时完全保持壳层位置；没记下时这一条已在视口里也不动，只在看不到时才滚到它。
   // 跨页定位同样等恢复完成后再定位。
@@ -1001,8 +956,7 @@ function PlanGantt({
   }
   function moveFocusTo(row, item) {
     const bar = SegmentLaneModel.barKey(item.task.task_ref, item.segIndex, item.baseline);
-    focusTarget.current = { bar, row: row.key };
-    setCursor({ rowKey: row.key, barKey: bar });
+    moveBar(row.key, bar);
     const el = board.current;
     if (el) {
       if (rowHidden(el, row)) {
@@ -1032,7 +986,6 @@ function PlanGantt({
     });
     if (!target) return;
     event.preventDefault();
-    setHover(null);
     moveFocusTo(target.row, target.item);
   }
   // 一行上指针下的条：x 是时间轴像素，y 是行内纵坐标。正时长条按绘制几何取盖住它的全部条（GanttPresentation.paintedBarsAt），
@@ -1167,7 +1120,12 @@ function PlanGantt({
       }
     >
       <div className="plan-toolbar">
-        <Segment value={mode} options={Object.entries(M.kindLabels)} onChange={onModeChange} label="甘特分组" />
+        <SegmentedButtons
+          value={mode}
+          options={Object.entries(M.kindLabels)}
+          onChange={onModeChange}
+          label="甘特分组"
+        />
         {showBaseline && (
           <label className="plan-check" title="显示保存的原安排">
             <input
@@ -1272,16 +1230,10 @@ function PlanGantt({
         )}
       <GanttGraphLayer.Controls
         graph={data.gantt_graph}
-        enabled={chainEnabled}
         onChange={setChainEnabled}
         active={active}
         geometry={geometry}
-        loading={graphSlice.loading}
-        error={graphSlice.error}
-        onClear={() => {
-          setHover(null);
-          onSelect(null);
-        }}
+        onClear={selected ? () => onSelect(null) : undefined}
       />
       <div className="plan-board-frame">
         {!printing && width > viewport && (
@@ -1373,6 +1325,7 @@ function PlanGantt({
                     key={row.key}
                     row={row}
                     layout={row.printLayout}
+                    picked={picked}
                     model={effectiveModel}
                     ticks={ticks}
                     active={active}
@@ -1453,6 +1406,8 @@ function PlanGantt({
                   </div>
                   <div
                     className="plan-track"
+                    onBlur={blurBar}
+                    onMouseDown={blurBar}
                     style={{ width }}
                     {...(row.point || items.length > DENSE_ROW ? {} : trackPointer(row))}
                   >
@@ -1467,19 +1422,12 @@ function PlanGantt({
                         width={width}
                         viewport={renderViewport}
                         left={renderLeft}
-                        selectedRef={selectedRef}
-                        selectedBefore={selected && selected.before}
-                        selectedSegment={selected && selected.segIndex}
-                        cursorBarKey={cursor && cursor.rowKey === row.key ? cursor.barKey : null}
+                        picked={picked}
+                        cursor={cursor?.rowKey === row.key ? cursor : null}
+                        onFocus={(barKey) => focusBar(row.key, barKey)}
                         active={active}
                         deliveryRisks={facts.deliveryRisks}
-                        onSelect={(task, beforeTask, segIndex) => {
-                          setCursor({
-                            rowKey: row.key,
-                            barKey: SegmentLaneModel.barKey(task.task_ref, segIndex, beforeTask),
-                          });
-                          select(task, beforeTask, segIndex);
-                        }}
+                        onSelect={select}
                         onStep={(event, index) => stepKey(event, row, index)}
                         onPointer={(event, x, y, click) => pointer(event, row, x, y, click)}
                       />
@@ -1490,20 +1438,12 @@ function PlanGantt({
                           item={item}
                           model={effectiveModel}
                           width={width}
-                          selectedRef={selectedRef}
-                          selectedBefore={selected && selected.before}
-                          selectedSegment={selected && selected.segIndex}
+                          picked={picked}
                           active={active}
                           deliveryRisks={facts.deliveryRisks}
-                          onSelect={(task, beforeTask, segIndex) => {
-                            setCursor({
-                              rowKey: row.key,
-                              barKey: SegmentLaneModel.barKey(task.task_ref, segIndex, beforeTask),
-                            });
-                            select(task, beforeTask, segIndex);
-                          }}
+                          onSelect={select}
                           onHover={hoverPoint}
-                          onFocus={(barKey) => setCursor({ rowKey: row.key, barKey })}
+                          onFocus={(barKey, focused) => focusBar(row.key, barKey, focused)}
                           onStep={(event, target) => stepKey(event, row, row.items.indexOf(target))}
                         />
                       ))
@@ -1657,6 +1597,5 @@ function PlanGantt({
   );
 }
 const PlanGanttSource = Source;
-const PlanSegmentUI = Segment;
-export { GroupLabel, PlanGantt, PlanGanttSource, PlanSegmentUI };
+export { GroupLabel, PlanGantt, PlanGanttSource };
 export default PlanGantt;

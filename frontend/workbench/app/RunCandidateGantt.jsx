@@ -1,10 +1,11 @@
+import { SegmentedButtons } from './shared/ui/SegmentedButtons.jsx';
 import ArrangementExecutor from './ArrangementExecutor.js';
-import GanttGraph from './GanttGraph.js';
+import GanttGraph, { isMuted } from './GanttGraph.js';
 import GanttGraphLayer from './GanttGraphLayer.jsx';
-import GanttPresentation from './GanttPresentation.js';
+import GanttPresentation, { useBarFocus } from './GanttPresentation.js';
 import GanttPresentationUI from './GanttPresentationUI.jsx';
 import GanttViewport from './GanttViewport.js';
-import { GroupLabel, PlanSegmentUI } from './PlanGantt.jsx';
+import { GroupLabel } from './PlanGantt.jsx';
 import PointContract from './PointContract.js';
 import PointGantt from './PointGantt.jsx';
 import PointGanttModel from './PointGanttModel.js';
@@ -51,20 +52,16 @@ function PointLane({
       {items.map((item) => {
         const barKey = SegmentLaneModel.barKey(item.task.row_ref, null, false);
         const title = chartTitle(active, item.task, null);
+        const chosen = M.picks(pick, item, false);
         return (
           <PointGantt.Marker
             key={item.task.row_ref}
             task={item.task}
             title={title}
             data-candidate-point-bar={barKey}
-            onFocus={() => onFocusBar(row.key, barKey)}
+            onFocus={(event) => onFocusBar(row.key, barKey, event.currentTarget.matches(':focus-visible'))}
             onKeyDown={(event) => onStep(event, row, row.items.indexOf(item))}
-            data-gantt-critical={active.critical.has(item.task.row_ref) || undefined}
-            data-gantt-related={active.related.has(item.task.row_ref) || undefined}
-            data-gantt-muted={
-              (!!active.target && !active.related.has(item.task.row_ref) && !active.critical.has(item.task.row_ref)) ||
-              undefined
-            }
+            data-gantt-muted={isMuted(active, item.task.row_ref, chosen) || undefined}
             x={
               printing
                 ? ((item.start - model.start) / (model.end - model.start)) * 100 + '%'
@@ -72,16 +69,9 @@ function PointLane({
             }
             top={15}
             tone={risks.get(item.task.batch_ref) === 'overdue' ? 'critical' : ''}
-            selected={M.picks(pick, item, false)}
+            selected={chosen}
             aria-disabled={busy || undefined}
-            onSelect={
-              busy
-                ? undefined
-                : () => {
-                    onFocusBar(row.key, barKey);
-                    onSelect(item.task, null, true);
-                  }
-            }
+            onSelect={busy ? undefined : () => onSelect(item.task, null, true)}
             onHover={(event) =>
               onHover(event ? { taskRef: item.task.row_ref, text: title, x: event.clientX, y: event.clientY } : null)
             }
@@ -106,7 +96,7 @@ function Lane({
   viewport,
   printing,
   pick,
-  cursorBarKey = null,
+  cursor,
   active,
   busy,
   onSelect,
@@ -120,7 +110,8 @@ function Lane({
   const ref = React.useRef(null),
     scale = width / (model.end - model.start),
     baseline = !!row.baseline;
-  const [focused, setFocused] = React.useState(false);
+  const cursorBarKey = cursor?.barKey,
+    focused = cursor?.focused;
   const P = GanttPresentation,
     body = baseline ? P.barBody.candidateBaseline : P.barBody.current;
   const itemKey = (item) =>
@@ -163,8 +154,6 @@ function Lane({
         const external = ArrangementExecutor.isExternal(item.task.source),
           risk = risks.get(item.task.batch_ref);
         const colorsForTask = colors[risk === 'overdue' ? 'critical' : 'primary'];
-        const related = active.related.has(item.task.row_ref),
-          critical = active.critical.has(item.task.row_ref);
         const source = item.seg || item.task;
         const lines = P.taskLines(
           {
@@ -187,8 +176,8 @@ function Lane({
           width: geom.width,
           height: body.height,
           fill: colorsForTask.fill,
-          edge: chosen ? colors.selected : related || critical ? colors.gold : colorsForTask.edge,
-          lineWidth: chosen || critical ? 2 : related ? 1.5 : 1,
+          edge: chosen ? colors.selected : colorsForTask.edge,
+          lineWidth: chosen ? 2 : 1,
           dashed: external,
           texture: external ? 'external' : null,
           textureColor: colors.plan.edge,
@@ -196,9 +185,7 @@ function Lane({
           font: colors.font,
           lines,
           viewport: w,
-          critical,
-          criticalColor: colors.gold,
-          muted: !!active.target && !related && !critical,
+          muted: isMuted(active, item.task.row_ref, chosen),
           onTime: risk === 'on_time',
           retained: WorkbenchTerms.is_retained(item.task),
           statusColor: colors.success.edge,
@@ -226,10 +213,10 @@ function Lane({
     const item = PointGanttModel.hit(items, event.clientX - box.left, event.clientY - box.top, model, width, left, 15);
     return item ? [item] : [];
   }
-  const choose = (item, openDetails = true) => {
-    onFocusBar(row.key, itemKey(item));
-    if (baseline) onBaselineSelect(item, openDetails);
-    else onSelect(item.task, item.segIndex, openDetails);
+  const choose = (item, keyboard = false) => {
+    onFocusBar(row.key, itemKey(item), keyboard);
+    if (baseline) onBaselineSelect(item);
+    else onSelect(item.task, item.segIndex);
   };
   const describe = (item, segIndex = item.segIndex) =>
     baseline ? B.title(item, segIndex) : chartTitle(active, item.task, segIndex);
@@ -280,9 +267,11 @@ function Lane({
         (cursorItem ? '\n' + describe(cursorItem, describedSeg) : '')
       }
       style={{ position: 'absolute', left, width: viewport, height: row.height }}
-      onMouseDown={() => setFocused(false)}
-      onFocus={(e) => setFocused(e.currentTarget.matches(':focus-visible'))}
-      onBlur={() => setFocused(false)}
+      onFocus={(event) => {
+        if (!event.currentTarget.matches(':focus-visible')) return;
+        const item = cursorItem || items[0] || row.items[0];
+        if (item) onFocusBar(row.key, itemKey(item), true);
+      }}
       onMouseMove={(event) => {
         const found = hits(event);
         onHover(
@@ -307,14 +296,14 @@ function Lane({
       onClick={(event) => {
         if (busy) return;
         const found = hits(event);
-        if (found.length === 1) choose(found[0], true);
+        if (found.length === 1) choose(found[0]);
         else if (found.length > 1)
           onOverlap({
             x: event.clientX,
             y: event.clientY,
             options: found.map(option),
             trigger: event.currentTarget,
-            choose: (item) => choose(item, true),
+            choose,
           });
       }}
       onKeyDown={(event) => {
@@ -324,7 +313,6 @@ function Lane({
           if (!busy && item) choose(item, true);
           return;
         }
-        setFocused(true);
         onStep(event, row, stepFrom);
       }}
     />
@@ -570,7 +558,6 @@ function RunCandidateGantt({
   const [viewportHeight, setViewportHeight] = React.useState(310);
   const [localLocate, setLocalLocate] = React.useState(null);
   const search = React.useRef(null),
-    focusTarget = React.useRef(null),
     pendingCenter = React.useRef(null),
     localLocateSeqRef = React.useRef(0),
     viewportMeta = React.useRef(null),
@@ -651,7 +638,9 @@ function RunCandidateGantt({
   const canLocate = chosen
     ? Boolean(target) || model.collapsedBarGroups.has(targetBarKey)
     : Boolean(pick && M.hasWindowBar(facts, selected, selectedSegment, mode));
-  const targetRef = (hover && hover.taskRef) || (selected && selected.row_ref) || null;
+  const focused =
+    cursor?.focused && !cursor.barKey.startsWith('baseline:') ? model.barLocations.get(cursor.barKey)?.item : null;
+  const targetRef = hover?.taskRef || focused?.task.row_ref || selected?.row_ref || null;
   const active = React.useMemo(
     () => GanttGraph.selection(graph, { enabled: chainEnabled, targetRef }),
     [graph, chainEnabled, targetRef],
@@ -676,8 +665,7 @@ function RunCandidateGantt({
       item.segIndex,
       !!row.baseline,
     );
-    focusTarget.current = { rowKey: row.key, barKey };
-    setCursor({ rowKey: row.key, barKey });
+    moveBar(row.key, barKey);
     const node = owner.current;
     if (!node || printing) return;
     const span = model.end - model.start;
@@ -717,7 +705,6 @@ function RunCandidateGantt({
     });
     if (!target) return;
     event.preventDefault();
-    setHover(null);
     moveFocusTo(target.row, target.item);
   }
   const prevSelectedRef = React.useRef(selected);
@@ -1068,25 +1055,15 @@ function RunCandidateGantt({
       GanttPresentation.axis({ start: model.start, end: model.end, width, left: renderLeft, viewport: renderViewport }),
     [model.start, model.end, width, renderLeft, renderViewport],
   );
-  // 键盘移动焦点后同步到真实 DOM 标记或目标泳道画布。
-  React.useLayoutEffect(() => {
-    const target = focusTarget.current;
-    if (!target || !owner.current) return;
-    const shown = visible.find((entry) => entry.row.key === target.rowKey);
-    if (!shown) return;
-    const selector = shown.row.point
+  const { focusBar, moveBar, blurBar } = useBarFocus(owner, visible, cursor, setCursor, setHover, ({ row }, target) =>
+    row.point
       ? GanttPresentation.attrSelector('data-candidate-point-bar', target.barKey)
-      : GanttPresentation.attrSelector('data-candidate-lane-key', target.rowKey);
-    const node = owner.current.querySelector(selector);
-    if (node) {
-      focusTarget.current = null;
-      node.focus({ preventScroll: true });
-    }
-  }, [cursor, visible, scroll]);
+      : GanttPresentation.attrSelector('data-candidate-lane-key', target.rowKey),
+  );
   return (
     <section ref={host} className="rc-gantt" aria-label={subject + '甘特图'} onKeyDown={zoomKeys}>
       <div className="rc-gantt-toolbar">
-        <PlanSegmentUI
+        <SegmentedButtons
           value={mode}
           options={Object.entries(M.kindLabels)}
           onChange={setMode}
@@ -1158,14 +1135,10 @@ function RunCandidateGantt({
       />
       <GanttGraphLayer.Controls
         graph={data.gantt_graph}
-        enabled={chainEnabled}
         onChange={setChainEnabled}
         active={active}
         geometry={geometry}
-        onClear={() => {
-          setHover(null);
-          onSelect(null, null);
-        }}
+        onClear={chosen ? () => selectBaseline(null) : selected ? () => selectCandidate(null, null) : undefined}
       />
       <div className="rc-axis-row">
         <div className="rc-axis-corner">
@@ -1238,7 +1211,12 @@ function RunCandidateGantt({
                     </small>
                   )}
                 </div>
-                <div className="rc-bar-space" style={{ width, height: row.height, overflow: 'hidden' }}>
+                <div
+                  className="rc-bar-space"
+                  onBlur={blurBar}
+                  onMouseDown={blurBar}
+                  style={{ width, height: row.height, overflow: 'hidden' }}
+                >
                   {React.createElement(row.point ? PointLane : Lane, {
                     row,
                     items,
@@ -1250,14 +1228,14 @@ function RunCandidateGantt({
                     viewport: renderViewport,
                     printing,
                     pick,
-                    cursorBarKey: activeCursor && activeCursor.rowKey === row.key ? activeCursor.barKey : null,
+                    cursor: activeCursor?.rowKey === row.key ? activeCursor : null,
                     active,
                     busy,
                     reference: data.reference,
                     onSelect: selectCandidate,
                     onBaselineSelect: selectBaseline,
                     onHover: setHover,
-                    onFocusBar: (rowKey, barKey) => setCursor({ rowKey, barKey }),
+                    onFocusBar: focusBar,
                     onStep: stepRow,
                     onOverlap: (value) => {
                       setHover(null);

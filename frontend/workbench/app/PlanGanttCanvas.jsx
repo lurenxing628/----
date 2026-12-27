@@ -1,6 +1,7 @@
 import React from './shared/runtime/react.js';
 import M from './PlanGanttModel.js';
 import V from './GanttPresentation.js';
+import { isMuted } from './GanttGraph.js';
 import PointGanttModel from './PointGanttModel.js';
 import SegmentLaneModel from './SegmentLaneModel.js';
 
@@ -14,10 +15,9 @@ function DenseRow({
   width,
   viewport,
   left,
-  selectedRef,
-  selectedBefore,
-  selectedSegment,
-  cursorBarKey = null,
+  picked,
+  cursor,
+  onFocus,
   active,
   deliveryRisks,
   onSelect,
@@ -27,12 +27,9 @@ function DenseRow({
   const ref = React.useRef(null),
     scale = width / (model.end - model.start),
     body = row.before ? V.barBody.planBaseline : V.barBody.current;
-  const [focused, setFocused] = React.useState(false);
+  const cursorBarKey = cursor?.barKey,
+    focused = cursor?.focused;
   const G = PointGanttModel;
-  const picked = (item) =>
-    item.task.task_ref === selectedRef &&
-    !!row.before === !!selectedBefore &&
-    SegmentLaneModel.barPicked(selectedSegment, item);
   const cursorIndex = cursorBarKey
     ? row.items.findIndex(
         (item) => SegmentLaneModel.barKey(item.task.task_ref, item.segIndex, item.baseline) === cursorBarKey,
@@ -49,16 +46,14 @@ function DenseRow({
         const tone = row.before ? 'plan' : M.tone(deliveryRow);
         const chosen = picked(item);
         const isCursor = focused && item === cursorItem;
-        const related = !row.before && active.related.has(item.task.task_ref),
-          critical = !row.before && active.critical.has(item.task.task_ref);
-        const edge = chosen ? colors.selected : related || critical ? colors.gold : colors[tone].edge;
-        const lineWidth = chosen || critical ? 2 : related ? 1.5 : 1;
+        const muted = !row.before && isMuted(active, item.task.task_ref, chosen);
+        const edge = chosen ? colors.selected : colors[tone].edge;
         if (row.point) {
           const x = (item.start - model.start) * scale - left,
             cy = row.before ? 13 : 27;
           ctx.save();
-          if (active.target && !row.before && !related && !critical) ctx.globalAlpha = 0.66;
-          G.paint(ctx, x, cy, colors[tone].fill, edge, chosen, lineWidth, critical ? colors.gold : null);
+          if (muted) ctx.globalAlpha = 0.66;
+          G.paint(ctx, x, cy, colors[tone].fill, edge, chosen);
           if (isCursor) focusBox = [x - 9, cy - 9, 18, 18];
           ctx.restore();
           continue;
@@ -90,7 +85,7 @@ function DenseRow({
           height: body.height,
           fill: colors[tone].fill,
           edge,
-          lineWidth,
+          lineWidth: chosen ? 2 : 1,
           dashed: row.before,
           texture: !row.before && M.hasConflict(model, task.task_ref, item.segIndex) ? 'conflict' : null,
           textureColor: colors.overlap.edge,
@@ -98,9 +93,7 @@ function DenseRow({
           font: colors.font,
           lines,
           viewport: w,
-          critical,
-          criticalColor: colors.gold,
-          muted: !row.before && !!active.target && !related && !critical,
+          muted,
           onTime: !row.before && deliveryRow && deliveryRow.risk === 'on_time',
           statusColor: colors.success.edge,
         });
@@ -109,19 +102,7 @@ function DenseRow({
       if (focusBox) V.paintFocus(ctx, colors.text, ...focusBox);
     },
     V.palette,
-    [
-      items,
-      selectedRef,
-      selectedBefore,
-      selectedSegment,
-      cursorBarKey,
-      focused,
-      active,
-      width,
-      left,
-      viewport,
-      deliveryRisks,
-    ],
+    [items, picked, cursorBarKey, focused, active, width, left, viewport, deliveryRisks],
   );
   const at = (event, click) => {
     const box = ref.current.getBoundingClientRect();
@@ -158,9 +139,11 @@ function DenseRow({
             )
           : '')
       }
-      onMouseDown={() => setFocused(false)}
-      onFocus={(e) => setFocused(e.currentTarget.matches(':focus-visible'))}
-      onBlur={() => setFocused(false)}
+      onFocus={(event) => {
+        if (!event.currentTarget.matches(':focus-visible')) return;
+        const item = cursorItem || items[0] || row.items[0];
+        if (item) onFocus(SegmentLaneModel.barKey(item.task.task_ref, item.segIndex, item.baseline));
+      }}
       onMouseMove={(event) => at(event, false)}
       onMouseLeave={() => onPointer(null, 0, 0, false)}
       onClick={(event) => at(event, true)}
@@ -171,7 +154,6 @@ function DenseRow({
           if (item) onSelect(item.task, row.before, item.segIndex);
           return;
         }
-        setFocused(true);
         onStep(event, stepFrom);
       }}
     />

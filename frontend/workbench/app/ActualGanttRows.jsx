@@ -1,5 +1,6 @@
 import React from './shared/runtime/react.js';
 import M from './ActualGanttModel.js';
+import { isMuted } from './GanttGraph.js';
 import PlanGanttModel from './PlanGanttModel.js';
 import { Button } from './ResourceControls.jsx';
 import ActualGanttWindow from './ActualGanttWindow.js';
@@ -50,14 +51,10 @@ function Bar({
   const box = ActualGanttWindow.markBox(mark, model, width),
     { x, size } = box;
   const kind = { actual: 'act', plan: 'plan' }[mark.kind];
-  const critical = active.critical.has(row.item.task.task_ref),
-    related = active.related.has(row.item.task.task_ref);
+  const taskRef = row.item.task.task_ref;
+  const critical = active.critical.has(taskRef);
   const title = M.markTitle(mark, row.item, model.labels, critical);
-  const emphasis = {
-    'data-gantt-critical': critical || undefined,
-    'data-gantt-related': related || undefined,
-    'data-gantt-muted': (active.target && !critical && !related) || undefined,
-  };
+  const muted = isMuted(active, taskRef, selected);
   const focusKey = row.key + '::' + mark.key;
   function atPointer(event) {
     const track = event.currentTarget.closest('.fg-track').getBoundingClientRect();
@@ -121,7 +118,7 @@ function Bar({
   if (mark.kind === 'plan-point' || mark.kind === 'point')
     return (
       <PointGantt.Marker
-        {...emphasis}
+        data-gantt-muted={muted || undefined}
         task={mark.report ? { task_ref: mark.report.report_ref, start: mark.report.actual_start } : row.item.task}
         x={printing ? ((mark.start - model.start) / span) * 100 + '%' : x}
         top={mark.y}
@@ -153,7 +150,7 @@ function Bar({
     <button
       type="button"
       className={'fg-mark fg-' + kind}
-      {...emphasis}
+      data-gantt-muted={muted || undefined}
       data-actual-mark={mark.kind}
       data-actual-focus-key={focusKey}
       data-report-ref={mark.report && mark.report.report_ref}
@@ -201,7 +198,6 @@ function Rows({
   onSelect,
   onHover,
   onOverlap,
-  onChainTarget,
   onFocusMark,
   onStep,
   patch,
@@ -326,7 +322,6 @@ function Rows({
             className={'fg-virtual-row' + (view.selected === t.task_ref ? ' is-selected' : '')}
             data-task-row={t.task_ref}
             data-kind={row.kind}
-            data-gantt-critical={active.critical.has(t.task_ref) || undefined}
             style={style}
           >
             <div className="fg-frozen">
@@ -336,10 +331,10 @@ function Rows({
                 aria-label={active.critical.has(t.task_ref) ? '关键工序 · ' + M.taskLabel(t) : undefined}
                 title={row.executor === undefined ? M.taskLabel(t) : M.taskLabel(t) + '\n' + row.executor}
                 onClick={() => onSelect(item, row.reports[0])}
-                onMouseEnter={() => onChainTarget([t.task_ref])}
-                onMouseLeave={() => onChainTarget(null)}
-                onFocus={() => onChainTarget([t.task_ref])}
-                onBlur={() => onChainTarget(null)}
+                onMouseEnter={() => onHover({ item })}
+                onMouseLeave={() => onHover(null)}
+                onFocus={() => onHover({ item })}
+                onBlur={() => onHover(null)}
               >
                 {M.taskLabel(t)}
               </button>

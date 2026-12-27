@@ -138,7 +138,7 @@ function WorkbenchShell({
                   key={item.id}
                   href={href(item.id)}
                   title={item.label}
-                  className={'nav-item' + (active === item.id ? ' active' : '')}
+                  className="nav-item"
                   aria-current={active === item.id ? 'page' : undefined}
                   onClick={(event) => {
                     if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
@@ -207,7 +207,7 @@ function WorkbenchShell({
           <WorkbenchError error={navigationError} fallback={NAVIGATION_FALLBACK} />
           {showPlanTabs && (
             <div
-              className="wb-view-tabs wb-surface plan-view-tabs"
+              className="wb-view-tabs wb-tabs wb-surface plan-view-tabs"
               role="tablist"
               aria-label="计划中心视图"
               onKeyDown={(event) => {

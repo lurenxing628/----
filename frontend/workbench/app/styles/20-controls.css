@@ -108,7 +108,9 @@ body.aps-workbench
     input[type="button"],
     input[type="submit"],
     input[type="reset"]
-  ):hover:not(:disabled):not([aria-disabled="true"]) {
+  ):hover:not(:disabled):not([aria-disabled="true"]):where(
+    :not([aria-pressed="true"], [aria-selected="true"], [aria-current="step"])
+  ) {
   border-color: var(--wb-control-edge-hover);
   background: var(--ui-surface-muted);
 }
@@ -127,39 +129,11 @@ body.aps-workbench
     input[type="button"],
     input[type="submit"],
     input[type="reset"]
-  ):active:not(:disabled):not([aria-disabled="true"]) {
+  ):active:not(:disabled):not([aria-disabled="true"]):where(
+    :not([aria-pressed="true"], [aria-selected="true"], [aria-current="step"])
+  ) {
   background: var(--ui-info-bg);
   border-color: var(--ui-primary);
-}
-body.aps-workbench
-  :is(
-    button.wb-action,
-    button.btn,
-    button.mini,
-    button.cal-nav,
-    button.hdr-pill,
-    a.hdr-pill,
-    button.fg-icon-button
-  )[aria-pressed="true"]:not(.wb-primary):not(.primary),
-body.aps-workbench
-  :is(
-    button.wb-action,
-    button.btn,
-    button.mini,
-    button.cal-nav,
-    button.hdr-pill,
-    a.hdr-pill,
-    button.fg-icon-button
-  )[aria-pressed="true"]:not(.wb-primary):not(.primary):is(:hover, :active):not(:disabled) {
-  background: var(--ui-info-bg);
-  border-color: var(--ui-primary);
-  color: var(--wb-sev-notice-text);
-}
-body.aps-workbench button.btn[role="tab"][aria-selected="true"]:not(:disabled) {
-  background: var(--ui-info-bg);
-  border-color: var(--wb-tab-selected);
-  color: var(--wb-tab-selected);
-  box-shadow: inset 0 -2px var(--wb-tab-selected);
 }
 body.aps-workbench :is(button, a.hdr-pill) > svg[data-wb-icon] {
   width: 16px;
@@ -245,7 +219,8 @@ body.aps-workbench button.btn.link {
   text-underline-offset: 3px;
   text-decoration-color: var(--wb-control-edge-hover);
 }
-body.aps-workbench button.btn.link:is(:hover, :active):not(:disabled):not([aria-disabled="true"]) {
+body.aps-workbench
+  button.btn.link:is(:hover, :active):not(:disabled):not([aria-disabled="true"]):where(:not([aria-pressed="true"])) {
   background: transparent;
   border-color: transparent;
   color: var(--ui-primary-hover);
@@ -931,84 +906,47 @@ body.aps-workbench .seg > button {
   overflow-wrap: anywhere;
   box-shadow: none;
 }
-body.aps-workbench .seg > button:is(.on, [aria-pressed="true"]) {
-  color: var(--ui-info-text);
-  background: var(--ui-info-bg);
-  border-color: var(--ui-primary);
+body.aps-workbench .wb-segment {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
 }
-body.aps-workbench .seg > button:disabled {
+body.aps-workbench .wb-segment > button {
+  min-width: 52px;
+  height: var(--wb-control-height);
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: var(--wb-radius-control);
+  background: transparent;
   color: var(--ui-info-muted);
+  font: 500 var(--font-size-2) / 20px var(--font-family);
+}
+body.aps-workbench :is(.wb-segment, .seg, .segm, .field-states) > button:where(:enabled:hover),
+body.aps-workbench .wb-tier-chip:where(:enabled:hover) {
   background: var(--ui-surface-muted);
-  border-color: var(--ui-border);
-  cursor: default;
-}
-body.aps-workbench .seg.re-mode button:not(.on) {
-  color: var(--ui-info-muted);
-}
-body.aps-workbench .seg.re-mode button.on,
-body.aps-workbench .seg.re-mode button.on:hover {
-  color: var(--ui-card-bg);
-  background: var(--ui-info-text);
-  border-color: var(--ui-info-text);
-}
-body.aps-workbench .seg.re-mode button:disabled,
-body.aps-workbench .seg.re-mode button:disabled:hover {
-  color: var(--ui-info-muted);
-  background: var(--ui-surface-muted);
-  border-color: var(--ui-border);
-}
-body.aps-workbench .seg.re-mode button.on:disabled,
-body.aps-workbench .seg.re-mode button.on:disabled:hover {
-  color: var(--ui-info-text);
-  background: var(--ui-info-bg);
-  border-color: var(--ui-border);
-}
-body.aps-workbench .segm button:not(.on),
-body.aps-workbench .subtab:not(.on),
-body.aps-workbench .subtab:not(.on) .cnt {
-  color: var(--ui-info-muted);
-}
-body.aps-workbench .segm button:not(.on):hover:not(:disabled) {
   color: var(--ui-text);
 }
-body.aps-workbench .segm button.on.int {
-  background: var(--ui-info-text);
-  color: var(--ui-card-bg);
+body.aps-workbench :is(.wb-segment, .seg, .segm, .field-states) > button:disabled {
+  cursor: default;
+  opacity: 0.65;
 }
-body.aps-workbench .segm button.on.ext {
-  background: var(--ui-warning-text);
-  color: var(--ui-card-bg);
+body.aps-workbench :is(button.linkbtn.wb-column-filter, button.wb-th-filter) {
+  border: 1px solid transparent;
+  border-radius: var(--wb-radius-control);
 }
-body.aps-workbench .segm button:disabled {
-  background: var(--ui-surface-muted);
-  color: var(--ui-info-muted);
-  opacity: 1;
+body.aps-workbench :is(button.linkbtn.wb-column-filter, button.wb-th-filter) > svg {
+  width: 14px;
+  height: 14px;
 }
-body.aps-workbench .segm button.on.int:disabled {
-  background: var(--ui-info-bg);
-  color: var(--ui-info-text);
-}
-body.aps-workbench .segm button.on.ext:disabled {
-  background: var(--ui-warning-bg);
-  color: var(--ui-warning-text);
-}
-body.aps-workbench .stp.active .stp-n {
-  background: var(--ui-info-text);
-  border-color: var(--ui-info-text);
-  color: var(--ui-card-bg);
-}
-body.aps-workbench .stp.active .stp-s {
-  color: var(--ui-info-muted);
-}
-body.aps-workbench .subtab.on .cnt {
-  color: var(--ui-info-text);
-}
-body.aps-workbench .subtab.on {
-  color: var(--wb-tab-selected);
-  border-bottom-color: var(--wb-tab-selected);
-}
-body.aps-workbench .plana .subtab.on .cnt {
-  color: var(--wb-tab-selected);
+body.aps-workbench button:is(.btn, .mini, .wb-tier-chip, .wb-column-filter, .wb-th-filter)[aria-pressed="true"],
+body.aps-workbench button.btn[role="tab"][aria-selected="true"],
+body.aps-workbench :is(.wb-segment, .seg, .segm, .field-states) > button[aria-pressed="true"],
+body.aps-workbench .pf-segment input:checked + span,
+body.aps-workbench :is(.fchip, .iorow, .pf-material-choice):has(> input:checked) {
+  background: var(--ui-choice-bg);
+  border-color: var(--ui-choice-border);
+  color: var(--ui-choice-text);
+  text-decoration: none;
 }
 body.aps-workbench .wb-control-popup {
   position: fixed;
@@ -1364,9 +1302,11 @@ body.aps-workbench table.wb-table thead th {
   letter-spacing: 0;
   vertical-align: middle;
 }
+body.aps-workbench table.wb-table :is(th, td)[data-selected="true"] {
+  background: var(--ui-choice-bg);
+}
 body.aps-workbench table.wb-table thead th[data-selected="true"] {
-  background: var(--ui-info-bg);
-  color: var(--ui-info-text);
+  color: var(--ui-choice-text);
 }
 body.aps-workbench table.wb-table tbody tr {
   background: var(--wb-row-rest-bg, var(--ui-card-bg));
@@ -1389,7 +1329,7 @@ body.aps-workbench
   table.wb-table
   tbody
   tr:is([aria-selected="true"], [aria-current="true"], [data-selected="true"], .selected, .is-selected) {
-  background: var(--ui-info-bg);
+  background: var(--ui-choice-bg);
 }
 body.aps-workbench table.wb-table .aps-th-resize {
   height: 100%;
@@ -1508,7 +1448,8 @@ body.aps-workbench .wb-select-tools .wb-select-typed {
     --wb-gantt-success-fill: Canvas;
     --wb-gantt-success-edge: CanvasText;
     --wb-gantt-success-ink: CanvasText;
-    --wb-gantt-gold: CanvasText;
+    --wb-gantt-chain: CanvasText;
+    --wb-gantt-route: CanvasText;
     --wb-secondary-copy: CanvasText;
   }
   body.aps-workbench,
@@ -1713,9 +1654,6 @@ body.aps-workbench .wb-select-tools .wb-select-typed {
   body.aps-workbench .plan-workspace .plan-print-bar.conflict {
     stroke-dasharray: 4 3;
   }
-  body.aps-workbench .plan-workspace .plan-print-critical-bar {
-    fill: var(--wb-gantt-gold);
-  }
   body.aps-workbench .plan-workspace .plan-print-on-time {
     fill: var(--wb-gantt-success-edge);
   }
@@ -1733,15 +1671,9 @@ body.aps-workbench .wb-select-tools .wb-select-typed {
     stroke: var(--wb-gantt-plan-edge);
     stroke-dasharray: 2 2;
   }
-  body.aps-workbench .plan-workspace [data-gantt-critical] :is(.plan-print-bar, .plan-print-point) {
-    stroke: var(--wb-gantt-gold);
-    stroke-width: 1.5;
-  }
-  body.aps-workbench
-    .plan-workspace
-    [data-gantt-related]:not([data-gantt-critical])
-    :is(.plan-print-bar, .plan-print-point) {
-    stroke: var(--wb-gantt-gold);
+  body.aps-workbench .plan-workspace [data-selected="true"] :is(.plan-print-bar, .plan-print-point) {
+    stroke: var(--ui-choice-icon);
+    stroke-width: 2;
   }
   body.aps-workbench .plan-workspace .plan-print-inline-label {
     fill: var(--wb-gantt-primary-ink);

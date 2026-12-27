@@ -698,6 +698,48 @@
   var createPortal = rawReactDOM && typeof rawReactDOM.createPortal === "function" ? rawReactDOM.createPortal.bind(rawReactDOM) : null;
   var flushSync = rawReactDOM && typeof rawReactDOM.flushSync === "function" ? rawReactDOM.flushSync.bind(rawReactDOM) : null;
 
+  // frontend/workbench/app/shared/ui/SegmentedButtons.jsx
+  function SegmentedButtons({ value: value6, options: options2, onChange, label: label3, disabled = false }) {
+    function select(id) {
+      if (id !== value6) onChange(id);
+    }
+    function move(event) {
+      const index = options2.findIndex(([id]) => id === value6);
+      let next;
+      switch (event.key) {
+        case "Home":
+          next = 0;
+          break;
+        case "End":
+          next = options2.length - 1;
+          break;
+        case "ArrowLeft":
+          next = (index + options2.length - 1) % options2.length;
+          break;
+        case "ArrowRight":
+          next = (index + 1) % options2.length;
+          break;
+        default:
+          return;
+      }
+      event.preventDefault();
+      select(options2[next][0]);
+      event.currentTarget.children[next].focus();
+    }
+    return /* @__PURE__ */ react_default.createElement("div", { className: "wb-segment", role: "group", "aria-label": label3, onKeyDown: move }, options2.map(([id, text7]) => /* @__PURE__ */ react_default.createElement(
+      "button",
+      {
+        type: "button",
+        key: id,
+        disabled,
+        "aria-pressed": value6 === id,
+        tabIndex: value6 === id ? 0 : -1,
+        onClick: () => select(id)
+      },
+      text7
+    )));
+  }
+
   // frontend/workbench/app/WorkbenchFormat.js
   var unknown = "未知";
   var notApplicable = "不适用";
@@ -1070,7 +1112,7 @@
       (item) => Math.abs((item.start - model.start) * scale - left - x) <= hitSize / 2
     );
   }
-  function paint(ctx, x, y, fill, edge, selected, lineWidth = selected ? 2 : 1, criticalColor = null) {
+  function paint(ctx, x, y, fill, edge, selected) {
     ctx.save();
     ctx.setLineDash([]);
     ctx.beginPath();
@@ -1079,15 +1121,10 @@
     ctx.lineTo(x, y + 7);
     ctx.lineTo(x - 7, y);
     ctx.closePath();
-    if (criticalColor) {
-      ctx.strokeStyle = criticalColor;
-      ctx.lineWidth = lineWidth + 2;
-      ctx.stroke();
-    }
     ctx.fillStyle = fill;
     ctx.fill();
     ctx.strokeStyle = edge;
-    ctx.lineWidth = lineWidth;
+    ctx.lineWidth = selected ? 2 : 1;
     ctx.stroke();
     ctx.restore();
   }
@@ -2619,7 +2656,6 @@
       };
     return {
       ...colors,
-      gold: value6("--wb-gantt-gold"),
       selected: value6("--ui-choice-icon"),
       text: value6("--ui-text"),
       font: value6("--wb-gantt-font")
@@ -2936,8 +2972,6 @@
     onTime = false,
     retained = false,
     statusColor,
-    critical = false,
-    criticalColor = edge,
     muted = false
   }) {
     if (width <= 0) return;
@@ -2966,14 +3000,6 @@
     ctx.setLineDash(dashed ? [4, 3] : []);
     rounded(ctx, x + ctx.lineWidth / 2, y + ctx.lineWidth / 2, width - ctx.lineWidth, height - ctx.lineWidth);
     ctx.stroke();
-    if (critical) {
-      ctx.save();
-      rounded(ctx, x, y, width, height);
-      ctx.clip();
-      ctx.fillStyle = criticalColor;
-      ctx.fillRect(x, y, width, 3);
-      ctx.restore();
-    }
     if (lines && lines.primary) {
       const textX = Math.max(0, x) + 4, room = Math.min(viewport, x + width) - textX - 4;
       const dotReserve = width >= 28 && x + width - 8 < viewport ? 10 : 0;
@@ -3061,6 +3087,35 @@
   }
   function attrSelector(attr, value6) {
     return "[" + attr + '="' + CSS.escape(String(value6)) + '"]';
+  }
+  function useBarFocus(board, visible2, cursor2, setCursor, setHover, selector) {
+    const pending2 = react_default.useRef(null);
+    function focusBar(rowKey, barKey2, focused = true) {
+      if (focused) setHover(null);
+      setCursor({ rowKey, barKey: barKey2, focused });
+    }
+    function moveBar(rowKey, barKey2) {
+      pending2.current = { rowKey, barKey: barKey2 };
+      focusBar(rowKey, barKey2);
+    }
+    function blurBar() {
+      if (cursor2?.focused) setCursor({ ...cursor2, focused: false });
+    }
+    react_default.useLayoutEffect(() => {
+      const target5 = pending2.current;
+      if (!target5) {
+        if (!board.current?.contains(document.activeElement)) blurBar();
+        return;
+      }
+      const shown = visible2.find((entry) => entry.row.key === target5.rowKey);
+      if (!shown) return;
+      const node = board.current.querySelector(selector(shown, target5));
+      if (node) {
+        pending2.current = null;
+        node.focus({ preventScroll: true });
+      }
+    }, [cursor2, visible2]);
+    return { focusBar, moveBar, blurBar };
   }
   function timelineZoomStep(zoom, direction, max) {
     return Math.max(1, Math.min(max, direction > 0 ? zoom * 2 : zoom / 2));
@@ -5280,7 +5335,7 @@
         },
         options2.map((item) => {
           const isSelected = selectedSet.has(item.ref), blocked5 = unavailable(item), optionId = id + "-opt-" + item.ref;
-          return /* @__PURE__ */ react_default.createElement("label", { key: item.ref, htmlFor: optionId, className: "fchip wb-choice-option" + (isSelected ? " on" : "") }, /* @__PURE__ */ react_default.createElement(
+          return /* @__PURE__ */ react_default.createElement("label", { key: item.ref, htmlFor: optionId, className: "fchip wb-choice-option" }, /* @__PURE__ */ react_default.createElement(
             "input",
             {
               id: optionId,
@@ -5570,29 +5625,30 @@
       batchFacts,
       missingPredecessors,
       critical: new Set(graph.critical_task_refs),
-      global: edgeFacts(graph.critical_edges.map((edge) => ({ ...edge, kind: "critical" }))),
-      empty: edgeFacts([]),
+      global: edgeIndex(graph.critical_edges.map((edge) => ({ ...edge, kind: "critical" }))),
+      empty: /* @__PURE__ */ new Map(),
       selected: null
     };
   }
-  function edgeFacts(edges) {
+  function edgeIndex(edges) {
     const adjacency = /* @__PURE__ */ new Map();
     edges.forEach((edge, order2) => {
       if (!adjacency.has(edge.from_task_ref)) adjacency.set(edge.from_task_ref, []);
       adjacency.get(edge.from_task_ref).push({ edge, order: order2 });
     });
-    return { adjacency };
+    return adjacency;
   }
   function selection(index, { enabled = false, targetRef = null } = {}) {
-    const { graph } = index, target5 = index.nodes.get(targetRef) || null;
-    if (!target5)
+    const { graph, critical } = index, ready2 = graph.state === "available" && graph.nodes_complete !== false, target5 = ready2 ? index.nodes.get(targetRef) || null : null;
+    if (ready2 && enabled)
       return {
-        graph,
+        mode: "critical",
         target: target5,
-        critical: index.critical,
-        related: index.emptyRelated || (index.emptyRelated = /* @__PURE__ */ new Set()),
-        ...enabled ? index.global : index.empty
+        critical,
+        highlighted: critical.size ? critical : null,
+        adjacency: index.global
       };
+    if (!target5) return { mode: "idle", target: target5, critical, highlighted: null, adjacency: index.empty };
     let selected = index.selected;
     if (!selected || selected.batch !== target5.batch_id || selected.piece !== target5.piece_id) {
       const facts = index.batchFacts.get(target5.batch_id), related = /* @__PURE__ */ new Set();
@@ -5603,11 +5659,14 @@
         batch: target5.batch_id,
         piece: target5.piece_id,
         related,
-        ...edgeFacts(selectedEdges.map(({ edge }) => ({ ...edge, kind: "related" })))
+        adjacency: edgeIndex(selectedEdges.map(({ edge }) => ({ ...edge, kind: "related" })))
       };
       index.selected = selected;
     }
-    return { graph, target: target5, critical: index.critical, related: selected.related, adjacency: selected.adjacency };
+    return { mode: "related", target: target5, critical, highlighted: selected.related, adjacency: selected.adjacency };
+  }
+  function isMuted(active3, ref, chosen) {
+    return !chosen && active3.highlighted !== null && !active3.highlighted.has(ref);
   }
   function route(index, targetRef) {
     const target5 = index.nodes.get(targetRef);
@@ -5694,8 +5753,7 @@
     return { locations: points, rows: rows2 };
   }
   function paths(active3, model, width, viewport, { locationIndex: prepared, withInset = false, actualBars = false }) {
-    if (viewport.width <= 0 || viewport.height <= 0)
-      return { paths: [], criticalVisible: 0, relatedVisible: 0, focused: !!active3.target };
+    if (viewport.width <= 0 || viewport.height <= 0) return { paths: [], criticalVisible: 0, relatedVisible: 0 };
     const points = prepared.locations, visible2 = /* @__PURE__ */ new Set(), visibleBoxes = /* @__PURE__ */ new Set(), span = model.end > model.start ? model.end - model.start : 1, scale = width / span;
     const x = (value6) => (value6 - model.start) * scale;
     const leftPx = viewport.left, rightPx = viewport.left + viewport.width;
@@ -5722,7 +5780,7 @@
           if (!visible2.has(ref)) {
             visible2.add(ref);
             if (active3.critical.has(ref)) criticalVisible++;
-            if (active3.related.has(ref)) relatedVisible++;
+            if (active3.mode === "related" && active3.highlighted.has(ref)) relatedVisible++;
           }
         }
       }
@@ -5814,7 +5872,7 @@
       const bottom = Math.max(maxY, capMaxY) + 1;
       return { ...edge, d: d + cap, top, bottom };
     });
-    return { paths: drawn, criticalVisible, relatedVisible, focused: !!active3.target };
+    return { paths: drawn, criticalVisible, relatedVisible };
   }
   var GanttGraph = { create: create2, selection, route, anchorPoint, locations, locationIndex, paths };
   var GanttGraph_default = GanttGraph;
@@ -6541,20 +6599,18 @@
       unreported: summary2.pending
     };
     const step2 = PlanGanttModel_default.tickStep(model.start, model.end, width);
-    return /* @__PURE__ */ react_default.createElement("div", { className: "gb-toolbar fg-toolbar" }, /* @__PURE__ */ react_default.createElement("div", { className: "fg-toolbar-main" }, /* @__PURE__ */ react_default.createElement("div", { className: "seg", role: "group", "aria-label": "甘特视图" }, Object.entries(ActualGanttModel_default.views).map(([key3, label3]) => /* @__PURE__ */ react_default.createElement(
-      "button",
+    return /* @__PURE__ */ react_default.createElement("div", { className: "gb-toolbar fg-toolbar" }, /* @__PURE__ */ react_default.createElement("div", { className: "fg-toolbar-main" }, /* @__PURE__ */ react_default.createElement(
+      SegmentedButtons,
       {
-        type: "button",
-        key: key3,
-        className: "seg-btn" + (view2.mode === key3 ? " on" : ""),
-        "aria-pressed": view2.mode === key3,
-        onClick: () => patch({
-          mode: key3,
+        label: "甘特视图",
+        value: view2.mode,
+        options: Object.entries(ActualGanttModel_default.views),
+        onChange: (mode) => patch({
+          mode,
           collapsed: view2.collapsed.external === void 0 ? {} : { external: view2.collapsed.external }
         })
-      },
-      label3
-    ))), /* @__PURE__ */ react_default.createElement(
+      }
+    ), /* @__PURE__ */ react_default.createElement(
       Search,
       {
         className: "fg-search",
@@ -7025,13 +7081,12 @@
       0,
       cursorMarkKey ? marks.findIndex((mark) => mark.key === cursorMarkKey) : marks.findIndex((mark) => markSelected(row, mark))
     );
-    const active3 = marks[activeIndex], critical = graphActive.critical.has(row.item.task.task_ref);
+    const active3 = marks[activeIndex], taskRef = row.item.task.task_ref, critical = graphActive.critical.has(taskRef);
     GanttPresentation_default.useCanvasPaint(
       ref,
       (ctx, w, h, colors) => {
         const paintTrackWidth = printing ? w : width;
         const paintLeftOffset = printing ? 0 : left;
-        const related = graphActive.related.has(row.item.task.task_ref);
         let focusBox;
         for (const mark of visibleMarks2) {
           const chosen = markSelected(row, mark);
@@ -7039,26 +7094,17 @@
           const paintX = box.paintLeft - paintLeftOffset, paintW = box.paintWidth;
           if (!printing && (paintX > w + 12 || paintX + paintW < -12)) continue;
           ctx.save();
-          if (graphActive.target && !related && !critical) ctx.globalAlpha = 0.66;
+          if (isMuted(graphActive, taskRef, chosen)) ctx.globalAlpha = 0.66;
           const tone2 = mark.kind === "plan" || mark.kind === "plan-point" ? colors.plan : colors.primary;
           ctx.fillStyle = tone2.fill;
-          ctx.strokeStyle = chosen ? colors.selected : critical || related ? colors.gold : tone2.edge;
+          ctx.strokeStyle = chosen ? colors.selected : tone2.edge;
           ctx.setLineDash([]);
           const point = mark.kind === "point" || mark.kind === "plan-point";
           if (point) {
-            PointGanttModel_default.paint(
-              ctx,
-              box.x,
-              mark.y + 12,
-              ctx.fillStyle,
-              ctx.strokeStyle,
-              chosen,
-              chosen || critical ? 2 : related ? 1.5 : 1,
-              critical ? colors.gold : null
-            );
+            PointGanttModel_default.paint(ctx, box.x, mark.y + 12, ctx.fillStyle, ctx.strokeStyle, chosen);
           } else {
             ctx.fillRect(paintX, mark.y, paintW, mark.height);
-            ctx.lineWidth = Math.min(chosen ? 2 : related ? 1.5 : 1, paintW);
+            ctx.lineWidth = Math.min(chosen ? 2 : 1, paintW);
             ctx.setLineDash(mark.kind === "plan" ? [3, 2] : []);
             ctx.strokeRect(
               paintX + ctx.lineWidth / 2,
@@ -7066,14 +7112,6 @@
               paintW - ctx.lineWidth,
               mark.height - ctx.lineWidth
             );
-            if (critical && mark.kind === "actual") {
-              ctx.fillStyle = colors.gold;
-              ctx.fillRect(paintX, mark.y, paintW, 3);
-            }
-            if (critical && mark.kind === "plan" && chosen) {
-              ctx.fillStyle = colors.gold;
-              ctx.fillRect(paintX, mark.y - 2, paintW, 2);
-            }
             const label4 = ActualGanttModel_default.markLabel(mark, row.item, box, paintLeftOffset, w);
             if (label4) {
               ctx.font = colors.font;
@@ -7139,7 +7177,10 @@
         onFocus: (e) => {
           const visible2 = e.currentTarget.matches(":focus-visible");
           setFocused(visible2);
-          if (visible2) reveal(active3);
+          if (visible2) {
+            reveal(active3);
+            onHover({ item: row.item });
+          }
         },
         onBlur: () => {
           setFocused(false);
@@ -7177,38 +7218,20 @@
   var ActualGanttCanvas_default = ActualGanttCanvas;
 
   // frontend/workbench/app/GanttGraphLayer.jsx
-  function Controls({
-    graph,
-    enabled,
-    onChange,
-    active: active3,
-    geometry,
-    onClear,
-    disabled = false,
-    loading = false,
-    error = null
-  }) {
+  function Controls({ graph, onChange, active: active3, geometry, onClear }) {
     if (graph.state === "unavailable")
       return /* @__PURE__ */ react_default.createElement("div", { className: "wb-gantt-graph-note", role: "status" }, "工序关联暂不可用：", graph.reason);
-    const incomplete = graph.nodes_complete === false;
-    const unseen = active3.related.size - geometry.relatedVisible, criticalUnseen = active3.critical.size - geometry.criticalVisible;
-    return /* @__PURE__ */ react_default.createElement("div", { className: "wb-gantt-graph-tools" }, /* @__PURE__ */ react_default.createElement("label", { title: "关键工序始终用金色标记。开启后显示全部关键链；指向或选中工序时只显示该分件工艺。" }, /* @__PURE__ */ react_default.createElement(
-      "input",
-      {
-        type: "checkbox",
-        checked: enabled && !incomplete,
-        disabled: disabled || incomplete,
-        onChange: (event) => onChange(event.target.checked)
-      }
-    ), "显示关键链连线"), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "wb-gantt-chain-swatch" }), incomplete ? error ? "关键链与工序关联读取失败" : loading ? "关键链与工序关联加载中…" : "关键链与工序关联未加载" : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, active3.critical.size, " 道关键工序", criticalUnseen > 0 && "（画面外 " + criticalUnseen + " 道）")), /* @__PURE__ */ react_default.createElement("div", { className: "wb-gantt-route-caption", "data-gantt-route-count": active3.target ? true : void 0 }, incomplete ? error ? "工序关联读取失败，请重试加载。" : loading ? "正在加载关键链与工序关联…" : "关键链与工序关联未加载。" : active3.target ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("i", { className: "wb-gantt-route-swatch" }), active3.target.batch_id, " ·", " ", active3.target.piece_id === null ? "全部工艺分支" : "分件 " + active3.target.piece_id + " 的完整工艺", " ", active3.related.size, " 道", unseen > 0 && "（画面外 " + unseen + " 道）") : "指向工序查看前后关联，点击保留。"), /* @__PURE__ */ react_default.createElement(
+    if (graph.nodes_complete === false) return null;
+    const chain = active3.mode === "critical", related = active3.mode === "related", unseen = related ? active3.highlighted.size - geometry.relatedVisible : 0, criticalUnseen = active3.critical.size - geometry.criticalVisible;
+    return /* @__PURE__ */ react_default.createElement("div", { className: "wb-gantt-graph-tools" }, /* @__PURE__ */ react_default.createElement("label", { title: "开启后显示全部关键链，关闭后可查看单个工序的前后关联。" }, /* @__PURE__ */ react_default.createElement("input", { type: "checkbox", checked: chain, onChange: (event) => onChange(event.target.checked) }), "显示关键链连线"), /* @__PURE__ */ react_default.createElement("span", null, chain && active3.highlighted && /* @__PURE__ */ react_default.createElement("i", { className: "wb-gantt-chain-swatch" }), active3.critical.size, " 道关键工序", criticalUnseen > 0 && "（画面外 " + criticalUnseen + " 道）"), /* @__PURE__ */ react_default.createElement("div", { className: "wb-gantt-route-caption", "data-gantt-route-count": related || void 0 }, related ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("i", { className: "wb-gantt-route-swatch" }), active3.target.batch_id, " ·", " ", active3.target.piece_id === null ? "全部工艺分支" : "分件 " + active3.target.piece_id + " 的完整工艺", " ", active3.highlighted.size, " 道", unseen > 0 && "（画面外 " + unseen + " 道）") : chain ? "关闭关键链连线后可查看工序前后关联。" : "指向工序查看前后关联，点击保留。"), /* @__PURE__ */ react_default.createElement(
       ResourceControls_default.Button,
       {
         className: "btn mini",
-        style: { visibility: active3.target ? "visible" : "hidden" },
-        disabled: disabled || incomplete || !active3.target,
+        style: { visibility: onClear ? "visible" : "hidden" },
+        disabled: !onClear,
         onClick: onClear
       },
-      "清除工艺聚焦"
+      "清除选择"
     ));
   }
   function bucketPaths(paths2, bands) {
@@ -7235,8 +7258,7 @@
         preserveAspectRatio: "none",
         "aria-label": "关键链与工序前后关联",
         "data-gantt-graph-lines": true,
-        "data-gantt-graph-slice": rowTop === null ? void 0 : rowTop,
-        "data-route-active": geometry.focused || void 0
+        "data-gantt-graph-slice": rowTop === null ? void 0 : rowTop
       },
       drawn.map((edge) => /* @__PURE__ */ react_default.createElement(
         "path",
@@ -7295,13 +7317,10 @@
   }) {
     const box = ActualGanttWindow_default.markBox(mark, model, width), { x, size } = box;
     const kind2 = { actual: "act", plan: "plan" }[mark.kind];
-    const critical = active3.critical.has(row.item.task.task_ref), related = active3.related.has(row.item.task.task_ref);
+    const taskRef = row.item.task.task_ref;
+    const critical = active3.critical.has(taskRef);
     const title6 = ActualGanttModel_default.markTitle(mark, row.item, model.labels, critical);
-    const emphasis = {
-      "data-gantt-critical": critical || void 0,
-      "data-gantt-related": related || void 0,
-      "data-gantt-muted": active3.target && !critical && !related || void 0
-    };
+    const muted = isMuted(active3, taskRef, selected);
     const focusKey = row.key + "::" + mark.key;
     function atPointer(event) {
       const track = event.currentTarget.closest(".fg-track").getBoundingClientRect();
@@ -7366,7 +7385,7 @@
       return /* @__PURE__ */ react_default.createElement(
         PointGantt_default.Marker,
         {
-          ...emphasis,
+          "data-gantt-muted": muted || void 0,
           task: mark.report ? { task_ref: mark.report.report_ref, start: mark.report.actual_start } : row.item.task,
           x: printing ? (mark.start - model.start) / span * 100 + "%" : x,
           top: mark.y,
@@ -7397,7 +7416,7 @@
       {
         type: "button",
         className: "fg-mark fg-" + kind2,
-        ...emphasis,
+        "data-gantt-muted": muted || void 0,
         "data-actual-mark": mark.kind,
         "data-actual-focus-key": focusKey,
         "data-report-ref": mark.report && mark.report.report_ref,
@@ -7437,7 +7456,6 @@
     onSelect,
     onHover,
     onOverlap,
-    onChainTarget,
     onFocusMark,
     onStep,
     patch
@@ -7521,7 +7539,6 @@
           className: "fg-virtual-row" + (view2.selected === t.task_ref ? " is-selected" : ""),
           "data-task-row": t.task_ref,
           "data-kind": row.kind,
-          "data-gantt-critical": active3.critical.has(t.task_ref) || void 0,
           style
         },
         /* @__PURE__ */ react_default.createElement("div", { className: "fg-frozen" }, /* @__PURE__ */ react_default.createElement(
@@ -7532,10 +7549,10 @@
             "aria-label": active3.critical.has(t.task_ref) ? "关键工序 · " + ActualGanttModel_default.taskLabel(t) : void 0,
             title: row.executor === void 0 ? ActualGanttModel_default.taskLabel(t) : ActualGanttModel_default.taskLabel(t) + "\n" + row.executor,
             onClick: () => onSelect(item, row.reports[0]),
-            onMouseEnter: () => onChainTarget([t.task_ref]),
-            onMouseLeave: () => onChainTarget(null),
-            onFocus: () => onChainTarget([t.task_ref]),
-            onBlur: () => onChainTarget(null)
+            onMouseEnter: () => onHover({ item }),
+            onMouseLeave: () => onHover(null),
+            onFocus: () => onHover({ item }),
+            onBlur: () => onHover(null)
           },
           ActualGanttModel_default.taskLabel(t)
         ), /* @__PURE__ */ react_default.createElement(
@@ -9342,7 +9359,7 @@
     );
     const [zoom, setZoom] = react_default.useState(seed2.persisted ? seed2.persisted.zoom : 1), [position3, setPosition] = react_default.useState({ left: 0, top: 0, width: 1e3, height: 480 });
     const [hover, setHover] = react_default.useState(null), [pick2, setPick] = react_default.useState(null), [exporting, setExporting] = react_default.useState(false);
-    const [chainTarget, setChainTarget] = react_default.useState(null), [cursor2, setCursor] = react_default.useState(null);
+    const [cursor2, setCursor] = react_default.useState(null);
     const [locateNotice, setLocateNotice] = react_default.useState(""), [navigationNotice, setNavigationNotice] = react_default.useState(null);
     const [restore2, setRestore] = react_default.useState(seed2.persisted ? seed2.persisted.position : null);
     const [chainOpen, setChainOpen] = react_default.useState(false);
@@ -9699,11 +9716,19 @@
         node.focus({ preventScroll: true });
       }
     }, [cursor2, position3, model, dense, printing]);
+    function pointMark(value6) {
+      if (value6) {
+        setHover(value6);
+        return;
+      }
+      const row = board.current?.querySelector(":focus-visible")?.closest("[data-task-row]");
+      const focused = row && taskIndex.get(row.dataset.taskRow);
+      setHover(focused ? { item: focused.item } : null);
+    }
     react_default.useEffect(() => {
-      setHover(null);
-      setChainTarget(null);
+      pointMark(null);
       setPick(null);
-    }, [view2, position3.top, position3.left]);
+    }, [view2, position3.top, position3.left, taskIndex]);
     react_default.useEffect(() => {
       setCursor(null);
     }, [view2.mode, view2.query, view2.late, view2.feedback, view2.onlySelected, data]);
@@ -9741,7 +9766,7 @@
       if (!target5) return;
       event.preventDefault();
       event.stopPropagation();
-      setHover(null);
+      setHover({ item: target5.row.item });
       moveFocusTo(target5.row, target5.item);
     }
     function zoomTo(next) {
@@ -9945,7 +9970,7 @@
       setPick({ x, y, trigger, options: marks.map((mark) => pickOption2(row, mark)) });
     }
     const hoverTip = react_default.useMemo(() => {
-      if (!hover || !model) return "";
+      if (!hover || hover.x === void 0 || !model) return "";
       if (hover.marks)
         return GanttPresentation_default.overlapText(
           hover.marks.length,
@@ -9954,7 +9979,7 @@
       return hover.title || ActualGanttModel_default.describe(hover.item, model.labels, hover.report).join("\n");
     }, [hover, model && model.labels]);
     const graph = prepared && prepared.graph;
-    const targetRef = chainTarget && chainTarget[0] || view2.selected;
+    const targetRef = hover?.item.task.task_ref || view2.selected;
     const active3 = react_default.useMemo(
       () => graph ? GanttGraph_default.selection(graph, { enabled: view2.chain, targetRef }) : null,
       [graph, view2.chain, targetRef]
@@ -10010,13 +10035,8 @@
     );
     function clearTarget() {
       setHover(null);
-      setChainTarget(null);
       patch({ selected: null, report: null, onlySelected: false });
     }
-    const hoverMark = (value6) => {
-      setHover(value6);
-      setChainTarget(value6 && value6.item ? [value6.item.task.task_ref] : null);
-    };
     const exportOptions = () => ({
       snapshot_ref: result.meta.snapshot_ref,
       format: "csv",
@@ -10142,11 +10162,10 @@
       GanttGraphLayer_default.Controls,
       {
         graph: data.gantt_graph,
-        enabled: view2.chain,
         onChange: (chain) => edit({ chain }),
         active: active3,
         geometry,
-        onClear: clearTarget
+        onClear: selected ? clearTarget : void 0
       }
     ), locateNotice && /* @__PURE__ */ react_default.createElement("p", { className: "fg-note", role: "status" }, locateNotice), view2.selected && !model.shownRefs.has(view2.selected) && /* @__PURE__ */ react_default.createElement("div", { role: "status", className: "fg-note" }, "选中工序在当前筛选范围外，请调整筛选。"), view2.report && selected && !report && /* @__PURE__ */ react_default.createElement("div", { role: "alert", className: "fg-note" }, "原报工记录不在所选工序中。"), /* @__PURE__ */ react_default.createElement(
       "div",
@@ -10192,9 +10211,8 @@
             height: position3.height,
             dense,
             onSelect: select,
-            onHover: hoverMark,
+            onHover: pointMark,
             onOverlap: openOverlap,
-            onChainTarget: setChainTarget,
             onFocusMark: (rowKey, markKey) => setCursor({ rowKey, markKey }),
             onStep: stepMark,
             active: active3
@@ -10286,7 +10304,7 @@
           }
         ))
       ))
-    ))), hover && model && /* @__PURE__ */ react_default.createElement(
+    ))), hoverTip && /* @__PURE__ */ react_default.createElement(
       "div",
       {
         className: "fg-tip",
@@ -14240,7 +14258,6 @@
         key: format,
         type: "button",
         disabled,
-        className: value6 === format ? "on" : "",
         "aria-pressed": value6 === format,
         onClick: () => onChange(format)
       },
@@ -18925,7 +18942,7 @@
         ["filtered", "当前筛选结果（全部页）"],
         ["all", "全部零件"],
         ["explicit", "已选零件（含其他页已选）"]
-      ]).map(([value6, title6]) => /* @__PURE__ */ react_default.createElement("label", { key: value6, className: "iorow" + (selection4 === value6 ? " on" : "") }, /* @__PURE__ */ react_default.createElement(
+      ]).map(([value6, title6]) => /* @__PURE__ */ react_default.createElement("label", { key: value6, className: "iorow" }, /* @__PURE__ */ react_default.createElement(
         "input",
         {
           type: "radio",
@@ -19500,10 +19517,10 @@
             }
           )))),
           /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(FieldCell, { path: at("source"), error: shownError }, /* @__PURE__ */ react_default.createElement("span", { className: "segm", role: "group", "aria-label": "工序 " + row.sequence + " 归属" }, ["internal", "external"].map((source4) => /* @__PURE__ */ react_default.createElement(
-            Button,
+            "button",
             {
+              type: "button",
               key: source4,
-              className: current2.source === source4 ? "on " + (source4 === "internal" ? "int" : "ext") : "",
               "aria-pressed": current2.source === source4,
               disabled: editBlocked,
               onClick: () => {
@@ -20881,11 +20898,11 @@
         ["text", "整条录入"],
         ["rows", "逐行表格"]
       ].map(([value6, label3]) => /* @__PURE__ */ react_default.createElement(
-        Button,
+        "button",
         {
+          type: "button",
           key: value6,
           "aria-pressed": mode === value6,
-          className: mode === value6 ? "on" : "",
           disabled: editLocked || !!review || loadFailed || stale2 || busy,
           onClick: () => switchMode(value6)
         },
@@ -21036,12 +21053,12 @@
       const target5 = list4 && list4.querySelectorAll('[role="tab"]')[next];
       if (target5) target5.focus();
     }
-    return /* @__PURE__ */ react_default.createElement("div", { className: "stepper", role: "tablist", "aria-label": "零件工艺步骤" }, items.map(([key3, title6], index) => /* @__PURE__ */ react_default.createElement(
+    return /* @__PURE__ */ react_default.createElement("div", { className: "stepper wb-tabs", role: "tablist", "aria-label": "零件工艺步骤" }, items.map(([key3, title6], index) => /* @__PURE__ */ react_default.createElement(
       Button,
       {
         key: key3,
         id: panelId ? panelId + "-tab-" + key3 : void 0,
-        className: "stp " + (stage2 === key3 ? "active" : key3 === "ready" || entity2.workflow[key3].state === "confirmed" ? "done" : ""),
+        className: key3 === "ready" || entity2.workflow[key3].state === "confirmed" ? "stp done" : "stp",
         role: "tab",
         "aria-selected": stage2 === key3,
         "aria-controls": panelId ? panelId + (sharedPanel ? "-navigation" : "-" + key3) : void 0,
@@ -24598,7 +24615,7 @@
         "button",
         {
           type: "button",
-          className: "wb-tier-chip" + (activeTier === "all" ? " active" : ""),
+          className: "wb-tier-chip",
           "aria-pressed": activeTier === "all",
           disabled: locked,
           onClick: () => onSelectTier("all")
@@ -24613,12 +24630,13 @@
           {
             type: "button",
             key: tier,
-            className: "rd-badge rd-tier-" + tier + " wb-tier-chip" + (activeTier === tier ? " active" : ""),
+            className: "wb-tier-chip",
             "data-color-tier": tier,
             "aria-pressed": activeTier === tier,
             disabled: locked,
             onClick: () => onSelectTier(tier)
           },
+          /* @__PURE__ */ react_default.createElement("i", { className: "rd-badge rd-tier-" + tier, "aria-hidden": "true" }),
           text7
         ) : /* @__PURE__ */ react_default.createElement("span", { key: tier, className: "rd-badge rd-tier-" + tier + " wb-tier-badge", "data-color-tier": tier }, text7);
       })
@@ -25402,28 +25420,19 @@
       /* @__PURE__ */ react_default.createElement(ErrorBox, { error: rangeError || comparison.error }),
       issueBatchRef && /* @__PURE__ */ react_default.createElement("div", { className: "dy-context" }, "仅比较原问题批次", shown && shown.batches.find((row) => row.batch_ref === issueBatchRef) ? "：" + shown.batches.find((row) => row.batch_ref === issueBatchRef).batch_id : "", "。", /* @__PURE__ */ react_default.createElement(Button, { className: "mini", icon: "x", onClick: () => onSelectBatch(null) }, "清除批次筛选")),
       list4.loading && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, "正在读取这次排产已保存的候选方案列表。"),
-      options2 && /* @__PURE__ */ react_default.createElement("fieldset", { className: "dy-candidate-options" }, /* @__PURE__ */ react_default.createElement("legend", null, "候选方案"), options2.map((row) => /* @__PURE__ */ react_default.createElement(
-        "label",
+      options2 && /* @__PURE__ */ react_default.createElement("fieldset", { className: "dy-candidate-options" }, /* @__PURE__ */ react_default.createElement("legend", null, "候选方案"), options2.map((row) => /* @__PURE__ */ react_default.createElement("label", { key: row.candidate_ref, "data-candidate-choice": row.candidate_ref }, /* @__PURE__ */ react_default.createElement(
+        "input",
         {
-          key: row.candidate_ref,
-          "data-candidate-choice": row.candidate_ref,
-          "data-selected": choice.candidate_ref === row.candidate_ref
-        },
-        /* @__PURE__ */ react_default.createElement(
-          "input",
-          {
-            type: "radio",
-            name: "dashboard-candidate",
-            value: row.candidate_ref,
-            checked: choice.candidate_ref === row.candidate_ref,
-            onChange: () => {
-              unlockSidebar();
-              setChoice({ ...choice, candidate_ref: row.candidate_ref });
-            }
+          type: "radio",
+          name: "dashboard-candidate",
+          value: row.candidate_ref,
+          checked: choice.candidate_ref === row.candidate_ref,
+          onChange: () => {
+            unlockSidebar();
+            setChoice({ ...choice, candidate_ref: row.candidate_ref });
           }
-        ),
-        /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("b", null, row.label), /* @__PURE__ */ react_default.createElement("small", null, WorkbenchTerms_default.candidate_status(row.status), " · ", row.task_count, " 道工序"))
-      )), !options2.length && /* @__PURE__ */ react_default.createElement(EmptyState, { kind: "empty", title: "这次排产还没有保存候选方案。" })),
+        }
+      ), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("b", null, row.label), /* @__PURE__ */ react_default.createElement("small", null, WorkbenchTerms_default.candidate_status(row.status), " · ", row.task_count, " 道工序")))), !options2.length && /* @__PURE__ */ react_default.createElement(EmptyState, { kind: "empty", title: "这次排产还没有保存候选方案。" })),
       choice.run_ref && rangeOpen && /* @__PURE__ */ react_default.createElement("form", { id: "dashboard-comparison-range", className: "dy-compare-range", onSubmit: applyRange }, /* @__PURE__ */ react_default.createElement("label", null, "开始时间", /* @__PURE__ */ react_default.createElement(
         "input",
         {
@@ -26108,7 +26117,7 @@
         }
       ),
       /* @__PURE__ */ react_default.createElement(WorkbenchError, { error: analysisRead.error, fallback: "影响分析读取失败，请刷新后重试。" }),
-      /* @__PURE__ */ react_default.createElement("div", { className: "dy-work" }, /* @__PURE__ */ react_default.createElement(DashboardPanels_default.Rail, { data: displayData, category: q.category, onCategory: category }), /* @__PURE__ */ react_default.createElement("div", { className: "dy-main" }, /* @__PURE__ */ react_default.createElement("div", { className: "dy-section-head" }, /* @__PURE__ */ react_default.createElement("h3", null, DashboardContract_default.categories[q.category]), currentSummary && q.category !== "candidate" && /* @__PURE__ */ react_default.createElement(DashboardPanels_default.CategoryState, { summary: currentSummary })), /* @__PURE__ */ react_default.createElement("div", { className: "dy-tabs", role: "tablist", "aria-label": "问题详情视图" }, Object.entries(activeTabs).map(([key3, label3], index) => /* @__PURE__ */ react_default.createElement(
+      /* @__PURE__ */ react_default.createElement("div", { className: "dy-work" }, /* @__PURE__ */ react_default.createElement(DashboardPanels_default.Rail, { data: displayData, category: q.category, onCategory: category }), /* @__PURE__ */ react_default.createElement("div", { className: "dy-main" }, /* @__PURE__ */ react_default.createElement("div", { className: "dy-section-head" }, /* @__PURE__ */ react_default.createElement("h3", null, DashboardContract_default.categories[q.category]), currentSummary && q.category !== "candidate" && /* @__PURE__ */ react_default.createElement(DashboardPanels_default.CategoryState, { summary: currentSummary })), /* @__PURE__ */ react_default.createElement("div", { className: "dy-tabs wb-tabs", role: "tablist", "aria-label": "问题详情视图" }, Object.entries(activeTabs).map(([key3, label3], index) => /* @__PURE__ */ react_default.createElement(
         "button",
         {
           type: "button",
@@ -29120,7 +29129,7 @@
       onChange(values[next][0]);
       event.currentTarget.parentElement.children[next].focus();
     }
-    return /* @__PURE__ */ react_default.createElement("div", { className: "mo-tabs", role: "tablist", "aria-label": label3 }, values.map(([id, title6, count8], index) => /* @__PURE__ */ react_default.createElement(
+    return /* @__PURE__ */ react_default.createElement("div", { className: "mo-tabs wb-tabs", role: "tablist", "aria-label": label3 }, values.map(([id, title6, count8], index) => /* @__PURE__ */ react_default.createElement(
       "button",
       {
         key: id,
@@ -30330,7 +30339,7 @@
       refocus.current = true;
       onChange(key3);
     };
-    return /* @__PURE__ */ react_default.createElement("div", { className: "rw-tabs", role: "tablist", "aria-label": "报表专题" }, items.map(({ key: key3, label: label3 }, index) => /* @__PURE__ */ react_default.createElement(
+    return /* @__PURE__ */ react_default.createElement("div", { className: "rw-tabs wb-tabs", role: "tablist", "aria-label": "报表专题" }, items.map(({ key: key3, label: label3 }, index) => /* @__PURE__ */ react_default.createElement(
       "button",
       {
         key: key3,
@@ -30834,7 +30843,7 @@
       {
         key: key3,
         "aria-pressed": kind2 === key3,
-        className: "seg-btn" + (kind2 === key3 ? " on" : ""),
+        className: "seg-btn",
         onClick: () => onChange({ kind: key3, page: 1 })
       },
       label3
@@ -30845,44 +30854,33 @@
         incomplete ? row.known_effective_processing_hours : row.effective_processing_hours
       );
       const tip = incomplete ? "已记录 " + hours7.title + "（另有 " + row.unknown_hour_events + " 条工时未填）" : "有效工时 " + hours7.title;
-      return /* @__PURE__ */ react_default.createElement(
-        "div",
+      return /* @__PURE__ */ react_default.createElement("div", { className: "er-resource-row", key: refKey, "data-resource-ref": refKey }, /* @__PURE__ */ react_default.createElement(
+        Button,
         {
-          className: "er-resource-row",
-          key: refKey,
-          "data-resource-ref": refKey,
-          "data-active": active3 ? "true" : void 0
+          className: "lnk er-resource-name",
+          "aria-pressed": active3,
+          disabled,
+          onClick: () => toggle2(row)
         },
-        /* @__PURE__ */ react_default.createElement(
-          Button,
+        row.resource_label
+      ), /* @__PURE__ */ react_default.createElement(
+        Button,
+        {
+          className: "er-resource-bar",
+          "aria-label": (active3 ? "取消按实际资源筛选 " : "按实际资源筛选 ") + row.resource_label,
+          "aria-pressed": active3,
+          disabled,
+          onClick: () => toggle2(row),
+          title: tip
+        },
+        row.known_effective_processing_hours !== null && /* @__PURE__ */ react_default.createElement(
+          "i",
           {
-            className: "lnk er-resource-name",
-            "aria-pressed": active3,
-            disabled,
-            onClick: () => toggle2(row)
-          },
-          row.resource_label
-        ),
-        /* @__PURE__ */ react_default.createElement(
-          Button,
-          {
-            className: "er-resource-bar",
-            "aria-label": (active3 ? "取消按实际资源筛选 " : "按实际资源筛选 ") + row.resource_label,
-            "aria-pressed": active3,
-            disabled,
-            onClick: () => toggle2(row),
-            title: tip
-          },
-          row.known_effective_processing_hours !== null && /* @__PURE__ */ react_default.createElement(
-            "i",
-            {
-              "aria-hidden": "true",
-              style: { width: row.known_effective_processing_hours / maximum * 100 + "%" }
-            }
-          )
-        ),
-        /* @__PURE__ */ react_default.createElement("span", { className: "er-resource-value", title: hours7.title }, incomplete ? "已记录 " + hours7.text + "（另有 " + row.unknown_hour_events + " 条工时未填）" : hours7.text)
-      );
+            "aria-hidden": "true",
+            style: { width: row.known_effective_processing_hours / maximum * 100 + "%" }
+          }
+        )
+      ), /* @__PURE__ */ react_default.createElement("span", { className: "er-resource-value", title: hours7.title }, incomplete ? "已记录 " + hours7.text + "（另有 " + row.unknown_hour_events + " 条工时未填）" : hours7.text));
     }), !rows2.length && /* @__PURE__ */ react_default.createElement(EmptyState, { title: "当前范围没有资源工时记录" })), pages > 1 && /* @__PURE__ */ react_default.createElement(
       Pager,
       {
@@ -31403,7 +31401,7 @@
         "data-ready": !!data
       },
       /* @__PURE__ */ react_default.createElement("header", { className: "rw-header" }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("h2", { className: "wb-page-title" }, title6), /* @__PURE__ */ react_default.createElement("p", { className: "wb-page-context" }, view2 ? (Number.isSafeInteger(view2.plan.version) ? "正式计划第 " + view2.plan.version + " 版" : view2.plan.display_name) + " · 当前正式计划与报工记录" : "当前正式计划", shown && /* @__PURE__ */ react_default.createElement("span", { className: "rw-asof" }, WorkbenchTerms_default.data_as_of(WorkbenchFormat_default.dateTime(shown.meta.as_of))))), /* @__PURE__ */ react_default.createElement("div", { className: "rw-actions" }, initialContext.return_to && initialContext.return_to.view === "calib" && /* @__PURE__ */ react_default.createElement(Button, { icon: "arrow-left", onClick: () => go("calib") }, "返回工时校准"), initialContext.return_to && ["reports", "review"].includes(initialContext.return_to.view) && /* @__PURE__ */ react_default.createElement(Button, { icon: "arrow-left", onClick: () => go(initialContext.return_to.view) }, "返回来源"), request.loading && view2 && /* @__PURE__ */ react_default.createElement("span", { role: "status" }, "正在读取当前范围…"), /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", "aria-label": "刷新报表", disabled: request.loading, onClick: reload }))),
-      /* @__PURE__ */ react_default.createElement("div", { className: "rw-query wb-surface" }, /* @__PURE__ */ react_default.createElement("div", { className: "wb-view-tabs", role: "tablist", "aria-label": "统计分析视图" }, [
+      /* @__PURE__ */ react_default.createElement("div", { className: "rw-query wb-surface" }, /* @__PURE__ */ react_default.createElement("div", { className: "wb-view-tabs wb-tabs", role: "tablist", "aria-label": "统计分析视图" }, [
         ["reports", "报表中心"],
         ["review", "执行复盘"]
       ].map(([target5, label3], index) => /* @__PURE__ */ react_default.createElement(
@@ -33011,7 +33009,6 @@
         key: key3,
         type: "button",
         disabled,
-        className: value6 === key3 ? "on" : "",
         "aria-pressed": value6 === key3,
         onClick: () => onChange(key3)
       },
@@ -35184,18 +35181,18 @@
     }
     const activeStage = effectiveScope.stage === void 0 ? "" : effectiveScope.stage;
     const blocked5 = !!dialog;
-    return /* @__PURE__ */ react_default.createElement("div", { className: "process-workspace", "data-process-workspace": true }, notice && /* @__PURE__ */ react_default.createElement(SavedNotice, { notice, onClose: () => setNotice(null) }), /* @__PURE__ */ react_default.createElement("div", { className: "process-list-controls" }, /* @__PURE__ */ react_default.createElement("div", { className: "subtabs", role: "group", "aria-label": "按工艺阶段筛选" }, ProcessContract_default.stages.map(([stage2, label3, key3]) => /* @__PURE__ */ react_default.createElement(
+    return /* @__PURE__ */ react_default.createElement("div", { className: "process-workspace", "data-process-workspace": true }, notice && /* @__PURE__ */ react_default.createElement(SavedNotice, { notice, onClose: () => setNotice(null) }), /* @__PURE__ */ react_default.createElement("div", { className: "process-list-controls" }, /* @__PURE__ */ react_default.createElement("div", { className: "subtabs wb-tabs", role: "group", "aria-label": "按工艺阶段筛选" }, ProcessContract_default.stages.map(([stage2, label3, key3]) => /* @__PURE__ */ react_default.createElement(
       Button,
       {
         key: key3,
-        className: "subtab" + (activeStage === stage2 ? " on" : ""),
+        className: "subtab",
         "aria-pressed": activeStage === stage2,
         disabled: blocked5,
         onClick: () => filter2({ stage: stage2 === "" ? void 0 : stage2 })
       },
       label3,
       " ",
-      /* @__PURE__ */ react_default.createElement("span", { className: "cnt" }, counts ? counts[key3] : "…")
+      counts ? counts[key3] : "…"
     ))), /* @__PURE__ */ react_default.createElement(
       "form",
       {
@@ -35361,7 +35358,6 @@
       {
         type: "button",
         key: key3,
-        className: value6 === key3 ? "on" : "",
         "aria-pressed": value6 === key3,
         disabled,
         onClick: () => onChange(key3)
@@ -36975,7 +36971,7 @@
         "忽略搜索与状态筛选，导出全部" + scopeLabel + (kind2 === "op_type" ? "，保留当前工种类别" : "")
       ],
       ["selected", "已选" + scopeLabel, refs2.length + " 条，含非当前页和当前筛选外的勾选记录"]
-    ].map(([key3, title6, detail5]) => /* @__PURE__ */ react_default.createElement("label", { key: key3, className: "iorow" + (selection4 === key3 ? " on" : "") }, /* @__PURE__ */ react_default.createElement(
+    ].map(([key3, title6, detail5]) => /* @__PURE__ */ react_default.createElement("label", { key: key3, className: "iorow" }, /* @__PURE__ */ react_default.createElement(
       "input",
       {
         type: "radio",
@@ -37502,7 +37498,7 @@
     return /* @__PURE__ */ react_default.createElement("fieldset", { style: { border: 0, margin: 0, padding: 0 }, disabled }, /* @__PURE__ */ react_default.createElement("legend", { className: "seclabel" }, "人员范围"), [
       ["all", "全部人员", "所有人员在这段时间里单独设置过的日期"],
       ["selected", "已选人员", refs2.length + " 人，含非当前页和当前筛选外的勾选记录"]
-    ].map(([key3, title6, detail5]) => /* @__PURE__ */ react_default.createElement("label", { key: key3, className: "iorow" + (value6 === key3 ? " on" : "") }, /* @__PURE__ */ react_default.createElement(
+    ].map(([key3, title6, detail5]) => /* @__PURE__ */ react_default.createElement("label", { key: key3, className: "iorow" }, /* @__PURE__ */ react_default.createElement(
       "input",
       {
         type: "radio",
@@ -38123,7 +38119,7 @@
   // frontend/workbench/app/PreflightControls.jsx
   function Segment3({ label: label3, value: value6, choices, onChange, disabled }) {
     const id = react_default.useId();
-    return /* @__PURE__ */ react_default.createElement("div", { className: "pf-segment", role: "radiogroup", "aria-label": label3 }, choices.map(([key3, text7, unavailable]) => /* @__PURE__ */ react_default.createElement("label", { key: String(key3), className: value6 === key3 ? "selected" : "" }, /* @__PURE__ */ react_default.createElement(
+    return /* @__PURE__ */ react_default.createElement("div", { className: "pf-segment", role: "radiogroup", "aria-label": label3 }, choices.map(([key3, text7, unavailable]) => /* @__PURE__ */ react_default.createElement("label", { key: String(key3) }, /* @__PURE__ */ react_default.createElement(
       "input",
       {
         type: "radio",
@@ -38136,25 +38132,17 @@
   }
   function MaterialRules({ value: value6, onChange, disabled }) {
     const id = react_default.useId(), T = WorkbenchTerms_default, unavailable = disabled || !value6.ready_check;
-    return /* @__PURE__ */ react_default.createElement("fieldset", { className: "pf-material-rules", disabled: unavailable }, /* @__PURE__ */ react_default.createElement("legend", null, "物料齐套规则"), /* @__PURE__ */ react_default.createElement("div", { className: "pf-material-choices" }, ["strict", "stage"].map((strategy) => /* @__PURE__ */ react_default.createElement(
-      "label",
+    return /* @__PURE__ */ react_default.createElement("fieldset", { className: "pf-material-rules", disabled: unavailable }, /* @__PURE__ */ react_default.createElement("legend", null, "物料齐套规则"), /* @__PURE__ */ react_default.createElement("div", { className: "pf-material-choices" }, ["strict", "stage"].map((strategy) => /* @__PURE__ */ react_default.createElement("label", { key: strategy, className: "pf-material-choice" }, /* @__PURE__ */ react_default.createElement(
+      "input",
       {
-        key: strategy,
-        className: "pf-material-choice" + (value6.material_strategy === strategy ? " selected" : "")
-      },
-      /* @__PURE__ */ react_default.createElement(
-        "input",
-        {
-          type: "radio",
-          name: id,
-          checked: value6.material_strategy === strategy,
-          disabled: unavailable,
-          "aria-describedby": id + "-" + strategy,
-          onChange: () => onChange({ material_strategy: strategy })
-        }
-      ),
-      /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("strong", null, T.material_strategies[strategy]), /* @__PURE__ */ react_default.createElement("small", { id: id + "-" + strategy }, T.material_descriptions[strategy]))
-    ))));
+        type: "radio",
+        name: id,
+        checked: value6.material_strategy === strategy,
+        disabled: unavailable,
+        "aria-describedby": id + "-" + strategy,
+        onChange: () => onChange({ material_strategy: strategy })
+      }
+    ), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("strong", null, T.material_strategies[strategy]), /* @__PURE__ */ react_default.createElement("small", { id: id + "-" + strategy }, T.material_descriptions[strategy]))))));
   }
   function HoldWindow({ value: value6, bounds: bounds2, effective, holdProblem, onChange, disabled }) {
     const errorId = react_default.useId();
@@ -39867,10 +39855,9 @@
     width,
     viewport,
     left,
-    selectedRef,
-    selectedBefore,
-    selectedSegment,
-    cursorBarKey = null,
+    picked,
+    cursor: cursor2,
+    onFocus: onFocus2,
     active: active3,
     deliveryRisks: deliveryRisks2,
     onSelect,
@@ -39878,9 +39865,8 @@
     onPointer
   }) {
     const ref = react_default.useRef(null), scale = width / (model.end - model.start), body = row.before ? GanttPresentation_default.barBody.planBaseline : GanttPresentation_default.barBody.current;
-    const [focused, setFocused] = react_default.useState(false);
+    const cursorBarKey = cursor2?.barKey, focused = cursor2?.focused;
     const G = PointGanttModel_default;
-    const picked = (item) => item.task.task_ref === selectedRef && !!row.before === !!selectedBefore && SegmentLaneModel_default.barPicked(selectedSegment, item);
     const cursorIndex = cursorBarKey ? row.items.findIndex(
       (item) => SegmentLaneModel_default.barKey(item.task.task_ref, item.segIndex, item.baseline) === cursorBarKey
     ) : row.items.findIndex(picked);
@@ -39895,14 +39881,13 @@
           const tone2 = row.before ? "plan" : PlanGanttModel_default.tone(deliveryRow);
           const chosen = picked(item);
           const isCursor = focused && item === cursorItem;
-          const related = !row.before && active3.related.has(item.task.task_ref), critical = !row.before && active3.critical.has(item.task.task_ref);
-          const edge = chosen ? colors.selected : related || critical ? colors.gold : colors[tone2].edge;
-          const lineWidth = chosen || critical ? 2 : related ? 1.5 : 1;
+          const muted = !row.before && isMuted(active3, item.task.task_ref, chosen);
+          const edge = chosen ? colors.selected : colors[tone2].edge;
           if (row.point) {
             const x = (item.start - model.start) * scale - left, cy = row.before ? 13 : 27;
             ctx.save();
-            if (active3.target && !row.before && !related && !critical) ctx.globalAlpha = 0.66;
-            G.paint(ctx, x, cy, colors[tone2].fill, edge, chosen, lineWidth, critical ? colors.gold : null);
+            if (muted) ctx.globalAlpha = 0.66;
+            G.paint(ctx, x, cy, colors[tone2].fill, edge, chosen);
             if (isCursor) focusBox = [x - 9, cy - 9, 18, 18];
             ctx.restore();
             continue;
@@ -39930,7 +39915,7 @@
             height: body.height,
             fill: colors[tone2].fill,
             edge,
-            lineWidth,
+            lineWidth: chosen ? 2 : 1,
             dashed: row.before,
             texture: !row.before && PlanGanttModel_default.hasConflict(model, task.task_ref, item.segIndex) ? "conflict" : null,
             textureColor: colors.overlap.edge,
@@ -39938,9 +39923,7 @@
             font: colors.font,
             lines,
             viewport: w,
-            critical,
-            criticalColor: colors.gold,
-            muted: !row.before && !!active3.target && !related && !critical,
+            muted,
             onTime: !row.before && deliveryRow && deliveryRow.risk === "on_time",
             statusColor: colors.success.edge
           });
@@ -39949,19 +39932,7 @@
         if (focusBox) GanttPresentation_default.paintFocus(ctx, colors.text, ...focusBox);
       },
       GanttPresentation_default.palette,
-      [
-        items,
-        selectedRef,
-        selectedBefore,
-        selectedSegment,
-        cursorBarKey,
-        focused,
-        active3,
-        width,
-        left,
-        viewport,
-        deliveryRisks2
-      ]
+      [items, picked, cursorBarKey, focused, active3, width, left, viewport, deliveryRisks2]
     );
     const at = (event, click) => {
       const box = ref.current.getBoundingClientRect();
@@ -39986,9 +39957,11 @@
           !cursorItem.baseline && PlanGanttModel_default.hasConflict(model, cursorItem.task.task_ref, cursorItem.segIndex),
           !cursorItem.baseline && active3.critical.has(cursorItem.task.task_ref)
         ) : ""),
-        onMouseDown: () => setFocused(false),
-        onFocus: (e) => setFocused(e.currentTarget.matches(":focus-visible")),
-        onBlur: () => setFocused(false),
+        onFocus: (event) => {
+          if (!event.currentTarget.matches(":focus-visible")) return;
+          const item = cursorItem || items[0] || row.items[0];
+          if (item) onFocus2(SegmentLaneModel_default.barKey(item.task.task_ref, item.segIndex, item.baseline));
+        },
         onMouseMove: (event) => at(event, false),
         onMouseLeave: () => onPointer(null, 0, 0, false),
         onClick: (event) => at(event, true),
@@ -39999,7 +39972,6 @@
             if (item) onSelect(item.task, row.before, item.segIndex);
             return;
           }
-          setFocused(true);
           onStep(event, stepFrom);
         }
       }
@@ -40091,36 +40063,6 @@
   // frontend/workbench/app/PlanGantt.jsx
   var ZOOM_MAX2 = 1024;
   var DENSE_ROW = 70;
-  function Segment5({ value: value6, options: options2, onChange, label: label3, disabled = false }) {
-    return /* @__PURE__ */ react_default.createElement(
-      "div",
-      {
-        className: "plan-segment",
-        role: "group",
-        "aria-label": label3,
-        onKeyDown: (event) => {
-          if (disabled || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-          event.preventDefault();
-          const index = options2.findIndex(([id]) => id === value6);
-          const next = event.key === "Home" ? 0 : event.key === "End" ? options2.length - 1 : (index + (event.key === "ArrowLeft" ? -1 : 1) + options2.length) % options2.length;
-          onChange(options2[next][0]);
-          event.currentTarget.querySelectorAll("button")[next].focus();
-        }
-      },
-      options2.map(([id, text7]) => /* @__PURE__ */ react_default.createElement(
-        Button,
-        {
-          key: id,
-          className: "plan-segment-button",
-          disabled,
-          "aria-pressed": value6 === id,
-          tabIndex: value6 === id ? 0 : -1,
-          onClick: () => onChange(id)
-        },
-        text7
-      ))
-    );
-  }
   function GroupLabel({ row, setCollapsed }) {
     if (!row.collapsedGroup && !row.collapsibleGroup) return row.label;
     const expanded = !row.collapsedGroup;
@@ -40160,20 +40102,7 @@
       );
     })))));
   }
-  function Bar2({
-    item,
-    model,
-    width,
-    selectedRef,
-    selectedBefore,
-    selectedSegment,
-    active: active3,
-    deliveryRisks: deliveryRisks2,
-    onSelect,
-    onHover,
-    onFocus: onFocus2,
-    onStep
-  }) {
+  function Bar2({ item, model, width, picked, active: active3, deliveryRisks: deliveryRisks2, onSelect, onHover, onFocus: onFocus2, onStep }) {
     const task = item.task, scale = width / (model.end - model.start), key3 = SegmentLaneModel_default.barKey(task.task_ref, item.segIndex, item.baseline);
     const geom = GanttPresentation_default.barGeometry(item.start, item.end, model.start, scale, true), size = geom.rawWidth, body = item.baseline ? GanttPresentation_default.barBody.planBaseline : GanttPresentation_default.barBody.current;
     const deliveryRow = item.baseline ? null : deliveryRisks2.get(task.batch_id);
@@ -40192,8 +40121,9 @@
       model.mode,
       size
     );
-    const chosen = selectedRef === task.task_ref && !!item.baseline === !!selectedBefore && SegmentLaneModel_default.barPicked(selectedSegment, item);
-    const critical = !item.baseline && active3.critical.has(task.task_ref), related = !item.baseline && active3.related.has(task.task_ref);
+    const chosen = picked(item);
+    const muted = !item.baseline && isMuted(active3, task.task_ref, chosen);
+    const critical = !item.baseline && active3.critical.has(task.task_ref);
     const title6 = (item.baseline ? "原安排\n" : "") + PlanGanttModel_default.taskTitle(task, item.segIndex, conflict, critical);
     if (PointContract_default.isPoint(task))
       return /* @__PURE__ */ react_default.createElement(
@@ -40202,14 +40132,12 @@
           task,
           "data-plan-task": task.task_ref,
           "data-before": item.baseline || void 0,
-          "data-gantt-critical": critical || void 0,
-          "data-gantt-related": related || void 0,
-          "data-gantt-muted": !item.baseline && active3.target && !related && !critical || void 0,
+          "data-gantt-muted": muted || void 0,
           title: title6,
           x: geom.rawX,
           top: item.baseline ? 1 : 15,
           "data-plan-bar": key3,
-          onFocus: () => onFocus2(key3),
+          onFocus: (event) => onFocus2(key3, event.currentTarget.matches(":focus-visible")),
           onKeyDown: (event) => onStep(event, item),
           selected: chosen,
           tone: item.baseline ? "before" : PlanGanttModel_default.tone(deliveryRow),
@@ -40224,16 +40152,14 @@
         "data-plan-task": task.task_ref,
         "data-before": item.baseline || void 0,
         "data-plan-bar": key3,
-        "data-gantt-critical": critical || void 0,
-        "data-gantt-related": related || void 0,
-        "data-gantt-muted": !item.baseline && active3.target && !related && !critical || void 0,
+        "data-gantt-muted": muted || void 0,
         className: "plan-bar " + (item.baseline ? "before" : PlanGanttModel_default.tone(deliveryRow)) + (conflict ? " conflict" : ""),
         "aria-label": title6,
         "aria-pressed": chosen,
         title: title6,
         style: { left: geom.x, width: geom.width, top: body.y, height: body.height },
         onClick: () => onSelect(task, item.baseline, item.segIndex),
-        onFocus: () => onFocus2(key3),
+        onFocus: (event) => onFocus2(key3, event.currentTarget.matches(":focus-visible")),
         onKeyDown: (event) => onStep(event, item)
       },
       /* @__PURE__ */ react_default.createElement(
@@ -40246,7 +40172,20 @@
       )
     );
   }
-  function PrintLane({ row, layout, model, ticks: ticks4, active: active3, deliveryRisks: deliveryRisks2, geometry, bandPaths, width, meta, summary: summary2 }) {
+  function PrintLane({
+    row,
+    layout,
+    model,
+    ticks: ticks4,
+    active: active3,
+    picked,
+    deliveryRisks: deliveryRisks2,
+    geometry,
+    bandPaths,
+    width,
+    meta,
+    summary: summary2
+  }) {
     const renderGrid = (height) => ticks4.map((tick3) => /* @__PURE__ */ react_default.createElement("line", { key: tick3.at, className: "plan-print-gridline", x1: tick3.x, y1: 0, x2: tick3.x, y2: height }));
     const renderLabel = (badge) => /* @__PURE__ */ react_default.createElement(
       "g",
@@ -40306,8 +40245,8 @@
           const task = mark.item.task, baseline3 = mark.item.baseline;
           const deliveryRow = baseline3 ? null : deliveryRisks2.get(task.batch_id);
           const tone2 = baseline3 ? "before" : PlanGanttModel_default.tone(deliveryRow);
-          const critical = !baseline3 && active3.critical.has(task.task_ref), related = !baseline3 && active3.related.has(task.task_ref);
-          const muted = !baseline3 && !!active3.target && !related && !critical;
+          const chosen = picked(mark.item);
+          const muted = !baseline3 && isMuted(active3, task.task_ref, chosen);
           const key3 = SegmentLaneModel_default.barKey(task.task_ref, mark.item.segIndex, baseline3);
           if (mark.point) {
             const pts = mark.cx + "," + (mark.cy - 7) + " " + (mark.cx + 7) + "," + mark.cy + " " + mark.cx + "," + (mark.cy + 7) + " " + (mark.cx - 7) + "," + mark.cy;
@@ -40319,8 +40258,7 @@
                 "data-before": baseline3 || void 0,
                 "data-point-ref": task.task_ref,
                 "data-point-at": task.start,
-                "data-gantt-critical": critical || void 0,
-                "data-gantt-related": related || void 0,
+                "data-selected": chosen || void 0,
                 "data-gantt-muted": muted || void 0
               },
               /* @__PURE__ */ react_default.createElement("polygon", { className: "plan-print-point " + tone2, points: pts })
@@ -40334,8 +40272,7 @@
               key: key3,
               "data-plan-task": task.task_ref,
               "data-before": baseline3 || void 0,
-              "data-gantt-critical": critical || void 0,
-              "data-gantt-related": related || void 0,
+              "data-selected": chosen || void 0,
               "data-gantt-muted": muted || void 0
             },
             /* @__PURE__ */ react_default.createElement(
@@ -40349,7 +40286,6 @@
                 rx: Math.min(3, mark.w / 2, mark.h / 2)
               }
             ),
-            critical && /* @__PURE__ */ react_default.createElement("rect", { className: "plan-print-critical-bar", x: mark.x, y: mark.y, width: mark.w, height: 3 }),
             mark.inline && /* @__PURE__ */ react_default.createElement(
               "text",
               {
@@ -40445,7 +40381,7 @@
     const [cursor2, setCursor] = react_default.useState(null);
     const [chainEnabled, setChainEnabled] = react_default.useState(false);
     const printing = WorkbenchControls_default.usePrintLayout();
-    const board = react_default.useRef(null), search = react_default.useRef(null), pending2 = react_default.useRef(null), frame = react_default.useRef(null), overviewCache = react_default.useRef(null), focusTarget = react_default.useRef(null), pointerAt = react_default.useRef(null);
+    const board = react_default.useRef(null), search = react_default.useRef(null), pending2 = react_default.useRef(null), frame = react_default.useRef(null), overviewCache = react_default.useRef(null), pointerAt = react_default.useRef(null);
     const printState = react_default.useRef(false), printPosition = react_default.useRef(null), restorePosition = react_default.useRef(null), located = react_default.useRef(null), pendingLocateRef = react_default.useRef(null);
     const viewportMeta = react_default.useRef(null), prevHasQueryRef = react_default.useRef(hasQuery);
     if (printing && !printState.current) printPosition.current = position3;
@@ -40467,6 +40403,10 @@
     const effectiveBaseline = displayBaseline && facts.baselineLoaded, effectiveChangedOnly = displayChangedOnly && facts.baselineLoaded;
     const width = printing ? GanttPresentation_default.PRINT_WIDTH : viewport * zoom, selectedRef = selected && selected.task.task_ref;
     const selectedKey = selected && SegmentLaneModel_default.barKey(selectedRef, selected.segIndex, selected.before);
+    const picked = react_default.useCallback(
+      (item) => !!selected && item.task.task_ref === selectedRef && !!item.baseline === !!selected.before && SegmentLaneModel_default.barPicked(selected.segIndex, item),
+      [selectedRef, selected]
+    );
     const renderLeft = printing ? 0 : position3.left, renderViewport = printing ? width : viewport;
     const grouped = react_default.useMemo(
       () => PlanGanttModel_default.groupPrepared(facts, mode),
@@ -40537,10 +40477,12 @@
       return { ...model, rows: rows2, height: top };
     }, [printing, model, width, printNumbers, labelWidth]);
     const hovered = hover && hover.items.length === 1 ? hover.items[0] : null;
-    const targetRef = hovered && !hovered.baseline ? hovered.task.task_ref : selected && !selected.before ? selectedRef : null;
+    const focused = cursor2?.focused ? model.barLocations.get(cursor2.barKey)?.item : null;
+    const pointed = hovered || focused;
+    const targetRef = pointed && !pointed.baseline ? pointed.task.task_ref : selected && !selected.before ? selectedRef : null;
     const active3 = react_default.useMemo(
-      () => GanttGraph_default.selection(graph, { enabled: chainEnabled && data.gantt_graph.nodes_complete !== false, targetRef }),
-      [graph, chainEnabled, data.gantt_graph.nodes_complete, targetRef]
+      () => GanttGraph_default.selection(graph, { enabled: chainEnabled, targetRef }),
+      [graph, chainEnabled, targetRef]
     );
     const graphLocations2 = react_default.useMemo(() => GanttGraph_default.locations(effectiveModel), [effectiveModel]);
     const locationIndex2 = react_default.useMemo(() => GanttGraph_default.locationIndex(graphLocations2), [graphLocations2]);
@@ -40773,19 +40715,14 @@
         req.relaxing = false;
       }
     }, [model, width, viewport, printing]);
-    react_default.useLayoutEffect(() => {
-      const target5 = focusTarget.current;
-      if (!target5 || !board.current) return;
-      const shown = visible2.find((entry) => entry.row.key === target5.row);
-      if (!shown) return;
-      const node = board.current.querySelector(
-        shown.items.length > DENSE_ROW ? GanttPresentation_default.attrSelector("data-plan-dense-row", target5.row) : GanttPresentation_default.attrSelector("data-plan-bar", target5.bar)
-      );
-      if (node) {
-        focusTarget.current = null;
-        node.focus({ preventScroll: true });
-      }
-    }, [cursor2, visible2, position3]);
+    const { focusBar, moveBar, blurBar } = useBarFocus(
+      board,
+      visible2,
+      cursor2,
+      setCursor,
+      setHover,
+      ({ items }, target5) => items.length > DENSE_ROW ? GanttPresentation_default.attrSelector("data-plan-dense-row", target5.rowKey) : GanttPresentation_default.attrSelector("data-plan-bar", target5.barKey)
+    );
     react_default.useEffect(() => {
       if (!selected || !selected.locate || located.current === selected) return;
       if ((selected.crossPageLocate || selected.restored) && !scrollRestored) return;
@@ -40835,8 +40772,7 @@
     }
     function moveFocusTo(row, item) {
       const bar = SegmentLaneModel_default.barKey(item.task.task_ref, item.segIndex, item.baseline);
-      focusTarget.current = { bar, row: row.key };
-      setCursor({ rowKey: row.key, barKey: bar });
+      moveBar(row.key, bar);
       const el = board.current;
       if (el) {
         if (rowHidden(el, row)) {
@@ -40865,7 +40801,6 @@
       });
       if (!target5) return;
       event.preventDefault();
-      setHover(null);
       moveFocusTo(target5.row, target5.item);
     }
     function hitsAt(row, x, y) {
@@ -40977,7 +40912,15 @@
           onLocate: locate3
         })
       },
-      /* @__PURE__ */ react_default.createElement("div", { className: "plan-toolbar" }, /* @__PURE__ */ react_default.createElement(Segment5, { value: mode, options: Object.entries(PlanGanttModel_default.kindLabels), onChange: onModeChange, label: "甘特分组" }), showBaseline && /* @__PURE__ */ react_default.createElement("label", { className: "plan-check", title: "显示保存的原安排" }, /* @__PURE__ */ react_default.createElement(
+      /* @__PURE__ */ react_default.createElement("div", { className: "plan-toolbar" }, /* @__PURE__ */ react_default.createElement(
+        SegmentedButtons,
+        {
+          value: mode,
+          options: Object.entries(PlanGanttModel_default.kindLabels),
+          onChange: onModeChange,
+          label: "甘特分组"
+        }
+      ), showBaseline && /* @__PURE__ */ react_default.createElement("label", { className: "plan-check", title: "显示保存的原安排" }, /* @__PURE__ */ react_default.createElement(
         "input",
         {
           type: "checkbox",
@@ -41054,16 +40997,10 @@
         GanttGraphLayer_default.Controls,
         {
           graph: data.gantt_graph,
-          enabled: chainEnabled,
           onChange: setChainEnabled,
           active: active3,
           geometry,
-          loading: graphSlice.loading,
-          error: graphSlice.error,
-          onClear: () => {
-            setHover(null);
-            onSelect(null);
-          }
+          onClear: selected ? () => onSelect(null) : void 0
         }
       ),
       /* @__PURE__ */ react_default.createElement("div", { className: "plan-board-frame" }, !printing && width > viewport && /* @__PURE__ */ react_default.createElement(
@@ -41135,6 +41072,7 @@
                 key: row.key,
                 row,
                 layout: row.printLayout,
+                picked,
                 model: effectiveModel,
                 ticks: ticks4,
                 active: active3,
@@ -41172,6 +41110,8 @@
               "div",
               {
                 className: "plan-track",
+                onBlur: blurBar,
+                onMouseDown: blurBar,
                 style: { width },
                 ...row.point || items.length > DENSE_ROW ? {} : trackPointer(row)
               },
@@ -41185,19 +41125,12 @@
                   width,
                   viewport: renderViewport,
                   left: renderLeft,
-                  selectedRef,
-                  selectedBefore: selected && selected.before,
-                  selectedSegment: selected && selected.segIndex,
-                  cursorBarKey: cursor2 && cursor2.rowKey === row.key ? cursor2.barKey : null,
+                  picked,
+                  cursor: cursor2?.rowKey === row.key ? cursor2 : null,
+                  onFocus: (barKey2) => focusBar(row.key, barKey2),
                   active: active3,
                   deliveryRisks: facts.deliveryRisks,
-                  onSelect: (task, beforeTask, segIndex) => {
-                    setCursor({
-                      rowKey: row.key,
-                      barKey: SegmentLaneModel_default.barKey(task.task_ref, segIndex, beforeTask)
-                    });
-                    select(task, beforeTask, segIndex);
-                  },
+                  onSelect: select,
                   onStep: (event, index) => stepKey(event, row, index),
                   onPointer: (event, x, y, click) => pointer(event, row, x, y, click)
                 }
@@ -41208,20 +41141,12 @@
                   item,
                   model: effectiveModel,
                   width,
-                  selectedRef,
-                  selectedBefore: selected && selected.before,
-                  selectedSegment: selected && selected.segIndex,
+                  picked,
                   active: active3,
                   deliveryRisks: facts.deliveryRisks,
-                  onSelect: (task, beforeTask, segIndex) => {
-                    setCursor({
-                      rowKey: row.key,
-                      barKey: SegmentLaneModel_default.barKey(task.task_ref, segIndex, beforeTask)
-                    });
-                    select(task, beforeTask, segIndex);
-                  },
+                  onSelect: select,
                   onHover: hoverPoint,
-                  onFocus: (barKey2) => setCursor({ rowKey: row.key, barKey: barKey2 }),
+                  onFocus: (barKey2, focused2) => focusBar(row.key, barKey2, focused2),
                   onStep: (event, target5) => stepKey(event, row, row.items.indexOf(target5))
                 }
               ))
@@ -41321,7 +41246,6 @@
     );
   }
   var PlanGanttSource = Source3;
-  var PlanSegmentUI = Segment5;
   var PlanGantt_default = PlanGantt;
 
   // frontend/workbench/app/RunCandidateGantt.jsx
@@ -41356,6 +41280,7 @@
       items.map((item) => {
         const barKey2 = SegmentLaneModel_default.barKey(item.task.row_ref, null, false);
         const title6 = chartTitle(active3, item.task, null);
+        const chosen = RunCandidateModel_default.picks(pick2, item, false);
         return /* @__PURE__ */ react_default.createElement(
           PointGantt_default.Marker,
           {
@@ -41363,20 +41288,15 @@
             task: item.task,
             title: title6,
             "data-candidate-point-bar": barKey2,
-            onFocus: () => onFocusBar(row.key, barKey2),
+            onFocus: (event) => onFocusBar(row.key, barKey2, event.currentTarget.matches(":focus-visible")),
             onKeyDown: (event) => onStep(event, row, row.items.indexOf(item)),
-            "data-gantt-critical": active3.critical.has(item.task.row_ref) || void 0,
-            "data-gantt-related": active3.related.has(item.task.row_ref) || void 0,
-            "data-gantt-muted": !!active3.target && !active3.related.has(item.task.row_ref) && !active3.critical.has(item.task.row_ref) || void 0,
+            "data-gantt-muted": isMuted(active3, item.task.row_ref, chosen) || void 0,
             x: printing ? (item.start - model.start) / (model.end - model.start) * 100 + "%" : (item.start - model.start) * scale - left,
             top: 15,
             tone: risks.get(item.task.batch_ref) === "overdue" ? "critical" : "",
-            selected: RunCandidateModel_default.picks(pick2, item, false),
+            selected: chosen,
             "aria-disabled": busy || void 0,
-            onSelect: busy ? void 0 : () => {
-              onFocusBar(row.key, barKey2);
-              onSelect(item.task, null, true);
-            },
+            onSelect: busy ? void 0 : () => onSelect(item.task, null, true),
             onHover: (event) => onHover(event ? { taskRef: item.task.row_ref, text: title6, x: event.clientX, y: event.clientY } : null)
           }
         );
@@ -41394,7 +41314,7 @@
     viewport,
     printing,
     pick: pick2,
-    cursorBarKey = null,
+    cursor: cursor2,
     active: active3,
     busy,
     onSelect,
@@ -41406,7 +41326,7 @@
     reference
   }) {
     const ref = react_default.useRef(null), scale = width / (model.end - model.start), baseline3 = !!row.baseline;
-    const [focused, setFocused] = react_default.useState(false);
+    const cursorBarKey = cursor2?.barKey, focused = cursor2?.focused;
     const P = GanttPresentation_default, body = baseline3 ? P.barBody.candidateBaseline : P.barBody.current;
     const itemKey = (item) => SegmentLaneModel_default.barKey((baseline3 ? item.segment : item.task).row_ref, item.segIndex, baseline3);
     const selectedIndex = row.items.findIndex((item) => RunCandidateModel_default.picks(pick2, item, baseline3));
@@ -41446,7 +41366,6 @@
           }
           const external = ArrangementExecutor_default.isExternal(item.task.source), risk2 = risks.get(item.task.batch_ref);
           const colorsForTask = colors[risk2 === "overdue" ? "critical" : "primary"];
-          const related = active3.related.has(item.task.row_ref), critical = active3.critical.has(item.task.row_ref);
           const source4 = item.seg || item.task;
           const lines = P.taskLines(
             {
@@ -41469,8 +41388,8 @@
             width: geom.width,
             height: body.height,
             fill: colorsForTask.fill,
-            edge: chosen ? colors.selected : related || critical ? colors.gold : colorsForTask.edge,
-            lineWidth: chosen || critical ? 2 : related ? 1.5 : 1,
+            edge: chosen ? colors.selected : colorsForTask.edge,
+            lineWidth: chosen ? 2 : 1,
             dashed: external,
             texture: external ? "external" : null,
             textureColor: colors.plan.edge,
@@ -41478,9 +41397,7 @@
             font: colors.font,
             lines,
             viewport: w,
-            critical,
-            criticalColor: colors.gold,
-            muted: !!active3.target && !related && !critical,
+            muted: isMuted(active3, item.task.row_ref, chosen),
             onTime: risk2 === "on_time",
             retained: WorkbenchTerms_default.is_retained(item.task),
             statusColor: colors.success.edge
@@ -41508,10 +41425,10 @@
       const item = PointGanttModel_default.hit(items, event.clientX - box.left, event.clientY - box.top, model, width, left, 15);
       return item ? [item] : [];
     }
-    const choose = (item, openDetails = true) => {
-      onFocusBar(row.key, itemKey(item));
-      if (baseline3) onBaselineSelect(item, openDetails);
-      else onSelect(item.task, item.segIndex, openDetails);
+    const choose = (item, keyboard = false) => {
+      onFocusBar(row.key, itemKey(item), keyboard);
+      if (baseline3) onBaselineSelect(item);
+      else onSelect(item.task, item.segIndex);
     };
     const describe3 = (item, segIndex = item.segIndex) => baseline3 ? RunBaselineModel_default.title(item, segIndex) : chartTitle(active3, item.task, segIndex);
     const option = (item) => baseline3 ? P.pickOption(
@@ -41541,9 +41458,11 @@
         "aria-disabled": busy || void 0,
         "aria-label": row.label + "，" + RunCandidateModel_default.laneLabel(row, reference) + "，" + row.taskCount + " 道安排" + (cursorItem ? "\n" + describe3(cursorItem, describedSeg) : ""),
         style: { position: "absolute", left, width: viewport, height: row.height },
-        onMouseDown: () => setFocused(false),
-        onFocus: (e) => setFocused(e.currentTarget.matches(":focus-visible")),
-        onBlur: () => setFocused(false),
+        onFocus: (event) => {
+          if (!event.currentTarget.matches(":focus-visible")) return;
+          const item = cursorItem || items[0] || row.items[0];
+          if (item) onFocusBar(row.key, itemKey(item), true);
+        },
         onMouseMove: (event) => {
           const found = hits(event);
           onHover(
@@ -41564,14 +41483,14 @@
         onClick: (event) => {
           if (busy) return;
           const found = hits(event);
-          if (found.length === 1) choose(found[0], true);
+          if (found.length === 1) choose(found[0]);
           else if (found.length > 1)
             onOverlap({
               x: event.clientX,
               y: event.clientY,
               options: found.map(option),
               trigger: event.currentTarget,
-              choose: (item) => choose(item, true)
+              choose
             });
         },
         onKeyDown: (event) => {
@@ -41581,7 +41500,6 @@
             if (!busy && item) choose(item, true);
             return;
           }
-          setFocused(true);
           onStep(event, row, stepFrom);
         }
       }
@@ -41732,7 +41650,7 @@
     const [chainEnabled, setChainEnabled] = react_default.useState(false);
     const [viewportHeight, setViewportHeight] = react_default.useState(310);
     const [localLocate, setLocalLocate] = react_default.useState(null);
-    const search = react_default.useRef(null), focusTarget = react_default.useRef(null), pendingCenter = react_default.useRef(null), localLocateSeqRef = react_default.useRef(0), viewportMeta = react_default.useRef(null), prevHasQueryRef = react_default.useRef(hasQuery);
+    const search = react_default.useRef(null), pendingCenter = react_default.useRef(null), localLocateSeqRef = react_default.useRef(0), viewportMeta = react_default.useRef(null), prevHasQueryRef = react_default.useRef(hasQuery);
     const printing = WorkbenchControls_default.usePrintLayout();
     const printState = react_default.useRef(false), savedScroll2 = react_default.useRef(null), restoreScroll = react_default.useRef(null);
     if (printing && !printState.current) savedScroll2.current = scroll;
@@ -41783,7 +41701,8 @@
     const targetBarKey = chosen ? chosen.segment && SegmentLaneModel_default.barKey(chosen.segment.row_ref, chosen.segIndex, true) : pick2 ? SegmentLaneModel_default.barKey(pick2.owner, pick2.segIndex) : null;
     const target5 = targetBarKey ? model.barLocations.get(targetBarKey) : null;
     const canLocate = chosen ? Boolean(target5) || model.collapsedBarGroups.has(targetBarKey) : Boolean(pick2 && RunCandidateModel_default.hasWindowBar(facts, selected, selectedSegment, mode));
-    const targetRef = hover && hover.taskRef || selected && selected.row_ref || null;
+    const focused = cursor2?.focused && !cursor2.barKey.startsWith("baseline:") ? model.barLocations.get(cursor2.barKey)?.item : null;
+    const targetRef = hover?.taskRef || focused?.task.row_ref || selected?.row_ref || null;
     const active3 = react_default.useMemo(
       () => GanttGraph_default.selection(graph, { enabled: chainEnabled, targetRef }),
       [graph, chainEnabled, targetRef]
@@ -41808,8 +41727,7 @@
         item.segIndex,
         !!row.baseline
       );
-      focusTarget.current = { rowKey: row.key, barKey: barKey2 };
-      setCursor({ rowKey: row.key, barKey: barKey2 });
+      moveBar(row.key, barKey2);
       const node = owner2.current;
       if (!node || printing) return;
       const span = model.end - model.start;
@@ -41845,7 +41763,6 @@
       });
       if (!target6) return;
       event.preventDefault();
-      setHover(null);
       moveFocusTo(target6.row, target6.item);
     }
     const prevSelectedRef = react_default.useRef(selected);
@@ -42154,20 +42071,16 @@
       () => GanttPresentation_default.axis({ start: model.start, end: model.end, width, left: renderLeft, viewport: renderViewport }),
       [model.start, model.end, width, renderLeft, renderViewport]
     );
-    react_default.useLayoutEffect(() => {
-      const target6 = focusTarget.current;
-      if (!target6 || !owner2.current) return;
-      const shown = visible2.find((entry) => entry.row.key === target6.rowKey);
-      if (!shown) return;
-      const selector = shown.row.point ? GanttPresentation_default.attrSelector("data-candidate-point-bar", target6.barKey) : GanttPresentation_default.attrSelector("data-candidate-lane-key", target6.rowKey);
-      const node = owner2.current.querySelector(selector);
-      if (node) {
-        focusTarget.current = null;
-        node.focus({ preventScroll: true });
-      }
-    }, [cursor2, visible2, scroll]);
+    const { focusBar, moveBar, blurBar } = useBarFocus(
+      owner2,
+      visible2,
+      cursor2,
+      setCursor,
+      setHover,
+      ({ row }, target6) => row.point ? GanttPresentation_default.attrSelector("data-candidate-point-bar", target6.barKey) : GanttPresentation_default.attrSelector("data-candidate-lane-key", target6.rowKey)
+    );
     return /* @__PURE__ */ react_default.createElement("section", { ref: host3, className: "rc-gantt", "aria-label": subject + "甘特图", onKeyDown: zoomKeys }, /* @__PURE__ */ react_default.createElement("div", { className: "rc-gantt-toolbar" }, /* @__PURE__ */ react_default.createElement(
-      PlanSegmentUI,
+      SegmentedButtons,
       {
         value: mode,
         options: Object.entries(RunCandidateModel_default.kindLabels),
@@ -42237,14 +42150,10 @@
       GanttGraphLayer_default.Controls,
       {
         graph: data.gantt_graph,
-        enabled: chainEnabled,
         onChange: setChainEnabled,
         active: active3,
         geometry,
-        onClear: () => {
-          setHover(null);
-          onSelect(null, null);
-        }
+        onClear: chosen ? () => selectBaseline(null) : selected ? () => selectCandidate(null, null) : void 0
       }
     ), /* @__PURE__ */ react_default.createElement("div", { className: "rc-axis-row" }, /* @__PURE__ */ react_default.createElement("div", { className: "rc-axis-corner" }, RunCandidateModel_default.kindLabels[mode], " / 工序", /* @__PURE__ */ react_default.createElement("small", null, model.groupCount, " 组")), /* @__PURE__ */ react_default.createElement("div", { className: "rc-axis" }, /* @__PURE__ */ react_default.createElement(GanttPresentationUI_default.Axis, { axis: axis2, width, offset: renderLeft, printing }))), /* @__PURE__ */ react_default.createElement(
       "div",
@@ -42303,31 +42212,40 @@
             /* @__PURE__ */ react_default.createElement("strong", null, /* @__PURE__ */ react_default.createElement(GroupLabel, { row, setCollapsed })),
             row.baseline ? /* @__PURE__ */ react_default.createElement("span", { className: "rc-lane-kind" }, " · ", RunCandidateModel_default.laneLabel(row, data.reference)) : /* @__PURE__ */ react_default.createElement("small", null, /* @__PURE__ */ react_default.createElement("span", { className: "rc-lane-kind" }, RunCandidateModel_default.laneLabel(row, data.reference)), " · ", row.taskCount, " 道")
           ),
-          /* @__PURE__ */ react_default.createElement("div", { className: "rc-bar-space", style: { width, height: row.height, overflow: "hidden" } }, react_default.createElement(row.point ? PointLane : Lane, {
-            row,
-            items,
-            model,
-            mode,
-            risks,
-            width,
-            left: renderLeft,
-            viewport: renderViewport,
-            printing,
-            pick: pick2,
-            cursorBarKey: activeCursor && activeCursor.rowKey === row.key ? activeCursor.barKey : null,
-            active: active3,
-            busy,
-            reference: data.reference,
-            onSelect: selectCandidate,
-            onBaselineSelect: selectBaseline,
-            onHover: setHover,
-            onFocusBar: (rowKey, barKey2) => setCursor({ rowKey, barKey: barKey2 }),
-            onStep: stepRow,
-            onOverlap: (value6) => {
-              setHover(null);
-              setOverlap(value6);
-            }
-          })),
+          /* @__PURE__ */ react_default.createElement(
+            "div",
+            {
+              className: "rc-bar-space",
+              onBlur: blurBar,
+              onMouseDown: blurBar,
+              style: { width, height: row.height, overflow: "hidden" }
+            },
+            react_default.createElement(row.point ? PointLane : Lane, {
+              row,
+              items,
+              model,
+              mode,
+              risks,
+              width,
+              left: renderLeft,
+              viewport: renderViewport,
+              printing,
+              pick: pick2,
+              cursor: activeCursor?.rowKey === row.key ? activeCursor : null,
+              active: active3,
+              busy,
+              reference: data.reference,
+              onSelect: selectCandidate,
+              onBaselineSelect: selectBaseline,
+              onHover: setHover,
+              onFocusBar: focusBar,
+              onStep: stepRow,
+              onOverlap: (value6) => {
+                setHover(null);
+                setOverlap(value6);
+              }
+            })
+          ),
           printing && /* @__PURE__ */ react_default.createElement(
             GanttGraphLayer_default.Lines,
             {
@@ -46797,8 +46715,7 @@
           className: "rd-candidate-card",
           key: candidate.candidate_ref,
           "data-decision-candidate": candidate.candidate_ref,
-          "data-strategy-role": candidate.strategy_role || void 0,
-          "data-selected": candidate.candidate_ref === selectedRef || void 0
+          "data-strategy-role": candidate.strategy_role || void 0
         },
         /* @__PURE__ */ react_default.createElement(
           Button,
@@ -49736,7 +49653,7 @@
       Button,
       {
         key: key3,
-        className: "mini" + (statusFilter === key3 ? " primary" : ""),
+        className: "mini",
         "data-pf-detail-filter": key3,
         "aria-pressed": statusFilter === key3,
         onClick: () => {
@@ -52611,7 +52528,7 @@
     const projection = tab === "risk" ? projections.delivery_risks : tab === "load" ? projections.occupancy : projections.calendar;
     const windowsComplete = projections.calendar.windows_complete !== false;
     return /* @__PURE__ */ react_default.createElement("section", { className: "plan-projections", "aria-label": "计划分析" }, /* @__PURE__ */ react_default.createElement("div", { className: "plan-projection-tools" }, /* @__PURE__ */ react_default.createElement(
-      PlanSegmentUI,
+      SegmentedButtons,
       {
         value: tab,
         options: [
@@ -52897,7 +52814,7 @@
         ))
       },
       /* @__PURE__ */ react_default.createElement("div", { className: "modal-b plan-export-summary" }, /* @__PURE__ */ react_default.createElement(
-        PlanSegmentUI,
+        SegmentedButtons,
         {
           value: format,
           options: [
@@ -56037,7 +55954,7 @@
         helper: data && data.database.table_count != null ? data.database.table_count + " 张数据表" : "本机数据库",
         tone: data && data.database.state === "error" ? "danger" : void 0
       }
-    )), error && /* @__PURE__ */ react_default.createElement("div", { className: "sm-notice sm-tone-danger", role: "alert" }, /* @__PURE__ */ react_default.createElement(WorkbenchError, { error, fallback: READ_FAILED }), /* @__PURE__ */ react_default.createElement(Button, { onClick: refresh2 }, "重试")), /* @__PURE__ */ react_default.createElement("div", { className: "sm-tabs", role: "tablist", "aria-label": "系统管理页签" }, tabs3.map(([key3, label3], index) => /* @__PURE__ */ react_default.createElement(
+    )), error && /* @__PURE__ */ react_default.createElement("div", { className: "sm-notice sm-tone-danger", role: "alert" }, /* @__PURE__ */ react_default.createElement(WorkbenchError, { error, fallback: READ_FAILED }), /* @__PURE__ */ react_default.createElement(Button, { onClick: refresh2 }, "重试")), /* @__PURE__ */ react_default.createElement("div", { className: "sm-tabs wb-tabs", role: "tablist", "aria-label": "系统管理页签" }, tabs3.map(([key3, label3], index) => /* @__PURE__ */ react_default.createElement(
       "button",
       {
         type: "button",
@@ -56661,7 +56578,7 @@
     );
   }
   function Tabs3({ value: value6, options: options2, onChange, label: label3, idPrefix, panelId, disabled = false }) {
-    return /* @__PURE__ */ react_default.createElement("div", { role: "tablist", "aria-label": label3, className: "tt-tabs" }, options2.map(([key3, text7]) => /* @__PURE__ */ react_default.createElement(
+    return /* @__PURE__ */ react_default.createElement("div", { role: "tablist", "aria-label": label3, className: "tt-tabs wb-tabs" }, options2.map(([key3, text7]) => /* @__PURE__ */ react_default.createElement(
       "button",
       {
         type: "button",
@@ -59872,7 +59789,7 @@
         onKeyDown: onBoardKeyDown
       },
       /* @__PURE__ */ react_default.createElement("div", { className: "tt-tools tt-gantt-tools" }, /* @__PURE__ */ react_default.createElement(
-        TrialControls_default.Tabs,
+        SegmentedButtons,
         {
           value: view2,
           label: "甘特分组",
@@ -59972,32 +59889,23 @@
               onClick: () => setCollapsed((prev) => ({ ...prev, [r.group]: true }))
             },
             "折叠外协"
-          ))), /* @__PURE__ */ react_default.createElement(
-            "div",
+          ))), /* @__PURE__ */ react_default.createElement("div", { className: "tt-gantt-row", "data-trial-task": r.t.task_ref, "data-show-baseline": baseline3 || void 0 }, /* @__PURE__ */ react_default.createElement(
+            "button",
             {
-              className: "tt-gantt-row" + (rowSelected ? " selected" : ""),
-              "data-trial-task": r.t.task_ref,
-              "data-show-baseline": baseline3 || void 0
+              type: "button",
+              className: "tt-task-label",
+              onClick: () => onInspect(r.t.task_ref, { side: r.ghost ? "original" : "current" }),
+              "aria-pressed": rowSelected,
+              "aria-label": "选择工序 " + label3,
+              title: label3 + "\n工序数量 " + TrialControls_default.number(r.t.quantity) + " · 批次数量 " + TrialControls_default.number(r.t.batch_quantity)
             },
-            /* @__PURE__ */ react_default.createElement(
-              "button",
-              {
-                type: "button",
-                className: "tt-task-label",
-                onClick: () => onInspect(r.t.task_ref, { side: r.ghost ? "original" : "current" }),
-                "aria-pressed": rowSelected,
-                "aria-label": "选择工序 " + label3,
-                title: label3 + "\n工序数量 " + TrialControls_default.number(r.t.quantity) + " · 批次数量 " + TrialControls_default.number(r.t.batch_quantity)
-              },
-              /* @__PURE__ */ react_default.createElement("strong", null, r.t.sequence, " ", r.t.process_label),
-              /* @__PURE__ */ react_default.createElement("small", null, r.t.batch_id, " · ", pieceLabel6(r.t), r.ghost ? view2 === "batch" ? " · 原安排" : view2 === "operator" ? " · 原人员" : " · 原设备" : ""),
-              printing && r.currentBars.length > 0 && /* @__PURE__ */ react_default.createElement("small", { "data-trial-print-current": true }, printSideSummary(r.currentBars, name)),
-              printing && r.originalBars.length > 0 && /* @__PURE__ */ react_default.createElement("small", { "data-trial-print-original": true }, "原安排：", printSideSummary(r.originalBars, name))
-            ),
-            /* @__PURE__ */ react_default.createElement("div", { className: "tt-track", onClick: (event) => onTrackClick(event, r) }, axis2.ticks.map((tick3) => /* @__PURE__ */ react_default.createElement("i", { key: tick3.at, className: "tt-gridline", style: { left: tick3.x / axisWidth * 100 + "%" } })), r.currentBars.map(
-              (entry) => entry.kind === "point" ? pointMarker(entry) : entry.kind === "zero_actual" ? zeroActualMarker(entry) : bar(entry)
-            ), r.originalBars.map((entry) => entry.kind === "point" ? pointMarker(entry) : baselineBar(entry)))
-          ));
+            /* @__PURE__ */ react_default.createElement("strong", null, r.t.sequence, " ", r.t.process_label),
+            /* @__PURE__ */ react_default.createElement("small", null, r.t.batch_id, " · ", pieceLabel6(r.t), r.ghost ? view2 === "batch" ? " · 原安排" : view2 === "operator" ? " · 原人员" : " · 原设备" : ""),
+            printing && r.currentBars.length > 0 && /* @__PURE__ */ react_default.createElement("small", { "data-trial-print-current": true }, printSideSummary(r.currentBars, name)),
+            printing && r.originalBars.length > 0 && /* @__PURE__ */ react_default.createElement("small", { "data-trial-print-original": true }, "原安排：", printSideSummary(r.originalBars, name))
+          ), /* @__PURE__ */ react_default.createElement("div", { className: "tt-track", onClick: (event) => onTrackClick(event, r) }, axis2.ticks.map((tick3) => /* @__PURE__ */ react_default.createElement("i", { key: tick3.at, className: "tt-gridline", style: { left: tick3.x / axisWidth * 100 + "%" } })), r.currentBars.map(
+            (entry) => entry.kind === "point" ? pointMarker(entry) : entry.kind === "zero_actual" ? zeroActualMarker(entry) : bar(entry)
+          ), r.originalBars.map((entry) => entry.kind === "point" ? pointMarker(entry) : baselineBar(entry)))));
         }), !visible2.length && /* @__PURE__ */ react_default.createElement("div", { className: "tt-empty" }, "当前显示范围没有匹配工序"))
       ),
       /* @__PURE__ */ react_default.createElement("div", { className: "tt-heading" }, /* @__PURE__ */ react_default.createElement("div", { className: "tt-legend" }, /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", null), "试调安排"), baseline3 && /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "baseline" }), "原安排"), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "conflict" }), "约束问题"), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "warning" }), "调动了不重排时段"), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "locked" }), "已锁定"), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "wb-gantt-point-swatch", "aria-hidden": "true" }), "零工时工序")), /* @__PURE__ */ react_default.createElement("span", { className: "tt-muted" }, filtered.length === data.task_count ? "已安排 " + data.task_count + " 道工序" : "显示 " + filtered.length + " / " + data.task_count + " 道工序")),
@@ -62034,7 +61942,7 @@
         key: item.id,
         href: href2(item.id),
         title: item.label,
-        className: "nav-item" + (active3 === item.id ? " active" : ""),
+        className: "nav-item",
         "aria-current": active3 === item.id ? "page" : void 0,
         onClick: (event) => {
           if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
@@ -62080,7 +61988,7 @@
     ))), /* @__PURE__ */ react_default.createElement(WorkbenchError, { error: navigationError, fallback: NAVIGATION_FALLBACK }), showPlanTabs && /* @__PURE__ */ react_default.createElement(
       "div",
       {
-        className: "wb-view-tabs wb-surface plan-view-tabs",
+        className: "wb-view-tabs wb-tabs wb-surface plan-view-tabs",
         role: "tablist",
         "aria-label": "计划中心视图",
         onKeyDown: (event) => {

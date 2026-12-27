@@ -24,11 +24,6 @@
   font-family: inherit;
   cursor: pointer;
 }
-.seg-btn.on {
-  background: var(--ui-choice-bg);
-  border-color: var(--ui-choice-border);
-  color: var(--ui-choice-text);
-}
 .gantt {
   border: 1px solid var(--ui-border);
   border-radius: var(--wb-radius-surface);
@@ -643,16 +638,8 @@ body.aps-workbench .wb-choice-option > .wb-choice-check {
 }
 .wb-tier-chip {
   cursor: pointer;
-}
-.wb-tier-chip:not([data-color-tier]) {
   background: var(--ui-card-bg);
   color: var(--ui-text);
-  border: 1px solid var(--ui-border);
-}
-.wb-tier-chip.active {
-  outline: 2px solid var(--ui-primary);
-  outline-offset: 1px;
-  font-weight: 600;
 }
 .wb-tier-chip:disabled {
   opacity: 0.6;
@@ -815,4 +802,17 @@ html[data-theme="dark"] .rd-badge.rd-tier-yellow {
   color: #fef08a;
   background: #3b2f0b;
   border-color: #a16207;
+}
+.wb-tier-chip > .rd-badge {
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+}
+.wb-tier-chip > .rd-badge::before {
+  content: "";
+  display: block;
+  width: 8px;
+  height: 8px;
+  border-radius: inherit;
+  background: currentColor;
 }
