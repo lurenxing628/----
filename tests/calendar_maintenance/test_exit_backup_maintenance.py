@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import threading
@@ -17,11 +18,12 @@ from core.infrastructure.backup import MIN_KEEP_BACKUPS, admit_backup
 from core.infrastructure.database import get_connection
 from core.infrastructure.maintenance_lock import maintenance_window
 from core.infrastructure.operation_logging import OperationLogger
-from core.services.system.maintenance import cleanup_task
+from core.services.system.maintenance import backup_task, cleanup_task
 from core.services.system.system_maintenance_service import SystemMaintenanceService
 from core.services.workbench.facts.system_journal import system_journal_directory
 from core.shared.strict_json import canonical_json
 from data.repositories.system_config_repo import SystemConfigRepository
+from data.repositories.system_job_state_repo import SystemJobStateRepository
 from web.bootstrap import factory as factory_mod
 from web.bootstrap.launcher_shutdown import RuntimeExitBackupManager, read_exit_backup_enabled, run_exit_backup
 
@@ -318,3 +320,190 @@ def test_operation_log_detail_enforces_strict_json(schema_conn, number) -> None:
     assert [row[0] for row in schema_conn.execute("SELECT detail FROM OperationLogs")] == [
         canonical_json({"value": 1.5, "名称": "设备"})
     ]
+
+
+def test_auto_backup_failure_pauses_cleanup_state_matrix(db_path, tmp_path, monkeypatch, caplog):
+    """验证 §4.2 自动备份失败暂停清理状态矩阵：失败后静默跳过且不进维护窗、日志清理独立、关闭放行、恢复成功后当轮放行。"""
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir()
+    base_now = datetime(2026, 12, 26, 10, 0, 0)
+    old_ts = (base_now - timedelta(days=30)).timestamp()
+    for idx in range(MIN_KEEP_BACKUPS + 3):
+        fp = backup_dir / f"aps_backup_2025010{idx}_000000_auto.db"
+        fp.write_bytes(b"backup")
+        os.utime(fp, (old_ts, old_ts))
+
+    current_time = [base_now]
+
+    class _FakeDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current_time[0]
+
+        @classmethod
+        def utcnow(cls):
+            return current_time[0]
+
+    monkeypatch.setattr("core.services.system.system_maintenance_service.datetime", _FakeDateTime)
+    monkeypatch.setattr("core.services.system.maintenance.cleanup_task.datetime", _FakeDateTime)
+
+    with closing(get_connection(db_path)) as conn, conn:
+        repo = SystemConfigRepository(conn)
+        repo.set("auto_backup_enabled", "yes")
+        repo.set("auto_backup_interval_minutes", "60")
+        repo.set("auto_backup_cleanup_enabled", "yes")
+        repo.set("auto_backup_cleanup_interval_minutes", "10")
+        repo.set("auto_backup_keep_days", "7")
+        repo.set("auto_log_cleanup_enabled", "yes")
+        repo.set("auto_log_cleanup_interval_minutes", "10")
+        repo.set("auto_log_cleanup_keep_days", "1")
+        conn.executemany(
+            "INSERT INTO OperationLogs(log_time, log_level, module, action) VALUES (?, 'INFO', 'system', 'old')",
+            [("2020-01-01 00:00:00",) for _ in range(65)],
+        )
+
+    logger = logging.getLogger("tests.backup_failure_pause_matrix")
+    window_entries = []
+
+    @contextmanager
+    def _track_window():
+        window_entries.append(current_time[0])
+        yield
+
+    # 1) 首次到期备份失败 → 当轮跳过备份清理、记 1 条暂停告警、不推进清理作业时间；操作日志清理照常独立运行。
+    monkeypatch.setattr(
+        backup_task.BackupManager, "backup", lambda self, suffix="auto": (_ for _ in ()).throw(OSError("disk full"))
+    )
+    with closing(get_connection(db_path)) as conn:
+        with caplog.at_level(logging.WARNING, logger=logger.name):
+            SystemMaintenanceService.run_if_due(
+                conn,
+                db_path=db_path,
+                backup_dir=str(backup_dir),
+                backup_keep_days_default=60,
+                logger=logger,
+                op_logger=OperationLogger(conn, logger=logger),
+                admission_window=_track_window,
+            )
+        assert len(list(backup_dir.glob("aps_backup_*.db"))) == MIN_KEEP_BACKUPS + 3
+        job_map = {item.job_key: item for item in SystemJobStateRepository(conn).list_all()}
+        assert SystemMaintenanceService.JOB_AUTO_BACKUP_CLEANUP not in job_map
+        assert SystemMaintenanceService.JOB_AUTO_LOG_CLEANUP in job_map
+        assert conn.execute("SELECT COUNT(*) FROM OperationLogs").fetchone()[0] < 65
+        assert len(window_entries) == 1
+        pause_warnings_after_round1 = caplog.text.count("reason=auto_backup_failed_this_round")
+        assert pause_warnings_after_round1 == 1
+
+        # 2) 11 秒后再次检查（备份未到期、日志清理未到期、备份清理到期但被历史失败暂停）→ 预判直接过滤，0 进维护窗、0 刷屏、0 删备份。
+        current_time[0] = base_now + timedelta(seconds=11)
+        with caplog.at_level(logging.WARNING, logger=logger.name):
+            SystemMaintenanceService.run_if_due(
+                conn,
+                db_path=db_path,
+                backup_dir=str(backup_dir),
+                backup_keep_days_default=60,
+                logger=logger,
+                op_logger=OperationLogger(conn, logger=logger),
+                admission_window=_track_window,
+            )
+        assert len(window_entries) == 1
+        assert len(list(backup_dir.glob("aps_backup_*.db"))) == MIN_KEEP_BACKUPS + 3
+        assert caplog.text.count("reason=auto_backup_failed_this_round") == pause_warnings_after_round1
+
+        # 3) 关闭自动备份再重新开启（仍留上次失败记录、未到期）→ 仍暂停备份清理；合法关闭（"no"）→ 放行清理。
+        with conn:
+            SystemConfigRepository(conn).set("auto_backup_enabled", "no")
+        with conn:
+            SystemConfigRepository(conn).set("auto_backup_enabled", "yes")
+        SystemMaintenanceService.run_if_due(
+            conn,
+            db_path=db_path,
+            backup_dir=str(backup_dir),
+            backup_keep_days_default=60,
+            logger=logger,
+            op_logger=OperationLogger(conn, logger=logger),
+            admission_window=_track_window,
+        )
+        assert len(window_entries) == 1
+        assert len(list(backup_dir.glob("aps_backup_*.db"))) == MIN_KEEP_BACKUPS + 3
+
+        # 合法关闭 auto_backup_enabled="no"：备份清理立刻放行并保留最近 MIN_KEEP_BACKUPS 份。
+        with conn:
+            SystemConfigRepository(conn).set("auto_backup_enabled", "no")
+        SystemMaintenanceService.run_if_due(
+            conn,
+            db_path=db_path,
+            backup_dir=str(backup_dir),
+            backup_keep_days_default=60,
+            logger=logger,
+            op_logger=OperationLogger(conn, logger=logger),
+            admission_window=_track_window,
+        )
+        assert len(window_entries) == 2
+        assert len(list(backup_dir.glob("aps_backup_*.db"))) == MIN_KEEP_BACKUPS
+
+        # 4) 重新开启自动备份 + 新增过期旧备份 + 间隔到期后备份恢复成功（partial 算成功落地）→ 当轮同时放行清理！
+        extra_old = backup_dir / "aps_backup_20240101_000000_auto.db"
+        extra_old.write_bytes(b"old")
+        os.utime(extra_old, (old_ts, old_ts))
+        with conn:
+            SystemConfigRepository(conn).set("auto_backup_enabled", "yes")
+        current_time[0] = base_now + timedelta(minutes=61)
+
+        def _ok_backup(self, suffix="auto"):
+            out = os.path.join(self.backup_dir, f"aps_backup_20261226_110100_{suffix}.db")
+            with open(out, "wb") as fh:
+                fh.write(b"new-good-backup")
+            now_ts = current_time[0].timestamp()
+            os.utime(out, (now_ts, now_ts))
+            return out
+
+        real_stat = os.stat
+        stat_failed_once = [False]
+
+        def _stat_fail_only_new_backup(path, *args, **kwargs):
+            if str(path).endswith("aps_backup_20261226_110100_auto.db") and not stat_failed_once[0]:
+                stat_failed_once[0] = True
+                raise OSError("stat transient")
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(backup_task.BackupManager, "backup", _ok_backup)
+        monkeypatch.setattr(backup_task.os, "stat", _stat_fail_only_new_backup)
+        SystemMaintenanceService.run_if_due(
+            conn,
+            db_path=db_path,
+            backup_dir=str(backup_dir),
+            backup_keep_days_default=60,
+            logger=logger,
+            op_logger=OperationLogger(conn, logger=logger),
+            admission_window=nullcontext,
+        )
+        assert not extra_old.exists()
+        assert (backup_dir / "aps_backup_20261226_110100_auto.db").exists()
+        jobs_after_partial = {item.job_key: item for item in SystemJobStateRepository(conn).list_all()}
+        st = jobs_after_partial.get(SystemMaintenanceService.JOB_AUTO_BACKUP)
+        cleanup_st = jobs_after_partial.get(SystemMaintenanceService.JOB_AUTO_BACKUP_CLEANUP)
+        assert st is not None and st.last_run_detail is not None
+        assert cleanup_st is not None
+        assert json.loads(st.last_run_detail)["status"] == "partial"
+
+        # 5) partial 落地后推进 11 分钟（备份未到期、清理到期）→ 历史成功判定放行清理，删掉超出保底数的最旧过期备份。
+        next_old = backup_dir / "aps_backup_20230101_000000_auto.db"
+        next_old.write_bytes(b"oldest")
+        os.utime(next_old, (old_ts, old_ts))
+        current_time[0] = base_now + timedelta(minutes=72)
+        SystemMaintenanceService.run_if_due(
+            conn,
+            db_path=db_path,
+            backup_dir=str(backup_dir),
+            backup_keep_days_default=60,
+            logger=logger,
+            op_logger=OperationLogger(conn, logger=logger),
+            admission_window=nullcontext,
+        )
+        assert not next_old.exists()
+        jobs_after_next = {item.job_key: item for item in SystemJobStateRepository(conn).list_all()}
+        assert jobs_after_next[SystemMaintenanceService.JOB_AUTO_BACKUP].last_run_time == st.last_run_time
+        assert (
+            jobs_after_next[SystemMaintenanceService.JOB_AUTO_BACKUP_CLEANUP].last_run_time != cleanup_st.last_run_time
+        )

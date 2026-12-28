@@ -33,6 +33,7 @@ from web.runtime_host import (
     install_wall_clock,
 )
 
+from .app_config import BACKUP_IMPORT_PATH, ApsRequest
 from .app_config import config as _config_map
 from .json_provider import StrictJSONProvider
 from .launcher_observability import launcher_log_warning
@@ -77,12 +78,13 @@ _DEFERRED_DB_ENDPOINTS = frozenset(
     {
         ("POST", "/api/workbench/v1/scheduling/runs/preview"),
         ("GET", "/api/workbench/v1/dashboard"),
+        ("POST", BACKUP_IMPORT_PATH),
     }
 )
+# 按 Flask endpoint 名豁免开库的路径参数路由（如内存态排产进度轮询 0 开库）。
+_DEFERRED_DB_ROUTE_ENDPOINTS = frozenset({"workbench.get_scheduling_run"})
 # 路由在完成纯内存准入后自行执行维护锁门禁与按需开库；挂 g.app_logger 并保留 after_request 空闲维护。
 _SELF_GATED_ENDPOINTS = frozenset({("POST", "/api/workbench/v1/system/config/save")})
-# 纯内存释放端点：保留 WSGI 请求排空屏障与 g.app_logger，跳过文件维护锁、开库与空闲维护触发。
-_MEMORY_ONLY_ENDPOINTS = frozenset({("POST", "/api/workbench/v1/calendar/range/release")})
 
 
 def resolve_startup_debug_flag() -> bool:
@@ -98,15 +100,14 @@ def _app_log_once(app: Flask, key: str, message: str, *args: Any) -> None:
     app.logger.warning(message, *args)
 
 
-def _runtime_path_config(*, base_dir: str) -> Dict[str, Any]:
+def _runtime_path_config(*, base_dir: str, sample_mode: bool = False) -> Dict[str, Any]:
     values: Dict[str, Any] = {"BASE_DIR": base_dir}
-    if os.path.isfile(os.path.join(base_dir, "aps-complex-sample.txt")):
+    if sample_mode:
         values["WORKBENCH_INSTANCE_LABEL"] = "复杂样例 · 独立数据"
     paths = resolve_runtime_paths(base_dir)
     values["DATABASE_PATH"] = paths.database_path
     values["LOG_DIR"] = paths.log_dir
     values["BACKUP_DIR"] = paths.backup_dir
-    values["EXCEL_TEMPLATE_DIR"] = paths.excel_template_dir
     return values
 
 
@@ -119,9 +120,9 @@ class StartupContext:
     restore_check: StartupRestoreCheck
 
 
-def _build_startup_context(*, base_dir: str) -> StartupContext:
+def _build_startup_context(*, base_dir: str, sample_mode: bool = False) -> StartupContext:
     cfg_class = resolve_config_class(_config_map)
-    path_config = _runtime_path_config(base_dir=base_dir)
+    path_config = _runtime_path_config(base_dir=base_dir, sample_mode=sample_mode)
     # 普通宿主与恢复宿主共用这套文件日志；它只建日志目录和文件，不碰数据库。
     # 打包宿主没有 stderr，恢复分流记下的维护记录损坏原因只能靠这里落盘。
     app_logger = AppLogger(
@@ -141,9 +142,11 @@ def _build_startup_context(*, base_dir: str) -> StartupContext:
     )
 
 
-def try_build_cold_recovery_app(*, base_dir: str) -> Tuple[Optional[ColdSystemRestoreRecoveryApp], StartupContext]:
+def try_build_cold_recovery_app(
+    *, base_dir: str, sample_mode: bool = False
+) -> Tuple[Optional[ColdSystemRestoreRecoveryApp], StartupContext]:
     """Check the external maintenance journal before constructing Flask; return a pure WSGI host if recovery is needed."""
-    startup_context = _build_startup_context(base_dir=base_dir)
+    startup_context = _build_startup_context(base_dir=base_dir, sample_mode=sample_mode)
     if not startup_context.restore_check.recovery_required:
         return None, startup_context
     cfg_class = startup_context.cfg_class
@@ -163,21 +166,14 @@ def try_build_cold_recovery_app(*, base_dir: str) -> Tuple[Optional[ColdSystemRe
     return host, startup_context
 
 
-def should_use_runtime_reloader(debug: bool, frozen: Optional[bool] = None) -> bool:
-    is_frozen = bool(getattr(sys, "frozen", False)) if frozen is None else bool(frozen)
-    return bool(debug) and not is_frozen
+def should_use_runtime_reloader(debug: bool) -> bool:
+    return bool(debug) and not bool(getattr(sys, "frozen", False))
 
 
-def should_own_runtime_resources(
-    debug: bool,
-    frozen: Optional[bool] = None,
-    run_main: Optional[str] = None,
-) -> bool:
-    is_frozen = bool(getattr(sys, "frozen", False)) if frozen is None else bool(frozen)
-    if not should_use_runtime_reloader(debug=bool(debug), frozen=is_frozen):
+def should_own_runtime_resources(debug: bool) -> bool:
+    if not should_use_runtime_reloader(bool(debug)):
         return True
-    marker = os.environ.get("WERKZEUG_RUN_MAIN") if run_main is None else run_main
-    return str(marker or "").strip().lower() == "true"
+    return str(os.environ.get("WERKZEUG_RUN_MAIN") or "").strip().lower() == "true"
 
 
 def _run_exit_backup() -> bool:
@@ -262,7 +258,6 @@ def _ensure_runtime_dirs(app: Flask) -> None:
         os.makedirs(db_dir, exist_ok=True)
     os.makedirs(app.config["LOG_DIR"], exist_ok=True)
     os.makedirs(app.config["BACKUP_DIR"], exist_ok=True)
-    os.makedirs(app.config["EXCEL_TEMPLATE_DIR"], exist_ok=True)
 
 
 def _register_all_blueprints(app: Flask) -> None:
@@ -325,14 +320,14 @@ def _register_request_db_hooks(app: Flask) -> None:
         if req_path.startswith("/static") or req_path in {"/system/health", "/system/runtime/shutdown"}:
             return
         endpoint = (request.method, req_path)
-        if endpoint in _MEMORY_ONLY_ENDPOINTS or endpoint in _SELF_GATED_ENDPOINTS:
+        if endpoint in _SELF_GATED_ENDPOINTS:
             g.app_logger = current_app.logger
             return
         blocked = check_request_maintenance_gate(app)
         if blocked is not None:
             return blocked
         g.app_logger = current_app.logger
-        if endpoint in _DEFERRED_DB_ENDPOINTS:
+        if endpoint in _DEFERRED_DB_ENDPOINTS or request.endpoint in _DEFERRED_DB_ROUTE_ENDPOINTS:
             return
         ensure_request_db(app)
 
@@ -356,7 +351,7 @@ def _register_after_request_hooks(app: Flask) -> None:
             and resp.status_code < 400
             and not request.path.startswith("/static/")
             and request.path not in {"/system/health", "/system/runtime/shutdown"}
-            and (request.method, request.path) not in _MEMORY_ONLY_ENDPOINTS
+            and not (request.endpoint == "workbench.get_scheduling_run" and "db" not in g)
         ):
             call_on_workbench_request_close(runtime.request_maintenance_check)
         return resp
@@ -389,6 +384,7 @@ def create_app_core(*, startup_context: Optional[StartupContext] = None) -> Flas
     templates_dir = os.path.join(base_dir, "templates")
 
     app = Flask(__name__, static_folder=static_dir, template_folder=templates_dir)
+    app.request_class = ApsRequest
     app.json = StrictJSONProvider(app)
     install_runtime_host(app, request_shutdown=request_runtime_server_shutdown)
     install_wall_clock(app, datetime.now)

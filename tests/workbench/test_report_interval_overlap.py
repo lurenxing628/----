@@ -100,7 +100,7 @@ def test_excel_row_overlapping_an_earlier_row_is_rejected_on_its_own_row(field_a
     reading = api.read()
     template = api.client.post(
         BASE + "/files/template",
-        json={**reading["data"]["scope"], "snapshot_ref": reading["meta"]["snapshot_ref"], "new_rows_per_operation": 3},
+        json={**reading["data"]["scope"], "new_rows_per_operation": 3},
     )
     assert template.status_code == 200
     tpl_rows = [

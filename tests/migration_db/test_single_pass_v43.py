@@ -43,7 +43,7 @@ def test_single_pass_indexes_are_present_and_used_for_single_column_lookups(tmp_
     with database.get_connection(path) as conn:
         indexes = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
         assert set(ADDED) <= indexes
-        assert "idx_batch_operations_batch" in indexes
+        assert "idx_batch_ops_batch_seq_unique" in indexes
         assert "idx_part_operations_part" not in indexes
         for table, column, name in (
             ("BatchMaterials", "batch_id", "idx_batch_materials_batch"),
@@ -727,9 +727,9 @@ def _context_and_arrival(conn):
         (op_id, tpl_id, _TWO_DAYS_US, grp_ref, tpl_ref),
     )
     conn.executescript("""INSERT INTO Materials(material_id, name) VALUES ('MAT', 'Steel');
-        INSERT INTO BatchMaterials(id, batch_id, material_id, required_qty, reviewed_batch_quantity, quantity_review_required)
-            VALUES (1, 'B', 'MAT', 1, 5, 0);
-        INSERT INTO BatchMaterialArrivals(requirement_id, arrival_date, quantity) VALUES (1, '2026-10-15', 1);""")
+        INSERT INTO BatchMaterials(id, batch_id, material_id, required_micro, reviewed_batch_quantity, quantity_review_required)
+            VALUES (1, 'B', 'MAT', 1000000, 5, 0);
+        INSERT INTO BatchMaterialArrivals(requirement_id, arrival_date, qty_micro) VALUES (1, '2026-10-15', 1000000);""")
     assert conn.execute("SELECT merge_mode, total_us FROM BatchExternalContexts").fetchone()[:] == (
         "merged",
         _TWO_DAYS_US,
@@ -744,17 +744,38 @@ def _context_and_arrival(conn):
         ("BatchExternalContexts", "total_us", "0"),
         ("BatchExternalContexts", "total_us", "1.5"),
         ("BatchExternalContexts", "total_us", "'later'"),
-        ("BatchMaterialArrivals", "quantity", "'later'"),
-        ("BatchMaterialArrivals", "quantity", "9007199254740992"),
-        ("BatchMaterials", "required_qty", "0"),
-        ("BatchMaterials", "required_qty", "-1"),
-        ("BatchMaterials", "required_qty", "'later'"),
-        ("BatchMaterials", "required_qty", "9007199254740992"),
-        ("BatchMaterials", "required_qty", "NULL"),
-        ("BatchMaterials", "available_qty", "-0.1"),
-        ("BatchMaterials", "available_qty", "'later'"),
-        ("BatchMaterials", "available_qty", "9007199254740992"),
-        ("BatchMaterials", "available_qty", "NULL"),
+        ("BatchMaterialArrivals", "qty_micro", "0"),
+        ("BatchMaterialArrivals", "qty_micro", "-1"),
+        ("BatchMaterialArrivals", "qty_micro", "1000000000000000"),
+        ("BatchMaterialArrivals", "qty_micro", "1.5"),
+        ("BatchMaterialArrivals", "qty_micro", "'later'"),
+        ("BatchMaterialArrivals", "qty_micro", "NULL"),
+        ("BatchMaterialArrivals", "qty_rem", "-1"),
+        ("BatchMaterialArrivals", "qty_rem", "1"),
+        ("BatchMaterialArrivals", "qty_rem", "1.5"),
+        ("BatchMaterialArrivals", "qty_rem", "'later'"),
+        ("BatchMaterialArrivals", "qty_den", "0"),
+        ("BatchMaterialArrivals", "qty_den", "3"),
+        ("BatchMaterialArrivals", "qty_den", "'later'"),
+        ("BatchMaterialArrivals", "origin_id", "0"),
+        ("BatchMaterialArrivals", "origin_id", "-1"),
+        ("BatchMaterialArrivals", "origin_id", "1.5"),
+        ("BatchMaterialArrivals", "origin_id", "'later'"),
+        ("BatchMaterials", "required_micro", "0"),
+        ("BatchMaterials", "required_micro", "-1"),
+        ("BatchMaterials", "required_micro", "1000000000000000"),
+        ("BatchMaterials", "required_micro", "1.5"),
+        ("BatchMaterials", "required_micro", "'later'"),
+        ("BatchMaterials", "required_micro", "NULL"),
+        ("BatchMaterials", "required_rem", "1"),
+        ("BatchMaterials", "required_den", "3"),
+        ("BatchMaterials", "available_micro", "-1"),
+        ("BatchMaterials", "available_micro", "1000000000000000"),
+        ("BatchMaterials", "available_micro", "1.5"),
+        ("BatchMaterials", "available_micro", "'later'"),
+        ("BatchMaterials", "available_micro", "NULL"),
+        ("BatchMaterials", "available_rem", "1"),
+        ("BatchMaterials", "available_den", "3"),
         ("BatchMaterials", "reviewed_batch_quantity", "'later'"),
         ("BatchMaterials", "reviewed_batch_quantity", "1.5"),
         ("BatchMaterials", "reviewed_batch_quantity", "-1"),
@@ -770,17 +791,38 @@ def _context_and_arrival(conn):
         "zero-cycle",
         "fraction-cycle",
         "text-cycle",
+        "zero-arrival",
+        "negative-arrival",
+        "arrival-beyond-10^15",
+        "fraction-arrival",
         "text-arrival",
-        "arrival-beyond-2^53",
+        "null-arrival",
+        "negative-arrival-rem",
+        "arrival-rem-ge-den",
+        "fraction-arrival-rem",
+        "text-arrival-rem",
+        "zero-arrival-den",
+        "noncanonical-arrival-den",
+        "text-arrival-den",
+        "zero-origin-id",
+        "negative-origin-id",
+        "fraction-origin-id",
+        "text-origin-id",
         "zero-required",
         "negative-required",
+        "required-beyond-10^15",
+        "fraction-required",
         "text-required",
-        "required-beyond-2^53",
         "null-required",
+        "required-rem-ge-den",
+        "noncanonical-required-den",
         "negative-available",
+        "available-beyond-10^15",
+        "fraction-available",
         "text-available",
-        "available-beyond-2^53",
         "null-available",
+        "available-rem-ge-den",
+        "noncanonical-available-den",
         "text-review",
         "fraction-review",
         "negative-review",
@@ -792,10 +834,9 @@ def _context_and_arrival(conn):
     ],
 )
 def test_storage_types_frozen_external_context_and_arrival_quantity(tmp_path, table, column, value):
-    """外协上下文冻结的合并方式与整组周期取原外协组的同一值域；到料量取存储数量的同一规则 (0, 2**53-1]。
-    REAL 亲和存得下文本，原来的 ``quantity > 0`` 也拦不住文本（数字 < 文本），列上的 CHECK 拦住。
-    物料核对记下的批次数量就是当时的批次数量，取同一规则 1..2**53-1 且必填：INTEGER 亲和存得下 1.5 和文本，
-    原来的 ``batch_quantity >= 0`` 都放行。"""
+    """外协上下文冻结的合并方式与整组周期取原外协组的同一值域；物料需求量、已有到料量与分批到料量按精确三整数列
+    定型（``micro`` 在 ``[0, 10^15)``、``0 <= rem < den <= 2^53-1`` 且 ``rem > 0 OR den = 1``），``origin_id`` 可空正整数。
+    物料核对记下的批次数量取同一规则 1..2**53-1 且与待复核标志互斥。"""
     import sqlite3
 
     path = str(tmp_path / "contexts.db")
@@ -805,6 +846,37 @@ def test_storage_types_frozen_external_context_and_arrival_quantity(tmp_path, ta
         _context_and_arrival(conn)
         with pytest.raises(sqlite3.IntegrityError, match="(CHECK|NOT NULL) constraint failed"):
             conn.execute("UPDATE " + table + " SET " + column + " = " + value)
+
+
+@pytest.mark.parametrize(
+    ("table", "prefix"),
+    [
+        ("BatchMaterialArrivals", "qty"),
+        ("BatchMaterials", "required"),
+        ("BatchMaterials", "available"),
+    ],
+    ids=["arrival-qty", "material-required", "material-available"],
+)
+def test_storage_exact_qty_denominator_bound_and_canonical_rem_den(tmp_path, table, prefix):
+    """三整数列分母上限 ``DEN_MAX`` 必须在 ``rem > 0`` 时独立验证，避免被 ``rem=0 -> den=1`` 遮蔽。"""
+    import sqlite3
+
+    from core.models.exact_qty import DEN_MAX
+
+    path = str(tmp_path / "exact_qty_den.db")
+    ensure_schema(path, LOGGER)
+    expected_micro = 0 if prefix == "available" else 1_000_000
+    update = f"UPDATE {table} SET {prefix}_rem = ?, {prefix}_den = ?"
+    with database.get_connection(path) as conn:
+        _plan(conn)
+        _context_and_arrival(conn)
+        conn.execute(update, (1, DEN_MAX))
+        stored = conn.execute(f"SELECT {prefix}_micro, {prefix}_rem, {prefix}_den FROM {table}").fetchone()
+        assert stored is not None and tuple(stored) == (expected_micro, 1, DEN_MAX)
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+            conn.execute(update, (1, DEN_MAX + 1))
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+            conn.execute(update, (0, 3))
 
 
 @pytest.mark.parametrize(
@@ -829,7 +901,8 @@ def test_storage_types_batch_quantity_as_every_writer_admits_it(tmp_path, value)
 
 
 def test_storage_keeps_every_frozen_context_mode_and_in_range_arrival(tmp_path):
-    """两种合并方式、没有外协组时的 NULL、100 年整组周期、小数与 2**53-1 的到料量、1 到 2**53-1 的核对批量都收。"""
+    """两种合并方式、没有外协组时的 NULL、100 年整组周期、精确三整数数量（含亚微份额与上限）、可空正整数 origin_id、
+    以及 1 到 2**53-1 的核对批量都收。"""
     path = str(tmp_path / "contexts.db")
     ensure_schema(path, LOGGER)
     with database.get_connection(path) as conn:
@@ -839,11 +912,32 @@ def test_storage_keeps_every_frozen_context_mode_and_in_range_arrival(tmp_path):
             conn.execute("UPDATE BatchExternalContexts SET merge_mode = " + value)
         for value in ("1", str(_CYCLE_US_MAX), "NULL"):
             conn.execute("UPDATE BatchExternalContexts SET total_us = " + value)
-        for value in ("0.25", "9007199254740991"):
-            conn.execute("UPDATE BatchMaterialArrivals SET quantity = " + value)
-            conn.execute("UPDATE BatchMaterials SET required_qty = " + value)
-        for value in ("0", "0.25", "9007199254740991"):
-            conn.execute("UPDATE BatchMaterials SET available_qty = " + value)
+        for micro, rem, den in (
+            (0, 3, 10),
+            (333_333, 1, 3),
+            (250_000, 0, 1),
+            (999_999_999_999_999, 1, 9_007_199_254_740_991),
+        ):
+            conn.execute(
+                "UPDATE BatchMaterialArrivals SET qty_micro = ?, qty_rem = ?, qty_den = ?",
+                (micro, rem, den),
+            )
+            conn.execute(
+                "UPDATE BatchMaterials SET required_micro = ?, required_rem = ?, required_den = ?",
+                (micro, rem, den),
+            )
+        for origin_id in (1, None):
+            conn.execute("UPDATE BatchMaterialArrivals SET origin_id = ?", (origin_id,))
+        for micro, rem, den in (
+            (0, 0, 1),
+            (0, 3, 10),
+            (250_000, 0, 1),
+            (999_999_999_999_999, 1, 9_007_199_254_740_991),
+        ):
+            conn.execute(
+                "UPDATE BatchMaterials SET available_micro = ?, available_rem = ?, available_den = ?",
+                (micro, rem, den),
+            )
         for value in ("1", "9007199254740991"):
             conn.execute(
                 "UPDATE BatchMaterials SET reviewed_batch_quantity = " + value + ", quantity_review_required = 0"
@@ -958,8 +1052,8 @@ def test_empty_file_db_bootstraps_current_version_in_single_pass(tmp_path):
         assert version_row is not None and version_row[0] == CURRENT_SCHEMA_VERSION
 
 
-def test_storage_types_operation_names_and_piece_ids(tmp_path):
-    """PartOperations/BatchOperations 的 op_type_name 保留引号录入的首尾空格原文但禁空串与纯空白串；BatchOperations.piece_id 允许 NULL 与内部空格但禁空串与首尾空白。"""
+def test_storage_types_operation_names(tmp_path):
+    """PartOperations/BatchOperations 的 op_type_name 保留引号录入的首尾空格原文但禁空串与纯空白串。"""
     import sqlite3
 
     path = str(tmp_path / "op_text_checks.db")
@@ -982,13 +1076,6 @@ def test_storage_types_operation_names_and_piece_ids(tmp_path):
         for bad_name in ("", " \u3000 "):
             with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
                 conn.execute("UPDATE BatchOperations SET op_type_name = ? WHERE id = 1", (bad_name,))
-
-        for legal_piece in (None, "P 1"):
-            conn.execute("UPDATE BatchOperations SET piece_id = ? WHERE id = 1", (legal_piece,))
-            assert conn.execute("SELECT piece_id FROM BatchOperations WHERE id = 1").fetchone()[0] == legal_piece
-        for bad_piece in ("", " P1 "):
-            with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
-                conn.execute("UPDATE BatchOperations SET piece_id = ? WHERE id = 1", (bad_piece,))
 
 
 def test_storage_keeps_every_operation_group_on_its_own_part(tmp_path):

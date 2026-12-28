@@ -103,11 +103,8 @@ class RestoreStatusTransport:
         return self._response(
             {
                 "ok": True,
-                "schema_version": 1,
                 "data": data,
-                "warnings": [],
                 "meta": {
-                    "source": "production",
                     "result_source": "external_maintenance_journal",
                     "request_ref": uuid.uuid4().hex,
                     "time_basis": "factory_local",

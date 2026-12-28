@@ -85,26 +85,6 @@ def _by_seq(conn, part_no):
     }
 
 
-def _stored(conn, part_no):
-    """库里这件零件的章，形状同 ``SettledPart.stamps`` 与 ``SettledPart.operations``。"""
-    part = dict(
-        conn.execute(
-            "SELECT route_confirmed_at, source_confirmed_at, hours_confirmed_at FROM Parts WHERE part_no=?", (part_no,)
-        ).fetchone()
-    )
-    operations = {
-        row["id"]: {"source_confirmed_at": row["source_confirmed_at"], "hours_confirmed_at": row["hours_confirmed_at"]}
-        for row in conn.execute(
-            "SELECT id, source_confirmed_at, hours_confirmed_at FROM PartOperations WHERE part_no=?", (part_no,)
-        )
-    }
-    return part, operations
-
-
-def _returned(settled, part_no):
-    return settled[part_no].stamps, settled[part_no].operations
-
-
 def _revisions(conn):
     return dict(
         conn.execute(
@@ -116,12 +96,10 @@ def _revisions(conn):
 def test_an_internal_part_with_its_hours_filled_settles_every_stamp_at_once_and_zero_unit_hours_count(conn):
     _add_part(conn, "P1", _internal(10), _internal(20, setup=0, unit=0))
 
-    settled = settle_part_workflows(conn, {"P1"}, now=T1)
+    settle_part_workflows(conn, {"P1"}, now=T1)
 
     assert _part_stamps(conn, "P1") == (S1, S1, S1)
     assert _by_seq(conn, "P1") == {10: (S1, S1), 20: (S1, S1)}
-    assert settled["P1"].flipped
-    assert _returned(settled, "P1") == _stored(conn, "P1")
 
 
 @pytest.mark.parametrize(
@@ -134,11 +112,10 @@ def test_an_internal_part_with_its_hours_filled_settles_every_stamp_at_once_and_
 def test_an_operation_waiting_for_a_choice_stops_its_part_at_source(conn, pending):
     _add_part(conn, "P1", _internal(10), pending)
 
-    settled = settle_part_workflows(conn, ["P1"], now=T1)
+    settle_part_workflows(conn, ["P1"], now=T1)
 
     assert _part_stamps(conn, "P1") == (S1, None, None)
     assert _by_seq(conn, "P1") == {10: (S1, S1), 20: (None, None)}
-    assert _returned(settled, "P1") == _stored(conn, "P1")
 
 
 def test_merged_segment_members_take_their_hours_from_the_segment_while_a_lone_outsourced_operation_needs_its_cycle(
@@ -196,20 +173,17 @@ def test_a_supplier_leaving_clears_both_stamps_of_what_uses_it_and_its_return_st
         conn.execute(sql)
     affected = repo.part_nos_using_suppliers(["S-HEAT"])
     assert affected == ["P1"]
-    withdrawn = settle_part_workflows(conn, affected, now=T2)
+    settle_part_workflows(conn, affected, now=T2)
 
     assert _part_stamps(conn, "P1") == (S1, None, None)
     assert _by_seq(conn, "P1") == {10: (S1, S1), 20: (None, None)}
-    assert withdrawn["P1"].flipped
-    assert _returned(withdrawn, "P1") == _stored(conn, "P1")
 
     for sql in restore:
         conn.execute(sql)
-    restored = settle_part_workflows(conn, repo.part_nos_using_suppliers(["S-HEAT"]), now=T3)
+    settle_part_workflows(conn, repo.part_nos_using_suppliers(["S-HEAT"]), now=T3)
 
     assert _part_stamps(conn, "P1") == (S1, S3, S3)
     assert _by_seq(conn, "P1") == {10: (S1, S1), 20: (S3, S3)}
-    assert _returned(restored, "P1") == _stored(conn, "P1")
     assert _part_stamps(conn, "P2") == (S1, S1, S1)
 
 
@@ -224,40 +198,34 @@ def test_soft_deleted_operations_lose_their_stamps_and_the_part_follows_its_acti
     assert _part_stamps(conn, "P1") == (S1, S2, S2)
 
     _soft_delete(conn, "P1", 30)
-    settled = settle_part_workflows(conn, ["P1"], now=T3)
-    assert settled["P1"].flipped
+    settle_part_workflows(conn, ["P1"], now=T3)
     assert _by_seq(conn, "P1") == {10: (S1, S1), 20: (None, None), 30: (None, None)}
     assert _part_stamps(conn, "P1") == (S1, S2, S2)
 
     _soft_delete(conn, "P1", 10)
-    settled = settle_part_workflows(conn, ["P1"], now=T4)
+    settle_part_workflows(conn, ["P1"], now=T4)
     assert _part_stamps(conn, "P1") == (None, None, None)
     assert _by_seq(conn, "P1") == {10: (None, None), 20: (None, None), 30: (None, None)}
-    assert _returned(settled, "P1") == _stored(conn, "P1")
 
 
 def test_settling_facts_that_already_match_their_stamps_writes_nothing(conn):
     _add_part(conn, "P1")
     changes = conn.total_changes
-    settled = settle_part_workflows(conn, ["P1"], now=T1)
+    settle_part_workflows(conn, ["P1"], now=T1)
     assert conn.total_changes == changes
-    assert not settled["P1"].flipped
-    assert _returned(settled, "P1") == (
-        {"route_confirmed_at": None, "source_confirmed_at": None, "hours_confirmed_at": None},
-        {},
-    )
+    assert _part_stamps(conn, "P1") == (None, None, None)
+    assert _by_seq(conn, "P1") == {}
 
     _add_part(conn, "P2", _internal(10), _external(20))
     settle_part_workflows(conn, ["P1", "P2"], now=T2)
     revisions, changes = _revisions(conn), conn.total_changes
 
-    settled = settle_part_workflows(conn, ["P1", "P2"], now=T3)
+    settle_part_workflows(conn, ["P1", "P2"], now=T3)
 
     assert conn.total_changes == changes
     assert _revisions(conn) == revisions
-    assert not settled["P1"].flipped and not settled["P2"].flipped
     assert _part_stamps(conn, "P2") == (S2, S2, S2)
-    assert _returned(settled, "P2") == _stored(conn, "P2")
+    assert _by_seq(conn, "P2") == {10: (S2, S2), 20: (S2, S2)}
 
 
 def _settle_reading(conn, part_nos, now):
@@ -265,10 +233,10 @@ def _settle_reading(conn, part_nos, now):
     statements = []
     conn.set_trace_callback(statements.append)
     try:
-        settled = settle_part_workflows(conn, part_nos, now=now)
+        settle_part_workflows(conn, part_nos, now=now)
     finally:
         conn.set_trace_callback(None)
-    return settled, [sql for sql in statements if sql.lstrip().upper().startswith(("SELECT", "WITH"))]
+    return [sql for sql in statements if sql.lstrip().upper().startswith(("SELECT", "WITH"))]
 
 
 def test_one_settlement_reads_the_templates_and_catalogs_once_however_many_parts_it_settles(conn):
@@ -282,17 +250,16 @@ def test_one_settlement_reads_the_templates_and_catalogs_once_however_many_parts
         groups=[("G3", 10, 20, 4 * DAY_US, "S-HEAT")],
     )
 
-    _settled, one_part_reads = _settle_reading(conn, ["P1"], T1)
-    settled, three_part_reads = _settle_reading(conn, ["P1", "P2", "P3"], T2)
+    one_part_reads = _settle_reading(conn, ["P1"], T1)
+    three_part_reads = _settle_reading(conn, ["P1", "P2", "P3"], T2)
 
     assert one_part_reads and len(three_part_reads) == len(one_part_reads)
-    assert not settled["P1"].flipped and settled["P2"].flipped and settled["P3"].flipped
     assert _part_stamps(conn, "P1") == (S1, S1, S1)
+    assert _by_seq(conn, "P1") == {10: (S1, S1), 20: (S1, S1)}
     assert _part_stamps(conn, "P2") == (S2, S2, None)
     assert _by_seq(conn, "P2") == {10: (S2, None), 20: (S2, S2)}
     assert _part_stamps(conn, "P3") == (S2, S2, S2)
-    for part_no in ("P1", "P2", "P3"):
-        assert _returned(settled, part_no) == _stored(conn, part_no)
+    assert _by_seq(conn, "P3") == {10: (S2, S2), 20: (S2, S2)}
 
 
 def test_reference_queries_name_each_part_whose_active_operations_use_the_supplier_or_op_type(conn):

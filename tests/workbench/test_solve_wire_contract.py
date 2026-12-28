@@ -23,24 +23,25 @@ import shutil
 from collections import Counter
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
 import pytest
 
 from core.infrastructure import wire_codec
-from core.models.duration import DAY_US
+from core.models.duration import DAY_US, HOUR_US
 from core.models.enums import SortStrategy
 from core.models.objective import OBJECTIVE_SPECS
 from core.models.workbench_load_limits import MAX_CALENDAR_DATES
+from core.services.execution.ledger_reader import project_loaded_operation
 from core.services.workbench.batch.pinning import WorkbenchBatchPinService
 from core.services.workbench.execution.production_report import WorkbenchProductionReportService
 from core.services.workbench.execution.progress import WorkbenchExecutionProgressService
 from core.services.workbench.facts.calendar_days import epoch_day
 from core.services.workbench.run.solve_outcome import decode_solve_outcome
-from core.services.workbench.run.solve_outcome_types import SolveCard, SolveOutcome, SolveSeedIssue
+from core.services.workbench.run.solve_outcome_types import SolveCard, SolveOutcome, SolveScope, SolveSeedIssue
 from core.services.workbench.run.solve_wire import (
     EncodedSolve,
+    SolveDirectory,
     encode_solve_request,
     quantize_weights,
     solve_calendar_horizon,
@@ -318,7 +319,7 @@ def _fill_issue_key(row: Any) -> str:
     return f"seed_code={row.code}" if isinstance(row, SolveSeedIssue) else row.code
 
 
-def card_snapshot(card: SolveCard) -> Dict[str, Any]:
+def card_snapshot(card: SolveCard, scopes: Sequence[SolveScope]) -> Dict[str, Any]:
     rejection = card.rejection
     snapshot: Dict[str, Any] = {
         "role": card.role,
@@ -342,10 +343,10 @@ def card_snapshot(card: SolveCard) -> Dict[str, Any]:
         snapshot.update(
             first_found_seq=plan.first_found_seq,
             origin=dict(plan.origin._asdict()),
-            metrics=dict(plan.metrics._asdict()),
+            metrics={"objective_scope": scopes[plan.scope_index].objective_scope, **plan.metrics._asdict()},
             resources=dict(plan.resources._asdict()),
             fill_op_ids=list(plan.fill_op_ids),
-            rush_batches=[[row.batch_id, row.unknown] for row in plan.rush_batches],
+            rush_batches=[[row.batch_id, row.unknown] for row in card.rush_batches],
             result_count=len(plan.results),
         )
     return snapshot
@@ -375,7 +376,7 @@ def outcome_snapshot(outcome: SolveOutcome) -> Dict[str, Any]:
             }
             for row in outcome.directions
         ],
-        "cards": [card_snapshot(card) for card in outcome.cards],
+        "cards": [card_snapshot(card, outcome.scopes) for card in outcome.cards],
     }
 
 
@@ -428,15 +429,19 @@ def test_wufenchang_greedy_outcomes_match_the_golden_snapshot(greedy):
 
 def test_wufenchang_greedy_outcomes_hit_their_branches(greedy):
     """快照锁住的各场景确实命中目标分支（非空有效命中）。"""
-    (free,) = greedy["free"].outcome.cards
+    free_outcome = greedy["free"].outcome
+    (free,) = free_outcome.cards
     assert free.plan is not None and len(free.plan.results) == _OPERATIONS and not free.failures
-    assert free.role is None and free.plan.metrics.objective_scope == "all_batches"
+    free_scope = free_outcome.scopes[free.plan.scope_index]
+    assert free.role is None and free_scope.objective_scope == "all_batches"
+    assert free_scope.components_known and free_scope.is_complete and len(free_scope.op_ids) == _OPERATIONS
     assert free.plan.metrics.changeover_count > 100 and free.plan.origin.phase == "construct"
     (stress,) = greedy["free_stress"].outcome.cards
     assert stress.plan is not None and stress.failures and stress.plan.metrics.overdue_count > 0
     assert len(stress.plan.results) + len(stress.failures) == _OPERATIONS
 
-    chassis = greedy["chassis"].outcome
+    chassis_solved = greedy["chassis"]
+    chassis = chassis_solved.outcome
     insert_only, rush, reopt = chassis.cards
     assert [card.role for card in chassis.cards] == ["insert_only", "rush_minimal_shift", "global_reoptimize"]
     assert (
@@ -445,6 +450,13 @@ def test_wufenchang_greedy_outcomes_hit_their_branches(greedy):
     assert rush.plan is not None and rush.cut_status == "latest_feasible"
     assert len(rush.plan.fill_op_ids) < len(insert_only.plan.fill_op_ids)
     assert reopt.reused_from == "rush_minimal_shift" and chassis.selected_card_index == 1
+    assert reopt.plan is rush.plan
+    assert len(chassis_solved.run.response.solve_plans) < len(chassis_solved.run.response.solve_cards)
+    for card in chassis.cards:
+        assert card.plan is not None
+        scope = chassis.scopes[card.plan.scope_index]
+        assert scope.objective_scope == "all_batches" and scope.components_known and scope.is_complete
+        assert len(scope.op_ids) == _OPERATIONS and len(scope.batch_ids) == _BATCHES
     assert len(insert_only.plan.results) + len(insert_only.plan.fill_op_ids) == _OPERATIONS
 
     stressed = greedy["chassis_stress"].outcome
@@ -453,9 +465,7 @@ def test_wufenchang_greedy_outcomes_hit_their_branches(greedy):
     }
     assert stressed.cards[0].plan is None
     late = stressed.cards[1]
-    assert (
-        late.plan is not None and late.cut_status == "all_released_unmet" and late.plan.rush_batches and late.failures
-    )
+    assert late.plan is not None and late.cut_status == "all_released_unmet" and late.rush_batches and late.failures
 
     orders = {name: batch_dispatch_order(greedy["free_" + name]) for name in _WEIGHTED}
     assert all(len(order) == _BATCHES for order in orders.values()) and len(set(map(tuple, orders.values()))) == 2
@@ -720,7 +730,6 @@ def test_wufenchang_k2_completed_continuation_and_outside_occupancies(wufenchang
     database = tmp_path / "aps.db"
     shutil.copyfile(wufenchang_databases["chassis"], database)
     report_now = datetime(2026, 12, 22, 11, 0)
-    noop = SimpleNamespace(confirm=lambda _snap: None, confirm_live=lambda: None)
     with open_database(database) as conn:
         assert conn.execute("UPDATE Operators SET max_concurrent_machines = 2 WHERE status = 'active'").rowcount > 0
         conn.commit()
@@ -745,12 +754,22 @@ def test_wufenchang_k2_completed_continuation_and_outside_occupancies(wufenchang
         def report_create(task_ref: str, payload: Dict[str, Any]) -> None:
             nonlocal req_seq
             req_seq += 1
+            with writer.ledger.read_snapshot() as scope:
+                op_ref = writer.ledger.repo.task_headers({task_ref})[task_ref]["operation_ref"]
+                proj = project_loaded_operation(writer.ledger.load(scope, (op_ref,), include_history=False), op_ref)
+            expected_summary = {
+                "task_ref": task_ref,
+                "execution_state": proj.execution_state,
+                "active_report_count": len(proj.reports),
+                "known_completed_quantity": proj.known_completed_quantity,
+                "unknown_quantity_count": proj.unknown_record_count,
+                "open_pause_ref": None if proj.open_pause is None else proj.open_pause.pause_ref,
+            }
             res = writer.execute(
                 "create",
                 task_ref,
-                payload,
+                {**payload, "expected_summary": expected_summary},
                 request_key=f"solve-wire-k2-exec-{req_seq:04d}",
-                admit_context=lambda *_: noop,
             )
             assert res["result"] == "committed", res
 
@@ -946,7 +965,7 @@ def test_graph_search_enabled_greedy_and_improve_run_graph_ready_deterministical
         with business_input(conn, settings, **dict(_IMPROVE, graph_analysis_mode="on")) as business:
             runs = [solve(business, stderr_path=stderr, gomaxprocs=procs) for procs in _GOMAXPROCS]
     request = greedy_run.encoded.request
-    assert request.graph_search_enabled and not any(row.has_piece for row in request.solve_ops)
+    assert request.graph_search_enabled
     (only,) = greedy_run.outcome.cards
     assert only.plan is not None and len(only.plan.results) == _OPERATIONS
     assert greedy_run.outcome.stop_reason == "greedy_single_construction" and greedy_run.outcome.consumed_decodes == 1
@@ -959,3 +978,310 @@ def test_graph_search_enabled_greedy_and_improve_run_graph_ready_deterministical
         if stage.phase == "graph_ready"
     ]
     assert graph_ready and sum(graph_ready) > 0
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# 跨语言诊断流（独立于可跳过的本地大型黄金夹具）：核对混合不可用卡 / 被拒卡 / 有效方案卡下的逐卡永久工序编号、
+# 原因码、截止时间与隔离根，锁定 Go 响应与 Python 解码两端的方案段优先 + 拒绝段后缀流顺序契约。
+
+_DIAG_DAY0 = epoch_day(date(2026, 9, 9))
+_DIAG_DAY_BASE_US = _DIAG_DAY0 * DAY_US
+
+
+def _diag_op(
+    batch_idx: int,
+    op_id: int,
+    seq: int,
+    rank: int,
+    *,
+    role: int = wire_codec.SOLVE_OP_PENDING,
+    work_us: int = HOUR_US,
+    has_operator: bool = False,
+    operator_idx: int = 0,
+    has_first_start: bool = False,
+    first_start_us: int = 0,
+    pred_count: int = 0,
+) -> wire_codec.SolveOpRow:
+    return wire_codec.SolveOpRow(
+        batch_idx=batch_idx,
+        op_id=op_id,
+        seq=seq,
+        ref_rank=rank,
+        order_rank=rank,
+        role=role,
+        external=False,
+        point_eligible=False,
+        has_work_type=True,
+        work_type_idx=0,
+        has_ext_group=False,
+        ext_group_idx=0,
+        has_machine=False,
+        machine_idx=0,
+        has_operator=has_operator,
+        operator_idx=operator_idx,
+        work_us=work_us,
+        has_material_day=False,
+        material_day=0,
+        has_exec_release=False,
+        exec_release_us=0,
+        has_first_start=has_first_start,
+        first_start_us=first_start_us,
+        pred_count=pred_count,
+    )
+
+
+def test_chassis_failure_stream_preserves_per_card_op_ids_and_codes(tmp_path):
+    """混合不可用 A 卡 + 被拒 B 卡 + 有效 C 卡：经真实 aps-solver 求解与 decode_solve_outcome 核对每张卡的失败永久
+    工序编号与原因码（A 无诊断，B=[10, 40]，C=[40]），防止方案段与拒绝段诊断流错位串卡。"""
+    window_start = _DIAG_DAY_BASE_US + 8 * HOUR_US
+    request = wire_codec.SolveRequest(
+        algo_mode=wire_codec.SOLVE_ALGO_GREEDY,
+        search_depth_tier=wire_codec.SOLVE_DEPTH_FAST,
+        objective=wire_codec.SOLVE_OBJ_MIN_OVERDUE,
+        dispatch_mode=wire_codec.SOLVE_DISPATCH_SGS,
+        sort_strategy=wire_codec.SOLVE_SORT_DUE,
+        dispatch_rule=wire_codec.SOLVE_RULE_SLACK,
+        auto_assign=True,
+        priority_weight=160,
+        due_weight=160,
+        machine_count=2,
+        operator_count=1,
+        cal_first_day=_DIAG_DAY0 - 1,
+        cal_last_day=_DIAG_DAY0 + 2,
+        window_start_us=window_start,
+        window_end_excl_us=_DIAG_DAY_BASE_US + DAY_US,
+        cal_period_sets=[wire_codec.CalPeriodSetRow(1)],
+        cal_periods=[wire_codec.CalPeriodRow(480, 1020)],
+        cal_machines=[
+            wire_codec.CalMachineRow(wire_codec.CAL_RESOURCE_ACTIVE),
+            wire_codec.CalMachineRow(wire_codec.CAL_RESOURCE_ACTIVE),
+        ],
+        cal_operators=[wire_codec.CalOperatorRow(wire_codec.CAL_RESOURCE_ACTIVE, wire_codec.CAL_SHIFT_NONE, 0, 1)],
+        qual_machine_types=[wire_codec.RcMachineTypeInputRow(0, 0), wire_codec.RcMachineTypeInputRow(1, 1)],
+        solve_authorizations=[
+            wire_codec.SolveAuthorizationRow(0, 0, True, wire_codec.SOLVE_SKILL_EXPERT),
+            wire_codec.SolveAuthorizationRow(1, 0, False, wire_codec.SOLVE_SKILL_NORMAL),
+        ],
+        qual_operators=[wire_codec.RcOperatorInputRow(False)],
+        solve_batches=[
+            wire_codec.SolveBatchRow(
+                wire_codec.SOLVE_PRIORITY_NORMAL, True, _DIAG_DAY0, False, 0, window_start, True, False, 0
+            ),
+            wire_codec.SolveBatchRow(
+                wire_codec.SOLVE_PRIORITY_NORMAL, True, _DIAG_DAY0, False, 0, window_start, True, False, 0
+            ),
+            wire_codec.SolveBatchRow(
+                wire_codec.SOLVE_PRIORITY_NORMAL, True, _DIAG_DAY0, False, 0, window_start, False, False, 0
+            ),
+        ],
+        solve_ops=[
+            _diag_op(0, 10, 1, 0, work_us=HOUR_US),
+            _diag_op(
+                0,
+                20,
+                2,
+                1,
+                role=wire_codec.SOLVE_OP_HARD_SEED,
+                work_us=0,
+                has_first_start=True,
+                first_start_us=_DIAG_DAY_BASE_US + 10 * HOUR_US,
+                pred_count=1,
+            ),
+            _diag_op(1, 30, 1, 2, work_us=2 * HOUR_US),
+            _diag_op(2, 40, 1, 3, work_us=12 * HOUR_US),
+        ],
+        solve_preds=[wire_codec.SolvePredRow(0)],
+        solve_seeds=[
+            wire_codec.SolveSeedRow(
+                op_idx=1,
+                kind=wire_codec.SOLVE_SEED_COMPLETED,
+                has_machine=True,
+                machine_idx=0,
+                has_operator=True,
+                operator_idx=0,
+                start_us=_DIAG_DAY_BASE_US + 10 * HOUR_US,
+                end_us=_DIAG_DAY_BASE_US + 11 * HOUR_US,
+                seg_count=1,
+            )
+        ],
+        solve_seed_segs=[
+            wire_codec.SolveSeedSegRow(
+                machine_idx=0,
+                operator_idx=0,
+                start_us=_DIAG_DAY_BASE_US + 10 * HOUR_US,
+                end_us=_DIAG_DAY_BASE_US + 11 * HOUR_US,
+            )
+        ],
+        # op 10 原底盘落在只做工种 1 的 M1 上使 A 卡不可用；op 30 原底盘占满 M0 08:00-10:00 使 B 卡上 op 10 无法赶上 op 20。
+        solve_fills=[
+            wire_codec.SolveFillRow(
+                op_idx=0,
+                start_us=_DIAG_DAY_BASE_US + 8 * HOUR_US,
+                end_us=_DIAG_DAY_BASE_US + 9 * HOUR_US,
+                has_machine=True,
+                machine_idx=1,
+                has_operator=True,
+                operator_idx=0,
+            ),
+            wire_codec.SolveFillRow(
+                op_idx=2,
+                start_us=_DIAG_DAY_BASE_US + 8 * HOUR_US,
+                end_us=_DIAG_DAY_BASE_US + 10 * HOUR_US,
+                has_machine=True,
+                machine_idx=0,
+                has_operator=True,
+                operator_idx=0,
+            ),
+        ],
+    )
+    directory = SolveDirectory(
+        op_ids=(10, 20, 30, 40),
+        batch_ids=("B1", "B2", "B3"),
+        machines=("M0", "M1"),
+        operators=("O0",),
+        fill_op_ids=(10, 30),
+    )
+    run = run_solve(request, stderr_path=tmp_path / "aps-solver.stderr")
+    outcome = decode_solve_outcome(run.response, directory, elapsed_us=run.elapsed_us)
+
+    assert len(run.response.solve_plans) == 1 and len(run.response.solve_card_rejections) == 1
+    assert len(run.response.solve_failures) == 3
+    assert outcome.selected_card_index == 2
+    card_a, card_b, card_c = outcome.cards
+    assert (card_a.role, card_a.plan, card_a.rejection, card_a.failures, card_a.pre_exclusions) == (
+        "insert_only",
+        None,
+        None,
+        (),
+        (),
+    )
+    assert card_b.role == "rush_minimal_shift" and card_b.plan is None and card_b.rejection is not None
+    assert (
+        card_b.rejection.code,
+        card_b.rejection.op_id,
+        card_b.rejection.successor_op_id,
+        card_b.rejection.successor_start,
+        card_b.rejection.successor_basis,
+    ) == (
+        "candidate_predecessor_blocked_by_fixed_successor",
+        10,
+        20,
+        datetime(2026, 9, 9, 10, 0),
+        "actual",
+    )
+    assert [(row.op_id, row.code) for row in card_b.failures] == [
+        (10, "fixed_successor_deadline_exceeded"),
+        (40, "auto_assign_window_blocked"),
+    ]
+    assert card_c.role == "global_reoptimize" and card_c.plan is not None and card_c.rejection is None
+    assert sorted(row.op_id for row in card_c.plan.results) == [10, 30]
+    assert [(row.op_id, row.code) for row in card_c.failures] == [(40, "auto_assign_window_blocked")]
+
+
+def test_chassis_pre_exclusion_stream_preserves_per_card_op_ids_deadlines_and_roots(tmp_path):
+    """混合被拒 A/B 卡 + 有效 C 卡：经真实 aps-solver 求解与 decode_solve_outcome 核对每张卡的求解前预隔离永久工序编号、
+    原因码、固定后道截止时间与 40 → 30 隔离根（A/B=[10, 30, 40]，C=[30, 40]）。"""
+    window_start = _DIAG_DAY_BASE_US + 8 * HOUR_US
+    request = wire_codec.SolveRequest(
+        algo_mode=wire_codec.SOLVE_ALGO_GREEDY,
+        search_depth_tier=wire_codec.SOLVE_DEPTH_FAST,
+        objective=wire_codec.SOLVE_OBJ_MIN_OVERDUE,
+        dispatch_mode=wire_codec.SOLVE_DISPATCH_SGS,
+        sort_strategy=wire_codec.SOLVE_SORT_PRIORITY,
+        dispatch_rule=wire_codec.SOLVE_RULE_SLACK,
+        auto_assign=True,
+        priority_weight=160,
+        due_weight=160,
+        machine_count=1,
+        operator_count=2,
+        cal_first_day=_DIAG_DAY0 - 1,
+        cal_last_day=_DIAG_DAY0 + 3,
+        window_start_us=window_start,
+        window_end_excl_us=_DIAG_DAY_BASE_US + 2 * DAY_US,
+        # 时段集 0 为日班 08:00-17:00，时段集 1 为空班次（给视界内全休人员 O1）。
+        cal_period_sets=[wire_codec.CalPeriodSetRow(1), wire_codec.CalPeriodSetRow(0)],
+        cal_periods=[wire_codec.CalPeriodRow(480, 1020)],
+        cal_shift_profiles=[wire_codec.CalShiftProfileRow(_DIAG_DAY0 - 1, 1)],
+        cal_shift_days=[wire_codec.CalShiftDayRow(1)],
+        cal_machines=[wire_codec.CalMachineRow(wire_codec.CAL_RESOURCE_ACTIVE)],
+        cal_operators=[
+            wire_codec.CalOperatorRow(wire_codec.CAL_RESOURCE_ACTIVE, wire_codec.CAL_SHIFT_NONE, 0, 1),
+            wire_codec.CalOperatorRow(wire_codec.CAL_RESOURCE_ACTIVE, wire_codec.CAL_SHIFT_PROFILE, 0, 1),
+        ],
+        qual_machine_types=[wire_codec.RcMachineTypeInputRow(0, 0)],
+        solve_authorizations=[
+            wire_codec.SolveAuthorizationRow(0, 0, True, wire_codec.SOLVE_SKILL_EXPERT),
+            wire_codec.SolveAuthorizationRow(0, 1, False, wire_codec.SOLVE_SKILL_NORMAL),
+        ],
+        qual_operators=[wire_codec.RcOperatorInputRow(False), wire_codec.RcOperatorInputRow(False)],
+        solve_batches=[
+            wire_codec.SolveBatchRow(
+                wire_codec.SOLVE_PRIORITY_NORMAL, True, _DIAG_DAY0 + 2, False, 0, window_start, True, False, 0
+            ),
+            wire_codec.SolveBatchRow(
+                wire_codec.SOLVE_PRIORITY_NORMAL, True, _DIAG_DAY0 + 2, False, 0, window_start, False, False, 0
+            ),
+        ],
+        solve_ops=[
+            _diag_op(0, 10, 1, 0, work_us=HOUR_US, has_operator=True, operator_idx=0),
+            _diag_op(0, 20, 2, 1, work_us=HOUR_US, has_operator=True, operator_idx=0, pred_count=1),
+            _diag_op(1, 30, 1, 2, work_us=HOUR_US, has_operator=True, operator_idx=1),
+            _diag_op(1, 40, 2, 3, work_us=HOUR_US, has_operator=True, operator_idx=0, pred_count=1),
+        ],
+        solve_preds=[wire_codec.SolvePredRow(0), wire_codec.SolvePredRow(2)],
+        # op 20 保留原安排 08:00-09:00，使前道 op 10 在 A/B 卡上求解前即被固定后道截止隔离。
+        solve_fills=[
+            wire_codec.SolveFillRow(
+                op_idx=1,
+                start_us=_DIAG_DAY_BASE_US + 8 * HOUR_US,
+                end_us=_DIAG_DAY_BASE_US + 9 * HOUR_US,
+                has_machine=True,
+                machine_idx=0,
+                has_operator=True,
+                operator_idx=0,
+            )
+        ],
+    )
+    directory = SolveDirectory(
+        op_ids=(10, 20, 30, 40),
+        batch_ids=("B1", "B2"),
+        machines=("M0",),
+        operators=("O0", "O1"),
+        fill_op_ids=(20,),
+    )
+    run = run_solve(request, stderr_path=tmp_path / "aps-solver.stderr")
+    outcome = decode_solve_outcome(run.response, directory, elapsed_us=run.elapsed_us)
+
+    assert len(run.response.solve_plans) == 1 and len(run.response.solve_card_rejections) == 2
+    assert len(run.response.solve_card_pre_exclusions) == 8
+    assert outcome.selected_card_index == 2
+    card_a, card_b, card_c = outcome.cards
+    expected_rejected_pre = [
+        (10, "fixed_successor_deadline_exceeded", datetime(2026, 9, 9, 8, 0), None),
+        (30, "calendar_no_working_time", None, None),
+        (40, "predecessor_excluded", None, 30),
+    ]
+    for card, role in ((card_a, "insert_only"), (card_b, "rush_minimal_shift")):
+        assert card.role == role and card.plan is None and card.rejection is not None
+        assert (
+            card.rejection.code,
+            card.rejection.op_id,
+            card.rejection.successor_op_id,
+            card.rejection.successor_start,
+            card.rejection.successor_basis,
+        ) == (
+            "candidate_predecessor_blocked_by_fixed_successor",
+            10,
+            20,
+            datetime(2026, 9, 9, 8, 0),
+            "baseline_fill",
+        )
+        assert [(row.op_id, row.code, row.deadline, row.root_op_id) for row in card.pre_exclusions] == (
+            expected_rejected_pre
+        )
+    assert card_c.role == "global_reoptimize" and card_c.plan is not None and card_c.rejection is None
+    assert sorted(row.op_id for row in card_c.plan.results) == [10, 20]
+    assert [(row.op_id, row.code, row.deadline, row.root_op_id) for row in card_c.pre_exclusions] == [
+        (30, "calendar_no_working_time", None, None),
+        (40, "predecessor_excluded", None, 30),
+    ]

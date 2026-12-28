@@ -68,6 +68,11 @@ if not "%ERRORLEVEL%"=="0" (
   set "RC=11"
   goto :report
 )
+"%APS_GO%" -C solver_go run ./cmd/gatecheck -check-pe "%APS_SOLVER_STAGE%"
+if not "%ERRORLEVEL%"=="0" (
+  set "RC=11"
+  goto :report
+)
 
 rem 4) Clean old artifacts
 if exist build rmdir /s /q build >nul 2>&1
@@ -88,7 +93,6 @@ echo [build] Run PyInstaller (onedir)...
 "%APS_BUILD_PYTHON%" -m PyInstaller --noconfirm --clean --onedir --windowed ^
   --add-data "templates;templates" ^
   --add-data "static;static" ^
-  --add-data "templates_excel;templates_excel" ^
   --add-data "schema.sql;." ^
   --name "排产系统" ^
   app.py

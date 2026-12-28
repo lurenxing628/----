@@ -33,7 +33,6 @@ from core.infrastructure.maintenance_lock import (
 )
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_system import TERMINAL_STATES, MaintenanceAdmissionRejected
-from core.services.scheduler.schedule_lock import RUN_SCHEDULE_LOCK
 from core.services.workbench.facts.system_journal import (
     JOURNAL_UNREADABLE_READ,
     JournalReadError,
@@ -102,6 +101,7 @@ class WorkbenchSystemRestoreHost(SystemRestoreHost):
             "state": self._state,
             "job_ref": self._job_ref,
             "restart_required": self._state != "ready",
+            "restart_supported": bool(self.app.config.get("APS_RUNTIME_RESTART_SUPPORTED", False)),
             "automatic_resume": False,
             "operations_available": operations_available,
             "result_source": "external_maintenance_journal",
@@ -451,22 +451,16 @@ class WorkbenchSystemRestoreHost(SystemRestoreHost):
 
     def _restore(self, lease, service: SystemFileWorkspace, row, admitted, audit):
         self._confirm_host(lease)
-        lock = RUN_SCHEDULE_LOCK
-        if not lock.acquire(blocking=False):
-            raise RuntimeError("Original scheduler lock is still held after host drain")
-        try:
-            self._set_state("restoring", job_ref=row["job_ref"])
-            # The host is confirmed right before the result is atomically published with host state.
-            return service.finish_restore(
-                row,
-                admitted,
-                audit=audit,
-                confirm_host=lambda: self._confirm_host(lease),
-                publish_terminal=self._publish_restore_result,
-            )
-        finally:
-            lock.release()
+        self._set_state("restoring", job_ref=row["job_ref"])
+        # The host is confirmed right before the result is atomically published with host state.
         # The maintenance lease offers no resume: shutdown permanently closes this worker.
+        return service.finish_restore(
+            row,
+            admitted,
+            audit=audit,
+            confirm_host=lambda: self._confirm_host(lease),
+            publish_terminal=self._publish_restore_result,
+        )
 
     def _confirm_host(self, lease):
         self.verify()

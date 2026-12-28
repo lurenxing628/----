@@ -7,9 +7,9 @@ import sqlite3
 import sys
 import threading
 import time
-from contextlib import closing, contextmanager, nullcontext
-from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple
 
 import pytest
@@ -21,39 +21,39 @@ from core.infrastructure.schema_registry import schema_contract_issues
 from core.infrastructure.schema_structure import SchemaStructure
 from core.infrastructure.workbench_execution_ledger_schema import execution_ledger_contract_issues
 from core.models.duration import HOUR_US
-from core.models.enums import RUN_UNFINISHED_STATE_VALUES, enum_predicate
+from core.models.schedule_config_runtime_snapshot import default_schedule_config_archive
 from core.models.workbench_preflight import admit_preflight_input
 from core.services.execution.ledger_reader import ExecutionLedgerReadScope, project_loaded_fact_map
 from core.services.execution.projection import projection_resource_refs
-from core.services.workbench.execution.ledger import ExecutionLedgerService
-from core.services.workbench.facts.archived_capture import ArchivedFactsCapture
+from core.services.workbench.facts.archived_ledger_reader import ArchivedLedgerReader, ArchivedLedgerReadScope
 from core.services.workbench.facts.plan_closeout import closeout_scope
-from core.services.workbench.facts.production_capture import (
-    ProductionFactsCapture,
-    official_baseline,
-    resolve_active_scope,
-)
+from core.services.workbench.facts.production_capture import NamedTablesArchiveCapture, resolve_active_scope
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
-from core.services.workbench.facts.run_input_rows import admit_run_dispositions
 from core.services.workbench.facts.system_journal import system_journal_directory
-from core.services.workbench.history_entries import writer as history_writer
+from core.services.workbench.plan import official_persistence
 from core.services.workbench.run import worker as run_worker
 from core.services.workbench.run.candidate_adoption import WorkbenchRunCandidateAdoptionService
-from core.services.workbench.run.compute import compute_candidate_run
+from core.services.workbench.run.compute import compute_prepared_run
 from core.services.workbench.run.input import prepare_business_input, select_scope
 from core.services.workbench.run.jobs import WorkbenchRunService
 from core.services.workbench.run.jobs_facts import materialize_closure, run_execution_projections
 from core.services.workbench.run.preflight import PreflightService
-from core.services.workbench.run.preflight_facts import LivePreflightFacts
+from core.services.workbench.run.preflight_facts import ArchivedPreflightFacts, LivePreflightFacts
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from core.shared.local_datetime import us_to_iso
+from core.shared.refs import new_ref
 from data.repositories import schedule_repo
+from data.repositories.schedule_version_archive_repo import (
+    encode_deferred_operations,
+    encode_frozen_segments,
+    encode_version_batches,
+)
+from tests._support.schema_template import clone_schema_db
 from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests._support.sqlite_connection import open_test_connection
 from tests.workbench.wb_catalog_support import (
     LedgerCase,
     all_rows,
-    current_database,
     insert_row,
     seed_resources,
     typed_snapshot,
@@ -73,7 +73,6 @@ from web.routes.workbench.preflight import (
 from web.routes.workbench.run_candidate_adoption import register_run_candidate_adoption_routes
 from web.routes.workbench.run_candidates import register_run_candidate_routes
 from web.routes.workbench.scheduling_jobs import register_scheduling_job_routes
-from web.routes.workbench.write_context import admit_write_context, issue_write_context
 from web.runtime_host import install_wall_clock
 
 
@@ -111,7 +110,6 @@ CANDIDATE_ADOPT_BASE = "/api/workbench/v1/scheduling/candidates/"
 CANDIDATE_ADOPT_INTENT = {"reason": "Approved production plan", "declared_operator": "Declared operator"}
 CANDIDATE_ADOPT_KEY = "candidate-adoption-000001"
 PREFLIGHT_BASE = "/api/workbench/v1/scheduling/preflight"
-FIRST_READ = {"bind_snapshot": lambda scope, state: state, "require_scope": lambda *_a, **_kw: None}
 
 
 def run_connection(path):
@@ -197,41 +195,49 @@ class RunCase(LedgerCase):
             closeout = closeout_scope(
                 facts.capture.table("BatchOperations"),
                 set(selected),
-                facts.active_chassis_scope(scope.latest_version or 0).batch_ids,
+                facts.active_chassis_scope(scope.official_head["version"] or 0).batch_ids,
             )
             loaded = materialize_closure(facts, closeout)
         return run_execution_projections(run_input.dates.start, project_loaded_fact_map(loaded), facts=facts)
 
 
-def run_job_service(conn, enabled=True, *, clock=lambda: RUN_NOW):
+def run_job_service(conn, enabled=True, *, clock=lambda: RUN_NOW, input_consumed=None):
     return WorkbenchRunService(
         conn,
         integration_enabled=enabled,
         input_loader=load_preflight_input,
         input_resolver=evaluate_preflight_input,
         input_admitter=admit_preflight_input_token,
-        context_factory=issue_write_context,
-        context_admitter=admit_write_context,
         clock=clock,
+        input_consumed=input_consumed,
     )
 
 
 class JobCase(RunCase):
-    def preflight(self, settings=None, ttl=900, *, evaluated_at=RUN_NOW):
+    def preflight(self, settings=None, *, evaluated_at=RUN_NOW):
         prepared = PreflightService(self.conn).evaluate_input(
-            settings or self.settings(), material_day=date.today().isoformat(), evaluated_at=evaluated_at
+            settings or self.settings(), material_day=evaluated_at.date().isoformat(), evaluated_at=evaluated_at
         )
-        return issue_preflight_input_token(prepared, ttl_seconds=ttl)[0]
+        return issue_preflight_input_token(prepared)
 
     def intent(self, settings=None):
         ref = self.preflight(settings)
         prev = run_job_service(self.conn).preview(admit_preflight_input_token(ref), now=RUN_NOW)
-        assert prev["write_context"]["capabilities"]["scheduling.run"] is True
-        return ref, prev["write_context"]["write_token"]
+        assert prev["capabilities"]["scheduling.run"] is True
+        return ref
 
-    def accept(self, key="run-request-00000001", settings=None):
-        ref, token = self.intent(settings)
-        return run_job_service(self.conn).accept(ref, token, key)
+    def prepare_bundle(self, key="run-request-00000001", settings=None, *, run_ref=None, clock=lambda: RUN_NOW):
+        ref = self.intent(settings)
+        return run_job_service(self.conn, clock=clock).prepare_bundle(
+            ref, run_ref=run_ref or new_ref(), request_key=key
+        )
+
+    def accept(self, key="run-request-00000001", settings=None, *, runtime=None, clock=lambda: RUN_NOW):
+        ref = self.intent(settings)
+        if runtime is not None:
+            return run_job_service(self.conn, clock=clock).accept(ref, key, runtime=runtime)
+        bundle = run_job_service(self.conn, clock=clock).prepare_bundle(ref, run_ref=new_ref(), request_key=key)
+        return {"ok": True, "result": "accepted", "run_ref": bundle.run_ref, "bundle": bundle}
 
 
 @pytest.fixture(name="run_case")
@@ -247,12 +253,8 @@ def run_case(schema_conn):
 def _make_disk_job_case(
     path, *, app_name, machine_name="Lathe", operator_name="Operator", part_name="Part", verify_schema=False
 ):
-    conn = current_database(path) if verify_schema else open_test_connection(path, timeout=15)
-    if not verify_schema:
-        conn.close()
-        conn = current_database(path)
-        conn.close()
-        conn = run_connection(path)
+    clone_schema_db(path)
+    conn = run_connection(path)
     if verify_schema:
         assert conn.execute("SELECT version FROM SchemaVersion WHERE id=1").fetchone()[0] == CURRENT_SCHEMA_VERSION
         assert schema_contract_issues(SchemaStructure(conn)) == []
@@ -296,7 +298,7 @@ def prepare_run_input(conn, settings, projections, *, evaluated_at=DEFAULT_EVALU
         scope = facts.bind_scope(resolve_active_scope(conn, batch_refs=run_input.settings["batch_refs"]))
         facts.materialize_preflight()
         selection = select_scope(facts, run_input.settings["batch_refs"])
-        facts.active_chassis_scope(scope.latest_version or 0)
+        facts.active_chassis_scope(scope.official_head["version"] or 0)
         facts.materialize_ledger_facts(
             operation_refs=projections.by_ref,
             resource_refs={ref for row in projections.by_ref.values() for ref in projection_resource_refs(row)},
@@ -308,38 +310,8 @@ def prepare_run_input(conn, settings, projections, *, evaluated_at=DEFAULT_EVALU
         facts=facts,
         selection=selection,
         evaluated_at=evaluated_at,
-        baseline_version=scope.latest_version,
+        baseline_version=scope.official_head["version"],
         **kwargs,
-    )
-
-
-def admitted_dispositions(conn, settings, projections, *, evaluated_at=DEFAULT_EVALUATED_AT):
-    return prepare_run_input(conn, settings, projections, evaluated_at=evaluated_at).dispositions
-
-
-def compute_admitted(conn, settings, projections, dispositions, *, evaluated_at=DEFAULT_EVALUATED_AT):
-    admitted = admit_run_dispositions(dispositions)
-    run_input = admit_preflight_input(settings)
-    with candidate_read_snapshot(conn):
-        capture = ProductionFactsCapture(conn)
-        capture.bind_scope(resolve_active_scope(conn, batch_refs=run_input.settings["batch_refs"]))
-        baseline_version = official_baseline(capture)["version"]
-        busy_refs = [ref for ref, row in projections.by_ref.items() if row.execution_state != "unreported"]
-        with ExecutionLedgerService(conn).read_snapshot() as ledger:
-            busy_ops = {ref: row["batch_id"] for ref, row in ledger.reader.operation_rows(ledger, busy_refs).items()}
-        archive = capture.scoped_archive(
-            capture.prepare_scoped_archive(
-                run_input.settings["batch_refs"], baseline_version=baseline_version, busy_operations=busy_ops
-            )
-        )
-    return compute_candidate_run(
-        run_input,
-        projections,
-        capture=ArchivedFactsCapture(archive),
-        dispositions=admitted,
-        evaluated_at=evaluated_at,
-        run_ref="compute-support-run",
-        solve_host=SHARED_SOLVE_HOST,
     )
 
 
@@ -349,12 +321,33 @@ def selected_candidate(result):
 
 
 def compute_run(conn, settings, projections, *, evaluated_at=DEFAULT_EVALUATED_AT):
-    return compute_admitted(
-        conn,
-        settings,
-        projections,
-        admitted_dispositions(conn, settings, projections, evaluated_at=evaluated_at),
-        evaluated_at=evaluated_at,
+    business = prepare_run_input(conn, settings, projections, evaluated_at=evaluated_at)
+    facts = business.facts
+    assert isinstance(facts, LivePreflightFacts)
+    busy_refs = [ref for ref, row in projections.by_ref.items() if row.execution_state != "unreported"]
+    targets = facts.read_at_stamp(
+        lambda: facts.capture.prepare_scoped_archive(
+            business.settings["batch_refs"],
+            baseline_version=business.baseline_version or None,
+            busy_operations={
+                ref: row["batch_id"] for ref, row in facts.ledger.reader.operation_rows(facts.ledger, busy_refs).items()
+            },
+        )
+    )
+    archived_capture = NamedTablesArchiveCapture(
+        facts.capture.scoped_named_tables(targets),
+        revisions=dict(facts.capture.revisions),
+        schedule_config=default_schedule_config_archive(),
+    )
+    archived_facts = ArchivedPreflightFacts(
+        ledger=ArchivedLedgerReadScope(reader=ArchivedLedgerReader(archived_capture)),
+        capture=archived_capture,
+    )
+    archived_facts.bind_execution(projections)
+    return compute_prepared_run(
+        replace(business, facts=archived_facts),
+        run_ref="compute-support-run",
+        solve_host=SHARED_SOLVE_HOST,
     )
 
 
@@ -366,12 +359,10 @@ def unchanged(case, action):
         assert all_rows(case.conn) == before and case.conn.total_changes == changes
 
 
-def compute(case, settings=None, *, key="run-request-00000001"):
-    accepted = case.accept(key=key, settings=settings)
-    res = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
-        accepted["run_ref"], admit_claim=nullcontext(True)
-    )
-    return res["run_ref"], [row["candidate_ref"] for row in res["candidates"]]
+def compute(case, settings=None, *, key="run-request-00000001", clock=datetime.now):
+    bundle = case.prepare_bundle(key=key, settings=settings)
+    res = WorkbenchRunWorker(str(case.path), clock=clock, solve_host=SHARED_SOLVE_HOST).execute_bundle(bundle)
+    return res.run_ref, [row["candidate_ref"] for row in res.public_head["candidates"]]
 
 
 def compute_two_objectives(case, *extra_codes):
@@ -394,18 +385,6 @@ def candidate_api(case):
     )
 
 
-def stored_candidate_artifact(conn, ref):
-    raw = conn.execute("SELECT artifact_json FROM WorkbenchRunCandidates WHERE candidate_ref=?", (ref,)).fetchone()[0]
-    tasks = [
-        {k: row[k] for k in ("op_id", "source", "machine_id", "operator_id", "start_us", "end_us", "retention_reason")}
-        for row in conn.execute(
-            "SELECT op_id,source,machine_id,operator_id,start_us,end_us,retention_reason FROM WorkbenchRunCandidateTasks WHERE candidate_ref=? ORDER BY ordinal",
-            (ref,),
-        )
-    ]
-    return {"artifact": json.loads(raw), "tasks": tasks}
-
-
 def _default_adopt_clock(conn):
     def _read():
         row = conn.execute("SELECT accepted_at FROM WorkbenchRunJobs ORDER BY rowid DESC LIMIT 1").fetchone()
@@ -418,8 +397,6 @@ def candidate_adopt_service(conn, enabled=True, *, clock=None):
     return WorkbenchRunCandidateAdoptionService(
         conn,
         integration_enabled=enabled,
-        context_factory=issue_write_context,
-        context_admitter=admit_write_context,
         clock=_default_adopt_clock(conn) if clock is None else clock,
     )
 
@@ -431,7 +408,7 @@ def candidate(case, settings=None):
 def candidate_adopt_preview(case, ref, *, clock=None):
     data = candidate_adopt_service(case.conn, clock=clock).preview(ref)
     assert data["validation"]["can_adopt"] is True, data
-    return data["write_context"]["write_token"]
+    return data
 
 
 def assert_retained(before, after):
@@ -444,8 +421,6 @@ def assert_retained(before, after):
         "ScheduleVersionRelations",
         "ScheduleCriticalChain",
         "OperationLogs",
-        "WorkbenchCommandReceipts",
-        "WorkbenchHistoryEntries",
         "WorkbenchPlanSourceRefs",
     }
     assert set(before) == set(after)
@@ -481,14 +456,11 @@ def hold_sqlite_lock(conn, kind):
 
 def wait_runtime_idle(runtime, timeout):
     deadline = time.monotonic() + timeout
-    sql = "SELECT 1 FROM WorkbenchRunJobs WHERE " + enum_predicate("state", RUN_UNFINISHED_STATE_VALUES) + " LIMIT 1"
     while True:
         with runtime._condition:
-            wake_pending = runtime._wake_pending
-        if not wake_pending:
-            with closing(get_connection(runtime.db_path)) as conn:
-                if conn.execute(sql).fetchone() is None:
-                    return True
+            idle = runtime._phase == "idle" and runtime._slot is None
+        if idle:
+            return True
         if time.monotonic() >= deadline:
             return False
         time.sleep(0.02)
@@ -544,9 +516,9 @@ def runtime_intent(client, case, key="runtime-request-00000001"):
     ref = resp.get_json()["data"]["input_ref"]
     prev = client.post(SCHEDULING_BASE + "/runs/preview", json={"input_ref": ref})
     assert prev.status_code == 200, prev.get_json()
+    assert prev.get_json()["data"]["capabilities"]["scheduling.run"] is True
     return {
         "input_ref": ref,
-        "write_token": prev.get_json()["data"]["write_context"]["write_token"],
         "request_key": key,
     }
 
@@ -554,7 +526,7 @@ def runtime_intent(client, case, key="runtime-request-00000001"):
 @contextmanager
 def paused_compute(monkeypatch):
     entered, release, calls = threading.Event(), threading.Event(), []
-    original = run_worker.compute_candidate_run
+    original = run_worker.compute_prepared_run
 
     def _compute(*args, **kwargs):
         calls.append(threading.get_ident())
@@ -562,7 +534,7 @@ def paused_compute(monkeypatch):
         assert release.wait(timeout=20), "test did not release compute"
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(run_worker, "compute_candidate_run", _compute)
+    monkeypatch.setattr(run_worker, "compute_prepared_run", _compute)
     try:
         yield entered, release, calls
     finally:
@@ -732,7 +704,6 @@ _JSON_CODES = {
     json.JSONDecoder.decode.__code__: "JSONDecoder.decode",
     json.JSONDecoder.raw_decode.__code__: "JSONDecoder.raw_decode",
 }
-_ADOPTION_TIME_KEYS = {"accepted_at", "started_at", "finished_at", "adopted_at", "committed_at_utc", "schedule_time"}
 
 
 @dataclass
@@ -804,51 +775,79 @@ def observe_transactions(conn, *, counted: Tuple[Callable, ...] = ()) -> Iterato
 
 
 @contextmanager
+def observe_worker_transactions(
+    monkeypatch, *, counted: Tuple[Callable, ...] = ()
+) -> Iterator[Tuple[TransactionJsonLog, List[str]]]:
+    log = TransactionJsonLog()
+    events = log.events
+    opened: List[str] = []
+    codes: Dict[object, Tuple[str, str]] = {code: ("json", name) for code, name in _JSON_CODES.items()}
+    codes.update({fn.__code__: ("call", fn.__name__) for fn in counted})
+
+    def _profile(frame, event, _arg):
+        if event == "call":
+            hit = codes.get(frame.f_code)
+            if hit is not None:
+                events.append(hit)
+
+    orig_get_connection = run_worker.get_connection
+
+    def _tracing_connect(path, *args, **kwargs):
+        opened.append(str(path))
+        conn = orig_get_connection(path, *args, **kwargs)
+        conn.set_trace_callback(lambda sql: events.append(("sql", sql)))
+        return conn
+
+    prev = sys.getprofile()
+    monkeypatch.setattr(run_worker, "get_connection", _tracing_connect)
+    sys.setprofile(_profile)
+    try:
+        yield log, opened
+    finally:
+        sys.setprofile(prev)
+
+
+@contextmanager
 def observe_adoption_encodings(conn, monkeypatch) -> Iterator[TransactionJsonLog]:
-    real = history_writer.canonical_json
-    with observe_transactions(conn, counted=(schedule_repo.stored_instants,)) as log, monkeypatch.context() as patch:
+    real = official_persistence.canonical_json
+    counted = (
+        schedule_repo.stored_instants,
+        schedule_repo.encode_schedule_rows,
+        encode_version_batches,
+        encode_deferred_operations,
+        encode_frozen_segments,
+    )
+    with observe_transactions(conn, counted=counted) as log, monkeypatch.context() as patch:
 
         def _enc(value):
-            log.events.append(("call", "times_json" if value.keys() == _ADOPTION_TIME_KEYS else "entry_json"))
+            log.events.append(("call", "plan_json"))
             return real(value)
 
-        patch.setattr(history_writer, "canonical_json", _enc)
+        patch.setattr(official_persistence, "canonical_json", _enc)
         yield log
 
 
 def assert_adoption_write_pre_encoded(conn, log: TransactionJsonLog, adopted: Mapping, request_key: str) -> None:
     (write,) = [tx for tx in log.write_transactions() if tx.runs("INSERT INTO Schedule (")]
-    assert write.end == "COMMIT" and write.runs("INSERT INTO WorkbenchHistoryEntries")
+    assert write.end == "COMMIT" and write.runs("INSERT INTO ScheduleHistory")
     version = adopted["data"]["official_plan"]["version"]
     rows = conn.execute(
         "SELECT start_time, end_time, start_us, end_us, is_point_event FROM Schedule WHERE version=?", (version,)
     ).fetchall()
-    assert (
-        rows
-        and log.calls("stored_instants") == len(rows)
-        and log.calls("entry_json") == 1
-        and write.calls == ["times_json"]
-    )
+    assert rows and log.calls("stored_instants") == len(rows) and log.calls("plan_json") >= 4 and write.calls == []
     assert all(
         (r["start_time"], r["end_time"], r["is_point_event"])
         == (us_to_iso(r["start_us"]), us_to_iso(r["end_us"]), int(r["start_us"] == r["end_us"]))
         for r in rows
     )
-    head = conn.execute("SELECT adopted_at, schedule_time FROM ScheduleHistory WHERE version=?", (version,)).fetchone()
-    (committed_at_utc,) = conn.execute(
-        "SELECT committed_at_utc FROM WorkbenchCommandReceipts WHERE request_key=?", (request_key,)
+    head = conn.execute(
+        "SELECT request_key, receipt_ref, committed_at_utc, adopted_at, schedule_time "
+        "FROM ScheduleHistory WHERE version=?",
+        (version,),
     ).fetchone()
-    (times_json,) = conn.execute(
-        "SELECT times_json FROM WorkbenchHistoryEntries WHERE request_key=?", (request_key,)
-    ).fetchone()
-    assert json.loads(times_json) == {
-        "accepted_at": None,
-        "started_at": None,
-        "finished_at": None,
-        "adopted_at": head["adopted_at"],
-        "committed_at_utc": committed_at_utc,
-        "schedule_time": head["schedule_time"],
-    }
+    assert head["request_key"] == request_key
+    assert head["receipt_ref"] == adopted["receipt_ref"]
+    assert head["committed_at_utc"].endswith("Z")
 
 
 class StepClock:
@@ -860,13 +859,13 @@ class StepClock:
         return self.start + timedelta(milliseconds=self.readings)
 
 
-def terminal_stamps(conn, run_ref: str) -> Tuple[str, str, str]:
-    fin, rec, tj = conn.execute(
-        "SELECT j.finished_at, r.recorded_at, h.times_json FROM WorkbenchRunJobs j "
-        "JOIN WorkbenchRunReceipts r ON r.run_ref=j.run_ref JOIN WorkbenchHistoryEntries h ON h.entry_ref='run:' || j.run_ref WHERE j.run_ref=?",
+def terminal_stamps(conn, run_ref: str) -> Tuple[str, str]:
+    fin, rec = conn.execute(
+        "SELECT j.finished_at, r.recorded_at FROM WorkbenchRunJobs j "
+        "JOIN WorkbenchRunReceipts r ON r.run_ref=j.run_ref WHERE j.run_ref=?",
         (run_ref,),
     ).fetchone()
-    return fin, rec, json.loads(tj)["finished_at"]
+    return fin, rec
 
 
 def assert_terminal_writes_hold_no_json(log: TransactionJsonLog, *, ends: int) -> List[WriteTransaction]:
@@ -877,8 +876,8 @@ def assert_terminal_writes_hold_no_json(log: TransactionJsonLog, *, ends: int) -
     for tx in terminal:
         assert (
             tx.end == "COMMIT"
-            and tx.runs("UPDATE WorkbenchRunJobs SET state=", "finished_at=")
-            and tx.runs("UPDATE WorkbenchHistoryEntries")
+            and tx.runs("INSERT INTO WorkbenchRunJobs")
+            and tx.runs("INSERT INTO WorkbenchRunDecisionReadModels")
         )
     assert [tx.json_calls for tx in txs] == [[] for _ in txs]
     return terminal

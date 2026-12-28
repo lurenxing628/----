@@ -1,7 +1,7 @@
 """完整、合法的排产领域对象夹具。
 
 默认值与生产构造边界（run_input_rows.operation_model、batch_model）产出的规范值一致：
-文本编号非空无首尾空格，未指定的设备/人员/分件/供应商为 None（不是空串），工种必填。
+文本编号非空无首尾空格，未指定的设备/人员/供应商为 None（不是空串），工种必填。
 测试只覆盖与用例相关的字段；不认识的字段名直接报错，避免拼出生产里不存在的对象。
 """
 
@@ -31,7 +31,6 @@ def make_batch_operation(**overrides: Any) -> BatchOperation:
         id=op_id,
         op_code=f"OP{op_id}",
         batch_id="B1",
-        piece_id=None,
         seq=1,
         op_type_id="T1",
         op_type_name="T1",

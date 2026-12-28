@@ -31,62 +31,44 @@ function AssertNo7zWarnings([object[]]$Lines,[string]$Context){
   if($s -match '^(?i)(WARNINGS:|Archives with Warnings:|There are data after the end of archive|Tail Size =)'){throw ($Context+': '+$s)}
  }
 }
-function TestArchiveListing([string]$Tool,[string]$First,[hashtable]$ExpectedFiles){
- $prevEncoding=[Console]::OutputEncoding
- [Console]::OutputEncoding=New-Object Text.UTF8Encoding($false)
- try{$listing=@(& $Tool l -slt -sccUTF-8 $First)}
- finally{[Console]::OutputEncoding=$prevEncoding}
- if($LASTEXITCODE -ne 0){throw 'Compressed payload listing failed'}
- $inEntries=$false
- $archiveFiles=@{}
- $entryPath=''
- $entrySize=''
- $entryAttrs=''
- $entryFolder=''
- foreach($line in ($listing + @(''))){
-  if(-not $inEntries){
-   if($line -eq '----------'){$inEntries=$true}
-   elseif($line.Trim() -match '^(?i)(WARNINGS:|Archives with Warnings:|There are data after the end of archive|Tail Size =)'){throw ('Compressed payload warning: '+$line.Trim())}
-   continue
-  }
-  if((-not $line.StartsWith('Path = ')) -and ($line.Trim() -match '^(?i)(WARNINGS:|Archives with Warnings:|There are data after the end of archive)')){throw ('Compressed payload warning: '+$line.Trim())}
-  if($line -eq ''){
-   if($entryPath -ne ''){
-    $norm=$entryPath.Replace('\','/')
-    $winAttrs=($entryAttrs -split ' ')[0]
-    $isDir=($entryFolder -eq '+') -or ($winAttrs.IndexOf('D') -ge 0)
-    $checkPath=$norm
-    if($isDir){$checkPath=$norm.TrimEnd('/')}
-    if((-not $checkPath) -or [IO.Path]::IsPathRooted($checkPath) -or $checkPath.Contains(':')){throw ('Unsafe archive path: '+$entryPath)}
-    foreach($seg in @($checkPath -split '/')){
-     if((-not $seg) -or ($seg -eq '.') -or ($seg -eq '..')){throw ('Unsafe archive path: '+$entryPath)}
+function Join-ApsArchiveParts([string[]]$PartFiles,[string]$TargetZip,[long]$ExpectedBytes){
+ $buf=New-Object byte[] 1048576
+ [long]$written=0
+ $out=New-Object IO.FileStream($TargetZip,[IO.FileMode]::Create,[IO.FileAccess]::Write,[IO.FileShare]::None)
+ try{
+  foreach($partFile in $PartFiles){
+   $in=New-Object IO.FileStream($partFile,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+   try{
+    while(($n=$in.Read($buf,0,$buf.Length)) -gt 0){
+     $out.Write($buf,0,$n)
+     $written+=$n
     }
-    if($isDir){
-     if(($checkPath -ne 'APS_Portable') -and (-not $checkPath.StartsWith('APS_Portable/'))){throw ('Unexpected archive directory: '+$entryPath)}
-     if($checkPath.StartsWith('APS_Portable/')){
-      $dirRel=$checkPath.Substring(13)
-      if(IsForbiddenRel $dirRel){throw ('Archive contains forbidden runtime directory: '+$entryPath)}
-     }
-    }else{
-     if(-not $norm.StartsWith('APS_Portable/')){throw ('Unexpected archive entry: '+$entryPath)}
-     $rel=$norm.Substring(13)
-     if($archiveFiles.ContainsKey($rel)){throw ('Duplicate archive entry: '+$entryPath)}
-     if((-not $ExpectedFiles.ContainsKey($rel)) -or ($entrySize -eq '') -or ([long]$entrySize -ne $ExpectedFiles[$rel])){throw ('Archive entry does not match files.csv: '+$entryPath)}
-     $archiveFiles[$rel]=[long]$entrySize
-    }
-    $entryPath=''
-    $entrySize=''
-    $entryAttrs=''
-    $entryFolder=''
-   }
-   continue
+   }finally{$in.Close()}
   }
-  if($line.StartsWith('Path = ')){$entryPath=$line.Substring(7)}
-  elseif($line.StartsWith('Size = ')){$entrySize=$line.Substring(7)}
-  elseif($line.StartsWith('Attributes = ')){$entryAttrs=$line.Substring(13)}
-  elseif($line.StartsWith('Folder = ')){$entryFolder=$line.Substring(9)}
+ }finally{$out.Close()}
+ if($written -ne $ExpectedBytes){throw ('Combined archive size mismatch: expected '+$ExpectedBytes+', got '+$written)}
+ Check $TargetZip $ExpectedBytes
+}
+function Test-ApsSqliteMagic([string]$Path){
+ $expected=[byte[]]@(83,81,76,105,116,101,32,102,111,114,109,97,116,32,51,0)
+ $fs=$null
+ try{
+  $fs=New-Object IO.FileStream($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
+  if($fs.Length -lt 100){return $false}
+  $head=New-Object byte[] 16
+  $read=0
+  while($read -lt 16){
+   $n=$fs.Read($head,$read,16-$read)
+   if($n -le 0){return $false}
+   $read+=$n
+  }
+  for($i=0;$i -lt 16;$i++){if($head[$i] -ne $expected[$i]){return $false}}
+  return $true
+ }catch{
+  return $false
+ }finally{
+  if($null -ne $fs){$fs.Close()}
  }
- if((-not $inEntries) -or ($archiveFiles.Count -ne $ExpectedFiles.Count)){throw 'Compressed payload contents do not match files.csv'}
 }
 try{
  $machine=Get-WmiObject Win32_OperatingSystem
@@ -126,49 +108,57 @@ try{
  }
  if($batCount -ne 1){throw 'Manifest must contain exactly one top-level launcher .bat file'}
  $missingAny=$false
+ [long]$expectedTotalBytes=0
  foreach($part in $parts){
+  [long]$partBytes=[long]$part.Bytes
+  if($partBytes -le 0){throw ('Invalid package part size: '+$part.Path)}
+  $expectedTotalBytes+=$partBytes
   $piece=Child $root $part.Path
-  if(Test-Path -LiteralPath $piece){Check $piece ([long]$part.Bytes)}
+  if(Test-Path -LiteralPath $piece){Check $piece $partBytes}
   else{$missingAny=$true}
  }
+ $searchDirs=@($root)
+ $rootParent=[IO.Path]::GetDirectoryName($root)
+ if($rootParent){$searchDirs+=$rootParent}
  $volumeStage=$null
+ $copiedBackups=@()
  try{
-  if($missingAny){
-   $searchDirs=@($root)
-   $rootParent=[IO.Path]::GetDirectoryName($root)
-   if($rootParent){$searchDirs+=$rootParent}
+  if($missingAny -or ($parts.Count -gt 1)){
    $volumeStage=Join-Path ([IO.Path]::GetTempPath()) ('aps_v.'+[Guid]::NewGuid().ToString('N').Substring(0,8))
    New-Item -ItemType Directory -Path $volumeStage -Force|Out-Null
-   foreach($part in $parts){
-    $stagedPiece=Child $volumeStage $part.Path
-    $stagedParent=[IO.Path]::GetDirectoryName($stagedPiece)
-    if(-not (Test-Path -LiteralPath $stagedParent)){New-Item -ItemType Directory -Path $stagedParent -Force|Out-Null}
-    $existingPiece=Child $root $part.Path
-    if(Test-Path -LiteralPath $existingPiece){
-     Copy-Item -LiteralPath $existingPiece -Destination $stagedPiece -Force
-     Check $stagedPiece ([long]$part.Bytes)
-    }else{
-     if(-not $part.Zip){throw ('Missing first package part: '+$part.Path)}
-     $zip=$null
-     foreach($directory in $searchDirs){
-      $candidate=Child $directory $part.Zip
-      if(Test-Path -LiteralPath $candidate){$zip=$candidate;break}
-     }
-     if(-not $zip){throw ('Put ALL ZIP packages together, then run Install.cmd again. Missing: '+$part.Zip)}
-     Check $zip ([long]$part.ZipBytes)
-     $partOut=@(& $tool x $zip $part.Path ('-o'+$volumeStage) -aos -y -bsp0)
-     if($LASTEXITCODE -ne 0){throw 'Could not read the additional ZIP package'}
-     AssertNo7zWarnings $partOut 'Additional ZIP package warning'
-     Check $stagedPiece ([long]$part.Bytes)
-    }
-   }
-   $first=Child $volumeStage $parts[0].Path
-  }else{
-   $first=Child $root $parts[0].Path
   }
-  TestArchiveListing $tool $first $expectedFiles
+  $partFiles=@()
+  foreach($part in $parts){
+   [long]$partBytes=[long]$part.Bytes
+   $existingPiece=Child $root $part.Path
+   if(Test-Path -LiteralPath $existingPiece){
+    $partFiles+=$existingPiece
+   }else{
+    if(-not $part.Zip){throw ('Missing first package part: '+$part.Path)}
+    $zip=$null
+    foreach($directory in $searchDirs){
+     $candidate=Child $directory $part.Zip
+     if(Test-Path -LiteralPath $candidate){$zip=$candidate;break}
+    }
+    if(-not $zip){throw ('Put ALL ZIP packages together, then run Install.cmd again. Missing: '+$part.Zip)}
+    Check $zip ([long]$part.ZipBytes)
+    $partOut=@(& $tool x $zip $part.Path ('-o'+$volumeStage) -aos -y -bsp0)
+    if($LASTEXITCODE -ne 0){throw 'Could not read the additional ZIP package'}
+    AssertNo7zWarnings $partOut 'Additional ZIP package warning'
+    $stagedPiece=Child $volumeStage $part.Path
+    Check $stagedPiece $partBytes
+    $partFiles+=$stagedPiece
+   }
+  }
+  if($partFiles.Count -eq 1){
+   $combinedZip=$partFiles[0]
+   Check $combinedZip $expectedTotalBytes
+  }else{
+   $combinedZip=Join-Path $volumeStage 'APS_Portable.zip'
+   Join-ApsArchiveParts $partFiles $combinedZip $expectedTotalBytes
+  }
   if($VerifyOnly){
-   $testOut=@(& $tool t $first -bsp0)
+   $testOut=@(& $tool t $combinedZip -bsp0)
    if($LASTEXITCODE -ne 0){throw 'Compressed payload integrity check failed'}
    AssertNo7zWarnings $testOut 'Compressed payload integrity warning'
    Write-Output 'PASS: all package parts, compressed payload and manifest verified.'
@@ -181,7 +171,7 @@ try{
    $moved=$false
    try{
     Write-Output ('Extracting the complete offline application to: '+$Destination)
-    $extractOut=@(& $tool x $first ('-o'+$staging) -aos -y -bsp0)
+    $extractOut=@(& $tool x $combinedZip ('-o'+$staging) -aos -y -bsp0)
     if($LASTEXITCODE -ne 0){throw 'Extraction failed; original user data was not modified'}
     AssertNo7zWarnings $extractOut 'Archive warning; original user data was not modified'
     $app=Child $staging 'APS_Portable'
@@ -200,7 +190,24 @@ try{
      }
     }
     if($verifiedCount -ne $expectedFiles.Count){throw 'Extracted application files do not match files.csv'}
-    foreach($name in @('Start.cmd','Start.ps1','SampleOn.cmd','SampleOff.cmd','files.csv')){Copy-Item -LiteralPath (Join-Path $root $name) -Destination (Join-Path $staging $name)}
+    foreach($name in @('Start.cmd','Start.ps1','SampleOn.cmd','SampleOff.cmd')){Copy-Item -LiteralPath (Join-Path $root $name) -Destination (Join-Path $staging $name)}
+    $seenBackups=@{}
+    $backupTargetDir=Join-Path (Join-Path $app 'user-data') 'backups'
+    foreach($dir in $searchDirs){
+     if(-not (Test-Path -LiteralPath $dir)){continue}
+     foreach($candidate in @(Get-ChildItem -LiteralPath $dir -Filter 'aps_backup_*.db' -ErrorAction SilentlyContinue)){
+      if(($null -eq $candidate) -or $candidate.PSIsContainer){continue}
+      $key=$candidate.Name.ToLowerInvariant()
+      if($seenBackups.ContainsKey($key)){continue}
+      if(-not (Test-ApsSqliteMagic $candidate.FullName)){continue}
+      if(-not (Test-Path -LiteralPath $backupTargetDir)){New-Item -ItemType Directory -Path $backupTargetDir -Force|Out-Null}
+      $destBackup=Child $backupTargetDir $candidate.Name
+      Copy-Item -LiteralPath $candidate.FullName -Destination $destBackup -Force
+      Check $destBackup $candidate.Length
+      $seenBackups[$key]=$true
+      $copiedBackups+=$candidate.Name
+     }
+    }
     [IO.Directory]::Move($staging,$Destination)
     $moved=$true
    }finally{
@@ -216,6 +223,10 @@ try{
  }
  if($VerifyOnly){exit 0}
  Write-Output ('SUCCESS: '+$files.Count+' files verified. Double-click Application\Start.cmd to use APS.')
+ if($copiedBackups.Count -gt 0){
+  Write-Output ('Bundled backup(s) copied to APS_Portable\user-data\backups: '+($copiedBackups -join ', '))
+  Write-Output 'To load a bundled backup, open System Management -> Backup & Restore after launch.'
+ }
  Write-Output 'No Python, browser installation, internet download or administrator installation is needed.'
  if(-not $NoOpen){
   try{Start-Process -FilePath 'explorer.exe' -ArgumentList ('"'+$Destination+'"')}

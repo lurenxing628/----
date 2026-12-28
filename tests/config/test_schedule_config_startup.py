@@ -1,6 +1,5 @@
 """Fresh application startup makes the first real run independent of old config pages."""
 
-from contextlib import nullcontext
 from datetime import datetime
 
 from core.infrastructure.database import get_connection
@@ -25,12 +24,12 @@ def test_fresh_application_first_real_worker_run_needs_no_config_page(db_env):
         case.operation()
         conn.commit()
         with app.app_context():
-            accepted = case.accept(settings=case.settings(hold_window=None))
-            outcome = WorkbenchRunWorker(conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
-                accepted["run_ref"], admit_claim=nullcontext(True)
+            bundle = case.prepare_bundle(settings=case.settings(hold_window=None))
+            outcome = WorkbenchRunWorker(str(db_env), clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute_bundle(
+                bundle
             )
-        assert outcome["state"] == "complete"
-        assert outcome["candidates"]
+        assert outcome.state == "complete"
+        assert outcome.public_head["candidates"]
         assert conn.execute("SELECT COUNT(*) FROM WorkbenchRunCandidateTasks").fetchone()[0] > 0
     finally:
         conn.close()

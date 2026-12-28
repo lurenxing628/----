@@ -121,8 +121,11 @@ def test_calibration_detail_and_export_align_sample_revisions(lineage_case):
     client = app.test_client()
     list_resp = client.get("/api/workbench/v1/calibration")
     assert list_resp.status_code == 200, list_resp.get_json()
-    snap_ref = list_resp.get_json()["meta"]["snapshot_ref"]
-    detail_resp = client.get(f"/api/workbench/v1/calibration/{tpl_ref}", query_string={"snapshot_ref": snap_ref})
+    snap_ref = {
+        "as_of": list_resp.get_json()["meta"]["as_of"],
+        "source_stamp": list_resp.get_json()["meta"]["source_stamp"],
+    }
+    detail_resp = client.get(f"/api/workbench/v1/calibration/{tpl_ref}", query_string={**snap_ref})
     assert detail_resp.status_code == 200, detail_resp.get_json()
     detail = detail_resp.get_json()["data"]["suggestion"]
     assert detail["status"] == "suggested"
@@ -147,10 +150,13 @@ def test_calibration_detail_and_export_align_sample_revisions(lineage_case):
     ]
     expected_as_of = NOW.isoformat(timespec="seconds").replace("T", " ")
 
-    csv_resp = client.get(
-        "/api/workbench/v1/calibration/export", query_string={"format": "csv", "snapshot_ref": snap_ref}
-    )
+    csv_resp = client.get("/api/workbench/v1/calibration/export", query_string={"format": "csv", **snap_ref})
     assert csv_resp.status_code == 200
+    assert csv_resp.headers["X-Workbench-As-Of"] == snap_ref["as_of"]
+    assert {k for k in csv_resp.headers.keys() if k.startswith("X-Workbench-")} == {
+        "X-Workbench-As-Of",
+        "X-Workbench-Row-Count",
+    }
     csv_reader = csv.DictReader(io.StringIO(csv_resp.data.decode("utf-8-sig")))
     assert csv_reader.fieldnames == expected_headers
     csv_rows = list(csv_reader)
@@ -176,10 +182,13 @@ def test_calibration_detail_and_export_align_sample_revisions(lineage_case):
     assert row0["数据截至"] == expected_as_of
     assert "排序：图号 · 顺序：升序" in row0["筛选范围"]
 
-    xlsx_resp = client.get(
-        "/api/workbench/v1/calibration/export", query_string={"format": "xlsx", "snapshot_ref": snap_ref}
-    )
+    xlsx_resp = client.get("/api/workbench/v1/calibration/export", query_string={"format": "xlsx", **snap_ref})
     assert xlsx_resp.status_code == 200
+    assert xlsx_resp.headers["X-Workbench-As-Of"] == snap_ref["as_of"]
+    assert {k for k in xlsx_resp.headers.keys() if k.startswith("X-Workbench-")} == {
+        "X-Workbench-As-Of",
+        "X-Workbench-Row-Count",
+    }
     wb = load_workbook(io.BytesIO(xlsx_resp.data), read_only=True, data_only=True)
     try:
         assert wb.sheetnames == ["校准建议", "范围与计算方式"]
@@ -205,6 +214,7 @@ def test_calibration_detail_and_export_align_sample_revisions(lineage_case):
         assert meta_map["数据来源"] == "生产库"
         assert meta_map["数据截至"] == expected_as_of
         assert meta_map["筛选范围"] == row0["筛选范围"] and "排序：图号 · 顺序：升序" in meta_map["筛选范围"]
+        assert "来源限制" not in meta_map
     finally:
         wb.close()
 
@@ -216,11 +226,11 @@ def test_calibration_detail_and_export_align_sample_revisions(lineage_case):
 def materialized_history_export(tmp_path_factory):
     with four_source_case(tmp_path_factory.mktemp("suite-a-export-direct")) as case:
         refs = case.history_refs
-        history, _ = read_history_all(
+        history = read_history_all(
             case.conn,
             {
                 "timeline": "official",
-                "selected_entry_ref": "adoption:" + refs["trial_receipt_ref"],
+                "selected_entry_ref": "plan:" + refs["trial_plan_ref"],
                 "reference_run_ref": refs["run_ref"],
                 "metric_keys": [
                     "expected_operation_count",
@@ -229,9 +239,8 @@ def materialized_history_export(tmp_path_factory):
                     "machine_utilization_ratio",
                 ],
             },
-            bind_snapshot=lambda scope, state: scope,
         )
-    snap = {"snapshot_ref": "s" * 32, "as_of": "2026-10-17T12:00:00"}
+    snap = "2026-10-17T12:00:00"
     return history, snap
 
 

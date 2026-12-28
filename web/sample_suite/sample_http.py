@@ -8,6 +8,7 @@ from typing import Dict, Tuple
 from urllib.error import HTTPError
 from urllib.request import Request
 
+from core.shared.refs import new_ref
 from web.local_http import urlopen_local
 
 BASE = "/api/workbench/v1"
@@ -70,20 +71,21 @@ class SampleClient:
     def post(self, path, value, status=200):
         return self.document(path, value, status)
 
-    def command(self, path, context, value):
-        return self.post(
-            path,
-            {
-                "request_key": self.request_key(),
-                "write_token": context["write_token"],
-                "input": value,
-            },
-        )
+    def new_ref(self) -> str:
+        return new_ref()
+
+    def command_plain(self, path, value, status=200):
+        return self.post(path, {"request_key": self.request_key(), "input": value}, status=status)
+
+    def command_preview(self, path, preview_ref, payload=None, status=200):
+        value = {"preview_ref": preview_ref} if payload is None else {**payload, "preview_ref": preview_ref}
+        return self.post(path, {"request_key": self.request_key(), "input": value}, status=status)
+
+    def command_changes(self, path, payload, status=200):
+        return self.post(path, {"request_key": self.request_key(), "input": payload}, status=status)
 
     def create(self, kind, payload):
-        path = BASE + "/entities/" + kind
-        context = self.get(path)["create_context"]
-        return self.command(path + "/create", context, payload)["data"]["entity_ref"]
+        return self.command_plain(BASE + "/entities/" + kind + "/create", payload)["data"]["entity_ref"]
 
 
 class SampleProgress:

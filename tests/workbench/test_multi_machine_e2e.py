@@ -2,16 +2,28 @@
 
 import json
 from datetime import datetime, timedelta
+from fractions import Fraction
 
 import pytest
 
 from core.models.duration import HOUR_US
 from core.models.schedule_plan_resolution import SchedulePlanResolution
 from core.models.workbench_plan_scope import PlanReadScope
-from core.services.report.report_engine import ReportEngine, utilization_report
+from core.models.workbench_report import ReportPage
+from core.models.workbench_report_catalog import ReportCatalogScope
+from core.services.report.report_engine import ReportEngine, downtime_report, utilization_report
 from core.services.workbench.batch.pinning import WorkbenchBatchPinService
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.plan.queries import WorkbenchPlanQueryService
+from core.services.workbench.report.catalog import (
+    CATALOG_COLUMNS,
+    CATALOG_SOURCE_KEYS,
+    catalog_export_cohort,
+    catalog_facts,
+    catalog_workspace,
+    project_catalog_facts,
+)
+from core.services.workbench.report.facts import WorkbenchReportFacts
 from core.services.workbench.run.preflight import PreflightService
 from core.shared.local_datetime import datetime_to_us
 from core.shared.refs import new_ref
@@ -73,10 +85,8 @@ def _setup(case, hours, *, downtime=None):
 
 
 def _adopt(case, ref, version=1):
-    token = candidate_adopt_preview(case, ref)
-    result = candidate_adopt_service(case.conn).adopt(
-        ref, token, f"multi-machine-adopt-{version}", CANDIDATE_ADOPT_INTENT
-    )
+    candidate_adopt_preview(case, ref)
+    result = candidate_adopt_service(case.conn).adopt(ref, f"multi-machine-adopt-{version}", CANDIDATE_ADOPT_INTENT)
     assert result["result"] == "committed", result
     plan = result["data"]["official_plan"]
     assert plan["version"] == version
@@ -232,3 +242,99 @@ def test_preflight_pinned_staggered_k3_to_k2_downgrade_blocker_contract(job_case
     assert "人员 O1已超过同时看管 2 台设备的上限。" in blocker["message"]
     assert "其他保留安排（2026-09-10 08:00:00 至 2026-09-10 11:00:00）" in blocker["message"]
     assert "在加工继续占机" not in blocker["message"]
+
+
+def test_report_catalog_exact_sorting_across_overdue_utilization_and_downtime(job_case):
+    """P02/F12: 报表中心超期/利用率/停机目录在公开显示小数位相同下仍按精确微秒/Fraction 排序，且分页与导出升降序一致。"""
+    case = job_case
+    conn = case.conn
+    # 求解前设合法工时（B1=3600s、B2=3601s）与前一日交期（2026-09-09），经真实求解并采用为正式计划：
+    # - 利用率：M1 占 3600s (12.500000%)，M2 占 3601s (12.503472%)，容量同为 8h，公开 utilization_percent 同显 12.5%
+    # - 超期：两批同交期 2026-09-09（截止 09-10 00:00:00），B1 09:00:00 完工（9h0s），B2 09:00:01 完工（9h1s），公开 delay_hours 同显 9.0
+    settings = _setup(case, (1, 1))
+    conn.execute("UPDATE BatchOperations SET setup_us=?, unit_us=0 WHERE batch_id='B1'", (3600 * 1_000_000,))
+    conn.execute("UPDATE BatchOperations SET setup_us=?, unit_us=0 WHERE batch_id='B2'", (3601 * 1_000_000,))
+    conn.execute("UPDATE Batches SET due_date='2026-09-09' WHERE batch_id IN ('B1', 'B2')")
+    conn.commit()
+
+    _, refs = compute(case, settings)
+    plan_ref = _adopt(case, refs[0], version=1)
+
+    history = SchedulePlanQueryRepository(conn).get_history_row(1)
+    resolution = SchedulePlanResolution(version=1, is_current_official=True, time_span=plan_time_span(history))
+    util_raw = ReportEngine(conn).utilization_facts(resolution, DAY.date(), DAY.date())
+    util_rep = utilization_report(util_raw)
+    for row in util_rep["machines"] + util_rep["operators"]:
+        assert not any(isinstance(v, Fraction) for v in row.values()), row
+
+    reader = WorkbenchReportFacts(conn)
+    as_of = datetime(2026, 9, 12, 12, 0, 0)
+
+    def _run_catalog(kind, sort_field, direction):
+        scope = ReportCatalogScope(
+            kind=kind,
+            plan_ref=plan_ref,
+            window_date_from=DAY.date().isoformat() if kind != "overdue" else None,
+            window_date_to=DAY.date().isoformat() if kind != "overdue" else None,
+        )
+        with reader.read_snapshot(CATALOG_SOURCE_KEYS[kind]) as snap:
+            loaded = catalog_facts(
+                reader,
+                snap.plan_context,
+                scope,
+                revisions=snap.revisions,
+            )
+        projected = project_catalog_facts(loaded)
+        page = ReportPage(
+            number=1,
+            size=50,
+            sort=sort_field,
+            direction=direction,
+            allowed=tuple(k for k, _ in CATALOG_COLUMNS[kind]),
+        )
+        ws = catalog_workspace(projected, page, as_of=as_of)
+        _meta, ordered, _cnt = catalog_export_cohort(projected, page, as_of=as_of)
+        return ws["rows"], ordered
+
+    # 1) 利用率报表（核完利用率后再录停机，确保 M1/M2 可用工时同为 8h）：升降序在页面与导出均按精确 Fraction 排序
+    for direction, expected in (("desc", ["M2", "M1"]), ("asc", ["M1", "M2"])):
+        util_rows, util_export = _run_catalog("utilization", "utilization_percent", direction)
+        util_machines = [r for r in util_rows if r["resource_kind"] == "machine"]
+        util_export_machines = [r for r in util_export if r["resource_kind"] == "machine"]
+        assert [r["resource_label"].split()[0] for r in util_machines] == expected
+        assert [r["resource_label"].split()[0] for r in util_export_machines] == expected
+        assert util_machines[0]["utilization_percent"] == util_machines[1]["utilization_percent"] == 12.5
+
+    # 2) 超期报表（沿用真实求解并采用的同一正式计划）：升降序在页面与导出均按精确微秒延迟排序
+    for direction, expected in (("desc", ["B2", "B1"]), ("asc", ["B1", "B2"])):
+        ov_rows, ov_export = _run_catalog("overdue", "delay_hours", direction)
+        assert [r["batch_label"] for r in ov_rows] == expected
+        assert [r["batch_label"] for r in ov_export] == expected
+        assert ov_rows[0]["delay_hours"] == ov_rows[1]["delay_hours"] == 9.0
+
+    # 3) 停机报表：M1 停机 3601s (->1.00h)，M2 停机 3615s (->1.00h)，公开行不含 Fraction，升降序在页面与导出均按精确微秒排序
+    for machine, sec in (("M1", 3601), ("M2", 3615)):
+        dt_end = START + timedelta(seconds=sec)
+        conn.execute(
+            "INSERT INTO MachineDowntimes(downtime_ref,machine_id,start_time,end_time,"
+            "start_us,end_us,reason_code,status) VALUES (?,?,?,?,?,?,'maintenance','active')",
+            (
+                new_ref(),
+                machine,
+                START.isoformat(" "),
+                dt_end.isoformat(" "),
+                datetime_to_us(START),
+                datetime_to_us(dt_end),
+            ),
+        )
+    conn.commit()
+    dt_raw = ReportEngine(conn).downtime_facts(resolution, DAY.date(), DAY.date())
+    dt_rep = downtime_report(dt_raw)
+    for row in dt_rep["machines"]:
+        assert not any(isinstance(v, Fraction) for v in row.values()), row
+
+    for direction, expected in (("desc", ["M2", "M1"]), ("asc", ["M1", "M2"])):
+        dt_rows, dt_export = _run_catalog("downtime", "downtime_hours", direction)
+        assert [r["resource_label"].split()[0] for r in dt_rows] == expected
+        assert [r["resource_label"].split()[0] for r in dt_export] == expected
+        assert dt_rows[0]["downtime_hours"] == dt_rows[1]["downtime_hours"] == 1.0

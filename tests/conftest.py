@@ -1,4 +1,4 @@
-"""共享数据库、应用夹具及 pytest -m required 的业务回归标记。"""
+"""共享数据库与应用夹具。"""
 
 from __future__ import annotations
 
@@ -15,28 +15,15 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from tests._support.excel_templates import point_env_at_shared, publish_shared_dir, reset_shared_dir
+from core.infrastructure.runtime_paths import set_active_data_root
 from tests._support.schema_template import (
     cleanup_schema_templates,
     clone_memory_schema_conn,
     clone_schema_db,
 )
 from tests._support.sqlite_connection import open_test_connection
-from tools.test_registry import iter_required_tests
 
 SCHEMA_PATH = REPO_ROOT / "schema.sql"
-
-
-def _required_test_paths() -> frozenset:
-    return frozenset(str(path).replace("\\", "/") for path in iter_required_tests())
-
-
-def pytest_collection_modifyitems(items):
-    required_paths = _required_test_paths()
-    for item in items:
-        nodeid_path = str(item.nodeid).split("::", 1)[0].replace("\\", "/")
-        if nodeid_path in required_paths:
-            item.add_marker(pytest.mark.required)
 
 
 def pytest_sessionfinish(session, exitstatus):
@@ -56,14 +43,17 @@ def pytest_sessionfinish(session, exitstatus):
 
 @pytest.fixture(autouse=True)
 def _isolate_os_environ():
-    """运行时兜底：把每个测试对 os.environ 的改动在结束时还原到测试前快照，杜绝裸写泄漏。"""
+    """运行时兜底：把每个测试对 os.environ 与进程级 _ACTIVE_DATA_ROOT 的改动在结束时还原，杜绝跨测试泄漏。"""
     snapshot = dict(os.environ)
-    yield
-    for key in [k for k in os.environ if k not in snapshot]:
-        del os.environ[key]
-    for key, value in snapshot.items():
-        if os.environ.get(key) != value:
-            os.environ[key] = value
+    try:
+        yield
+    finally:
+        for key in [k for k in os.environ if k not in snapshot]:
+            del os.environ[key]
+        for key, value in snapshot.items():
+            if os.environ.get(key) != value:
+                os.environ[key] = value
+        set_active_data_root(None)
 
 
 @pytest.fixture(autouse=True)
@@ -114,23 +104,13 @@ def db_path(tmp_path):
     return str(path)
 
 
-@pytest.fixture(scope="session", autouse=True)
-def _shared_excel_templates(tmp_path_factory):
-    """session 起始登记一个共享的 templates_excel 目录，供各用例的 APS_EXCEL_TEMPLATE_DIR 指过去。
-    启动期模板生成已退役，这里不再预建任何模板文件；需要独立目录的用例不走它。"""
-    publish_shared_dir(str(tmp_path_factory.mktemp("shared_excel_templates")))
-    yield
-    reset_shared_dir()
-
-
 @pytest.fixture
 def db_env(db_path, tmp_path, monkeypatch):
-    """在 db_path 之上设好 APS_* 五件套环境（monkeypatch 自动还原），返回 db_path。"""
+    """在 db_path 之上设好 APS_* 运行环境（monkeypatch 自动还原），返回 db_path。"""
     for name, env in (("logs", "APS_LOG_DIR"), ("backups", "APS_BACKUP_DIR")):
         directory = tmp_path / name
         directory.mkdir()
         monkeypatch.setenv(env, str(directory))
-    point_env_at_shared(monkeypatch)
     monkeypatch.setenv("APS_ENV", "development")
     monkeypatch.setenv("APS_DB_PATH", db_path)
     return db_path

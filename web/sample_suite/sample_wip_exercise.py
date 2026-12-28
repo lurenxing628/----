@@ -40,7 +40,19 @@ def partial_report(client, task, quantity, *, recent_window=False):
         "actual_operator_ref": current["planned_operator_ref"],
         "remark": "[复杂样例] 按已采用计划的过去时段保存分次报工，保留剩余数量并核对在制续占与暂停重排",
     }
-    receipt = client.command(path + "/reports", current["execution"]["write_context"], value)
+    execution = current["execution"]
+    expected_summary = {
+        "task_ref": current["task_ref"],
+        "execution_state": execution["execution_state"],
+        "active_report_count": len(execution["reports"]),
+        "known_completed_quantity": execution["known_completed_quantity"],
+        "unknown_quantity_count": execution["unknown_record_count"],
+        "open_pause_ref": None if execution["open_pause"] is None else execution["open_pause"]["pause_ref"],
+    }
+    receipt = client.command_changes(
+        path + "/reports",
+        {**value, "report_ref": client.new_ref(), "expected_summary": expected_summary},
+    )
     fresh = client.post(path, {})["data"]["task"]["execution"]
     require(
         fresh["known_completed_quantity"] == quantity and fresh["remaining_quantity"] == current["quantity"] - quantity,

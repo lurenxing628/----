@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
-from typing import Optional, Tuple
+import threading
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import launcher_win32
 from .launcher_observability import launcher_log_warning
@@ -129,3 +131,77 @@ def kill_runtime_pid(pid: int, *, state_dir: Optional[str]) -> bool:
             )
         return ok
     return False
+
+
+def spawn_restarted_process(
+    *,
+    anchor_file: str,
+    raw_argv: Sequence[str],
+    logger: Any,
+) -> None:
+    cmd: List[str] = (
+        [sys.executable, *raw_argv]
+        if getattr(sys, "frozen", False)
+        else [sys.executable, os.path.abspath(anchor_file), *raw_argv]
+    )
+    popen_kwargs: Dict[str, Any] = {
+        "env": os.environ.copy(),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS
+    else:
+        popen_kwargs["start_new_session"] = True
+    try:
+        subprocess.Popen(cmd, **popen_kwargs)
+    except OSError as exc:
+        logger.error("自动重启新进程失败：%s", exc)
+
+
+def supervise_reloader() -> int:
+    from werkzeug._reloader import reloader_loops
+
+    signal.signal(signal.SIGTERM, lambda *args: sys.exit(0))
+    reloader = reloader_loops["auto"]()
+    try:
+        return int(reloader.restart_with_reloader())
+    except (KeyboardInterrupt, SystemExit):
+        return 0
+
+
+def _watch_reloader(reloader: Any, prepared_server: Any, reload_requested: threading.Event) -> None:
+    try:
+        reloader.run()
+    except SystemExit as exc:
+        if exc.code == 3:
+            reload_requested.set()
+            prepared_server.shutdown()
+
+
+def serve_with_reloader(
+    serve_runtime_app: Callable[..., Any],
+    *,
+    prepared_server: Any,
+) -> int:
+    from werkzeug._reloader import ensure_echo_on, reloader_loops
+
+    signal.signal(signal.SIGTERM, lambda *args: sys.exit(0))
+    ensure_echo_on()
+    reloader = reloader_loops["auto"]()
+    reload_requested = threading.Event()
+    with reloader:
+        watcher = threading.Thread(
+            target=_watch_reloader,
+            args=(reloader, prepared_server, reload_requested),
+            name="aps-reloader",
+            daemon=True,
+        )
+        watcher.start()
+        try:
+            serve_runtime_app(server=prepared_server)
+        except (KeyboardInterrupt, SystemExit):
+            return 0
+    return 3 if reload_requested.is_set() else 0

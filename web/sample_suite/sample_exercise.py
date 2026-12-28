@@ -39,18 +39,18 @@ def _run(client, seed, progress, label):
         "counts": preflight["counts"],
         "blockers": preflight["blockers"],
         "warnings": preflight["warnings"],
-        "preview_context": preview["write_context"],
+        "preview_capabilities": preview["capabilities"],
+        "preview_blocked_reasons": preview["blocked_reasons"],
     }
     progress.save()
     require(
-        preview["write_context"]["capabilities"]["scheduling.run"] is True,
-        "真实预检不允许开始这次排产：{}".format(preview["write_context"]["blocked_reasons"]),
+        preview["capabilities"]["scheduling.run"] is True,
+        "真实预检不允许开始这次排产：{}".format(preview["blocked_reasons"]),
     )
     accepted = client.post(
         BASE + "/scheduling/runs",
         {
             "input_ref": preflight["input_ref"],
-            "write_token": preview["write_context"]["write_token"],
             "request_key": client.request_key(),
         },
         status=202,
@@ -118,7 +118,7 @@ def _formal(client, plan_ref, expected):
         and data["tasks_complete"] is True,
         "采用后的正式计划身份或完整性不成立。",
     )
-    fields = ("sequence", "process_label", "piece_id", "quantity", "batch_quantity")
+    fields = ("sequence", "process_label", "quantity", "batch_quantity")
     actual = {
         row["operation_ref"]: (
             row["start"],
@@ -154,7 +154,7 @@ def _conflict_trial(client, plan_ref):
     value = {"base": {"plan_ref": plan_ref}}
     preview = client.post(BASE + "/trial/drafts/preview", value)["data"]
     # 试调写入只回执标量；每次写后照页面的做法读一次草稿，取最新视图与写票。
-    created = client.command(BASE + "/trial/drafts", preview["write_context"], value)["data"]
+    created = client.command_preview(BASE + "/trial/drafts", preview["preview_ref"])["data"]
     path = BASE + "/trial/drafts/" + created["draft_ref"]
     draft = client.get(path)
     internal = [row for row in draft["tasks"] if row["source"] == "internal" and row["edit_context"]["can_change"]]
@@ -162,10 +162,11 @@ def _conflict_trial(client, plan_ref):
     later = next(
         row for row in internal if row["batch_id"] == first["batch_id"] and row["sequence"] > first["sequence"]
     )
-    client.command(
+    client.command_plain(
         path + "/change",
-        draft["write_context"],
         {
+            "expected_draft_revision": draft["revision"],
+            "expected_plan_version": draft["baseline"]["version"],
             "task_ref": later["task_ref"],
             "machine_ref": later["machine_ref"],
             "operator_ref": later["operator_ref"],
@@ -179,9 +180,14 @@ def _conflict_trial(client, plan_ref):
         any(row["code"] == "precedence_violation" for row in changed["validation"]["issues"]),
         "试调没有保留前后道冲突证据。",
     )
-    saved = client.command(path + "/save", changed["write_context"], {"name": "复杂样例 · 故意前后道冲突（未采用）"})[
-        "data"
-    ]
+    saved = client.command_plain(
+        path + "/save",
+        {
+            "expected_draft_revision": changed["revision"],
+            "expected_plan_version": changed["baseline"]["version"],
+            "name": "复杂样例 · 故意前后道冲突（未采用）",
+        },
+    )["data"]
     reopened = client.get(BASE + "/trial/scenarios/" + saved["scenario_ref"])
     adopted = client.post(BASE + "/trial/scenarios/" + saved["scenario_ref"] + "/adopt-preview", {})["data"]
     require(adopted["validation"]["can_adopt"] is False, "故意冲突的试调仍允许正式采用。")
@@ -219,9 +225,9 @@ def _verify_candidate(client, seed, artifacts):
 
 def _adopt_candidate(client, artifacts):
     baseline = artifacts["baseline"]
-    receipt = client.command(
+    receipt = client.command_preview(
         BASE + "/scheduling/candidates/" + baseline["candidate_ref"] + "/adopt",
-        artifacts["adoption_preview"]["write_context"],
+        artifacts["adoption_preview"]["preview_ref"],
         {"reason": "独立复杂样例真实排产验收", "declared_operator": "复杂样例验收"},
     )
     artifacts["plan_ref"] = receipt["data"]["official_plan"]["plan_ref"]
@@ -264,7 +270,7 @@ def _adopted_projections(client, seed, artifacts):
         "pressure": analysis["pressure"],
         "resource_pressure": analysis["resources"],
         "global_metrics_source": "/api/workbench/v1/dashboard/analysis",
-        "global_analysis_snapshot": analysis_document["meta"]["snapshot_ref"],
+        "global_analysis_as_of": analysis_document["meta"]["as_of"],
         "resource_count": len(artifacts["formal"]["data"]["resources"]),
     }
 

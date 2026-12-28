@@ -143,7 +143,6 @@ def _summary(downtime_us: int, machine_count: int = 1) -> wire.ProjectRequest:
     return wire.ProjectRequest(
         output_mask=wire.BIT_DOWNTIME_OVERLAP,
         mode=wire.PROJECT_MODE_MACHINE_WINDOW_SUMMARY,
-        need_hit_details=False,
         max_intersections=0,
         machine_count=machine_count,
         operator_count=0,
@@ -163,7 +162,6 @@ def _gantt(*, cyclic: bool) -> wire.ProjectRequest:
     return wire.ProjectRequest(
         output_mask=wire.BIT_GANTT_GRAPH,
         mode=wire.PROJECT_MODE_GANTT_CRITICAL_CHAIN,
-        need_hit_details=False,
         max_intersections=0,
         machine_count=0,
         operator_count=0,

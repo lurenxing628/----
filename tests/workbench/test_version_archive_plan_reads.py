@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import csv
-from contextlib import nullcontext
-from datetime import date, datetime
+import json
 from io import StringIO
 
 import pytest
@@ -14,19 +13,17 @@ from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_dashboard import DashboardAnalysisQuery
 from core.services.workbench.dashboard.analysis import load_analysis_section_narrow
 from core.services.workbench.dashboard.analysis_projection import project_dashboard_analysis_from_chassis
-from core.services.workbench.dashboard.chassis import BASE_SOURCE_KEYS, build_plan_chassis, capture_plan_chassis_facts
+from core.services.workbench.dashboard.chassis import build_plan_chassis, capture_plan_chassis_facts
 from core.services.workbench.dashboard.service import WorkbenchDashboardService
 from core.services.workbench.execution.field_report_files_codec import decode_reports
 from core.services.workbench.facts.candidate_read_source import read_candidate_source
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.decision_baseline import read_decision_baseline
 from core.services.workbench.facts.production_capture import ProductionFactsCapture
-from core.services.workbench.facts.source_revisions import read_source_revisions
+from core.services.workbench.facts.source_revisions import DASHBOARD_ANALYSIS_SOURCE_KEYS, read_source_revisions
 from core.services.workbench.run.preflight import PreflightService
 from core.services.workbench.run.preflight_result import project_preflight_public_data
-from core.services.workbench.run.worker import WorkbenchRunWorker
 from data.repositories.workbench_report_facts_repo import WorkbenchReportFactsRepository
-from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.wb_catalog_support import NOW, LedgerCase, current_database, publish_official_plan
 from tests.workbench.wb_ledger_support import FIELD_BASE, FieldAPI
 from tests.workbench.wb_ledger_support import make_plan_read_api as make_api
@@ -53,9 +50,7 @@ def _publish_v1(case):
     adopter = candidate_adoption_service(case.conn)
     preview = adopter.preview(refs[0])
     assert preview["validation"]["can_adopt"] is True, preview
-    plan = adopter.adopt(refs[0], preview["write_context"]["write_token"], "archive-plan-reads-v1", INTENT)["data"][
-        "official_plan"
-    ]
+    plan = adopter.adopt(refs[0], "archive-plan-reads-v1", INTENT)["data"]["official_plan"]
     return plan, op_b2
 
 
@@ -87,17 +82,11 @@ def _export_rows(response):
 def _read_version(api, plan_ref, window):
     path = "/" + plan_ref
     whole = api.read(path + "/workspace")
-    token = whole["meta"]["snapshot_ref"]
     data = whole["data"]
-    pages = [
-        api.read(path + "/tasks", snapshot_ref=token, page=page, size=1)["data"]["tasks"]
-        for page in range(1, data["task_count"] + 1)
-    ]
-    capacity = api.read(path + "/capacity", snapshot_ref=token)["data"]
+    pages = [api.read(path + "/tasks", page=page, size=1)["data"]["tasks"] for page in range(1, data["task_count"] + 1)]
+    capacity = api.read(path + "/capacity")["data"]
     narrow = api.read(path + "/workspace", **window)
-    narrow_graph = api.read(path + "/gantt-graph", snapshot_ref=narrow["meta"]["snapshot_ref"], **window)["data"][
-        "gantt_graph"
-    ]
+    narrow_graph = api.read(path + "/gantt-graph", **window)["data"]["gantt_graph"]
     return {
         "tasks": data["tasks"],
         "pages": pages,
@@ -108,24 +97,27 @@ def _read_version(api, plan_ref, window):
         "narrow_node_count": narrow["data"]["gantt_graph"]["node_count"],
         "narrow_graph_nodes": len(narrow_graph["nodes"]),
         "narrow_delivery": narrow["data"]["projections"]["delivery_risks"],
-        "export": _export_rows(api.get(path + "/export", snapshot_ref=token, format="csv")),
+        "export": _export_rows(
+            api.get(
+                path + "/export",
+                as_of=whole["meta"]["as_of"],
+                source_stamp=whole["meta"]["source_stamp"],
+                format="csv",
+            )
+        ),
     }
 
 
 def _run_candidate(case, key, *batches, **settings):
-    accepted = case.accept(key="archive-run-" + key, settings=case.settings(*batches, **settings))
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
-        accepted["run_ref"], admit_claim=nullcontext(True)
-    )
-    assert run["state"] == "complete", run
-    return read_candidate_source(CandidateStore(case.conn), run["candidates"][0]["candidate_ref"])
+    _, refs = compute(case, case.settings(*batches, **settings), key="archive-run-" + key)
+    return read_candidate_source(CandidateStore(case.conn), refs[0])
 
 
 def _adopt_ref(case, key, candidate_ref):
     adopter = candidate_adoption_service(case.conn)
     checked = adopter.preview(candidate_ref)
     assert checked["validation"]["can_adopt"] is True, checked
-    outcome = adopter.adopt(candidate_ref, checked["write_context"]["write_token"], "archive-adopt-" + key, INTENT)
+    outcome = adopter.adopt(candidate_ref, "archive-adopt-" + key, INTENT)
     assert outcome["result"] == "committed", outcome
     return outcome["data"]["official_plan"]
 
@@ -155,6 +147,24 @@ def test_published_version_reads_only_its_own_archive_after_batch_changes(candid
     assert published["delivery"]["basis"]["operation_scope"] == "published_version_operations"
     assert published["narrow_node_count"] == published["narrow_graph_nodes"] > 0
     assert {row["批次编号"] for row in published["export"]} == {"B1", "B2"}
+    assert published["tasks"]
+    task_refs = {task["task_ref"] for task in published["tasks"]}
+    assert all(task["is_paused_remainder"] is False for task in published["tasks"])
+    actual_only_keys = {
+        "basis_kind",
+        "entry_report_ref",
+        "exit_report_ref",
+        "pause_ref",
+        "first_actual_start",
+        "segments",
+        "reservation",
+    }
+    whole_graph = api.read(
+        "/" + v1["plan_ref"] + "/gantt-graph",
+    )["data"]["gantt_graph"]
+    assert whole_graph["nodes"]
+    assert {node["task_ref"] for node in whole_graph["nodes"]} == task_refs
+    assert all(actual_only_keys.isdisjoint(node) for node in whole_graph["nodes"])
 
     _mutate_b1(case, change)
     if change == "recreated":
@@ -225,7 +235,7 @@ def test_dashboard_and_field_isolate_v1_archive_from_active_chassis(tmp_path):
         reader = WorkbenchDashboardService(case.conn)
         material_query = DashboardAnalysisQuery("material")
         with reader.read_snapshot():
-            base_revs = read_source_revisions(case.conn, BASE_SOURCE_KEYS)
+            base_revs = read_source_revisions(case.conn, DASHBOARD_ANALYSIS_SOURCE_KEYS)
             facts = capture_plan_chassis_facts(case.conn)
             pending_narrow = load_analysis_section_narrow(
                 case.conn, facts, query=material_query, as_of=NOW, narrow_plan=None
@@ -247,7 +257,7 @@ def test_dashboard_and_field_isolate_v1_archive_from_active_chassis(tmp_path):
         reading = api.read(size=100)
         template = api.client.post(
             FIELD_BASE + "/files/template",
-            json={**reading["data"]["scope"], "snapshot_ref": reading["meta"]["snapshot_ref"]},
+            json={**reading["data"]["scope"]},
         )
         assert template.status_code == 200
         assert [row["task_ref"] for row in reading["data"]["tasks"]] == [case.v1_tasks["B2"]]
@@ -341,8 +351,6 @@ def test_decision_official_side_reads_v1_archive_after_b1_rebuilt_and_redated(ca
 
 def test_decision_reference_workspace_reads_frozen_critical_chain_after_operator_capacity_change(candidate_case):
     """B04：正式版发布后人员同时看机上限变更，方案对比正式基准（full_candidate 与 selected_batches）仍读冻结 ScheduleCriticalChain。"""
-    import json
-
     case = candidate_case
     case.conn.execute("INSERT INTO Machines(machine_id,name) VALUES ('M2','Lathe 2')")
     case.conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('M2','T1')")
@@ -455,12 +463,16 @@ def test_trial_from_v1_isolates_retired_b1_as_background_and_adopts_b2(trial_cas
         operator="O2",
         key="archive-trial-move-" + mode,
     )
+    cur_off = moved["baseline_freshness"]["current_official"]
     saved = written_scenario(
         trial_service(case.conn),
         trial_service(case.conn).save(
             moved["draft_ref"],
-            {"name": "Retired B1 " + mode},
-            moved["write_context"]["write_token"],
+            {
+                "name": "Retired B1 " + mode,
+                "expected_draft_revision": moved["revision"],
+                "expected_plan_version": cur_off["version"] if cur_off is not None else None,
+            },
             "archive-trial-save-" + mode,
         ),
     )
@@ -468,7 +480,9 @@ def test_trial_from_v1_isolates_retired_b1_as_background_and_adopts_b2(trial_cas
     checked = adopter.preview(saved["scenario_ref"])
     assert checked["validation"]["can_adopt"] is True, checked
     adopted = adopter.adopt(
-        saved["scenario_ref"], checked["write_context"]["write_token"], "archive-trial-adopt-" + mode, INTENT
+        saved["scenario_ref"],
+        "archive-trial-adopt-" + mode,
+        {"preview_ref": checked["preview_ref"], **INTENT},
     )
     assert adopted["result"] == "committed"
     v2_ops = [
@@ -497,12 +511,16 @@ def test_trial_blocks_adoption_when_batch_withdrawn_after_draft(trial_case):
         operator="O2",
         key="archive-late-move-0001",
     )
+    cur_off = moved["baseline_freshness"]["current_official"]
     saved = written_scenario(
         trial_service(case.conn),
         trial_service(case.conn).save(
             moved["draft_ref"],
-            {"name": "Late withdraw"},
-            moved["write_context"]["write_token"],
+            {
+                "name": "Late withdraw",
+                "expected_draft_revision": moved["revision"],
+                "expected_plan_version": cur_off["version"] if cur_off is not None else None,
+            },
             "archive-late-save-0001",
         ),
     )
@@ -537,8 +555,8 @@ def test_active_chassis_drops_retired_b1_and_allows_b2_run_and_adopt(candidate_c
     preflight = project_preflight_public_data(
         PreflightService(case.conn).evaluate_input(
             case.settings("B2", start_date="2026-09-11"),
-            material_day=date.today().isoformat(),
-            evaluated_at=datetime(2026, 9, 10, 12),
+            material_day=NOW.date().isoformat(),
+            evaluated_at=NOW,
         )
     )
     assert preflight["blockers"] == []

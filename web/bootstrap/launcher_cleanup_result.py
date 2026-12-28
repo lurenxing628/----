@@ -12,10 +12,7 @@ from .launcher_contract_result import (
 )
 from .launcher_lock_result import LOCK_STATUS_MISSING, read_runtime_lock_result_from_path
 from .launcher_observability import launcher_log_warning
-from .launcher_paths import (
-    runtime_lock_path,
-    runtime_log_dir,
-)
+from .launcher_paths import runtime_lock_path
 from .launcher_runtime_lock import RuntimeLockError, lock_identity_fields, runtime_lock_mutation_guard
 
 _MIRROR_CONTRACT_MATCH_KEYS = (
@@ -149,7 +146,16 @@ def _runtime_contract_log_dirs_result(
     if payload is None:
         return tuple(log_dirs), tuple(failures)
 
-    _append_runtime_log_dir(log_dirs, payload, failures, contract_path)
+    raw_state_dir = payload.get("state_dir")
+    if isinstance(raw_state_dir, str):
+        _append_mirror_log_dir(
+            log_dirs,
+            raw_state_dir,
+            payload=payload,
+            failures=failures,
+            contract_path=contract_path,
+            source_label="state_dir",
+        )
     data_dirs = payload.get("data_dirs") or {}
     if isinstance(data_dirs, dict):
         _append_mirror_log_dir(
@@ -165,22 +171,6 @@ def _runtime_contract_log_dirs_result(
             RuntimeCleanupFailure(path=contract_path, reason="mirror_dirs_invalid", error="data_dirs_not_object")
         )
     return tuple(log_dirs), tuple(failures)
-
-
-def _append_runtime_log_dir(
-    log_dirs: List[str],
-    payload: dict,
-    failures: List[RuntimeCleanupFailure],
-    contract_path: str,
-) -> None:
-    _append_mirror_log_dir(
-        log_dirs,
-        runtime_log_dir(payload["runtime_dir"]),
-        payload=payload,
-        failures=failures,
-        contract_path=contract_path,
-        source_label="runtime_dir.logs",
-    )
 
 
 def _normalize_contract_value(key: str, value: Any) -> str:

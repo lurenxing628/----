@@ -1,14 +1,9 @@
 #Requires -Version 2.0
-# ASCII source; the outer portable launcher selects an independent sample folder.
+# ASCII source; the outer portable launcher selects between formal and sample data roots.
 param([ValidateSet('Start','SampleOn','SampleOff')][string]$Mode='Start')
 $script:ApsSelectionClock=[Diagnostics.Stopwatch]::StartNew()
 $script:ApsSelectionStartedUtc=[DateTime]::UtcNow
 $ErrorActionPreference='Stop'
-
-function Get-ApsApplicationPath([string]$Root,[bool]$Sample){
- if($Sample){return (Join-Path $Root 'sample-context\APS_Portable')}
- return (Join-Path $Root 'APS_Portable')
-}
 
 function Get-ApsProgram([string]$Directory){
  $exe=Find-ApsExecutable $Directory
@@ -28,31 +23,17 @@ function Invoke-ApsProgram([string]$Directory,[string]$Arguments){
  finally{$process.Dispose()}
 }
 
-function Stop-ApsApplication([string]$Directory){
+function Stop-ApsApplication([string]$Directory,[string]$DataRoot){
  if(-not [IO.File]::Exists((Join-Path $Directory 'aps-portable.txt'))){
   throw ('Portable marker aps-portable.txt is missing: '+$Directory)
  }
- $code=Invoke-ApsProgram $Directory ('--runtime-stop "'+$Directory+'" --stop-aps-chrome')
+ $logDir=Join-Path $DataRoot 'logs'
+ $code=Invoke-ApsProgram $Directory ('--runtime-stop "'+$logDir+'" --stop-aps-chrome')
  if($code -ne 0){throw ('APS could not stop normally. The selected context was not changed. Exit code: '+$code)}
 }
 
-function Copy-ApsSampleProgram([string]$Root){
- $source=Get-ApsApplicationPath $Root $false
- $sample=Get-ApsApplicationPath $Root $true
- $rows=@([IO.File]::ReadAllText((Join-Path $Root 'files.csv'),[Text.Encoding]::UTF8)|ConvertFrom-Csv)
- if($rows.Count -eq 0){throw 'The program file list is empty.'}
- foreach($row in $rows){
-  $original=[IO.Path]::GetFullPath((Join-Path $source $row.Path))
-  $target=[IO.Path]::GetFullPath((Join-Path $sample $row.Path))
-  [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
-  if(-not [IO.File]::Exists($target)){[IO.File]::Copy($original,$target,$false)}
- }
- [IO.File]::WriteAllText((Join-Path $sample 'aps-complex-sample.txt'),"complex sample`r`n",[Text.Encoding]::ASCII)
- return $sample
-}
-
-function Read-ApsSampleState([string]$Directory){
- $report=Join-Path $Directory 'user-data\sample-acceptance.json'
+function Read-ApsSampleState([string]$DataRoot){
+ $report=Join-Path $DataRoot 'sample-acceptance.json'
  if(-not [IO.File]::Exists($report)){return ''}
  try{
   $result=Read-ApsJson ([IO.File]::ReadAllText($report,[Text.Encoding]::UTF8))
@@ -62,22 +43,23 @@ function Read-ApsSampleState([string]$Directory){
  }catch{throw ('Sample result could not be read. Keep the report and use SampleOff.cmd to return: '+$report)}
 }
 
-function Start-ApsSelectedApplication([string]$Directory,[bool]$Sample){
- $state=''
- if($Sample){
-  $state=Read-ApsSampleState $Directory
-  if($state -and $state -ne 'complete'){
-   throw ('Sample state: '+$state+'. Its progress/result is preserved at '+
-    (Join-Path $Directory 'user-data\sample-acceptance.json')+'. Use SampleOff.cmd to return to your original data.')
-  }
+function Assert-ApsSampleStateAllowed([string]$DataRoot){
+ $state=Read-ApsSampleState $DataRoot
+ if($state -and $state -ne 'complete'){
+  throw ('Sample state: '+$state+'. Its progress/result is preserved at '+
+   (Join-Path $DataRoot 'sample-acceptance.json')+'. Use SampleOff.cmd to return to your original data.')
  }
- $code=Invoke-ApsLauncher $Directory $script:ApsSelectionClock $script:ApsSelectionStartedUtc
+ return $state
+}
+
+function Start-ApsSelectedApplication([string]$Directory,[string]$DataRoot,[bool]$Sample,[string]$SampleState=''){
+ $code=Invoke-ApsLauncher $Directory $script:ApsSelectionClock $script:ApsSelectionStartedUtc $DataRoot $Sample
  if($code -ne 0){return $code}
- if($Sample -and $state -ne 'complete'){
+ if($Sample -and $SampleState -ne 'complete'){
   Write-Host 'Creating and scheduling the independent complex sample. Please wait...'
-  $code=Invoke-ApsProgram $Directory '--sample-inject'
+  $code=Invoke-ApsProgram $Directory ('--sample-inject --data-root "'+$DataRoot+'" --sample-mode')
   if($code -ne 0){throw ('Sample injection failed. Its report is preserved. Use SampleOff.cmd to return. Exit code: '+$code)}
-  if((Read-ApsSampleState $Directory) -ne 'complete'){
+  if((Read-ApsSampleState $DataRoot) -ne 'complete'){
    throw 'Sample injection did not report completion. Use SampleOff.cmd to return.'
   }
   Write-Host 'Sample injection completed. Refresh the APS page to see the sample.'
@@ -113,27 +95,39 @@ function Invoke-ApsSelection([string]$Root,[string]$Selection,[bool]$LauncherLoa
  try{
   $root=[IO.Path]::GetFullPath($Root)
   $selectionLock=Enter-ApsSelectionLock (Join-Path $root 'sample-selection.lock') 30000
-  $formal=Get-ApsApplicationPath $root $false
+  $formal=Join-Path $root 'APS_Portable'
+  $formalData=Join-Path $formal 'user-data'
+  $sampleData=Join-Path (Join-Path $root 'sample-context') 'user-data'
   if(-not $LauncherLoaded){
    . (Join-Path $formal 'aps-launcher.ps1')
   }
   $switchFile=Join-Path $root 'sample-enabled.txt'
   $sample=[IO.File]::Exists($switchFile)
-  $current=Get-ApsApplicationPath $root $sample
   if($Selection -eq 'SampleOn'){
-   if($sample){return (Start-ApsSelectedApplication $current $true)}
-   Stop-ApsApplication $current
-   $target=Copy-ApsSampleProgram $root
+   if($sample){
+    $sampleState=Assert-ApsSampleStateAllowed $sampleData
+    return (Start-ApsSelectedApplication $formal $sampleData $true $sampleState)
+   }
+   if(-not [IO.File]::Exists((Join-Path $formal 'aps-portable.txt'))){
+    throw ('Portable marker aps-portable.txt is missing: '+$formal)
+   }
+   [void](Get-ApsProgram $formal)
+   $sampleState=Assert-ApsSampleStateAllowed $sampleData
+   Stop-ApsApplication $formal $formalData
    [IO.File]::WriteAllText($switchFile,"enabled`r`n",[Text.Encoding]::ASCII)
-   $sample=$true
-  }elseif($Selection -eq 'SampleOff'){
-   if(-not $sample){return (Start-ApsSelectedApplication $current $false)}
-   Stop-ApsApplication $current
+   return (Start-ApsSelectedApplication $formal $sampleData $true $sampleState)
+  }
+  if($Selection -eq 'SampleOff'){
+   if(-not $sample){return (Start-ApsSelectedApplication $formal $formalData $false '')}
+   Stop-ApsApplication $formal $sampleData
    [IO.File]::Delete($switchFile)
-   $target=$formal
-   $sample=$false
-  }else{$target=$current}
-  return (Start-ApsSelectedApplication $target $sample)
+   return (Start-ApsSelectedApplication $formal $formalData $false '')
+  }
+  if($sample){
+   $sampleState=Assert-ApsSampleStateAllowed $sampleData
+   return (Start-ApsSelectedApplication $formal $sampleData $true $sampleState)
+  }
+  return (Start-ApsSelectedApplication $formal $formalData $false '')
  }catch{
   Write-Host ('ERROR: '+$_.Exception.Message) -ForegroundColor Red
   return 1

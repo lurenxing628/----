@@ -1,4 +1,4 @@
-"""冻结窗口的当前计算下界、上界和分件前缀。"""
+"""冻结窗口的当前计算下界、上界和单批前缀。"""
 
 from datetime import datetime
 
@@ -67,7 +67,6 @@ def test_build_freeze_window_seed_selects_by_stored_instants():
             op_code=f"B{oid}-10",
             batch_id=f"B{oid}",
             seq=10,
-            piece_id=None,
             source="internal",
             op_type_name="Turning",
             op_type_id="T1",
@@ -88,9 +87,8 @@ def test_build_freeze_window_seed_selects_by_stored_instants():
     ]
 
 
-def test_piece_batches_hold_only_the_covered_piece_and_common_work():
-    """分件批次里，时段盖住 A 件的工序时，前道只算 A 件和共同工序；B 件排在后面的工序不算，整批不会因此被跳过。
-    有窗口但无匹配预约时不冻任何工序，保留 hold_window。"""
+def test_plain_batch_holds_prefix_up_to_window_and_keeps_empty_window():
+    """普通批次只取到时段里最后一道为止的前缀，排在后面的不算；有窗口但无匹配预约时不冻任何工序，保留 hold_window。"""
     from types import SimpleNamespace as Op
 
     def row(op_id, start, end):
@@ -106,126 +104,12 @@ def test_piece_batches_hold_only_the_covered_piece_and_common_work():
             "quantity": 1,
         }
 
-    ops = [
-        Op(
-            id=1,
-            op_code="B1-10",
-            batch_id="B1",
-            seq=10,
-            piece_id=None,
-            source="internal",
-            op_type_name="Turning",
-            op_type_id="T1",
-        ),
-        Op(
-            id=2,
-            op_code="B1-A-20",
-            batch_id="B1",
-            seq=20,
-            piece_id="A",
-            source="internal",
-            op_type_name="Turning",
-            op_type_id="T1",
-        ),
-        Op(
-            id=3,
-            op_code="B1-A-30",
-            batch_id="B1",
-            seq=30,
-            piece_id="A",
-            source="internal",
-            op_type_name="Turning",
-            op_type_id="T1",
-        ),
-        Op(
-            id=4,
-            op_code="B1-B-20",
-            batch_id="B1",
-            seq=20,
-            piece_id="B",
-            source="internal",
-            op_type_name="Turning",
-            op_type_id="T1",
-        ),
-        Op(
-            id=5,
-            op_code="B1-B-30",
-            batch_id="B1",
-            seq=30,
-            piece_id="B",
-            source="internal",
-            op_type_name="Turning",
-            op_type_id="T1",
-        ),
-        Op(
-            id=6,
-            op_code="B1-40",
-            batch_id="B1",
-            seq=40,
-            piece_id=None,
-            source="internal",
-            op_type_name="Turning",
-            op_type_id="T1",
-        ),
-    ]
-    plan_rows = {
-        1: row(1, datetime(2026, 9, 9, 8), datetime(2026, 9, 9, 9)),
-        2: row(2, datetime(2026, 9, 9, 9), datetime(2026, 9, 9, 10)),
-        3: row(3, datetime(2026, 9, 9, 10), datetime(2026, 9, 9, 11)),
-        4: row(4, datetime(2026, 9, 10, 8), datetime(2026, 9, 10, 9)),
-        5: row(5, datetime(2026, 9, 10, 9), datetime(2026, 9, 10, 10)),
-        6: row(6, datetime(2026, 9, 10, 10), datetime(2026, 9, 10, 11)),
-    }
-    all_op_ids = frozenset(op.id for op in ops)
-    outcome = build_freeze_window_seed(
-        start_dt=datetime(2026, 9, 9, 8),
-        operations=ops,
-        freezable_op_ids=all_op_ids,
-        plan_rows=plan_rows,
-        hold_window=(datetime(2026, 9, 9, 10), datetime(2026, 9, 9, 12)),
-    )
-    assert outcome.frozen_op_ids == frozenset({1, 2, 3})
-    assert outcome.skipped_batch_ids == ()
-    assert [item["op_id"] for item in outcome.seed_results] == [1, 2, 3]
-
-    # 窗口有效但没有任何重叠预约（仅有窗口前的历史可读行 / 或基准无行）：不冻任何工序并保留 hold_window。
-    no_window_match = build_freeze_window_seed(
-        start_dt=datetime(2026, 9, 9, 8),
-        operations=ops,
-        freezable_op_ids=all_op_ids,
-        plan_rows={1: plan_rows[1]},
-        hold_window=(datetime(2026, 9, 9, 10), datetime(2026, 9, 9, 12)),
-    )
-    assert no_window_match.hold_window == (datetime(2026, 9, 9, 10), datetime(2026, 9, 9, 12))
-    assert no_window_match.frozen_op_ids == frozenset()
-
-    no_rows_outcome = build_freeze_window_seed(
-        start_dt=datetime(2026, 9, 9, 8),
-        operations=ops,
-        freezable_op_ids=all_op_ids,
-        plan_rows={},
-        hold_window=(datetime(2026, 9, 9, 10), datetime(2026, 9, 9, 12)),
-    )
-    assert no_rows_outcome.hold_window == (datetime(2026, 9, 9, 10), datetime(2026, 9, 9, 12))
-    assert no_rows_outcome.frozen_op_ids == frozenset()
-
-    # 时段盖住各件汇合后的共同工序时，两件的前道与共同工序都算前缀。
-    common = build_freeze_window_seed(
-        start_dt=datetime(2026, 9, 9, 8),
-        operations=ops,
-        freezable_op_ids=all_op_ids,
-        plan_rows=plan_rows,
-        hold_window=(datetime(2026, 9, 10, 10), datetime(2026, 9, 10, 12)),
-    )
-    assert common.frozen_op_ids == frozenset({1, 2, 3, 4, 5, 6})
-    # 普通批次只取到时段里最后一道为止的前缀，排在后面的不算。
     plain = [
         Op(
             id=index,
             op_code=f"B2-{index * 10}",
             batch_id="B2",
             seq=index * 10,
-            piece_id=None,
             source="internal",
             op_type_name="Turning",
             op_type_id="T1",
@@ -235,14 +119,38 @@ def test_piece_batches_hold_only_the_covered_piece_and_common_work():
     plain_rows = {
         index: row(index, datetime(2026, 9, 9, 7 + index), datetime(2026, 9, 9, 8 + index)) for index in (1, 2, 3)
     }
+    all_op_ids = frozenset(op.id for op in plain)
     plain_outcome = build_freeze_window_seed(
         start_dt=datetime(2026, 9, 9, 8),
         operations=plain,
-        freezable_op_ids=frozenset(op.id for op in plain),
+        freezable_op_ids=all_op_ids,
         plan_rows=plain_rows,
         hold_window=(datetime(2026, 9, 9, 9, 30), datetime(2026, 9, 9, 10)),
     )
     assert plain_outcome.frozen_op_ids == frozenset({1, 2})
+    assert plain_outcome.skipped_batch_ids == ()
+    assert [item["op_id"] for item in plain_outcome.seed_results] == [1, 2]
+
+    # 窗口有效但没有任何重叠预约（仅有窗口前的历史可读行 / 或基准无行）：不冻任何工序并保留 hold_window。
+    no_window_match = build_freeze_window_seed(
+        start_dt=datetime(2026, 9, 9, 8),
+        operations=plain,
+        freezable_op_ids=all_op_ids,
+        plan_rows={1: plain_rows[1]},
+        hold_window=(datetime(2026, 9, 9, 10), datetime(2026, 9, 9, 12)),
+    )
+    assert no_window_match.hold_window == (datetime(2026, 9, 9, 10), datetime(2026, 9, 9, 12))
+    assert no_window_match.frozen_op_ids == frozenset()
+
+    no_rows_outcome = build_freeze_window_seed(
+        start_dt=datetime(2026, 9, 9, 8),
+        operations=plain,
+        freezable_op_ids=all_op_ids,
+        plan_rows={},
+        hold_window=(datetime(2026, 9, 9, 10), datetime(2026, 9, 9, 12)),
+    )
+    assert no_rows_outcome.hold_window == (datetime(2026, 9, 9, 10), datetime(2026, 9, 9, 12))
+    assert no_rows_outcome.frozen_op_ids == frozenset()
 
 
 def test_point_prefix_is_held_as_a_zero_length_seed():
@@ -255,7 +163,6 @@ def test_point_prefix_is_held_as_a_zero_length_seed():
             op_code="B1-" + str(oid),
             batch_id="B1",
             seq=oid,
-            piece_id=None,
             source="internal",
             op_type_name="Turning",
             op_type_id="T1",
@@ -325,7 +232,6 @@ def test_merged_external_derived_seed_is_fixed_but_not_a_hold_window_member(sche
         op_code="B1-10",
         batch_id="B1",
         seq=10,
-        piece_id=None,
         source="external",
         supplier_id="S1",
         op_type_id="T-EXT",
@@ -338,7 +244,6 @@ def test_merged_external_derived_seed_is_fixed_but_not_a_hold_window_member(sche
         op_code="B1-20",
         batch_id="B1",
         seq=20,
-        piece_id=None,
         source="external",
         supplier_id="S1",
         op_type_id="T-EXT",
@@ -371,7 +276,7 @@ def test_merged_external_derived_seed_is_fixed_but_not_a_hold_window_member(sche
         "operator_id": None,
         "seed_source": "execution_fact",
     }
-    group_key = merged_group_identity("B1", None, merge_mode="merged", group_id="G1")
+    group_key = merged_group_identity("B1", merge_mode="merged", group_id="G1")
     topology = build_retention_topology(
         [
             {"batch_id": "B1", "sequence": 10, "op_id": 10, "operation_ref": "op-10", "predecessor_refs": ()},
@@ -402,96 +307,8 @@ def test_merged_external_derived_seed_is_fixed_but_not_a_hold_window_member(sche
     assert prepared.retention_source_by_op_id[20] is RetentionSource.NONE
 
 
-def test_piece_freeze_closure_propagates_across_reported_common_join():
-    """分件批次里已报工共同汇合点必须保留拓扑传导：30a 落入冻窗时，经过已报工 20 共同可达的 10b
-    在可读区间内应一并冻结，若 10b 落在读取起点之前则整批跳过冻结。"""
-    from types import SimpleNamespace as Op
-
-    from core.services.workbench.run.input_runtime import retained_from_plan_rows
-
-    def make_op(op_id, seq, piece_id):
-        return Op(
-            id=op_id,
-            op_code=f"BP-{seq}-{piece_id or 'C'}",
-            batch_id="BP",
-            seq=seq,
-            piece_id=piece_id,
-            source="internal",
-            op_type_name="Turning",
-            op_type_id="T1",
-        )
-
-    def make_row(op_id, start, end):
-        return {
-            "op_id": op_id,
-            "machine_id": "M1",
-            "operator_id": "O1",
-            "start_us": datetime_to_us(start),
-            "end_us": datetime_to_us(end),
-            "is_point_event": 0,
-            "setup_us": 0,
-            "unit_us": HOUR_US,
-            "quantity": 1,
-        }
-
-    ops = [
-        make_op(1, 10, "A"),
-        make_op(2, 10, "B"),
-        make_op(3, 20, None),
-        make_op(4, 30, "A"),
-        make_op(5, 30, "B"),
-    ]
-    op_refs = {op.id: f"op-{op.id}" for op in ops}
-    projections = {
-        "op-1": Op(reports=[]),
-        "op-2": Op(reports=[]),
-        "op-3": Op(reports=["reported"]),
-        "op-4": Op(reports=[]),
-        "op-5": Op(reports=[]),
-    }
-    base_rows = {
-        1: make_row(1, datetime(2026, 9, 9, 8), datetime(2026, 9, 9, 9)),
-        2: make_row(2, datetime(2026, 9, 9, 9), datetime(2026, 9, 9, 10)),
-        3: make_row(3, datetime(2026, 9, 9, 10), datetime(2026, 9, 9, 11)),
-        4: make_row(4, datetime(2026, 9, 9, 11), datetime(2026, 9, 9, 12)),
-        5: make_row(5, datetime(2026, 9, 9, 14), datetime(2026, 9, 9, 15)),
-    }
-    start_dt = datetime(2026, 9, 9)
-    hold = (datetime(2026, 9, 9, 11, 30), datetime(2026, 9, 9, 13))
-
-    held = retained_from_plan_rows(
-        operations=ops,
-        operation_refs=op_refs,
-        execution_projections=projections,
-        closed_out_op_ids=frozenset(),
-        pinned_batch_ids=frozenset(),
-        pin_rows_by_op_id=base_rows,
-        window_rows_by_op_id=base_rows,
-        start_dt=start_dt,
-        hold_window=hold,
-    )
-    assert held.freeze.frozen_op_ids == frozenset({1, 2, 4})
-    assert held.freeze.skipped_batch_ids == ()
-
-    # 10b 原安排在排产起日零点前已结束且未报工：未报工前驱缺可读槽，整批跳过冻结。
-    stale_rows = {**base_rows, 2: make_row(2, datetime(2026, 9, 8, 14), datetime(2026, 9, 8, 15))}
-    skipped = retained_from_plan_rows(
-        operations=ops,
-        operation_refs=op_refs,
-        execution_projections=projections,
-        closed_out_op_ids=frozenset(),
-        pinned_batch_ids=frozenset(),
-        pin_rows_by_op_id=stale_rows,
-        window_rows_by_op_id=stale_rows,
-        start_dt=start_dt,
-        hold_window=hold,
-    )
-    assert skipped.freeze.frozen_op_ids == frozenset()
-    assert skipped.freeze.skipped_batch_ids == ("BP",)
-
-
 def test_unified_seed_topology_enforces_first_actual_start_and_group_attribution():
-    """种子拓扑单轨化：分件与普通批次共用 RetentionTopology，校验首次实开（含暂停与续占尾段，相等合法）、
+    """种子拓扑单轨化：单批线性链走 RetentionTopology，校验首次实开（含暂停与续占尾段，相等合法）、
     穿透无种子中间工序、合并外协组最小种子锚点及按组实际来源归责统一错误码。"""
     from types import SimpleNamespace as Op
 
@@ -504,13 +321,12 @@ def test_unified_seed_topology_enforces_first_actual_start_and_group_attribution
     from core.services.workbench.run.input_runtime import RetainedArrangements
     from core.services.workbench.run.seed_preparation import prepare_seed_preparation
 
-    def op(op_id, batch_id, seq, piece_id=None, source="internal"):
+    def op(op_id, batch_id, seq, source="internal"):
         return Op(
             id=op_id,
             op_code=f"{batch_id}-{seq}",
             batch_id=batch_id,
             seq=seq,
-            piece_id=piece_id,
             source=source,
             supplier_id="S1" if source == "external" else None,
             op_type_id="T1",
@@ -519,27 +335,17 @@ def test_unified_seed_topology_enforces_first_actual_start_and_group_attribution
             operator_id="O1" if source == "internal" else None,
         )
 
-    # 1) 完整分件图（10A/B -> 20共同 -> 30A/B）穿透无种子共同工序 + 暂停（仅首开）与续占（首开早于前道完工、尾段晚于前道完工）+ 相等边界合法。
+    # 1) 单批线性链（10 -> 20 -> 30）穿透无种子中间工序 + 暂停（仅首开）与续占（首开早于前道完工、尾段晚于前道完工）+ 相等边界合法。
     ops = [
-        op(1, "BP", 10, "A"),
-        op(2, "BP", 10, "B"),
-        op(3, "BP", 20, None),
-        op(4, "BP", 30, "A"),
-        op(5, "BP", 30, "B"),
+        op(1, "BP", 10),
+        op(2, "BP", 20),
+        op(3, "BP", 30),
     ]
     topo = build_retention_topology(
         [
             {"batch_id": "BP", "sequence": 10, "op_id": 1, "operation_ref": "op-1", "predecessor_refs": ()},
-            {"batch_id": "BP", "sequence": 10, "op_id": 2, "operation_ref": "op-2", "predecessor_refs": ()},
-            {
-                "batch_id": "BP",
-                "sequence": 20,
-                "op_id": 3,
-                "operation_ref": "op-3",
-                "predecessor_refs": ("op-1", "op-2"),
-            },
-            {"batch_id": "BP", "sequence": 30, "op_id": 4, "operation_ref": "op-4", "predecessor_refs": ("op-3",)},
-            {"batch_id": "BP", "sequence": 30, "op_id": 5, "operation_ref": "op-5", "predecessor_refs": ("op-3",)},
+            {"batch_id": "BP", "sequence": 20, "op_id": 2, "operation_ref": "op-2", "predecessor_refs": ("op-1",)},
+            {"batch_id": "BP", "sequence": 30, "op_id": 3, "operation_ref": "op-3", "predecessor_refs": ("op-2",)},
         ],
         groups={},
     )
@@ -559,7 +365,7 @@ def test_unified_seed_topology_enforces_first_actual_start_and_group_attribution
             seed_results=(retained_seed,),
         )
     )
-    # 暂停工序 5（30B）首开 10:00 < 前道 10A 保留完工 11:00 -> locked_predecessor_finish_conflict
+    # 暂停工序 3（seq 30）首开 10:00 < 前道 10 保留完工 11:00 -> locked_predecessor_finish_conflict
     with pytest.raises(AppError) as paused_err:
         prepare_seed_preparation(
             operations=ops,
@@ -568,16 +374,16 @@ def test_unified_seed_topology_enforces_first_actual_start_and_group_attribution
             completed_ids=set(),
             continuation_ids=set(),
             execution_seeds=[],
-            execution_facts={5: Op(first_actual_start=datetime(2026, 9, 9, 10))},
+            execution_facts={3: Op(first_actual_start=datetime(2026, 9, 9, 10))},
             actual_group_intervals={},
             topology=topo,
             retained=held,
         )
     assert paused_err.value.details["reason"] == "locked_predecessor_finish_conflict"
 
-    # 续占工序 5（30B）尾段 12:00-14:00，但首次实开 10:00 < 11:00 -> 同样阻断
+    # 续占工序 3（seq 30）尾段 12:00-14:00，但首次实开 10:00 < 11:00 -> 同样阻断
     cont_seed = {
-        "op_id": 5,
+        "op_id": 3,
         "source": "internal",
         "start_time": datetime(2026, 9, 9, 12),
         "end_time": datetime(2026, 9, 9, 14),
@@ -591,9 +397,9 @@ def test_unified_seed_topology_enforces_first_actual_start_and_group_attribution
             reschedulable_ops=ops,
             groups={},
             completed_ids=set(),
-            continuation_ids={5},
+            continuation_ids={3},
             execution_seeds=[cont_seed],
-            execution_facts={5: Op(first_actual_start=datetime(2026, 9, 9, 10))},
+            execution_facts={3: Op(first_actual_start=datetime(2026, 9, 9, 10))},
             actual_group_intervals={},
             topology=topo,
             retained=held,
@@ -608,17 +414,17 @@ def test_unified_seed_topology_enforces_first_actual_start_and_group_attribution
         completed_ids=set(),
         continuation_ids=set(),
         execution_seeds=[],
-        execution_facts={5: Op(first_actual_start=datetime(2026, 9, 9, 11))},
+        execution_facts={3: Op(first_actual_start=datetime(2026, 9, 9, 11))},
         actual_group_intervals={},
         topology=topo,
         retained=held,
     )
-    assert [o.id for o in ok.to_schedule] == [2, 3, 4, 5]
+    assert [o.id for o in ok.to_schedule] == [2, 3]
 
     # 2) 合并外协组：派生成员 op=10 不在 completed_ids（报工在 op=20），冲突仍沿组实际来源归责为已完工前道冲突；
     #    同组保留种子与实际报工周期不一致也统一走 _validate_seed_topology 报 execution_merged_group_split（锚点取最小种子 op_id）。
-    group_key = merged_group_identity("BG", None, merge_mode="merged", group_id="G1")
-    g_ops = [op(10, "BG", 10, None, "external"), op(20, "BG", 20, None, "external"), op(30, "BG", 30, None, "internal")]
+    group_key = merged_group_identity("BG", merge_mode="merged", group_id="G1")
+    g_ops = [op(10, "BG", 10, "external"), op(20, "BG", 20, "external"), op(30, "BG", 30, "internal")]
     g_groups = {10: group_key, 20: group_key}
     g_topo = build_retention_topology(
         [

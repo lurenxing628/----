@@ -13,7 +13,6 @@ from tests._support.sqlite_connection import ensure_schema
 from tests.workbench.wb_catalog_support import ensure_history_head, insert_schedule_row
 from tests.workbench.wb_web_api_support import BATCH_BASE as BASE
 from tests.workbench.wb_web_api_support import batch_assert_error as assert_error
-from tests.workbench.wb_web_api_support import batch_list_data as list_data
 from tests.workbench.wb_web_api_support import batch_ref_for as ref_for
 from tests.workbench.wb_web_api_support import batch_route_client
 
@@ -42,8 +41,8 @@ def _seed_base(conn) -> None:
         INSERT INTO Batches(batch_id, part_no, part_name, quantity, due_date, priority, ready_status)
         VALUES ('B1', 'P001', '零件一', 1, '2026-05-20', 'normal', 'yes');
 
-        INSERT INTO BatchOperations(id, op_code, batch_id, piece_id, seq, op_type_name, source, setup_us, unit_us)
-        VALUES (10, 'OP10', 'B1', 'piece-a', 10, '车削', 'internal', 0, 0);
+        INSERT INTO BatchOperations(id, op_code, batch_id, seq, op_type_name, source, setup_us, unit_us)
+        VALUES (10, 'OP10', 'B1', 10, '车削', 'internal', 0, 0);
         """
     )
     ensure_history_head(conn, 6, schedule_time="2026-05-04T08:00:00")
@@ -107,11 +106,7 @@ def test_scheduled_batch_deletion_is_rejected_and_preserves_current_official_ide
         # 删除只走批量预览与确认：在当前正式计划里的批次，批量删除预检就被拒绝。
         rejected = client.post(
             BASE + "/bulk-preview",
-            json={
-                "scope": {},
-                "snapshot_ref": list_data(client)["meta"]["snapshot_ref"],
-                "input": {"action": "delete", "refs": [ref_for(client, key="B1")], "patch": {}},
-            },
+            json={"input": {"action": "delete", "refs": [ref_for(client, key="B1")], "patch": {}}},
         )
         assert assert_error(rejected, "constraint_conflict", 409)["error"]["message"] == BLOCKER_MESSAGES["in_plan"]
         assert _is_current_official(conn, VERSION) is True

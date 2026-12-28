@@ -16,7 +16,9 @@ import pytest
 from core.errors import ValidationError
 from core.models.duration import (
     DAY_US,
+    DECIMAL_TEXT_RE,
     HOUR_US,
+    admit_duration_us,
     admit_efficiency_bp,
     admit_external_cycle_us,
     admit_work_us,
@@ -46,7 +48,7 @@ def test_one_third_hour_is_exactly_twenty_minutes(raw):
 
 def test_decimal_literal_of_a_float_is_admitted_not_its_binary_tail():
     # 1.25e-09 小时的十进制字面值恰是 4.5µs，五成双得 4；它的 float 二进制尾数略大于字面值，按尾数准入会得 5。
-    assert _work(1.25e-09) == _work("1.25e-09") == 4
+    assert _work(1.25e-09) == _work("0.00000000125") == 4
     assert _work(Decimal("2.5")) == _work("2.5") == _work(2.5) == 9_000_000_000
 
 
@@ -59,7 +61,7 @@ def test_half_microsecond_rounds_half_to_even(half_us, expected):
     assert _work(Fraction(half_us, 2 * HOUR_US)) == expected
 
 
-@pytest.mark.parametrize("raw", [Fraction(1, 2 * HOUR_US), Fraction(1, 3 * HOUR_US), 1e-10, "1e-10"])
+@pytest.mark.parametrize("raw", [Fraction(1, 2 * HOUR_US), Fraction(1, 3 * HOUR_US), 1e-10, "0.0000000001"])
 def test_positive_work_below_half_microsecond_is_refused_not_stored_as_point_event(raw):
     with pytest.raises(ValidationError) as caught:
         _work(raw)
@@ -82,7 +84,8 @@ def test_zero_work_stays_a_legal_point_event():
         (float("nan"), "单件工时必须是有限数字。"),
         (float("inf"), "单件工时必须是有限数字。"),
         (Decimal("NaN"), "单件工时必须是有限数字。"),
-        ("-inf", "单件工时必须是有限数字。"),
+        (Decimal("-inf"), "单件工时必须是有限数字。"),
+        ("-inf", "单件工时必须填数字。"),
         (-1, "单件工时必须在 0 到 250000 小时之间。"),
         (Fraction(-1, 2 * HOUR_US), "单件工时必须在 0 到 250000 小时之间。"),
         (Fraction(DEMAND_US_MAX + 1, HOUR_US), "单件工时必须在 0 到 250000 小时之间。"),
@@ -247,7 +250,37 @@ def test_efficiency_refusals_are_precise_not_truncated(raw, message):
     assert (caught.value.field, caught.value.message) == ("fields.eff", message)
 
 
-def _calibration_suggestion(old_unit_us, sample_unit_hours):
+@pytest.mark.parametrize(
+    "raw",
+    ["8__0.2_5", "1_000", "1_0", "1e2", "1E2", "1.25e-09", "1e-10", "NaN", "Infinity", "１００"],
+)
+def test_string_admission_rejects_underscores_scientific_notation_and_non_ascii_digits(raw):
+    assert DECIMAL_TEXT_RE.fullmatch(raw) is None
+    with pytest.raises(ValidationError) as eff_err:
+        admit_efficiency_bp(raw, field="eff")
+    assert (eff_err.value.field, eff_err.value.message) == ("eff", "效率必须填数字。")
+    with pytest.raises(ValidationError) as dur_err:
+        admit_duration_us(raw, unit_us=HOUR_US, field="fields.unit_hours", label="单件工时")
+    assert (dur_err.value.field, dur_err.value.message) == ("fields.unit_hours", "单件工时必须填数字。")
+
+
+def test_string_admission_accepts_plain_decimal_literals_and_keeps_float_branch():
+    for text in ("80.25", ".5", "0.5", "+0.5", "5.", "5", "-1"):
+        assert DECIMAL_TEXT_RE.fullmatch(text) is not None
+    assert admit_efficiency_bp("80.25", field="eff") == admit_efficiency_bp(80.25, field="eff") == 8025
+    assert _work(".5") == _work("0.5") == _work("+0.5") == HOUR_US // 2
+    assert _work("5.") == _work("5") == 5 * HOUR_US
+    assert _work(1e2) == 100 * HOUR_US
+    assert _work(1.25e-09) == 4
+    with pytest.raises(ValidationError) as neg_err:
+        _work("-1")
+    assert (neg_err.value.field, neg_err.value.message) == (
+        "fields.unit_hours",
+        "单件工时必须在 0 到 250000 小时之间。",
+    )
+
+
+def _calibration_suggestion(old_unit_us, sample_unit_hours, *, operation_ref="t"):
     from core.models.workbench_calibration import CalibrationTemplate
     from core.services.workbench.calibration.method import SampleAccumulator, build_suggestion_record
     from core.services.workbench.calibration.samples import EligibleSample
@@ -256,7 +289,7 @@ def _calibration_suggestion(old_unit_us, sample_unit_hours):
     for index, hours in enumerate(sample_unit_hours):
         acc.add(EligibleSample(f"s{index}", f"2026-12-{index + 1:02d}", hours))
     template = CalibrationTemplate(
-        operation_ref="t",
+        operation_ref=operation_ref,
         revision=1,
         part_ref="p",
         part_no="P1",
@@ -270,11 +303,32 @@ def _calibration_suggestion(old_unit_us, sample_unit_hours):
 
 
 def test_calibration_twenty_minutes_to_twenty_four_is_exactly_twenty_percent_not_over():
+    from core.models.workbench_calibration import CalibrationQuery
+    from core.services.workbench.calibration.service import _sort_suggestions
+
     twenty_minutes = 20 * 60 * 1_000_000
     exactly = _calibration_suggestion(twenty_minutes, [Fraction(24, 60)] * 5)
     # 浮点算 (0.4 - 1/3) / (1/3) × 100 得 20.000000000000004，曾把恰好 20% 误报成超过 20%。
     assert (exactly.deviation_percent, exactly.over_20_percent) == (20.0, False)
+    assert exactly.exact_deviation == Fraction(20)
     assert exactly.suggested_unit_us == 24 * 60 * 1_000_000
     one_more = _calibration_suggestion(twenty_minutes, [Fraction(24 * 60 * 1_000_000 + 1, HOUR_US)] * 5)
     assert one_more.over_20_percent is True
     assert one_more.suggested_unit_us == 24 * 60 * 1_000_000
+
+    # P03：3 位小数舍入后同为 20.0 的两条建议，按绝对偏差降序须按精确 Fraction 排序且不进公开字典。
+    smaller = _calibration_suggestion(HOUR_US, [Fraction(1200001, 1_000_000)] * 5, operation_ref="0" * 47 + "a")
+    larger = _calibration_suggestion(HOUR_US, [Fraction(1200004, 1_000_000)] * 5, operation_ref="0" * 47 + "b")
+    assert smaller.absolute_deviation_percent == larger.absolute_deviation_percent == 20.0
+    assert smaller.over_20_percent is True and larger.over_20_percent is True
+    assert smaller.exact_deviation is not None and larger.exact_deviation is not None
+    assert larger.exact_deviation > smaller.exact_deviation
+    assert "exact_deviation" not in larger.to_list_item(generated_at="2026-12-01T00:00:00")
+    ordered = _sort_suggestions(
+        [smaller, larger],
+        CalibrationQuery(sort="absolute_deviation_percent", direction="desc"),
+    )
+    assert [row.template_operation_ref for row in ordered] == [
+        larger.template_operation_ref,
+        smaller.template_operation_ref,
+    ]

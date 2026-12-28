@@ -14,6 +14,20 @@ from core.errors import ValidationError
 from core.infrastructure.transaction import TransactionManager
 from core.services.report.date_range_limits import ensure_report_date_range_within_limit
 from core.services.report.exporters.xlsx import export_execution_review_xlsx
+from core.services.workbench.dashboard.execution import evaluate_actual_operation
+from core.services.workbench.execution.actual_gantt import (
+    ActualGanttService,
+    bind_axis_time,
+    bind_item_deviations,
+)
+from core.services.workbench.execution.actual_gantt_export import actual_gantt_csv
+from core.services.workbench.execution.actual_gantt_scope import (
+    ActualGanttScope,
+    AdmittedActualGanttView,
+    view_items,
+)
+from core.services.workbench.execution.ledger import ExecutionLedgerService
+from core.shared.local_datetime import datetime_to_us
 from tests.workbench.wb_catalog_support import LEDGER_END as END
 from tests.workbench.wb_catalog_support import LEDGER_START as START
 from tests.workbench.wb_catalog_support import LedgerCase, current_database, publish_official_plan, update_schedule_rows
@@ -157,23 +171,27 @@ def test_analytics_cohort_pagination_snapshot_binding_and_correction_history(led
     assert dated.status_code == 200 and dated.get_json()["data"]["summary"]["operations"] == 1
     assert dated.get_json()["data"]["rows"][0]["planned_end"] == "2026-09-09T23:59:59.123456"
 
-    # 分页、详情一致、快照绑定与越界 404
+    # 分页、详情一致、版本戳校验与越界 404
     page2_resp = client.get(url, query_string={"page": 2, "size": 10})
     assert page2_resp.status_code == 200
     page2 = page2_resp.get_json()
     assert page2["data"]["page"]["total"] == 11 and len(page2["data"]["rows"]) == 1
-    token = page2["meta"]["snapshot_ref"]
+    page2_basis = {"as_of": page2["meta"]["as_of"], "source_stamp": page2["meta"]["source_stamp"]}
     op_ref = page2["data"]["rows"][0]["operation_ref"]
 
     assert client.get(f"{url}/export", query_string={"format": "csv"}).status_code == 400
     assert client.get(f"{url}/operations/{op_ref}").status_code == 400
-    detail = client.get(f"{url}/operations/{op_ref}", query_string={"page": 2, "size": 10, "snapshot_ref": token})
+    detail = client.get(f"{url}/operations/{op_ref}", query_string={"page": 2, "size": 10, **page2_basis})
     assert detail.status_code == 200 and detail.get_json()["data"]["detail"]["operation"] == page2["data"]["rows"][0]
 
     excluded = client.get(url, query_string={"query": "no-such-op"}).get_json()
     outside = client.get(
         f"{url}/operations/{op_ref}",
-        query_string={"query": "no-such-op", "snapshot_ref": excluded["meta"]["snapshot_ref"]},
+        query_string={
+            "query": "no-such-op",
+            "as_of": excluded["meta"]["as_of"],
+            "source_stamp": excluded["meta"]["source_stamp"],
+        },
     )
     assert outside.status_code == 404 and outside.get_json()["error"]["code"] == "entity_not_found"
 
@@ -184,10 +202,13 @@ def test_analytics_cohort_pagination_snapshot_binding_and_correction_history(led
     assert (rec_row["revision_count"], rec_row["completed_quantity"]) == (2, 6)
     assert (rec_row["local_operator"], rec_row["declared_operator"]) == ("local-os-user", "")
 
-    rec_snap = records_list.get_json()["meta"]["snapshot_ref"]
+    rec_snap = {
+        "as_of": records_list.get_json()["meta"]["as_of"],
+        "source_stamp": records_list.get_json()["meta"]["source_stamp"],
+    }
     rec_export = client.get(
         f"{url}/export",
-        query_string={"topic": "records", "format": "csv", "snapshot_ref": rec_snap},
+        query_string={"topic": "records", "format": "csv", **rec_snap},
     )
     assert rec_export.status_code == 200
     csv_rows = list(csv.DictReader(StringIO(rec_export.data.decode("utf-8-sig"))))
@@ -206,7 +227,7 @@ def test_analytics_cohort_pagination_snapshot_binding_and_correction_history(led
 
     rec_xlsx = client.get(
         f"{url}/export",
-        query_string={"topic": "records", "format": "xlsx", "snapshot_ref": rec_snap},
+        query_string={"topic": "records", "format": "xlsx", **rec_snap},
     )
     assert rec_xlsx.status_code == 200
     rwb = openpyxl.load_workbook(BytesIO(rec_xlsx.data), read_only=True, data_only=True)
@@ -221,15 +242,16 @@ def test_analytics_cohort_pagination_snapshot_binding_and_correction_history(led
         assert expected_piece in xrow["完整更正记录"]
     assert case.conn.total_changes == before_changes
 
-    # 范围漂移或底层数据变更使旧快照失效（409 snapshot_stale）
-    drift = client.get(
-        url, query_string={"page": 2, "size": 10, "batch_ref": case.ref("batch", "B1"), "snapshot_ref": token}
-    )
-    assert drift.status_code == 409 and drift.get_json()["error"]["code"] == "snapshot_stale"
+    # 底层数据变更使旧版本戳失效（409 snapshot_stale）
     case.plan(3, [case.op_id] + others, end="2026-09-10 00:00:00")
     stale = client.get(
         f"{url}/export",
-        query_string={**dates, "format": "csv", "snapshot_ref": dated.get_json()["meta"]["snapshot_ref"]},
+        query_string={
+            **dates,
+            "format": "csv",
+            "as_of": dated.get_json()["meta"]["as_of"],
+            "source_stamp": dated.get_json()["meta"]["source_stamp"],
+        },
     )
     assert stale.status_code == 409 and stale.get_json()["error"]["code"] == "snapshot_stale"
 
@@ -323,7 +345,10 @@ def test_external_frozen_supplier_unassigned_literal_none_and_padded_name_bounda
     assert official.status_code == 200
     reviewed = client.get(
         "/api/workbench/v1/reports/official-review/export",
-        query_string={"snapshot_ref": official.get_json()["meta"]["snapshot_ref"]},
+        query_string={
+            "as_of": official.get_json()["meta"]["as_of"],
+            "source_stamp": official.get_json()["meta"]["source_stamp"],
+        },
     )
     assert reviewed.status_code == 200
     wb = openpyxl.load_workbook(BytesIO(reviewed.data), data_only=True)
@@ -346,12 +371,6 @@ def test_external_frozen_supplier_unassigned_literal_none_and_padded_name_bounda
 
 def test_raw_microsecond_deviation_thresholds_and_export_labels(ledger_case) -> None:
     """M01：4 完工样本（600.00s/600.24s/600.72s/601.20s）+ 1 未结锁原始微秒判定、中位数 10.01/P90 10.02、排序与导出行序。"""
-    from core.services.workbench.dashboard.execution import evaluate_actual_operation
-    from core.services.workbench.execution.actual_gantt import ActualGanttService, bind_axis_time
-    from core.services.workbench.execution.actual_gantt_scope import ActualGanttScope
-    from core.services.workbench.execution.ledger import ExecutionLedgerService
-    from core.shared.local_datetime import datetime_to_us
-
     case = ledger_case
     case.conn.execute(
         "INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B2','P1',10),('B3','P1',10),('B4','P1',10),('B5','P1',10)"
@@ -403,7 +422,11 @@ def test_raw_microsecond_deviation_thresholds_and_export_labels(ledger_case) -> 
     official = client.get("/api/workbench/v1/reports/official-review", query_string=sort_params)
     reviewed = client.get(
         "/api/workbench/v1/reports/official-review/export",
-        query_string={**sort_params, "snapshot_ref": official.get_json()["meta"]["snapshot_ref"]},
+        query_string={
+            **sort_params,
+            "as_of": official.get_json()["meta"]["as_of"],
+            "source_stamp": official.get_json()["meta"]["source_stamp"],
+        },
     )
     assert reviewed.status_code == 200
     wb = openpyxl.load_workbook(BytesIO(reviewed.data), data_only=True)
@@ -422,8 +445,11 @@ def test_raw_microsecond_deviation_thresholds_and_export_labels(ledger_case) -> 
     # 实际甘特与值班台同用原始微秒判定（4 样本均值 10.01 != 10.00，未结 600.24s -> late_open=True）
     svc = ActualGanttService(case.conn)
     with svc.read_snapshot() as gantt_scope:
-        ws_data = svc.workspace(gantt_scope, ActualGanttScope(plan_ref=plan_ref), include_gantt_graph=False)
-    bind_axis_time(ws_data, as_of.isoformat())
+        ws_data, plan_end_us = svc.workspace(
+            gantt_scope, ActualGanttScope(plan_ref=plan_ref), include_gantt_graph=False
+        )
+    assert all("end_us" not in item["task"] for item in ws_data["items"])
+    bind_axis_time(ws_data, as_of.isoformat(), plan_end_us_by_ref=plan_end_us)
     by_code = {item["task"]["operation_ref"]: item["deviation"] for item in ws_data["items"]}
     refs = dict(case.conn.execute("SELECT op_id, operation_ref FROM Schedule WHERE version=2").fetchall())
     op1_ref, op600_ref, op_open_ref = refs[specs[0][0]], refs[specs[1][0]], refs[specs[4][0]]
@@ -457,3 +483,265 @@ def test_raw_microsecond_deviation_thresholds_and_export_labels(ledger_case) -> 
         basis_quantity=10,
     )
     assert "finish_late" in a1.risk_codes and "finish_late" not in a2.risk_codes
+
+
+def _run_web_and_csv(
+    svc: ActualGanttService,
+    as_of: datetime,
+    scope: ActualGanttScope,
+    query: str,
+    *,
+    late: str = "all",
+):
+    with svc.read_snapshot() as gantt_scope:
+        ws_data, ws_ends = svc.workspace(gantt_scope, scope, include_gantt_graph=False)
+        exp_data, exp_ends = svc.export_workspace(gantt_scope, scope, include_plan_ends=(late != "all"))
+    bind_axis_time(ws_data, as_of.isoformat(), plan_end_us_by_ref=ws_ends)
+    if exp_ends is not None:
+        bind_item_deviations(exp_data, as_of.isoformat(), plan_end_us_by_ref=exp_ends)
+    view = AdmittedActualGanttView(query=query, late=late, selected_task_ref=None)
+    ws_dir = {row["ref"]: row for row in ws_data["resources"]}
+    ws_batches = [item["task"]["batch_id"] for item in view_items(ws_data, view, ws_dir)]
+    stream, row_count, op_count = actual_gantt_csv(exp_data, as_of.isoformat(), view)
+    try:
+        csv_rows = list(csv.DictReader(StringIO(stream.read().decode("utf-8-sig"))))
+    finally:
+        stream.close()
+    assert op_count == len(ws_batches)
+    assert [row["批次"] for row in csv_rows] == ws_batches
+    assert row_count == len(csv_rows)
+    return ws_batches, csv_rows
+
+
+def test_actual_gantt_cross_version_rename_homonyms_and_o2_web_csv_parity(ledger_case) -> None:
+    """R1-A03：真实跨版互不包含新旧名、同名异码、换机换人按 O2 筛选时网页与 CSV 搜索/展示 100% 一致。"""
+    case = ledger_case
+    case.conn.execute("UPDATE Machines SET name='旧车床甲' WHERE machine_id='M1'")
+    case.conn.execute("UPDATE Operators SET name='旧王工' WHERE operator_id='O1'")
+    case.conn.execute(
+        "INSERT INTO Machines(machine_id,name) VALUES ('CS-MACHINE-01','重名同款车床K55'),('CS-MACHINE-02','重名同款车床K55')"
+    )
+    case.conn.execute(
+        "INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('CS-MACHINE-01','T1'),('CS-MACHINE-02','T1')"
+    )
+    case.conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('O2','顶班赵工')")
+    case.conn.execute(
+        "INSERT INTO OperatorMachine(operator_id,machine_id) VALUES "
+        "('O1','CS-MACHINE-01'),('O1','CS-MACHINE-02'),('O2','M1'),('O2','CS-MACHINE-01'),('O2','CS-MACHINE-02')"
+    )
+    case.conn.execute(
+        "INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B2','P1',10),('B3','P1',10),('B4','P1',10)"
+    )
+    op_v2 = case.op_id
+    op_v3 = case.op("OP-V3", batch="B2", seq=1)
+    op_h1 = case.op("OP-H1", batch="B3", seq=1)
+    op_h2 = case.op("OP-H2", batch="B4", seq=1)
+    publish_official_plan(
+        case.conn,
+        2,
+        [
+            {"op_id": op_v2, "machine_id": "M1", "operator_id": "O1", "start_time": START, "end_time": END},
+            {"op_id": op_h1, "machine_id": "CS-MACHINE-01", "operator_id": "O1", "start_time": START, "end_time": END},
+            {"op_id": op_h2, "machine_id": "CS-MACHINE-02", "operator_id": "O1", "start_time": START, "end_time": END},
+        ],
+    )
+    case.conn.commit()
+
+    # op_v2 在 v2 上换机换人报工完工（实际用 CS-MACHINE-02 / O2）
+    case.command(
+        "create",
+        case.task(2, op_v2),
+        case.values(
+            10,
+            actual_start=START,
+            actual_end="2026-09-09T10:20:00",
+            actual_machine_ref=case.ref("machine", "CS-MACHINE-02"),
+            actual_operator_ref=case.ref("operator", "O2"),
+        ),
+    )
+
+    # 发布 v3 前将 M1、O1 改为互不包含的新名；v3 中 op_v2 为执行种子（计划基准保持 v2 旧名），op_v3 为新版计划（用新名）
+    case.conn.execute("UPDATE Machines SET name='新车床乙' WHERE machine_id='M1'")
+    case.conn.execute("UPDATE Operators SET name='新李工' WHERE operator_id='O1'")
+    plan_v3_ref = publish_official_plan(
+        case.conn,
+        3,
+        [
+            {
+                "op_id": op_v2,
+                "machine_id": "CS-MACHINE-02",
+                "operator_id": "O2",
+                "start_time": START,
+                "end_time": "2026-09-09T10:20:00",
+                "basis_kind": "execution_seed",
+            },
+            {
+                "op_id": op_v3,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T10:00:00",
+                "end_time": "2026-09-09T11:00:00",
+            },
+            {
+                "op_id": op_h1,
+                "machine_id": "CS-MACHINE-01",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T10:00:00",
+                "end_time": "2026-09-09T11:00:00",
+            },
+            {
+                "op_id": op_h2,
+                "machine_id": "CS-MACHINE-02",
+                "operator_id": "O1",
+                "start_time": "2026-09-09T10:00:00",
+                "end_time": "2026-09-09T11:00:00",
+            },
+        ],
+    )
+    case.conn.commit()
+    # op_v3 报工在 M1（新车床乙）/ O2（顶班赵工）上，令 M1 以 v3 冻结新名进入实际目录
+    case.command(
+        "create",
+        case.task(3, op_v3),
+        case.values(
+            5,
+            actual_start="2026-09-09T10:00:00",
+            actual_end="2026-09-09T10:30:00",
+            effective_processing_hours=0.5,
+            actual_machine_ref=case.ref("machine", "M1"),
+            actual_operator_ref=case.ref("operator", "O2"),
+        ),
+    )
+
+    as_of = datetime(2026, 9, 9, 12, 0, 0)
+    svc = ActualGanttService(case.conn)
+    o2_ref = case.ref("operator", "O2")
+
+    full_scope = ActualGanttScope(plan_ref=plan_v3_ref)
+    # 1) 互不包含新旧名精确各中 1 行，严禁跨版计划双拼导致串行
+    batches_old_m, rows_old_m = _run_web_and_csv(svc, as_of, full_scope, "旧车床甲")
+    assert batches_old_m == ["B1"]
+    assert (
+        rows_old_m[0]["计划设备"],
+        rows_old_m[0]["计划人员"],
+        rows_old_m[0]["实际设备"],
+        rows_old_m[0]["实际人员"],
+    ) == ("M1 · 旧车床甲", "O1 · 旧王工", "CS-MACHINE-02 · 重名同款车床K55", "O2 · 顶班赵工")
+
+    batches_new_m, rows_new_m = _run_web_and_csv(svc, as_of, full_scope, "新车床乙")
+    assert batches_new_m == ["B2"]
+    assert (
+        rows_new_m[0]["计划设备"],
+        rows_new_m[0]["计划人员"],
+        rows_new_m[0]["实际设备"],
+        rows_new_m[0]["实际人员"],
+    ) == ("M1 · 新车床乙", "O1 · 新李工", "M1 · 新车床乙", "O2 · 顶班赵工")
+
+    assert _run_web_and_csv(svc, as_of, full_scope, "旧王工")[0] == ["B1"]
+    assert sorted(_run_web_and_csv(svc, as_of, full_scope, "新李工")[0]) == ["B2", "B3", "B4"]
+
+    # 2) 同名异码按业务编码精确区分并带编码输出
+    batches_h1, rows_h1 = _run_web_and_csv(svc, as_of, full_scope, "CS-MACHINE-01")
+    assert batches_h1 == ["B3"] and rows_h1[0]["计划设备"] == "CS-MACHINE-01 · 重名同款车床K55"
+    batches_h2, rows_h2 = _run_web_and_csv(svc, as_of, full_scope, "CS-MACHINE-02")
+    assert sorted(batches_h2) == ["B1", "B4"]
+    by_b = {r["批次"]: r for r in rows_h2}
+    assert by_b["B4"]["计划设备"] == "CS-MACHINE-02 · 重名同款车床K55"
+    assert (by_b["B1"]["计划设备"], by_b["B1"]["实际设备"]) == ("M1 · 旧车床甲", "CS-MACHINE-02 · 重名同款车床K55")
+
+    # 3) 按实际人员 O2 筛选：全量及各搜索词下网页与 CSV 100% 一致（含 finishLate 必传 plan_end_us_by_ref 偏差路径）
+    o2_scope = ActualGanttScope(plan_ref=plan_v3_ref, resource_type="operator", resource_ref=o2_ref)
+    for query, expected_batches in (
+        ("", ["B1", "B2"]),
+        ("旧车床甲", ["B1"]),
+        ("新车床乙", ["B2"]),
+        ("旧王工", ["B1"]),
+        ("新李工", ["B2"]),
+        ("CS-MACHINE-02", ["B1"]),
+    ):
+        got_batches, _ = _run_web_and_csv(svc, as_of, o2_scope, query)
+        assert sorted(got_batches) == expected_batches
+    late_batches, late_rows = _run_web_and_csv(svc, as_of, o2_scope, "旧车床甲", late="finishLate")
+    assert late_batches == ["B1"] and late_rows[0]["计划设备"] == "M1 · 旧车床甲"
+
+
+def test_actual_gantt_o2_scope_kills_legacy_resource_merge_without_v3_m1_plan(ledger_case) -> None:
+    """R2-N05：v3 整版无 M1 计划工序时，B2 报工使用改名后的 M1 在 O2 范围内必须按新版实际目录名检索，击杀旧版跨表合并串名。"""
+    case = ledger_case
+    case.conn.execute("UPDATE Machines SET name='旧车床甲' WHERE machine_id='M1'")
+    case.conn.execute("UPDATE Operators SET name='旧王工' WHERE operator_id='O1'")
+    case.conn.execute("INSERT INTO Machines(machine_id,name) VALUES ('M2','二号车床')")
+    case.conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('M2','T1')")
+    case.conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('O2','顶班赵工')")
+    case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O1','M2'),('O2','M1'),('O2','M2')")
+    case.conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B2','P1',10)")
+    op_v2 = case.op_id
+    op_v3 = case.op("OP-V3", batch="B2", seq=1)
+    publish_official_plan(
+        case.conn,
+        2,
+        [{"op_id": op_v2, "machine_id": "M1", "operator_id": "O1", "start_time": START, "end_time": END}],
+    )
+    case.conn.commit()
+
+    # B1 在 v2 上报工完工实际用 M2 / O1（10:20 完工）
+    case.command(
+        "create",
+        case.task(2, op_v2),
+        case.values(
+            10,
+            actual_start=START,
+            actual_end="2026-09-09T10:20:00",
+            actual_machine_ref=case.ref("machine", "M2"),
+            actual_operator_ref=case.ref("operator", "O1"),
+        ),
+    )
+
+    # M1 改名后发布 v3：B1 为 M2 / O1 执行种子，B2 计划在 M2 / O2，整版计划无任何 M1 计划工序
+    case.conn.execute("UPDATE Machines SET name='新车床乙' WHERE machine_id='M1'")
+    plan_v3_ref = publish_official_plan(
+        case.conn,
+        3,
+        [
+            {
+                "op_id": op_v2,
+                "machine_id": "M2",
+                "operator_id": "O1",
+                "start_time": START,
+                "end_time": "2026-09-09T10:20:00",
+                "basis_kind": "execution_seed",
+            },
+            {
+                "op_id": op_v3,
+                "machine_id": "M2",
+                "operator_id": "O2",
+                "start_time": "2026-09-09T10:30:00",
+                "end_time": "2026-09-09T11:30:00",
+            },
+        ],
+    )
+    case.conn.commit()
+
+    # B2 在 v3 上报工实际用 M1（新车床乙）/ O2
+    case.command(
+        "create",
+        case.task(3, op_v3),
+        case.values(
+            5,
+            actual_start="2026-09-09T10:30:00",
+            actual_end="2026-09-09T11:00:00",
+            effective_processing_hours=0.5,
+            actual_machine_ref=case.ref("machine", "M1"),
+            actual_operator_ref=case.ref("operator", "O2"),
+        ),
+    )
+
+    as_of = datetime(2026, 9, 9, 12, 0, 0)
+    svc = ActualGanttService(case.conn)
+    o2_scope = ActualGanttScope(plan_ref=plan_v3_ref, resource_type="operator", resource_ref=case.ref("operator", "O2"))
+
+    assert _run_web_and_csv(svc, as_of, o2_scope, "")[0] == ["B2"]
+    assert _run_web_and_csv(svc, as_of, o2_scope, "旧车床甲") == ([], [])
+    new_batches, new_rows = _run_web_and_csv(svc, as_of, o2_scope, "新车床乙")
+    assert new_batches == ["B2"]
+    assert new_rows[0]["实际设备"] == "M1 · 新车床乙"

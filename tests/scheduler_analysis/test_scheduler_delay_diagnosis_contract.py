@@ -1,4 +1,4 @@
-"""Overdue calculations preserve source identity and invalid-time buckets."""
+"""Overdue calculations preserve source identity and exact microsecond delays."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from datetime import datetime
 
 from core.infrastructure.database import get_connection
 from core.services.common.plan_query import SchedulePlanQueryService
+from core.services.workbench.facts.delivery_projection import project_overdue_entries
 from core.shared.local_datetime import datetime_to_us
 from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository
 from tests._support.paths import REPO_ROOT
@@ -42,12 +43,12 @@ def _seed_base(conn) -> None:
           ('B_UNSCHEDULED', 'P002', '零件二', 1, '2026-05-03', 'normal', 'yes'),
           ('B_OK', 'P003', '零件三', 1, '2026-05-20', 'normal', 'yes');
 
-        INSERT INTO BatchOperations(id, op_code, batch_id, piece_id, seq, op_type_name, source, setup_us, unit_us)
+        INSERT INTO BatchOperations(id, op_code, batch_id, seq, op_type_name, source, setup_us, unit_us)
         VALUES
-          (10, 'OP-S-10', 'B_SCHEDULED', 'piece-a', 10, '车削', 'internal', 3600000000, 0),
-          (20, 'OP-S-20', 'B_SCHEDULED', 'piece-a', 20, '钻孔', 'internal', 3600000000, 0),
-          (30, 'OP-U-10', 'B_UNSCHEDULED', 'piece-b', 10, '铣削', 'internal', 3600000000, 0),
-          (40, 'OP-OK-10', 'B_OK', 'piece-c', 10, '磨削', 'internal', 3600000000, 0);
+          (10, 'OP-S-10', 'B_SCHEDULED', 10, '车削', 'internal', 3600000000, 0),
+          (20, 'OP-S-20', 'B_SCHEDULED', 20, '钻孔', 'internal', 3600000000, 0),
+          (30, 'OP-U-10', 'B_UNSCHEDULED', 10, '铣削', 'internal', 3600000000, 0),
+          (40, 'OP-OK-10', 'B_OK', 10, '磨削', 'internal', 3600000000, 0);
         """
     )
     ensure_history_head(
@@ -111,8 +112,6 @@ def test_overdue_official_source_remains_strict(tmp_path):
 
 
 def test_overdue_allow_points_recognizes_zero_duration_point_event_batches(tmp_path):
-    from core.services.workbench.facts.delivery_projection import project_overdue_entries
-
     conn = _seed_db(tmp_path)
     try:
         conn.executescript(
@@ -122,11 +121,11 @@ def test_overdue_allow_points_recognizes_zero_duration_point_event_batches(tmp_p
               ('B_PURE_POINT', 'P001', '零件一', 1, '2026-05-03', 'normal', 'yes'),
               ('B_TAIL_POINT', 'P002', '零件二', 1, '2026-05-03', 'normal', 'yes');
 
-            INSERT INTO BatchOperations(id, op_code, batch_id, piece_id, seq, op_type_name, source, setup_us, unit_us)
+            INSERT INTO BatchOperations(id, op_code, batch_id, seq, op_type_name, source, setup_us, unit_us)
             VALUES
-              (50, 'OP-PP-10', 'B_PURE_POINT', 'piece-pp', 10, '检验', 'internal', 0, 0),
-              (60, 'OP-TP-10', 'B_TAIL_POINT', 'piece-tp', 10, '车削', 'internal', 3600000000, 0),
-              (70, 'OP-TP-20', 'B_TAIL_POINT', 'piece-tp', 20, '终检', 'internal', 0, 0);
+              (50, 'OP-PP-10', 'B_PURE_POINT', 10, '检验', 'internal', 0, 0),
+              (60, 'OP-TP-10', 'B_TAIL_POINT', 10, '车削', 'internal', 3600000000, 0),
+              (70, 'OP-TP-20', 'B_TAIL_POINT', 20, '终检', 'internal', 0, 0);
             """
         )
         insert_schedule_rows(
@@ -168,7 +167,8 @@ def test_overdue_allow_points_recognizes_zero_duration_point_event_batches(tmp_p
         assert by_batch["B_PURE_POINT"]["finish_us"] == datetime_to_us(datetime(2026, 5, 4, 12, 0))
         assert by_batch["B_TAIL_POINT"]["finish_us"] == datetime_to_us(datetime(2026, 5, 4, 15, 30))
 
-        items = [entry for entry, _b, _d in project_overdue_entries(rows, as_of=datetime.fromisoformat(AS_OF_TIME))]
+        entries = project_overdue_entries(rows, as_of=datetime.fromisoformat(AS_OF_TIME))
+        items = [entry for entry, _raw, _b, _d in entries]
         assert len(items) == 4
         assert {item["batch_id"]: (item["bucket_label"], item["delay_hours"]) for item in items} == {
             "B_PURE_POINT": ("预计超期", 12),
@@ -176,5 +176,44 @@ def test_overdue_allow_points_recognizes_zero_duration_point_event_batches(tmp_p
             "B_TAIL_POINT": ("预计超期", 15.5),
             "B_UNSCHEDULED": ("未排程超期", 36),
         }
+        assert all(
+            raw["batch_id"] == entry["batch_id"] and delay_us is not None for entry, raw, _b, delay_us in entries
+        )
     finally:
         conn.close()
+
+
+def test_overdue_entries_preserve_exact_microsecond_delay():
+    as_of = datetime(2026, 5, 5, 12, 0, 0)
+    # 两条超期批次均约 1.00 小时（2 位小数均为 1.0），精确微秒相差 14 秒
+    rows = [
+        {
+            "batch_ref": "ref-small",
+            "batch_id": "B_SMALL",
+            "part_no": "P1",
+            "part_name": "零件1",
+            "quantity": 1,
+            "due_date": "2026-05-03",
+            "finish_us": datetime_to_us(datetime(2026, 5, 4, 1, 0, 1)),
+            "finish_basis": "planned",
+            "in_active_chassis": True,
+        },
+        {
+            "batch_ref": "ref-large",
+            "batch_id": "B_LARGE",
+            "part_no": "P1",
+            "part_name": "零件1",
+            "quantity": 1,
+            "due_date": "2026-05-03",
+            "finish_us": datetime_to_us(datetime(2026, 5, 4, 1, 0, 15)),
+            "finish_basis": "planned",
+            "in_active_chassis": True,
+        },
+    ]
+    entries = project_overdue_entries(rows, as_of=as_of)
+    assert len(entries) == 2
+    by_id = {entry["batch_id"]: (entry, raw, bucket, delay_us) for entry, raw, bucket, delay_us in entries}
+    assert by_id["B_SMALL"][0]["delay_hours"] == 1.0
+    assert by_id["B_LARGE"][0]["delay_hours"] == 1.0
+    assert by_id["B_LARGE"][3] > by_id["B_SMALL"][3]
+    assert by_id["B_LARGE"][1]["batch_ref"] == "ref-large"

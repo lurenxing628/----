@@ -56,23 +56,25 @@ function Find-ApsExecutable([string]$Directory) {
     return ''
 }
 
-function New-ApsContext([string]$Directory, [Diagnostics.Stopwatch]$Clock) {
+function New-ApsContext([string]$Directory, [Diagnostics.Stopwatch]$Clock, [string]$DataRoot = '') {
     $directory = [IO.Path]::GetFullPath($Directory)
     [IO.Directory]::SetCurrentDirectory($directory)
     if (-not [IO.File]::Exists((Join-Path $directory 'aps-portable.txt'))) {
         throw 'Portable marker aps-portable.txt is missing. Extract the complete portable package.'
     }
     $exe = Find-ApsExecutable $directory
-    $data = Join-Path $directory 'user-data'
+    $trimmedDataRoot = if ($DataRoot) { $DataRoot.Trim() } else { '' }
+    $data = if ($trimmedDataRoot) { Resolve-ApsNormalizedPath $trimmedDataRoot } else { Resolve-ApsNormalizedPath (Join-Path $directory 'user-data') }
     $db = Resolve-ApsNormalizedPath (Join-Path $data 'db\aps.db')
-    $logDir = Join-Path $data 'logs'
+    $logDir = Resolve-ApsNormalizedPath (Join-Path $data 'logs')
     [void][IO.Directory]::CreateDirectory($logDir)
     $owner = $env:USERNAME
     $domain = $env:USERDOMAIN
     if (-not $domain) { $domain = $env:COMPUTERNAME }
     if ($domain -and $domain -ine $owner) { $owner = $domain + '\' + $owner }
-    $profile = Join-Path $data 'chrome109_profile'
+    $profile = Resolve-ApsNormalizedPath (Join-Path $data 'chrome109_profile')
     return @{ directory = $directory; exe = $exe; owner = $owner;
+        dataRoot = $data; logDir = $logDir;
         db = $db; profile = $profile;
         log = (Join-Path $logDir 'launcher.log'); clock = $Clock;
         lock = (Join-Path $logDir 'aps_runtime.lock');
@@ -277,7 +279,11 @@ function Get-ApsSnapshotState($Runtime, [int]$Code, $HealthResponse) {
         if ($active -and [string]$Runtime.lock.pid -ne [string](Get-ApsValue $Runtime.contract 'pid')) {
             return @{ state = 'starting'; reason = 'lock_contract_pid_mismatch' }
         }
-        return @{ state = 'ready'; recovery = ($Code -eq 3); hostName = $Runtime.hostName; port = $Runtime.port }
+        $hostState = if ($Code -eq 3 -and $null -ne $HealthResponse) {
+            [string](Get-ApsValue $HealthResponse.body 'host_state')
+        } else { '' }
+        return @{ state = 'ready'; recovery = ($Code -eq 3); hostState = $hostState;
+            hostName = $Runtime.hostName; port = $Runtime.port }
     }
     if ($active) {
         if ($Code -eq 2) { return @{ state = 'starting'; reason = 'lock_active_health_identity_failed' } }
@@ -369,12 +375,17 @@ function Start-ApsProcess([string]$Executable, [string]$Arguments, [string]$Dire
 }
 
 function Invoke-ApsLauncher([string]$Directory, [Diagnostics.Stopwatch]$LaunchClock,
-    [DateTime]$PowerShellStartedUtc) {
+    [DateTime]$PowerShellStartedUtc, [string]$DataRoot = '', [bool]$Sample = $false) {
+    $trimmedDataRoot = if ($DataRoot) { $DataRoot.Trim() } else { '' }
+    if ($Sample -and -not $trimmedDataRoot) {
+        throw 'Sample mode requires an explicit data root.'
+    }
     $invokedMs = $LaunchClock.ElapsedMilliseconds
     $context = $null
     try {
-        $context = New-ApsContext $Directory $LaunchClock
-        Write-ApsLog $context ('launcher_begin app_dir="' + $context.directory + '" owner="' + $context.owner +
+        $context = New-ApsContext $Directory $LaunchClock $trimmedDataRoot
+        Write-ApsLog $context ('launcher_begin app_dir="' + $context.directory + '" data_root="' + $context.dataRoot +
+            '" sample=' + $Sample + ' owner="' + $context.owner +
             '" ps_pid=' + $PID + ' ps_started_utc="' + $PowerShellStartedUtc.ToString('o') +
             '" cmd_started_local="' + $env:APS_START_CMD_LOCAL_TIME + '" launcher_invoked_ms=' + $invokedMs +
             ' context_ms=' + ($context.clock.ElapsedMilliseconds - $invokedMs))
@@ -409,6 +420,46 @@ function Invoke-ApsLauncher([string]$Directory, [Diagnostics.Stopwatch]$LaunchCl
         $state = Get-ApsExistingState $context $null
         Write-ApsLog $context ('existing_instance=' + $state.state + ':' + $state.reason +
             ' probe_ms=' + ($context.clock.ElapsedMilliseconds - $phaseMs))
+        if ($state.state -eq 'ready' -and $state.recovery -and ($state.hostState -ceq 'restart_required')) {
+            Write-ApsLog $context 'restart_required_auto_stop_begin'
+            Write-Host '[launcher] Previous restore completed; restarting APS...'
+            $phaseMs = $context.clock.ElapsedMilliseconds
+            $stopArgs = '--runtime-stop "{0}" --stop-aps-chrome' -f $context.logDir
+            $stopInfo = New-Object Diagnostics.ProcessStartInfo
+            $stopInfo.FileName = $context.exe
+            $stopInfo.Arguments = $stopArgs
+            $stopInfo.WorkingDirectory = $context.directory
+            $stopInfo.UseShellExecute = $false
+            $stopInfo.CreateNoWindow = $true
+            $stopProcess = $null
+            $stopCode = -1
+            try {
+                $stopProcess = [Diagnostics.Process]::Start($stopInfo)
+                $stopProcess.WaitForExit()
+                $stopCode = $stopProcess.ExitCode
+            } catch {
+                Write-ApsLog $context ('restart_required_auto_stop_failed=' + $_.Exception.Message)
+                Write-Host ('[launcher] Could not stop the previous restore host: ' + $_.Exception.Message)
+                return 9
+            } finally {
+                if ($null -ne $stopProcess) { $stopProcess.Dispose() }
+            }
+            Write-ApsLog $context ('restart_required_auto_stop_end exit_code=' + $stopCode +
+                ' stop_ms=' + ($context.clock.ElapsedMilliseconds - $phaseMs))
+            if ($stopCode -ne 0) {
+                Write-Host ('[launcher] Could not stop the previous restore host. Exit code: ' + $stopCode)
+                return 9
+            }
+            $phaseMs = $context.clock.ElapsedMilliseconds
+            $state = Get-ApsExistingState $context $null
+            Write-ApsLog $context ('post_stop_instance=' + $state.state + ':' + $state.reason +
+                ' probe_ms=' + ($context.clock.ElapsedMilliseconds - $phaseMs))
+        }
+        $appArgs = ''
+        if ($trimmedDataRoot) {
+            $appArgs = '--data-root "{0}"' -f $context.dataRoot
+            if ($Sample) { $appArgs = $appArgs + ' --sample-mode' }
+        }
         if ($state.state -eq 'absent' -or $state.state -eq 'starting') {
             $ignoredErrorTime = $null
             $spawnedProcess = $null
@@ -419,7 +470,7 @@ function Invoke-ApsLauncher([string]$Directory, [Diagnostics.Stopwatch]$LaunchCl
                     Write-Host '[launcher] Starting app...'
                     Write-ApsLog $context 'app_start_required=1'
                     $phaseMs = $context.clock.ElapsedMilliseconds
-                    try { Start-ApsProcess $context.exe '' $context.directory ([ref]$spawnedProcess) }
+                    try { Start-ApsProcess $context.exe $appArgs $context.directory ([ref]$spawnedProcess) }
                     catch { Write-ApsLog $context ('app_spawn_failed=' + $_.Exception.Message); return 6 }
                     Write-ApsLog $context ('app_spawned spawn_ms=' + ($context.clock.ElapsedMilliseconds - $phaseMs))
                 }
@@ -474,16 +525,9 @@ function Find-ApsSelectionRoot([string]$Directory) {
     $parent = Split-Path -Parent $Directory
     if (-not $parent) { return '' }
     if ([IO.File]::Exists((Join-Path $parent 'Start.ps1')) -and
-        [IO.File]::Exists((Join-Path $parent 'files.csv'))) {
+        [IO.File]::Exists((Join-Path $parent 'SampleOn.cmd')) -and
+        [IO.File]::Exists((Join-Path $parent 'SampleOff.cmd'))) {
         return $parent
-    }
-    if ([IO.Path]::GetFileName($parent) -ieq 'sample-context') {
-        $grandParent = Split-Path -Parent $parent
-        if ($grandParent -and
-            [IO.File]::Exists((Join-Path $grandParent 'Start.ps1')) -and
-            [IO.File]::Exists((Join-Path $grandParent 'files.csv'))) {
-            return $grandParent
-        }
     }
     return ''
 }

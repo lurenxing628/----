@@ -27,7 +27,6 @@ import json
 import os
 import re
 import shutil
-import socket
 import struct
 import subprocess
 import sys
@@ -83,14 +82,6 @@ class RuntimeContractSnapshot:
     owner: str
     shutdown_token: str
     shutdown_path: str
-
-
-def _is_port_open(host: str, port: int) -> bool:
-    try:
-        with socket.create_connection((host, int(port)), timeout=0.5):
-            return True
-    except Exception:
-        return False
 
 
 def _http_get_text(url: str, timeout: float = 2.5) -> str:
@@ -372,14 +363,27 @@ def _wait_for_runtime_contract(log_dir: str, p: subprocess.Popen, timeout_s: flo
     raise TimeoutError("超时：未生成完整运行时契约文件（含 aps_runtime.json）。" + suffix)
 
 
-def _wait_port_open(host: str, port: int, p: subprocess.Popen, timeout_s: float = 20.0) -> None:
+def _wait_for_health(base_url: str, p: subprocess.Popen, timeout_s: float = 20.0) -> Dict[str, Any]:
     t0 = time.monotonic()
-    while time.monotonic() - t0 < timeout_s:
-        _assert_process_running(p, f"端口未就绪：{host}:{port}")
-        if _is_port_open(host, port):
-            return
-        time.sleep(0.15)
-    raise TimeoutError(f"超时：端口未就绪：{host}:{port}")
+    last_detail = ""
+    while True:
+        _assert_process_running(p, f"服务健康检查未就绪：{base_url}/system/health")
+        remaining = timeout_s - (time.monotonic() - t0)
+        if remaining <= 0:
+            break
+        try:
+            return _assert_health(base_url, timeout=min(3.0, remaining))
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, OSError) as exc:
+            last_detail = str(exc)
+        _assert_process_running(p, f"服务健康检查未就绪：{base_url}/system/health")
+        remaining = timeout_s - (time.monotonic() - t0)
+        if remaining <= 0:
+            break
+        time.sleep(min(0.15, remaining))
+    suffix = f"（最后错误：{last_detail}）" if last_detail else ""
+    raise TimeoutError(f"超时：健康检查未就绪：{base_url}/system/health" + suffix)
 
 
 def _assert_health(base_url: str, timeout: float = 3.0) -> Dict[str, Any]:
@@ -818,11 +822,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"[validate] 验收失败：便携目录已存在 user-data，拒绝覆盖或清理既有数据：{portable_user_data}")
         return 5
 
+    completed_checks: List[str] = []
     try:
         static_closure = _assert_static_bundled(cwd, require_solver_pe=not is_source_script)
     except Exception as e:
         print(f"[validate] 验收失败：{e}")
         return 7
+    completed_checks.append("完整静态闭包")
+    if not is_source_script:
+        completed_checks.append("计算内核 Win7 PE")
 
     explicit_chrome = args.chrome or os.environ.get("APS_CHROME_PATH")
     try:
@@ -863,11 +871,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         contract = _wait_for_runtime_contract(log_dir, p, timeout_s=20.0)
         _assert_runtime_db_path(contract.db_path)
-        _wait_port_open(contract.host, contract.port, p, timeout_s=20.0)
-        _assert_process_running(p, f"运行时端口就绪后进程已退出：{contract.host}:{contract.port}")
 
         base = f"http://{contract.host}:{contract.port}"
-        health = _assert_health(base, timeout=3.0)
+        health = _wait_for_health(base, p, timeout_s=20.0)
         _assert_runtime_identity(
             contract,
             health,
@@ -876,6 +882,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             expected_owner=current_runtime_owner(),
         )
         _assert_process_running(p, "健康检查通过后进程已退出。")
+        completed_checks.extend(["冷启动", "完整运行时身份契约"])
         print(f"[validate] runtime -> {contract.host}:{contract.port} pid={contract.pid} db={contract.db_path}")
         print(
             "[validate] health -> "
@@ -887,19 +894,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         referenced_urls.extend(_assert_workbench_page(base, "/", "dashboard", static_closure))
         referenced_urls.extend(_assert_workbench_page(base, "/workbench", "dashboard", static_closure))
         _assert_workbench_dashboard_api(base, timeout=5.0)
+        completed_checks.append("值班台数据读取")
         for view in _WORKBENCH_VIEWS:
             referenced_urls.extend(_assert_workbench_page(base, "/workbench?view=" + view, view, static_closure))
         referenced_urls.extend(_assert_workbench_page(base, "/workbench/trial", "trial", static_closure))
+        completed_checks.append(f"{len(_WORKBENCH_VIEWS)} 视图+试调 HTML")
         for path in _RETIRED_PAGE_PATHS:
             _assert_retired_page(base, path)
+        completed_checks.append("旧入口退役")
 
         unique_asset_urls = list(dict.fromkeys([*referenced_urls, *static_closure.css_asset_urls]))
         for static_url in unique_asset_urls:
             payload = _http_get_bytes(base + static_url, timeout=3.0)
             print(f"[validate] GET {static_url} -> 200 ({len(payload)} bytes)")
+        completed_checks.append("静态资源 HTTP 核验")
 
         _verify_chrome_cdp(base, chrome_path, required_major=required_chrome_major, app_proc=p)
         _assert_process_running(p, "同实例浏览器联验通过后进程已退出。")
+        completed_checks.append("同实例 Chrome CDP 联验")
         checks_passed = True
     except _StaticAssetError as e:
         print(f"[validate] 验收失败：{e}")
@@ -972,10 +984,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             0 if (checks_passed and shutdown_passed and not child_alive and not cleanup_failed) else failure_exit_code
         )
     if exit_code == 0:
-        print(
-            "[validate] 验收通过：冷启动、完整运行时身份契约、16 视图+试调 HTML、值班台数据读取、旧入口退役、"
-            "完整静态闭包、计算内核、同实例 Chrome CDP 联验与正常关停清理均正常。"
-        )
+        completed_checks.append("正常关停清理")
+        summary = "、".join(completed_checks)
+        note = "（源码态未执行冻结计算内核 PE 检查）" if is_source_script else ""
+        print(f"[validate] 验收通过：{summary}均正常。{note}")
     return exit_code
 
 

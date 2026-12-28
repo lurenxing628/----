@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from contextlib import contextmanager
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from io import BytesIO
 
 import pytest
@@ -20,19 +20,17 @@ from core.services.scheduler.template_lineage import TemplateCopyTarget, Templat
 from core.services.workbench.batch.facts import BatchFacts
 from core.services.workbench.batch.scope import BatchFactScope
 from core.services.workbench.calibration.adoption import WorkbenchCalibrationAdoptionService
-from core.services.workbench.calibration.facts import evaluate_calibration
 from core.services.workbench.calibration.service import WorkbenchCalibrationService
 from core.services.workbench.dashboard.chassis import (
-    BASE_SOURCE_KEYS,
-    build_dashboard_board,
     build_plan_chassis,
-    capture_dashboard_board_from_facts,
+    capture_dashboard_board_raw_from_facts,
     capture_plan_chassis_facts,
+    project_dashboard_board,
 )
 from core.services.workbench.dashboard.commands import WorkbenchDashboardCommandService
 from core.services.workbench.dashboard.policy import read_history
 from core.services.workbench.dashboard.service import WorkbenchDashboardService
-from core.services.workbench.facts.source_revisions import DASHBOARD_SOURCE_KEYS, read_source_revisions
+from core.services.workbench.facts.source_revisions import DASHBOARD_ANALYSIS_SOURCE_KEYS, read_source_revisions
 from core.services.workbench.outsourcing.commands import WorkbenchOutsourcingCommandService
 from core.services.workbench.outsourcing.service import WorkbenchOutsourcingService
 from core.shared.local_datetime import datetime_to_us
@@ -53,7 +51,7 @@ from web.routes.workbench.outsourcing import register_outsourcing_routes
 from web.routes.workbench.plan_reads import register_plan_read_routes
 from web.routes.workbench.read_budget import PLAN_READ_SLOTS
 from web.routes.workbench.resources import register_resource_routes
-from web.routes.workbench.write_context import admit_write_context, issue_write_context
+from web.routes.workbench.write_context import admit_preview, retain_preview
 from web.runtime_host import install_wall_clock
 
 
@@ -144,7 +142,7 @@ def create_lineage_copy(case, code="COPY-001", *, quantity=10):
     with TransactionManager(case.conn).transaction():
         case.conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES (?,'P1',?)", (code, quantity))
         writer = TemplateLineageWriter(case.conn)
-        facts = BatchFactScope(BatchFacts(case.conn, material_day=date.today().isoformat())).load()
+        facts = BatchFactScope(BatchFacts(case.conn, material_day=NOW.date().isoformat())).load()
         rows = [r for r in facts["PartOperations"] if r["part_no"] == "P1" and r["status"] == "active"]
         groups = {r["group_id"]: r for r in facts["ExternalGroups"] if r["part_no"] == "P1"}
         writer.copy_prepared_templates(
@@ -176,7 +174,7 @@ def calibration(case):
     svc = WorkbenchCalibrationService(case.conn)
     with svc.read_snapshot():
         rows = svc.read(CalibrationQuery(), as_of=NOW)
-    return evaluate_calibration(rows)
+    return rows.finalize()
 
 
 def calibration_service(conn, **kwargs):
@@ -186,8 +184,8 @@ def calibration_service(conn, **kwargs):
             "integration_enabled": True,
             "clock": lambda: NOW,
             "actor_provider": lambda: "local-test-operator",
-            "context_factory": issue_write_context,
-            "context_admitter": admit_write_context,
+            "preview_retainer": retain_preview,
+            "preview_admitter": admit_preview,
             "admission": PLAN_READ_SLOTS.slot,
             **kwargs,
         },
@@ -231,7 +229,7 @@ def ready_adoption_case(adoption_case):
 def calibration_token(case, *, ref=None):
     prev = calibration_service(case.conn).preview(ref or case.template_ref)
     assert prev["validation"]["can_adopt"], prev
-    return prev["write_context"]["write_token"]
+    return prev["preview_ref"]
 
 
 def calibration_connect(case):
@@ -295,15 +293,29 @@ class FieldAPI:
     def task(self, **scope):
         return self.detail(self.read(**scope)["data"]["tasks"][0])
 
-    def body(self, context, payload):
-        return {"request_key": "field-" + uuid.uuid4().hex, "write_token": context["write_token"], "input": payload}
+    def body(self, payload):
+        return {"request_key": "field-" + uuid.uuid4().hex, "input": payload}
+
+    @staticmethod
+    def expected_summary(task):
+        ex = task["execution"]
+        return {
+            "task_ref": task["task_ref"],
+            "execution_state": ex["execution_state"],
+            "active_report_count": len(ex["reports"]),
+            "known_completed_quantity": ex["known_completed_quantity"],
+            "unknown_quantity_count": ex["unknown_record_count"],
+            "open_pause_ref": ex["open_pause"]["pause_ref"] if ex["open_pause"] else None,
+        }
 
     def create(self, values=None, task=None):
         t = self.task() if task is None else self.detail(task)
+        payload = {**(values or self.case.values(2))}
+        payload.setdefault("expected_summary", self.expected_summary(t))
         return field_success(
             self.client.post(
                 FIELD_BASE + "/tasks/" + t["task_ref"] + "/reports",
-                json=self.body(t["execution"]["write_context"], values or self.case.values(2)),
+                json=self.body(payload),
             )
         )
 
@@ -311,7 +323,7 @@ class FieldAPI:
         return self.client.post(FIELD_BASE + "/files/preview", data={"file": (BytesIO(content), "field.xlsx")})
 
     def confirm_body(self, preview):
-        return self.body(preview["data"]["write_context"], {"preview_ref": preview["data"]["preview_ref"]})
+        return self.body({"preview_ref": preview["data"]["preview_ref"]})
 
 
 @pytest.fixture(name="field_api")
@@ -328,7 +340,7 @@ def original_rows(conn):
     names = [
         r[0]
         for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
-        if not r[0].startswith(("WorkbenchOutsourcing", "sqlite_")) and r[0] != "WorkbenchCommandReceipts"
+        if not r[0].startswith(("WorkbenchOutsourcing", "sqlite_"))
     ]
     out = {}
     for table in names:
@@ -378,24 +390,23 @@ class OutsourcingCase:
             conn or self.conn,
             clock=lambda: NOW,
             actor_provider=lambda: "local-operator",
-            context_factory=issue_write_context,
+            preview_retainer=retain_preview,
+            preview_admitter=admit_preview,
         )
 
     def preview(self, payload, conn=None):
         return self.writer(conn).preview(payload, now=NOW)
 
-    def confirm(self, preview, *, key=None, conn=None, payload=None):
+    def confirm(self, preview, *, key=None, conn=None, preview_ref=None):
         self.counter += 1
-        token = preview["write_context"]["write_token"]
         return self.writer(conn).execute(
-            payload or preview["input"],
+            preview_ref or preview["preview_ref"],
             request_key=key or f"outsourcing-key-{self.counter:08d}",
-            admit_context=lambda subject, action: admit_write_context(token, subject, action),
         )
 
     def detail(self, ref):
         with self.reader.read_snapshot():
-            return self.reader.detail(ref, as_of=NOW, bind_snapshot=lambda _c: None)["item"]
+            return self.reader.detail(ref, as_of=NOW)["item"]
 
 
 def _seed_external_batch(conn, *, ready_status=None):
@@ -448,29 +459,38 @@ class DashboardCase:
         self.path, self.conn, self.op, self.app = path, conn, operation_id, Flask(__name__)
 
     def read(self):
-        reader = WorkbenchDashboardService(self.conn, context_factory=issue_write_context)
+        reader = WorkbenchDashboardService(self.conn)
         with reader.read_snapshot():
-            revisions = read_source_revisions(self.conn, DASHBOARD_SOURCE_KEYS)
+            base_revisions = read_source_revisions(self.conn, DASHBOARD_ANALYSIS_SOURCE_KEYS)
             facts = capture_plan_chassis_facts(self.conn)
-            capture = capture_dashboard_board_from_facts(self.conn, facts, NOW, revisions)
-        chassis = build_plan_chassis(facts, {key: revisions[key] for key in BASE_SOURCE_KEYS})
-        board = build_dashboard_board(capture, chassis)
-        return reader.prepare_workspace(board, DashboardQuery(size=100), chassis=chassis)[0]
+            raw = capture_dashboard_board_raw_from_facts(self.conn, facts, NOW.date().isoformat(), base_revisions)
+        chassis = build_plan_chassis(facts, base_revisions)
+        board = project_dashboard_board(raw, chassis, NOW)
+        return reader.prepare_workspace(board, DashboardQuery(size=100), chassis=chassis)
 
     def item(self, category):
         return next(r for r in self.read()["items"] if r["category"] == category)
 
-    def command(self, item, payload, *, key, conn=None):
+    @staticmethod
+    def expected_basis(item):
+        return {
+            "expected_handling_revision": item["handling_revision"],
+            "expected_source_state": item["source_state"],
+            "expected_risk_code": item["risk"]["code"],
+            "expected_source_digest": item["source_digest"],
+        }
+
+    def command(self, item, payload, *, key, conn=None, action="transition"):
         writer = WorkbenchDashboardCommandService(
             conn or self.conn, clock=lambda: NOW, actor_provider=lambda: "local-test-operator"
         )
+        merged = {**self.expected_basis(item), **payload}
         return writer.execute(
-            "transition",
+            action,
             item["item_ref"],
-            payload,
+            merged,
             request_key=key,
             admission=PLAN_READ_SLOTS.slot,
-            admit_context=lambda ref, verb: admit_write_context(item["write_context"]["write_token"], ref, verb),
         )
 
     def history(self, ref):
@@ -518,7 +538,7 @@ def dashboard_case(tmp_path):
     case.plan(1)
     conn.execute("INSERT INTO Materials(material_id,name,unit,stock_qty) VALUES ('DMAT','Steel','kg',900)")
     conn.execute(
-        "INSERT INTO BatchMaterials(batch_id,material_id,required_qty,available_qty,ready_status) VALUES ('DB1','DMAT',10,2,'no')"
+        "INSERT INTO BatchMaterials(batch_id,material_id,required_micro,available_micro,ready_status) VALUES ('DB1','DMAT',10000000,2000000,'no')"
     )
     conn.execute(
         "INSERT INTO MachineDowntimes(downtime_ref,machine_id,start_time,end_time,start_us,end_us,reason_code,reason_detail) VALUES (?,'DM1','2026-09-09 09:00:00','2026-09-09 11:00:00',?,?,'maintenance','Maintenance')",
@@ -585,7 +605,7 @@ def external_handling_case(external_case):
 def ledger_counts(conn):
     return tuple(
         conn.execute("SELECT COUNT(*) FROM " + t).fetchone()[0]
-        for t in ("WorkbenchDashboardStates", "WorkbenchDashboardHistory", "WorkbenchCommandReceipts")
+        for t in ("WorkbenchDashboardStates", "WorkbenchDashboardHistory")
     )
 
 
@@ -653,7 +673,7 @@ class PlanReadApi:
         assert resp.status_code == 200, resp.get_data(as_text=True)
         assert resp.headers["Cache-Control"] == "no-store"
         payload = resp.get_json()
-        assert payload["meta"]["source"] == "production" and payload["meta"]["time_basis"] == "factory_local"
+        assert isinstance(payload["meta"]["as_of"], str) and payload["meta"]["as_of"]
         assert_no_private_facts(payload)
         return payload
 

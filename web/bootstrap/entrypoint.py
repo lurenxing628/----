@@ -3,15 +3,14 @@ from __future__ import annotations
 import argparse
 import os
 import secrets
-import signal
 import sys
-import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Sequence
 
 from core.infrastructure.kernel_session import close_default_kernel_session
 from core.infrastructure.migration_state import SchemaVersionMismatchError
+from core.infrastructure.runtime_paths import is_portable_runtime, resolve_runtime_paths, set_active_data_root
 from web.runtime_host import runtime_identity
 
 from . import factory as _factory
@@ -31,11 +30,15 @@ from .launcher_network import pick_bind_host
 from .launcher_observability import launcher_log_warning, write_launch_error
 from .launcher_paths import (
     current_runtime_owner,
-    default_chrome_profile_dir,
     resolve_prelaunch_log_dir,
     resolve_runtime_db_path,
 )
-from .launcher_processes import current_process_executable
+from .launcher_processes import (
+    current_process_executable,
+    serve_with_reloader,
+    spawn_restarted_process,
+    supervise_reloader,
+)
 from .launcher_runtime_lock import ReusableRuntimeInstance, acquire_runtime_lock, release_runtime_lock
 from .launcher_stop import stop_runtime_from_dir
 from .paths import runtime_base_dir
@@ -48,7 +51,7 @@ PUBLIC_LAUNCH_ERROR_MESSAGE = "应用启动失败：程序没有正常启动，�
 
 @dataclass(frozen=True)
 class EntryPointDeps:
-    create_host: Callable[[str], Any]
+    create_host: Callable[..., Any]
     clear_launch_error: Callable[..., Any]
     current_runtime_owner: Callable[[], str]
     resolve_prelaunch_log_dir: Callable[[str], str]
@@ -56,33 +59,80 @@ class EntryPointDeps:
     release_runtime_lock: Callable[..., Any]
     delete_runtime_contract_files: Callable[..., Any]
     write_runtime_contract_file: Callable[..., Any]
-    default_chrome_profile_dir: Callable[[str], str]
     pick_bind_host: Callable[..., str]
     stop_runtime_from_dir: Callable[..., int]
     serve_runtime_app: Callable[..., Any]
     should_use_runtime_reloader: Callable[[bool], bool]
     should_own_runtime_resources: Callable[[bool], bool]
     install_run_runtime: Callable[..., Any]
-    # 锁先于 create_app_core 的归属判定所需（app 尚不存在时解析 DEBUG）。
     resolve_startup_debug_flag: Callable[[], bool]
-    # B03 锁命名空间与 DB 绑定：db-scope 锁所需的 DB 路径解析（与 factory._runtime_path_config
-    # 同源，合同测试锁定）。
     resolve_runtime_db_path: Callable[[str], str]
-    # 预先占住监听端口并作为唯一监听端点事实源。
     prepare_runtime_server: Callable[..., Any]
 
 
-def create_runtime_host(base_dir: str) -> Any:
-    cold_app, startup_context = _factory.try_build_cold_recovery_app(base_dir=base_dir)
+@dataclass(frozen=True)
+class _ParsedCliArgs:
+    runtime_stop: str
+    stop_aps_chrome: bool
+    sample_inject: bool
+    data_root: str
+    sample_mode: bool
+
+
+def create_runtime_host(base_dir: str, *, sample_mode: bool = False) -> Any:
+    cold_app, startup_context = _factory.try_build_cold_recovery_app(base_dir=base_dir, sample_mode=sample_mode)
     return cold_app if cold_app is not None else create_app_core(startup_context=startup_context)
 
 
-def _parse_cli_args(argv):
-    parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--runtime-stop", default="")
+def _non_empty_cli_text(value: str) -> str:
+    text = value.strip()
+    if not text:
+        raise argparse.ArgumentTypeError("value must not be empty")
+    return text
+
+
+def _parse_cli_args(raw_argv: Sequence[str], *, runtime_dir: str) -> Optional[_ParsedCliArgs]:
+    parser = argparse.ArgumentParser(prog="aps", add_help=False, allow_abbrev=False)
+    parser.add_argument("--runtime-stop", default=None, type=_non_empty_cli_text)
     parser.add_argument("--stop-aps-chrome", action="store_true")
     parser.add_argument("--sample-inject", action="store_true")
-    return parser.parse_known_args(argv)
+    parser.add_argument("--data-root", default=None, type=_non_empty_cli_text)
+    parser.add_argument("--sample-mode", action="store_true")
+    try:
+        parsed = parser.parse_args(list(raw_argv))
+    except SystemExit:
+        return None
+
+    if parsed.runtime_stop is not None:
+        if any((parsed.sample_inject, parsed.sample_mode, parsed.data_root is not None)):
+            return None
+        return _ParsedCliArgs(
+            runtime_stop=parsed.runtime_stop,
+            stop_aps_chrome=bool(parsed.stop_aps_chrome),
+            sample_inject=False,
+            data_root="",
+            sample_mode=False,
+        )
+
+    if parsed.stop_aps_chrome:
+        return None
+    data_root = os.path.abspath(parsed.data_root) if parsed.data_root is not None else ""
+    if parsed.sample_inject and not all((parsed.sample_mode, data_root)):
+        return None
+    if parsed.sample_mode and is_portable_runtime(runtime_dir):
+        formal_root = os.path.abspath(os.path.join(runtime_dir, "user-data"))
+        if not data_root or os.path.normcase(os.path.realpath(data_root)) == os.path.normcase(
+            os.path.realpath(formal_root)
+        ):
+            return None
+
+    return _ParsedCliArgs(
+        runtime_stop="",
+        stop_aps_chrome=False,
+        sample_inject=bool(parsed.sample_inject),
+        data_root=data_root,
+        sample_mode=bool(parsed.sample_mode),
+    )
 
 
 def _default_deps() -> EntryPointDeps:
@@ -97,7 +147,6 @@ def _default_deps() -> EntryPointDeps:
         release_runtime_lock=release_runtime_lock,
         delete_runtime_contract_files=delete_runtime_contract_files_result,
         write_runtime_contract_file=write_runtime_contract_file,
-        default_chrome_profile_dir=default_chrome_profile_dir,
         pick_bind_host=pick_bind_host,
         stop_runtime_from_dir=stop_runtime_from_dir,
         serve_runtime_app=serve_runtime_app,
@@ -119,12 +168,14 @@ def configure_runtime_contract(
     *,
     deps: EntryPointDeps,
     runtime_lock: Dict[str, Any],
+    sample_mode: bool = False,
 ) -> Dict[str, Any]:
     shutdown_token = secrets.token_urlsafe(32)
     app.config["APS_RUNTIME_SHUTDOWN_TOKEN"] = shutdown_token
     app.config["APS_RUNTIME_DIR"] = runtime_dir
     app.config["APS_RUNTIME_OWNER"] = owner
     identity = runtime_identity(app)
+    runtime_paths = resolve_runtime_paths(runtime_dir)
 
     return deps.write_runtime_contract_file(
         runtime_dir,
@@ -135,24 +186,14 @@ def configure_runtime_contract(
         instance_id=identity["instance_id"],
         log_dir=app.config["LOG_DIR"],
         backup_dir=app.config["BACKUP_DIR"],
-        excel_template_dir=app.config["EXCEL_TEMPLATE_DIR"],
+        data_root=runtime_paths.data_root,
+        sample_mode=bool(sample_mode),
         exe_path=runtime_lock["exe_path"],
-        chrome_profile_dir=deps.default_chrome_profile_dir(runtime_dir),
+        chrome_profile_dir=runtime_paths.chrome_profile_dir,
         owner=owner,
         logger=app.logger,
         expected_lock=runtime_lock,
     )
-
-
-def _supervise_reloader() -> int:
-    from werkzeug._reloader import reloader_loops
-
-    signal.signal(signal.SIGTERM, lambda *args: sys.exit(0))
-    reloader = reloader_loops["auto"]()
-    try:
-        return int(reloader.restart_with_reloader())
-    except (KeyboardInterrupt, SystemExit):
-        return 0
 
 
 def app_main(
@@ -164,78 +205,91 @@ def app_main(
     if deps is None:
         deps = _default_deps()
 
-    args, _unknown = _parse_cli_args(argv or sys.argv[1:])
-    runtime_stop = args.runtime_stop.strip()
-    if runtime_stop:
-        return int(deps.stop_runtime_from_dir(runtime_stop, stop_aps_chrome=bool(args.stop_aps_chrome)))
-
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
     runtime_dir = runtime_base_dir(anchor_file=anchor_file)
-    if args.sample_inject:
-        from web.sample_suite.sample_injection import main as inject_complex_sample
+    args = _parse_cli_args(raw_argv, runtime_dir=runtime_dir)
+    if args is None:
+        return 2
+    if args.runtime_stop:
+        return int(deps.stop_runtime_from_dir(args.runtime_stop, stop_aps_chrome=args.stop_aps_chrome))
 
-        return int(inject_complex_sample(runtime_dir))
-
-    # 开发重载父进程在触库、写秘密、注册备份、拿锁、绑定端口之前直接进入 reloader 监督。
-    startup_debug = bool(deps.resolve_startup_debug_flag())
-    if not deps.should_own_runtime_resources(startup_debug):
-        return _supervise_reloader()
-
-    prelaunch_log_dir = deps.resolve_prelaunch_log_dir(runtime_dir)
-    is_frozen = bool(getattr(sys, "frozen", False))
-    # 源码运行时，对外 contract 固定发布到 runtime_dir/logs；lock 也要收敛到同一命名空间，
-    # 否则不同 APS_LOG_DIR 的实例会并发覆盖同一份 repo-root runtime contract。
-    lock_scope_target = prelaunch_log_dir if is_frozen else runtime_dir
-    lock_scope_log_dir = prelaunch_log_dir if is_frozen else None
-    runtime_owner = deps.current_runtime_owner()
-    # 双开防线：运行时锁必须先于 create_app_core 的一切共享库副作用（schema 初始化与结构校验、退出备份注册）。
-    runtime_lock_state: Dict[str, Any] = {}
-    rc = _acquire_runtime_lock_before_app(
-        deps,
-        runtime_dir=runtime_dir,
-        lock_scope_target=lock_scope_target,
-        lock_scope_log_dir=lock_scope_log_dir,
-        runtime_owner=runtime_owner,
-        prelaunch_log_dir=prelaunch_log_dir,
-        runtime_lock_state=runtime_lock_state,
-    )
-    if rc is not None:
-        return rc
-
-    app = None
+    set_active_data_root(args.data_root)
     try:
-        deps.clear_launch_error(prelaunch_log_dir)
-        try:
-            app = deps.create_host(runtime_dir)
-        except Exception as e:
-            public_message = str(e) if isinstance(e, SchemaVersionMismatchError) else PUBLIC_LAUNCH_ERROR_MESSAGE
-            write_launch_error(
-                None,
-                "应用启动失败：%s",
-                e,
-                state_dir=prelaunch_log_dir,
-                runtime_dir=runtime_dir,
-                public_message=public_message,
-            )
-            return 14
-        return _serve_created_app(
+        if args.sample_inject:
+            from web.sample_suite.sample_injection import main as inject_complex_sample
+
+            return int(inject_complex_sample(runtime_dir, data_root=args.data_root, sample_mode=args.sample_mode))
+
+        # 开发重载父进程在触库、写秘密、注册备份、拿锁、绑定端口之前直接进入 reloader 监督。
+        startup_debug = bool(deps.resolve_startup_debug_flag())
+        if not deps.should_own_runtime_resources(startup_debug):
+            return supervise_reloader()
+
+        prelaunch_log_dir = deps.resolve_prelaunch_log_dir(runtime_dir)
+        # 源码默认运行时，对外 contract 固定发布到 runtime_dir/logs；显式 --data-root 或冻结态则锚定各自数据根日志目录。
+        lock_scope_target, lock_scope_log_dir = (
+            (prelaunch_log_dir, prelaunch_log_dir)
+            if any((getattr(sys, "frozen", False), args.data_root))
+            else (runtime_dir, None)
+        )
+        runtime_owner = deps.current_runtime_owner()
+        # 双开防线：运行时锁必须先于 create_app_core 的一切共享库副作用（schema 初始化与结构校验、退出备份注册）。
+        runtime_lock_state: Dict[str, Any] = {}
+        rc = _acquire_runtime_lock_before_app(
             deps,
-            app,
             runtime_dir=runtime_dir,
             lock_scope_target=lock_scope_target,
-            prelaunch_log_dir=prelaunch_log_dir,
+            lock_scope_log_dir=lock_scope_log_dir,
             runtime_owner=runtime_owner,
+            prelaunch_log_dir=prelaunch_log_dir,
             runtime_lock_state=runtime_lock_state,
         )
+        if rc is not None:
+            return rc
+
+        app = None
+        try:
+            deps.clear_launch_error(prelaunch_log_dir)
+            try:
+                app = deps.create_host(runtime_dir, sample_mode=args.sample_mode)
+            except Exception as e:
+                public_message = str(e) if isinstance(e, SchemaVersionMismatchError) else PUBLIC_LAUNCH_ERROR_MESSAGE
+                write_launch_error(
+                    None,
+                    "应用启动失败：%s",
+                    e,
+                    state_dir=prelaunch_log_dir,
+                    runtime_dir=runtime_dir,
+                    public_message=public_message,
+                )
+                return 14
+            return _serve_created_app(
+                deps,
+                app,
+                anchor_file=anchor_file,
+                data_root=args.data_root,
+                sample_mode=args.sample_mode,
+                runtime_dir=runtime_dir,
+                lock_scope_target=lock_scope_target,
+                prelaunch_log_dir=prelaunch_log_dir,
+                runtime_owner=runtime_owner,
+                runtime_lock_state=runtime_lock_state,
+            )
+        finally:
+            # 拿锁成功后的唯一停机入口：app 未建成时只需释锁，建成后由 _serve_created_app 的 finally 收尾。
+            if app is None:
+                release_runtime_after_jobs(deps, runtime_lock_state, lock_scope_target)
     finally:
-        # 拿锁成功后的唯一停机入口：app 未建成时只需释锁，建成后由 _serve_created_app 的 finally 收尾。
-        if app is None:
-            release_runtime_after_jobs(deps, runtime_lock_state, lock_scope_target)
+        set_active_data_root(None)
 
 
 def _serve_created_app(
     deps: EntryPointDeps,
     app: Any,
     *,
+    anchor_file: str,
+    data_root: str,
+    sample_mode: bool,
     runtime_dir: str,
     lock_scope_target: str,
     prelaunch_log_dir: str,
@@ -244,6 +298,8 @@ def _serve_created_app(
 ) -> int:
     debug = app.config["DEBUG"]
     prepared_server = None
+    exit_code = 0
+    restart_after_release = False
     try:
         try:
             runtime_started = time.perf_counter()
@@ -277,11 +333,16 @@ def _serve_created_app(
         use_reloader = (
             deps.should_use_runtime_reloader(debug) and app.config.get("WORKBENCH_RUN_RUNTIME_REASON") != RECOVERY
         )
+        restart_supported = not use_reloader
+        app.config["APS_RUNTIME_RESTART_SUPPORTED"] = restart_supported
         raw_host = os.environ.get("APS_HOST")
         requested_host = deps.pick_bind_host(raw_host, logger=app.logger)
         try:
             prepared_server = deps.prepare_runtime_server(
-                app, requested_host, _preferred_listen_port(logger=app.logger)
+                app,
+                requested_host,
+                _preferred_listen_port(logger=app.logger),
+                restart_supported=restart_supported,
             )
             host, port = prepared_server.server_address[:2]
         except Exception as exc:
@@ -296,7 +357,8 @@ def _serve_created_app(
             return 16
         if host != requested_host:
             app.logger.warning("APS_HOST=%s 不可绑定，已回退到 %s（port=%s）", requested_host, host, port)
-        _writeback_listen_env(host, port)
+        os.environ["APS_HOST"] = str(host)
+        os.environ["APS_PORT"] = str(port)
 
         rc = _publish_runtime_contract(
             deps,
@@ -306,16 +368,19 @@ def _serve_created_app(
             port=port,
             runtime_owner=runtime_owner,
             lock_state=runtime_lock_state,
+            sample_mode=sample_mode,
         )
         if rc is not None:
             return rc
 
         if use_reloader:
-            return _serve_with_reloader(deps, prepared_server=prepared_server)
-        deps.serve_runtime_app(server=prepared_server)
-        return 0
+            exit_code = serve_with_reloader(deps.serve_runtime_app, prepared_server=prepared_server)
+        else:
+            deps.serve_runtime_app(server=prepared_server)
+            exit_code = 0
+            restart_after_release = bool(prepared_server.host_stop_transport.restart_requested)
     finally:
-        # 唯一停机顺序：关监听 → 排空请求与后台作业 → 关内核会话 → 退出备份 → 删契约 → 释锁。
+        # 唯一停机顺序：关监听 → 排空请求与后台作业 → 关内核会话 → 退出备份 → 删契约 → 释双锁。
         try:
             if prepared_server is not None:
                 prepared_server.server_close()
@@ -326,41 +391,13 @@ def _serve_created_app(
                 _factory.run_exit_backup_now()
             finally:
                 release_runtime_after_jobs(deps, runtime_lock_state, lock_scope_target)
-
-
-def _watch_reloader(reloader: Any, prepared_server: Any, reload_requested: threading.Event) -> None:
-    try:
-        reloader.run()
-    except SystemExit as exc:
-        if exc.code == 3:
-            reload_requested.set()
-            prepared_server.shutdown()
-
-
-def _serve_with_reloader(
-    deps: EntryPointDeps,
-    *,
-    prepared_server: Any,
-) -> int:
-    from werkzeug._reloader import ensure_echo_on, reloader_loops
-
-    signal.signal(signal.SIGTERM, lambda *args: sys.exit(0))
-    ensure_echo_on()
-    reloader = reloader_loops["auto"]()
-    reload_requested = threading.Event()
-    with reloader:
-        watcher = threading.Thread(
-            target=_watch_reloader,
-            args=(reloader, prepared_server, reload_requested),
-            name="aps-reloader",
-            daemon=True,
-        )
-        watcher.start()
-        try:
-            deps.serve_runtime_app(server=prepared_server)
-        except (KeyboardInterrupt, SystemExit):
-            return 0
-    return 3 if reload_requested.is_set() else 0
+    if restart_after_release:
+        restarted_argv = [
+            *(["--data-root", data_root] if data_root else []),
+            *(["--sample-mode"] if sample_mode else []),
+        ]
+        spawn_restarted_process(anchor_file=anchor_file, raw_argv=restarted_argv, logger=app.logger)
+    return exit_code
 
 
 def _preferred_listen_port(*, logger) -> int:
@@ -375,12 +412,6 @@ def _preferred_listen_port(*, logger) -> int:
     return preferred_port
 
 
-def _writeback_listen_env(host, port) -> None:
-    # 必须留 entrypoint 模块且走模块 os.environ（测试 monkeypatch entrypoint_mod.os.environ），禁子函数内 import os。
-    os.environ["APS_HOST"] = str(host)
-    os.environ["APS_PORT"] = str(port)
-
-
 def _acquire_runtime_lock_before_app(
     deps,
     *,
@@ -391,12 +422,7 @@ def _acquire_runtime_lock_before_app(
     prelaunch_log_dir,
     runtime_lock_state: Dict[str, Any],
 ) -> Optional[int]:
-    # 副作用时序：acquire_lock → create_app_core（schema 初始化与校验/退出备份注册）→ 发布并保存契约身份；停机清理全部由
-    # app_main / _serve_created_app 的 finally 承担。锁必须是第一个共享资源副作用（双开防线）。
-    # 13 只允许启动器等待当前壳目录的同一实例。拿锁前本进程没有发布共享启动错误的所有权。
-    # B03：壳锁命名空间锚定日志目录（bat/stop 读取端合同），与 DB 的 env 锚点（APS_DB_PATH/shared-data root）
-    # 可被分叉——同库双开的真互斥由 acquire_runtime_lock(db_path=...) 在 DB 同路径追加的 db-scope 锁承担；
-    # db 路径解析必须与 factory._runtime_path_config 同源（resolve_runtime_db_path，合同测试锁定）。
+    # 锁先于 create_app_core（双开防线）；13=同壳活跃实例复用、12=其余失败；db_path 与 factory 同源。
     try:
         runtime_db_path = deps.resolve_runtime_db_path(runtime_dir)
         acquired = deps.acquire_runtime_lock(
@@ -424,6 +450,7 @@ def _publish_runtime_contract(
     port,
     runtime_owner,
     lock_state: Dict[str, Any],
+    sample_mode: bool = False,
 ) -> Optional[int]:
     # 契约失败用 app.logger（区别于锁/create_host 失败用 None），文案不统一化。返回 None=成功继续；15=契约失败。
     try:
@@ -435,6 +462,7 @@ def _publish_runtime_contract(
             runtime_owner,
             deps=deps,
             runtime_lock=lock_state["payload"],
+            sample_mode=sample_mode,
         )
         lock_state["contract"] = publication["payload"]
     except Exception as e:

@@ -3,7 +3,7 @@
 from copy import deepcopy
 
 from core.models.duration import HOUR_US
-from core.models.target_quantity import target_quantity
+from core.models.enums import OperationQuantityBasis
 from core.models.workbench_execution import ExecutionProjection, OperationOpenPause
 from core.models.workbench_run_effort import RUNTIME_EFFORT_ITEM_KEYS
 from core.services.scheduler.execution.execution_fact_provider import ExecutionFact
@@ -12,13 +12,13 @@ from core.services.workbench.run.input_effort import build_operation_efforts, in
 from tests._support.algo_operations import make_batch, make_batch_operation
 
 
-def operation(op_id, *, piece=None, setup=2 * HOUR_US, unit=HOUR_US // 2):
-    return make_batch_operation(id=op_id, piece_id=piece, setup_us=setup, unit_us=unit)
+def operation(op_id, *, setup=2 * HOUR_US, unit=HOUR_US // 2):
+    return make_batch_operation(id=op_id, setup_us=setup, unit_us=unit)
 
 
 def saved_item(op, batch, *, remaining, slot):
     """一条已准入的上一版需求账项：``OperationEffort.to_dict`` 加写入时补上的工序永久编号（``RUNTIME_EFFORT_ITEM_KEYS``）。"""
-    basis, quantity = target_quantity(op.piece_id, batch.quantity)
+    basis, quantity = OperationQuantityBasis.BATCH.value, batch.quantity
     effort = internal_operation_effort(
         op,
         target_quantity=quantity,
@@ -36,7 +36,6 @@ def saved_item(op, batch, *, remaining, slot):
 def projection(
     *,
     target=10,
-    basis="batch",
     remaining=10,
     state="unreported",
     first_start=None,
@@ -51,7 +50,7 @@ def projection(
         comparison_task_ref=None,
         plan_identity=None,
         target_quantity=target,
-        target_basis=basis,
+        target_basis=OperationQuantityBasis.BATCH.value,
         known_completed_quantity=target - remaining,
         quantity_complete=True,
         unknown_record_count=0,
@@ -69,7 +68,7 @@ def projection(
 
 
 def test_actual_slot_seed_and_skipped_roles_preserve_their_own_evidence():
-    ops = [operation(1), operation(2), operation(4), operation(5), operation(6, piece="P6")]
+    ops = [operation(1), operation(2), operation(4), operation(5)]
     batch = make_batch(quantity=10)
     saved = saved_item(ops[1], batch, remaining=10, slot=10)
     original = deepcopy(saved)
@@ -78,19 +77,17 @@ def test_actual_slot_seed_and_skipped_roles_preserve_their_own_evidence():
         2: projection(),
         5: projection(),
         4: projection(remaining=0, state="complete", first_start="2026-10-13T08:00:00"),
-        6: projection(target=1, basis="piece", remaining=1),
     }
     efforts = build_operation_efforts(
         operations=ops,
         batches={"B1": batch},
-        operations_to_schedule=[ops[0], ops[4]],
+        operations_to_schedule=[ops[0]],
         seed_op_ids={2},
         retention_source_by_op_id={
             1: RetentionSource.NONE,
             2: RetentionSource.HOLD_WINDOW,
             4: RetentionSource.NONE,
             5: RetentionSource.NONE,
-            6: RetentionSource.NONE,
         },
         execution_projections=projections,
         saved_efforts={2: saved, 4: None},
@@ -98,11 +95,10 @@ def test_actual_slot_seed_and_skipped_roles_preserve_their_own_evidence():
         execution_facts={},
     )
     by_id = {row.op_id: row for row in efforts}
-    assert len(by_id) == len(efforts) == 5
-    # 新排工序按各自整单目标排槽：批次 10 件，分件 1 件。
+    assert len(by_id) == len(efforts) == 4
+    # 新排工序按整批目标排槽：批次 10 件。
     assert by_id[1].required_standard_us == 7 * HOUR_US and by_id[1].requirement_role == "new_schedule"
     assert by_id[1].slot_quantity == 10
-    assert by_id[6].required_standard_us == 5 * HOUR_US // 2 and by_id[6].target_quantity == by_id[6].slot_quantity == 1
     # 保留种子原样沿用上一版正式计算来源的目标量、工时分解与排槽件数，不改写传入的来源账项。
     retained = by_id[2]
     assert (
@@ -134,7 +130,7 @@ def test_actual_slot_seed_and_skipped_roles_preserve_their_own_evidence():
     ]
     assert by_id[5].requirement_role == "not_scheduled" and by_id[5].required_standard_us is None
     assert [gap["code"] for gap in by_id[5].data_gaps] == ["runtime_requirement_not_constructed"]
-    assert by_id[1].data_gaps == by_id[2].data_gaps == by_id[6].data_gaps == ()
+    assert by_id[1].data_gaps == by_id[2].data_gaps == ()
 
 
 def test_wip_continuation_leaves_run_standard_work_none_while_paused_remainder_uses_remaining_quantity():

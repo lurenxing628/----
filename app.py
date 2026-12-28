@@ -24,15 +24,15 @@ def _record_prelaunch_import_failure(exc: BaseException) -> None:
     )
 
 
-def _entrypoint_module() -> Any:
+def _entrypoint_module(argv=None) -> Any:
     from web.bootstrap.entrypoint_loader import load_entrypoint
 
-    return load_entrypoint(__file__, _PYTHON_STARTED_AT)
+    return load_entrypoint(__file__, _PYTHON_STARTED_AT, argv=argv)
 
 
 def main(argv=None, deps=None) -> int:
     try:
-        entrypoint = _entrypoint_module()
+        entrypoint = _entrypoint_module(argv=argv)
     except Exception as exc:
         _record_prelaunch_import_failure(exc)
         return 14

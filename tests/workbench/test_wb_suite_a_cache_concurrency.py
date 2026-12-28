@@ -1,4 +1,4 @@
-"""WorkbenchReadCache 并发、快照失效、淘汰和停机清理契约。"""
+"""WorkbenchReadCache 96 MiB / 24 槽容量、并发读预算、源版本推进、淘汰重建与停机封口契约。"""
 
 from __future__ import annotations
 
@@ -13,8 +13,13 @@ import pytest
 from core.services.workbench.plan.queries import WorkbenchPlanQueryService
 from tests.workbench.wb_catalog_support import ledger_case as ledger_fixture  # noqa: F401
 from web.api_responses import encode_json_bytes
-from web.read_cache import CachedValue, WorkbenchReadCache, get_read_cache
-from web.routes.workbench.plan_reads import PLAN_READ_SLOTS
+from web.read_cache import (
+    DEFAULT_MAX_BYTES,
+    DEFAULT_MAX_SNAPSHOT_SLOTS,
+    CachedValue,
+    WorkbenchReadCache,
+    get_read_cache,
+)
 from web.routes.workbench.read_budget import ReadBudget
 from web.runtime_host import REQUEST_LIFECYCLE_EXTENSION, install_wall_clock
 
@@ -47,85 +52,150 @@ def _run_daemon_threads(tasks: Sequence[Callable[[], _ResT]], *, timeout: float 
     return results
 
 
-def test_singleflight_50_concurrent_requests_compute_once_and_encode_outside_slot():
+def test_cache_defaults_and_stateless_structure():
+    assert DEFAULT_MAX_BYTES == 96 * 1024 * 1024
+    assert DEFAULT_MAX_SNAPSHOT_SLOTS == 24
+
+
+def test_cache_computes_and_encodes_outside_slot_and_serves_hits():
     cache = WorkbenchReadCache()
     budget = ReadBudget(2)
-    barrier = threading.Barrier(50)
     compute_calls = 0
     encode_calls = 0
-    in_slot = False
-    in_tx = False
-    encoded_while_holding = []
+    lock = threading.Lock()
+    slot_entries = 0
+    active_slots = 0
+    max_active_slots = 0
+    in_slot_threads = set()
+    in_tx_threads = set()
+    load_states: List[Tuple[bool, bool]] = []
+    project_states: List[Tuple[bool, bool]] = []
+    encode_states: List[Tuple[bool, bool]] = []
 
     @contextmanager
     def open_snapshot():
-        nonlocal in_tx
-        in_tx = True
+        tid = threading.get_ident()
+        with lock:
+            in_tx_threads.add(tid)
         try:
             yield "ctx"
         finally:
-            in_tx = False
+            with lock:
+                in_tx_threads.discard(tid)
 
     orig_slot = budget.slot
 
     @contextmanager
     def tracked_slot():
-        nonlocal in_slot
+        nonlocal slot_entries, active_slots, max_active_slots
         with orig_slot():
-            in_slot = True
+            tid = threading.get_ident()
+            with lock:
+                in_slot_threads.add(tid)
+                slot_entries += 1
+                active_slots += 1
+                max_active_slots = max(max_active_slots, active_slots)
             try:
                 yield
             finally:
-                in_slot = False
+                with lock:
+                    active_slots -= 1
+                    in_slot_threads.discard(tid)
 
     budget.slot = tracked_slot  # type: ignore[method-assign]
 
-    def compute(_ctx: str, _pub: Callable[[Any], None]) -> dict:
+    def load(_ctx: str) -> dict:
         nonlocal compute_calls
-        compute_calls += 1
-        time.sleep(0.03)
+        tid = threading.get_ident()
+        with lock:
+            compute_calls += 1
+            load_states.append((tid in in_slot_threads, tid in in_tx_threads))
+        time.sleep(0.02)
         return {"value": 99}
+
+    def project(loaded: dict) -> dict:
+        tid = threading.get_ident()
+        with lock:
+            project_states.append((tid in in_slot_threads, tid in in_tx_threads))
+        return loaded
 
     def encode(raw: dict) -> CachedValue[bytes]:
         nonlocal encode_calls
-        encode_calls += 1
-        encoded_while_holding.append((in_slot, in_tx))
+        tid = threading.get_ident()
+        with lock:
+            encode_calls += 1
+            encode_states.append((tid in in_slot_threads, tid in in_tx_threads))
         return CachedValue.encoded_bytes(encode_json_bytes(raw))
 
-    def worker() -> bytes:
-        barrier.wait(timeout=10)
+    first = cache.get_or_compute(
+        ("k", 1),
+        slot_budget=budget,
+        open_snapshot=open_snapshot,
+        read_actual_key=lambda _ctx: ("k", 1),
+        load=load,
+        project=project,
+        encode=encode,
+    )
+    assert first == b'{"value":99}'
+    assert slot_entries == 1
+    assert active_slots == 0
+    assert compute_calls == 1
+    assert encode_calls == 1
+    assert load_states == [(True, True)]
+    assert project_states == [(True, False)]
+    assert encode_states == [(False, False)]
+
+    # 命中缓存后并发读取不再触发计算、编码或占槽（累计入槽保持 1）
+    hit_barrier = threading.Barrier(20)
+
+    def cached_worker() -> bytes:
+        hit_barrier.wait(timeout=10)
         return cache.get_or_compute(
             ("k", 1),
             slot_budget=budget,
             open_snapshot=open_snapshot,
             read_actual_key=lambda _ctx: ("k", 1),
-            load=compute,
-            project=_as_is,
+            load=load,
+            project=project,
             encode=encode,
         )
 
-    results = _run_daemon_threads([worker] * 50)
-    assert compute_calls == 1
-    assert encode_calls == 1
-    assert encoded_while_holding == [(False, False)]
-    assert all(item == b'{"value":99}' for item in results)
-
-    # 命中缓存后不再重复计算或编码
-    follow_up = cache.get_or_compute(
-        ("k", 1),
-        slot_budget=budget,
-        open_snapshot=open_snapshot,
-        read_actual_key=lambda _ctx: ("k", 1),
-        load=compute,
-        project=_as_is,
-        encode=encode,
-    )
-    assert follow_up == b'{"value":99}'
+    hit_results = _run_daemon_threads([cached_worker] * 20)
+    assert all(item == b'{"value":99}' for item in hit_results)
+    assert slot_entries == 1
+    assert active_slots == 0
     assert compute_calls == 1
     assert encode_calls == 1
 
+    # 8 异键并发冷读受 ReadBudget(2) 限流，累计入槽 1 -> 1 -> 9，三阶段状态严格 (True,True)/(True,False)/(False,False)
+    cold_barrier = threading.Barrier(8)
 
-def test_singleflight_failure_is_not_cached_and_recovers_on_next_request():
+    def cold_worker(idx: int) -> bytes:
+        cold_barrier.wait(timeout=10)
+        key = ("cold", idx)
+        return cache.get_or_compute(
+            key,
+            slot_budget=budget,
+            open_snapshot=open_snapshot,
+            read_actual_key=lambda _ctx: key,
+            load=load,
+            project=project,
+            encode=encode,
+        )
+
+    cold_results = _run_daemon_threads([lambda i=i: cold_worker(i) for i in range(8)])
+    assert all(item == b'{"value":99}' for item in cold_results)
+    assert slot_entries == 9
+    assert active_slots == 0
+    assert max_active_slots <= 2
+    assert compute_calls == 9
+    assert encode_calls == 9
+    assert load_states == [(True, True)] * 9
+    assert project_states == [(True, False)] * 9
+    assert encode_states == [(False, False)] * 9
+
+
+def test_failure_is_not_cached_and_recovers_on_next_request():
     cache = WorkbenchReadCache()
     budget = ReadBudget(2)
     attempts = 0
@@ -134,7 +204,7 @@ def test_singleflight_failure_is_not_cached_and_recovers_on_next_request():
     def open_snapshot():
         yield "ctx"
 
-    def flaky_load(_ctx: str, _pub: Callable[[Any], None]) -> dict:
+    def flaky_load(_ctx: str) -> dict:
         nonlocal attempts
         attempts += 1
         if attempts == 1:
@@ -152,6 +222,7 @@ def test_singleflight_failure_is_not_cached_and_recovers_on_next_request():
             encode=lambda raw: CachedValue.encoded_bytes(encode_json_bytes(raw)),
         )
 
+    assert cache.get_cached(("k", 2)) is None
     recovered = cache.get_or_compute(
         ("k", 2),
         slot_budget=budget,
@@ -163,6 +234,7 @@ def test_singleflight_failure_is_not_cached_and_recovers_on_next_request():
     )
     assert attempts == 2
     assert recovered == b'{"ok":true}'
+    assert cache.get_cached(("k", 2)) == b'{"ok":true}'
 
 
 @pytest.fixture
@@ -171,52 +243,57 @@ def db_path(ledger_case):
     return ledger_case.conn.execute("PRAGMA database_list").fetchone()["file"]
 
 
-@pytest.mark.parametrize("stale_first", [False, True], ids=["fresh-leader", "stale-leader"])
-def test_same_wave_checks_each_snapshot_after_plan_publish(app_client, ledger_case, monkeypatch, stale_first):
-    app = app_client.application
-    cache = get_read_cache(app)
-    path = f"/api/workbench/v1/plans/{ledger_case.plan_ref(1)}/workspace"
-    first = app_client.get(path, buffered=True).get_json()
+def test_plan_publish_advances_cache_and_rejects_stale_source_stamp(app_client, ledger_case):
+    v1_ref = ledger_case.plan_ref(1)
+    ws_path = f"/api/workbench/v1/plans/{v1_ref}/workspace"
+    export_path = f"/api/workbench/v1/plans/{v1_ref}/export"
+
+    first_resp = app_client.get(ws_path, buffered=True)
+    assert first_resp.status_code == 200, first_resp.get_json()
+    first = first_resp.get_json()
     assert first["data"]["plan"]["is_current_official"] is True
-    old_ticket = {"snapshot_ref": first["meta"]["snapshot_ref"]}
-    cache.clear()
+    assert set(first["meta"]) == {"as_of", "source_stamp"}
+    v1_as_of = first["meta"]["as_of"]
+    v1_stamp = first["meta"]["source_stamp"]
 
-    # 两次请求都探到第一版，并且跟随者已经加入同一波，再发布第二版。
-    ready = threading.Event()
-    joined = threading.Event()
-    slot = PLAN_READ_SLOTS.slot
+    ok_export = app_client.get(
+        export_path,
+        query_string={"format": "csv", "as_of": v1_as_of, "source_stamp": v1_stamp},
+        buffered=True,
+    )
+    assert ok_export.status_code == 200
+    assert ok_export.headers["X-Workbench-As-Of"] == v1_as_of
+    ok_export.close()
 
-    @contextmanager
-    def publish_before_snapshot():
-        if not ready.is_set():
-            (flight,) = cache._inflight.values()
-            wait = flight.event.wait
+    # 发布第 2 版正式计划：无需人工清缓存，新读自动按新源版本推进；旧 source_stamp 调导出被 409 拒收
+    ledger_case.plan(2, [ledger_case.op_id])
 
-            def follower_wait():
-                joined.set()
-                assert wait(5)
+    after_resp = app_client.get(ws_path, buffered=True)
+    assert after_resp.status_code == 200, after_resp.get_json()
+    after = after_resp.get_json()
+    assert after["data"]["plan"]["is_current_official"] is False
+    assert after["meta"]["source_stamp"] != v1_stamp
 
-            monkeypatch.setattr(flight.event, "wait", follower_wait)
-            ready.set()
-            assert joined.wait(5)
-            ledger_case.plan(2, [ledger_case.op_id])
-        with slot():
-            yield
+    stale_export = app_client.get(
+        export_path,
+        query_string={"format": "csv", "as_of": v1_as_of, "source_stamp": v1_stamp},
+        buffered=True,
+    )
+    assert stale_export.status_code == 409
+    assert stale_export.get_json()["error"]["code"] == "snapshot_stale"
 
-    monkeypatch.setattr(PLAN_READ_SLOTS, "slot", publish_before_snapshot)
-
-    def read(stale):
-        if stale != stale_first:
-            assert ready.wait(5)
-        return app.test_client().get(path, query_string=old_ticket if stale else {}, buffered=True)
-
-    fresh, stale = _run_daemon_threads([lambda: read(False), lambda: read(True)])
-    assert fresh.status_code == 200
-    assert fresh.get_json()["data"]["plan"]["is_current_official"] is False
-    # 新结果进了缓存，重放旧票也必须拒绝。
-    for rejected in (stale, app_client.get(path, query_string=old_ticket, buffered=True)):
-        assert rejected.status_code == 409
-        assert rejected.get_json()["error"]["code"] == "snapshot_stale"
+    fresh_export = app_client.get(
+        export_path,
+        query_string={
+            "format": "csv",
+            "as_of": after["meta"]["as_of"],
+            "source_stamp": after["meta"]["source_stamp"],
+        },
+        buffered=True,
+    )
+    assert fresh_export.status_code == 200
+    assert fresh_export.headers["X-Workbench-As-Of"] == after["meta"]["as_of"]
+    fresh_export.close()
 
 
 def test_dashboard_rebuilds_after_other_modules_evict_its_snapshots(app_client, monkeypatch):
@@ -241,7 +318,7 @@ def test_dashboard_rebuilds_after_other_modules_evict_its_snapshots(app_client, 
         assert app_client.get(f"/api/workbench/v1/{module}", buffered=True).status_code == 200
     assert all(cache.get_cached(key) is None for key in initial)
 
-    replay = app_client.get(path, query_string={"snapshot_ref": first["meta"]["snapshot_ref"]}, buffered=True)
+    replay = app_client.get(path, buffered=True)
     assert replay.status_code == 200
     assert replay.get_json()["data"] == first["data"]
     assert all(cache.get_cached(key) is not None for key in initial)

@@ -85,48 +85,50 @@ function Resolve-PythonExe([string]$repoRoot) {
     return $venvPython
 }
 
-function Initialize-OfflineChrome109([string]$chromeExe) {
-    if (Test-Path -LiteralPath $chromeExe -PathType Leaf) {
-        return
+function Initialize-OfflineChrome109([string]$stagingRoot) {
+    $manifestPath = "packaging\win7\offline-manifest.json"
+    Test-PathOrThrow $manifestPath "Missing offline manifest: $manifestPath"
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $entries = @($manifest.files | Where-Object { $_.name -eq "ungoogled-chromium" })
+    if ($entries.Count -ne 1) {
+        throw "Offline manifest must contain exactly one ungoogled-chromium entry."
+    }
+    $entry = $entries[0]
+    $relPath = ([string]$entry.path) -replace '/', '\'
+    $expectedSize = [int64]$entry.size
+    if (-not $relPath -or $expectedSize -le 0) {
+        throw "Invalid ungoogled-chromium entry in offline manifest."
     }
 
-    $zip = Get-ChildItem -Path "tools" -Filter "ungoogled-chromium_109*.zip" -File -ErrorAction SilentlyContinue |
-        Sort-Object LastWriteTime -Descending |
-        Select-Object -First 1
-
-    if (-not $zip) {
-        throw "Missing offline Chrome109. Provide $chromeExe or tools\\ungoogled-chromium_109*.zip"
-    }
-
-    $tmp = "tools\\_tmp_chrome109"
-    try {
-        Remove-PathWithRetry $tmp
-        New-Item -ItemType Directory -Path $tmp | Out-Null
-
-        Expand-Archive -LiteralPath $zip.FullName -DestinationPath $tmp -Force
-
-        $found = Get-ChildItem -LiteralPath $tmp -Recurse -Filter "chrome.exe" -File -ErrorAction SilentlyContinue |
-            Select-Object -First 1
-
-        if (-not $found) {
-            throw "chrome.exe not found inside zip: $($zip.FullName)"
-        }
-
-        $srcDir = $found.Directory.FullName
-        $dstDir = Split-Path $chromeExe -Parent
-        Remove-PathWithRetry $dstDir
-        Copy-Item -LiteralPath $srcDir -Destination $dstDir -Recurse -Force
-
-        if (-not (Test-Path -LiteralPath $chromeExe -PathType Leaf)) {
-            throw "Failed to prepare offline Chrome109 at: $chromeExe"
-        }
-    } finally {
-        try {
-            Remove-PathWithRetry $tmp
-        } catch {
-            [Console]::Error.WriteLine("[package_win7] WARN: Chrome staging directory cleanup failed: " + $_.Exception.Message)
+    $candidates = @(
+        (Join-Path "offline\win7" $relPath),
+        $relPath
+    )
+    $zipPath = $null
+    foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            $zipPath = $candidate
+            break
         }
     }
+    if (-not $zipPath) {
+        throw ("Missing locked offline Chrome 109 archive. Expected one of: " + ($candidates -join ", "))
+    }
+    $actualSize = (Get-Item -LiteralPath $zipPath).Length
+    if ($actualSize -ne $expectedSize) {
+        throw ("Offline Chrome 109 archive size mismatch for " + $zipPath + ": expected " + $expectedSize + ", got " + $actualSize)
+    }
+
+    Remove-PathWithRetry $stagingRoot
+    New-Item -ItemType Directory -Path $stagingRoot | Out-Null
+
+    Expand-Archive -LiteralPath $zipPath -DestinationPath $stagingRoot -Force
+
+    $found = @(Get-ChildItem -LiteralPath $stagingRoot -Recurse -Filter "chrome.exe" -File -ErrorAction SilentlyContinue)
+    if ($found.Count -ne 1) {
+        throw ("Expected exactly one chrome.exe inside zip " + $zipPath + ", found " + $found.Count)
+    }
+    return $found[0].Directory.FullName
 }
 
 function New-ChromeRuntimePayload([string]$sourceDir, [string]$payloadDir) {
@@ -180,15 +182,23 @@ function New-ChromeRuntimePayload([string]$sourceDir, [string]$payloadDir) {
 }
 
 function Invoke-PortablePackageBuild {
-    $chrome = "tools\Chrome.109.0.5414.120.x64\chrome.exe"
-    Initialize-OfflineChrome109 $chrome
-
-    Invoke-CmdBat "build_win7_onedir.bat"
+    $chromeStaging = Join-Path ([IO.Path]::GetTempPath()) ("aps-chrome109-stage-" + [Guid]::NewGuid().ToString("N"))
     $distDir = Join-Path "dist" $script:AppName
-    Test-PathOrThrow $distDir "dist output directory not found: $distDir"
-    $browserDir = Join-Path $distDir "tools\chrome109"
-    New-Item -ItemType Directory -Path (Split-Path $browserDir -Parent) -Force | Out-Null
-    New-ChromeRuntimePayload (Split-Path $chrome -Parent) $browserDir
+    try {
+        $chromeSourceDir = Initialize-OfflineChrome109 $chromeStaging
+
+        Invoke-CmdBat "build_win7_onedir.bat"
+        Test-PathOrThrow $distDir "dist output directory not found: $distDir"
+        $browserDir = Join-Path $distDir "tools\chrome109"
+        New-Item -ItemType Directory -Path (Split-Path $browserDir -Parent) -Force | Out-Null
+        New-ChromeRuntimePayload $chromeSourceDir $browserDir
+    } finally {
+        try {
+            Remove-PathWithRetry $chromeStaging
+        } catch {
+            [Console]::Error.WriteLine("[package_win7] WARN: Chrome staging directory cleanup failed: " + $_.Exception.Message)
+        }
+    }
     & $pythonExe scripts/portable_release.py prepare "$distDir"
     if ($LASTEXITCODE -ne 0) { throw "Portable payload preparation failed." }
 

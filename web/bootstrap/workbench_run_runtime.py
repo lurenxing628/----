@@ -1,7 +1,7 @@
-"""One explicitly owned host dispatcher; install before requests or maintenance.
+"""One explicitly owned resident single-slot host dispatcher; install before requests or maintenance.
 
 The caller retains the launcher locks until shutdown(wait=True) returns True.
-This module never creates/migrates a database and never uses Flask's g.db.
+Unfinished and failed runs live exclusively in memory; only completed/partial results write SQLite once.
 """
 
 import os
@@ -9,24 +9,23 @@ import sqlite3
 import sys
 import threading
 import time
+import uuid
+from collections import OrderedDict, deque
 from contextlib import closing, contextmanager
-from typing import Literal, Optional
+from dataclasses import dataclass
+from typing import Any, Deque, Dict, List, Literal, Optional, Tuple
+from typing import OrderedDict as OrderedDictType
 
 from core.infrastructure.database import get_connection, is_sqlite_lock
-from core.infrastructure.maintenance_lock import (
-    MaintenanceWindowError,
-    has_active_maintenance_mutex,
-    reserve_maintenance_mutex,
-)
+from core.infrastructure.maintenance_lock import MaintenanceWindowError, has_active_maintenance_mutex
 from core.infrastructure.operation_logging import OperationLogger
 from core.infrastructure.solve_host import SolveHost
-from core.models.enums import RUN_TERMINAL_STATES, RunState
+from core.models.enums import RunState
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.services.scheduler.schedule_lock import RUN_SCHEDULE_LOCK
 from core.services.system.system_maintenance_service import SystemMaintenanceService
-from core.services.workbench.run.worker_claim import RunClaimBusy
-from core.services.workbench.run.worker_recovery import recover_unfinished_runs
-from data.repositories.workbench_run_repo import WorkbenchRunRepository
+from core.services.workbench.run.jobs import PreparedSolveBundle
+from core.services.workbench.run.worker import WorkbenchRunWorker
+from core.shared.refs import new_ref
 from web.runtime_host import (
     RUN_DISPATCHER_EXTENSION,
     normalize_runtime_db_path,
@@ -39,15 +38,38 @@ from .workbench_run_runtime_lock import RunRuntimeLockProof, RunRuntimeOwnership
 from .workbench_run_wake import RunWake
 
 _INSTALL_LOCK = threading.RLock()  # App/DB registration only, never scheduling.
-_RUNTIMES = {}
+_RUNTIMES: Dict[str, "WorkbenchRunRuntime"] = {}
 _EXTENSION = "workbench_run_runtime"
 _ENABLED = "WORKBENCH_RUN_JOBS_ENABLED"
-_CLAIM_BUSY_MAX_RETRIES = 30
-_RECONCILE_LOCK_RETRIES = 6
+_TERMINAL_RING_CAPACITY = 16
+_CONSUMED_INPUT_CAPACITY = 256
+
+RuntimePhase = Literal["idle", "preparing", "solving", "persisting", "maintaining"]
 
 
-class _MaintenanceDeferred(Exception):
-    """Internal signal: active maintenance window barred a new claim without counting as a failure."""
+@dataclass(frozen=True)
+class SlotReservation:
+    run_ref: str
+    accept_receipt_ref: str
+    replayed: bool
+
+
+@dataclass
+class _ActiveSlot:
+    run_ref: str
+    request_key: str
+    accept_receipt_ref: str
+    input_ref: str
+    bundle: Optional[PreparedSolveBundle] = None
+    public_head: Optional[Dict[str, Any]] = None
+
+
+@dataclass(frozen=True)
+class _TerminalEntry:
+    run_ref: str
+    request_key: str
+    accept_receipt_ref: str
+    public_head: Dict[str, Any]
 
 
 class WorkbenchRunRuntime(RunWake):
@@ -58,11 +80,11 @@ class WorkbenchRunRuntime(RunWake):
             lambda path: lookup_workbench_request_lifecycle(path),
         )
         self.proof = None
-        self.recovery = None
-        # Shutdown against one claim transaction; taken after RUN_SCHEDULE_LOCK and before _condition.
-        self._claim_lock = threading.Lock()
+        self._phase: RuntimePhase = "idle"
+        self._slot: Optional[_ActiveSlot] = None
+        self._terminal_ring: Deque[_TerminalEntry] = deque(maxlen=_TERMINAL_RING_CAPACITY)
+        self._consumed_inputs: OrderedDictType[str, None] = OrderedDict()
         self._claim_stopped = False
-        self._settlement_failed = False
         self._thread = None
         # 本运行时唯一的求解进程宿主：worker 经它跑每次排产的 aps-solver，停机先关它打断交付前的在途求解。
         self.solve_host = SolveHost()
@@ -70,16 +92,19 @@ class WorkbenchRunRuntime(RunWake):
         self._publish(False, self._reason)
 
     @property
-    def claim_stopped(self):
+    def claim_stopped(self) -> bool:
         with self._condition:
             return self._claim_stopped
 
     @property
-    def status(self):
+    def status(self) -> Dict[str, Any]:
         with self._condition:
-            return {"ready": self._ready, "reason": self._reason, "closed": self._closed, "recovery": self.recovery}
+            return {"ready": self._ready, "reason": self._reason, "closed": self._closed, "phase": self._phase}
 
-    def _publish(self, enabled, reason):
+    def _has_pending_work(self) -> bool:
+        return self._phase == "solving" and self._slot is not None and self._slot.bundle is not None
+
+    def _publish(self, enabled: bool, reason: str) -> None:
         self._ready, self._reason = enabled, reason
         self.app.config[_ENABLED] = enabled
         gate = self._lookup_gate(self.db_path) if enabled else None
@@ -92,29 +117,19 @@ class WorkbenchRunRuntime(RunWake):
         elif self.app.extensions.get(RUN_DISPATCHER_EXTENSION) is self:
             self.app.extensions.pop(RUN_DISPATCHER_EXTENSION)
 
-    def _disable(self, reason):
+    def _disable(self, reason: str) -> None:
         with self._condition:
-            self._wake_pending = False
             self._publish(False, reason)
+            self._condition.notify_all()
         self.app.logger.error("Workbench run runtime disabled: db=%s reason=%s", self.db_path, reason)
 
-    def _verify(self):
+    def _verify(self) -> None:
         if normalize_runtime_db_path(self.app.config["DATABASE_PATH"]) != self.db_path:
             raise RunRuntimeOwnershipError("runtime_database_config_changed")
         if self.proof is None:
             raise RunRuntimeOwnershipError("runtime_lock_not_supplied")
 
-    def _recover(self, run_ref=None):
-        """Returns only after every unfinished run in scope was settled terminal; anything else raises."""
-        self._verify()
-        with closing(get_connection(self.db_path)) as conn:
-            result = recover_unfinished_runs(conn, clock=wall_clock(self.app), run_ref=run_ref)
-        self.recovery = result
-        self._verify()
-        if result["scheduling_busy"]:
-            raise RunRuntimeOwnershipError("recovery_scheduling_busy")
-
-    def _start(self, runtime_lock):
+    def _start(self, runtime_lock) -> None:
         if (
             self.app.debug
             and not getattr(sys, "frozen", False)
@@ -124,178 +139,205 @@ class WorkbenchRunRuntime(RunWake):
             return
         try:
             self.proof = RunRuntimeLockProof(self.db_path, runtime_lock)
-            self._recover()
+            self._verify()
             with self._condition:
-                self._wake_pending = True
                 self._publish(True, "ready")
             self._thread = threading.Thread(target=self._serve, name="workbench-run-worker", daemon=True)
             self._thread.start()
-            self.app.logger.info(
-                "Workbench run recovery complete; dispatcher enabled: db=%s recovery=%s", self.db_path, self.recovery
-            )
+            self.app.logger.info("Workbench run runtime started: db=%s", self.db_path)
         except Exception as exc:
             if self._thread is not None and self._thread.ident is None:
                 self._thread = None
             self._disable(str(exc))
             self.app.logger.exception("Workbench run runtime installation failed: db=%s", self.db_path)
 
-    def _next_queued_run(self) -> Optional[str]:
-        with closing(get_connection(self.db_path)) as conn:
-            return WorkbenchRunRepository(conn).next_queued()
-
-    def _schedule_lock_free(self):
-        """Probe scheduler lock without holding a DB connection; returns False once stopping."""
-        lock = RUN_SCHEDULE_LOCK
-        while not self._stop.is_set():
-            if lock.acquire(timeout=0.1):
-                lock.release()
-                break
-        return not self._stop.is_set()
-
-    @contextmanager
-    def _admit_claim(self):
-        """Held across the worker's claim transaction: atomic with shutdown, restore admission, and maintenance."""
-        with self._claim_lock:
-            with reserve_maintenance_mutex(self.db_path) as reserved:
-                if not reserved:
-                    raise _MaintenanceDeferred()
-                if self._stop.is_set() or self._claim_closed:
-                    yield False
-                    return
-                owner = restore_host(self.app)
-                if owner is not None and owner.static_status()["state"] != "ready":
-                    yield False
-                    return
-                yield True
-
-    def _claimable(self, conn, run_ref):
-        """Decide retry from a fresh read: queued may retry, terminal is done, else halt for reconciliation."""
-        from core.services.workbench.run.jobs import read_run_head
-
-        row = read_run_head(conn, run_ref)
-        if row["state"] == RunState.QUEUED.value:
-            return True
-        if row["state"] not in RUN_TERMINAL_STATES:
-            self._disable("awaiting_reconciliation: " + run_ref)
-            self._stop.set()
-        return False
-
-    def _attempt_run(self, conn, run_ref, retry: bool) -> Literal["done", "read_busy", "claim_busy"]:
-        """Execute one run attempt on ``conn``. Only pre-compute locks are retryable."""
-        from core.services.workbench.run.worker import WorkbenchRunWorker
-
-        if retry:
-            try:
-                if not self._claimable(conn, run_ref):
-                    return "done"
-            except sqlite3.OperationalError as exc:
-                if not is_sqlite_lock(exc):
-                    raise
-                return "read_busy"
-        worker = WorkbenchRunWorker(conn, clock=wall_clock(self.app), solve_host=self.solve_host)
-        try:
-            existing = worker.execute(run_ref, admit_claim=self._admit_claim())
-        except RunClaimBusy:
-            return "claim_busy"
-        if existing is not None:
-            if existing["state"] not in RUN_TERMINAL_STATES:
-                self._disable("awaiting_reconciliation: " + run_ref)
-                self._stop.set()
-            elif existing["state"] == RunState.FAILED.value and "error" in existing:
-                self.app.logger.info(
-                    "Workbench run failed with deterministic business rejection: run_ref=%s code=%s",
-                    run_ref,
-                    existing["error"]["code"],
+    def admit_prepare(self, request_key: str, input_ref: str) -> SlotReservation:
+        """Pure-memory slot & idempotency admission before Phase 1 short reads."""
+        with self._condition:
+            while self._slot is not None and self._slot.request_key == request_key and self._phase == "preparing":
+                self._condition.wait()
+            if self._slot is not None and self._slot.request_key == request_key:
+                return SlotReservation(self._slot.run_ref, self._slot.accept_receipt_ref, replayed=True)
+            for entry in reversed(self._terminal_ring):
+                if entry.request_key == request_key:
+                    return SlotReservation(entry.run_ref, entry.accept_receipt_ref, replayed=True)
+            if (
+                not self._ready
+                or self._admission_closed
+                or self._phase == "maintaining"
+                or has_active_maintenance_mutex(self.db_path)
+            ):
+                raise WorkbenchCommandRejected(
+                    "service_unavailable",
+                    "系统暂时不能用，可能正在维护，这次操作没有执行。请稍后重试。",
+                    503,
                 )
-        return "done"
-
-    def _execute(self, run_ref) -> bool:
-        """Returns False when deferred by an active maintenance window or busy claim so the caller yields to condition wait."""
-        failures = 0
-        while self._schedule_lock_free():
-            self._verify()
-            if has_active_maintenance_mutex(self.db_path):
-                return self._defer_wake()
-            with closing(get_connection(self.db_path)) as conn:
-                try:
-                    outcome = self._attempt_run(conn, run_ref, failures > 0)
-                except _MaintenanceDeferred:
-                    return self._defer_wake()
-                except WorkbenchCommandRejected as exc:
-                    if exc.code != "scheduling_busy":
-                        raise
-                    continue
-                if outcome == "done":
-                    return True
-                failures += 1
-                if failures >= _CLAIM_BUSY_MAX_RETRIES:
-                    if outcome == "claim_busy":
-                        self.app.logger.warning(
-                            "Workbench run claim stayed busy after %s retries; deferring queued run_ref=%s",
-                            failures,
-                            run_ref,
-                        )
-                    return self._defer_wake()
-                backoff = min(0.5, 0.1 * failures)
-                if outcome == "read_busy":
-                    self._stop.wait(backoff)
-                    continue
-            # Only an unstarted busy claim gets here, its connection closed before waiting; compute and result
-            # uncertainty still takes _run_one's reconciliation path.
-            self.app.logger.warning(
-                "Workbench run claim busy; a fresh read decides the retry: run_ref=%s attempt=%s",
-                run_ref,
-                failures + 1,
+            if self._slot is not None:
+                raise WorkbenchCommandRejected(
+                    "scheduling_busy",
+                    "已经有一次排产在跑，请等当前排产结束后再开始下一次。",
+                    409,
+                    conflicts=[{"code": "scheduling_busy", "active_run_ref": self._slot.run_ref}],
+                )
+            if input_ref in self._consumed_inputs:
+                raise WorkbenchCommandRejected(
+                    "input_already_used", "这份检查结果已经开始过排产，请重新检查后再开始下一次。"
+                )
+            run_ref = new_ref()
+            accept_receipt_ref = uuid.uuid4().hex
+            self._slot = _ActiveSlot(
+                run_ref=run_ref,
+                request_key=request_key,
+                accept_receipt_ref=accept_receipt_ref,
+                input_ref=input_ref,
             )
-            self._stop.wait(backoff)
-        return True
+            self._phase = "preparing"
+            return SlotReservation(run_ref, accept_receipt_ref, replayed=False)
 
-    def _reconcile_failed_run(self, run_ref) -> None:
-        from core.services.workbench.run.jobs import read_run_head
+    def publish_prepared(self, run_ref: str, bundle: PreparedSolveBundle) -> None:
+        """Atomically promote the reserved slot from ``preparing`` to ``solving`` and wake the worker."""
+        with self._condition:
+            if self._slot is None or self._slot.run_ref != run_ref or self._phase != "preparing":
+                raise RuntimeError("Run slot reservation is no longer active")
+            if self._closed or self._admission_closed or self._stop.is_set():
+                raise WorkbenchCommandRejected(
+                    "service_unavailable",
+                    "系统正在关闭或维护，这次排产没有开始。请稍后重试。",
+                    503,
+                )
+            self._slot.bundle = bundle
+            self._slot.public_head = dict(bundle.public_head)
+            if bundle.input_ref in self._consumed_inputs:
+                self._consumed_inputs.move_to_end(bundle.input_ref)
+            else:
+                if len(self._consumed_inputs) >= _CONSUMED_INPUT_CAPACITY:
+                    self._consumed_inputs.popitem(last=False)
+                self._consumed_inputs[bundle.input_ref] = None
+            self._phase = "solving"
+            self._condition.notify_all()
 
-        attempt = 0
-        while True:
-            try:
-                self._verify()
-                with closing(get_connection(self.db_path)) as conn:
-                    state = read_run_head(conn, run_ref)
-                if state["state"] in RUN_TERMINAL_STATES:
-                    return
-                self._recover(run_ref)
+    def abort_prepare(self, run_ref: str) -> None:
+        """Symmetrically release the ``preparing`` slot if Phase 1 fails before publishing."""
+        with self._condition:
+            if self._slot is not None and self._slot.run_ref == run_ref and self._phase == "preparing":
+                self._slot = None
+                self._phase = "idle"
+                self._condition.notify_all()
+
+    def is_input_consumed(self, input_ref: str) -> bool:
+        with self._condition:
+            return input_ref in self._consumed_inputs
+
+    def _active_head_copy_locked(self) -> Optional[Dict[str, Any]]:
+        if self._slot is None or self._slot.public_head is None:
+            return None
+        head = dict(self._slot.public_head)
+        if head["state"] == RunState.RUNNING.value:
+            progress = self.solve_host.progress_for(self._slot.run_ref)
+            if progress is not None:
+                head["progress"] = progress
+        return head
+
+    def get_memory_run_status(self, run_ref: str) -> Optional[Dict[str, Any]]:
+        """Zero-DB status lookup from the active slot or 16-entry terminal ring."""
+        with self._condition:
+            if self._slot is not None and self._slot.run_ref == run_ref and self._slot.public_head is not None:
+                return self._active_head_copy_locked()
+            for entry in reversed(self._terminal_ring):
+                if entry.run_ref == run_ref:
+                    return dict(entry.public_head)
+            return None
+
+    def session_runs(self) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Return ``(active_run, recent_failures)`` for the RunHistory top banner without touching SQLite."""
+        with self._condition:
+            active = self._active_head_copy_locked()
+            failures = [
+                dict(entry.public_head)
+                for entry in reversed(self._terminal_ring)
+                if entry.public_head["state"] in (RunState.FAILED.value, RunState.INTERRUPTED.value)
+            ]
+            return active, failures
+
+    def _execute_active_slot(self) -> None:
+        with self._condition:
+            slot = self._slot
+            if slot is None or slot.bundle is None or self._phase != "solving":
                 return
-            except (sqlite3.OperationalError, RunRuntimeOwnershipError) as exc:
-                retryable = (
-                    is_sqlite_lock(exc)
-                    if isinstance(exc, sqlite3.OperationalError)
-                    else str(exc) == "recovery_scheduling_busy"
-                )
-                if not retryable or attempt >= _RECONCILE_LOCK_RETRIES:
-                    raise
-                attempt += 1
-                time.sleep(min(0.5, 0.1 * attempt))
+            bundle = slot.bundle
+            run_ref = slot.run_ref
+            request_key = slot.request_key
+            accept_receipt_ref = slot.accept_receipt_ref
 
-    def _run_one(self, run_ref) -> bool:
+        def _on_started(started_at: str) -> None:
+            with self._condition:
+                if self._slot is not None and self._slot.run_ref == run_ref and self._slot.public_head is not None:
+                    self._slot.public_head = {
+                        **self._slot.public_head,
+                        "state": RunState.RUNNING.value,
+                        "started_at": started_at,
+                    }
+
+        def _on_persisting() -> None:
+            with self._condition:
+                if self._slot is not None and self._slot.run_ref == run_ref:
+                    self._phase = "persisting"
+
         try:
-            return self._execute(run_ref)
-        except Exception:
-            self.app.logger.exception(
-                "Workbench run worker failed; reconcile original run_ref=%s db=%s", run_ref, self.db_path
+            self._verify()
+        except RunRuntimeOwnershipError as exc:
+            self.app.logger.exception("Workbench run runtime ownership check failed: run_ref=%s", run_ref)
+            self._disable(str(exc))
+            now_text = wall_clock(self.app)().isoformat(timespec="microseconds")
+            error = {
+                "code": "candidate_computation_failed",
+                "message": "本次候选计算失败。请联系维护人员，再重新做排产检查。",
+            }
+            fallback_head = {
+                **bundle.public_head,
+                "state": RunState.FAILED.value,
+                "candidates": [],
+                "result_persisted": False,
+                "finished_at": now_text,
+                "receipt_ref": None,
+                "error": error,
+            }
+            with self._condition:
+                self._terminal_ring.append(_TerminalEntry(run_ref, request_key, accept_receipt_ref, fallback_head))
+                self._slot = None
+                self._phase = "idle"
+                self._condition.notify_all()
+            self.app.logger.warning(
+                "排产未产出结果：状态=%s 编号=%s 原因码=%s 说明=%s 批次数=%d 用时=%.1fs",
+                RunState.FAILED.value,
+                run_ref,
+                error["code"],
+                error["message"],
+                len(bundle.public_head["scope_summary"]["batches"]),
+                0.0,
             )
-            try:
-                # New connection, never retry compute after an uncertain COMMIT.
-                # Do not reconcile other legitimately queued runs after a failure
-                # that the worker has already durably recorded.
-                self._reconcile_failed_run(run_ref)
-                return True
-            except Exception as exc:
-                with self._condition:
-                    self._settlement_failed = True
-                self._disable(str(exc))
-                self.app.logger.exception(
-                    "Workbench run reconciliation failed: run_ref=%s db=%s", run_ref, self.db_path
-                )
-                self._stop.set()
-                return False
+            return
+
+        worker = WorkbenchRunWorker(self.db_path, clock=wall_clock(self.app), solve_host=self.solve_host)
+        outcome = worker.execute_bundle(bundle, on_started=_on_started, on_persisting=_on_persisting)
+
+        with self._condition:
+            self._terminal_ring.append(_TerminalEntry(run_ref, request_key, accept_receipt_ref, outcome.public_head))
+            self._slot = None
+            self._phase = "idle"
+            self._condition.notify_all()
+
+        if not outcome.result_persisted:
+            err = outcome.error or {"code": "candidate_computation_failed", "message": "排产未产出可用候选。"}
+            self.app.logger.warning(
+                "排产未产出结果：状态=%s 编号=%s 原因码=%s 说明=%s 批次数=%d 用时=%.1fs",
+                outcome.state,
+                outcome.run_ref,
+                err["code"],
+                err["message"],
+                outcome.batch_count,
+                outcome.elapsed_s,
+            )
 
     @contextmanager
     def _idle_maintenance_window(self, owner, gate):
@@ -303,19 +345,21 @@ class WorkbenchRunRuntime(RunWake):
             current_gate = gate.status
             if current_gate["active"] or current_gate["state"] != "accepting":
                 raise WorkbenchCommandRejected("maintenance_deferred", "有活跃操作正在处理，自动维护延后执行。", 503)
-            if self._next_queued_run() is not None:
-                raise WorkbenchCommandRejected("maintenance_deferred", "排产队列非空，自动维护延后执行。", 503)
+            with self._condition:
+                if self._slot is not None:
+                    raise WorkbenchCommandRejected("maintenance_deferred", "有活跃排产任务，自动维护延后执行。", 503)
             yield
 
-    def _run_idle_maintenance(self):
-        gate = self._claim_idle_maintenance_gate()
-        if gate is None:
-            return
+    def _run_idle_maintenance(self) -> None:
+        with self._condition:
+            if self._closed or self._phase != "idle" or self._slot is not None:
+                return
+            gate, _ = self._poll_idle_maintenance(consume=True)
+            if gate is None:
+                return
+            self._phase = "maintaining"
         try:
             if has_active_maintenance_mutex(self.db_path):
-                self.request_maintenance_check()
-                return
-            if self._next_queued_run() is not None:
                 self.request_maintenance_check()
                 return
             self._verify()
@@ -347,36 +391,13 @@ class WorkbenchRunRuntime(RunWake):
                 self.app.logger.exception("Automatic maintenance failed")
         except Exception:
             self.app.logger.exception("Automatic maintenance failed")
+        finally:
+            with self._condition:
+                if self._phase == "maintaining":
+                    self._phase = "idle"
+                self._condition.notify_all()
 
-    def _drain_queued_runs(self) -> None:
-        queue_lock_retries = 0
-        while not self._stop.is_set() and not self._claim_closed:
-            if has_active_maintenance_mutex(self.db_path):
-                self._defer_wake()
-                return
-            try:
-                run_ref = self._next_queued_run()
-            except (sqlite3.Error, OSError) as exc:
-                if isinstance(exc, sqlite3.OperationalError) and is_sqlite_lock(exc):
-                    queue_lock_retries += 1
-                    backoff = min(0.5, 0.1 * queue_lock_retries)
-                    self.app.logger.warning(
-                        "Workbench run queue lookup busy; retrying after %.1fs: db=%s attempt=%s",
-                        backoff,
-                        self.db_path,
-                        queue_lock_retries,
-                    )
-                    self._stop.wait(backoff)
-                    continue
-                self._disable("queue_read_failed: " + str(exc))
-                self._stop.set()
-                self.app.logger.exception("Workbench run queue lookup failed: db=%s", self.db_path)
-                return
-            queue_lock_retries = 0
-            if run_ref is None or not self._run_one(run_ref):
-                return
-
-    def _serve(self):
+    def _serve(self) -> None:
         try:
             with self._listen() as current_gate:
                 while not self._stop.is_set():
@@ -384,22 +405,21 @@ class WorkbenchRunRuntime(RunWake):
                     if action == "stop":
                         break
                     if action == "run":
-                        self._drain_queued_runs()
+                        self._execute_active_slot()
                     elif action == "maintenance" and not self._stop.is_set():
                         self._run_idle_maintenance()
         finally:
             with self._condition:
-                self._wake_pending = False
                 self._publish(False, self._reason if not self._ready else "runtime_worker_stopped")
                 self._condition.notify_all()
 
-    def _unregister(self):
+    def _unregister(self) -> None:
         with _INSTALL_LOCK:
             if _RUNTIMES.get(self.db_path) is self:
                 _RUNTIMES.pop(self.db_path)
 
     def join(self, timeout=None) -> bool:
-        """Wait for a stopping worker thread; returns False if an already-claimed run failed settlement."""
+        """Wait for a stopping worker thread."""
         if timeout is not None and timeout < 0:
             return False
         thread = self._thread
@@ -409,33 +429,27 @@ class WorkbenchRunRuntime(RunWake):
             thread.join(timeout)
         if thread is not None and thread.is_alive():
             return False
-        with self._condition:
-            settled = not self._settlement_failed
-        if settled:
-            self._unregister()
-        return settled
+        self._unregister()
+        return True
 
-    def shutdown(self, wait=True, timeout=None):
-        """Close admission and solve_host, wait for any in-flight claim, and optionally join the worker thread."""
+    def shutdown(self, wait=True, timeout=None) -> bool:
+        """Close admission and solve_host, wait for any in-flight Phase 1 prepare, and optionally join the worker."""
+        end = None if timeout is None else time.monotonic() + timeout
+        if timeout is not None and timeout < 0:
+            return False
         with self._condition:
             self._closed = True
-            self._claim_closed = True
-            self._wake_pending = False
+            self._admission_closed = True
             self._publish(False, "runtime_shutdown")
             self._stop.set()
             self._condition.notify_all()
         self.solve_host.close()
-        if timeout is None:
-            self._claim_lock.acquire()
-            end = None
-        elif timeout < 0:
-            return False
-        else:
-            end = time.monotonic() + timeout
-            if not self._claim_lock.acquire(timeout=max(0.0, end - time.monotonic())):
-                return False
-        self._claim_lock.release()
         with self._condition:
+            while self._phase == "preparing":
+                remaining = None if end is None else end - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    return False
+                self._condition.wait(timeout=remaining)
             self._claim_stopped = True
         return self.join(timeout=(None if end is None else max(0.0, end - time.monotonic())) if wait else 0.0)
 

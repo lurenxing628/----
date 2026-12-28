@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import logging
 import os
-import shutil
 import sqlite3
 import struct
-import subprocess
 import sys
 import threading
 import urllib.request
@@ -17,6 +16,7 @@ from contextlib import closing
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import List
 
 import pytest
@@ -29,22 +29,21 @@ import web.bootstrap.launcher_contracts as contracts_mod
 import web.bootstrap.launcher_runtime_lock as lock_mod
 from core.infrastructure import database as database_mod
 from core.infrastructure import sqlite_udf
-from core.infrastructure.backup import admit_backup
+from core.infrastructure.backup import BackupManager, admit_backup
 from core.infrastructure.database import get_connection
 from core.infrastructure.kernel_session import PORTABLE_SOLVER_REL_PATH, solver_binary_path
 from core.infrastructure.migration_state import CURRENT_SCHEMA_VERSION
 from core.infrastructure.sqlite_integrity import BackupIntegrityError
-from scripts import portable_delivery, portable_release, ready_portable_delivery
+from scripts import portable_delivery, portable_release
 from scripts.check_win7_build import REPO_ROOT, sqlite_runtime_errors
 from scripts.prepare_win7_offline import SQLITE_PTH_LINE, load_manifest, stage_sqlite
-from tests._support.excel_templates import point_env_at_shared
 from tests._support.sqlite_connection import ensure_schema, open_readonly_immutable
 from tests._support.workbench_web_contract import boot_payload
 from web.bootstrap import launcher_cleanup_result as cleanup_mod
 from web.bootstrap.entrypoint import EntryPointDeps
 from web.bootstrap.factory import create_app_core
 from web.bootstrap.launcher_health import probe_runtime_health_result
-from web.bootstrap.launcher_lock_result import read_runtime_lock_result
+from web.bootstrap.launcher_lock_result import read_runtime_lock_result_from_state_dir
 from web.bootstrap.launcher_paths import db_scope_lock_path, resolve_runtime_db_path, runtime_lock_path
 from web.bootstrap.launcher_processes import current_process_executable
 from web.bootstrap.launcher_stop import _request_runtime_shutdown
@@ -313,7 +312,7 @@ def _acquire(runtime_dir: Path, log_dir: Path, db: Path) -> dict:
 
 
 def _make_lock_deps(tmp_path: Path, events: List[str], *, prelaunch_log_dir: Path) -> EntryPointDeps:
-    def _create_host(_base_dir: str) -> Flask:
+    def _create_host(_base_dir: str, *, sample_mode: bool = False) -> Flask:
         events.append("create_app")
         app = Flask("db-scope-lock-test")
         app.config["LOG_DIR"] = str(prelaunch_log_dir)
@@ -321,6 +320,7 @@ def _make_lock_deps(tmp_path: Path, events: List[str], *, prelaunch_log_dir: Pat
 
     class _StubServer:
         server_address = ("127.0.0.1", 6322)
+        host_stop_transport = SimpleNamespace(restart_requested=False)
 
         def shutdown(self) -> None:
             pass
@@ -337,7 +337,6 @@ def _make_lock_deps(tmp_path: Path, events: List[str], *, prelaunch_log_dir: Pat
         release_runtime_lock=lock_mod.release_runtime_lock,
         delete_runtime_contract_files=cleanup_mod.delete_runtime_contract_files_result,
         write_runtime_contract_file=lambda *a, **k: {"path": "", "payload": {}},
-        default_chrome_profile_dir=lambda _rd: str(tmp_path / "chrome-profile"),
         pick_bind_host=lambda raw_host, logger=None: "127.0.0.1",
         stop_runtime_from_dir=lambda _rd, stop_aps_chrome=False: 0,
         serve_runtime_app=lambda *, server: events.append("serve"),
@@ -346,7 +345,7 @@ def _make_lock_deps(tmp_path: Path, events: List[str], *, prelaunch_log_dir: Pat
         install_run_runtime=install_workbench_run_runtime,
         resolve_startup_debug_flag=lambda: False,
         resolve_runtime_db_path=resolve_runtime_db_path,
-        prepare_runtime_server=lambda _app, _host, _port: _StubServer(),
+        prepare_runtime_server=lambda _app, _host, _port, *, restart_supported=False: _StubServer(),
     )
 
 
@@ -401,7 +400,7 @@ def test_same_db_exclusive_lock_blocks_second_instance_and_invalid_pid_fails_clo
     for bad_pid in ("4294967296", "１２３４", "0"):
         raw = f"pid={bad_pid}\nowner={_OWNER}\nexe_path={sys.executable}\nstarted_at=2026-01-01T00:00:00Z\ndb_path={db}\n".encode()
         shell_lock.write_bytes(raw)
-        parsed = read_runtime_lock_result(str(bad_logs))
+        parsed = read_runtime_lock_result_from_state_dir(str(bad_logs))
         assert parsed.status == "invalid" and parsed.reason == "invalid_pid"
         with pytest.raises(lock_mod.RuntimeLockError):
             _acquire(tmp_path / "bad-inst", bad_logs, db)
@@ -428,7 +427,6 @@ def test_app_main_rejects_incompatible_schema_version_and_releases_locks(
     monkeypatch.setenv("APS_DB_PATH", str(db_path))
     monkeypatch.setenv("APS_LOG_DIR", str(log_dir))
     monkeypatch.setenv("APS_BACKUP_DIR", str(runtime_dir / "backups"))
-    point_env_at_shared(monkeypatch)
 
     assert entrypoint_mod.app_main(anchor_file=str(anchor), argv=[]) == 14
     assert keyword in (log_dir / "aps_launch_error.txt").read_text(encoding="utf-8")
@@ -456,51 +454,114 @@ def _fixture_portable_payload(tmp_path: Path) -> Path:
     return payload
 
 
-def test_portable_delivery_native_crc_rejects_same_length_stale_volume_and_allows_empty_files(tmp_path: Path) -> None:
-    extractor = shutil.which("7zz") or shutil.which("7za") or shutil.which("7z")
-    if not extractor:
-        pytest.skip("7-Zip extractor not installed on host")
+def _fixture_sevenzip_dir(tmp_path: Path) -> Path:
+    sevenzip = tmp_path / "7zip"
+    (sevenzip / "x64").mkdir(parents=True)
+    (sevenzip / "x64" / "7za.exe").write_bytes(b"MZ" + b"\x00" * 126)
+    (sevenzip / "License.txt").write_bytes(b"LGPL 7-Zip fixture license\n")
+    (sevenzip / "readme.txt").write_bytes(b"7-Zip fixture readme\n")
+    return sevenzip
+
+
+def test_portable_delivery_streaming_split_exact_framing_and_admission(tmp_path: Path) -> None:
     payload = _fixture_portable_payload(tmp_path)
     (payload / "empty-placeholder.txt").write_bytes(b"")
-    vol_dir = tmp_path / "volumes"
-    vol_dir.mkdir()
-    archive_base = vol_dir / "APS_Portable.7z"
-    subprocess.run(
-        [extractor, "a", "-v1000000b", str(archive_base), str(payload)],
-        check=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-    )
-    volumes = sorted(vol_dir.glob("APS_Portable.7z.*"))
-    expected_bytes = sum(v.stat().st_size for v in volumes)
-    admitted_files, admitted_dirs = portable_release.admit_portable_payload_tree(payload)
-
-    # 合法分卷（含 0 字节文件空 CRC）通过原生 CRC + 7z t 校验。
-    portable_delivery._verify_volumes_match_payload(
-        extractor, volumes, expected_bytes, payload, admitted_files, admitted_dirs
-    )
-
-    # 等长旧分卷（main.js 均为 8 字节，但内容不同）必须被原生 CRC 拦截。
-    main_js = payload / "static/workbench/app/main.js"
-    assert main_js.read_bytes() == b"var v=1;"
-    main_js.write_bytes(b"var v=2;")
-    with pytest.raises(ValueError, match="CRC mismatch"):
-        portable_delivery._verify_volumes_match_payload(
-            extractor, volumes, expected_bytes, payload, admitted_files, admitted_dirs
-        )
-
-
-def test_ready_delivery_packages_consistent_wal_snapshot_and_enforces_admission(tmp_path: Path) -> None:
-    payload = _fixture_portable_payload(tmp_path)
     for idx in range(3):
-        (payload / f"lib-{idx}.bin").write_bytes(os.urandom(2048))
+        (payload / f"blob-{idx}.bin").write_bytes(os.urandom(8192))
+    archive_zip = tmp_path / "APS_Portable_Win7_x64.zip"
+    portable_release.write_portable_archive(payload, archive_zip)
+    archive_bytes = archive_zip.read_bytes()
+    sevenzip_dir = _fixture_sevenzip_dir(tmp_path)
+
+    # 1) 验证非 ZIP64 ZIP_STORED 帧长公式 0 字节误差。
+    framing_entries = [
+        ("README.txt", b"hello\r\n"),
+        ("tools/7za.exe", b"MZ" + b"x" * 64),
+        ("payload/APS_Portable.zip.001", b"chunk-bytes"),
+    ]
+    framing_zip = tmp_path / "framing-check.zip"
+    with zipfile.ZipFile(str(framing_zip), "x", compression=zipfile.ZIP_STORED, allowZip64=False) as zf:
+        for arcname, raw in framing_entries:
+            zf.writestr(arcname, raw)
+    expected_framing = portable_delivery.zip_stored_framing_bytes([name for name, _ in framing_entries])
+    assert framing_zip.stat().st_size == sum(len(raw) for _, raw in framing_entries) + expected_framing
+
+    # 2) 小上限流式切出 >= 2 卷：每卷严格小于上限、testzip() 通过、首卷含引导件与 .001、
+    # 按 parts.csv 拼接的全部 payload/APS_Portable.zip.00k 与原单源 archive_zip 逐字节完全一致。
+    max_bytes = 60_000
+    out_dir = tmp_path / "streaming-delivery"
+    checks = portable_delivery.write_portable_delivery(archive_zip, sevenzip_dir, out_dir, maximum_bytes=max_bytes)
+    assert len(checks) >= 2
+    part_paths = [out_dir / item["Path"] for item in checks]
+    for part_path in part_paths:
+        assert part_path.is_file()
+        assert part_path.stat().st_size < max_bytes
+        with zipfile.ZipFile(str(part_path)) as zf:
+            assert zf.testzip() is None
+
+    with zipfile.ZipFile(str(part_paths[0])) as first_zip:
+        first_names = set(first_zip.namelist())
+        assert {
+            "Install.cmd",
+            "Install.ps1",
+            "Start.cmd",
+            "Start.ps1",
+            "SampleOn.cmd",
+            "SampleOff.cmd",
+            "files.csv",
+            "parts.csv",
+            "support.csv",
+            "README.txt",
+            "tools/7za.exe",
+            "payload/APS_Portable.zip.001",
+        }.issubset(first_names)
+        parts_rows = list(csv.DictReader(first_zip.read("parts.csv").decode("utf-8-sig").splitlines()))
+    assert len(parts_rows) == len(part_paths) >= 2
+
+    reassembled = bytearray()
+    for index, row in enumerate(parts_rows):
+        rel = row["Path"]
+        expected_part_bytes = int(row["Bytes"])
+        zip_path = part_paths[0] if index == 0 else out_dir / row["Zip"]
+        with zipfile.ZipFile(str(zip_path)) as zf:
+            chunk = zf.read(rel)
+        assert len(chunk) == expected_part_bytes
+        reassembled.extend(chunk)
+    assert bytes(reassembled) == archive_bytes
+
+    # 3) 准入拦截：非法 Win32 包名 CON.v1、含 user-data 脏目录载荷与脏归档均拒绝且不留输出目录。
+    bad_name_out = tmp_path / "bad-name"
+    with pytest.raises(ValueError, match="single ASCII Win32 filename prefix"):
+        portable_delivery.write_portable_delivery(archive_zip, sevenzip_dir, bad_name_out, name="CON.v1")
+    assert not bad_name_out.exists()
+
+    (payload / "user-data").mkdir()
+    try:
+        with pytest.raises(ValueError, match="runtime/user data"):
+            portable_release.write_portable_archive(payload, tmp_path / "dirty-payload.zip")
+    finally:
+        (payload / "user-data").rmdir()
+    assert not (tmp_path / "dirty-payload.zip").exists()
+
+    dirty_archive = tmp_path / "dirty-archive.zip"
+    with zipfile.ZipFile(str(archive_zip)) as src_zf, zipfile.ZipFile(
+        str(dirty_archive), "w", compression=zipfile.ZIP_DEFLATED
+    ) as dst_zf:
+        for info in src_zf.infolist():
+            dst_zf.writestr(info, src_zf.read(info.filename))
+        dst_zf.writestr("APS_Portable/user-data/db/aps.db", b"dirty")
+    bad_userdata_out = tmp_path / "bad-userdata"
+    with pytest.raises(ValueError, match="runtime/user data"):
+        portable_delivery.write_portable_delivery(dirty_archive, sevenzip_dir, bad_userdata_out)
+    assert not bad_userdata_out.exists()
+
+
+def test_backup_manager_captures_consistent_wal_snapshot_and_admit_backup_rejects_empty(tmp_path: Path) -> None:
     db = tmp_path / "business" / "aps.db"
     db.parent.mkdir()
     ensure_schema(str(db), logging.getLogger(__name__))
-    readme = tmp_path / "readme.txt"
-    readme.write_bytes("排产系统离线版\n解压全部 ZIP 到同一目录。\n".encode())
 
-    # 1) 活跃 WAL 连接中存在已提交但仅落盘在 aps.db-wal 的记录：打包后必须是无 WAL 的一致性快照且保留该记录。
+    # 活跃 WAL 连接写入未 checkpoint 记录：BackupManager.backup 产出必须是无 WAL 头的完整快照且可读出该记录。
     writer = get_connection(str(db))
     try:
         writer.execute("PRAGMA journal_mode=WAL")
@@ -508,54 +569,23 @@ def test_ready_delivery_packages_consistent_wal_snapshot_and_enforces_admission(
         writer.commit()
         assert db.read_bytes()[18:20] == b"\x02\x02"
         assert (db.parent / "aps.db-wal").stat().st_size > 0
-        db_zip_size = ready_portable_delivery.write_archive(
-            tmp_path / "db-only.zip", [(db, "APS/user-data/db/aps.db")], 80_000_000
-        )
-        max_bytes = db_zip_size + 2048
-        out_dir = tmp_path / "wal-delivery"
-        parts = ready_portable_delivery.write_ready_portable_delivery(
-            payload, db, readme, out_dir, maximum_bytes=max_bytes
-        )
+        manager = BackupManager(str(db), str(tmp_path / "backups"), logger=logging.getLogger(__name__))
+        backup_path = Path(manager.backup("manual"))
     finally:
         writer.close()
 
-    assert len(parts) > 1
-    restored = tmp_path / "restored"
-    for part in parts:
-        assert part.stat().st_size < max_bytes
-        with zipfile.ZipFile(str(part)) as archive:
-            assert archive.testzip() is None
-            infos = archive.infolist()
-            assert infos and all(item.filename.isascii() and item.filename.startswith("APS/") for item in infos)
-            archive.extractall(str(restored))
-
-    restored_db = restored / "APS/user-data/db/aps.db"
-    assert restored_db.read_bytes()[18:20] == b"\x01\x01"
-    restored_launcher = restored / "APS/Start.cmd"
-    assert restored_launcher.is_file()
-    assert restored_launcher.read_bytes() == (payload / portable_release.LAUNCHER).read_bytes()
-    with closing(admit_backup(str(restored_db)).connection) as conn:
+    assert backup_path.is_file()
+    assert backup_path.read_bytes()[18:20] == b"\x01\x01"
+    with closing(admit_backup(str(backup_path)).connection) as conn:
         assert conn.execute("SELECT version FROM SchemaVersion").fetchall() == [(CURRENT_SCHEMA_VERSION,)]
         assert conn.execute(
             "SELECT config_value FROM SystemConfig WHERE config_key = 'wal_snapshot_marker'"
         ).fetchone() == ("in_wal",)
 
-    # 2) 准入拦截：运行态目录、过期 schema.sql、过期/空库、非法 Win32 包名、超字节上限均拒绝且不留输出目录。
-    (payload / "user-data").mkdir()
-    with pytest.raises(ValueError, match="runtime/user data"):
-        ready_portable_delivery.write_ready_portable_delivery(payload, db, readme, tmp_path / "bad-userdata")
-    (payload / "user-data").rmdir()
-    assert not (tmp_path / "bad-userdata").exists()
-
-    with pytest.raises(ValueError, match="single ASCII Win32 filename prefix"):
-        ready_portable_delivery.write_ready_portable_delivery(payload, db, readme, tmp_path / "bad-name", name="CON.v1")
-    assert not (tmp_path / "bad-name").exists()
-
     empty_db = tmp_path / "empty.db"
     empty_db.write_bytes(b"")
     with pytest.raises(BackupIntegrityError, match="SchemaVersion=0"):
-        ready_portable_delivery.write_ready_portable_delivery(payload, empty_db, readme, tmp_path / "bad-db")
-    assert not (tmp_path / "bad-db").exists()
+        admit_backup(str(empty_db))
 
 
 # ---------------------------------------------------------------------------

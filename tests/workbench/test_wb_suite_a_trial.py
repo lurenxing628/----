@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import logging
 import shutil
-from contextlib import nullcontext
-from datetime import date, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -31,13 +30,14 @@ from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests._support.sqlite_connection import ensure_schema
 from tests.workbench.wb_catalog_support import publish_official_plan
 from tests.workbench.wb_run_support import CANDIDATE_ADOPT_INTENT as INTENT
-from tests.workbench.wb_run_support import JobCase
+from tests.workbench.wb_run_support import RUN_NOW, JobCase
 from tests.workbench.wb_run_support import candidate_adopt_service as candidate_adoption_service
 from tests.workbench.wb_trial_support import (
     official,
     read_draft,
     read_scenario,
     trial_adoption_service,
+    trial_draft_expected,
     trial_service,
     written_scenario,
 )
@@ -47,7 +47,6 @@ from tests.workbench.wb_trial_support import trial_changed as changed
 from tests.workbench.wb_trial_support import trial_connect as connect
 from tests.workbench.wb_trial_support import trial_create as create
 from tests.workbench.wb_trial_support import trial_snapshot as snapshot
-from web.routes.workbench.write_context import issue_write_context
 from web.runtime_host import install_wall_clock
 
 SCHEMA_PATH = Path(__file__).resolve().parents[2] / "schema.sql"
@@ -104,7 +103,7 @@ def _adopt_official_v1(case):
     adopter = candidate_adoption_service(case.conn)
     preview = adopter.preview(cand_ref)
     assert preview["validation"]["can_adopt"] is True, preview
-    adopter.adopt(cand_ref, preview["write_context"]["write_token"], "suite-trial-official-v1", INTENT)
+    adopter.adopt(cand_ref, "suite-trial-official-v1", INTENT)
     return {"base": {"plan_ref": case.plan_ref(1)}}
 
 
@@ -148,37 +147,31 @@ def test_trial_draft_change_reopen_save_and_discard_lifecycle(case, kind):
             trial_service(other_conn),
             trial_service(other_conn).save(
                 draft["draft_ref"],
-                {"name": "Saved " + kind},
-                restored["write_context"]["write_token"],
+                {"name": "Saved " + kind, **trial_draft_expected(restored)},
                 "suite-trial-save-" + kind,
             ),
         )
         assert saved["scenario_ref"] != draft["draft_ref"]
-        assert saved["tasks"][0]["task_ref"] != task["task_ref"]
+        assert saved["tasks"][0]["task_ref"] == task["task_ref"]
         assert len(saved["change_history"]) == 1
         saved_entry = saved["change_history"][0]
         assert (saved_entry["before"]["machine_code"], saved_entry["before"]["operator_code"]) == ("M1", "O1")
         assert (saved_entry["after"]["machine_code"], saved_entry["after"]["operator_code"]) == ("M2", "O2")
 
         after_save = read_draft(other_conn, draft["draft_ref"])
-        assert after_save["status"] == "editing" and after_save["write_context"]["write_token"] is not None
+        assert after_save["status"] == "editing" and after_save["capabilities"].get("trial.discard") is True
         if kind == "candidate":
-            cat_data, _ = WorkbenchTrialCatalogService(other_conn, context_factory=issue_write_context).catalog(
+            cat_data = WorkbenchTrialCatalogService(other_conn).catalog(
                 TrialCatalogScope(
                     "drafts", status="editing", base_kind=None, base_ref=None, page=1, size=20, draft_ref=None
                 ),
-                bind_snapshot=lambda _s, st: st,
             )
             cat_item = next(row for row in cat_data["items"] if row["draft_ref"] == draft["draft_ref"])
-            assert cat_item["discard_write_context"]["capabilities"] == {"trial.discard": True}
-            discard_token = cat_item["discard_write_context"]["write_token"]
-        else:
-            discard_token = after_save["write_context"]["write_token"]
+            assert cat_item["capabilities"] == {"trial.discard": True}
 
         discard_out = trial_service(other_conn).discard(
             draft["draft_ref"],
-            {"confirm": True},
-            discard_token,
+            {"expected_draft_revision": after_save["revision"]},
             "suite-trial-discard-" + kind,
         )
         assert discard_out["data"] == {
@@ -187,28 +180,23 @@ def test_trial_draft_change_reopen_save_and_discard_lifecycle(case, kind):
             "revision": after_save["revision"] + 1,
             "history_retained": True,
         }
-        # 同 request_key 幂等重放仍返回相同标量回执
-        replay_discard = trial_service(other_conn).discard(
-            draft["draft_ref"],
-            {"confirm": True},
-            discard_token,
-            "suite-trial-discard-" + kind,
-        )
-        assert replay_discard["replayed"] is True and replay_discard["data"] == discard_out["data"]
-        assert read_draft(other_conn, draft["draft_ref"])["write_context"]["write_token"] is None
+        assert read_draft(other_conn, draft["draft_ref"])["capabilities"] == {
+            "trial.change": False,
+            "trial.save": False,
+            "trial.discard": False,
+        }
 
         with pytest.raises(WorkbenchCommandRejected):
             trial_service(other_conn).discard(
                 draft["draft_ref"],
-                {"confirm": True},
-                discard_token,
+                {"expected_draft_revision": after_save["revision"]},
                 "suite-discard-stale-" + kind,
             )
     finally:
         other_conn.close()
 
 
-def test_save_and_adopt_atomic_commit_replay_and_blocker_rejection(case):
+def test_save_and_adopt_atomic_commit_and_blocker_rejection(case):
     draft = create(case, official(case), key="suite-sa-create-0001")
     moved = changed(case, draft, start="2026-09-09T13:00:00", machine="M2", operator="O2", key="suite-sa-change-0001")
     client = adoption_api(case)
@@ -218,25 +206,25 @@ def test_save_and_adopt_atomic_commit_replay_and_blocker_rejection(case):
     preview_resp = client.post(path + "/save-and-adopt-preview", json={"expected_revision": moved["revision"]})
     assert preview_resp.status_code == 200, preview_resp.get_json()
     preview_data = preview_resp.get_json()["data"]
+    assert preview_data["draft_revision"] == moved["revision"]
     assert preview_data["validation"]["can_adopt"] is True
-    assert preview_data["write_context"]["capabilities"] == {"trial.save_and_adopt": True}
+    assert preview_data["capabilities"] == {"trial.save_and_adopt": True}
     assert snapshot(case.conn) == before
 
+    # A11：过期 expected_revision 仍返回 409 stale_write。
+    stale_preview = client.post(path + "/save-and-adopt-preview", json={"expected_revision": moved["revision"] - 1})
+    assert stale_preview.status_code == 409
+    assert stale_preview.get_json()["error"]["code"] == "stale_write"
+
     key = "suite-sa-commit-0001"
-    body = {"write_token": preview_data["write_context"]["write_token"], "request_key": key, "input": SAVE_ADOPT_INPUT}
+    body = {"request_key": key, "input": {"preview_ref": preview_data["preview_ref"], **SAVE_ADOPT_INPUT}}
     commit_resp = client.post(path + "/save-and-adopt", json=body)
     assert commit_resp.status_code == 200, commit_resp.get_json()
     committed = commit_resp.get_json()
-    assert committed["result"] == "committed" and committed["replayed"] is False
+    assert committed["result"] == "committed" and committed.get("receipt_ref")
     scenario_ref = committed["data"]["scenario_ref"]
     assert committed["data"]["official_plan"]["version"] == 2
     assert committed["data"]["official_plan"]["source_scenario_ref"] == scenario_ref
-
-    # 同 request_key 幂等重放
-    replay = client.post(path + "/save-and-adopt", json=body)
-    assert replay.status_code == 200
-    assert replay.get_json()["replayed"] is True
-    assert replay.get_json()["data"]["scenario_ref"] == scenario_ref
 
     # 正式排程、方案、历史条目与单条采用读取一致
     sched = case.conn.execute(
@@ -265,22 +253,40 @@ def test_save_and_adopt_atomic_commit_replay_and_blocker_rejection(case):
     assert missing_resp.status_code == 404
     assert missing_resp.get_json()["error"]["code"] == "entity_not_found"
 
-    # 基于最新 V2 建新草稿拿合法写票，再停用 O2 触发 409 阻断，不得新增方案或版本
+    # A11：V2 发布后，旧 V1 草稿的预检红灯（trial_baseline_changed，无 baseline）须返回后端核实的 draft_revision。
+    baseline_red_resp = client.post(path + "/save-and-adopt-preview", json={"expected_revision": moved["revision"]})
+    assert baseline_red_resp.status_code == 200, baseline_red_resp.get_json()
+    baseline_red = baseline_red_resp.get_json()["data"]
+    assert baseline_red["validation"]["can_adopt"] is False
+    assert baseline_red["draft_revision"] == moved["revision"]
+    assert "baseline" not in baseline_red
+    assert any(item["code"] == "trial_baseline_changed" for item in baseline_red["validation"]["issues"])
+
+    # 基于最新 V2 建新草稿拿合法预检句柄，再停用 O2 触发 409 阻断，不得新增方案或版本
     draft_v2 = create(case, {"base": {"plan_ref": case.plan_ref(2)}}, key="suite-sa-v2-create-01")
     path_v2 = DRAFT_BASE + draft_v2["draft_ref"]
     next_preview = client.post(
         path_v2 + "/save-and-adopt-preview", json={"expected_revision": draft_v2["revision"]}
     ).get_json()["data"]
-    assert next_preview["validation"]["can_adopt"] is True and next_preview["write_context"]["write_token"]
+    assert next_preview["draft_revision"] == draft_v2["revision"]
+    assert next_preview["validation"]["can_adopt"] is True and next_preview["preview_ref"]
     case.conn.execute("UPDATE Operators SET status='inactive' WHERE operator_id='O2'")
     case.conn.commit()
+    # A11：约束阻断红灯预检返回 draft_revision。
+    constraint_red_resp = client.post(
+        path_v2 + "/save-and-adopt-preview", json={"expected_revision": draft_v2["revision"]}
+    )
+    assert constraint_red_resp.status_code == 200, constraint_red_resp.get_json()
+    constraint_red = constraint_red_resp.get_json()["data"]
+    assert constraint_red["validation"]["can_adopt"] is False
+    assert constraint_red["draft_revision"] == draft_v2["revision"]
+    assert any(item["code"] == "operator_missing" for item in constraint_red["validation"]["issues"])
     before_blocked = snapshot(case.conn)
     blocked = client.post(
         path_v2 + "/save-and-adopt",
         json={
-            "write_token": next_preview["write_context"]["write_token"],
             "request_key": "suite-sa-blocked-0001",
-            "input": SAVE_ADOPT_INPUT,
+            "input": {"preview_ref": next_preview["preview_ref"], **SAVE_ADOPT_INPUT},
         },
     )
     assert blocked.status_code == 409
@@ -288,6 +294,21 @@ def test_save_and_adopt_atomic_commit_replay_and_blocker_rejection(case):
     assert blocked_err["code"] == "scenario_constraint_unproven"
     assert "operator_missing" in {item["code"] for item in blocked_err["conflicts"]}
     assert snapshot(case.conn) == before_blocked
+
+    # A11：已放弃草稿（draft_closed）红灯预检返回当前 draft_revision。
+    discarded = trial_service(case.conn).discard(
+        draft_v2["draft_ref"],
+        {"expected_draft_revision": draft_v2["revision"]},
+        "suite-sa-v2-discard-01",
+    )["data"]
+    closed_red_resp = client.post(
+        path_v2 + "/save-and-adopt-preview", json={"expected_revision": discarded["revision"]}
+    )
+    assert closed_red_resp.status_code == 200, closed_red_resp.get_json()
+    closed_red = closed_red_resp.get_json()["data"]
+    assert closed_red["validation"]["can_adopt"] is False
+    assert closed_red["draft_revision"] == discarded["revision"]
+    assert [item["code"] for item in closed_red["validation"]["issues"]] == ["draft_closed"]
 
 
 def test_trial_validation_editable_conflict_resource_overlap_and_cascade(case):
@@ -345,8 +366,8 @@ def test_trial_validation_editable_conflict_resource_overlap_and_cascade(case):
             "machine_ref": t_b1_1["machine_ref"],
             "operator_ref": t_b1_1["operator_ref"],
             "cascade_downstream": True,
+            **trial_draft_expected(draft2),
         },
-        draft2["write_context"]["write_token"],
         "suite-cascade-move-01",
     )
     assert outcome["ok"] is True
@@ -382,8 +403,8 @@ def test_trial_validation_editable_conflict_resource_overlap_and_cascade(case):
             "machine_ref": case.ref("machine", "M1"),
             "operator_ref": case.ref("operator", "O1"),
             "cascade_downstream": False,
+            **trial_draft_expected(after_cascade),
         },
-        after_cascade["write_context"]["write_token"],
         "suite-overlap-move-01",
     )
     assert overlapped["ok"] is True
@@ -399,11 +420,13 @@ def test_trial_multi_scenario_and_stage_material_deferral(case):
     case.conn.commit()
     with TransactionManager(case.conn).transaction():
         b1_ref = case.ref("batch", "B1")
+        steel_ref = case.ref("material", "STEEL")
         scope = BatchFactScope(
-            BatchFacts(case.conn, material_day=date.today().isoformat()),
+            BatchFacts(case.conn, material_day=RUN_NOW.date().isoformat()),
             command=True,
-            mode="single_instance",
+            mode="single_materials",
             target_ref=b1_ref,
+            extra_refs=(steel_ref,),
         )
         WorkbenchBatchMaterialService(case.conn).apply_normalized(
             scope,
@@ -414,7 +437,7 @@ def test_trial_multi_scenario_and_stage_material_deferral(case):
                     "rows": [
                         {
                             "row_key": None,
-                            "material_ref": case.ref("material", "STEEL"),
+                            "material_ref": steel_ref,
                             "required_quantity": 3,
                             "available_quantity": 0,
                             "operation_ref": _op_ref(case.conn, op2),
@@ -425,12 +448,10 @@ def test_trial_multi_scenario_and_stage_material_deferral(case):
             ),
         )
 
-    accepted = case.accept(key="suite-partial-run-0001", settings=case.settings("B1", material_strategy="stage"))
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
-        accepted["run_ref"], admit_claim=nullcontext(True)
-    )
-    assert run["state"] == "partial"
-    cand_ref = run["candidates"][0]["candidate_ref"]
+    bundle = case.prepare_bundle(key="suite-partial-run-0001", settings=case.settings("B1", material_strategy="stage"))
+    run = WorkbenchRunWorker(str(case.path), clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute_bundle(bundle)
+    assert run.state == "partial"
+    cand_ref = run.public_head["candidates"][0]["candidate_ref"]
 
     draft = create(case, {"base": {"candidate_ref": cand_ref}}, key="suite-partial-trial-01")
     assert len(draft["tasks"]) == 1
@@ -441,7 +462,9 @@ def test_trial_multi_scenario_and_stage_material_deferral(case):
     s1 = written_scenario(
         trial_service(case.conn),
         trial_service(case.conn).save(
-            draft["draft_ref"], {"name": "Scenario A"}, draft["write_context"]["write_token"], "suite-trial-ms-0001"
+            draft["draft_ref"],
+            {"name": "Scenario A", **trial_draft_expected(draft)},
+            "suite-trial-ms-0001",
         ),
     )
     moved = changed(
@@ -455,7 +478,9 @@ def test_trial_multi_scenario_and_stage_material_deferral(case):
     s2 = written_scenario(
         trial_service(case.conn),
         trial_service(case.conn).save(
-            moved["draft_ref"], {"name": "Scenario B"}, moved["write_context"]["write_token"], "suite-trial-ms-0002"
+            moved["draft_ref"],
+            {"name": "Scenario B", **trial_draft_expected(moved)},
+            "suite-trial-ms-0002",
         ),
     )
     assert s1["scenario_ref"] != s2["scenario_ref"]
@@ -465,7 +490,7 @@ def test_trial_multi_scenario_and_stage_material_deferral(case):
     checked = adopter.preview(s2["scenario_ref"])
     assert checked["validation"]["can_adopt"] is True, checked
     adopted = adopter.adopt(
-        s2["scenario_ref"], checked["write_context"]["write_token"], "suite-trial-ms-adopt1", INTENT
+        s2["scenario_ref"], "suite-trial-ms-adopt1", {"preview_ref": checked["preview_ref"], **INTENT}
     )
     assert adopted["result"] == "committed"
 
@@ -548,8 +573,8 @@ def test_trial_respects_paused_execution_segment_constraint(case):
             "machine_ref": task["machine_ref"],
             "operator_ref": task["operator_ref"],
             "cascade_downstream": False,
+            **trial_draft_expected(draft),
         },
-        draft["write_context"]["write_token"],
         "suite-trial-pause-move1",
     )
     assert moved["ok"] is True
@@ -588,8 +613,7 @@ def test_trial_respects_paused_execution_segment_constraint(case):
         trial,
         trial.save(
             draft["draft_ref"],
-            {"name": "暂停余段保存方案"},
-            draft["write_context"]["write_token"],
+            {"name": "暂停余段保存方案", **trial_draft_expected(draft)},
             "suite-trial-pause-save1",
         ),
     )
@@ -665,8 +689,7 @@ def test_trial_paused_zero_remaining_blocks_all_entries_and_stays_wip_unproven(c
         trial,
         trial.save(
             reopened["draft_ref"],
-            {"name": "暂停零余量方案"},
-            reopened["write_context"]["write_token"],
+            {"name": "暂停零余量方案", **trial_draft_expected(reopened)},
             "suite-trial-pause-zero-save1",
         ),
     )
@@ -755,8 +778,7 @@ def test_trial_change_history_preserves_deleted_intermediate_resource_codes(case
         trial_service(case.conn),
         trial_service(case.conn).save(
             reopened["draft_ref"],
-            {"name": "Saved after intermediate resource delete"},
-            reopened["write_context"]["write_token"],
+            {"name": "Saved after intermediate resource delete", **trial_draft_expected(reopened)},
             "suite-hist-del-save",
         ),
     )
@@ -795,7 +817,7 @@ def test_trial_change_history_preserves_deleted_intermediate_resource_codes(case
 def test_trial_closeout_closure_reports_added_op_wip_blocker_and_catalog_scalar_discard(case):
     # 1. 建稿后同批新增第 2 道并发布 v2，仅第 2 道开工且预计完工已过，重读旧稿必须产出执行锚诊断
     draft = create(case, official(case), key="suite-c2-create-01")
-    detail_token = draft["write_context"]["write_token"]
+    old_basis = trial_draft_expected(draft)
     op2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     publish_official_plan(
         case.conn,
@@ -834,38 +856,32 @@ def test_trial_closeout_closure_reports_added_op_wip_blocker_and_catalog_scalar_
     assert reopened["validation"]["constraints_status"] == "blocked"
     assert any(i["code"] == "wip_eta_expired" and i.get("batch_id") == "B1" for i in reopened["validation"]["issues"])
 
-    # 2. 目录仅对编辑中草稿签发专用于放弃的三键写票，且不可用于保存
-    cat_svc = WorkbenchTrialCatalogService(case.conn, context_factory=issue_write_context)
-    cat_data, _ = cat_svc.catalog(
+    # 2. 目录仅对编辑中草稿标出 trial.discard 能力
+    cat_svc = WorkbenchTrialCatalogService(case.conn)
+    cat_data = cat_svc.catalog(
         TrialCatalogScope("drafts", status="editing", base_kind=None, base_ref=None, page=1, size=20, draft_ref=None),
-        bind_snapshot=lambda _s, st: st,
     )
     item = next(row for row in cat_data["items"] if row["draft_ref"] == draft["draft_ref"])
     assert item["revision"] == draft["revision"]
-    discard_token = item["discard_write_context"]["write_token"]
-    assert item["discard_write_context"]["capabilities"] == {"trial.discard": True}
+    assert item["capabilities"] == {"trial.discard": True}
 
-    with pytest.raises(WorkbenchCommandRejected):
-        trial_service(case.conn).save(draft["draft_ref"], {"name": "不应成功"}, discard_token, "suite-d-save-reject-01")
-
-    # 3. 换版前旧详情票跨版保存被 409 stale_write 拒绝，但同一张旧详情票的三键头核对允许直接放弃
+    # 3. 换版前旧 expected_plan_version 跨版保存被 409 stale_write 拒绝，但仅核 expected_draft_revision 允许直接放弃
     with pytest.raises(WorkbenchCommandRejected) as stale:
-        trial_service(case.conn).save(draft["draft_ref"], {"name": "跨版旧票"}, detail_token, "suite-d-save-stale-01")
+        trial_service(case.conn).save(draft["draft_ref"], {"name": "跨版旧基线", **old_basis}, "suite-d-save-stale-01")
     assert stale.value.status == 409 and stale.value.code == "stale_write"
 
     discarded = trial_service(case.conn).discard(
-        draft["draft_ref"], {"confirm": True}, detail_token, "suite-d-detail-discard-01"
+        draft["draft_ref"], {"expected_draft_revision": draft["revision"]}, "suite-d-detail-discard-01"
     )
-    assert discarded["result"] == "committed" and discarded["replayed"] is False
+    assert discarded["result"] == "committed" and discarded.get("receipt_ref")
     assert discarded["data"] == {
         "draft_ref": draft["draft_ref"],
         "status": "discarded",
         "revision": draft["revision"] + 1,
         "history_retained": True,
     }
-    cat_after, _ = cat_svc.catalog(
+    cat_after = cat_svc.catalog(
         TrialCatalogScope("drafts", status="all", base_kind=None, base_ref=None, page=1, size=20, draft_ref=None),
-        bind_snapshot=lambda _s, st: st,
     )
     after_item = next(row for row in cat_after["items"] if row["draft_ref"] == draft["draft_ref"])
-    assert after_item["status"] == "discarded" and "discard_write_context" not in after_item
+    assert after_item["status"] == "discarded" and after_item["capabilities"] == {"trial.discard": False}

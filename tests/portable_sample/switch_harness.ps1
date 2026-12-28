@@ -5,26 +5,29 @@ $script:Events=@()
 $script:StopFails=$false
 $script:Injection='complete'
 $script:StartCode=0
+$sampleData=Join-Path (Join-Path $Root 'sample-context') 'user-data'
 
 if($Scenario -ne 'real-launcher-scope'){
  # Stub scenarios override Invoke-ApsLauncher, so load the JSON helpers from aps-launcher.ps1 first.
- . (Join-Path (Get-ApsApplicationPath $Root $false) 'aps-launcher.ps1')
+ . (Join-Path (Join-Path $Root 'APS_Portable') 'aps-launcher.ps1')
 
- function Stop-ApsApplication([string]$Directory){
-  $script:Events+=('stop|'+$Directory)
+ function Stop-ApsApplication([string]$Directory,[string]$DataRoot){
+  $script:Events+=('stop|'+$Directory+'|'+$DataRoot)
   if($script:StopFails){throw 'Controlled runtime stop failure.'}
  }
 
- function Invoke-ApsLauncher([string]$Directory,$Clock,$StartedUtc){
-  $script:Events+=('start|'+$Directory)
+ function Invoke-ApsLauncher([string]$Directory,$Clock,$StartedUtc,[string]$DataRoot='',[bool]$Sample=$false){
+  $script:Events+=('start|'+$Directory+'|'+$DataRoot+'|'+$Sample)
   return $script:StartCode
  }
 
  function Invoke-ApsProgram([string]$Directory,[string]$Arguments){
   $script:Events+=('inject|'+$Directory+'|'+$Arguments)
-  [void][IO.Directory]::CreateDirectory((Join-Path $Directory 'user-data'))
+  $targetData=$sampleData
+  if($Arguments -match '--data-root\s+"([^"]+)"'){$targetData=$Matches[1]}
+  [void][IO.Directory]::CreateDirectory($targetData)
   if($script:Injection -eq 'absent'){return 0}
-  [IO.File]::WriteAllText((Join-Path $Directory 'user-data\sample-acceptance.json'),
+  [IO.File]::WriteAllText((Join-Path $targetData 'sample-acceptance.json'),
    ('{"state":"'+$script:Injection+'","committed":true}'),[Text.Encoding]::UTF8)
   if($script:Injection -eq 'failed'){return 7}
   return 0
@@ -46,10 +49,18 @@ switch($Scenario){
  'disable-when-off' {$codes+=Invoke-ApsSelection $Root 'SampleOff' $true}
  'pending-on' {
   [IO.File]::WriteAllText((Join-Path $Root 'sample-enabled.txt'),'enabled')
-  $sample=Copy-ApsSampleProgram $Root
-  [void][IO.Directory]::CreateDirectory((Join-Path $sample 'user-data'))
-  [IO.File]::WriteAllText((Join-Path $sample 'user-data\sample-acceptance.json'),'{"state":"pending"}')
-  [IO.File]::Delete((Join-Path $sample 'assets\local.txt'))
+  [void][IO.Directory]::CreateDirectory($sampleData)
+  [IO.File]::WriteAllText((Join-Path $sampleData 'sample-acceptance.json'),'{"state":"pending"}')
+  $codes+=Invoke-ApsSelection $Root 'SampleOn' $true
+ }
+ 'failed-on-from-formal' {
+  [void][IO.Directory]::CreateDirectory($sampleData)
+  [IO.File]::WriteAllText((Join-Path $sampleData 'sample-acceptance.json'),'{"state":"failed","committed":true}')
+  $codes+=Invoke-ApsSelection $Root 'SampleOn' $true
+ }
+ 'pending-on-from-formal' {
+  [void][IO.Directory]::CreateDirectory($sampleData)
+  [IO.File]::WriteAllText((Join-Path $sampleData 'sample-acceptance.json'),'{"state":"pending"}')
   $codes+=Invoke-ApsSelection $Root 'SampleOn' $true
  }
  'stop-failed-on' {
@@ -75,9 +86,8 @@ switch($Scenario){
  }
  'invalid-result' {
   [IO.File]::WriteAllText((Join-Path $Root 'sample-enabled.txt'),'enabled')
-  $sample=Copy-ApsSampleProgram $Root
-  [void][IO.Directory]::CreateDirectory((Join-Path $sample 'user-data'))
-  [IO.File]::WriteAllText((Join-Path $sample 'user-data\sample-acceptance.json'),'{"committed":true}')
+  [void][IO.Directory]::CreateDirectory($sampleData)
+  [IO.File]::WriteAllText((Join-Path $sampleData 'sample-acceptance.json'),'{"committed":true}')
   $codes+=Invoke-ApsSelection $Root 'Start' $true
  }
  'start-failed' {
@@ -86,10 +96,9 @@ switch($Scenario){
  }
  'real-launcher-scope' {
   $codes+=Invoke-ApsSelection $Root 'Start'
-  $sample=Copy-ApsSampleProgram $Root
   [IO.File]::WriteAllText((Join-Path $Root 'sample-enabled.txt'),'enabled')
-  [void][IO.Directory]::CreateDirectory((Join-Path $sample 'user-data'))
-  [IO.File]::WriteAllText((Join-Path $sample 'user-data\sample-acceptance.json'),'{"state":"pending"}')
+  [void][IO.Directory]::CreateDirectory($sampleData)
+  [IO.File]::WriteAllText((Join-Path $sampleData 'sample-acceptance.json'),'{"state":"pending"}')
   $codes+=Invoke-ApsSelection $Root 'Start'
  }
  'selection-lock-contention' {

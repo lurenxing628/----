@@ -181,7 +181,6 @@ def test_prepared_runtime_server_fallback_matches_published_contract_endpoint(tm
             DATABASE_PATH=str(db_path),
             LOG_DIR=str(log_dir),
             BACKUP_DIR=str(runtime_dir / "backups"),
-            EXCEL_TEMPLATE_DIR=str(runtime_dir / "templates"),
         )
         monkeypatch.setattr(
             "web.bootstrap.workbench_system_restore.install_workbench_system_restore_host",
@@ -216,7 +215,7 @@ def test_prepared_runtime_server_fallback_matches_published_contract_endpoint(tm
 
         deps = replace(
             entrypoint_mod._default_deps(),
-            create_host=lambda _base_dir: app,
+            create_host=lambda _base_dir, *, sample_mode=False: app,
             install_run_runtime=lambda target_app, runtime_lock: _StubRuntime(str(db_path)),
             serve_runtime_app=_serve,
             resolve_startup_debug_flag=lambda: False,

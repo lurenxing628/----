@@ -584,16 +584,16 @@ def test_calendar_preview_projection_isolates_retained_preview_and_defaults_comp
     assert calendar_preview(preview_with_periods) == expected_public
     assert _confirm_range(domain, schema_conn, preview_with_periods).result == "committed"
 
-    # 2) 无 periods 的范围预览：request.fields 与 proposed_fields 独立隔离，篡改公开返回不污染确认写库值。
+    # 2) 无 periods 的范围预览：公开返回字典与保留的 request/prepared 独立隔离，篡改公开返回不污染确认写库值。
     note_preview = domain.preview(
         {"start_date": DAY, "end_date": DAY, "scope": "all", "operation": "upsert", "fields": {"note": "仅改备注"}},
         now=NOW,
     )
-    assert note_preview.request["fields"] is not note_preview.proposed_fields
+    assert note_preview.prepared.upserts[0].remark == "仅改备注"
     note_public = calendar_preview(note_preview)
     note_public["request"]["fields"]["note"] = "外部篡改备注"
     assert note_preview.request["fields"]["note"] == "仅改备注"
-    assert note_preview.proposed_fields["note"] == "仅改备注"
+    assert note_preview.prepared.upserts[0].remark == "仅改备注"
     assert _confirm_range(domain, schema_conn, note_preview).result == "committed"
     saved = _stored_work_day(schema_conn, DAY)
     assert saved is not None and saved["remark"] == "仅改备注"
@@ -609,3 +609,81 @@ def test_calendar_preview_projection_isolates_retained_preview_and_defaults_comp
         assert defaults_svc.apply_checked(changed_admitted, snap0).result == "committed"
         snap1 = defaults_svc.snapshot()
         assert snap1.facts.periods == changed_admitted.facts.periods
+
+
+def test_calendar_range_confirm_reuses_prepared_days_without_calling_solver_and_rejects_default_drift(
+    schema_conn, monkeypatch
+):
+    from core.models.workbench_command import WorkbenchCommandRejected
+
+    _upsert_work_calendar(schema_conn, DAY, LUNCH, remark="原备注")
+    domain = WorkbenchCalendarService(schema_conn)
+    preview = domain.preview(
+        {
+            "start_date": DAY,
+            "end_date": "2026-10-06",
+            "scope": "all",
+            "operation": "upsert",
+            "fields": {"note": "确认复用"},
+        },
+        now=NOW,
+    )
+    retained = preview.for_retention()
+    assert retained.days == [] and retained.dates == [DAY, "2026-10-06"]
+
+    # 确认侧核对存储态与默认时段后直接复用预检 PreparedDays，不再调用 Go 日历内核。
+    solver_calls = []
+    monkeypatch.setattr(ProjectFrame, "run", lambda frame: solver_calls.append(frame))
+    outcome = _confirm_range(domain, schema_conn, retained)
+    assert solver_calls == []
+    assert outcome.result == "committed"
+    assert [item["date"] for item in outcome.data["dates"]] == [DAY, "2026-10-06"]
+    assert _stored_work_day(schema_conn, DAY)["remark"] == "确认复用"
+    assert _stored_work_day(schema_conn, "2026-10-06")["remark"] == "确认复用"
+
+    # 预检后默认时段变动，确认必须报 snapshot_stale，不静默复用旧默认时段构造的行。
+    monkeypatch.undo()
+    default_preview = domain.preview(
+        {
+            "start_date": "2026-10-07",
+            "end_date": "2026-10-07",
+            "scope": "all",
+            "operation": "upsert",
+            "fields": {"note": "走默认时段"},
+        },
+        now=NOW,
+    )
+    defaults_svc = WorkbenchCalendarDefaultsService(schema_conn)
+    with TransactionManager(schema_conn).transaction(begin_immediate=True):
+        snap = defaults_svc.snapshot()
+        defaults_svc.apply_checked(
+            defaults_svc.normalize({"periods": [{"start": "09:00", "end": "17:00", "day_offset": 0}]}),
+            snap,
+        )
+    with pytest.raises(WorkbenchCommandRejected) as stale:
+        domain.prepare_range_confirm(default_preview.for_retention())
+    assert stale.value.code == "snapshot_stale"
+
+
+def test_calendar_range_empty_dates_skips_db_and_solver(schema_conn, monkeypatch):
+    domain = WorkbenchCalendarService(schema_conn)
+    db_calls = []
+    solver_calls = []
+    monkeypatch.setattr(domain, "read_range", lambda *args, **kwargs: db_calls.append((args, kwargs)))
+    monkeypatch.setattr(ProjectFrame, "run", lambda frame: solver_calls.append(frame))
+    # 2026-10-07（周三）至 2026-10-09（周五）选仅周末，命中 0 天。
+    preview = domain.preview(
+        {
+            "start_date": "2026-10-07",
+            "end_date": "2026-10-09",
+            "scope": "weekend",
+            "operation": "upsert",
+            "fields": {"note": "空选区"},
+        },
+        now=NOW,
+    )
+    assert preview.dates == [] and preview.days == []
+    assert db_calls == [] and solver_calls == []
+    outcome = _confirm_range(domain, schema_conn, preview.for_retention())
+    assert outcome.result == "unchanged" and outcome.data == {"dates": []}
+    assert db_calls == [] and solver_calls == []

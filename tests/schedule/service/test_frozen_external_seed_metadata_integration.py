@@ -1,6 +1,6 @@
 """当前工作台保留批次外协快照、冻结种子和已完工的实际安排。"""
 
-from datetime import date, datetime
+from datetime import datetime
 
 import pytest
 
@@ -11,7 +11,7 @@ from core.services.workbench.batch.scope import BatchFactScope
 from core.services.workbench.facts.retention import RetentionSource
 from core.services.workbench.run.input import PreparedBusinessInput
 from tests.workbench.wb_catalog_support import update_schedule_rows
-from tests.workbench.wb_run_support import compute_run, unchanged
+from tests.workbench.wb_run_support import DEFAULT_EVALUATED_AT, compute_run, unchanged
 from tests.workbench.wb_run_support import run_case as _run_case  # noqa: F401
 
 
@@ -38,7 +38,7 @@ def _external_plan(case, with_execution):
             "VALUES ('EXT','P_EXT',1,'2026-09-25','yes')"
         )
         writer = TemplateLineageWriter(conn)
-        facts = BatchFactScope(BatchFacts(conn, material_day=date.today().isoformat())).load()
+        facts = BatchFactScope(BatchFacts(conn, material_day=DEFAULT_EVALUATED_AT.date().isoformat())).load()
         rows = [row for row in facts["PartOperations"] if row["part_no"] == "P_EXT" and row["status"] == "active"]
         groups = {row["group_id"]: row for row in facts["ExternalGroups"] if row["part_no"] == "P_EXT"}
         writer.copy_prepared_templates(

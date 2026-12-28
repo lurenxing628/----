@@ -13,21 +13,27 @@
 
 ## 单个交付文件须小于 80,000,000 字节时
 
-- **含标准 Chrome 109**。在新空目录用 7-Zip 将 `APS_Portable/` 制成连续的 `APS_Portable.7z.001` 等分卷。执行 `python -m scripts.portable_delivery PAYLOAD VOLUMES SEVENZIP OUTPUT`，依次传入便携目录、分卷目录、含 `x64/7za.exe`、`License.txt` 和 `readme.txt` 的 7-Zip 工具目录，以及尚未创建的输出目录。目标机把全部编号 ZIP 放在一起，只解压第一个，执行 `Install.cmd`，完成后运行 `Application/Start.cmd`。
-- **直接解压并带初始库**。执行 `python -m scripts.ready_portable_delivery PAYLOAD DATABASE README OUTPUT`。每个原文件单独压缩后都必须低于上限，标准 Chrome 的 `chrome.dll` 超限，应走上面的分卷方式。初始库须通过 `admit_backup`。说明文件要与数据一致，[演示说明](assets/README_READY.txt)只适用于五分厂演示库。将全部 ZIP 解压到同一目录，运行 `APS/Start.cmd`。
+- **单源流式双卷切包**。直接以空白便携包 `dist/APS_Portable_Win7_x64.zip` 为唯一输入，执行 `python -m scripts.portable_delivery dist/APS_Portable_Win7_x64.zip SEVENZIP OUTPUT`，依次传入空白便携 ZIP、含 `x64/7za.exe`、`License.txt` 和 `readme.txt` 的 7-Zip 工具目录，以及尚未创建的输出目录。脚本按精确帧长流式切分为多个小于 `80,000,000` 字节的编号 ZIP（默认 2 卷）。目标机把全部编号 ZIP 放在同一目录，解压第 1 卷后双击 `Install.cmd`，完成后运行 `Application/Start.cmd`。
+- **预置或迁移同版现场业务库**。导出同版本无 WAL 单文件快照 `aps_backup_*_manual.db`：既可随分卷 ZIP 放在同一目录，由 `Install.cmd` 验真后自动拷入 `Application/APS_Portable/user-data/backups/`；也可在软件启动后打开工作台「系统管理 → 备份恢复」，点击「导入本地备份」上传 `.db` 文件，通过完整性与版本核验后选中恢复并点击一键重启服务重新进入。
 
 ## 停机、换版与恢复
 
-便携数据随目录走。数据库在 `user-data/db/aps.db`，备份在 `user-data/backups/`。搬迁前在运行目录打开 cmd，执行以下命令，确认 `ERRORLEVEL` 为 0 后再复制整个目录。直解带库版把程序名换成 `APS.exe`。
+便携数据随目录走。正式数据库在 `user-data/db/aps.db`，备份在 `user-data/backups/`。搬迁前在 `APS_Portable` 目录打开 cmd，停机前先确认当前运行的是正式数据还是分卷部署的复杂样例：
+
+- **正式数据实例**（单包便携或分卷正式模式）：执行以下命令（`--runtime-stop` 后的路径也可用 `".\user-data\logs"`）：
 
 ```bat
 start /wait "" ".\排产系统.exe" --runtime-stop . --stop-aps-chrome
 echo %ERRORLEVEL%
 ```
 
+- **分卷部署的复杂样例模式**：停机搬迁时直接将上面命令中 `--runtime-stop` 后的路径改为 `"..\sample-context\user-data\logs"`（否则 `--runtime-stop .` 返回 `0` 时独立样例实例仍在运行）；若先运行了上级 `SampleOff.cmd`，它会切回并自动启动正式数据实例，搬迁前仍须再执行一次正式实例的 `--runtime-stop . --stop-aps-chrome` 并确认 `ERRORLEVEL` 为 `0`。
+
+确认目标实例的 `ERRORLEVEL` 为 `0` 后再复制目录：单包部署或仅迁移正式程序与正式数据时，复制整个 `APS_Portable` 目录；分卷部署如需连同外层启动脚本及 `sample-context` 样例数据一并保留，复制整个外层 `Application` 目录。
+
 升级时保留旧目录，新包在新目录首次启动。数据库版本以 `core/infrastructure/migration_state.py` 为准。
 
-- **同版本且结构一致**。把原名为 `aps_backup_*.db` 的备份复制到新包备份目录，在系统管理的备份恢复页刷新、选中并恢复。成功或已回滚到保护副本后，按提示退出整个软件再启动。
+- **同版本且结构一致**。将原名为 `aps_backup_*.db` 的备份随分卷放置由 `Install.cmd` 自动拷入，或在「系统管理 → 备份恢复」页点击「导入本地备份」上传（也可手工复制到 `user-data/backups/` 后刷新），选中并恢复。恢复成功或已回滚到保护副本后，直接点击页面「立即重启服务并重新进入」（或双击 `Start.cmd` 自动重启重进）。
 - **版本不同**。保留旧程序查历史。按[说明书](static/docs/scheduler_manual.md)中“换到新库”一列导出可转移的资料，在新库导入。正式计划、运行记录、报工和外协登记留在旧库。不要覆盖新包数据目录，程序不自动迁移。
 - **恢复被拒绝**。`backup_version_incompatible` 表示版本不符，`backup_integrity_failed` 表示文件损坏、不可读或结构不符。两种情况都不覆盖当前库。
 

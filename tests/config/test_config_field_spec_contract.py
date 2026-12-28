@@ -28,7 +28,7 @@ def test_static_defaults_and_field_specs_contract() -> None:
     archive = default_schedule_config_archive()
     archive_keys = set(archive)
     assert len(archive_keys) == 14
-    # 工序图只登记分析方式：普通链与分件准入边在构造上无环，没有环处置开关；精细计算的图派工权重是固定网格，不从配置读。
+    # 工序图只登记分析方式：普通链准入边在构造上无环，没有环处置开关；精细计算的图派工权重是固定网格，不从配置读。
     assert {key for key in archive_keys if key.startswith("graph_")} == {"graph_analysis_mode"}
 
     snap = default_schedule_config_snapshot()

@@ -31,6 +31,7 @@ class SampleInjector:
         self.refs = {kind: {} for _, kind in _KINDS}
         self.refs.update(part={}, batch={})
         self.operation_refs = {}
+        self._global_calendar_months = {}
 
     def resource(self, kind, row):
         payload = {key: row[key] for key in ("business_code", "label", "fields")}
@@ -49,40 +50,32 @@ class SampleInjector:
     def permissions(self, row):
         ref = self.refs["operator"][row["operator_code"]]
         path = BASE + "/entities/operator/" + ref
-        detail = self.client.get(path)
-        permissions = [
+        changes = [
             {
+                "op": "add",
                 "machine_ref": self.refs["machine"][code],
-                "skill_level": "normal",
-                "is_primary": "yes" if index == 0 else "no",
+                "before_state": None,
+                "after_state": {
+                    "skill_level": "normal",
+                    "is_primary": "yes" if index == 0 else "no",
+                },
             }
             for index, code in enumerate(row["machine_codes"])
         ]
-        preview = self.client.post(
-            path + "/machine-permissions/preview",
-            {"write_token": detail["write_context"]["write_token"], "machine_permissions": permissions},
-        )["data"]
-        return self.client.command(
-            path + "/machine-permissions/confirm", preview["write_context"], {"preview_ref": preview["preview_ref"]}
-        )["result"]
+        return self.client.command_changes(path + "/machine-permissions/confirm", {"changes": changes})["result"]
 
     def part(self, row):
         collection = BASE + "/entities/part"
-        context = self.client.get(collection)["create_context"]
         payload = {key: row[key] for key in ("business_code", "label", "remark")}
         payload["route_raw"] = None
-        ref = self.client.command(BASE + "/process/parts/create", context, payload)["data"]["entity_ref"]
+        ref = self.client.command_plain(BASE + "/process/parts/create", payload)["data"]["entity_ref"]
         self.refs["part"][row["business_code"]] = ref
         route = {
             "mode": "rows",
             "rows": [{"seq": op["seq"], "op_type_name": self._op_name(op["op_type_code"])} for op in row["operations"]],
         }
         preview = self.client.post(BASE + "/process/" + ref + "/route-preview", route)["data"]
-        self.client.command(
-            BASE + "/process/" + ref + "/route_confirm",
-            preview["write_context"],
-            {"route": route, "discard_group_refs": []},
-        )
+        self.client.command_preview(BASE + "/process/" + ref + "/route_confirm", preview["preview_ref"])
         detail = self.client.document(collection + "/" + ref)
         operations = {op["sequence"]: op for op in detail["data"]["operations"] if op["status"] == "active"}
         source = {
@@ -115,6 +108,7 @@ class SampleInjector:
             self._stage(ref, "groups_confirm", groups, detail)
         detail = self.client.get(collection + "/" + ref)
         hours = {
+            "expected_part_revision": detail["revision"],
             "operations": [
                 dict(
                     ref=operations[op["seq"]]["ref"],
@@ -128,7 +122,7 @@ class SampleInjector:
             ],
             "groups": [{"ref": group["ref"], "total_days": group["total_days"]} for group in detail["external_groups"]],
         }
-        self.client.command(BASE + "/process/" + ref + "/hours_confirm", detail["write_context"], hours)
+        self.client.command_plain(BASE + "/process/" + ref + "/hours_confirm", hours)
         return {"ref": ref, "operation_count": len(operations), "external_group_count": len(hours["groups"])}
 
     def _op_name(self, code):
@@ -137,17 +131,15 @@ class SampleInjector:
     def _stage(self, ref, action, value, detail):
         path = BASE + "/process/" + ref
         preview = self.client.post(
-            path + "/stage-preview", {"action": action, "input": value, "snapshot_ref": detail["meta"]["snapshot_ref"]}
+            path + "/stage-preview", {"action": action, "input": value, "source_stamp": detail["meta"]["source_stamp"]}
         )["data"]
-        return self.client.command(path + "/" + action, preview["write_context"], value)
+        return self.client.command_preview(path + "/" + action, preview["preview_ref"])
 
     def batch(self, row):
         path = BASE + "/entities/batch"
-        context = self.client.get(path)["create_context"]
         # 样例零件的工艺都已齐，建批命令同事务按模板生成工序。
-        created = self.client.command(
+        created = self.client.command_plain(
             path + "/create",
-            context,
             {
                 "business_code": row["business_code"],
                 "part_ref": self.refs["part"][row["part_code"]],
@@ -173,27 +165,64 @@ class SampleInjector:
                 }
                 for item in row["materials"]
             ]
-            self.client.command(path + "/materials_update", detail["write_context"], {"rows": rows, "removed_keys": []})
+            self.client.command_plain(
+                path + "/materials_update",
+                {
+                    "expected_batch_revision": detail["revision"],
+                    "rows": rows,
+                    "removed_keys": [],
+                },
+            )
         return {"ref": ref, "operation_count": created["operation_count"], "material_count": len(row["materials"])}
+
+    def _global_calendar_basis(self, date_str):
+        key = (date_str[:4], str(int(date_str[5:7])))
+        cached = self._global_calendar_months.get(key)
+        if cached is None or date_str not in cached["days"]:
+            month = self.client.get(BASE + "/calendar/month?year=" + key[0] + "&month=" + key[1])
+            cached = {
+                "default_revision": month["default_revision"],
+                "days": {
+                    day["date"]: (
+                        None
+                        if day["calendar_ref"] is None or day["day_revision"] is None
+                        else {"calendar_ref": day["calendar_ref"], "revision": day["day_revision"]}
+                    )
+                    for day in month["days"]
+                },
+            }
+            self._global_calendar_months[key] = cached
+        return {
+            "expected_day": cached["days"].pop(date_str),
+            "expected_default_revision": cached["default_revision"],
+        }
 
     def calendar(self, row, operator=False):
         date = row["date"]
         if operator:
             path = BASE + "/entities/operator/" + self.refs["operator"][row["operator_code"]] + "/calendar"
+            month = self.client.get(path + "/month?year=" + date[:4] + "&month=" + str(int(date[5:7])))
+            day = next(item for item in month["days"] if item["date"] == date)
+            expected_day = (
+                None
+                if day["calendar_ref"] is None or day["day_revision"] is None
+                else {"calendar_ref": day["calendar_ref"], "revision": day["day_revision"]}
+            )
+            payload = {
+                "date": date,
+                "fields": row["fields"],
+                "expected_operator_revision": month["operator_revision"],
+                "expected_day": expected_day,
+                "expected_default_revision": month["default_revision"],
+            }
         else:
             path = BASE + "/calendar"
-        month = self.client.get(path + "/month?year=" + date[:4] + "&month=" + str(int(date[5:7])))
-        context = (
-            month["write_context"]
-            if operator
-            else next(day["write_context"] for day in month["days"] if day["date"] == date)
-        )
-        return self.client.command(path + "/upsert", context, {"date": date, "fields": row["fields"]})["result"]
+            payload = {"date": date, "fields": row["fields"], **self._global_calendar_basis(date)}
+        return self.client.command_plain(path + "/upsert", payload)["result"]
 
     def downtime(self, row):
         path = BASE + "/entities/machine/" + self.refs["machine"][row["machine_code"]] + "/downtimes"
-        context = self.client.get(path)["write_context"]
-        return self.client.command(path + "/create", context, row["fields"])["result"]
+        return self.client.command_plain(path + "/create", row["fields"])["result"]
 
     def inject(self):
         for plural, kind in _KINDS:
@@ -239,21 +268,30 @@ def inject_sample(base_url, output, batch_count=100, operation_count=50):
     return SampleInjector(client, progress, blueprint).inject()
 
 
-def main(runtime_dir):
-    runtime_dir = Path(runtime_dir)
-    if not (runtime_dir / "aps-complex-sample.txt").is_file():
+def main(runtime_dir, *, data_root: str, sample_mode: bool) -> int:
+    if not sample_mode:
         raise RuntimeError("请使用启用复杂样例入口，不能向正式数据注入样例。")
-    report_path = runtime_dir / "user-data" / "sample-acceptance.json"
+    runtime_dir = Path(runtime_dir).resolve()
+    raw_data_root = str(data_root or "").strip()
+    if not raw_data_root:
+        raise RuntimeError("样例注入缺少独立数据目录，没有注入任何资料。")
+    resolved_data_root = Path(raw_data_root).resolve()
+    formal_data_root = (runtime_dir / "user-data").resolve()
+    if os.path.normcase(str(resolved_data_root)) == os.path.normcase(str(formal_data_root)):
+        raise RuntimeError("样例数据目录不能指向正式 user-data，没有注入任何资料。")
+    report_path = resolved_data_root / "sample-acceptance.json"
     if report_path.exists():
         previous = json.loads(report_path.read_text(encoding="utf-8"))
         if previous.get("state") == "complete":
             return 0
         raise RuntimeError("上次样例注入未完成，已保留数据和记录。请查看 sample-acceptance.json，不会自动重试。")
-    contract = json.loads((runtime_dir / "user-data" / "logs" / "aps_runtime.json").read_text(encoding="utf-8"))
-    expected_db = runtime_dir / "user-data" / "db" / "aps.db"
-    if os.path.normcase(os.path.abspath(contract["runtime_dir"])) != os.path.normcase(
-        str(runtime_dir.resolve())
-    ) or os.path.normcase(os.path.abspath(contract["db_path"])) != os.path.normcase(str(expected_db.resolve())):
+    contract = json.loads((resolved_data_root / "logs" / "aps_runtime.json").read_text(encoding="utf-8"))
+    expected_db = resolved_data_root / "db" / "aps.db"
+    if (
+        contract.get("sample_mode") is not True
+        or os.path.normcase(os.path.abspath(contract["runtime_dir"])) != os.path.normcase(str(runtime_dir))
+        or os.path.normcase(os.path.abspath(contract["db_path"])) != os.path.normcase(str(expected_db))
+    ):
         raise RuntimeError("样例启动记录指向其他数据目录，没有注入任何资料。")
     base_url = "http://{}:{}".format(contract["host"], contract["port"])
     health = SampleClient(base_url).document("/system/health")

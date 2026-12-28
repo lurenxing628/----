@@ -1,4 +1,4 @@
-"""Signals for a single dispatcher. All pending work belongs to the same condition."""
+"""Signals for a single-slot resident dispatcher. All pending work shares one condition variable."""
 
 import threading
 import time
@@ -16,9 +16,8 @@ class RunWake:
         self.db_path = db_path
         self._lookup_gate = lookup_gate
         self._condition = threading.Condition()
-        self._wake_pending = False
         self._maintenance_requested_at = None
-        self._claim_closed = False
+        self._admission_closed = False
         self._stop = threading.Event()
         self._closed = False
         self._ready = False
@@ -28,29 +27,18 @@ class RunWake:
         with self._condition:
             return self._ready
 
-    def wake(self) -> None:
-        """Coalesced wakeup telling the worker to scan SQLite for queued runs; never raises."""
-        with self._condition:
-            if not self._ready or self._closed or self._stop.is_set() or self._claim_closed:
-                return
-            self._wake_pending = True
-            self._condition.notify()
-
-    def close_claim_admission(self) -> None:
-        """Synchronously close new run claims before restore host drains (never blocks on _claim_lock)."""
-        with self._condition:
-            self._claim_closed = True
-            self._wake_pending = False
-            self._condition.notify_all()
-
-    def _defer_wake(self) -> bool:
-        with self._condition:
-            if not self._closed and not self._stop.is_set() and not self._claim_closed:
-                self._wake_pending = True
+    def _has_pending_work(self) -> bool:
+        """Override in ``WorkbenchRunRuntime`` to report a published in-memory solve bundle."""
         return False
 
+    def close_claim_admission(self) -> None:
+        """Synchronously close new run admission before restore host drains."""
+        with self._condition:
+            self._admission_closed = True
+            self._condition.notify_all()
+
     def request_maintenance_check(self) -> None:
-        """Called after a response closes or when idle maintenance defers; coalesce activity on the existing worker."""
+        """Called after a response closes or when idle maintenance defers; coalesce on the existing worker."""
         with self._condition:
             if self._ready and not self._closed and not self._stop.is_set() and self._maintenance_requested_at is None:
                 self._maintenance_requested_at = time.monotonic()
@@ -60,7 +48,7 @@ class RunWake:
         with self._condition:
             if self._closed or self._stop.is_set():
                 return
-            if (self._wake_pending and not self._claim_closed) or self._maintenance_requested_at is not None:
+            if self._has_pending_work() or self._maintenance_requested_at is not None:
                 self._condition.notify()
 
     def _on_request_gate_idle(self) -> None:
@@ -115,13 +103,6 @@ class RunWake:
             self._maintenance_requested_at = None
         return gate, None
 
-    def _claim_idle_maintenance_gate(self):
-        with self._condition:
-            if self._closed or self._wake_pending:
-                return None
-            gate, _ = self._poll_idle_maintenance(consume=True)
-            return gate
-
     def _wait_for_next_work(self, current_gate) -> str:
         """Event-driven 0Hz sleep: returns ``'run'``, ``'maintenance'``, or ``'stop'``."""
         while not self._stop.is_set():
@@ -129,11 +110,7 @@ class RunWake:
             with self._condition:
                 if self._stop.is_set():
                     return "stop"
-                if self._wake_pending and not self._claim_closed:
-                    if has_active_maintenance_mutex(self.db_path):
-                        self._condition.wait()
-                        continue
-                    self._wake_pending = False
+                if self._has_pending_work():
                     return "run"
                 ready_gate, timeout = self._poll_idle_maintenance(consume=False, gate=gate)
                 if ready_gate is not None:

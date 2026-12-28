@@ -1,4 +1,4 @@
-"""Atomic receipts, original-intent replay, correction history and dry-run batches."""
+"""Atomic receipts, correction history and dry-run batches."""
 
 import csv
 import sqlite3
@@ -6,7 +6,7 @@ from io import BytesIO, StringIO
 
 import openpyxl
 import pytest
-from flask import Blueprint
+from flask import Blueprint, Flask
 
 from core.infrastructure.transaction import TransactionManager
 from core.models.workbench_calibration import CalibrationQuery
@@ -26,6 +26,7 @@ from tests.workbench.wb_ledger_support import field_success as success
 from tests.workbench.wb_ledger_support import lineage_case as lineage_fixture  # noqa: F401
 from web.routes.workbench.calibration import register_calibration_routes
 from web.routes.workbench.reports import register_report_routes
+from web.routes.workbench.write_context import admit_preview, retain_preview
 
 
 def _load_actual_item(conn, task_ref):
@@ -35,6 +36,33 @@ def _load_actual_item(conn, task_ref):
         facts.load_plan_item({"category": "actual", "task_ref": task_ref})
     (item,) = actual(facts)
     return item
+
+
+def _preview_void(case, report_ref, payload):
+    with Flask("ledger-void-preview").app_context():
+        return case.writer.preview_void(
+            report_ref,
+            payload,
+            now=case.writer.clock(),
+            preview_retainer=retain_preview,
+        )
+
+
+def _void_report(case, report_ref, payload):
+    with Flask("ledger-void-confirm").app_context():
+        preview = case.writer.preview_void(
+            report_ref,
+            payload,
+            now=case.writer.clock(),
+            preview_retainer=retain_preview,
+        )
+        preview_ref = preview["preview_ref"]
+        return case.command(
+            "report_void",
+            report_ref,
+            {"preview_ref": preview_ref},
+            preview_admitter=admit_preview,
+        )
 
 
 def test_correct_keeps_stable_number_and_every_original_value(ledger_case):
@@ -331,7 +359,7 @@ def test_field_report_calibration_and_dashboard_hours_share_exact_totals(
             cal_scope,
             CalibrationQuery(),
             cal_eval.rows[0].template_operation_ref,
-            bind_snapshot=lambda _c: {"snapshot_ref": "s", "as_of": NOW.isoformat(timespec="seconds")},
+            as_of=NOW,
         )
     sample = next(
         item
@@ -447,7 +475,7 @@ def test_external_reports_without_hours_complete_the_operation_and_count_no_pend
             cal_scope,
             CalibrationQuery(),
             ext_suggestion.template_operation_ref,
-            bind_snapshot=lambda _c: {"snapshot_ref": "s", "as_of": NOW.isoformat(timespec="seconds")},
+            as_of=NOW,
         )
     sample = next(
         item
@@ -470,7 +498,7 @@ def test_excel_file_import_with_voided_report_no_is_rejected(ledger_case):
     reading = api.read()
     tpl = api.client.post(
         "/api/workbench/v1/execution/files/template",
-        json={**reading["data"]["scope"], "snapshot_ref": reading["meta"]["snapshot_ref"]},
+        json={**reading["data"]["scope"]},
     )
     assert tpl.status_code == 200
     [tpl_row] = [r["values"] for r in decode_reports(tpl.data, parsed_times={})]
@@ -514,7 +542,7 @@ def test_excel_file_import_with_voided_report_no_is_rejected(ledger_case):
     vd = success(
         api.client.post(
             f"/api/workbench/v1/execution/reports/{created_report['report_ref']}/void",
-            json=api.body(vp["data"]["write_context"], void_payload),
+            json=api.body({"preview_ref": vp["data"]["preview_ref"]}),
         )
     )
     assert vd["result"] == "committed"
@@ -623,10 +651,9 @@ def test_field_summary_hours_follow_selected_state_and_report_applicability_on_c
     conn.commit()
     # b1_internal：自制已完工 10 件、1.5h；b2_internal：自制部分完成 4 件、工时未填；
     # b1_external：外协已完工 10 件（另有一笔撤销记录）；b2_external：外协待报工。
-    assert (
-        case.command("create", case.task(3, b1_internal), case.values(10, effective_processing_hours=1.5))["result"]
-        == "committed"
-    )
+    int_created = case.command("create", case.task(3, b1_internal), case.values(10, effective_processing_hours=1.5))
+    assert int_created["result"] == "committed"
+    int_report_ref = int_created["data"]["rows"][0]["report_ref"]
     assert (
         case.command(
             "create",
@@ -643,8 +670,8 @@ def test_field_summary_hours_follow_selected_state_and_report_applicability_on_c
         {"actual_start": "2026-09-09T10:00:00", "actual_end": "2026-09-09T11:00:00", "completed_quantity": 2},
     )["data"]["rows"][0]
     assert (
-        case.command(
-            "report_void",
+        _void_report(
+            case,
             ext_void_target["report_ref"],
             {
                 "original_revision_ref": ext_void_target["revision_ref"],
@@ -654,14 +681,13 @@ def test_field_summary_hours_follow_selected_state_and_report_applicability_on_c
         )["result"]
         == "committed"
     )
-    assert (
-        case.command(
-            "create",
-            case.task(3, b1_external),
-            {"actual_start": "2026-09-09T10:00:00", "actual_end": "2026-09-09T12:00:00", "completed_quantity": 10},
-        )["result"]
-        == "committed"
+    ext_created = case.command(
+        "create",
+        case.task(3, b1_external),
+        {"actual_start": "2026-09-09T10:00:00", "actual_end": "2026-09-09T12:00:00", "completed_quantity": 10},
     )
+    assert ext_created["result"] == "committed"
+    ext_report_ref = ext_created["data"]["rows"][0]["report_ref"]
 
     api = FieldAPI(case)
     v2_ref = conn.execute("SELECT plan_ref FROM ScheduleHistory WHERE version=2").fetchone()[0]
@@ -745,24 +771,27 @@ def test_field_summary_hours_follow_selected_state_and_report_applicability_on_c
 
     # 列表与详情里任务、有效报工、已撤销报工均带 processing_hours_applicable
     listing = success(api.client.post("/api/workbench/v1/execution/tasks", json={"plan_ref": v3_ref}))
-    snap = listing["meta"]["snapshot_ref"]
     tasks_by_ref = {row["task_ref"]: row for row in listing["data"]["tasks"]}
     ext_task_ref = case.task(3, b1_external)
     int_task_ref = case.task(3, b1_internal)
     assert tasks_by_ref[int_task_ref]["processing_hours_applicable"] is True
-    assert all(r["processing_hours_applicable"] is True for r in tasks_by_ref[int_task_ref]["execution"]["reports"])
+    int_reports = tasks_by_ref[int_task_ref]["execution"]["reports"]
+    assert [r["report_ref"] for r in int_reports] == [int_report_ref]
+    assert int_reports[0]["processing_hours_applicable"] is True
     assert tasks_by_ref[ext_task_ref]["processing_hours_applicable"] is False
-    assert all(r["processing_hours_applicable"] is False for r in tasks_by_ref[ext_task_ref]["execution"]["reports"])
+    ext_reports = tasks_by_ref[ext_task_ref]["execution"]["reports"]
+    assert [r["report_ref"] for r in ext_reports] == [ext_report_ref]
+    assert ext_reports[0]["processing_hours_applicable"] is False
 
     ext_detail = success(
-        api.client.post(
-            f"/api/workbench/v1/execution/tasks/{ext_task_ref}", json={"plan_ref": v3_ref, "snapshot_ref": snap}
-        )
+        api.client.post(f"/api/workbench/v1/execution/tasks/{ext_task_ref}", json={"plan_ref": v3_ref})
     )["data"]["task"]
     assert ext_detail["processing_hours_applicable"] is False
-    assert len(ext_detail["execution"]["reports"]) == 1
+    assert [r["report_ref"] for r in ext_detail["execution"]["reports"]] == [ext_report_ref]
     assert ext_detail["execution"]["reports"][0]["processing_hours_applicable"] is False
-    assert len(ext_detail["execution"]["voided_reports"]) == 1
+    assert [v["report"]["report_ref"] for v in ext_detail["execution"]["voided_reports"]] == [
+        ext_void_target["report_ref"]
+    ]
     assert ext_detail["execution"]["voided_reports"][0]["report"]["processing_hours_applicable"] is False
 
 
@@ -873,7 +902,8 @@ def test_report_analytics_and_exports_mark_external_hours_not_applicable_and_dis
             query_string={
                 "topic": "delivery",
                 "query": "Plating",
-                "snapshot_ref": ext_delivery_resp["meta"]["snapshot_ref"],
+                "as_of": ext_delivery_resp["meta"]["as_of"],
+                "source_stamp": ext_delivery_resp["meta"]["source_stamp"],
             },
         )
     )["data"]["detail"]
@@ -881,21 +911,24 @@ def test_report_analytics_and_exports_mark_external_hours_not_applicable_and_dis
     assert detail_resp["records"][0]["processing_hours_applicable"] is False
 
     # 5. 导出“交付”“逐次报工”两专题 × CSV/XLSX
-    def download(topic, fmt, snap, **extra):
-        resp = api.client.get(
-            url + "/export", query_string={"topic": topic, "format": fmt, "snapshot_ref": snap, **extra}
+    def download(topic, fmt, resp, **extra):
+        meta = resp["meta"]
+        res = api.client.get(
+            url + "/export",
+            query_string={
+                "topic": topic,
+                "format": fmt,
+                "as_of": meta["as_of"],
+                "source_stamp": meta["source_stamp"],
+                **extra,
+            },
         )
-        assert resp.status_code == 200, resp.get_json()
-        return resp.data
+        assert res.status_code == 200, res.get_json()
+        assert res.headers["X-Workbench-As-Of"] == meta["as_of"]
+        return res.data
 
     deliv_csv = list(
-        csv.DictReader(
-            StringIO(
-                download("delivery", "csv", ext_delivery_resp["meta"]["snapshot_ref"], query="Plating").decode(
-                    "utf-8-sig"
-                )
-            )
-        )
+        csv.DictReader(StringIO(download("delivery", "csv", ext_delivery_resp, query="Plating").decode("utf-8-sig")))
     )
     assert len(deliv_csv) == 1
     assert (
@@ -904,9 +937,7 @@ def test_report_analytics_and_exports_mark_external_hours_not_applicable_and_dis
         deliv_csv[0]["工时未知记录"],
     ) == ("不适用", "不适用", "0")
 
-    deliv_wb = openpyxl.load_workbook(
-        BytesIO(download("delivery", "xlsx", ext_delivery_resp["meta"]["snapshot_ref"], query="Plating"))
-    )
+    deliv_wb = openpyxl.load_workbook(BytesIO(download("delivery", "xlsx", ext_delivery_resp, query="Plating")))
     summary_map = {row[0]: row[1] for row in deliv_wb["范围与计算方式"].iter_rows(values_only=True) if row[0]}
     assert summary_map["有效工时（小时）"] == "不适用"
     assert summary_map["已知工时小计（小时）"] == "不适用"
@@ -920,13 +951,7 @@ def test_report_analytics_and_exports_mark_external_hours_not_applicable_and_dis
     )
 
     rec_csv = list(
-        csv.DictReader(
-            StringIO(
-                download("records", "csv", ext_records_resp["meta"]["snapshot_ref"], query="Plating").decode(
-                    "utf-8-sig"
-                )
-            )
-        )
+        csv.DictReader(StringIO(download("records", "csv", ext_records_resp, query="Plating").decode("utf-8-sig")))
     )
     assert len(rec_csv) == 1
     assert rec_csv[0]["有效工时（小时）"] == "不适用"
@@ -934,9 +959,7 @@ def test_report_analytics_and_exports_mark_external_hours_not_applicable_and_dis
     assert "有效加工工时（小时）：不适用 → 不适用" in rec_csv[0]["完整更正记录"]
     assert "有效加工工时（小时）：未知" not in rec_csv[0]["完整更正记录"]
 
-    rec_wb = openpyxl.load_workbook(
-        BytesIO(download("records", "xlsx", ext_records_resp["meta"]["snapshot_ref"], query="Plating"))
-    )
+    rec_wb = openpyxl.load_workbook(BytesIO(download("records", "xlsx", ext_records_resp, query="Plating")))
     rec_headers = [cell.value for cell in rec_wb["范围全部结果"][1]]
     rec_row = dict(zip(rec_headers, [cell.value for cell in rec_wb["范围全部结果"][2]]))
     assert rec_row["有效工时（小时）"] == "不适用"
@@ -946,7 +969,7 @@ def test_report_analytics_and_exports_mark_external_hours_not_applicable_and_dis
 
 
 def test_calibration_detail_and_dashboard_execution_expose_external_hours_applicability(lineage_case):
-    """hrs-2（校准 & 值班台）：校准样本按实例真实来源交出 processing_hours_applicable（不从模板倒推未关联样本），
+    """hrs-2（校准 & 值班台）：同零件真实自制与外协模板各自隔离并按实例真实来源交出 processing_hours_applicable，
     其下每条报工同步带出；值班台外协晚完工 2 小时保留晚完工偏差并以 basis=not_currently_evaluated 表达工时不评估。"""
     case = lineage_case
     conn = case.conn
@@ -964,13 +987,6 @@ def test_calibration_detail_and_dashboard_execution_expose_external_hours_applic
         )
     internal_id = create(case, "HRS-CAL-01")
     external_id = conn.execute("SELECT id FROM BatchOperations WHERE batch_id='HRS-CAL-01' AND seq=2").fetchone()[0]
-    # 另建一批带未关联（无模板溯源）外协工序的同零件批次，核对不从自制模板倒推适用性。
-    with TransactionManager(conn).transaction():
-        conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('HRS-CAL-UNBOUND','P1',10)")
-        unbound_external_id = conn.execute(
-            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_us) "
-            "VALUES ('HRS-CAL-UNBOUND_02','HRS-CAL-UNBOUND',2,'EXT','Anodize','external','S1',172800000000)"
-        ).lastrowid
     publish_official_plan(
         conn,
         2,
@@ -990,18 +1006,10 @@ def test_calibration_detail_and_dashboard_execution_expose_external_hours_applic
                 "start_time": "2026-09-09T10:00:00",
                 "end_time": "2026-09-09T12:00:00",
             },
-            {
-                "op_id": unbound_external_id,
-                "machine_id": None,
-                "operator_id": None,
-                "supplier_id": "S1",
-                "start_time": "2026-09-09T14:00:00",
-                "end_time": "2026-09-09T16:00:00",
-            },
         ],
     )
     conn.commit()
-    # 自制完工 1.5h；外协晚完工 2 小时（计划 12:00，实际 14:00）；未关联外协也报完工。
+    # 自制完工 1.5h；外协晚完工 2 小时（计划 12:00，实际 14:00）。
     assert (
         case.command("create", case.task(2, internal_id), case.values(10, effective_processing_hours=1.5))["result"]
         == "committed"
@@ -1014,50 +1022,51 @@ def test_calibration_detail_and_dashboard_execution_expose_external_hours_applic
         )["result"]
         == "committed"
     )
-    assert (
-        case.command(
-            "create",
-            case.task(2, unbound_external_id),
-            {"actual_start": "2026-09-09T14:00:00", "actual_end": "2026-09-09T15:00:00", "completed_quantity": 10},
-        )["result"]
-        == "committed"
-    )
 
     internal_ref = instance_for(case, internal_id)["operation_ref"]
     external_ref = instance_for(case, external_id)["operation_ref"]
-    unbound_external_ref = instance_for(case, unbound_external_id)["operation_ref"]
 
     api = FieldAPI(case)
     bp = Blueprint("hrs_calib_test", __name__)
     register_calibration_routes(bp)
     api.app.register_blueprint(bp)
     cal_list = success(api.client.get("/api/workbench/v1/calibration"))
-    cal_snap = cal_list["meta"]["snapshot_ref"]
+    cal_snap = {"as_of": cal_list["meta"]["as_of"], "source_stamp": cal_list["meta"]["source_stamp"]}
     int_tpl = next(row for row in cal_list["data"]["items"] if row["source"] == "internal")
     ext_tpl = next(row for row in cal_list["data"]["items"] if row["source"] == "external")
 
-    # 自制模板详情：含自制样本（适用）+ 同零件未关联外协样本（不适用，证明不从模板倒推！）
+    # 自制模板详情：仅含已关联自制样本（同零件真实外协模板样本严格隔离），首屏无 reports，按需接口返回 processing_hours_applicable=True
     int_detail = success(
-        api.client.get(
-            f"/api/workbench/v1/calibration/{int_tpl['suggestion_ref']}", query_string={"snapshot_ref": cal_snap}
-        )
+        api.client.get(f"/api/workbench/v1/calibration/{int_tpl['suggestion_ref']}", query_string={**cal_snap})
     )["data"]["samples"]
     by_sample = {s["sample_ref"]: s for s in int_detail}
     assert by_sample[internal_ref]["processing_hours_applicable"] is True
-    assert by_sample[internal_ref]["reports"][0]["processing_hours_applicable"] is True
-    assert by_sample[unbound_external_ref]["template_operation_ref"] is None
-    assert by_sample[unbound_external_ref]["processing_hours_applicable"] is False
-    assert by_sample[unbound_external_ref]["reports"][0]["processing_hours_applicable"] is False
-
-    # 外协模板详情：已关联但剔除的外协样本及报工均 processing_hours_applicable=False
-    ext_detail = success(
+    assert "reports" not in by_sample[internal_ref]
+    assert external_ref not in by_sample
+    int_reports = success(
         api.client.get(
-            f"/api/workbench/v1/calibration/{ext_tpl['suggestion_ref']}", query_string={"snapshot_ref": cal_snap}
+            f"/api/workbench/v1/calibration/{int_tpl['suggestion_ref']}/samples/{internal_ref}/reports",
+            query_string={**cal_snap},
         )
+    )["data"]["reports"]
+    assert int_reports[0]["processing_hours_applicable"] is True
+
+    # 外协模板详情：仅含已关联外协样本（同零件真实自制模板样本严格隔离），首屏无 reports，样本与按需报工接口均 processing_hours_applicable=False
+    ext_detail = success(
+        api.client.get(f"/api/workbench/v1/calibration/{ext_tpl['suggestion_ref']}", query_string={**cal_snap})
     )["data"]["samples"]
-    ext_sample = next(s for s in ext_detail if s["sample_ref"] == external_ref)
+    ext_by_sample = {s["sample_ref"]: s for s in ext_detail}
+    assert internal_ref not in ext_by_sample
+    ext_sample = ext_by_sample[external_ref]
     assert ext_sample["processing_hours_applicable"] is False
-    assert ext_sample["reports"][0]["processing_hours_applicable"] is False
+    assert "reports" not in ext_sample
+    ext_reports = success(
+        api.client.get(
+            f"/api/workbench/v1/calibration/{ext_tpl['suggestion_ref']}/samples/{external_ref}/reports",
+            query_string={**cal_snap},
+        )
+    )["data"]["reports"]
+    assert ext_reports[0]["processing_hours_applicable"] is False
 
     # 值班台执行偏差：外协晚完工 2 小时保留 finish_late 与 120 分钟偏差，hours.basis 为 not_currently_evaluated
     ext_item = _load_actual_item(conn, case.task(2, external_id))
@@ -1410,7 +1419,6 @@ def test_w1a_wip_continuation_cross_version_lifecycle_supplement_and_correction(
         ).fetchone()[0]
         == r1["report_ref"]
     )
-    conn.execute("DELETE FROM WorkbenchCommandReceipts")
     conn.execute("DELETE FROM OperatorMachine WHERE operator_id='O1' AND machine_id='M1'")
     conn.commit()
     v2_task1 = case.task(3, case.op_id)
@@ -1516,22 +1524,40 @@ def test_w1a_wip_continuation_cross_version_lifecycle_supplement_and_correction(
         "adopted_actual_period_changed",
     }
 
-    with pytest.raises(WorkbenchCommandRejected) as void_err:
-        case.command(
-            "report_void",
-            r1["report_ref"],
-            {
-                "original_revision_ref": c_back["revision_ref"],
-                "reason": "尝试撤销开工锚点",
-                "declared_operator": "调度员",
-            },
+    void_anchor_payload = {
+        "original_revision_ref": c_back["revision_ref"],
+        "reason": "尝试撤销开工锚点",
+        "declared_operator": "调度员",
+    }
+    api = FieldAPI(case)
+    void_preview = success(
+        api.client.post(
+            f"/api/workbench/v1/execution/reports/{r1['report_ref']}/void-preview",
+            json={"input": void_anchor_payload},
         )
-    assert void_err.value.code == "constraint_conflict"
-    assert {c["code"] for c in void_err.value.conflicts} == {
+    )["data"]
+    assert void_preview["can_confirm"] is False
+    assert void_preview["preview_ref"] is None
+    assert {c["code"] for c in void_preview["downstream_impacts"]} == {
         "adopted_execution_basis_changed",
         "adopted_actual_period_changed",
         "adopted_actual_resource_changed",
     }
+
+    # 空句柄直提走真实路由返 400 invalid_input；未知句柄直提返 409 stale_write
+    empty_token_resp = api.client.post(
+        f"/api/workbench/v1/execution/reports/{r1['report_ref']}/void",
+        json=api.body({"preview_ref": None}),
+    )
+    assert empty_token_resp.status_code == 400
+    assert empty_token_resp.get_json()["error"]["code"] == "invalid_input"
+
+    bad_preview_resp = api.client.post(
+        f"/api/workbench/v1/execution/reports/{r1['report_ref']}/void",
+        json=api.body({"preview_ref": "nonexistent-void-preview-handle1"}),
+    )
+    assert bad_preview_resp.status_code == 409
+    assert bad_preview_resp.get_json()["error"]["code"] == "stale_write"
 
     # 6) 后道 OP2 录入实际开工 11:30；更正尾单 r2 终点到 11:45 越过后道实开 → 409 downstream_time_conflict
     r_op2 = case.command(
@@ -1560,27 +1586,64 @@ def test_w1a_wip_continuation_cross_version_lifecycle_supplement_and_correction(
     assert downstream_err.value.code == "constraint_conflict"
     assert any(c["code"] == "downstream_time_conflict" for c in downstream_err.value.conflicts)
 
-    # 7) 先撤后道 OP2，再撤销 v3 新建分次 r2 并清空全部命令回执后，r1 全部多轮修订历史与 r2 撤销历史及各自 receipt_ref 仍完整读回
+    # 7) 撤单预检拿到可确认票后若同工序并发变更必报 stale_write；随后先撤后道 OP2，再撤销 v3 新建分次 r2 并清空全部命令回执后，r1 全部多轮修订历史与 r2 撤销历史及各自 receipt_ref 仍完整读回
     from core.services.execution.ledger_reader import project_loaded_operation
     from core.services.execution.projection import history_view
 
-    void_op2 = case.command(
-        "report_void",
-        r_op2["report_ref"],
-        {
-            "original_revision_ref": r_op2["revision_ref"],
-            "reason": "先撤后道再验前道尾单回执自持",
-            "declared_operator": "调度员",
-        },
+    op2_void_payload = {
+        "original_revision_ref": r_op2["revision_ref"],
+        "reason": "先撤后道再验前道尾单回执自持",
+        "declared_operator": "调度员",
+    }
+    with Flask("void-stale").app_context():
+        op2_preview = case.writer.preview_void(
+            r_op2["report_ref"], op2_void_payload, now=NOW, preview_retainer=retain_preview
+        )
+        assert op2_preview["can_confirm"] is True
+        stale_preview_ref = op2_preview["preview_ref"]
+        assert stale_preview_ref is not None
+        r_op2_concurrent = case.command(
+            "create",
+            v2_task2,
+            {
+                "actual_start": "2026-09-09T12:00:00",
+                "actual_end": "2026-09-09T12:15:00",
+                "completed_quantity": 2,
+                "effective_processing_hours": 0.25,
+                "actual_machine_ref": m1_ref,
+                "actual_operator_ref": case.ref("operator", "O2"),
+                "remark": "同工序并发新单",
+            },
+        )["data"]["rows"][0]
+        with pytest.raises(WorkbenchCommandRejected) as stale_void_err:
+            case.command(
+                "report_void",
+                r_op2["report_ref"],
+                {"preview_ref": stale_preview_ref},
+                preview_admitter=admit_preview,
+            )
+        assert stale_void_err.value.code == "stale_write"
+    assert (
+        _void_report(
+            case,
+            r_op2_concurrent["report_ref"],
+            {
+                "original_revision_ref": r_op2_concurrent["revision_ref"],
+                "reason": "清理并发新单",
+                "declared_operator": "调度员",
+            },
+        )["result"]
+        == "committed"
     )
+
+    void_op2 = _void_report(case, r_op2["report_ref"], op2_void_payload)
     assert void_op2["result"] == "committed"
-    void_r2 = case.command(
-        "report_void",
+    void_r2 = _void_report(
+        case,
         r2["report_ref"],
         {"original_revision_ref": r2["revision_ref"], "reason": "核销尾单验证回执自持", "declared_operator": "调度员"},
     )
     assert void_r2["result"] == "committed"
-    conn.execute("DELETE FROM WorkbenchCommandReceipts")
     conn.commit()
     with case.ledger.read_snapshot() as scope:
         loaded = case.ledger.load(scope, [op1_ref], comparison_task_refs={op1_ref: v2_task1})
@@ -1657,8 +1720,8 @@ def test_w1a_pause_settlement_orthogonal_matrix_and_calibration_eligibility(line
     assert case.task_projection(task_a).has_effective_pause is True
 
     # 撤掉 ra3（仍有 ra2 >= paused_at）：保持暂停已关闭
-    case.command(
-        "report_void",
+    _void_report(
+        case,
         ra3["report_ref"],
         {"original_revision_ref": ra3["revision_ref"], "reason": "撤第二复工单", "declared_operator": "班长"},
     )
@@ -1706,22 +1769,15 @@ def test_w1a_pause_settlement_orthogonal_matrix_and_calibration_eligibility(line
     assert pinned_prev.status_code == 409 and pinned_prev.get_json()["error"]["code"] == "constraint_conflict"
     pinned_stale = api.client.post(
         f"/api/workbench/v1/execution/reports/{ra2['report_ref']}/void",
-        json=api.body(
-            vp_a["write_context"],
-            {
-                "original_revision_ref": ra2["revision_ref"],
-                "reason": "撤最后复工单",
-                "declared_operator": "班长",
-            },
-        ),
+        json=api.body({"preview_ref": vp_a["preview_ref"]}),
     )
     assert pinned_stale.status_code == 409 and pinned_stale.get_json()["error"]["code"] == "stale_write"
 
     # 解除钉死后撤销 ra2：恢复暂停且清预计
     conn.execute("UPDATE Batches SET pinned=0 WHERE batch_id='PAUSE-MTX-A'")
     conn.commit()
-    case.command(
-        "report_void",
+    _void_report(
+        case,
         ra2["report_ref"],
         {"original_revision_ref": ra2["revision_ref"], "reason": "撤最后复工单", "declared_operator": "班长"},
     )
@@ -1736,8 +1792,8 @@ def test_w1a_pause_settlement_orthogonal_matrix_and_calibration_eligibility(line
             2, actual_start="2026-09-09T10:00:00", actual_end="2026-09-09T10:30:00", effective_processing_hours=0.5
         ),
     )["data"]["rows"][0]
-    case.command(
-        "report_void",
+    _void_report(
+        case,
         ra1["report_ref"],
         {"original_revision_ref": ra1["revision_ref"], "reason": "先撤首单", "declared_operator": "班长"},
     )
@@ -1756,8 +1812,8 @@ def test_w1a_pause_settlement_orthogonal_matrix_and_calibration_eligibility(line
         )
     )["data"]
     assert vp_clear["before"]["has_effective_pause"] is True and vp_clear["after"]["has_effective_pause"] is False
-    case.command(
-        "report_void",
+    _void_report(
+        case,
         ra4["report_ref"],
         {"original_revision_ref": ra4["revision_ref"], "reason": "全撤退回未报工", "declared_operator": "班长"},
     )
@@ -1816,7 +1872,7 @@ def test_w1a_pause_settlement_orthogonal_matrix_and_calibration_eligibility(line
             cal_scope,
             CalibrationQuery(),
             cal_eval.rows[0].template_operation_ref,
-            bind_snapshot=lambda _c: {"snapshot_ref": "s", "as_of": NOW.isoformat(timespec="seconds")},
+            as_of=NOW,
         )
     sample_a = next(
         s for s in suggestion_detail(cal_detail, CalibrationQuery(), as_of=NOW)["samples"] if s["sample_ref"] == ref_a
@@ -1950,17 +2006,14 @@ def test_w1a_zero_remaining_pause_block_preflight_guard_and_input_boundaries(led
     assert (clear_all_err.value.status, clear_all_err.value.code) == (422, "invalid_input")
 
     for blank_operator in ("", "   "):
-        with pytest.raises(WorkbenchCommandRejected) as void_op_err:
-            case.command(
-                "report_void",
-                r_zero["report_ref"],
-                {
-                    "original_revision_ref": r_zero["revision_ref"],
-                    "reason": "误录",
-                    "declared_operator": blank_operator,
-                },
-            )
-        assert (void_op_err.value.status, void_op_err.value.code, void_op_err.value.fields) == (
+        blank_payload = {
+            "original_revision_ref": r_zero["revision_ref"],
+            "reason": "误录",
+            "declared_operator": blank_operator,
+        }
+        with pytest.raises(WorkbenchCommandRejected) as preview_op_err:
+            _preview_void(case, r_zero["report_ref"], blank_payload)
+        assert (preview_op_err.value.status, preview_op_err.value.code, preview_op_err.value.fields) == (
             422,
             "invalid_input",
             ("declared_operator",),
@@ -2018,96 +2071,314 @@ def test_w1a_zero_remaining_pause_block_preflight_guard_and_input_boundaries(led
     assert op1_blockers[0]["disposition_target"]["operation_ref"] == op1_ref
 
 
-def test_command_replay_coordinates_in_flight_same_key_without_write_lock(tmp_path):
-    """R-08：同键正在最终写事务中提交时，过期票重试只等待同键提交落定后执行纯 SELECT 重放（零 BEGIN IMMEDIATE）；
-    同键提交成功则重放、回滚则保留原拒绝、同键异意图则报 request_key_conflict，异键不阻塞。"""
-    import logging
-    from contextlib import closing
-    from threading import Event, Thread
+def test_a04_report_void_deterministic_digest_succeeds_across_clock_advance(ledger_case):
+    """A04：撤单预览摘要排除随机 void_fact_ref 与 recorded_at，挂钟推进后确认同一 preview_ref 一次 200 提交不误 409。"""
+    from datetime import timedelta
 
-    from core.infrastructure.database import ensure_schema_on_connection, get_connection
-    from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
-    from core.services.workbench.commands import WorkbenchCommandService, admit_command_intent
+    case = ledger_case
+    task = case.task(1, case.op_id)
+    saved = case.command("create", task, case.values(2, remark="a04-void-target"))["data"]["rows"][0]
+    clock_now = [NOW]
+    case.writer.clock = lambda: clock_now[0]
+    void_payload = {
+        "original_revision_ref": saved["revision_ref"],
+        "reason": "挂钟推进后核销不误409",
+        "declared_operator": "班长",
+    }
+    with Flask("a04-void-deterministic").app_context():
+        preview = case.writer.preview_void(
+            saved["report_ref"],
+            void_payload,
+            now=clock_now[0],
+            preview_retainer=retain_preview,
+        )
+        assert preview["can_confirm"] is True and preview["preview_ref"] is not None
+        clock_now[0] = NOW + timedelta(minutes=3, seconds=17)
+        committed = case.command(
+            "report_void",
+            saved["report_ref"],
+            {"preview_ref": preview["preview_ref"]},
+            preview_admitter=admit_preview,
+        )
+    assert committed["result"] == "committed" and committed.get("receipt_ref")
+    assert case.task_projection(task).execution_state == "unreported"
 
-    db_path = str(tmp_path / "replay_coord.sqlite")
-    with closing(get_connection(db_path)) as conn_a, closing(get_connection(db_path)) as conn_b:
-        ensure_schema_on_connection(conn_a, logging.getLogger("test.replay_coord"))
-        svc_b = WorkbenchCommandService(conn_b)
-        for mode in ("success", "rollback", "mismatch"):
-            key = f"coord-replay-key-{mode}"
-            kw = dict(action="calendar.confirm", context_ref="ctx-ref", normalized_input={"preview_ref": "p1"})
-            intent = admit_command_intent(**kw)
-            entered, rejected_started, release = Event(), Event(), Event()
-            owner_out = {}
-            loser_out = {}
-            trace = []
 
-            def after_receipt(_ref, _ts):
-                entered.set()
-                assert release.wait(timeout=5)
-                if mode == "rollback":
-                    raise WorkbenchCommandRejected("stale_write", "forced rollback")
+def test_b2b_r1_a01_open_pause_clock_rollback_and_resume_orthogonal_matrix(lineage_case):
+    """R1-A01：开放态暂停零误关与正常复工/完工正交矩阵：
+    1) 校时回拨后纯补工时/数量/备注、带回相同开工改工时、撤旧 R2（剩余 R1 开工晚于回拨暂停 B）均保持 B 开放；
+    2) 满件未齐（10/10 缺完工时刻）保持 B 开放，补齐资料完工后关闭 B 为 completed；
+    3) 更正 10:00 -> 09:30 >= paused_at、表单补齐空开工至 >= paused_at、Excel 补齐空开工至 >= paused_at、
+       新开工恰等于 paused_at 均正常复工关闭 B 为 resumed。"""
+    from datetime import datetime
 
-            def run_owner():
-                try:
-                    owner_out["result"] = WorkbenchCommandService(conn_a).execute(
-                        request_key=key,
-                        **kw,
-                        admit_ticket=lambda: "ticket",
-                        guard=lambda t: t,
-                        mutate=lambda _: WorkbenchCommandOutcome("unchanged", {}, after_receipt=after_receipt),
-                    )
-                except WorkbenchCommandRejected as exc:
-                    owner_out["error"] = exc.code
+    from core.services.workbench.execution.field_report_files_codec import decode_reports, encode_reports
+    from core.services.workbench.execution.progress import WorkbenchExecutionProgressService
 
-            def fail_expired():
-                rejected_started.set()
-                raise WorkbenchCommandRejected("stale_write", "expired")
+    case = lineage_case
+    conn = case.conn
+    op_keep = create(case, "A01-KEEP")
+    op_shift = create(case, "A01-SHIFT")
+    op_form_fill = create(case, "A01-FORM")
+    op_excel_fill = create(case, "A01-EXCEL")
+    op_eq = create(case, "A01-EQ")
+    publish_official_plan(
+        conn,
+        2,
+        [
+            {"op_id": op_id, "machine_id": "M1", "operator_id": "O1", "start_time": START, "end_time": END}
+            for op_id in (op_keep, op_shift, op_form_fill, op_excel_fill, op_eq)
+        ],
+    )
+    conn.commit()
+    m1_ref = case.ref("machine", "M1")
+    o1_ref = case.ref("operator", "O1")
+    pause_at_0900 = WorkbenchExecutionProgressService(conn, clock=lambda: datetime(2026, 9, 9, 9, 0))
 
-            def run_loser():
-                check_intent = (
-                    intent
-                    if mode != "mismatch"
-                    else admit_command_intent(**{**kw, "normalized_input": {"preview_ref": "other"}})
-                )
-                try:
-                    loser_out["result"] = svc_b.admit_ticket_or_replay(
-                        request_key=key,
-                        intent=check_intent,
-                        admit_ticket=fail_expired,
-                    )
-                except WorkbenchCommandRejected as exc:
-                    loser_out["error"] = exc.code
+    def _op_ref(op_id: int) -> str:
+        return instance_for(case, op_id)["operation_ref"]
 
-            t_owner = Thread(target=run_owner)
-            t_loser = Thread(target=run_loser)
-            t_owner.start()
-            try:
-                assert entered.wait(timeout=5)
-                conn_b.set_trace_callback(trace.append)
-                # 异键过期票不因同进程另一键在途提交而阻塞，且只执行纯 SELECT
-                other_intent = admit_command_intent(**kw)
-                with pytest.raises(WorkbenchCommandRejected) as other_rej:
-                    svc_b.admit_ticket_or_replay(
-                        request_key="coord-other-key-not-writing",
-                        intent=other_intent,
-                        admit_ticket=lambda: (_ for _ in ()).throw(WorkbenchCommandRejected("stale_write", "expired")),
-                    )
-                assert other_rej.value.code == "stale_write"
-                t_loser.start()
-                assert rejected_started.wait(timeout=5)
-            finally:
-                release.set()
-                t_owner.join(timeout=5)
-                t_loser.join(timeout=5)
-            conn_b.set_trace_callback(None)
-            assert not t_owner.is_alive() and not t_loser.is_alive()
-            assert trace and all(sql.lstrip().upper().startswith("SELECT") for sql in trace), trace
-            assert "BEGIN IMMEDIATE" not in trace
-            if mode == "success":
-                assert loser_out["result"]["replayed"] is True
-                assert loser_out["result"]["receipt_ref"] == owner_out["result"]["receipt_ref"]
-            elif mode == "rollback":
-                assert owner_out["error"] == "stale_write" and loser_out["error"] == "stale_write"
-            else:
-                assert loser_out["error"] == "request_key_conflict"
+    def _pause_kind(pause_ref: str):
+        return conn.execute(
+            "SELECT closed_kind FROM OperationExecutionPauses WHERE pause_ref=?", (pause_ref,)
+        ).fetchone()[0]
+
+    # --- 1) 校时回拨后：纯补工时/数量/备注、带回相同开工改工时、撤旧 R2、满件未齐均保持 B 开放；满件资料齐全关为 completed ---
+    t_keep = case.task(2, op_keep)
+    ref_keep = _op_ref(op_keep)
+    r1 = case.command(
+        "create",
+        t_keep,
+        {
+            "actual_start": "2026-09-09T10:00:00",
+            "completed_quantity": 3,
+            "actual_machine_ref": m1_ref,
+            "actual_operator_ref": o1_ref,
+        },
+    )["data"]["rows"][0]
+    r2 = case.command(
+        "create",
+        t_keep,
+        {
+            "actual_start": "2026-09-09T10:30:00",
+            "actual_end": "2026-09-09T10:45:00",
+            "completed_quantity": 2,
+            "effective_processing_hours": 0.25,
+            "actual_machine_ref": m1_ref,
+            "actual_operator_ref": o1_ref,
+        },
+    )["data"]["rows"][0]
+    p_keep = pause_at_0900.register_pause(
+        ref_keep,
+        {**_progress_basis_for_task(case, t_keep), "reason": "校时回拨暂停B", "declared_operator": "班长"},
+        request_key="b2b-a01-keep-pause-01",
+    )["data"]["pause_ref"]
+    open_p = case.task_projection(t_keep).open_pause
+    assert open_p is not None and open_p.pause_ref == p_keep
+
+    # 1a) 纯补工时与备注（不碰 actual_start）
+    r1_s1 = case.command(
+        "supplement",
+        r1["report_ref"],
+        {
+            "original_revision_ref": r1["revision_ref"],
+            "effective_processing_hours": 0.5,
+            "remark": "纯补工时备注",
+        },
+    )["data"]["rows"][0]
+    open_p = case.task_projection(t_keep).open_pause
+    assert open_p is not None and open_p.pause_ref == p_keep
+    assert _pause_kind(p_keep) is None
+
+    # 1b) 纯改数量（不碰 actual_start）
+    r1_c1 = case.command(
+        "correct",
+        r1["report_ref"],
+        {
+            "original_revision_ref": r1_s1["revision_ref"],
+            "completed_quantity": 4,
+            "reason": "纯改数量",
+        },
+    )["data"]["rows"][0]
+    open_p = case.task_projection(t_keep).open_pause
+    assert open_p is not None and open_p.pause_ref == p_keep
+
+    # 1c) 带回相同开工 10:00 仅改工时
+    r1_c2 = case.command(
+        "correct",
+        r1["report_ref"],
+        {
+            "original_revision_ref": r1_c1["revision_ref"],
+            "actual_start": "2026-09-09T10:00:00",
+            "effective_processing_hours": 0.75,
+            "reason": "带回原开工改工时",
+        },
+    )["data"]["rows"][0]
+    open_p = case.task_projection(t_keep).open_pause
+    assert open_p is not None and open_p.pause_ref == p_keep
+
+    # 1d) 撤旧 R2（剩余 R1 开工 10:00 >= 09:00）：预检与落库均保持 B 开放
+    void_r2_in = {
+        "original_revision_ref": r2["revision_ref"],
+        "reason": "撤旧R2保留R1",
+        "declared_operator": "班长",
+    }
+    vp_r2 = _preview_void(case, r2["report_ref"], void_r2_in)
+    assert vp_r2["after"]["open_pause"] is not None and vp_r2["after"]["open_pause"]["pause_ref"] == p_keep
+    assert _void_report(case, r2["report_ref"], void_r2_in)["result"] == "committed"
+    open_p = case.task_projection(t_keep).open_pause
+    assert open_p is not None and open_p.pause_ref == p_keep
+    assert _pause_kind(p_keep) is None
+
+    # 1e) 满件未齐（10/10 件但无 actual_end，仍为 partial）保持 B 开放
+    r1_full_incomplete = case.command(
+        "correct",
+        r1["report_ref"],
+        {
+            "original_revision_ref": r1_c2["revision_ref"],
+            "completed_quantity": 10,
+            "reason": "满件但未补完工时间",
+        },
+    )["data"]["rows"][0]
+    proj_full_incomplete = case.task_projection(t_keep)
+    assert proj_full_incomplete.execution_state == "partial"
+    assert proj_full_incomplete.remaining_quantity == 0
+    assert proj_full_incomplete.open_pause is not None and proj_full_incomplete.open_pause.pause_ref == p_keep
+
+    # 1f) 补齐完工时刻后资料齐全完工：关闭 B 为 completed
+    case.command(
+        "supplement",
+        r1["report_ref"],
+        {
+            "original_revision_ref": r1_full_incomplete["revision_ref"],
+            "actual_end": "2026-09-09T11:00:00",
+            "reason": "补齐完工时刻正式完工",
+        },
+    )
+    proj_done = case.task_projection(t_keep)
+    assert proj_done.execution_state == "complete" and proj_done.open_pause is None
+    assert _pause_kind(p_keep) == "completed"
+
+    # --- 2) 更正 10:00 -> 09:30 >= paused_at(09:00) 正常复工关闭 B ---
+    t_shift = case.task(2, op_shift)
+    ref_shift = _op_ref(op_shift)
+    rs1 = case.command(
+        "create",
+        t_shift,
+        {
+            "actual_start": "2026-09-09T10:00:00",
+            "completed_quantity": 3,
+            "actual_machine_ref": m1_ref,
+            "actual_operator_ref": o1_ref,
+        },
+    )["data"]["rows"][0]
+    p_shift = pause_at_0900.register_pause(
+        ref_shift,
+        {**_progress_basis_for_task(case, t_shift), "reason": "校时回拨暂停B", "declared_operator": "班长"},
+        request_key="b2b-a01-shift-pause-01",
+    )["data"]["pause_ref"]
+    case.command(
+        "correct",
+        rs1["report_ref"],
+        {
+            "original_revision_ref": rs1["revision_ref"],
+            "actual_start": "2026-09-09T09:30:00",
+            "reason": "更正开工至09:30复工",
+        },
+    )
+    assert case.task_projection(t_shift).open_pause is None
+    assert _pause_kind(p_shift) == "resumed"
+
+    # --- 3) 表单补齐空开工至 >= paused_at(09:00) 正常复工关闭 B ---
+    t_form = case.task(2, op_form_fill)
+    ref_form = _op_ref(op_form_fill)
+    rf1 = case.command("create", t_form, {"completed_quantity": 3})["data"]["rows"][0]
+    p_form = pause_at_0900.register_pause(
+        ref_form,
+        {**_progress_basis_for_task(case, t_form), "reason": "暂停待补开工", "declared_operator": "班长"},
+        request_key="b2b-a01-form-pause-01",
+    )["data"]["pause_ref"]
+    case.command(
+        "supplement",
+        rf1["report_ref"],
+        {
+            "original_revision_ref": rf1["revision_ref"],
+            "actual_start": "2026-09-09T09:15:00",
+            "actual_machine_ref": m1_ref,
+            "actual_operator_ref": o1_ref,
+        },
+    )
+    assert case.task_projection(t_form).open_pause is None
+    assert _pause_kind(p_form) == "resumed"
+
+    # --- 4) Excel 导入补齐空开工至 >= paused_at(09:00) 正常复工关闭 B ---
+    t_excel = case.task(2, op_excel_fill)
+    ref_excel = _op_ref(op_excel_fill)
+    re1 = case.command("create", t_excel, {"completed_quantity": 3})["data"]["rows"][0]
+    p_excel = pause_at_0900.register_pause(
+        ref_excel,
+        {**_progress_basis_for_task(case, t_excel), "reason": "暂停待Excel补开工", "declared_operator": "班长"},
+        request_key="b2b-a01-excel-pause-01",
+    )["data"]["pause_ref"]
+    api = FieldAPI(case)
+    reading = api.read(query="A01-EXCEL")
+    tpl_resp = api.client.post(
+        "/api/workbench/v1/execution/files/template",
+        json={**reading["data"]["scope"]},
+    )
+    assert tpl_resp.status_code == 200
+    tpl_rows = [r["values"] for r in decode_reports(tpl_resp.data, parsed_times={})]
+    target_tpl_row = next(r for r in tpl_rows if r["report_no"] == re1["report_no"])
+    fill_bytes = encode_reports(
+        [
+            {
+                **target_tpl_row,
+                "planned_machine_label": "M1",
+                "planned_operator_label": "O1",
+                "actual_start": "2026-09-09 09:20:00",
+                "machine_label": "M1",
+                "operator_label": "O1",
+            }
+        ],
+        summaries=(),
+        metadata=(),
+    )
+    excel_prev = success(api.upload(fill_bytes))
+    assert excel_prev["data"]["can_confirm"] is True
+    excel_conf = success(
+        api.client.post("/api/workbench/v1/execution/files/confirm", json=api.confirm_body(excel_prev))
+    )
+    assert excel_conf["result"] == "committed"
+    assert case.task_projection(t_excel).open_pause is None
+    assert _pause_kind(p_excel) == "resumed"
+
+    # --- 5) 新开工恰等于 paused_at(09:00) 正常复工关闭 B ---
+    t_eq = case.task(2, op_eq)
+    ref_eq = _op_ref(op_eq)
+    case.command(
+        "create",
+        t_eq,
+        {
+            "actual_start": "2026-09-09T08:00:00",
+            "completed_quantity": 3,
+            "actual_machine_ref": m1_ref,
+            "actual_operator_ref": o1_ref,
+        },
+    )
+    p_eq = pause_at_0900.register_pause(
+        ref_eq,
+        {**_progress_basis_for_task(case, t_eq), "reason": "暂停边界校验", "declared_operator": "班长"},
+        request_key="b2b-a01-eq-pause-01",
+    )["data"]["pause_ref"]
+    case.command(
+        "create",
+        t_eq,
+        {
+            "actual_start": "2026-09-09T09:00:00",
+            "completed_quantity": 2,
+            "actual_machine_ref": m1_ref,
+            "actual_operator_ref": o1_ref,
+        },
+    )
+    assert case.task_projection(t_eq).open_pause is None
+    assert _pause_kind(p_eq) == "resumed"

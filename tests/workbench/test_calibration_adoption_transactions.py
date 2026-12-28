@@ -1,4 +1,4 @@
-"""Adoption commits, replays and competing transactions on real SQLite connections."""
+"""Adoption commits and competing transactions on real SQLite connections."""
 
 import json
 from concurrent.futures import ThreadPoolExecutor
@@ -23,13 +23,14 @@ from tests.workbench.wb_ledger_support import lineage_case as _lineage_case  # n
 from tests.workbench.wb_ledger_support import ready_adoption_case as _ready_case  # noqa: F401
 
 
-def test_confirm_commits_and_the_same_key_replays_with_an_expired_token(ready_adoption_case):
+def test_confirm_commits_and_rejects_invalid_preview_ref(ready_adoption_case):
     case = ready_adoption_case
-    write_token = token(case)
-    result = service(case.conn).confirm(case.template_ref, write_token, KEY, INTENT)
-    assert result["result"] == "committed" and not result["replayed"]
-    replayed = service(case.conn).confirm(case.template_ref, "expired-token", KEY, INTENT)
-    assert replayed == {**result, "replayed": True}
+    preview_ref = token(case)
+    result = service(case.conn).confirm(case.template_ref, KEY, {"preview_ref": preview_ref, **INTENT})
+    assert result["result"] == "committed" and result.get("receipt_ref")
+    with pytest.raises(WorkbenchCommandRejected) as rejected:
+        service(case.conn).confirm(case.template_ref, KEY + "-bad", {"preview_ref": "expired-preview-ref", **INTENT})
+    assert (rejected.value.code, rejected.value.status) == ("stale_write", 409)
 
 
 def test_http_preview_takes_no_input_and_returns_none(ready_adoption_case):
@@ -50,11 +51,11 @@ def test_http_preview_takes_no_input_and_returns_none(ready_adoption_case):
 def test_http_confirm_points_at_the_reason_or_operator_field(ready_adoption_case, field, value):
     case = ready_adoption_case
     base = "/api/workbench/v1/calibration/" + case.template_ref
-    write_token = token(case)
+    preview_ref = token(case)
     before = snapshot(case.conn)
     message = "请填写经办人（最多 100 字）；采用原因可以不填，填写时最多 2000 字。"
     response = case.client.post(
-        base + "/adopt", json={"write_token": write_token, "request_key": KEY, "input": {**INTENT, field: value}}
+        base + "/adopt", json={"request_key": KEY, "input": {"preview_ref": preview_ref, **INTENT, field: value}}
     )
     assert response.status_code == 422, response.get_json()
     error = response.get_json()["error"]
@@ -69,10 +70,10 @@ def test_http_confirm_points_at_the_reason_or_operator_field(ready_adoption_case
 def test_http_confirm_rejects_the_retired_confirm_key(ready_adoption_case):
     case = ready_adoption_case
     base = "/api/workbench/v1/calibration/" + case.template_ref
-    write_token = token(case)
+    preview_ref = token(case)
     before = snapshot(case.conn)
     response = case.client.post(
-        base + "/adopt", json={"write_token": write_token, "request_key": KEY, "input": {**INTENT, "confirm": True}}
+        base + "/adopt", json={"request_key": KEY, "input": {"preview_ref": preview_ref, **INTENT, "confirm": True}}
     )
     assert response.status_code == 400, response.get_json()
     assert response.get_json()["error"]["code"] == "invalid_input"
@@ -80,23 +81,21 @@ def test_http_confirm_rejects_the_retired_confirm_key(ready_adoption_case):
 
 
 def test_one_preview_takes_any_reason_and_operator_and_records_the_default_note_without_reason(ready_adoption_case):
-    """写票只绑定采用依据：预检后改原因或经办人不让预检过期；不填原因时落库与回执都是缺省说明。"""
+    """预检句柄只绑定采用依据：预检后改原因或经办人不让预检失效；不填原因时落库与回执都是缺省说明。"""
     case = ready_adoption_case
-    write_token = token(case)
-    result = service(case.conn).confirm(case.template_ref, write_token, KEY, {"declared_operator": " 质检员 "})
+    preview_ref = token(case)
+    result = service(case.conn).confirm(
+        case.template_ref, KEY, {"preview_ref": preview_ref, "declared_operator": " 质检员 "}
+    )
     assert result["result"] == "committed"
     assert (result["data"]["reason"], result["data"]["declared_operator"]) == ("采用实绩中位数校准定额", "质检员")
     stored = case.conn.execute("SELECT reason, declared_operator FROM WorkbenchCalibrationAdoptions").fetchone()
     assert tuple(stored) == ("采用实绩中位数校准定额", "质检员")
-    receipt = json.loads(
-        case.conn.execute("SELECT input_json FROM WorkbenchCommandReceipts WHERE request_key=?", (KEY,)).fetchone()[0]
-    )
-    assert receipt == {"reason": "采用实绩中位数校准定额", "declared_operator": "质检员"}
 
 
 def test_competing_connections_reject_second_adoption_from_same_preview(ready_adoption_case):
     case = ready_adoption_case
-    write_token = token(case)
+    preview_ref = token(case)
     barrier = Barrier(2)
 
     def worker(index):
@@ -106,7 +105,9 @@ def test_competing_connections_reject_second_adoption_from_same_preview(ready_ad
                 barrier.wait(timeout=5)
                 try:
                     return service(conn).confirm(
-                        case.template_ref, write_token, KEY if index == 0 else KEY + "-other", INTENT
+                        case.template_ref,
+                        KEY if index == 0 else KEY + "-other",
+                        {"preview_ref": preview_ref, **INTENT},
                     )
                 except WorkbenchCommandRejected as error:
                     return {"code": error.code}
@@ -119,12 +120,6 @@ def test_competing_connections_reject_second_adoption_from_same_preview(ready_ad
     assert len(successes) == 1
     assert [row for row in results if not row.get("ok")] == [{"code": "stale_write"}]
     assert case.conn.execute("SELECT count(*) FROM WorkbenchCalibrationAdoptions").fetchone()[0] == 1
-    assert (
-        case.conn.execute("SELECT count(*) FROM WorkbenchCommandReceipts WHERE action='calibration.adopt'").fetchone()[
-            0
-        ]
-        == 1
-    )
 
 
 def test_report_revision_change_rejects_preview_with_the_same_recommendation(ready_adoption_case):
@@ -150,7 +145,7 @@ def test_report_revision_change_rejects_preview_with_the_same_recommendation(rea
     assert after["validation"]["can_adopt"]
     assert after["suggestion"] == before["suggestion"]
     with pytest.raises(WorkbenchCommandRejected) as rejected:
-        service(case.conn).confirm(case.template_ref, before["write_context"]["write_token"], KEY, INTENT)
+        service(case.conn).confirm(case.template_ref, KEY, {"preview_ref": before["preview_ref"], **INTENT})
     assert rejected.value.code == "stale_write"
     assert case.conn.execute("SELECT count(*) FROM WorkbenchCalibrationAdoptions").fetchone()[0] == 0
 
@@ -158,10 +153,20 @@ def test_report_revision_change_rejects_preview_with_the_same_recommendation(rea
 def test_adoption_keeps_raw_reports_once_and_binds_source_versions(ready_adoption_case):
     case = ready_adoption_case
     preview = service(case.conn).preview(case.template_ref)
-    # 预览对外按小时给单件工时；采用依据里的入选样本存整数微秒。
+    # 预览对外只给摘要（按小时给单件工时，不下发 reports）；采用依据里的入选样本存整数微秒并保留完整 reports。
+    assert len(preview["samples"]) == 5
     assert sorted(sample["unit_hours"] for sample in preview["samples"]) == [1.0, 2.0, 3.0, 4.0, 5.0]
     assert not any("unit_us" in sample for sample in preview["samples"])
-    result = service(case.conn).confirm(case.template_ref, preview["write_context"]["write_token"], KEY, INTENT)
+    assert all("reports" not in sample for sample in preview["samples"])
+    assert all(sample["report_refs"] for sample in preview["samples"])
+    before_hours_confirmed_at = case.conn.execute(
+        "SELECT hours_confirmed_at FROM PartOperations WHERE id=?", (case.template_id,)
+    ).fetchone()[0]
+    result = service(case.conn).confirm(case.template_ref, KEY, {"preview_ref": preview["preview_ref"], **INTENT})
+    after_hours_confirmed_at = case.conn.execute(
+        "SELECT hours_confirmed_at FROM PartOperations WHERE id=?", (case.template_id,)
+    ).fetchone()[0]
+    assert after_hours_confirmed_at == before_hours_confirmed_at
     archived = case.conn.execute("SELECT evidence_json FROM WorkbenchCalibrationAdoptions").fetchone()[0]
     evidence = json.loads(archived)
     assert sorted(sample["unit_us"] for sample in evidence["samples"]) == [hours * HOUR_US for hours in (1, 2, 3, 4, 5)]
@@ -169,7 +174,7 @@ def test_adoption_keeps_raw_reports_once_and_binds_source_versions(ready_adoptio
     assert not any("unit_hours" in sample for sample in evidence["samples"])
     binding = evidence["snapshot"]
     assert binding["schema_version"] == 3 and "facts_fingerprint" not in binding and "source_revisions" not in binding
-    assert isinstance(binding["source_constraints"], list)
+    assert "source_constraints" not in binding
     assert json.loads(binding["suggestion"]["template_snapshot"]) == {
         "source_ref": case.template_ref,
         "revision": result["data"]["template_revision_before"],
@@ -187,6 +192,8 @@ def test_adoption_keeps_raw_reports_once_and_binds_source_versions(ready_adoptio
         assert not {"birth_event_id", "event_ids", "reports"}.intersection(revision["lineage"])
         assert not {"reports", "execution", "instance_snapshot"}.intersection(revision)
         assert len(sample["reports"]) == 1
+        assert sample["reports"][0]["processing_hours_applicable"] is True
+        assert len(sample["reports"][0]["correction_history"]) >= 1
     sample = evidence["samples"][0]
     impacts = adopted_quota_impacts(case.conn, sample["report_refs"][0], sample["sample_ref"])
     assert [row["adoption_ref"] for row in impacts] == [result["data"]["adoption_ref"]]
@@ -212,19 +219,28 @@ def test_stale_calibration_snapshot_after_later_report_returns_409_not_500(ready
     client = case.app.test_client()
     initial = client.get("/api/workbench/v1/calibration")
     assert initial.status_code == 200, initial.get_json()
-    snapshot_ref = initial.get_json()["meta"]["snapshot_ref"]
+    meta = initial.get_json()["meta"]
     case.now = datetime(2099, 1, 1, 12, 0, 0)
     completed(case, [4], prefix="LATER-REPORT", version=3)
-    stale = client.get("/api/workbench/v1/calibration", query_string={"snapshot_ref": snapshot_ref})
-    assert stale.status_code == 409, stale.get_json()
-    assert stale.get_json()["error"]["code"] == "snapshot_stale"
+    stale_export = client.get(
+        "/api/workbench/v1/calibration/export",
+        query_string={"format": "csv", "as_of": meta["as_of"], "source_stamp": meta["source_stamp"]},
+    )
+    assert stale_export.status_code == 409, stale_export.get_json()
+    assert stale_export.get_json()["error"]["code"] == "snapshot_stale"
+    stale_detail = client.get(
+        f"/api/workbench/v1/calibration/{case.template_ref}",
+        query_string={"as_of": meta["as_of"], "source_stamp": meta["source_stamp"]},
+    )
+    assert stale_detail.status_code == 409, stale_detail.get_json()
+    assert stale_detail.get_json()["error"]["code"] == "snapshot_stale"
 
 
 def test_confirm_reads_evidence_again_when_a_sample_report_changes_after_its_read(ready_adoption_case, monkeypatch):
     from core.services.workbench.calibration import adoption
 
     case = ready_adoption_case
-    write_token = token(case)
+    preview_ref = token(case)
     original_build, builds = adoption.build_evidence, []
 
     def build(facts):
@@ -246,7 +262,7 @@ def test_confirm_reads_evidence_again_when_a_sample_report_changes_after_its_rea
 
     monkeypatch.setattr(adoption, "build_evidence", build)
     with pytest.raises(WorkbenchCommandRejected) as rejected:
-        service(case.conn).confirm(case.template_ref, write_token, KEY, INTENT)
+        service(case.conn).confirm(case.template_ref, KEY, {"preview_ref": preview_ref, **INTENT})
     assert rejected.value.code == "stale_write"
     assert builds == [False, False]
     assert case.conn.execute("SELECT count(*) FROM WorkbenchCalibrationAdoptions").fetchone()[0] == 0
@@ -274,7 +290,7 @@ def test_confirm_builds_evidence_outside_any_transaction_while_another_writer_co
     from core.services.workbench.calibration import adoption
 
     case = ready_adoption_case
-    write_token = token(case)
+    preview_ref = token(case)
     windows, original_build = [], adoption.build_evidence
 
     def build_outside_transactions(facts):
@@ -304,11 +320,11 @@ def test_confirm_builds_evidence_outside_any_transaction_while_another_writer_co
 
     monkeypatch.setattr(adoption, "build_evidence", build_outside_transactions)
     if drifts == 1:
-        result = service(case.conn).confirm(case.template_ref, write_token, KEY, INTENT)
-        assert result["result"] == "committed" and not result["replayed"]
+        result = service(case.conn).confirm(case.template_ref, KEY, {"preview_ref": preview_ref, **INTENT})
+        assert result["result"] == "committed"
     else:
         with pytest.raises(WorkbenchCommandRejected) as rejected:
-            service(case.conn).confirm(case.template_ref, write_token, KEY, INTENT)
+            service(case.conn).confirm(case.template_ref, KEY, {"preview_ref": preview_ref, **INTENT})
         assert (rejected.value.code, rejected.value.status) == ("snapshot_stale", 409)
 
     expected_rounds = 1 if mode == "unrelated" else 2
@@ -322,7 +338,6 @@ def test_confirm_builds_evidence_outside_any_transaction_while_another_writer_co
     assert case.conn.execute("SELECT COUNT(*) FROM WorkbenchCalibrationAdoptions").fetchone()[0] == (
         1 if drifts == 1 else 0
     )
-    assert (service(case.conn).commands.repo.get(KEY) is None) is (drifts == 2)
 
 
 def test_confirm_detects_concurrent_same_template_adoption_even_when_template_quota_unchanged(
@@ -339,10 +354,12 @@ def test_confirm_detects_concurrent_same_template_adoption_even_when_template_qu
     )
     case.ids, case.reports = completed(case, [old_hours] * 5)
     # 先完成一次同定额采用，使 hours_confirmed_at 已定型，随后再次同定额并发采用不会改动任何 CALIBRATION_SOURCE_KEYS 表。
-    seed = service(case.conn).confirm(case.template_ref, token(case), "cal-same-quota-seed-00", INTENT)
+    seed = service(case.conn).confirm(
+        case.template_ref, "cal-same-quota-seed-00", {"preview_ref": token(case), **INTENT}
+    )
     assert seed["result"] == "committed"
-    write_token = token(case)
-    concurrent_token = token(case)
+    preview_ref = token(case)
+    concurrent_preview_ref = token(case)
     revs_before = read_source_revisions(case.conn, CALIBRATION_SOURCE_KEYS)
     original_require, injected = CalibrationAdoptionEvidence.require_adoptable, []
 
@@ -350,14 +367,16 @@ def test_confirm_detects_concurrent_same_template_adoption_even_when_template_qu
         original_require(evidence)
         if not injected:
             injected.append(True)
-            other = service(case.conn).confirm(case.template_ref, concurrent_token, "cal-same-quota-winner-01", INTENT)
+            other = service(case.conn).confirm(
+                case.template_ref, "cal-same-quota-winner-01", {"preview_ref": concurrent_preview_ref, **INTENT}
+            )
             assert other["result"] == "committed"
             # 模板定额与确认时间均未变，校准来源修订全部不变，全靠 latest_adoption.adoption_ref 捕获并发采用。
             assert read_source_revisions(case.conn, CALIBRATION_SOURCE_KEYS) == revs_before
 
     monkeypatch.setattr(CalibrationAdoptionEvidence, "require_adoptable", require_with_concurrent_adopt)
     with pytest.raises(WorkbenchCommandRejected) as rejected:
-        service(case.conn).confirm(case.template_ref, write_token, "cal-same-quota-loser-02", INTENT)
+        service(case.conn).confirm(case.template_ref, "cal-same-quota-loser-02", {"preview_ref": preview_ref, **INTENT})
     assert (rejected.value.code, rejected.value.status) == ("stale_write", 409)
     assert case.conn.execute("SELECT COUNT(*) FROM WorkbenchCalibrationAdoptions").fetchone()[0] == 2
 
@@ -369,23 +388,25 @@ def test_audit_records_the_commit_time_apart_from_the_evidence_time(ready_adopti
     from tests.workbench.wb_catalog_support import NOW
 
     case = ready_adoption_case
-    write_token = token(case)
+    preview_ref = token(case)
     committed_at = NOW + timedelta(minutes=7, seconds=3, microseconds=456)
     times = iter([NOW, committed_at])
-    result = service(case.conn, clock=lambda: next(times)).confirm(case.template_ref, write_token, KEY, INTENT)
+    result = service(case.conn, clock=lambda: next(times)).confirm(
+        case.template_ref, KEY, {"preview_ref": preview_ref, **INTENT}
+    )
     assert result["result"] == "committed"
     stored = case.conn.execute("SELECT generated_at, adopted_at FROM WorkbenchCalibrationAdoptions").fetchone()
     assert tuple(stored) == (NOW.isoformat(timespec="seconds"), committed_at.isoformat(timespec="seconds"))
 
 
 def test_calibration_adoption_disabled_rejects_bad_token_with_stale_write_before_503(ready_adoption_case):
-    """BM-5：标定采用未开通时，坏票先返 409 stale_write，合法票才返 503 calibration_adoption_not_connected。"""
+    """BM-5：标定采用未开通时，坏预览句柄先返 409 stale_write，合法句柄才返 503 calibration_adoption_not_connected。"""
     case = ready_adoption_case
-    valid_token = token(case)
+    valid_preview_ref = token(case)
     disabled = service(case.conn, integration_enabled=False)
     with pytest.raises(WorkbenchCommandRejected) as bad:
-        disabled.confirm(case.template_ref, "bad-calibration-token", "bm5-cal-bad-token-01", INTENT)
+        disabled.confirm(case.template_ref, "bm5-cal-bad-token-01", {"preview_ref": "bad-calibration-token", **INTENT})
     assert (bad.value.code, bad.value.status) == ("stale_write", 409)
     with pytest.raises(WorkbenchCommandRejected) as unavailable:
-        disabled.confirm(case.template_ref, valid_token, "bm5-cal-valid-token-01", INTENT)
+        disabled.confirm(case.template_ref, "bm5-cal-valid-token-01", {"preview_ref": valid_preview_ref, **INTENT})
     assert (unavailable.value.code, unavailable.value.status) == ("calibration_adoption_not_connected", 503)

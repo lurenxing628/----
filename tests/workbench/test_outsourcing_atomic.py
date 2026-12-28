@@ -4,32 +4,18 @@ import pytest
 
 from core.infrastructure.database import get_connection
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.services.workbench.commands import WorkbenchCommandService
 from tests.workbench.wb_ledger_support import original_rows
 from tests.workbench.wb_ledger_support import outsourcing_case as _outsourcing_case  # noqa: F401
 
 
-def test_double_connection_stale_and_replay_before_expired_context(outsourcing_case):
+def test_double_connection_stale_rejects_concurrent_preview(outsourcing_case):
     case = outsourcing_case
     other = get_connection(str(case.path))
     try:
         preview = case.preview(case.payload())
         key = "outsourcing-double-connection-key"
         first = case.confirm(preview, conn=other, key=key)
-        writer = case.writer()
-        replay = writer.execute(
-            preview["input"],
-            request_key=key,
-            admit_context=lambda *_: pytest.fail("committed replay must not resolve expired preview"),
-        )
-        assert replay["replayed"] is True
-        assert replay["receipt_ref"] == first["receipt_ref"]
-        receipt = WorkbenchCommandService(other).repo.get(key)
-        assert receipt is not None
-        assert WorkbenchCommandService(other).repo.public_result(receipt)["data"] == first["data"]
-        with pytest.raises(WorkbenchCommandRejected) as conflict:
-            case.confirm(preview, key=key, payload={**preview["input"], "reason": "different intent"})
-        assert conflict.value.code == "request_key_conflict"
+        assert first["result"] == "committed" and len(first["receipt_ref"]) == 32
         ref = first["data"]["outsourcing_ref"]
         update = {
             "outsourcing_ref": ref,
@@ -64,7 +50,7 @@ def test_saved_receipt_documents_enforce_size_limit_while_unrelated_part_remark_
     case.conn.execute("UPDATE Parts SET remark=? WHERE part_no='XP1'", ("x" * 2048,))
     case.conn.commit()
     with case.reader.read_snapshot():
-        targets = case.reader.targets(size=1, bind_snapshot=lambda _content: None)
+        targets = case.reader.targets(size=1)
     assert len(targets["items"]) == 1 and targets["page"]["total"] == 3
     first_preview = case.preview(case.payload())
     committed = case.confirm(first_preview, key="outsourcing-unrelated-part-remark-ok")
@@ -85,7 +71,6 @@ def test_saved_receipt_documents_enforce_size_limit_while_unrelated_part_remark_
         case.confirm(second_preview, key="outsourcing-real-document-limit")
     assert oversized.value.code == "query_too_large" and oversized.value.status == 413
     assert case.conn.execute("SELECT COUNT(*) FROM WorkbenchOutsourcingReceipts").fetchone()[0] == 1
-    assert WorkbenchCommandService(case.conn).repo.get("outsourcing-real-document-limit") is None
 
 
 def test_http_preview_enforces_its_actual_utf8_envelope_limit(outsourcing_case, monkeypatch):
@@ -103,7 +88,6 @@ def test_http_preview_enforces_its_actual_utf8_envelope_limit(outsourcing_case, 
     response = api(case, monkeypatch).post(ROOT + "/receipts/preview", json={"input": case.payload()})
     assert response.status_code == 413 and response.get_json()["error"]["code"] == "query_too_large"
     assert original_rows(case.conn) == before
-    assert case.conn.execute("SELECT COUNT(*) FROM WorkbenchCommandReceipts").fetchone()[0] == 0
 
 
 _STATE = "确认状态必须是在途或待确认。"
@@ -128,30 +112,19 @@ _STATE = "确认状态必须是在途或待确认。"
     ],
     ids=["operator", "reason", "time-shape", "time-day", "state", "planned-early", "sent-future", "state-returned"],
 )
-def test_http_preview_and_confirm_point_at_the_receipt_fields(outsourcing_case, monkeypatch, patch, paths, message):
+def test_http_preview_points_at_the_receipt_fields(outsourcing_case, monkeypatch, patch, paths, message):
     from tests.workbench.wb_ledger_support import OUTSOURCING_ROOT as ROOT
     from tests.workbench.wb_ledger_support import outsourcing_api as api
 
     case = outsourcing_case
     client = api(case, monkeypatch)
-    token = client.post(ROOT + "/receipts/preview", json={"input": case.payload()}).get_json()["data"]["write_context"][
-        "write_token"
-    ]
     before = original_rows(case.conn)
-    for path, body in (
-        (ROOT + "/receipts/preview", {"input": case.payload(**patch)}),
-        (
-            ROOT + "/receipts",
-            {"request_key": "outsourcing-field-path-01", "write_token": token, "input": case.payload(**patch)},
-        ),
-    ):
-        response = client.post(path, json=body)
-        assert response.status_code == 422, response.get_json()
-        error = response.get_json()["error"]
-        assert (error["code"], error["message"]) == ("invalid_input", message)
-        assert error["fields"] == [{"path": field, "message": message} for field in paths]
+    response = client.post(ROOT + "/receipts/preview", json={"input": case.payload(**patch)})
+    assert response.status_code == 422, response.get_json()
+    error = response.get_json()["error"]
+    assert (error["code"], error["message"]) == ("invalid_input", message)
+    assert error["fields"] == [{"path": field, "message": message} for field in paths]
     assert original_rows(case.conn) == before
-    assert case.conn.execute("SELECT COUNT(*) FROM WorkbenchCommandReceipts").fetchone()[0] == 0
 
 
 def test_concurrent_new_registration_reports_stale_write_instead_of_constraint_conflict(outsourcing_case):
@@ -305,3 +278,152 @@ def test_w1a_outsourcing_sent_time_lower_bound_after_zero_reset_and_quantity_cor
         "invalid_input",
         ("sent",),
     )
+
+
+def test_b2b_o03_o05_o07_origin_frozen_order_and_readonly_preview(outsourcing_case):
+    """O03 + O05 + O07：
+    1) O05：按真实生成的永久 operation_ref 反向绑定 seq，使准入排序后的 operation_refs 确定为 [3, 2, 1]，
+       断言 origin.operations 展示顺序严格为 [1, 2, 3]；
+    2) O03：供应商改名后，续收 preview 与 confirm 的 target 均保留原封存供应商名；
+    3) O07：基于正式计划跑真实同步到货 4+6 件预检与确认，断言 production_reports 非空且只读预检不触发 actor_provider。"""
+    from datetime import datetime
+
+    from core.services.workbench.outsourcing.commands import WorkbenchOutsourcingCommandService
+    from tests.workbench.wb_catalog_support import publish_official_plan
+    from web.routes.workbench.write_context import admit_preview, retain_preview
+
+    case = outsourcing_case
+    # 按真实生成的永久 operation_ref 字典序反向绑定 seq=(3, 2, 1)，确保 normalize_input 排序后顺序必为 [3, 2, 1]
+    op_rows = [
+        (
+            case.conn.execute("SELECT id FROM BatchOperations WHERE op_code=?", (code,)).fetchone()[0],
+            case.operation_ref(code),
+        )
+        for code in ("XO1", "XO2", "XO3")
+    ]
+    op_rows.sort(key=lambda pair: pair[1])
+    for idx, (op_id, _ref) in enumerate(op_rows, 101):
+        case.conn.execute("UPDATE BatchOperations SET seq=? WHERE id=?", (idx, op_id))
+    for seq_val, (op_id, _ref) in zip((3, 2, 1), op_rows):
+        case.conn.execute("UPDATE BatchOperations SET seq=? WHERE id=?", (seq_val, op_id))
+    seq_by_ref = {ref: seq_val for seq_val, (_op_id, ref) in zip((3, 2, 1), op_rows)}
+
+    # 新增独立外协批次 XB2 排入正式计划 v1，用于真实同步到货 4+6 件预检与确认
+    case.conn.execute(
+        "INSERT INTO Batches(batch_id, part_no, part_name, quantity, due_date, ready_date) "
+        "VALUES ('XB2', 'XP1', 'Part', 10, '2026-09-11', '2026-09-01')"
+    )
+    sync_op_id = case.conn.execute(
+        "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_id, op_type_name, source, supplier_id, ext_us) "
+        "VALUES ('XO-SYNC', 'XB2', 1, 'XT1', 'Heat treatment', 'external', 'XS1', 172800000000)"
+    ).lastrowid
+    assert sync_op_id is not None
+    publish_official_plan(
+        case.conn,
+        1,
+        [
+            {
+                "op_id": sync_op_id,
+                "machine_id": None,
+                "operator_id": None,
+                "supplier_id": "XS1",
+                "start_time": "2026-09-07T09:00:00",
+                "end_time": "2026-09-09T12:00:00",
+            }
+        ],
+    )
+    case.conn.commit()
+    sync_op_ref = case.operation_ref("XO-SYNC")
+    xb2_ref = case.entity_ref("batch", "XB2")
+
+    def _forbidden_actor() -> str:
+        raise AssertionError("readonly preview must not call actor_provider")
+
+    readonly_writer = WorkbenchOutsourcingCommandService(
+        case.conn,
+        clock=lambda: datetime(2026, 9, 10, 12, 0, 0),
+        actor_provider=_forbidden_actor,
+        preview_retainer=retain_preview,
+        preview_admitter=admit_preview,
+    )
+
+    # 1) O05：准入顺序确定为 [3, 2, 1]，origin.operations 展示顺序严格为 [1, 2, 3]
+    base_payload = case.payload()
+    merged_payload = {
+        **base_payload,
+        "target": {
+            **base_payload["target"],
+            "kind": "merged",
+            "operation_refs": [ref for _op_id, ref in op_rows],
+        },
+    }
+    ro_merged_preview = readonly_writer.preview(merged_payload, now=datetime(2026, 9, 10, 12, 0, 0))
+    assert [seq_by_ref[ref] for ref in ro_merged_preview["input"]["target"]["operation_refs"]] == [3, 2, 1]
+    assert [op["sequence"] for op in ro_merged_preview["target"]["operations"]] == [1, 2, 3]
+    orig_supplier_label = ro_merged_preview["target"]["supplier"]["label"]
+
+    committed_merged = case.confirm(ro_merged_preview, key="b2b-o03-o05-init-01")
+    merged_ref = committed_merged["data"]["outsourcing_ref"]
+    assert [op["sequence"] for op in committed_merged["data"]["target"]["operations"]] == [1, 2, 3]
+
+    # 2) O03：供应商改名后，续收预检与确认回执均保留原封存名
+    case.conn.execute("UPDATE Suppliers SET name = '改名后供应商' WHERE supplier_id = 'XS1'")
+    case.conn.commit()
+    arrival_payload = {
+        "outsourcing_ref": merged_ref,
+        "arrival_quantity": 2,
+        "arrival_at": "2026-09-08T11:00:00",
+        "sync_production_report": False,
+        "declared_operator": "收货员",
+    }
+    arr_preview = readonly_writer.preview(arrival_payload, now=datetime(2026, 9, 10, 12, 0, 0))
+    assert arr_preview["target"]["supplier"]["label"] == orig_supplier_label
+    arr_confirm = case.confirm(arr_preview, key="b2b-o03-arrival-01")
+    assert arr_confirm["data"]["target"]["supplier"]["label"] == orig_supplier_label
+    assert case.detail(merged_ref)["reported_quantities"] == {
+        ref: {"active_report_count": 0, "known_completed_quantity": 0, "unknown_quantity_count": 0}
+        for _op_id, ref in op_rows
+    }
+
+    # 3) O07：正式计划下同步到货 4+6 件：只读预检不调 actor_provider 且 production_reports 非空，确认后双单落库
+    sync_init_payload = {
+        **case.payload(),
+        "target": {
+            "kind": "single",
+            "batch_ref": xb2_ref,
+            "supplier_ref": case.entity_ref("supplier", "XS1"),
+            "operation_refs": [sync_op_ref],
+        },
+    }
+    sync_out_ref = case.confirm(
+        readonly_writer.preview(sync_init_payload, now=datetime(2026, 9, 10, 12, 0, 0)),
+        key="b2b-o07-sync-init-01",
+    )["data"]["outsourcing_ref"]
+
+    for idx, (qty, arrival_at, expected_returned, expected_state) in enumerate(
+        (
+            (4, "2026-09-08T11:00:00", 4, "partially_returned"),
+            (6, "2026-09-09T11:00:00", 10, "returned"),
+        ),
+        1,
+    ):
+        sync_arr_payload = {
+            "outsourcing_ref": sync_out_ref,
+            "arrival_quantity": qty,
+            "arrival_at": arrival_at,
+            "sync_production_report": True,
+            "declared_operator": "收货员",
+        }
+        ro_sync_preview = readonly_writer.preview(sync_arr_payload, now=datetime(2026, 9, 10, 12, 0, 0))
+        assert len(ro_sync_preview["production_reports"]) == 1
+        assert ro_sync_preview["production_reports"][0]["operation_ref"] == sync_op_ref
+        assert ro_sync_preview["production_reports"][0]["result"] == "committed"
+
+        sync_conf = case.confirm(ro_sync_preview, key=f"b2b-o07-sync-arr-{idx:02d}")
+        assert len(sync_conf["data"]["production_reports"]) == 1
+        assert sync_conf["data"]["returned_quantity"] == expected_returned
+        assert sync_conf["data"]["confirmedState"] == expected_state
+
+    assert case.detail(sync_out_ref)["reported_quantities"] == {
+        sync_op_ref: {"active_report_count": 2, "known_completed_quantity": 10, "unknown_quantity_count": 0}
+    }

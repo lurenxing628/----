@@ -378,79 +378,63 @@ def test_unversioned_non_empty_legacy_db_is_rejected_with_zero_writes(tmp_path: 
 
 
 @pytest.mark.parametrize("source_kind", ["candidate_adoption", "trial_adoption"])
-def test_history_entry_adoption_check_rejects_pending_and_accepts_direct_receipt(
+def test_schedule_history_receipt_ref_and_committed_at_utc_constraints_and_direct_lookup(
     tmp_path: Path, source_kind: str
 ) -> None:
-    import json
-
     from data.repositories.schedule_plan_query_repo import official_adoption_entry
-    from tests.workbench.wb_catalog_support import ensure_history_head
 
     db_path = build_fresh_database(tmp_path)
     conn = get_connection(str(db_path))
     request_key = "adopt-req-" + source_kind
     receipt_ref = "a" * 32
     source_ref = "f" * 48
-    ref_column = "candidate_ref" if source_kind == "candidate_adoption" else "scenario_ref"
+    plan_ref = "1" * 48
     adopted_at = "2026-10-18T17:30:00"
-    committed_at = "2026-10-18T09:30:00Z"
-    times_json = json.dumps({"adopted_at": adopted_at, "committed_at_utc": committed_at})
+    insert_sql = """
+        INSERT INTO ScheduleHistory(
+            plan_ref, adopted_at, batch_count, op_count, request_key,
+            declared_operator, application_operator, reason,
+            source_kind, source_ref, baseline_kind, baseline_captured_at,
+            baseline_captured_task_count, material_policy_json,
+            plan_start_time, plan_end_time, end_includes_point, receipt_ref
+        ) VALUES (?, ?, 1, 1, ?, '计划员', 'local', '采用', ?, ?, 'empty', ?, 0, '{}', ?, ?, 0, ?)
+    """
     try:
-        ensure_history_head(conn, 1, schedule_time="2026-10-18T08:00:00")
-        plan_ref = conn.execute("SELECT plan_ref FROM ScheduleHistory WHERE version=1").fetchone()[0]
-        with pytest.raises(sqlite3.IntegrityError):
-            conn.execute(
-                """
-                INSERT INTO WorkbenchHistoryEntries(
-                    entry_ref, timeline, source_kind, state, occurred_at, occurred_day, occurred_us,
-                    plan_ref, plan_version, request_key, selection_json, times_json, objective_json
-                ) VALUES (?, 'official', ?, 'committed', ?, '2026-10-18', 100, ?, 1, ?, '{}', ?, '{}')
-                """,
-                ("pending:" + request_key, source_kind, adopted_at, plan_ref, request_key, times_json),
-            )
-        with pytest.raises(sqlite3.IntegrityError):
-            conn.execute(
-                """
-                INSERT INTO WorkbenchHistoryEntries(
-                    entry_ref, timeline, source_kind, state, occurred_at, occurred_day, occurred_us,
-                    receipt_ref, request_key, selection_json, times_json, objective_json
-                ) VALUES (?, 'official', ?, 'committed', ?, '2026-10-18', 100, ?, ?, '{}', ?, '{}')
-                """,
-                ("adoption:" + receipt_ref, source_kind, adopted_at, receipt_ref, request_key, times_json),
-            )
-        with pytest.raises(sqlite3.IntegrityError):
-            conn.execute(
-                """
-                INSERT INTO WorkbenchHistoryEntries(
-                    entry_ref, timeline, source_kind, state, occurred_at, occurred_day, occurred_us,
-                    plan_ref, plan_version, receipt_ref, request_key, selection_json, times_json, objective_json
-                ) VALUES (?, 'official', ?, 'committed', ?, '2026-10-18', 100, ?, 999, ?, ?, '{}', ?, '{}')
-                """,
-                ("adoption:" + receipt_ref, source_kind, adopted_at, plan_ref, receipt_ref, request_key, times_json),
-            )
+        for bad_receipt in ("short", "A" * 32, "g" * 32):
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(
+                    insert_sql,
+                    (
+                        plan_ref,
+                        adopted_at,
+                        request_key,
+                        source_kind,
+                        source_ref,
+                        adopted_at,
+                        adopted_at,
+                        adopted_at,
+                        bad_receipt,
+                    ),
+                )
         conn.execute(
-            f"""
-            INSERT INTO WorkbenchHistoryEntries(
-                entry_ref, timeline, source_kind, state, occurred_at, occurred_day, occurred_us,
-                {ref_column}, plan_ref, plan_version, receipt_ref, request_key, selection_json, times_json, objective_json
-            ) VALUES (?, 'official', ?, 'committed', ?, '2026-10-18', 100, ?, ?, 1, ?, ?, '{{}}', ?, '{{}}')
-            """,
+            insert_sql,
             (
-                "adoption:" + receipt_ref,
-                source_kind,
-                adopted_at,
-                source_ref,
                 plan_ref,
-                receipt_ref,
+                adopted_at,
                 request_key,
-                times_json,
+                source_kind,
+                source_ref,
+                adopted_at,
+                adopted_at,
+                adopted_at,
+                receipt_ref,
             ),
         )
         conn.commit()
         row = dict(
             conn.execute(
-                "SELECT entry_ref, plan_ref, plan_version, receipt_ref, occurred_at, occurred_day, times_json "
-                "FROM WorkbenchHistoryEntries WHERE request_key=?",
+                "SELECT version, plan_ref, receipt_ref, committed_at_utc, adopted_at "
+                "FROM ScheduleHistory WHERE request_key=?",
                 (request_key,),
             ).fetchone()
         )
@@ -458,21 +442,15 @@ def test_history_entry_adoption_check_rejects_pending_and_accepts_direct_receipt
     finally:
         conn.close()
 
-    assert row["entry_ref"] == "adoption:" + receipt_ref
     assert row["plan_ref"] == plan_ref
-    assert row["plan_version"] == 1
     assert row["receipt_ref"] == receipt_ref
-    assert row["occurred_at"] == adopted_at
-    assert row["occurred_day"] == "2026-10-18"
-    assert json.loads(row["times_json"]) == {
-        "adopted_at": adopted_at,
-        "committed_at_utc": committed_at,
-    }
+    assert row["adopted_at"] == adopted_at
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z", row["committed_at_utc"]) is not None
     assert adopted_entry is not None
     assert (adopted_entry["receipt_ref"], adopted_entry["committed_at_utc"], adopted_entry["version"]) == (
         receipt_ref,
-        committed_at,
-        1,
+        row["committed_at_utc"],
+        row["version"],
     )
 
 
@@ -501,24 +479,46 @@ def test_run_catalog_machines_are_permanent(tmp_path: Path) -> None:
     db_path = build_fresh_database(tmp_path)
     conn = get_connection(str(db_path))
     run_ref = "b" * 48
+    candidate_ref = "c" * 48
     request_key = "req-catalog-machines-0001"
     try:
         with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
             conn.execute(
                 """INSERT INTO WorkbenchRunJobs(
                     run_ref, request_key, input_ref, normalized_input_json,
-                    revisions_json, conditions_archive_json, execution_json, dispositions_json,
-                    accepted_at, state
-                ) VALUES (?, ?, 'in-catalog-machines', '{}', '{}', '{}', '[]', '{}', '2026-10-18T08:00:00', 'queued')""",
-                (run_ref, request_key),
+                    conditions_archive_json, execution_json, dispositions_json,
+                    accepted_at, state, started_at, finished_at, run_seq, selected_candidate_ref
+                ) VALUES (
+                    ?, ?, 'in-catalog-machines', '{}', '{}', '[]', '{}',
+                    '2026-10-18T08:00:00', 'complete', '2026-10-18T08:00:01.000000',
+                    '2026-10-18T08:00:02.000000', 1, ?
+                )""",
+                (run_ref, request_key, candidate_ref),
+            )
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+            conn.execute(
+                """INSERT INTO WorkbenchRunJobs(
+                    run_ref, request_key, input_ref, normalized_input_json,
+                    conditions_archive_json, execution_json, dispositions_json,
+                    accepted_at, state, started_at, finished_at, run_seq, selected_candidate_ref
+                ) VALUES (
+                    ?, ?, 'in-catalog-machines', '{}', '{}', '[]', '{}',
+                    '2026-10-18T08:00:00.000000', 'queued', '2026-10-18T08:00:01.000000',
+                    '2026-10-18T08:00:02.000000', 1, ?
+                )""",
+                (run_ref, request_key, candidate_ref),
             )
         conn.execute(
             """INSERT INTO WorkbenchRunJobs(
                 run_ref, request_key, input_ref, normalized_input_json,
-                revisions_json, conditions_archive_json, execution_json, dispositions_json,
-                accepted_at, state
-            ) VALUES (?, ?, 'in-catalog-machines', '{}', '{}', '{}', '[]', '{}', '2026-10-18T08:00:00.000000', 'queued')""",
-            (run_ref, request_key),
+                conditions_archive_json, execution_json, dispositions_json,
+                accepted_at, state, started_at, finished_at, run_seq, selected_candidate_ref
+            ) VALUES (
+                ?, ?, 'in-catalog-machines', '{}', '{}', '[]', '{}',
+                '2026-10-18T08:00:00.000000', 'complete', '2026-10-18T08:00:01.000000',
+                '2026-10-18T08:00:02.000000', 1, ?
+            )""",
+            (run_ref, request_key, candidate_ref),
         )
         conn.execute(
             "INSERT INTO WorkbenchRunCatalogMachines(run_ref, machine_ref, label) VALUES (?, ?, 'M1')",

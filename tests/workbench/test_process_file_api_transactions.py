@@ -51,7 +51,10 @@ _BLANK_CODE = "图号不能留空。请补填后重新导入。"
     ],
 )
 def test_preview_reports_a_bad_key_cell_once(file_api, kind, content, errors):
-    rows = success(file_api.upload(kind, content.encode("utf-8-sig")))["data"]["rows"]
+    body = success(file_api.upload(kind, content.encode("utf-8-sig")))
+    assert set(body) == {"ok", "data", "meta"} and set(body["meta"]) == {"as_of"}
+    assert body["data"]["notices"] == []
+    rows = body["data"]["rows"]
     # 图号、工序号只由解码层报一次；领域层只读已准入的关键值，不再另报一条。
     assert [row["errors"] for row in rows] == [
         [{"row": number, "field": field, "code": "invalid_input", "message": message}]
@@ -72,13 +75,14 @@ def test_template_admits_format_at_route(file_api, kind, fmt, status):
 
 
 @pytest.mark.parametrize("kind", ["route"])
-def test_duplicate_confirm_replays_actual_committed_receipt(file_api, kind):
+def test_confirm_commits_new_part_and_rejects_stale_reuse(file_api, kind):
     body = file_api.file_intent(kind)
     first = success(file_api.file_post(kind, "confirm", body))
-    assert first["result"] == "committed" and first["replayed"] is False
+    assert first["result"] == "committed" and first.get("receipt_ref")
     before = file_api.snapshot()
-    receipt = success(file_api.file_post(kind, "confirm", body))
-    assert receipt == {**first, "replayed": True}
+    rejected(
+        file_api.file_post(kind, "confirm", {**body, "request_key": body["request_key"] + "-again"}), "stale_write", 409
+    )
     assert file_api.snapshot() == before
     created = next(row for row in file_api.rows("Parts") if row["part_no"] == "FILE-NEW")
     identity = next(
@@ -87,40 +91,19 @@ def test_duplicate_confirm_replays_actual_committed_receipt(file_api, kind):
         if row["kind"] == "part" and row["entity_key"] == "FILE-NEW" and row["active"]
     )
     assert created["route_raw"] == "10车削" and created["route_parsed"] == "yes"
-    assert identity["revision"] == 1
+    # 新建 Parts 得 revision=1，写入 10车削 PartOperations 经子表触碰触发器推进为 2。
+    assert identity["revision"] == 2
 
 
 @pytest.mark.parametrize("kind,row_count", [("route", 1), ("hours", 4)])
-def test_process_export_outlives_original_read_token(file_api, monkeypatch, kind, row_count):
+def test_process_export_single_step_filtered_headers_and_rows(file_api, kind, row_count):
     from core.services.workbench.process.file_codec import decode_process_file
-    from tests.workbench.wb_web_api_support import PROCESS_BASE as BASE
     from tests.workbench.wb_web_api_support import PROCESS_PART as PART
-    from web import public_token_registry
 
-    clock = [1000.0]
-    monkeypatch.setattr(public_token_registry.time, "time", lambda: clock[0])
-    body, listed = file_api.export_body(scope={"query": PART}, selection="filtered")
-    clock[0] = 1800.0
-    preview = success(file_api.file_post(kind, "export-preview", body))
-    export_ref = preview["data"]["export_ref"]
-    assert preview["data"]["row_count"] == row_count
-
-    clock[0] = 1901.0
-    rejected(
-        file_api.client.get(
-            BASE + "/entities/part", query_string={"query": PART, "size": 2, "snapshot_ref": body["snapshot_ref"]}
-        ),
-        "snapshot_stale",
-    )
-    download = file_api.download(kind, export_ref)
-    assert download.status_code == 200, download.get_json()
-    assert download.headers["X-Workbench-Snapshot-Ref"] == body["snapshot_ref"]
-    assert download.headers["X-Workbench-As-Of"] == listed["meta"]["as_of"]
+    _, download = file_api.export(kind, scope={"query": PART}, selection="filtered")
+    assert download.headers["X-Workbench-Row-Count"] == str(row_count)
     rows, _ = decode_process_file(kind, download.data, "csv")
     assert len(rows) == row_count and all(row["values"]["business_code"] == PART for row in rows)
-
-    clock[0] = 2701.0
-    rejected(file_api.download(kind, export_ref), "snapshot_stale")
 
 
 @pytest.mark.parametrize(
@@ -130,70 +113,57 @@ def test_process_export_outlives_original_read_token(file_api, monkeypatch, kind
         "UPDATE Operators SET name='改名人员' WHERE operator_id='PROC-O'",
     ],
 )
-def test_machine_or_operator_rename_keeps_process_list_and_export_current(file_api, rename):
-    # 工艺不读设备和人员：它们改名推进全域身份表的修订，但工艺列表续读、导出预检与下载都不过期。
+def test_machine_or_operator_rename_keeps_process_list_stamp_and_export_current(file_api, rename):
+    # 工艺不读设备和人员：它们改名不推进工艺详情 source_stamp，无状态列表翻页与单步导出均正常。
     file_api.execute("INSERT INTO Machines(machine_id,name) VALUES ('PROC-M','车床')")
     file_api.execute("INSERT INTO Operators(operator_id,name) VALUES ('PROC-O','张三')")
-    body, _ = file_api.export_body(selection="all", size=2)
-    preview = success(file_api.file_post("route", "export-preview", body))
+    stamp_before = file_api.detail()["meta"]["source_stamp"]
+    _, before_dl = file_api.export("route", selection="all")
     file_api.execute(rename)
-    page = file_api.client.get(
-        BASE + "/entities/part", query_string={"page": 2, "size": 2, "snapshot_ref": body["snapshot_ref"]}
-    )
+    page = file_api.client.get(BASE + "/entities/part", query_string={"page": 2, "size": 2})
     assert page.status_code == 200, page.get_json()
-    assert (
-        success(file_api.file_post("route", "export-preview", body))["data"]["row_count"]
-        == preview["data"]["row_count"]
-    )
-    download = file_api.download("route", preview["data"]["export_ref"])
-    assert download.status_code == 200, download.get_json()
+    assert file_api.detail()["meta"]["source_stamp"] == stamp_before
+    _, after_dl = file_api.export("route", selection="all")
+    assert after_dl.headers["X-Workbench-Row-Count"] == before_dl.headers["X-Workbench-Row-Count"]
 
 
 @pytest.mark.parametrize("kind,row_count", [("route", 1), ("hours", 4)])
-def test_detail_export_reuses_target_snapshot_across_unrelated_template_changes(file_api, kind, row_count):
+def test_detail_export_reads_target_across_unrelated_template_changes(file_api, kind, row_count):
     from core.services.workbench.process.file_codec import decode_process_file
     from tests.workbench.wb_web_api_support import PROCESS_PART as PART
 
     target = file_api.ref()
-    body, detail = file_api.export_body(target=target, selection="explicit", refs=[target])
+    stamp_before = file_api.detail()["meta"]["source_stamp"]
     file_api.execute("UPDATE Parts SET remark='其他零件已更新' WHERE part_no='PROC-003'")
-    preview = success(file_api.file_post(kind, "export-preview", body))
-    assert preview["data"]["row_count"] == row_count
     file_api.execute("UPDATE PartOperations SET unit_us=32400000000 WHERE part_no='PROC-004'")
-    download = file_api.download(kind, preview["data"]["export_ref"])
-    assert download.status_code == 200, download.get_json()
-    assert download.headers["X-Workbench-Snapshot-Ref"] == detail["meta"]["snapshot_ref"]
+    assert file_api.detail()["meta"]["source_stamp"] == stamp_before
+    _, download = file_api.export(kind, target=target, selection="explicit", refs=[target])
+    assert download.headers["X-Workbench-Row-Count"] == str(row_count)
     rows, _ = decode_process_file(kind, download.data, "csv")
     assert len(rows) == row_count and all(row["values"]["business_code"] == PART for row in rows)
 
 
-def test_explicit_list_export_downloads_preflighted_refs_and_rechecks_the_snapshot(file_api, monkeypatch):
-    from core.services.workbench.process import scope as process_scope
+def test_explicit_list_export_downloads_selected_refs_and_reflects_latest_state(file_api):
     from core.services.workbench.process.file_codec import decode_process_file
     from tests.workbench.wb_web_api_support import PROCESS_PART as PART
-    from web.routes.workbench import process_file_exports
 
-    body, _ = file_api.export_body(selection="explicit", refs=[file_api.ref()])
-    preview = success(file_api.file_post("route", "export-preview", body))
-    with monkeypatch.context() as patch:
-        for owner, name in ((process_file_exports, "_export_selection"), (process_scope, "check_part_ref")):
-            patch.setattr(owner, name, lambda *args: pytest.fail("下载不该再准入预检已存的范围"))
-        download = file_api.download("route", preview["data"]["export_ref"])
-    assert download.status_code == 200, download.get_json()
+    _, download = file_api.export("route", selection="explicit", refs=[file_api.ref()])
+    assert download.headers["X-Workbench-Row-Count"] == "1"
     rows, _ = decode_process_file("route", download.data, "csv")
     assert [row["values"]["business_code"] for row in rows] == [PART]
-    preview = success(file_api.file_post("route", "export-preview", body))
-    file_api.execute("UPDATE Parts SET remark='导出预检后已改' WHERE part_no=?", (PART,))
-    rejected(file_api.download("route", preview["data"]["export_ref"]), "snapshot_stale")
+    file_api.execute("UPDATE Parts SET remark='单步导出已见新备注' WHERE part_no=?", (PART,))
+    _, updated = file_api.export("route", selection="explicit", refs=[file_api.ref()])
+    updated_rows, _ = decode_process_file("route", updated.data, "csv")
+    assert updated_rows[0]["values"]["remark"] == "单步导出已见新备注"
 
 
 def test_detail_export_rejects_nontext_target_before_capture(file_api):
     target = file_api.ref()
-    body, _ = file_api.export_body(target=target, selection="explicit", refs=[target])
+    body = file_api.export_body(target=target, selection="explicit", refs=[target])
     body["target_ref"] = {"ref": target}
-    rejected(file_api.file_post("route", "export-preview", body), "invalid_input", 400)
-    bad_refs_body, _ = file_api.export_body(selection="explicit", refs=["not-a-part-ref"])
-    bad_refs = rejected(file_api.file_post("route", "export-preview", bad_refs_body), "invalid_input", 422)
+    rejected(file_api.download("route", body), "invalid_input", 400)
+    bad_refs_body = file_api.export_body(selection="explicit", refs=["not-a-part-ref"])
+    bad_refs = rejected(file_api.download("route", bad_refs_body), "invalid_input", 422)
     assert bad_refs["error"]["message"] == "请选择有效的零件记录，选择列表不能为空或重复。"
     bad_target = rejected(
         file_api.upload("route", b"bad,header\r\n1,2\r\n", target="not-a-part-ref"), "entity_not_found", 404
@@ -338,14 +308,9 @@ def test_route_previews_bind_unbound_operation_when_op_type_registered_later(fil
         if entry == "file":
             return file_api.preview_rows("route", [{"business_code": code, "route_raw": raw}])
         scope = {} if entry == "explicit" else {"query": code}
-        snap = success(file_api.client.get(BASE + "/entities/part", query_string={**scope, "size": 20}))["meta"][
-            "snapshot_ref"
-        ]
         body = {
             "refs": [file_api.ref(code=code)] if entry == "explicit" else [],
             "scope": scope,
-            "snapshot_ref": snap,
-            "page_size": 20,
         }
         return success(file_api.client.post(BASE + "/process/parts/match-op-types-preview", json=body))["data"]
 
@@ -355,8 +320,7 @@ def test_route_previews_bind_unbound_operation_when_op_type_registered_later(fil
                 f"{BASE}/process/{file_api.ref(code=code)}/route_confirm",
                 json={
                     "request_key": key,
-                    "write_token": prev["write_context"]["write_token"],
-                    "input": {"route": {"mode": "text", "route_raw": raw}, "discard_group_refs": []},
+                    "input": {"preview_ref": prev["preview_ref"], "discard_group_refs": []},
                 },
             )
         if entry == "file":
@@ -365,7 +329,6 @@ def test_route_previews_bind_unbound_operation_when_op_type_registered_later(fil
             BASE + "/process/parts/match-op-types-confirm",
             json={
                 "request_key": key,
-                "write_token": prev["write_context"]["write_token"],
                 "input": {"preview_ref": prev["preview_ref"]},
             },
         )
@@ -432,7 +395,7 @@ def test_hours_file_import_writes_operation_hours_and_merged_group_cycle(file_ap
     file_api.execute("UPDATE OpTypes SET name='数控精车' WHERE op_type_id='PROC-IN'")
     rejected(file_api.file_post("hours", "confirm", file_api.file_body(pre_rename_hours)), "stale_write", 409)
 
-    _, _, exp_dl = file_api.export("hours", selection="explicit", refs=[file_api.ref(), file_api.ref(code="PROC-003")])
+    _, exp_dl = file_api.export("hours", selection="explicit", refs=[file_api.ref(), file_api.ref(code="PROC-003")])
     from core.services.workbench.process.file_codec import decode_process_file
 
     exported_rows, _ = decode_process_file("hours", exp_dl.data, "csv")
@@ -778,8 +741,8 @@ def test_process_route_csv_roundtrips_valid_long_route_above_128kib_and_preserve
     assert success(file_api.file_post("route", "confirm", file_api.file_body(preview)))["result"] == "committed"
 
     part_ref = file_api.ref(code="LONG-CSV-01")
-    _, export_prev, download = file_api.export("route", selection="explicit", refs=[part_ref])
-    assert export_prev["data"]["row_count"] == 1
+    _, download = file_api.export("route", selection="explicit", refs=[part_ref])
+    assert download.headers["X-Workbench-Row-Count"] == "1"
     decoded, _ = decode_process_file("route", download.data, "csv")
     assert len(decoded) == 1 and len(decoded[0]["values"]["route_raw"]) > 131_072
 
@@ -809,8 +772,8 @@ def test_process_route_csv_roundtrips_valid_long_route_above_128kib_and_preserve
     assert success(file_api.file_post("route", "confirm", file_api.file_body(near_preview)))["result"] == "committed"
 
     near_ref = file_api.ref(code="NEAR-256K-01")
-    _, near_export_prev, near_download = file_api.export("route", selection="explicit", refs=[near_ref])
-    assert near_export_prev["data"]["row_count"] == 1
+    _, near_download = file_api.export("route", selection="explicit", refs=[near_ref])
+    assert near_download.headers["X-Workbench-Row-Count"] == "1"
     near_decoded, _ = decode_process_file("route", near_download.data, "csv")
     assert len(near_decoded) == 1
     assert len(near_decoded[0]["values"]["route_raw"].encode("utf-8")) == 261_392 <= MAX_ROUTE_TEXT_BYTES
@@ -859,3 +822,412 @@ def test_single_part_hours_file_rejects_a_foreign_code_and_xlsx_keeps_carriage_r
     assert len(decoded_cr) == 1 and decoded_cr[0]["errors"] == []
     assert decoded_cr[0]["values"]["route_raw"] == cr_route
     assert decoded_cr[0]["values"]["remark"] == cr_remark
+
+
+def test_route_file_rejects_whitespace_only_text_on_create_and_keeps_verbatim_roundtrip(file_api):
+    """X04：新建与更新统一拒收纯空格备注/名称，已有零件原样回导仍判 unchanged。"""
+    preview = file_api.preview_rows(
+        "route",
+        [
+            {"business_code": "WS-NEW-01", "label": "新零件", "remark": "   "},
+            {"business_code": "WS-NEW-02", "label": "   ", "remark": ""},
+            {
+                "business_code": PART,
+                "label": "轴套",
+                "route_raw": "10车削20热处理25热处理30检验",
+                "remark": "旧备注必须保留",
+            },
+        ],
+    )["data"]
+    assert preview["can_confirm"] is False
+    by_code = {row["business_code"]: row for row in preview["rows"]}
+    assert by_code["WS-NEW-01"]["result"] == "rejected"
+    assert by_code["WS-NEW-01"]["errors"][0]["field"] == "remark"
+    assert "留空格不算清除" in by_code["WS-NEW-01"]["errors"][0]["message"]
+    assert by_code["WS-NEW-02"]["result"] == "rejected"
+    assert by_code["WS-NEW-02"]["errors"][0]["field"] == "label"
+    assert by_code[PART]["result"] == "unchanged"
+
+
+def test_hours_file_permissive_merged_group_and_source_ready_checks(file_api):
+    """X06 + K14：合并外协组多行填同值放行、填异值拒收；归属未齐改单道/改组各报一次 stage_not_ready，原样回导判 unchanged。"""
+    # 1. 同组 20/25 填相同 group_total_days=6 放行落库。
+    same_prev = file_api.preview_rows(
+        "hours",
+        [
+            {"business_code": PART, "sequence": 20, "group_total_days": 6},
+            {"business_code": PART, "sequence": 25, "group_total_days": 6},
+        ],
+    )
+    assert same_prev["data"]["can_confirm"] is True, same_prev
+    assert same_prev["data"]["rows"][0]["route_summary"] is None
+    assert success(file_api.file_post("hours", "confirm", file_api.file_body(same_prev)))["result"] == "committed"
+    with file_api.database() as conn:
+        assert (
+            conn.execute("SELECT total_us FROM ExternalGroups WHERE group_id='PROC-G'").fetchone()[0] == 518_400_000_000
+        )
+
+    # 2. 同组 20/25 填异值 5 与 6 整组拒收 group_value_conflict。
+    conflict_prev = file_api.preview_rows(
+        "hours",
+        [
+            {"business_code": PART, "sequence": 20, "group_total_days": 5},
+            {"business_code": PART, "sequence": 25, "group_total_days": 6},
+        ],
+    )["data"]
+    assert conflict_prev["can_confirm"] is False
+    assert [row["sequence"] for row in conflict_prev["rows"]] == [20, 25]
+    assert all(row["errors"][0]["code"] == "group_value_conflict" for row in conflict_prev["rows"])
+
+    # 3. 通过正规业务入口构造双外协工种混合组，撤去喷涂能力形成真实半就绪合并组（10/25 序清章、20 序保留章）：
+    # 改单道或单独改 20/25 序合并组周期均报一次 stage_not_ready，25 序原值 6 天回导 unchanged，恢复能力后导入放行。
+    paint_ref = success(
+        file_api.client.post(
+            BASE + "/entities/op_type/create",
+            json={
+                "request_key": "mix-group-create-paint-op",
+                "input": {"business_code": "PROC-PAINT", "label": "喷涂", "fields": {"category": "external"}},
+            },
+        )
+    )["data"]["entity_ref"]
+    heat_ref = file_api.ref("op_type", "PROC-EX")
+
+    dual_ref = success(
+        file_api.client.post(
+            BASE + "/entities/supplier/create",
+            json={
+                "request_key": "mix-group-create-dual-supplier",
+                "input": {
+                    "business_code": "PROC-DUAL",
+                    "label": "双工种外协厂",
+                    "fields": {"default_days": 3, "status": "active"},
+                    "relationships": {"op_type_refs": [heat_ref, paint_ref]},
+                },
+            },
+        )
+    )["data"]["entity_ref"]
+
+    mix_part = "MIX-GROUP-01"
+    create_prev = file_api.preview_rows(
+        "route",
+        [{"business_code": mix_part, "label": "混合外协件", "route_raw": "10喷涂20热处理25喷涂"}],
+    )
+    assert create_prev["data"]["can_confirm"] is True, create_prev
+    assert success(file_api.file_post("route", "confirm", file_api.file_body(create_prev)))["result"] == "committed"
+
+    op_by_seq = {
+        op["sequence"]: op for op in file_api.detail(mix_part)["data"]["operations"] if op["status"] == "active"
+    }
+    file_api.confirm(
+        "source_confirm",
+        {
+            "operations": [
+                {
+                    "ref": op_by_seq[seq]["ref"],
+                    "source": "external",
+                    "op_type_ref": op_by_seq[seq]["op_type_ref"],
+                    "supplier_ref": dual_ref,
+                }
+                for seq in (10, 20, 25)
+            ],
+            "discard_group_refs": [],
+        },
+        mix_part,
+    )
+    file_api.confirm(
+        "groups_confirm",
+        {
+            "groups": [
+                {
+                    "ref": None,
+                    "operation_refs": [op_by_seq[20]["ref"], op_by_seq[25]["ref"]],
+                    "supplier_ref": dual_ref,
+                    "total_days": 6,
+                }
+            ],
+            "discard_group_refs": [],
+        },
+        mix_part,
+    )
+    seed_hours_prev = file_api.preview_rows("hours", [{"business_code": mix_part, "sequence": 10, "external_days": 3}])
+    assert seed_hours_prev["data"]["can_confirm"] is True, seed_hours_prev
+    assert success(file_api.file_post("hours", "confirm", file_api.file_body(seed_hours_prev)))["result"] in (
+        "committed",
+        "unchanged",
+    )
+
+    def _op_stamps():
+        with file_api.database() as conn:
+            return {
+                row["seq"]: (row["source_confirmed_at"] is not None, row["hours_confirmed_at"] is not None)
+                for row in conn.execute(
+                    "SELECT seq, source_confirmed_at, hours_confirmed_at FROM PartOperations "
+                    "WHERE part_no=? AND status='active' ORDER BY seq",
+                    (mix_part,),
+                )
+            }
+
+    assert _op_stamps() == {10: (True, True), 20: (True, True), 25: (True, True)}
+
+    # 撤去双工种供应商的喷涂能力：真实结算令 10、25 序清章而 20 序（热处理）保留确认章。
+    dual_rev = success(file_api.client.get(BASE + "/entities/supplier/" + dual_ref))["data"]["revision"]
+    assert (
+        success(
+            file_api.client.post(
+                BASE + "/entities/supplier/" + dual_ref + "/update",
+                json={
+                    "request_key": "mix-group-withdraw-paint",
+                    "input": {"expected_revision": dual_rev, "relationships": {"op_type_refs": [heat_ref]}},
+                },
+            )
+        )["result"]
+        == "committed"
+    )
+    assert _op_stamps() == {10: (False, False), 20: (True, True), 25: (False, False)}
+
+    unready_prev = file_api.preview_rows(
+        "hours",
+        [
+            {"business_code": mix_part, "sequence": 10, "external_days": 4},
+            {"business_code": mix_part, "sequence": 20, "group_total_days": 7},
+        ],
+    )["data"]
+    assert unready_prev["can_confirm"] is False
+    by_seq = {row["sequence"]: row for row in unready_prev["rows"]}
+    assert [e["code"] for e in by_seq[10]["errors"]] == ["stage_not_ready"]
+    assert [e["code"] for e in by_seq[20]["errors"]] == ["stage_not_ready"]
+
+    only_20_prev = file_api.preview_rows("hours", [{"business_code": mix_part, "sequence": 20, "group_total_days": 7}])[
+        "data"
+    ]
+    assert only_20_prev["can_confirm"] is False
+    assert [e["code"] for e in only_20_prev["rows"][0]["errors"]] == ["stage_not_ready"]
+
+    only_25_prev = file_api.preview_rows("hours", [{"business_code": mix_part, "sequence": 25, "group_total_days": 7}])[
+        "data"
+    ]
+    assert only_25_prev["can_confirm"] is False
+    assert [e["code"] for e in only_25_prev["rows"][0]["errors"]] == ["stage_not_ready"]
+
+    unchanged_prev = file_api.preview_rows(
+        "hours", [{"business_code": mix_part, "sequence": 25, "group_total_days": 6}]
+    )["data"]
+    assert unchanged_prev["can_confirm"] is True
+    assert unchanged_prev["rows"][0]["result"] == "unchanged"
+
+    # 恢复供应商喷涂能力并确认归属后，单道工时与合并组周期导入正常通过落库。
+    restore_rev = success(file_api.client.get(BASE + "/entities/supplier/" + dual_ref))["data"]["revision"]
+    assert (
+        success(
+            file_api.client.post(
+                BASE + "/entities/supplier/" + dual_ref + "/update",
+                json={
+                    "request_key": "mix-group-restore-paint",
+                    "input": {
+                        "expected_revision": restore_rev,
+                        "relationships": {"op_type_refs": [heat_ref, paint_ref]},
+                    },
+                },
+            )
+        )["result"]
+        == "committed"
+    )
+    assert file_api.confirm("source_confirm", file_api.source(mix_part), mix_part)["result"] in (
+        "committed",
+        "unchanged",
+    )
+    assert _op_stamps() == {10: (True, True), 20: (True, True), 25: (True, True)}
+
+    ready_prev = file_api.preview_rows(
+        "hours",
+        [
+            {"business_code": mix_part, "sequence": 10, "external_days": 4},
+            {"business_code": mix_part, "sequence": 20, "group_total_days": 7},
+        ],
+    )
+    assert ready_prev["data"]["can_confirm"] is True, ready_prev
+    assert success(file_api.file_post("hours", "confirm", file_api.file_body(ready_prev)))["result"] == "committed"
+    with file_api.database() as conn:
+        assert (
+            conn.execute("SELECT ext_us FROM PartOperations WHERE part_no=? AND seq=10", (mix_part,)).fetchone()[0]
+            == 345_600_000_000
+        )
+        assert (
+            conn.execute("SELECT total_us FROM ExternalGroups WHERE part_no=?", (mix_part,)).fetchone()[0]
+            == 604_800_000_000
+        )
+
+
+def test_route_file_display_summary_skips_confirm_and_keeps_unbound_supplier_rename_current(file_api, monkeypatch):
+    """K08：route_summary 仅在预检展示组装，改未绑定供应商名不使写票过期，确认 0 次构造 summary，且问题清单仍可下载。"""
+    from core.services.workbench.process import files as process_files_mod
+
+    # 1. 同义路线（不保存新路线，仅改备注）预检有 route_summary，但确认阶段 0 次构造 route_summary，改供应商名不使写票过期。
+    prev = file_api.preview_rows(
+        "route",
+        [
+            {
+                "business_code": PART,
+                "route_raw": "10车削20热处理25热处理30检验",
+                "remark": "仅改备注不改路线",
+            }
+        ],
+    )
+    assert prev["data"]["can_confirm"] is True
+    assert prev["data"]["rows"][0]["route_summary"] is not None
+    file_api.execute("UPDATE Suppliers SET name='热处理厂改名' WHERE supplier_id='PROC-S'")
+
+    calls = []
+    orig_summary = process_files_mod.route_summary
+
+    def _spy_summary(plan):
+        calls.append(plan)
+        return orig_summary(plan)
+
+    monkeypatch.setattr(process_files_mod, "route_summary", _spy_summary)
+    receipt = success(file_api.file_post("route", "confirm", file_api.file_body(prev)))
+    assert receipt["result"] == "committed"
+    assert calls == []
+
+    # 2. 无效路线行保留预检仍包含 route_summary.diagnostics，问题清单 CSV 可正常导出逐条诊断。
+    monkeypatch.setattr(process_files_mod, "route_summary", orig_summary)
+    bad = file_api.preview_rows("route", [{"business_code": PART, "route_raw": "10车削10检验"}])["data"]
+    assert bad["can_confirm"] is False and bad["rows"][0]["route_summary"] is not None
+    issues_resp = file_api.client.get(
+        BASE + "/process-files/route/import-errors", query_string={"preview_ref": bad["preview_ref"]}
+    )
+    assert issues_resp.status_code == 200
+    assert "重复" in issues_resp.data.decode("utf-8-sig")
+
+
+def test_process_stage_unchanged_saves_short_circuit_without_resettling(file_api, monkeypatch):
+    """K07/B03：route/groups/source/hours 四阶段原样提交均直接返回 unchanged 且跳过 settle_part_workflows。"""
+    from core.services.workbench.process import mutations as mutations_mod
+    from tests.workbench.wb_web_api_support import process_hours_input
+
+    detail = file_api.detail(PART)["data"]
+    grp = detail["external_groups"][0]
+    groups_payload = {
+        "groups": [
+            {
+                "ref": grp["ref"],
+                "operation_refs": [op["ref"] for op in detail["operations"] if op["external_group_ref"] == grp["ref"]],
+                "supplier_ref": grp["supplier_ref"],
+                "total_days": grp["total_days"],
+            }
+        ],
+        "discard_group_refs": [],
+    }
+    with file_api.database() as conn:
+        hours_payload = process_hours_input(conn, PART)
+
+    settled_calls = []
+    orig_settle = mutations_mod.settle_part_workflows
+
+    def _spy_settle(conn, part_nos, *, now):
+        settled_calls.append(list(part_nos))
+        return orig_settle(conn, part_nos, now=now)
+
+    monkeypatch.setattr(mutations_mod, "settle_part_workflows", _spy_settle)
+    assert (
+        file_api.confirm("route_confirm", {"route": file_api.route(PART), "discard_group_refs": []}, PART)["result"]
+        == "unchanged"
+    )
+    assert file_api.confirm("groups_confirm", groups_payload, PART)["result"] == "unchanged"
+    assert file_api.confirm("source_confirm", file_api.source(PART), PART)["result"] == "unchanged"
+    assert file_api.confirm("hours_confirm", hours_payload, PART)["result"] == "unchanged"
+    assert settled_calls == []
+
+
+def test_route_file_mixed_create_and_text_update_skips_redundant_settlement(file_api, monkeypatch):
+    """X07：新建无路线零件与纯改名称备注不结算工作流章，批量新建取 ref 正常，空 batch_counts 早返。"""
+    from core.services.workbench.process import file_route as file_route_mod
+    from data.repositories.workbench_process_query_repo import WorkbenchProcessQueryRepository
+
+    settled_batches = []
+    orig_settle = file_route_mod.settle_part_workflows
+
+    def _spy_settle(conn, part_nos, *, now):
+        settled_batches.append(set(part_nos))
+        return orig_settle(conn, part_nos, now=now)
+
+    monkeypatch.setattr(file_route_mod, "settle_part_workflows", _spy_settle)
+
+    mixed = file_api.preview_rows(
+        "route",
+        [
+            {"business_code": "X07-NOROUTE", "label": "无路线新件", "remark": "仅建档"},
+            {"business_code": "PROC-002", "label": "空路线改名", "remark": "纯改备注"},
+            {"business_code": "X07-WITHROUTE", "label": "带路线新件", "route_raw": "10车削"},
+        ],
+    )
+    assert mixed["data"]["can_confirm"] is True
+    receipt = success(file_api.file_post("route", "confirm", file_api.file_body(mixed)))
+    assert receipt["result"] == "committed"
+    assert settled_batches == [{"X07-WITHROUTE"}]
+    by_code = {row["business_code"]: row for row in receipt["data"]["rows"]}
+    assert by_code["X07-NOROUTE"]["entity_ref"] == file_api.ref(code="X07-NOROUTE")
+    assert by_code["X07-WITHROUTE"]["entity_ref"] == file_api.ref(code="X07-WITHROUTE")
+
+    # 纯新建无路线零件 + 纯改备注：0 次 settle_part_workflows。
+    settled_batches.clear()
+    no_route_prev = file_api.preview_rows(
+        "route",
+        [
+            {"business_code": "X07-NOROUTE-2", "label": "无路线新件二"},
+            {"business_code": "X07-NOROUTE", "remark": "再改备注"},
+        ],
+    )
+    assert success(file_api.file_post("route", "confirm", file_api.file_body(no_route_prev)))["result"] == "committed"
+    assert settled_batches == []
+    with file_api.database() as conn:
+        assert WorkbenchProcessQueryRepository(conn).batch_counts([]) == {}
+        stamp = conn.execute("SELECT route_confirmed_at FROM Parts WHERE part_no='X07-NOROUTE-2'").fetchone()[0]
+        assert stamp is None
+
+
+def test_process_detail_supplier_candidates_and_export_templates_carry_header_notes(file_api):
+    """K13 + X11：工艺详情 supplier_candidates 复用 ref 映射；三类真实导出在数据文件无批注、模板文件含表头批注与填写说明页。"""
+    from io import BytesIO
+
+    import openpyxl
+
+    from core.services.workbench.facts import file_writer as facts_writer
+    from core.services.workbench.material import file_codec as material_codec
+    from core.services.workbench.process import file_writer as process_writer
+
+    # K13
+    detail = file_api.detail(PART)["data"]
+    assert detail["supplier_candidates"] == {file_api.ref("op_type", "PROC-EX"): [file_api.ref("supplier", "PROC-S")]}
+
+    # X11：三类真实 CSV/XLSX 数据导出与模板导出行为（数据导出不带模板批注，模板导出带表头批注与填写说明页）。
+    for csv_dl, first_header in (
+        (process_writer.write_csv("route", []), "图号"),
+        (facts_writer.write_resource_file("op_type", [], "csv", template=False), "编号"),
+        (material_codec.write_material_file([], "csv", template=False), "物料编号"),
+    ):
+        assert csv_dl.content.decode("utf-8-sig").startswith(first_header)
+
+    for data_dl in (
+        process_writer.write_xlsx("route", [], template=False),
+        facts_writer.write_resource_file("op_type", [], "xlsx", template=False),
+        material_codec.write_material_file([], "xlsx", template=False),
+    ):
+        wb = openpyxl.load_workbook(BytesIO(data_dl.content))
+        try:
+            assert "填写说明" in wb.sheetnames
+            assert wb.worksheets[0]["A1"].comment is None
+        finally:
+            wb.close()
+
+    for tpl_dl in (
+        process_writer.write_xlsx("route", [], template=True),
+        facts_writer.write_resource_file("op_type", [], "xlsx", template=True),
+        material_codec.write_material_file([], "xlsx", template=True),
+    ):
+        wb = openpyxl.load_workbook(BytesIO(tpl_dl.content))
+        try:
+            assert "填写说明" in wb.sheetnames
+            assert wb.worksheets[0]["A1"].comment is not None
+        finally:
+            wb.close()

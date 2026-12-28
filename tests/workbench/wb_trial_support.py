@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from copy import deepcopy
-from datetime import date, datetime
+from datetime import datetime
 
 import pytest
 from flask import Blueprint, g
@@ -26,14 +26,12 @@ from core.services.workbench.facts.system_journal import system_journal_director
 from core.services.workbench.facts.trial_scenario_archive import load_verified_scenario_for_store
 from core.services.workbench.process.mutations import WorkbenchProcessMutationService
 from core.services.workbench.process.queries import WorkbenchProcessQueryService
-from core.services.workbench.run.worker import WorkbenchRunWorker
 from core.services.workbench.trial.adoption import WorkbenchTrialAdoptionService, WorkbenchTrialSaveAndAdoptService
 from core.services.workbench.trial.facts import trial_source_state
 from core.services.workbench.trial.scenario_view import scenario_view as project_scenario
 from core.services.workbench.trial.service import WorkbenchTrialService
 from data.repositories.workbench_identity_repo import WorkbenchIdentityRepository
 from tests._support.schema_template import clone_schema_db
-from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests._support.sqlite_connection import open_test_connection
 from tests.workbench.wb_catalog_support import (
     NOW,
@@ -45,12 +43,10 @@ from tests.workbench.wb_run_support import (
     CANDIDATE_ADOPT_INTENT,
     JobCase,
     assert_retained,
-    candidate_adopt_preview,
     candidate_adopt_service,
     candidate_connect,
     compute,
     mount_route_client,
-    stored_candidate_artifact,
 )
 from tests.workbench.wb_web_api_support import (
     make_isolated_app,
@@ -61,7 +57,7 @@ from tests.workbench.wb_web_api_support import (
 from web.routes.workbench.batches import register_batch_routes
 from web.routes.workbench.decision_history import register_decision_history_routes
 from web.routes.workbench.trial_adoption import register_trial_adoption_routes
-from web.routes.workbench.write_context import admit_write_context, issue_write_context
+from web.routes.workbench.write_context import admit_preview, retain_preview
 
 TRIAL_ADOPT_INTENT = {"reason": "Saved scenario approved", "declared_operator": "Declared planner"}
 TRIAL_ADOPT_KEY = "trial-adoption-request-0001"
@@ -75,8 +71,8 @@ def trial_connect(path, factory=sqlite3.Connection):
 def trial_service(conn):
     return WorkbenchTrialService(
         conn,
-        context_factory=issue_write_context,
-        context_admitter=admit_write_context,
+        preview_retainer=retain_preview,
+        preview_admitter=admit_preview,
         clock=lambda: NOW,
         actor_provider=lambda: "trial-local-user",
     )
@@ -161,19 +157,23 @@ def official(case, *, ids=None, start="2026-09-09T08:00:00", end="2026-09-09T11:
 
 
 def trial_candidate(case):
-    accepted = case.accept()
-    res = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
-        accepted["run_ref"], admit_claim=nullcontext(True)
-    )
-    assert res["state"] == "complete", res
-    return {"base": {"candidate_ref": res["candidates"][0]["candidate_ref"]}}
+    _, refs = compute(case)
+    return {"base": {"candidate_ref": refs[0]}}
+
+
+def trial_draft_expected(draft):
+    current = draft["baseline_freshness"]["current_official"]
+    return {
+        "expected_draft_revision": draft["revision"],
+        "expected_plan_version": current["version"] if current is not None else None,
+    }
 
 
 def trial_create(case, value=None, key="trial-create-00000001", *, scenario_ref=None):
     intent = {"base": {"scenario_ref": scenario_ref}} if scenario_ref is not None else (value or official(case))
     svc = trial_service(case.conn)
     prev = svc.preview_create(intent)
-    res = svc.create(intent, prev["write_context"]["write_token"], key)
+    res = svc.create({"preview_ref": prev["preview_ref"]}, key)
     assert res["ok"] is True
     return draft_view(svc, res["data"]["draft_ref"])
 
@@ -187,8 +187,9 @@ def trial_change(
         "operator_ref": case.ref("operator", operator) if operator else None,
         "start": start,
         "cascade_downstream": False,
+        **trial_draft_expected(draft),
     }
-    return trial_service(case.conn).change(draft["draft_ref"], val, draft["write_context"]["write_token"], key)
+    return trial_service(case.conn).change(draft["draft_ref"], val, key)
 
 
 def trial_changed(case, draft, **kwargs):
@@ -215,15 +216,16 @@ def sync_operations(case, batch_id, key):
 
     client = app.test_client()
     path = "/api/workbench/v1/entities/batch/" + case.ref("batch", batch_id)
-    snap_ref = client.get(path).get_json()["meta"]["snapshot_ref"]
-    prev = client.post(path + "/sync-preview", json={"input": {}, "snapshot_ref": snap_ref})
+    detail = client.get(path)
+    assert detail.status_code == 200, detail.get_json()
+    rev = detail.get_json()["data"]["revision"]
+    prev = client.post(path + "/sync-preview", json={"input": {"expected_batch_revision": rev}})
     assert prev.status_code == 200, prev.get_json()
     data = prev.get_json()["data"]
     ok = client.post(
         path + "/sync-confirm",
         json={
             "request_key": key,
-            "write_token": data["write_context"]["write_token"],
             "input": {"preview_ref": data["preview_ref"]},
         },
     )
@@ -239,7 +241,7 @@ def settle_part_template(conn, part_no="P1"):
         settle_part_workflows(conn, [part_no], now=NOW)
 
 
-def revise_template_hours(conn, key, operations, groups=(), part_no="P1"):
+def revise_template_hours(conn, operations, groups=(), part_no="P1"):
     changed_ops = {process_op_ref(conn, seq, part_no): fields for seq, fields in dict(operations).items()}
     days = {process_ref_for(conn, "template_external_group", gid): total for gid, total in dict(groups).items()}
     cur = process_hours_input(conn, part_no)
@@ -252,16 +254,12 @@ def revise_template_hours(conn, key, operations, groups=(), part_no="P1"):
     norm = normalize_process_input("hours_confirm", payload)
     reader = WorkbenchProcessQueryService(conn, part_ref=ident.ref)
 
-    def _guard(_t):
+    def _guard():
         with reader.read_snapshot() as scope:
             return mut.prepare_checked("hours_confirm", norm, scope.resolve(ident.ref), scope)
 
     out = WorkbenchCommandService(conn).execute(
-        request_key=key,
         action="process.hours_confirm",
-        context_ref=ident.ref,
-        normalized_input=norm,
-        admit_ticket=lambda: None,
         guard=_guard,
         mutate=lambda prep: mut.apply_prepared(prep, now=NOW),
     )
@@ -273,8 +271,8 @@ def trial_adoption_service(conn, enabled=True, *, clock=datetime.now):
     return WorkbenchTrialAdoptionService(
         conn,
         integration_enabled=enabled,
-        context_factory=issue_write_context,
-        context_admitter=admit_write_context,
+        preview_retainer=retain_preview,
+        preview_admitter=admit_preview,
         clock=clock,
     )
 
@@ -283,8 +281,8 @@ def save_and_adopt_service(conn, *, clock=datetime.now):
     return WorkbenchTrialSaveAndAdoptService(
         conn,
         integration_enabled=True,
-        context_factory=issue_write_context,
-        context_admitter=admit_write_context,
+        preview_retainer=retain_preview,
+        preview_admitter=admit_preview,
         clock=clock,
     )
 
@@ -295,8 +293,7 @@ def saved_scenario(case, value=None, *, changed=True, suffix="0001"):
         draft = trial_changed(case, draft, key="cq-trial-change-" + suffix)
     saved = trial_service(case.conn).save(
         draft["draft_ref"],
-        {"name": "Saved trial " + suffix},
-        draft["write_context"]["write_token"],
+        {"name": "Saved trial " + suffix, **trial_draft_expected(draft)},
         "cq-trial-save-" + suffix,
     )["data"]
     return read_scenario(case.conn, saved["scenario_ref"])
@@ -305,7 +302,7 @@ def saved_scenario(case, value=None, *, changed=True, suffix="0001"):
 def trial_adoption_preview(case, saved):
     res = trial_adoption_service(case.conn).preview(saved["scenario_ref"])
     assert res["validation"]["can_adopt"] is True, res
-    return res["write_context"]["write_token"]
+    return res["preview_ref"]
 
 
 def trial_adoption_api(case, enabled=True, factory=sqlite3.Connection):
@@ -346,7 +343,7 @@ def external_operation(case):
     tpl_id = case.conn.execute("SELECT id FROM PartOperations WHERE part_no='P1' AND seq=2").fetchone()[0]
     with TransactionManager(case.conn).transaction():
         writer = TemplateLineageWriter(case.conn)
-        facts = BatchFactScope(BatchFacts(case.conn, material_day=date.today().isoformat())).load()
+        facts = BatchFactScope(BatchFacts(case.conn, material_day=NOW.date().isoformat())).load()
         rows = [r for r in facts["PartOperations"] if r["id"] == tpl_id]
         groups = {r["group_id"]: r for r in facts["ExternalGroups"] if r["part_no"] == "P1"}
         writer.copy_prepared_templates(
@@ -357,77 +354,12 @@ def external_operation(case):
     return op_id
 
 
-# ---- Piece chain ----
-def piece_candidate(case):
-    unit = HOUR_US // 4
-    case.conn.execute("UPDATE Batches SET quantity=3 WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET seq=10,unit_us=? WHERE id=?", (unit, case.op_id))
-    ids = {(None, 10): case.op_id}
-    for i, piece in enumerate(("item-A", "item-B", "item-C"), 1):
-        for seq in (20, 30):
-            ids[piece, seq] = case.operation(
-                seq=seq,
-                piece_id=piece,
-                op_code=piece + "-" + str(seq),
-                unit_us=unit,
-                machine_id="M" + str(i),
-                operator_id="O" + str(i),
-            )
-    ids[None, 40] = case.operation(seq=40, unit_us=unit)
-    case.conn.commit()
-    run_ref, refs = compute(case)
-    row = case.conn.execute("SELECT * FROM WorkbenchRunJobs WHERE run_ref=?", (run_ref,)).fetchone()
-    assert row["state"] == "complete", dict(row)
-    return ids, run_ref, refs
-
-
-def artifact(case, ref):
-    return stored_candidate_artifact(case.conn, ref)
-
-
 def adopt_candidate(case, ref, key="ef-candidate-adopt-0001"):
     svc = candidate_adopt_service(case.conn)
     prev = svc.preview(ref)
     assert prev["validation"]["can_adopt"], prev
     before = trial_snapshot(case.conn)
-    res = svc.adopt(ref, prev["write_context"]["write_token"], key, CANDIDATE_ADOPT_INTENT)
-    assert res["ok"], res
-    assert_retained(before, trial_snapshot(case.conn))
-    return res
-
-
-def saved_trial(case, base, *, op_id=None):
-    draft = trial_create(case, {"base": base}, key="ef-piece-trial-create-0001")
-    assert draft["validation"]["constraints_status"] == "valid", draft["validation"]
-    op_ref = (
-        None
-        if op_id is None
-        else case.conn.execute(
-            "SELECT ref FROM WorkbenchPlanSourceRefs WHERE source_key=? AND active=1", (str(op_id),)
-        ).fetchone()[0]
-    )
-    idx = (
-        len(draft["tasks"]) - 1
-        if op_id is None
-        else next(i for i, r in enumerate(draft["tasks"]) if r["operation_ref"] == op_ref)
-    )
-    moved = trial_changed(case, draft, task=idx, start="2026-09-09T13:00:00", key="ef-piece-trial-change-0001")
-    assert moved["validation"]["constraints_status"] == "valid", moved["validation"]
-    saved = trial_service(case.conn).save(
-        moved["draft_ref"],
-        {"name": "EF exact split work"},
-        moved["write_context"]["write_token"],
-        "ef-piece-trial-save-0001",
-    )
-    return draft, moved, written_scenario(trial_service(case.conn), saved)
-
-
-def adopt_trial(case, saved, key="ef-piece-trial-adopt-0001"):
-    svc = trial_adoption_service(case.conn)
-    prev = svc.preview(saved["scenario_ref"])
-    assert prev["validation"]["can_adopt"], prev
-    before = trial_snapshot(case.conn)
-    res = svc.adopt(saved["scenario_ref"], prev["write_context"]["write_token"], key, CANDIDATE_ADOPT_INTENT)
+    res = svc.adopt(ref, key, CANDIDATE_ADOPT_INTENT)
     assert res["ok"], res
     assert_retained(before, trial_snapshot(case.conn))
     return res
@@ -476,9 +408,7 @@ def _adopt_selected(case, run_ref, request_key):
         case.conn.execute("SELECT result_json FROM WorkbenchRunReceipts WHERE run_ref=?", (run_ref,)).fetchone()[0]
     )
     cand_ref = receipt["selection"]["selected_candidate_ref"]
-    adopted = candidate_adopt_service(case.conn).adopt(
-        cand_ref, candidate_adopt_preview(case, cand_ref), request_key, CANDIDATE_ADOPT_INTENT
-    )
+    adopted = candidate_adopt_service(case.conn).adopt(cand_ref, request_key, CANDIDATE_ADOPT_INTENT)
     return cand_ref, adopted
 
 
@@ -498,7 +428,9 @@ def four_source_case(directory):
         case.conn.commit()
         saved = saved_scenario(case, {"base": {"candidate_ref": cand_ref}}, changed=False, suffix="history-0001")
         trial = trial_adoption_service(case.conn).adopt(
-            saved["scenario_ref"], trial_adoption_preview(case, saved), "history-trial-adopt-0001", TRIAL_ADOPT_INTENT
+            saved["scenario_ref"],
+            "history-trial-adopt-0001",
+            {"preview_ref": trial_adoption_preview(case, saved), **TRIAL_ADOPT_INTENT},
         )
         case.conn.execute("UPDATE WorkbenchCalendarDefaults SET periods_json=? WHERE singleton=1", (orig_periods,))
         case.conn.commit()
@@ -558,8 +490,6 @@ __all__ = [
     "TRIAL_ADOPT_INTENT",
     "TRIAL_ADOPT_KEY",
     "adopt_candidate",
-    "adopt_trial",
-    "artifact",
     "copy_case",
     "draft_view",
     "exported_history_references",
@@ -569,14 +499,12 @@ __all__ = [
     "history_read",
     "load_verified_scenario",
     "official",
-    "piece_candidate",
     "read_draft",
     "read_scenario",
     "record_template_births",
     "revise_template_hours",
     "save_and_adopt_service",
     "saved_scenario",
-    "saved_trial",
     "scenario_view",
     "settle_part_template",
     "sync_operations",

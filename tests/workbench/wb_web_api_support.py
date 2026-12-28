@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json
+import itertools
 import logging
 import shutil
 import sqlite3
@@ -31,7 +31,7 @@ from tests.workbench.wb_catalog_support import (
 from web.bootstrap import factory
 from web.bootstrap.factory import (
     _DEFERRED_DB_ENDPOINTS,
-    _MEMORY_ONLY_ENDPOINTS,
+    _DEFERRED_DB_ROUTE_ENDPOINTS,
     _SELF_GATED_ENDPOINTS,
     check_request_maintenance_gate,
 )
@@ -107,23 +107,31 @@ def _batch_detail(client, ref=None):
     return resp.get_json()
 
 
-def _batch_body(ctx, payload, key="batch-request-00000001"):
-    return {"request_key": key, "write_token": ctx["write_token"], "input": payload}
+_REQUEST_KEY_SEQ = itertools.count(1)
 
 
-def _fixture_request_key(conn, prefix):
-    return prefix + format(conn.execute("SELECT COUNT(*) FROM WorkbenchCommandReceipts").fetchone()[0] + 1, "04d")
+def _batch_body(payload, key="batch-request-00000001"):
+    return {"request_key": key, "input": payload}
+
+
+def _fixture_request_key(_conn, prefix):
+    return prefix + format(next(_REQUEST_KEY_SEQ), "04d")
 
 
 def withdraw_batch(conn, batch_id):
     client = batch_route_client(conn)
     ref = batch_ref_for(client, key=batch_id)
-    ctx = _batch_detail(client, ref)["data"]["write_context"]
+    detail = _batch_detail(client, ref)["data"]
+    plan_version = conn.execute("SELECT MAX(version) FROM ScheduleHistory").fetchone()[0]
     resp = client.post(
         BATCH_BASE + "/" + ref + "/withdraw",
         json=_batch_body(
-            ctx,
-            {"declared_operator": "fixture-operator", "reason": "改期"},
+            {
+                "declared_operator": "fixture-operator",
+                "reason": "改期",
+                "expected_batch_revision": detail["revision"],
+                "expected_plan_version": plan_version,
+            },
             _fixture_request_key(conn, "fixture-withdraw-"),
         ),
     )
@@ -135,19 +143,13 @@ def delete_batch(conn, batch_id):
     ref = batch_ref_for(client, key=batch_id)
     prev = client.post(
         BATCH_BASE + "/bulk-preview",
-        json={
-            "scope": {},
-            "snapshot_ref": batch_list_data(client)["meta"]["snapshot_ref"],
-            "input": {"action": "delete", "refs": [ref], "patch": {}},
-        },
+        json={"input": {"action": "delete", "refs": [ref], "patch": {}}},
     )
     assert prev.status_code == 200, prev.get_json()
     data = prev.get_json()["data"]
     resp = client.post(
         BATCH_BASE + "/bulk-confirm",
-        json=_batch_body(
-            data["write_context"], {"preview_ref": data["preview_ref"]}, _fixture_request_key(conn, "fixture-delete-")
-        ),
+        json=_batch_body({"preview_ref": data["preview_ref"]}, _fixture_request_key(conn, "fixture-delete-")),
     )
     assert resp.status_code == 200 and resp.get_json()["result"] == "committed", resp.get_json()
 
@@ -162,7 +164,7 @@ def batch_assert_error(response, code, status=None):
 # ---- Process query/commands/stage/file API ----
 PROCESS_BASE = "/api/workbench/v1"
 PROCESS_PART = "PROC-001"
-PROCESS_METADATA = {"WorkbenchCommandReceipts"}
+PROCESS_METADATA = set()
 SEEDED_AT = datetime(2026, 10, 18, tzinfo=timezone.utc)
 
 
@@ -317,7 +319,7 @@ class StageAPI:
     def detail(self, code=PROCESS_PART):
         resp = self.client.get(PROCESS_BASE + "/entities/part/" + self.ref(code=code))
         body = process_success(resp)
-        assert resp.headers["Cache-Control"] == "no-store" and body["meta"]["source"] == "production"
+        assert resp.headers["Cache-Control"] == "no-store" and isinstance(body["meta"]["as_of"], str)
         return body
 
     def post(self, endpoint, body, code=PROCESS_PART):
@@ -344,21 +346,26 @@ class StageAPI:
     def preview(self, action, payload, code=PROCESS_PART):
         d = self.detail(code)
         if action == "route_confirm":
-            return self.post("route-preview", {**payload["route"], "snapshot_ref": d["meta"]["snapshot_ref"]}, code)
+            return self.post("route-preview", {**payload["route"], "source_stamp": d["meta"]["source_stamp"]}, code)
         return self.post(
-            "stage-preview", {"action": action, "input": payload, "snapshot_ref": d["meta"]["snapshot_ref"]}, code
+            "stage-preview", {"action": action, "input": payload, "source_stamp": d["meta"]["source_stamp"]}, code
         )
 
     def body(self, action, payload, code=PROCESS_PART, key=None):
-        ctx = (
-            self.detail(code)["data"]["write_context"]
-            if action == "hours_confirm"
-            else process_success(self.preview(action, payload, code))["data"]["write_context"]
-        )
+        req_key = key or "stage-api-" + uuid.uuid4().hex
+        if action == "hours_confirm":
+            rev = self.detail(code)["data"]["revision"]
+            return {
+                "request_key": req_key,
+                "input": {**payload, "expected_part_revision": rev},
+            }
+        prev = process_success(self.preview(action, payload, code))["data"]
+        confirm_input = {"preview_ref": prev["preview_ref"]}
+        if action in ("route_confirm", "source_confirm") and "discard_group_refs" in payload:
+            confirm_input["discard_group_refs"] = payload["discard_group_refs"]
         return {
-            "request_key": key or "stage-api-" + uuid.uuid4().hex,
-            "write_token": ctx["write_token"],
-            "input": payload,
+            "request_key": req_key,
+            "input": confirm_input,
         }
 
     def confirm(self, action, payload, code=PROCESS_PART):
@@ -387,7 +394,6 @@ class FileAPI(StageAPI):
         d = preview["data"]
         return {
             "request_key": "file-api-" + uuid.uuid4().hex,
-            "write_token": d["write_context"]["write_token"],
             "input": {"preview_ref": d["preview_ref"], "discard_group_refs": groups or []},
         }
 
@@ -407,41 +413,28 @@ class FileAPI(StageAPI):
         assert prev["data"]["can_confirm"], prev
         return self.file_body(prev)
 
-    def export_body(self, *, scope=None, fmt="csv", selection="all", refs=None, target=None, size=2):
-        scope = {} if scope is None else scope
-        if target is None:
-            q = {k: json.dumps(v) if isinstance(v, (list, dict)) else v for k, v in scope.items() if v is not None}
-            listed = process_success(self.client.get(PROCESS_BASE + "/entities/part", query_string={**q, "size": size}))
-        else:
-            listed = process_success(self.client.get(PROCESS_BASE + "/entities/part/" + target))
+    def export_body(self, *, scope=None, fmt="csv", selection="all", refs=None, target=None):
         body = {
             "format": fmt,
             "selection": selection,
-            "scope": scope,
-            "page_size": size,
-            "snapshot_ref": listed["meta"]["snapshot_ref"],
+            "scope": {} if scope is None else scope,
         }
         if refs is not None:
             body["refs"] = refs
         if target is not None:
             body["target_ref"] = target
-        return body, listed
+        return body
 
-    def download(self, kind, export_ref, **extra):
-        return self.client.get(
-            PROCESS_BASE + "/process-files/" + kind + "/export", query_string={"export_ref": export_ref, **extra}
-        )
+    def download(self, kind, body):
+        return self.file_post(kind, "export", body)
 
     def export(self, kind, **options):
-        body, listed = self.export_body(**options)
-        prev = process_success(self.file_post(kind, "export-preview", body))
-        dl = self.download(kind, prev["data"]["export_ref"])
+        body = self.export_body(**options)
+        dl = self.download(kind, body)
         assert dl.status_code == 200 and dl.headers["Cache-Control"] == "no-store"
-        assert (
-            dl.headers["X-Workbench-Snapshot-Ref"] == body["snapshot_ref"]
-            and dl.headers["X-Workbench-As-Of"] == listed["meta"]["as_of"]
-        )
-        return body, prev, dl
+        assert dl.headers.get("X-Workbench-As-Of") and dl.headers.get("X-Workbench-Row-Count") is not None
+        assert all("snapshot" not in k.lower() for k in dl.headers.keys())
+        return body, dl
 
 
 @pytest.fixture(name="file_api")
@@ -484,15 +477,16 @@ class SystemTestAPI:
         @self.app.before_request
         def _db():
             ep = (request.method, request.path)
-            if ep in _MEMORY_ONLY_ENDPOINTS or ep in _SELF_GATED_ENDPOINTS:
+            if ep in _SELF_GATED_ENDPOINTS:
                 g.app_logger = current_app.logger
                 return
             blocked = check_request_maintenance_gate(self.app)
             if blocked is not None:
                 return blocked
             g.app_logger = current_app.logger
-            if ep not in _DEFERRED_DB_ENDPOINTS:
-                self._ensure_db()
+            if ep in _DEFERRED_DB_ENDPOINTS or request.endpoint in _DEFERRED_DB_ROUTE_ENDPOINTS:
+                return
+            self._ensure_db()
 
         @self.app.teardown_request
         def _close(_err):
@@ -521,13 +515,11 @@ class SystemTestAPI:
         assert resp.status_code == 200, resp.get_json()
         return resp.get_json()
 
-    def post(self, path, input_value, token, key="system-test-request-0001"):
-        return self.client.post(
-            SYSTEM_BASE + path, json={"request_key": key, "write_token": token, "input": input_value}
-        )
+    def post(self, path, input_value, key="system-test-request-0001"):
+        return self.client.post(SYSTEM_BASE + path, json={"request_key": key, "input": input_value})
 
-    def post_file(self, path, input_value, token):
-        return self.client.post(SYSTEM_BASE + path, json={"write_token": token, "input": input_value})
+    def post_file(self, path, input_value):
+        return self.client.post(SYSTEM_BASE + path, json={"input": input_value})
 
     def backup(self):
         return BackupManager(str(self.database), str(self.backups), logger=logging.getLogger("system-tests")).backup(
@@ -539,11 +531,9 @@ class SystemTestAPI:
 
     def file_action(self, action, row=None):
         if action == "create":
-            return self.post_file("/backups/create", {}, self.read("/backups")["data"]["create_context"]["write_token"])
+            return self.post_file("/backups/create", {})
         row = row or self.selected()
-        return self.post_file(
-            "/backups/" + action, {"backup_ref": row["backup_ref"]}, row["write_context"]["write_token"]
-        )
+        return self.post_file("/backups/" + action, {"backup_ref": row["backup_ref"]})
 
     def journal(self):
         return SystemMaintenanceJournal(str(self.journal_dir), str(self.database))
@@ -559,13 +549,11 @@ class ManagedSystemAPI(SystemTestAPI):
     def get(self, path, **query):
         return self.client.get(SYSTEM_BASE + path, query_string=query, buffered=True)
 
-    def post(self, path, input_value, token, key="system-test-request-0001"):
-        return self.client.post(
-            SYSTEM_BASE + path, json={"request_key": key, "write_token": token, "input": input_value}, buffered=True
-        )
+    def post(self, path, input_value, key="system-test-request-0001"):
+        return self.client.post(SYSTEM_BASE + path, json={"request_key": key, "input": input_value}, buffered=True)
 
-    def post_file(self, path, input_value, token):
-        return self.client.post(SYSTEM_BASE + path, json={"write_token": token, "input": input_value}, buffered=True)
+    def post_file(self, path, input_value):
+        return self.client.post(SYSTEM_BASE + path, json={"input": input_value}, buffered=True)
 
 
 @pytest.fixture(name="system_api")

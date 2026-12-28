@@ -36,14 +36,12 @@ def test_backup_create_download_and_delete_roundtrip(system_api, tmp_path):
     assert op["state"] == "succeeded"
 
     page = system_api.read("/backups")
+    assert set(page["meta"]) == {"as_of"}
     backup_rows = [row for row in page["data"]["rows"] if row["record_kind"] == "backup_file"]
     assert len(backup_rows) == 1
     row = backup_rows[0]
 
-    download = system_api.get(
-        "/backups/" + row["backup_ref"] + "/download",
-        snapshot_ref=page["meta"]["snapshot_ref"],
-    )
+    download = system_api.get("/backups/" + row["backup_ref"] + "/download")
     assert download.status_code == 200
     dl_path = tmp_path / "download.db"
     dl_path.write_bytes(download.get_data())
@@ -218,18 +216,15 @@ def test_verified_restore_recovers_wal_database_and_requires_restart(system_api,
 
 
 def test_over_2000_journal_records_list_cross_page_download_and_recovery_view(system_api):
-    """超过 2000 条合法维护记录下：受管宿主列表、跨页验票、跨页选第二页备份下载与恢复页最近 20 条均正常工作。"""
+    """超过 2000 条合法维护记录下：受管宿主无状态分页、免读票跨页选第二页备份下载与恢复页最近 20 条均正常工作。"""
     import os
 
     from core.shared.strict_json import canonical_json
 
     for idx in range(11):
-        listed = system_api.get("/backups", record_kind="backup_file", page="1", page_size="10")
-        assert listed.status_code == 200, listed.get_json()
-        token = listed.get_json()["data"]["create_context"]["write_token"]
         created = system_api.client.post(
             "/api/workbench/v1/system/backups/create",
-            json={"write_token": token, "input": {"note": f"backup-note-{idx:02d}"}},
+            json={"input": {"note": f"backup-note-{idx:02d}"}},
         )
         assert created.status_code == 200, created.get_json()
         created.close()
@@ -258,12 +253,13 @@ def test_over_2000_journal_records_list_cross_page_download_and_recovery_view(sy
         }
         (system_api.journal_dir / f"{job_ref}.json").write_bytes(canonical_json(payload).encode("utf-8"))
 
-    # 1) 备份文件第 1/2 页共用同一 snapshot_ref，下载第 2 页备份时前端固定发 page=1 也能命中。
+    # 1) 备份文件免读票跨页分页，下载第 2 页备份免读票也能直接命中
     p1 = system_api.get("/backups", record_kind="backup_file", page="1", page_size="10")
     assert p1.status_code == 200, p1.get_json()
-    snap = p1.get_json()["meta"]["snapshot_ref"]
-    assert p1.get_json()["data"]["page"]["total"] == 11
-    p2 = system_api.get("/backups", record_kind="backup_file", page="2", page_size="10", snapshot_ref=snap)
+    p1_json = p1.get_json()
+    assert set(p1_json["meta"]) == {"as_of"}
+    assert p1_json["data"]["page"]["total"] == 11
+    p2 = system_api.get("/backups", record_kind="backup_file", page="2", page_size="10")
     assert p2.status_code == 200, p2.get_json()
     p2_row = p2.get_json()["data"]["rows"][0]
     assert p2_row["note"].startswith("backup-note-")
@@ -272,20 +268,27 @@ def test_over_2000_journal_records_list_cross_page_download_and_recovery_view(sy
         record_kind="backup_file",
         page="1",
         page_size="10",
-        snapshot_ref=snap,
     )
     assert dl.status_code == 200
     assert dl.get_data().startswith(b"SQLite format 3\x00")
     dl.close()
 
-    # 2) 维护事件 >2000 条正常翻到第 200 页；后台新增记录后旧 snapshot_ref 全筛选集验票报 409。
+    # 删掉第 2 页最后 1 份备份后总页数由 2 缩为 1：旧页号 2 与深页 99 均自动夹取到实页 1 并正常物化 10 条记录
+    deleted = system_api.file_action("delete", p2_row)
+    assert deleted.status_code == 200, deleted.get_json()
+    for stale_page in ("2", "99"):
+        clamped = system_api.get("/backups", record_kind="backup_file", page=stale_page, page_size="10")
+        assert clamped.status_code == 200, clamped.get_json()
+        clamped_data = clamped.get_json()["data"]
+        assert clamped_data["page"] == {"number": 1, "size": 10, "total": 10, "pages": 1}
+        assert len(clamped_data["rows"]) == 10
+
+    # 2) 维护事件 >2000 条免读票翻到第 200 页；后台新增记录后列表直接反映最新总数
     ev1 = system_api.get("/backups", record_kind="maintenance_event", page="1", page_size="10")
     assert ev1.status_code == 200, ev1.get_json()
-    ev_snap = ev1.get_json()["meta"]["snapshot_ref"]
-    assert ev1.get_json()["data"]["page"]["total"] >= 2012
-    ev200 = system_api.get(
-        "/backups", record_kind="maintenance_event", page="200", page_size="10", snapshot_ref=ev_snap
-    )
+    ev_total_before = ev1.get_json()["data"]["page"]["total"]
+    assert ev_total_before >= 2012
+    ev200 = system_api.get("/backups", record_kind="maintenance_event", page="200", page_size="10")
     assert ev200.status_code == 200 and len(ev200.get_json()["data"]["rows"]) == 10
 
     extra_ref = f"{0x900001:032x}"
@@ -310,8 +313,9 @@ def test_over_2000_journal_records_list_cross_page_download_and_recovery_view(sy
         "note": "",
     }
     (system_api.journal_dir / f"{extra_ref}.json").write_bytes(canonical_json(extra_payload).encode("utf-8"))
-    stale = system_api.get("/backups", record_kind="maintenance_event", page="1", page_size="10", snapshot_ref=ev_snap)
-    assert stale.status_code == 409 and stale.get_json()["error"]["code"] == "snapshot_stale"
+    ev_after = system_api.get("/backups", record_kind="maintenance_event", page="1", page_size="10")
+    assert ev_after.status_code == 200
+    assert ev_after.get_json()["data"]["page"]["total"] == ev_total_before + 1
 
     # 3) 恢复页在 >2000 条记录下不报容量溢出，完整列出最近 20 条记录。
     host = system_api.app.extensions["workbench_system_restore_host"]
@@ -369,30 +373,28 @@ def test_unreadable_backup_dir_stays_ready_and_self_heals_while_journal_damage_s
         os.chmod(backups_dir, 0o700)
 
 
-def test_config_save_preserves_replay_and_stops_host_on_unfinished_journal(system_api):
-    """设置保存：前置回执重放不受未决影响；新提交遇真实未决记录在维护窗准入边界 503 拒收并停宿主。"""
+def test_config_save_validates_digest_and_stops_host_on_unfinished_journal(system_api):
+    """设置保存：按 expected_config_digest 乐观校验；新提交遇真实未决记录在维护窗准入边界 503 拒收并停宿主。"""
     from datetime import datetime
 
     from web.runtime_host import MAINTENANCE_ADMISSION_HEADER, MAINTENANCE_ADMISSION_REJECTED
 
     cfg = system_api.read("/config")["data"]
-    updated = {**cfg["values"], "auto_backup_keep_days": 14}
-    saved = system_api.post("/config/save", updated, cfg["write_context"]["write_token"], key="cfg-save-replay-0001")
+    updated = {**cfg["values"], "auto_backup_keep_days": 14, "expected_config_digest": cfg["config_digest"]}
+    saved = system_api.post("/config/save", updated, key="cfg-save-valid-0001")
     assert saved.status_code == 200, saved.get_json()
+
+    stale = system_api.post("/config/save", updated, key="cfg-save-stale-0001")
+    assert stale.status_code == 409 and stale.get_json()["error"]["code"] == "stale_write"
 
     journal = system_api.journal()
     scope = journal.readiness().database_scope
     journal.begin("create", database_scope=scope, now=datetime.now())
 
-    replayed = system_api.post("/config/save", updated, cfg["write_context"]["write_token"], key="cfg-save-replay-0001")
-    assert replayed.status_code == 200, replayed.get_json()
-    assert system_api.read("/restore-host")["data"]["host"]["state"] == "ready"
-
     fresh_cfg = system_api.read("/config")["data"]
     blocked = system_api.post(
         "/config/save",
-        {**fresh_cfg["values"], "auto_backup_keep_days": 21},
-        fresh_cfg["write_context"]["write_token"],
+        {**fresh_cfg["values"], "auto_backup_keep_days": 21, "expected_config_digest": fresh_cfg["config_digest"]},
         key="cfg-save-new-0002",
     )
     assert blocked.status_code == 503, blocked.get_json()
@@ -400,3 +402,112 @@ def test_config_save_preserves_replay_and_stops_host_on_unfinished_journal(syste
     assert blocked.headers.get(MAINTENANCE_ADMISSION_HEADER) == MAINTENANCE_ADMISSION_REJECTED
     host_obj = system_api.app.extensions["workbench_system_restore_host"]
     assert host_obj.static_status()["state"] == "recovery_required"
+
+
+def test_system_logs_window_ref_r2_oob_precheck_r7_zero_db_and_stale_eviction(system_api, monkeypatch):
+    """系统日志独立窗契约（R2 + R7 + 真实 32 窗 LRU 淘汰）：
+    - 满 32 窗时插入无窗越界 page=99 / 999 均返回 400 invalid_input 且 0 占窗（不挤出 W1）；
+    - 持有效 W1 翻第 2 页、热越界 400、条件变更 409 与导出 CSV 全程 0 次开 TransactionManager / 0 次重扫日志；
+    - 热读 W1 刷新其 LRU 位置后新开 W33：W2 翻页与 CSV 均 409 snapshot_stale，W1 仍 200 可用。"""
+    from web.routes.workbench import system_reads
+
+    with closing(system_api.connect()) as conn, conn:
+        conn.executemany(
+            "INSERT INTO OperationLogs(log_level, module, action, detail) VALUES ('INFO', 'system_test', ?, ?)",
+            [(f"act-{i:02d}", f"detail-{i:02d}") for i in range(25)],
+        )
+
+    # 依次真实首读建立满容 32 个日志窗 W1..W32
+    windows = []
+    for _ in range(32):
+        resp = system_api.get("/logs", page="1", page_size="10")
+        assert resp.status_code == 200, resp.get_json()
+        doc = resp.get_json()
+        assert set(doc["meta"]) == {"as_of"}
+        ref = doc["data"]["log_window_ref"]
+        assert isinstance(ref, str) and ref
+        assert doc["data"]["page"]["pages"] >= 3
+        assert len(doc["data"]["rows"]) == 10
+        windows.append((ref, doc["meta"]["as_of"]))
+    assert len({ref for ref, _ in windows}) == 32
+    w1_ref, w1_as_of = windows[0]
+    w2_ref, _w2_as_of = windows[1]
+    w3_ref, w3_as_of = windows[2]
+
+    # R2：32 窗已满时冷读越界 page=99 与 999 均先验返 400 invalid_input，绝不占用槽位（否则 W1 将被挤出）
+    for oob_page in ("99", "999"):
+        cold_oob = system_api.get("/logs", page=oob_page, page_size="10")
+        assert cold_oob.status_code == 400
+        assert cold_oob.get_json()["error"]["code"] == "invalid_input"
+
+    # R7 + R2：持有效 W1 热越界 400、条件变更 409、翻第 2 页与导出 CSV 全程 0 次开 TransactionManager / 0 次重扫日志
+    tx_opens = [0]
+    disk_scans = [0]
+    orig_tx_cls = system_reads.TransactionManager
+    orig_log_records = system_reads.log_records
+
+    def spy_tx_cls(conn):
+        tx_opens[0] += 1
+        return orig_tx_cls(conn)
+
+    def spy_log_records(*args, **kwargs):
+        disk_scans[0] += 1
+        return orig_log_records(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(system_reads, "TransactionManager", spy_tx_cls)
+        mp.setattr(system_reads, "log_records", spy_log_records)
+
+        warm_oob = system_api.get("/logs", page="999", page_size="10", log_window_ref=w1_ref)
+        assert warm_oob.status_code == 400
+        assert warm_oob.get_json()["error"]["code"] == "invalid_input"
+
+        scope_mismatch = system_api.get("/logs", page="1", page_size="10", level="ERROR", log_window_ref=w1_ref)
+        assert scope_mismatch.status_code == 409
+        assert scope_mismatch.get_json()["error"]["code"] == "snapshot_stale"
+
+        p2 = system_api.get("/logs", page="2", page_size="10", log_window_ref=w1_ref)
+        assert p2.status_code == 200, p2.get_json()
+        p2_json = p2.get_json()
+        assert p2_json["data"]["log_window_ref"] == w1_ref
+        assert len(p2_json["data"]["rows"]) == 10
+        assert p2_json["meta"]["as_of"] == w1_as_of
+
+        csv_resp = system_api.get("/logs/export/csv", log_window_ref=w1_ref)
+        assert csv_resp.status_code == 200
+        csv_bytes = csv_resp.get_data()
+        assert csv_bytes.startswith(b"\xef\xbb\xbf") and len(csv_bytes) > 10
+        csv_resp.close()
+
+    assert tx_opens[0] == 0
+    assert disk_scans[0] == 0
+
+    # 新开第 33 个窗口 W33：因 W1 已被热读刷新至最近使用，真实 LRU 必须淘汰 W2 而保留 W1
+    w33 = system_api.get("/logs", page="1", page_size="10")
+    assert w33.status_code == 200, w33.get_json()
+
+    w2_page = system_api.get("/logs", page="2", page_size="10", log_window_ref=w2_ref)
+    assert w2_page.status_code == 409
+    assert w2_page.get_json()["error"]["code"] == "snapshot_stale"
+    w2_csv = system_api.get("/logs/export/csv", log_window_ref=w2_ref)
+    assert w2_csv.status_code == 409
+    assert w2_csv.get_json()["error"]["code"] == "snapshot_stale"
+
+    w1_alive_page = system_api.get("/logs", page="2", page_size="10", log_window_ref=w1_ref)
+    assert w1_alive_page.status_code == 200, w1_alive_page.get_json()
+    assert w1_alive_page.get_json()["meta"]["as_of"] == w1_as_of
+    w1_alive_csv = system_api.get("/logs/export/csv", log_window_ref=w1_ref)
+    assert w1_alive_csv.status_code == 200
+    assert w1_alive_csv.get_data().startswith(b"\xef\xbb\xbf")
+    w1_alive_csv.close()
+
+    # 热越界零占窗守恒：W33 仅能淘汰 1 个最久未用窗口（W2），W3 必须仍在窗内
+    w3_alive_page = system_api.get("/logs", page="2", page_size="10", log_window_ref=w3_ref)
+    assert w3_alive_page.status_code == 200, w3_alive_page.get_json()
+    assert w3_alive_page.get_json()["meta"]["as_of"] == w3_as_of
+
+    # 伪造 log_window_ref 返 409 snapshot_stale
+    for path in ("/logs", "/logs/export/csv"):
+        forged = system_api.get(path, log_window_ref="forged-window-ref-invalid")
+        assert forged.status_code == 409
+        assert forged.get_json()["error"]["code"] == "snapshot_stale"

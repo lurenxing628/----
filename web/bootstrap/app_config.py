@@ -1,6 +1,20 @@
 import os
+from typing import Optional
+
+from flask import Request
 
 from core.models.workbench_table_descriptor import DEFAULT_IMPORT_BYTE_LIMIT
+
+BACKUP_IMPORT_PATH = "/api/workbench/v1/system/backups/import"
+BACKUP_MAX_UPLOAD_BYTES = 512 * 1024 * 1024
+
+
+class ApsRequest(Request):
+    @property
+    def max_content_length(self) -> Optional[int]:
+        if self.method == "POST" and self.path == BACKUP_IMPORT_PATH:
+            return BACKUP_MAX_UPLOAD_BYTES
+        return super().max_content_length
 
 
 class Config:

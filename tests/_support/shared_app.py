@@ -101,13 +101,12 @@ def _restore_base_extensions(slot: _SharedAppSlot) -> None:
     install_wall_clock(app, datetime.now)
 
 
-def _ensure_dirs(database_path: str, log_dir: str, backup_dir: str, template_dir: str) -> None:
+def _ensure_dirs(database_path: str, log_dir: str, backup_dir: str) -> None:
     db_dir = os.path.dirname(database_path)
     if db_dir:
         os.makedirs(db_dir, exist_ok=True)
     os.makedirs(log_dir, exist_ok=True)
     os.makedirs(backup_dir, exist_ok=True)
-    os.makedirs(template_dir, exist_ok=True)
 
 
 def _rebind_gate(gate: WorkbenchRequestLifecycle, new_db_path: str) -> None:
@@ -148,14 +147,13 @@ def _rebind_shared_app(slot: _SharedAppSlot) -> None:
 
     base_dir = str(slot.base_config["BASE_DIR"])
     paths = resolve_runtime_paths(base_dir)
-    _ensure_dirs(paths.database_path, paths.log_dir, paths.backup_dir, paths.excel_template_dir)
+    _ensure_dirs(paths.database_path, paths.log_dir, paths.backup_dir)
 
     app.config.clear()
     app.config.update(slot.base_config)
     app.config["DATABASE_PATH"] = paths.database_path
     app.config["LOG_DIR"] = paths.log_dir
     app.config["BACKUP_DIR"] = paths.backup_dir
-    app.config["EXCEL_TEMPLATE_DIR"] = paths.excel_template_dir
     app.config["WORKBENCH_SYSTEM_JOURNAL_DIR"] = system_journal_directory(paths.database_path)
     explicit_secret = os.environ.get("SECRET_KEY")
     if explicit_secret:

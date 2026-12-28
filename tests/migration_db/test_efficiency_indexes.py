@@ -23,7 +23,6 @@ from core.services.workbench.facts.production_capture import (
 from data.repositories.batch_operation_repo import BatchOperationRepository
 from data.repositories.workbench_process_query_repo import WorkbenchProcessQueryRepository
 from data.repositories.workbench_run_query_repo import WorkbenchRunHistoryQueryRepository
-from data.repositories.workbench_run_repo import WorkbenchRunRepository
 from tests._support.production_facts_dump import production_facts
 from tests._support.sqlite_connection import ensure_schema
 from tests.workbench.wb_ledger_support import outsourcing_case as _outsourcing_case  # noqa: F401
@@ -46,43 +45,39 @@ def _run(
     accepted,
     *,
     time=None,
-    revisions_json='{"revisions":{"parts":1},"schema":[]}',
+    state="complete",
     conditions_archive_json='{"synthetic":"saved input"}',
 ):
     """Use real journal tables and triggers; timestamps deliberately retain their original precision."""
     ref, request_key = f"{number:048x}", f"efficiency-run-{number:04d}"
+    candidate_ref = f"{number + 100:048x}"
+    receipt_ref = f"{number + 200:048x}"
+    end_time = accepted if time is None else time
     conn.execute(
         """INSERT INTO WorkbenchRunJobs(
             run_ref, request_key, input_ref, normalized_input_json,
-            revisions_json, conditions_archive_json, execution_json, dispositions_json,
-            accepted_at, state
-        ) VALUES (?, ?, ?, ?, ?, ?, '[]', '{}', ?, 'queued')""",
+            conditions_archive_json, execution_json, dispositions_json,
+            accepted_at, state, started_at, finished_at, run_seq, selected_candidate_ref
+        ) VALUES (?, ?, ?, ?, ?, '[]', '{}', ?, ?, ?, ?, ?, ?)""",
         (
             ref,
             request_key,
             "input-" + ref,
             content_text({"saved": number}),
-            revisions_json,
             conditions_archive_json,
             accepted,
+            state,
+            end_time,
+            end_time,
+            number,
+            candidate_ref,
         ),
     )
-    if time is not None:
-        executor_ref = f"{number + 100:048x}"
-        receipt_ref = f"{number + 200:048x}"
-        conn.execute(
-            "UPDATE WorkbenchRunJobs SET state='running', executor_ref=?, started_at=? WHERE run_ref=?",
-            (executor_ref, time, ref),
-        )
-        conn.execute(
-            "INSERT INTO WorkbenchRunReceipts(receipt_ref, run_ref, state, result_json, recorded_at) "
-            'VALUES (?, ?, \'complete\', \'{"state":"complete","candidates":[],"error":null}\', ?)',
-            (receipt_ref, ref, time),
-        )
-        conn.execute(
-            "UPDATE WorkbenchRunJobs SET state='complete', finished_at=?, error_json='null' WHERE run_ref=?",
-            (time, ref),
-        )
+    conn.execute(
+        "INSERT INTO WorkbenchRunReceipts(receipt_ref, run_ref, state, result_json, recorded_at) "
+        'VALUES (?, ?, ?, \'{"state":"complete","candidates":[],"error":null}\', ?)',
+        (receipt_ref, ref, state, end_time),
+    )
     return ref
 
 
@@ -91,22 +86,20 @@ def _run(
 def test_history_uses_single_layer_sort_indexes_without_temp_btree(indexed_db, field, order):
     _path, conn = indexed_db
     values = (
-        (1, "2026-10-17T08:00:00.100000"),
-        (9, "2026-10-17T08:00:00.100000"),
-        (3, "2026-10-17T08:00:00.090000"),
-        (8, "2026-10-17T08:00:00.000000"),
-        (4, "2026-10-17T08:00:00.000000"),
-        (6, "2026-10-18T08:00:00.090000"),
-        (2, "2026-10-18T08:00:01.000000"),
-        (7, None),
-        (5, None),
+        (1, "2026-10-17T08:00:00.100000", "complete"),
+        (9, "2026-10-17T08:00:00.100000", "complete"),
+        (3, "2026-10-17T08:00:00.090000", "complete"),
+        (8, "2026-10-17T08:00:00.000000", "complete"),
+        (4, "2026-10-17T08:00:00.000000", "complete"),
+        (6, "2026-10-18T08:00:00.090000", "complete"),
+        (2, "2026-10-18T08:00:01.000000", "complete"),
+        (7, "2026-10-17T08:00:02.000000", "partial"),
+        (5, "2026-10-17T08:00:02.000000", "partial"),
     )
     recorded = []
-    for number, time in values:
-        accepted = time if time is not None else "2026-10-17T08:00:02.000000"
-        ref = _run(conn, number, accepted, time=time)
-        state = "complete" if time is not None else "queued"
-        recorded.append((ref, state, accepted, accepted if field == "accepted_at" else time))
+    for number, moment, state in values:
+        ref = _run(conn, number, moment, time=moment, state=state)
+        recorded.append((ref, state, moment, moment))
     conn.commit()
 
     repo = WorkbenchRunHistoryQueryRepository(conn)
@@ -116,15 +109,14 @@ def test_history_uses_single_layer_sort_indexes_without_temp_btree(indexed_db, f
                 (ref, sort_val)
                 for ref, state, accepted, sort_val in recorded
                 if (state_filter == "all" or state == state_filter)
-                and (not date_filter or ("2026-10-17T00:00:00.000000" <= accepted <= "2026-10-17T23:59:59.999999"))
+                and (not date_filter or ("2026-10-17T00:00:00" <= accepted < "2026-10-18T00:00:00"))
             ]
-            present = sorted(
-                ((ref, datetime.strptime(val, "%Y-%m-%dT%H:%M:%S.%f")) for ref, val in filtered if val is not None),
+            ordered = sorted(
+                ((ref, datetime.strptime(val, "%Y-%m-%dT%H:%M:%S.%f")) for ref, val in filtered),
                 key=lambda row: (row[1], row[0]),
                 reverse=order == "desc",
             )
-            absent = sorted((ref for ref, val in filtered if val is None), reverse=order == "desc")
-            expected = [ref for ref, _time in present] + absent
+            expected = [ref for ref, _time in ordered]
 
             statements = []
             conn.set_trace_callback(statements.append)
@@ -146,27 +138,16 @@ def test_history_uses_single_layer_sort_indexes_without_temp_btree(indexed_db, f
 
             query = next(sql for sql in statements if "FROM WorkbenchRunJobs j" in sql and "LEFT JOIN" in sql)
             plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + query)]
-            expected_index = (
-                "idx_wb_run_state" if field == "accepted_at" and state_filter != "all" else "idx_wb_run_" + field[:-3]
-            )
-            assert any(expected_index in detail for detail in plan), (state_filter, date_filter, plan)
+            if field == "accepted_at":
+                expected_indexes = (
+                    ("idx_wb_run_state_time",)
+                    if state_filter != "all"
+                    else ("idx_wb_run_result_time", "idx_wb_run_accepted")
+                )
+            else:
+                expected_indexes = ("idx_wb_run_" + field[:-3],)
+            assert any(idx in detail for detail in plan for idx in expected_indexes), (state_filter, date_filter, plan)
             assert not any("TEMP B-TREE" in detail for detail in plan), (state_filter, date_filter, plan)
-
-    WorkbenchRunRepository(conn).claim(f"{5:048x}", f"{105:048x}", "2026-10-17T08:00:03.000000")
-    conn.commit()
-    active_sqls = []
-    conn.set_trace_callback(active_sqls.append)
-    try:
-        active = repo.active_jobs()
-    finally:
-        conn.set_trace_callback(None)
-    assert [(row["run_ref"], row["state"]) for row in active] == [
-        (f"{7:048x}", "queued"),
-        (f"{5:048x}", "running"),
-    ]
-    active_plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + active_sqls[0])]
-    assert any("idx_wb_run_state" in detail for detail in active_plan), active_plan
-    assert not any("TEMP B-TREE" in detail for detail in active_plan), active_plan
 
 
 def _operations(conn):
@@ -175,7 +156,7 @@ def _operations(conn):
         INSERT INTO BatchOperations(id,op_code,batch_id,seq,op_type_name)
             VALUES (1,'DELETE-1','DELETE',1,'Turning'),(2,'KEEP-1','KEEP',1,'Turning');
         INSERT INTO Materials(material_id,name) VALUES ('MAT','Material');
-        INSERT INTO BatchMaterials(id,batch_id,material_id,required_qty) VALUES (1,'KEEP','MAT',1);
+        INSERT INTO BatchMaterials(id,batch_id,material_id,required_micro) VALUES (1,'KEEP','MAT',1000000);
         INSERT INTO BatchMaterialStages(requirement_id,operation_id) VALUES (1,2);""")
     conn.commit()
 
@@ -209,8 +190,6 @@ def test_declared_efficiency_indexes_contract_and_archive_projection(indexed_db)
     before = production_facts(conn)
     capture = ProductionFactsCapture(conn)
     capture.bind_scope(resolve_active_scope(conn))
-    revisions_record = capture.revisions_record()
-    revisions_text = content_text(revisions_record)
     scoped_archive = capture.scoped_archive(
         capture.prepare_scoped_archive((), baseline_version=None, busy_operations={})
     )
@@ -220,15 +199,7 @@ def test_declared_efficiency_indexes_contract_and_archive_projection(indexed_db)
         1,
         "2026-10-17T08:00:00.000000",
         time="2026-10-17T08:01:00.100000",
-        revisions_json=revisions_text,
         conditions_archive_json=scoped_text,
-    )
-    conn.execute(
-        """INSERT INTO WorkbenchHistoryEntries(
-            entry_ref, timeline, source_kind, state, run_ref, receipt_ref, request_key,
-            selection_json, times_json, objective_json
-        ) VALUES (?, 'run', 'run', 'complete', ?, ?, 'efficiency-history-0001', '{}', '{}', '{}')""",
-        ("run:" + ref, ref, f"{201:048x}"),
     )
     conn.commit()
 
@@ -239,10 +210,13 @@ def test_declared_efficiency_indexes_contract_and_archive_projection(indexed_db)
     assert {
         "idx_material_stage_operation",
         "idx_wb_run_accepted",
-        "idx_wb_run_state",
+        "idx_wb_run_result_time",
+        "idx_wb_run_result_seq",
+        "idx_wb_run_state_time",
         "idx_wb_run_started",
         "idx_wb_run_finished",
-        "idx_wb_command_receipts_committed",
+        "idx_sh_adopted_desc",
+        "idx_sh_source",
     } <= indexes
     assert "idx_wb_lineage_operation_id_text" not in indexes
     assert {"idx_part_operations_ext_group", "idx_part_operations_part_status"} <= indexes
@@ -257,14 +231,12 @@ def test_declared_efficiency_indexes_contract_and_archive_projection(indexed_db)
     assert {
         "idx_wb_run_op_cat_batch",
         "idx_wb_run_side_ops_alloc",
-        "idx_wb_history_timeline_order",
-        "idx_wb_history_candidate_adoption",
-        "idx_wb_history_scenario_adoption",
         "idx_wb_exec_reports_active_op",
         "idx_wb_exec_reports_active_machine",
         "idx_wb_exec_reports_active_operator",
     } <= indexes
     assert {
+        "idx_wb_run_state",
         "idx_wb_run_accepted_sort",
         "idx_wb_run_started_sort",
         "idx_wb_run_finished_sort",
@@ -272,10 +244,14 @@ def test_declared_efficiency_indexes_contract_and_archive_projection(indexed_db)
         "idx_schedule_op",
         "idx_wb_execution_revisions_request",
         "idx_wb_command_action_context_time",
+        "idx_wb_command_receipts_committed",
         "idx_wb_history_run_ref",
+        "idx_wb_history_timeline_order",
+        "idx_wb_history_candidate_adoption",
+        "idx_wb_history_scenario_adoption",
     }.isdisjoint(indexes)
 
-    # MIN7：正式采用外键反查（候选/试调）分别命中新部分索引，不扫描整条 official 时间线。
+    # 双线无目录：正式采用反查（候选/试调）统一命中 ScheduleHistory.idx_sh_source，不扫描整张正式历史表。
     from data.repositories.schedule_plan_query_repo import official_adoption_entry
     from data.repositories.workbench_run_candidate_repo import WorkbenchRunCandidateRepository
 
@@ -286,7 +262,7 @@ def test_declared_efficiency_indexes_contract_and_archive_projection(indexed_db)
     finally:
         conn.set_trace_callback(None)
     cand_plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + cand_sqls[0])]
-    assert any("idx_wb_history_candidate_adoption" in line for line in cand_plan), cand_plan
+    assert any("idx_sh_source" in line for line in cand_plan), cand_plan
 
     conn.set_trace_callback(trial_sqls.append)
     try:
@@ -294,19 +270,19 @@ def test_declared_efficiency_indexes_contract_and_archive_projection(indexed_db)
     finally:
         conn.set_trace_callback(None)
     trial_plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + trial_sqls[0])]
-    assert any("idx_wb_history_scenario_adoption" in line for line in trial_plan), trial_plan
-    assert tuple(
+    assert any("idx_sh_source" in line for line in trial_plan), trial_plan
+    assert (
         conn.execute(
-            "SELECT revisions_json, conditions_archive_json FROM WorkbenchRunJobs WHERE run_ref=?",
+            "SELECT conditions_archive_json FROM WorkbenchRunJobs WHERE run_ref=?",
             (ref,),
-        ).fetchone()
-    ) == (revisions_text, scoped_text)
+        ).fetchone()[0]
+        == scoped_text
+    )
     fresh = ProductionFactsCapture(conn)
     stored_scoped = json.loads(scoped_text)
     validate_production_archive(stored_scoped)
     assert fresh.matches_admitted(ArchivedFactsCapture(stored_scoped))
-    assert fresh.matches_recorded(revisions_record)
-    # 写入运行账簿与历史目录后生产事实逐字不变：运行与历史目录本身不是生产事实。
+    # 写入运行账簿后生产事实逐字不变：运行账簿本身不是生产事实。
     assert production_facts(conn) == before
 
 

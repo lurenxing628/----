@@ -18,7 +18,6 @@ import pytest
 from core.infrastructure.database import get_connection
 from core.models.workbench_preflight import SCHEDULING_PREFERENCES_KEY, admit_preflight_input
 from core.services.execution.ledger_reader import project_loaded_fact_map
-from core.services.execution.projection import projection_resource_refs
 from core.services.workbench.execution.ledger import ExecutionLedgerService
 from core.services.workbench.facts.archived_capture import ArchivedFactsCapture
 from core.services.workbench.facts.plan_closeout import closeout_scope
@@ -28,7 +27,6 @@ from core.services.workbench.facts.production_capture import (
     resolve_active_scope,
 )
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
-from core.services.workbench.facts.run_input_rows import admit_run_dispositions
 from core.services.workbench.facts.scheduling_preferences import decode_stored_preferences
 from core.services.workbench.run.input import prepare_business_input, select_scope
 from core.services.workbench.run.jobs_facts import materialize_closure, run_execution_projections
@@ -90,7 +88,7 @@ def run_projections(conn: Any, run_input: Any) -> Any:
         closeout = closeout_scope(
             facts.capture.table("BatchOperations"),
             selected,
-            facts.active_chassis_scope(active.latest_version or 0).batch_ids,
+            facts.active_chassis_scope(active.official_head["version"] or 0).batch_ids,
         )
         loaded = materialize_closure(facts, closeout)
     return run_execution_projections(run_input.dates.start, project_loaded_fact_map(loaded), facts=facts)
@@ -100,38 +98,20 @@ def run_projections(conn: Any, run_input: Any) -> Any:
 def business_input(
     conn: Any, settings: Mapping[str, Any], *, evaluated_at: Optional[datetime] = None, **config: Any
 ) -> Iterator[Any]:
-    """后台计算形态的一次业务准备（同 ``compute_candidate_run`` 的准备）：批次取有效范围（手选 ∪ 最新正式版在用底盘批次，
-    同排产检查写回的 ``batch_refs``），提交侧准入输入、生产执行投影与受理归档的处置，在冻结的运行归档
-    （``ArchivedFactsCapture``）上准备；业务准备只在 ``with`` 块里有效（归档台账快照随它关闭）。``config`` 覆盖配置快照的字段
+    """后台计算形态的一次业务准备（同 ``compute_prepared_run`` 消费的业务输入）：批次取有效范围（手选 ∪ 最新正式版在用底盘批次，
+    同排产检查写回的 ``batch_refs``），提交侧准入输入与生产执行投影在冻结的运行归档（``ArchivedFactsCapture``）上准备；
+    业务准备只在 ``with`` 块里有效（归档台账快照随它关闭）。``config`` 覆盖配置快照的字段
     （算法、目标、构造方式、图模式、排序与权重）。"""
     scope = WorkbenchActiveScopeRepository(conn)
     refs = sorted({*settings["batch_refs"], *scope.active_chassis_batch_refs(scope.latest_official_head()["version"])})
     run_input = admit_preflight_input(dict(settings, batch_refs=refs))
     when = evaluated_at or run_input.dates.start
     projections = run_projections(conn, run_input)
-    with LivePreflightFacts.open(conn) as live:
-        active = live.bind_scope(resolve_active_scope(conn, batch_refs=refs))
-        live.materialize_preflight()
-        selection = select_scope(live, refs)
-        live.active_chassis_scope(active.latest_version or 0)
-        live.materialize_ledger_facts(
-            operation_refs=projections.by_ref,
-            resource_refs={ref for row in projections.by_ref.values() for ref in projection_resource_refs(row)},
-        )
-    live.bind_execution(projections)
-    dispositions = prepare_business_input(
-        run_input,
-        projections,
-        facts=live,
-        selection=selection,
-        evaluated_at=when,
-        baseline_version=active.latest_version,
-    ).dispositions
     with candidate_read_snapshot(conn):
         capture = ProductionFactsCapture(conn)
         active = resolve_active_scope(conn, batch_refs=refs)
         capture.bind_scope(active)
-        baseline_version = active.latest_version
+        baseline_version = active.official_head["version"]
         busy_refs = [ref for ref, row in projections.by_ref.items() if row.execution_state != "unreported"]
         with ExecutionLedgerService(conn).read_snapshot() as ledger:
             busy = {ref: row["batch_id"] for ref, row in ledger.reader.operation_rows(ledger, busy_refs).items()}
@@ -147,6 +127,5 @@ def business_input(
             selection=select_scope(facts, refs),
             evaluated_at=when,
             baseline_version=official_version(facts.capture),
-            admitted_dispositions=admit_run_dispositions(dispositions),
             config_snapshot=replace(facts.configuration(), **config),
         )

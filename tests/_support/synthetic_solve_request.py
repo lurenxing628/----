@@ -52,8 +52,6 @@ def synthetic_solve_request(
                     work_type_idx=b % 2,
                     has_ext_group=False,
                     ext_group_idx=0,
-                    has_piece=False,
-                    piece_idx=0,
                     has_machine=False,
                     machine_idx=0,
                     has_operator=False,

@@ -76,6 +76,7 @@ def _cold_recovery_status(job_ref):
     return {
         "state": "recovery_required",
         "restart_required": True,
+        "restart_supported": False,
         "automatic_resume": False,
         "operations_available": False,
         "result_source": "external_maintenance_journal",

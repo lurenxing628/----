@@ -33,7 +33,6 @@ def portable_dir(tmp_path, monkeypatch):
         "APS_DB_PATH",
         "APS_LOG_DIR",
         "APS_BACKUP_DIR",
-        "APS_EXCEL_TEMPLATE_DIR",
         "ProgramData",
         "LOCALAPPDATA",
     ):
@@ -54,12 +53,50 @@ def test_portable_factory_and_lock_use_local_paths_under_any_account(portable_di
     assert app.config["LOG_DIR"] == str(data / "logs")
     assert launcher_paths.resolve_prelaunch_log_dir(str(portable_dir)) == app.config["LOG_DIR"]
     assert app.config["BACKUP_DIR"] == str(data / "backups")
-    assert app.config["EXCEL_TEMPLATE_DIR"] == str(data / "templates_excel")
+    assert runtime_paths.resolve_runtime_paths(str(portable_dir)).chrome_profile_dir == str(data / "chrome109_profile")
     assert launcher_paths.default_chrome_profile_dir(str(portable_dir)) == str(data / "chrome109_profile")
-    assert launcher_paths.runtime_log_mirror_dir(str(portable_dir), app.config["LOG_DIR"]) == ""
     state_dir = launcher_paths.resolve_runtime_state_dir(str(portable_dir), app.config["LOG_DIR"])
     assert launcher_paths.runtime_lock_path(state_dir) == str(data / "logs" / "aps_runtime.lock")
     assert launcher_paths.db_scope_lock_path(app.config["DATABASE_PATH"]) == str(data / "db" / "aps.db.lock")
+    assert not (portable_dir.parent / "old installation").exists()
+
+
+def test_runtime_paths_cli_and_active_data_root_priority(portable_dir, tmp_path):
+    explicit_root = tmp_path / "explicit-root"
+    active_root = tmp_path / "sample-context" / "user-data"
+
+    assert runtime_paths.extract_cli_data_root([]) == ""
+    assert runtime_paths.extract_cli_data_root(["--sample-mode"]) == ""
+    assert runtime_paths.extract_cli_data_root(["--data-root", str(explicit_root)]) == str(explicit_root)
+    assert runtime_paths.extract_cli_data_root([f"--data-root={explicit_root}"]) == str(explicit_root)
+
+    # 1) 显式 data_root 覆盖便携 aps-portable.txt 且屏蔽宿主脏 env，chrome_profile_dir 跟随 data_root。
+    explicit_paths = runtime_paths.resolve_runtime_paths(str(portable_dir), data_root=str(explicit_root))
+    assert explicit_paths.data_root == str(explicit_root.resolve())
+    assert explicit_paths.database_path == str(explicit_root.resolve() / "db" / "aps.db")
+    assert explicit_paths.log_dir == str(explicit_root.resolve() / "logs")
+    assert explicit_paths.backup_dir == str(explicit_root.resolve() / "backups")
+    assert explicit_paths.chrome_profile_dir == str(explicit_root.resolve() / "chrome109_profile")
+
+    # 2) 进程级 _ACTIVE_DATA_ROOT 同样覆盖便携 aps-portable.txt 与宿主脏 env；显式参数仍高于 _ACTIVE_DATA_ROOT。
+    runtime_paths.set_active_data_root(str(active_root))
+    try:
+        active_paths = runtime_paths.resolve_runtime_paths(str(portable_dir))
+        assert active_paths.data_root == str(active_root.resolve())
+        assert active_paths.database_path == str(active_root.resolve() / "db" / "aps.db")
+        assert active_paths.log_dir == str(active_root.resolve() / "logs")
+        assert active_paths.backup_dir == str(active_root.resolve() / "backups")
+        assert active_paths.chrome_profile_dir == str(active_root.resolve() / "chrome109_profile")
+        assert runtime_paths.resolve_runtime_paths(str(portable_dir), data_root=str(explicit_root)).data_root == str(
+            explicit_root.resolve()
+        )
+    finally:
+        runtime_paths.set_active_data_root(None)
+
+    # 3) 复位后回退便携 <base_dir>/user-data，仍屏蔽宿主脏 env。
+    portable_paths = runtime_paths.resolve_runtime_paths(str(portable_dir))
+    assert portable_paths.data_root == str((portable_dir / "user-data").resolve())
+    assert portable_paths.chrome_profile_dir == str((portable_dir / "user-data" / "chrome109_profile").resolve())
     assert not (portable_dir.parent / "old installation").exists()
 
 

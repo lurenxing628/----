@@ -31,7 +31,6 @@ _BATCH_DIAGNOSIS_HEADERS = (
 
 _PLAN_HEADERS = (
     "批次编号",
-    "分件编号",
     "工序号",
     "工序名称",
     "设备编号",
@@ -71,7 +70,6 @@ _CANDIDATE_HEADERS = (
     "零件名称",
     "工序顺序",
     "工序名称",
-    "分件编号",
     "数量",
     "交期",
     "安排开始",
@@ -255,7 +253,7 @@ def _expected_plan_table(document, fmt):
 
     rows = []
     for task in data["tasks"]:
-        prefix = [task["batch_id"], task["piece_id"], task["sequence"], task["process_label"]]
+        prefix = [task["batch_id"], task["sequence"], task["process_label"]]
         item = delivery[task["batch_id"]]
         suffix = [
             _delivery_risk(item),
@@ -309,7 +307,7 @@ def _expected_candidate_table(document, fmt):
     ]
     tasks, unplanned = data["tasks"], data["unplanned_operations"]
     if not tasks and not unplanned:
-        empty_row = [_CANDIDATE_RECORD_KIND_LABELS["candidate"], *common, *([None] * 16), "无"]
+        empty_row = [_CANDIDATE_RECORD_KIND_LABELS["candidate"], *common, *([None] * 15), "无"]
         if include_diagnosis:
             empty_row.extend(("", "", "", ""))
         return headers, [empty_row]
@@ -332,7 +330,6 @@ def _expected_candidate_table(document, fmt):
             row["part_label"],
             row["sequence"],
             row["process_label"],
-            row["piece_id"],
             row["quantity"],
             row["due_date"],
             local_time_str(row["start"]) if is_task else None,
@@ -423,6 +420,11 @@ def _read_export_rows(content, fmt):
 
 def _download(client, path, fmt, document, folder, name):
     content, headers = client.download(path)
+    require(
+        headers.get("x-workbench-as-of") == document["meta"]["as_of"],
+        "导出响应头 X-Workbench-As-Of 与读取时间不一致："
+        f"{headers.get('x-workbench-as-of')!r} != {document['meta']['as_of']!r}",
+    )
     if folder is not None:
         folder.mkdir(parents=True, exist_ok=True)
         (folder / (name + "." + fmt)).write_bytes(content)
@@ -479,9 +481,13 @@ def _check_export_rows(rows, diag_rows, document, fmt):
 def _export_document(client, document, base, folder, name):
     source_scope = document["data"].get("scope", {})
     scope = {key: source_scope[key] for key in ("range_start", "range_end") if source_scope.get(key) is not None}
-    metadata = {"scope": scope, "snapshot_ref": document["meta"]["snapshot_ref"], "as_of": document["meta"]["as_of"]}
+    as_of = document["meta"]["as_of"]
+    export_basis = {"as_of": as_of}
+    if "candidate" not in document["data"]:
+        export_basis["source_stamp"] = document["meta"]["source_stamp"]
+    metadata = {"scope": scope, **export_basis}
     for fmt in ("csv", "xlsx"):
-        args = dict(scope, snapshot_ref=document["meta"]["snapshot_ref"], format=fmt)
+        args = dict(scope, **export_basis, format=fmt)
         metadata[fmt] = _download(client, base + "/export?" + urlencode(args), fmt, document, folder, name)
     return metadata
 

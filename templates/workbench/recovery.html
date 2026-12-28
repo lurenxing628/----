@@ -20,8 +20,9 @@
     .query{display:flex;align-items:end;gap:12px;flex-wrap:wrap;margin-top:12px}.field{display:flex;flex-direction:column;align-items:stretch;gap:4px;flex:1 1 420px;min-width:0}
     input[type="text"],button{font:13px/20px "Segoe UI","Microsoft YaHei",sans-serif;border:1px solid var(--line);border-radius:4px;background:var(--surface);color:var(--text);min-height:32px;padding:5px 10px;max-width:100%}
     button{cursor:pointer;overflow-wrap:anywhere}button:hover{background:var(--surface-muted)}button:disabled{cursor:default;color:var(--muted);background:var(--surface-muted)}
+    .btn-primary{background:#2563eb;border-color:#2563eb;color:#ffffff}.btn-primary:hover{background:#1d4ed8}.btn-primary:disabled{opacity:.65;background:#2563eb;border-color:#2563eb;color:#ffffff}
     :focus-visible{outline:2px solid var(--accent);outline-offset:2px}button:focus-visible{outline-offset:-2px}
-    .actions{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:14px}
+    .actions{display:flex;gap:8px;justify-content:flex-end;align-items:center;flex-wrap:wrap;margin-top:14px}
     a{color:var(--accent);overflow-wrap:anywhere}code{font-size:12px;overflow-wrap:anywhere;white-space:normal}details{margin-top:16px;color:var(--muted)}summary{cursor:pointer;color:var(--accent)}
     table{width:100%;table-layout:fixed;border-collapse:collapse;margin-top:12px;background:var(--surface)}th,td{text-align:left;vertical-align:top;padding:9px 8px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}th{font-weight:500;color:var(--muted);background:var(--surface-muted)}
     th:first-child{width:170px}th:nth-child(2){width:150px}th:last-child{width:120px}.table-scroll{overflow-x:auto}table{min-width:680px}
@@ -37,8 +38,9 @@
     <h1>{{ '系统已暂停，维护结果待确认' if uncertain else '维护已结束，请重启本软件' }}</h1>
     <noscript><p class="notice">浏览器没有允许运行脚本，仍然可以查询维护结果和导出诊断文件。</p></noscript>
     <section aria-label="维护结果">
+      {% set can_restart = host and host.state == 'restart_required' and not uncertain and host.restart_supported %}
       <h2 class="{{ 'success' if operation and operation.state == 'succeeded' and not uncertain else 'warning' }}">{{ operation.state_label if operation else '尚未查到可确认的维护结果' }}</h2>
-      <p class="notice">{% if uncertain %}恢复结果待核对，请保留维护记录编号和备份，联系维护人员处理后再启动，勿重复恢复。{% else %}请关闭整个 APS 软件后重新启动。{% endif %}</p>
+      <p class="notice">{% if uncertain %}恢复结果待核对，请保留维护记录编号和备份，联系维护人员处理后再启动，勿重复恢复。{% elif can_restart %}请点击下方「立即重启服务并重新进入」完成重启；也可关闭整个 APS 软件后重新启动。{% else %}请关闭整个 APS 软件后重新启动。{% endif %}</p>
       {% if error %}<p class="notice warning" role="alert">{{ error }}</p>{% endif %}
       {% if operation %}<p>{{ operation.message }}</p>{% endif %}
       {% if result and result.kind == 'not_recorded' %}<p role="status">{{ result.message }} 请查询结果，勿重复提交。</p>{% endif %}
@@ -56,7 +58,8 @@
       <p class="muted">当前显示的是历史维护记录。</p>
       {% elif operation and not host.job_ref %}
       <p class="muted">请核对这条记录是否对应本次维护。</p>{% endif %}
-      <div class="actions"><form action="/workbench" method="get">{% if reference %}<input type="hidden" name="reference" value="{{ reference }}">{% endif %}<button type="submit" name="download" value="diagnostic">导出维护诊断</button></form><a href="/workbench?view=dashboard">重新检查启动状态</a></div>
+      <div class="actions">{% if can_restart %}<button type="button" id="restart-host-btn" class="btn-primary">立即重启服务并重新进入</button>{% endif %}<form action="/workbench" method="get">{% if reference %}<input type="hidden" name="reference" value="{{ reference }}">{% endif %}<button type="submit" name="download" value="diagnostic">导出维护诊断</button></form><a href="/workbench?view=dashboard">重新检查启动状态</a></div>
+      {% if can_restart %}<p id="restart-host-status" class="muted" role="status" aria-live="polite" hidden></p>{% endif %}
     </section>
     <section aria-label="按编号查询"><h2>查询维护结果</h2><form action="/workbench" method="get">
       <div class="query"><label class="field"><span>维护记录编号</span><input id="reference" type="text" name="reference" value="{{ reference }}" maxlength="128" autocomplete="off" spellcheck="false"></label><button type="submit">查询维护结果</button></div>
@@ -83,6 +86,65 @@
         document.documentElement.dataset.theme=input.value;
         try{localStorage.setItem('aps_theme',input.value);}catch(error){}
       });});
+      var restartBtn=document.getElementById('restart-host-btn');
+      var statusEl=document.getElementById('restart-host-status');
+      if(!restartBtn||!statusEl){return;}
+      var restarting=false;
+      function showStatus(text,isWarning){
+        statusEl.textContent=text;
+        statusEl.className=isWarning?'warning':'muted';
+        statusEl.hidden=false;
+      }
+      function pollHealth(previousId,deadline){
+        if(Date.now()>=deadline){
+          showStatus('旧服务已关闭，请双击桌面或安装目录的启动图标重新打开工作台。',true);
+          return;
+        }
+        fetch('/system/health',{method:'GET',cache:'no-store',credentials:'same-origin'}).then(function(res){
+          if(res.status!==200){return null;}
+          return res.json().catch(function(){return null;});
+        }).then(function(body){
+          if(body&&body.status==='ok'&&body.instance_id&&body.instance_id!==previousId){
+            window.location.replace('/workbench?view=dashboard');
+            return;
+          }
+          window.setTimeout(function(){pollHealth(previousId,deadline);},400);
+        }).catch(function(){
+          window.setTimeout(function(){pollHealth(previousId,deadline);},400);
+        });
+      }
+      restartBtn.addEventListener('click',function(){
+        if(restarting){return;}
+        restarting=true;
+        restartBtn.disabled=true;
+        showStatus('正在重启服务，请稍候…',false);
+        fetch('/api/workbench/v1/system/restore-host/restart',{
+          method:'POST',
+          headers:{'Accept':'application/json','Content-Type':'application/json','X-APS-Restart':'1'},
+          body:'{}',
+          credentials:'same-origin'
+        }).then(function(res){
+          return res.json().catch(function(){return null;}).then(function(payload){
+            return {status:res.status,payload:payload};
+          });
+        }).then(function(outcome){
+          var payload=outcome.payload;
+          var data=payload&&payload.data;
+          if(outcome.status===202&&payload&&payload.ok===true&&data&&data.restarting===true&&data.previous_instance_id){
+            showStatus('正在等待新服务启动，请稍候…',false);
+            window.setTimeout(function(){pollHealth(data.previous_instance_id,Date.now()+30000);},400);
+            return;
+          }
+          var msg=(payload&&payload.error&&payload.error.message)||'未能触发重启，请关闭本软件后重新打开。';
+          showStatus(msg,true);
+          restarting=false;
+          restartBtn.disabled=false;
+        }).catch(function(){
+          showStatus('未能触发重启，请关闭本软件后重新打开。',true);
+          restarting=false;
+          restartBtn.disabled=false;
+        });
+      });
     })();
   </script>
 </body>

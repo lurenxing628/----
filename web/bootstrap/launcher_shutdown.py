@@ -5,6 +5,7 @@ import logging
 import secrets
 import sqlite3
 import threading
+import uuid
 from typing import Optional
 
 from werkzeug.serving import BaseWSGIServer
@@ -20,27 +21,43 @@ from web.runtime_host import (
 )
 
 HOST_STOP_PATH = "/system/runtime/host-stop"
+RESTORE_HOST_RESTART_PATH = "/api/workbench/v1/system/restore-host/restart"
 
 
 class RuntimeHostStopTransport:
-    def __init__(self, app):
+    def __init__(self, app, *, restart_supported: bool = False):
         self.app = app
         self.server: Optional[BaseWSGIServer] = None
+        self.restart_supported = bool(restart_supported)
         self._lock = threading.Lock()
         self._requested = False
+        self._restart_requested = False
+
+    @property
+    def restart_requested(self) -> bool:
+        with self._lock:
+            return self._restart_requested
 
     def __call__(self, environ, start_response):
-        if environ.get("PATH_INFO") == "/system/health":
-            recovery = bool(self.app.extensions.get("workbench_system_restore_recovery"))
+        path = environ.get("PATH_INFO")
+        if path == "/system/health":
+            cold_recovery = bool(self.app.extensions.get("workbench_system_restore_recovery"))
             controller = self.app.extensions.get(RESTORE_HOST_EXTENSION)
+            recovery = cold_recovery
+            host_state: Optional[str] = "recovery_required" if cold_recovery else None
             if controller is not None:
                 from .workbench_system_restore_status import request_restore_status
 
-                recovery = recovery or bool(request_restore_status(environ, controller).get("restart_required"))
+                restore_status = request_restore_status(environ, controller)
+                if restore_status["restart_required"]:
+                    recovery = True
+                    if host_state is None:
+                        host_state = str(restore_status["state"])
             if recovery:
                 payload = {
                     "app": "aps",
                     "status": "recovery_required",
+                    "host_state": host_state,
                     "contract_version": 1,
                     "operations_available": False,
                 }
@@ -51,7 +68,9 @@ class RuntimeHostStopTransport:
                     content_type="application/json",
                     headers={"Cache-Control": "no-store"},
                 )(environ, start_response)
-        if environ.get("PATH_INFO") != HOST_STOP_PATH:
+        if path == RESTORE_HOST_RESTART_PATH:
+            return self._restart(environ)(environ, start_response)
+        if path != HOST_STOP_PATH:
             return self.app(environ, start_response)
         status, code = self._stop(environ)
         response = Response(
@@ -61,6 +80,87 @@ class RuntimeHostStopTransport:
             headers={"Cache-Control": "no-store"},
         )
         return response(environ, start_response)
+
+    @staticmethod
+    def _restart_error(code: str, message: str, status: int) -> Response:
+        payload = {
+            "ok": False,
+            "committed": False,
+            "error": {
+                "code": code,
+                "message": message,
+                "fields": [],
+                "retryable": False,
+                "request_ref": uuid.uuid4().hex,
+            },
+        }
+        return Response(
+            json.dumps(payload, allow_nan=False),
+            status=status,
+            content_type="application/json",
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
+    def _restart(self, environ) -> Response:
+        bound_host = resolve_bound_host(environ, server=self.server)
+        if not is_local_shutdown_peer(environ.get("REMOTE_ADDR"), bound_host=bound_host):
+            return self._restart_error("forbidden", "仅允许本机页面发起重启请求。", 403)
+        if environ.get("HTTP_X_APS_RESTART") != "1":
+            return self._restart_error("forbidden", "缺少本机重启确认标识，请求已拒绝。", 403)
+        content_type = str(environ.get("CONTENT_TYPE", "")).split(";", 1)[0].strip().lower()
+        if (environ.get("REQUEST_METHOD"), bool(environ.get("QUERY_STRING")), content_type) != (
+            "POST",
+            False,
+            "application/json",
+        ):
+            return self._restart_error("invalid_input", "重启请求格式无效，请使用本机工作台操作。", 400)
+        if self.app.extensions.get("workbench_system_restore_recovery"):
+            return self._restart_error(
+                "restart_conflict",
+                "当前处于恢复保护状态，不能自动重启，请先核对维护记录再手动处理。",
+                409,
+            )
+        controller = self.app.extensions.get(RESTORE_HOST_EXTENSION)
+        if controller is None or controller.static_status()["state"] != "restart_required":
+            return self._restart_error(
+                "restart_conflict",
+                "当前无需重启，仅在备份恢复完成后允许网页内自动重启。",
+                409,
+            )
+        with self._lock:
+            if self.server is None or not self.restart_supported:
+                return self._restart_error(
+                    "restart_unavailable",
+                    "当前运行方式不支持网页内自动重启，请手动关闭后重新打开本软件。",
+                    503,
+                )
+            if not self._requested:
+                self._requested = True
+                self._restart_requested = True
+                threading.Thread(target=self.server.shutdown, name="runtime-host-restart", daemon=True).start()
+            elif not self._restart_requested:
+                return self._restart_error(
+                    "restart_unavailable",
+                    "本软件正在关闭，无法执行自动重启。",
+                    503,
+                )
+        payload = {
+            "ok": True,
+            "data": {
+                "restarting": True,
+                "previous_instance_id": runtime_identity(self.app)["instance_id"],
+            },
+        }
+        return Response(
+            json.dumps(payload, allow_nan=False),
+            status=202,
+            content_type="application/json",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Connection": "close",
+            },
+        )
 
     def _stop(self, environ):
         expected = str(self.app.config.get("APS_RUNTIME_SHUTDOWN_TOKEN") or "")

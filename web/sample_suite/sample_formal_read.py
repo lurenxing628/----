@@ -8,8 +8,6 @@ from urllib.parse import urlencode
 
 from core.shared.pagination import page_count
 from core.shared.strict_json import canonical_json
-from web.api_responses import query_payload
-from web.routes.workbench.read_context import unbound_snapshot
 
 from .sample_constraint_checks import require
 from .sample_http import BASE, SampleAPIError
@@ -28,20 +26,18 @@ def _complete_tasks(client: SampleClient, path: str, document: dict, extra_query
         return document
     total = data["task_count"]
     tasks = list(data["tasks"])
-    token = document["meta"]["snapshot_ref"]
+    source_stamp = document["meta"]["source_stamp"]
     as_of = document["meta"]["as_of"]
-    require(bool(token) and bool(as_of), "正式计划工作区缺少快照，无法分页拉齐完整工序。")
+    require(bool(source_stamp) and bool(as_of), "正式计划工作区缺少版本戳或读取时间，无法分页拉齐完整工序。")
     size = 5000
     pages = page_count(total, size)
     tasks_path = path[: -len("/workspace")] + "/tasks"
     for page in range(2, pages + 1):
-        page_query = {**(extra_query or {}), "snapshot_ref": token, "page": page, "size": size}
+        page_query = {**(extra_query or {}), "page": page, "size": size}
         page_doc = client.document(tasks_path + "?" + urlencode(page_query))
         require(
-            page_doc["meta"]["snapshot_ref"] == token
-            and page_doc["meta"]["as_of"] == as_of
-            and page_doc["data"]["task_count"] == total,
-            "正式计划工序分页的快照或总条数与首屏工作区不一致。",
+            bool(page_doc["meta"]["as_of"]) and page_doc["data"]["task_count"] == total,
+            "正式计划工序分页的读取时间或总条数与首屏工作区不一致。",
         )
         tasks.extend(page_doc["data"]["tasks"])
     require(
@@ -89,10 +85,8 @@ def _require_segment(document, query, low, high):
         "正式计划分段包含其他计划或时间范围外的工序。",
     )
     require(
-        document["meta"]["source"] == "production"
-        and bool(document["meta"]["snapshot_ref"])
-        and bool(document["meta"]["as_of"]),
-        "正式计划分段缺少原公共接口快照。",
+        bool(document["meta"]["source_stamp"]) and bool(document["meta"]["as_of"]),
+        "正式计划分段缺少原公共接口版本戳或读取时间。",
     )
 
 
@@ -131,7 +125,7 @@ def _assembled(plan_ref, expected, documents, rejected, low, high):
             "scope": document["data"]["scope"],
             "task_count": document["data"]["task_count"],
             "canonical_bytes": len(canonical_json(document).encode("utf-8")),
-            "snapshot_ref": document["meta"]["snapshot_ref"],
+            "source_stamp": document["meta"]["source_stamp"],
             "as_of": document["meta"]["as_of"],
         }
         for document in documents
@@ -146,9 +140,13 @@ def _assembled(plan_ref, expected, documents, rejected, low, high):
         "plan_span": span,
         "projections": {"kind": "segmented_http", "source": "assembly.segments[].data.projections"},
     }
-    # 拼装件没有整体快照：snapshot_ref 为空，as_of 记样例客户端拼装完成的工厂本地时间（不在服务请求里，
-    # 不取工作台请求时钟）；各分段原快照留在 assembly.reads。
-    document = query_payload(data, unbound_snapshot(datetime.now()))
+    # 拼装件没有整体版本戳：as_of 记样例客户端拼装完成的工厂本地时间（不在服务请求里，
+    # 不取工作台请求时钟）；各分段原版本戳留在 assembly.reads。
+    document = {
+        "ok": True,
+        "data": data,
+        "meta": {"as_of": datetime.now().isoformat(timespec="seconds")},
+    }
     document["assembly"] = {
         "kind": "segmented_http",
         "segments": documents,
@@ -159,7 +157,9 @@ def _assembled(plan_ref, expected, documents, rejected, low, high):
         "segment_count": len(documents),
         "duplicate_overlap_count": sum(row["task_count"] for row in reads) - len(tasks),
         "resource_scope": "union_of_segment_identity_directories_without_global_metrics",
-        "snapshot_rule": "Each original snapshot belongs only to its exact segment scope; no global snapshot was issued.",
+        "snapshot_rule": (
+            "Each original source_stamp belongs only to its exact segment scope; no global source_stamp was issued."
+        ),
     }
     return document
 

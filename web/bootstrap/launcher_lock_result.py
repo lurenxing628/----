@@ -8,7 +8,7 @@ from core.infrastructure.safe_files import read_fixed_text
 from core.shared.strict_parse import WIN32_DWORD_MAX, parse_bounded_positive_int
 
 from .launcher_observability import launcher_log_warning
-from .launcher_paths import resolve_runtime_state_dir_for_read, runtime_lock_path
+from .launcher_paths import runtime_lock_path
 
 LOCK_STATUS_MISSING = "missing"
 LOCK_STATUS_VALID = "valid"
@@ -50,10 +50,6 @@ def _parse_key_value_lines(lines: List[str]) -> Tuple[Dict[str, Any], bool]:
 
 def read_runtime_lock_result_from_state_dir(state_dir: str) -> RuntimeLockReadResult:
     return read_runtime_lock_result_from_path(runtime_lock_path(state_dir), state_dir=state_dir)
-
-
-def read_runtime_lock_result(runtime_dir_or_state_dir: str) -> RuntimeLockReadResult:
-    return read_runtime_lock_result_from_state_dir(resolve_runtime_state_dir_for_read(runtime_dir_or_state_dir))
 
 
 def read_runtime_lock_result_from_path(path: str, *, state_dir: str = "") -> RuntimeLockReadResult:

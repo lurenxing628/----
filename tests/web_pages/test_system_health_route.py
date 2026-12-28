@@ -8,7 +8,6 @@ from contextlib import closing
 from pathlib import Path
 
 import app as app_mod
-from tests._support.excel_templates import point_env_at_shared
 from web.bootstrap import factory as factory_mod
 
 _LOGS_API = "/api/workbench/v1/system/logs"
@@ -42,7 +41,6 @@ def test_system_health_and_shutdown_routes(tmp_path, monkeypatch) -> None:
         ("SECRET_KEY", "aps-health-contract-test-key"),
     ):
         monkeypatch.setenv(k, v)
-    point_env_at_shared(monkeypatch)
     assert not hasattr(app_mod, "app")
     shutdown_state, calls = [True], []
     monkeypatch.setattr(
@@ -111,7 +109,7 @@ def test_runtime_logs_routes_are_readonly_whitelisted_and_filter_entries(app_cli
     err_data = _read_logs(app_client)
     joined = "\n".join(row["summary"] + "\n" + row["body"] for row in err_data["rows"])
     assert len(err_data["rows"]) == 2 and joined.index("新报错") < joined.index("旧报错")
-    assert all("write_context" not in row for row in err_data["rows"]) and err_log.read_bytes() == before
+    assert err_log.read_bytes() == before
 
     _seed_log(
         app_client,

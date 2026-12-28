@@ -189,19 +189,36 @@ def test_workbench_entry_has_few_requests_and_all_bundled_css_targets_exist():
         assert not re.search(r"@import\s", re.sub(r"/\*.*?\*/", "", text, flags=re.S))
 
 
-def test_style_bundle_preserves_cascade_and_rebases_nested_imports():
+def test_style_bundle_preserves_cascade_rebases_urls_and_rejects_nested_imports():
+    import pytest
+
     from scripts.workbench.entry_bundle import bundle_styles
 
     payload = {
-        "workbench/app/styles/base.css": b'@import "./type.css"; .x { color:red; }',
-        "workbench/app/styles/type.css": b'@font-face { src: url("../assets/font.ttf"); }',
+        "workbench/app/styles/type.css": b'@font-face { src: url("../assets/font.ttf"); } .x { color:red; }',
         "workbench/app/assets/font.ttf": b"font",
         "workbench/app/styles/live.css": b'.x { color:blue; background:url("data:image/png;base64,AA=="); }',
     }
     result = bundle_styles(
-        payload, ["workbench/app/styles/base.css", "workbench/app/styles/live.css"], "workbench/app/workbench.css"
+        payload, ["workbench/app/styles/type.css", "workbench/app/styles/live.css"], "workbench/app/workbench.css"
     ).decode()
     assert "@import" not in result
     assert 'url("assets/font.ttf")' in result
     assert result.index("color:red") < result.index("color:blue")
     assert 'url("data:image/png;base64,AA==")' in result
+
+    for snippet in (
+        b'@import "./type.css"; .x { color:red; }',
+        b'@import "./type.css" print; .x { color:red; }',
+        b'@import url("./type.css") screen; .x { color:red; }',
+    ):
+        nested = {
+            **payload,
+            "workbench/app/styles/base.css": snippet,
+        }
+        with pytest.raises(ValueError, match="Nested stylesheet @import is disallowed"):
+            bundle_styles(
+                nested,
+                ["workbench/app/styles/base.css", "workbench/app/styles/live.css"],
+                "workbench/app/workbench.css",
+            )

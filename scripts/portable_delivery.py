@@ -1,30 +1,37 @@
-"""Wrap verified portable 7z volumes in self-contained ZIPs below a byte limit."""
+"""Split one verified portable ZIP into self-contained Win7 delivery ZIPs below a byte limit."""
 
 from __future__ import annotations
 
 import argparse
 import csv
 import json
-import os
 import shutil
-import subprocess
 import tempfile
 import zipfile
-import zlib
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import BinaryIO, Dict, List, Optional, Sequence, Tuple
 
 from scripts.portable_release import (
+    ACCEPTANCE,
     ARCHIVE_ROOT,
     DELIVERY_MAX_BYTES,
+    LAUNCHER,
+    MARKER,
+    README,
+    REQUIRED_FILES,
     admit_delivery_max_bytes,
     admit_delivery_name,
-    admit_portable_payload_tree,
     delivery_zip_names,
+    is_forbidden_runtime_path,
     require_output_outside_payload,
 )
 
 REPO = Path(__file__).resolve().parents[1]
+DEFAULT_CHUNK_CAP = 74_000_000
+META_RESERVE_BYTES = 8_192
+STREAM_BUFFER_BYTES = 1024 * 1024
+SEVENZIP_FILES = ("x64/7za.exe", "License.txt", "readme.txt")
+WIN7_BOOTSTRAP_SCRIPTS = ("Install.cmd", "Install.ps1", "Start.cmd", "Start.ps1", "SampleOn.cmd", "SampleOff.cmd")
 
 README_TEXT = """APS 排产系统 · 离线分卷交付包
 
@@ -41,20 +48,23 @@ README_TEXT = """APS 排产系统 · 离线分卷交付包
 
 数据：
 首次启动建立空库，业务数据位于 Application\\APS_Portable\\user-data。
+若随包附带同版初始备份（aps_backup_*.db），Install.cmd 会自动将其放入
+Application\\APS_Portable\\user-data\\backups；也可以在页面“系统管理 → 备份恢复”中直接导入。
 复杂排产样例默认关闭。双击 Application\\SampleOn.cmd 启用并打开样例，
-首次会在独立 sample-context 中注入 100 批次、约 5000 道工序并实际排产，需要等待几分钟。
+首次会在独立 sample-context\\user-data 中注入 100 批次、约 5000 道工序并实际排产，需要等待几分钟。
 生成完成后，点击页面右上角“刷新”，查看已采用计划及样例。
 双击 Application\\SampleOff.cmd 停用并返回原业务数据。
 日常 Start.cmd 会打开当前选定的数据；样例页面标有“复杂样例 · 独立数据”。
-样例数据保留在独立 sample-context 中，不复制或覆盖正式 user-data；再次启用可回读。
+程序唯一位于 Application\\APS_Portable，样例独立数据位于 Application\\sample-context\\user-data，
+不复制程序也不覆盖正式 user-data；再次启用可回读。
 Excel 模板从各业务页的导入窗口下载，不要求目标机安装 Microsoft Office。
-正常退出时，在当前运行实例的程序目录按住 Shift 并右键单击空白处，
+正常退出时，在唯一程序目录 Application\\APS_Portable 按住 Shift 并右键单击空白处，
 选择“在此处打开命令窗口”，逐行执行：
-  start /wait "" ".\\排产系统.exe" --runtime-stop . --stop-aps-chrome
+  start /wait "" ".\\排产系统.exe" --runtime-stop ".\\user-data\\logs" --stop-aps-chrome
   echo %ERRORLEVEL%
+若需停止正在运行的样例实例，请将 --runtime-stop 后的路径改为 "..\\sample-context\\user-data\\logs"。
 显示 0 后，可复制或迁移目录；非 0 时保留提示并联系交付人员。
-正式程序目录为 Application\\APS_Portable，样例为 Application\\sample-context\\APS_Portable。
-备份在页面的“系统管理 → 备份恢复”里操作。
+备份在页面的“系统管理 → 备份恢复”里操作（支持新建、导入本地备份与恢复）。
 数据库版本、换新版本程序和迁移电脑的做法，见解压后的 Application\\APS_Portable\\README_PORTABLE.txt；
 换新版本时请部署到新的空目录，不要覆盖旧程序目录。专用浏览器用于本机 APS 页面。
 仅关闭浏览器窗口不代表后台服务已停止；再次启动会复用健康的本机实例。
@@ -63,284 +73,188 @@ Excel 模板从各业务页的导入窗口下载，不要求目标机安装 Micr
 请不要删除运行锁来强行启动多个实例，也不要在同一份数据上同时运行多个用户。
 
 本交付附带独立解压工具，工具版本、许可及说明位于 tools 目录。
-压缩内容使用 ZIP/7z 自带的 CRC 完整性检查，解压后按文件清单核对大小。
+压缩内容使用 ZIP 自带的 CRC 完整性检查，解压后按文件清单核对大小。
 7-Zip 官方许可、源码及下载：https://www.7-zip.org/ 。
 """
+
+
+def zip_stored_framing_bytes(arcnames: Sequence[str]) -> int:
+    """Return exact non-ZIP64 ZIP_STORED framing overhead (LFH + CDH + EOCD) in bytes."""
+    return 22 + sum(76 + 2 * len(name.encode("utf-8")) for name in arcnames)
 
 
 def record(file: Path, relative: str) -> dict:
     return {"Path": relative, "Bytes": file.stat().st_size}
 
 
-def csv_file(file: Path, rows: list) -> None:
+def csv_file(file: Path, rows: List[dict]) -> None:
     with file.open("w", encoding="utf-8-sig", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
 
 
-def archive(output: Path, files: list, maximum_bytes: int) -> dict:
-    with zipfile.ZipFile(str(output), "x", compression=zipfile.ZIP_STORED) as target:
-        for source, relative in files:
-            target.write(str(source), relative)
-    archive_record = record(output, output.name)
-    if archive_record["Bytes"] >= maximum_bytes:
-        raise ValueError("ZIP reaches or exceeds the byte limit: " + str(output))
-    with zipfile.ZipFile(str(output)) as target:
-        if target.testzip():
-            raise ValueError("ZIP integrity failure")
-    return archive_record
-
-
-def _resolve_sevenzip_extractor(staged_tools_dir: Path) -> str:
-    if os.name == "nt":
-        bundled = staged_tools_dir / "7za.exe"
-        with bundled.open("rb") as stream:
-            if stream.read(2) != b"MZ":
-                raise ValueError(f"Invalid Windows 7-Zip extractor (missing MZ header): {bundled}")
-        return str(bundled)
-    extractor = shutil.which("7zz") or shutil.which("7za") or shutil.which("7z")
-    if not extractor:
-        raise ValueError("missing host 7-Zip extractor (7zz/7za/7z) to verify portable volumes")
-    return extractor
-
-
-_CRC_CHUNK_SIZE = 65536
-_SEVENZIP_WARNING_MARKERS = (
-    "warnings:",
-    "archives with warnings:",
-    "there are data after the end of archive",
-    "tail size =",
-)
-_SEVENZIP_SUMMARY_WARNING_MARKERS = (
-    "warnings:",
-    "archives with warnings:",
-    "there are data after the end of archive",
-)
-
-
-def _file_crc32(path: Path) -> int:
-    crc = 0
-    with path.open("rb") as stream:
-        while True:
-            chunk = stream.read(_CRC_CHUNK_SIZE)
-            if not chunk:
-                return crc & 0xFFFFFFFF
-            crc = zlib.crc32(chunk, crc)
-
-
-def _assert_no_sevenzip_warnings(lines: List[str], action: str) -> None:
-    for raw_line in lines:
-        normalized = raw_line.strip().lower()
-        if normalized.startswith(_SEVENZIP_WARNING_MARKERS):
-            raise ValueError(f"Portable volumes reported archive warnings during {action}: {raw_line.strip()}")
-
-
-def _parse_archive_listing(
-    extractor: str, volumes: List[Path], expected_total_size: int
-) -> Tuple[Dict[str, Tuple[int, int]], Set[str]]:
-    result = subprocess.run(
-        [extractor, "l", "-slt", "-sccUTF-8", str(volumes[0])],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-    )
-    output = result.stdout.decode("utf-8", "replace")
-    if result.returncode != 0:
-        raise ValueError("Failed to inspect portable volumes: " + (output.strip() or str(result.returncode)))
-    header_lines: List[str] = []
-    in_entries = False
-    split_volumes: Optional[int] = None
-    split_total_size: Optional[int] = None
-    archive_physical_size: Optional[int] = None
-    current_type = ""
-    actual_files: Dict[str, Tuple[int, int]] = {}
-    actual_dirs: Set[str] = set()
-    entry_path = ""
-    entry_size = ""
-    entry_attrs = ""
-    entry_folder = ""
-    entry_crc = ""
-
-    def _flush_entry() -> None:
-        nonlocal entry_path, entry_size, entry_attrs, entry_folder, entry_crc
-        if not entry_path:
-            return
-        raw_path = entry_path
-        norm = raw_path.replace("\\", "/")
-        win_attrs = entry_attrs.split(" ", 1)[0] if entry_attrs else ""
-        is_dir = (entry_folder == "+") or ("D" in win_attrs)
-        check_path = norm.rstrip("/") if is_dir else norm
-        if (
-            not check_path
-            or check_path.startswith("/")
-            or ":" in check_path
-            or any(seg in ("", ".", "..") for seg in check_path.split("/"))
-        ):
-            raise ValueError("Portable volumes contain an unsafe archive path: " + raw_path)
-        if is_dir:
-            if check_path == ARCHIVE_ROOT:
-                pass
-            elif check_path.startswith(ARCHIVE_ROOT + "/"):
-                rel_dir = check_path[len(ARCHIVE_ROOT) + 1 :]
-                if rel_dir in actual_dirs:
-                    raise ValueError("Portable volumes contain a duplicate directory entry: " + raw_path)
-                actual_dirs.add(rel_dir)
-            else:
-                raise ValueError("Portable volumes must contain a single APS_Portable root directory: " + raw_path)
-        else:
-            if not norm.startswith(ARCHIVE_ROOT + "/"):
-                raise ValueError("Portable volumes must contain a single APS_Portable root directory: " + raw_path)
-            rel_file = norm[len(ARCHIVE_ROOT) + 1 :]
-            if rel_file in actual_files:
-                raise ValueError("Portable volumes contain a duplicate file entry: " + raw_path)
-            try:
-                size = int(entry_size)
-            except ValueError as exc:
-                raise ValueError("Portable volumes contain an invalid file size: " + raw_path) from exc
-            if size < 0:
-                raise ValueError("Portable volumes contain a negative file size: " + raw_path)
-            crc_text = entry_crc.strip()
-            if size == 0:
-                if crc_text:
-                    try:
-                        crc_val = int(crc_text, 16)
-                    except ValueError as exc:
-                        raise ValueError("Portable volumes contain an invalid CRC: " + raw_path) from exc
-                    if crc_val != 0:
-                        raise ValueError("Portable volumes contain a non-zero CRC for an empty file: " + raw_path)
-                crc_int = 0
-            else:
-                if not crc_text:
-                    raise ValueError("Portable volumes missing native CRC for non-empty file: " + raw_path)
-                try:
-                    crc_int = int(crc_text, 16)
-                except ValueError as exc:
-                    raise ValueError("Portable volumes contain an invalid CRC: " + raw_path) from exc
-            actual_files[rel_file] = (size, crc_int)
-        entry_path = ""
-        entry_size = ""
-        entry_attrs = ""
-        entry_folder = ""
-        entry_crc = ""
-
-    for raw_line in output.splitlines() + [""]:
-        line = raw_line.strip()
-        if not in_entries:
-            if line == "----------":
-                in_entries = True
-                continue
-            header_lines.append(raw_line)
-            if line == "--":
-                current_type = ""
-                continue
-            if line.startswith("Type = "):
-                current_type = line.split("=", 1)[1].strip()
-            elif current_type == "Split" and line.startswith("Volumes = "):
-                split_volumes = int(line.split("=", 1)[1].strip())
-            elif current_type == "Split" and line.startswith("Total Physical Size = "):
-                split_total_size = int(line.split("=", 1)[1].strip())
-            elif current_type == "7z" and line.startswith("Physical Size = "):
-                archive_physical_size = int(line.split("=", 1)[1].strip())
-            continue
-        if not raw_line.startswith("Path = ") and line.lower().startswith(_SEVENZIP_SUMMARY_WARNING_MARKERS):
-            raise ValueError(f"Portable volumes reported archive warnings during listing: {line}")
-        if raw_line == "":
-            _flush_entry()
-            continue
-        if raw_line.startswith("Path = "):
-            entry_path = raw_line[7:]
-        elif raw_line.startswith("Size = "):
-            entry_size = raw_line[7:].strip()
-        elif raw_line.startswith("Attributes = "):
-            entry_attrs = raw_line[13:].strip()
-        elif raw_line.startswith("Folder = "):
-            entry_folder = raw_line[9:].strip()
-        elif raw_line.startswith("CRC = "):
-            entry_crc = raw_line[6:].strip()
-
-    _assert_no_sevenzip_warnings(header_lines, "listing")
-    if (
-        not in_entries
-        or split_volumes != len(volumes)
-        or split_total_size != expected_total_size
-        or archive_physical_size != expected_total_size
-    ):
-        raise ValueError(
-            "Portable volume count or size does not match 7z archive header: "
-            f"files={len(volumes)} header_volumes={split_volumes} "
-            f"files_bytes={expected_total_size} split_bytes={split_total_size} archive_bytes={archive_physical_size}"
-        )
-    return actual_files, actual_dirs
-
-
-def _verify_volumes_match_payload(
-    extractor: str,
-    volumes: List[Path],
-    expected_volume_bytes: int,
-    payload: Path,
-    admitted_files: List[Path],
-    admitted_dirs: Set[str],
-) -> None:
-    actual_files, actual_dirs = _parse_archive_listing(extractor, volumes, expected_volume_bytes)
-    expected_map = {path.relative_to(payload).as_posix(): path for path in admitted_files}
-    if actual_dirs != admitted_dirs or set(actual_files) != set(expected_map):
-        raise ValueError("portable volumes do not match admitted payload")
-    for relative, expected_path in expected_map.items():
-        actual_size, actual_crc = actual_files[relative]
-        expected_size = expected_path.stat().st_size
-        if actual_size != expected_size:
-            raise ValueError("portable volumes do not match admitted payload: " + relative)
-        if expected_size > 0 and actual_crc != _file_crc32(expected_path):
-            raise ValueError("portable volumes CRC mismatch with admitted payload: " + relative)
-    test_result = subprocess.run(
-        [extractor, "t", str(volumes[0]), "-bsp0"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-    )
-    test_output = test_result.stdout.decode("utf-8", "replace")
-    if test_result.returncode != 0:
-        detail = test_output.strip()
-        raise ValueError("Portable volumes failed integrity check: " + (detail or str(test_result.returncode)))
-    _assert_no_sevenzip_warnings(test_output.splitlines(), "integrity check")
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("payload", type=Path)
-    parser.add_argument("volumes", type=Path)
-    parser.add_argument("sevenzip", type=Path)
-    parser.add_argument("output", type=Path)
-    parser.add_argument("--name", default="APS_Win7_x64")
-    parser.add_argument("--maximum-bytes", type=int, default=DELIVERY_MAX_BYTES)
-    args = parser.parse_args()
-    payload = args.payload.resolve()
-    output = args.output.resolve()
-    maximum_bytes = admit_delivery_max_bytes(args.maximum_bytes)
-    delivery_name = admit_delivery_name(args.name)
-    require_output_outside_payload(payload, output)
-    if output.exists():
-        raise FileExistsError(str(output))
-    files, admitted_dirs = admit_portable_payload_tree(payload)
-    sevenzip_files = ("x64/7za.exe", "License.txt", "readme.txt")
-    for name in sevenzip_files:
-        path = args.sevenzip / name
+def _admit_sevenzip_dir(sevenzip: Path) -> None:
+    for rel in SEVENZIP_FILES:
+        path = sevenzip / rel
         if not path.is_file():
             raise FileNotFoundError(str(path))
         if path.stat().st_size == 0:
             raise ValueError(f"Empty 7-Zip support file: {path}")
-    volumes = sorted(args.volumes.glob("APS_Portable.7z.*"))
-    if (
-        not volumes
-        or [file.name for file in volumes] != [f"APS_Portable.7z.{i + 1:03d}" for i in range(len(volumes))]
-        or not all(file.is_file() for file in volumes)
-    ):
-        raise ValueError("Missing or non-contiguous payload volumes")
-    volume_records = [record(file, "payload/" + file.name) for file in volumes]
-    if any(item["Bytes"] == 0 for item in volume_records):
-        raise ValueError("Missing or non-contiguous payload volumes")
-    zip_names = delivery_zip_names(delivery_name, len(volumes))
-    file_records = [record(file, file.relative_to(payload).as_posix()) for file in files]
+    extractor = sevenzip / "x64/7za.exe"
+    with extractor.open("rb") as stream:
+        if stream.read(2) != b"MZ":
+            raise ValueError(f"Invalid Windows 7-Zip extractor (missing MZ header): {extractor}")
+
+
+def _admit_portable_archive(archive_zip: Path) -> List[dict]:
+    if not archive_zip.is_file():
+        raise FileNotFoundError(str(archive_zip))
+    if archive_zip.stat().st_size == 0:
+        raise ValueError("Portable archive is empty: " + str(archive_zip))
+    expected_schema = (REPO / "schema.sql").read_bytes().replace(b"\r\n", b"\n")
+    seen_files: Dict[str, zipfile.ZipInfo] = {}
+    with zipfile.ZipFile(str(archive_zip)) as source:
+        failed = source.testzip()
+        if failed is not None:
+            raise ValueError("Portable archive integrity check failed: " + failed)
+        for info in source.infolist():
+            raw_name = info.filename
+            if "\\" in raw_name:
+                raise ValueError("Portable archive contains backslash path: " + raw_name)
+            is_dir = raw_name.endswith("/")
+            check_path = raw_name.rstrip("/") if is_dir else raw_name
+            if (
+                not check_path
+                or check_path.startswith("/")
+                or ":" in check_path
+                or any(seg in ("", ".", "..") for seg in check_path.split("/"))
+            ):
+                raise ValueError("Portable archive contains an unsafe entry path: " + raw_name)
+            if is_dir:
+                if check_path == ARCHIVE_ROOT:
+                    continue
+                if not check_path.startswith(ARCHIVE_ROOT + "/"):
+                    raise ValueError("Portable archive must contain a single APS_Portable root: " + raw_name)
+                rel_dir = check_path[len(ARCHIVE_ROOT) + 1 :]
+                if is_forbidden_runtime_path(rel_dir):
+                    raise ValueError("Portable archive contains runtime/user data: " + rel_dir)
+                continue
+            if not raw_name.startswith(ARCHIVE_ROOT + "/"):
+                raise ValueError("Portable archive must contain a single APS_Portable root: " + raw_name)
+            rel_file = raw_name[len(ARCHIVE_ROOT) + 1 :]
+            if is_forbidden_runtime_path(rel_file):
+                raise ValueError("Portable archive contains runtime/user data: " + rel_file)
+            if rel_file in seen_files:
+                raise ValueError("Portable archive contains duplicate entry: " + raw_name)
+            seen_files[rel_file] = info
+
+        for required in (*REQUIRED_FILES, MARKER, README, ACCEPTANCE):
+            info = seen_files.get(required)
+            if info is None or info.file_size == 0:
+                raise ValueError("Missing or empty portable payload entry: " + required)
+
+        schema_bytes = source.read(seen_files["schema.sql"]).replace(b"\r\n", b"\n")
+        if schema_bytes != expected_schema:
+            raise ValueError("Portable archive schema.sql does not match current repository schema.sql")
+
+    top_level_files = [rel for rel in seen_files if "/" not in rel]
+    top_level_bats = sorted(rel for rel in top_level_files if rel.lower().endswith(".bat"))
+    if top_level_bats != [LAUNCHER]:
+        raise ValueError(
+            "Portable archive must contain exclusively the canonical top-level launcher .bat: "
+            + ", ".join(top_level_bats)
+        )
+    top_level_app_exes = sorted(
+        rel for rel in top_level_files if rel.lower().endswith(".exe") and rel.lower() != "chrome.exe"
+    )
+    if len(top_level_app_exes) != 1:
+        raise ValueError(
+            "Portable archive must contain exactly one top-level application .exe: " + ", ".join(top_level_app_exes)
+        )
+
+    return [{"Path": rel, "Bytes": seen_files[rel].file_size} for rel in sorted(seen_files)]
+
+
+def _stream_zip_member(
+    target: zipfile.ZipFile,
+    arcname: str,
+    source_stream: BinaryIO,
+    byte_count: int,
+) -> None:
+    info = zipfile.ZipInfo(arcname)
+    info.compress_type = zipfile.ZIP_STORED
+    remaining = byte_count
+    with target.open(info, "w") as dest:
+        while remaining > 0:
+            chunk = source_stream.read(min(STREAM_BUFFER_BYTES, remaining))
+            if not chunk:
+                raise ValueError("Unexpected EOF while streaming payload part: " + arcname)
+            dest.write(chunk)
+            remaining -= len(chunk)
+
+
+def _write_verified_volume_zip(
+    output: Path,
+    maximum_bytes: int,
+    *,
+    file_entries: Sequence[Tuple[Path, str]],
+    stream_entry: Tuple[str, BinaryIO, int],
+) -> dict:
+    stream_arcname, source_stream, stream_bytes = stream_entry
+    with zipfile.ZipFile(str(output), "x", compression=zipfile.ZIP_STORED, allowZip64=False) as target:
+        written_stream = False
+        for source_path, arcname in file_entries:
+            if not written_stream and stream_arcname < arcname:
+                _stream_zip_member(target, stream_arcname, source_stream, stream_bytes)
+                written_stream = True
+            target.write(str(source_path), arcname)
+        if not written_stream:
+            _stream_zip_member(target, stream_arcname, source_stream, stream_bytes)
+    archive_record = record(output, output.name)
+    if archive_record["Bytes"] >= maximum_bytes:
+        raise ValueError("ZIP reaches or exceeds the byte limit: " + str(output))
+    with zipfile.ZipFile(str(output)) as target:
+        if target.testzip() is not None:
+            raise ValueError("ZIP integrity failure: " + str(output))
+    return archive_record
+
+
+def _plan_part_sizes(total_bytes: int, chunk_bytes: int) -> List[int]:
+    part_count = (total_bytes + chunk_bytes - 1) // chunk_bytes
+    sizes: List[int] = []
+    remaining = total_bytes
+    for _ in range(part_count):
+        piece = min(chunk_bytes, remaining)
+        sizes.append(piece)
+        remaining -= piece
+    return sizes
+
+
+def write_portable_delivery(
+    archive_zip: Path,
+    sevenzip: Path,
+    output: Path,
+    *,
+    name: str = "APS_Win7_x64",
+    maximum_bytes: int = DELIVERY_MAX_BYTES,
+) -> List[dict]:
+    """Stream one verified portable ZIP into bounded Win7 delivery ZIPs with zero extra payload copies."""
+    archive_zip = Path(archive_zip).resolve()
+    sevenzip = Path(sevenzip).resolve()
+    output = Path(output).resolve()
+    maximum_bytes = admit_delivery_max_bytes(maximum_bytes)
+    delivery_name = admit_delivery_name(name)
+    require_output_outside_payload(archive_zip, output)
+    require_output_outside_payload(sevenzip, output)
+    if output.exists():
+        raise FileExistsError(str(output))
+
+    _admit_sevenzip_dir(sevenzip)
+    file_records = _admit_portable_archive(archive_zip)
+    archive_bytes = archive_zip.stat().st_size
     readme_bytes = README_TEXT.replace("\n", "\r\n").encode("utf-8-sig")
+
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="aps_portable_delivery_", dir=str(output.parent)) as temp_name:
         temporary = Path(temp_name)
@@ -348,43 +262,85 @@ def main() -> None:
         prepared = temporary / "prepared"
         staged_tools = bootstrap / "tools"
         staged_tools.mkdir(parents=True)
-        for name in sevenzip_files:
-            shutil.copyfile(str(args.sevenzip / name), str(staged_tools / Path(name).name))
-        extractor = _resolve_sevenzip_extractor(staged_tools)
-        expected_volume_bytes = sum(item["Bytes"] for item in volume_records)
-        _verify_volumes_match_payload(extractor, volumes, expected_volume_bytes, payload, files, admitted_dirs)
-        (bootstrap / "payload").mkdir()
         prepared.mkdir()
+
+        for rel in SEVENZIP_FILES:
+            shutil.copyfile(str(sevenzip / rel), str(staged_tools / Path(rel).name))
         csv_file(bootstrap / "files.csv", file_records)
-        for name in ("Install.cmd", "Install.ps1", "Start.cmd", "Start.ps1", "SampleOn.cmd", "SampleOff.cmd"):
-            text = (REPO / "packaging/win7" / name).read_text(encoding="ascii")
-            (bootstrap / name).write_bytes(text.replace("\n", "\r\n").encode("ascii"))
-        rows, checks = [], []
-        for index, (volume, vol_rec, zip_name) in enumerate(zip(volumes, volume_records, zip_names), 1):
-            relative = vol_rec["Path"]
-            row = dict(vol_rec, Zip="", ZipBytes="")
-            if index == 1:
-                shutil.copyfile(str(volume), str(bootstrap / relative))
-            else:
-                part_output = prepared / zip_name
-                archive_record = archive(part_output, [(volume, relative)], maximum_bytes)
-                checks.append(archive_record)
-                row.update(Zip=part_output.name, ZipBytes=archive_record["Bytes"])
-            rows.append(row)
-        csv_file(bootstrap / "parts.csv", rows)
+        for script_name in WIN7_BOOTSTRAP_SCRIPTS:
+            text = (REPO / "packaging/win7" / script_name).read_text(encoding="ascii")
+            (bootstrap / script_name).write_bytes(text.replace("\n", "\r\n").encode("ascii"))
         (bootstrap / "README.txt").write_bytes(readme_bytes)
-        bootstrap_entries = [
+
+        fixed_entries = [
             (file, file.relative_to(bootstrap).as_posix()) for file in sorted(bootstrap.rglob("*")) if file.is_file()
         ]
-        support_records = [
-            record(file, relative) for file, relative in bootstrap_entries if not relative.startswith("payload/")
+        support_bytes = sum(file.stat().st_size for file, _ in fixed_entries)
+        first_arcnames = [
+            *(arcname for _, arcname in fixed_entries),
+            "parts.csv",
+            "support.csv",
+            "payload/APS_Portable.zip.001",
         ]
-        support_csv = bootstrap / "support.csv"
-        csv_file(support_csv, support_records)
-        first_entries = sorted(bootstrap_entries + [(support_csv, "support.csv")], key=lambda item: item[1])
-        first = prepared / zip_names[0]
-        first_record = archive(first, first_entries, maximum_bytes)
-        checks.insert(0, first_record)
+        first_framing_bytes = zip_stored_framing_bytes(first_arcnames)
+        safe_chunk_bytes = maximum_bytes - support_bytes - first_framing_bytes - META_RESERVE_BYTES
+        if safe_chunk_bytes <= 0:
+            raise ValueError("ZIP byte limit is too small for bootstrap support files")
+        chunk_bytes = min(DEFAULT_CHUNK_CAP, safe_chunk_bytes)
+
+        part_sizes = _plan_part_sizes(archive_bytes, chunk_bytes)
+        zip_names = delivery_zip_names(delivery_name, len(part_sizes))
+
+        part_rows: List[dict] = []
+        checks: List[dict] = []
+        with archive_zip.open("rb") as archive_stream:
+            part_rows.append(
+                {
+                    "Path": "payload/APS_Portable.zip.001",
+                    "Bytes": part_sizes[0],
+                    "Zip": "",
+                    "ZipBytes": "",
+                }
+            )
+            archive_stream.seek(part_sizes[0])
+            for index in range(2, len(part_sizes) + 1):
+                part_arcname = f"payload/APS_Portable.zip.{index:03d}"
+                part_size = part_sizes[index - 1]
+                part_output = prepared / zip_names[index - 1]
+                archive_record = _write_verified_volume_zip(
+                    part_output,
+                    maximum_bytes,
+                    file_entries=(),
+                    stream_entry=(part_arcname, archive_stream, part_size),
+                )
+                checks.append(archive_record)
+                part_rows.append(
+                    {
+                        "Path": part_arcname,
+                        "Bytes": part_size,
+                        "Zip": part_output.name,
+                        "ZipBytes": archive_record["Bytes"],
+                    }
+                )
+
+            parts_csv = bootstrap / "parts.csv"
+            csv_file(parts_csv, part_rows)
+            support_entries = sorted([*fixed_entries, (parts_csv, "parts.csv")], key=lambda item: item[1])
+            support_records = [record(file, arcname) for file, arcname in support_entries]
+            support_csv = bootstrap / "support.csv"
+            csv_file(support_csv, support_records)
+            first_file_entries = sorted([*support_entries, (support_csv, "support.csv")], key=lambda item: item[1])
+
+            archive_stream.seek(0)
+            first_output = prepared / zip_names[0]
+            first_record = _write_verified_volume_zip(
+                first_output,
+                maximum_bytes,
+                file_entries=first_file_entries,
+                stream_entry=("payload/APS_Portable.zip.001", archive_stream, part_sizes[0]),
+            )
+            checks.insert(0, first_record)
+
         (prepared / "README.txt").write_bytes(readme_bytes)
         (prepared / "delivery.json").write_text(
             json.dumps(
@@ -392,7 +348,7 @@ def main() -> None:
                     "maximum_bytes_exclusive": maximum_bytes,
                     "original_payload_files": len(file_records),
                     "original_payload_bytes": sum(item["Bytes"] for item in file_records),
-                    "integrity": "ZIP/7z native archive check and extracted file-size list",
+                    "integrity": "ZIP native CRC check and extracted file-size list",
                     "archives": checks,
                 },
                 indent=2,
@@ -400,8 +356,27 @@ def main() -> None:
             encoding="utf-8",
         )
         prepared.rename(output)
+    return checks
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("archive_zip", type=Path)
+    parser.add_argument("sevenzip", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--name", default="APS_Win7_x64")
+    parser.add_argument("--maximum-bytes", type=int, default=DELIVERY_MAX_BYTES)
+    args = parser.parse_args(argv)
+    checks = write_portable_delivery(
+        args.archive_zip,
+        args.sevenzip,
+        args.output,
+        name=args.name,
+        maximum_bytes=args.maximum_bytes,
+    )
     print(json.dumps(checks))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

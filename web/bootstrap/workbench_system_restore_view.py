@@ -224,7 +224,7 @@ def _page(data, operation, active_operation, code, *, history_loaded):
         **_HEADERS,
         "Content-Security-Policy": (
             "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-            "img-src data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+            "img-src data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; connect-src 'self'"
         ),
     }
     return Response(html, status=code, content_type="text/html; charset=utf-8", headers=headers)

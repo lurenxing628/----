@@ -5,6 +5,7 @@ import os
 import time
 from typing import Any, Dict, cast
 
+from core.infrastructure.runtime_paths import is_portable_runtime
 from core.infrastructure.safe_files import (
     remove_fixed_file,
     write_fixed_json,
@@ -30,7 +31,6 @@ from .launcher_paths import (
     resolve_runtime_state_dir,
     resolve_runtime_state_dir_for_read,
     runtime_lock_path,
-    runtime_log_mirror_dir,
     state_contract_paths,
 )
 from .launcher_runtime_lock import (
@@ -72,10 +72,12 @@ def _runtime_contract_payload(
     instance_id: str,
     log_dir: str,
     backup_dir: str,
-    excel_template_dir: str,
+    data_root: str,
+    state_dir: str,
     exe_path: str,
     chrome_profile_dir: str,
     owner: str,
+    sample_mode: bool = False,
 ) -> Dict[str, Any]:
     runtime_dir_abs = os.path.abspath(str(runtime_dir))
     return {
@@ -84,6 +86,9 @@ def _runtime_contract_payload(
         "host": "127.0.0.1" if host == "0.0.0.0" else host,
         "port": int(port),
         "runtime_dir": runtime_dir_abs,
+        "data_root": os.path.abspath(data_root),
+        "state_dir": os.path.abspath(state_dir),
+        "sample_mode": bool(sample_mode),
         "exe_path": os.path.abspath(exe_path),
         "owner": owner,
         "instance_id": instance_id,
@@ -95,7 +100,6 @@ def _runtime_contract_payload(
         "data_dirs": {
             "log_dir": os.path.abspath(str(log_dir)),
             "backup_dir": os.path.abspath(str(backup_dir)),
-            "excel_template_dir": os.path.abspath(str(excel_template_dir)),
         },
     }
 
@@ -110,14 +114,15 @@ def write_runtime_contract_file(
     instance_id: str,
     log_dir: str,
     backup_dir: str,
-    excel_template_dir: str,
+    data_root: str,
     exe_path: str,
     chrome_profile_dir: str,
     owner: str,
     logger: logging.Logger,
     expected_lock: Dict[str, Any],
+    sample_mode: bool = False,
 ) -> Dict[str, Any]:
-    state_dir = expected_lock["state_dir"]
+    state_dir = os.path.abspath(expected_lock["state_dir"])
     payload = _runtime_contract_payload(
         runtime_dir,
         host,
@@ -127,22 +132,21 @@ def write_runtime_contract_file(
         instance_id=instance_id,
         log_dir=log_dir,
         backup_dir=backup_dir,
-        excel_template_dir=excel_template_dir,
+        data_root=data_root,
+        state_dir=state_dir,
         exe_path=exe_path,
         chrome_profile_dir=chrome_profile_dir,
         owner=owner,
+        sample_mode=sample_mode,
     )
     contract_path = _publish_runtime_contract_directory(state_dir, payload, expected_lock, primary=True)
-    mirror_dirs = (resolve_runtime_state_dir(runtime_dir, log_dir), runtime_log_mirror_dir(runtime_dir, log_dir))
-    seen = {os.path.normcase(state_dir)}
-    for mirror in mirror_dirs:
-        if not mirror:
-            continue
-        mirror_log_dir = os.path.abspath(mirror)
-        mirror_key = os.path.normcase(mirror_log_dir)
-        if mirror_key in seen:
-            continue
-        seen.add(mirror_key)
+    cfg_state_dir = resolve_runtime_state_dir(runtime_dir, log_dir)
+    mirror_dirs = (
+        ()
+        if (is_portable_runtime(runtime_dir) or os.path.normcase(cfg_state_dir) == os.path.normcase(state_dir))
+        else (cfg_state_dir,)
+    )
+    for mirror_log_dir in mirror_dirs:
         try:
             _publish_runtime_contract_directory(mirror_log_dir, payload, expected_lock, primary=False)
         except (RuntimeLockError, OSError, TypeError, ValueError) as exc:

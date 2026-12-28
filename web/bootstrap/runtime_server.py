@@ -20,6 +20,7 @@ class RuntimeBindError(RuntimeError):
 
 class _RuntimeServer(ThreadedWSGIServer):
     request_queue_size = 256
+    host_stop_transport: RuntimeHostStopTransport
 
     def server_bind(self):
         try:
@@ -49,16 +50,17 @@ class _WindowsRuntimeServer(_RuntimeServer):
         super().server_bind()
 
 
-def create_runtime_server(app, host, port):
-    transport = RuntimeHostStopTransport(app)
+def create_runtime_server(app, host, port, *, restart_supported: bool = False):
+    transport = RuntimeHostStopTransport(app, restart_supported=restart_supported)
     server_cls = _WindowsRuntimeServer if os.name == "nt" else _RuntimeServer
     server = server_cls(host, int(port), transport, handler=WorkbenchRequestHandler)
     transport.server = server
+    server.host_stop_transport = transport
     server.daemon_threads = False
     return server
 
 
-def prepare_runtime_server(app, host, preferred_port):
+def prepare_runtime_server(app, host, preferred_port, *, restart_supported: bool = False):
     candidates = [port for port in candidate_ports(preferred_port) if port <= 65535]
     hosts = [host] if host == "127.0.0.1" else [host, "127.0.0.1"]
     endpoints = [(bind_host, port) for bind_host in hosts for port in candidates]
@@ -66,7 +68,7 @@ def prepare_runtime_server(app, host, preferred_port):
     last_error = None
     for bind_host, port in endpoints:
         try:
-            return create_runtime_server(app, bind_host, port)
+            return create_runtime_server(app, bind_host, port, restart_supported=restart_supported)
         except RuntimeBindError as exc:
             last_error = exc
             app.logger.warning("Runtime bind failed: host=%s port=%s error=%s", bind_host, port, exc)

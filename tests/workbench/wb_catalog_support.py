@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import json
+import uuid
 from dataclasses import dataclass
 from datetime import datetime
-from types import SimpleNamespace
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import pytest
@@ -151,7 +151,6 @@ RELATION_ROWS = {
         id=31,
         op_code="B1:1",
         batch_id="B1",
-        piece_id=None,
         seq=1,
         op_type_id="OT1",
         op_type_name="original-op",
@@ -167,8 +166,12 @@ RELATION_ROWS = {
         id=51,
         batch_id="B1",
         material_id="MAT1",
-        required_qty=20.75,
-        available_qty=4.25,
+        required_micro=20_750_000,
+        required_rem=0,
+        required_den=1,
+        available_micro=4_250_000,
+        available_rem=0,
+        available_den=1,
         ready_status="no",
         reviewed_batch_quantity=None,
         quantity_review_required=0,
@@ -303,7 +306,7 @@ def _archive_version_batches(conn, version: int, batch_ids: Iterable[str]) -> Di
 def _live_operations(conn, op_ids: Iterable[int]) -> List[Dict[str, Any]]:
     ids = sorted({int(op_id) for op_id in op_ids})
     cur = conn.execute(
-        """SELECT bo.id, bo.op_code, bo.batch_id, bo.seq, bo.piece_id, bo.op_type_id, bo.op_type_name, bo.source,
+        """SELECT bo.id, bo.op_code, bo.batch_id, bo.seq, bo.op_type_id, bo.op_type_name, bo.source,
                   bo.setup_us, bo.unit_us, bo.ext_us, bo.supplier_id, b.quantity AS batch_quantity, r.ref AS operation_ref
            FROM BatchOperations bo JOIN Batches b ON b.batch_id = bo.batch_id
            JOIN WorkbenchPlanSourceRefs r ON r.active = 1 AND r.source_key = CAST(bo.id AS TEXT)
@@ -346,6 +349,7 @@ def ensure_history_head(
     schedule_time: str = START,
     adopted_at: Optional[str] = None,
     request_key: Optional[str] = None,
+    receipt_ref: Optional[str] = None,
     declared_operator: Optional[str] = None,
     application_operator: Optional[str] = None,
     reason: Optional[str] = None,
@@ -387,8 +391,8 @@ def ensure_history_head(
             version, plan_ref, schedule_time, adopted_at, batch_count, op_count, request_key, declared_operator,
             application_operator, reason, source_kind, source_ref, source_label, run_ref, draft_ref, accepted_at,
             finished_at, algorithm_json, baseline_version, baseline_ref, baseline_kind, baseline_captured_at,
-            baseline_captured_task_count, material_policy_json, plan_start_time, plan_end_time, end_includes_point
-        ) VALUES (?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)""",
+            baseline_captured_task_count, material_policy_json, plan_start_time, plan_end_time, end_includes_point, receipt_ref
+        ) VALUES (?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)""",
         (
             int(version),
             ref,
@@ -415,6 +419,7 @@ def ensure_history_head(
             policy_json,
             adopted_iso,
             adopted_iso,
+            (receipt_ref if receipt_ref is not None else uuid.uuid4().hex),
         ),
     )
     batch_refs = _archive_version_batches(conn, int(version), {op["batch_id"] for op in deferred_ops})
@@ -435,7 +440,6 @@ def ensure_history_head(
                     "batch_ref": batch_refs[op["batch_id"]],
                     "batch_id": op["batch_id"],
                     "seq": op["seq"],
-                    "piece_id": op["piece_id"],
                     "op_type_name": op["op_type_name"],
                     "op_type_ref": ot_refs.get(op["op_type_id"]),
                     "op_type_label": ot_names.get(op["op_type_id"]),
@@ -443,10 +447,9 @@ def ensure_history_head(
                     "setup_us": op["setup_us"],
                     "unit_us": op["unit_us"],
                     "ext_us": op["ext_us"],
-                    "quantity": 1 if op["piece_id"] is not None else op["batch_quantity"],
+                    "quantity": op["batch_quantity"],
                     "batch_quantity": op["batch_quantity"],
                     "quantity_basis": "run_admission",
-                    "quantity_reason": None,
                     "supplier_id": op["supplier_id"],
                     "supplier_ref": s_refs.get(op["supplier_id"]),
                     "supplier_label": s_names.get(op["supplier_id"]),
@@ -517,7 +520,7 @@ def sync_history_from_schedule(conn, version: int, *, execution_snapshot: Option
     ver = int(version)
     cur = conn.execute(
         """SELECT version, op_id, task_ref, operation_ref, start_time, end_time, start_us, end_us, is_point_event,
-                  batch_id, piece_id, seq, op_type_name, machine_ref, machine_label,
+                  batch_id, seq, op_type_name, machine_ref, machine_label,
                   operator_ref, operator_label, source, retention_reason, basis_kind
            FROM Schedule WHERE version = ? ORDER BY start_us ASC, id ASC""",
         (ver,),
@@ -532,12 +535,6 @@ def sync_history_from_schedule(conn, version: int, *, execution_snapshot: Option
     for tbl in ("ScheduleFrozenSegments", "ScheduleVersionRelations", "ScheduleCriticalChain"):
         conn.execute(f"DELETE FROM {tbl} WHERE version = ?", (ver,))
     batch_json = json.dumps(sorted({r["batch_id"] for r in s_rows}))
-    batches = {
-        r[0]: {"quantity": r[1]}
-        for r in conn.execute(
-            "SELECT batch_id, quantity FROM Batches WHERE batch_id IN (SELECT value FROM json_each(?))", (batch_json,)
-        )
-    }
     op_cur = conn.execute(
         """SELECT bo.*, r.ref AS operation_ref FROM BatchOperations bo
            JOIN WorkbenchPlanSourceRefs r ON r.active = 1 AND r.source_key = CAST(bo.id AS TEXT)
@@ -551,7 +548,7 @@ def sync_history_from_schedule(conn, version: int, *, execution_snapshot: Option
         op_id = int(d["id"])
         refs[op_id] = d.pop("operation_ref")
         operations[op_id] = d
-    relations = frozen_process_relations(operations, batches, refs)
+    relations = frozen_process_relations(operations, refs)
     intervals = {r["task_ref"]: row_interval(r) for r in s_rows}
     tasks, frozen_items, version_relations = [], [], {}
     for r in s_rows:
@@ -623,7 +620,7 @@ def insert_schedule_rows(
     ensure_history_head(conn, int(version), schedule_time=item_list[0]["start_time"])
     op_ids = sorted({int(it["op_id"]) for it in item_list})
     cur = conn.execute(
-        """SELECT bo.id AS op_id, bo.op_code, bo.batch_id, bo.piece_id, bo.seq, bo.op_type_id, bo.op_type_name,
+        """SELECT bo.id AS op_id, bo.op_code, bo.batch_id, bo.seq, bo.op_type_id, bo.op_type_name,
                   bo.source, bo.setup_us, bo.unit_us, bo.machine_id, bo.operator_id, bo.supplier_id,
                   b.priority AS batch_priority, b.quantity AS batch_quantity, r.ref AS operation_ref
            FROM BatchOperations bo JOIN Batches b ON b.batch_id = bo.batch_id
@@ -671,8 +668,7 @@ def insert_schedule_rows(
         o_id = it["operator_id"] if "operator_id" in it else (op["operator_id"] if src == "internal" else None)
         s_id = it["supplier_id"] if "supplier_id" in it else (op["supplier_id"] if src == "external" else None)
         bqty = op["batch_quantity"]
-        dqty = (1 if op["piece_id"] is not None else bqty) if bqty is not None else None
-        qty = it.get("quantity", dqty)
+        qty = it.get("quantity", bqty)
         bkind = it.get("basis_kind", "planned")
         rreason = (
             it["retention_reason"]
@@ -730,7 +726,6 @@ def insert_schedule_rows(
                 int(s_us == e_us),
                 op["batch_id"],
                 op["batch_priority"],
-                op["piece_id"],
                 int(op["seq"]),
                 op["op_type_name"],
                 ot_ref,
@@ -742,7 +737,6 @@ def insert_schedule_rows(
                 rem,
                 bqty,
                 it.get("quantity_basis", quantity_basis),
-                it.get("quantity_reason"),
                 m_id,
                 m_refs.get(m_id) if m_id not in (None, "") else None,
                 m_names.get(m_id) if m_id not in (None, "") else None,
@@ -765,12 +759,12 @@ def insert_schedule_rows(
     conn.executemany(
         """INSERT INTO Schedule (
             id, version, task_ref, op_id, op_code, operation_ref, start_time, end_time, start_us, end_us, is_point_event,
-            batch_id, batch_priority, piece_id, seq, op_type_name, op_type_ref, op_type_label, source, setup_us, unit_us,
-            quantity, remaining_quantity, batch_quantity, quantity_basis, quantity_reason, machine_id, machine_ref, machine_label,
+            batch_id, batch_priority, seq, op_type_name, op_type_ref, op_type_label, source, setup_us, unit_us,
+            quantity, remaining_quantity, batch_quantity, quantity_basis, machine_id, machine_ref, machine_label,
             operator_id, operator_ref, operator_label, supplier_id, supplier_ref, supplier_label, retention_reason, basis_kind,
             entry_report_ref, exit_report_ref, pause_ref, continuation_report_ref, first_actual_start_us
         ) VALUES ("""
-        + ",".join("?" for _ in range(42))
+        + ",".join("?" for _ in range(40))
         + ")",
         params,
     )
@@ -915,10 +909,10 @@ class LedgerCase:
         self.writer = WorkbenchProductionReportService(conn, clock=lambda: NOW, actor_provider=lambda: "local-os-user")
         self.count, self.op_id = 0, 0
 
-    def op(self, code="OP1", *, seq=1, piece=None, batch="B1"):
+    def op(self, code="OP1", *, seq=1, batch="B1"):
         return self.conn.execute(
-            "INSERT INTO BatchOperations(op_code,batch_id,seq,piece_id,op_type_id,op_type_name,source,setup_us,unit_us) VALUES (?,?,?,?,'T1','Turning','internal',0,0)",
-            (code, batch, seq, piece),
+            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_us,unit_us) VALUES (?,?,?,'T1','Turning','internal',0,0)",
+            (code, batch, seq),
         ).lastrowid
 
     def plan(self, version, ids, *, start=LEDGER_START, end=LEDGER_END, hold_window=None):
@@ -987,15 +981,42 @@ class LedgerCase:
             **patch,
         }
 
-    def command(self, action, ref, payload, *, key=None, admit_context=None):
+    def expected_summary(self, task_ref):
+        with self.ledger.read_snapshot() as scope:
+            task = self.ledger.repo.task_headers([task_ref]).get(task_ref)
+            if task is None:
+                return {
+                    "task_ref": task_ref,
+                    "execution_state": "unreported",
+                    "active_report_count": 0,
+                    "known_completed_quantity": 0,
+                    "unknown_quantity_count": 0,
+                    "open_pause_ref": None,
+                }
+            facts = self.ledger.load(
+                scope, [task["operation_ref"]], comparison_task_refs={task["operation_ref"]: task_ref}
+            )
+            proj = project_loaded_operation(facts, task["operation_ref"])
+        return {
+            "task_ref": task_ref,
+            "execution_state": proj.execution_state,
+            "active_report_count": len(proj.reports),
+            "known_completed_quantity": proj.known_completed_quantity,
+            "unknown_quantity_count": proj.unknown_record_count,
+            "open_pause_ref": None if proj.open_pause is None else proj.open_pause.pause_ref,
+        }
+
+    def command(self, action, ref, payload, *, key=None, preview_admitter=None):
         self.count += 1
-        noop = SimpleNamespace(confirm=lambda _s: None, confirm_live=lambda: None)
+        actual_payload = payload
+        if action == "create" and isinstance(payload, dict) and "expected_summary" not in payload:
+            actual_payload = {**payload, "expected_summary": self.expected_summary(ref)}
         return self.writer.execute(
             action,
             ref,
-            payload,
+            actual_payload,
             request_key=key or f"ledger-command-{self.count:08d}",
-            admit_context=admit_context or (lambda *_: noop),
+            preview_admitter=preview_admitter,
         )
 
 

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -82,32 +83,29 @@ def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[str
         conn.execute(
             "INSERT INTO Batches(batch_id, part_no, part_name, quantity, due_date, priority, ready_status, "
             "remark, pinned, created_at, updated_at) VALUES "
-            "('XB1', 'XP1', '活塞杆', 10, '2026-09-25', 'urgent', 'yes', '', 0, ?, ?), "
-            "('XB-PIECE', 'XP1', '活塞杆', 2, '2026-09-25', 'normal', 'yes', '', 0, ?, ?)",
-            (STAMP, STAMP, STAMP, STAMP),
+            "('XB1', 'XP1', '活塞杆', 10, '2026-09-25', 'urgent', 'yes', '', 0, ?, ?)",
+            (STAMP, STAMP),
         )
         conn.execute(
-            "INSERT INTO BatchOperations(id, op_code, batch_id, piece_id, seq, op_type_id, op_type_name, source, "
+            "INSERT INTO BatchOperations(id, op_code, batch_id, seq, op_type_id, op_type_name, source, "
             "machine_id, operator_id, supplier_id, setup_us, unit_us, ext_us, created_at) VALUES "
-            "(81, 'XB1_01', 'XB1', NULL, 1, 'XT-EXT', '镀铬', 'external', NULL, NULL, 'XS1', NULL, NULL, 172800000000, ?), "
-            "(82, 'XB-PIECE_P1_01', 'XB-PIECE', 'P1', 1, 'XT-IN', '精磨', 'internal', 'XM1', 'XO1', NULL, 0, 1800000000, NULL, ?), "
-            "(83, 'XB-PIECE_P2_01', 'XB-PIECE', 'P2', 1, 'XT-IN', '精磨', 'internal', 'XM1', 'XO1', NULL, 0, 1800000000, NULL, ?)",
-            (STAMP, STAMP, STAMP),
+            "(81, 'XB1_01', 'XB1', 1, 'XT-EXT', '镀铬', 'external', NULL, NULL, 'XS1', NULL, NULL, 172800000000, ?)",
+            (STAMP,),
         )
         plan_ref = new_ref()
         conn.execute(
             "INSERT INTO ScheduleHistory (version, plan_ref, schedule_time, adopted_at, batch_count, op_count, "
             "request_key, declared_operator, application_operator, reason, source_kind, source_ref, source_label, "
             "run_ref, baseline_kind, baseline_captured_at, baseline_captured_task_count, material_policy_json, "
-            "plan_start_time, plan_end_time, end_includes_point) "
-            "VALUES (1, ?, '2026-09-07T08:00:00', '2026-09-06T12:00:00', 2, 3, 'seed-out-v1', '调度员', 'tester', "
+            "plan_start_time, plan_end_time, end_includes_point, receipt_ref) "
+            "VALUES (1, ?, '2026-09-07T08:00:00', '2026-09-06T12:00:00', 1, 1, 'seed-out-v1', '调度员', 'tester', "
             "'seed', 'candidate_adoption', ?, 'seed', ?, 'admission_official', '2026-09-06T12:00:00', 0, "
             '\'{"start_date":"2026-09-07","end_date":"2026-09-30","ready_check":true,"material_strategy":"strict"}\', '
-            "'2026-09-07T08:00:00', '2026-09-10T12:00:00', 0)",
-            (plan_ref, new_ref(), new_ref()),
+            "'2026-09-07T08:00:00', '2026-09-10T12:00:00', 0, ?)",
+            (plan_ref, new_ref(), new_ref(), uuid.uuid4().hex),
         )
         heads = []
-        for bid in ("XB1", "XB-PIECE"):
+        for bid in ("XB1",):
             b = conn.execute(
                 "SELECT r.ref AS batch_ref, b.batch_id, "
                 + ", ".join("b." + c for c in VERSION_HEAD_FIELDS)
@@ -121,17 +119,8 @@ def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[str
             heads.append(h)
         ScheduleVersionArchiveRepository(conn).create(1, encode_version_batches(heads), ())
 
-        ot_in = conn.execute(
-            "SELECT ref FROM WorkbenchEntityRefs WHERE kind='op_type' AND entity_key='XT-IN' AND active=1"
-        ).fetchone()[0]
         ot_ext = conn.execute(
             "SELECT ref FROM WorkbenchEntityRefs WHERE kind='op_type' AND entity_key='XT-EXT' AND active=1"
-        ).fetchone()[0]
-        m_ref = conn.execute(
-            "SELECT ref FROM WorkbenchEntityRefs WHERE kind='machine' AND entity_key='XM1' AND active=1"
-        ).fetchone()[0]
-        o_ref = conn.execute(
-            "SELECT ref FROM WorkbenchEntityRefs WHERE kind='operator' AND entity_key='XO1' AND active=1"
         ).fetchone()[0]
         s_ref = conn.execute(
             "SELECT ref FROM WorkbenchEntityRefs WHERE kind='supplier' AND entity_key='XS1' AND active=1"
@@ -139,10 +128,8 @@ def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[str
 
         op_rel: Dict[str, List[str]] = {}
         task_refs: List[str] = []
-        for op_id, op_code, bid, piece_id, src, qty, bqty, s_iso, e_iso in (
-            (81, "XB1_01", "XB1", None, "external", 10, 10, "2026-09-07T09:00:00", "2026-09-09T12:00:00"),
-            (82, "XB-PIECE_P1_01", "XB-PIECE", "P1", "internal", 1, 2, "2026-09-08T08:00:00", "2026-09-08T09:00:00"),
-            (83, "XB-PIECE_P2_01", "XB-PIECE", "P2", "internal", 1, 2, "2026-09-08T09:00:00", "2026-09-08T10:00:00"),
+        for op_id, op_code, bid, src, qty, bqty, s_iso, e_iso in (
+            (81, "XB1_01", "XB1", "external", 10, 10, "2026-09-07T09:00:00", "2026-09-09T12:00:00"),
         ):
             tref = new_ref()
             task_refs.append(tref)
@@ -150,14 +137,13 @@ def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[str
                 "SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key=?", (str(op_id),)
             ).fetchone()[0]
             op_rel[op_ref] = []
-            is_ext = src == "external"
             conn.execute(
                 "INSERT INTO Schedule (version, task_ref, op_id, op_code, operation_ref, start_time, end_time, "
-                "start_us, end_us, is_point_event, batch_id, batch_priority, piece_id, seq, op_type_name, op_type_ref, "
+                "start_us, end_us, is_point_event, batch_id, batch_priority, seq, op_type_name, op_type_ref, "
                 "op_type_label, source, setup_us, unit_us, quantity, remaining_quantity, batch_quantity, "
                 "quantity_basis, machine_id, machine_ref, machine_label, operator_id, operator_ref, operator_label, "
                 "supplier_id, supplier_ref, supplier_label, retention_reason, basis_kind, created_at) "
-                "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'normal', ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'run_admission', "
+                "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'normal', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'run_admission', "
                 "?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', 'planned', ?)",
                 (
                     tref,
@@ -169,25 +155,24 @@ def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[str
                     datetime_to_us(datetime.fromisoformat(s_iso)),
                     datetime_to_us(datetime.fromisoformat(e_iso)),
                     bid,
-                    piece_id,
-                    "镀铬" if is_ext else "精磨",
-                    ot_ext if is_ext else ot_in,
-                    "镀铬" if is_ext else "精磨",
+                    "镀铬",
+                    ot_ext,
+                    "镀铬",
                     src,
-                    None if is_ext else 0,
-                    None if is_ext else 1800000000,
+                    None,
+                    None,
                     qty,
                     qty,
                     bqty,
-                    None if is_ext else "XM1",
-                    None if is_ext else m_ref,
-                    None if is_ext else "磨床1",
-                    None if is_ext else "XO1",
-                    None if is_ext else o_ref,
-                    None if is_ext else "孙工",
-                    "XS1" if is_ext else None,
-                    s_ref if is_ext else None,
-                    "电镀厂1" if is_ext else None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "XS1",
+                    s_ref,
+                    "电镀厂1",
                     STAMP,
                 ),
             )
@@ -233,7 +218,7 @@ def test_outsourcing_dispatch_partial_arrivals_report_sync_and_history(env: Tupl
         target_items[0]["can_register"],
     ) == (ext_op_ref, sup_ref, 10, True)
 
-    # 2) 发出登记预检与确认（并验证幂等重放）
+    # 2) 发出登记预检与确认
     reg_payload = {
         "target": {"kind": "single", "batch_ref": batch_ref, "supplier_ref": sup_ref, "operation_refs": [ext_op_ref]},
         "sent": "2026-09-07T09:00:00",
@@ -247,13 +232,11 @@ def test_outsourcing_dispatch_partial_arrivals_report_sync_and_history(env: Tupl
     p1_data = p1.get_json()["data"]
     reg_body = {
         "request_key": "wb-suite-b-out-reg-0001",
-        "write_token": p1_data["write_context"]["write_token"],
-        "input": p1_data["input"],
+        "input": {"preview_ref": p1_data["preview_ref"]},
     }
     c1 = client.post(f"{OUT}/receipts", json=reg_body)
     assert c1.status_code == 200, c1.get_json()
     out_ref = c1.get_json()["data"]["outsourcing_ref"]
-    assert client.post(f"{OUT}/receipts", json=reg_body).get_json()["replayed"] is True
 
     # 3) 两次分批到货（4 件 + 6 件 = 10 件）并同步外协生产报工
     for idx, (qty, at_iso) in enumerate(((4, "2026-09-08T10:00:00"), (6, "2026-09-09T15:00:00")), start=1):
@@ -271,8 +254,7 @@ def test_outsourcing_dispatch_partial_arrivals_report_sync_and_history(env: Tupl
             f"{OUT}/receipts",
             json={
                 "request_key": f"wb-suite-b-out-arr-000{idx}",
-                "write_token": ap_data["write_context"]["write_token"],
-                "input": ap_data["input"],
+                "input": {"preview_ref": ap_data["preview_ref"]},
             },
         )
         assert ac.status_code == 200, ac.get_json()
@@ -296,61 +278,39 @@ def test_outsourcing_dispatch_partial_arrivals_report_sync_and_history(env: Tupl
         ]
 
 
-def test_piece_chain_downstream_projection_and_command_envelope_guards(env: Tuple[Any, Path, str, str]) -> None:
-    client, db_path, plan_ref, _ = env
-    # 1) 单件（piece_id = P1/P2）独立排程行在正式计划任务与实际甘特里各自保留单件数量 1
-    ws = client.get(f"{API}/plans/{plan_ref}/workspace").get_json()
-    tasks = client.get(
-        f"{API}/plans/{plan_ref}/tasks", query_string={"snapshot_ref": ws["meta"]["snapshot_ref"]}
-    ).get_json()["data"]["tasks"]
-    piece_tasks = [t for t in tasks if t["batch_id"] == "XB-PIECE"]
-    assert len(piece_tasks) == 2
-    assert {t["piece_id"] for t in piece_tasks} == {"P1", "P2"}
-    assert all(t["quantity"] == 1 for t in piece_tasks)
-
-    # 2) HTTP 命令封装严格校验：非 JSON 400、无效 write_token 拦截、未知 URL 参数拒收
+def test_command_envelope_and_bus_guards(env: Tuple[Any, Path, str, str]) -> None:
+    client, db_path, _, _ = env
+    # 1) HTTP 命令封装严格校验：非 JSON 400、无效 preview_ref 拦截、未知 URL 参数拒收
     non_json = client.post(f"{OUT}/receipts", data="not-json", content_type="text/plain")
     assert non_json.status_code == 400 and non_json.get_json()["ok"] is False
 
     bad_tok = client.post(
         f"{OUT}/receipts",
-        json={"request_key": "wb-suite-b-bad-token-01", "write_token": 12345, "input": {}},
+        json={"request_key": "wb-suite-b-bad-token-01", "input": {"preview_ref": 12345}},
     )
     assert bad_tok.status_code in (400, 409) and bad_tok.get_json()["ok"] is False
 
     unknown_arg = client.get(f"{API}/plans", query_string={"bogus_param": "1"})
     assert unknown_arg.status_code == 400 and unknown_arg.get_json()["error"]["code"] == "invalid_input"
 
-    # 3) 命令总线服务：同 request_key 重放优先于过期写票检查；异常回滚不留脏回执
+    # 2) 命令总线服务：原子提交返回显式 receipt_ref；异常回滚不留脏数据
     with closing(open_test_connection(str(db_path))) as conn:
         svc = WorkbenchCommandService(conn)
-
-        class _Ticket:
-            def confirm(self, _fp: Any) -> None:
-                return None
-
         first = svc.execute(
-            request_key="wb-suite-b-bus-replay-01",
             action="test.noop",
-            context_ref="ctx-1",
-            normalized_input={"k": 1},
-            admit_ticket=lambda: _Ticket(),
-            guard=lambda _t: "ok",
+            guard=lambda: "ok",
             mutate=lambda _c: WorkbenchCommandOutcome(result="committed", data={"v": 42}),
         )
-        assert first["result"] == "committed" and first["replayed"] is False
+        assert first["result"] == "committed" and first["data"] == {"v": 42} and first.get("receipt_ref")
 
-        # 重放时即便 admit_ticket 抛 stale_write，也必须直接返回原回执
-        replayed = svc.execute(
-            request_key="wb-suite-b-bus-replay-01",
-            action="test.noop",
-            context_ref="ctx-1",
-            normalized_input={"k": 1},
-            admit_ticket=lambda: (_ for _ in ()).throw(WorkbenchCommandRejected("stale_write", "expired")),
-            guard=lambda _t: "ok",
-            mutate=lambda _c: WorkbenchCommandOutcome(result="committed", data={"v": 99}),
-        )
-        assert replayed["replayed"] is True and replayed["data"] == {"v": 42}
+        with pytest.raises(WorkbenchCommandRejected) as failed:
+            svc.execute(
+                action="test.fail",
+                guard=lambda: "ok",
+                mutate=lambda _c: (_ for _ in ()).throw(WorkbenchCommandRejected("stale_write", "conflict")),
+            )
+        assert (failed.value.code, failed.value.status) == ("stale_write", 409)
+        assert not conn.in_transaction
 
 
 def test_file_cell_codec_issues_csv_and_canonical_content_contracts() -> None:
@@ -414,22 +374,233 @@ def test_outsourcing_targets_and_receipts_search_unicode_casefold(env: Tuple[Any
         f"{OUT}/receipts",
         json={
             "request_key": "wb-w5b-out-casefold-01",
-            "write_token": prev["write_context"]["write_token"],
-            "input": {
-                "target": {
-                    "kind": "single",
-                    "batch_ref": target["batch_ref"],
-                    "supplier_ref": target["supplier_ref"],
-                    "operation_refs": [target["operation_ref"]],
-                },
-                "sent": "2026-09-08T10:00:00",
-                "planned": "2026-09-10T10:00:00",
-                "confirmedState": "in_transit",
-                "declared_operator": "孙工",
-                "reason": "Φ120外协",
-            },
+            "input": {"preview_ref": prev["preview_ref"]},
         },
     )
     assert reg.status_code == 200, reg.get_json()
     r_resp = client.get(f"{OUT}/receipts", query_string={"query": "φ120"})
     assert r_resp.status_code == 200 and r_resp.get_json()["data"]["page"]["total"] == 1
+
+
+def test_b2b_o13_outsourcing_detail_distinguishes_unreported_unknown_and_zero_quantity(
+    env: Tuple[Any, Path, str, str],
+) -> None:
+    """O13 + R1-A03：通过真实 HTTP 报工验证外协详情 reported_quantities 完整六态
+    (0,0,0) / (1,0,1) / (1,0,0) / (2,0,1) / (2,4,0) / (3,4,1) 及合并组双成员不同状态。"""
+    from tests.workbench.wb_catalog_support import insert_schedule_rows
+
+    client, db_path, plan_ref, ext_op_ref = env
+    batch_ref = _ref(db_path, "batch", "XB1")
+    sup_ref = _ref(db_path, "supplier", "XS1")
+
+    reg_payload = {
+        "target": {"kind": "single", "batch_ref": batch_ref, "supplier_ref": sup_ref, "operation_refs": [ext_op_ref]},
+        "sent": "2026-09-07T09:00:00",
+        "planned": "2026-09-09T12:00:00",
+        "confirmedState": "in_transit",
+        "declared_operator": "外协员",
+        "reason": "O13六态验证",
+    }
+    p1 = client.post(f"{OUT}/receipts/preview", json={"input": reg_payload}).get_json()["data"]
+    c1 = client.post(
+        f"{OUT}/receipts",
+        json={
+            "request_key": "b2b-o13-reg-0001",
+            "input": {"preview_ref": p1["preview_ref"]},
+        },
+    )
+    assert c1.status_code == 200, c1.get_json()
+    out_ref = c1.get_json()["data"]["outsourcing_ref"]
+
+    def _reported(receipt_ref: str) -> Dict[str, Dict[str, int]]:
+        resp = client.get(f"{OUT}/receipts/{receipt_ref}")
+        assert resp.status_code == 200, resp.get_json()
+        return resp.get_json()["data"]["item"]["reported_quantities"]
+
+    def _create_report(task_ref: str, key: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        task = client.post(f"{API}/execution/tasks/{task_ref}", json={"plan_ref": plan_ref}).get_json()["data"]["task"]
+        ex = task["execution"]
+        open_pause = ex.get("open_pause")
+        expected_summary = {
+            "task_ref": task_ref,
+            "execution_state": ex["execution_state"],
+            "active_report_count": len(ex["reports"]),
+            "known_completed_quantity": ex["known_completed_quantity"],
+            "unknown_quantity_count": ex["unknown_record_count"],
+            "open_pause_ref": None if open_pause is None else open_pause["pause_ref"],
+        }
+        resp = client.post(
+            f"{API}/execution/tasks/{task_ref}/reports",
+            json={
+                "request_key": key,
+                "input": {**payload, "expected_summary": expected_summary},
+            },
+        )
+        assert resp.status_code == 200, resp.get_json()
+        return resp.get_json()["data"]["rows"][0]
+
+    def _supplement_report(task_ref: str, report_ref: str, key: str, payload: Dict[str, Any]) -> None:
+        task = client.post(f"{API}/execution/tasks/{task_ref}", json={"plan_ref": plan_ref}).get_json()["data"]["task"]
+        rep = next(row for row in task["execution"]["reports"] if row["report_ref"] == report_ref)
+        resp = client.post(
+            f"{API}/execution/reports/{report_ref}/supplement",
+            json={
+                "request_key": key,
+                "input": {"original_revision_ref": rep["revision_ref"], **payload},
+            },
+        )
+        assert resp.status_code == 200, resp.get_json()
+
+    # 1) 未报工态 (0, 0, 0)
+    assert _reported(out_ref)[ext_op_ref] == {
+        "active_report_count": 0,
+        "known_completed_quantity": 0,
+        "unknown_quantity_count": 0,
+    }
+
+    with closing(open_test_connection(str(db_path))) as conn:
+        task_ref = conn.execute(
+            "SELECT task_ref FROM Schedule WHERE version=1 AND operation_ref=?", (ext_op_ref,)
+        ).fetchone()[0]
+
+    # 2) 仅开工、未填数量态 (1, 0, 1)
+    r1 = _create_report(task_ref, "b2b-o13-rep-unk-01", {"actual_start": "2026-09-07T10:00:00", "remark": "O13-1"})
+    assert _reported(out_ref)[ext_op_ref] == {
+        "active_report_count": 1,
+        "known_completed_quantity": 0,
+        "unknown_quantity_count": 1,
+    }
+
+    # 3) 补齐为显式合格 0 件态 (1, 0, 0)
+    _supplement_report(
+        task_ref,
+        r1["report_ref"],
+        "b2b-o13-rep-zero-01",
+        {"actual_end": "2026-09-07T11:00:00", "completed_quantity": 0, "reason": "O13显式报合格0件"},
+    )
+    assert _reported(out_ref)[ext_op_ref] == {
+        "active_report_count": 1,
+        "known_completed_quantity": 0,
+        "unknown_quantity_count": 0,
+    }
+
+    # 4) 明确 0 件 + 1 笔未知数量并存态 (2, 0, 1)
+    r2 = _create_report(task_ref, "b2b-o13-rep-unk-02", {"actual_start": "2026-09-07T12:00:00", "remark": "O13-2"})
+    assert _reported(out_ref)[ext_op_ref] == {
+        "active_report_count": 2,
+        "known_completed_quantity": 0,
+        "unknown_quantity_count": 1,
+    }
+
+    # 5) 补齐第 2 笔为正数 4 件 → 全部已知正数态 (2, 4, 0)
+    _supplement_report(
+        task_ref,
+        r2["report_ref"],
+        "b2b-o13-rep-pos-02",
+        {"actual_end": "2026-09-07T13:00:00", "completed_quantity": 4, "reason": "O13补齐4件"},
+    )
+    assert _reported(out_ref)[ext_op_ref] == {
+        "active_report_count": 2,
+        "known_completed_quantity": 4,
+        "unknown_quantity_count": 0,
+    }
+
+    # 6) 再增第 3 笔未知数量 → 正数 + 未知数量并存态 (3, 4, 1)
+    _create_report(task_ref, "b2b-o13-rep-unk-03", {"actual_start": "2026-09-07T14:00:00", "remark": "O13-3"})
+    assert _reported(out_ref)[ext_op_ref] == {
+        "active_report_count": 3,
+        "known_completed_quantity": 4,
+        "unknown_quantity_count": 1,
+    }
+
+    # 7) 合并组双成员不同状态：成员 1 为 (2, 0, 1)，成员 2 为 (1, 3, 0)
+    with closing(open_test_connection(str(db_path))) as conn:
+        conn.execute(
+            "INSERT INTO Batches(batch_id, part_no, part_name, quantity, due_date, priority, ready_status, "
+            "remark, pinned, created_at, updated_at) "
+            "VALUES ('XB-MERGED', 'XP1', '活塞杆', 10, '2026-09-25', 'normal', 'yes', '', 0, ?, ?)",
+            (STAMP, STAMP),
+        )
+        m_op1_id = conn.execute(
+            "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_id, op_type_name, source, "
+            "supplier_id, ext_us, created_at) "
+            "VALUES ('XB-MERGED_01', 'XB-MERGED', 1, 'XT-EXT', '镀铬', 'external', 'XS1', 172800000000, ?)",
+            (STAMP,),
+        ).lastrowid
+        m_op2_id = conn.execute(
+            "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_id, op_type_name, source, "
+            "supplier_id, ext_us, created_at) "
+            "VALUES ('XB-MERGED_02', 'XB-MERGED', 2, 'XT-EXT', '镀铬', 'external', 'XS1', 172800000000, ?)",
+            (STAMP,),
+        ).lastrowid
+        assert m_op1_id is not None and m_op2_id is not None
+        m_task1, m_task2 = insert_schedule_rows(
+            conn,
+            1,
+            [
+                {
+                    "op_id": m_op1_id,
+                    "supplier_id": "XS1",
+                    "start_time": "2026-09-07T09:00:00",
+                    "end_time": "2026-09-09T12:00:00",
+                },
+                {
+                    "op_id": m_op2_id,
+                    "supplier_id": "XS1",
+                    "start_time": "2026-09-07T09:00:00",
+                    "end_time": "2026-09-09T12:00:00",
+                },
+            ],
+        )
+        m_op1_ref = conn.execute(
+            "SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key=?", (str(m_op1_id),)
+        ).fetchone()[0]
+        m_op2_ref = conn.execute(
+            "SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key=?", (str(m_op2_id),)
+        ).fetchone()[0]
+        conn.commit()
+
+    merged_batch_ref = _ref(db_path, "batch", "XB-MERGED")
+    mp = client.post(
+        f"{OUT}/receipts/preview",
+        json={
+            "input": {
+                "target": {
+                    "kind": "merged",
+                    "batch_ref": merged_batch_ref,
+                    "supplier_ref": sup_ref,
+                    "operation_refs": [m_op1_ref, m_op2_ref],
+                },
+                "sent": "2026-09-07T09:00:00",
+                "planned": "2026-09-09T12:00:00",
+                "confirmedState": "in_transit",
+                "declared_operator": "外协员",
+                "reason": "O13合并组双成员不同态",
+            }
+        },
+    ).get_json()["data"]
+    mc = client.post(
+        f"{OUT}/receipts",
+        json={
+            "request_key": "b2b-o13-merged-reg-01",
+            "input": {"preview_ref": mp["preview_ref"]},
+        },
+    )
+    assert mc.status_code == 200, mc.get_json()
+    merged_out_ref = mc.get_json()["data"]["outsourcing_ref"]
+
+    _create_report(
+        m_task1,
+        "b2b-o13-m1-zero-01",
+        {"actual_start": "2026-09-07T10:00:00", "actual_end": "2026-09-07T11:00:00", "completed_quantity": 0},
+    )
+    _create_report(m_task1, "b2b-o13-m1-unk-02", {"actual_start": "2026-09-07T12:00:00"})
+    _create_report(
+        m_task2,
+        "b2b-o13-m2-pos-01",
+        {"actual_start": "2026-09-07T10:00:00", "actual_end": "2026-09-07T11:00:00", "completed_quantity": 3},
+    )
+    assert _reported(merged_out_ref) == {
+        m_op1_ref: {"active_report_count": 2, "known_completed_quantity": 0, "unknown_quantity_count": 1},
+        m_op2_ref: {"active_report_count": 1, "known_completed_quantity": 3, "unknown_quantity_count": 0},
+    }

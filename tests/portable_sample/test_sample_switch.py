@@ -6,8 +6,8 @@ acceptance of the launcher, executable or business sample injection.
 
 from __future__ import annotations
 
-import csv
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -41,15 +41,9 @@ def application(tmp_path):
     data.parent.mkdir(parents=True)
     data.write_bytes(b"original business data must survive every selector case")
     (formal / "user-data/private-export.xlsx").write_bytes(b"original private export")
-    write_manifest(root, files)
+    for name in ("Start.cmd", "SampleOn.cmd", "SampleOff.cmd"):
+        (root / name).write_bytes(b"@echo off\r\nexit /b 0\r\n")
     return root, formal, files
-
-
-def write_manifest(root, files):
-    with (root / "files.csv").open("w", encoding="utf-8-sig", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=["Path", "Bytes"])
-        writer.writeheader()
-        writer.writerows({"Path": name, "Bytes": len(content)} for name, content in files.items())
 
 
 def run_case(application, scenario):
@@ -87,32 +81,34 @@ def actions(result):
 
 def test_default_start_uses_original_context_without_creating_sample(application):
     root, formal, _ = application
+    formal_data = formal / "user-data"
     result = run_case(application, "default")
     assert result["codes"] == [0]
-    assert result["events"] == ["start|" + str(formal)]
+    assert result["events"] == [f"start|{formal}|{formal_data}|False"]
     assert result["enabled"] is False
     assert not (root / "sample-context").exists()
 
 
 def test_enable_reopen_disable_preserves_data_and_reuses_completed_sample(application):
-    root, formal, files = application
+    root, formal, _ = application
+    formal_data = formal / "user-data"
+    sample_data = root / "sample-context/user-data"
     result = run_case(application, "enable-reopen-disable")
-    sample = root / "sample-context/APS_Portable"
     assert result["codes"] == [0, 0, 0]
     assert actions(result) == ["stop", "start", "inject", "start", "stop", "start"]
-    assert result["events"][0] == "stop|" + str(formal)
-    assert result["events"][1] == "start|" + str(sample)
-    assert result["events"][2] == "inject|" + str(sample) + "|--sample-inject"
-    assert result["events"][-2:] == ["stop|" + str(sample), "start|" + str(formal)]
+    assert result["events"] == [
+        f"stop|{formal}|{formal_data}",
+        f"start|{formal}|{sample_data}|True",
+        f'inject|{formal}|--sample-inject --data-root "{sample_data}" --sample-mode',
+        f"start|{formal}|{sample_data}|True",
+        f"stop|{formal}|{sample_data}",
+        f"start|{formal}|{formal_data}|False",
+    ]
     assert result["enabled"] is False
-    assert (sample / "aps-complex-sample.txt").is_file()
-    assert (
-        json.loads((sample / "user-data/sample-acceptance.json").read_text(encoding="utf-8-sig"))["state"] == "complete"
-    )
-    assert not (sample / "user-data/db/aps.db").exists()
-    assert not (sample / "user-data/private-export.xlsx").exists()
-    for name, content in files.items():
-        assert (sample / name).read_bytes() == content
+    assert not (root / "sample-context/APS_Portable").exists()
+    assert json.loads((sample_data / "sample-acceptance.json").read_text(encoding="utf-8-sig"))["state"] == "complete"
+    assert not (sample_data / "db/aps.db").exists()
+    assert not (sample_data / "private-export.xlsx").exists()
 
 
 def test_enabling_completed_sample_again_does_not_reinject(application):
@@ -124,9 +120,10 @@ def test_enabling_completed_sample_again_does_not_reinject(application):
 
 def test_disabling_when_already_off_only_reopens_original_context(application):
     root, formal, _ = application
+    formal_data = formal / "user-data"
     result = run_case(application, "disable-when-off")
     assert result["codes"] == [0]
-    assert result["events"] == ["start|" + str(formal)]
+    assert result["events"] == [f"start|{formal}|{formal_data}|False"]
     assert not (root / "sample-context").exists()
 
 
@@ -136,7 +133,16 @@ def test_enabling_pending_sample_does_not_stop_reinject_or_copy_again(applicatio
     assert result["codes"] == [1]
     assert result["events"] == []
     assert result["enabled"] is True
-    assert not (root / "sample-context/APS_Portable/assets/local.txt").exists()
+    assert not (root / "sample-context/APS_Portable").exists()
+
+
+@pytest.mark.parametrize("scenario", ["failed-on-from-formal", "pending-on-from-formal"])
+def test_enabling_failed_or_pending_sample_from_formal_rejects_before_stopping_formal(application, scenario):
+    """Y01: 正式态切样例若旧样例处于 failed/pending，必须先拒启，绝不先杀健康的正式服务或写开关文件。"""
+    result = run_case(application, scenario)
+    assert result["codes"] == [1]
+    assert result["events"] == []
+    assert result["enabled"] is False
 
 
 def test_stop_failure_keeps_original_context_selected(application):
@@ -157,12 +163,13 @@ def test_stop_failure_keeps_sample_selected_without_starting_original(applicatio
 
 def test_partial_injection_is_preserved_not_replayed_and_can_be_disabled(application):
     root, formal, _ = application
+    formal_data = formal / "user-data"
     result = run_case(application, "inject-failed-restore")
     assert result["codes"] == [1, 1, 1, 0]
     assert actions(result) == ["stop", "start", "inject", "stop", "start"]
-    assert result["events"][-1] == "start|" + str(formal)
+    assert result["events"][-1] == f"start|{formal}|{formal_data}|False"
     assert result["enabled"] is False
-    report = root / "sample-context/APS_Portable/user-data/sample-acceptance.json"
+    report = root / "sample-context/user-data/sample-acceptance.json"
     assert json.loads(report.read_text(encoding="utf-8-sig")) == {"state": "failed", "committed": True}
 
 
@@ -221,25 +228,22 @@ def test_selector_loads_launcher_in_selection_scope_without_preloading(applicati
 def test_selection_lock_blocks_concurrent_caller_and_releases_in_finally(application):
     """M9: sample-selection.lock 独占互斥锁阻止并发切换并在 finally 释放句柄。"""
     root, formal, _ = application
+    formal_data = formal / "user-data"
     result = run_case(application, "selection-lock-contention")
     assert result["codes"] == [0]
     assert any(event.startswith("lock_blocked|Another APS start or sample switch") for event in result["events"])
-    assert "start|" + str(formal) in result["events"]
+    assert f"start|{formal}|{formal_data}|False" in result["events"]
     assert result["events"][-1] == "lock_released"
     assert (root / "sample-selection.lock").is_file()
 
 
-def test_inner_launcher_delegates_to_outer_selector_and_acquires_selection_lock(application):
-    """MAJOR 6: 分包内层 APS_Portable 与 sample-context/APS_Portable 直接启动时统一转交外层 Start.ps1 抢占选择锁。"""
-    root, formal, files = application
-    sample = root / "sample-context/APS_Portable"
-    sample.mkdir(parents=True)
-    for name, content in files.items():
-        target = sample / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(content)
+def test_inner_launcher_delegates_to_outer_selector_and_acquires_selection_lock(application, tmp_path):
+    """R2-#12: 外层无 files.csv 时，内层 APS_Portable/aps-launcher.ps1 仍经 Find-ApsSelectionRoot 委托外层 Start.ps1。"""
+    root, formal, _ = application
+    assert not (root / "files.csv").exists()
 
-    # 在外层放一份记录被调参数并占用验证 Start.ps1，确认内层直跑时不会绕过外层选择器。
+    # 在外层放一份记录被调参数的 Start.ps1（搭配 fixture 已有的 SampleOn.cmd / SampleOff.cmd），
+    # 确认内层直跑时不绕过外层选择器。
     record_file = root / "outer-invoked.txt"
     (root / "Start.ps1").write_text(
         "param([string]$Mode='Start')\n"
@@ -254,24 +258,45 @@ def test_inner_launcher_delegates_to_outer_selector_and_acquires_selection_lock(
     )
 
     assert POWERSHELL is not None
-    for launcher_script in (formal / "aps-launcher.ps1", sample / "aps-launcher.ps1"):
-        completed = subprocess.run(
-            [POWERSHELL, "-NoProfile", "-NonInteractive", "-File", str(launcher_script)],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=30,
-        )
-        assert completed.returncode == 0, completed.stdout + completed.stderr
+    completed = subprocess.run(
+        [POWERSHELL, "-NoProfile", "-NonInteractive", "-File", str(formal / "aps-launcher.ps1")],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert record_file.read_text(encoding="utf-8").splitlines() == [f"Start|{root}|True"]
 
-    lines = record_file.read_text(encoding="utf-8").splitlines()
-    assert lines == [f"Start|{root}|True", f"Start|{root}|True"]
+    # 负例：无外层套件的独立 APS_Portable 目录不应命中外层选择器。
+    standalone = tmp_path / "standalone" / "APS_Portable"
+    standalone.mkdir(parents=True)
+    probe = tmp_path / "probe-selection-root.ps1"
+    probe.write_text(
+        "$ErrorActionPreference='Stop'\n"
+        ". $env:APS_TEST_LAUNCHER\n"
+        "Write-Output ('ROOT|' + (Find-ApsSelectionRoot $env:APS_TEST_STANDALONE))\n",
+        encoding="ascii",
+    )
+
+    negative = subprocess.run(
+        [POWERSHELL, "-NoProfile", "-NonInteractive", "-File", str(probe)],
+        env=dict(
+            os.environ,
+            APS_TEST_LAUNCHER=str(formal / "aps-launcher.ps1"),
+            APS_TEST_STANDALONE=str(standalone),
+        ),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+    )
+    assert negative.returncode == 0, negative.stdout + negative.stderr
+    assert negative.stdout.strip().splitlines()[-1] == "ROOT|"
 
 
 def test_selection_lock_fails_immediately_on_missing_directory_without_waiting(tmp_path):
     """MAJOR 6: 目录不存在等普通 I/O 错误必须立即原样抛出，绝不空等 30 秒谎报锁竞争。"""
-    import os
-
     assert POWERSHELL is not None
     missing_lock = tmp_path / "missing-dir" / "sample-selection.lock"
     driver = tmp_path / "check-missing-lock.ps1"
